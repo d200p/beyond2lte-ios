@@ -108,7 +108,11 @@ static uint64_t upload_count, upload_bytes, upload_us;  /* replaceRegion since t
  * (count, microseconds); cmdbuf_execute says it when the gap is 0.5 s or
  * more, so a stall is either ours, by these numbers, or Core Animation's.
  */
-enum { STALL_PIPELINE, STALL_PIPELINE_LOCK, STALL_TEXTURE, STALL_UPLOAD, STALL_BUFFER, STALL_KINDS };
+/* Boot 94: STALL_FUNCTION, newFunction (with constants), which read the
+ * whole module three times and was not counted: gaps that showed "no work"
+ * had it in them. */
+enum { STALL_PIPELINE, STALL_PIPELINE_LOCK, STALL_TEXTURE, STALL_UPLOAD, STALL_BUFFER, STALL_FUNCTION,
+	STALL_KINDS };
 static uint64_t stall_count[STALL_KINDS], stall_us[STALL_KINDS];
 
 static void
@@ -1446,12 +1450,24 @@ struct b2l_mtl_library {
 	size_t map_size;
 	uint8_t *copy;                  /* ... the bytes given, copied */
 	struct air_metallib lib;
+	/* Boot 94: each function's module, read when a function of it is first
+	 * made and kept until the library goes (air_module_open). Core Animation
+	 * made about twenty specialisations of one fragment function on the first
+	 * swipe, and each read the same bytes four times. modules_mem is a
+	 * context of its own, so that nothing else allocating in mem races with
+	 * it; modules_lock guards all three. */
+	pthread_mutex_t modules_lock;
+	void *modules_mem;
+	struct air_module **modules;
+	bool *module_failed;
 };
 
 static void
 library_destroy(void *self)
 {
 	struct b2l_mtl_library *l = self;
+	ralloc_free(l->modules_mem);
+	pthread_mutex_destroy(&l->modules_lock);
 	ralloc_free(l->mem);
 	if (l->map != NULL) {
 		munmap((void *)l->map, l->map_size);
@@ -1524,6 +1540,7 @@ library_open(struct b2l_mtl_device *dev, const char *path, char *why, size_t why
 		return NULL;
 	}
 	obj_init(&l->base, library_destroy);
+	pthread_mutex_init(&l->modules_lock, NULL);
 	l->dev = dev;
 	l->map = data;
 	l->map_size = size;
@@ -1540,6 +1557,7 @@ library_new_data(struct b2l_mtl_device *dev, const void *bytes, size_t size, cha
 		return NULL;
 	}
 	obj_init(&l->base, library_destroy);
+	pthread_mutex_init(&l->modules_lock, NULL);
 	l->dev = dev;
 	memcpy(l->copy, bytes, size);
 	return library_parse(l, l->copy, size, why, why_size);
@@ -1572,6 +1590,53 @@ static void
 library_release(struct b2l_mtl_library *l)
 {
 	obj_unref(l);
+}
+
+/* Boot 94: the module of function index, read once (see modules above);
+ * NULL when it cannot be read, and then the callers read the bytes as before
+ * and fail the way they always did. */
+static const struct air_module *
+library_module(struct b2l_mtl_library *l, uint32_t index)
+{
+	static unsigned reads, reuses;
+	const struct air_module *m = NULL;
+	bool read = false;
+	uint64_t us = 0;
+	pthread_mutex_lock(&l->modules_lock);
+	if (l->modules_mem == NULL && l->lib.num_functions != 0) {
+		l->modules_mem = ralloc_context(NULL);
+		l->modules = rzalloc_array(l->modules_mem, struct air_module *, l->lib.num_functions);
+		l->module_failed = rzalloc_array(l->modules_mem, bool, l->lib.num_functions);
+	}
+	if (l->modules != NULL && l->module_failed != NULL && index < l->lib.num_functions) {
+		if (l->modules[index] == NULL && !l->module_failed[index]) {
+			const struct air_metallib_function *mf = &l->lib.functions[index];
+			const char *error = NULL;
+			const uint64_t t0 = now_us();
+			l->modules[index] = air_module_open(l->modules_mem, mf->bitcode, mf->bitcode_size, &error);
+			l->module_failed[index] = l->modules[index] == NULL;
+			us = now_us() - t0;
+			read = true;
+		}
+		m = l->modules[index];
+	}
+	pthread_mutex_unlock(&l->modules_lock);
+	if (read) {
+		const unsigned n = __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
+		if (n <= 12 || n % 50 == 0) {
+			b2l_drm_note("mtl M4: %s: module read once in %llu ms (%u bytes of bitcode)%s; %u read so far",
+			    l->lib.functions[index].name, (unsigned long long)(us / 1000),
+			    (unsigned)l->lib.functions[index].bitcode_size, m != NULL ? ", kept with its library" :
+			    ", unreadable", n);
+		}
+	} else if (m != NULL) {
+		const unsigned n = __atomic_add_fetch(&reuses, 1, __ATOMIC_RELAXED);
+		if (n == 1 || n == 10 || n % 100 == 0) {
+			b2l_drm_note("mtl M4: a module read before used again (%u times so far, %u modules read)", n,
+			    __atomic_load_n(&reads, __ATOMIC_RELAXED));
+		}
+	}
+	return m;
 }
 
 struct b2l_mtl_function {
@@ -1625,11 +1690,20 @@ function_new(struct b2l_mtl_library *l, uint32_t index, const struct b2l_mtl_con
 	f->library = obj_ref(l);
 	f->index = index;
 	f->mem = ralloc_context(NULL);
+	const uint64_t made0 = now_us();
 	const char *error = NULL;
-	f->stage = air_module_stage(f->mem, mf->bitcode, mf->bitcode_size, NULL, &error);
-	f->num_constants = air_module_function_constants(f->mem, mf->bitcode, mf->bitcode_size, &f->constants);
 	struct air_constant_decl *decls = NULL;
-	unsigned num_decls = air_module_function_constant_decls(f->mem, mf->bitcode, mf->bitcode_size, &decls);
+	unsigned num_decls = 0;
+	const struct air_module *module = library_module(l, index);
+	if (module != NULL) {
+		f->stage = air_module_stage_of(f->mem, module, NULL);
+		f->num_constants = air_module_function_constants_of(f->mem, module, &f->constants);
+		num_decls = air_module_function_constant_decls_of(f->mem, module, &decls);
+	} else {
+		f->stage = air_module_stage(f->mem, mf->bitcode, mf->bitcode_size, NULL, &error);
+		f->num_constants = air_module_function_constants(f->mem, mf->bitcode, mf->bitcode_size, &f->constants);
+		num_decls = air_module_function_constant_decls(f->mem, mf->bitcode, mf->bitcode_size, &decls);
+	}
 	unsigned unmatched = 0;
 	for (uint32_t i = 0; i < count; i++) {
 		int32_t want = given[i].index;
@@ -1667,6 +1741,7 @@ function_new(struct b2l_mtl_library *l, uint32_t index, const struct b2l_mtl_con
 		say(why, why_size, "%u of %u declared constants supplied (%u named decls)", supplied, f->num_constants,
 		    num_decls);
 	}
+	stall_add(STALL_FUNCTION, now_us() - made0);
 	return f;
 }
 
@@ -2069,6 +2144,7 @@ function_translate(struct b2l_mtl_device *dev, struct b2l_mtl_function *f)
 		options.num_constants = f->num_constants;
 		const char *error = NULL;
 		uint64_t t0 = now_us();
+		options.module = library_module(f->library, f->index);
 		f->nir = air_to_nir(f->mem, mf->bitcode, mf->bitcode_size, NULL, &options, dev->nir_options, &f->info,
 		    &error);
 		if (f->nir == NULL) {
@@ -5018,12 +5094,14 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	if (gap >= 500000 && (gap <= 30000000 || work >= 100000) &&
 	    __atomic_add_fetch(&stalls_noted, 1, __ATOMIC_RELAXED) <= 80) {
 		b2l_drm_note("mtl M4: %llu ms without a command buffer; in it pipelines %llu in %llu ms (%llu ms waiting for "
-		    "the device), textures %llu in %llu ms, replaceRegion %llu in %llu ms, buffers %llu in %llu ms",
+		    "the device), textures %llu in %llu ms, replaceRegion %llu in %llu ms, buffers %llu in %llu ms, "
+		    "functions %llu in %llu ms",
 		    (unsigned long long)(gap / 1000), (unsigned long long)c[STALL_PIPELINE],
 		    (unsigned long long)(u[STALL_PIPELINE] / 1000), (unsigned long long)(u[STALL_PIPELINE_LOCK] / 1000),
 		    (unsigned long long)c[STALL_TEXTURE], (unsigned long long)(u[STALL_TEXTURE] / 1000),
 		    (unsigned long long)c[STALL_UPLOAD], (unsigned long long)(u[STALL_UPLOAD] / 1000),
-		    (unsigned long long)c[STALL_BUFFER], (unsigned long long)(u[STALL_BUFFER] / 1000));
+		    (unsigned long long)c[STALL_BUFFER], (unsigned long long)(u[STALL_BUFFER] / 1000),
+		    (unsigned long long)c[STALL_FUNCTION], (unsigned long long)(u[STALL_FUNCTION] / 1000));
 	}
 	pthread_mutex_lock(&dev->lock);
 	uint64_t t0 = now_us();

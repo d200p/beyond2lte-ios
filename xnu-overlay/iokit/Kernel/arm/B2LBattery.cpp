@@ -17,6 +17,8 @@
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <sys/proc.h>
+#include <libkern/OSAtomic.h>
 #include <arm64/b2l_diag.h>
 #include "b2l_battery_model.h"
 
@@ -35,10 +37,69 @@ class AppleSmartBattery : public IOPMPowerSource {
 	OSDeclareDefaultStructors(AppleSmartBattery);
 	void setNumber(const char *key, int64_t value, unsigned bits = 32);
 	void setBool(const char *key, bool value);
+	/* Boot 94: iOS still showed the 59 % read at publication while this
+	 * read 60, then 61, up to 100 %, with UpdateTime moving. Who reads the
+	 * properties, who registered for the messages, and what messageClients
+	 * answered, so the next log says which side stops. */
+	mutable volatile SInt32 reads, interests, messages, lastMessageResult;
+	mutable char lastReader[24];
 public:
 	void apply(const struct b2l_battery_state *s);
+	using IOService::registerInterest;
+	IONotifier *registerInterest(const OSSymbol *typeOfInterest, IOServiceInterestHandler handler, void *target,
+	    void *ref = NULL) APPLE_KEXT_OVERRIDE;
+	bool serializeProperties(OSSerialize *s) const APPLE_KEXT_OVERRIDE;
+	IOReturn messageClients(UInt32 type, void *argument = NULL, vm_size_t argSize = 0) APPLE_KEXT_OVERRIDE;
+	void readers(char *out, size_t size);
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource);
+
+IONotifier *
+AppleSmartBattery::registerInterest(const OSSymbol *typeOfInterest, IOServiceInterestHandler handler, void *target,
+    void *ref)
+{
+	char name[24] = "?";
+	proc_selfname(name, sizeof(name));
+	IONotifier *n = IOService::registerInterest(typeOfInterest, handler, target, ref);
+	const SInt32 k = OSIncrementAtomic(&interests) + 1;
+	if (k <= 8) {
+		b2l_diag_record("B2L BATTERY: interest %d registered by %s (pid %d, %s): %s\n", (int)k, name,
+		    proc_selfpid(), typeOfInterest ? typeOfInterest->getCStringNoCopy() : "?", n ? "ok" : "refused");
+	}
+	return n;
+}
+
+bool
+AppleSmartBattery::serializeProperties(OSSerialize *s) const
+{
+	char name[24] = "?";
+	proc_selfname(name, sizeof(name));
+	snprintf(lastReader, sizeof(lastReader), "%s", name);
+	const SInt32 k = OSIncrementAtomic(&reads) + 1;
+	if (k <= 3) {
+		b2l_diag_record("B2L BATTERY: properties read by %s (pid %d), read %d\n", name, proc_selfpid(), (int)k);
+	}
+	return IOPMPowerSource::serializeProperties(s);
+}
+
+IOReturn
+AppleSmartBattery::messageClients(UInt32 type, void *argument, vm_size_t argSize)
+{
+	const IOReturn r = IOPMPowerSource::messageClients(type, argument, argSize);
+	OSIncrementAtomic(&messages);
+	lastMessageResult = (SInt32)r;
+	return r;
+}
+
+/* Since the last call: properties read N times (last by whom), messages sent
+ * and the last one's result, interests registered in all. */
+void
+AppleSmartBattery::readers(char *out, size_t size)
+{
+	const SInt32 n = OSBitAndAtomic(0, (volatile UInt32 *)&reads), m = OSBitAndAtomic(0, (volatile UInt32 *)&messages);
+	snprintf(out, size, "read %d times since (last by %s), %d messages (last 0x%x), %d interests", (int)n,
+	    n ? lastReader : "nobody", (int)m, (unsigned)lastMessageResult, (int)interests);
+}
 
 void
 AppleSmartBattery::setNumber(const char *key, int64_t value, unsigned bits)
@@ -300,6 +361,11 @@ B2LBattery::sample()
 			    s.percent, s.millivolts, s.milliamps, s.avg_milliamps, s.remaining_mah, s.full_mah,
 			    s.design_mah, s.temp_valid ? s.temp_centi_c : 0, s.cycles, s.external, s.charging, s.full,
 			    raw.charger_ok, raw.int_ok, raw.details00, raw.details01);
+			if (published) {
+				char who[160];
+				battery->readers(who, sizeof(who));
+				b2l_diag_record("B2L BATTERY: since the last change: %s\n", who);
+			}
 		}
 	}
 	last = s;

@@ -18,41 +18,90 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 
-struct layout_entry {
-   char kind;           /* 'i', 'f', 'v' */
+/* Calls fn for each i, f or v entry of the datalayout string, in order,
+ * until it returns true. */
+static void
+layout_each(const char *s, bool (*fn)(void *data, char kind, unsigned bits, unsigned abi), void *data)
+{
+   while (s && *s) {
+      const char *end = strchr(s, '-');
+      size_t len = end ? (size_t)(end - s) : strlen(s);
+      if (len > 1 && (s[0] == 'i' || s[0] == 'f' || s[0] == 'v') && s[1] >= '0' && s[1] <= '9') {
+         char *q;
+         unsigned b = strtoul(s + 1, &q, 10);
+         unsigned abi = (*q == ':') ? strtoul(q + 1, NULL, 10) : b;
+         if (fn(data, s[0], b, abi))
+            return;
+      }
+      s += len + (end != NULL);
+   }
+}
+
+static bool
+layout_keep(void *data, char kind, unsigned bits, unsigned abi)
+{
+   struct air_module *m = data;
+   if (m->num_layout == ARRAY_SIZE(m->layout)) {
+      m->layout_overflow = true;
+      return true;
+   }
+   m->layout[m->num_layout++] = (struct air_layout_entry){ kind, bits, abi };
+   return false;
+}
+
+void
+air_layout_read(struct air_module *m)
+{
+   m->num_layout = 0;
+   m->layout_overflow = false;
+   layout_each(m->datalayout, layout_keep, m);
+}
+
+struct layout_search {
+   char kind;
    unsigned bits;
-   unsigned abi_bits;
+   bool found;
+   unsigned abi, best_bigger, best_bigger_bits, largest, largest_bits;
 };
+
+static bool
+layout_match(void *data, char kind, unsigned b, unsigned abi)
+{
+   struct layout_search *q = data;
+   if (kind != q->kind)
+      return false;
+   if (b == q->bits) {
+      q->found = true;
+      q->abi = abi;
+      return true;
+   }
+   if (b > q->bits && b < q->best_bigger_bits) {
+      q->best_bigger_bits = b;
+      q->best_bigger = abi;
+   }
+   if (b > q->largest_bits) {
+      q->largest_bits = b;
+      q->largest = abi;
+   }
+   return false;
+}
 
 static unsigned
 layout_lookup(const struct air_module *m, char kind, unsigned bits, bool *found)
 {
-   /* parsed on every call: the string is short and this is not hot */
-   const char *s = m->datalayout ? m->datalayout : "";
-   unsigned best_bigger = 0, best_bigger_bits = ~0u, largest = 0, largest_bits = 0;
-   *found = false;
-   while (*s) {
-      const char *end = strchr(s, '-');
-      size_t len = end ? (size_t)(end - s) : strlen(s);
-      if (len > 1 && s[0] == kind && s[1] >= '0' && s[1] <= '9') {
-         char *q;
-         unsigned b = strtoul(s + 1, &q, 10);
-         unsigned abi = (*q == ':') ? strtoul(q + 1, NULL, 10) : b;
-         if (b == bits) {
-            *found = true;
-            return abi;
-         }
-         if (b > bits && b < best_bigger_bits) {
-            best_bigger_bits = b;
-            best_bigger = abi;
-         }
-         if (b > largest_bits) {
-            largest_bits = b;
-            largest = abi;
-         }
-      }
-      s += len + (end != NULL);
+   struct layout_search q = { .kind = kind, .bits = bits, .best_bigger_bits = ~0u };
+   if (m->layout_overflow) {
+      layout_each(m->datalayout, layout_match, &q);
+   } else {
+      for (unsigned i = 0; i < m->num_layout; i++)
+         if (layout_match(&q, m->layout[i].kind, m->layout[i].bits, m->layout[i].abi_bits))
+            break;
    }
+   *found = q.found;
+   if (q.found)
+      return q.abi;
+   unsigned best_bigger = q.best_bigger, best_bigger_bits = q.best_bigger_bits;
+   unsigned largest = q.largest, largest_bits = q.largest_bits;
    if (kind == 'i') {
       /* the smallest wider integer's, or failing that the widest */
       if (best_bigger_bits != ~0u)

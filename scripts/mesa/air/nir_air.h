@@ -521,9 +521,24 @@ unsigned air_stitch_functions_of(void *mem_ctx, const struct air_stitch_graph *g
                                  struct air_stitch_function **out,
                                  char *error, size_t esize);
 
+/* S10 port, boot 94: a module read once and handed back. For every
+ * specialisation Core Animation asked for, the runtime read the function's
+ * whole bitcode four times (its stage, its constants, their names, then the
+ * translation), and the first swipe after a boot asked for about twenty, at
+ * about 300 ms each. Most of that time was the reader's allocations and then
+ * freeing them. A module that air_module_open() returns is only read after
+ * that, so threads may share it. It lives in mem_ctx, and NULL means *error
+ * is set. */
+struct air_module;
+struct air_module *air_module_open(void *mem_ctx, const void *bitcode, size_t size, const char **error);
+
 struct air_to_nir_options {
    const struct air_constant_value *constants;
    unsigned num_constants;
+
+   /* S10 port: when non-NULL, the module air_module_open() read from these
+    * same bytes. It is used as it is, and the bytes are not read again. */
+   const struct air_module *module;
 
    /* Translate an air.visible library function by generating an entry point
     * that calls it: argument i read from device buffer 0 at byte 16*i, the
@@ -612,6 +627,14 @@ unsigned air_module_function_constant_decls(void *mem_ctx, const void *bitcode, 
  */
 int air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **calls,
                      const char **error);
+
+/* S10 port: the same three questions, asked of a module air_module_open()
+ * already read. */
+int air_module_stage_of(void *mem_ctx, const struct air_module *m, const char **calls);
+unsigned air_module_function_constants_of(void *mem_ctx, const struct air_module *m,
+                                          struct air_constant_value **out);
+unsigned air_module_function_constant_decls_of(void *mem_ctx, const struct air_module *m,
+                                               struct air_constant_decl **out);
 
 #ifdef __cplusplus
 }

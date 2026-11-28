@@ -274,6 +274,19 @@ struct air_module {
    const char *datalayout;
    const char *source_filename;
 
+   /* S10 port, boot 94: the datalayout's i, f and v entries, parsed once by
+    * air_layout_read when the module has been read. air_layout.c used to
+    * parse the string again for every size it was asked for, which was
+    * about a seventh of a translation's time in boot 94. Past 32 entries,
+    * layout_overflow is set and the string is parsed as before. */
+   unsigned num_layout;
+   bool layout_overflow;
+   struct air_layout_entry {
+      char kind;           /* 'i', 'f', 'v' */
+      unsigned bits;
+      unsigned abi_bits;
+   } layout[32];
+
    unsigned num_types;
    struct air_type *types;
 
@@ -359,6 +372,7 @@ air_type_scalar(const struct air_type *t)
 
 unsigned air_type_bit_size(const struct air_type *t); /* scalar bits: i1 -> 1, float -> 32, ptr -> 64 */
 uint64_t air_type_alloc_size(const struct air_module *m, const struct air_type *t);
+void air_layout_read(struct air_module *m);
 unsigned air_type_abi_align(const struct air_module *m, const struct air_type *t);
 uint64_t air_struct_member_offset(const struct air_module *m, const struct air_type *t, unsigned i);
 

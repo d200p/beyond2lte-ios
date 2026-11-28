@@ -2924,6 +2924,42 @@ static void prof_put(char *line, size_t size, size_t *used, const char *head, co
 static struct prof_slot prof_callers[2][PROF_CALLERS];  /* [0] the direct caller, [1] the first non-system */
 static uint32_t prof_alloc_samples;
 static const void *prof_malloc_base, *prof_platform_base, *prof_c_base;
+/* Boot 94: the first code outside the system was Mesa's own ralloc (the
+ * library is stripped, so the names are the nearest exported ones and the
+ * offsets are read against its symbol map). The callers above that matter,
+ * so each sample also counts its first four non-system return addresses as
+ * one chain. */
+#define PROF_CHAIN       4
+#define PROF_CHAINS      256            /* power of two */
+#define PROF_CHAIN_TOP   8
+static struct { uint64_t pc[PROF_CHAIN]; uint32_t count; } prof_chains[PROF_CHAINS];
+
+static void
+prof_chain_count(const uint64_t *pc, unsigned n)
+{
+	uint64_t h = 0;
+	for (unsigned i = 0; i < PROF_CHAIN; i++) {
+		h = (h ^ (i < n ? pc[i] : 0)) * 0x100000001B3ull;
+	}
+	uint32_t at = (uint32_t)(h >> 40) & (PROF_CHAINS - 1);
+	for (unsigned k = 0; k < PROF_CHAINS; k++, at = (at + 1) & (PROF_CHAINS - 1)) {
+		int same = prof_chains[at].count != 0;
+		for (unsigned i = 0; same && i < PROF_CHAIN; i++) {
+			same = prof_chains[at].pc[i] == (i < n ? pc[i] : 0);
+		}
+		if (same) {
+			prof_chains[at].count++;
+			return;
+		}
+		if (prof_chains[at].count == 0) {
+			for (unsigned i = 0; i < PROF_CHAIN; i++) {
+				prof_chains[at].pc[i] = i < n ? pc[i] : 0;
+			}
+			prof_chains[at].count = 1;
+			return;
+		}
+	}
+}
 
 static void
 prof_count(struct prof_slot *table, uint64_t pc)
@@ -2980,7 +3016,9 @@ prof_walk(thread_act_t thread)
 	}
 	thread_resume(thread);
 	prof_alloc_samples++;
-	int direct = 0;
+	int direct = 0, first = 0;
+	uint64_t chain[PROF_CHAIN];
+	unsigned chained = 0;
 	for (unsigned i = 0; i < n; i++) {
 		Dl_info info;
 		if (!dladdr((void *)(uintptr_t)ret[i], &info) || info.dli_fbase == NULL) {
@@ -2996,10 +3034,60 @@ prof_walk(thread_act_t thread)
 			direct = 1;
 		}
 		if (!system) {
-			prof_count(prof_callers[1], ret[i]);
-			break;
+			if (!first) {
+				prof_count(prof_callers[1], ret[i]);
+				first = 1;
+			}
+			chain[chained++] = ret[i];
+			if (chained == PROF_CHAIN) {
+				break;
+			}
 		}
 	}
+	if (chained != 0) {
+		prof_chain_count(chain, chained);
+	}
+}
+
+/* The busiest chains, one line each: image+offset of the first, then the
+ * offsets of the callers above it in the same image, or image+offset. */
+static void
+prof_chains_report(void)
+{
+	for (unsigned k = 0; k < PROF_CHAIN_TOP; k++) {
+		unsigned best = PROF_CHAINS;
+		for (unsigned s = 0; s < PROF_CHAINS; s++) {
+			if (prof_chains[s].count != 0 && (best == PROF_CHAINS || prof_chains[s].count > prof_chains[best].count)) {
+				best = s;
+			}
+		}
+		if (best == PROF_CHAINS) {
+			break;
+		}
+		char line[240];
+		size_t used = (size_t)snprintf(line, sizeof(line), "prof: chain %u:", prof_chains[best].count);
+		const void *base = NULL;
+		for (unsigned i = 0; i < PROF_CHAIN && prof_chains[best].pc[i] != 0 && used < sizeof(line); i++) {
+			const uint64_t pc = prof_chains[best].pc[i];
+			Dl_info info;
+			if (dladdr((void *)(uintptr_t)pc, &info) && info.dli_fbase != NULL) {
+				const unsigned long long off = (unsigned long long)(pc - (uint64_t)(uintptr_t)info.dli_fbase);
+				if (info.dli_fbase == base) {
+					used += (size_t)snprintf(line + used, sizeof(line) - used, " < +0x%llx", off);
+				} else {
+					used += (size_t)snprintf(line + used, sizeof(line) - used, "%s %s+0x%llx", i ? " <" : "",
+					    prof_base_name(info.dli_fname), off);
+				}
+				base = info.dli_fbase;
+			} else {
+				used += (size_t)snprintf(line + used, sizeof(line) - used, " < 0x%llx", (unsigned long long)pc);
+				base = NULL;
+			}
+		}
+		log_line("%s", line);
+		prof_chains[best].count = 0;
+	}
+	memset(prof_chains, 0, sizeof(prof_chains));
 }
 
 /* The busiest callers of one table, as image+offset(nearest exported name). */
@@ -3187,8 +3275,10 @@ prof_report(unsigned samples, unsigned running, const unsigned *per_kind, unsign
 		snprintf(head, sizeof(head), "prof: %u in the allocator, called from:", prof_alloc_samples);
 		prof_callers_report(prof_callers[0], head);
 		prof_callers_report(prof_callers[1], "prof: allocating, first code outside the system:");
+		prof_chains_report();
 	}
 	memset(prof_callers, 0, sizeof(prof_callers));
+	memset(prof_chains, 0, sizeof(prof_chains));
 	prof_alloc_samples = 0;
 	memset(prof_slots, 0, sizeof(prof_slots));
 	memset(prof_waits, 0, sizeof(prof_waits));
@@ -3251,6 +3341,7 @@ profile_thread(void *unused)
 		} else {
 			memset(prof_slots, 0, sizeof(prof_slots));      /* idle: nothing worth a log line */
 			memset(prof_callers, 0, sizeof(prof_callers));
+			memset(prof_chains, 0, sizeof(prof_chains));
 			prof_alloc_samples = 0;
 			memset(prof_waits, 0, sizeof(prof_waits));
 			prof_dropped = 0;

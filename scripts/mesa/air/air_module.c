@@ -656,6 +656,16 @@ read_md_strings(struct reader *r, const struct air_bs_entry *e)
    const char *chars = (const char *)e->blob + lengths_size;
    size_t avail = e->blob_size - lengths_size;
    size_t off = 0;
+   /* S10 port, boot 94: the strings are copied once here, each followed by a
+    * NUL, so that air_md_string reads them in place. Before, it made a fresh
+    * copy under the node on every call, and md_key called it for every
+    * operand of every node it searched. A module shared by translations
+    * running at the same time (air_module_open) must not be written to
+    * either. */
+   char *copy = count ? ralloc_size(r->m, avail + count) : NULL;
+   size_t at = 0;
+   if (count && !copy)
+      return fail(r, "METADATA_STRINGS: out of memory");
    for (unsigned i = 0; i < count; i++) {
       uint64_t len = 0, shift = 0, chunk;
       do {
@@ -670,8 +680,11 @@ read_md_strings(struct reader *r, const struct air_bs_entry *e)
       if (off + len > avail)
          return fail(r, "METADATA_STRINGS string past the blob");
       struct air_md *md = new_md(r, AIR_MD_STRING);
-      md->str = chars + off;
+      memcpy(copy + at, chars + off, len);
+      copy[at + len] = '\0';
+      md->str = copy + at;
       md->len = len;
+      at += len + 1;
       off += len;
    }
    return true;
@@ -1983,6 +1996,7 @@ out:
    }
    if (error)
       *error = NULL;
+   air_layout_read(m);
    return m;
 }
 
@@ -2000,6 +2014,8 @@ air_md_string(const struct air_md *md)
 {
    if (!md || md->kind != AIR_MD_STRING)
       return NULL;
-   /* strings from METADATA_STRINGS point into the blob and are not terminated */
-   return ralloc_strndup((void *)md, md->str, md->len);
+   /* S10 port, boot 94: both kinds of string record are NUL-terminated
+    * copies made while reading (read_md_strings), so this is the string
+    * itself. As before, a string holding a NUL reads as its part before it. */
+   return md->str;
 }

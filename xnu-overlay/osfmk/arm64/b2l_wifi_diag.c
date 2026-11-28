@@ -1637,7 +1637,7 @@ struct wifi_scan {
     unsigned results, networks, networks_5g, others, malformed, given, logged, done;
     unsigned named, hidden;             /* mode 21: networks with a name or without (never the name) */
     /* mode 23: the network the private record names, compared in memory */
-    unsigned target, target_chanspec, target_rsn_len;
+    unsigned target, target_chanspec, target_rsn_len, directed;  /* directed: asked by name (boot 94) */
     int target_rssi;
     uint8_t target_bssid[6], target_rsn[64];
     int rssi_min, rssi_max;
@@ -2239,7 +2239,10 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         return 0;
     }
     if (!s->target) {
-        wlog("mode 23: the network the private record names was not heard in the three passes; no join\n");
+        if (s->directed)
+            wlog("mode 23: the network the private record names was not heard, not even asked by name; no join\n");
+        else
+            wlog("mode 23: the network the private record names was not heard in the three passes; no join\n");
         return 0;
     }
     memset(&j, 0, sizeof(j));
@@ -2827,6 +2830,42 @@ wifi_host_scan(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     wlog("mode 21: all three passes: %u networks (%u on 2.4 GHz, %u on 5/6 GHz; %u with a name, %u hidden), RSSI %d "
         "to %d dBm; channels heard:%s\n", s.networks, s.networks - s.networks_5g, s.networks_5g, s.named, s.hidden,
         s.results ? s.rssi_min : 0, s.results ? s.rssi_max : 0, list[0] ? list : " none");
+    if (mode >= 23 && wifi_join && !s.target && s.done) {
+        /*
+         * Boot 94: the record's network was not among the six heard (two of
+         * them hidden). One more escan, active and directed, with the
+         * record's name in the probe requests, as DHD scans for a network it
+         * was told to join: an access point that hides its name answers
+         * that, and one heard weakly gets one more chance. The name leaves
+         * the parameters as soon as the request is sent. Only whether the
+         * network answered is logged, never its name or address.
+         */
+        delay_for_interval(1000, NSEC_PER_MSEC);
+        clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+        if (wifi_host_view(regions, info, d2h_mb, last, deadline)) return -1;
+        r = wifi_host_repost(regions, info, last, *next, 11);
+        if (r < 0) return -1;
+        *next += (unsigned)r;
+        wifi_put(params + ssid, wifi_join[8], 4);       /* wlc_ssid_t: SSID_len, then the name */
+        memcpy(params + ssid + 4, wifi_join + 12, wifi_join[8]);
+        r = wifi_host_var(regions, info, d2h_mb, last, "mode 23", (*next)++, 263, "escan", params, size, size + 6,
+            WIFI_HOST_IOVAR_IN + 0x200u, &answer, &bytes, &status);
+        memset(params + ssid, 0, 36);
+        if (r) return r < 0 ? -1 : 0;
+        s.directed = status == 0;
+        wlog("mode 23: directed active escan for the record's network (its name in the probe requests, never in "
+            "the log) set: status %d\n", status);
+        if (status == 0) {
+            const unsigned seen_results = s.results, seen_networks = s.networks;
+            s.done = 0;
+            s.final_status = 0;
+            ms = 2000;
+            if (wifi_scan_wait(regions, info, d2h_mb, last, next, &s, &at, &ms)) return -1;
+            wlog("mode 23: directed escan %s after about %u ms (final status %u): %u results, %u networks not heard "
+                "before; the record's network %s\n", s.done ? "finished" : "not finished", ms, s.final_status,
+                s.results - seen_results, s.networks - seen_networks, s.target ? "answered" : "did not answer");
+        }
+    }
     r = mode >= 22 ? wifi_host_datapath(regions, info, d2h_mb, last, next) : 0;
     return r || mode < 23 ? r : wifi_host_join(regions, info, d2h_mb, last, next, &s);
 }

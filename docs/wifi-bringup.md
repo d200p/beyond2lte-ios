@@ -1115,3 +1115,22 @@ no completion at all, so modes 21 to 23 stopped there. DHD never sends more
 than `MSGBUF_IOCTL_MAX_RQSTLEN` (1536) bytes of input in an ioctl request;
 the answer may be longer. The request's input length is now capped at 1536,
 and the gen1 model checks the cap.
+
+### Boot 94 (build 88): the network was not heard
+
+`cap` answered in 1536 bytes, and modes 21 and 22 passed. The firmware took
+all 32 receive buffers in 100 ms. The three passes heard 6 networks:
+
+- 5 on 2.4 GHz and 1 on 5 GHz;
+- 4 with a name and 2 hidden;
+- RSSI from -91 to -69 dBm.
+
+The network the private record names was not among them, so there was no
+join. If no network matches after the three passes, mode 23 now runs a
+fourth escan. It is active and directed, with the record's name in the
+probe requests, which is how DHD scans for a network it was told to join.
+An access point that hides its name answers it. The name is cleared from
+the parameters once the request is sent, and only "answered" or "did not
+answer" is logged. The gen1 model adds two cases. In one, a hidden network
+answers only the directed escan and the join completes. In the other, it
+never answers and there is no join.

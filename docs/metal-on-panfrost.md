@@ -1063,3 +1063,57 @@ then 100 %; the source now stamps `UpdateTime` at every reading.
 Added: the profiler in backboardd walks the frame records of every sample
 in the allocator (thread suspended, `vm_read_overwrite`). It logs the direct
 callers, and the first code outside the system libraries, as image+offset.
+
+### Boot 94 (build 88): the first swipe re-reads AIR
+
+The user saw the first swipe from the lock screen freeze every time, and
+the later swipes not. The longest gap was 6662 ms without a command buffer.
+In it, this layer made 15 pipelines in 3490 ms. They were
+`fixed_vert_lph_spc` + `fixed_frag_lph_cph`, each with a new set of
+function constants, and each spent 280-300 ms in AIR translation.
+Over the session, `fixed_frag_lph_cph` was translated 19 times (4.7 s) and
+`fixed_frag_lph_cpf` 6 times (2.2 s). Nothing came from the disk cache,
+because it was the first start of a new build.
+
+The profiler now walks the stack of samples in the allocator. In that
+window the render thread ran 731 of its samples, 62 % of them in
+`libsystem_malloc`. Read against the library's symbol map, the callers
+were all in the AIR reader and translator:
+
+- `unsafe_free`: 216 samples, freeing a whole module after every use.
+- `rzalloc_array_size` and `rzalloc_size`: 174.
+- `layout_lookup`: 78. It parsed the datalayout string with `strchr` and
+  `strtoul` on every call.
+- `ralloc_strndup` under `md_key`: 16. It copied every metadata string it
+  compared.
+
+Every `newFunctionWithName:constantValues:` read the function's whole
+module three times: its stage, its constants, then their names. Each
+translation read it a fourth time. None of that time was counted in the
+stall report.
+
+Changed:
+
+- The library keeps each function's module. It is read once, with
+  `air_module_open`, when a function of it is first made. After that, the
+  three questions and the translation use it (`air_module_*_of`,
+  `air_to_nir_options.module`).
+- Metadata strings are copied once while the module is read, each followed
+  by a NUL, and `air_md_string` returns them in place. A module shared by
+  threads is therefore never written to.
+- The datalayout is parsed once per module.
+- The stall report also counts the functions made in a gap.
+- The profiler logs chains of the first four non-system callers.
+
+The second start of a build still reads translations from the disk cache,
+but before this change it re-read the modules in any case. This is likely
+why the earlier boots froze on the first swipe as well.
+
+B2LBattery went from 59 % to 100 % during the session, with `UpdateTime`
+moving. iOS still showed 59 %, the reading at publication. The driver now
+logs:
+
+- who registers interest in the battery;
+- who reads its properties (`serializeProperties`), and how often between
+  two changes;
+- what `messageClients` answered.

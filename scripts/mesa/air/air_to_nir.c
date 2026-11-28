@@ -1308,17 +1308,15 @@ module_stage(const struct air_module *m, const struct air_md **entry)
    return -2; /* no entry point at all */
 }
 
-int
-air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **calls,
-                 const char **error)
+struct air_module *
+air_module_open(void *mem_ctx, const void *bitcode, size_t size, const char **error)
 {
-   void *ctx = ralloc_context(mem_ctx);
-   struct air_module *m = air_module_read(ctx, bitcode, size, error);
-   if (!m) {
-      ralloc_free(ctx);
-      return -1;
-   }
+   return air_module_read(mem_ctx, bitcode, size, error);
+}
 
+int
+air_module_stage_of(void *mem_ctx, const struct air_module *m, const char **calls)
+{
    if (calls) {
       size_t len = 1;
       for (unsigned i = 0; i < m->num_functions; i++) {
@@ -1336,10 +1334,45 @@ air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **c
       }
       *calls = buf;
    }
+   return module_stage(m, NULL);
+}
 
-   int stage = module_stage(m, NULL);
+int
+air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **calls,
+                 const char **error)
+{
+   void *ctx = ralloc_context(mem_ctx);
+   struct air_module *m = air_module_read(ctx, bitcode, size, error);
+   if (!m) {
+      ralloc_free(ctx);
+      return -1;
+   }
+   int stage = air_module_stage_of(mem_ctx, m, calls);
    ralloc_free(ctx);
    return stage;
+}
+
+unsigned
+air_module_function_constants_of(void *mem_ctx, const struct air_module *m,
+                                 struct air_constant_value **out)
+{
+   const struct air_named_md *n = named_md(m, "air.function_constants");
+   unsigned num = 0;
+   *out = NULL;
+   if (n && n->num_ops) {
+      *out = rzalloc_array(mem_ctx, struct air_constant_value, n->num_ops);
+      for (unsigned i = 0; i < n->num_ops; i++) {
+         const struct air_md *node = n->ops[i];
+         for (unsigned k = 1; k < (node ? node->num_ops : 0); k++) {
+            uint64_t idx;
+            if (md_int(node, k, &idx)) {
+               (*out)[num++].index = idx;
+               break;
+            }
+         }
+      }
+   }
+   return num;
 }
 
 unsigned
@@ -1354,21 +1387,7 @@ air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
       ralloc_free(ctx);
       return 0;
    }
-   const struct air_named_md *n = named_md(m, "air.function_constants");
-   unsigned num = 0;
-   if (n && n->num_ops) {
-      *out = rzalloc_array(mem_ctx, struct air_constant_value, n->num_ops);
-      for (unsigned i = 0; i < n->num_ops; i++) {
-         const struct air_md *node = n->ops[i];
-         for (unsigned k = 1; k < (node ? node->num_ops : 0); k++) {
-            uint64_t idx;
-            if (md_int(node, k, &idx)) {
-               (*out)[num++].index = idx;
-               break;
-            }
-         }
-      }
-   }
+   unsigned num = air_module_function_constants_of(mem_ctx, m, out);
    ralloc_free(ctx);
    return num;
 }
@@ -1379,19 +1398,12 @@ air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
  * air_module_function_constants. Core Animation gives its constants by name
  * (setConstantValue:type:withName:), and a runtime matches those names here. */
 unsigned
-air_module_function_constant_decls(void *mem_ctx, const void *bitcode, size_t size,
-                                   struct air_constant_decl **out)
+air_module_function_constant_decls_of(void *mem_ctx, const struct air_module *m,
+                                      struct air_constant_decl **out)
 {
-   void *ctx = ralloc_context(mem_ctx);
-   const char *err;
-   struct air_module *m = air_module_read(ctx, bitcode, size, &err);
-   *out = NULL;
-   if (!m) {
-      ralloc_free(ctx);
-      return 0;
-   }
    const struct air_named_md *n = named_md(m, "air.function_constants");
    unsigned num = 0;
+   *out = NULL;
    if (n && n->num_ops) {
       *out = rzalloc_array(mem_ctx, struct air_constant_decl, n->num_ops);
       for (unsigned i = 0; i < n->num_ops; i++) {
@@ -1412,6 +1424,22 @@ air_module_function_constant_decls(void *mem_ctx, const void *bitcode, size_t si
          }
       }
    }
+   return num;
+}
+
+unsigned
+air_module_function_constant_decls(void *mem_ctx, const void *bitcode, size_t size,
+                                   struct air_constant_decl **out)
+{
+   void *ctx = ralloc_context(mem_ctx);
+   const char *err;
+   struct air_module *m = air_module_read(ctx, bitcode, size, &err);
+   *out = NULL;
+   if (!m) {
+      ralloc_free(ctx);
+      return 0;
+   }
+   unsigned num = air_module_function_constant_decls_of(mem_ctx, m, out);
    ralloc_free(ctx);
    return num;
 }
@@ -6768,7 +6796,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    memset(c.info, 0, sizeof(*c.info));
 
    const char *read_error = NULL;
-   c.m = air_module_read(ctx, bitcode, size, &read_error);
+   c.m = options && options->module ? options->module
+                                    : air_module_read(ctx, bitcode, size, &read_error);
    if (!c.m) {
       if (error)
          *error = ralloc_asprintf(mem_ctx, "reader: %s", read_error);

@@ -300,6 +300,8 @@ static unsigned have16, up17, posted15[16], nposted15;
  * BCME_EPERM, 18 both. After an escan the console gains a line naming an
  * address, which must reach the log masked. */
 static unsigned ev18[8], nev18, escan18, scan18_next, escans18;
+/* Mode 23: the escan in progress names the network (the fourth, directed one) */
+static unsigned scan18_directed;
 /* Mode 19: the CLM bytes taken, chunks, loaded, the country set. Fault 19:
  * the seventh chunk unanswered. Without the CLM and the country an escan is
  * refused with BCME_EPERM, as the chip did (boot 81). */
@@ -348,7 +350,9 @@ static void scan18_deliver(void) {
             uint8_t *bi = e + 12;
             e[10] = 1; bi[0] = 109; bi[4] = 128;
             memcpy(bi + 8, scan18[scan18_next].bssid, 6);
-            bi[18] = 8; memcpy(bi + 19, "ModelNet", 8);
+            if (!(j23_fault == 5 || (j23_fault == 4 && !scan18_directed))) {
+                bi[18] = 8; memcpy(bi + 19, "ModelNet", 8);
+            }
             bi[72] = (uint8_t)scan18[scan18_next].chanspec; bi[73] = (uint8_t)(scan18[scan18_next].chanspec >> 8);
             bi[78] = (uint8_t)scan18[scan18_next].rssi; bi[79] = (uint8_t)((uint16_t)scan18[scan18_next].rssi >> 8);
             if (mode >= 23) { bi[4] = 150; bi[116] = 128; bi[120] = 22; memcpy(bi + 128, j23_rsn, 22); }
@@ -541,14 +545,22 @@ static void iovar15(uint32_t value) {
             (!escan18 || (mode >= 20 && scan18_next == 6)));
         assert(version == (v2 ? 2u : 1u) && q[4] == 1 && !q[5] && q[6] == 0x18 && q[7] == 0x53);
         if (v2) assert(q[8] == 2 && !q[9] && q[10] == 76 && !q[11]);  /* wl_scan_params_v2_t version, length */
-        for (unsigned b = ssid; b < ssid + 36; b++) assert(!q[b]);    /* no SSID */
+        const unsigned directed = mode >= 23 && escans18 == 3;     /* mode 23: the fourth escan names it */
+        if (directed) {
+            assert(q[ssid] == 8 && !q[ssid + 1] && !q[ssid + 2] && !q[ssid + 3] && !memcmp(q + ssid + 4, "ModelNet", 8));
+            for (unsigned b = ssid + 12; b < ssid + 36; b++) assert(!q[b]);
+        } else {
+            for (unsigned b = ssid; b < ssid + 36; b++) assert(!q[b]);    /* no SSID */
+        }
+        scan18_directed = directed;
         for (unsigned b = ssid + 36; b < ssid + 42; b++) assert(q[b] == 0xff);     /* the broadcast BSSID */
         assert(q[ssid + 42] == 2);                                    /* any BSS type */
-        const unsigned want_passive = !(mode >= 21 && escans18 == 2);   /* mode 21: the third escan is active */
+        const unsigned want_passive = !(mode >= 21 && escans18 >= 2);   /* mode 21: the third escan is active */
         if (v2) assert(!q[55] && q[56] == want_passive && !q[57] && !q[58] && !q[59]);  /* pad, scan type (a word) */
         else assert(q[51] == want_passive);                           /* scan type (a byte) */
         assert(nprobes == UINT32_MAX && active == UINT32_MAX && passive == 110 && home == UINT32_MAX && !channels);
-        assert(escans18 < (mode >= 21 ? 4u : mode >= 20 ? 3u : 2u));  /* mode 20: a second pass, 21: an active one */
+        /* mode 20: a second pass, 21: an active one, 23: a directed one when the network was not heard */
+        assert(escans18 < (mode >= 23 && (j23_fault == 4 || j23_fault == 5) ? 5u : mode >= 21 ? 4u : mode >= 20 ? 3u : 2u));
         escans18++;
         console18("000001.500 wl0: escan from 00:90:4c:c5:12:38\n");
         if (host13_fault == 12) status = -2;
@@ -1227,7 +1239,7 @@ static void reset(unsigned which, unsigned failure) {
     host13_fault = host_allocs = cleans = flushes = bme_ever = hostready13 = db0_13 = ioctl14_db = iovar15_db = 0; mailbox13 = 0;
     firmware_mac_mode = 0; memset(chip16, 0, sizeof(chip16)); have16 = up17 = 0;
     nposted15 = 1; posted15[0] = 2;     /* the first ioctl's answer takes buffer 1 */
-    nev18 = 4; ev18[0] = 3; ev18[1] = 4; ev18[2] = 5; ev18[3] = 6; escan18 = scan18_next = escans18 = 0;
+    nev18 = 4; ev18[0] = 3; ev18[1] = 4; ev18[2] = 5; ev18[3] = 6; escan18 = scan18_next = escans18 = scan18_directed = 0;
     d2h_total13 = h2d_seen13 = clm19_got = clm19_chunks = clm19_loaded = country19 = 0;
     memset(mask18, 0, 16);
     rx22_db = 0; rx22_take = 32;
@@ -2081,8 +2093,9 @@ int main(void) {
     }
     puts("Firmware data path, mode 22: association events on, wsec/wpa_auth read, receive buffers posted passed");
     /* S10 port, mode 23: the join, the 4-way handshake, the keys, a DHCP offer, leaving. Fault 1: message 3's
-     * MIC is wrong; no keys. Then no record, and a record whose digest is wrong. */
-    for (unsigned fault = 0; fault <= 3; fault++) {
+     * MIC is wrong; no keys. Then no record, and a record whose digest is wrong. Fault 4: the network hides its
+     * name and answers only the directed escan, then joins; fault 5: it never answers, no join. */
+    for (unsigned fault = 0; fault <= 5; fault++) {
         mode = 23;
         reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
         firmware_fixture_clm();
@@ -2103,6 +2116,19 @@ int main(void) {
             continue;
         }
         assert(strstr(logs, "private join record verified (a network to join; its name and password are never logged)\n"));
+        if (fault == 4 || fault == 5) {
+            assert(strstr(logs, "mode 23: directed active escan for the record's network (its name in the probe "
+                "requests, never in the log) set: status 0\n") && escans18 == 4);
+            assert(strstr(logs, fault == 4 ? "before; the record's network answered\n" :
+                "before; the record's network did not answer\n"));
+        } else {
+            assert(!strstr(logs, "directed") && escans18 == 3);
+        }
+        if (fault == 5) {
+            assert(strstr(logs, "mode 23: the network the private record names was not heard, not even asked by "
+                "name; no join\n") && !j23_link && !strstr(logs, "WLC_SET_SSID"));
+            continue;
+        }
         assert(strstr(logs, "RSN present: group cipher 4, pairwise CCMP yes, AKM PSK yes, PSK-SHA256 no, SAE no; "
             "protected management frames off\n"));
         assert(strstr(logs, "mode 23: PMK derived from the passphrase (PBKDF2-HMAC-SHA1, 4096 rounds)"));
