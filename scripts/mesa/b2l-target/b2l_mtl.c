@@ -98,7 +98,7 @@ say(char *why, size_t why_size, const char *format, ...)
  * length; the 600-command-buffer summary and a refusal say the totals.
  */
 static uint64_t alive_textures, alive_texture_bytes, alive_buffers, alive_buffer_bytes;
-static uint64_t cpu_tiled_textures;             /* written by the CPU: no AFBC (texture_new_bind) */
+static uint64_t cpu_tiled_textures;             /* written by the CPU: tiled, no AFBC (texture_new_bind) */
 static uint64_t upload_count, upload_bytes, upload_us;  /* replaceRegion since the last summary */
 
 /*
@@ -128,7 +128,7 @@ alive_add(uint64_t *count, uint64_t *bytes, int64_t n, int64_t size)
 static void
 alive_say(char *out, size_t size)
 {
-	snprintf(out, size, "%llu textures %llu MB (%llu linear, CPU-written), %llu buffers %llu MB",
+	snprintf(out, size, "%llu textures %llu MB (%llu tiled, CPU-written), %llu buffers %llu MB",
 	    (unsigned long long)__atomic_load_n(&alive_textures, __ATOMIC_RELAXED),
 	    (unsigned long long)(__atomic_load_n(&alive_texture_bytes, __ATOMIC_RELAXED) >> 20),
 	    (unsigned long long)__atomic_load_n(&cpu_tiled_textures, __ATOMIC_RELAXED),
@@ -785,18 +785,26 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	 * never renders into is not made AFBC. Each replaceRegion of an AFBC
 	 * texture goes through a staging texture of GPU memory and a blit job
 	 * (panfrost_ptr_map/unmap), which is what ran out under Photos'
-	 * thumbnails. PIPE_BIND_CONST_BW makes it linear (Panfrost tiles only
-	 * the binds it knows, panfrost_should_tile): replaceRegion copies
-	 * straight into the buffer object, with no staging texture and no
-	 * malloc'd tiling copy. A render target added above for
-	 * generateMipmaps draws into linear levels.
+	 * thumbnails.
+	 *
+	 * Boots 92-93: made linear (PIPE_BIND_CONST_BW) they came with small
+	 * glitches the boots before had not: text such as the home screen's
+	 * search label drawn as repeated bands of its first rows. Now they are
+	 * asked for in 16x16 u-interleaved tiles, the layout these formats had
+	 * before when AFBC did not take them: replaceRegion tiles on the CPU
+	 * (a malloc'd copy, no GPU memory, no blit job). A render target added
+	 * above for generateMipmaps draws into tiled levels.
 	 */
+	const uint64_t tiled = DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED;
+	const bool flat = templat.target == PIPE_TEXTURE_2D || templat.target == PIPE_TEXTURE_RECT ||
+	    templat.target == PIPE_TEXTURE_2D_ARRAY || templat.target == PIPE_TEXTURE_CUBE;
 	if (desc->storage_mode <= 1 && desc->usage != 0 && !(desc->usage & 4) &&
-	    !(templat.bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR))) {
-		templat.bind |= PIPE_BIND_CONST_BW;
+	    !(templat.bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR | PIPE_BIND_SHADER_IMAGE)) && flat &&
+	    templat.width0 >= 2 && templat.height0 >= 2 && dev->screen->resource_create_with_modifiers != NULL) {
 		t->cpu_tiled = true;
 	}
-	t->res = dev->screen->resource_create(dev->screen, &templat);
+	t->res = t->cpu_tiled ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
+	    dev->screen->resource_create(dev->screen, &templat);
 	pthread_mutex_unlock(&dev->lock);
 	if (t->res == NULL) {
 		say(why, why_size, "resource_create refused %s %ux%ux%u, %u levels, %u layers; here %llu MB in %llu "

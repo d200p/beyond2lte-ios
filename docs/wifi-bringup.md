@@ -1107,3 +1107,11 @@ FIPS 197 vectors and RFC 3394. The gen1 model plays a WPA2 access point: it
 checks message 2's MIC and the keys set, wraps the group key in message 3,
 and answers the DHCP discover. It runs four cases: a wrong MIC in message
 3, no record, a record whose digest fails, and a successful join.
+
+### Boot 93 (build 87): stopped at "cap"
+
+The join record was verified, but mode 21's "cap", asked in 2048 bytes, got
+no completion at all, so modes 21 to 23 stopped there. DHD never sends more
+than `MSGBUF_IOCTL_MAX_RQSTLEN` (1536) bytes of input in an ioctl request;
+the answer may be longer. The request's input length is now capped at 1536,
+and the gen1 model checks the cap.

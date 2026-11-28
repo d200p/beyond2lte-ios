@@ -400,10 +400,11 @@ static void iovar15(uint32_t value) {
     const uint8_t *e = host_dram + 40 * (item % 64);
     uint32_t request, cmd, low, high;
     memcpy(&request, e + 4, 4); memcpy(&cmd, e + 8, 4); memcpy(&low, e + 24, 4); memcpy(&high, e + 28, 4);
-    const unsigned length = e[14] | e[15] << 8;
+    const unsigned length = e[16] | e[17] << 8;     /* the answer's room; the input is at most 1536 (DHD) */
+    assert((unsigned)(e[14] | e[15] << 8) == (length < 1536 ? length : 1536u));
     assert(e[0] == 9 && (unsigned)e[3] == (254 + item) % 253 && request == 0xfffe &&
         (unsigned)(e[12] | e[13] << 8) == item - 7);
-    assert((unsigned)(e[16] | e[17] << 8) == length && !high &&
+    assert(!high &&
         ((low >= HOST13_PA + 0x1c000 && low < HOST13_PA + 0x1d000) || (mode >= 19 && low == HOST13_PA + 0x20000)));
     const char *input = (const char *)host_dram + (low - HOST13_PA);
     static const char version[32] = "wl0: test version 18.41.117";

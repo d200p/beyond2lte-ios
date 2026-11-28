@@ -2906,6 +2906,132 @@ prof_base_name(const char *path)
 	return slash ? slash + 1 : path ? path : "?";
 }
 
+/*
+ * Boot 93: in the stalls after a lock-screen swipe backboardd ran 68 % of a
+ * CPU and its render thread spent 35-65 % of its running samples in
+ * libsystem_malloc (and libsystem_platform's memmove/memset); a PC alone
+ * cannot say who asks. For such a sample the thread is suspended for the
+ * walk of its frame records (read with vm_read_overwrite: no malloc and no
+ * lock while it is stopped), resumed, and then the first return address
+ * outside the allocator's libraries is counted, and the first outside every
+ * system library too: who allocates, and the Core Animation, Mesa or
+ * B2LMetal code above it.
+ */
+static void prof_put(char *line, size_t size, size_t *used, const char *head, const char *format, ...);
+#define PROF_CALLERS     1024           /* power of two */
+#define PROF_CALLER_TOP  12
+#define PROF_WALK        12
+static struct prof_slot prof_callers[2][PROF_CALLERS];  /* [0] the direct caller, [1] the first non-system */
+static uint32_t prof_alloc_samples;
+static const void *prof_malloc_base, *prof_platform_base, *prof_c_base;
+
+static void
+prof_count(struct prof_slot *table, uint64_t pc)
+{
+	uint64_t key = pc >> 2;
+	uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) & (PROF_CALLERS - 1);
+	for (unsigned i = 0; i < PROF_CALLERS; i++, h = (h + 1) & (PROF_CALLERS - 1)) {
+		if (table[h].key == key) {
+			table[h].count++;
+			return;
+		}
+		if (table[h].key == 0) {
+			table[h].key = key;
+			table[h].count = 1;
+			return;
+		}
+	}
+}
+
+static void
+prof_walk(thread_act_t thread)
+{
+	uint64_t ret[PROF_WALK];
+	unsigned n = 0;
+	if (thread_suspend(thread) != KERN_SUCCESS) {
+		return;
+	}
+	arm_thread_state64_t state;
+	mach_msg_type_number_t state_count = ARM_THREAD_STATE64_COUNT;
+	if (thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, &state_count) == KERN_SUCCESS) {
+#if __DARWIN_OPAQUE_ARM_THREAD_STATE64
+		uint64_t lr = (uint64_t)(uintptr_t)state.__opaque_lr, fp = (uint64_t)(uintptr_t)state.__opaque_fp;
+#else
+		uint64_t lr = state.__lr, fp = state.__fp;
+#endif
+		ret[n++] = lr & 0x00007fffffffffffull;
+		for (unsigned hop = 0; n < PROF_WALK && hop < PROF_WALK && fp != 0 && !(fp & 7); hop++) {
+			uint64_t record[2];
+			vm_size_t got = 0;
+			if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(record), (vm_address_t)record,
+			    &got) != KERN_SUCCESS || got != sizeof(record)) {
+				break;
+			}
+			uint64_t r = record[1] & 0x00007fffffffffffull;
+			if (r == 0) {
+				break;
+			}
+			ret[n++] = r;
+			if (record[0] <= fp) {
+				break;
+			}
+			fp = record[0];
+		}
+	}
+	thread_resume(thread);
+	prof_alloc_samples++;
+	int direct = 0;
+	for (unsigned i = 0; i < n; i++) {
+		Dl_info info;
+		if (!dladdr((void *)(uintptr_t)ret[i], &info) || info.dli_fbase == NULL) {
+			continue;
+		}
+		const char *name = prof_base_name(info.dli_fname);
+		const int allocator = info.dli_fbase == prof_malloc_base || info.dli_fbase == prof_platform_base ||
+		    info.dli_fbase == prof_c_base;
+		const int system = allocator || !strncmp(name, "libsystem_", 10) || !strncmp(name, "libobjc", 7) ||
+		    !strncmp(name, "libc++", 6) || !strncmp(name, "libdyld", 7) || !strcmp(name, "CoreFoundation");
+		if (!direct && !allocator) {
+			prof_count(prof_callers[0], ret[i]);
+			direct = 1;
+		}
+		if (!system) {
+			prof_count(prof_callers[1], ret[i]);
+			break;
+		}
+	}
+}
+
+/* The busiest callers of one table, as image+offset(nearest exported name). */
+static void
+prof_callers_report(struct prof_slot *table, const char *head)
+{
+	char line[240];
+	size_t used = (size_t)snprintf(line, sizeof(line), "%s", head);
+	for (unsigned k = 0; k < PROF_CALLER_TOP; k++) {
+		unsigned best = PROF_CALLERS;
+		for (unsigned s = 0; s < PROF_CALLERS; s++) {
+			if (table[s].count != 0 && (best == PROF_CALLERS || table[s].count > table[best].count)) {
+				best = s;
+			}
+		}
+		if (best == PROF_CALLERS) {
+			break;
+		}
+		uint64_t pc = table[best].key << 2;
+		Dl_info info;
+		if (dladdr((void *)(uintptr_t)pc, &info) && info.dli_fbase != NULL) {
+			prof_put(line, sizeof(line), &used, head, " %s+0x%llx(%.32s) %u", prof_base_name(info.dli_fname),
+			    (unsigned long long)(pc - (uint64_t)(uintptr_t)info.dli_fbase), info.dli_sname ? info.dli_sname : "?",
+			    table[best].count);
+		} else {
+			prof_put(line, sizeof(line), &used, head, " 0x%llx %u", (unsigned long long)pc, table[best].count);
+		}
+		table[best].count = 0;
+	}
+	log_line("%s", line);
+}
+
 static unsigned
 prof_find_threads(thread_act_t *out, int *kinds)
 {
@@ -3056,6 +3182,14 @@ prof_report(unsigned samples, unsigned running, const unsigned *per_kind, unsign
 		prof_slots[best].count = 0;     /* taken; the table is cleared below */
 	}
 	log_line("%s", line);
+	if (prof_alloc_samples != 0) {
+		char head[64];
+		snprintf(head, sizeof(head), "prof: %u in the allocator, called from:", prof_alloc_samples);
+		prof_callers_report(prof_callers[0], head);
+		prof_callers_report(prof_callers[1], "prof: allocating, first code outside the system:");
+	}
+	memset(prof_callers, 0, sizeof(prof_callers));
+	prof_alloc_samples = 0;
 	memset(prof_slots, 0, sizeof(prof_slots));
 	memset(prof_waits, 0, sizeof(prof_waits));
 	prof_dropped = 0;
@@ -3067,6 +3201,10 @@ profile_thread(void *unused)
 	(void)unused;
 	pthread_setname_np("b2l.profile");
 	sleep(20);                      /* past Core Animation's start */
+	Dl_info lib;
+	if (dladdr((void *)&malloc, &lib)) prof_malloc_base = lib.dli_fbase;
+	if (dladdr((void *)&memset, &lib)) prof_platform_base = lib.dli_fbase;
+	if (dladdr((void *)&snprintf, &lib)) prof_c_base = lib.dli_fbase;
 	for (;;) {
 		thread_act_t threads[PROF_THREADS];
 		int kinds[PROF_THREADS];
@@ -3087,6 +3225,11 @@ profile_thread(void *unused)
 					ran++;
 					per_kind[kinds[i]]++;
 					prof_add(pc);
+					Dl_info where;
+					if (prof_malloc_base != NULL && dladdr((void *)(uintptr_t)pc, &where) &&
+					    (where.dli_fbase == prof_malloc_base || where.dli_fbase == prof_platform_base)) {
+						prof_walk(threads[i]);
+					}
 				} else {
 					prof_wait(pc);
 				}
@@ -3107,6 +3250,8 @@ profile_thread(void *unused)
 			prof_report(samples, running, per_kind, count);
 		} else {
 			memset(prof_slots, 0, sizeof(prof_slots));      /* idle: nothing worth a log line */
+			memset(prof_callers, 0, sizeof(prof_callers));
+			prof_alloc_samples = 0;
 			memset(prof_waits, 0, sizeof(prof_waits));
 			prof_dropped = 0;
 		}

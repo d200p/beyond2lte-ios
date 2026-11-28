@@ -76,6 +76,14 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	setTimeRemaining(remaining >= 0 ? remaining : 0);
 	setNumber("AvgTimeToEmpty", s->minutes_to_empty >= 0 ? s->minutes_to_empty : 65535);
 	setNumber("AvgTimeToFull", s->minutes_to_full >= 0 ? s->minutes_to_full : 65535);
+	/* Boot 93: iOS showed 11 % all afternoon on a charger while this read 45,
+	 * 85, then 100 %: it kept the reading made when the source was published.
+	 * Apple's own AppleSmartBattery stamps every reading (UpdateTime, in
+	 * seconds); a source whose stamp never moves looks stale. */
+	clock_sec_t secs = 0;
+	clock_usec_t usecs = 0;
+	clock_get_calendar_microtime(&secs, &usecs);
+	setNumber("UpdateTime", (int64_t)secs, 64);
 	updateStatus();
 }
 

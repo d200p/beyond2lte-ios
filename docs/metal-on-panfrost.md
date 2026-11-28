@@ -1039,3 +1039,27 @@ and Wi-Fi mode 22 were overwritten. 55 % of what remained was
 seconds), 13 % the PC sampler, 12 % the input line. At rest the PC sampler
 now writes one line, and the input line comes every 2 minutes instead of
 every 10 s.
+
+### Boot 93 (build 87): the stalls are not ours
+
+The whole 4.4-hour session fitted in the log this time. 36 gaps of 0.5 s or
+more came without a command buffer, and in most of them this layer did
+little: 7065 ms with no work at all, 3253 ms with 144 ms of pipelines,
+3118 ms with 13 ms. A few gaps were half pipelines (873 of 1648 ms):
+`fixed_vert_lph_gen` + `fixed_frag_lph_cpf` pipelines took 200-340 ms of
+this layer's passes each time, and `fixed_frag_lph_cph` translations about
+260 ms. During the long gaps the render thread mostly waited in its run
+loop, yet backboardd used 68 % of a CPU, its profile 35-65 % in
+`libsystem_malloc`. There was no GPU fault and no refused buffer object
+(peak 569 MB), and no backboardd crash.
+
+The user saw small glitches again. In a screenshot the home screen's
+"Cerca" label was drawn as repeated bands of its first rows. Boots 89-91 had
+had none; build 86 had made textures the CPU fills linear. They are now
+16x16 u-interleaved (explicit modifier), still without AFBC. iOS showed the
+battery at 11 % all afternoon on a charger while B2LBattery read 45, 85,
+then 100 %; the source now stamps `UpdateTime` at every reading.
+
+Added: the profiler in backboardd walks the frame records of every sample
+in the allocator (thread suspended, `vm_read_overwrite`). It logs the direct
+callers, and the first code outside the system libraries, as image+offset.

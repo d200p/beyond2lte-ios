@@ -1276,7 +1276,11 @@ wifi_host_var(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
     wifi_put(e + 4, 0xfffe, 4);                 /* DHD_IOCTL_REQ_PKTID */
     wifi_put(e + 8, cmd, 4);
     wifi_put(e + 12, item - 7, 2);              /* trans_id */
-    wifi_put(e + 14, length, 2);
+    /* input_buf_len, output_buf_len. Boot 93: "cap" asked in 2048 bytes got
+     * no completion at all, and modes 21 to 23 stopped there. DHD never sends
+     * more than MSGBUF_IOCTL_MAX_RQSTLEN (1536) of input; the answer may be
+     * longer. */
+    wifi_put(e + 14, length < 1536u ? length : 1536u, 2);
     wifi_put(e + 16, length, 2);
     wifi_put(e + 24, (uint32_t)in, 4);
     wifi_put(e + 28, (uint32_t)(in >> 32), 4);
