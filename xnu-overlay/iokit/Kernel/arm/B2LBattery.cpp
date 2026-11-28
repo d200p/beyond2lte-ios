@@ -153,7 +153,7 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	 * AppleRawExternalConnected, ChargerData's NotChargingReason and
 	 * AdapterDetails' FamilyCode and Watts, none of which this published.
 	 * The charger's input is not measured, so the adapter is a dedicated
-	 * USB charging port (kIOPSFamilyCodeUSBChargingPortDedicated) of 10 W
+	 * USB charging port (kIOPSFamilyCodeUSBChargingPortDedicated) of 15 W (the user's choice)
 	 * while one is connected, and FamilyCode 0 (disconnected) otherwise. */
 	setBool("AppleRawExternalConnected", s->external);
 	OSDictionary *charger = OSDictionary::withCapacity(3);
@@ -167,7 +167,7 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	OSDictionary *adapter = OSDictionary::withCapacity(3);
 	if (adapter) {
 		dictNumber(adapter, "FamilyCode", s->external ? (int64_t)(int32_t)0xe0004004u : 0);
-		dictNumber(adapter, "Watts", s->external ? 10 : 0);
+		dictNumber(adapter, "Watts", s->external ? 15 : 0);
 		adapter->setObject("IsWireless", kOSBooleanFalse);
 		setPSObject("AdapterDetails", adapter);
 		adapter->release();

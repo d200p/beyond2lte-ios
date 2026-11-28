@@ -1143,5 +1143,5 @@ now published:
 
 - the raw connection;
 - `NotChargingReason` 0, with the charging current and voltage;
-- while a charger is connected, a dedicated USB charging port of 10 W
+- while a charger is connected, a dedicated USB charging port of 15 W
   (family code `0xe0004004`), and family code 0 otherwise.
