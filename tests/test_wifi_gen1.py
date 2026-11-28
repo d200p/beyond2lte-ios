@@ -2120,17 +2120,20 @@ int main(void) {
         wifi_name_verdicts((const uint8_t *)"", 0, rec, 8, v);
         assert(!v[0] && !v[1] && !v[2] && !v[3]);
     }
-    for (unsigned fault = 0; fault <= 5; fault++) {
+    /* fault 6 (boot 96): the record spells the name in other letter case; the network's own spelling joins */
+    for (unsigned fault = 0; fault <= 6; fault++) {
         mode = 23;
         reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
         firmware_fixture_clm();
-        if (fault != 2) firmware_fixture_join("ModelNet", "model passphrase");
+        if (fault != 2) firmware_fixture_join(fault == 6 ? "MODELNET" : "ModelNet", "model passphrase");
         if (fault == 3) firmware_fault = 12;
         host13_fault = 0; firmware_mac_mode = 2; j23_fault = fault;
         b2l_pbkdf2_sha1((const uint8_t *)"model passphrase", 16, (const uint8_t *)"ModelNet", 8, 4096, j23_pmk, 32);
         b2l_wifi_diag_start();
         if (fault != 3) verify_quiet();     /* fault 3: the whole private input refused, before any MMIO */
         assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase") && !strstr(logs, "aa:bb"));
+        assert(!strstr(logs, "MODELNET"));
+        assert(!strstr(logs, "only ignoring letter case") == (fault != 6));
         if (fault == 3) {
             assert(!strstr(logs, "private join record verified") && !strstr(logs, "mode 2"));
             continue;

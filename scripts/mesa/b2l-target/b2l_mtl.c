@@ -277,6 +277,7 @@ struct b2l_mtl_device {
 	unsigned long state_set, state_skipped;         /* for execute_summary */
 	uint64_t draw_us, draw_vbo_us, linear_us;       /* M4 (boot 86): where encoding goes */
 	unsigned linear_uploads, linear_unchanged, linear_writebacks;
+	unsigned linear_most;           /* boot 96: the most textures on buffers one command buffer used */
 	/* M4: pipelines kept by their functions and descriptor (render_pipeline_new). */
 	struct kept_pipeline {
 		unsigned char sha1[20];
@@ -4902,8 +4903,16 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 }
 
 /* M4: the textures on buffers (texture_from_buffer) a command buffer uses, at
- * most LINEAR_MAX, and which of them it may write. */
-#define LINEAR_MAX 16
+ * most LINEAR_MAX, and which of them it may write.
+ *
+ * Boot 96: the limit was 16, and the textures past it were silently not
+ * filled. Core Animation draws text from a8 textures on buffers; a settings
+ * page has more than 16 labels in one command buffer, and the labels past
+ * the limit showed what the buffer held when their texture was made, other
+ * glyphs, as noise ("Temperatura", "Formato numerico", a Control Center
+ * icon). Now 1024, and any still past it are counted (linear_skipped). */
+#define LINEAR_MAX 1024
+static unsigned linear_skipped;
 static unsigned
 linear_collect(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_texture **list, bool *written)
 {
@@ -4952,6 +4961,7 @@ linear_collect(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_texture **list, bool *w
 			}
 			if (at == n) {
 				if (n == LINEAR_MAX) {
+					__atomic_add_fetch(&linear_skipped, 1, __ATOMIC_RELAXED);
 					continue;
 				}
 				list[n] = used[j];
@@ -5001,10 +5011,12 @@ execute_summary(struct b2l_mtl_device *dev, uint64_t encode_us, uint64_t wait_us
 	    (unsigned long long)(encode_total / 1000), (unsigned long long)(encode_max / 1000),
 	    (unsigned long long)(wait_total / 1000), (unsigned long long)(wait_max / 1000), draws_total, ops_total, slow);
 	b2l_drm_note("mtl M4: ... state calls %lu made, %lu skipped; draws %llu ms, of which Panfrost's draw_vbo %llu ms; "
-	    "textures on buffers %llu ms (%u copied in, %u unchanged, %u written back)",
+	    "textures on buffers %llu ms (%u copied in, %u unchanged, %u written back, %u past the limit, %u at most in "
+	    "one command buffer)",
 	    dev->state_set, dev->state_skipped, (unsigned long long)(dev->draw_us / 1000),
 	    (unsigned long long)(dev->draw_vbo_us / 1000), (unsigned long long)(dev->linear_us / 1000), dev->linear_uploads,
-	    dev->linear_unchanged, dev->linear_writebacks);
+	    dev->linear_unchanged, dev->linear_writebacks, __atomic_exchange_n(&linear_skipped, 0, __ATOMIC_RELAXED),
+	    dev->linear_most);
 	char alive[160];
 	alive_say(alive, sizeof(alive));
 	b2l_drm_note("mtl M4: ... replaceRegion %llu times, %llu MB in %llu ms; alive: %s",
@@ -5013,7 +5025,7 @@ execute_summary(struct b2l_mtl_device *dev, uint64_t encode_us, uint64_t wait_us
 	    (unsigned long long)(__atomic_exchange_n(&upload_us, 0, __ATOMIC_RELAXED) / 1000), alive);
 	dev->state_set = dev->state_skipped = 0;
 	dev->draw_us = dev->draw_vbo_us = dev->linear_us = 0;
-	dev->linear_uploads = dev->linear_unchanged = dev->linear_writebacks = 0;
+	dev->linear_uploads = dev->linear_unchanged = dev->linear_writebacks = dev->linear_most = 0;
 	encode_total = wait_total = encode_max = wait_max = 0;
 	count = draws_total = slow = ops_total = 0;
 }
@@ -5109,6 +5121,9 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	struct b2l_mtl_texture *linear[LINEAR_MAX];
 	bool linear_written[LINEAR_MAX];
 	const unsigned linears = linear_collect(cb, linear, linear_written);
+	if (linears > dev->linear_most) {
+		dev->linear_most = linears;
+	}
 	for (unsigned i = 0; i < linears; i++) {
 		linear_sync(linear[i], false);
 	}

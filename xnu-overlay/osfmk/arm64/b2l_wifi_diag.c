@@ -1649,6 +1649,10 @@ struct wifi_scan {
     unsigned compared;                  /* boot 95: networks compared with the record's name, as verdicts */
     int target_rssi;
     uint8_t target_bssid[6], target_rsn[64];
+    /* boot 96: the network's own name (it may differ from the record's in
+     * letter case only), and whether it matched exactly */
+    uint8_t target_ssid[32];
+    unsigned target_ssid_len, target_exact;
     int rssi_min, rssi_max;
     uint32_t final_status, channels[8];
     uint8_t seen[48][6];
@@ -1760,11 +1764,25 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
                 v[3] ? "a similar start" : "no similar start");
         }
     }
-    if (wifi_join && bi[18] == wifi_join[8] && !memcmp(bi + 19, wifi_join + 12, wifi_join[8]) &&
-        (!s->target || rssi > s->target_rssi)) {
+    /* Boot 96: the user's router was heard at -67 dBm, its name equal to the
+     * record's only ignoring letter case, so there was no join. A name equal
+     * ignoring case is taken too, and the network's own spelling is used for
+     * the join and the PMK (the passphrase's salt); an exact match is
+     * preferred over one, then the stronger signal. */
+    unsigned exact = wifi_join && bi[18] == wifi_join[8] && !memcmp(bi + 19, wifi_join + 12, wifi_join[8]);
+    unsigned nocase = exact;
+    for (unsigned i = 0; !nocase && wifi_join && bi[18] == wifi_join[8] && i <= wifi_join[8]; i++) {
+        if (i == wifi_join[8]) nocase = 1;
+        else if (wifi_lower(bi[19 + i]) != wifi_lower(wifi_join[12 + i])) break;
+    }
+    if (nocase && (!s->target || (exact && !s->target_exact) ||
+        (exact == s->target_exact && rssi > s->target_rssi))) {
         /* wl_bss_info_t: ie_offset at 116, ie_length at 120; the RSN element (48) */
         const unsigned size = wifi_le32(bi + 4), ie_off = bi[116] | bi[117] << 8, ie_len = wifi_le32(bi + 120);
         s->target = 1;
+        s->target_exact = exact;
+        s->target_ssid_len = bi[18];
+        memcpy(s->target_ssid, bi + 19, bi[18]);
         s->target_chanspec = chanspec;
         s->target_rssi = rssi;
         s->target_rsn_len = 0;
@@ -2365,8 +2383,11 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     }
     /* The PMK: 64 hex digits as they are, else PBKDF2 of the passphrase with the name. */
     uint8_t ssid[32], pass[64];
-    const unsigned sl = wifi_join[8], pl = wifi_join[9];
-    memcpy(ssid, wifi_join + 12, sl);
+    const unsigned sl = s->target_ssid_len, pl = wifi_join[9];
+    memcpy(ssid, s->target_ssid, sl);
+    if (!s->target_exact)
+        wlog("mode 23: the network's name equals the record's only ignoring letter case; its own spelling is used "
+            "for the join and the PMK\n");
     memcpy(pass, wifi_join + 44, pl);
     uint64_t t0 = mach_absolute_time(), ns = 0;
     if (pl == 64) {

@@ -1155,3 +1155,13 @@ chooses an NVRAM) and logs its board type and revision. The NVRAM attached
 is semco CS01 (`0x088f`/`0x1300`). Murata 1RH es43 (`0x0891`/`0x1101`) is the
 other B1 NVRAM in the vendor image. The two differ only in RF calibration
 (PA parameters, RSSI deltas, per-rate power), 119 keys in all.
+
+### Boot 96 (build 90): the name differs in letter case
+
+Two networks were heard with a name equal to the record's only when letter
+case is ignored: channel 6 at -67 dBm and channel 50 at -68 dBm, the user's
+router on both bands. An exact match is still preferred, but a name that is
+equal ignoring case is now taken too. The network's own spelling is then
+used for `WLC_SET_SSID` and as the PBKDF2 salt of the PMK, and the log says
+so without giving either name. The gen1 model joins a network whose name the
+record spells in capitals. `cisdump` answered -23 (unsupported).

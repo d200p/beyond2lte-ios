@@ -1145,3 +1145,19 @@ now published:
 - `NotChargingReason` 0, with the charging current and voltage;
 - while a charger is connected, a dedicated USB charging port of 15 W
   (family code `0xe0004004`), and family code 0 otherwise.
+
+### Boot 96 (build 90): the battery rises; labels past 16
+
+This was the second start of the same Mesa build, so 27 translations were
+read from the disk cache. The first swipe's gap was 858 ms, with 15
+pipelines made in 734 ms, and the user felt about one second only on the
+first swipe after a reboot. With the charger keys published, the battery
+level in iOS now rises on a charger.
+
+Some labels and one Control Center icon were drawn as noise, rows of what
+looked like other glyphs: in Settings, the "Temperatura" label and the value
+of "Formato numerico". Core Animation draws text from a8 textures on
+buffers, and `linear_collect` filled at most 16 of them per command buffer
+(`LINEAR_MAX`). The others kept what the buffer held when their texture was
+made. The limit is now 1024. The 600-buffer summary gives how many textures
+went past it and the most that one command buffer used.
