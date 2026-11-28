@@ -105,11 +105,56 @@ def test_kernel():
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include "b2l_wifi_crypto.h"
 #include "b2l_wifi_phy_data.h"
+#include "wifi_firmware_fixture.h"
 typedef uintptr_t vm_offset_t;
 typedef unsigned long vm_size_t;
 #define VM_WIMG_IO 0x66
 #define NSEC_PER_MSEC 1000000u
+#define NSEC_PER_SEC 1000000000u
+/* S10 port: mode 11 runs in a kernel thread; these never start one. */
+#define KERN_SUCCESS 0
+typedef int kern_return_t;
+typedef int wait_result_t;
+typedef struct host_thread *thread_t;
+typedef void (*thread_continue_t)(void *, wait_result_t);
+static unsigned thread_starts;
+static kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *out) {
+    (void)fn; (void)arg; (void)out; thread_starts++; assert(0); return 1;
+}
+static void thread_deallocate(thread_t thread) { (void)thread; assert(0); }
+void read_frandom(void *p, unsigned n) { (void)p; (void)n; assert(0); }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { (void)t; (void)ns; assert(0); }
+/* S10 port, mode 13's host memory, cache and RAM checks: never reached here. */
+typedef unsigned ppnum_t;
+typedef uint64_t addr64_t;
+typedef void *pmap_t;
+typedef void *vm_map_t;
+#define PAGE_SIZE 16384u
+#define PAGE_MASK 16383u
+#define PAGE_SHIFT 14
+#define KMA_DATA 1u
+#define KMA_ZERO 2u
+#define KMA_PERMANENT 4u
+#define VM_KERN_MEMORY_IOKIT 1
+#define ptoa_64(p) ((uint64_t)(p) << PAGE_SHIFT)
+static vm_map_t kernel_map;
+static pmap_t kernel_pmap;
+static kern_return_t kmem_alloc_contig(vm_map_t map, vm_offset_t *va, vm_size_t size, vm_offset_t mask,
+    ppnum_t max, ppnum_t pmask, unsigned flags, int tag) {
+    (void)map; (void)va; (void)size; (void)mask; (void)max; (void)pmask; (void)flags; (void)tag;
+    assert(0); return 1;
+}
+ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va) { (void)pmap; (void)va; assert(0); return 0; }
+static void CleanPoC_DcacheRegion(vm_offset_t va, unsigned long size) { (void)va; (void)size; assert(0); }
+static void FlushPoC_DcacheRegion(vm_offset_t va, unsigned long size) { (void)va; (void)size; assert(0); }
+struct b2l_ram_range { uint64_t base, size; };
+static struct b2l_ram_range b2l_owned_ram[1];
+static unsigned b2l_owned_ram_count;
+static int b2l_ram_contains_range(const struct b2l_ram_range *r, unsigned n, uint64_t pa, uint64_t size) {
+    (void)r; (void)n; (void)pa; (void)size; assert(0); return 0;
+}
 static _Alignas(16384) uint32_t memory[5][4096];
 static const uintptr_t physical[] = {0x15860000, 0x10430000, 0x13c40000, 0x13c00000, 0x13ed0000};
 static unsigned maps, unmapped, reads, fail_map;
@@ -200,10 +245,15 @@ static void reset(int requested, unsigned fail) {
     memset(memory, 0, sizeof(memory)); memset(logs, 0, sizeof(logs));
 }
 int main(void) {
-    const int disabled[] = {-1, 0, 7, 8, -2};
+    const int disabled[] = {-1, 0, 24, 25, -2};
     for (unsigned i = 0; i < sizeof(disabled)/sizeof(disabled[0]); i++) {
         reset(disabled[i], 0); b2l_wifi_diag_start();
         assert(!maps && !reads && !writes && !unmapped && strstr(logs, "disabled"));
+    }
+    /* Modes 10 to 23 need the staged private input before any MMIO or thread. */
+    for (int m = 10; m <= 23; m++) {
+        reset(m, 0); b2l_wifi_diag_start();
+        assert(!maps && !reads && !writes && !thread_starts && strstr(logs, "firmware input absent/invalid"));
     }
     for (unsigned i = 1; i <= 4; i++) {
         reset(1, i); b2l_wifi_diag_start();
@@ -300,7 +350,7 @@ int main(void) {
         compiler = shlex.split(os.environ.get('CC', 'cc'))
         subprocess.run(compiler + ['-std=c11', '-Wall', '-Wextra', '-Werror',
                                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-                                   '-I', str(REPO / 'xnu-overlay/osfmk/arm64'),
+                                   '-I', str(REPO / 'xnu-overlay/osfmk/arm64'), '-I', str(REPO / 'tests'),
                                    str(path), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 

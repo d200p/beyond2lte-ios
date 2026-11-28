@@ -17,6 +17,8 @@
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <sys/proc.h>
+#include <libkern/OSAtomic.h>
 #include <arm64/b2l_diag.h>
 #include "b2l_battery_model.h"
 
@@ -35,10 +37,71 @@ class AppleSmartBattery : public IOPMPowerSource {
 	OSDeclareDefaultStructors(AppleSmartBattery);
 	void setNumber(const char *key, int64_t value, unsigned bits = 32);
 	void setBool(const char *key, bool value);
+	void setPSObject(const char *key, OSObject *value);
+	static void dictNumber(OSDictionary *d, const char *key, int64_t value);
+	/* Boot 94: iOS still showed the 59 % read at publication while this
+	 * read 60, then 61, up to 100 %, with UpdateTime moving. Who reads the
+	 * properties, who registered for the messages, and what messageClients
+	 * answered, so the next log says which side stops. */
+	mutable volatile SInt32 reads, interests, messages, lastMessageResult;
+	mutable char lastReader[24];
 public:
 	void apply(const struct b2l_battery_state *s);
+	using IOService::registerInterest;
+	IONotifier *registerInterest(const OSSymbol *typeOfInterest, IOServiceInterestHandler handler, void *target,
+	    void *ref = NULL) APPLE_KEXT_OVERRIDE;
+	bool serializeProperties(OSSerialize *s) const APPLE_KEXT_OVERRIDE;
+	IOReturn messageClients(UInt32 type, void *argument = NULL, vm_size_t argSize = 0) APPLE_KEXT_OVERRIDE;
+	void readers(char *out, size_t size);
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource);
+
+IONotifier *
+AppleSmartBattery::registerInterest(const OSSymbol *typeOfInterest, IOServiceInterestHandler handler, void *target,
+    void *ref)
+{
+	char name[24] = "?";
+	proc_selfname(name, sizeof(name));
+	IONotifier *n = IOService::registerInterest(typeOfInterest, handler, target, ref);
+	const SInt32 k = OSIncrementAtomic(&interests) + 1;
+	if (k <= 8) {
+		b2l_diag_record("B2L BATTERY: interest %d registered by %s (pid %d, %s): %s\n", (int)k, name,
+		    proc_selfpid(), typeOfInterest ? typeOfInterest->getCStringNoCopy() : "?", n ? "ok" : "refused");
+	}
+	return n;
+}
+
+bool
+AppleSmartBattery::serializeProperties(OSSerialize *s) const
+{
+	char name[24] = "?";
+	proc_selfname(name, sizeof(name));
+	snprintf(lastReader, sizeof(lastReader), "%s", name);
+	const SInt32 k = OSIncrementAtomic(&reads) + 1;
+	if (k <= 3) {
+		b2l_diag_record("B2L BATTERY: properties read by %s (pid %d), read %d\n", name, proc_selfpid(), (int)k);
+	}
+	return IOPMPowerSource::serializeProperties(s);
+}
+
+IOReturn
+AppleSmartBattery::messageClients(UInt32 type, void *argument, vm_size_t argSize)
+{
+	const IOReturn r = IOPMPowerSource::messageClients(type, argument, argSize);
+	OSIncrementAtomic(&messages);
+	lastMessageResult = (SInt32)r;
+	return r;
+}
+
+/* Since the last call: properties read N times (last by whom), messages sent
+ * and the last one's result, interests registered in all. */
+void
+AppleSmartBattery::readers(char *out, size_t size)
+{
+	const SInt32 n = OSBitAndAtomic(0, (volatile UInt32 *)&reads), m = OSBitAndAtomic(0, (volatile UInt32 *)&messages);
+	snprintf(out, size, "read %d times since (last by %s), %d messages (last 0x%x), %d interests", (int)n,
+	    n ? lastReader : "nobody", (int)m, (unsigned)lastMessageResult, (int)interests);
+}
 
 void
 AppleSmartBattery::setNumber(const char *key, int64_t value, unsigned bits)
@@ -76,7 +139,58 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	setTimeRemaining(remaining >= 0 ? remaining : 0);
 	setNumber("AvgTimeToEmpty", s->minutes_to_empty >= 0 ? s->minutes_to_empty : 65535);
 	setNumber("AvgTimeToFull", s->minutes_to_full >= 0 ? s->minutes_to_full : 65535);
+	/* Boot 93: iOS showed 11 % all afternoon on a charger while this read 45,
+	 * 85, then 100 %: it kept the reading made when the source was published.
+	 * Apple's own AppleSmartBattery stamps every reading (UpdateTime, in
+	 * seconds); a source whose stamp never moves looks stale. */
+	clock_sec_t secs = 0;
+	clock_usec_t usecs = 0;
+	clock_get_calendar_microtime(&secs, &usecs);
+	setNumber("UpdateTime", (int64_t)secs, 64);
+	/* Boot 95: powerd registered, got every message and read the
+	 * properties after each change, and iOS's level still fell but never
+	 * rose on a charger: iOS did not take it for one. powerd (23G90) reads
+	 * AppleRawExternalConnected, ChargerData's NotChargingReason and
+	 * AdapterDetails' FamilyCode and Watts, none of which this published.
+	 * The charger's input is not measured, so the adapter is a dedicated
+	 * USB charging port (kIOPSFamilyCodeUSBChargingPortDedicated) of 15 W (the user's choice)
+	 * while one is connected, and FamilyCode 0 (disconnected) otherwise. */
+	setBool("AppleRawExternalConnected", s->external);
+	OSDictionary *charger = OSDictionary::withCapacity(3);
+	if (charger) {
+		dictNumber(charger, "NotChargingReason", 0);
+		dictNumber(charger, "ChargingCurrent", s->charging && s->avg_milliamps > 0 ? s->avg_milliamps : 0);
+		dictNumber(charger, "ChargingVoltage", s->millivolts);
+		setPSObject("ChargerData", charger);
+		charger->release();
+	}
+	OSDictionary *adapter = OSDictionary::withCapacity(3);
+	if (adapter) {
+		dictNumber(adapter, "FamilyCode", s->external ? (int64_t)(int32_t)0xe0004004u : 0);
+		dictNumber(adapter, "Watts", s->external ? 15 : 0);
+		adapter->setObject("IsWireless", kOSBooleanFalse);
+		setPSObject("AdapterDetails", adapter);
+		adapter->release();
+	}
 	updateStatus();
+}
+
+void
+AppleSmartBattery::dictNumber(OSDictionary *d, const char *key, int64_t value)
+{
+	OSNumber *n = OSNumber::withNumber((unsigned long long)value, 32);
+	if (n) {
+		d->setObject(key, n);
+		n->release();
+	}
+}
+
+void
+AppleSmartBattery::setPSObject(const char *key, OSObject *value)
+{
+	const OSSymbol *k = OSSymbol::withCString(key);
+	if (k) setPSProperty(k, value);
+	OSSafeReleaseNULL(k);
 }
 
 void
@@ -97,6 +211,10 @@ class B2LBattery : public IOService {
 	unsigned failures, logs, transferLogs, keepAliveLogs;
 	struct b2l_battery_state last;
 	bool published, keepAlive;
+public:
+	volatile bool halting;          /* the power-off path owns the bus: the poll stands down */
+	void haltKick();
+private:
 
 	uint32_t r(unsigned off) { uint32_t v = *(volatile uint32_t *)(i2c + off); __asm__ volatile("dmb oshld" ::: "memory"); return v; }
 	void w(unsigned off, uint32_t v) { *(volatile uint32_t *)(i2c + off) = v; __asm__ volatile("dsb oshst" ::: "memory"); }
@@ -288,6 +406,11 @@ B2LBattery::sample()
 			    s.percent, s.millivolts, s.milliamps, s.avg_milliamps, s.remaining_mah, s.full_mah,
 			    s.design_mah, s.temp_valid ? s.temp_centi_c : 0, s.cycles, s.external, s.charging, s.full,
 			    raw.charger_ok, raw.int_ok, raw.details00, raw.details01);
+			if (published) {
+				char who[160];
+				battery->readers(who, sizeof(who));
+				b2l_diag_record("B2L BATTERY: since the last change: %s\n", who);
+			}
 		}
 	}
 	last = s;
@@ -303,8 +426,45 @@ B2LBattery::sample()
 void
 B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 {
+	if (((B2LBattery *)owner)->halting) {
+		return;                 /* powered off on a charger: B2LPower kicks the charger */
+	}
 	((B2LBattery *)owner)->sample();
 	sender->setTimeoutMS(B2L_BAT_POLL_MS);
+}
+
+/*
+ * 2026-11-16: "off" while a charger keeps the phone powered (B2LPower.cpp):
+ * the MAX77705 stops charging when its watchdog is not kicked, so the
+ * power-off path kicks it, and restores charging if it had expired, the
+ * poll's own way. Polled I2C only (IODelay), no sleeping.
+ */
+static B2LBattery *gB2LBatteryForHalt;
+
+void
+B2LBattery::haltKick()
+{
+	uint8_t c[3];
+	if (i2c != NULL && readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3)) {
+		chargerKeepAlive(c[0], c[2]);
+	}
+}
+
+/* Stops the poll; the caller waits out a transfer in flight before the kicks. */
+extern "C" void
+b2l_battery_halt_begin(void)
+{
+	if (gB2LBatteryForHalt != NULL) {
+		gB2LBatteryForHalt->halting = true;
+	}
+}
+
+extern "C" void
+b2l_battery_halt_kick(void)
+{
+	if (gB2LBatteryForHalt != NULL && gB2LBatteryForHalt->halting) {
+		gB2LBatteryForHalt->haltKick();
+	}
 }
 
 bool
@@ -330,6 +490,7 @@ B2LBattery::start(IOService *provider)
 	loop = IOWorkLoop::workLoop();
 	timer = IOTimerEventSource::timerEventSource(this, &B2LBattery::poll);
 	if (!loop || !timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
+	if (keepAlive) gB2LBatteryForHalt = this;
 	timer->setTimeoutMS(1);
 	return true;
 }

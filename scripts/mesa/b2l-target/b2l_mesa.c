@@ -23,13 +23,19 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/driconf.h"
+#include "util/disk_cache.h"
+#include "util/u_math.h"
 #include "util/xmlconfig.h"
 #include "glapi/glapi.h"
 #include "main/dispatch.h"
 #include "panfrost/drm/panfrost_drm_public.h"
 #include "panfrost/pan_public.h"
+#include <errno.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <unistd.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include "frontend/winsys_handle.h"
 #include "drm-uapi/drm_fourcc.h"
@@ -37,6 +43,8 @@
 #include "b2l_drm.h"
 
 #define B2L_EXPORT __attribute__((visibility("default")))
+/* M4: Panfrost's disk shader cache (b2l_fscreen). */
+#define B2L_SHADER_CACHE_DIR "/private/var/tmp/b2l-mesa-cache"
 
 B2L_EXPORT int b2l_mesa_probe(void);
 #define PROBE_SIZE 64
@@ -96,6 +104,27 @@ fscreen_get_param(struct pipe_frontend_screen *fscreen, enum st_manager_param pa
 	return 0;
 }
 
+/*
+ * M4 (boot 87): the disk cache's first directory, /private/var/tmp, is emptied
+ * at each boot (the probe found nothing a restart after storing). The first
+ * of these the process can make and write: the mobile user's caches (Core
+ * Animation's processes run as uid 501), /private/var/db, then
+ * /private/var/tmp (one boot only).
+ */
+static const char *
+shader_cache_dir(void)
+{
+	static const char *const dirs[] = {
+		"/private/var/mobile/Library/Caches/b2l-mesa-cache", "/private/var/db/b2l-mesa-cache", B2L_SHADER_CACHE_DIR,
+	};
+	for (unsigned i = 0; i < ARRAY_SIZE(dirs); i++) {
+		if ((mkdir(dirs[i], 0755) == 0 || errno == EEXIST) && access(dirs[i], W_OK) == 0) {
+			return dirs[i];
+		}
+	}
+	return NULL;
+}
+
 /* The screen, once per process (for the EAGL layer, b2l_eagl.c; the probe
  * makes its own). */
 struct pipe_frontend_screen *b2l_fscreen(void);
@@ -112,6 +141,15 @@ b2l_fscreen(void)
 	}
 	driParseOptionInfo(&b2l.info, pan_driconf, ARRAY_SIZE(pan_driconf));
 	struct pipe_screen_config config = { false, &b2l.options, &b2l.info };
+	/* M4 (boot 83): Panfrost's disk shader cache (patch_pan_disk_cache.py),
+	 * where backboardd can write (its Metal start marker lives there too) and
+	 * what outlives a boot; Mesa makes the directory. The probe's screens
+	 * turn it off for themselves. */
+	const char *cache_dir = shader_cache_dir();
+	if (cache_dir != NULL) {
+		setenv("MESA_SHADER_CACHE_DIR", cache_dir, 0);
+	}
+	setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
 	struct pipe_screen *screen = panfrost_drm_screen_create(b2l.fd, &config);
 	if (screen == NULL) {
 		b2l_drm_note("mesa: panfrost screen creation failed");
@@ -120,6 +158,35 @@ b2l_fscreen(void)
 	b2l.fscreen.screen = screen;
 	b2l.fscreen.get_param = fscreen_get_param;
 	b2l_drm_note("mesa: screen %s / %s", screen->get_name(screen), screen->get_vendor(screen));
+	struct disk_cache *dc = screen->get_disk_shader_cache != NULL ? screen->get_disk_shader_cache(screen) : NULL;
+	const char *dir = getenv("MESA_SHADER_CACHE_DIR");
+	b2l_drm_note("mesa: disk shader cache %s, %s (%s)", dc != NULL ? "on" : "OFF", dir != NULL ? dir : "no directory",
+	    dir != NULL && access(dir, W_OK) == 0 ? "writable" : "not writable or not there");
+	if (dc != NULL) {
+		/* M4 (boot 85): whether what a start stores is read by a later one,
+		 * whatever Panfrost's keys do: the boot and process of the last start,
+		 * read, then this start's stored in their place. */
+		static const char probe[] = "b2l: disk cache probe";
+		cache_key key;
+		disk_cache_compute_key(dc, probe, sizeof(probe), &key[0]);
+		size_t size = 0;
+		char *before = disk_cache_get(dc, key, &size);
+		/* boot 87: the clock starts at 1970 at every boot, so a boot is
+		 * named by its session UUID */
+		char boot[48] = "?";
+		size_t boot_size = sizeof(boot);
+		sysctlbyname("kern.bootsessionuuid", boot, &boot_size, NULL, 0);
+		boot[sizeof(boot) - 1] = 0;
+		char now[112];
+		int n = snprintf(now, sizeof(now), "boot %.8s, %s %d", boot, getprogname(), (int)getpid());
+		b2l_drm_note("mesa: disk cache probe: %s%.*s; this start is boot %.8s", before != NULL ?
+		    "read back what an earlier start stored: " : "nothing read back (none stored before, or not found)",
+		    before != NULL ? (int)MIN2(size, 80) : 0, before != NULL ? before : "", boot);
+		free(before);
+		if (n > 0) {
+			disk_cache_put(dc, key, now, (size_t)n + 1, NULL);
+		}
+	}
 	return &b2l.fscreen;
 }
 
@@ -642,6 +709,7 @@ b2l_mesa_probe(void)
 		}
 	}
 	unsetenv("PAN_MESA_DEBUG");
+	unsetenv("MESA_SHADER_CACHE_DISABLE");      /* M4: only the probe's screens */
 	unsetenv("B2L_DRM_FLUSH");
 	unsetenv("B2L_DRM_DUMP");
 	unsetenv("B2L_IDVS");

@@ -1,0 +1,5335 @@
+// SPDX-License-Identifier: MIT
+/*
+ * S10 port: Metal milestone M2a (docs/metal-on-panfrost.md), the Mesa half of
+ * the Metal driver: what B2LMetal.bundle (userspace/b2l-metal.c) asks for,
+ * made of Gallium objects on Panfrost (b2l_mtl.h is the interface).
+ *
+ *   device      the process's Panfrost screen (b2l_fscreen, shared with the
+ *               EAGL layer) and a pipe_context of its own, used under its lock
+ *   buffer      a pipe buffer mapped once, persistently, for -contents
+ *   texture     a pipe texture, or an IOSurface imported as the EAGL layer
+ *               imports one (resource_from_handle on a B2LMali surface fd)
+ *   sampler, depth-stencil   their CSOs
+ *   library     a .metallib read by HakiOS's AIR frontend (src/compiler/air)
+ *   function    one of its entries and the constants given to it, translated
+ *               to NIR when a pipeline first needs it
+ *   pipeline    both functions, fragment inputs linked to vertex outputs by
+ *               the name Metal links them by, the half-pixel position, driver
+ *               locations, then Panfrost's own shader CSOs (which compile the
+ *               default variant at once), the blend and vertex element CSOs
+ *   command buffer   a list of commands executed in order by cmdbuf_execute:
+ *               render passes (framebuffer, load actions as clears), buffer and
+ *               texture copies and fills. M2a draws nothing yet.
+ *
+ * B2LMali runs each job to its end before the submission returns (b2l_drm.c),
+ * so a flush with a fence is the GPU's whole work for a command buffer.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <mach/mach_time.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurfaceRef.h>
+
+#include "pipe/p_context.h"
+#include "pipe/p_defines.h"
+#include "pipe/p_screen.h"
+#include "pipe/p_state.h"
+#include "frontend/api.h"
+#include "frontend/winsys_handle.h"
+#include "drm-uapi/drm_fourcc.h"
+#include "util/format/u_format.h"
+#include "util/ralloc.h"
+#include "util/u_atomic.h"
+#include "util/box.h"
+#include "util/u_dynarray.h"
+#include "util/u_inlines.h"
+#include "util/u_math.h"
+#include "util/os_time.h"
+#include "util/bitscan.h"
+#include "util/half_float.h"
+#include "util/u_sampler.h"
+#include "util/u_upload_mgr.h"
+#include "util/u_gen_mipmap.h"
+#include "util/macros.h"
+#include "util/blob.h"
+#include "util/mesa-sha1.h"
+#include "util/disk_cache.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_serialize.h"
+#include "compiler/nir/nir_builder.h"
+#include "nir_air.h"
+#include "b2l_drm.h"
+#include "b2l_mtl.h"
+
+#define B2L_EXPORT __attribute__((visibility("default")))
+
+B2L_EXPORT const struct b2l_mtl_api *b2l_mtl_api(uint32_t version);
+
+/* b2l_mesa.c: the process's Panfrost screen. */
+struct pipe_frontend_screen *b2l_fscreen(void);
+
+#define MTL_AIR64_CPU 0x01000017u    /* the AIR64 slice of a fat metallib */
+
+static void
+say(char *why, size_t why_size, const char *format, ...)
+{
+	if (why == NULL || why_size == 0) {
+		return;
+	}
+	va_list ap;
+	va_start(ap, format);
+	vsnprintf(why, why_size, format, ap);
+	va_end(ap);
+}
+
+/*
+ * M4 (boot 91): Metal's own GPU memory, alive in this process. backboardd's
+ * textures were refused when the GPU's buffer objects ran out (768 MiB, the
+ * kernel's limit) and nothing said who held them. Textures count the
+ * resource they made (not views, not imported IOSurfaces), buffers their
+ * length; the 600-command-buffer summary and a refusal say the totals.
+ */
+static uint64_t alive_textures, alive_texture_bytes, alive_buffers, alive_buffer_bytes;
+static uint64_t cpu_tiled_textures;             /* written by the CPU: tiled, no AFBC (texture_new_bind) */
+static uint64_t upload_count, upload_bytes, upload_us;  /* replaceRegion since the last summary */
+
+/*
+ * M4 (boot 91): swiping up from the lock screen left 3.5 s without a
+ * command buffer while backboardd made about ten pipelines, of which the log
+ * timed one. What the Metal layer did between two command buffers, by kind
+ * (count, microseconds); cmdbuf_execute says it when the gap is 0.5 s or
+ * more, so a stall is either ours, by these numbers, or Core Animation's.
+ */
+/* Boot 94: STALL_FUNCTION, newFunction (with constants), which read the
+ * whole module three times and was not counted: gaps that showed "no work"
+ * had it in them. */
+enum { STALL_PIPELINE, STALL_PIPELINE_LOCK, STALL_TEXTURE, STALL_UPLOAD, STALL_BUFFER, STALL_FUNCTION,
+	STALL_KINDS };
+static uint64_t stall_count[STALL_KINDS], stall_us[STALL_KINDS];
+
+static void
+stall_add(unsigned kind, uint64_t us)
+{
+	__atomic_add_fetch(&stall_count[kind], 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&stall_us[kind], us, __ATOMIC_RELAXED);
+}
+
+static void
+alive_add(uint64_t *count, uint64_t *bytes, int64_t n, int64_t size)
+{
+	__atomic_add_fetch(count, (uint64_t)n, __ATOMIC_RELAXED);
+	__atomic_add_fetch(bytes, (uint64_t)size, __ATOMIC_RELAXED);
+}
+
+static void
+alive_say(char *out, size_t size)
+{
+	snprintf(out, size, "%llu textures %llu MB (%llu tiled, CPU-written), %llu buffers %llu MB",
+	    (unsigned long long)__atomic_load_n(&alive_textures, __ATOMIC_RELAXED),
+	    (unsigned long long)(__atomic_load_n(&alive_texture_bytes, __ATOMIC_RELAXED) >> 20),
+	    (unsigned long long)__atomic_load_n(&cpu_tiled_textures, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&alive_buffers, __ATOMIC_RELAXED),
+	    (unsigned long long)(__atomic_load_n(&alive_buffer_bytes, __ATOMIC_RELAXED) >> 20));
+}
+
+/* The bytes of a resource's levels, layers and samples (its layout's padding aside). */
+static uint64_t
+resource_bytes(const struct pipe_resource *r)
+{
+	uint64_t total = 0;
+	for (unsigned l = 0; l <= r->last_level; l++) {
+		total += (uint64_t)util_format_get_nblocksx(r->format, u_minify(r->width0, l)) *
+		    util_format_get_nblocksy(r->format, u_minify(r->height0, l)) *
+		    util_format_get_blocksize(r->format) * u_minify(r->depth0, l);
+	}
+	return total * MAX2(r->array_size, 1) * MAX2(r->nr_samples, 1);
+}
+
+static uint64_t
+now_us(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return mach_absolute_time() * tb.numer / tb.denom / 1000;
+}
+
+/* ---- reference counting ---- */
+
+struct obj {
+	int32_t refs;
+	void (*destroy)(void *self);
+};
+
+static void
+obj_init(struct obj *o, void (*destroy)(void *))
+{
+	o->refs = 1;
+	o->destroy = destroy;
+}
+
+static void *
+obj_ref(void *p)
+{
+	if (p != NULL) {
+		p_atomic_inc(&((struct obj *)p)->refs);
+	}
+	return p;
+}
+
+static void
+obj_unref(void *p)
+{
+	struct obj *o = p;
+	if (o != NULL && p_atomic_dec_zero(&o->refs)) {
+		o->destroy(o);
+	}
+}
+
+/* ---- the device ---- */
+
+struct b2l_mtl_device {
+	pthread_mutex_t lock;
+	struct pipe_screen *screen;
+	struct pipe_context *pipe;
+	const nir_shader_compiler_options *nir_options;
+	bool pending;                   /* GPU work since the last settle() */
+	/* M2b: what a draw binds where the encoder bound nothing, and the
+	 * states every draw needs one of. */
+	struct pipe_resource *zero_buffer;              /* 4 KiB of zeros */
+	struct pipe_resource *zero_texture;             /* 1 x 1, RGBA 0 */
+	struct pipe_sampler_view *zero_view;
+	void *default_sampler, *default_dsa, *default_blend, *default_velems;
+	void *rasterizers[256];                         /* by raster_key() */
+	/*
+	 * M4 (boot 82): backboardd asked for Core Animation's generic fragment
+	 * shader (fixed_frag_lph_cpf, 25,996 NIR instructions) with six pipelines
+	 * that differ only in their colour format; each one translated the AIR
+	 * again (1.4-2.3 s) and compiled it again (20 s), and the first frame came
+	 * at 200 s. Shaders are now kept by what they are: a translated function
+	 * by its bitcode and constants (translated[], under functions_lock), a
+	 * Panfrost shader by the SHA-1 of its final NIR (shaders[], under lock).
+	 * Bifrost's fragment variants do not depend on the colour format (the
+	 * framebuffer fetch reads its conversion at draw time), so one compiled
+	 * shader serves every such pipeline.
+	 */
+	struct shared_shader {
+		unsigned char sha1[20];
+		gl_shader_stage stage;
+		void *cso;                              /* NULL: a free entry */
+		unsigned users;                         /* pipelines holding it; 0: kept for later ones */
+		uint32_t compile_ms;
+	} shaders[128];
+	unsigned shader_hits, shader_saved_ms;
+	pthread_mutex_t functions_lock;
+	struct translated_function {
+		unsigned char sha1[20];
+		struct b2l_mtl_function *function;     /* held */
+	} translated[128];
+	unsigned translated_next, translated_hits, translated_saved_ms;
+	/* M4: IOSurfaces whose rows the Mali cannot use (texture_shadow). */
+	struct surface_shadow {
+		uint32_t sid, width, height;
+		enum pipe_format format;
+		IOSurfaceRef surface;                   /* retained: its ID is not reused while the entry lives */
+		struct pipe_resource *res;              /* held; NULL: a free entry */
+		bool written;                           /* drawn into: newer than the surface */
+	} shadows[64];
+	unsigned shadow_next, shadow_made, shadow_refreshed;
+	/*
+	 * M4 (boot 84): 600 command buffers took 8.6 s of CPU to encode and 0.8 s
+	 * of GPU, 57 draws each, and every draw bound everything again: both
+	 * shaders (Panfrost links them again whenever either is bound), blend,
+	 * depth, rasterizer, viewport, scissor, vertex buffers, up to 11
+	 * constant buffers, 16 sampler views and 5 samplers. What the context
+	 * holds since the last unbind_all is kept here, and a draw sets only
+	 * what differs. Under lock; unbind_all forgets it.
+	 */
+	struct bound_cache {
+		void *vs, *fs, *blend, *dsa, *rast, *velems;
+		bool have_stencil, have_blend_color, have_viewport, have_scissor, have_vb;
+		struct pipe_stencil_ref stencil;
+		struct pipe_blend_color blend_color;
+		struct pipe_viewport_state viewport;
+		struct pipe_scissor_state scissor;
+		struct bound_cbuf {
+			bool set;
+			const void *bytes;              /* an op's copy, alive while the command buffer runs */
+			unsigned length;
+			struct pipe_resource *res;
+			unsigned offset, size;
+		} cbuf[B2L_MTL_STAGES][B2L_MTL_MAX_BUFFERS], vb[B2L_MTL_MAX_BUFFERS];
+		unsigned vb_count;
+		struct pipe_sampler_view *views[B2L_MTL_STAGES][B2L_MTL_MAX_TEXTURES];
+		unsigned nviews[B2L_MTL_STAGES];
+		void *samplers[B2L_MTL_STAGES][B2L_MTL_MAX_SAMPLERS];
+		unsigned nsamplers[B2L_MTL_STAGES];
+	} bound;
+	unsigned long state_set, state_skipped;         /* for execute_summary */
+	uint64_t draw_us, draw_vbo_us, linear_us;       /* M4 (boot 86): where encoding goes */
+	unsigned linear_uploads, linear_unchanged, linear_writebacks;
+	unsigned linear_most;           /* boot 96: the most textures on buffers one command buffer used */
+	/* M4: pipelines kept by their functions and descriptor (render_pipeline_new). */
+	struct kept_pipeline {
+		unsigned char sha1[20];
+		struct b2l_mtl_render_pipeline *pipeline;      /* held */
+	} pipelines[256];
+	unsigned pipeline_next, pipeline_hits;
+};
+
+static struct b2l_mtl_device *the_device;
+static pthread_mutex_t open_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#define ZERO_BYTES 4096
+
+/* The device's stand-ins and default states (M2b), made with its context. */
+static bool
+device_defaults(struct b2l_mtl_device *dev)
+{
+	static const uint8_t zeros[ZERO_BYTES];
+	struct pipe_screen *screen = dev->screen;
+	struct pipe_context *pipe = dev->pipe;
+	dev->zero_buffer = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
+	    PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, ZERO_BYTES);
+	if (dev->zero_buffer != NULL) {
+		pipe->buffer_subdata(pipe, dev->zero_buffer, PIPE_MAP_WRITE, 0, ZERO_BYTES, zeros);
+	}
+	struct pipe_resource t;
+	memset(&t, 0, sizeof(t));
+	t.target = PIPE_TEXTURE_2D;
+	t.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+	t.width0 = t.height0 = t.depth0 = t.array_size = 1;
+	t.bind = PIPE_BIND_SAMPLER_VIEW;
+	t.usage = PIPE_USAGE_DEFAULT;
+	dev->zero_texture = screen->resource_create(screen, &t);
+	if (dev->zero_texture != NULL) {
+		struct pipe_box box;
+		u_box_2d(0, 0, 1, 1, &box);
+		pipe->texture_subdata(pipe, dev->zero_texture, 0, PIPE_MAP_WRITE, &box, zeros, 4, 4);
+		struct pipe_sampler_view templ;
+		u_sampler_view_default_template(&templ, dev->zero_texture, t.format);
+		dev->zero_view = pipe->create_sampler_view(pipe, dev->zero_texture, &templ);
+	}
+	struct pipe_sampler_state s;
+	memset(&s, 0, sizeof(s));
+	s.wrap_s = s.wrap_t = s.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+	s.min_img_filter = s.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
+	s.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
+	s.seamless_cube_map = 1;
+	dev->default_sampler = pipe->create_sampler_state(pipe, &s);
+	struct pipe_depth_stencil_alpha_state dsa;
+	memset(&dsa, 0, sizeof(dsa));
+	dev->default_dsa = pipe->create_depth_stencil_alpha_state(pipe, &dsa);
+	struct pipe_blend_state blend;
+	memset(&blend, 0, sizeof(blend));
+	blend.rt[0].colormask = PIPE_MASK_RGBA;
+	dev->default_blend = pipe->create_blend_state(pipe, &blend);
+	/* for a vertex function with no attributes: one zero read from buffer 0 */
+	struct pipe_vertex_element e;
+	memset(&e, 0, sizeof(e));
+	e.src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+	dev->default_velems = pipe->create_vertex_elements_state(pipe, 1, &e);
+	pipe->set_sample_mask(pipe, ~0u);
+	return dev->zero_buffer != NULL && dev->zero_view != NULL && dev->default_sampler != NULL &&
+	    dev->default_dsa != NULL && dev->default_blend != NULL && dev->default_velems != NULL;
+}
+
+static struct b2l_mtl_device *
+device_open(char *why, size_t why_size)
+{
+	pthread_mutex_lock(&open_lock);
+	if (the_device != NULL) {
+		pthread_mutex_unlock(&open_lock);
+		return the_device;
+	}
+	struct pipe_frontend_screen *fscreen = b2l_fscreen();
+	struct pipe_screen *screen = fscreen != NULL ? fscreen->screen : NULL;
+	if (screen == NULL) {
+		say(why, why_size, "no Panfrost screen (B2LMali libdrm not opened)");
+		pthread_mutex_unlock(&open_lock);
+		return NULL;
+	}
+	struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+	if (pipe == NULL) {
+		say(why, why_size, "Panfrost gave no context");
+		pthread_mutex_unlock(&open_lock);
+		return NULL;
+	}
+	struct b2l_mtl_device *dev = calloc(1, sizeof(*dev));
+	if (dev == NULL) {
+		pipe->destroy(pipe);
+		say(why, why_size, "out of memory");
+		pthread_mutex_unlock(&open_lock);
+		return NULL;
+	}
+	pthread_mutex_init(&dev->lock, NULL);
+	pthread_mutex_init(&dev->functions_lock, NULL);
+	dev->screen = screen;
+	dev->pipe = pipe;
+	dev->nir_options = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
+	if (!device_defaults(dev)) {
+		/* the device stays: what fails is a draw, which says so */
+		b2l_drm_note("mtl M2: the draw defaults were not all made");
+	}
+	the_device = dev;
+	pthread_mutex_unlock(&open_lock);
+	b2l_drm_note("mtl M2: device on %s, a context of its own", screen->get_name(screen));
+	return dev;
+}
+
+static uint32_t
+device_max_texture_2d(struct b2l_mtl_device *dev)
+{
+	(void)dev;
+	return 8192;
+}
+
+/* The GPU's work so far finished, before the CPU reads what it wrote. */
+static void
+settle(struct b2l_mtl_device *dev)
+{
+	struct pipe_fence_handle *fence = NULL;
+	dev->pipe->flush(dev->pipe, &fence, 0);
+	if (fence != NULL) {
+		dev->screen->fence_finish(dev->screen, NULL, fence, OS_TIMEOUT_INFINITE);
+		dev->screen->fence_reference(dev->screen, &fence, NULL);
+	}
+	dev->pending = false;
+}
+
+/* ---- formats ---- */
+
+static enum pipe_format
+pixel_format(uint32_t mtl)
+{
+	switch (mtl) {
+	case 1: return PIPE_FORMAT_A8_UNORM;
+	case 10: return PIPE_FORMAT_R8_UNORM;
+	case 11: return PIPE_FORMAT_R8_SRGB;
+	case 12: return PIPE_FORMAT_R8_SNORM;
+	case 13: return PIPE_FORMAT_R8_UINT;
+	case 14: return PIPE_FORMAT_R8_SINT;
+	case 20: return PIPE_FORMAT_R16_UNORM;
+	case 22: return PIPE_FORMAT_R16_SNORM;
+	case 23: return PIPE_FORMAT_R16_UINT;
+	case 24: return PIPE_FORMAT_R16_SINT;
+	case 25: return PIPE_FORMAT_R16_FLOAT;
+	case 30: return PIPE_FORMAT_R8G8_UNORM;
+	case 31: return PIPE_FORMAT_R8G8_SRGB;
+	case 32: return PIPE_FORMAT_R8G8_SNORM;
+	case 33: return PIPE_FORMAT_R8G8_UINT;
+	case 34: return PIPE_FORMAT_R8G8_SINT;
+	case 40: return PIPE_FORMAT_B5G6R5_UNORM;
+	case 53: return PIPE_FORMAT_R32_UINT;
+	case 54: return PIPE_FORMAT_R32_SINT;
+	case 55: return PIPE_FORMAT_R32_FLOAT;
+	case 60: return PIPE_FORMAT_R16G16_UNORM;
+	case 62: return PIPE_FORMAT_R16G16_SNORM;
+	case 63: return PIPE_FORMAT_R16G16_UINT;
+	case 64: return PIPE_FORMAT_R16G16_SINT;
+	case 65: return PIPE_FORMAT_R16G16_FLOAT;
+	case 70: return PIPE_FORMAT_R8G8B8A8_UNORM;
+	case 71: return PIPE_FORMAT_R8G8B8A8_SRGB;
+	case 72: return PIPE_FORMAT_R8G8B8A8_SNORM;
+	case 73: return PIPE_FORMAT_R8G8B8A8_UINT;
+	case 74: return PIPE_FORMAT_R8G8B8A8_SINT;
+	case 80: return PIPE_FORMAT_B8G8R8A8_UNORM;
+	case 81: return PIPE_FORMAT_B8G8R8A8_SRGB;
+	case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;
+	case 91: return PIPE_FORMAT_R10G10B10A2_UINT;
+	case 92: return PIPE_FORMAT_R11G11B10_FLOAT;
+	case 93: return PIPE_FORMAT_R9G9B9E5_FLOAT;
+	case 94: return PIPE_FORMAT_B10G10R10A2_UNORM;
+	case 103: return PIPE_FORMAT_R32G32_UINT;
+	case 104: return PIPE_FORMAT_R32G32_SINT;
+	case 105: return PIPE_FORMAT_R32G32_FLOAT;
+	case 110: return PIPE_FORMAT_R16G16B16A16_UNORM;
+	case 112: return PIPE_FORMAT_R16G16B16A16_SNORM;
+	case 113: return PIPE_FORMAT_R16G16B16A16_UINT;
+	case 114: return PIPE_FORMAT_R16G16B16A16_SINT;
+	case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+	case 123: return PIPE_FORMAT_R32G32B32A32_UINT;
+	case 124: return PIPE_FORMAT_R32G32B32A32_SINT;
+	case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+	case 250: return PIPE_FORMAT_Z16_UNORM;
+	case 252: return PIPE_FORMAT_Z32_FLOAT;
+	case 253: return PIPE_FORMAT_S8_UINT;
+	case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;
+	case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+	default: return PIPE_FORMAT_NONE;   /* the XR formats, packed 16-bit ones, compressed */
+	}
+}
+
+static enum pipe_format
+vertex_format(uint32_t mtl)
+{
+	switch (mtl) {
+	case 1: return PIPE_FORMAT_R8G8_UINT;
+	case 2: return PIPE_FORMAT_R8G8B8_UINT;
+	case 3: return PIPE_FORMAT_R8G8B8A8_UINT;
+	case 4: return PIPE_FORMAT_R8G8_SINT;
+	case 5: return PIPE_FORMAT_R8G8B8_SINT;
+	case 6: return PIPE_FORMAT_R8G8B8A8_SINT;
+	case 7: return PIPE_FORMAT_R8G8_UNORM;
+	case 8: return PIPE_FORMAT_R8G8B8_UNORM;
+	case 9: return PIPE_FORMAT_R8G8B8A8_UNORM;
+	case 10: return PIPE_FORMAT_R8G8_SNORM;
+	case 11: return PIPE_FORMAT_R8G8B8_SNORM;
+	case 12: return PIPE_FORMAT_R8G8B8A8_SNORM;
+	case 13: return PIPE_FORMAT_R16G16_UINT;
+	case 14: return PIPE_FORMAT_R16G16B16_UINT;
+	case 15: return PIPE_FORMAT_R16G16B16A16_UINT;
+	case 16: return PIPE_FORMAT_R16G16_SINT;
+	case 17: return PIPE_FORMAT_R16G16B16_SINT;
+	case 18: return PIPE_FORMAT_R16G16B16A16_SINT;
+	case 19: return PIPE_FORMAT_R16G16_UNORM;
+	case 20: return PIPE_FORMAT_R16G16B16_UNORM;
+	case 21: return PIPE_FORMAT_R16G16B16A16_UNORM;
+	case 22: return PIPE_FORMAT_R16G16_SNORM;
+	case 23: return PIPE_FORMAT_R16G16B16_SNORM;
+	case 24: return PIPE_FORMAT_R16G16B16A16_SNORM;
+	case 25: return PIPE_FORMAT_R16G16_FLOAT;
+	case 26: return PIPE_FORMAT_R16G16B16_FLOAT;
+	case 27: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+	case 28: return PIPE_FORMAT_R32_FLOAT;
+	case 29: return PIPE_FORMAT_R32G32_FLOAT;
+	case 30: return PIPE_FORMAT_R32G32B32_FLOAT;
+	case 31: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+	case 32: return PIPE_FORMAT_R32_SINT;
+	case 33: return PIPE_FORMAT_R32G32_SINT;
+	case 34: return PIPE_FORMAT_R32G32B32_SINT;
+	case 35: return PIPE_FORMAT_R32G32B32A32_SINT;
+	case 36: return PIPE_FORMAT_R32_UINT;
+	case 37: return PIPE_FORMAT_R32G32_UINT;
+	case 38: return PIPE_FORMAT_R32G32B32_UINT;
+	case 39: return PIPE_FORMAT_R32G32B32A32_UINT;
+	case 40: return PIPE_FORMAT_R10G10B10A2_SNORM;
+	case 41: return PIPE_FORMAT_R10G10B10A2_UNORM;
+	case 42: return PIPE_FORMAT_B8G8R8A8_UNORM;
+	case 45: return PIPE_FORMAT_R8_UINT;
+	case 46: return PIPE_FORMAT_R8_SINT;
+	case 47: return PIPE_FORMAT_R8_UNORM;
+	case 48: return PIPE_FORMAT_R8_SNORM;
+	case 49: return PIPE_FORMAT_R16_UINT;
+	case 50: return PIPE_FORMAT_R16_SINT;
+	case 51: return PIPE_FORMAT_R16_UNORM;
+	case 52: return PIPE_FORMAT_R16_SNORM;
+	case 53: return PIPE_FORMAT_R16_FLOAT;
+	case 54: return PIPE_FORMAT_R11G11B10_FLOAT;
+	case 55: return PIPE_FORMAT_R9G9B9E5_FLOAT;
+	default: return PIPE_FORMAT_NONE;
+	}
+}
+
+/* ---- buffers ---- */
+
+struct b2l_mtl_buffer {
+	struct obj base;
+	struct b2l_mtl_device *dev;
+	struct pipe_resource *res;
+	struct pipe_transfer *transfer;
+	uint8_t *map;
+	uint64_t length;
+};
+
+static void
+buffer_destroy(void *self)
+{
+	struct b2l_mtl_buffer *b = self;
+	pthread_mutex_lock(&b->dev->lock);
+	if (b->transfer != NULL) {
+		pipe_buffer_unmap(b->dev->pipe, b->transfer);
+	}
+	if (b->res != NULL && b->map != NULL) {
+		alive_add(&alive_buffers, &alive_buffer_bytes, -1, -(int64_t)b->length);
+	}
+	pipe_resource_reference(&b->res, NULL);
+	pthread_mutex_unlock(&b->dev->lock);
+	free(b);
+}
+
+static struct b2l_mtl_buffer *
+buffer_new(struct b2l_mtl_device *dev, uint64_t length, const void *bytes, char *why, size_t why_size)
+{
+	if (length == 0 || length > (256ull << 20)) {
+		say(why, why_size, "length %llu (1 byte to 256 MB)", (unsigned long long)length);
+		return NULL;
+	}
+	struct b2l_mtl_buffer *b = calloc(1, sizeof(*b));
+	if (b == NULL) {
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&b->base, buffer_destroy);
+	b->dev = dev;
+	b->length = length;
+	const uint64_t b0 = now_us();
+	unsigned size = (unsigned)align64(length, 16);
+	struct pipe_resource t;
+	memset(&t, 0, sizeof(t));
+	t.target = PIPE_BUFFER;
+	t.format = PIPE_FORMAT_R8_UNORM;
+	t.width0 = size;
+	t.height0 = 1;
+	t.depth0 = 1;
+	t.array_size = 1;
+	/* Not PIPE_BIND_INDEX_BUFFER: Panfrost keeps a min/max cache for those
+	 * that writes through -contents would leave stale (M2b decides). */
+	t.bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER;
+	t.usage = PIPE_USAGE_DEFAULT;
+	t.flags = PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT;
+	pthread_mutex_lock(&dev->lock);
+	b->res = dev->screen->resource_create(dev->screen, &t);
+	if (b->res != NULL) {
+		b->map = pipe_buffer_map_range(dev->pipe, b->res, 0, size,
+		    PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT | PIPE_MAP_UNSYNCHRONIZED,
+		    &b->transfer);
+	}
+	pthread_mutex_unlock(&dev->lock);
+	if (b->res == NULL || b->map == NULL) {
+		say(why, why_size, "%s for %u bytes", b->res == NULL ? "no resource" : "no mapping", size);
+		obj_unref(b);
+		return NULL;
+	}
+	alive_add(&alive_buffers, &alive_buffer_bytes, 1, (int64_t)b->length);
+	if (bytes != NULL) {
+		memcpy(b->map, bytes, (size_t)length);
+		if (size > length) {
+			memset(b->map + length, 0, size - (size_t)length);
+		}
+	} else {
+		memset(b->map, 0, size);
+	}
+	stall_add(STALL_BUFFER, now_us() - b0);
+	return b;
+}
+
+static void *
+buffer_contents(struct b2l_mtl_buffer *b)
+{
+	return b != NULL ? b->map : NULL;
+}
+
+static uint64_t
+buffer_length(struct b2l_mtl_buffer *b)
+{
+	return b != NULL ? b->length : 0;
+}
+
+static void
+buffer_release(struct b2l_mtl_buffer *b)
+{
+	obj_unref(b);
+}
+
+/* ---- textures ---- */
+
+struct b2l_mtl_texture {
+	struct obj base;
+	struct b2l_mtl_device *dev;
+	struct pipe_resource *res;
+	enum pipe_format format;
+	struct b2l_mtl_texture_desc desc;
+	IOSurfaceRef surface;           /* retained, for an imported surface */
+	struct pipe_sampler_view *view; /* made when a draw first samples it */
+	/* M2b: a view (texture_view_new) shares its parent's resource from these
+	 * level and layer offsets; a texture of its own has them at 0. */
+	unsigned first_level, levels, first_layer, layers;
+	enum pipe_texture_target target;
+	/* M4 (boot 83): a texture on a buffer's memory (newLinearTexture...),
+	 * held: its own storage, filled from the buffer before each command
+	 * buffer that uses it and written back after one that draws into it. */
+	struct b2l_mtl_buffer *linear_buffer;
+	uint64_t linear_offset, linear_row;
+	/* M4 (boot 86): the pixels last copied in or out, packed rows; a command
+	 * buffer copies the buffer in only when they differ (832 x 466 BGRA8 is
+	 * 1.5 MB at every command buffer otherwise). */
+	uint8_t *linear_copy;
+	size_t linear_packed_row;
+	uint64_t own_bytes;             /* M4 (boot 91): counted in alive_texture_bytes */
+	bool cpu_tiled;                 /* made without AFBC, for the CPU's writes */
+};
+
+static void
+texture_whole(struct b2l_mtl_texture *t)
+{
+	t->first_level = 0;
+	t->levels = t->res->last_level + 1;
+	t->first_layer = 0;
+	t->layers = t->res->target == PIPE_TEXTURE_3D ? 1 : t->res->array_size;
+	t->target = t->res->target;
+}
+
+/* A level a command names, in the resource. */
+static unsigned
+texture_level(const struct b2l_mtl_texture *t, uint32_t level)
+{
+	return t->first_level + level;
+}
+
+static void
+texture_destroy(void *self)
+{
+	struct b2l_mtl_texture *t = self;
+	pthread_mutex_lock(&t->dev->lock);
+	pipe_sampler_view_reference(&t->view, NULL);
+	pipe_resource_reference(&t->res, NULL);
+	pthread_mutex_unlock(&t->dev->lock);
+	if (t->own_bytes != 0) {
+		alive_add(&alive_textures, &alive_texture_bytes, -1, -(int64_t)t->own_bytes);
+	}
+	if (t->cpu_tiled) {
+		__atomic_sub_fetch(&cpu_tiled_textures, 1, __ATOMIC_RELAXED);
+	}
+	if (t->surface != NULL) {
+		CFRelease(t->surface);
+	}
+	obj_unref(t->linear_buffer);    /* after the lock: a buffer takes it to go */
+	free(t->linear_copy);
+	free(t);
+}
+
+static bool
+texture_template(const struct b2l_mtl_texture_desc *d, struct pipe_resource *t, char *why, size_t why_size)
+{
+	memset(t, 0, sizeof(*t));
+	t->format = pixel_format(d->pixel_format);
+	if (t->format == PIPE_FORMAT_NONE) {
+		say(why, why_size, "pixel format %u not handled", d->pixel_format);
+		return false;
+	}
+	unsigned layers = MAX2(d->array_length, 1);
+	t->width0 = MAX2(d->width, 1);
+	t->height0 = MAX2(d->height, 1);
+	t->depth0 = 1;
+	t->array_size = 1;
+	switch (d->type) {
+	case 0: t->target = PIPE_TEXTURE_1D; t->height0 = 1; break;
+	case 1: t->target = PIPE_TEXTURE_1D_ARRAY; t->height0 = 1; t->array_size = layers; break;
+	case 2: case 4: t->target = PIPE_TEXTURE_2D; break;
+	case 3: case 8: t->target = PIPE_TEXTURE_2D_ARRAY; t->array_size = layers; break;
+	case 5: t->target = PIPE_TEXTURE_CUBE; t->array_size = 6; break;
+	case 6: t->target = PIPE_TEXTURE_CUBE_ARRAY; t->array_size = 6 * layers; break;
+	case 7: t->target = PIPE_TEXTURE_3D; t->depth0 = MAX2(d->depth, 1); break;
+	default:
+		say(why, why_size, "texture type %u not handled", d->type);
+		return false;
+	}
+	t->last_level = d->mip_levels > 1 ? d->mip_levels - 1 : 0;
+	t->nr_samples = d->sample_count > 1 ? d->sample_count : 0;
+	t->nr_storage_samples = t->nr_samples;
+	t->usage = PIPE_USAGE_DEFAULT;
+	bool zs = util_format_is_depth_or_stencil(t->format);
+	t->bind = PIPE_BIND_SAMPLER_VIEW;
+	/* MTLTextureUsageUnknown (0) allows everything */
+	if (d->usage == 0 || (d->usage & 4)) {
+		t->bind |= zs ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET;
+	}
+	if ((d->usage == 0 || (d->usage & 2)) && !zs) {
+		t->bind |= PIPE_BIND_SHADER_IMAGE;
+	}
+	return true;
+}
+
+static struct b2l_mtl_texture *
+texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, unsigned extra_bind,
+    char *why, size_t why_size)
+{
+	struct pipe_resource templat;
+	if (!texture_template(desc, &templat, why, why_size)) {
+		return NULL;
+	}
+	templat.bind |= extra_bind;
+	struct b2l_mtl_texture *t = calloc(1, sizeof(*t));
+	if (t == NULL) {
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&t->base, texture_destroy);
+	t->dev = dev;
+	t->format = templat.format;
+	t->desc = *desc;
+	const uint64_t c0 = now_us();
+	pthread_mutex_lock(&dev->lock);
+	/* A usage the Mali cannot give (an image of this format, say) is dropped
+	 * rather than refusing the texture: CA asks for ShaderWrite broadly. */
+	unsigned samples = MAX2(templat.nr_samples, 1);
+	if ((templat.bind & PIPE_BIND_SHADER_IMAGE) &&
+	    !dev->screen->is_format_supported(dev->screen, templat.format, templat.target, samples, samples,
+	    templat.bind)) {
+		templat.bind &= ~PIPE_BIND_SHADER_IMAGE;
+	}
+	/* M4: generateMipmapsForTexture: draws each level (util_gen_mipmap's
+	 * blits), so a texture of several levels is a render target where the
+	 * format can be one, whatever its usage says. */
+	if (templat.last_level > 0 && !(templat.bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) &&
+	    !util_format_is_depth_or_stencil(templat.format) &&
+	    dev->screen->is_format_supported(dev->screen, templat.format, templat.target, samples, samples,
+	    templat.bind | PIPE_BIND_RENDER_TARGET)) {
+		templat.bind |= PIPE_BIND_RENDER_TARGET;
+	}
+	if (!dev->screen->is_format_supported(dev->screen, templat.format, templat.target, samples, samples,
+	    templat.bind)) {
+		pthread_mutex_unlock(&dev->lock);
+		say(why, why_size, "%s %s, %u samples, bind 0x%x not supported by Panfrost",
+		    util_format_short_name(templat.format), desc->type == 7 ? "3D" : "2D", samples, templat.bind);
+		free(t);
+		return NULL;
+	}
+	/*
+	 * M4 (boot 91): a texture the CPU fills (Shared or Managed storage) and
+	 * never renders into is not made AFBC. Each replaceRegion of an AFBC
+	 * texture goes through a staging texture of GPU memory and a blit job
+	 * (panfrost_ptr_map/unmap), which is what ran out under Photos'
+	 * thumbnails.
+	 *
+	 * Boots 92-93: made linear (PIPE_BIND_CONST_BW) they came with small
+	 * glitches the boots before had not: text such as the home screen's
+	 * search label drawn as repeated bands of its first rows. Now they are
+	 * asked for in 16x16 u-interleaved tiles, the layout these formats had
+	 * before when AFBC did not take them: replaceRegion tiles on the CPU
+	 * (a malloc'd copy, no GPU memory, no blit job). A render target added
+	 * above for generateMipmaps draws into tiled levels.
+	 */
+	const uint64_t tiled = DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED;
+	const bool flat = templat.target == PIPE_TEXTURE_2D || templat.target == PIPE_TEXTURE_RECT ||
+	    templat.target == PIPE_TEXTURE_2D_ARRAY || templat.target == PIPE_TEXTURE_CUBE;
+	if (desc->storage_mode <= 1 && desc->usage != 0 && !(desc->usage & 4) &&
+	    !(templat.bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR | PIPE_BIND_SHADER_IMAGE)) && flat &&
+	    templat.width0 >= 2 && templat.height0 >= 2 && dev->screen->resource_create_with_modifiers != NULL) {
+		t->cpu_tiled = true;
+	}
+	t->res = t->cpu_tiled ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
+	    dev->screen->resource_create(dev->screen, &templat);
+	pthread_mutex_unlock(&dev->lock);
+	if (t->res == NULL) {
+		say(why, why_size, "resource_create refused %s %ux%ux%u, %u levels, %u layers; here %llu MB in %llu "
+		    "textures, %llu MB in buffers", util_format_short_name(templat.format), templat.width0, templat.height0,
+		    templat.depth0, templat.last_level + 1, templat.array_size,
+		    (unsigned long long)(__atomic_load_n(&alive_texture_bytes, __ATOMIC_RELAXED) >> 20),
+		    (unsigned long long)__atomic_load_n(&alive_textures, __ATOMIC_RELAXED),
+		    (unsigned long long)(__atomic_load_n(&alive_buffer_bytes, __ATOMIC_RELAXED) >> 20));
+		free(t);
+		return NULL;
+	}
+	stall_add(STALL_TEXTURE, now_us() - c0);
+	t->own_bytes = MAX2(resource_bytes(t->res), 1);
+	alive_add(&alive_textures, &alive_texture_bytes, 1, (int64_t)t->own_bytes);
+	if (t->cpu_tiled) {
+		__atomic_add_fetch(&cpu_tiled_textures, 1, __ATOMIC_RELAXED);
+	}
+	texture_whole(t);
+	return t;
+}
+
+static struct b2l_mtl_texture *
+texture_new(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, char *why, size_t why_size)
+{
+	return texture_new_bind(dev, desc, 0, why, why_size);
+}
+
+static void texture_read_locked(struct b2l_mtl_texture *t, const struct pipe_box *box, uint32_t level, uint8_t *out,
+    uint64_t bytes_per_row, uint64_t bytes_per_image);
+
+/* M4: the texture's pixels from its buffer, or back into it. Under dev->lock. */
+static void
+linear_sync(struct b2l_mtl_texture *t, bool to_buffer)
+{
+	struct b2l_mtl_buffer *b = t->linear_buffer;
+	if (b == NULL || b->map == NULL) {
+		return;
+	}
+	struct b2l_mtl_device *dev = t->dev;
+	const uint64_t t0 = now_us();
+	struct pipe_box box;
+	u_box_2d(0, 0, (int)t->res->width0, (int)t->res->height0, &box);
+	const uint8_t *src = b->map + t->linear_offset;
+	const size_t row = t->linear_packed_row;
+	const unsigned height = t->res->height0;
+	if (to_buffer) {
+		texture_read_locked(t, &box, 0, b->map + t->linear_offset, t->linear_row, 0);
+		dev->linear_writebacks++;
+	} else {
+		bool same = t->linear_copy != NULL;
+		for (unsigned y = 0; same && y < height; y++) {
+			same = memcmp(t->linear_copy + y * row, src + y * t->linear_row, row) == 0;
+		}
+		if (same) {
+			dev->linear_unchanged++;
+			dev->linear_us += now_us() - t0;
+			return;
+		}
+		dev->pipe->texture_subdata(dev->pipe, t->res, 0, PIPE_MAP_WRITE, &box, src, (unsigned)t->linear_row, 0);
+		dev->linear_uploads++;
+	}
+	for (unsigned y = 0; t->linear_copy != NULL && y < height; y++) {
+		memcpy(t->linear_copy + y * row, src + y * t->linear_row, row);
+	}
+	dev->linear_us += now_us() - t0;
+}
+
+/*
+ * M4 (boot 83): -[MTLBuffer newLinearTextureWithDescriptor:offset:bytesPerRow:
+ * bytesPerImage:], asked by backboardd once and answered nil. Metal's texture
+ * shares the buffer's memory; here it has storage of its own (the Mali's
+ * linear rows need 64-byte strides and Panfrost cannot alias a buffer), filled
+ * from the buffer now and before each command buffer that uses it, and
+ * written back after each one that draws or copies into it (cmdbuf_execute).
+ * One 2D level, no samples.
+ */
+static struct b2l_mtl_texture *
+texture_from_buffer(struct b2l_mtl_buffer *b, const struct b2l_mtl_texture_desc *desc, uint64_t offset,
+    uint64_t bytes_per_row, char *why, size_t why_size)
+{
+	if (b == NULL || desc == NULL) {
+		say(why, why_size, "no buffer");
+		return NULL;
+	}
+	struct b2l_mtl_texture_desc d = *desc;
+	d.mip_levels = 1;
+	d.array_length = 1;
+	d.depth = 1;
+	d.sample_count = 1;
+	const enum pipe_format format = pixel_format(d.pixel_format);
+	if (d.type != 2 || format == PIPE_FORMAT_NONE || util_format_is_compressed(format) || d.width == 0 ||
+	    d.height == 0) {
+		say(why, why_size, "a linear texture is one 2D level of an uncompressed format (type %u, format %u)", d.type,
+		    d.pixel_format);
+		return NULL;
+	}
+	const uint64_t row = (uint64_t)d.width * util_format_get_blocksize(format);
+	if (bytes_per_row < row || offset + bytes_per_row * (d.height - 1) + row > b->length) {
+		say(why, why_size, "%ux%u %s, rows of %llu bytes at %llu: outside the buffer's %llu bytes", d.width, d.height,
+		    util_format_short_name(format), (unsigned long long)bytes_per_row, (unsigned long long)offset,
+		    (unsigned long long)b->length);
+		return NULL;
+	}
+	/* linear, as the buffer's rows are: copies in and out are rows, not tiles */
+	struct b2l_mtl_texture *t = texture_new_bind(b->dev, &d, PIPE_BIND_LINEAR, why, why_size);
+	if (t == NULL) {
+		t = texture_new(b->dev, &d, why, why_size);
+	}
+	if (t == NULL) {
+		return NULL;
+	}
+	t->linear_buffer = obj_ref(b);
+	t->linear_offset = offset;
+	t->linear_row = bytes_per_row;
+	t->linear_packed_row = (size_t)row;
+	t->linear_copy = malloc((size_t)row * d.height);   /* NULL: every command buffer copies */
+	pthread_mutex_lock(&b->dev->lock);
+	linear_sync(t, false);
+	b->dev->pending = true;
+	pthread_mutex_unlock(&b->dev->lock);
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 16) {
+		b2l_drm_note("mtl M4: a linear texture on a buffer: %ux%u %s, rows of %llu bytes at %llu (storage of its own, "
+		    "synchronised at each command buffer)", d.width, d.height, util_format_short_name(format),
+		    (unsigned long long)bytes_per_row, (unsigned long long)offset);
+	}
+	return t;
+}
+
+/*
+ * M4 (boot 82): Core Animation gave backboardd 59 IOSurfaces whose rows the
+ * Mali cannot use in place (480 bytes: 120 pixels of BGRA8), and each texture
+ * was refused, so what they hold (small layers, icons) was not drawn. As the
+ * EAGL layer has done since boot 55, such a surface gets storage of its own,
+ * laid out as the Mali wants and filled from the surface; every texture of
+ * that surface shares it, so what one draws into it the next one samples. A
+ * shadow nothing has drawn into is filled again from the surface when the
+ * next texture of it is made (another process may have drawn it with the
+ * CPU). The surface is not written back.
+ */
+static struct b2l_mtl_texture *
+texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, IOSurfaceRef surface,
+    struct pipe_resource *templat, size_t stride, char *why, size_t why_size)
+{
+	const uint32_t sid = IOSurfaceGetID(surface);
+	const unsigned block = util_format_get_blocksize(templat->format);
+	if (util_format_is_compressed(templat->format) || util_format_is_depth_or_stencil(templat->format) ||
+	    stride < (size_t)templat->width0 * block ||
+	    stride * templat->height0 > IOSurfaceGetAllocSize(surface)) {
+		say(why, why_size, "rows of %zu bytes (the Mali needs multiples of 64), no shadow for %s %ux%u", stride,
+		    util_format_short_name(templat->format), templat->width0, templat->height0);
+		return NULL;
+	}
+	templat->bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+	struct b2l_mtl_texture *t = calloc(1, sizeof(*t));
+	if (t == NULL) {
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&t->base, texture_destroy);
+	t->dev = dev;
+	t->format = templat->format;
+	t->desc = *desc;
+	pthread_mutex_lock(&dev->lock);
+	struct surface_shadow *s = NULL;
+	for (unsigned i = 0; i < ARRAY_SIZE(dev->shadows); i++) {
+		struct surface_shadow *e = &dev->shadows[i];
+		if (e->res != NULL && e->sid == sid && e->width == templat->width0 && e->height == templat->height0 &&
+		    e->format == templat->format) {
+			s = e;
+			break;
+		}
+	}
+	bool fill = s == NULL || !s->written;
+	bool made = s == NULL;
+	if (s == NULL) {
+		struct pipe_resource *res = dev->screen->is_format_supported(dev->screen, templat->format,
+		    PIPE_TEXTURE_2D, 1, 1, templat->bind) ? dev->screen->resource_create(dev->screen, templat) : NULL;
+		if (res == NULL) {
+			pthread_mutex_unlock(&dev->lock);
+			say(why, why_size, "rows of %zu bytes (the Mali needs multiples of 64), and Panfrost made no shadow "
+			    "for %s %ux%u", stride, util_format_short_name(templat->format), templat->width0, templat->height0);
+			free(t);
+			return NULL;
+		}
+		s = &dev->shadows[dev->shadow_next++ % ARRAY_SIZE(dev->shadows)];
+		pipe_resource_reference(&s->res, NULL);         /* the oldest one: its textures keep theirs */
+		if (s->surface != NULL) {
+			CFRelease(s->surface);
+		}
+		s->surface = (IOSurfaceRef)CFRetain(surface);
+		s->res = res;
+		s->sid = sid;
+		s->width = templat->width0;
+		s->height = templat->height0;
+		s->format = templat->format;
+		s->written = false;
+	}
+	pipe_resource_reference(&t->res, s->res);
+	if (fill && IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == 0) {
+		struct pipe_box box;
+		u_box_2d(0, 0, (int)templat->width0, (int)templat->height0, &box);
+		dev->pipe->texture_subdata(dev->pipe, s->res, 0, PIPE_MAP_WRITE, &box, IOSurfaceGetBaseAddress(surface),
+		    (unsigned)stride, 0);
+		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+		dev->pending = true;
+	}
+	const unsigned n = made ? ++dev->shadow_made : dev->shadow_made;
+	const unsigned refreshed = !made && fill ? ++dev->shadow_refreshed : dev->shadow_refreshed;
+	pthread_mutex_unlock(&dev->lock);
+	if ((made && (n <= 24 || n % 100 == 0)) || (!made && fill && (refreshed <= 8 || refreshed % 100 == 0))) {
+		b2l_drm_note("mtl M4: IOSurface %u, %s %ux%u, rows of %zu bytes: %s (%u shadows made, %u filled again)", sid,
+		    util_format_short_name(templat->format), templat->width0, templat->height0, stride,
+		    made ? "a shadow of its own as the Mali wants it, filled from the surface" :
+		    "its shadow, not drawn into, filled again from the surface", n, refreshed);
+	}
+	t->surface = (IOSurfaceRef)CFRetain(surface);
+	texture_whole(t);
+	return t;
+}
+
+/* M4: a pass draws into a shadow: from now on it is newer than its surface. */
+static void
+shadow_drawn(struct b2l_mtl_device *dev, const struct pipe_resource *res)
+{
+	if (dev->shadow_made == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < ARRAY_SIZE(dev->shadows); i++) {
+		if (dev->shadows[i].res == res) {
+			dev->shadows[i].written = true;
+			return;
+		}
+	}
+}
+
+static struct b2l_mtl_texture *
+texture_from_iosurface(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, void *iosurface,
+    uint32_t plane, char *why, size_t why_size)
+{
+	IOSurfaceRef surface = iosurface;
+	struct pipe_resource templat;
+	if (surface == NULL || !texture_template(desc, &templat, why, why_size)) {
+		if (surface == NULL) {
+			say(why, why_size, "no IOSurface");
+		}
+		return NULL;
+	}
+	if (templat.target != PIPE_TEXTURE_2D || templat.last_level != 0 || templat.nr_samples > 1) {
+		say(why, why_size, "an IOSurface texture is one 2D level");
+		return NULL;
+	}
+	size_t planes = IOSurfaceGetPlaneCount(surface);
+	size_t stride = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
+	size_t offset = 0;
+	if (plane > 0) {
+		if (plane >= planes) {
+			say(why, why_size, "plane %u of %zu", plane, planes);
+			return NULL;
+		}
+		offset = (size_t)((const char *)IOSurfaceGetBaseAddressOfPlane(surface, plane) -
+		    (const char *)IOSurfaceGetBaseAddress(surface));
+	}
+	if ((stride % 64 || offset % 64) && planes <= 1 && plane == 0) {
+		return texture_shadow(dev, desc, surface, &templat, stride, why, why_size);
+	}
+	if (stride % 64 || offset % 64) {
+		say(why, why_size, "rows of %zu bytes at offset %zu (the Mali needs multiples of 64)", stride, offset);
+		return NULL;
+	}
+	if (stride < (size_t)templat.width0 * util_format_get_blocksize(templat.format)) {
+		say(why, why_size, "rows of %zu bytes for %u pixels of %s", stride, templat.width0,
+		    util_format_short_name(templat.format));
+		return NULL;
+	}
+	int fd = b2l_drm_surface_fd(IOSurfaceGetID(surface), IOSurfaceGetAllocSize(surface));
+	if (fd < 0) {
+		say(why, why_size, "no surface fd");
+		return NULL;
+	}
+	struct winsys_handle wh;
+	memset(&wh, 0, sizeof(wh));
+	wh.type = WINSYS_HANDLE_TYPE_FD;
+	wh.handle = (unsigned)fd;
+	wh.stride = (unsigned)stride;
+	wh.offset = (unsigned)offset;
+	wh.modifier = DRM_FORMAT_MOD_LINEAR;
+	templat.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
+	struct b2l_mtl_texture *t = calloc(1, sizeof(*t));
+	if (t == NULL) {
+		b2l_drm_surface_fd_close(fd);
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&t->base, texture_destroy);
+	t->dev = dev;
+	t->format = templat.format;
+	t->desc = *desc;
+	pthread_mutex_lock(&dev->lock);
+	t->res = dev->screen->resource_from_handle(dev->screen, &templat, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+	pthread_mutex_unlock(&dev->lock);
+	b2l_drm_surface_fd_close(fd);
+	if (t->res == NULL) {
+		say(why, why_size, "resource_from_handle refused surface %u, %s %ux%u rows %zu", IOSurfaceGetID(surface),
+		    util_format_short_name(templat.format), templat.width0, templat.height0, stride);
+		free(t);
+		return NULL;
+	}
+	t->surface = (IOSurfaceRef)CFRetain(surface);
+	texture_whole(t);
+	return t;
+}
+
+static enum pipe_texture_target
+target_of(uint32_t type, enum pipe_texture_target fallback)
+{
+	switch (type) {
+	case 0: return PIPE_TEXTURE_1D;
+	case 1: return PIPE_TEXTURE_1D_ARRAY;
+	case 2: case 4: return PIPE_TEXTURE_2D;
+	case 3: case 8: return PIPE_TEXTURE_2D_ARRAY;
+	case 5: return PIPE_TEXTURE_CUBE;
+	case 6: return PIPE_TEXTURE_CUBE_ARRAY;
+	case 7: return PIPE_TEXTURE_3D;
+	default: return fallback;
+	}
+}
+
+/* newTextureViewWithPixelFormat:textureType:levels:slices: the parent's
+ * resource, another format of the same size per pixel, a sub-range. */
+static struct b2l_mtl_texture *
+texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t type, uint32_t first_level,
+    uint32_t levels, uint32_t first_slice, uint32_t slices, char *why, size_t why_size)
+{
+	if (base == NULL) {
+		say(why, why_size, "no texture");
+		return NULL;
+	}
+	enum pipe_format format = pixel_format(mtl_format);
+	if (format == PIPE_FORMAT_NONE) {
+		say(why, why_size, "pixel format %u not handled", mtl_format);
+		return NULL;
+	}
+	if (util_format_get_blocksize(format) != util_format_get_blocksize(base->format)) {
+		say(why, why_size, "a view of %s as %s, another size per pixel", util_format_short_name(base->format),
+		    util_format_short_name(format));
+		return NULL;
+	}
+	levels = MAX2(levels, 1);
+	slices = MAX2(slices, 1);
+	bool is3d = base->res->target == PIPE_TEXTURE_3D;
+	if (first_level + levels > base->levels || (!is3d && first_slice + slices > base->layers)) {
+		say(why, why_size, "levels %u+%u, slices %u+%u outside the texture (%u levels, %u slices)", first_level,
+		    levels, first_slice, slices, base->levels, base->layers);
+		return NULL;
+	}
+	struct b2l_mtl_texture *t = calloc(1, sizeof(*t));
+	if (t == NULL) {
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&t->base, texture_destroy);
+	t->dev = base->dev;
+	t->format = format;
+	t->desc = base->desc;
+	t->desc.pixel_format = mtl_format;
+	t->desc.type = type;
+	t->desc.mip_levels = levels;
+	t->desc.array_length = is3d ? 1 : slices;
+	pthread_mutex_lock(&base->dev->lock);
+	pipe_resource_reference(&t->res, base->res);
+	pthread_mutex_unlock(&base->dev->lock);
+	if (base->surface != NULL) {
+		t->surface = (IOSurfaceRef)CFRetain(base->surface);
+	}
+	t->first_level = base->first_level + first_level;
+	t->levels = levels;
+	t->first_layer = is3d ? 0 : base->first_layer + first_slice;
+	t->layers = is3d ? 1 : slices;
+	t->target = target_of(type, base->target);
+	return t;
+}
+
+/* The layer (array slice, cube face) or depth plane a command names. */
+static unsigned
+texture_layer(const struct b2l_mtl_texture *t, uint32_t slice, uint32_t depth_plane)
+{
+	return t->res->target == PIPE_TEXTURE_3D ? depth_plane : t->first_layer + slice;
+}
+
+static void
+texture_box(const struct b2l_mtl_texture *t, const struct b2l_mtl_region *r, uint32_t slice, struct pipe_box *box)
+{
+	bool is3d = t->res->target == PIPE_TEXTURE_3D;
+	u_box_3d(r->x, r->y, is3d ? r->z : t->first_layer + slice, MAX2(r->width, 1), MAX2(r->height, 1),
+	    is3d ? MAX2(r->depth, 1) : 1, box);
+}
+
+static void
+texture_replace(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, uint32_t level, uint32_t slice,
+    const void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image)
+{
+	if (t == NULL || bytes == NULL || texture_level(t, level) > t->res->last_level) {
+		return;
+	}
+	struct pipe_box box;
+	texture_box(t, region, slice, &box);
+	uint64_t image = bytes_per_image != 0 ? bytes_per_image : bytes_per_row * (uint64_t)box.height;
+	const uint64_t u0 = now_us();
+	pthread_mutex_lock(&t->dev->lock);
+	t->dev->pipe->texture_subdata(t->dev->pipe, t->res, texture_level(t, level), PIPE_MAP_WRITE, &box, bytes,
+	    (unsigned)bytes_per_row, (uintptr_t)image);
+	pthread_mutex_unlock(&t->dev->lock);
+	__atomic_add_fetch(&upload_count, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&upload_bytes, (uint64_t)box.width * box.height * box.depth *
+	    util_format_get_blocksize(t->format), __ATOMIC_RELAXED);
+	const uint64_t u1 = now_us() - u0;
+	__atomic_add_fetch(&upload_us, u1, __ATOMIC_RELAXED);
+	stall_add(STALL_UPLOAD, u1);
+}
+
+/* Rows of a mapped texture into memory laid out as the caller asked. */
+static void
+texture_read_locked(struct b2l_mtl_texture *t, const struct pipe_box *box, uint32_t level, uint8_t *out,
+    uint64_t bytes_per_row, uint64_t bytes_per_image)
+{
+	struct pipe_context *pipe = t->dev->pipe;
+	struct pipe_transfer *transfer = NULL;
+	const uint8_t *map = pipe_texture_map_3d(pipe, t->res, level, PIPE_MAP_READ, box->x, box->y, box->z,
+	    box->width, box->height, box->depth, &transfer);
+	if (map == NULL) {
+		return;
+	}
+	size_t row = (size_t)box->width * util_format_get_blocksize(t->format);
+	uint64_t image = bytes_per_image != 0 ? bytes_per_image : bytes_per_row * (uint64_t)box->height;
+	for (int z = 0; z < box->depth; z++) {
+		for (int y = 0; y < box->height; y++) {
+			memcpy(out + (uint64_t)z * image + (uint64_t)y * bytes_per_row,
+			    map + (size_t)z * transfer->layer_stride + (size_t)y * transfer->stride, row);
+		}
+	}
+	pipe_texture_unmap(pipe, transfer);
+}
+
+static void
+texture_get(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, uint32_t level, uint32_t slice,
+    void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image)
+{
+	if (t == NULL || bytes == NULL || texture_level(t, level) > t->res->last_level) {
+		return;
+	}
+	struct pipe_box box;
+	texture_box(t, region, slice, &box);
+	pthread_mutex_lock(&t->dev->lock);
+	texture_read_locked(t, &box, texture_level(t, level), bytes, bytes_per_row, bytes_per_image);
+	pthread_mutex_unlock(&t->dev->lock);
+}
+
+static uint64_t
+texture_allocated_size(struct b2l_mtl_texture *t)
+{
+	if (t == NULL) {
+		return 0;
+	}
+	uint64_t bytes = 0;
+	for (unsigned l = 0; l <= t->res->last_level; l++) {
+		bytes += (uint64_t)u_minify(t->res->width0, l) * u_minify(t->res->height0, l) *
+		    u_minify(t->res->depth0, l) * t->res->array_size * util_format_get_blocksize(t->format) *
+		    MAX2(t->res->nr_samples, 1);
+	}
+	return bytes;
+}
+
+static void
+texture_release(struct b2l_mtl_texture *t)
+{
+	obj_unref(t);
+}
+
+/* ---- samplers and depth-stencil states ---- */
+
+struct b2l_mtl_sampler {
+	struct obj base;
+	struct b2l_mtl_device *dev;
+	void *cso;
+};
+
+static void
+sampler_destroy(void *self)
+{
+	struct b2l_mtl_sampler *s = self;
+	pthread_mutex_lock(&s->dev->lock);
+	if (s->cso != NULL) {
+		s->dev->pipe->delete_sampler_state(s->dev->pipe, s->cso);
+	}
+	pthread_mutex_unlock(&s->dev->lock);
+	free(s);
+}
+
+static unsigned
+sampler_wrap(uint32_t mode)
+{
+	switch (mode) {
+	case 1: return PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE;
+	case 2: return PIPE_TEX_WRAP_REPEAT;
+	case 3: return PIPE_TEX_WRAP_MIRROR_REPEAT;
+	case 4: case 5: return PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+	default: return PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+	}
+}
+
+static struct b2l_mtl_sampler *
+sampler_new(struct b2l_mtl_device *dev, const struct b2l_mtl_sampler_desc *d)
+{
+	struct pipe_sampler_state s;
+	memset(&s, 0, sizeof(s));
+	s.wrap_s = sampler_wrap(d->address[0]);
+	s.wrap_t = sampler_wrap(d->address[1]);
+	s.wrap_r = sampler_wrap(d->address[2]);
+	s.min_img_filter = d->min_filter == 1 ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+	s.mag_img_filter = d->mag_filter == 1 ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+	s.min_mip_filter = d->mip_filter == 2 ? PIPE_TEX_MIPFILTER_LINEAR :
+	    d->mip_filter == 1 ? PIPE_TEX_MIPFILTER_NEAREST : PIPE_TEX_MIPFILTER_NONE;
+	s.compare_mode = d->compare != 0 ? PIPE_TEX_COMPARE_R_TO_TEXTURE : PIPE_TEX_COMPARE_NONE;
+	s.compare_func = d->compare & 7;      /* Metal's order is Gallium's */
+	s.unnormalized_coords = !d->normalized;
+	s.max_anisotropy = d->max_anisotropy > 1 ? MIN2(d->max_anisotropy, 16) : 0;
+	s.seamless_cube_map = 1;
+	s.min_lod = d->lod_min;
+	s.max_lod = d->mip_filter == 0 ? d->lod_min : d->lod_max;
+	/* ClampToZero is transparent black; ClampToBorderColor the given one */
+	bool border = d->address[0] == 5 || d->address[1] == 5 || d->address[2] == 5;
+	float alpha = border && d->border != 0 ? 1.0f : 0.0f;
+	float colour = border && d->border == 2 ? 1.0f : 0.0f;
+	s.border_color.f[0] = s.border_color.f[1] = s.border_color.f[2] = colour;
+	s.border_color.f[3] = alpha;
+	struct b2l_mtl_sampler *out = calloc(1, sizeof(*out));
+	if (out == NULL) {
+		return NULL;
+	}
+	obj_init(&out->base, sampler_destroy);
+	out->dev = dev;
+	pthread_mutex_lock(&dev->lock);
+	out->cso = dev->pipe->create_sampler_state(dev->pipe, &s);
+	pthread_mutex_unlock(&dev->lock);
+	if (out->cso == NULL) {
+		free(out);
+		return NULL;
+	}
+	return out;
+}
+
+static void
+sampler_release(struct b2l_mtl_sampler *s)
+{
+	obj_unref(s);
+}
+
+struct b2l_mtl_depth_stencil {
+	struct obj base;
+	struct b2l_mtl_device *dev;
+	void *cso;
+};
+
+static void
+depth_stencil_destroy(void *self)
+{
+	struct b2l_mtl_depth_stencil *s = self;
+	pthread_mutex_lock(&s->dev->lock);
+	if (s->cso != NULL) {
+		s->dev->pipe->delete_depth_stencil_alpha_state(s->dev->pipe, s->cso);
+	}
+	pthread_mutex_unlock(&s->dev->lock);
+	free(s);
+}
+
+static unsigned
+stencil_op(uint32_t op)
+{
+	switch (op) {
+	case 1: return PIPE_STENCIL_OP_ZERO;
+	case 2: return PIPE_STENCIL_OP_REPLACE;
+	case 3: return PIPE_STENCIL_OP_INCR;
+	case 4: return PIPE_STENCIL_OP_DECR;
+	case 5: return PIPE_STENCIL_OP_INVERT;
+	case 6: return PIPE_STENCIL_OP_INCR_WRAP;
+	case 7: return PIPE_STENCIL_OP_DECR_WRAP;
+	default: return PIPE_STENCIL_OP_KEEP;
+	}
+}
+
+static struct b2l_mtl_depth_stencil *
+depth_stencil_new(struct b2l_mtl_device *dev, const struct b2l_mtl_depth_stencil_desc *d)
+{
+	struct pipe_depth_stencil_alpha_state s;
+	memset(&s, 0, sizeof(s));
+	s.depth_enabled = d->depth_compare != 7 || d->depth_write;
+	s.depth_writemask = d->depth_write;
+	s.depth_func = d->depth_compare & 7;
+	for (unsigned i = 0; i < 2 && d->stencil; i++) {
+		const struct b2l_mtl_stencil_desc *f = i == 0 ? &d->front : &d->back;
+		s.stencil[i].enabled = 1;
+		s.stencil[i].func = f->compare & 7;
+		s.stencil[i].fail_op = stencil_op(f->fail);
+		s.stencil[i].zfail_op = stencil_op(f->depth_fail);
+		s.stencil[i].zpass_op = stencil_op(f->pass);
+		s.stencil[i].valuemask = f->read_mask & 0xff;
+		s.stencil[i].writemask = f->write_mask & 0xff;
+	}
+	struct b2l_mtl_depth_stencil *out = calloc(1, sizeof(*out));
+	if (out == NULL) {
+		return NULL;
+	}
+	obj_init(&out->base, depth_stencil_destroy);
+	out->dev = dev;
+	pthread_mutex_lock(&dev->lock);
+	out->cso = dev->pipe->create_depth_stencil_alpha_state(dev->pipe, &s);
+	pthread_mutex_unlock(&dev->lock);
+	if (out->cso == NULL) {
+		free(out);
+		return NULL;
+	}
+	return out;
+}
+
+static void
+depth_stencil_release(struct b2l_mtl_depth_stencil *s)
+{
+	obj_unref(s);
+}
+
+/* ---- libraries and functions ---- */
+
+struct b2l_mtl_library {
+	struct obj base;
+	struct b2l_mtl_device *dev;
+	void *mem;                      /* ralloc: the parsed library */
+	const uint8_t *map;             /* the file, mapped, or ... */
+	size_t map_size;
+	uint8_t *copy;                  /* ... the bytes given, copied */
+	struct air_metallib lib;
+	/* Boot 94: each function's module, read when a function of it is first
+	 * made and kept until the library goes (air_module_open). Core Animation
+	 * made about twenty specialisations of one fragment function on the first
+	 * swipe, and each read the same bytes four times. modules_mem is a
+	 * context of its own, so that nothing else allocating in mem races with
+	 * it; modules_lock guards all three. */
+	pthread_mutex_t modules_lock;
+	void *modules_mem;
+	struct air_module **modules;
+	bool *module_failed;
+};
+
+static void
+library_destroy(void *self)
+{
+	struct b2l_mtl_library *l = self;
+	ralloc_free(l->modules_mem);
+	pthread_mutex_destroy(&l->modules_lock);
+	ralloc_free(l->mem);
+	if (l->map != NULL) {
+		munmap((void *)l->map, l->map_size);
+	}
+	free(l->copy);
+	free(l);
+}
+
+/* The AIR64 slice of a fat (0xCAFEBABE, big-endian) metallib, or the whole
+ * file when it is thin; NULL when it has no AIR64 slice. */
+static const uint8_t *
+thin_slice(const uint8_t *data, size_t size, size_t *out_size)
+{
+	if (size < 8 || data[0] != 0xca || data[1] != 0xfe || data[2] != 0xba || data[3] != 0xbe) {
+		*out_size = size;
+		return data;
+	}
+	uint32_t n = (uint32_t)data[4] << 24 | (uint32_t)data[5] << 16 | (uint32_t)data[6] << 8 | data[7];
+	for (uint32_t i = 0; i < n && 8 + 20 * (size_t)i + 20 <= size; i++) {
+		const uint8_t *e = data + 8 + 20 * i;
+		uint32_t cpu = (uint32_t)e[0] << 24 | (uint32_t)e[1] << 16 | (uint32_t)e[2] << 8 | e[3];
+		uint32_t off = (uint32_t)e[8] << 24 | (uint32_t)e[9] << 16 | (uint32_t)e[10] << 8 | e[11];
+		uint32_t len = (uint32_t)e[12] << 24 | (uint32_t)e[13] << 16 | (uint32_t)e[14] << 8 | e[15];
+		if (cpu == MTL_AIR64_CPU && (size_t)off + len <= size) {
+			*out_size = len;
+			return data + off;
+		}
+	}
+	return NULL;
+}
+
+static struct b2l_mtl_library *
+library_parse(struct b2l_mtl_library *l, const uint8_t *data, size_t size, char *why, size_t why_size)
+{
+	size_t thin_size = 0;
+	const uint8_t *thin = thin_slice(data, size, &thin_size);
+	const char *error = NULL;
+	l->mem = ralloc_context(NULL);
+	if (thin == NULL || !air_metallib_parse(l->mem, thin, thin_size, &l->lib, &error)) {
+		say(why, why_size, "%s", thin == NULL ? "no AIR64 slice" : error != NULL ? error : "not a metallib");
+		obj_unref(l);
+		return NULL;
+	}
+	return l;
+}
+
+static struct b2l_mtl_library *
+library_open(struct b2l_mtl_device *dev, const char *path, char *why, size_t why_size)
+{
+	int fd = open(path, O_RDONLY);
+	struct stat st;
+	if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
+		say(why, why_size, "%s: cannot open (errno %d)", path, errno);
+		if (fd >= 0) {
+			close(fd);
+		}
+		return NULL;
+	}
+	size_t size = (size_t)st.st_size;
+	const uint8_t *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (data == MAP_FAILED) {
+		say(why, why_size, "%s: mmap failed (errno %d)", path, errno);
+		return NULL;
+	}
+	struct b2l_mtl_library *l = calloc(1, sizeof(*l));
+	if (l == NULL) {
+		munmap((void *)data, size);
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&l->base, library_destroy);
+	pthread_mutex_init(&l->modules_lock, NULL);
+	l->dev = dev;
+	l->map = data;
+	l->map_size = size;
+	return library_parse(l, data, size, why, why_size);
+}
+
+static struct b2l_mtl_library *
+library_new_data(struct b2l_mtl_device *dev, const void *bytes, size_t size, char *why, size_t why_size)
+{
+	struct b2l_mtl_library *l = calloc(1, sizeof(*l));
+	if (l == NULL || bytes == NULL || size == 0 || (l->copy = malloc(size)) == NULL) {
+		free(l);
+		say(why, why_size, bytes == NULL || size == 0 ? "no bytes" : "out of memory");
+		return NULL;
+	}
+	obj_init(&l->base, library_destroy);
+	pthread_mutex_init(&l->modules_lock, NULL);
+	l->dev = dev;
+	memcpy(l->copy, bytes, size);
+	return library_parse(l, l->copy, size, why, why_size);
+}
+
+static uint32_t
+library_count(struct b2l_mtl_library *l)
+{
+	return l != NULL ? l->lib.num_functions : 0;
+}
+
+static const char *
+library_name(struct b2l_mtl_library *l, uint32_t index)
+{
+	return l != NULL && index < l->lib.num_functions ? l->lib.functions[index].name : NULL;
+}
+
+static int32_t
+library_find(struct b2l_mtl_library *l, const char *name)
+{
+	for (uint32_t i = 0; l != NULL && name != NULL && i < l->lib.num_functions; i++) {
+		if (l->lib.functions[i].name != NULL && strcmp(l->lib.functions[i].name, name) == 0) {
+			return (int32_t)i;
+		}
+	}
+	return -1;
+}
+
+static void
+library_release(struct b2l_mtl_library *l)
+{
+	obj_unref(l);
+}
+
+/* Boot 94: the module of function index, read once (see modules above);
+ * NULL when it cannot be read, and then the callers read the bytes as before
+ * and fail the way they always did. */
+static const struct air_module *
+library_module(struct b2l_mtl_library *l, uint32_t index)
+{
+	static unsigned reads, reuses;
+	const struct air_module *m = NULL;
+	bool read = false;
+	uint64_t us = 0;
+	pthread_mutex_lock(&l->modules_lock);
+	if (l->modules_mem == NULL && l->lib.num_functions != 0) {
+		l->modules_mem = ralloc_context(NULL);
+		l->modules = rzalloc_array(l->modules_mem, struct air_module *, l->lib.num_functions);
+		l->module_failed = rzalloc_array(l->modules_mem, bool, l->lib.num_functions);
+	}
+	if (l->modules != NULL && l->module_failed != NULL && index < l->lib.num_functions) {
+		if (l->modules[index] == NULL && !l->module_failed[index]) {
+			const struct air_metallib_function *mf = &l->lib.functions[index];
+			const char *error = NULL;
+			const uint64_t t0 = now_us();
+			l->modules[index] = air_module_open(l->modules_mem, mf->bitcode, mf->bitcode_size, &error);
+			l->module_failed[index] = l->modules[index] == NULL;
+			us = now_us() - t0;
+			read = true;
+		}
+		m = l->modules[index];
+	}
+	pthread_mutex_unlock(&l->modules_lock);
+	if (read) {
+		const unsigned n = __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
+		if (n <= 12 || n % 50 == 0) {
+			b2l_drm_note("mtl M4: %s: module read once in %llu ms (%u bytes of bitcode)%s; %u read so far",
+			    l->lib.functions[index].name, (unsigned long long)(us / 1000),
+			    (unsigned)l->lib.functions[index].bitcode_size, m != NULL ? ", kept with its library" :
+			    ", unreadable", n);
+		}
+	} else if (m != NULL) {
+		const unsigned n = __atomic_add_fetch(&reuses, 1, __ATOMIC_RELAXED);
+		if (n == 1 || n == 10 || n % 100 == 0) {
+			b2l_drm_note("mtl M4: a module read before used again (%u times so far, %u modules read)", n,
+			    __atomic_load_n(&reads, __ATOMIC_RELAXED));
+		}
+	}
+	return m;
+}
+
+struct b2l_mtl_function {
+	struct obj base;
+	struct b2l_mtl_library *library;        /* held: the module is in its bytes */
+	uint32_t index;
+	void *mem;
+	struct air_constant_value *constants;
+	unsigned num_constants;
+	int32_t stage;
+	pthread_mutex_t lock;
+	nir_shader *nir;                        /* translated and cleaned up, kept for every pipeline */
+	struct air_shader_info info;
+	bool failed;
+	char error[192];
+	uint32_t translate_ms, instructions;
+	/* M4: an earlier function with the same bitcode and constants, held;
+	 * nir and info are then its own (read only, in its memory). */
+	struct b2l_mtl_function *twin;
+	unsigned char key[20];                  /* M4: function_key(), when keyed */
+	bool keyed;
+};
+
+static void
+function_destroy(void *self)
+{
+	struct b2l_mtl_function *f = self;
+	ralloc_free(f->mem);
+	pthread_mutex_destroy(&f->lock);
+	obj_unref(f->twin);
+	obj_unref(f->library);
+	free(f);
+}
+
+static struct b2l_mtl_function *
+function_new(struct b2l_mtl_library *l, uint32_t index, const struct b2l_mtl_constant *given, uint32_t count,
+    char *why, size_t why_size)
+{
+	if (l == NULL || index >= l->lib.num_functions) {
+		say(why, why_size, "no function %u", index);
+		return NULL;
+	}
+	const struct air_metallib_function *mf = &l->lib.functions[index];
+	struct b2l_mtl_function *f = calloc(1, sizeof(*f));
+	if (f == NULL) {
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&f->base, function_destroy);
+	pthread_mutex_init(&f->lock, NULL);
+	f->library = obj_ref(l);
+	f->index = index;
+	f->mem = ralloc_context(NULL);
+	const uint64_t made0 = now_us();
+	const char *error = NULL;
+	struct air_constant_decl *decls = NULL;
+	unsigned num_decls = 0;
+	const struct air_module *module = library_module(l, index);
+	if (module != NULL) {
+		f->stage = air_module_stage_of(f->mem, module, NULL);
+		f->num_constants = air_module_function_constants_of(f->mem, module, &f->constants);
+		num_decls = air_module_function_constant_decls_of(f->mem, module, &decls);
+	} else {
+		f->stage = air_module_stage(f->mem, mf->bitcode, mf->bitcode_size, NULL, &error);
+		f->num_constants = air_module_function_constants(f->mem, mf->bitcode, mf->bitcode_size, &f->constants);
+		num_decls = air_module_function_constant_decls(f->mem, mf->bitcode, mf->bitcode_size, &decls);
+	}
+	unsigned unmatched = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		int32_t want = given[i].index;
+		if (want < 0 && given[i].name != NULL) {
+			for (unsigned k = 0; k < num_decls; k++) {
+				if (decls[k].name != NULL && strcmp(decls[k].name, given[i].name) == 0) {
+					want = (int32_t)decls[k].index;
+					break;
+				}
+			}
+		}
+		bool found = false;
+		for (unsigned k = 0; want >= 0 && k < f->num_constants; k++) {
+			if (f->constants[k].index == (unsigned)want) {
+				uint64_t bits[2] = { 0, 0 };     /* up to a float4 (boot 91) */
+				memcpy(bits, given[i].bytes, MIN2(given[i].size, sizeof(bits)));
+				f->constants[k].bits = bits[0];
+				f->constants[k].bits_hi = bits[1];
+				f->constants[k].supplied = true;
+				found = true;
+			}
+		}
+		unmatched += !found;
+	}
+	unsigned supplied = 0;
+	for (unsigned k = 0; k < f->num_constants; k++) {
+		supplied += f->constants[k].supplied;
+	}
+	if (unmatched != 0) {
+		/* Metal ignores a constant the function does not declare. */
+		say(why, why_size, "%u of %u constants given are not this function's; %u of %u declared supplied",
+		    unmatched, count, supplied, f->num_constants);
+	} else {
+		/* S10 port: the plug-in logs this for the first functions (boot 72). */
+		say(why, why_size, "%u of %u declared constants supplied (%u named decls)", supplied, f->num_constants,
+		    num_decls);
+	}
+	stall_add(STALL_FUNCTION, now_us() - made0);
+	return f;
+}
+
+static int32_t
+function_stage(struct b2l_mtl_function *f)
+{
+	return f != NULL ? f->stage : -1;
+}
+
+static const char *
+function_name(struct b2l_mtl_function *f)
+{
+	return f != NULL ? f->library->lib.functions[f->index].name : NULL;
+}
+
+static void
+function_release(struct b2l_mtl_function *f)
+{
+	obj_unref(f);
+}
+
+static unsigned
+count_instrs(nir_shader *nir)
+{
+	unsigned n = 0;
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				n++;
+			}
+		}
+	}
+	return n;
+}
+
+/* NIR's usual clean-up to a fixed point: what folding the constants left. */
+static void
+tidy(nir_shader *nir)
+{
+	bool progress = true;
+	for (unsigned i = 0; progress && i < 16; i++) {
+		progress = false;
+		progress |= nir_copy_prop(nir);
+		progress |= nir_opt_constant_folding(nir);
+		progress |= nir_opt_dce(nir);
+		progress |= nir_opt_dead_cf(nir);
+		progress |= nir_opt_cse(nir);
+	}
+}
+
+/* M4: what a translation depends on, the function's bitcode and the
+ * constants as given (which were supplied, and their bits). */
+static void
+function_key(const struct b2l_mtl_function *f, unsigned char sha1[20])
+{
+	const struct air_metallib_function *mf = &f->library->lib.functions[f->index];
+	struct mesa_sha1 ctx;
+	_mesa_sha1_init(&ctx);
+	_mesa_sha1_update(&ctx, mf->bitcode, mf->bitcode_size);
+	for (unsigned k = 0; k < f->num_constants; k++) {
+		const uint64_t entry[3] = { f->constants[k].index, f->constants[k].bits, f->constants[k].supplied };
+		_mesa_sha1_update(&ctx, entry, sizeof(entry));
+		if (f->constants[k].bits_hi != 0) {     /* a wider value; the key of others unchanged */
+			_mesa_sha1_update(&ctx, &f->constants[k].bits_hi, sizeof(f->constants[k].bits_hi));
+		}
+	}
+	_mesa_sha1_final(&ctx, sha1);
+}
+
+/* M4: an earlier translation of the same function with the same constants
+ * (Core Animation makes a new MTLFunction for every pipeline): shared, its
+ * NIR cloned by each pipeline as f's own would be. */
+static bool
+function_share(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const unsigned char sha1[20])
+{
+	struct b2l_mtl_function *twin = NULL;
+	pthread_mutex_lock(&dev->functions_lock);
+	for (unsigned i = 0; i < ARRAY_SIZE(dev->translated); i++) {
+		if (dev->translated[i].function != NULL && memcmp(dev->translated[i].sha1, sha1, 20) == 0) {
+			twin = obj_ref(dev->translated[i].function);
+			break;
+		}
+	}
+	unsigned hits = twin != NULL ? ++dev->translated_hits : 0;
+	if (twin != NULL) {
+		dev->translated_saved_ms += twin->translate_ms;
+	}
+	unsigned saved = dev->translated_saved_ms;
+	pthread_mutex_unlock(&dev->functions_lock);
+	if (twin == NULL) {
+		return false;
+	}
+	f->twin = twin;
+	f->nir = twin->nir;
+	f->info = twin->info;
+	f->instructions = twin->instructions;
+	f->translate_ms = 0;
+	if (hits <= 40 || hits % 100 == 0) {
+		b2l_drm_note("mtl M4: %s: translated before with the same constants, shared (%u ms saved; %u shared, "
+		    "%u ms in all)", twin->library->lib.functions[twin->index].name, twin->translate_ms, hits, saved);
+	}
+	return true;
+}
+
+static void
+function_keep(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const unsigned char sha1[20])
+{
+	pthread_mutex_lock(&dev->functions_lock);
+	struct translated_function *slot = &dev->translated[dev->translated_next++ % ARRAY_SIZE(dev->translated)];
+	struct b2l_mtl_function *old = slot->function;
+	memcpy(slot->sha1, sha1, 20);
+	slot->function = obj_ref(f);
+	pthread_mutex_unlock(&dev->functions_lock);
+	obj_unref(old);
+}
+
+/*
+ * M4 (boot 89): with Panfrost's shaders read from the disk cache, the AIR
+ * translation was what remained: 217 pipelines, 40 s of translating in a
+ * boot, up to 2.2 s at a time (the lock screen's stops). A translated function
+ * (its NIR, cleaned up, and the air_shader_info beside it) is stored in the
+ * same disk cache by its key (function_key: bitcode and constants), and the
+ * next boot reads it back instead of translating. The cache's name for the
+ * driver covers every file under scripts/mesa, the translator included.
+ */
+#define AIR_DISK_MAGIC 0x42324c41u              /* "B2LA" */
+#define AIR_DISK_VERSION 1u
+
+static struct disk_cache *
+air_disk(struct b2l_mtl_device *dev)
+{
+	return dev->screen->get_disk_shader_cache != NULL ? dev->screen->get_disk_shader_cache(dev->screen) : NULL;
+}
+
+static void
+air_disk_key(struct disk_cache *dc, const unsigned char key[20], cache_key out)
+{
+	unsigned char data[28];
+	memcpy(data, "b2l:air:", 8);
+	memcpy(data + 8, key, 20);
+	disk_cache_compute_key(dc, data, sizeof(data), out);
+}
+
+static void
+blob_write_str(struct blob *b, const char *s)
+{
+	blob_write_uint8(b, s != NULL);
+	if (s != NULL) {
+		blob_write_string(b, s);
+	}
+}
+
+static const char *
+blob_read_str(struct blob_reader *r, void *mem)
+{
+	if (!blob_read_uint8(r)) {
+		return NULL;
+	}
+	const char *s = blob_read_string(r);
+	return s != NULL ? ralloc_strdup(mem, s) : NULL;
+}
+
+static void
+air_info_write(struct blob *b, const struct air_shader_info *info)
+{
+	blob_write_uint32(b, AIR_DISK_MAGIC);
+	blob_write_uint32(b, AIR_DISK_VERSION);
+	blob_write_uint32(b, (uint32_t)info->stage);
+	blob_write_str(b, info->entry_point);
+	blob_write_uint32(b, info->num_resources);
+	for (unsigned i = 0; i < info->num_resources; i++) {
+		const struct air_resource *r = &info->resources[i];
+		blob_write_uint32(b, (uint32_t)r->kind);
+		blob_write_uint32(b, r->index);
+		blob_write_uint32(b, r->size);
+		blob_write_uint8(b, r->read);
+		blob_write_uint8(b, r->write);
+		blob_write_uint8(b, r->ir_write);
+		blob_write_uint8(b, r->null_texture);
+		blob_write_uint32(b, r->param);
+		blob_write_str(b, r->name);
+		blob_write_str(b, r->type_name);
+		blob_write_uint8(b, r->inline_sampler);
+		blob_write_uint64(b, r->sampler_state);
+		blob_write_bytes(b, &r->sampler, sizeof(r->sampler));
+		blob_write_uint32(b, (uint32_t)r->raster_order_group);
+		blob_write_uint32(b, r->argbuf_set);
+		blob_write_uint32(b, r->argbuf_id);
+		blob_write_uint32(b, r->argbuf_offset);
+	}
+	blob_write_uint32(b, info->num_varyings);
+	for (unsigned i = 0; i < info->num_varyings; i++) {
+		const struct air_varying *v = &info->varyings[i];
+		blob_write_str(b, v->name);
+		blob_write_str(b, v->link);
+		blob_write_uint32(b, v->slot);
+		blob_write_uint32(b, v->components);
+		blob_write_uint8(b, v->flat);
+		blob_write_uint8(b, v->centroid);
+		blob_write_uint8(b, v->sample);
+		blob_write_uint8(b, v->no_perspective);
+	}
+	blob_write_uint32(b, info->num_vertex_attributes);
+	for (unsigned i = 0; i < info->num_vertex_attributes; i++) {
+		const struct air_vertex_attribute *a = &info->vertex_attributes[i];
+		blob_write_uint32(b, a->index);
+		blob_write_uint32(b, a->location);
+		blob_write_uint32(b, a->components);
+		blob_write_uint32(b, a->driver_location);
+		blob_write_uint32(b, a->bit_size);
+		blob_write_uint32(b, (uint32_t)a->base_type);
+		blob_write_str(b, a->name);
+		blob_write_str(b, a->type_name);
+		blob_write_uint8(b, a->used);
+		blob_write_str(b, a->function_constant);
+	}
+	blob_write_uint32(b, info->vertex_attributes_read);
+	blob_write_uint32(b, info->num_render_targets);
+	blob_write_uint32(b, info->fbfetch_targets);
+	blob_write_uint32(b, info->raster_order_groups);
+	blob_write_uint32(b, info->num_notes);
+	for (unsigned i = 0; i < info->num_notes; i++) {
+		blob_write_str(b, info->notes[i]);
+	}
+	blob_write_uint32(b, info->threadgroup_bytes);
+	blob_write_uint8(b, info->has_threadgroup_arg);
+	blob_write_uint32(b, info->threadgroup_arg_base);
+}
+
+static bool
+air_info_read(struct blob_reader *r, void *mem, struct air_shader_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	if (blob_read_uint32(r) != AIR_DISK_MAGIC || blob_read_uint32(r) != AIR_DISK_VERSION) {
+		return false;
+	}
+	info->stage = (gl_shader_stage)blob_read_uint32(r);
+	info->entry_point = blob_read_str(r, mem);
+	info->num_resources = blob_read_uint32(r);
+	if (r->overrun || info->num_resources > 4096) {
+		return false;
+	}
+	info->resources = rzalloc_array(mem, struct air_resource, MAX2(info->num_resources, 1));
+	for (unsigned i = 0; i < info->num_resources && !r->overrun; i++) {
+		struct air_resource *x = &info->resources[i];
+		x->kind = (enum air_resource_kind)blob_read_uint32(r);
+		x->index = blob_read_uint32(r);
+		x->size = blob_read_uint32(r);
+		x->read = blob_read_uint8(r);
+		x->write = blob_read_uint8(r);
+		x->ir_write = blob_read_uint8(r);
+		x->null_texture = blob_read_uint8(r);
+		x->param = blob_read_uint32(r);
+		x->name = blob_read_str(r, mem);
+		x->type_name = blob_read_str(r, mem);
+		x->inline_sampler = blob_read_uint8(r);
+		x->sampler_state = blob_read_uint64(r);
+		blob_copy_bytes(r, &x->sampler, sizeof(x->sampler));
+		x->raster_order_group = (int)blob_read_uint32(r);
+		x->argbuf_set = blob_read_uint32(r);
+		x->argbuf_id = blob_read_uint32(r);
+		x->argbuf_offset = blob_read_uint32(r);
+	}
+	info->num_varyings = blob_read_uint32(r);
+	if (r->overrun || info->num_varyings > 4096) {
+		return false;
+	}
+	info->varyings = rzalloc_array(mem, struct air_varying, MAX2(info->num_varyings, 1));
+	for (unsigned i = 0; i < info->num_varyings && !r->overrun; i++) {
+		struct air_varying *v = &info->varyings[i];
+		v->name = blob_read_str(r, mem);
+		v->link = blob_read_str(r, mem);
+		v->slot = blob_read_uint32(r);
+		v->components = blob_read_uint32(r);
+		v->flat = blob_read_uint8(r);
+		v->centroid = blob_read_uint8(r);
+		v->sample = blob_read_uint8(r);
+		v->no_perspective = blob_read_uint8(r);
+	}
+	info->num_vertex_attributes = blob_read_uint32(r);
+	if (r->overrun || info->num_vertex_attributes > 4096) {
+		return false;
+	}
+	info->vertex_attributes = rzalloc_array(mem, struct air_vertex_attribute, MAX2(info->num_vertex_attributes, 1));
+	for (unsigned i = 0; i < info->num_vertex_attributes && !r->overrun; i++) {
+		struct air_vertex_attribute *a = &info->vertex_attributes[i];
+		a->index = blob_read_uint32(r);
+		a->location = blob_read_uint32(r);
+		a->components = blob_read_uint32(r);
+		a->driver_location = blob_read_uint32(r);
+		a->bit_size = blob_read_uint32(r);
+		a->base_type = (enum air_attribute_base_type)blob_read_uint32(r);
+		a->name = blob_read_str(r, mem);
+		a->type_name = blob_read_str(r, mem);
+		a->used = blob_read_uint8(r);
+		a->function_constant = blob_read_str(r, mem);
+	}
+	info->vertex_attributes_read = blob_read_uint32(r);
+	info->num_render_targets = blob_read_uint32(r);
+	info->fbfetch_targets = blob_read_uint32(r);
+	info->raster_order_groups = blob_read_uint32(r);
+	info->num_notes = blob_read_uint32(r);
+	if (r->overrun || info->num_notes > 4096) {
+		return false;
+	}
+	info->notes = rzalloc_array(mem, const char *, MAX2(info->num_notes, 1));
+	for (unsigned i = 0; i < info->num_notes && !r->overrun; i++) {
+		info->notes[i] = blob_read_str(r, mem);
+	}
+	info->threadgroup_bytes = blob_read_uint32(r);
+	info->has_threadgroup_arg = blob_read_uint8(r);
+	info->threadgroup_arg_base = blob_read_uint32(r);
+	return !r->overrun;
+}
+
+static bool
+function_from_disk(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const unsigned char key[20])
+{
+	struct disk_cache *dc = air_disk(dev);
+	if (dc == NULL) {
+		return false;
+	}
+	cache_key ck;
+	air_disk_key(dc, key, ck);
+	size_t size = 0;
+	void *data = disk_cache_get(dc, ck, &size);
+	if (data == NULL) {
+		return false;
+	}
+	struct blob_reader r;
+	blob_reader_init(&r, data, size);
+	struct air_shader_info info;
+	bool ok = air_info_read(&r, f->mem, &info);
+	nir_shader *nir = ok ? nir_deserialize(f->mem, dev->nir_options, &r) : NULL;
+	ok = nir != NULL && !r.overrun;
+	free(data);
+	if (!ok) {
+		return false;
+	}
+	f->nir = nir;
+	f->info = info;
+	f->instructions = count_instrs(nir);
+	return true;
+}
+
+static void
+function_to_disk(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const unsigned char key[20])
+{
+	struct disk_cache *dc = air_disk(dev);
+	if (dc == NULL || f->nir == NULL) {
+		return;
+	}
+	struct blob b;
+	blob_init(&b);
+	air_info_write(&b, &f->info);
+	nir_serialize(&b, f->nir, false);
+	if (!b.out_of_memory) {
+		cache_key ck;
+		air_disk_key(dc, key, ck);
+		disk_cache_put(dc, ck, b.data, b.size, NULL);
+	}
+	blob_finish(&b);
+}
+
+/* Translated once, with the function's constants, and kept. */
+static bool
+function_translate(struct b2l_mtl_device *dev, struct b2l_mtl_function *f)
+{
+	pthread_mutex_lock(&f->lock);
+	unsigned char key[20];
+	bool keyed = false;
+	if (f->nir == NULL && !f->failed) {
+		function_key(f, key);
+		memcpy(f->key, key, sizeof(key));
+		f->keyed = true;
+		keyed = true;
+		if (function_share(dev, f, key)) {
+			keyed = false;
+		}
+	}
+	if (f->nir == NULL && !f->failed && keyed) {
+		const uint64_t d0 = now_us();
+		if (function_from_disk(dev, f, key)) {
+			f->translate_ms = (uint32_t)((now_us() - d0) / 1000);
+			static unsigned from_disk;
+			const unsigned n = __atomic_add_fetch(&from_disk, 1, __ATOMIC_RELAXED);
+			if (n <= 24 || n % 100 == 0) {
+				b2l_drm_note("mtl M4: %s: translation read from the disk cache in %u ms (%u so far)",
+				    f->library->lib.functions[f->index].name, f->translate_ms, n);
+			}
+			function_keep(dev, f, key);
+			keyed = false;
+		}
+	}
+	if (f->nir == NULL && !f->failed) {
+		const struct air_metallib_function *mf = &f->library->lib.functions[f->index];
+		struct air_to_nir_options options;
+		memset(&options, 0, sizeof(options));
+		options.constants = f->constants;
+		options.num_constants = f->num_constants;
+		const char *error = NULL;
+		uint64_t t0 = now_us();
+		options.module = library_module(f->library, f->index);
+		f->nir = air_to_nir(f->mem, mf->bitcode, mf->bitcode_size, NULL, &options, dev->nir_options, &f->info,
+		    &error);
+		if (f->nir == NULL) {
+			f->failed = true;
+			snprintf(f->error, sizeof(f->error), "%s: %s", mf->name, error != NULL ? error : "refused");
+		} else {
+			tidy(f->nir);
+			f->instructions = count_instrs(f->nir);
+		}
+		f->translate_ms = (uint32_t)((now_us() - t0) / 1000);
+		if (f->nir != NULL && keyed) {
+			function_keep(dev, f, key);
+			function_to_disk(dev, f, key);
+		}
+	}
+	bool ok = f->nir != NULL;
+	pthread_mutex_unlock(&f->lock);
+	return ok;
+}
+
+/* ---- render pipelines ---- */
+
+/* What a stage of a pipeline reads, from its functions' interface (M2b):
+ * Metal's [[buffer(n)]] constant is UBO n, a device buffer SSBO n,
+ * [[texture(n)]] sampler view n, [[sampler(n)]] sampler state n. */
+struct stage_bindings {
+	unsigned ubos;                          /* the shader's UBO count, before Panfrost's sysvals */
+	uint32_t ssbo_mask, ssbo_written;
+	uint32_t texture_mask, null_texture_mask;
+	uint32_t sampler_mask;
+	uint32_t image_mask, image_written;     /* textures written (storage images) */
+	void *inline_samplers[B2L_MTL_MAX_SAMPLERS];    /* constexpr samplers, made here */
+	unsigned argument_members;              /* not bound yet: logged when made */
+};
+
+struct b2l_mtl_render_pipeline {
+	struct obj base;
+	struct b2l_mtl_device *dev;
+	struct b2l_mtl_function *vertex, *fragment;     /* held */
+	void *vs, *fs, *blend, *velems;
+	unsigned num_elements;
+	uint32_t vb_mask;                       /* vertex buffer slots the elements read */
+	unsigned vb_count;                      /* the highest of them + 1 */
+	int zero_slot;                          /* the slot of the attributes not described, -1: none */
+	bool point_size;                        /* the vertex function writes [[point_size]] */
+	bool vs_shared, fs_shared;              /* M4: vs, fs are entries of dev->shaders */
+	struct stage_bindings bind[2];          /* B2L_MTL_VERTEX, B2L_MTL_FRAGMENT */
+	struct b2l_mtl_render_pipeline_desc desc;
+};
+
+/* M4: a shader's identity, the SHA-1 of its final NIR; false if it could not
+ * be serialized (then it is not shared). */
+static bool
+shader_key(const nir_shader *nir, unsigned char sha1[20])
+{
+	struct blob blob;
+	blob_init(&blob);
+	nir_serialize(&blob, nir, false);
+	bool ok = !blob.out_of_memory;
+	if (ok) {
+		_mesa_sha1_compute(blob.data, blob.size, sha1);
+	}
+	blob_finish(&blob);
+	return ok;
+}
+
+static void
+shader_delete(struct b2l_mtl_device *dev, void *cso, gl_shader_stage stage)
+{
+	if (stage == MESA_SHADER_VERTEX) {
+		dev->pipe->delete_vs_state(dev->pipe, cso);
+	} else {
+		dev->pipe->delete_fs_state(dev->pipe, cso);
+	}
+}
+
+/*
+ * M4: the Panfrost shader for this NIR, which the driver then owns: one made
+ * before for the same NIR if there is one (the NIR is freed), otherwise a new
+ * one, kept for later pipelines while there is room (an entry no pipeline
+ * holds makes room). Under dev->lock. *shared: the shader is an entry
+ * (shader_put gives it back); *ms: the time it took to make, 0 if shared.
+ */
+static void *
+shader_get(struct b2l_mtl_device *dev, nir_shader *nir, const unsigned char *key, bool *shared, bool *hit,
+    uint32_t *ms)
+{
+	const gl_shader_stage stage = nir->info.stage;
+	struct shared_shader *empty = NULL, *idle = NULL;
+	*shared = *hit = false;
+	*ms = 0;
+	for (unsigned i = 0; key != NULL && i < ARRAY_SIZE(dev->shaders); i++) {
+		struct shared_shader *s = &dev->shaders[i];
+		if (s->cso == NULL) {
+			if (empty == NULL) {
+				empty = s;
+			}
+			continue;
+		}
+		if (s->stage == stage && memcmp(s->sha1, key, 20) == 0) {
+			s->users++;
+			dev->shader_hits++;
+			dev->shader_saved_ms += s->compile_ms;
+			*shared = *hit = true;
+			ralloc_free(nir);
+			return s->cso;
+		}
+		if (s->users == 0 && idle == NULL) {
+			idle = s;
+		}
+	}
+	struct pipe_shader_state state;
+	memset(&state, 0, sizeof(state));
+	state.type = PIPE_SHADER_IR_NIR;
+	state.ir.nir = nir;
+	const uint64_t t0 = now_us();
+	void *cso = stage == MESA_SHADER_VERTEX ? dev->pipe->create_vs_state(dev->pipe, &state) :
+	    dev->pipe->create_fs_state(dev->pipe, &state);
+	*ms = (uint32_t)((now_us() - t0) / 1000);
+	struct shared_shader *slot = empty != NULL ? empty : idle;
+	if (cso == NULL || key == NULL || slot == NULL) {
+		return cso;
+	}
+	if (slot->cso != NULL) {
+		shader_delete(dev, slot->cso, slot->stage);
+	}
+	memcpy(slot->sha1, key, 20);
+	slot->stage = stage;
+	slot->cso = cso;
+	slot->users = 1;
+	slot->compile_ms = *ms;
+	*shared = true;
+	return cso;
+}
+
+/* Under dev->lock. */
+static void
+shader_put(struct b2l_mtl_device *dev, void *cso, gl_shader_stage stage, bool shared)
+{
+	if (cso == NULL) {
+		return;
+	}
+	if (shared) {
+		for (unsigned i = 0; i < ARRAY_SIZE(dev->shaders); i++) {
+			if (dev->shaders[i].cso == cso) {
+				if (dev->shaders[i].users != 0) {
+					dev->shaders[i].users--;
+				}
+				return;
+			}
+		}
+	}
+	shader_delete(dev, cso, stage);
+}
+
+static void
+render_pipeline_destroy(void *self)
+{
+	struct b2l_mtl_render_pipeline *p = self;
+	struct pipe_context *pipe = p->dev->pipe;
+	pthread_mutex_lock(&p->dev->lock);
+	for (unsigned s = 0; s < 2; s++) {
+		for (unsigned i = 0; i < B2L_MTL_MAX_SAMPLERS; i++) {
+			if (p->bind[s].inline_samplers[i] != NULL) {
+				pipe->delete_sampler_state(pipe, p->bind[s].inline_samplers[i]);
+			}
+		}
+	}
+	shader_put(p->dev, p->vs, MESA_SHADER_VERTEX, p->vs_shared);
+	shader_put(p->dev, p->fs, MESA_SHADER_FRAGMENT, p->fs_shared);
+	if (p->blend != NULL) {
+		pipe->delete_blend_state(pipe, p->blend);
+	}
+	if (p->velems != NULL) {
+		pipe->delete_vertex_elements_state(pipe, p->velems);
+	}
+	pthread_mutex_unlock(&p->dev->lock);
+	obj_unref(p->vertex);
+	obj_unref(p->fragment);
+	free(p);
+}
+
+/* Metal's [[position]] has its origin at the top left, as the Mali's pixel
+ * coordinate does, and its centre at the half pixel; Bifrost lowers
+ * load_frag_coord to the integer pixel coordinate, so the half is added. */
+static bool
+frag_coord_center(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+	if (intr->intrinsic != nir_intrinsic_load_frag_coord) {
+		return false;
+	}
+	b->cursor = nir_after_instr(&intr->instr);
+	nir_def *wpos = nir_fadd(b, &intr->def, nir_imm_vec4(b, 0.5f, 0.5f, 0.0f, 0.0f));
+	nir_def_rewrite_uses_after(&intr->def, wpos, wpos->parent_instr);
+	return true;
+}
+
+/*
+ * Each fragment input takes the slot of the vertex output with the same link
+ * name (the frontend numbers each stage's varyings in its own order); one the
+ * vertex function does not write gets a slot of its own nothing writes.
+ */
+static void
+link_varyings(nir_shader *fs, const struct air_shader_info *vi, const struct air_shader_info *fi,
+    struct b2l_mtl_pipeline_report *report)
+{
+	uint64_t written = 0;
+	for (unsigned i = 0; i < vi->num_varyings; i++) {
+		if (vi->varyings[i].slot < 64) {
+			written |= BITFIELD64_BIT(vi->varyings[i].slot);
+		}
+	}
+	uint64_t taken = written, old_bits = 0, new_bits = 0;
+	unsigned spare = VARYING_SLOT_VAR31;
+	nir_foreach_shader_in_variable(var, fs) {
+		const struct air_varying *in = NULL;
+		for (unsigned j = 0; j < fi->num_varyings; j++) {
+			if ((int)fi->varyings[j].slot == var->data.location) {
+				in = &fi->varyings[j];
+				break;
+			}
+		}
+		if (in == NULL) {
+			continue;
+		}
+		int to = -1;
+		for (unsigned k = 0; in->link != NULL && k < vi->num_varyings; k++) {
+			if (vi->varyings[k].link != NULL && strcmp(vi->varyings[k].link, in->link) == 0) {
+				to = (int)vi->varyings[k].slot;
+				break;
+			}
+		}
+		if (to < 0) {
+			while (spare > VARYING_SLOT_VAR0 && (taken & BITFIELD64_BIT(spare))) {
+				spare--;
+			}
+			to = (int)spare;
+			taken |= BITFIELD64_BIT(spare);
+			report->varyings_unmatched++;
+		} else {
+			report->varyings_linked++;
+		}
+		old_bits |= BITFIELD64_BIT(var->data.location);
+		new_bits |= BITFIELD64_BIT(to);
+		var->data.location = to;
+	}
+	fs->info.inputs_read = (fs->info.inputs_read & ~old_bits) | new_bits;
+}
+
+/* What a Gallium frontend gives the driver: system values lowered, the
+ * fragment position at the half pixel, driver locations. */
+static void
+prepare_for_gallium(nir_shader *nir)
+{
+	nir_lower_system_values(nir);
+	if (nir->info.stage == MESA_SHADER_COMPUTE) {
+		nir_lower_compute_system_values(nir, NULL);
+	}
+	if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+		nir_shader_intrinsics_pass(nir, frag_coord_center, nir_metadata_control_flow, NULL);
+	}
+	/* The frontend sets the framebuffer-fetch facts itself (no gather runs on
+	 * HakiOS's path); kept across the gather Panfrost's CSOs rely on. */
+	bool fs = nir->info.stage == MESA_SHADER_FRAGMENT;
+	bool fbfetch = fs && nir->info.fs.uses_fbfetch_output, coherent = fs && nir->info.fs.fbfetch_coherent;
+	uint64_t outputs_read = nir->info.outputs_read;
+	nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+	nir->info.outputs_read |= outputs_read;
+	if (fbfetch) {
+		nir->info.fs.uses_fbfetch_output = true;
+	}
+	if (coherent) {
+		nir->info.fs.fbfetch_coherent = true;
+	}
+	nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, nir->info.stage);
+	nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, nir->info.stage);
+	/* Metal's [[buffer(0)]] is UBO 0, which Panfrost pushes as uniforms. */
+	nir->info.first_ubo_is_default_ubo = true;
+}
+
+static unsigned
+blend_factor(uint32_t f)
+{
+	switch (f) {
+	case 0: return PIPE_BLENDFACTOR_ZERO;
+	case 1: return PIPE_BLENDFACTOR_ONE;
+	case 2: return PIPE_BLENDFACTOR_SRC_COLOR;
+	case 3: return PIPE_BLENDFACTOR_INV_SRC_COLOR;
+	case 4: return PIPE_BLENDFACTOR_SRC_ALPHA;
+	case 5: return PIPE_BLENDFACTOR_INV_SRC_ALPHA;
+	case 6: return PIPE_BLENDFACTOR_DST_COLOR;
+	case 7: return PIPE_BLENDFACTOR_INV_DST_COLOR;
+	case 8: return PIPE_BLENDFACTOR_DST_ALPHA;
+	case 9: return PIPE_BLENDFACTOR_INV_DST_ALPHA;
+	case 10: return PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE;
+	case 11: return PIPE_BLENDFACTOR_CONST_COLOR;
+	case 12: return PIPE_BLENDFACTOR_INV_CONST_COLOR;
+	case 13: return PIPE_BLENDFACTOR_CONST_ALPHA;
+	case 14: return PIPE_BLENDFACTOR_INV_CONST_ALPHA;
+	case 15: return PIPE_BLENDFACTOR_SRC1_COLOR;
+	case 16: return PIPE_BLENDFACTOR_INV_SRC1_COLOR;
+	case 17: return PIPE_BLENDFACTOR_SRC1_ALPHA;
+	case 18: return PIPE_BLENDFACTOR_INV_SRC1_ALPHA;
+	default: return PIPE_BLENDFACTOR_ONE;
+	}
+}
+
+static unsigned
+blend_op(uint32_t op)
+{
+	switch (op) {
+	case 1: return PIPE_BLEND_SUBTRACT;
+	case 2: return PIPE_BLEND_REVERSE_SUBTRACT;
+	case 3: return PIPE_BLEND_MIN;
+	case 4: return PIPE_BLEND_MAX;
+	default: return PIPE_BLEND_ADD;
+	}
+}
+
+/* What one stage reads (struct stage_bindings), from its interface. */
+static void
+collect_bindings(const struct air_shader_info *info, unsigned ubos, struct stage_bindings *b)
+{
+	memset(b, 0, sizeof(*b));
+	b->ubos = MIN2(ubos, B2L_MTL_MAX_BUFFERS);
+	for (unsigned i = 0; i < info->num_resources; i++) {
+		const struct air_resource *r = &info->resources[i];
+		if (r->argbuf_set != ~0u) {
+			b->argument_members++;
+			continue;
+		}
+		switch (r->kind) {
+		case AIR_RESOURCE_DEVICE_BUFFER:
+			if (r->index < B2L_MTL_MAX_BUFFERS) {
+				b->ssbo_mask |= 1u << r->index;
+				if (r->ir_write) {
+					b->ssbo_written |= 1u << r->index;
+				}
+			}
+			break;
+		case AIR_RESOURCE_TEXTURE:
+			if (r->index < B2L_MTL_MAX_TEXTURES) {
+				b->texture_mask |= 1u << r->index;
+				if (r->null_texture) {
+					b->null_texture_mask |= 1u << r->index;
+				}
+			}
+			break;
+		case AIR_RESOURCE_SAMPLER:
+			if (r->index < B2L_MTL_MAX_SAMPLERS && !r->inline_sampler) {
+				b->sampler_mask |= 1u << r->index;
+			}
+			break;
+		case AIR_RESOURCE_IMAGE:
+			if (r->index < B2L_MTL_MAX_TEXTURES) {
+				b->image_mask |= 1u << r->index;
+				if (r->write || r->ir_write) {
+					b->image_written |= 1u << r->index;
+				}
+			}
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+static unsigned
+inline_wrap(enum air_sampler_address a)
+{
+	switch (a) {
+	case AIR_SAMPLER_CLAMP_TO_EDGE: return PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+	case AIR_SAMPLER_REPEAT: return PIPE_TEX_WRAP_REPEAT;
+	case AIR_SAMPLER_MIRRORED_REPEAT: return PIPE_TEX_WRAP_MIRROR_REPEAT;
+	default: return PIPE_TEX_WRAP_CLAMP_TO_BORDER;      /* clamp to zero, clamp to border */
+	}
+}
+
+/* A constexpr sampler of the shader's own as a CSO (the device lock held).
+ * The compare function is left off: AIR numbers it as metal_stdlib does,
+ * not as the API does, and none of QuartzCore's three samplers sets it. */
+static void *
+inline_sampler(struct b2l_mtl_device *dev, const struct air_sampler_state *a)
+{
+	struct pipe_sampler_state s;
+	memset(&s, 0, sizeof(s));
+	s.wrap_s = inline_wrap(a->address[0]);
+	s.wrap_t = inline_wrap(a->address[1]);
+	s.wrap_r = inline_wrap(a->address[2]);
+	s.min_img_filter = a->min_filter == AIR_SAMPLER_NEAREST ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+	s.mag_img_filter = a->mag_filter == AIR_SAMPLER_NEAREST ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+	s.min_mip_filter = a->mip_filter == AIR_SAMPLER_MIP_LINEAR ? PIPE_TEX_MIPFILTER_LINEAR :
+	    a->mip_filter == AIR_SAMPLER_MIP_NEAREST ? PIPE_TEX_MIPFILTER_NEAREST : PIPE_TEX_MIPFILTER_NONE;
+	s.unnormalized_coords = a->pixel_coord;
+	s.max_anisotropy = a->max_anisotropy > 1 ? MIN2(a->max_anisotropy, 16) : 0;
+	s.seamless_cube_map = 1;
+	s.min_lod = _mesa_half_to_float(a->lod_min);
+	s.max_lod = _mesa_half_to_float(a->lod_max);
+	/* clamp to zero: transparent black; clamp to border: metal_stdlib's
+	 * border_color (transparent black, opaque black, opaque white) */
+	bool to_border = false;
+	for (unsigned i = 0; i < 3; i++) {
+		to_border |= a->address[i] == AIR_SAMPLER_CLAMP_TO_BORDER;
+	}
+	if (to_border) {
+		float colour = a->border_color == 2 ? 1.0f : 0.0f;
+		s.border_color.f[0] = s.border_color.f[1] = s.border_color.f[2] = colour;
+		s.border_color.f[3] = a->border_color != 0 ? 1.0f : 0.0f;
+	}
+	return dev->pipe->create_sampler_state(dev->pipe, &s);
+}
+
+/* MTLColorWriteMask: red 8, green 4, blue 2, alpha 1. */
+static unsigned
+write_mask(uint32_t m)
+{
+	return ((m & 8) ? PIPE_MASK_R : 0) | ((m & 4) ? PIPE_MASK_G : 0) | ((m & 2) ? PIPE_MASK_B : 0) |
+	    ((m & 1) ? PIPE_MASK_A : 0);
+}
+
+/*
+ * S10 port, M2c (boot 74): what a fragment shader made of its constants.
+ * Core Animation's 60 (fc_framebuffer_fetch 1, fc_attachment_count 1,
+ * fc_blend_function 0x3e: blending in the shader, from dest_0) gave the same
+ * 278 NIR instructions as the test's single one, and its frame stayed zero.
+ * One line per fragment shader (the first 40 of a process): the constants it
+ * was translated with (count, nonzero, a digest), what it writes, how many
+ * output stores, framebuffer fetches, UBO loads and discards it has.
+ */
+static unsigned
+note_fragment(struct b2l_mtl_function *f, nir_shader *fs)
+{
+	static unsigned noted;
+	unsigned fetches = 0, stores = 0, discards = 0, ubo_loads = 0, scratch_loads = 0, scratch_stores = 0;
+	nir_foreach_function_impl(impl, fs) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				if (instr->type != nir_instr_type_intrinsic) {
+					continue;
+				}
+				nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+				switch (in->intrinsic) {
+				case nir_intrinsic_load_output:
+					fetches++;
+					break;
+				case nir_intrinsic_store_output:
+					stores++;
+					break;
+				case nir_intrinsic_store_deref:
+					stores += nir_deref_mode_is(nir_src_as_deref(in->src[0]), nir_var_shader_out);
+					break;
+				case nir_intrinsic_terminate:
+				case nir_intrinsic_terminate_if:
+				case nir_intrinsic_demote:
+				case nir_intrinsic_demote_if:
+					discards++;
+					break;
+				case nir_intrinsic_load_ubo:
+					ubo_loads++;
+					break;
+				case nir_intrinsic_load_scratch:
+					scratch_loads++;
+					break;
+				case nir_intrinsic_store_scratch:
+					scratch_stores++;
+					break;
+				default:
+					break;
+				}
+			}
+		}
+	}
+	uint32_t digest = 2166136261u;
+	unsigned supplied = 0, nonzero = 0;
+	for (unsigned k = 0; k < f->num_constants; k++) {
+		if (!f->constants[k].supplied) {
+			continue;
+		}
+		supplied++;
+		nonzero += f->constants[k].bits != 0;
+		uint64_t v = (uint64_t)f->constants[k].index << 32 ^ f->constants[k].bits;
+		for (unsigned b = 0; b < 8; b++) {
+			digest = (digest ^ (uint8_t)(v >> (8 * b))) * 16777619u;
+		}
+	}
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
+		b2l_drm_note("mtl M2: fragment %s: %u of %u constants supplied (%u nonzero, digest %08x); writes 0x%llx, "
+		    "%u output stores, %u framebuffer fetches%s, %u UBO loads, %u discards, scratch %u loads %u stores",
+		    function_name(f), supplied, f->num_constants, nonzero, digest,
+		    (unsigned long long)fs->info.outputs_written, stores, fetches,
+		    fs->info.fs.uses_fbfetch_output ? " (fbfetch on)" : "", ubo_loads, discards, scratch_loads,
+		    scratch_stores);
+	}
+	return nonzero;
+}
+
+/*
+ * S10 port, M2c (boot 75): every function constant set gave the same fragment
+ * shader (writes 0x70, 3 stores, 2 fetches, fbfetch on even with
+ * fc_framebuffer_fetch 0), and Core Animation's draw by hand left its target
+ * untouched either way. The whole NIR of the first fragment shader with a
+ * nonzero constant and of its vertex shader, as the driver gets them: one
+ * log line per NIR line, cut at 220 bytes ('+' when cut), once a process.
+ */
+static void
+dump_nir(const char *what, nir_shader *nir)
+{
+	char *text = nir_shader_as_str(nir, NULL);
+	if (text == NULL) {
+		return;
+	}
+	unsigned line = 0;
+	for (const char *p = text; *p != 0 && line < 1500; line++) {
+		const char *end = strchr(p, '\n');
+		size_t n = end != NULL ? (size_t)(end - p) : strlen(p);
+		b2l_drm_note("mtl M2: nir %s %u: %.*s%s", what, line, (int)(n > 220 ? 220 : n), p, n > 220 ? "+" : "");
+		p += n + (end != NULL);
+	}
+	ralloc_free(text);
+}
+
+/*
+ * S10 port, M2c (boot 77): fixed_vert_lph_spc drew nothing with any data
+ * (NDC, buffer 0, no indices, no constants), while std_vert0 drew Core
+ * Animation's own data right. Its two [[point_size]] outputs, point_size_per
+ * and point_size_lin (chosen by function constants that are not folded), both
+ * take VARYING_SLOT_PSIZ, and in boot 76's dump one of them is stored to
+ * without being declared. Before the driver sees a shader: stores to output
+ * variables it does not declare are dropped, and of several declared
+ * [[point_size]] outputs only the first is kept (only one exists for any set
+ * of constants, and Panfrost reads it only for points); `no_psiz` removes them
+ * all. The tests' pipeline label "b2l:keep" skips this (their control), and
+ * "b2l:no-psiz" asks for the second.
+ */
+static void
+fix_outputs(nir_shader *nir, bool no_psiz, const char *name)
+{
+	struct set *declared = _mesa_pointer_set_create(NULL), *removed = _mesa_pointer_set_create(NULL);
+	bool have_psiz = false;
+	nir_foreach_shader_out_variable_safe(var, nir) {
+		if (var->data.location == VARYING_SLOT_PSIZ && (no_psiz || have_psiz)) {
+			exec_node_remove(&var->node);
+			_mesa_set_add(removed, var);
+			continue;
+		}
+		have_psiz |= var->data.location == VARYING_SLOT_PSIZ;
+		_mesa_set_add(declared, var);
+	}
+	unsigned dangling = 0, psiz_stores = 0;
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr_safe(instr, block) {
+				if (instr->type != nir_instr_type_intrinsic) {
+					continue;
+				}
+				nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+				if (in->intrinsic != nir_intrinsic_store_deref) {
+					continue;
+				}
+				nir_deref_instr *d = nir_src_as_deref(in->src[0]);
+				if (d == NULL || !nir_deref_mode_is(d, nir_var_shader_out)) {
+					continue;
+				}
+				nir_variable *var = nir_deref_instr_get_variable(d);
+				if (var != NULL && _mesa_set_search(removed, var) != NULL) {
+					psiz_stores++;
+				} else if (var == NULL || _mesa_set_search(declared, var) == NULL) {
+					dangling++;
+				} else {
+					continue;
+				}
+				nir_instr_remove(instr);
+			}
+		}
+		nir_metadata_preserve(impl, nir_metadata_control_flow);
+	}
+	unsigned extra = removed->entries;
+	_mesa_set_destroy(declared, NULL);
+	_mesa_set_destroy(removed, NULL);
+	if (dangling != 0 || extra != 0) {
+		nir_opt_dce(nir);
+		b2l_drm_note("mtl M2: %s: %u stores to undeclared outputs dropped, %u point-size outputs removed "
+		    "(%u stores)%s", name, dangling, extra, psiz_stores, no_psiz ? ", no-psiz" : "");
+	}
+}
+
+/*
+ * S10 port, M2c (boot 79): with the scratch forwarded, Core Animation's
+ * fragment shader is three stores: color0 = color_lin, and NaN to color1 and
+ * color2 -- and the red layer still came out 00000000, NaN as unorm8. The
+ * pipeline has one colour attachment. Bifrost writes each colour output with
+ * a BLEND instruction that reads the blend descriptor of its render target
+ * (FAU BLEND_0 + rt), and Panfrost lays out descriptors for the bound
+ * targets only, so a store to colour 1 or 2 does not land nowhere. In Metal
+ * a colour output with no attachment is simply not written: here such
+ * outputs and their stores go before Panfrost sees the shader. The tests'
+ * label "b2l:all-targets" skips this (their control). Returns the mask of
+ * the colour outputs removed.
+ */
+static uint32_t
+drop_missing_targets(nir_shader *fs, const struct b2l_mtl_render_pipeline_desc *desc)
+{
+	struct set *gone = _mesa_pointer_set_create(NULL);
+	uint32_t mask = 0;
+	nir_foreach_shader_out_variable_safe(var, fs) {
+		const int rt = var->data.location - FRAG_RESULT_DATA0;
+		if (rt < 0 || rt >= B2L_MTL_MAX_COLORS || desc->color[rt].pixel_format != 0) {
+			continue;
+		}
+		exec_node_remove(&var->node);
+		_mesa_set_add(gone, var);
+		mask |= 1u << rt;
+	}
+	if (mask != 0) {
+		nir_foreach_function_impl(impl, fs) {
+			nir_foreach_block(block, impl) {
+				nir_foreach_instr_safe(instr, block) {
+					if (instr->type != nir_instr_type_intrinsic ||
+					    nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_deref) {
+						continue;
+					}
+					nir_deref_instr *d = nir_src_as_deref(nir_instr_as_intrinsic(instr)->src[0]);
+					nir_variable *var = d != NULL ? nir_deref_instr_get_variable(d) : NULL;
+					if (var != NULL && _mesa_set_search(gone, var) != NULL) {
+						nir_instr_remove(instr);
+					}
+				}
+			}
+			nir_metadata_preserve(impl, nir_metadata_control_flow);
+		}
+		nir_opt_dce(fs);
+	}
+	_mesa_set_destroy(gone, NULL);
+	return mask;
+}
+
+/*
+ * S10 port, M2c (boot 78): with its output fixes Core Animation's vertex
+ * shader draws, and its fragment shader writes zero. In NIR that shader is a
+ * single block: air.static_init stores the function constants, as constants,
+ * into a struct in scratch, and four byte loads of that struct choose the
+ * colour (color_lin when byte 0x48 is 1, which the stores before it set) --
+ * and the frame is what the choice gives when those loads read 0. No pass
+ * forwards a scratch store to a later load (the frontend's field folding only
+ * sees values that are already constant while it translates). Here: in the
+ * entry block, in order, a load_scratch whose bytes the stores before it set
+ * to constants becomes those constants; in a later block, the same for bytes
+ * no store outside the entry block touches (the entry block runs once, before
+ * every other). Then the usual folding; with no scratch load left the stores
+ * go and the shader needs no scratch, and a fragment shader with no
+ * framebuffer fetch left no longer asks for one. The tests' pipeline label
+ * "b2l:raw-scratch" skips this (their control).
+ */
+struct scratch_fold {
+	unsigned loads, forwarded, stores_dropped, bytes_before, bytes_after;
+	bool fbfetch_before, fbfetch_after;
+};
+
+static bool
+scratch_offset(nir_src src, unsigned size, unsigned bytes, unsigned *off)
+{
+	if (!nir_src_is_const(src) || src.ssa->num_components != 1) {
+		return false;
+	}
+	uint64_t o = nir_src_as_uint(src);
+	if (o > size || bytes > size - o) {
+		return false;
+	}
+	*off = (unsigned)o;
+	return true;
+}
+
+static unsigned
+count_intrinsics(nir_shader *nir, nir_intrinsic_op op)
+{
+	unsigned n = 0;
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				n += instr->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(instr)->intrinsic == op;
+			}
+		}
+	}
+	return n;
+}
+
+static void
+forward_scratch(nir_shader *nir, struct scratch_fold *r)
+{
+	memset(r, 0, sizeof(*r));
+	const bool fs = nir->info.stage == MESA_SHADER_FRAGMENT;
+	r->fbfetch_before = r->fbfetch_after = fs && nir->info.fs.uses_fbfetch_output;
+	r->bytes_before = r->bytes_after = nir->scratch_size;
+	nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+	const unsigned size = nir->scratch_size;
+	if (impl == NULL || size == 0) {
+		return;
+	}
+	uint8_t *value = calloc(size, 1), *known = calloc(size, 1), *later = calloc(size, 1);
+	if (value == NULL || known == NULL || later == NULL) {
+		free(value);
+		free(known);
+		free(later);
+		return;
+	}
+	nir_block *entry = nir_start_block(impl);
+	bool wild = false;      /* a store outside the entry block at an offset that is not a constant */
+	nir_foreach_block(block, impl) {
+		if (block == entry) {
+			continue;
+		}
+		nir_foreach_instr(instr, block) {
+			if (instr->type != nir_instr_type_intrinsic ||
+			    nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_scratch) {
+				continue;
+			}
+			nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+			const nir_def *v = in->src[0].ssa;
+			unsigned off;
+			if (v->bit_size < 8 || !scratch_offset(in->src[1], size, v->bit_size / 8 * v->num_components, &off)) {
+				wild = true;
+			} else {
+				memset(later + off, 1, v->bit_size / 8 * v->num_components);
+			}
+		}
+	}
+	nir_builder b = nir_builder_at(nir_before_impl(impl));
+	nir_foreach_block(block, impl) {
+		const bool in_entry = block == entry;
+		nir_foreach_instr_safe(instr, block) {
+			if (instr->type != nir_instr_type_intrinsic) {
+				continue;
+			}
+			nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+			if (in->intrinsic == nir_intrinsic_store_scratch && in_entry) {
+				const nir_def *v = in->src[0].ssa;
+				const unsigned per = v->bit_size / 8;
+				unsigned off;
+				if (v->bit_size < 8 || !scratch_offset(in->src[1], size, per * v->num_components, &off)) {
+					memset(known, 0, size);
+					continue;
+				}
+				const nir_const_value *cv = nir_src_is_const(in->src[0]) ? nir_src_as_const_value(in->src[0]) : NULL;
+				const unsigned mask = nir_intrinsic_write_mask(in);
+				for (unsigned c = 0; c < v->num_components; c++) {
+					if ((mask & (1u << c)) == 0) {
+						continue;
+					}
+					const uint64_t u = cv != NULL ? nir_const_value_as_uint(cv[c], v->bit_size) : 0;
+					for (unsigned k = 0; k < per; k++) {
+						value[off + c * per + k] = (uint8_t)(u >> (8 * k));      /* little-endian */
+						known[off + c * per + k] = cv != NULL;
+					}
+				}
+			} else if (in->intrinsic == nir_intrinsic_load_scratch) {
+				r->loads++;
+				nir_def *d = &in->def;
+				const unsigned per = d->bit_size / 8;
+				unsigned off;
+				if (d->bit_size < 8 || (wild && !in_entry) ||
+				    !scratch_offset(in->src[0], size, per * d->num_components, &off)) {
+					continue;
+				}
+				bool all = true;
+				for (unsigned k = 0; all && k < per * d->num_components; k++) {
+					all = known[off + k] && (in_entry || !later[off + k]);
+				}
+				if (!all) {
+					continue;
+				}
+				nir_const_value cv[NIR_MAX_VEC_COMPONENTS];
+				for (unsigned c = 0; c < d->num_components; c++) {
+					uint64_t u = 0;
+					for (unsigned k = 0; k < per; k++) {
+						u |= (uint64_t)value[off + c * per + k] << (8 * k);
+					}
+					cv[c] = nir_const_value_for_raw_uint(u, d->bit_size);
+				}
+				b.cursor = nir_before_instr(instr);
+				nir_def *imm = nir_build_imm(&b, d->num_components, d->bit_size, cv);
+				nir_def_rewrite_uses(d, imm);
+				nir_instr_remove(instr);
+				r->forwarded++;
+			}
+		}
+	}
+	nir_metadata_preserve(impl, nir_metadata_control_flow);
+	free(value);
+	free(known);
+	free(later);
+	if (r->forwarded == 0) {
+		return;
+	}
+	bool progress = true;
+	for (unsigned i = 0; progress && i < 16; i++) {
+		progress = false;
+		progress |= nir_copy_prop(nir);
+		progress |= nir_opt_constant_folding(nir);
+		progress |= nir_opt_algebraic(nir);
+		progress |= nir_opt_dce(nir);
+		progress |= nir_opt_dead_cf(nir);
+		progress |= nir_opt_cse(nir);
+	}
+	if (count_intrinsics(nir, nir_intrinsic_load_scratch) == 0) {
+		nir_foreach_function_impl(fi, nir) {
+			nir_foreach_block(block, fi) {
+				nir_foreach_instr_safe(instr, block) {
+					if (instr->type == nir_instr_type_intrinsic &&
+					    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_scratch) {
+						nir_instr_remove(instr);
+						r->stores_dropped++;
+					}
+				}
+			}
+			nir_metadata_preserve(fi, nir_metadata_control_flow);
+		}
+		nir_opt_dce(nir);
+		nir->scratch_size = 0;
+	}
+	if (fs && nir->info.fs.uses_fbfetch_output && count_intrinsics(nir, nir_intrinsic_load_output) == 0) {
+		nir->info.fs.uses_fbfetch_output = false;
+		nir->info.fs.fbfetch_coherent = false;
+		nir->info.outputs_read = 0;
+	}
+	r->bytes_after = nir->scratch_size;
+	r->fbfetch_after = fs && nir->info.fs.uses_fbfetch_output;
+}
+
+/*
+ * S10 port, M2c (boot 78): with the scratch choice settled, Core Animation's
+ * 2D colour is color_lin, a 16-bit (f16vec4) noperspective varying. Panfrost
+ * has no noperspective interpolation of its own: it keys a vertex shader
+ * variant on the fragment shader's noperspective inputs and corrects the
+ * values by w in both stages (pan_nir_lower_static_noperspective and
+ * pan_nir_lower_noperspective_fs), code written for GL, where such a varying
+ * is 32-bit. Here a 16-bit float noperspective input becomes 32-bit in both
+ * stages: the vertex shader converts before its store, the fragment shader
+ * converts back after its load. The tests' label "b2l:narrow" skips this
+ * (their control). Returns how many fragment inputs were widened.
+ */
+static bool
+is_f16_value(const struct glsl_type *t)
+{
+	return glsl_type_is_vector_or_scalar(t) && glsl_get_base_type(t) == GLSL_TYPE_FLOAT16;
+}
+
+static void
+widen_derefs(nir_shader *nir, struct set *vars, bool fragment)
+{
+	nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+	nir_builder b = nir_builder_at(nir_before_impl(impl));
+	nir_foreach_block(block, impl) {
+		nir_foreach_instr_safe(instr, block) {
+			if (instr->type == nir_instr_type_deref) {
+				nir_deref_instr *d = nir_instr_as_deref(instr);
+				if (d->deref_type == nir_deref_type_var && _mesa_set_search(vars, d->var) != NULL) {
+					d->type = d->var->type;
+				}
+				continue;
+			}
+			if (instr->type != nir_instr_type_intrinsic) {
+				continue;
+			}
+			nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+			const bool load = in->intrinsic == nir_intrinsic_load_deref ||
+			    in->intrinsic == nir_intrinsic_interp_deref_at_centroid ||
+			    in->intrinsic == nir_intrinsic_interp_deref_at_sample ||
+			    in->intrinsic == nir_intrinsic_interp_deref_at_offset ||
+			    in->intrinsic == nir_intrinsic_interp_deref_at_vertex;
+			if (!load && in->intrinsic != nir_intrinsic_store_deref) {
+				continue;
+			}
+			nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+			if (var == NULL || _mesa_set_search(vars, var) == NULL) {
+				continue;
+			}
+			if (fragment && load && in->def.bit_size == 16) {
+				in->def.bit_size = 32;
+				b.cursor = nir_after_instr(instr);
+				nir_def *narrow = nir_f2f16(&b, &in->def);
+				nir_def_rewrite_uses_after(&in->def, narrow, narrow->parent_instr);
+			} else if (!fragment && in->intrinsic == nir_intrinsic_store_deref && in->src[1].ssa->bit_size == 16) {
+				b.cursor = nir_before_instr(instr);
+				nir_src_rewrite(&in->src[1], nir_f2f32(&b, in->src[1].ssa));
+			}
+		}
+	}
+	nir_metadata_preserve(impl, nir_metadata_control_flow);
+}
+
+static unsigned
+widen_noperspective(nir_shader *vs, nir_shader *fs)
+{
+	struct set *fvars = _mesa_pointer_set_create(NULL), *vvars = _mesa_pointer_set_create(NULL);
+	uint64_t slots = 0;
+	nir_foreach_shader_in_variable(var, fs) {
+		if (var->data.interpolation == INTERP_MODE_NOPERSPECTIVE && is_f16_value(var->type) &&
+		    var->data.location >= 0 && var->data.location < 64) {
+			slots |= BITFIELD64_BIT(var->data.location);
+			var->type = glsl_vector_type(GLSL_TYPE_FLOAT, glsl_get_components(var->type));
+			_mesa_set_add(fvars, var);
+		}
+	}
+	nir_foreach_shader_out_variable(var, vs) {
+		if (var->data.location >= 0 && var->data.location < 64 && (slots & BITFIELD64_BIT(var->data.location)) &&
+		    is_f16_value(var->type)) {
+			var->type = glsl_vector_type(GLSL_TYPE_FLOAT, glsl_get_components(var->type));
+			_mesa_set_add(vvars, var);
+		}
+	}
+	const unsigned n = fvars->entries;
+	if (n != 0) {
+		widen_derefs(fs, fvars, true);
+		widen_derefs(vs, vvars, false);
+	}
+	_mesa_set_destroy(fvars, NULL);
+	_mesa_set_destroy(vvars, NULL);
+	return n;
+}
+
+/* forward_scratch, and one line about it (the first 60 of a process). */
+static void
+fold_scratch(nir_shader *nir, const char *name, const char *label)
+{
+	static unsigned noted;
+	if (label != NULL && strstr(label, "b2l:raw-scratch") != NULL) {
+		b2l_drm_note("mtl M2: %s: scratch left as it is (%u bytes), b2l:raw-scratch", name, nir->scratch_size);
+		return;
+	}
+	struct scratch_fold r;
+	forward_scratch(nir, &r);
+	if (r.loads != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 60) {
+		b2l_drm_note("mtl M2: %s: scratch %u of %u loads forwarded, %u stores dropped, %u -> %u bytes%s", name,
+		    r.forwarded, r.loads, r.stores_dropped, r.bytes_before, r.bytes_after,
+		    r.fbfetch_before && !r.fbfetch_after ? ", framebuffer fetch no longer needed" : "");
+	}
+}
+
+/*
+ * M4 (boot 84): backboardd made more than 150 pipelines of the same few
+ * functions, each one cloning, fixing, serializing and hashing their NIR
+ * again (the uber shader's 26,000 instructions take a while). A pipeline is
+ * kept by its functions' keys and its whole descriptor (formats, blending,
+ * vertex layout, label); the same request gets the same pipeline. Pipelines
+ * are immutable once made.
+ */
+static bool
+pipeline_key(const struct b2l_mtl_render_pipeline_desc *desc, unsigned char sha1[20])
+{
+	if (!desc->vertex->keyed || (desc->fragment != NULL && !desc->fragment->keyed)) {
+		return false;
+	}
+	struct b2l_mtl_render_pipeline_desc d = *desc;
+	d.vertex = d.fragment = NULL;
+	if (strstr(d.label, "b2l:") == NULL) {
+		memset(d.label, 0, sizeof(d.label));    /* a name only, unless a test's control */
+	}
+	struct mesa_sha1 ctx;
+	_mesa_sha1_init(&ctx);
+	_mesa_sha1_update(&ctx, desc->vertex->key, 20);
+	if (desc->fragment != NULL) {
+		_mesa_sha1_update(&ctx, desc->fragment->key, 20);
+	}
+	_mesa_sha1_update(&ctx, &d, sizeof(d));
+	_mesa_sha1_final(&ctx, sha1);
+	return true;
+}
+
+/*
+ * M4 (boot 85): Panfrost's disk cache keys a shader by the SHA-1 of its NIR,
+ * and the next boot compiled Core Animation's generic shader again although
+ * the cache held what the first one stored. A stage made for a keyed pipeline
+ * is named "b2l:" and the SHA-1 of the pipeline's key and the stage, what it
+ * was made from; patch_pan_disk_cache.py keys such a shader by its name. Done
+ * after shader_key(), so that sharing within the process still goes by NIR.
+ */
+static void
+name_for_disk(nir_shader *nir, const unsigned char pkey[20], char stage)
+{
+	unsigned char sha1[20];
+	struct mesa_sha1 ctx;
+	_mesa_sha1_init(&ctx);
+	_mesa_sha1_update(&ctx, pkey, 20);
+	_mesa_sha1_update(&ctx, &stage, 1);
+	_mesa_sha1_final(&ctx, sha1);
+	char hex[41];
+	_mesa_sha1_format(hex, sha1);
+	nir->info.name = ralloc_asprintf(nir, "b2l:%s", hex);
+}
+
+static struct b2l_mtl_render_pipeline *
+pipeline_kept(struct b2l_mtl_device *dev, const unsigned char sha1[20], unsigned *hits)
+{
+	struct b2l_mtl_render_pipeline *p = NULL;
+	pthread_mutex_lock(&dev->functions_lock);
+	for (unsigned i = 0; i < ARRAY_SIZE(dev->pipelines); i++) {
+		if (dev->pipelines[i].pipeline != NULL && memcmp(dev->pipelines[i].sha1, sha1, 20) == 0) {
+			p = obj_ref(dev->pipelines[i].pipeline);
+			*hits = ++dev->pipeline_hits;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&dev->functions_lock);
+	return p;
+}
+
+static void
+pipeline_keep(struct b2l_mtl_device *dev, const unsigned char sha1[20], struct b2l_mtl_render_pipeline *p)
+{
+	pthread_mutex_lock(&dev->functions_lock);
+	struct kept_pipeline *slot = &dev->pipelines[dev->pipeline_next++ % ARRAY_SIZE(dev->pipelines)];
+	struct b2l_mtl_render_pipeline *old = slot->pipeline;
+	memcpy(slot->sha1, sha1, 20);
+	slot->pipeline = obj_ref(p);
+	pthread_mutex_unlock(&dev->functions_lock);
+	obj_unref(old);         /* a pipeline takes the device lock to go: outside functions_lock */
+}
+
+static struct b2l_mtl_render_pipeline *
+render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipeline_desc *desc,
+    struct b2l_mtl_pipeline_report *report, char *why, size_t why_size)
+{
+	struct b2l_mtl_pipeline_report scratch;
+	if (report == NULL) {
+		report = &scratch;
+	}
+	memset(report, 0, sizeof(*report));
+	if (desc->vertex == NULL) {
+		say(why, why_size, "no vertex function");
+		return NULL;
+	}
+	if (desc->vertex->stage != MESA_SHADER_VERTEX ||
+	    (desc->fragment != NULL && desc->fragment->stage != MESA_SHADER_FRAGMENT)) {
+		say(why, why_size, "stages %d and %d are not a vertex and a fragment function", desc->vertex->stage,
+		    desc->fragment != NULL ? desc->fragment->stage : -1);
+		return NULL;
+	}
+	uint64_t t0 = now_us();
+	const uint64_t p_start = t0;
+	bool translated = function_translate(dev, desc->vertex) &&
+	    (desc->fragment == NULL || function_translate(dev, desc->fragment));
+	report->translate_ms = (uint32_t)((now_us() - t0) / 1000);
+	if (!translated) {
+		say(why, why_size, "%s", desc->vertex->failed ? desc->vertex->error : desc->fragment->error);
+		return NULL;
+	}
+	report->vs_instructions = desc->vertex->instructions;
+	report->fs_instructions = desc->fragment != NULL ? desc->fragment->instructions : 0;
+	unsigned char pkey[20];
+	const bool pkeyed = strstr(desc->label, "b2l:no-share") == NULL && pipeline_key(desc, pkey);
+	if (pkeyed) {
+		unsigned hits = 0;
+		struct b2l_mtl_render_pipeline *kept = pipeline_kept(dev, pkey, &hits);
+		if (kept != NULL) {
+			if (hits <= 24 || hits % 200 == 0) {
+				b2l_drm_note("mtl M4: pipeline %s + %s: the same as one made before, given again (%u so far)",
+				    function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "-", hits);
+			}
+			return kept;
+		}
+	}
+
+	struct b2l_mtl_render_pipeline *p = calloc(1, sizeof(*p));
+	if (p == NULL) {
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&p->base, render_pipeline_destroy);
+	p->dev = dev;
+	p->vertex = obj_ref(desc->vertex);
+	p->fragment = obj_ref(desc->fragment);
+	p->desc = *desc;
+	p->desc.vertex = p->desc.fragment = NULL;
+
+	nir_shader *vs = nir_shader_clone(NULL, desc->vertex->nir);
+	nir_shader *fs = desc->fragment != NULL ? nir_shader_clone(NULL, desc->fragment->nir) : NULL;
+	if (fs != NULL) {
+		link_varyings(fs, &desc->vertex->info, &desc->fragment->info, report);
+	}
+	if (strstr(desc->label, "b2l:keep") == NULL) {
+		fix_outputs(vs, strstr(desc->label, "b2l:no-psiz") != NULL, function_name(desc->vertex));
+		if (fs != NULL) {
+			fix_outputs(fs, false, function_name(desc->fragment));
+		}
+	}
+	if (fs != NULL && strstr(desc->label, "b2l:all-targets") == NULL) {
+		static unsigned noted;
+		const uint32_t dropped = drop_missing_targets(fs, desc);
+		if (dropped != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
+			b2l_drm_note("mtl M2: %s: colour outputs 0x%x have no attachment; their stores dropped",
+			    function_name(desc->fragment), dropped);
+		}
+	}
+	if (fs != NULL && strstr(desc->label, "b2l:narrow") == NULL) {
+		static unsigned noted;
+		const unsigned widened = widen_noperspective(vs, fs);
+		if (widened != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
+			b2l_drm_note("mtl M2: %s + %s: %u 16-bit noperspective varyings made 32-bit", function_name(desc->vertex),
+			    function_name(desc->fragment), widened);
+		}
+	}
+	fold_scratch(vs, function_name(desc->vertex), desc->label);
+	if (fs != NULL) {
+		fold_scratch(fs, function_name(desc->fragment), desc->label);
+	}
+	/*
+	 * S10 port, M2c (boot 80): every variant of Core Animation's red layer
+	 * still came out zero with its fragment shader down to color0 = the
+	 * vertex colour, while its positions were right. Panfrost counts a vertex
+	 * shader's attributes as the inputs it reads (pan_shader.c:
+	 * attribute_count = bitcount(inputs_read)) and indexes them by driver
+	 * location, as Gallium's frontends number only the inputs a shader reads.
+	 * fixed_vert_lph_spc declares five (position, two texture coordinates,
+	 * colour, point size) and reads two, so its colour sat at location 3 of 2
+	 * attribute descriptors. The inputs it does not read go before the
+	 * locations are given; the elements below follow them. The tests' label
+	 * "b2l:all-inputs" skips this (their control).
+	 */
+	if (strstr(desc->label, "b2l:all-inputs") == NULL) {
+		static unsigned noted;
+		unsigned before = 0, after = 0;
+		nir_opt_dce(vs);
+		nir_foreach_shader_in_variable(var, vs) {
+			(void)var;
+			before++;
+		}
+		nir_remove_dead_variables(vs, nir_var_shader_in, NULL);
+		nir_foreach_shader_in_variable(var, vs) {
+			(void)var;
+			after++;
+		}
+		if (after != before && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
+			b2l_drm_note("mtl M2: %s: %u of %u vertex inputs not read, removed; the other %u numbered from 0",
+			    function_name(desc->vertex), before - after, before, after);
+		}
+	}
+	prepare_for_gallium(vs);
+	if (fs != NULL) {
+		prepare_for_gallium(fs);
+		(void)note_fragment(desc->fragment, fs);       /* M4: the M2c NIR dump is gone */
+		(void)dump_nir;
+	}
+
+	/* Vertex elements in driver-location order, from the descriptor.
+	 *
+	 * S10 port, M2c (boot 78): an attribute the descriptor does not describe
+	 * (fixed_vert_lph_spc's point_size) read buffer 0 with stride 0, and with
+	 * the vertices in buffer 0 too nothing was drawn: Panfrost keeps one
+	 * stride per vertex buffer, so the last element's 0 made every vertex the
+	 * first. Those attributes now read a slot of their own, one no described
+	 * attribute uses, where bind_vertex always puts the zero buffer. */
+	struct pipe_vertex_element elements[PIPE_MAX_ATTRIBS];
+	memset(elements, 0, sizeof(elements));
+	unsigned num_elements = 0;
+	uint32_t described = 0;
+	nir_foreach_shader_in_variable(var, vs) {
+		int index = var->data.location - VERT_ATTRIB_GENERIC0;
+		if (index >= 0 && index < B2L_MTL_MAX_ATTRIBUTES &&
+		    vertex_format(desc->attribute[index].format) != PIPE_FORMAT_NONE &&
+		    desc->attribute[index].buffer < B2L_MTL_MAX_BUFFERS) {
+			described |= 1u << desc->attribute[index].buffer;
+		}
+	}
+	const unsigned zero_slot = described == 0xffffffffu ? 32u : (unsigned)__builtin_ctz(~described);
+	p->zero_slot = -1;
+	nir_foreach_shader_in_variable(var, vs) {
+		unsigned slot = var->data.driver_location;
+		int index = var->data.location - VERT_ATTRIB_GENERIC0;
+		if (slot >= PIPE_MAX_ATTRIBS) {
+			continue;
+		}
+		struct pipe_vertex_element *e = &elements[slot];
+		enum pipe_format format = index >= 0 && index < B2L_MTL_MAX_ATTRIBUTES ?
+		    vertex_format(desc->attribute[index].format) : PIPE_FORMAT_NONE;
+		if (format == PIPE_FORMAT_NONE) {
+			/* not described: a zero read from the zero slot */
+			e->src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+			if (zero_slot < B2L_MTL_MAX_BUFFERS) {
+				e->vertex_buffer_index = zero_slot;
+				p->zero_slot = (int)zero_slot;
+			}
+		} else {
+			uint32_t buffer = desc->attribute[index].buffer;
+			e->src_format = format;
+			e->src_offset = (uint16_t)desc->attribute[index].offset;
+			e->vertex_buffer_index = buffer < B2L_MTL_MAX_BUFFERS ? buffer : 0;
+			if (buffer < B2L_MTL_MAX_BUFFERS) {
+				uint32_t step = desc->layout[buffer].step_function;
+				e->src_stride = step == 0 ? 0 : (uint16_t)desc->layout[buffer].stride;
+				e->instance_divisor = step == 2 ? MAX2(desc->layout[buffer].step_rate, 1) : 0;
+			}
+		}
+		num_elements = MAX2(num_elements, slot + 1);
+	}
+	report->attributes = num_elements;
+	for (unsigned i = 0; i < num_elements; i++) {
+		p->vb_mask |= 1u << elements[i].vertex_buffer_index;
+		p->vb_count = MAX2(p->vb_count, elements[i].vertex_buffer_index + 1u);
+	}
+	p->point_size = (vs->info.outputs_written & VARYING_BIT_PSIZ) != 0;
+	collect_bindings(&desc->vertex->info, vs->info.num_ubos, &p->bind[B2L_MTL_VERTEX]);
+	if (fs != NULL) {
+		collect_bindings(&desc->fragment->info, fs->info.num_ubos, &p->bind[B2L_MTL_FRAGMENT]);
+	}
+
+	struct pipe_blend_state blend;
+	memset(&blend, 0, sizeof(blend));
+	blend.independent_blend_enable = 1;
+	blend.alpha_to_coverage = desc->alpha_to_coverage;
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		const struct b2l_mtl_color_desc *c = &desc->color[i];
+		if (c->pixel_format != 0) {
+			blend.max_rt = i;
+		}
+		blend.rt[i].colormask = write_mask(c->write_mask);
+		if (c->blend) {
+			blend.rt[i].blend_enable = 1;
+			blend.rt[i].rgb_func = blend_op(c->rgb_op);
+			blend.rt[i].alpha_func = blend_op(c->alpha_op);
+			blend.rt[i].rgb_src_factor = blend_factor(c->src_rgb);
+			blend.rt[i].rgb_dst_factor = blend_factor(c->dst_rgb);
+			blend.rt[i].alpha_src_factor = blend_factor(c->src_alpha);
+			blend.rt[i].alpha_dst_factor = blend_factor(c->dst_alpha);
+		}
+	}
+
+	struct pipe_context *pipe = dev->pipe;
+	/* M4: the final NIR's identity, outside the lock (a large shader takes
+	 * some milliseconds to serialize). */
+	unsigned char vs_key[20], fs_key[20];
+	const bool vs_keyed = strstr(desc->label, "b2l:no-share") == NULL && shader_key(vs, vs_key);
+	const bool fs_keyed = fs != NULL && strstr(desc->label, "b2l:no-share") == NULL && shader_key(fs, fs_key);
+	if (pkeyed) {
+		name_for_disk(vs, pkey, 'v');
+		if (fs != NULL) {
+			name_for_disk(fs, pkey, 'f');
+		}
+	}
+	const uint64_t p_passes = now_us();     /* boot 91: the end of this layer's own passes */
+	pthread_mutex_lock(&dev->lock);
+	uint64_t t1 = now_us();
+	stall_add(STALL_PIPELINE_LOCK, t1 - p_passes);
+	bool vs_hit = false, fs_hit = false;
+	uint32_t vs_ms = 0, fs_ms = 0;
+	/* the driver owns the NIR now (or it was freed for a shader made before) */
+	p->vs = shader_get(dev, vs, vs_keyed ? vs_key : NULL, &p->vs_shared, &vs_hit, &vs_ms);
+	if (fs != NULL) {
+		p->fs = shader_get(dev, fs, fs_keyed ? fs_key : NULL, &p->fs_shared, &fs_hit, &fs_ms);
+	}
+	report->compile_ms = (uint32_t)((now_us() - t1) / 1000);
+	const unsigned shader_hits = dev->shader_hits, shader_saved = dev->shader_saved_ms;
+	p->blend = pipe->create_blend_state(pipe, &blend);
+	if (num_elements != 0) {
+		p->velems = pipe->create_vertex_elements_state(pipe, num_elements, elements);
+	}
+	p->num_elements = num_elements;
+	unsigned inline_count = 0;
+	for (unsigned s = 0; s < 2; s++) {
+		const struct air_shader_info *info = s == B2L_MTL_VERTEX ? &desc->vertex->info :
+		    desc->fragment != NULL ? &desc->fragment->info : NULL;
+		for (unsigned i = 0; info != NULL && i < info->num_resources; i++) {
+			const struct air_resource *r = &info->resources[i];
+			if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler && r->index < B2L_MTL_MAX_SAMPLERS &&
+			    p->bind[s].inline_samplers[r->index] == NULL) {
+				p->bind[s].inline_samplers[r->index] = inline_sampler(dev, &r->sampler);
+				p->bind[s].sampler_mask |= 1u << r->index;
+				inline_count++;
+			}
+		}
+	}
+	pthread_mutex_unlock(&dev->lock);
+	if (p->vs == NULL || (fs != NULL && p->fs == NULL) || p->blend == NULL ||
+	    (num_elements != 0 && p->velems == NULL)) {
+		say(why, why_size, "Panfrost refused the %s", p->vs == NULL ? "vertex shader" :
+		    fs != NULL && p->fs == NULL ? "fragment shader" : p->blend == NULL ? "blend state" :
+		    "vertex elements");
+		obj_unref(p);
+		return NULL;
+	}
+	static unsigned pipelines_noted;
+	const unsigned pipeline_n = __atomic_add_fetch(&pipelines_noted, 1, __ATOMIC_RELAXED);
+	const bool note_pipeline = pipeline_n <= 40 || pipeline_n % 100 == 0 || report->translate_ms >= 500 ||
+	    report->compile_ms >= 500;
+	if (note_pipeline)
+	b2l_drm_note("mtl M2: pipeline %s + %s: AIR %u ms, Panfrost %u ms; %u + %u NIR instructions, "
+	    "varyings %u linked %u unmatched, %u vertex elements",
+	    function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "-",
+	    report->translate_ms, report->compile_ms, report->vs_instructions, report->fs_instructions,
+	    report->varyings_linked, report->varyings_unmatched, report->attributes);
+	if ((vs_hit || fs_hit) && (shader_hits <= 40 || shader_hits % 100 == 0)) {
+		b2l_drm_note("mtl M4: pipeline %s + %s: %s%s%s made before for the same NIR, shared (%u shared, %u ms "
+		    "saved in all)", function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "-",
+		    vs_hit ? "vertex shader" : "", vs_hit && fs_hit ? " and " : "", fs_hit ? "fragment shader" : "",
+		    shader_hits, shader_saved);
+	} else if (fs_ms >= 1000 || vs_ms >= 1000) {
+		b2l_drm_note("mtl M4: pipeline %s + %s: Panfrost made the vertex shader in %u ms, the fragment shader in %u "
+		    "ms (fragment NIR %02x%02x%02x%02x, named for the disk cache: %s); kept for the pipelines that need the "
+		    "same", function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "-", vs_ms,
+		    fs_ms, fs_keyed ? fs_key[0] : 0, fs_keyed ? fs_key[1] : 0, fs_keyed ? fs_key[2] : 0,
+		    fs_keyed ? fs_key[3] : 0, pkeyed ? "yes" : "no");
+	}
+	const struct stage_bindings *bv = &p->bind[B2L_MTL_VERTEX], *bf = &p->bind[B2L_MTL_FRAGMENT];
+	if (note_pipeline)
+	b2l_drm_note("mtl M2: pipeline %s binds: UBOs %u + %u, SSBOs 0x%x + 0x%x, textures 0x%x + 0x%x (null 0x%x), "
+	    "images 0x%x + 0x%x, samplers 0x%x + 0x%x (%u inline), vertex buffers 0x%x (zero slot %d)%s",
+	    function_name(desc->vertex), bv->ubos, bf->ubos, bv->ssbo_mask, bf->ssbo_mask, bv->texture_mask,
+	    bf->texture_mask, bv->null_texture_mask | bf->null_texture_mask, bv->image_mask, bf->image_mask,
+	    bv->sampler_mask, bf->sampler_mask, inline_count, p->vb_mask, p->zero_slot,
+	    bv->argument_members + bf->argument_members != 0 ? "; argument buffers NOT bound" : "");
+	if (pkeyed) {
+		pipeline_keep(dev, pkey, p);
+	}
+	/* Boot 91: a pipeline of 100 ms or more, whole: the translation, this
+	 * layer's passes (linking, outputs, scratch, inputs, Gallium's lowering
+	 * and the NIR's hash), the wait for the device lock (a command buffer
+	 * of the other thread holds it), Panfrost's state and the rest. */
+	const uint64_t p_total = now_us() - p_start;
+	stall_add(STALL_PIPELINE, p_total);
+	static unsigned slow_noted;
+	if (p_total >= 100000 && __atomic_add_fetch(&slow_noted, 1, __ATOMIC_RELAXED) <= 200) {
+		b2l_drm_note("mtl M4: pipeline %s + %s made in %llu ms: translation %u, own passes %llu, waiting for the "
+		    "device %llu, Panfrost %u ms", function_name(desc->vertex),
+		    desc->fragment != NULL ? function_name(desc->fragment) : "-", (unsigned long long)(p_total / 1000),
+		    report->translate_ms, (unsigned long long)((p_passes - p_start) / 1000 - report->translate_ms),
+		    (unsigned long long)((t1 - p_passes) / 1000), report->compile_ms);
+	}
+	return p;
+}
+
+static void
+render_pipeline_release(struct b2l_mtl_render_pipeline *p)
+{
+	obj_unref(p);
+}
+
+/* ---- compute pipelines (M2b) ---- */
+
+struct b2l_mtl_compute_pipeline {
+	struct obj base;
+	struct b2l_mtl_device *dev;
+	struct b2l_mtl_function *function;      /* held */
+	void *cso;
+	struct stage_bindings bind;
+	unsigned threadgroup_bytes, max_threads;
+};
+
+static void
+compute_pipeline_destroy(void *self)
+{
+	struct b2l_mtl_compute_pipeline *p = self;
+	struct pipe_context *pipe = p->dev->pipe;
+	pthread_mutex_lock(&p->dev->lock);
+	for (unsigned i = 0; i < B2L_MTL_MAX_SAMPLERS; i++) {
+		if (p->bind.inline_samplers[i] != NULL) {
+			pipe->delete_sampler_state(pipe, p->bind.inline_samplers[i]);
+		}
+	}
+	if (p->cso != NULL) {
+		pipe->delete_compute_state(pipe, p->cso);
+	}
+	pthread_mutex_unlock(&p->dev->lock);
+	obj_unref(p->function);
+	free(p);
+}
+
+static struct b2l_mtl_compute_pipeline *
+compute_pipeline_new(struct b2l_mtl_device *dev, struct b2l_mtl_function *function,
+    struct b2l_mtl_compute_report *report, char *why, size_t why_size)
+{
+	struct b2l_mtl_compute_report scratch;
+	if (report == NULL) {
+		report = &scratch;
+	}
+	memset(report, 0, sizeof(*report));
+	if (function == NULL || function->stage != MESA_SHADER_COMPUTE) {
+		say(why, why_size, "stage %d is not a kernel", function != NULL ? function->stage : -1);
+		return NULL;
+	}
+	uint64_t t0 = now_us();
+	bool translated = function_translate(dev, function);
+	report->translate_ms = (uint32_t)((now_us() - t0) / 1000);
+	if (!translated) {
+		say(why, why_size, "%s", function->error);
+		return NULL;
+	}
+	report->instructions = function->instructions;
+	struct b2l_mtl_compute_pipeline *p = calloc(1, sizeof(*p));
+	if (p == NULL) {
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&p->base, compute_pipeline_destroy);
+	p->dev = dev;
+	p->function = obj_ref(function);
+	nir_shader *nir = nir_shader_clone(NULL, function->nir);
+	fold_scratch(nir, function_name(function), NULL);
+	prepare_for_gallium(nir);
+	collect_bindings(&function->info, nir->info.num_ubos, &p->bind);
+	p->threadgroup_bytes = nir->info.shared_size;
+	report->threadgroup_bytes = p->threadgroup_bytes;
+	struct pipe_context *pipe = dev->pipe;
+	pthread_mutex_lock(&dev->lock);
+	for (unsigned i = 0; i < function->info.num_resources; i++) {
+		const struct air_resource *r = &function->info.resources[i];
+		if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler && r->index < B2L_MTL_MAX_SAMPLERS &&
+		    p->bind.inline_samplers[r->index] == NULL) {
+			p->bind.inline_samplers[r->index] = inline_sampler(dev, &r->sampler);
+			p->bind.sampler_mask |= 1u << r->index;
+		}
+	}
+	uint64_t t1 = now_us();
+	struct pipe_compute_state cs;
+	memset(&cs, 0, sizeof(cs));
+	cs.ir_type = PIPE_SHADER_IR_NIR;
+	cs.prog = nir;                          /* Panfrost compiles and frees it */
+	cs.static_shared_mem = p->threadgroup_bytes;
+	p->cso = pipe->create_compute_state(pipe, &cs);
+	report->compile_ms = (uint32_t)((now_us() - t1) / 1000);
+	if (p->cso != NULL && pipe->get_compute_state_info != NULL) {
+		struct pipe_compute_state_object_info info;
+		memset(&info, 0, sizeof(info));
+		pipe->get_compute_state_info(pipe, p->cso, &info);
+		report->max_threads = info.max_threads;
+		report->simd_width = info.preferred_simd_size;
+	}
+	pthread_mutex_unlock(&dev->lock);
+	if (p->cso == NULL) {
+		say(why, why_size, "Panfrost refused the kernel");
+		obj_unref(p);
+		return NULL;
+	}
+	if (report->max_threads == 0) {
+		report->max_threads = 256;
+	}
+	p->max_threads = report->max_threads;
+	b2l_drm_note("mtl M2: compute %s: AIR %u ms, Panfrost %u ms; %u NIR instructions, %u threads at most, "
+	    "SIMD %u, %u threadgroup bytes; UBOs %u, SSBOs 0x%x, textures 0x%x, images 0x%x, samplers 0x%x%s",
+	    function_name(function), report->translate_ms, report->compile_ms, report->instructions,
+	    report->max_threads, report->simd_width, report->threadgroup_bytes, p->bind.ubos, p->bind.ssbo_mask,
+	    p->bind.texture_mask, p->bind.image_mask, p->bind.sampler_mask,
+	    p->bind.argument_members != 0 ? "; argument buffers NOT bound" : "");
+	return p;
+}
+
+static void
+compute_pipeline_release(struct b2l_mtl_compute_pipeline *p)
+{
+	obj_unref(p);
+}
+
+/* ---- command buffers ---- */
+
+enum op_kind {
+	OP_PASS_BEGIN,
+	OP_PASS_END,
+	OP_COPY_BUFFER,
+	OP_FILL_BUFFER,
+	OP_COPY_TEXTURE,
+	OP_BUFFER_TO_TEXTURE,
+	OP_TEXTURE_TO_BUFFER,
+	OP_UNSUPPORTED,
+	/* M2b: the render encoder */
+	OP_SET_PIPELINE,
+	OP_SET_BUFFER,
+	OP_SET_BUFFER_OFFSET,
+	OP_SET_BYTES,
+	OP_SET_TEXTURE,
+	OP_SET_SAMPLER,
+	OP_SET_VIEWPORT,
+	OP_SET_SCISSOR,
+	OP_SET_RASTER,
+	OP_SET_DEPTH_STENCIL,
+	OP_SET_STENCIL_REF,
+	OP_SET_BLEND_COLOR,
+	OP_DRAW,
+	/* compute */
+	OP_COMPUTE_BEGIN,
+	OP_COMPUTE_END,
+	OP_SET_COMPUTE_PIPELINE,
+	OP_SET_THREADGROUP_MEMORY,
+	OP_DISPATCH,
+	/* blit, M4 */
+	OP_GENERATE_MIPMAPS,
+};
+
+struct op {
+	enum op_kind kind;
+	union {
+		struct b2l_mtl_pass_desc pass;
+		struct {
+			struct b2l_mtl_buffer *from, *to;
+			uint64_t from_offset, to_offset, size;
+		} copy_buffer;
+		struct {
+			struct b2l_mtl_buffer *buffer;
+			uint64_t offset, length;
+			uint8_t value;
+		} fill;
+		struct {
+			struct b2l_mtl_texture *from, *to;
+			uint32_t from_slice, from_level, to_slice, to_level, to_x, to_y, to_z;
+			struct b2l_mtl_region region;
+		} copy_texture;
+		struct {
+			struct b2l_mtl_buffer *buffer;
+			struct b2l_mtl_texture *texture;
+			uint64_t offset, bytes_per_row, bytes_per_image;
+			struct b2l_mtl_region region;
+			uint32_t slice, level;
+		} buffer_texture;
+		const char *what;
+		struct b2l_mtl_render_pipeline *pipeline;
+		struct {
+			uint32_t stage, index;
+			struct b2l_mtl_buffer *buffer;
+			uint64_t offset;
+			uint8_t *bytes;                 /* OP_SET_BYTES: a copy, freed with the op */
+			uint32_t length;
+		} bind;
+		struct {
+			uint32_t stage, index;
+			struct b2l_mtl_texture *texture;
+			struct b2l_mtl_sampler *sampler;
+		} resource;
+		struct b2l_mtl_viewport viewport;
+		struct {
+			uint32_t x, y, width, height;
+		} scissor;
+		struct {
+			uint32_t which, value;
+		} raster;
+		struct b2l_mtl_depth_stencil *dsa;
+		struct {
+			uint32_t front, back;
+		} stencil_ref;
+		float blend_color[4];
+		struct b2l_mtl_draw draw;
+		struct b2l_mtl_compute_pipeline *compute;
+		struct {
+			uint32_t index, length;
+		} threadgroup;
+		struct {
+			uint32_t groups[3], threads[3];
+		} dispatch;
+	} u;
+};
+
+struct b2l_mtl_cmdbuf {
+	struct obj base;
+	struct b2l_mtl_device *dev;
+	struct util_dynarray ops;
+	struct util_dynarray surfaces;  /* pipe_surface *, while executing */
+	bool executed;
+};
+
+static void
+op_unref(struct op *op)
+{
+	switch (op->kind) {
+	case OP_PASS_BEGIN:
+		for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+			obj_unref(op->u.pass.color[i].texture);
+		}
+		obj_unref(op->u.pass.depth.texture);
+		obj_unref(op->u.pass.stencil.texture);
+		break;
+	case OP_COPY_BUFFER:
+		obj_unref(op->u.copy_buffer.from);
+		obj_unref(op->u.copy_buffer.to);
+		break;
+	case OP_FILL_BUFFER:
+		obj_unref(op->u.fill.buffer);
+		break;
+	case OP_COPY_TEXTURE:
+		obj_unref(op->u.copy_texture.from);
+		obj_unref(op->u.copy_texture.to);
+		break;
+	case OP_BUFFER_TO_TEXTURE:
+	case OP_TEXTURE_TO_BUFFER:
+		obj_unref(op->u.buffer_texture.buffer);
+		obj_unref(op->u.buffer_texture.texture);
+		break;
+	case OP_SET_PIPELINE:
+		obj_unref(op->u.pipeline);
+		break;
+	case OP_SET_BUFFER:
+		obj_unref(op->u.bind.buffer);
+		break;
+	case OP_SET_BYTES:
+		free(op->u.bind.bytes);
+		break;
+	case OP_SET_TEXTURE:
+	case OP_GENERATE_MIPMAPS:
+		obj_unref(op->u.resource.texture);
+		break;
+	case OP_SET_SAMPLER:
+		obj_unref(op->u.resource.sampler);
+		break;
+	case OP_SET_DEPTH_STENCIL:
+		obj_unref(op->u.dsa);
+		break;
+	case OP_DRAW:
+		obj_unref(op->u.draw.index_buffer);
+		break;
+	case OP_SET_COMPUTE_PIPELINE:
+		obj_unref(op->u.compute);
+		break;
+	default:
+		break;
+	}
+}
+
+static void
+cmdbuf_destroy(void *self)
+{
+	struct b2l_mtl_cmdbuf *cb = self;
+	util_dynarray_foreach(&cb->ops, struct op, op) {
+		op_unref(op);
+	}
+	util_dynarray_fini(&cb->ops);
+	util_dynarray_fini(&cb->surfaces);
+	free(cb);
+}
+
+static struct b2l_mtl_cmdbuf *
+cmdbuf_new(struct b2l_mtl_device *dev)
+{
+	struct b2l_mtl_cmdbuf *cb = calloc(1, sizeof(*cb));
+	if (cb == NULL) {
+		return NULL;
+	}
+	obj_init(&cb->base, cmdbuf_destroy);
+	cb->dev = dev;
+	util_dynarray_init(&cb->ops, NULL);
+	util_dynarray_init(&cb->surfaces, NULL);
+	return cb;
+}
+
+static struct op *
+cmdbuf_push(struct b2l_mtl_cmdbuf *cb, enum op_kind kind)
+{
+	if (cb == NULL || cb->executed) {
+		return NULL;
+	}
+	struct op *op = util_dynarray_grow(&cb->ops, struct op, 1);
+	if (op != NULL) {
+		memset(op, 0, sizeof(*op));
+		op->kind = kind;
+	}
+	return op;
+}
+
+static void
+cmdbuf_pass_begin(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *desc)
+{
+	struct op *op = cmdbuf_push(cb, OP_PASS_BEGIN);
+	if (op == NULL) {
+		return;
+	}
+	op->u.pass = *desc;
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		obj_ref(op->u.pass.color[i].texture);
+	}
+	obj_ref(op->u.pass.depth.texture);
+	obj_ref(op->u.pass.stencil.texture);
+}
+
+static void
+cmdbuf_pass_end(struct b2l_mtl_cmdbuf *cb)
+{
+	cmdbuf_push(cb, OP_PASS_END);
+}
+
+static void
+cmdbuf_copy_buffer(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_buffer *from, uint64_t from_offset,
+    struct b2l_mtl_buffer *to, uint64_t to_offset, uint64_t size)
+{
+	struct op *op = cmdbuf_push(cb, OP_COPY_BUFFER);
+	if (op == NULL) {
+		return;
+	}
+	op->u.copy_buffer.from = obj_ref(from);
+	op->u.copy_buffer.to = obj_ref(to);
+	op->u.copy_buffer.from_offset = from_offset;
+	op->u.copy_buffer.to_offset = to_offset;
+	op->u.copy_buffer.size = size;
+}
+
+static void
+cmdbuf_fill_buffer(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_buffer *buffer, uint64_t offset, uint64_t length,
+    uint8_t value)
+{
+	struct op *op = cmdbuf_push(cb, OP_FILL_BUFFER);
+	if (op == NULL) {
+		return;
+	}
+	op->u.fill.buffer = obj_ref(buffer);
+	op->u.fill.offset = offset;
+	op->u.fill.length = length;
+	op->u.fill.value = value;
+}
+
+static void
+cmdbuf_copy_texture(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_texture *from, uint32_t from_slice,
+    uint32_t from_level, const struct b2l_mtl_region *from_region, struct b2l_mtl_texture *to, uint32_t to_slice,
+    uint32_t to_level, uint32_t to_x, uint32_t to_y, uint32_t to_z)
+{
+	struct op *op = cmdbuf_push(cb, OP_COPY_TEXTURE);
+	if (op == NULL) {
+		return;
+	}
+	op->u.copy_texture.from = obj_ref(from);
+	op->u.copy_texture.to = obj_ref(to);
+	op->u.copy_texture.from_slice = from_slice;
+	op->u.copy_texture.from_level = from_level;
+	op->u.copy_texture.region = *from_region;
+	op->u.copy_texture.to_slice = to_slice;
+	op->u.copy_texture.to_level = to_level;
+	op->u.copy_texture.to_x = to_x;
+	op->u.copy_texture.to_y = to_y;
+	op->u.copy_texture.to_z = to_z;
+}
+
+static void
+cmdbuf_buffer_texture(struct b2l_mtl_cmdbuf *cb, enum op_kind kind, struct b2l_mtl_buffer *buffer,
+    uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image, const struct b2l_mtl_region *region,
+    struct b2l_mtl_texture *texture, uint32_t slice, uint32_t level)
+{
+	struct op *op = cmdbuf_push(cb, kind);
+	if (op == NULL) {
+		return;
+	}
+	op->u.buffer_texture.buffer = obj_ref(buffer);
+	op->u.buffer_texture.texture = obj_ref(texture);
+	op->u.buffer_texture.offset = offset;
+	op->u.buffer_texture.bytes_per_row = bytes_per_row;
+	op->u.buffer_texture.bytes_per_image = bytes_per_image;
+	op->u.buffer_texture.region = *region;
+	op->u.buffer_texture.slice = slice;
+	op->u.buffer_texture.level = level;
+}
+
+static void
+cmdbuf_copy_buffer_to_texture(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_buffer *from, uint64_t offset,
+    uint64_t bytes_per_row, uint64_t bytes_per_image, const struct b2l_mtl_region *region,
+    struct b2l_mtl_texture *to, uint32_t slice, uint32_t level)
+{
+	cmdbuf_buffer_texture(cb, OP_BUFFER_TO_TEXTURE, from, offset, bytes_per_row, bytes_per_image, region, to, slice,
+	    level);
+}
+
+static void
+cmdbuf_copy_texture_to_buffer(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_texture *from, uint32_t slice,
+    uint32_t level, const struct b2l_mtl_region *region, struct b2l_mtl_buffer *to, uint64_t offset,
+    uint64_t bytes_per_row, uint64_t bytes_per_image)
+{
+	cmdbuf_buffer_texture(cb, OP_TEXTURE_TO_BUFFER, to, offset, bytes_per_row, bytes_per_image, region, from, slice,
+	    level);
+}
+
+/* M4 (boot 82): Core Animation's one command buffer error was
+ * generateMipmapsForTexture:. */
+static void
+cmdbuf_generate_mipmaps(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_texture *texture)
+{
+	struct op *op = cmdbuf_push(cb, OP_GENERATE_MIPMAPS);
+	if (op != NULL) {
+		op->u.resource.texture = obj_ref(texture);
+	}
+}
+
+static void
+cmdbuf_unsupported(struct b2l_mtl_cmdbuf *cb, const char *what)
+{
+	struct op *op = cmdbuf_push(cb, OP_UNSUPPORTED);
+	if (op != NULL) {
+		op->u.what = what;
+	}
+}
+
+/* ---- the render encoder's commands (M2b) ---- */
+
+static void
+cmdbuf_set_pipeline(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_render_pipeline *pipeline)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_PIPELINE);
+	if (op != NULL) {
+		op->u.pipeline = obj_ref(pipeline);
+	}
+}
+
+static void
+cmdbuf_set_buffer(struct b2l_mtl_cmdbuf *cb, uint32_t stage, uint32_t index, struct b2l_mtl_buffer *buffer,
+    uint64_t offset)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_BUFFER);
+	if (op != NULL) {
+		op->u.bind.stage = stage;
+		op->u.bind.index = index;
+		op->u.bind.buffer = obj_ref(buffer);
+		op->u.bind.offset = offset;
+	}
+}
+
+static void
+cmdbuf_set_buffer_offset(struct b2l_mtl_cmdbuf *cb, uint32_t stage, uint32_t index, uint64_t offset)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_BUFFER_OFFSET);
+	if (op != NULL) {
+		op->u.bind.stage = stage;
+		op->u.bind.index = index;
+		op->u.bind.offset = offset;
+	}
+}
+
+/* setVertexBytes / setFragmentBytes: copied now (Metal allows 4 KB). */
+static void
+cmdbuf_set_bytes(struct b2l_mtl_cmdbuf *cb, uint32_t stage, uint32_t index, const void *bytes, uint64_t length)
+{
+	if (bytes == NULL || length == 0 || length > 65536) {
+		cmdbuf_unsupported(cb, "setBytes: no bytes, or more than 64 KB");
+		return;
+	}
+	uint8_t *copy = malloc((size_t)length);
+	if (copy == NULL) {
+		cmdbuf_unsupported(cb, "setBytes: out of memory");
+		return;
+	}
+	memcpy(copy, bytes, (size_t)length);
+	struct op *op = cmdbuf_push(cb, OP_SET_BYTES);
+	if (op == NULL) {
+		free(copy);
+		return;
+	}
+	op->u.bind.stage = stage;
+	op->u.bind.index = index;
+	op->u.bind.bytes = copy;
+	op->u.bind.length = (uint32_t)length;
+}
+
+static void
+cmdbuf_set_texture(struct b2l_mtl_cmdbuf *cb, uint32_t stage, uint32_t index, struct b2l_mtl_texture *texture)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_TEXTURE);
+	if (op != NULL) {
+		op->u.resource.stage = stage;
+		op->u.resource.index = index;
+		op->u.resource.texture = obj_ref(texture);
+	}
+}
+
+static void
+cmdbuf_set_sampler(struct b2l_mtl_cmdbuf *cb, uint32_t stage, uint32_t index, struct b2l_mtl_sampler *sampler)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_SAMPLER);
+	if (op != NULL) {
+		op->u.resource.stage = stage;
+		op->u.resource.index = index;
+		op->u.resource.sampler = obj_ref(sampler);
+	}
+}
+
+static void
+cmdbuf_set_viewport(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_viewport *viewport)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_VIEWPORT);
+	if (op != NULL) {
+		op->u.viewport = *viewport;
+	}
+}
+
+static void
+cmdbuf_set_scissor(struct b2l_mtl_cmdbuf *cb, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_SCISSOR);
+	if (op != NULL) {
+		op->u.scissor.x = x;
+		op->u.scissor.y = y;
+		op->u.scissor.width = width;
+		op->u.scissor.height = height;
+	}
+}
+
+static void
+cmdbuf_set_raster(struct b2l_mtl_cmdbuf *cb, uint32_t which, uint32_t value)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_RASTER);
+	if (op != NULL) {
+		op->u.raster.which = which;
+		op->u.raster.value = value;
+	}
+}
+
+static void
+cmdbuf_set_depth_stencil(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_depth_stencil *state)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_DEPTH_STENCIL);
+	if (op != NULL) {
+		op->u.dsa = obj_ref(state);
+	}
+}
+
+static void
+cmdbuf_set_stencil_ref(struct b2l_mtl_cmdbuf *cb, uint32_t front, uint32_t back)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_STENCIL_REF);
+	if (op != NULL) {
+		op->u.stencil_ref.front = front;
+		op->u.stencil_ref.back = back;
+	}
+}
+
+static void
+cmdbuf_set_blend_color(struct b2l_mtl_cmdbuf *cb, const float rgba[4])
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_BLEND_COLOR);
+	if (op != NULL) {
+		memcpy(op->u.blend_color, rgba, sizeof(op->u.blend_color));
+	}
+}
+
+static void
+cmdbuf_draw(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_draw *draw)
+{
+	struct op *op = cmdbuf_push(cb, OP_DRAW);
+	if (op != NULL) {
+		op->u.draw = *draw;
+		obj_ref(draw->index_buffer);
+	}
+}
+
+static void
+cmdbuf_compute_begin(struct b2l_mtl_cmdbuf *cb)
+{
+	cmdbuf_push(cb, OP_COMPUTE_BEGIN);
+}
+
+static void
+cmdbuf_compute_end(struct b2l_mtl_cmdbuf *cb)
+{
+	cmdbuf_push(cb, OP_COMPUTE_END);
+}
+
+static void
+cmdbuf_set_compute_pipeline(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_compute_pipeline *pipeline)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_COMPUTE_PIPELINE);
+	if (op != NULL) {
+		op->u.compute = obj_ref(pipeline);
+	}
+}
+
+static void
+cmdbuf_set_threadgroup_memory(struct b2l_mtl_cmdbuf *cb, uint32_t index, uint32_t length)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_THREADGROUP_MEMORY);
+	if (op != NULL) {
+		op->u.threadgroup.index = index;
+		op->u.threadgroup.length = length;
+	}
+}
+
+static void
+cmdbuf_dispatch(struct b2l_mtl_cmdbuf *cb, const uint32_t threadgroups[3], const uint32_t threads_per_threadgroup[3])
+{
+	struct op *op = cmdbuf_push(cb, OP_DISPATCH);
+	if (op != NULL) {
+		memcpy(op->u.dispatch.groups, threadgroups, sizeof(op->u.dispatch.groups));
+		memcpy(op->u.dispatch.threads, threads_per_threadgroup, sizeof(op->u.dispatch.threads));
+	}
+}
+
+/* ---- executing an encoder ---- */
+
+struct bound {
+	struct b2l_mtl_buffer *buffer;          /* or ... */
+	uint64_t offset;
+	const uint8_t *bytes;                   /* ... setBytes's copy */
+	uint32_t length;
+};
+
+/* The encoder's state while a command buffer runs; afresh at each pass.
+ * Pointers only: the ops hold the references. */
+struct encoder_state {
+	bool in_pass;
+	unsigned width, height, samples;
+	struct b2l_mtl_render_pipeline *pipeline;
+	struct bound buffers[B2L_MTL_STAGES][B2L_MTL_MAX_BUFFERS];
+	struct b2l_mtl_texture *textures[B2L_MTL_STAGES][B2L_MTL_MAX_TEXTURES];
+	struct b2l_mtl_sampler *samplers[B2L_MTL_STAGES][B2L_MTL_MAX_SAMPLERS];
+	bool in_compute;
+	struct b2l_mtl_compute_pipeline *compute;
+	uint32_t threadgroup[B2L_MTL_MAX_BUFFERS];      /* setThreadgroupMemoryLength */
+	struct b2l_mtl_viewport viewport;
+	struct pipe_scissor_state scissor;
+	uint32_t cull, winding, fill, depth_clip;
+	struct b2l_mtl_depth_stencil *dsa;
+	struct pipe_stencil_ref stencil_ref;
+	struct pipe_blend_color blend_color;
+	unsigned draws;
+};
+
+/* Metal's defaults for a new render encoder. */
+static void
+encoder_reset(struct encoder_state *st, unsigned width, unsigned height, unsigned samples)
+{
+	unsigned draws = st->draws;
+	memset(st, 0, sizeof(*st));
+	st->draws = draws;
+	st->in_pass = true;
+	st->width = width;
+	st->height = height;
+	st->samples = samples;
+	st->viewport.width = width;
+	st->viewport.height = height;
+	st->viewport.zfar = 1.0;
+	st->scissor.maxx = width;
+	st->scissor.maxy = height;
+}
+
+static struct pipe_sampler_view *
+texture_view(struct b2l_mtl_device *dev, struct b2l_mtl_texture *t)
+{
+	if (t->view == NULL) {
+		struct pipe_sampler_view templ;
+		u_sampler_view_default_template(&templ, t->res, t->format);
+		templ.target = t->target;
+		templ.u.tex.first_level = t->first_level;
+		templ.u.tex.last_level = t->first_level + t->levels - 1;
+		if (t->res->target != PIPE_TEXTURE_3D) {
+			templ.u.tex.first_layer = t->first_layer;
+			templ.u.tex.last_layer = t->first_layer + t->layers - 1;
+		}
+		t->view = dev->pipe->create_sampler_view(dev->pipe, t->res, &templ);
+	}
+	return t->view;
+}
+
+static void *
+rasterizer(struct b2l_mtl_device *dev, const struct encoder_state *st, const struct b2l_mtl_render_pipeline *p)
+{
+	unsigned key = (st->cull & 3) | (st->winding & 1) << 2 | (st->fill & 1) << 3 | (st->depth_clip & 1) << 4 |
+	    (st->samples > 1 ? 1u : 0u) << 5 | (p->point_size ? 1u : 0u) << 6 | (p->desc.rasterization ? 0u : 1u) << 7;
+	if (dev->rasterizers[key] != NULL) {
+		return dev->rasterizers[key];
+	}
+	struct pipe_rasterizer_state r;
+	memset(&r, 0, sizeof(r));
+	r.cull_face = (st->cull & 3) == 1 ? PIPE_FACE_FRONT : (st->cull & 3) == 2 ? PIPE_FACE_BACK : PIPE_FACE_NONE;
+	/* MTLWindingClockwise is 0. Boot 70 measured it: with front_ccw set for
+	 * clockwise, culling back faces dropped a clockwise triangle and culling
+	 * front faces kept it, so with this negative-y viewport Panfrost sees
+	 * Metal's clockwise as Gallium's clockwise. */
+	r.front_ccw = (st->winding & 1) != 0;
+	r.fill_front = r.fill_back = (st->fill & 1) ? PIPE_POLYGON_MODE_LINE : PIPE_POLYGON_MODE_FILL;
+	r.scissor = 1;                          /* Metal's scissor is always on */
+	r.half_pixel_center = 1;
+	r.bottom_edge_rule = 0;                 /* top-left rule, y down */
+	r.flatshade_first = 1;                  /* Metal's provoking vertex is the first */
+	r.clip_halfz = 1;                       /* NDC depth 0 to 1 */
+	r.depth_clip_near = r.depth_clip_far = (st->depth_clip & 1) == 0;
+	r.depth_clamp = (st->depth_clip & 1) != 0;
+	r.multisample = st->samples > 1;
+	r.point_quad_rasterization = 1;
+	r.sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT;
+	r.point_size_per_vertex = p->point_size;
+	r.point_size = 1.0f;
+	r.line_width = 1.0f;
+	r.rasterizer_discard = !p->desc.rasterization;
+	dev->rasterizers[key] = dev->pipe->create_rasterizer_state(dev->pipe, &r);
+	return dev->rasterizers[key];
+}
+
+/* MTLViewport to Gallium's: NDC +y is up in Metal and row 0 is the top, so
+ * the y scale is negative; depth 0 to 1 goes to znear..zfar. */
+static void
+viewport_state(const struct b2l_mtl_viewport *v, struct pipe_viewport_state *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->scale[0] = (float)(v->width * 0.5);
+	out->scale[1] = (float)(-v->height * 0.5);
+	out->scale[2] = (float)(v->zfar - v->znear);
+	out->translate[0] = (float)(v->x + v->width * 0.5);
+	out->translate[1] = (float)(v->y + v->height * 0.5);
+	out->translate[2] = (float)v->znear;
+	out->swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+	out->swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+	out->swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+	out->swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+}
+
+/* The vertex buffers the pipeline's elements read, at Metal's indices. */
+static void
+bind_vertex(struct b2l_mtl_device *dev, const struct encoder_state *st, const struct b2l_mtl_render_pipeline *p)
+{
+	struct pipe_context *pipe = dev->pipe;
+	struct bound_cache *bc = &dev->bound;
+	void *velems = p->velems != NULL ? p->velems : dev->default_velems;
+	if (bc->velems != velems) {
+		pipe->bind_vertex_elements_state(pipe, velems);
+		bc->velems = velems;
+		dev->state_set++;
+	} else {
+		dev->state_skipped++;
+	}
+	uint32_t mask = p->velems != NULL ? p->vb_mask : 1u;
+	unsigned count = MIN2(p->velems != NULL ? p->vb_count : 1, B2L_MTL_MAX_BUFFERS);
+	/* M4: what each slot would read; nothing is set when it is what the
+	 * context already reads (the same buffer and offset, or the same bytes). */
+	struct bound_cbuf want[B2L_MTL_MAX_BUFFERS];
+	memset(want, 0, sizeof(want));
+	for (unsigned i = 0; i < count; i++) {
+		if ((mask & (1u << i)) == 0) {
+			continue;
+		}
+		const struct bound *b = &st->buffers[B2L_MTL_VERTEX][i];
+		want[i].set = true;
+		if (p->velems != NULL && p->zero_slot == (int)i) {
+			want[i].res = dev->zero_buffer;
+		} else if (b->bytes != NULL) {
+			want[i].bytes = b->bytes;
+			want[i].length = b->length;
+		} else if (b->buffer != NULL && b->offset < b->buffer->length) {
+			want[i].res = b->buffer->res;
+			want[i].offset = (unsigned)b->offset;
+		} else {
+			want[i].res = dev->zero_buffer;
+		}
+	}
+	bool same = bc->have_vb && bc->vb_count == count;
+	for (unsigned i = 0; same && i < count; i++) {
+		const struct bound_cbuf *k = &bc->vb[i], *w = &want[i];
+		same = k->set == w->set && k->res == w->res && k->offset == w->offset && k->length == w->length &&
+		    (k->bytes == NULL) == (w->bytes == NULL) &&
+		    (w->bytes == NULL || k->bytes == w->bytes || memcmp(k->bytes, w->bytes, w->length) == 0);
+	}
+	if (same) {
+		dev->state_skipped++;
+		return;
+	}
+	memcpy(bc->vb, want, sizeof(want));
+	bc->vb_count = count;
+	bc->have_vb = true;
+	dev->state_set++;
+	struct pipe_vertex_buffer vb[B2L_MTL_MAX_BUFFERS];
+	memset(vb, 0, sizeof(vb));
+	for (unsigned i = 0; i < count && i < B2L_MTL_MAX_BUFFERS; i++) {
+		if ((mask & (1u << i)) == 0) {
+			continue;
+		}
+		const struct bound *b = &st->buffers[B2L_MTL_VERTEX][i];
+		if (p->velems != NULL && p->zero_slot == (int)i) {
+			/* the attributes the descriptor does not describe read zero,
+			 * whatever the encoder bound at this index for the shader */
+			pipe_resource_reference(&vb[i].buffer.resource, dev->zero_buffer);
+		} else if (b->bytes != NULL) {
+			u_upload_data(pipe->stream_uploader, 0, b->length, 16, b->bytes, &vb[i].buffer_offset,
+			    &vb[i].buffer.resource);
+		} else if (b->buffer != NULL && b->offset < b->buffer->length) {
+			pipe_resource_reference(&vb[i].buffer.resource, b->buffer->res);
+			vb[i].buffer_offset = (unsigned)b->offset;
+		} else {
+			pipe_resource_reference(&vb[i].buffer.resource, dev->zero_buffer);
+		}
+	}
+	/* the driver takes these references (p_context.h, set_vertex_buffers) */
+	pipe->set_vertex_buffers(pipe, count, vb);
+}
+
+/* One stage's buffers, textures and samplers; a zero stand-in for what the
+ * shader reads and the encoder did not bind. */
+static void
+bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe_shader_type shader, unsigned s,
+    const struct stage_bindings *b)
+{
+	struct pipe_context *pipe = dev->pipe;
+	for (unsigned i = 0; i < b->ubos; i++) {
+		const struct bound *bb = &st->buffers[s][i];
+		struct pipe_constant_buffer c;
+		memset(&c, 0, sizeof(c));
+		if (bb->bytes != NULL) {
+			c.user_buffer = bb->bytes;
+			c.buffer_size = bb->length;
+		} else if (bb->buffer != NULL && bb->offset < bb->buffer->length) {
+			c.buffer = bb->buffer->res;
+			c.buffer_offset = (unsigned)bb->offset;
+			c.buffer_size = (unsigned)MIN2(bb->buffer->length - bb->offset, 65536);
+		} else {
+			c.buffer = dev->zero_buffer;
+			c.buffer_size = ZERO_BYTES;
+		}
+		/* M4: within one command buffer the same buffer and offset hold the
+		 * same data (the CPU wrote it before the commit), and bytes are
+		 * compared */
+		struct bound_cbuf *k = &dev->bound.cbuf[s][i];
+		if (k->set && (c.user_buffer != NULL ?
+		    k->bytes != NULL && k->length == c.buffer_size &&
+		    (k->bytes == c.user_buffer || memcmp(k->bytes, c.user_buffer, c.buffer_size) == 0) :
+		    k->bytes == NULL && k->res == c.buffer && k->offset == c.buffer_offset && k->size == c.buffer_size)) {
+			dev->state_skipped++;
+			continue;
+		}
+		k->set = true;
+		k->bytes = c.user_buffer;
+		k->length = c.user_buffer != NULL ? c.buffer_size : 0;
+		k->res = c.buffer;
+		k->offset = c.buffer_offset;
+		k->size = c.buffer_size;
+		dev->state_set++;
+		pipe->set_constant_buffer(pipe, shader, i, false, &c);
+	}
+	unsigned n = util_last_bit(b->ssbo_mask);
+	if (n != 0) {
+		struct pipe_shader_buffer sb[B2L_MTL_MAX_BUFFERS];
+		memset(sb, 0, sizeof(sb));
+		for (unsigned i = 0; i < n; i++) {
+			const struct bound *bb = &st->buffers[s][i];
+			if (bb->buffer != NULL && bb->offset < bb->buffer->length) {
+				sb[i].buffer = bb->buffer->res;
+				sb[i].buffer_offset = (unsigned)bb->offset;
+				sb[i].buffer_size = (unsigned)(bb->buffer->length - bb->offset);
+			} else {
+				sb[i].buffer = dev->zero_buffer;
+				sb[i].buffer_size = ZERO_BYTES;
+			}
+		}
+		pipe->set_shader_buffers(pipe, shader, 0, n, sb, b->ssbo_written);
+	}
+	n = util_last_bit(b->texture_mask);
+	if (n != 0) {
+		struct pipe_sampler_view *views[B2L_MTL_MAX_TEXTURES];
+		for (unsigned i = 0; i < n; i++) {
+			struct b2l_mtl_texture *t = st->textures[s][i];
+			views[i] = (b->null_texture_mask & (1u << i)) != 0 || t == NULL ? dev->zero_view : texture_view(dev, t);
+			if (views[i] == NULL) {
+				views[i] = dev->zero_view;
+			}
+		}
+		if (dev->bound.nviews[s] == n && memcmp(dev->bound.views[s], views, n * sizeof(views[0])) == 0) {
+			dev->state_skipped++;
+		} else {
+			memcpy(dev->bound.views[s], views, n * sizeof(views[0]));
+			dev->bound.nviews[s] = n;
+			dev->state_set++;
+			pipe->set_sampler_views(pipe, shader, 0, n, 0, false, views);
+		}
+	}
+	n = util_last_bit(b->image_mask);
+	if (n != 0) {
+		struct pipe_image_view images[B2L_MTL_MAX_TEXTURES];
+		memset(images, 0, sizeof(images));
+		for (unsigned i = 0; i < n; i++) {
+			struct b2l_mtl_texture *t = st->textures[s][i];
+			if ((b->image_mask & (1u << i)) == 0 || t == NULL) {
+				continue;                       /* unbound: Panfrost writes nowhere */
+			}
+			struct pipe_image_view *v = &images[i];
+			v->resource = t->res;
+			v->format = t->format;
+			v->access = v->shader_access = (b->image_written & (1u << i)) != 0 ?
+			    PIPE_IMAGE_ACCESS_READ_WRITE : PIPE_IMAGE_ACCESS_READ;
+			v->u.tex.level = t->first_level;
+			if (t->res->target != PIPE_TEXTURE_3D) {
+				v->u.tex.first_layer = t->first_layer;
+				v->u.tex.last_layer = t->first_layer + t->layers - 1;
+			} else {
+				v->u.tex.last_layer = u_minify(t->res->depth0, t->first_level) - 1;
+			}
+		}
+		pipe->set_shader_images(pipe, shader, 0, n, 0, images);
+	}
+	n = util_last_bit(b->sampler_mask);
+	if (n != 0) {
+		void *states[B2L_MTL_MAX_SAMPLERS];
+		for (unsigned i = 0; i < n; i++) {
+			struct b2l_mtl_sampler *bound_sampler = st->samplers[s][i];
+			states[i] = b->inline_samplers[i] != NULL ? b->inline_samplers[i] :
+			    bound_sampler != NULL ? bound_sampler->cso : dev->default_sampler;
+		}
+		if (dev->bound.nsamplers[s] == n && memcmp(dev->bound.samplers[s], states, n * sizeof(states[0])) == 0) {
+			dev->state_skipped++;
+		} else {
+			memcpy(dev->bound.samplers[s], states, n * sizeof(states[0]));
+			dev->bound.nsamplers[s] = n;
+			dev->state_set++;
+			pipe->bind_sampler_states(pipe, shader, 0, n, states);
+		}
+	}
+}
+
+/* The lowest and highest index a draw reads, from the buffer's mapping (the
+ * CPU wrote it), so that Panfrost needs no index cache of its own. */
+static bool
+index_bounds(const struct b2l_mtl_draw *d, unsigned size, bool restart, unsigned *min, unsigned *max)
+{
+	const struct b2l_mtl_buffer *b = d->index_buffer;
+	if (d->index_offset % size != 0 || d->index_offset + (uint64_t)d->count * size > b->length) {
+		return false;
+	}
+	const uint8_t *p = b->map + d->index_offset;
+	uint32_t lo = UINT32_MAX, hi = 0, restart_index = size == 2 ? 0xffffu : UINT32_MAX;
+	for (uint32_t i = 0; i < d->count; i++) {
+		uint32_t v = size == 2 ? ((const uint16_t *)p)[i] : ((const uint32_t *)p)[i];
+		if (restart && v == restart_index) {
+			continue;
+		}
+		lo = MIN2(lo, v);
+		hi = MAX2(hi, v);
+	}
+	if (lo > hi) {
+		lo = hi = 0;
+	}
+	*min = lo;
+	*max = hi;
+	return true;
+}
+
+static void
+exec_draw(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2l_mtl_draw *d, char *first,
+    size_t first_size)
+{
+	struct pipe_context *pipe = dev->pipe;
+	const struct b2l_mtl_render_pipeline *p = st->pipeline;
+	const char *problem = !st->in_pass ? "a draw outside a render pass" :
+	    p == NULL ? "a draw with no render pipeline state" : NULL;
+	enum mesa_prim mode = MESA_PRIM_TRIANGLES;
+	switch (d->primitive) {
+	case 0: mode = MESA_PRIM_POINTS; break;
+	case 1: mode = MESA_PRIM_LINES; break;
+	case 2: mode = MESA_PRIM_LINE_STRIP; break;
+	case 3: mode = MESA_PRIM_TRIANGLES; break;
+	case 4: mode = MESA_PRIM_TRIANGLE_STRIP; break;
+	default:
+		problem = "a primitive type Metal does not have";
+		break;
+	}
+	if (problem != NULL) {
+		if (first != NULL && first[0] == 0) {
+			say(first, first_size, "%s", problem);
+		}
+		return;
+	}
+	if (d->count == 0 || d->instances == 0) {
+		return;
+	}
+	struct pipe_draw_info info;
+	memset(&info, 0, sizeof(info));
+	info.mode = mode;
+	info.instance_count = d->instances;
+	info.start_instance = d->base_instance;
+	struct pipe_draw_start_count_bias draw = { d->start, d->count, 0 };
+	if (d->index_buffer != NULL) {
+		unsigned size = d->index_type == 1 ? 4 : 2;
+		bool strip = mode == MESA_PRIM_LINE_STRIP || mode == MESA_PRIM_TRIANGLE_STRIP;
+		unsigned lo = 0, hi = 0;
+		if (!index_bounds(d, size, strip, &lo, &hi)) {
+			if (first != NULL && first[0] == 0) {
+				say(first, first_size, "drawIndexedPrimitives: indices outside the index buffer");
+			}
+			return;
+		}
+		info.index_size = (uint16_t)size;
+		info.index.resource = d->index_buffer->res;
+		info.index_bounds_valid = true;
+		info.min_index = lo;
+		info.max_index = hi;
+		/* Metal restarts indexed strips at the all-ones index, always */
+		info.primitive_restart = strip;
+		info.restart_index = size == 2 ? 0xffffu : UINT32_MAX;
+		draw.start = (unsigned)(d->index_offset / size);
+		draw.index_bias = d->base_vertex;
+	}
+	/* M4: only what differs from what the context holds (dev->bound) */
+	struct bound_cache *bc = &dev->bound;
+	unsigned set = 0, skipped = 0;
+	if (bc->vs != p->vs) {
+		pipe->bind_vs_state(pipe, p->vs);
+		bc->vs = p->vs;
+		set++;
+	} else {
+		skipped++;
+	}
+	if (bc->fs != p->fs) {
+		pipe->bind_fs_state(pipe, p->fs);
+		bc->fs = p->fs;
+		set++;
+	} else {
+		skipped++;
+	}
+	if (bc->blend != p->blend) {
+		pipe->bind_blend_state(pipe, p->blend);
+		bc->blend = p->blend;
+		set++;
+	} else {
+		skipped++;
+	}
+	void *dsa = st->dsa != NULL ? st->dsa->cso : dev->default_dsa;
+	if (bc->dsa != dsa) {
+		pipe->bind_depth_stencil_alpha_state(pipe, dsa);
+		bc->dsa = dsa;
+		set++;
+	} else {
+		skipped++;
+	}
+	void *rast = rasterizer(dev, st, p);
+	if (bc->rast != rast) {
+		pipe->bind_rasterizer_state(pipe, rast);
+		bc->rast = rast;
+		set++;
+	} else {
+		skipped++;
+	}
+	if (!bc->have_stencil || memcmp(&bc->stencil, &st->stencil_ref, sizeof(bc->stencil)) != 0) {
+		bc->stencil = st->stencil_ref;
+		bc->have_stencil = true;
+		pipe->set_stencil_ref(pipe, st->stencil_ref);
+		set++;
+	} else {
+		skipped++;
+	}
+	if (!bc->have_blend_color || memcmp(&bc->blend_color, &st->blend_color, sizeof(bc->blend_color)) != 0) {
+		bc->blend_color = st->blend_color;
+		bc->have_blend_color = true;
+		pipe->set_blend_color(pipe, &st->blend_color);
+		set++;
+	} else {
+		skipped++;
+	}
+	struct pipe_viewport_state viewport;
+	memset(&viewport, 0, sizeof(viewport));
+	viewport_state(&st->viewport, &viewport);
+	if (!bc->have_viewport || memcmp(&bc->viewport, &viewport, sizeof(viewport)) != 0) {
+		bc->viewport = viewport;
+		bc->have_viewport = true;
+		pipe->set_viewport_states(pipe, 0, 1, &viewport);
+		set++;
+	} else {
+		skipped++;
+	}
+	if (!bc->have_scissor || memcmp(&bc->scissor, &st->scissor, sizeof(bc->scissor)) != 0) {
+		bc->scissor = st->scissor;
+		bc->have_scissor = true;
+		pipe->set_scissor_states(pipe, 0, 1, &st->scissor);
+		set++;
+	} else {
+		skipped++;
+	}
+	dev->state_set += set;
+	dev->state_skipped += skipped;
+	bind_vertex(dev, st, p);
+	bind_stage(dev, st, PIPE_SHADER_VERTEX, B2L_MTL_VERTEX, &p->bind[B2L_MTL_VERTEX]);
+	if (p->fs != NULL) {
+		bind_stage(dev, st, PIPE_SHADER_FRAGMENT, B2L_MTL_FRAGMENT, &p->bind[B2L_MTL_FRAGMENT]);
+	}
+	u_upload_unmap(pipe->stream_uploader);
+	const uint64_t v0 = now_us();
+	pipe->draw_vbo(pipe, &info, 0, NULL, &draw, 1);
+	dev->draw_vbo_us += now_us() - v0;
+	st->draws++;
+	dev->pending = true;
+}
+
+/* After a command buffer: nothing of its stays bound in the context, so a
+ * state it held may be deleted (Panfrost links the bound vertex and
+ * fragment shaders whenever either is bound again). */
+static void
+unbind_all(struct b2l_mtl_device *dev)
+{
+	struct pipe_context *pipe = dev->pipe;
+	static const enum pipe_shader_type stages[B2L_MTL_STAGES] = { PIPE_SHADER_VERTEX, PIPE_SHADER_FRAGMENT,
+	    PIPE_SHADER_COMPUTE };
+	void *no_samplers[B2L_MTL_MAX_SAMPLERS];
+	memset(no_samplers, 0, sizeof(no_samplers));
+	pipe->bind_fs_state(pipe, NULL);
+	pipe->bind_vs_state(pipe, NULL);
+	pipe->bind_compute_state(pipe, NULL);
+	pipe->bind_blend_state(pipe, dev->default_blend);
+	pipe->bind_depth_stencil_alpha_state(pipe, dev->default_dsa);
+	pipe->bind_vertex_elements_state(pipe, dev->default_velems);
+	pipe->set_vertex_buffers(pipe, 0, NULL);
+	for (unsigned s = 0; s < B2L_MTL_STAGES; s++) {
+		for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+			pipe->set_constant_buffer(pipe, stages[s], i, false, NULL);
+		}
+		pipe->set_shader_images(pipe, stages[s], 0, 0, B2L_MTL_MAX_TEXTURES, NULL);
+		pipe->set_shader_buffers(pipe, stages[s], 0, B2L_MTL_MAX_BUFFERS, NULL, 0);
+		pipe->set_sampler_views(pipe, stages[s], 0, 0, B2L_MTL_MAX_TEXTURES, false, NULL);
+		pipe->bind_sampler_states(pipe, stages[s], 0, B2L_MTL_MAX_SAMPLERS, no_samplers);
+	}
+	memset(&dev->bound, 0, sizeof(dev->bound));     /* M4: nothing of ours is bound now */
+}
+
+/* An encoder state command into `st` (the stage and index checked). */
+static void
+exec_state(struct encoder_state *st, const struct op *op)
+{
+	switch (op->kind) {
+	case OP_SET_PIPELINE:
+		st->pipeline = op->u.pipeline;
+		break;
+	case OP_SET_BUFFER:
+	case OP_SET_BUFFER_OFFSET:
+	case OP_SET_BYTES:
+		if (op->u.bind.stage < B2L_MTL_STAGES && op->u.bind.index < B2L_MTL_MAX_BUFFERS) {
+			struct bound *b = &st->buffers[op->u.bind.stage][op->u.bind.index];
+			if (op->kind == OP_SET_BUFFER_OFFSET) {
+				b->offset = op->u.bind.offset;
+			} else {
+				b->buffer = op->u.bind.buffer;
+				b->offset = op->u.bind.offset;
+				b->bytes = op->u.bind.bytes;
+				b->length = op->u.bind.length;
+			}
+		}
+		break;
+	case OP_SET_TEXTURE:
+		if (op->u.resource.stage < B2L_MTL_STAGES && op->u.resource.index < B2L_MTL_MAX_TEXTURES) {
+			st->textures[op->u.resource.stage][op->u.resource.index] = op->u.resource.texture;
+		}
+		break;
+	case OP_SET_SAMPLER:
+		if (op->u.resource.stage < B2L_MTL_STAGES && op->u.resource.index < B2L_MTL_MAX_SAMPLERS) {
+			st->samplers[op->u.resource.stage][op->u.resource.index] = op->u.resource.sampler;
+		}
+		break;
+	case OP_SET_VIEWPORT:
+		st->viewport = op->u.viewport;
+		break;
+	case OP_SET_SCISSOR: {
+		uint32_t x = MIN2(op->u.scissor.x, st->width), y = MIN2(op->u.scissor.y, st->height);
+		st->scissor.minx = x;
+		st->scissor.miny = y;
+		st->scissor.maxx = (unsigned)MIN2((uint64_t)op->u.scissor.x + op->u.scissor.width, st->width);
+		st->scissor.maxy = (unsigned)MIN2((uint64_t)op->u.scissor.y + op->u.scissor.height, st->height);
+		break;
+	}
+	case OP_SET_RASTER:
+		switch (op->u.raster.which) {
+		case B2L_MTL_CULL: st->cull = op->u.raster.value; break;
+		case B2L_MTL_WINDING: st->winding = op->u.raster.value; break;
+		case B2L_MTL_FILL: st->fill = op->u.raster.value; break;
+		case B2L_MTL_DEPTH_CLIP: st->depth_clip = op->u.raster.value; break;
+		default: break;
+		}
+		break;
+	case OP_SET_DEPTH_STENCIL:
+		st->dsa = op->u.dsa;
+		break;
+	case OP_SET_STENCIL_REF:
+		st->stencil_ref.ref_value[0] = (uint8_t)op->u.stencil_ref.front;
+		st->stencil_ref.ref_value[1] = (uint8_t)op->u.stencil_ref.back;
+		break;
+	case OP_SET_BLEND_COLOR:
+		memcpy(st->blend_color.color, op->u.blend_color, sizeof(st->blend_color.color));
+		break;
+	case OP_COMPUTE_BEGIN:
+		/* a compute encoder's own state starts afresh */
+		memset(st->buffers[B2L_MTL_COMPUTE], 0, sizeof(st->buffers[B2L_MTL_COMPUTE]));
+		memset(st->textures[B2L_MTL_COMPUTE], 0, sizeof(st->textures[B2L_MTL_COMPUTE]));
+		memset(st->samplers[B2L_MTL_COMPUTE], 0, sizeof(st->samplers[B2L_MTL_COMPUTE]));
+		memset(st->threadgroup, 0, sizeof(st->threadgroup));
+		st->compute = NULL;
+		st->in_compute = true;
+		break;
+	case OP_COMPUTE_END:
+		st->in_compute = false;
+		break;
+	case OP_SET_COMPUTE_PIPELINE:
+		st->compute = op->u.compute;
+		break;
+	case OP_SET_THREADGROUP_MEMORY:
+		if (op->u.threadgroup.index < B2L_MTL_MAX_BUFFERS) {
+			st->threadgroup[op->u.threadgroup.index] = op->u.threadgroup.length;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+/* dispatchThreadgroups:threadsPerThreadgroup: one grid, then a barrier:
+ * Metal's dispatches in one encoder see each other's writes (serial
+ * dispatch, tracked resources). */
+static void
+exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct op *op, char *first,
+    size_t first_size)
+{
+	struct pipe_context *pipe = dev->pipe;
+	const struct b2l_mtl_compute_pipeline *p = st->compute;
+	const uint32_t *threads = op->u.dispatch.threads, *groups = op->u.dispatch.groups;
+	uint64_t per_group = (uint64_t)threads[0] * threads[1] * threads[2];
+	const char *problem = !st->in_compute ? "a dispatch outside a compute encoder" :
+	    p == NULL ? "a dispatch with no compute pipeline state" :
+	    per_group == 0 || per_group > p->max_threads ? "a threadgroup larger than the kernel allows" : NULL;
+	if (problem != NULL) {
+		if (first[0] == 0) {
+			say(first, first_size, "%s (%u x %u x %u threads)", problem, threads[0], threads[1], threads[2]);
+		}
+		return;
+	}
+	if ((uint64_t)groups[0] * groups[1] * groups[2] == 0) {
+		return;
+	}
+	pipe->bind_compute_state(pipe, p->cso);
+	bind_stage(dev, st, PIPE_SHADER_COMPUTE, B2L_MTL_COMPUTE, &p->bind);
+	struct pipe_grid_info grid;
+	memset(&grid, 0, sizeof(grid));
+	grid.work_dim = 3;
+	unsigned shared = 0;
+	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+		shared += align(st->threadgroup[i], 16);
+	}
+	grid.variable_shared_mem = shared;
+	for (unsigned i = 0; i < 3; i++) {
+		grid.block[i] = threads[i];
+		grid.grid[i] = groups[i];
+	}
+	u_upload_unmap(pipe->stream_uploader);
+	pipe->launch_grid(pipe, &grid);
+	pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
+	st->draws++;
+	dev->pending = true;
+}
+
+static struct pipe_surface *
+pass_surface(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_attachment *a)
+{
+	struct b2l_mtl_texture *t = a->texture;
+	if (t == NULL || texture_level(t, a->level) > t->res->last_level) {
+		return NULL;
+	}
+	struct pipe_surface templ;
+	memset(&templ, 0, sizeof(templ));
+	templ.format = t->format;
+	templ.u.tex.level = texture_level(t, a->level);
+	templ.u.tex.first_layer = templ.u.tex.last_layer = texture_layer(t, a->slice, a->depth_plane);
+	struct pipe_surface *s = cb->dev->pipe->create_surface(cb->dev->pipe, t->res, &templ);
+	if (s != NULL) {
+		util_dynarray_append(&cb->surfaces, struct pipe_surface *, s);
+	}
+	return s;
+}
+
+static void
+exec_pass_begin(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, const struct b2l_mtl_pass_desc *pass,
+    char *why, size_t why_size)
+{
+	struct pipe_context *pipe = cb->dev->pipe;
+	struct pipe_framebuffer_state fb;
+	memset(&fb, 0, sizeof(fb));
+	unsigned width = pass->width, height = pass->height, samples = 0;
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		const struct b2l_mtl_attachment *a = &pass->color[i];
+		if (a->texture == NULL) {
+			continue;
+		}
+		fb.cbufs[i] = pass_surface(cb, a);
+		if (fb.cbufs[i] == NULL) {
+			say(why, why_size, "colour attachment %u: no surface", i);
+			continue;
+		}
+		fb.nr_cbufs = i + 1;
+		shadow_drawn(cb->dev, a->texture->res);
+		unsigned l = texture_level(a->texture, a->level);
+		unsigned w = u_minify(a->texture->res->width0, l), h = u_minify(a->texture->res->height0, l);
+		width = width != 0 ? MIN2(width, w) : w;
+		height = height != 0 ? MIN2(height, h) : h;
+		samples = MAX2(samples, a->texture->res->nr_samples);
+	}
+	const struct b2l_mtl_attachment *zs = pass->depth.texture != NULL ? &pass->depth : &pass->stencil;
+	if (zs->texture != NULL) {
+		fb.zsbuf = pass_surface(cb, zs);
+		unsigned l = texture_level(zs->texture, zs->level);
+		unsigned w = u_minify(zs->texture->res->width0, l), h = u_minify(zs->texture->res->height0, l);
+		width = width != 0 ? MIN2(width, w) : w;
+		height = height != 0 ? MIN2(height, h) : h;
+	}
+	fb.width = (uint16_t)width;
+	fb.height = (uint16_t)height;
+	fb.layers = 1;
+	fb.samples = (uint8_t)MAX2(samples, 1);
+	pipe->set_framebuffer_state(pipe, &fb);
+	for (unsigned i = 0; i < fb.nr_cbufs; i++) {
+		const struct b2l_mtl_attachment *a = &pass->color[i];
+		/* M4 (boots 87-88): backboardd died twice in Panfrost's preload of a
+		 * pass's attachments (pan_preload_fb_part). MTLLoadActionDontCare (0)
+		 * leaves the contents undefined: a clear to zero, which needs no
+		 * preload (and saves its full-screen pass), is as good. */
+		const bool dont_care = a->load == 0;
+		if (fb.cbufs[i] == NULL || (a->load != 2 && !dont_care)) {
+			continue;
+		}
+		union pipe_color_union color;
+		memset(&color, 0, sizeof(color));
+		bool is_sint = util_format_is_pure_sint(a->texture->format);
+		bool is_uint = util_format_is_pure_uint(a->texture->format);
+		for (unsigned c = 0; c < 4 && !dont_care; c++) {
+			if (is_sint) {
+				color.i[c] = (int32_t)a->clear[c];
+			} else if (is_uint) {
+				color.ui[c] = (uint32_t)a->clear[c];
+			} else {
+				color.f[c] = (float)a->clear[c];
+			}
+		}
+		/* one buffer at a time: Panfrost keeps a clear colour per target */
+		pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, NULL, &color, 0.0, 0);
+		cb->dev->pending = true;
+	}
+	if (fb.zsbuf != NULL) {
+		unsigned buffers = 0;
+		if (pass->depth.texture != NULL && pass->depth.load == 2) {
+			buffers |= PIPE_CLEAR_DEPTH;
+		}
+		if (pass->stencil.texture != NULL && pass->stencil.load == 2) {
+			buffers |= PIPE_CLEAR_STENCIL;
+		}
+		if (buffers != 0) {
+			union pipe_color_union none;
+			memset(&none, 0, sizeof(none));
+			pipe->clear(pipe, buffers, NULL, &none, pass->depth.clear[0], pass->stencil.clear_stencil & 0xff);
+			cb->dev->pending = true;
+		}
+	}
+	encoder_reset(st, width, height, MAX2(samples, 1));
+}
+
+static void
+exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
+{
+	struct b2l_mtl_texture *t = op->u.buffer_texture.texture;
+	struct b2l_mtl_buffer *b = op->u.buffer_texture.buffer;
+	if (t == NULL || b == NULL || texture_level(t, op->u.buffer_texture.level) > t->res->last_level) {
+		return;
+	}
+	uint32_t level = texture_level(t, op->u.buffer_texture.level);
+	struct pipe_box box;
+	texture_box(t, &op->u.buffer_texture.region, op->u.buffer_texture.slice, &box);
+	uint64_t row = op->u.buffer_texture.bytes_per_row;
+	uint64_t image = op->u.buffer_texture.bytes_per_image != 0 ? op->u.buffer_texture.bytes_per_image :
+	    row * (uint64_t)box.height;
+	uint64_t need = op->u.buffer_texture.offset + image * (uint64_t)box.depth;
+	if (need > b->length + 16) {
+		return;
+	}
+	/* the buffer is read or written by the CPU here, through its mapping */
+	settle(cb->dev);
+	uint8_t *bytes = b->map + op->u.buffer_texture.offset;
+	if (op->kind == OP_BUFFER_TO_TEXTURE) {
+		cb->dev->pipe->texture_subdata(cb->dev->pipe, t->res, level, PIPE_MAP_WRITE, &box, bytes, (unsigned)row,
+		    (uintptr_t)image);
+	} else {
+		texture_read_locked(t, &box, level, bytes, row, image);
+	}
+}
+
+/* M4: the textures on buffers (texture_from_buffer) a command buffer uses, at
+ * most LINEAR_MAX, and which of them it may write.
+ *
+ * Boot 96: the limit was 16, and the textures past it were silently not
+ * filled. Core Animation draws text from a8 textures on buffers; a settings
+ * page has more than 16 labels in one command buffer, and the labels past
+ * the limit showed what the buffer held when their texture was made, other
+ * glyphs, as noise ("Temperatura", "Formato numerico", a Control Center
+ * icon). Now 1024, and any still past it are counted (linear_skipped). */
+#define LINEAR_MAX 1024
+static unsigned linear_skipped;
+static unsigned
+linear_collect(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_texture **list, bool *written)
+{
+	unsigned n = 0;
+	util_dynarray_foreach(&cb->ops, struct op, op) {
+		struct b2l_mtl_texture *used[B2L_MTL_MAX_COLORS + 2];
+		bool writes[B2L_MTL_MAX_COLORS + 2];
+		unsigned k = 0;
+		switch (op->kind) {
+		case OP_SET_TEXTURE:
+			/* a compute kernel may write it as an image */
+			used[k] = op->u.resource.texture;
+			writes[k++] = op->u.resource.stage == B2L_MTL_COMPUTE;
+			break;
+		case OP_GENERATE_MIPMAPS:
+			used[k] = op->u.resource.texture;
+			writes[k++] = true;
+			break;
+		case OP_PASS_BEGIN:
+			for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+				used[k] = op->u.pass.color[i].texture;
+				writes[k++] = true;
+			}
+			break;
+		case OP_COPY_TEXTURE:
+			used[k] = op->u.copy_texture.from;
+			writes[k++] = false;
+			used[k] = op->u.copy_texture.to;
+			writes[k++] = true;
+			break;
+		case OP_BUFFER_TO_TEXTURE:
+		case OP_TEXTURE_TO_BUFFER:
+			used[k] = op->u.buffer_texture.texture;
+			writes[k++] = op->kind == OP_BUFFER_TO_TEXTURE;
+			break;
+		default:
+			break;
+		}
+		for (unsigned j = 0; j < k; j++) {
+			if (used[j] == NULL || used[j]->linear_buffer == NULL) {
+				continue;
+			}
+			unsigned at = 0;
+			while (at < n && list[at] != used[j]) {
+				at++;
+			}
+			if (at == n) {
+				if (n == LINEAR_MAX) {
+					__atomic_add_fetch(&linear_skipped, 1, __ATOMIC_RELAXED);
+					continue;
+				}
+				list[n] = used[j];
+				written[n++] = false;
+			}
+			written[at] |= writes[j];
+		}
+	}
+	return n;
+}
+
+/* M4: a draw the CPU took long over, most likely Panfrost compiling a shader
+ * variant at the draw (logged for the first 24). */
+static void
+slow_draw(const struct encoder_state *st, uint64_t us)
+{
+	static unsigned noted;
+	if (us < 100000 || st->pipeline == NULL || __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) >= 24) {
+		return;
+	}
+	b2l_drm_note("mtl M4: a draw with %s + %s took %llu ms on the CPU (a shader variant made at the draw?)",
+	    function_name(st->pipeline->vertex), st->pipeline->fragment != NULL ? function_name(st->pipeline->fragment) :
+	    "-", (unsigned long long)(us / 1000));
+}
+
+/* M4: where a command buffer's time goes, encoding it (CPU) or waiting for
+ * the GPU at its end; every 600 command buffers, under the device lock. */
+static void
+execute_summary(struct b2l_mtl_device *dev, uint64_t encode_us, uint64_t wait_us, unsigned draws, unsigned ops)
+{
+	static uint64_t encode_total, wait_total, encode_max, wait_max;
+	static unsigned count, draws_total, slow, ops_total;
+	encode_total += encode_us;
+	wait_total += wait_us;
+	encode_max = MAX2(encode_max, encode_us);
+	wait_max = MAX2(wait_max, wait_us);
+	draws_total += draws;
+	ops_total += ops;
+	slow += encode_us + wait_us >= 50000;
+	if (++count < 600) {
+		return;
+	}
+	/* Boot 91: one line was cut at 255 characters, the textures on buffers
+	 * lost; three lines now. */
+	b2l_drm_note("mtl M4: 600 command buffers: encoding %llu ms (at most %llu), waiting for the GPU %llu ms (at most "
+	    "%llu), %u draws, %u commands, %u of them 50 ms or more",
+	    (unsigned long long)(encode_total / 1000), (unsigned long long)(encode_max / 1000),
+	    (unsigned long long)(wait_total / 1000), (unsigned long long)(wait_max / 1000), draws_total, ops_total, slow);
+	b2l_drm_note("mtl M4: ... state calls %lu made, %lu skipped; draws %llu ms, of which Panfrost's draw_vbo %llu ms; "
+	    "textures on buffers %llu ms (%u copied in, %u unchanged, %u written back, %u past the limit, %u at most in "
+	    "one command buffer)",
+	    dev->state_set, dev->state_skipped, (unsigned long long)(dev->draw_us / 1000),
+	    (unsigned long long)(dev->draw_vbo_us / 1000), (unsigned long long)(dev->linear_us / 1000), dev->linear_uploads,
+	    dev->linear_unchanged, dev->linear_writebacks, __atomic_exchange_n(&linear_skipped, 0, __ATOMIC_RELAXED),
+	    dev->linear_most);
+	char alive[160];
+	alive_say(alive, sizeof(alive));
+	b2l_drm_note("mtl M4: ... replaceRegion %llu times, %llu MB in %llu ms; alive: %s",
+	    (unsigned long long)__atomic_exchange_n(&upload_count, 0, __ATOMIC_RELAXED),
+	    (unsigned long long)(__atomic_exchange_n(&upload_bytes, 0, __ATOMIC_RELAXED) >> 20),
+	    (unsigned long long)(__atomic_exchange_n(&upload_us, 0, __ATOMIC_RELAXED) / 1000), alive);
+	dev->state_set = dev->state_skipped = 0;
+	dev->draw_us = dev->draw_vbo_us = dev->linear_us = 0;
+	dev->linear_uploads = dev->linear_unchanged = dev->linear_writebacks = dev->linear_most = 0;
+	encode_total = wait_total = encode_max = wait_max = 0;
+	count = draws_total = slow = ops_total = 0;
+}
+
+/* M4: every level after the texture's first from the one before, by
+ * Gallium's blits (util_gen_mipmap), linear filtering as Metal does. */
+static void
+exec_mipmaps(struct b2l_mtl_device *dev, struct b2l_mtl_texture *t, char *first, size_t first_size)
+{
+	if (t == NULL || t->levels < 2) {
+		return;         /* one level: nothing to make */
+	}
+	const unsigned base = t->first_level, last = t->first_level + t->levels - 1;
+	if (last > t->res->last_level || util_format_is_compressed(t->format) ||
+	    util_format_is_pure_integer(t->format)) {
+		if (first[0] == 0) {
+			say(first, first_size, "generateMipmapsForTexture: %s, levels %u-%u: not with this format",
+			    util_format_short_name(t->format), base, last);
+		}
+		return;
+	}
+	const unsigned last_layer = t->first_layer + MAX2(t->layers, 1) - 1;
+	/* Boot 87: backboardd died in Panfrost's flush (pan_preload_fb_part, a
+	 * pass loading its attachment) after the first mipmaps of 1179 x 2556
+	 * textures, when Files opened. Panfrost may lay a texture out anew to
+	 * draw its levels while earlier work still names the old memory: what
+	 * was recorded before is submitted and finished first, and the blits
+	 * after. */
+	settle(dev);
+	const bool made = util_gen_mipmap(dev->pipe, t->res, t->format, base, last, t->first_layer, last_layer,
+	    PIPE_TEX_FILTER_LINEAR);
+	settle(dev);
+	if (!made) {
+		if (first[0] == 0) {
+			say(first, first_size, "generateMipmapsForTexture: Gallium could not make levels %u-%u of %s %ux%u",
+			    base + 1, last, util_format_short_name(t->format), t->res->width0, t->res->height0);
+		}
+		return;
+	}
+	shadow_drawn(dev, t->res);
+	dev->pending = true;
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 16) {
+		b2l_drm_note("mtl M4: generateMipmapsForTexture: %s %ux%u, levels %u-%u made", util_format_short_name(t->format),
+		    t->res->width0, t->res->height0, base + 1, last);
+	}
+}
+
+static int
+cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t why_size)
+{
+	if (cb == NULL || cb->executed) {
+		say(why, why_size, "%s", cb == NULL ? "no command buffer" : "already executed");
+		return -1;
+	}
+	cb->executed = true;
+	struct b2l_mtl_device *dev = cb->dev;
+	struct pipe_context *pipe = dev->pipe;
+	char first[160] = "";
+	struct encoder_state *st = calloc(1, sizeof(*st));
+	if (st == NULL) {
+		say(why, why_size, "out of memory");
+		return -1;
+	}
+	/* Boot 91: a gap of 0.5 s or more since the last command buffer, and
+	 * what this layer did in it (stall_add). Gaps over 30 s with little work
+	 * are the screen at rest; at most 80 lines. */
+	static uint64_t last_done_us;
+	static unsigned stalls_noted;
+	const uint64_t arrived = now_us();
+	uint64_t c[STALL_KINDS], u[STALL_KINDS], work = 0;
+	for (unsigned k = 0; k < STALL_KINDS; k++) {
+		c[k] = __atomic_exchange_n(&stall_count[k], 0, __ATOMIC_RELAXED);
+		u[k] = __atomic_exchange_n(&stall_us[k], 0, __ATOMIC_RELAXED);
+		work += k == STALL_PIPELINE_LOCK ? 0 : u[k];
+	}
+	const uint64_t gap = last_done_us != 0 ? arrived - last_done_us : 0;
+	if (gap >= 500000 && (gap <= 30000000 || work >= 100000) &&
+	    __atomic_add_fetch(&stalls_noted, 1, __ATOMIC_RELAXED) <= 80) {
+		b2l_drm_note("mtl M4: %llu ms without a command buffer; in it pipelines %llu in %llu ms (%llu ms waiting for "
+		    "the device), textures %llu in %llu ms, replaceRegion %llu in %llu ms, buffers %llu in %llu ms, "
+		    "functions %llu in %llu ms",
+		    (unsigned long long)(gap / 1000), (unsigned long long)c[STALL_PIPELINE],
+		    (unsigned long long)(u[STALL_PIPELINE] / 1000), (unsigned long long)(u[STALL_PIPELINE_LOCK] / 1000),
+		    (unsigned long long)c[STALL_TEXTURE], (unsigned long long)(u[STALL_TEXTURE] / 1000),
+		    (unsigned long long)c[STALL_UPLOAD], (unsigned long long)(u[STALL_UPLOAD] / 1000),
+		    (unsigned long long)c[STALL_BUFFER], (unsigned long long)(u[STALL_BUFFER] / 1000),
+		    (unsigned long long)c[STALL_FUNCTION], (unsigned long long)(u[STALL_FUNCTION] / 1000));
+	}
+	pthread_mutex_lock(&dev->lock);
+	uint64_t t0 = now_us();
+	/* M4: textures on buffers take what the CPU wrote there since. */
+	struct b2l_mtl_texture *linear[LINEAR_MAX];
+	bool linear_written[LINEAR_MAX];
+	const unsigned linears = linear_collect(cb, linear, linear_written);
+	if (linears > dev->linear_most) {
+		dev->linear_most = linears;
+	}
+	for (unsigned i = 0; i < linears; i++) {
+		linear_sync(linear[i], false);
+	}
+	util_dynarray_foreach(&cb->ops, struct op, op) {
+		struct pipe_box box;
+		switch (op->kind) {
+		case OP_PASS_BEGIN:
+			exec_pass_begin(cb, st, &op->u.pass, first[0] == 0 ? first : NULL, sizeof(first));
+			break;
+		case OP_PASS_END:
+			st->in_pass = false;
+			break;
+		case OP_SET_PIPELINE:
+		case OP_SET_BUFFER:
+		case OP_SET_BUFFER_OFFSET:
+		case OP_SET_BYTES:
+		case OP_SET_TEXTURE:
+		case OP_SET_SAMPLER:
+		case OP_SET_VIEWPORT:
+		case OP_SET_SCISSOR:
+		case OP_SET_RASTER:
+		case OP_SET_DEPTH_STENCIL:
+		case OP_SET_STENCIL_REF:
+		case OP_SET_BLEND_COLOR:
+			exec_state(st, op);
+			break;
+		case OP_DRAW: {
+			const uint64_t d0 = now_us();
+			exec_draw(dev, st, &op->u.draw, first, sizeof(first));
+			dev->draw_us += now_us() - d0;
+			slow_draw(st, now_us() - d0);
+			break;
+		}
+		case OP_COMPUTE_BEGIN:
+		case OP_COMPUTE_END:
+		case OP_SET_COMPUTE_PIPELINE:
+		case OP_SET_THREADGROUP_MEMORY:
+			exec_state(st, op);
+			break;
+		case OP_DISPATCH:
+			exec_dispatch(dev, st, op, first, sizeof(first));
+			break;
+		case OP_COPY_BUFFER:
+			if (op->u.copy_buffer.from_offset + op->u.copy_buffer.size > op->u.copy_buffer.from->length ||
+			    op->u.copy_buffer.to_offset + op->u.copy_buffer.size > op->u.copy_buffer.to->length) {
+				if (first[0] == 0) {
+					say(first, sizeof(first), "copyFromBuffer: outside a buffer");
+				}
+				break;
+			}
+			u_box_1d((unsigned)op->u.copy_buffer.from_offset, (unsigned)op->u.copy_buffer.size, &box);
+			pipe->resource_copy_region(pipe, op->u.copy_buffer.to->res, 0, (unsigned)op->u.copy_buffer.to_offset,
+			    0, 0, op->u.copy_buffer.from->res, 0, &box);
+			break;
+		case OP_FILL_BUFFER:
+			if (op->u.fill.offset + op->u.fill.length > op->u.fill.buffer->length) {
+				if (first[0] == 0) {
+					say(first, sizeof(first), "fillBuffer: outside the buffer");
+				}
+				break;
+			}
+			pipe->clear_buffer(pipe, op->u.fill.buffer->res, (unsigned)op->u.fill.offset,
+			    (unsigned)op->u.fill.length, &op->u.fill.value, 1);
+			break;
+		case OP_COPY_TEXTURE: {
+			struct b2l_mtl_texture *from = op->u.copy_texture.from, *to = op->u.copy_texture.to;
+			texture_box(from, &op->u.copy_texture.region, op->u.copy_texture.from_slice, &box);
+			unsigned z = to->res->target == PIPE_TEXTURE_3D ? op->u.copy_texture.to_z : op->u.copy_texture.to_slice;
+			if (to->res->target != PIPE_TEXTURE_3D) {
+				z += to->first_layer;
+			}
+			pipe->resource_copy_region(pipe, to->res, texture_level(to, op->u.copy_texture.to_level),
+			    op->u.copy_texture.to_x, op->u.copy_texture.to_y, z, from->res,
+			    texture_level(from, op->u.copy_texture.from_level), &box);
+			shadow_drawn(dev, to->res);
+			break;
+		}
+		case OP_BUFFER_TO_TEXTURE:
+		case OP_TEXTURE_TO_BUFFER:
+			exec_buffer_texture(cb, op);
+			if (op->kind == OP_BUFFER_TO_TEXTURE && op->u.buffer_texture.texture != NULL) {
+				shadow_drawn(dev, op->u.buffer_texture.texture->res);
+			}
+			break;
+		case OP_GENERATE_MIPMAPS:
+			exec_mipmaps(dev, op->u.resource.texture, first, sizeof(first));
+			break;
+		case OP_UNSUPPORTED:
+			if (first[0] == 0) {
+				say(first, sizeof(first), "not implemented yet: %s", op->u.what);
+			}
+			break;
+		}
+	}
+	const uint64_t t_wait = now_us();
+	settle(dev);
+	execute_summary(dev, t_wait - t0, now_us() - t_wait, st->draws, util_dynarray_num_elements(&cb->ops, struct op));
+	last_done_us = now_us();
+	for (unsigned i = 0; i < linears; i++) {
+		if (linear_written[i]) {
+			linear_sync(linear[i], true);   /* the GPU is done: back into the buffer */
+		}
+	}
+	if (st->draws != 0) {
+		unbind_all(dev);
+	}
+	free(st);
+	/* Let go of the surfaces: the context keeps its own references in its
+	 * framebuffer state until it is replaced. */
+	struct pipe_framebuffer_state none;
+	memset(&none, 0, sizeof(none));
+	pipe->set_framebuffer_state(pipe, &none);
+	util_dynarray_foreach(&cb->surfaces, struct pipe_surface *, s) {
+		pipe_surface_reference(s, NULL);
+	}
+	util_dynarray_clear(&cb->surfaces);
+	uint64_t took = now_us() - t0;
+	pthread_mutex_unlock(&dev->lock);
+	if (gpu_us != NULL) {
+		*gpu_us = took;
+	}
+	if (first[0] != 0) {
+		say(why, why_size, "%s", first);
+		return 1;
+	}
+	return 0;
+}
+
+static void
+cmdbuf_release(struct b2l_mtl_cmdbuf *cb)
+{
+	obj_unref(cb);
+}
+
+/* ---- the table ---- */
+
+static const struct b2l_mtl_api api = {
+	.version = B2L_MTL_API_VERSION,
+	.device_open = device_open,
+	.device_max_texture_2d = device_max_texture_2d,
+	.buffer_new = buffer_new,
+	.buffer_contents = buffer_contents,
+	.buffer_length = buffer_length,
+	.buffer_release = buffer_release,
+	.texture_new = texture_new,
+	.texture_from_iosurface = texture_from_iosurface,
+	.texture_replace = texture_replace,
+	.texture_get = texture_get,
+	.texture_allocated_size = texture_allocated_size,
+	.texture_release = texture_release,
+	.sampler_new = sampler_new,
+	.sampler_release = sampler_release,
+	.depth_stencil_new = depth_stencil_new,
+	.depth_stencil_release = depth_stencil_release,
+	.library_open = library_open,
+	.library_new_data = library_new_data,
+	.library_count = library_count,
+	.library_name = library_name,
+	.library_find = library_find,
+	.library_release = library_release,
+	.function_new = function_new,
+	.function_stage = function_stage,
+	.function_name = function_name,
+	.function_release = function_release,
+	.render_pipeline_new = render_pipeline_new,
+	.render_pipeline_release = render_pipeline_release,
+	.cmdbuf_new = cmdbuf_new,
+	.cmdbuf_pass_begin = cmdbuf_pass_begin,
+	.cmdbuf_pass_end = cmdbuf_pass_end,
+	.cmdbuf_copy_buffer = cmdbuf_copy_buffer,
+	.cmdbuf_fill_buffer = cmdbuf_fill_buffer,
+	.cmdbuf_copy_texture = cmdbuf_copy_texture,
+	.cmdbuf_copy_buffer_to_texture = cmdbuf_copy_buffer_to_texture,
+	.cmdbuf_copy_texture_to_buffer = cmdbuf_copy_texture_to_buffer,
+	.cmdbuf_unsupported = cmdbuf_unsupported,
+	.cmdbuf_execute = cmdbuf_execute,
+	.cmdbuf_release = cmdbuf_release,
+	.cmdbuf_set_pipeline = cmdbuf_set_pipeline,
+	.cmdbuf_set_buffer = cmdbuf_set_buffer,
+	.cmdbuf_set_buffer_offset = cmdbuf_set_buffer_offset,
+	.cmdbuf_set_bytes = cmdbuf_set_bytes,
+	.cmdbuf_set_texture = cmdbuf_set_texture,
+	.cmdbuf_set_sampler = cmdbuf_set_sampler,
+	.cmdbuf_set_viewport = cmdbuf_set_viewport,
+	.cmdbuf_set_scissor = cmdbuf_set_scissor,
+	.cmdbuf_set_raster = cmdbuf_set_raster,
+	.cmdbuf_set_depth_stencil = cmdbuf_set_depth_stencil,
+	.cmdbuf_set_stencil_ref = cmdbuf_set_stencil_ref,
+	.cmdbuf_set_blend_color = cmdbuf_set_blend_color,
+	.cmdbuf_draw = cmdbuf_draw,
+	.compute_pipeline_new = compute_pipeline_new,
+	.compute_pipeline_release = compute_pipeline_release,
+	.cmdbuf_compute_begin = cmdbuf_compute_begin,
+	.cmdbuf_compute_end = cmdbuf_compute_end,
+	.cmdbuf_set_compute_pipeline = cmdbuf_set_compute_pipeline,
+	.cmdbuf_set_threadgroup_memory = cmdbuf_set_threadgroup_memory,
+	.cmdbuf_dispatch = cmdbuf_dispatch,
+	.texture_view_new = texture_view_new,
+	.cmdbuf_generate_mipmaps = cmdbuf_generate_mipmaps,
+	.texture_from_buffer = texture_from_buffer,
+};
+
+/* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
+ * plug-in that asks for 2 or 3 is given the same table. */
+B2L_EXPORT const struct b2l_mtl_api *
+b2l_mtl_api(uint32_t version)
+{
+	return version >= 2 && version <= B2L_MTL_API_VERSION ? &api : NULL;
+}

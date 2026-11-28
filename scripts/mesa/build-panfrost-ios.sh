@@ -29,7 +29,11 @@ cross="$build/ios-arm64e.txt"
 # into one pair) wrote across a page boundary of an upload buffer and took
 # an alignment fault; the load/store pair pass is off, so every access to
 # such memory stays one aligned access that cannot cross a page.
-flags="'-target', 'arm64e-apple-ios26.0', '-isysroot', '$sdk', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-mstrict-align', '-mllvm', '-aarch64-enable-ldst-opt=false', '-I$repo/scripts/mesa/include'"
+# -D_DARWIN_C_SOURCE (2026-11-16, Xcode 27.1): its SDK has <endian.h>, so Mesa's
+# u_endian.h tests BYTE_ORDER, which Darwin's headers hide where a file defines
+# _POSIX_C_SOURCE (flex's lexers do): program_lex.yy.c stopped the build with
+# "UTIL_ARCH_LITTLE_ENDIAN and/or UTIL_ARCH_BIG_ENDIAN were unset".
+flags="'-target', 'arm64e-apple-ios26.0', '-isysroot', '$sdk', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-mstrict-align', '-mllvm', '-aarch64-enable-ldst-opt=false', '-D_DARWIN_C_SOURCE', '-I$repo/scripts/mesa/include'"
 cat > "$cross" <<EOF
 [binaries]
 c = '$cc'
@@ -64,7 +68,7 @@ for kv in platforms= egl=disabled glx=disabled gbm=disabled gallium-drivers=panf
     opengl=true gles1=disabled gles2=enabled llvm=disabled shared-llvm=disabled valgrind=disabled \
     libunwind=disabled lmsensors=disabled zstd=disabled xmlconfig=disabled expat=disabled \
     build-tests=false tools= gallium-va=disabled gallium-vdpau=disabled gallium-mediafoundation=disabled \
-    gallium-rusticl=false android-libbacktrace=disabled shader-cache=disabled; do
+    gallium-rusticl=false android-libbacktrace=disabled shader-cache=enabled; do
   name=${kv%%=*}
   if grep -q "option('$name'\|option(\"$name\"\|^  '$name'" "$options_file"; then args+=("-D$kv"); else echo "skipping -D$kv (not in this release)"; fi
 done
@@ -84,11 +88,38 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_shader_idvs.py" "$src/src/gallium/
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_jm_barrier.py" "$src/src/gallium/drivers/panfrost/pan_jm.c"
 # A refused IOSurface import returns NULL instead of crashing (boot 58): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_bo_import.py" "$src/src/gallium/drivers/panfrost/pan_bo.c"
+# A refused staging texture fails the map instead of crashing (boot 91): see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_pan_resource_staging.py" \
+  "$src/src/gallium/drivers/panfrost/pan_resource.c"
+# M4 (boot 83): Panfrost's disk shader cache (shader-cache=enabled above), the
+# driver named by a SHA-1 of the Mesa release and every file under
+# scripts/mesa instead of an ELF build-id: see the script.
+cache_id=$( { basename "$src"; cd "$repo" && find scripts/mesa -type f ! -name '*.pyc' | LC_ALL=C sort |
+  while IFS= read -r f; do shasum -a 1 "$f"; done; } | shasum -a 1 | cut -c1-40 )
+echo "disk shader cache id: $cache_id" | tee "$build/cache-id.txt"
+python3 "$repo/scripts/mesa/b2l-drm/patch_pan_disk_cache.py" "$src/src/gallium/drivers/panfrost/pan_disk_cache.c" \
+  "$cache_id"
+# The AIR (Metal shader) frontend, HakiOS's (scripts/mesa/air, MIT): it lives
+# in src/compiler/air and one subdir() after spirv's reaches it, as HakiOS's
+# tools/mesa/air-frontend.patch does (docs/metal-on-panfrost.md).
+rm -rf "$src/src/compiler/air"
+cp -R "$repo/scripts/mesa/air" "$src/src/compiler/air"
+python3 - "$src/src/compiler/meson.build" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+if "subdir('air')" not in s:
+    if "\nsubdir('spirv')\n" not in s:
+        raise SystemExit("src/compiler/meson.build: no subdir('spirv') line to put subdir('air') after")
+    s = s.replace("\nsubdir('spirv')\n", "\nsubdir('spirv')\n\nsubdir('air')\n", 1)
+    open(p, 'w').write(s)
+PY
 # Our target, built by Mesa's own meson like the OSMesa one.
 target="$src/src/gallium/targets/b2l"
 mkdir -p "$target"
 cp "$repo/scripts/mesa/b2l-target/meson.build" "$repo/scripts/mesa/b2l-target/b2l_mesa.c" \
   "$repo/scripts/mesa/b2l-target/b2l_eagl.c" "$repo/scripts/mesa/b2l-target/b2l_memset.c" \
+  "$repo/scripts/mesa/b2l-target/b2l_mtl_sweep.c" "$repo/scripts/mesa/b2l-target/b2l_mtl.c" \
+  "$repo/scripts/mesa/b2l-target/b2l_mtl.h" \
   "$repo/scripts/mesa/b2l-drm/b2l_drm.c" "$repo/scripts/mesa/b2l-drm/b2l_drm.h" \
   "$repo/xnu-overlay/iokit/Kernel/arm/b2l_mali_uapi.h" "$target/"
 # The EAGL layer's GLI dispatch table, from the build machine's macOS SDK
@@ -127,6 +158,7 @@ if [[ -f "$lib" ]]; then
   shasum -a 256 "$lib" "$build/b2l-mesa/libb2l-mesa.dylib" > "$build/b2l-mesa-symbols/SHA256SUMS"
 else
   echo "b2l-mesa: not built" | tee "$build/b2l-mesa.log"
+  mesa_missing=1
 fi
 # The B2LMali libdrm alone, against this release's DRM uapi headers, with -Werror.
 drm_out="$build/b2l-drm"
@@ -139,4 +171,10 @@ if "$cc" -target arm64e-apple-ios26.0 -isysroot "$sdk" -fno-ptrauth-returns -fno
   echo "b2l-drm: built $drm_out/libb2l-drm.a" | tee -a "$build/b2l-drm.log"
 else
   echo "b2l-drm: FAILED" | tee -a "$build/b2l-drm.log"
+fi
+# A run without the library must fail: the kernel build would otherwise embed
+# the last good one without saying so (2026-11-16). The logs upload anyway.
+if [[ -n "${mesa_missing:-}" ]]; then
+  echo "b2l-mesa: build failed, see build.log" >&2
+  exit 1
 fi

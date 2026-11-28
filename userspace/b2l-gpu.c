@@ -29,9 +29,15 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <pthread/qos.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
 #include "b2l_flush_rect.h"
 #include "b2l_mali_draw.h"
 #include "b2l_mali_uapi.h"
@@ -2030,13 +2036,355 @@ mesa_probe(void)
 	unlink(MESA_MARKER);
 	log_line("mesa: probe returned %d", result);
 }
+
+/*
+ * Metal milestone M0 (docs/metal-on-panfrost.md), with boot argument
+ * b2l_mtl_sweep=1: every function of QuartzCore's default.metallib through
+ * the AIR frontend and Panfrost's compiler (b2l_mtl_sweep in the Mesa
+ * library), on the CPU, in a child process: another backboardd started with
+ * B2L_MTL_SWEEP=<first job> in its environment, which this library's
+ * constructor sends here before anything of backboardd's own runs, and which
+ * exits there. A child that dies (a compiler crash) or stops progressing is
+ * started again after the job it was on; the jobs and their results are in
+ * the kernel log ("mtl M0:").
+ */
+#define MTL_SWEEP_MARKER   "/private/var/tmp/b2l-mtl-sweep.running"
+#define MTL_SWEEP_PROGRESS "/private/var/tmp/b2l-mtl-sweep.next"
+#define MTL_SWEEP_DELAY_S  120u   /* after backboardd starts: the UI and the first apps first */
+#define MTL_SWEEP_STALL_S  600u   /* one phase this long is taken as hung (boot 64: 120 s cut the uber shader) */
+#define MTL_SWEEP_RESTARTS 40u
+#define MTL_SWEEP_FINISHED 4294967295L /* the progress file once b2l_mtl_sweep returns */
+
+extern char **environ;
+
+static void
+mtl_sweep_child(const char *start)
+{
+	/* Background: in boot 65 (utility QoS) backboardd crashed in a texture
+	 * upload while this compiled the uber shader beside it, and M0.2 times
+	 * only the uber shaders; the times are the little cores' then, an upper
+	 * bound. The CPU-usage monitor is turned off for this process: in boot 64
+	 * the busy "backboardd" kept spindump on one or two cores for minutes. */
+	setpriority(PRIO_PROCESS, 0, 20);
+	pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+	int (*disable_cpumon)(pid_t) = (int (*)(pid_t))dlsym(RTLD_DEFAULT, "proc_disable_cpumon");
+	if (disable_cpumon != NULL) {
+		disable_cpumon(getpid());
+	}
+	void *mesa = dlopen(B2L_MESA_LIBRARY, RTLD_NOW | RTLD_LOCAL);
+	int (*sweep)(unsigned, const char *) =
+	    mesa != NULL ? (int (*)(unsigned, const char *))dlsym(mesa, "b2l_mtl_sweep") : NULL;
+	_exit(sweep != NULL ? sweep((unsigned)strtoul(start, NULL, 10), MTL_SWEEP_PROGRESS) : 4);
+}
+
+static int
+boot_arg_present(const char *token)
+{
+	char args[2048];
+	size_t size = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return 0;
+	}
+	args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
+	size_t n = strlen(token);
+	for (const char *p = args; *p != 0;) {
+		while (*p == ' ') {
+			p++;
+		}
+		const char *end = strchr(p, ' ');
+		if (end == NULL) {
+			end = p + strlen(p);
+		}
+		if ((size_t)(end - p) == n && memcmp(p, token, n) == 0) {
+			return 1;
+		}
+		p = end;
+	}
+	return 0;
+}
+
+/* "<job> <phase>" (b2l_mtl_sweep.c): the job, and the phase in *phase when
+ * asked for (a AIR, p preprocess, b Bifrost, - between jobs). */
+static long
+mtl_sweep_progress(char *phase)
+{
+	char text[24] = { 0 };
+	int fd = open(MTL_SWEEP_PROGRESS, O_RDONLY);
+	if (phase != NULL) {
+		*phase = '?';
+	}
+	if (fd < 0) {
+		return -1;
+	}
+	ssize_t n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	if (n <= 0) {
+		return -1;
+	}
+	char *end = NULL;
+	long job = strtol(text, &end, 10);
+	if (phase != NULL && end != NULL && end[0] == ' ' && end[1] != 0) {
+		*phase = end[1];
+	}
+	return job;
+}
+
+static void *
+mtl_sweep_thread(__unused void *argument)
+{
+	pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+	sleep(MTL_SWEEP_DELAY_S);
+	char path[1024];
+	uint32_t path_size = sizeof(path);
+	if (_NSGetExecutablePath(path, &path_size) != 0) {
+		log_line("mtl M0: no executable path");
+		return NULL;
+	}
+	unsigned envc = 0;
+	while (environ[envc] != NULL) {
+		envc++;
+	}
+	char **envp = calloc(envc + 2, sizeof(char *));
+	if (envp == NULL) {
+		return NULL;
+	}
+	unlink(MTL_SWEEP_PROGRESS);
+	unsigned start = 0, restarts = 0;
+	for (;;) {
+		char variable[48];
+		snprintf(variable, sizeof(variable), "B2L_MTL_SWEEP=%u", start);
+		for (unsigned i = 0; i < envc; i++) {
+			envp[i] = environ[i];
+		}
+		envp[envc] = variable;
+		envp[envc + 1] = NULL;
+		char *argv[] = { path, NULL };
+		pid_t pid = 0;
+		int error = posix_spawn(&pid, path, NULL, NULL, argv, envp);
+		if (error != 0) {
+			log_line("mtl M0: posix_spawn %s failed: %d", path, error);
+			break;
+		}
+		log_line("mtl M0: child %d from job %u", pid, start);
+		long last = -2;
+		unsigned still = 0;
+		/* known: 1 when waitpid gave the status. When backboardd ignores
+		 * SIGCHLD the child is reaped without one (ECHILD), and only its
+		 * progress file says whether it finished (MTL_SWEEP_FINISHED). */
+		int status = 0, known = 0, killed = 0;
+		for (;;) {
+			pid_t done = waitpid(pid, &status, WNOHANG);
+			if (done == pid) {
+				known = 1;
+				break;
+			}
+			if (done < 0 && errno != EINTR && kill(pid, 0) != 0) {
+				break;
+			}
+			sleep(1);
+			char phase = '?';
+			long now = mtl_sweep_progress(&phase);
+			long key = now * 256 + (unsigned char)phase;   /* a new phase is progress too */
+			still = key == last ? still + 1 : 0;
+			last = key;
+			if (still >= MTL_SWEEP_STALL_S) {
+				log_line("mtl M0: job %ld phase %c still running after %u s, child %d killed", now, phase,
+				    still, pid);
+				kill(pid, SIGKILL);
+				known = waitpid(pid, &status, 0) == pid;
+				killed = 1;
+				break;
+			}
+		}
+		char phase = '?';
+		long at = mtl_sweep_progress(&phase);
+		if (at == MTL_SWEEP_FINISHED) {
+			log_line("mtl M0: child %d finished the sweep", pid);
+			break;
+		}
+		if (!killed && known && WIFEXITED(status)) {
+			log_line("mtl M0: child %d exited %d (last job %ld)", pid, WEXITSTATUS(status), at);
+			break;
+		}
+		log_line("mtl M0: child %d %s (signal %d) at job %ld phase %c", pid, killed ? "killed" : "died",
+		    killed ? SIGKILL : ((known && WIFSIGNALED(status)) ? WTERMSIG(status) : -1), at, phase);
+		if (at < 0 || ++restarts > MTL_SWEEP_RESTARTS) {
+			break;
+		}
+		start = (unsigned)at + 1;
+	}
+	free(envp);
+	return NULL;
+}
+
+static void
+mtl_sweep_start(void)
+{
+	if (!boot_arg_present("b2l_mtl_sweep=1")) {
+		return;
+	}
+	/* Once per boot: a second backboardd (after a crash) does not start it
+	 * again. The marker stays; the next boot finds it older than itself. */
+	if (!once_per_boot(MTL_SWEEP_MARKER)) {
+		log_line("mtl M0: sweep already started in this boot");
+		return;
+	}
+	pthread_t thread;
+	pthread_attr_t attributes;
+	pthread_attr_init(&attributes);
+	pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+	pthread_create(&thread, &attributes, mtl_sweep_thread, NULL);
+	pthread_attr_destroy(&attributes);
+}
 #else
 static void
 mesa_probe(void)
 {
 	log_line("mesa: no library in this build");
 }
+
+static void
+mtl_sweep_child(__unused const char *start)
+{
+	_exit(4);
+}
+
+static void
+mtl_sweep_start(void)
+{
+}
 #endif
+
+/*
+ * Metal milestones M1 and M2a (docs/metal-on-panfrost.md), with boot argument
+ * b2l_metal=N (N >= 1): B2LMali publishes an IOAcceleratorES that names the
+ * B2LMetal plug-in, and 60 s after backboardd starts, once per boot, another
+ * backboardd is started with B2L_MTL_TEST=1: the only process b2l_metal=1
+ * shows the device to. This library's constructor sends that process here
+ * before anything of backboardd's own runs; it runs the Metal test of
+ * userspace/b2l-mtltest.c (buffers, blits, textures, IOSurface clears read
+ * back, QuartzCore's library, two pipelines compiled by Panfrost; "mtl M2:
+ * test:") and exits. Nothing is drawn yet (M2b).
+ */
+#define MTL_TEST_MARKER  "/private/var/tmp/b2l-mtl-test.running"
+/* M4 (boot 85): 60 s after backboardd's start the test ran from 83 to 106 s,
+ * while backboardd made its first frames (109 s); it now waits for them. */
+#define MTL_TEST_DELAY_S 200u
+#define MTL_TEST_LIMIT_S 180u   /* shader translations, then Core Animation's own renderer */
+
+extern char **environ;
+
+void b2l_mtl_test_run(void) __attribute__((visibility("hidden")));
+
+static int
+boot_arg_int(const char *prefix)
+{
+	char args[2048];
+	size_t size = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return 0;
+	}
+	args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
+	size_t n = strlen(prefix);
+	for (const char *p = args; *p != 0;) {
+		while (*p == ' ') {
+			p++;
+		}
+		if (strncmp(p, prefix, n) == 0) {
+			return atoi(p + n);
+		}
+		const char *end = strchr(p, ' ');
+		if (end == NULL) {
+			break;
+		}
+		p = end;
+	}
+	return 0;
+}
+
+static void
+mtl_test_child(void)
+{
+	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+	b2l_mtl_test_run();
+	_exit(0);
+}
+
+static void *
+mtl_test_thread(__unused void *argument)
+{
+	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+	sleep(MTL_TEST_DELAY_S);
+	char path[1024];
+	uint32_t path_size = sizeof(path);
+	if (_NSGetExecutablePath(path, &path_size) != 0) {
+		return NULL;
+	}
+	unsigned envc = 0;
+	while (environ[envc] != NULL) {
+		envc++;
+	}
+	char **envp = calloc(envc + 2, sizeof(char *));
+	if (envp == NULL) {
+		return NULL;
+	}
+	for (unsigned i = 0; i < envc; i++) {
+		envp[i] = environ[i];
+	}
+	envp[envc] = "B2L_MTL_TEST=1";
+	char *argv[] = { path, NULL };
+	pid_t pid = 0;
+	int error = posix_spawn(&pid, path, NULL, NULL, argv, envp);
+	free(envp);
+	if (error != 0) {
+		log_line("mtl M2: posix_spawn %s failed: %d", path, error);
+		return NULL;
+	}
+	log_line("mtl M2: test child %d started", pid);
+	int status = 0;
+	for (unsigned waited = 0;; waited++) {
+		pid_t done = waitpid(pid, &status, WNOHANG);
+		if (done == pid) {
+			if (WIFEXITED(status)) {
+				log_line("mtl M2: test child %d exited %d", pid, WEXITSTATUS(status));
+			} else if (WIFSIGNALED(status)) {
+				log_line("mtl M2: test child %d died, signal %d", pid, WTERMSIG(status));
+			}
+			break;
+		}
+		if (done < 0 && errno != EINTR && kill(pid, 0) != 0) {
+			log_line("mtl M2: test child %d gone, status unknown", pid);
+			break;
+		}
+		if (waited >= MTL_TEST_LIMIT_S) {
+			log_line("mtl M2: test child %d still running after %u s, killed", pid, waited);
+			kill(pid, SIGKILL);
+			waitpid(pid, &status, 0);
+			break;
+		}
+		sleep(1);
+	}
+	return NULL;
+}
+
+static void
+mtl_test_start(void)
+{
+	/* M4 (boot 89): the test child (about 20 s of CPU and GPU in each boot)
+	 * runs only with b2l_mtl_test=1. */
+	if (boot_arg_int("b2l_metal=") < 1 || boot_arg_int("b2l_mtl_test=") < 1) {
+		return;
+	}
+	if (!once_per_boot(MTL_TEST_MARKER)) {
+		return;
+	}
+	pthread_t thread;
+	pthread_attr_t attributes;
+	pthread_attr_init(&attributes);
+	pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+	pthread_create(&thread, &attributes, mtl_test_thread, NULL);
+	pthread_attr_destroy(&attributes);
+}
 
 /*
  * The drawing client, opened by whichever thread needs it first: the start
@@ -2172,6 +2520,55 @@ __asm__(".text\n.p2align 2\n.globl _b2l_swap_layer_hook\n_b2l_swap_layer_hook:\n
     /* fb_swap_set_layer's displaced entry words, then the rest of it */
     " nop\n stp x28, x27, [sp, #-0x60]!\n stp x26, x25, [sp, #0x10]\n stp x24, x23, [sp, #0x20]\n"
     " adrp x16, _b2l_swap_layer_resume@PAGE\n ldr x16, [x16, _b2l_swap_layer_resume@PAGEOFF]\n br x16\n");
+
+/*
+ * Boot 59: the lock screen time, Control Center's glyphs and Settings' icons
+ * stayed blank on the GPU (they show in software). GLESContext::get passes
+ * ContextProperty 10 to GLContext::get, which answers 1 for 10-12, so Core
+ * Animation draws paths on the GPU (Shape::render_path for shape layers,
+ * CG::fill_path and CG::DrawLines for vector content: glyph outlines,
+ * symbols): it sets up the path texture functions and calls
+ * draw_path_cubics / draw_path_rects, which only the Metal context
+ * implements (CA::OGL::Context's are a bare ret; the GL shader generator has
+ * no sampling for those functions either: the "s0 undeclared" shaders).
+ * Nothing was drawn. GLESContext::get's jump table entry for property 10 now
+ * points at the case that returns 0 (mov w0, #0; ret), and Core Animation
+ * scan-converts paths on the CPU and draws them as images, as it does for a
+ * context without GPU paths.
+ */
+#define GLES_GET_TABLE   0x184072efcull /* GLESContext::get: int32 offsets from GLES_GET_BASE, property 1 first */
+#define GLES_GET_BASE    0x1840d59acull
+#define GLES_GET_ZERO    0x1840d59e8ull /* mov w0, #0; ret */
+#define GLES_GET_PATHS   10             /* GPU path rendering */
+#define GLES_GET_PATHS_WAS 0x78         /* to 0x1840d5a24: b GLContext::get */
+static const uint32_t GLES_GET_WORDS[4] = { 0xb0fffcf1, 0x913bf231, 0xb8b07a30, 0x10000011 };  /* at 0x1840d59a0 */
+static const uint32_t GLES_GET_ZERO_WORDS[2] = { 0x52800000, 0xd65f03c0 };
+static char gles_paths_note[96] = "not patched";
+
+static void
+install_gles_no_paths(uint64_t slide)
+{
+	const uint32_t *code = (const uint32_t *)(GLES_GET_BASE - 0xc + slide);
+	const uint32_t *zero = (const uint32_t *)(GLES_GET_ZERO + slide);
+	int32_t *entry = (int32_t *)(GLES_GET_TABLE + slide) + (GLES_GET_PATHS - 1);
+	if (memcmp(code, GLES_GET_WORDS, sizeof(GLES_GET_WORDS)) ||
+	    memcmp(zero, GLES_GET_ZERO_WORDS, sizeof(GLES_GET_ZERO_WORDS)) || *entry != GLES_GET_PATHS_WAS) {
+		snprintf(gles_paths_note, sizeof(gles_paths_note), "words differ: %08x %08x entry 0x%x", code[0], zero[0],
+		    (unsigned)*entry);
+		return;
+	}
+	vm_address_t page = (vm_address_t)entry & ~(vm_address_t)(vm_page_size - 1);
+	kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr) {
+		snprintf(gles_paths_note, sizeof(gles_paths_note), "table not writable (%d)", kr);
+		return;
+	}
+	*entry = (int32_t)(GLES_GET_ZERO - GLES_GET_BASE);
+	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	snprintf(gles_paths_note, sizeof(gles_paths_note), "property %d answers 0 (entry at %p)", GLES_GET_PATHS,
+	    (void *)entry);
+}
 
 static void *gles_ctx;                  /* the window server's GLESContext */
 static void (*track_surface_function)(void *, void *);
@@ -2348,6 +2745,7 @@ install_gles_hook(void)
 		snprintf(gles_install_note, sizeof(gles_install_note), "sw_renderer not writable (%d)", kr);
 		return;
 	}
+	install_gles_no_paths(slide);   /* only GLES contexts ask GLESContext::get */
 	gles_hooked = 1;
 	snprintf(gles_install_note, sizeof(gles_install_note),
 	    "sw_renderer patched at %p, push_surface at %p, fb_swap_set_layer at %p", (void *)at, (void *)push,
@@ -2417,6 +2815,12 @@ gles_context(void *server)
 	if (ctx == NULL) {
 		unlink(GLES_MARKER);
 	}
+	/* b2l_eagl.c reads Core Animation's current function from it for the draws made with no
+	 * program (see "Draws with no program" there). */
+	void (*set_ca_context)(void *) = (void (*)(void *))dlsym(mesa, "b2l_eagl_set_ca_context");
+	if (set_ca_context != NULL && ctx != NULL) {
+		set_ca_context(ctx);
+	}
 	gles_ctx = ctx;
 	gles_active = ctx != NULL;
 	return ctx;
@@ -2434,6 +2838,518 @@ b2l_ca_context(void *server)
 	return ctx != NULL ? ctx : sw_new_context_function(NULL, NULL, 0);
 }
 
+/*
+ * 2026-11-16: where Core Animation's render threads spend their time, to aim
+ * the speed work. A thread samples "com.apple.coreanimation.display.primary"
+ * and "...render-server" PROF_HZ times a second (thread_info for the run
+ * state, thread_get_state for the PC; the kernel stops the thread for the
+ * read) and every PROF_PERIOD_S logs: running samples per image (Mesa,
+ * QuartzCore, libsystem...), what the waiting ones wait in (mach_msg2_trap is
+ * idle, __ioctl the GPU, __psynch_* a lock), and the busiest 64-byte code
+ * ranges as image+offset, to symbolise offline (Mesa's nm list, the shared
+ * cache's symbols). Diagnostics only: B2L_PROFILE=0 builds without it.
+ */
+#ifndef B2L_PROFILE
+#define B2L_PROFILE 1
+#endif
+#define PROF_HZ          200
+#define PROF_PERIOD_S    15
+#define PROF_SLOTS       4096           /* power of two */
+#define PROF_THREADS     4
+#define PROF_TOP         24
+#define PROF_WAITS       12
+#define PROF_IMAGES      16
+
+struct prof_slot { uint64_t key; uint32_t count; };
+static struct prof_slot prof_slots[PROF_SLOTS];
+static struct { const char *name; uint32_t count; } prof_waits[PROF_WAITS];
+static uint32_t prof_dropped;
+
+static void
+prof_add(uint64_t pc)
+{
+	uint64_t key = pc >> 6;
+	uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) & (PROF_SLOTS - 1);
+	for (unsigned i = 0; i < PROF_SLOTS; i++, h = (h + 1) & (PROF_SLOTS - 1)) {
+		if (prof_slots[h].key == key) {
+			prof_slots[h].count++;
+			return;
+		}
+		if (prof_slots[h].key == 0) {
+			prof_slots[h].key = key;
+			prof_slots[h].count = 1;
+			return;
+		}
+	}
+	prof_dropped++;
+}
+
+static void
+prof_wait(uint64_t pc)
+{
+	Dl_info info;
+	const char *name = dladdr((void *)(uintptr_t)pc, &info) && info.dli_sname ? info.dli_sname : "?";
+	for (unsigned i = 0; i < PROF_WAITS; i++) {
+		if (prof_waits[i].name == name || prof_waits[i].name == NULL) {
+			prof_waits[i].name = name;
+			prof_waits[i].count++;
+			return;
+		}
+	}
+	prof_dropped++;
+}
+
+static const char *
+prof_base_name(const char *path)
+{
+	const char *slash = path ? strrchr(path, '/') : NULL;
+	return slash ? slash + 1 : path ? path : "?";
+}
+
+/*
+ * Boot 93: in the stalls after a lock-screen swipe backboardd ran 68 % of a
+ * CPU and its render thread spent 35-65 % of its running samples in
+ * libsystem_malloc (and libsystem_platform's memmove/memset); a PC alone
+ * cannot say who asks. For such a sample the thread is suspended for the
+ * walk of its frame records (read with vm_read_overwrite: no malloc and no
+ * lock while it is stopped), resumed, and then the first return address
+ * outside the allocator's libraries is counted, and the first outside every
+ * system library too: who allocates, and the Core Animation, Mesa or
+ * B2LMetal code above it.
+ */
+static void prof_put(char *line, size_t size, size_t *used, const char *head, const char *format, ...);
+#define PROF_CALLERS     1024           /* power of two */
+#define PROF_CALLER_TOP  12
+#define PROF_WALK        12
+static struct prof_slot prof_callers[2][PROF_CALLERS];  /* [0] the direct caller, [1] the first non-system */
+static uint32_t prof_alloc_samples;
+static const void *prof_malloc_base, *prof_platform_base, *prof_c_base;
+/* Boot 94: the first code outside the system was Mesa's own ralloc (the
+ * library is stripped, so the names are the nearest exported ones and the
+ * offsets are read against its symbol map). The callers above that matter,
+ * so each sample also counts its first four non-system return addresses as
+ * one chain. */
+#define PROF_CHAIN       4
+#define PROF_CHAINS      256            /* power of two */
+#define PROF_CHAIN_TOP   8
+static struct { uint64_t pc[PROF_CHAIN]; uint32_t count; } prof_chains[PROF_CHAINS];
+
+static void
+prof_chain_count(const uint64_t *pc, unsigned n)
+{
+	uint64_t h = 0;
+	for (unsigned i = 0; i < PROF_CHAIN; i++) {
+		h = (h ^ (i < n ? pc[i] : 0)) * 0x100000001B3ull;
+	}
+	uint32_t at = (uint32_t)(h >> 40) & (PROF_CHAINS - 1);
+	for (unsigned k = 0; k < PROF_CHAINS; k++, at = (at + 1) & (PROF_CHAINS - 1)) {
+		int same = prof_chains[at].count != 0;
+		for (unsigned i = 0; same && i < PROF_CHAIN; i++) {
+			same = prof_chains[at].pc[i] == (i < n ? pc[i] : 0);
+		}
+		if (same) {
+			prof_chains[at].count++;
+			return;
+		}
+		if (prof_chains[at].count == 0) {
+			for (unsigned i = 0; i < PROF_CHAIN; i++) {
+				prof_chains[at].pc[i] = i < n ? pc[i] : 0;
+			}
+			prof_chains[at].count = 1;
+			return;
+		}
+	}
+}
+
+static void
+prof_count(struct prof_slot *table, uint64_t pc)
+{
+	uint64_t key = pc >> 2;
+	uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) & (PROF_CALLERS - 1);
+	for (unsigned i = 0; i < PROF_CALLERS; i++, h = (h + 1) & (PROF_CALLERS - 1)) {
+		if (table[h].key == key) {
+			table[h].count++;
+			return;
+		}
+		if (table[h].key == 0) {
+			table[h].key = key;
+			table[h].count = 1;
+			return;
+		}
+	}
+}
+
+static void
+prof_walk(thread_act_t thread)
+{
+	uint64_t ret[PROF_WALK];
+	unsigned n = 0;
+	if (thread_suspend(thread) != KERN_SUCCESS) {
+		return;
+	}
+	arm_thread_state64_t state;
+	mach_msg_type_number_t state_count = ARM_THREAD_STATE64_COUNT;
+	if (thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, &state_count) == KERN_SUCCESS) {
+#if __DARWIN_OPAQUE_ARM_THREAD_STATE64
+		uint64_t lr = (uint64_t)(uintptr_t)state.__opaque_lr, fp = (uint64_t)(uintptr_t)state.__opaque_fp;
+#else
+		uint64_t lr = state.__lr, fp = state.__fp;
+#endif
+		ret[n++] = lr & 0x00007fffffffffffull;
+		for (unsigned hop = 0; n < PROF_WALK && hop < PROF_WALK && fp != 0 && !(fp & 7); hop++) {
+			uint64_t record[2];
+			vm_size_t got = 0;
+			if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(record), (vm_address_t)record,
+			    &got) != KERN_SUCCESS || got != sizeof(record)) {
+				break;
+			}
+			uint64_t r = record[1] & 0x00007fffffffffffull;
+			if (r == 0) {
+				break;
+			}
+			ret[n++] = r;
+			if (record[0] <= fp) {
+				break;
+			}
+			fp = record[0];
+		}
+	}
+	thread_resume(thread);
+	prof_alloc_samples++;
+	int direct = 0, first = 0;
+	uint64_t chain[PROF_CHAIN];
+	unsigned chained = 0;
+	for (unsigned i = 0; i < n; i++) {
+		Dl_info info;
+		if (!dladdr((void *)(uintptr_t)ret[i], &info) || info.dli_fbase == NULL) {
+			continue;
+		}
+		const char *name = prof_base_name(info.dli_fname);
+		const int allocator = info.dli_fbase == prof_malloc_base || info.dli_fbase == prof_platform_base ||
+		    info.dli_fbase == prof_c_base;
+		const int system = allocator || !strncmp(name, "libsystem_", 10) || !strncmp(name, "libobjc", 7) ||
+		    !strncmp(name, "libc++", 6) || !strncmp(name, "libdyld", 7) || !strcmp(name, "CoreFoundation");
+		if (!direct && !allocator) {
+			prof_count(prof_callers[0], ret[i]);
+			direct = 1;
+		}
+		if (!system) {
+			if (!first) {
+				prof_count(prof_callers[1], ret[i]);
+				first = 1;
+			}
+			chain[chained++] = ret[i];
+			if (chained == PROF_CHAIN) {
+				break;
+			}
+		}
+	}
+	if (chained != 0) {
+		prof_chain_count(chain, chained);
+	}
+}
+
+/* The busiest chains, one line each: image+offset of the first, then the
+ * offsets of the callers above it in the same image, or image+offset. */
+static void
+prof_chains_report(void)
+{
+	for (unsigned k = 0; k < PROF_CHAIN_TOP; k++) {
+		unsigned best = PROF_CHAINS;
+		for (unsigned s = 0; s < PROF_CHAINS; s++) {
+			if (prof_chains[s].count != 0 && (best == PROF_CHAINS || prof_chains[s].count > prof_chains[best].count)) {
+				best = s;
+			}
+		}
+		if (best == PROF_CHAINS) {
+			break;
+		}
+		char line[240];
+		size_t used = (size_t)snprintf(line, sizeof(line), "prof: chain %u:", prof_chains[best].count);
+		const void *base = NULL;
+		for (unsigned i = 0; i < PROF_CHAIN && prof_chains[best].pc[i] != 0 && used < sizeof(line); i++) {
+			const uint64_t pc = prof_chains[best].pc[i];
+			Dl_info info;
+			if (dladdr((void *)(uintptr_t)pc, &info) && info.dli_fbase != NULL) {
+				const unsigned long long off = (unsigned long long)(pc - (uint64_t)(uintptr_t)info.dli_fbase);
+				if (info.dli_fbase == base) {
+					used += (size_t)snprintf(line + used, sizeof(line) - used, " < +0x%llx", off);
+				} else {
+					used += (size_t)snprintf(line + used, sizeof(line) - used, "%s %s+0x%llx", i ? " <" : "",
+					    prof_base_name(info.dli_fname), off);
+				}
+				base = info.dli_fbase;
+			} else {
+				used += (size_t)snprintf(line + used, sizeof(line) - used, " < 0x%llx", (unsigned long long)pc);
+				base = NULL;
+			}
+		}
+		log_line("%s", line);
+		prof_chains[best].count = 0;
+	}
+	memset(prof_chains, 0, sizeof(prof_chains));
+}
+
+/* The busiest callers of one table, as image+offset(nearest exported name). */
+static void
+prof_callers_report(struct prof_slot *table, const char *head)
+{
+	char line[240];
+	size_t used = (size_t)snprintf(line, sizeof(line), "%s", head);
+	for (unsigned k = 0; k < PROF_CALLER_TOP; k++) {
+		unsigned best = PROF_CALLERS;
+		for (unsigned s = 0; s < PROF_CALLERS; s++) {
+			if (table[s].count != 0 && (best == PROF_CALLERS || table[s].count > table[best].count)) {
+				best = s;
+			}
+		}
+		if (best == PROF_CALLERS) {
+			break;
+		}
+		uint64_t pc = table[best].key << 2;
+		Dl_info info;
+		if (dladdr((void *)(uintptr_t)pc, &info) && info.dli_fbase != NULL) {
+			prof_put(line, sizeof(line), &used, head, " %s+0x%llx(%.32s) %u", prof_base_name(info.dli_fname),
+			    (unsigned long long)(pc - (uint64_t)(uintptr_t)info.dli_fbase), info.dli_sname ? info.dli_sname : "?",
+			    table[best].count);
+		} else {
+			prof_put(line, sizeof(line), &used, head, " 0x%llx %u", (unsigned long long)pc, table[best].count);
+		}
+		table[best].count = 0;
+	}
+	log_line("%s", line);
+}
+
+static unsigned
+prof_find_threads(thread_act_t *out, int *kinds)
+{
+	thread_act_array_t list = NULL;
+	mach_msg_type_number_t n = 0;
+	unsigned found = 0;
+	if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) {
+		return 0;
+	}
+	for (mach_msg_type_number_t i = 0; i < n; i++) {
+		char name[96] = "";
+		pthread_t p = pthread_from_mach_thread_np(list[i]);
+		if (p != NULL) {
+			pthread_getname_np(p, name, sizeof(name));
+		}
+		int kind = strstr(name, "coreanimation.display.primary") ? 0 :
+		    strstr(name, "coreanimation.render-server") ? 1 : -1;
+		if (kind >= 0 && found < PROF_THREADS) {
+			kinds[found] = kind;
+			out[found++] = list[i];
+		} else {
+			mach_port_deallocate(mach_task_self(), list[i]);
+		}
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof(*list));
+	return found;
+}
+
+/* 1 with the user PC and whether the thread was running. */
+static int
+prof_sample(thread_act_t thread, uint64_t *pc, int *running)
+{
+	thread_basic_info_data_t info;
+	mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+	if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info, &count) != KERN_SUCCESS) {
+		return 0;
+	}
+	arm_thread_state64_t state;
+	mach_msg_type_number_t state_count = ARM_THREAD_STATE64_COUNT;
+	if (thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, &state_count) != KERN_SUCCESS) {
+		return 0;
+	}
+#if __DARWIN_OPAQUE_ARM_THREAD_STATE64
+	*pc = (uint64_t)(uintptr_t)state.__opaque_pc;
+#else
+	*pc = state.__pc;
+#endif
+	*pc &= 0x00007fffffffffffull;   /* drop any pointer signature */
+	*running = info.run_state == TH_STATE_RUNNING;
+	return *pc != 0;
+}
+
+/* Appends to a log line; flushes it first when full. */
+static void
+prof_put(char *line, size_t size, size_t *used, const char *head, const char *format, ...)
+{
+	char item[96];
+	va_list ap;
+	va_start(ap, format);
+	int n = vsnprintf(item, sizeof(item), format, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	if (*used + (size_t)n >= size) {
+		log_line("%s", line);
+		*used = (size_t)snprintf(line, size, "%s", head);
+	}
+	*used += (size_t)snprintf(line + *used, size - *used, "%s", item);
+}
+
+static void
+prof_report(unsigned samples, unsigned running, const unsigned *per_kind, unsigned threads)
+{
+	char line[240];
+	size_t used;
+	/* Running samples per image. */
+	struct { const char *name; uint32_t count; } images[PROF_IMAGES];
+	unsigned image_count = 0, other = 0;
+	for (unsigned s = 0; s < PROF_SLOTS; s++) {
+		if (prof_slots[s].count == 0) {
+			continue;
+		}
+		Dl_info info;
+		const char *name = dladdr((void *)(uintptr_t)(prof_slots[s].key << 6), &info) ?
+		    prof_base_name(info.dli_fname) : "?";
+		unsigned i;
+		for (i = 0; i < image_count && images[i].name != name; i++) {
+		}
+		if (i == image_count && image_count < PROF_IMAGES) {
+			images[image_count].name = name;
+			images[image_count++].count = 0;
+		}
+		if (i < image_count) {
+			images[i].count += prof_slots[s].count;
+		} else {
+			other += prof_slots[s].count;
+		}
+	}
+	used = (size_t)snprintf(line, sizeof(line), "prof: %u s, %u threads, %u samples, running %u (display %u, "
+	    "render-server %u), dropped %u:", PROF_PERIOD_S, threads, samples, running, per_kind[0], per_kind[1],
+	    prof_dropped);
+	for (unsigned k = 0; k < image_count; k++) {
+		unsigned best = k;
+		for (unsigned j = k + 1; j < image_count; j++) {
+			best = images[j].count > images[best].count ? j : best;
+		}
+		__typeof__(images[0]) t = images[k];
+		images[k] = images[best];
+		images[best] = t;
+		prof_put(line, sizeof(line), &used, "prof: images:", " %s %u.%u%%", images[k].name,
+		    running ? images[k].count * 100 / running : 0, running ? images[k].count * 1000 / running % 10 : 0);
+	}
+	if (other) {
+		prof_put(line, sizeof(line), &used, "prof: images:", " other %u", other);
+	}
+	log_line("%s", line);
+	/* What the waiting samples wait in. */
+	used = (size_t)snprintf(line, sizeof(line), "prof: waiting %u:", samples - running);
+	for (unsigned i = 0; i < PROF_WAITS && prof_waits[i].name != NULL; i++) {
+		prof_put(line, sizeof(line), &used, "prof: waiting:", " %s %u", prof_waits[i].name, prof_waits[i].count);
+	}
+	log_line("%s", line);
+	/* The busiest 64-byte ranges. */
+	used = (size_t)snprintf(line, sizeof(line), "prof: top:");
+	for (unsigned k = 0; k < PROF_TOP; k++) {
+		unsigned best = PROF_SLOTS;
+		for (unsigned s = 0; s < PROF_SLOTS; s++) {
+			if (prof_slots[s].count != 0 && (best == PROF_SLOTS || prof_slots[s].count > prof_slots[best].count)) {
+				best = s;
+			}
+		}
+		if (best == PROF_SLOTS) {
+			break;
+		}
+		uint64_t pc = prof_slots[best].key << 6;
+		Dl_info info;
+		if (dladdr((void *)(uintptr_t)pc, &info) && info.dli_fbase != NULL) {
+			/* the exported name dladdr finds: right for libsystem's call stubs,
+			 * only a neighbour inside Mesa (its own symbols are hidden) */
+			prof_put(line, sizeof(line), &used, "prof: top:", " %s+0x%llx(%.40s) %u",
+			    prof_base_name(info.dli_fname), (unsigned long long)(pc - (uint64_t)(uintptr_t)info.dli_fbase),
+			    info.dli_sname ? info.dli_sname : "?", prof_slots[best].count);
+		} else {
+			prof_put(line, sizeof(line), &used, "prof: top:", " 0x%llx %u", (unsigned long long)pc,
+			    prof_slots[best].count);
+		}
+		prof_slots[best].count = 0;     /* taken; the table is cleared below */
+	}
+	log_line("%s", line);
+	if (prof_alloc_samples != 0) {
+		char head[64];
+		snprintf(head, sizeof(head), "prof: %u in the allocator, called from:", prof_alloc_samples);
+		prof_callers_report(prof_callers[0], head);
+		prof_callers_report(prof_callers[1], "prof: allocating, first code outside the system:");
+		prof_chains_report();
+	}
+	memset(prof_callers, 0, sizeof(prof_callers));
+	memset(prof_chains, 0, sizeof(prof_chains));
+	prof_alloc_samples = 0;
+	memset(prof_slots, 0, sizeof(prof_slots));
+	memset(prof_waits, 0, sizeof(prof_waits));
+	prof_dropped = 0;
+}
+
+static void *
+profile_thread(void *unused)
+{
+	(void)unused;
+	pthread_setname_np("b2l.profile");
+	sleep(20);                      /* past Core Animation's start */
+	Dl_info lib;
+	if (dladdr((void *)&malloc, &lib)) prof_malloc_base = lib.dli_fbase;
+	if (dladdr((void *)&memset, &lib)) prof_platform_base = lib.dli_fbase;
+	if (dladdr((void *)&snprintf, &lib)) prof_c_base = lib.dli_fbase;
+	for (;;) {
+		thread_act_t threads[PROF_THREADS];
+		int kinds[PROF_THREADS];
+		unsigned count = prof_find_threads(threads, kinds);
+		unsigned samples = 0, running = 0, per_kind[2] = { 0, 0 }, quiet = 0;
+		uint64_t until = time(NULL) + PROF_PERIOD_S;
+		while ((uint64_t)time(NULL) < until) {
+			unsigned ran = 0;
+			for (unsigned i = 0; i < count; i++) {
+				uint64_t pc;
+				int is_running;
+				if (!prof_sample(threads[i], &pc, &is_running)) {
+					continue;
+				}
+				samples++;
+				if (is_running) {
+					running++;
+					ran++;
+					per_kind[kinds[i]]++;
+					prof_add(pc);
+					Dl_info where;
+					if (prof_malloc_base != NULL && dladdr((void *)(uintptr_t)pc, &where) &&
+					    (where.dli_fbase == prof_malloc_base || where.dli_fbase == prof_platform_base)) {
+						prof_walk(threads[i]);
+					}
+				} else {
+					prof_wait(pc);
+				}
+			}
+			/*
+			 * Boot 62: sampling 200 times a second kept the CPUs awake in
+			 * standby too (52 % of the battery overnight). After a second
+			 * without a running render thread (display off, nothing drawn)
+			 * it looks once a second until they run again.
+			 */
+			quiet = ran ? 0 : quiet + 1;
+			usleep(quiet >= PROF_HZ ? 1000000 : 1000000 / PROF_HZ);
+		}
+		for (unsigned i = 0; i < count; i++) {
+			mach_port_deallocate(mach_task_self(), threads[i]);
+		}
+		if (count != 0 && running != 0) {
+			prof_report(samples, running, per_kind, count);
+		} else {
+			memset(prof_slots, 0, sizeof(prof_slots));      /* idle: nothing worth a log line */
+			memset(prof_callers, 0, sizeof(prof_callers));
+			memset(prof_chains, 0, sizeof(prof_chains));
+			prof_alloc_samples = 0;
+			memset(prof_waits, 0, sizeof(prof_waits));
+			prof_dropped = 0;
+		}
+	}
+	return NULL;
+}
+
 static void *
 start_thread(void *unused)
 {
@@ -2446,6 +3362,15 @@ start_thread(void *unused)
 	}
 	log_line("library running in pid %d uid %d", getpid(), (int)getuid());
 	log_line("gles: %s", gles_install_note);
+	log_line("gles: GPU paths: %s", gles_paths_note);
+	if (B2L_PROFILE) {
+		pthread_t profiler;
+		pthread_attr_t attributes;
+		pthread_attr_init(&attributes);
+		pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+		pthread_create(&profiler, &attributes, profile_thread, NULL);
+		pthread_attr_destroy(&attributes);
+	}
 	keyboard_dictation_languages();
 	keyboard_dictation_off();
 	if (!B2L_GPU_HOOKS) {
@@ -2482,9 +3407,21 @@ b2l_gpu_start(void)
 	pthread_t thread;
 	pthread_attr_t attributes;
 
+	/* The Metal M1 test's child: ask Metal for its device, log, exit
+	 * (mtl_test_thread). */
+	if (getenv("B2L_MTL_TEST") != NULL) {
+		mtl_test_child();
+	}
+	/* The Metal M0 sweep's child: compile, log, exit (mtl_sweep_thread). */
+	const char *sweep = getenv("B2L_MTL_SWEEP");
+	if (sweep != NULL) {
+		mtl_sweep_child(sweep);
+	}
 	install_gles_hook();
 	pthread_attr_init(&attributes);
 	pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
 	pthread_create(&thread, &attributes, start_thread, NULL);
 	pthread_attr_destroy(&attributes);
+	mtl_sweep_start();
+	mtl_test_start();
 }

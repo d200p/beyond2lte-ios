@@ -274,7 +274,8 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     EFI_STATUS Status;
     EFI_FILE_PROTOCOL *Root = NULL;
     EFI_LOADED_IMAGE_PROTOCOL *Image;
-    VOID *Kernel = NULL, *MemoryMap = NULL;
+    VOID *Kernel = NULL, *MemoryMap = NULL, *WifiFirmware = NULL;
+    UINTN WifiFirmwareSize = 0;
     UINTN KernelSize = 0, Pages = 0, DtSize, MapSize, MapKey, DescSize, Attempt;
     UINT32 DescVersion;
     EFI_PHYSICAL_ADDRESS Allocation = 0, SecondaryAllocation = 0;
@@ -292,7 +293,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         Print(L"Unsupported CurrentEL: EL1 is required.\r\n");
         return EFI_UNSUPPORTED;
     }
-    Status = B2lLoadBootPayload(&Kernel, &KernelSize, Dt.random_seed, Dt.wifi_mac);
+    Status = B2lLoadBootPayload(&Kernel, &KernelSize, Dt.random_seed, Dt.wifi_mac, &WifiFirmware, &WifiFirmwareSize);
     if (!EFI_ERROR(Status)) {
         PayloadSeed = TRUE;
         Dt.has_wifi_mac = b2l_wifi_mac_valid(Dt.wifi_mac);
@@ -354,7 +355,18 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
        B2L_NC_HEADER+B2L_DT_SPACE+sizeof(*Args)+8192<=ArenaSize-(CachePhysical-Base))
         CacheSize=B2lStageNativeCache((VOID*)(UINTN)CachePhysical,B2L_NC_HEADER);
     if(CacheSize){Dt.native_cache_base=CachePhysical;Dt.native_cache_size=CacheSize;}
-    DtPhysical = ALIGN_VALUE(CachePhysical+CacheSize, 4096);
+    UINT64 WifiPhysical=ALIGN_VALUE(CachePhysical+CacheSize,4096);
+    if(WifiFirmwareSize){
+        if(!b2l_wifi_attachment_valid(WifiFirmwareSize)||WifiPhysical<Base||
+           WifiPhysical-Base>ArenaSize||WifiFirmwareSize+B2L_DT_SPACE+sizeof(*Args)+8192>ArenaSize-(WifiPhysical-Base)){
+            Status=EFI_BAD_BUFFER_SIZE;goto Fail;
+        }
+        CopyMem((VOID*)(UINTN)WifiPhysical,WifiFirmware,WifiFirmwareSize);
+        Dt.wifi_firmware_base=WifiPhysical;Dt.wifi_firmware_size=WifiFirmwareSize;
+        FreePool(WifiFirmware);WifiFirmware=NULL;
+        Print(L"B2L: staged private WiFi firmware attachment, %u bytes\r\n",(UINT32)WifiFirmwareSize);
+    }
+    DtPhysical = ALIGN_VALUE(WifiPhysical+WifiFirmwareSize, 4096);
     B2lTouchHandoff(Dt.touch_status);
     Status=ClaimExtraRam(MemoryMap,&Dt);
     if(EFI_ERROR(Status)){Print(L"Cannot reserve additional RAM: %r\r\n",Status);goto Fail;}
@@ -414,7 +426,66 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * fallback status bar. 1200 wide removed the App Library
                  * stripes but not those in Settings and Maps. */
                 "b2l_fb_render_width=1179 b2l_fb_render_height=2556 "
-                "b2l_wifi_diag=6 "
+                /* Wi-Fi mode 10 (S10+ branch, 2026-11-10): the halted R4 gets the
+                 * private firmware attachment copied to its TCM and read back. A
+                 * BOOT without the attachment (every CI image) skips all Wi-Fi
+                 * MMIO; scripts/attach-wifi-firmware.py makes the private one.
+                 * S10 port, mode 11 (docs/wifi-bringup.md): 360 s after start,
+                 * the same download, then the firmware booted with the board
+                 * NVRAM from the attachment (B2LFW002) for about 3 s, its shared
+                 * area and console read, and the R4 halted again. Mode 12 (boot
+                 * 70 booted it in mode 11): also the ring layout it set up for
+                 * the host, read only, 2 s more and its console again. Mode 13
+                 * (boots 72 and 73 ran mode 12): also the host side of those
+                 * rings in phone memory, bus mastering, the hostready and
+                 * control doorbells with six posted buffers, 2 s of polling.
+                 * Mode 14 (boot 74: the firmware took all six): also one
+                 * ioctl, WLC_GET_MAGIC, and 2 s for its answer. Mode 15
+                 * (boot 75: it answered 0x14e46c77): also the "ver" and
+                 * "cur_etheraddr" iovars, the MAC only compared. Mode 16
+                 * (boot 76: the chip's address is not the NVRAM's): also
+                 * the attachment's MAC set on the chip and read back.
+                 * Mode 17 (boot 77: the chip's MAC already was it): also
+                 * WLC_UP, "isup" and the first events; no scan or join.
+                 * Mode 18 (boot 78: WLC_UP answered 0, the interface event
+                 * came): also one passive scan (listening only, nothing
+                 * transmitted), logged as counts, channels and levels.
+                 * Mode 19 (boots 79-81: the escan was refused, the firmware
+                 * had only "Generic.Min" CLM data and the country "#n"):
+                 * first the board's CLM blob from the attachment (B2LFW003)
+                 * with "clmload", as DHD loads it, and the country XZ/11.
+                 * Mode 20 (boots 82-83: the CLM loaded; with GB 2 networks
+                 * at -67/-74 dBm, with IT 2 at -91/-93): the country IT,
+                 * the channels the firmware allows, and a second pass.
+                 * Mode 21 (boot 84: 37 channels allowed, the same 2
+                 * networks in both passes): the firmware's capabilities and
+                 * supplicant, then one active scan, the first transmission.
+                 * Mode 22 (boots 90-91: 4 networks, no supplicant in the
+                 * firmware): the association events on, wsec and wpa_auth
+                 * read, and the receive path's buffers posted, nothing sent.
+                 * Mode 23: the join of the network the private record names
+                 * (B2LFW004), the 4-way handshake on the host, a DHCP probe. */
+                "b2l_wifi_diag=23 "
+                /* S10 port: no b2l_recovery_after any more (boot 85, the
+                 * user's request): the phone stays in iOS; both volume keys
+                 * held for 3 s sync the log and restart into TWRP
+                 * (B2LInput.cpp, B2LPower.cpp). */
+                /* Metal M1 (docs/metal-on-panfrost.md): B2LMali publishes an
+                 * IOAcceleratorES naming the B2LMetal plug-in, and backboardd's
+                 * library asks Metal for its device in a child process 60 s
+                 * after start ("mtl M1:"). Level 1 shows the device to that
+                 * child only: Core Animation stays on OpenGL ES. The M0 sweep
+                 * (b2l_mtl_sweep=1) is done and off. M3 (boot 81: Core
+                 * Animation's CARenderer drew its layers on Metal): level 2
+                 * also shows it to backboardd, so the lock screen and home
+                 * screen are drawn by Metal; a backboardd started again in the
+                 * same boot is not shown it and draws with OpenGL ES. */
+                "b2l_metal=2 "
+                /* M4 (boot 91: backboardd's rendering spent 43-82% of its
+                 * time in libsystem_malloc): the PC sampler and the stack
+                 * sampler follow backboardd, the stacks its Core Animation
+                 * render thread (b2l_persistent_log.c), to say who calls it. */
+                "b2l_pcs_app=backboardd b2l_stack_thread=coreanimation.display "
                 /* S10: the per-syscall/IPC boundary diagnostics are off in
                  * the working system. With b2l_diag=1 every system call of
                  * backboardd, SpringBoard and Settings went through them, and
@@ -478,6 +549,7 @@ Fail:
     ZeroMem(Dt.random_seed, sizeof(Dt.random_seed));
     if (Root) Root->Close(Root);
     if (Kernel) FreePool(Kernel);
+    if (WifiFirmware) FreePool(WifiFirmware);
     if (MemoryMap) FreePool(MemoryMap);
     for(unsigned i=0;i<Dt.ram_count;i++)if(Dt.ram[i].base!=Allocation)gBS->FreePages(Dt.ram[i].base,EFI_SIZE_TO_PAGES(Dt.ram[i].size));
     if (Allocation) gBS->FreePages(Allocation, Pages);

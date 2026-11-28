@@ -33,8 +33,38 @@ The trailer begins at `page_size + align(kernel_size, page_size)`. Page size is
 | 16 | 8 | Mach-O byte length |
 | 24 | 8 | Mach-O offset from header, 320 |
 | 32 | 256 | Host-generated random seed |
-| 288 | 32 | Reserved, zero |
+| 288 | 14 | Optional `B2LWIFI1` tag and six private address bytes |
+| 302 | 18 | Optional private Wi-Fi firmware descriptor, otherwise zero |
 | 320 | variable | Thin ARM64 Mach-O |
+
+Public artifacts leave the whole optional 32-byte field zero. A local private
+image may add `B2LFW001`, a 32-bit firmware length and six zero bytes at offset
+302, then append that firmware immediately after the Mach-O. Only the pinned
+1,297,036-byte original station image is accepted. The host verifier checks its
+SHA-256 and exact file end; stale bytes without the descriptor are never loaded.
+The loader reads the attachment into owned RAM below `top_of_kernel_data` and
+reports its physical range through `/chosen/b2l,wifi-firmware`. XNU validates
+the range and pinned SHA-256 before any Wi-Fi MMIO access. Firmware bytes and
+private address metadata are never CI inputs.
+
+S10 port, for Wi-Fi mode 11: the descriptor may instead be `B2LFW002`, the same
+firmware length, then a 16-bit NVRAM length, its 16-bit complement and two
+zero bytes, so a single flipped bit is rejected. The board NVRAM, processed as
+Linux DHD processes `nvram.txt` (`process_nvram` in `scripts/package-boot.py`:
+comments, carriage returns and empty lines dropped, each line ended by a NUL,
+padded to a word, one more NUL, rounded to a word), follows the firmware; it is
+a whole number of words, at most 32 KiB. The loader reads and stages both as
+one range. The NVRAM is not pinned by hash; the verifier and XNU check its
+layout (printable `name=value` entries, NUL padding, last word zero).
+`scripts/attach-wifi-firmware.py --nvram` writes this form.
+
+S10 port, for Wi-Fi mode 19: `B2LFW003` has B2LFW002's fields and puts the
+board CLM blob's size, in words, in the last two bytes. The blob (the vendor
+image's `bcmdhd_clm.blob`) follows the NVRAM and is pinned by size and
+SHA-256 (`WIFI_CLM_SIZE`, `WIFI_CLM_SHA256`). The loader stages the three
+parts as one range, as before. XNU finds the blob by that size and hash at
+the end of the range. `scripts/attach-wifi-firmware.py --nvram ... --clm`
+writes this form.
 
 XNU requires all 256 seed bytes. Packaging obtains those bytes directly from
 `os.urandom(256)`; it does not repeat or pad a shorter seed. The loader rejects

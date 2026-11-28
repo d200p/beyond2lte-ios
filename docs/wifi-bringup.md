@@ -170,11 +170,13 @@ Look for all three results: `Gen1 link up`, `Gen1 quiesce verified`, and
 
 ## Read-only endpoint identity
 
-Mode 5 repeats the verified
+`b2l_wifi_diag=5` repeats the verified
 Gen1 sequence, then reads only CFG0 words at offsets `0x00`, `0x04`, `0x08`
 and `0x2c` for bus 1/device 0/function 0. These contain vendor/device IDs,
-command/status, PCI class/revision and subsystem IDs. The physical outcome
-of this additional checkpoint is pending.
+command/status, PCI class/revision and subsystem IDs. This checkpoint completed
+on the phone: `14e4:4475`, subsystem `14e4:4375`, PCI revision 5, class
+`0x028000`, command zero, followed by verified CFG0/PHY/power cleanup and
+interactive Home.
 
 The live DT's configuration resource is `0x14ffe000`, length `0x2000`.
 Samsung splits it into 4 KiB CFG0 and CFG1 halves and uses outbound viewport
@@ -221,30 +223,289 @@ cleanup=verified`, `Gen1 quiesce verified` and `power probe restore verified`.
 Boot 28 on the S10 (beyond1lte, 2026-11-12) verified mode 5: endpoint
 `14e4:4475`, subsystem `14e4:4375`, PCI revision 5, class `0x28000`, with
 `endpoint probe end: stage=complete cleanup=verified`, `Gen1 quiesce
-verified` and `power probe restore verified`.
+verified` and `power probe restore verified`. The S10 then ran its own mode 6
+(BAR0 sized and placed at `0x14000000` through outbound ATU2, window moved to
+ChipCommon) on every boot up to build 61: chip ID `0x10054375`, BCM4375
+revision 5, capabilities `0x58400009`, as on the S10+. On 2026-11-16 the
+S10 branch took the S10+ branch's modes 6-10 below in its place (same SoC and
+chip; the S10's unassigned BAR0 `0x4` is one of the two states they accept).
 
-## BAR0 and chip ID
+## Internal chip identity
 
-`b2l_wifi_diag=6` (the userspace loader's choice from the S10 build of
-2026-11-13) runs mode 5 and, only after a verified identity with ATU1/CFG0
-still enabled, makes the first endpoint writes:
+`b2l_wifi_diag=6` follows the verified endpoint identity. It temporarily assigns
+the first BAR0 aperture and Broadcom's
+`PCI_BAR0_WIN` to read three chipcommon words: chip ID at `0x00`, capabilities
+at `0x04` and the EROM pointer at `0xfc`. This completed on the phone:
+chip ID `0x10054375` (BCM4375, revision 5, package 0, AI interconnect 1),
+capabilities `0x58400009`, EROM pointer `0x18111000`, all cleanup verified and
+interactive Home. The EROM pointer was not followed in this mode.
+There are no chip register writes, RAM mappings, core resets, firmware loads,
+interrupts or DMA clients in this checkpoint.
 
-1. Size BAR0 (write all ones, read, restore) with memory decoding off.
-2. Place BAR0 at `0x14000000`, the bottom of PCIe0's memory aperture (live
-   DT `ranges`: PCI = CPU `0x14000000`, `0xff0000` bytes); clear the upper
-   half of a 64-bit BAR.
-3. Root memory base/limit (DBI `0x20`) = `0x14001400`: forward
-   `0x14000000..0x140fffff`.
-4. Outbound ATU2, memory type, `0x14000000..0x14003fff` to PCI
-   `0x14000000`, accepted only from an inactive zero control word.
-5. Endpoint command: memory space enable only; bus mastering stays off.
-6. Move config `0x80` (Broadcom BAR0 window) to ChipCommon `0x18000000` (it was
-   `0x18003000` in boot 33) and read ChipCommon's chip ID and
-   capabilities at BAR0 `+0` and `+4`; success requires chip `0x4375`.
+Recovery's cached BAR0 is a 64 KiB, non-prefetchable 64-bit aperture at
+`0x14400000`; the separate 4 MiB RAM aperture is not used. Mode 6 maps a
+16 KiB envelope at `0x14400000`, but programs outbound ATU0 for only the first
+4 KiB, with CPU and PCI base `0x14400000` and limit `0x14400fff`. ATU0 must
+initially have zero control. Other active or invalid ATU0 state skips the
+probe. Mode 5 still programs no memory translation or endpoint register.
 
-Every step is undone before mode 5's own cleanup: command, ATU2, viewport
-back to ATU1, root window, BAR0. No DMA mapping, firmware, interrupt or
-network service. The host tests do not simulate mode 6 yet.
+The probe saves endpoint command, BAR0 low/high and vendor window. It accepts
+only I/O/memory/master command bits zero, high BAR0 zero, and low BAR0 either
+`4` (unassigned 64-bit memory) or `0x14400004` (the measured recovery address).
+It does not write a sizing pattern or access BAR2. With memory decoding still
+off it programs/checks BAR0 and PCI configuration offset `0x80` to
+`0x18000000`, the pinned Broadcom enumeration base. It then enables endpoint
+memory decoding only, preserving other command bits and writing zero to
+status W1C bits. Endpoint and root bus mastering remain disabled.
+
+The three reads share a 100 ms deadline. Before each, the probe verifies
+the memory route, CFG0 prerequisites, Gen1 x1, root command, endpoint command,
+BAR0 and vendor window. A bad chip ID or all-ones word stops further reads.
+Success requires chip ID `0x4375`; revision/package/interconnect fields are
+decoded using Broadcom's `CID_*` masks. The EROM pointer is logged but never
+followed. Neither the PCI revision nor the internal chip revision alone
+selects the board's NVRAM variant.
+
+Cleanup first disables endpoint memory decoding with checked bounded retries.
+Only after that succeeds does it restore the saved window and BAR0 words.
+It disables its owned ATU0 and returns viewport selection to CFG0, then mode 5
+performs its normal CFG0/bus/viewport cleanup. If link prerequisites fail, no
+further endpoint request is issued. Inaccessible or failed restoration is
+explicit, contributes to the overall quiescence failure result, and still
+permits PERST assertion and common PHY/power shutdown. Descriptor contents
+remain programmed while disabled. A successful chip read and successful
+cleanup are separate results.
+
+## Bounded EROM capture
+
+`b2l_wifi_diag=7` repeats the verified chipcommon reads and accepts only the
+measured ID `0x10054375` and EROM pointer
+`0x18111000`. With memory decoding off it switches `PCI_BAR0_WIN` to that
+page, verifies it, and re-enables memory decoding only. It uses the same first
+4 KiB BAR0 translation, with no additional CPU mapping or descriptor target.
+This checkpoint completed on the phone: 133 contiguous words, exact completion
+count and terminator, followed by all cleanup checks and interactive Home.
+The full console had dropped records elsewhere; the EROM words themselves
+were complete and passed host structural validation.
+
+The raw capture has a 100 ms deadline and a limit of 896 aligned words, ending
+before EROM control offset `0xe00`. Before every read it checks the memory
+route, CFG0/link/root command, endpoint command, BAR0 and current window.
+All-ones data or a failed guard stops the capture. The exact `0x0000000f`
+terminator is recognized only at an entry boundary: untagged high address,
+size and high-size extension words are consumed as data, even if they equal
+the terminator. The capture never follows any address descriptor or reads
+the EROM control registers.
+
+Each line records the ROM offset and raw word. `EROM capture complete` means
+that a terminator was captured within the bounds, not that the component
+table has been validated. Host analysis must verify every offset/count and
+decode the captured table before using core IDs, revisions or addresses.
+Missing data, a deadline, a bound stop or malformed entries must not become
+an invented core map. Normal BAR0/window/ATU/PHY/power cleanup still runs, and
+its result is independent of capture completion. No core is reset, no chip
+register is written, and no RAM, DMA or firmware is used.
+
+Host decoding identified 20 components. Selected validated backplane targets:
+
+| Component | Revision | Register base | First master wrapper |
+| --- | --- | --- | --- |
+| Chipcommon | 64 | `0x18000000` | `0x18100000` |
+| ARM Cortex-R4 | 15 | `0x18002000` | `0x18102000` |
+| PCIe2 | 64 | `0x18003000` | `0x18103000` |
+| D11 MAC, instance 0 | 82 | `0x18001000` | `0x18101000` |
+| D11 MAC, instance 1 | 82 | `0x18004000` | `0x18104000` |
+
+These are chip backplane addresses, not host physical MMIO addresses. R4 slave
+port 1 describes apertures at `0x0`/`0x150000` and `0x170000`/`0x190000`
+(base/size). Aperture descriptors alone do not establish enabled RAM capacity.
+
+The host-only decoder checks raw offsets/count, identity pairs, master-port
+order, slave-port coverage, wrapper count/order/size, 64-bit extensions and
+range overflow. It makes no device access:
+
+```sh
+rtk proxy python3 scripts/decode-b2l-erom.py /private/path/epoch-console.txt
+```
+
+## Read-only core state
+
+`b2l_wifi_diag=8` repeats the capture and
+requires 133 words plus eight exact measured CIA/CIB/register-base/wrapper
+witnesses for the two fixed targets. This is an additional guard for the
+already validated targets, not a replacement for the host table decoder.
+Any changed witness/count skips all following component access. This checkpoint
+completed on the phone with interactive Home and all cleanup checks verified.
+
+The probe switches the existing BAR0 window, with memory decoding off during
+each switch, to PCIe2 wrapper `0x18103000` and R4 wrapper `0x18102000`. It reads
+only IOCTRL `0x408`, IOSTATUS `0x500` and RESETCTRL `0x800` in each. A 100 ms
+deadline and the existing BAR/link/configuration guards apply to every word.
+It never writes a wrapper register, resets a core or changes its clock.
+
+Broadcom's `ai_iscoreup` requires IOCTRL CLOCK_EN set and FGC clear (low two
+bits equal 1), with RESETCTRL bit zero clear. Only when R4 satisfies those
+checks does the probe select R4 register page `0x18002000` and read capabilities
+at `0x04`. Otherwise it logs a skipped capability read. CPUHALT is reported
+from IOCTRL bit 5 and is never modified. A successful state snapshot does not
+mean the core is ready for firmware or that RAM banks have been sized.
+All existing BAR/window/ATU/PHY/power cleanup still runs on success or error.
+
+The measured PCIe2 wrapper has IOCTRL `0x1`, IOSTATUS `0x0`, RESETCTRL `0x0`.
+R4 has IOCTRL `0x21`, IOSTATUS `0x0`, RESETCTRL `0x0`: its clock is enabled,
+reset is released, and CPUHALT is set. R4 capabilities read `0x351585`.
+The low two nibbles declare 5 TCM-A and 8 TCM-B banks, sized in the following
+checkpoint. Bank count alone does not establish memory capacity or power state.
+
+## TCM bank inventory
+
+`b2l_wifi_diag=9` repeats all preceding
+checks and additionally requires the exact measured capabilities `0x351585`
+and an active R4 with CPUHALT set. It never forces that state. Changed EROM,
+capabilities, clock/reset or CPUHALT prerequisites skip all selector access.
+This checkpoint completed on the phone: all 13 bank records, verified selector
+restoration, all parent cleanup checks and user-confirmed interactive Home.
+The retained trial log reaches 238 seconds; a five-minute stability interval
+was not established by this capture.
+
+Following Broadcom's `si_tcm_size`, the inventory selects each of the 13 banks
+through R4 BANKIDX `0x40` and reads BANKINFO `0x44`. The original selector must
+be within those 13 banks. Each write is guarded and read back; every access
+uses the existing link/BAR/window guards and a 100 ms inventory deadline.
+Size is `(BANKINFO[6:0] + 1)` times 1 KiB when bit 9 is set, otherwise 8 KiB.
+The result measures the capacity reported by BANKINFO, not bank power state.
+
+BANKIDX is the only chip register written. The probe saves its original value
+before modification and restores it on success or failure, with at most three
+attempts within a separate 100 ms cleanup budget. If access disappears it
+reports failed restoration and still attempts normal parent power cleanup.
+It never writes BANKPDA, core clocks/resets, RAM, firmware, DMA or IRQ registers.
+All existing BAR/window/ATU/PHY/power cleanup remains active.
+
+The original selector was zero. Banks 0 through 3 and 5 through 12 each report
+128 KiB; bank 4 reports 64 KiB. Total reported capacity is **1,638,400 bytes**
+(`0x190000`), matching the original Android DHD report at base `0x170000`.
+This establishes reported capacity, without testing RAM contents or power state.
+
+## Firmware copy with R4 halted
+
+The userspace loader now selects `b2l_wifi_diag=10`. A private BOOT attachment
+provides the original 1,297,036-byte `bcmdhd_sta.bin_b1`. Public CI artifacts
+contain no firmware. The loader copies the optional attachment into its owned
+arena before the device tree and boot arguments; `top_of_kernel_data` keeps it
+out of the free-page allocator. `/chosen/b2l,wifi-firmware` describes that range.
+The [BOOT packaging contract](packaging.md) defines the explicit descriptor.
+
+XNU requires the exact length, page-aligned range wholly inside reserved boot
+data and pinned SHA-256 before it maps any Wi-Fi registers. It repeats mode 9
+and requires every measured BANKINFO word, the exact `0x190000` total, verified
+selector restoration, and the preceding EROM/core prerequisites. The physical
+outcome of this firmware-copy checkpoint is pending.
+
+The copy uses only the existing first 4 KiB BAR0 route and switches its window
+over `[0x170000, 0x2aca8c)`. Before each page it checks R4 CLOCK_EN, FGC, RESET
+and CPUHALT through the measured wrapper. A single five-second deadline covers
+the transfer. Each bounded 64-byte burst has link/configuration/BAR/window
+guards before writes and before readback; every written word must compare
+equal to the authenticated source. It checks R4 halt again after the final
+readback. A guard, deadline or comparison failure stops further RAM writes.
+
+No CPUHALT release, core reset, reset vector at address zero, NVRAM, RAM-size
+token, DMA or IRQ setup is performed. The copied RAM is volatile and is not
+restored to its old contents; all normal BAR/window/ATU/PHY/power cleanup still
+runs. Copy/readback completion and cleanup are separate results. This step
+does not execute firmware or provide networking.
+
+## S10 (beyond1lte): firmware and attachment
+
+The S10's own vendor partition (G973FXXUHHXJ1, read from TWRP with
+`mount -o ro,noload`, nothing written) holds the same station firmware the
+S10+ branch pins: `bcmdhd_sta.bin_b1`, 1,297,036 bytes, SHA-256
+`1676f46c...3c54ad`, so mode 10 needs no S10 variant. The files and the
+phone's Wi-Fi address stay in a private folder outside the repository.
+
+`scripts/attach-wifi-firmware.py` turns a CI BOOT image into a private one:
+it writes `B2LWIFI1`, the six address octets and the `B2LFW001` descriptor
+at trailer + 288, appends the firmware after the Mach-O and checks the
+result with `package-boot.py`'s verifier (build 61's image grew from
+27,985,800 to 29,282,836 bytes, inside the 32 MiB flash image). The S10's
+loader now selects `b2l_wifi_diag=10`; a CI image without the attachment
+skips all Wi-Fi MMIO.
+
+NVRAM is not chosen yet. The S10 has two B1 candidates, Semco
+`nvram.txt_CS01_semco_b1` (the S10+'s pick) and Murata
+`nvram.txt_1rh_es43_b1`; the recovery driver reads the module from the
+chip's OTP only when the interface comes up, and its boot log says
+"Couldn't find the nvram tag". Firmware execution (the next checkpoint)
+needs that answer.
+
+Mode 10 on the S10 (boot 68, build 67): the whole image went to TCM at
+`0x170000` and read back verified with the R4 halted, and every cleanup step
+verified.
+
+## S10: firmware boot (mode 11)
+
+The S10's loader now selects `b2l_wifi_diag=11`, which boots the copied
+firmware the way the Samsung kernel's `bcmdhd_101_16` does (LineageOS
+`android_kernel_samsung_exynos9820` at `a412cfaf`: `dhd_pcie.c`
+`dhdpcie_bus_write_vars`, `dhdpcie_wrt_rnd`, `dhdpcie_bus_download_state`,
+`dhdpcie_readshared`, `dhdpcie_readconsole`; `aiutils.c` `_ai_core_reset`;
+`bcmpcie.h` `pciedev_shared_t`; `hnd_cons.h`). The 4375 is not a
+multi-backplane chip (`siutils.h` `MULTIBP_CAP`), so no power requests are
+needed, and the R4 has one master wrapper (`0x18102000`), so its slave
+wrapper (`0x18109000`, EROM `+0x6c`) is not a second reset target (`ai_scan`
+fills `wrapba2` from slave wrappers only for cores without master wrappers).
+
+The NVRAM travels in the private attachment after the firmware (`B2LFW002`,
+[packaging](packaging.md)); XNU checks its layout and logs its entry count,
+`boardtype` and `boardrev`. Because a wedged link could cost the rest of the
+boot's results, mode 11 starts a kernel thread that sleeps 360 s, after the
+Metal test window, and then runs modes 1 to 10 unchanged. After the verified
+download:
+
+1. the NVRAM at `0x300000 - 4 - size`, the token
+   `(~(size/4) << 16) | (size/4)` at `0x2ffffc`, the seed record
+   `{0xfeedc0de, 128}` 8 bytes below the NVRAM and 128 random bytes below
+   that, every word read back, with the R4 checked halted first;
+2. backplane address 0: all ones means a secured vector and stops; otherwise
+   the image's first word is written there and read back;
+3. a 6 s pause, so these lines reach the disk before anything runs;
+4. `_ai_core_reset(0, 0)` on `0x18102000`: resetstatus (`+0x804`) idle, reset
+   asserted, ioctrl `FGC|CLOCK_EN`, reset released, ioctrl `CLOCK_EN`;
+5. up to 100 polls 20 ms apart of `0x2ffffc` until it holds neither the token
+   nor zero: the address of `pciedev_shared_t`;
+6. one second for the start-up messages, then only reads: the first eight
+   shared words (flags, trap, assert expression/file/line, console, msgtrace,
+   firmware ID), up to 4 KiB of console text before its write index, one log
+   line per firmware line, the assert strings, and the 20 trap words;
+7. `_ai_core_reset(CPUHALT, CPUHALT)` and the halted check, then the usual
+   cleanup and power-off.
+
+Bus mastering stays off on both sides, so the firmware cannot DMA; no ring,
+mailbox, doorbell or IRQ is set up and nothing is sent to it. Any failure
+before step 4 leaves the R4 halted; after it, the halt always runs on its own
+100 ms budget, and a failed halt is reported as a cleanup failure before the
+power-off. `tests/test_wifi_gen1.py` runs the sequence against a model R4 that
+publishes a shared area, a console and a trap record, and against a firmware
+that never answers, a lost vector write, a secured vector and a stuck
+resetstatus.
+
+The first S10 image with mode 11 attaches `nvram.txt_CS01_semco_b1`. The
+console's first lines should name the firmware and may show whether that
+board file suits this module.
+
+Result (boot 70, build 68): the NVRAM checked (324 entries, `boardtype`
+0x088f, `boardrev` 0x1300), the token `0xf6ca0935`, seed and vector read back
+(address 0 held `0xb83ef000`), and 16 polls (about 0.3 s) after the release
+the shared area appeared at `0x24f8bc`: flags `0x30040007` (shared version
+7), no trap or assert, console at `0x2d53a4`, firmware ID `0x1b4772fd`. The
+console's 19 lines:
+`RTE (SDIO-PCIE-MSGBUF) 18.41.117 (B1 Network/rsdb) on BCM4375 r5 @
+37.4/160.0/400.0MHz`, the PCIe message-buffer driver, both radios attached
+(wl0 5 GHz, wl1 2.4 GHz), TCAM and reclaim, and `ThreadX v5.6 initialized`;
+no complaint about the NVRAM. The R4 halted again and every cleanup step
+verified. Next is the host side of the message-buffer protocol (rings, DMA,
+interrupts), which this checkpoint never set up.
 
 ## Recovery evidence
 
@@ -265,15 +526,23 @@ device node was created to bypass that limitation.
 
 Original Wi-Fi station firmware, CLM and nine candidate NVRAM files have been
 extracted privately from the verified original vendor backup. They are not
-repository or CI inputs. Selecting the correct module/board NVRAM remains
-open; no random variant is used.
+repository or CI inputs. The live original recovery driver resolved the module
+through its OTP board-information path and selected `bcmdhd_sta.bin_b1` with
+`nvram.txt_CS01_semco_b1`.
+
+Using temporary copies of those exact verified files in recovery, the original
+Linux driver successfully opened its interface, completed the ARM shared-memory
+handshake and loaded CLM. Firmware reported version `18.41.117`, build date
+2022-07-19, FWID `01-1b4772fd`. No scan, AP association or DHCP was requested.
+This validates the firmware pairing under Linux. Firmware execution, transport
+and networking under XNU remain unimplemented.
 
 ## Following checkpoints
 
-1. Validate the bounded endpoint identity reads and CFG0/PHY/power cleanup,
-   preserving the validated Gen1 BOOT as rollback.
-2. Read the backplane chip revision, select verified board firmware/NVRAM,
-   and bring up firmware with an appropriate DMA/SysMMU design.
+1. Validate bounded XNU firmware staging/download and full readback with
+   R4 held halted, preserving the validated TCM-inventory BOOT as rollback.
+2. Bring up firmware execution and the shared command/ring protocol with an
+   appropriate DMA/SysMMU and interrupt design.
 3. Establish scanning, authentication, packet transport and DHCP, then adapt
    the HakiOS network and Apple80211 interfaces to this iOS release.
 
@@ -317,6 +586,45 @@ power restoration still runs. Prior viewport selection and root bus numbers
 are restored, including a previously selected inbound viewport. No endpoint
 writes, memory/inbound region programming or BAR access is permitted.
 
+Mode 6 tests the exact first-page memory translation, three ordered chip reads,
+64-bit BAR0/window setup, W1C-safe memory-only command and restoration. It
+exercises all eleven mapping failures, every dropped write, wrong/all-ones
+chip words, deadline expiry, unexpected BAR/window state, occupied ATU0 and
+failed enable. Permanent command/window/ATU0 cleanup failures and link loss
+remain explicit while common power restoration still runs. The backend rejects
+endpoint bus mastering, BAR2/RAM access and every chip-register write.
+
+Mode 7 tests the measured EROM window, ordered ROM offsets below `0xe00`,
+the 896-word and deadline bounds, and terminators inside 64-bit address/size
+extension data. It covers invalid data, changed chip/pointer prerequisites,
+loss of link, missing/final-bound terminators, every dropped write in the new
+path, and failed final window/command cleanup with common power restoration.
+
+`rtk proxy python3 tests/test_wifi_erom.py` independently tests host decoding
+with synthetic 32/64-bit descriptors, extension words equal to terminators,
+duplicate core instances, zero-based memory, malformed/missing captures,
+port/wrapper mismatches and overflowing ranges.
+
+Mode 8 additionally tests all eight target witnesses and the exact count,
+fixed wrapper read scope, gated/forced-clock/reset R4 capability rejection,
+invalid state/capability words, deadline/link loss, every dropped write in the
+new path, and failed final cleanup. The backend permits no component writes.
+
+Mode 9 permits only BANKIDX writes on the measured halted R4. Tests cover
+all 13 banks, both size-unit encodings, changed capability/EROM witnesses,
+running/gated/reset R4, invalid original selector/BANKINFO, deadlines before
+and after a selector write, link loss, every lost write, and failed selector
+restoration with bounded retries and continued parent power restoration.
+
+Mode 10 tests a complete synthetic image in a backplane RAM model, exact
+address bounds, halt checks per page, altered raw bank profile, staging bounds
+and authentication failures, lost data/window writes at boundary positions,
+readback corruption, clock/reset/halt changes, deadline/link loss, and failed
+final cleanup. SHA authentication is mocked in the MMIO fixture; the actual
+SHA primitive has separate known-answer cache tests. No vendor image is in CI.
+The real EFI BOOT reader also runs against synthetic devices to check explicit
+attachment presence, partition bounds, read/allocation failures and cleanup.
+
 ## Source references
 
 Samsung/LineageOS is pinned to
@@ -329,6 +637,17 @@ Samsung/LineageOS is pinned to
 - [DesignWare root-port link setup](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/pci/dwc/pcie-designware.c)
 - [DesignWare root configuration semantics](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/pci/dwc/pcie-designware-host.c)
 - [GPIO bank offsets](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c)
+- [Broadcom BAR0 window definitions](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/include/pcicfg.h)
+- [Broadcom enumeration base](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/include/hndsoc.h)
+- [Chipcommon layout and identity masks](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/include/sbchipc.h)
+- [Broadcom chip attachment and identity decoding](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/siutils.c)
+- [Broadcom PCIe chip-ID reader](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/dhd_pcie.c)
+- [AI EROM format and control-register boundary](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/include/aidmp.h)
+- [Broadcom AI EROM scan](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/aiutils.c)
+- [ARM R4 register layout](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/include/sbhndarm.h)
+- [TCM bank inventory algorithm](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/siutils.c)
+- [R4 bank fields and offsets](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/include/siutils.h)
+- [Module OTP parsing and firmware/NVRAM naming](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/dhd_custom_cis.c)
 - [Clock register bases, offsets and fields](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/soc/samsung/cal-if/exynos9820/cmucal-sfr.c)
 - [WLAN power and PCIe channel setup](https://github.com/LineageOS/android_kernel_samsung_exynos9820/blob/a412cfaf86b980ce35cae96a35f678c8ea551575/drivers/net/wireless/broadcom/bcmdhd_101_16/dhd_custom_exynos.c)
 
@@ -337,3 +656,512 @@ Reusable integration references:
 - [HakiOS XNU packet interface](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b4633bac3af8e57dadab9f5a8d4cb940438/drivers/net/hakios.net.c)
 - [HakiOS Wi-Fi service](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b4633bac3af8e57dadab9f5a8d4cb940438/drivers/wifi/hakios.wlan.cpp)
 - [BCM4375 on Exynos 990 bring-up report](https://github.com/Bentlybro/z3s-mainline-linux/blob/main/docs/WIFI_BRINGUP.md)
+
+## S10: the firmware's host-side layout (mode 12)
+
+`b2l_wifi_diag=12` repeats mode 11 and, once the shared area is up, reads
+(nothing is written) what Linux DHD reads in `dhdpcie_readshared` before it
+sets up a ring: all 32 words of `pciedev_shared_t` with its flags decoded
+(boot 70: `0x30040007` = IPC revision 7, `d2h_sync_xorcsum`, `hostrdy`,
+`no_oob_dw`; no `dma_index`, so the ring indices live in dongle memory and
+need no host DMA), the mailbox data words, `ring_info_t` (ring memory, the
+four index arrays, the flow-ring and completion-ring counts), the five
+common rings' `ring_mem_t` (id, type, item count and size, base) and their
+read/write indices. Then the firmware runs 2 s more on its own, and the
+console is read again from where the first read stopped.
+
+The next step after this one is the host side itself: rings in host
+memory, bus mastering and the doorbells (mode 13, below; interrupts stay
+off there too).
+
+Result (boot 72, build 70): flags `0x30040007` (IPC revision 7,
+`d2h_sync_xorcsum`, `hostrdy`, `no_oob_dw`; indices in dongle memory),
+225 lfrags, 511 host rx buffers, mailbox data at `0x2f400c`/`0x2f4010`,
+`ring_info` at `0x2f3b40` (ring memory `0x2f3b8c`, index arrays
+`0x2f3e8c`/`0x2f3f38`/`0x2f3fe4`/`0x2f3ff8`, 40 flow rings, 43 submission
+and 5 completion rings), `flags2` `0x40801001`. All five common
+`ring_mem_t` are zero and every index is 0: the firmware leaves the rings
+to the host and waits; it printed nothing more in the 2 s after.
+
+What the host side (mode 13) has to respect, from Samsung's own device tree
+(`pcie0@13ED0000`) and `pcie-exynos-host-v0.c` (LineageOS
+`android_kernel_samsung_exynos9820` at `a412cfaf`): `use-sysmmu = "false"`
+(the chip's DMA addresses are physical; SysMMU `0x13070000` is left in
+bypass), `use-cache-coherency = "false"` (rings and buffers uncached, or
+cleaned/invalidated around each use), `use-msi = "false"` (the legacy
+interrupt, SPI 0xfd, or polling); `use-ia` only drives a PHY CDR-reset
+sequencer. Bus mastering is still off on both sides, so until mode 13 the
+chip cannot reach host memory at all.
+
+Boot 73 (build 71) ran mode 12 again with the same result. The shared area
+was at `0x24f8bc` again, while the console (`0x2e9768`) and `ring_info`
+(`0x2e0dd4`, ring memory `0x2e0e20`) were elsewhere than in boot 72: the
+firmware lays out its heap from the host's random seed. Mode 13 therefore
+reads every address from the shared area of that boot.
+
+## S10: the host side of the rings (mode 13)
+
+`b2l_wifi_diag=13` repeats mode 12 and then does the host half of DHD's
+start for this firmware, in the order `dhd_prot_init` and
+`dhd_bus_hostready` use (`dhd_msgbuf.c`, `dhd_pcie.c`, `bcmmsgbuf.h`,
+`bcmpcie.h`, `pcie_core.h` in `bcmdhd_101_16` at `a412cfaf`). It goes ahead
+only for flags with IPC revision 7, `hostrdy` and `d2h_sync_xorcsum`, and
+without `dma_index`, `2byte_indices`, `idma`, `ifrm` or `dar`; otherwise it
+logs the flags and stops.
+
+1. Host memory: 96 KiB from `kmem_alloc_contig`, below 4 GiB, zeroed,
+   `KMA_PERMANENT` (never freed, so a late DMA can only land in it). It is
+   used only if every page is physically contiguous and the extent lies in
+   owned RAM (`b2l_ram_contains_range`), as for `b2l_ufs_transport.c`. The
+   device tree says no cache coherency, so the CPU cleans the extent before
+   any doorbell and cleans and invalidates it before reading what the chip
+   wrote.
+2. The five common rings at their IPC 7 sizes: control submission 64×40,
+   rx post 512×32, control completion 64×24, tx completion 1024×24, rx
+   completion 512×40. For each, `ring_mem_t` max items, item size and base
+   are written in dongle RAM and read back, and every read/write index is
+   set to 0 (4-byte indices in dongle memory).
+3. The D2H scratch buffer (address, then length 8) and `host_cap` =
+   `0x801407`: version 7, `HOSTCAP_H2D_ENABLE_HOSTRDY`,
+   `HOSTCAP_DS_NO_OOB_DW` and `HOSTCAP_UR_FW_NO_TRAP`. It leaves out
+   `EXTENDED_TRAP_DATA`, which would need a trap buffer.
+4. Bus mastering, root port first (the bridge forwards upstream requests),
+   then the endpoint. Memory decoding stays on and the status bits are
+   written as zero. The guards of every later access expect it on, so it
+   cannot be lost silently. If only the root port takes it, it is switched
+   off again at once.
+5. Hostready: `0x12345678` to DB1 (`PCIH2D_DB1`, PCIe2 core `0x18003000` +
+   `0x144`). The firmware does not set `PCIE_SHARED_DAR`, so DHD uses these
+   registers and not the DAR copies. Then 200 ms, the state and the console.
+6. Two ioctl-response buffers (8 KiB) and four event buffers (2 KiB) posted
+   on the control submission ring the way `dhd_prot_rxbufpost_ctrl` does:
+   message type `0x0b`/`0x0d`, epoch from sequence number 254 modulo 253, a
+   request id, length and address. Then write index 6 and DB0 (`+0x140`)
+   with `0xff000006` (`DHD_WRPTR_UPDATE_H2D_DB_MAGIC`).
+7. For 2 s, every 200 ms, the step logs what changed: the firmware's read
+   index of the control submissions, the completion write indices,
+   `PCIMailBoxInt` (`+0xc30` for core rev 64) and the D2H mailbox data.
+   Then it logs every completion with its xorcsum check (all words XOR to
+   zero), the scratch words and any buffer the chip wrote, and reads the
+   console once more.
+
+No ioctl is sent and no interrupt is unmasked. When the R4 is halted again,
+bus mastering goes off on the endpoint and then on the root port, before
+the usual power-off. A read index of 6 means the chip read the phone's
+memory, and a completion means it wrote there.
+
+`tests/test_wifi_gen1.py` models phone memory as the CPU sees it and as the
+chip sees it, with only the cache calls copying between the two. Its
+firmware checks everything above at each doorbell, takes the buffers and
+writes one completion with a valid xorcsum plus an event. The faults cover
+no memory, a page hole, memory outside owned RAM, no `hostrdy` flag, a
+firmware that never takes the buffers, and an endpoint that will not
+master.
+
+Result (boot 74, build 72): mode 13 worked as written. Host memory was at
+pa `0x84740000`, and the rings, indices, scratch and `host_cap` were
+written and read back. Bus mastering came on, and the hostready doorbell
+was rung (nothing changed in 200 ms). Then the six buffers were posted and
+DB0 rung, and within 200 ms the firmware's read index of the control
+submissions was 6 of 6: the chip read them from phone memory. It wrote no
+completion, no mailbox status and no scratch, which is expected with
+nothing asked. Its console printed nothing new. Bus mastering went off
+again, and every cleanup was verified.
+
+## S10: one ioctl (mode 14)
+
+`b2l_wifi_diag=14` repeats mode 13. Once the firmware has taken the six
+buffers, it sends one ioctl the way `dhd_fillup_ioct_reqst` does:
+`MSG_TYPE_IOCTLPTR_REQ` (`0x09`) for `WLC_GET_MAGIC` (command 0), request id
+`DHD_IOCTL_REQ_PKTID` (`0xfffe`), transaction id 1, 4 bytes in and 4 out,
+with its input in phone memory. Then write index 7, DB0 `0xff000007` and
+2 s of polling. The firmware should answer on the control completion ring
+with `MSG_TYPE_IOCTLPTR_REQ_ACK` (`0x0a`), then `MSG_TYPE_IOCTL_CMPLT`
+(`0x0c`, response length 4, transaction id 1), and write `0x14e46c77`
+(`WLC_IOCTL_MAGIC`) in the first ioctl-response buffer. That would be the
+chip writing phone memory, the second half of the message-buffer path.
+Every completion is logged with its xorcsum check. The test's firmware
+checks the request at the doorbell and answers as above. Its faults are
+buffers never taken (no ioctl is sent) and an ioctl never answered.
+
+Result (boot 75, build 73): mode 14 worked. The firmware took the ioctl
+(read index 7 of 7) and wrote two control completions with valid xorcsums:
+`MSG_TYPE_IOCTLPTR_REQ_ACK` (request `0xfffe`, status 0) and
+`MSG_TYPE_IOCTL_CMPLT` (request id 2, so the second posted buffer; status
+0, response length 4, transaction 1). It also wrote `0x14e46c77`, the WLC
+magic, in that buffer. Both items carry the D2H phase bit (`flags 0x80`),
+and `PCIMailBoxInt` read `0x1`. The message-buffer path now works both
+ways: the chip reads requests from phone memory and writes answers there.
+
+## S10: the first iovars (mode 15)
+
+`b2l_wifi_diag=15` repeats mode 14 and, if the ioctl was answered, asks
+what `dhd_sync_with_dongle` asks first. One request goes at a time, as DHD
+sends them:
+
+1. It gives the control completion read index back
+   (`dhd_prot_upd_read_idx`) and posts two more 8 KiB ioctl-response
+   buffers (request ids 7 and 8).
+2. It sends `WLC_GET_VAR` (262) for `"ver"` (256 bytes in and out, the name
+   as the input) and logs the version string from the completion's buffer.
+3. Only if that one was answered, it sends `WLC_GET_VAR` for
+   `"cur_etheraddr"` (32 bytes). The address is not logged. It is compared
+   with the NVRAM's `macaddr=` and only the verdict (matches or differs) is
+   written. For the same reason the buffer dump stops at the first six
+   buffers.
+
+The test's firmware checks both requests and answers each with an ack, a
+completion and the value. Its faults are the ioctl never answered (no
+iovar is sent) and `"ver"` never answered (`"cur_etheraddr"` is not sent).
+The test also checks that the MAC never reaches the log.
+
+Result (boot 76, build 74): mode 15 worked. With the completion read index
+given back (2) and two more buffers posted, `"ver"` came back with status 0
+and 256 bytes: `wl0: Jul 19 2022 10:52:21 version 18.41.117 (B1
+Network/rsdb) FWID 01-1b4772fd`. `"cur_etheraddr"` came back with status 0
+and 32 bytes, and the address differs from the NVRAM's `macaddr`; neither
+address was logged. Each answer used the buffer whose request id the
+completion names (2 for the magic, then 8 and 7).
+
+## S10: the attachment's MAC (mode 16)
+
+`b2l_wifi_diag=16` repeats mode 15. If the chip's `cur_etheraddr` is not
+the address in the private attachment (`/chosen` `mac-address-wifi0`, which
+the loader publishes), it does what Samsung's DHD does with its own copy.
+It gives back the completion read index, posts two more 4 KiB
+ioctl-response buffers, sends `WLC_SET_VAR` (263) `"cur_etheraddr"` with the
+attachment's six bytes after the name (20 bytes), and reads
+`"cur_etheraddr"` back. Only verdicts are logged: set (status), and read
+back (now the attachment's, or still not). The iovar code is now one
+generic `WLC_GET_VAR`/`WLC_SET_VAR` sender. The tests cover the set and its
+read-back, a set never answered, a chip that keeps its own address, no
+`/chosen` address, an address already right, and no address ever in the log.
+
+Result (boot 77, build 75): mode 16 had nothing to do. The chip's
+`cur_etheraddr` already was the attachment's address (so the chip has the
+right MAC, and what differs is the NVRAM's default `macaddr`), and no set
+was sent.
+
+## S10: the radio up (mode 17)
+
+`b2l_wifi_diag=17` repeats mode 16 and then does what `dhd_preinit_ioctls`
+ends with:
+
+1. It posts two more 2 KiB ioctl-response buffers (request ids 11 and 12;
+   ids 1 and 2 are not posted again, because the firmware may still hold
+   one of them).
+2. It sends `WLC_UP` (ioctl 2, a zero int, the plain ioctl form without an
+   iovar name) and then `WLC_GET_VAR "isup"`.
+3. It polls 2 s more. The firmware's `MSG_TYPE_WL_EVENT` completions are
+   logged with only the event type and status from `wl_event_msg_t`, as
+   the packet starts with addresses.
+
+No scan or join is asked for. From mode 15 on, the dump of the posted
+buffers is off, since an answer can hold the MAC and an event packet starts
+with addresses. The test's firmware is now generic: it checks whatever was
+posted since its read index, answers in the newest posted buffer (as the
+real chip did), and sends one event, whose packet carries an address, after
+`WLC_UP`. The mode-17 cases are after a MAC set, with the MAC already right,
+and with `WLC_UP` unanswered, and the test checks that no address reaches
+the log.
+
+Result (boot 78, build 76): `WLC_UP` answered with status 0, and the
+firmware sent one event, type 54 (`WLC_E_IF`, its interface made), 79
+bytes. `"isup"` is not an iovar of this firmware: status -23
+(`BCME_UNSUPPORTED`), and the buffer holds the name back. The radio is up.
+
+## S10: one passive scan (mode 18)
+
+`b2l_wifi_diag=18` repeats mode 17 and, when `WLC_UP` was answered with
+status 0, runs one scan that only listens:
+
+1. It posts ioctl-response buffers 9 to 12 again (consumed by now, or never
+   posted) and gives the firmware back the event buffers it has used (the
+   interface event's), as `MSG_TYPE_EVENT_BUF_POST`.
+2. It reads `"scan_ver"` (which `wl_scan_params` layout the firmware wants;
+   logged for the next step, version 1 is sent here), then reads
+   `"event_msgs"` and sets it again with `WLC_E_ESCAN_RESULT` (69).
+3. It sets `"escan"`: version 1, `WL_SCAN_ACTION_START`, any SSID, the
+   broadcast BSSID, any BSS type, the passive scan type (no probe request
+   is sent, so nothing is transmitted), the firmware's own channel list,
+   110 ms per channel.
+4. For up to 8 s it reads every `MSG_TYPE_WL_EVENT` and posts its buffer
+   again, as DHD refills event buffers, until the escan's final status.
+
+The log has only counts, channel numbers, bands and signal levels: results,
+networks (counted once by address, which is never logged), RSSI range, and
+the channels heard. Never a network's name or address. The rings are never
+wrapped: once the control submission ring reaches 60 items or the
+completion ring 56, no more buffers are posted, and the count of those not
+posted is logged. The test's firmware answers `scan_ver` as unsupported,
+checks the event mask and every escan field, and sends five results (one
+network twice, on 2.4 and 5 GHz) and the final event through the event
+buffers it holds, newest first. The cases are with the MAC set and already
+right, the escan refused, and a scan that never finishes; the test checks
+that no name or address reaches the log.
+
+Result (boot 79, build 77): everything before the scan worked, and the
+escan was refused with status -37 (`BCME_VERSION`). `"scan_ver"` answered
+version 1, length 6, `scan_ver_major` 2: this firmware wants
+`wl_escan_params_v2_t` (`ESCAN_REQ_VERSION_V2`, then `wl_scan_params_v2_t`,
+which has its own version 2 and length 76 first and a 32-bit `scan_type`).
+`ESCAN_RESULT` was already on in `"event_msgs"`. Mode 18 now sends the
+layout `"scan_ver"` asks for, version 2 when its major is 2 (version 1 when
+it is not given). The test's firmware answers `scan_ver` as the chip did and
+checks every field of both layouts. A new case, `scan_ver` unsupported,
+covers version 1.
+
+Result (boot 80, build 78): the version-2 escan was taken as a layout and
+refused with status -26 (`BCME_EPERM`), which DHD treats as "scan not
+permitted at this time". The firmware's console said nothing about it,
+because the last console read used a deadline set before the ring set-up
+had started, long expired, and came back "unreadable".
+
+Added after it: the last console read gets a deadline of its own. Addresses
+in console lines (`xx:xx:xx:xx:xx:xx`, as `bcm_ether_ntoa` prints them)
+are masked, since from here on the console can name networks. Before the
+scan, mode 18 reads `"clmver"` (the firmware's CLM regulatory data, which a
+scan needs), `"country"` and `"mpc"`, all read only. For them it posts
+ioctl-response buffers 7 and 8 again as well. An escan refused with
+`BCME_EPERM` is sent once more 1 s later. The test's firmware answers the
+three reads, prints a console line with an address after each escan (the
+log must show it masked), and has two more cases: `BCME_EPERM` once, then
+results, and `BCME_EPERM` twice.
+
+Result (boot 81, build 79): `"clmver"` answered "API: 20.0, Data:
+Generic.Min" (the firmware's minimal built-in data, compiled 2022-07-19)
+and `"country"` "#n" (the null country), with `"mpc"` 1. The escan was
+refused with `BCME_EPERM` twice. Without the board's CLM data the firmware
+enables no channel, so this is what DHD's `dhd_apply_default_clm` exists for.
+
+## S10: the board's CLM blob (mode 19)
+
+`b2l_wifi_diag=19` loads the board's CLM (regulatory) blob, as DHD does,
+after the MAC and before `WLC_UP`, then runs mode 17 and mode 18:
+
+1. The blob (`bcmdhd_clm.blob` of the same vendor image, 29 464 bytes)
+   follows the NVRAM in the private attachment. Its descriptor is
+   B2LFW003: B2LFW002's fields, then the blob's size in words in the last
+   two bytes. `scripts/package-boot.py` checks it and
+   `scripts/attach-wifi-firmware.py --clm` adds it. Only this blob is
+   accepted (size and SHA-256 pinned, like the firmware). XNU finds it by
+   that size and hash at the end of the attachment, and the NVRAM is what
+   lies before it. The loader and device tree are unchanged, except for the
+   larger attachment bound.
+2. `WLC_SET_VAR "clmload"` in chunks of 1400 bytes (`dhd_download_blob`).
+   Each chunk is a `wl_dload_data_t`: the flag `DLOAD_HANDLER_VER << 12`,
+   with `DL_BEGIN` on the first chunk and `DL_END` on the last;
+   `DL_TYPE_CLM`; the chunk's length; crc 0. The bytes follow, padded to 8.
+   That is 22 ioctls, each waited for only until its completion.
+3. `"clmload_status"`, `"clmver"` and `"country"`. If the country is still
+   "#n", it is set to "XZ" rev 11, the universal code Samsung's DHD uses
+   when it knows no other (`dhd_custom_sec.c`). This is a setting:
+   nothing is transmitted.
+
+The control rings now wrap. Every completion is counted from the start, and
+an item's slot is its count modulo the 64-item ring. The ioctl-response and
+event buffers the firmware holds are tracked, so none is posted twice. The
+mode-18 ring limits are gone. Host memory is 256 KiB, so one chunk's input
+fits. The test's firmware takes the chunks and checks every byte against
+its synthetic blob. It answers "Generic.Min" and "#n" until the blob is
+loaded, and refuses an escan with `BCME_EPERM` until the country is set, as
+the chip did. Its cases are with the MAC set and already right, with no
+blob in the attachment, and with a chunk unanswered; the first two take both
+rings round.
+
+### Boot 82 (build 80): the first networks heard
+
+The 22 `clmload` chunks were all answered with status 0, and
+`clmload_status` was 0. `clmver` now gives the board's data
+(`9.9.5_BY1LSI`, from the vendor image). The country was not "#n" any
+more: with the CLM loaded the firmware took the NVRAM's `ccode=GB`, rev 0,
+Samsung's default for the European board. On Android the framework then sets
+the country of the network the phone is in. `WLC_UP` gave status 0. The
+passive escan v2 was accepted (status 0) and finished after about 2.9 s with
+3 results: 2 networks, one on channel 1 at -67/-68 dBm and one on channel 58
+(5 GHz) at -74 dBm. Nothing was transmitted. The log has only the channel
+and level of each network, never a name or an address.
+
+Mode 19 now sets the country to "IT" after the CLM, with rev -1. That rev
+lets the firmware take the CLM's default revision for Italy, as DHD's
+`wldev_set_country` does when its table has no entry. The country is then
+read back. "XZ" rev 11 remains the answer when "IT" is refused while the
+country is still "#n". Before the second setting and the read-back, the
+ioctl-response buffers 11 and 12 are posted again. The test's firmware now
+answers "GB" rev 0 once the CLM is loaded and accepts "IT" as rev 4. A new
+case, fault 20, has a CLM that leaves "#n" and refuses "IT", so "XZ" rev 11
+is set.
+
+### Boot 83 (build 81): the country Italy, and mode 20
+
+"IT" with rev -1 was accepted, and read back as IT rev 0. The passive scan
+then heard 2 networks, both on channel 2 at -91/-93 dBm, and nothing on
+5 GHz. At boot 82, with GB, it had heard channel 1 at -67/-68 dBm and
+channel 58 at -74 dBm. One scan cannot tell whether that is the country, the
+phone's position or a missed beacon (110 ms a channel catches about one).
+
+Mode 20 (build 82) is mode 19 and two more things, still listening only.
+First, before the escan, `WLC_GET_VALID_CHANNELS` (ioctl 217) gives the
+channels the firmware allows for the country. Second, after the first pass,
+the same escan runs again 1 s later, and networks are counted once over
+both passes. The test's firmware answers 13 channels on 2.4 GHz and 8 on
+5 GHz and replays its results, so the second pass finds nothing new.
+
+### Boot 84 (build 82): mode 20
+
+With the country IT the firmware allows 37 channels: 13 on 2.4 GHz and 24 on
+5 GHz (36-64, 100-140, 149-165). The country limits nothing here. Both
+passes heard the same 2 networks as boot 82 with GB: channel 1 at -70/-72
+dBm and channel 58. The second pass found nothing new. So boot 83's 2 weak
+networks on channel 2 were chance or the phone's position, not the country.
+
+## S10: capabilities and the first transmission (mode 21)
+
+Mode 21 is mode 20 and two more steps. Before the escan, it reads the
+firmware's capability words (`cap`) and `sup_wpa`. These say whether the
+firmware has its own WPA supplicant (`idsup`), which can take a passphrase
+and do the 4-way handshake itself; that decides how the join will be done.
+After the two passive passes it runs one active escan, the radio's first
+transmission. The firmware sends probe requests where the CLM allows them for
+the country (IT) and listens elsewhere, so hidden networks answer too.
+Networks are counted once over the three passes, and of each the log notes
+only whether it has a name, never the name or the address. The test's
+firmware lists `idsup`, answers `sup_wpa` 1, checks that the third escan is
+the active one, and replays its results.
+
+### Boot 90 (build 85): the first transmission
+
+The active escan was accepted and finished (status 0). It found one network
+the passive passes had not heard, so the three passes heard 4 networks in
+all: 3 on 2.4 GHz and 1 on 5 GHz, all with a name, from -93 to -64 dBm.
+`sup_wpa` is not supported (`BCME_UNSUPPORTED`, -23), so this firmware has no
+WPA supplicant of its own: a join needs one on the host, as UniXNU's iPadOS
+port runs `wpa_supplicant` beside the stock `wifid`. `cap` answered
+`BCME_BUFTOOSHORT` (-14) in 512 bytes, and is now asked in 2048.
+
+### Boot 91 (build 85, a plain restart)
+
+The same as boot 90: the country IT with 37 channels, the active pass
+accepted, 4 networks over the three passes, all with a name.
+
+## S10: the receive path, nothing sent (mode 22)
+
+A join with a host supplicant needs the firmware's association events, the
+security settings as they stand, and somewhere for received frames to land.
+Mode 22 runs after mode 21's three passes and transmits nothing:
+
+- `event_msgs` is read. SET_SSID, JOIN, AUTH, DEAUTH, DEAUTH_IND, ASSOC,
+  REASSOC, DISASSOC, DISASSOC_IND, LINK and PSK_SUP are switched on, and the
+  mask is read back.
+- `wsec` and `wpa_auth` are read as they are.
+- 32 receive buffers of 2 KiB go on the H2D rx post ring (ring 1, item
+  `host_rxbuf_post_t`, as `dhd_prot_rxbuf_post`). Their request ids start
+  at 0x100, apart from the control buffers' 1 to 12. The log says how many
+  the firmware takes within a second, and how many rx completions it wrote:
+  none are expected before a join.
+
+The test's firmware checks every item and buffer and takes all 32, or 16 in
+a second run.
+
+The next step is the join itself. It needs the network's name and password
+in a private file next to the firmware, which the user writes; neither is
+ever in the repository or the log.
+
+## S10: joining the network the private record names (mode 23)
+
+The firmware has no supplicant of its own, so the WPA2 4-way handshake runs
+in the kernel, as `wpa_supplicant` runs it beside brcmfmac. The network's
+name and passphrase come in a private record after the CLM blob (B2LFW004,
+128 bytes: `B2LJOIN1`, the two lengths, the name, the passphrase, and 16
+bytes of the SHA-256 of the rest). `attach-wifi-firmware.py --join FILE`
+writes the record from a two-line file the user keeps next to the firmware.
+`/chosen` still carries only the attachment's range, so no process reads
+the record; the kernel copies what it needs and wipes its copies.
+
+Mode 23 runs after mode 22 and does this:
+
+1. It finds the network in mode 21's passes by comparing names in memory and
+   keeps the strongest one. It reads that network's RSN element and joins
+   only a WPA2-PSK network with CCMP that does not require PMF.
+2. It derives the PMK with PBKDF2-HMAC-SHA1 (4096 rounds), or takes 64 hex
+   digits as they are.
+3. It sets `WLC_SET_INFRA` 1, `WLC_SET_AUTH` 0, `wsec` AES, `wpa_auth`
+   WPA2-PSK, `mfp` 0 and `wpaie` (our RSN element), then sends
+   `WLC_SET_SSID` with the name, the network's address and its channel.
+4. On link up it creates flow ring 2 (tid 7).
+5. Message 1 gets message 2: a random SNonce, the PTK from the 802.11 PRF,
+   and a MIC with the KCK. Message 3's MIC proves the password right. Its
+   key data is unwrapped with the KEK (RFC 3394) to get the group key, and
+   message 4 follows.
+6. It sets the pairwise key (CCMP) and the group key with `wsec_key`.
+7. A broadcast DHCP discover goes out, and an offer back shows that data
+   flows both ways.
+8. `WLC_DISASSOC` with reason 3, and the link goes down.
+
+The log shows verdicts, status codes, counts, the channel and the level.
+It never shows the name, the passphrase, an address, a nonce or a key.
+
+The primitives (`b2l_wifi_crypto.h`) are written for this port.
+`test_wifi_crypto.py` checks them against Python's hashlib and hmac, the
+FIPS 197 vectors and RFC 3394. The gen1 model plays a WPA2 access point: it
+checks message 2's MIC and the keys set, wraps the group key in message 3,
+and answers the DHCP discover. It runs four cases: a wrong MIC in message
+3, no record, a record whose digest fails, and a successful join.
+
+### Boot 93 (build 87): stopped at "cap"
+
+The join record was verified, but mode 21's "cap", asked in 2048 bytes, got
+no completion at all, so modes 21 to 23 stopped there. DHD never sends more
+than `MSGBUF_IOCTL_MAX_RQSTLEN` (1536) bytes of input in an ioctl request;
+the answer may be longer. The request's input length is now capped at 1536,
+and the gen1 model checks the cap.
+
+### Boot 94 (build 88): the network was not heard
+
+`cap` answered in 1536 bytes, and modes 21 and 22 passed. The firmware took
+all 32 receive buffers in 100 ms. The three passes heard 6 networks:
+
+- 5 on 2.4 GHz and 1 on 5 GHz;
+- 4 with a name and 2 hidden;
+- RSSI from -91 to -69 dBm.
+
+The network the private record names was not among them, so there was no
+join. If no network matches after the three passes, mode 23 now runs a
+fourth escan. It is active and directed, with the record's name in the
+probe requests, which is how DHD scans for a network it was told to join.
+An access point that hides its name answers it. The name is cleared from
+the parameters once the request is sent, and only "answered" or "did not
+answer" is logged. The gen1 model adds two cases. In one, a hidden network
+answers only the directed escan and the join completes. In the other, it
+never answers and there is no join.
+
+### Boot 95 (build 89): nothing answered the directed escan
+
+The directed escan got no results at all. The user says the network is dual
+band, the phone was not far from the router, and the name in the record is
+right. The strongest network heard was -69 dBm.
+
+Mode 23 now logs, for each new network, how its name compares with the
+record's. These are verdicts only:
+
+- same length;
+- equal ignoring case;
+- equal ignoring case and spaces at the ends;
+- a similar start.
+
+It also logs whether the record's name has bytes outside ASCII or a space at
+either end. Mode 21 reads the module's OTP (`cisdump`, the way Samsung's DHD
+chooses an NVRAM) and logs its board type and revision. The NVRAM attached
+is semco CS01 (`0x088f`/`0x1300`). Murata 1RH es43 (`0x0891`/`0x1101`) is the
+other B1 NVRAM in the vendor image. The two differ only in RF calibration
+(PA parameters, RSSI deltas, per-rate power), 119 keys in all.
+
+### Boot 96 (build 90): the name differs in letter case
+
+Two networks were heard with a name equal to the record's only when letter
+case is ignored: channel 6 at -67 dBm and channel 50 at -68 dBm, the user's
+router on both bands. An exact match is still preferred, but a name that is
+equal ignoring case is now taken too. The network's own spelling is then
+used for `WLC_SET_SSID` and as the PBKDF2 salt of the PMK, and the log says
+so without giving either name. The gen1 model joins a network whose name the
+record spells in capitals. `cisdump` answered -23 (unsupported).

@@ -378,6 +378,76 @@ height, offset, bytes per row and size as u64 at +0, +8, +0x18, +0x20,
 and +0x33; the rest is compression and tiling. The driver now creates them
 and fills those records.
 
+Boot 59 (build 58): the screen-edge gestures work. Still missing: the lock
+screen time, Settings' icons and Control Center's controls on the GPU (all
+shown in software), the clock and calendar icons (both modes), and every
+app's tab bar (only its shadow, both modes: iOS 26's Liquid Glass, which
+expects Metal). Files dies switching tabs on an assertion in
+`DOCFullDocumentManagerViewController.provideContainerController` (also in
+software). The framebuffer-fetch self-test is right on the GPU (read under
+`IOSurfaceLock`); only glReadPixels saw stale CPU lines, and Core Animation
+never calls it. The GPU gaps: `GLESContext::get` passes `ContextProperty`
+10 to `GLContext::get`, which answers 1 for 10-12, so Core Animation draws
+paths on the GPU (shape layers, and the glyph outlines and symbols of
+vector content through `CG::fill_path` and `CG::DrawLines`), with
+`draw_path_cubics` / `draw_path_rects`, which only `MetalContext` has
+(`CA::OGL::Context`'s are a bare `ret`); the GL shader generator samples
+nothing for those texture functions either (the "s0 undeclared" shaders).
+b2l-gpu.c now points the jump-table entry for property 10 at the case that
+returns 0, and Core Animation scan-converts paths on the CPU, as for a
+context without GPU paths. Luminance and alpha surfaces sampled in place
+(EGL images in R8 or R8G8) now get the swizzle Core Animation expects.
+chronod made its surfaces this time, then called selectors 21
+(`IOSurfaceSetOwnershipIdentity`, memory accounting: accepted) and 11
+(`IOSurfaceRemoveValue`: implemented, the seed moves on as for a set).
+
+The tab bars (icons too, in software as well): Liquid Glass is
+`GlassBackgroundFilter` (shader kinds 0x44/0x45) and `GlassForegroundFilter`
+(0x48/0x49), kinds only `MetalContext::function_supported` takes
+(`GLContext`'s takes none above 0x39 but 0x78, `SWContext`'s none but 0x4a
+and 0x4c), so the glass and what sits on it are dropped. Boot 60 (build 59)
+made both filters' `identity()` answer 1, and it went badly: on the GPU
+only 320 GL calls and 6 frames, then backboardd aborted on unlock
+("memory corruption of free block" in `CA::Shape` code, the display thread
+inside `prepare_layers_roi`); the software backboardd that followed stopped
+presenting frames after a few seconds while using about 1.3 cores, until
+the phone was rebooted. `Render::Filter::evaluate_identity` runs once, when
+the filter is made, and the layers' region-of-interest code still treats
+them as glass. That patch is undone; the lock screen time had no fair test
+in boot 60 (the GPU drew almost nothing).
+
+Speed (2026-11-16, not yet on the phone). The logs put the cost on the CPU
+inside Mesa (about 140 us per `draw_elements`), not on the GPU (60-100 ms per
+500 jobs, waits included). Mesa writes descriptors, uniforms and client
+arrays into write-combined buffer objects for every draw, and XNU maps a
+write-combined page as Normal Non-cacheable only when `is_dram_addr()`
+holds for it, which tests `/chosen`'s `dram-base`/`dram-size`; the loader
+gave only the primary arena there while the pages come from every owned
+range (patch 0055), so most BO pages were Device GRE: the unaligned-access
+and DC ZVA faults met earlier, and slow stores. The loader now gives the
+span of all owned ranges. B2LMali counts BO pages outside the span (a line
+every 5000 jobs), and b2l-gpu.c profiles Core Animation's display and
+render-server threads (200 samples a second, a summary every 15 s: share per
+image, what the waiting samples wait in, the busiest code ranges as
+image+offset) to aim the next changes. Not done yet: Mesa's shader cache
+(off in the build and at start), asynchronous job submission.
+
+Draws with no program (2026-11-16, not yet on the phone). HakiOS, the
+iOS 16.5 port, found that Core Animation's OpenGL ES renderer, where it has
+no shader for one of its functions, still draws with `glUseProgram(0)`,
+which in OpenGL ES draws nothing: on iOS 16.5 the lock screen's wallpaper
+and clock and the home indicator went that way. iOS 26's GLContext refuses
+more functions (all kinds above 0x39 but 0x78), so the lock screen time,
+Control Center's glyphs, Settings' icons and the status bar's airplane may
+be such draws. `b2l_eagl.c` now owns `draw_arrays` and
+`uniform_matrix4fv_ARB` besides `draw_elements`: a draw with no program and
+a texture on unit 0 that it does not also draw into is made with HakiOS's
+plain program (Core Animation's arrays, the matrix read where Core Animation
+keeps it, colour times the texture at pixel coordinates), or with its
+home-indicator table program when unit 1 holds a one-row table. Each such
+draw is counted by Core Animation's function (shader kind byte, read from
+the GLESContext b2l-gpu.c hands over) in a census every 10 s.
+
 ## Why
 
 Core Animation in iOS 26 still contains its OpenGL ES renderer
@@ -431,3 +501,6 @@ Mesa: MIT (kept with its notices). The libdrm interface in
 `scripts/mesa/include/xf86drm.h` is newly written from libdrm's public API.
 ios-sailfish has no clear licence: its approach is followed, no code is
 copied.
+The draws-with-no-program handling in `b2l_eagl.c` (its two fragment
+shaders and the approach) is adapted from HakiOS
+(github.com/oosexgang/hackios-xnu-kernel, `userland/src/eagl.c`), MIT.
