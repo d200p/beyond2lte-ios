@@ -1178,3 +1178,48 @@ memory resource is now one pointer whose offset is chosen (`nir_bcsel` of
 the two offsets). The phi then carries that offset in a register, as it
 already did for one resource at different offsets. Textures and samplers
 still go through `AIR_VAL_PTR_SELECT`.
+
+### Boot 97 (build 91): widgets one step on; the GPU's jobs queued
+
+WidgetRenderer's `uber_vertex` now translates. Its `uber_fragment` was
+refused at `custom_fn`, a visible function table (Metal function pointers
+for custom effects) that is a parameter only when the function-constant
+predicate `has_function_table` is true. It is now taken as absent. When the
+predicate is false, the block that calls through it is never entered. When
+it is true, the call is refused where it is made, and the refusal says so.
+
+The textures-on-buffers summary confirmed the glitch's cause: one command
+buffer used 24 of them, past the old limit of 16. None went past the new
+limit.
+
+**CPU.** The summaries gave Panfrost's `draw_vbo` about 9 s in 600 command
+buffers, while the PC sampler found the render thread mostly in system
+calls. `draw_vbo` was waiting. libdrm's SUBMIT ran each job chain to the
+end inside the call (b2l_drm.c: "Jobs are synchronous in the kernel"), so
+every flush that `draw_vbo` makes sat out the GPU. The Scion port measured
+the same on the S9: 27 % of the render thread's wall time.
+
+B2LMali now queues chains (boot argument `b2l_gpu_async`, on by default):
+
+- `kB2LMaliJobQueue` appends a chain and returns a sequence number.
+- A kernel thread runs the chains in order, each under `runtimeLock` as
+  before, so page tables still change only while the GPU is idle.
+- `kB2LMaliJobWait` sleeps until a number is done, without `runtimeLock`.
+- Freeing a buffer object, or a client closing, first drains the queue.
+
+libdrm asks at open whether chains are queued; `B2L_DRM_SYNC=1` keeps a
+process synchronous. In the queued mode:
+
+- A sync object that a submit signals is PENDING on its number. Waits,
+  queries and sync-file exports ask the kernel and never answer "done"
+  early. The Scion port saw GPU faults when its shim did.
+- `WAIT_BO` waits for every chain submitted so far, by its absolute
+  deadline (0: only ask).
+- Metal still settles at the end of each command buffer. What is gained is
+  the encoding that no longer stops at every flush.
+
+The build also drops `-mstrict-align` and
+`-mllvm -aarch64-enable-ldst-opt=false`. Every buffer-object page lies in
+the DRAM span (0 of 123,868 outside), so XNU maps them Normal non-cacheable,
+where unaligned and paired accesses are legal. `b2l_memset.c` stays for
+now.

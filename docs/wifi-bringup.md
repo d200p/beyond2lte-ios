@@ -1165,3 +1165,26 @@ equal ignoring case is now taken too. The network's own spelling is then
 used for `WLC_SET_SSID` and as the PBKDF2 salt of the PMK, and the log says
 so without giving either name. The gen1 model joins a network whose name the
 record spells in capitals. `cisdump` answered -23 (unsupported).
+
+### Boot 97 (build 91): associated, then no frame received
+
+Taken by its own spelling (the name equal ignoring case), the network
+associated:
+
+- `SET_SSID` and `AUTH` succeeded, and so did `ASSOC`, `JOIN` and `LINK` up.
+- Flow ring 2 was created.
+- -64 dBm on channel 6.
+
+About 2 s later the access point deauthenticated us with reason 15, "4-way
+handshake timeout". Message 1 never reached the host. The receive
+completion ring's write index stayed at 0, and the firmware had taken all
+32 receive buffers before the join.
+
+From boot 98 the join logs, every 500 ms for 6 s:
+
+- the three completion write indices;
+- how many receive buffers the firmware has taken;
+- how many receive completions were read.
+
+It also logs the first six receive completions: type, id, status, length,
+offset, flags, and only the EtherType of the frame.

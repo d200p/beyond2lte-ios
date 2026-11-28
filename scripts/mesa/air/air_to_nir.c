@@ -2696,6 +2696,25 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
+   /* S10 port, boot 97: A VISIBLE FUNCTION TABLE. RenderBox's uber_fragment (the
+    * widgets and the Control Center's controls) takes one, `custom_fn`, for custom
+    * effects through Metal function pointers, and only when the function-constant
+    * predicate has_function_table is true. This frontend cannot call through a
+    * table, but the parameter costs nothing until a call reads it: when the
+    * predicate is false the block that calls is never entered (translate_body
+    * follows the folded branch) and the shader is whole; when it is true, the
+    * call itself is refused where it is made ("a call through a pointer"), which
+    * names the real reason. So the table is a value nobody may use.
+    */
+   if (md_key(node, "air.visible_function_table") >= 0) {
+      const char *vft = md_key_str(node, "air.arg_name");
+      air_note(c, "the visible function table %s is taken as absent: a call through it "
+                  "is refused where it is made", vft ? vft : "(unnamed)");
+      c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),
+                                                  air_nir_bit_size(c, t)));
+      return true;
+   }
+
    /* the one thing left that is not an error: an argument nothing reads */
    if (md_key(node, "air.arg_unused") >= 0) {
       c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),

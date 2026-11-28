@@ -13,12 +13,22 @@
  *   write-combined, as on non-coherent Linux: no cache maintenance anywhere.
  * - Jobs are synchronous in the kernel: when SUBMIT returns the chain is done,
  *   so every sync object is signaled at once and waits return immediately.
+ *   Boot 97: unless the kernel queues them (b2l_gpu_async, asked at open with
+ *   kB2LMaliJobWait). Then SUBMIT returns a sequence number at once, a sync
+ *   object a submit signals is PENDING on that number until the kernel says it
+ *   is done, waits sleep in the kernel without the lock, and WAIT_BO waits for
+ *   every chain submitted so far (Panfrost asks before the CPU touches a buffer
+ *   the GPU may still use, and before it reuses one from its cache). Nothing
+ *   may say "done" before it is: the Scion port saw GPU faults from exactly
+ *   that, a query answering "reached" while chains were still queued.
+ *   B2L_DRM_SYNC=1 keeps a process synchronous.
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +63,7 @@ extern kern_return_t IOConnectUnmapMemory64(io_connect_t c, uint32_t type, task_
 #define SYNC_FREE       0
 #define SYNC_UNSIGNALED 1
 #define SYNC_SIGNALED   2
+#define SYNC_PENDING    3               /* boot 97: signaled when chain sync_seq[h] is done */
 #define MAX_LOGGED      16
 
 struct bo {
@@ -79,8 +90,12 @@ static struct {
 	struct b2l_mali_props props;
 	struct bo bos[B2L_MALI_MAX_BOS + 1];
 	uint8_t *syncs;
+	uint64_t *sync_seq;             /* boot 97: the chain a PENDING sync object waits for */
 	uint32_t sync_capacity;
 	uint64_t jobs, faults;
+	bool async;                     /* boot 97: the kernel queues chains */
+	uint64_t last_seq, done_seq;    /* the last chain submitted; the last known done */
+	uint64_t waits, wait_us;        /* kernel waits made, and how long they slept */
 } drm = { .lock = PTHREAD_MUTEX_INITIALIZER, .anchor = -1 };
 
 /* One line in the kernel log, "B2L GPU UI: ..." (B2LMali log selector). */
@@ -139,6 +154,15 @@ b2l_drm_open(void)
 			return fail(ENODEV);
 		}
 		drm.connection = connection;
+		/* Boot 97: does the kernel queue chains? (seq 0, no wait: out[2]) */
+		const char *sync_only = getenv("B2L_DRM_SYNC");
+		uint64_t probe_in[2] = { 0, 0 }, probe_out[3] = { 0, 0, 0 };
+		uint32_t probe_count = 3;
+		drm.async = (sync_only == NULL || sync_only[0] != '1') &&
+		    IOConnectCallMethod(connection, kB2LMaliJobWait, probe_in, 2, NULL, 0, probe_out, &probe_count, NULL,
+		    NULL) == KERN_SUCCESS && probe_count == 3 && probe_out[2] != 0;
+		drm.done_seq = probe_out[0];
+		drm.last_seq = probe_out[0];
 	}
 	if (drm.anchor < 0) {
 		int p[2];
@@ -157,7 +181,8 @@ b2l_drm_open(void)
 		drm.anchor = p[0];
 		drm.dev = st.st_dev;
 		drm.ino = st.st_ino;
-		b2l_drm_note("libdrm: panfrost device open in pid %d, gpu 0x%x", getpid(), drm.props.gpu_id);
+		b2l_drm_note("libdrm: panfrost device open in pid %d, gpu 0x%x; job chains %s", getpid(), drm.props.gpu_id,
+		    drm.async ? "queued by the kernel (asynchronous)" : "run inside each submit");
 	}
 	fd = fcntl(drm.anchor, F_DUPFD_CLOEXEC, 0);
 	pthread_mutex_unlock(&drm.lock);
@@ -477,6 +502,14 @@ b2l_drm_munmap(void *addr, size_t length)
 	return munmap(addr, length);
 }
 
+static int64_t
+monotonic_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+
 /* Sync objects: binary, signaled by every (synchronous) submit. */
 
 static uint8_t *
@@ -491,16 +524,23 @@ sync_new(uint8_t state, uint32_t *handle)
 	for (uint32_t h = 1; h < drm.sync_capacity; h++) {
 		if (drm.syncs[h] == SYNC_FREE) {
 			drm.syncs[h] = state;
+			drm.sync_seq[h] = 0;
 			*handle = h;
 			return 0;
 		}
 	}
 	uint32_t capacity = drm.sync_capacity ? drm.sync_capacity * 2 : 256;
+	uint64_t *seqs = realloc(drm.sync_seq, capacity * sizeof(uint64_t));
+	if (seqs == NULL) {
+		return fail(ENOMEM);
+	}
+	drm.sync_seq = seqs;
 	uint8_t *grown = realloc(drm.syncs, capacity);
 	if (grown == NULL) {
 		return fail(ENOMEM);
 	}
 	memset(grown + drm.sync_capacity, SYNC_FREE, capacity - drm.sync_capacity);
+	memset(seqs + drm.sync_capacity, 0, (capacity - drm.sync_capacity) * sizeof(uint64_t));
 	uint32_t h = drm.sync_capacity ? drm.sync_capacity : 1;
 	drm.syncs = grown;
 	drm.sync_capacity = capacity;
@@ -519,16 +559,70 @@ sync_set(const uint32_t *handles, uint32_t count, uint8_t state)
 	}
 	for (uint32_t i = 0; i < count; i++) {
 		drm.syncs[handles[i]] = state;
+		drm.sync_seq[handles[i]] = 0;
 	}
 	return 0;
 }
 
-static int64_t
-monotonic_ns(void)
+/* Boot 97: the kernel's answer for chain `seq` after waiting at most timeout_us
+ * (0: just ask). Called WITHOUT the lock when it may sleep. */
+static uint64_t
+job_wait(uint64_t seq, uint64_t timeout_us)
 {
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+	uint64_t in[2] = { seq, timeout_us }, out[3] = { 0, 0, 0 };
+	uint32_t count = 3;
+	if (IOConnectCallMethod(drm.connection, kB2LMaliJobWait, in, 2, NULL, 0, out, &count, NULL, NULL) != KERN_SUCCESS ||
+	    count != 3) {
+		return 0;
+	}
+	return out[0];
+}
+
+/* With the lock: whether sync object h is signaled, a PENDING one by what is known done. */
+static bool
+sync_done(uint32_t h)
+{
+	if (drm.syncs[h] == SYNC_SIGNALED) {
+		return true;
+	}
+	if (drm.syncs[h] == SYNC_PENDING && drm.sync_seq[h] <= drm.done_seq) {
+		drm.syncs[h] = SYNC_SIGNALED;
+		return true;
+	}
+	return false;
+}
+
+/* With the lock, which it drops while the kernel waits: chain `target` done by
+ * the absolute monotonic deadline (or now, when it has passed)? */
+static bool
+chain_wait(uint64_t target, int64_t deadline)
+{
+	for (;;) {
+		if (target <= drm.done_seq) {
+			return true;
+		}
+		int64_t now = monotonic_ns();
+		uint64_t us = deadline <= now ? 0 : (uint64_t)((deadline - now) / 1000) + 1;
+		if (us > 60000000u) {
+			us = 60000000u;
+		}
+		pthread_mutex_unlock(&drm.lock);
+		int64_t began = monotonic_ns();
+		uint64_t done = job_wait(target, us);
+		int64_t slept = monotonic_ns() - began;
+		pthread_mutex_lock(&drm.lock);
+		drm.waits++;
+		drm.wait_us += (uint64_t)(slept / 1000);
+		if (done > drm.done_seq) {
+			drm.done_seq = done;
+		}
+		if (target <= drm.done_seq) {
+			return true;
+		}
+		if (us == 0 || monotonic_ns() >= deadline) {
+			return false;
+		}
+	}
 }
 
 /* Called with the lock held; drops it while waiting for another thread's submit. */
@@ -537,14 +631,19 @@ sync_wait(const uint32_t *handles, unsigned count, int64_t deadline, unsigned fl
 {
 	for (;;) {
 		unsigned done = 0, first_done = count;
+		uint64_t need_min = UINT64_MAX, need_max = 0;
 		for (unsigned i = 0; i < count; i++) {
 			uint8_t *s = sync_get(handles[i]);
 			if (s == NULL) {
 				return fail(ENOENT);
 			}
-			if (*s == SYNC_SIGNALED) {
+			if (sync_done(handles[i])) {
 				done++;
 				first_done = first_done < count ? first_done : i;
+			} else if (*s == SYNC_PENDING) {
+				uint64_t seq = drm.sync_seq[handles[i]];
+				need_min = seq < need_min ? seq : need_min;
+				need_max = seq > need_max ? seq : need_max;
 			}
 		}
 		bool all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
@@ -553,6 +652,13 @@ sync_wait(const uint32_t *handles, unsigned count, int64_t deadline, unsigned fl
 				*first = first_done < count ? first_done : 0;
 			}
 			return 0;
+		}
+		/* Boot 97: chains still queued: the kernel says when they are done. */
+		if (need_max != 0) {
+			if (!chain_wait(all ? need_max : need_min, deadline)) {
+				return fail(ETIME);
+			}
+			continue;
 		}
 		/* Nothing is ever in flight: only another thread's submit can signal. */
 		if (!(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT)) {
@@ -631,7 +737,11 @@ sync_query(uint32_t *handles, uint64_t *points, uint32_t count)
 		if (s == NULL) {
 			return fail(ENOENT);
 		}
-		points[i] = *s == SYNC_SIGNALED;
+		if (*s == SYNC_PENDING && !sync_done(handles[i])) {
+			uint64_t done = job_wait(0, 0);         /* (no sleep: the lock may stay held) */
+			drm.done_seq = done > drm.done_seq ? done : drm.done_seq;
+		}
+		points[i] = sync_done(handles[i]);
 	}
 	return 0;
 }
@@ -657,6 +767,7 @@ sync_transfer(uint32_t dst, uint32_t src)
 		return fail(ENOENT);
 	}
 	*d = *s;
+	drm.sync_seq[dst] = drm.sync_seq[src];
 	return 0;
 }
 
@@ -685,6 +796,11 @@ drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
 	}
 	pthread_mutex_lock(&drm.lock);
 	int ret = sync_get(handle) != NULL ? 0 : fail(ENOENT);
+	/* Boot 97: the file stands for "signaled", so what it stands for must be. */
+	if (ret == 0 && !sync_done(handle) && drm.syncs[handle] == SYNC_PENDING &&
+	    !chain_wait(drm.sync_seq[handle], INT64_MAX)) {
+		ret = fail(ETIME);
+	}
 	pthread_mutex_unlock(&drm.lock);
 	if (ret == 0) {
 		*sync_file_fd = signaled_fd();
@@ -965,6 +1081,32 @@ submit(struct drm_panfrost_submit *args)
 	}
 	uint64_t out[2] = { 0, 0 };
 	uint32_t count = 2;
+	if (drm.async) {
+		/* Boot 97: queued; the out sync object waits for its number. */
+		count = 1;
+		kern_return_t kr = IOConnectCallMethod(drm.connection, kB2LMaliJobQueue, in, 2, NULL, 0, out, &count, NULL,
+		    NULL);
+		if (kr != KERN_SUCCESS || count != 1) {
+			if (drm.faults++ < MAX_LOGGED) {
+				b2l_drm_note("libdrm: queueing jc=0x%llx refused kr=0x%x", (unsigned long long)args->jc, kr);
+			}
+			return fail(EIO);
+		}
+		drm.jobs++;
+		drm.last_seq = out[0];
+		if (drm.jobs <= CHAIN_LOGGED) {
+			chain_note(args, 0);
+		}
+		if (args->out_sync != 0) {
+			drm.syncs[args->out_sync] = SYNC_PENDING;
+			drm.sync_seq[args->out_sync] = out[0];
+		}
+		if (drm.jobs % 20000 == 0) {
+			b2l_drm_note("libdrm: %llu chains queued; %llu waits for them slept %llu ms", (unsigned long long)drm.jobs,
+			    (unsigned long long)drm.waits, (unsigned long long)(drm.wait_us / 1000));
+		}
+		return 0;
+	}
 	kern_return_t kr = IOConnectCallMethod(drm.connection, kB2LMaliJobSubmit, in, 2, NULL, 0, out, &count, NULL,
 	    NULL);
 	if (kr != KERN_SUCCESS) {
@@ -1020,8 +1162,17 @@ ioctl_locked(unsigned long request, void *arg)
 	}
 	case DRM_IOCTL_PANFROST_SUBMIT:
 		return submit(arg);
-	case DRM_IOCTL_PANFROST_WAIT_BO:
-		return bo_get(((struct drm_panfrost_wait_bo *)arg)->handle) != NULL ? 0 : fail(ENOENT);
+	case DRM_IOCTL_PANFROST_WAIT_BO: {
+		/* Boot 97: every chain submitted so far, by the absolute deadline (0: just ask). */
+		struct drm_panfrost_wait_bo *a = arg;
+		if (bo_get(a->handle) == NULL) {
+			return fail(ENOENT);
+		}
+		if (!drm.async || drm.last_seq <= drm.done_seq) {
+			return 0;
+		}
+		return chain_wait(drm.last_seq, a->timeout_ns) ? 0 : fail(a->timeout_ns <= 0 ? EBUSY : ETIMEDOUT);
+	}
 	case DRM_IOCTL_PANFROST_MADVISE: {
 		struct drm_panfrost_madvise *a = arg;
 		if (bo_get(a->handle) == NULL) {

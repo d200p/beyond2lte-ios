@@ -29,11 +29,18 @@ cross="$build/ios-arm64e.txt"
 # into one pair) wrote across a page boundary of an upload buffer and took
 # an alignment fault; the load/store pair pass is off, so every access to
 # such memory stays one aligned access that cannot cross a page.
+# Boot 97: both flags are gone. Every buffer-object page now lies in the DRAM
+# span (B2LMali's "pages outside the DRAM span ... 0 of 123868"), and XNU maps
+# a write-combined page there as Normal non-cacheable memory, where unaligned
+# and paired accesses are legal; the device-memory mappings boots 48 and 55
+# tripped over are no longer made. Inlined struct copies and descriptor
+# packing compiled byte by byte and one store at a time cost every draw.
+# b2l_memset.c stays for now: a fault would name a remaining device mapping.
 # -D_DARWIN_C_SOURCE (2026-11-16, Xcode 27.1): its SDK has <endian.h>, so Mesa's
 # u_endian.h tests BYTE_ORDER, which Darwin's headers hide where a file defines
 # _POSIX_C_SOURCE (flex's lexers do): program_lex.yy.c stopped the build with
 # "UTIL_ARCH_LITTLE_ENDIAN and/or UTIL_ARCH_BIG_ENDIAN were unset".
-flags="'-target', 'arm64e-apple-ios26.0', '-isysroot', '$sdk', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-mstrict-align', '-mllvm', '-aarch64-enable-ldst-opt=false', '-D_DARWIN_C_SOURCE', '-I$repo/scripts/mesa/include'"
+flags="'-target', 'arm64e-apple-ios26.0', '-isysroot', '$sdk', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-D_DARWIN_C_SOURCE', '-I$repo/scripts/mesa/include'"
 cat > "$cross" <<EOF
 [binaries]
 c = '$cc'

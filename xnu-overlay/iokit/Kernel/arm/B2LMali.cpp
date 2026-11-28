@@ -153,6 +153,8 @@ extern "C" pmap_t get_task_pmap(task_t task);
  * 50 ms the cores went off and on (power-up and whole TLB flush) nearly every
  * frame; 500 ms keeps them on while the phone is in use. */
 #define B2L_RT_IDLE_MS         500
+/* Boot 97: job chains queued at most when b2l_gpu_async is on. */
+#define B2L_JOB_QUEUE          256
 #define B2L_MALI_VA_LOG2       48              /* the whole GPU address space, for a full TLB flush */
 #define B2L_MALI_LOCK_MIN_LOG2 15              /* the smallest region AS LOCK takes */
 #define B2L_RT_BO_VA           0xa0000000ull   /* buffer objects: after the draw client's buffers, */
@@ -327,6 +329,31 @@ private:
 	void boSurfacesClean(bool before);
 	unsigned boSurfaces;            /* imported surfaces alive */
 	IOReturn jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out);
+	/*
+	 * Boot 97: ASYNCHRONOUS JOB CHAINS (boot argument b2l_gpu_async, on by
+	 * default). Panfrost's submit ran its chain to the end inside the call, so
+	 * backboardd's render thread sat out every GPU job: about 9 s of draw_vbo
+	 * in 600 command buffers was waiting. A submit now appends to a queue and
+	 * returns a sequence number; queueMain runs the chains in order, each under
+	 * runtimeLock exactly as jobSubmit always ran it, so page tables and buffer
+	 * objects still change only while the GPU is idle. A wait (libdrm's sync
+	 * objects and WAIT_BO) sleeps until a number is done, outside runtimeLock.
+	 * Freeing a buffer object, or a client going away, first waits for every
+	 * chain queued until then, which may still use its memory.
+	 */
+	IOLock *queueLock;
+	struct queuedJob {
+		uint64_t jc, requirements, seq;
+	} jobQueueRing[B2L_JOB_QUEUE];
+	uint64_t queueHead, queueTail;          /* chains taken and put, counted */
+	uint64_t queuedSeq, doneSeq;            /* the last chain queued, the last one done */
+	uint32_t doneStatus[B2L_JOB_QUEUE];     /* by sequence number modulo B2L_JOB_QUEUE */
+	uint64_t queueMax, queueFullWaits, queueDrains;
+	bool asyncJobs;
+	static void queueMain(void *owner, wait_result_t result);
+	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
+	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out);
+	void jobDrain();
 	IOReturn clientBegin(bool draw);
 	void clientEnd(bool draw, void *owner);
 public:
@@ -2237,6 +2264,127 @@ B2LMali::clientBegin(bool draw)
 	return kIOReturnSuccess;
 }
 
+/* Boot 97: the queue's runner. One chain at a time, in order, under runtimeLock. */
+void
+B2LMali::queueMain(void *owner, wait_result_t result __unused)
+{
+	B2LMali *self = (B2LMali *)owner;
+	for (;;) {
+		IOLockLock(self->queueLock);
+		while (self->queueHead == self->queueTail) {
+			IOLockSleep(self->queueLock, &self->queueTail, THREAD_UNINT);
+		}
+		struct queuedJob job = self->jobQueueRing[self->queueHead % B2L_JOB_QUEUE];
+		self->queueHead++;
+		IOLockWakeup(self->queueLock, &self->queueHead, false);         /* room for a waiting submit */
+		IOLockUnlock(self->queueLock);
+
+		uint64_t out[2] = { 0, 0 };
+		IOLockLock(self->runtimeLock);
+		IOReturn ret = self->jobSubmit(job.jc, job.requirements, out);
+		IOLockUnlock(self->runtimeLock);
+		const uint32_t status = ret == kIOReturnSuccess ? (uint32_t)out[0] : 0xffffffffu;
+		if (ret != kIOReturnSuccess) {
+			static unsigned said;
+			if (said++ < 8) {
+				b2l_diag_record("B2L GPU QUEUE: chain %llu (jc 0x%llx) not run: 0x%x\n", job.seq, job.jc, ret);
+			}
+		}
+
+		IOLockLock(self->queueLock);
+		self->doneSeq = job.seq;
+		self->doneStatus[job.seq % B2L_JOB_QUEUE] = status;
+		IOLockWakeup(self->queueLock, &self->doneSeq, false);
+		const bool note = job.seq % 5000 == 0;
+		const uint64_t most = self->queueMax, full = self->queueFullWaits, drains = self->queueDrains;
+		self->queueMax = 0;
+		IOLockUnlock(self->queueLock);
+		if (note) {
+			b2l_diag_record("B2L GPU QUEUE: %llu chains so far; in the last 5000 at most %llu waiting at once, %llu "
+			    "submits waited for room, %llu buffer frees or closes waited for the queue\n", job.seq, most, full,
+			    drains);
+		}
+	}
+}
+
+IOReturn
+B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
+{
+	if (jc == 0 || (requirements & ~(uint64_t)(B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH))) {
+		return kIOReturnBadArgument;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");        /* the client's write-combined stores, from its own CPU */
+	IOLockLock(queueLock);
+	while (queueTail - queueHead >= B2L_JOB_QUEUE) {
+		queueFullWaits++;
+		IOLockSleep(queueLock, &queueHead, THREAD_UNINT);
+	}
+	struct queuedJob *job = &jobQueueRing[queueTail % B2L_JOB_QUEUE];
+	job->jc = jc;
+	job->requirements = requirements;
+	job->seq = ++queuedSeq;
+	*seq = job->seq;
+	queueTail++;
+	if (queueTail - queueHead > queueMax) {
+		queueMax = queueTail - queueHead;
+	}
+	IOLockWakeup(queueLock, &queueTail, true);
+	IOLockUnlock(queueLock);
+	return kIOReturnSuccess;
+}
+
+/* Until chain `seq` is done or timeoutUS has passed (0: just ask): out[0] the last
+ * chain done, out[1] that chain's status when it is known, out[2] whether chains
+ * are queued at all (libdrm asks with seq 0 when it opens). */
+void
+B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out)
+{
+	uint64_t deadline = 0;
+	if (timeoutUS != 0) {
+		clock_interval_to_deadline((uint32_t)(timeoutUS < 60000000ull ? timeoutUS : 60000000ull), kMicrosecondScale,
+		    &deadline);
+	}
+	IOLockLock(queueLock);
+	while (doneSeq < seq && timeoutUS != 0) {
+		assert_wait_deadline((event_t)&doneSeq, THREAD_UNINT, deadline);
+		IOLockUnlock(queueLock);
+		wait_result_t waited = thread_block(THREAD_CONTINUE_NULL);
+		IOLockLock(queueLock);
+		if (waited == THREAD_TIMED_OUT) {
+			break;
+		}
+	}
+	out[0] = doneSeq;
+	out[1] = seq != 0 && doneSeq >= seq && doneSeq - seq < B2L_JOB_QUEUE ? doneStatus[seq % B2L_JOB_QUEUE] : 0;
+	out[2] = asyncJobs;
+	IOLockUnlock(queueLock);
+}
+
+/* Every chain queued until now done: before memory a chain may use goes away. */
+void
+B2LMali::jobDrain()
+{
+	if (!asyncJobs) {
+		return;
+	}
+	IOLockLock(queueLock);
+	const uint64_t last = queuedSeq;
+	const bool busy = doneSeq < last;
+	if (busy) {
+		queueDrains++;
+	}
+	IOLockUnlock(queueLock);
+	for (unsigned tries = 0; busy && tries < 30; tries++) {
+		uint64_t out[3];
+		jobWait(last, 1000000, out);
+		if (out[0] >= last) {
+			return;
+		}
+		b2l_diag_record("B2L GPU QUEUE: still waiting for chain %llu (done %llu) after %u s\n", last, out[0],
+		    tries + 1);
+	}
+}
+
 void
 B2LMali::clientEnd(bool draw, void *owner)
 {
@@ -2282,6 +2430,7 @@ IOReturn
 B2LMaliUserClient::clientClose(void)
 {
 	if (opened) {
+		owner->jobDrain();
 		IOLockLock(owner->runtimeLock);
 		owner->clientEnd(clientType == B2L_MALI_CLIENT_DRAW, this);
 		IOLockUnlock(owner->runtimeLock);
@@ -2501,6 +2650,32 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		return kIOReturnSuccess;
 	}
 
+	/* Boot 97: the queue's selectors take no runtimeLock: the runner holds it
+	 * while a chain runs, and a wait must not keep it from running. */
+	if (selector == kB2LMaliJobWait) {
+		if (args->scalarInputCount != 2 || args->scalarOutputCount != 3) {
+			return kIOReturnBadArgument;
+		}
+		if (owner->queueLock == NULL) {
+			args->scalarOutput[0] = args->scalarOutput[1] = args->scalarOutput[2] = 0;
+			return kIOReturnSuccess;
+		}
+		owner->jobWait(args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
+		return kIOReturnSuccess;
+	}
+	if (selector == kB2LMaliJobQueue) {
+		if (args->scalarInputCount != 2 || args->scalarOutputCount != 1) {
+			return kIOReturnBadArgument;
+		}
+		if (!owner->asyncJobs || !opened || clientType != B2L_MALI_CLIENT_BO) {
+			return kIOReturnNotReady;
+		}
+		return owner->jobQueue(args->scalarInput[0], args->scalarInput[1], &args->scalarOutput[0]);
+	}
+	if (selector == kB2LMaliBoFree) {
+		owner->jobDrain();
+	}
+
 	IOReturn ret = kIOReturnUnsupported;
 	uint64_t asked = B2LMali::nowNS();
 	IOLockLock(owner->runtimeLock);
@@ -2639,6 +2814,20 @@ B2LMali::start(IOService *provider)
 		return false;
 	}
 	thread_t thread;
+	int async = 1;
+	PE_parse_boot_argn("b2l_gpu_async", &async, sizeof(async));
+	queueLock = async ? IOLockAlloc() : NULL;
+	if (queueLock != NULL) {
+		retain();
+		if (kernel_thread_start(&B2LMali::queueMain, this, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+			asyncJobs = true;
+		} else {
+			release();
+		}
+	}
+	b2l_diag_record("B2L GPU: job chains %s\n", asyncJobs ? "queued and run by a thread of their own (b2l_gpu_async)" :
+	    "run inside each submit (synchronous)");
 	retain();
 	if (kernel_thread_start(&B2LMali::threadMain, this, &thread) != KERN_SUCCESS) {
 		release();

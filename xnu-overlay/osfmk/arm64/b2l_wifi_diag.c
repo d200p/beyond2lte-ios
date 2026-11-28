@@ -1909,6 +1909,10 @@ struct wifi_join_state {
     unsigned events, msg1, msg2, msg3, msg4, mic_bad, eapol_other, unwrap_bad, msg4_tx;
     unsigned flow_asked, flow_done, flow_status, flow_ok, tx_w, tx_seen, tx_done, tx_bad;
     uint32_t rx_read, rx_next;
+    /* boot 97: associated, then nothing received and a deauthentication for
+     * a 4-way handshake timeout: every item read off the receive completion
+     * ring, how many were receive completions, and the first few described */
+    unsigned rx_items, rx_cmplt, rx_described;
     unsigned keyed, before_keys, frames, arp, ipv4, ipv6, other, offer;
     uint32_t xid;
 };
@@ -2032,7 +2036,23 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         for (; j->rx_read != rx_w; j->rx_read = (j->rx_read + 1) % wifi_rings[4].items) {
             const uint8_t *c = wifi_host + wifi_rings[4].offset + wifi_rings[4].size * j->rx_read;
             const uint32_t id = wifi_le32(c + 4);
+            j->rx_items++;
+            if (j->rx_described < 6) {
+                /* type, request id, status, length, offset and flags; of the frame only its EtherType */
+                const unsigned dlen = c[14] | c[15] << 8, doff = c[16] | c[17] << 8;
+                unsigned ethertype = 0;
+                if (c[0] == 0x12 && id >= 0x100u && id < 0x100u + WIFI_RXBUFS && dlen >= 14 &&
+                    doff + dlen <= WIFI_RXBUF_BYTES) {
+                    const uint8_t *f = wifi_host + WIFI_HOST_RXBUF + WIFI_RXBUF_BYTES * (id - 0x100u) + doff;
+                    ethertype = (unsigned)(f[12] << 8 | f[13]);
+                }
+                j->rx_described++;
+                wlog("mode 23: receive completion %u: type %#x id %#x status %u length %u offset %u flags %#x; "
+                    "EtherType %#x\n", j->rx_items, c[0], id, (unsigned)(c[8] | c[9] << 8), dlen, doff,
+                    (unsigned)(c[18] | c[19] << 8), ethertype);
+            }
             if (c[0] != 0x12 || id < 0x100u || id >= 0x100u + WIFI_RXBUFS) continue;   /* MSG_TYPE_RX_CMPLT */
+            j->rx_cmplt++;
             const unsigned k = id - 0x100u, len = c[14] | c[15] << 8, off = c[16] | c[17] << 8;
             if (len >= 14 && off + len <= WIFI_RXBUF_BYTES)
                 wifi_join_rx(j, wifi_host + WIFI_HOST_RXBUF + WIFI_RXBUF_BYTES * k + off, len);
@@ -2470,6 +2490,17 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         }
         if (j.msg4 && j.tx_done >= j.msg4_tx) break;
         if (j.deauth || j.set_ssid > 1 || j.link == -1) break;
+        if (waited % 500 == 0 && waited <= 6000) {
+            /* boot 97: what the rings do while the network should be sending message 1 */
+            uint32_t rx_taken = 0;
+            uint64_t now_deadline;
+            clock_interval_to_deadline(2000, NSEC_PER_MSEC, &now_deadline);
+            if (wifi_bp_read(regions, info[2] + 4, &rx_taken, now_deadline)) goto out;
+            wlog("mode 23: at %u ms: link %s; completion writes %u %u %u; receive buffers taken %u of %u posted; "
+                "receive completions read %u (%u of them frames)\n", waited, j.link == 1 ? "up" : j.link ? "down" :
+                "not reported", last->d2h_write[0], last->d2h_write[1], last->d2h_write[2], rx_taken,
+                j.rx_next % wifi_rings[1].items, j.rx_items, j.rx_cmplt);
+        }
         delay_for_interval(20, NSEC_PER_MSEC);
     }
     wlog("mode 23: after %u ms: SET_SSID %s, link %s; 4-way messages 1 x%u, 2 x%u, 3 x%u (MIC failures %u), "
