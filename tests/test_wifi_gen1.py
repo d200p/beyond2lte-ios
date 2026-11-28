@@ -431,6 +431,17 @@ static void iovar15(uint32_t value) {
     } else if (cmd == 262 && !strcmp(input, "sup_wpa")) {
         static const uint32_t one = 1;
         assert(mode >= 21 && length == 32); data = &one; resp = 4;
+    } else if (cmd == 262 && !strcmp(input, "cisdump")) {
+        /* boot 95: a CIS with the chip's address (never logged), the board type and revision */
+        static uint8_t cis[48];
+        static const uint8_t rw[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x05, 0, 0 };     /* 1280 bytes from 0 */
+        assert(mode >= 21 && length == 2048 && !memcmp(input + 8, rw, 12));
+        memset(cis, 0, sizeof(cis));
+        cis[0] = 0x80; cis[1] = 7; cis[2] = 0x19; memcpy(cis + 3, firmware_chip_mac, 6);
+        cis[9] = 0x80; cis[10] = 3; cis[11] = 0x1b; cis[12] = 0x8f; cis[13] = 0x08;
+        cis[14] = 0x80; cis[15] = 3; cis[16] = 0x02; cis[17] = 0x00; cis[18] = 0x13;
+        cis[19] = 0xff;
+        data = cis; resp = sizeof(cis);
     } else if (cmd == 217) {
         /* mode 20: WLC_GET_VALID_CHANNELS, a wl_uint32_list_t; in, its room */
         static const uint32_t valid[22] = { 21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
@@ -2095,6 +2106,20 @@ int main(void) {
     /* S10 port, mode 23: the join, the 4-way handshake, the keys, a DHCP offer, leaving. Fault 1: message 3's
      * MIC is wrong; no keys. Then no record, and a record whose digest is wrong. Fault 4: the network hides its
      * name and answers only the directed escan, then joins; fault 5: it never answers, no join. */
+    {   /* boot 95: the name verdicts on their own */
+        unsigned v[4];
+        const uint8_t *rec = (const uint8_t *)"ModelNet";
+        wifi_name_verdicts((const uint8_t *)"modelnet", 8, rec, 8, v);
+        assert(v[0] && v[1] && v[2] && v[3]);
+        wifi_name_verdicts((const uint8_t *)"ModelNet ", 9, rec, 8, v);
+        assert(!v[0] && !v[1] && v[2] && v[3]);
+        wifi_name_verdicts((const uint8_t *)"ModelNet-5G", 11, rec, 8, v);
+        assert(!v[0] && !v[1] && !v[2] && v[3]);
+        wifi_name_verdicts((const uint8_t *)"Otherwise", 8, rec, 8, v);
+        assert(v[0] && !v[1] && !v[2] && !v[3]);
+        wifi_name_verdicts((const uint8_t *)"", 0, rec, 8, v);
+        assert(!v[0] && !v[1] && !v[2] && !v[3]);
+    }
     for (unsigned fault = 0; fault <= 5; fault++) {
         mode = 23;
         reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
@@ -2116,6 +2141,14 @@ int main(void) {
             continue;
         }
         assert(strstr(logs, "private join record verified (a network to join; its name and password are never logged)\n"));
+        assert(strstr(logs, "private join record: the name has only ASCII, no space at either end\n"));
+        assert(strstr(logs, "mode 21: OTP (cisdump, 48 bytes, 3 tuples): board type 0x88f, revision 0x1300\n"));
+        /* boot 95: each new network against the record's name, verdicts only */
+        assert(strstr(logs, fault == 4 || fault == 5 ?
+            "mode 23: network 1 (channel 1, RSSI -40 dBm, hidden) against the record's name: another length, not equal "
+            "ignoring case, not equal ignoring end spaces, no similar start\n" :
+            "mode 23: network 1 (channel 1, RSSI -40 dBm, named) against the record's name: same length, equal ignoring "
+            "case, equal ignoring case and end spaces, a similar start\n"));
         if (fault == 4 || fault == 5) {
             assert(strstr(logs, "mode 23: directed active escan for the record's network (its name in the probe "
                 "requests, never in the log) set: status 0\n") && escans18 == 4);

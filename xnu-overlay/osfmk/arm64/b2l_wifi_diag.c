@@ -268,6 +268,14 @@ wifi_firmware_input(uint32_t mode)
     if (join && clm) {
         wifi_join = join;
         wlog("private join record verified (a network to join; its name and password are never logged)\n");
+        /* Boot 95: the network was not heard although the phone was near its
+         * router. Two verdicts about the name, never the name: bytes outside
+         * ASCII (an editor's encoding may differ from the router's) and
+         * spaces at either end. */
+        unsigned high = 0, ends = join[12] == ' ' || join[12 + join[8] - 1] == ' ';
+        for (unsigned i = 0; i < join[8]; i++) high |= join[12 + i] >= 0x80;
+        wlog("private join record: the name has %s, %s\n", high ? "bytes outside ASCII" : "only ASCII",
+            ends ? "a space at an end" : "no space at either end");
     }
     return 0;
 }
@@ -1638,12 +1646,74 @@ struct wifi_scan {
     unsigned named, hidden;             /* mode 21: networks with a name or without (never the name) */
     /* mode 23: the network the private record names, compared in memory */
     unsigned target, target_chanspec, target_rsn_len, directed;  /* directed: asked by name (boot 94) */
+    unsigned compared;                  /* boot 95: networks compared with the record's name, as verdicts */
     int target_rssi;
     uint8_t target_bssid[6], target_rsn[64];
     int rssi_min, rssi_max;
     uint32_t final_status, channels[8];
     uint8_t seen[48][6];
 };
+
+/* Boot 95: the board type and revision the module's OTP carries, from a
+ * "cisdump" answer: CIS tuples (tag, length, data) up to 0xff, perhaps after
+ * a header, so the walk is tried from 0, 4, 8 and 12. Only Broadcom's HNBU
+ * tuples (0x80) for the board type (0x1b) and revision (0x02) are read; the
+ * address tuple (0x19) and the rest are passed over and never kept. 1: a
+ * well-formed chain with at least one of the two. */
+static int
+wifi_cis_board(const uint8_t *a, unsigned n, unsigned *type, unsigned *rev, unsigned *tuples)
+{
+    static const unsigned starts[4] = { 0, 4, 8, 12 };
+    for (unsigned k = 0; k < 4; k++) {
+        unsigned p = starts[k], count = 0, t = 0, r = 0, ok = 0;
+        int have_t = 0, have_r = 0;
+        while (p < n) {
+            const unsigned tag = a[p];
+            if (tag == 0xff) { ok = count > 0; break; }
+            if (tag == 0x00) { p++; continue; }
+            if (p + 2 > n || p + 2u + a[p + 1] > n) break;
+            const unsigned len = a[p + 1];
+            if (tag == 0x80 && len >= 3 && a[p + 2] == 0x1b) { t = a[p + 3] | (unsigned)a[p + 4] << 8; have_t = 1; }
+            if (tag == 0x80 && len >= 3 && a[p + 2] == 0x02) { r = a[p + 3] | (unsigned)a[p + 4] << 8; have_r = 1; }
+            count++;
+            p += 2 + len;
+        }
+        if (ok && (have_t || have_r)) {
+            *type = have_t ? t : 0;
+            *rev = have_r ? r : 0;
+            *tuples = count;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint8_t
+wifi_lower(uint8_t c)
+{
+    return c >= 'A' && c <= 'Z' ? (uint8_t)(c + 32) : c;
+}
+
+/* Boot 95: how one network's name compares with the record's, as verdicts
+ * only (never a name, a length or an address): the same length, equal
+ * ignoring case, equal ignoring case and spaces at the ends, a similar start
+ * (at least 4 bytes and half the shorter name, ignoring case). */
+static void
+wifi_name_verdicts(const uint8_t *a, unsigned n, const uint8_t *b, unsigned m, unsigned v[4])
+{
+    unsigned a0 = 0, a1 = n, b0 = 0, b1 = m, prefix = 0;
+    while (a0 < a1 && a[a0] == ' ') a0++;
+    while (a1 > a0 && a[a1 - 1] == ' ') a1--;
+    while (b0 < b1 && b[b0] == ' ') b0++;
+    while (b1 > b0 && b[b1 - 1] == ' ') b1--;
+    v[0] = n == m;
+    v[1] = n == m && n != 0;
+    for (unsigned i = 0; v[1] && i < n; i++) v[1] = wifi_lower(a[i]) == wifi_lower(b[i]);
+    v[2] = a1 - a0 == b1 - b0 && a1 > a0;
+    for (unsigned i = 0; v[2] && i < a1 - a0; i++) v[2] = wifi_lower(a[a0 + i]) == wifi_lower(b[b0 + i]);
+    while (prefix < n && prefix < m && wifi_lower(a[prefix]) == wifi_lower(b[prefix])) prefix++;
+    v[3] = prefix >= 4 && 2 * prefix >= (n < m ? n : m);
+}
 
 static void
 wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
@@ -1679,6 +1749,16 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
         if (bi[18] != 0) s->named++;        /* wl_bss_info_t SSID_len: counted, the name never read */
         else s->hidden++;
         s->networks_5g += band[0] != '2';
+        if (wifi_join && s->compared < 16) {
+            unsigned v[4];
+            s->compared++;
+            wifi_name_verdicts(bi + 19, bi[18] <= 32 ? bi[18] : 32, wifi_join + 12, wifi_join[8], v);
+            wlog("mode 23: network %u (channel %u, RSSI %d dBm, %s) against the record's name: %s, %s, %s, %s\n",
+                s->networks, channel, rssi, bi[18] ? "named" : "hidden", v[0] ? "same length" : "another length",
+                v[1] ? "equal ignoring case" : "not equal ignoring case",
+                v[2] ? "equal ignoring case and end spaces" : "not equal ignoring end spaces",
+                v[3] ? "a similar start" : "no similar start");
+        }
     }
     if (wifi_join && bi[18] == wifi_join[8] && !memcmp(bi + 19, wifi_join + 12, wifi_join[8]) &&
         (!s->target || rssi > s->target_rssi)) {
@@ -2708,6 +2788,27 @@ wifi_host_scan(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         if (r) return r < 0 ? -1 : 0;
         wlog("mode 21: in-firmware supplicant: %s; sup_wpa (status %d): %u\n", idsup ? "listed (idsup)" : "not listed",
             status, status == 0 && bytes >= 4 ? wifi_le32(answer) : 0);
+        /* Boot 95: every network was weak (-69 dBm at best) although the phone
+         * was near its router. Samsung's DHD picks the NVRAM for the module
+         * fitted from its OTP ("cisdump", cis_rw_t source 0, offset 0, 1280
+         * bytes); the one attached is semco CS01 (board type 0x088f), and
+         * murata 1RH (0x0891) is the other for this revision. Only the board
+         * type and revision are logged. */
+        r = wifi_host_repost(regions, info, last, *next, 9);
+        if (r < 0) return -1;
+        *next += (unsigned)r;
+        uint8_t cisrw[12];
+        memset(cisrw, 0, sizeof(cisrw));
+        wifi_put(cisrw + 8, 1280, 4);
+        r = wifi_host_var(regions, info, d2h_mb, last, "mode 21", (*next)++, 262, "cisdump", cisrw, sizeof(cisrw),
+            2048, WIFI_HOST_IOVAR_IN + 0x600u, &answer, &bytes, &status);
+        if (r) return r < 0 ? -1 : 0;
+        unsigned btype = 0, brev = 0, tuples = 0;
+        if (status == 0 && wifi_cis_board(answer, bytes, &btype, &brev, &tuples))
+            wlog("mode 21: OTP (cisdump, %u bytes, %u tuples): board type %#x, revision %#x\n", bytes, tuples, btype,
+                brev);
+        else
+            wlog("mode 21: OTP (cisdump, status %d, %u bytes): no board type or revision found\n", status, bytes);
     }
     /* wl_escan_params_t (ESCAN_REQ_VERSION 1) or wl_escan_params_v2_t (2):
      * version, action, sync_id, then the scan parameters at 8. Version 1's

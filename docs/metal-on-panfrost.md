@@ -1117,3 +1117,31 @@ logs:
 - who reads its properties (`serializeProperties`), and how often between
   two changes;
 - what `messageClients` answered.
+
+### Boot 95 (build 89): modules read once
+
+The user found the swipe from the lock screen much faster. The gap after the
+first swipe was 1499 ms, against 6662 ms in boot 94. In it:
+
+- 15 functions were made in 25 ms.
+- 15 pipelines were made in 1372 ms.
+- The 19 variants of `fixed_frag_lph_cph` took 1129 ms of AIR translation in
+  all (4706 ms in boot 94), about 60 ms each instead of about 250.
+- Each module was read once (the largest, `fixed_frag_lph_cpf`, 113792 bytes
+  of bitcode, in 65 ms) and then reused more than 200 times.
+
+There was no crash and no GPU fault. On the first start of a build the disk
+cache is still empty: Panfrost compiled the first uber fragment shader in
+21.5 s.
+
+Battery: powerd registered interest, received all 11 messages (result 0) and
+read the properties after each change. Even so, iOS's level fell but never
+rose on a charger. The strings of 23G90's powerd show that it reads keys the
+source did not publish: `AppleRawExternalConnected`, `ChargerData`
+(`NotChargingReason`) and `AdapterDetails` (`FamilyCode`, `Watts`). They are
+now published:
+
+- the raw connection;
+- `NotChargingReason` 0, with the charging current and voltage;
+- while a charger is connected, a dedicated USB charging port of 10 W
+  (family code `0xe0004004`), and family code 0 otherwise.

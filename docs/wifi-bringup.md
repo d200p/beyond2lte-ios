@@ -1134,3 +1134,24 @@ the parameters once the request is sent, and only "answered" or "did not
 answer" is logged. The gen1 model adds two cases. In one, a hidden network
 answers only the directed escan and the join completes. In the other, it
 never answers and there is no join.
+
+### Boot 95 (build 89): nothing answered the directed escan
+
+The directed escan got no results at all. The user says the network is dual
+band, the phone was not far from the router, and the name in the record is
+right. The strongest network heard was -69 dBm.
+
+Mode 23 now logs, for each new network, how its name compares with the
+record's. These are verdicts only:
+
+- same length;
+- equal ignoring case;
+- equal ignoring case and spaces at the ends;
+- a similar start.
+
+It also logs whether the record's name has bytes outside ASCII or a space at
+either end. Mode 21 reads the module's OTP (`cisdump`, the way Samsung's DHD
+chooses an NVRAM) and logs its board type and revision. The NVRAM attached
+is semco CS01 (`0x088f`/`0x1300`). Murata 1RH es43 (`0x0891`/`0x1101`) is the
+other B1 NVRAM in the vendor image. The two differ only in RF calibration
+(PA parameters, RSSI deltas, per-rate power), 119 keys in all.

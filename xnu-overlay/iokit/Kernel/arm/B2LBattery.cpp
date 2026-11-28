@@ -37,6 +37,8 @@ class AppleSmartBattery : public IOPMPowerSource {
 	OSDeclareDefaultStructors(AppleSmartBattery);
 	void setNumber(const char *key, int64_t value, unsigned bits = 32);
 	void setBool(const char *key, bool value);
+	void setPSObject(const char *key, OSObject *value);
+	static void dictNumber(OSDictionary *d, const char *key, int64_t value);
 	/* Boot 94: iOS still showed the 59 % read at publication while this
 	 * read 60, then 61, up to 100 %, with UpdateTime moving. Who reads the
 	 * properties, who registered for the messages, and what messageClients
@@ -145,7 +147,50 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	clock_usec_t usecs = 0;
 	clock_get_calendar_microtime(&secs, &usecs);
 	setNumber("UpdateTime", (int64_t)secs, 64);
+	/* Boot 95: powerd registered, got every message and read the
+	 * properties after each change, and iOS's level still fell but never
+	 * rose on a charger: iOS did not take it for one. powerd (23G90) reads
+	 * AppleRawExternalConnected, ChargerData's NotChargingReason and
+	 * AdapterDetails' FamilyCode and Watts, none of which this published.
+	 * The charger's input is not measured, so the adapter is a dedicated
+	 * USB charging port (kIOPSFamilyCodeUSBChargingPortDedicated) of 10 W
+	 * while one is connected, and FamilyCode 0 (disconnected) otherwise. */
+	setBool("AppleRawExternalConnected", s->external);
+	OSDictionary *charger = OSDictionary::withCapacity(3);
+	if (charger) {
+		dictNumber(charger, "NotChargingReason", 0);
+		dictNumber(charger, "ChargingCurrent", s->charging && s->avg_milliamps > 0 ? s->avg_milliamps : 0);
+		dictNumber(charger, "ChargingVoltage", s->millivolts);
+		setPSObject("ChargerData", charger);
+		charger->release();
+	}
+	OSDictionary *adapter = OSDictionary::withCapacity(3);
+	if (adapter) {
+		dictNumber(adapter, "FamilyCode", s->external ? (int64_t)(int32_t)0xe0004004u : 0);
+		dictNumber(adapter, "Watts", s->external ? 10 : 0);
+		adapter->setObject("IsWireless", kOSBooleanFalse);
+		setPSObject("AdapterDetails", adapter);
+		adapter->release();
+	}
 	updateStatus();
+}
+
+void
+AppleSmartBattery::dictNumber(OSDictionary *d, const char *key, int64_t value)
+{
+	OSNumber *n = OSNumber::withNumber((unsigned long long)value, 32);
+	if (n) {
+		d->setObject(key, n);
+		n->release();
+	}
+}
+
+void
+AppleSmartBattery::setPSObject(const char *key, OSObject *value)
+{
+	const OSSymbol *k = OSSymbol::withCString(key);
+	if (k) setPSProperty(k, value);
+	OSSafeReleaseNULL(k);
 }
 
 void
