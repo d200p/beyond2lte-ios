@@ -3401,6 +3401,34 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return false;
          if (pc->num_components != 1)
             return air_error(c, "instruction: a vector select between pointers");
+         /* S10 port, boot 96: TWO PLACES IN ONE BUFFER. RenderBox's uber_vertex
+          * and uber_fragment (the widgets, and the Control Center's controls)
+          * binary-search a buffer: a pointer stepped round a loop, each turn
+          * `select`ed between itself and a GEP from it, and phied back. A choice
+          * of pointers cannot cross a phi (resolve_pointer_phi), but one
+          * resource at either of two offsets is one pointer whose OFFSET is
+          * chosen, and an offset is a 32-bit value that a phi's register can
+          * carry. Memory only: a texture or a sampler is a handle, not an
+          * offset. The pointee is the first side's, as LLVM's `select` of two
+          * opaque pointers has one type; loads and GEPs carry their own.
+          */
+         if (pa->kind == AIR_VAL_PTR && pb->kind == AIR_VAL_PTR &&
+             pa->ptr.class == pb->ptr.class && pa->ptr.binding == pb->ptr.binding &&
+             !pa->ptr.is_image && !pb->ptr.is_image &&
+             (pa->ptr.class == AIR_PTR_UBO || pa->ptr.class == AIR_PTR_SSBO ||
+              pa->ptr.class == AIR_PTR_SHARED || pa->ptr.class == AIR_PTR_SCRATCH ||
+              pa->ptr.class == AIR_PTR_CONSTANT_DATA)) {
+            if (same_ptr(&pa->ptr, &pb->ptr)) {
+               air_set(c, &in->base, pa);
+               return true;
+            }
+            struct air_ptr chosen = pa->ptr;
+            nir_def *oa = pa->ptr.offset ? pa->ptr.offset : nir_imm_int(&c->b, 0);
+            nir_def *ob = pb->ptr.offset ? pb->ptr.offset : nir_imm_int(&c->b, 0);
+            chosen.offset = nir_bcsel(&c->b, pc, oa, ob);
+            air_set(c, &in->base, air_val_ptr(c, chosen));
+            return true;
+         }
          air_set(c, &in->base, air_val_ptr_select(c, pc, pa, pb));
          return true;
       }

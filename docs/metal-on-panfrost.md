@@ -1161,3 +1161,20 @@ buffers, and `linear_collect` filled at most 16 of them per command buffer
 (`LINEAR_MAX`). The others kept what the buffer held when their texture was
 made. The limit is now 1024. The 600-buffer summary gives how many textures
 went past it and the most that one command buffer used.
+
+#### Widgets and Control Center controls: a pointer chosen in one buffer
+
+The Control Center's gallery offered only two controls. Controls are drawn
+by WidgetRenderer like widgets, and its `uber_vertex` + `uber_fragment`
+pipeline was refused: "a phi of pointers one of whose operands is itself a
+pointer chosen at run time".
+
+RenderBox's path vertex functions (exterior, interior, edges, distance) and
+a gradient-stop lookup in `uber_fragment` do the same thing: they
+binary-search one device buffer. A pointer is stepped round a loop, each
+turn `select`ed between itself and a GEP from it, and phied back. A choice
+of pointers could not cross the phi. A `select` between two places in one
+memory resource is now one pointer whose offset is chosen (`nir_bcsel` of
+the two offsets). The phi then carries that offset in a register, as it
+already did for one resource at different offsets. Textures and samplers
+still go through `AIR_VAL_PTR_SELECT`.
