@@ -1299,3 +1299,39 @@ the local subcaches. So every process that opens the Metal device logs the
 first 24 instructions of `IOSurfaceIsInUse`, `IOSurfaceGetUseCount` and
 `IOSurfaceIncrementUseCount`, and the library's answers around one increment
 on a 16x16 test surface.
+
+### Boot 101 (build 95): where iOS reads "in use"; widgets discard
+
+The probe gave the first instructions of `IOSurfaceIsInUse`. In the local
+23G90 cache they read like this:
+
+- `IOSurfaceIsInUse` loads the object's client and branches to
+  `IOSurfaceClientIsInUse`.
+- `IOSurfaceClientIsInUse` returns whether the u64 at **+0x18 of the shared
+  state page** is not zero. It finds the page through the client, at +0x78.
+- `IncrementUseCount` and `DecrementUseCount` keep each process's own count
+  (a u64 at client + 8: category 0 in the low half, category 1 in the high
+  half). They call trap 0 or 1 only when that count goes from 0 to 1 or
+  back.
+- `GetUseCount` returns that local count.
+
+So the kernel counted (1 after an increment), but `IsInUse` still answered
+0. From round 102 the kernel keeps the shared word: the processes holding
+the surface, category 0 in the low half and category 1 in the high half. A
+client that goes takes its counts with it.
+
+Traps 8 (an id and a user pointer) and 9 (an id and flags 0x1, 0x40,
+0x20000 or 0x3fffff) come from chronod and backboardd and are still
+refused.
+
+The widget pixels: after the first two "RBLayer" command buffers, the
+first colour target held only its clear colour (opaque black). The pass has
+three colour targets:
+
+- 0: BGRA8, cleared;
+- 1: RG16Float, don't care;
+- 2: BGRA8, don't care.
+
+`uber_fragment` writes all three outputs, reads all three back (framebuffer
+fetch) and has three discards. A width of 0 is derived from the attachments
+correctly. From round 102, targets 1 and 2 are read back too.

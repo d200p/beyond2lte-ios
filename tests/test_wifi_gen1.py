@@ -2236,6 +2236,9 @@ int main(void) {
     assert(strstr(logs, "mode 24: counters after the join: version 30, 168 bytes of data, 2048 in the answer\n") ||
         strstr(logs, "mode 24: counters after the join: version 30, 168 bytes of data, "));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100, 128 bytes\n"));
+    assert(strstr(logs, "mode 24: counters before the join: version 30, 168 bytes of data, "));
+    assert(strstr(logs, "mode 24: counters before the join: xtlv 0x400, 32 bytes\n"));
+    assert(strstr(logs, "mode 24: counters before the join:") < strstr(logs, "WLC_SET_SSID (the name"));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 0: 0 3 6 9 12 15 18 21 24 27 30 33 36 39 42 45\n"));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 16: 48 51 54"));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x400, 32 bytes\n"));

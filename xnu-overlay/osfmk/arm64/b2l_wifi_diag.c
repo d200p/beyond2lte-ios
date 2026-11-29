@@ -2505,6 +2505,11 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "wpaie", j.ie, j.ie_len, 0x400u, &status);
     if (r) goto out;
     wlog("mode 23: wpaie (our RSN element, %u bytes): status %d\n", j.ie_len, status);
+    /* Round 102: boot 101's counters after the join had 4 data frames, all
+     * "undecryptable" (likely the network's four copies of message 1); the
+     * same counters before the join tell what the join itself brought. */
+    if (wifi_brcmfmac)
+        wifi_join_counters(regions, info, d2h_mb, last, next, "before the join");
     /* The join: brcmf_join_params, the name, the network's address and its channel. */
     uint8_t join[52];
     memset(join, 0, sizeof(join));

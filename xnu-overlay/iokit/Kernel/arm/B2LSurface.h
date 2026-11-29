@@ -45,10 +45,12 @@ public:
 	OSSerialize              *serializedProperties; /* immutable readback snapshot */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 	volatile UInt32           gpuWritten;   /* the GPU may have written it since a CPU reader last looked */
-	/* Boot 100: IOSurfaceIncrementUseCount/DecrementUseCount (traps 0, 1),
-	 * counted here; where iOS's library reads "in use" is not known yet
-	 * (b2l-metal's surface probe), so nothing else reads it. */
+	/* IOSurfaceIncrementUseCount/DecrementUseCount (traps 0, 1): processes
+	 * holding the surface, per category (0, 1). Boot 101: iOS's library
+	 * answers IOSurfaceIsInUse from the state page's u64 at +0x18, which
+	 * the kernel now keeps (b2l_surface_use_publish). */
 	volatile SInt32           useCount;
+	volatile SInt32           useCategory[2];
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;

@@ -40,3 +40,10 @@ Scion runs the S9's port as a USB serial console. Its code
 3. **The controller as a device:** a serial console (Windows shows a COM
    port) for the log and a few commands.
 4. **Later:** an adb interface on the same controller.
+
+## Boot 101: the block is off
+
+pd-fsys0a read `config 0x1 status 0x1`: the power domain is off at boot,
+and the PHY is isolated (0x72C bit 0 clear). Step 1 rightly read nothing
+else. Step 2 has to switch the domain on first, as Linux's exynos-pd does,
+before any clock or PHY register.

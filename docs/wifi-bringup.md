@@ -1244,3 +1244,29 @@ and 32-bit counts. The log gives each xtlv's id and length and its first 64
 counts, as numbers only. They say whether the radio heard the network's
 frames and where they were dropped. The gen1 model answers with a version 30
 record and checks the lines.
+
+### Boot 101 (build 95): the counters after the join
+
+The firmware answered `counters` with version 30 and 1,804 bytes of data:
+xtlvs 0x1, 0x101, 0x100 (the WLC counters, 832 bytes), 0x900 and 0x1000.
+
+In 0x100, read with wl_cnt_wlc_t's layout:
+
+| Counter | Value |
+|---|---|
+| txctl | 31 |
+| txframe | 0 |
+| rxframe | 4 |
+| rxbyte | 452 |
+| rxctl | 55 |
+| rxnobuf | 0 |
+| rxundec | 4 |
+
+So the radio heard four data frames, all of them undecryptable. EAPOL
+message 1 is never protected, so these four are likely protected frames
+(the network's group traffic), and message 1 was not received at all.
+`sup_wpa` is unsupported (-23), so the firmware has no supplicant that
+could have taken it.
+
+From round 102 the same counters are also read before the join, for the
+difference.

@@ -2649,8 +2649,11 @@ struct cmdbuf_state {
 	} watch[8];
 	unsigned num_watch;
 	/* Boot 100: the widgets drew black. A traced command buffer's first
-	 * colour target, read back at a few points once its work is done. */
+	 * colour targets, read back at a few points once its work is done.
+	 * Boot 101: RenderBox's uber_fragment writes three outputs and reads
+	 * three back (framebuffer fetch); targets 1 and 2 are read as well. */
 	id probe_texture;               /* retained */
+	id probe_more[2];               /* retained: colour targets 1 and 2 */
 };
 
 static void
@@ -2680,6 +2683,11 @@ cmdbuf_free(void *p)
 	}
 	if (s->probe_texture != nil) {
 		objc_release(s->probe_texture);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (s->probe_more[i] != nil) {
+			objc_release(s->probe_more[i]);
+		}
 	}
 }
 
@@ -2789,13 +2797,20 @@ static void texture_get(id self, SEL _cmd, void *bytes, unsigned long bytes_per_
  * command buffers a process). */
 static unsigned probe_lines;
 
+/* 4-byte colour formats: RGBA8 (70, 71), BGRA8 (80, 81), RG16Float (65), R32 (53-55), RGB10A2 (90). */
+static bool
+probe_format(unsigned long format)
+{
+	return format == 70 || format == 71 || format == 80 || format == 81 || format == 65 || format == 53 ||
+	    format == 54 || format == 55 || format == 90;
+}
+
 static void
-probe_pixels(id cmdbuf, id texture, unsigned long n)
+probe_pixels(id cmdbuf, id texture, unsigned long n, unsigned target)
 {
 	const unsigned long w = msg_u(texture, "width"), h = msg_u(texture, "height");
 	const unsigned long format = msg_u(texture, "pixelFormat");
-	if (w < 4 || h < 4 || !(format == 70 || format == 71 || format == 80 || format == 81) ||
-	    __atomic_fetch_add(&probe_lines, 1, __ATOMIC_RELAXED) >= 8) {
+	if (w < 4 || h < 4 || !probe_format(format) || __atomic_fetch_add(&probe_lines, 1, __ATOMIC_RELAXED) >= 24) {
 		return;
 	}
 	const unsigned long xs[5] = { w / 2, 1, w - 2, 1, w - 2 }, ys[5] = { h / 2, 1, 1, h - 2, h - 2 };
@@ -2806,8 +2821,8 @@ probe_pixels(id cmdbuf, id texture, unsigned long n)
 	}
 	char label[48] = "";
 	cstring(msg(cmdbuf, "label"), label, sizeof(label));
-	say("probe: command buffer %lu \"%s\": colour 0 %lux%lu format %lu: middle %08x, corners %08x %08x %08x %08x",
-	    n, label, w, h, format, px[0], px[1], px[2], px[3], px[4]);
+	say("probe: command buffer %lu \"%s\": colour %u %lux%lu format %lu: middle %08x, corners %08x %08x %08x %08x",
+	    n, label, target, w, h, format, px[0], px[1], px[2], px[3], px[4]);
 }
 
 static void
@@ -2860,7 +2875,12 @@ cmdbuf_commit(id self, SEL _cmd)
 		    __atomic_load_n(&gpu_total_us, __ATOMIC_RELAXED) / 1000);
 	}
 	if (s->status == CB_COMPLETED && s->probe_texture != nil) {
-		probe_pixels(self, s->probe_texture, n);
+		probe_pixels(self, s->probe_texture, n, 0);
+		for (unsigned i = 0; i < 2; i++) {
+			if (s->probe_more[i] != nil) {
+				probe_pixels(self, s->probe_more[i], n, i + 1);
+			}
+		}
 	}
 	/* the GPU's work is done: the events this buffer signals take their values */
 	for (unsigned i = 0; i < s->num_signals; i++) {
@@ -3150,6 +3170,12 @@ cmdbuf_render_encoder(id self, SEL _cmd, id pass)
 		id first = msg(msg_at(colors, 0), "texture");
 		if (first != nil && c->probe_texture == nil && mesa_texture(first) != NULL) {
 			c->probe_texture = objc_retain(first);
+			for (unsigned k = 0; k < 2; k++) {
+				id more = msg(msg_at(colors, k + 1), "texture");
+				if (more != nil && mesa_texture(more) != NULL) {
+					c->probe_more[k] = objc_retain(more);
+				}
+			}
 		}
 		for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 			id a = msg_at(colors, i);

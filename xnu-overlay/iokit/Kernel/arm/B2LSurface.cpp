@@ -86,6 +86,7 @@ enum {
 #define B2L_SURFACE_ROW_ALIGN         64
 #define B2L_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
 #define B2L_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+#define B2L_SURFACE_STATE_USE         0x18    /* u64: IOSurfaceClientIsInUse reads it (boot 101) */
 #define kIOSurfaceLockReadOnly          0x1
 
 static IOLock       *b2l_surface_lock;
@@ -411,10 +412,37 @@ public:
 	IOMemoryMap  *data;
 	IOMemoryMap  *state;
 	uint32_t      count;
+	uint32_t      uses[2];      /* this client's use count per category (0 or 1: iOS only calls on 0 <-> 1) */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
 };
+
+/*
+ * Boot 101: IOSurfaceIsInUse is IOSurfaceClientIsInUse, which answers
+ * "*(uint64_t *)(state page + 0x18) != 0". The library keeps each process's
+ * own count (and calls traps 0 and 1 only when it goes 0 <-> 1, per
+ * category); the shared word is the kernel's: here the processes holding
+ * the surface, category 0 in the low half, category 1 in the high half.
+ */
+static void
+b2l_surface_use_publish(B2LSurface *s)
+{
+	if (s == NULL || s->state == NULL) {
+		return;
+	}
+	const uint64_t word = (uint64_t)(uint32_t)s->useCategory[1] << 32 | (uint32_t)s->useCategory[0];
+	__atomic_store_n((volatile uint64_t *)((uint8_t *)s->state->getBytesNoCopy() + B2L_SURFACE_STATE_USE), word,
+	    __ATOMIC_RELEASE);
+}
+
+static void
+b2l_surface_use_add(B2LSurface *s, unsigned category, int delta)
+{
+	OSAddAtomic(delta, &s->useCategory[category]);
+	OSAddAtomic(delta, &s->useCount);
+	b2l_surface_use_publish(s);
+}
 
 OSDefineMetaClassAndStructors(B2LSurfaceRef, OSObject);
 
@@ -424,6 +452,13 @@ B2LSurfaceRef::free()
 	OSSafeReleaseNULL(data);
 	OSSafeReleaseNULL(state);
 	if (surface != NULL) {
+		/* a client that goes holds nothing any more */
+		for (unsigned c = 0; c < 2; c++) {
+			if (uses[c] != 0) {
+				b2l_surface_use_add(surface, c, -(int)uses[c]);
+				uses[c] = 0;
+			}
+		}
 		b2l_surface_put(surface);
 		surface->release();
 		surface = NULL;
@@ -952,28 +987,37 @@ static unsigned b2l_surface_use_logs, b2l_surface_unknown_logs;
 IOReturn
 IOSurfaceRootUserClient::useChange(uint32_t id, uintptr_t category, int delta)
 {
-	B2LSurface *s = b2l_surface_held(fLock, fRefs, id);
-	if (s == NULL) {
+	if (category > 1) {
+		return kIOReturnBadArgument;    /* the library refuses categories from 2 on as well */
+	}
+	IOLockLock(fLock);
+	B2LSurfaceRef *ref = findRef(id, NULL);
+	if (ref == NULL) {
+		IOLockUnlock(fLock);
 		return kIOReturnNotFound;
 	}
-	SInt32 now;
+	B2LSurface *s = ref->surface;
+	bool changed = true;
 	if (delta > 0) {
-		now = OSIncrementAtomic(&s->useCount) + 1;
+		ref->uses[category]++;
+		b2l_surface_use_add(s, (unsigned)category, +1);
+	} else if (ref->uses[category] > 0) {
+		ref->uses[category]--;
+		b2l_surface_use_add(s, (unsigned)category, -1);
 	} else {
-		SInt32 old;
-		do {
-			old = s->useCount;
-		} while (old > 0 && !OSCompareAndSwap((UInt32)old, (UInt32)(old - 1), (volatile UInt32 *)&s->useCount));
-		now = old > 0 ? old - 1 : 0;
+		changed = false;                /* a decrement this client never made: ignored */
 	}
-	if (b2l_surface_use_logs < 48) {
-		b2l_surface_use_logs++;
+	const int now = (int)s->useCategory[category];
+	const uint32_t width = s->width, height = s->height;
+	IOLockUnlock(fLock);
+	if (b2l_surface_use_logs < 48 || (b2l_surface_use_logs < 4096 && b2l_surface_use_logs % 256 == 0)) {
 		char name[32];
 		proc_selfname(name, sizeof(name));
-		IOLog("B2L SURF USE: %s %s id %u category %lu: use count %d (%ux%u)\n", name, delta > 0 ? "+1" : "-1", id,
-		    (unsigned long)category, (int)now, s->width, s->height);
+		IOLog("B2L SURF USE: %s %s id %u category %lu: %d holding (%ux%u)%s; %u changes so far\n", name,
+		    delta > 0 ? "+1" : "-1", id, (unsigned long)category, now, width, height,
+		    changed ? "" : " (a decrement not matched: ignored)", b2l_surface_use_logs + 1);
 	}
-	s->release();
+	b2l_surface_use_logs++;
 	return kIOReturnSuccess;
 }
 
