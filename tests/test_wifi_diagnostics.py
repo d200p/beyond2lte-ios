@@ -181,6 +181,7 @@ static void b2l_early_trace(const char *fmt, ...) {
     log_size += (unsigned)n;
 }
 static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
+    if (!strcmp(name, "b2l_wifi_band") && size == 4) return 0;     /* round 103: not given */
     assert(!strcmp(name, "b2l_wifi_diag") && size == 4);
     if (mode == -1) return 0;
     *(uint32_t *)value = (uint32_t)mode; return 1;

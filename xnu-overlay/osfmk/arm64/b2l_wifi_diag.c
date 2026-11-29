@@ -113,6 +113,11 @@
 #define WIFI_RXBUFS 32u
 static unsigned wifi_host_bytes = WIFI_HOST_BYTES, wifi_rxbufs = WIFI_RXBUFS, wifi_rxbuf_off = 0x30000u;
 static unsigned wifi_brcmfmac;          /* mode 24: as brcmfmac does it */
+/* Round 103: b2l_wifi_band=5 (or 2) prefers the record's network on that
+ * band. The BCM4375 runs RSDB: wl0 is 5 GHz only, wl1 2.4 GHz only (its
+ * console), and boots 97-102 joined on 2.4 GHz (wl1); Scion's S9 has one
+ * core. 0: the stronger signal, as before. */
+static uint32_t wifi_band_pref;
 #define WIFI_RXBUF_BYTES 2048u          /* DHD_FLOWRING_RX_BUFPOST_PKTSZ */
 #define WIFI_HOST_TXRING 0x28000u       /* mode 23: flow ring 2 */
 #define WIFI_TX_ITEMS 64u
@@ -1661,7 +1666,7 @@ struct wifi_scan {
     /* boot 96: the network's own name (it may differ from the record's in
      * letter case only), and whether it matched exactly */
     uint8_t target_ssid[32];
-    unsigned target_ssid_len, target_exact;
+    unsigned target_ssid_len, target_exact, target_band_ok;
     int rssi_min, rssi_max;
     uint32_t final_status, channels[8];
     uint8_t seen[48][6];
@@ -1784,12 +1789,15 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
         if (i == wifi_join[8]) nocase = 1;
         else if (wifi_lower(bi[19 + i]) != wifi_lower(wifi_join[12 + i])) break;
     }
+    const unsigned band_ok = wifi_band_pref == 5 ? channel > 14 : wifi_band_pref == 2 ? channel <= 14 : 1;
     if (nocase && (!s->target || (exact && !s->target_exact) ||
-        (exact == s->target_exact && rssi > s->target_rssi))) {
+        (exact == s->target_exact && band_ok && !s->target_band_ok) ||
+        (exact == s->target_exact && band_ok == s->target_band_ok && rssi > s->target_rssi))) {
         /* wl_bss_info_t: ie_offset at 116, ie_length at 120; the RSN element (48) */
         const unsigned size = wifi_le32(bi + 4), ie_off = bi[116] | bi[117] << 8, ie_len = wifi_le32(bi + 120);
         s->target = 1;
         s->target_exact = exact;
+        s->target_band_ok = band_ok;
         s->target_ssid_len = bi[18];
         memcpy(s->target_ssid, bi + 19, bi[18]);
         s->target_chanspec = chanspec;
@@ -2505,6 +2513,22 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "wpaie", j.ie, j.ie_len, 0x400u, &status);
     if (r) goto out;
     wlog("mode 23: wpaie (our RSN element, %u bytes): status %d\n", j.ie_len, status);
+    if (wifi_band_pref)
+        wlog("mode 24: band preference b2l_wifi_band=%u: the network chosen is on %s\n", wifi_band_pref,
+            (wifi_band_pref == 5) == ((s->target_chanspec & 0xff) > 14) ? "that band" : "the other band (none heard on it)");
+    if (wifi_brcmfmac) {
+        /* Round 103: boot 102's counters say the firmware got the network's
+         * four copies of message 1 (4 x 113 bytes) and counted them
+         * undecryptable. The firmware's own messages for errors, association,
+         * the 802.1X port and security (msglevel's ERROR, ASSOC, PORT, WSEC
+         * bits), if this build prints them, say why in its console. */
+        uint8_t lv[8];
+        memset(lv, 0, sizeof(lv));
+        wifi_put(lv, 0x5101u, 4);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "msglevel", lv, sizeof(lv), 0x400u, &status);
+        if (r) goto out;
+        wlog("mode 24: msglevel 0x5101 (error, assoc, port, wsec): status %d\n", status);
+    }
     /* Round 102: boot 101's counters after the join had 4 data frames, all
      * "undecryptable" (likely the network's four copies of message 1); the
      * same counters before the join tell what the join itself brought. */
@@ -4015,6 +4039,9 @@ void
 b2l_wifi_diag_start(void)
 {
     uint32_t mode = 0;
+    if (!PE_parse_boot_argn("b2l_wifi_band", &wifi_band_pref, sizeof(wifi_band_pref)) ||
+        (wifi_band_pref != 2 && wifi_band_pref != 5))
+        wifi_band_pref = 0;
     if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 24) {
         wlog("diagnostic disabled; no MMIO access\n");
         return;

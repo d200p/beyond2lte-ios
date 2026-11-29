@@ -1270,3 +1270,28 @@ could have taken it.
 
 From round 102 the same counters are also read before the join, for the
 difference.
+
+### Boot 102 (build 96): message 1 reaches the chip
+
+The counters are reset during the join (wlc `reset` went from 8 to 11), so
+the "before" snapshot is not a baseline. After the join: rxframe 4 and
+rxbyte 452, that is 4 frames of 113 bytes. 113 bytes is an Ethernet header
+(14) plus EAPOL message 1 (4 + 95). rxmulti is 0, so all four were unicast
+to us. They are the network's four copies of message 1, and the firmware
+counted them undecryptable (`rxundec` 4) and never completed them on the
+receive ring. The console shows `SPLITRX_MODE: 4` and RSDB: wl0 is
+5 GHz only, wl1 is 2.4 GHz only.
+
+### Round 103: 5 GHz, and the firmware's own messages
+
+- `b2l_wifi_band=5` (the loader's default for now) prefers the record's
+  network on 5 GHz. That joins on wl0 rather than wl1. Scion's S9 has one
+  core. `b2l_wifi_band=2` prefers 2.4 GHz; without it, the stronger signal
+  wins, as before.
+- Before the join, mode 24 sets `msglevel` to 0x5101 (error, association,
+  802.1X port, security), so the firmware may say in its console why it
+  drops message 1. A firmware that does not print them answers with an
+  error, and nothing else changes.
+
+The gen1 model runs mode 24 again with `b2l_wifi_band=5` and joins its
+5 GHz network.

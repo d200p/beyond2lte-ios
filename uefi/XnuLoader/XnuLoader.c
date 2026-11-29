@@ -466,6 +466,10 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * Mode 23: the join of the network the private record names
                  * (B2LFW004), the 4-way handshake on the host, a DHCP probe. */
                 "b2l_wifi_diag=24 "
+                /* Round 103: the record's network on 5 GHz (wl0 of the RSDB
+                 * chip) rather than 2.4 GHz (wl1), where boots 97-102 got
+                 * message 1 counted undecryptable. */
+                "b2l_wifi_band=5 "
                 /* The rear flashlight (S2MPB02, the S9's chip): boot 100 lit it
                  * (b2l_torch=2); from round 101 the bus and the chip are only
                  * read, so the LED does not light at every boot (B2LTorch.cpp). */

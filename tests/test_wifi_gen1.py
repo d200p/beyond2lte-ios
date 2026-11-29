@@ -72,8 +72,14 @@ static void b2l_early_trace(const char *fmt, ...) {
     va_end(args); assert(n >= 0 && (unsigned)n < sizeof(logs) - log_size);
     log_size += (unsigned)n;
 }
+static unsigned band23;          /* round 103: b2l_wifi_band, 0 when not given */
 static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
-    assert(!strcmp(name, "b2l_wifi_diag") && size == 4); *(uint32_t *)value = mode; return 1;
+    assert(size == 4);
+    if (!strcmp(name, "b2l_wifi_band")) {
+        if (!band23) return 0;
+        *(uint32_t *)value = band23; return 1;
+    }
+    assert(!strcmp(name, "b2l_wifi_diag")); *(uint32_t *)value = mode; return 1;
 }
 static uint64_t mach_absolute_time(void) { return now_us; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t * 1000; }
@@ -538,13 +544,21 @@ static void iovar15(uint32_t value) {
         uint32_t v; const unsigned n = (unsigned)strlen(input) + 1; memcpy(&v, input + n, 4);
         assert(mode >= 23 && length == n + 4 && !j23_link &&
             v == (!strcmp(input, "wsec") ? 4u : !strcmp(input, "wpa_auth") ? 0x80u : 0u));
+    } else if (cmd == 263 && !strcmp(input, "msglevel")) {
+        uint32_t lv; memcpy(&lv, input + 9, 4);
+        assert(mode >= 24 && length == 17 && lv == 0x5101);
     } else if (cmd == 263 && !strcmp(input, "wpaie")) {
         assert(mode >= 23 && length == 28 && !memcmp(input + 6, j23_rsn, 22));
     } else if (cmd == 26) {                          /* mode 23: WLC_SET_SSID, the join */
         uint32_t n, count; memcpy(&n, input, 4); memcpy(&count, input + 44, 4);
         assert(mode >= 23 && length == 52 && n == 8 && !memcmp(input + 4, "ModelNet", 8) && count == 1);
         unsigned best = 0;
-        for (unsigned k = 1; k < 5; k++) if (scan18[k].rssi > scan18[best].rssi) best = k;
+        for (unsigned k = 1; k < 5; k++) {
+            const unsigned ch = scan18[k].chanspec & 0xff, bch = scan18[best].chanspec & 0xff;
+            const int ok = band23 == 5 ? ch > 14 : band23 == 2 ? ch <= 14 : 1;
+            const int bok = band23 == 5 ? bch > 14 : band23 == 2 ? bch <= 14 : 1;
+            if ((ok && !bok) || (ok == bok && scan18[k].rssi > scan18[best].rssi)) best = k;
+        }
         assert(!memcmp(input + 36, scan18[best].bssid, 6) && (unsigned)((uint8_t)input[48] | (uint8_t)input[49] << 8) ==
             scan18[best].chanspec);
         memcpy(j23_aa, scan18[best].bssid, 6);
@@ -1339,7 +1353,7 @@ static void verify_quiet(void) {
     if (strstr(logs, "Gen1 probe begin:"))
         assert(!(memory[4][0xc/4] | memory[4][0x10/4] | memory[4][0x14/4]));
     assert(unmaps == (mode >= 6 ? 11u : mode + 5) && link_polls <= 500 &&
-        now_us < (mode >= 23 ? 90000000u : mode >= 22 ? 70000000u : mode >= 18 ? 60000000u : mode >= 16 ? 40000000u : mode >= 11 ? 20000000u : mode == 10 ? 7000000u :
+        now_us < (mode >= 24 ? 110000000u : mode >= 23 ? 90000000u : mode >= 22 ? 70000000u : mode >= 18 ? 60000000u : mode >= 16 ? 40000000u : mode >= 11 ? 20000000u : mode == 10 ? 7000000u :
                   1000000u));
     if (mode >= 11) assert(!r4_running && !r4_reset && r4_io == 0x21); /* Halted before power-off. */
     if (mode >= 5) {
@@ -2242,6 +2256,20 @@ int main(void) {
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 0: 0 3 6 9 12 15 18 21 24 27 30 33 36 39 42 45\n"));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 16: 48 51 54"));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x400, 32 bytes\n"));
+    assert(strstr(logs, "mode 24: msglevel 0x5101 (error, assoc, port, wsec): status 0\n"));
+    assert(!strstr(logs, "band preference"));
+    /* Round 103: b2l_wifi_band=5 joins the 5 GHz network (wl0 of the RSDB chip) */
+    band23 = 5;
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0;
+    b2l_wifi_diag_start();
+    verify_quiet();
+    assert(strstr(logs, "mode 24: band preference b2l_wifi_band=5: the network chosen is on that band\n"));
+    assert(strstr(logs, "mode 23: the network the private record names: channel 36 (5/6 GHz)"));
+    assert(strstr(logs, "DHCP offers 1 (no address logged): the link carries data both ways\n") && j23_offers == 1);
+    band23 = 0;
     puts("Firmware join, mode 24: the S9's settings (255 receive buffers, no host_cap, rxbufpost_sz), the same join passed");
 }
 '''
