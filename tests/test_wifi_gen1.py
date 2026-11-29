@@ -546,9 +546,16 @@ static void iovar15(uint32_t value) {
         uint32_t v; const unsigned n = (unsigned)strlen(input) + 1; memcpy(&v, input + n, 4);
         assert(mode >= 23 && length == n + 4 && !j23_link &&
             v == (!strcmp(input, "wsec") ? 4u : !strcmp(input, "wpa_auth") ? 0x80u : 0u));
-    } else if (cmd == 263 && !strcmp(input, "msglevel")) {
-        uint32_t lv; memcpy(&lv, input + 9, 4);
-        assert(mode >= 24 && length == 25 && lv == 0x5101);
+    } else if (cmd == 262 && !strcmp(input, "dump")) {
+        /* round 105: the firmware's own text; an address and the name must be held back */
+        static const char text[] = "pool shared: len 64 avail 60\npool rxlfrag: len 225 avail 0\n"
+            "peer 00:11:22:aa:bb:01 rx 4\nbss ModelNet up\n";
+        assert(mode >= 24 && length == 2048);
+        if (!strcmp(input + 5, "pktpool")) {
+            data = text; resp = (unsigned)sizeof(text);
+        } else {
+            status = -23;
+        }
     } else if (cmd == 263 && !strcmp(input, "wpaie")) {
         assert(mode >= 23 && length == 28 && !memcmp(input + 6, j23_rsn, 22));
     } else if (cmd == 26) {                          /* mode 23: WLC_SET_SSID, the join */
@@ -2255,7 +2262,9 @@ int main(void) {
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 0: 0 3 6 9 12 15 18 21 24 27 30 33 36 39 42 45\n"));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 16: 48 51 54"));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x400, 32 bytes\n"));
-    assert(strstr(logs, "mode 24: msglevel 0x5101 (error, assoc, port, wsec): status 0\n"));
+    assert(strstr(logs, "mode 24: dump pktpool: pool rxlfrag: len 225 avail 0\n"));
+    assert(strstr(logs, "mode 24: dump pktpool: 2 lines logged, 2 held back (an address or the name), "));
+    assert(strstr(logs, "mode 24: dump pcie: no answer (0, status -23,"));
     assert(!strstr(logs, "band preference"));
     /* Round 103: b2l_wifi_band=5 joins the 5 GHz network (wl0 of the RSDB chip) */
     band23 = 5;

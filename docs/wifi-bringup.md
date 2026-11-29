@@ -1326,3 +1326,26 @@ memory. Rounds 100 to 103 posted them early, before any ioctl, and this is
 dropped. `msglevel` is tried again with 16 bytes. The loader still prefers
 5 GHz, so the only difference from boot 103 is the buffers' length. The
 gen1 model answers 1670 and checks the length of every post and repost.
+
+### Boot 104 (build 98): the length was not it
+
+With 1670-byte receive buffers posted after `rxbufpost_sz`, the firmware
+again took all 255. After the join rxnobuf was 24 (4 before), rxerror 24
+and rxundec 7, and no receive completion came. So the firmware takes the
+buffers but its receive path stalls, as when a packet the dongle received
+can never be handed to the host. `msglevel` answered -37 and is dropped.
+
+The host's receive post items match brcmfmac's (`brcmf_msgbuf_rxbuf_data_post`):
+type 0x11, the request id, epoch and flags 0 in brcmfmac (ours number the
+epoch, which the firmware does not check on the control ring), no metadata,
+the length and the address. The device has only ever been seen writing
+below 0x20000 of host memory (rings, ioctl responses, events). The receive
+buffers were always at 0x30000 or 0x40000 and up.
+
+### Round 105: the firmware's own account
+
+After the join and its counters, mode 24 asks `dump` for `pktpool`, `pcie`,
+`pciedev` and `rxlfrag` (2048 bytes each). Each answer is logged as text,
+24 lines at most. A line with an address (two hex digits on each side of a
+colon) or with the network's name, compared ignoring case, is held back and
+only counted. A name the firmware does not know answers with an error.

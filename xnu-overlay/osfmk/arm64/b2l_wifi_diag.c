@@ -2404,6 +2404,80 @@ wifi_join_counters(struct wifi_region *regions, const uint32_t *info, uint32_t d
     }
 }
 
+/*
+ * Round 105: boot 104 posted 1670-byte buffers and rxnobuf rose from 4 to 24:
+ * the firmware takes the receive buffers but its receive path stalls. Its own
+ * account ("dump", a text, by name: packet pools, the PCIe bus), as lines of
+ * text. A line is logged only when it holds no address (two hex digits on
+ * each side of a colon) and not the network's name; 24 lines a dump at most.
+ */
+static int
+wifi_hexdigit(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static int
+wifi_text_private(const char *line, unsigned n, const uint8_t *name, unsigned name_len)
+{
+    for (unsigned i = 2; i + 2 < n; i++) {
+        if (line[i] == ':' && wifi_hexdigit(line[i - 1]) && wifi_hexdigit(line[i - 2]) &&
+            wifi_hexdigit(line[i + 1]) && wifi_hexdigit(line[i + 2]))
+            return 1;
+    }
+    for (unsigned i = 0; name_len >= 3 && i + name_len <= n; i++) {
+        unsigned k = 0;
+        while (k < name_len && wifi_lower((uint8_t)line[i + k]) == wifi_lower(name[k])) k++;
+        if (k == name_len) return 1;
+    }
+    return 0;
+}
+
+static void
+wifi_join_dump(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, const char *what, const uint8_t *name, unsigned name_len)
+{
+    const uint8_t *answer = NULL;
+    unsigned bytes = 0;
+    int status = 0;
+    uint8_t arg[16];
+    const unsigned alen = (unsigned)strlen(what) + 1;
+    if (alen > sizeof(arg)) return;
+    memset(arg, 0, sizeof(arg));
+    memcpy(arg, what, alen);
+    int r = wifi_host_repost(regions, info, last, *next, 11);
+    if (r < 0) return;
+    *next += (unsigned)r;
+    r = wifi_host_var(regions, info, d2h_mb, last, "mode 24", (*next)++, 262, "dump", arg, alen, 2048,
+        WIFI_HOST_IOVAR_IN + 0x600u, &answer, &bytes, &status);
+    if (r || status || answer == NULL) {
+        wlog("mode 24: dump %s: no answer (%d, status %d, %u bytes)\n", what, r, status, bytes);
+        return;
+    }
+    unsigned lines = 0, hidden = 0, start = 0;
+    for (unsigned i = 0; i <= bytes && lines < 24; i++) {
+        if (i == bytes || answer[i] == '\n' || answer[i] == 0) {
+            char line[161];
+            unsigned n = 0;
+            for (unsigned k = start; k < i && n + 1 < sizeof(line); k++)
+                line[n++] = answer[k] >= 0x20 && answer[k] <= 0x7e ? (char)answer[k] : ' ';
+            line[n] = 0;
+            if (n > 0) {
+                if (wifi_text_private(line, n, name, name_len)) {
+                    hidden++;
+                } else {
+                    wlog("mode 24: dump %s: %s\n", what, line);
+                    lines++;
+                }
+            }
+            if (i < bytes && answer[i] == 0) break;
+            start = i + 1;
+        }
+    }
+    wlog("mode 24: dump %s: %u lines logged, %u held back (an address or the name), %u bytes\n", what, lines,
+        hidden, bytes);
+}
+
 /* An IPv4 header's checksum. */
 static unsigned
 wifi_ip_sum(const uint8_t *h, unsigned n)
@@ -2523,19 +2597,7 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     if (wifi_band_pref)
         wlog("mode 24: band preference b2l_wifi_band=%u: the network chosen is on %s\n", wifi_band_pref,
             (wifi_band_pref == 5) == ((s->target_chanspec & 0xff) > 14) ? "that band" : "the other band (none heard on it)");
-    if (wifi_brcmfmac) {
-        /* Round 103: boot 102's counters say the firmware got the network's
-         * four copies of message 1 (4 x 113 bytes) and counted them
-         * undecryptable. The firmware's own messages for errors, association,
-         * the 802.1X port and security (msglevel's ERROR, ASSOC, PORT, WSEC
-         * bits), if this build prints them, say why in its console. */
-        uint8_t lv[16];                 /* boot 103: 8 bytes were "too short" (-14) */
-        memset(lv, 0, sizeof(lv));
-        wifi_put(lv, 0x5101u, 4);
-        r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "msglevel", lv, sizeof(lv), 0x400u, &status);
-        if (r) goto out;
-        wlog("mode 24: msglevel 0x5101 (error, assoc, port, wsec): status %d\n", status);
-    }
+    /* Rounds 103-104 set msglevel; the firmware answered -14, then -37: dropped. */
     /* Round 102: boot 101's counters after the join had 4 data frames, all
      * "undecryptable" (likely the network's four copies of message 1); the
      * same counters before the join tell what the join itself brought. */
@@ -2601,8 +2663,12 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         j.set_ssid == 1 ? "succeeded" : j.set_ssid ? "failed" : "not reported", j.link == 1 ? "up" :
         j.link ? "down" : "not reported", j.msg1, j.msg2, j.msg3, j.mic_bad, j.msg4, j.tx_done, j.tx_bad,
         j.eapol_other, j.events, j.deauth ? "the network let us go" : "still associated");
-    if (wifi_brcmfmac)
+    if (wifi_brcmfmac) {
         wifi_join_counters(regions, info, d2h_mb, last, next, "after the join");
+        static const char *const dumps[] = { "pktpool", "pcie", "pciedev", "rxlfrag" };
+        for (unsigned d = 0; d < sizeof(dumps) / sizeof(dumps[0]); d++)
+            wifi_join_dump(regions, info, d2h_mb, last, next, dumps[d], s->target_ssid, s->target_ssid_len);
+    }
     if (j.msg4 && !j.deauth) {
         static const uint8_t none[6] = { 0 };
         int pairwise = 0, group_status = 0;
