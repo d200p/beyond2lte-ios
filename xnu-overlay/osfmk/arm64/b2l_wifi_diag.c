@@ -2341,6 +2341,54 @@ wifi_join_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
         WIFI_HOST_IOVAR_IN + in_off, &answer, &bytes, status);
 }
 
+/*
+ * Round 101: boots 99 and 100 joined (link up, every receive buffer taken)
+ * and received nothing before the network gave up (reason 15). The
+ * firmware's own counters ("counters": wl_cnt_info_t, a version and a
+ * length, then xtlvs of an id, a length and 32-bit counts) say whether the
+ * radio heard the network's frames and where they were dropped. Numbers
+ * only: no name or address is in them.
+ */
+static void
+wifi_join_counters(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, const char *when)
+{
+    const uint8_t *answer = NULL;
+    unsigned bytes = 0;
+    int status = 0;
+    int r = wifi_host_repost(regions, info, last, *next, 11);
+    if (r < 0) return;
+    *next += (unsigned)r;
+    r = wifi_host_var(regions, info, d2h_mb, last, "mode 24", (*next)++, 262, "counters", NULL, 0, 2048,
+        WIFI_HOST_IOVAR_IN + 0x600u, &answer, &bytes, &status);
+    if (r || status || bytes < 4 || answer == NULL) {
+        wlog("mode 24: counters %s: no answer (%d, status %d, %u bytes)\n", when, r, status, bytes);
+        return;
+    }
+    const unsigned version = (unsigned)answer[0] | (unsigned)answer[1] << 8;
+    const unsigned datalen = (unsigned)answer[2] | (unsigned)answer[3] << 8;
+    const unsigned end = 4 + datalen < bytes ? 4 + datalen : bytes;
+    wlog("mode 24: counters %s: version %u, %u bytes of data, %u in the answer\n", when, version, datalen, bytes);
+    for (unsigned at = 4, n = 0; at + 4 <= end && n < 16; n++) {
+        const unsigned id = (unsigned)answer[at] | (unsigned)answer[at + 1] << 8;
+        const unsigned len = (unsigned)answer[at + 2] | (unsigned)answer[at + 3] << 8;
+        if (at + 4 + len > end) {
+            wlog("mode 24: counters %s: xtlv %#x of %u bytes runs past the answer\n", when, id, len);
+            break;
+        }
+        wlog("mode 24: counters %s: xtlv %#x, %u bytes\n", when, id, len);
+        for (unsigned w = 0; w < len / 4 && w < 64; w += 16) {
+            char line[16 * 11 + 1];
+            size_t o = 0;
+            line[0] = 0;
+            for (unsigned k = w; k < w + 16 && k < len / 4 && o < sizeof(line); k++)
+                o += (size_t)snprintf(line + o, sizeof(line) - o, " %u", wifi_le32(answer + at + 4 + 4 * k));
+            wlog("mode 24: counters %s: xtlv %#x words from %u:%s\n", when, id, w, line);
+        }
+        at += 4 + ((len + 3) & ~3u);
+    }
+}
+
 /* An IPv4 header's checksum. */
 static unsigned
 wifi_ip_sum(const uint8_t *h, unsigned n)
@@ -2517,6 +2565,8 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         j.set_ssid == 1 ? "succeeded" : j.set_ssid ? "failed" : "not reported", j.link == 1 ? "up" :
         j.link ? "down" : "not reported", j.msg1, j.msg2, j.msg3, j.mic_bad, j.msg4, j.tx_done, j.tx_bad,
         j.eapol_other, j.events, j.deauth ? "the network let us go" : "still associated");
+    if (wifi_brcmfmac)
+        wifi_join_counters(regions, info, d2h_mb, last, next, "after the join");
     if (j.msg4 && !j.deauth) {
         static const uint8_t none[6] = { 0 };
         int pairwise = 0, group_status = 0;

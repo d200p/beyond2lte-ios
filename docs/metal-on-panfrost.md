@@ -1269,3 +1269,33 @@ the "not implemented" stand-in, which returns nothing: the uber pipeline was
 made, and nothing it needed after came. Build 94 answers it and
 `-newFunctionWithName:constantValues:completionHandler:`, calling the
 handler before returning, as Metal allows.
+
+### Boot 100 (build 94): widgets drawn black; use counts not kept
+
+The widgets were white at first and then black. RenderBox now made its
+pipelines: `uber_vertex` with `uber_fragment` (2,266 and 6,313 NIR
+instructions; Panfrost took 4.3 s) and `plane__vertex` with
+`plane_color_fragment`. Its "RBLayer" command buffers ran in 1 to 4 ms each.
+So the widgets are drawn, and what they draw is zero. From round 101 the
+first eight "RBLayer" encoders a process are traced like Core Animation's
+(the "ca:" lines: pipelines, buffers with their bytes, textures, draws).
+For eight traced command buffers, five pixels of the first colour target
+(the middle and near the corners) are read back once the work is done.
+
+The clock still glitched. No IOSurface shadow was used, and the GPU driver
+already cleans a surface's CPU lines before each job when its seed moved.
+GPU caches are cleaned and invalidated at each job's start and end. What was
+missing: the kernel kept no use counts. IOSurfaceIncrementUseCount and
+DecrementUseCount (traps 0 and 1) answered success and did nothing, so
+every surface looked free to the process drawing it. Core Animation reuses
+a backing store's buffer that is not in use, so SpringBoard could draw the
+clock into a buffer backboardd was still showing. Traps 8 and 9 (chronod,
+backboardd) were refused without a trace.
+
+From round 101 the kernel counts uses per surface and logs the first 48
+changes. Traps 6 to 9 log their arguments and are refused. Where iOS's
+library reads "in use" is not known yet: the cache's export trie is not in
+the local subcaches. So every process that opens the Metal device logs the
+first 24 instructions of `IOSurfaceIsInUse`, `IOSurfaceGetUseCount` and
+`IOSurfaceIncrementUseCount`, and the library's answers around one increment
+on a 16x16 test surface.

@@ -1,0 +1,18 @@
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -191,3 +191,5 @@
+ iokit/Kernel/arm/B2LMali.cpp optional iokitcpp b2l
+
+ iokit/Kernel/arm/B2LTorch.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LUSB.cpp optional iokitcpp b2l
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -87,6 +87,7 @@
+     "   {'IOClass'=B2LBattery;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LBattery;},"
+     "   {'IOClass'=B2LMali;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LMali;},"
+     "   {'IOClass'=B2LTorch;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LTorch;},"
++    "   {'IOClass'=B2LUSB;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LUSB;},"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"

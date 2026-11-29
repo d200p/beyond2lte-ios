@@ -264,6 +264,7 @@ static void tcm13_write(uint32_t address, uint32_t value) {
 }
 /* Mode 14: the ioctl, then (unless fault 7) its acknowledgement, its
  * completion and WLC_IOCTL_MAGIC in the first ioctl-response buffer. */
+static const char *iovar_name(unsigned cmd, const char *input) { return cmd == 262 || cmd == 263 ? input : "(not an iovar)"; }
 static void ioctl14(uint32_t value) {
     assert(mode >= 14 && value == 0xff000007 && tcm13(0x2f0700) == 7 && tcm13(0x2f0710) == 6 && !ioctl14_db++);
     /* Round 100: mode 24 posts the receive buffers before the first ioctl (DHD's dhd_prot_init order);
@@ -441,6 +442,15 @@ static void iovar15(uint32_t value) {
     } else if (cmd == 262 && !strcmp(input, "rxbufpost_sz")) {
         static const uint32_t size = 2048;
         assert(mode >= 24 && length == 32); data = &size; resp = 4;
+    } else if (cmd == 262 && !strcmp(input, "counters")) {
+        /* round 101: wl_cnt_info_t, version 30: one xtlv 0x100 of 32 counts (k * 3), then 0x400 of 8 */
+        static uint8_t cnt[4 + 4 + 128 + 4 + 32];
+        memset(cnt, 0, sizeof(cnt));
+        cnt[0] = 30; cnt[2] = (uint8_t)(sizeof(cnt) - 4);
+        cnt[4] = 0x00; cnt[5] = 0x01; cnt[6] = 128;
+        for (unsigned k = 0; k < 32; k++) cnt[8 + 4 * k] = (uint8_t)(k * 3);
+        cnt[136] = 0x00; cnt[137] = 0x04; cnt[138] = 32;
+        assert(mode >= 24 && length == 2048); data = cnt; resp = sizeof(cnt);
     } else if (cmd == 262 && !strcmp(input, "cisdump")) {
         /* boot 95: a CIS with the chip's address (never logged), the board type and revision */
         static uint8_t cis[48];
@@ -590,6 +600,7 @@ static void iovar15(uint32_t value) {
             status = -26;   /* BCME_EPERM */
         else start_scan = 1;
     } else {
+        printf("model: unexpected ioctl %u %s in mode %u\n", cmd, iovar_name(cmd, input), mode);
         assert(0);
     }
     if (!answer) return;
@@ -2222,6 +2233,12 @@ int main(void) {
     assert(strstr(logs, "mode 23: 4-way message 3 received, its MIC verified (the password is right)"));
     assert(strstr(logs, "DHCP offers 1 (no address logged): the link carries data both ways\n") && j23_offers == 1);
     assert(strstr(logs, "mode 23: WLC_DISASSOC: status 0; link down\n") && j23_left);
+    assert(strstr(logs, "mode 24: counters after the join: version 30, 168 bytes of data, 2048 in the answer\n") ||
+        strstr(logs, "mode 24: counters after the join: version 30, 168 bytes of data, "));
+    assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100, 128 bytes\n"));
+    assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 0: 0 3 6 9 12 15 18 21 24 27 30 33 36 39 42 45\n"));
+    assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 16: 48 51 54"));
+    assert(strstr(logs, "mode 24: counters after the join: xtlv 0x400, 32 bytes\n"));
     puts("Firmware join, mode 24: the S9's settings (255 receive buffers, no host_cap, rxbufpost_sz), the same join passed");
 }
 '''

@@ -662,6 +662,66 @@ dealloc_with(id self, void (*release)(void *))
 static const struct b2l_mtl_api *mtl;
 static struct b2l_mtl_device *mdev;
 
+/*
+ * Boot 100: the status bar's clock still glitched. The kernel kept no use
+ * counts (IOSurfaceIncrementUseCount did nothing), so every surface looked
+ * free to the process drawing it, and Core Animation may draw into a buffer
+ * backboardd still shows. The kernel counts them now; this probe says how
+ * iOS's library answers "in use" (its first instructions, and its answers
+ * around one increment), once in each process that opens the device.
+ */
+static void
+surface_use_probe(void)
+{
+	static const char *const names[] = { "IOSurfaceIsInUse", "IOSurfaceGetUseCount", "IOSurfaceIncrementUseCount" };
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		const void *f = dlsym(RTLD_DEFAULT, names[i]);
+		if (f == NULL) {
+			say("surface probe: %s not found", names[i]);
+			continue;
+		}
+#if __has_feature(ptrauth_calls)
+		f = __builtin_ptrauth_strip(f, 0);
+#endif
+		const uint32_t *code = f;
+		char line[24 * 9 + 1];
+		size_t at = 0;
+		for (unsigned k = 0; k < 24; k++) {
+			at += (size_t)snprintf(line + at, sizeof(line) - at, "%08x ", code[k]);
+		}
+		say("surface probe: %s at %p: %s", names[i], f, line);
+	}
+	int width = 16, height = 16, bpe = 4, format = 0x42475241;      /* 'BGRA' */
+	CFNumberRef w = CFNumberCreate(NULL, kCFNumberSInt32Type, &width);
+	CFNumberRef h = CFNumberCreate(NULL, kCFNumberSInt32Type, &height);
+	CFNumberRef b = CFNumberCreate(NULL, kCFNumberSInt32Type, &bpe);
+	CFNumberRef f = CFNumberCreate(NULL, kCFNumberSInt32Type, &format);
+	const void *keys[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat };
+	const void *values[] = { w, h, b, f };
+	CFDictionaryRef d = CFDictionaryCreate(NULL, keys, values, 4, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	IOSurfaceRef surface = d != NULL ? IOSurfaceCreate(d) : NULL;
+	if (surface != NULL) {
+		const int in0 = IOSurfaceIsInUse(surface), n0 = IOSurfaceGetUseCount(surface);
+		IOSurfaceIncrementUseCount(surface);
+		const int in1 = IOSurfaceIsInUse(surface), n1 = IOSurfaceGetUseCount(surface);
+		IOSurfaceDecrementUseCount(surface);
+		const int in2 = IOSurfaceIsInUse(surface), n2 = IOSurfaceGetUseCount(surface);
+		say("surface probe: surface %u: in use %d (count %d); after +1: %d (%d); after -1: %d (%d)",
+		    IOSurfaceGetID(surface), in0, n0, in1, n1, in2, n2);
+		CFRelease(surface);
+	} else {
+		say("surface probe: no test surface");
+	}
+	if (d != NULL) {
+		CFRelease(d);
+	}
+	CFRelease(w);
+	CFRelease(h);
+	CFRelease(b);
+	CFRelease(f);
+}
+
 static void
 mesa_open(void)
 {
@@ -686,6 +746,7 @@ mesa_open(void)
 	mdev = mtl->device_open(why, sizeof(why));
 	say("libb2l-mesa %s in %llu ms", mdev != NULL ? "opened, Panfrost device ready" : why,
 	    (unsigned long long)((now_us() - t0) / 1000));
+	surface_use_probe();
 #else
 	say("built without the Mesa library: the device has no GPU objects");
 #endif
@@ -2587,6 +2648,9 @@ struct cmdbuf_state {
 		uint32_t stage, index;
 	} watch[8];
 	unsigned num_watch;
+	/* Boot 100: the widgets drew black. A traced command buffer's first
+	 * colour target, read back at a few points once its work is done. */
+	id probe_texture;               /* retained */
 };
 
 static void
@@ -2613,6 +2677,9 @@ cmdbuf_free(void *p)
 	}
 	for (unsigned i = 0; i < s->num_watch; i++) {
 		objc_release(s->watch[i].buffer);
+	}
+	if (s->probe_texture != nil) {
+		objc_release(s->probe_texture);
 	}
 }
 
@@ -2714,6 +2781,35 @@ cmdbuf_handlers(void *context)
 
 static unsigned long committed_count;
 
+static void texture_get(id self, SEL _cmd, void *bytes, unsigned long bytes_per_row, mtl_region region,
+    unsigned long level);
+
+/* Boot 100: what a traced command buffer left in its first colour target:
+ * the middle and four points near the corners, for 4-byte formats (eight
+ * command buffers a process). */
+static unsigned probe_lines;
+
+static void
+probe_pixels(id cmdbuf, id texture, unsigned long n)
+{
+	const unsigned long w = msg_u(texture, "width"), h = msg_u(texture, "height");
+	const unsigned long format = msg_u(texture, "pixelFormat");
+	if (w < 4 || h < 4 || !(format == 70 || format == 71 || format == 80 || format == 81) ||
+	    __atomic_fetch_add(&probe_lines, 1, __ATOMIC_RELAXED) >= 8) {
+		return;
+	}
+	const unsigned long xs[5] = { w / 2, 1, w - 2, 1, w - 2 }, ys[5] = { h / 2, 1, 1, h - 2, h - 2 };
+	uint32_t px[5] = { 0 };
+	for (unsigned i = 0; i < 5; i++) {
+		mtl_region r = { { xs[i], ys[i], 0 }, { 1, 1, 1 } };
+		texture_get(texture, S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), &px[i], 4, r, 0);
+	}
+	char label[48] = "";
+	cstring(msg(cmdbuf, "label"), label, sizeof(label));
+	say("probe: command buffer %lu \"%s\": colour 0 %lux%lu format %lu: middle %08x, corners %08x %08x %08x %08x",
+	    n, label, w, h, format, px[0], px[1], px[2], px[3], px[4]);
+}
+
 static void
 cmdbuf_commit(id self, SEL _cmd)
 {
@@ -2762,6 +2858,9 @@ cmdbuf_commit(id self, SEL _cmd)
 		say("command buffers: %lu so far, %lu errors, GPU %llu ms in all", n,
 		    __atomic_load_n(&error_count, __ATOMIC_RELAXED),
 		    __atomic_load_n(&gpu_total_us, __ATOMIC_RELAXED) / 1000);
+	}
+	if (s->status == CB_COMPLETED && s->probe_texture != nil) {
+		probe_pixels(self, s->probe_texture, n);
 	}
 	/* the GPU's work is done: the events this buffer signals take their values */
 	for (unsigned i = 0; i < s->num_signals; i++) {
@@ -2944,12 +3043,19 @@ tracing(id encoder)
 	return e != NULL && e->trace && __atomic_fetch_add(&trace_lines, 1, __ATOMIC_RELAXED) < 600;
 }
 
+/* Boot 100: RenderBox's widgets drew black; its "RBLayer" command buffers
+ * are traced as well, their first eight encoders a process. */
+static unsigned rb_traced;
+
 static bool
 traced_cmdbuf(id cmdbuf)
 {
 	char label[64] = "";
 	cstring(msg(cmdbuf, "label"), label, sizeof(label));
-	return strncmp(label, "com.apple.coreanimation", 23) == 0;
+	if (strncmp(label, "com.apple.coreanimation", 23) == 0) {
+		return true;
+	}
+	return strcmp(label, "RBLayer") == 0 && __atomic_fetch_add(&rb_traced, 1, __ATOMIC_RELAXED) < 8;
 }
 
 /* "WxH format F" of a texture, or what it is when it is not ours. */
@@ -3041,6 +3147,10 @@ cmdbuf_render_encoder(id self, SEL _cmd, id pass)
 	struct encoder_state *e = encoder != nil ? state_of(encoder) : NULL;
 	if (e != NULL && traced_cmdbuf(self)) {
 		e->trace = true;
+		id first = msg(msg_at(colors, 0), "texture");
+		if (first != nil && c->probe_texture == nil && mesa_texture(first) != NULL) {
+			c->probe_texture = objc_retain(first);
+		}
 		for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 			id a = msg_at(colors, i);
 			id t = msg(a, "texture");

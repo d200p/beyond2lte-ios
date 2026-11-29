@@ -1228,3 +1228,19 @@ control buffers, before the first ioctl and long before `WLC_UP`. Boots 97
 to 99 posted them after the scans. From build 94, mode 24 posts them right
 after the six control buffers; the join's wait for the firmware to take
 them is unchanged. Modes up to 23 still post them before the join.
+
+### Boot 100 (build 94): early receive buffers, still nothing
+
+With the receive buffers posted before any ioctl, the result was the same.
+The firmware took all 255 buffers, and the link was up after 500 ms. The
+receive completion ring's write index stayed at 0 for 2 s, and the network
+left with reason 15. The order was not the cause.
+
+### Round 101: the firmware's counters after the join
+
+In mode 24, after the join, the host asks for `counters` (2048 bytes). That
+is `wl_cnt_info_t`: a version and a length, then xtlvs of an id, a length
+and 32-bit counts. The log gives each xtlv's id and length and its first 64
+counts, as numbers only. They say whether the radio heard the network's
+frames and where they were dropped. The gen1 model answers with a version 30
+record and checks the lines.

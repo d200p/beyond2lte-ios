@@ -75,6 +75,7 @@ enum {
 	kB2LSurfaceTrapUnlock         = 3,
 	kB2LSurfaceTrapRelease        = 4,
 	kB2LSurfaceTrapReleaseFailed  = 5,
+	kB2LSurfaceTrapCount          = 10,     /* boot 100: 6-9 logged with their arguments */
 };
 
 #define B2L_SURFACE_RESULT_SIZE       0xc68
@@ -475,6 +476,12 @@ public:
 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
 
 	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
+	IOReturn trapUseDown(void *id, void *category, void *, void *, void *, void *);
+	IOReturn trapUnknown6(void *, void *, void *, void *, void *, void *);
+	IOReturn trapUnknown7(void *, void *, void *, void *, void *, void *);
+	IOReturn trapUnknown8(void *, void *, void *, void *, void *, void *);
+	IOReturn trapUnknown9(void *, void *, void *, void *, void *, void *);
+	IOReturn useChange(uint32_t id, uintptr_t category, int delta);
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
@@ -931,11 +938,94 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	}
 }
 
+/*
+ * Boot 100: the use counts were not kept (traps 0 and 1 answered success and
+ * did nothing), so every surface looked free to the process that draws it.
+ * Core Animation reuses a backing store's buffer that is not in use, and the
+ * status bar's clock glitched whenever the Control Center opened or closed.
+ * The counts are kept now and logged; how iOS's library reads "in use" is
+ * measured by b2l-metal's surface probe in the same boot.
+ */
+static B2LSurface *b2l_surface_held(IOLock *lock, OSArray *refs, uint32_t id);
+static unsigned b2l_surface_use_logs, b2l_surface_unknown_logs;
+
 IOReturn
-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
-    void *, void *, void *, void *)
+IOSurfaceRootUserClient::useChange(uint32_t id, uintptr_t category, int delta)
 {
+	B2LSurface *s = b2l_surface_held(fLock, fRefs, id);
+	if (s == NULL) {
+		return kIOReturnNotFound;
+	}
+	SInt32 now;
+	if (delta > 0) {
+		now = OSIncrementAtomic(&s->useCount) + 1;
+	} else {
+		SInt32 old;
+		do {
+			old = s->useCount;
+		} while (old > 0 && !OSCompareAndSwap((UInt32)old, (UInt32)(old - 1), (volatile UInt32 *)&s->useCount));
+		now = old > 0 ? old - 1 : 0;
+	}
+	if (b2l_surface_use_logs < 48) {
+		b2l_surface_use_logs++;
+		char name[32];
+		proc_selfname(name, sizeof(name));
+		IOLog("B2L SURF USE: %s %s id %u category %lu: use count %d (%ux%u)\n", name, delta > 0 ? "+1" : "-1", id,
+		    (unsigned long)category, (int)now, s->width, s->height);
+	}
+	s->release();
 	return kIOReturnSuccess;
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapUseCount(void *id, void *category, void *, void *, void *, void *)
+{
+	return useChange((uint32_t)(uintptr_t)id, (uintptr_t)category, +1);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapUseDown(void *id, void *category, void *, void *, void *, void *)
+{
+	return useChange((uint32_t)(uintptr_t)id, (uintptr_t)category, -1);
+}
+
+/* Boot 100: traps 8 and 9 (chronod, backboardd) were refused unseen. */
+static IOReturn
+b2l_surface_unknown_trap(unsigned index, void *a, void *b, void *c, void *d)
+{
+	if (b2l_surface_unknown_logs < 32) {
+		b2l_surface_unknown_logs++;
+		char name[32];
+		proc_selfname(name, sizeof(name));
+		IOLog("B2L SURF TRAP: %s trap %u args %#llx %#llx %#llx %#llx: not known, refused\n", name, index,
+		    (unsigned long long)(uintptr_t)a, (unsigned long long)(uintptr_t)b, (unsigned long long)(uintptr_t)c,
+		    (unsigned long long)(uintptr_t)d);
+	}
+	return kIOReturnUnsupported;
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapUnknown6(void *a, void *b, void *c, void *d, void *, void *)
+{
+	return b2l_surface_unknown_trap(6, a, b, c, d);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapUnknown7(void *a, void *b, void *c, void *d, void *, void *)
+{
+	return b2l_surface_unknown_trap(7, a, b, c, d);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapUnknown8(void *a, void *b, void *c, void *d, void *, void *)
+{
+	return b2l_surface_unknown_trap(8, a, b, c, d);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapUnknown9(void *a, void *b, void *c, void *d, void *, void *)
+{
+	return b2l_surface_unknown_trap(9, a, b, c, d);
 }
 
 static IOReturn
@@ -1286,11 +1376,15 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
 
 static IOExternalTrap b2l_surface_traps[] = {
 	[kB2LSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
-	[kB2LSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+	[kB2LSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseDown },
 	[kB2LSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
 	[kB2LSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
 	[kB2LSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
 	[kB2LSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
+	[6]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown6 },
+	[7]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown7 },
+	[8]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown8 },
+	[9]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown9 },
 };
 
 IOExternalTrap *

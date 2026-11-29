@@ -70,3 +70,18 @@ mediaserverd whose torch level goes to the kernel (`userland/src/inject_media.c`
 MIT). Its addresses are those of iOS 16.5, so they would have to be found
 again for 23G90. `b2l_torch_set()` (0 to 1000) is the kernel call it would
 make.
+
+## Boot 100: lit
+
+The user saw the rear LED light for 2 s. The log, step by step:
+
+- USI10's mux had CMU_TOP's branch (0x10) and was moved to OSCCLK. The
+  mode word was 0 and became I2C (4). The bus pins were outputs (0x11) and
+  became function 2 (0x22).
+- The chip answered. Register 0 reads 0 on the S10. The flash block was
+  `FLED_CTRL1` 0x33, `CTRL2` 0x34, `CUR1` 0xCC and `TIME1` 0x7F. Android's
+  setup changed only `CUR1`, to 0xC3, and read it back.
+- The light was on for 2 s at 60 mA, then off.
+
+From round 101 the loader passes `b2l_torch=1`: the bus and the chip are
+read, and the LED stays off.

@@ -45,6 +45,10 @@ public:
 	OSSerialize              *serializedProperties; /* immutable readback snapshot */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 	volatile UInt32           gpuWritten;   /* the GPU may have written it since a CPU reader last looked */
+	/* Boot 100: IOSurfaceIncrementUseCount/DecrementUseCount (traps 0, 1),
+	 * counted here; where iOS's library reads "in use" is not known yet
+	 * (b2l-metal's surface probe), so nothing else reads it. */
+	volatile SInt32           useCount;
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
