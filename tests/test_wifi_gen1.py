@@ -237,6 +237,8 @@ static void start_firmware(void) {
     tcm11_put(0x2f0720, 1);                 /* the firmware wrote one control completion */
 }
 static unsigned rx22_db, rx22_take;     /* mode 22: rx post doorbells; how many the chip takes */
+static unsigned rxbufpost24;            /* round 104: rxbufpost_sz asked before the receive buffers */
+#define RXLEN (mode >= 24 ? 1670u : 2048u)  /* the length the receive buffers are posted with */
 /* Mode 23: the access point. */
 static unsigned j23_link, j23_flow, j23_tx_r, j23_msg, j23_keys, j23_offers, j23_left, j23_fault, j23_rx_w, j23_tx_cw;
 static unsigned rx23_free[512], nrx23_free;
@@ -274,9 +276,8 @@ static void tcm13_write(uint32_t address, uint32_t value) {
 static const char *iovar_name(unsigned cmd, const char *input) { return cmd == 262 || cmd == 263 ? input : "(not an iovar)"; }
 static void ioctl14(uint32_t value) {
     assert(mode >= 14 && value == 0xff000007 && tcm13(0x2f0700) == 7 && tcm13(0x2f0710) == 6 && !ioctl14_db++);
-    /* Round 100: mode 24 posts the receive buffers before the first ioctl (DHD's dhd_prot_init order);
-     * modes 22 and 23 still post them after the scans. */
-    assert(mode >= 24 ? rx22_db == 1 : !rx22_db);
+    /* Round 104: every mode posts the receive buffers after the scans; mode 24 after rxbufpost_sz too. */
+    assert(!rx22_db);
     db0_13++;
     const uint8_t *item = host_dram + 40 * 6;
     uint32_t request, cmd, low, high;
@@ -447,8 +448,8 @@ static void iovar15(uint32_t value) {
         static const uint32_t one = 1;
         assert(mode >= 21 && length == 32); data = &one; resp = 4;
     } else if (cmd == 262 && !strcmp(input, "rxbufpost_sz")) {
-        static const uint32_t size = 2048;
-        assert(mode >= 24 && length == 32); data = &size; resp = 4;
+        static const uint32_t size = 1670;     /* what the BCM4375's firmware answers (boots 99-103) */
+        assert(mode >= 24 && length == 32 && !rx22_db); data = &size; resp = 4; rxbufpost24 = 1;
     } else if (cmd == 262 && !strcmp(input, "counters")) {
         /* round 101: wl_cnt_info_t, version 30: one xtlv 0x100 of 32 counts (k * 3), then 0x400 of 8 */
         static uint8_t cnt[4 + 4 + 128 + 4 + 32];
@@ -547,7 +548,7 @@ static void iovar15(uint32_t value) {
             v == (!strcmp(input, "wsec") ? 4u : !strcmp(input, "wpa_auth") ? 0x80u : 0u));
     } else if (cmd == 263 && !strcmp(input, "msglevel")) {
         uint32_t lv; memcpy(&lv, input + 9, 4);
-        assert(mode >= 24 && length == 17 && lv == 0x5101);
+        assert(mode >= 24 && length == 25 && lv == 0x5101);
     } else if (cmd == 263 && !strcmp(input, "wpaie")) {
         assert(mode >= 23 && length == 28 && !memcmp(input + 6, j23_rsn, 22));
     } else if (cmd == 26) {                          /* mode 23: WLC_SET_SSID, the join */
@@ -790,7 +791,7 @@ static void rxrepost23(uint32_t value) {
         uint32_t request, low, high;
         memcpy(&request, b + 4, 4); memcpy(&low, b + 24, 4); memcpy(&high, b + 28, 4);
         assert(b[0] == 0x11 && b[3] == (1 + i) % 253 && request >= 0x100 && request < 0x100 + RX_COUNT);
-        assert((b[10] | b[11] << 8) == 2048 && low == HOST13_PA + RX_BASE + 2048 * (request - 0x100) && !high);
+        assert((unsigned)(b[10] | b[11] << 8) == RXLEN && low == HOST13_PA + RX_BASE + 2048 * (request - 0x100) && !high);
         for (unsigned k = 0; k < nrx23_free; k++) assert(rx23_free[k] != request);
         assert(nrx23_free < 512); rx23_free[nrx23_free++] = request;
     }
@@ -799,14 +800,14 @@ static void rxrepost23(uint32_t value) {
 static void rxpost22(uint32_t value) {
     assert(mode >= 22 && value == (0xff000000u | RX_COUNT) && tcm13(0x2f0704) == RX_COUNT && !tcm13(0x2f0714) &&
         !rx22_db++);
-    assert(mode >= 24 ? !ioctl14_db && !up17 : ioctl14_db == 1);
+    assert(ioctl14_db == 1 && (mode < 24 || rxbufpost24));
     for (unsigned i = 0; i < RX_COUNT; i++) {
         const uint8_t *b = host_dram + 0x1000 + 32 * i;
         uint32_t request, meta_low, meta_high, low, high;
         memcpy(&request, b + 4, 4); memcpy(&meta_low, b + 16, 4); memcpy(&meta_high, b + 20, 4);
         memcpy(&low, b + 24, 4); memcpy(&high, b + 28, 4);
         assert(b[0] == 0x11 && !b[1] && !b[2] && b[3] == (1 + i) % 253 && request == 0x100 + i);
-        assert(!(b[8] | b[9]) && (b[10] | b[11] << 8) == 2048 && !b[12] && !b[13] && !b[14] && !b[15]);
+        assert(!(b[8] | b[9]) && (unsigned)(b[10] | b[11] << 8) == RXLEN && !b[12] && !b[13] && !b[14] && !b[15]);
         assert(!meta_low && !meta_high && !high && low == HOST13_PA + RX_BASE + 2048 * i);
         for (unsigned k = 0; k < 2048; k++) assert(!host_dram[RX_BASE + 2048 * i + k] && host_dev[RX_BASE + 2048 * i + k] == 0);
     }
@@ -1291,7 +1292,7 @@ static void reset(unsigned which, unsigned failure) {
     nev18 = 4; ev18[0] = 3; ev18[1] = 4; ev18[2] = 5; ev18[3] = 6; escan18 = scan18_next = escans18 = scan18_directed = 0;
     d2h_total13 = h2d_seen13 = clm19_got = clm19_chunks = clm19_loaded = country19 = 0;
     memset(mask18, 0, 16);
-    rx22_db = 0; rx22_take = RX_COUNT;
+    rx22_db = 0; rx22_take = RX_COUNT; rxbufpost24 = 0;
     j23_link = j23_flow = j23_tx_r = j23_msg = j23_keys = j23_offers = j23_left = j23_fault = j23_rx_w = j23_tx_cw = 0;
     nrx23_free = 0; memset(j23_spa, 0, 6);
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
@@ -2237,14 +2238,11 @@ int main(void) {
     assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase") && !strstr(logs, "aa:bb"));
     assert(strstr(logs, "mode 13: host memory 1048576 bytes at pa 0x9f000000: contiguous owned RAM"));
     assert(strstr(logs, "host_cap left as the firmware has it (Linux brcmfmac's way, mode 24): written and read back\n"));
-    assert(strstr(logs, "mode 24: rxbufpost_sz (status 0): 2048 bytes; posted 2048\n"));
-    assert(strstr(logs, "mode 22: 255 receive buffers of 2048 bytes posted on the rx post ring, write index 255, "));
+    assert(strstr(logs, "mode 24: rxbufpost_sz (status 0): 1670 bytes; the receive buffers are posted with 1670, as DHD "
+        "does\n"));
+    assert(strstr(logs, "mode 22: 255 receive buffers of 1670 bytes posted on the rx post ring, write index 255, "));
     assert(strstr(logs, "mode 22: the firmware took 255 of the 255 receive buffers within 100 ms"));
-    assert(strstr(logs, "mode 24: the 255 receive buffers were posted at start, before WLC_UP, as DHD and brcmfmac "
-        "post them\n"));
-    assert(strstr(logs, "mode 22: 255 receive buffers of 2048 bytes posted") <
-        strstr(logs, "WLC_GET_VAR ver sent") && strstr(logs, "mode 22: 255 receive buffers of 2048 bytes posted") <
-        strstr(logs, "after the WLC_UP"));
+    assert(strstr(logs, "mode 24: rxbufpost_sz (status 0)") < strstr(logs, "mode 22: 255 receive buffers of 1670 bytes"));
     assert(strstr(logs, "mode 23: 4-way message 3 received, its MIC verified (the password is right)"));
     assert(strstr(logs, "DHCP offers 1 (no address logged): the link carries data both ways\n") && j23_offers == 1);
     assert(strstr(logs, "mode 23: WLC_DISASSOC: status 0; link down\n") && j23_left);

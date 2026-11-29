@@ -119,6 +119,13 @@ static unsigned wifi_brcmfmac;          /* mode 24: as brcmfmac does it */
  * core. 0: the stronger signal, as before. */
 static uint32_t wifi_band_pref;
 #define WIFI_RXBUF_BYTES 2048u          /* DHD_FLOWRING_RX_BUFPOST_PKTSZ */
+/* Round 104: the length each receive buffer is posted with (data_buf_len);
+ * the buffers stay WIFI_RXBUF_BYTES apart. Boot 103 (5 GHz): the network's
+ * four copies of message 1 reached the firmware and were counted rxnobuf
+ * ("no buffer"), with all 255 buffers of 2048 bytes taken; the firmware
+ * asks for 1670 (rxbufpost_sz), and DHD posts its buffers only after asking,
+ * with that length. Mode 24 does too. */
+static unsigned wifi_rxbuf_len = WIFI_RXBUF_BYTES;
 #define WIFI_HOST_TXRING 0x28000u       /* mode 23: flow ring 2 */
 #define WIFI_TX_ITEMS 64u
 #define WIFI_TX_ITEM 48u                /* H2DRING_TXPOST_ITEMSIZE, no extension tags */
@@ -2059,7 +2066,7 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
                 const unsigned dlen = c[14] | c[15] << 8, doff = c[16] | c[17] << 8;
                 unsigned ethertype = 0;
                 if (c[0] == 0x12 && id >= 0x100u && id < 0x100u + wifi_rxbufs && dlen >= 14 &&
-                    doff + dlen <= WIFI_RXBUF_BYTES) {
+                    doff + dlen <= wifi_rxbuf_len) {
                     const uint8_t *f = wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * (id - 0x100u) + doff;
                     ethertype = (unsigned)(f[12] << 8 | f[13]);
                 }
@@ -2071,7 +2078,7 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             if (c[0] != 0x12 || id < 0x100u || id >= 0x100u + wifi_rxbufs) continue;   /* MSG_TYPE_RX_CMPLT */
             j->rx_cmplt++;
             const unsigned k = id - 0x100u, len = c[14] | c[15] << 8, off = c[16] | c[17] << 8;
-            if (len >= 14 && off + len <= WIFI_RXBUF_BYTES)
+            if (len >= 14 && off + len <= wifi_rxbuf_len)
                 wifi_join_rx(j, wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k + off, len);
             uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * (j->rx_next % wifi_rings[1].items);
             const uint64_t pa = wifi_host_pa + wifi_rxbuf_off + (uint64_t)WIFI_RXBUF_BYTES * k;
@@ -2079,7 +2086,7 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             e[0] = 0x11;
             e[3] = (uint8_t)((1 + j->rx_next) % 253);
             wifi_put(e + 4, id, 4);
-            wifi_put(e + 10, WIFI_RXBUF_BYTES, 2);
+            wifi_put(e + 10, wifi_rxbuf_len, 2);
             wifi_put(e + 24, (uint32_t)pa, 4);
             wifi_put(e + 28, (uint32_t)(pa >> 32), 4);
             j->rx_next++;
@@ -2522,7 +2529,7 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
          * undecryptable. The firmware's own messages for errors, association,
          * the 802.1X port and security (msglevel's ERROR, ASSOC, PORT, WSEC
          * bits), if this build prints them, say why in its console. */
-        uint8_t lv[8];
+        uint8_t lv[16];                 /* boot 103: 8 bytes were "too short" (-14) */
         memset(lv, 0, sizeof(lv));
         wifi_put(lv, 0x5101u, 4);
         r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "msglevel", lv, sizeof(lv), 0x400u, &status);
@@ -2709,7 +2716,7 @@ wifi_rx_post(struct wifi_region *regions, const uint32_t *info, const char *tag)
         e[0] = 0x11;                            /* MSG_TYPE_RXBUF_POST */
         e[3] = (uint8_t)((1 + k) % 253);
         wifi_put(e + 4, 0x100u + k, 4);
-        wifi_put(e + 10, WIFI_RXBUF_BYTES, 2);  /* data_buf_len; no metadata buffer */
+        wifi_put(e + 10, wifi_rxbuf_len, 2);    /* data_buf_len; no metadata buffer */
         wifi_put(e + 24, (uint32_t)pa, 4);
         wifi_put(e + 28, (uint32_t)(pa >> 32), 4);
     }
@@ -2722,7 +2729,7 @@ wifi_rx_post(struct wifi_region *regions, const uint32_t *info, const char *tag)
         return -1;
     }
     wlog("mode 22: %u receive buffers of %u bytes posted on the rx post ring, write index %u, DB0 %#x\n",
-        wifi_rxbufs, WIFI_RXBUF_BYTES, wifi_rxbufs, 0xff000000u | wifi_rxbufs);
+        wifi_rxbufs, wifi_rxbuf_len, wifi_rxbufs, 0xff000000u | wifi_rxbufs);
     return 0;
 }
 
@@ -2787,12 +2794,14 @@ wifi_host_datapath(struct wifi_region *regions, const uint32_t *info, uint32_t d
         r = wifi_host_var(regions, info, d2h_mb, last, "mode 24", (*next)++, 262, "rxbufpost_sz", NULL, 0, 32,
             WIFI_HOST_IOVAR_IN + 0xc00u, &answer, &bytes, &status);
         if (r) return r < 0 ? -1 : 0;
+        const unsigned want = status == 0 && bytes >= 2 ? (unsigned)(answer[0] | answer[1] << 8) : 0;
+        wifi_rxbuf_len = want >= 256 && want <= WIFI_RXBUF_BYTES ? want : WIFI_RXBUF_BYTES;
         if (status == 0 && bytes >= 2)
-            wlog("mode 24: rxbufpost_sz (status 0): %u bytes; posted %u\n", (unsigned)(answer[0] | answer[1] << 8),
-                WIFI_RXBUF_BYTES);
+            wlog("mode 24: rxbufpost_sz (status 0): %u bytes; the receive buffers are posted with %u, as DHD does\n",
+                want, wifi_rxbuf_len);
         else
-            wlog("mode 24: rxbufpost_sz (status %d, %u bytes): not given; posted %u\n", status, bytes,
-                WIFI_RXBUF_BYTES);
+            wlog("mode 24: rxbufpost_sz (status %d, %u bytes): not given; the receive buffers are posted with %u\n",
+                status, bytes, wifi_rxbuf_len);
     }
     if (wifi_rx_early) {
         wlog("mode 24: the %u receive buffers were posted at start, before WLC_UP, as DHD and brcmfmac post them\n",
@@ -3214,6 +3223,7 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
     const uint32_t host_cap = 7u | 0x400u | 0x1000u | 0x800000u;
     if (!wifi_host) {
         wifi_brcmfmac = mode >= 24;
+        wifi_rxbuf_len = WIFI_RXBUF_BYTES;      /* until mode 24 asks rxbufpost_sz */
         wifi_host_bytes = wifi_brcmfmac ? WIFI_HOST_BYTES_24 : WIFI_HOST_BYTES;
         wifi_rxbufs = wifi_brcmfmac ? WIFI_RXBUFS_24 : WIFI_RXBUFS;
         wifi_rxbuf_off = wifi_brcmfmac ? WIFI_HOST_RXBUF_24 : WIFI_HOST_RXBUF;
@@ -3317,14 +3327,10 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
     wlog("mode 13: 2 ioctl-response and 4 event buffers posted, control submission write index 6, DB0 %#x\n",
         0xff000006u);
     if (wifi_host_poll(regions, info, d2h_mb, 6, "posts", &last)) return;
+    /* Rounds 100-103 posted the receive buffers here in mode 24; boot 103
+     * showed the length matters, not the moment, and DHD asks rxbufpost_sz
+     * first (dhd_sync_with_dongle). They are posted after that now. */
     wifi_rx_early = 0;
-    if (wifi_brcmfmac) {
-        /* Boot 99: DHD (dhd_prot_init) and brcmfmac post the receive buffers
-         * here, before any ioctl and long before WLC_UP; boots 97 to 99 posted
-         * them after the scans and the firmware never filled one. */
-        if (wifi_rx_post(regions, info, "mode 24")) return;
-        wifi_rx_early = 1;
-    }
     if (mode >= 14 && wifi_host_ioctl(regions, info, d2h_mb, &last)) return;
     if (mode >= 15 && wifi_host_hello(regions, mode, info, d2h_mb, &last)) return;
     wifi_log_host_writes(&last, mode < 15);

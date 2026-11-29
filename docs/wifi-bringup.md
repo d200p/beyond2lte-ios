@@ -1295,3 +1295,34 @@ receive ring. The console shows `SPLITRX_MODE: 4` and RSDB: wl0 is
 
 The gen1 model runs mode 24 again with `b2l_wifi_band=5` and joins its
 5 GHz network.
+
+### Boot 103 (build 97): 5 GHz, and the reason
+
+The join on 5 GHz (channel 50, wl0) went the same way: link up, nothing on
+the receive completion ring, and reason 15 after 2.1 s. So the core is not
+the cause. `msglevel` answered -14 (buffer too short) to 8 bytes.
+
+The counters gave the reason:
+
+| Counter | Value |
+|---|---|
+| rxframe | 4 |
+| rxbyte | 452 |
+| rxerror | 4 |
+| rxnobuf | 4 |
+
+So the four copies of message 1 arrived, and were dropped for want of a
+receive buffer, with all 255 of ours taken. Ours were posted with
+`data_buf_len` 2048. The firmware's `rxbufpost_sz` is 1670. DHD
+(`dhd_sync_with_dongle`) asks `rxbufpost_sz` first and then posts its
+receive buffers with exactly that length.
+
+### Round 104: receive buffers as DHD posts them
+
+In mode 24 the receive buffers are posted after `rxbufpost_sz` is
+answered, with that length (256 to 2048; otherwise 2048). Reposts after
+each frame use the same length. The buffers stay 2048 bytes apart in host
+memory. Rounds 100 to 103 posted them early, before any ioctl, and this is
+dropped. `msglevel` is tried again with 16 bytes. The loader still prefers
+5 GHz, so the only difference from boot 103 is the buffers' length. The
+gen1 model answers 1670 and checks the length of every post and repost.
