@@ -1245,3 +1245,27 @@ a struct or an array becomes a tree of registers, one per member that is a
 number. The tree is read back where the phi stands and stored member by
 member on each edge. A member that is a pointer is refused by name, and so
 is a tree of more than 256 registers.
+
+### Boot 99 (build 93): streaks from NoCopy copies; widgets waiting on a handler
+
+The user's screenshots showed the status bar's clock glitching almost every
+time the Control Center opened or closed, and Settings' labels with streaks
+and stale text after scrolling down and back up. These images are drawn with
+the CPU by other processes (SpringBoard, Settings) and reach backboardd as
+`newBufferWithBytesNoCopy` buffers with textures on them. The log said it
+once: "newBufferWithBytesNoCopy: copied, not shared". The bytes were copied
+when the buffer was made, so the GPU showed rows from before and after a
+drawing, and never the next drawing.
+
+From build 94 (libb2l-mesa API version 5, `buffer_share`), the caller's
+memory is the buffer's contents: the CPU reads and writes it there, and the
+GPU's copy is brought in step before each command buffer that binds the
+buffer, copies from it or draws with it as an index buffer. The copy is made
+only when the bytes differ; the log counts refreshes and unchanged buffers.
+
+The widgets were white again, and the Control Center had nothing new.
+WidgetRenderer asked `-newFunctionWithDescriptor:completionHandler:` and got
+the "not implemented" stand-in, which returns nothing: the uber pipeline was
+made, and nothing it needed after came. Build 94 answers it and
+`-newFunctionWithName:constantValues:completionHandler:`, calling the
+handler before returning, as Metal allows.

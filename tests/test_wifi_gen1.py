@@ -266,6 +266,9 @@ static void tcm13_write(uint32_t address, uint32_t value) {
  * completion and WLC_IOCTL_MAGIC in the first ioctl-response buffer. */
 static void ioctl14(uint32_t value) {
     assert(mode >= 14 && value == 0xff000007 && tcm13(0x2f0700) == 7 && tcm13(0x2f0710) == 6 && !ioctl14_db++);
+    /* Round 100: mode 24 posts the receive buffers before the first ioctl (DHD's dhd_prot_init order);
+     * modes 22 and 23 still post them after the scans. */
+    assert(mode >= 24 ? rx22_db == 1 : !rx22_db);
     db0_13++;
     const uint8_t *item = host_dram + 40 * 6;
     uint32_t request, cmd, low, high;
@@ -770,6 +773,7 @@ static void rxrepost23(uint32_t value) {
 static void rxpost22(uint32_t value) {
     assert(mode >= 22 && value == (0xff000000u | RX_COUNT) && tcm13(0x2f0704) == RX_COUNT && !tcm13(0x2f0714) &&
         !rx22_db++);
+    assert(mode >= 24 ? !ioctl14_db && !up17 : ioctl14_db == 1);
     for (unsigned i = 0; i < RX_COUNT; i++) {
         const uint8_t *b = host_dram + 0x1000 + 32 * i;
         uint32_t request, meta_low, meta_high, low, high;
@@ -2210,6 +2214,11 @@ int main(void) {
     assert(strstr(logs, "mode 24: rxbufpost_sz (status 0): 2048 bytes; posted 2048\n"));
     assert(strstr(logs, "mode 22: 255 receive buffers of 2048 bytes posted on the rx post ring, write index 255, "));
     assert(strstr(logs, "mode 22: the firmware took 255 of the 255 receive buffers within 100 ms"));
+    assert(strstr(logs, "mode 24: the 255 receive buffers were posted at start, before WLC_UP, as DHD and brcmfmac "
+        "post them\n"));
+    assert(strstr(logs, "mode 22: 255 receive buffers of 2048 bytes posted") <
+        strstr(logs, "WLC_GET_VAR ver sent") && strstr(logs, "mode 22: 255 receive buffers of 2048 bytes posted") <
+        strstr(logs, "after the WLC_UP"));
     assert(strstr(logs, "mode 23: 4-way message 3 received, its MIC verified (the password is right)"));
     assert(strstr(logs, "DHCP offers 1 (no address logged): the link carries data both ways\n") && j23_offers == 1);
     assert(strstr(logs, "mode 23: WLC_DISASSOC: status 0; link down\n") && j23_left);

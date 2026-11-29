@@ -1211,3 +1211,20 @@ completion layouts). Two things differ, and mode 24 does them brcmfmac's way:
 
 Mode 24 also asks `rxbufpost_sz` and logs the answer, as DHD does before
 posting. The gen1 model runs the whole join in mode 24.
+
+### Boot 99 (build 93): mode 24, still nothing received
+
+The firmware answered `rxbufpost_sz` with 1670 bytes, and took all 255
+receive buffers of 2048 bytes within 100 ms. The join reported the link up
+after 500 ms. For the next 2 s the receive completion ring's write index
+stayed at 0 and no receive completion came; the access point then left with
+reason 15 (the four-way handshake timed out). So brcmfmac's `host_cap` and
+buffer sizes were not the cause.
+
+### Mode 24 from build 94: receive buffers posted before any ioctl
+
+DHD (`dhd_prot_init`) and brcmfmac post the receive buffers right after the
+control buffers, before the first ioctl and long before `WLC_UP`. Boots 97
+to 99 posted them after the scans. From build 94, mode 24 posts them right
+after the six control buffers; the join's wait for the firmware to take
+them is unchanged. Modes up to 23 still post them before the join.
