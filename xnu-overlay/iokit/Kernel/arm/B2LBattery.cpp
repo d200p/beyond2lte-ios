@@ -368,6 +368,10 @@ B2LBattery::bringUpBus()
 	return "configured";
 }
 
+/* The last plausible battery temperature, for B2LTorch's heat guard. */
+static volatile int gB2LBatteryTempCenti;
+static volatile bool gB2LBatteryTempValid;
+
 void
 B2LBattery::sample()
 {
@@ -414,6 +418,10 @@ B2LBattery::sample()
 		}
 	}
 	last = s;
+	if (s.temp_valid) {
+		gB2LBatteryTempCenti = s.temp_centi_c;
+		gB2LBatteryTempValid = true;
+	}
 
 	battery->apply(&s);
 	if (!published) {
@@ -440,6 +448,16 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
  * poll's own way. Polled I2C only (IODelay), no sleeping.
  */
 static B2LBattery *gB2LBatteryForHalt;
+
+extern "C" bool b2l_battery_temperature_centi(int *centi);
+
+extern "C" bool
+b2l_battery_temperature_centi(int *centi)
+{
+	if (!gB2LBatteryTempValid) return false;
+	*centi = gB2LBatteryTempCenti;
+	return true;
+}
 
 void
 B2LBattery::haltKick()

@@ -128,6 +128,7 @@ jobs:
           python3 tests/test_fb_timing.py
           python3 tests/test_platform_uuid.py
           python3 tests/test_battery_model.py
+          python3 tests/test_torch_model.py
           python3 tests/test_power.py
           python3 tests/test-input-poll.py
           bash scripts/test-native-cache.sh

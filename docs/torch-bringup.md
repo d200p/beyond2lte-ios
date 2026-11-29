@@ -1,0 +1,72 @@
+# Rear flashlight (S2MPB02)
+
+The S10's rear LED is driven by the flash block of the S2MPB02, the camera
+PMIC. The Galaxy S9 uses the same chip, on the same bus and address. Scion
+lights it on the S9 (Scion-Project/scion-kernel,
+`drivers/camera/exynos/hakios.s2mpb02_torch.c`, APSL 2.0). B2LTorch follows
+its facts and its staged, read-back approach; the code is ours.
+
+## Where it is on the S10
+
+The facts come from the S10's own device tree (`device/s10-live.dtb`) and
+the S10's Samsung kernel (exynos9820). That kernel is GPL-2.0, read for facts
+only.
+
+| Part | S10 | S9 |
+|---|---|---|
+| Chip | S2MPB02 at 0x59 on `hsi2c@10920000` (USI10 of PERIC1) | same |
+| Bus pins | gpp6-0/1, function 2, no pull | same |
+| USI10 mode word | 0x10821038 (`usi_10`), 4 = I2C | the 9810's |
+| Torch pin | gpg2-4 of PERIC0's GPIO (0x104300C0) | same |
+| Flash pin | gpg3-**6** of PERIC1's GPIO (0x108300C0) | gpg3-5 |
+| `FLED_CTRL2` | `[3:0]` = 4 (no iris LED in beyond1lte's defconfig) | 0x38 (iris IR LED) |
+| USI10 clocks (CMU_PERIC1, 0x10800000) | PCLK +0x20EC, IPCLK +0x20E8, RSTNSYNC +0x2078, Q-channel +0x3060, divider +0x1828, mux +0x260 | other offsets |
+
+The LED is lit the way Android lights it (leds-s2mpb02, its GPIO way):
+
+1. **Set up once.** `FLED_CTRL1` low-voltage mode off and `[7:6]` = 0, so the
+   pins turn the LED on and off. The torch's current goes in `FLED_CUR1[3:0]`
+   (20 mA a step), its timer in `FLED_TIME1[3:0]` (0xF), and `FLED_CTRL2[3:0]`
+   is set to 4.
+2. **On:** flash pin low, torch pin high.
+3. **Off:** both pins low.
+
+Android's flashlight is 60 mA (code 3). The S10's torch table tops out at
+code 12, and Samsung's five user steps at code 10 (200 mA).
+
+## Safety
+
+- The S2MPB02 also makes the cameras' supplies. So only `FLED_CTRL1`,
+  `FLED_CTRL2`, `FLED_CUR1` and `FLED_TIME1` (0x12 to 0x15) are ever written.
+- Each write is read back. A write that does not read back ends all writing
+  for the run.
+- The pins are the SoC's, so a restart turns the LED off.
+- The light stays off while the battery is above 45 °C.
+
+## Steps (`b2l_torch=N`)
+
+| N | What it does |
+|---|---|
+| 0 or none | Nothing. |
+| 1 | Look only. Reads the bus's clocks, pins and mode, brings the bus up, and reads the chip's ID and the flash block's registers. Nothing is written to the chip. |
+| 2 | Everything in step 1, then Android's setup, then the light on for `b2l_torch_secs` (default 2, at most 10) at `b2l_torch_code` (default 3), then off. It starts `b2l_torch_delay_s` (default 15) after the driver starts. |
+
+Round 100 boots with `b2l_torch=2`.
+
+Each step writes these log lines:
+
+- `B2L TORCH CMU:` the clocks as found.
+- `B2L TORCH BUS:` the mode word, the pins, and the input clock (OSCCLK
+  26 MHz through the divider).
+- `B2L TORCH: S2MPB02 ID …` the chip's ID and the flash block's registers.
+- `B2L TORCH: 2: …` the setup, then the light on and off.
+
+## Not done yet
+
+Control Center's flashlight button. It reaches mediaserverd's
+FigFlashlight, which asks the capture stack for a back camera's
+`TorchLevel`. On the S9, Scion gives FigFlashlight a stand-in device inside
+mediaserverd whose torch level goes to the kernel (`userland/src/inject_media.c`,
+MIT). Its addresses are those of iOS 16.5, so they would have to be found
+again for 23G90. `b2l_torch_set()` (0 to 1000) is the kernel call it would
+make.
