@@ -72,6 +72,7 @@ struct bo {
 	uint8_t *cpu;
 	int live;
 	uint32_t surface;               /* imported IOSurface id, 0 for our own */
+	uint64_t last_seq;              /* boot 98: the last queued chain whose submit named it */
 };
 
 /* Fds standing for IOSurfaces (b2l_drm_surface_fd), found again by fstat. */
@@ -1094,6 +1095,16 @@ submit(struct drm_panfrost_submit *args)
 		}
 		drm.jobs++;
 		drm.last_seq = out[0];
+		/* Boot 98: WAIT_BO waits for the chains that name a buffer, as Linux's
+		 * reservation objects do, not for every chain queued (boot 98's draw_vbo
+		 * still slept in WAIT_BO for work that had nothing to do with it). */
+		const uint32_t *named = (const uint32_t *)(uintptr_t)args->bo_handles;
+		for (uint32_t i = 0; named != NULL && i < args->bo_handle_count; i++) {
+			struct bo *used = bo_get(named[i]);
+			if (used != NULL) {
+				used->last_seq = out[0];
+			}
+		}
 		if (drm.jobs <= CHAIN_LOGGED) {
 			chain_note(args, 0);
 		}
@@ -1165,13 +1176,15 @@ ioctl_locked(unsigned long request, void *arg)
 	case DRM_IOCTL_PANFROST_WAIT_BO: {
 		/* Boot 97: every chain submitted so far, by the absolute deadline (0: just ask). */
 		struct drm_panfrost_wait_bo *a = arg;
-		if (bo_get(a->handle) == NULL) {
+		struct bo *bo = bo_get(a->handle);
+		if (bo == NULL) {
 			return fail(ENOENT);
 		}
-		if (!drm.async || drm.last_seq <= drm.done_seq) {
+		/* Boot 98: the chains that named this buffer; none (0) is done already. */
+		if (!drm.async || bo->last_seq <= drm.done_seq) {
 			return 0;
 		}
-		return chain_wait(drm.last_seq, a->timeout_ns) ? 0 : fail(a->timeout_ns <= 0 ? EBUSY : ETIMEDOUT);
+		return chain_wait(bo->last_seq, a->timeout_ns) ? 0 : fail(a->timeout_ns <= 0 ? EBUSY : ETIMEDOUT);
 	}
 	case DRM_IOCTL_PANFROST_MADVISE: {
 		struct drm_panfrost_madvise *a = arg;

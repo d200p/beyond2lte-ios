@@ -5535,6 +5535,74 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
    return true;
 }
 
+/* S10 port, boot 98: A PHI OF AN AGGREGATE. RenderBox's uber_fragment (the
+ * widgets, the Control Center's controls) carries a struct across an edge. A
+ * struct is a tree of values here and never one NIR value, so its phi is a tree
+ * of registers, one per member that is a number: read back as a tree where the
+ * phi stands, and stored member by member at the end of each predecessor. A
+ * member that is a pointer has no register (a pointer is a resolution, not
+ * bits), and is refused by name. Arrays are the same with `count` members; a
+ * tree of more than 256 registers is refused rather than built.
+ */
+static struct air_val *
+phi_reg_tree(struct air_ctx *c, nir_builder *entry, const struct air_type *t, unsigned *budget)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      const unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
+      struct air_val *agg = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++) {
+         agg->elems[i] = phi_reg_tree(c, entry, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, budget);
+         if (!agg->elems[i])
+            return NULL;
+      }
+      return agg;
+   }
+   if (t->kind == AIR_TYPE_POINTER) {
+      air_error(c, "instruction: a phi of a struct that holds a pointer, which has no register");
+      return NULL;
+   }
+   if (*budget == 0) {
+      air_error(c, "instruction: a phi of an aggregate of more than 256 members");
+      return NULL;
+   }
+   (*budget)--;
+   return air_val_ssa(c, nir_decl_reg(entry, air_nir_components(t), air_narrow_bits(c, t), 0));
+}
+
+static struct air_val *
+phi_load_tree(struct air_ctx *c, const struct air_val *regs)
+{
+   if (regs->kind != AIR_VAL_AGG)
+      return air_val_ssa(c, nir_load_reg(&c->b, regs->def));
+   struct air_val *agg = air_val_agg(c, regs->num_elems);
+   for (unsigned i = 0; i < regs->num_elems; i++)
+      agg->elems[i] = phi_load_tree(c, regs->elems[i]);
+   return agg;
+}
+
+static bool
+phi_store_tree(struct air_ctx *c, const struct air_val *regs, const struct air_val *v)
+{
+   if (!v)
+      return false;
+   if (regs->kind == AIR_VAL_AGG) {
+      if (v->kind != AIR_VAL_AGG || v->num_elems != regs->num_elems)
+         return air_error(c, "instruction: a phi of an aggregate whose operand is not an aggregate of "
+                             "the same shape");
+      for (unsigned i = 0; i < regs->num_elems; i++) {
+         if (v->elems[i] == NULL)
+            continue;   /* an undefined member: the register holds whatever it held */
+         if (!phi_store_tree(c, regs->elems[i], v->elems[i]))
+            return false;
+      }
+      return true;
+   }
+   if (v->kind != AIR_VAL_SSA)
+      return air_error(c, "instruction: a phi of an aggregate whose member over an edge is not a number");
+   nir_store_reg(&c->b, v->def, regs->def);
+   return true;
+}
+
 static bool
 translate_body(struct air_ctx *c)
 {
@@ -5564,10 +5632,14 @@ translate_body(struct air_ctx *c)
           * not what is wrong with it.
           */
          if (in->base.type->kind == AIR_TYPE_STRUCT ||
-             in->base.type->kind == AIR_TYPE_ARRAY)
-            return air_error(c, "instruction: a phi of %s, which NIR has no register for",
-                             in->base.type->kind == AIR_TYPE_STRUCT ? "a struct"
-                                                                    : "an array");
+             in->base.type->kind == AIR_TYPE_ARRAY) {
+            unsigned budget = 256;
+            struct air_val *tree = phi_reg_tree(c, &entry, in->base.type, &budget);
+            if (!tree)
+               return false;
+            _mesa_hash_table_insert(c->phi_regs, in, tree);
+            continue;
+         }
          /* A phi of a width NIR has no register for is exact: the register
           * is the next width up and a phi only COPIES, so a canonical value
           * in is a canonical value out (narrow_int_bits). What may be done
@@ -5647,6 +5719,10 @@ translate_body(struct air_ctx *c)
             continue;
          }
          struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
+         if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
+            air_set(c, &in->base, phi_load_tree(c, e->data));
+            continue;
+         }
          air_set(c, &in->base,
                  air_val_ssa(c, nir_load_reg(&c->b, e->data)));
       }
@@ -5849,6 +5925,13 @@ translate_body(struct air_ctx *c)
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
             c->b.cursor = *(nir_cursor *)ce->data;
+            if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
+               if (!undef_operand(in->operands[k]) &&
+                   !phi_store_tree(c, re->data, air_get(c, in->operands[k])))
+                  return false;
+               *(nir_cursor *)ce->data = c->b.cursor;
+               continue;
+            }
             nir_def *val;
             if (in->base.type->kind == AIR_TYPE_POINTER && undef_operand(in->operands[k]))
                continue;   /* the register holds whatever it held: undef over this edge */

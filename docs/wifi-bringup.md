@@ -1188,3 +1188,26 @@ From boot 98 the join logs, every 500 ms for 6 s:
 
 It also logs the first six receive completions: type, id, status, length,
 offset, flags, and only the EtherType of the frame.
+
+### Boot 98 (build 92): the firmware drops what it receives
+
+The rings while associated, every 500 ms: the receive completion ring's
+write index stayed at 0, with all 32 receive buffers taken. The firmware's
+console printed `EL: 30 6c50` three times, one second apart, which is
+likely the access point's three copies of message 1 being dropped before
+the host. The access point then gave up (reason 15).
+
+### Mode 24: the S9's settings (Linux brcmfmac's)
+
+Scion's Galaxy S9 receives through Linux brcmfmac on a BCM4361. Our receive
+items match brcmfmac's (item sizes 40/32/24/24/40, the receive post and
+completion layouts). Two things differ, and mode 24 does them brcmfmac's way:
+
+- **`host_cap`** is not written. Mode 13 still writes DHD's `0x801407`:
+  version 7, `HOSTCAP_H2D_ENABLE_HOSTRDY`, `HOSTCAP_DS_NO_OOB_DW` and
+  `HOSTCAP_UR_FW_NO_TRAP`.
+- **Receive buffers:** 255 of 2048 bytes, from 0x40000 in 1 MiB of host
+  memory (256 KiB before).
+
+Mode 24 also asks `rxbufpost_sz` and logs the answer, as DHD does before
+posting. The gen1 model runs the whole join in mode 24.

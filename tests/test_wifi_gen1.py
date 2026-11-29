@@ -125,7 +125,11 @@ typedef void *vm_map_t;
 #define VM_KERN_MEMORY_IOKIT 1
 #define ptoa_64(p) ((uint64_t)(p) << PAGE_SHIFT)
 #define HOST13_PA 0x9f000000u
-#define HOST13_BYTES 0x40000u
+#define HOST13_BYTES 0x100000u          /* the most: mode 24's 1 MiB */
+/* mode 24 (the S9's settings): 1 MiB, 255 receive buffers from 0x40000, no host_cap */
+#define HOST13_SIZE (mode >= 24 ? 0x100000u : 0x40000u)
+#define RX_BASE (mode >= 24 ? 0x40000u : 0x30000u)
+#define RX_COUNT (mode >= 24 ? 255u : 32u)
 static vm_map_t kernel_map;
 static pmap_t kernel_pmap;
 static _Alignas(16384) uint8_t host_cpu[HOST13_BYTES];
@@ -134,7 +138,7 @@ static unsigned host13_fault, host_allocs, cleans, flushes, bme_ever, hostready1
 static uint32_t mailbox13;
 static kern_return_t kmem_alloc_contig(vm_map_t map, vm_offset_t *va, vm_size_t size, vm_offset_t mask,
     ppnum_t max, ppnum_t pmask, unsigned flags, int tag) {
-    assert(mode >= 13 && !map && size == HOST13_BYTES && mask == PAGE_MASK && max == 0x3ffff && !pmask);
+    assert(mode >= 13 && !map && size == HOST13_SIZE && mask == PAGE_MASK && max == 0x3ffff && !pmask);
     assert(flags == (KMA_DATA | KMA_ZERO | KMA_PERMANENT) && tag == VM_KERN_MEMORY_IOKIT && !host_allocs++);
     if (host13_fault == 1) return 3;
     memset(host_cpu, 0, sizeof(host_cpu));      /* KMA_ZERO, through the cache */
@@ -144,13 +148,13 @@ static kern_return_t kmem_alloc_contig(vm_map_t map, vm_offset_t *va, vm_size_t 
 }
 ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va) {
     uintptr_t base = (uintptr_t)host_cpu;
-    assert(!pmap && va >= base && va < base + HOST13_BYTES && !((va - base) % PAGE_SIZE));
+    assert(!pmap && va >= base && va < base + HOST13_SIZE && !((va - base) % PAGE_SIZE));
     unsigned page = (unsigned)((va - base) / PAGE_SIZE);
     return (HOST13_PA >> PAGE_SHIFT) + page + (host13_fault == 2 && page == 3 ? 7u : 0u);
 }
 static unsigned host13_offset(vm_offset_t va, unsigned long size) {
     uintptr_t base = (uintptr_t)host_cpu;
-    assert(mode >= 13 && host_allocs == 1 && va >= base && size && va + size <= base + HOST13_BYTES);
+    assert(mode >= 13 && host_allocs == 1 && va >= base && size && va + size <= base + HOST13_SIZE);
     return (unsigned)(va - base);
 }
 static void CleanPoC_DcacheRegion(vm_offset_t va, unsigned long size) {
@@ -170,7 +174,7 @@ struct b2l_ram_range { uint64_t base, size; };
 static struct b2l_ram_range b2l_owned_ram[1] = { { 0x80000000u, 0x20000000u } };
 static unsigned b2l_owned_ram_count = 1;
 static int b2l_ram_contains_range(const struct b2l_ram_range *r, unsigned n, uint64_t pa, uint64_t size) {
-    assert(r == b2l_owned_ram && n == 1 && size == HOST13_BYTES);
+    assert(r == b2l_owned_ram && n == 1 && size == HOST13_SIZE);
     return host13_fault != 3 && pa >= r->base && pa + size <= r->base + r->size;
 }
 /* Bus mastering: off on both sides, or (mode 13, host memory in place) on at
@@ -228,7 +232,7 @@ static void start_firmware(void) {
 static unsigned rx22_db, rx22_take;     /* mode 22: rx post doorbells; how many the chip takes */
 /* Mode 23: the access point. */
 static unsigned j23_link, j23_flow, j23_tx_r, j23_msg, j23_keys, j23_offers, j23_left, j23_fault, j23_rx_w, j23_tx_cw;
-static unsigned rx23_free[64], nrx23_free;
+static unsigned rx23_free[512], nrx23_free;
 static uint8_t j23_aa[6], j23_spa[6], j23_anonce[32], j23_snonce[32], j23_pmk[32], j23_ptk[48];
 static const uint8_t j23_rsn[22] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
 static const uint8_t j23_gtk[16] = { 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f };
@@ -249,7 +253,7 @@ static void tcm13_write(uint32_t address, uint32_t value) {
     else if (address == 0x2f0730 && hostready13)     /* the read index given back */
         assert(mode >= 15 && master13_on() && db0_13 >= 2 && value == tcm13(0x2f0720));
     else if (address == 0x2f0704 && hostready13)     /* mode 22: the rx post ring; mode 23 posts again */
-        assert(mode >= 22 && master13_on() && (!rx22_db ? value == 32 && !tcm13(0x2f0704) && !tcm13(0x2f0714) :
+        assert(mode >= 22 && master13_on() && (!rx22_db ? value == RX_COUNT && !tcm13(0x2f0704) && !tcm13(0x2f0714) :
             mode >= 23 && value < 512));
     else if ((address == 0x2f0708 || address == 0x2f0718) && hostready13)     /* mode 23: flow ring 2 */
         assert(mode >= 23 && master13_on() && (value == 0 ? !j23_flow : address == 0x2f0708 && j23_flow && value < 64));
@@ -431,6 +435,9 @@ static void iovar15(uint32_t value) {
     } else if (cmd == 262 && !strcmp(input, "sup_wpa")) {
         static const uint32_t one = 1;
         assert(mode >= 21 && length == 32); data = &one; resp = 4;
+    } else if (cmd == 262 && !strcmp(input, "rxbufpost_sz")) {
+        static const uint32_t size = 2048;
+        assert(mode >= 24 && length == 32); data = &size; resp = 4;
     } else if (cmd == 262 && !strcmp(input, "cisdump")) {
         /* boot 95: a CIS with the chip's address (never logged), the board type and revision */
         static uint8_t cis[48];
@@ -631,7 +638,7 @@ static void rx23(const uint8_t *frame, unsigned len) {
     const unsigned id = rx23_free[0];
     memmove(rx23_free, rx23_free + 1, --nrx23_free * sizeof(rx23_free[0]));
     const unsigned k = id - 0x100;
-    memcpy(host_dram + 0x30000 + 2048 * k, frame, len); memset(host_dev + 0x30000 + 2048 * k, 1, len);
+    memcpy(host_dram + RX_BASE + 2048 * k, frame, len); memset(host_dev + RX_BASE + 2048 * k, 1, len);
     uint8_t c[40] = { 0 };
     c[0] = 0x12; memcpy(c + 4, &id, 4); c[14] = (uint8_t)len; c[15] = (uint8_t)(len >> 8);
     memcpy(host_dram + 0xc000 + 40 * j23_rx_w, c, 40); memset(host_dev + 0xc000 + 40 * j23_rx_w, 1, 40);
@@ -753,24 +760,25 @@ static void rxrepost23(uint32_t value) {
         const uint8_t *b = host_dram + 0x1000 + 32 * i;
         uint32_t request, low, high;
         memcpy(&request, b + 4, 4); memcpy(&low, b + 24, 4); memcpy(&high, b + 28, 4);
-        assert(b[0] == 0x11 && b[3] == (1 + i) % 253 && request >= 0x100 && request < 0x120);
-        assert((b[10] | b[11] << 8) == 2048 && low == HOST13_PA + 0x30000 + 2048 * (request - 0x100) && !high);
+        assert(b[0] == 0x11 && b[3] == (1 + i) % 253 && request >= 0x100 && request < 0x100 + RX_COUNT);
+        assert((b[10] | b[11] << 8) == 2048 && low == HOST13_PA + RX_BASE + 2048 * (request - 0x100) && !high);
         for (unsigned k = 0; k < nrx23_free; k++) assert(rx23_free[k] != request);
-        assert(nrx23_free < 64); rx23_free[nrx23_free++] = request;
+        assert(nrx23_free < 512); rx23_free[nrx23_free++] = request;
     }
     tcm11[(0x2f0714 - 0x170000) / 4] = w;
 }
 static void rxpost22(uint32_t value) {
-    assert(mode >= 22 && value == 0xff000020u && tcm13(0x2f0704) == 32 && !tcm13(0x2f0714) && !rx22_db++);
-    for (unsigned i = 0; i < 32; i++) {
+    assert(mode >= 22 && value == (0xff000000u | RX_COUNT) && tcm13(0x2f0704) == RX_COUNT && !tcm13(0x2f0714) &&
+        !rx22_db++);
+    for (unsigned i = 0; i < RX_COUNT; i++) {
         const uint8_t *b = host_dram + 0x1000 + 32 * i;
         uint32_t request, meta_low, meta_high, low, high;
         memcpy(&request, b + 4, 4); memcpy(&meta_low, b + 16, 4); memcpy(&meta_high, b + 20, 4);
         memcpy(&low, b + 24, 4); memcpy(&high, b + 28, 4);
-        assert(b[0] == 0x11 && !b[1] && !b[2] && b[3] == 1 + i && request == 0x100 + i);
+        assert(b[0] == 0x11 && !b[1] && !b[2] && b[3] == (1 + i) % 253 && request == 0x100 + i);
         assert(!(b[8] | b[9]) && (b[10] | b[11] << 8) == 2048 && !b[12] && !b[13] && !b[14] && !b[15]);
-        assert(!meta_low && !meta_high && !high && low == HOST13_PA + 0x30000 + 2048 * i);
-        for (unsigned k = 0; k < 2048; k++) assert(!host_dram[0x30000 + 2048 * i + k] && host_dev[0x30000 + 2048 * i + k] == 0);
+        assert(!meta_low && !meta_high && !high && low == HOST13_PA + RX_BASE + 2048 * i);
+        for (unsigned k = 0; k < 2048; k++) assert(!host_dram[RX_BASE + 2048 * i + k] && host_dev[RX_BASE + 2048 * i + k] == 0);
     }
     tcm11[(0x2f0714 - 0x170000) / 4] = rx22_take;
     for (unsigned i = 0; i < rx22_take; i++) rx23_free[nrx23_free++] = 0x100 + i;
@@ -788,8 +796,8 @@ static void pcie13_write(unsigned off, uint32_t value) {
             assert(tcm13(0x2f0608 + 16 * r) == HOST13_PA + rings[r][0] && !tcm13(0x2f060c + 16 * r));
         }
         assert(tcm13(0x2f0034) == 8 && tcm13(0x2f0038) == HOST13_PA + 0x11000 && !tcm13(0x2f003c));
-        assert(tcm13(0x2f0054) == 0x801407 && !tcm13(0x2f0720));
-        for (unsigned i = 0; i < HOST13_BYTES; i++) assert(!host_dram[i]);
+        assert(tcm13(0x2f0054) == (mode >= 24 ? 0u : 0x801407u) && !tcm13(0x2f0720));
+        for (unsigned i = 0; i < HOST13_SIZE; i++) assert(!host_dram[i]);
         return;
     }
     assert(off == 0x140 && hostready13);
@@ -1253,7 +1261,7 @@ static void reset(unsigned which, unsigned failure) {
     nev18 = 4; ev18[0] = 3; ev18[1] = 4; ev18[2] = 5; ev18[3] = 6; escan18 = scan18_next = escans18 = scan18_directed = 0;
     d2h_total13 = h2d_seen13 = clm19_got = clm19_chunks = clm19_loaded = country19 = 0;
     memset(mask18, 0, 16);
-    rx22_db = 0; rx22_take = 32;
+    rx22_db = 0; rx22_take = RX_COUNT;
     j23_link = j23_flow = j23_tx_r = j23_msg = j23_keys = j23_offers = j23_left = j23_fault = j23_rx_w = j23_tx_cw = 0;
     nrx23_free = 0; memset(j23_spa, 0, 6);
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
@@ -2186,6 +2194,26 @@ int main(void) {
         assert(strstr(logs, "mode 23: WLC_DISASSOC: status 0; link down\n") && j23_left);
     }
     puts("Firmware join, mode 23: WPA2-PSK 4-way handshake on the host, keys, a DHCP offer, leaving; nothing named passed");
+    /* Boot 98, mode 24: the S9's settings (Linux brcmfmac's): 255 receive buffers in 1 MiB of host memory,
+     * host_cap left as the firmware has it, rxbufpost_sz asked; the same join. */
+    mode = 24;
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0;
+    b2l_pbkdf2_sha1((const uint8_t *)"model passphrase", 16, (const uint8_t *)"ModelNet", 8, 4096, j23_pmk, 32);
+    b2l_wifi_diag_start();
+    verify_quiet();
+    assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase") && !strstr(logs, "aa:bb"));
+    assert(strstr(logs, "mode 13: host memory 1048576 bytes at pa 0x9f000000: contiguous owned RAM"));
+    assert(strstr(logs, "host_cap left as the firmware has it (Linux brcmfmac's way, mode 24): written and read back\n"));
+    assert(strstr(logs, "mode 24: rxbufpost_sz (status 0): 2048 bytes; posted 2048\n"));
+    assert(strstr(logs, "mode 22: 255 receive buffers of 2048 bytes posted on the rx post ring, write index 255, "));
+    assert(strstr(logs, "mode 22: the firmware took 255 of the 255 receive buffers within 100 ms"));
+    assert(strstr(logs, "mode 23: 4-way message 3 received, its MIC verified (the password is right)"));
+    assert(strstr(logs, "DHCP offers 1 (no address logged): the link carries data both ways\n") && j23_offers == 1);
+    assert(strstr(logs, "mode 23: WLC_DISASSOC: status 0; link down\n") && j23_left);
+    puts("Firmware join, mode 24: the S9's settings (255 receive buffers, no host_cap, rxbufpost_sz), the same join passed");
 }
 '''
 

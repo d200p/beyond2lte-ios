@@ -465,7 +465,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * read, and the receive path's buffers posted, nothing sent.
                  * Mode 23: the join of the network the private record names
                  * (B2LFW004), the 4-way handshake on the host, a DHCP probe. */
-                "b2l_wifi_diag=23 "
+                "b2l_wifi_diag=24 "
                 /* S10 port: no b2l_recovery_after any more (boot 85, the
                  * user's request): the phone stays in iOS; both volume keys
                  * held for 3 s sync the log and restart into TWRP

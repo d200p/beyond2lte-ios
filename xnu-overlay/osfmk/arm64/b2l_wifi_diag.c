@@ -93,6 +93,13 @@
 #define WIFI_H2D_DB1 0x144u
 #define WIFI_MAILBOX_INT 0xc30u
 #define WIFI_HOST_BYTES 0x40000u        /* mode 19: 256 KiB (one clmload chunk's input above 128 KiB) */
+/* Boot 98, mode 24: the S9's settings (Scion's port runs Linux brcmfmac, whose
+ * receive path works on the BCM4361): 255 receive buffers of 2 KiB from
+ * 0x40000 in 1 MiB of host memory, and host_cap left as the firmware has it.
+ * Boots 97 and 98 associated and the firmware never handed over a frame. */
+#define WIFI_HOST_BYTES_24 0x100000u
+#define WIFI_HOST_RXBUF_24 0x40000u
+#define WIFI_RXBUFS_24 255u
 #define WIFI_HOST_SCRATCH 0x11000u      /* DMA_D2H_SCRATCH_BUF_LEN 8 */
 #define WIFI_HOST_IOCTL_IN 0x11800u     /* mode 14: the ioctl's input */
 #define WIFI_HOST_IOCTL 0x12000u        /* two 8 KiB ioctl-response buffers */
@@ -104,6 +111,8 @@
 #define WIFI_HOST_BLOB_IN 0x20000u      /* mode 19: one clmload chunk's input, 2 KiB */
 #define WIFI_HOST_RXBUF 0x30000u        /* mode 22: the receive buffers */
 #define WIFI_RXBUFS 32u
+static unsigned wifi_host_bytes = WIFI_HOST_BYTES, wifi_rxbufs = WIFI_RXBUFS, wifi_rxbuf_off = 0x30000u;
+static unsigned wifi_brcmfmac;          /* mode 24: as brcmfmac does it */
 #define WIFI_RXBUF_BYTES 2048u          /* DHD_FLOWRING_RX_BUFPOST_PKTSZ */
 #define WIFI_HOST_TXRING 0x28000u       /* mode 23: flow ring 2 */
 #define WIFI_TX_ITEMS 64u
@@ -996,16 +1005,16 @@ wifi_host_memory(void)
 {
     vm_offset_t va = 0;
     if (wifi_host) return 0;
-    if (kmem_alloc_contig(kernel_map, &va, WIFI_HOST_BYTES, PAGE_MASK, (ppnum_t)(((1ull << 32) >> PAGE_SHIFT) - 1),
+    if (kmem_alloc_contig(kernel_map, &va, wifi_host_bytes, PAGE_MASK, (ppnum_t)(((1ull << 32) >> PAGE_SHIFT) - 1),
             0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || !va) {
         wlog("mode 13: no contiguous host memory below 4 GiB; host side not started\n");
         return -1;
     }
     uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
-    int contiguous = pa != 0 && !(pa & 4095u) && pa + WIFI_HOST_BYTES <= (1ull << 32);
-    for (uint32_t off = PAGE_SIZE; contiguous && off < WIFI_HOST_BYTES; off += PAGE_SIZE)
+    int contiguous = pa != 0 && !(pa & 4095u) && pa + wifi_host_bytes <= (1ull << 32);
+    for (uint32_t off = PAGE_SIZE; contiguous && off < wifi_host_bytes; off += PAGE_SIZE)
         contiguous = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)(va + off))) == pa + off;
-    if (!contiguous || !b2l_ram_contains_range(b2l_owned_ram, b2l_owned_ram_count, pa, WIFI_HOST_BYTES)) {
+    if (!contiguous || !b2l_ram_contains_range(b2l_owned_ram, b2l_owned_ram_count, pa, wifi_host_bytes)) {
         wlog("mode 13: host memory at pa %#llx is not contiguous owned RAM below 4 GiB; kept, not used\n",
             (unsigned long long)pa);
         return -1;
@@ -1013,7 +1022,7 @@ wifi_host_memory(void)
     wifi_host = (uint8_t *)va;
     wifi_host_pa = pa;
     wlog("mode 13: host memory %u bytes at pa %#llx: contiguous owned RAM, zeroed, never freed\n",
-        WIFI_HOST_BYTES, (unsigned long long)pa);
+        wifi_host_bytes, (unsigned long long)pa);
     return 0;
 }
 
@@ -1131,7 +1140,7 @@ wifi_host_buffer(uint32_t request)
 static void
 wifi_log_host_writes(const struct wifi_host_view *v, int dump_buffers)
 {
-    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     for (unsigned r = 2; r < 5; r++) {
         unsigned n = v->d2h_write[r - 2] < wifi_rings[r].items ? v->d2h_write[r - 2] : 0, first = 0;
         if (r == 2) {       /* the last 16 control completions, counted through ring wraps */
@@ -1309,7 +1318,7 @@ wifi_host_var(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
             windex, 0xff000000u | windex);
     if (wifi_quick ? wifi_host_wait(regions, info, d2h_mb, done, last) :
         wifi_host_poll(regions, info, d2h_mb, item + 1, name, last)) return -1;
-    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     const unsigned upto = last->d2h_count;
     int found = 0;
     if (upto - wifi_d2h_parsed >= wifi_rings[2].items) wifi_d2h_parsed = upto - (wifi_rings[2].items - 1);
@@ -1596,7 +1605,7 @@ wifi_host_up(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     if (r) return r;
     wlog("mode 17: isup (status %d, %u bytes): %u\n", status, bytes, bytes >= 4 ? wifi_le32(answer) : 0);
     if (wifi_host_poll(regions, info, d2h_mb, *next, "isup", last)) return -1;
-    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     unsigned events = 0;
     const uint32_t upto = last->d2h_count;
     for (uint32_t i = upto - from >= wifi_rings[2].items ? upto - (wifi_rings[2].items - 1) : from; i < upto; i++) {
@@ -1825,7 +1834,7 @@ wifi_scan_wait(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             wlog("mode 18: %u completions since the last read, more than the ring; stopped\n", w - *at);
             break;
         }
-        if (w != *at) FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+        if (w != *at) FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
         for (; *at < w; (*at)++) {
             const uint8_t *c = wifi_host + wifi_rings[2].offset + wifi_rings[2].size * (*at % wifi_rings[2].items);
             if (c[0] != 0x0e) continue;
@@ -1989,7 +1998,7 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     uint64_t deadline;
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
     if (wifi_host_view(regions, info, d2h_mb, last, deadline)) return -1;
-    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     unsigned posted = 0, reposted = 0;
     const uint32_t upto = last->d2h_count;
     if (upto - wifi_d2h_parsed >= wifi_rings[2].items) wifi_d2h_parsed = upto - (wifi_rings[2].items - 1);
@@ -2041,9 +2050,9 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
                 /* type, request id, status, length, offset and flags; of the frame only its EtherType */
                 const unsigned dlen = c[14] | c[15] << 8, doff = c[16] | c[17] << 8;
                 unsigned ethertype = 0;
-                if (c[0] == 0x12 && id >= 0x100u && id < 0x100u + WIFI_RXBUFS && dlen >= 14 &&
+                if (c[0] == 0x12 && id >= 0x100u && id < 0x100u + wifi_rxbufs && dlen >= 14 &&
                     doff + dlen <= WIFI_RXBUF_BYTES) {
-                    const uint8_t *f = wifi_host + WIFI_HOST_RXBUF + WIFI_RXBUF_BYTES * (id - 0x100u) + doff;
+                    const uint8_t *f = wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * (id - 0x100u) + doff;
                     ethertype = (unsigned)(f[12] << 8 | f[13]);
                 }
                 j->rx_described++;
@@ -2051,13 +2060,13 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
                     "EtherType %#x\n", j->rx_items, c[0], id, (unsigned)(c[8] | c[9] << 8), dlen, doff,
                     (unsigned)(c[18] | c[19] << 8), ethertype);
             }
-            if (c[0] != 0x12 || id < 0x100u || id >= 0x100u + WIFI_RXBUFS) continue;   /* MSG_TYPE_RX_CMPLT */
+            if (c[0] != 0x12 || id < 0x100u || id >= 0x100u + wifi_rxbufs) continue;   /* MSG_TYPE_RX_CMPLT */
             j->rx_cmplt++;
             const unsigned k = id - 0x100u, len = c[14] | c[15] << 8, off = c[16] | c[17] << 8;
             if (len >= 14 && off + len <= WIFI_RXBUF_BYTES)
-                wifi_join_rx(j, wifi_host + WIFI_HOST_RXBUF + WIFI_RXBUF_BYTES * k + off, len);
+                wifi_join_rx(j, wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k + off, len);
             uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * (j->rx_next % wifi_rings[1].items);
-            const uint64_t pa = wifi_host_pa + WIFI_HOST_RXBUF + (uint64_t)WIFI_RXBUF_BYTES * k;
+            const uint64_t pa = wifi_host_pa + wifi_rxbuf_off + (uint64_t)WIFI_RXBUF_BYTES * k;
             memset(e, 0, wifi_rings[1].size);
             e[0] = 0x11;
             e[3] = (uint8_t)((1 + j->rx_next) % 253);
@@ -2459,7 +2468,7 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     memset(ssid, 0, sizeof(ssid));
     j.rx_read = last->d2h_write[2] < wifi_rings[4].items ? last->d2h_write[2] : 0;
     j.tx_seen = last->d2h_write[1] < wifi_rings[3].items ? last->d2h_write[1] : 0;
-    j.rx_next = WIFI_RXBUFS;
+    j.rx_next = wifi_rxbufs;
     wifi_joining = &j;
     r = wifi_join_set(regions, info, d2h_mb, last, next, 26, "WLC_SET_SSID", join, sizeof(join), 0x600u, &status);
     memset(join, 0, sizeof(join));
@@ -2660,11 +2669,26 @@ wifi_host_datapath(struct wifi_region *regions, const uint32_t *info, uint32_t d
         if (status == 0 && bytes >= 4) wlog("mode 22: %s (status 0): %#x\n", vars[v], wifi_le32(answer));
         else wlog("mode 22: %s (status %d, %u bytes): not given\n", vars[v], status, bytes);
     }
+    if (wifi_brcmfmac) {
+        /* Boot 98: DHD asks the firmware what size its receive buffers must be. */
+        r = wifi_host_repost(regions, info, last, *next, 11);
+        if (r < 0) return -1;
+        *next += (unsigned)r;
+        r = wifi_host_var(regions, info, d2h_mb, last, "mode 24", (*next)++, 262, "rxbufpost_sz", NULL, 0, 32,
+            WIFI_HOST_IOVAR_IN + 0xc00u, &answer, &bytes, &status);
+        if (r) return r < 0 ? -1 : 0;
+        if (status == 0 && bytes >= 2)
+            wlog("mode 24: rxbufpost_sz (status 0): %u bytes; posted %u\n", (unsigned)(answer[0] | answer[1] << 8),
+                WIFI_RXBUF_BYTES);
+        else
+            wlog("mode 24: rxbufpost_sz (status %d, %u bytes): not given; posted %u\n", status, bytes,
+                WIFI_RXBUF_BYTES);
+    }
     /* The receive buffers: request ids from 0x100, apart from the control
      * buffers' 1 to 12; the epoch counts from 1, as the control ring's. */
-    for (unsigned k = 0; k < WIFI_RXBUFS; k++) {
+    for (unsigned k = 0; k < wifi_rxbufs; k++) {
         uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * k;
-        const uint64_t pa = wifi_host_pa + WIFI_HOST_RXBUF + (uint64_t)WIFI_RXBUF_BYTES * k;
+        const uint64_t pa = wifi_host_pa + wifi_rxbuf_off + (uint64_t)WIFI_RXBUF_BYTES * k;
         memset(e, 0, wifi_rings[1].size);
         e[0] = 0x11;                            /* MSG_TYPE_RXBUF_POST */
         e[3] = (uint8_t)((1 + k) % 253);
@@ -2673,28 +2697,28 @@ wifi_host_datapath(struct wifi_region *regions, const uint32_t *info, uint32_t d
         wifi_put(e + 24, (uint32_t)pa, 4);
         wifi_put(e + 28, (uint32_t)(pa >> 32), 4);
     }
-    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + WIFI_HOST_RXBUF, WIFI_RXBUFS * WIFI_RXBUF_BYTES);
-    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[1].offset, WIFI_RXBUFS * wifi_rings[1].size);
+    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off, wifi_rxbufs * WIFI_RXBUF_BYTES);
+    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[1].offset, wifi_rxbufs * wifi_rings[1].size);
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
-    if (wifi_tcm_set(regions, info[1] + 4, WIFI_RXBUFS, deadline) ||
-        wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | WIFI_RXBUFS, deadline)) {
+    if (wifi_tcm_set(regions, info[1] + 4, wifi_rxbufs, deadline) ||
+        wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | wifi_rxbufs, deadline)) {
         wlog("mode 22: rx post write index or DB0 failed\n");
         return -1;
     }
     wlog("mode 22: %u receive buffers of %u bytes posted on the rx post ring, write index %u, DB0 %#x\n",
-        WIFI_RXBUFS, WIFI_RXBUF_BYTES, WIFI_RXBUFS, 0xff000000u | WIFI_RXBUFS);
+        wifi_rxbufs, WIFI_RXBUF_BYTES, wifi_rxbufs, 0xff000000u | wifi_rxbufs);
     uint32_t taken = 0;
     unsigned waited = 0;
     for (; waited < 1000; waited += 100) {
         delay_for_interval(100, NSEC_PER_MSEC);
         clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
         if (wifi_bp_read(regions, info[2] + 4, &taken, deadline)) return -1;
-        if (taken == WIFI_RXBUFS) break;
+        if (taken == wifi_rxbufs) break;
     }
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
     if (wifi_host_view(regions, info, d2h_mb, last, deadline)) return -1;
     wlog("mode 22: the firmware took %u of the %u receive buffers within %u ms; rx completions written %u "
-        "(none expected before a join)\n", taken, WIFI_RXBUFS, waited + 100, last->d2h_write[2]);
+        "(none expected before a join)\n", taken, wifi_rxbufs, waited + 100, last->d2h_write[2]);
     wifi_rx_ready = taken != 0;
     return 0;
 }
@@ -3095,6 +3119,12 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
 {
     uint32_t flags = 0, d2h_mb = 0, rings_info = 0, info[5];
     const uint32_t host_cap = 7u | 0x400u | 0x1000u | 0x800000u;
+    if (!wifi_host) {
+        wifi_brcmfmac = mode >= 24;
+        wifi_host_bytes = wifi_brcmfmac ? WIFI_HOST_BYTES_24 : WIFI_HOST_BYTES;
+        wifi_rxbufs = wifi_brcmfmac ? WIFI_RXBUFS_24 : WIFI_RXBUFS;
+        wifi_rxbuf_off = wifi_brcmfmac ? WIFI_HOST_RXBUF_24 : WIFI_HOST_RXBUF;
+    }
     uint64_t deadline, scratch;
     struct wifi_host_view last;
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
@@ -3124,7 +3154,7 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
     wifi_d2h_count = wifi_d2h_ring = wifi_d2h_parsed = 0;
     wifi_events_held = wifi_ioctls_held = 0;
     wifi_quick = 0;
-    CleanPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    CleanPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     for (unsigned r = 0; r < 5; r++) {
         uint64_t pa = wifi_host_pa + wifi_rings[r].offset;
         uint32_t at = info[0] + 16 * r;
@@ -3142,9 +3172,14 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
     if (wifi_tcm_set(regions, shared + 56, (uint32_t)scratch, deadline) ||
         wifi_tcm_set(regions, shared + 60, (uint32_t)(scratch >> 32), deadline) ||
         wifi_tcm_set(regions, shared + 52, 8, deadline) ||
-        wifi_tcm_set(regions, shared + 84, host_cap, deadline)) goto stopped;
-    wlog("mode 13: five common rings at pa %#llx, indices zero, scratch at %#llx (8 bytes), host_cap %#x: "
-        "written and read back\n", (unsigned long long)wifi_host_pa, (unsigned long long)scratch, host_cap);
+        (!wifi_brcmfmac && wifi_tcm_set(regions, shared + 84, host_cap, deadline))) goto stopped;
+    if (wifi_brcmfmac)
+        wlog("mode 13: five common rings at pa %#llx, indices zero, scratch at %#llx (8 bytes), host_cap left as "
+            "the firmware has it (Linux brcmfmac's way, mode 24): written and read back\n",
+            (unsigned long long)wifi_host_pa, (unsigned long long)scratch);
+    else
+        wlog("mode 13: five common rings at pa %#llx, indices zero, scratch at %#llx (8 bytes), host_cap %#x: "
+            "written and read back\n", (unsigned long long)wifi_host_pa, (unsigned long long)scratch, host_cap);
     if (wifi_master_set(regions, 4, deadline)) {
         /* Half on (the root port only) would fail every later guard: off now. */
         int off = wifi_master_set(regions, 0, deadline);
@@ -3903,7 +3938,7 @@ void
 b2l_wifi_diag_start(void)
 {
     uint32_t mode = 0;
-    if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 23) {
+    if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 24) {
         wlog("diagnostic disabled; no MMIO access\n");
         return;
     }

@@ -1223,3 +1223,25 @@ The build also drops `-mstrict-align` and
 the DRAM span (0 of 123,868 outside), so XNU maps them Normal non-cacheable,
 where unaligned and paired accesses are legal. `b2l_memset.c` stays for
 now.
+
+### Boot 98 (build 92): queued chains, smoother; widgets at a struct phi
+
+The user found the phone smoother. No alignment fault appeared with
+`-mstrict-align` and the pair-pass flag gone, and the library shrank from
+17.0 to 15.9 MB. The queue held at most one chain waiting at once.
+
+Panfrost's `draw_vbo` still took 6 to 8 s per 600 command buffers, about
+0.13 ms a draw against 0.21 ms before. One reason: `WAIT_BO` waited for
+every chain queued, whatever the buffer. It now waits for the last chain
+whose submit named the buffer (`bo_handles`), as Linux's reservation
+objects do, and a buffer no queued chain names costs no system call.
+
+The status bar's clock and battery percentage still showed glitches. At
+most 33 textures on buffers were used per command buffer and none went past
+the limit, so the remaining cause lies elsewhere.
+
+WidgetRenderer's `uber_fragment` now stops at "a phi of a struct". A phi of
+a struct or an array becomes a tree of registers, one per member that is a
+number. The tree is read back where the phi stands and stored member by
+member on each edge. A member that is a pointer is refused by name, and so
+is a tree of more than 256 registers.
