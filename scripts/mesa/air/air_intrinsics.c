@@ -21,6 +21,7 @@
 
 #include "air_private.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "nir_builtin_builder.h"
@@ -1191,6 +1192,14 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
    if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
       return air_error(c, "intrinsic: air.discard_fragment in a %s shader",
                        gl_shader_stage_name(c->nir->info.stage));
+   /* Round 104, a test: B2L_AIR_NODEMOTE names one function whose fragments
+    * are kept (b2l-metal sets it from the boot argument b2l_nodemote). Boot
+    * 102: RenderBox's uber_fragment left all three of its targets untouched;
+    * if its discards are why, the widgets show something with them off. The
+    * translation's key changes with it (b2l_mtl.c, function_key). */
+   const char *keep = getenv("B2L_AIR_NODEMOTE");
+   if (keep != NULL && c->nir->info.name != NULL && strcmp(keep, c->nir->info.name) == 0)
+      return true;
    nir_demote(&c->b);
    c->nir->info.fs.uses_discard = true;
    return true;

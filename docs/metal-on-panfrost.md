@@ -1335,3 +1335,26 @@ three colour targets:
 `uber_fragment` writes all three outputs, reads all three back (framebuffer
 fetch) and has three discards. A width of 0 is derived from the attachments
 correctly. From round 102, targets 1 and 2 are read back too.
+
+### Boot 102 (build 96): "in use" answered; the widgets' targets stay empty
+
+`IOSurfaceIsInUse` answered 1 after an increment and 0 after the decrement
+in backboardd, chronod and WidgetRenderer. backboardd and SpringBoard took
+use counts on the surfaces they hold. Nothing crashed.
+
+The widgets' first colour target held only its clear colour after the
+first two "RBLayer" command buffers, and targets 1 (RG16Float) and 2
+(BGRA8) stayed zero. So `uber_fragment` wrote nothing anywhere. The
+pipeline does pass all three targets' formats and blend states to Gallium
+(`max_rt`, per-target blend), so that is not the cause.
+
+### Round 104, a test: uber_fragment without its discards
+
+The translator turns `air.discard_fragment` into `nir_demote`. With the boot
+argument `b2l_nodemote=FUNCTION` (the loader passes `uber_fragment` for this
+round), b2l-metal sets `B2L_AIR_NODEMOTE` before the device opens. The
+translator then skips that one function's discards, and the translation's
+key gets a salt ("b2l:nodemote"), so neither the memory cache nor the disk
+cache gives back the old translation. If the widgets then show something
+(not necessarily right), the discards are what blanks them. This is a test,
+not a fix.

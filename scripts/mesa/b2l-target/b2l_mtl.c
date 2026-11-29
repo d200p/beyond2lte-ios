@@ -1844,6 +1844,17 @@ function_key(const struct b2l_mtl_function *f, unsigned char sha1[20])
 	struct mesa_sha1 ctx;
 	_mesa_sha1_init(&ctx);
 	_mesa_sha1_update(&ctx, mf->bitcode, mf->bitcode_size);
+	/* Round 104: a function translated without its discards (B2L_AIR_NODEMOTE,
+	 * air_intrinsics.c) is another translation, in memory and on disk. */
+	const char *keep = getenv("B2L_AIR_NODEMOTE");
+	if (keep != NULL && mf->name != NULL && strcmp(keep, mf->name) == 0) {
+		static const char salt[] = "b2l:nodemote";
+		_mesa_sha1_update(&ctx, salt, sizeof(salt));
+		static unsigned noted;
+		if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) == 0) {
+			b2l_drm_note("mtl M2: %s is translated without its discards (B2L_AIR_NODEMOTE: a test)", mf->name);
+		}
+	}
 	for (unsigned k = 0; k < f->num_constants; k++) {
 		const uint64_t entry[3] = { f->constants[k].index, f->constants[k].bits, f->constants[k].supplied };
 		_mesa_sha1_update(&ctx, entry, sizeof(entry));

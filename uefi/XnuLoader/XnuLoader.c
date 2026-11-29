@@ -495,6 +495,10 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * screen are drawn by Metal; a backboardd started again in the
                  * same boot is not shown it and draws with OpenGL ES. */
                 "b2l_metal=2 "
+                /* Round 104, a test: RenderBox's uber_fragment translated
+                 * without its discards (boot 102: it left all three targets
+                 * untouched; b2l-metal.c, air_intrinsics.c). */
+                "b2l_nodemote=uber_fragment "
                 /* M4 (boot 91: backboardd's rendering spent 43-82% of its
                  * time in libsystem_malloc): the PC sampler and the stack
                  * sampler follow backboardd, the stacks its Core Animation

@@ -722,11 +722,50 @@ surface_use_probe(void)
 	CFRelease(f);
 }
 
+/* Round 104: one word of the boot arguments, "name=value" (name with '='). */
+static bool
+boot_arg_word(const char *name, char *out, size_t size)
+{
+	char args[2048];
+	size_t got = sizeof(args) - 1;
+	if (size == 0 || sysctlbyname("kern.bootargs", args, &got, NULL, 0) != 0) {
+		return false;
+	}
+	args[got < sizeof(args) ? got : sizeof(args) - 1] = 0;
+	const size_t n = strlen(name);
+	for (const char *p = args; *p != 0;) {
+		while (*p == ' ') {
+			p++;
+		}
+		if (strncmp(p, name, n) == 0) {
+			size_t k = 0;
+			for (p += n; *p != 0 && *p != ' ' && k + 1 < size; p++) {
+				out[k++] = *p;
+			}
+			out[k] = 0;
+			return k > 0;
+		}
+		const char *end = strchr(p, ' ');
+		if (end == NULL) {
+			break;
+		}
+		p = end;
+	}
+	return false;
+}
+
 static void
 mesa_open(void)
 {
 #ifdef B2L_MESA_LIBRARY
 	uint64_t t0 = now_us();
+	/* Round 104, a test: b2l_nodemote=FUNCTION keeps that function's
+	 * fragments (the translator skips its discards; air_intrinsics.c). */
+	char keep[64];
+	if (boot_arg_word("b2l_nodemote=", keep, sizeof(keep))) {
+		setenv("B2L_AIR_NODEMOTE", keep, 1);
+		say("b2l_nodemote: %s is translated without its discards (a test)", keep);
+	}
 	void *mesa = dlopen(B2L_MESA_LIBRARY, RTLD_NOW | RTLD_LOCAL);
 	const struct b2l_mtl_api *(*table)(uint32_t) =
 	    mesa != NULL ? (const struct b2l_mtl_api *(*)(uint32_t))dlsym(mesa, "b2l_mtl_api") : NULL;
