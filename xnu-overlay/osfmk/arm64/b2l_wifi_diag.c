@@ -2616,6 +2616,37 @@ out:
  * dhd_prot_rxbuf_post), and how many the firmware takes. Before a join it
  * receives nothing into them.
  */
+/* The receive buffers: request ids from 0x100, apart from the control
+ * buffers' 1 to 12; the epoch counts from 1, as the control ring's. */
+static unsigned wifi_rx_early;          /* mode 24: posted at start, before WLC_UP */
+static int
+wifi_rx_post(struct wifi_region *regions, const uint32_t *info, const char *tag)
+{
+    uint64_t deadline;
+    for (unsigned k = 0; k < wifi_rxbufs; k++) {
+        uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * k;
+        const uint64_t pa = wifi_host_pa + wifi_rxbuf_off + (uint64_t)WIFI_RXBUF_BYTES * k;
+        memset(e, 0, wifi_rings[1].size);
+        e[0] = 0x11;                            /* MSG_TYPE_RXBUF_POST */
+        e[3] = (uint8_t)((1 + k) % 253);
+        wifi_put(e + 4, 0x100u + k, 4);
+        wifi_put(e + 10, WIFI_RXBUF_BYTES, 2);  /* data_buf_len; no metadata buffer */
+        wifi_put(e + 24, (uint32_t)pa, 4);
+        wifi_put(e + 28, (uint32_t)(pa >> 32), 4);
+    }
+    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off, wifi_rxbufs * WIFI_RXBUF_BYTES);
+    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[1].offset, wifi_rxbufs * wifi_rings[1].size);
+    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+    if (wifi_tcm_set(regions, info[1] + 4, wifi_rxbufs, deadline) ||
+        wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | wifi_rxbufs, deadline)) {
+        wlog("%s: rx post write index or DB0 failed\n", tag);
+        return -1;
+    }
+    wlog("mode 22: %u receive buffers of %u bytes posted on the rx post ring, write index %u, DB0 %#x\n",
+        wifi_rxbufs, WIFI_RXBUF_BYTES, wifi_rxbufs, 0xff000000u | wifi_rxbufs);
+    return 0;
+}
+
 static int
 wifi_host_datapath(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
     unsigned *next)
@@ -2684,29 +2715,12 @@ wifi_host_datapath(struct wifi_region *regions, const uint32_t *info, uint32_t d
             wlog("mode 24: rxbufpost_sz (status %d, %u bytes): not given; posted %u\n", status, bytes,
                 WIFI_RXBUF_BYTES);
     }
-    /* The receive buffers: request ids from 0x100, apart from the control
-     * buffers' 1 to 12; the epoch counts from 1, as the control ring's. */
-    for (unsigned k = 0; k < wifi_rxbufs; k++) {
-        uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * k;
-        const uint64_t pa = wifi_host_pa + wifi_rxbuf_off + (uint64_t)WIFI_RXBUF_BYTES * k;
-        memset(e, 0, wifi_rings[1].size);
-        e[0] = 0x11;                            /* MSG_TYPE_RXBUF_POST */
-        e[3] = (uint8_t)((1 + k) % 253);
-        wifi_put(e + 4, 0x100u + k, 4);
-        wifi_put(e + 10, WIFI_RXBUF_BYTES, 2);  /* data_buf_len; no metadata buffer */
-        wifi_put(e + 24, (uint32_t)pa, 4);
-        wifi_put(e + 28, (uint32_t)(pa >> 32), 4);
-    }
-    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off, wifi_rxbufs * WIFI_RXBUF_BYTES);
-    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[1].offset, wifi_rxbufs * wifi_rings[1].size);
-    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
-    if (wifi_tcm_set(regions, info[1] + 4, wifi_rxbufs, deadline) ||
-        wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | wifi_rxbufs, deadline)) {
-        wlog("mode 22: rx post write index or DB0 failed\n");
+    if (wifi_rx_early) {
+        wlog("mode 24: the %u receive buffers were posted at start, before WLC_UP, as DHD and brcmfmac post them\n",
+            wifi_rxbufs);
+    } else if (wifi_rx_post(regions, info, "mode 22")) {
         return -1;
     }
-    wlog("mode 22: %u receive buffers of %u bytes posted on the rx post ring, write index %u, DB0 %#x\n",
-        wifi_rxbufs, WIFI_RXBUF_BYTES, wifi_rxbufs, 0xff000000u | wifi_rxbufs);
     uint32_t taken = 0;
     unsigned waited = 0;
     for (; waited < 1000; waited += 100) {
@@ -3224,6 +3238,14 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
     wlog("mode 13: 2 ioctl-response and 4 event buffers posted, control submission write index 6, DB0 %#x\n",
         0xff000006u);
     if (wifi_host_poll(regions, info, d2h_mb, 6, "posts", &last)) return;
+    wifi_rx_early = 0;
+    if (wifi_brcmfmac) {
+        /* Boot 99: DHD (dhd_prot_init) and brcmfmac post the receive buffers
+         * here, before any ioctl and long before WLC_UP; boots 97 to 99 posted
+         * them after the scans and the firmware never filled one. */
+        if (wifi_rx_post(regions, info, "mode 24")) return;
+        wifi_rx_early = 1;
+    }
     if (mode >= 14 && wifi_host_ioctl(regions, info, d2h_mb, &last)) return;
     if (mode >= 15 && wifi_host_hello(regions, mode, info, d2h_mb, &last)) return;
     wifi_log_host_writes(&last, mode < 15);

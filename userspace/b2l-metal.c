@@ -779,18 +779,26 @@ device_new_buffer_bytes(id self, SEL _cmd, const void *bytes, unsigned long leng
 }
 
 /* The GPU cannot map the caller's memory here: the bytes are copied, and the
- * deallocator is called when the buffer goes. Later CPU writes to the
- * caller's memory do not reach the buffer (logged once). */
+ * deallocator is called when the buffer goes. Boot 99: with libb2l-mesa's API
+ * version 5 the caller's memory is the buffer's contents, and the GPU's copy
+ * follows it at each command buffer (b2l_mtl.c, buffer_share): Core
+ * Animation's images from other processes showed streaks and stale text
+ * when only the first copy was ever seen. */
 static id
 device_new_buffer_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, unsigned long options,
     void (^deallocator)(void *, unsigned long))
 {
 	(void)self;
+	const bool shared = mtl->version >= 5;
 	if (first_time(_cmd)) {
-		say("newBufferWithBytesNoCopy: copied, not shared");
+		say("newBufferWithBytesNoCopy: %s", shared ? "the caller's memory is the contents; the GPU copy follows it "
+		    "at each command buffer" : "copied, not shared (libb2l-mesa older than API version 5)");
 	}
 	id o = buffer_make(length, bytes, options, "newBufferWithBytesNoCopy:length:options:deallocator:");
 	struct buffer_state *s = state_of(o);
+	if (s != NULL && shared && bytes != NULL) {
+		mtl->buffer_share(s->mb, bytes);
+	}
 	if (s != NULL && deallocator != NULL) {
 		s->deallocator = Block_copy(deallocator);
 		s->nocopy = bytes;
@@ -1729,6 +1737,38 @@ library_new_function_descriptor(id self, SEL _cmd, id descriptor, id *error)
 {
 	(void)_cmd;
 	return library_function(self, msg(descriptor, "name"), msg(descriptor, "constantValues"), error);
+}
+
+/* Boot 99: RenderBox (the widgets, the Control Center's controls) asks for its
+ * functions with -newFunctionWithDescriptor:completionHandler: and was answered
+ * with nothing (the "not implemented" stand-in): the uber pipeline was made,
+ * but nothing it needed after came, and every widget stayed white. The
+ * handler is called before returning, as Metal allows. */
+static void
+library_new_function_descriptor_async(id self, SEL _cmd, id descriptor, void (^handler)(id, id))
+{
+	id error = nil;
+	id f = library_new_function_descriptor(self, _cmd, descriptor, &error);
+	if (handler != NULL) {
+		handler(f, error);
+	}
+	if (f != nil) {
+		objc_release(f);
+	}
+}
+
+static void
+library_new_function_constants_async(id self, SEL _cmd, id name, id values, void (^handler)(id, id))
+{
+	(void)_cmd;
+	id error = nil;
+	id f = library_function(self, name, values, &error);
+	if (handler != NULL) {
+		handler(f, error);
+	}
+	if (f != nil) {
+		objc_release(f);
+	}
 }
 
 static id
@@ -4304,6 +4344,10 @@ register_object_classes(Class device)
 		class_addMethod(c, S("newFunctionWithName:constantValues:error:"), (IMP)library_new_function_constants,
 		    "@@:@@^@");
 		class_addMethod(c, S("newFunctionWithDescriptor:error:"), (IMP)library_new_function_descriptor, "@@:@^@");
+		class_addMethod(c, S("newFunctionWithDescriptor:completionHandler:"),
+		    (IMP)library_new_function_descriptor_async, "v@:@@?");
+		class_addMethod(c, S("newFunctionWithName:constantValues:completionHandler:"),
+		    (IMP)library_new_function_constants_async, "v@:@@@?");
 		class_addMethod(c, S("type"), (IMP)object_zero, "q@:");        /* MTLLibraryTypeExecutable */
 		class_addMethod(c, S("installName"), (IMP)object_nil, "@@:");
 		objc_registerClassPair(c);

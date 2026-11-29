@@ -539,7 +539,23 @@ struct b2l_mtl_buffer {
 	struct pipe_transfer *transfer;
 	uint8_t *map;
 	uint64_t length;
+	/* Boot 99: newBufferWithBytesNoCopy's memory (buffer_share). Core
+	 * Animation wraps images that other processes draw with the CPU (the
+	 * status bar's clock from SpringBoard, Settings' labels) and puts textures
+	 * on them; the copy made once at creation showed rows from before and
+	 * after the drawing, as streaks, and never the next drawing. The caller's
+	 * memory is now the contents: the CPU reads it, and the GPU's copy (map) is
+	 * brought in step before each command buffer that uses the buffer. */
+	const uint8_t *source;
 };
+
+/* What the CPU reads and writes of a buffer: the caller's memory when it was
+ * shared (buffer_share), else the GPU copy's mapping. */
+static uint8_t *
+buffer_cpu(const struct b2l_mtl_buffer *b)
+{
+	return b->source != NULL ? (uint8_t *)(uintptr_t)b->source : b->map;
+}
 
 static void
 buffer_destroy(void *self)
@@ -616,7 +632,33 @@ buffer_new(struct b2l_mtl_device *dev, uint64_t length, const void *bytes, char 
 static void *
 buffer_contents(struct b2l_mtl_buffer *b)
 {
-	return b != NULL ? b->map : NULL;
+	return b != NULL ? buffer_cpu(b) : NULL;
+}
+
+/* Version 5: the buffer's contents are the caller's memory from now on. */
+static void
+buffer_share(struct b2l_mtl_buffer *b, const void *bytes)
+{
+	if (b != NULL && bytes != NULL) {
+		b->source = bytes;
+	}
+}
+
+/* Before the GPU reads a shared buffer: its copy brought in step (whole, when
+ * it differs). Under dev->lock, the GPU idle on this buffer (settle). */
+static unsigned shared_refreshes, shared_unchanged;
+static void
+buffer_refresh(struct b2l_mtl_buffer *b)
+{
+	if (b == NULL || b->source == NULL || b->map == NULL) {
+		return;
+	}
+	if (memcmp(b->map, b->source, (size_t)b->length) == 0) {
+		shared_unchanged++;
+		return;
+	}
+	memcpy(b->map, b->source, (size_t)b->length);
+	shared_refreshes++;
 }
 
 static uint64_t
@@ -852,11 +894,11 @@ linear_sync(struct b2l_mtl_texture *t, bool to_buffer)
 	const uint64_t t0 = now_us();
 	struct pipe_box box;
 	u_box_2d(0, 0, (int)t->res->width0, (int)t->res->height0, &box);
-	const uint8_t *src = b->map + t->linear_offset;
+	const uint8_t *src = buffer_cpu(b) + t->linear_offset;
 	const size_t row = t->linear_packed_row;
 	const unsigned height = t->res->height0;
 	if (to_buffer) {
-		texture_read_locked(t, &box, 0, b->map + t->linear_offset, t->linear_row, 0);
+		texture_read_locked(t, &box, 0, buffer_cpu(b) + t->linear_offset, t->linear_row, 0);
 		dev->linear_writebacks++;
 	} else {
 		bool same = t->linear_copy != NULL;
@@ -4445,7 +4487,7 @@ index_bounds(const struct b2l_mtl_draw *d, unsigned size, bool restart, unsigned
 	if (d->index_offset % size != 0 || d->index_offset + (uint64_t)d->count * size > b->length) {
 		return false;
 	}
-	const uint8_t *p = b->map + d->index_offset;
+	const uint8_t *p = buffer_cpu(b) + d->index_offset;
 	uint32_t lo = UINT32_MAX, hi = 0, restart_index = size == 2 ? 0xffffu : UINT32_MAX;
 	for (uint32_t i = 0; i < d->count; i++) {
 		uint32_t v = size == 2 ? ((const uint16_t *)p)[i] : ((const uint32_t *)p)[i];
@@ -4893,7 +4935,7 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 	}
 	/* the buffer is read or written by the CPU here, through its mapping */
 	settle(cb->dev);
-	uint8_t *bytes = b->map + op->u.buffer_texture.offset;
+	uint8_t *bytes = buffer_cpu(b) + op->u.buffer_texture.offset;
 	if (op->kind == OP_BUFFER_TO_TEXTURE) {
 		cb->dev->pipe->texture_subdata(cb->dev->pipe, t->res, level, PIPE_MAP_WRITE, &box, bytes, (unsigned)row,
 		    (uintptr_t)image);
@@ -5120,6 +5162,16 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	/* M4: textures on buffers take what the CPU wrote there since. */
 	struct b2l_mtl_texture *linear[LINEAR_MAX];
 	bool linear_written[LINEAR_MAX];
+	/* Boot 99: shared (NoCopy) buffers the GPU reads, in step with their memory. */
+	util_dynarray_foreach(&cb->ops, struct op, sop) {
+		if (sop->kind == OP_SET_BUFFER) {
+			buffer_refresh(sop->u.bind.buffer);
+		} else if (sop->kind == OP_COPY_BUFFER) {
+			buffer_refresh(sop->u.copy_buffer.from);
+		} else if (sop->kind == OP_DRAW) {
+			buffer_refresh(sop->u.draw.index_buffer);
+		}
+	}
 	const unsigned linears = linear_collect(cb, linear, linear_written);
 	if (linears > dev->linear_most) {
 		dev->linear_most = linears;
@@ -5266,6 +5318,7 @@ static const struct b2l_mtl_api api = {
 	.device_max_texture_2d = device_max_texture_2d,
 	.buffer_new = buffer_new,
 	.buffer_contents = buffer_contents,
+	.buffer_share = buffer_share,
 	.buffer_length = buffer_length,
 	.buffer_release = buffer_release,
 	.texture_new = texture_new,
