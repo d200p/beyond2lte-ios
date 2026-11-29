@@ -75,6 +75,7 @@ static void b2l_early_trace(const char *fmt, ...) {
 static unsigned band23;          /* round 103: b2l_wifi_band, 0 when not given */
 static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     assert(size == 4);
+    if (!strcmp(name, "b2l_wifi_defer")) return 0;     /* round 103: the default, 360 s */
     if (!strcmp(name, "b2l_wifi_band")) {
         if (!band23) return 0;
         *(uint32_t *)value = band23; return 1;

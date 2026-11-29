@@ -470,6 +470,9 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * chip) rather than 2.4 GHz (wl1), where boots 97-102 got
                  * message 1 counted undecryptable. */
                 "b2l_wifi_band=5 "
+                /* Round 103 (the user's request): the Wi-Fi run a minute after
+                 * start instead of 360 s. */
+                "b2l_wifi_defer=60 "
                 /* The rear flashlight (S2MPB02, the S9's chip): boot 100 lit it
                  * (b2l_torch=2); from round 101 the bus and the chip are only
                  * read, so the LED does not light at every boot (B2LTorch.cpp). */

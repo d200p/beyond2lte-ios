@@ -4023,13 +4023,16 @@ out:
 
 /* S10 port, modes 11 and 12: the same sequence later, in its own kernel thread. */
 static uint32_t wifi_deferred_mode;
+/* Round 103: b2l_wifi_defer=S moves the deferred run (30 to 3600 s; the
+ * user asked for 60, a minute after start). Without it: WIFI_DEFER_S. */
+static uint32_t wifi_defer_s = WIFI_DEFER_S;
 
 static void
 wifi_deferred(void *argument, wait_result_t result)
 {
     (void)argument;
     (void)result;
-    delay_for_interval(WIFI_DEFER_S, NSEC_PER_SEC);
+    delay_for_interval(wifi_defer_s, NSEC_PER_SEC);
     wlog("mode %u: deferred run begins\n", wifi_deferred_mode);
     wifi_diag_run(wifi_deferred_mode);
     wlog("mode %u: deferred run finished\n", wifi_deferred_mode);
@@ -4039,6 +4042,9 @@ void
 b2l_wifi_diag_start(void)
 {
     uint32_t mode = 0;
+    if (!PE_parse_boot_argn("b2l_wifi_defer", &wifi_defer_s, sizeof(wifi_defer_s)) || wifi_defer_s < 30 ||
+        wifi_defer_s > 3600)
+        wifi_defer_s = WIFI_DEFER_S;
     if (!PE_parse_boot_argn("b2l_wifi_band", &wifi_band_pref, sizeof(wifi_band_pref)) ||
         (wifi_band_pref != 2 && wifi_band_pref != 5))
         wifi_band_pref = 0;
@@ -4058,8 +4064,8 @@ b2l_wifi_diag_start(void)
             return;
         }
         thread_deallocate(thread);
-        wlog("mode %u: firmware download and boot deferred %u s, after the Metal test window\n", mode,
-            WIFI_DEFER_S);
+        wlog("mode %u: firmware download and boot deferred %u s%s\n", mode, wifi_defer_s,
+            wifi_defer_s >= WIFI_DEFER_S ? ", after the Metal test window" : " (b2l_wifi_defer)");
         return;
     }
     wifi_diag_run(mode);
