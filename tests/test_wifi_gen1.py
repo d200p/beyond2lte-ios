@@ -547,6 +547,17 @@ static void iovar15(uint32_t value) {
         uint32_t v; const unsigned n = (unsigned)strlen(input) + 1; memcpy(&v, input + n, 4);
         assert(mode >= 23 && length == n + 4 && !j23_link &&
             v == (!strcmp(input, "wsec") ? 4u : !strcmp(input, "wpa_auth") ? 0x80u : 0u));
+    } else if ((cmd == 262 || cmd == 263) && (!strcmp(input, "wsec_restrict") || !strcmp(input, "eap_restrict"))) {
+        /* round 107: wsec_restrict 1 and eap_restrict 0 as found; set to 0 and 1 */
+        static uint32_t restrict_vals[2] = { 1, 0 };
+        const unsigned which = !strcmp(input, "eap_restrict");
+        assert(mode >= 24);
+        if (cmd == 262) {
+            assert(length == 32); data = &restrict_vals[which]; resp = 4;
+        } else {
+            uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
+            assert(v == (which ? 1u : 0u)); restrict_vals[which] = v;
+        }
     } else if (cmd == 262 && !strcmp(input, "dump")) {
         /* round 105: the firmware's own text; an address and the name must be held back */
         static const char text[] = "pool shared: len 64 avail 60\npool rxlfrag: len 225 avail 0\n"
@@ -2264,6 +2275,9 @@ int main(void) {
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 16: 48 51 54"));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x400, 32 bytes\n"));
     assert(strstr(logs, "mode 24: dump pktpool: pool rxlfrag: len 225 avail 0\n"));
+    assert(strstr(logs, "mode 24: wsec_restrict (status 0): 1\n") && strstr(logs, "mode 24: wsec_restrict set to 0: status 0\n"));
+    assert(strstr(logs, "mode 24: eap_restrict (status 0): 0\n") && strstr(logs, "mode 24: eap_restrict set to 1: status 0\n"));
+    assert(strstr(logs, "mode 24: eap_restrict set to 1") < strstr(logs, "WLC_SET_SSID (the name"));
     assert(strstr(logs, "mode 24: dump pktpool: 2 lines logged, 2 held back (an address or the name), "));
     assert(strstr(logs, "mode 24: dump pcie: no answer (0, status -23,"));
     assert(!strstr(logs, "band preference"));

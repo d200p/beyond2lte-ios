@@ -2613,6 +2613,36 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
      * same counters before the join tell what the join itself brought. */
     if (wifi_brcmfmac)
         wifi_join_counters(regions, info, d2h_mb, last, next, "before the join");
+    if (wifi_brcmfmac) {
+        /* Round 107: on 2.4 GHz (boot 102) the network's four copies of
+         * message 1 (4 x 113 bytes: Ethernet 14 + EAPOL 99) were counted
+         * only undecryptable. A Broadcom firmware with security on drops
+         * frames that come unencrypted (wsec_restrict) unless it lets 802.1X
+         * frames through before the port is authorised (eap_restrict). Both
+         * read, then set to let message 1 through; a firmware without them
+         * answers unsupported and nothing changes. */
+        static const struct { const char *name; uint32_t want; } restrict_vars[] = {
+            { "wsec_restrict", 0 }, { "eap_restrict", 1 },
+        };
+        for (unsigned v = 0; v < 2; v++) {
+            const uint8_t *answer = NULL;
+            unsigned bytes = 0;
+            r = wifi_host_repost(regions, info, last, *next, 11);
+            if (r < 0) goto out;
+            *next += (unsigned)r;
+            r = wifi_host_var(regions, info, d2h_mb, last, "mode 24", (*next)++, 262, restrict_vars[v].name, NULL, 0,
+                32, WIFI_HOST_IOVAR_IN + 0x800u, &answer, &bytes, &status);
+            if (r) goto out;
+            const int known = status == 0 && bytes >= 4;
+            wlog("mode 24: %s (status %d): %u\n", restrict_vars[v].name, status, known ? wifi_le32(answer) : 0);
+            if (!known) continue;
+            uint8_t val[4];
+            wifi_put(val, restrict_vars[v].want, 4);
+            r = wifi_join_set(regions, info, d2h_mb, last, next, 263, restrict_vars[v].name, val, 4, 0x400u, &status);
+            if (r) goto out;
+            wlog("mode 24: %s set to %u: status %d\n", restrict_vars[v].name, restrict_vars[v].want, status);
+        }
+    }
     /* The join: brcmf_join_params, the name, the network's address and its channel. */
     uint8_t join[52];
     memset(join, 0, sizeof(join));

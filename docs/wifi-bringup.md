@@ -1376,3 +1376,23 @@ buffers at 0x50000.
   there, and the receive stall has another cause.
 - If they stop (no scan results, no link event), writes above 0x20000 are
   what fails.
+
+### Boot 106 (build 100): the device writes above 0x20000
+
+With the event buffers at 0x40000, every event came as before: the three
+scans' results, the association events, the link. So the device writes
+high host memory, and that is not why the receive buffers stay empty.
+
+### Round 107: unencrypted 802.1X frames
+
+The counters' clearest case is boot 102 on 2.4 GHz: rxframe 4, rxbyte 452
+(4 x 113 = Ethernet 14 + EAPOL 99, message 1), rxnobuf 0, rxundec 4. The
+firmware received message 1 and dropped it as undecryptable. A Broadcom
+firmware with security on drops frames that arrive unencrypted
+(`wsec_restrict`) unless 802.1X frames may pass before the port is
+authorised (`eap_restrict`).
+
+Mode 24 now reads both before the join and, where the firmware knows them,
+sets `wsec_restrict` to 0 and `eap_restrict` to 1. A firmware without them
+answers unsupported, and nothing else changes. The gen1 model starts at 1
+and 0 and checks both are set before `WLC_SET_SSID`.
