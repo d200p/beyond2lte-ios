@@ -2367,6 +2367,67 @@ wifi_join_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
 }
 
 /*
+ * Round 108. Boot 107 (5 GHz): the firmware counted four data frames of 113
+ * bytes as received (rxframe 4, rxbyte 452 = 4 x (Ethernet 14 + EAPOL 99),
+ * the network's four copies of message 1) with wsec_restrict 0 and
+ * eap_restrict 1, and still the host read no rx completion. Mode 24 fills
+ * the receive buffers with 0xa5 before posting them; before and after the
+ * join the host looks whether the device wrote into any of them, and whether
+ * anything is in the rx completion ring. Written without a completion: the
+ * frames cross the bus and only their completion is missing. Nothing
+ * written: they stop inside the device. Only counts and offsets are logged,
+ * never the bytes (they hold addresses).
+ */
+#define WIFI_RX_FILL 0xa5u
+static void
+wifi_rx_scan(const char *when)
+{
+    unsigned written = 0, eapol = 0, items = 0, first_item = 0, first_type = 0;
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off, (unsigned long)wifi_rxbufs * WIFI_RXBUF_BYTES);
+    for (unsigned k = 0; k < wifi_rxbufs; k++) {
+        const uint8_t *b = wifi_host + wifi_rxbuf_off + (size_t)WIFI_RXBUF_BYTES * k;
+        unsigned first = WIFI_RXBUF_BYTES, end = 0, differ = 0, type_at = WIFI_RXBUF_BYTES;
+        for (unsigned i = 0; i < WIFI_RXBUF_BYTES; i++) {
+            if (b[i] == WIFI_RX_FILL) continue;
+            if (first == WIFI_RXBUF_BYTES) first = i;
+            end = i + 1;
+            differ++;
+        }
+        if (!differ) continue;
+        for (unsigned i = first; i + 1 < end; i++) {
+            if (b[i] == 0x88 && b[i + 1] == 0x8e) {
+                type_at = i;
+                break;
+            }
+        }
+        eapol += type_at < WIFI_RXBUF_BYTES;
+        if (written++ < 4) {
+            if (type_at < WIFI_RXBUF_BYTES)
+                wlog("mode 24: %s: receive buffer %u written at bytes %u to %u (%u differ from the fill); the EAPOL "
+                    "type at byte %u\n", when, k, first, end, differ, type_at);
+            else
+                wlog("mode 24: %s: receive buffer %u written at bytes %u to %u (%u differ from the fill); no EAPOL "
+                    "type\n", when, k, first, end, differ);
+        }
+    }
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[4].offset,
+        (unsigned long)wifi_rings[4].items * wifi_rings[4].size);
+    for (unsigned k = 0; k < wifi_rings[4].items; k++) {
+        const uint8_t *e = wifi_host + wifi_rings[4].offset + wifi_rings[4].size * k;
+        unsigned any = 0;
+        for (unsigned i = 0; i < wifi_rings[4].size; i++) any |= e[i];
+        if (!any) continue;
+        if (!items++) {
+            first_item = k;
+            first_type = e[0];
+        }
+    }
+    wlog("mode 24: %s: the device wrote into %u of the %u receive buffers (%u with the EAPOL type 0x888e); rx "
+        "completion ring: %u items not zero (the first at %u, type %#x)\n", when, written, wifi_rxbufs, eapol, items,
+        first_item, first_type);
+}
+
+/*
  * Round 101: boots 99 and 100 joined (link up, every receive buffer taken)
  * and received nothing before the network gave up (reason 15). The
  * firmware's own counters ("counters": wl_cnt_info_t, a version and a
@@ -2611,37 +2672,9 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     /* Round 102: boot 101's counters after the join had 4 data frames, all
      * "undecryptable" (likely the network's four copies of message 1); the
      * same counters before the join tell what the join itself brought. */
-    if (wifi_brcmfmac)
-        wifi_join_counters(regions, info, d2h_mb, last, next, "before the join");
     if (wifi_brcmfmac) {
-        /* Round 107: on 2.4 GHz (boot 102) the network's four copies of
-         * message 1 (4 x 113 bytes: Ethernet 14 + EAPOL 99) were counted
-         * only undecryptable. A Broadcom firmware with security on drops
-         * frames that come unencrypted (wsec_restrict) unless it lets 802.1X
-         * frames through before the port is authorised (eap_restrict). Both
-         * read, then set to let message 1 through; a firmware without them
-         * answers unsupported and nothing changes. */
-        static const struct { const char *name; uint32_t want; } restrict_vars[] = {
-            { "wsec_restrict", 0 }, { "eap_restrict", 1 },
-        };
-        for (unsigned v = 0; v < 2; v++) {
-            const uint8_t *answer = NULL;
-            unsigned bytes = 0;
-            r = wifi_host_repost(regions, info, last, *next, 11);
-            if (r < 0) goto out;
-            *next += (unsigned)r;
-            r = wifi_host_var(regions, info, d2h_mb, last, "mode 24", (*next)++, 262, restrict_vars[v].name, NULL, 0,
-                32, WIFI_HOST_IOVAR_IN + 0x800u, &answer, &bytes, &status);
-            if (r) goto out;
-            const int known = status == 0 && bytes >= 4;
-            wlog("mode 24: %s (status %d): %u\n", restrict_vars[v].name, status, known ? wifi_le32(answer) : 0);
-            if (!known) continue;
-            uint8_t val[4];
-            wifi_put(val, restrict_vars[v].want, 4);
-            r = wifi_join_set(regions, info, d2h_mb, last, next, 263, restrict_vars[v].name, val, 4, 0x400u, &status);
-            if (r) goto out;
-            wlog("mode 24: %s set to %u: status %d\n", restrict_vars[v].name, restrict_vars[v].want, status);
-        }
+        wifi_join_counters(regions, info, d2h_mb, last, next, "before the join");
+        wifi_rx_scan("before the join");
     }
     /* The join: brcmf_join_params, the name, the network's address and its channel. */
     uint8_t join[52];
@@ -2705,6 +2738,7 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         j.eapol_other, j.events, j.deauth ? "the network let us go" : "still associated");
     if (wifi_brcmfmac) {
         wifi_join_counters(regions, info, d2h_mb, last, next, "after the join");
+        wifi_rx_scan("after the join");
         static const char *const dumps[] = { "pktpool", "pcie", "pciedev", "rxlfrag" };
         for (unsigned d = 0; d < sizeof(dumps) / sizeof(dumps[0]); d++)
             wifi_join_dump(regions, info, d2h_mb, last, next, dumps[d], s->target_ssid, s->target_ssid_len);
@@ -2819,6 +2853,8 @@ wifi_rx_post(struct wifi_region *regions, const uint32_t *info, const char *tag)
         uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * k;
         const uint64_t pa = wifi_host_pa + wifi_rxbuf_off + (uint64_t)WIFI_RXBUF_BYTES * k;
         memset(e, 0, wifi_rings[1].size);
+        if (wifi_brcmfmac)                      /* round 108: what the device writes shows */
+            memset(wifi_host + wifi_rxbuf_off + (size_t)WIFI_RXBUF_BYTES * k, WIFI_RX_FILL, WIFI_RXBUF_BYTES);
         e[0] = 0x11;                            /* MSG_TYPE_RXBUF_POST */
         e[3] = (uint8_t)((1 + k) % 253);
         wifi_put(e + 4, 0x100u + k, 4);

@@ -547,17 +547,6 @@ static void iovar15(uint32_t value) {
         uint32_t v; const unsigned n = (unsigned)strlen(input) + 1; memcpy(&v, input + n, 4);
         assert(mode >= 23 && length == n + 4 && !j23_link &&
             v == (!strcmp(input, "wsec") ? 4u : !strcmp(input, "wpa_auth") ? 0x80u : 0u));
-    } else if ((cmd == 262 || cmd == 263) && (!strcmp(input, "wsec_restrict") || !strcmp(input, "eap_restrict"))) {
-        /* round 107: wsec_restrict 1 and eap_restrict 0 as found; set to 0 and 1 */
-        static uint32_t restrict_vals[2] = { 1, 0 };
-        const unsigned which = !strcmp(input, "eap_restrict");
-        assert(mode >= 24);
-        if (cmd == 262) {
-            assert(length == 32); data = &restrict_vals[which]; resp = 4;
-        } else {
-            uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
-            assert(v == (which ? 1u : 0u)); restrict_vals[which] = v;
-        }
     } else if (cmd == 262 && !strcmp(input, "dump")) {
         /* round 105: the firmware's own text; an address and the name must be held back */
         static const char text[] = "pool shared: len 64 avail 60\npool rxlfrag: len 225 avail 0\n"
@@ -828,7 +817,8 @@ static void rxpost22(uint32_t value) {
         assert(b[0] == 0x11 && !b[1] && !b[2] && b[3] == (1 + i) % 253 && request == 0x100 + i);
         assert(!(b[8] | b[9]) && (unsigned)(b[10] | b[11] << 8) == RXLEN && !b[12] && !b[13] && !b[14] && !b[15]);
         assert(!meta_low && !meta_high && !high && low == HOST13_PA + RX_BASE + 2048 * i);
-        for (unsigned k = 0; k < 2048; k++) assert(!host_dram[RX_BASE + 2048 * i + k] && host_dev[RX_BASE + 2048 * i + k] == 0);
+        for (unsigned k = 0; k < 2048; k++)     /* round 108: mode 24 fills them with 0xa5 */
+            assert(host_dram[RX_BASE + 2048 * i + k] == (mode >= 24 ? 0xa5 : 0) && host_dev[RX_BASE + 2048 * i + k] == 0);
     }
     tcm11[(0x2f0714 - 0x170000) / 4] = rx22_take;
     for (unsigned i = 0; i < rx22_take; i++) rx23_free[nrx23_free++] = 0x100 + i;
@@ -2275,9 +2265,15 @@ int main(void) {
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 16: 48 51 54"));
     assert(strstr(logs, "mode 24: counters after the join: xtlv 0x400, 32 bytes\n"));
     assert(strstr(logs, "mode 24: dump pktpool: pool rxlfrag: len 225 avail 0\n"));
-    assert(strstr(logs, "mode 24: wsec_restrict (status 0): 1\n") && strstr(logs, "mode 24: wsec_restrict set to 0: status 0\n"));
-    assert(strstr(logs, "mode 24: eap_restrict (status 0): 0\n") && strstr(logs, "mode 24: eap_restrict set to 1: status 0\n"));
-    assert(strstr(logs, "mode 24: eap_restrict set to 1") < strstr(logs, "WLC_SET_SSID (the name"));
+    assert(!strstr(logs, "wsec_restrict") && !strstr(logs, "eap_restrict"));
+    /* round 108: the receive buffers filled with 0xa5; what the device wrote, before and after the join */
+    assert(strstr(logs, "mode 24: before the join: the device wrote into 0 of the 255 receive buffers (0 with the EAPOL "
+        "type 0x888e); rx completion ring: 0 items not zero (the first at 0, type 0)\n"));
+    assert(strstr(logs, "mode 24: before the join: the device wrote") < strstr(logs, "WLC_SET_SSID (the name"));
+    assert(strstr(logs, "mode 24: after the join: receive buffer 0 written at bytes 0 to "));
+    assert(strstr(logs, "the EAPOL type at byte 12\n"));
+    assert(strstr(logs, "mode 24: after the join: the device wrote into 2 of the 255 receive buffers (2 with the EAPOL "
+        "type 0x888e); rx completion ring: 2 items not zero (the first at 0, type 0x12)\n"));
     assert(strstr(logs, "mode 24: dump pktpool: 2 lines logged, 2 held back (an address or the name), "));
     assert(strstr(logs, "mode 24: dump pcie: no answer (0, status -23,"));
     assert(!strstr(logs, "band preference"));

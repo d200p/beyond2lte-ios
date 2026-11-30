@@ -1396,3 +1396,40 @@ Mode 24 now reads both before the join and, where the firmware knows them,
 sets `wsec_restrict` to 0 and `eap_restrict` to 1. A firmware without them
 answers unsupported, and nothing else changes. The gen1 model starts at 1
 and 0 and checks both are set before `WLC_SET_SSID`.
+
+### Boot 107 (build 101): both set, nothing changed
+
+The firmware knew both settings: `wsec_restrict` was 1 and `eap_restrict`
+was 0, and it accepted 0 and 1 (status 0 each). The join on 5 GHz went as
+before. Link up and flow ring 2 created, then 255 of 255 receive buffers
+taken, no rx completion, and the network left with reason 15 (4-way
+handshake timeout). The counters after the join were again rxframe 4,
+rxbyte 452, rxundec 4. rxnobuf (24) and rxerror (24) already stood there
+before the join.
+
+rxbyte counts Ethernet framing (4 x 113 = 14 + 99). So the four copies of
+message 1 were counted after the 802.11 header had become an Ethernet one,
+which is how a frame is passed up to the bus layer. Either the frames reach
+the PCIe side and are lost there, or rxundec drops them after all (it may
+also count group-key broadcasts sent before the 4-way handshake). The
+counters alone can't tell these apart.
+
+### Round 108: does message 1 reach host memory?
+
+Mode 24 goes back to the firmware's own `wsec_restrict` and `eap_restrict`,
+as DHD and brcmfmac do. Before posting, it fills each 2 KiB receive buffer
+with 0xa5. Before and after the join, the host then checks:
+
+- how many receive buffers the device wrote into. For the first four, it
+  logs the first and last byte changed, how many bytes differ, and the
+  offset of an EAPOL type (0x888e) if one is there;
+- how many rx completion ring items are not zero, and the first one's
+  index and type.
+
+Only counts and offsets are logged, never the bytes. The gen1 model sees
+0 before the join and, after it, 2 buffers (messages 1 and 3) with the
+type at byte 12 and 2 completion items of type 0x12.
+
+- Buffers written but no completion: the frames cross the bus, and only
+  the completion goes missing (the completion ring or its index).
+- Nothing written: the frames stop inside the device.
