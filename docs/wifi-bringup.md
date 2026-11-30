@@ -1433,3 +1433,53 @@ type at byte 12 and 2 completion items of type 0x12.
 - Buffers written but no completion: the frames cross the bus, and only
   the completion goes missing (the completion ring or its index).
 - Nothing written: the frames stop inside the device.
+
+### Boot 108 (build 102): message 1 is in host memory, with no completion
+
+Before the join no receive buffer had been written. After it, the device
+had written 4 of the 255: buffers 0 to 3. In each, bytes 12 to 200 were
+written (124 of them differ from the fill), with the EAPOL type at byte
+94. The rx completion ring stayed all zero, and the join ended as before
+(reason 15 after 2.1 s).
+
+So the radio receives the network's four copies of message 1, and the
+device DMAs each one into a host buffer. Only the completion that would
+hand it to the host never comes. Either the firmware drops the frame
+after the DMA and quietly reuses the buffer (rxundec 4 would be these
+frames), or its PCIe side fails to post the completion. In this split
+receive mode (`SPLITRX_MODE: 4`) the data reaches the host before the
+firmware decides, so the buffers alone can't tell these apart.
+
+### Round 109: the handshake reads message 1 from the buffers
+
+During the join, mode 24 searches the receive buffers at each look, once
+the flow ring is up. It looks for an EAPOL-Key frame: the type 0x888e,
+then version 1 or 2, type 3, and a body of at least 95 bytes that fits.
+One found goes to the 4-way handshake as if a completion had brought it,
+and its buffer is filled with 0xa5 again. A buffer that a completion did
+bring is also refilled, before it is posted again, so it is never read
+twice.
+
+The first two frames found are described:
+- where the type is, and whether an LLC/SNAP header comes before it (an
+  802.11 frame) or not (an Ethernet one);
+- the key descriptor, the key info and the body length;
+- the byte runs the device wrote;
+- the bytes from the first written one up to 44 before the type (the
+  receive status). No 802.11 header can start before that, so these hold
+  no address.
+
+The nonce and every other byte of the frame stay out of the log. A count
+of the frames read this way follows the join's summary. After the DHCP
+discover, the buffers are scanned once more.
+
+What it shows:
+- Whether message 2 leaves: the transmit completions, and whether the
+  network sends message 3 (also read from the buffers if needed).
+- If the handshake completes and the keys are in, whether the DHCP offer
+  comes with a completion, only in a buffer, or not at all.
+
+The gen1 model gains a device that writes frames in boot 108's shape
+(status at 12 to 40, type at byte 94) with no completion. The handshake
+completes from the buffers alone, the keys go in, and the offer is found
+written in buffer 2 without a completion.

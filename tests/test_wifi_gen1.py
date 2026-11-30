@@ -242,6 +242,7 @@ static unsigned rxbufpost24;            /* round 104: rxbufpost_sz asked before 
 #define RXLEN (mode >= 24 ? 1670u : 2048u)  /* the length the receive buffers are posted with */
 /* Mode 23: the access point. */
 static unsigned j23_link, j23_flow, j23_tx_r, j23_msg, j23_keys, j23_offers, j23_left, j23_fault, j23_rx_w, j23_tx_cw;
+static unsigned j23_nocmplt;    /* round 109: frames written into the buffers, no completion (boot 108) */
 static unsigned rx23_free[512], nrx23_free;
 static uint8_t j23_aa[6], j23_spa[6], j23_anonce[32], j23_snonce[32], j23_pmk[32], j23_ptk[48];
 static const uint8_t j23_rsn[22] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
@@ -676,6 +677,14 @@ static void rx23(const uint8_t *frame, unsigned len) {
     const unsigned id = rx23_free[0];
     memmove(rx23_free, rx23_free + 1, --nrx23_free * sizeof(rx23_free[0]));
     const unsigned k = id - 0x100;
+    if (j23_nocmplt) {
+        /* boot 108's shape: a receive status at bytes 12 to 40, the frame's type at byte 94, no completion */
+        assert(mode >= 24);
+        for (unsigned i = 12; i < 40; i++) host_dram[RX_BASE + 2048 * k + i] = (uint8_t)(0x10 + i);
+        memset(host_dev + RX_BASE + 2048 * k + 12, 1, 28);
+        memcpy(host_dram + RX_BASE + 2048 * k + 82, frame, len); memset(host_dev + RX_BASE + 2048 * k + 82, 1, len);
+        return;
+    }
     memcpy(host_dram + RX_BASE + 2048 * k, frame, len); memset(host_dev + RX_BASE + 2048 * k, 1, len);
     uint8_t c[40] = { 0 };
     c[0] = 0x12; memcpy(c + 4, &id, 4); c[14] = (uint8_t)len; c[15] = (uint8_t)(len >> 8);
@@ -1303,6 +1312,7 @@ static void reset(unsigned which, unsigned failure) {
     memset(mask18, 0, 16);
     rx22_db = 0; rx22_take = RX_COUNT; rxbufpost24 = 0;
     j23_link = j23_flow = j23_tx_r = j23_msg = j23_keys = j23_offers = j23_left = j23_fault = j23_rx_w = j23_tx_cw = 0;
+    j23_nocmplt = 0;
     nrx23_free = 0; memset(j23_spa, 0, 6);
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
     wifi_host = NULL; wifi_host_pa = 0; wifi_master = 0;
@@ -2270,10 +2280,12 @@ int main(void) {
     assert(strstr(logs, "mode 24: before the join: the device wrote into 0 of the 255 receive buffers (0 with the EAPOL "
         "type 0x888e); rx completion ring: 0 items not zero (the first at 0, type 0)\n"));
     assert(strstr(logs, "mode 24: before the join: the device wrote") < strstr(logs, "WLC_SET_SSID (the name"));
-    assert(strstr(logs, "mode 24: after the join: receive buffer 0 written at bytes 0 to "));
-    assert(strstr(logs, "the EAPOL type at byte 12\n"));
-    assert(strstr(logs, "mode 24: after the join: the device wrote into 2 of the 255 receive buffers (2 with the EAPOL "
+    /* round 109: a buffer a completion brought is filled again; nothing read from the buffers alone */
+    assert(strstr(logs, "mode 24: after the join: the device wrote into 0 of the 255 receive buffers (0 with the EAPOL "
         "type 0x888e); rx completion ring: 2 items not zero (the first at 0, type 0x12)\n"));
+    assert(strstr(logs, "mode 24: EAPOL-Key frames read from the receive buffers without a completion: 0\n"));
+    assert(strstr(logs, "mode 24: after the DHCP discover: the device wrote into 0 of the 255 receive buffers (0 with "
+        "the EAPOL type 0x888e); rx completion ring: 3 items not zero (the first at 0, type 0x12)\n"));
     assert(strstr(logs, "mode 24: dump pktpool: 2 lines logged, 2 held back (an address or the name), "));
     assert(strstr(logs, "mode 24: dump pcie: no answer (0, status -23,"));
     assert(!strstr(logs, "band preference"));
@@ -2289,6 +2301,28 @@ int main(void) {
     assert(strstr(logs, "mode 23: the network the private record names: channel 36 (5/6 GHz)"));
     assert(strstr(logs, "DHCP offers 1 (no address logged): the link carries data both ways\n") && j23_offers == 1);
     band23 = 0;
+    /* Round 109 (boot 108): frames written into the buffers without a completion; the handshake reads them there */
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0; j23_nocmplt = 1;
+    b2l_wifi_diag_start();
+    verify_quiet();
+    assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase"));
+    assert(strstr(logs, "mode 24: EAPOL-Key frame 1 read from receive buffer 0 without a completion: the type at byte 94, "
+        "no LLC/SNAP header before it; descriptor 2, key info 0x8a, body 95 bytes; written runs 12-40 82-195; bytes 12 to "
+        "50 (receive status): 1c1d1e1f202122232425262728292a2b2c2d2e2f3031323334353637a5a5a5a5a5a5a5a5a5a5\n"));
+    assert(strstr(logs, "mode 24: EAPOL-Key frame 2 read from receive buffer 1 without a completion: the type at byte 94, "
+        "no LLC/SNAP header before it; descriptor 2, key info 0x13ca, body 151 bytes; written runs 12-40 82-251;"));
+    assert(strstr(logs, "4-way messages 1 x1, 2 x1, 3 x1 (MIC failures 0), 4 x1; "));
+    assert(strstr(logs, "mode 24: EAPOL-Key frames read from the receive buffers without a completion: 2\n"));
+    assert(strstr(logs, "mode 24: after the join: the device wrote into 0 of the 255 receive buffers (0 with the EAPOL "
+        "type 0x888e); rx completion ring: 0 items not zero (the first at 0, type 0)\n"));
+    assert(strstr(logs, "DHCP offers 0 (no address logged)\n") && j23_offers == 1 && j23_msg == 4 && j23_keys == 2);
+    assert(strstr(logs, "mode 24: after the DHCP discover: receive buffer 2 written at bytes 12 to 372 ("));
+    assert(strstr(logs, "mode 24: after the DHCP discover: the device wrote into 1 of the 255 receive buffers (0 with "
+        "the EAPOL type 0x888e); rx completion ring: 0 items not zero (the first at 0, type 0)\n"));
+    j23_nocmplt = 0;
     puts("Firmware join, mode 24: the S9's settings (255 receive buffers, no host_cap, rxbufpost_sz), the same join passed");
 }
 '''

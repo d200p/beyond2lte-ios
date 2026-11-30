@@ -128,6 +128,7 @@ static unsigned wifi_brcmfmac;          /* mode 24: as brcmfmac does it */
  * core. 0: the stronger signal, as before. */
 static uint32_t wifi_band_pref;
 #define WIFI_RXBUF_BYTES 2048u          /* DHD_FLOWRING_RX_BUFPOST_PKTSZ */
+#define WIFI_RX_FILL 0xa5u              /* mode 24: an unwritten receive buffer byte (round 108) */
 /* Round 104: the length each receive buffer is posted with (data_buf_len);
  * the buffers stay WIFI_RXBUF_BYTES apart. Boot 103 (5 GHz): the network's
  * four copies of message 1 reached the firmware and were counted rxnobuf
@@ -1949,6 +1950,7 @@ struct wifi_join_state {
     unsigned rx_items, rx_cmplt, rx_described;
     unsigned keyed, before_keys, frames, arp, ipv4, ipv6, other, offer;
     uint32_t xid;
+    unsigned sniffed;                   /* mode 24: EAPOL-Key frames read from the buffers (round 109) */
 };
 /* wifi_joining (declared above): while set, completions read elsewhere reach it */
 static unsigned wifi_rx_ready;                  /* mode 22: the firmware took receive buffers */
@@ -2008,6 +2010,82 @@ wifi_join_rx(struct wifi_join_state *j, const uint8_t *f, unsigned len)
             wifi_be32(b + 236) != 0x63825363u) return;
         for (unsigned p = 240; 14 + ihl + 8 + p + 3 <= len && b[p] != 255; p += b[p] ? 2u + b[p + 1] : 1u)
             if (b[p] == 53 && b[p + 1] == 1 && b[p + 2] == 2) j->offer++;
+    }
+}
+
+/*
+ * Round 109. Boot 108: the device wrote the network's four copies of message
+ * 1 into receive buffers 0 to 3 (bytes 12 to 200, the EAPOL type at byte 94
+ * of each) and wrote no rx completion. In mode 24 the join now also reads
+ * them from there: at each look, once the flow ring is up and no EAPOL frame
+ * waits, the receive buffers are searched for an EAPOL-Key frame (the type
+ * 0x888e, then version 1 or 2, type 3, and a body of at least 95 bytes that
+ * fits). One found goes to the 4-way handshake as if a completion had
+ * brought it, and its buffer is filled with 0xa5 again; the device could
+ * race that write only by reusing the same buffer at the same moment. The
+ * first two found are described: where the type is, whether an LLC/SNAP
+ * header comes before it (an 802.11 frame) or not (an Ethernet one), the
+ * key descriptor and key info, the byte runs the device wrote, and the bytes
+ * from the first written one up to 44 before the type: the receive status.
+ * No 802.11 header can start before that, so they hold no address. Never
+ * the nonce or any other byte of the frame.
+ */
+static void
+wifi_join_sniff(struct wifi_join_state *j)
+{
+    static const char hex[] = "0123456789abcdef";
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off, (unsigned long)wifi_rxbufs * WIFI_RXBUF_BYTES);
+    for (unsigned k = 0; k < wifi_rxbufs; k++) {
+        uint8_t *b = wifi_host + wifi_rxbuf_off + (size_t)WIFI_RXBUF_BYTES * k;
+        for (unsigned at = 0; at + 2 + 99 <= WIFI_RXBUF_BYTES; at++) {
+            if (b[at] != 0x88 || b[at + 1] != 0x8e) continue;
+            const uint8_t *e = b + at + 2;
+            const unsigned body = (unsigned)(e[2] << 8 | e[3]);
+            if ((e[0] != 1 && e[0] != 2) || e[1] != 3 || body < 95 || 4 + body > sizeof(j->eapol) ||
+                at + 2 + 4 + body > WIFI_RXBUF_BYTES) continue;
+            if (j->sniffed++ < 2) {
+                char runs[80], status[2 * 48 + 1];
+                unsigned n = 0, shown = 0, first = WIFI_RXBUF_BYTES, sn = 0;
+                runs[0] = 0;
+                for (unsigned i = 0; i < WIFI_RXBUF_BYTES;) {
+                    if (b[i] == WIFI_RX_FILL) {
+                        i++;
+                        continue;
+                    }
+                    /* a run ends at four fill bytes in a row; a written 0xa5 alone does not split it */
+                    const unsigned start = i;
+                    unsigned end = i + 1, gap = 0;
+                    for (i++; i < WIFI_RXBUF_BYTES && gap < 4; i++) {
+                        if (b[i] == WIFI_RX_FILL) {
+                            gap++;
+                        } else {
+                            gap = 0;
+                            end = i + 1;
+                        }
+                    }
+                    if (first == WIFI_RXBUF_BYTES) first = start;
+                    if (shown++ < 6 && n < sizeof(runs))
+                        n += (unsigned)snprintf(runs + n, sizeof(runs) - n, " %u-%u", start, end);
+                }
+                const unsigned upto = at >= 44 ? at - 44 : 0;
+                for (unsigned i = first; i < upto && i < first + 48; i++) {
+                    status[sn++] = hex[b[i] >> 4];
+                    status[sn++] = hex[b[i] & 15u];
+                }
+                status[sn] = 0;
+                const int llc = at >= 6 && b[at - 6] == 0xaa && b[at - 5] == 0xaa && b[at - 4] == 0x03 &&
+                    !b[at - 3] && !b[at - 2] && !b[at - 1];
+                wlog("mode 24: EAPOL-Key frame %u read from receive buffer %u without a completion: the type at byte "
+                    "%u, %s before it; descriptor %u, key info %#x, body %u bytes; written runs%s; bytes %u to %u "
+                    "(receive status): %s\n", j->sniffed, k, at, llc ? "an LLC/SNAP header" : "no LLC/SNAP header",
+                    e[4], (unsigned)(e[5] << 8 | e[6]), body, runs, first, upto > first ? upto : first, status);
+            }
+            memcpy(j->eapol, e, 4 + body);
+            j->eapol_len = 4 + body;
+            memset(b, WIFI_RX_FILL, WIFI_RXBUF_BYTES);
+            CleanPoC_DcacheRegion((vm_offset_t)b, WIFI_RXBUF_BYTES);
+            return;
+        }
     }
 }
 
@@ -2090,6 +2168,11 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             const unsigned k = id - 0x100u, len = c[14] | c[15] << 8, off = c[16] | c[17] << 8;
             if (len >= 14 && off + len <= wifi_rxbuf_len)
                 wifi_join_rx(j, wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k + off, len);
+            if (wifi_brcmfmac) {
+                /* round 109: read, so filled again (the host's until it is posted) for wifi_join_sniff */
+                memset(wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k, WIFI_RX_FILL, WIFI_RXBUF_BYTES);
+                CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k, WIFI_RXBUF_BYTES);
+            }
             uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * (j->rx_next % wifi_rings[1].items);
             const uint64_t pa = wifi_host_pa + wifi_rxbuf_off + (uint64_t)WIFI_RXBUF_BYTES * k;
             memset(e, 0, wifi_rings[1].size);
@@ -2378,7 +2461,6 @@ wifi_join_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
  * written: they stop inside the device. Only counts and offsets are logged,
  * never the bytes (they hold addresses).
  */
-#define WIFI_RX_FILL 0xa5u
 static void
 wifi_rx_scan(const char *when)
 {
@@ -2711,6 +2793,8 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             if (!j.flow_ok) break;
             j.flow_done = 2;
         }
+        if (wifi_brcmfmac && j.flow_ok && !j.eapol_len)
+            wifi_join_sniff(&j);                /* round 109: frames written without a completion */
         if (j.eapol_len && j.flow_ok) {
             r = wifi_join_handshake(regions, info, &j);
             j.eapol_len = 0;
@@ -2737,6 +2821,7 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         j.link ? "down" : "not reported", j.msg1, j.msg2, j.msg3, j.mic_bad, j.msg4, j.tx_done, j.tx_bad,
         j.eapol_other, j.events, j.deauth ? "the network let us go" : "still associated");
     if (wifi_brcmfmac) {
+        wlog("mode 24: EAPOL-Key frames read from the receive buffers without a completion: %u\n", j.sniffed);
         wifi_join_counters(regions, info, d2h_mb, last, next, "after the join");
         wifi_rx_scan("after the join");
         static const char *const dumps[] = { "pktpool", "pcie", "pciedev", "rxlfrag" };
@@ -2808,6 +2893,8 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             wlog("mode 23: DHCP discover %s; within %u ms: %u frames (%u ARP, %u IPv4, %u IPv6, %u other), "
                 "DHCP offers %u (no address logged)%s\n", r == 0 ? "sent" : "not sent", waited, j.frames, j.arp,
                 j.ipv4, j.ipv6, j.other, j.offer, j.offer ? ": the link carries data both ways" : "");
+            if (wifi_brcmfmac)
+                wifi_rx_scan("after the DHCP discover");
         }
     }
     /* Leave as a station leaves: WLC_DISASSOC with reason 3 (deauthenticated, leaving). */
