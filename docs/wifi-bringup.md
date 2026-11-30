@@ -1349,3 +1349,30 @@ After the join and its counters, mode 24 asks `dump` for `pktpool`, `pcie`,
 24 lines at most. A line with an address (two hex digits on each side of a
 colon) or with the network's name, compared ignoring case, is held back and
 only counted. A name the firmware does not know answers with an error.
+
+### Boot 105 (build 99): no dumps
+
+The firmware answered `dump` with -23 (unsupported) for `pktpool`, `pcie`,
+`pciedev` and `rxlfrag`: the production build has no dumps. The join went
+as before: rxframe 4, rxnobuf 24, reason 15.
+
+### Round 106, a test: does the device write above 0x20000?
+
+Every structure the device has been seen writing lies below host offset
+0x20000:
+
+- the completion rings, 0x5000 to 0x11000;
+- the ioctl responses, from 0x12000;
+- the event buffers, 0x16000.
+
+What it only reads can be higher (the CLM chunk at 0x20000, the flow ring
+at 0x28000). The receive buffers were always above: 0x30000 in modes 22
+and 23, 0x40000 in mode 24.
+
+In mode 24 the four event buffers now sit at 0x40000 and the receive
+buffers at 0x50000.
+
+- If the scan's and the join's events still come, the device writes up
+  there, and the receive stall has another cause.
+- If they stop (no scan results, no link event), writes above 0x20000 are
+  what fails.

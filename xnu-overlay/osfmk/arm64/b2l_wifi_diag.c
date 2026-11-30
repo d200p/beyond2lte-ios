@@ -98,7 +98,16 @@
  * 0x40000 in 1 MiB of host memory, and host_cap left as the firmware has it.
  * Boots 97 and 98 associated and the firmware never handed over a frame. */
 #define WIFI_HOST_BYTES_24 0x100000u
-#define WIFI_HOST_RXBUF_24 0x40000u
+#define WIFI_HOST_RXBUF_24 0x50000u     /* round 106: above the event buffers (0x40000 in rounds 98-105) */
+/*
+ * Round 106, a test: boots 97-105 never saw the device write host memory
+ * above 0x20000 (rings, ioctl responses and events all lie below it), and
+ * the receive buffers were always above it; the firmware takes them and its
+ * receive path stalls (rxnobuf). Mode 24 puts the four event buffers at
+ * 0x40000: if events still come (the scan's and the join's), the device
+ * writes there and that is not the cause; if they stop, it is.
+ */
+#define WIFI_HOST_EVENT_24 0x40000u
 #define WIFI_RXBUFS_24 255u
 #define WIFI_HOST_SCRATCH 0x11000u      /* DMA_D2H_SCRATCH_BUF_LEN 8 */
 #define WIFI_HOST_IOCTL_IN 0x11800u     /* mode 14: the ioctl's input */
@@ -126,6 +135,7 @@ static uint32_t wifi_band_pref;
  * asks for 1670 (rxbufpost_sz), and DHD posts its buffers only after asking,
  * with that length. Mode 24 does too. */
 static unsigned wifi_rxbuf_len = WIFI_RXBUF_BYTES;
+static unsigned wifi_event_off = 0x16000u;      /* WIFI_HOST_EVENT, or WIFI_HOST_EVENT_24 in mode 24 */
 #define WIFI_HOST_TXRING 0x28000u       /* mode 23: flow ring 2 */
 #define WIFI_TX_ITEMS 64u
 #define WIFI_TX_ITEM 48u                /* H2DRING_TXPOST_ITEMSIZE, no extension tags */
@@ -1140,7 +1150,7 @@ static uint32_t
 wifi_host_buffer(uint32_t request)
 {
     if (request >= 1 && request <= 2) return WIFI_HOST_IOCTL + 0x2000u * (request - 1);
-    if (request >= 3 && request <= 6) return WIFI_HOST_EVENT + 0x800u * (request - 3);
+    if (request >= 3 && request <= 6) return wifi_event_off + 0x800u * (request - 3);
     if (request >= 7 && request <= 8) return WIFI_HOST_IOCTL2 + 0x2000u * (request - 7);
     if (request >= 9 && request <= 10) return WIFI_HOST_IOCTL3 + 0x1000u * (request - 9);
     if (request >= 11 && request <= 12) return WIFI_HOST_IOCTL4 + 0x800u * (request - 11);
@@ -3293,6 +3303,10 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
         wifi_host_bytes = wifi_brcmfmac ? WIFI_HOST_BYTES_24 : WIFI_HOST_BYTES;
         wifi_rxbufs = wifi_brcmfmac ? WIFI_RXBUFS_24 : WIFI_RXBUFS;
         wifi_rxbuf_off = wifi_brcmfmac ? WIFI_HOST_RXBUF_24 : WIFI_HOST_RXBUF;
+        wifi_event_off = wifi_brcmfmac ? WIFI_HOST_EVENT_24 : WIFI_HOST_EVENT;
+        if (wifi_brcmfmac)
+            wlog("mode 24: the event buffers at host +%#x and the receive buffers at +%#x (a test: does the "
+                "device write above 0x20000?)\n", wifi_event_off, wifi_rxbuf_off);
     }
     uint64_t deadline, scratch;
     struct wifi_host_view last;
@@ -3374,7 +3388,7 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
      * the buffer length and its address. */
     for (unsigned i = 0; i < 6; i++) {
         uint8_t *item = wifi_host + wifi_rings[0].offset + wifi_rings[0].size * i;
-        uint64_t pa = wifi_host_pa + (i < 2 ? WIFI_HOST_IOCTL + 0x2000u * i : WIFI_HOST_EVENT + 0x800u * (i - 2));
+        uint64_t pa = wifi_host_pa + (i < 2 ? WIFI_HOST_IOCTL + 0x2000u * i : wifi_event_off + 0x800u * (i - 2));
         item[0] = i < 2 ? 0x0b : 0x0d;  /* MSG_TYPE_IOCTLRESP_BUF_POST, MSG_TYPE_EVENT_BUF_POST */
         item[3] = (uint8_t)((254 + i) % 253);
         wifi_put(item + 4, 1 + i, 4);

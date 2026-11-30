@@ -135,7 +135,8 @@ typedef void *vm_map_t;
 #define HOST13_BYTES 0x100000u          /* the most: mode 24's 1 MiB */
 /* mode 24 (the S9's settings): 1 MiB, 255 receive buffers from 0x40000, no host_cap */
 #define HOST13_SIZE (mode >= 24 ? 0x100000u : 0x40000u)
-#define RX_BASE (mode >= 24 ? 0x40000u : 0x30000u)
+#define RX_BASE (mode >= 24 ? 0x50000u : 0x30000u)
+#define EV_BASE (mode >= 24 ? 0x40000u : 0x16000u)  /* round 106: mode 24's event buffers high */
 #define RX_COUNT (mode >= 24 ? 255u : 32u)
 static vm_map_t kernel_map;
 static pmap_t kernel_pmap;
@@ -336,7 +337,7 @@ static const struct { uint8_t bssid[6]; uint16_t chanspec; int16_t rssi; } scan1
     { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x04 }, 0xd095, -80 },
 };
 static unsigned buffer13(unsigned id) {
-    return id <= 2 ? 0x12000 + 0x2000 * (id - 1) : id <= 6 ? 0x16000 + 0x800 * (id - 3) :
+    return id <= 2 ? 0x12000 + 0x2000 * (id - 1) : id <= 6 ? EV_BASE + 0x800 * (id - 3) :
         id <= 8 ? 0x18000 + 0x2000 * (id - 7) : id <= 10 ? 0x1e000 + 0x1000 * (id - 9) : 0x1d000 + 0x800 * (id - 11);
 }
 static unsigned d2h_total13, h2d_seen13;   /* mode 19: completions written, submissions read, through wraps */
@@ -851,7 +852,7 @@ static void pcie13_write(unsigned off, uint32_t value) {
         memcpy(&request, item + 4, 4); memcpy(&low, item + 16, 4); memcpy(&high, item + 20, 4);
         assert(item[0] == (i < 2 ? 0x0b : 0x0d) && !item[1] && !item[2] && item[3] == 1 + i && request == 1 + i);
         assert((item[8] | item[9] << 8) == (i < 2 ? 0x2000 : 0x800) && !high &&
-            low == HOST13_PA + (i < 2 ? 0x12000 + 0x2000 * i : 0x16000 + 0x800 * (i - 2)));
+            low == HOST13_PA + (i < 2 ? 0x12000 + 0x2000 * i : EV_BASE + 0x800 * (i - 2)));
         for (unsigned b = 10; b < 16; b++) assert(!item[b]);
         for (unsigned b = 24; b < 40; b++) assert(!item[b]);
     }
@@ -862,7 +863,7 @@ static void pcie13_write(unsigned off, uint32_t value) {
     c[5] = c[0] ^ c[1] ^ c[2] ^ c[3] ^ c[4];
     memcpy(host_dram + 0x5000, c, sizeof(c)); memset(host_dev + 0x5000, 1, sizeof(c));
     static const uint32_t event[4] = { 0xe1, 0xe2, 0xe3, 0xe4 };
-    memcpy(host_dram + 0x16000, event, sizeof(event)); memset(host_dev + 0x16000, 1, sizeof(event));
+    memcpy(host_dram + EV_BASE, event, sizeof(event)); memset(host_dev + EV_BASE, 1, sizeof(event));
     tcm11[(0x2f0720 - 0x170000) / 4] = 1;
     mailbox13 = 0x100;
 }
