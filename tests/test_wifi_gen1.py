@@ -103,7 +103,8 @@ static void delay_for_interval(unsigned n, unsigned unit) {
         assert(mode >= 11 && n == 360 && !deferred_s && !maps); deferred_s = n; return;
     }
     assert(unit == NSEC_PER_MSEC && (n == 1 || n == 20 || n == 200 ||
-        (mode >= 5 && (n == 9 || n == 100)) || (mode >= 11 && n == 6000) || (mode >= 18 && n == 1000))); now_us += n * 1000;
+        (mode >= 5 && (n == 9 || n == 100)) || (mode >= 11 && n == 6000) || (mode >= 18 && n == 1000) ||
+        (mode >= 25 && (n == 2 || n == 10)))); now_us += n * 1000;
 }
 static kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *out) {
     assert(mode >= 11 && !thread_starts++ && !maps);
@@ -243,6 +244,12 @@ static unsigned rxbufpost24;            /* round 104: rxbufpost_sz asked before 
 /* Mode 23: the access point. */
 static unsigned j23_link, j23_flow, j23_tx_r, j23_msg, j23_keys, j23_offers, j23_left, j23_fault, j23_rx_w, j23_tx_cw;
 static unsigned j23_nocmplt;    /* round 109: frames written into the buffers, no completion (boot 108) */
+/* round 110, mode 25: allmulti set, the group key renewed (1: message 1 sent, 2: message 2 checked), en0's ARP */
+static unsigned j23_allmulti, j23_rekey, j23_arp;
+static const uint8_t j23_gtk2[16] = { 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f };
+/* en0 as the stubs of bsd/net/b2l_net.c see it */
+static unsigned net_attached, net_up, net_inputs, net_dequeues, net_reports;
+static uint8_t net_mac[6], net_frame23[14 + 20 + 8 + 8];
 static unsigned rx23_free[512], nrx23_free;
 static uint8_t j23_aa[6], j23_spa[6], j23_anonce[32], j23_snonce[32], j23_pmk[32], j23_ptk[48];
 static const uint8_t j23_rsn[22] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
@@ -548,6 +555,9 @@ static void iovar15(uint32_t value) {
         uint32_t v; const unsigned n = (unsigned)strlen(input) + 1; memcpy(&v, input + n, 4);
         assert(mode >= 23 && length == n + 4 && !j23_link &&
             v == (!strcmp(input, "wsec") ? 4u : !strcmp(input, "wpa_auth") ? 0x80u : 0u));
+    } else if (cmd == 263 && !strcmp(input, "allmulti")) {
+        uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
+        assert(mode >= 25 && v == 1 && j23_keys == 2 && !j23_allmulti++);
     } else if (cmd == 262 && !strcmp(input, "dump")) {
         /* round 105: the firmware's own text; an address and the name must be held back */
         static const char text[] = "pool shared: len 64 avail 60\npool rxlfrag: len 225 avail 0\n"
@@ -581,7 +591,9 @@ static void iovar15(uint32_t value) {
         memcpy(&init, k + 132, 4); memcpy(&hi, k + 140, 4); memcpy(&lo, k + 144, 2);
         assert(mode >= 23 && length == 173 && j23_msg == 4 && len == 16 && algo == 4);
         if (j23_keys == 0) assert(index == 0 && flags == 2 && !memcmp(k + 8, j23_ptk + 32, 16) && !memcmp(k + 156, j23_aa, 6));
-        else assert(j23_keys == 1 && index == 1 && !flags && !memcmp(k + 8, j23_gtk, 16) && init == 1 && lo == 5 && !hi);
+        else if (j23_keys == 1) assert(index == 1 && !flags && !memcmp(k + 8, j23_gtk, 16) && init == 1 && lo == 5 && !hi);
+        else assert(mode >= 25 && j23_keys == 2 && j23_rekey == 2 && index == 2 && !flags && !memcmp(k + 8, j23_gtk2, 16) &&
+            init == 1 && lo == 5 && !hi);       /* round 110: the renewed group key */
         j23_keys++;
     } else if (cmd == 52) {                          /* mode 23: WLC_DISASSOC, reason 3 */
         uint32_t v; memcpy(&v, input, 4);
@@ -746,7 +758,11 @@ static void tx23(uint32_t value) {
         memcpy(&pktid, t + 4, 4); memcpy(&low, t + 32, 4); memcpy(&high, t + 36, 4);
         const unsigned len = t[42] | t[43] << 8, type = (unsigned)(t[20] << 8 | t[21]);
         assert(t[0] == 0x0f && pktid >= 0x400 && t[22] == 0xe1 && t[23] == 1 && !high && !memcmp(t + 14, j23_spa, 6));
-        assert(low >= HOST13_PA + 0x29000 && low + len <= HOST13_PA + 0x2a000 && len <= 1024);
+        if (mode >= 25)         /* round 110: 64 buffers of 2 KiB at 0xd0000 */
+            assert(low >= HOST13_PA + 0xd0000 && low + len <= HOST13_PA + 0xf0000 && len <= 2048 &&
+                (low - HOST13_PA - 0xd0000) % 2048 == 0);
+        else
+            assert(low >= HOST13_PA + 0x29000 && low + len <= HOST13_PA + 0x2a000 && len <= 1024);
         const uint8_t *p = host_dram + (low - HOST13_PA);
         tx23_status(pktid);
         if (type == 0x888e) {
@@ -767,6 +783,11 @@ static void tx23(uint32_t value) {
                 memcpy(plain + 22, kde, 8); memcpy(plain + 30, j23_gtk, 16); plain[46] = 0xdd;
                 b2l_aes_wrap(j23_ptk + 16, plain, 6, wrapped);
                 eapol23(0x13ca, 2, wrapped, sizeof(wrapped), 1);   /* message 3 */
+            } else if (info == 0x0302) {                    /* round 110: group key message 2 */
+                assert(mode >= 25 && j23_msg == 4 && j23_rekey == 1 && len == 99 && p[16] == 3);
+                mic23(frame, len, mic);
+                assert(!memcmp(mic, p + 81, 16));
+                j23_rekey = 2;
             } else if (info == 0x030a) {                    /* message 4 */
                 assert(j23_msg == 2 && len == 99 && p[16] == 2);
                 mic23(frame, len, mic);
@@ -775,6 +796,13 @@ static void tx23(uint32_t value) {
             } else {
                 assert(0);
             }
+            continue;
+        }
+        if (mode >= 25) {
+            /* round 110: en0's frame, the stub's ARP request (broadcast, who-has) */
+            assert(type == 0x0806 && j23_keys >= 2 && len == 28 && p[0] == 0 && p[1] == 1 && p[7] == 1);
+            for (unsigned i = 0; i < 6; i++) assert(t[8 + i] == 0xff);
+            j23_arp++;
             continue;
         }
         /* A DHCP discover once the keys are in: answered with an offer. */
@@ -799,6 +827,54 @@ static void tx23(uint32_t value) {
     }
     tcm11[(0x2f0718 - 0x170000) / 4] = w;
 }
+/* Round 110: the network renews its group key (group key message 1, key id 2, wrapped with the KEK). */
+static void rekey23(void) {
+    static const uint8_t kde[8] = { 0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x02, 0x00 };
+    uint8_t plain[24], wrapped[32];
+    memcpy(plain, kde, 8); memcpy(plain + 8, j23_gtk2, 16);
+    b2l_aes_wrap(j23_ptk + 16, plain, 3, wrapped);
+    j23_rekey = 1;
+    eapol23(0x1382, 3, wrapped, sizeof(wrapped), 1);
+}
+/* bsd/net/b2l_net.c's calls, the round 110 scenario: en0 sends an ARP request, the network sends one frame for en0,
+ * renews its group key, then lets the station go. */
+int b2l_net_attach(const uint8_t address[6]) {
+    assert(mode >= 25 && j23_keys == 2 && j23_allmulti && !net_attached++);
+    memcpy(net_mac, address, 6);
+    return 0;
+}
+void b2l_net_link(int up) { assert(net_attached && !up == !!net_up); net_up = (unsigned)up; }
+void b2l_net_input(const uint8_t *frame, unsigned length) {
+    assert(net_up && length == sizeof(net_frame23) && !memcmp(frame, net_frame23, length));
+    net_inputs++;
+}
+unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) {
+    assert(net_up && room >= 1514 && net_dequeues < 1000);
+    switch (++net_dequeues) {
+    case 1: {   /* the stack's ARP request: who has (an address), broadcast */
+        uint8_t a[42] = { 0 };
+        memset(a, 0xff, 6); memcpy(a + 6, net_mac, 6); a[12] = 0x08; a[13] = 0x06;
+        a[15] = 1; a[16] = 0x08; a[18] = 6; a[19] = 4; a[21] = 1;
+        memcpy(frame, a, sizeof(a));
+        return sizeof(a);
+    }
+    case 2:     /* a frame from the network for en0: IPv4, UDP */
+        memset(net_frame23, 0, sizeof(net_frame23));
+        memcpy(net_frame23, j23_spa, 6); memcpy(net_frame23 + 6, j23_aa, 6); net_frame23[12] = 0x08;
+        net_frame23[14] = 0x45; net_frame23[17] = 36; net_frame23[22] = 64; net_frame23[23] = 17;
+        rx23(net_frame23, sizeof(net_frame23));
+        return 0;
+    case 4:
+        rekey23();
+        return 0;
+    case 8:
+        ev23(6, 0, 3, 0);   /* the network lets go: deauthentication, reason 3 */
+        return 0;
+    default:
+        return 0;
+    }
+}
+void b2l_net_report(void) { assert(net_attached); net_reports++; }
 /* The station's receive buffers, posted again after each frame. */
 static void rxrepost23(uint32_t value) {
     const unsigned w = tcm13(0x2f0704), r = tcm13(0x2f0714);
@@ -1313,6 +1389,7 @@ static void reset(unsigned which, unsigned failure) {
     rx22_db = 0; rx22_take = RX_COUNT; rxbufpost24 = 0;
     j23_link = j23_flow = j23_tx_r = j23_msg = j23_keys = j23_offers = j23_left = j23_fault = j23_rx_w = j23_tx_cw = 0;
     j23_nocmplt = 0;
+    j23_allmulti = j23_rekey = j23_arp = net_attached = net_up = net_inputs = net_dequeues = net_reports = 0;
     nrx23_free = 0; memset(j23_spa, 0, 6);
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
     wifi_host = NULL; wifi_host_pa = 0; wifi_master = 0;
@@ -2324,6 +2401,26 @@ int main(void) {
         "the EAPOL type 0x888e); rx completion ring: 0 items not zero (the first at 0, type 0)\n"));
     j23_nocmplt = 0;
     puts("Firmware join, mode 24: the S9's settings (255 receive buffers, no host_cap, rxbufpost_sz), the same join passed");
+    /* Round 110, mode 25: the link stays and en0 carries it, until the network lets go */
+    mode = 25;
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0;
+    b2l_wifi_diag_start();
+    verify_quiet();
+    assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase"));
+    assert(strstr(logs, "4-way messages 1 x1, 2 x1, 3 x1 (MIC failures 0), 4 x1; "));
+    assert(strstr(logs, "mode 25: allmulti 1 (multicast passes, for IPv6 and mDNS): status 0\n"));
+    assert(strstr(logs, "mode 25: en0 is up: the link is iOS's now (shown as wired Ethernet)\n"));
+    assert(net_attached == 1 && !memcmp(net_mac, j23_spa, 6) && !net_up && net_inputs == 1 && j23_arp == 1);
+    assert(strstr(logs, "mode 25: group key message 1 received, its MIC verified; group key of 16 bytes, key id 2; "
+        "message 2 sent\n"));
+    assert(strstr(logs, "mode 25: group key (id 2, 16 bytes) set: status 0\n") && j23_rekey == 2 && j23_keys == 3);
+    assert(strstr(logs, "mode 25: the link ended after about 0 s: the network let us go (reason 3); 2 frames received, "
+        "1 sent; group keys renewed 1\n"));
+    assert(net_reports == 1 && !strstr(logs, "DHCP discover") && !strstr(logs, "WLC_DISASSOC"));
+    puts("Firmware join, mode 25: en0 carries the link (frames both ways, the group key renewed) until the network leaves passed");
 }
 '''
 

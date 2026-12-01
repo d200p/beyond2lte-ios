@@ -1,0 +1,378 @@
+/*
+ * SPDX-License-Identifier: APSL-2.0
+ *
+ * S10 port, round 110: en0, the Wi-Fi link as a network interface for iOS.
+ *
+ * Adapted from Scion's drivers/net/hakios.net.c (github.com/Scion-Project/scion-kernel, APSL-2.0, "Claudius for
+ * Scion"), for the same XNU (12377): the interface is made through the kernel's interface KPI, as bsd/net/if_fake.c
+ * makes its "feth": family Ethernet, the stock Ethernet framing and demultiplexing, an output function for frames
+ * from the stack, and a call that passes received frames up. Darwin's user space finds it through the registry
+ * objects of iokit/Kernel/arm/B2LNetRegistry.cpp (adapted from Scion's drivers/wifi/hakios.wlan.cpp).
+ *
+ * The link is osfmk/arm64/b2l_wifi_diag.c, mode 25: its service loop, one kernel thread, is the only code that
+ * touches the chip. Once the 4-way handshake is done and the keys are in, it calls b2l_net_attach (once) and
+ * b2l_net_link; then b2l_net_input for every frame the network sends, and b2l_net_dequeue for the frames the stack
+ * queued here. The stack's output only copies a frame into a queue of 64, so the stack never waits on the chip.
+ *
+ * Shown to iOS as wired Ethernet for now: configd names it and gives it a network service with DHCP, and the system
+ * can route through it. Settings' Wi-Fi page needs wifid and the Apple80211 ioctls (Scion's hakios.apple80211.c),
+ * a later step.
+ *
+ * Logged: counts only. No address (hardware, IPv4 or IPv6), no network name, no host name, ever.
+ */
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <net/ethernet.h>
+#include <net/if.h>
+#include <net/if_ether.h>
+#include <net/if_media.h>
+#include <net/if_types.h>
+#include <net/if_var.h>
+#include <net/kpi_interface.h>
+#include <netinet/in.h>
+#include <sys/kern_event.h>
+#include <sys/kpi_mbuf.h>
+#include <sys/socket.h>
+#include <sys/sockio.h>
+#include <sys/systm.h>
+
+extern void B2LNetRegistryStart(const char *name, const uint8_t *address);
+
+int b2l_net_attach(const uint8_t address[6]);
+void b2l_net_link(int up);
+void b2l_net_input(const uint8_t *frame, unsigned length);
+unsigned b2l_net_dequeue(uint8_t *frame, unsigned room);
+void b2l_net_report(void);
+
+#define B2L_NET_FRAME_MAX       (ETHER_HDR_LEN + ETHERMTU)      /* 1514: no VLAN tag, no jumbo frame */
+#define B2L_NET_QUEUE           64u
+
+static LCK_GRP_DECLARE(b2l_net_lck_grp, "b2l-net");
+static LCK_MTX_DECLARE(b2l_net_lock, &b2l_net_lck_grp);
+
+static ifnet_t b2l_net_ifp;
+static int b2l_net_up;
+
+/* Frames from the stack, waiting for the service thread. Under b2l_net_lock. */
+static uint8_t b2l_net_frames[B2L_NET_QUEUE][B2L_NET_FRAME_MAX];
+static uint16_t b2l_net_lengths[B2L_NET_QUEUE];
+static unsigned b2l_net_head, b2l_net_count;
+
+/* What went through, by kind. Counted when a frame is queued (out) or handed up (in). */
+static struct b2l_net_counts {
+	uint64_t frames, bytes, dropped;
+	uint32_t arp, ipv4, ipv6, other, dhcp, dns, tcp_open;
+} b2l_net_out, b2l_net_in;
+
+/*
+ * Count a frame by kind: ARP, IPv4, IPv6 or other; among IPv4 frames, DHCP (UDP 68 to 67 out, 67 to 68 in), DNS
+ * (UDP to port 53 out, from it in) and, going out, TCP connections opened (SYN without ACK). Only the kind is kept.
+ */
+static void
+b2l_net_tally(struct b2l_net_counts *c, const uint8_t *frame, size_t length, int out)
+{
+	c->frames++;
+	c->bytes += length;
+	if (length < ETHER_HDR_LEN + 20) {
+		c->other++;
+		return;
+	}
+	const unsigned type = (unsigned)(frame[12] << 8 | frame[13]);
+	const uint8_t *ip = frame + ETHER_HDR_LEN;
+	if (type == ETHERTYPE_ARP) {
+		c->arp++;
+	} else if (type == ETHERTYPE_IPV6) {
+		c->ipv6++;
+	} else if (type != ETHERTYPE_IP) {
+		c->other++;
+	} else {
+		c->ipv4++;
+		const size_t ihl = 4u * (ip[0] & 15u);
+		if (ihl < 20 || ETHER_HDR_LEN + ihl + 20 > length) {
+			return;
+		}
+		const uint8_t *l4 = ip + ihl;
+		const unsigned from = (unsigned)(l4[0] << 8 | l4[1]), to = (unsigned)(l4[2] << 8 | l4[3]);
+		if (ip[9] == IPPROTO_UDP) {
+			if ((out && from == 68 && to == 67) || (!out && from == 67 && to == 68)) {
+				c->dhcp++;
+			} else if ((out && to == 53) || (!out && from == 53)) {
+				c->dns++;
+			}
+		} else if (ip[9] == IPPROTO_TCP && out && (l4[13] & 0x12u) == 0x02u) {
+			c->tcp_open++;
+		}
+	}
+}
+
+/*
+ * Output callback: a frame from the stack, an mbuf chain that starts with the Ethernet header. It is copied into the
+ * queue for the service thread, or dropped when the link is down or the queue is full, and freed here either way.
+ */
+static errno_t
+b2l_net_output(ifnet_t ifp, mbuf_t packet)
+{
+	const size_t length = mbuf_pkthdr_len(packet);
+	int queued = 0;
+
+	lck_mtx_lock(&b2l_net_lock);
+	if (b2l_net_up && length >= ETHER_HDR_LEN && length <= B2L_NET_FRAME_MAX && b2l_net_count < B2L_NET_QUEUE) {
+		const unsigned slot = (b2l_net_head + b2l_net_count) % B2L_NET_QUEUE;
+		if (mbuf_copydata(packet, 0, length, b2l_net_frames[slot]) == 0) {
+			b2l_net_lengths[slot] = (uint16_t)length;
+			b2l_net_count++;
+			b2l_net_tally(&b2l_net_out, b2l_net_frames[slot], length, 1);
+			queued = 1;
+		}
+	}
+	if (!queued) {
+		b2l_net_out.dropped++;
+	}
+	lck_mtx_unlock(&b2l_net_lock);
+	if (queued) {
+		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+	} else {
+		ifnet_stat_increment_out(ifp, 0, 0, 1);
+	}
+	mbuf_freem(packet);
+	return 0;
+}
+
+/* The next frame for the network, copied into `frame`: its length, or 0 when none waits. */
+unsigned
+b2l_net_dequeue(uint8_t *frame, unsigned room)
+{
+	unsigned length = 0;
+
+	lck_mtx_lock(&b2l_net_lock);
+	if (b2l_net_count != 0) {
+		length = b2l_net_lengths[b2l_net_head];
+		if (length <= room) {
+			memcpy(frame, b2l_net_frames[b2l_net_head], length);
+		} else {
+			length = 0;             /* cannot happen: room is a whole frame */
+		}
+		b2l_net_head = (b2l_net_head + 1) % B2L_NET_QUEUE;
+		b2l_net_count--;
+	}
+	lck_mtx_unlock(&b2l_net_lock);
+	return length;
+}
+
+/* A frame from the network, passed up to the stack. It is copied into an mbuf. */
+void
+b2l_net_input(const uint8_t *frame, unsigned length)
+{
+	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = length };
+	unsigned int chunks = 1;
+	mbuf_t packet = NULL;
+	char *header;
+
+	if (b2l_net_ifp == NULL || !b2l_net_up) {
+		return;
+	}
+	if (length < ETHER_HDR_LEN || length > B2L_NET_FRAME_MAX ||
+	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
+		b2l_net_in.dropped++;
+		return;
+	}
+	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
+		mbuf_freem(packet);
+		b2l_net_in.dropped++;
+		return;
+	}
+	b2l_net_tally(&b2l_net_in, frame, length, 0);
+	/* As Ethernet drivers do before ifnet_input: note the header, then step over it. */
+	header = mbuf_data(packet);
+	mbuf_pkthdr_setrcvif(packet, b2l_net_ifp);
+	mbuf_pkthdr_setheader(packet, header);
+	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
+	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+	ifnet_input(b2l_net_ifp, packet, &stats);
+}
+
+static errno_t
+b2l_net_ioctl(ifnet_t ifp, u_long command, void *data)
+{
+	const int media[] = { IFM_ETHER | IFM_AUTO };
+	struct ifreq *request = data;
+	struct ifmediareq *media_request = data;
+	user_addr_t list;
+	errno_t error = 0;
+
+	switch (command) {
+	case SIOCSIFADDR:
+		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+		break;
+	case SIOCSIFFLAGS:
+		/* IFF_RUNNING follows IFF_UP. The link's state is reported through the media status instead. */
+		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+		break;
+	case SIOCGIFMEDIA32:
+	case SIOCGIFMEDIA64:
+		/* Media status for configd: IFM_ACTIVE follows the link. */
+		list = command == SIOCGIFMEDIA64 ? ((struct ifmediareq64 *)media_request)->ifmu_ulist :
+		    CAST_USER_ADDR_T(((struct ifmediareq32 *)media_request)->ifmu_ulist);
+		media_request->ifm_active = media_request->ifm_current = media[0];
+		media_request->ifm_mask = 0;
+		media_request->ifm_status = IFM_AVALID | (b2l_net_up ? IFM_ACTIVE : 0);
+		if (list != USER_ADDR_NULL && media_request->ifm_count > 0) {
+			error = copyout(media, list, sizeof(media));
+		}
+		media_request->ifm_count = 1;
+		break;
+	case SIOCGIFDEVMTU:
+		request->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
+		request->ifr_devmtu.ifdm_max = ETHERMTU;
+		request->ifr_devmtu.ifdm_min = IF_MINMTU;
+		break;
+	case SIOCSIFMTU:
+		error = request->ifr_mtu > ETHERMTU || request->ifr_mtu < IF_MINMTU ? EINVAL :
+		    ifnet_set_mtu(ifp, request->ifr_mtu);
+		break;
+	case SIOCADDMULTI:
+	case SIOCDELMULTI:
+		break;                  /* nothing to program: the chip passes all multicast ("allmulti") */
+	default:
+		error = EOPNOTSUPP;
+		break;
+	}
+	return error;
+}
+
+/* A kernel network event (link on or off) for en0. configd listens for these. */
+static void
+b2l_net_link_event(ifnet_t ifp, uint32_t code)
+{
+	_Alignas(struct kern_event_msg) char message[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)] = { 0 };
+	struct kern_event_msg *header = (struct kern_event_msg *)message;
+	struct net_event_data *about = (struct net_event_data *)(header + 1);
+
+	header->total_size = sizeof(message);
+	header->vendor_code = KEV_VENDOR_APPLE;
+	header->kev_class = KEV_NETWORK_CLASS;
+	header->kev_subclass = KEV_DL_SUBCLASS;
+	header->event_code = code;
+	about->if_family = ifnet_family(ifp);
+	about->if_unit = ifnet_unit(ifp);
+	strlcpy(about->if_name, ifnet_name(ifp), IFNAMSIZ);
+	ifnet_event(ifp, header);
+}
+
+void
+b2l_net_link(int up)
+{
+	if (b2l_net_ifp == NULL || !up == !b2l_net_up) {
+		return;
+	}
+	lck_mtx_lock(&b2l_net_lock);
+	b2l_net_up = up != 0;
+	if (!up) {
+		b2l_net_out.dropped += b2l_net_count;   /* what waited goes nowhere */
+		b2l_net_head = b2l_net_count = 0;
+	}
+	lck_mtx_unlock(&b2l_net_lock);
+	printf("B2L NET: en0's link is %s\n", up ? "up" : "down");
+	b2l_net_link_event(b2l_net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+}
+
+/* en0, once: 0 when it is there (now or from before), -1 when it cannot be made. */
+int
+b2l_net_attach(const uint8_t address[6])
+{
+	static const char uniqueid[] = "b2l-wifi-en0";
+	struct ifnet_init_eparams init = {
+		.ver = IFNET_INIT_CURRENT_VERSION,
+		.len = sizeof(init),
+		/*
+		 * Legacy model: every frame goes straight to b2l_net_output(). No Skywalk nexus is made for the
+		 * interface; only sockets use it.
+		 */
+		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
+		.uniqueid = uniqueid,
+		.uniqueid_len = sizeof(uniqueid) - 1,
+		.name = "en",
+		.unit = 0,
+		.softc = NULL,
+		.family = IFNET_FAMILY_ETHERNET,
+		.subfamily = IFNET_SUBFAMILY_ANY,
+		.type = IFT_ETHER,
+		.output = b2l_net_output,
+		.demux = ether_demux,
+		.add_proto = ether_add_proto,
+		.del_proto = ether_del_proto,
+		.check_multi = ether_check_multi,
+		.framer_extended = ether_frameout_extended,
+		.ioctl = b2l_net_ioctl,
+		.broadcast_addr = etherbroadcastaddr,
+		.broadcast_len = ETHER_ADDR_LEN,
+	};
+	ifnet_t ifp = NULL;
+	errno_t error;
+
+	if (b2l_net_ifp != NULL) {
+		return 0;
+	}
+	error = ifnet_allocate_extended(&init, &ifp);
+	if (error != 0) {
+		printf("B2L NET: en0 cannot be made: error %d\n", error);
+		return -1;
+	}
+	ifnet_set_capabilities_enabled(ifp, 0, -1);
+	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
+	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
+	ifnet_set_mtu(ifp, ETHERMTU);
+	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
+	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
+	ifnet_set_offload(ifp, 0);
+	error = ifnet_attach(ifp, NULL);
+	if (error != 0) {
+		printf("B2L NET: en0 cannot be attached: error %d\n", error);
+		ifnet_release(ifp);
+		return -1;
+	}
+	ifnet_set_lladdr(ifp, address, ETHER_ADDR_LEN);
+	b2l_net_ifp = ifp;
+	/* The hardware address is not logged. The registry objects are given the name and the address. */
+	printf("B2L NET: en0 attached (the Wi-Fi link, shown as wired Ethernet), link down\n");
+	B2LNetRegistryStart("en0", address);
+	return 0;
+}
+
+static unsigned
+b2l_net_addresses(sa_family_t family)
+{
+	ifaddr_t *list = NULL;
+	unsigned n = 0;
+
+	if (b2l_net_ifp != NULL && ifnet_get_address_list_family(b2l_net_ifp, &list, family) == 0 && list != NULL) {
+		while (list[n] != NULL) {
+			n++;
+		}
+		ifnet_free_address_list(list);
+	}
+	return n;
+}
+
+/* en0's counts so far, and how many addresses it has (never which). */
+void
+b2l_net_report(void)
+{
+	struct b2l_net_counts out, in;
+
+	if (b2l_net_ifp == NULL) {
+		return;
+	}
+	lck_mtx_lock(&b2l_net_lock);
+	out = b2l_net_out;
+	in = b2l_net_in;
+	lck_mtx_unlock(&b2l_net_lock);
+	printf("B2L NET: en0 link %s; out %llu frames (%llu bytes, %llu dropped: ARP %u, IPv4 %u, IPv6 %u, other %u; "
+	    "DHCP %u, DNS %u, TCP opened %u); in %llu frames (%llu bytes, %llu dropped: ARP %u, IPv4 %u, IPv6 %u, "
+	    "other %u; DHCP %u, DNS %u); addresses: IPv4 %u, IPv6 %u (none logged)\n", b2l_net_up ? "up" : "down",
+	    out.frames, out.bytes, out.dropped, out.arp, out.ipv4, out.ipv6, out.other, out.dhcp, out.dns, out.tcp_open,
+	    in.frames, in.bytes, in.dropped, in.arp, in.ipv4, in.ipv6, in.other, in.dhcp, in.dns,
+	    b2l_net_addresses(AF_INET), b2l_net_addresses(AF_INET6));
+}

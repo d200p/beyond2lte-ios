@@ -1511,3 +1511,63 @@ message 1).
 Mode 24 now joins a WPA2-PSK network, completes the 4-way handshake,
 installs both keys, and exchanges DHCP. What is left is for iOS: keep the
 link instead of leaving, and give it a network interface.
+
+### Round 110: en0, the link for iOS (mode 25)
+
+The loader now sets `b2l_wifi_diag=25`. Mode 25 joins as mode 24 does
+(message 1 read from the buffers if need be, then both keys). It skips the
+DHCP test and does not leave. Instead it hands the link to iOS.
+
+- **en0** (`bsd/net/b2l_net.c`): a network interface made with the
+  kernel's interface KPI, the way `bsd/net/if_fake.c` makes its `feth`. It
+  uses the stock Ethernet framing and demultiplexing. The stack's output
+  only copies each frame into a queue of 64, and received frames go up
+  with `ifnet_input`. The link state reaches configd as `KEV_DL_LINK_ON`
+  and `KEV_DL_LINK_OFF` and through the media status (`IFM_ACTIVE`).
+- **Registry entries** (`iokit/Kernel/arm/B2LNetRegistry.cpp`): an
+  `IOEthernetController` under the platform, with the radio's address as
+  `IOMACAddress`. Below it is an `IOEthernetInterface` with `BSD Name`
+  en0, `IOInterfaceUnit` 0, prefix "en", type 6, built in and primary.
+  SystemConfiguration lists interfaces from objects of the class
+  `IONetworkInterface`. configd's InterfaceNamer takes one that already
+  has a unit as named, and configd gives it a network service (DHCP).
+  This kernel has no IONetworkingFamily, so the classes are ours, named
+  as the family names its own.
+- **The service** (`wifi_service` in `b2l_wifi_diag.c`): the join's
+  thread keeps serving the rings for as long as the network keeps the
+  station.
+  - Every received frame except EAPOL goes up to en0.
+  - Frames queued on en0 go out on flow ring 2, from 64 transmit buffers
+    of 2 KiB at 0xd0000, with at most 63 in flight.
+  - A group key message is checked (MIC, a replay counter above the
+    last, key data unwrapped with the KEK) and answered, and its key is
+    set.
+  - `allmulti` is set, so multicast passes (IPv6, mDNS).
+  - The rings are looked at every 2 ms while frames move, and every
+    10 ms after 100 quiet looks. Only the completion rings, and the
+    buffers they name, are made coherent each time, not the whole MiB.
+- **The log, every 60 s**: the rings' counts, and en0's counts from
+  `b2l_net_report`: frames and bytes each way, how many ARP, IPv4, IPv6,
+  DHCP and DNS frames and TCP connections, and how many IPv4 and IPv6
+  addresses en0 has. Never an address or a name.
+
+en0 is shown to iOS as **wired Ethernet** for now. As a Wi-Fi interface
+(an `IO80211Controller`, `IO80211InterfaceRole`), wifid and
+IO80211.framework would expect the Apple80211 ioctls, which this kernel
+does not answer yet, and IPConfiguration might wait for an SSID. Settings'
+Wi-Fi page (wifid, the ADT's `wlan` node, the ioctls) is a later step.
+
+Also later: roaming to another access point, rejoining after the network
+lets go, pairwise rekeying (a new 4-way handshake while the link is
+served), and power save.
+
+Adapted from Scion's `drivers/net/hakios.net.c` and
+`drivers/wifi/hakios.wlan.cpp` (github.com/Scion-Project/scion-kernel,
+APSL-2.0), written for the same XNU (12377). Their S9 port joined, got
+DHCP from configd on en0, and loaded web pages this way.
+
+In the gen1 model, mode 25 attaches en0 after the keys and sets
+`allmulti`. The model's en0 sends an ARP request, which the model sees on
+flow ring 2 from the new buffers. The network sends a frame that reaches
+en0, then renews its group key (key id 2), and the host answers and sets
+it. Then the network lets go, and en0's link goes down.

@@ -125,6 +125,12 @@ static kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread
 }
 static void thread_deallocate(thread_t thread) { (void)thread; assert(0); }
 void read_frandom(void *p, unsigned n) { (void)p; (void)n; assert(0); }
+/* round 110: en0 (bsd/net/b2l_net.c), never reached here */
+int b2l_net_attach(const uint8_t address[6]) { (void)address; assert(0); return -1; }
+void b2l_net_link(int up) { (void)up; assert(0); }
+void b2l_net_input(const uint8_t *frame, unsigned length) { (void)frame; (void)length; assert(0); }
+unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) { (void)frame; (void)room; assert(0); return 0; }
+void b2l_net_report(void) { assert(0); }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { (void)t; (void)ns; assert(0); }
 /* S10 port, mode 13's host memory, cache and RAM checks: never reached here. */
 typedef unsigned ppnum_t;
@@ -247,7 +253,7 @@ static void reset(int requested, unsigned fail) {
     memset(memory, 0, sizeof(memory)); memset(logs, 0, sizeof(logs));
 }
 int main(void) {
-    const int disabled[] = {-1, 0, 25, 26, -2};
+    const int disabled[] = {-1, 0, 26, 27, -2};   /* round 110: 25 is a mode */
     for (unsigned i = 0; i < sizeof(disabled)/sizeof(disabled[0]); i++) {
         reset(disabled[i], 0); b2l_wifi_diag_start();
         assert(!maps && !reads && !writes && !unmapped && strstr(logs, "disabled"));
