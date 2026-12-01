@@ -1483,3 +1483,31 @@ The gen1 model gains a device that writes frames in boot 108's shape
 (status at 12 to 40, type at byte 94) with no completion. The handshake
 completes from the buffers alone, the keys go in, and the offer is found
 written in buffer 2 without a completion.
+
+### Boot 109 (build 103): the link carries data both ways
+
+The join on 5 GHz completed:
+
+- Flow ring 2 came up. Message 1 was read from receive buffer 0 (then a
+  retry from buffer 1), and message 2 was sent each time.
+- Message 3 came. Its MIC verified, so the password is right. It carried
+  a 16-byte group key with key id 2. Message 4 was sent.
+- Three transmit completions, none not ok. The whole handshake took
+  100 ms.
+- The pairwise (CCMP) and group keys were set, status 0 each.
+- From then on, receive completions came the normal way: two frames of
+  EtherType 0x8899 from the network, then the DHCP offer (IPv4, 590
+  bytes). "DHCP offers 1: the link carries data both ways."
+- The station then left with `WLC_DISASSOC`, as mode 23 always does.
+
+So before the keys were in, the firmware DMA'd EAPOL frames into host
+buffers and never completed them. Once the keys were in, data frames came
+with completions. The counters agree: rxundec 2 for the two copies of
+message 1, and rxframe 3 for the three frames that came with completions.
+In every completion the data offset is 82. The receive status that the
+buffers hold at bytes 12 to 16 is the frame's length (0x71 = 113 for
+message 1).
+
+Mode 24 now joins a WPA2-PSK network, completes the 4-way handshake,
+installs both keys, and exchanges DHCP. What is left is for iOS: keep the
+link instead of leaving, and give it a network interface.
