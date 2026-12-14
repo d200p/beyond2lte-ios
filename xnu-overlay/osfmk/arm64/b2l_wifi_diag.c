@@ -4759,6 +4759,22 @@ b2l_wifi_diag_start(void)
         wlog("firmware input absent/invalid; no MMIO access\n");
         return;
     }
+    if (mode >= 26) {
+        /*
+         * Boot 111: iOS joined (4-way right, the link up for 193 s, 277 frames in) but sent nothing, no DHCP: configd
+         * makes network services once, when the registry is first quiet (its namer opened IONetworkStack at 20 s), for
+         * the interfaces there then; en0 came at about 90 s, with the radio, and got none (preferences.plist without a
+         * set or a service; NetworkInterfaces.plist with en0 as IEEE80211). So en0 is made here, before launchd, with
+         * its link down; until the radio is up, the station side is absent (wifid's scans: EBUSY, tried again).
+         */
+        uint8_t spa[6];
+        if (!wifi_chosen_mac(spa))
+            wlog("mode 26: no station address in /chosen; en0 waits for the radio\n");
+        else if (b2l_net_attach_wireless(spa))
+            wlog("mode 26: en0 could not be made before launchd; it is made with the radio\n");
+        else
+            wlog("mode 26: en0 made before launchd (link down), so that configd gives it a network service\n");
+    }
     if (mode >= 11) {
         thread_t thread;
         wifi_deferred_mode = mode;

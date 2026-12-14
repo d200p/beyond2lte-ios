@@ -1701,3 +1701,55 @@ No name or passphrase appears in the log.
     to name an interface.
   - In mode 26, wifid's Apple80211 requests are logged by type, which
     shows whether wifid found en0.
+
+### Boot 111 (build 105, mode 26) and round 112
+
+**What boot 111 did**
+
+- **wifid used the radio through Apple80211.** It asked for the card's
+  capabilities, power, channels and state. It scanned through iOS: 4
+  scans asked by iOS, 4 to 7 networks each.
+- **Joins worked at the radio:**
+  - the private record's network was joined right after start;
+  - later, iOS itself asked for a join, with a key, and it worked too;
+  - the 4-way handshake was right both times and the link came up.
+- **iOS sent nothing.** There were 0 frames out and no DHCP. Settings
+  showed the network with a spinning wheel. After 193 s wifid asked for
+  a leave.
+
+**Why: configd never made a network service for en0**
+
+- **What the phone's files show** (read in TWRP, read-only):
+  - `NetworkInterfaces.plist` lists en0 as IEEE80211, so configd's
+    namer saw and named it;
+  - `preferences.plist` has no set and no network service, so there is
+    no DHCP.
+- **How configd decides** (`Plugins/PreferencesMonitor/prefsmon.c`,
+  `storeCallback`):
+  - on iOS it calls `establishNewPreferences` once, when the namer
+    first reports the registry quiet;
+  - here that is at about 20 s, when the namer opens IONetworkStack;
+  - `establishNewPreferences` makes a service for each interface that
+    exists at that moment;
+  - with no interface it saves nothing, and it does not try again for
+    interfaces that come later.
+- **What happened on this phone:** en0 came at about 90 s, with the
+  radio, so it never got a service.
+
+**The fix (round 112)**
+
+- `b2l_wifi_diag_start`, in mode 26, makes en0 before launchd, with its
+  link down. This is the same moment ios-b1lte has its en0.
+- configd then finds en0 when the registry is quiet and makes its Wi-Fi
+  service, with DHCP. It saves the service in `preferences.plist`, so
+  later boots keep it.
+- Until the radio is up (60 s plus the firmware's boot), the station
+  side is absent: wifid's scans get EBUSY and are tried again.
+- The radio thread asks for en0 again and gets the same interface.
+
+**The RTC**
+
+- Boot 111 read a year of 2019 from the S2MPS19 clock, so the calendar
+  was left at 0. The PMIC's clock has not been set since its supply was
+  lost.
+- Setting it from the network time iOS gets is a later step.

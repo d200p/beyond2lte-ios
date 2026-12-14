@@ -903,8 +903,16 @@ void b2l_net_report(void) { assert(net_attached); net_reports++; }
 /* Round 111, mode 26: iOS's requests, in order: a scan; a join of the record's network, served until a leave is asked
  * (after the group key is renewed); the leave; a join of a network nobody answers for; the first network again,
  * served until the network lets go; then the end. */
+/* Round 112: en0 is made before launchd (before any chip access), then asked for again with the radio: the same en0. */
+static unsigned net_wireless_calls, net_wireless_early;
 int b2l_net_attach_wireless(const uint8_t address[6]) {
-    assert(mode >= 26 && !net_attached++ && !net_wireless++);
+    assert(mode >= 26 && net_wireless_calls++ < 2);
+    if (net_attached) {
+        assert(net_wireless == 1 && !memcmp(net_mac, address, 6));
+        return 0;
+    }
+    assert(!net_wireless++ && !net_attached++);
+    net_wireless_early = !writes && !thread_starts;
     memcpy(net_mac, address, 6);
     return 0;
 }
@@ -1479,6 +1487,7 @@ static void reset(unsigned which, unsigned failure) {
     j23_allmulti = j23_rekey = j23_arp = net_attached = net_up = net_inputs = net_dequeues = net_reports = 0;
     nrx23_free = 0; memset(j23_spa, 0, 6);
     sta_started = sta_step = sta_done_n = sta_heard = sta_heard_resets = sta_joined = sta_left_n = net_wireless = 0;
+    net_wireless_calls = net_wireless_early = 0;
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
     wifi_host = NULL; wifi_host_pa = 0; wifi_master = 0;
     memset(tcm11, 0, sizeof(tcm11)); vector0 = 0; r4_io = 0x21; r4_reset = 0;
@@ -2520,6 +2529,8 @@ int main(void) {
     assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase") && !strstr(logs, "OtherNet") &&
         !strstr(logs, "other passphrase"));
     assert(sta_started == 1 && sta_step == 7 && net_wireless == 1 && net_attached == 1 && !net_up);
+    assert(net_wireless_calls == 2 && net_wireless_early);
+    assert(strstr(logs, "mode 26: en0 made before launchd (link down), so that configd gives it a network service\n"));
     assert(sta_heard == 5 * 8 && sta_heard_resets == 1 && escans18 == 8);
     assert(strstr(logs, "mode 26: en0 is a Wi-Fi interface (link down); the radio takes iOS's requests now, the private "
         "record's network asked for first\n"));

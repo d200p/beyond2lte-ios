@@ -276,8 +276,8 @@ int main(void) {
         reset(disabled[i], 0); b2l_wifi_diag_start();
         assert(!maps && !reads && !writes && !unmapped && strstr(logs, "disabled"));
     }
-    /* Modes 10 to 24 need the staged private input before any MMIO or thread. */
-    for (int m = 10; m <= 24; m++) {
+    /* Modes 10 to 26 need the staged private input before any MMIO, thread or interface (mode 26 makes en0 early). */
+    for (int m = 10; m <= 26; m++) {
         reset(m, 0); b2l_wifi_diag_start();
         assert(!maps && !reads && !writes && !thread_starts && strstr(logs, "firmware input absent/invalid"));
     }
