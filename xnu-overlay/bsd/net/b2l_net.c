@@ -14,9 +14,10 @@
  * b2l_net_link; then b2l_net_input for every frame the network sends, and b2l_net_dequeue for the frames the stack
  * queued here. The stack's output only copies a frame into a queue of 64, so the stack never waits on the chip.
  *
- * Shown to iOS as wired Ethernet for now: configd names it and gives it a network service with DHCP, and the system
- * can route through it. Settings' Wi-Fi page needs wifid and the Apple80211 ioctls (Scion's hakios.apple80211.c),
- * a later step.
+ * Mode 25 shows it to iOS as wired Ethernet: configd names it and gives it a network service with DHCP, and the
+ * system can route through it. Round 111, mode 26 (b2l_net_attach_wireless): en0 is a Wi-Fi interface (subfamily
+ * Wi-Fi, registry entries under an IO80211Controller), made as soon as the radio is up with its link down, and
+ * Apple80211's ioctls (SIOCGA80211/SIOCSA80211, from wifid) go to b2l_hakios_apple80211.c.
  *
  * Logged: counts only. No address (hardware, IPv4 or IPv6), no network name, no host name, ever.
  */
@@ -38,9 +39,14 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
-extern void B2LNetRegistryStart(const char *name, const uint8_t *address);
+extern void B2LNetRegistryStart(const char *name, const uint8_t *address, int wireless);
+extern errno_t hakios_apple80211_ioctl(u_long command, void *data);
+
+#define B2L_SIOCSA80211         0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
+#define B2L_SIOCGA80211         0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
 
 int b2l_net_attach(const uint8_t address[6]);
+int b2l_net_attach_wireless(const uint8_t address[6]);
 void b2l_net_link(int up);
 void b2l_net_input(const uint8_t *frame, unsigned length);
 unsigned b2l_net_dequeue(uint8_t *frame, unsigned room);
@@ -54,6 +60,7 @@ static LCK_MTX_DECLARE(b2l_net_lock, &b2l_net_lck_grp);
 
 static ifnet_t b2l_net_ifp;
 static int b2l_net_up;
+static int b2l_net_wireless;            /* mode 26: en0 is shown as Wi-Fi and answers Apple80211 */
 
 /* Frames from the stack, waiting for the service thread. Under b2l_net_lock. */
 static uint8_t b2l_net_frames[B2L_NET_QUEUE][B2L_NET_FRAME_MAX];
@@ -196,7 +203,7 @@ b2l_net_input(const uint8_t *frame, unsigned length)
 static errno_t
 b2l_net_ioctl(ifnet_t ifp, u_long command, void *data)
 {
-	const int media[] = { IFM_ETHER | IFM_AUTO };
+	const int media[] = { (b2l_net_wireless ? IFM_IEEE80211 : IFM_ETHER) | IFM_AUTO };     /* mode 26: Wi-Fi media */
 	struct ifreq *request = data;
 	struct ifmediareq *media_request = data;
 	user_addr_t list;
@@ -236,7 +243,11 @@ b2l_net_ioctl(ifnet_t ifp, u_long command, void *data)
 	case SIOCDELMULTI:
 		break;                  /* nothing to program: the chip passes all multicast ("allmulti") */
 	default:
-		error = EOPNOTSUPP;
+		if (b2l_net_wireless && (command == B2L_SIOCSA80211 || command == B2L_SIOCGA80211)) {
+			error = hakios_apple80211_ioctl(command, data);
+		} else {
+			error = EOPNOTSUPP;
+		}
 		break;
 	}
 	return error;
@@ -297,7 +308,7 @@ b2l_net_attach(const uint8_t address[6])
 		.unit = 0,
 		.softc = NULL,
 		.family = IFNET_FAMILY_ETHERNET,
-		.subfamily = IFNET_SUBFAMILY_ANY,
+		.subfamily = IFNET_SUBFAMILY_ANY,      /* IFNET_SUBFAMILY_WIFI below, for mode 26 */
 		.type = IFT_ETHER,
 		.output = b2l_net_output,
 		.demux = ether_demux,
@@ -314,6 +325,9 @@ b2l_net_attach(const uint8_t address[6])
 
 	if (b2l_net_ifp != NULL) {
 		return 0;
+	}
+	if (b2l_net_wireless) {
+		init.subfamily = IFNET_SUBFAMILY_WIFI;
 	}
 	error = ifnet_allocate_extended(&init, &ifp);
 	if (error != 0) {
@@ -336,9 +350,20 @@ b2l_net_attach(const uint8_t address[6])
 	ifnet_set_lladdr(ifp, address, ETHER_ADDR_LEN);
 	b2l_net_ifp = ifp;
 	/* The hardware address is not logged. The registry objects are given the name and the address. */
-	printf("B2L NET: en0 attached (the Wi-Fi link, shown as wired Ethernet), link down\n");
-	B2LNetRegistryStart("en0", address);
+	printf("B2L NET: en0 attached (the Wi-Fi link, shown as %s), link down\n", b2l_net_wireless ? "Wi-Fi" :
+	    "wired Ethernet");
+	B2LNetRegistryStart("en0", address, b2l_net_wireless);
 	return 0;
+}
+
+/* Mode 26: en0 as a Wi-Fi interface, before any network is joined (wifid needs it to power the radio and scan). */
+int
+b2l_net_attach_wireless(const uint8_t address[6])
+{
+	if (b2l_net_ifp == NULL) {
+		b2l_net_wireless = 1;
+	}
+	return b2l_net_attach(address);
 }
 
 static unsigned

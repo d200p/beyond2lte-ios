@@ -1,0 +1,30 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -231,3 +231,6 @@
+ bsd/kern/b2l_pacga_siphash.c optional b2l
+ bsd/net/b2l_net.c optional b2l
++bsd/net/b2l_wifi_sta.c optional b2l
++bsd/net/b2l_hakios_sta.c optional b2l
++bsd/net/b2l_hakios_apple80211.c optional b2l
+ bsd/net/flowadv.c			optional networking bound-checks
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8922,12 +8922,17 @@
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+ 
+-	if (total_size > MLEN) {
++	/*
++	 * S10 port, round 111: iOS 26's IO80211 ends an asynchronous join with an event of 464 bytes of data, more
++	 * than one mbuf holds; up to a cluster is taken (as malthiscode/ios-b1lte does, B1L-0204).
++	 */
++	if (total_size > MCLBYTES) {
+ 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+ 		return EMSGSIZE;
+ 	}
+ 
+-	m = m_get(wait, MT_DATA);
++	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;

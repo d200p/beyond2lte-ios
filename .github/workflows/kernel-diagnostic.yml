@@ -120,8 +120,10 @@ jobs:
           python3 tests/test_early_console.py xnu
           python3 tests/test_platform_error.py xnu
           python3 tests/test_acpm_diagnostics.py
+          python3 tests/test_rtc.py
           python3 tests/test_wifi_diagnostics.py
           python3 tests/test_wifi_gen1.py
+          python3 tests/test_wifi_sta.py
           python3 tests/test_wifi_erom.py
           python3 tests/test_wifi_crypto.py
           python3 tests/test_boot_payload.py

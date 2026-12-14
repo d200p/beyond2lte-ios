@@ -19,9 +19,12 @@
  * IOEthernetInterface) with en0's properties. The classes are ours, named as IONetworkingFamily names its own,
  * which this kernel does not have; none has anything but properties.
  *
- * Wired Ethernet for now: under an IO80211Controller, with IO80211InterfaceRole, it would be a Wi-Fi interface,
- * and wifid and IO80211.framework would then expect the Apple80211 ioctls (Scion's hakios.apple80211.c): a later
- * step.
+ * Mode 25: wired Ethernet. Round 111, mode 26 (wireless): as malthiscode/ios-b1lte's drivers/wifi/B2LHakiosWLAN.cpp
+ * (APSL-2.0, from HakiOS) makes them: the controller is an IO80211Controller named AppleWLANDriver with the
+ * property WiFiHardwareHealthy (iOS 26's wifid waits for both before it powers the radio), under the device tree's
+ * "wlan" node (the platform when there is none), with the radio's address on that node as local-mac-address (where
+ * MobileGestalt reads it first); the interface has IO80211InterfaceRole "Infrastructure", by which wifid finds its
+ * device. wifid then talks Apple80211 through en0's ioctls (bsd/net/b2l_net.c -> b2l_hakios_apple80211.c).
  */
 
 #include <IOKit/IOLib.h>
@@ -31,7 +34,7 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 
-extern "C" void B2LNetRegistryStart(const char * name, const uint8_t * address);
+extern "C" void B2LNetRegistryStart(const char * name, const uint8_t * address, int wireless);
 
 class IONetworkController : public IOService
 {
@@ -46,6 +49,16 @@ class IOEthernetController : public IONetworkController
 };
 
 OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
+class IO80211Controller : public IOEthernetController
+{
+	OSDeclareDefaultStructors(IO80211Controller);
+};
+OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
+class B2LWLANController : public IO80211Controller
+{
+	OSDeclareDefaultStructors(B2LWLANController);
+};
+OSDefineMetaClassAndStructors(B2LWLANController, IO80211Controller);
 
 class IONetworkInterface : public IOService
 {
@@ -127,27 +140,42 @@ setNumber(IOService * service, const char * key, unsigned long long value)
 
 /* Once, when en0 exists. The address goes into the registry only, never the log. */
 void
-B2LNetRegistryStart(const char * name, const uint8_t * address)
+B2LNetRegistryStart(const char * name, const uint8_t * address, int wireless)
 {
 	IOService * platform = IOService::getPlatform();
-	B2LWiFiController * controller = OSTypeAlloc(B2LWiFiController);
+	OSDictionary * match = wireless ? IOService::nameMatching("wlan") : NULL;
+	IOService * node = match != NULL ? IOService::copyMatchingService(match) : NULL;   /* the device tree's */
+	IOService * controller = wireless ? (IOService *) OSTypeAlloc(B2LWLANController) :
+	    (IOService *) OSTypeAlloc(B2LWiFiController);
 	B2LWiFiInterface * interface = OSTypeAlloc(B2LWiFiInterface);
 	OSData * mac;
 
+	OSSafeReleaseNULL(match);
 	if (platform == NULL || controller == NULL || interface == NULL || !controller->init() || !interface->init()) {
 		OSSafeReleaseNULL(controller);
 		OSSafeReleaseNULL(interface);
+		OSSafeReleaseNULL(node);
 		IOLog("B2L NET: en0's registry entries cannot be made\n");
 		return;
 	}
 	if ((mac = OSData::withBytes(address, 6)) != NULL) {
 		controller->setProperty("IOMACAddress", mac);
+		if (node != NULL) {
+			node->setProperty("local-mac-address", mac);
+		}
 		mac->release();
 	}
 	controller->setProperty("IOBuiltin", true);
 	controller->setProperty("IOVendor", "Broadcom");
 	controller->setProperty("IOModel", "BCM4375");
-	controller = (B2LWiFiController *) publish(controller, platform, "B2LWiFiController");
+	if (wireless) {
+		controller->setProperty("WiFiHardwareHealthy", true);
+	}
+	IOLog("B2L NET: en0's controller goes under %s\n", node != NULL ? "the device tree's wlan node" :
+	    "the platform (no wlan node)");
+	controller = publish(controller, node != NULL ? node : platform, wireless ? "AppleWLANDriver" :
+	    "B2LWiFiController");
+	OSSafeReleaseNULL(node);
 	if (controller == NULL) {
 		interface->release();
 		IOLog("B2L NET: en0's controller entry did not start\n");
@@ -161,11 +189,16 @@ B2LNetRegistryStart(const char * name, const uint8_t * address)
 	setNumber(interface, "IOMaxTransferUnit", 1500);
 	interface->setProperty("IOBuiltin", true);
 	interface->setProperty("IOPrimaryInterface", true);
+	if (wireless) {
+		interface->setProperty("IO80211InterfaceRole", "Infrastructure");
+	}
 	if (publish(interface, controller, "B2LWiFiInterface") == NULL) {
 		IOLog("B2L NET: en0's interface entry did not start\n");
 	} else {
 		interface->release();
-		IOLog("B2L NET: en0's registry entries published (an Ethernet controller and interface)\n");
+		IOLog("B2L NET: en0's registry entries published (%s)\n", wireless ?
+		    "an IO80211Controller, AppleWLANDriver, and its Infrastructure interface" :
+		    "an Ethernet controller and interface");
 	}
 	controller->release();
 }

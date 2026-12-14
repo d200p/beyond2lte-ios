@@ -1,0 +1,472 @@
+/*
+ * SPDX-License-Identifier: APSL-2.0
+ *
+ * S10 port, round 111 (b2l_wifi_diag=26): the station side of HakiOS's station boundary (b2l_hakios_sta.h), over
+ * this port's own Wi-Fi driver, osfmk/arm64/b2l_wifi_diag.c.
+ *
+ * The driver's one kernel thread (the "radio") is the only code that touches the chip. The boundary's thread
+ * (b2l_hakios_sta.c) calls the operations below one at a time; each that needs the chip leaves its request in a
+ * one-slot mailbox and sleeps until the radio has done it. The radio takes requests between its own work: when
+ * it is serving a network (mode 25's loop), a request ends the service first. A scan asked for while a network
+ * is joined is answered from what the last scan heard, without stopping the link.
+ *
+ * Darwin's side (wifid, Settings) talks Apple80211 to b2l_hakios_apple80211.c, which asks the boundary.
+ *
+ * Logged: counts and verdicts only. A network's name, address, passphrase or key never reaches the log.
+ */
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <sys/errno.h>
+#include <sys/systm.h>
+#include "b2l_hakios_sta.h"
+
+/* What the driver calls (declared there too, with C's own types). */
+int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
+    unsigned pass_len);
+int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_t pass[64], unsigned *pass_len,
+    unsigned *flags);
+int b2l_wifi_sta_pending(void);
+void b2l_wifi_sta_done(int error);
+void b2l_wifi_sta_heard_reset(void);
+void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel,
+    int rssi, unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len);
+void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi);
+void b2l_wifi_sta_left(int error);
+
+enum { STA_NONE, STA_SCAN, STA_JOIN, STA_LEAVE };
+#define STA_PASSIVE     1u
+#define HEARD_MOST      48u
+
+static LCK_GRP_DECLARE(b2l_sta_lck_grp, "b2l-wifi-sta");
+static LCK_MTX_DECLARE(b2l_sta_lock, &b2l_sta_lck_grp);
+
+/* The mailbox: one request at a time (the boundary's thread asks one at a time). Under b2l_sta_lock. */
+static struct {
+	int kind, busy, done, error;
+	uint8_t ssid[32], pass[64];
+	unsigned ssid_len, pass_len, flags;
+} box;
+static int sta_pending;                         /* read by the radio's service loop without the lock */
+static unsigned box_seq, taken_seq;             /* the request asked last; the one the radio took last */
+
+/* What the station is doing and has joined. Under b2l_sta_lock. */
+static enum hakios_sta_phase phase = HAKIOS_STA_OFF;
+static int last_error, powered;
+static struct hakios_sta_bss joined;            /* bssid, name, frequency, signal; elements from the scan */
+static struct hakios_sta_bss heard[HEARD_MOST];
+static unsigned heard_count;
+static struct hakios_sta_join standing;         /* the private record's network: joined whenever the radio comes on */
+static unsigned asked[4], answered[4];
+
+static unsigned
+channel_mhz(unsigned channel)
+{
+	if (channel >= 1 && channel <= 13) {
+		return 2407 + 5 * channel;
+	}
+	if (channel == 14) {
+		return 2484;
+	}
+	return 5000 + 5 * channel;
+}
+
+/* Leave a request for the radio and sleep until it is done: its errno, or ETIMEDOUT. */
+static int
+ask(int kind, const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass, unsigned pass_len, unsigned flags,
+    unsigned seconds)
+{
+	uint64_t deadline;
+	int error;
+
+	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+	lck_mtx_lock(&b2l_sta_lock);
+	box.kind = kind;
+	box.busy = 1;
+	box.done = 0;
+	box.error = 0;
+	box.flags = flags;
+	box.ssid_len = ssid_len <= 32 ? ssid_len : 32;
+	box.pass_len = pass_len <= 64 ? pass_len : 64;
+	if (ssid != NULL) {
+		memcpy(box.ssid, ssid, box.ssid_len);
+	}
+	if (pass != NULL) {
+		memcpy(box.pass, pass, box.pass_len);
+	}
+	asked[kind]++;
+	box_seq++;
+	sta_pending = 1;
+	thread_wakeup((event_t)&box.kind);
+	while (!box.done) {
+		if (lck_mtx_sleep_deadline(&b2l_sta_lock, LCK_SLEEP_DEFAULT, (event_t)&box.done, THREAD_UNINT, deadline) ==
+		    THREAD_TIMED_OUT && !box.done) {
+			break;
+		}
+	}
+	error = box.done ? box.error : ETIMEDOUT;
+	answered[kind] += box.done != 0;
+	/* What a request carried leaves the box with it. */
+	box.kind = STA_NONE;
+	box.busy = 0;
+	sta_pending = 0;
+	bzero(box.ssid, sizeof(box.ssid));
+	bzero(box.pass, sizeof(box.pass));
+	lck_mtx_unlock(&b2l_sta_lock);
+	return error;
+}
+
+/* ---- the operations the boundary calls (b2l_hakios_sta.c, its thread) -------------------------------------- */
+
+static int
+op_power(bool on)
+{
+	int error = 0;
+
+	lck_mtx_lock(&b2l_sta_lock);
+	const int was = phase;
+	powered = on;
+	lck_mtx_unlock(&b2l_sta_lock);
+	if (!on && (was == HAKIOS_STA_JOINED || was == HAKIOS_STA_JOINING)) {
+		error = ask(STA_LEAVE, NULL, 0, NULL, 0, 0, 10);
+	}
+	lck_mtx_lock(&b2l_sta_lock);
+	if (!on) {
+		phase = HAKIOS_STA_OFF;
+	} else if (phase == HAKIOS_STA_OFF) {
+		phase = HAKIOS_STA_IDLE;        /* (on while on: a network joined stays joined) */
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	printf("B2L WIFI STA: power %s asked: %d\n", on ? "on" : "off", error);
+	return error;
+}
+
+static int
+op_scan(const struct hakios_sta_scan *what)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	const int was = phase;
+	if (was == HAKIOS_STA_JOINED) {
+		/* Not while the link is served: what the last scan heard stands, the network joined among it. */
+		lck_mtx_unlock(&b2l_sta_lock);
+		return 0;
+	}
+	phase = HAKIOS_STA_SCANNING;
+	lck_mtx_unlock(&b2l_sta_lock);
+	int error = ask(STA_SCAN, what->ssid_length ? what->ssid : NULL, what->ssid_length, NULL, 0,
+	    what->passive ? STA_PASSIVE : 0, 20);
+	lck_mtx_lock(&b2l_sta_lock);
+	if (phase == HAKIOS_STA_SCANNING) {
+		phase = HAKIOS_STA_IDLE;
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	return error;
+}
+
+static void
+op_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context)
+{
+	static struct hakios_sta_bss one;
+	unsigned count;
+
+	lck_mtx_lock(&b2l_sta_lock);
+	count = heard_count;
+	lck_mtx_unlock(&b2l_sta_lock);
+	for (unsigned i = 0; i < count; i++) {
+		lck_mtx_lock(&b2l_sta_lock);
+		one = heard[i];
+		lck_mtx_unlock(&b2l_sta_lock);
+		each(&one, context);
+	}
+}
+
+static int
+op_join(const struct hakios_sta_join *what)
+{
+	static const char hex[] = "0123456789abcdef";
+	uint8_t pass[64];
+	unsigned pass_len = 0;
+	int error;
+
+	if (what->ssid_length == 0 || what->ssid_length > 32) {
+		return EINVAL;
+	}
+	if (what->security == HAKIOS_STA_OPEN) {
+		printf("B2L WIFI STA: a join of an open network asked: not built yet\n");
+		return EOPNOTSUPP;
+	}
+	if (what->passphrase_length >= 8 && what->passphrase_length <= 63) {
+		memcpy(pass, what->passphrase, what->passphrase_length);
+		pass_len = what->passphrase_length;
+	} else {
+		/* The key itself: the driver takes 64 hex digits as the PMK. */
+		for (unsigned i = 0; i < 32; i++) {
+			pass[2 * i] = (uint8_t)hex[what->pmk[i] >> 4];
+			pass[2 * i + 1] = (uint8_t)hex[what->pmk[i] & 15];
+		}
+		pass_len = 64;
+	}
+	lck_mtx_lock(&b2l_sta_lock);
+	if (phase == HAKIOS_STA_JOINED && joined.ssid_length == what->ssid_length &&
+	    !memcmp(joined.ssid, what->ssid, what->ssid_length)) {
+		/* That network is the one joined (wifid powering on again asks for it once more): it stays. */
+		lck_mtx_unlock(&b2l_sta_lock);
+		bzero(pass, sizeof(pass));
+		return 0;
+	}
+	phase = HAKIOS_STA_JOINING;
+	last_error = 0;
+	lck_mtx_unlock(&b2l_sta_lock);
+	error = ask(STA_JOIN, what->ssid, what->ssid_length, pass, pass_len, 0, 60);
+	bzero(pass, sizeof(pass));
+	lck_mtx_lock(&b2l_sta_lock);
+	if (error != 0) {
+		phase = powered ? HAKIOS_STA_IDLE : HAKIOS_STA_OFF;
+		last_error = error;
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	printf("B2L WIFI STA: join asked: %s (%d)\n", error == 0 ? "joined" : error == EAUTH ? "the passphrase was refused" :
+	    error == ETIMEDOUT ? "timed out" : error == ENOENT ? "the network was not heard" : "failed", error);
+	return error;
+}
+
+static int
+op_leave(void)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	const int was = phase;
+	lck_mtx_unlock(&b2l_sta_lock);
+	int error = was == HAKIOS_STA_JOINED || was == HAKIOS_STA_JOINING ? ask(STA_LEAVE, NULL, 0, NULL, 0, 0, 10) : 0;
+	lck_mtx_lock(&b2l_sta_lock);
+	phase = powered ? HAKIOS_STA_IDLE : HAKIOS_STA_OFF;
+	bzero(&joined, sizeof(joined));
+	lck_mtx_unlock(&b2l_sta_lock);
+	return error;
+}
+
+static void
+op_state(struct hakios_sta_state *state)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	state->phase = phase;
+	state->last_error = last_error;
+	if (phase == HAKIOS_STA_JOINED) {
+		state->bss = joined;
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+}
+
+static unsigned
+op_channels(struct hakios_sta_channel *out, unsigned most)
+{
+	static const uint8_t five[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132,
+		                        136, 140, 149, 153, 157, 161, 165 };
+	unsigned n = 0;
+
+	for (unsigned c = 1; c <= 13 && n < most; c++) {
+		out[n++] = (struct hakios_sta_channel){ (uint16_t)channel_mhz(c), 0 };
+	}
+	for (unsigned i = 0; i < sizeof(five) && n < most; i++) {
+		const unsigned radar = five[i] >= 52 && five[i] <= 144;
+		out[n++] = (struct hakios_sta_channel){ (uint16_t)channel_mhz(five[i]),
+			                                (uint16_t)(radar ? HAKIOS_STA_CHANNEL_PASSIVE | HAKIOS_STA_CHANNEL_RADAR : 0) };
+	}
+	return n;
+}
+
+static struct hakios_sta_ops ops = {
+	.power = op_power, .scan = op_scan, .heard = op_heard, .join = op_join, .leave = op_leave, .state = op_state,
+	.channels = op_channels,
+};
+
+/* ---- what the radio (osfmk/arm64/b2l_wifi_diag.c, its thread) calls ----------------------------------------- */
+
+/* Once the radio is up: the boundary starts, and the private record's network is the standing one. */
+int
+b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
+    unsigned pass_len)
+{
+	memcpy(ops.address, address, 6);
+	lck_mtx_lock(&b2l_sta_lock);
+	phase = HAKIOS_STA_IDLE;
+	powered = 1;
+	bzero(&standing, sizeof(standing));
+	if (ssid != NULL && ssid_len >= 1 && ssid_len <= 32 && pass != NULL && pass_len >= 8 && pass_len <= 64) {
+		standing.security = HAKIOS_STA_WPA2_PSK;
+		memcpy(standing.ssid, ssid, ssid_len);
+		standing.ssid_length = (uint8_t)ssid_len;
+		if (pass_len == 64) {
+			for (unsigned i = 0; i < 32; i++) {
+				unsigned v = 0;
+				for (unsigned h = 0; h < 2; h++) {
+					const unsigned c = pass[2 * i + h];
+					v = v << 4 | (c <= '9' ? c - '0' : (c | 0x20u) - 'a' + 10);
+				}
+				standing.pmk[i] = (uint8_t)v;
+			}
+		} else {
+			memcpy(standing.passphrase, pass, pass_len);
+			standing.passphrase_length = (uint8_t)pass_len;
+		}
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	hakios_sta_attach(&ops);
+	if (standing.ssid_length != 0) {
+		const int error = hakios_sta_ask_join_standing(&standing);
+		printf("B2L WIFI STA: the private record's network is the standing one: asked, %d\n", error);
+	}
+	printf("B2L WIFI STA: the radio is given to Apple80211 (wifid, Settings)\n");
+	return 0;
+}
+
+/*
+ * The radio's next request: its kind, or 0 when none came within wait_ms (0: wait as long as it takes). What it
+ * carries is copied out; the request stays the radio's until b2l_wifi_sta_done or b2l_wifi_sta_joined.
+ */
+int
+b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_t pass[64], unsigned *pass_len,
+    unsigned *flags)
+{
+	static unsigned summaries;
+	uint64_t deadline = 0;
+	int kind = STA_NONE;
+
+	if (wait_ms) {
+		clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
+	}
+	lck_mtx_lock(&b2l_sta_lock);
+	while (!(box.busy && !box.done && box.kind != STA_NONE)) {
+		wait_result_t w = wait_ms ? lck_mtx_sleep_deadline(&b2l_sta_lock, LCK_SLEEP_DEFAULT, (event_t)&box.kind,
+		    THREAD_UNINT, deadline) : lck_mtx_sleep(&b2l_sta_lock, LCK_SLEEP_DEFAULT, (event_t)&box.kind, THREAD_UNINT);
+		if (w == THREAD_TIMED_OUT) {
+			break;
+		}
+	}
+	if (box.busy && !box.done && box.kind != STA_NONE) {
+		kind = box.kind;
+		memcpy(ssid, box.ssid, 32);
+		memcpy(pass, box.pass, 64);
+		*ssid_len = box.ssid_len;
+		*pass_len = box.pass_len;
+		*flags = box.flags;
+		taken_seq = box_seq;
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	if (kind == STA_NONE && summaries++ < 2) {
+		hakios_apple80211_summary();
+	}
+	return kind;
+}
+
+int
+b2l_wifi_sta_pending(void)
+{
+	return __atomic_load_n(&sta_pending, __ATOMIC_RELAXED);
+}
+
+void
+b2l_wifi_sta_done(int error)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	/* (a request given up on, timed out, is not answered by its late result: the one asked after it waits on) */
+	if (box.busy && !box.done && taken_seq == box_seq) {
+		box.error = error;
+		box.done = 1;
+		sta_pending = 0;
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	thread_wakeup((event_t)&box.done);
+}
+
+void
+b2l_wifi_sta_heard_reset(void)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	heard_count = 0;
+	lck_mtx_unlock(&b2l_sta_lock);
+}
+
+/* One scan result: a network heard again keeps its strongest signal. */
+void
+b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi,
+    unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len)
+{
+	unsigned i;
+
+	lck_mtx_lock(&b2l_sta_lock);
+	for (i = 0; i < heard_count && memcmp(heard[i].bssid, bssid, 6); i++) {
+	}
+	if (i == heard_count && heard_count < HEARD_MOST) {
+		heard_count++;
+	} else if (i == heard_count || heard[i].rssi >= rssi) {
+		lck_mtx_unlock(&b2l_sta_lock);
+		return;
+	}
+	struct hakios_sta_bss *b = &heard[i];
+	bzero(b, sizeof(*b));
+	memcpy(b->bssid, bssid, 6);
+	b->ssid_length = (uint8_t)(ssid_len <= 32 ? ssid_len : 32);
+	memcpy(b->ssid, ssid, b->ssid_length);
+	b->frequency = (uint16_t)channel_mhz(channel);
+	b->rssi = (int16_t)rssi;
+	b->beacon_interval = (uint16_t)beacon;
+	b->capability = (uint16_t)capability;
+	b->elements_length = (uint16_t)(ies != NULL && ies_len <= HAKIOS_STA_ELEMENTS_MOST ? ies_len : 0);
+	if (b->elements_length != 0) {
+		memcpy(b->elements, ies, b->elements_length);
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+}
+
+/* The keys are in: the join asked for is done, and frames can pass. */
+void
+b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	bzero(&joined, sizeof(joined));
+	for (unsigned i = 0; i < heard_count; i++) {
+		if (!memcmp(heard[i].bssid, bssid, 6)) {
+			joined = heard[i];              /* the beacon's interval, capability and elements */
+		}
+	}
+	memcpy(joined.bssid, bssid, 6);
+	joined.ssid_length = (uint8_t)(ssid_len <= 32 ? ssid_len : 32);
+	memcpy(joined.ssid, ssid, joined.ssid_length);
+	joined.frequency = (uint16_t)channel_mhz(channel);
+	joined.rssi = (int16_t)rssi;
+	phase = HAKIOS_STA_JOINED;
+	last_error = 0;
+	lck_mtx_unlock(&b2l_sta_lock);
+	b2l_wifi_sta_done(0);
+}
+
+/* The link ended: 0 when asked (a leave, another join, power off), else why (the network let us go). */
+void
+b2l_wifi_sta_left(int error)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	const int was_joined = phase == HAKIOS_STA_JOINED;
+	if (phase == HAKIOS_STA_JOINED) {
+		phase = powered ? HAKIOS_STA_IDLE : HAKIOS_STA_OFF;
+	}
+	if (error != 0) {
+		last_error = error;
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	if (was_joined && error != 0) {
+		static unsigned rejoins;
+		hakios_sta_lost(error);
+		/* As Scion's sta_rejoin: the standing network is asked for again, a few times a boot. */
+		if (standing.ssid_length != 0 && rejoins < 5) {
+			rejoins++;
+			printf("B2L WIFI STA: the link was lost (%d): the standing network asked for again (%u of 5)\n", error,
+			    rejoins);
+			hakios_sta_ask_join_standing(&standing);
+		}
+	}
+	printf("B2L WIFI STA: requests so far: scans %u (%u answered), joins %u (%u), leaves %u (%u)\n",
+	    asked[STA_SCAN], answered[STA_SCAN], asked[STA_JOIN], answered[STA_JOIN], asked[STA_LEAVE],
+	    answered[STA_LEAVE]);
+}

@@ -464,8 +464,11 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * firmware): the association events on, wsec and wpa_auth
                  * read, and the receive path's buffers posted, nothing sent.
                  * Mode 23: the join of the network the private record names
-                 * (B2LFW004), the 4-way handshake on the host, a DHCP probe. */
-                "b2l_wifi_diag=25 "
+                 * (B2LFW004), the 4-way handshake on the host, a DHCP probe.
+                 * Mode 25 (round 110): the link kept and served as en0.
+                 * Mode 26 (round 111): the radio given to iOS's Wi-Fi
+                 * (wifid, Settings), the private record's network first. */
+                "b2l_wifi_diag=26 "
                 /* Round 103: the record's network on 5 GHz (wl0 of the RSDB
                  * chip) rather than 2.4 GHz (wl1), where boots 97-102 got
                  * message 1 counted undecryptable. */

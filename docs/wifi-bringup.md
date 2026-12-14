@@ -1571,3 +1571,113 @@ In the gen1 model, mode 25 attaches en0 after the keys and sets
 flow ring 2 from the new buffers. The network sends a frame that reaches
 en0, then renews its group key (key id 2), and the host answers and sets
 it. Then the network lets go, and en0's link goes down.
+
+## Round 111: mode 26, the radio given to iOS's Wi-Fi
+
+The loader now sets `b2l_wifi_diag=26`. Mode 26 does mode 25's start
+(firmware, CLM, the three scan passes, the receive path) and then gives
+the radio to iOS's Wi-Fi: wifid, the Settings page, the status bar.
+
+- **en0 is a Wi-Fi interface from the start**
+  (`b2l_net_attach_wireless`): subfamily Wi-Fi, media `IFM_IEEE80211`,
+  link down until a network is joined.
+- **Its registry entries are a Wi-Fi radio's**
+  (`B2LNetRegistry.cpp`): an `IO80211Controller` named `AppleWLANDriver`,
+  with `WiFiHardwareHealthy` (iOS 26's wifid waits for both before it
+  powers the radio), under the device tree's root `wlan` node when it
+  is a service (else the platform). The interface below it has
+  `IO80211InterfaceRole` = `Infrastructure`, which is how wifid finds
+  its device.
+- **The `wlan` node**: the loader adds it to the device tree
+  (`compatible` `samsung,brcm-wlan`), with the radio's address as
+  `local-mac-address`, where MobileGestalt reads it first.
+- **Apple80211**: wifid's `SIOCGA80211`/`SIOCSA80211` on en0 go to
+  `bsd/net/b2l_hakios_apple80211.c`. That file answers them from the
+  station boundary (`b2l_hakios_sta.h`) and posts IO80211's kernel
+  events (class 6). It asks the boundary's own thread
+  (`b2l_hakios_sta.c`) for power, scans, joins and leaves. It keeps a
+  standing network, rejoined at power-on, and falls back to it after a
+  failed join.
+- **The kernel event for a finished join carries 464 bytes**, more
+  than one mbuf holds. Patch 0072 lets `kev_post_msg` take up to a
+  cluster (`MCLBYTES`).
+- **The station side** (`bsd/net/b2l_wifi_sta.c`) is this port's own
+  code. It passes each request to the driver's thread through a
+  one-slot mailbox and sleeps until the request is done.
+- **The driver's thread** (`wifi_sta_radio` in `b2l_wifi_diag.c`) does
+  one request at a time:
+  - **A scan**: one active escan pass, or a directed one when a name is
+    given. Every result goes into iOS's list: address, name, channel,
+    signal, beacon interval, capability and information elements.
+  - **A join**: the network iOS names becomes a join record in memory,
+    in the private record's layout. An active pass runs, and a directed
+    pass if the network was not heard. Then mode 23's join (WPA2-PSK,
+    the 4-way handshake on the host) and mode 25's service follow.
+  - **What ends the service**: anything iOS asks while a network is
+    joined (a leave, another network, power off), or the network
+    letting go. A scan asked while joined is answered from the last
+    list.
+  - **After every link** the driver sends `WLC_DISASSOC` if still
+    associated. It then deletes flow ring 2
+    (`MSG_TYPE_FLOW_RING_DELETE`, completion `0x06`), so the next join
+    can make it again. The receive post ring keeps its position across
+    joins.
+  - **The answers**:
+
+    | Outcome | Answer |
+    | --- | --- |
+    | Network not heard | `ENOENT` |
+    | No message 3 after ours, or a bad MIC (wrong passphrase) | `EAUTH` |
+    | Other failed handshake | `ETIMEDOUT` |
+    | Protection not built (open, SAE, PMF required) | `EOPNOTSUPP` |
+
+  - **When the network lets go**, iOS is told the link was lost. The
+    private record's network is asked for again, five times a boot at
+    most.
+- **The private record** (B2LFW004) stays in the private image. Its
+  network is the standing one, asked for first. It is never logged.
+
+Not built yet:
+- open networks, WPA3/SAE, PMF-required networks;
+- the `bssid` wifid names: the strongest access point with that name is
+  taken;
+- powering the radio off for real: power off leaves the network and
+  keeps the firmware running;
+- roaming, pairwise rekeying, power save.
+
+Logged: counts, verdicts and status codes only. The station side never
+logs a network's name or address, a passphrase or a key. The Apple80211
+bridge logs request types and process names, never their contents.
+
+Taken from malthiscode/ios-b1lte at 0dfd340, without changes but the
+include paths:
+
+| Here | There | Licence |
+| --- | --- | --- |
+| `bsd/net/b2l_hakios_sta.h` | `drivers/wifi/hakios.sta.h` | APSL-2.0 |
+| `bsd/net/b2l_hakios_sta.c` | `drivers/wifi/b2l_hakios_sta.c` | APSL-2.0 |
+| `bsd/net/b2l_hakios_apple80211.c` | `drivers/wifi/b2l_hakios_apple80211.c` | APSL-2.0 |
+
+ios-b1lte ported them from HakiOS
+(github.com/oosexgang/hakios-xnu-kernel, `drivers/`, APSL 2.0). These
+files also follow their work:
+- the registry layout and `WiFiHardwareHealthy` (their
+  `B2LHakiosWLAN.cpp`);
+- the `wlan` node (their XnuLoader);
+- the event size (their B1L-0204).
+
+Their `B2LWifi.cpp` is not used: their own NOTICE says it may derive
+from GPL code.
+
+In the gen1 model, mode 26 runs this sequence:
+1. A scan for iOS: 4 networks reach its list.
+2. A join, served until iOS asks for a leave, after the group key is
+   renewed. Then `WLC_DISASSOC`, and flow ring 2 is deleted.
+3. The leave.
+4. A join of a network nobody answers for: an active pass, then a
+   directed one, then `ENOENT`.
+5. The first network again: flow ring 2 is made again and a new
+   handshake runs. It is served until the network lets go, and the
+   flow ring is deleted again.
+
+No name or passphrase appears in the log.

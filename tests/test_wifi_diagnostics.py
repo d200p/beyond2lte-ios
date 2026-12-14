@@ -131,6 +131,24 @@ void b2l_net_link(int up) { (void)up; assert(0); }
 void b2l_net_input(const uint8_t *frame, unsigned length) { (void)frame; (void)length; assert(0); }
 unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) { (void)frame; (void)room; assert(0); return 0; }
 void b2l_net_report(void) { assert(0); }
+/* round 111: iOS's Wi-Fi (bsd/net/b2l_wifi_sta.c), never reached here */
+int b2l_net_attach_wireless(const uint8_t address[6]) { (void)address; assert(0); return -1; }
+int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
+    unsigned pass_len) { (void)address; (void)ssid; (void)ssid_len; (void)pass; (void)pass_len; assert(0); return -1; }
+int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_t pass[64], unsigned *pass_len,
+    unsigned *flags) { (void)wait_ms; (void)ssid; (void)ssid_len; (void)pass; (void)pass_len; (void)flags; assert(0); return -1; }
+int b2l_wifi_sta_pending(void) { assert(0); return 0; }
+void b2l_wifi_sta_done(int error) { (void)error; assert(0); }
+void b2l_wifi_sta_heard_reset(void) { assert(0); }
+void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi,
+    unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len) {
+    (void)bssid; (void)ssid; (void)ssid_len; (void)channel; (void)rssi; (void)beacon; (void)capability; (void)ies;
+    (void)ies_len; assert(0);
+}
+void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi) {
+    (void)bssid; (void)ssid; (void)ssid_len; (void)channel; (void)rssi; assert(0);
+}
+void b2l_wifi_sta_left(int error) { (void)error; assert(0); }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { (void)t; (void)ns; assert(0); }
 /* S10 port, mode 13's host memory, cache and RAM checks: never reached here. */
 typedef unsigned ppnum_t;
@@ -253,7 +271,7 @@ static void reset(int requested, unsigned fail) {
     memset(memory, 0, sizeof(memory)); memset(logs, 0, sizeof(logs));
 }
 int main(void) {
-    const int disabled[] = {-1, 0, 26, 27, -2};   /* round 110: 25 is a mode */
+    const int disabled[] = {-1, 0, 27, 28, -2};   /* round 111: 26 is a mode */
     for (unsigned i = 0; i < sizeof(disabled)/sizeof(disabled[0]); i++) {
         reset(disabled[i], 0); b2l_wifi_diag_start();
         assert(!maps && !reads && !writes && !unmapped && strstr(logs, "disabled"));

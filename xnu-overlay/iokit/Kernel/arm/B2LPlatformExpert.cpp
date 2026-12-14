@@ -15,6 +15,9 @@
 #include "b2l_platform_uuid.h"
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
+#include "b2l_rtc.h"
 extern "C" void b2l_early_trace(const char *fmt, ...);
 /* configd's InterfaceNamer logs "timed out waiting for IOKit to quiesce" and
  * SystemConfiguration clients (Settings) wait on it. Report the root busy
@@ -48,8 +51,85 @@ public:
 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
+	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(B2LPlatformExpert, IODTPlatformExpert);
+
+/*
+ * The calendar at boot from the S2MPS19 PMIC's RTC (b2l_rtc.h, after
+ * malthiscode/ios-b1lte build 0207). Without it the clock starts at 1970 and
+ * every TLS certificate looks not yet valid. The PMIC is read once; later
+ * callers get that time plus the uptime since. b2l_rtc=0 leaves the clock at 0.
+ * ACPM channel 2 is used only here; B2LMali owns the DVFS and TMU channels.
+ */
+static volatile uint32_t *b2l_rtc_sram, *b2l_rtc_mbox;
+static uint32_t b2l_rtc_sram_read(void *, uint32_t offset) { return b2l_rtc_sram[offset / 4]; }
+static void b2l_rtc_sram_write(void *, uint32_t offset, uint32_t value)
+{
+	b2l_rtc_sram[offset / 4] = value;
+	__builtin_arm_dsb(15);
+}
+static void b2l_rtc_mbox_write(void *, uint32_t offset, uint32_t value)
+{
+	b2l_rtc_mbox[offset / 4] = value;
+	__builtin_arm_dsb(15);
+}
+static void b2l_rtc_delay(void *, uint32_t us) { IODelay(us); }
+
+static int64_t
+b2l_pmic_rtc_seconds(void)
+{
+	static const char *const steps[] = { "ok", "no ACPM channel 2", "update register not read", "latch refused",
+		                             "bulk read refused", "implausible date" };
+	int enabled = 1, why = 1;
+	uint8_t d[B2L_RTC_NREGS] = {};
+	PE_parse_boot_argn("b2l_rtc", &enabled, sizeof(enabled));
+	if (!enabled) {
+		IOLog("B2L RTC: not read (b2l_rtc=0)\n");
+		return 0;
+	}
+	IOMemoryDescriptor *m = IOMemoryDescriptor::withPhysicalAddress(B2L_ACPM_MAILBOX, B2L_ACPM_MAILBOX_BYTES, kIODirectionInOut);
+	IOMemoryMap *mbox = m ? m->map(kIOMapInhibitCache) : NULL;
+	OSSafeReleaseNULL(m);
+	m = IOMemoryDescriptor::withPhysicalAddress(B2L_ACPM_SRAM, B2L_ACPM_SRAM_BYTES, kIODirectionInOut);
+	IOMemoryMap *sram = m ? m->map(kIOMapInhibitCache) : NULL;
+	OSSafeReleaseNULL(m);
+	if (mbox == NULL || sram == NULL) {
+		IOLog("B2L RTC: ACPM not mapped\n");
+		OSSafeReleaseNULL(mbox);
+		OSSafeReleaseNULL(sram);
+		return 0;
+	}
+	b2l_rtc_mbox = (volatile uint32_t *)mbox->getVirtualAddress();
+	b2l_rtc_sram = (volatile uint32_t *)sram->getVirtualAddress();
+	struct b2l_acpm_io io = { NULL, b2l_rtc_sram_read, b2l_rtc_sram_write, b2l_rtc_mbox_write, b2l_rtc_delay };
+	int64_t t = b2l_rtc_read(&io, d, &why);
+	b2l_rtc_sram = b2l_rtc_mbox = NULL;
+	OSSafeReleaseNULL(mbox);
+	OSSafeReleaseNULL(sram);
+	/* The date is the user's: only its year and whether it was taken are logged. */
+	IOLog("B2L RTC: %s, year 20%02u, %s\n", steps[why < 6 ? why : 1], (unsigned)(d[6] & 0x7f), t ? "calendar set from the PMIC" : "calendar left at 0");
+	return t;
+}
+
+long
+B2LPlatformExpert::getGMTTimeOfDay(void)
+{
+	static int64_t base;
+	static uint64_t at;
+	static bool read;
+	if (!read) {
+		read = true;
+		base = b2l_pmic_rtc_seconds();
+		at = mach_absolute_time();
+	}
+	if (!base) {
+		return 0;
+	}
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
+	return (long)(base + (int64_t)(ns / NSEC_PER_SEC));
+}
 
 /* From StachowiakDawid/beyond2lte-ios (B2LPower.cpp): real power-off and restart
  * through the PMU instead of "CPU halted" / "Halt/Restart Timed Out". */
