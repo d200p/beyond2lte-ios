@@ -110,8 +110,12 @@ jobs:
           key: b2l-ccache-intel-v1-${{ github.sha }}
           restore-keys: b2l-ccache-intel-v1-
           path: out/ci-env/ccache
+      # On the Intel Mac (14 Dec 2026) Homebrew was still installing ccache after 70 minutes and the job ran out of
+      # time: 5 minutes at most, then the build goes on without it (scripts/build-kernel.sh).
       - name: Install ccache
         shell: bash
+        timeout-minutes: 5
+        continue-on-error: true
         run: brew install ccache || echo 'ccache unavailable; building without it'
       - name: Validate storage boundaries and build XNU
         shell: bash
