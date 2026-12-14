@@ -15,7 +15,7 @@ uname -sm
 xcodebuild -version
 xcodebuild -showsdks
 df -h .
-[[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+[[ "$(uname -s)" == Darwin && ( "$(uname -m)" == arm64 || "$(uname -m)" == x86_64 ) ]]   # the host; the kernel is arm64
 scripts/test-loader.sh
 
 # Exact Apple-signed kit, retrieved from Dortania's public archival mirror.
