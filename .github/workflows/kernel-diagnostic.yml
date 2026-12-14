@@ -42,7 +42,8 @@ concurrency:
 jobs:
   kernel:
     if: inputs.component == 'all' || inputs.component == 'kernel'
-    runs-on: xcode-27
+    # Round 111: xcode-27 was not given a machine (twice, 15 min each, 14 Dec 2026); macOS 26 has Xcode 26.
+    runs-on: macos-26
     timeout-minutes: 90
     env:
       B2L_KERNEL_ONLY: '1'
@@ -64,7 +65,7 @@ jobs:
         id: headers
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          key: b2l-xcode27-kdk25F71-xnuac9718fb-headers-v1
+          key: b2l-macos26-kdk25F71-xnuac9718fb-headers-v1
           path: |
             out/ci-env/deps
             out/ci-env/kdk/System/Library/Frameworks
@@ -96,7 +97,7 @@ jobs:
         if: steps.headers.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          key: b2l-xcode27-kdk25F71-xnuac9718fb-headers-v1
+          key: b2l-macos26-kdk25F71-xnuac9718fb-headers-v1
           path: |
             out/ci-env/deps
             out/ci-env/kdk/System/Library/Frameworks
