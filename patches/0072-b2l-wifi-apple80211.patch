@@ -9,7 +9,7 @@
  bsd/net/flowadv.c			optional networking bound-checks
 --- a/bsd/kern/kern_event.c
 +++ b/bsd/kern/kern_event.c
-@@ -8922,12 +8922,17 @@
+@@ -8922,12 +8922,16 @@
  		total_size += event_msg->dv[i].data_length;
  	}
  
