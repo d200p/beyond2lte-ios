@@ -158,15 +158,56 @@ OSDefineMetaClassAndStructors(IONetworkStack, IOService);
 class IONetworkStackUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(IONetworkStackUserClient);
 public:
+	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
+
+/*
+ * Round 111: boot 110 had en0 up for a minute and iOS never asked it for an address. Whether and
+ * when configd's interface namer opened this (it waits for it before it reports the registry quiet,
+ * malthiscode/ios-b1lte B1L-0156), and whether it asked to name an interface, go in the log.
+ */
+static uint64_t
+b2l_seconds_since_boot(void)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_SEC;
+}
+
+bool
+IONetworkStackUserClient::start(IOService *provider)
+{
+	if (!IOUserClient::start(provider)) {
+		return false;
+	}
+	IOLog("B2L: IONetworkStack opened (configd's interface namer) at %llu s; registry busy %u\n",
+	    b2l_seconds_since_boot(), (unsigned)IOService::getServiceRoot()->getBusyState());
+	return true;
+}
 
 IOReturn
 IONetworkStackUserClient::clientClose(void)
 {
-	terminate();
+	IOLog("B2L: IONetworkStack closed at %llu s\n", b2l_seconds_since_boot());
+	if (!isInactive()) {
+		terminate();
+	}
 	return kIOReturnSuccess;
+}
+
+/* configd names an interface that has no unit through this; en0 is born named, so it is refused */
+IOReturn
+IONetworkStackUserClient::setProperties(OSObject *properties)
+{
+	static unsigned said;
+	(void)properties;
+	if (said++ < 4) {
+		IOLog("B2L: IONetworkStack: configd asked to name an interface; refused (interfaces here are born named)\n");
+	}
+	return kIOReturnUnsupported;
 }
 
 bool

@@ -1681,3 +1681,23 @@ In the gen1 model, mode 26 runs this sequence:
    flow ring is deleted again.
 
 No name or passphrase appears in the log.
+
+### Boot 110 (build 104, mode 25), read in round 111
+
+- **The link:** it came up at once. The 4-way handshake was right (MIC
+  verified, group key id 2), the CCMP and group keys were set, and
+  allmulti was on.
+- **en0:** it was attached and its registry entries were published. It
+  stayed up for at least 60 s, and 141 frames came in (ARP 3, IPv4 18,
+  IPv6 50, other 70).
+- **What failed:** iOS sent nothing. There were 0 frames out, no DHCP
+  and no address, and no user client was asked of en0's entry.
+- **Why it matters:** the radio and en0 work in both directions, but
+  configd never took en0 as a service. Either it never listed en0, or
+  it made no service for it.
+- **Round 111 diagnostics:**
+  - B2LPlatformExpert's IONetworkStack logs when configd's interface
+    namer opens or closes it (seconds since boot), and whether it asks
+    to name an interface.
+  - In mode 26, wifid's Apple80211 requests are logged by type, which
+    shows whether wifid found en0.
