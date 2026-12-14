@@ -2520,6 +2520,9 @@ B2LMali::presentScaled(uint32_t source_id, uint32_t panel_id, uint32_t width, ui
  * and nothing lowered it (boot 31 standby: 410-620 mA); 546 MHz is an entry of
  * the MIF FVMAP table boot 32 logged (421..2093).
  */
+/* osfmk/arm64/b2l_wifi_diag.c: 1 once the Wi-Fi chip has been given memory (firmware download onward) */
+extern "C" volatile int b2l_wifi_dma_live;
+
 void
 B2LMali::displayMemory(bool on)
 {
@@ -2531,6 +2534,22 @@ B2LMali::displayMemory(bool on)
 	int standby = B2L_MIF_STANDBY_DEFAULT;
 	PE_parse_boot_argn("b2l_mif_standby", &standby, sizeof(standby));
 	if (!standby) {
+		return;
+	}
+	/*
+	 * Round 113: boot 112 stopped at a panel wake, right after the memory clock went from 421 to 2093 MHz while the
+	 * Wi-Fi chip was writing into memory over PCIe (the end of a join: keys and allmulti answered); boot 111, with
+	 * no such change while the link worked, did not. While the radio is up the memory stays at its rate (more power
+	 * while the panel sleeps); b2l_mif_wifi=1 lowers it as before.
+	 */
+	int mifWifi = 0;
+	PE_parse_boot_argn("b2l_mif_wifi", &mifWifi, sizeof(mifWifi));
+	if (!on && b2l_wifi_dma_live && !mifWifi) {
+		static unsigned said;
+		if (said++ < 4) {
+			b2l_diag_record("B2L ACPM: memory kept at %u kHz while the panel sleeps: the Wi-Fi chip writes into memory\n",
+			    mifKHz);
+		}
 		return;
 	}
 	uint32_t want = on ? (uint32_t)mif : B2L_MIF_STANDBY_KHZ;

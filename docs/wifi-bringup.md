@@ -1753,3 +1753,37 @@ No name or passphrase appears in the log.
   was left at 0. The PMIC's clock has not been set since its supply was
   lost.
 - Setting it from the network time iOS gets is a later step.
+
+### Boot 112 (build 106) and round 113
+
+**configd's service: fixed**
+
+- en0 was made before launchd, and configd's namer opened IONetworkStack
+  at 26 s.
+- `preferences.plist` (read in TWRP afterwards) now has a set and one
+  network service: en0, AirPort, IPv4 DHCP, IPv6 Automatic. It is saved,
+  so later boots keep it.
+
+**The freeze**
+
+- iOS asked for a join at 145 s.
+- The panel slept at 170 s, during the join, and the memory clock went
+  to 421 MHz.
+- The panel woke at 179 s, and the memory clock went back to 2093 MHz
+  just as the chip was answering the last ioctls of the join (keys, then
+  allmulti). The log stops there, with no more ticks, and the phone
+  needed a forced reset.
+- In boot 111 the memory clock never changed while a link was being
+  made, and nothing stopped.
+- The suspect is a change of the memory clock while the chip writes into
+  memory over PCIe.
+
+**Round 113**
+
+- `b2l_wifi_diag`'s deferred run raises the memory clock to its display
+  rate before the firmware download.
+- From then on `b2l_wifi_dma_live` keeps `B2LMali::displayMemory` from
+  lowering it while the panel sleeps. This costs more power in standby.
+  `b2l_mif_wifi=1` restores the old behaviour.
+- If the freeze comes back with the clock left alone, the panel wake
+  itself is the next suspect.
