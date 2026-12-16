@@ -5,6 +5,7 @@
  * From malthiscode/ios-b1lte at 0dfd340 (drivers/wifi/b2l_hakios_apple80211.c), which ported it from HakiOS
  * (github.com/oosexgang/hakios-xnu-kernel, drivers/, APSL 2.0, commit of 2026-11-06). Changed here: the
  * include paths only; hakios_apple80211_ioctl's prototype is declared here instead of in hakios.net.h.
+ * Round 114: the same project's 71ec7719 (a scan result has the channel flags the scan asked with).
  */
 /* B1L-0152: ported from HakiOS (github.com/oosexgang/hakios-xnu-kernel, drivers/, APSL 2.0), commit of 2026-11-06. */
 /*
@@ -212,6 +213,11 @@ static const char interface_name[16] = "en0";   /* (drivers/net/hakios.net.c mak
 static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
+/* Round 114: the channels the last scan asked for, as asked. CoreWiFi drops a result whose channel is not one of them,
+ * flags included ("All scan results are filtered out" on every auto-join scan, so the last network is never joined
+ * again by itself); a tap joins without that filter. */
+static struct apple80211_channel asked_channels[64];
+static unsigned asked_channel_count;
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
@@ -270,6 +276,14 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	bzero(result, sizeof(*result));
 	result->version = 1;
 	channel_fill(&result->channel, bss->frequency, 0);
+	lck_mtx_lock(&apple80211_lock);
+	for (unsigned i = 0; i < asked_channel_count; i++) {
+		if (channel_frequency(&asked_channels[i]) == bss->frequency) {
+			result->channel.flags = asked_channels[i].flags;
+			break;
+		}
+	}
+	lck_mtx_unlock(&apple80211_lock);
 	result->rssi = bss->rssi;
 	result->beacon_interval = bss->beacon_interval;
 	result->capability = bss->capability;
@@ -519,6 +533,9 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	} else {
 		lck_mtx_lock(&apple80211_lock);
 		result_next = 0;
+		/* (more channels than there is room to name: every channel, and a result keeps its own flags) */
+		asked_channel_count = asked->channel_count <= 64 ? asked->channel_count : 0;
+		memcpy(asked_channels, asked->channels, asked_channel_count * sizeof(asked_channels[0]));
 		lck_mtx_unlock(&apple80211_lock);
 		error = hakios_sta_ask_scan(what);
 	}

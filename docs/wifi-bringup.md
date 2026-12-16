@@ -1832,3 +1832,8 @@ No name or passphrase appears in the log.
 - Round 113's fixed memory clock stays for this round, so that one thing
   changes at a time. It costs standby power; it is to be undone
   (`b2l_mif_wifi=1`) once the link holds.
+- Scan results carry the channel flags the scan asked with, from
+  malthiscode/ios-b1lte 71ec7719 (12 December, iOS 27). CoreWiFi's
+  auto-join drops a result whose channel is not exactly one it asked for,
+  so iOS would not join the last network again by itself. Not yet seen
+  in our logs; a tap joins without that filter.

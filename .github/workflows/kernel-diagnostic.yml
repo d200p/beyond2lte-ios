@@ -130,6 +130,7 @@ jobs:
           python3 tests/test_wifi_diagnostics.py
           python3 tests/test_wifi_gen1.py
           python3 tests/test_wifi_sta.py
+          python3 tests/test_wifi_scan_results.py
           python3 tests/test_sha1_provider.py
           python3 tests/test_panic_log.py
           python3 tests/test_wifi_erom.py
