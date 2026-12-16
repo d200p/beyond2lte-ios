@@ -536,3 +536,19 @@ int b2l_log_start(const struct b2l_log_sink*sink)
     thread_t sampler;if(kernel_thread_start(b2l_stack_thread,0,&sampler)==KERN_SUCCESS)thread_deallocate(sampler);
     return 0;
 }
+/*
+ * Round 114. The worker above is a thread: once the kernel panics it never runs again, and boots 112 and 113 left
+ * nothing about what stopped them. The panicking CPU writes the rest of the console itself, with a writer of its own
+ * that goes on from what the worker last committed; a batch the worker had begun is written again, the same records.
+ */
+static struct b2l_log_sink panic_sink;
+static struct b2l_log_writer panic_writer;
+static uint32_t panic_sink_set;
+void b2l_log_set_panic_sink(const struct b2l_log_sink*sink)
+{panic_sink=*sink;__atomic_store_n(&panic_sink_set,1,__ATOMIC_RELEASE);}
+int b2l_log_panic_flush(void)
+{
+    if(!__atomic_load_n(&panic_sink_set,__ATOMIC_ACQUIRE)||__atomic_load_n(&start_state,__ATOMIC_ACQUIRE)!=2)return B2L_LOG_BAD_ARGUMENT;
+    if(!panic_writer.active){panic_writer=disk_writer;panic_writer.sink=panic_sink;}
+    return b2l_log_writer_drain(&panic_writer,&console_ring,128);
+}

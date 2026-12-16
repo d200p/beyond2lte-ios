@@ -392,6 +392,15 @@ static int b2l_aux_log_sync(void *context __unused)
  lck_mtx_lock(&b2l_ufs_disk_lock);int error=b2l_ufs_transport_sync();
  lck_mtx_unlock(&b2l_ufs_disk_lock);return error;
 }
+/* Round 114: the same region from a panic, without locks: whole device blocks inside it and nothing else. */
+static int b2l_aux_log_panic_write(void *context,uint64_t off,const void*in,size_t count)
+{
+ const struct b2l_ufs_reader*r=context;
+ if(!r->block_size||!r->write||!count||off>r->writable_size||count>r->writable_size-off||
+    (r->writable_base+off)%r->block_size||count%r->block_size)return EINVAL;
+ return b2l_ufs_transport_panic_write((r->writable_base+off)/r->block_size,(uint32_t)(count/r->block_size),in);
+}
+static int b2l_aux_log_panic_sync(void *context __unused){return b2l_ufs_transport_panic_sync();}
 static void b2l_start_system_log(void)
 {
  int enabled=0;
@@ -416,6 +425,8 @@ static void b2l_start_system_log(void)
  error=b2l_log_start(&sink);
  if(error)printf("B2L LOG: provisioned region rejected error=%d\n",error);
  else {
+  const struct b2l_log_sink panic_sink={b2l_aux_log_read,b2l_aux_log_panic_write,b2l_aux_log_panic_sync,&b2l_aux_log_reader,layout.log_size};
+  b2l_log_set_panic_sink(&panic_sink);
   b2l_aux_cache_index=layout.index;b2l_aux_cache_size=layout.hfs_size;
   printf("B2L LOG: SYSTEM p%u persistent console enabled; HFS cache bytes=%llu; log bytes=%llu\n",layout.index,layout.hfs_size,layout.log_size);
  }

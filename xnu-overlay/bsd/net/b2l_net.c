@@ -25,6 +25,7 @@
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <net/bpf.h>
 #include <net/ethernet.h>
 #include <net/if.h>
 #include <net/if_ether.h>
@@ -124,6 +125,9 @@ b2l_net_output(ifnet_t ifp, mbuf_t packet)
 	const size_t length = mbuf_pkthdr_len(packet);
 	int queued = 0;
 
+	if (b2l_net_up) {
+		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
+	}
 	lck_mtx_lock(&b2l_net_lock);
 	if (b2l_net_up && length >= ETHER_HDR_LEN && length <= B2L_NET_FRAME_MAX && b2l_net_count < B2L_NET_QUEUE) {
 		const unsigned slot = (b2l_net_head + b2l_net_count) % B2L_NET_QUEUE;
@@ -168,12 +172,15 @@ b2l_net_dequeue(uint8_t *frame, unsigned room)
 	return length;
 }
 
-/* A frame from the network, passed up to the stack. It is copied into an mbuf. */
+/*
+ * A frame from the network, passed up to the stack. It is copied into one mbuf with a cluster (2048 bytes, more than
+ * a frame), so the header and what follows are always in one piece: from mbuf_allocpacket the first mbuf can be empty,
+ * and stepping over the header then goes wrong (seen by ios-pipa 0076 and malthiscode/ios-b1lte B1L-0185).
+ */
 void
 b2l_net_input(const uint8_t *frame, unsigned length)
 {
 	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = length };
-	unsigned int chunks = 1;
 	mbuf_t packet = NULL;
 	char *header;
 
@@ -181,15 +188,19 @@ b2l_net_input(const uint8_t *frame, unsigned length)
 		return;
 	}
 	if (length < ETHER_HDR_LEN || length > B2L_NET_FRAME_MAX ||
-	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
+	    mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &packet) != 0) {
 		b2l_net_in.dropped++;
 		return;
 	}
-	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
+	if (mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &packet) != 0 || !(mbuf_flags(packet) & MBUF_EXT) ||
+	    mbuf_maxlen(packet) < length) {
 		mbuf_freem(packet);
 		b2l_net_in.dropped++;
 		return;
 	}
+	memcpy(mbuf_data(packet), frame, length);
+	mbuf_setlen(packet, length);
+	mbuf_pkthdr_setlen(packet, length);
 	b2l_net_tally(&b2l_net_in, frame, length, 0);
 	/* As Ethernet drivers do before ifnet_input: note the header, then step over it. */
 	header = mbuf_data(packet);
@@ -197,6 +208,7 @@ b2l_net_input(const uint8_t *frame, unsigned length)
 	mbuf_pkthdr_setheader(packet, header);
 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+	bpf_tap_in(b2l_net_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
 	ifnet_input(b2l_net_ifp, packet, &stats);
 }
 
@@ -348,6 +360,11 @@ b2l_net_attach(const uint8_t address[6])
 		return -1;
 	}
 	ifnet_set_lladdr(ifp, address, ETHER_ADDR_LEN);
+	/*
+	 * Round 114: iOS's DHCP client (configd's IPConfiguration) sends and receives through BPF, so without this en0
+	 * could never be given an IPv4 address.
+	 */
+	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
 	b2l_net_ifp = ifp;
 	/* The hardware address is not logged. The registry objects are given the name and the address. */
 	printf("B2L NET: en0 attached (the Wi-Fi link, shown as %s), link down\n", b2l_net_wireless ? "Wi-Fi" :

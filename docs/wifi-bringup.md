@@ -1787,3 +1787,48 @@ No name or passphrase appears in the log.
   `b2l_mif_wifi=1` restores the old behaviour.
 - If the freeze comes back with the clock left alone, the panel wake
   itself is the next suspect.
+
+### Boot 113 (build 107) and round 114
+
+**The memory clock was not the cause**
+
+- The panel slept from 79 s and the memory stayed at 2093 MHz, as round
+  113 meant it to. The phone still stopped, at 181 s, with the panel off.
+- What boots 112 and 113 share: configd has a network service for en0,
+  and the phone stops about a second after en0's link comes up (180 s in
+  boot 113). Boot 111 had a link but no service, and did not stop.
+
+**The cause: SHA-1 through a NULL table**
+
+- With a service, configd starts IPv6 on en0. `SIOCLL_CGASTART` makes the
+  link-local address in `bsd/netinet6/in6_cga.c`, with SHA-1.
+- `SHA1Init` reads `g_crypto_funcs`, which stays NULL in this kernel
+  because there is no corecrypto kext. The result is a kernel data abort.
+  Build 137 had already met the same call at boot, for the platform UUID.
+- malthiscode/ios-b1lte had the same stop and traced it step by step
+  (its builds 0196 to 0202: only with the link event, not with IPv6
+  refused, last ioctl `SIOCLL_CGASTART`, gone with a SHA-1). Here it is
+  read from the source and from the matching moment, not yet observed:
+  a panic left no log.
+
+**Round 114**
+
+- `libkern/crypto/b2l_sha1.c` and patch 0073: SHA-1 for the legacy calls
+  while no corecrypto is registered, as patch 0003 does for MD5.
+- Patch 0073 also guards `gLoadedKextSummaries`, NULL here too. Trap
+  telemetry walks it, and ios-b1lte's next panic was there (0205).
+- en0 gets `bpfattach` and the BPF taps. iOS's DHCP client sends and
+  receives through BPF, so without them there was no IPv4 address to get.
+- Received frames are copied into one mbuf with a cluster, so the
+  Ethernet header and its payload are always in one piece.
+- WebKit's processes get no JIT (patch 0073, `b2l_wk_jit=1` gives it
+  back). The arm64e layer refuses the code it writes, as boot 110 showed.
+- The clock starts no earlier than the build's commit. The PMIC's says
+  2019, and in 1970 every TLS certificate looks not yet valid.
+- **A panic saves its own log.** The panicking CPU writes the rest of the
+  console to the log region (polled UFS, no locks), then the panic's
+  message and stack, and restarts into recovery.
+  `b2l_panic_recovery=0` keeps it halted.
+- Round 113's fixed memory clock stays for this round, so that one thing
+  changes at a time. It costs standby power; it is to be undone
+  (`b2l_mif_wifi=1`) once the link holds.

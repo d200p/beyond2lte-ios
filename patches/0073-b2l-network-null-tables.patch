@@ -1,0 +1,126 @@
+--- a/libkern/crypto/corecrypto_sha1.c
++++ b/libkern/crypto/corecrypto_sha1.c
+@@ -2,6 +2,9 @@
+ #include <libkern/crypto/sha1.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "b2l_sha1.h"
++#endif
+ 
+ 
+ static uint64_t
+@@ -40,6 +43,9 @@
+ void
+ SHA1Init(SHA1_CTX *ctx)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!g_crypto_funcs) { b2l_sha1_legacy_init(ctx); return; }
++#endif
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+@@ -51,6 +57,9 @@
+ void
+ SHA1Update(SHA1_CTX *ctx, const void *data, size_t len)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!g_crypto_funcs) { b2l_sha1_legacy_update(ctx, data, len); return; }
++#endif
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+@@ -62,6 +71,9 @@
+ void
+ SHA1Final(void *digest, SHA1_CTX *ctx)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!g_crypto_funcs) { b2l_sha1_legacy_final(digest, ctx); return; }
++#endif
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -146,3 +146,5 @@
+ 
+ # Real legacy MD5 for HFS volume UUIDs (pinned BearSSL input).
+ libkern/crypto/b2l_md5.c	optional b2l
++# SHA-1 while no corecrypto is registered: IPv6 makes its link-local address from it.
++libkern/crypto/b2l_sha1.c	optional b2l
+--- a/libkern/conf/Makefile.template
++++ b/libkern/conf/Makefile.template
+@@ -23,7 +23,7 @@
+ B2L_AES_ROOT = $(SRCROOT)/libkern/crypto/b2l_bearssl
+ B2L_AES_OBJECTS = b2l_aes.o b2l_aes_ct.o b2l_aes_ct_enc.o b2l_aes_ct_dec.o b2l_aes_ct_cbcenc.o b2l_aes_ct_cbcdec.o
+ $(foreach object,$(B2L_AES_OBJECTS) b2l_md5.o,$(eval $(object)_INCFLAGS = -I$(B2L_AES_ROOT)/inc -I$(B2L_AES_ROOT)/src))
+-$(foreach object,$(B2L_AES_OBJECTS) corecrypto_aes.o b2l_md5.o corecrypto_md5.o,$(eval $(object)_CFLAGS_ADD += -mgeneral-regs-only))
++$(foreach object,$(B2L_AES_OBJECTS) corecrypto_aes.o b2l_md5.o corecrypto_md5.o b2l_sha1.o corecrypto_sha1.o,$(eval $(object)_CFLAGS_ADD += -mgeneral-regs-only))
+ endif
+ 
+ 
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -15715,7 +15715,8 @@
+ 		IOLockLock(sKextSummariesLock);
+ 	}
+ 
+-	for (uint32_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	/* S10 port, round 114: this kernel loads no kext, so there is no list; trap telemetry comes here (ios-b1lte 0205). */
++	for (uint32_t i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary * summary;
+ 
+ 		summary = gLoadedKextSummaries->summaries + i;
+@@ -15771,7 +15772,7 @@
+ #if  __has_feature(ptrauth_calls)
+ 	addr = (uintptr_t)VM_KERNEL_STRIP_PTR(addr);
+ #endif /*  __has_feature(ptrauth_calls) */
+-	for (unsigned i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (unsigned i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary *summary = &gLoadedKextSummaries->summaries[i];
+ 		if (!summary->address) {
+ 			continue;
+@@ -15902,7 +15903,7 @@
+ findSummary(uint32_t tagID)
+ {
+ 	OSKextLoadedKextSummary * summary;
+-	for (size_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (size_t i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		summary = gLoadedKextSummaries->summaries + i;
+ 		if (summary->loadTag == tagID) {
+ 			return summary;
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -135,6 +135,9 @@
+ #include <security/mac_framework.h>
+ #endif
+ #include <os/overflow.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <pexpert/pexpert.h>
++#endif
+ 
+ /*
+  * this function implements the same logic as dyld's "dyld_fall_2020_os_versions"
+@@ -475,6 +478,22 @@
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/*
++	 * S10 port, round 114: WebKit writes arm64e code, which the arm64e compatibility layer refuses (boot 110:
++	 * "B2L COMPAT: rejected" in WebContent, one after the other). Its processes are answered as one without the JIT
++	 * entitlement is, so JavaScript runs interpreted (the idea is malthiscode/ios-b1lte's, B1L-0283, BSD-2-Clause).
++	 * b2l_wk_jit=1 gives the JIT back.
++	 */
++	if (flags & MAP_JIT) {
++		int webkit_jit = 0;
++		(void)PE_parse_boot_argn("b2l_wk_jit", &webkit_jit, sizeof(webkit_jit));
++		if (!webkit_jit && strncmp(proc_best_name(p), "com.apple.WebKit", 16) == 0) {
++			printf("[%d] B2L: no JIT for WebKit, JavaScript runs interpreted\n", proc_pid(p));
++			return EPERM;
++		}
++	}
++#endif
+ 	/* Entitlement check against code signing monitor */
+ 	if ((flags & MAP_JIT) && (vm_map_csm_allow_jit(user_map) != KERN_SUCCESS)) {
+ 		printf("[%d] code signing monitor denies JIT mapping\n", proc_pid(p));

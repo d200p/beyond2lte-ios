@@ -59,7 +59,10 @@ OSDefineMetaClassAndStructors(B2LPlatformExpert, IODTPlatformExpert);
  * The calendar at boot from the S2MPS19 PMIC's RTC (b2l_rtc.h, after
  * malthiscode/ios-b1lte build 0207). Without it the clock starts at 1970 and
  * every TLS certificate looks not yet valid. The PMIC is read once; later
- * callers get that time plus the uptime since. b2l_rtc=0 leaves the clock at 0.
+ * callers get that time plus the uptime since. b2l_rtc=0: it is not read.
+ * Round 114: this phone's PMIC says 2019 (nothing has set it since), so the clock
+ * starts no earlier than the build's commit (b2l_build_epoch.h, from
+ * scripts/ci/kernel.sh); iOS corrects it once it reaches a time server.
  * ACPM channel 2 is used only here; B2LMali owns the DVFS and TMU channels.
  */
 static volatile uint32_t *b2l_rtc_sram, *b2l_rtc_mbox;
@@ -75,6 +78,13 @@ static void b2l_rtc_mbox_write(void *, uint32_t offset, uint32_t value)
 	__builtin_arm_dsb(15);
 }
 static void b2l_rtc_delay(void *, uint32_t us) { IODelay(us); }
+
+#if __has_include("b2l_build_epoch.h")
+#include "b2l_build_epoch.h"
+#endif
+#ifndef B2L_BUILD_EPOCH
+#define B2L_BUILD_EPOCH 0LL
+#endif
 
 static int64_t
 b2l_pmic_rtc_seconds(void)
@@ -108,7 +118,7 @@ b2l_pmic_rtc_seconds(void)
 	OSSafeReleaseNULL(mbox);
 	OSSafeReleaseNULL(sram);
 	/* The date is the user's: only its year and whether it was taken are logged. */
-	IOLog("B2L RTC: %s, year 20%02u, %s\n", steps[why < 6 ? why : 1], (unsigned)(d[6] & 0x7f), t ? "calendar set from the PMIC" : "calendar left at 0");
+	IOLog("B2L RTC: %s, year 20%02u, %s\n", steps[why < 6 ? why : 1], (unsigned)(d[6] & 0x7f), t ? "calendar set from the PMIC" : "not used");
 	return t;
 }
 
@@ -121,6 +131,10 @@ B2LPlatformExpert::getGMTTimeOfDay(void)
 	if (!read) {
 		read = true;
 		base = b2l_pmic_rtc_seconds();
+		if (base < B2L_BUILD_EPOCH) {
+			base = B2L_BUILD_EPOCH;
+			IOLog("B2L RTC: the clock starts at the build's date\n");
+		}
 		at = mach_absolute_time();
 	}
 	if (!base) {
