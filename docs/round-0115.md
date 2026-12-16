@@ -14,6 +14,10 @@ is listed with the reason.
 | The brightness slider | ios-b1lte B1L-0361 to 0373 | [brightness-bringup.md](brightness-bringup.md) | `b2l_backlight=0` |
 | USB serial port: live log and a small console | Jesvi-iOS through ios-b1lte B1L-0376 | [usb-bringup.md](usb-bringup.md) | `b2l_usb=0` |
 
+Boot 114 (build 108) was read before this round was built. Its Wi-Fi stopped
+sending after 67 frames; the cause and the fixes, also part of this round, are
+in [wifi-bringup.md](wifi-bringup.md), "Boot 114 (build 108) and round 115".
+
 The keychain's stand-in is reversible and protects nothing: whoever can read
 the phone's storage can read the passwords saved on it.
 

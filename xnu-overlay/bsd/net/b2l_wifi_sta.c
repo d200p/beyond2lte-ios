@@ -18,6 +18,7 @@
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
@@ -60,6 +61,22 @@ static struct hakios_sta_bss heard[HEARD_MOST];
 static unsigned heard_count;
 static struct hakios_sta_join standing;         /* the private record's network: joined whenever the radio comes on */
 static unsigned asked[4], answered[4];
+/* Round 115: that network was joined with that passphrase this boot; asks left after a loss or a failed one. */
+static int standing_worked;
+static unsigned rejoins_left = 5;
+static uint64_t joined_at;
+#define REJOINS_MOST    5u
+#define JOINED_WELL_S   60u             /* a link that lasted this long gives the asks back */
+
+static int
+is_standing(const struct hakios_sta_join *what)
+{
+	return standing.ssid_length != 0 && what->ssid_length == standing.ssid_length &&
+	    !memcmp(what->ssid, standing.ssid, standing.ssid_length) &&
+	    what->passphrase_length == standing.passphrase_length &&
+	    !memcmp(what->passphrase, standing.passphrase, sizeof(standing.passphrase)) &&
+	    !memcmp(what->pmk, standing.pmk, sizeof(standing.pmk));
+}
 
 static unsigned
 channel_mhz(unsigned channel)
@@ -221,6 +238,13 @@ op_join(const struct hakios_sta_join *what)
 	lck_mtx_unlock(&b2l_sta_lock);
 	error = ask(STA_JOIN, what->ssid, what->ssid_length, pass, pass_len, 0, 60);
 	bzero(pass, sizeof(pass));
+	if (is_standing(what)) {
+		if (error == 0) {
+			standing_worked = 1;
+		} else if (error == EAUTH && standing_worked) {
+			error = ETIMEDOUT;      /* the passphrase is right: it joined before (boot 114: iOS was told it was wrong) */
+		}
+	}
 	lck_mtx_lock(&b2l_sta_lock);
 	if (error != 0) {
 		phase = powered ? HAKIOS_STA_IDLE : HAKIOS_STA_OFF;
@@ -229,6 +253,11 @@ op_join(const struct hakios_sta_join *what)
 	lck_mtx_unlock(&b2l_sta_lock);
 	printf("B2L WIFI STA: join asked: %s (%d)\n", error == 0 ? "joined" : error == EAUTH ? "the passphrase was refused" :
 	    error == ETIMEDOUT ? "timed out" : error == ENOENT ? "the network was not heard" : "failed", error);
+	if (error != 0 && error != EAUTH && standing_worked && is_standing(what) && powered && rejoins_left > 0) {
+		rejoins_left--;
+		printf("B2L WIFI STA: the standing network is asked for again (%u asks left)\n", rejoins_left);
+		hakios_sta_ask_join_standing(&standing);
+	}
 	return error;
 }
 
@@ -438,6 +467,7 @@ b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_l
 	joined.rssi = (int16_t)rssi;
 	phase = HAKIOS_STA_JOINED;
 	last_error = 0;
+	joined_at = mach_absolute_time();
 	lck_mtx_unlock(&b2l_sta_lock);
 	b2l_wifi_sta_done(0);
 }
@@ -456,13 +486,17 @@ b2l_wifi_sta_left(int error)
 	}
 	lck_mtx_unlock(&b2l_sta_lock);
 	if (was_joined && error != 0) {
-		static unsigned rejoins;
+		uint64_t lasted = 0;
 		hakios_sta_lost(error);
-		/* As Scion's sta_rejoin: the standing network is asked for again, a few times a boot. */
-		if (standing.ssid_length != 0 && rejoins < 5) {
-			rejoins++;
-			printf("B2L WIFI STA: the link was lost (%d): the standing network asked for again (%u of 5)\n", error,
-			    rejoins);
+		absolutetime_to_nanoseconds(mach_absolute_time() - joined_at, &lasted);
+		if (lasted >= JOINED_WELL_S * NSEC_PER_SEC) {
+			rejoins_left = REJOINS_MOST;
+		}
+		/* As Scion's sta_rejoin: the standing network is asked for again, a few times. */
+		if (standing.ssid_length != 0 && rejoins_left > 0) {
+			rejoins_left--;
+			printf("B2L WIFI STA: the link was lost (%d) after %llu s: the standing network asked for again (%u asks "
+			    "left)\n", error, lasted / NSEC_PER_SEC, rejoins_left);
 			hakios_sta_ask_join_standing(&standing);
 		}
 	}

@@ -6,8 +6,8 @@ The kernel is one thread here: when the station side waits for the radio, the ra
 step (a script, as osfmk/arm64/b2l_wifi_diag.c's wifi_sta_radio would do it) runs. What is
 checked: scans and the list of networks heard (one heard twice keeps its strongest signal),
 joins with a passphrase and with a key, a join of the network already joined, leaves, power,
-the state wifid reads, the channels, the standing network asked for again after a loss (five
-times at most), a request that times out, a late answer that must not close the next request,
+the state wifid reads, the channels, the standing network asked for again after a loss or a
+failed join (five times, again after a link that lasted), a request that times out, a late answer that must not close the next request,
 and that what a request carried is wiped.
 """
 import os
@@ -18,7 +18,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NET = ROOT / 'xnu-overlay/bsd/net'
-STUBS = ['kern/clock.h', 'kern/locks.h', 'kern/sched_prim.h', 'libkern/libkern.h', 'mach/mach_types.h',
+STUBS = ['kern/clock.h', 'kern/locks.h', 'kern/sched_prim.h', 'libkern/libkern.h', 'mach/mach_time.h', 'mach/mach_types.h',
          'sys/errno.h', 'sys/systm.h']
 
 PROGRAM = r'''
@@ -54,6 +54,9 @@ static void clock_interval_to_deadline(uint32_t i, unsigned long long s, uint64_
 static void thread_wakeup(event_t e) { (void)e; wakeups++; }
 static wait_result_t lck_mtx_sleep(lck_mtx_t *m, int a, event_t e, int i);
 static wait_result_t lck_mtx_sleep_deadline(lck_mtx_t *m, int a, event_t e, int i, uint64_t d);
+static uint64_t now_ns;
+static uint64_t mach_absolute_time(void) { return now_ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 #define KERNEL 1
 #include "b2l_wifi_sta.c"
 
@@ -89,6 +92,7 @@ static const uint8_t ap1[6] = { 2, 0, 0, 0, 0, 1 }, ap2[6] = { 2, 0, 0, 0, 0, 2 
 static uint8_t r_ssid[32], r_pass[64];
 static unsigned r_ssid_len, r_pass_len, r_flags;
 static int take(void) { return b2l_wifi_sta_next(5000, r_ssid, &r_ssid_len, r_pass, &r_pass_len, &r_flags); }
+static void radio_refused(void) { assert(take() == 2); b2l_wifi_sta_done(EAUTH); }
 static void radio_scan(void) {
     static const uint8_t ies[4] = { 48, 2, 1, 0 };
     assert(take() == 1 && !r_ssid_len && !(r_flags & 1) && b2l_wifi_sta_pending());
@@ -228,11 +232,27 @@ int main(void) {
         assert(s.phase == HAKIOS_STA_IDLE && s.last_error == ECONNRESET && lost_n == k + 1 && last_lost == ECONNRESET);
     }
     assert(standing_asks == 1 + 5);
+    /* round 115: a link that lasted a minute gives the five asks back */
+    radio_do = radio_join_pass;
+    assert(!attached->join(&j));
+    now_ns += 61 * NSEC_PER_SEC;
+    b2l_wifi_sta_left(ECONNRESET);
+    assert(standing_asks == 7 && lost_n == 7 && rejoins_left == 4);
+    /* the join after it fails: no message 3 is not a wrong passphrase, it joined before; asked for again, four times */
+    for (unsigned k = 0; k < 5; k++) {
+        radio_do = radio_refused;
+        assert(attached->join(&j) == ETIMEDOUT && standing_asks == 8 + (k < 4 ? k : 3) && rejoins_left == (k < 4 ? 3 - k : 0));
+    }
+    /* the same network with another passphrase: that one may well be wrong, and nothing is asked again */
+    j.passphrase[0] ^= 1;
+    radio_do = radio_refused;
+    assert(attached->join(&j) == EAUTH && standing_asks == 11);
+    j.passphrase[0] ^= 1;
     /* left when asked: not lost, nothing asked again */
     radio_do = radio_join_pass;
     assert(!attached->join(&j));
     b2l_wifi_sta_left(0);
-    assert(lost_n == 6 && standing_asks == 6);
+    assert(lost_n == 7 && standing_asks == 11);
 
     /* a scan nobody answers: timed out, idle again, nothing kept */
     radio_do = NULL;

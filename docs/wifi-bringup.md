@@ -1837,3 +1837,64 @@ No name or passphrase appears in the log.
   auto-join drops a result whose channel is not exactly one it asked for,
   so iOS would not join the last network again by itself. Not yet seen
   in our logs; a tap joins without that filter.
+
+### Boot 114 (build 108) and round 115
+
+**What works**
+
+- No freeze: 14 minutes, three times through screen off and on, with a
+  link and IPv6. Round 114's SHA-1 was the missing piece.
+- DHCP gave en0 an IPv4 address, 30 DNS answers came in, and TCP
+  connections opened and carried data.
+
+**What did not: nothing goes out after the first seconds**
+
+- At the first report, 60 s after the link came up, 67 frames had been
+  sent and 63 still waited for their transmit completion. The numbers
+  never moved again. en0 dropped 2683 frames while the queue was full.
+- Frames were on the air all the same: at least 30 DNS questions were
+  answered, with 7 completions written in all.
+- Reception went on (712 frames), so iOS showed a connected network. The
+  network ended a link it heard nothing from, with reason 4 (inactivity),
+  after 378 s. The screen being off was a coincidence.
+
+**The cause, as far as it can be read**
+
+- Round 98 changed two things at once: 255 receive buffers instead of 32,
+  and `host_cap` left at 0 as Linux brcmfmac leaves it on the S9.
+- malthiscode/ios-b1lte runs the same firmware (flags 0x30040007, flags2
+  0x40801001). Its receive path opened with 256 buffers alone
+  (its build 172), with DHD's `host_cap` 0x801407, and it gets both the
+  EAPOL frames' receive completions and the transmit completions.
+- Ours got neither: the EAPOL frames had to be read from the buffers
+  (round 109), and data frames stay without a completion. `host_cap` is
+  the one difference that touches both. To be confirmed on the phone.
+
+**What followed the loss**
+
+- The next join waited 2 s after `WLC_SET_SSID`, as every ioctl does.
+  Meanwhile the network gave up on message 2 (reason 15), and iOS was
+  told that the passphrase was wrong.
+- The firmware was also trying to join again by itself.
+- Later scans heard 3 to 5 networks or none by turns, then none at all.
+  A firmware short of packets would look like that; not proven.
+
+**Round 115 (mode 26 only)**
+
+- DHD's `host_cap` (`b2l_wifi_hostcap=0` leaves it out again).
+- Best effort (tid 0) instead of voice (tid 7) for every frame, and the
+  radio's power saving off (`WLC_SET_PM` 0), both as ios-b1lte has them.
+- Completion items are read only once whole (epoch and XOR).
+- A slot is tied to its own completion. If none comes for 500 ms and the
+  firmware has taken every frame, the slots are used again. If it takes
+  nothing for 10 s the link is given up and joined again.
+- Settings are waited for only until their answer: a join took 35 s.
+  Scan results are read every 20 ms instead of after 2 s.
+- Up to three tries a join, the second and third on every channel.
+  `WLC_DISASSOC` also when the network let us go.
+- "Wrong passphrase" only when no message 3 comes in the half second
+  after message 2, and never for a passphrase that joined this boot.
+- Three scans in a row that hear nothing: the packet pools and counters
+  go to the log once, and the radio is taken down and up.
+- To look at in the log: `mode 26: no transmit completion`, `completed`
+  and `given up on` in the 60 s lines, `three scans in a row`.
