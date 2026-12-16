@@ -53,7 +53,6 @@ jobs:
     timeout-minutes: 90
     env:
       B2L_KERNEL_ONLY: '1'
-      BUILD_JOBS: '2'
       BUILD_MEMORY_BYTES: '6442450944'
       # S10 port: compiler cache kept between runs (scripts/build-kernel.sh).
       B2L_CCACHE: '1'
@@ -61,8 +60,6 @@ jobs:
       CCACHE_MAXSIZE: 2G
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime,time_macros
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -115,43 +112,40 @@ jobs:
           key: b2l-ccache-${{ inputs.runner == 'macos-26-intel' && 'intel-' || '' }}v1-${{ github.sha }}
           restore-keys: b2l-ccache-${{ inputs.runner == 'macos-26-intel' && 'intel-' || '' }}v1-
           path: out/ci-env/ccache
-      # On the Intel Mac (14 Dec 2026) Homebrew was still installing ccache after 70 minutes and the job ran out of
-      # time: 5 minutes at most, then the build goes on without it (scripts/build-kernel.sh).
+      # The project's own macOS build, pinned. From Homebrew it never installed on the Intel Mac: it was still building
+      # its dependencies after 70 minutes (14 Dec 2026), so every kernel file was compiled again in every run. Without
+      # it the build goes on (scripts/build-kernel.sh).
       - name: Install ccache
         shell: bash
-        timeout-minutes: 5
+        timeout-minutes: 3
         continue-on-error: true
-        run: brew install ccache || echo 'ccache unavailable; building without it'
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ccache"
+          mkdir -p "$dir"
+          curl --fail --silent --show-error --location --retry 3 --output "$dir/ccache.tar.gz" \
+            https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  $dir/ccache.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$dir/ccache.tar.gz" -C "$dir"
+          tool="$(find "$dir" -name ccache -type f)"
+          "$tool" --version > "$dir/version.txt"
+          head -1 "$dir/version.txt"
+          dirname "$tool" >> "$GITHUB_PATH"
+      # The tests run beside the compilation (scripts/ci/host-tests.sh); one that fails stops it.
       - name: Validate storage boundaries and build XNU
         shell: bash
         run: |
           set -o pipefail
-          python3 tests/test_ufs_disk.py xnu --overlay
-          python3 tests/test_boot_policy.py xnu
-          python3 tests/test_early_console.py xnu
-          python3 tests/test_platform_error.py xnu
-          python3 tests/test_acpm_diagnostics.py
-          python3 tests/test_rtc.py
-          python3 tests/test_wifi_diagnostics.py
-          python3 tests/test_wifi_gen1.py
-          python3 tests/test_wifi_sta.py
-          python3 tests/test_wifi_scan_results.py
-          python3 tests/test_sha1_provider.py
-          python3 tests/test_panic_log.py
-          python3 tests/test_wifi_erom.py
-          python3 tests/test_wifi_crypto.py
-          python3 tests/test_boot_payload.py
-          python3 tests/test_fb_timing.py
-          python3 tests/test_platform_uuid.py
-          python3 tests/test_battery_model.py
-          python3 tests/test_torch_model.py
-          python3 tests/test_power.py
-          python3 tests/test-input-poll.py
-          bash scripts/test-native-cache.sh
-          python3 tests/test-native-cache-workers.py
-          python3 tests/test_native_cache_interactive.py
-          bash scripts/test-ufs-transport.sh
-          bash scripts/ci/kernel.sh build 2>&1 | tee -a out/ci-logs/kernel.log
+          export BUILD_JOBS="$(sysctl -n hw.logicalcpu)"
+          echo "cores: $BUILD_JOBS, memory: $(($(sysctl -n hw.memsize) / 1073741824)) GB"
+          bash scripts/ci/host-tests.sh & tests=$!
+          { bash scripts/ci/kernel.sh build 2>&1 | tee -a out/ci-logs/kernel.log; } & build=$!
+          if ! wait "$tests"; then
+            echo '##[error]The build is stopped: a test failed (above).'
+            pkill make || true
+            exit 1
+          fi
+          wait "$build"
       - name: Save compiler cache
         if: always()
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
