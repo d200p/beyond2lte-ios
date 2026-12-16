@@ -21,9 +21,11 @@ PRE = r'''
 #define ENOMEM 12
 #define EBUSY 16
 #define EINVAL 22
+#undef USER_ADDR_NULL                  /* (macOS's own headers have it) */
 #define USER_ADDR_NULL 0
 #define Z_WAITOK 0
 #define Z_ZERO 1
+#undef bzero
 #define bzero(p, n) memset((p), 0, (n))
 #define LCK_GRP_DECLARE(n, s) int n __attribute__((unused))
 #define LCK_MTX_DECLARE(n, g) struct { int held; } n
