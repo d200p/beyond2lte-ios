@@ -480,6 +480,8 @@ static uint64_t flush_failures;
 static int last_error;
 void b2l_log_append(char c){b2l_log_ring_append(&console_ring,(uint8_t)c);}
 void b2l_log_append_bytes(const void*p,size_t n){b2l_log_ring_append_bytes(&console_ring,p,n);}
+uint64_t b2l_log_console_end(void){return b2l_log_ring_end(&console_ring);}
+int b2l_log_console_read(uint64_t position,uint8_t*byte){return b2l_log_ring_read(&console_ring,position,byte);}
 static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
 {
     unsigned reports=0,ticks=0;

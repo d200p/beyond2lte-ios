@@ -5,8 +5,9 @@
 #include <stdint.h>
 #define B2L_AKS_MAX_SCALARS 4u
 #define B2L_AKS_MAX_STRUCTURE 256u
-/* Volatile, no-passcode development state only. No SEP, encryption, key wrapping
- * or persistent keybag representation is implemented by this service. */
+/* Volatile, no-passcode development state only. No SEP, no encryption, no
+ * persistent keybag: selectors 10 and 11 hand the keychain its keys back in a
+ * reversible form that protects nothing (b2l_aks_core.c). */
 struct b2l_aks_client { uint8_t opened,closed; };
 struct b2l_aks_call {
     uint32_t selector;

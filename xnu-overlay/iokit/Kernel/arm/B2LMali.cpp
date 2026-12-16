@@ -354,6 +354,7 @@ private:
 	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
 	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out);
 	void jobDrain();
+	bool queueIdle(uint64_t milliseconds, uint64_t *waitedNS);
 	IOReturn clientBegin(bool draw);
 	void clientEnd(bool draw, void *owner);
 public:
@@ -1422,6 +1423,9 @@ B2LMali::runtimeEnd()
 			bos[i].memory->complete();
 			OSSafeReleaseNULL(bos[i].memory);
 		}
+		if (bos[i].surface != NULL) {
+			OSDecrementAtomic(&bos[i].surface->gpuImports);
+		}
 		OSSafeReleaseNULL(bos[i].surface);
 		bzero(&bos[i], sizeof(bos[i]));
 	}
@@ -1962,6 +1966,7 @@ B2LMali::boDrop(struct b2l_mali_bo *bo)
 	bo->memory->complete();
 	OSSafeReleaseNULL(bo->memory);
 	if (bo->surface != NULL) {
+		OSDecrementAtomic(&bo->surface->gpuImports);
 		OSSafeReleaseNULL(bo->surface);
 		boSurfaces--;
 	}
@@ -2078,6 +2083,7 @@ B2LMali::boImport(void *owner, uint32_t id, uint64_t *out)
 	bo->resident = bytes;
 	bo->flags = B2L_MALI_BO_NOEXEC;
 	bo->surface = surface;          /* keeps b2l_surface_copy's reference */
+	OSIncrementAtomic(&surface->gpuImports);
 	boSurfaces++;
 	out[0] = index + 1;
 	out[1] = base;
@@ -2385,6 +2391,29 @@ B2LMali::jobDrain()
 	}
 }
 
+/* Round 115: what a surface's lock waits for (b2l_surface_gpu_wait, B2LSurface.cpp). */
+bool
+B2LMali::queueIdle(uint64_t milliseconds, uint64_t *waitedNS)
+{
+	*waitedNS = 0;
+	if (!asyncJobs) {
+		return true;            /* a submit that runs its chain itself is over when it returns */
+	}
+	IOLockLock(queueLock);
+	const uint64_t last = queuedSeq;
+	const bool busy = doneSeq < last;
+	IOLockUnlock(queueLock);
+	if (!busy) {
+		return true;
+	}
+	const uint64_t begin = nowNS();
+	uint64_t out[3] = { 0, 0, 0 };
+	jobWait(last, milliseconds * 1000, out);
+	const uint64_t waited = nowNS() - begin;
+	*waitedNS = waited ? waited : 1;
+	return out[0] >= last;
+}
+
 void
 B2LMali::clientEnd(bool draw, void *owner)
 {
@@ -2623,6 +2652,14 @@ b2l_pmic_power_off_prepare(void)
 	if (mali != NULL) {
 		mali->pmicPowerOffPrepare();
 	}
+}
+
+bool
+b2l_mali_queue_idle(uint64_t milliseconds, uint64_t *waitedNS)
+{
+	B2LMali *mali = gB2LMaliPresent;
+	*waitedNS = 0;
+	return mali == NULL || mali->queueIdle(milliseconds, waitedNS);
 }
 
 extern "C" int

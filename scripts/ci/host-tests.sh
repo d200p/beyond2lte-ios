@@ -33,6 +33,9 @@ python3 tests/test_wifi_sta.py
 python3 tests/test_wifi_scan_results.py
 python3 tests/test_sha1_provider.py
 python3 tests/test_panic_log.py
+python3 tests/test_aks_core.py
+python3 tests/test_backlight_model.py
+python3 tests/test_usb_gadget.py
 python3 tests/test_wifi_erom.py
 python3 tests/test_wifi_crypto.py
 python3 tests/test_boot_payload.py

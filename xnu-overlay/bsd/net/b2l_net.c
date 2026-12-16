@@ -34,8 +34,12 @@
 #include <net/if_var.h>
 #include <net/kpi_interface.h>
 #include <netinet/in.h>
+#include <pexpert/pexpert.h>
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/proc.h>
+#include <sys/proc_internal.h>
+#include <sys/signalvar.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
@@ -212,6 +216,39 @@ b2l_net_input(const uint8_t *frame, unsigned length)
 	ifnet_input(b2l_net_ifp, packet, &stats);
 }
 
+/*
+ * Round 115. geod loads its resource manifest once, when it starts, which is before Wi-Fi has an address; it fails
+ * and is not tried again, so Maps and Weather get instant failures all day. Once the interface has its first IPv4
+ * address the running geod is ended, and launchd starts it again when someone asks for it, with the network there.
+ * As malthiscode/ios-b1lte does (B1L-0210, its drivers/wifi/b2l_hakios_net.c, APSL 2.0). Boot argument
+ * b2l_geod_restart=0 leaves it alone.
+ */
+static int
+b2l_net_end_geod(proc_t p, __unused void *arg)
+{
+	if (strncmp(proc_best_name(p), "geod", sizeof("geod")) == 0) {
+		printf("B2L NET: first IPv4 address: geod %d ended, launchd starts it again with the network up\n", proc_pid(p));
+		psignal(p, SIGKILL);
+	}
+	return PROC_RETURNED;
+}
+
+static void
+b2l_net_first_address(void)
+{
+	static int done;
+	int on = 1;
+
+	if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) {
+		return;
+	}
+	PE_parse_boot_argn("b2l_geod_restart", &on, sizeof(on));
+	printf("B2L NET: en0 has its first IPv4 address\n");   /* that it has one, never which */
+	if (on) {
+		proc_iterate(PROC_ALLPROCLIST, b2l_net_end_geod, NULL, NULL, NULL);
+	}
+}
+
 static errno_t
 b2l_net_ioctl(ifnet_t ifp, u_long command, void *data)
 {
@@ -224,6 +261,15 @@ b2l_net_ioctl(ifnet_t ifp, u_long command, void *data)
 	switch (command) {
 	case SIOCSIFADDR:
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+		if (b2l_net_wireless && data != NULL && ifaddr_address_family((ifaddr_t)data) == AF_INET) {
+			struct sockaddr_in in4;
+			bzero(&in4, sizeof(in4));
+			/* 169.254/16 is what iOS gives itself when DHCP got no answer: not yet a network */
+			if (ifaddr_address((ifaddr_t)data, (struct sockaddr *)&in4, sizeof(in4)) == 0 &&
+			    !IN_LINKLOCAL(ntohl(in4.sin_addr.s_addr))) {
+				b2l_net_first_address();
+			}
+		}
 		break;
 	case SIOCSIFFLAGS:
 		/* IFF_RUNNING follows IFF_UP. The link's state is reported through the media status instead. */

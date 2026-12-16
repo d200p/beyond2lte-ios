@@ -48,6 +48,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSUnserialize.h>
+#include <pexpert/pexpert.h>
 #include <sys/proc.h>
 
 #include "B2LMemoryIO.h"
@@ -1377,14 +1378,65 @@ IOSurfaceRootUserClient::metadata(uint32_t selector, IOExternalMethodArguments *
 }
 /* END B2L SURFACE METADATA */
 
+/*
+ * Round 115: a lock waits for the GPU, as iOS's own kernel and HakiOS's do
+ * (malthiscode/ios-b1lte, fix "IOSurface locks wait for the GPU", B1L-0476:
+ * its icons came out striped, rows from two pictures). Since boot 97 a submit
+ * returns before its job chain has run, so a process could redraw or read a
+ * surface the GPU was still reading or drawing: one candidate for the clock
+ * and the status bar that show up in pieces. The queue does not know which
+ * surfaces a chain uses, so a surface Mesa has imported waits for all that is
+ * queued at this moment; one it has not waits for nothing. Boot argument
+ * b2l_surface_wait=0 turns it off, =N caps the wait at N ms (default 100).
+ */
+static void
+b2l_surface_gpu_wait(B2LSurface *s, bool readOnly)
+{
+	static int limit = -1;
+	static uint64_t locks, waits, waitNS, longestNS, lateLocks, readWaits;
+	if (s->gpuImports == 0) {
+		return;
+	}
+	if (limit < 0) {
+		int ms = 100;
+		PE_parse_boot_argn("b2l_surface_wait", &ms, sizeof(ms));
+		limit = ms < 0 ? 0 : ms > 1000 ? 1000 : ms;
+	}
+	if (limit == 0) {
+		return;
+	}
+	uint64_t waited = 0;
+	const bool idle = b2l_mali_queue_idle((uint64_t)limit, &waited);
+	const uint64_t n = __atomic_add_fetch(&locks, 1, __ATOMIC_RELAXED);
+	if (waited != 0) {
+		__atomic_fetch_add(&waits, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&waitNS, waited, __ATOMIC_RELAXED);
+		if (readOnly) {
+			__atomic_fetch_add(&readWaits, 1, __ATOMIC_RELAXED);
+		}
+		if (waited > __atomic_load_n(&longestNS, __ATOMIC_RELAXED)) {
+			__atomic_store_n(&longestNS, waited, __ATOMIC_RELAXED);
+		}
+	}
+	if (!idle) {
+		__atomic_fetch_add(&lateLocks, 1, __ATOMIC_RELAXED);
+	}
+	if (n == 1 || n % 2000 == 0) {
+		b2l_diag_record("B2L SURF WAIT: %llu locks of surfaces the GPU has: %llu waited for it (%llu to read), "
+		    "%llu ms in all, longest %llu us, %llu went on after %d ms\n", n, waits, readWaits, waitNS / 1000000,
+		    longestNS / 1000, lateLocks, limit);
+	}
+}
+
 IOReturn
-IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
+IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
     void *, void *, void *)
 {
 	B2LSurface *s = b2l_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
 	if (s == NULL) {
 		return kIOReturnNotFound;
 	}
+	b2l_surface_gpu_wait(s, ((uintptr_t)options & kIOSurfaceLockReadOnly) != 0);
 	b2l_surface_cpu_access(s);      /* the client reads what the GPU wrote */
 	IOReturn ret = b2l_surface_seed_out(s, seedOut, false);
 	s->release();

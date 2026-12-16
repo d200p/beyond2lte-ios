@@ -11,4 +11,8 @@ int b2l_log_start(const struct b2l_log_sink *sink);
  * still holds: 0 when it is on disk, not 0 when the log never started or a write failed. */
 void b2l_log_set_panic_sink(const struct b2l_log_sink *sink);
 int b2l_log_panic_flush(void);
+/* Round 115: the same console for another reader (the USB serial port): the place after its last byte, and the byte at
+ * a place, 0 when it is not there (overwritten, dropped, or not written yet). */
+uint64_t b2l_log_console_end(void);
+int b2l_log_console_read(uint64_t position,uint8_t*byte);
 #endif

@@ -480,9 +480,9 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * (b2l_torch=2); from round 101 the bus and the chip are only
                  * read, so the LED does not light at every boot (B2LTorch.cpp). */
                 "b2l_torch=1 "
-                /* Round 101: the USB port in iOS, step 1: what the boot left,
-                 * read only (B2LUSB.cpp). */
-                "b2l_usb=1 "
+                /* Round 115: the USB port in iOS as a serial port with the
+                 * log and a small console (bsd/dev/b2l_usb_gadget.c); 0 off. */
+                "b2l_usb=5 "
                 /* S10 port: no b2l_recovery_after any more (boot 85, the
                  * user's request): the phone stays in iOS; both volume keys
                  * held for 3 s sync the log and restart into TWRP

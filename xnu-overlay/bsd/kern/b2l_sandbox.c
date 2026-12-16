@@ -153,10 +153,17 @@ b2l_sandbox_launch(proc_t process, pid_t parent __unused, pid_t responsible __un
     return 0;
 }
 
+/* Round 115 (B2LBacklight.h): the brightness service goes when backboardd does. */
+extern void b2l_backlight_backboardd_ended(void);
+
 static void
 b2l_sandbox_process_exit(proc_t process)
 {
     b2l_sandbox_container_forget(proc_uniqueid(process));
+    /* launchd's own one: the Metal tests start children of the same name (userspace/b2l-gpu.c) */
+    if (proc_ppid(process) == 1 && strncmp(proc_best_name(process), "backboardd", sizeof("backboardd")) == 0) {
+        b2l_backlight_backboardd_ended();
+    }
     b2l_extension_process_exit(process);
 }
 

@@ -203,6 +203,23 @@ public:
 	bool dcsWrite(const uint8_t *data, uint32_t length);
 	unsigned panelOn(void);
 	unsigned panelOff(void);
+	/* Round 115: the brightness slider (B2LBacklight.h). fPanelLock: one user of
+	 * the command path at a time, the display's on and off or a fade's step;
+	 * taken before fLock. fAorWanted: the level to send again after a wake, 0
+	 * while the panel still has the boot loader's. */
+	IOLock       *fPanelLock;
+	uint32_t      fAorWanted;
+	IOLock       *fBrightLock;
+	uint32_t      fBrightNits, fBrightAsked;
+	bool          fBrightLive;
+	void brightnessStart(void);
+	void brightnessAsk(uint32_t nits16, bool live);
+	void brightnessRun(void);
+	static void brightnessMain(void *owner, wait_result_t result);
+	uint32_t aorRead(void);
+	bool aorPackets(uint32_t aor);
+	int aorWrite(uint32_t aor, bool verify);
+	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 	/* S10: stripes from the second wake on (boots 33-36). DSIM 0x000-0x0fc and
 	 * DECON 0x000-0x0fc, 0x200-0x27c as the boot chain left them; at every
 	 * display change the words that differ are logged. Reads only, and not
@@ -285,6 +302,10 @@ public:
 
 OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
 
+/* Level-2 key of the panel's command set: the brightness is behind it too. */
+static const uint8_t kPanelKey2On[] = { 0xf0, 0x5a, 0x5a }, kPanelKey2Off[] = { 0xf0, 0xa5, 0xa5 };
+#include "B2LBacklight.h"
+
 bool
 AppleCLCD::start(IOService *provider)
 {
@@ -304,11 +325,12 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	fLock = IOLockAlloc();
+	fPanelLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
 	fSurface = b2l_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, B2L_FB_FORMAT_BGRA);
 	fPanelPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
 	fWorkLoop = IOWorkLoop::workLoop();
-	if (fLock == NULL || fClients == NULL || fPanelPixels == 0 || fWorkLoop == NULL) {
+	if (fLock == NULL || fPanelLock == NULL || fClients == NULL || fPanelPixels == 0 || fWorkLoop == NULL) {
 		IOLog("B2L FB: setup failed\n");
 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
 		OSSafeReleaseNULL(fWorkLoop);
@@ -436,6 +458,7 @@ AppleCLCD::start(IOService *provider)
 	setProperty("external", false);
 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
 	registerService();
+	brightnessStart();
 	IOLog("B2L FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
 	return true;
@@ -702,7 +725,17 @@ b2l_fb_panel_off_now(void)
 void
 AppleCLCD::blankWorker(thread_call_param_t owner, thread_call_param_t unused __unused)
 {
-	((AppleCLCD *)owner)->applyBlank();
+	AppleCLCD *fb = (AppleCLCD *)owner;
+	IOLockLock(fb->fPanelLock);     /* a fade's step ends first */
+	fb->applyBlank();
+	IOLockUnlock(fb->fPanelLock);
+}
+
+/* Round 115: backboardd also sets IOMFBBrightnessLevel on the display itself. */
+IOReturn
+AppleCLCD::setProperties(OSObject *properties __unused)
+{
+	return kIOReturnSuccess;
 }
 
 /*
@@ -781,7 +814,6 @@ AppleCLCD::dcsWrite(const uint8_t *data, uint32_t length)
  * not resent. Returns the number of packets that went out.
  */
 static const uint8_t kPanelKey1On[] = { 0x9f, 0xa5, 0xa5 }, kPanelKey1Off[] = { 0x9f, 0x5a, 0x5a };
-static const uint8_t kPanelKey2On[] = { 0xf0, 0x5a, 0x5a }, kPanelKey2Off[] = { 0xf0, 0xa5, 0xa5 };
 static const uint8_t kPanelKey3On[] = { 0xfc, 0x5a, 0x5a }, kPanelKey3Off[] = { 0xfc, 0xa5, 0xa5 };
 static const uint8_t kPanelDscOn[] = { 0x01 };
 static const uint8_t kPanelPps[128] = {          /* 1440x3040, slices 720x40 */
@@ -1026,6 +1058,10 @@ AppleCLCD::applyBlank(void)
 			}
 		}
 		fPanelAsleep = false;
+		if (fAorWanted != 0) {
+			const bool level = aorPackets(fAorWanted);      /* frames are still held */
+			b2l_diag_record("B2L BACKLIGHT: AOR %04x sent again after the wake%s\n", fAorWanted, level ? "" : ": FAILED");
+		}
 		panelRead("lit", false);
 		bool held = holdFrames(false);
 		b2l_diag_record("B2L FB: DCS sleep out + display on %s, frames %s\n", done ? "sent" : "FAILED",

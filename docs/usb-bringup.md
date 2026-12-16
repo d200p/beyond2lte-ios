@@ -27,23 +27,53 @@ Scion runs the S9's port as a USB serial console. Its code
 - `hakios.dwc3.c`: a device-neutral DWC3 gadget presenting a CDC-ACM serial
   port.
 
+malthiscode/ios-b1lte runs the same console on another Galaxy S10, from
+Jesvi-iOS's copy of Scion's driver (`drivers/usb`, APSL 2.0). Round 115 takes
+its parts from there.
+
 ## Steps
 
-1. **Look.** `b2l_usb=1`, round 101. Writes nothing. It reads, in order:
+`b2l_usb=N` does the first N, each said in the log (`B2L USB:`); 0 nothing.
+
+1. **Look.** Writes nothing. It reads, in order:
    - the power domain;
    - the clocks, only when the domain is on;
-   - USBCON and the DWC3 (GSNPSID, GCTL, GSTS, the PHY configuration, DCFG,
-     DCTL, DSTS), only when their clocks are on.
+   - USBCON and the DWC3, only when their clocks are on.
 
    A block that is off is never touched.
 2. **The PHY:** out of isolation, the S10's sequence, high speed only.
-3. **The controller as a device:** a serial console (Windows shows a COM
-   port) for the log and a few commands.
-4. **Later:** an adb interface on the same controller.
+3. **The controller** reset and set up as a device, its pull-up off.
+4. **The pull-up:** the PC sees a device (1209:0001) and asks.
+5. **The serial port:** the log goes out, the console takes lines.
+6. **Later:** an adb interface on the same controller.
 
-## Boot 101: the block is off
+## Boot 101 was read wrongly
 
-pd-fsys0a read `config 0x1 status 0x1`: the power domain is off at boot,
-and the PHY is isolated (0x72C bit 0 clear). Step 1 rightly read nothing
-else. Step 2 has to switch the domain on first, as Linux's exynos-pd does,
-before any clock or PHY register.
+pd-fsys0a read `config 0x1 status 0x1`, and round 101 took that for off: it
+wanted all four low bits of the status. Only bit 0 says on (Samsung's
+flexpmu_cal_local_exynos9820.h, read for facts; ios-b1lte made the same
+mistake, B1L-0374, and found it, B1L-0375). The domain is on at boot and
+nothing has to be switched.
+
+## Round 115: the serial port (b2l_usb=5)
+
+- `bsd/dev/b2l_usb_gadget.c`: the PHY, the DWC3, endpoint 0, the port.
+- `bsd/dev/b2l_usb_acm.h`: the descriptors and the requests.
+- `bsd/dev/b2l_usb_log.h`: the place in the console's ring. The first PC to
+  open the port gets the log from the kernel's first line (the last 4 MB).
+- `scripts/usb-console.ps1`: the reader for Windows, which needs no driver
+  (usbser.sys).
+
+Console: `help`, `stat`, `uptime`, `log`, `ps`, `sysctl NAME` (read only),
+`usb [restart | drop MS | watch on|off]`, `recovery` (syncs the log and
+restarts into TWRP). It cannot write files, signal processes or set anything.
+Whoever plugs the phone into a PC can read its log, which by this port's rule
+has no network name, address or key in it.
+
+Nothing is written to the MAX77705, whose USB switch the boot leaves as it is.
+In ios-b1lte the PC saw the phone only after the cable was plugged in again;
+the link restarts by itself up to five times for that case.
+
+`tests/test_usb_gadget.py` runs the whole driver against a pretended controller
+and a pretended PC: the steps, a block that is off, Windows' requests, the log
+sent whole and sent again, a replug, a stuck link.
