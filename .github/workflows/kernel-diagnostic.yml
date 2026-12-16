@@ -3,6 +3,11 @@ name: S10 / S10+ XNU build
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: Mac that builds the kernel (macos-26-intel when no arm64 one is given)
+        type: choice
+        options: [xcode-27, macos-26-intel]
+        default: xcode-27
       device:
         description: Target board (the kernel is shared; firmware and BOOT image are per board)
         type: choice
@@ -42,9 +47,9 @@ concurrency:
 jobs:
   kernel:
     if: inputs.component == 'all' || inputs.component == 'kernel'
-    # Round 111: no arm64 Mac was given (xcode-27 twice, macos-26 twice: "capacity constraints", 14 Dec 2026);
-    # Intel Macs have their own queue. The kernel is built for the phone (arm64) either way.
-    runs-on: macos-26-intel
+    # xcode-27 is an arm64 Mac, the one used up to round 110. On 14 Dec 2026 none was given ("capacity constraints"),
+    # so rounds 111 to 113 used macos-26-intel, which has its own queue. The kernel is built for the phone either way.
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     env:
       B2L_KERNEL_ONLY: '1'
@@ -66,7 +71,7 @@ jobs:
         id: headers
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          key: b2l-macos26-intel-kdk25F71-xnuac9718fb-headers-v1
+          key: b2l-${{ inputs.runner == 'macos-26-intel' && 'macos26-intel' || 'xcode27' }}-kdk25F71-xnuac9718fb-headers-v1
           path: |
             out/ci-env/deps
             out/ci-env/kdk/System/Library/Frameworks
@@ -98,7 +103,7 @@ jobs:
         if: steps.headers.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          key: b2l-macos26-intel-kdk25F71-xnuac9718fb-headers-v1
+          key: b2l-${{ inputs.runner == 'macos-26-intel' && 'macos26-intel' || 'xcode27' }}-kdk25F71-xnuac9718fb-headers-v1
           path: |
             out/ci-env/deps
             out/ci-env/kdk/System/Library/Frameworks
@@ -107,8 +112,8 @@ jobs:
       - name: Restore compiler cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          key: b2l-ccache-intel-v1-${{ github.sha }}
-          restore-keys: b2l-ccache-intel-v1-
+          key: b2l-ccache-${{ inputs.runner == 'macos-26-intel' && 'intel-' || '' }}v1-${{ github.sha }}
+          restore-keys: b2l-ccache-${{ inputs.runner == 'macos-26-intel' && 'intel-' || '' }}v1-
           path: out/ci-env/ccache
       # On the Intel Mac (14 Dec 2026) Homebrew was still installing ccache after 70 minutes and the job ran out of
       # time: 5 minutes at most, then the build goes on without it (scripts/build-kernel.sh).
@@ -151,7 +156,7 @@ jobs:
         if: always()
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          key: b2l-ccache-intel-v1-${{ github.sha }}
+          key: b2l-ccache-${{ inputs.runner == 'macos-26-intel' && 'intel-' || '' }}v1-${{ github.sha }}
           path: out/ci-env/ccache
       - name: Upload diagnostic reports
         if: always()
