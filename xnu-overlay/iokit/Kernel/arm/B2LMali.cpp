@@ -354,10 +354,10 @@ private:
 	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
 	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out);
 	void jobDrain();
-	bool queueIdle(uint64_t milliseconds, uint64_t *waitedNS);
 	IOReturn clientBegin(bool draw);
 	void clientEnd(bool draw, void *owner);
 public:
+	bool queueIdle(uint64_t milliseconds, uint64_t *waitedNS);
 	int presentScaled(uint32_t source_id, uint32_t panel_id, uint32_t width, uint32_t height, uint64_t *gpu_ns);
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 };
