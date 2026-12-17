@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 5
+#define B2L_MTL_API_VERSION 6
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -320,6 +320,14 @@ struct b2l_mtl_api {
 	 * the buffer's contents from now on (the CPU reads and writes it there);
 	 * the GPU's copy is brought in step before each command buffer using it. */
 	void (*buffer_share)(struct b2l_mtl_buffer *buffer, const void *bytes);
+
+	/* Version 6 (round 116). newBufferWithBytesNoCopy: the caller's memory is
+	 * the buffer's contents from the start, and the GPU gets a copy only when
+	 * it first uses the buffer as one (vertices, constants, storage, indices,
+	 * a copy or a fill). A linear texture on it (texture_from_buffer) reads the
+	 * caller's memory. NULL with the reason. */
+	struct b2l_mtl_buffer *(*buffer_new_shared)(struct b2l_mtl_device *device, uint64_t length, const void *bytes,
+	    char *why, size_t why_size);
 };
 
 /* The table, or NULL if this library does not have that version. */

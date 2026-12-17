@@ -138,7 +138,11 @@ extern "C" pmap_t get_task_pmap(task_t task);
 #define B2L_GPU_MEM_RED        0xffff0000u
 #define B2L_GPU_MEM_HALF_WHITE 0xff80ff80u     /* 0.5 white over green */
 
-#define B2L_RT_TABLES          1024
+/* Round 116 (boot 115): up to 3072 tables (12 MiB, about 6 GiB of 4 KiB
+ * mappings) for the BO range's second window; 2048, then 1024 when that much
+ * contiguous memory is not there (runtimeBegin). */
+#define B2L_RT_TABLES          3072
+#define B2L_RT_TABLES_LEAST    1024
 #define B2L_RT_HEAP_BYTES      (32u << 20)
 #define B2L_RT_HEAP_VA         0x40000000ull
 #define B2L_RT_BUFFER_VA       0x80000000ull
@@ -159,9 +163,43 @@ extern "C" pmap_t get_task_pmap(task_t task);
 #define B2L_MALI_LOCK_MIN_LOG2 15              /* the smallest region AS LOCK takes */
 #define B2L_RT_BO_VA           0xa0000000ull   /* buffer objects: after the draw client's buffers, */
 #define B2L_RT_BO_END          0x100000000ull  /* under 4 GiB like Linux panfrost's range */
-#define B2L_RT_BO_PAGES        ((B2L_RT_BO_END - B2L_RT_BO_VA) >> 12)
-#define B2L_RT_BO_LIMIT        (1024ull << 20) /* resident bytes of all buffer objects (boot 90: 768 MiB ran out under Metal) */
+/*
+ * Round 116 (boot 115): after Safari and a video, backboardd held 813-860 MB
+ * in 2300 objects, 223 MB of surfaces were imported, and the 1.5 GiB above
+ * had no hole for a 7 MB texture: more than 8800 creates were refused and the
+ * animations drew with textures missing (the app's picture in tiles, the home
+ * screen zoomed out). A second window after the surfaces' slots takes data
+ * objects and imports when the first has no room; code and heap objects stay
+ * in the first (a blend shader shares its fragment shader's upper 32 bits, and
+ * the tiler heap was only ever tried there). The MMU takes 48-bit addresses
+ * (B2L_MALI_AS_TRANSCFG) and the surfaces already live above 4 GiB.
+ */
+#define B2L_RT_BO_HIGH_VA      0x200000000ull  /* B2L_RT_SURFACE_VA + B2L_RT_SLOTS << B2L_RT_SLOT_LOG2 */
+#define B2L_RT_BO_HIGH_END     0x280000000ull  /* 2 GiB */
+#define B2L_RT_BO_LOW_PAGES    ((B2L_RT_BO_END - B2L_RT_BO_VA) >> 12)
+#define B2L_RT_BO_PAGES        (B2L_RT_BO_LOW_PAGES + ((B2L_RT_BO_HIGH_END - B2L_RT_BO_HIGH_VA) >> 12))
+/* resident bytes of all buffer objects (boot 90: 768 MiB ran out under Metal; boot 115: 946 of 1024 MiB used) */
+#define B2L_RT_BO_LIMIT        (1536ull << 20)
 #define B2L_RT_BO_CODE_PAGES   4096            /* executable objects stay inside 16 MiB */
+static_assert(B2L_RT_BO_HIGH_VA >= B2L_RT_SURFACE_VA + ((uint64_t)B2L_RT_SLOTS << B2L_RT_SLOT_LOG2),
+    "the second BO window must not overlap the surfaces' slots");
+static_assert(B2L_RT_BO_LOW_PAGES % B2L_RT_BO_CODE_PAGES == 0 && (B2L_RT_BO_HIGH_VA & 0x1fffff) == 0,
+    "both BO windows keep the 2 MiB and 16 MiB alignments of their page numbers");
+
+/* A page number of the BO range and its GPU address: the first window, then the second. */
+static inline uint64_t
+b2l_bo_page_va(uint64_t page)
+{
+	return page < B2L_RT_BO_LOW_PAGES ? B2L_RT_BO_VA + (page << 12) :
+	       B2L_RT_BO_HIGH_VA + ((page - B2L_RT_BO_LOW_PAGES) << 12);
+}
+
+static inline uint64_t
+b2l_bo_va_page(uint64_t va)
+{
+	return va < B2L_RT_BO_END ? (va - B2L_RT_BO_VA) >> 12 :
+	       B2L_RT_BO_LOW_PAGES + ((va - B2L_RT_BO_HIGH_VA) >> 12);
+}
 #define B2L_GPU_BOOST_KHZ      433000          /* the stock tree's sustainable level */
 #define B2L_GPU_UNGUARDED_KHZ  325000          /* the most without a temperature */
 #define B2L_GPU_MAX_KHZ        702000
@@ -315,7 +353,10 @@ private:
 	unsigned clients;
 	bool drawOpen;
 	void readProps();
-	bool boReserve(uint64_t pages, bool exec, uint64_t *first);
+	bool boReserve(uint64_t pages, bool exec, bool high, uint64_t *first);
+	bool boReserveIn(uint64_t pages, bool exec, uint64_t from, uint64_t to, uint64_t *first);
+	unsigned rtTables;                      /* round 116: the page tables runtimeBegin could get */
+	uint64_t boHighObjects, boHighBytes, boImportRefusals;
 	void boRelease(uint64_t first, uint64_t pages);
 	void flushRange(uint64_t va, uint64_t bytes);
 	void unmapRange(uint64_t va, uint64_t bytes);
@@ -914,16 +955,25 @@ B2LMali::runtimeBegin()
 	bzero(boPages, B2L_RT_BO_PAGES / 8);
 	boBytes = 0;
 
-	runtimeTables = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIOMemoryPhysicallyContiguous | kIODirectionInOut, B2L_RT_TABLES * 4096, B2L_GPU_ADDRESS_MASK);
+	/* Round 116: as many tables as contiguous memory allows, down to the 1024 of before. */
+	static const unsigned tries[3] = { B2L_RT_TABLES, 2048, B2L_RT_TABLES_LEAST };
+	OSSafeReleaseNULL(runtimeTables);
+	for (unsigned i = 0; i < 3 && runtimeTables == NULL; i++) {
+		rtTables = tries[i];
+		runtimeTables = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIOMemoryPhysicallyContiguous | kIODirectionInOut, rtTables * 4096, B2L_GPU_ADDRESS_MASK);
+	}
 	runtimeHeap = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut,
 	    B2L_RT_HEAP_BYTES, 4096);
 	if (runtimeTables == NULL || runtimeHeap == NULL) {
 		return false;
 	}
+	b2l_diag_record("B2L GPU BO: %u page tables (%u MiB contiguous), objects at 0x%llx-0x%llx then 0x%llx-0x%llx, "
+	    "at most %llu MiB resident\n", rtTables, rtTables / 256, B2L_RT_BO_VA, B2L_RT_BO_END, B2L_RT_BO_HIGH_VA,
+	    B2L_RT_BO_HIGH_END, B2L_RT_BO_LIMIT >> 20);
 	addr64_t tables_pa = runtimeTables->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
-	if (!tables_pa || length < B2L_RT_TABLES * 4096 ||
-	    !b2l_mali_pt_init(&pt, (uint64_t *)runtimeTables->getBytesNoCopy(), tables_pa, B2L_RT_TABLES) ||
+	if (!tables_pa || length < rtTables * 4096ull ||
+	    !b2l_mali_pt_init(&pt, (uint64_t *)runtimeTables->getBytesNoCopy(), tables_pa, rtTables) ||
 	    !mapMemory(runtimeHeap, B2L_RT_HEAP_VA, B2L_RT_HEAP_BYTES, false)) {
 		return false;
 	}
@@ -1775,19 +1825,39 @@ B2LMali::unmapRange(uint64_t va, uint64_t bytes)
 	flushRange(va, bytes);
 }
 
-/* First fit over the BO range. Executable objects must not cross 16 MiB (the
- * shader program counter); 2 MiB and larger ones start on 2 MiB. */
+/* First fit over the BO range's first window, then (high: data objects) its
+ * second. Executable objects must not cross 16 MiB (the shader program
+ * counter); 2 MiB and larger ones start on 2 MiB. */
 bool
-B2LMali::boReserve(uint64_t pages, bool exec, uint64_t *first)
+B2LMali::boReserve(uint64_t pages, bool exec, bool high, uint64_t *first)
+{
+	if (boReserveIn(pages, exec, 0, B2L_RT_BO_LOW_PAGES, first)) {
+		return true;
+	}
+	if (!high || exec || !boReserveIn(pages, false, B2L_RT_BO_LOW_PAGES, B2L_RT_BO_PAGES, first)) {
+		return false;
+	}
+	boHighObjects++;
+	boHighBytes += pages << 12;
+	if (boHighObjects == 1 || boHighObjects % 1000 == 0) {
+		b2l_diag_record("B2L GPU BO: the first window is full: object %llu of the second at 0x%llx (%llu KB), "
+		    "%llu MB placed there so far; page tables %u of %u\n", boHighObjects, b2l_bo_page_va(*first),
+		    pages << 2, boHighBytes >> 20, pt.used, pt.capacity);
+	}
+	return true;
+}
+
+bool
+B2LMali::boReserveIn(uint64_t pages, bool exec, uint64_t from, uint64_t to, uint64_t *first)
 {
 	const uint64_t align = !exec && pages >= 512 ? 512 : 1;
-	uint64_t start = 0;
+	uint64_t start = from;
 
-	if (pages == 0 || pages > B2L_RT_BO_PAGES || (exec && pages > B2L_RT_BO_CODE_PAGES)) {
+	if (pages == 0 || pages > to - from || (exec && pages > B2L_RT_BO_CODE_PAGES)) {
 		return false;
 	}
 	for (;;) {
-		while (start < B2L_RT_BO_PAGES && !(start & 63) && boPages[start >> 6] == ~0ull) {
+		while (start < to && !(start & 63) && boPages[start >> 6] == ~0ull) {
 			start += 64;    /* whole words in use */
 		}
 		start = (start + align - 1) & ~(align - 1);
@@ -1795,7 +1865,7 @@ B2LMali::boReserve(uint64_t pages, bool exec, uint64_t *first)
 			start = (start / B2L_RT_BO_CODE_PAGES + 1) * B2L_RT_BO_CODE_PAGES;
 			continue;
 		}
-		if (start + pages > B2L_RT_BO_PAGES) {
+		if (start + pages > to) {
 			return false;
 		}
 		uint64_t p = start, end = start + pages;
@@ -1861,7 +1931,7 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 		boRefused(owner, bytes, flags, "no free handle");
 		return kIOReturnNoResources;
 	}
-	if (!boReserve(bytes >> 12, exec, &first)) {
+	if (!boReserve(bytes >> 12, exec, !exec && !heap, &first)) {
 		boRefused(owner, bytes, flags, "no free GPU address range");
 		return kIOReturnNoSpace;
 	}
@@ -1874,7 +1944,7 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 	 */
 	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 	    kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache, resident, 4096);
-	uint64_t base = B2L_RT_BO_VA + (first << 12);
+	uint64_t base = b2l_bo_page_va(first);
 	if (memory == NULL || memory->prepare() != kIOReturnSuccess) {
 		OSSafeReleaseNULL(memory);
 		boRelease(first, bytes >> 12);
@@ -1949,9 +2019,10 @@ B2LMali::boRefused(void *owner, uint64_t bytes, uint64_t flags, const char *why)
 		}
 	}
 	b2l_diag_record("B2L GPU BO: create of %llu KB (flags 0x%llx) refused, %s (%llu so far): pid %d holds %llu MB "
-	    "in %u objects; all %llu MB of %llu MB in %u objects (peak %llu MB), %llu MB of surfaces imported\n",
+	    "in %u objects; all %llu MB of %llu MB in %u objects (peak %llu MB), %llu MB of surfaces imported; "
+	    "second window %llu objects, page tables %u of %u\n",
 	    bytes >> 10, flags, why, boRefusals, proc_selfpid(), mine >> 20, mineObjects, boBytes >> 20,
-	    (uint64_t)B2L_RT_BO_LIMIT >> 20, objects, boPeak >> 20, imported >> 20);
+	    (uint64_t)B2L_RT_BO_LIMIT >> 20, objects, boPeak >> 20, imported >> 20, boHighObjects, pt.used, pt.capacity);
 }
 
 /* A client mapping keeps the memory alive; the GPU loses it here. */
@@ -1959,7 +2030,7 @@ void
 B2LMali::boDrop(struct b2l_mali_bo *bo)
 {
 	unmapRange(bo->va, bo->resident);
-	boRelease((bo->va - B2L_RT_BO_VA) >> 12, bo->bytes >> 12);
+	boRelease(b2l_bo_va_page(bo->va), bo->bytes >> 12);
 	if (bo->surface == NULL) {
 		boBytes -= bo->resident;        /* imports never counted (boImport) */
 	}
@@ -2055,11 +2126,15 @@ B2LMali::boImport(void *owner, uint32_t id, uint64_t *out)
 		index++;
 	}
 	uint64_t first = 0;
-	if (index == B2L_MALI_MAX_BOS || !boReserve(bytes >> 12, false, &first)) {
+	if (index == B2L_MALI_MAX_BOS || !boReserve(bytes >> 12, false, true, &first)) {
+		/* Round 116: refused imports said nothing before. */
+		boImportRefusals++;
+		boRefused(owner, bytes, B2L_MALI_BO_NOEXEC, index == B2L_MALI_MAX_BOS ? "an import: no free handle" :
+		    "an import: no free GPU address range");
 		surface->release();
 		return kIOReturnNoSpace;
 	}
-	uint64_t base = B2L_RT_BO_VA + (first << 12);
+	uint64_t base = b2l_bo_page_va(first);
 	if (memory->prepare() != kIOReturnSuccess) {
 		boRelease(first, bytes >> 12);
 		surface->release();

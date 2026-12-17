@@ -1898,3 +1898,15 @@ No name or passphrase appears in the log.
   go to the log once, and the radio is taken down and up.
 - To look at in the log: `mode 26: no transmit completion`, `completed`
   and `given up on` in the 60 s lines, `three scans in a row`.
+
+### Boot 115 (build 109) and round 116
+
+- host_cap was the cause of boot 114's stopped sending: at 360 s, 33671
+  frames received, 9830 sent, none in flight, none given up on.
+- The first link ended after 46 s with reason 15 (handshake timeout). Just
+  before it the firmware reported event 9: it had moved by itself to another
+  access point of the same network. The new one's message 1 came from another
+  address, was counted as "other EAPOL" and not answered. iOS joined again at
+  once and the second link held.
+- **Round 116:** `roam_off` 1 with the join's security settings. The firmware
+  no longer moves on its own; a lost link is joined again by iOS.

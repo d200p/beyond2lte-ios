@@ -98,6 +98,8 @@ say(char *why, size_t why_size, const char *format, ...)
  * length; the 600-command-buffer summary and a refusal say the totals.
  */
 static uint64_t alive_textures, alive_texture_bytes, alive_buffers, alive_buffer_bytes;
+/* Round 116: shared buffers (buffer_new_shared) with no GPU copy, and their bytes. */
+static uint64_t alive_lazy_buffers, alive_lazy_bytes;
 static uint64_t cpu_tiled_textures;             /* written by the CPU: tiled, no AFBC (texture_new_bind) */
 static uint64_t upload_count, upload_bytes, upload_us;  /* replaceRegion since the last summary */
 
@@ -132,12 +134,15 @@ alive_add(uint64_t *count, uint64_t *bytes, int64_t n, int64_t size)
 static void
 alive_say(char *out, size_t size)
 {
-	snprintf(out, size, "%llu textures %llu MB (%llu tiled, CPU-written), %llu buffers %llu MB",
+	snprintf(out, size, "%llu textures %llu MB (%llu tiled, CPU-written), %llu buffers %llu MB, %llu shared buffers "
+	    "without a GPU copy %llu MB",
 	    (unsigned long long)__atomic_load_n(&alive_textures, __ATOMIC_RELAXED),
 	    (unsigned long long)(__atomic_load_n(&alive_texture_bytes, __ATOMIC_RELAXED) >> 20),
 	    (unsigned long long)__atomic_load_n(&cpu_tiled_textures, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&alive_buffers, __ATOMIC_RELAXED),
-	    (unsigned long long)(__atomic_load_n(&alive_buffer_bytes, __ATOMIC_RELAXED) >> 20));
+	    (unsigned long long)(__atomic_load_n(&alive_buffer_bytes, __ATOMIC_RELAXED) >> 20),
+	    (unsigned long long)__atomic_load_n(&alive_lazy_buffers, __ATOMIC_RELAXED),
+	    (unsigned long long)(__atomic_load_n(&alive_lazy_bytes, __ATOMIC_RELAXED) >> 20));
 }
 
 /* The bytes of a resource's levels, layers and samples (its layout's padding aside). */
@@ -547,7 +552,43 @@ struct b2l_mtl_buffer {
 	 * memory is now the contents: the CPU reads it, and the GPU's copy (map) is
 	 * brought in step before each command buffer that uses the buffer. */
 	const uint8_t *source;
+	/* Round 116: made by buffer_new_shared, its GPU copy (res, map) only once
+	 * the GPU uses it as a buffer (buffer_ready); counted in alive_lazy_* until then. */
+	bool lazy;
+	uint64_t born_us;
+	struct b2l_mtl_buffer *census_prev, *census_next;
 };
+
+/*
+ * Round 116 (boot 115): backboardd held 1500 textures (391-430 MB) and 350
+ * buffers (200-213 MB) when the GPU's address range ran out, and the log could
+ * not say which, nor whether something was never let go. Every texture with
+ * storage of its own and every buffer is on a list; census_say groups them
+ * (textures by size, format, levels and kind; buffers by kind and size class)
+ * and logs the largest groups with their count, megabytes and age: at the first
+ * refusal and every 500th, and when the live total passes 512 MB and every
+ * 256 MB after.
+ */
+static pthread_mutex_t census_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct b2l_mtl_texture *census_textures;
+static struct b2l_mtl_buffer *census_buffers;
+static void census_say(const char *why);
+
+static void
+census_grew(void)
+{
+	static uint64_t next_mark = 512ull << 20;
+	const uint64_t total = __atomic_load_n(&alive_texture_bytes, __ATOMIC_RELAXED) +
+	    __atomic_load_n(&alive_buffer_bytes, __ATOMIC_RELAXED);
+	uint64_t mark = __atomic_load_n(&next_mark, __ATOMIC_RELAXED);
+	if (total < mark || !__atomic_compare_exchange_n(&next_mark, &mark, mark + (256ull << 20), false,
+	    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		return;
+	}
+	char why[64];
+	snprintf(why, sizeof(why), "alive past %llu MB", (unsigned long long)(mark >> 20));
+	census_say(why);
+}
 
 /* What the CPU reads and writes of a buffer: the caller's memory when it was
  * shared (buffer_share), else the GPU copy's mapping. */
@@ -558,19 +599,104 @@ buffer_cpu(const struct b2l_mtl_buffer *b)
 }
 
 static void
+census_buffer(struct b2l_mtl_buffer *b, bool add)
+{
+	pthread_mutex_lock(&census_lock);
+	if (add) {
+		b->born_us = now_us();
+		b->census_next = census_buffers;
+		if (census_buffers != NULL) {
+			census_buffers->census_prev = b;
+		}
+		census_buffers = b;
+	} else {
+		if (b->census_prev != NULL) {
+			b->census_prev->census_next = b->census_next;
+		} else {
+			census_buffers = b->census_next;
+		}
+		if (b->census_next != NULL) {
+			b->census_next->census_prev = b->census_prev;
+		}
+	}
+	pthread_mutex_unlock(&census_lock);
+}
+
+static void
 buffer_destroy(void *self)
 {
 	struct b2l_mtl_buffer *b = self;
+	census_buffer(b, false);
 	pthread_mutex_lock(&b->dev->lock);
 	if (b->transfer != NULL) {
 		pipe_buffer_unmap(b->dev->pipe, b->transfer);
 	}
 	if (b->res != NULL && b->map != NULL) {
 		alive_add(&alive_buffers, &alive_buffer_bytes, -1, -(int64_t)b->length);
+	} else if (b->lazy) {
+		alive_add(&alive_lazy_buffers, &alive_lazy_bytes, -1, -(int64_t)b->length);
 	}
 	pipe_resource_reference(&b->res, NULL);
 	pthread_mutex_unlock(&b->dev->lock);
 	free(b);
+}
+
+/* A buffer's GPU copy: a resource mapped for good (not filled). Under
+ * dev->lock; false with the reason, the buffer left without one. */
+static bool
+buffer_gpu_locked(struct b2l_mtl_buffer *b, char *why, size_t why_size)
+{
+	struct b2l_mtl_device *dev = b->dev;
+	const unsigned size = (unsigned)align64(b->length, 16);
+	struct pipe_resource t;
+	memset(&t, 0, sizeof(t));
+	t.target = PIPE_BUFFER;
+	t.format = PIPE_FORMAT_R8_UNORM;
+	t.width0 = size;
+	t.height0 = 1;
+	t.depth0 = 1;
+	t.array_size = 1;
+	/* Not PIPE_BIND_INDEX_BUFFER: Panfrost keeps a min/max cache for those
+	 * that writes through -contents would leave stale (M2b decides). */
+	t.bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER;
+	t.usage = PIPE_USAGE_DEFAULT;
+	t.flags = PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT;
+	/* Round 116: refused, the GPU's work so far is finished (what it
+	 * held goes back to Panfrost's cache, which a failing create empties)
+	 * and the create tried once more. */
+	for (unsigned attempt = 0; attempt < 2 && b->map == NULL; attempt++) {
+		if (attempt == 1) {
+			settle(dev);
+		}
+		b->res = dev->screen->resource_create(dev->screen, &t);
+		if (b->res != NULL) {
+			b->map = pipe_buffer_map_range(dev->pipe, b->res, 0, size,
+			    PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT |
+			    PIPE_MAP_UNSYNCHRONIZED, &b->transfer);
+		}
+		if (b->map == NULL) {
+			say(why, why_size, "%s for %u bytes", b->res == NULL ? "no resource" : "no mapping", size);
+			if (b->transfer != NULL) {
+				pipe_buffer_unmap(dev->pipe, b->transfer);
+				b->transfer = NULL;
+			}
+			pipe_resource_reference(&b->res, NULL);
+		} else if (attempt == 1) {
+			b2l_drm_note("mtl: a buffer of %u bytes made on the second try, after the GPU finished its work", size);
+		}
+	}
+	if (b->map == NULL) {
+		static unsigned refused;
+		const unsigned n = __atomic_add_fetch(&refused, 1, __ATOMIC_RELAXED);
+		if (n == 1 || n % 500 == 0) {
+			char what[64];
+			snprintf(what, sizeof(what), "a buffer of %u bytes refused (%u so far)", size, n);
+			census_say(what);
+		}
+		return false;
+	}
+	alive_add(&alive_buffers, &alive_buffer_bytes, 1, (int64_t)b->length);
+	return true;
 }
 
 static struct b2l_mtl_buffer *
@@ -588,35 +714,17 @@ buffer_new(struct b2l_mtl_device *dev, uint64_t length, const void *bytes, char 
 	obj_init(&b->base, buffer_destroy);
 	b->dev = dev;
 	b->length = length;
+	census_buffer(b, true);
 	const uint64_t b0 = now_us();
 	unsigned size = (unsigned)align64(length, 16);
-	struct pipe_resource t;
-	memset(&t, 0, sizeof(t));
-	t.target = PIPE_BUFFER;
-	t.format = PIPE_FORMAT_R8_UNORM;
-	t.width0 = size;
-	t.height0 = 1;
-	t.depth0 = 1;
-	t.array_size = 1;
-	/* Not PIPE_BIND_INDEX_BUFFER: Panfrost keeps a min/max cache for those
-	 * that writes through -contents would leave stale (M2b decides). */
-	t.bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER;
-	t.usage = PIPE_USAGE_DEFAULT;
-	t.flags = PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT;
 	pthread_mutex_lock(&dev->lock);
-	b->res = dev->screen->resource_create(dev->screen, &t);
-	if (b->res != NULL) {
-		b->map = pipe_buffer_map_range(dev->pipe, b->res, 0, size,
-		    PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT | PIPE_MAP_UNSYNCHRONIZED,
-		    &b->transfer);
-	}
+	const bool made = buffer_gpu_locked(b, why, why_size);
 	pthread_mutex_unlock(&dev->lock);
-	if (b->res == NULL || b->map == NULL) {
-		say(why, why_size, "%s for %u bytes", b->res == NULL ? "no resource" : "no mapping", size);
+	if (!made) {
 		obj_unref(b);
 		return NULL;
 	}
-	alive_add(&alive_buffers, &alive_buffer_bytes, 1, (int64_t)b->length);
+	census_grew();
 	if (bytes != NULL) {
 		memcpy(b->map, bytes, (size_t)length);
 		if (size > length) {
@@ -644,13 +752,86 @@ buffer_share(struct b2l_mtl_buffer *b, const void *bytes)
 	}
 }
 
+/*
+ * Version 6 (round 116, boot 115): Core Animation gives every image it draws
+ * as a NoCopy buffer with a linear texture on it (QuartzCore's
+ * MetalContext::copy_image_to_texture) and keeps both while the image lives.
+ * Each one had a GPU copy of its own that nothing on the GPU read, besides the
+ * texture: about 200 MB in backboardd when the GPU's addresses ran out. The
+ * buffer is now the caller's memory alone until the GPU uses it as a buffer
+ * (buffer_ready); its linear texture reads the caller's memory.
+ */
+static struct b2l_mtl_buffer *
+buffer_new_shared(struct b2l_mtl_device *dev, uint64_t length, const void *bytes, char *why, size_t why_size)
+{
+	if (length == 0 || length > (256ull << 20) || bytes == NULL) {
+		say(why, why_size, "length %llu (1 byte to 256 MB) of %s memory", (unsigned long long)length,
+		    bytes == NULL ? "no" : "the caller's");
+		return NULL;
+	}
+	struct b2l_mtl_buffer *b = calloc(1, sizeof(*b));
+	if (b == NULL) {
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&b->base, buffer_destroy);
+	b->dev = dev;
+	b->length = length;
+	b->source = bytes;
+	b->lazy = true;
+	census_buffer(b, true);
+	alive_add(&alive_lazy_buffers, &alive_lazy_bytes, 1, (int64_t)length);
+	return b;
+}
+
+/* Before the GPU uses a buffer as one: a shared buffer without a copy gets
+ * it, filled from the caller's memory. Under dev->lock. false: none (the
+ * buffer is bound as nothing, its copy or fill skipped). */
+static unsigned lazy_made, lazy_refused;
+static bool
+buffer_ready(struct b2l_mtl_buffer *b)
+{
+	if (b == NULL || b->res != NULL) {
+		return b != NULL;
+	}
+	if (b->source == NULL) {
+		return false;
+	}
+	char why[96] = "";
+	if (!buffer_gpu_locked(b, why, sizeof(why))) {
+		if (++lazy_refused <= 8) {
+			b2l_drm_note("mtl: a shared buffer of %llu bytes used by the GPU: no copy for it (%s)",
+			    (unsigned long long)b->length, why);
+		}
+		return false;
+	}
+	const size_t size = (size_t)align64(b->length, 16);
+	memcpy(b->map, b->source, (size_t)b->length);
+	if (size > b->length) {
+		memset(b->map + b->length, 0, size - (size_t)b->length);
+	}
+	if (b->lazy) {
+		alive_add(&alive_lazy_buffers, &alive_lazy_bytes, -1, -(int64_t)b->length);
+		b->lazy = false;
+	}
+	if (++lazy_made <= 8) {
+		b2l_drm_note("mtl: a shared buffer of %llu bytes used by the GPU as a buffer: its copy made (%u so far)",
+		    (unsigned long long)b->length, lazy_made);
+	}
+	return true;
+}
+
 /* Before the GPU reads a shared buffer: its copy brought in step (whole, when
  * it differs). Under dev->lock, the GPU idle on this buffer (settle). */
 static unsigned shared_refreshes, shared_unchanged;
 static void
 buffer_refresh(struct b2l_mtl_buffer *b)
 {
-	if (b == NULL || b->source == NULL || b->map == NULL) {
+	if (b == NULL || b->source == NULL) {
+		return;
+	}
+	if (b->map == NULL) {
+		buffer_ready(b);        /* round 116: made now, from the caller's memory */
 		return;
 	}
 	if (memcmp(b->map, b->source, (size_t)b->length) == 0) {
@@ -699,6 +880,9 @@ struct b2l_mtl_texture {
 	size_t linear_packed_row;
 	uint64_t own_bytes;             /* M4 (boot 91): counted in alive_texture_bytes */
 	bool cpu_tiled;                 /* made without AFBC, for the CPU's writes */
+	/* Round 116: on the census list while own_bytes counts (census_say). */
+	uint64_t born_us;
+	struct b2l_mtl_texture *census_prev, *census_next;
 };
 
 static void
@@ -719,9 +903,36 @@ texture_level(const struct b2l_mtl_texture *t, uint32_t level)
 }
 
 static void
+census_texture(struct b2l_mtl_texture *t, bool add)
+{
+	pthread_mutex_lock(&census_lock);
+	if (add) {
+		t->born_us = now_us();
+		t->census_next = census_textures;
+		if (census_textures != NULL) {
+			census_textures->census_prev = t;
+		}
+		census_textures = t;
+	} else {
+		if (t->census_prev != NULL) {
+			t->census_prev->census_next = t->census_next;
+		} else {
+			census_textures = t->census_next;
+		}
+		if (t->census_next != NULL) {
+			t->census_next->census_prev = t->census_prev;
+		}
+	}
+	pthread_mutex_unlock(&census_lock);
+}
+
+static void
 texture_destroy(void *self)
 {
 	struct b2l_mtl_texture *t = self;
+	if (t->own_bytes != 0) {
+		census_texture(t, false);
+	}
 	pthread_mutex_lock(&t->dev->lock);
 	pipe_sampler_view_reference(&t->view, NULL);
 	pipe_resource_reference(&t->res, NULL);
@@ -852,8 +1063,29 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	}
 	t->res = t->cpu_tiled ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
 	    dev->screen->resource_create(dev->screen, &templat);
+	/* Round 116: refused, the GPU's work so far is finished (what it held
+	 * goes back to Panfrost's cache, which a failing create empties) and the
+	 * create tried once more. */
+	if (t->res == NULL) {
+		settle(dev);
+		t->res = t->cpu_tiled ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
+		    dev->screen->resource_create(dev->screen, &templat);
+		static unsigned second;
+		if (t->res != NULL && ++second <= 16) {
+			b2l_drm_note("mtl: %s %ux%u made on the second try, after the GPU finished its work (%u so far)",
+			    util_format_short_name(templat.format), templat.width0, templat.height0, second);
+		}
+	}
 	pthread_mutex_unlock(&dev->lock);
 	if (t->res == NULL) {
+		static unsigned refused;
+		const unsigned n = __atomic_add_fetch(&refused, 1, __ATOMIC_RELAXED);
+		if (n == 1 || n % 500 == 0) {
+			char what[96];
+			snprintf(what, sizeof(what), "%s %ux%u refused (%u so far)", util_format_short_name(templat.format),
+			    templat.width0, templat.height0, n);
+			census_say(what);
+		}
 		say(why, why_size, "resource_create refused %s %ux%ux%u, %u levels, %u layers; here %llu MB in %llu "
 		    "textures, %llu MB in buffers", util_format_short_name(templat.format), templat.width0, templat.height0,
 		    templat.depth0, templat.last_level + 1, templat.array_size,
@@ -866,11 +1098,117 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	stall_add(STALL_TEXTURE, now_us() - c0);
 	t->own_bytes = MAX2(resource_bytes(t->res), 1);
 	alive_add(&alive_textures, &alive_texture_bytes, 1, (int64_t)t->own_bytes);
+	census_texture(t, true);
+	census_grew();
 	if (t->cpu_tiled) {
 		__atomic_add_fetch(&cpu_tiled_textures, 1, __ATOMIC_RELAXED);
 	}
 	texture_whole(t);
 	return t;
+}
+
+/* Round 116: the census (see census_lock). Textures grouped by size, format,
+ * levels and kind (L on a buffer, C CPU-written tiles, R a render target, T
+ * other), buffers by kind (own, shared with a GPU copy, shared without) and
+ * size class (the power of two at or above). The 8 largest texture groups and
+ * the 6 largest buffer groups, each with its count, MB, and the age of its
+ * oldest and newest member. */
+#define CENSUS_GROUPS 64
+struct census_group {
+	uint32_t width, height, levels, kind;
+	enum pipe_format format;
+	uint64_t count, bytes, oldest, newest;
+};
+
+static void
+census_add(struct census_group *g, unsigned *n, const struct census_group *key, uint64_t bytes, uint64_t born,
+    uint64_t *other)
+{
+	unsigned i = 0;
+	while (i < *n && !(g[i].width == key->width && g[i].height == key->height && g[i].levels == key->levels &&
+	    g[i].kind == key->kind && g[i].format == key->format)) {
+		i++;
+	}
+	if (i == *n) {
+		if (*n == CENSUS_GROUPS) {
+			*other += bytes;
+			return;
+		}
+		g[i] = *key;
+		g[i].count = g[i].bytes = 0;
+		g[i].oldest = g[i].newest = born;
+		(*n)++;
+	}
+	g[i].count++;
+	g[i].bytes += bytes;
+	g[i].oldest = MIN2(g[i].oldest, born);
+	g[i].newest = MAX2(g[i].newest, born);
+}
+
+static void
+census_sort(struct census_group *g, unsigned n)
+{
+	for (unsigned i = 1; i < n; i++) {
+		struct census_group k = g[i];
+		unsigned j = i;
+		while (j > 0 && g[j - 1].bytes < k.bytes) {
+			g[j] = g[j - 1];
+			j--;
+		}
+		g[j] = k;
+	}
+}
+
+static void
+census_say(const char *why)
+{
+	static unsigned said;
+	if (__atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) > 24) {
+		return;
+	}
+	struct census_group *tg = calloc(2 * CENSUS_GROUPS, sizeof(*tg));
+	if (tg == NULL) {
+		return;
+	}
+	struct census_group *bg = tg + CENSUS_GROUPS;
+	unsigned tn = 0, bn = 0, textures = 0, buffers = 0;
+	uint64_t tother = 0, bother = 0, tbytes = 0, bbytes = 0;
+	const uint64_t now = now_us();
+	pthread_mutex_lock(&census_lock);
+	for (struct b2l_mtl_texture *t = census_textures; t != NULL; t = t->census_next) {
+		struct census_group key = { .width = t->res->width0, .height = t->res->height0,
+			.levels = t->res->last_level + 1, .format = t->format,
+			.kind = t->linear_buffer != NULL ? 'L' : t->cpu_tiled ? 'C' :
+			    (t->res->bind & PIPE_BIND_RENDER_TARGET) ? 'R' : 'T' };
+		census_add(tg, &tn, &key, t->own_bytes, t->born_us, &tother);
+		textures++;
+		tbytes += t->own_bytes;
+	}
+	for (struct b2l_mtl_buffer *b = census_buffers; b != NULL; b = b->census_next) {
+		struct census_group key = { .width = (uint32_t)util_next_power_of_two64(b->length) >> 10,
+			.kind = b->source == NULL ? 'O' : b->res != NULL ? 'S' : 'N' };
+		census_add(bg, &bn, &key, b->length, b->born_us, &bother);
+		buffers++;
+		bbytes += b->length;
+	}
+	pthread_mutex_unlock(&census_lock);
+	census_sort(tg, tn);
+	census_sort(bg, bn);
+	b2l_drm_note("mtl census (%s): %u textures %llu MB in %u groups (%llu MB past %u groups), %u buffers %llu MB in "
+	    "%u groups; ages in s", why, textures, (unsigned long long)(tbytes >> 20), tn,
+	    (unsigned long long)(tother >> 20), CENSUS_GROUPS, buffers, (unsigned long long)(bbytes >> 20), bn);
+	for (unsigned i = 0; i < tn && i < 8; i++) {
+		b2l_drm_note("mtl census: texture %ux%u %s %u levels %c: %llu of them, %llu MB, ages %llu-%llu",
+		    tg[i].width, tg[i].height, util_format_short_name(tg[i].format), tg[i].levels, (char)tg[i].kind,
+		    (unsigned long long)tg[i].count, (unsigned long long)(tg[i].bytes >> 20),
+		    (unsigned long long)((now - tg[i].newest) / 1000000), (unsigned long long)((now - tg[i].oldest) / 1000000));
+	}
+	for (unsigned i = 0; i < bn && i < 6; i++) {
+		b2l_drm_note("mtl census: buffers %c up to %u KB: %llu of them, %llu MB, ages %llu-%llu", (char)bg[i].kind,
+		    bg[i].width, (unsigned long long)bg[i].count, (unsigned long long)(bg[i].bytes >> 20),
+		    (unsigned long long)((now - bg[i].newest) / 1000000), (unsigned long long)((now - bg[i].oldest) / 1000000));
+	}
+	free(tg);
 }
 
 static struct b2l_mtl_texture *
@@ -887,7 +1225,7 @@ static void
 linear_sync(struct b2l_mtl_texture *t, bool to_buffer)
 {
 	struct b2l_mtl_buffer *b = t->linear_buffer;
-	if (b == NULL || b->map == NULL) {
+	if (b == NULL || buffer_cpu(b) == NULL) {      /* round 116: a shared buffer may have no GPU copy */
 		return;
 	}
 	struct b2l_mtl_device *dev = t->dev;
@@ -4321,7 +4659,7 @@ bind_vertex(struct b2l_mtl_device *dev, const struct encoder_state *st, const st
 		} else if (b->bytes != NULL) {
 			want[i].bytes = b->bytes;
 			want[i].length = b->length;
-		} else if (b->buffer != NULL && b->offset < b->buffer->length) {
+		} else if (b->buffer != NULL && b->offset < b->buffer->length && b->buffer->res != NULL) {
 			want[i].res = b->buffer->res;
 			want[i].offset = (unsigned)b->offset;
 		} else {
@@ -4357,7 +4695,7 @@ bind_vertex(struct b2l_mtl_device *dev, const struct encoder_state *st, const st
 		} else if (b->bytes != NULL) {
 			u_upload_data(pipe->stream_uploader, 0, b->length, 16, b->bytes, &vb[i].buffer_offset,
 			    &vb[i].buffer.resource);
-		} else if (b->buffer != NULL && b->offset < b->buffer->length) {
+		} else if (b->buffer != NULL && b->offset < b->buffer->length && b->buffer->res != NULL) {
 			pipe_resource_reference(&vb[i].buffer.resource, b->buffer->res);
 			vb[i].buffer_offset = (unsigned)b->offset;
 		} else {
@@ -4382,7 +4720,7 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 		if (bb->bytes != NULL) {
 			c.user_buffer = bb->bytes;
 			c.buffer_size = bb->length;
-		} else if (bb->buffer != NULL && bb->offset < bb->buffer->length) {
+		} else if (bb->buffer != NULL && bb->offset < bb->buffer->length && bb->buffer->res != NULL) {
 			c.buffer = bb->buffer->res;
 			c.buffer_offset = (unsigned)bb->offset;
 			c.buffer_size = (unsigned)MIN2(bb->buffer->length - bb->offset, 65536);
@@ -4416,7 +4754,7 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 		memset(sb, 0, sizeof(sb));
 		for (unsigned i = 0; i < n; i++) {
 			const struct bound *bb = &st->buffers[s][i];
-			if (bb->buffer != NULL && bb->offset < bb->buffer->length) {
+			if (bb->buffer != NULL && bb->offset < bb->buffer->length && bb->buffer->res != NULL) {
 				sb[i].buffer = bb->buffer->res;
 				sb[i].buffer_offset = (unsigned)bb->offset;
 				sb[i].buffer_size = (unsigned)(bb->buffer->length - bb->offset);
@@ -4561,7 +4899,13 @@ exec_draw(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2l
 			return;
 		}
 		info.index_size = (uint16_t)size;
-		info.index.resource = d->index_buffer->res;
+		if (d->index_buffer->res != NULL) {
+			info.index.resource = d->index_buffer->res;
+		} else {
+			/* round 116: a shared buffer with no GPU copy: Panfrost uploads the indices */
+			info.has_user_indices = true;
+			info.index.user = buffer_cpu(d->index_buffer);
+		}
 		info.index_bounds_valid = true;
 		info.min_index = lo;
 		info.max_index = hi;
@@ -5179,6 +5523,9 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			buffer_refresh(sop->u.bind.buffer);
 		} else if (sop->kind == OP_COPY_BUFFER) {
 			buffer_refresh(sop->u.copy_buffer.from);
+			buffer_ready(sop->u.copy_buffer.to);
+		} else if (sop->kind == OP_FILL_BUFFER) {
+			buffer_ready(sop->u.fill.buffer);
 		} else if (sop->kind == OP_DRAW) {
 			buffer_refresh(sop->u.draw.index_buffer);
 		}
@@ -5230,6 +5577,9 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			exec_dispatch(dev, st, op, first, sizeof(first));
 			break;
 		case OP_COPY_BUFFER:
+			if (op->u.copy_buffer.from->res == NULL || op->u.copy_buffer.to->res == NULL) {
+				break;          /* round 116: no GPU copy could be made (logged by buffer_ready) */
+			}
 			if (op->u.copy_buffer.from_offset + op->u.copy_buffer.size > op->u.copy_buffer.from->length ||
 			    op->u.copy_buffer.to_offset + op->u.copy_buffer.size > op->u.copy_buffer.to->length) {
 				if (first[0] == 0) {
@@ -5242,6 +5592,9 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			    0, 0, op->u.copy_buffer.from->res, 0, &box);
 			break;
 		case OP_FILL_BUFFER:
+			if (op->u.fill.buffer->res == NULL) {
+				break;          /* round 116: no GPU copy could be made (logged by buffer_ready) */
+			}
 			if (op->u.fill.offset + op->u.fill.length > op->u.fill.buffer->length) {
 				if (first[0] == 0) {
 					say(first, sizeof(first), "fillBuffer: outside the buffer");
@@ -5388,6 +5741,7 @@ static const struct b2l_mtl_api api = {
 	.texture_view_new = texture_view_new,
 	.cmdbuf_generate_mipmaps = cmdbuf_generate_mipmaps,
 	.texture_from_buffer = texture_from_buffer,
+	.buffer_new_shared = buffer_new_shared,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a

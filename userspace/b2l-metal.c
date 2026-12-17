@@ -834,14 +834,16 @@ buffer_dealloc(id self, SEL _cmd)
 	dealloc_with(self, buffer_free);
 }
 
+/* shared (round 116, API version 6): bytes is the contents, with no GPU copy until the GPU uses it as a buffer. */
 static id
-buffer_make(unsigned long length, const void *bytes, unsigned long options, const char *what)
+buffer_make_as(unsigned long length, const void *bytes, unsigned long options, const char *what, bool shared)
 {
 	if (!gpu_ready(what)) {
 		return nil;
 	}
 	char why[160] = "";
-	struct b2l_mtl_buffer *mb = mtl->buffer_new(mdev, length, bytes, why, sizeof(why));
+	struct b2l_mtl_buffer *mb = shared ? mtl->buffer_new_shared(mdev, length, bytes, why, sizeof(why)) :
+	    mtl->buffer_new(mdev, length, bytes, why, sizeof(why));
 	if (mb == NULL) {
 		say("%s %lu bytes: %s", what, length, why);
 		return nil;
@@ -860,6 +862,12 @@ buffer_make(unsigned long length, const void *bytes, unsigned long options, cons
 		free(s);
 	}
 	return o;
+}
+
+static id
+buffer_make(unsigned long length, const void *bytes, unsigned long options, const char *what)
+{
+	return buffer_make_as(length, bytes, options, what, false);
 }
 
 static id
@@ -883,20 +891,24 @@ device_new_buffer_bytes(id self, SEL _cmd, const void *bytes, unsigned long leng
  * version 5 the caller's memory is the buffer's contents, and the GPU's copy
  * follows it at each command buffer (b2l_mtl.c, buffer_share): Core
  * Animation's images from other processes showed streaks and stale text
- * when only the first copy was ever seen. */
+ * when only the first copy was ever seen. Round 116 (boot 115): with version 6
+ * the GPU copy is made only when the GPU uses the buffer as one; Core
+ * Animation's images (a linear texture on each) never are, and their copies
+ * held about 200 MB of the GPU's memory when it ran out (buffer_new_shared). */
 static id
 device_new_buffer_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, unsigned long options,
     void (^deallocator)(void *, unsigned long))
 {
 	(void)self;
-	const bool shared = mtl->version >= 5;
+	const bool shared = mtl->version >= 5, lazy = mtl->version >= 6 && bytes != NULL;
 	if (first_time(_cmd)) {
-		say("newBufferWithBytesNoCopy: %s", shared ? "the caller's memory is the contents; the GPU copy follows it "
+		say("newBufferWithBytesNoCopy: %s", lazy ? "the caller's memory is the contents; a GPU copy only when the "
+		    "GPU uses it as a buffer" : shared ? "the caller's memory is the contents; the GPU copy follows it "
 		    "at each command buffer" : "copied, not shared (libb2l-mesa older than API version 5)");
 	}
-	id o = buffer_make(length, bytes, options, "newBufferWithBytesNoCopy:length:options:deallocator:");
+	id o = buffer_make_as(length, bytes, options, "newBufferWithBytesNoCopy:length:options:deallocator:", lazy);
 	struct buffer_state *s = state_of(o);
-	if (s != NULL && shared && bytes != NULL) {
+	if (s != NULL && shared && !lazy && bytes != NULL) {
 		mtl->buffer_share(s->mb, bytes);
 	}
 	if (s != NULL && deallocator != NULL) {

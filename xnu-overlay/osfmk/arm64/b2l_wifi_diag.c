@@ -3159,12 +3159,18 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     j.ie[7] = (uint8_t)group;
     j.ie_len = sizeof(base);
     j.group = group;
-    /* The firmware's security, as brcmfmac sets it for a host supplicant. */
-    static const struct { unsigned cmd; const char *name; } sets[5] = {
+    /* The firmware's security, as brcmfmac sets it for a host supplicant.
+     * Round 116 (boot 115): "roam_off" 1. After 46 s the firmware moved by
+     * itself to another access point of the same network (event 9, a
+     * reassociation); the new one's message 1 came from another address, was
+     * not taken for ours, and the network let us go (reason 15). The firmware
+     * no longer moves on its own: a lost link is joined again by iOS. */
+    static const struct { unsigned cmd; const char *name; } sets[6] = {
         { 20, "WLC_SET_INFRA" }, { 22, "WLC_SET_AUTH" }, { 263, "wsec" }, { 263, "wpa_auth" }, { 263, "mfp" },
+        { 263, "roam_off" },
     };
-    const uint32_t values[5] = { 1, 0, group == 2 ? 6u : 4u, 0x80u, 0 };
-    for (unsigned i = 0; i < 5; i++) {
+    const uint32_t values[6] = { 1, 0, group == 2 ? 6u : 4u, 0x80u, 0, 1 };
+    for (unsigned i = 0; i < 6; i++) {
         uint8_t v[4];
         wifi_put(v, values[i], 4);
         r = wifi_join_set(regions, info, d2h_mb, last, next, sets[i].cmd, sets[i].name, v, 4, 0x400u, &status);

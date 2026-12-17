@@ -77,3 +77,13 @@ the link restarts by itself up to five times for that case.
 `tests/test_usb_gadget.py` runs the whole driver against a pretended controller
 and a pretended PC: the steps, a block that is off, Windows' requests, the log
 sent whole and sent again, a replug, a stuck link.
+
+## Boot 115 (build 109)
+
+The phone's side came up whole: PHY, controller, pull-up on. Then "link no PC
+talking": line J, no reset, no request, five restarts, and Windows showed no
+new device. The PC never saw the pull-up. The USB-C switch in the MAX77705 is
+most likely not set to the processor's USB at boot, as in ios-b1lte, where the
+PC saw the phone only after the cable was plugged in again. The pull-up stays
+on after the restarts, so the next test is to unplug and plug the cable again
+once iOS runs. Nothing is written to the MAX77705.

@@ -248,7 +248,7 @@ static unsigned j26_silent, j26_downs, j26_deaf, sta_step;
 static unsigned j26_notx, j26_stuck, j26_burst, j26_lost1, j26_gone, j26_pm, j26_joins, j26_tx_items, j26_rx_items, j26_torn;
 static unsigned j23_nocmplt;    /* round 109: frames written into the buffers, no completion (boot 108) */
 /* round 110, mode 25: allmulti set, the group key renewed (1: message 1 sent, 2: message 2 checked), en0's ARP */
-static unsigned j23_allmulti, j23_rekey, j23_arp;
+static unsigned j23_allmulti, j23_rekey, j23_arp, roam_off_set;
 static const uint8_t j23_gtk2[16] = { 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f };
 /* en0 as the stubs of bsd/net/b2l_net.c see it */
 static unsigned net_attached, net_up, net_inputs, net_dequeues, net_reports;
@@ -570,6 +570,10 @@ static void iovar15(uint32_t value) {
         uint32_t v; const unsigned n = (unsigned)strlen(input) + 1; memcpy(&v, input + n, 4);
         assert(mode >= 23 && length == n + 4 && !j23_link &&
             v == (!strcmp(input, "wsec") ? 4u : !strcmp(input, "wpa_auth") ? 0x80u : 0u));
+    } else if (cmd == 263 && !strcmp(input, "roam_off")) {    /* round 116: the firmware does not move by itself */
+        uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
+        assert(mode >= 23 && length == strlen(input) + 5 && v == 1 && !j23_link);
+        roam_off_set++;
     } else if (cmd == 263 && !strcmp(input, "allmulti")) {
         uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
         assert(mode >= 25 && v == 1 && j23_keys == 2 && !j23_allmulti++);
@@ -889,7 +893,7 @@ int b2l_net_attach(const uint8_t address[6]) {
         assert(net_wireless && net_attached == 1 && j23_keys == 2 && j23_allmulti && !memcmp(address, net_mac, 6));
         return 0;
     }
-    assert(mode >= 25 && j23_keys == 2 && j23_allmulti && !net_attached++);
+    assert(mode >= 25 && j23_keys == 2 && j23_allmulti && roam_off_set && !net_attached++);
     memcpy(net_mac, address, 6);
     return 0;
 }
@@ -1601,7 +1605,7 @@ static void verify_quiet(void) {
     if (strstr(logs, "Gen1 probe begin:"))
         assert(!(memory[4][0xc/4] | memory[4][0x10/4] | memory[4][0x14/4]));
     assert(unmaps == (mode >= 6 ? 11u : mode + 5) && link_polls <= 500 &&
-        now_us < (mode >= 26 ? 240000000u : mode >= 24 ? 110000000u : mode >= 23 ? 90000000u : mode >= 22 ? 70000000u : mode >= 18 ? 60000000u : mode >= 16 ? 40000000u : mode >= 11 ? 20000000u : mode == 10 ? 7000000u :
+        now_us < (mode >= 26 ? 240000000u : mode >= 24 ? 110000000u : mode >= 23 ? 95000000u : mode >= 22 ? 70000000u : mode >= 18 ? 60000000u : mode >= 16 ? 40000000u : mode >= 11 ? 20000000u : mode == 10 ? 7000000u :
                   1000000u));
     if (mode >= 11) assert(!r4_running && !r4_reset && r4_io == 0x21); /* Halted before power-off. */
     if (mode >= 5) {
