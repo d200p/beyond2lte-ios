@@ -58,7 +58,9 @@ unsigned b2l_net_dequeue(uint8_t *frame, unsigned room);
 void b2l_net_report(void);
 
 #define B2L_NET_FRAME_MAX       (ETHER_HDR_LEN + ETHERMTU)      /* 1514: no VLAN tag, no jumbo frame */
-#define B2L_NET_QUEUE           64u
+/* Round 117 (boot 116): 64 filled while a video came in (500,000 frames in two minutes) and 29,907 of the
+ * phone's frames, TCP acknowledgements mostly, were dropped here; 256 holds such bursts (390 KB). */
+#define B2L_NET_QUEUE           256u
 
 static LCK_GRP_DECLARE(b2l_net_lck_grp, "b2l-net");
 static LCK_MTX_DECLARE(b2l_net_lock, &b2l_net_lck_grp);

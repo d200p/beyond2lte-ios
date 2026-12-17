@@ -87,3 +87,13 @@ most likely not set to the processor's USB at boot, as in ios-b1lte, where the
 PC saw the phone only after the cable was plugged in again. The pull-up stays
 on after the restarts, so the next test is to unplug and plug the cable again
 once iOS runs. Nothing is written to the MAX77705.
+
+## Boot 116 (build 110): it works
+
+Windows showed "Dispositivo seriale USB (COM10)" (USB\VID_1209&PID_0001),
+high speed, no driver asked for. The log came whole from the kernel's first
+line, live after it, and `stat` answered. The PC saw the phone at 127 s, after
+the link's five restarts had given up at about 58 s: most likely when the cable
+was plugged in again, which points again at the MAX77705's switch.
+
+    pwsh -NoProfile -File scripts/usb-console.ps1 -Out ..\logs\usb.txt

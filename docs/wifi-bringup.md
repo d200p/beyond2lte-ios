@@ -1910,3 +1910,10 @@ No name or passphrase appears in the log.
   once and the second link held.
 - **Round 116:** `roam_off` 1 with the join's security settings. The firmware
   no longer moves on its own; a lost link is joined again by iOS.
+
+### Boot 116 (build 110) and round 117
+
+- `roam_off` 1 was taken (status 0); the link held.
+- A YouTube video brought about 766 MB in two minutes with no error, but
+  29,907 of the phone's frames, TCP acknowledgements mostly, were dropped
+  because en0's output queue (64) was full. Round 117: 256.

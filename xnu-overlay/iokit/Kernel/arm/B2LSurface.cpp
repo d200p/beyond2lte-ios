@@ -50,6 +50,7 @@
 #include <libkern/c++/OSUnserialize.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
+#include <kern/clock.h>
 
 #include "B2LMemoryIO.h"
 
@@ -96,7 +97,14 @@ static uint32_t      b2l_surface_users[B2L_SURFACE_MAX_ID];
 static uint32_t      b2l_surface_next_id = 1;
 static uint32_t      b2l_surface_creates_logged;
 static uint64_t      b2l_surface_wired;       /* bytes of buffer surfaces */
-#define B2L_SURFACE_WIRED_MAX         (512ull << 20)
+/*
+ * Round 117 (boot 116): with Safari playing a video the 512 MB were reached;
+ * WebKit's GPU process could not make its 1179x1536 surfaces (the page drew
+ * with pieces missing) and SpringBoard's screenshot surface was refused, which
+ * SpringBoard does not survive (a null pointer in its screenshot path). The
+ * phone has 8 GB; 1 GB now, and a census when it runs short.
+ */
+#define B2L_SURFACE_WIRED_MAX         (1024ull << 20)
 
 OSDefineMetaClassAndStructors(B2LSurface, OSObject);
 
@@ -190,6 +198,96 @@ b2l_surface_put(B2LSurface *s)
 	if (drop) {
 		s->release();
 	}
+}
+
+/*
+ * Round 117 (boot 116): what holds the surfaces' memory. The table's surfaces
+ * (some process holds them) grouped by creator, size and format, with how many
+ * a process says it uses (IOSurfaceIncrementUseCount), how many the GPU has
+ * imported, and the age of the oldest; and the memory of surfaces no process
+ * holds any more, kept alive by the GPU's imports or the kernel (a leak shows
+ * there). At the first refusal and every 100th, and when the memory passes
+ * 384 MB and every 128 MB after.
+ */
+#define B2L_CENSUS_GROUPS 48
+static struct b2l_census_group {
+	char creator[17];
+	uint32_t width, height, format, count, used, imported;
+	uint64_t bytes, oldest;
+} b2l_census[B2L_CENSUS_GROUPS];
+static volatile UInt32 b2l_census_busy;
+
+static void
+b2l_surface_census(const char *why)
+{
+	static volatile SInt32 said;
+	if (b2l_surface_lock == NULL || OSIncrementAtomic(&said) >= 32 ||
+	    !OSCompareAndSwap(0, 1, &b2l_census_busy)) {
+		return;
+	}
+	unsigned groups = 0, surfaces = 0, used = 0, imported = 0;
+	uint64_t held = 0, other = 0;
+	const uint64_t now = mach_absolute_time();
+	IOLockLock(b2l_surface_lock);
+	for (uint32_t id = 1; id < B2L_SURFACE_MAX_ID; id++) {
+		B2LSurface *s = b2l_surface_table[id];
+		if (s == NULL || OSDynamicCast(IOBufferMemoryDescriptor, s->memory) == NULL) {
+			continue;
+		}
+		surfaces++;
+		held += s->allocSize;
+		used += s->useCount > 0;
+		imported += s->gpuImports > 0;
+		unsigned g = 0;
+		while (g < groups && !(b2l_census[g].width == s->width && b2l_census[g].height == s->height &&
+		    b2l_census[g].format == s->pixelFormat && strncmp(b2l_census[g].creator, s->creator, 16) == 0)) {
+			g++;
+		}
+		if (g == groups) {
+			if (groups == B2L_CENSUS_GROUPS) {
+				other += s->allocSize;
+				continue;
+			}
+			bzero(&b2l_census[g], sizeof(b2l_census[g]));
+			strlcpy(b2l_census[g].creator, s->creator, sizeof(b2l_census[g].creator));
+			b2l_census[g].width = s->width;
+			b2l_census[g].height = s->height;
+			b2l_census[g].format = s->pixelFormat;
+			b2l_census[g].oldest = s->born;
+			groups++;
+		}
+		b2l_census[g].count++;
+		b2l_census[g].bytes += s->allocSize;
+		b2l_census[g].used += s->useCount > 0;
+		b2l_census[g].imported += s->gpuImports > 0;
+		if (s->born < b2l_census[g].oldest) {
+			b2l_census[g].oldest = s->born;
+		}
+	}
+	IOLockUnlock(b2l_surface_lock);
+	const uint64_t wired = (uint64_t)b2l_surface_wired;
+	IOLog("B2L SURF CENSUS (%s): %llu MB of %llu MB; %u surfaces some process holds, %llu MB (%u in use, %u imported "
+	    "by the GPU, %llu MB past %u groups); %llu MB in surfaces no process holds\n", why, wired >> 20,
+	    B2L_SURFACE_WIRED_MAX >> 20, surfaces, held >> 20, used, imported, other >> 20, (unsigned)B2L_CENSUS_GROUPS,
+	    wired > held ? (wired - held) >> 20 : 0);
+	for (unsigned shown = 0; shown < 10 && shown < groups; shown++) {
+		unsigned best = shown;
+		for (unsigned g = shown + 1; g < groups; g++) {
+			if (b2l_census[g].bytes > b2l_census[best].bytes) {
+				best = g;
+			}
+		}
+		struct b2l_census_group t = b2l_census[shown];
+		b2l_census[shown] = b2l_census[best];
+		b2l_census[best] = t;
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(now - b2l_census[shown].oldest, &ns);
+		IOLog("B2L SURF CENSUS: %s %ux%u fmt 0x%x: %u surfaces, %llu MB, %u in use, %u imported by the GPU, oldest %llu s\n",
+		    b2l_census[shown].creator[0] ? b2l_census[shown].creator : "?", b2l_census[shown].width,
+		    b2l_census[shown].height, b2l_census[shown].format, b2l_census[shown].count,
+		    b2l_census[shown].bytes >> 20, b2l_census[shown].used, b2l_census[shown].imported, ns / 1000000000ull);
+	}
+	OSCompareAndSwap(1, 0, &b2l_census_busy);
 }
 
 B2LSurface *
@@ -788,6 +886,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		return kIOReturnNoMemory;
 	}
 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+	proc_selfname(s->creator, sizeof(s->creator));
+	s->born = mach_absolute_time();
 	ret = b2l_surface_layout(s, props);  /* planes too: their records are in the lock result */
 	if (ret == kIOReturnSuccess) {
 		IOBufferMemoryDescriptor *mem = NULL;
@@ -811,9 +911,24 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		if (mem == NULL) {
 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&b2l_surface_wired);
 			ret = kIOReturnNoMemory;
+			static volatile SInt32 refused;
+			const SInt32 n = OSIncrementAtomic(&refused) + 1;
+			if (n == 1 || n % 100 == 0) {
+				char why[64];
+				snprintf(why, sizeof(why), "%s's %ux%u refused, %d so far", s->creator, s->width, s->height, (int)n);
+				b2l_surface_census(why);
+			}
 		} else {
 			bzero(mem->getBytesNoCopy(), s->allocSize);
 			s->memory = mem;
+			static volatile SInt64 next_mark = 384ll << 20;
+			const SInt64 mark = next_mark;
+			if ((SInt64)b2l_surface_wired >= mark && OSCompareAndSwap64((UInt64)mark, (UInt64)(mark + (128ll << 20)),
+			    (volatile UInt64 *)&next_mark)) {
+				char why[48];
+				snprintf(why, sizeof(why), "past %lld MB", (long long)(mark >> 20));
+				b2l_surface_census(why);
+			}
 			s->mapCache = kIOMapDefaultCache;
 			if (!b2l_surface_publish(s)) {
 				ret = kIOReturnNoResources;

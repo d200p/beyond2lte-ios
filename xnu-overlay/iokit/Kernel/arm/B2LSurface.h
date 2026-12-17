@@ -52,6 +52,9 @@ public:
 	 * the kernel now keeps (b2l_surface_use_publish). */
 	volatile SInt32           useCount;
 	volatile SInt32           useCategory[2];
+	/* Round 117 (boot 116): who made it and when, for the census (b2l_surface_census). */
+	char                      creator[17];
+	uint64_t                  born;         /* mach_absolute_time */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
