@@ -59,7 +59,13 @@ enum {
 	kB2LFBSelectDisplay           = 88,
 };
 
+/* What kern_SwapEnd sends (client+0x18): 1416 bytes in iOS 26 (23G90), 1760 in
+ * 27.2.1 (24B156, kern_SwapEnd at 0x22cda3334). The swap ID, the surface IDs,
+ * the rectangles and the two masks are at the same places in both (24B156's
+ * kern_SwapBegin and kern_SwapSetLayer: client+0xb0, +0xb4, +0xc4, +0x124,
+ * +0x164, +0x168); only the first part is read here. */
 #define B2L_FB_SWAP_REC_SIZE          0x588
+#define B2L_FB_SWAP_REC_SIZE_27       0x6e0
 #define B2L_FB_LAYERS                 4
 #define B2L_FB_NOTIFY_TYPES           8
 #define B2L_FB_NOTIFY_VSYNC           5
@@ -2139,7 +2145,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kB2LFBSwapEnd: {
 		uint8_t rec[B2L_FB_SWAP_REC_SIZE];
 		if (args->structureInputDescriptor != NULL ||
-		    args->structureInput == NULL || args->structureInputSize != B2L_FB_SWAP_REC_SIZE) {
+		    args->structureInput == NULL || (args->structureInputSize != B2L_FB_SWAP_REC_SIZE &&
+		    args->structureInputSize != B2L_FB_SWAP_REC_SIZE_27)) {
 			ret = kIOReturnBadArgument;
 			break;
 		}

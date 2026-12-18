@@ -4675,6 +4675,39 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    return ok ? fn : NULL;
 }
 
+/* S10 port (iOS 27): a call of a VISIBLE FUNCTION REFERENCE, a function this
+ * module only declares (section "air.externally_defined") and the pipeline links.
+ *
+ * In iOS 26's RenderBox four shaders had one (custom_fn). In iOS 27's the code
+ * every fragment shader composites through has one, custom_blend, behind a bit of
+ * the shader's state: 34 of its 58 fragment functions, the ones that draw widgets
+ * and controls. The state is a function constant, but it reaches that code as an
+ * argument of a function translated on its own, so the branch does not fold here
+ * and the call is met whether or not a pipeline has a custom blend.
+ *
+ * Nothing links functions here, so the call answers its colour argument, the
+ * first one of the type it returns: the source as it is, which is what drawing
+ * without a custom effect or blend gives. The note says so.
+ */
+static bool
+unlinked_visible_call(struct air_ctx *c, const struct air_inst *in,
+                      const struct air_function *f, const char *name)
+{
+   const struct air_type *rt = f->fn_type ? f->fn_type->elem : NULL;   /* the return type */
+   for (unsigned i = 0; i < f->num_args; i++) {
+      if (!rt || in->operands[i + 1]->type != rt)
+         continue;
+      nir_def *v = air_get_ssa(c, in->operands[i + 1]);
+      if (!v)
+         return false;
+      air_note(c, "%s is not linked: a call of it answers its argument %u", name, i);
+      air_set(c, &in->base, air_val_ssa(c, v));
+      return true;
+   }
+   return air_error(c, "intrinsic: a call of %s, which the pipeline links, with no argument "
+                       "of the type it returns", name);
+}
+
 /* A call of a function this module defines. The callee is translated as a
  * nir_function (above) and the call becomes a nir_call, which
  * nir_inline_functions folds in after the whole shader is translated.
@@ -4703,6 +4736,9 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (in->num_operands - 1 != f->num_args)
       return air_error(c, "intrinsic: a call of %s with %u arguments, wanting %u", name,
                        in->num_operands - 1, f->num_args);
+
+   if (f->is_declaration && f->section && !strcmp(f->section, "air.externally_defined"))
+      return unlinked_visible_call(c, in, f, name);
 
    /* resolved in the CALLER's value map, which is the live one here */
    struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *,

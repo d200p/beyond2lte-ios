@@ -1,10 +1,10 @@
-# iOS 27.2 on the S10: what changes, and the plan (round 118)
+# iOS 27.2.1 on the S10: what changes, and the plan (rounds 118 and 119)
 
-Written 17 December 2026, before any iOS 27 file was on the PC. The target is iOS 27.2,
-build **24B119**, iPhone17,2, `iPhone17,2_27.2_24B119_Restore.ipsw`, 12,991,731,974 bytes,
-SHA-256 `1cec1c52…b28f` (api.ipsw.me). Apple has since released 27.2.1, **24B156**
-(12,991,708,458 bytes, `bbc9e4a6…f376`), the only one it signs. Both have the same kernel,
-`xnu-13432.42.3~28` (Darwin 27.2.0).
+Written 17 December 2026, brought up to date on 18 December with the files at hand. The target
+is iOS 27.2.1, build **24B156**, iPhone17,2 (12,991,708,458 bytes, SHA-256 `bbc9e4a6…f376`),
+the only one Apple signs; the first version of this page was about 27.2 (24B119). Both have the
+same kernel, `xnu-13432.42.3~28` (Darwin 27.2.0). Nothing here has run on the phone yet: what
+follows was checked against the restore image's files, not in a boot.
 
 ## Sources
 
@@ -17,7 +17,7 @@ SHA-256 `1cec1c52…b28f` (api.ipsw.me). Apple has since released 27.2.1, **24B1
   `docs/ios27/IOS27-TARGET.md`, `docs/ios27/WIFI.md`; the Scion-Project/xnu fork). Their
   measurements are used here as facts. The code in this repository is written here.
 
-## Kernel: done in round 118 (patch 0075)
+## Kernel: round 118 (patch 0075)
 
 | What iOS 27 asks | Without it | Fix |
 |---|---|---|
@@ -34,35 +34,76 @@ The three changes do not hurt iOS 26, so they can be tried on 23G90 first.
   +0x34 of the state page, 22 fields. That is iOS 26's layout, which `B2LSurface.cpp`
   already takes. Scion had to move from iOS 16's.
 
-## Needs the 24B119 files (in order)
+## Checked against the 24B156 files
 
-| # | What | Where | Why |
-|---|---|---|---|
-| 1 | Core Animation's display hooks: 33 QuartzCore addresses and their check words (sw_renderer, push_surface, fb_swap_set_layer, GLES get, blur, ...) | `userspace/b2l-gpu.c` | Every cache address moves; QuartzCore grew 31 KB in 27.2. The hooks check the cache UUID and refuse another, so iOS 27 would run without them: most likely a black screen. Find each function again by symbol (`$S/gfx` tools on `dyld_shared_cache_arm64e.symbols`), then a table per build. |
-| 2 | The Metal device's selectors | `userspace/b2l-metal.c` | A selector that 27.2's QuartzCore or Metal sends and we do not answer aborts backboardd. Compare the selectors 27.2 uses with the ones we implement. |
-| 3 | AIR translation and the shader caches | `scripts/mesa/air/*`, `S:\s10-xfer\cache-23G90` | New metallibs, possibly a newer AIR. Translate QuartzCore's 27 metallib offline before booting. |
-| 4 | Apple80211 layouts | `bsd/net/b2l_hakios_apple80211.c` | Scion found these sizes for iOS 27.0.1 (iPhone 11): SCAN_RESULT and CURRENT_NETWORK 2280 bytes (ours: 1164), ASSOCIATE 656 with 32-bit authentication fields (ours, iOS 26 on iPhone17,2: 908), SCAN_REQ 5528 (the same). Check 27.2's IO80211 for iPhone17,2, then take both layouts by request length. Without this: no scan, no join. |
-| 5 | The extension cache's cdhashes | `iokit/Kernel/arm/b2l_amfi_cache_pins.h` | Pinned for 23G90's `extensions.plist`. 27's will not match: ExtensionKit extensions (widgets) would not load. |
-| 6 | IOMobileFramebuffer, IOGPU, IOSurface clients | `B2LFramebuffer.cpp`, `B2LMali.cpp`, `B2LSurface.cpp` | All changed in 27.2 (ipsw-diffs, via Scion). Check the selectors and struct sizes our user clients answer. |
-| 7 | Sandbox extension layouts, AppleKeyStore | `b2l_sandbox_*.h`, `B2LKeyStore.cpp`, `b2l_aks_core.c` | libsandbox and AppleKeyStore changed. AppleKeyStore gained key-state fields. |
-| 8 | powerd's battery keys, brightness | `B2LBattery.cpp`, `B2LBacklight.h` | Read from 23G90's powerd and backboardd. |
-| 9 | The device tree | `uefi/XnuLoader/DeviceTree.c` | Checked against 26.6.2's DeviceType initializer. Compare with 24B119's d94ap tree. |
-| 10 | The GLES dispatch layout | `scripts/mesa/b2l-target/gen-gli-dispatch.py` | It stops the Mesa build if QuartzCore's GLESContext layout differs from 23G90's. |
-| 11 | The native cache and the arm64e precompiler | `tools/b2l-precompile.c`, `init-native-cache.py`, SYSTEM's `b2l-cache.bin` | Rebuild over 24B119's cache. 27.2.1's has 80 subcache files, among them `.dyldreadonly` and `.dyldlinkedit`. Check that the tools take them. |
-| 12 | Daemons without hardware | `scripts/disable-unsupported-daemons.py` | New in 27.2: `appledepthd` (depth camera: a likely crash loop), `healthcontentd`, `speechmodeltrainingd`, Core AI. `aggregated` is gone. |
-| 13 | The root | `prepare-ios-root.py`, HFS image | 26's root was 20.28 GB in 32 GiB. 27's restore image is about the same size, so it should fit. `LastSystemVersion` must be 24B119, or backboardd migrates at the first boot. |
-| 14 | `system-app-bootstrap` | `userspace/system-app-bootstrap.m` | Done in round 118: it takes 23G90, 24B119 and 24B156, and keeps its receipt per build. |
+The numbers are those of the first version of this page. Everything answers both builds:
+the code picks by cache UUID, by length or by selector, so iOS 26 goes on as it was.
+
+| # | What | Result |
+|---|---|---|
+| 1 | Core Animation's display hooks (`userspace/b2l-gpu.c`) | Found again in 24B156's QuartzCore; a table per build, chosen by the cache's UUID (`gles_builds[]`). |
+| 2 | Metal selectors (`userspace/b2l-metal.c`) | Two new ones: `newSharedEventWithOptions:` and `gpuCoreCount`. The new compute blur (`BlurStateCompute`) asks `supportsFamily:` Apple4, which our device answers NO to: the classic path stays. |
+| 3 | Shaders | AIR is `air64_v29` (26: v28) in the same container and the same bitcode records. All 249 QuartzCore and 109 RenderBox functions read. Three things were missing: see below. |
+| 4 | Apple80211 (`b2l_hakios_apple80211.c`) | SCAN_RESULT and CURRENT_NETWORK are 2280 bytes (26: 2272): the answer takes the request's length. |
+| 5 | The extension cache's pins (`b2l_amfi_cache_pins.h`, `b2l_amfi_detached.h`) | 24B156's added beside 23G90's; 27 has only the SHA-256 CodeDirectory. |
+| 6 | Display, IOGPU, IOSurface clients | SwapEnd (IOMobileFramebuffer) is 1760 bytes instead of 1416: `B2LFramebuffer.cpp` takes both. The others did not change for us. |
+| 7 | Sandbox extensions, AppleKeyStore | No change needed. |
+| 8 | Battery, brightness | powerd 27 reads the cell from a child of AppleSmartBattery, `AppleSmartBatteryPack` (`BatteryData`, `BankCount`, `ID`): `B2LBattery.cpp` publishes it. |
+| 9 | Device tree | No change needed. |
+| 10 | GLES dispatch layout | Same as 23G90's. |
+| 11 | The cache and the precompiler | `b2l-precompile` takes the 82 files: 48.8 million words to convert, no errors. With `b2l_precompiled=1` the UEFI loader skips the native cache. |
+| 12 | Daemons without hardware | The labels disabled on 26 all exist in 27; `com.apple.appledepthd` (depth camera) joins them. |
+| 13 | The root | A second root, beside iOS 26's: see below. |
+| 14 | `system-app-bootstrap` | Takes 23G90, 24B119 and 24B156. |
+
+Also `scripts/patch-ca-software-surface.py` (the software-surface abort in QuartzCore) has
+24B156's addresses.
+
+### Shaders: what was missing
+
+- **The number of mipmap levels.** `variable_blur_frag_lpf` and `_lph` ask for it
+  (`air.get_num_mip_levels_texture_2d`). Panfrost never lowers that query on Bifrost and its
+  compiler ends in `unreachable`: backboardd would have crashed. `patch_pan_query_levels.py`
+  passes the number beside the texture's size.
+- **`custom_blend`.** 34 RenderBox fragment functions call a function that only a pipeline
+  with linked functions has, behind a bit that does not fold here. The translator refused the
+  whole shader, so widgets and controls would have stayed empty. The call now answers the
+  colour it was given (`unlinked_visible_call` in `scripts/mesa/air/air_to_nir.c`).
+- **`llvm.umax.i32`** in `stroke_arc_instanced_vert_lpf` and `_lph` (`air_intrinsics.c`).
+
+Not supported and not used: `backdrop_capture_compute_tile_*` (tile shaders, only for the
+compute blur).
+
+## Two roots in USERDATA
+
+iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first
+32 GiB. The second volume stands at 33 GiB and may be 48 GiB. Sixteen bytes at 32 GiB,
+between the two, say which one boots (`xnu-overlay/bsd/dev/b2l_root_slot.h`):
+
+| At 32 GiB | What boots |
+|---|---|
+| `B2L-ROOT-SLOT=0\n` | the first root |
+| `B2L-ROOT-SLOT=1\n` | the second, or the first if there is no HFS volume there |
+| anything else | one root, the whole partition, as before |
+
+The selector is written from the recovery, so going back to iOS 26 needs no new BOOT image and
+erases nothing. `tests/test_ufs_disk.py` covers it. `scripts/pull-b2l-unified-logs.py --slot 1`
+reads the second root.
 
 ## Steps
 
-1. Round 118's kernel on iOS 26 (23G90): the three kernel changes must not break it.
-2. The owner downloads the 24B119 restore image (13 GB) to S:. Then, in the macOS VM:
-   decrypt the AEA images, mount them read-only and copy the shared cache to
-   `S:\s10-xfer\cache-24B119`.
-3. Items 1–12 offline, against that cache, with tests. Then build a kernel and Mesa.
-4. Build the root (HFS, 32 GiB) in the VM. Keep 23G90's root image to go back.
-5. First boot: USB console. Read the crash loops, the MIG routines, PosterBoard,
-   AppleKeyStore and Wi-Fi from it.
+1. Build the root in the macOS VM: copy the system and the two cryptexes into a case-sensitive
+   HFS+ volume and compare every file with its source, then `prepare-ios-root.py`, the launchd
+   overrides, `b2l-precompile --pacga-mask` and the Core Animation patch.
+2. Build the kernel and Mesa with everything above, and boot **iOS 26** with them first: none
+   of these changes may break it.
+3. With the phone in the recovery: check that the first volume ends at 32 GiB, write the second
+   root at 33 GiB block by block with a readback, then the selector.
+4. First boot of iOS 27, read over the USB console: crash loops, MIG routines, PosterBoard,
+   AppleKeyStore, Wi-Fi. If it does not come up, selector 0 and iOS 26 is back.
 
-**Disk:** S: has 53 GB free. That is enough for the restore image (13 GB), the decrypted
-images (about 16 GB) and a 32 GiB sparse root (about 21 GB used), with little to spare.
+## Known unknowns
+
+- Which MIG routines and IOKit selectors 27 calls that nothing answers: only a boot tells.
+- The shader translation was checked by reading; the translator is compiled on GitHub only.
+- Shaders compile from nothing the first time (about two minutes for iOS 26's first image).

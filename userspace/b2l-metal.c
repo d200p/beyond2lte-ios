@@ -2193,6 +2193,14 @@ device_new_shared_event(id self, SEL _cmd)
 	return event_make(gSharedEventClass);
 }
 
+/* iOS 27's QuartzCore asks for its shared events with MTLSharedEventOptions; none change ours. */
+static id
+device_new_shared_event_options(id self, SEL _cmd, unsigned long options)
+{
+	(void)options;
+	return device_new_shared_event(self, _cmd);
+}
+
 /* The value set, and the listeners it reaches called. */
 static void
 event_signal(id event, uint64_t value)
@@ -4289,6 +4297,15 @@ device_constant_alignment(id self, SEL _cmd)
 	return 256;
 }
 
+/* (Metal Performance Shaders divides its work by it; no protocol declares it, so a zero by forwarding is not possible) */
+static unsigned long
+device_core_count(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 12;                              /* the Mali-G76 MP12 */
+}
+
 static unsigned long
 device_max_fragment_samplers(id self, SEL _cmd)
 {
@@ -4730,6 +4747,7 @@ register_object_classes(Class device)
 		objc_registerClassPair(c);
 		gSharedEventClass = c;
 		class_addMethod(device, S("newSharedEvent"), (IMP)device_new_shared_event, "@@:");
+		class_addMethod(device, S("newSharedEventWithOptions:"), (IMP)device_new_shared_event_options, "@@:Q");
 		class_addMethod(device, S("newSharedEventWithHandle:"), (IMP)object_nil_id, "@@:@");
 	}
 	if ((c = object_class("B2LMetalFence", fence)) != Nil) {
@@ -4839,6 +4857,7 @@ register_object_classes(Class device)
 	    "Q@:Q");
 	class_addMethod(device, S("minConstantBufferAlignmentBytes"), (IMP)device_constant_alignment, "Q@:");
 	class_addMethod(device, S("maxFragmentSamplers"), (IMP)device_max_fragment_samplers, "Q@:");
+	class_addMethod(device, S("gpuCoreCount"), (IMP)device_core_count, "Q@:");
 	class_addMethod(device, S("recommendedMaxWorkingSetSize"), (IMP)device_working_set, "Q@:");
 }
 

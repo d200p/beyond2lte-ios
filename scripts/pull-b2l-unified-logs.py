@@ -60,7 +60,7 @@ class ImageReader:
         return data
 
 class AdbReader:
-    def __init__(self, adb, serial=SERIAL, device=DEVICE):
+    def __init__(self, adb, serial=SERIAL, device=DEVICE, slot=0):
         # Defaults are the original S10+ handset. Another phone passes its own
         # serial and either its resolved USERDATA node or the by-name link.
         require(re.fullmatch(r'[A-Za-z0-9._:-]{1,64}', serial) is not None, 'invalid ADB serial')
@@ -87,8 +87,12 @@ class AdbReader:
                 source = self.shell('readlink -f ' + shlex.quote(source)).decode().strip()
             require(source != device, 'source volume is mounted; export requires a quiescent recovery volume')
         self.size = int(self.shell('blockdev --getsize64 ' + device).strip())
+        # Slot 1 is the second root, at 33 GiB (xnu-overlay/bsd/dev/b2l_root_slot.h).
+        require(slot in (0, 1), 'root slot must be 0 or 1')
+        self.base = slot * (33 << 30)
+        self.size -= self.base
         require(1024 * 1024 <= self.size <= 2**50 and self.size % 4096 == 0, 'invalid block device size')
-        self.identity = {'transport': 'ADB read only', 'serial': serial,
+        self.identity = {'transport': 'ADB read only', 'serial': serial, 'slot': slot,
                          'product': product.decode(), 'state': 'recovery', 'device': device}
     def call(self, *args):
         return subprocess.check_output(self.adb + list(args), timeout=180)
@@ -98,7 +102,7 @@ class AdbReader:
         require(0 <= offset <= self.size and 0 <= size <= self.size - offset, 'read outside block device')
         if not size:
             return b''
-        first = offset // 4096
+        first = (self.base + offset) // 4096
         count = (offset % 4096 + size + 4095) // 4096
         data = self.call('exec-out', 'sh', '-c',
                          f'dd if={self.device} bs=4096 skip={first} count={count} 2>/dev/null')
@@ -439,6 +443,7 @@ def main():
     parser.add_argument('--serial', default=SERIAL, help='ADB serial of the phone in recovery (default: the original S10+ handset)')
     parser.add_argument('--userdata', default=DEVICE,
                         help='USERDATA block device, /dev/block/sdXN or /dev/block/by-name/userdata (default: the original S10+ node)')
+    parser.add_argument('--slot', type=int, choices=(0, 1), default=0, help='root slot on the phone (1: the second root)')
     args = parser.parse_args()
     try:
         prefixes = list(args.include_prefix)
@@ -448,7 +453,7 @@ def main():
         for prefix in prefixes:
             require(prefix.startswith('/') and len(prefix) > 1, 'include prefix must be absolute')
             safe_relative(prefix[1:])
-        reader = ImageReader(args.image) if args.image else AdbReader(args.adb, args.serial, args.userdata)
+        reader = ImageReader(args.image) if args.image else AdbReader(args.adb, args.serial, args.userdata, args.slot)
         receipt = export(reader, args.output, prefixes)
         print(json.dumps({'archive': str(args.output), 'complete': receipt['complete'], 'errors': receipt['errors']}))
         return 0 if receipt['complete'] else 2

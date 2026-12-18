@@ -49,3 +49,10 @@ made in a commit of its own so the difference from upstream stays readable:
   `generated(5colorDv4_Dh)`); `name` stays as it was, which for a fragment
   input is its `air.arg_name` and does not match the vertex output's. The Metal
   runtime links a pipeline's fragment inputs to its vertex outputs with it.
+- `air_to_nir.c` (`unlinked_visible_call`), iOS 27.2.1 (24B156, `air64_v29`): a
+  call of a visible function reference (`custom_blend.MTL_VISIBLE_FN_REF`, only
+  declared, section `air.externally_defined`) answers its colour argument, with
+  a note. iOS 27's RenderBox has one in 34 fragment functions behind a bit that
+  does not fold here; every one of them would have been refused.
+- `air_intrinsics.c`: `llvm.umax`, `llvm.umin`, `llvm.smax` and `llvm.smin`
+  (iOS 27's `stroke_arc_instanced_vert_lpf` and `_lph`).

@@ -38,7 +38,6 @@ class AppleSmartBattery : public IOPMPowerSource {
 	void setNumber(const char *key, int64_t value, unsigned bits = 32);
 	void setBool(const char *key, bool value);
 	void setPSObject(const char *key, OSObject *value);
-	static void dictNumber(OSDictionary *d, const char *key, int64_t value);
 	/* Boot 94: iOS still showed the 59 % read at publication while this
 	 * read 60, then 61, up to 100 %, with UpdateTime moving. Who reads the
 	 * properties, who registered for the messages, and what messageClients
@@ -46,6 +45,7 @@ class AppleSmartBattery : public IOPMPowerSource {
 	mutable volatile SInt32 reads, interests, messages, lastMessageResult;
 	mutable char lastReader[24];
 public:
+	static void dictNumber(OSDictionary *d, const char *key, int64_t value);
 	void apply(const struct b2l_battery_state *s);
 	using IOService::registerInterest;
 	IONotifier *registerInterest(const OSSymbol *typeOfInterest, IOServiceInterestHandler handler, void *target,
@@ -55,6 +55,45 @@ public:
 	void readers(char *out, size_t size);
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource);
+
+/*
+ * iOS 27's powerd (24B156) still takes the level and the charger's state from
+ * AppleSmartBattery, but the cell's capacities, voltage, current, cycles and
+ * serial from a service of this class for each of BatteryPackCount packs (one
+ * when absent, as here): it looks for the one whose "ID" is the pack's index
+ * and reads its "BatteryData". Without it every pack field stays zero. No banks
+ * below it: BankCount 0 is taken as such. iOS 26 never looks for this class.
+ */
+class AppleSmartBatteryPack : public IOService {
+	OSDeclareDefaultStructors(AppleSmartBatteryPack);
+public:
+	void apply(const struct b2l_battery_state *s);
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService);
+
+void
+AppleSmartBatteryPack::apply(const struct b2l_battery_state *s)
+{
+	OSDictionary *data = OSDictionary::withCapacity(12);
+	if (data == NULL) return;
+	AppleSmartBattery::dictNumber(data, "RemainingCapacity", s->remaining_mah);
+	AppleSmartBattery::dictNumber(data, "MaxCapacity", s->full_mah);
+	AppleSmartBattery::dictNumber(data, "NominalChargeCapacity", s->full_mah);
+	if (s->design_mah) AppleSmartBattery::dictNumber(data, "DesignCapacity", s->design_mah);
+	AppleSmartBattery::dictNumber(data, "Voltage", s->millivolts);
+	AppleSmartBattery::dictNumber(data, "AverageCurrent", s->avg_milliamps);
+	AppleSmartBattery::dictNumber(data, "CycleCount", s->cycles);
+	AppleSmartBattery::dictNumber(data, "StateOfCharge", s->percent);
+	AppleSmartBattery::dictNumber(data, "FullyCharged", s->full ? 1 : 0);
+	if (s->temp_valid) AppleSmartBattery::dictNumber(data, "Temperature", s->temp_centi_c);
+	OSString *serial = OSString::withCString("B2L-S10-BATTERY");  /* the phone's own is not read */
+	if (serial != NULL) {
+		data->setObject("Serial", serial);
+		serial->release();
+	}
+	setProperty("BatteryData", data);
+	data->release();
+}
 
 IONotifier *
 AppleSmartBattery::registerInterest(const OSSymbol *typeOfInterest, IOServiceInterestHandler handler, void *target,
@@ -208,6 +247,7 @@ class B2LBattery : public IOService {
 	IOWorkLoop *loop;
 	IOTimerEventSource *timer;
 	AppleSmartBattery *battery;
+	AppleSmartBatteryPack *pack;    /* may be missing: iOS 27 only */
 	unsigned failures, logs, transferLogs, keepAliveLogs;
 	struct b2l_battery_state last;
 	bool published, keepAlive;
@@ -423,9 +463,11 @@ B2LBattery::sample()
 		gB2LBatteryTempValid = true;
 	}
 
+	if (pack != NULL) pack->apply(&s);      /* first: battery->apply() makes powerd read both */
 	battery->apply(&s);
 	if (!published) {
 		published = true;
+		if (pack != NULL) pack->registerService();
 		battery->registerService();
 		b2l_diag_record("B2L BATTERY: AppleSmartBattery published\n");
 	}
@@ -504,6 +546,14 @@ B2LBattery::start(IOService *provider)
 	if (!battery || !battery->init() || !battery->attach(this) || !battery->start(this)) {
 		OSSafeReleaseNULL(battery);
 		return false;
+	}
+	pack = OSTypeAlloc(AppleSmartBatteryPack);
+	if (pack != NULL && (!pack->init() || !pack->attach(battery) || !pack->start(battery))) {
+		OSSafeReleaseNULL(pack);
+	}
+	if (pack != NULL) {
+		pack->setProperty("ID", 0ull, 32);
+		pack->setProperty("BankCount", 0ull, 32);
 	}
 	loop = IOWorkLoop::workLoop();
 	timer = IOTimerEventSource::timerEventSource(this, &B2LBattery::poll);

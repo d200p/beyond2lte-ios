@@ -98,6 +98,9 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_bo_import.py" "$src/src/gallium/dr
 # A refused staging texture fails the map instead of crashing (boot 91): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_resource_staging.py" \
   "$src/src/gallium/drivers/panfrost/pan_resource.c"
+# The number of mip levels, which iOS 27's variable blur asks for: see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_pan_query_levels.py" \
+  "$src/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c" "$src/src/gallium/drivers/panfrost/pan_cmdstream.c"
 # M4 (boot 83): Panfrost's disk shader cache (shader-cache=enabled above), the
 # driver named by a SHA-1 of the Mesa release and every file under
 # scripts/mesa instead of an ELF build-id: see the script.

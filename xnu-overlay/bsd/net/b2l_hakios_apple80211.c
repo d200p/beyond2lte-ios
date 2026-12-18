@@ -143,7 +143,12 @@ struct apple80211_scan_request {
 	uint32_t short_ssid, unused_3;
 };
 
-/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
+/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes in 16.5. iOS 26 (23G90) asks for 2272 and 27.2.1 (24B156)
+ * for 2280: the same fields at the same places up to the elements, which may be 2048 bytes long, then a tail that has
+ * the timestamp (0x8d0) and the RSN priority (0x8d8, 0x8dc), and in 27 also the PHY mode (0x8e0) and whether the
+ * connection is MRSNO, MLO and EMLSR (0x8e4 to 0x8e6). The framework fills its buffer with 0xaa before it asks, so a
+ * tail not written reads as "a multi-link network": it is given as zeroes. */
+#define SCAN_RESULT_MOST        4096
 struct apple80211_scan_result {
 	uint32_t version;
 	struct apple80211_channel channel;
@@ -262,7 +267,9 @@ give(const struct apple80211req *request, const void *data, size_t length)
 static int
 give_network(const struct apple80211req *request, const struct hakios_sta_bss *bss)
 {
-	struct apple80211_scan_result *result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
+	size_t size = request->req_len <= sizeof(struct apple80211_scan_result) ? sizeof(struct apple80211_scan_result) :
+	    request->req_len < SCAN_RESULT_MOST ? request->req_len : SCAN_RESULT_MOST;
+	struct apple80211_scan_result *result = kalloc_data(size, Z_WAITOK | Z_ZERO);
 	unsigned room = sizeof(result->elements);
 	int error;
 
@@ -304,8 +311,8 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 			}
 		}
 	}
-	error = give(request, result, sizeof(*result));
-	kfree_data(result, sizeof(*result));
+	error = give(request, result, size);
+	kfree_data(result, size);
 	return error;
 }
 

@@ -21,8 +21,11 @@ routine calls the unchanged wrapper body, and for a non-NULL result calls
 QuartzCore's own list-insert function unless the surface is already listed.
 Surface removal already unlinks listed surfaces, so nothing else changes.
 
-Only the iOS 26.6.2 (23G90) arm64e cache precompiled by b2l-precompile is
-accepted: the cache UUID and both functions' bytes must match exactly.
+Only the arm64e caches of iOS 26.6.2 (23G90) and 27.2.1 (24B156), precompiled by
+b2l-precompile, are accepted: the cache UUID and both functions' bytes must match
+exactly. In 27 the same two functions were found by their symbols
+(SWContext::create_surface_from_iosurface, Context::track_surface); the surface's
+flags and the context's two lists moved up by 8 bytes.
 Run after b2l-precompile --write. --dry-run first, --verify afterwards,
 --undo restores the original bytes.
 """
@@ -34,18 +37,37 @@ import struct
 import sys
 
 CACHE = 'private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
-UUID = 'cc670b308fdb34daafab7aee1251384b'
-WRAPPER = 0x18410D2C8           # software context vtable slot 92
-WRAPPER_LEN = 0xC0
-WRAPPER_SHA = '74f85af044fe8c43010c152c8b73759c4b4dd5adb2020b8c2b99e210c5c9aac8'
-INSERT = 0x1840D8C58            # context surface-list insert (Metal wrapper uses it)
-INSERT_LEN = 0x94
-INSERT_SHA = 'a0daa8dcd7e1e352693e58f4117bbcf1aaba78f486f9771cd9b6e90a09bc428c'
 NOP = 0xD503201F
 PAGE = 0x1000                   # b2l-precompile judges cave pages at 4 KiB
 TEXT_STUBS = 0x8                # its stub pages must hold only stub words
 BRANCH_RANGE = 1 << 27          # B/BL: +-128 MiB
 ROUTINE_SIZE = 23 * 4
+
+
+class Build:
+    """One iOS build: the software context's IOSurface wrapper (vtable slot 92 in
+    23G90), the context surface-list insert the Metal wrapper uses, their
+    precompiled bytes, and the fields the routine reads."""
+    def __init__(self, name, wrapper, wrapper_len, wrapper_sha, insert, insert_len, insert_sha, flags, lists):
+        self.name = name
+        self.wrapper, self.wrapper_len, self.wrapper_sha = wrapper, wrapper_len, wrapper_sha
+        self.insert, self.insert_len, self.insert_sha = insert, insert_len, insert_sha
+        self.flags = flags      # surface: the flag word
+        self.lists = lists      # context: list heads without and with flag 0x400
+
+
+BUILDS = {
+    'cc670b308fdb34daafab7aee1251384b': Build(
+        'iOS 26.6.2 (23G90)',
+        0x18410D2C8, 0xC0, '74f85af044fe8c43010c152c8b73759c4b4dd5adb2020b8c2b99e210c5c9aac8',
+        0x1840D8C58, 0x94, 'a0daa8dcd7e1e352693e58f4117bbcf1aaba78f486f9771cd9b6e90a09bc428c',
+        0x5C, (0x58, 0x60)),
+    '8febf8f6d18d340d8a42095a254c8e62': Build(
+        'iOS 27.2.1 (24B156)',
+        0x1845B939C, 0xC0, '22ac8e0b398de50c0fea4c2e164e90ec632b9a4aff83827602b5d9ca22a01ea5',
+        0x1843F5EC8, 0x6C, 'f34b16fcec3bcebec2a65e075795d257390eb78b681977cbf731b978962a3eaa',
+        0x64, (0x60, 0x68)),
+}
 
 
 def branch(pc, target, link=False):
@@ -63,9 +85,9 @@ def cond(pc, target, base):
     return base | (((delta >> 2) & 0x7FFFF) << 5)
 
 
-def routine(cave):
+def routine(b, cave):
     """Call the wrapper body; insert a non-NULL result unless already listed."""
-    body = WRAPPER + 4  # the original function after its entry NOP
+    body = b.wrapper + 4  # the original function after its entry NOP
     words = [
         0xA9BE7BFD,                 # 0  stp  x29, x30, [sp, #-32]!
         0x910003FD,                 # 1  mov  x29, sp
@@ -75,10 +97,10 @@ def routine(cave):
         0xF9000FE0,                 # 5  str  x0, [sp, #24]        surface
         0xAA0003E1,                 # 6  mov  x1, x0
         0xF9400BE0,                 # 7  ldr  x0, [sp, #16]
-        0xB9405C29,                 # 8  ldr  w9, [x1, #92]
-        0xD2800B0A,                 # 9  mov  x10, #0x58
+        0xB9400029 | b.flags // 4 << 10,    # 8  ldr  w9, [x1, #flags]
+        0xD280000A | b.lists[0] << 5,       # 9  mov  x10, #list without the flag
         0x7216013F,                 # 10 tst  w9, #0x400
-        0xD2800C0B,                 # 11 mov  x11, #0x60
+        0xD280000B | b.lists[1] << 5,       # 11 mov  x11, #list with it
         0x9A8B014A,                 # 12 csel x10, x10, x11, eq
         0xF86A6809,                 # 13 ldr  x9, [x0, x10]        list head
         None,                       # 14 loop: cbz x9, insert
@@ -86,7 +108,7 @@ def routine(cave):
         None,                       # 16 b.eq listed
         0xF9400929,                 # 17 ldr  x9, [x9, #16]        next
         None,                       # 18 b    loop
-        None,                       # 19 insert: bl INSERT
+        None,                       # 19 insert: bl b.insert
         0xF9400FE0,                 # 20 listed: ldr x0, [sp, #24]
         0xA8C27BFD,                 # 21 done: ldp x29, x30, [sp], #32
         0xD65F03C0,                 # 22 ret
@@ -97,7 +119,7 @@ def routine(cave):
     words[14] = cond(at(14), at(19), 0xB4000000 | 9)
     words[16] = cond(at(16), at(20), 0x54000000 | 0)
     words[18] = branch(at(18), at(14))
-    words[19] = branch(at(19), INSERT, link=True)
+    words[19] = branch(at(19), b.insert, link=True)
     return struct.pack('<%dI' % len(words), *words)
 
 
@@ -164,7 +186,7 @@ class Cache:
                 pos += n
         return ranges
 
-    def find_cave(self, size):
+    def find_cave(self, size, targets):
         """Nearest all-zero 4 KiB page outside every image, in branch range.
 
         This is the page rule b2l-precompile uses for PACGA routines: executable
@@ -177,8 +199,8 @@ class Cache:
         for a, msize, fo, f, flags, init in self.maps:
             if not init & 4 or flags & TEXT_STUBS:
                 continue
-            lo = max(a, min(WRAPPER, INSERT) - BRANCH_RANGE + PAGE)
-            hi = min(a + msize, max(WRAPPER, INSERT) + BRANCH_RANGE - PAGE)
+            lo = max(a, min(targets) - BRANCH_RANGE + PAGE)
+            hi = min(a + msize, max(targets) + BRANCH_RANGE - PAGE)
             if lo >= hi:
                 continue
             with open(f, 'rb') as fh:
@@ -190,8 +212,8 @@ class Cache:
                     continue
                 if any(s < va + PAGE and va < e for s, e in ranges):
                     continue
-                if all(abs(t - va) < BRANCH_RANGE - PAGE for t in (WRAPPER, INSERT)) and \
-                        (best is None or abs(va - WRAPPER) < abs(best - WRAPPER)):
+                if all(abs(t - va) < BRANCH_RANGE - PAGE for t in targets) and \
+                        (best is None or abs(va - targets[0]) < abs(best - targets[0])):
                     best = va
         if best is None:
             sys.exit('no all-zero page outside images within branch range')
@@ -199,16 +221,16 @@ class Cache:
         return best
 
 
-def current_cave(cache):
+def current_cave(cache, b):
     """Cave address if the wrapper entry already branches to our routine."""
-    word = struct.unpack('<I', cache.read(WRAPPER, 4))[0]
+    word = struct.unpack('<I', cache.read(b.wrapper, 4))[0]
     if word == NOP:
         return None
     if word >> 26 != 0x05:
         sys.exit(f'unexpected wrapper entry {word:#010x}')
     imm = word & 0x3FFFFFF
-    target = WRAPPER + 4 * (imm - (1 << 26) if imm & (1 << 25) else imm)
-    expected = routine(target)
+    target = b.wrapper + 4 * (imm - (1 << 26) if imm & (1 << 25) else imm)
+    expected = routine(b, target)
     if cache.read(target, len(expected)) != expected:
         sys.exit(f'wrapper entry branches to {target:#x}, which is not this routine')
     return target
@@ -226,41 +248,42 @@ def main():
     if not path.is_file():
         sys.exit(f'no arm64e shared cache under {a.root}')
     cache = Cache(str(path))
-    if cache.uuid != UUID:
-        sys.exit(f'cache UUID {cache.uuid} is not iOS 26.6.2 (23G90) {UUID}')
-    if hashlib.sha256(cache.read(INSERT, INSERT_LEN)).hexdigest() != INSERT_SHA:
+    b = BUILDS.get(cache.uuid)
+    if b is None:
+        sys.exit(f'cache UUID {cache.uuid} is none of: ' + ', '.join(x.name for x in BUILDS.values()))
+    if hashlib.sha256(cache.read(b.insert, b.insert_len)).hexdigest() != b.insert_sha:
         sys.exit('QuartzCore list-insert bytes differ (run b2l-precompile --write first)')
-    cave = current_cave(cache)
-    body = cache.read(WRAPPER + 4, WRAPPER_LEN - 4)
-    if hashlib.sha256(struct.pack('<I', NOP) + body).hexdigest() != WRAPPER_SHA:
+    cave = current_cave(cache, b)
+    body = cache.read(b.wrapper + 4, b.wrapper_len - 4)
+    if hashlib.sha256(struct.pack('<I', NOP) + body).hexdigest() != b.wrapper_sha:
         sys.exit('software surface wrapper bytes differ (run b2l-precompile --write first)')
 
     if a.verify:
         if cave is None:
             sys.exit('not patched')
-        print(f'verified: software wrapper {WRAPPER:#x} -> routine {cave:#x} -> insert {INSERT:#x}')
+        print(f'verified: software wrapper {b.wrapper:#x} -> routine {cave:#x} -> insert {b.insert:#x}')
         return
     if a.undo:
         if cave is None:
             print('not patched; nothing to undo')
             return
-        cache.write(WRAPPER, struct.pack('<I', NOP))
-        cache.write(cave, bytes(len(routine(cave))))
+        cache.write(b.wrapper, struct.pack('<I', NOP))
+        cache.write(cave, bytes(len(routine(b, cave))))
         print(f'restored wrapper entry and zeroed {cave:#x}')
         return
     if cave is not None:
-        print(f'already patched: wrapper {WRAPPER:#x} -> routine {cave:#x}')
+        print(f'already patched: wrapper {b.wrapper:#x} -> routine {cave:#x}')
         return
-    cave = cache.find_cave(ROUTINE_SIZE)
-    code = routine(cave)
-    entry = struct.pack('<I', branch(WRAPPER, cave))
-    print(f'wrapper {WRAPPER:#x}: nop -> b {cave:#x}; routine {len(code)} bytes at {cave:#x} '
+    cave = cache.find_cave(ROUTINE_SIZE, (b.wrapper, b.insert))
+    code = routine(b, cave)
+    entry = struct.pack('<I', branch(b.wrapper, cave))
+    print(f'{b.name}: wrapper {b.wrapper:#x}: nop -> b {cave:#x}; routine {len(code)} bytes at {cave:#x} '
           f'({os.path.basename(cache.locate(cave, 4)[0])})')
     if a.dry_run:
         print('dry run: nothing written')
         return
     cache.write(cave, code)     # routine first: the entry branch never points at zeros
-    cache.write(WRAPPER, entry)
+    cache.write(b.wrapper, entry)
     print('patched')
 
 

@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * Owner-selected development pins for iPhone17,2 / 23G90 extensions.plist.
- * These are local admission pins, not an Apple signature or trust-chain claim.
- * Both CodeDirectories and all24 content pages were checked against the exact
- * plist/signature pair; tests/test-amfi-iokit.py verifies provenance separately.
+ * Owner-selected development pins for iPhone17,2 extensions.plist: 23G90's
+ * two CodeDirectories (SHA-1, SHA-256 truncated to 20 bytes) and 27.2.1
+ * (24B156)'s only one (SHA-256, truncated). These are local admission pins,
+ * not an Apple signature or trust-chain claim. Every CodeDirectory's 24 content
+ * pages were checked against the exact plist/signature pair of its build;
+ * tests/test-amfi-iokit.py verifies provenance separately.
  */
 #ifndef B2L_AMFI_CACHE_PINS_H
 #define B2L_AMFI_CACHE_PINS_H
 static const uint8_t b2l_extension_cache_cdhashes[][20] = {
     {0x06, 0x2b, 0x01, 0x23, 0xe6, 0x41, 0xfb, 0xb2, 0x01, 0x6b, 0xf4, 0x5b, 0xe3, 0x07, 0xbd, 0x41, 0x62, 0x4c, 0x26, 0xb2},
     {0x34, 0x81, 0xd5, 0x07, 0xe8, 0x58, 0x75, 0x8e, 0x8b, 0xed, 0xd8, 0xb5, 0x68, 0x8b, 0xdc, 0x6c, 0x14, 0x93, 0xd7, 0x24},
+    {0xc0, 0xb7, 0xe0, 0x6e, 0xf5, 0xac, 0xa0, 0xba, 0x94, 0xc9, 0xb2, 0xd9, 0x7f, 0x8a, 0x84, 0xea, 0x77, 0xc2, 0x81, 0x57},
 };
 #endif

@@ -66,8 +66,27 @@ static struct apple80211_channel heard(unsigned frequency)
     assert(give_network(&request, &bss) == 0 && result.ssid_length == 3 && !memcmp(result.ssid, "abc", 3));
     return result.channel;
 }
+/* iOS 26 asks for 2272 bytes and 27.2.1 for 2280, filled with 0xaa: the tail says no more than "not known". */
+static void whole(uint32_t size)
+{
+    static uint8_t room[SCAN_RESULT_MOST + 64];
+    struct hakios_sta_bss bss = { .frequency = 2437, .ssid_length = 3, .ssid = "abc", .elements_length = 2, .elements = { 0, 0 } };
+    struct apple80211req request = { .req_type = 11, .req_len = size, .req_data = (user_addr_t)(uintptr_t)room };
+    const unsigned given = size < SCAN_RESULT_MOST ? size : SCAN_RESULT_MOST;
+    memset(room, 0xaa, sizeof(room));
+    assert(give_network(&request, &bss) == 0);
+    const struct apple80211_scan_result *result = (const void *)room;
+    assert(size < offsetof(struct apple80211_scan_result, elements) || (result->ssid_length == 3 && result->flags == 0));
+    for (unsigned i = sizeof(*result); i < given; i++)
+        assert(room[i] == 0);
+    for (unsigned i = given; i < sizeof(room); i++)
+        assert(room[i] == 0xaa);
+}
 int main(void)
 {
+    static const uint32_t sizes[] = { 64, 1164, 2272, 2280, SCAN_RESULT_MOST, 0xffffffffu };
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+        whole(sizes[i]);
     const unsigned own_2 = CHANNEL_20MHZ | CHANNEL_2GHZ | CHANNEL_ACTIVE, own_5 = CHANNEL_20MHZ | CHANNEL_5GHZ | CHANNEL_ACTIVE;
     /* Before any scan was asked for: the radio's own flags. */
     assert(heard(2437).channel == 6 && heard(2437).flags == own_2 && heard(5180).flags == own_5);
@@ -83,7 +102,7 @@ int main(void)
     assert(scan(64, 36, CHANNEL_5GHZ | 0x400) == 64 && heard(5180).flags == (CHANNEL_5GHZ | 0x400));
     assert(scan(65, 36, CHANNEL_5GHZ | 0x400) == 0 && asked_channel_count == 0 && heard(5180).flags == own_5);
     assert(scan(0xffffffffu, 36, CHANNEL_5GHZ | 0x400) == 0 && asked_channel_count == 0 && heard(5180).flags == own_5);
-    puts("Wi-Fi scan results: the channel flags the scan asked with, the radio's own otherwise: passed");
+    puts("Wi-Fi scan results: the channel flags the scan asked with, the radio's own otherwise; a tail of zeroes: passed");
     return 0;
 }
 '''

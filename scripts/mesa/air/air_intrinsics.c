@@ -1768,6 +1768,23 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
       return true;
    }
+   /* S10 port (iOS 27): the integer minimum and maximum, which LLVM writes for
+    * a compare and a select; QuartzCore's stroke_arc_instanced_vert_lpf and
+    * _lph have llvm.umax.i32. */
+   if (!strncmp(name, "llvm.umax.", 10) || !strncmp(name, "llvm.umin.", 10) ||
+       !strncmp(name, "llvm.smax.", 10) || !strncmp(name, "llvm.smin.", 10)) {
+      if (in->num_operands != 3)
+         return air_error(c, "intrinsic: %s of %u arguments", name, in->num_operands - 1);
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      nir_def *b = air_get_ssa(c, in->operands[2]);
+      if (!a || !b)
+         return false;
+      bool is_signed = name[5] == 's', is_max = name[7] == 'a';
+      air_set(c, &in->base, air_val_ssa(c,
+         is_signed ? (is_max ? nir_imax(&c->b, a, b) : nir_imin(&c->b, a, b))
+                   : (is_max ? nir_umax(&c->b, a, b) : nir_umin(&c->b, a, b))));
+      return true;
+   }
    if (!strcmp(name, "llvm.trap"))
       return air_error(c, "intrinsic: llvm.trap");
    return air_error(c, "intrinsic: %s", name);
