@@ -56,6 +56,17 @@ the code picks by cache UUID, by length or by selector, so iOS 26 goes on as it 
 | 13 | The root | A second root, beside iOS 26's: see below. |
 | 14 | `system-app-bootstrap` | Takes 23G90, 24B119 and 24B156. |
 
+**The wallpaper store.** PosterBoard marks every directory of its store purgeable with APFS's
+`fsctl()`s (group `J`: 3, 68, 109, 111, 113), whatever the volume is. HFS answered ENOTTY, and
+Scion-Project measured on a Galaxy S9 that iOS 27 then makes no store and shows no wallpaper.
+`scripts/stage-hfs.py` (revision 4) accepts the five and keeps nothing;
+`b2l_hfs_purgeable_noop=0` goes back. The numbers were read in 24B156's PosterFoundation.
+
+**Data inside the code.** Scion's other finding, tables in `__text` that a rewrite by bit
+pattern damages, does not touch us: this CPU has LSE and FP16, so `b2l-precompile` leaves them
+alone. Of 937 million words in 24B156's code sections, the only one it could take for an
+instruction and that is data (an `LDRAB` in libsystem_m's table) has no converted form.
+
 Also `scripts/patch-ca-software-surface.py` (the software-surface abort in QuartzCore) has
 24B156's addresses.
 
