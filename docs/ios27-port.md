@@ -103,9 +103,12 @@ reads the second root.
 
 ## Steps
 
-1. Build the root in the macOS VM: copy the system and the two cryptexes into a case-sensitive
-   HFS+ volume and compare every file with its source, then `prepare-ios-root.py`, the launchd
-   overrides, `b2l-precompile --pacga-mask` and the Core Animation patch.
+1. **Done on 18 December.** The root, built in the macOS VM: the system and the two cryptexes
+   copied into a case-sensitive HFS+ volume of 48 GiB (mount the sources with `-owners on`, or
+   every file gets the wrong owner) and every file compared with its source; then
+   `prepare-ios-root.py`, the launchd overrides, the staged apps, `b2l-precompile --pacga-mask`
+   (68.6 million words in 4,095 programs and the cache, none left) and the Core Animation
+   patch. 25 GB used; `fsck_hfs` finds nothing.
 2. Build the kernel and Mesa with everything above, and boot **iOS 26** with them first: none
    of these changes may break it.
 3. With the phone in the recovery: check that the first volume ends at 32 GiB, write the second
@@ -116,5 +119,7 @@ reads the second root.
 ## Known unknowns
 
 - Which MIG routines and IOKit selectors 27 calls that nothing answers: only a boot tells.
+- Two launchd jobs changed: `batterytrapd` now runs at load, `driverkitd` is started again when
+  it fails. Neither was seen on this port yet.
 - The shader translation was checked by reading; the translator is compiled on GitHub only.
 - Shaders compile from nothing the first time (about two minutes for iOS 26's first image).
