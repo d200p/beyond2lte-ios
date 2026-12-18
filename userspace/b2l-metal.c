@@ -263,12 +263,16 @@ shown_to_this_process(int level)
 		say("M3: %s shown the device too, for widgets (b2l_metal=%d)", name, level);
 		return true;
 	}
-	/* Boot 120: iOS 27's Weather asks for the default device when it starts
-	 * and goes on with the nil it gets: it ends at once, with a null pointer.
-	 * It draws its skies with Metal. */
-	if (level >= 2 && name != NULL && strcmp(name, "Weather") == 0) {
-		say("M3: %s shown the device too: it ends without one (b2l_metal=%d)", name, level);
-		return true;
+	/* Boot 120, iOS 27: the apps that have nothing to fall back on. Weather goes
+	 * on with the nil it gets and ends with a null pointer, Maps never draws its
+	 * map (iOS 26's was not shown the device either), Photos stays stuck when a
+	 * picture is opened. */
+	static const char *const metal_only[] = { "Weather", "Maps", "Photos" };
+	for (size_t i = 0; level >= 2 && name != NULL && i < sizeof(metal_only) / sizeof(metal_only[0]); i++) {
+		if (strcmp(name, metal_only[i]) == 0) {
+			say("M3: %s shown the device too: it does not work without one (b2l_metal=%d)", name, level);
+			return true;
+		}
 	}
 	if (level >= 1 && named_on_the_console(name)) {
 		say("M3: %s shown the device too, as asked on the USB console", name);

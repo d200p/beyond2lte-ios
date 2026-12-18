@@ -126,8 +126,8 @@ kernel panic, no GPU fault, no wave of killed processes. What is left, and its f
 | appleaccountd, axassetsd, duetexpertd, familycircled, StatusKitAgent and others ending again and again | XPC asks the kernel whether a peer meets a lightweight code requirement; iOS 27's are whole expressions, and ours knew only one form | `b2l_lwcr_eval.h`: the requirement is evaluated. What is not understood is still refused, and traced. `tests/test-lwcr.py` |
 | Widgets drawn in part: six RenderBox shaders refused 335 times | `[[color(expression)]]`: the target number is computed by the module's static constructor, and the interface is read before it; and a visible function table handed on to a function | `air_to_nir.c`: `md_attr_int`, `md_gated_off`. The evaluator was compared with a second one over the 23,850 cases of iOS 26's and iOS 27's modules: no difference |
 | STExtractionService (it unpacks what iOS downloads) ending 33 times, on iOS 26 too | The only plain ARM64 program of iOS: the emulation was for ARM64e programs, and the shared cache is ARM64e's for everyone. Third-party apps are plain ARM64 | Patch 0006's condition |
-| Weather ending when it opens | It asks for the Metal device, gets none, goes on with a null pointer | `b2l-metal.c` shows it the device |
-| Photos stuck when a picture is opened | Not known. It asks for the Metal device too | The console's `metal` and `stack` commands, to find out without a build |
+| Weather ending when it opens, Maps without its map | They ask for the Metal device and get none (Weather goes on with a null pointer) | `b2l-metal.c` shows it to them. Their shaders (VFX, VectorKit) were never translated here: the next log tells what is missing |
+| Photos stuck when a picture is opened | It asks for the device too; that this is why it waits is a guess | The device, and the console's `stack Photos` |
 
 Patch 0077: `kern.bootargs` carries the list of the console's `metal` command, and the trace of
 ended processes is limited for each name instead of in all (Weather's was lost to daemons).
