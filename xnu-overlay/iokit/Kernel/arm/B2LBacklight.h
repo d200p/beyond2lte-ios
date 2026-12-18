@@ -7,8 +7,12 @@
  * with backlight-control under the display, carrying IODisplayParameters, the
  * slider's table and the calibration. CoreBrightness, inside backboardd, crashes
  * if one of the three is missing, and launchd restarts the phone at backboardd's
- * second crash; so the first time backboardd ends, whatever the reason, the
- * service is withdrawn until the next boot (b2l_backlight_backboardd_ended).
+ * second crash; so when backboardd ends in its first two minutes the service is
+ * withdrawn until the next boot (b2l_backlight_backboardd_ended). Later than that
+ * the service is not why, and it stays. Boot 120: withdrawn after a crash of the
+ * GPU's memory 24 minutes in, it left iOS 27 without a way to switch the display
+ * off, and every sleep of the screen ended SpringBoard ("BLS CB_DM watchdog:
+ * transitionToDisplayMode:Off").
  *
  * The commands go through the framebuffer's own path to the panel, with its
  * frames held and never while it sleeps, so there is one user of DSIM0. Only
@@ -118,15 +122,20 @@ AppleARMBacklight::setProperties(OSObject *properties)
 	return kIOReturnSuccess;
 }
 
-/* bsd/kern/b2l_sandbox.c: backboardd ended. Its own thread, before launchd hears of it. */
+/* bsd/kern/b2l_sandbox.c: backboardd ended, so many seconds after it was
+ * started. Its own thread, before launchd hears of it. */
 extern "C" void
-b2l_backlight_backboardd_ended(void)
+b2l_backlight_backboardd_ended(uint64_t lived)
 {
+	if (lived >= 120) {
+		b2l_diag_record("B2L BACKLIGHT: backboardd ended after %llu s: not the service's doing, it stays\n", lived);
+		return;
+	}
 	AppleARMBacklight *service = (AppleARMBacklight *)__atomic_exchange_n(&gB2LBacklight, (AppleARMBacklight *)NULL, __ATOMIC_ACQ_REL);
 	if (service == NULL) {
 		return;
 	}
-	b2l_diag_record("B2L BACKLIGHT: backboardd ended: the service is withdrawn for this boot, the slider does nothing from now on\n");
+	b2l_diag_record("B2L BACKLIGHT: backboardd ended after %llu s: the service is withdrawn for this boot, the slider does nothing from now on\n", lived);
 	service->terminate();
 	service->release();
 }

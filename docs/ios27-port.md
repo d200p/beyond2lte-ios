@@ -138,6 +138,32 @@ boot) waits for the widgets' shaders: SwiftUI draws with the same ones in every 
 Not looked at yet: mediaplaybackd ends (abort) when a video or a song starts; terminusd; and
 locationd's one jump into data.
 
+### The end of boot 120: the GPU's memory
+
+After 24 minutes the screen went, and from then on every time it slept. Three things, one after
+the other:
+
+1. backboardd held 1466 MB in 3704 objects and 1535 of the 1536 MB allowed were gone: 6299
+   creates refused. Nothing was found that is never let go. iOS 27's Core Animation keeps the
+   layers it has flattened up to 50 MB for each GB of memory (400 MB here), on top of what
+   iOS 26 kept (1222 MB at most, boot 117). Creates under the limit failed too: every object was
+   mapped in the kernel, in IOKit's one pageable map of 1536 MB.
+2. One of the refused creates was an 80 KB block of Mesa's own: a NULL pointer, and backboardd's
+   end.
+3. Our kernel then withdrew the brightness service, as it did whenever backboardd ended. iOS 27
+   switches the display off through it: each sleep ended SpringBoard ("BLS CB_DM watchdog:
+   transitionToDisplayMode:Off"), until a restart.
+
+Round 121: the limit is 2560 MB and 256 MB more for objects up to 256 KB; the objects have no
+mapping in the kernel; the second GPU window is 4 GiB; a process may hold 1792 MB of textures and
+buffers before a texture is refused (Core Animation goes on without it); past 1408 MB backboardd
+asks its render server to let its caches go and logs how much came back; the census also groups
+the textures by Core Animation's names; the brightness service is withdrawn only when backboardd
+ends in its first two minutes. `tests/test_metal_memory.py`, `tests/test_mali_bo_range.py`.
+
+Not explained: why the textures went from 635 to 1106 MB in the last minutes. The census by name
+is there to tell.
+
 ## Two roots in USERDATA
 
 iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first

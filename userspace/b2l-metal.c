@@ -1039,6 +1039,55 @@ mesa_buffer(id buffer)
 
 /* ---- textures ---- */
 
+/*
+ * Round 121 (boot 120): iOS 27's Core Animation keeps hundreds of megabytes of
+ * layers it has drawn, as an iPhone has room for, and lets them go when told
+ * to. Past MEMORY_HIGH backboardd asks its own render server to (the call
+ * Apple's tools use, CARenderServerPurgeServer, 0 = this one), from another
+ * thread, at most every 20 seconds, and the log says how much it gave back.
+ * Below it nothing changes.
+ */
+#define MEMORY_HIGH (1408ull << 20)
+
+static void
+memory_purge(void *unused)
+{
+	(void)unused;
+	void (*purge)(mach_port_t) = (void (*)(mach_port_t))dlsym(RTLD_DEFAULT, "CARenderServerPurgeServer");
+	const uint64_t before = mtl->alive_bytes(), t0 = now_us();
+	if (purge != NULL) {
+		purge(MACH_PORT_NULL);
+	}
+	const uint64_t took = now_us() - t0;
+	usleep(1000000);
+	say("memory: %llu MB of textures and buffers alive; Core Animation %s; %llu MB a second later",
+	    (unsigned long long)(before >> 20), purge != NULL ? "asked to let go of what it keeps" :
+	    "has no CARenderServerPurgeServer", (unsigned long long)(mtl->alive_bytes() >> 20));
+	if (took > 1000000) {
+		say("memory: the purge itself took %llu ms", (unsigned long long)(took / 1000));
+	}
+}
+
+static void
+memory_watch(void)
+{
+	static uint64_t last;
+	static int ours = -1;
+	if (mtl->version < 7 || mtl->alive_bytes() < MEMORY_HIGH) {
+		return;
+	}
+	if (ours < 0) {
+		ours = strcmp(getprogname(), "backboardd") == 0;
+	}
+	const uint64_t now = now_us();
+	uint64_t then = __atomic_load_n(&last, __ATOMIC_RELAXED);
+	if (!ours || (then != 0 && now - then < 20000000) ||
+	    !__atomic_compare_exchange_n(&last, &then, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		return;
+	}
+	dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), NULL, memory_purge);
+}
+
 struct texture_state {
 	struct base b;
 	struct b2l_mtl_texture *mt;
@@ -1069,6 +1118,17 @@ texture_free(void *p)
 	if (s->deallocator != NULL) {
 		s->deallocator(s->nocopy, s->nocopy_length);
 		Block_release(s->deallocator);
+	}
+}
+
+static void
+texture_set_label(id self, SEL _cmd, id label)
+{
+	object_set_label(self, _cmd, label);
+	struct texture_state *s = state_of(self);
+	if (s != NULL && s->mt != NULL && mtl->version >= 7) {
+		char text[256] = "";    /* what does not fit gives an empty string */
+		mtl->texture_label(s->mt, cstring(label, text, sizeof(text)));
 	}
 }
 
@@ -1128,6 +1188,7 @@ device_new_texture(id self, SEL _cmd, id descriptor)
 	struct b2l_mtl_texture_desc desc;
 	texture_desc_of(descriptor, &desc);
 	char why[160] = "";
+	memory_watch();
 	struct b2l_mtl_texture *mt = mtl->texture_new(mdev, &desc, why, sizeof(why));
 	if (mt == NULL) {
 		say("newTextureWithDescriptor: %ux%u format %u type %u: %s", desc.width, desc.height, desc.pixel_format,
@@ -4551,6 +4612,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("compressionType"), (IMP)object_zero, "q@:");
 		class_addMethod(c, S("swizzle"), (IMP)texture_swizzle, "{?=CCCC}@:");
 		class_addMethod(c, S("gpuResourceID"), (IMP)object_resource_id, "{?=Q}@:");
+		class_replaceMethod(c, S("setLabel:"), (IMP)texture_set_label, "v@:@");
 		class_addMethod(c, S("setPurgeableState:"), (IMP)object_non_volatile, "Q@:Q");
 		class_addMethod(c, S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), (IMP)texture_replace,
 		    "v@:" REGION "Qr^vQ");

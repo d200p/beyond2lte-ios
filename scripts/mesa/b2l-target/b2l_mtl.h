@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 6
+#define B2L_MTL_API_VERSION 7
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -328,6 +328,11 @@ struct b2l_mtl_api {
 	 * caller's memory. NULL with the reason. */
 	struct b2l_mtl_buffer *(*buffer_new_shared)(struct b2l_mtl_device *device, uint64_t length, const void *bytes,
 	    char *why, size_t why_size);
+
+	/* version 7 (round 121, boot 120): the texture's label, for the census of
+	 * what is alive, and the bytes of every texture and buffer alive. */
+	void (*texture_label)(struct b2l_mtl_texture *texture, const char *label);
+	uint64_t (*alive_bytes)(void);
 };
 
 /* The table, or NULL if this library does not have that version. */

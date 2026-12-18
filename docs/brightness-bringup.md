@@ -26,7 +26,9 @@ frames held and never while the panel sleeps. The AOR stays between 0x14 and
 ios-b1lte). Each fade's last value is read back; one that does not match stops
 all writing until the next boot. After a wake the level is sent again.
 
-If backboardd ends for any reason the service is withdrawn for that boot, so
-that a crash cannot become a loop of restarts.
+If backboardd ends in its first two minutes the service is withdrawn for that
+boot, so that a crash cannot become a loop of restarts. Later it stays (round
+121): without it iOS 27 cannot switch the display off, and SpringBoard ends at
+every sleep (boot 120).
 
 `b2l_backlight=0` nothing, `1` the service without commands, `2` all (default).

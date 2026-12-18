@@ -44,7 +44,7 @@ enum {
 #define B2L_MALI_BO_HEAP        2u
 #define B2L_MALI_BO_MEMORY(h)   (0x10000u | (h))
 #define B2L_MALI_BO_HEAP_RESIDENT (32u << 20)
-#define B2L_MALI_MAX_BOS        8192
+#define B2L_MALI_MAX_BOS        12288   /* boot 120: 3732 at 1.5 GB */
 #define B2L_MALI_REQ_FS         1u      /* = PANFROST_JD_REQ_FS: fragment slot */
 /* S10 port, experiment: clean and invalidate every GPU cache and drop the
  * whole TLB before the chain (libdrm sets it when B2L_DRM_FLUSH is set). */

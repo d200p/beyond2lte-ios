@@ -23,6 +23,9 @@
 #include <arm64/b2l_arm64e_compat.h>
 #include <arm64/b2l_diag.h>
 #include <sys/proc_internal.h>
+#include <sys/resourcevar.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <sys/vnode.h>
 #include "b2l_amfi.h"
 
@@ -153,8 +156,20 @@ b2l_sandbox_launch(proc_t process, pid_t parent __unused, pid_t responsible __un
     return 0;
 }
 
-/* Round 115 (B2LBacklight.h): the brightness service goes when backboardd does. */
-extern void b2l_backlight_backboardd_ended(void);
+/* Round 115 (B2LBacklight.h): the brightness service goes when backboardd ends
+ * soon after its start (round 121), so it is told how long backboardd lived. */
+extern void b2l_backlight_backboardd_ended(uint64_t lived);
+
+static uint64_t
+b2l_sandbox_seconds_lived(proc_t process)
+{
+    uint64_t ns = 0;
+    const uint64_t start = process->p_stats != NULL ? process->p_stats->ps_start : 0, now = mach_absolute_time();
+    if (start != 0 && now > start) {
+        absolutetime_to_nanoseconds(now - start, &ns);
+    }
+    return ns / NSEC_PER_SEC;
+}
 
 static void
 b2l_sandbox_process_exit(proc_t process)
@@ -162,7 +177,7 @@ b2l_sandbox_process_exit(proc_t process)
     b2l_sandbox_container_forget(proc_uniqueid(process));
     /* launchd's own one: the Metal tests start children of the same name (userspace/b2l-gpu.c) */
     if (proc_ppid(process) == 1 && strncmp(proc_best_name(process), "backboardd", sizeof("backboardd")) == 0) {
-        b2l_backlight_backboardd_ended();
+        b2l_backlight_backboardd_ended(b2l_sandbox_seconds_lived(process));
     }
     b2l_extension_process_exit(process);
 }

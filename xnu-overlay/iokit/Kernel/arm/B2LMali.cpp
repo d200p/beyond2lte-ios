@@ -175,11 +175,26 @@ extern "C" pmap_t get_task_pmap(task_t task);
  * (B2L_MALI_AS_TRANSCFG) and the surfaces already live above 4 GiB.
  */
 #define B2L_RT_BO_HIGH_VA      0x200000000ull  /* B2L_RT_SURFACE_VA + B2L_RT_SLOTS << B2L_RT_SLOT_LOG2 */
-#define B2L_RT_BO_HIGH_END     0x280000000ull  /* 2 GiB */
+#define B2L_RT_BO_HIGH_END     0x300000000ull  /* 4 GiB (2 until round 121) */
 #define B2L_RT_BO_LOW_PAGES    ((B2L_RT_BO_END - B2L_RT_BO_VA) >> 12)
 #define B2L_RT_BO_PAGES        (B2L_RT_BO_LOW_PAGES + ((B2L_RT_BO_HIGH_END - B2L_RT_BO_HIGH_VA) >> 12))
-/* resident bytes of all buffer objects (boot 90: 768 MiB ran out under Metal; boot 115: 946 of 1024 MiB used) */
-#define B2L_RT_BO_LIMIT        (1536ull << 20)
+/*
+ * Resident bytes of all buffer objects (boot 90: 768 MiB ran out under Metal;
+ * boot 115: 946 of 1024 MiB used). Boot 120, iOS 27.2.1: backboardd alone held
+ * 1466 MB in 3704 objects after 30 minutes and every create was refused. That
+ * is how iOS 27 works, not something never let go: its Core Animation keeps
+ * flattened layers up to 50 MB for each GB of memory (FlattenManager: 400 MB
+ * here) on top of what iOS 26 kept. An 8 GB iPhone has room for it and so has
+ * this phone, hence 2.5 GiB.
+ *
+ * Objects up to B2L_RT_BO_SMALL may go B2L_RT_BO_RESERVE past the limit: they
+ * are Mesa's own (batch pools, descriptors). A texture refused is a texture
+ * Core Animation does without; a pool refused was a NULL pointer in Mesa and
+ * the end of backboardd (boot 120).
+ */
+#define B2L_RT_BO_LIMIT        (2560ull << 20)
+#define B2L_RT_BO_RESERVE      (256ull << 20)
+#define B2L_RT_BO_SMALL        (256ull << 10)
 #define B2L_RT_BO_CODE_PAGES   4096            /* executable objects stay inside 16 MiB */
 static_assert(B2L_RT_BO_HIGH_VA >= B2L_RT_SURFACE_VA + ((uint64_t)B2L_RT_SLOTS << B2L_RT_SLOT_LOG2),
     "the second BO window must not overlap the surfaces' slots");
@@ -344,6 +359,7 @@ private:
 	uint64_t *boPages;              /* one bit per 4 KiB page of the BO range */
 	uint64_t boBytes, boJobs, boFaults;
 	uint64_t boPeak, boRefusals;            /* most resident at once; creates refused */
+	unsigned boFirstFree;                   /* round 121: no handle below it is free */
 	void boRefused(void *owner, uint64_t bytes, uint64_t flags, const char *why);
 	uint64_t boRunNS, boCleanBeforeNS, boCleanAfterNS, boCleanBytes, boCleanSkips, powerUps, powerUpNS;
 	uint64_t boPagesTotal, boPagesDevice;   /* BO pages created; those outside the DRAM span */
@@ -954,6 +970,7 @@ B2LMali::runtimeBegin()
 	}
 	bzero(boPages, B2L_RT_BO_PAGES / 8);
 	boBytes = 0;
+	boFirstFree = 0;
 
 	/* Round 116: as many tables as contiguous memory allows, down to the 1024 of before. */
 	static const unsigned tries[3] = { B2L_RT_TABLES, 2048, B2L_RT_TABLES_LEAST };
@@ -1918,14 +1935,15 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 	bool heap = (flags & B2L_MALI_BO_HEAP) != 0;
 	bool exec = !heap && !(flags & B2L_MALI_BO_NOEXEC);
 	uint64_t resident = heap && bytes > B2L_MALI_BO_HEAP_RESIDENT ? B2L_MALI_BO_HEAP_RESIDENT : bytes;
-	if (boBytes + resident > B2L_RT_BO_LIMIT) {
+	if (boBytes + resident > B2L_RT_BO_LIMIT + (bytes <= B2L_RT_BO_SMALL ? B2L_RT_BO_RESERVE : 0)) {
 		boRefused(owner, bytes, flags, "over the limit");
 		return kIOReturnNoMemory;
 	}
-	unsigned index = 0;
+	unsigned index = boFirstFree;   /* no handle below it is free */
 	while (index < B2L_MALI_MAX_BOS && bos[index].memory != NULL) {
 		index++;
 	}
+	boFirstFree = index;
 	uint64_t first = 0;
 	if (index == B2L_MALI_MAX_BOS) {
 		boRefused(owner, bytes, flags, "no free handle");
@@ -1941,14 +1959,21 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 	 * pages (kernel or client) is cacheable; prepare() wires them for the
 	 * GPU. The zero fill went through the cacheable physical aperture: clean
 	 * it out once by physical address.
+	 *
+	 * Round 121 (boot 120): no task, so no mapping in the kernel, which never
+	 * reads an object. With kernel_task each one took its size of IOKit's one
+	 * pageable map, 16 x 96 MiB for every driver together: at 1523 MB here
+	 * creates well under the limit were refused, and an IOSurface would have
+	 * been too.
 	 */
-	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions((task_t)NULL,
 	    kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache, resident, 4096);
 	uint64_t base = b2l_bo_page_va(first);
 	if (memory == NULL || memory->prepare() != kIOReturnSuccess) {
+		const bool made = memory != NULL;
 		OSSafeReleaseNULL(memory);
 		boRelease(first, bytes >> 12);
-		boRefused(owner, bytes, flags, "no pages");
+		boRefused(owner, bytes, flags, made ? "the pages could not be wired" : "no memory object");
 		return kIOReturnNoMemory;
 	}
 	for (uint64_t off = 0; off < resident; off += 4096) {
@@ -2042,6 +2067,9 @@ B2LMali::boDrop(struct b2l_mali_bo *bo)
 		boSurfaces--;
 	}
 	bzero(bo, sizeof(*bo));
+	if ((unsigned)(bo - bos) < boFirstFree) {
+		boFirstFree = (unsigned)(bo - bos);
+	}
 }
 
 IOReturn
@@ -2121,7 +2149,7 @@ B2LMali::boImport(void *owner, uint32_t id, uint64_t *out)
 		surface->release();
 		return memory == NULL || bytes == 0 ? kIOReturnBadArgument : kIOReturnNoMemory;
 	}
-	unsigned index = 0;
+	unsigned index = boFirstFree;
 	while (index < B2L_MALI_MAX_BOS && bos[index].memory != NULL) {
 		index++;
 	}

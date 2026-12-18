@@ -13,7 +13,7 @@ and imports. This test compiles the allocator as it is in B2LMali.cpp
   when the first has no room; code and heap objects never go there;
 - 2 MiB alignment of large objects and the 16 MiB rule of code objects hold
   in both windows;
-- a churn like boot 115's (sizes from 16 KB to 12 MB, up to the 1536 MiB
+- a churn like boot 115's (sizes from 16 KB to 12 MB, up to the 2560 MiB
   limit) has no refusal, where the first window alone refuses;
 - the page tables (B2L_RT_TABLES of them) hold both windows mapped whole.
 """
@@ -83,7 +83,7 @@ static uint64_t pick_pages(void)
 	return bytes >> 12;
 }
 
-#define MAXOBJ 8192
+#define MAXOBJ 12288
 static uint64_t obj_first[MAXOBJ], obj_pages[MAXOBJ];
 static unsigned nobj;
 

@@ -883,6 +883,7 @@ struct b2l_mtl_texture {
 	/* Round 116: on the census list while own_bytes counts (census_say). */
 	uint64_t born_us;
 	struct b2l_mtl_texture *census_prev, *census_next;
+	char label[40];                 /* round 121: Core Animation's name for it, under census_lock */
 };
 
 static void
@@ -993,6 +994,23 @@ texture_template(const struct b2l_mtl_texture_desc *d, struct pipe_resource *t, 
 	return true;
 }
 
+/*
+ * Round 121 (boot 120): what the textures and buffers of this process may hold
+ * before a texture is refused here. The kernel's limit (B2LMali.cpp) is above
+ * it, so Mesa's own objects (a third as much again in boot 120) still find
+ * room: a texture refused is one Core Animation does without, a refused batch
+ * pool was a NULL pointer in Mesa and the end of backboardd.
+ */
+#define TEXTURE_BUDGET (1792ull << 20)
+
+static bool
+budget_has(const struct pipe_resource *templat)
+{
+	const uint64_t bytes = resource_bytes(templat);
+	return bytes <= 65536 || __atomic_load_n(&alive_texture_bytes, __ATOMIC_RELAXED) +
+	    __atomic_load_n(&alive_buffer_bytes, __ATOMIC_RELAXED) + bytes <= TEXTURE_BUDGET;
+}
+
 static struct b2l_mtl_texture *
 texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, unsigned extra_bind,
     char *why, size_t why_size)
@@ -1061,12 +1079,18 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	    templat.width0 >= 2 && templat.height0 >= 2 && dev->screen->resource_create_with_modifiers != NULL) {
 		t->cpu_tiled = true;
 	}
-	t->res = t->cpu_tiled ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
+	bool room = budget_has(&templat);
+	if (!room) {
+		settle(dev);            /* what the GPU's unfinished work holds goes first */
+		room = budget_has(&templat);
+	}
+	t->res = !room ? NULL :
+	    t->cpu_tiled ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
 	    dev->screen->resource_create(dev->screen, &templat);
 	/* Round 116: refused, the GPU's work so far is finished (what it held
 	 * goes back to Panfrost's cache, which a failing create empties) and the
 	 * create tried once more. */
-	if (t->res == NULL) {
+	if (t->res == NULL && room) {
 		settle(dev);
 		t->res = t->cpu_tiled ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
 		    dev->screen->resource_create(dev->screen, &templat);
@@ -1086,8 +1110,9 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 			    templat.width0, templat.height0, n);
 			census_say(what);
 		}
-		say(why, why_size, "resource_create refused %s %ux%ux%u, %u levels, %u layers; here %llu MB in %llu "
-		    "textures, %llu MB in buffers", util_format_short_name(templat.format), templat.width0, templat.height0,
+		say(why, why_size, "%s %s %ux%ux%u, %u levels, %u layers; here %llu MB in %llu "
+		    "textures, %llu MB in buffers", room ? "resource_create refused" : "over this process's budget:",
+		    util_format_short_name(templat.format), templat.width0, templat.height0,
 		    templat.depth0, templat.last_level + 1, templat.array_size,
 		    (unsigned long long)(__atomic_load_n(&alive_texture_bytes, __ATOMIC_RELAXED) >> 20),
 		    (unsigned long long)__atomic_load_n(&alive_textures, __ATOMIC_RELAXED),
@@ -1159,6 +1184,64 @@ census_sort(struct census_group *g, unsigned n)
 	}
 }
 
+/* Round 121: the same textures by Core Animation's own names for them, which
+ * say what keeps them (a backdrop, a flattened layer, a blur); those more than
+ * 30 seconds old apart, since a frame's own come and go. */
+static void
+census_labels(uint64_t now)
+{
+	struct named {
+		char label[40];
+		uint64_t count, bytes, old, old_bytes;
+	} *g = calloc(CENSUS_GROUPS, sizeof(*g));
+	if (g == NULL) {
+		return;
+	}
+	unsigned n = 0;
+	uint64_t other = 0;
+	pthread_mutex_lock(&census_lock);
+	for (struct b2l_mtl_texture *t = census_textures; t != NULL; t = t->census_next) {
+		unsigned i = 0;
+		while (i < n && strcmp(g[i].label, t->label) != 0) {
+			i++;
+		}
+		if (i == CENSUS_GROUPS) {
+			other += t->own_bytes;
+			continue;
+		}
+		if (i == n) {
+			memcpy(g[n++].label, t->label, sizeof(g[0].label));
+		}
+		g[i].count++;
+		g[i].bytes += t->own_bytes;
+		if (now - t->born_us > 30000000) {
+			g[i].old++;
+			g[i].old_bytes += t->own_bytes;
+		}
+	}
+	pthread_mutex_unlock(&census_lock);
+	for (unsigned shown = 0; shown < 10; shown++) {
+		unsigned most = 0;
+		for (unsigned i = 1; i < n; i++) {
+			if (g[i].bytes > g[most].bytes) {
+				most = i;
+			}
+		}
+		if (n == 0 || g[most].bytes == 0) {
+			break;
+		}
+		b2l_drm_note("mtl census: named \"%s\": %llu textures, %llu MB; older than 30 s %llu, %llu MB",
+		    g[most].label, (unsigned long long)g[most].count, (unsigned long long)(g[most].bytes >> 20),
+		    (unsigned long long)g[most].old, (unsigned long long)(g[most].old_bytes >> 20));
+		g[most].bytes = 0;
+	}
+	if (other != 0) {
+		b2l_drm_note("mtl census: %llu MB under more than %u other names", (unsigned long long)(other >> 20),
+		    CENSUS_GROUPS);
+	}
+	free(g);
+}
+
 static void
 census_say(const char *why)
 {
@@ -1209,6 +1292,7 @@ census_say(const char *why)
 		    (unsigned long long)((now - bg[i].newest) / 1000000), (unsigned long long)((now - bg[i].oldest) / 1000000));
 	}
 	free(tg);
+	census_labels(now);
 }
 
 static struct b2l_mtl_texture *
@@ -1651,16 +1735,25 @@ texture_get(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, uint
 static uint64_t
 texture_allocated_size(struct b2l_mtl_texture *t)
 {
-	if (t == NULL) {
-		return 0;
+	return t != NULL ? resource_bytes(t->res) : 0;   /* blocks, not pixels, for a compressed format */
+}
+
+static void
+texture_label(struct b2l_mtl_texture *t, const char *label)
+{
+	if (t == NULL || label == NULL) {
+		return;
 	}
-	uint64_t bytes = 0;
-	for (unsigned l = 0; l <= t->res->last_level; l++) {
-		bytes += (uint64_t)u_minify(t->res->width0, l) * u_minify(t->res->height0, l) *
-		    u_minify(t->res->depth0, l) * t->res->array_size * util_format_get_blocksize(t->format) *
-		    MAX2(t->res->nr_samples, 1);
-	}
-	return bytes;
+	pthread_mutex_lock(&census_lock);
+	snprintf(t->label, sizeof(t->label), "%s", label);
+	pthread_mutex_unlock(&census_lock);
+}
+
+static uint64_t
+alive_bytes(void)
+{
+	return __atomic_load_n(&alive_texture_bytes, __ATOMIC_RELAXED) +
+	    __atomic_load_n(&alive_buffer_bytes, __ATOMIC_RELAXED);
 }
 
 static void
@@ -5742,6 +5835,8 @@ static const struct b2l_mtl_api api = {
 	.cmdbuf_generate_mipmaps = cmdbuf_generate_mipmaps,
 	.texture_from_buffer = texture_from_buffer,
 	.buffer_new_shared = buffer_new_shared,
+	.texture_label = texture_label,
+	.alive_bytes = alive_bytes,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
