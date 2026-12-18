@@ -1,10 +1,10 @@
-# iOS 27.2.1 on the S10: what changes, and the plan (rounds 118 and 119)
+# iOS 27.2.1 on the S10: what changes, and the plan (rounds 118 to 120)
 
 Written 17 December 2026, brought up to date on 18 December with the files at hand. The target
 is iOS 27.2.1, build **24B156**, iPhone17,2 (12,991,708,458 bytes, SHA-256 `bbc9e4a6…f376`),
 the only one Apple signs; the first version of this page was about 27.2 (24B119). Both have the
-same kernel, `xnu-13432.42.3~28` (Darwin 27.2.0). Nothing here has run on the phone yet: what
-follows was checked against the restore image's files, not in a boot.
+same kernel, `xnu-13432.42.3~28` (Darwin 27.2.0). The first boot was on 18 December (boot 119,
+below); the tables before it were checked against the restore image's files only.
 
 ## Sources
 
@@ -85,6 +85,35 @@ Also `scripts/patch-ca-software-surface.py` (the software-surface abort in Quart
 Not supported and not used: `backdrop_capture_compute_tile_*` (tile shaders, only for the
 compute blur).
 
+## The first boot (boot 119, build 112) and round 120 (patch 0076)
+
+iOS 27 starts: launchd 7.0.0, the cache, 150 daemons, backboardd with our Metal device, which
+read Core Animation's 249 functions and was compiling shaders. No kernel panic. Then no
+picture: 153 processes were killed, in two waves, and logd at every new start, so everything
+that logs waited for it.
+
+The kernel killed them itself. iOS 27's `struct _posix_spawnattr` is 256 bytes instead of 248:
+`psa_sec_flags` became 32 bits wide and a byte was added after it, so the fields that follow
+moved by 8. Read with iOS 26's layout, launchd's restart throttle (1, 3, 5 or 10 seconds) is
+the limit of kqworkloops. At the eleventh one (the second one for logd) the kernel sends a
+notice that carries a "fatal port", and the process dies when the notice is dropped. The
+second wave was the processes whose notices were still queued when their reader went away.
+
+| What | Fix |
+|---|---|
+| The moved fields: security flags, crash count, throttle, kqworkloop limits, conclave limit | `b2l_spawnattr27.h`: when the argument descriptor says 256 bytes, they are read again from where iOS 27 writes them. iOS 26's 248 bytes go on as they were. Test: `tests/test_spawnattr27.py`. |
+| Only 14 process names were traced | `B2L EXIT` for every other one that ends badly (160 at most), the whole trace of the first 24 that took an exception, `B2L LIMIT` when a process has too many kqworkloops. |
+
+Every exported function of libsystem_kernel was then compared between 23G90 and 24B156
+(constants, structure offsets, calls): 1,494 are the same and 76 differ. Besides the spawn
+attributes, the differences that reach the kernel are `vm_region_recurse` (two more words in
+the answer; the caller takes a shorter one) and one more host special port. `posix_spawn`'s
+other structures (file and port actions, coalitions, persona, credentials) have the same sizes.
+
+Not a fault: `Debugger entry (no message)`, eight times, is a stackshot (one line for each CPU).
+Still open: terminusd stops itself in NetworkRelay and locationd calls a null pointer. Both
+run without that on iOS 26; the next boot's log will have their traces.
+
 ## Two roots in USERDATA
 
 iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first
@@ -109,12 +138,12 @@ reads the second root.
    `prepare-ios-root.py`, the launchd overrides, the staged apps, `b2l-precompile --pacga-mask`
    (68.6 million words in 4,095 programs and the cache, none left) and the Core Animation
    patch. 25 GB used; `fsck_hfs` finds nothing.
-2. Build the kernel and Mesa with everything above, and boot **iOS 26** with them first: none
-   of these changes may break it.
-3. With the phone in the recovery: check that the first volume ends at 32 GiB, write the second
-   root at 33 GiB block by block with a readback, then the selector.
-4. First boot of iOS 27, read over the USB console: crash loops, MIG routines, PosterBoard,
-   AppleKeyStore, Wi-Fi. If it does not come up, selector 0 and iOS 26 is back.
+2. **Done on 18 December.** Kernel and Mesa built with everything above (build 112), iOS 26
+   booted with them (boot 118): nothing broken.
+3. **Done on 18 December.** The second root written at 33 GiB in the recovery, every block read
+   back, then the selector. iOS 26's area was not touched.
+4. **Done on 18 December, no picture yet** (boot 119, above).
+5. Build 113 with round 120, and the next boot of iOS 27. Selector 0 brings iOS 26 back.
 
 ## Known unknowns
 

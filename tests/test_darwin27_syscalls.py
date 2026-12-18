@@ -31,8 +31,8 @@ def files(text):
 text = PATCH.read_text(encoding='utf-8')
 added = files(text)
 prepare = (ROOT / 'scripts/prepare-xnu.sh').read_text(encoding='utf-8')
-assert '0074-b2l-usb-gadget.patch" \\\n  "$repo_root/patches/0075-b2l-darwin27-system-calls.patch"\n' in prepare, \
-    'prepare-xnu.sh applies 0075 last, after 0074'
+assert '0074-b2l-usb-gadget.patch" \\\n  "$repo_root/patches/0075-b2l-darwin27-system-calls.patch"' in prepare, \
+    'prepare-xnu.sh applies 0075 after 0074'
 
 # The table: number -> handler and its arguments (iOS 27.0.1 / 27.2.1 as measured against xnu-12377).
 want = {
