@@ -64,9 +64,11 @@ nothing has to be switched.
 - `scripts/usb-console.ps1`: the reader for Windows, which needs no driver
   (usbser.sys).
 
-Console: `help`, `stat`, `uptime`, `log`, `ps`, `sysctl NAME` (read only),
+Console: `help`, `stat`, `uptime`, `log`, `ps`, `stack NAME` (the threads of a
+program), `metal NAME,...` (who else sees the Metal device), `sysctl NAME` (read only),
 `usb [restart | drop MS | watch on|off]`, `recovery` (syncs the log and
-restarts into TWRP). It cannot write files, signal processes or set anything.
+restarts into TWRP). It cannot write files or signal processes, and sets
+nothing but the `metal` list, which the next boot forgets.
 Whoever plugs the phone into a PC can read its log, which by this port's rule
 has no network name, address or key in it.
 

@@ -138,29 +138,59 @@ now_us(void)
 
 /* ---- who is shown the device ---- */
 
-static int
-metal_level(void)
+/* What follows NAME= in kern.bootargs, up to the next space; false when it is not there. */
+static bool
+boot_arg(const char *name, char *value, size_t bytes)
 {
 	char args[2048];
-	size_t size = sizeof(args) - 1;
+	size_t size = sizeof(args) - 1, length = strlen(name);
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
-		return 0;
+		return false;
 	}
 	args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
 	for (const char *p = args; *p != 0;) {
 		while (*p == ' ') {
 			p++;
 		}
-		if (strncmp(p, "b2l_metal=", 10) == 0) {
-			return atoi(p + 10);
+		size_t word = strcspn(p, " ");
+		if (word > length && strncmp(p, name, length) == 0 && p[length] == '=') {
+			size_t n = word - length - 1;
+			n = n < bytes ? n : bytes - 1;
+			memcpy(value, p + length + 1, n);
+			value[n] = 0;
+			return true;
 		}
-		const char *end = strchr(p, ' ');
-		if (end == NULL) {
-			break;
-		}
-		p = end;
+		p += word;
 	}
-	return 0;
+	return false;
+}
+
+static int
+metal_level(void)
+{
+	char value[16];
+	return boot_arg("b2l_metal", value, sizeof(value)) ? atoi(value) : 0;
+}
+
+/* The programs named on the USB console ("metal Weather,Maps" or "metal all"):
+ * the kernel adds b2l_metal_apps= to kern.bootargs, so that an app can be tried
+ * with the device without another build. */
+static bool
+named_on_the_console(const char *name)
+{
+	char list[256];
+	if (name == NULL || !boot_arg("b2l_metal_apps", list, sizeof(list))) {
+		return false;
+	}
+	size_t length = strlen(name);
+	for (const char *p = list; *p != 0;) {
+		size_t n = strcspn(p, ",");
+		if ((n == 3 && strncmp(p, "all", 3) == 0) || (n == length && strncmp(p, name, n) == 0)) {
+			return true;
+		}
+		p += n + (p[n] == ',');
+	}
+	return false;
 }
 
 /*
@@ -231,6 +261,17 @@ shown_to_this_process(int level)
 	const char *name = getprogname();
 	if (level >= 2 && name != NULL && (strncmp(name, "WidgetRenderer", 14) == 0 || strcmp(name, "chronod") == 0)) {
 		say("M3: %s shown the device too, for widgets (b2l_metal=%d)", name, level);
+		return true;
+	}
+	/* Boot 120: iOS 27's Weather asks for the default device when it starts
+	 * and goes on with the nil it gets: it ends at once, with a null pointer.
+	 * It draws its skies with Metal. */
+	if (level >= 2 && name != NULL && strcmp(name, "Weather") == 0) {
+		say("M3: %s shown the device too: it ends without one (b2l_metal=%d)", name, level);
+		return true;
+	}
+	if (level >= 1 && named_on_the_console(name)) {
+		say("M3: %s shown the device too, as asked on the USB console", name);
 		return true;
 	}
 	return level >= 3;
@@ -1137,6 +1178,13 @@ buffer_new_linear_texture(id self, SEL _cmd, id descriptor, unsigned long offset
 		return nil;
 	}
 	return texture_wrap(mt, &desc, NULL, 0, msg_u(descriptor, "resourceOptions"));
+}
+
+/* The public form, which iOS 27's WidgetRenderer asks for (boot 120: answered nil). */
+static id
+buffer_new_texture(id self, SEL _cmd, id descriptor, unsigned long offset, unsigned long bytes_per_row)
+{
+	return buffer_new_linear_texture(self, _cmd, descriptor, offset, bytes_per_row, 0);
 }
 
 /* MTLRegion: an MTLOrigin and an MTLSize, NSUIntegers. */
@@ -4451,6 +4499,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("gpuAddress"), (IMP)buffer_gpu_address, "Q@:");
 		class_addMethod(c, S("newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:"),
 		    (IMP)buffer_new_linear_texture, "@@:@QQQ");
+		class_addMethod(c, S("newTextureWithDescriptor:offset:bytesPerRow:"), (IMP)buffer_new_texture, "@@:@QQ");
 		class_addMethod(c, S("setPurgeableState:"), (IMP)object_non_volatile, "Q@:Q");
 		class_addMethod(c, S("isAliasable"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("makeAliasable"), (IMP)object_nothing, "v@:");

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* iOS 26 libxpc existence-only LWCR subset. No trust/signature assertion.
- * Unknown operators, categories, versions and extra predicates stay unsupported. */
+/* Reads the DER of a lightweight code requirement: framing, dictionaries and
+ * the envelope (versions, category). b2l_lwcr_eval.h evaluates what is in it.
+ * Unknown versions, categories and envelope keys stay unsupported. */
 #ifndef B2L_LWCR_H
 #define B2L_LWCR_H
 #define B2L_LWCR_KEY_MAX 256u
@@ -52,9 +53,9 @@ b2l_lwcr_integer(struct b2l_lwcr_der *in, unsigned expected)
 static int
 b2l_lwcr_validate(struct b2l_lwcr_der in, unsigned depth, unsigned *nodes)
 {
-    if (depth > 12) return ENOTSUP;
+    if (depth > 24) return ENOTSUP;
     while (in.n) {
-        if (++*nodes > 256) return ENOTSUP;
+        if (++*nodes > 1024) return ENOTSUP;
         struct b2l_lwcr_der v; uint8_t tag;
         int error = b2l_lwcr_take(&in, &tag, &v);
         if (error) return error;
@@ -91,12 +92,11 @@ b2l_lwcr_single(struct b2l_lwcr_der encoded, const char *name,
     if (error) return error;
     return dict.n || !b2l_lwcr_text(key, name) ? ENOTSUP : 0;
 }
+/* The envelope that every requirement has; *reqs is its encoded dictionary. */
 static int
-b2l_lwcr_entitlement_exists(const void *bytes, size_t length,
-    char key[B2L_LWCR_KEY_MAX])
+b2l_lwcr_requirements(const void *bytes, size_t length, struct b2l_lwcr_der *reqs)
 {
-    key[0] = 0;
-    struct b2l_lwcr_der in = {bytes, length}, app, dict, reqs = {0};
+    struct b2l_lwcr_der in = {bytes, length}, app, dict;
     unsigned nodes = 0, seen = 0;
     int error = b2l_lwcr_validate(in, 0, &nodes);
     if (error) return error;
@@ -118,28 +118,12 @@ b2l_lwcr_entitlement_exists(const void *bytes, size_t length,
         else return ENOTSUP;
         if (seen & bit) return EINVAL;
         seen |= bit;
-        if (bit == 8) reqs = value;
+        if (bit == 8) *reqs = value;
         else {
             error = b2l_lwcr_integer(&value, expected);
             if (error || value.n) return error ? error : EINVAL;
         }
     }
-    if (seen != 15) return ENOTSUP;
-    struct b2l_lwcr_der entitlements, query, array, predicate, name;
-    if ((error = b2l_lwcr_single(reqs, "entitlements", &entitlements)) ||
-        (error = b2l_lwcr_single(entitlements, "$query", &query))) return error;
-    error = b2l_lwcr_expect(&query, 0x30, &array);
-    if (error || query.n) return error ? error : EINVAL;
-    error = b2l_lwcr_expect(&array, 0x30, &predicate);
-    if (error || array.n) return error ? error : ENOTSUP;
-    error = b2l_lwcr_integer(&predicate, 1);
-    if (error) return error;
-    error = b2l_lwcr_expect(&predicate, 0x0c, &name);
-    if (error || predicate.n) return error ? error : ENOTSUP;
-    if (!name.n || name.n >= B2L_LWCR_KEY_MAX || memchr(name.p, 0, name.n)) return ENOTSUP;
-    /* All shipped entitlement names are ASCII; do not normalize other strings. */
-    for (size_t i = 0; i < name.n; i++) if (name.p[i] < 0x21 || name.p[i] > 0x7e) return ENOTSUP;
-    memcpy(key, name.p, name.n); key[name.n] = 0;
-    return 0;
+    return seen != 15 ? ENOTSUP : 0;
 }
 #endif

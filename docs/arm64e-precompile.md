@@ -70,6 +70,12 @@ Its stubs remain eligible, exactly as on the device. `--exclude-text PATH` adds
 another image or root-relative path; `--no-default-exclusions` removes the
 default. Further exclusions require evidence of self-measuring code.
 
+iOS 27's cache has a second kind of stub in the same pages, for functions too far for a
+branch: `ADR x16`, `MOVZ x17`, `ADD` or `SUB x16, x16, x17, LSL #21`, `BR x16` (63,117 of
+them in 24B156). The page test did not know those words and refused 498 pages, with 6,129
+authenticated stubs left to the kernel: 84% of the 2.5 million instructions a second that
+boot 120 emulated (iOS 26: 0.1 million). The test knows them since round 121.
+
 ## PACGA routines (`--pacga-trampolines`)
 
 PACGA cannot be rewritten in place. With this option each shared-cache PACGA

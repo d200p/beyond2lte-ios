@@ -92,6 +92,10 @@ static bool said(const char *what) { text[text_end] = 0; return strstr(text, wha
 static int recoveries, processes;
 void b2l_power_request_recovery(void);
 void b2l_power_request_recovery(void) { recoveries++; }
+static char dumped[64];
+void b2l_task_dump(const char *name);
+void b2l_task_dump(const char *name) { snprintf(dumped, sizeof(dumped), "%s", name); }
+char b2l_metal_apps[160];                                       /* patch 0077's, in kern_sysctl.c */
 static int proc_pid(proc_t p) { return (int)(uintptr_t)p; }
 static int proc_ppid(proc_t p) { return p ? 1 : 0; }
 static void proc_name(int pid, char *out, int n) { snprintf(out, (size_t)n, "p%d", pid); }
@@ -432,6 +436,17 @@ int main(void)
 	assert(strstr(taken, "kern.ostype = Darwin") && strstr(taken, "kern.maxproc = 4000") && strstr(taken, "no.such: error 1"));
 	assert(strstr(taken, "link now: configured") && strstr(taken, "rm: not a command") && recoveries == 0);
 	same_as_text(taken, taken_n, 0, text_end);
+	type("stack Photos\r");
+	assert(strcmp(dumped, "Photos") == 0);
+	assert(b2l_metal_apps[0] == 0);
+	type("metal Weather,com.apple.Maps\r");
+	assert(strcmp(b2l_metal_apps, "Weather,com.apple.Maps") == 0);
+	type("metal\r"); type("metal a b\r"); type("metal x=1\r");         /* a space would end the list in kern.bootargs */
+	assert(strcmp(b2l_metal_apps, "Weather,com.apple.Maps") == 0);
+	type("metal all\r");
+	assert(strcmp(b2l_metal_apps, "all") == 0);
+	type("metal off\r");
+	assert(b2l_metal_apps[0] == 0);
 	type("recovery\r");
 	assert(recoveries == 1);
 

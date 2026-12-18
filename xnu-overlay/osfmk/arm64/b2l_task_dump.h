@@ -11,8 +11,8 @@
 #include <vm/vm_map.h>
 #include <arm/thread.h>
 
-#define B2L_DUMP_THREADS 8
-#define B2L_DUMP_FRAMES  14
+#define B2L_DUMP_THREADS 24
+#define B2L_DUMP_FRAMES  24
 #define B2L_DUMP_USER_VA 0x0000007fffffffffull
 
 extern queue_head_t tasks;

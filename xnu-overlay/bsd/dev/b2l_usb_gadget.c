@@ -14,7 +14,7 @@
  *   - the log is read from the console's ring (b2l_usb_log.h), so the first one to open the port gets the whole start;
  *   - bytes go out only while the PC has the port open, and those it did not take are sent again;
  *   - a configured port that the PC has put to sleep is left alone (the original restarted the link), and polled less;
- *   - the console: help, stat, uptime, log, ps, sysctl NAME, usb ..., recovery.
+ *   - the console: help, stat, uptime, log, ps, stack NAME, sysctl NAME, usb ..., recovery.
  *
  * Register facts as the originals give them: Samsung's exynos9810 and exynos9820 kernels (GPL-2.0, read for facts
  * only, no code taken) and the S10's own device tree. The dwc3 names are Linux core.h's.
@@ -972,6 +972,39 @@ console_usb(const char *arg)
 	}
 }
 
+/*
+ * metal [NAME[,NAME...] | all | off]: the programs that see the Metal device besides backboardd
+ * and the widgets', from their next start to the next boot. kern.bootargs carries the list to
+ * them (patch 0077): programs in a sandbox can read that one.
+ */
+extern char b2l_metal_apps[160];
+extern void b2l_task_dump(const char *name);    /* osfmk/arm64/b2l_task_dump.h */
+
+static void
+console_metal(const char *arg)
+{
+	size_t n = strlen(arg);
+
+	for (size_t i = 0; i < n; i++) {
+		char c = arg[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+		    c == '-' || c == ',')) {
+			say("metal [NAME[,NAME...] | all | off]\n");
+			return;
+		}
+	}
+	if (n >= sizeof(b2l_metal_apps)) {
+		say("metal: %lu characters at most\n", (unsigned long)sizeof(b2l_metal_apps) - 1);
+		return;
+	}
+	if (strcmp(arg, "off") == 0) {
+		b2l_metal_apps[0] = 0;
+	} else if (n != 0) {
+		memcpy(b2l_metal_apps, arg, n + 1);
+	}
+	say("metal: also shown to %s, from their next start\n", b2l_metal_apps[0] ? b2l_metal_apps : "no one");
+}
+
 static void
 console(char *line)
 {
@@ -985,8 +1018,8 @@ console(char *line)
 	}
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
-		say("help, stat, uptime, log (all the log kept, again), ps, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "recovery (the log synced, then TWRP)\n");
+		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
+		    "metal [NAME,... | all | off], recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1006,6 +1039,10 @@ console(char *line)
 		console_sysctl(arg);
 	} else if (strcmp(line, "usb") == 0) {
 		console_usb(arg);
+	} else if (strcmp(line, "stack") == 0 && *arg != 0) {
+		b2l_task_dump(arg);             /* where a stuck program's threads wait (boot 120: Photos) */
+	} else if (strcmp(line, "metal") == 0) {
+		console_metal(arg);
 	} else if (strcmp(line, "recovery") == 0) {
 		b2l_power_request_recovery();
 	} else {

@@ -755,6 +755,12 @@ static int stub_word_ok(uint32_t w)
     if ((w & 0xfc000000u) == 0x94000000u) return 1;              /* BL */
     if ((w & 0xfffffc1fu) == 0xd61f0000u) return 1;              /* BR Xn */
     if ((w & 0xffe0001fu) == 0xd4200000u) return 1;              /* BRK */
+    /* iOS 27 also reaches far functions without a pointer to load: ADR x16, #page;
+     * MOVZ x17, #n; ADD or SUB x16, x16, x17, LSL #21; BR x16. They share pages with
+     * the authenticated stubs, so an unknown word here leaves those unconverted. */
+    if ((w & 0x9f00001fu) == 0x10000010u) return 1;              /* ADR x16 */
+    if ((w & 0xffe0001fu) == 0xd2800011u) return 1;              /* MOVZ x17, #imm */
+    if ((w & 0xbfffffffu) == 0x8b115610u) return 1;              /* ADD/SUB x16, x16, x17, LSL #21 */
     return b2l_nc_native(w, &native) && (w & 0xfe000000u) == 0xd6000000u; /* BRAA/BRAB family */
 }
 

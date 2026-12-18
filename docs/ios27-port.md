@@ -114,6 +114,30 @@ Not a fault: `Debugger entry (no message)`, eight times, is a stackshot (one lin
 Still open: terminusd stops itself in NetworkRelay and locationd calls a null pointer. Both
 run without that on iOS 26; the next boot's log will have their traces.
 
+## The second boot (boot 120, build 113) and round 121 (patch 0077)
+
+iOS 27 reaches the Home screen: the logo after 12 seconds, two minutes of first-boot work,
+then SpringBoard, posters, widgets, Settings, Spotlight, touch and Wi-Fi with its address. No
+kernel panic, no GPU fault, no wave of killed processes. What is left, and its fix:
+
+| What | Cause | Fix |
+|---|---|---|
+| The CPUs 94% busy, the big ones at 87 C | 2.5 million emulated instructions a second: 498 pages of stubs that `b2l-precompile` had refused (`docs/arm64e-precompile.md`) | The page test; the pages of the root already on the phone are converted in the recovery, no build needed |
+| appleaccountd, axassetsd, duetexpertd, familycircled, StatusKitAgent and others ending again and again | XPC asks the kernel whether a peer meets a lightweight code requirement; iOS 27's are whole expressions, and ours knew only one form | `b2l_lwcr_eval.h`: the requirement is evaluated. What is not understood is still refused, and traced. `tests/test-lwcr.py` |
+| Widgets drawn in part: six RenderBox shaders refused 335 times | `[[color(expression)]]`: the target number is computed by the module's static constructor, and the interface is read before it; and a visible function table handed on to a function | `air_to_nir.c`: `md_attr_int`, `md_gated_off`. The evaluator was compared with a second one over the 23,850 cases of iOS 26's and iOS 27's modules: no difference |
+| STExtractionService (it unpacks what iOS downloads) ending 33 times, on iOS 26 too | The only plain ARM64 program of iOS: the emulation was for ARM64e programs, and the shared cache is ARM64e's for everyone. Third-party apps are plain ARM64 | Patch 0006's condition |
+| Weather ending when it opens | It asks for the Metal device, gets none, goes on with a null pointer | `b2l-metal.c` shows it the device |
+| Photos stuck when a picture is opened | Not known. It asks for the Metal device too | The console's `metal` and `stack` commands, to find out without a build |
+
+Patch 0077: `kern.bootargs` carries the list of the console's `metal` command, and the trace of
+ended processes is limited for each name instead of in all (Weather's was lost to daemons).
+
+Showing the device to every app (`b2l_metal=3`, or `metal all` on the console until the next
+boot) waits for the widgets' shaders: SwiftUI draws with the same ones in every app.
+
+Not looked at yet: mediaplaybackd ends (abort) when a video or a song starts; terminusd; and
+locationd's one jump into data.
+
 ## Two roots in USERDATA
 
 iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first
@@ -143,7 +167,9 @@ reads the second root.
 3. **Done on 18 December.** The second root written at 33 GiB in the recovery, every block read
    back, then the selector. iOS 26's area was not touched.
 4. **Done on 18 December, no picture yet** (boot 119, above).
-5. Build 113 with round 120, and the next boot of iOS 27. Selector 0 brings iOS 26 back.
+5. **Done on 19 December.** Build 113 with round 120: iOS 27 at the Home screen (boot 120).
+   Selector 0 brings iOS 26 back.
+6. The stub pages converted on the phone, then Mesa and build 114 with round 121.
 
 ## Known unknowns
 

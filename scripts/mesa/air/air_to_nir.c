@@ -1250,6 +1250,23 @@ md_key_int(const struct air_md *node, const char *key, uint64_t *out)
    return i >= 0 && md_int(node, i + 1, out);
 }
 
+static bool static_init_value(struct air_ctx *c, const struct air_global *g, uint64_t *out);
+
+/* S10 port (iOS 27): an integer of the metadata that Metal may leave to the
+ * pipeline. `[[color(expression)]]` of a function constant is not a number in the
+ * module but `ptr @__metal_implicit_attr_int_expr_N`, a variable that the module's
+ * air.static_init computes. */
+static bool
+md_attr_int(struct air_ctx *c, const struct air_md *node, unsigned i, uint64_t *out)
+{
+   if (md_int(node, i, out))
+      return true;
+   if (!node || i >= node->num_ops || !node->ops[i] || node->ops[i]->kind != AIR_MD_VALUE ||
+       node->ops[i]->value->kind != AIR_VALUE_GLOBAL)
+      return false;
+   return static_init_value(c, (const struct air_global *)node->ops[i]->value, out);
+}
+
 /* the operand after the key, when it is a nested node: the shape Apple uses for
  * a key whose value is itself a list, as `air.function_constant` is
  * (`!{ptr @__metal_implicit_fc_pred_6, !"bool", !"vtx_attr_has_texcoords"}`)
@@ -1278,6 +1295,17 @@ named_md(const struct air_module *m, const char *name)
       if (!strcmp(m->named_md[i].name, name))
          return &m->named_md[i];
    return NULL;
+}
+
+/* S10 port (iOS 27): whether the pipeline's constants leave an argument out:
+ * `[[function_constant(predicate)]]`, `!{ptr @__metal_implicit_fc_pred_5, ...}`,
+ * with a predicate that is false. An unknown predicate leaves nothing out. */
+static bool
+md_gated_off(struct air_ctx *c, const struct air_md *node)
+{
+   const struct air_md *fc = md_key_node(node, "air.function_constant");
+   uint64_t on;
+   return fc && md_attr_int(c, fc, 0, &on) && !on;
 }
 
 /* -- stage -------------------------------------------------------------- */
@@ -2593,8 +2621,17 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
                                                      air_nir_bit_size(c, t)));
          return true;
       }
+      /* S10 port (iOS 27): nor must one that this pipeline does not have. Every
+       * fragment shader of RenderBox declares the destination it would blend
+       * with by hand, behind a bit of its state. The body reads it only behind
+       * the same bit; zero, and not undef, for a read that is not folded away. */
+      if (md_gated_off(c, node)) {
+         c->params[param] = air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t),
+                                                        air_nir_bit_size(c, t)));
+         return true;
+      }
       uint64_t n = 0;
-      if (!md_int(node, rt_in + 1, &n))
+      if (!md_attr_int(c, node, rt_in + 1, &n))
          return air_error(c, "interface: an air.render_target input without a target");
       if (n >= MAX_DRAW_BUFFERS)
          return air_error(c, "interface: air.render_target input %u", (unsigned)n);
@@ -2741,8 +2778,13 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    int rt = md_key(node, "air.render_target");
    if (rt >= 0) {
       uint64_t n = 0, dual = 0;
-      md_int(node, rt + 1, &n);
-      md_int(node, rt + 2, &dual);
+      /* S10 port (iOS 27): said when it cannot be read; it was 0 in silence. */
+      if (!md_attr_int(c, node, rt + 1, &n))
+         air_note(c, "the render target of %s cannot be read, and is taken as 0",
+                  name ? name : "a result");
+      md_attr_int(c, node, rt + 2, &dual);
+      if (n >= MAX_DRAW_BUFFERS)
+         return air_error(c, "interface: air.render_target output %u", (unsigned)n);
       location = FRAG_RESULT_DATA0 + n;
       index = dual;
       c->info->num_render_targets = MAX2(c->info->num_render_targets, n + 1);
@@ -4031,10 +4073,16 @@ type_leaves(struct air_ctx *c, const struct air_type *t,
       }
       return true;
    }
-   if (t->kind != AIR_TYPE_VECTOR && t->kind != AIR_TYPE_INT && !air_type_is_float(t))
-      return air_error(c, "intrinsic: a call passing %s inside a value, which is not a "
-                          "number a parameter can carry",
-                       t->kind == AIR_TYPE_POINTER ? "a pointer" : "a type of no size");
+   /* S10 port (iOS 27): a pointer that comes here is one this frontend holds as a
+    * VALUE, because the resolved ones are bound and take no parameter: the visible
+    * function table, taken as absent (translate_input), which iOS 27's uber_fragment
+    * hands on to composite_color. It is passed as the undef it is. Whatever reads
+    * through it there is refused as it is in the entry point: val_leaves refuses a
+    * resolved pointer in its place, and a value is not a pointer to load from. */
+   if (t->kind != AIR_TYPE_VECTOR && t->kind != AIR_TYPE_INT && !air_type_is_float(t) &&
+       t->kind != AIR_TYPE_POINTER)
+      return air_error(c, "intrinsic: a call passing a type of no size inside a value, "
+                          "which is not a number a parameter can carry");
    if (*n >= AIR_MAX_ARG_LEAVES)
       return air_error(c, "intrinsic: a call passing a value of more than %u numbers",
                        AIR_MAX_ARG_LEAVES);
@@ -6022,6 +6070,176 @@ function_constant_index(struct air_ctx *c, const struct air_global *g)
       return -1;
    }
    return -1;
+}
+
+/* S10 port (iOS 27): what a program-scope variable holds once the module's
+ * constructors have run, as a number, before anything is translated.
+ *
+ * plan_global_folding answers the same question for the body, from the stores as
+ * they are translated. The interface is read before that, and cannot wait: the
+ * outputs and inputs it declares come first. So this walks the constructor's own
+ * instructions, back from the one store into the variable to the function
+ * constants, over the operations that Metal puts there for the expressions of an
+ * attribute (measured over iOS 26's and iOS 27's RenderBox: loads of function
+ * constants, extractelement, and, lshr, trunc, zext, icmp, xor, add, select and
+ * the predicate's normalisation). It answers nothing for what it does not know: a
+ * constructor with branches, a second store, another operation. */
+static bool
+init_scalar(const struct air_type *t, unsigned *bits)
+{
+   if (!t || t->kind != AIR_TYPE_INT || !t->bits || t->bits > 64)
+      return false;
+   *bits = t->bits;
+   return true;
+}
+
+static bool
+init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned depth,
+           uint64_t *out);
+
+/* component `comp` of what a constructor leaves in the variable */
+static bool
+init_global(struct air_ctx *c, const struct air_global *g, unsigned comp, unsigned depth,
+            uint64_t *out)
+{
+   const struct air_type *t = g->value_type;
+   unsigned bits, comps = t && t->kind == AIR_TYPE_VECTOR ? (unsigned)MIN2(t->count, 16) : 1;
+   if (!t || comp >= comps || !init_scalar(air_type_scalar(t), &bits))
+      return false;
+
+   int idx = function_constant_index(c, g);
+   if (idx >= 0) {
+      /* the words air_load_ptr reads: component i at bit i*width */
+      unsigned width = MAX2(bits, 8), at = comp * width;
+      if (at + width > 128 || 64 % width != 0)
+         return false;
+      for (unsigned i = 0; c->options && i < c->options->num_constants; i++) {
+         const struct air_constant_value *k = &c->options->constants[i];
+         if (k->index != (unsigned)idx)
+            continue;
+         *out = ((at < 64 ? k->bits : k->bits_hi) >> (at % 64)) & BITFIELD64_MASK(bits);
+         return true;
+      }
+      return false;
+   }
+
+   const struct air_inst *store = NULL;
+   for (unsigned i = 0; i < c->m->num_functions; i++) {
+      const struct air_function *f = c->m->functions[i];
+      if (f->is_declaration)
+         continue;
+      const bool init = f->section && !strcmp(f->section, "air.static_init") &&
+                        f->num_blocks == 1;
+      for (unsigned b = 0; b < f->num_blocks; b++) {
+         for (unsigned k = 0; k < f->blocks[b].num_insts; k++) {
+            const struct air_inst *in = f->blocks[b].insts[k];
+            if (in->op != AIR_OP_STORE || in->operands[1] != &g->base)
+               continue;
+            if (!init || store)
+               return false;
+            store = in;
+         }
+      }
+   }
+   return store && store->operands[0]->type == t &&
+          init_value(c, store->operands[0], comp, depth + 1, out);
+}
+
+static bool
+init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned depth,
+           uint64_t *out)
+{
+   /* deeper than any expression in an attribute, shallower than the stack */
+   if (!v || depth > 32)
+      return false;
+   unsigned bits;
+   if (!init_scalar(air_type_scalar(v->type), &bits))
+      return false;
+   const uint64_t mask = BITFIELD64_MASK(bits);
+   if (v->kind == AIR_VALUE_CONSTANT) {
+      if (v->type->kind == AIR_TYPE_VECTOR || !air_const_uint(v, out))
+         return false;
+      *out &= mask;
+      return true;
+   }
+   const struct air_inst *in = air_value_as_inst(v);
+   if (!in || (v->type->kind == AIR_TYPE_VECTOR && in->op != AIR_OP_LOAD))
+      return false;
+   uint64_t a, b, w;
+   unsigned from;
+   switch (in->op) {
+   case AIR_OP_LOAD: {
+      if (in->operands[0]->kind != AIR_VALUE_GLOBAL)
+         return false;
+      const struct air_global *g = (const struct air_global *)in->operands[0];
+      return g->value_type == v->type && init_global(c, g, comp, depth + 1, out);
+   }
+   case AIR_OP_EXTRACTELT:
+      return init_value(c, in->operands[1], 0, depth + 1, &a) && a < 16 &&
+             init_value(c, in->operands[0], (unsigned)a, depth + 1, out);
+   case AIR_OP_FREEZE:
+      return init_value(c, in->operands[0], 0, depth + 1, out);
+   case AIR_OP_BINOP:
+      if (!init_value(c, in->operands[0], 0, depth + 1, &a) ||
+          !init_value(c, in->operands[1], 0, depth + 1, &b))
+         return false;
+      switch (in->sub) {
+      case AIR_BINOP_ADD: w = a + b; break;
+      case AIR_BINOP_SUB: w = a - b; break;
+      case AIR_BINOP_AND: w = a & b; break;
+      case AIR_BINOP_OR: w = a | b; break;
+      case AIR_BINOP_XOR: w = a ^ b; break;
+      case AIR_BINOP_SHL: if (b >= bits) return false; w = a << b; break;
+      case AIR_BINOP_LSHR: if (b >= bits) return false; w = a >> b; break;
+      default: return false;
+      }
+      *out = w & mask;
+      return true;
+   case AIR_OP_CAST:
+      if (!init_scalar(in->operands[0]->type, &from) ||
+          !init_value(c, in->operands[0], 0, depth + 1, &a))
+         return false;
+      if (in->sub == AIR_CAST_SEXT && (a >> (from - 1)) & 1)
+         a |= ~BITFIELD64_MASK(from);
+      else if (in->sub != AIR_CAST_TRUNC && in->sub != AIR_CAST_ZEXT && in->sub != AIR_CAST_SEXT)
+         return false;
+      *out = a & mask;
+      return true;
+   case AIR_OP_CMP:
+      if (!init_value(c, in->operands[0], 0, depth + 1, &a) ||
+          !init_value(c, in->operands[1], 0, depth + 1, &b))
+         return false;
+      switch (in->sub) {
+      case AIR_ICMP_EQ: *out = a == b; return true;
+      case AIR_ICMP_NE: *out = a != b; return true;
+      case AIR_ICMP_UGT: *out = a > b; return true;
+      case AIR_ICMP_UGE: *out = a >= b; return true;
+      case AIR_ICMP_ULT: *out = a < b; return true;
+      case AIR_ICMP_ULE: *out = a <= b; return true;
+      default: return false;
+      }
+   case AIR_OP_SELECT:
+      return init_value(c, in->operands[0], 0, depth + 1, &a) &&
+             init_value(c, in->operands[a ? 1 : 2], 0, depth + 1, out);
+   case AIR_OP_CALL: {
+      static const char normalize[] = "air.normalize_function_constant_predicate.";
+      const struct air_value *callee = in->operands[0];
+      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name || in->num_operands != 2 ||
+          strncmp(callee->name, normalize, sizeof(normalize) - 1) ||
+          !init_value(c, in->operands[1], 0, depth + 1, &a))
+         return false;
+      *out = a != 0;
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+static_init_value(struct air_ctx *c, const struct air_global *g, uint64_t *out)
+{
+   return init_global(c, g, 0, 0, out);
 }
 
 /* The NAME and the required-ness of a function constant, by index: the other
