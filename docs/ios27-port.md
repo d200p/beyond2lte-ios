@@ -335,6 +335,31 @@ The user asked for one, of iOS and of the kernel: errors, time lost, what can be
   485 a few times a minute and is refused, without effect. No sign of memory pressure.
 - Not in the kernel's hands: the caps of the CPU clocks are a choice of safety, not a fault.
 
+### Boots 125 and 126: what the check was worth
+
+Boot 125 is build 117 again with libcorecrypto's pages converted, to see that change alone; boot
+126 is build 118 (round 125) on top of it. From the push to the image: 16 minutes, 27 the round
+before (Mesa's run 6 minutes, of which the tools 28 s and not 523).
+
+| | Boot 124 | Boot 125 | Boot 126 |
+|---|---|---|---|
+| `fipspost_post_integrity` | passed | passed | passed |
+| All of the FIPS tests | 1036 ms | 83 ms | 83 ms |
+| Instructions emulated by second 138 | 24.6 million | 0 | 0 |
+| CPU busy in the third half minute | 154 s | 63 s | 57 s |
+| GPU self test | second 49 | 49 | 20 |
+| CPU clocks at 1586, 2002 and 2080 MHz | after second 61 | after 61 | second 22 |
+| backboardd has its GPU | second 61 | 61 | 24 |
+| "runtime started in" | 12108 ms | the same | 8 ms |
+| Contiguous page tables | 2048 | 2048 | 3072 |
+| First frame on the panel | after second 89 | | second 57 |
+
+Boot 126 compiled every shader again (`fixed_frag_lph_cpf`: 17.2 s of those 33). Weather was
+open and presenting at second 168; AegirPoster ended once, by SIGTERM. The GPU's job faults are
+those of boot 124, sixteen lines in both: `INSTR_TYPE_MISMATCH` (0x5a), `INSTR_OPERAND_FAULT`
+(0x5b) and translation faults at address 0, from shaders not looked at yet. The big cluster
+reaches 84-87 C under the boot's load and steps down to 1820 and 1560 MHz, as before.
+
 ## Two roots in USERDATA
 
 iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first
@@ -371,8 +396,8 @@ reads the second root.
 7. **Done on 19 December, and wrong** (boot 122, above): build 115 with round 122.
 8. **Done on 19 December.** Build 116 with round 123, the same Mesa (boot 123, above).
 9. **Done on 19 December.** Build 117 with round 124 and a new Mesa (boot 124, above).
-10. Build 118 with round 125 and a new Mesa; libcorecrypto's code converted on the phone from
-    the recovery, in the same visit.
+10. **Done on 19 December.** libcorecrypto's code converted on the phone from the recovery
+    (boot 125), then build 118 with round 125 and a new Mesa (boot 126, above).
 
 ## Known unknowns
 
