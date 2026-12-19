@@ -85,3 +85,15 @@ The user saw the rear LED light for 2 s. The log, step by step:
 
 From round 101 the loader passes `b2l_torch=1`: the bus and the chip are
 read, and the LED stays off.
+
+## Round 126: Control Center's button
+
+`b2l_torch=3` (the loader's value from this round): Android's setup is
+written as in step 2 and the light stays off, ready for `b2l_torch_set()`.
+The iOS side is Scion's camera library in cameracaptured
+(`userspace/camera27`, `docs/third-party.md`): it gives the capture stack a
+camera device whose `TorchLevel` is written, in thousandths, to
+`/dev/hakios-torch` (`bsd/kern/b2l_hakios_dev.h`), which calls
+`b2l_torch_set()`. The most iOS can ask for is `b2l_torch_code` (default 3,
+60 mA), and the light stays off above 45 C as before. Not tried on the phone
+yet.

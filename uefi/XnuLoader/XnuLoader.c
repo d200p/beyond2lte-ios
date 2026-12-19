@@ -478,8 +478,10 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 "b2l_wifi_defer=60 "
                 /* The rear flashlight (S2MPB02, the S9's chip): boot 100 lit it
                  * (b2l_torch=2); from round 101 the bus and the chip are only
-                 * read, so the LED does not light at every boot (B2LTorch.cpp). */
-                "b2l_torch=1 "
+                 * read, so the LED does not light at every boot (B2LTorch.cpp).
+                 * Round 126: 3, the chip set up as Android does and left dark,
+                 * for Control Center's flashlight (/dev/hakios-torch). */
+                "b2l_torch=3 "
                 /* Round 115: the USB port in iOS as a serial port with the
                  * log and a small console (bsd/dev/b2l_usb_gadget.c); 0 off. */
                 "b2l_usb=5 "

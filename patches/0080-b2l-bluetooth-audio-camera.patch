@@ -1,0 +1,141 @@
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -195,3 +195,7 @@
+ iokit/Kernel/arm/B2LUSB.cpp optional iokitcpp b2l
+ 
+ iokit/Kernel/arm/B2LNetRegistry.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LBluetooth.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LSound.cpp optional iokitcpp b2l
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -88,6 +88,8 @@
+     "   {'IOClass'=B2LMali;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LMali;},"
+     "   {'IOClass'=B2LTorch;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LTorch;},"
+     "   {'IOClass'=B2LUSB;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LUSB;},"
++    "   {'IOClass'=B2LBluetooth;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LBluetooth;},"
++    "   {'IOClass'=B2LSound;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LSound;},"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6770,6 +6770,7 @@
+ #if defined(ARM64_BOARD_CONFIG_B2L)
+ #include "b2l_exec_graphics_diag.h"
+ #include "b2l_exec_gpu_ui.h"
++#include "b2l_exec_devices.h"
+ #include "b2l_exec_bootstrap_cache.h"
+ #endif
+ 
+@@ -6955,6 +6956,9 @@
+ 	error = b2l_exec_graphics_diag(imgp, new_ptr_size);
+ 	if (error) goto bad;
+ 	error = b2l_exec_gpu_ui(imgp, new_ptr_size);
++	if (error) goto bad;
++	/* B2L (round 126): bluetoothd, BlueTool and cameracaptured get their libraries. */
++	error = b2l_exec_devices(imgp, new_ptr_size);
+ 	if (error) goto bad;
+ #endif
+ 
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3694,6 +3694,16 @@
+ 	return obj;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * B2L (round 126): IODeviceTree:/product's product-id is not in the registry.
++ * A read of it by name by iOS's audio server is answered with the model's
++ * (iokit/Kernel/arm/B2LSound.cpp says why); for everyone else, and for every
++ * other entry and property, NULL: the read ends as it did before.
++ */
++extern "C" OSObject *b2l_product_id_for(IORegistryEntry *entry, const char *name);
++#endif
++
+ /* Routine io_registry_entry_get_property */
+ kern_return_t
+ is_io_registry_entry_get_property_bytes(
+@@ -3721,6 +3731,11 @@
+ #endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!obj) {
++		obj = b2l_product_id_for(entry, property_name);
++	}
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNoResources;
+ 	}
+@@ -3789,6 +3804,11 @@
+ #endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!obj) {
++		obj = b2l_product_id_for(entry, property_name);
++	}
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -3837,6 +3857,11 @@
+ 
+ 	obj = entry->copyProperty( property_name,
+ 	    IORegistryEntry::getPlane( plane ), options );
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!obj) {
++		obj = b2l_product_id_for(entry, property_name);
++	}
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -4036,6 +4061,11 @@
+ 	} else {
+ 		if ((kIORegistryIterateRecursively & options) && plane[0]) {
+ 			obj = IOCopyPropertyCompatible(entry, property_name);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!obj) {
++		obj = b2l_product_id_for(entry, property_name);
++	}
++#endif
+ 			if (obj == NULL) {
+ 				IORegistryIterator * iter = IORegistryIterator::iterateOver(entry, IORegistryEntry::getPlane(plane), options);
+ 				if (iter) {
+@@ -4056,6 +4086,11 @@
+ 			}
+ 		} else {
+ 			obj = IOCopyPropertyCompatible(entry, property_name);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!obj) {
++		obj = b2l_product_id_for(entry, property_name);
++	}
++#endif
+ 		}
+ 		if (obj && gIORemoveOnReadProperties->containsObject(sym)) {
+ 			entry->removeProperty(sym);
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -82,7 +82,18 @@
+ 	uint64_t abstime;
+ 
+ 	/* smallest rt computation (50 us) */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/*
++	 * B2L (round 126, from malthiscode/ios-b1lte's 0278): the S10's counter runs
++	 * at 26 MHz, an iPhone's at 24. iOS's audio server asks for 1200 ticks of
++	 * computation for its I/O thread, an iPhone's 50 us; here 50 us is 1300
++	 * ticks, the request was refused, the thread never became realtime and no
++	 * sound started. 40 us is 1040 ticks.
++	 */
++	clock_interval_to_absolutetime_interval(40, NSEC_PER_USEC, &abstime);
++#else
+ 	clock_interval_to_absolutetime_interval(50, NSEC_PER_USEC, &abstime);
++#endif
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	min_rt_quantum = (uint32_t)abstime;
+ 

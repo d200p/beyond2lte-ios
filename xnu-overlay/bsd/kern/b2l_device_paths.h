@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* The system programs that are given one of our libraries for a device of the
+ * phone, by their exact path. Shared by the exec hook (b2l_exec_devices.h),
+ * the dyld policy (b2l_amfi_constraint.h) and their host tests. */
+#ifndef B2L_DEVICE_PATHS_H
+#define B2L_DEVICE_PATHS_H
+enum {
+	B2L_DEVICE_NONE = 0,
+	B2L_DEVICE_BLUETOOTHD,   /* talks H4 to B2LBluetooth's kernel control */
+	B2L_DEVICE_BLUETOOL,     /* Apple's chip bring-up tool: our stand-in answers in its place */
+	B2L_DEVICE_CAMERA,       /* cameracaptured: the camera device and the flashlight */
+};
+static inline int
+b2l_device_path(const char *path)
+{
+	if (!strcmp(path, "/usr/sbin/bluetoothd")) return B2L_DEVICE_BLUETOOTHD;
+	if (!strcmp(path, "/usr/sbin/BlueTool")) return B2L_DEVICE_BLUETOOL;
+	if (!strcmp(path, "/usr/libexec/cameracaptured")) return B2L_DEVICE_CAMERA;
+	return B2L_DEVICE_NONE;
+}
+
+/* A program that ends right after it was given a library, again and again, is
+ * left as it was for the rest of the boot: B2L_DEVICE_QUICK_MAX starts in a
+ * row, each less than B2L_DEVICE_QUICK_S after the one before. (cameracaptured
+ * runs without the camera library, boot 126; with it, it must not be worse.) */
+#define B2L_DEVICE_QUICK_S 30u
+#define B2L_DEVICE_QUICK_MAX 4u
+struct b2l_device_guard { uint64_t last_s; uint32_t quick, off; };
+static inline int
+b2l_device_guard_allows(struct b2l_device_guard *g, uint64_t now_s)
+{
+	if (g->off) return 0;
+	if (g->last_s != 0 && now_s - g->last_s < B2L_DEVICE_QUICK_S) {
+		if (++g->quick >= B2L_DEVICE_QUICK_MAX) {
+			g->off = 1;
+			return 0;
+		}
+	} else {
+		g->quick = 0;
+	}
+	g->last_s = now_s ? now_s : 1;
+	return 1;
+}
+#endif

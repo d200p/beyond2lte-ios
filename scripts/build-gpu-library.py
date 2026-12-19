@@ -100,6 +100,81 @@ def main():
     metal_tag = hashlib.sha256(metal + metal_plist).hexdigest()[:12]
     metal_rows = [','.join('0x%02x' % b for b in metal[i:i + 20]) for i in range(0, len(metal), 20)]
     plist_rows = [','.join('0x%02x' % b for b in metal_plist[i:i + 20]) for i in range(0, len(metal_plist), 20)]
+    # S10 port, round 126: Bluetooth's library for bluetoothd and BlueTool (userspace/b2l-bluetool.c, from
+    # malthiscode/ios-b1lte): given to them by bsd/kern/b2l_exec_devices.h. MobileGestalt is the library whose
+    # device question it answers in bluetoothd. The sources that come from other projects (this one, the audio
+    # plug-in and the camera library below) are built with their own warnings and without -Werror: a warning of a
+    # newer compiler in code that is not this tree's must not stop the kernel's build.
+    bt_out = a.output.parent / 'b2l-bluetool.dylib'
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
+                    '-O2', '-Wall', '-Wextra', '-dynamiclib', '-fno-ptrauth-returns',
+                    '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-fblocks',
+                    '-lMobileGestalt',
+                    '-install_name', '/usr/local/lib/b2l-bluetool.dylib',
+                    str(ROOT / 'userspace/b2l-bluetool.c'), '-o', str(bt_out)], check=True)
+    plain_calls.convert_and_sign(bt_out)
+    bt = bt_out.read_bytes()
+    if len(bt) > LIMIT:
+        raise SystemExit('Bluetooth library exceeds the publication limit')
+    bt_tag = hashlib.sha256(bt).hexdigest()[:12]
+    bt_rows = [','.join('0x%02x' % b for b in bt[i:i + 20]) for i in range(0, len(bt), 20)]
+    # S10 port, round 126: the loudspeaker's plug-in for iOS's audio server (userspace/hakios-audio: HakiOS's
+    # AudioServerPlugIn, APSL 2.0, with ios-b1lte's changes for this phone). The kernel publishes it as
+    # /System/Library/Audio/Plug-Ins/HAL/HakiosAudio-<hash>.driver (bsd/kern/b2l_hakios_dev.h). The HAL loads
+    # every bundle of that folder and CFPlugIn knows a factory by its UUID, so each build's bundle has its own
+    # identifier and factory UUID, made from the executable's hash: an older bundle left on the disk cannot
+    # stand in for this one.
+    haud_dir = ROOT / 'userspace/hakios-audio'
+    haud_out = a.output.parent / 'HakiosAudio'
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
+                    '-O1', '-Wall', '-bundle', '-fno-ptrauth-returns', '-fno-ptrauth-calls',
+                    '-fno-ptrauth-intrinsics', '-fblocks', '-DHAKIOS_IOS27', '-I', str(haud_dir),
+                    '-framework', 'CoreFoundation',
+                    str(haud_dir / 'audio_plugin.c'), '-o', str(haud_out)], check=True)
+    plain_calls.convert_and_sign(haud_out)
+    haud = haud_out.read_bytes()
+    if len(haud) > LIMIT:
+        raise SystemExit('audio plug-in exceeds the publication limit')
+    haud_digest = hashlib.sha256(haud).hexdigest()
+    haud_tag = haud_digest[:12]
+    haud_uuid = '-'.join((haud_digest[0:8], haud_digest[8:12], '4' + haud_digest[13:16],
+                          '8' + haud_digest[17:20], haud_digest[20:32])).upper()
+    haud_info = plistlib.loads((haud_dir / 'Info.plist').read_bytes())
+    (factory, function), = haud_info['CFPlugInFactories'].items()
+    (plugin_type, factories), = haud_info['CFPlugInTypes'].items()
+    if factories != [factory]:
+        raise SystemExit('audio plug-in: Info.plist is not one type with one factory')
+    haud_info['CFPlugInFactories'] = {haud_uuid: function}
+    haud_info['CFPlugInTypes'] = {plugin_type: [haud_uuid]}
+    haud_info['CFBundleIdentifier'] += '.' + haud_tag
+    haud_plist = plistlib.dumps(haud_info, fmt=plistlib.FMT_XML)
+    haud_rows = [','.join('0x%02x' % b for b in haud[i:i + 20]) for i in range(0, len(haud), 20)]
+    haud_plist_rows = [','.join('0x%02x' % b for b in haud_plist[i:i + 20]) for i in range(0, len(haud_plist), 20)]
+    # S10 port, round 126: the camera library for cameracaptured (userspace/camera27: Scion's cam.dylib, MIT,
+    # as malthiscode/ios-b1lte builds it for this phone). It gives iOS's capture stack a camera device made of
+    # /dev/hakios-camera and takes Control Center's flashlight to /dev/hakios-torch. Their warnings' settings,
+    # this tree's architecture (arm64e without pointer authentication) and signature.
+    cam_dir = ROOT / 'userspace/camera27'
+    cam_out = a.output.parent / 'b2l-cam.dylib'
+    cam_sources = sorted(str(p) for p in cam_dir.glob('*.c'))
+    if len(cam_sources) != 23:
+        raise SystemExit(f'camera library: {len(cam_sources)} sources, 23 expected')
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
+                    '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-deprecated-declarations',
+                    '-dynamiclib', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics',
+                    '-fblocks', '-DHAKIOS_CAMERA_N104', '-DHAKIOS_CAMERA_CONSOLE',
+                    '-DHAKIOS_CAMERA_FW="/private/var/hakios/camera"', '-I', str(cam_dir),
+                    '-framework', 'CoreFoundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
+                    '-framework', 'CoreGraphics', '-framework', 'IOSurface', '-lobjc',
+                    '-Wl,-U,_FigCapturePreloadShaders',
+                    '-install_name', '/usr/local/lib/b2l-cam.dylib',
+                    *cam_sources, '-o', str(cam_out)], check=True)
+    plain_calls.convert_and_sign(cam_out)
+    cam = cam_out.read_bytes()
+    if len(cam) > LIMIT:
+        raise SystemExit('camera library exceeds the publication limit')
+    cam_tag = hashlib.sha256(cam).hexdigest()[:12]
+    cam_rows = [','.join('0x%02x' % b for b in cam[i:i + 20]) for i in range(0, len(cam), 20)]
     header = a.xnu / 'bsd/kern/b2l_gpu_payload.h'
     header.write_text(
         '/* Generated by scripts/build-gpu-library.py; not repository content. */\n'
@@ -115,10 +190,26 @@ def main():
         f'#define B2L_METAL_PLUGIN_NAME "B2LMetal-{metal_tag}"\n'
         f'#define B2L_METAL_BUNDLE_DIR "/System/Library/Extensions/B2LMetal-{metal_tag}.bundle"\n'
         'static const unsigned char b2l_metal_executable[] = {\n' + ',\n'.join(metal_rows) + '\n};\n'
-        'static const unsigned char b2l_metal_plist[] = {\n' + ',\n'.join(plist_rows) + '\n};\n')
+        'static const unsigned char b2l_metal_plist[] = {\n' + ',\n'.join(plist_rows) + '\n};\n'
+        '#define B2L_HAS_BT_PAYLOAD 1\n'
+        f'#define B2L_BT_TOOL_LIBRARY "/usr/local/lib/b2l-bluetool-{bt_tag}.dylib"\n'
+        f'#define B2L_BT_TOOL_STAGING "/usr/local/lib/.b2l-bluetool-{bt_tag}"\n'
+        'static const unsigned char b2l_bt_tool_library[] = {\n' + ',\n'.join(bt_rows) + '\n};\n'
+        '#define B2L_HAS_HAUD_PAYLOAD 1\n'
+        f'#define B2L_HAUD_BUNDLE_NAME "HakiosAudio-{haud_tag}.driver"\n'
+        f'#define B2L_HAUD_BUNDLE_DIR "/System/Library/Audio/Plug-Ins/HAL/HakiosAudio-{haud_tag}.driver"\n'
+        'static const unsigned char b2l_haud_executable[] = {\n' + ',\n'.join(haud_rows) + '\n};\n'
+        'static const unsigned char b2l_haud_plist[] = {\n' + ',\n'.join(haud_plist_rows) + '\n};\n'
+        '#define B2L_HAS_CAM_PAYLOAD 1\n'
+        f'#define B2L_CAM_LIBRARY "/usr/local/lib/b2l-cam-{cam_tag}.dylib"\n'
+        f'#define B2L_CAM_STAGING "/usr/local/lib/.b2l-cam-{cam_tag}"\n'
+        'static const unsigned char b2l_cam_library[] = {\n' + ',\n'.join(cam_rows) + '\n};\n')
     print(f'{len(data)} bytes, library {tag}, sha256 {hashlib.sha256(data).hexdigest()}')
     print(f'{len(kbd)} bytes, keyboard library {kbd_tag}, sha256 {hashlib.sha256(kbd).hexdigest()}')
     print(f'{len(metal)} bytes, Metal plug-in B2LMetal-{metal_tag}, sha256 {hashlib.sha256(metal).hexdigest()}')
+    print(f'{len(bt)} bytes, Bluetooth library {bt_tag}, sha256 {hashlib.sha256(bt).hexdigest()}')
+    print(f'{len(haud)} bytes, audio plug-in HakiosAudio-{haud_tag}.driver, factory {haud_uuid}, sha256 {haud_digest}')
+    print(f'{len(cam)} bytes, camera library {cam_tag}, sha256 {hashlib.sha256(cam).hexdigest()}')
 
 
 if __name__ == '__main__':

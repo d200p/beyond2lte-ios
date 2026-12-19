@@ -46,6 +46,10 @@ python3 tests/test_torch_model.py
 python3 tests/test_power.py
 python3 tests/test-input-poll.py
 python3 tests/test_exec_gpu_ui.py
+python3 tests/test_exec_devices.py
+python3 tests/test_hakios_dev.py
+python3 tests/test_bt_slot.py
+python3 tests/test_bt_site.py
 python3 tests/test_kbd_library.py
 python3 tests/test_swift_clock.py
 python3 tests/test_acpm.py

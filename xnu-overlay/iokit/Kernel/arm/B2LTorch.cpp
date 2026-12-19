@@ -19,10 +19,15 @@
  *   2  ... and the light on once, b2l_torch_secs (default 2, at most 10) at
  *      Android's 60 mA, b2l_torch_delay_s (default 15) after the driver
  *      starts, then off
- * b2l_torch_code=C: the current code of the test (1 to 10, 20 mA a step;
- * default 3). Off and staying off while the battery is above 45 C.
- * The iOS side (Control Center's button: mediaserverd's FigFlashlight) is
- * not here yet: b2l_torch_set() is what it will call.
+ *   3  ... Android's setup written as in 2, and no light: ready for iOS
+ *      (round 126, the loader's value from then on)
+ * b2l_torch_code=C: the current code of the test, and the most iOS can ask
+ * for (1 to 10, 20 mA a step; default 3). Off and staying off while the
+ * battery is above 45 C.
+ * The iOS side, round 126: Control Center's button and the Camera app reach
+ * b2l_torch_set() through /dev/hakios-torch (bsd/kern/b2l_hakios_dev.h),
+ * written by the camera library in cameracaptured (userspace/camera27), as on
+ * malthiscode/ios-b1lte and Scion.
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -335,6 +340,13 @@ B2LTorch::fire(OSObject *owner, IOTimerEventSource *sender)
 	}
 	me->ready = true;
 	gB2LTorch = me;
+	if (me->stage >= 3) {
+		me->dark();
+		me->testDone = true;
+		b2l_diag_record("B2L TORCH: 3: ready for iOS, dark; at most code %u (%u mA)\n", me->code,
+		    b2l_torch_milliamps((uint8_t)me->code));
+		return;
+	}
 	const IOReturn result = me->setLevel(1000);
 	b2l_diag_record("B2L TORCH: 2: the light %s for %u s at code %u (%u mA)\n", result == kIOReturnSuccess ? "on" :
 	    "NOT on", me->secs, me->code, b2l_torch_milliamps((uint8_t)me->code));
@@ -353,7 +365,7 @@ B2LTorch::start(IOService *provider)
 	if (!PE_parse_boot_argn("b2l_torch", &stage, sizeof(stage)) || stage == 0) {
 		return false;            /* nothing at all */
 	}
-	if (stage > 2) stage = 2;
+	if (stage > 3) stage = 3;
 	secs = 2; code = B2L_TORCH_CODE_DEFAULT; delayS = 15;
 	PE_parse_boot_argn("b2l_torch_secs", &secs, sizeof(secs));
 	PE_parse_boot_argn("b2l_torch_code", &code, sizeof(code));
@@ -365,7 +377,8 @@ B2LTorch::start(IOService *provider)
 	timer = IOTimerEventSource::timerEventSource(this, &B2LTorch::fire);
 	if (!loop || !timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
 	b2l_diag_record("B2L TORCH: b2l_torch=%u: in %u s, %s\n", stage, delayS,
-	    stage >= 2 ? "the bus, the chip, then the rear light for a moment" : "the bus and the chip, read only");
+	    stage >= 3 ? "the bus, the chip, Android's setup, and no light: ready for iOS" :
+	    stage == 2 ? "the bus, the chip, then the rear light for a moment" : "the bus and the chip, read only");
 	timer->setTimeoutMS(delayS * 1000 + 1);
 	registerService();
 	return true;

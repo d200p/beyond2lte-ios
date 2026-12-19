@@ -131,6 +131,54 @@ const char b2l_kbd_setting[]="DYLD_INSERT_LIBRARIES=" B2L_KBD_LIBRARY;
 #else
 const char b2l_kbd_setting[]="";
 #endif
+/* Round 126: the libraries of the phone's devices, each for the system programs
+ * b2l_device_paths.h names and given to them by b2l_exec_devices.h.
+ * - Bluetooth (userspace/b2l-bluetool.c): bluetoothd and BlueTool; b2l_bt_ios=0
+ *   leaves it out, and bluetoothd is then as it was (it ends without a platform).
+ * - the camera and the flashlight (userspace/camera27): cameracaptured;
+ *   b2l_cam_ios=0 leaves it out.
+ * And the devices those and the audio plug-in talk to (b2l_hakios_dev.h).
+ * Like the others, a file whose name carries its hash. */
+static int b2l_bt_tool_ready,b2l_cam_ready;
+int b2l_bt_tool_is_ready(void){return b2l_bt_tool_ready;}
+int b2l_cam_is_ready(void){return b2l_cam_ready;}
+#ifdef B2L_HAS_BT_PAYLOAD
+const char b2l_bt_tool_setting[]="DYLD_INSERT_LIBRARIES=" B2L_BT_TOOL_LIBRARY;
+#else
+const char b2l_bt_tool_setting[]="";
+#endif
+#ifdef B2L_HAS_CAM_PAYLOAD
+const char b2l_cam_setting[]="DYLD_INSERT_LIBRARIES=" B2L_CAM_LIBRARY;
+#else
+const char b2l_cam_setting[]="";
+#endif
+#include "b2l_hakios_dev.h"
+static void b2l_devices_publish(vfs_context_t ctx)
+{
+    b2l_hakios_seed(ctx);   /* /dev/hakios-audio, -torch, -camera and the audio plug-in */
+#ifdef B2L_HAS_BT_PAYLOAD
+    int bt=1;PE_parse_boot_argn("b2l_bt_ios",&bt,sizeof(bt));
+    if(bt==1&&!b2l_bt_tool_ready){
+        int error=b2l_apps_directory("/usr/local",ctx);
+        if(!error)error=b2l_apps_directory("/usr/local/lib",ctx);
+        if(!error)error=b2l_apps_publish(B2L_BT_TOOL_LIBRARY,B2L_BT_TOOL_STAGING,b2l_bt_tool_library,sizeof(b2l_bt_tool_library),0755,ctx);
+        if(!error)error=VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
+        if(!error)b2l_bt_tool_ready=1;
+        printf("B2L BLUETOOTH SEED: %s publication error=%d bytes=%lu\n",B2L_BT_TOOL_LIBRARY,error,(unsigned long)sizeof(b2l_bt_tool_library));
+    }
+#endif
+#ifdef B2L_HAS_CAM_PAYLOAD
+    int cam=1;PE_parse_boot_argn("b2l_cam_ios",&cam,sizeof(cam));
+    if(cam==1&&!b2l_cam_ready){
+        int error=b2l_apps_directory("/usr/local",ctx);
+        if(!error)error=b2l_apps_directory("/usr/local/lib",ctx);
+        if(!error)error=b2l_apps_publish(B2L_CAM_LIBRARY,B2L_CAM_STAGING,b2l_cam_library,sizeof(b2l_cam_library),0755,ctx);
+        if(!error)error=VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
+        if(!error)b2l_cam_ready=1;
+        printf("B2L CAMERA SEED: %s publication error=%d bytes=%lu\n",B2L_CAM_LIBRARY,error,(unsigned long)sizeof(b2l_cam_library));
+    }
+#endif
+}
 static void b2l_gpu_ui_publish(vfs_context_t ctx)
 {
     int enabled=1;PE_parse_boot_argn("b2l_gpu_ui",&enabled,sizeof(enabled));
@@ -146,6 +194,7 @@ static void b2l_gpu_ui_publish(vfs_context_t ctx)
     if(!error)error=VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
     if(!error)b2l_gpu_ui_ready=1;
     printf("B2L GPU UI: library publication error=%d bytes=%lu\n",error,(unsigned long)sizeof(b2l_gpu_library));
+    b2l_devices_publish(ctx);   /* round 126: on the same writable HFS root, whatever became of the library above */
 #ifdef B2L_HAS_KBD_PAYLOAD
     int kbd=1;PE_parse_boot_argn("b2l_kbd",&kbd,sizeof(kbd));
     if(!error&&kbd==1){
@@ -185,6 +234,10 @@ const char b2l_gpu_ui_setting[]="";
 int b2l_kbd_is_ready(void){return 0;}
 const char b2l_kbd_setting[]="";
 const char *b2l_metal_plugin_name(void){return NULL;}
+int b2l_bt_tool_is_ready(void){return 0;}
+const char b2l_bt_tool_setting[]="";
+int b2l_cam_is_ready(void){return 0;}
+const char b2l_cam_setting[]="";
 #endif /* B2L_HAS_GPU_UI_PAYLOAD */
 /* S10 port: Mesa for iOS beside the GPU library (b2l_mesa_seed.h). */
 #if B2L_SEED_APPS || B2L_HAS_GPU_UI_PAYLOAD

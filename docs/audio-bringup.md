@@ -1,6 +1,8 @@
 # Galaxy S10 (beyond1lte) audio bring-up plan
 
-Status: research only (2026-11-13). Nothing here runs yet.
+Status: research (2026-11-13), then round 126 (2026-12-19): the speaker path
+of malthiscode/ios-b1lte is in the tree, see the last section. Nothing of it
+has run here yet.
 
 ## Hardware (live device tree, read-only)
 
@@ -41,3 +43,37 @@ exposes one output device and hands PCM to a kernel ring.
 
 Register facts come from public GPL sources (Samsung's exynos9820 kernel,
 upstream Linux cs35l41 driver) and are cited where used; no code is copied.
+
+## Round 126: the speaker for iOS
+
+The steps above were done on this phone by malthiscode/ios-b1lte, and its
+code is used (`docs/third-party.md`):
+
+- `B2LAudio.h` (kernel): the audit of what S-Boot leaves, the two CS35L40
+  over a bit-banged I2C on gph0-6/7, the ABOX playing a ring on UAIF1, and
+  `b2l_audio_sink()` for iOS's samples. Steps `b2l_audio=0..7`, default 7 (the
+  path for iOS, silent until iOS plays; 6 is an audible beep at boot).
+  `B2LSound.cpp` runs it on its own thread 4 s after the drivers start.
+- The amplifiers run without their protection firmware. The driver keeps the
+  speaker's ceiling 6 dB under full scale (`b2l_audio_max`, eighths of a dB,
+  never less than 3 dB under) and mutes on an error bit. Keep the volume low.
+- `/dev/hakios-audio` (`bsd/kern/b2l_hakios_dev.h`): s16 stereo 48 kHz in, the
+  volume iOS sets, the plug-in's log lines. `tests/test_hakios_dev.py`.
+- `userspace/hakios-audio`: HakiOS's AudioServerPlugIn. The kernel publishes
+  it as `/System/Library/Audio/Plug-Ins/HAL/HakiosAudio-<hash>.driver`. This
+  tree never replaces a published file, so each build has its own bundle,
+  with its own identifier and factory UUID; a bundle of an older build asks
+  the kernel which one is current and steps aside.
+- What iOS must know of the phone: `/product/audio acoustic-id` 8017 (the
+  iPhone17,2's; `b2l_audio_adt=0` leaves it out) and `/product product-id`.
+  The second one is not put in the registry: only audiomxd's reads by name
+  are answered with it (`b2l_product_id_for`, patch 0080; `b2l_product_id=0`
+  for nobody). ios-b1lte found that backboardd ends when MobileGestalt knows
+  the model.
+- The scheduler's smallest realtime computation is 40 us instead of 50
+  (patch 0080): the phone's counter runs at 26 MHz and iOS's audio thread asks
+  for 1200 ticks.
+
+`b2l_audio_ios=0`: no device and no plug-in. Not here yet: the microphones
+(ios-b1lte's `B2LMic.h` needs its PMIC code), the earpiece as a route of its
+own, Bluetooth audio (it stutters there), haptics.

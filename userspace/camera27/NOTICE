@@ -1,0 +1,11 @@
+Copied from Scion-Project/hackios-xnu-kernel (origin/main, 12 December 2026): tools/ios27/camera/*.c|h and
+userland/src/{camera_device,camera_isp,camera_say}.c|h, scion_bootline.h, hakios.camera.h. MIT License
+(MIT-0 where the file says so), Copyright (c) 2025-2026 the HakiOS authors; see that repository's LICENSE.
+Changes for the Galaxy S10 are marked B1L-.
+
+This copy: from malthiscode/ios-b1lte, branch ios-27 at 8063f4d (userland/camera27), the Galaxy S10 itself, for
+d200p/beyond2lte-ios. Changes of this tree are marked "S10 port". Built by scripts/build-gpu-library.py (arm64e
+without pointer authentication, as this tree's other libraries) and given to cameracaptured by the kernel
+(xnu-overlay/bsd/kern/b2l_exec_devices.h). The kernel side here is xnu-overlay/bsd/kern/b2l_hakios_dev.h:
+/dev/hakios-torch (the flashlight) and /dev/hakios-camera, which for now gives a test pattern only.
+The MIT License's text is LICENSE.MIT.txt in this folder.

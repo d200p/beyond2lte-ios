@@ -469,3 +469,49 @@ Round 126:
 Not done: the shader that faults in Maps is not known yet (the new lines will
 name the process and count the faults); Weather's module has not been read
 (the phone was running, and the image of the root is no longer in the VM).
+
+## Round 126, second part: Bluetooth, the speaker, the flashlight, a camera device
+
+Asked for: GPS, Bluetooth, audio and the cameras. malthiscode/ios-b1lte has
+most of them working on this phone with iOS 27.2 (24B119), under licences
+that allow reuse, so its pieces are taken with their notices
+(`docs/third-party.md`) and fitted to this tree's kernel:
+
+| Piece | What is in | Documents |
+| --- | --- | --- |
+| Bluetooth | chip bring-up, patch RAM from a slot in the image, bluetoothd and BlueTool | `docs/bluetooth-bringup.md` |
+| Speaker | amplifiers and ABOX, `/dev/hakios-audio`, the HAL plug-in | `docs/audio-bringup.md` |
+| Flashlight | step 3 of the torch driver, `/dev/hakios-torch` | `docs/torch-bringup.md` |
+| Camera | Scion's library in cameracaptured and `/dev/hakios-camera`, a test pattern | below |
+
+Patch 0080 registers `B2LBluetooth` and `B2LSound`, calls
+`b2l_exec_devices()` at exec, answers audiomxd's read of `/product
+product-id` and lowers the smallest realtime computation to 40 us.
+
+The camera library was written against CMCapture's addresses in 24B119. The
+24B156 cache has the same ones (`+[FigCaptureCameraParameters
+sharedInstance]` at 0x1b0653868, the model name's store at 0x1b05e6d90), so
+its fix of the model name acts here unchanged. The kernel has no sensor
+driver yet: `/dev/hakios-camera` gives a moving test pattern (1280x960 RAW10,
+30 frames a second), so that the log shows how far iOS's capture stack comes
+before the sensor is added. The viewfinder is expected to stay black in this
+round: CMCapture builds its preview only with a Metal device in
+cameracaptured (Scion's finding, `camera_metal.c`), and this tree shows the
+device to backboardd and the apps only (boot 126: "cameracaptured not shown
+the device"). What the round gives is the flashlight and that log.
+cameracaptured ran without a library in boot
+126, so `b2l_exec_devices.h` takes the library away for the rest of the boot
+when it starts four times in a row within 30 s of each other.
+
+Boot arguments of this part: `b2l_bt` (0 to 4), `b2l_bt_ios`,
+`b2l_bt_platform`, `b2l_audio` (0 to 7), `b2l_audio_max`, `b2l_audio_adt`,
+`b2l_audio_ios`, `b2l_product_id`, `b2l_cam_ios`, `b2l_torch` (now 3).
+
+Not in this round: the microphones, the camera sensors with autofocus and the
+scaler (their drivers use ios-b1lte's PMIC and battery-bus code), haptics, and
+GPS. Nobody has a GPS fix on this phone: the BCM4775 hub needs Samsung's
+firmware and protocol. The first step proposed is position from Wi-Fi: iOS's
+locationd asks Apple's servers with the access points it sees, and the Wi-Fi
+scan already works (mode 26).
+
+None of this has been compiled by the real toolchain or run on the phone.

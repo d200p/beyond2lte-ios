@@ -52,6 +52,7 @@ b2l_amfi_constraint_reply(user64_addr_t output, uint32_t code,
 #define B2L_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH (1ull << 0)
 #define B2L_AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS (1ull << 1)
 #define B2L_AMFI_DYLD_OUTPUT_ALLOW_FAILED_INSERTION (1ull << 5)
+#define B2L_AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING (1ull << 6)
 struct b2l_amfi_dyld_policy_args {
     uint64_t input_flags;
     user64_addr_t output;
@@ -78,6 +79,29 @@ b2l_amfi_gpu_ui_process(struct proc *process)
         (b2l_kbd_is_ready() && b2l_kbd_app_path(path)));
 }
 
+/* Round 126: and the programs of the phone's devices (b2l_device_paths.h):
+ * bluetoothd and BlueTool for Bluetooth, cameracaptured for the camera. Their
+ * libraries replace calls of theirs (dyld's interposing), which backboardd's
+ * and the apps' do not, so only these get that right as well. */
+#include "b2l_device_paths.h"
+extern int b2l_bt_tool_is_ready(void);
+extern int b2l_cam_is_ready(void);
+static bool
+b2l_amfi_device_process(struct proc *process)
+{
+    char path[64];
+    int length = sizeof(path);
+    if (!b2l_bt_tool_is_ready() && !b2l_cam_is_ready()) return false;
+    vnode_t vnode = proc_getexecutablevnode(process);
+    if (vnode == NULLVP) return false;
+    int error = vn_getpath(vnode, path, &length);
+    vnode_put(vnode);
+    if (error) return false;
+    int which = b2l_device_path(path);
+    return which == B2L_DEVICE_CAMERA ? b2l_cam_is_ready() != 0 :
+        which != B2L_DEVICE_NONE && b2l_bt_tool_is_ready();
+}
+
 static int
 b2l_amfi_dyld_policy(struct proc *process, user_addr_t argument)
 {
@@ -88,6 +112,9 @@ b2l_amfi_dyld_policy(struct proc *process, user_addr_t argument)
     uint64_t flags = proc_issetugid(process) ? 0 : B2L_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH;
     if (flags && b2l_amfi_gpu_ui_process(process)) {
         flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS | B2L_AMFI_DYLD_OUTPUT_ALLOW_FAILED_INSERTION;
+    } else if (flags && b2l_amfi_device_process(process)) {
+        flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS | B2L_AMFI_DYLD_OUTPUT_ALLOW_FAILED_INSERTION |
+            B2L_AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
     }
     return copyout(&flags, args.output, sizeof(flags));
 }
