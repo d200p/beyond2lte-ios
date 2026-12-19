@@ -144,6 +144,7 @@ static void kfree_data(void*p,size_t n){(void)n;assert(allocations);allocations-
 static proc_t proc_find_audit_token(audit_token_t a){if(!found||a.val[5]!=7||a.val[7]!=9)return NULL;references++;return &process;}
 static uint32_t proc_pidversion(proc_t p){assert(p==&process);return current_version;}
 static int proc_pid(proc_t p){assert(p==&process);return 77;}
+static void proc_name(int pid,char *buf,int size){assert(pid==77&&size>=8);strcpy(buf,"fixture");}
 static void proc_rele(proc_t p){assert(p==&process&&references);references--;}
 static void *proc_copy_ent(proc_t p){assert(p==&process);if(noent)return NULL;objects++;return (void*)1;}
 static void *b2l_ent_copy_object(const void *e,const char*k){if(!e||!present||strcmp(k,"fixture.entitlement"))return NULL;objects++;return (void*)2;}
@@ -241,6 +242,14 @@ int main(void){
  reset(fixture0,sizeof(fixture0));args.constraint=0x8000;memcpy(memory+0x8000,fixture0,sizeof(fixture0));memcpy(memory+0x1000,&args,sizeof(args));assert(!call()&&code()==0);
  reset(fixture0,sizeof(fixture0));args.result_size=0x403;memcpy(memory+0x1000,&args,sizeof(args));assert(call()==EINVAL&&!writes);
  reset(fixture0,sizeof(fixture0));assert(b2l_amfi_constraint_syscall(&process,0x67,0x1000)==ENOTSUP&&!reads);
+ /* Round 126. Operation 0x60, the state of AMFI's boot arguments: one 64-bit word, none set. */
+ {uint64_t out;reset(fixture0,sizeof(fixture0));memset(memory+0x3000,0xa5,16);
+  assert(!b2l_amfi_constraint_syscall(&process,0x60,0x3000)&&!reads&&writes==1);memcpy(&out,memory+0x3000,8);assert(out==0);
+  assert(memory[0x3008]==0xa5);                 /* the word and nothing after it */
+  reset(fixture0,sizeof(fixture0));assert(b2l_amfi_constraint_syscall(&process,0x60,UINT64_MAX)==EFAULT);
+  reset(fixture0,sizeof(fixture0));active=false;assert(b2l_amfi_constraint_syscall(&process,0x60,0x3000)==ENOPOLICY&&!writes);active=true;
+  /* 0x5f, a hash looked up in the trust cache: there is none, and nothing is read or written. */
+  reset(fixture0,sizeof(fixture0));assert(b2l_amfi_constraint_syscall(&process,0x5f,0x1000)==ENOTSUP&&!reads&&!writes);}
  /* Operation 90, dyld policy: {input flags, output pointer} -> @-path allowed only. */
  {uint64_t in[2]={0,0x3000},out;
   reset(fixture0,sizeof(fixture0));memcpy(memory+0x1000,in,16);memset(memory+0x3000,0xa5,8);

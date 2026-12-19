@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -68,6 +69,7 @@
 #include "nir_air.h"
 #include "b2l_drm.h"
 #include "b2l_mtl.h"
+#include "b2l_ycc.h"
 
 #define B2L_EXPORT __attribute__((visibility("default")))
 
@@ -272,8 +274,18 @@ struct b2l_mtl_device {
 		IOSurfaceRef surface;                   /* retained: its ID is not reused while the entry lives */
 		struct pipe_resource *res;              /* held; NULL: a free entry */
 		bool written;                           /* drawn into: newer than the surface */
+		/* Round 126: a two-plane YCbCr texture (b2l_ycc.h, texture_ycc): the
+		 * shadow is RGBA8 and offset and stride are the luma plane's. */
+		struct b2l_ycc ycc;                     /* bits 0: not one */
+		size_t chroma_offset, chroma_stride;
 	} shadows[64];
 	unsigned shadow_next, shadow_made, shadow_refreshed;
+	/* Round 126: where a YCbCr shadow's colours are worked out before they go
+	 * to the texture; one for the device, as large as the largest frame so far. */
+	uint8_t *ycc_pixels;
+	size_t ycc_pixels_size;
+	unsigned ycc_fills;
+	uint64_t ycc_ns;
 	/*
 	 * M4 (boot 84): 600 command buffers took 8.6 s of CPU to encode and 0.8 s
 	 * of GPU, 57 draws each, and every draw bound everything again: both
@@ -469,6 +481,12 @@ trim_main(void *arg)
 			continue;
 		}
 		const size_t bytes = b2l_panfrost_trim(dev->screen);
+		/* and the room a video's frames were converted in (shadow_fill_ycc) */
+		pthread_mutex_lock(&dev->lock);
+		free(dev->ycc_pixels);
+		dev->ycc_pixels = NULL;
+		dev->ycc_pixels_size = 0;
+		pthread_mutex_unlock(&dev->lock);
 		pthread_mutex_lock(&dev->trim_lock);
 		if (os_time_get_nano() - dev->worked_ns >= TRIM_IDLE_NS) {
 			dev->trim_armed = false;        /* nothing since: until the next command buffer */
@@ -1596,6 +1614,38 @@ texture_from_buffer(struct b2l_mtl_buffer *b, const struct b2l_mtl_texture_desc 
  * into the same surface: before each command buffer, a shadow in use whose
  * surface the CPU has written since (its seed moved) is filled again.
  */
+/*
+ * Round 126: a YCbCr shadow's colours from the surface's two planes
+ * (b2l_ycc.h). The surface is locked. Every 300th frame says what they cost:
+ * the conversion runs on a core, in the process that draws the video.
+ */
+static void
+shadow_fill_ycc(struct b2l_mtl_device *dev, struct surface_shadow *s, const struct pipe_box *box)
+{
+	const size_t row = 4 * (size_t)s->width, blend = sizeof(int32_t) * 2 * b2l_ycc_pairs(&s->ycc, s->width);
+	const size_t need = row * s->height + blend;
+	if (dev->ycc_pixels_size < need) {
+		free(dev->ycc_pixels);
+		dev->ycc_pixels = malloc(need);
+		dev->ycc_pixels_size = dev->ycc_pixels != NULL ? need : 0;
+		if (dev->ycc_pixels == NULL) {
+			return;
+		}
+	}
+	const int64_t t0 = os_time_get_nano();
+	const uint8_t *base = IOSurfaceGetBaseAddress(s->surface);
+	b2l_ycc_convert(&s->ycc, dev->ycc_pixels + blend, row, s->width, s->height, base + s->offset, s->stride,
+	    base + s->chroma_offset, s->chroma_stride, (int32_t *)(void *)dev->ycc_pixels);
+	const int64_t t1 = os_time_get_nano();
+	dev->pipe->texture_subdata(dev->pipe, s->res, 0, PIPE_MAP_WRITE, box, dev->ycc_pixels + blend, (unsigned)row, 0);
+	dev->ycc_ns += (uint64_t)(os_time_get_nano() - t0);
+	if (++dev->ycc_fills % 300 == 1) {
+		b2l_drm_note("mtl M4: video frames as colours: %u so far, %ux%u; this one %lld us to convert and %lld us to "
+		    "hand to the GPU, %llu ms in all", dev->ycc_fills, s->width, s->height, (long long)((t1 - t0) / 1000),
+		    (long long)((os_time_get_nano() - t1) / 1000), (unsigned long long)(dev->ycc_ns / 1000000));
+	}
+}
+
 static void
 shadow_fill(struct b2l_mtl_device *dev, struct surface_shadow *s)
 {
@@ -1605,6 +1655,12 @@ shadow_fill(struct b2l_mtl_device *dev, struct surface_shadow *s)
 	struct pipe_box box;
 	u_box_2d(0, 0, (int)s->width, (int)s->height, &box);
 	s->seed = IOSurfaceGetSeed(s->surface);
+	if (s->ycc.bits != 0) {
+		shadow_fill_ycc(dev, s, &box);
+		IOSurfaceUnlock(s->surface, kIOSurfaceLockReadOnly, NULL);
+		dev->pending = true;
+		return;
+	}
 	dev->pipe->texture_subdata(dev->pipe, s->res, 0, PIPE_MAP_WRITE, &box,
 	    (const char *)IOSurfaceGetBaseAddress(s->surface) + s->offset, (unsigned)s->stride, 0);
 	IOSurfaceUnlock(s->surface, kIOSurfaceLockReadOnly, NULL);
@@ -1627,13 +1683,19 @@ shadows_refresh(struct b2l_mtl_device *dev)
 
 static struct b2l_mtl_texture *
 texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, IOSurfaceRef surface,
-    uint32_t plane, size_t offset, struct pipe_resource *templat, size_t stride, char *why, size_t why_size)
+    uint32_t plane, size_t offset, struct pipe_resource *templat, size_t stride, const struct b2l_ycc *ycc,
+    size_t chroma_offset, size_t chroma_stride, char *why, size_t why_size)
 {
 	const uint32_t sid = IOSurfaceGetID(surface);
 	const unsigned block = util_format_get_blocksize(templat->format);
-	if (util_format_is_compressed(templat->format) || util_format_is_depth_or_stencil(templat->format) ||
+	struct b2l_ycc kind;                    /* texture_ycc has checked the planes */
+	memset(&kind, 0, sizeof(kind));
+	if (ycc != NULL) {
+		kind = *ycc;
+	}
+	if (ycc == NULL && (util_format_is_compressed(templat->format) || util_format_is_depth_or_stencil(templat->format) ||
 	    stride < (size_t)templat->width0 * block ||
-	    offset + stride * templat->height0 > IOSurfaceGetAllocSize(surface)) {
+	    offset + stride * templat->height0 > IOSurfaceGetAllocSize(surface))) {
 		say(why, why_size, "rows of %zu bytes (the Mali needs multiples of 64), no shadow for %s %ux%u", stride,
 		    util_format_short_name(templat->format), templat->width0, templat->height0);
 		return NULL;
@@ -1653,7 +1715,8 @@ texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *de
 	for (unsigned i = 0; i < ARRAY_SIZE(dev->shadows); i++) {
 		struct surface_shadow *e = &dev->shadows[i];
 		if (e->res != NULL && e->sid == sid && e->plane == plane && e->width == templat->width0 &&
-		    e->height == templat->height0 && e->format == templat->format) {
+		    e->height == templat->height0 && e->format == templat->format &&
+		    memcmp(&e->ycc, &kind, sizeof(kind)) == 0) {
 			s = e;
 			break;
 		}
@@ -1685,6 +1748,9 @@ texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *de
 		s->height = templat->height0;
 		s->format = templat->format;
 		s->written = false;
+		s->ycc = kind;
+		s->chroma_offset = chroma_offset;
+		s->chroma_stride = chroma_stride;
 	}
 	pipe_resource_reference(&t->res, s->res);
 	if (fill) {
@@ -1696,6 +1762,8 @@ texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *de
 	if ((made && (n <= 24 || n % 100 == 0)) || (!made && fill && (refreshed <= 8 || refreshed % 100 == 0))) {
 		b2l_drm_note("mtl M4: IOSurface %u plane %u, %s %ux%u, rows of %zu bytes: %s (%u shadows made, %u filled again)",
 		    sid, plane, util_format_short_name(templat->format), templat->width0, templat->height0, stride,
+		    kind.bits != 0 ? (made ? "both planes as colours in a shadow (a YCbCr format)" :
+		    "its colours worked out again from the planes") :
 		    made ? "a shadow of its own as the Mali wants it, filled from the surface" :
 		    "its shadow, not drawn into, filled again from the surface", n, refreshed);
 	}
@@ -1719,12 +1787,106 @@ shadow_drawn(struct b2l_mtl_device *dev, const struct pipe_resource *res)
 	}
 }
 
+/*
+ * Round 126 (boot 126): Metal's two-plane YCbCr formats over a surface's two
+ * planes (b2l_ycc.h says what they are and what was refused until now: every
+ * frame of a video). The texture is asked over plane 0 and reads both. It is
+ * an RGBA8 shadow like the ones above, of the luma plane's size, filled with
+ * the colours; shadows_refresh fills it again when the decoder has written
+ * the next frame into the surface. The matrix is the surface's when the
+ * texture is made, as Metal reads it.
+ */
+static unsigned
+ycc_matrix(IOSurfaceRef surface, char *name, size_t name_size)
+{
+	static CFStringRef key;
+	if (key == NULL) {
+		const CFStringRef *exported = dlsym(RTLD_DEFAULT, "kIOSurfaceYCbCrMatrix");
+		key = exported != NULL && *exported != NULL ? *exported : CFSTR("IOSurfaceYCbCrMatrix");
+	}
+	snprintf(name, name_size, "none");
+	CFTypeRef value = IOSurfaceCopyValue(surface, key);
+	if (value == NULL) {
+		return 0;
+	}
+	if (CFGetTypeID(value) != CFStringGetTypeID() ||
+	    !CFStringGetCString((CFStringRef)value, name, (CFIndex)name_size, kCFStringEncodingUTF8)) {
+		snprintf(name, name_size, "not a name");
+	}
+	CFRelease(value);
+	if (!strcmp(name, "ITU_R_709_2") || !strcmp(name, "SMPTE_240M_1995")) {
+		return 1;
+	}
+	return !strcmp(name, "ITU_R_2020") ? 2 : 0;
+}
+
+static struct b2l_mtl_texture *
+texture_ycc(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, IOSurfaceRef surface, uint32_t plane,
+    struct b2l_ycc ycc, char *why, size_t why_size)
+{
+	const uint32_t type = IOSurfaceGetPixelFormat(surface);
+	const size_t planes = IOSurfaceGetPlaneCount(surface);
+	struct b2l_ycc held;
+	memset(&held, 0, sizeof(held));
+	if (plane != 0 || planes != 2 || !b2l_ycc_surface(type, &held) || held.bits != ycc.bits || held.sx != ycc.sx ||
+	    held.sy != ycc.sy) {
+		say(why, why_size, "pixel format %u over plane %u of a '%c%c%c%c' surface of %zu planes", desc->pixel_format,
+		    plane, (int)(type >> 24 & 0xff), (int)(type >> 16 & 0xff), (int)(type >> 8 & 0xff), (int)(type & 0xff),
+		    planes);
+		return NULL;
+	}
+	ycc.video = held.video;
+	char matrix[32];
+	ycc.matrix = (uint8_t)ycc_matrix(surface, matrix, sizeof(matrix));
+	struct b2l_mtl_texture_desc as = *desc;
+	as.pixel_format = ycc.srgb ? 71 : 70;           /* RGBA8Unorm_sRGB, RGBA8Unorm: what the shadow holds */
+	struct pipe_resource templat;
+	if (!texture_template(&as, &templat, why, why_size)) {
+		return NULL;
+	}
+	if (templat.target != PIPE_TEXTURE_2D || templat.last_level != 0 || templat.nr_samples > 1) {
+		say(why, why_size, "an IOSurface texture is one 2D level");
+		return NULL;
+	}
+	const uint32_t w = templat.width0, h = templat.height0;
+	const uint32_t cw = b2l_ycc_pairs(&ycc, w), ch = b2l_ycc_rows(&ycc, h);
+	const char *base = IOSurfaceGetBaseAddress(surface);
+	const char *luma = IOSurfaceGetBaseAddressOfPlane(surface, 0), *chroma = IOSurfaceGetBaseAddressOfPlane(surface, 1);
+	const size_t ls = IOSurfaceGetBytesPerRowOfPlane(surface, 0), cs = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
+	const size_t all = IOSurfaceGetAllocSize(surface);
+	if (base == NULL || luma < base || chroma < base || w > IOSurfaceGetWidthOfPlane(surface, 0) ||
+	    h > IOSurfaceGetHeightOfPlane(surface, 0) || cw > IOSurfaceGetWidthOfPlane(surface, 1) ||
+	    ch > IOSurfaceGetHeightOfPlane(surface, 1) || ls < b2l_ycc_bytes(&ycc, w) ||
+	    cs < b2l_ycc_bytes(&ycc, 2 * (size_t)cw) || (size_t)(luma - base) > all || ls * h > all - (size_t)(luma - base) ||
+	    (size_t)(chroma - base) > all || cs * ch > all - (size_t)(chroma - base)) {
+		say(why, why_size, "pixel format %u, %ux%u: the surface's planes are %zux%zu rows %zu and %zux%zu rows %zu "
+		    "in %zu bytes", desc->pixel_format, w, h, IOSurfaceGetWidthOfPlane(surface, 0),
+		    IOSurfaceGetHeightOfPlane(surface, 0), ls, IOSurfaceGetWidthOfPlane(surface, 1),
+		    IOSurfaceGetHeightOfPlane(surface, 1), cs, all);
+		return NULL;
+	}
+	static unsigned said;
+	if (p_atomic_inc_return(&said) <= 8) {
+		b2l_drm_note("mtl M4: pid %d pixel format %u over surface %u '%c%c%c%c' %ux%u: %u bits, %s range, matrix %s",
+		    (int)getpid(), desc->pixel_format, IOSurfaceGetID(surface), (int)(type >> 24 & 0xff),
+		    (int)(type >> 16 & 0xff), (int)(type >> 8 & 0xff), (int)(type & 0xff), w, h, ycc.bits,
+		    ycc.video ? "video" : "full", matrix);
+	}
+	return texture_shadow(dev, desc, surface, 0, (size_t)(luma - base), &templat, ls, &ycc, (size_t)(chroma - base), cs,
+	    why, why_size);
+}
+
 static struct b2l_mtl_texture *
 texture_from_iosurface(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, void *iosurface,
     uint32_t plane, char *why, size_t why_size)
 {
 	IOSurfaceRef surface = iosurface;
 	struct pipe_resource templat;
+	struct b2l_ycc ycc;
+	memset(&ycc, 0, sizeof(ycc));
+	if (surface != NULL && b2l_ycc_format(desc->pixel_format, &ycc)) {
+		return texture_ycc(dev, desc, surface, plane, ycc, why, why_size);
+	}
 	if (surface == NULL || !texture_template(desc, &templat, why, why_size)) {
 		if (surface == NULL) {
 			say(why, why_size, "no IOSurface");
@@ -1774,7 +1936,7 @@ texture_from_iosurface(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_
 		}
 	}
 	if (stride % 64 || offset % 64) {
-		return texture_shadow(dev, desc, surface, plane, offset, &templat, stride, why, why_size);
+		return texture_shadow(dev, desc, surface, plane, offset, &templat, stride, NULL, 0, 0, why, why_size);
 	}
 	if (stride < (size_t)templat.width0 * util_format_get_blocksize(templat.format)) {
 		say(why, why_size, "rows of %zu bytes for %u pixels of %s", stride, templat.width0,

@@ -10,6 +10,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
+#include <errno.h>
 struct proc {char p_comm[32];};typedef struct proc *proc_t;
 static _Thread_local struct proc process={"SpringBoard"};static int requested=1;static uint64_t now=1000000000;
 static unsigned char region[8192];static char output[200000];static size_t used;
@@ -23,6 +24,7 @@ static unsigned cpu_number(void){return test_cpu;}
 static _Thread_local int pid=28;
 static _Thread_local uint64_t test_tid=41;
 static int proc_selfpid(void){return pid;}static void *current_thread(void){return (void*)1;}
+static void proc_selfname(char *b,int n){snprintf(b,(size_t)n,"%s",process.p_comm);}
 static uint64_t thread_tid(void *p){(void)p;return test_tid;}
 static uint64_t mach_absolute_time(void){return now;}
 static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *v){*v=t;}
@@ -65,6 +67,20 @@ static void *progress_writer(void *arg)
  while(!__atomic_load_n(&progress_start,__ATOMIC_ACQUIRE))sched_yield();
  for(uint64_t n=1;n<4000;n++)progress_note(i%6,7,n,~n,n^UINT64_C(0x12345678),0);
  __atomic_fetch_add(&progress_done,1,__ATOMIC_RELEASE);return NULL;
+}
+/* Round 126: a request the kernel cannot serve is said the first and the tenth
+ * time, with who made it; a system call that answers ENOSYS is one. */
+static void test_miss(void)
+{
+ strcpy(process.p_comm,"SpringBoard");pid=28;clear();
+ for(int i=0;i<12;i++)b2l_miss("method","IOSurfaceRootUserClient",NULL,44,0x400000000);
+ assert(strstr(output,"B2L MISS: method IOSurfaceRootUserClient 0x2c 0x400000000 by SpringBoard[28], 1 so far\n"));
+ assert(strstr(output,", 10 so far\n")&&!strstr(output,", 2 so far")&&!strstr(output,", 12 so far"));clear();
+ b2l_miss("property","IOService","acoustic-id",0,0);
+ assert(strstr(output,"B2L MISS: property IOService acoustic-id 0x0 0x0 by SpringBoard[28], 1 so far\n"));clear();
+ uint64_t args[2]={7,0};b2l_diag_syscall(600,ENOSYS,args);
+ assert(strstr(output,"B2L MISS: syscall - 0x258 0x7 by SpringBoard[28], 1 so far\n"));clear();
+ b2l_diag_syscall(600,0,args);assert(!strstr(output,"B2L MISS"));clear();
 }
 static void test_periodic_progress(void)
 {
@@ -268,5 +284,6 @@ int main(void){
  used=0;output[0]=0;b2l_diag_syscall(SYS_kevent_qos,0,evargs);assert(!used);
  now=301000000000;b2l_diag_syscall(SYS_kevent_qos,0,evargs);assert(strstr(output,"EVRESULT"));clear();
  test_periodic_progress();
+ test_miss();
  puts("PASS actual targeted diagnostics: gating, current-thread snapshots, limits, copy faults, OOL bounds, XPC admission and path errors");
 }

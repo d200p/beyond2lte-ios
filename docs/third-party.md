@@ -11,6 +11,11 @@ these sources by this repository's own workflow.
 | `userspace/hakios-audio/` | HakiOS's audio plug-in (oosexgang/hakios-xnu-kernel), with ios-b1lte's changes for this phone | APSL 2.0 (`LICENSE.APSL-2.0.txt` there) |
 | `userspace/camera27/` | Scion's camera library (Scion-Project/hackios-xnu-kernel), as ios-b1lte builds it | MIT, MIT-0 where a file says so (`NOTICE`, `LICENSE.MIT.txt` there) |
 
+Facts only, no code: `scripts/mesa/b2l-target/b2l_ycc.h` (how Metal's
+two-plane YCbCr formats read a surface) follows what Scion measured on Apple
+GPUs and wrote down in the comment of its `mali-metal/src/ycbcr.h` (MIT, in
+ios-b1lte's `gpu/scion27`); the arithmetic and the code are this tree's.
+
 What this tree changed in them is marked "S10 port" in the files. The designs
 of `xnu-overlay/bsd/kern/b2l_exec_devices.h` and `b2l_hakios_dev.h` follow
 ios-b1lte's `b2l_exec_bluetooth.h`, `b2l_exec_camera.h` and

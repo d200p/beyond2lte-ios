@@ -7,6 +7,7 @@
 #include <sys/systm.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
+#include <sys/errno.h>
 #include <kern/thread.h>
 #include <kern/thread_group.h>
 #include <machine/cpu_number.h>
@@ -32,6 +33,7 @@ b2l_sysctl_monotonicclock SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, monotonicclock, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     b2l_sysctl_monotonicclock, "I", "seconds of a clock that is never set");
 #endif
+#include "b2l_miss.h"
 
 void b2l_diag_record(const char *fmt,...)
 {
@@ -540,8 +542,33 @@ static void gui_event_result(int r,unsigned code,int error,const uint64_t *args)
         return;
     }
 }
+/* Round 126: what iOS asks and this kernel does not have (b2l_miss.h says what
+ * is counted and when a line is written). Boot argument b2l_miss=0: nothing. */
+void b2l_miss(const char *kind,const char *what,const char *detail,uint64_t a,uint64_t b)
+{
+#ifndef B2L_DIAG_HOST_TEST
+    static int on=-1;
+    int v=__atomic_load_n(&on,__ATOMIC_RELAXED);
+    if(v<0){
+        int requested=1;PE_parse_boot_argn("b2l_miss",&requested,sizeof(requested));
+        v=requested!=0;__atomic_store_n(&on,v,__ATOMIC_RELAXED);
+    }
+    if(!v)return;
+#endif
+    uint32_t count=0;bool dropped=false;
+    if(!b2l_miss_note(kind,what,detail,a,&count,&dropped)){
+        if(dropped)b2l_diag_record("B2L MISS: no room left for another %s: the list is not complete\n",
+            b2l_miss_is_property(kind)?"property":"request");
+        return;
+    }
+    char who[33];who[0]=0;proc_selfname(who,sizeof(who));
+    b2l_diag_record("B2L MISS: %s %.96s%s%.64s 0x%llx 0x%llx by %s[%d], %u so far\n",kind?kind:"?",what?what:"-",
+        detail?" ":"",detail?detail:"",a,b,who,proc_selfpid(),count);
+}
+
 void b2l_diag_syscall(unsigned code,int error,const uint64_t *args)
 {
+    if(error==ENOSYS)b2l_miss("syscall",NULL,NULL,code,args?args[0]:0);
     b2l_diag_checkpoint();
     progress_note(progress_role(),3,code,args?args[0]:0,args?args[1]:0,error);
     tcc_result(code,error,args);

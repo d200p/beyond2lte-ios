@@ -151,10 +151,26 @@ b2l_amfi_constraint_syscall(struct proc *process, int operation, user_addr_t arg
 {
     if (!b2l_amfi_active() || !proc_is64bit(process)) return ENOPOLICY;
     if (operation == B2L_AMFI_SYSCALL_DYLD_POLICY_SELF) return b2l_amfi_dyld_policy(process, argument);
+    if (operation == 0x60) {
+        /*
+         * Round 126 (boot 126, four times). Read in iOS 27.2.1's own
+         * AppleMobileFileIntegrity.framework: amfi_interface_query_bootarg_state()
+         * hands the address of one 64-bit word and takes back the state of
+         * AMFI's boot arguments. None of them is set here, as on a phone that
+         * was not booted with any: 0.
+         */
+        uint64_t none = 0;
+        return copyout(&none, argument, sizeof(none));
+    }
     if (operation != 0x66) {
+        /* 0x5f is amfi_interface_cdhash_in_trustcache(): there is no trust cache
+         * here to look a hash up in, and "not supported" is the true answer. */
         static unsigned unknown;
         if (__atomic_fetch_add(&unknown, 1, __ATOMIC_RELAXED) < 16) {
-            printf("B2L AMFI: pid=%d asks operation 0x%x: not supported\n", proc_pid(process), operation);
+            char who[33];
+            who[0] = 0;
+            proc_name(proc_pid(process), who, sizeof(who));
+            printf("B2L AMFI: %s[%d] asks operation 0x%x: not supported\n", who, proc_pid(process), operation);
         }
         return ENOTSUP;
     }

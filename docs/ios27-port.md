@@ -515,3 +515,48 @@ locationd asks Apple's servers with the access points it sees, and the Wi-Fi
 scan already works (mode 26).
 
 None of this has been compiled by the real toolchain or run on the phone.
+
+## Round 126, third part: the last log, iOS's own kernel, video frames
+
+Before the round was built, boot 126's log (build 118, 45 minutes of use) was
+read again whole for what failed, and iOS 27's own kernel was opened
+(`docs/ios27-real-kernel.md`).
+
+**A video is a black rectangle** (YouTube in Safari). backboardd asked 1061
+times for a texture of pixel format 500 over the frames' surfaces, and Photos
+4 times: "pixel format 500 not handled". 500 is the first of Metal's
+two-plane YCbCr formats: one texture over both planes of a surface, read as
+colours. `scripts/mesa/b2l-target/b2l_ycc.h` converts the planes on the CPU
+(8 and 10 bits; 4:2:0, 4:2:2, 4:4:4; video and full range; BT.601, 709,
+2020), and `b2l_mtl.c` keeps the result as an RGBA8 shadow of the surface
+like the ones of round 124, filled again when the decoder writes the next
+frame. The log says what a frame costs ("video frames as colours"). Not
+done: the packed 10-bit formats, the formats that read the codes
+themselves (540 to 545, which widget snapshots may use) and drawing into
+such a texture. `tests/test_ycc.py`.
+
+**What the kernel refuses is now counted.** `B2L MISS` lines (patch 0081,
+`bsd/kern/b2l_miss.h`): every search for a driver that finds none, every
+driver that cannot be opened, every method a driver does not have, every
+property, sysctl and system call that is missing, each said the 1st, 10th,
+100th, 1000th and 10000th time with the process that asked. Boot 126 showed
+only what four drivers of this tree chose to log.
+
+**From iOS 27's own kernel:** IOSurface methods 43 (the detach mode code,
+backboardd) and 44 (ownership by identity, WebKit's GPU process at the start
+of a video) do what the real ones do; AMFI's operation 0x60 answers 0, as on
+a phone with no AMFI boot argument. Left refused on purpose, with their
+names now known: the surface notifier (17), shared events (36 to 41), memory
+pools (46 to 49), the keybag's internal state and configuration (AppleKeyStore
+142 and 31), the trust cache lookup (AMFI 0x5f).
+
+Also seen in that log and not changed in this round: terminusd,
+spotlightknowledged, fileindexerd and fileproviderd end during use;
+MediaRemoteUI ends when a video starts (it is not shown the GPU device);
+lskdd, bluetoothd and seputil are started again and again; wifid's sets and
+gets of several apple80211 values are refused (the country code 21 times,
+the PHY mode 10).
+
+`tests/test_surface_properties.py`'s second part had not compiled since the
+planes of round 117 were added; it does again. None of this part has been
+compiled by the real toolchain or run on the phone either.

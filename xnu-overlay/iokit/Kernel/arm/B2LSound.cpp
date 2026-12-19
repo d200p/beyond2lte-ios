@@ -61,7 +61,13 @@ b2l_product_id_for(IORegistryEntry *entry, const char *name)
 	static int mode = -1;
 	static const uint8_t d94[20] = { 0x4f, 0xcb, 0x57, 0xa0, 0xbb, 0x4e, 0x68, 0xfc, 0x2a, 0xe7,
 		                         0x03, 0x83, 0x73, 0x52, 0x95, 0xe2, 0xa9, 0xbc, 0x69, 0x19 };
-	if (entry == nullptr || name == nullptr || strcmp(name, "product-id") != 0) {
+	if (entry == nullptr || name == nullptr) {
+		return nullptr;
+	}
+	if (strcmp(name, "product-id") != 0) {
+		/* Round 126: every other property read by name that its entry does not
+		 * have passes here and nowhere else: counted (bsd/kern/b2l_miss.h). */
+		b2l_miss("property", entry->getMetaClass()->getClassName(), name, 0, 0);
 		return nullptr;
 	}
 	if (mode < 0) {

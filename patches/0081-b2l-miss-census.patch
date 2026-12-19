@@ -1,0 +1,129 @@
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2743,6 +2743,42 @@
+ 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * B2L (round 126): what iOS asks of IOKit and does not get, counted in one
++ * table (bsd/kern/b2l_miss.h, docs/ios27-real-kernel.md): a search for a
++ * service that finds none, a service that cannot be opened, a method a
++ * driver's client does not have or refuses the shape of. Names of classes
++ * and services only; a search by property says so and not which.
++ */
++extern "C" void b2l_miss(const char *kind, const char *what, const char *detail, uint64_t a, uint64_t b);
++
++static void
++b2l_miss_matching(OSDictionary * dict)
++{
++	static const char * const keys[] = { "IOProviderClass", "IONameMatch", "IOClass", "IOBSDName" };
++
++	for (unsigned int i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++		OSString * name = OSDynamicCast(OSString, dict->getObject(keys[i]));
++		if (name) {
++			b2l_miss("service", name->getCStringNoCopy(), keys[i], 0, 0);
++			return;
++		}
++	}
++	b2l_miss("service", dict->getObject("IOPropertyMatch") ? "(by a property)" : "(another kind of search)", NULL, 0, 0);
++}
++
++static void
++b2l_miss_method(IOUserClient * client, uint32_t selector, const IOExternalMethodArguments * args, IOReturn ret)
++{
++	if (ret == kIOReturnUnsupported || ret == kIOReturnBadArgument) {
++		b2l_miss(ret == kIOReturnUnsupported ? "method" : "method-bad-argument",
++		    client->getMetaClass()->getClassName(), NULL, selector,
++		    (uint64_t)args->scalarInputCount << 32 | args->structureInputSize);
++	}
++}
++#endif
++
+ static kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+@@ -2765,6 +2801,11 @@
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
+ 		kr = kIOReturnSuccess;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (!*existing) {
++			b2l_miss_matching(dict);
++		}
++#endif
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+ 	}
+@@ -2848,6 +2889,11 @@
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (!*service) {
++			b2l_miss_matching(dict);
++		}
++#endif
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+ 	}
+@@ -4491,6 +4537,11 @@
+ #endif
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (res != kIOReturnSuccess) {
++			b2l_miss("open", service->getMetaClass()->getClassName(), NULL, connect_type, (uint32_t)res);
++		}
++#endif
+ 
+ 		if (propertiesDict) {
+ 			propertiesDict->release();
+@@ -5144,6 +5195,9 @@
+ 
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod(selector, &args);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		b2l_miss_method(client, selector, &args, ret);
++#endif
+ 	}
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+@@ -5265,6 +5319,9 @@
+ 	}
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		b2l_miss_method(client, selector, &args, ret);
++#endif
+ 	}
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+@@ -5379,6 +5436,9 @@
+ 	}
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		b2l_miss_method(client, selector, &args, ret);
++#endif
+ 	}
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1234,6 +1234,15 @@
+ 	error = name2oid(p, oid, &len);
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* B2L (round 126): a sysctl name iOS asks for and this kernel does not
++	 * have, counted (bsd/kern/b2l_miss.h). */
++	if (error == ENOENT) {
++		extern void b2l_miss(const char *kind, const char *what, const char *detail, uint64_t a, uint64_t b);
++		b2l_miss("sysctl", p, NULL, 0, 0);
++	}
++#endif
++
+ 	kfree_data(p, req->newlen + 1);
+ 
+ 	if (error) {

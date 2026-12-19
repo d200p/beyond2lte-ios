@@ -28,7 +28,9 @@
  * requested state and reports the previous one; wired surfaces are never
  * reclaimed (b2l_surface_purgeable.h). Selector 54 (SetCoreVideoBridgedKeys)
  * is accepted. Multi-plane surfaces are created, with their planes in the
- * lock result. Unsupported notification, accelerator and shared-event
+ * lock result. Selector 43 keeps the detach mode code and 44 is accepted as
+ * 21 is (round 126, from iOS 27's own kernel: docs/ios27-real-kernel.md).
+ * Unsupported notification, accelerator, shared-event and memory-pool
  * selectors return kIOReturnUnsupported (logged once).
  */
 #include "B2LSurface.h"
@@ -68,6 +70,8 @@ enum {
 	kB2LSurfaceLimits             = 13,
 	kB2LSurfaceLookupFromPort     = 34,
 	kB2LSurfaceCreatePort         = 35,
+	kB2LSurfaceDetachModeCode     = 43,     /* IOSurfaceClientInitDetachModeCode, ...SetDetachModeCode */
+	kB2LSurfaceSetOwnershipId     = 44,     /* IOSurfaceClientSetOwnershipIdentity */
 	kB2LSurfaceSetCVBridgedKeys   = 54,     /* kIOSurfaceMethodSetCoreVideoBridgedKeys */
 	kB2LSurfaceQueryTransactions  = 58,     /* IOSurfaceQueryTransactionList */
 };
@@ -91,6 +95,8 @@ enum {
 #define B2L_SURFACE_MAX_PROPS         (64u << 10)
 #define B2L_SURFACE_ROW_ALIGN         64
 #define B2L_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+#define B2L_SURFACE_DETACH_TIME       0x10    /* u64 in the timestamps block */
+#define B2L_SURFACE_DETACH_CODE       0x28    /* u64 in the timestamps block */
 #define B2L_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
 #define B2L_SURFACE_STATE_USE         0x18    /* u64: IOSurfaceClientIsInUse reads it (boot 101) */
 #define kIOSurfaceLockReadOnly          0x1
@@ -1007,6 +1013,43 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		return metadata(selector, args);
 	case kB2LSurfaceCreate:
 		return create(args);
+	case kB2LSurfaceDetachModeCode: {
+		/*
+		 * Round 126 (boot 126: backboardd asked for it and was refused). Read in
+		 * iOS 27.2.1's own kernel (xnu-13432.42.3) and in its IOSurface.framework:
+		 * in [id, mask, value, time]. The surface's second shared block (the one
+		 * the lock result gives at +0x10, here the state page's timestamps) has a
+		 * 64-bit "detach mode code" at +0x28, which Core Animation keeps and
+		 * IOSurfaceGetDetachModeCode reads in any process: code = (code & ~mask) |
+		 * (value & mask), and a time other than 0 is stored at +0x10. A process
+		 * that has the block writable does the same without the kernel.
+		 */
+		if (args->scalarInputCount != 4 || arg0 > UINT32_MAX) return kIOReturnBadArgument;
+		B2LSurface *s = b2l_surface_copy((uint32_t)arg0);
+		if (s == NULL) return kIOReturnBadArgument;         /* the real one answers 0xe00002c2 */
+		if (s->state != NULL) {
+			uint8_t *block = (uint8_t *)s->state->getBytesNoCopy() + B2L_SURFACE_TIMESTAMPS;
+			const uint64_t mask = args->scalarInput[1], value = args->scalarInput[2], when = args->scalarInput[3];
+			volatile uint64_t *code = (volatile uint64_t *)(block + B2L_SURFACE_DETACH_CODE);
+			if (when != 0) {
+				__atomic_store_n((volatile uint64_t *)(block + B2L_SURFACE_DETACH_TIME), when, __ATOMIC_RELAXED);
+			}
+			uint64_t old = __atomic_load_n(code, __ATOMIC_RELAXED);
+			while (!__atomic_compare_exchange_n(code, &old, (old & ~mask) | (value & mask), false, __ATOMIC_RELEASE,
+			    __ATOMIC_RELAXED)) {
+			}
+		}
+		s->release();
+		b2l_surf_log_once("sel", selector);
+		return kIOReturnSuccess;
+	}
+	case kB2LSurfaceSetOwnershipId:
+		/*
+		 * Round 126 (boot 126: WebKit's GPU process, at the start of a video).
+		 * iOS 27's kernel: in [id, the port name of a task identity token, ledger
+		 * tag, options]; it moves the surface's memory to that task's footprint,
+		 * as 21 does with a task. Handled as 21 below.
+		 */
 	case kB2LSurfaceSetOwnership: {
 		/*
 		 * Boot 59: chronod called selector 21 after each create and got

@@ -18,6 +18,8 @@ void b2l_diag_sonce(uint64_t,uint32_t,uint64_t);
 void b2l_diag_checkpoint(void);
 void b2l_diag_syscall(unsigned,int,const uint64_t*);
 void b2l_diag_service(const char*,const char*,uint64_t);
+/* Round 126: a request iOS made that this kernel cannot serve (bsd/kern/b2l_miss.h). */
+void b2l_miss(const char *kind,const char *what,const char *detail,uint64_t a,uint64_t b);
 #ifdef __cplusplus
 }
 #endif
