@@ -26,7 +26,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
-#include <mach-o/loader.h>
 #include <objc/runtime.h>
 #include <os/log.h>
 #include <stdint.h>
@@ -171,6 +170,11 @@ gamut_install(void)
  * is from point 337 of iOS's 393. With the Wi-Fi icon beside it the battery
  * reached point 347, half under the camera (the owner, 2026-12-19).
  *
+ * SpringBoard draws it, for the apps too, and is the one program that has the
+ * class from its start; elsewhere there is nothing to change. (Build 115 waited
+ * for the class with objc_addLoadImageFunc, whose callback runs with the runtime
+ * locked: looking a class up there ended every app but SpringBoard at its start.)
+ *
  * The status bar's class has a method for per-model corrections of its insets,
  * zero for this one. The right inset grows by 44 points here, so the trailing
  * icons are centred between the island and point 338 and never reach the hole.
@@ -225,8 +229,8 @@ boot_number(const char *args, const char *name, long otherwise)
 static void
 hole_install(void)
 {
-	if (hole_done || objc_lookUpClass(hole_class[0]) == Nil) {
-		return;                 /* the status bar's framework is not loaded yet */
+	if (hole_done || hole_points <= 0 || objc_lookUpClass(hole_class[0]) == Nil) {
+		return;                 /* a program without the status bar's framework */
 	}
 	hole_done = 1;
 	SEL name = sel_registerName("additionalEdgeInsetAdjustments");
@@ -247,13 +251,6 @@ hole_install(void)
 }
 
 static void
-hole_image(const struct mach_header *header)
-{
-	(void)header;
-	hole_install();
-}
-
-static void
 hole_start(const char *args)
 {
 	if (boot_number(args, "b2l_fb_top_inset", 136) != 0) {
@@ -265,18 +262,20 @@ hole_start(const char *args)
 	}
 	hole_points = (double)points;
 	hole_install();
-	if (!hole_done) {
-		objc_addLoadImageFunc(hole_image);
-	}
 }
 
 __attribute__((constructor)) static void
 b2l_kbd_start(void)
 {
 	log_handle = os_log_create("dev.b2l.kbd", "keyboard");
+#ifdef B2L_KBD_BOOT_ARGS        /* tests/test_kbd_library.py, on a Mac */
+	const char *args = B2L_KBD_BOOT_ARGS;
+	{
+#else
 	char args[2048] = "";
 	size_t size = sizeof(args) - 1;
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+#endif
 		if (boot_number(args, "b2l_gamut", 1) != 0) {
 			gamut_install();
 		}
@@ -285,5 +284,6 @@ b2l_kbd_start(void)
 	/* UIKit is up once the main queue runs (UIApplicationMain). */
 	dispatch_async(dispatch_get_main_queue(), ^{
 		install();
+		hole_install();
 	});
 }

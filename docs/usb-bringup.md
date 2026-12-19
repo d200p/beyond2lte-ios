@@ -66,9 +66,10 @@ nothing has to be switched.
 
 Console: `help`, `stat`, `uptime`, `log`, `ps`, `stack NAME` (the threads of a
 program), `metal NAME,...` (who else sees the Metal device), `sysctl NAME` (read only),
-`usb [restart | drop MS | watch on|off]`, `recovery` (syncs the log and
+`usb [restart | drop MS | watch on|off]`, `library on|off` (our library in the apps that
+start from now on), `recovery` (syncs the log and
 restarts into TWRP). It cannot write files or signal processes, and sets
-nothing but the `metal` list, which the next boot forgets.
+nothing but the `metal` list and `library`, which the next boot forgets.
 Whoever plugs the phone into a PC can read its log, which by this port's rule
 has no network name, address or key in it.
 

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""Load the library that goes into every app (userspace/b2l-kbd.c) into real programs, on a Mac.
+
+Build 115 compiled without a warning and ended every app at its start: one of its
+callbacks used the Objective-C runtime while the runtime was locked, which only a
+real runtime shows. So here it is inserted as the kernel does it, into a program
+that has none of the classes it looks for and loads frameworks later, and into
+one that has them all.
+"""
+from pathlib import Path
+import os, subprocess, sys, tempfile
+ROOT = Path(__file__).resolve().parents[1]
+if sys.platform != 'darwin':
+    print('keyboard library: skipped, not on a Mac')
+    sys.exit(0)
+
+# An app without the classes: frameworks with thousands of them come after the start.
+PLAIN = r'''
+#import <Foundation/Foundation.h>
+#include <dlfcn.h>
+int main(void) {
+	@autoreleasepool {
+		if (!dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_NOW)) return 2;
+		if (!dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_NOW)) return 3;
+		[[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+		puts("plain ok");
+	}
+	return 0;
+}
+'''
+
+# SpringBoard, as far as the library knows it.
+CLASSES = r'''
+#import <Foundation/Foundation.h>
+#undef assert
+#define assert(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+typedef struct { double top, left, bottom, right; } Insets;
+#define PROVIDER(name, base, r) \
+@interface name : base @end \
+@implementation name - (Insets)additionalEdgeInsetAdjustments { return (Insets){1, 2, 3, r}; } @end
+PROVIDER(STUIStatusBarVisualProvider_DynamicSplit, NSObject, 4)
+PROVIDER(STUIStatusBarVisualProvider_DynamicSplitSmallIsland, STUIStatusBarVisualProvider_DynamicSplit, 5)
+@interface STUIStatusBarVisualProvider_DynamicSplitMediumSmallIsland : STUIStatusBarVisualProvider_DynamicSplit @end
+@implementation STUIStatusBarVisualProvider_DynamicSplitMediumSmallIsland @end
+
+static int calls, wide;
+@interface CUICatalog : NSObject @end
+@implementation CUICatalog
+- (id)_resolvedRenditionKeyFromThemeRef:(const void *)theme withBaseKey:(id)base scaleFactor:(double)scale
+    deviceIdiom:(long)idiom deviceSubtype:(unsigned long)subtype displayGamut:(long)gamut layoutDirection:(long)direction
+    sizeClassHorizontal:(long)h sizeClassVertical:(long)v memoryClass:(unsigned long)memory graphicsClass:(unsigned long)graphics
+    graphicsFallBackOrder:(id)go deviceSubtypeFallBackOrder:(id)so locale:(id)locale adjustRenditionKeyWithBlock:(id)block {
+	calls++;
+	assert(theme == (void *)0x11 && scale == 3.0 && idiom == 12 && subtype == 13 && direction == 14 && h == 15 && v == 16);
+	assert(memory == 17 && graphics == 18 && [go isEqual:@"go"] && [so isEqual:@"so"] && [locale isEqual:@"it"] && [block isEqual:@"b"]);
+	if ([base isEqual:@"both"]) return gamut ? @"P3" : @"sRGB";
+	if ([base isEqual:@"wide"]) { wide += gamut == 1; return gamut == 1 ? @"P3" : nil; }
+	return nil;
+}
+@end
+static id find(id base, long gamut) {
+	calls = 0;
+	return [[CUICatalog new] _resolvedRenditionKeyFromThemeRef:(void *)0x11 withBaseKey:base scaleFactor:3.0 deviceIdiom:12
+	    deviceSubtype:13 displayGamut:gamut layoutDirection:14 sizeClassHorizontal:15 sizeClassVertical:16 memoryClass:17
+	    graphicsClass:18 graphicsFallBackOrder:@"go" deviceSubtypeFallBackOrder:@"so" locale:@"it" adjustRenditionKeyWithBlock:@"b"];
+}
+int main(void) {
+	@autoreleasepool {
+		[[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+		/* what is found stays, what is not is looked for once more in P3 */
+		assert([find(@"both", 0) isEqual:@"sRGB"] && calls == 1);
+		assert([find(@"both", 1) isEqual:@"P3"] && calls == 1);
+		assert([find(@"wide", 0) isEqual:@"P3"] && calls == 2 && wide == 1);
+		assert(find(@"none", 0) == nil && calls == 2);
+		assert(find(@"none", 1) == nil && calls == 1);
+		assert(find(nil, 0) == nil && calls == 1);
+		Insets a = [[STUIStatusBarVisualProvider_DynamicSplit new] additionalEdgeInsetAdjustments];
+		Insets b = [[STUIStatusBarVisualProvider_DynamicSplitSmallIsland new] additionalEdgeInsetAdjustments];
+		Insets c = [[STUIStatusBarVisualProvider_DynamicSplitMediumSmallIsland new] additionalEdgeInsetAdjustments];
+		assert(a.top == 1 && a.left == 2 && a.bottom == 3 && a.right == 48 && b.right == 49 && c.right == 48);
+		puts("classes ok");
+	}
+	return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    library = tmp / 'b2l-kbd.dylib'
+    warn = ['-O2', '-Wall', '-Wextra', '-Werror']
+    subprocess.run(['clang', *warn, '-dynamiclib', '-fblocks', '-framework', 'CoreFoundation', '-lobjc',
+                    '-DB2L_KBD_BOOT_ARGS="b2l_fb_top_inset=0"', '-install_name', str(library),
+                    str(ROOT / 'userspace/b2l-kbd.c'), '-o', str(library)], check=True)
+    for name, source in (('plain', PLAIN), ('classes', CLASSES)):
+        (tmp / f'{name}.m').write_text(source)
+        subprocess.run(['clang', '-Wall', '-fobjc-arc', '-framework', 'Foundation', str(tmp / f'{name}.m'),
+                        '-o', str(tmp / name)], check=True)
+        seen = subprocess.run([str(tmp / name)], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, 'DYLD_INSERT_LIBRARIES': str(library), 'DYLD_PRINT_LIBRARIES': '1'})
+        assert 'b2l-kbd.dylib' in seen.stderr, 'the library was not inserted: ' + seen.stderr[-400:]
+        assert seen.returncode == 0 and seen.stdout.strip() == f'{name} ok', \
+            f'{name}: {seen.returncode} {seen.stdout} {seen.stderr[-600:]}'
+print('keyboard library: inserted into a plain program and into one with every class PASS')

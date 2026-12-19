@@ -95,6 +95,11 @@ void b2l_power_request_recovery(void) { recoveries++; }
 static char dumped[64];
 void b2l_task_dump(const char *name);
 void b2l_task_dump(const char *name) { snprintf(dumped, sizeof(dumped), "%s", name); }
+static int library = 1;
+int b2l_kbd_is_ready(void);
+int b2l_kbd_is_ready(void) { return library; }
+void b2l_kbd_set(int on);
+void b2l_kbd_set(int on) { library = on; }
 char b2l_metal_apps[160];                                       /* patch 0077's, in kern_sysctl.c */
 static int proc_pid(proc_t p) { return (int)(uintptr_t)p; }
 static int proc_ppid(proc_t p) { return p ? 1 : 0; }
@@ -447,6 +452,12 @@ int main(void)
 	assert(strcmp(b2l_metal_apps, "all") == 0);
 	type("metal off\r");
 	assert(b2l_metal_apps[0] == 0);
+	type("library\r"); type("library x\r");
+	assert(library == 1);
+	type("library off\r");
+	assert(library == 0 && said("library: not in the apps"));
+	type("library on\r");
+	assert(library == 1);
 	type("recovery\r");
 	assert(recoveries == 1);
 

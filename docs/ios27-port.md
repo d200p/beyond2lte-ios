@@ -213,6 +213,24 @@ what is found today stays as it is (`b2l_gamut=0` turns it off). App extensions,
 - AMFI operations 0x5f and 0x60 are refused.
 - The GPU's memory went from 491 to 1607 MB in the evening, under its limit.
 
+## The fourth boot (boot 122, build 115): every app ended at its start, and round 123
+
+A mistake of round 122's. The library that goes into every app (`userspace/b2l-kbd.c`) waited for
+the status bar's class with `objc_addLoadImageFunc`. That callback runs with the Objective-C
+runtime locked, and `objc_lookUpClass` in it takes the same lock: the runtime ends the program
+(`_os_unfair_lock_recursive_abort`). SpringBoard has the class from its start and never waited, so
+the Home screen came up; WidgetRenderer, which iOS starts again at once, ended eleven times a
+second and left no CPU for the rest. Nothing else of round 122 could be tried.
+
+Round 123:
+
+- no waiting: only SpringBoard draws the status bar, and only there is anything changed;
+- `tests/test_kbd_library.py` inserts the library into two real programs on the build's Mac,
+  one without the classes it looks for and one with them, and the build stops if they do not
+  end well. Compiling never showed this;
+- the kernel leaves the library out until the next boot when 30 apps start in 20 seconds
+  (`b2l_kbd_guard.h`), and the USB console has `library on|off`.
+
 ## Two roots in USERDATA
 
 iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first
@@ -246,7 +264,8 @@ reads the second root.
    Selector 0 brings iOS 26 back.
 6. **Done on 19 December.** The stub pages converted on the phone, then Mesa and build 114 with
    round 121 (boot 121, above).
-7. Mesa and build 115 with round 122.
+7. **Done on 19 December, and wrong** (boot 122, above): build 115 with round 122.
+8. Build 116 with round 123, the same Mesa.
 
 ## Known unknowns
 

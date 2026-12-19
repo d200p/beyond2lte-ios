@@ -110,8 +110,22 @@ int b2l_gpu_ui_is_ready(void){return b2l_gpu_ui_ready;}
 const char b2l_gpu_ui_setting[]="DYLD_INSERT_LIBRARIES=" B2L_GPU_UI_LIBRARY;
 /* S10 port: the keyboard relief library for every app (userspace/b2l-kbd.c),
  * published in /usr/lib with the GPU library; b2l_kbd=0 leaves it out. */
-static int b2l_kbd_ready;
+static int b2l_kbd_ready,b2l_kbd_published;
 int b2l_kbd_is_ready(void){return b2l_kbd_ready;}
+/* Round 123: the library goes into every app, so a mistake in it ends every app
+ * (build 115), and they start again without an end. Two ways out that need no new
+ * BOOT image: it is left out by itself when apps start in a burst, and the USB
+ * console's "library on|off". Both until the next boot. */
+#include "b2l_kbd_guard.h"
+void b2l_kbd_set(int on){b2l_kbd_ready=on&&b2l_kbd_published;}
+int b2l_kbd_may_start(void)
+{
+    struct timeval now;microuptime(&now);
+    if(!b2l_kbd_burst((uint64_t)now.tv_sec*1000+(uint64_t)now.tv_usec/1000))return 1;
+    if(b2l_kbd_ready)printf("B2L KBD: %d apps started in %d s: the library is left out until the next boot\n",
+        B2L_KBD_BURST,B2L_KBD_BURST_MS/1000);
+    b2l_kbd_ready=0;return 0;
+}
 #ifdef B2L_HAS_KBD_PAYLOAD
 const char b2l_kbd_setting[]="DYLD_INSERT_LIBRARIES=" B2L_KBD_LIBRARY;
 #else
@@ -137,7 +151,7 @@ static void b2l_gpu_ui_publish(vfs_context_t ctx)
     if(!error&&kbd==1){
         error=b2l_apps_publish(B2L_KBD_LIBRARY,B2L_KBD_STAGING,b2l_kbd_library,sizeof(b2l_kbd_library),0755,ctx);
         if(!error)error=VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
-        if(!error)b2l_kbd_ready=1;
+        if(!error)b2l_kbd_ready=b2l_kbd_published=1;
         printf("B2L KBD: %s publication error=%d bytes=%lu\n",B2L_KBD_LIBRARY,error,(unsigned long)sizeof(b2l_kbd_library));
     }
 #endif

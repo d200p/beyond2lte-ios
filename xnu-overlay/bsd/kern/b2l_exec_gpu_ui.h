@@ -14,6 +14,7 @@ extern const char b2l_gpu_ui_setting[];
  * Builds 37-39 had it in MobileNotes only, and every other app kept the slow
  * keyboard. */
 extern int b2l_kbd_is_ready(void);
+extern int b2l_kbd_may_start(void);
 extern const char b2l_kbd_setting[];
 static int
 b2l_gpu_ui_enabled(void)
@@ -31,7 +32,8 @@ b2l_exec_gpu_ui(struct image_params *imgp, int pointer_size)
 	const char *setting = b2l_gpu_ui_setting;
 	if (!strcmp(path, B2L_GPU_UI_EXECUTABLE)) {
 		setting = b2l_gpu_ui_setting;
-	} else if (b2l_kbd_app_path(path) && b2l_kbd_is_ready() && b2l_kbd_setting[0]) {
+	} else if (b2l_kbd_app_path(path) && b2l_kbd_is_ready() && b2l_kbd_setting[0] &&
+	    b2l_kbd_may_start()) {
 		setting = b2l_kbd_setting;
 	} else {
 		return 0;

@@ -1005,6 +1005,22 @@ console_metal(const char *arg)
 	say("metal: also shown to %s, from their next start\n", b2l_metal_apps[0] ? b2l_metal_apps : "no one");
 }
 
+extern int b2l_kbd_is_ready(void);      /* bsd/kern/b2l_userspace_seed.h */
+extern void b2l_kbd_set(int on);
+
+/* library [on | off]: our library in the apps that start from now on (userspace/b2l-kbd.c), until the next boot. */
+static void
+console_library(const char *arg)
+{
+	if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
+		b2l_kbd_set(arg[1] == 'n');
+	} else if (*arg != 0) {
+		say("library [on | off]\n");
+		return;
+	}
+	say("library: %s the apps that start from now on\n", b2l_kbd_is_ready() ? "in" : "not in");
+}
+
 static void
 console(char *line)
 {
@@ -1019,7 +1035,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | all | off], recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | all | off], library [on|off], recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1043,6 +1059,8 @@ console(char *line)
 		b2l_task_dump(arg);             /* where a stuck program's threads wait (boot 120: Photos) */
 	} else if (strcmp(line, "metal") == 0) {
 		console_metal(arg);
+	} else if (strcmp(line, "library") == 0) {
+		console_library(arg);
 	} else if (strcmp(line, "recovery") == 0) {
 		b2l_power_request_recovery();
 	} else {

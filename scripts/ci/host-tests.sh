@@ -45,6 +45,8 @@ python3 tests/test_battery_model.py
 python3 tests/test_torch_model.py
 python3 tests/test_power.py
 python3 tests/test-input-poll.py
+python3 tests/test_exec_gpu_ui.py
+python3 tests/test_kbd_library.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?
