@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""The station side of iOS's Wi-Fi (xnu-overlay/bsd/net/b2l_wifi_sta.c), round 111.
+
+The kernel is one thread here: when the station side waits for the radio, the radio's next
+step (a script, as osfmk/arm64/b2l_wifi_diag.c's wifi_sta_radio would do it) runs. What is
+checked: scans and the list of networks heard (one heard twice keeps its strongest signal),
+joins with a passphrase and with a key, a join of the network already joined, leaves, power,
+the state wifid reads, the channels, the standing network asked for again after a loss or a
+failed join (five times, again after a link that lasted), a request that times out, a late answer that must not close the next request,
+and that what a request carried is wiped.
+"""
+import os
+import pathlib
+import shlex
+import subprocess
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+NET = ROOT / 'xnu-overlay/bsd/net'
+STUBS = ['kern/clock.h', 'kern/locks.h', 'kern/sched_prim.h', 'libkern/libkern.h', 'mach/mach_time.h', 'mach/mach_types.h',
+         'sys/errno.h', 'sys/systm.h']
+
+PROGRAM = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+/* XNU's errno values (bsd/sys/errno.h), as the radio passes them */
+#define ENOENT 2
+#define EIO 5
+#define EINVAL 22
+#define EOPNOTSUPP 45
+#define ECONNRESET 54
+#define ETIMEDOUT 60
+#define EAUTH 80
+#define bzero(p, n) memset((p), 0, (n))
+#define NSEC_PER_SEC 1000000000ull
+#define NSEC_PER_MSEC 1000000ull
+typedef int lck_grp_t;
+typedef struct { int held; } lck_mtx_t;
+typedef void *event_t;
+typedef int wait_result_t;
+#define LCK_GRP_DECLARE(n, s) lck_grp_t n __attribute__((unused))
+#define LCK_MTX_DECLARE(n, g) lck_mtx_t n
+#define LCK_SLEEP_DEFAULT 0
+#define THREAD_UNINT 0
+#define THREAD_AWAKENED 0
+#define THREAD_TIMED_OUT 1
+static unsigned wakeups;
+static void lck_mtx_lock(lck_mtx_t *m) { assert(!m->held); m->held = 1; }
+static void lck_mtx_unlock(lck_mtx_t *m) { assert(m->held); m->held = 0; }
+static void clock_interval_to_deadline(uint32_t i, unsigned long long s, uint64_t *d) { *d = i * s; }
+static void thread_wakeup(event_t e) { (void)e; wakeups++; }
+static wait_result_t lck_mtx_sleep(lck_mtx_t *m, int a, event_t e, int i);
+static wait_result_t lck_mtx_sleep_deadline(lck_mtx_t *m, int a, event_t e, int i, uint64_t d);
+static uint64_t now_ns;
+static uint64_t mach_absolute_time(void) { return now_ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+#define KERNEL 1
+#include "b2l_wifi_sta.c"
+
+/* HakiOS's boundary, as b2l_wifi_sta.c calls it */
+static const struct hakios_sta_ops *attached;
+static unsigned standing_asks, lost_n, summaries_n;
+static int last_lost;
+static struct hakios_sta_join standing_seen;
+void hakios_sta_attach(const struct hakios_sta_ops *o) { attached = o; }
+int hakios_sta_ask_join_standing(const struct hakios_sta_join *w) { standing_asks++; standing_seen = *w; return 0; }
+void hakios_sta_lost(int e) { lost_n++; last_lost = e; }
+void hakios_apple80211_summary(void) { summaries_n++; }
+
+/* The radio: what it does when the station side waits for it. NULL: it does nothing (the wait times out). */
+static void (*radio_do)(void);
+static unsigned radio_runs, sleeps_out;
+static wait_result_t lck_mtx_sleep(lck_mtx_t *m, int a, event_t e, int i) { (void)m; (void)a; (void)e; (void)i; assert(0); return 0; }
+static wait_result_t lck_mtx_sleep_deadline(lck_mtx_t *m, int a, event_t e, int i, uint64_t d) {
+    (void)a; (void)i;
+    assert(m == &b2l_sta_lock && m->held && d);
+    if (e == (event_t)&box.kind || radio_do == NULL) { sleeps_out++; return THREAD_TIMED_OUT; }
+    assert(e == (event_t)&box.done);
+    m->held = 0;
+    void (*step)(void) = radio_do;
+    radio_do = NULL;                    /* one step per wait */
+    radio_runs++;
+    step();
+    m->held = 1;
+    return THREAD_AWAKENED;
+}
+
+static const uint8_t ap1[6] = { 2, 0, 0, 0, 0, 1 }, ap2[6] = { 2, 0, 0, 0, 0, 2 };
+static uint8_t r_ssid[32], r_pass[64];
+static unsigned r_ssid_len, r_pass_len, r_flags;
+static int take(void) { return b2l_wifi_sta_next(5000, r_ssid, &r_ssid_len, r_pass, &r_pass_len, &r_flags); }
+static void radio_refused(void) { assert(take() == 2); b2l_wifi_sta_done(EAUTH); }
+static void radio_scan(void) {
+    static const uint8_t ies[4] = { 48, 2, 1, 0 };
+    assert(take() == 1 && !r_ssid_len && !(r_flags & 1) && b2l_wifi_sta_pending());
+    b2l_wifi_sta_heard_reset();
+    b2l_wifi_sta_heard_add(ap1, (const uint8_t *)"HomeNet", 7, 36, -70, 100, 0x11, ies, 4);
+    b2l_wifi_sta_heard_add(ap2, (const uint8_t *)"Other", 5, 6, -80, 100, 0x1, NULL, 0);
+    b2l_wifi_sta_heard_add(ap1, (const uint8_t *)"HomeNet", 7, 36, -50, 100, 0x11, ies, 4);   /* again, stronger */
+    b2l_wifi_sta_heard_add(ap1, (const uint8_t *)"HomeNet", 7, 36, -90, 100, 0x11, ies, 4);   /* again, weaker */
+    b2l_wifi_sta_done(0);
+}
+static void radio_join_pass(void) {
+    assert(take() == 2 && r_ssid_len == 7 && !memcmp(r_ssid, "HomeNet", 7));
+    assert(r_pass_len == 17 && !memcmp(r_pass, "secret passphrase", 17));
+    b2l_wifi_sta_joined(ap1, r_ssid, r_ssid_len, 36, -52);
+    assert(!b2l_wifi_sta_pending());
+}
+static void radio_join_key_refused(void) {
+    assert(take() == 2 && r_ssid_len == 7 && r_pass_len == 64);
+    for (unsigned i = 0; i < 32; i++) {
+        char two[3];
+        snprintf(two, sizeof(two), "%02x", (unsigned)(0xa0 + i));
+        assert(r_pass[2 * i] == (uint8_t)two[0] && r_pass[2 * i + 1] == (uint8_t)two[1]);
+    }
+    b2l_wifi_sta_done(EAUTH);
+}
+static void radio_leave(void) {
+    b2l_wifi_sta_left(0);               /* the service stopped: something was asked */
+    assert(take() == 3);
+    b2l_wifi_sta_done(0);
+}
+static void radio_take_only(void) { assert(take() != 0); }          /* taken, then too slow */
+static void radio_late_then_scan(void) {
+    b2l_wifi_sta_done(EIO);             /* the late answer to the request given up on */
+    assert(!box.done);
+    radio_scan();
+}
+static void radio_never(void) { assert(0); }
+
+static void state(struct hakios_sta_state *s) { memset(s, 0x55, sizeof(*s)); attached->state(s); }
+static unsigned heard_n, heard_strong;
+static void each(const struct hakios_sta_bss *b, void *c) {
+    assert(c == &heard_n);
+    heard_n++;
+    if (!memcmp(b->bssid, ap1, 6)) {
+        assert(b->rssi == -50 && b->frequency == 5180 && b->ssid_length == 7 && !memcmp(b->ssid, "HomeNet", 7));
+        assert(b->beacon_interval == 100 && b->capability == 0x11 && b->elements_length == 4 && b->elements[0] == 48);
+        heard_strong++;
+    } else {
+        assert(!memcmp(b->bssid, ap2, 6) && b->frequency == 2437 && b->rssi == -80 && !b->elements_length);
+    }
+}
+static int box_wiped(void) {
+    for (unsigned i = 0; i < sizeof(box.pass); i++) if (box.pass[i]) return 0;
+    for (unsigned i = 0; i < sizeof(box.ssid); i++) if (box.ssid[i]) return 0;
+    return 1;
+}
+
+int main(void) {
+    static struct hakios_sta_state s;
+    static struct hakios_sta_join j;
+    static struct hakios_sta_scan sc;
+    static struct hakios_sta_channel ch[64];
+    const uint8_t mac[6] = { 2, 0x11, 0x22, 0x33, 0x44, 0x55 };
+
+    /* the radio is up: the boundary is attached and the private record's network asked for */
+    assert(!b2l_wifi_sta_start(mac, (const uint8_t *)"HomeNet", 7, (const uint8_t *)"secret passphrase", 17));
+    assert(attached && !memcmp(attached->address, mac, 6) && standing_asks == 1);
+    assert(standing_seen.ssid_length == 7 && standing_seen.passphrase_length == 17 &&
+        standing_seen.security == HAKIOS_STA_WPA2_PSK);
+    state(&s);
+    assert(s.phase == HAKIOS_STA_IDLE && !s.last_error);
+
+    /* the channels: 13 on 2.4 GHz, 24 on 5 GHz, radar ones only listened on */
+    const unsigned n = attached->channels(ch, 64);
+    assert(n == 37 && ch[0].frequency == 2412 && ch[12].frequency == 2472 && !ch[0].flags);
+    assert(ch[13].frequency == 5180 && !ch[13].flags && ch[17].frequency == 5260 && ch[17].flags == 3);
+    assert(ch[36].frequency == 5825 && !ch[36].flags && attached->channels(ch, 5) == 5);
+
+    /* power on while on, then a scan: the list keeps one entry per access point, its strongest signal */
+    assert(!attached->power(true));
+    radio_do = radio_scan;
+    assert(!attached->scan(&sc) && radio_runs == 1 && box_wiped());
+    state(&s);
+    assert(s.phase == HAKIOS_STA_IDLE);
+    attached->heard(each, &heard_n);
+    assert(heard_n == 2 && heard_strong == 1);
+
+    /* a join with the passphrase: joined, the state is the access point's */
+    memset(&j, 0, sizeof(j));
+    memcpy(j.ssid, "HomeNet", 7); j.ssid_length = 7; j.security = HAKIOS_STA_WPA2_PSK;
+    memcpy(j.passphrase, "secret passphrase", 17); j.passphrase_length = 17;
+    radio_do = radio_join_pass;
+    assert(!attached->join(&j) && radio_runs == 2 && box_wiped());
+    state(&s);
+    assert(s.phase == HAKIOS_STA_JOINED && !memcmp(s.bss.bssid, ap1, 6) && s.bss.frequency == 5180 && s.bss.rssi == -52);
+    assert(s.bss.beacon_interval == 100 && s.bss.elements_length == 4 && s.bss.ssid_length == 7);
+
+    /* the same network again (wifid powering on asks for it), and a scan, while joined: the link stays */
+    radio_do = radio_never;
+    assert(!attached->join(&j) && !attached->scan(&sc) && !attached->power(true) && radio_runs == 2);
+    radio_do = NULL;
+    state(&s);
+    assert(s.phase == HAKIOS_STA_JOINED);
+
+    /* a leave */
+    radio_do = radio_leave;
+    assert(!attached->leave() && radio_runs == 3);
+    state(&s);
+    assert(s.phase == HAKIOS_STA_IDLE);
+
+    /* a join with the key itself (64 hex digits to the radio), refused: the error, the state idle */
+    memset(&j, 0, sizeof(j));
+    memcpy(j.ssid, "HomeNet", 7); j.ssid_length = 7; j.security = HAKIOS_STA_WPA2_PSK;
+    for (unsigned i = 0; i < 32; i++) j.pmk[i] = (uint8_t)(0xa0 + i);
+    radio_do = radio_join_key_refused;
+    assert(attached->join(&j) == EAUTH && radio_runs == 4 && box_wiped());
+    state(&s);
+    assert(s.phase == HAKIOS_STA_IDLE && s.last_error == EAUTH);
+
+    /* an open network, a name too long: not asked of the radio */
+    radio_do = radio_never;
+    j.security = HAKIOS_STA_OPEN;
+    assert(attached->join(&j) == EOPNOTSUPP);
+    j.security = HAKIOS_STA_WPA2_PSK; j.ssid_length = 33;
+    assert(attached->join(&j) == EINVAL && radio_runs == 4);
+    radio_do = NULL;
+
+    /* the network lets us go, six times: told, the standing network asked for again five times */
+    memset(&j, 0, sizeof(j));
+    memcpy(j.ssid, "HomeNet", 7); j.ssid_length = 7; j.security = HAKIOS_STA_WPA2_PSK;
+    memcpy(j.passphrase, "secret passphrase", 17); j.passphrase_length = 17;
+    for (unsigned k = 0; k < 6; k++) {
+        radio_do = radio_join_pass;
+        assert(!attached->join(&j));
+        b2l_wifi_sta_left(ECONNRESET);
+        state(&s);
+        assert(s.phase == HAKIOS_STA_IDLE && s.last_error == ECONNRESET && lost_n == k + 1 && last_lost == ECONNRESET);
+    }
+    assert(standing_asks == 1 + 5);
+    /* round 115: a link that lasted a minute gives the five asks back */
+    radio_do = radio_join_pass;
+    assert(!attached->join(&j));
+    now_ns += 61 * NSEC_PER_SEC;
+    b2l_wifi_sta_left(ECONNRESET);
+    assert(standing_asks == 7 && lost_n == 7 && rejoins_left == 4);
+    /* the join after it fails: no message 3 is not a wrong passphrase, it joined before; asked for again, four times */
+    for (unsigned k = 0; k < 5; k++) {
+        radio_do = radio_refused;
+        assert(attached->join(&j) == ETIMEDOUT && standing_asks == 8 + (k < 4 ? k : 3) && rejoins_left == (k < 4 ? 3 - k : 0));
+    }
+    /* the same network with another passphrase: that one may well be wrong, and nothing is asked again */
+    j.passphrase[0] ^= 1;
+    radio_do = radio_refused;
+    assert(attached->join(&j) == EAUTH && standing_asks == 11);
+    j.passphrase[0] ^= 1;
+    /* left when asked: not lost, nothing asked again */
+    radio_do = radio_join_pass;
+    assert(!attached->join(&j));
+    b2l_wifi_sta_left(0);
+    assert(lost_n == 7 && standing_asks == 11);
+
+    /* a scan nobody answers: timed out, idle again, nothing kept */
+    radio_do = NULL;
+    assert(attached->scan(&sc) == ETIMEDOUT && box_wiped() && !b2l_wifi_sta_pending());
+    state(&s);
+    assert(s.phase == HAKIOS_STA_IDLE);
+    /* a join taken but answered too late: its late answer does not close the next request */
+    radio_do = radio_take_only;
+    assert(attached->join(&j) == ETIMEDOUT);
+    radio_do = radio_late_then_scan;
+    heard_n = heard_strong = 0;
+    assert(!attached->scan(&sc));
+    attached->heard(each, &heard_n);
+    assert(heard_n == 2);
+
+    /* power off while joined: the link is left first */
+    radio_do = radio_join_pass;
+    assert(!attached->join(&j));
+    radio_do = radio_leave;
+    assert(!attached->power(false));
+    state(&s);
+    assert(s.phase == HAKIOS_STA_OFF);
+
+    /* the radio waiting with nothing asked: 0, and Apple80211's summary said (twice at most) */
+    for (unsigned k = 0; k < 3; k++) assert(take() == 0);
+    assert(summaries_n == 2);
+
+    /* a standing record given as 64 hex digits is a key */
+    char hex[65];
+    for (unsigned i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02X", (unsigned)(0x10 + i));
+    assert(!b2l_wifi_sta_start(mac, (const uint8_t *)"HomeNet", 7, (const uint8_t *)hex, 64));
+    assert(standing_seen.passphrase_length == 0 && standing_seen.pmk[0] == 0x10 && standing_seen.pmk[31] == 0x2f);
+    assert(wakeups >= 2 * radio_runs && sleeps_out >= 5);    /* every request and answer woke the other side */
+    puts("ok");
+    return 0;
+}
+'''
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix='b2l-wifi-sta-') as temporary:
+        temporary = pathlib.Path(temporary)
+        stubs = temporary / 'stubs'
+        for name in STUBS:
+            (stubs / name).parent.mkdir(parents=True, exist_ok=True)
+            (stubs / name).write_text('#pragma once\n')
+        source, binary = temporary / 'sta.c', temporary / 'sta-test'
+        source.write_text(PROGRAM)
+        subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
+            '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+            '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+            '-I', str(stubs), '-I', str(NET), str(source), '-o', str(binary)], check=True)
+        run = subprocess.run([str(binary)], capture_output=True, text=True)
+        assert run.returncode == 0, (run.stdout or '')[-3000:] + (run.stderr or '')[-1500:]
+        assert run.stdout.rstrip().endswith('ok'), run.stdout[-2000:]
+        for secret in ('HomeNet', 'secret passphrase', 'Other'):
+            assert secret not in run.stdout, secret
+    print("Wi-Fi station side: scans, joins (passphrase, key), leaves, power, rejoins after a loss, timeouts and late "
+          "answers, wiped requests passed")
+
+
+if __name__ == '__main__':
+    main()

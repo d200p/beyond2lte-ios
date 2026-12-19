@@ -464,8 +464,25 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * firmware): the association events on, wsec and wpa_auth
                  * read, and the receive path's buffers posted, nothing sent.
                  * Mode 23: the join of the network the private record names
-                 * (B2LFW004), the 4-way handshake on the host, a DHCP probe. */
-                "b2l_wifi_diag=23 "
+                 * (B2LFW004), the 4-way handshake on the host, a DHCP probe.
+                 * Mode 25 (round 110): the link kept and served as en0.
+                 * Mode 26 (round 111): the radio given to iOS's Wi-Fi
+                 * (wifid, Settings), the private record's network first. */
+                "b2l_wifi_diag=26 "
+                /* Round 103: the record's network on 5 GHz (wl0 of the RSDB
+                 * chip) rather than 2.4 GHz (wl1), where boots 97-102 got
+                 * message 1 counted undecryptable. */
+                "b2l_wifi_band=5 "
+                /* Round 103 (the user's request): the Wi-Fi run a minute after
+                 * start instead of 360 s. */
+                "b2l_wifi_defer=60 "
+                /* The rear flashlight (S2MPB02, the S9's chip): boot 100 lit it
+                 * (b2l_torch=2); from round 101 the bus and the chip are only
+                 * read, so the LED does not light at every boot (B2LTorch.cpp). */
+                "b2l_torch=1 "
+                /* Round 115: the USB port in iOS as a serial port with the
+                 * log and a small console (bsd/dev/b2l_usb_gadget.c); 0 off. */
+                "b2l_usb=5 "
                 /* S10 port: no b2l_recovery_after any more (boot 85, the
                  * user's request): the phone stays in iOS; both volume keys
                  * held for 3 s sync the log and restart into TWRP
@@ -481,6 +498,10 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * screen are drawn by Metal; a backboardd started again in the
                  * same boot is not shown it and draws with OpenGL ES. */
                 "b2l_metal=2 "
+                /* Round 104, a test: RenderBox's uber_fragment translated
+                 * without its discards (boot 102: it left all three targets
+                 * untouched; b2l-metal.c, air_intrinsics.c). */
+                "b2l_nodemote=uber_fragment "
                 /* M4 (boot 91: backboardd's rendering spent 43-82% of its
                  * time in libsystem_malloc): the PC sampler and the stack
                  * sampler follow backboardd, the stacks its Core Animation

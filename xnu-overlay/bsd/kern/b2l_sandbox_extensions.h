@@ -11,11 +11,19 @@
 #define B2L_EXT_HANDLES b2l_ext_handle_capacity
 #define B2L_EXT_PATH 1024u
 #define B2L_EXT_TOKEN 73u
-/* Exact file-extension classes from shipped ContainerManagerCommon plists and
- * the observed native tccd file request. Preserve each requested class; these
- * are not aliases and do not grant a TCC authorization decision. */
+/* Classes whose requests are traced apart. Round 122: any other well-formed
+ * name is issued too, as the native provider does: refusing it made tccd turn
+ * an authorization it had just given into a denial (boot 121: the media
+ * library, so Music ended at its start), and kept pkd from handing out the
+ * share extensions. These are not aliases and do not grant a TCC decision. */
 #define B2L_EXT_ADDRESSBOOK_CLASS 7u
 #define B2L_EXT_PHOTOS_CLASS 8u
+#define B2L_EXT_OTHER_CLASS 9u /* any other name */
+#define B2L_EXT_TCC_CLASS 10u  /* com.apple.tcc.kTCCService..., any other service */
+#define B2L_EXT_TCC_PREFIX "com.apple.tcc.kTCCService"
+/* The resource kinds of libsystem_sandbox: sandbox_extension_issue_file,
+ * _mach, _iokit_registry_entry_class and _generic, which has no resource. */
+enum { B2L_EXT_FILE, B2L_EXT_MACH, B2L_EXT_IOKIT_CLASS, B2L_EXT_GENERIC, B2L_EXT_TYPES };
 static const char *const b2l_ext_classes[] = {
     NULL, "com.apple.app-sandbox.read", "com.apple.app-sandbox.read-write",
     "com.apple.sandbox.container", "com.apple.sandbox.application-group",
@@ -27,22 +35,27 @@ b2l_ext_class(const char *name)
 {
     for (unsigned i = 1; i < sizeof(b2l_ext_classes) / sizeof(b2l_ext_classes[0]); i++)
         if (!strcmp(name, b2l_ext_classes[i])) return i;
-    return 0;
+    if (!name[0]) return 0;
+    for (const char *p = name; *p; p++) if (*p < 33 || *p > 126) return 0;
+    const size_t tcc = sizeof(B2L_EXT_TCC_PREFIX) - 1;
+    return !strncmp(name, B2L_EXT_TCC_PREFIX, tcc) && name[tcc] ? B2L_EXT_TCC_CLASS : B2L_EXT_OTHER_CLASS;
 }
 static bool
 b2l_ext_root_class(unsigned class_id)
 {
-    return class_id == B2L_EXT_ADDRESSBOOK_CLASS || class_id == B2L_EXT_PHOTOS_CLASS;
+    return class_id == B2L_EXT_ADDRESSBOOK_CLASS || class_id == B2L_EXT_PHOTOS_CLASS ||
+        class_id == B2L_EXT_TCC_CLASS;
 }
 static void
 b2l_ext_issue_trace(proc_t process, const char *name, uint64_t type, uint64_t flags, int error)
 {
-    /* Separate known classes and unknown file/other-type requests, so repeated
-     * AddressBook calls cannot hide a later Photos or unsupported-type error.
-     * At most80 issuance lines with this class table; no paths or tokens. */
-    enum { class_count = sizeof(b2l_ext_classes) / sizeof(b2l_ext_classes[0]) };
-    static unsigned samples[class_count + 1][2];
-    unsigned slot = type == 0 ? (name ? b2l_ext_class(name) : 0) : class_count;
+    /* Separate the known file classes, the other ones and the other types, so
+     * repeated AddressBook calls cannot hide a later Photos or type error. At
+     * most 4 * 2 * 15 issuance lines per boot; no paths, names or tokens. */
+    enum { class_count = B2L_EXT_TCC_CLASS + 1 };
+    static unsigned samples[class_count + B2L_EXT_TYPES][2];
+    unsigned slot = type == B2L_EXT_FILE ? (name ? b2l_ext_class(name) : 0) :
+        class_count + (type < B2L_EXT_TYPES ? (unsigned)type : 0);
     if (__atomic_fetch_add(&samples[slot][error != 0], 1, __ATOMIC_RELAXED) >= 4) return;
     char text[96];
     size_t n = name ? strlen(name) : 0;
@@ -64,7 +77,7 @@ _Static_assert(sizeof(struct b2l_ext_release_args) == 24, "iOS26 release ABI");
 _Static_assert(sizeof(struct b2l_ext_last_args) == 32, "iOS26 release-last ABI");
 struct b2l_ext_token_entry {
     uint64_t issuer, target, serial;
-    uint32_t refs, class_id;
+    uint32_t refs, class_id, type;
     bool used, ready, writable, consumed;
     char token[B2L_EXT_TOKEN], path[B2L_EXT_PATH];
 };
@@ -132,6 +145,28 @@ b2l_ext_canonical(const char *path)
     }
 }
 
+/* Round 122: the native provider resolves the path of a file request, so a
+ * trailing or a double slash is no error there. Dot components stay refused. */
+static void
+b2l_ext_tidy(char *path)
+{
+    size_t out = 0;
+    for (size_t in = 0; path[in]; in++) {
+        if (path[in] == '/' && out && path[out - 1] == '/') continue;
+        path[out++] = path[in];
+    }
+    if (out > 1 && path[out - 1] == '/') out--;
+    path[out] = 0;
+}
+/* A service or a driver class name. */
+static bool
+b2l_ext_name(const char *name)
+{
+    if (!name[0]) return false;
+    for (const char *p = name; *p; p++) if ((unsigned char)*p < 32 || *p == 127) return false;
+    return true;
+}
+
 /* Capture target lifetime identity outside the registry spin lock. */
 static int
 b2l_ext_target(const struct b2l_ext_issue_args *a, uint64_t *identity)
@@ -171,11 +206,11 @@ b2l_ext_issue(proc_t process, user_addr_t argument)
     size_t n = 0;
     int error = copyin(argument, &a, sizeof(a));
     if (error) return error;
-    if (a.type != 0) {
+    if (a.type >= B2L_EXT_TYPES) {
         b2l_ext_issue_trace(process, NULL, a.type, a.flags, ENOTSUP);
         return ENOTSUP;
     }
-    if (!a.class_name || !a.resource || !a.token) {
+    if (!a.class_name || (!a.resource && a.type != B2L_EXT_GENERIC) || !a.token) {
         b2l_ext_issue_trace(process, NULL, a.type, a.flags, EINVAL);
         return EINVAL;
     }
@@ -186,15 +221,19 @@ b2l_ext_issue(proc_t process, user_addr_t argument)
     }
     unsigned class_id = b2l_ext_class(class_name);
     if (!class_id) {
-        b2l_ext_issue_trace(process, class_name, a.type, a.flags, ENOTSUP);
-        return ENOTSUP;
+        b2l_ext_issue_trace(process, class_name, a.type, a.flags, EINVAL);
+        return EINVAL;
     }
     bool writable = class_id != 1;
-    error = copyinstr(a.resource, path, sizeof(path), &n);
-    /* Native tccd issues these exact AddressBook/Photos file capabilities for
-     * "/". Keep the root resource limited to those verified classes. */
-    if (!error && !b2l_ext_canonical(path) &&
-        !(b2l_ext_root_class(class_id) && !strcmp(path, "/"))) error = EINVAL;
+    path[0] = 0;
+    if (a.type != B2L_EXT_GENERIC) error = copyinstr(a.resource, path, sizeof(path), &n);
+    if (!error && a.type == B2L_EXT_FILE) {
+        b2l_ext_tidy(path);
+        /* Native tccd issues its file capabilities for "/". Keep the root
+         * resource limited to those classes. */
+        if (!b2l_ext_canonical(path) &&
+            !(b2l_ext_root_class(class_id) && !strcmp(path, "/"))) error = EINVAL;
+    } else if (!error && a.type != B2L_EXT_GENERIC && !b2l_ext_name(path)) error = EINVAL;
     if (error) {
         b2l_ext_issue_trace(process, class_name, a.type, a.flags, error);
         return error;
@@ -233,6 +272,7 @@ retry_issue:
         if (!serial) serial = ++b2l_ext_serial;
         t->issuer = issuer; t->target = target; t->serial = serial;
         t->used = true; t->writable = writable; t->class_id = class_id;
+        t->type = (uint32_t)a.type;
         memcpy(t->token, token, sizeof(token));
         memcpy(t->path, path, strlen(path) + 1);
     }
@@ -339,6 +379,7 @@ b2l_ext_release(proc_t process, int operation, user_addr_t argument)
     if (a.path) {
         error = copyinstr(a.path, path, sizeof(path), &n);
         if (error) return error;
+        b2l_ext_tidy(path);
         if (!b2l_ext_canonical(path) && strcmp(path, "/")) return EINVAL;
     }
     uint64_t owner = proc_uniqueid(process);
@@ -348,7 +389,8 @@ b2l_ext_release(proc_t process, int operation, user_addr_t argument)
         struct b2l_ext_handle_entry *h = &B2L_EXT_HANDLE_AT(i);
         if (!h->used || !h->ready || h->owner != owner) continue;
         struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(h->token_index);
-        if (a.path && !strcmp(path, "/") && !b2l_ext_root_class(t->class_id)) continue;
+        if (a.path && (t->type != B2L_EXT_FILE ||
+            (!strcmp(path, "/") && !b2l_ext_root_class(t->class_id)))) continue;
         if ((a.handle && h->handle == a.handle) || (a.path && !strcmp(t->path, path))) {
             b2l_ext_drop_handle(i, true); error = 0;
             if (a.handle) break;

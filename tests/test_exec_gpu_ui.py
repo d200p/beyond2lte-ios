@@ -39,8 +39,11 @@ int b2l_gpu_ui_is_ready(void) { return ready; }
 const char b2l_gpu_ui_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-gpu-test.dylib";
 static int kbd_ready;
 int b2l_kbd_is_ready(void) { return kbd_ready; }
+static int kbd_burst;
+int b2l_kbd_may_start(void) { return !kbd_burst; }
 const char b2l_kbd_setting[] = "DYLD_INSERT_LIBRARIES=/usr/lib/b2l-kbd-test.dylib";
 #include "b2l_exec_gpu_ui.h"
+#include "b2l_kbd_guard.h"
 static char area[4096];
 static struct image_params setup(const char *path, const char *env) {
  struct image_params i; memset(area, 0, sizeof area); added = 0;
@@ -75,6 +78,15 @@ int main(void) {
   i = setup(apps[k], NULL); assert(!b2l_exec_gpu_ui(&i, 8) && added == 1);
   assert(!strcmp(i.ip_strendp - sizeof(b2l_kbd_setting), b2l_kbd_setting));
  }
+ /* Left out while apps start in a burst; a person's starts are none. */
+ kbd_burst = 1; i = setup(notes, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added); kbd_burst = 0;
+ uint64_t now = 100000; unsigned k;
+ for (k = 0; k < 200; k++) assert(!b2l_kbd_burst(now += 1000));          /* one a second */
+ now += 60000;
+ for (k = 0; k < 20; k++) assert(!b2l_kbd_burst(now += 10));             /* a start of iOS */
+ now += 60000;
+ for (k = 0; k < 100 && !b2l_kbd_burst(now += 90); k++) { }             /* boot 122 */
+ assert(k == B2L_KBD_BURST);
  /* Daemons, extensions and anything outside an app bundle do not. */
  const char *not_apps[] = { "/usr/libexec/securityd", "/Applications/MobileNotes.app",
   "/Applications/Foo.app/PlugIns/Bar.appex/Bar", "/Applications/notes",

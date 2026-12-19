@@ -135,7 +135,10 @@ def words_bytes(words):
 
 STUB_ASM = ['adrp x17, 0', 'add x17, x17, #0x10', 'ldr x16, [x17]', 'braa x16, x17',
             'adrp x1, 0', 'add x1, x1, #0x20', 'b .', 'brk #1',
-            'adrp x16, 0', 'ldr x16, [x16, #8]', 'braaz x16', 'nop']
+            'adrp x16, 0', 'ldr x16, [x16, #8]', 'braaz x16', 'nop',
+            # iOS 27's far stubs: no pointer to load, same pages as the authenticated ones
+            'adr x16, .+0x20', 'movz x17, #0xa18', 'add x16, x16, x17, lsl #21', 'br x16',
+            'adr x16, .-0x20', 'movz x17, #1', 'sub x16, x16, x17, lsl #21', 'br x16']
 STUB_REGION = b''
 
 

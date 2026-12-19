@@ -25,6 +25,10 @@ enum {
 	kB2LMaliJobSubmit     = 9,      /* in: job chain VA, B2L_MALI_REQ_*; out: status, ns */
 	kB2LMaliBoImport      = 10,     /* in: IOSurface id; out: handle, GPU VA, bytes,
 	                                 * bytes per row, width, height, pixel format, offset */
+	/* Boot 97, when the kernel queues chains (b2l_gpu_async): */
+	kB2LMaliJobQueue      = 11,     /* in: job chain VA, B2L_MALI_REQ_*; out: sequence number */
+	kB2LMaliJobWait       = 12,     /* in: sequence number, timeout in us (0: just ask);
+	                                 * out: last done, its status if known, queueing on */
 };
 
 #define B2L_MALI_CLIENT_DRAW    0u      /* IOServiceOpen types */
@@ -40,7 +44,7 @@ enum {
 #define B2L_MALI_BO_HEAP        2u
 #define B2L_MALI_BO_MEMORY(h)   (0x10000u | (h))
 #define B2L_MALI_BO_HEAP_RESIDENT (32u << 20)
-#define B2L_MALI_MAX_BOS        8192
+#define B2L_MALI_MAX_BOS        12288   /* boot 120: 3732 at 1.5 GB */
 #define B2L_MALI_REQ_FS         1u      /* = PANFROST_JD_REQ_FS: fragment slot */
 /* S10 port, experiment: clean and invalidate every GPU cache and drop the
  * whole TLB before the chain (libdrm sets it when B2L_DRM_FLUSH is set). */

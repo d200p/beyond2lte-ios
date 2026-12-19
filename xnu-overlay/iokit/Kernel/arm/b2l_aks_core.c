@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Original minimal iOS 26 no-passcode development state service.
- * These are state queries, not a keybag serialization or crypto implementation.
+ * State queries, plus (round 115) a reversible stand-in for the key wrap the
+ * keychain needs. Nothing here is cryptography: see b2l_aks_wrap.
  */
 #include "b2l_aks_core.h"
 
@@ -17,6 +18,45 @@ static void clear_reply(struct b2l_aks_reply *r)
 /* The scalar ABI carries handles as sign-extended int32 values. Only the
  * preloaded volatile system bag (handle zero) exists in this development mode. */
 static int system_handle(uint64_t n){return n==0;}
+/* Round 115. The keychain stores every item with a key of its own and asks this
+ * service to wrap that key (selector 10) and to give it back (selector 11);
+ * refused, it stores nothing: "ks_crypt: e00002c7 failed", and Wi-Fi asked for
+ * its password at every boot. There is no SEP and no key to wrap with here, so
+ * the "wrapped" key is a mark, the protection class and the key mixed with a
+ * fixed pattern, 8 bytes longer as RFC 3394 would make it, and the same at every
+ * boot. IT PROTECTS NOTHING: whoever reads the phone's storage, which is not
+ * encrypted either, can read the keychain. The scheme is malthiscode/ios-b1lte's
+ * (build B1L-0206, BSD-2-Clause), which has it from ios-pipa 0134; proved there
+ * on this phone and this iOS. Boot argument b2l_aks_wrap=0 refuses both again. */
+#define B2L_AKS_WRAP_HEAD 8u
+#define B2L_AKS_WRAP_KEY  64u
+static const uint8_t wrap_mark[4]={'B','2','w','r'};
+static uint8_t wrap_pattern(size_t i){return (uint8_t)(0x5a+37*i);}
+static enum b2l_aks_result b2l_aks_wrap(const struct b2l_aks_call *c,struct b2l_aks_reply *r)
+{
+    const uint8_t *key=(const uint8_t *)c->structure_input;
+    size_t n=c->structure_input_size,i;
+    if(c->scalar_input_count<2||n==0||n>B2L_AKS_WRAP_KEY)return B2L_AKS_BAD_ARGUMENT;
+    if(c->structure_output_capacity<n+B2L_AKS_WRAP_HEAD)return B2L_AKS_NO_SPACE;
+    for(i=0;i<sizeof(wrap_mark);i++)r->structure[i]=wrap_mark[i];
+    r->structure[4]=(uint8_t)c->scalar_input[1];
+    for(i=0;i<n;i++)r->structure[B2L_AKS_WRAP_HEAD+i]=key[i]^wrap_pattern(i);
+    r->structure_size=n+B2L_AKS_WRAP_HEAD;
+    if(c->scalar_output_capacity>=1){r->scalars[0]=c->scalar_input[1];r->scalar_count=1;}
+    return B2L_AKS_SUCCESS;
+}
+static enum b2l_aks_result b2l_aks_unwrap(const struct b2l_aks_call *c,struct b2l_aks_reply *r)
+{
+    const uint8_t *in=(const uint8_t *)c->structure_input;
+    size_t n=c->structure_input_size,i;
+    if(n<=B2L_AKS_WRAP_HEAD||n>B2L_AKS_WRAP_HEAD+B2L_AKS_WRAP_KEY)return B2L_AKS_BAD_ARGUMENT;
+    for(i=0;i<sizeof(wrap_mark);i++)if(in[i]!=wrap_mark[i])return B2L_AKS_BAD_ARGUMENT;
+    n-=B2L_AKS_WRAP_HEAD;
+    if(c->structure_output_capacity<n)return B2L_AKS_NO_SPACE;
+    for(i=0;i<n;i++)r->structure[i]=in[B2L_AKS_WRAP_HEAD+i]^wrap_pattern(i);
+    r->structure_size=n;
+    return B2L_AKS_SUCCESS;
+}
 enum b2l_aks_result b2l_aks_dispatch(struct b2l_aks_client *s,
     const struct b2l_aks_call *c,struct b2l_aks_reply *r)
 {
@@ -46,7 +86,9 @@ enum b2l_aks_result b2l_aks_dispatch(struct b2l_aks_client *s,
     case 35: /* aks_get_device_state_extended: same DER transport. */
         if(c->scalar_input_count!=1||c->scalar_output_capacity||c->structure_input_size)
             return B2L_AKS_BAD_ARGUMENT;
-        if(!system_handle(c->scalar_input[0]))return B2L_AKS_NOT_FOUND;
+        /* Round 115: any bag gets the one answer there is. iOS asks for its user
+         * and session bags too, and was refused about 60 times a boot (ios-b1lte
+         * B1L-0208, ios-pipa 0055). */
         {
             /* Native SBF maps sls=3 to Disabled (no passcode). Its decoder
              * initializes omitted optional fields to zero. Report only the
@@ -66,8 +108,10 @@ enum b2l_aks_result b2l_aks_dispatch(struct b2l_aks_client *s,
         if(!system_handle(c->scalar_input[0]))return B2L_AKS_NOT_FOUND;
         /* locked bits clear, unlocked-since-boot bit set (no passcode). */
         r->scalars[0]=4;r->scalar_count=1;return B2L_AKS_SUCCESS;
+    case 10:return b2l_aks_wrap(c,r);   /* {handle, class}, key -> wrapped key */
+    case 11:return b2l_aks_unwrap(c,r); /* wrapped key -> key */
     default:
-        /* Includes create/load/save/wrap/unwrap and unproved state selectors. */
+        /* Includes create/load/save and unproved state selectors. */
         return B2L_AKS_UNSUPPORTED;
     }
 }

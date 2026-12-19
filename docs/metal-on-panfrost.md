@@ -1178,3 +1178,240 @@ memory resource is now one pointer whose offset is chosen (`nir_bcsel` of
 the two offsets). The phi then carries that offset in a register, as it
 already did for one resource at different offsets. Textures and samplers
 still go through `AIR_VAL_PTR_SELECT`.
+
+### Boot 97 (build 91): widgets one step on; the GPU's jobs queued
+
+WidgetRenderer's `uber_vertex` now translates. Its `uber_fragment` was
+refused at `custom_fn`, a visible function table (Metal function pointers
+for custom effects) that is a parameter only when the function-constant
+predicate `has_function_table` is true. It is now taken as absent. When the
+predicate is false, the block that calls through it is never entered. When
+it is true, the call is refused where it is made, and the refusal says so.
+
+The textures-on-buffers summary confirmed the glitch's cause: one command
+buffer used 24 of them, past the old limit of 16. None went past the new
+limit.
+
+**CPU.** The summaries gave Panfrost's `draw_vbo` about 9 s in 600 command
+buffers, while the PC sampler found the render thread mostly in system
+calls. `draw_vbo` was waiting. libdrm's SUBMIT ran each job chain to the
+end inside the call (b2l_drm.c: "Jobs are synchronous in the kernel"), so
+every flush that `draw_vbo` makes sat out the GPU. The Scion port measured
+the same on the S9: 27 % of the render thread's wall time.
+
+B2LMali now queues chains (boot argument `b2l_gpu_async`, on by default):
+
+- `kB2LMaliJobQueue` appends a chain and returns a sequence number.
+- A kernel thread runs the chains in order, each under `runtimeLock` as
+  before, so page tables still change only while the GPU is idle.
+- `kB2LMaliJobWait` sleeps until a number is done, without `runtimeLock`.
+- Freeing a buffer object, or a client closing, first drains the queue.
+
+libdrm asks at open whether chains are queued; `B2L_DRM_SYNC=1` keeps a
+process synchronous. In the queued mode:
+
+- A sync object that a submit signals is PENDING on its number. Waits,
+  queries and sync-file exports ask the kernel and never answer "done"
+  early. The Scion port saw GPU faults when its shim did.
+- `WAIT_BO` waits for every chain submitted so far, by its absolute
+  deadline (0: only ask).
+- Metal still settles at the end of each command buffer. What is gained is
+  the encoding that no longer stops at every flush.
+
+The build also drops `-mstrict-align` and
+`-mllvm -aarch64-enable-ldst-opt=false`. Every buffer-object page lies in
+the DRAM span (0 of 123,868 outside), so XNU maps them Normal non-cacheable,
+where unaligned and paired accesses are legal. `b2l_memset.c` stays for
+now.
+
+### Boot 98 (build 92): queued chains, smoother; widgets at a struct phi
+
+The user found the phone smoother. No alignment fault appeared with
+`-mstrict-align` and the pair-pass flag gone, and the library shrank from
+17.0 to 15.9 MB. The queue held at most one chain waiting at once.
+
+Panfrost's `draw_vbo` still took 6 to 8 s per 600 command buffers, about
+0.13 ms a draw against 0.21 ms before. One reason: `WAIT_BO` waited for
+every chain queued, whatever the buffer. It now waits for the last chain
+whose submit named the buffer (`bo_handles`), as Linux's reservation
+objects do, and a buffer no queued chain names costs no system call.
+
+The status bar's clock and battery percentage still showed glitches. At
+most 33 textures on buffers were used per command buffer and none went past
+the limit, so the remaining cause lies elsewhere.
+
+WidgetRenderer's `uber_fragment` now stops at "a phi of a struct". A phi of
+a struct or an array becomes a tree of registers, one per member that is a
+number. The tree is read back where the phi stands and stored member by
+member on each edge. A member that is a pointer is refused by name, and so
+is a tree of more than 256 registers.
+
+### Boot 99 (build 93): streaks from NoCopy copies; widgets waiting on a handler
+
+The user's screenshots showed the status bar's clock glitching almost every
+time the Control Center opened or closed, and Settings' labels with streaks
+and stale text after scrolling down and back up. These images are drawn with
+the CPU by other processes (SpringBoard, Settings) and reach backboardd as
+`newBufferWithBytesNoCopy` buffers with textures on them. The log said it
+once: "newBufferWithBytesNoCopy: copied, not shared". The bytes were copied
+when the buffer was made, so the GPU showed rows from before and after a
+drawing, and never the next drawing.
+
+From build 94 (libb2l-mesa API version 5, `buffer_share`), the caller's
+memory is the buffer's contents: the CPU reads and writes it there, and the
+GPU's copy is brought in step before each command buffer that binds the
+buffer, copies from it or draws with it as an index buffer. The copy is made
+only when the bytes differ; the log counts refreshes and unchanged buffers.
+
+The widgets were white again, and the Control Center had nothing new.
+WidgetRenderer asked `-newFunctionWithDescriptor:completionHandler:` and got
+the "not implemented" stand-in, which returns nothing: the uber pipeline was
+made, and nothing it needed after came. Build 94 answers it and
+`-newFunctionWithName:constantValues:completionHandler:`, calling the
+handler before returning, as Metal allows.
+
+### Boot 100 (build 94): widgets drawn black; use counts not kept
+
+The widgets were white at first and then black. RenderBox now made its
+pipelines: `uber_vertex` with `uber_fragment` (2,266 and 6,313 NIR
+instructions; Panfrost took 4.3 s) and `plane__vertex` with
+`plane_color_fragment`. Its "RBLayer" command buffers ran in 1 to 4 ms each.
+So the widgets are drawn, and what they draw is zero. From round 101 the
+first eight "RBLayer" encoders a process are traced like Core Animation's
+(the "ca:" lines: pipelines, buffers with their bytes, textures, draws).
+For eight traced command buffers, five pixels of the first colour target
+(the middle and near the corners) are read back once the work is done.
+
+The clock still glitched. No IOSurface shadow was used, and the GPU driver
+already cleans a surface's CPU lines before each job when its seed moved.
+GPU caches are cleaned and invalidated at each job's start and end. What was
+missing: the kernel kept no use counts. IOSurfaceIncrementUseCount and
+DecrementUseCount (traps 0 and 1) answered success and did nothing, so
+every surface looked free to the process drawing it. Core Animation reuses
+a backing store's buffer that is not in use, so SpringBoard could draw the
+clock into a buffer backboardd was still showing. Traps 8 and 9 (chronod,
+backboardd) were refused without a trace.
+
+From round 101 the kernel counts uses per surface and logs the first 48
+changes. Traps 6 to 9 log their arguments and are refused. Where iOS's
+library reads "in use" is not known yet: the cache's export trie is not in
+the local subcaches. So every process that opens the Metal device logs the
+first 24 instructions of `IOSurfaceIsInUse`, `IOSurfaceGetUseCount` and
+`IOSurfaceIncrementUseCount`, and the library's answers around one increment
+on a 16x16 test surface.
+
+### Boot 101 (build 95): where iOS reads "in use"; widgets discard
+
+The probe gave the first instructions of `IOSurfaceIsInUse`. In the local
+23G90 cache they read like this:
+
+- `IOSurfaceIsInUse` loads the object's client and branches to
+  `IOSurfaceClientIsInUse`.
+- `IOSurfaceClientIsInUse` returns whether the u64 at **+0x18 of the shared
+  state page** is not zero. It finds the page through the client, at +0x78.
+- `IncrementUseCount` and `DecrementUseCount` keep each process's own count
+  (a u64 at client + 8: category 0 in the low half, category 1 in the high
+  half). They call trap 0 or 1 only when that count goes from 0 to 1 or
+  back.
+- `GetUseCount` returns that local count.
+
+So the kernel counted (1 after an increment), but `IsInUse` still answered
+0. From round 102 the kernel keeps the shared word: the processes holding
+the surface, category 0 in the low half and category 1 in the high half. A
+client that goes takes its counts with it.
+
+Traps 8 (an id and a user pointer) and 9 (an id and flags 0x1, 0x40,
+0x20000 or 0x3fffff) come from chronod and backboardd and are still
+refused.
+
+The widget pixels: after the first two "RBLayer" command buffers, the
+first colour target held only its clear colour (opaque black). The pass has
+three colour targets:
+
+- 0: BGRA8, cleared;
+- 1: RG16Float, don't care;
+- 2: BGRA8, don't care.
+
+`uber_fragment` writes all three outputs, reads all three back (framebuffer
+fetch) and has three discards. A width of 0 is derived from the attachments
+correctly. From round 102, targets 1 and 2 are read back too.
+
+### Boot 102 (build 96): "in use" answered; the widgets' targets stay empty
+
+`IOSurfaceIsInUse` answered 1 after an increment and 0 after the decrement
+in backboardd, chronod and WidgetRenderer. backboardd and SpringBoard took
+use counts on the surfaces they hold. Nothing crashed.
+
+The widgets' first colour target held only its clear colour after the
+first two "RBLayer" command buffers, and targets 1 (RG16Float) and 2
+(BGRA8) stayed zero. So `uber_fragment` wrote nothing anywhere. The
+pipeline does pass all three targets' formats and blend states to Gallium
+(`max_rt`, per-target blend), so that is not the cause.
+
+### Round 104, a test: uber_fragment without its discards
+
+The translator turns `air.discard_fragment` into `nir_demote`. With the boot
+argument `b2l_nodemote=FUNCTION` (the loader passes `uber_fragment` for this
+round), b2l-metal sets `B2L_AIR_NODEMOTE` before the device opens. The
+translator then skips that one function's discards, and the translation's
+key gets a salt ("b2l:nodemote"), so neither the memory cache nor the disk
+cache gives back the old translation. If the widgets then show something
+(not necessarily right), the discards are what blanks them. This is a test,
+not a fix.
+
+### Boot 121 (build 114, iOS 27): the black widgets explained, and round 122
+
+**Constant buffers.** Metal lets one begin at any multiple of 4. Panfrost puts the address in a
+descriptor of the Mali-G76 whose low 4 bits do not exist, so a binding at byte 1836 was read from
+byte 1824 on. The values Panfrost pushes itself (fixed offsets, the first few) came from the
+right place, which is why shaders saw part of their data right and the search for a discard
+(rounds 102 to 104) led nowhere. Core Animation packs its data by 16 and never met it; RenderBox
+packs by 4. A binding at such an offset now gets a copy that begins at a multiple of 16: the bytes
+the shader reads where they are fixed, else a window of 128 KB shared by the command buffer's
+other bindings with the same low bits. A command that writes a buffer makes the copies old.
+
+**Samples.** `MTLStoreActionMultisampleResolve` did nothing. Maps and Weather draw everything
+with 4 samples, so what they showed was never written. A Gallium blit from 4 samples to 1 does it
+at the end of the pass; depth and stencil take sample 0, Metal's default.
+
+**Families.** `supportsFamily:` gives the answer of Metal's own class, and Apple 2 to Metal
+Performance Shaders alone: it aborts the program on a device without it. (Round 122 said no to
+Apple 1 as well, which made everything slower: corrected in round 124.)
+
+**Smaller:** depth bias (API 8), clip distances as planes of the rasterizer, ETC2, EAC and ASTC
+textures, `setScissorRects:count:`.
+
+**Translator.** Arrays of textures and samplers as one argument, with a constant index; a `memcpy`
+of them into a local; `[[clip_distance]]` up to 8; `median3`; arguments and results behind a
+function constant that is false, of any kind, argument buffers included; and constants followed
+through `select`, `&&`, `||` and phis, so a branch on a function constant is decided even when LLVM
+hid it. Still refused: argument buffers with inline constants or with sets inside them (the
+particles of Weather's rain and snow), imageblocks that are really used, and shaders that choose
+a texture at run time.
+
+## Round 124: pipeline libraries, two-plane surfaces, what a frame costs
+
+**Pipeline libraries** (`newPipelineLibraryWithFilePath:error:`): a folder with a description
+of the states and one file of compiled shaders per Apple chip. Metal's own code opens it, asks
+this device for `targetDeviceInfo` (the chip's name at 0x10, the version at 8: `g17p`, and the
+version the file itself gives), never uses the compiled shaders, and comes back for the library,
+the functions (`newFunctionWithName:constantValues:functionCache:error:`) and the states. The
+shaders of ActivityRings, PencilKit, StickerKit, SiriUICore and TextInputUI call nothing the
+translator does not know.
+
+**Command buffers** have `presentDrawable:`, `presentDrawable:atTime:`,
+`presentDrawable:afterMinimumDuration:` and a `userDictionary`; the device has
+`newCommandQueueWithDescriptor:`.
+
+**Extended-range formats** (552 to 555): the device says no to them, a `CAMetalLayer` given one
+takes the eight-bit format of the same kind, and a texture or a state of one is drawn as that.
+Only as render targets: what the CPU writes in such a format would be read wrong.
+
+**Surfaces with rows the Mali cannot use** get a shadow per plane now, and a shadow still in use
+is filled again when the CPU has written the surface since (its seed moved): a video keeps its
+textures and changes what is in them.
+
+**Where a frame's time goes** (boot 123, backboardd, 600 command buffers): encoding 16.9 s, of it
+15.1 s in Panfrost's `draw_vbo`, waiting for the GPU 2.3 s. A millisecond a draw was the unmapping
+of freed memory, which waited for the GPU's queue. Command buffers still wait for the GPU at
+commit; that is 4 ms a frame and can stay.

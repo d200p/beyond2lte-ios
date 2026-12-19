@@ -109,6 +109,38 @@ def_const(nir_def *def, nir_const_value out[NIR_MAX_VEC_COMPONENTS],
       return false;
 
    nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
+
+   /* S10 port (round 122): an operation one operand decides. `a || b` is
+    * `select i1 a, i1 true, i1 b` in LLVM, so with `a` a function constant the
+    * answer is known and `b` need not be (MPS's lanczos kernels: "not lossy, or
+    * outside the rectangle" guards the whole imageblock path). */
+   if (def->num_components == 1 && alu->op == nir_op_bcsel) {
+      nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+      if (!def_const(alu->src[0].src.ssa, v, depth - 1, float_controls))
+         return false;
+      const unsigned k = nir_const_value_as_bool(v[alu->src[0].swizzle[0]],
+                                                 alu->src[0].src.ssa->bit_size) ? 1 : 2;
+      if (!def_const(alu->src[k].src.ssa, v, depth - 1, float_controls))
+         return false;
+      const nir_const_value taken = v[alu->src[k].swizzle[0]];
+      memset(out, 0, sizeof(nir_const_value) * NIR_MAX_VEC_COMPONENTS);
+      out[0] = taken;
+      return true;
+   }
+   if (def->num_components == 1 && def->bit_size == 1 &&
+       (alu->op == nir_op_iand || alu->op == nir_op_ior)) {
+      for (unsigned i = 0; i < 2; i++) {
+         nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+         if (def_const(alu->src[i].src.ssa, v, depth - 1, float_controls) &&
+             v[alu->src[i].swizzle[0]].b == (alu->op == nir_op_ior)) {
+            const nir_const_value decides = v[alu->src[i].swizzle[0]];
+            memset(out, 0, sizeof(nir_const_value) * NIR_MAX_VEC_COMPONENTS);
+            out[0] = decides;
+            return true;
+         }
+      }
+   }
+
    const nir_op_info *info = &nir_op_infos[alu->op];
    nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
    nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
@@ -311,6 +343,9 @@ slot_at_const(struct air_ctx *c, const struct air_val *v, unsigned *index,
  * Levels that nothing has written yet are made here rather than refused, for
  * the reason agg_slot gives: an aggregate whose every field is NONE *is* the
  * undef of that type, so building one changes no value.
+ *
+ * S10 port (round 122): `want` NULL is whatever pointer starts at that byte, for
+ * a copy that has no type of its own (air_copy_handles).
  */
 static struct air_val **
 slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *want)
@@ -322,7 +357,7 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
     * is here so that a cyclic or malformed type cannot spin.
     */
    for (unsigned depth = 0; depth < 32; depth++) {
-      if (t && t == want && off == 0)
+      if (t && off == 0 && (want ? t == want : t->kind == AIR_TYPE_POINTER))
          return cell;
       if (!t)
          return NULL;
@@ -368,6 +403,58 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
    return NULL;
 }
 
+
+/* S10 port (round 122): the texture or sampler at a byte of an argument that is
+ * an ARRAY of them (air_ptr.handles). The handles are the runtime's and have no
+ * bytes here, but a constant offset names one of them, and that is a binding. */
+static struct air_val *
+handle_at(struct air_ctx *c, const struct air_ptr *p, uint64_t more)
+{
+   uint64_t off = more;
+   if (p->offset) {
+      if (!nir_src_is_const(nir_src_for_ssa(p->offset))) {
+         air_error(c, "instruction: a texture chosen at run time from an array of them");
+         return NULL;
+      }
+      off += nir_src_as_uint(nir_src_for_ssa(p->offset));
+   }
+   if (off % 8 || off / 8 >= MAX2(p->handles, 1)) {
+      air_error(c, "instruction: byte %u of an array of %u textures", (unsigned)off,
+                MAX2(p->handles, 1));
+      return NULL;
+   }
+   struct air_ptr one = *p;
+   one.binding += (unsigned)(off / 8);
+   one.handles = 1;
+   one.offset = NULL;
+   return air_val_ptr(c, one);
+}
+
+/* S10 port (round 122): a memcpy out of an array of textures. Photos' one
+ * fragment shader (Tungsten's fragment_main) copies two such arrays into a local
+ * struct first thing, for effects that most pictures do not have. The local holds
+ * pointers, so it is a slot, and each handle goes to the member it lands on. */
+bool
+air_copy_handles(struct air_ctx *c, const struct air_val *dst, const struct air_val *src,
+                 uint64_t bytes)
+{
+   unsigned slot;
+   uint64_t off;
+   if (bytes % 8 || !slot_at_const(c, dst, &slot, &off) || c->slots[slot].init)
+      return air_error(c, "intrinsic: memcpy of textures to something that is not a local "
+                          "that holds them");
+   for (uint64_t at = 0; at < bytes; at += 8) {
+      struct air_val *one = handle_at(c, &src->ptr, at);
+      struct air_val **cell = one ? slot_cell(c, slot, off + at, NULL) : NULL;
+      if (!one)
+         return false;
+      if (!cell)
+         return air_error(c, "intrinsic: memcpy of a texture to byte %u of a local, which "
+                             "holds no pointer there", (unsigned)(off + at));
+      *cell = one;
+   }
+   return true;
+}
 
 /* -- values ------------------------------------------------------------- */
 
@@ -1250,6 +1337,23 @@ md_key_int(const struct air_md *node, const char *key, uint64_t *out)
    return i >= 0 && md_int(node, i + 1, out);
 }
 
+static bool static_init_value(struct air_ctx *c, const struct air_global *g, uint64_t *out);
+
+/* S10 port (iOS 27): an integer of the metadata that Metal may leave to the
+ * pipeline. `[[color(expression)]]` of a function constant is not a number in the
+ * module but `ptr @__metal_implicit_attr_int_expr_N`, a variable that the module's
+ * air.static_init computes. */
+static bool
+md_attr_int(struct air_ctx *c, const struct air_md *node, unsigned i, uint64_t *out)
+{
+   if (md_int(node, i, out))
+      return true;
+   if (!node || i >= node->num_ops || !node->ops[i] || node->ops[i]->kind != AIR_MD_VALUE ||
+       node->ops[i]->value->kind != AIR_VALUE_GLOBAL)
+      return false;
+   return static_init_value(c, (const struct air_global *)node->ops[i]->value, out);
+}
+
 /* the operand after the key, when it is a nested node: the shape Apple uses for
  * a key whose value is itself a list, as `air.function_constant` is
  * (`!{ptr @__metal_implicit_fc_pred_6, !"bool", !"vtx_attr_has_texcoords"}`)
@@ -1278,6 +1382,17 @@ named_md(const struct air_module *m, const char *name)
       if (!strcmp(m->named_md[i].name, name))
          return &m->named_md[i];
    return NULL;
+}
+
+/* S10 port (iOS 27): whether the pipeline's constants leave an argument out:
+ * `[[function_constant(predicate)]]`, `!{ptr @__metal_implicit_fc_pred_5, ...}`,
+ * with a predicate that is false. An unknown predicate leaves nothing out. */
+static bool
+md_gated_off(struct air_ctx *c, const struct air_md *node)
+{
+   const struct air_md *fc = md_key_node(node, "air.function_constant");
+   uint64_t on;
+   return fc && md_attr_int(c, fc, 0, &on) && !on;
 }
 
 /* -- stage -------------------------------------------------------------- */
@@ -1453,7 +1568,7 @@ enum air_sysval {
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
-   AIR_SV_SIMDS_PER_TG,
+   AIR_SV_SIMDS_PER_TG, AIR_SV_AMPLIFICATION_ID, AIR_SV_AMPLIFICATION_COUNT,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1480,6 +1595,9 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
     * CS_MiniClusterCompaction take it as an input) */
    { "air.thread_execution_width", AIR_SV_SIMD_WIDTH },
    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
+   /* vertex amplification, which the device has one of (Weather's map, boot 121) */
+   { "air.amplification_id", AIR_SV_AMPLIFICATION_ID },
+   { "air.amplification_count", AIR_SV_AMPLIFICATION_COUNT },
 };
 
 static nir_def *
@@ -1513,6 +1631,8 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
    case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   case AIR_SV_AMPLIFICATION_ID: return nir_imm_int(&c->b, 0);
+   case AIR_SV_AMPLIFICATION_COUNT: return nir_imm_int(&c->b, 1);
    }
    return NULL;
 }
@@ -2324,6 +2444,38 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    return air_val_ptr(c, p);
 }
 
+/* S10 port (round 122): the value of an argument this pipeline does not have,
+ * of any type: zero for a number (a read that was not folded away must not be
+ * undef), a tree of them for a struct or an array, and no pointer at all. */
+static struct air_val *
+absent_val(struct air_ctx *c, const struct air_type *t, unsigned depth)
+{
+   if (t && depth && (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY)) {
+      const unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)MIN2(t->count, 4096);
+      struct air_val *v = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++)
+         v->elems[i] = absent_val(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, depth - 1);
+      return v;
+   }
+   if (!t || t->kind == AIR_TYPE_POINTER || t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      struct air_ptr none = { .class = AIR_PTR_NONE, .pointee = t ? t->elem : NULL };
+      return air_val_ptr(c, none);
+   }
+   return air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t), air_nir_bit_size(c, t)));
+}
+
+/* S10 port (round 122): `array<texture2d<half>, 3> t [[texture(8)]]` is ONE
+ * argument of three textures, !"air.location_index", i32 8, i32 3. */
+static unsigned
+location_count(const struct air_md *node)
+{
+   const int i = md_key(node, "air.location_index");
+   uint64_t n = 1;
+   if (i < 0 || !md_int(node, (unsigned)i + 2, &n) || n < 1)
+      return 1;
+   return (unsigned)MIN2(n, 128);
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -2379,8 +2531,15 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
-   if (md_key(node, "air.indirect_buffer") >= 0)
+   if (md_key(node, "air.indirect_buffer") >= 0) {
+      /* S10 port (round 122): a set of resources this pipeline does not have
+       * has no members to read, and must not be refused for their kinds. */
+      if (md_gated_off(c, node)) {
+         c->params[param] = absent_val(c, t, 16);
+         return true;
+      }
       return translate_argument_buffer(c, node, param);
+   }
 
    if (md_key(node, "air.texture") >= 0) {
       uint64_t index = 0;
@@ -2395,9 +2554,12 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          .class = AIR_PTR_TEXTURE,
          .binding = index,
          .is_image = write,
+         .handles = location_count(node),
       };
-      add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
-                   sample || read, write, param, node);
+      /* every texture of an array of them is one the pipeline binds */
+      for (unsigned i = 0; i < p.handles; i++)
+         add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + i, 0,
+                      sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -2405,8 +2567,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    if (md_key(node, "air.sampler") >= 0) {
       uint64_t index = 0;
       md_key_int(node, "air.location_index", &index);
-      struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
-      add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
+      struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index,
+                           .handles = location_count(node) };
+      for (unsigned i = 0; i < p.handles; i++)
+         add_resource(c, AIR_RESOURCE_SAMPLER, index + i, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -2593,8 +2757,17 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
                                                      air_nir_bit_size(c, t)));
          return true;
       }
+      /* S10 port (iOS 27): nor must one that this pipeline does not have. Every
+       * fragment shader of RenderBox declares the destination it would blend
+       * with by hand, behind a bit of its state. The body reads it only behind
+       * the same bit; zero, and not undef, for a read that is not folded away. */
+      if (md_gated_off(c, node)) {
+         c->params[param] = air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t),
+                                                        air_nir_bit_size(c, t)));
+         return true;
+      }
       uint64_t n = 0;
-      if (!md_int(node, rt_in + 1, &n))
+      if (!md_attr_int(c, node, rt_in + 1, &n))
          return air_error(c, "interface: an air.render_target input without a target");
       if (n >= MAX_DRAW_BUFFERS)
          return air_error(c, "interface: air.render_target input %u", (unsigned)n);
@@ -2696,6 +2869,25 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
+   /* S10 port, boot 97: A VISIBLE FUNCTION TABLE. RenderBox's uber_fragment (the
+    * widgets and the Control Center's controls) takes one, `custom_fn`, for custom
+    * effects through Metal function pointers, and only when the function-constant
+    * predicate has_function_table is true. This frontend cannot call through a
+    * table, but the parameter costs nothing until a call reads it: when the
+    * predicate is false the block that calls is never entered (translate_body
+    * follows the folded branch) and the shader is whole; when it is true, the
+    * call itself is refused where it is made ("a call through a pointer"), which
+    * names the real reason. So the table is a value nobody may use.
+    */
+   if (md_key(node, "air.visible_function_table") >= 0) {
+      const char *vft = md_key_str(node, "air.arg_name");
+      air_note(c, "the visible function table %s is taken as absent: a call through it "
+                  "is refused where it is made", vft ? vft : "(unnamed)");
+      c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),
+                                                  air_nir_bit_size(c, t)));
+      return true;
+   }
+
    /* the one thing left that is not an error: an argument nothing reads */
    if (md_key(node, "air.arg_unused") >= 0) {
       c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),
@@ -2703,11 +2895,23 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
-   for (unsigned i = 0; i < node->num_ops; i++) {
-      const char *s = md_str(node, i);
-      if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
-          strcmp(s, "air.arg_type_name"))
-         return air_error(c, "interface: input %s", s);
+   /* S10 port (round 122): an input this frontend has no form for, behind a
+    * function constant that is false, is an argument the pipeline does not have.
+    * Eight of the map's fragment shaders (Textured::texture_blend_fragment) take
+    * the tile's `[[imageblock_data]]` so, for a kind of blending that is off. */
+   if (md_gated_off(c, node)) {
+      c->params[param] = absent_val(c, t, 16);
+      return true;
+   }
+
+   /* the KEY in the message is the one that names the input, not the gate */
+   for (unsigned pass = 0; pass < 2; pass++) {
+      for (unsigned i = 0; i < node->num_ops; i++) {
+         const char *s = md_str(node, i);
+         if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
+             strcmp(s, "air.arg_type_name") && (pass || strcmp(s, "air.function_constant")))
+            return air_error(c, "interface: input %s", s);
+      }
    }
    return air_error(c, "interface: an input with no key this translator knows");
 }
@@ -2719,11 +2923,25 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    unsigned location = ~0u, index = 0;
    const char *name = md_key_str(node, "air.arg_name");
 
+   /* S10 port (round 122): a result behind a function constant that is false is
+    * not written, whatever it is. A varying keeps its turn in the numbering. */
+   if (md_gated_off(c, node)) {
+      if (md_key(node, "air.vertex_output") >= 0)
+         (*next_varying)++;
+      c->outputs[field].absent = true;
+      return true;
+   }
+
    int rt = md_key(node, "air.render_target");
    if (rt >= 0) {
       uint64_t n = 0, dual = 0;
-      md_int(node, rt + 1, &n);
-      md_int(node, rt + 2, &dual);
+      /* S10 port (iOS 27): said when it cannot be read; it was 0 in silence. */
+      if (!md_attr_int(c, node, rt + 1, &n))
+         air_note(c, "the render target of %s cannot be read, and is taken as 0",
+                  name ? name : "a result");
+      md_attr_int(c, node, rt + 2, &dual);
+      if (n >= MAX_DRAW_BUFFERS)
+         return air_error(c, "interface: air.render_target output %u", (unsigned)n);
       location = FRAG_RESULT_DATA0 + n;
       index = dual;
       c->info->num_render_targets = MAX2(c->info->num_render_targets, n + 1);
@@ -2743,7 +2961,31 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    } else if (md_key(node, "air.point_size") >= 0) {
       location = VARYING_SLOT_PSIZ;
    } else if (md_key(node, "air.clip_distance") >= 0) {
-      location = VARYING_SLOT_CLIP_DIST0;
+      /* S10 port (round 122): `float clipDistance [[clip_distance]] [N]`. NIR's
+       * form for a driver without compact arrays is one vec4 for planes 0-3 and
+       * a second for 4-7, and Panfrost's fragment shaders drop what is behind a
+       * plane from the same two (nir_lower_clip_fs, by the rasterizer's
+       * clip_plane_enable, which b2l_mtl.c sets from clip_distance_array_size).
+       * The map's terrain and roads (DaVinci::elevatedFill_vertex and
+       * elevatedStrokeWithDistance_vertex) were refused for it. */
+      const unsigned planes = t->kind == AIR_TYPE_ARRAY ? (unsigned)MIN2(t->count, 9) : 1;
+      const struct air_type *ct = t->kind == AIR_TYPE_ARRAY ? t->elem : t;
+      if (!planes || planes > 8 || !ct || !air_type_is_float(ct))
+         return air_error(c, "interface: an output (%s) of %u clip distances",
+                          name ? name : "unnamed", planes);
+      for (unsigned i = 0; i < (planes > 4 ? 2 : 1); i++) {
+         nir_variable *v = nir_variable_create(c->nir, nir_var_shader_out, glsl_vec4_type(),
+                                               name ? name : "clip_distance");
+         v->data.location = VARYING_SLOT_CLIP_DIST0 + i;
+         v->data.driver_location = c->nir->num_outputs++;
+         if (i)
+            c->outputs[field].var2 = v;
+         else
+            c->outputs[field].var = v;
+      }
+      c->outputs[field].location = VARYING_SLOT_CLIP_DIST0;
+      c->nir->info.clip_distance_array_size = planes;
+      return true;
    } else if (md_key(node, "air.render_target_array_index") >= 0) {
       location = VARYING_SLOT_LAYER;
    } else if (md_key(node, "air.viewport_array_index") >= 0) {
@@ -2753,11 +2995,13 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location,
                   air_nir_components(t), node);
    } else {
-      for (unsigned i = 0; i < node->num_ops; i++) {
-         const char *s = md_str(node, i);
-         if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
-             strcmp(s, "air.arg_type_name"))
-            return air_error(c, "interface: output %s", s);
+      for (unsigned pass = 0; pass < 2; pass++) {
+         for (unsigned i = 0; i < node->num_ops; i++) {
+            const char *s = md_str(node, i);
+            if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
+                strcmp(s, "air.arg_type_name") && (pass || strcmp(s, "air.function_constant")))
+               return air_error(c, "interface: output %s", s);
+         }
       }
       return air_error(c, "interface: an output with no key this translator knows");
    }
@@ -3713,6 +3957,15 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          air_set(c, &in->base, res);
          return true;
       }
+      /* S10 port (round 122): one texture of an argument that is an array of them */
+      if ((p->ptr.class == AIR_PTR_TEXTURE || p->ptr.class == AIR_PTR_SAMPLER) &&
+          in->base.type->kind == AIR_TYPE_POINTER) {
+         struct air_val *one = handle_at(c, &p->ptr, 0);
+         if (!one)
+            return false;
+         air_set(c, &in->base, one);
+         return true;
+      }
       nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
       if (!res)
          return false;
@@ -3830,6 +4083,25 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+/* S10 port (round 122): the planes of one [[clip_distance]] result, a number or
+ * an array of them, in the one or two vec4 translate_output declared. A plane
+ * nothing wrote is zero, which is on the side that stays. */
+static void
+store_clip_distances(struct air_ctx *c, unsigned field, const struct air_val *v)
+{
+   nir_def *plane[8];
+   for (unsigned i = 0; i < 8; i++) {
+      const struct air_val *e = !v ? NULL :
+         v->kind == AIR_VAL_AGG ? (i < v->num_elems ? v->elems[i] : NULL) :
+         i == 0 ? v : NULL;
+      plane[i] = !e || e->kind != AIR_VAL_SSA ? nir_imm_float(&c->b, 0.0f) :
+         e->def->bit_size == 32 ? e->def : nir_f2f32(&c->b, e->def);
+   }
+   nir_store_var(&c->b, c->outputs[field].var, nir_vec(&c->b, plane, 4), 0xf);
+   if (c->outputs[field].var2)
+      nir_store_var(&c->b, c->outputs[field].var2, nir_vec(&c->b, plane + 4, 4), 0xf);
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -3881,8 +4153,15 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       if (v->kind != AIR_VAL_AGG || v->num_elems != rt->num_members)
          return air_error(c, "instruction: a returned struct that was never built");
       for (unsigned i = 0; i < v->num_elems; i++) {
+         if (c->outputs[i].absent)
+            continue;
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
+         if (c->outputs[i].location == VARYING_SLOT_CLIP_DIST0 &&
+             c->nir->info.stage == MESA_SHADER_VERTEX) {
+            store_clip_distances(c, i, v->elems[i]);
+            continue;
+         }
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
             continue; /* a field left undef is a target nothing writes */
          nir_def *d = v->elems[i]->def;
@@ -3895,6 +4174,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
    }
    if (v->kind != AIR_VAL_SSA)
       return air_error(c, "instruction: a returned value that is not a number");
+   if (c->num_outputs && c->outputs[0].absent)
+      return true;
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
    nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
@@ -4012,10 +4293,16 @@ type_leaves(struct air_ctx *c, const struct air_type *t,
       }
       return true;
    }
-   if (t->kind != AIR_TYPE_VECTOR && t->kind != AIR_TYPE_INT && !air_type_is_float(t))
-      return air_error(c, "intrinsic: a call passing %s inside a value, which is not a "
-                          "number a parameter can carry",
-                       t->kind == AIR_TYPE_POINTER ? "a pointer" : "a type of no size");
+   /* S10 port (iOS 27): a pointer that comes here is one this frontend holds as a
+    * VALUE, because the resolved ones are bound and take no parameter: the visible
+    * function table, taken as absent (translate_input), which iOS 27's uber_fragment
+    * hands on to composite_color. It is passed as the undef it is. Whatever reads
+    * through it there is refused as it is in the entry point: val_leaves refuses a
+    * resolved pointer in its place, and a value is not a pointer to load from. */
+   if (t->kind != AIR_TYPE_VECTOR && t->kind != AIR_TYPE_INT && !air_type_is_float(t) &&
+       t->kind != AIR_TYPE_POINTER)
+      return air_error(c, "intrinsic: a call passing a type of no size inside a value, "
+                          "which is not a number a parameter can carry");
    if (*n >= AIR_MAX_ARG_LEAVES)
       return air_error(c, "intrinsic: a call passing a value of more than %u numbers",
                        AIR_MAX_ARG_LEAVES);
@@ -4656,6 +4943,39 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    return ok ? fn : NULL;
 }
 
+/* S10 port (iOS 27): a call of a VISIBLE FUNCTION REFERENCE, a function this
+ * module only declares (section "air.externally_defined") and the pipeline links.
+ *
+ * In iOS 26's RenderBox four shaders had one (custom_fn). In iOS 27's the code
+ * every fragment shader composites through has one, custom_blend, behind a bit of
+ * the shader's state: 34 of its 58 fragment functions, the ones that draw widgets
+ * and controls. The state is a function constant, but it reaches that code as an
+ * argument of a function translated on its own, so the branch does not fold here
+ * and the call is met whether or not a pipeline has a custom blend.
+ *
+ * Nothing links functions here, so the call answers its colour argument, the
+ * first one of the type it returns: the source as it is, which is what drawing
+ * without a custom effect or blend gives. The note says so.
+ */
+static bool
+unlinked_visible_call(struct air_ctx *c, const struct air_inst *in,
+                      const struct air_function *f, const char *name)
+{
+   const struct air_type *rt = f->fn_type ? f->fn_type->elem : NULL;   /* the return type */
+   for (unsigned i = 0; i < f->num_args; i++) {
+      if (!rt || in->operands[i + 1]->type != rt)
+         continue;
+      nir_def *v = air_get_ssa(c, in->operands[i + 1]);
+      if (!v)
+         return false;
+      air_note(c, "%s is not linked: a call of it answers its argument %u", name, i);
+      air_set(c, &in->base, air_val_ssa(c, v));
+      return true;
+   }
+   return air_error(c, "intrinsic: a call of %s, which the pipeline links, with no argument "
+                       "of the type it returns", name);
+}
+
 /* A call of a function this module defines. The callee is translated as a
  * nir_function (above) and the call becomes a nir_call, which
  * nir_inline_functions folds in after the whole shader is translated.
@@ -4684,6 +5004,9 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (in->num_operands - 1 != f->num_args)
       return air_error(c, "intrinsic: a call of %s with %u arguments, wanting %u", name,
                        in->num_operands - 1, f->num_args);
+
+   if (f->is_declaration && f->section && !strcmp(f->section, "air.externally_defined"))
+      return unlinked_visible_call(c, in, f, name);
 
    /* resolved in the CALLER's value map, which is the live one here */
    struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *,
@@ -5444,6 +5767,43 @@ undef_operand(const struct air_value *v)
    return k == AIR_CONST_UNDEF || k == AIR_CONST_POISON;
 }
 
+/* S10 port (round 122): an integer phi whose every edge that exists brings the
+ * same constant. LLVM makes one when a function constant is read on two paths
+ * (MPS's lanczos kernels read isLossyCompressed before the loop and beside it);
+ * read back from its register it decided nothing, and the branch on it led into
+ * code for a tile this GPU does not have. `position` is each block's place in
+ * the walk: an edge from a block not walked yet is a loop's, and answers no. */
+static bool
+constant_phi(struct air_ctx *c, const struct air_inst *in, const bool *live, const int *taken_succ,
+             const unsigned *position, unsigned my_block, uint64_t *value)
+{
+   if (in->base.type->kind != AIR_TYPE_INT || air_nir_components(in->base.type) != 1)
+      return false;
+   bool any = false;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k])
+         return false;
+      const unsigned from = in->targets[k]->index;
+      if (position[from] == ~0u)
+         continue;   /* the entry cannot reach it */
+      if (position[from] >= position[my_block])
+         return false;
+      if (!live[from] || (taken_succ[from] >= 0 && taken_succ[from] != (int)my_block) ||
+          undef_operand(in->operands[k]))
+         continue;
+      if (!in->operands[k] || (in->operands[k]->kind != AIR_VALUE_CONSTANT &&
+                               !_mesa_hash_table_search(c->values, in->operands[k])))
+         return false;
+      uint64_t v;
+      nir_def *def = air_get_ssa(c, in->operands[k]);
+      if (!uint_const(c, def, &v) || (any && v != *value))
+         return false;
+      *value = v;
+      any = true;
+   }
+   return any;
+}
+
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
                     const int *taken_succ, unsigned my_block)
@@ -5516,6 +5876,74 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
    return true;
 }
 
+/* S10 port, boot 98: A PHI OF AN AGGREGATE. RenderBox's uber_fragment (the
+ * widgets, the Control Center's controls) carries a struct across an edge. A
+ * struct is a tree of values here and never one NIR value, so its phi is a tree
+ * of registers, one per member that is a number: read back as a tree where the
+ * phi stands, and stored member by member at the end of each predecessor. A
+ * member that is a pointer has no register (a pointer is a resolution, not
+ * bits), and is refused by name. Arrays are the same with `count` members; a
+ * tree of more than 256 registers is refused rather than built.
+ */
+static struct air_val *
+phi_reg_tree(struct air_ctx *c, nir_builder *entry, const struct air_type *t, unsigned *budget)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      const unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
+      struct air_val *agg = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++) {
+         agg->elems[i] = phi_reg_tree(c, entry, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, budget);
+         if (!agg->elems[i])
+            return NULL;
+      }
+      return agg;
+   }
+   if (t->kind == AIR_TYPE_POINTER) {
+      air_error(c, "instruction: a phi of a struct that holds a pointer, which has no register");
+      return NULL;
+   }
+   if (*budget == 0) {
+      air_error(c, "instruction: a phi of an aggregate of more than 256 members");
+      return NULL;
+   }
+   (*budget)--;
+   return air_val_ssa(c, nir_decl_reg(entry, air_nir_components(t), air_narrow_bits(c, t), 0));
+}
+
+static struct air_val *
+phi_load_tree(struct air_ctx *c, const struct air_val *regs)
+{
+   if (regs->kind != AIR_VAL_AGG)
+      return air_val_ssa(c, nir_load_reg(&c->b, regs->def));
+   struct air_val *agg = air_val_agg(c, regs->num_elems);
+   for (unsigned i = 0; i < regs->num_elems; i++)
+      agg->elems[i] = phi_load_tree(c, regs->elems[i]);
+   return agg;
+}
+
+static bool
+phi_store_tree(struct air_ctx *c, const struct air_val *regs, const struct air_val *v)
+{
+   if (!v)
+      return false;
+   if (regs->kind == AIR_VAL_AGG) {
+      if (v->kind != AIR_VAL_AGG || v->num_elems != regs->num_elems)
+         return air_error(c, "instruction: a phi of an aggregate whose operand is not an aggregate of "
+                             "the same shape");
+      for (unsigned i = 0; i < regs->num_elems; i++) {
+         if (v->elems[i] == NULL)
+            continue;   /* an undefined member: the register holds whatever it held */
+         if (!phi_store_tree(c, regs->elems[i], v->elems[i]))
+            return false;
+      }
+      return true;
+   }
+   if (v->kind != AIR_VAL_SSA)
+      return air_error(c, "instruction: a phi of an aggregate whose member over an edge is not a number");
+   nir_store_reg(&c->b, v->def, regs->def);
+   return true;
+}
+
 static bool
 translate_body(struct air_ctx *c)
 {
@@ -5545,10 +5973,14 @@ translate_body(struct air_ctx *c)
           * not what is wrong with it.
           */
          if (in->base.type->kind == AIR_TYPE_STRUCT ||
-             in->base.type->kind == AIR_TYPE_ARRAY)
-            return air_error(c, "instruction: a phi of %s, which NIR has no register for",
-                             in->base.type->kind == AIR_TYPE_STRUCT ? "a struct"
-                                                                    : "an array");
+             in->base.type->kind == AIR_TYPE_ARRAY) {
+            unsigned budget = 256;
+            struct air_val *tree = phi_reg_tree(c, &entry, in->base.type, &budget);
+            if (!tree)
+               return false;
+            _mesa_hash_table_insert(c->phi_regs, in, tree);
+            continue;
+         }
          /* A phi of a width NIR has no register for is exact: the register
           * is the next width up and a phi only COPIES, so a canonical value
           * in is a canonical value out (narrow_int_bits). What may be done
@@ -5608,6 +6040,11 @@ translate_body(struct air_ctx *c)
    int *taken_succ = rzalloc_array(c->mem_ctx, int, MAX2(f->num_blocks, 1));
    for (unsigned i = 0; i < f->num_blocks; i++)
       taken_succ[i] = -1;
+   unsigned *position = rzalloc_array(c->mem_ctx, unsigned, MAX2(f->num_blocks, 1));
+   for (unsigned i = 0; i < f->num_blocks; i++)
+      position[i] = ~0u;
+   for (unsigned oi = 0; oi < num_order; oi++)
+      position[order[oi]] = oi;
 
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
@@ -5628,6 +6065,18 @@ translate_body(struct air_ctx *c)
             continue;
          }
          struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
+         if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
+            air_set(c, &in->base, phi_load_tree(c, e->data));
+            continue;
+         }
+         uint64_t same;
+         if (constant_phi(c, in, live, taken_succ, position, bi, &same)) {
+            air_set(c, &in->base, air_val_ssa(c, nir_imm_intN_t(&c->b, (int64_t)same,
+                                                                air_narrow_bits(c, in->base.type))));
+            continue;
+         }
+         if (c->error[0])
+            return false;
          air_set(c, &in->base,
                  air_val_ssa(c, nir_load_reg(&c->b, e->data)));
       }
@@ -5830,6 +6279,13 @@ translate_body(struct air_ctx *c)
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
             c->b.cursor = *(nir_cursor *)ce->data;
+            if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
+               if (!undef_operand(in->operands[k]) &&
+                   !phi_store_tree(c, re->data, air_get(c, in->operands[k])))
+                  return false;
+               *(nir_cursor *)ce->data = c->b.cursor;
+               continue;
+            }
             nir_def *val;
             if (in->base.type->kind == AIR_TYPE_POINTER && undef_operand(in->operands[k]))
                continue;   /* the register holds whatever it held: undef over this edge */
@@ -5884,6 +6340,176 @@ function_constant_index(struct air_ctx *c, const struct air_global *g)
       return -1;
    }
    return -1;
+}
+
+/* S10 port (iOS 27): what a program-scope variable holds once the module's
+ * constructors have run, as a number, before anything is translated.
+ *
+ * plan_global_folding answers the same question for the body, from the stores as
+ * they are translated. The interface is read before that, and cannot wait: the
+ * outputs and inputs it declares come first. So this walks the constructor's own
+ * instructions, back from the one store into the variable to the function
+ * constants, over the operations that Metal puts there for the expressions of an
+ * attribute (measured over iOS 26's and iOS 27's RenderBox: loads of function
+ * constants, extractelement, and, lshr, trunc, zext, icmp, xor, add, select and
+ * the predicate's normalisation). It answers nothing for what it does not know: a
+ * constructor with branches, a second store, another operation. */
+static bool
+init_scalar(const struct air_type *t, unsigned *bits)
+{
+   if (!t || t->kind != AIR_TYPE_INT || !t->bits || t->bits > 64)
+      return false;
+   *bits = t->bits;
+   return true;
+}
+
+static bool
+init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned depth,
+           uint64_t *out);
+
+/* component `comp` of what a constructor leaves in the variable */
+static bool
+init_global(struct air_ctx *c, const struct air_global *g, unsigned comp, unsigned depth,
+            uint64_t *out)
+{
+   const struct air_type *t = g->value_type;
+   unsigned bits, comps = t && t->kind == AIR_TYPE_VECTOR ? (unsigned)MIN2(t->count, 16) : 1;
+   if (!t || comp >= comps || !init_scalar(air_type_scalar(t), &bits))
+      return false;
+
+   int idx = function_constant_index(c, g);
+   if (idx >= 0) {
+      /* the words air_load_ptr reads: component i at bit i*width */
+      unsigned width = MAX2(bits, 8), at = comp * width;
+      if (at + width > 128 || 64 % width != 0)
+         return false;
+      for (unsigned i = 0; c->options && i < c->options->num_constants; i++) {
+         const struct air_constant_value *k = &c->options->constants[i];
+         if (k->index != (unsigned)idx)
+            continue;
+         *out = ((at < 64 ? k->bits : k->bits_hi) >> (at % 64)) & BITFIELD64_MASK(bits);
+         return true;
+      }
+      return false;
+   }
+
+   const struct air_inst *store = NULL;
+   for (unsigned i = 0; i < c->m->num_functions; i++) {
+      const struct air_function *f = c->m->functions[i];
+      if (f->is_declaration)
+         continue;
+      const bool init = f->section && !strcmp(f->section, "air.static_init") &&
+                        f->num_blocks == 1;
+      for (unsigned b = 0; b < f->num_blocks; b++) {
+         for (unsigned k = 0; k < f->blocks[b].num_insts; k++) {
+            const struct air_inst *in = f->blocks[b].insts[k];
+            if (in->op != AIR_OP_STORE || in->operands[1] != &g->base)
+               continue;
+            if (!init || store)
+               return false;
+            store = in;
+         }
+      }
+   }
+   return store && store->operands[0]->type == t &&
+          init_value(c, store->operands[0], comp, depth + 1, out);
+}
+
+static bool
+init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned depth,
+           uint64_t *out)
+{
+   /* deeper than any expression in an attribute, shallower than the stack */
+   if (!v || depth > 32)
+      return false;
+   unsigned bits;
+   if (!init_scalar(air_type_scalar(v->type), &bits))
+      return false;
+   const uint64_t mask = BITFIELD64_MASK(bits);
+   if (v->kind == AIR_VALUE_CONSTANT) {
+      if (v->type->kind == AIR_TYPE_VECTOR || !air_const_uint(v, out))
+         return false;
+      *out &= mask;
+      return true;
+   }
+   const struct air_inst *in = air_value_as_inst(v);
+   if (!in || (v->type->kind == AIR_TYPE_VECTOR && in->op != AIR_OP_LOAD))
+      return false;
+   uint64_t a, b, w;
+   unsigned from;
+   switch (in->op) {
+   case AIR_OP_LOAD: {
+      if (in->operands[0]->kind != AIR_VALUE_GLOBAL)
+         return false;
+      const struct air_global *g = (const struct air_global *)in->operands[0];
+      return g->value_type == v->type && init_global(c, g, comp, depth + 1, out);
+   }
+   case AIR_OP_EXTRACTELT:
+      return init_value(c, in->operands[1], 0, depth + 1, &a) && a < 16 &&
+             init_value(c, in->operands[0], (unsigned)a, depth + 1, out);
+   case AIR_OP_FREEZE:
+      return init_value(c, in->operands[0], 0, depth + 1, out);
+   case AIR_OP_BINOP:
+      if (!init_value(c, in->operands[0], 0, depth + 1, &a) ||
+          !init_value(c, in->operands[1], 0, depth + 1, &b))
+         return false;
+      switch (in->sub) {
+      case AIR_BINOP_ADD: w = a + b; break;
+      case AIR_BINOP_SUB: w = a - b; break;
+      case AIR_BINOP_AND: w = a & b; break;
+      case AIR_BINOP_OR: w = a | b; break;
+      case AIR_BINOP_XOR: w = a ^ b; break;
+      case AIR_BINOP_SHL: if (b >= bits) return false; w = a << b; break;
+      case AIR_BINOP_LSHR: if (b >= bits) return false; w = a >> b; break;
+      default: return false;
+      }
+      *out = w & mask;
+      return true;
+   case AIR_OP_CAST:
+      if (!init_scalar(in->operands[0]->type, &from) ||
+          !init_value(c, in->operands[0], 0, depth + 1, &a))
+         return false;
+      if (in->sub == AIR_CAST_SEXT && (a >> (from - 1)) & 1)
+         a |= ~BITFIELD64_MASK(from);
+      else if (in->sub != AIR_CAST_TRUNC && in->sub != AIR_CAST_ZEXT && in->sub != AIR_CAST_SEXT)
+         return false;
+      *out = a & mask;
+      return true;
+   case AIR_OP_CMP:
+      if (!init_value(c, in->operands[0], 0, depth + 1, &a) ||
+          !init_value(c, in->operands[1], 0, depth + 1, &b))
+         return false;
+      switch (in->sub) {
+      case AIR_ICMP_EQ: *out = a == b; return true;
+      case AIR_ICMP_NE: *out = a != b; return true;
+      case AIR_ICMP_UGT: *out = a > b; return true;
+      case AIR_ICMP_UGE: *out = a >= b; return true;
+      case AIR_ICMP_ULT: *out = a < b; return true;
+      case AIR_ICMP_ULE: *out = a <= b; return true;
+      default: return false;
+      }
+   case AIR_OP_SELECT:
+      return init_value(c, in->operands[0], 0, depth + 1, &a) &&
+             init_value(c, in->operands[a ? 1 : 2], 0, depth + 1, out);
+   case AIR_OP_CALL: {
+      static const char normalize[] = "air.normalize_function_constant_predicate.";
+      const struct air_value *callee = in->operands[0];
+      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name || in->num_operands != 2 ||
+          strncmp(callee->name, normalize, sizeof(normalize) - 1) ||
+          !init_value(c, in->operands[1], 0, depth + 1, &a))
+         return false;
+      *out = a != 0;
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+static_init_value(struct air_ctx *c, const struct air_global *g, uint64_t *out)
+{
+   return init_global(c, g, 0, 0, out);
 }
 
 /* The NAME and the required-ness of a function constant, by index: the other

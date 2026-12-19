@@ -17,6 +17,7 @@
 #define B2L_BATTERY_MODEL_H
 #include <stdbool.h>
 #include <stdint.h>
+#include "b2l_hsi2c.h"
 
 #define B2L_FG_ADDR          0x36
 #define B2L_CHG_ADDR         0x69
@@ -148,16 +149,4 @@ b2l_battery_decode(const struct b2l_battery_raw *r, struct b2l_battery_state *s)
     else if (!s->external) s->minutes_to_empty = b2l_fg_minutes(r->tte);
 }
 
-/* Exynos HSI2C fast-mode (400 kHz) timing for a given input clock, exactly as
- * the platform UEFI HsI2cDxe computes it: fs3[23:16] = div, fs2[7:0] = t,
- * fs1[23:16] = t_minus_1. */
-static inline void
-b2l_hsi2c_fast_timing(uint32_t clock, uint32_t *div, uint32_t *t, uint32_t *t_minus_1)
-{
-    uint32_t d = (clock / (400000u * 15u)) & 0xFFu;
-    uint32_t base = ((9u * clock) / 1000000u) / ((d + 1u) * 10u);
-    *div = d;
-    *t = base >= 32 ? 0 : ((0xFFFFFFFFu >> base) << base) & 0xFFu;
-    *t_minus_1 = (base == 0 || base > 32) ? 0 : ((0xFFFFFFFFu >> (base - 1)) << (base - 1)) & 0xFFu;
-}
 #endif

@@ -1,0 +1,16 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -229,4 +229,5 @@
+ bsd/net/flowhash.c			optional networking bound-checks
+ bsd/net/siphash.c			optional networking bound-checks
+ bsd/kern/b2l_pacga_siphash.c optional b2l
++bsd/net/b2l_net.c optional b2l
+ bsd/net/flowadv.c			optional networking bound-checks
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -193,3 +193,5 @@
+ iokit/Kernel/arm/B2LTorch.cpp optional iokitcpp b2l
+
+ iokit/Kernel/arm/B2LUSB.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LNetRegistry.cpp optional iokitcpp b2l

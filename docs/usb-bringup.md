@@ -1,0 +1,102 @@
+# USB in iOS
+
+In iOS the PC sees no device on the cable, so adb works only in TWRP. XNU
+has no USB device-controller driver for this phone yet.
+
+## The hardware
+
+The S10's own device tree (`device/s10-live.dtb`) gives these addresses. The
+power domain and the clocks come from Samsung's exynos9820 kernel
+(cmucal-sfr.c, exynos9820-pm-domains.dtsi; GPL-2.0, read for facts only).
+
+| Part | S10 | S9 (Scion) |
+|---|---|---|
+| Controller | DWC3 at 0x10C00000, interrupt 241 | DWC3 at 0x10C00000, interrupt 244 |
+| PHY control ("USBCON") | 0x10B00000; combo PHY at 0x10AE0000 and 0x10AF0000 | 0x11100000; 0x110A0000 and 0x110B0000 |
+| PHY isolation | PMU 0x15860000 + 0x72C, bit 0 (DP: + 0x704) | PMU 0x14060000 + 0x72C |
+| Power domain | pd-fsys0a, PMU + 0x2200 (status at + 0x2204) | |
+| Clocks | CMU_FSYS0A 0x10A00000: USB31DRD gates + 0x2014 to + 0x2030, Q-channels + 0x3020, 0x3028, 0x302C, 0x3030, user mux + 0x120 | CMU_FSYS0 0x11000000 |
+| PHY settings | `is_not_vbus_pad` 1, `common_block_disable` 1, `use_io_for_ovc` 0 | the same |
+
+Scion runs the S9's port as a USB serial console. Its code
+(Scion-Project/scion-kernel `drivers/usb`, APSL 2.0) has two parts:
+
+- `hakios.exynos_usb.c`: the PHY sequence. The PMU isolation bit, the
+  Q-channel workaround, the link and PHY resets, the 2.0 PHY powered, VBUS
+  forced valid, and the SuperSpeed lanes held idle.
+- `hakios.dwc3.c`: a device-neutral DWC3 gadget presenting a CDC-ACM serial
+  port.
+
+malthiscode/ios-b1lte runs the same console on another Galaxy S10, from
+Jesvi-iOS's copy of Scion's driver (`drivers/usb`, APSL 2.0). Round 115 takes
+its parts from there.
+
+## Steps
+
+`b2l_usb=N` does the first N, each said in the log (`B2L USB:`); 0 nothing.
+
+1. **Look.** Writes nothing. It reads, in order:
+   - the power domain;
+   - the clocks, only when the domain is on;
+   - USBCON and the DWC3, only when their clocks are on.
+
+   A block that is off is never touched.
+2. **The PHY:** out of isolation, the S10's sequence, high speed only.
+3. **The controller** reset and set up as a device, its pull-up off.
+4. **The pull-up:** the PC sees a device (1209:0001) and asks.
+5. **The serial port:** the log goes out, the console takes lines.
+6. **Later:** an adb interface on the same controller.
+
+## Boot 101 was read wrongly
+
+pd-fsys0a read `config 0x1 status 0x1`, and round 101 took that for off: it
+wanted all four low bits of the status. Only bit 0 says on (Samsung's
+flexpmu_cal_local_exynos9820.h, read for facts; ios-b1lte made the same
+mistake, B1L-0374, and found it, B1L-0375). The domain is on at boot and
+nothing has to be switched.
+
+## Round 115: the serial port (b2l_usb=5)
+
+- `bsd/dev/b2l_usb_gadget.c`: the PHY, the DWC3, endpoint 0, the port.
+- `bsd/dev/b2l_usb_acm.h`: the descriptors and the requests.
+- `bsd/dev/b2l_usb_log.h`: the place in the console's ring. The first PC to
+  open the port gets the log from the kernel's first line (the last 4 MB).
+- `scripts/usb-console.ps1`: the reader for Windows, which needs no driver
+  (usbser.sys).
+
+Console: `help`, `stat`, `uptime`, `log`, `ps`, `stack NAME` (the threads of a
+program), `metal NAME,...` (who else sees the Metal device), `sysctl NAME` (read only),
+`usb [restart | drop MS | watch on|off]`, `library on|off` (our library in the apps that
+start from now on), `recovery` (syncs the log and
+restarts into TWRP). It cannot write files or signal processes, and sets
+nothing but the `metal` list and `library`, which the next boot forgets.
+Whoever plugs the phone into a PC can read its log, which by this port's rule
+has no network name, address or key in it.
+
+Nothing is written to the MAX77705, whose USB switch the boot leaves as it is.
+In ios-b1lte the PC saw the phone only after the cable was plugged in again;
+the link restarts by itself up to five times for that case.
+
+`tests/test_usb_gadget.py` runs the whole driver against a pretended controller
+and a pretended PC: the steps, a block that is off, Windows' requests, the log
+sent whole and sent again, a replug, a stuck link.
+
+## Boot 115 (build 109)
+
+The phone's side came up whole: PHY, controller, pull-up on. Then "link no PC
+talking": line J, no reset, no request, five restarts, and Windows showed no
+new device. The PC never saw the pull-up. The USB-C switch in the MAX77705 is
+most likely not set to the processor's USB at boot, as in ios-b1lte, where the
+PC saw the phone only after the cable was plugged in again. The pull-up stays
+on after the restarts, so the next test is to unplug and plug the cable again
+once iOS runs. Nothing is written to the MAX77705.
+
+## Boot 116 (build 110): it works
+
+Windows showed "Dispositivo seriale USB (COM10)" (USB\VID_1209&PID_0001),
+high speed, no driver asked for. The log came whole from the kernel's first
+line, live after it, and `stat` answered. The PC saw the phone at 127 s, after
+the link's five restarts had given up at about 58 s: most likely when the cable
+was plugged in again, which points again at the MAX77705's switch.
+
+    pwsh -NoProfile -File scripts/usb-console.ps1 -Out ..\logs\usb.txt

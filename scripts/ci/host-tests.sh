@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# The kernel's host tests (no phone, no kernel needed), two at a time. The workflow runs them beside the compilation:
+# one after the other they took four to five minutes before it could start. Each test's output is printed whole when it
+# ends; one that fails fails the build.
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+logs=out/ci-logs/tests
+mkdir -p "$logs"
+run_one() {
+  local log="$1/$(printf '%s' "$2" | tr ' /' '__').log" start=$SECONDS
+  if bash -c "$2" > "$log" 2>&1; then
+    printf '== passed in %s s: %s\n%s\n' "$((SECONDS - start))" "$2" "$(cat "$log")"
+  else
+    printf '##[error]test failed: %s\n%s\n' "$2" "$(cat "$log")"
+    return 1
+  fi
+}
+export -f run_one
+# The longest ones first.
+xargs -P "${TEST_JOBS:-2}" -I{} bash -c 'run_one "$0" "$1"' "$logs" {} <<'TESTS'
+python3 tests/test_wifi_gen1.py
+python3 tests/test_wifi_diagnostics.py
+bash scripts/test-native-cache.sh
+python3 tests/test-native-cache-workers.py
+python3 tests/test_native_cache_interactive.py
+python3 tests/test_ufs_disk.py xnu --overlay
+python3 tests/test_boot_policy.py xnu
+python3 tests/test_early_console.py xnu
+python3 tests/test_platform_error.py xnu
+python3 tests/test_acpm_diagnostics.py
+python3 tests/test_rtc.py
+python3 tests/test_wifi_sta.py
+python3 tests/test_wifi_scan_results.py
+python3 tests/test_sha1_provider.py
+python3 tests/test_panic_log.py
+python3 tests/test_aks_core.py
+python3 tests/test_backlight_model.py
+python3 tests/test_usb_gadget.py
+python3 tests/test_wifi_erom.py
+python3 tests/test_wifi_crypto.py
+python3 tests/test_boot_payload.py
+python3 tests/test_fb_timing.py
+python3 tests/test_platform_uuid.py
+python3 tests/test_battery_model.py
+python3 tests/test_torch_model.py
+python3 tests/test_power.py
+python3 tests/test-input-poll.py
+python3 tests/test_exec_gpu_ui.py
+python3 tests/test_kbd_library.py
+python3 tests/test_swift_clock.py
+python3 tests/test_acpm.py
+python3 tests/test-input-init.py
+python3 tests/test_wl_owner.py
+python3 tests/test_plain_calls.py
+python3 tests/test_say_limit.py
+python3 tests/test_drm_mapping.py
+bash scripts/test-ufs-transport.sh
+TESTS
+status=$?
+[[ $status == 0 ]] && echo "host tests: all passed in $SECONDS s" || echo "##[error]host tests failed"
+exit $status

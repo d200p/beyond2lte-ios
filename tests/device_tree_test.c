@@ -7,7 +7,7 @@
 static unsigned seed_properties, memory_map_nodes, defaults_nodes, ctrr_properties;
 static unsigned boot_lun_properties, secondary_properties;
 static unsigned wifi_firmware_properties;
-static unsigned development_security_properties, wifi_mac_properties, sleep_disabled_properties;
+static unsigned development_security_properties, wifi_mac_properties, sleep_disabled_properties, wlan_mac_properties, wlan_compatible;
 static unsigned cpu_nodes, cpu_ids, product_nodes, manifest_nodes, target_type_properties;
 static uint64_t read64(const unsigned char*p){uint64_t v;memcpy(&v,p,8);return v;}
 static uint32_t read32(const unsigned char *p) { uint32_t n; memcpy(&n,p,4); return n; }
@@ -20,7 +20,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
     off += 8; ++*nodes;
     const char *node_name = 0;
     char path[128];
-    assert(nprops && nprops < 64 && children <= 9);
+    assert(nprops && nprops < 64 && children <= 10);
     for (uint32_t i=0; i<nprops; ++i) {
         assert(off + 36 <= size && memchr(buf+off, 0, 32));
         uint32_t len=read32(buf+off+32);
@@ -40,6 +40,16 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             ++sleep_disabled_properties;
             assert(depth==1 && node_name && !strcmp(node_name,"defaults"));
             assert(len==4 && read32(buf+off)==1);
+        }
+        if (!strcmp(name,"local-mac-address")) {
+            static const unsigned char fixture[6]={2,0,0,0,0,1};
+            ++wlan_mac_properties;
+            assert(depth==1 && node_name && !strcmp(node_name,"wlan"));
+            assert(len==6 && !memcmp(buf+off,fixture,6));
+        }
+        if (!strcmp(name,"compatible") && node_name && !strcmp(node_name,"wlan")) {
+            ++wlan_compatible;
+            assert(depth==1 && len==sizeof("samsung,brcm-wlan") && !memcmp(buf+off,"samsung,brcm-wlan",len));
         }
         if (!strcmp(name,"mac-address-wifi0")) {
             static const unsigned char fixture[6]={2,0,0,0,0,1};
@@ -136,7 +146,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
 }
 int main(void)
 {
-    unsigned char buf[8192], small[8192];
+    static unsigned char buf[12288], small[12288];
     struct b2l_dt_config c={0}; size_t used=0;
     c.memory_base=0x900000000ULL; c.memory_size=512ULL*1024*1024;
     c.mpidr=0x80000000; c.counter_frequency=26000000;
@@ -151,7 +161,8 @@ int main(void)
     assert(b2l_build_device_tree(buf,sizeof(buf),&c,&used)==0);
     unsigned nodes=0, props=0;
     assert(decode(buf,used,0,0,&nodes,&props,"")==used);
-    assert(nodes==22 && props>42 && seed_properties==1);
+    assert(nodes==23 && props>42 && seed_properties==1);
+    assert(wlan_mac_properties==1 && wlan_compatible==1);
     assert(memory_map_nodes==1 && defaults_nodes==1 && ctrr_properties==1);
     assert(boot_lun_properties==1 && secondary_properties==1);
     assert(wifi_mac_properties==1 && sleep_disabled_properties==1);
@@ -208,10 +219,10 @@ int main(void)
     c.secondary_size=16384;
     c.wifi_mac[0]=1;
     assert(b2l_build_device_tree(buf,sizeof(buf),&c,&used)<0);
-    c.has_wifi_mac=0;wifi_mac_properties=0;
+    c.has_wifi_mac=0;wifi_mac_properties=0;wlan_mac_properties=0;wlan_compatible=0;
     assert(b2l_build_device_tree(buf,sizeof(buf),&c,&used)==0);
     nodes=0;props=0;assert(decode(buf,used,0,0,&nodes,&props,"")==used);
-    assert(wifi_mac_properties==0);
+    assert(wifi_mac_properties==0 && wlan_mac_properties==0 && wlan_compatible==1);
     c.ram_count=2;c.ram[0]=(struct b2l_ram_range){0xb4800000ULL,0x10000};c.ram[1]=(struct b2l_ram_range){c.memory_base,c.memory_size};
     assert(!b2l_build_device_tree(buf,sizeof(buf),&c,&used));
     nodes=0;props=0;assert(decode(buf,used,0,0,&nodes,&props,"")==used);

@@ -15,7 +15,7 @@ uname -sm
 xcodebuild -version
 xcodebuild -showsdks
 df -h .
-[[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+[[ "$(uname -s)" == Darwin && ( "$(uname -m)" == arm64 || "$(uname -m)" == x86_64 ) ]]   # the host; the kernel is arm64
 scripts/test-loader.sh
 
 # Exact Apple-signed kit, retrieved from Dortania's public archival mirror.
@@ -57,6 +57,8 @@ cmake --build "$base/availability-obj" --target install
 fi
 scripts/fetch-xnu.sh
 B2L_KERNEL_ONLY=1 scripts/prepare-xnu.sh
+# The clock starts no earlier than this (iokit/Kernel/arm/B2LPlatformExpert.cpp).
+printf '#define B2L_BUILD_EPOCH %sLL\n' "$(git show -s --format=%ct HEAD)" > xnu/iokit/Kernel/arm/b2l_build_epoch.h
 
 # Export the real public/private headers before building libfirehose_kernel.
 if [[ ! -f "$B2L_DEPSROOT/.ci-exported-headers-v1" ]]; then

@@ -29,6 +29,23 @@ static struct {
     struct b2l_ufs_geometry geometry;
     int initialized,error,poisoned,write_reported;
 } host;
+/* Round 114. in_use: a thread holds the mutex and uses the one DMA buffer. panicked: the first panic owns the
+ * transport (b2l_ufs_transport_panic_write below); every other thread that comes for it waits here for good. */
+static uint32_t host_in_use,host_panicked;
+static void host_lock(void)
+{
+    lck_mtx_lock(&b2l_ufs_mutex);
+    __atomic_store_n(&host_in_use,1,__ATOMIC_SEQ_CST);
+    if(__atomic_load_n(&host_panicked,__ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&host_in_use,0,__ATOMIC_SEQ_CST);
+        for(;;)delay(1000);
+    }
+}
+static void host_unlock(void)
+{
+    __atomic_store_n(&host_in_use,0,__ATOMIC_SEQ_CST);
+    lck_mtx_unlock(&b2l_ufs_mutex);
+}
 
 static uint32_t native_read(void *unused,uint32_t offset)
 { (void)unused; return *(volatile uint32_t *)(host.hci+offset); }
@@ -78,7 +95,7 @@ static int command(const uint8_t cdb[16],uint32_t bytes,const void *data_out)
         /* An unfinished transaction may still DMA. Keep its permanent memory
          * pinned and prohibit all later commands instead of reusing it. */
         if(native_read(NULL,0x58)!=0 || (status&B2L_UFS_FATAL))host.poisoned=1;
-        printf("B2L UFS: command 0x%x failed error=%d OCS=0x%x response=0x%x status=0x%x\n",
+        if(!__atomic_load_n(&host_panicked,__ATOMIC_RELAXED))printf("B2L UFS: command 0x%x failed error=%d OCS=0x%x response=0x%x status=0x%x\n",
             cdb[0],error,tr->dword[2],ucd->response[6],ucd->response[7]);
     }
     return error;
@@ -205,7 +222,7 @@ int b2l_ufs_transport_read(uint64_t lba,uint32_t blocks,void *out)
 {
     uint8_t cdb[16]={0};
     int error;
-    lck_mtx_lock(&b2l_ufs_mutex);
+    host_lock();
     if(!host.initialized || host.error || host.poisoned) { error=ENXIO;goto done; }
     if(b2l_ufs_transfer_bounds(&host.geometry,lba,blocks,out)) {
         error=EINVAL;goto done;
@@ -216,7 +233,7 @@ int b2l_ufs_transport_read(uint64_t lba,uint32_t blocks,void *out)
     error=to_errno(command(cdb,bytes,NULL));
     if(!error)memcpy(out,(void *)(host.dma+B2L_UFS_DATA_OFFSET),bytes);
 done:
-    lck_mtx_unlock(&b2l_ufs_mutex);return error;
+    host_unlock();return error;
 }
 static int sync_locked(void)
 {
@@ -233,7 +250,7 @@ int b2l_ufs_transport_write(uint64_t lba,uint32_t blocks,const void *in)
 #else
     uint8_t cdb[16];
     int error;
-    lck_mtx_lock(&b2l_ufs_mutex);
+    host_lock();
     if(!host.initialized || host.error || host.poisoned) { error=ENXIO;goto done; }
     if(b2l_ufs_transfer_bounds(&host.geometry,lba,blocks,in)) { error=EINVAL;goto done; }
     if(!blocks) { error=0;goto done; }
@@ -247,15 +264,44 @@ int b2l_ufs_transport_write(uint64_t lba,uint32_t blocks,const void *in)
         printf("B2L UFS: first native write and cache flush completed\n");
     }
 done:
-    lck_mtx_unlock(&b2l_ufs_mutex);return error;
+    host_unlock();return error;
 #endif
 }
 int b2l_ufs_transport_sync(void)
 {
     int error;
-    lck_mtx_lock(&b2l_ufs_mutex);
+    host_lock();
     if(!host.initialized || host.error || host.poisoned)error=ENXIO;
     else error=sync_locked();
-    lck_mtx_unlock(&b2l_ufs_mutex);return error;
+    host_unlock();return error;
+}
+/*
+ * Round 114: from a panic (arm64/b2l_early.c), with interrupts off and the other CPUs perhaps still running. No lock
+ * is taken and nothing is printed. A transfer under way on another CPU is given a second to end; a thread that was
+ * stopped with the mutex held never will, and then only an idle controller is used. Polled, as every command here.
+ * The caller writes whole blocks of the log's own region and nothing else (b2l_ufs_disk.c).
+ */
+int b2l_ufs_transport_panic_write(uint64_t lba,uint32_t blocks,const void *in)
+{
+#if B2L_DIAGNOSTIC_READ_ONLY
+    (void)lba; (void)blocks; (void)in;
+    return EROFS;
+#else
+    uint8_t cdb[16];
+    int error;
+    __atomic_store_n(&host_panicked,1,__ATOMIC_SEQ_CST);
+    if(!host.initialized || host.error || host.poisoned)return ENXIO;
+    for(unsigned ms=0;ms<1000 && __atomic_load_n(&host_in_use,__ATOMIC_SEQ_CST);ms++)delay(1000);
+    if(native_read(NULL,0x58)!=0)return EBUSY;
+    if(!blocks || b2l_ufs_transfer_bounds(&host.geometry,lba,blocks,in))return EINVAL;
+    error=to_errno(b2l_ufs_rw_cdb(cdb,lba,blocks,1));if(error)return error;
+    return to_errno(command(cdb,blocks*host.geometry.block_size,in));
+#endif
+}
+/* After the panic's writes: the device's cache to its flash. */
+int b2l_ufs_transport_panic_sync(void)
+{
+    if(!__atomic_load_n(&host_panicked,__ATOMIC_SEQ_CST) || !host.initialized || host.error || host.poisoned)return ENXIO;
+    return sync_locked();
 }
 #endif

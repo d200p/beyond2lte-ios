@@ -11,6 +11,11 @@ on:
       mesa_version:
         description: Mesa release from archive.mesa3d.org
         default: '25.0.7'
+      runner:
+        description: macOS runner (December 2026 - the arm64 ones had no machines; a push uses Intel)
+        type: choice
+        options: [macos-26-intel, xcode-27]
+        default: macos-26-intel
   push:
     branches: [s10-gpu]
     paths:
@@ -22,7 +27,7 @@ permissions:
 
 jobs:
   panfrost-ios:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -43,7 +48,14 @@ jobs:
           set -euo pipefail
           python3 -m venv out/mesa/venv
           out/mesa/venv/bin/pip install --quiet meson mako pyyaml packaging
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja bison flex || true
+          # Round 125: flex is macOS's own (2.6.4, what Mesa is built with everywhere
+          # else). On the Intel runner Homebrew has no bottle for it and built it and
+          # libunistring from source: 8 of the 14 minutes of every run. ninja is on
+          # the image, bison is a bottle.
+          flex=
+          command -v flex >/dev/null || flex=flex
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja bison $flex || true
+          flex --version
       - name: Configure and build Panfrost for iOS arm64e
         shell: bash
         env:

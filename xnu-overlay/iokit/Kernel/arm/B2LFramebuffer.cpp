@@ -59,7 +59,13 @@ enum {
 	kB2LFBSelectDisplay           = 88,
 };
 
+/* What kern_SwapEnd sends (client+0x18): 1416 bytes in iOS 26 (23G90), 1760 in
+ * 27.2.1 (24B156, kern_SwapEnd at 0x22cda3334). The swap ID, the surface IDs,
+ * the rectangles and the two masks are at the same places in both (24B156's
+ * kern_SwapBegin and kern_SwapSetLayer: client+0xb0, +0xb4, +0xc4, +0x124,
+ * +0x164, +0x168); only the first part is read here. */
 #define B2L_FB_SWAP_REC_SIZE          0x588
+#define B2L_FB_SWAP_REC_SIZE_27       0x6e0
 #define B2L_FB_LAYERS                 4
 #define B2L_FB_NOTIFY_TYPES           8
 #define B2L_FB_NOTIFY_VSYNC           5
@@ -203,6 +209,23 @@ public:
 	bool dcsWrite(const uint8_t *data, uint32_t length);
 	unsigned panelOn(void);
 	unsigned panelOff(void);
+	/* Round 115: the brightness slider (B2LBacklight.h). fPanelLock: one user of
+	 * the command path at a time, the display's on and off or a fade's step;
+	 * taken before fLock. fAorWanted: the level to send again after a wake, 0
+	 * while the panel still has the boot loader's. */
+	IOLock       *fPanelLock;
+	uint32_t      fAorWanted;
+	IOLock       *fBrightLock;
+	uint32_t      fBrightNits, fBrightAsked;
+	bool          fBrightLive;
+	void brightnessStart(void);
+	void brightnessAsk(uint32_t nits16, bool live);
+	void brightnessRun(void);
+	static void brightnessMain(void *owner, wait_result_t result);
+	uint32_t aorRead(void);
+	bool aorPackets(uint32_t aor);
+	int aorWrite(uint32_t aor, bool verify);
+	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 	/* S10: stripes from the second wake on (boots 33-36). DSIM 0x000-0x0fc and
 	 * DECON 0x000-0x0fc, 0x200-0x27c as the boot chain left them; at every
 	 * display change the words that differ are logged. Reads only, and not
@@ -285,6 +308,10 @@ public:
 
 OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
 
+/* Level-2 key of the panel's command set: the brightness is behind it too. */
+static const uint8_t kPanelKey2On[] = { 0xf0, 0x5a, 0x5a }, kPanelKey2Off[] = { 0xf0, 0xa5, 0xa5 };
+#include "B2LBacklight.h"
+
 bool
 AppleCLCD::start(IOService *provider)
 {
@@ -304,11 +331,12 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	fLock = IOLockAlloc();
+	fPanelLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
 	fSurface = b2l_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, B2L_FB_FORMAT_BGRA);
 	fPanelPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
 	fWorkLoop = IOWorkLoop::workLoop();
-	if (fLock == NULL || fClients == NULL || fPanelPixels == 0 || fWorkLoop == NULL) {
+	if (fLock == NULL || fPanelLock == NULL || fClients == NULL || fPanelPixels == 0 || fWorkLoop == NULL) {
 		IOLog("B2L FB: setup failed\n");
 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
 		OSSafeReleaseNULL(fWorkLoop);
@@ -434,8 +462,18 @@ AppleCLCD::start(IOService *provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+	/*
+	 * Round 125 (boot 124): no "DisplayPipePlaneBaseAlignment" here. It was a
+	 * number (64) since October; iOS wants a dictionary there
+	 * ({ PlaneBaseAlignmentLinear = n }, and { StrideLinearHorizontal,
+	 * StrideLinearVertical } under "DisplayPipeStrideRequirements"). Core
+	 * Animation asks for the type and passed the number by, VideoToolbox does
+	 * not: its first video decoder took the number for a dictionary and
+	 * mediaplaybackd ended there, at every video (YouTube in Safari played
+	 * nothing). Without the property both use what the number said, 64.
+	 */
 	registerService();
+	brightnessStart();
 	IOLog("B2L FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
 	return true;
@@ -702,7 +740,17 @@ b2l_fb_panel_off_now(void)
 void
 AppleCLCD::blankWorker(thread_call_param_t owner, thread_call_param_t unused __unused)
 {
-	((AppleCLCD *)owner)->applyBlank();
+	AppleCLCD *fb = (AppleCLCD *)owner;
+	IOLockLock(fb->fPanelLock);     /* a fade's step ends first */
+	fb->applyBlank();
+	IOLockUnlock(fb->fPanelLock);
+}
+
+/* Round 115: backboardd also sets IOMFBBrightnessLevel on the display itself. */
+IOReturn
+AppleCLCD::setProperties(OSObject *properties __unused)
+{
+	return kIOReturnSuccess;
 }
 
 /*
@@ -781,7 +829,6 @@ AppleCLCD::dcsWrite(const uint8_t *data, uint32_t length)
  * not resent. Returns the number of packets that went out.
  */
 static const uint8_t kPanelKey1On[] = { 0x9f, 0xa5, 0xa5 }, kPanelKey1Off[] = { 0x9f, 0x5a, 0x5a };
-static const uint8_t kPanelKey2On[] = { 0xf0, 0x5a, 0x5a }, kPanelKey2Off[] = { 0xf0, 0xa5, 0xa5 };
 static const uint8_t kPanelKey3On[] = { 0xfc, 0x5a, 0x5a }, kPanelKey3Off[] = { 0xfc, 0xa5, 0xa5 };
 static const uint8_t kPanelDscOn[] = { 0x01 };
 static const uint8_t kPanelPps[128] = {          /* 1440x3040, slices 720x40 */
@@ -1026,6 +1073,10 @@ AppleCLCD::applyBlank(void)
 			}
 		}
 		fPanelAsleep = false;
+		if (fAorWanted != 0) {
+			const bool level = aorPackets(fAorWanted);      /* frames are still held */
+			b2l_diag_record("B2L BACKLIGHT: AOR %04x sent again after the wake%s\n", fAorWanted, level ? "" : ": FAILED");
+		}
 		panelRead("lit", false);
 		bool held = holdFrames(false);
 		b2l_diag_record("B2L FB: DCS sleep out + display on %s, frames %s\n", done ? "sent" : "FAILED",
@@ -2103,7 +2154,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kB2LFBSwapEnd: {
 		uint8_t rec[B2L_FB_SWAP_REC_SIZE];
 		if (args->structureInputDescriptor != NULL ||
-		    args->structureInput == NULL || args->structureInputSize != B2L_FB_SWAP_REC_SIZE) {
+		    args->structureInput == NULL || (args->structureInputSize != B2L_FB_SWAP_REC_SIZE &&
+		    args->structureInputSize != B2L_FB_SWAP_REC_SIZE_27)) {
 			ret = kIOReturnBadArgument;
 			break;
 		}

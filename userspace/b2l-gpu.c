@@ -9,8 +9,10 @@
  * GPU for real, and only where it beats the CPU. Those kinds keep being sampled,
  * and any failure falls back to the CPU draw.
  *
- * All addresses are for the iOS 26.6.2 (23G90) shared cache, checked by cache
- * UUID and by the bytes being replaced; on any mismatch nothing is patched.
+ * The draw hooks' addresses are for the iOS 26.6.2 (23G90) shared cache; the
+ * GLES path's are in gles_builds[], for 23G90 and iOS 27.2.1 (24B156). All are
+ * checked by cache UUID and by the bytes being replaced; on any mismatch
+ * nothing is patched.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/dyld.h>
@@ -1673,15 +1675,22 @@ install_blur_hook(uint64_t slide, uint64_t address, const uint32_t *words, uint6
 	log_line("hook: %s on the GPU", name);
 }
 
+/* The cache's slide, from QuartzCore's header and its unslid address in this build. */
 static uint64_t
-quartzcore_slide(void)
+quartzcore_slide_for(uint64_t base)
 {
 	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
 		if (strstr(_dyld_get_image_name(i), "/QuartzCore.framework/QuartzCore")) {
-			return (uint64_t)_dyld_get_image_header(i) - QC_BASE;
+			return (uint64_t)_dyld_get_image_header(i) - base;
 		}
 	}
 	return 0;
+}
+
+static uint64_t
+quartzcore_slide(void)
+{
+	return quartzcore_slide_for(QC_BASE);
 }
 
 static int
@@ -1690,7 +1699,7 @@ install_hook(void)
 	uuid_t uuid;
 	uint64_t slide = quartzcore_slide();
 	if (!slide || !_dyld_get_shared_cache_uuid(uuid) || memcmp(uuid, CACHE_UUID, 16)) {
-		log_line("hook: not cache 23G90");
+		log_line("hook: the draw hooks are for cache 23G90 only");
 		return 0;
 	}
 	uint32_t *target = (uint32_t *)(DRAW_ENTRY + slide);
@@ -2432,16 +2441,6 @@ try_open_connection(void)
 #ifndef B2L_GLES
 #define B2L_GLES 1
 #endif
-#define SWR_PATCH        0x1841bfab8ull /* sw_renderer: adrp x21; ldr x8, [x21, #0xeb8]; cmn; b.ne */
-#define SWR_RESUME       0x1841bfb1cull /* str x20, [x19, #0xc0] */
-#define SWR_X21_PAGE     0x1ecd9c000ull /* the skipped adrp x21 */
-#define SWR_X22_PAGE     0x1ecd9e000ull /* the skipped adrp x22 at 0x1841bfac8 */
-#define SW_NEW_CONTEXT   0x184109ac4ull /* sw_new_context(void *, void *, unsigned) */
-#define GLES_NEW_CONTEXT 0x184109d38ull /* gles_new_context(config, void *, unsigned) */
-static const uint32_t SWR_PATCH_WORDS[4] = { 0xb0345ef5, 0xf9475ea8, 0xb100051f, 0x54000b61 };
-static const uint32_t SWR_RESUME_WORDS[2] = { 0xf9006274, 0xf9475ea8 };
-static const uint32_t SW_NEW_WORDS[2] = { 0xd503201f, 0xa9be4ff4 };
-static const uint32_t GLES_NEW_WORDS[2] = { 0xb9400008, 0x71000d1f };   /* ldr w8, [x0]; cmp w8, #3 */
 #define GLES_MARKER "/private/var/tmp/b2l-gles.running"
 #ifndef B2L_GLES_PAN_DEBUG
 #define B2L_GLES_PAN_DEBUG ""                 /* Panfrost debug flags for the GLES context, see gles_context */
@@ -2472,27 +2471,29 @@ static const uint32_t GLES_NEW_WORDS[2] = { 0xb9400008, 0x71000d1f };   /* ldr w
  * after it), so the hook now runs the rest of push_surface as a call and
  * b2l_gles_untrack takes the surface it listed off the list right after.
  */
-#define PUSH_SURFACE     0x183f13150ull /* Context::push_surface(Surface *, bool, unsigned, unsigned) */
-#define TRACK_SURFACE    0x1840d8c58ull /* Context::track_surface(Surface *) */
-static const uint32_t PUSH_SURFACE_WORDS[4] = { 0xd503201f, 0xd10203ff, 0xa90367fa, 0xa9045ff8 };
-static const uint32_t TRACK_SURFACE_WORDS[4] = { 0xd503201f, 0xd10183ff, 0xa90357f6, 0xa9044ff4 };
-
 int b2l_gles_track(void *ctx, void *surface);
 void b2l_gles_untrack(void *ctx, void *surface, int listed);
 void b2l_push_surface_hook(void);
 void b2l_push_surface_body(void);
+void b2l_push_surface_body_27(void);
 uint64_t b2l_push_surface_resume;
+uint64_t b2l_push_surface_body_at;      /* the body for this build's push_surface frame */
 __asm__(".text\n.p2align 2\n.globl _b2l_push_surface_hook\n_b2l_push_surface_hook:\n"
     " stp x29, x30, [sp, #-0x50]!\n mov x29, sp\n"
     " stp x0, x1, [sp, #0x10]\n stp x2, x3, [sp, #0x20]\n str x4, [sp, #0x30]\n"
     " bl _b2l_gles_track\n str x0, [sp, #0x38]\n"
     " ldp x0, x1, [sp, #0x10]\n ldp x2, x3, [sp, #0x20]\n ldr x4, [sp, #0x30]\n"
-    " bl _b2l_push_surface_body\n str x0, [sp, #0x40]\n"
+    " adrp x16, _b2l_push_surface_body_at@PAGE\n ldr x16, [x16, _b2l_push_surface_body_at@PAGEOFF]\n"
+    " blr x16\n str x0, [sp, #0x40]\n"
     " ldp x0, x1, [sp, #0x10]\n ldr x2, [sp, #0x38]\n bl _b2l_gles_untrack\n"
     " ldr x0, [sp, #0x40]\n ldp x29, x30, [sp], #0x50\n ret\n"
     /* push_surface's displaced entry words, then the rest of it, which returns to the hook */
     ".globl _b2l_push_surface_body\n_b2l_push_surface_body:\n"
     " nop\n sub sp, sp, #0x80\n stp x26, x25, [sp, #0x30]\n stp x24, x23, [sp, #0x40]\n"
+    " adrp x16, _b2l_push_surface_resume@PAGE\n ldr x16, [x16, _b2l_push_surface_resume@PAGEOFF]\n br x16\n"
+    /* iOS 27.2.1 (24B156): the same function with a 0x70-byte frame */
+    ".globl _b2l_push_surface_body_27\n_b2l_push_surface_body_27:\n"
+    " nop\n sub sp, sp, #0x70\n stp x26, x25, [sp, #0x20]\n stp x24, x23, [sp, #0x30]\n"
     " adrp x16, _b2l_push_surface_resume@PAGE\n ldr x16, [x16, _b2l_push_surface_resume@PAGEOFF]\n br x16\n");
 
 /*
@@ -2504,9 +2505,6 @@ __asm__(".text\n.p2align 2\n.globl _b2l_push_surface_hook\n_b2l_push_surface_hoo
  * swap_set_layer); its entry first calls b2l_gles_before_swap, which has
  * Mesa finish the context's work (b2l_eagl_flush).
  */
-#define FB_SWAP_SET_LAYER 0x183f5874cull /* IOMFBDisplay::fb_swap_set_layer(IOMobileFramebuffer &, unsigned, IOSurface *, ...) */
-static const uint32_t FB_SWAP_SET_LAYER_WORDS[4] = { 0xd503201f, 0xa9ba6ffc, 0xa90167fa, 0xa9025ff8 };
-
 void b2l_gles_before_swap(void *surface);
 void b2l_swap_layer_hook(void);
 uint64_t b2l_swap_layer_resume;
@@ -2536,23 +2534,122 @@ __asm__(".text\n.p2align 2\n.globl _b2l_swap_layer_hook\n_b2l_swap_layer_hook:\n
  * scan-converts paths on the CPU and draws them as images, as it does for a
  * context without GPU paths.
  */
-#define GLES_GET_TABLE   0x184072efcull /* GLESContext::get: int32 offsets from GLES_GET_BASE, property 1 first */
-#define GLES_GET_BASE    0x1840d59acull
-#define GLES_GET_ZERO    0x1840d59e8ull /* mov w0, #0; ret */
 #define GLES_GET_PATHS   10             /* GPU path rendering */
-#define GLES_GET_PATHS_WAS 0x78         /* to 0x1840d5a24: b GLContext::get */
-static const uint32_t GLES_GET_WORDS[4] = { 0xb0fffcf1, 0x913bf231, 0xb8b07a30, 0x10000011 };  /* at 0x1840d59a0 */
+#define GLES_GET_PATHS_WAS 0x78         /* the case that tail-calls GLContext::get */
 static const uint32_t GLES_GET_ZERO_WORDS[2] = { 0x52800000, 0xd65f03c0 };
 static char gles_paths_note[96] = "not patched";
+
+/*
+ * The GLES path's places in QuartzCore, per build of the shared cache, chosen
+ * by the cache's UUID. 24B156 (iOS 27.2.1) was found from 23G90's by symbol,
+ * with both caches' local symbols, and checked word for word:
+ *  - the same code at every place but two: push_surface's frame is 0x70
+ *    bytes (was 0x80), hence its own displaced words; sw_renderer lost its
+ *    stack check, so the allocation it skips starts at +0x24 (was +0x34), and
+ *    it keeps the renderer at server+0xc8 (was +0xc0), which the resumed
+ *    store does by itself;
+ *  - CA::OGL::Context grew: its two surface lists are at +0x60/+0x68 (were
+ *    +0x58/+0x60) and a surface's flags at +0x64 (were +0x5c). The link
+ *    (+0x10), the state pointer (+0x10) and its function byte (+0x10, read by
+ *    b2l_eagl.c), gles_new_context's config and GLESContext::get's jump
+ *    table are unchanged, as are the GLI dispatch slots GLESContext uses.
+ * The draw hooks (install_hook, B2L_GPU_HOOKS) read many more of the
+ * context's fields, most of which moved: they stay 23G90-only.
+ */
+struct gles_build {
+	const char *name;
+	const char uuid[17];
+	uint64_t qc_base;               /* QuartzCore's unslid header */
+	uint64_t swr_patch, swr_resume, swr_x21_page, swr_x22_page;
+	uint32_t swr_patch_words[4], swr_resume_words[2];
+	uint64_t sw_new, gles_new;      /* sw_new_context, gles_new_context */
+	uint32_t sw_new_words[2], gles_new_words[2];
+	uint64_t push_surface, track_surface, fb_swap_set_layer;
+	uint32_t push_words[4], track_words[4], swap_words[4];
+	void (*push_body)(void);
+	uint64_t get_table, get_base, get_zero;     /* GLESContext::get */
+	uint32_t get_words[4];          /* adrp; add; ldrsw; adr at get_base - 0xc */
+	uint32_t surface_flags, list0, list1;
+};
+
+static const struct gles_build gles_builds[] = {
+	{
+		"23G90", "\xcc\x67\x0b\x30\x8f\xdb\x34\xda\xaf\xab\x7a\xee\x12\x51\x38\x4b", 0x183ed7000ull,
+		/* sw_renderer: adrp x21; ldr x8, [x21, #0xeb8]; cmn; b.ne ... str x20, [x19, #0xc0];
+		 * x22's adrp is at 0x1841bfac8 */
+		0x1841bfab8ull, 0x1841bfb1cull, 0x1ecd9c000ull, 0x1ecd9e000ull,
+		{ 0xb0345ef5, 0xf9475ea8, 0xb100051f, 0x54000b61 }, { 0xf9006274, 0xf9475ea8 },
+		0x184109ac4ull, 0x184109d38ull,
+		{ 0xd503201f, 0xa9be4ff4 }, { 0xb9400008, 0x71000d1f },    /* ldr w8, [x0]; cmp w8, #3 */
+		0x183f13150ull, 0x1840d8c58ull, 0x183f5874cull,
+		{ 0xd503201f, 0xd10203ff, 0xa90367fa, 0xa9045ff8 }, { 0xd503201f, 0xd10183ff, 0xa90357f6, 0xa9044ff4 },
+		{ 0xd503201f, 0xa9ba6ffc, 0xa90167fa, 0xa9025ff8 },
+		b2l_push_surface_body,
+		0x184072efcull, 0x1840d59acull, 0x1840d59e8ull,
+		{ 0xb0fffcf1, 0x913bf231, 0xb8b07a30, 0x10000011 },
+		0x5c, 0x58, 0x60,
+	},
+	{
+		"24B156", "\x8f\xeb\xf8\xf6\xd1\x8d\x34\x0d\x8a\x42\x09\x5a\x25\x4c\x8e\x62", 0x1842d4000ull,
+		/* sw_renderer+0x24: adrp x21; ldr x8, [x21, #0x398]; cmn; b.ne ... +0x88: str x20,
+		 * [x19, #0xc8]; x22's adrp is at 0x18467140c */
+		0x1846713fcull, 0x184671460ull, 0x1edf3e000ull, 0x1edf3f000ull,
+		{ 0xb034c675, 0xf941cea8, 0xb100051f, 0x54000aa1 }, { 0xf9006674, 0xf941cea8 },
+		0x1845972e4ull, 0x18459745cull,
+		{ 0xd503201f, 0xa9be4ff4 }, { 0xb9400008, 0x71000d1f },
+		0x18434f83cull, 0x1843f5ec8ull, 0x184364084ull,
+		{ 0xd503201f, 0xd101c3ff, 0xa90267fa, 0xa9035ff8 }, { 0xd503201f, 0xd10183ff, 0xa90357f6, 0xa9044ff4 },
+		{ 0xd503201f, 0xa9ba6ffc, 0xa90167fa, 0xa9025ff8 },
+		b2l_push_surface_body_27,
+		0x1844e49c8ull, 0x18455cde8ull, 0x18455ce24ull,
+		{ 0x90fffc51, 0x91272231, 0xb8b07a30, 0x10000011 },
+		0x64, 0x60, 0x68,
+	},
+};
+static const struct gles_build *gles_layout;   /* this cache's, once install_gles_hook found it */
+
+/*
+ * Word for word, with pacibsp and nop as one: the arm64e conversion turns
+ * pacibsp into a nop, and on the S10's cores (no pointer authentication) it
+ * is a hint that does nothing either way.
+ */
+static int
+words_match(const uint32_t *at, const uint32_t *want, unsigned count)
+{
+	for (unsigned i = 0; i < count; i++) {
+		uint32_t a = at[i] == 0xd503237f ? 0xd503201f : at[i];
+		uint32_t w = want[i] == 0xd503237f ? 0xd503201f : want[i];
+		if (a != w) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static const struct gles_build *
+gles_build_of_cache(void)
+{
+	uuid_t uuid;
+	if (!_dyld_get_shared_cache_uuid(uuid)) {
+		return NULL;
+	}
+	for (unsigned i = 0; i < sizeof(gles_builds) / sizeof(gles_builds[0]); i++) {
+		if (!memcmp(uuid, gles_builds[i].uuid, 16)) {
+			return &gles_builds[i];
+		}
+	}
+	return NULL;
+}
 
 static void
 install_gles_no_paths(uint64_t slide)
 {
-	const uint32_t *code = (const uint32_t *)(GLES_GET_BASE - 0xc + slide);
-	const uint32_t *zero = (const uint32_t *)(GLES_GET_ZERO + slide);
-	int32_t *entry = (int32_t *)(GLES_GET_TABLE + slide) + (GLES_GET_PATHS - 1);
-	if (memcmp(code, GLES_GET_WORDS, sizeof(GLES_GET_WORDS)) ||
-	    memcmp(zero, GLES_GET_ZERO_WORDS, sizeof(GLES_GET_ZERO_WORDS)) || *entry != GLES_GET_PATHS_WAS) {
+	const struct gles_build *b = gles_layout;
+	const uint32_t *code = (const uint32_t *)(b->get_base - 0xc + slide);
+	const uint32_t *zero = (const uint32_t *)(b->get_zero + slide);
+	int32_t *entry = (int32_t *)(b->get_table + slide) + (GLES_GET_PATHS - 1);
+	if (!words_match(code, b->get_words, 4) || !words_match(zero, GLES_GET_ZERO_WORDS, 2) ||
+	    *entry != GLES_GET_PATHS_WAS) {
 		snprintf(gles_paths_note, sizeof(gles_paths_note), "words differ: %08x %08x entry 0x%x", code[0], zero[0],
 		    (unsigned)*entry);
 		return;
@@ -2564,7 +2661,7 @@ install_gles_no_paths(uint64_t slide)
 		snprintf(gles_paths_note, sizeof(gles_paths_note), "table not writable (%d)", kr);
 		return;
 	}
-	*entry = (int32_t)(GLES_GET_ZERO - GLES_GET_BASE);
+	*entry = (int32_t)(b->get_zero - b->get_base);
 	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
 	snprintf(gles_paths_note, sizeof(gles_paths_note), "property %d answers 0 (entry at %p)", GLES_GET_PATHS,
 	    (void *)entry);
@@ -2592,13 +2689,14 @@ b2l_gles_before_swap(void *surface)
 int
 b2l_gles_track(void *ctx, void *surface)
 {
-	if (ctx == NULL || ctx != gles_ctx || surface == NULL) {
+	if (ctx == NULL || ctx != gles_ctx || surface == NULL || gles_layout == NULL) {
 		return 0;
 	}
-	uint32_t flags = *(const uint32_t *)((const char *)surface + 0x5c);
+	uint32_t flags = *(const uint32_t *)((const char *)surface + gles_layout->surface_flags);
 	/* Either list counts as listed (the flag can change after tracking). */
-	for (unsigned list = 0x58; list <= 0x60; list += 8) {
-		void *const *head = (void *const *)((const char *)ctx + list);
+	const unsigned lists[2] = { gles_layout->list0, gles_layout->list1 };
+	for (unsigned l = 0; l < 2; l++) {
+		void *const *head = (void *const *)((const char *)ctx + lists[l]);
 		for (void *s = *head; s != NULL; s = *(void *const *)((const char *)s + 0x10)) {
 			if (s == surface) {
 				return 0;
@@ -2634,8 +2732,9 @@ b2l_gles_untrack(void *ctx, void *surface, int listed)
 	if (!listed) {
 		return;
 	}
-	for (unsigned list = 0x58; list <= 0x60; list += 8) {
-		void **link = (void **)((char *)ctx + list);
+	const unsigned lists[2] = { gles_layout->list0, gles_layout->list1 };
+	for (unsigned l = 0; l < 2; l++) {
+		void **link = (void **)((char *)ctx + lists[l]);
 		for (void *s = *link; s != NULL; link = (void **)((char *)s + 0x10), s = *link) {
 			if (s == surface) {
 				void **next = (void **)((char *)surface + 0x10);
@@ -2691,42 +2790,45 @@ static int gles_active;
 static void
 install_gles_hook(void)
 {
-	uuid_t uuid;
-	uint64_t slide = quartzcore_slide();
 	if (!B2L_GLES) {
 		snprintf(gles_install_note, sizeof(gles_install_note), "off in this build");
 		return;
 	}
-	if (!slide || !_dyld_get_shared_cache_uuid(uuid) || memcmp(uuid, CACHE_UUID, 16)) {
-		snprintf(gles_install_note, sizeof(gles_install_note), "not cache 23G90 (slide 0x%llx)",
-		    (unsigned long long)slide);
+	const struct gles_build *b = gles_build_of_cache();
+	if (b == NULL) {
+		snprintf(gles_install_note, sizeof(gles_install_note), "cache is neither 23G90 nor 24B156");
 		return;
 	}
-	uint32_t *at = (uint32_t *)(SWR_PATCH + slide);
-	const uint32_t *resume = (const uint32_t *)(SWR_RESUME + slide);
-	const uint32_t *sw = (const uint32_t *)(SW_NEW_CONTEXT + slide);
-	const uint32_t *gles = (const uint32_t *)(GLES_NEW_CONTEXT + slide);
-	uint32_t *push = (uint32_t *)(PUSH_SURFACE + slide);
-	const uint32_t *track = (const uint32_t *)(TRACK_SURFACE + slide);
-	uint32_t *swap = (uint32_t *)(FB_SWAP_SET_LAYER + slide);
-	if (memcmp(at, SWR_PATCH_WORDS, sizeof(SWR_PATCH_WORDS)) || memcmp(resume, SWR_RESUME_WORDS,
-	    sizeof(SWR_RESUME_WORDS)) || memcmp(sw, SW_NEW_WORDS, sizeof(SW_NEW_WORDS)) ||
-	    memcmp(gles, GLES_NEW_WORDS, sizeof(GLES_NEW_WORDS)) ||
-	    memcmp(push, PUSH_SURFACE_WORDS, sizeof(PUSH_SURFACE_WORDS)) ||
-	    memcmp(track, TRACK_SURFACE_WORDS, sizeof(TRACK_SURFACE_WORDS)) ||
-	    memcmp(swap, FB_SWAP_SET_LAYER_WORDS, sizeof(FB_SWAP_SET_LAYER_WORDS))) {
+	uint64_t slide = quartzcore_slide_for(b->qc_base);
+	if (!slide) {
+		snprintf(gles_install_note, sizeof(gles_install_note), "cache %s: QuartzCore not loaded", b->name);
+		return;
+	}
+	uint32_t *at = (uint32_t *)(b->swr_patch + slide);
+	const uint32_t *resume = (const uint32_t *)(b->swr_resume + slide);
+	const uint32_t *sw = (const uint32_t *)(b->sw_new + slide);
+	const uint32_t *gles = (const uint32_t *)(b->gles_new + slide);
+	uint32_t *push = (uint32_t *)(b->push_surface + slide);
+	const uint32_t *track = (const uint32_t *)(b->track_surface + slide);
+	uint32_t *swap = (uint32_t *)(b->fb_swap_set_layer + slide);
+	if (!words_match(at, b->swr_patch_words, 4) || !words_match(resume, b->swr_resume_words, 2) ||
+	    !words_match(sw, b->sw_new_words, 2) || !words_match(gles, b->gles_new_words, 2) ||
+	    !words_match(push, b->push_words, 4) || !words_match(track, b->track_words, 4) ||
+	    !words_match(swap, b->swap_words, 4)) {
 		snprintf(gles_install_note, sizeof(gles_install_note),
-		    "words differ: patch %08x resume %08x sw %08x gles %08x push %08x track %08x swap %08x", at[0], resume[0],
-		    sw[1], gles[0], push[1], track[1], swap[1]);
+		    "cache %s, words differ: patch %08x resume %08x sw %08x gles %08x push %08x track %08x swap %08x", b->name,
+		    at[0], resume[0], sw[1], gles[0], push[1], track[1], swap[1]);
 		return;
 	}
+	gles_layout = b;
 	sw_new_context_function = (void *(*)(void *, void *, unsigned))(uintptr_t)sw;
 	gles_new_context_function = (void *(*)(void *, void *, unsigned))(uintptr_t)gles;
 	track_surface_function = (void (*)(void *, void *))(uintptr_t)track;
 	b2l_swr_resume = (uint64_t)(uintptr_t)resume;
-	b2l_swr_x21 = SWR_X21_PAGE + slide;
-	b2l_swr_x22 = SWR_X22_PAGE + slide;
+	b2l_swr_x21 = b->swr_x21_page + slide;
+	b2l_swr_x22 = b->swr_x22_page + slide;
 	b2l_push_surface_resume = (uint64_t)(uintptr_t)(push + 4);
+	b2l_push_surface_body_at = (uint64_t)(uintptr_t)b->push_body;
 	b2l_swap_layer_resume = (uint64_t)(uintptr_t)(swap + 4);
 	/* push_surface and fb_swap_set_layer first: their hooks do nothing until
 	 * a GLES context exists. */
@@ -2748,8 +2850,8 @@ install_gles_hook(void)
 	install_gles_no_paths(slide);   /* only GLES contexts ask GLESContext::get */
 	gles_hooked = 1;
 	snprintf(gles_install_note, sizeof(gles_install_note),
-	    "sw_renderer patched at %p, push_surface at %p, fb_swap_set_layer at %p", (void *)at, (void *)push,
-	    (void *)swap);
+	    "cache %s: sw_renderer patched at %p, push_surface at %p, fb_swap_set_layer at %p", b->name, (void *)at,
+	    (void *)push, (void *)swap);
 }
 
 static void *
@@ -2847,10 +2949,12 @@ b2l_ca_context(void *server)
  * QuartzCore, libsystem...), what the waiting ones wait in (mach_msg2_trap is
  * idle, __ioctl the GPU, __psynch_* a lock), and the busiest 64-byte code
  * ranges as image+offset, to symbolise offline (Mesa's nm list, the shared
- * cache's symbols). Diagnostics only: B2L_PROFILE=0 builds without it.
+ * cache's symbols). Diagnostics only: B2L_PROFILE=1 builds with it. Off since
+ * round 124: 200 looks a second from inside backboardd, and the kernel's own
+ * samples (b2l_persistent_log.c) say the same without them.
  */
 #ifndef B2L_PROFILE
-#define B2L_PROFILE 1
+#define B2L_PROFILE 0
 #endif
 #define PROF_HZ          200
 #define PROF_PERIOD_S    15

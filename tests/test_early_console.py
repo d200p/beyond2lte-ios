@@ -48,6 +48,14 @@ static uint64_t host_log_count;static unsigned char host_log_last;
 void b2l_log_append(char c){++host_log_count;host_log_last=(unsigned char)c;}
 unsigned char iso_font[256*16];
 static volatile uint32_t *host_framebuffer;
+void b2l_early_panic(const char *, va_list *);
+typedef uintptr_t vm_offset_t;
+#define FALSE 0
+static int host_interrupts=1,host_flushes,host_flush_error,host_recovery;
+static int ml_set_interrupts_enabled(int on){int was=host_interrupts;host_interrupts=on;return was;}
+static int ml_validate_nofault(vm_offset_t at,size_t size){(void)at;(void)size;return 0;}
+int b2l_log_panic_flush(void){assert(!host_interrupts);host_flushes++;return host_flush_error;}
+void b2l_power_panic_recovery(void){assert(host_flushes==2);host_recovery++;}
 void b2l_early_putc(char c);
 static void _doprnt(const char *fmt,va_list *args,void (*putc_fn)(char),int radix) {
  char text[512]; (void)radix; vsnprintf(text,sizeof(text),fmt,*args);
@@ -109,7 +117,10 @@ int main(void) {
  logged=host_log_count;host_mpidr=1;
  b2l_early_putc('X');b2l_early_trace("foreign CPU\n");panic_format("nested foreign");
  assert(host_log_count==logged&&memcmp(snapshot,second+64,size)==0);
+ /* The log was saved twice, before and after the message, and recovery asked for once. */
+ assert(host_flushes==2&&host_recovery==1);
  host_mpidr=0;panic_format("nested owner");
+ assert(host_flushes==2&&host_recovery==1);
  assert(memcmp(snapshot,second+64,size)==0);
  for(unsigned i=0;i<200;++i)b2l_early_trace("later panic detail %u\n",i);
  assert(memcmp(header,second+64,band)==0);

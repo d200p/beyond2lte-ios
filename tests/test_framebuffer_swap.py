@@ -9,8 +9,8 @@ s=(root/'xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp').read_text()
 get=s[s.index('static uint32_t\nget32('):s.index('\nbool\nIOMobileFramebufferUserClient::initWithTask')]
 # The b2l_fb_probe diagnostic (IOMemoryDescriptor, IOMallocData) is not part of the present path.
 get=get[:get.index('static uint64_t\nb2l_probe_hash(')]+get[get.index('/* Wait until no presentation is queued or being copied. */'):]
-# The display-controller dump and the scanout flip touch registers; the mock class stubs them out.
-get=get[:get.index('void\nAppleCLCD::deconDumpMain(')]+get[get.index('/* Copy the queued layers into the panel, then release them and go idle. */'):]
+# The panel's power, the display-controller dump and the scanout flip touch registers; the mock class stubs them out.
+get=get[:get.index("/* S10 port: display off/on, see fBlanked. Called from iOS's display power")]+get[get.index('/* Copy the queued layers into the panel, then release them and go idle. */'):]
 code=r'''
 #include <cassert>
 #include <cstdint>
@@ -36,7 +36,7 @@ typedef void *thread_call_param_t;
 typedef struct call *thread_call_t;
 struct Memory {uint64_t length;uint64_t getLength(){return length;}};
 struct B2LSurface {
- uint32_t width=4,height=3,bytesPerRow=24,offset=8,pixelFormat=B2L_FB_FORMAT_BGRA;
+ uint32_t id=0,width=4,height=3,bytesPerRow=24,offset=8,pixelFormat=B2L_FB_FORMAT_BGRA;
  uint32_t bytesPerElement=4,elementWidth=1,elementHeight=1;
  uint8_t data[80]{};Memory backing{80};Memory *memory=&backing;int refs=0;
  uintptr_t kernelAddress(){return (uintptr_t)data;}
@@ -52,6 +52,7 @@ static uint64_t now;
 static uint64_t mach_absolute_time(){return now+=10;}
 #define NSEC_PER_SEC 1000000000ull
 static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns){*ns=t;}
+static void nanoseconds_to_absolutetime(uint64_t ns,uint64_t *t){*t=ns;}
 static unsigned traces,begins,ends;
 __attribute__((format(printf,1,2))) static void b2l_diag_record(const char *f,...){
  char b[512];va_list a;va_start(a,f);vsnprintf(b,sizeof(b),f,a);va_end(a);++traces;
@@ -82,13 +83,21 @@ class AppleCLCD {
  /* Scanout is off in this harness: every frame takes the copy path under test. */
  bool flipTo(B2LSurface*,const Layer*){return false;}
  void pointAtPanel(){}
+ /* Nor does it scale or present with the GPU, or turn the display off. */
+ bool fBlanked=false,fScaled=false,fGpuPresent=false;uint32_t fShadowStride=20,fOutWidth=4,fOutHeight=3,fGpuLogs=0,fGpuFallbacks=0;
+ uint32_t fLastSeed=0;uint64_t fGpuFrames=0,fLastGpuFrame=0;B2LSurface *fLastSource=nullptr;
+ bool copyScaled(B2LSurface*,const Layer*,bool,uint64_t*,uint64_t*,bool*){return false;}
 };
+static void b2l_surface_cpu_access(B2LSurface*){}
+static uint32_t b2l_surface_current_seed(B2LSurface*){return 0;}
+static bool b2l_mali_present_scaled(uint32_t,uint32_t,uint32_t,uint32_t,uint64_t*){return false;}
 static AppleCLCD *the_fb;
 static void run_worker(){if(pending_owner){pending_owner=nullptr;AppleCLCD::copyWorker(the_fb,nullptr);}}
 ''' + get.replace('__asm__ volatile("dsb sy":::"memory");','/* host: no ARM barrier */') + r'''
 static void put(uint8_t *p,unsigned off,uint32_t v){memcpy(p+off,&v,4);}
 // Build the userland client object, not a kernel-layout struct. Native
-// SwapEnd sends exactly client+0x18 through client+0x59f (0x588 bytes).
+// SwapEnd sends client+0x18 through client+0x59f in iOS 26 (0x588 bytes) and through client+0x6f7 in 27.2.1 (0x6e0);
+// the fields below are at the same places in both, and the kernel reads no further.
 static void layer(uint8_t *client,unsigned i,unsigned id,unsigned mask=0,unsigned w=4,unsigned h=3) {
  put(client,0x164,1u<<i);put(client,0x168,mask);put(client,0xb4+i*4,id);
  put(client,0xc4+i*16,0);put(client,0xc8+i*16,0);
@@ -183,6 +192,12 @@ int main(){
  assert(fb.fCopyLogs==64&&begins==64&&ends==64);   /* bounded, always paired */
 }
 '''
+# Both records, and nothing else, reach swap(); only iOS 26's length is copied.
+end=s[s.index('case kB2LFBSwapEnd: {'):];end=' '.join(end[:end.index('break;\n\t}\n')].split())
+assert '#define B2L_FB_SWAP_REC_SIZE          0x588\n' in s and '#define B2L_FB_SWAP_REC_SIZE_27       0x6e0\n' in s
+assert ('args->structureInput == NULL || (args->structureInputSize != B2L_FB_SWAP_REC_SIZE && '
+        'args->structureInputSize != B2L_FB_SWAP_REC_SIZE_27)) {') in end
+assert 'uint8_t rec[B2L_FB_SWAP_REC_SIZE];' in end and 'memcpy(rec, args->structureInput, sizeof(rec));' in end
 with tempfile.TemporaryDirectory(prefix='b2l-fb-swap-') as tmp:
  tmp=Path(tmp);src=tmp/'check.cpp';src.write_text(code);binary=tmp/'check'
  subprocess.run(['clang++','-std=c++17','-g','-O1','-Wall','-Wextra','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(root/'xnu-overlay/iokit/Kernel/arm'),str(src),'-o',str(binary)],check=True)

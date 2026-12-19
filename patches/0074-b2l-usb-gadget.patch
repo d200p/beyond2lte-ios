@@ -1,0 +1,8 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -233,4 +233,5 @@
+ bsd/net/b2l_wifi_sta.c optional b2l
+ bsd/net/b2l_hakios_sta.c optional b2l
+ bsd/net/b2l_hakios_apple80211.c optional b2l
++bsd/dev/b2l_usb_gadget.c optional b2l
+ bsd/net/flowadv.c			optional networking bound-checks

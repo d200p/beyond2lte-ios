@@ -80,7 +80,18 @@ python3 "$repo_root/scripts/apply-board-patches.py" "$xnu_path" \
   "$repo_root/patches/0065-b2l-power.patch" \
   "$repo_root/patches/0066-b2l-mali-g76-selftest.patch" \
   "$repo_root/patches/0067-b2l-gpu-ui-exec.patch" \
-  "$repo_root/patches/0068-b2l-backboardd-pc-sampler.patch"
+  "$repo_root/patches/0068-b2l-backboardd-pc-sampler.patch" \
+  "$repo_root/patches/0069-b2l-s2mpb02-torch.patch" \
+  "$repo_root/patches/0070-b2l-usb-look.patch" \
+  "$repo_root/patches/0071-b2l-wifi-en0.patch" \
+  "$repo_root/patches/0072-b2l-wifi-apple80211.patch" \
+  "$repo_root/patches/0073-b2l-network-null-tables.patch" \
+  "$repo_root/patches/0074-b2l-usb-gadget.patch" \
+  "$repo_root/patches/0075-b2l-darwin27-system-calls.patch" \
+  "$repo_root/patches/0076-b2l-spawnattr27.patch" \
+  "$repo_root/patches/0077-b2l-metal-apps.patch" \
+  "$repo_root/patches/0078-b2l-metal-learn.patch" \
+  "$repo_root/patches/0079-b2l-workloop-owner.patch"
 # New files have separate provenance and are kept as an overlay.
 while IFS= read -r -d '' source_file; do
   relative="${source_file#"$repo_root/xnu-overlay/"}"

@@ -23,6 +23,10 @@
 #include <arm64/b2l_arm64e_compat.h>
 #include <arm64/b2l_diag.h>
 #include <sys/proc_internal.h>
+#include <sys/resourcevar.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
 #include <sys/vnode.h>
 #include "b2l_amfi.h"
 
@@ -30,7 +34,7 @@ void b2l_sandbox_register(void);
 
 static _Atomic uint64_t b2l_sandbox_seen[2];
 static _Atomic uint32_t b2l_sandbox_other_seen;
-static _Atomic uint64_t b2l_sandbox_priv_seen;
+static _Atomic uint64_t b2l_sandbox_priv_seen[2]; /* refused, granted */
 static _Atomic uint32_t b2l_sandbox_other_priv_seen;
 static bool b2l_sandbox_registered; /* only written by the BSD init thread */
 static mac_policy_handle_t b2l_sandbox_handle;
@@ -56,9 +60,10 @@ static _Atomic uint32_t b2l_sandbox_container_traces;
 #define B2L_PROC_ARGSLEN(p) ((size_t)(p)->p_argslen)
 #define B2L_PROC_USER_STACK(p) ((p)->user_stack)
 #include "b2l_sandbox_identity.h"
+#include "b2l_sandbox_priv.h"
 #include "b2l_mach_filter.h"
 
-/* At most129 operation and65 privilege lines per boot, regardless of callers.
+/* At most129 operation and 136 privilege lines per boot, regardless of callers.
  * Only numeric API identifiers are logged; no task names, IDs or user data. */
 static void
 b2l_sandbox_log_operation(int operation)
@@ -119,20 +124,35 @@ b2l_sandbox_syscall(struct proc *process, int operation, user_addr_t argument)
     }
 }
 
+/* Round 122: the caller's own entitlement decides (b2l_sandbox_priv.h). Called
+ * with the credential the kernel checks, which the caller keeps alive.
+ * b2l_priv=0 in the boot-args goes back to the work interval alone. */
 static int
-b2l_sandbox_priv_grant(kauth_cred_t credential __unused, int privilege)
+b2l_sandbox_priv_grant(kauth_cred_t credential, int privilege)
 {
     if (!b2l_sandbox_development_enabled()) return EPERM;
-    if (privilege >= 1000 && privilege < 1064) {
-        uint64_t bit = UINT64_C(1) << ((unsigned)privilege - 1000u);
-        if (!(os_atomic_or_orig(&b2l_sandbox_priv_seen, bit, relaxed) & bit)) {
-            printf("B2L Sandbox: privilege %d %s\n", privilege,
-                privilege == PRIV_WORK_INTERVAL ? "granted" : "not granted");
-        }
-    } else if (!os_atomic_xchg(&b2l_sandbox_other_priv_seen, 1u, relaxed)) {
-        printf("B2L Sandbox: other privilege not granted\n");
+    if (privilege == PRIV_WORK_INTERVAL) return 0;
+    static uint32_t enabled = UINT32_MAX;
+    if (enabled == UINT32_MAX) {
+        uint32_t value = 1;
+        (void)PE_parse_boot_argn("b2l_priv", &value, sizeof(value));
+        enabled = value != 0;
     }
-    return privilege == PRIV_WORK_INTERVAL ? 0 : EPERM;
+    const int index = b2l_priv_index(privilege);
+    if (index < 0) {
+        if (os_atomic_inc_orig(&b2l_sandbox_other_priv_seen, relaxed) < 8) {
+            printf("B2L Sandbox: privilege %d unknown, not granted\n", privilege);
+        }
+        return EPERM;
+    }
+    const bool granted = enabled && b2l_amfi_cred_bool(credential, b2l_priv_entitlements[index].entitlement);
+    const uint64_t bit = UINT64_C(1) << (unsigned)index;
+    if (!(os_atomic_load(&b2l_sandbox_priv_seen[granted], relaxed) & bit) &&
+        !(os_atomic_or_orig(&b2l_sandbox_priv_seen[granted], bit, relaxed) & bit)) {
+        printf("B2L Sandbox: privilege %d %s (%s)\n", privilege, granted ? "granted" : "not granted",
+            b2l_priv_entitlements[index].entitlement);
+    }
+    return granted ? 0 : EPERM;
 }
 
 /* Record the container launchd passed in the Sandbox spawn attributes.
@@ -153,10 +173,29 @@ b2l_sandbox_launch(proc_t process, pid_t parent __unused, pid_t responsible __un
     return 0;
 }
 
+/* Round 115 (B2LBacklight.h): the brightness service goes when backboardd ends
+ * soon after its start (round 121), so it is told how long backboardd lived. */
+extern void b2l_backlight_backboardd_ended(uint64_t lived);
+
+static uint64_t
+b2l_sandbox_seconds_lived(proc_t process)
+{
+    uint64_t ns = 0;
+    const uint64_t start = process->p_stats != NULL ? process->p_stats->ps_start : 0, now = mach_absolute_time();
+    if (start != 0 && now > start) {
+        absolutetime_to_nanoseconds(now - start, &ns);
+    }
+    return ns / NSEC_PER_SEC;
+}
+
 static void
 b2l_sandbox_process_exit(proc_t process)
 {
     b2l_sandbox_container_forget(proc_uniqueid(process));
+    /* launchd's own one: the Metal tests start children of the same name (userspace/b2l-gpu.c) */
+    if (proc_ppid(process) == 1 && strncmp(proc_best_name(process), "backboardd", sizeof("backboardd")) == 0) {
+        b2l_backlight_backboardd_ended(b2l_sandbox_seconds_lived(process));
+    }
     b2l_extension_process_exit(process);
 }
 

@@ -26,7 +26,28 @@ if [[ "${B2L_CCACHE:-0}" == 1 ]] && command -v ccache >/dev/null; then
   wrap_dir="$build_root/ccache-bin"
   mkdir -p "$wrap_dir"
   for tool in clang clang++; do
-    printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -sdk macosx -find "$tool")" > "$wrap_dir/$tool"
+    # XNU asks for -MJ FILE (one compile_commands.json entry per object), which
+    # ccache refuses to cache: 1169 of 1267 files at round 114. Nothing here
+    # reads those entries, so the wrapper leaves an empty one and drops the pair.
+    {
+      echo '#!/bin/sh'
+      cat <<'WRAPPER'
+left=$#
+while [ "$left" -gt 0 ]; do
+  argument=$1
+  shift
+  left=$((left - 1))
+  if [ "$argument" = -MJ ] && [ "$left" -gt 0 ]; then
+    : > "$1"
+    shift
+    left=$((left - 1))
+  else
+    set -- "$@" "$argument"
+  fi
+done
+WRAPPER
+      printf 'exec ccache %s "$@"\n' "$(xcrun -sdk macosx -find "$tool")"
+    } > "$wrap_dir/$tool"
     chmod +x "$wrap_dir/$tool"
   done
   compiler_args=(CC="$wrap_dir/clang" CXX="$wrap_dir/clang++")

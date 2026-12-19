@@ -1,0 +1,167 @@
+--- a/bsd/sys/event_private.h
++++ b/bsd/sys/event_private.h
+@@ -269,7 +269,15 @@
+ #define NOTE_WL_END_OWNERSHIP    0x00000020
+ #define NOTE_WL_DISCOVER_OWNER   0x00000080
+ #define NOTE_WL_IGNORE_ESTALE    0x00000100
+-#define NOTE_WL_UPDATES_MASK     0x000001f0 /* Mask of all the [in] updates above */
++/*
++ * B2L (round 124): iOS 27's libdispatch. A synchronous waiter names the thread it
++ * believes will let the workloop go. Only with NOTE_WL_DISCOVER_OWNER: the thread
++ * becomes the owner if the workloop has neither an owner nor a servicer, and only
++ * until somebody who knows better says otherwise. The knote is never attached,
++ * never woken and never waited for (b2l_wl_owner.h).
++ */
++#define NOTE_WL_PROVISIONAL_OWNER 0x00000200
++#define NOTE_WL_UPDATES_MASK     0x000003f0 /* Mask of all the [in] updates above */
+ 
+ #define NOTE_WL_UPDATE_OWNER     0 /* ... compatibility define ... */
+ 
+--- a/bsd/sys/eventvar.h
++++ b/bsd/sys/eventvar.h
+@@ -405,6 +405,7 @@
+ #endif /* CONFIG_PREADOPT_TG_DEBUG */
+ 
+ 	struct turnstile   *kqwl_turnstile;               /* turnstile for sync IPC/waiters */
++	bool                kqwl_owner_provisional;       /* B2L: see NOTE_WL_PROVISIONAL_OWNER */
+ 	kqueue_id_t         kqwl_dynamicid;               /* dynamic identity */
+ 	uint64_t            kqwl_params;                  /* additional parameters */
+ 	LIST_ENTRY(kqworkloop) kqwl_hashlink;             /* linkage for search list */
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1998,6 +1998,9 @@
+ #pragma mark workloop_filtops
+ 
+ #define EPREEMPTDISABLED (-1)
++/* B2L: NOTE_WL_PROVISIONAL_OWNER was looked at and its knote is not to exist */
++#define EPROVISIONAL     (-2)
++#include "b2l_wl_owner.h"
+ 
+ static inline void
+ filt_wllock(struct kqworkloop *kqwl)
+@@ -2071,6 +2074,11 @@
+ 	uint64_t mask = kev->ext[EV_EXTIDX_WL_MASK];
+ 	uint64_t udata = 0;
+ 	struct turnstile *ts = TURNSTILE_NULL;
++
++	if (op == FILT_WLTOUCH && (kev->fflags & NOTE_WL_PROVISIONAL_OWNER)) {
++		/* that thread waits here itself: its knote is not ours to wake */
++		return EPROVISIONAL;
++	}
+ 
+ 	filt_wllock(kqwl);
+ 
+@@ -2189,6 +2197,11 @@
+ 	 * Commit ownership and QoS changes if any, possibly wake up waiters
+ 	 */
+ 
++	if ((kev->fflags & NOTE_WL_PROVISIONAL_OWNER) &&
++	    !b2l_wl_provisional_useful(cur_owner, kqr_thread(kqr), new_owner)) {
++		goto out;
++	}
++
+ 	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake) {
+ 		goto out;
+ 	}
+@@ -2199,6 +2212,12 @@
+ 	if (new_owner == kqr_thread(kqr)) {
+ 		new_owner = THREAD_NULL;
+ 	}
++
++	if (b2l_wl_provisional_ends(kev->fflags, kqwl->kqwl_owner_provisional)) {
++		new_owner = THREAD_NULL;
++	}
++	kqwl->kqwl_owner_provisional = b2l_wl_provisional_after(kev->fflags,
++	    kqwl->kqwl_owner_provisional, cur_owner, new_owner);
+ 
+ 	if (cur_owner != new_owner) {
+ 		kqwl->kqwl_owner = new_owner;
+@@ -2317,6 +2336,9 @@
+ 	if (extra_thread_ref) {
+ 		thread_deallocate_safe(extra_thread_ref);
+ 	}
++	if (error == 0 && (kev->fflags & NOTE_WL_PROVISIONAL_OWNER)) {
++		return EPROVISIONAL;
++	}
+ 	return error;
+ }
+ 
+@@ -2429,7 +2451,8 @@
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+ 	case NOTE_WL_THREAD_REQUEST:
+-		if (kn->kn_id != kqwl->kqwl_dynamicid) {
++		if (kn->kn_id != kqwl->kqwl_dynamicid ||
++		    (kn->kn_sfflags & NOTE_WL_PROVISIONAL_OWNER)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2461,6 +2484,11 @@
+ 			error = EINVAL;
+ 			goto out;
+ 		}
++		if ((kn->kn_sfflags & NOTE_WL_PROVISIONAL_OWNER) &&
++		    !(kn->kn_sfflags & NOTE_WL_DISCOVER_OWNER)) {
++			error = EINVAL;
++			goto out;
++		}
+ 		break;
+ 
+ 	case NOTE_WL_SYNC_IPC:
+@@ -2468,7 +2496,8 @@
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
++		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER |
++		    NOTE_WL_PROVISIONAL_OWNER)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2492,6 +2521,10 @@
+ 	if (error) {
+ 		/* If userland wants ESTALE to be hidden, fail the attach anyway */
+ 		if (error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE)) {
++			error = 0;
++		}
++		/* B2L: the provisional owner was all this was for */
++		if (error == EPROVISIONAL) {
+ 			error = 0;
+ 		}
+ 		knote_set_error(kn, error);
+@@ -2653,7 +2686,8 @@
+ 	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
+ 
+-	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
++	if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_PROVISIONAL_OWNER)) &&
++	    (kev->flags & EV_DELETE)) {
+ 		return EINVAL;
+ 	}
+ 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
+@@ -2725,6 +2759,9 @@
+ 	} else {
+ 		error = filt_wlupdate(kqwl, kn, kev, qos_index, FILT_WLTOUCH);
+ 		filt_wlremember_last_update(kn, kev, error);
++	}
++	if (error == EPROVISIONAL) {
++		return 0;
+ 	}
+ 	if (error == EPREEMPTDISABLED) {
+ 		error = 0;
+@@ -3401,6 +3438,7 @@
+ 		}
+ 		thread_deallocate(cur_owner);
+ 		kqwl->kqwl_owner = THREAD_NULL;
++		kqwl->kqwl_owner_provisional = false;
+ 	}
+ 
+ 	if (kqwl->kqwl_state & KQ_HAS_TURNSTILE) {
+@@ -5645,6 +5683,7 @@
+ 			 * owners and everything would basically go downhill from here.
+ 			 */
+ 			kqu.kqwl->kqwl_owner = THREAD_NULL;
++			kqu.kqwl->kqwl_owner_provisional = false;
+ 			if (kqworkloop_override(kqu.kqwl)) {
+ 				thread_drop_kevent_override(thread);
+ 			}

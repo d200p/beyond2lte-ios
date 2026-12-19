@@ -72,8 +72,16 @@ static void b2l_early_trace(const char *fmt, ...) {
     va_end(args); assert(n >= 0 && (unsigned)n < sizeof(logs) - log_size);
     log_size += (unsigned)n;
 }
+static unsigned band23;          /* round 103: b2l_wifi_band, 0 when not given */
 static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
-    assert(!strcmp(name, "b2l_wifi_diag") && size == 4); *(uint32_t *)value = mode; return 1;
+    assert(size == 4);
+    if (!strcmp(name, "b2l_wifi_defer")) return 0;     /* round 103: the default, 360 s */
+    if (!strcmp(name, "b2l_wifi_band")) {
+        if (!band23) return 0;
+        *(uint32_t *)value = band23; return 1;
+    }
+    if (!strcmp(name, "b2l_wifi_hostcap")) return 0;   /* round 115: the default, 1 */
+    assert(!strcmp(name, "b2l_wifi_diag")); *(uint32_t *)value = mode; return 1;
 }
 static uint64_t mach_absolute_time(void) { return now_us; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t * 1000; }
@@ -96,7 +104,8 @@ static void delay_for_interval(unsigned n, unsigned unit) {
         assert(mode >= 11 && n == 360 && !deferred_s && !maps); deferred_s = n; return;
     }
     assert(unit == NSEC_PER_MSEC && (n == 1 || n == 20 || n == 200 ||
-        (mode >= 5 && (n == 9 || n == 100)) || (mode >= 11 && n == 6000) || (mode >= 18 && n == 1000))); now_us += n * 1000;
+        (mode >= 5 && (n == 9 || n == 100)) || (mode >= 11 && n == 6000) || (mode >= 18 && n == 1000) ||
+        (mode >= 25 && (n == 2 || n == 10)))); now_us += n * 1000;
 }
 static kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *out) {
     assert(mode >= 11 && !thread_starts++ && !maps);
@@ -125,7 +134,12 @@ typedef void *vm_map_t;
 #define VM_KERN_MEMORY_IOKIT 1
 #define ptoa_64(p) ((uint64_t)(p) << PAGE_SHIFT)
 #define HOST13_PA 0x9f000000u
-#define HOST13_BYTES 0x40000u
+#define HOST13_BYTES 0x100000u          /* the most: mode 24's 1 MiB */
+/* mode 24 (the S9's settings): 1 MiB, 255 receive buffers from 0x40000, no host_cap */
+#define HOST13_SIZE (mode >= 24 ? 0x100000u : 0x40000u)
+#define RX_BASE (mode >= 24 ? 0x50000u : 0x30000u)
+#define EV_BASE (mode >= 24 ? 0x40000u : 0x16000u)  /* round 106: mode 24's event buffers high */
+#define RX_COUNT (mode >= 24 ? 255u : 32u)
 static vm_map_t kernel_map;
 static pmap_t kernel_pmap;
 static _Alignas(16384) uint8_t host_cpu[HOST13_BYTES];
@@ -134,7 +148,7 @@ static unsigned host13_fault, host_allocs, cleans, flushes, bme_ever, hostready1
 static uint32_t mailbox13;
 static kern_return_t kmem_alloc_contig(vm_map_t map, vm_offset_t *va, vm_size_t size, vm_offset_t mask,
     ppnum_t max, ppnum_t pmask, unsigned flags, int tag) {
-    assert(mode >= 13 && !map && size == HOST13_BYTES && mask == PAGE_MASK && max == 0x3ffff && !pmask);
+    assert(mode >= 13 && !map && size == HOST13_SIZE && mask == PAGE_MASK && max == 0x3ffff && !pmask);
     assert(flags == (KMA_DATA | KMA_ZERO | KMA_PERMANENT) && tag == VM_KERN_MEMORY_IOKIT && !host_allocs++);
     if (host13_fault == 1) return 3;
     memset(host_cpu, 0, sizeof(host_cpu));      /* KMA_ZERO, through the cache */
@@ -144,13 +158,13 @@ static kern_return_t kmem_alloc_contig(vm_map_t map, vm_offset_t *va, vm_size_t 
 }
 ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va) {
     uintptr_t base = (uintptr_t)host_cpu;
-    assert(!pmap && va >= base && va < base + HOST13_BYTES && !((va - base) % PAGE_SIZE));
+    assert(!pmap && va >= base && va < base + HOST13_SIZE && !((va - base) % PAGE_SIZE));
     unsigned page = (unsigned)((va - base) / PAGE_SIZE);
     return (HOST13_PA >> PAGE_SHIFT) + page + (host13_fault == 2 && page == 3 ? 7u : 0u);
 }
 static unsigned host13_offset(vm_offset_t va, unsigned long size) {
     uintptr_t base = (uintptr_t)host_cpu;
-    assert(mode >= 13 && host_allocs == 1 && va >= base && size && va + size <= base + HOST13_BYTES);
+    assert(mode >= 13 && host_allocs == 1 && va >= base && size && va + size <= base + HOST13_SIZE);
     return (unsigned)(va - base);
 }
 static void CleanPoC_DcacheRegion(vm_offset_t va, unsigned long size) {
@@ -170,7 +184,7 @@ struct b2l_ram_range { uint64_t base, size; };
 static struct b2l_ram_range b2l_owned_ram[1] = { { 0x80000000u, 0x20000000u } };
 static unsigned b2l_owned_ram_count = 1;
 static int b2l_ram_contains_range(const struct b2l_ram_range *r, unsigned n, uint64_t pa, uint64_t size) {
-    assert(r == b2l_owned_ram && n == 1 && size == HOST13_BYTES);
+    assert(r == b2l_owned_ram && n == 1 && size == HOST13_SIZE);
     return host13_fault != 3 && pa >= r->base && pa + size <= r->base + r->size;
 }
 /* Bus mastering: off on both sides, or (mode 13, host memory in place) on at
@@ -226,13 +240,28 @@ static void start_firmware(void) {
     tcm11_put(0x2f0720, 1);                 /* the firmware wrote one control completion */
 }
 static unsigned rx22_db, rx22_take;     /* mode 22: rx post doorbells; how many the chip takes */
+static unsigned rxbufpost24;            /* round 104: rxbufpost_sz asked before the receive buffers */
+#define RXLEN (mode >= 24 ? 1670u : 2048u)  /* the length the receive buffers are posted with */
 /* Mode 23: the access point. */
 static unsigned j23_link, j23_flow, j23_tx_r, j23_msg, j23_keys, j23_offers, j23_left, j23_fault, j23_rx_w, j23_tx_cw;
-static unsigned rx23_free[64], nrx23_free;
+static unsigned j26_silent, j26_downs, j26_deaf, sta_step;
+static unsigned j26_notx, j26_stuck, j26_burst, j26_lost1, j26_gone, j26_pm, j26_joins, j26_tx_items, j26_rx_items, j26_torn;
+static unsigned j23_nocmplt;    /* round 109: frames written into the buffers, no completion (boot 108) */
+/* round 110, mode 25: allmulti set, the group key renewed (1: message 1 sent, 2: message 2 checked), en0's ARP */
+static unsigned j23_allmulti, j23_rekey, j23_arp, roam_off_set;
+static const uint8_t j23_gtk2[16] = { 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f };
+/* en0 as the stubs of bsd/net/b2l_net.c see it */
+static unsigned net_attached, net_up, net_inputs, net_dequeues, net_reports;
+static uint8_t net_mac[6], net_frame23[14 + 20 + 8 + 8];
+static unsigned rx23_free[512], nrx23_free;
 static uint8_t j23_aa[6], j23_spa[6], j23_anonce[32], j23_snonce[32], j23_pmk[32], j23_ptk[48];
 static const uint8_t j23_rsn[22] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
 static const uint8_t j23_gtk[16] = { 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f };
 static void flowcreate23(const uint8_t *b);
+static void flowdelete23(const uint8_t *b);
+/* round 111, mode 26: bsd/net/b2l_wifi_sta.c as the radio sees it (a script of iOS's requests) */
+static unsigned sta_started, sta_step, sta_done_n, sta_heard, sta_heard_resets, sta_joined, sta_left_n, net_wireless;
+static int sta_done_err[8], sta_left_err[4];
 static void ev23(unsigned type, unsigned status, unsigned reason, unsigned flags);
 /* Mode 13 writes into the running firmware's RAM only what dhd_prot_init
  * writes, all before bus mastering except the control submission write index. */
@@ -249,10 +278,10 @@ static void tcm13_write(uint32_t address, uint32_t value) {
     else if (address == 0x2f0730 && hostready13)     /* the read index given back */
         assert(mode >= 15 && master13_on() && db0_13 >= 2 && value == tcm13(0x2f0720));
     else if (address == 0x2f0704 && hostready13)     /* mode 22: the rx post ring; mode 23 posts again */
-        assert(mode >= 22 && master13_on() && (!rx22_db ? value == 32 && !tcm13(0x2f0704) && !tcm13(0x2f0714) :
+        assert(mode >= 22 && master13_on() && (!rx22_db ? value == RX_COUNT && !tcm13(0x2f0704) && !tcm13(0x2f0714) :
             mode >= 23 && value < 512));
     else if ((address == 0x2f0708 || address == 0x2f0718) && hostready13)     /* mode 23: flow ring 2 */
-        assert(mode >= 23 && master13_on() && (value == 0 ? !j23_flow : address == 0x2f0708 && j23_flow && value < 64));
+        assert(mode >= 23 && master13_on() && (j23_flow ? address == 0x2f0708 && value < 64 : !value));
     else if ((address == 0x2f0734 || address == 0x2f0738) && hostready13)     /* mode 23: tx, rx completions read */
         assert(mode >= 23 && master13_on() && value < (address == 0x2f0734 ? 1024u : 512u));
     else assert(!bme_ever && !hostready13 && (index ? !value : 1));
@@ -260,8 +289,11 @@ static void tcm13_write(uint32_t address, uint32_t value) {
 }
 /* Mode 14: the ioctl, then (unless fault 7) its acknowledgement, its
  * completion and WLC_IOCTL_MAGIC in the first ioctl-response buffer. */
+static const char *iovar_name(unsigned cmd, const char *input) { return cmd == 262 || cmd == 263 ? input : "(not an iovar)"; }
 static void ioctl14(uint32_t value) {
     assert(mode >= 14 && value == 0xff000007 && tcm13(0x2f0700) == 7 && tcm13(0x2f0710) == 6 && !ioctl14_db++);
+    /* Round 104: every mode posts the receive buffers after the scans; mode 24 after rxbufpost_sz too. */
+    assert(!rx22_db);
     db0_13++;
     const uint8_t *item = host_dram + 40 * 6;
     uint32_t request, cmd, low, high;
@@ -320,7 +352,7 @@ static const struct { uint8_t bssid[6]; uint16_t chanspec; int16_t rssi; } scan1
     { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x04 }, 0xd095, -80 },
 };
 static unsigned buffer13(unsigned id) {
-    return id <= 2 ? 0x12000 + 0x2000 * (id - 1) : id <= 6 ? 0x16000 + 0x800 * (id - 3) :
+    return id <= 2 ? 0x12000 + 0x2000 * (id - 1) : id <= 6 ? EV_BASE + 0x800 * (id - 3) :
         id <= 8 ? 0x18000 + 0x2000 * (id - 7) : id <= 10 ? 0x1e000 + 0x1000 * (id - 9) : 0x1d000 + 0x800 * (id - 11);
 }
 static unsigned d2h_total13, h2d_seen13;   /* mode 19: completions written, submissions read, through wraps */
@@ -339,6 +371,7 @@ static void d2h13(const uint32_t words[6]) {
 static void scan18_deliver(void) {
     while (escan18 && scan18_next <= 5 && nev18) {
         if (scan18_next == 5 && host13_fault == 15) return;
+        if (j26_deaf && sta_step > 1 && !j26_downs) { if (!scan18_next) j26_silent++; scan18_next = 5; }   /* only the final event */
         const unsigned id = ev18[--nev18], last = scan18_next == 5, datalen = last ? 12 : mode >= 23 ? 162 : 140;
         uint8_t packet[256] = { 0 };
         memcpy(packet, firmware_chip_mac, 6); memcpy(packet + 6, firmware_chip_mac, 6);
@@ -378,6 +411,11 @@ static void iovar15(uint32_t value) {
         if (b[0] == 0x03) {         /* mode 23: flow ring 2 */
             assert((unsigned)b[3] == (254 + item) % 253);
             flowcreate23(b);
+            continue;
+        }
+        if (b[0] == 0x05) {         /* mode 26: flow ring 2 deleted after a link */
+            assert((unsigned)b[3] == (254 + item) % 253);
+            flowdelete23(b);
             continue;
         }
         if (b[0] == 0x0d) {         /* mode 18: an event buffer given back */
@@ -422,6 +460,8 @@ static void iovar15(uint32_t value) {
     } else if (cmd == 263 && !strcmp(input, "cur_etheraddr")) {
         assert(mode >= 16 && length == 20 && !memcmp(input + 14, firmware_chosen_mac, 6));
         memcpy(chip16, input + 14, 6); have16 = 1; answer = host13_fault != 9;
+    } else if (cmd == 3) {                           /* round 115: WLC_DOWN, after three silent scans */
+        assert(mode >= 26 && length == 4 && up17 && !j23_link && j26_silent >= 3); up17 = 0; j26_downs++;
     } else if (cmd == 2) {
         static const uint8_t zero[4];
         assert(mode >= 17 && length == 4 && !memcmp(input, zero, 4)); up17 = 1; answer = host13_fault != 11;
@@ -431,6 +471,18 @@ static void iovar15(uint32_t value) {
     } else if (cmd == 262 && !strcmp(input, "sup_wpa")) {
         static const uint32_t one = 1;
         assert(mode >= 21 && length == 32); data = &one; resp = 4;
+    } else if (cmd == 262 && !strcmp(input, "rxbufpost_sz")) {
+        static const uint32_t size = 1670;     /* what the BCM4375's firmware answers (boots 99-103) */
+        assert(mode >= 24 && length == 32 && !rx22_db); data = &size; resp = 4; rxbufpost24 = 1;
+    } else if (cmd == 262 && !strcmp(input, "counters")) {
+        /* round 101: wl_cnt_info_t, version 30: one xtlv 0x100 of 32 counts (k * 3), then 0x400 of 8 */
+        static uint8_t cnt[4 + 4 + 128 + 4 + 32];
+        memset(cnt, 0, sizeof(cnt));
+        cnt[0] = 30; cnt[2] = (uint8_t)(sizeof(cnt) - 4);
+        cnt[4] = 0x00; cnt[5] = 0x01; cnt[6] = 128;
+        for (unsigned k = 0; k < 32; k++) cnt[8 + 4 * k] = (uint8_t)(k * 3);
+        cnt[136] = 0x00; cnt[137] = 0x04; cnt[138] = 32;
+        assert(mode >= 24 && length == 2048); data = cnt; resp = sizeof(cnt);
     } else if (cmd == 262 && !strcmp(input, "cisdump")) {
         /* boot 95: a CIS with the chip's address (never logged), the board type and revision */
         static uint8_t cis[48];
@@ -518,17 +570,44 @@ static void iovar15(uint32_t value) {
         uint32_t v; const unsigned n = (unsigned)strlen(input) + 1; memcpy(&v, input + n, 4);
         assert(mode >= 23 && length == n + 4 && !j23_link &&
             v == (!strcmp(input, "wsec") ? 4u : !strcmp(input, "wpa_auth") ? 0x80u : 0u));
+    } else if (cmd == 263 && !strcmp(input, "roam_off")) {    /* round 116: the firmware does not move by itself */
+        uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
+        assert(mode >= 23 && length == strlen(input) + 5 && v == 1 && !j23_link);
+        roam_off_set++;
+    } else if (cmd == 263 && !strcmp(input, "allmulti")) {
+        uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
+        assert(mode >= 25 && v == 1 && j23_keys == 2 && !j23_allmulti++);
+    } else if (cmd == 262 && !strcmp(input, "dump")) {
+        /* round 105: the firmware's own text; an address and the name must be held back */
+        static const char text[] = "pool shared: len 64 avail 60\npool rxlfrag: len 225 avail 0\n"
+            "peer 00:11:22:aa:bb:01 rx 4\nbss ModelNet up\n";
+        assert(mode >= 24 && length == 2048);
+        if (!strcmp(input + 5, "pktpool")) {
+            data = text; resp = (unsigned)sizeof(text);
+        } else {
+            status = -23;
+        }
     } else if (cmd == 263 && !strcmp(input, "wpaie")) {
         assert(mode >= 23 && length == 28 && !memcmp(input + 6, j23_rsn, 22));
+    } else if (cmd == 86) {                          /* round 115: WLC_SET_PM 0 */
+        uint32_t v; memcpy(&v, input, 4);
+        assert(mode >= 26 && length == 4 && !v && j23_keys == 2); j26_pm++;
     } else if (cmd == 26) {                          /* mode 23: WLC_SET_SSID, the join */
         uint32_t n, count; memcpy(&n, input, 4); memcpy(&count, input + 44, 4);
-        assert(mode >= 23 && length == 52 && n == 8 && !memcmp(input + 4, "ModelNet", 8) && count == 1);
+        assert(mode >= 23 && length == 52 && n == 8 && !memcmp(input + 4, "ModelNet", 8) && !j23_link);
+        j26_joins++;
+        assert(count == (mode >= 26 && (j26_lost1 || j26_gone) && j26_joins == 2 ? 0u : 1u));
         unsigned best = 0;
-        for (unsigned k = 1; k < 5; k++) if (scan18[k].rssi > scan18[best].rssi) best = k;
+        for (unsigned k = 1; k < 5; k++) {
+            const unsigned ch = scan18[k].chanspec & 0xff, bch = scan18[best].chanspec & 0xff;
+            const int ok = band23 == 5 ? ch > 14 : band23 == 2 ? ch <= 14 : 1;
+            const int bok = band23 == 5 ? bch > 14 : band23 == 2 ? bch <= 14 : 1;
+            if ((ok && !bok) || (ok == bok && scan18[k].rssi > scan18[best].rssi)) best = k;
+        }
         assert(!memcmp(input + 36, scan18[best].bssid, 6) && (unsigned)((uint8_t)input[48] | (uint8_t)input[49] << 8) ==
-            scan18[best].chanspec);
+            (count ? scan18[best].chanspec : 0u));
         memcpy(j23_aa, scan18[best].bssid, 6);
-        j23_link = 2;                                  /* events after the completion */
+        j23_link = j26_lost1 && j26_joins == 1 ? 5 : 2;        /* events after the completion */
     } else if (cmd == 263 && !strcmp(input, "wsec_key")) {
         const uint8_t *k = (const uint8_t *)input + 9;
         uint32_t index, len, algo, flags, init, hi; uint16_t lo;
@@ -536,7 +615,9 @@ static void iovar15(uint32_t value) {
         memcpy(&init, k + 132, 4); memcpy(&hi, k + 140, 4); memcpy(&lo, k + 144, 2);
         assert(mode >= 23 && length == 173 && j23_msg == 4 && len == 16 && algo == 4);
         if (j23_keys == 0) assert(index == 0 && flags == 2 && !memcmp(k + 8, j23_ptk + 32, 16) && !memcmp(k + 156, j23_aa, 6));
-        else assert(j23_keys == 1 && index == 1 && !flags && !memcmp(k + 8, j23_gtk, 16) && init == 1 && lo == 5 && !hi);
+        else if (j23_keys == 1) assert(index == 1 && !flags && !memcmp(k + 8, j23_gtk, 16) && init == 1 && lo == 5 && !hi);
+        else assert(mode >= 25 && j23_keys == 2 && j23_rekey == 2 && index == 2 && !flags && !memcmp(k + 8, j23_gtk2, 16) &&
+            init == 1 && lo == 5 && !hi);       /* round 110: the renewed group key */
         j23_keys++;
     } else if (cmd == 52) {                          /* mode 23: WLC_DISASSOC, reason 3 */
         uint32_t v; memcpy(&v, input, 4);
@@ -556,9 +637,11 @@ static void iovar15(uint32_t value) {
             (!escan18 || (mode >= 20 && scan18_next == 6)));
         assert(version == (v2 ? 2u : 1u) && q[4] == 1 && !q[5] && q[6] == 0x18 && q[7] == 0x53);
         if (v2) assert(q[8] == 2 && !q[9] && q[10] == 76 && !q[11]);  /* wl_scan_params_v2_t version, length */
-        const unsigned directed = mode >= 23 && escans18 == 3;     /* mode 23: the fourth escan names it */
+        /* mode 23: the fourth escan names it; mode 26: a join's directed pass names the network iOS asked for */
+        const unsigned directed = mode >= 26 ? q[ssid] != 0 : mode >= 23 && escans18 == 3;
         if (directed) {
-            assert(q[ssid] == 8 && !q[ssid + 1] && !q[ssid + 2] && !q[ssid + 3] && !memcmp(q + ssid + 4, "ModelNet", 8));
+            assert(q[ssid] == 8 && !q[ssid + 1] && !q[ssid + 2] && !q[ssid + 3] &&
+                !memcmp(q + ssid + 4, mode >= 26 ? "OtherNet" : "ModelNet", 8));
             for (unsigned b = ssid + 12; b < ssid + 36; b++) assert(!q[b]);
         } else {
             for (unsigned b = ssid; b < ssid + 36; b++) assert(!q[b]);    /* no SSID */
@@ -571,7 +654,8 @@ static void iovar15(uint32_t value) {
         else assert(q[51] == want_passive);                           /* scan type (a byte) */
         assert(nprobes == UINT32_MAX && active == UINT32_MAX && passive == 110 && home == UINT32_MAX && !channels);
         /* mode 20: a second pass, 21: an active one, 23: a directed one when the network was not heard */
-        assert(escans18 < (mode >= 23 && (j23_fault == 4 || j23_fault == 5) ? 5u : mode >= 21 ? 4u : mode >= 20 ? 3u : 2u));
+        assert(escans18 < (mode >= 26 ? 8u : mode >= 23 && (j23_fault == 4 || j23_fault == 5) ? 5u : mode >= 21 ? 4u :
+            mode >= 20 ? 3u : 2u));
         escans18++;
         console18("000001.500 wl0: escan from 00:90:4c:c5:12:38\n");
         if (host13_fault == 12) status = -2;
@@ -580,6 +664,7 @@ static void iovar15(uint32_t value) {
             status = -26;   /* BCME_EPERM */
         else start_scan = 1;
     } else {
+        printf("model: unexpected ioctl %u %s in mode %u\n", cmd, iovar_name(cmd, input), mode);
         assert(0);
     }
     if (!answer) return;
@@ -611,7 +696,8 @@ static void iovar15(uint32_t value) {
         scan18_deliver();
     }
     if (j23_link == 2) { j23_link = 1; ev23(0, 0, 0, 0); ev23(16, 0, 0, 1); }    /* SET_SSID, LINK up */
-    if (j23_link == 3) { j23_link = 4; j23_left = 1; ev23(16, 0, 0, 0); }       /* LINK down */
+    if (j23_link == 5) { j23_link = 0; ev23(0, 3, 0, 0); }      /* SET_SSID: no such network */
+    if (j23_link == 3) { j23_link = j26_gone == 2 ? 0 : 4; j23_left = 1; ev23(16, 0, 0, 0); }       /* LINK down */
 }
 /* ---- mode 23: the access point ---- */
 static void ev23(unsigned type, unsigned status, unsigned reason, unsigned flags) {
@@ -626,14 +712,30 @@ static void ev23(unsigned type, unsigned status, unsigned reason, unsigned flags
     const uint32_t event[6] = { 0x0eu, eid, 0x00020000u, sizeof(packet), 0, 0 };
     d2h13(event);
 }
+/* Round 115: the D2H sync: the epoch counts the ring's items from 1, modulo 253, and the words XOR to 0. */
+static void whole23(uint8_t *c, unsigned size, unsigned *items) {
+    uint32_t x = 0, w;
+    c[3] = (uint8_t)((1 + (*items)++) % 253);
+    for (unsigned i = 0; i < size; i += 4) { memcpy(&w, c + i, 4); x ^= w; }
+    memcpy(c + size - 4, &x, 4);
+}
 static void rx23(const uint8_t *frame, unsigned len) {
     assert(nrx23_free && len <= 2048);
     const unsigned id = rx23_free[0];
     memmove(rx23_free, rx23_free + 1, --nrx23_free * sizeof(rx23_free[0]));
     const unsigned k = id - 0x100;
-    memcpy(host_dram + 0x30000 + 2048 * k, frame, len); memset(host_dev + 0x30000 + 2048 * k, 1, len);
+    if (j23_nocmplt) {
+        /* boot 108's shape: a receive status at bytes 12 to 40, the frame's type at byte 94, no completion */
+        assert(mode >= 24);
+        for (unsigned i = 12; i < 40; i++) host_dram[RX_BASE + 2048 * k + i] = (uint8_t)(0x10 + i);
+        memset(host_dev + RX_BASE + 2048 * k + 12, 1, 28);
+        memcpy(host_dram + RX_BASE + 2048 * k + 82, frame, len); memset(host_dev + RX_BASE + 2048 * k + 82, 1, len);
+        return;
+    }
+    memcpy(host_dram + RX_BASE + 2048 * k, frame, len); memset(host_dev + RX_BASE + 2048 * k, 1, len);
     uint8_t c[40] = { 0 };
     c[0] = 0x12; memcpy(c + 4, &id, 4); c[14] = (uint8_t)len; c[15] = (uint8_t)(len >> 8);
+    whole23(c, 40, &j26_rx_items);
     memcpy(host_dram + 0xc000 + 40 * j23_rx_w, c, 40); memset(host_dev + 0xc000 + 40 * j23_rx_w, 1, 40);
     j23_rx_w = (j23_rx_w + 1) % 512;
     tcm11[(0x2f0728 - 0x170000) / 4] = j23_rx_w;
@@ -641,6 +743,8 @@ static void rx23(const uint8_t *frame, unsigned len) {
 static void tx23_status(uint32_t pktid) {
     uint8_t c[24] = { 0 };
     c[0] = 0x10; memcpy(c + 4, &pktid, 4);
+    whole23(c, 24, &j26_tx_items);
+    if (j26_torn) { j26_torn = 0; c[23] ^= 0x80; }      /* one item that never comes whole */
     memcpy(host_dram + 0x6000 + 24 * j23_tx_cw, c, 24); memset(host_dev + 0x6000 + 24 * j23_tx_cw, 1, 24);
     j23_tx_cw = (j23_tx_cw + 1) % 1024;
     tcm11[(0x2f0724 - 0x170000) / 4] = j23_tx_cw;
@@ -674,27 +778,42 @@ static void flowcreate23(const uint8_t *b) {
     uint32_t request, low, high;
     memcpy(&request, b + 4, 4); memcpy(&low, b + 32, 4); memcpy(&high, b + 36, 4);
     assert(mode >= 23 && j23_link == 1 && !j23_flow && request == 0x300 && !memcmp(b + 8, j23_aa, 6));
-    assert(b[20] == 7 && !b[21] && (b[22] | b[23] << 8) == 2 && (b[28] | b[29] << 8) == 64 && (b[30] | b[31] << 8) == 48);
+    assert(b[20] == (mode >= 26 ? 0 : 7) && !b[21] && (b[22] | b[23] << 8) == 2 && (b[28] | b[29] << 8) == 64 && (b[30] | b[31] << 8) == 48);
     assert(low == HOST13_PA + 0x28000 && !high && !tcm13(0x2f0708) && !tcm13(0x2f0718));
     memcpy(j23_spa, b + 14, 6);
     j23_flow = 1;
     const uint32_t done[6] = { 0x04u, 0x300u, 0x00020000u, 0, 0, 0 };
     d2h13(done);
+    if (j26_gone == 1) { j26_gone = 2; ev23(6, 0, 15, 0); return; }     /* let go before the handshake (reason 15) */
     for (unsigned i = 0; i < 32; i++) j23_anonce[i] = (uint8_t)(0x30 + 7 * i);
     eapol23(0x008a, 1, NULL, 0, 0);                         /* message 1 */
 }
+static void flowdelete23(const uint8_t *b) {
+    uint32_t request;
+    memcpy(&request, b + 4, 4);
+    assert(mode >= 26 && j23_flow && request == 0x301 && (b[8] | b[9] << 8) == 2 && !b[10] && !b[11]);
+    j23_flow = 0;
+    j23_tx_r = 0;               /* the ring made again starts at 0 */
+    const uint32_t done[6] = { 0x06u, 0x301u, 0x00020000u, 0, 0, 0 };
+    d2h13(done);
+}
 static void tx23(uint32_t value) {
     const unsigned w = tcm13(0x2f0708);
+    if (j26_stuck && j23_keys >= 2) return;             /* the firmware takes no more frames */
     assert(mode >= 23 && j23_flow && value == (0xff000000u | w) && w != j23_tx_r);
     for (; j23_tx_r != w; j23_tx_r = (j23_tx_r + 1) % 64) {
         const uint8_t *t = host_dram + 0x28000 + 48 * j23_tx_r;
         uint32_t pktid, low, high;
         memcpy(&pktid, t + 4, 4); memcpy(&low, t + 32, 4); memcpy(&high, t + 36, 4);
         const unsigned len = t[42] | t[43] << 8, type = (unsigned)(t[20] << 8 | t[21]);
-        assert(t[0] == 0x0f && pktid >= 0x400 && t[22] == 0xe1 && t[23] == 1 && !high && !memcmp(t + 14, j23_spa, 6));
-        assert(low >= HOST13_PA + 0x29000 && low + len <= HOST13_PA + 0x2a000 && len <= 1024);
+        assert(t[0] == 0x0f && pktid >= 0x400 && t[22] == (mode >= 26 ? 0x01 : 0xe1) && t[23] == 1 && !high && !memcmp(t + 14, j23_spa, 6));
+        if (mode >= 25)         /* round 110: 64 buffers of 2 KiB at 0xd0000 */
+            assert(low >= HOST13_PA + 0xd0000 && low + len <= HOST13_PA + 0xf0000 && len <= 2048 &&
+                (low - HOST13_PA - 0xd0000) % 2048 == 0);
+        else
+            assert(low >= HOST13_PA + 0x29000 && low + len <= HOST13_PA + 0x2a000 && len <= 1024);
         const uint8_t *p = host_dram + (low - HOST13_PA);
-        tx23_status(pktid);
+        if (!j26_notx || type == 0x888e) tx23_status(pktid);    /* boot 114: data frames without a completion */
         if (type == 0x888e) {
             assert(!memcmp(t + 8, j23_aa, 6) && p[1] == 3 && p[4] == 2);
             const unsigned info = (unsigned)(p[5] << 8 | p[6]);
@@ -713,6 +832,11 @@ static void tx23(uint32_t value) {
                 memcpy(plain + 22, kde, 8); memcpy(plain + 30, j23_gtk, 16); plain[46] = 0xdd;
                 b2l_aes_wrap(j23_ptk + 16, plain, 6, wrapped);
                 eapol23(0x13ca, 2, wrapped, sizeof(wrapped), 1);   /* message 3 */
+            } else if (info == 0x0302) {                    /* round 110: group key message 2 */
+                assert(mode >= 25 && j23_msg == 4 && j23_rekey == 1 && len == 99 && p[16] == 3);
+                mic23(frame, len, mic);
+                assert(!memcmp(mic, p + 81, 16));
+                j23_rekey = 2;
             } else if (info == 0x030a) {                    /* message 4 */
                 assert(j23_msg == 2 && len == 99 && p[16] == 2);
                 mic23(frame, len, mic);
@@ -721,6 +845,14 @@ static void tx23(uint32_t value) {
             } else {
                 assert(0);
             }
+            continue;
+        }
+        if (mode >= 25) {
+            /* round 110: en0's frame, the stub's ARP request (broadcast, who-has) */
+            assert(type == 0x0806 && j23_keys >= 2 && len == 28 && p[0] == 0 && p[1] == 1 && p[7] == 1);
+            for (unsigned i = 0; i < 6; i++) assert(t[8 + i] == 0xff);
+            j23_arp++;
+            assert(!j26_burst || p[27] == (uint8_t)(j23_arp - 1));      /* in order, none twice */
             continue;
         }
         /* A DHCP discover once the keys are in: answered with an offer. */
@@ -745,6 +877,154 @@ static void tx23(uint32_t value) {
     }
     tcm11[(0x2f0718 - 0x170000) / 4] = w;
 }
+/* Round 110: the network renews its group key (group key message 1, key id 2, wrapped with the KEK). */
+static void rekey23(void) {
+    static const uint8_t kde[8] = { 0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x02, 0x00 };
+    uint8_t plain[24], wrapped[32];
+    memcpy(plain, kde, 8); memcpy(plain + 8, j23_gtk2, 16);
+    b2l_aes_wrap(j23_ptk + 16, plain, 3, wrapped);
+    j23_rekey = 1;
+    eapol23(0x1382, 3, wrapped, sizeof(wrapped), 1);
+}
+/* bsd/net/b2l_net.c's calls, the round 110 scenario: en0 sends an ARP request, the network sends one frame for en0,
+ * renews its group key, then lets the station go. */
+int b2l_net_attach(const uint8_t address[6]) {
+    if (mode >= 26) {   /* en0 is there from the start (b2l_net_attach_wireless): the same one */
+        assert(net_wireless && net_attached == 1 && j23_keys == 2 && j23_allmulti && !memcmp(address, net_mac, 6));
+        return 0;
+    }
+    assert(mode >= 25 && j23_keys == 2 && j23_allmulti && roam_off_set && !net_attached++);
+    memcpy(net_mac, address, 6);
+    return 0;
+}
+void b2l_net_link(int up) { assert(net_attached && !up == !!net_up); net_up = (unsigned)up; }
+void b2l_net_input(const uint8_t *frame, unsigned length) {
+    assert(net_up && length == sizeof(net_frame23) && !memcmp(frame, net_frame23, length));
+    net_inputs++;
+}
+static uint64_t burst_end_us;
+unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) {
+    assert(net_up && room >= 1514 && net_dequeues < 100000);
+    if (j26_burst) {
+        /* round 115: 200 ARP requests as fast as they are taken, then nothing, then the network lets go */
+        if (net_dequeues == j26_burst) {
+            if (!j26_stuck && now_us > burst_end_us + 2000000) { j26_burst = 0; net_dequeues = 100; ev23(6, 0, 3, 0); }
+            return 0;
+        }
+        uint8_t a[42] = { 0 };
+        memset(a, 0xff, 6); memcpy(a + 6, net_mac, 6); a[12] = 0x08; a[13] = 0x06;
+        a[15] = 1; a[16] = 0x08; a[18] = 6; a[19] = 4; a[21] = 1; a[41] = (uint8_t)net_dequeues++;
+        burst_end_us = now_us;
+        memcpy(frame, a, sizeof(a));
+        return sizeof(a);
+    }
+    switch (++net_dequeues) {
+    case 1: {   /* the stack's ARP request: who has (an address), broadcast */
+        uint8_t a[42] = { 0 };
+        memset(a, 0xff, 6); memcpy(a + 6, net_mac, 6); a[12] = 0x08; a[13] = 0x06;
+        a[15] = 1; a[16] = 0x08; a[18] = 6; a[19] = 4; a[21] = 1;
+        memcpy(frame, a, sizeof(a));
+        return sizeof(a);
+    }
+    case 2:     /* a frame from the network for en0: IPv4, UDP */
+        memset(net_frame23, 0, sizeof(net_frame23));
+        memcpy(net_frame23, j23_spa, 6); memcpy(net_frame23 + 6, j23_aa, 6); net_frame23[12] = 0x08;
+        net_frame23[14] = 0x45; net_frame23[17] = 36; net_frame23[22] = 64; net_frame23[23] = 17;
+        rx23(net_frame23, sizeof(net_frame23));
+        return 0;
+    case 4:
+        rekey23();
+        return 0;
+    case 8:
+        ev23(6, 0, 3, 0);   /* the network lets go: deauthentication, reason 3 */
+        return 0;
+    default:
+        return 0;
+    }
+}
+void b2l_net_report(void) { assert(net_attached); net_reports++; }
+/* Round 111, mode 26: iOS's requests, in order: a scan; a join of the record's network, served until a leave is asked
+ * (after the group key is renewed); the leave; a join of a network nobody answers for; the first network again,
+ * served until the network lets go; then the end. */
+/* Round 112: en0 is made before launchd (before any chip access), then asked for again with the radio: the same en0. */
+static unsigned net_wireless_calls, net_wireless_early;
+static unsigned mif_raised;
+void b2l_mif_for_display(int on) { assert(on && !maps); mif_raised++; }   /* round 113: before the chip has memory */
+int b2l_net_attach_wireless(const uint8_t address[6]) {
+    assert(mode >= 26 && net_wireless_calls++ < 2);
+    if (net_attached) {
+        assert(net_wireless == 1 && !memcmp(net_mac, address, 6));
+        return 0;
+    }
+    assert(!net_wireless++ && !net_attached++);
+    net_wireless_early = !writes && !thread_starts;
+    memcpy(net_mac, address, 6);
+    return 0;
+}
+int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
+    unsigned pass_len) {
+    assert(mode >= 26 && net_wireless && !net_up && !sta_started++ && !memcmp(address, net_mac, 6));
+    assert(ssid_len == 8 && !memcmp(ssid, "ModelNet", 8) && pass_len == 16 && !memcmp(pass, "model passphrase", 16));
+    return 0;
+}
+static unsigned sta_only_join;
+int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_t pass[64], unsigned *pass_len,
+    unsigned *flags) {
+    assert(sta_started && wait_ms && !net_up);
+    *flags = 0;
+    *ssid_len = *pass_len = 0;
+    if (j26_deaf && sta_step < 5) {     /* five scans: heard, three times nothing, heard */
+        if (sta_step++) assert(j26_downs == (sta_step > 4));
+        return 1;
+    }
+    if (sta_only_join) {
+        if (sta_step++) return -1;
+        memcpy(ssid, "ModelNet", 8); *ssid_len = 8; memcpy(pass, "model passphrase", 16); *pass_len = 16;
+        return 2;
+    }
+    switch (sta_step++) {
+    case 0:
+        return 0;                                       /* nothing asked yet */
+    case 1:
+        return 1;                                       /* a scan, active, every channel */
+    case 2:
+        assert(sta_done_n == 1 && !sta_done_err[0] && sta_heard_resets == 1);
+        memcpy(ssid, "ModelNet", 8); *ssid_len = 8; memcpy(pass, "model passphrase", 16); *pass_len = 16;
+        return 2;
+    case 3:     /* the leave that ended the service: the link left, flow ring 2 deleted */
+        assert(sta_joined == 1 && sta_left_n == 1 && !sta_left_err[0] && j23_left && !j23_flow && j23_keys == 3);
+        return 3;
+    case 4:
+        assert(sta_done_n == 2 && !sta_done_err[1]);
+        memcpy(ssid, "OtherNet", 8); *ssid_len = 8; memcpy(pass, "other passphrase", 16); *pass_len = 16;
+        return 2;
+    case 5:     /* not heard; then the record's network again: the access point starts a new handshake */
+        assert(sta_done_n == 3 && sta_done_err[2] == 2 && sta_joined == 1);
+        j23_msg = j23_keys = j23_rekey = j23_allmulti = j23_left = j23_link = 0;
+        memcpy(ssid, "ModelNet", 8); *ssid_len = 8; memcpy(pass, "model passphrase", 16); *pass_len = 16;
+        return 2;
+    default:
+        assert(sta_joined == 2 && sta_left_n == 2 && sta_left_err[1] == 54 && !j23_flow);
+        return -1;
+    }
+}
+int b2l_wifi_sta_pending(void) { return !sta_only_join && sta_step == 3 && net_dequeues >= 6; }  /* the leave, asked while served */
+void b2l_wifi_sta_done(int error) { assert(mode >= 26 && sta_done_n < 8); sta_done_err[sta_done_n++] = error; }
+void b2l_wifi_sta_heard_reset(void) { assert(mode >= 26); sta_heard_resets++; }
+void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi,
+    unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len) {
+    unsigned k = 0;
+    while (k < 5 && (memcmp(bssid, scan18[k].bssid, 6) || rssi != scan18[k].rssi)) k++;   /* one is heard twice */
+    assert(mode >= 26 && k < 5 && ssid_len == 8 && !memcmp(ssid, "ModelNet", 8) && channel == (scan18[k].chanspec & 0xffu));
+    assert(rssi == scan18[k].rssi && !beacon && !capability && ies_len == 22 && !memcmp(ies, j23_rsn, 22));
+    sta_heard++;
+}
+void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi) {
+    assert(mode >= 26 && net_up && !memcmp(bssid, j23_aa, 6) && ssid_len == 8 && !memcmp(ssid, "ModelNet", 8));
+    assert(channel && rssi < 0);
+    sta_joined++;
+}
+void b2l_wifi_sta_left(int error) { assert(mode >= 26 && !net_up && sta_left_n < 4); sta_left_err[sta_left_n++] = error; }
 /* The station's receive buffers, posted again after each frame. */
 static void rxrepost23(uint32_t value) {
     const unsigned w = tcm13(0x2f0704), r = tcm13(0x2f0714);
@@ -753,24 +1033,27 @@ static void rxrepost23(uint32_t value) {
         const uint8_t *b = host_dram + 0x1000 + 32 * i;
         uint32_t request, low, high;
         memcpy(&request, b + 4, 4); memcpy(&low, b + 24, 4); memcpy(&high, b + 28, 4);
-        assert(b[0] == 0x11 && b[3] == (1 + i) % 253 && request >= 0x100 && request < 0x120);
-        assert((b[10] | b[11] << 8) == 2048 && low == HOST13_PA + 0x30000 + 2048 * (request - 0x100) && !high);
+        assert(b[0] == 0x11 && b[3] == (1 + i) % 253 && request >= 0x100 && request < 0x100 + RX_COUNT);
+        assert((unsigned)(b[10] | b[11] << 8) == RXLEN && low == HOST13_PA + RX_BASE + 2048 * (request - 0x100) && !high);
         for (unsigned k = 0; k < nrx23_free; k++) assert(rx23_free[k] != request);
-        assert(nrx23_free < 64); rx23_free[nrx23_free++] = request;
+        assert(nrx23_free < 512); rx23_free[nrx23_free++] = request;
     }
     tcm11[(0x2f0714 - 0x170000) / 4] = w;
 }
 static void rxpost22(uint32_t value) {
-    assert(mode >= 22 && value == 0xff000020u && tcm13(0x2f0704) == 32 && !tcm13(0x2f0714) && !rx22_db++);
-    for (unsigned i = 0; i < 32; i++) {
+    assert(mode >= 22 && value == (0xff000000u | RX_COUNT) && tcm13(0x2f0704) == RX_COUNT && !tcm13(0x2f0714) &&
+        !rx22_db++);
+    assert(ioctl14_db == 1 && (mode < 24 || rxbufpost24));
+    for (unsigned i = 0; i < RX_COUNT; i++) {
         const uint8_t *b = host_dram + 0x1000 + 32 * i;
         uint32_t request, meta_low, meta_high, low, high;
         memcpy(&request, b + 4, 4); memcpy(&meta_low, b + 16, 4); memcpy(&meta_high, b + 20, 4);
         memcpy(&low, b + 24, 4); memcpy(&high, b + 28, 4);
-        assert(b[0] == 0x11 && !b[1] && !b[2] && b[3] == 1 + i && request == 0x100 + i);
-        assert(!(b[8] | b[9]) && (b[10] | b[11] << 8) == 2048 && !b[12] && !b[13] && !b[14] && !b[15]);
-        assert(!meta_low && !meta_high && !high && low == HOST13_PA + 0x30000 + 2048 * i);
-        for (unsigned k = 0; k < 2048; k++) assert(!host_dram[0x30000 + 2048 * i + k] && host_dev[0x30000 + 2048 * i + k] == 0);
+        assert(b[0] == 0x11 && !b[1] && !b[2] && b[3] == (1 + i) % 253 && request == 0x100 + i);
+        assert(!(b[8] | b[9]) && (unsigned)(b[10] | b[11] << 8) == RXLEN && !b[12] && !b[13] && !b[14] && !b[15]);
+        assert(!meta_low && !meta_high && !high && low == HOST13_PA + RX_BASE + 2048 * i);
+        for (unsigned k = 0; k < 2048; k++)     /* round 108: mode 24 fills them with 0xa5 */
+            assert(host_dram[RX_BASE + 2048 * i + k] == (mode >= 24 ? 0xa5 : 0) && host_dev[RX_BASE + 2048 * i + k] == 0);
     }
     tcm11[(0x2f0714 - 0x170000) / 4] = rx22_take;
     for (unsigned i = 0; i < rx22_take; i++) rx23_free[nrx23_free++] = 0x100 + i;
@@ -788,8 +1071,8 @@ static void pcie13_write(unsigned off, uint32_t value) {
             assert(tcm13(0x2f0608 + 16 * r) == HOST13_PA + rings[r][0] && !tcm13(0x2f060c + 16 * r));
         }
         assert(tcm13(0x2f0034) == 8 && tcm13(0x2f0038) == HOST13_PA + 0x11000 && !tcm13(0x2f003c));
-        assert(tcm13(0x2f0054) == 0x801407 && !tcm13(0x2f0720));
-        for (unsigned i = 0; i < HOST13_BYTES; i++) assert(!host_dram[i]);
+        assert(tcm13(0x2f0054) == (mode == 24 || mode == 25 ? 0u : 0x801407u) && !tcm13(0x2f0720));
+        for (unsigned i = 0; i < HOST13_SIZE; i++) assert(!host_dram[i]);
         return;
     }
     assert(off == 0x140 && hostready13);
@@ -805,7 +1088,7 @@ static void pcie13_write(unsigned off, uint32_t value) {
         memcpy(&request, item + 4, 4); memcpy(&low, item + 16, 4); memcpy(&high, item + 20, 4);
         assert(item[0] == (i < 2 ? 0x0b : 0x0d) && !item[1] && !item[2] && item[3] == 1 + i && request == 1 + i);
         assert((item[8] | item[9] << 8) == (i < 2 ? 0x2000 : 0x800) && !high &&
-            low == HOST13_PA + (i < 2 ? 0x12000 + 0x2000 * i : 0x16000 + 0x800 * (i - 2)));
+            low == HOST13_PA + (i < 2 ? 0x12000 + 0x2000 * i : EV_BASE + 0x800 * (i - 2)));
         for (unsigned b = 10; b < 16; b++) assert(!item[b]);
         for (unsigned b = 24; b < 40; b++) assert(!item[b]);
     }
@@ -816,7 +1099,7 @@ static void pcie13_write(unsigned off, uint32_t value) {
     c[5] = c[0] ^ c[1] ^ c[2] ^ c[3] ^ c[4];
     memcpy(host_dram + 0x5000, c, sizeof(c)); memset(host_dev + 0x5000, 1, sizeof(c));
     static const uint32_t event[4] = { 0xe1, 0xe2, 0xe3, 0xe4 };
-    memcpy(host_dram + 0x16000, event, sizeof(event)); memset(host_dev + 0x16000, 1, sizeof(event));
+    memcpy(host_dram + EV_BASE, event, sizeof(event)); memset(host_dev + EV_BASE, 1, sizeof(event));
     tcm11[(0x2f0720 - 0x170000) / 4] = 1;
     mailbox13 = 0x100;
 }
@@ -1253,9 +1536,15 @@ static void reset(unsigned which, unsigned failure) {
     nev18 = 4; ev18[0] = 3; ev18[1] = 4; ev18[2] = 5; ev18[3] = 6; escan18 = scan18_next = escans18 = scan18_directed = 0;
     d2h_total13 = h2d_seen13 = clm19_got = clm19_chunks = clm19_loaded = country19 = 0;
     memset(mask18, 0, 16);
-    rx22_db = 0; rx22_take = 32;
+    rx22_db = 0; rx22_take = RX_COUNT; rxbufpost24 = 0;
     j23_link = j23_flow = j23_tx_r = j23_msg = j23_keys = j23_offers = j23_left = j23_fault = j23_rx_w = j23_tx_cw = 0;
+    j23_nocmplt = 0;
+    j26_silent = j26_downs = 0;
+    j26_notx = j26_stuck = j26_burst = j26_lost1 = j26_gone = j26_pm = j26_joins = j26_tx_items = j26_rx_items = j26_torn = 0;
+    j23_allmulti = j23_rekey = j23_arp = net_attached = net_up = net_inputs = net_dequeues = net_reports = 0;
     nrx23_free = 0; memset(j23_spa, 0, 6);
+    sta_started = sta_step = sta_done_n = sta_heard = sta_heard_resets = sta_joined = sta_left_n = net_wireless = 0;
+    net_wireless_calls = net_wireless_early = mif_raised = 0;
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
     wifi_host = NULL; wifi_host_pa = 0; wifi_master = 0;
     memset(tcm11, 0, sizeof(tcm11)); vector0 = 0; r4_io = 0x21; r4_reset = 0;
@@ -1316,7 +1605,7 @@ static void verify_quiet(void) {
     if (strstr(logs, "Gen1 probe begin:"))
         assert(!(memory[4][0xc/4] | memory[4][0x10/4] | memory[4][0x14/4]));
     assert(unmaps == (mode >= 6 ? 11u : mode + 5) && link_polls <= 500 &&
-        now_us < (mode >= 23 ? 90000000u : mode >= 22 ? 70000000u : mode >= 18 ? 60000000u : mode >= 16 ? 40000000u : mode >= 11 ? 20000000u : mode == 10 ? 7000000u :
+        now_us < (mode >= 26 ? 240000000u : mode >= 24 ? 110000000u : mode >= 23 ? 95000000u : mode >= 22 ? 70000000u : mode >= 18 ? 60000000u : mode >= 16 ? 40000000u : mode >= 11 ? 20000000u : mode == 10 ? 7000000u :
                   1000000u));
     if (mode >= 11) assert(!r4_running && !r4_reset && r4_io == 0x21); /* Halted before power-off. */
     if (mode >= 5) {
@@ -2186,6 +2475,190 @@ int main(void) {
         assert(strstr(logs, "mode 23: WLC_DISASSOC: status 0; link down\n") && j23_left);
     }
     puts("Firmware join, mode 23: WPA2-PSK 4-way handshake on the host, keys, a DHCP offer, leaving; nothing named passed");
+    /* Boot 98, mode 24: the S9's settings (Linux brcmfmac's): 255 receive buffers in 1 MiB of host memory,
+     * host_cap left as the firmware has it, rxbufpost_sz asked; the same join. */
+    mode = 24;
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0;
+    b2l_pbkdf2_sha1((const uint8_t *)"model passphrase", 16, (const uint8_t *)"ModelNet", 8, 4096, j23_pmk, 32);
+    b2l_wifi_diag_start();
+    verify_quiet();
+    assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase") && !strstr(logs, "aa:bb"));
+    assert(strstr(logs, "mode 13: host memory 1048576 bytes at pa 0x9f000000: contiguous owned RAM"));
+    assert(strstr(logs, "host_cap left as the firmware has it (Linux brcmfmac's way, mode 24): written and read back\n"));
+    assert(strstr(logs, "mode 24: rxbufpost_sz (status 0): 1670 bytes; the receive buffers are posted with 1670, as DHD "
+        "does\n"));
+    assert(strstr(logs, "mode 22: 255 receive buffers of 1670 bytes posted on the rx post ring, write index 255, "));
+    assert(strstr(logs, "mode 22: the firmware took 255 of the 255 receive buffers within 100 ms"));
+    assert(strstr(logs, "mode 24: rxbufpost_sz (status 0)") < strstr(logs, "mode 22: 255 receive buffers of 1670 bytes"));
+    assert(strstr(logs, "mode 23: 4-way message 3 received, its MIC verified (the password is right)"));
+    assert(strstr(logs, "DHCP offers 1 (no address logged): the link carries data both ways\n") && j23_offers == 1);
+    assert(strstr(logs, "mode 23: WLC_DISASSOC: status 0; link down\n") && j23_left);
+    assert(strstr(logs, "mode 24: counters after the join: version 30, 168 bytes of data, 2048 in the answer\n") ||
+        strstr(logs, "mode 24: counters after the join: version 30, 168 bytes of data, "));
+    assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100, 128 bytes\n"));
+    assert(strstr(logs, "mode 24: counters before the join: version 30, 168 bytes of data, "));
+    assert(strstr(logs, "mode 24: counters before the join: xtlv 0x400, 32 bytes\n"));
+    assert(strstr(logs, "mode 24: counters before the join:") < strstr(logs, "WLC_SET_SSID (the name"));
+    assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 0: 0 3 6 9 12 15 18 21 24 27 30 33 36 39 42 45\n"));
+    assert(strstr(logs, "mode 24: counters after the join: xtlv 0x100 words from 16: 48 51 54"));
+    assert(strstr(logs, "mode 24: counters after the join: xtlv 0x400, 32 bytes\n"));
+    assert(strstr(logs, "mode 24: dump pktpool: pool rxlfrag: len 225 avail 0\n"));
+    assert(!strstr(logs, "wsec_restrict") && !strstr(logs, "eap_restrict"));
+    /* round 108: the receive buffers filled with 0xa5; what the device wrote, before and after the join */
+    assert(strstr(logs, "mode 24: before the join: the device wrote into 0 of the 255 receive buffers (0 with the EAPOL "
+        "type 0x888e); rx completion ring: 0 items not zero (the first at 0, type 0)\n"));
+    assert(strstr(logs, "mode 24: before the join: the device wrote") < strstr(logs, "WLC_SET_SSID (the name"));
+    /* round 109: a buffer a completion brought is filled again; nothing read from the buffers alone */
+    assert(strstr(logs, "mode 24: after the join: the device wrote into 0 of the 255 receive buffers (0 with the EAPOL "
+        "type 0x888e); rx completion ring: 2 items not zero (the first at 0, type 0x12)\n"));
+    assert(strstr(logs, "mode 24: EAPOL-Key frames read from the receive buffers without a completion: 0\n"));
+    assert(strstr(logs, "mode 24: after the DHCP discover: the device wrote into 0 of the 255 receive buffers (0 with "
+        "the EAPOL type 0x888e); rx completion ring: 3 items not zero (the first at 0, type 0x12)\n"));
+    assert(strstr(logs, "mode 24: dump pktpool: 2 lines logged, 2 held back (an address or the name), "));
+    assert(strstr(logs, "mode 24: dump pcie: no answer (0, status -23,"));
+    assert(!strstr(logs, "band preference"));
+    /* Round 103: b2l_wifi_band=5 joins the 5 GHz network (wl0 of the RSDB chip) */
+    band23 = 5;
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0;
+    b2l_wifi_diag_start();
+    verify_quiet();
+    assert(strstr(logs, "mode 24: band preference b2l_wifi_band=5: the network chosen is on that band\n"));
+    assert(strstr(logs, "mode 23: the network the private record names: channel 36 (5/6 GHz)"));
+    assert(strstr(logs, "DHCP offers 1 (no address logged): the link carries data both ways\n") && j23_offers == 1);
+    band23 = 0;
+    /* Round 109 (boot 108): frames written into the buffers without a completion; the handshake reads them there */
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0; j23_nocmplt = 1;
+    b2l_wifi_diag_start();
+    verify_quiet();
+    assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase"));
+    assert(strstr(logs, "mode 24: EAPOL-Key frame 1 read from receive buffer 0 without a completion: the type at byte 94, "
+        "no LLC/SNAP header before it; descriptor 2, key info 0x8a, body 95 bytes; written runs 12-40 82-195; bytes 12 to "
+        "50 (receive status): 1c1d1e1f202122232425262728292a2b2c2d2e2f3031323334353637a5a5a5a5a5a5a5a5a5a5\n"));
+    assert(strstr(logs, "mode 24: EAPOL-Key frame 2 read from receive buffer 1 without a completion: the type at byte 94, "
+        "no LLC/SNAP header before it; descriptor 2, key info 0x13ca, body 151 bytes; written runs 12-40 82-251;"));
+    assert(strstr(logs, "4-way messages 1 x1, 2 x1, 3 x1 (MIC failures 0), 4 x1; "));
+    assert(strstr(logs, "mode 24: EAPOL-Key frames read from the receive buffers without a completion: 2\n"));
+    assert(strstr(logs, "mode 24: after the join: the device wrote into 0 of the 255 receive buffers (0 with the EAPOL "
+        "type 0x888e); rx completion ring: 0 items not zero (the first at 0, type 0)\n"));
+    assert(strstr(logs, "DHCP offers 0 (no address logged)\n") && j23_offers == 1 && j23_msg == 4 && j23_keys == 2);
+    assert(strstr(logs, "mode 24: after the DHCP discover: receive buffer 2 written at bytes 12 to 372 ("));
+    assert(strstr(logs, "mode 24: after the DHCP discover: the device wrote into 1 of the 255 receive buffers (0 with "
+        "the EAPOL type 0x888e); rx completion ring: 0 items not zero (the first at 0, type 0)\n"));
+    j23_nocmplt = 0;
+    puts("Firmware join, mode 24: the S9's settings (255 receive buffers, no host_cap, rxbufpost_sz), the same join passed");
+    /* Round 110, mode 25: the link stays and en0 carries it, until the network lets go */
+    mode = 25;
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0;
+    b2l_wifi_diag_start();
+    verify_quiet();
+    assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase"));
+    assert(strstr(logs, "4-way messages 1 x1, 2 x1, 3 x1 (MIC failures 0), 4 x1; "));
+    assert(strstr(logs, "mode 25: allmulti 1 (multicast passes, for IPv6 and mDNS): status 0\n"));
+    assert(strstr(logs, "mode 25: en0 is up: the link is iOS's now (shown as wired Ethernet)\n"));
+    assert(net_attached == 1 && !memcmp(net_mac, j23_spa, 6) && !net_up && net_inputs == 1 && j23_arp == 1);
+    assert(strstr(logs, "mode 25: group key message 1 received, its MIC verified; group key of 16 bytes, key id 2; "
+        "message 2 sent\n"));
+    assert(strstr(logs, "mode 25: group key (id 2, 16 bytes) set: status 0\n") && j23_rekey == 2 && j23_keys == 3);
+    assert(strstr(logs, "mode 25: the link ended after about 0 s: the network let us go (reason 3); 2 frames received, "
+        "1 sent; group keys renewed 1\n"));
+    assert(net_reports == 1 && !strstr(logs, "DHCP discover") && !strstr(logs, "WLC_DISASSOC"));
+    puts("Firmware join, mode 25: en0 carries the link (frames both ways, the group key renewed) until the network leaves passed");
+    /* Round 111, mode 26: the radio given to iOS (a scan, joins, a leave asked while the link is served) */
+    mode = 26;
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0;
+    b2l_wifi_diag_start();
+    verify_quiet();
+    assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase") && !strstr(logs, "OtherNet") &&
+        !strstr(logs, "other passphrase"));
+    assert(sta_started == 1 && sta_step == 7 && net_wireless == 1 && net_attached == 1 && !net_up);
+    assert(net_wireless_calls == 2 && net_wireless_early && mif_raised == 1);
+    assert(strstr(logs, "mode 26: en0 made before launchd (link down), so that configd gives it a network service\n"));
+    assert(sta_heard == 5 * 8 && sta_heard_resets == 1 && escans18 == 8);
+    assert(strstr(logs, "mode 26: en0 is a Wi-Fi interface (link down); the radio takes iOS's requests now, the private "
+        "record's network asked for first\n"));
+    assert(strstr(logs, "mode 26: scan 1 for iOS (active): done; 4 networks (2 on 5 GHz, 4 named, 0 hidden)\n"));
+    assert(strstr(logs, "mode 26: join 1 asked by iOS (a passphrase)\n"));
+    assert(strstr(logs, "mode 26: the join's active pass: escan finished after about "));
+    assert(strstr(logs, "mode 25: en0 is up: the link is iOS's now (shown as Wi-Fi)\n"));
+    assert(strstr(logs, "mode 25: group key (id 2, 16 bytes) set: status 0\n"));
+    assert(strstr(logs, "mode 26: the link was left after about 0 s, as iOS asked; 2 frames received, 1 sent; group "
+        "keys renewed 1\n"));
+    assert(strstr(logs, "mode 23: WLC_DISASSOC: status 0; link down\n"));
+    assert(strstr(logs, "mode 26: flow ring 2 deleted: status 0\n"));
+    assert(strstr(logs, "mode 26: join 1: joined, then left as iOS asked\n"));
+    assert(strstr(logs, "mode 26: leave 1 asked by iOS: nothing joined now\n"));
+    assert(strstr(logs, "mode 26: the join's directed pass: escan finished after about "));
+    assert(strstr(logs, "mode 26: join 2: not done, the network was not heard\n"));
+    assert(strstr(logs, "mode 26: join 3: joined, then the network let us go\n"));
+    assert(strstr(logs, "mode 25: the link ended after about 0 s: the network let us go (reason 3); "));
+    assert(strstr(strstr(logs, "mode 26: join 3 asked"), "mode 26: flow ring 2 deleted: status 0\n"));
+    assert(!strstr(logs, "mode 24: counters") && !strstr(logs, "mode 24: dump") && j26_pm == 2);
+    assert(strstr(logs, "host_cap 0x801407: written and read back") && strstr(logs, "bytes, tid 0), write index"));
+    assert(strstr(logs, "mode 26: the radio's power saving off (WLC_SET_PM 0): status 0\n"));
+    assert(!strstr(logs, "no transmit completion") && !strstr(logs, "never came whole"));
+    /* Round 115: one join each, with what went wrong in boot 114 */
+    static const char *const what115[] = { "every completion", "no completion for data frames", "the firmware takes no more",
+        "not found at first", "let go before the handshake", "an item never whole" };
+    for (unsigned c = 0; c < 6; c++) {
+        reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+        firmware_fixture_clm();
+        firmware_fixture_join("ModelNet", "model passphrase");
+        host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0;
+        sta_only_join = 1; j26_burst = 200;
+        j26_notx = c == 1; j26_stuck = c == 2; j26_lost1 = c == 3; j26_gone = c == 4; j26_torn = c == 5;
+        const uint64_t began = now_us;
+        b2l_wifi_diag_start();
+        verify_quiet();
+        assert(now_us > began && sta_joined == 1 && sta_left_n == 1 && sta_left_err[0] == 54 && j23_keys == 2);
+        assert(!strstr(logs, "passphrase looks wrong"));
+        assert(strstr(logs, "mode 26: join 1: joined, then the network let us go\n"));
+        if (c == 2) {
+            assert(j23_arp == 0 && strstr(logs, "63 frames waiting") && strstr(logs, "the firmware has not taken them\n"));
+            assert(strstr(logs, "mode 26: the link is given up after about 10 s: the firmware takes no more frames; "));
+        } else {
+            assert(j23_arp == 200);
+        }
+        assert(!!strstr(logs, "their slots are used again") == (c == 1));
+        if (c == 1) assert(strstr(logs, "with 63 frames waiting (3 completed, 0 given up on before, 0 not expected)") ||
+            strstr(logs, "with 63 frames waiting"));
+        assert(j26_joins == (c == 3 || c == 4 ? 2u : 1u));
+        assert(!!strstr(logs, "try 1 of 3 did not come through (the firmware did not find it)") == (c == 3));
+        assert(!!strstr(logs, "try 1 of 3 did not come through (the network let us go)") == (c == 4));
+        assert(!!strstr(logs, "an item of the tx completion ring never came whole") == (c == 5));
+        printf("Firmware join, mode 26, round 115: %s: passed\n", what115[c]);
+    }
+    sta_only_join = 0;
+    /* Round 115: three scans that hear nothing, then the radio down and up, then the networks again */
+    reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+    firmware_fixture_clm();
+    firmware_fixture_join("ModelNet", "model passphrase");
+    host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0; j26_deaf = 1; sta_only_join = 1;
+    b2l_wifi_diag_start();
+    verify_quiet();
+    j26_deaf = 0; sta_only_join = 0;
+    assert(j26_downs == 1 && up17 && strstr(logs, "mode 26: three scans in a row heard nothing: the radio taken down and "
+        "up (1 of 10): status 0, 0\n"));
+    assert(strstr(logs, "mode 24: counters with nothing heard: version 30") && strstr(logs, "mode 24: dump pktpool:"));
+    /* the first one heard them, the next three nobody, the one after the radio's restart again */
+    assert(strstr(logs, "mode 26: scan 1 for iOS (active): done; 4 networks") && strstr(logs, "mode 26: scan 4 for iOS (active): "
+        "done; 0 networks") && strstr(logs, "mode 26: scan 5 for iOS (active): done; 4 networks"));
+    puts("Firmware scan, mode 26, round 115: three silent scans, the radio down and up, networks again: passed");
+    puts("Firmware join, mode 26: iOS's scan, joins and leave; flow ring 2 deleted and made again between links passed");
 }
 '''
 

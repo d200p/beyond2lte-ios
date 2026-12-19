@@ -238,6 +238,16 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
         text_prop(&w, &fb, "format", "x8r8g8b8");
         end(&w, &fb);
     }
+    {
+        /* Round 111: the Wi-Fi radio's node, as a phone's device tree has
+         * one: en0's IO80211Controller (AppleWLANDriver) goes under it and
+         * MobileGestalt reads the radio's address from it. */
+        struct node wlan = begin(&w, &root, "wlan");
+        text_prop(&w, &wlan, "compatible", "samsung,brcm-wlan");
+        if (c->has_wifi_mac)
+            prop(&w, &wlan, "local-mac-address", c->wifi_mac, B2L_WIFI_MAC_BYTES);
+        end(&w, &wlan);
+    }
     aliases = begin(&w, &root, "aliases");
     text_prop(&w, &aliases, "display0", "/framebuffer");
     end(&w, &aliases); end(&w, &root);

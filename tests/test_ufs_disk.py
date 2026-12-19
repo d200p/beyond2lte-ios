@@ -45,6 +45,7 @@ def main():
 #include <sys/fcntl.h>
 #include "b2l_ufs_core.h"
 #include "b2l_ufs_transport.h"
+#include "b2l_root_slot.h"
 #ifndef FWRITE
 #define FWRITE 2
 #endif
@@ -152,7 +153,7 @@ static int media_write(uint64_t lba,uint32_t count,const void*in){
 int b2l_ufs_transport_sync(void){assert(held);sync_calls++;return sync_error;}
 '''
     bodies = "\n".join(function(source, name) for name in
-                         ("b2l_view", "b2l_open", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_probe_selected", "b2l_ufs_root_device", "b2l_publish"))
+                         ("b2l_view", "b2l_open", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_select_root_slot", "b2l_probe_selected", "b2l_ufs_root_device", "b2l_publish"))
     post = r'''
 static void w32(unsigned char*p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(unsigned char)(n>>(8*i));}
 static void w64(unsigned char*p,uint64_t n){w32(p,(uint32_t)n);w32(p+4,(uint32_t)(n>>32));}
@@ -403,7 +404,73 @@ static void auxiliary_view_test(void){
  unsigned before=write_calls;unsigned char data[512]={0};struct buf b={.dev=1,.count=512,.data=data};
  b2l_strategy(&b);assert(b.error==EROFS&&before==write_calls);b2l_aux_cache_index=0;b2l_aux_cache_size=0;
 }
-int main(void){auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();signature_tests();userdata_selector_tests();puts("UFS GPT/SYSTEM/USERDATA selection, write boundaries, RMW, strategy and flush tests passed");return 0;}
+/* A 70 GiB LUN of which only four 16 KiB windows exist: the partition starts at
+ * 1 GiB; the rest reads as zeroes and must never be written. */
+#define GIB (1ULL<<30)
+static unsigned char window[4][16384];
+static const uint64_t window_at[4]={1*GIB,33*GIB-16384,33*GIB,34*GIB};
+static unsigned char*big_page(uint64_t at){
+ for(unsigned i=0;i<4;i++)if(at>=window_at[i]&&at<window_at[i]+sizeof(window[i]))return window[i]+(at-window_at[i]);
+ return NULL;
+}
+static int big_read(uint64_t lba,uint32_t count,void*out){
+ read_calls++;if(fault_call&&read_calls==fault_call)return EIO;
+ for(uint32_t i=0;i<count;i++){unsigned char*p=big_page((lba+i)*4096);if(p)memcpy((char*)out+i*4096,p,4096);else memset((char*)out+i*4096,0,4096);}
+ return 0;
+}
+static int big_write(uint64_t lba,uint32_t count,const void*in){
+ write_calls++;for(uint32_t i=0;i<count;i++){unsigned char*p=big_page((lba+i)*4096);assert(p);memcpy(p,(const char*)in+i*4096,4096);}
+ return 0;
+}
+static void big_hfs(unsigned w,uint64_t bytes){
+ unsigned char*h=window[w]+1024;memset(h,0,512);h[0]='H';h[1]='X';h[3]=5;be32(h+40,4096);be32(h+44,(uint32_t)(bytes/4096));
+}
+static void big_fixture(const char*selector,uint64_t part){
+ memset(window,0,sizeof(window));read_calls=write_calls=fault_call=0;
+ b2l_reader=(struct b2l_ufs_reader){.block_count=70*GIB/4096,.block_size=4096,.read=big_read,.scratch=scratch,.write=big_write};
+ memset(&b2l_partitions,0,sizeof(b2l_partitions));b2l_partitions.partition_count=1;
+ b2l_partitions.partitions[0].index=31;strcpy(b2l_partitions.partitions[0].name,"userdata");
+ b2l_partitions.partitions[0].first_lba=GIB/4096;b2l_partitions.partitions[0].block_count=part/4096;
+ big_hfs(0,32*GIB);big_hfs(3,32*GIB);if(selector)memcpy(window[2],selector,strlen(selector));
+ memset(b2l_views,0,sizeof(b2l_views));boot_rd="b2l-userdata";b2l_root_index=0;
+}
+static void big_expect(uint64_t base,uint64_t size){
+ b2l_probe_selected();assert(b2l_root_index==31&&b2l_reader.writable_base==base&&b2l_reader.writable_size==size);
+ assert(!b2l_publish(31,GIB,b2l_partitions.partitions[0].block_count*4096));
+ assert(b2l_views[31].writable&&b2l_views[31].base==base&&b2l_views[31].size==size);
+}
+static void root_slot_tests(void){
+ const uint64_t part=69*GIB;size_t done;unsigned char data[4096];memset(data,0x5a,sizeof(data));
+ /* No selector, or a damaged one: the whole partition, as before. */
+ big_fixture(NULL,part);big_expect(GIB,part);
+ big_fixture("B2L-ROOT-SLOT=2\n",part);big_expect(GIB,part);
+ big_fixture("B2L-ROOT-SLOT=1",part);big_expect(GIB,part);
+ /* Two roots, the first one: bounded, the selector and the second unreachable. */
+ big_fixture("B2L-ROOT-SLOT=0\n",part);big_expect(GIB,32*GIB);
+ struct buf b={.dev=31,.count=4096,.blkno=(int64_t)(32*GIB/512),.data=data};b2l_strategy(&b);
+ assert(b.error==EINVAL&&!write_calls);
+ b=(struct buf){.dev=31,.count=4096,.blkno=(int64_t)((32*GIB-4096)/512),.data=data};b2l_strategy(&b);
+ assert(!b.error&&!memcmp(window[1]+sizeof(window[1])-4096,data,4096)&&!memcmp(window[2],"B2L-ROOT-SLOT=0\n",16));
+ /* The second one: its own start, nothing of the first writable. */
+ big_fixture("B2L-ROOT-SLOT=1\n",part);big_expect(34*GIB,36*GIB);
+ assert(strstr(last_log,"USERDATA read-write authorized"));
+ b=(struct buf){.dev=31,.count=4096,.blkno=0,.data=data};b2l_strategy(&b);
+ assert(!b.error&&!memcmp(window[3],data,4096)&&window[0][0]==0&&!memcmp(window[2],"B2L-ROOT-SLOT=1\n",16));
+ unsigned before=write_calls;
+ assert(b2l_ufs_write_view(&b2l_reader,GIB,part,0,sizeof(data),data,&done)==EROFS&&write_calls==before);
+ b=(struct buf){.dev=31,.count=4096,.blkno=(int64_t)(36*GIB/512),.data=data};b2l_strategy(&b);assert(b.error==EINVAL&&write_calls==before);
+ /* Nothing there: the first root boots. */
+ big_fixture("B2L-ROOT-SLOT=1\n",part);window[3][1024]=0;big_expect(GIB,32*GIB);
+ /* A first volume reaching the selector owns those bytes. */
+ big_fixture("B2L-ROOT-SLOT=1\n",part);big_hfs(0,32*GIB+4096);big_expect(GIB,part);
+ /* A partition without room, an unreadable selector or header: one root. */
+ big_fixture("B2L-ROOT-SLOT=1\n",33*GIB);big_expect(GIB,33*GIB);
+ big_fixture("B2L-ROOT-SLOT=1\n",part);fault_call=1;big_expect(GIB,part);
+ big_fixture("B2L-ROOT-SLOT=1\n",part);fault_call=3;big_expect(GIB,part);
+ /* An explicit SYSTEM root never looks at it. */
+ big_fixture("B2L-ROOT-SLOT=1\n",part);strcpy(b2l_partitions.partitions[0].name,"system");boot_rd=NULL;big_expect(GIB,part);
+}
+int main(void){root_slot_tests();auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();signature_tests();userdata_selector_tests();puts("UFS GPT/SYSTEM/USERDATA selection, root slots, write boundaries, RMW, strategy and flush tests passed");return 0;}
 '''
     with tempfile.TemporaryDirectory(prefix="b2l-ufs-test-") as td:
         path = Path(td)

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""Teach Swift's concurrency runtime that this counter runs at 26 MHz, not 24.
+
+swift/stdlib/public/Concurrency/DispatchGlobalExecutor.cpp, platform_time(): "Apple
+arm platforms currently use a fixed mach timebase of 125/3 (24 MHz)". Deadlines in
+nanoseconds become counter ticks with * 3 / 125. The Exynos 9820's counter runs at
+26 MHz, which mach_timebase_info tells everybody else (500/13): those deadlines are
+1/13 too early, counted from the start of the phone. After 39 s of uptime a
+Task.sleep(for: .seconds(3)) ends at once, and the longer the phone is on the longer
+the sleeps that do not happen: loops that should wait spin, time limits pass at once.
+
+The function has the sum twice (below and above 2^64 / 3 ns). Both become one
+multiplication by 26 / 1000 * 2^64, of which the high half is the result; nothing
+moves and no instruction is added. libdispatch asks for the timebase: left as it is.
+
+  fix-swift-clock.py CACHE_DIR            change the cache of a mounted root
+  fix-swift-clock.py CACHE_DIR --check    only say how it is
+  fix-swift-clock.py CACHE_DIR --undo     put the 24 MHz sums back
+"""
+import glob
+import os
+import struct
+import sys
+
+IMAGE = b'/usr/lib/swift/libswift_Concurrency.dylib'
+NOP = 0xD503201F
+BY125 = 0x0624DD2F1A9FBE77              # 2^70 / 125 - 2^64, for n / 125 with one umulh
+TICKS = (26 << 64) // 1000              # ticks = high half of ns * this
+
+
+def constant(rd, value):
+    return [(0xD2800000 if not i else 0xF2800000) | i << 21 | (value >> 16 * i & 0xFFFF) << 5 | rd for i in range(4)]
+
+
+def shapes():
+    """[(24 MHz words, 26 MHz words)]: ns in x8, ticks to x21, x9 is free."""
+    umulh, sub, half = 0x9BC97D09, 0xCB090108, 0x8B480528       # x9 = high(x8 * x9); x8 -= x9; x8 = x9 + x8 / 2
+    low = [0x8B080508] + constant(9, BY125) + [umulh, sub, half, 0xD346FD15]            # (ns * 3) / 125
+    high = constant(9, BY125) + [umulh, sub, half, 0xD346FD08, 0x8B080515]              # (ns / 125) * 3
+    to_x21 = 0xAA0903F5                                                                 # mov x21, x9
+    return [(low, [NOP] + constant(9, TICKS) + [umulh, NOP, NOP, to_x21]),
+            (high, constant(9, TICKS) + [umulh, NOP, NOP, NOP, to_x21])]
+
+
+def places(text):
+    """[(byte offset, 24 MHz words, 26 MHz words, 'old' or 'new')] in the code of one image."""
+    out = []
+    for old, new in shapes():
+        for which, words in (('old', old), ('new', new)):
+            needle, at = struct.pack(f'<{len(words)}I', *words), -1
+            while (at := text.find(needle, at + 1)) >= 0:
+                if at % 4 == 0:
+                    out.append((at, old, new, which))
+    return sorted(out)
+
+
+def find(folder):
+    """(file, file offset of the image's code, its bytes) from the cache's own tables."""
+    main = os.path.join(folder, 'dyld_shared_cache_arm64e')
+    with open(main, 'rb') as f:
+        head = f.read(16 << 20)
+    offset, count = struct.unpack_from('<II', head, 0x1C0)
+    images = sorted(struct.unpack_from('<Q', head, offset + 32 * i)[0] for i in range(count))
+    for i in range(count):
+        address, _, _, path = struct.unpack_from('<QQQI', head, offset + 32 * i)
+        if head[path:head.index(b'\0', path)] == IMAGE:
+            break
+    else:
+        sys.exit('no libswift_Concurrency in this cache')
+    end = min([a for a in images if a > address], default=address + (4 << 20))
+    for name in sorted(glob.glob(main + '*')):
+        with open(name, 'rb') as f:
+            h = f.read(0x1000)
+            if not h.startswith(b'dyld_v1'):
+                continue
+            at, maps = struct.unpack_from('<II', h, 0x10)
+            for i in range(min(maps, 16)):
+                start, size, off = struct.unpack_from('<QQQ', h, at + 32 * i)
+                if start <= address < start + size:
+                    f.seek(off + address - start)
+                    return name, off + address - start, f.read(min(end, start + size) - address)
+    sys.exit('the image is in no file')
+
+
+def main():
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ('--check', '--undo')):
+        sys.exit(__doc__)
+    name, base, text = find(sys.argv[1])
+    found = places(text)
+    states = [p[3] for p in found]
+    print(f'{os.path.basename(name)}: ' + ', '.join(f'{base + p[0]:#x} {"24" if p[3] == "old" else "26"} MHz' for p in found))
+    if len(found) != 2 or len({tuple(p[1]) for p in found}) != 2:
+        sys.exit(f'{len(found)} sums instead of the two known ones: nothing changed')
+    if sys.argv[2:] == ['--check']:
+        return
+    target = 'old' if sys.argv[2:] == ['--undo'] else 'new'
+    if states == [target] * 2:
+        return print('already so')
+    with open(name, 'r+b') as f:
+        for at, old, new, _ in found:
+            words = old if target == 'old' else new
+            f.seek(base + at)
+            f.write(struct.pack(f'<{len(words)}I', *words))
+        f.flush()
+        os.fsync(f.fileno())
+    name, base, text = find(sys.argv[1])
+    if [p[3] for p in places(text)] != [target] * 2:
+        sys.exit('NOT as wanted after the write')
+    print('done')
+
+
+if __name__ == '__main__':
+    main()

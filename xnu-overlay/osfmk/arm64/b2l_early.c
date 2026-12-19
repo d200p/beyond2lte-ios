@@ -9,6 +9,7 @@
 #if defined(B2L)
 #include <kern/misc_protos.h>
 #include <kern/clock.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 extern unsigned char iso_font[256 * 16];
 static volatile uint32_t *b2l_fb;
@@ -31,6 +32,7 @@ static unsigned b2l_console_cpu(void)
     return (unsigned)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffff) + 1;
 }
 extern void b2l_smp_dump(void);
+extern void b2l_power_panic_recovery(void);     /* iokit/Kernel/arm/B2LPower.cpp */
 
 static void
 b2l_clear_row(unsigned row)
@@ -177,11 +179,53 @@ void b2l_early_critical_exit(int pid,unsigned name_space,uint64_t code,int signa
     b2l_critical_exit.description[n]=0;
     __atomic_store_n(&b2l_critical_exit.ready,1,__ATOMIC_RELEASE);
 }
+
+/* The return addresses of this CPU's kernel stack, from here through the exception it came in by. Slid: the anchor is
+ * where b2l_early_panic was loaded. */
+static void b2l_panic_stack(void)
+{
+    uint64_t frame = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+    b2l_early_trace("B2L PANIC STACK: anchor=0x%llx", (uint64_t)(uintptr_t)&b2l_early_panic);
+    for (unsigned i = 0; i < 32; ++i) {
+        if (!frame || (frame & 7) || !ml_validate_nofault((vm_offset_t)frame, 16)) break;
+        uint64_t next = ((const uint64_t *)(uintptr_t)frame)[0], lr = ((const uint64_t *)(uintptr_t)frame)[1];
+        b2l_early_trace(i % 8 ? " %llx" : "\nB2L PANIC STACK: %llx", lr);
+        if (next == frame) break;
+        frame = next;
+    }
+    b2l_early_putc('\n');
+}
+
+/*
+ * Round 114: a panic used to leave nothing: its text went to the boot framebuffer, which is not the one on the panel
+ * once iOS runs, and to a log whose thread had stopped; only a forced reset was left (boots 112 and 113). Now the
+ * panicking CPU saves the log itself, first with the typed fault above, then again with the panic's own message and
+ * the stack, and the phone restarts into recovery by itself (b2l_panic_recovery=0: it stays halted). If the log
+ * cannot be saved, as in a panic before the disk is up, the old path goes on and the text stays on the screen.
+ */
+static void b2l_panic_record(const char *fmt, va_list *args)
+{
+    int saved = b2l_log_panic_flush();
+    if (args) {
+        va_list copy;
+        va_copy(copy, *args);
+        b2l_string("B2L PANIC MESSAGE: ");
+        _doprnt(fmt, &copy, b2l_early_putc, 16);
+        b2l_early_putc('\n');
+        va_end(copy);
+    }
+    b2l_panic_stack();
+    b2l_early_trace("B2L PANIC: end of the record (first save %d)\n", saved);
+    if (b2l_log_panic_flush() && saved) return;
+    b2l_power_panic_recovery();
+}
+
 void
 b2l_early_panic(const char *fmt, va_list *args)
 {
-    (void)args;
     if (!b2l_active) return;
+    /* This CPU owns the console from here on, so this thread must not be moved to another. */
+    (void)ml_set_interrupts_enabled(FALSE);
     unsigned expected = 0, owner = b2l_console_cpu();
     if (!__atomic_compare_exchange_n(&b2l_panic_owner, &expected, owner, 0,
             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
@@ -210,6 +254,7 @@ b2l_early_panic(const char *fmt, va_list *args)
     b2l_panic_floor = b2l_row + 2 < b2l_rows / 2 ? b2l_row + 2 : b2l_rows / 2;
     b2l_row = b2l_panic_floor; b2l_col = 0;
     __asm__ volatile("dsb sy" ::: "memory");
+    b2l_panic_record(fmt, args);
 }
 
 void b2l_early_relocate(uint64_t base)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Actual DER parser and 0x66 callback: native schema, true/false, stale identity."""
+"""The DER evaluator and the 0x66 callback: iOS 26's and iOS 27's requirements, matches and refusals, stale identity."""
 import os,pathlib,shutil,subprocess,tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
 def der(tag,value):
@@ -15,8 +15,92 @@ def fixture(key='fixture.entitlement',op=1,extra=False):
  fields=[('ccat',integer(0)),('comp',integer(1)),('reqs',req),('vers',integer(1))]
  if extra:fields.append(('extra',integer(1)))
  return der(0x70,integer(1)+dictionary(fields))
+def number(n):
+ size=1
+ while not -(1<<(8*size-1))<=n<1<<(8*size-1):size+=1
+ return der(2,n.to_bytes(size,'big',signed=True))
+def boolean(b):return der(1,b'\xff' if b else b'\0')
+def array(items):return der(0x30,b''.join(items))
+def pair(key,value):return array([text(key),value])
+def requirement(reqs,**change):
+ fields={'ccat':number(0),'comp':number(1),'reqs':dictionary(reqs),'vers':number(1),**change}
+ return der(0x70,number(1)+dictionary(sorted(fields.items())))
+def query(*operations):return ('entitlements',dictionary([('$query',array([array([number(code),value]) for code,value in operations]))]))
+def category(*values):return ('validation-category',dictionary([('$in',array([number(v) for v in values]))]))
 fixtures=[fixture(),fixture(op=2),fixture(extra=True),fixture('x'*255)]
+# What each requirement says of the fixture process: a platform binary named
+# com.example.fixture with the DER entitlements below; 1 and 0 are verdicts,
+# the others errors. The first four are libxpc's own constructors (24B156).
+me=('signing-identifier',text('com.example.fixture'));other=('signing-identifier',text('com.example.other'))
+deep=dictionary([me])
+for _ in range(9):deep=dictionary([('$and',deep)])
+cases=[
+ ('platform identity',requirement([me,category(1)]),1),
+ ('platform identity of another',requirement([other,category(1)]),0),
+ ('platform identity without a name',requirement([category(1)]),1),
+ ('team identity',requirement([me,('team-identifier-for-current-process',boolean(True)),category(2,3,4,5,6)]),0),
+ ('category as a literal',requirement([('validation-category',number(1))]),1),
+ ('other category',requirement([('validation-category',number(4))]),0),
+ ('name among several',requirement([('signing-identifier',dictionary([('$in',array([text('a'),text('com.example.fixture')]))]))]),1),
+ ('name not among several',requirement([('signing-identifier',dictionary([('$in',array([text('a'),text('b')]))]))]),0),
+ ('a longer name',requirement([('signing-identifier',text('com.example.fixture2'))]),0),
+ ('a shorter name',requirement([('signing-identifier',text('com.example'))]),0),
+ ('any of, second',requirement([('$or',dictionary([other,category(1)]))]),1),
+ ('any of, none',requirement([('$or',dictionary([other,category(4)]))]),0),
+ ('all of, one fails',requirement([('$and',dictionary([other,category(1)]))]),0),
+ ('any-of array, second',requirement([('$or-array',array([pair('signing-identifier',text('b')),pair('signing-identifier',text('com.example.fixture'))]))]),1),
+ ('any-of array, none',requirement([('$or-array',array([pair('signing-identifier',text('b')),pair('signing-identifier',text('c'))]))]),0),
+ ('all-of array',requirement([('$and-array',array([pair('signing-identifier',text('com.example.fixture')),pair('$or',dictionary([category(1)]))]))]),1),
+ ('all-of array, one fails',requirement([('$and-array',array([pair('signing-identifier',text('com.example.fixture')),pair('$or',dictionary([category(2)]))]))]),0),
+ ('category above',requirement([('validation-category',dictionary([('$gte',number(1)),('$lt',number(2))]))]),1),
+ ('category below',requirement([('validation-category',dictionary([('$gt',number(1))]))]),0),
+ ('init',requirement([('is-init-proc',boolean(False))]),1),
+ ('not init',requirement([('is-init-proc',boolean(True))]),0),
+ ('unknown fact, all of',requirement([me,('cdhash',der(4,b'x'*20))]),0),
+ ('unknown fact, any of',requirement([('$or',dictionary([me,('os-environment',text('x'))]))]),1),
+ ('entitlement is there',requirement([query((1,text('fixture.entitlement')))]),1),
+ ('entitlement is not there',requirement([query((1,text('fixture.absent')))]),0),
+ ('entitlement is true',requirement([query((1,text('fixture.true')),(5,boolean(True)))]),1),
+ ('entitlement is not false',requirement([query((1,text('fixture.true')),(5,boolean(False)))]),0),
+ ('entitlement has the text',requirement([query((1,text('fixture.text')),(3,text('value')))]),1),
+ ('entitlement has other text',requirement([query((1,text('fixture.text')),(3,text('valu')))]),0),
+ ('entitlement begins so',requirement([query((1,text('fixture.text')),(4,text('valu')))]),1),
+ ('entitlement does not begin so',requirement([query((1,text('fixture.text')),(4,text('value2')))]),0),
+ ('entitlement array has it',requirement([query((1,text('fixture.list')),(6,text('two')))]),1),
+ ('entitlement array has it not',requirement([query((1,text('fixture.list')),(6,text('three')))]),0),
+ ('entitlement text is allowed',requirement([query((1,text('fixture.text')),(6,text('value')))]),1),
+ ('entitlement array by index',requirement([query((1,text('fixture.list')),(2,number(1)),(3,text('two')))]),1),
+ ('entitlement array past its end',requirement([query((1,text('fixture.list')),(2,number(2)),(3,text('two')))]),0),
+ ('entitlement array before its start',requirement([query((1,text('fixture.list')),(2,number(-1)),(3,text('two')))]),0),
+ ('entitlement number',requirement([query((1,text('fixture.number')),(7,number(-300)))]),1),
+ ('entitlement other number',requirement([query((1,text('fixture.number')),(7,number(300)))]),0),
+ ('entitlement number allowed',requirement([query((1,text('fixture.number')),(10,number(-300)))]),1),
+ ('entitlement of another type',requirement([query((1,text('fixture.true')),(3,text('value')))]),0),
+ ('absent entitlement with a value',requirement([query((1,text('fixture.absent')),(5,boolean(True)))]),0),
+ ('two facts of a kind hold',requirement([query((1,text('fixture.true')),(5,boolean(True))),me]),1),
+ ('unknown operation',requirement([query((1,text('fixture.absent')),(9,text('x')))]),'ENOTSUP'),
+ ('a test twice',requirement([query((1,text('fixture.text')),(3,text('value')),(3,text('value')))]),'ENOTSUP'),
+ ('unknown name',requirement([me,('no-such-fact',text('x'))]),'ENOTSUP'),
+ ('unknown name where it would not matter',requirement([('$or',dictionary([me,('no-such-fact',text('x'))]))]),'ENOTSUP'),
+ ('unknown operator',requirement([('validation-category',dictionary([('$flag-check',number(1))]))]),'ENOTSUP'),
+ ('unknown junction',requirement([('$not',dictionary([me]))]),'ENOTSUP'),
+ ('wrong type',requirement([('signing-identifier',number(1))]),'ENOTSUP'),
+ ('other version',requirement([me],comp=number(2)),'ENOTSUP'),
+ ('other constraint category',requirement([me],ccat=number(1)),'ENOTSUP'),
+ ('too deep',requirement([('$and',deep)]),'ENOTSUP'),
+ ('nothing asked',requirement([]),'EINVAL'),
+ ('nothing in any of',requirement([('$or',dictionary([]))]),'EINVAL'),
+ ('a third element',requirement([('$and-array',array([array([text('$and'),dictionary([me]),number(1)])]))]),'EINVAL'),
+ ('a truth value of two',requirement([('is-init-proc',der(1,b'\2'))]),'EINVAL'),
+]
+entitlements=der(0x70,number(1)+dictionary([('fixture.entitlement',boolean(True)),('fixture.list',array([text('one'),text('two')])),
+ ('fixture.number',number(-300)),('fixture.text',text('value')),('fixture.true',boolean(True))]))
+entitlements=bytes.fromhex('fade7172')+(len(entitlements)+8).to_bytes(4,'big')+entitlements
 arrays='\n'.join('static const uint8_t fixture%d[]={%s};'%(i,','.join(map(str,b))) for i,b in enumerate(fixtures))
+arrays+='\nstatic const uint8_t der_entitlements[]={%s};'%','.join(map(str,entitlements))
+for i,(name,blob,verdict) in enumerate(cases):arrays+='\nstatic const uint8_t case%d[]={%s};'%(i,','.join(map(str,blob)))
+arrays+='\nstatic const struct {const char *name;const uint8_t *bytes;size_t length;int verdict;} cases[]={%s};'%','.join(
+ '{"%s",case%d,sizeof(case%d),%s}'%(name,i,i,verdict if isinstance(verdict,int) else '-'+verdict) for i,(name,blob,verdict) in enumerate(cases))
 body=r'''
 #include <assert.h>
 #include <stdint.h>
@@ -34,7 +118,7 @@ typedef struct {uint32_t val[8];} audit_token_t;
 struct proc {bool is64;bool setugid;};typedef struct proc *proc_t;
 struct mac_policy_ops {int (*mpo_policy_syscall)(struct proc*,int,user_addr_t);};
 struct mac_policy_conf {const char *mpc_name,*mpc_fullname;const struct mac_policy_ops *mpc_ops;};
-static bool active=true,found=true,present=true,noent,allocation_failure;
+static bool active=true,found=true,present=true,noent,allocation_failure,no_der,third_party;
 static unsigned references,objects,allocations,reads,writes,fail_read;
 static uint32_t current_version=9;
 static struct proc process={true,false};
@@ -47,6 +131,7 @@ typedef struct mock_vnode *vnode_t;
 #define NULLVP ((vnode_t)0)
 static int gpu_ui_ready;static const char *exe_path="/usr/libexec/other";static int vnode_refs;
 int b2l_gpu_ui_is_ready(void);int b2l_gpu_ui_is_ready(void){return gpu_ui_ready;}
+static int kbd_ready;int b2l_kbd_is_ready(void);int b2l_kbd_is_ready(void){return kbd_ready;}
 static vnode_t proc_getexecutablevnode(proc_t p){(void)p;if(!exe_path)return NULLVP;vnode_refs++;return (vnode_t)&vnode_refs;}
 static int vn_getpath(vnode_t v,char *path,int *length){(void)v;if((int)strlen(exe_path)>=*length)return 63;strcpy(path,exe_path);return 0;}
 static int vnode_put(vnode_t v){(void)v;vnode_refs--;return 0;}
@@ -56,9 +141,13 @@ static void *kalloc_data(size_t n,int flags){(void)flags;if(allocation_failure)r
 static void kfree_data(void*p,size_t n){(void)n;assert(allocations);allocations--;free(p);}
 static proc_t proc_find_audit_token(audit_token_t a){if(!found||a.val[5]!=7||a.val[7]!=9)return NULL;references++;return &process;}
 static uint32_t proc_pidversion(proc_t p){assert(p==&process);return current_version;}
+static int proc_pid(proc_t p){assert(p==&process);return 77;}
 static void proc_rele(proc_t p){assert(p==&process&&references);references--;}
 static void *proc_copy_ent(proc_t p){assert(p==&process);if(noent)return NULL;objects++;return (void*)1;}
-static void *b2l_ent_copy_object(void *e,const char*k){if(!e||!present||strcmp(k,"fixture.entitlement"))return NULL;objects++;return (void*)2;}
+static void *b2l_ent_copy_object(const void *e,const char*k){if(!e||!present||strcmp(k,"fixture.entitlement"))return NULL;objects++;return (void*)2;}
+static bool b2l_ent_platform(const void*e){assert(e);return !third_party;}
+static int b2l_ent_copy_identity(const void*e,void**out,size_t*n){assert(e);*n=sizeof("com.example.fixture");*out=kalloc_data(*n,0);if(!*out){*n=0;return ENOMEM;}memcpy(*out,"com.example.fixture",*n);return 0;}
+static bool b2l_ent_copy_der(const void*e,void**out,size_t*n);
 static void b2l_ent_release(void*p){if(p){assert(objects);objects--;}}
 #define strlcpy test_strlcpy
 static size_t test_strlcpy(char*d,const char*s,size_t n){size_t l=strlen(s);if(n){size_t z=l<n-1?l:n-1;memcpy(d,s,z);d[z]=0;}return l;}
@@ -69,7 +158,7 @@ static int mac_policy_register(struct mac_policy_conf*c,mac_policy_handle_t*h,vo
  (void)p;registration_calls++;if(registration_error)return registration_error;
  if(existing)return EEXIST;assert(!strcmp(c->mpc_name,"AMFI"));existing=c;*h=1;return 0;
 }
-'''+arrays+'\n#include "'+str(root/'xnu-overlay/bsd/kern/b2l_amfi_constraint.h')+'"\n'+r'''
+'''+arrays+'\nstatic bool b2l_ent_copy_der(const void*e,void**out,size_t*n){assert(e);if(no_der){*out=NULL;*n=0;return false;}*n=sizeof(der_entitlements);*out=kalloc_data(*n,0);if(!*out){*n=0;return false;}memcpy(*out,der_entitlements,*n);return true;}'+'\n#include "'+str(root/'xnu-overlay/bsd/kern/b2l_amfi_constraint.h')+'"\n'+r'''
 static struct b2l_amfi_constraint_args args;
 static void reset(const uint8_t *bytes,size_t n){
  assert(!references&&!objects&&!allocations);memset(memory,0xa5,sizeof(memory));memset(&args,0,sizeof(args));
@@ -80,17 +169,53 @@ static void reset(const uint8_t *bytes,size_t n){
 static int call(void){int r=b2l_amfi_constraint_syscall(&process,0x66,0x1000);assert(!references&&!objects&&!allocations);return r;}
 static unsigned code(void){struct b2l_amfi_constraint_result r;memcpy(&r,memory+0x8000,sizeof(r));return r.error_code;}
 int main(void){
- char key[B2L_LWCR_KEY_MAX];
- assert(!b2l_lwcr_entitlement_exists(fixture0,sizeof(fixture0),key)&&!strcmp(key,"fixture.entitlement"));
- assert(!b2l_lwcr_entitlement_exists(fixture3,sizeof(fixture3),key)&&strlen(key)==255);
- /* Every truncation is rejected; no prefix becomes a successful predicate. */
- for(size_t i=0;i<sizeof(fixture0);i++)assert(b2l_lwcr_entitlement_exists(fixture0,i,key));
+ struct b2l_lwcr_facts facts={.identity="com.example.fixture",.identity_length=19,.category=1,.der=der_entitlements,.der_length=sizeof(der_entitlements),
+  .entitlements=(void*)1,.has_entitlement=b2l_amfi_constraint_has_entitlement};
+ bool match;
+ for(size_t i=0;i<sizeof(cases)/sizeof(cases[0]);i++){
+  int error=b2l_lwcr_evaluate(cases[i].bytes,cases[i].length,&facts,&match),expected=cases[i].verdict<0?-cases[i].verdict:0;
+  if(error!=expected||match!=(cases[i].verdict==1)){printf("%s: error %d match %d\n",cases[i].name,error,match);return 1;}
+  /* The same through the call, and with a process that says nothing of itself. */
+  reset(cases[i].bytes,cases[i].length);error=call();
+  assert(error==expected&&code()==(expected==ENOTSUP?3u:expected?5u:cases[i].verdict?0u:1u));
+  struct b2l_lwcr_facts nothing={0};
+  assert(b2l_lwcr_evaluate(cases[i].bytes,cases[i].length,&nothing,&match)==expected);
+  /* Every truncation is rejected; no prefix becomes a requirement. Changed
+   * bytes give some answer, and stay within the buffer. */
+  uint8_t *copy=malloc(cases[i].length);assert(copy);
+  for(size_t n=0;n<cases[i].length;n++){
+   uint8_t *part=malloc(n?n:1);memcpy(part,cases[i].bytes,n);assert(b2l_lwcr_evaluate(part,n,&facts,&match)&&!match);free(part);
+   for(unsigned bit=0;bit<8;bit++){memcpy(copy,cases[i].bytes,cases[i].length);copy[n]^=(uint8_t)(1u<<bit);(void)b2l_lwcr_evaluate(copy,cases[i].length,&facts,&match);}
+  }
+  free(copy);
+ }
+ /* The entitlements of the process are not trusted to be well formed either. */
+ for(size_t i=0;i<sizeof(cases)/sizeof(cases[0]);i++){
+  uint8_t *copy=malloc(sizeof(der_entitlements));assert(copy);
+  for(size_t n=0;n<sizeof(der_entitlements);n++){memcpy(copy,der_entitlements,sizeof(der_entitlements));copy[n]^=0x80;facts.der=copy;facts.der_length=sizeof(der_entitlements);
+   (void)b2l_lwcr_evaluate(cases[i].bytes,cases[i].length,&facts,&match);
+   facts.der_length=n;uint8_t *part=malloc(n?n:1);memcpy(part,der_entitlements,n);facts.der=part;(void)b2l_lwcr_evaluate(cases[i].bytes,cases[i].length,&facts,&match);free(part);}
+  free(copy);
+ }
+ assert(!objects);
+ /* Not a binary of the root file system: no category, so no platform identity. */
+ reset(case0,sizeof(case0));assert(!call()&&code()==0);
+ reset(case0,sizeof(case0));third_party=true;assert(!call()&&code()==1);third_party=false;
+ reset(case0,sizeof(case0));noent=true;assert(!call()&&code()==1);
+ reset(case0,sizeof(case0));current_version=10;assert(!call()&&code()==1);
+ reset(case0,sizeof(case0));found=false;assert(!call()&&code()==1);
+ /* Without the DER slot existence is still answered, a value is not. */
+ reset(fixture0,sizeof(fixture0));no_der=true;assert(!call()&&code()==0);
+ facts.der=NULL;facts.der_length=0;
+ for(size_t i=0;i<sizeof(cases)/sizeof(cases[0]);i++)if(!strcmp(cases[i].name,"entitlement is true"))assert(!b2l_lwcr_evaluate(cases[i].bytes,cases[i].length,&facts,&match)&&!match);
+ no_der=false;
+ facts.der=der_entitlements;facts.der_length=sizeof(der_entitlements);
+ assert(!b2l_lwcr_evaluate(fixture3,sizeof(fixture3),&facts,&match)&&!match);
  uint8_t changed[sizeof(fixture0)+4];
- for(size_t i=0;i<sizeof(fixture0);i++){memcpy(changed,fixture0,sizeof(fixture0));changed[i]^=128;(void)b2l_lwcr_entitlement_exists(changed,sizeof(fixture0),key);}
- memcpy(changed,fixture0,sizeof(fixture0));changed[sizeof(fixture0)]=0;assert(b2l_lwcr_entitlement_exists(changed,sizeof(fixture0)+1,key)==EINVAL);
+ memcpy(changed,fixture0,sizeof(fixture0));changed[sizeof(fixture0)]=0;assert(b2l_lwcr_evaluate(changed,sizeof(fixture0)+1,&facts,&match)==EINVAL);
  const uint8_t indefinite[]={0x70,0x80,0,0},noncanonical[]={0x70,0x81,0};
- assert(b2l_lwcr_entitlement_exists(indefinite,sizeof(indefinite),key)==EINVAL);
- assert(b2l_lwcr_entitlement_exists(noncanonical,sizeof(noncanonical),key)==EINVAL);
+ assert(b2l_lwcr_evaluate(indefinite,sizeof(indefinite),&facts,&match)==EINVAL);
+ assert(b2l_lwcr_evaluate(noncanonical,sizeof(noncanonical),&facts,&match)==EINVAL);
  reset(fixture0,sizeof(fixture0));assert(!call()&&code()==0&&writes==1);
  reset(fixture0,sizeof(fixture0));present=false;assert(!call()&&code()==1);
  reset(fixture0,sizeof(fixture0));noent=true;assert(!call()&&code()==1);
@@ -126,6 +251,9 @@ int main(void){
   exe_path="/usr/libexec/backboardd";assert(POLICY()==(1|2|32)&&!vnode_refs);
   exe_path="/usr/libexec/backboardd2";assert(POLICY()==1);
   exe_path="/private/var/tmp/a/very/long/path/that/does/not/fit/in/the/sixty/four/byte/buffer/backboardd";assert(POLICY()==1&&!vnode_refs);
+  /* The keyboard relief library: every app bundle, only once it is there. */
+  exe_path="/Applications/MobileCal.app/MobileCal";assert(POLICY()==1);
+  kbd_ready=1;assert(POLICY()==(1|2|32)&&!vnode_refs);kbd_ready=0;
   exe_path=NULL;assert(POLICY()==1);
   exe_path="/usr/libexec/backboardd";gpu_ui_ready=0;assert(POLICY()==1);
   gpu_ui_ready=1;process.setugid=true;assert(POLICY()==0);process.setugid=false;gpu_ui_ready=0;
@@ -139,7 +267,7 @@ int main(void){
  unsigned calls=registration_calls;b2l_amfi_constraint_register();assert(registration_calls==calls);
  struct mac_policy_conf real={"AMFI","native",NULL};existing=&real;b2l_amfi_constraint_registered=false;
  b2l_amfi_constraint_register();assert(!b2l_amfi_constraint_registered&&existing==&real);
- puts("LWCR: native existence schema, genuine match/nonmatch, stale audit identity, metadata ownership, malformed/unknown predicates and bounded copies passed");
+ puts("LWCR: iOS 26's and iOS 27's requirements, genuine match/nonmatch, stale audit identity, metadata ownership, malformed/unknown predicates and bounded copies passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-lwcr-') as td:

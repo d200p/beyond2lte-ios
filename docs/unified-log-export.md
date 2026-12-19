@@ -1,7 +1,9 @@
 # Native unified log export from recovery
 
-Run from this repository with the S10+ in rooted recovery. The exporter targets
-only serial `R58M33609TR`, checks `beyond2lte`, and reads `/dev/block/sda31`.
+Run from this repository with the phone in rooted recovery. Without options the
+exporter targets the first S10+ (serial `R58M33609TR`, `/dev/block/sda31`); for
+another phone give `--serial`, `--userdata /dev/block/by-name/userdata` and, for
+the second root, `--slot 1`. It accepts `beyond2lte` and `beyond1lte` only.
 It does not mount, repair, replay a journal, write the phone, or reboot it.
 
 ```sh
@@ -79,3 +81,10 @@ clock output has not been calibrated for the custom platform.
 The full derived output was streamed through gzip to avoid a very large plain
 JSONL file. GUI-specific evidence and boot-separated counts are under
 out/logs/0067-recovery/. No additional debug logging was enabled by this read.
+
+## Reading it with Apple's log (boot 121, iOS 27)
+
+macOS's own `log show --archive NAME.logarchive` reads the export once two things
+are added at the archive's root: an `Info.plist` like the one `log collect`
+writes, and the `uuidtext` children (`00` to `FF`, `dsc`) beside the tracev3
+folders. Names then come out right for iOS 27 too.

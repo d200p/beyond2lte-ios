@@ -21,6 +21,7 @@
 
 #include "air_private.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "nir_builtin_builder.h"
@@ -588,6 +589,18 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       else
          r = lo ? nir_umin(&c->b, nir_umin(&c->b, a[0], a[1]), a[2])
                 : nir_umax(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]);
+   } else if (!strcmp(op, "fast_fmedian3") || !strcmp(op, "fmedian3") || !strcmp(op, "median3")) {
+      /* S10 port (round 122): the middle one of three. The map's blending of
+       * pictures (Textured::texture_blend_fragment) sorts colours with it. It is
+       * max(min(a,b), min(max(a,b), c)). */
+      nir_def *lo = is_float ? nir_fmin(&c->b, a[0], a[1]) :
+         is_signed ? nir_imin(&c->b, a[0], a[1]) : nir_umin(&c->b, a[0], a[1]);
+      nir_def *hi = is_float ? nir_fmax(&c->b, a[0], a[1]) :
+         is_signed ? nir_imax(&c->b, a[0], a[1]) : nir_umax(&c->b, a[0], a[1]);
+      hi = is_float ? nir_fmin(&c->b, hi, a[2]) :
+         is_signed ? nir_imin(&c->b, hi, a[2]) : nir_umin(&c->b, hi, a[2]);
+      r = is_float ? nir_fmax(&c->b, lo, hi) :
+         is_signed ? nir_imax(&c->b, lo, hi) : nir_umax(&c->b, lo, hi);
    } else if (!strcmp(op, "fast_clamp") || !strcmp(op, "clamp")) {
       if (is_float)
          r = nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]);
@@ -1191,6 +1204,14 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
    if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
       return air_error(c, "intrinsic: air.discard_fragment in a %s shader",
                        gl_shader_stage_name(c->nir->info.stage));
+   /* Round 104, a test: B2L_AIR_NODEMOTE names one function whose fragments
+    * are kept (b2l-metal sets it from the boot argument b2l_nodemote). Boot
+    * 102: RenderBox's uber_fragment left all three of its targets untouched;
+    * if its discards are why, the widgets show something with them off. The
+    * translation's key changes with it (b2l_mtl.c, function_key). */
+   const char *keep = getenv("B2L_AIR_NODEMOTE");
+   if (keep != NULL && c->nir->info.name != NULL && strcmp(keep, c->nir->info.name) == 0)
+      return true;
    nir_demote(&c->b);
    c->nir->info.fs.uses_discard = true;
    return true;
@@ -1653,6 +1674,8 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       uint64_t bytes;
       if (!air_const_uint(in->operands[3], &bytes))
          return air_error(c, "intrinsic: memcpy of a run-time length");
+      if (src->ptr.class == AIR_PTR_TEXTURE || src->ptr.class == AIR_PTR_SAMPLER)
+         return air_copy_handles(c, dst, src, bytes);
       /* in 4-byte pieces, which is what every memcpy in the corpus is a
        * multiple of (they copy float vectors out of constant buffers)
        */
@@ -1757,6 +1780,23 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       if (!a)
          return false;
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
+      return true;
+   }
+   /* S10 port (iOS 27): the integer minimum and maximum, which LLVM writes for
+    * a compare and a select; QuartzCore's stroke_arc_instanced_vert_lpf and
+    * _lph have llvm.umax.i32. */
+   if (!strncmp(name, "llvm.umax.", 10) || !strncmp(name, "llvm.umin.", 10) ||
+       !strncmp(name, "llvm.smax.", 10) || !strncmp(name, "llvm.smin.", 10)) {
+      if (in->num_operands != 3)
+         return air_error(c, "intrinsic: %s of %u arguments", name, in->num_operands - 1);
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      nir_def *b = air_get_ssa(c, in->operands[2]);
+      if (!a || !b)
+         return false;
+      bool is_signed = name[5] == 's', is_max = name[7] == 'a';
+      air_set(c, &in->base, air_val_ssa(c,
+         is_signed ? (is_max ? nir_imax(&c->b, a, b) : nir_imin(&c->b, a, b))
+                   : (is_max ? nir_umax(&c->b, a, b) : nir_umin(&c->b, a, b))));
       return true;
    }
    if (!strcmp(name, "llvm.trap"))

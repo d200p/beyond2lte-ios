@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Bounded IOUserClient adapter for the B2L volatile no-passcode development ABI.
- * Unsupported cryptographic operations never return fabricated wrapped keys.
+ * Round 115: the keychain's key wrap (selectors 10, 11) is answered with a
+ * reversible stand-in that protects nothing, so that iOS keeps Wi-Fi passwords
+ * (b2l_aks_core.c); boot argument b2l_aks_wrap=0 refuses it as before.
  */
 #ifndef B2L_AKS_HOST_TEST
 #include <IOKit/IOService.h>
@@ -11,6 +13,7 @@
 #include <arm64/b2l_arm64e_compat.h>
 #include <sys/codesign.h>
 #include <os/atomic_private.h>
+#include <pexpert/pexpert.h>
 #endif
 #include "B2LMemoryIO.h"
 extern "C" {
@@ -21,12 +24,21 @@ static bool b2l_aks_enabled(void)
 /* Globally saturating, concurrency-safe diagnostic budget; never log payloads. */
 static void b2l_aks_log(uint32_t selector,IOReturn result)
 {
-    static uint32_t count;uint32_t n=os_atomic_load(&count,relaxed);
-    while(n<24){
-        if(os_atomic_cmpxchgv(&count,n,n+1,&n,relaxed)){
+    /* Round 115: refusals have a budget of their own, so the selectors still
+     * missing show up after the first 24 answers too. */
+    static uint32_t counts[2];
+    const unsigned refused=result!=kIOReturnSuccess;
+    uint32_t *count=&counts[refused];
+    uint32_t n=os_atomic_load(count,relaxed);
+    while(n<(refused?64u:24u)){
+        if(os_atomic_cmpxchgv(count,n,n+1,&n,relaxed)){
             IOLog("B2L AKS: selector=%u result=0x%x\n",selector,(unsigned)result);break;
         }
     }
+}
+static bool b2l_aks_wrap_enabled(void)
+{
+    int on=1;PE_parse_boot_argn("b2l_aks_wrap",&on,sizeof(on));return on!=0;
 }
 class AppleKeyStore : public IOService {
     OSDeclareDefaultStructors(AppleKeyStore);
@@ -43,7 +55,8 @@ bool AppleKeyStore::start(IOService*provider)
     }
     setProperty("B2LDevelopmentVolatileNoPasscode",true);
     registerService();
-    IOLog("B2L AKS: volatile no-passcode service registered; no SEP or wrapped-key support\n");
+    IOLog("B2L AKS: volatile no-passcode service registered; no SEP; keychain keys kept in a reversible form %s\n",
+        b2l_aks_wrap_enabled()?"(no protection)":"refused (b2l_aks_wrap=0)");
     return true;
 }
 class AppleKeyStoreUserClient : public IOUserClient {
@@ -135,6 +148,11 @@ IOReturn AppleKeyStoreUserClient::externalMethod(uint32_t selector,IOExternalMet
     if(!stateLock||!b2l_aks_enabled()){
         if(a){a->scalarOutputCount=0;a->structureOutputSize=0;a->structureOutputDescriptorSize=0;}
         return kIOReturnNotOpen;
+    }
+    if((selector==10||selector==11)&&!b2l_aks_wrap_enabled()){
+        if(a){a->scalarOutputCount=0;a->structureOutputSize=0;a->structureOutputDescriptorSize=0;}
+        b2l_aks_log(selector,kIOReturnUnsupported);
+        return kIOReturnUnsupported;
     }
     IOLockLock(stateLock);
     IOReturn result=b2l_aks_external(&state,selector,a);

@@ -79,8 +79,11 @@ static void test_native_container_classes(void){
   assert(!consume(&processes[1],&handle));assert(!release(&processes[1],handle));
   assert(!token_count()&&!handle_count());
  }
- setup();strcpy((char*)memory+0x2000,"com.apple.sandbox.application-group.extra");assert(issue(&processes[0])==ENOTSUP);
- setup();strcpy((char*)memory+0x2000,"com.apple.sandbox.");assert(issue(&processes[0])==ENOTSUP);
+ /* Any other well-formed name is issued as such; a malformed one is refused. */
+ const char*others[]={"com.apple.sandbox.application-group.extra","com.apple.logd.read-only","com.apple.assets.read"};
+ for(unsigned i=0;i<3;i++){reset_registry();setup();strcpy((char*)memory+0x2000,others[i]);assert(!issue(&processes[0])&&B2L_EXT_TOKEN_AT(0).class_id==B2L_EXT_OTHER_CLASS);}
+ const char*malformed[]={"","with space","new\nline","caf\xc3\xa9"};
+ for(unsigned i=0;i<4;i++){reset_registry();setup();strcpy((char*)memory+0x2000,malformed[i]);assert(issue(&processes[0])==EINVAL&&!token_count());}
  setup();strcpy((char*)memory+0x2000,"com.apple.app-sandbox.read");assert(!issue(&processes[0]));assert(B2L_EXT_TOKEN_AT(0).class_id==1&&!B2L_EXT_TOKEN_AT(0).writable);
  b2l_extension_process_exit(&processes[0]);
 }
@@ -95,13 +98,36 @@ static void test_tcc_native_file_class(void){
  putargs(&a,sizeof(a));assert(!b2l_extension_syscall(&processes[1],7,0x1000));assert(!token_count()&&!handle_count());
  }
  struct b2l_ext_release_args a={0,0,0x3000};uint64_t h;
- const char*bad[]={"com.apple.tcc.kTCCServiceAddressBook.extra","com.apple.tcc.kTCCServicePhotos.extra","com.apple.tcc.kTCCServicePhotosAdd","com.apple.tcc."};
- for(unsigned i=0;i<sizeof(bad)/sizeof(bad[0]);i++){setup();strcpy((char*)memory+0x2000,bad[i]);strcpy((char*)memory+0x3000,"/");assert(issue(&processes[0])==ENOTSUP);}
- setup();strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServiceAddressBook");issueargs.type=3;assert(issue(&processes[0])==ENOTSUP);
+ const char*more[]={"com.apple.tcc.kTCCServiceMediaLibrary","com.apple.tcc.kTCCServicePhotosAdd","com.apple.tcc.kTCCServiceCalendar"};
+ for(unsigned i=0;i<3;i++){reset_registry();setup();strcpy((char*)memory+0x2000,more[i]);strcpy((char*)memory+0x3000,"/");assert(!issue(&processes[0])&&B2L_EXT_TOKEN_AT(0).class_id==B2L_EXT_TCC_CLASS);
+  assert(!consume(&processes[1],&h));putargs(&a,sizeof(a));assert(!b2l_extension_syscall(&processes[1],7,0x1000)&&!token_count()&&!handle_count());}
+ const char*bad[]={"com.apple.tcc.","com.apple.tcc.kTCCService","com.apple.assets.read"};
+ for(unsigned i=0;i<3;i++){setup();strcpy((char*)memory+0x2000,bad[i]);strcpy((char*)memory+0x3000,"/");assert(issue(&processes[0])==EINVAL&&!token_count());}
  setup();strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServiceAddressBook");strcpy((char*)memory+0x3000,"/../");assert(issue(&processes[0])==EINVAL);
  setup();strcpy((char*)memory+0x3000,"/");assert(issue(&processes[0])==EINVAL);
  /* Root path release cannot retire a different class, even for its owner. */
  setup();assert(!issue(&processes[0]));assert(!consume(&processes[1],&h));strcpy((char*)memory+0x3000,"/");putargs(&a,sizeof(a));assert(b2l_extension_syscall(&processes[1],7,0x1000)==ENOENT);assert(handle_count()==1);assert(!release(&processes[1],h));
+}
+/* The kinds libsystem_sandbox asks for: 1 a service, 2 a driver class, 3 no resource. */
+static void test_resource_kinds(void){
+ reset_registry();uint64_t h;
+ setup();strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServiceMediaLibrary");issueargs.type=B2L_EXT_GENERIC;issueargs.resource=0;
+ assert(!issue(&processes[0])&&!B2L_EXT_TOKEN_AT(0).path[0]);assert(!consume(&processes[1],&h)&&!release(&processes[1],h)&&!token_count());
+ for(unsigned type=B2L_EXT_MACH;type<=B2L_EXT_IOKIT_CLASS;type++){
+  setup();strcpy((char*)memory+0x2000,"com.apple.app-sandbox.mach");strcpy((char*)memory+0x3000,"com.apple.Sharing.AirDrop");issueargs.type=type;
+  issueargs.flags=0x30000;issueargs.target_pid=processes[1].pid;issueargs.target_version=processes[1].version;
+  assert(!issue(&processes[0])&&B2L_EXT_TOKEN_AT(0).type==type);assert(consume(&processes[2],&h)==EPERM);assert(!consume(&processes[1],&h));
+  /* a release by path retires files only */
+  struct b2l_ext_release_args a={0,0,0x3000};strcpy((char*)memory+0x3000,"/private/var");putargs(&a,sizeof(a));assert(b2l_extension_syscall(&processes[1],7,0x1000)==ENOENT);
+  assert(!release(&processes[1],h)&&!token_count()&&!handle_count());
+  setup();issueargs.type=type;issueargs.resource=0;assert(issue(&processes[0])==EINVAL);
+  setup();issueargs.type=type;strcpy((char*)memory+0x3000,"");assert(issue(&processes[0])==EINVAL);
+  setup();issueargs.type=type;strcpy((char*)memory+0x3000,"a\nb");assert(issue(&processes[0])==EINVAL&&!token_count());
+ }
+ setup();issueargs.type=B2L_EXT_TYPES;assert(issue(&processes[0])==ENOTSUP);setup();issueargs.type=UINT64_MAX;assert(issue(&processes[0])==ENOTSUP);
+ const char*paths[][2]={{"/private//var","/private/var"},{"/private/var/","/private/var"},{"//private///var//","/private/var"}};
+ for(unsigned i=0;i<3;i++){reset_registry();setup();strcpy((char*)memory+0x3000,paths[i][0]);assert(!issue(&processes[0])&&!strcmp(B2L_EXT_TOKEN_AT(0).path,paths[i][1]));}
+ reset_registry();
 }
 static unsigned occurrences(const char*text,const char*needle){unsigned n=0;while((text=strstr(text,needle))){n++;text+=strlen(needle);}return n;}
 static void test_issue_trace_budgets(void){
@@ -144,9 +170,8 @@ static void test_publication_races(void){
  assert(!token_count()&&!handle_count());
 }
 static void test_validation(void){
- reset_registry();const char*bad[]={"relative","/","/private//var","/private/./var","/private/../var","/private/var/","/private/var\n"};
+ reset_registry();const char*bad[]={"","relative","/","//","/private/./var","/private/../var","/private/var/..","/private/var\n"};
  for(unsigned i=0;i<sizeof(bad)/sizeof(bad[0]);i++){setup();strcpy((char*)memory+0x3000,bad[i]);assert(issue(&processes[0])==EINVAL);}
- setup();issueargs.type=1;assert(issue(&processes[0])==ENOTSUP);setup();strcpy((char*)memory+0x2000,"forged.class");assert(issue(&processes[0])==ENOTSUP);
  setup();issueargs.flags=0x20000;assert(issue(&processes[0])==EINVAL);setup();issueargs.flags=0x40000;assert(issue(&processes[0])==EINVAL);
  setup();memset(memory+0x3000,'x',1024);assert(issue(&processes[0])==ENAMETOOLONG);
  setup();assert(!issue(&processes[0]));uint64_t h;memory[0x4009]='X';assert(consume(&processes[1],&h)==EINVAL);
@@ -168,7 +193,7 @@ static void test_capacity_and_path_release(void){
 }
 static void *worker(void*arg){unsigned i=(unsigned)(uintptr_t)arg;for(unsigned n=0;n<300;n++){setup();struct b2l_ext_issue_args a=issueargs;putargs(&a,sizeof(a));assert(!b2l_extension_syscall(&processes[i],5,0x1000));uint64_t h;assert(!consume(&processes[i],&h));assert(!release(&processes[i],h));}return NULL;}
 static void test_concurrency(void){reset_registry();pthread_t ts[8];for(unsigned i=0;i<8;i++)assert(!pthread_create(&ts[i],NULL,worker,(void*)(uintptr_t)i));for(unsigned i=0;i<8;i++)assert(!pthread_join(ts[i],NULL));assert(!token_count()&&!handle_count());}
-int main(void){for(unsigned i=0;i<12;i++)processes[i]=(struct proc){10000+i,100+(int)i,20+i,true};test_issue_trace_budgets();test_native_container_classes();test_tcc_native_file_class();test_basic();test_copy_rollback();test_bindings_and_exit();test_publication_races();test_validation();test_capacity_and_path_release();test_concurrency();assert(!strstr(diag_output,"b2l-dev-"));assert(diag_used<16384);puts("B2L extension actual registry: native container and exact TCC file classes, bounded per-class diagnostics, exact-name rejection, ABI, transfer/owner/refcount, copies/rollback, forged/stale/bound tokens, malformed input, growth beyond old limits, Photos after 1024 issues, ENOMEM rollback, exit cleanup and 8-thread concurrency passed");}
+int main(void){for(unsigned i=0;i<12;i++)processes[i]=(struct proc){10000+i,100+(int)i,20+i,true};test_issue_trace_budgets();test_native_container_classes();test_tcc_native_file_class();test_resource_kinds();test_basic();test_copy_rollback();test_bindings_and_exit();test_publication_races();test_validation();test_capacity_and_path_release();test_concurrency();assert(!strstr(diag_output,"b2l-dev-"));assert(diag_used<16384);puts("B2L extension actual registry: native container and TCC file classes, service, driver and generic kinds, bounded per-class diagnostics, malformed-name rejection, ABI, transfer/owner/refcount, copies/rollback, forged/stale/bound tokens, malformed input, growth beyond old limits, Photos after 1024 issues, ENOMEM rollback, exit cleanup and 8-thread concurrency passed");}
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-ext-test-') as td:
     d=pathlib.Path(td);(d/'test.c').write_text(body)

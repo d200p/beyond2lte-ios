@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""Brightness arithmetic: every level iOS can ask for stays inside the panel's normal range and goes one way."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL = ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_backlight_model.h'
+
+TEST = r'''
+#include <assert.h>
+int main(void)
+{
+	uint32_t last = b2l_aor_for_nits(0);
+	assert(last == 3017 && b2l_aor_for_nits(65536) == 3017);
+	for (uint64_t n = 0; n <= 2200ull << 16; n += 997) {
+		const uint32_t aor = b2l_aor_for_nits((uint32_t)n);
+		assert(b2l_aor_allowed(aor) && aor <= last);
+		last = aor;
+	}
+	assert(last == 20 && b2l_aor_for_nits(1060u << 16) == 20 && b2l_aor_for_nits(UINT32_MAX) == 20);
+	assert(!b2l_aor_allowed(0x13) && !b2l_aor_allowed(0xbca) && !b2l_aor_allowed(0) && !b2l_aor_allowed(0xffff));
+
+	/* a fade from anywhere to anywhere ends, never leaves the range and never passes its target */
+	for (uint32_t from = B2L_AOR_BRIGHTEST; from <= B2L_AOR_DARKEST; from += 41) {
+		for (uint32_t to = B2L_AOR_BRIGHTEST; to <= B2L_AOR_DARKEST; to += 37) {
+			uint32_t now = from;
+			unsigned steps = 0;
+			while (now != to) {
+				const uint32_t next = b2l_aor_fade(now, to);
+				assert(b2l_aor_allowed(next) && next != now && (now > to ? next >= to && next < now : next <= to && next > now));
+				now = next;
+				assert(++steps < 40);
+			}
+		}
+	}
+	assert(b2l_aor_fade(500, 500) == 500);
+
+	/* the slider's table: 1 to 2175 nits, always rising (CoreBrightness looks values up in it both ways) */
+	assert(b2l_bl_slider_nits(0) == 65536 && b2l_bl_slider_nits(100) == 2175u << 16 && b2l_bl_slider_nits(250) == 2175u << 16);
+	for (uint32_t p = 1; p < B2L_BL_TABLE_STEPS; p++) {
+		assert(b2l_bl_slider_nits(p) > b2l_bl_slider_nits(p - 1));
+	}
+	return 0;
+}
+'''
+
+with tempfile.TemporaryDirectory() as temporary:
+    work = Path(temporary)
+    source = work / 'backlight.c'
+    source.write_text(MODEL.read_text() + TEST)
+    subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    str(source), '-o', str(work / 'backlight')], check=True)
+    subprocess.run([str(work / 'backlight')], check=True)
+print('brightness to AOR, fades and the slider table: PASS')

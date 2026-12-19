@@ -45,6 +45,16 @@ public:
 	OSSerialize              *serializedProperties; /* immutable readback snapshot */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 	volatile UInt32           gpuWritten;   /* the GPU may have written it since a CPU reader last looked */
+	volatile SInt32           gpuImports;   /* buffer objects Mesa made of it (B2LMali::boImport) that are alive */
+	/* IOSurfaceIncrementUseCount/DecrementUseCount (traps 0, 1): processes
+	 * holding the surface, per category (0, 1). Boot 101: iOS's library
+	 * answers IOSurfaceIsInUse from the state page's u64 at +0x18, which
+	 * the kernel now keeps (b2l_surface_use_publish). */
+	volatile SInt32           useCount;
+	volatile SInt32           useCategory[2];
+	/* Round 117 (boot 116): who made it and when, for the census (b2l_surface_census). */
+	char                      creator[17];
+	uint64_t                  born;         /* mach_absolute_time */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
@@ -66,6 +76,12 @@ uint32_t b2l_surface_current_seed(B2LSurface *s);
  */
 void b2l_surface_gpu_wrote(B2LSurface *s);
 void b2l_surface_cpu_access(B2LSurface *s);
+
+/*
+ * Round 115: every GPU job chain queued until now is done, waited for at most
+ * this long (B2LMali.cpp). *waitedNS: 0 when there was nothing to wait for.
+ */
+bool b2l_mali_queue_idle(uint64_t milliseconds, uint64_t *waitedNS);
 
 /*
  * Publish physical memory (the panel framebuffer) as a surface. Returns a

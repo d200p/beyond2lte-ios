@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Real power-off and restart for B2L: without this XNU stops at "CPU halted"
- * with the phone still on. Panics are untouched and keep their halted screen.
+ * with the phone still on. A panic whose log was saved restarts into recovery (round 114); others stay halted.
  * Holding both volume buttons for 3 s syncs the disks and restarts into
  * recovery, so no key sequence has to be timed against the bootloader.
  * S10 port: b2l_recovery_after=<s> does the same by itself after s seconds.
@@ -117,6 +117,26 @@ b2l_power_halt_restart(unsigned int type)
 		recovery = false;
 	}
 	b2l_power_restart(&b2l_power_ops, recovery);
+	for (;;) {
+		__builtin_arm_wfi();
+	}
+}
+
+/*
+ * Round 114: the end of a panic whose log is on disk (arm64/b2l_early.c): into recovery at once, where the log is read.
+ * Interrupts are off and nothing is locked or printed. b2l_panic_recovery=0, or no registers mapped: it returns, and
+ * the phone stays halted as before.
+ */
+extern "C" void
+b2l_power_panic_recovery(void)
+{
+	int wanted = 1;
+
+	(void)PE_parse_boot_argn("b2l_panic_recovery", &wanted, sizeof(wanted));
+	if (!wanted || b2l_power_pmu == NULL || b2l_power_gpio == NULL) {
+		return;
+	}
+	b2l_power_restart(&b2l_power_ops, true);
 	for (;;) {
 		__builtin_arm_wfi();
 	}

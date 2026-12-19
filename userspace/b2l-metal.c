@@ -53,7 +53,9 @@
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +67,7 @@
 #include <unistd.h>
 #include "b2l_mali_uapi.h"
 #include "b2l_mtl.h"
+#include "b2l_say_limit.h"
 
 typedef mach_port_t io_object_t, io_service_t, io_connect_t;
 extern const mach_port_t kIOMainPortDefault;
@@ -120,6 +123,18 @@ say(const char *format, ...)
 		return;
 	}
 	size_t len = strnlen(text, sizeof(text));
+	static struct b2l_said said;
+	static pthread_mutex_t said_lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&said_lock);
+	const uint32_t times = b2l_said(&said, text + head);
+	pthread_mutex_unlock(&said_lock);
+	if (times == 0) {
+		return;
+	}
+	if (times > B2L_SAID_ALWAYS && len < sizeof(text) - 1) {
+		snprintf(text + len, sizeof(text) - len, " (%u times)", times);
+		len = strnlen(text, sizeof(text));
+	}
 	pthread_once(&log_once, log_open);
 	if (log_connection != MACH_PORT_NULL) {
 		IOConnectCallMethod(log_connection, kB2LMaliLog, NULL, 0, text, len, NULL, NULL, NULL, NULL);
@@ -138,29 +153,59 @@ now_us(void)
 
 /* ---- who is shown the device ---- */
 
-static int
-metal_level(void)
+/* What follows NAME= in kern.bootargs, up to the next space; false when it is not there. */
+static bool
+boot_arg(const char *name, char *value, size_t bytes)
 {
 	char args[2048];
-	size_t size = sizeof(args) - 1;
+	size_t size = sizeof(args) - 1, length = strlen(name);
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
-		return 0;
+		return false;
 	}
 	args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
 	for (const char *p = args; *p != 0;) {
 		while (*p == ' ') {
 			p++;
 		}
-		if (strncmp(p, "b2l_metal=", 10) == 0) {
-			return atoi(p + 10);
+		size_t word = strcspn(p, " ");
+		if (word > length && strncmp(p, name, length) == 0 && p[length] == '=') {
+			size_t n = word - length - 1;
+			n = n < bytes ? n : bytes - 1;
+			memcpy(value, p + length + 1, n);
+			value[n] = 0;
+			return true;
 		}
-		const char *end = strchr(p, ' ');
-		if (end == NULL) {
-			break;
-		}
-		p = end;
+		p += word;
 	}
-	return 0;
+	return false;
+}
+
+static int
+metal_level(void)
+{
+	char value[16];
+	return boot_arg("b2l_metal", value, sizeof(value)) ? atoi(value) : 0;
+}
+
+/* The programs named on the USB console ("metal Weather,Maps" or "metal all"):
+ * the kernel adds b2l_metal_apps= to kern.bootargs, so that an app can be tried
+ * with the device without another build. */
+static bool
+named_on_the_console(const char *name)
+{
+	char list[256];
+	if (name == NULL || !boot_arg("b2l_metal_apps", list, sizeof(list))) {
+		return false;
+	}
+	size_t length = strlen(name);
+	for (const char *p = list; *p != 0;) {
+		size_t n = strcspn(p, ",");
+		if ((n == 3 && strncmp(p, "all", 3) == 0) || (n == length && strncmp(p, name, n) == 0)) {
+			return true;
+		}
+		p += n + (p[n] == ',');
+	}
+	return false;
 }
 
 /*
@@ -231,6 +276,33 @@ shown_to_this_process(int level)
 	const char *name = getprogname();
 	if (level >= 2 && name != NULL && (strncmp(name, "WidgetRenderer", 14) == 0 || strcmp(name, "chronod") == 0)) {
 		say("M3: %s shown the device too, for widgets (b2l_metal=%d)", name, level);
+		return true;
+	}
+	/* Boot 120, iOS 27: the apps that have nothing to fall back on. Weather goes
+	 * on with the nil it gets and ends with a null pointer, Maps never draws its
+	 * map (iOS 26's was not shown the device either), Photos stays stuck when a
+	 * picture is opened. */
+	/* Boot 121: these too ended on the nil they got (Measure, Games, Fitness,
+	 * Freeform, Apple Vision Pro) or drew for others without one (SpringBoard's
+	 * snapshots and the screenshot editor). One not named here is added by the
+	 * kernel when it ends badly (patch 0078): then it is as named on the console. */
+	static const char *const metal_only[] = { "Weather", "Maps", "Photos", "Measure", "Games", "Fitness", "Freeform",
+	    "Journal", "MobileNotes", "AppleVisionProApp", "ScreenshotServicesService", "SBRendererService" };
+	for (size_t i = 0; level >= 2 && name != NULL && i < sizeof(metal_only) / sizeof(metal_only[0]); i++) {
+		if (strcmp(name, metal_only[i]) == 0) {
+			say("M3: %s shown the device too: it does not work without one (b2l_metal=%d)", name, level);
+			return true;
+		}
+	}
+	/* Boot 123: the wallpapers. Each is an extension that draws itself, and the
+	 * one in use was started again every second, ending each time on the nil it
+	 * got: a constant load on the phone, and no wallpaper. */
+	if (level >= 2 && name != NULL && strstr(name, "Poster") != NULL && strcmp(name, "PosterBoard") != 0) {
+		say("M3: %s shown the device too, for the wallpaper (b2l_metal=%d)", name, level);
+		return true;
+	}
+	if (level >= 1 && named_on_the_console(name)) {
+		say("M3: %s shown the device too, as asked on the USB console", name);
 		return true;
 	}
 	return level >= 3;
@@ -662,30 +734,126 @@ dealloc_with(id self, void (*release)(void *))
 static const struct b2l_mtl_api *mtl;
 static struct b2l_mtl_device *mdev;
 
+/*
+ * Boot 100: the status bar's clock still glitched. The kernel kept no use
+ * counts (IOSurfaceIncrementUseCount did nothing), so every surface looked
+ * free to the process drawing it, and Core Animation may draw into a buffer
+ * backboardd still shows. The kernel counts them now; this probe says how
+ * iOS's library answers "in use" (its first instructions, and its answers
+ * around one increment), once in each process that opens the device.
+ */
+static void
+surface_use_probe(void)
+{
+	static const char *const names[] = { "IOSurfaceIsInUse", "IOSurfaceGetUseCount", "IOSurfaceIncrementUseCount" };
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		const void *f = dlsym(RTLD_DEFAULT, names[i]);
+		if (f == NULL) {
+			say("surface probe: %s not found", names[i]);
+			continue;
+		}
+#if __has_feature(ptrauth_calls)
+		f = __builtin_ptrauth_strip(f, 0);
+#endif
+		const uint32_t *code = f;
+		char line[24 * 9 + 1];
+		size_t at = 0;
+		for (unsigned k = 0; k < 24; k++) {
+			at += (size_t)snprintf(line + at, sizeof(line) - at, "%08x ", code[k]);
+		}
+		say("surface probe: %s at %p: %s", names[i], f, line);
+	}
+	int width = 16, height = 16, bpe = 4, format = 0x42475241;      /* 'BGRA' */
+	CFNumberRef w = CFNumberCreate(NULL, kCFNumberSInt32Type, &width);
+	CFNumberRef h = CFNumberCreate(NULL, kCFNumberSInt32Type, &height);
+	CFNumberRef b = CFNumberCreate(NULL, kCFNumberSInt32Type, &bpe);
+	CFNumberRef f = CFNumberCreate(NULL, kCFNumberSInt32Type, &format);
+	const void *keys[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat };
+	const void *values[] = { w, h, b, f };
+	CFDictionaryRef d = CFDictionaryCreate(NULL, keys, values, 4, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	IOSurfaceRef surface = d != NULL ? IOSurfaceCreate(d) : NULL;
+	if (surface != NULL) {
+		const int in0 = IOSurfaceIsInUse(surface), n0 = IOSurfaceGetUseCount(surface);
+		IOSurfaceIncrementUseCount(surface);
+		const int in1 = IOSurfaceIsInUse(surface), n1 = IOSurfaceGetUseCount(surface);
+		IOSurfaceDecrementUseCount(surface);
+		const int in2 = IOSurfaceIsInUse(surface), n2 = IOSurfaceGetUseCount(surface);
+		say("surface probe: surface %u: in use %d (count %d); after +1: %d (%d); after -1: %d (%d)",
+		    IOSurfaceGetID(surface), in0, n0, in1, n1, in2, n2);
+		CFRelease(surface);
+	} else {
+		say("surface probe: no test surface");
+	}
+	if (d != NULL) {
+		CFRelease(d);
+	}
+	CFRelease(w);
+	CFRelease(h);
+	CFRelease(b);
+	CFRelease(f);
+}
+
+/* Round 104: one word of the boot arguments, "name=value" (name with '='). */
+static bool
+boot_arg_word(const char *name, char *out, size_t size)
+{
+	char args[2048];
+	size_t got = sizeof(args) - 1;
+	if (size == 0 || sysctlbyname("kern.bootargs", args, &got, NULL, 0) != 0) {
+		return false;
+	}
+	args[got < sizeof(args) ? got : sizeof(args) - 1] = 0;
+	const size_t n = strlen(name);
+	for (const char *p = args; *p != 0;) {
+		while (*p == ' ') {
+			p++;
+		}
+		if (strncmp(p, name, n) == 0) {
+			size_t k = 0;
+			for (p += n; *p != 0 && *p != ' ' && k + 1 < size; p++) {
+				out[k++] = *p;
+			}
+			out[k] = 0;
+			return k > 0;
+		}
+		const char *end = strchr(p, ' ');
+		if (end == NULL) {
+			break;
+		}
+		p = end;
+	}
+	return false;
+}
+
 static void
 mesa_open(void)
 {
 #ifdef B2L_MESA_LIBRARY
 	uint64_t t0 = now_us();
+	/* Round 104, a test: b2l_nodemote=FUNCTION keeps that function's
+	 * fragments (the translator skips its discards; air_intrinsics.c). */
+	char keep[64];
+	if (boot_arg_word("b2l_nodemote=", keep, sizeof(keep))) {
+		setenv("B2L_AIR_NODEMOTE", keep, 1);
+		say("b2l_nodemote: %s is translated without its discards (a test)", keep);
+	}
 	void *mesa = dlopen(B2L_MESA_LIBRARY, RTLD_NOW | RTLD_LOCAL);
 	const struct b2l_mtl_api *(*table)(uint32_t) =
 	    mesa != NULL ? (const struct b2l_mtl_api *(*)(uint32_t))dlsym(mesa, "b2l_mtl_api") : NULL;
 	mtl = table != NULL ? table(B2L_MTL_API_VERSION) : NULL;
-	if (mtl == NULL && table != NULL) {
-		/* M4: a library of version 2 has everything but the mipmaps. */
-		mtl = table(2);
-	}
 	if (mtl == NULL) {
 		const char *error = dlerror();
 		say("%s: %s; the device has no GPU objects", B2L_MESA_LIBRARY,
 		    mesa == NULL ? (error != NULL ? error : "not loaded") :
-		    table == NULL ? "no b2l_mtl_api" : "not API version 3 or 2");
+		    table == NULL ? "no b2l_mtl_api" : "another API version");
 		return;
 	}
 	char why[160] = "";
 	mdev = mtl->device_open(why, sizeof(why));
 	say("libb2l-mesa %s in %llu ms", mdev != NULL ? "opened, Panfrost device ready" : why,
 	    (unsigned long long)((now_us() - t0) / 1000));
+	surface_use_probe();
 #else
 	say("built without the Mesa library: the device has no GPU objects");
 #endif
@@ -734,14 +902,16 @@ buffer_dealloc(id self, SEL _cmd)
 	dealloc_with(self, buffer_free);
 }
 
+/* shared (round 116, API version 6): bytes is the contents, with no GPU copy until the GPU uses it as a buffer. */
 static id
-buffer_make(unsigned long length, const void *bytes, unsigned long options, const char *what)
+buffer_make_as(unsigned long length, const void *bytes, unsigned long options, const char *what, bool shared)
 {
 	if (!gpu_ready(what)) {
 		return nil;
 	}
 	char why[160] = "";
-	struct b2l_mtl_buffer *mb = mtl->buffer_new(mdev, length, bytes, why, sizeof(why));
+	struct b2l_mtl_buffer *mb = shared ? mtl->buffer_new_shared(mdev, length, bytes, why, sizeof(why)) :
+	    mtl->buffer_new(mdev, length, bytes, why, sizeof(why));
 	if (mb == NULL) {
 		say("%s %lu bytes: %s", what, length, why);
 		return nil;
@@ -763,6 +933,12 @@ buffer_make(unsigned long length, const void *bytes, unsigned long options, cons
 }
 
 static id
+buffer_make(unsigned long length, const void *bytes, unsigned long options, const char *what)
+{
+	return buffer_make_as(length, bytes, options, what, false);
+}
+
+static id
 device_new_buffer(id self, SEL _cmd, unsigned long length, unsigned long options)
 {
 	(void)self;
@@ -779,18 +955,30 @@ device_new_buffer_bytes(id self, SEL _cmd, const void *bytes, unsigned long leng
 }
 
 /* The GPU cannot map the caller's memory here: the bytes are copied, and the
- * deallocator is called when the buffer goes. Later CPU writes to the
- * caller's memory do not reach the buffer (logged once). */
+ * deallocator is called when the buffer goes. Boot 99: with libb2l-mesa's API
+ * version 5 the caller's memory is the buffer's contents, and the GPU's copy
+ * follows it at each command buffer (b2l_mtl.c, buffer_share): Core
+ * Animation's images from other processes showed streaks and stale text
+ * when only the first copy was ever seen. Round 116 (boot 115): with version 6
+ * the GPU copy is made only when the GPU uses the buffer as one; Core
+ * Animation's images (a linear texture on each) never are, and their copies
+ * held about 200 MB of the GPU's memory when it ran out (buffer_new_shared). */
 static id
 device_new_buffer_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, unsigned long options,
     void (^deallocator)(void *, unsigned long))
 {
 	(void)self;
+	const bool shared = mtl->version >= 5, lazy = mtl->version >= 6 && bytes != NULL;
 	if (first_time(_cmd)) {
-		say("newBufferWithBytesNoCopy: copied, not shared");
+		say("newBufferWithBytesNoCopy: %s", lazy ? "the caller's memory is the contents; a GPU copy only when the "
+		    "GPU uses it as a buffer" : shared ? "the caller's memory is the contents; the GPU copy follows it "
+		    "at each command buffer" : "copied, not shared (libb2l-mesa older than API version 5)");
 	}
-	id o = buffer_make(length, bytes, options, "newBufferWithBytesNoCopy:length:options:deallocator:");
+	id o = buffer_make_as(length, bytes, options, "newBufferWithBytesNoCopy:length:options:deallocator:", lazy);
 	struct buffer_state *s = state_of(o);
+	if (s != NULL && shared && !lazy && bytes != NULL) {
+		mtl->buffer_share(s->mb, bytes);
+	}
 	if (s != NULL && deallocator != NULL) {
 		s->deallocator = Block_copy(deallocator);
 		s->nocopy = bytes;
@@ -874,6 +1062,55 @@ mesa_buffer(id buffer)
 
 /* ---- textures ---- */
 
+/*
+ * Round 121 (boot 120): iOS 27's Core Animation keeps hundreds of megabytes of
+ * layers it has drawn, as an iPhone has room for, and lets them go when told
+ * to. Past MEMORY_HIGH backboardd asks its own render server to (the call
+ * Apple's tools use, CARenderServerPurgeServer, 0 = this one), from another
+ * thread, at most every 20 seconds, and the log says how much it gave back.
+ * Below it nothing changes.
+ */
+#define MEMORY_HIGH (1408ull << 20)
+
+static void
+memory_purge(void *unused)
+{
+	(void)unused;
+	void (*purge)(mach_port_t) = (void (*)(mach_port_t))dlsym(RTLD_DEFAULT, "CARenderServerPurgeServer");
+	const uint64_t before = mtl->alive_bytes(), t0 = now_us();
+	if (purge != NULL) {
+		purge(MACH_PORT_NULL);
+	}
+	const uint64_t took = now_us() - t0;
+	usleep(1000000);
+	say("memory: %llu MB of textures and buffers alive; Core Animation %s; %llu MB a second later",
+	    (unsigned long long)(before >> 20), purge != NULL ? "asked to let go of what it keeps" :
+	    "has no CARenderServerPurgeServer", (unsigned long long)(mtl->alive_bytes() >> 20));
+	if (took > 1000000) {
+		say("memory: the purge itself took %llu ms", (unsigned long long)(took / 1000));
+	}
+}
+
+static void
+memory_watch(void)
+{
+	static uint64_t last;
+	static int ours = -1;
+	if (mtl->version < 7 || mtl->alive_bytes() < MEMORY_HIGH) {
+		return;
+	}
+	if (ours < 0) {
+		ours = strcmp(getprogname(), "backboardd") == 0;
+	}
+	const uint64_t now = now_us();
+	uint64_t then = __atomic_load_n(&last, __ATOMIC_RELAXED);
+	if (!ours || (then != 0 && now - then < 20000000) ||
+	    !__atomic_compare_exchange_n(&last, &then, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		return;
+	}
+	dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), NULL, memory_purge);
+}
+
 struct texture_state {
 	struct base b;
 	struct b2l_mtl_texture *mt;
@@ -904,6 +1141,17 @@ texture_free(void *p)
 	if (s->deallocator != NULL) {
 		s->deallocator(s->nocopy, s->nocopy_length);
 		Block_release(s->deallocator);
+	}
+}
+
+static void
+texture_set_label(id self, SEL _cmd, id label)
+{
+	object_set_label(self, _cmd, label);
+	struct texture_state *s = state_of(self);
+	if (s != NULL && s->mt != NULL && mtl->version >= 7) {
+		char text[256] = "";    /* what does not fit gives an empty string */
+		mtl->texture_label(s->mt, cstring(label, text, sizeof(text)));
 	}
 }
 
@@ -963,6 +1211,7 @@ device_new_texture(id self, SEL _cmd, id descriptor)
 	struct b2l_mtl_texture_desc desc;
 	texture_desc_of(descriptor, &desc);
 	char why[160] = "";
+	memory_watch();
 	struct b2l_mtl_texture *mt = mtl->texture_new(mdev, &desc, why, sizeof(why));
 	if (mt == NULL) {
 		say("newTextureWithDescriptor: %ux%u format %u type %u: %s", desc.width, desc.height, desc.pixel_format,
@@ -1017,6 +1266,13 @@ buffer_new_linear_texture(id self, SEL _cmd, id descriptor, unsigned long offset
 		return nil;
 	}
 	return texture_wrap(mt, &desc, NULL, 0, msg_u(descriptor, "resourceOptions"));
+}
+
+/* The public form, which iOS 27's WidgetRenderer asks for (boot 120: answered nil). */
+static id
+buffer_new_texture(id self, SEL _cmd, id descriptor, unsigned long offset, unsigned long bytes_per_row)
+{
+	return buffer_new_linear_texture(self, _cmd, descriptor, offset, bytes_per_row, 0);
 }
 
 /* MTLRegion: an MTLOrigin and an MTLSize, NSUIntegers. */
@@ -1723,12 +1979,63 @@ library_new_function_constants(id self, SEL _cmd, id name, id values, id *error)
 	return library_function(self, name, values, error);
 }
 
+/* Round 124: the same question as a pipeline library puts it, with a cache of
+ * compiled functions (nothing this device can use) beside the constants. */
+static id
+library_new_function_cached(id self, SEL _cmd, id name, id values, id cache, id *error)
+{
+	(void)_cmd;
+	(void)cache;
+	return library_function(self, name, values, error);
+}
+
+static id
+library_new_function_cached_named(id self, SEL _cmd, id name, id values, id cache, id specialized, id *error)
+{
+	(void)_cmd;
+	(void)cache;
+	(void)specialized;
+	return library_function(self, name, values, error);
+}
+
 /* MTLFunctionDescriptor: Core Animation's way (name and constantValues). */
 static id
 library_new_function_descriptor(id self, SEL _cmd, id descriptor, id *error)
 {
 	(void)_cmd;
 	return library_function(self, msg(descriptor, "name"), msg(descriptor, "constantValues"), error);
+}
+
+/* Boot 99: RenderBox (the widgets, the Control Center's controls) asks for its
+ * functions with -newFunctionWithDescriptor:completionHandler: and was answered
+ * with nothing (the "not implemented" stand-in): the uber pipeline was made,
+ * but nothing it needed after came, and every widget stayed white. The
+ * handler is called before returning, as Metal allows. */
+static void
+library_new_function_descriptor_async(id self, SEL _cmd, id descriptor, void (^handler)(id, id))
+{
+	id error = nil;
+	id f = library_new_function_descriptor(self, _cmd, descriptor, &error);
+	if (handler != NULL) {
+		handler(f, error);
+	}
+	if (f != nil) {
+		objc_release(f);
+	}
+}
+
+static void
+library_new_function_constants_async(id self, SEL _cmd, id name, id values, void (^handler)(id, id))
+{
+	(void)_cmd;
+	id error = nil;
+	id f = library_function(self, name, values, &error);
+	if (handler != NULL) {
+		handler(f, error);
+	}
+	if (f != nil) {
+		objc_release(f);
+	}
 }
 
 static id
@@ -2039,6 +2346,14 @@ device_new_shared_event(id self, SEL _cmd)
 	(void)self;
 	(void)_cmd;
 	return event_make(gSharedEventClass);
+}
+
+/* iOS 27's QuartzCore asks for its shared events with MTLSharedEventOptions; none change ours. */
+static id
+device_new_shared_event_options(id self, SEL _cmd, unsigned long options)
+{
+	(void)options;
+	return device_new_shared_event(self, _cmd);
 }
 
 /* The value set, and the listeners it reaches called. */
@@ -2525,6 +2840,8 @@ enum {
 
 typedef void (^handler_t)(id);
 
+#define MAX_PRESENTS 4
+
 struct cmdbuf_state {
 	struct base b;
 	struct b2l_mtl_cmdbuf *mc;
@@ -2547,6 +2864,21 @@ struct cmdbuf_state {
 		uint32_t stage, index;
 	} watch[8];
 	unsigned num_watch;
+	/* Boot 100: the widgets drew black. A traced command buffer's first
+	 * colour targets, read back at a few points once its work is done.
+	 * Boot 101: RenderBox's uber_fragment writes three outputs and reads
+	 * three back (framebuffer fetch); targets 1 and 2 are read as well. */
+	id probe_texture;               /* retained */
+	unsigned long number;           /* round 125: which one of this process, from commit on */
+	id probe_more[2];               /* retained: colour targets 1 and 2 */
+	/* Round 124: -presentDrawable: and its two kin, done when the work is. */
+	struct presented {
+		id drawable;            /* retained */
+		double time;
+		enum { PRESENT_NOW, PRESENT_AT, PRESENT_AFTER } when;
+	} present[MAX_PRESENTS];
+	unsigned num_present;
+	_Atomic(id) dictionary;         /* -userDictionary, retained */
 };
 
 static void
@@ -2573,6 +2905,20 @@ cmdbuf_free(void *p)
 	}
 	for (unsigned i = 0; i < s->num_watch; i++) {
 		objc_release(s->watch[i].buffer);
+	}
+	if (s->probe_texture != nil) {
+		objc_release(s->probe_texture);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (s->probe_more[i] != nil) {
+			objc_release(s->probe_more[i]);
+		}
+	}
+	for (unsigned i = 0; i < s->num_present; i++) {
+		objc_release(s->present[i].drawable);
+	}
+	if (s->dictionary != nil) {
+		objc_release(s->dictionary);
 	}
 }
 
@@ -2655,13 +3001,19 @@ queue_command_buffer_descriptor(id self, SEL _cmd, id descriptor)
 	return queue_command_buffer(self, _cmd);
 }
 
-/* On the completion queue: the handlers, then the reference commit took. */
+static void cmdbuf_show(id self, const struct cmdbuf_state *s);
+
+/* On the completion queue: the drawables, the handlers, then the reference
+ * commit took. */
 static void
 cmdbuf_handlers(void *context)
 {
 	id self = context;
 	struct cmdbuf_state *s = state_of(self);
 	void *pool = objc_autoreleasePoolPush();
+	if (s != NULL && s->num_present != 0) {
+		cmdbuf_show(self, s);
+	}
 	for (unsigned i = 0; s != NULL && i < s->num_scheduled; i++) {
 		s->scheduled[i](self);
 	}
@@ -2673,6 +3025,42 @@ cmdbuf_handlers(void *context)
 }
 
 static unsigned long committed_count;
+
+static void texture_get(id self, SEL _cmd, void *bytes, unsigned long bytes_per_row, mtl_region region,
+    unsigned long level);
+
+/* Boot 100: what a traced command buffer left in its first colour target:
+ * the middle and four points near the corners, for 4-byte formats (eight
+ * command buffers a process). */
+static unsigned probe_lines;
+
+/* 4-byte colour formats: RGBA8 (70, 71), BGRA8 (80, 81), RG16Float (65), R32 (53-55), RGB10A2 (90). */
+static bool
+probe_format(unsigned long format)
+{
+	return format == 70 || format == 71 || format == 80 || format == 81 || format == 65 || format == 53 ||
+	    format == 54 || format == 55 || format == 90;
+}
+
+static void
+probe_pixels(id cmdbuf, id texture, unsigned long n, unsigned target)
+{
+	const unsigned long w = msg_u(texture, "width"), h = msg_u(texture, "height");
+	const unsigned long format = msg_u(texture, "pixelFormat");
+	if (w < 4 || h < 4 || !probe_format(format) || __atomic_fetch_add(&probe_lines, 1, __ATOMIC_RELAXED) >= 24) {
+		return;
+	}
+	const unsigned long xs[5] = { w / 2, 1, w - 2, 1, w - 2 }, ys[5] = { h / 2, 1, 1, h - 2, h - 2 };
+	uint32_t px[5] = { 0 };
+	for (unsigned i = 0; i < 5; i++) {
+		mtl_region r = { { xs[i], ys[i], 0 }, { 1, 1, 1 } };
+		texture_get(texture, S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), &px[i], 4, r, 0);
+	}
+	char label[48] = "";
+	cstring(msg(cmdbuf, "label"), label, sizeof(label));
+	say("probe: command buffer %lu \"%s\": colour %u %lux%lu format %lu: middle %08x, corners %08x %08x %08x %08x",
+	    n, label, target, w, h, format, px[0], px[1], px[2], px[3], px[4]);
+}
 
 static void
 cmdbuf_commit(id self, SEL _cmd)
@@ -2692,6 +3080,7 @@ cmdbuf_commit(id self, SEL _cmd)
 	s->gpu_start = start;
 	s->gpu_end = start + (double)gpu_us / 1e6;
 	unsigned long n = __atomic_add_fetch(&committed_count, 1, __ATOMIC_RELAXED);
+	s->number = n;
 	/* M3: backboardd draws every frame; errors after the first 32 and the
 	 * rest are counted, with one line every 600 command buffers. */
 	static unsigned long error_count;
@@ -2722,6 +3111,14 @@ cmdbuf_commit(id self, SEL _cmd)
 		say("command buffers: %lu so far, %lu errors, GPU %llu ms in all", n,
 		    __atomic_load_n(&error_count, __ATOMIC_RELAXED),
 		    __atomic_load_n(&gpu_total_us, __ATOMIC_RELAXED) / 1000);
+	}
+	if (s->status == CB_COMPLETED && s->probe_texture != nil) {
+		probe_pixels(self, s->probe_texture, n, 0);
+		for (unsigned i = 0; i < 2; i++) {
+			if (s->probe_more[i] != nil) {
+				probe_pixels(self, s->probe_more[i], n, i + 1);
+			}
+		}
 	}
 	/* the GPU's work is done: the events this buffer signals take their values */
 	for (unsigned i = 0; i < s->num_signals; i++) {
@@ -2790,6 +3187,108 @@ cmdbuf_add_scheduled(id self, SEL _cmd, handler_t handler)
 	if (s != NULL && !s->committed && handler != NULL && s->num_scheduled < MAX_HANDLERS) {
 		s->scheduled[s->num_scheduled++] = Block_copy(handler);
 	}
+}
+
+/*
+ * Round 124: -presentDrawable: was not here at all, and the stand-in for what
+ * is missing answers nothing: a program that shows its drawables this way drew
+ * every frame and showed none. Metal sends the drawable -present once the
+ * buffer is scheduled; here the GPU's work is over by then.
+ */
+static void
+cmdbuf_present_when(id self, id drawable, int when, double time)
+{
+	struct cmdbuf_state *s = state_of(self);
+	if (s == NULL || s->committed || drawable == nil) {
+		return;
+	}
+	if (s->num_present >= MAX_PRESENTS) {
+		say("-presentDrawable: more than %u in one command buffer, the rest not shown", MAX_PRESENTS);
+		return;
+	}
+	struct presented *p = &s->present[s->num_present++];
+	p->drawable = objc_retain(drawable);
+	p->time = time;
+	p->when = when;
+}
+
+static void
+cmdbuf_present(id self, SEL _cmd, id drawable)
+{
+	(void)_cmd;
+	cmdbuf_present_when(self, drawable, PRESENT_NOW, 0);
+}
+
+static void
+cmdbuf_present_at(id self, SEL _cmd, id drawable, double time)
+{
+	(void)_cmd;
+	cmdbuf_present_when(self, drawable, PRESENT_AT, time);
+}
+
+static void
+cmdbuf_present_after(id self, SEL _cmd, id drawable, double time)
+{
+	(void)_cmd;
+	cmdbuf_present_when(self, drawable, PRESENT_AFTER, time);
+}
+
+static void texture_text(id texture, char *out, size_t size);
+
+static void
+cmdbuf_show(id self, const struct cmdbuf_state *s)
+{
+	static const char *const how[] = { "present", "presentAtTime:", "presentAfterMinimumDuration:" };
+	for (unsigned i = 0; i < s->num_present; i++) {
+		const struct presented *p = &s->present[i];
+		/*
+		 * Round 125 (boot 124): Maps' map is still black with its drawables
+		 * shown. The first six of a process: what is shown, and what its
+		 * texture holds at that moment (drawn black, or drawn and lost on
+		 * the way to the screen).
+		 */
+		static unsigned said;
+		if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
+			id texture = class_respondsToSelector(object_getClass(p->drawable), S("texture")) ?
+			    msg(p->drawable, "texture") : nil;
+			char text[96];
+			texture_text(texture, text, sizeof(text));
+			say("command buffer %lu: %s of a %s, texture %s", s->number, how[p->when],
+			    class_getName(object_getClass(p->drawable)), text);
+			if (texture != nil && mesa_texture(texture) != NULL) {
+				probe_pixels(self, texture, s->number, 9);
+			}
+		}
+		if (p->when == PRESENT_NOW) {
+			((void (*)(id, SEL))objc_msgSend)(p->drawable, S(how[p->when]));
+		} else {
+			((void (*)(id, SEL, double))objc_msgSend)(p->drawable, S(how[p->when]), p->time);
+		}
+	}
+}
+
+/*
+ * Round 124 (boot 123): -userDictionary. Metal Performance Shaders keeps the
+ * list of its encoders in it: puts the list in, lets go of its own hold on it
+ * and adds to it. With no dictionary the list was already freed by then, and
+ * Weather ended inside objc_msgSend. Made at the first request, as Metal does.
+ */
+static id
+cmdbuf_user_dictionary(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct cmdbuf_state *s = state_of(self);
+	if (s == NULL) {
+		return nil;
+	}
+	if (s->dictionary == nil) {
+		id made = ((send0_t)objc_msgSend)((id)objc_getClass("NSMutableDictionary"), S("new"));
+		id none = nil;
+		if (!atomic_compare_exchange_strong(&s->dictionary, &none, made)) {
+			objc_release(made);
+		}
+	}
+	return s->dictionary;
 }
 
 static unsigned long
@@ -2904,12 +3403,29 @@ tracing(id encoder)
 	return e != NULL && e->trace && __atomic_fetch_add(&trace_lines, 1, __ATOMIC_RELAXED) < 600;
 }
 
+/* Boot 100: RenderBox's widgets drew black; its "RBLayer" command buffers
+ * are traced as well, their first eight encoders a process.
+ * Round 125 (boot 124): and the first sixteen encoders of Maps and of
+ * Weather, whatever the label: Maps' map is black with every pipeline made,
+ * every command buffer done and its drawables shown. */
+static unsigned rb_traced, whole_traced;
+
 static bool
 traced_cmdbuf(id cmdbuf)
 {
+	static int whole = -1;
+	if (whole < 0) {
+		whole = strcmp(getprogname(), "Maps") == 0 || strcmp(getprogname(), "Weather") == 0;
+	}
+	if (whole > 0 && __atomic_fetch_add(&whole_traced, 1, __ATOMIC_RELAXED) < 16) {
+		return true;
+	}
 	char label[64] = "";
 	cstring(msg(cmdbuf, "label"), label, sizeof(label));
-	return strncmp(label, "com.apple.coreanimation", 23) == 0;
+	if (strncmp(label, "com.apple.coreanimation", 23) == 0) {
+		return true;
+	}
+	return strcmp(label, "RBLayer") == 0 && __atomic_fetch_add(&rb_traced, 1, __ATOMIC_RELAXED) < 8;
 }
 
 /* "WxH format F" of a texture, or what it is when it is not ours. */
@@ -2961,6 +3477,13 @@ attachment_of(id a, struct b2l_mtl_attachment *out)
 	out->depth_plane = (uint32_t)msg_u(a, "depthPlane");
 	out->load = (uint32_t)msg_u(a, "loadAction");
 	out->store = (uint32_t)msg_u(a, "storeAction");
+	id resolve = msg(a, "resolveTexture");
+	if (resolve != nil) {
+		out->resolve = mesa_texture(resolve);
+		out->resolve_level = (uint32_t)msg_u(a, "resolveLevel");
+		out->resolve_slice = (uint32_t)msg_u(a, "resolveSlice");
+		out->resolve_depth_plane = (uint32_t)msg_u(a, "resolveDepthPlane");
+	}
 }
 
 typedef struct {
@@ -3001,17 +3524,36 @@ cmdbuf_render_encoder(id self, SEL _cmd, id pass)
 	struct encoder_state *e = encoder != nil ? state_of(encoder) : NULL;
 	if (e != NULL && traced_cmdbuf(self)) {
 		e->trace = true;
+		id first = msg(msg_at(colors, 0), "texture");
+		id resolved = msg(msg_at(colors, 0), "resolveTexture");
+		if (resolved != nil && mesa_texture(resolved) != NULL) {
+			first = resolved;       /* round 125: what several samples end in, which can be read */
+		}
+		if (first != nil && c->probe_texture == nil && mesa_texture(first) != NULL) {
+			c->probe_texture = objc_retain(first);
+			for (unsigned k = 0; k < 2; k++) {
+				id more = msg(msg_at(colors, k + 1), "texture");
+				if (more != nil && mesa_texture(more) != NULL) {
+					c->probe_more[k] = objc_retain(more);
+				}
+			}
+		}
 		for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 			id a = msg_at(colors, i);
 			id t = msg(a, "texture");
 			if (t == nil || !tracing(encoder)) {
 				continue;
 			}
-			char text[96];
+			char text[96], into[96] = "";
 			texture_text(t, text, sizeof(text));
-			say("ca: render pass colour %u: %s level %u slice %u load %u store %u clear %g %g %g %g", i, text,
-			    desc.color[i].level, desc.color[i].slice, desc.color[i].load, desc.color[i].store,
-			    desc.color[i].clear[0], desc.color[i].clear[1], desc.color[i].clear[2], desc.color[i].clear[3]);
+			id r = msg(a, "resolveTexture");
+			if (r != nil) {
+				texture_text(r, into, sizeof(into));
+			}
+			say("ca: render pass colour %u: %s (%lu samples) level %u slice %u load %u store %u clear %g %g %g %g%s%s",
+			    i, text, msg_u(t, "sampleCount"), desc.color[i].level, desc.color[i].slice, desc.color[i].load,
+			    desc.color[i].store, desc.color[i].clear[0], desc.color[i].clear[1], desc.color[i].clear[2],
+			    desc.color[i].clear[3], r != nil ? ", resolved into " : "", into);
 		}
 		if (tracing(encoder)) {
 			char text[96];
@@ -3477,6 +4019,16 @@ render_scissor(id self, SEL _cmd, mtl_scissor r)
 	}
 }
 
+/* One rectangle for each viewport: shaders that choose a viewport are refused, so
+ * the first is the one that counts (RenderBox and VectorKit set one this way). */
+static void
+render_scissors(id self, SEL _cmd, const mtl_scissor *rects, unsigned long count)
+{
+	if (rects != NULL && count != 0) {
+		render_scissor(self, _cmd, rects[0]);
+	}
+}
+
 static void
 set_raster(id self, uint32_t which, unsigned long value)
 {
@@ -3518,15 +4070,18 @@ render_depth_clip(id self, SEL _cmd, unsigned long mode)
 	set_raster(self, B2L_MTL_DEPTH_CLIP, mode);
 }
 
-/* Depth bias is not applied yet (logged once): Core Animation sets it in
+/* Depth bias, applied since API 8: Core Animation sets it in
  * one place. */
 static void
 render_depth_bias(id self, SEL _cmd, float bias, float slope, float clamp)
 {
-	(void)self;
-	if ((bias != 0.0f || slope != 0.0f || clamp != 0.0f) && first_time(_cmd)) {
-		say("-setDepthBias:%g slopeScale:%g clamp:%g not applied yet", (double)bias, (double)slope,
-		    (double)clamp);
+	(void)_cmd;
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	const float values[3] = { bias, slope, clamp };
+	for (uint32_t i = 0; mc != NULL && i < 3; i++) {
+		uint32_t bits;
+		memcpy(&bits, &values[i], sizeof(bits));
+		mtl->cmdbuf_set_raster(mc, B2L_MTL_DEPTH_BIAS + i, bits);
 	}
 }
 
@@ -3998,6 +4553,8 @@ encoder_fence_stages(id self, SEL _cmd, id fence, unsigned long stages)
 
 /* ---- the device ---- */
 
+static void plain_layer_formats(void);
+
 static id
 device_init(id self, SEL _cmd, unsigned port)
 {
@@ -4009,6 +4566,7 @@ device_init(id self, SEL _cmd, unsigned port)
 	say("device for accelerator port %u: %s", port, self != nil ? "made" : "_MTLDevice's init gave nil");
 	if (self != nil) {
 		mesa_open();
+		plain_layer_formats();
 	}
 	return self;
 }
@@ -4062,12 +4620,129 @@ device_constant_alignment(id self, SEL _cmd)
 	return 256;
 }
 
+/* (Metal Performance Shaders divides its work by it; no protocol declares it, so a zero by forwarding is not possible) */
+static unsigned long
+device_core_count(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 12;                              /* the Mali-G76 MP12 */
+}
+
 static unsigned long
 device_max_fragment_samplers(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
 	return 16;
+}
+
+/* Whether the caller is Metal Performance Shaders. Asked of dyld once for each of
+ * the last two callers: boot 123 spent two thirds of backboardd's own time there,
+ * when every question was looked up. */
+static bool
+called_by_mps(const void *caller)
+{
+	static const void *_Atomic mps, *_Atomic other;
+	if (caller == mps) {
+		return true;
+	}
+	if (caller == other) {
+		return false;
+	}
+	Dl_info info = { 0 };
+	const bool yes = dladdr(caller, &info) != 0 && info.dli_fname != NULL &&
+	    strstr(info.dli_fname, "MetalPerformanceShaders") != NULL;
+	if (yes) {
+		mps = caller;
+	} else {
+		other = caller;
+	}
+	return yes;
+}
+
+/*
+ * Which of Apple's GPU families this one is: what Metal's own class answers for a
+ * device with feature profile 0, the lowest, Apple1 and Common1. Metal
+ * Performance Shaders also hear Apple2 (A8): they take a device only with one of
+ * Apple2 to Apple11, and abort the program without (boot 121: Weather, for its
+ * map). Nothing above keeps everyone off the tile shaders and image blocks of
+ * Apple4 and later.
+ *
+ * Round 122 said no to everyone but MPS here, also to Apple1, and that was the
+ * cause of most of what boots 122 and 123 showed. Core Animation takes Apple1 to
+ * mean half precision is worth having (new_metal_context: bit 0 goes into the bit
+ * for supportsNativeHardwareFP16) and drew with fixed_frag_lph_cpf instead of
+ * _cph: the same first frames took 24 ms instead of 2 and every 500 jobs of the
+ * GPU 1 to 2 s instead of 0.1. And RenderBox clipped with a Stencil8 texture,
+ * never asked for before: black widgets, Photos' share sheet stuck.
+ */
+static bool
+device_supports_family(id self, SEL _cmd, long family)
+{
+	static Class _Atomic metals;            /* _MTLDevice */
+	if (metals == Nil) {
+		metals = class_getSuperclass(objc_getClass("B2LMetalDevice"));
+	}
+	struct objc_super up = { self, metals };
+	bool yes = ((bool (*)(struct objc_super *, SEL, long))objc_msgSendSuper)(&up, _cmd, family);
+	if (!yes && family == 1002) {
+		yes = called_by_mps(__builtin_return_address(0));
+	}
+	static _Atomic unsigned told;
+	if (told < 24) {
+		told++;
+		say("supportsFamily:%ld: %s", family, yes ? "yes" : "no");
+	}
+	return yes;
+}
+
+static bool
+device_supports_samples(id self, SEL _cmd, unsigned long count)
+{
+	(void)self;
+	(void)_cmd;
+	return count == 1 || count == 4;
+}
+
+static bool
+device_one_amplification(id self, SEL _cmd, unsigned long count)
+{
+	(void)self;
+	(void)_cmd;
+	return count == 1;
+}
+
+static unsigned long
+device_allocated(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return mtl != NULL && mtl->version >= 7 ? (unsigned long)mtl->alive_bytes() : 0;
+}
+
+static mtl_size
+device_max_threads(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return (mtl_size){ 256, 256, 256 };     /* and 256 in all, as each pipeline says */
+}
+
+static unsigned long
+device_threadgroup_memory(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 32768;
+}
+
+static unsigned long
+device_max_layers(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 2048;
 }
 
 static uint64_t
@@ -4097,6 +4772,117 @@ device_new_queue_max(id self, SEL _cmd, unsigned long count)
 {
 	(void)count;
 	return device_new_queue(self, _cmd);
+}
+
+/* Round 124 (boot 123): the only way RealityKit asks for a queue; _MTLDevice's
+ * own answers nil, and the Apple Vision Pro app ended on it. What the
+ * descriptor holds (how many buffers, a log) asks nothing of this queue. */
+static id
+device_new_queue_descriptor(id self, SEL _cmd, id descriptor)
+{
+	(void)descriptor;
+	return device_new_queue(self, _cmd);
+}
+
+/*
+ * Round 124 (boot 123): what chip this is, for the pipeline libraries. Fitness's
+ * rings, PencilKit (Freeform, Journal, Notes), the stickers, the keyboard, Siri
+ * and Wallet open theirs with -newPipelineLibraryWithFilePath:error:, a folder
+ * with one description (names, states, functions of the bundle's .metallib) and
+ * one file of compiled shaders per Apple chip. Metal names that file after
+ * -targetDeviceInfo and reads it without looking: _MTLDevice's own answers
+ * NULL, and each of those programs ended at address 0x10. The compiled shaders
+ * are of no use here, but the file has to be there with the version asked for.
+ * The rest comes back to this device: -newLibraryWithFile:error:, the functions
+ * by name and -newRenderPipelineStateWithDescriptor:options:reflection:error:.
+ *
+ * The chip is the A18 Pro's, of the iPhone this port says it is.
+ */
+struct target_info {
+	uint32_t cpu_type, cpu_subtype, version;
+	const char *name;
+};
+_Static_assert(offsetof(struct target_info, version) == 8 && offsetof(struct target_info, name) == 16,
+    "as Metal's MTLPipelineLibraryBuilder reads it");
+
+#define TARGET_NAME "g17p"
+static struct target_info target = { 0x1000013, 0, 0x30000, TARGET_NAME };
+
+static const struct target_info *
+device_target_info(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return &target;
+}
+
+/* The version in the header of a file of compiled shaders ("LPPM", 1, 1, version);
+ * -1 when it is no such file. */
+static int64_t
+pipelines_version(const char *folder)
+{
+	char path[1100];
+	uint32_t head[4] = { 0 };
+	snprintf(path, sizeof(path), "%s/pipelines." TARGET_NAME, folder);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t got = fd >= 0 ? read(fd, head, sizeof(head)) : -1;
+	if (fd >= 0) {
+		close(fd);
+	}
+	return got == (ssize_t)sizeof(head) && head[0] == 0x4d50504c ? (int64_t)head[3] : -1;
+}
+
+static id
+device_new_pipeline_library(id self, SEL _cmd, id file, id *error)
+{
+	char path[1024] = "";
+	cstring(file, path, sizeof(path));
+	int64_t version = pipelines_version(path);
+	if (version >= 0) {
+		target.version = (uint32_t)version;
+	}
+	id theirs = nil;
+	struct objc_super up = { self, gDeviceBase };
+	id made = ((id (*)(struct objc_super *, SEL, id, id *))objc_msgSendSuper)(&up, _cmd, file,
+	    error != NULL ? error : &theirs);
+	say("pipeline library %s: version 0x%llx of " TARGET_NAME ", %s", path, (unsigned long long)version,
+	    made != nil ? "opened" : "refused");
+	return made;
+}
+
+/*
+ * Round 124 (boot 123): the ten-bit formats with room above white (552 to 555).
+ * The Mali has none of them, the device says so (-supportsExtendedXR10Formats),
+ * and Core Animation raises an exception when a layer is given one: Weather's
+ * moon and the sky of the wallpapers ended there, as they never ask first. Their
+ * layers get the eight-bit format of the same kind instead, which is also what
+ * libb2l-mesa draws these formats as.
+ */
+static void (*set_layer_format)(id self, SEL _cmd, unsigned long format);
+
+static void
+layer_format(id self, SEL _cmd, unsigned long format)
+{
+	static _Atomic unsigned told;
+	if (format >= 552 && format <= 555) {
+		if (told++ < 4) {
+			say("a layer's format %lu: %u instead", format, format & 1 ? 81 : 80);
+		}
+		format = format & 1 ? 81 : 80;
+	}
+	set_layer_format(self, _cmd, format);
+}
+
+static void
+plain_layer_formats(void)
+{
+	static _Atomic bool done;
+	Class layer = objc_getClass("CAMetalLayer");
+	Method m = layer != Nil ? class_getInstanceMethod(layer, S("setPixelFormat:")) : NULL;
+	if (m != NULL && !atomic_exchange(&done, true)) {
+		set_layer_format = (void (*)(id, SEL, unsigned long))method_getImplementation(m);
+		method_setImplementation(m, (IMP)layer_format);
+	}
 }
 
 /* ---- the queue ---- */
@@ -4150,6 +4936,8 @@ register_queue_class(void)
 	class_addMethod(cls, S("setCompletionQueue:"), (IMP)object_nothing_id, "v@:@");
 	class_addMethod(cls, S("setGPUPriority:"), (IMP)queue_ignore_number, "v@:Q");
 	class_addMethod(cls, S("setBackgroundGPUPriority:"), (IMP)queue_ignore_number, "v@:Q");
+	class_addMethod(cls, S("getGPUPriority"), (IMP)object_zero, "Q@:");
+	class_addMethod(cls, S("getBackgroundGPUPriority"), (IMP)object_zero, "Q@:");
 	class_addMethod(cls, S("commandBuffer"), (IMP)queue_command_buffer, "@@:");
 	class_addMethod(cls, S("commandBufferWithUnretainedReferences"), (IMP)queue_command_buffer, "@@:");
 	class_addMethod(cls, S("commandBufferWithDescriptor:"), (IMP)queue_command_buffer_descriptor, "@@:@");
@@ -4207,6 +4995,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("gpuAddress"), (IMP)buffer_gpu_address, "Q@:");
 		class_addMethod(c, S("newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:"),
 		    (IMP)buffer_new_linear_texture, "@@:@QQQ");
+		class_addMethod(c, S("newTextureWithDescriptor:offset:bytesPerRow:"), (IMP)buffer_new_texture, "@@:@QQ");
 		class_addMethod(c, S("setPurgeableState:"), (IMP)object_non_volatile, "Q@:Q");
 		class_addMethod(c, S("isAliasable"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("makeAliasable"), (IMP)object_nothing, "v@:");
@@ -4254,6 +5043,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("compressionType"), (IMP)object_zero, "q@:");
 		class_addMethod(c, S("swizzle"), (IMP)texture_swizzle, "{?=CCCC}@:");
 		class_addMethod(c, S("gpuResourceID"), (IMP)object_resource_id, "{?=Q}@:");
+		class_replaceMethod(c, S("setLabel:"), (IMP)texture_set_label, "v@:@");
 		class_addMethod(c, S("setPurgeableState:"), (IMP)object_non_volatile, "Q@:Q");
 		class_addMethod(c, S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), (IMP)texture_replace,
 		    "v@:" REGION "Qr^vQ");
@@ -4304,6 +5094,16 @@ register_object_classes(Class device)
 		class_addMethod(c, S("newFunctionWithName:constantValues:error:"), (IMP)library_new_function_constants,
 		    "@@:@@^@");
 		class_addMethod(c, S("newFunctionWithDescriptor:error:"), (IMP)library_new_function_descriptor, "@@:@^@");
+		class_addMethod(c, S("newFunctionWithDescriptor:completionHandler:"),
+		    (IMP)library_new_function_descriptor_async, "v@:@@?");
+		class_addMethod(c, S("newFunctionWithName:constantValues:functionCache:error:"),
+		    (IMP)library_new_function_cached, "@@:@@@^@");
+		class_addMethod(c, S("newFunctionWithName:constantValues:functionCache:specializedName:error:"),
+		    (IMP)library_new_function_cached_named, "@@:@@@@^@");
+		class_addMethod(c, S("newFunctionWithName:constantValues:pipelineLibrary:error:"),
+		    (IMP)library_new_function_cached, "@@:@@@^@");
+		class_addMethod(c, S("newFunctionWithName:constantValues:completionHandler:"),
+		    (IMP)library_new_function_constants_async, "v@:@@@?");
 		class_addMethod(c, S("type"), (IMP)object_zero, "q@:");        /* MTLLibraryTypeExecutable */
 		class_addMethod(c, S("installName"), (IMP)object_nil, "@@:");
 		objc_registerClassPair(c);
@@ -4361,6 +5161,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("setViewport:"), (IMP)render_viewport, "v@:{?=dddddd}");
 		class_addMethod(c, S("setViewports:count:"), (IMP)render_viewports, "v@:r^{?=dddddd}Q");
 		class_addMethod(c, S("setScissorRect:"), (IMP)render_scissor, "v@:{?=QQQQ}");
+		class_addMethod(c, S("setScissorRects:count:"), (IMP)render_scissors, "v@:r^{?=QQQQ}Q");
 		class_addMethod(c, S("setCullMode:"), (IMP)render_cull, "v@:Q");
 		class_addMethod(c, S("setFrontFacingWinding:"), (IMP)render_winding, "v@:Q");
 		class_addMethod(c, S("setTriangleFillMode:"), (IMP)render_fill, "v@:Q");
@@ -4499,6 +5300,7 @@ register_object_classes(Class device)
 		objc_registerClassPair(c);
 		gSharedEventClass = c;
 		class_addMethod(device, S("newSharedEvent"), (IMP)device_new_shared_event, "@@:");
+		class_addMethod(device, S("newSharedEventWithOptions:"), (IMP)device_new_shared_event_options, "@@:Q");
 		class_addMethod(device, S("newSharedEventWithHandle:"), (IMP)object_nil_id, "@@:@");
 	}
 	if ((c = object_class("B2LMetalFence", fence)) != Nil) {
@@ -4570,6 +5372,10 @@ register_object_classes(Class device)
 		class_addMethod(c, S("waitUntilCompleted"), (IMP)cmdbuf_wait, "v@:");
 		class_addMethod(c, S("waitUntilScheduled"), (IMP)cmdbuf_wait, "v@:");
 		class_addMethod(c, S("addCompletedHandler:"), (IMP)cmdbuf_add_completed, "v@:@?");
+		class_addMethod(c, S("presentDrawable:"), (IMP)cmdbuf_present, "v@:@");
+		class_addMethod(c, S("presentDrawable:atTime:"), (IMP)cmdbuf_present_at, "v@:@d");
+		class_addMethod(c, S("presentDrawable:afterMinimumDuration:"), (IMP)cmdbuf_present_after, "v@:@d");
+		class_addMethod(c, S("userDictionary"), (IMP)cmdbuf_user_dictionary, "@@:");
 		class_addMethod(c, S("addScheduledHandler:"), (IMP)cmdbuf_add_scheduled, "v@:@?");
 		class_addMethod(c, S("status"), (IMP)cmdbuf_status, "Q@:");
 		class_addMethod(c, S("error"), (IMP)cmdbuf_error, "@@:");
@@ -4608,7 +5414,18 @@ register_object_classes(Class device)
 	    "Q@:Q");
 	class_addMethod(device, S("minConstantBufferAlignmentBytes"), (IMP)device_constant_alignment, "Q@:");
 	class_addMethod(device, S("maxFragmentSamplers"), (IMP)device_max_fragment_samplers, "Q@:");
+	class_addMethod(device, S("gpuCoreCount"), (IMP)device_core_count, "Q@:");
 	class_addMethod(device, S("recommendedMaxWorkingSetSize"), (IMP)device_working_set, "Q@:");
+	class_addMethod(device, S("supportsFamily:"), (IMP)device_supports_family, "B@:q");
+	class_addMethod(device, S("supportsSampleCount:"), (IMP)device_supports_samples, "B@:Q");
+	class_addMethod(device, S("supportsTextureSampleCount:"), (IMP)device_supports_samples, "B@:Q");
+	class_addMethod(device, S("supportsVertexAmplificationCount:"), (IMP)device_one_amplification, "B@:Q");
+	class_addMethod(device, S("currentAllocatedSize"), (IMP)device_allocated, "Q@:");
+	class_addMethod(device, S("maxThreadsPerThreadgroup"), (IMP)device_max_threads, "{?=QQQ}@:");
+	class_addMethod(device, S("maxThreadgroupMemoryLength"), (IMP)device_threadgroup_memory, "Q@:");
+	class_addMethod(device, S("maxComputeThreadgroupMemory"), (IMP)device_threadgroup_memory, "Q@:");
+	class_addMethod(device, S("maxTextureLayers"), (IMP)device_max_layers, "Q@:");
+	class_addMethod(device, S("featureProfile"), (IMP)object_zero, "Q@:");
 }
 
 /* ---- loading ---- */
@@ -4648,6 +5465,9 @@ b2l_metal_load(void)
 	class_addMethod(cls, S("maxBufferLength"), (IMP)device_max_buffer_length, "Q@:");
 	class_addMethod(cls, S("newCommandQueue"), (IMP)device_new_queue, "@@:");
 	class_addMethod(cls, S("newCommandQueueWithMaxCommandBufferCount:"), (IMP)device_new_queue_max, "@@:Q");
+	class_addMethod(cls, S("newCommandQueueWithDescriptor:"), (IMP)device_new_queue_descriptor, "@@:@");
+	class_addMethod(cls, S("targetDeviceInfo"), (IMP)device_target_info, "^v@:");
+	class_addMethod(cls, S("newPipelineLibraryWithFilePath:error:"), (IMP)device_new_pipeline_library, "@@:@^@");
 	class_addMethod(cls, S("methodSignatureForSelector:"), (IMP)object_signature, "@@::");
 	class_addMethod(cls, S("forwardInvocation:"), (IMP)object_forward, "v@:@");
 	/* the object classes and the device's methods for them, before the

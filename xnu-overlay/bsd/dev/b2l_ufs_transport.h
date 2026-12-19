@@ -21,4 +21,8 @@ int b2l_ufs_transport_read(uint64_t lba, uint32_t blocks, void *out);
 /* A successful write includes a successful device SYNCHRONIZE CACHE command. */
 int b2l_ufs_transport_write(uint64_t lba, uint32_t blocks, const void *in);
 int b2l_ufs_transport_sync(void);
+/* From a panic only: no lock, no print, polled. The first call closes the transport to every other thread for good.
+ * The caller enforces the log region's bounds. A write is durable only after b2l_ufs_transport_panic_sync. */
+int b2l_ufs_transport_panic_write(uint64_t lba, uint32_t blocks, const void *in);
+int b2l_ufs_transport_panic_sync(void);
 #endif

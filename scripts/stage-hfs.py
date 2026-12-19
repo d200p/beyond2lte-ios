@@ -160,6 +160,71 @@ static int hfs_b2l_unencrypted_setclass(struct vnode_attr *vap, int accept_all)
     (destination / 'b2l-provider.json').write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
 
 
+def accept_purgeable(text):
+    """The APFS purgeable and directory-statistics fsctls in hfs_vnop_ioctl."""
+    marker = '\n\tcase FSIOC_CAS_BSDFLAGS:\n'
+    include = '#include <sys/fsctl.h>\n'
+    start = text.index('\nhfs_vnop_ioctl(')
+    if text.count(marker) != 1 or text.index(marker) < start or text.count(include) != 1:
+        raise SystemExit('Pinned HFS ioctl code changed')
+    helper = """#if defined(ARM64_BOARD_CONFIG_B2L)
+/* APFS's fsctls (group 'J') that iOS sends whatever the volume is: the numbers
+ * are those iOS 26.6.2 and 27.2.1 pass. This volume purges nothing and counts
+ * nothing, so a mark is accepted and forgotten, and a question is answered by
+ * the zeroes VFS cleared its buffer to. */
+#define HFS_B2L_APFS_DIR_COUNTED   0x40184a03u /* out 24: is this directory counted */
+#define HFS_B2L_APFS_SET_PURGEABLE 0xc0084a44u /* mark purgeable, by flags */
+#define HFS_B2L_APFS_GET_PURGEABLE 0x40304a6du /* out 48: is it purgeable, until when */
+#define HFS_B2L_APFS_PURGE_AFTER   0xc0304a6fu /* mark purgeable, with a date */
+#define HFS_B2L_APFS_COUNT_DIR     0xc1104a71u /* count this directory */
+static int hfs_b2l_purgeable_noop(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        int value = 1;
+        PE_parse_boot_argn("b2l_hfs_purgeable_noop", &value, sizeof(value));
+        cached = value ? 1 : 0;
+    }
+    return cached;
+}
+#endif
+
+"""
+    case = """
+#if defined(ARM64_BOARD_CONFIG_B2L)
+\tcase HFS_B2L_APFS_DIR_COUNTED:
+\tcase HFS_B2L_APFS_SET_PURGEABLE:
+\tcase HFS_B2L_APFS_GET_PURGEABLE:
+\tcase HFS_B2L_APFS_PURGE_AFTER:
+\tcase HFS_B2L_APFS_COUNT_DIR:
+\t\treturn hfs_b2l_purgeable_noop() ? 0 : ENOTTY;
+#endif
+"""
+    at = text.index(marker)
+    text = text[:at] + case + text[at:]
+    # the return type stands on the line before the name, a comment before that
+    head = text.rindex('\n/*', 0, start) + 1
+    text = text[:head] + helper + text[head:]
+    return text.replace(include, include + '#include <pexpert/pexpert.h>\n', 1)
+
+
+def upgrade_purgeable(destination, data):
+    """Revision 4 (S10 port, for iOS 27): accept APFS's purgeable fsctls.
+
+    PosterBoard marks every directory of its wallpaper store purgeable. On HFS
+    the call was ENOTTY; iOS 27 then makes no store and shows no wallpaper
+    (Scion-Project's measurement on a Galaxy S9, docs/ios27/KEYSTORE.md there).
+    b2l_hfs_purgeable_noop=0 restores revision 3 behaviour.
+    """
+    if data.get('purgeable_revision', 0) >= 1:
+        return
+    path = destination / 'core/hfs_readwrite.c'
+    path.write_text(accept_purgeable(path.read_text()))
+    data['purgeable_revision'] = 1
+    data['files'] = hashes(destination)
+    (destination / 'b2l-provider.json').write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('xnu', type=Path)
@@ -180,6 +245,7 @@ def main():
             raise SystemExit('Staged HFS sources were modified or have an unexpected revision')
         upgrade_unencrypted_getattr(destination, data)
         upgrade_class_noop(destination, data)
+        upgrade_purgeable(destination, data)
         print('Pinned HFS source already staged and verified')
         return
     source = args.source
@@ -220,6 +286,7 @@ def main():
                 'upstream': UPSTREAM, 'files': hashes(staged)}
         upgrade_unencrypted_getattr(staged, data)
         upgrade_class_noop(staged, data)
+        upgrade_purgeable(staged, data)
         staged.rename(destination)
     print(f'Staged {RELEASE} @ {COMMIT} for unencrypted HFS')
 

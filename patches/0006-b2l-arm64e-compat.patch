@@ -41,8 +41,8 @@
 +b2l_arm64e_current_task(void)
 +{
 +	proc_t process = current_proc();
-+	return process && process->p_cputype == CPU_TYPE_ARM64 &&
-+	       (process->p_cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E;
++	/* Plain ARM64 programs too: the shared cache they call is ARM64e's (STExtractionService, boot 120). */
++	return process && process->p_cputype == CPU_TYPE_ARM64;
 +}
 +#endif
 --- a/bsd/kern/kern_exec.c

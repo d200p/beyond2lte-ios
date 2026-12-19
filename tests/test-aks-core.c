@@ -33,11 +33,35 @@ int main(void){
    assert(r.structure[9]==2&&r.structure[10]==1&&r.structure[11]==3);
    for(size_t i=12;i<256;i++)assert(r.structure[i]==0);
    for(size_t cap=0;cap<12;cap++){c.structure_output_capacity=cap;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NO_SPACE);zero_reply(&r);}
-   c.structure_output_capacity=12;n=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NOT_FOUND);zero_reply(&r);
-   n=UINT64_MAX;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NOT_FOUND);zero_reply(&r);
+   /* Round 115: the user and session bags get the same answer as bag 0. */
+   c.structure_output_capacity=12;n=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.structure_size==12);
+   n=UINT64_MAX;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.structure_size==12);
    n=0;c.scalar_input_count=0;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
    c.scalar_input_count=1;c.scalar_output_capacity=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
    c.scalar_output_capacity=0;c.structure_input=&n;c.structure_input_size=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
+ }
+ /* Round 115: the keychain's wrap and unwrap, every key length. */
+ for(size_t len=1;len<=64;len++){
+   uint8_t key[64],wrapped[72];uint64_t in[2]={UINT64_MAX,7};
+   for(size_t i=0;i<len;i++)key[i]=(uint8_t)(i*29+len);
+   c=(struct b2l_aks_call){10,in,2,key,len,1,len+8};
+   assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.structure_size==len+8&&r.scalar_count==1&&r.scalars[0]==7);
+   assert(r.structure[4]==7&&memcmp(r.structure+8,key,len));
+   memcpy(wrapped,r.structure,len+8);
+   c.structure_output_capacity=len+7;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NO_SPACE);zero_reply(&r);
+   c=(struct b2l_aks_call){11,in,2,wrapped,len+8,0,len};
+   assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.structure_size==len&&!memcmp(r.structure,key,len));
+   c.structure_output_capacity=len-1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NO_SPACE);zero_reply(&r);
+   c.structure_output_capacity=len;
+   for(size_t i=0;i<4;i++){wrapped[i]^=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);wrapped[i]^=1;}
+   c.structure_input_size=8;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
+ }
+ {
+   uint8_t big[73]={'B','2','w','r'};uint64_t in[2]={0,7};
+   c=(struct b2l_aks_call){10,in,2,big,65,1,256};assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
+   c=(struct b2l_aks_call){10,in,1,big,32,1,256};assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
+   c=(struct b2l_aks_call){10,in,2,0,0,1,256};assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
+   c=(struct b2l_aks_call){11,in,2,big,73,1,256};assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
  }
  c=(struct b2l_aks_call){0};
  c.selector=6;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_UNSUPPORTED);zero_reply(&r);

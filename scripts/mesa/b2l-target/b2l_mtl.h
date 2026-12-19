@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 4
+#define B2L_MTL_API_VERSION 8
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -43,6 +43,7 @@
 #define B2L_MTL_WINDING    1
 #define B2L_MTL_FILL       2
 #define B2L_MTL_DEPTH_CLIP 3
+#define B2L_MTL_DEPTH_BIAS 4    /* to 6 (round 122): units, slope scale and clamp, the bits of a float */
 
 struct b2l_mtl_device;
 struct b2l_mtl_buffer;
@@ -151,6 +152,10 @@ struct b2l_mtl_attachment {
 	uint32_t load, store;                   /* MTLLoadAction, MTLStoreAction */
 	double clear[4];                        /* colour; clear[0] is the depth of a depth attachment */
 	uint32_t clear_stencil;
+	/* version 8 (round 122): where MTLStoreActionMultisampleResolve puts the
+	 * one sample the texture's samples come to; NULL: nowhere */
+	struct b2l_mtl_texture *resolve;
+	uint32_t resolve_level, resolve_slice, resolve_depth_plane;
 };
 
 struct b2l_mtl_pass_desc {
@@ -315,6 +320,24 @@ struct b2l_mtl_api {
 	struct b2l_mtl_texture *(*texture_from_buffer)(struct b2l_mtl_buffer *buffer,
 	    const struct b2l_mtl_texture_desc *desc, uint64_t offset, uint64_t bytes_per_row, char *why,
 	    size_t why_size);
+
+	/* Version 5 (boot 99). newBufferWithBytesNoCopy: the caller's memory is
+	 * the buffer's contents from now on (the CPU reads and writes it there);
+	 * the GPU's copy is brought in step before each command buffer using it. */
+	void (*buffer_share)(struct b2l_mtl_buffer *buffer, const void *bytes);
+
+	/* Version 6 (round 116). newBufferWithBytesNoCopy: the caller's memory is
+	 * the buffer's contents from the start, and the GPU gets a copy only when
+	 * it first uses the buffer as one (vertices, constants, storage, indices,
+	 * a copy or a fill). A linear texture on it (texture_from_buffer) reads the
+	 * caller's memory. NULL with the reason. */
+	struct b2l_mtl_buffer *(*buffer_new_shared)(struct b2l_mtl_device *device, uint64_t length, const void *bytes,
+	    char *why, size_t why_size);
+
+	/* version 7 (round 121, boot 120): the texture's label, for the census of
+	 * what is alive, and the bytes of every texture and buffer alive. */
+	void (*texture_label)(struct b2l_mtl_texture *texture, const char *label);
+	uint64_t (*alive_bytes)(void);
 };
 
 /* The table, or NULL if this library does not have that version. */

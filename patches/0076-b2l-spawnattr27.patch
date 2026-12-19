@@ -1,0 +1,75 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4319,6 +4319,11 @@
+ 	return 0;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_early.h>
++#include "b2l_spawnattr27.h"
++#endif
++
+ /*
+  * posix_spawn
+  *
+@@ -4471,6 +4476,12 @@
+ 			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
+ 				goto bad;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			/* B2L, round 120: iOS 27 passes a longer structure, with the kqworkloop limits elsewhere. */
++			if (is_64 && (error = b2l_spawnattr27_fix(px_args.attrp, (size_t)px_args.attr_size, &px_sa)) != 0) {
++				goto bad;
++			}
++#endif
+ 
+ 			imgp->ip_px_sa = &px_sa;
+ 		}
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2060,7 +2060,17 @@
+ 	    p != current_proc() || (!rv && !ut->uu_exception)) return;
+ 	for (slot = 0; slot < 14; slot++)
+ 		if (!strncmp(p->p_comm, names[slot], strlen(names[slot]))) break;
+-	if (slot == 14 || __atomic_fetch_add(&samples[slot], 1, __ATOMIC_RELAXED) >= 4) return;
++	/* Round 120: one line for every other process that ends badly (boot 119: 153 daemons, 14 names known),
++	 * and the whole trace of the first 24 that took an exception. */
++	static unsigned others, faults;
++	if (slot == 14 || __atomic_fetch_add(&samples[slot], 1, __ATOMIC_RELAXED) >= 4) {
++		if (__atomic_fetch_add(&others, 1, __ATOMIC_RELAXED) < 160)
++			b2l_early_trace("B2L EXIT: %s[%d] status=0x%x exception=%u ns=%u code=0x%llx\n",
++			    p->p_comm, proc_getpid(p), rv, ut->uu_exception,
++			    p->p_exit_reason != OS_REASON_NULL ? p->p_exit_reason->osr_namespace : 0,
++			    p->p_exit_reason != OS_REASON_NULL ? p->p_exit_reason->osr_code : 0);
++		if (!ut->uu_exception || __atomic_fetch_add(&faults, 1, __ATOMIC_RELAXED) >= 24) return;
++	}
+ 	const char *desc = exit_reason_get_string_desc(p->p_exit_reason);
+ 	b2l_early_trace("B2L CRASH: %s[%d] status=0x%x exception=%u code=0x%llx sub=0x%llx\n",
+ 	    p->p_comm, proc_getpid(p), rv, ut->uu_exception,
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -110,6 +110,9 @@
+ #include <kern/mach_param.h>
+ #include <kern/misc_protos.h>
+ #include <kern/task.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_early.h>
++#endif
+ #include <kern/thread.h>
+ #include <kern/coalition.h>
+ #include <kern/zalloc.h>
+@@ -8731,6 +8734,14 @@
+ 
+ 	os_log(OS_LOG_DEFAULT, "process %s[%d] caught allocating too many kqworkloops. \
+ 	    Num of kqworkloops allocated %u; \n", procname, pid, current_size);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* B2L, round 120: over the hard limit the kernel kills the process without another word. */
++	static unsigned b2l_kqworkloop_notices;
++	if (__atomic_fetch_add(&b2l_kqworkloop_notices, 1, __ATOMIC_RELAXED) < 32) {
++		b2l_early_trace("B2L LIMIT: %s[%d] has %d kqworkloops, limits %d/%d\n", procname, pid,
++		    current_size, soft_limit, hard_limit);
++	}
++#endif
+ 
+ 	int limit = 0;
+ 	resource_notify_flags_t flags = kRNFlagsNone;

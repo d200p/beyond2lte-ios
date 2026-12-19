@@ -209,6 +209,22 @@ b2l_acpm_load_step(struct b2l_acpm_load *load, uint32_t percent, uint32_t up, ui
 	}
 }
 
+/* The load of the busiest of the CPUs in mask between two samples, in percent. */
+static inline uint32_t
+b2l_acpm_busiest(const uint64_t *busy0, const uint64_t *idle0, const uint64_t *busy1, const uint64_t *idle1,
+    unsigned cpus, uint32_t mask)
+{
+	uint32_t most = 0;
+
+	for (unsigned i = 0; i < cpus; i++) {
+		const uint64_t busy = busy1[i] - busy0[i], total = busy + (idle1[i] - idle0[i]);
+		if ((mask >> i & 1) != 0 && total != 0 && (uint32_t)(busy * 100 / total) > most) {
+			most = (uint32_t)(busy * 100 / total);
+		}
+	}
+	return most;
+}
+
 /*
  * The big cluster's rate for its temperature: one step per 4 C from 76 C, and a
  * step back up only 3 C below the mark that took it down, so it does not flap.

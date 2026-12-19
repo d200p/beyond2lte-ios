@@ -1165,3 +1165,755 @@ equal ignoring case is now taken too. The network's own spelling is then
 used for `WLC_SET_SSID` and as the PBKDF2 salt of the PMK, and the log says
 so without giving either name. The gen1 model joins a network whose name the
 record spells in capitals. `cisdump` answered -23 (unsupported).
+
+### Boot 97 (build 91): associated, then no frame received
+
+Taken by its own spelling (the name equal ignoring case), the network
+associated:
+
+- `SET_SSID` and `AUTH` succeeded, and so did `ASSOC`, `JOIN` and `LINK` up.
+- Flow ring 2 was created.
+- -64 dBm on channel 6.
+
+About 2 s later the access point deauthenticated us with reason 15, "4-way
+handshake timeout". Message 1 never reached the host. The receive
+completion ring's write index stayed at 0, and the firmware had taken all
+32 receive buffers before the join.
+
+From boot 98 the join logs, every 500 ms for 6 s:
+
+- the three completion write indices;
+- how many receive buffers the firmware has taken;
+- how many receive completions were read.
+
+It also logs the first six receive completions: type, id, status, length,
+offset, flags, and only the EtherType of the frame.
+
+### Boot 98 (build 92): the firmware drops what it receives
+
+The rings while associated, every 500 ms: the receive completion ring's
+write index stayed at 0, with all 32 receive buffers taken. The firmware's
+console printed `EL: 30 6c50` three times, one second apart, which is
+likely the access point's three copies of message 1 being dropped before
+the host. The access point then gave up (reason 15).
+
+### Mode 24: the S9's settings (Linux brcmfmac's)
+
+Scion's Galaxy S9 receives through Linux brcmfmac on a BCM4361. Our receive
+items match brcmfmac's (item sizes 40/32/24/24/40, the receive post and
+completion layouts). Two things differ, and mode 24 does them brcmfmac's way:
+
+- **`host_cap`** is not written. Mode 13 still writes DHD's `0x801407`:
+  version 7, `HOSTCAP_H2D_ENABLE_HOSTRDY`, `HOSTCAP_DS_NO_OOB_DW` and
+  `HOSTCAP_UR_FW_NO_TRAP`.
+- **Receive buffers:** 255 of 2048 bytes, from 0x40000 in 1 MiB of host
+  memory (256 KiB before).
+
+Mode 24 also asks `rxbufpost_sz` and logs the answer, as DHD does before
+posting. The gen1 model runs the whole join in mode 24.
+
+### Boot 99 (build 93): mode 24, still nothing received
+
+The firmware answered `rxbufpost_sz` with 1670 bytes, and took all 255
+receive buffers of 2048 bytes within 100 ms. The join reported the link up
+after 500 ms. For the next 2 s the receive completion ring's write index
+stayed at 0 and no receive completion came; the access point then left with
+reason 15 (the four-way handshake timed out). So brcmfmac's `host_cap` and
+buffer sizes were not the cause.
+
+### Mode 24 from build 94: receive buffers posted before any ioctl
+
+DHD (`dhd_prot_init`) and brcmfmac post the receive buffers right after the
+control buffers, before the first ioctl and long before `WLC_UP`. Boots 97
+to 99 posted them after the scans. From build 94, mode 24 posts them right
+after the six control buffers; the join's wait for the firmware to take
+them is unchanged. Modes up to 23 still post them before the join.
+
+### Boot 100 (build 94): early receive buffers, still nothing
+
+With the receive buffers posted before any ioctl, the result was the same.
+The firmware took all 255 buffers, and the link was up after 500 ms. The
+receive completion ring's write index stayed at 0 for 2 s, and the network
+left with reason 15. The order was not the cause.
+
+### Round 101: the firmware's counters after the join
+
+In mode 24, after the join, the host asks for `counters` (2048 bytes). That
+is `wl_cnt_info_t`: a version and a length, then xtlvs of an id, a length
+and 32-bit counts. The log gives each xtlv's id and length and its first 64
+counts, as numbers only. They say whether the radio heard the network's
+frames and where they were dropped. The gen1 model answers with a version 30
+record and checks the lines.
+
+### Boot 101 (build 95): the counters after the join
+
+The firmware answered `counters` with version 30 and 1,804 bytes of data:
+xtlvs 0x1, 0x101, 0x100 (the WLC counters, 832 bytes), 0x900 and 0x1000.
+
+In 0x100, read with wl_cnt_wlc_t's layout:
+
+| Counter | Value |
+|---|---|
+| txctl | 31 |
+| txframe | 0 |
+| rxframe | 4 |
+| rxbyte | 452 |
+| rxctl | 55 |
+| rxnobuf | 0 |
+| rxundec | 4 |
+
+So the radio heard four data frames, all of them undecryptable. EAPOL
+message 1 is never protected, so these four are likely protected frames
+(the network's group traffic), and message 1 was not received at all.
+`sup_wpa` is unsupported (-23), so the firmware has no supplicant that
+could have taken it.
+
+From round 102 the same counters are also read before the join, for the
+difference.
+
+### Boot 102 (build 96): message 1 reaches the chip
+
+The counters are reset during the join (wlc `reset` went from 8 to 11), so
+the "before" snapshot is not a baseline. After the join: rxframe 4 and
+rxbyte 452, that is 4 frames of 113 bytes. 113 bytes is an Ethernet header
+(14) plus EAPOL message 1 (4 + 95). rxmulti is 0, so all four were unicast
+to us. They are the network's four copies of message 1, and the firmware
+counted them undecryptable (`rxundec` 4) and never completed them on the
+receive ring. The console shows `SPLITRX_MODE: 4` and RSDB: wl0 is
+5 GHz only, wl1 is 2.4 GHz only.
+
+### Round 103: 5 GHz, and the firmware's own messages
+
+- `b2l_wifi_band=5` (the loader's default for now) prefers the record's
+  network on 5 GHz. That joins on wl0 rather than wl1. Scion's S9 has one
+  core. `b2l_wifi_band=2` prefers 2.4 GHz; without it, the stronger signal
+  wins, as before.
+- Before the join, mode 24 sets `msglevel` to 0x5101 (error, association,
+  802.1X port, security), so the firmware may say in its console why it
+  drops message 1. A firmware that does not print them answers with an
+  error, and nothing else changes.
+
+The gen1 model runs mode 24 again with `b2l_wifi_band=5` and joins its
+5 GHz network.
+
+### Boot 103 (build 97): 5 GHz, and the reason
+
+The join on 5 GHz (channel 50, wl0) went the same way: link up, nothing on
+the receive completion ring, and reason 15 after 2.1 s. So the core is not
+the cause. `msglevel` answered -14 (buffer too short) to 8 bytes.
+
+The counters gave the reason:
+
+| Counter | Value |
+|---|---|
+| rxframe | 4 |
+| rxbyte | 452 |
+| rxerror | 4 |
+| rxnobuf | 4 |
+
+So the four copies of message 1 arrived, and were dropped for want of a
+receive buffer, with all 255 of ours taken. Ours were posted with
+`data_buf_len` 2048. The firmware's `rxbufpost_sz` is 1670. DHD
+(`dhd_sync_with_dongle`) asks `rxbufpost_sz` first and then posts its
+receive buffers with exactly that length.
+
+### Round 104: receive buffers as DHD posts them
+
+In mode 24 the receive buffers are posted after `rxbufpost_sz` is
+answered, with that length (256 to 2048; otherwise 2048). Reposts after
+each frame use the same length. The buffers stay 2048 bytes apart in host
+memory. Rounds 100 to 103 posted them early, before any ioctl, and this is
+dropped. `msglevel` is tried again with 16 bytes. The loader still prefers
+5 GHz, so the only difference from boot 103 is the buffers' length. The
+gen1 model answers 1670 and checks the length of every post and repost.
+
+### Boot 104 (build 98): the length was not it
+
+With 1670-byte receive buffers posted after `rxbufpost_sz`, the firmware
+again took all 255. After the join rxnobuf was 24 (4 before), rxerror 24
+and rxundec 7, and no receive completion came. So the firmware takes the
+buffers but its receive path stalls, as when a packet the dongle received
+can never be handed to the host. `msglevel` answered -37 and is dropped.
+
+The host's receive post items match brcmfmac's (`brcmf_msgbuf_rxbuf_data_post`):
+type 0x11, the request id, epoch and flags 0 in brcmfmac (ours number the
+epoch, which the firmware does not check on the control ring), no metadata,
+the length and the address. The device has only ever been seen writing
+below 0x20000 of host memory (rings, ioctl responses, events). The receive
+buffers were always at 0x30000 or 0x40000 and up.
+
+### Round 105: the firmware's own account
+
+After the join and its counters, mode 24 asks `dump` for `pktpool`, `pcie`,
+`pciedev` and `rxlfrag` (2048 bytes each). Each answer is logged as text,
+24 lines at most. A line with an address (two hex digits on each side of a
+colon) or with the network's name, compared ignoring case, is held back and
+only counted. A name the firmware does not know answers with an error.
+
+### Boot 105 (build 99): no dumps
+
+The firmware answered `dump` with -23 (unsupported) for `pktpool`, `pcie`,
+`pciedev` and `rxlfrag`: the production build has no dumps. The join went
+as before: rxframe 4, rxnobuf 24, reason 15.
+
+### Round 106, a test: does the device write above 0x20000?
+
+Every structure the device has been seen writing lies below host offset
+0x20000:
+
+- the completion rings, 0x5000 to 0x11000;
+- the ioctl responses, from 0x12000;
+- the event buffers, 0x16000.
+
+What it only reads can be higher (the CLM chunk at 0x20000, the flow ring
+at 0x28000). The receive buffers were always above: 0x30000 in modes 22
+and 23, 0x40000 in mode 24.
+
+In mode 24 the four event buffers now sit at 0x40000 and the receive
+buffers at 0x50000.
+
+- If the scan's and the join's events still come, the device writes up
+  there, and the receive stall has another cause.
+- If they stop (no scan results, no link event), writes above 0x20000 are
+  what fails.
+
+### Boot 106 (build 100): the device writes above 0x20000
+
+With the event buffers at 0x40000, every event came as before: the three
+scans' results, the association events, the link. So the device writes
+high host memory, and that is not why the receive buffers stay empty.
+
+### Round 107: unencrypted 802.1X frames
+
+The counters' clearest case is boot 102 on 2.4 GHz: rxframe 4, rxbyte 452
+(4 x 113 = Ethernet 14 + EAPOL 99, message 1), rxnobuf 0, rxundec 4. The
+firmware received message 1 and dropped it as undecryptable. A Broadcom
+firmware with security on drops frames that arrive unencrypted
+(`wsec_restrict`) unless 802.1X frames may pass before the port is
+authorised (`eap_restrict`).
+
+Mode 24 now reads both before the join and, where the firmware knows them,
+sets `wsec_restrict` to 0 and `eap_restrict` to 1. A firmware without them
+answers unsupported, and nothing else changes. The gen1 model starts at 1
+and 0 and checks both are set before `WLC_SET_SSID`.
+
+### Boot 107 (build 101): both set, nothing changed
+
+The firmware knew both settings: `wsec_restrict` was 1 and `eap_restrict`
+was 0, and it accepted 0 and 1 (status 0 each). The join on 5 GHz went as
+before. Link up and flow ring 2 created, then 255 of 255 receive buffers
+taken, no rx completion, and the network left with reason 15 (4-way
+handshake timeout). The counters after the join were again rxframe 4,
+rxbyte 452, rxundec 4. rxnobuf (24) and rxerror (24) already stood there
+before the join.
+
+rxbyte counts Ethernet framing (4 x 113 = 14 + 99). So the four copies of
+message 1 were counted after the 802.11 header had become an Ethernet one,
+which is how a frame is passed up to the bus layer. Either the frames reach
+the PCIe side and are lost there, or rxundec drops them after all (it may
+also count group-key broadcasts sent before the 4-way handshake). The
+counters alone can't tell these apart.
+
+### Round 108: does message 1 reach host memory?
+
+Mode 24 goes back to the firmware's own `wsec_restrict` and `eap_restrict`,
+as DHD and brcmfmac do. Before posting, it fills each 2 KiB receive buffer
+with 0xa5. Before and after the join, the host then checks:
+
+- how many receive buffers the device wrote into. For the first four, it
+  logs the first and last byte changed, how many bytes differ, and the
+  offset of an EAPOL type (0x888e) if one is there;
+- how many rx completion ring items are not zero, and the first one's
+  index and type.
+
+Only counts and offsets are logged, never the bytes. The gen1 model sees
+0 before the join and, after it, 2 buffers (messages 1 and 3) with the
+type at byte 12 and 2 completion items of type 0x12.
+
+- Buffers written but no completion: the frames cross the bus, and only
+  the completion goes missing (the completion ring or its index).
+- Nothing written: the frames stop inside the device.
+
+### Boot 108 (build 102): message 1 is in host memory, with no completion
+
+Before the join no receive buffer had been written. After it, the device
+had written 4 of the 255: buffers 0 to 3. In each, bytes 12 to 200 were
+written (124 of them differ from the fill), with the EAPOL type at byte
+94. The rx completion ring stayed all zero, and the join ended as before
+(reason 15 after 2.1 s).
+
+So the radio receives the network's four copies of message 1, and the
+device DMAs each one into a host buffer. Only the completion that would
+hand it to the host never comes. Either the firmware drops the frame
+after the DMA and quietly reuses the buffer (rxundec 4 would be these
+frames), or its PCIe side fails to post the completion. In this split
+receive mode (`SPLITRX_MODE: 4`) the data reaches the host before the
+firmware decides, so the buffers alone can't tell these apart.
+
+### Round 109: the handshake reads message 1 from the buffers
+
+During the join, mode 24 searches the receive buffers at each look, once
+the flow ring is up. It looks for an EAPOL-Key frame: the type 0x888e,
+then version 1 or 2, type 3, and a body of at least 95 bytes that fits.
+One found goes to the 4-way handshake as if a completion had brought it,
+and its buffer is filled with 0xa5 again. A buffer that a completion did
+bring is also refilled, before it is posted again, so it is never read
+twice.
+
+The first two frames found are described:
+- where the type is, and whether an LLC/SNAP header comes before it (an
+  802.11 frame) or not (an Ethernet one);
+- the key descriptor, the key info and the body length;
+- the byte runs the device wrote;
+- the bytes from the first written one up to 44 before the type (the
+  receive status). No 802.11 header can start before that, so these hold
+  no address.
+
+The nonce and every other byte of the frame stay out of the log. A count
+of the frames read this way follows the join's summary. After the DHCP
+discover, the buffers are scanned once more.
+
+What it shows:
+- Whether message 2 leaves: the transmit completions, and whether the
+  network sends message 3 (also read from the buffers if needed).
+- If the handshake completes and the keys are in, whether the DHCP offer
+  comes with a completion, only in a buffer, or not at all.
+
+The gen1 model gains a device that writes frames in boot 108's shape
+(status at 12 to 40, type at byte 94) with no completion. The handshake
+completes from the buffers alone, the keys go in, and the offer is found
+written in buffer 2 without a completion.
+
+### Boot 109 (build 103): the link carries data both ways
+
+The join on 5 GHz completed:
+
+- Flow ring 2 came up. Message 1 was read from receive buffer 0 (then a
+  retry from buffer 1), and message 2 was sent each time.
+- Message 3 came. Its MIC verified, so the password is right. It carried
+  a 16-byte group key with key id 2. Message 4 was sent.
+- Three transmit completions, none not ok. The whole handshake took
+  100 ms.
+- The pairwise (CCMP) and group keys were set, status 0 each.
+- From then on, receive completions came the normal way: two frames of
+  EtherType 0x8899 from the network, then the DHCP offer (IPv4, 590
+  bytes). "DHCP offers 1: the link carries data both ways."
+- The station then left with `WLC_DISASSOC`, as mode 23 always does.
+
+So before the keys were in, the firmware DMA'd EAPOL frames into host
+buffers and never completed them. Once the keys were in, data frames came
+with completions. The counters agree: rxundec 2 for the two copies of
+message 1, and rxframe 3 for the three frames that came with completions.
+In every completion the data offset is 82. The receive status that the
+buffers hold at bytes 12 to 16 is the frame's length (0x71 = 113 for
+message 1).
+
+Mode 24 now joins a WPA2-PSK network, completes the 4-way handshake,
+installs both keys, and exchanges DHCP. What is left is for iOS: keep the
+link instead of leaving, and give it a network interface.
+
+### Round 110: en0, the link for iOS (mode 25)
+
+The loader now sets `b2l_wifi_diag=25`. Mode 25 joins as mode 24 does
+(message 1 read from the buffers if need be, then both keys). It skips the
+DHCP test and does not leave. Instead it hands the link to iOS.
+
+- **en0** (`bsd/net/b2l_net.c`): a network interface made with the
+  kernel's interface KPI, the way `bsd/net/if_fake.c` makes its `feth`. It
+  uses the stock Ethernet framing and demultiplexing. The stack's output
+  only copies each frame into a queue of 64, and received frames go up
+  with `ifnet_input`. The link state reaches configd as `KEV_DL_LINK_ON`
+  and `KEV_DL_LINK_OFF` and through the media status (`IFM_ACTIVE`).
+- **Registry entries** (`iokit/Kernel/arm/B2LNetRegistry.cpp`): an
+  `IOEthernetController` under the platform, with the radio's address as
+  `IOMACAddress`. Below it is an `IOEthernetInterface` with `BSD Name`
+  en0, `IOInterfaceUnit` 0, prefix "en", type 6, built in and primary.
+  SystemConfiguration lists interfaces from objects of the class
+  `IONetworkInterface`. configd's InterfaceNamer takes one that already
+  has a unit as named, and configd gives it a network service (DHCP).
+  This kernel has no IONetworkingFamily, so the classes are ours, named
+  as the family names its own.
+- **The service** (`wifi_service` in `b2l_wifi_diag.c`): the join's
+  thread keeps serving the rings for as long as the network keeps the
+  station.
+  - Every received frame except EAPOL goes up to en0.
+  - Frames queued on en0 go out on flow ring 2, from 64 transmit buffers
+    of 2 KiB at 0xd0000, with at most 63 in flight.
+  - A group key message is checked (MIC, a replay counter above the
+    last, key data unwrapped with the KEK) and answered, and its key is
+    set.
+  - `allmulti` is set, so multicast passes (IPv6, mDNS).
+  - The rings are looked at every 2 ms while frames move, and every
+    10 ms after 100 quiet looks. Only the completion rings, and the
+    buffers they name, are made coherent each time, not the whole MiB.
+- **The log, every 60 s**: the rings' counts, and en0's counts from
+  `b2l_net_report`: frames and bytes each way, how many ARP, IPv4, IPv6,
+  DHCP and DNS frames and TCP connections, and how many IPv4 and IPv6
+  addresses en0 has. Never an address or a name.
+
+en0 is shown to iOS as **wired Ethernet** for now. As a Wi-Fi interface
+(an `IO80211Controller`, `IO80211InterfaceRole`), wifid and
+IO80211.framework would expect the Apple80211 ioctls, which this kernel
+does not answer yet, and IPConfiguration might wait for an SSID. Settings'
+Wi-Fi page (wifid, the ADT's `wlan` node, the ioctls) is a later step.
+
+Also later: roaming to another access point, rejoining after the network
+lets go, pairwise rekeying (a new 4-way handshake while the link is
+served), and power save.
+
+Adapted from Scion's `drivers/net/hakios.net.c` and
+`drivers/wifi/hakios.wlan.cpp` (github.com/Scion-Project/scion-kernel,
+APSL-2.0), written for the same XNU (12377). Their S9 port joined, got
+DHCP from configd on en0, and loaded web pages this way.
+
+In the gen1 model, mode 25 attaches en0 after the keys and sets
+`allmulti`. The model's en0 sends an ARP request, which the model sees on
+flow ring 2 from the new buffers. The network sends a frame that reaches
+en0, then renews its group key (key id 2), and the host answers and sets
+it. Then the network lets go, and en0's link goes down.
+
+## Round 111: mode 26, the radio given to iOS's Wi-Fi
+
+The loader now sets `b2l_wifi_diag=26`. Mode 26 does mode 25's start
+(firmware, CLM, the three scan passes, the receive path) and then gives
+the radio to iOS's Wi-Fi: wifid, the Settings page, the status bar.
+
+- **en0 is a Wi-Fi interface from the start**
+  (`b2l_net_attach_wireless`): subfamily Wi-Fi, media `IFM_IEEE80211`,
+  link down until a network is joined.
+- **Its registry entries are a Wi-Fi radio's**
+  (`B2LNetRegistry.cpp`): an `IO80211Controller` named `AppleWLANDriver`,
+  with `WiFiHardwareHealthy` (iOS 26's wifid waits for both before it
+  powers the radio), under the device tree's root `wlan` node when it
+  is a service (else the platform). The interface below it has
+  `IO80211InterfaceRole` = `Infrastructure`, which is how wifid finds
+  its device.
+- **The `wlan` node**: the loader adds it to the device tree
+  (`compatible` `samsung,brcm-wlan`), with the radio's address as
+  `local-mac-address`, where MobileGestalt reads it first.
+- **Apple80211**: wifid's `SIOCGA80211`/`SIOCSA80211` on en0 go to
+  `bsd/net/b2l_hakios_apple80211.c`. That file answers them from the
+  station boundary (`b2l_hakios_sta.h`) and posts IO80211's kernel
+  events (class 6). It asks the boundary's own thread
+  (`b2l_hakios_sta.c`) for power, scans, joins and leaves. It keeps a
+  standing network, rejoined at power-on, and falls back to it after a
+  failed join.
+- **The kernel event for a finished join carries 464 bytes**, more
+  than one mbuf holds. Patch 0072 lets `kev_post_msg` take up to a
+  cluster (`MCLBYTES`).
+- **The station side** (`bsd/net/b2l_wifi_sta.c`) is this port's own
+  code. It passes each request to the driver's thread through a
+  one-slot mailbox and sleeps until the request is done.
+- **The driver's thread** (`wifi_sta_radio` in `b2l_wifi_diag.c`) does
+  one request at a time:
+  - **A scan**: one active escan pass, or a directed one when a name is
+    given. Every result goes into iOS's list: address, name, channel,
+    signal, beacon interval, capability and information elements.
+  - **A join**: the network iOS names becomes a join record in memory,
+    in the private record's layout. An active pass runs, and a directed
+    pass if the network was not heard. Then mode 23's join (WPA2-PSK,
+    the 4-way handshake on the host) and mode 25's service follow.
+  - **What ends the service**: anything iOS asks while a network is
+    joined (a leave, another network, power off), or the network
+    letting go. A scan asked while joined is answered from the last
+    list.
+  - **After every link** the driver sends `WLC_DISASSOC` if still
+    associated. It then deletes flow ring 2
+    (`MSG_TYPE_FLOW_RING_DELETE`, completion `0x06`), so the next join
+    can make it again. The receive post ring keeps its position across
+    joins.
+  - **The answers**:
+
+    | Outcome | Answer |
+    | --- | --- |
+    | Network not heard | `ENOENT` |
+    | No message 3 after ours, or a bad MIC (wrong passphrase) | `EAUTH` |
+    | Other failed handshake | `ETIMEDOUT` |
+    | Protection not built (open, SAE, PMF required) | `EOPNOTSUPP` |
+
+  - **When the network lets go**, iOS is told the link was lost. The
+    private record's network is asked for again, five times a boot at
+    most.
+- **The private record** (B2LFW004) stays in the private image. Its
+  network is the standing one, asked for first. It is never logged.
+
+Not built yet:
+- open networks, WPA3/SAE, PMF-required networks;
+- the `bssid` wifid names: the strongest access point with that name is
+  taken;
+- powering the radio off for real: power off leaves the network and
+  keeps the firmware running;
+- roaming, pairwise rekeying, power save.
+
+Logged: counts, verdicts and status codes only. The station side never
+logs a network's name or address, a passphrase or a key. The Apple80211
+bridge logs request types and process names, never their contents.
+
+Taken from malthiscode/ios-b1lte at 0dfd340, without changes but the
+include paths:
+
+| Here | There | Licence |
+| --- | --- | --- |
+| `bsd/net/b2l_hakios_sta.h` | `drivers/wifi/hakios.sta.h` | APSL-2.0 |
+| `bsd/net/b2l_hakios_sta.c` | `drivers/wifi/b2l_hakios_sta.c` | APSL-2.0 |
+| `bsd/net/b2l_hakios_apple80211.c` | `drivers/wifi/b2l_hakios_apple80211.c` | APSL-2.0 |
+
+ios-b1lte ported them from HakiOS
+(github.com/oosexgang/hakios-xnu-kernel, `drivers/`, APSL 2.0). These
+files also follow their work:
+- the registry layout and `WiFiHardwareHealthy` (their
+  `B2LHakiosWLAN.cpp`);
+- the `wlan` node (their XnuLoader);
+- the event size (their B1L-0204).
+
+Their `B2LWifi.cpp` is not used: their own NOTICE says it may derive
+from GPL code.
+
+In the gen1 model, mode 26 runs this sequence:
+1. A scan for iOS: 4 networks reach its list.
+2. A join, served until iOS asks for a leave, after the group key is
+   renewed. Then `WLC_DISASSOC`, and flow ring 2 is deleted.
+3. The leave.
+4. A join of a network nobody answers for: an active pass, then a
+   directed one, then `ENOENT`.
+5. The first network again: flow ring 2 is made again and a new
+   handshake runs. It is served until the network lets go, and the
+   flow ring is deleted again.
+
+No name or passphrase appears in the log.
+
+### Boot 110 (build 104, mode 25), read in round 111
+
+- **The link:** it came up at once. The 4-way handshake was right (MIC
+  verified, group key id 2), the CCMP and group keys were set, and
+  allmulti was on.
+- **en0:** it was attached and its registry entries were published. It
+  stayed up for at least 60 s, and 141 frames came in (ARP 3, IPv4 18,
+  IPv6 50, other 70).
+- **What failed:** iOS sent nothing. There were 0 frames out, no DHCP
+  and no address, and no user client was asked of en0's entry.
+- **Why it matters:** the radio and en0 work in both directions, but
+  configd never took en0 as a service. Either it never listed en0, or
+  it made no service for it.
+- **Round 111 diagnostics:**
+  - B2LPlatformExpert's IONetworkStack logs when configd's interface
+    namer opens or closes it (seconds since boot), and whether it asks
+    to name an interface.
+  - In mode 26, wifid's Apple80211 requests are logged by type, which
+    shows whether wifid found en0.
+
+### Boot 111 (build 105, mode 26) and round 112
+
+**What boot 111 did**
+
+- **wifid used the radio through Apple80211.** It asked for the card's
+  capabilities, power, channels and state. It scanned through iOS: 4
+  scans asked by iOS, 4 to 7 networks each.
+- **Joins worked at the radio:**
+  - the private record's network was joined right after start;
+  - later, iOS itself asked for a join, with a key, and it worked too;
+  - the 4-way handshake was right both times and the link came up.
+- **iOS sent nothing.** There were 0 frames out and no DHCP. Settings
+  showed the network with a spinning wheel. After 193 s wifid asked for
+  a leave.
+
+**Why: configd never made a network service for en0**
+
+- **What the phone's files show** (read in TWRP, read-only):
+  - `NetworkInterfaces.plist` lists en0 as IEEE80211, so configd's
+    namer saw and named it;
+  - `preferences.plist` has no set and no network service, so there is
+    no DHCP.
+- **How configd decides** (`Plugins/PreferencesMonitor/prefsmon.c`,
+  `storeCallback`):
+  - on iOS it calls `establishNewPreferences` once, when the namer
+    first reports the registry quiet;
+  - here that is at about 20 s, when the namer opens IONetworkStack;
+  - `establishNewPreferences` makes a service for each interface that
+    exists at that moment;
+  - with no interface it saves nothing, and it does not try again for
+    interfaces that come later.
+- **What happened on this phone:** en0 came at about 90 s, with the
+  radio, so it never got a service.
+
+**The fix (round 112)**
+
+- `b2l_wifi_diag_start`, in mode 26, makes en0 before launchd, with its
+  link down. This is the same moment ios-b1lte has its en0.
+- configd then finds en0 when the registry is quiet and makes its Wi-Fi
+  service, with DHCP. It saves the service in `preferences.plist`, so
+  later boots keep it.
+- Until the radio is up (60 s plus the firmware's boot), the station
+  side is absent: wifid's scans get EBUSY and are tried again.
+- The radio thread asks for en0 again and gets the same interface.
+
+**The RTC**
+
+- Boot 111 read a year of 2019 from the S2MPS19 clock, so the calendar
+  was left at 0. The PMIC's clock has not been set since its supply was
+  lost.
+- Setting it from the network time iOS gets is a later step.
+
+### Boot 112 (build 106) and round 113
+
+**configd's service: fixed**
+
+- en0 was made before launchd, and configd's namer opened IONetworkStack
+  at 26 s.
+- `preferences.plist` (read in TWRP afterwards) now has a set and one
+  network service: en0, AirPort, IPv4 DHCP, IPv6 Automatic. It is saved,
+  so later boots keep it.
+
+**The freeze**
+
+- iOS asked for a join at 145 s.
+- The panel slept at 170 s, during the join, and the memory clock went
+  to 421 MHz.
+- The panel woke at 179 s, and the memory clock went back to 2093 MHz
+  just as the chip was answering the last ioctls of the join (keys, then
+  allmulti). The log stops there, with no more ticks, and the phone
+  needed a forced reset.
+- In boot 111 the memory clock never changed while a link was being
+  made, and nothing stopped.
+- The suspect is a change of the memory clock while the chip writes into
+  memory over PCIe.
+
+**Round 113**
+
+- `b2l_wifi_diag`'s deferred run raises the memory clock to its display
+  rate before the firmware download.
+- From then on `b2l_wifi_dma_live` keeps `B2LMali::displayMemory` from
+  lowering it while the panel sleeps. This costs more power in standby.
+  `b2l_mif_wifi=1` restores the old behaviour.
+- If the freeze comes back with the clock left alone, the panel wake
+  itself is the next suspect.
+
+### Boot 113 (build 107) and round 114
+
+**The memory clock was not the cause**
+
+- The panel slept from 79 s and the memory stayed at 2093 MHz, as round
+  113 meant it to. The phone still stopped, at 181 s, with the panel off.
+- What boots 112 and 113 share: configd has a network service for en0,
+  and the phone stops about a second after en0's link comes up (180 s in
+  boot 113). Boot 111 had a link but no service, and did not stop.
+
+**The cause: SHA-1 through a NULL table**
+
+- With a service, configd starts IPv6 on en0. `SIOCLL_CGASTART` makes the
+  link-local address in `bsd/netinet6/in6_cga.c`, with SHA-1.
+- `SHA1Init` reads `g_crypto_funcs`, which stays NULL in this kernel
+  because there is no corecrypto kext. The result is a kernel data abort.
+  Build 137 had already met the same call at boot, for the platform UUID.
+- malthiscode/ios-b1lte had the same stop and traced it step by step
+  (its builds 0196 to 0202: only with the link event, not with IPv6
+  refused, last ioctl `SIOCLL_CGASTART`, gone with a SHA-1). Here it is
+  read from the source and from the matching moment, not yet observed:
+  a panic left no log.
+
+**Round 114**
+
+- `libkern/crypto/b2l_sha1.c` and patch 0073: SHA-1 for the legacy calls
+  while no corecrypto is registered, as patch 0003 does for MD5.
+- Patch 0073 also guards `gLoadedKextSummaries`, NULL here too. Trap
+  telemetry walks it, and ios-b1lte's next panic was there (0205).
+- en0 gets `bpfattach` and the BPF taps. iOS's DHCP client sends and
+  receives through BPF, so without them there was no IPv4 address to get.
+- Received frames are copied into one mbuf with a cluster, so the
+  Ethernet header and its payload are always in one piece.
+- WebKit's processes get no JIT (patch 0073, `b2l_wk_jit=1` gives it
+  back). The arm64e layer refuses the code it writes, as boot 110 showed.
+- The clock starts no earlier than the build's commit. The PMIC's says
+  2019, and in 1970 every TLS certificate looks not yet valid.
+- **A panic saves its own log.** The panicking CPU writes the rest of the
+  console to the log region (polled UFS, no locks), then the panic's
+  message and stack, and restarts into recovery.
+  `b2l_panic_recovery=0` keeps it halted.
+- Round 113's fixed memory clock stays for this round, so that one thing
+  changes at a time. It costs standby power; it is to be undone
+  (`b2l_mif_wifi=1`) once the link holds.
+- Scan results carry the channel flags the scan asked with, from
+  malthiscode/ios-b1lte 71ec7719 (12 December, iOS 27). CoreWiFi's
+  auto-join drops a result whose channel is not exactly one it asked for,
+  so iOS would not join the last network again by itself. Not yet seen
+  in our logs; a tap joins without that filter.
+
+### Boot 114 (build 108) and round 115
+
+**What works**
+
+- No freeze: 14 minutes, three times through screen off and on, with a
+  link and IPv6. Round 114's SHA-1 was the missing piece.
+- DHCP gave en0 an IPv4 address, 30 DNS answers came in, and TCP
+  connections opened and carried data.
+
+**What did not: nothing goes out after the first seconds**
+
+- At the first report, 60 s after the link came up, 67 frames had been
+  sent and 63 still waited for their transmit completion. The numbers
+  never moved again. en0 dropped 2683 frames while the queue was full.
+- Frames were on the air all the same: at least 30 DNS questions were
+  answered, with 7 completions written in all.
+- Reception went on (712 frames), so iOS showed a connected network. The
+  network ended a link it heard nothing from, with reason 4 (inactivity),
+  after 378 s. The screen being off was a coincidence.
+
+**The cause, as far as it can be read**
+
+- Round 98 changed two things at once: 255 receive buffers instead of 32,
+  and `host_cap` left at 0 as Linux brcmfmac leaves it on the S9.
+- malthiscode/ios-b1lte runs the same firmware (flags 0x30040007, flags2
+  0x40801001). Its receive path opened with 256 buffers alone
+  (its build 172), with DHD's `host_cap` 0x801407, and it gets both the
+  EAPOL frames' receive completions and the transmit completions.
+- Ours got neither: the EAPOL frames had to be read from the buffers
+  (round 109), and data frames stay without a completion. `host_cap` is
+  the one difference that touches both. To be confirmed on the phone.
+
+**What followed the loss**
+
+- The next join waited 2 s after `WLC_SET_SSID`, as every ioctl does.
+  Meanwhile the network gave up on message 2 (reason 15), and iOS was
+  told that the passphrase was wrong.
+- The firmware was also trying to join again by itself.
+- Later scans heard 3 to 5 networks or none by turns, then none at all.
+  A firmware short of packets would look like that; not proven.
+
+**Round 115 (mode 26 only)**
+
+- DHD's `host_cap` (`b2l_wifi_hostcap=0` leaves it out again).
+- Best effort (tid 0) instead of voice (tid 7) for every frame, and the
+  radio's power saving off (`WLC_SET_PM` 0), both as ios-b1lte has them.
+- Completion items are read only once whole (epoch and XOR).
+- A slot is tied to its own completion. If none comes for 500 ms and the
+  firmware has taken every frame, the slots are used again. If it takes
+  nothing for 10 s the link is given up and joined again.
+- Settings are waited for only until their answer: a join took 35 s.
+  Scan results are read every 20 ms instead of after 2 s.
+- Up to three tries a join, the second and third on every channel.
+  `WLC_DISASSOC` also when the network let us go.
+- "Wrong passphrase" only when no message 3 comes in the half second
+  after message 2, and never for a passphrase that joined this boot.
+- Three scans in a row that hear nothing: the packet pools and counters
+  go to the log once, and the radio is taken down and up.
+- To look at in the log: `mode 26: no transmit completion`, `completed`
+  and `given up on` in the 60 s lines, `three scans in a row`.
+
+### Boot 115 (build 109) and round 116
+
+- host_cap was the cause of boot 114's stopped sending: at 360 s, 33671
+  frames received, 9830 sent, none in flight, none given up on.
+- The first link ended after 46 s with reason 15 (handshake timeout). Just
+  before it the firmware reported event 9: it had moved by itself to another
+  access point of the same network. The new one's message 1 came from another
+  address, was counted as "other EAPOL" and not answered. iOS joined again at
+  once and the second link held.
+- **Round 116:** `roam_off` 1 with the join's security settings. The firmware
+  no longer moves on its own; a lost link is joined again by iOS.
+
+### Boot 116 (build 110) and round 117
+
+- `roam_off` 1 was taken (status 0); the link held.
+- A YouTube video brought about 766 MB in two minutes with no error, but
+  29,907 of the phone's frames, TCP acknowledgements mostly, were dropped
+  because en0's output queue (64) was full. Round 117: 256.

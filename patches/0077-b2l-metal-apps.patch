@@ -1,0 +1,54 @@
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2353,6 +2353,11 @@
+     &macosversion[0], MACOS_VERS_LEN, "The currently running macOS build version");
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++extern char b2l_metal_apps[160];
++char b2l_metal_apps[160];
++#endif
++
+ STATIC int
+ sysctl_sysctl_bootargs
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -2361,6 +2366,13 @@
+ 	char buf[BOOT_LINE_LENGTH];
+ 
+ 	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* B2L, round 121: the programs the USB console's "metal" command named (userspace/b2l-metal.c reads it). */
++	if (b2l_metal_apps[0]) {
++		strlcat(buf, " b2l_metal_apps=", BOOT_LINE_LENGTH);
++		strlcat(buf, b2l_metal_apps, BOOT_LINE_LENGTH);
++	}
++#endif
+ 	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
+ 	return error;
+ }
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2061,15 +2061,19 @@
+ 	for (slot = 0; slot < 14; slot++)
+ 		if (!strncmp(p->p_comm, names[slot], strlen(names[slot]))) break;
+ 	/* Round 120: one line for every other process that ends badly (boot 119: 153 daemons, 14 names known),
+-	 * and the whole trace of the first 24 that took an exception. */
+-	static unsigned others, faults;
++	 * and the whole trace of those that took an exception. Round 121: so many for each name (four lines, two
++	 * traces), or a few daemons that start again and again leave none for an app (boot 120: Weather). */
++	static unsigned seen[128];
+ 	if (slot == 14 || __atomic_fetch_add(&samples[slot], 1, __ATOMIC_RELAXED) >= 4) {
+-		if (__atomic_fetch_add(&others, 1, __ATOMIC_RELAXED) < 160)
++		unsigned name = 5381;
++		for (const char *c = p->p_comm; *c; c++) name = name * 33 + (unsigned char)*c;
++		unsigned before = __atomic_fetch_add(&seen[name % 128], 1, __ATOMIC_RELAXED);
++		if (before < 4)
+ 			b2l_early_trace("B2L EXIT: %s[%d] status=0x%x exception=%u ns=%u code=0x%llx\n",
+ 			    p->p_comm, proc_getpid(p), rv, ut->uu_exception,
+ 			    p->p_exit_reason != OS_REASON_NULL ? p->p_exit_reason->osr_namespace : 0,
+ 			    p->p_exit_reason != OS_REASON_NULL ? p->p_exit_reason->osr_code : 0);
+-		if (!ut->uu_exception || __atomic_fetch_add(&faults, 1, __ATOMIC_RELAXED) >= 24) return;
++		if (!ut->uu_exception || before >= 2) return;
+ 	}
+ 	const char *desc = exit_reason_get_string_desc(p->p_exit_reason);
+ 	b2l_early_trace("B2L CRASH: %s[%d] status=0x%x exception=%u code=0x%llx sub=0x%llx\n",

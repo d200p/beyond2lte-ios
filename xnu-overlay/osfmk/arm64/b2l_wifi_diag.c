@@ -55,6 +55,12 @@
  * which channels and how strongly; never a name or an address.
  * b2l_wifi_diag=19 (S10 port) first loads the board's CLM (regulatory) blob
  * from the private attachment, as DHD does before the radio comes up.
+ * b2l_wifi_diag=25 (S10 port, round 110) joins as mode 24 does, then keeps
+ * the link and serves it as en0 for iOS (bsd/net/b2l_net.c), until the
+ * network lets go; see wifi_service.
+ * b2l_wifi_diag=26 (S10 port, round 111) gives the radio to iOS's Wi-Fi
+ * (wifid, Settings): en0 is a Wi-Fi interface from the start and the radio
+ * scans, joins and leaves as Apple80211 asks; see wifi_sta_radio.
  * A powered PHY alone does not establish that DBI/ELBI accesses are safe.
  * All addresses/offsets are sourced in docs/wifi-bringup.md.
  */
@@ -93,6 +99,22 @@
 #define WIFI_H2D_DB1 0x144u
 #define WIFI_MAILBOX_INT 0xc30u
 #define WIFI_HOST_BYTES 0x40000u        /* mode 19: 256 KiB (one clmload chunk's input above 128 KiB) */
+/* Boot 98, mode 24: the S9's settings (Scion's port runs Linux brcmfmac, whose
+ * receive path works on the BCM4361): 255 receive buffers of 2 KiB from
+ * 0x40000 in 1 MiB of host memory, and host_cap left as the firmware has it.
+ * Boots 97 and 98 associated and the firmware never handed over a frame. */
+#define WIFI_HOST_BYTES_24 0x100000u
+#define WIFI_HOST_RXBUF_24 0x50000u     /* round 106: above the event buffers (0x40000 in rounds 98-105) */
+/*
+ * Round 106, a test: boots 97-105 never saw the device write host memory
+ * above 0x20000 (rings, ioctl responses and events all lie below it), and
+ * the receive buffers were always above it; the firmware takes them and its
+ * receive path stalls (rxnobuf). Mode 24 puts the four event buffers at
+ * 0x40000: if events still come (the scan's and the join's), the device
+ * writes there and that is not the cause; if they stop, it is.
+ */
+#define WIFI_HOST_EVENT_24 0x40000u
+#define WIFI_RXBUFS_24 255u
 #define WIFI_HOST_SCRATCH 0x11000u      /* DMA_D2H_SCRATCH_BUF_LEN 8 */
 #define WIFI_HOST_IOCTL_IN 0x11800u     /* mode 14: the ioctl's input */
 #define WIFI_HOST_IOCTL 0x12000u        /* two 8 KiB ioctl-response buffers */
@@ -104,15 +126,94 @@
 #define WIFI_HOST_BLOB_IN 0x20000u      /* mode 19: one clmload chunk's input, 2 KiB */
 #define WIFI_HOST_RXBUF 0x30000u        /* mode 22: the receive buffers */
 #define WIFI_RXBUFS 32u
+static unsigned wifi_host_bytes = WIFI_HOST_BYTES, wifi_rxbufs = WIFI_RXBUFS, wifi_rxbuf_off = 0x30000u;
+static unsigned wifi_brcmfmac;          /* mode 24: as brcmfmac does it */
+/* Round 103: b2l_wifi_band=5 (or 2) prefers the record's network on that
+ * band. The BCM4375 runs RSDB: wl0 is 5 GHz only, wl1 2.4 GHz only (its
+ * console), and boots 97-102 joined on 2.4 GHz (wl1); Scion's S9 has one
+ * core. 0: the stronger signal, as before. */
+static uint32_t wifi_band_pref;
 #define WIFI_RXBUF_BYTES 2048u          /* DHD_FLOWRING_RX_BUFPOST_PKTSZ */
+#define WIFI_RX_FILL 0xa5u              /* mode 24: an unwritten receive buffer byte (round 108) */
+/* Round 104: the length each receive buffer is posted with (data_buf_len);
+ * the buffers stay WIFI_RXBUF_BYTES apart. Boot 103 (5 GHz): the network's
+ * four copies of message 1 reached the firmware and were counted rxnobuf
+ * ("no buffer"), with all 255 buffers of 2048 bytes taken; the firmware
+ * asks for 1670 (rxbufpost_sz), and DHD posts its buffers only after asking,
+ * with that length. Mode 24 does too. */
+static unsigned wifi_rxbuf_len = WIFI_RXBUF_BYTES;
+static unsigned wifi_event_off = 0x16000u;      /* WIFI_HOST_EVENT, or WIFI_HOST_EVENT_24 in mode 24 */
 #define WIFI_HOST_TXRING 0x28000u       /* mode 23: flow ring 2 */
 #define WIFI_TX_ITEMS 64u
 #define WIFI_TX_ITEM 48u                /* H2DRING_TXPOST_ITEMSIZE, no extension tags */
 #define WIFI_HOST_TXBUF 0x29000u        /* mode 23: the transmit buffers */
 #define WIFI_TXBUFS 4u
 #define WIFI_TXBUF_BYTES 1024u
+/* Round 110, mode 25: en0's frames go out through 64 buffers of 2 KiB at
+ * 0xd0000, after the receive buffers (which end at 0xcf800). */
+#define WIFI_HOST_TXBUF_25 0xd0000u
+#define WIFI_TXBUFS_25 64u
+#define WIFI_TXBUF_BYTES_25 2048u
+static unsigned wifi_txbuf_off = WIFI_HOST_TXBUF, wifi_txbufs = WIFI_TXBUFS, wifi_txbuf_bytes = WIFI_TXBUF_BYTES;
+static unsigned wifi_service_mode;      /* mode 25: the link stays, and en0 carries it */
+static int wifi_serving;                /* mode 25: wifi_service runs */
+/* bsd/net/b2l_net.c: en0 */
+extern int b2l_net_attach(const uint8_t address[6]);
+extern void b2l_net_link(int up);
+extern void b2l_net_input(const uint8_t *frame, unsigned length);
+extern unsigned b2l_net_dequeue(uint8_t *frame, unsigned room);
+extern void b2l_net_report(void);
 /* Mode 23: the private join record after the CLM blob (B2LFW004). */
 #define WIFI_JOIN_BYTES 128u
+/*
+ * Round 111, mode 26: the radio answers iOS's Wi-Fi. bsd/net/b2l_wifi_sta.c is the station side of HakiOS's
+ * station boundary (bsd/net/b2l_hakios_sta.c, its own thread) and Apple80211 bridge (b2l_hakios_apple80211.c,
+ * wifid's ioctls on en0), taken from malthiscode/ios-b1lte (APSL-2.0). This thread takes their requests one at a
+ * time between its own work: a scan, a join (of any network iOS names, as a join record in memory) or a leave.
+ */
+static unsigned wifi_sta_mode;
+static uint8_t wifi_sta_record[WIFI_JOIN_BYTES];        /* the network iOS asked for, while it is joined */
+static int wifi_sta_answered;           /* the join asked for was answered: joined */
+static int wifi_sta_error;              /* why the last join did not come through (an errno) */
+static int wifi_sta_lost;               /* why the last link ended (an errno); 0 when it was asked to */
+static int wifi_flow_gone;              /* flow ring 2's delete completion: its status + 1; 0 none yet */
+/*
+ * Round 115. Boot 114: en0 had its address and Internet for a moment, then nothing more went out: 67 frames sent, 63
+ * of them still waiting for their transmit completion six minutes later (the answers to at least 30 of them had
+ * come), so the ring stayed full and the network let the silent station go (reason 4). Mode 24 had left host_cap at
+ * 0, as brcmfmac does on the S9, together with the 255 receive buffers that had in fact made the difference.
+ * malthiscode/ios-b1lte runs this same firmware (flags 0x30040007, flags2 0x40801001) with DHD's host_cap and as many
+ * receive buffers, and gets every completion, the EAPOL frames' ones too, which ours never had. So mode 26 gives the
+ * firmware DHD's host_cap; b2l_wifi_hostcap=0 leaves it out again.
+ */
+static uint32_t wifi_hostcap;
+/* Mode 26: flow ring 2 is best effort (tid 0), not voice (7, rounds 97-114), and so are its frames. */
+static unsigned wifi_tid = 7;
+/* The tx (0) and rx (1) completion rings: items read since they were made (the next one's epoch), the next one's
+ * index, looks that found it not all there yet, and how many were taken all the same. */
+static uint32_t wifi_cpl_seq[2], wifi_cpl_at[2];
+static unsigned wifi_cpl_torn[2], wifi_cpl_odd;
+static uint32_t wifi_rx_posted;         /* the rx post ring's next item after the last join (0: none yet) */
+extern int b2l_net_attach_wireless(const uint8_t address[6]);
+extern int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
+    unsigned pass_len);
+extern int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_t pass[64],
+    unsigned *pass_len, unsigned *flags);
+extern int b2l_wifi_sta_pending(void);
+extern void b2l_wifi_sta_done(int error);
+extern void b2l_wifi_sta_heard_reset(void);
+extern void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel,
+    int rssi, unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len);
+extern void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel,
+    int rssi);
+extern void b2l_wifi_sta_left(int error);
+/* bsd/sys/errno.h's, for the station side */
+#define WIFI_ENOENT 2
+#define WIFI_EIO 5
+#define WIFI_EOPNOTSUPP 45
+#define WIFI_ECONNRESET 54
+#define WIFI_ETIMEDOUT 60
+#define WIFI_EAUTH 80
 /* Mode 19: the board's CLM blob (bcmdhd_clm.blob) after the NVRAM in the
  * attachment (B2LFW003), pinned like the firmware; dhd_download_blob's chunk. */
 #define WIFI_CLM_BYTES 29464u
@@ -996,16 +1097,16 @@ wifi_host_memory(void)
 {
     vm_offset_t va = 0;
     if (wifi_host) return 0;
-    if (kmem_alloc_contig(kernel_map, &va, WIFI_HOST_BYTES, PAGE_MASK, (ppnum_t)(((1ull << 32) >> PAGE_SHIFT) - 1),
+    if (kmem_alloc_contig(kernel_map, &va, wifi_host_bytes, PAGE_MASK, (ppnum_t)(((1ull << 32) >> PAGE_SHIFT) - 1),
             0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || !va) {
         wlog("mode 13: no contiguous host memory below 4 GiB; host side not started\n");
         return -1;
     }
     uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
-    int contiguous = pa != 0 && !(pa & 4095u) && pa + WIFI_HOST_BYTES <= (1ull << 32);
-    for (uint32_t off = PAGE_SIZE; contiguous && off < WIFI_HOST_BYTES; off += PAGE_SIZE)
+    int contiguous = pa != 0 && !(pa & 4095u) && pa + wifi_host_bytes <= (1ull << 32);
+    for (uint32_t off = PAGE_SIZE; contiguous && off < wifi_host_bytes; off += PAGE_SIZE)
         contiguous = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)(va + off))) == pa + off;
-    if (!contiguous || !b2l_ram_contains_range(b2l_owned_ram, b2l_owned_ram_count, pa, WIFI_HOST_BYTES)) {
+    if (!contiguous || !b2l_ram_contains_range(b2l_owned_ram, b2l_owned_ram_count, pa, wifi_host_bytes)) {
         wlog("mode 13: host memory at pa %#llx is not contiguous owned RAM below 4 GiB; kept, not used\n",
             (unsigned long long)pa);
         return -1;
@@ -1013,7 +1114,7 @@ wifi_host_memory(void)
     wifi_host = (uint8_t *)va;
     wifi_host_pa = pa;
     wlog("mode 13: host memory %u bytes at pa %#llx: contiguous owned RAM, zeroed, never freed\n",
-        WIFI_HOST_BYTES, (unsigned long long)pa);
+        wifi_host_bytes, (unsigned long long)pa);
     return 0;
 }
 
@@ -1119,7 +1220,7 @@ static uint32_t
 wifi_host_buffer(uint32_t request)
 {
     if (request >= 1 && request <= 2) return WIFI_HOST_IOCTL + 0x2000u * (request - 1);
-    if (request >= 3 && request <= 6) return WIFI_HOST_EVENT + 0x800u * (request - 3);
+    if (request >= 3 && request <= 6) return wifi_event_off + 0x800u * (request - 3);
     if (request >= 7 && request <= 8) return WIFI_HOST_IOCTL2 + 0x2000u * (request - 7);
     if (request >= 9 && request <= 10) return WIFI_HOST_IOCTL3 + 0x1000u * (request - 9);
     if (request >= 11 && request <= 12) return WIFI_HOST_IOCTL4 + 0x800u * (request - 11);
@@ -1131,7 +1232,7 @@ wifi_host_buffer(uint32_t request)
 static void
 wifi_log_host_writes(const struct wifi_host_view *v, int dump_buffers)
 {
-    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     for (unsigned r = 2; r < 5; r++) {
         unsigned n = v->d2h_write[r - 2] < wifi_rings[r].items ? v->d2h_write[r - 2] : 0, first = 0;
         if (r == 2) {       /* the last 16 control completions, counted through ring wraps */
@@ -1309,7 +1410,7 @@ wifi_host_var(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
             windex, 0xff000000u | windex);
     if (wifi_quick ? wifi_host_wait(regions, info, d2h_mb, done, last) :
         wifi_host_poll(regions, info, d2h_mb, item + 1, name, last)) return -1;
-    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     const unsigned upto = last->d2h_count;
     int found = 0;
     if (upto - wifi_d2h_parsed >= wifi_rings[2].items) wifi_d2h_parsed = upto - (wifi_rings[2].items - 1);
@@ -1321,6 +1422,8 @@ wifi_host_var(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
             wifi_join_event(wifi_joining, wifi_host + wifi_host_buffer(id), (unsigned)(c[12] | c[13] << 8));
         if (wifi_joining && c[0] == 0x04)       /* MSG_TYPE_FLOW_RING_CREATE_CMPLT */
             wifi_join_flow_created(wifi_joining, (unsigned)(c[8] | c[9] << 8));
+        if (c[0] == 0x06)                       /* MSG_TYPE_FLOW_RING_DELETE_CMPLT (mode 26) */
+            wifi_flow_gone = (int)(c[8] | c[9] << 8) + 1;
         if (c[0] == 0x0c && id >= 1 && id <= 12) wifi_ioctls_held &= ~(1u << id);
         if (c[0] != 0x0c || i < done) continue;
         *status = (int16_t)(c[8] | c[9] << 8);
@@ -1596,7 +1699,7 @@ wifi_host_up(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     if (r) return r;
     wlog("mode 17: isup (status %d, %u bytes): %u\n", status, bytes, bytes >= 4 ? wifi_le32(answer) : 0);
     if (wifi_host_poll(regions, info, d2h_mb, *next, "isup", last)) return -1;
-    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     unsigned events = 0;
     const uint32_t upto = last->d2h_count;
     for (uint32_t i = upto - from >= wifi_rings[2].items ? upto - (wifi_rings[2].items - 1) : from; i < upto; i++) {
@@ -1652,7 +1755,7 @@ struct wifi_scan {
     /* boot 96: the network's own name (it may differ from the record's in
      * letter case only), and whether it matched exactly */
     uint8_t target_ssid[32];
-    unsigned target_ssid_len, target_exact;
+    unsigned target_ssid_len, target_exact, target_band_ok;
     int rssi_min, rssi_max;
     uint32_t final_status, channels[8];
     uint8_t seen[48][6];
@@ -1775,12 +1878,15 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
         if (i == wifi_join[8]) nocase = 1;
         else if (wifi_lower(bi[19 + i]) != wifi_lower(wifi_join[12 + i])) break;
     }
+    const unsigned band_ok = wifi_band_pref == 5 ? channel > 14 : wifi_band_pref == 2 ? channel <= 14 : 1;
     if (nocase && (!s->target || (exact && !s->target_exact) ||
-        (exact == s->target_exact && rssi > s->target_rssi))) {
+        (exact == s->target_exact && band_ok && !s->target_band_ok) ||
+        (exact == s->target_exact && band_ok == s->target_band_ok && rssi > s->target_rssi))) {
         /* wl_bss_info_t: ie_offset at 116, ie_length at 120; the RSN element (48) */
         const unsigned size = wifi_le32(bi + 4), ie_off = bi[116] | bi[117] << 8, ie_len = wifi_le32(bi + 120);
         s->target = 1;
         s->target_exact = exact;
+        s->target_band_ok = band_ok;
         s->target_ssid_len = bi[18];
         memcpy(s->target_ssid, bi + 19, bi[18]);
         s->target_chanspec = chanspec;
@@ -1797,6 +1903,14 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
                 }
             }
         }
+    }
+    if (wifi_sta_mode) {
+        /* Mode 26: what iOS is shown (bsd/net/b2l_wifi_sta.c keeps it, never logged): the network's address, name,
+         * channel, signal, beacon interval (wl_bss_info_t at 14), capability (at 16) and information elements. */
+        const unsigned size = wifi_le32(bi + 4), ie_off = bi[116] | bi[117] << 8, ie_len = wifi_le32(bi + 120);
+        const int ies_ok = size >= 124 && ie_off >= 124 && ie_len <= size && ie_off <= size - ie_len;
+        b2l_wifi_sta_heard_add(bi + 8, bi + 19, bi[18] <= 32 ? bi[18] : 32, channel, rssi, bi[14] | bi[15] << 8,
+            bi[16] | bi[17] << 8, ies_ok ? bi + ie_off : NULL, ies_ok ? ie_len : 0);
     }
     s->results++;
     s->channels[channel / 32] |= 1u << (channel % 32);
@@ -1818,6 +1932,8 @@ wifi_scan_wait(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
 {
     uint64_t deadline;
     uint32_t read_back = UINT32_MAX;
+    /* Round 115, mode 26: the firmware has four event buffers for its results; they go back every 20 ms. */
+    const unsigned step = wifi_sta_mode ? 20 : 100;
     for (unsigned tick = 0; ; tick++) {
         const uint32_t w = last->d2h_count;
         unsigned posted = 0;
@@ -1825,7 +1941,7 @@ wifi_scan_wait(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             wlog("mode 18: %u completions since the last read, more than the ring; stopped\n", w - *at);
             break;
         }
-        if (w != *at) FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+        if (w != *at) FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
         for (; *at < w; (*at)++) {
             const uint8_t *c = wifi_host + wifi_rings[2].offset + wifi_rings[2].size * (*at % wifi_rings[2].items);
             if (c[0] != 0x0e) continue;
@@ -1855,9 +1971,9 @@ wifi_scan_wait(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
                 return -1;
             }
         }
-        if (s->done || tick >= 60) break;
-        delay_for_interval(100, NSEC_PER_MSEC);
-        *ms += 100;
+        if (s->done || tick >= 6000 / step) break;
+        delay_for_interval(step, NSEC_PER_MSEC);
+        *ms += step;
         clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
         if (wifi_host_view(regions, info, d2h_mb, last, deadline)) {
             wlog("mode 18: the link/BAR guard was lost while scanning\n");
@@ -1909,8 +2025,20 @@ struct wifi_join_state {
     unsigned events, msg1, msg2, msg3, msg4, mic_bad, eapol_other, unwrap_bad, msg4_tx;
     unsigned flow_asked, flow_done, flow_status, flow_ok, tx_w, tx_seen, tx_done, tx_bad;
     uint32_t rx_read, rx_next;
+    /* boot 97: associated, then nothing received and a deauthentication for
+     * a 4-way handshake timeout: every item read off the receive completion
+     * ring, how many were receive completions, and the first few described */
+    unsigned rx_items, rx_cmplt, rx_described;
     unsigned keyed, before_keys, frames, arp, ipv4, ipv6, other, offer;
     uint32_t xid;
+    unsigned sniffed;                   /* mode 24: EAPOL-Key frames read from the buffers (round 109) */
+    /* mode 25 (round 110): group key messages, failed ones, keys set from them, and one waiting to be set */
+    unsigned group_msgs, group_bad, group_keys, gtk_pending;
+    /* round 115: the transmit slots whose frame has no completion yet, the request id each one waits for, frames
+     * given up on (taken by the firmware, never completed), completions nobody waited for, stalls said in the log */
+    uint64_t tx_busy;
+    uint32_t tx_id[WIFI_TX_ITEMS];
+    unsigned tx_lost, tx_late, tx_stalls;
 };
 /* wifi_joining (declared above): while set, completions read elsewhere reach it */
 static unsigned wifi_rx_ready;                  /* mode 22: the firmware took receive buffers */
@@ -1956,6 +2084,10 @@ wifi_join_rx(struct wifi_join_state *j, const uint8_t *f, unsigned len)
         return;
     }
     j->frames++;
+    if (wifi_serving) {
+        b2l_net_input(f, len);          /* round 110: every frame but EAPOL goes up to en0 */
+        return;
+    }
     if (type == 0x0806u) j->arp++;
     else if (type == 0x86ddu) j->ipv6++;
     else if (type != 0x0800u) j->other++;
@@ -1974,6 +2106,115 @@ wifi_join_rx(struct wifi_join_state *j, const uint8_t *f, unsigned len)
 }
 
 /*
+ * Round 109. Boot 108: the device wrote the network's four copies of message
+ * 1 into receive buffers 0 to 3 (bytes 12 to 200, the EAPOL type at byte 94
+ * of each) and wrote no rx completion. In mode 24 the join now also reads
+ * them from there: at each look, once the flow ring is up and no EAPOL frame
+ * waits, the receive buffers are searched for an EAPOL-Key frame (the type
+ * 0x888e, then version 1 or 2, type 3, and a body of at least 95 bytes that
+ * fits). One found goes to the 4-way handshake as if a completion had
+ * brought it, and its buffer is filled with 0xa5 again; the device could
+ * race that write only by reusing the same buffer at the same moment. The
+ * first two found are described: where the type is, whether an LLC/SNAP
+ * header comes before it (an 802.11 frame) or not (an Ethernet one), the
+ * key descriptor and key info, the byte runs the device wrote, and the bytes
+ * from the first written one up to 44 before the type: the receive status.
+ * No 802.11 header can start before that, so they hold no address. Never
+ * the nonce or any other byte of the frame.
+ */
+static void
+wifi_join_sniff(struct wifi_join_state *j)
+{
+    static const char hex[] = "0123456789abcdef";
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off, (unsigned long)wifi_rxbufs * WIFI_RXBUF_BYTES);
+    for (unsigned k = 0; k < wifi_rxbufs; k++) {
+        uint8_t *b = wifi_host + wifi_rxbuf_off + (size_t)WIFI_RXBUF_BYTES * k;
+        for (unsigned at = 0; at + 2 + 99 <= WIFI_RXBUF_BYTES; at++) {
+            if (b[at] != 0x88 || b[at + 1] != 0x8e) continue;
+            const uint8_t *e = b + at + 2;
+            const unsigned body = (unsigned)(e[2] << 8 | e[3]);
+            if ((e[0] != 1 && e[0] != 2) || e[1] != 3 || body < 95 || 4 + body > sizeof(j->eapol) ||
+                at + 2 + 4 + body > WIFI_RXBUF_BYTES) continue;
+            if (j->sniffed++ < 2) {
+                char runs[80], status[2 * 48 + 1];
+                unsigned n = 0, shown = 0, first = WIFI_RXBUF_BYTES, sn = 0;
+                runs[0] = 0;
+                for (unsigned i = 0; i < WIFI_RXBUF_BYTES;) {
+                    if (b[i] == WIFI_RX_FILL) {
+                        i++;
+                        continue;
+                    }
+                    /* a run ends at four fill bytes in a row; a written 0xa5 alone does not split it */
+                    const unsigned start = i;
+                    unsigned end = i + 1, gap = 0;
+                    for (i++; i < WIFI_RXBUF_BYTES && gap < 4; i++) {
+                        if (b[i] == WIFI_RX_FILL) {
+                            gap++;
+                        } else {
+                            gap = 0;
+                            end = i + 1;
+                        }
+                    }
+                    if (first == WIFI_RXBUF_BYTES) first = start;
+                    if (shown++ < 6 && n < sizeof(runs))
+                        n += (unsigned)snprintf(runs + n, sizeof(runs) - n, " %u-%u", start, end);
+                }
+                const unsigned upto = at >= 44 ? at - 44 : 0;
+                for (unsigned i = first; i < upto && i < first + 48; i++) {
+                    status[sn++] = hex[b[i] >> 4];
+                    status[sn++] = hex[b[i] & 15u];
+                }
+                status[sn] = 0;
+                const int llc = at >= 6 && b[at - 6] == 0xaa && b[at - 5] == 0xaa && b[at - 4] == 0x03 &&
+                    !b[at - 3] && !b[at - 2] && !b[at - 1];
+                wlog("mode 24: EAPOL-Key frame %u read from receive buffer %u without a completion: the type at byte "
+                    "%u, %s before it; descriptor %u, key info %#x, body %u bytes; written runs%s; bytes %u to %u "
+                    "(receive status): %s\n", j->sniffed, k, at, llc ? "an LLC/SNAP header" : "no LLC/SNAP header",
+                    e[4], (unsigned)(e[5] << 8 | e[6]), body, runs, first, upto > first ? upto : first, status);
+            }
+            memcpy(j->eapol, e, 4 + body);
+            j->eapol_len = 4 + body;
+            memset(b, WIFI_RX_FILL, WIFI_RXBUF_BYTES);
+            CleanPoC_DcacheRegion((vm_offset_t)b, WIFI_RXBUF_BYTES);
+            return;
+        }
+    }
+}
+
+/*
+ * Round 115: the next item of a completion ring (0 tx, 1 rx) is all there when its words XOR to 0 and its epoch is
+ * the ring's own count from 1, modulo 253 (the shared flags ask for xorcsum; dhd_prot_d2h_sync_xorcsum): the write
+ * index can be seen before the item is. Not yet: 0, and the next look reads it again; after 25 looks it is taken as
+ * it is, and after eight of those nothing is checked any more.
+ */
+static int
+wifi_cpl_ready(unsigned k, const uint8_t *c, unsigned size)
+{
+    uint32_t x = 0;
+    if (!wifi_sta_mode) return 1;
+    for (unsigned i = 0; i < size; i += 4) x ^= wifi_le32(c + i);
+    if ((x || c[3] != (uint8_t)((1 + wifi_cpl_seq[k]) % 253)) && wifi_cpl_odd < 8) {
+        if (++wifi_cpl_torn[k] < 25) return 0;
+        wlog("mode 26: an item of the %s completion ring never came whole (type %#x, XOR %s, epoch %u for %u)%s\n",
+            k ? "rx" : "tx", c[0], x ? "not 0" : "0", c[3], (1 + wifi_cpl_seq[k]) % 253,
+            ++wifi_cpl_odd == 8 ? ": no longer checked" : "");
+    }
+    wifi_cpl_torn[k] = 0;
+    wifi_cpl_seq[k]++;
+    wifi_cpl_at[k] = (wifi_cpl_at[k] + 1) % wifi_rings[3 + k].items;
+    return 1;
+}
+
+/* What was written while nobody read (between two links) is passed over, and counted. */
+static void
+wifi_cpl_skip(unsigned k, uint32_t to)
+{
+    wifi_cpl_seq[k] += (to + wifi_rings[3 + k].items - wifi_cpl_at[k]) % wifi_rings[3 + k].items;
+    wifi_cpl_at[k] = to;
+    wifi_cpl_torn[k] = 0;
+}
+
+/*
  * One look at the rings: control completions (events, the flow ring's
  * creation), transmit and receive completions; used event and receive
  * buffers posted again, read indices given back. -1 on a failed access.
@@ -1985,7 +2226,11 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     uint64_t deadline;
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
     if (wifi_host_view(regions, info, d2h_mb, last, deadline)) return -1;
-    FlushPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    if (wifi_serving)                   /* round 110: the completion rings only, every 2 ms; buffers when read */
+        FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[2].offset,
+            wifi_rings[4].offset + (unsigned long)wifi_rings[4].items * wifi_rings[4].size - wifi_rings[2].offset);
+    else
+        FlushPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     unsigned posted = 0, reposted = 0;
     const uint32_t upto = last->d2h_count;
     if (upto - wifi_d2h_parsed >= wifi_rings[2].items) wifi_d2h_parsed = upto - (wifi_rings[2].items - 1);
@@ -1995,11 +2240,14 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         if (c[0] == 0x0e && id >= 3 && id <= 6) {
             const unsigned length = c[12] | c[13] << 8;
             wifi_events_held &= ~(1u << id);
+            if (wifi_serving) FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_host_buffer(id), 0x800u);
             if (length <= 0x800u) wifi_join_event(j, wifi_host + wifi_host_buffer(id), length);
             wifi_host_event_post((*next)++, id);
             posted++;
         } else if (c[0] == 0x04) {      /* MSG_TYPE_FLOW_RING_CREATE_CMPLT */
             wifi_join_flow_created(j, (unsigned)(c[8] | c[9] << 8));
+        } else if (c[0] == 0x06) {      /* MSG_TYPE_FLOW_RING_DELETE_CMPLT (mode 26) */
+            wifi_flow_gone = (int)(c[8] | c[9] << 8) + 1;
         } else if (c[0] == 0x0c && id >= 1 && id <= 12) {
             wifi_ioctls_held &= ~(1u << id);
         }
@@ -2022,33 +2270,64 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     if (tx_w < wifi_rings[3].items && tx_w != j->tx_seen) {
         for (; j->tx_seen != tx_w; j->tx_seen = (j->tx_seen + 1) % wifi_rings[3].items) {
             const uint8_t *c = wifi_host + wifi_rings[3].offset + wifi_rings[3].size * j->tx_seen;
+            if (!wifi_cpl_ready(0, c, wifi_rings[3].size)) break;
             if (c[0] != 0x10) continue;         /* MSG_TYPE_TX_STATUS */
+            const uint32_t id = wifi_le32(c + 4);
+            const unsigned slot = (id - 0x400u) % WIFI_TX_ITEMS;
+            if ((j->tx_busy >> slot & 1u) && j->tx_id[slot] == id) j->tx_busy &= ~(1ull << slot);
+            else j->tx_late++;
             j->tx_done++;
             if (c[8] | c[9] << 8) j->tx_bad++;
         }
-        if (wifi_tcm_set(regions, info[4] + 4, tx_w, deadline)) return -1;
+        if (wifi_tcm_set(regions, info[4] + 4, j->tx_seen, deadline)) return -1;
     }
     if (rx_w < wifi_rings[4].items && rx_w != j->rx_read) {
         for (; j->rx_read != rx_w; j->rx_read = (j->rx_read + 1) % wifi_rings[4].items) {
             const uint8_t *c = wifi_host + wifi_rings[4].offset + wifi_rings[4].size * j->rx_read;
             const uint32_t id = wifi_le32(c + 4);
-            if (c[0] != 0x12 || id < 0x100u || id >= 0x100u + WIFI_RXBUFS) continue;   /* MSG_TYPE_RX_CMPLT */
+            if (!wifi_cpl_ready(1, c, wifi_rings[4].size)) break;
+            j->rx_items++;
+            if (j->rx_described < 6) {
+                /* type, request id, status, length, offset and flags; of the frame only its EtherType */
+                const unsigned dlen = c[14] | c[15] << 8, doff = c[16] | c[17] << 8;
+                unsigned ethertype = 0;
+                if (c[0] == 0x12 && id >= 0x100u && id < 0x100u + wifi_rxbufs && dlen >= 14 &&
+                    doff + dlen <= wifi_rxbuf_len) {
+                    const uint8_t *f = wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * (id - 0x100u) + doff;
+                    ethertype = (unsigned)(f[12] << 8 | f[13]);
+                }
+                j->rx_described++;
+                wlog("mode 23: receive completion %u: type %#x id %#x status %u length %u offset %u flags %#x; "
+                    "EtherType %#x\n", j->rx_items, c[0], id, (unsigned)(c[8] | c[9] << 8), dlen, doff,
+                    (unsigned)(c[18] | c[19] << 8), ethertype);
+            }
+            if (c[0] != 0x12 || id < 0x100u || id >= 0x100u + wifi_rxbufs) continue;   /* MSG_TYPE_RX_CMPLT */
+            j->rx_cmplt++;
             const unsigned k = id - 0x100u, len = c[14] | c[15] << 8, off = c[16] | c[17] << 8;
-            if (len >= 14 && off + len <= WIFI_RXBUF_BYTES)
-                wifi_join_rx(j, wifi_host + WIFI_HOST_RXBUF + WIFI_RXBUF_BYTES * k + off, len);
+            if (wifi_serving)
+                FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k, WIFI_RXBUF_BYTES);
+            if (len >= 14 && off + len <= wifi_rxbuf_len)
+                wifi_join_rx(j, wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k + off, len);
+            const uint8_t *kind = wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k + (off + 14 <= wifi_rxbuf_len ? off : 0);
+            if (wifi_brcmfmac && (!wifi_serving || (kind[12] == 0x88 && kind[13] == 0x8e))) {
+                /* round 109: read, so filled again (the host's until it is posted) for wifi_join_sniff; while the
+                 * link is served only EAPOL frames (round 115: a later join must not find an old one) */
+                memset(wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k, WIFI_RX_FILL, WIFI_RXBUF_BYTES);
+                CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k, WIFI_RXBUF_BYTES);
+            }
             uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * (j->rx_next % wifi_rings[1].items);
-            const uint64_t pa = wifi_host_pa + WIFI_HOST_RXBUF + (uint64_t)WIFI_RXBUF_BYTES * k;
+            const uint64_t pa = wifi_host_pa + wifi_rxbuf_off + (uint64_t)WIFI_RXBUF_BYTES * k;
             memset(e, 0, wifi_rings[1].size);
             e[0] = 0x11;
             e[3] = (uint8_t)((1 + j->rx_next) % 253);
             wifi_put(e + 4, id, 4);
-            wifi_put(e + 10, WIFI_RXBUF_BYTES, 2);
+            wifi_put(e + 10, wifi_rxbuf_len, 2);
             wifi_put(e + 24, (uint32_t)pa, 4);
             wifi_put(e + 28, (uint32_t)(pa >> 32), 4);
             j->rx_next++;
             reposted++;
         }
-        if (wifi_tcm_set(regions, info[4] + 8, rx_w, deadline)) return -1;
+        if (wifi_tcm_set(regions, info[4] + 8, j->rx_read, deadline)) return -1;
     }
     if (reposted) {
         const unsigned w = j->rx_next % wifi_rings[1].items;
@@ -2077,7 +2356,7 @@ wifi_join_flow(struct wifi_region *regions, const uint32_t *info, unsigned *next
     wifi_put(e + 4, 0x300u, 4);
     memcpy(e + 8, j->aa, 6);
     memcpy(e + 14, j->spa, 6);
-    e[20] = 7;                                  /* tid */
+    e[20] = (uint8_t)wifi_tid;                  /* tid */
     wifi_put(e + 22, 2, 2);                     /* flow_ring_id */
     wifi_put(e + 28, WIFI_TX_ITEMS, 2);
     wifi_put(e + 30, WIFI_TX_ITEM, 2);
@@ -2090,8 +2369,44 @@ wifi_join_flow(struct wifi_region *regions, const uint32_t *info, unsigned *next
         wifi_tcm_set(regions, info[1], windex, deadline) ||
         wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | windex, deadline)) return -1;
     j->flow_asked = 1;
-    wlog("mode 23: flow ring 2 asked for (%u items of %u bytes, tid 7), write index %u\n", WIFI_TX_ITEMS,
-        WIFI_TX_ITEM, windex);
+    wlog("mode 23: flow ring 2 asked for (%u items of %u bytes, tid %u), write index %u\n", WIFI_TX_ITEMS,
+        WIFI_TX_ITEM, wifi_tid, windex);
+    return 0;
+}
+
+/*
+ * Mode 26: flow ring 2 deleted after a link ends, so that the next join can create it again
+ * (MSG_TYPE_FLOW_RING_DELETE, tx_flowring_delete_request_t: flow_ring_id at 8, reason at 10, as
+ * dhd_prot_flow_ring_delete). Its completion (0x06) is waited for up to 1 s.
+ */
+static int
+wifi_join_flow_delete(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, struct wifi_join_state *j)
+{
+    uint64_t deadline;
+    const unsigned item = (*next)++, windex = (item + 1) % wifi_rings[0].items;
+    uint8_t *e = wifi_host + wifi_rings[0].offset + wifi_rings[0].size * (item % wifi_rings[0].items);
+    memset(e, 0, wifi_rings[0].size);
+    e[0] = 0x05;                                /* MSG_TYPE_FLOW_RING_DELETE */
+    e[3] = (uint8_t)((254 + item) % 253);
+    wifi_put(e + 4, 0x301u, 4);
+    wifi_put(e + 8, 2, 2);                      /* flow_ring_id */
+    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[0].offset,
+        (unsigned long)wifi_rings[0].items * wifi_rings[0].size);
+    wifi_flow_gone = 0;
+    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+    if (wifi_tcm_set(regions, info[1], windex, deadline) ||
+        wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | windex, deadline)) return -1;
+    unsigned waited = 0;
+    for (; waited < 1000 && !wifi_flow_gone; waited += 20) {
+        if (wifi_join_look(regions, info, d2h_mb, last, next, j)) return -1;
+        if (!wifi_flow_gone) delay_for_interval(20, NSEC_PER_MSEC);
+    }
+    if (wifi_flow_gone)
+        wlog("mode 26: flow ring 2 deleted: status %d\n", wifi_flow_gone - 1);
+    else
+        wlog("mode 26: flow ring 2 delete not answered within %u ms\n", waited);
+    j->flow_ok = 0;
     return 0;
 }
 
@@ -2102,11 +2417,11 @@ wifi_join_send(struct wifi_region *regions, const uint32_t *info, struct wifi_jo
     unsigned ethertype, const uint8_t *payload, unsigned len)
 {
     uint64_t deadline;
-    if (!j->flow_ok || len > WIFI_TXBUF_BYTES) return 1;
-    const unsigned slot = j->tx_w % WIFI_TX_ITEMS, buffer = j->tx_w % WIFI_TXBUFS;
+    if (!j->flow_ok || len > wifi_txbuf_bytes) return 1;
+    const unsigned slot = j->tx_w % WIFI_TX_ITEMS, buffer = j->tx_w % wifi_txbufs;
     uint8_t *e = wifi_host + WIFI_HOST_TXRING + WIFI_TX_ITEM * slot;
-    uint8_t *b = wifi_host + WIFI_HOST_TXBUF + WIFI_TXBUF_BYTES * buffer;
-    const uint64_t pa = wifi_host_pa + WIFI_HOST_TXBUF + (uint64_t)WIFI_TXBUF_BYTES * buffer;
+    uint8_t *b = wifi_host + wifi_txbuf_off + wifi_txbuf_bytes * buffer;
+    const uint64_t pa = wifi_host_pa + wifi_txbuf_off + (uint64_t)wifi_txbuf_bytes * buffer;
     memcpy(b, payload, len);
     memset(e, 0, WIFI_TX_ITEM);
     e[0] = 0x0f;                                /* MSG_TYPE_TX_POST */
@@ -2116,13 +2431,15 @@ wifi_join_send(struct wifi_region *regions, const uint32_t *info, struct wifi_jo
     memcpy(e + 14, j->spa, 6);
     e[20] = (uint8_t)(ethertype >> 8);
     e[21] = (uint8_t)ethertype;
-    e[22] = (uint8_t)(0x01u | 7u << 5);         /* an 802.3 frame, priority 7 */
+    e[22] = (uint8_t)(0x01u | wifi_tid << 5);   /* an 802.3 frame, the flow ring's priority */
     e[23] = 1;                                  /* one segment */
     wifi_put(e + 32, (uint32_t)pa, 4);
     wifi_put(e + 36, (uint32_t)(pa >> 32), 4);
     wifi_put(e + 42, len, 2);
     CleanPoC_DcacheRegion((vm_offset_t)b, len);
     CleanPoC_DcacheRegion((vm_offset_t)e, WIFI_TX_ITEM);
+    j->tx_id[slot] = 0x400u + j->tx_w;
+    j->tx_busy |= 1ull << slot;
     j->tx_w++;
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
     if (wifi_tcm_set(regions, info[1] + 8, j->tx_w % WIFI_TX_ITEMS, deadline) ||
@@ -2261,6 +2578,56 @@ wifi_join_handshake(struct wifi_region *regions, const uint32_t *info, struct wi
             "bytes, key id %u; message 4 %s\n", j->gtk_len, j->gtk_id, r == 0 ? "sent" : "not sent");
         return 0;
     }
+    if (!(ki & 0x0008u) && (ki & 0x0080u) && (ki & 0x0100u) && (ki & 0x0200u) && (ki & 0x1000u) && j->keyed) {
+        /* Round 110: the group key handshake, while the link is served. Message 1 carries the network's new
+         * group key wrapped with the KEK, under the KCK's MIC and a replay counter above the last; message 2
+         * answers, and the key is set by wifi_service. */
+        j->group_msgs++;
+        uint8_t check[16], plain[248];
+        unsigned found = 0;
+        wifi_eapol_mic(j->ptk, f, 4 + body, check);
+        const int mic_ok = !memcmp(check, f + 81, 16) && memcmp(f + 9, j->replay, 8) > 0;
+        memset(check, 0, sizeof(check));
+        memset(plain, 0, sizeof(plain));
+        if (mic_ok && kdl >= 24 && kdl % 8 == 0 && kdl <= 256 &&
+            b2l_aes_unwrap(j->ptk + 16, f + 99, kdl / 8 - 1, plain)) {
+            for (unsigned p = 0; p + 2 <= kdl - 8; p += 2u + plain[p + 1]) {
+                const unsigned t = plain[p], l = plain[p + 1];
+                if (p + 2 + l > kdl - 8) break;
+                if (t == 0xdd && l >= 6 + 16 && l - 6 <= 32 && plain[p + 2] == 0 && plain[p + 3] == 0x0f &&
+                    plain[p + 4] == 0xac && plain[p + 5] == 1) {
+                    j->gtk_id = plain[p + 6] & 3u;
+                    j->gtk_len = l - 6;
+                    memcpy(j->gtk, plain + p + 8, j->gtk_len);
+                    found = 1;
+                }
+            }
+        }
+        memset(plain, 0, sizeof(plain));
+        if (!found) {
+            if (j->group_bad++ < 4)
+                wlog("mode 25: a group key message did not check (MIC, replay counter or key data): ignored\n");
+            return 0;
+        }
+        memcpy(j->gtk_rsc, f + 65, 8);
+        memcpy(j->replay, f + 9, 8);
+        uint8_t m[4 + 95];
+        memset(m, 0, sizeof(m));
+        m[0] = 1;
+        m[1] = 3;
+        m[3] = 95;
+        m[4] = 2;
+        m[5] = 0x03;                            /* key info: HMAC-SHA1/AES, MIC, secure; a group message */
+        m[6] = 0x02;
+        memcpy(m + 9, j->replay, 8);
+        wifi_eapol_mic(j->ptk, m, sizeof(m), m + 81);
+        const int r = wifi_join_send(regions, info, j, j->aa, 0x888eu, m, sizeof(m));
+        if (r < 0) return -1;
+        j->gtk_pending = 1;
+        wlog("mode 25: group key message 1 received, its MIC verified; group key of %u bytes, key id %u; message 2 "
+            "%s\n", j->gtk_len, j->gtk_id, r == 0 ? "sent" : "not sent");
+        return 0;
+    }
     j->eapol_other++;
     return 0;
 }
@@ -2312,6 +2679,351 @@ wifi_join_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
         WIFI_HOST_IOVAR_IN + in_off, &answer, &bytes, status);
 }
 
+/*
+ * Round 108. Boot 107 (5 GHz): the firmware counted four data frames of 113
+ * bytes as received (rxframe 4, rxbyte 452 = 4 x (Ethernet 14 + EAPOL 99),
+ * the network's four copies of message 1) with wsec_restrict 0 and
+ * eap_restrict 1, and still the host read no rx completion. Mode 24 fills
+ * the receive buffers with 0xa5 before posting them; before and after the
+ * join the host looks whether the device wrote into any of them, and whether
+ * anything is in the rx completion ring. Written without a completion: the
+ * frames cross the bus and only their completion is missing. Nothing
+ * written: they stop inside the device. Only counts and offsets are logged,
+ * never the bytes (they hold addresses).
+ */
+static void
+wifi_rx_scan(const char *when)
+{
+    unsigned written = 0, eapol = 0, items = 0, first_item = 0, first_type = 0;
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off, (unsigned long)wifi_rxbufs * WIFI_RXBUF_BYTES);
+    for (unsigned k = 0; k < wifi_rxbufs; k++) {
+        const uint8_t *b = wifi_host + wifi_rxbuf_off + (size_t)WIFI_RXBUF_BYTES * k;
+        unsigned first = WIFI_RXBUF_BYTES, end = 0, differ = 0, type_at = WIFI_RXBUF_BYTES;
+        for (unsigned i = 0; i < WIFI_RXBUF_BYTES; i++) {
+            if (b[i] == WIFI_RX_FILL) continue;
+            if (first == WIFI_RXBUF_BYTES) first = i;
+            end = i + 1;
+            differ++;
+        }
+        if (!differ) continue;
+        for (unsigned i = first; i + 1 < end; i++) {
+            if (b[i] == 0x88 && b[i + 1] == 0x8e) {
+                type_at = i;
+                break;
+            }
+        }
+        eapol += type_at < WIFI_RXBUF_BYTES;
+        if (written++ < 4) {
+            if (type_at < WIFI_RXBUF_BYTES)
+                wlog("mode 24: %s: receive buffer %u written at bytes %u to %u (%u differ from the fill); the EAPOL "
+                    "type at byte %u\n", when, k, first, end, differ, type_at);
+            else
+                wlog("mode 24: %s: receive buffer %u written at bytes %u to %u (%u differ from the fill); no EAPOL "
+                    "type\n", when, k, first, end, differ);
+        }
+    }
+    FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[4].offset,
+        (unsigned long)wifi_rings[4].items * wifi_rings[4].size);
+    for (unsigned k = 0; k < wifi_rings[4].items; k++) {
+        const uint8_t *e = wifi_host + wifi_rings[4].offset + wifi_rings[4].size * k;
+        unsigned any = 0;
+        for (unsigned i = 0; i < wifi_rings[4].size; i++) any |= e[i];
+        if (!any) continue;
+        if (!items++) {
+            first_item = k;
+            first_type = e[0];
+        }
+    }
+    wlog("mode 24: %s: the device wrote into %u of the %u receive buffers (%u with the EAPOL type 0x888e); rx "
+        "completion ring: %u items not zero (the first at %u, type %#x)\n", when, written, wifi_rxbufs, eapol, items,
+        first_item, first_type);
+}
+
+/*
+ * Round 101: boots 99 and 100 joined (link up, every receive buffer taken)
+ * and received nothing before the network gave up (reason 15). The
+ * firmware's own counters ("counters": wl_cnt_info_t, a version and a
+ * length, then xtlvs of an id, a length and 32-bit counts) say whether the
+ * radio heard the network's frames and where they were dropped. Numbers
+ * only: no name or address is in them.
+ */
+static void
+wifi_join_counters(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, const char *when)
+{
+    const uint8_t *answer = NULL;
+    unsigned bytes = 0;
+    int status = 0;
+    int r = wifi_host_repost(regions, info, last, *next, 11);
+    if (r < 0) return;
+    *next += (unsigned)r;
+    r = wifi_host_var(regions, info, d2h_mb, last, "mode 24", (*next)++, 262, "counters", NULL, 0, 2048,
+        WIFI_HOST_IOVAR_IN + 0x600u, &answer, &bytes, &status);
+    if (r || status || bytes < 4 || answer == NULL) {
+        wlog("mode 24: counters %s: no answer (%d, status %d, %u bytes)\n", when, r, status, bytes);
+        return;
+    }
+    const unsigned version = (unsigned)answer[0] | (unsigned)answer[1] << 8;
+    const unsigned datalen = (unsigned)answer[2] | (unsigned)answer[3] << 8;
+    const unsigned end = 4 + datalen < bytes ? 4 + datalen : bytes;
+    wlog("mode 24: counters %s: version %u, %u bytes of data, %u in the answer\n", when, version, datalen, bytes);
+    for (unsigned at = 4, n = 0; at + 4 <= end && n < 16; n++) {
+        const unsigned id = (unsigned)answer[at] | (unsigned)answer[at + 1] << 8;
+        const unsigned len = (unsigned)answer[at + 2] | (unsigned)answer[at + 3] << 8;
+        if (at + 4 + len > end) {
+            wlog("mode 24: counters %s: xtlv %#x of %u bytes runs past the answer\n", when, id, len);
+            break;
+        }
+        wlog("mode 24: counters %s: xtlv %#x, %u bytes\n", when, id, len);
+        for (unsigned w = 0; w < len / 4 && w < 64; w += 16) {
+            char line[16 * 11 + 1];
+            size_t o = 0;
+            line[0] = 0;
+            for (unsigned k = w; k < w + 16 && k < len / 4 && o < sizeof(line); k++)
+                o += (size_t)snprintf(line + o, sizeof(line) - o, " %u", wifi_le32(answer + at + 4 + 4 * k));
+            wlog("mode 24: counters %s: xtlv %#x words from %u:%s\n", when, id, w, line);
+        }
+        at += 4 + ((len + 3) & ~3u);
+    }
+}
+
+/*
+ * Round 105: boot 104 posted 1670-byte buffers and rxnobuf rose from 4 to 24:
+ * the firmware takes the receive buffers but its receive path stalls. Its own
+ * account ("dump", a text, by name: packet pools, the PCIe bus), as lines of
+ * text. A line is logged only when it holds no address (two hex digits on
+ * each side of a colon) and not the network's name; 24 lines a dump at most.
+ */
+static int
+wifi_hexdigit(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static int
+wifi_text_private(const char *line, unsigned n, const uint8_t *name, unsigned name_len)
+{
+    for (unsigned i = 2; i + 2 < n; i++) {
+        if (line[i] == ':' && wifi_hexdigit(line[i - 1]) && wifi_hexdigit(line[i - 2]) &&
+            wifi_hexdigit(line[i + 1]) && wifi_hexdigit(line[i + 2]))
+            return 1;
+    }
+    for (unsigned i = 0; name_len >= 3 && i + name_len <= n; i++) {
+        unsigned k = 0;
+        while (k < name_len && wifi_lower((uint8_t)line[i + k]) == wifi_lower(name[k])) k++;
+        if (k == name_len) return 1;
+    }
+    return 0;
+}
+
+static void
+wifi_join_dump(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, const char *what, const uint8_t *name, unsigned name_len)
+{
+    const uint8_t *answer = NULL;
+    unsigned bytes = 0;
+    int status = 0;
+    uint8_t arg[16];
+    const unsigned alen = (unsigned)strlen(what) + 1;
+    if (alen > sizeof(arg)) return;
+    memset(arg, 0, sizeof(arg));
+    memcpy(arg, what, alen);
+    int r = wifi_host_repost(regions, info, last, *next, 11);
+    if (r < 0) return;
+    *next += (unsigned)r;
+    r = wifi_host_var(regions, info, d2h_mb, last, "mode 24", (*next)++, 262, "dump", arg, alen, 2048,
+        WIFI_HOST_IOVAR_IN + 0x600u, &answer, &bytes, &status);
+    if (r || status || answer == NULL) {
+        wlog("mode 24: dump %s: no answer (%d, status %d, %u bytes)\n", what, r, status, bytes);
+        return;
+    }
+    unsigned lines = 0, hidden = 0, start = 0;
+    for (unsigned i = 0; i <= bytes && lines < 24; i++) {
+        if (i == bytes || answer[i] == '\n' || answer[i] == 0) {
+            char line[161];
+            unsigned n = 0;
+            for (unsigned k = start; k < i && n + 1 < sizeof(line); k++)
+                line[n++] = answer[k] >= 0x20 && answer[k] <= 0x7e ? (char)answer[k] : ' ';
+            line[n] = 0;
+            if (n > 0) {
+                if (wifi_text_private(line, n, name, name_len)) {
+                    hidden++;
+                } else {
+                    wlog("mode 24: dump %s: %s\n", what, line);
+                    lines++;
+                }
+            }
+            if (i < bytes && answer[i] == 0) break;
+            start = i + 1;
+        }
+    }
+    wlog("mode 24: dump %s: %u lines logged, %u held back (an address or the name), %u bytes\n", what, lines,
+        hidden, bytes);
+}
+
+/*
+ * Round 115: frames wait for a completion and none came for half a second. The firmware's read index of flow ring 2
+ * says whether it took them: if it took them all, what still waits is given up on and its slots are used again (1);
+ * if not, they stay its own (0). Half a second is longer than a frame lives in the radio's queue.
+ */
+static int
+wifi_tx_unanswered(struct wifi_region *regions, const uint32_t *info, const struct wifi_host_view *last,
+    struct wifi_join_state *j)
+{
+    uint64_t deadline;
+    uint32_t taken = 0;
+    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+    if (wifi_bp_read(regions, info[2] + 8, &taken, deadline)) return -1;
+    const unsigned waiting = (unsigned)__builtin_popcountll(j->tx_busy);
+    const int all = taken == j->tx_w % WIFI_TX_ITEMS;
+    if (j->tx_stalls++ < 12 || j->tx_stalls % 500 == 0)
+        wlog("mode 26: no transmit completion for 500 ms with %u frames waiting (%u completed, %u given up on before, "
+            "%u not expected): flow ring read %u of %u, tx completions read %u of %u; %s\n", waiting, j->tx_done,
+            j->tx_lost, j->tx_late, taken, j->tx_w % WIFI_TX_ITEMS, j->tx_seen, last->d2h_write[1],
+            all ? "their slots are used again" : "the firmware has not taken them");
+    if (all) {
+        j->tx_lost += waiting;
+        j->tx_busy = 0;
+    }
+    return all;
+}
+
+/*
+ * Round 110, mode 25: the link stays. Boot 109 joined (message 1 read from
+ * the receive buffers), set both keys and got a DHCP offer with a normal
+ * completion; mode 24 then leaves. Mode 25 skips that test and hands the
+ * link to iOS: en0 (bsd/net/b2l_net.c, shown as wired Ethernet) is made and
+ * its link set up, and this thread serves the rings for as long as the
+ * network keeps us. Every received frame but EAPOL goes up to en0; every
+ * frame the stack queued on en0 goes out on flow ring 2 (64 buffers of 2 KiB,
+ * at most 63 in flight); a group key message from the network is answered
+ * and its key set; multicast passes ("allmulti", for IPv6 and mDNS). The
+ * rings are looked at every 2 ms while frames move and every 10 ms after 100
+ * quiet looks, and only the completion rings and what they point to are made
+ * coherent (not the whole MiB). Every 60 s the counts are logged, the rings'
+ * and en0's (b2l_net_report: frames and bytes each way, how many ARP, DHCP,
+ * DNS and TCP connections, how many addresses); never an address or a name.
+ * A deauthentication, a disassociation or the link going down ends it, with
+ * en0's link down. Roaming, rejoining and power save are later steps.
+ */
+static int
+wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, struct wifi_join_state *j, const struct wifi_scan *s)
+{
+    static uint8_t frame[1536];
+    static const uint8_t none[6] = { 0 };
+    uint8_t one[4];
+    int status = 0, r;
+    wifi_put(one, 1, 4);
+    r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "allmulti", one, 4, 0x400u, &status);
+    if (r) return r < 0 ? -1 : 0;
+    wlog("mode 25: allmulti 1 (multicast passes, for IPv6 and mDNS): status %d\n", status);
+    if (wifi_sta_mode) {
+        /* Round 115: WLC_SET_PM 0, the radio always listens (ios-b1lte's setting too); saving power is a later step. */
+        wifi_put(one, 0, 4);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 86, "WLC_SET_PM", one, 4, 0x400u, &status);
+        if (r) return r < 0 ? -1 : 0;
+        wlog("mode 26: the radio's power saving off (WLC_SET_PM 0): status %d\n", status);
+    }
+    if (b2l_net_attach(j->spa)) {
+        wlog("mode 25: en0 could not be made; the link is not served\n");
+        return 0;
+    }
+    wifi_serving = 1;
+    b2l_net_link(1);
+    wlog("mode 25: en0 is up: the link is iOS's now (shown as %s)\n", wifi_sta_mode ? "Wi-Fi" : "wired Ethernet");
+    if (wifi_sta_mode) {
+        /* Mode 26: the join iOS asked for is done; its answer goes back now, the link served after it. */
+        wifi_sta_answered = 1;
+        b2l_wifi_sta_joined(j->aa, s->target_ssid, s->target_ssid_len, s->target_chanspec & 0xffu, s->target_rssi);
+    }
+    unsigned ms = 0, reported = 0, idle = 0, sent = 0, unsent = 0, asked = 0, quiet = 0, stuck = 0, step = 0;
+    const unsigned rx_start = j->rx_cmplt;
+    for (;;) {
+        const unsigned rx_before = j->rx_cmplt, tx_before = j->tx_w, done_before = j->tx_done;
+        r = wifi_join_look(regions, info, d2h_mb, last, next, j);
+        if (r) break;
+        quiet = j->tx_done != done_before || !j->tx_busy ? 0 : quiet + step;
+        if (!quiet) {
+            stuck = 0;
+        } else if (quiet >= 500) {
+            r = wifi_tx_unanswered(regions, info, last, j);
+            if (r < 0) break;
+            quiet = 0;
+            stuck = r ? 0 : stuck + 1;
+            r = 0;
+            if (stuck >= 20) break;     /* 10 s: the firmware takes nothing; the link is given up, then joined again */
+        }
+        if (j->eapol_len) {
+            r = wifi_join_handshake(regions, info, j);
+            j->eapol_len = 0;
+            if (r) break;
+        }
+        if (j->gtk_pending) {
+            j->gtk_pending = 0;
+            if (j->gtk_len == 32) {             /* TKIP: the two MIC keys change places for a station */
+                uint8_t t[8];
+                memcpy(t, j->gtk + 24, 8);
+                memcpy(j->gtk + 24, j->gtk + 16, 8);
+                memcpy(j->gtk + 16, t, 8);
+                memset(t, 0, sizeof(t));
+            }
+            r = wifi_join_key(regions, info, d2h_mb, last, next, j->gtk_id, j->gtk, j->gtk_len,
+                j->gtk_len == 32 ? 2 : 4, 0, j->gtk_rsc, none, &status);
+            if (r) break;
+            j->group_keys++;
+            wlog("mode 25: group key (id %u, %u bytes) set: status %d\n", j->gtk_id, j->gtk_len, status);
+        }
+        if (j->deauth || j->link == -1) break;
+        if (wifi_sta_mode && b2l_wifi_sta_pending()) {
+            asked = 1;                  /* mode 26: iOS asks for something else (a leave, another network, off) */
+            break;
+        }
+        while ((unsigned)__builtin_popcountll(j->tx_busy) < wifi_txbufs - 1 &&
+            !(j->tx_busy >> (j->tx_w % WIFI_TX_ITEMS) & 1u)) {
+            const unsigned len = b2l_net_dequeue(frame, sizeof(frame));
+            if (len < 14) break;
+            const int sr = wifi_join_send(regions, info, j, frame, (unsigned)(frame[12] << 8 | frame[13]), frame + 14,
+                len - 14);
+            if (sr < 0) {
+                r = -1;
+                break;
+            }
+            if (sr) unsent++;
+            else sent++;
+        }
+        if (r) break;
+        idle = j->rx_cmplt != rx_before || j->tx_w != tx_before ? 0 : idle + 1;
+        step = idle < 100 ? 2 : 10;
+        delay_for_interval(step, NSEC_PER_MSEC);
+        ms += step;
+        if (ms - reported >= 60000) {
+            reported = ms;
+            wlog("mode 25: after about %u s: %u frames received, %u sent (%u not sent, %u in flight, %u completed, %u "
+                "given up on, %u completions not ok); group keys renewed %u\n", ms / 1000, j->rx_cmplt - rx_start, sent,
+                unsent, (unsigned)__builtin_popcountll(j->tx_busy), j->tx_done, j->tx_lost, j->tx_bad, j->group_keys);
+            b2l_net_report();
+        }
+    }
+    wifi_serving = 0;
+    b2l_net_link(0);
+    if (wifi_sta_mode) wifi_sta_lost = asked ? 0 : r ? WIFI_EIO : WIFI_ECONNRESET;
+    if (r)
+        wlog("mode 25: the service stopped after about %u s: a ring access failed\n", ms / 1000);
+    else if (asked)
+        wlog("mode 26: the link was left after about %u s, as iOS asked; %u frames received, %u sent; group keys "
+            "renewed %u\n", ms / 1000, j->rx_cmplt - rx_start, sent, j->group_keys);
+    else if (stuck >= 20)
+        wlog("mode 26: the link is given up after about %u s: the firmware takes no more frames; %u frames received, "
+            "%u sent\n", ms / 1000, j->rx_cmplt - rx_start, sent);
+    else
+        wlog("mode 25: the link ended after about %u s: %s (reason %u); %u frames received, %u sent; group keys "
+            "renewed %u\n", ms / 1000, j->deauth ? "the network let us go" : "the link went down",
+            j->deauth ? (unsigned)j->deauth - 1 : 0, j->rx_cmplt - rx_start, sent, j->group_keys);
+    b2l_net_report();
+    return r < 0 ? -1 : 0;
+}
+
 /* An IPv4 header's checksum. */
 static unsigned
 wifi_ip_sum(const uint8_t *h, unsigned n)
@@ -2320,6 +3032,34 @@ wifi_ip_sum(const uint8_t *h, unsigned n)
     for (unsigned i = 0; i + 1 < n; i += 2) sum += (uint32_t)(h[i] << 8 | h[i + 1]);
     while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
     return ~sum & 0xffffu;
+}
+
+/*
+ * Leave as a station leaves: WLC_DISASSOC with reason 3 (deauthenticated, leaving). Round 115, mode 26: also when the
+ * network let us go, as DHD does: the firmware keeps the network and tries to join it again by itself (boot 114: its
+ * own reassociation ran into our next join). Then, in mode 26, flow ring 2 goes.
+ */
+static int
+wifi_join_end(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, struct wifi_join_state *j)
+{
+    int status = 0, r;
+    if ((j->set_ssid == 1 && !j->deauth) || (wifi_sta_mode && (j->set_ssid == 1 || j->link || j->deauth))) {
+        uint8_t scb[12];
+        memset(scb, 0, sizeof(scb));
+        wifi_put(scb, 3, 4);
+        memcpy(scb + 4, j->aa, 6);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 52, "WLC_DISASSOC", scb, sizeof(scb), 0x400u, &status);
+        if (r) return r;
+        for (unsigned waited = 0; waited < 1000 && j->link != -1; waited += 20) {
+            r = wifi_join_look(regions, info, d2h_mb, last, next, j);
+            if (r) return r;
+            delay_for_interval(20, NSEC_PER_MSEC);
+        }
+        wlog("mode 23: WLC_DISASSOC: status %d; link %s\n", status, j->link == -1 ? "down" : "not reported down");
+    }
+    if (wifi_sta_mode && j->flow_asked) return wifi_join_flow_delete(regions, info, d2h_mb, last, next, j);
+    return 0;
 }
 
 static int
@@ -2332,11 +3072,13 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         wlog("mode 23: no join record in the private attachment; no join\n");
         return 0;
     }
+    wifi_sta_error = WIFI_EIO;
     if (!wifi_rx_ready) {
         wlog("mode 23: the receive path is not ready (mode 22); no join\n");
         return 0;
     }
     if (!s->target) {
+        wifi_sta_error = WIFI_ENOENT;
         if (s->directed)
             wlog("mode 23: the network the private record names was not heard, not even asked by name; no join\n");
         else
@@ -2379,8 +3121,12 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         (caps & 0x40u) ? "required" : (caps & 0x80u) ? "capable" : "off");
     if (!rsn || !ccmp || !psk || (group != 4 && group != 2) || (caps & 0x40u)) {
         wlog("mode 23: not a WPA2-PSK network with CCMP that lets a station go without PMF; no join\n");
+        wifi_sta_error = WIFI_EOPNOTSUPP;
         return 0;
     }
+    /* Round 115: each setting waited 2 s for its answer, which came in 20 ms: a join took 35 s, and after WLC_SET_SSID
+     * the network's message 1 waited so long that it had let us go before message 2 went out (boot 114, join 2). */
+    wifi_quick = wifi_sta_mode != 0;
     /* The PMK: 64 hex digits as they are, else PBKDF2 of the passphrase with the name. */
     uint8_t ssid[32], pass[64];
     const unsigned sl = s->target_ssid_len, pl = wifi_join[9];
@@ -2413,12 +3159,18 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     j.ie[7] = (uint8_t)group;
     j.ie_len = sizeof(base);
     j.group = group;
-    /* The firmware's security, as brcmfmac sets it for a host supplicant. */
-    static const struct { unsigned cmd; const char *name; } sets[5] = {
+    /* The firmware's security, as brcmfmac sets it for a host supplicant.
+     * Round 116 (boot 115): "roam_off" 1. After 46 s the firmware moved by
+     * itself to another access point of the same network (event 9, a
+     * reassociation); the new one's message 1 came from another address, was
+     * not taken for ours, and the network let us go (reason 15). The firmware
+     * no longer moves on its own: a lost link is joined again by iOS. */
+    static const struct { unsigned cmd; const char *name; } sets[6] = {
         { 20, "WLC_SET_INFRA" }, { 22, "WLC_SET_AUTH" }, { 263, "wsec" }, { 263, "wpa_auth" }, { 263, "mfp" },
+        { 263, "roam_off" },
     };
-    const uint32_t values[5] = { 1, 0, group == 2 ? 6u : 4u, 0x80u, 0 };
-    for (unsigned i = 0; i < 5; i++) {
+    const uint32_t values[6] = { 1, 0, group == 2 ? 6u : 4u, 0x80u, 0, 1 };
+    for (unsigned i = 0; i < 6; i++) {
         uint8_t v[4];
         wifi_put(v, values[i], 4);
         r = wifi_join_set(regions, info, d2h_mb, last, next, sets[i].cmd, sets[i].name, v, 4, 0x400u, &status);
@@ -2428,19 +3180,39 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "wpaie", j.ie, j.ie_len, 0x400u, &status);
     if (r) goto out;
     wlog("mode 23: wpaie (our RSN element, %u bytes): status %d\n", j.ie_len, status);
+    if (wifi_band_pref)
+        wlog("mode 24: band preference b2l_wifi_band=%u: the network chosen is on %s\n", wifi_band_pref,
+            (wifi_band_pref == 5) == ((s->target_chanspec & 0xff) > 14) ? "that band" : "the other band (none heard on it)");
+    /* Rounds 103-104 set msglevel; the firmware answered -14, then -37: dropped. */
+    /* Round 102: boot 101's counters after the join had 4 data frames, all
+     * "undecryptable" (likely the network's four copies of message 1); the
+     * same counters before the join tell what the join itself brought. */
+    if (wifi_brcmfmac && !wifi_sta_mode) {
+        wifi_join_counters(regions, info, d2h_mb, last, next, "before the join");
+        wifi_rx_scan("before the join");
+    }
     /* The join: brcmf_join_params, the name, the network's address and its channel. */
     uint8_t join[52];
-    memset(join, 0, sizeof(join));
-    wifi_put(join, sl, 4);
-    memcpy(join + 4, ssid, sl);
-    memcpy(join + 36, j.aa, 6);
-    wifi_put(join + 44, 1, 4);
-    wifi_put(join + 48, s->target_chanspec, 2);
+    unsigned waited = 0, tries = 0, msg2_at = 0;
     memset(ssid, 0, sizeof(ssid));
     j.rx_read = last->d2h_write[2] < wifi_rings[4].items ? last->d2h_write[2] : 0;
     j.tx_seen = last->d2h_write[1] < wifi_rings[3].items ? last->d2h_write[1] : 0;
-    j.rx_next = WIFI_RXBUFS;
+    wifi_cpl_skip(0, j.tx_seen);
+    wifi_cpl_skip(1, j.rx_read);
+    j.rx_next = wifi_rx_posted ? wifi_rx_posted : wifi_rxbufs;      /* mode 26: where the last join left the ring */
     wifi_joining = &j;
+again:
+    /* Round 115, mode 26: up to three tries, the first on the channel the scan heard the network on, the others on
+     * all of them (boot 114, joins 3 and 4: SET_SSID status 3, no network, though just heard). */
+    tries++;
+    memset(join, 0, sizeof(join));
+    wifi_put(join, sl, 4);
+    memcpy(join + 4, s->target_ssid, sl);
+    memcpy(join + 36, j.aa, 6);
+    if (tries == 1) {
+        wifi_put(join + 44, 1, 4);
+        wifi_put(join + 48, s->target_chanspec, 2);
+    }
     r = wifi_join_set(regions, info, d2h_mb, last, next, 26, "WLC_SET_SSID", join, sizeof(join), 0x600u, &status);
     memset(join, 0, sizeof(join));
     memset(wifi_host + WIFI_HOST_IOVAR_IN + 0x600u, 0, 0x200u);     /* the name leaves the DMA input too */
@@ -2449,8 +3221,8 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     wlog("mode 23: WLC_SET_SSID (the name, address and channel; none logged): status %d\n", status);
     if (status) goto out;
     /* Up to 10 s: association, the flow ring, the 4-way handshake as its messages come. */
-    unsigned waited = 0;
-    for (; waited < 10000; waited += 20) {
+    msg2_at = 0;
+    for (waited = 0; waited < 10000; waited += 20) {
         r = wifi_join_look(regions, info, d2h_mb, last, next, &j);
         if (r) goto out;
         if (j.link == 1 && !j.flow_asked) {
@@ -2463,13 +3235,27 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             if (!j.flow_ok) break;
             j.flow_done = 2;
         }
+        if (wifi_brcmfmac && j.flow_ok && !j.eapol_len && (!wifi_hostcap || waited - msg2_at >= 600))
+            wifi_join_sniff(&j);                /* round 109: frames written without a completion */
         if (j.eapol_len && j.flow_ok) {
             r = wifi_join_handshake(regions, info, &j);
             j.eapol_len = 0;
             if (r) goto out;
+            if (j.msg2 && !msg2_at) msg2_at = waited;
         }
         if (j.msg4 && j.tx_done >= j.msg4_tx) break;
         if (j.deauth || j.set_ssid > 1 || j.link == -1) break;
+        if (waited % 500 == 0 && waited <= 6000) {
+            /* boot 97: what the rings do while the network should be sending message 1 */
+            uint32_t rx_taken = 0;
+            uint64_t now_deadline;
+            clock_interval_to_deadline(2000, NSEC_PER_MSEC, &now_deadline);
+            if (wifi_bp_read(regions, info[2] + 4, &rx_taken, now_deadline)) goto out;
+            wlog("mode 23: at %u ms: link %s; completion writes %u %u %u; receive buffers taken %u of %u posted; "
+                "receive completions read %u (%u of them frames)\n", waited, j.link == 1 ? "up" : j.link ? "down" :
+                "not reported", last->d2h_write[0], last->d2h_write[1], last->d2h_write[2], rx_taken,
+                j.rx_next % wifi_rings[1].items, j.rx_items, j.rx_cmplt);
+        }
         delay_for_interval(20, NSEC_PER_MSEC);
     }
     wlog("mode 23: after %u ms: SET_SSID %s, link %s; 4-way messages 1 x%u, 2 x%u, 3 x%u (MIC failures %u), "
@@ -2477,6 +3263,36 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         j.set_ssid == 1 ? "succeeded" : j.set_ssid ? "failed" : "not reported", j.link == 1 ? "up" :
         j.link ? "down" : "not reported", j.msg1, j.msg2, j.msg3, j.mic_bad, j.msg4, j.tx_done, j.tx_bad,
         j.eapol_other, j.events, j.deauth ? "the network let us go" : "still associated");
+    /*
+     * Mode 26: a join that ends here is answered so: no message 3 in the half second after our message 2, or a bad
+     * MIC, is a wrong passphrase. Let go sooner than that, the network had stopped waiting for us (round 115).
+     */
+    const int refused = j.mic_bad || (j.msg1 && !j.msg3 && waited >= msg2_at + 500);
+    wifi_sta_error = j.msg4 && !j.deauth ? WIFI_EIO : refused ? WIFI_EAUTH : WIFI_ETIMEDOUT;
+    if (wifi_sta_mode && tries < 3 && !refused && !(j.msg4 && !j.deauth)) {
+        wlog("mode 26: try %u of 3 did not come through (%s): once more, on every channel\n", tries, j.deauth ?
+            "the network let us go" : j.set_ssid > 1 ? "the firmware did not find it" : "no answer");
+        r = wifi_join_end(regions, info, d2h_mb, last, next, &j);
+        if (r) goto out;
+        delay_for_interval(200, NSEC_PER_MSEC);
+        r = wifi_join_look(regions, info, d2h_mb, last, next, &j);      /* what the last try still had to say */
+        if (r) goto out;
+        j.set_ssid = j.link = j.deauth = 0;
+        j.msg1 = j.msg2 = j.msg3 = j.msg4 = j.msg4_tx = j.mic_bad = j.eapol_other = j.eapol_len = j.events = 0;
+        j.have_ptk = j.have_snonce = j.gtk_len = j.gtk_id = j.gtk_pending = 0;
+        j.flow_asked = j.flow_done = j.flow_status = j.flow_ok = 0;
+        j.tx_w = j.tx_done = j.tx_bad = 0;
+        j.tx_busy = 0;
+        goto again;
+    }
+    if (wifi_brcmfmac && !wifi_sta_mode) {
+        wlog("mode 24: EAPOL-Key frames read from the receive buffers without a completion: %u\n", j.sniffed);
+        wifi_join_counters(regions, info, d2h_mb, last, next, "after the join");
+        wifi_rx_scan("after the join");
+        static const char *const dumps[] = { "pktpool", "pcie", "pciedev", "rxlfrag" };
+        for (unsigned d = 0; d < sizeof(dumps) / sizeof(dumps[0]); d++)
+            wifi_join_dump(regions, info, d2h_mb, last, next, dumps[d], s->target_ssid, s->target_ssid_len);
+    }
     if (j.msg4 && !j.deauth) {
         static const uint8_t none[6] = { 0 };
         int pairwise = 0, group_status = 0;
@@ -2497,8 +3313,12 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         wlog("mode 23: pairwise key (CCMP) set: status %d; group key (id %u, %u bytes) %s: status %d\n", pairwise,
             j.gtk_id, j.gtk_len, j.gtk_len ? "set" : "not given", group_status);
         j.keyed = pairwise == 0;
-        /* The data path both ways: a DHCP discover, broadcast, and what comes back in 3 s. */
-        if (j.keyed) {
+        if (j.keyed && wifi_service_mode) {
+            /* round 110: the link stays, for en0 */
+            r = wifi_service(regions, info, d2h_mb, last, next, &j, s);
+            if (r) goto out;
+        } else if (j.keyed) {
+            /* The data path both ways: a DHCP discover, broadcast, and what comes back in 3 s. */
             static const uint8_t broadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
             uint8_t d[20 + 8 + 249];
             memset(d, 0, sizeof(d));
@@ -2542,25 +3362,15 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             wlog("mode 23: DHCP discover %s; within %u ms: %u frames (%u ARP, %u IPv4, %u IPv6, %u other), "
                 "DHCP offers %u (no address logged)%s\n", r == 0 ? "sent" : "not sent", waited, j.frames, j.arp,
                 j.ipv4, j.ipv6, j.other, j.offer, j.offer ? ": the link carries data both ways" : "");
+            if (wifi_brcmfmac)
+                wifi_rx_scan("after the DHCP discover");
         }
     }
-    /* Leave as a station leaves: WLC_DISASSOC with reason 3 (deauthenticated, leaving). */
-    if (j.set_ssid == 1 && !j.deauth) {
-        uint8_t scb[12];
-        memset(scb, 0, sizeof(scb));
-        wifi_put(scb, 3, 4);
-        memcpy(scb + 4, j.aa, 6);
-        r = wifi_join_set(regions, info, d2h_mb, last, next, 52, "WLC_DISASSOC", scb, sizeof(scb), 0x400u, &status);
-        if (r) goto out;
-        for (waited = 0; waited < 1000 && j.link != -1; waited += 20) {
-            r = wifi_join_look(regions, info, d2h_mb, last, next, &j);
-            if (r) goto out;
-            delay_for_interval(20, NSEC_PER_MSEC);
-        }
-        wlog("mode 23: WLC_DISASSOC: status %d; link %s\n", status, j.link == -1 ? "down" : "not reported down");
-    }
+    r = wifi_join_end(regions, info, d2h_mb, last, next, &j);
 out:
+    wifi_quick = 0;
     wifi_joining = NULL;
+    if (j.rx_next) wifi_rx_posted = j.rx_next;
     memset(&j, 0, sizeof(j));
     return r < 0 ? -1 : 0;
 }
@@ -2576,6 +3386,39 @@ out:
  * dhd_prot_rxbuf_post), and how many the firmware takes. Before a join it
  * receives nothing into them.
  */
+/* The receive buffers: request ids from 0x100, apart from the control
+ * buffers' 1 to 12; the epoch counts from 1, as the control ring's. */
+static unsigned wifi_rx_early;          /* mode 24: posted at start, before WLC_UP */
+static int
+wifi_rx_post(struct wifi_region *regions, const uint32_t *info, const char *tag)
+{
+    uint64_t deadline;
+    for (unsigned k = 0; k < wifi_rxbufs; k++) {
+        uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * k;
+        const uint64_t pa = wifi_host_pa + wifi_rxbuf_off + (uint64_t)WIFI_RXBUF_BYTES * k;
+        memset(e, 0, wifi_rings[1].size);
+        if (wifi_brcmfmac)                      /* round 108: what the device writes shows */
+            memset(wifi_host + wifi_rxbuf_off + (size_t)WIFI_RXBUF_BYTES * k, WIFI_RX_FILL, WIFI_RXBUF_BYTES);
+        e[0] = 0x11;                            /* MSG_TYPE_RXBUF_POST */
+        e[3] = (uint8_t)((1 + k) % 253);
+        wifi_put(e + 4, 0x100u + k, 4);
+        wifi_put(e + 10, wifi_rxbuf_len, 2);    /* data_buf_len; no metadata buffer */
+        wifi_put(e + 24, (uint32_t)pa, 4);
+        wifi_put(e + 28, (uint32_t)(pa >> 32), 4);
+    }
+    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off, wifi_rxbufs * WIFI_RXBUF_BYTES);
+    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[1].offset, wifi_rxbufs * wifi_rings[1].size);
+    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+    if (wifi_tcm_set(regions, info[1] + 4, wifi_rxbufs, deadline) ||
+        wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | wifi_rxbufs, deadline)) {
+        wlog("%s: rx post write index or DB0 failed\n", tag);
+        return -1;
+    }
+    wlog("mode 22: %u receive buffers of %u bytes posted on the rx post ring, write index %u, DB0 %#x\n",
+        wifi_rxbufs, wifi_rxbuf_len, wifi_rxbufs, 0xff000000u | wifi_rxbufs);
+    return 0;
+}
+
 static int
 wifi_host_datapath(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
     unsigned *next)
@@ -2629,42 +3472,239 @@ wifi_host_datapath(struct wifi_region *regions, const uint32_t *info, uint32_t d
         if (status == 0 && bytes >= 4) wlog("mode 22: %s (status 0): %#x\n", vars[v], wifi_le32(answer));
         else wlog("mode 22: %s (status %d, %u bytes): not given\n", vars[v], status, bytes);
     }
-    /* The receive buffers: request ids from 0x100, apart from the control
-     * buffers' 1 to 12; the epoch counts from 1, as the control ring's. */
-    for (unsigned k = 0; k < WIFI_RXBUFS; k++) {
-        uint8_t *e = wifi_host + wifi_rings[1].offset + wifi_rings[1].size * k;
-        const uint64_t pa = wifi_host_pa + WIFI_HOST_RXBUF + (uint64_t)WIFI_RXBUF_BYTES * k;
-        memset(e, 0, wifi_rings[1].size);
-        e[0] = 0x11;                            /* MSG_TYPE_RXBUF_POST */
-        e[3] = (uint8_t)((1 + k) % 253);
-        wifi_put(e + 4, 0x100u + k, 4);
-        wifi_put(e + 10, WIFI_RXBUF_BYTES, 2);  /* data_buf_len; no metadata buffer */
-        wifi_put(e + 24, (uint32_t)pa, 4);
-        wifi_put(e + 28, (uint32_t)(pa >> 32), 4);
+    if (wifi_brcmfmac) {
+        /* Boot 98: DHD asks the firmware what size its receive buffers must be. */
+        r = wifi_host_repost(regions, info, last, *next, 11);
+        if (r < 0) return -1;
+        *next += (unsigned)r;
+        r = wifi_host_var(regions, info, d2h_mb, last, "mode 24", (*next)++, 262, "rxbufpost_sz", NULL, 0, 32,
+            WIFI_HOST_IOVAR_IN + 0xc00u, &answer, &bytes, &status);
+        if (r) return r < 0 ? -1 : 0;
+        const unsigned want = status == 0 && bytes >= 2 ? (unsigned)(answer[0] | answer[1] << 8) : 0;
+        wifi_rxbuf_len = want >= 256 && want <= WIFI_RXBUF_BYTES ? want : WIFI_RXBUF_BYTES;
+        if (status == 0 && bytes >= 2)
+            wlog("mode 24: rxbufpost_sz (status 0): %u bytes; the receive buffers are posted with %u, as DHD does\n",
+                want, wifi_rxbuf_len);
+        else
+            wlog("mode 24: rxbufpost_sz (status %d, %u bytes): not given; the receive buffers are posted with %u\n",
+                status, bytes, wifi_rxbuf_len);
     }
-    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + WIFI_HOST_RXBUF, WIFI_RXBUFS * WIFI_RXBUF_BYTES);
-    CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[1].offset, WIFI_RXBUFS * wifi_rings[1].size);
-    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
-    if (wifi_tcm_set(regions, info[1] + 4, WIFI_RXBUFS, deadline) ||
-        wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | WIFI_RXBUFS, deadline)) {
-        wlog("mode 22: rx post write index or DB0 failed\n");
+    if (wifi_rx_early) {
+        wlog("mode 24: the %u receive buffers were posted at start, before WLC_UP, as DHD and brcmfmac post them\n",
+            wifi_rxbufs);
+    } else if (wifi_rx_post(regions, info, "mode 22")) {
         return -1;
     }
-    wlog("mode 22: %u receive buffers of %u bytes posted on the rx post ring, write index %u, DB0 %#x\n",
-        WIFI_RXBUFS, WIFI_RXBUF_BYTES, WIFI_RXBUFS, 0xff000000u | WIFI_RXBUFS);
     uint32_t taken = 0;
     unsigned waited = 0;
     for (; waited < 1000; waited += 100) {
         delay_for_interval(100, NSEC_PER_MSEC);
         clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
         if (wifi_bp_read(regions, info[2] + 4, &taken, deadline)) return -1;
-        if (taken == WIFI_RXBUFS) break;
+        if (taken == wifi_rxbufs) break;
     }
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
     if (wifi_host_view(regions, info, d2h_mb, last, deadline)) return -1;
     wlog("mode 22: the firmware took %u of the %u receive buffers within %u ms; rx completions written %u "
-        "(none expected before a join)\n", taken, WIFI_RXBUFS, waited + 100, last->d2h_write[2]);
+        "(none expected before a join)\n", taken, wifi_rxbufs, waited + 100, last->d2h_write[2]);
     wifi_rx_ready = taken != 0;
+    return 0;
+}
+
+/*
+ * Mode 26: one escan pass for iOS, active unless asked passive, directed when a name is given (it leaves the
+ * parameters and the DMA input as soon as the request is sent); its results go into *s and, through
+ * wifi_scan_event, into what the station side heard. what: the log's words, NULL for none. 0: done; 1: refused or
+ * not answered; -1: a failed access.
+ */
+static int
+wifi_sta_pass(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, struct wifi_scan *s, uint32_t *at, uint8_t *params, unsigned size, unsigned ssid, unsigned q,
+    int v2, const uint8_t *name, unsigned name_len, int passive, const char *what)
+{
+    const uint8_t *answer = NULL;
+    unsigned bytes = 0;
+    int status = 0, r;
+    uint64_t deadline;
+    /* What a join or an earlier pass read and gave back is not read again: the scan starts where they stopped. */
+    *at = wifi_d2h_parsed;
+    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+    if (wifi_host_view(regions, info, d2h_mb, last, deadline)) return -1;
+    r = wifi_host_repost(regions, info, last, *next, 11);
+    if (r < 0) return -1;
+    *next += (unsigned)r;
+    if (v2) wifi_put(params + q + 48, passive ? 1u : 0u, 4);    /* WL_SCANFLAGS_PASSIVE, or 0: active */
+    else params[q + 43] = passive ? 1 : 0;
+    if (name_len) {
+        wifi_put(params + ssid, name_len, 4);                    /* wlc_ssid_t: SSID_len, then the name */
+        memcpy(params + ssid + 4, name, name_len);
+    }
+    wifi_quick = 1;             /* round 115: the results are read as they come, not after 2 s */
+    r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, 263, "escan", params, size, size + 6,
+        WIFI_HOST_IOVAR_IN + 0x200u, &answer, &bytes, &status);
+    wifi_quick = 0;
+    if (name_len) {
+        memset(params + ssid, 0, 36);
+        memset(wifi_host + WIFI_HOST_IOVAR_IN + 0x200u, 0, 0x200u);
+        CleanPoC_DcacheRegion((vm_offset_t)wifi_host + WIFI_HOST_IOVAR_IN + 0x200u, 0x200u);
+    }
+    if (r) return r < 0 ? -1 : 1;
+    if (status) {
+        if (what) wlog("mode 26: %s: escan refused, status %d\n", what, status);
+        return 1;
+    }
+    const unsigned results = s->results, networks = s->networks;
+    unsigned ms = 0;
+    s->done = 0;
+    s->final_status = 0;
+    if (wifi_scan_wait(regions, info, d2h_mb, last, next, s, at, &ms)) return -1;
+    if (what)
+        wlog("mode 26: %s: escan %s after about %u ms (final status %u): %u results, %u networks new to it\n", what,
+            s->done ? "finished" : "not finished", ms, s->final_status, s->results - results, s->networks - networks);
+    return s->done ? 0 : 1;
+}
+
+/*
+ * Round 115. Boot 114: after the link was lost the scans heard 3 to 5 networks or none by turns, and none at all in
+ * the last two minutes, each one running its full time and ending well. Three scans of every channel in a row that
+ * hear nothing: the firmware's own account of its packets goes to the log (the first time), then the radio is
+ * taken down and up (WLC_DOWN, WLC_UP), ten times a boot at most. Nothing is joined at that moment.
+ */
+static int
+wifi_sta_heard_any(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, unsigned networks)
+{
+    static unsigned silent, restarts;
+    static const struct { unsigned cmd; const char *name; } steps[2] = { { 3, "WLC_DOWN" }, { 2, "WLC_UP" } };
+    const uint8_t zero[4] = { 0 };
+    int status[2] = { 0, 0 }, r;
+    silent = networks ? 0 : silent + 1;
+    if (silent < 3 || restarts >= 10) return 0;
+    silent = 0;
+    wifi_quick = 1;
+    if (!restarts++) {
+        wifi_join_dump(regions, info, d2h_mb, last, next, "pktpool", NULL, 0);
+        wifi_join_counters(regions, info, d2h_mb, last, next, "with nothing heard");
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        r = wifi_join_set(regions, info, d2h_mb, last, next, steps[i].cmd, steps[i].name, zero, 4, 0x400u, &status[i]);
+        if (r) break;
+    }
+    wifi_quick = 0;
+    wlog("mode 26: three scans in a row heard nothing: the radio taken down and up (%u of 10): status %d, %d%s\n",
+        restarts, status[0], status[1], r ? ", NOT answered" : "");
+    return r < 0 ? -1 : 0;
+}
+
+/*
+ * Mode 26: the radio given to iOS. en0 is made as a Wi-Fi interface with its link down, the station side starts
+ * (the private record's network, if any, is the standing one, asked for first) and this thread then does what it
+ * is asked, one request at a time, for as long as the kernel runs: a scan (what is heard goes to iOS's list), a
+ * join (scans for the network asked for, then mode 23's join and mode 25's service until something else is asked
+ * or the network lets us go; flow ring 2 is deleted after each link) or a leave. Logged: counts, verdicts and
+ * status codes; never a network's name or address, a passphrase or a key.
+ */
+static int
+wifi_sta_radio(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, uint32_t *at, uint8_t *params, unsigned size, unsigned ssid, unsigned q, int v2)
+{
+    static uint8_t name[32], pass[64];
+    uint8_t spa[6];
+    unsigned name_len = 0, pass_len = 0, flags = 0, scans = 0, joins = 0, leaves = 0;
+    if (!wifi_rx_ready) {
+        wlog("mode 26: the receive path is not ready (mode 22); Wi-Fi is not given to iOS\n");
+        return 0;
+    }
+    if (!wifi_chosen_mac(spa)) {
+        wlog("mode 26: no station address in /chosen; Wi-Fi is not given to iOS\n");
+        return 0;
+    }
+    if (b2l_net_attach_wireless(spa)) {
+        wlog("mode 26: en0 could not be made; Wi-Fi is not given to iOS\n");
+        return 0;
+    }
+    b2l_wifi_sta_start(spa, wifi_join ? wifi_join + 12 : NULL, wifi_join ? wifi_join[8] : 0,
+        wifi_join ? wifi_join + 44 : NULL, wifi_join ? wifi_join[9] : 0);
+    wlog("mode 26: en0 is a Wi-Fi interface (link down); the radio takes iOS's requests now%s\n",
+        wifi_join ? ", the private record's network asked for first" : ", no private record");
+    for (;;) {
+        const int kind = b2l_wifi_sta_next(5000, name, &name_len, pass, &pass_len, &flags);
+        if (kind < 0) break;                    /* the station side is gone */
+        if (kind == 0) continue;
+        if (kind == 1) {
+            /* A scan: iOS's list is what this one hears. */
+            struct wifi_scan s;
+            memset(&s, 0, sizeof(s));
+            s.rssi_min = 1000;
+            s.rssi_max = -1000;
+            s.logged = 12;                      /* no line per result ... */
+            s.compared = 16;                    /* ... nor per network */
+            s.others = 4;
+            b2l_wifi_sta_heard_reset();
+            const int r = wifi_sta_pass(regions, info, d2h_mb, last, next, &s, at, params, size, ssid, q, v2,
+                name_len ? name : NULL, name_len, (flags & 1u) != 0, NULL);
+            memset(name, 0, sizeof(name));
+            if (r < 0) {
+                b2l_wifi_sta_done(WIFI_EIO);
+                return -1;
+            }
+            scans++;
+            if (scans <= 20 || scans % 50 == 0)
+                wlog("mode 26: scan %u for iOS (%s%s): %s; %u networks (%u on 5 GHz, %u named, %u hidden)\n", scans,
+                    (flags & 1u) ? "passive" : "active", name_len ? ", directed" : "", r ? "not done" : "done",
+                    s.networks, s.networks_5g, s.named, s.hidden);
+            b2l_wifi_sta_done(r ? WIFI_EIO : 0);
+            if (!r && !name_len && wifi_sta_heard_any(regions, info, d2h_mb, last, next, s.networks)) return -1;
+        } else if (kind == 2) {
+            /* A join: the network asked for becomes the join record mode 23 reads, in memory only. */
+            joins++;
+            wifi_sta_answered = 0;
+            wifi_sta_error = WIFI_EIO;
+            wifi_sta_lost = 0;
+            memset(wifi_sta_record, 0, sizeof(wifi_sta_record));
+            memcpy(wifi_sta_record, "B2LJOIN1", 8);
+            wifi_sta_record[8] = (uint8_t)name_len;
+            wifi_sta_record[9] = (uint8_t)pass_len;
+            memcpy(wifi_sta_record + 12, name, name_len);
+            memcpy(wifi_sta_record + 44, pass, pass_len);
+            memset(name, 0, sizeof(name));
+            memset(pass, 0, sizeof(pass));
+            const uint8_t *file = wifi_join;
+            wifi_join = wifi_sta_record;
+            wlog("mode 26: join %u asked by iOS (%s)\n", joins, pass_len == 64 ? "a key" : "a passphrase");
+            struct wifi_scan s;
+            memset(&s, 0, sizeof(s));
+            s.rssi_min = 1000;
+            s.rssi_max = -1000;
+            s.logged = 12;
+            if (joins > 3) s.compared = 16;
+            int r = wifi_sta_pass(regions, info, d2h_mb, last, next, &s, at, params, size, ssid, q, v2, NULL, 0, 0,
+                "the join's active pass");
+            if (r == 0 && wifi_sta_heard_any(regions, info, d2h_mb, last, next, s.networks)) r = -1;
+            if (r >= 0 && !s.target) {
+                r = wifi_sta_pass(regions, info, d2h_mb, last, next, &s, at, params, size, ssid, q, v2,
+                    wifi_sta_record + 12, wifi_sta_record[8], 0, "the join's directed pass");
+                s.directed = r == 0;
+            }
+            if (r >= 0) r = wifi_host_join(regions, info, d2h_mb, last, next, &s);
+            wifi_join = file;
+            memset(wifi_sta_record, 0, sizeof(wifi_sta_record));
+            memset(&s, 0, sizeof(s));           /* the network's name and address */
+            if (!wifi_sta_answered) b2l_wifi_sta_done(r < 0 ? WIFI_EIO : wifi_sta_error);
+            else b2l_wifi_sta_left(r < 0 ? WIFI_EIO : wifi_sta_lost);
+            wlog("mode 26: join %u: %s\n", joins, !wifi_sta_answered ? (wifi_sta_error == WIFI_ENOENT ?
+                "not done, the network was not heard" : wifi_sta_error == WIFI_EAUTH ? "not done, the passphrase "
+                "looks wrong (no message 3)" : wifi_sta_error == WIFI_ETIMEDOUT ? "not done, timed out" :
+                wifi_sta_error == WIFI_EOPNOTSUPP ? "not done, a protection not built" : "not done") :
+                wifi_sta_lost ? "joined, then the network let us go" : "joined, then left as iOS asked");
+            if (r < 0) return -1;
+        } else {
+            /* A leave: any link has already ended (the service stops when anything is asked). */
+            leaves++;
+            b2l_wifi_sta_done(0);
+            if (leaves <= 20) wlog("mode 26: leave %u asked by iOS: nothing joined now\n", leaves);
+        }
+    }
     return 0;
 }
 
@@ -2989,7 +4029,9 @@ wifi_host_scan(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         }
     }
     r = mode >= 22 ? wifi_host_datapath(regions, info, d2h_mb, last, next) : 0;
-    return r || mode < 23 ? r : wifi_host_join(regions, info, d2h_mb, last, next, &s);
+    if (r || mode < 23) return r;
+    if (wifi_sta_mode) return wifi_sta_radio(regions, info, d2h_mb, last, next, &at, params, size, ssid, q, v2);
+    return wifi_host_join(regions, info, d2h_mb, last, next, &s);
 }
 
 /*
@@ -3064,6 +4106,24 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
 {
     uint32_t flags = 0, d2h_mb = 0, rings_info = 0, info[5];
     const uint32_t host_cap = 7u | 0x400u | 0x1000u | 0x800000u;
+    if (!wifi_host) {
+        wifi_brcmfmac = mode >= 24;
+        wifi_service_mode = mode >= 25;
+        wifi_sta_mode = mode >= 26;
+        if (!wifi_sta_mode) wifi_hostcap = 0;
+        wifi_tid = wifi_sta_mode ? 0 : 7;
+        wifi_txbuf_off = wifi_service_mode ? WIFI_HOST_TXBUF_25 : WIFI_HOST_TXBUF;
+        wifi_txbufs = wifi_service_mode ? WIFI_TXBUFS_25 : WIFI_TXBUFS;
+        wifi_txbuf_bytes = wifi_service_mode ? WIFI_TXBUF_BYTES_25 : WIFI_TXBUF_BYTES;
+        wifi_rxbuf_len = WIFI_RXBUF_BYTES;      /* until mode 24 asks rxbufpost_sz */
+        wifi_host_bytes = wifi_brcmfmac ? WIFI_HOST_BYTES_24 : WIFI_HOST_BYTES;
+        wifi_rxbufs = wifi_brcmfmac ? WIFI_RXBUFS_24 : WIFI_RXBUFS;
+        wifi_rxbuf_off = wifi_brcmfmac ? WIFI_HOST_RXBUF_24 : WIFI_HOST_RXBUF;
+        wifi_event_off = wifi_brcmfmac ? WIFI_HOST_EVENT_24 : WIFI_HOST_EVENT;
+        if (wifi_brcmfmac)
+            wlog("mode 24: the event buffers at host +%#x and the receive buffers at +%#x (a test: does the "
+                "device write above 0x20000?)\n", wifi_event_off, wifi_rxbuf_off);
+    }
     uint64_t deadline, scratch;
     struct wifi_host_view last;
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
@@ -3092,8 +4152,11 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
     if (wifi_host_memory()) return;
     wifi_d2h_count = wifi_d2h_ring = wifi_d2h_parsed = 0;
     wifi_events_held = wifi_ioctls_held = 0;
+    wifi_rx_posted = 0;
     wifi_quick = 0;
-    CleanPoC_DcacheRegion((vm_offset_t)wifi_host, WIFI_HOST_BYTES);
+    wifi_cpl_seq[0] = wifi_cpl_seq[1] = wifi_cpl_at[0] = wifi_cpl_at[1] = 0;
+    wifi_cpl_torn[0] = wifi_cpl_torn[1] = wifi_cpl_odd = 0;
+    CleanPoC_DcacheRegion((vm_offset_t)wifi_host, wifi_host_bytes);
     for (unsigned r = 0; r < 5; r++) {
         uint64_t pa = wifi_host_pa + wifi_rings[r].offset;
         uint32_t at = info[0] + 16 * r;
@@ -3111,9 +4174,14 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
     if (wifi_tcm_set(regions, shared + 56, (uint32_t)scratch, deadline) ||
         wifi_tcm_set(regions, shared + 60, (uint32_t)(scratch >> 32), deadline) ||
         wifi_tcm_set(regions, shared + 52, 8, deadline) ||
-        wifi_tcm_set(regions, shared + 84, host_cap, deadline)) goto stopped;
-    wlog("mode 13: five common rings at pa %#llx, indices zero, scratch at %#llx (8 bytes), host_cap %#x: "
-        "written and read back\n", (unsigned long long)wifi_host_pa, (unsigned long long)scratch, host_cap);
+        ((!wifi_brcmfmac || wifi_hostcap) && wifi_tcm_set(regions, shared + 84, host_cap, deadline))) goto stopped;
+    if (wifi_brcmfmac && !wifi_hostcap)
+        wlog("mode 13: five common rings at pa %#llx, indices zero, scratch at %#llx (8 bytes), host_cap left as "
+            "the firmware has it (Linux brcmfmac's way, mode 24): written and read back\n",
+            (unsigned long long)wifi_host_pa, (unsigned long long)scratch);
+    else
+        wlog("mode 13: five common rings at pa %#llx, indices zero, scratch at %#llx (8 bytes), host_cap %#x: "
+            "written and read back\n", (unsigned long long)wifi_host_pa, (unsigned long long)scratch, host_cap);
     if (wifi_master_set(regions, 4, deadline)) {
         /* Half on (the root port only) would fail every later guard: off now. */
         int off = wifi_master_set(regions, 0, deadline);
@@ -3139,7 +4207,7 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
      * the buffer length and its address. */
     for (unsigned i = 0; i < 6; i++) {
         uint8_t *item = wifi_host + wifi_rings[0].offset + wifi_rings[0].size * i;
-        uint64_t pa = wifi_host_pa + (i < 2 ? WIFI_HOST_IOCTL + 0x2000u * i : WIFI_HOST_EVENT + 0x800u * (i - 2));
+        uint64_t pa = wifi_host_pa + (i < 2 ? WIFI_HOST_IOCTL + 0x2000u * i : wifi_event_off + 0x800u * (i - 2));
         item[0] = i < 2 ? 0x0b : 0x0d;  /* MSG_TYPE_IOCTLRESP_BUF_POST, MSG_TYPE_EVENT_BUF_POST */
         item[3] = (uint8_t)((254 + i) % 253);
         wifi_put(item + 4, 1 + i, 4);
@@ -3158,6 +4226,10 @@ wifi_host_start(struct wifi_region *regions, uint32_t mode, uint32_t shared, uin
     wlog("mode 13: 2 ioctl-response and 4 event buffers posted, control submission write index 6, DB0 %#x\n",
         0xff000006u);
     if (wifi_host_poll(regions, info, d2h_mb, 6, "posts", &last)) return;
+    /* Rounds 100-103 posted the receive buffers here in mode 24; boot 103
+     * showed the length matters, not the moment, and DHD asks rxbufpost_sz
+     * first (dhd_sync_with_dongle). They are posted after that now. */
+    wifi_rx_early = 0;
     if (mode >= 14 && wifi_host_ioctl(regions, info, d2h_mb, &last)) return;
     if (mode >= 15 && wifi_host_hello(regions, mode, info, d2h_mb, &last)) return;
     wifi_log_host_writes(&last, mode < 15);
@@ -3856,13 +4928,23 @@ out:
 
 /* S10 port, modes 11 and 12: the same sequence later, in its own kernel thread. */
 static uint32_t wifi_deferred_mode;
+/* Round 113: 1 from the firmware download on (the chip writes into memory over PCIe): the memory clock is then left
+ * alone while the panel sleeps (iokit/Kernel/arm/B2LMali.cpp, displayMemory; boot 112 stopped at such a change). */
+volatile int b2l_wifi_dma_live;
+extern void b2l_mif_for_display(int on);   /* iokit/Kernel/arm/B2LMali.cpp: the memory clock at its display rate */
+/* Round 103: b2l_wifi_defer=S moves the deferred run (30 to 3600 s; the
+ * user asked for 60, a minute after start). Without it: WIFI_DEFER_S. */
+static uint32_t wifi_defer_s = WIFI_DEFER_S;
 
 static void
 wifi_deferred(void *argument, wait_result_t result)
 {
     (void)argument;
     (void)result;
-    delay_for_interval(WIFI_DEFER_S, NSEC_PER_SEC);
+    delay_for_interval(wifi_defer_s, NSEC_PER_SEC);
+    /* the memory at its rate before the chip is given any (the panel may be asleep, the rate then lowered) */
+    b2l_mif_for_display(1);
+    b2l_wifi_dma_live = 1;
     wlog("mode %u: deferred run begins\n", wifi_deferred_mode);
     wifi_diag_run(wifi_deferred_mode);
     wlog("mode %u: deferred run finished\n", wifi_deferred_mode);
@@ -3872,13 +4954,37 @@ void
 b2l_wifi_diag_start(void)
 {
     uint32_t mode = 0;
-    if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 23) {
+    if (!PE_parse_boot_argn("b2l_wifi_defer", &wifi_defer_s, sizeof(wifi_defer_s)) || wifi_defer_s < 30 ||
+        wifi_defer_s > 3600)
+        wifi_defer_s = WIFI_DEFER_S;
+    if (!PE_parse_boot_argn("b2l_wifi_band", &wifi_band_pref, sizeof(wifi_band_pref)) ||
+        (wifi_band_pref != 2 && wifi_band_pref != 5))
+        wifi_band_pref = 0;
+    wifi_hostcap = 1;
+    PE_parse_boot_argn("b2l_wifi_hostcap", &wifi_hostcap, sizeof(wifi_hostcap));
+    if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 26) {
         wlog("diagnostic disabled; no MMIO access\n");
         return;
     }
     if (mode >= 10 && wifi_firmware_input(mode)) {
         wlog("firmware input absent/invalid; no MMIO access\n");
         return;
+    }
+    if (mode >= 26) {
+        /*
+         * Boot 111: iOS joined (4-way right, the link up for 193 s, 277 frames in) but sent nothing, no DHCP: configd
+         * makes network services once, when the registry is first quiet (its namer opened IONetworkStack at 20 s), for
+         * the interfaces there then; en0 came at about 90 s, with the radio, and got none (preferences.plist without a
+         * set or a service; NetworkInterfaces.plist with en0 as IEEE80211). So en0 is made here, before launchd, with
+         * its link down; until the radio is up, the station side is absent (wifid's scans: EBUSY, tried again).
+         */
+        uint8_t spa[6];
+        if (!wifi_chosen_mac(spa))
+            wlog("mode 26: no station address in /chosen; en0 waits for the radio\n");
+        else if (b2l_net_attach_wireless(spa))
+            wlog("mode 26: en0 could not be made before launchd; it is made with the radio\n");
+        else
+            wlog("mode 26: en0 made before launchd (link down), so that configd gives it a network service\n");
     }
     if (mode >= 11) {
         thread_t thread;
@@ -3888,8 +4994,8 @@ b2l_wifi_diag_start(void)
             return;
         }
         thread_deallocate(thread);
-        wlog("mode %u: firmware download and boot deferred %u s, after the Metal test window\n", mode,
-            WIFI_DEFER_S);
+        wlog("mode %u: firmware download and boot deferred %u s%s\n", mode, wifi_defer_s,
+            wifi_defer_s >= WIFI_DEFER_S ? ", after the Metal test window" : " (b2l_wifi_defer)");
         return;
     }
     wifi_diag_run(mode);
