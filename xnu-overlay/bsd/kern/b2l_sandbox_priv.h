@@ -27,6 +27,7 @@ static const struct b2l_priv_entitlement b2l_priv_entitlements[] = {
     { PRIV_PACKAGE_EXTENSIONS, "com.apple.private.kernel.set-package-extensions" },
     { PRIV_PROC_CPUMON_OVERRIDE, "com.apple.private.kernel.override-cpumon" },
     { PRIV_VM_JETSAM, "com.apple.private.kernel.jetsam" },
+    { PRIV_VM_PRESSURE, "vm-pressure-level" },
     { PRIV_NET_PRIVILEGED_TRAFFIC_CLASS, "com.apple.private.network.privileged-traffic-class" },
     { PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, "com.apple.private.network.socket-delegate" },
     { PRIV_NET_INTERFACE_CONTROL, "com.apple.private.network.interface-control" },

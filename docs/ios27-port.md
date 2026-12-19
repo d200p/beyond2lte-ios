@@ -231,6 +231,17 @@ Round 123:
 - the kernel leaves the library out until the next boot when 30 apps start in 20 seconds
   (`b2l_kbd_guard.h`), and the USB console has `library on|off`.
 
+### Sleeps that end at once: Swift's 24 MHz
+
+axassetsd kept 1.4 cores busy for all of boot 121 and again in boot 122, in a loop of
+TextToSpeech that sleeps three seconds each time round. Swift's concurrency runtime turns
+deadlines into counter ticks with a fixed 125/3 (24 MHz); this counter runs at 26 MHz, so a
+deadline is already past once the phone has been on for 12 times the wait. Every
+`Task.sleep(for:)` of every program is concerned, on iOS 26 too. `scripts/fix-swift-clock.py`
+corrects the two sums in the cache (one page); `tests/test_swift_clock.py` runs them. The
+fix is data on the phone, not kernel: it is **not applied yet**. CoreAudio, caulk and the
+other audio libraries hold 24 MHz constants as well: to look at when audio is worked on.
+
 ## Two roots in USERDATA
 
 iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first

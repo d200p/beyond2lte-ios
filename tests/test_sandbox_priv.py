@@ -11,7 +11,7 @@ grant = source[source.index('static int\nb2l_sandbox_priv_grant('):]
 grant = grant[:grant.index('\n}\n') + 3]
 seen = ''.join(re.findall(r'^static _Atomic uint\d+_t b2l_sandbox(?:_other)?_priv_seen[^\n]*\n', source, re.M))
 assert seen.count('\n') == 2
-names = re.findall(r'\{ (PRIV_\w+), "(com\.apple\.[\w.\-]+)" \}', (kern / 'b2l_sandbox_priv.h').read_text(encoding='utf-8'))
+names = re.findall(r'\{ (PRIV_\w+), "((?:com\.apple\.|vm-)[\w.\-]+)" \}', (kern / 'b2l_sandbox_priv.h').read_text(encoding='utf-8'))
 # bsd/sys/priv.h of the pinned XNU
 numbers = {n: int(v) for v, n in (line.split() for line in '''
 1000 PRIV_ADJTIME
@@ -27,6 +27,7 @@ numbers = {n: int(v) for v, n in (line.split() for line in '''
 1012 PRIV_SETPRIORITY_DARWIN_ROLE
 1013 PRIV_PACKAGE_EXTENSIONS
 1015 PRIV_PROC_CPUMON_OVERRIDE
+6000 PRIV_VM_PRESSURE
 6001 PRIV_VM_JETSAM
 10000 PRIV_NET_PRIVILEGED_TRAFFIC_CLASS
 10001 PRIV_NET_PRIVILEGED_SOCKET_DELEGATE

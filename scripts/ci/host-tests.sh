@@ -47,6 +47,7 @@ python3 tests/test_power.py
 python3 tests/test-input-poll.py
 python3 tests/test_exec_gpu_ui.py
 python3 tests/test_kbd_library.py
+python3 tests/test_swift_clock.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?
