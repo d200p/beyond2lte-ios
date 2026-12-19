@@ -48,7 +48,14 @@ jobs:
           set -euo pipefail
           python3 -m venv out/mesa/venv
           out/mesa/venv/bin/pip install --quiet meson mako pyyaml packaging
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja bison flex || true
+          # Round 125: flex is macOS's own (2.6.4, what Mesa is built with everywhere
+          # else). On the Intel runner Homebrew has no bottle for it and built it and
+          # libunistring from source: 8 of the 14 minutes of every run. ninja is on
+          # the image, bison is a bottle.
+          flex=
+          command -v flex >/dev/null || flex=flex
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja bison $flex || true
+          flex --version
       - name: Configure and build Panfrost for iOS arm64e
         shell: bash
         env:
