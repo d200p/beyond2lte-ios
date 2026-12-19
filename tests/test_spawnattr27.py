@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 text = (ROOT / 'patches/0076-b2l-spawnattr27.patch').read_text(encoding='utf-8')
 prepare = (ROOT / 'scripts/prepare-xnu.sh').read_text(encoding='utf-8')
 assert '0075-b2l-darwin27-system-calls.patch" \\\n  "$repo_root/patches/0076-b2l-spawnattr27.patch" \\\n' \
-    '  "$repo_root/patches/0077-b2l-metal-apps.patch"\n' in prepare, 'prepare-xnu.sh applies 0075, 0076, then 0077'
+    '  "$repo_root/patches/0077-b2l-metal-apps.patch"' in prepare, 'prepare-xnu.sh applies 0075, 0076, then 0077'
 assert re.findall(r'^\+\+\+ b/(\S+)', text, re.M) == \
     ['bsd/kern/kern_exec.c', 'bsd/kern/kern_exit.c', 'osfmk/kern/task.c']
 call = text.index('b2l_spawnattr27_fix(px_args.attrp, (size_t)px_args.attr_size, &px_sa)')

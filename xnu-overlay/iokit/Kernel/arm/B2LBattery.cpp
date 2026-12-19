@@ -85,7 +85,17 @@ AppleSmartBatteryPack::apply(const struct b2l_battery_state *s)
 	AppleSmartBattery::dictNumber(data, "CycleCount", s->cycles);
 	AppleSmartBattery::dictNumber(data, "StateOfCharge", s->percent);
 	AppleSmartBattery::dictNumber(data, "FullyCharged", s->full ? 1 : 0);
-	if (s->temp_valid) AppleSmartBattery::dictNumber(data, "Temperature", s->temp_centi_c);
+	if (s->temp_valid) {
+		AppleSmartBattery::dictNumber(data, "Temperature", s->temp_centi_c);
+		/* Round 122: iOS 27's dasd takes the battery's temperature from this
+		 * property of the pack, and logged its absence 5700 times in boot 121. */
+		AppleSmartBattery::dictNumber(data, "VirtualTemperature", s->temp_centi_c);
+		OSNumber *temperature = OSNumber::withNumber((unsigned long long)s->temp_centi_c, 64);
+		if (temperature != NULL) {
+			setProperty("VirtualTemperature", temperature);
+			temperature->release();
+		}
+	}
 	OSString *serial = OSString::withCString("B2L-S10-BATTERY");  /* the phone's own is not read */
 	if (serial != NULL) {
 		data->setObject("Serial", serial);
@@ -173,7 +183,10 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	setNumber("NominalChargeCapacity", s->full_mah);
 	if (s->design_mah) setNumber("DesignCapacity", s->design_mah);
 	setCycleCount(s->cycles);
-	if (s->temp_valid) setNumber("Temperature", s->temp_centi_c);
+	if (s->temp_valid) {
+		setNumber("Temperature", s->temp_centi_c);
+		setNumber("VirtualTemperature", s->temp_centi_c);
+	}
 	int remaining = s->charging ? s->minutes_to_full : s->minutes_to_empty;
 	setTimeRemaining(remaining >= 0 ? remaining : 0);
 	setNumber("AvgTimeToEmpty", s->minutes_to_empty >= 0 ? s->minutes_to_empty : 65535);

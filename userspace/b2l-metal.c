@@ -267,7 +267,12 @@ shown_to_this_process(int level)
 	 * on with the nil it gets and ends with a null pointer, Maps never draws its
 	 * map (iOS 26's was not shown the device either), Photos stays stuck when a
 	 * picture is opened. */
-	static const char *const metal_only[] = { "Weather", "Maps", "Photos" };
+	/* Boot 121: these too ended on the nil they got (Measure, Games, Fitness,
+	 * Freeform, Apple Vision Pro) or drew for others without one (SpringBoard's
+	 * snapshots and the screenshot editor). One not named here is added by the
+	 * kernel when it ends badly (patch 0078): then it is as named on the console. */
+	static const char *const metal_only[] = { "Weather", "Maps", "Photos", "Measure", "Games", "Fitness", "Freeform",
+	    "AppleVisionProApp", "ScreenshotServicesService", "SBRendererService" };
 	for (size_t i = 0; level >= 2 && name != NULL && i < sizeof(metal_only) / sizeof(metal_only[0]); i++) {
 		if (strcmp(name, metal_only[i]) == 0) {
 			say("M3: %s shown the device too: it does not work without one (b2l_metal=%d)", name, level);
@@ -815,15 +820,11 @@ mesa_open(void)
 	const struct b2l_mtl_api *(*table)(uint32_t) =
 	    mesa != NULL ? (const struct b2l_mtl_api *(*)(uint32_t))dlsym(mesa, "b2l_mtl_api") : NULL;
 	mtl = table != NULL ? table(B2L_MTL_API_VERSION) : NULL;
-	if (mtl == NULL && table != NULL) {
-		/* M4: a library of version 2 has everything but the mipmaps. */
-		mtl = table(2);
-	}
 	if (mtl == NULL) {
 		const char *error = dlerror();
 		say("%s: %s; the device has no GPU objects", B2L_MESA_LIBRARY,
 		    mesa == NULL ? (error != NULL ? error : "not loaded") :
-		    table == NULL ? "no b2l_mtl_api" : "not API version 3 or 2");
+		    table == NULL ? "no b2l_mtl_api" : "another API version");
 		return;
 	}
 	char why[160] = "";
@@ -3299,6 +3300,13 @@ attachment_of(id a, struct b2l_mtl_attachment *out)
 	out->depth_plane = (uint32_t)msg_u(a, "depthPlane");
 	out->load = (uint32_t)msg_u(a, "loadAction");
 	out->store = (uint32_t)msg_u(a, "storeAction");
+	id resolve = msg(a, "resolveTexture");
+	if (resolve != nil) {
+		out->resolve = mesa_texture(resolve);
+		out->resolve_level = (uint32_t)msg_u(a, "resolveLevel");
+		out->resolve_slice = (uint32_t)msg_u(a, "resolveSlice");
+		out->resolve_depth_plane = (uint32_t)msg_u(a, "resolveDepthPlane");
+	}
 }
 
 typedef struct {
@@ -3825,6 +3833,16 @@ render_scissor(id self, SEL _cmd, mtl_scissor r)
 	}
 }
 
+/* One rectangle for each viewport: shaders that choose a viewport are refused, so
+ * the first is the one that counts (RenderBox and VectorKit set one this way). */
+static void
+render_scissors(id self, SEL _cmd, const mtl_scissor *rects, unsigned long count)
+{
+	if (rects != NULL && count != 0) {
+		render_scissor(self, _cmd, rects[0]);
+	}
+}
+
 static void
 set_raster(id self, uint32_t which, unsigned long value)
 {
@@ -3866,15 +3884,18 @@ render_depth_clip(id self, SEL _cmd, unsigned long mode)
 	set_raster(self, B2L_MTL_DEPTH_CLIP, mode);
 }
 
-/* Depth bias is not applied yet (logged once): Core Animation sets it in
+/* Depth bias, applied since API 8: Core Animation sets it in
  * one place. */
 static void
 render_depth_bias(id self, SEL _cmd, float bias, float slope, float clamp)
 {
-	(void)self;
-	if ((bias != 0.0f || slope != 0.0f || clamp != 0.0f) && first_time(_cmd)) {
-		say("-setDepthBias:%g slopeScale:%g clamp:%g not applied yet", (double)bias, (double)slope,
-		    (double)clamp);
+	(void)_cmd;
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	const float values[3] = { bias, slope, clamp };
+	for (uint32_t i = 0; mc != NULL && i < 3; i++) {
+		uint32_t bits;
+		memcpy(&bits, &values[i], sizeof(bits));
+		mtl->cmdbuf_set_raster(mc, B2L_MTL_DEPTH_BIAS + i, bits);
 	}
 }
 
@@ -4427,6 +4448,81 @@ device_max_fragment_samplers(id self, SEL _cmd)
 	return 16;
 }
 
+/*
+ * Which of Apple's GPU families this one is: none, as before, for everyone but
+ * Metal Performance Shaders. MPS takes a device only with one of Apple2 (A8) to
+ * Apple11, and aborts the program without (boot 121: Weather, for its map). The
+ * lowest keeps it off the tile shaders and image blocks of Apple4 and later. The
+ * others ask only to choose a faster way (framebuffer fetch, memoryless targets,
+ * bindless), and their way for "none" is the one that has been tried here.
+ */
+static bool
+device_supports_family(id self, SEL _cmd, long family)
+{
+	(void)self;
+	(void)_cmd;
+	Dl_info info = { 0 };
+	const void *caller = __builtin_return_address(0);
+	bool mps = dladdr(caller, &info) != 0 && info.dli_fname != NULL &&
+	    strstr(info.dli_fname, "MetalPerformanceShaders") != NULL;
+	bool yes = mps && (family == 1001 || family == 1002);
+	static _Atomic unsigned told;
+	if (told < 24) {
+		told++;
+		const char *name = info.dli_fname != NULL ? strrchr(info.dli_fname, '/') : NULL;
+		say("supportsFamily:%ld from %s: %s", family, name != NULL ? name + 1 : "?", yes ? "yes" : "no");
+	}
+	return yes;
+}
+
+static bool
+device_supports_samples(id self, SEL _cmd, unsigned long count)
+{
+	(void)self;
+	(void)_cmd;
+	return count == 1 || count == 4;
+}
+
+static bool
+device_one_amplification(id self, SEL _cmd, unsigned long count)
+{
+	(void)self;
+	(void)_cmd;
+	return count == 1;
+}
+
+static unsigned long
+device_allocated(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return mtl != NULL && mtl->version >= 7 ? (unsigned long)mtl->alive_bytes() : 0;
+}
+
+static mtl_size
+device_max_threads(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return (mtl_size){ 256, 256, 256 };     /* and 256 in all, as each pipeline says */
+}
+
+static unsigned long
+device_threadgroup_memory(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 32768;
+}
+
+static unsigned long
+device_max_layers(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 2048;
+}
+
 static uint64_t
 device_working_set(id self, SEL _cmd)
 {
@@ -4507,6 +4603,8 @@ register_queue_class(void)
 	class_addMethod(cls, S("setCompletionQueue:"), (IMP)object_nothing_id, "v@:@");
 	class_addMethod(cls, S("setGPUPriority:"), (IMP)queue_ignore_number, "v@:Q");
 	class_addMethod(cls, S("setBackgroundGPUPriority:"), (IMP)queue_ignore_number, "v@:Q");
+	class_addMethod(cls, S("getGPUPriority"), (IMP)object_zero, "Q@:");
+	class_addMethod(cls, S("getBackgroundGPUPriority"), (IMP)object_zero, "Q@:");
 	class_addMethod(cls, S("commandBuffer"), (IMP)queue_command_buffer, "@@:");
 	class_addMethod(cls, S("commandBufferWithUnretainedReferences"), (IMP)queue_command_buffer, "@@:");
 	class_addMethod(cls, S("commandBufferWithDescriptor:"), (IMP)queue_command_buffer_descriptor, "@@:@");
@@ -4724,6 +4822,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("setViewport:"), (IMP)render_viewport, "v@:{?=dddddd}");
 		class_addMethod(c, S("setViewports:count:"), (IMP)render_viewports, "v@:r^{?=dddddd}Q");
 		class_addMethod(c, S("setScissorRect:"), (IMP)render_scissor, "v@:{?=QQQQ}");
+		class_addMethod(c, S("setScissorRects:count:"), (IMP)render_scissors, "v@:r^{?=QQQQ}Q");
 		class_addMethod(c, S("setCullMode:"), (IMP)render_cull, "v@:Q");
 		class_addMethod(c, S("setFrontFacingWinding:"), (IMP)render_winding, "v@:Q");
 		class_addMethod(c, S("setTriangleFillMode:"), (IMP)render_fill, "v@:Q");
@@ -4974,6 +5073,16 @@ register_object_classes(Class device)
 	class_addMethod(device, S("maxFragmentSamplers"), (IMP)device_max_fragment_samplers, "Q@:");
 	class_addMethod(device, S("gpuCoreCount"), (IMP)device_core_count, "Q@:");
 	class_addMethod(device, S("recommendedMaxWorkingSetSize"), (IMP)device_working_set, "Q@:");
+	class_addMethod(device, S("supportsFamily:"), (IMP)device_supports_family, "B@:q");
+	class_addMethod(device, S("supportsSampleCount:"), (IMP)device_supports_samples, "B@:Q");
+	class_addMethod(device, S("supportsTextureSampleCount:"), (IMP)device_supports_samples, "B@:Q");
+	class_addMethod(device, S("supportsVertexAmplificationCount:"), (IMP)device_one_amplification, "B@:Q");
+	class_addMethod(device, S("currentAllocatedSize"), (IMP)device_allocated, "Q@:");
+	class_addMethod(device, S("maxThreadsPerThreadgroup"), (IMP)device_max_threads, "{?=QQQ}@:");
+	class_addMethod(device, S("maxThreadgroupMemoryLength"), (IMP)device_threadgroup_memory, "Q@:");
+	class_addMethod(device, S("maxComputeThreadgroupMemory"), (IMP)device_threadgroup_memory, "Q@:");
+	class_addMethod(device, S("maxTextureLayers"), (IMP)device_max_layers, "Q@:");
+	class_addMethod(device, S("featureProfile"), (IMP)object_zero, "Q@:");
 }
 
 /* ---- loading ---- */

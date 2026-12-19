@@ -80,6 +80,13 @@ bool b2l_amfi_cache_entitled(proc_t process)
     b2l_ent_release(e);
     return allowed;
 }
+/* The entitlement as a boolean, from a credential the caller keeps alive. The
+ * label is immutable once the credential is published. */
+bool b2l_amfi_cred_bool(struct ucred *cred,const char *name)
+{
+    if(!cred||!name||!b2l_amfi_active()||b2l_amfi_slot<0)return false;
+    return b2l_ent_bool(label_ent(mac_cred_label(cred)),name);
+}
 int b2l_amfi_proc_copy_cdhash(proc_t process,uint8_t out[20],uint8_t*type)
 {
  if(out)memset(out,0,20);if(type)*type=0;if(!out||!type)return EINVAL;

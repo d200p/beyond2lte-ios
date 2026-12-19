@@ -214,7 +214,24 @@ struct b2l_mtl_device {
 	struct pipe_resource *zero_texture;             /* 1 x 1, RGBA 0 */
 	struct pipe_sampler_view *zero_view;
 	void *default_sampler, *default_dsa, *default_blend, *default_velems;
-	void *rasterizers[256];                         /* by raster_key() */
+	void *rasterizers[256 * 9];                     /* by rasterizer()'s key */
+	struct biased_rasterizer {                      /* those with a depth bias (round 122) */
+		unsigned key;
+		float bias[3];
+		void *cso;
+	} biased[32];
+	unsigned biased_next;
+	/* Round 122: copies of constant buffers bound at an offset that is not a
+	 * multiple of 16 (constant_unaligned), for one command buffer. */
+	struct unaligned_copy {
+		const struct b2l_mtl_buffer *buffer;
+		uint64_t start;                         /* the buffer's byte that the copy begins with */
+		struct pipe_resource *res;              /* a reference */
+		unsigned at;
+	} unaligned[32];
+	unsigned unaligned_count;
+	bool gpu_wrote;                                 /* a buffer, in this command buffer */
+	bool gpu_wrote_since;                           /* in any, and not waited for yet (settle) */
 	/*
 	 * M4 (boot 82): backboardd asked for Core Animation's generic fragment
 	 * shader (fixed_frag_lph_cpf, 25,996 NIR instructions) with six pipelines
@@ -272,6 +289,7 @@ struct b2l_mtl_device {
 			unsigned length;
 			struct pipe_resource *res;
 			unsigned offset, size;
+			unsigned copied;                /* round 122: the copy holds only these first bytes, 0: all */
 		} cbuf[B2L_MTL_STAGES][B2L_MTL_MAX_BUFFERS], vb[B2L_MTL_MAX_BUFFERS];
 		unsigned vb_count;
 		struct pipe_sampler_view *views[B2L_MTL_STAGES][B2L_MTL_MAX_TEXTURES];
@@ -409,6 +427,7 @@ settle(struct b2l_mtl_device *dev)
 		dev->screen->fence_reference(dev->screen, &fence, NULL);
 	}
 	dev->pending = false;
+	dev->gpu_wrote_since = false;
 }
 
 /* ---- formats ---- */
@@ -434,6 +453,8 @@ pixel_format(uint32_t mtl)
 	case 33: return PIPE_FORMAT_R8G8_UINT;
 	case 34: return PIPE_FORMAT_R8G8_SINT;
 	case 40: return PIPE_FORMAT_B5G6R5_UNORM;
+	case 42: return PIPE_FORMAT_A4B4G4R4_UNORM;
+	case 43: return PIPE_FORMAT_B5G5R5A1_UNORM;
 	case 53: return PIPE_FORMAT_R32_UINT;
 	case 54: return PIPE_FORMAT_R32_SINT;
 	case 55: return PIPE_FORMAT_R32_FLOAT;
@@ -465,12 +486,53 @@ pixel_format(uint32_t mtl)
 	case 123: return PIPE_FORMAT_R32G32B32A32_UINT;
 	case 124: return PIPE_FORMAT_R32G32B32A32_SINT;
 	case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+	/* Round 122 (boot 121): ETC2 and ASTC, which the Mali reads itself. Weather
+	 * ended on an 8x8 one it was refused, Photos on a 4x4 one. The HDR ones
+	 * (222-236) are still refused. */
+	case 170: return PIPE_FORMAT_ETC2_R11_UNORM;
+	case 172: return PIPE_FORMAT_ETC2_R11_SNORM;
+	case 174: return PIPE_FORMAT_ETC2_RG11_UNORM;
+	case 176: return PIPE_FORMAT_ETC2_RG11_SNORM;
+	case 178: return PIPE_FORMAT_ETC2_RGBA8;
+	case 179: return PIPE_FORMAT_ETC2_SRGBA8;
+	case 180: return PIPE_FORMAT_ETC2_RGB8;
+	case 181: return PIPE_FORMAT_ETC2_SRGB8;
+	case 182: return PIPE_FORMAT_ETC2_RGB8A1;
+	case 183: return PIPE_FORMAT_ETC2_SRGB8A1;
+	case 186: return PIPE_FORMAT_ASTC_4x4_SRGB;
+	case 187: return PIPE_FORMAT_ASTC_5x4_SRGB;
+	case 188: return PIPE_FORMAT_ASTC_5x5_SRGB;
+	case 189: return PIPE_FORMAT_ASTC_6x5_SRGB;
+	case 190: return PIPE_FORMAT_ASTC_6x6_SRGB;
+	case 192: return PIPE_FORMAT_ASTC_8x5_SRGB;
+	case 193: return PIPE_FORMAT_ASTC_8x6_SRGB;
+	case 194: return PIPE_FORMAT_ASTC_8x8_SRGB;
+	case 195: return PIPE_FORMAT_ASTC_10x5_SRGB;
+	case 196: return PIPE_FORMAT_ASTC_10x6_SRGB;
+	case 197: return PIPE_FORMAT_ASTC_10x8_SRGB;
+	case 198: return PIPE_FORMAT_ASTC_10x10_SRGB;
+	case 199: return PIPE_FORMAT_ASTC_12x10_SRGB;
+	case 200: return PIPE_FORMAT_ASTC_12x12_SRGB;
+	case 204: return PIPE_FORMAT_ASTC_4x4;
+	case 205: return PIPE_FORMAT_ASTC_5x4;
+	case 206: return PIPE_FORMAT_ASTC_5x5;
+	case 207: return PIPE_FORMAT_ASTC_6x5;
+	case 208: return PIPE_FORMAT_ASTC_6x6;
+	case 210: return PIPE_FORMAT_ASTC_8x5;
+	case 211: return PIPE_FORMAT_ASTC_8x6;
+	case 212: return PIPE_FORMAT_ASTC_8x8;
+	case 213: return PIPE_FORMAT_ASTC_10x5;
+	case 214: return PIPE_FORMAT_ASTC_10x6;
+	case 215: return PIPE_FORMAT_ASTC_10x8;
+	case 216: return PIPE_FORMAT_ASTC_10x10;
+	case 217: return PIPE_FORMAT_ASTC_12x10;
+	case 218: return PIPE_FORMAT_ASTC_12x12;
 	case 250: return PIPE_FORMAT_Z16_UNORM;
 	case 252: return PIPE_FORMAT_Z32_FLOAT;
 	case 253: return PIPE_FORMAT_S8_UINT;
 	case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;
 	case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
-	default: return PIPE_FORMAT_NONE;   /* the XR formats, packed 16-bit ones, compressed */
+	default: return PIPE_FORMAT_NONE;   /* the XR formats, A1BGR5, BC, ASTC HDR */
 	}
 }
 
@@ -984,6 +1046,9 @@ texture_template(const struct b2l_mtl_texture_desc *d, struct pipe_resource *t, 
 	t->usage = PIPE_USAGE_DEFAULT;
 	bool zs = util_format_is_depth_or_stencil(t->format);
 	t->bind = PIPE_BIND_SAMPLER_VIEW;
+	if (util_format_is_compressed(t->format)) {
+		return true;            /* only read, whatever the usage says */
+	}
 	/* MTLTextureUsageUnknown (0) allows everything */
 	if (d->usage == 0 || (d->usage & 4)) {
 		t->bind |= zs ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET;
@@ -1681,15 +1746,17 @@ texture_replace(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, 
 	}
 	struct pipe_box box;
 	texture_box(t, region, slice, &box);
-	uint64_t image = bytes_per_image != 0 ? bytes_per_image : bytes_per_row * (uint64_t)box.height;
+	/* bytes_per_row is a row of blocks for a compressed format */
+	uint64_t image = bytes_per_image != 0 ? bytes_per_image :
+	    bytes_per_row * util_format_get_nblocksy(t->format, box.height);
 	const uint64_t u0 = now_us();
 	pthread_mutex_lock(&t->dev->lock);
 	t->dev->pipe->texture_subdata(t->dev->pipe, t->res, texture_level(t, level), PIPE_MAP_WRITE, &box, bytes,
 	    (unsigned)bytes_per_row, (uintptr_t)image);
 	pthread_mutex_unlock(&t->dev->lock);
 	__atomic_add_fetch(&upload_count, 1, __ATOMIC_RELAXED);
-	__atomic_add_fetch(&upload_bytes, (uint64_t)box.width * box.height * box.depth *
-	    util_format_get_blocksize(t->format), __ATOMIC_RELAXED);
+	__atomic_add_fetch(&upload_bytes, (uint64_t)util_format_get_nblocks(t->format, box.width, box.height) *
+	    box.depth * util_format_get_blocksize(t->format), __ATOMIC_RELAXED);
 	const uint64_t u1 = now_us() - u0;
 	__atomic_add_fetch(&upload_us, u1, __ATOMIC_RELAXED);
 	stall_add(STALL_UPLOAD, u1);
@@ -1707,10 +1774,11 @@ texture_read_locked(struct b2l_mtl_texture *t, const struct pipe_box *box, uint3
 	if (map == NULL) {
 		return;
 	}
-	size_t row = (size_t)box->width * util_format_get_blocksize(t->format);
-	uint64_t image = bytes_per_image != 0 ? bytes_per_image : bytes_per_row * (uint64_t)box->height;
+	size_t row = (size_t)util_format_get_nblocksx(t->format, box->width) * util_format_get_blocksize(t->format);
+	const unsigned rows = util_format_get_nblocksy(t->format, box->height);
+	uint64_t image = bytes_per_image != 0 ? bytes_per_image : bytes_per_row * (uint64_t)rows;
 	for (int z = 0; z < box->depth; z++) {
-		for (int y = 0; y < box->height; y++) {
+		for (unsigned y = 0; y < rows; y++) {
 			memcpy(out + (uint64_t)z * image + (uint64_t)y * bytes_per_row,
 			    map + (size_t)z * transfer->layer_stride + (size_t)y * transfer->stride, row);
 		}
@@ -2663,6 +2731,9 @@ struct stage_bindings {
 	uint32_t image_mask, image_written;     /* textures written (storage images) */
 	void *inline_samplers[B2L_MTL_MAX_SAMPLERS];    /* constexpr samplers, made here */
 	unsigned argument_members;              /* not bound yet: logged when made */
+	/* round 122: the bytes of each constant buffer the shader reads when it
+	 * reads fixed ones only, 0 when it also computes where to read */
+	uint32_t ubo_bytes[B2L_MTL_MAX_BUFFERS];
 };
 
 struct b2l_mtl_render_pipeline {
@@ -2675,6 +2746,7 @@ struct b2l_mtl_render_pipeline {
 	unsigned vb_count;                      /* the highest of them + 1 */
 	int zero_slot;                          /* the slot of the attributes not described, -1: none */
 	bool point_size;                        /* the vertex function writes [[point_size]] */
+	unsigned clip_planes;                   /* how many [[clip_distance]] it writes, 0 to 8 */
 	bool vs_shared, fs_shared;              /* M4: vs, fs are entries of dev->shaders */
 	struct stage_bindings bind[2];          /* B2L_MTL_VERTEX, B2L_MTL_FRAGMENT */
 	struct b2l_mtl_render_pipeline_desc desc;
@@ -2951,10 +3023,43 @@ blend_op(uint32_t op)
 
 /* What one stage reads (struct stage_bindings), from its interface. */
 static void
-collect_bindings(const struct air_shader_info *info, unsigned ubos, struct stage_bindings *b)
+collect_bindings(const struct air_shader_info *info, const nir_shader *nir, struct stage_bindings *b)
 {
 	memset(b, 0, sizeof(*b));
-	b->ubos = MIN2(ubos, B2L_MTL_MAX_BUFFERS);
+	b->ubos = MIN2(nir->info.num_ubos, B2L_MTL_MAX_BUFFERS);
+	bool computed[B2L_MTL_MAX_BUFFERS] = { false };
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				if (instr->type != nir_instr_type_intrinsic) {
+					continue;
+				}
+				const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+				if (in->intrinsic != nir_intrinsic_load_ubo) {
+					continue;
+				}
+				if (!nir_src_is_const(in->src[0])) {
+					memset(computed, true, sizeof(computed));
+					continue;
+				}
+				const uint64_t ubo = nir_src_as_uint(in->src[0]);
+				if (ubo >= B2L_MTL_MAX_BUFFERS) {
+					continue;
+				}
+				if (!nir_src_is_const(in->src[1])) {
+					computed[ubo] = true;
+					continue;
+				}
+				const uint64_t end = nir_src_as_uint(in->src[1]) + in->def.num_components * (in->def.bit_size / 8u);
+				b->ubo_bytes[ubo] = (uint32_t)MAX2(b->ubo_bytes[ubo], MIN2(end, 65536));
+			}
+		}
+	}
+	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+		if (computed[i]) {
+			b->ubo_bytes[i] = 0;
+		}
+	}
 	for (unsigned i = 0; i < info->num_resources; i++) {
 		const struct air_resource *r = &info->resources[i];
 		if (r->argbuf_set != ~0u) {
@@ -3830,9 +3935,12 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 		p->vb_count = MAX2(p->vb_count, elements[i].vertex_buffer_index + 1u);
 	}
 	p->point_size = (vs->info.outputs_written & VARYING_BIT_PSIZ) != 0;
-	collect_bindings(&desc->vertex->info, vs->info.num_ubos, &p->bind[B2L_MTL_VERTEX]);
+	if (vs->info.outputs_written & (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)) {
+		p->clip_planes = MIN2(vs->info.clip_distance_array_size, 8);
+	}
+	collect_bindings(&desc->vertex->info, vs, &p->bind[B2L_MTL_VERTEX]);
 	if (fs != NULL) {
-		collect_bindings(&desc->fragment->info, fs->info.num_ubos, &p->bind[B2L_MTL_FRAGMENT]);
+		collect_bindings(&desc->fragment->info, fs, &p->bind[B2L_MTL_FRAGMENT]);
 	}
 
 	struct pipe_blend_state blend;
@@ -4027,7 +4135,7 @@ compute_pipeline_new(struct b2l_mtl_device *dev, struct b2l_mtl_function *functi
 	nir_shader *nir = nir_shader_clone(NULL, function->nir);
 	fold_scratch(nir, function_name(function), NULL);
 	prepare_for_gallium(nir);
-	collect_bindings(&function->info, nir->info.num_ubos, &p->bind);
+	collect_bindings(&function->info, nir, &p->bind);
 	p->threadgroup_bytes = nir->info.shared_size;
 	report->threadgroup_bytes = p->threadgroup_bytes;
 	struct pipe_context *pipe = dev->pipe;
@@ -4192,9 +4300,12 @@ op_unref(struct op *op)
 	case OP_PASS_BEGIN:
 		for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 			obj_unref(op->u.pass.color[i].texture);
+			obj_unref(op->u.pass.color[i].resolve);
 		}
 		obj_unref(op->u.pass.depth.texture);
+		obj_unref(op->u.pass.depth.resolve);
 		obj_unref(op->u.pass.stencil.texture);
+		obj_unref(op->u.pass.stencil.resolve);
 		break;
 	case OP_COPY_BUFFER:
 		obj_unref(op->u.copy_buffer.from);
@@ -4292,9 +4403,12 @@ cmdbuf_pass_begin(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *des
 	op->u.pass = *desc;
 	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 		obj_ref(op->u.pass.color[i].texture);
+		obj_ref(op->u.pass.color[i].resolve);
 	}
 	obj_ref(op->u.pass.depth.texture);
+	obj_ref(op->u.pass.depth.resolve);
 	obj_ref(op->u.pass.stencil.texture);
+	obj_ref(op->u.pass.stencil.resolve);
 }
 
 static void
@@ -4626,6 +4740,7 @@ struct encoder_state {
 	struct b2l_mtl_viewport viewport;
 	struct pipe_scissor_state scissor;
 	uint32_t cull, winding, fill, depth_clip;
+	float depth_bias[3];                            /* units, slope scale, clamp */
 	struct b2l_mtl_depth_stencil *dsa;
 	struct pipe_stencil_ref stencil_ref;
 	struct pipe_blend_color blend_color;
@@ -4672,9 +4787,20 @@ static void *
 rasterizer(struct b2l_mtl_device *dev, const struct encoder_state *st, const struct b2l_mtl_render_pipeline *p)
 {
 	unsigned key = (st->cull & 3) | (st->winding & 1) << 2 | (st->fill & 1) << 3 | (st->depth_clip & 1) << 4 |
-	    (st->samples > 1 ? 1u : 0u) << 5 | (p->point_size ? 1u : 0u) << 6 | (p->desc.rasterization ? 0u : 1u) << 7;
-	if (dev->rasterizers[key] != NULL) {
+	    (st->samples > 1 ? 1u : 0u) << 5 | (p->point_size ? 1u : 0u) << 6 | (p->desc.rasterization ? 0u : 1u) << 7 |
+	    p->clip_planes << 8;
+	/* Round 122: the map draws its roads just above the ground with a depth
+	 * bias. Few values in all, and any of them gets a state of its own. */
+	const bool bias = st->depth_bias[0] != 0.0f || st->depth_bias[1] != 0.0f;
+	struct biased_rasterizer *slot = NULL;
+	if (!bias && dev->rasterizers[key] != NULL) {
 		return dev->rasterizers[key];
+	}
+	for (unsigned i = 0; bias && i < ARRAY_SIZE(dev->biased); i++) {
+		if (dev->biased[i].cso != NULL && dev->biased[i].key == key &&
+		    memcmp(dev->biased[i].bias, st->depth_bias, sizeof(st->depth_bias)) == 0) {
+			return dev->biased[i].cso;
+		}
 	}
 	struct pipe_rasterizer_state r;
 	memset(&r, 0, sizeof(r));
@@ -4699,8 +4825,27 @@ rasterizer(struct b2l_mtl_device *dev, const struct encoder_state *st, const str
 	r.point_size = 1.0f;
 	r.line_width = 1.0f;
 	r.rasterizer_discard = !p->desc.rasterization;
-	dev->rasterizers[key] = dev->pipe->create_rasterizer_state(dev->pipe, &r);
-	return dev->rasterizers[key];
+	r.clip_plane_enable = BITFIELD_MASK(p->clip_planes);
+	if (!bias) {
+		dev->rasterizers[key] = dev->pipe->create_rasterizer_state(dev->pipe, &r);
+		return dev->rasterizers[key];
+	}
+	r.offset_tri = r.offset_line = r.offset_point = 1;
+	r.offset_units = st->depth_bias[0];
+	r.offset_scale = st->depth_bias[1];
+	r.offset_clamp = st->depth_bias[2];
+	void *cso = dev->pipe->create_rasterizer_state(dev->pipe, &r);
+	slot = &dev->biased[dev->biased_next++ % ARRAY_SIZE(dev->biased)];
+	if (slot->cso != NULL) {
+		/* the context may still have it (unbind_all only forgets): another first */
+		dev->pipe->bind_rasterizer_state(dev->pipe, cso);
+		dev->bound.rast = cso;
+		dev->pipe->delete_rasterizer_state(dev->pipe, slot->cso);
+	}
+	slot->key = key;
+	memcpy(slot->bias, st->depth_bias, sizeof(slot->bias));
+	slot->cso = cso;
+	return cso;
 }
 
 /* MTLViewport to Gallium's: NDC +y is up in Metal and row 0 is the top, so
@@ -4799,6 +4944,106 @@ bind_vertex(struct b2l_mtl_device *dev, const struct encoder_state *st, const st
 	pipe->set_vertex_buffers(pipe, count, vb);
 }
 
+/*
+ * Round 122 (boot 121): why every widget was black.
+ *
+ * Metal on Apple's GPUs lets a constant buffer begin at any multiple of 4. The
+ * Mali-G76's descriptor has no room for the low 4 bits of the address, and
+ * Panfrost drops them: at byte 1836 the shader read from byte 1824 on. The
+ * values Panfrost itself pushes (fixed offsets, the first few) came from the
+ * right place, so a shader saw part of its data right. Core Animation packs its
+ * data by 16 and never met it. RenderBox, which draws the widgets, packs by 4.
+ *
+ * Such a binding gets a copy that begins at a multiple of 16: of just the bytes
+ * the shader reads where they are fixed, else of a window of 128 KB shared by
+ * the command buffer's other bindings with the same low bits.
+ */
+#define UNALIGNED_WINDOW (128u << 10)
+#define UNALIGNED_FIXED 4096u
+
+static void
+unaligned_forget(struct b2l_mtl_device *dev)
+{
+	for (unsigned i = 0; i < dev->unaligned_count; i++) {
+		pipe_resource_reference(&dev->unaligned[i].res, NULL);
+	}
+	memset(dev->unaligned, 0, sizeof(dev->unaligned));
+	dev->unaligned_count = 0;
+}
+
+/* After a command that writes a buffer on the GPU: the copies may be old. */
+static void
+gpu_wrote_buffer(struct b2l_mtl_device *dev)
+{
+	dev->gpu_wrote = dev->gpu_wrote_since = true;
+	unaligned_forget(dev);
+	for (unsigned s = 0; s < B2L_MTL_STAGES; s++) {
+		for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+			dev->bound.cbuf[s][i].set = false;
+		}
+	}
+}
+
+/* `c`, set for `b` at an offset that is not a multiple of 16, on a copy; the
+ * caller gives back c->buffer's reference. False: no memory, c is as it was. */
+static bool
+constant_unaligned(struct b2l_mtl_device *dev, const struct b2l_mtl_buffer *b, uint64_t offset, uint32_t fixed,
+    struct pipe_constant_buffer *c)
+{
+	struct u_upload_mgr *upload = dev->pipe->stream_uploader;
+	if (dev->gpu_wrote_since) {
+		settle(dev);
+	}
+	const uint8_t *from = dev->gpu_wrote && b->map != NULL ? b->map : buffer_cpu(b);
+	if (from == NULL) {
+		return false;
+	}
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 2) {
+		b2l_drm_note("mtl: a constant buffer begins at byte %llu, not a multiple of 16: copied (%u bytes read)",
+		    (unsigned long long)offset, fixed);
+	}
+	struct pipe_resource *res = NULL;
+	unsigned at = 0;
+	if (fixed != 0 && fixed <= UNALIGNED_FIXED) {
+		const unsigned size = (unsigned)MIN2(b->length - offset, fixed);
+		u_upload_data(upload, 0, size, 16, from + offset, &at, &res);
+		if (res == NULL) {
+			return false;
+		}
+		c->buffer = res;
+		c->buffer_offset = at;
+		c->buffer_size = size;
+		return true;
+	}
+	const uint64_t low = offset & 15, window = (offset - low) / 65536 * 65536, start = window + low;
+	struct unaligned_copy *u = NULL;
+	for (unsigned i = 0; i < dev->unaligned_count && u == NULL; i++) {
+		if (dev->unaligned[i].buffer == b && dev->unaligned[i].start == start) {
+			u = &dev->unaligned[i];
+		}
+	}
+	if (u == NULL) {
+		u_upload_data(upload, 0, (unsigned)MIN2(b->length - start, UNALIGNED_WINDOW), 16, from + start, &at, &res);
+		if (res == NULL) {
+			return false;
+		}
+		if (dev->unaligned_count == ARRAY_SIZE(dev->unaligned)) {
+			unaligned_forget(dev);
+		}
+		u = &dev->unaligned[dev->unaligned_count++];
+		u->buffer = b;
+		u->start = start;
+		u->res = res;           /* the upload's reference */
+		u->at = at;
+	}
+	c->buffer = NULL;
+	pipe_resource_reference(&c->buffer, u->res);
+	c->buffer_offset = u->at + (unsigned)(offset - start);
+	c->buffer_size = (unsigned)MIN2(b->length - offset, 65536);
+	return true;
+}
+
 /* One stage's buffers, textures and samplers; a zero stand-in for what the
  * shader reads and the encoder did not bind. */
 static void
@@ -4825,7 +5070,8 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 		 * same data (the CPU wrote it before the commit), and bytes are
 		 * compared */
 		struct bound_cbuf *k = &dev->bound.cbuf[s][i];
-		if (k->set && (c.user_buffer != NULL ?
+		const uint32_t fixed = b->ubo_bytes[i];
+		if (k->set && (k->copied == 0 || (fixed != 0 && fixed <= k->copied)) && (c.user_buffer != NULL ?
 		    k->bytes != NULL && k->length == c.buffer_size &&
 		    (k->bytes == c.user_buffer || memcmp(k->bytes, c.user_buffer, c.buffer_size) == 0) :
 		    k->bytes == NULL && k->res == c.buffer && k->offset == c.buffer_offset && k->size == c.buffer_size)) {
@@ -4838,8 +5084,17 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 		k->res = c.buffer;
 		k->offset = c.buffer_offset;
 		k->size = c.buffer_size;
+		k->copied = 0;
 		dev->state_set++;
+		const bool copied = c.user_buffer == NULL && (c.buffer_offset & 15) != 0 &&
+		    constant_unaligned(dev, bb->buffer, bb->offset, fixed, &c);
+		if (copied && fixed != 0 && fixed <= UNALIGNED_FIXED) {
+			k->copied = fixed;
+		}
 		pipe->set_constant_buffer(pipe, shader, i, false, &c);
+		if (copied) {
+			pipe_resource_reference(&c.buffer, NULL);       /* the context has its own */
+		}
 	}
 	unsigned n = util_last_bit(b->ssbo_mask);
 	if (n != 0) {
@@ -5178,6 +5433,12 @@ exec_state(struct encoder_state *st, const struct op *op)
 		case B2L_MTL_WINDING: st->winding = op->u.raster.value; break;
 		case B2L_MTL_FILL: st->fill = op->u.raster.value; break;
 		case B2L_MTL_DEPTH_CLIP: st->depth_clip = op->u.raster.value; break;
+		case B2L_MTL_DEPTH_BIAS:
+		case B2L_MTL_DEPTH_BIAS + 1:
+		case B2L_MTL_DEPTH_BIAS + 2:
+			memcpy(&st->depth_bias[op->u.raster.which - B2L_MTL_DEPTH_BIAS], &op->u.raster.value,
+			    sizeof(float));
+			break;
 		default: break;
 		}
 		break;
@@ -5363,6 +5624,60 @@ exec_pass_begin(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, const struc
 	encoder_reset(st, width, height, MAX2(samples, 1));
 }
 
+/*
+ * Round 122 (boot 121): the end of a pass that draws with several samples.
+ * MTLStoreActionMultisampleResolve (2), and StoreAndMultisampleResolve (3),
+ * leave their average in the attachment's resolveTexture: the drawable, in Maps
+ * and in Weather, which draw everything with 4 samples. Nothing did it, and
+ * the map was black whatever its shaders drew. Gallium's blit from 4 samples to
+ * 1 averages them, in linear light for an sRGB format, as Metal does; for depth
+ * and stencil it takes sample 0, Metal's default filter. Unknown (4) is an
+ * action that comes later, and with a resolveTexture it is one of the two.
+ */
+static void
+exec_resolve(struct b2l_mtl_device *dev, const struct b2l_mtl_attachment *a, unsigned mask)
+{
+	struct b2l_mtl_texture *from = a->texture, *to = a->resolve;
+	if (from == NULL || to == NULL || a->store < 2 || from->res->nr_samples < 2 || to->res->nr_samples > 1 ||
+	    texture_level(from, a->level) > from->res->last_level ||
+	    texture_level(to, a->resolve_level) > to->res->last_level) {
+		return;
+	}
+	struct pipe_blit_info blit;
+	memset(&blit, 0, sizeof(blit));
+	blit.src.resource = from->res;
+	blit.src.level = texture_level(from, a->level);
+	blit.src.format = from->format;
+	blit.dst.resource = to->res;
+	blit.dst.level = texture_level(to, a->resolve_level);
+	blit.dst.format = to->format;
+	const unsigned w = MIN2(u_minify(from->res->width0, blit.src.level), u_minify(to->res->width0, blit.dst.level));
+	const unsigned h = MIN2(u_minify(from->res->height0, blit.src.level), u_minify(to->res->height0, blit.dst.level));
+	u_box_3d(0, 0, (int)texture_layer(from, a->slice, a->depth_plane), (int)w, (int)h, 1, &blit.src.box);
+	u_box_3d(0, 0, (int)texture_layer(to, a->resolve_slice, a->resolve_depth_plane), (int)w, (int)h, 1,
+	    &blit.dst.box);
+	blit.mask = mask;
+	blit.filter = PIPE_TEX_FILTER_NEAREST;
+	dev->pipe->blit(dev->pipe, &blit);
+	shadow_drawn(dev, to->res);
+	dev->pending = true;
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 4) {
+		b2l_drm_note("mtl: %s %ux%u, %u samples, resolved into %s", util_format_short_name(from->format), w, h,
+		    from->res->nr_samples, util_format_short_name(to->format));
+	}
+}
+
+static void
+exec_pass_end(struct b2l_mtl_device *dev, const struct b2l_mtl_pass_desc *pass)
+{
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		exec_resolve(dev, &pass->color[i], PIPE_MASK_RGBA);
+	}
+	exec_resolve(dev, &pass->depth, PIPE_MASK_Z);
+	exec_resolve(dev, &pass->stencil, PIPE_MASK_S);
+}
+
 static void
 exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 {
@@ -5376,7 +5691,7 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 	texture_box(t, &op->u.buffer_texture.region, op->u.buffer_texture.slice, &box);
 	uint64_t row = op->u.buffer_texture.bytes_per_row;
 	uint64_t image = op->u.buffer_texture.bytes_per_image != 0 ? op->u.buffer_texture.bytes_per_image :
-	    row * (uint64_t)box.height;
+	    row * util_format_get_nblocksy(t->format, box.height);
 	uint64_t need = op->u.buffer_texture.offset + image * (uint64_t)box.depth;
 	if (need > b->length + 16) {
 		return;
@@ -5408,8 +5723,8 @@ linear_collect(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_texture **list, bool *w
 {
 	unsigned n = 0;
 	util_dynarray_foreach(&cb->ops, struct op, op) {
-		struct b2l_mtl_texture *used[B2L_MTL_MAX_COLORS + 2];
-		bool writes[B2L_MTL_MAX_COLORS + 2];
+		struct b2l_mtl_texture *used[2 * B2L_MTL_MAX_COLORS + 2];
+		bool writes[2 * B2L_MTL_MAX_COLORS + 2];
 		unsigned k = 0;
 		switch (op->kind) {
 		case OP_SET_TEXTURE:
@@ -5424,6 +5739,8 @@ linear_collect(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_texture **list, bool *w
 		case OP_PASS_BEGIN:
 			for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 				used[k] = op->u.pass.color[i].texture;
+				writes[k++] = true;
+				used[k] = op->u.pass.color[i].resolve;
 				writes[k++] = true;
 			}
 			break;
@@ -5630,13 +5947,20 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	for (unsigned i = 0; i < linears; i++) {
 		linear_sync(linear[i], false);
 	}
+	const struct b2l_mtl_pass_desc *pass = NULL;    /* the one that is open */
+	dev->gpu_wrote = false;
 	util_dynarray_foreach(&cb->ops, struct op, op) {
 		struct pipe_box box;
 		switch (op->kind) {
 		case OP_PASS_BEGIN:
 			exec_pass_begin(cb, st, &op->u.pass, first[0] == 0 ? first : NULL, sizeof(first));
+			pass = &op->u.pass;
 			break;
 		case OP_PASS_END:
+			if (pass != NULL) {
+				exec_pass_end(dev, pass);
+				pass = NULL;
+			}
 			st->in_pass = false;
 			break;
 		case OP_SET_PIPELINE:
@@ -5656,6 +5980,10 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 		case OP_DRAW: {
 			const uint64_t d0 = now_us();
 			exec_draw(dev, st, &op->u.draw, first, sizeof(first));
+			if (st->pipeline != NULL && (st->pipeline->bind[B2L_MTL_VERTEX].ssbo_written |
+			    st->pipeline->bind[B2L_MTL_FRAGMENT].ssbo_written) != 0) {
+				gpu_wrote_buffer(dev);
+			}
 			dev->draw_us += now_us() - d0;
 			slow_draw(st, now_us() - d0);
 			break;
@@ -5668,6 +5996,9 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			break;
 		case OP_DISPATCH:
 			exec_dispatch(dev, st, op, first, sizeof(first));
+			if (st->compute != NULL && st->compute->bind.ssbo_written != 0) {
+				gpu_wrote_buffer(dev);
+			}
 			break;
 		case OP_COPY_BUFFER:
 			if (op->u.copy_buffer.from->res == NULL || op->u.copy_buffer.to->res == NULL) {
@@ -5683,6 +6014,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			u_box_1d((unsigned)op->u.copy_buffer.from_offset, (unsigned)op->u.copy_buffer.size, &box);
 			pipe->resource_copy_region(pipe, op->u.copy_buffer.to->res, 0, (unsigned)op->u.copy_buffer.to_offset,
 			    0, 0, op->u.copy_buffer.from->res, 0, &box);
+			gpu_wrote_buffer(dev);
 			break;
 		case OP_FILL_BUFFER:
 			if (op->u.fill.buffer->res == NULL) {
@@ -5696,6 +6028,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			}
 			pipe->clear_buffer(pipe, op->u.fill.buffer->res, (unsigned)op->u.fill.offset,
 			    (unsigned)op->u.fill.length, &op->u.fill.value, 1);
+			gpu_wrote_buffer(dev);
 			break;
 		case OP_COPY_TEXTURE: {
 			struct b2l_mtl_texture *from = op->u.copy_texture.from, *to = op->u.copy_texture.to;
@@ -5715,6 +6048,8 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			exec_buffer_texture(cb, op);
 			if (op->kind == OP_BUFFER_TO_TEXTURE && op->u.buffer_texture.texture != NULL) {
 				shadow_drawn(dev, op->u.buffer_texture.texture->res);
+			} else if (op->kind == OP_TEXTURE_TO_BUFFER) {
+				gpu_wrote_buffer(dev);
 			}
 			break;
 		case OP_GENERATE_MIPMAPS:
@@ -5739,6 +6074,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	if (st->draws != 0) {
 		unbind_all(dev);
 	}
+	unaligned_forget(dev);
 	free(st);
 	/* Let go of the surfaces: the context keeps its own references in its
 	 * framebuffer state until it is replaced. */
@@ -5844,5 +6180,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version >= 2 && version <= B2L_MTL_API_VERSION ? &api : NULL;
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* version 8 changed a structure */
 }

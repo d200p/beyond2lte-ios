@@ -61,6 +61,7 @@ struct air_ptr {
    enum air_ptr_class class;
    unsigned binding;
    bool is_image;                    /* a texture the shader writes: an image, not a view */
+   unsigned handles;                 /* S10 port: how many textures or samplers an argument is */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
 };
@@ -274,6 +275,8 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      nir_variable *var2;     /* [[clip_distance]] 5 to 8: the second vec4 */
+      bool absent;            /* [[function_constant(false)]]: nothing is written */
    } *outputs;
 
    unsigned scratch_size;
@@ -291,6 +294,8 @@ bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
 /* value bookkeeping */
 struct air_val *air_val_ssa(struct air_ctx *c, nir_def *def);
 struct air_val *air_val_ptr(struct air_ctx *c, struct air_ptr ptr);
+bool air_copy_handles(struct air_ctx *c, const struct air_val *dst, const struct air_val *src,
+                      uint64_t bytes);
 struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
 void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
 

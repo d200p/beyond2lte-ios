@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 7
+#define B2L_MTL_API_VERSION 8
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -43,6 +43,7 @@
 #define B2L_MTL_WINDING    1
 #define B2L_MTL_FILL       2
 #define B2L_MTL_DEPTH_CLIP 3
+#define B2L_MTL_DEPTH_BIAS 4    /* to 6 (round 122): units, slope scale and clamp, the bits of a float */
 
 struct b2l_mtl_device;
 struct b2l_mtl_buffer;
@@ -151,6 +152,10 @@ struct b2l_mtl_attachment {
 	uint32_t load, store;                   /* MTLLoadAction, MTLStoreAction */
 	double clear[4];                        /* colour; clear[0] is the depth of a depth attachment */
 	uint32_t clear_stencil;
+	/* version 8 (round 122): where MTLStoreActionMultisampleResolve puts the
+	 * one sample the texture's samples come to; NULL: nowhere */
+	struct b2l_mtl_texture *resolve;
+	uint32_t resolve_level, resolve_slice, resolve_depth_plane;
 };
 
 struct b2l_mtl_pass_desc {

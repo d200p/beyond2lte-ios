@@ -1358,3 +1358,33 @@ key gets a salt ("b2l:nodemote"), so neither the memory cache nor the disk
 cache gives back the old translation. If the widgets then show something
 (not necessarily right), the discards are what blanks them. This is a test,
 not a fix.
+
+### Boot 121 (build 114, iOS 27): the black widgets explained, and round 122
+
+**Constant buffers.** Metal lets one begin at any multiple of 4. Panfrost puts the address in a
+descriptor of the Mali-G76 whose low 4 bits do not exist, so a binding at byte 1836 was read from
+byte 1824 on. The values Panfrost pushes itself (fixed offsets, the first few) came from the
+right place, which is why shaders saw part of their data right and the search for a discard
+(rounds 102 to 104) led nowhere. Core Animation packs its data by 16 and never met it; RenderBox
+packs by 4. A binding at such an offset now gets a copy that begins at a multiple of 16: the bytes
+the shader reads where they are fixed, else a window of 128 KB shared by the command buffer's
+other bindings with the same low bits. A command that writes a buffer makes the copies old.
+
+**Samples.** `MTLStoreActionMultisampleResolve` did nothing. Maps and Weather draw everything
+with 4 samples, so what they showed was never written. A Gallium blit from 4 samples to 1 does it
+at the end of the pass; depth and stencil take sample 0, Metal's default.
+
+**Families.** `supportsFamily:` still says no to everyone but Metal Performance Shaders, which
+gets Apple 1 and 2: it aborts the program on a device of no family, and the lowest one keeps it
+off tile shaders and image blocks.
+
+**Smaller:** depth bias (API 8), clip distances as planes of the rasterizer, ETC2, EAC and ASTC
+textures, `setScissorRects:count:`.
+
+**Translator.** Arrays of textures and samplers as one argument, with a constant index; a `memcpy`
+of them into a local; `[[clip_distance]]` up to 8; `median3`; arguments and results behind a
+function constant that is false, of any kind, argument buffers included; and constants followed
+through `select`, `&&`, `||` and phis, so a branch on a function constant is decided even when LLVM
+hid it. Still refused: argument buffers with inline constants or with sets inside them (the
+particles of Weather's rain and snow), imageblocks that are really used, and shaders that choose
+a texture at run time.

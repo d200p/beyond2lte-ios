@@ -164,6 +164,55 @@ ends in its first two minutes. `tests/test_metal_memory.py`, `tests/test_mali_bo
 Not explained: why the textures went from 635 to 1106 MB in the last minutes. The census by name
 is there to tell.
 
+## The third boot (boot 121, build 114) and round 122 (patch 0078)
+
+The GPU's memory held, the display went off and on, the Wi-Fi stayed up. What the owner found
+wrong, and its cause:
+
+| What | Cause | Round 122 |
+|---|---|---|
+| Black widgets | RenderBox binds constant buffers at any multiple of 4; the Mali's descriptor drops the low 4 bits of the address (`docs/metal-on-panfrost.md`) | Copies that begin at a multiple of 16 |
+| Weather ends | Metal Performance Shaders aborts on a device of no Apple family; then its resampling kernels were refused | One family, for that library only; the translator decides branches on function constants |
+| Maps without its map | Everything is drawn with 4 samples and the end of the pass did not bring them together; 8 shaders refused | Multisample resolve, clip distances, depth bias, `median3`, arguments behind a constant that is off |
+| Photos ends | Its one fragment shader takes arrays of textures | Arrays of textures and samplers |
+| Measure, Games, Fitness, Freeform, Apple Vision Pro | They go on with the missing Metal device | Named in `b2l-metal.c`; patch 0078 gives the device, until the next boot, to any app that ends badly |
+| Music ends (TV and Books would too) | Our sandbox refused the extension class `com.apple.tcc.kTCCServiceMediaLibrary`. The same refusal stopped the share sheet's extensions, siriactionsd, callservicesd and mobileassetd's fonts | Every well-formed class (`b2l_sandbox_extensions.h`) |
+| Journal ends | See below | The images for a P3 display |
+| Battery icon half under the camera | Not iOS's fault: the S10's hole is where iOS puts the battery when the Wi-Fi icon is there | 44 points more of inset in the status bar (`b2l-kbd.c`, `b2l_hole_points=N`) |
+
+Found in the same log, without a report:
+
+- network delegation refused 6000 times: the privileges now follow the caller's entitlements
+  (`b2l_sandbox_priv.h`; `b2l_priv=0` goes back to none);
+- 5100 faults of backboardd for `IOSurfaceQueryTransactionList` (selector 58); surfaces used
+  again kept the attachments of their last picture (traps 8 and 9);
+- `VirtualTemperature` of the battery (5700 messages) and `kern.monotonicclock` (locationd).
+
+### Images for a wide-color display
+
+An iPhone17,2 has a P3 display, and Apple thins its apps for it: some images exist in their P3
+form only. Our display says sRGB, the apps ask for sRGB, and CoreUI falls back from P3 to sRGB
+but not the other way. Journal's `UIImage(resource:)` got nil for "EmptyJournalIcon" and
+stopped; Photos' widget missed an icon too.
+
+Where UIKit takes the gamut from: `UIScreen` <- `FBSDisplayConfiguration` <- `CADisplay`, a flag
+backboardd's render server sends. `artwork-display-gamut` of the device tree is used only by the
+color picker. Making the display itself P3 would also make UIKit and the image renderer draw in
+10 and 16 bits for each color, formats our Metal layer does not all have. So only the lookup
+changes: `b2l-kbd.c` replaces the one method of CUICatalog that all lookups by name go through,
+in apps and SpringBoard, with iOS 26 and 27. When it finds nothing for sRGB it looks again for P3;
+what is found today stays as it is (`b2l_gamut=0` turns it off). App extensions, so widgets, do not load that library yet.
+
+### Not explained, or not tried
+
+- Measure needs the camera and ARKit: it should open, not more.
+- callservicesd, chronod, contextstored and replicatord ended once each in Core Animation's
+  first question about displays, at the start.
+- locationd's kqueue error, terminusd, fileindexerd, spotlightknowledged.updater.
+- thermalmonitord finds no HID sensors; SpringBoard's `setGPURole` with nil.
+- AMFI operations 0x5f and 0x60 are refused.
+- The GPU's memory went from 491 to 1607 MB in the evening, under its limit.
+
 ## Two roots in USERDATA
 
 iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first
@@ -195,7 +244,9 @@ reads the second root.
 4. **Done on 18 December, no picture yet** (boot 119, above).
 5. **Done on 19 December.** Build 113 with round 120: iOS 27 at the Home screen (boot 120).
    Selector 0 brings iOS 26 back.
-6. The stub pages converted on the phone, then Mesa and build 114 with round 121.
+6. **Done on 19 December.** The stub pages converted on the phone, then Mesa and build 114 with
+   round 121 (boot 121, above).
+7. Mesa and build 115 with round 122.
 
 ## Known unknowns
 

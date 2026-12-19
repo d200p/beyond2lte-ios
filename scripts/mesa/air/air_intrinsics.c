@@ -589,6 +589,18 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       else
          r = lo ? nir_umin(&c->b, nir_umin(&c->b, a[0], a[1]), a[2])
                 : nir_umax(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]);
+   } else if (!strcmp(op, "fast_fmedian3") || !strcmp(op, "fmedian3") || !strcmp(op, "median3")) {
+      /* S10 port (round 122): the middle one of three. The map's blending of
+       * pictures (Textured::texture_blend_fragment) sorts colours with it. It is
+       * max(min(a,b), min(max(a,b), c)). */
+      nir_def *lo = is_float ? nir_fmin(&c->b, a[0], a[1]) :
+         is_signed ? nir_imin(&c->b, a[0], a[1]) : nir_umin(&c->b, a[0], a[1]);
+      nir_def *hi = is_float ? nir_fmax(&c->b, a[0], a[1]) :
+         is_signed ? nir_imax(&c->b, a[0], a[1]) : nir_umax(&c->b, a[0], a[1]);
+      hi = is_float ? nir_fmin(&c->b, hi, a[2]) :
+         is_signed ? nir_imin(&c->b, hi, a[2]) : nir_umin(&c->b, hi, a[2]);
+      r = is_float ? nir_fmax(&c->b, lo, hi) :
+         is_signed ? nir_imax(&c->b, lo, hi) : nir_umax(&c->b, lo, hi);
    } else if (!strcmp(op, "fast_clamp") || !strcmp(op, "clamp")) {
       if (is_float)
          r = nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]);
@@ -1662,6 +1674,8 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       uint64_t bytes;
       if (!air_const_uint(in->operands[3], &bytes))
          return air_error(c, "intrinsic: memcpy of a run-time length");
+      if (src->ptr.class == AIR_PTR_TEXTURE || src->ptr.class == AIR_PTR_SAMPLER)
+         return air_copy_handles(c, dst, src, bytes);
       /* in 4-byte pieces, which is what every memcpy in the corpus is a
        * multiple of (they copy float vectors out of constant buffers)
        */

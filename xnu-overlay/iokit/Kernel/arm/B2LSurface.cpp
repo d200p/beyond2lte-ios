@@ -43,6 +43,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/system.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -68,6 +69,7 @@ enum {
 	kB2LSurfaceLookupFromPort     = 34,
 	kB2LSurfaceCreatePort         = 35,
 	kB2LSurfaceSetCVBridgedKeys   = 54,     /* kIOSurfaceMethodSetCoreVideoBridgedKeys */
+	kB2LSurfaceQueryTransactions  = 58,     /* IOSurfaceQueryTransactionList */
 };
 
 enum {
@@ -77,6 +79,8 @@ enum {
 	kB2LSurfaceTrapUnlock         = 3,
 	kB2LSurfaceTrapRelease        = 4,
 	kB2LSurfaceTrapReleaseFailed  = 5,
+	kB2LSurfaceTrapRemoveCVValues = 8,      /* kIOSurfaceTrapRemoveCoreVideoBridgedValues */
+	kB2LSurfaceTrapRemoveBulk     = 9,      /* kIOSurfaceTrapRemoveBulkAttachments */
 	kB2LSurfaceTrapCount          = 10,     /* boot 100: 6-9 logged with their arguments */
 };
 
@@ -96,6 +100,7 @@ static B2LSurface *b2l_surface_table[B2L_SURFACE_MAX_ID];
 static uint32_t      b2l_surface_users[B2L_SURFACE_MAX_ID];
 static uint32_t      b2l_surface_next_id = 1;
 static uint32_t      b2l_surface_creates_logged;
+static void b2l_surface_learn_cv_keys(IOExternalMethodArguments *args);
 static uint64_t      b2l_surface_wired;       /* bytes of buffer surfaces */
 /*
  * Round 117 (boot 116): with Safari playing a video the 512 MB were reached;
@@ -613,8 +618,8 @@ public:
 	IOReturn trapUseDown(void *id, void *category, void *, void *, void *, void *);
 	IOReturn trapUnknown6(void *, void *, void *, void *, void *, void *);
 	IOReturn trapUnknown7(void *, void *, void *, void *, void *, void *);
-	IOReturn trapUnknown8(void *, void *, void *, void *, void *, void *);
-	IOReturn trapUnknown9(void *, void *, void *, void *, void *, void *);
+	IOReturn trapRemoveCVValues(void *id, void *seed, void *, void *, void *, void *);
+	IOReturn trapRemoveBulk(void *id, void *mask, void *, void *, void *, void *);
 	IOReturn useChange(uint32_t id, uintptr_t category, int delta);
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
@@ -1024,7 +1029,8 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		 * serialized data naming the CoreVideo attachment keys the kernel
 		 * should carry as surface values ("kIOSurfaceMethodSetCoreVideoBridgedKeys
 		 * failed" is all it does on error). Attachments here are kept as
-		 * values already (selectors 9, 10, 27), so the list is accepted.
+		 * values already (selectors 9, 10, 27); round 122 keeps the list for
+		 * trap 8, which forgets those values.
 		 */
 		if (args->scalarInputCount != 0 ||
 		    (args->structureInputDescriptor == NULL && args->structureInputSize == 0) ||
@@ -1032,6 +1038,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		    args->structureInputSize) > B2L_SURFACE_MAX_PROPS) {
 			return kIOReturnBadArgument;
 		}
+		b2l_surface_learn_cv_keys(args);
 		b2l_surf_log_once("sel", selector);
 		return kIOReturnSuccess;
 	case kB2LSurfaceLookup: {
@@ -1080,6 +1087,24 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		args->scalarOutput[0] = b2l_surface_port_in_task(s, fTask);
 		args->scalarOutputCount = 1;
 		s->release();
+		b2l_surf_log_once("sel", selector);
+		return kIOReturnSuccess;
+	}
+	case kB2LSurfaceQueryTransactions: {
+		/*
+		 * Round 122 (boot 121): backboardd asked this 5100 times in one
+		 * evening, and each refusal cost it a fault in the log. In: the
+		 * surface, the caller's buffer and how many entries it holds, two
+		 * options; out: entries written, the whole list's length, the
+		 * selected ones. The list holds the shared events a surface's readers
+		 * wait for; nothing can append one here, so it is always empty.
+		 */
+		if (args->scalarInputCount != 5 || args->scalarOutputCount < 3 || arg0 > UINT32_MAX) return kIOReturnBadArgument;
+		B2LSurface *s = b2l_surface_copy((uint32_t)arg0);
+		if (s == NULL) return kIOReturnNotFound;
+		s->release();
+		for (unsigned int i = 0; i < 3; i++) args->scalarOutput[i] = 0;
+		args->scalarOutputCount = 3;
 		b2l_surf_log_once("sel", selector);
 		return kIOReturnSuccess;
 	}
@@ -1174,18 +1199,6 @@ IOReturn
 IOSurfaceRootUserClient::trapUnknown7(void *a, void *b, void *c, void *d, void *, void *)
 {
 	return b2l_surface_unknown_trap(7, a, b, c, d);
-}
-
-IOReturn
-IOSurfaceRootUserClient::trapUnknown8(void *a, void *b, void *c, void *d, void *, void *)
-{
-	return b2l_surface_unknown_trap(8, a, b, c, d);
-}
-
-IOReturn
-IOSurfaceRootUserClient::trapUnknown9(void *a, void *b, void *c, void *d, void *, void *)
-{
-	return b2l_surface_unknown_trap(9, a, b, c, d);
 }
 
 static IOReturn
@@ -1341,6 +1354,37 @@ b2l_surface_set_bulk(B2LSurface *s, const uint8_t *input, uint32_t size)
 	return kIOReturnSuccess;
 }
 
+/* Caller holds the surface lock. */
+static void
+b2l_surface_clear_bulk(B2LSurface *s, uint64_t mask)
+{
+	uint8_t *state = (uint8_t *)s->state->getBytesNoCopy() + 0x34;
+	for (unsigned int i = 0; i < 22; i++) {
+		const struct b2l_surface_attachment_span *span = &b2l_surface_attachment_spans[i];
+		if (mask & (1ULL << i)) memset(state + span->offset, 0, span->length);
+	}
+}
+
+/*
+ * Round 122: kIOSurfaceTrapRemoveBulkAttachments, in: the surface and the mask
+ * of the attachments to forget. Every widget drawing asked it and was refused,
+ * so a surface used again kept the color attachments of its last picture. The
+ * library takes an attachment whose bytes are all zero for absent.
+ */
+IOReturn
+IOSurfaceRootUserClient::trapRemoveBulk(void *id, void *mask, void *, void *, void *, void *)
+{
+	const uint64_t bits = (uint64_t)(uintptr_t)mask;
+	if (bits & ~0x3fffffULL) return kIOReturnBadArgument;
+	B2LSurface *s = b2l_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
+	if (s == NULL) return kIOReturnNotFound;
+	IOLockLock(b2l_surface_lock);
+	b2l_surface_clear_bulk(s, bits);
+	IOLockUnlock(b2l_surface_lock);
+	s->release();
+	return kIOReturnSuccess;
+}
+
 static IOReturn b2l_surface_publish_values(B2LSurface *s, OSDictionary *next, bool ok,
     IOExternalMethodArguments *args);
 
@@ -1418,6 +1462,77 @@ b2l_surface_publish_values(B2LSurface *s, OSDictionary *next, bool ok, IOExterna
 	}
 	OSSafeReleaseNULL(serialized);
 	OSSafeReleaseNULL(next);
+	return ret;
+}
+
+/*
+ * Round 122: the CoreVideo keys of selector 54, the same in every process: the
+ * first list is kept, and only its strings. kIOSurfaceTrapRemoveCoreVideoBridgedValues
+ * (in: the surface, where the new seed goes) forgets the values under those keys
+ * and the attachments of trap 9: the library calls one trap or the other when a
+ * pixel buffer goes back to its pool, and moves its own seed on as for a set.
+ */
+static OSArray *b2l_surface_cv_keys;
+
+static void
+b2l_surface_learn_cv_keys(IOExternalMethodArguments *args)
+{
+	uint8_t *input = NULL;
+	uint32_t size = 0;
+	if (b2l_surface_metadata_input(args, &input, &size) != kIOReturnSuccess) return;
+	OSObject *object = size > 12 && b2l_surface_serialization_valid(input + 12, size - 12) ?
+	    OSUnserializeXML((const char *)input + 12, size - 12) : NULL;
+	IOFreeData(input, size);
+	OSCollection *list = OSDynamicCast(OSCollection, object);
+	OSCollectionIterator *each = list != NULL ? OSCollectionIterator::withCollection(list) : NULL;
+	OSArray *keys = each != NULL ? OSArray::withCapacity(32) : NULL;
+	if (keys != NULL) {
+		while (OSObject *key = each->getNextObject()) {
+			if (OSDynamicCast(OSString, key) != NULL && keys->getCount() < 256) (void)keys->setObject(key);
+		}
+		IOLockLock(b2l_surface_lock);
+		if (b2l_surface_cv_keys == NULL && keys->getCount() != 0) {
+			b2l_surface_cv_keys = keys;
+			keys = NULL;
+		}
+		IOLockUnlock(b2l_surface_lock);
+	}
+	OSSafeReleaseNULL(keys);
+	OSSafeReleaseNULL(each);
+	OSSafeReleaseNULL(object);
+}
+
+/* Caller holds the surface lock. */
+static IOReturn
+b2l_surface_remove_cv_values(B2LSurface *s, uint32_t *seed)
+{
+	b2l_surface_clear_bulk(s, 0x3fffffULL);
+	OSDictionary *next = s->properties ? OSDictionary::withDictionary(s->properties) :
+	    OSDictionary::withCapacity(1);
+	if (next == NULL) return kIOReturnNoMemory;
+	for (unsigned int i = 0; b2l_surface_cv_keys != NULL && i < b2l_surface_cv_keys->getCount(); i++) {
+		next->removeObject(((OSString *)b2l_surface_cv_keys->getObject(i))->getCStringNoCopy());
+	}
+	IOExternalMethodArguments reply;
+	memset(&reply, 0, sizeof(reply));
+	reply.structureOutput = seed;
+	reply.structureOutputSize = sizeof(*seed);
+	return b2l_surface_publish_values(s, next, true, &reply);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapRemoveCVValues(void *id, void *seedOut, void *, void *, void *, void *)
+{
+	B2LSurface *s = b2l_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
+	if (s == NULL) return kIOReturnNotFound;
+	uint32_t seed = 0;
+	IOLockLock(b2l_surface_lock);
+	IOReturn ret = b2l_surface_remove_cv_values(s, &seed);
+	IOLockUnlock(b2l_surface_lock);
+	s->release();
+	if (ret == kIOReturnSuccess && seedOut != NULL && copyout(&seed, (user_addr_t)seedOut, sizeof(seed)) != 0) {
+		return kIOReturnBadArgument;
+	}
 	return ret;
 }
 
@@ -1594,8 +1709,8 @@ static IOExternalTrap b2l_surface_traps[] = {
 	[kB2LSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
 	[6]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown6 },
 	[7]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown7 },
-	[8]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown8 },
-	[9]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown9 },
+	[kB2LSurfaceTrapRemoveCVValues] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveCVValues },
+	[kB2LSurfaceTrapRemoveBulk]    = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveBulk },
 };
 
 IOExternalTrap *

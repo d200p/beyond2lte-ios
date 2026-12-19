@@ -18,13 +18,21 @@
  * This lets one such notice through at most every 2 s; the last one of an
  * interval is delivered at its end, so the dock still follows a real change.
  * How many arrive is logged ("dev.b2l.kbd") every 30 s.
+ *
+ * Round 122: the same library also keeps the status bar clear of the S10's
+ * camera hole (hole_install, below) and finds the images iOS has for a
+ * wide-color display only (gamut_install).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
+#include <mach-o/loader.h>
 #include <objc/runtime.h>
 #include <os/log.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
 
 #define B2L_KBD_INTERVAL_NS 2000000000ull
 
@@ -103,10 +111,177 @@ install(void)
 	os_log(log_handle, "dictation availability notices limited to one per 2 s");
 }
 
+/* ---- images for a wide-color display ---- */
+
+/*
+ * This iOS was made for an iPhone with a P3 display, and the asset catalogs of
+ * its apps hold some images in their P3 form only. The S10's display is
+ * declared sRGB, so nothing is ever drawn in the 10- and 16-bit formats the
+ * GPU layer does not have, and the apps ask for sRGB images. CoreUI answers a P3
+ * request with the sRGB image when there is no other, but not the reverse:
+ * Journal (boot 121) got nil for its "EmptyJournalIcon" and stopped in
+ * UIImage(resource:); the widget of Photos missed its icon.
+ *
+ * Every lookup by name goes through one method of CUICatalog, the same in iOS
+ * 26 and 27, and it answers nil when there is no such image. Then, and only
+ * then, the lookup is made again for P3, 1: nothing changes for an image that
+ * is found today. b2l_gamut=0 in the boot arguments turns it off.
+ */
+static const char gamut_method[] = "_resolvedRenditionKeyFromThemeRef:withBaseKey:scaleFactor:deviceIdiom:"
+    "deviceSubtype:displayGamut:layoutDirection:sizeClassHorizontal:sizeClassVertical:memoryClass:graphicsClass:"
+    "graphicsFallBackOrder:deviceSubtypeFallBackOrder:locale:adjustRenditionKeyWithBlock:";
+typedef id (*gamut_fn)(id self, SEL cmd, const void *theme, id base, double scale, long idiom, unsigned long subtype,
+    long gamut, long direction, long horizontal, long vertical, unsigned long memory, unsigned long graphics,
+    id graphics_order, id subtype_order, id locale, id adjust);
+static gamut_fn gamut_original;
+
+static id
+gamut_either(id self, SEL cmd, const void *theme, id base, double scale, long idiom, unsigned long subtype,
+    long gamut, long direction, long horizontal, long vertical, unsigned long memory, unsigned long graphics,
+    id graphics_order, id subtype_order, id locale, id adjust)
+{
+	id key = gamut_original(self, cmd, theme, base, scale, idiom, subtype, gamut, direction, horizontal, vertical,
+	    memory, graphics, graphics_order, subtype_order, locale, adjust);
+	if (key != NULL || gamut != 0 || base == NULL) {
+		return key;
+	}
+	return gamut_original(self, cmd, theme, base, scale, idiom, subtype, 1, direction, horizontal, vertical,
+	    memory, graphics, graphics_order, subtype_order, locale, adjust);
+}
+
+static void
+gamut_install(void)
+{
+	Class catalog = objc_lookUpClass("CUICatalog");
+	Method m = catalog != Nil ? class_getInstanceMethod(catalog, sel_registerName(gamut_method)) : NULL;
+	if (m == NULL) {
+		os_log(log_handle, "images for a wide-color display: CoreUI's method not found; nothing changed");
+		return;
+	}
+	gamut_original = (gamut_fn)method_getImplementation(m);
+	method_setImplementation(m, (IMP)gamut_either);
+}
+
+/* ---- the camera hole ---- */
+
+/*
+ * iOS lays the status bar out for an iPhone with a Dynamic Island: clock and
+ * battery each centred between the island and their edge. The S10's camera is a
+ * hole in the top-right corner, from x 1237 of 1440 and down to row 149, that
+ * is from point 337 of iOS's 393. With the Wi-Fi icon beside it the battery
+ * reached point 347, half under the camera (the owner, 2026-12-19).
+ *
+ * The status bar's class has a method for per-model corrections of its insets,
+ * zero for this one. The right inset grows by 44 points here, so the trailing
+ * icons are centred between the island and point 338 and never reach the hole.
+ *
+ * Nothing changes when the framebuffer keeps a black band over the camera (the
+ * S10+, b2l_fb_top_inset not 0). The boot argument b2l_hole_points=N gives
+ * another number, 0 none.
+ */
+#define B2L_HOLE_POINTS 44
+
+struct insets {
+	double top, left, bottom, right;        /* UIEdgeInsets */
+};
+typedef struct insets (*insets_fn)(id self, SEL cmd);
+
+static const char *const hole_class[] = {
+	"STUIStatusBarVisualProvider_DynamicSplit",
+	"STUIStatusBarVisualProvider_DynamicSplitSmallIsland",
+	"STUIStatusBarVisualProvider_DynamicSplitMediumSmallIsland",
+};
+#define HOLE_CLASSES (sizeof(hole_class) / sizeof(hole_class[0]))
+static insets_fn hole_original[HOLE_CLASSES];
+static double hole_points;
+static int hole_done;
+
+#define HOLE_INSETS(n) \
+static struct insets \
+hole_insets_##n(id self, SEL cmd) \
+{ \
+	struct insets i = hole_original[n](self, cmd); \
+	i.right += hole_points; \
+	return i; \
+}
+HOLE_INSETS(0)
+HOLE_INSETS(1)
+HOLE_INSETS(2)
+static const insets_fn hole_insets[HOLE_CLASSES] = { hole_insets_0, hole_insets_1, hole_insets_2 };
+
+/* The decimal value of a boot argument, `otherwise` when it is not given. */
+static long
+boot_number(const char *args, const char *name, long otherwise)
+{
+	const size_t n = strlen(name);
+	for (const char *p = strstr(args, name); p != NULL; p = strstr(p + 1, name)) {
+		if ((p == args || p[-1] == ' ') && p[n] == '=') {
+			return strtol(p + n + 1, NULL, 0);
+		}
+	}
+	return otherwise;
+}
+
+static void
+hole_install(void)
+{
+	if (hole_done || objc_lookUpClass(hole_class[0]) == Nil) {
+		return;                 /* the status bar's framework is not loaded yet */
+	}
+	hole_done = 1;
+	SEL name = sel_registerName("additionalEdgeInsetAdjustments");
+	unsigned changed = 0;
+	for (unsigned i = 0; i < HOLE_CLASSES; i++) {
+		Class c = objc_lookUpClass(hole_class[i]);
+		Method m = c != Nil ? class_getInstanceMethod(c, name) : NULL;
+		/* only where the class has its own: an inherited one is done already */
+		if (m == NULL || m == class_getInstanceMethod(class_getSuperclass(c), name)) {
+			continue;
+		}
+		hole_original[i] = (insets_fn)method_getImplementation(m);
+		method_setImplementation(m, (IMP)hole_insets[i]);
+		changed++;
+	}
+	os_log(log_handle, "camera hole: the status bar's right inset grows by %d points (%u classes)", (int)hole_points,
+	    changed);
+}
+
+static void
+hole_image(const struct mach_header *header)
+{
+	(void)header;
+	hole_install();
+}
+
+static void
+hole_start(const char *args)
+{
+	if (boot_number(args, "b2l_fb_top_inset", 136) != 0) {
+		return;
+	}
+	const long points = boot_number(args, "b2l_hole_points", B2L_HOLE_POINTS);
+	if (points <= 0 || points > 100) {
+		return;
+	}
+	hole_points = (double)points;
+	hole_install();
+	if (!hole_done) {
+		objc_addLoadImageFunc(hole_image);
+	}
+}
+
 __attribute__((constructor)) static void
 b2l_kbd_start(void)
 {
 	log_handle = os_log_create("dev.b2l.kbd", "keyboard");
+	char args[2048] = "";
+	size_t size = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+		if (boot_number(args, "b2l_gamut", 1) != 0) {
+			gamut_install();
+		}
+		hole_start(args);
+	}
 	/* UIKit is up once the main queue runs (UIApplicationMain). */
 	dispatch_async(dispatch_get_main_queue(), ^{
 		install();

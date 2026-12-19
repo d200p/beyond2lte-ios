@@ -109,6 +109,38 @@ def_const(nir_def *def, nir_const_value out[NIR_MAX_VEC_COMPONENTS],
       return false;
 
    nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
+
+   /* S10 port (round 122): an operation one operand decides. `a || b` is
+    * `select i1 a, i1 true, i1 b` in LLVM, so with `a` a function constant the
+    * answer is known and `b` need not be (MPS's lanczos kernels: "not lossy, or
+    * outside the rectangle" guards the whole imageblock path). */
+   if (def->num_components == 1 && alu->op == nir_op_bcsel) {
+      nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+      if (!def_const(alu->src[0].src.ssa, v, depth - 1, float_controls))
+         return false;
+      const unsigned k = nir_const_value_as_bool(v[alu->src[0].swizzle[0]],
+                                                 alu->src[0].src.ssa->bit_size) ? 1 : 2;
+      if (!def_const(alu->src[k].src.ssa, v, depth - 1, float_controls))
+         return false;
+      const nir_const_value taken = v[alu->src[k].swizzle[0]];
+      memset(out, 0, sizeof(nir_const_value) * NIR_MAX_VEC_COMPONENTS);
+      out[0] = taken;
+      return true;
+   }
+   if (def->num_components == 1 && def->bit_size == 1 &&
+       (alu->op == nir_op_iand || alu->op == nir_op_ior)) {
+      for (unsigned i = 0; i < 2; i++) {
+         nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+         if (def_const(alu->src[i].src.ssa, v, depth - 1, float_controls) &&
+             v[alu->src[i].swizzle[0]].b == (alu->op == nir_op_ior)) {
+            const nir_const_value decides = v[alu->src[i].swizzle[0]];
+            memset(out, 0, sizeof(nir_const_value) * NIR_MAX_VEC_COMPONENTS);
+            out[0] = decides;
+            return true;
+         }
+      }
+   }
+
    const nir_op_info *info = &nir_op_infos[alu->op];
    nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
    nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
@@ -311,6 +343,9 @@ slot_at_const(struct air_ctx *c, const struct air_val *v, unsigned *index,
  * Levels that nothing has written yet are made here rather than refused, for
  * the reason agg_slot gives: an aggregate whose every field is NONE *is* the
  * undef of that type, so building one changes no value.
+ *
+ * S10 port (round 122): `want` NULL is whatever pointer starts at that byte, for
+ * a copy that has no type of its own (air_copy_handles).
  */
 static struct air_val **
 slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *want)
@@ -322,7 +357,7 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
     * is here so that a cyclic or malformed type cannot spin.
     */
    for (unsigned depth = 0; depth < 32; depth++) {
-      if (t && t == want && off == 0)
+      if (t && off == 0 && (want ? t == want : t->kind == AIR_TYPE_POINTER))
          return cell;
       if (!t)
          return NULL;
@@ -368,6 +403,58 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
    return NULL;
 }
 
+
+/* S10 port (round 122): the texture or sampler at a byte of an argument that is
+ * an ARRAY of them (air_ptr.handles). The handles are the runtime's and have no
+ * bytes here, but a constant offset names one of them, and that is a binding. */
+static struct air_val *
+handle_at(struct air_ctx *c, const struct air_ptr *p, uint64_t more)
+{
+   uint64_t off = more;
+   if (p->offset) {
+      if (!nir_src_is_const(nir_src_for_ssa(p->offset))) {
+         air_error(c, "instruction: a texture chosen at run time from an array of them");
+         return NULL;
+      }
+      off += nir_src_as_uint(nir_src_for_ssa(p->offset));
+   }
+   if (off % 8 || off / 8 >= MAX2(p->handles, 1)) {
+      air_error(c, "instruction: byte %u of an array of %u textures", (unsigned)off,
+                MAX2(p->handles, 1));
+      return NULL;
+   }
+   struct air_ptr one = *p;
+   one.binding += (unsigned)(off / 8);
+   one.handles = 1;
+   one.offset = NULL;
+   return air_val_ptr(c, one);
+}
+
+/* S10 port (round 122): a memcpy out of an array of textures. Photos' one
+ * fragment shader (Tungsten's fragment_main) copies two such arrays into a local
+ * struct first thing, for effects that most pictures do not have. The local holds
+ * pointers, so it is a slot, and each handle goes to the member it lands on. */
+bool
+air_copy_handles(struct air_ctx *c, const struct air_val *dst, const struct air_val *src,
+                 uint64_t bytes)
+{
+   unsigned slot;
+   uint64_t off;
+   if (bytes % 8 || !slot_at_const(c, dst, &slot, &off) || c->slots[slot].init)
+      return air_error(c, "intrinsic: memcpy of textures to something that is not a local "
+                          "that holds them");
+   for (uint64_t at = 0; at < bytes; at += 8) {
+      struct air_val *one = handle_at(c, &src->ptr, at);
+      struct air_val **cell = one ? slot_cell(c, slot, off + at, NULL) : NULL;
+      if (!one)
+         return false;
+      if (!cell)
+         return air_error(c, "intrinsic: memcpy of a texture to byte %u of a local, which "
+                             "holds no pointer there", (unsigned)(off + at));
+      *cell = one;
+   }
+   return true;
+}
 
 /* -- values ------------------------------------------------------------- */
 
@@ -2352,6 +2439,38 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    return air_val_ptr(c, p);
 }
 
+/* S10 port (round 122): the value of an argument this pipeline does not have,
+ * of any type: zero for a number (a read that was not folded away must not be
+ * undef), a tree of them for a struct or an array, and no pointer at all. */
+static struct air_val *
+absent_val(struct air_ctx *c, const struct air_type *t, unsigned depth)
+{
+   if (t && depth && (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY)) {
+      const unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)MIN2(t->count, 4096);
+      struct air_val *v = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++)
+         v->elems[i] = absent_val(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, depth - 1);
+      return v;
+   }
+   if (!t || t->kind == AIR_TYPE_POINTER || t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      struct air_ptr none = { .class = AIR_PTR_NONE, .pointee = t ? t->elem : NULL };
+      return air_val_ptr(c, none);
+   }
+   return air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t), air_nir_bit_size(c, t)));
+}
+
+/* S10 port (round 122): `array<texture2d<half>, 3> t [[texture(8)]]` is ONE
+ * argument of three textures, !"air.location_index", i32 8, i32 3. */
+static unsigned
+location_count(const struct air_md *node)
+{
+   const int i = md_key(node, "air.location_index");
+   uint64_t n = 1;
+   if (i < 0 || !md_int(node, (unsigned)i + 2, &n) || n < 1)
+      return 1;
+   return (unsigned)MIN2(n, 128);
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -2407,8 +2526,15 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
-   if (md_key(node, "air.indirect_buffer") >= 0)
+   if (md_key(node, "air.indirect_buffer") >= 0) {
+      /* S10 port (round 122): a set of resources this pipeline does not have
+       * has no members to read, and must not be refused for their kinds. */
+      if (md_gated_off(c, node)) {
+         c->params[param] = absent_val(c, t, 16);
+         return true;
+      }
       return translate_argument_buffer(c, node, param);
+   }
 
    if (md_key(node, "air.texture") >= 0) {
       uint64_t index = 0;
@@ -2423,9 +2549,12 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          .class = AIR_PTR_TEXTURE,
          .binding = index,
          .is_image = write,
+         .handles = location_count(node),
       };
-      add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
-                   sample || read, write, param, node);
+      /* every texture of an array of them is one the pipeline binds */
+      for (unsigned i = 0; i < p.handles; i++)
+         add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + i, 0,
+                      sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -2433,8 +2562,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    if (md_key(node, "air.sampler") >= 0) {
       uint64_t index = 0;
       md_key_int(node, "air.location_index", &index);
-      struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
-      add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
+      struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index,
+                           .handles = location_count(node) };
+      for (unsigned i = 0; i < p.handles; i++)
+         add_resource(c, AIR_RESOURCE_SAMPLER, index + i, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -2759,11 +2890,23 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
-   for (unsigned i = 0; i < node->num_ops; i++) {
-      const char *s = md_str(node, i);
-      if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
-          strcmp(s, "air.arg_type_name"))
-         return air_error(c, "interface: input %s", s);
+   /* S10 port (round 122): an input this frontend has no form for, behind a
+    * function constant that is false, is an argument the pipeline does not have.
+    * Eight of the map's fragment shaders (Textured::texture_blend_fragment) take
+    * the tile's `[[imageblock_data]]` so, for a kind of blending that is off. */
+   if (md_gated_off(c, node)) {
+      c->params[param] = absent_val(c, t, 16);
+      return true;
+   }
+
+   /* the KEY in the message is the one that names the input, not the gate */
+   for (unsigned pass = 0; pass < 2; pass++) {
+      for (unsigned i = 0; i < node->num_ops; i++) {
+         const char *s = md_str(node, i);
+         if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
+             strcmp(s, "air.arg_type_name") && (pass || strcmp(s, "air.function_constant")))
+            return air_error(c, "interface: input %s", s);
+      }
    }
    return air_error(c, "interface: an input with no key this translator knows");
 }
@@ -2774,6 +2917,15 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
 {
    unsigned location = ~0u, index = 0;
    const char *name = md_key_str(node, "air.arg_name");
+
+   /* S10 port (round 122): a result behind a function constant that is false is
+    * not written, whatever it is. A varying keeps its turn in the numbering. */
+   if (md_gated_off(c, node)) {
+      if (md_key(node, "air.vertex_output") >= 0)
+         (*next_varying)++;
+      c->outputs[field].absent = true;
+      return true;
+   }
 
    int rt = md_key(node, "air.render_target");
    if (rt >= 0) {
@@ -2804,7 +2956,31 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    } else if (md_key(node, "air.point_size") >= 0) {
       location = VARYING_SLOT_PSIZ;
    } else if (md_key(node, "air.clip_distance") >= 0) {
-      location = VARYING_SLOT_CLIP_DIST0;
+      /* S10 port (round 122): `float clipDistance [[clip_distance]] [N]`. NIR's
+       * form for a driver without compact arrays is one vec4 for planes 0-3 and
+       * a second for 4-7, and Panfrost's fragment shaders drop what is behind a
+       * plane from the same two (nir_lower_clip_fs, by the rasterizer's
+       * clip_plane_enable, which b2l_mtl.c sets from clip_distance_array_size).
+       * The map's terrain and roads (DaVinci::elevatedFill_vertex and
+       * elevatedStrokeWithDistance_vertex) were refused for it. */
+      const unsigned planes = t->kind == AIR_TYPE_ARRAY ? (unsigned)MIN2(t->count, 9) : 1;
+      const struct air_type *ct = t->kind == AIR_TYPE_ARRAY ? t->elem : t;
+      if (!planes || planes > 8 || !ct || !air_type_is_float(ct))
+         return air_error(c, "interface: an output (%s) of %u clip distances",
+                          name ? name : "unnamed", planes);
+      for (unsigned i = 0; i < (planes > 4 ? 2 : 1); i++) {
+         nir_variable *v = nir_variable_create(c->nir, nir_var_shader_out, glsl_vec4_type(),
+                                               name ? name : "clip_distance");
+         v->data.location = VARYING_SLOT_CLIP_DIST0 + i;
+         v->data.driver_location = c->nir->num_outputs++;
+         if (i)
+            c->outputs[field].var2 = v;
+         else
+            c->outputs[field].var = v;
+      }
+      c->outputs[field].location = VARYING_SLOT_CLIP_DIST0;
+      c->nir->info.clip_distance_array_size = planes;
+      return true;
    } else if (md_key(node, "air.render_target_array_index") >= 0) {
       location = VARYING_SLOT_LAYER;
    } else if (md_key(node, "air.viewport_array_index") >= 0) {
@@ -2814,11 +2990,13 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location,
                   air_nir_components(t), node);
    } else {
-      for (unsigned i = 0; i < node->num_ops; i++) {
-         const char *s = md_str(node, i);
-         if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
-             strcmp(s, "air.arg_type_name"))
-            return air_error(c, "interface: output %s", s);
+      for (unsigned pass = 0; pass < 2; pass++) {
+         for (unsigned i = 0; i < node->num_ops; i++) {
+            const char *s = md_str(node, i);
+            if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
+                strcmp(s, "air.arg_type_name") && (pass || strcmp(s, "air.function_constant")))
+               return air_error(c, "interface: output %s", s);
+         }
       }
       return air_error(c, "interface: an output with no key this translator knows");
    }
@@ -3774,6 +3952,15 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          air_set(c, &in->base, res);
          return true;
       }
+      /* S10 port (round 122): one texture of an argument that is an array of them */
+      if ((p->ptr.class == AIR_PTR_TEXTURE || p->ptr.class == AIR_PTR_SAMPLER) &&
+          in->base.type->kind == AIR_TYPE_POINTER) {
+         struct air_val *one = handle_at(c, &p->ptr, 0);
+         if (!one)
+            return false;
+         air_set(c, &in->base, one);
+         return true;
+      }
       nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
       if (!res)
          return false;
@@ -3891,6 +4078,25 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+/* S10 port (round 122): the planes of one [[clip_distance]] result, a number or
+ * an array of them, in the one or two vec4 translate_output declared. A plane
+ * nothing wrote is zero, which is on the side that stays. */
+static void
+store_clip_distances(struct air_ctx *c, unsigned field, const struct air_val *v)
+{
+   nir_def *plane[8];
+   for (unsigned i = 0; i < 8; i++) {
+      const struct air_val *e = !v ? NULL :
+         v->kind == AIR_VAL_AGG ? (i < v->num_elems ? v->elems[i] : NULL) :
+         i == 0 ? v : NULL;
+      plane[i] = !e || e->kind != AIR_VAL_SSA ? nir_imm_float(&c->b, 0.0f) :
+         e->def->bit_size == 32 ? e->def : nir_f2f32(&c->b, e->def);
+   }
+   nir_store_var(&c->b, c->outputs[field].var, nir_vec(&c->b, plane, 4), 0xf);
+   if (c->outputs[field].var2)
+      nir_store_var(&c->b, c->outputs[field].var2, nir_vec(&c->b, plane + 4, 4), 0xf);
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -3942,8 +4148,15 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       if (v->kind != AIR_VAL_AGG || v->num_elems != rt->num_members)
          return air_error(c, "instruction: a returned struct that was never built");
       for (unsigned i = 0; i < v->num_elems; i++) {
+         if (c->outputs[i].absent)
+            continue;
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
+         if (c->outputs[i].location == VARYING_SLOT_CLIP_DIST0 &&
+             c->nir->info.stage == MESA_SHADER_VERTEX) {
+            store_clip_distances(c, i, v->elems[i]);
+            continue;
+         }
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
             continue; /* a field left undef is a target nothing writes */
          nir_def *d = v->elems[i]->def;
@@ -3956,6 +4169,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
    }
    if (v->kind != AIR_VAL_SSA)
       return air_error(c, "instruction: a returned value that is not a number");
+   if (c->num_outputs && c->outputs[0].absent)
+      return true;
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
    nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
@@ -5547,6 +5762,43 @@ undef_operand(const struct air_value *v)
    return k == AIR_CONST_UNDEF || k == AIR_CONST_POISON;
 }
 
+/* S10 port (round 122): an integer phi whose every edge that exists brings the
+ * same constant. LLVM makes one when a function constant is read on two paths
+ * (MPS's lanczos kernels read isLossyCompressed before the loop and beside it);
+ * read back from its register it decided nothing, and the branch on it led into
+ * code for a tile this GPU does not have. `position` is each block's place in
+ * the walk: an edge from a block not walked yet is a loop's, and answers no. */
+static bool
+constant_phi(struct air_ctx *c, const struct air_inst *in, const bool *live, const int *taken_succ,
+             const unsigned *position, unsigned my_block, uint64_t *value)
+{
+   if (in->base.type->kind != AIR_TYPE_INT || air_nir_components(in->base.type) != 1)
+      return false;
+   bool any = false;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k])
+         return false;
+      const unsigned from = in->targets[k]->index;
+      if (position[from] == ~0u)
+         continue;   /* the entry cannot reach it */
+      if (position[from] >= position[my_block])
+         return false;
+      if (!live[from] || (taken_succ[from] >= 0 && taken_succ[from] != (int)my_block) ||
+          undef_operand(in->operands[k]))
+         continue;
+      if (!in->operands[k] || (in->operands[k]->kind != AIR_VALUE_CONSTANT &&
+                               !_mesa_hash_table_search(c->values, in->operands[k])))
+         return false;
+      uint64_t v;
+      nir_def *def = air_get_ssa(c, in->operands[k]);
+      if (!uint_const(c, def, &v) || (any && v != *value))
+         return false;
+      *value = v;
+      any = true;
+   }
+   return any;
+}
+
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
                     const int *taken_succ, unsigned my_block)
@@ -5783,6 +6035,11 @@ translate_body(struct air_ctx *c)
    int *taken_succ = rzalloc_array(c->mem_ctx, int, MAX2(f->num_blocks, 1));
    for (unsigned i = 0; i < f->num_blocks; i++)
       taken_succ[i] = -1;
+   unsigned *position = rzalloc_array(c->mem_ctx, unsigned, MAX2(f->num_blocks, 1));
+   for (unsigned i = 0; i < f->num_blocks; i++)
+      position[i] = ~0u;
+   for (unsigned oi = 0; oi < num_order; oi++)
+      position[order[oi]] = oi;
 
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
@@ -5807,6 +6064,14 @@ translate_body(struct air_ctx *c)
             air_set(c, &in->base, phi_load_tree(c, e->data));
             continue;
          }
+         uint64_t same;
+         if (constant_phi(c, in, live, taken_succ, position, bi, &same)) {
+            air_set(c, &in->base, air_val_ssa(c, nir_imm_intN_t(&c->b, (int64_t)same,
+                                                                air_narrow_bits(c, in->base.type))));
+            continue;
+         }
+         if (c->error[0])
+            return false;
          air_set(c, &in->base,
                  air_val_ssa(c, nir_load_reg(&c->b, e->data)));
       }

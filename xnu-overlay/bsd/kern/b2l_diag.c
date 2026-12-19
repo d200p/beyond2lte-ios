@@ -6,6 +6,7 @@
 #include <sys/proc_internal.h>
 #include <sys/systm.h>
 #include <sys/syscall.h>
+#include <sys/sysctl.h>
 #include <kern/thread.h>
 #include <kern/thread_group.h>
 #include <machine/cpu_number.h>
@@ -16,6 +17,20 @@
 #include <pexpert/pexpert.h>
 #include <arm64/b2l_diag.h>
 #include <arm64/b2l_persistent_log.h>
+
+/* Round 122: see b2l_monotonic_seconds in B2LPlatformExpert.cpp. The "_usecs"
+ * one is left out on purpose: the calendar code (osfmk/kern/clock.c) would take
+ * the time asleep from it. */
+extern uint32_t b2l_monotonic_seconds(void);
+static int
+b2l_sysctl_monotonicclock SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    uint32_t seconds = b2l_monotonic_seconds();
+    return SYSCTL_OUT(req, &seconds, sizeof(seconds));
+}
+SYSCTL_PROC(_kern, OID_AUTO, monotonicclock, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    b2l_sysctl_monotonicclock, "I", "seconds of a clock that is never set");
 #endif
 
 void b2l_diag_record(const char *fmt,...)

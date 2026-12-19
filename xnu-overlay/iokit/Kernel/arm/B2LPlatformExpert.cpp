@@ -17,6 +17,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include "b2l_rtc.h"
 extern "C" void b2l_early_trace(const char *fmt, ...);
 /* configd's InterfaceNamer logs "timed out waiting for IOKit to quiesce" and
@@ -86,6 +87,11 @@ static void b2l_rtc_delay(void *, uint32_t us) { IODelay(us); }
 #define B2L_BUILD_EPOCH 0LL
 #endif
 
+/* Round 122: the PMIC's counter itself, whatever date it says, and when it was
+ * read; see b2l_monotonic_seconds. */
+static int64_t b2l_rtc_counter;
+static uint64_t b2l_rtc_counter_at;
+
 static int64_t
 b2l_pmic_rtc_seconds(void)
 {
@@ -114,12 +120,33 @@ b2l_pmic_rtc_seconds(void)
 	b2l_rtc_sram = (volatile uint32_t *)sram->getVirtualAddress();
 	struct b2l_acpm_io io = { NULL, b2l_rtc_sram_read, b2l_rtc_sram_write, b2l_rtc_mbox_write, b2l_rtc_delay };
 	int64_t t = b2l_rtc_read(&io, d, &why);
+	if (why == 0 || why == 5) {
+		b2l_rtc_counter_at = mach_continuous_time();
+		b2l_rtc_counter = b2l_rtc_to_epoch(d) - 946684800;     /* from 2000, where the chip starts */
+	}
 	b2l_rtc_sram = b2l_rtc_mbox = NULL;
 	OSSafeReleaseNULL(mbox);
 	OSSafeReleaseNULL(sram);
 	/* The date is the user's: only its year and whether it was taken are logged. */
 	IOLog("B2L RTC: %s, year 20%02u, %s\n", steps[why < 6 ? why : 1], (unsigned)(d[6] & 0x7f), t ? "calendar set from the PMIC" : "not used");
 	return t;
+}
+
+/*
+ * Round 122: kern.monotonicclock (bsd/kern/b2l_diag.c), the seconds of a clock
+ * that is never set and goes on across sleeps and restarts. locationd keeps its
+ * times in it and logged a fault 93 times in boot 121 because it was missing.
+ * The PMIC's counter plus the time since it was read; without it, the time
+ * since boot.
+ */
+extern "C" uint32_t
+b2l_monotonic_seconds(void)
+{
+	const uint64_t now = mach_continuous_time();
+	uint64_t ns;
+	absolutetime_to_nanoseconds(b2l_rtc_counter > 0 ? now - b2l_rtc_counter_at : now, &ns);
+	const uint64_t seconds = (b2l_rtc_counter > 0 ? (uint64_t)b2l_rtc_counter : 0) + ns / NSEC_PER_SEC;
+	return seconds > INT32_MAX ? INT32_MAX : (uint32_t)seconds;
 }
 
 long
