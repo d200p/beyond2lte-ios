@@ -1110,6 +1110,20 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	}
     default:
         b2l_surf_log_once("unsupported",selector);
+        {
+            /* Round 126 (boot 126): and what was asked, once for each method. The
+             * first 64 calls of a boot have their shape in the log (B2L SURF
+             * CALL); WebKit's GPU process asked for 44 at the start of a video,
+             * seven minutes in, and only the number was left. */
+            static uint64_t shaped;
+            if (selector < 64 && !(__atomic_fetch_or(&shaped, 1ull << selector, __ATOMIC_RELAXED) & (1ull << selector))) {
+                b2l_diag_record("B2L SURF: unsupported %u from pid %d: %u scalars in, %u bytes in, %u scalars out, "
+                    "%u bytes out, first scalar 0x%llx\n", selector, proc_selfpid(),
+                    args ? args->scalarInputCount : 0, args ? args->structureInputSize : 0,
+                    args ? args->scalarOutputCount : 0, args ? args->structureOutputSize : 0,
+                    args && args->scalarInputCount ? args->scalarInput[0] : 0ull);
+            }
+        }
         return kIOReturnUnsupported;
 	}
 }
