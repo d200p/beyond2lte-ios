@@ -107,13 +107,14 @@ static void *devfs_make_node(int dev, int type, int uid, int gid, unsigned mode,
  return &nodes[node_count++];
 }
 static int lines; static char last_line[256];
-static void k_printf(const char *f, ...) { lines++; snprintf(last_line, sizeof last_line, "%s", f); }
-static char *k_strnstr(const char *h, const char *n, size_t z) {
+/* Stand-ins for the kernel's own: which of them the driver calls depends on the scenario's options. */
+__attribute__((unused)) static void k_printf(const char *f, ...) { lines++; snprintf(last_line, sizeof last_line, "%s", f); }
+__attribute__((unused)) static char *k_strnstr(const char *h, const char *n, size_t z) {
  size_t l = strlen(n);
  for (; *h && z >= l; h++, z--) if (!strncmp(h, n, l)) return (char *)(uintptr_t)h;
  return NULL;
 }
-static size_t k_strlcpy(char *d, const char *s, size_t n) { snprintf(d, n, "%s", s); return strlen(s); }
+__attribute__((unused)) static size_t k_strlcpy(char *d, const char *s, size_t n) { snprintf(d, n, "%s", s); return strlen(s); }
 static int arg_cam = -1, arg_audio = -1;
 static int PE_parse_boot_argn(const char *name, void *value, int size) {
  int v = !strcmp(name, "b2l_cam_ios") ? arg_cam : !strcmp(name, "b2l_audio_ios") ? arg_audio : -1;
