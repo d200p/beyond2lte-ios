@@ -197,11 +197,76 @@ b2l_mali_clear_job(void *page, uint64_t page_va, uint64_t rt_va, uint32_t width,
 #define B2L_MALI_PT_EXECUTE        (1ull << 54)       /* clear this for shaders */
 #define B2L_MALI_PT_ADDRESS        0x0000fffffffff000ull
 
+/*
+ * Round 126 (boot 126): which tables were written since the caller last took
+ * them out of the processor's cache, one bit each. The driver used to clean
+ * every table in use at each object made or freed: 1500 tables, 6 MB, for a
+ * change of one or two of them, and with the lock every client waits for.
+ */
+#define B2L_MALI_PT_DIRTY_WORDS    64u     /* 4096 tables; more than that: all of them */
+
 struct b2l_mali_pt {
 	uint64_t *tables;
 	uint64_t tables_pa;
 	unsigned used, capacity;
+	unsigned dirty_all;
+	uint64_t dirty[B2L_MALI_PT_DIRTY_WORDS];
 };
+
+static inline void
+b2l_mali_pt_touch(struct b2l_mali_pt *pt, const uint64_t *table)
+{
+	uint64_t index = (uint64_t)(table - pt->tables) / B2L_MALI_PT_ENTRIES;
+
+	if (index >= B2L_MALI_PT_DIRTY_WORDS * 64u) {
+		pt->dirty_all = 1;
+	} else {
+		pt->dirty[index / 64] |= 1ull << (index % 64);
+	}
+}
+
+/*
+ * The next run of written tables: its length, with the first one in *first,
+ * and 0 when none is left. What it gives out counts as clean from then on.
+ */
+static inline unsigned
+b2l_mali_pt_dirty_next(struct b2l_mali_pt *pt, unsigned *first)
+{
+	unsigned limit = pt->used < B2L_MALI_PT_DIRTY_WORDS * 64u ? pt->used : B2L_MALI_PT_DIRTY_WORDS * 64u;
+	unsigned word, i;
+
+	if (pt->dirty_all) {
+		pt->dirty_all = 0;
+		for (word = 0; word < B2L_MALI_PT_DIRTY_WORDS; word++) {
+			pt->dirty[word] = 0;
+		}
+		*first = 0;
+		return pt->used;
+	}
+	for (word = 0; word * 64u < limit; word++) {
+		uint64_t bits = pt->dirty[word];
+		unsigned start;
+
+		if (!bits) {
+			continue;
+		}
+		start = word * 64u;
+		while (!(bits & 1)) {
+			bits >>= 1;
+			start++;
+		}
+		for (i = start; i < limit && (pt->dirty[i / 64] >> (i % 64) & 1); i++) {
+			pt->dirty[i / 64] &= ~(1ull << (i % 64));
+		}
+		if (i == start) {               /* a bit past the tables in use: nothing to clean */
+			pt->dirty[word] &= ~(1ull << (start % 64));
+			continue;
+		}
+		*first = start;
+		return i - start;
+	}
+	return 0;
+}
 
 static inline int
 b2l_mali_pt_init(struct b2l_mali_pt *pt, uint64_t *tables, uint64_t tables_pa,
@@ -219,6 +284,10 @@ b2l_mali_pt_init(struct b2l_mali_pt *pt, uint64_t *tables, uint64_t tables_pa,
 	pt->tables_pa = tables_pa;
 	pt->used = 1;
 	pt->capacity = capacity;
+	for (i = 0; i < B2L_MALI_PT_DIRTY_WORDS; i++) {
+		pt->dirty[i] = 0;
+	}
+	pt->dirty_all = 1;              /* the zeroes just written */
 	return 1;
 }
 
@@ -242,11 +311,13 @@ b2l_mali_pt_map_flags(struct b2l_mali_pt *pt, uint64_t va, uint64_t pa, uint64_t
 			entry = (pt->tables_pa + (uint64_t)pt->used * 4096) | B2L_MALI_PT_TABLE;
 			pt->used++;
 			table[index] = entry;
+			b2l_mali_pt_touch(pt, table);
 		}
 		table = pt->tables +
 		    ((entry & B2L_MALI_PT_ADDRESS) - pt->tables_pa) / sizeof(uint64_t);
 	}
 	table[(va >> 12) & (B2L_MALI_PT_ENTRIES - 1)] = pa | flags;
+	b2l_mali_pt_touch(pt, table);
 	return 1;
 }
 
@@ -266,7 +337,10 @@ b2l_mali_pt_unmap(struct b2l_mali_pt *pt, uint64_t va)
 		table = pt->tables +
 		    ((entry & B2L_MALI_PT_ADDRESS) - pt->tables_pa) / sizeof(uint64_t);
 	}
-	table[(va >> 12) & (B2L_MALI_PT_ENTRIES - 1)] = 0;
+	if (table[(va >> 12) & (B2L_MALI_PT_ENTRIES - 1)]) {
+		table[(va >> 12) & (B2L_MALI_PT_ENTRIES - 1)] = 0;
+		b2l_mali_pt_touch(pt, table);
+	}
 }
 
 static inline int

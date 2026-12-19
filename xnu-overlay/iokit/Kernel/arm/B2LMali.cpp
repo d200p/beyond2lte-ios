@@ -318,6 +318,7 @@ struct b2l_mali_bo {
 	B2LSurface *surface;                    /* an imported IOSurface (kB2LMaliBoImport) */
 	uint32_t cleanedSeed;                   /* the surface's seed at its last clean */
 	bool cleaned;                           /* cleaned since the import */
+	int pid;                                /* round 126: the process that made it */
 };
 
 class B2LMali : public IOService {
@@ -426,6 +427,18 @@ private:
 	struct b2l_mali_bo *bos;
 	uint64_t *boPages;              /* one bit per 4 KiB page of the BO range */
 	uint64_t boBytes, boJobs, boFaults;
+	/*
+	 * Round 126 (boot 126): whose jobs fault. The log had the first 16 of a
+	 * boot, all from its first minute, and Maps drew one corner of its map an
+	 * hour later with nothing to say why. The last entry is everyone else's.
+	 */
+#define B2L_FAULT_PIDS 12
+	struct {
+		int pid;
+		uint32_t count, status;
+	} faultBy[B2L_FAULT_PIDS];
+	uint64_t boFaultsSaid;
+	int jobPid;                             /* the process of the job that runs, 0 unknown */
 	uint64_t boPeak, boRefusals;            /* most resident at once; creates refused */
 	unsigned boFirstFree;                   /* round 121: no handle below it is free */
 	void boRefused(void *owner, uint64_t bytes, uint64_t flags, const char *why);
@@ -471,6 +484,7 @@ private:
 	IOLock *queueLock;
 	struct queuedJob {
 		uint64_t jc, requirements, seq;
+		int pid;
 	} jobQueueRing[B2L_JOB_QUEUE];
 	uint64_t queueHead, queueTail;          /* chains taken and put, counted */
 	uint64_t queuedSeq, doneSeq;            /* the last chain queued, the last one done */
@@ -1027,10 +1041,21 @@ B2LMali::threadMain(void *owner, wait_result_t result __unused)
 	thread_terminate(current_thread());
 }
 
+/*
+ * Round 126 (boot 126): only the tables written since the last time. This
+ * cleaned all of them, 6 MB with 1500 in use, for every object made or freed:
+ * with boCreate and unmapRange above it, more than a third of the kernel time
+ * sampled in backboardd, and all of it with the runtime lock held.
+ */
 void
 B2LMali::flushTables()
 {
-	flush_dcache64((addr64_t)runtimeTables->getBytesNoCopy(), pt.used * 4096, FALSE);
+	uint8_t *tables = (uint8_t *)runtimeTables->getBytesNoCopy();
+	unsigned first = 0, count;
+
+	while ((count = b2l_mali_pt_dirty_next(&pt, &first)) != 0) {
+		flush_dcache64((addr64_t)(tables + (uint64_t)first * 4096), count * 4096, FALSE);
+	}
 }
 
 bool
@@ -2152,6 +2177,7 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 	struct b2l_mali_bo *bo = &bos[index];
 	bo->memory = memory;
 	bo->owner = owner;
+	bo->pid = proc_selfpid();
 	bo->va = base;
 	bo->bytes = bytes;
 	bo->resident = resident;
@@ -2201,6 +2227,55 @@ B2LMali::boRefused(void *owner, uint64_t bytes, uint64_t flags, const char *why)
 	    "second window %llu objects, page tables %u of %u\n",
 	    bytes >> 10, flags, why, boRefusals, proc_selfpid(), mine >> 20, mineObjects, boBytes >> 20,
 	    (uint64_t)B2L_RT_BO_LIMIT >> 20, objects, boPeak >> 20, imported >> 20, boHighObjects, pt.used, pt.capacity);
+	/*
+	 * Round 126 (boot 126): and who holds the rest. 2560 MB were full from the
+	 * fifth minute, 1130 of them backboardd's; the line above could not say
+	 * whose the other 1400 were.
+	 */
+	struct {
+		int pid;
+		uint64_t bytes;
+		unsigned objects;
+	} held[24];
+	unsigned holders = 0;
+	bzero(held, sizeof(held));
+	for (unsigned i = 0; bos != NULL && i < B2L_MALI_MAX_BOS; i++) {
+		if (bos[i].memory == NULL || bos[i].surface != NULL) {
+			continue;
+		}
+		unsigned k = 0;
+		while (k < holders && held[k].pid != bos[i].pid) {
+			k++;
+		}
+		if (k == holders) {
+			if (holders == 24) {
+				k = 23;                 /* the last one takes whoever is left */
+				held[k].pid = -1;
+			} else {
+				held[holders++].pid = bos[i].pid;
+			}
+		}
+		held[k].bytes += bos[i].resident;
+		held[k].objects++;
+	}
+	char text[256];
+	size_t at = 0;
+	text[0] = 0;
+	for (unsigned shown = 0; shown < 8; shown++) {
+		unsigned most = holders;
+		for (unsigned k = 0; k < holders; k++) {
+			if (held[k].bytes != 0 && (most == holders || held[k].bytes > held[most].bytes)) {
+				most = k;
+			}
+		}
+		if (most == holders || at + 48 >= sizeof(text)) {
+			break;
+		}
+		at += (size_t)snprintf(text + at, sizeof(text) - at, " pid %d: %llu MB in %u;", held[most].pid,
+		    held[most].bytes >> 20, held[most].objects);
+		held[most].bytes = 0;
+	}
+	b2l_diag_record("B2L GPU BO: held by %u processes, the most first (-1 the rest):%s\n", holders, text);
 }
 
 /* A client mapping keeps the memory alive; the GPU loses it here. */
@@ -2334,6 +2409,7 @@ B2LMali::boImport(void *owner, uint32_t id, uint64_t *out)
 	struct b2l_mali_bo *bo = &bos[index];
 	bo->memory = memory;
 	bo->owner = owner;
+	bo->pid = proc_selfpid();
 	bo->va = base;
 	bo->bytes = bytes;
 	bo->resident = bytes;
@@ -2467,12 +2543,36 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			    " dram 0x%llx + 0x%llx\n", boPagesDevice, boPagesTotal, gDramBase, gDramSize);
 		}
 		boRunNS = boCleanBeforeNS = boCleanAfterNS = boCleanBytes = boCleanSkips = powerUps = powerUpNS = 0;
+		if (boFaults != boFaultsSaid) {
+			char text[224];
+			size_t at = 0;
+			text[0] = 0;
+			for (unsigned i = 0; i < B2L_FAULT_PIDS && faultBy[i].count != 0 && at + 40 < sizeof(text); i++) {
+				at += (size_t)snprintf(text + at, sizeof(text) - at, " pid %d: %u (last 0x%x);", faultBy[i].pid,
+				    faultBy[i].count, faultBy[i].status);
+			}
+			b2l_diag_record("B2L GPU BO: %llu job faults so far, %llu since the last line; by process (-1 the rest):%s\n",
+			    boFaults, boFaults - boFaultsSaid, text);
+			boFaultsSaid = boFaults;
+		}
 	}
 	if (status != B2L_MALI_STATUS_DONE) {
-		if (boFaults++ < 16) {
-			b2l_diag_record("B2L GPU BO: job 0x%llx slot %u status 0x%x js_status=0x%x after %llu us%s\n", jc, slot,
+		unsigned who = 0;
+		while (who < B2L_FAULT_PIDS - 1 && faultBy[who].count != 0 && faultBy[who].pid != jobPid) {
+			who++;
+		}
+		if (faultBy[who].count == 0) {
+			faultBy[who].pid = who == B2L_FAULT_PIDS - 1 ? -1 : jobPid;
+		}
+		faultBy[who].count++;
+		faultBy[who].status = status;
+		/* The first 16 of the boot, and the first 4 of each process. */
+		if (boFaults++ < 16 || (faultBy[who].count <= 4 && who < B2L_FAULT_PIDS - 1)) {
+			b2l_diag_record("B2L GPU BO: job 0x%llx slot %u status 0x%x js_status=0x%x after %llu us%s; pid %d, "
+			    "its fault %u, %llu in all\n", jc, slot,
 			    status, b2l_mali_r(&io, B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE + B2L_MALI_JS_STATUS), ran / 1000,
-			    (status & B2L_MALI_STATUS_MMU_FAULT) ? ", stopped on an MMU fault" : status == 0 ? ", timed out" : "");
+			    (status & B2L_MALI_STATUS_MMU_FAULT) ? ", stopped on an MMU fault" : status == 0 ? ", timed out" : "",
+			    jobPid, faultBy[who].count, boFaults);
 			reportFault((unsigned)boJobs);
 		}
 		/* A faulted address space stays stopped until the GPU is reset. */
@@ -2544,6 +2644,7 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 
 		uint64_t out[2] = { 0, 0 };
 		self->lockRuntime();
+		self->jobPid = job.pid;
 		IOReturn ret = self->jobSubmit(job.jc, job.requirements, out);
 		IOLockUnlock(self->runtimeLock);
 		const uint32_t status = ret == kIOReturnSuccess ? (uint32_t)out[0] : 0xffffffffu;
@@ -2585,6 +2686,7 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 	struct queuedJob *job = &jobQueueRing[queueTail % B2L_JOB_QUEUE];
 	job->jc = jc;
 	job->requirements = requirements;
+	job->pid = proc_selfpid();
 	job->seq = ++queuedSeq;
 	*seq = job->seq;
 	queueTail++;
@@ -3078,6 +3180,7 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		break;
 	case kB2LMaliJobSubmit:
 		if (args->scalarInputCount == 2 && args->scalarOutputCount == 2) {
+			owner->jobPid = proc_selfpid();
 			ret = owner->jobSubmit(args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
 		} else {
 			ret = kIOReturnBadArgument;

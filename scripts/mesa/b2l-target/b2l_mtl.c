@@ -208,6 +208,11 @@ struct b2l_mtl_device {
 	struct pipe_context *pipe;
 	const nir_shader_compiler_options *nir_options;
 	bool pending;                   /* GPU work since the last settle() */
+	/* Round 126: when the last command buffer ran, for trim_main. */
+	pthread_mutex_t trim_lock;
+	pthread_cond_t trim_wake;
+	int64_t worked_ns;
+	bool trim_armed;
 	/* M2b: what a draw binds where the encoder bound nothing, and the
 	 * states every draw needs one of. */
 	struct pipe_resource *zero_buffer;              /* 4 KiB of zeros */
@@ -369,6 +374,8 @@ device_defaults(struct b2l_mtl_device *dev)
 	    dev->default_dsa != NULL && dev->default_blend != NULL && dev->default_velems != NULL;
 }
 
+static void *trim_main(void *arg);
+
 static struct b2l_mtl_device *
 device_open(char *why, size_t why_size)
 {
@@ -399,6 +406,8 @@ device_open(char *why, size_t why_size)
 	}
 	pthread_mutex_init(&dev->lock, NULL);
 	pthread_mutex_init(&dev->functions_lock, NULL);
+	pthread_mutex_init(&dev->trim_lock, NULL);
+	pthread_cond_init(&dev->trim_wake, NULL);
 	dev->screen = screen;
 	dev->pipe = pipe;
 	dev->nir_options = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
@@ -408,8 +417,69 @@ device_open(char *why, size_t why_size)
 	}
 	the_device = dev;
 	pthread_mutex_unlock(&open_lock);
+	pthread_t trimmer;
+	if (pthread_create(&trimmer, NULL, trim_main, dev) == 0) {
+		pthread_detach(trimmer);
+	}
 	b2l_drm_note("mtl M2: device on %s, a context of its own", screen->get_name(screen));
 	return dev;
+}
+
+/*
+ * Round 126 (boot 126): a process that has stopped drawing gives back what it
+ * freed. Panfrost keeps freed objects for its next allocation and drops the
+ * stale ones only when another is freed, so an app in the background kept the
+ * last of them for as long as it lived, wired: with eight apps open the GPU's
+ * 2560 MB were full and backboardd was refused 4454 textures. Linux takes such
+ * memory back from the kernel's side; here the process does it itself, three
+ * seconds after its last command buffer (before iOS suspends an app that went
+ * to the background). The thread sleeps until there has been work again.
+ */
+size_t b2l_panfrost_trim(struct pipe_screen *screen);   /* patch_pan_trim.py */
+
+#define TRIM_IDLE_NS 3000000000ll
+
+static void
+device_worked(struct b2l_mtl_device *dev)
+{
+	pthread_mutex_lock(&dev->trim_lock);
+	dev->worked_ns = os_time_get_nano();
+	if (!dev->trim_armed) {
+		dev->trim_armed = true;
+		pthread_cond_signal(&dev->trim_wake);
+	}
+	pthread_mutex_unlock(&dev->trim_lock);
+}
+
+static void *
+trim_main(void *arg)
+{
+	struct b2l_mtl_device *dev = arg;
+	unsigned said = 0;
+	pthread_setname_np("b2l-mtl-trim");
+	for (;;) {
+		pthread_mutex_lock(&dev->trim_lock);
+		while (!dev->trim_armed) {
+			pthread_cond_wait(&dev->trim_wake, &dev->trim_lock);
+		}
+		const int64_t idle = os_time_get_nano() - dev->worked_ns;
+		pthread_mutex_unlock(&dev->trim_lock);
+		if (idle < TRIM_IDLE_NS) {
+			usleep((useconds_t)((TRIM_IDLE_NS - idle) / 1000 + 1000));
+			continue;
+		}
+		const size_t bytes = b2l_panfrost_trim(dev->screen);
+		pthread_mutex_lock(&dev->trim_lock);
+		if (os_time_get_nano() - dev->worked_ns >= TRIM_IDLE_NS) {
+			dev->trim_armed = false;        /* nothing since: until the next command buffer */
+		}
+		pthread_mutex_unlock(&dev->trim_lock);
+		if (bytes >= (1u << 20) && said++ < 8) {
+			b2l_drm_note("mtl M4: pid %d idle for 3 s: %zu MB of freed objects given back (Panfrost's cache emptied)",
+			    (int)getpid(), bytes >> 20);
+		}
+	}
+	return NULL;
 }
 
 static uint32_t
@@ -1679,6 +1749,29 @@ texture_from_iosurface(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_
 		}
 		offset = (size_t)((const char *)IOSurfaceGetBaseAddressOfPlane(surface, plane) -
 		    (const char *)IOSurfaceGetBaseAddress(surface));
+	}
+	/*
+	 * Round 126 (boot 126): what a surface of several planes holds when it
+	 * becomes a texture. The widgets' pictures and a video's frames are both
+	 * '420f' luma and chroma, and both come out black: a luma of 00 or 10 with
+	 * a chroma of 80 is a black picture that was written so (whoever decoded
+	 * it), anything else is a picture lost on its way to the screen. No lock:
+	 * a look at bytes this process has mapped already.
+	 */
+	if (planes > 1 && plane < planes) {
+		static unsigned said;
+		const uint8_t *base = IOSurfaceGetBaseAddressOfPlane(surface, plane);
+		const size_t w = IOSurfaceGetWidthOfPlane(surface, plane), h = IOSurfaceGetHeightOfPlane(surface, plane);
+		if (base != NULL && w >= 4 && h >= 4 && stride >= w && p_atomic_inc_return(&said) <= 32) {
+			const uint8_t *mid = base + (h / 2) * stride + (w / 2 & ~(size_t)1);
+			const uint8_t *quarter = base + (h / 4) * stride + (w / 4 & ~(size_t)1);
+			const uint32_t code = IOSurfaceGetPixelFormat(surface);
+			b2l_drm_note("mtl M4: pid %d surface %u '%c%c%c%c' plane %u of %zu, %zux%zu rows %zu at +%zu: "
+			    "middle %02x %02x %02x %02x, quarter %02x %02x %02x %02x", (int)getpid(), IOSurfaceGetID(surface),
+			    (int)(code >> 24 & 0xff), (int)(code >> 16 & 0xff), (int)(code >> 8 & 0xff), (int)(code & 0xff),
+			    plane, planes, w, h, stride, offset, mid[0], mid[1], mid[2], mid[3], quarter[0], quarter[1],
+			    quarter[2], quarter[3]);
+		}
 	}
 	if (stride % 64 || offset % 64) {
 		return texture_shadow(dev, desc, surface, plane, offset, &templat, stride, why, why_size);
@@ -6051,6 +6144,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	struct b2l_mtl_device *dev = cb->dev;
 	struct pipe_context *pipe = dev->pipe;
 	char first[160] = "";
+	device_worked(dev);
 	struct encoder_state *st = calloc(1, sizeof(*st));
 	if (st == NULL) {
 		say(why, why_size, "out of memory");

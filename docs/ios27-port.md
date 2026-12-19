@@ -406,3 +406,66 @@ reads the second root.
   it fails. Neither was seen on this port yet.
 - The shader translation was checked by reading; the translator is compiled on GitHub only.
 - Shaders compile from nothing the first time (about two minutes for iOS 26's first image).
+
+## Boot 126 read in full, and round 126 (19 December)
+
+Fifteen minutes of boot 126 (build 118), with Weather, Maps, Journal, Fitness,
+Photos, Freeform and a YouTube page in Safari opened one after the other. The
+reports: Freeform does not draw, Maps shows no map, the widgets are black,
+YouTube stays black after play, and the frame rate is low although the system
+is quicker.
+
+What the log says:
+
+- **GPU memory.** The 2560 MB of buffer objects were full from second 315 on,
+  and 4454 creates were refused (boot 124: 30). backboardd held about 1130 MB;
+  the refusal line could not say whose the other 1400 MB were.
+- **Frame rate.** 3 to 11 frames a second in most 30 s windows, 36 to 46 in
+  the best ones. Once the memory was full a draw cost 430 to 790 us inside
+  Panfrost's `draw_vbo` (6 us in a quiet phase). Of the kernel samples taken
+  in backboardd that are not waits, more than a third were cache cleaning under
+  `B2LMali::boCreate` and `unmapRange`: `flushTables()` cleaned every GPU page
+  table in use (1500 tables, 6 MB) for each object made or freed, with the
+  runtime lock that every other client's job waits for.
+- **Maps.** The probes of round 125 read the resolve texture: all zero in the
+  middle, one corner drawn. That is what a fragment job that faults after its
+  first tiles leaves. The kernel logs the first 16 job faults of a boot (all in
+  the first minute: `INSTR_TYPE_MISMATCH`, `INSTR_OPERAND_FAULT`, translation
+  faults at 0), counts the rest without ever printing the count, and resets the
+  GPU at each.
+- **Freeform.** PencilKit's `sixChannelBlend` pipeline is refused: "an
+  air.render_target input without a target". Its `[[color(n)]]` indexes are
+  expressions of function constants, computed by the module's
+  `air.static_init` with `air.is_function_constant_defined`, which the
+  evaluator of such expressions did not know.
+- **Weather.** Two pipelines of its background are refused: the argument buffer
+  `globals` has the type `global_constants`, which the module does not declare
+  under that exact name.
+- **Widgets and video.** The widgets' pictures are IOSurfaces of two planes
+  ('420f', made by SpringBoard and chronod at the widgets' sizes), the format
+  of a video frame. Both are black. WebKit's GPU process is not shown the
+  device (b2l_metal=2) and asks IOSurface for method 44, which is not there.
+
+Round 126:
+
+- `b2l_mali_core.h`: the page tables remember which of them were written
+  (`b2l_mali_pt_touch`, `b2l_mali_pt_dirty_next`); `flushTables()` cleans those
+  and no others. Tested in `tests/test_mali_core.py`.
+- `B2LMali.cpp`: each object and each queued job knows its process. A job
+  fault is logged for the first 16 of the boot and the first 4 of each
+  process, and the totals by process follow every 500 jobs when they changed.
+  A refused create is followed by the eight processes that hold the most.
+- `air_to_nir.c`: `air.is_function_constant_defined` in the expressions of an
+  attribute (Freeform); an argument buffer's struct found under the name LLVM
+  gives a second type of the same name, `struct.X.N`, and the refusal lists the
+  types that carry the name (Weather).
+- `b2l_mtl.c` with `patch_pan_trim.py`: a process that has not run a command
+  buffer for three seconds empties Panfrost's cache of freed objects, which on
+  Linux the kernel's shrinker takes back and here nobody did.
+- `b2l_mtl.c`: the first 32 textures made of a plane of a planar surface say
+  what bytes the plane holds, to tell a picture decoded black from one lost on
+  its way to the screen.
+
+Not done: the shader that faults in Maps is not known yet (the new lines will
+name the process and count the faults); Weather's module has not been read
+(the phone was running, and the image of the root is no longer in the VM).

@@ -2251,14 +2251,37 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
                        name ? name : "unnamed");
 
    const struct air_type *st = NULL;
+   char *known = NULL;
    if (tn) {
       char *sname = ralloc_asprintf(c->mem_ctx, "struct.%s", tn);
       st = named_struct(c->m, sname);
+      /* S10 port, round 126 (boot 126, Weather's VFX shaders: "globals", of type
+       * global_constants, in every pipeline of its background): a module linked
+       * from several has the type under the name LLVM gave the second one it
+       * met, `struct.global_constants.3`. The same type; the members counted
+       * below still have to agree with the descriptors. What else carries the
+       * name goes into the refusal, for the case that is neither. */
+      const size_t len = strlen(sname);
+      for (unsigned i = 0; i < c->m->num_types; i++) {
+         const struct air_type *t = &c->m->types[i];
+         if (t->kind != AIR_TYPE_STRUCT || !t->name || !strstr(t->name, tn))
+            continue;
+         const char *rest = !strncmp(t->name, sname, len) && t->name[len] == '.' ? t->name + len + 1 : NULL;
+         bool digits = rest && *rest;
+         for (const char *d = rest; digits && *d; d++)
+            digits = *d >= '0' && *d <= '9';
+         if (!st && digits && !t->opaque)
+            st = t;
+         if (!known || strlen(known) < 160)
+            known = ralloc_asprintf(c->mem_ctx, "%s%s %s%s", known ? known : "", known ? "," : "", t->name,
+                                   t->opaque ? " (opaque)" : "");
+      }
    }
    if (!st)
       return air_error(c, "interface: an argument buffer (%s) whose struct type %s the "
                           "module does not declare, so its members' address spaces "
-                          "cannot be read", name ? name : "unnamed", tn ? tn : "(unnamed)");
+                          "cannot be read; types with that name:%s", name ? name : "unnamed",
+                       tn ? tn : "(unnamed)", known ? known : " none");
 
    /* Two sets at one Metal buffer index would have one record at draw time and
     * two sets of members wanting it. */
@@ -6494,8 +6517,30 @@ init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned
    case AIR_OP_CALL: {
       static const char normalize[] = "air.normalize_function_constant_predicate.";
       const struct air_value *callee = in->operands[0];
-      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name || in->num_operands != 2 ||
-          strncmp(callee->name, normalize, sizeof(normalize) - 1) ||
+      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name || in->num_operands != 2)
+         return false;
+      /* S10 port, round 126 (boot 126): whether the pipeline gave a constant, the
+       * question fc_defined_op answers in the body. PencilKit's sixChannelBlend
+       * computes the colour attachments it reads back and writes from it,
+       * `[[color(READ_SRC_FROM_DESTINATION defined ? COLOR_ATTACHMENT_INDEX : 0)]]`,
+       * and with no answer here the pipeline was refused ("an air.render_target
+       * input without a target") and Freeform drew no stroke. */
+      if (!strcmp(callee->name, "air.is_function_constant_defined")) {
+         if (in->operands[1]->kind != AIR_VALUE_GLOBAL)
+            return false;
+         int idx = function_constant_index(c, (const struct air_global *)in->operands[1]);
+         if (idx < 0)
+            return false;
+         *out = 0;
+         for (unsigned i = 0; c->options && i < c->options->num_constants; i++) {
+            if (c->options->constants[i].index == (unsigned)idx) {
+               *out = c->options->constants[i].supplied ? 1 : 0;
+               break;
+            }
+         }
+         return true;
+      }
+      if (strncmp(callee->name, normalize, sizeof(normalize) - 1) ||
           !init_value(c, in->operands[1], 0, depth + 1, &a))
          return false;
       *out = a != 0;

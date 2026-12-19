@@ -190,6 +190,33 @@ int main(void) {
  assert(b2l_mali_pt_map_code(&code, 0x2000, 0x6000));
  leaf = ct + 3 * 512;
  assert(leaf[1] & B2L_MALI_PT_EXECUTE && !(leaf[2] & B2L_MALI_PT_EXECUTE));
+ /* Round 126: the tables written since they were last cleaned, and no others.
+  * First everything the init zeroed, as one run; then the leaf alone for a
+  * page in tables that exist, nothing for an unmap that changes nothing, and
+  * the parent with the new leaf when a table is added. */
+ unsigned first = 99, count = b2l_mali_pt_dirty_next(&code, &first);
+ assert(count == code.used && first == 0 && code.used == 4);
+ assert(b2l_mali_pt_dirty_next(&code, &first) == 0);
+ assert(b2l_mali_pt_map(&code, 0x3000, 0x7000));
+ assert(b2l_mali_pt_dirty_next(&code, &first) == 1 && first == 3);
+ assert(b2l_mali_pt_dirty_next(&code, &first) == 0);
+ b2l_mali_pt_unmap(&code, 0x9000);
+ assert(b2l_mali_pt_dirty_next(&code, &first) == 0);
+ b2l_mali_pt_unmap(&code, 0x3000);
+ assert(leaf[3] == 0 && b2l_mali_pt_dirty_next(&code, &first) == 1 && first == 3);
+ uint64_t dt[512 * 6] = {0};
+ struct b2l_mali_pt grow;
+ assert(b2l_mali_pt_init(&grow, dt, 0x200000, 6));
+ assert(b2l_mali_pt_map(&grow, 0x1000, 0x5000));
+ while (b2l_mali_pt_dirty_next(&grow, &first)) { }
+ assert(b2l_mali_pt_map(&grow, 0x200000, 0x6000));      /* a second leaf table, the fifth table */
+ assert(grow.used == 5);
+ assert(b2l_mali_pt_dirty_next(&grow, &first) == 1 && first == 2);      /* its parent */
+ assert(b2l_mali_pt_dirty_next(&grow, &first) == 1 && first == 4);      /* and itself */
+ assert(b2l_mali_pt_dirty_next(&grow, &first) == 0);
+ assert(b2l_mali_pt_map(&grow, 0x2000, 0x7000) && b2l_mali_pt_map(&grow, 0x201000, 0x8000));
+ assert(b2l_mali_pt_dirty_next(&grow, &first) == 2 && first == 3);      /* both leaves, one run */
+ assert(b2l_mali_pt_dirty_next(&grow, &first) == 0);
  assert((leaf[2] | B2L_MALI_PT_EXECUTE) == (0x6000 | B2L_MALI_PT_PAGE));
  unsigned tables_before = code.used;
  b2l_mali_pt_unmap(&code, 0x2000);

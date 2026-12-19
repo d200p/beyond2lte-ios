@@ -108,6 +108,9 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_wls.py" \
 # The disk cache's entries are deflated fast, not small (boot 124: 17% of
 # backboardd's time while the first screens are compiled): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_util_compress.py" "$src/src/util/compress.c"
+# A process that stopped drawing gives back the objects it freed (boot 126: the
+# GPU's memory full of them with eight apps open): see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_pan_trim.py" "$src/src/gallium/drivers/panfrost/pan_screen.c"
 # M4 (boot 83): Panfrost's disk shader cache (shader-cache=enabled above), the
 # driver named by a SHA-1 of the Mesa release and every file under
 # scripts/mesa instead of an ELF build-id: see the script.
