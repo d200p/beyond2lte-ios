@@ -283,6 +283,58 @@ Performance Shaders alone.
 Known and not corrected: the particles of Weather (argument buffers with structures inside), lskdd
 and seputil started again by launchd all the time, terminusd, the rest of the missing services.
 
+## Boot 124: round 124 on the phone, and round 125 (19 December)
+
+Build 117 is faster than 116 in the hand. What the first 36 minutes showed, and what round 125
+does about each:
+
+| Seen | Cause | Round 125 |
+|---|---|---|
+| Weather ends soon after it opens | Every Panfrost client reserves a 128 MiB tiler heap in the first window of GPU addresses (1.5 GiB): with eight clients it was full, and a heap may not go elsewhere | `boReserve` takes a kind: code stays low, heaps go low first and to the second window when it is full, large data goes high first (`tests/test_mali_bo_range.py`) |
+| Kaleidoscope asks for one object of 1472 MiB | Panfrost sizes a compute dispatch's workgroup memory by the whole grid times 23 core ids | `patch_pan_wls.py`: at most 128 instances, as for an indirect dispatch, and no more than 32 MiB; the kernel refuses one object over 768 MiB |
+| AegirPoster ends with SIGSEGV again and again (`emit_image_bufs`) | our unbind of all image units left Panfrost's mask set over empty slots | the units a stage had are set again, empty (`b2l_mtl.c`) |
+| YouTube in Safari plays nothing; `mediaplaybackd` aborts at each video | `DisplayPipePlaneBaseAlignment` was a number in the framebuffer's properties: VideoToolbox takes a dictionary from it without asking its type | the property is gone (VideoToolbox's own default is 64); what it does next without a hardware decoder is not known |
+| The map of Maps is black | not found: four samples are resolved, presents exist | the first presents of each process and the passes of Maps and Weather are traced, with the pixels |
+
+### The general check before round 125
+
+The user asked for one, of iOS and of the kernel: errors, time lost, what can be made faster.
+
+- **The first minute ran at the boot chain's clocks.** `B2LMali` waited 30 s before its first
+  touch of the GPU (build 0124, when that read could have stalled the bus), then 12 s more in
+  eight log drains while the runtime started. backboardd was up at second 27 and got its GPU at
+  second 61. The thread that raises the CPU and memory clocks is started by ACPM's start, which
+  ran at the first client: until second 61 the clusters stayed at 1053, 1222 and 1378 MHz
+  instead of 1586, 2002 and 2080. Round 125: 2 s, no drains with the lock held, ACPM started by
+  the GPU's thread itself. The caps and the thermal steps are untouched.
+- **Everything the kernel still emulates is in libcorecrypto.** 95 million instructions in 36
+  minutes, 5 to 8 million in each half minute of the boot, and every one of 71 samples in that
+  library's own code: it is left out of the conversion because it measures itself at each boot
+  (build 0033). A function of twenty instructions that ends in a trap costs a hundred times its
+  own work: trustd, amsengagementd and BackgroundShortcutRunner (211 s of CPU in the first four
+  minutes) were all sampled there. The measure is an HMAC-SHA256 with a key of one zero byte
+  over `__TEXT,__text`, kept in `__TEXT,__fips_hmacs`: checked on the cache as Apple built it.
+  A tool beside the stub one (outside this repository, with its plan) converts 1,500 returns,
+  1,379 authenticated branches and 659 signings in 135 pages and writes the HMAC of the result
+  in the 136th; nothing is left for the emulator. In precompiled mode the kernel's own cache of
+  converted pages is off, so nothing puts the old words back. If the test fails the boot stops
+  at the `fips` task, and the tool's `undo` puts the pages back from the recovery.
+- **The shader cache is compressed at zlib's level 9** on the thread that waits for the shader:
+  17% of backboardd's own samples while the first screens were compiled, and each round that
+  changes `scripts/mesa` starts with the cache empty (`fixed_frag_lph_cpf`: 15.6 s).
+  `patch_util_compress.py`: level 1.
+- **lskdd is started twice every 10 s for ever.** It ends with FairPlay's -42660 (no secure
+  enclave) and launchd starts it again: launchd alone takes 0.9 s of each 30 s at rest, of 6 to
+  7 s in all. seputil and bluetoothd do the same more rarely. Not corrected: the clean way is
+  launchd's own `disabled.plist` (`scripts/disable-unsupported-daemons.py`), which needs the
+  root mounted in the VM.
+- **Seen and left.** Every process makes the cache's constant data private at its start
+  (`triggered unnest`, 144 MiB of addresses): dyld opens it for writing where the CPU has no
+  TPRO; page tables only. Each presented frame is copied to the panel's memory in 1.7 ms of
+  kernel time (a tenth of a core at 60 frames a second). wifid asks for requests 481, 483 and
+  485 a few times a minute and is refused, without effect. No sign of memory pressure.
+- Not in the kernel's hands: the caps of the CPU clocks are a choice of safety, not a fault.
+
 ## Two roots in USERDATA
 
 iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first
@@ -318,7 +370,9 @@ reads the second root.
    round 121 (boot 121, above).
 7. **Done on 19 December, and wrong** (boot 122, above): build 115 with round 122.
 8. **Done on 19 December.** Build 116 with round 123, the same Mesa (boot 123, above).
-9. Build 117 with round 124 and a new Mesa.
+9. **Done on 19 December.** Build 117 with round 124 and a new Mesa (boot 124, above).
+10. Build 118 with round 125 and a new Mesa; libcorecrypto's code converted on the phone from
+    the recovery, in the same visit.
 
 ## Known unknowns
 

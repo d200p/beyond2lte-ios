@@ -101,6 +101,13 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_resource_staging.py" \
 # The number of mip levels, which iOS 27's variable blur asks for: see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_query_levels.py" \
   "$src/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c" "$src/src/gallium/drivers/panfrost/pan_cmdstream.c"
+# A compute dispatch's workgroup memory is not sized by its whole grid (boot 124:
+# 1472 MiB in one object): see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_pan_wls.py" \
+  "$src/src/gallium/drivers/panfrost/pan_cmdstream.c" "$src/src/gallium/drivers/panfrost/pan_job.c"
+# The disk cache's entries are deflated fast, not small (boot 124: 17% of
+# backboardd's time while the first screens are compiled): see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_util_compress.py" "$src/src/util/compress.c"
 # M4 (boot 83): Panfrost's disk shader cache (shader-cache=enabled above), the
 # driver named by a SHA-1 of the Mesa release and every file under
 # scripts/mesa instead of an ELF build-id: see the script.

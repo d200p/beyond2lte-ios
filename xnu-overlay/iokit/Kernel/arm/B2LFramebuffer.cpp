@@ -462,7 +462,16 @@ AppleCLCD::start(IOService *provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+	/*
+	 * Round 125 (boot 124): no "DisplayPipePlaneBaseAlignment" here. It was a
+	 * number (64) since October; iOS wants a dictionary there
+	 * ({ PlaneBaseAlignmentLinear = n }, and { StrideLinearHorizontal,
+	 * StrideLinearVertical } under "DisplayPipeStrideRequirements"). Core
+	 * Animation asks for the type and passed the number by, VideoToolbox does
+	 * not: its first video decoder took the number for a dictionary and
+	 * mediaplaybackd ended there, at every video (YouTube in Safari played
+	 * nothing). Without the property both use what the number said, 64.
+	 */
 	registerService();
 	brightnessStart();
 	IOLog("B2L FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",

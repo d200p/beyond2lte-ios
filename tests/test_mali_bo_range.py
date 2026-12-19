@@ -9,8 +9,13 @@ and imports. This test compiles the allocator as it is in B2LMali.cpp
 (b2l_bo_page_va, b2l_bo_va_page, boReserve, boReserveIn, boRelease) and checks:
 
 - page numbers and GPU addresses, both windows, both ways;
-- the first window is used first, and a data object goes to the second only
-  when the first has no room; code and heap objects never go there;
+- round 125 (boot 124: Weather was the eighth client and its tiler heap found
+  no 128 MiB of addresses in the first window): a data object larger than
+  B2L_RT_BO_SMALL goes to the second window first and to the first only when
+  the second has no room; a small one and a tiler heap go to the first, and to
+  the second when the first is full; code never leaves the first;
+- eight clients' heaps and a wallpaper's worth of large textures fit, where
+  the rule of round 116 refuses the last heaps;
 - 2 MiB alignment of large objects and the 16 MiB rule of code objects hold
   in both windows;
 - a churn like boot 115's (sizes from 16 KB to 12 MB, up to the 2560 MiB
@@ -44,8 +49,12 @@ functions = functions.replace("bool\nB2LMali::", "static bool\n").replace("void\
 assert "B2L_RT_BO_VA + (first << 12)" not in source and "(bo->va - B2L_RT_BO_VA) >> 12" not in source
 assert source.count("uint64_t base = b2l_bo_page_va(first);") == 2
 assert "boRelease(b2l_bo_va_page(bo->va), bo->bytes >> 12);" in source
-assert "boReserve(bytes >> 12, exec, !exec && !heap, &first)" in source
-assert "boReserve(bytes >> 12, false, true, &first)" in source
+assert ("boReserve(bytes >> 12, exec ? B2L_RT_BO_KIND_CODE : heap ? B2L_RT_BO_KIND_HEAP : B2L_RT_BO_KIND_DATA,"
+        in source)
+assert "boReserve(bytes >> 12, B2L_RT_BO_KIND_DATA, &first)" in source
+# one object is never most of the memory (boot 124: 1472 MiB asked at every picture)
+assert 'boRefused(owner, bytes, flags, "more than one object may be");' in source
+assert source.index("bytes > B2L_RT_BO_ONE") < source.index("boReserve(bytes >> 12, exec ?")
 assert "an import: no free GPU address range" in source
 
 TEST = r'''
@@ -59,7 +68,10 @@ TEST = r'''
 #define static_assert _Static_assert
 #define b2l_diag_record printf
 ''' + defines + "\n" + helpers + r'''
-static uint64_t *boPages, boHighObjects, boHighBytes;
+static uint64_t *boPages, boHighObjects, boHighBytes, boHighForced, boHighHeaps;
+#define CODE B2L_RT_BO_KIND_CODE
+#define HEAP B2L_RT_BO_KIND_HEAP
+#define DATA B2L_RT_BO_KIND_DATA
 static struct { unsigned used, capacity; } pt = { 0, 3072 };
 static bool boReserveIn(uint64_t pages, bool exec, uint64_t from, uint64_t to, uint64_t *first);
 ''' + functions + r'''
@@ -87,7 +99,8 @@ static uint64_t pick_pages(void)
 static uint64_t obj_first[MAXOBJ], obj_pages[MAXOBJ];
 static unsigned nobj;
 
-/* Up to the resident limit, then frees and makes again; refusals counted. */
+/* Up to the resident limit, then frees and makes again; refusals counted.
+ * `high` false: the first window alone, as before round 116. */
 static unsigned churn(bool high, unsigned rounds, uint64_t *most)
 {
 	uint64_t resident = 0;
@@ -112,7 +125,7 @@ static unsigned churn(bool high, unsigned rounds, uint64_t *most)
 		if (resident + (pages << 12) > B2L_RT_BO_LIMIT) {
 			continue;
 		}
-		if (!boReserve(pages, false, high, &first)) {
+		if (high ? !boReserve(pages, DATA, &first) : !boReserveIn(pages, false, 0, B2L_RT_BO_LOW_PAGES, &first)) {
 			refused++;
 			continue;
 		}
@@ -147,28 +160,81 @@ int main(void)
 	assert(B2L_RT_BO_HIGH_VA >= B2L_RT_SURFACE_VA + ((uint64_t)B2L_RT_SLOTS << B2L_RT_SLOT_LOG2));
 	assert(B2L_RT_BO_HIGH_END <= (1ull << 48));
 
-	/* the first window first; the second only for data, only when the first is full */
+	/* small data, heaps and code: the first window first */
+	const uint64_t small = B2L_RT_BO_SMALL >> 12, high_pages = B2L_RT_BO_PAGES - B2L_RT_BO_LOW_PAGES;
 	uint64_t first = 0, low_first = 0;
-	assert(boReserve(1, false, true, &low_first) && low_first == 0 && boHighObjects == 0);
-	assert(boReserveIn(B2L_RT_BO_LOW_PAGES - 512, false, 0, B2L_RT_BO_LOW_PAGES, &first) && first == 512);
-	assert(boReserveIn(511, false, 0, B2L_RT_BO_LOW_PAGES, &first) && first == 1);   /* the first window full */
-	assert(!boReserve(1, true, true, &first));             /* code: never the second window */
-	assert(!boReserve(1, false, false, &first));           /* the heap, or a caller that asks not to */
-	assert(boReserve(1, false, true, &first) && first == B2L_RT_BO_LOW_PAGES && boHighObjects == 1);
-	assert(b2l_bo_page_va(first) == B2L_RT_BO_HIGH_VA);
-	assert(boReserve(1776, false, true, &first) && (b2l_bo_page_va(first) & 0x1fffff) == 0);   /* 7104 KB */
-	assert(first >= B2L_RT_BO_LOW_PAGES && boHighObjects == 2);
+	assert(boReserve(1, DATA, &low_first) && low_first == 0 && boHighObjects == 0);
+	assert(boReserve(small, DATA, &first) && first == 1 && boHighObjects == 0);
+	assert(boReserve(32768, HEAP, &first) && first == 512 && boHighObjects == 0);   /* 128 MiB, on 2 MiB */
+	assert(boReserve(16, CODE, &first) && first == 1 + small && boHighObjects == 0);
+	/* large data: the second window first */
+	assert(boReserve(small + 1, DATA, &first) && first == B2L_RT_BO_LOW_PAGES && boHighObjects == 1);
+	assert(b2l_bo_page_va(first) == B2L_RT_BO_HIGH_VA && boHighForced == 0);
+	assert(boReserve(1776, DATA, &first) && (b2l_bo_page_va(first) & 0x1fffff) == 0);   /* 7104 KB */
+	assert(first >= B2L_RT_BO_LOW_PAGES && boHighObjects == 2 && boHighForced == 0);
+
+	/* the first window full: small data and a heap go to the second, code nowhere */
+	memset(boPages, 0, B2L_RT_BO_PAGES / 8);
+	boHighObjects = boHighBytes = 0;
+	assert(boReserveIn(B2L_RT_BO_LOW_PAGES, false, 0, B2L_RT_BO_LOW_PAGES, &first) && first == 0);
+	assert(!boReserve(1, CODE, &first));
+	assert(boReserve(1, DATA, &first) && first == B2L_RT_BO_LOW_PAGES && boHighForced == 1);
+	assert(boReserve(32768, HEAP, &first) && first == B2L_RT_BO_LOW_PAGES + 512 && boHighForced == 2);
+	assert(boHighHeaps == 1 && boHighObjects == 2);
 	boRelease(4096, 512);                                  /* a hole in the first window: used again first */
-	assert(boReserve(300, false, true, &first) && first == 4096 && boHighObjects == 2);
-	assert(boReserve(1, true, true, &first) && first == 4396);   /* code fits there too */
-	assert(!boReserve(B2L_RT_BO_PAGES - B2L_RT_BO_LOW_PAGES + 1, false, true, &first));
-	printf("windows: data in the second only when the first is full, code and heap never: ok\n");
+	assert(boReserve(300, HEAP, &first) && first == 4096 && boHighObjects == 2);
+	assert(boReserve(1, CODE, &first) && first == 4396);
+	assert(boReserve(1, DATA, &first) && first == 4397 && boHighForced == 2);
+
+	/* the second window full: large data goes to the first, and is refused when neither has room */
+	memset(boPages, 0, B2L_RT_BO_PAGES / 8);
+	assert(boReserveIn(high_pages, false, B2L_RT_BO_LOW_PAGES, B2L_RT_BO_PAGES, &first));
+	assert(boReserve(2048, DATA, &first) && first == 0);
+	assert(!boReserve(high_pages + 1, DATA, &first));
+	assert(!boReserve(B2L_RT_BO_LOW_PAGES, DATA, &first));
+	printf("windows: large data in the second first, small data and heaps in the first first, "
+	    "code in the first only: ok\n");
+
+	/*
+	 * Boot 124: eight clients, each with a tiler heap of 128 MiB of addresses,
+	 * while the wallpapers and Maps hold large textures (1.1 GiB of them here).
+	 * By the rule of round 116 (everything to the first window first) the
+	 * textures fill the first window and the last heaps find no room there.
+	 */
+	memset(boPages, 0, B2L_RT_BO_PAGES / 8);
+	boHighObjects = boHighBytes = boHighForced = boHighHeaps = 0;
+	unsigned old_refused = 0;
+	for (unsigned client = 0; client < 8; client++) {
+		for (unsigned i = 0; i < 12; i++) {               /* 12 whole-screen textures of 11.5 MiB */
+			uint64_t pages = (1179ull * 2556 * 4 + 16383) >> 14 << 2;
+			if (!boReserveIn(pages, false, 0, B2L_RT_BO_LOW_PAGES, &first)) {
+				assert(boReserveIn(pages, false, B2L_RT_BO_LOW_PAGES, B2L_RT_BO_PAGES, &first));
+			}
+		}
+		old_refused += !boReserveIn(32768, false, 0, B2L_RT_BO_LOW_PAGES, &first);
+	}
+	memset(boPages, 0, B2L_RT_BO_PAGES / 8);
+	for (unsigned client = 0; client < 8; client++) {
+		for (unsigned i = 0; i < 12; i++) {
+			assert(boReserve((1179ull * 2556 * 4 + 16383) >> 14 << 2, DATA, &first));
+			assert(first >= B2L_RT_BO_LOW_PAGES);
+		}
+		assert(boReserve(32768, HEAP, &first) && first < B2L_RT_BO_LOW_PAGES);
+		assert(boReserve(64, CODE, &first) && first < B2L_RT_BO_LOW_PAGES);
+	}
+	/* and four more clients than boot 124 had: 1.5 GiB holds eleven heaps, the twelfth goes high */
+	for (unsigned client = 8; client < 12; client++) {
+		assert(boReserve(32768, HEAP, &first));
+	}
+	printf("eight clients with their textures: the rule of round 116 refuses %u heaps, this one none "
+	    "(%llu heaps in the second window)\n", old_refused, (unsigned long long)boHighHeaps);
+	assert(old_refused > 0 && boHighForced == boHighHeaps && boHighHeaps <= 1);
 
 	/* code objects never cross 16 MiB, in a fresh range */
 	memset(boPages, 0, B2L_RT_BO_PAGES / 8);
 	for (unsigned i = 0; i < 300; i++) {
 		uint64_t pages = 1 + next_rand() % 3000;
-		if (!boReserve(pages, true, true, &first)) {
+		if (!boReserve(pages, CODE, &first)) {
 			break;
 		}
 		assert(first + pages <= B2L_RT_BO_LOW_PAGES);

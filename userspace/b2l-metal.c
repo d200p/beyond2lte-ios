@@ -2869,6 +2869,7 @@ struct cmdbuf_state {
 	 * Boot 101: RenderBox's uber_fragment writes three outputs and reads
 	 * three back (framebuffer fetch); targets 1 and 2 are read as well. */
 	id probe_texture;               /* retained */
+	unsigned long number;           /* round 125: which one of this process, from commit on */
 	id probe_more[2];               /* retained: colour targets 1 and 2 */
 	/* Round 124: -presentDrawable: and its two kin, done when the work is. */
 	struct presented {
@@ -3000,7 +3001,7 @@ queue_command_buffer_descriptor(id self, SEL _cmd, id descriptor)
 	return queue_command_buffer(self, _cmd);
 }
 
-static void cmdbuf_show(const struct cmdbuf_state *s);
+static void cmdbuf_show(id self, const struct cmdbuf_state *s);
 
 /* On the completion queue: the drawables, the handlers, then the reference
  * commit took. */
@@ -3011,7 +3012,7 @@ cmdbuf_handlers(void *context)
 	struct cmdbuf_state *s = state_of(self);
 	void *pool = objc_autoreleasePoolPush();
 	if (s != NULL && s->num_present != 0) {
-		cmdbuf_show(s);
+		cmdbuf_show(self, s);
 	}
 	for (unsigned i = 0; s != NULL && i < s->num_scheduled; i++) {
 		s->scheduled[i](self);
@@ -3079,6 +3080,7 @@ cmdbuf_commit(id self, SEL _cmd)
 	s->gpu_start = start;
 	s->gpu_end = start + (double)gpu_us / 1e6;
 	unsigned long n = __atomic_add_fetch(&committed_count, 1, __ATOMIC_RELAXED);
+	s->number = n;
 	/* M3: backboardd draws every frame; errors after the first 32 and the
 	 * rest are counted, with one line every 600 command buffers. */
 	static unsigned long error_count;
@@ -3231,12 +3233,32 @@ cmdbuf_present_after(id self, SEL _cmd, id drawable, double time)
 	cmdbuf_present_when(self, drawable, PRESENT_AFTER, time);
 }
 
+static void texture_text(id texture, char *out, size_t size);
+
 static void
-cmdbuf_show(const struct cmdbuf_state *s)
+cmdbuf_show(id self, const struct cmdbuf_state *s)
 {
 	static const char *const how[] = { "present", "presentAtTime:", "presentAfterMinimumDuration:" };
 	for (unsigned i = 0; i < s->num_present; i++) {
 		const struct presented *p = &s->present[i];
+		/*
+		 * Round 125 (boot 124): Maps' map is still black with its drawables
+		 * shown. The first six of a process: what is shown, and what its
+		 * texture holds at that moment (drawn black, or drawn and lost on
+		 * the way to the screen).
+		 */
+		static unsigned said;
+		if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
+			id texture = class_respondsToSelector(object_getClass(p->drawable), S("texture")) ?
+			    msg(p->drawable, "texture") : nil;
+			char text[96];
+			texture_text(texture, text, sizeof(text));
+			say("command buffer %lu: %s of a %s, texture %s", s->number, how[p->when],
+			    class_getName(object_getClass(p->drawable)), text);
+			if (texture != nil && mesa_texture(texture) != NULL) {
+				probe_pixels(self, texture, s->number, 9);
+			}
+		}
 		if (p->when == PRESENT_NOW) {
 			((void (*)(id, SEL))objc_msgSend)(p->drawable, S(how[p->when]));
 		} else {
@@ -3382,12 +3404,22 @@ tracing(id encoder)
 }
 
 /* Boot 100: RenderBox's widgets drew black; its "RBLayer" command buffers
- * are traced as well, their first eight encoders a process. */
-static unsigned rb_traced;
+ * are traced as well, their first eight encoders a process.
+ * Round 125 (boot 124): and the first sixteen encoders of Maps and of
+ * Weather, whatever the label: Maps' map is black with every pipeline made,
+ * every command buffer done and its drawables shown. */
+static unsigned rb_traced, whole_traced;
 
 static bool
 traced_cmdbuf(id cmdbuf)
 {
+	static int whole = -1;
+	if (whole < 0) {
+		whole = strcmp(getprogname(), "Maps") == 0 || strcmp(getprogname(), "Weather") == 0;
+	}
+	if (whole > 0 && __atomic_fetch_add(&whole_traced, 1, __ATOMIC_RELAXED) < 16) {
+		return true;
+	}
 	char label[64] = "";
 	cstring(msg(cmdbuf, "label"), label, sizeof(label));
 	if (strncmp(label, "com.apple.coreanimation", 23) == 0) {
@@ -3493,6 +3525,10 @@ cmdbuf_render_encoder(id self, SEL _cmd, id pass)
 	if (e != NULL && traced_cmdbuf(self)) {
 		e->trace = true;
 		id first = msg(msg_at(colors, 0), "texture");
+		id resolved = msg(msg_at(colors, 0), "resolveTexture");
+		if (resolved != nil && mesa_texture(resolved) != NULL) {
+			first = resolved;       /* round 125: what several samples end in, which can be read */
+		}
 		if (first != nil && c->probe_texture == nil && mesa_texture(first) != NULL) {
 			c->probe_texture = objc_retain(first);
 			for (unsigned k = 0; k < 2; k++) {
@@ -3508,11 +3544,16 @@ cmdbuf_render_encoder(id self, SEL _cmd, id pass)
 			if (t == nil || !tracing(encoder)) {
 				continue;
 			}
-			char text[96];
+			char text[96], into[96] = "";
 			texture_text(t, text, sizeof(text));
-			say("ca: render pass colour %u: %s level %u slice %u load %u store %u clear %g %g %g %g", i, text,
-			    desc.color[i].level, desc.color[i].slice, desc.color[i].load, desc.color[i].store,
-			    desc.color[i].clear[0], desc.color[i].clear[1], desc.color[i].clear[2], desc.color[i].clear[3]);
+			id r = msg(a, "resolveTexture");
+			if (r != nil) {
+				texture_text(r, into, sizeof(into));
+			}
+			say("ca: render pass colour %u: %s (%lu samples) level %u slice %u load %u store %u clear %g %g %g %g%s%s",
+			    i, text, msg_u(t, "sampleCount"), desc.color[i].level, desc.color[i].slice, desc.color[i].load,
+			    desc.color[i].store, desc.color[i].clear[0], desc.color[i].clear[1], desc.color[i].clear[2],
+			    desc.color[i].clear[3], r != nil ? ", resolved into " : "", into);
 		}
 		if (tracing(encoder)) {
 			char text[96];

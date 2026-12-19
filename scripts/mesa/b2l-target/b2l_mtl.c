@@ -296,6 +296,7 @@ struct b2l_mtl_device {
 		unsigned vb_count;
 		struct pipe_sampler_view *views[B2L_MTL_STAGES][B2L_MTL_MAX_TEXTURES];
 		unsigned nviews[B2L_MTL_STAGES];
+		unsigned nimages[B2L_MTL_STAGES];       /* round 125: image units set, see bind_stage */
 		void *samplers[B2L_MTL_STAGES][B2L_MTL_MAX_SAMPLERS];
 		unsigned nsamplers[B2L_MTL_STAGES];
 	} bound;
@@ -5251,7 +5252,16 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 		}
 	}
 	n = util_last_bit(b->image_mask);
-	if (n != 0) {
+	/*
+	 * Round 125 (boot 124): the units the pipeline before this one used are set
+	 * again, empty. Panfrost keeps one mask of image units for a stage, whatever
+	 * the shader, and walks all of it at every draw or dispatch (emit_image_bufs):
+	 * a unit left from an earlier pipeline whose texture has gone since was a
+	 * NULL resource read there. The Astronomy wallpaper's extension died of it
+	 * at every start, in VideoToolbox's compute kernels (VTMTSComputeFunction).
+	 */
+	const unsigned had = dev->bound.nimages[s];
+	if (n != 0 || had != 0) {
 		struct pipe_image_view images[B2L_MTL_MAX_TEXTURES];
 		memset(images, 0, sizeof(images));
 		for (unsigned i = 0; i < n; i++) {
@@ -5272,7 +5282,8 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 				v->u.tex.last_layer = u_minify(t->res->depth0, t->first_level) - 1;
 			}
 		}
-		pipe->set_shader_images(pipe, shader, 0, n, 0, images);
+		pipe->set_shader_images(pipe, shader, 0, n > had ? n : had, 0, images);
+		dev->bound.nimages[s] = n;
 	}
 	n = util_last_bit(b->sampler_mask);
 	if (n != 0) {
@@ -5493,7 +5504,11 @@ unbind_all(struct b2l_mtl_device *dev)
 		for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
 			pipe->set_constant_buffer(pipe, stages[s], i, false, NULL);
 		}
-		pipe->set_shader_images(pipe, stages[s], 0, 0, B2L_MTL_MAX_TEXTURES, NULL);
+		/* Round 125: as a count, not as trailing units: Panfrost clears its
+		 * mask of image units only for the count, and a unit still in the
+		 * mask with its texture released is the NULL read of bind_stage. */
+		pipe->set_shader_images(pipe, stages[s], 0, B2L_MTL_MAX_TEXTURES, 0, NULL);
+		dev->bound.nimages[s] = 0;
 		pipe->set_shader_buffers(pipe, stages[s], 0, B2L_MTL_MAX_BUFFERS, NULL, 0);
 		pipe->set_sampler_views(pipe, stages[s], 0, 0, B2L_MTL_MAX_TEXTURES, false, NULL);
 		pipe->bind_sampler_states(pipe, stages[s], 0, B2L_MTL_MAX_SAMPLERS, no_samplers);
@@ -5631,6 +5646,21 @@ exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct
 	for (unsigned i = 0; i < 3; i++) {
 		grid.block[i] = threads[i];
 		grid.grid[i] = groups[i];
+	}
+	/*
+	 * Round 125 (boot 124): said for the first large ones. Panfrost made the
+	 * workgroups' memory for every workgroup of the grid at once, times the
+	 * 23 core numbers: 1472 MiB in one object for the Kaleidoscope wallpaper.
+	 * patch_pan_wls.py bounds it; this says which dispatches those are.
+	 */
+	const uint64_t all_groups = (uint64_t)groups[0] * groups[1] * groups[2];
+	if (shared + p->threadgroup_bytes != 0 && all_groups > 128) {
+		static unsigned said;
+		if (__atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) <= 8) {
+			b2l_drm_note("mtl: a dispatch of %u x %u x %u workgroups (%u x %u x %u threads) with %u + %u bytes "
+			    "of workgroup memory: for 128 of them at a time, not for all", groups[0], groups[1], groups[2],
+			    threads[0], threads[1], threads[2], p->threadgroup_bytes, shared);
+		}
 	}
 	u_upload_unmap(pipe->stream_uploader);
 	pipe->launch_grid(pipe, &grid);

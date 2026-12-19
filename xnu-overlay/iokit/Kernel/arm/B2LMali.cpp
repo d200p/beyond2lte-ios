@@ -104,7 +104,26 @@ extern "C" pmap_t get_task_pmap(task_t task);
 #define B2L_GPU_PMU_G3D        0x384           /* G3D_STATUS */
 #define B2L_GPU_REGS           0x18500000ull
 #define B2L_GPU_REGS_BYTES     0x5000
-#define B2L_GPU_START_DELAY_MS 30000
+/*
+ * Round 125: 2 s, it was 30. Build 0124 put the first touch of the GPU half a
+ * minute into the boot, when nobody knew whether reading GPU_ID would stall the
+ * bus and the log had to be on disk first. Since then the screen is drawn by the
+ * GPU: backboardd was up at second 27 of boot 124 and waited until second 61 for
+ * this thread (30 s here, 12 s of log drains in the runtime's start), and the
+ * CPU and memory clocks, raised by the thread that ACPM's start creates, stayed
+ * at the boot chain's rates (1053, 1222 and 1378 MHz) for that first minute, the
+ * busiest of the boot. Two seconds are past the root's mount and the check of
+ * the eight CPUs, and well before backboardd.
+ */
+#define B2L_GPU_START_DELAY_MS 2000
+/*
+ * Round 125: only before the first read of the GPU and in what runs on its own
+ * thread (busyDump, memoryClock). Until boot 124 the runtime's start also waited
+ * this long after each of eight groups of ACPM lines, and the first job once
+ * more: "runtime started in 12108 ms", every boot since boot 91, with the lock
+ * taken and every client of the GPU waiting behind it. ACPM has answered at
+ * each of those boots; its lines are in the kept log the console replays.
+ */
 #define B2L_GPU_LOG_DRAIN_MS   1500            /* the persistent log drains each second */
 #define B2L_GPU_BOOT_KHZ       156000          /* what the boot chain leaves */
 #define B2L_GPU_WIDTH          1440
@@ -198,6 +217,26 @@ extern "C" pmap_t get_task_pmap(task_t task);
 #define B2L_RT_BO_RESERVE      (256ull << 20)
 #define B2L_RT_BO_SMALL        (256ull << 10)
 #define B2L_RT_BO_CODE_PAGES   4096            /* executable objects stay inside 16 MiB */
+/*
+ * Round 125 (boot 124): what an object is, for where it goes (boReserve), and
+ * the most one object may be. Weather ended at every start: it was the eighth
+ * client, and Panfrost's screen was not made. Every client asks for a tiler
+ * heap of 128 MiB of addresses at its start, heaps and code have only the first
+ * window (1.5 GiB for all the processes together), and data objects took the
+ * first window first: with Maps open there was no 128 MiB hole left. Now data
+ * objects larger than B2L_RT_BO_SMALL go to the second window first, which
+ * leaves the first to code, heaps and Mesa's small pools, and a heap that finds
+ * no hole in the first goes to the second rather than be refused.
+ *
+ * B2L_RT_BO_ONE: the Kaleidoscope wallpaper's extension asked for 1472 MiB in
+ * one object at every picture. Whichever of its two processes came first got
+ * it, 1.6 GiB stayed wired until it ended, and the others were refused what
+ * they asked. A 16384 x 8192 texture of four bytes a pixel is 512 MiB.
+ */
+#define B2L_RT_BO_KIND_CODE    0
+#define B2L_RT_BO_KIND_HEAP    1
+#define B2L_RT_BO_KIND_DATA    2
+#define B2L_RT_BO_ONE          (768ull << 20)
 static_assert(B2L_RT_BO_HIGH_VA >= B2L_RT_SURFACE_VA + ((uint64_t)B2L_RT_SLOTS << B2L_RT_SLOT_LOG2),
     "the second BO window must not overlap the surfaces' slots");
 static_assert(B2L_RT_BO_LOW_PAGES % B2L_RT_BO_CODE_PAGES == 0 && (B2L_RT_BO_HIGH_VA & 0x1fffff) == 0,
@@ -398,10 +437,12 @@ private:
 	unsigned clients;
 	bool drawOpen;
 	void readProps();
-	bool boReserve(uint64_t pages, bool exec, bool high, uint64_t *first);
+	bool boReserve(uint64_t pages, unsigned kind, uint64_t *first);
 	bool boReserveIn(uint64_t pages, bool exec, uint64_t from, uint64_t to, uint64_t *first);
 	unsigned rtTables;                      /* round 116: the page tables runtimeBegin could get */
 	uint64_t boHighObjects, boHighBytes, boImportRefusals;
+	uint64_t boHighForced, boHighHeaps;     /* round 125: there because the first window had no room; heaps of them */
+	const char *boRefusedWhy;               /* the reason of the last refusal the log has */
 	void boRelease(uint64_t first, uint64_t pages);
 	void flushRange(uint64_t va, uint64_t bytes);
 	void unmapRange(uint64_t va, uint64_t bytes);
@@ -965,6 +1006,14 @@ B2LMali::threadMain(void *owner, wait_result_t result __unused)
 	IOSleep(B2L_GPU_START_DELAY_MS);
 	self->selfTest();
 	self->teardown();
+	/* Round 125: ACPM here and not at the first client of the GPU, for the thread
+	 * it starts: the CPU and memory clocks follow the load from now on, GPU or not.
+	 * runtimeBegin finds the mailbox mapped and leaves it alone. */
+	self->lockRuntime();
+	if (self->acpmMailbox == NULL) {
+		self->acpmStart();
+	}
+	IOLockUnlock(self->runtimeLock);
 	if (self->selfTestPassed) {
 		self->lockRuntime();
 		self->runtimeReady = true;
@@ -1074,7 +1123,6 @@ B2LMali::acpmDump()
 
 	b2l_diag_record("B2L ACPM FW: plugins %x/%u channels %x/%u ap_max %u\n", acpmRead(this, fw), acpmRead(this, fw + 4),
 	    table, acpmRead(this, fw + 12), acpmRead(this, fw + B2L_ACPM_FW_AP_MAX));
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
 	if (table >= B2L_ACPM_SRAM_BYTES - 16 * B2L_ACPM_CHANNEL_BYTES) {
 		return;
 	}
@@ -1085,7 +1133,6 @@ B2LMali::acpmDump()
 			    acpmRead(this, at + (i + 1) * 4), acpmRead(this, at + (i + 2) * 4), acpmRead(this, at + (i + 3) * 4),
 			    acpmRead(this, at + (i + 4) * 4), acpmRead(this, at + (i + 5) * 4));
 		}
-		IOSleep(B2L_GPU_LOG_DRAIN_MS);
 	}
 }
 
@@ -1395,21 +1442,18 @@ B2LMali::acpmStart()
 	acpm = { this, acpmRead, acpmWrite, acpmMailboxWrite, acpmDelay };
 
 	b2l_diag_record("B2L ACPM: reading channel table\n");
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
 	acpmDump();
 	int temperatures[B2L_TMU_COUNT] = { -1, -1, -1, -1, -1 };
 	if (b2l_acpm_open(&acpm, B2L_ACPM_CHANNEL_TMU, &acpmTmu)) {
 		readTemperatures(temperatures);
 		if (temperatures[B2L_TMU_G3D] <= 0) {
 			b2l_diag_record("B2L ACPM: tmu init reply=%d\n", b2l_acpm_tmu_init(&acpm, &acpmTmu));
-			IOSleep(B2L_GPU_LOG_DRAIN_MS);
 			readTemperatures(temperatures);
 		}
 	}
 	tmuReady = temperatures[B2L_TMU_G3D] > 0 && temperatures[B2L_TMU_G3D] < 125;
 	b2l_diag_record("B2L ACPM: temp big=%d mid=%d little=%d g3d=%d isp=%d guard=%d\n", temperatures[0], temperatures[1],
 	    temperatures[2], temperatures[3], temperatures[4], tmuReady);
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
 
 	if (!b2l_acpm_open(&acpm, B2L_ACPM_CHANNEL_DVFS, &acpmDvfs)) {
 		b2l_diag_record("B2L ACPM: no DVFS channel\n");
@@ -1418,7 +1462,6 @@ B2LMali::acpmStart()
 	b2l_diag_record("B2L ACPM: dvfs channel len=%u elem=%u queue tx %u/%u rx %u/%u\n", acpmDvfs.len, acpmDvfs.elem,
 	    acpmRead(this, acpmDvfs.tx_rear), acpmRead(this, acpmDvfs.tx_front), acpmRead(this, acpmDvfs.rx_rear),
 	    acpmRead(this, acpmDvfs.rx_front));
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
 	static const char *const names[] = { "mif", "int", "cl0", "cl1", "cl2", "npu", "disp", "score", "aud", "cp", "g3d" };
 	gpuBaseKHz = B2L_GPU_BOOT_KHZ;
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -1431,7 +1474,6 @@ B2LMali::acpmStart()
 	}
 	b2l_diag_record("B2L ACPM: dvfs queue tx %u/%u rx %u/%u\n", acpmRead(this, acpmDvfs.tx_rear), acpmRead(this, acpmDvfs.tx_front),
 	    acpmRead(this, acpmDvfs.rx_rear), acpmRead(this, acpmDvfs.rx_front));
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
 	gpuRateKHz = gpuBaseKHz;
 	gpuBoostKHz = (uint32_t)requested;
 	if (!tmuReady && gpuBoostKHz > B2L_GPU_UNGUARDED_KHZ) {
@@ -1524,7 +1566,6 @@ B2LMali::coresUp()
 	coresOn = true;
 	if (!clockChecked && acpmReady) {
 		b2l_diag_record("B2L ACPM: first change, %u to %u kHz\n", gpuBaseKHz, gpuBoostKHz);
-		IOSleep(B2L_GPU_LOG_DRAIN_MS);
 	}
 	uint64_t before = nowNS();
 	gpuClock(true);
@@ -1928,24 +1969,42 @@ B2LMali::unmapRange(uint64_t va, uint64_t bytes)
 	flushRange(va, bytes);
 }
 
-/* First fit over the BO range's first window, then (high: data objects) its
- * second. Executable objects must not cross 16 MiB (the shader program
- * counter); 2 MiB and larger ones start on 2 MiB. */
+/*
+ * First fit. Code: the first window only (a blend shader shares its fragment
+ * shader's upper 32 bits), never across 16 MiB (the shader program counter).
+ * A heap, and a data object up to B2L_RT_BO_SMALL: the first window, then the
+ * second. A larger data object, or an import: the second, then the first
+ * (round 125, see B2L_RT_BO_KIND_CODE). Objects of 2 MiB and more start on
+ * 2 MiB.
+ */
 bool
-B2LMali::boReserve(uint64_t pages, bool exec, bool high, uint64_t *first)
+B2LMali::boReserve(uint64_t pages, unsigned kind, uint64_t *first)
 {
-	if (boReserveIn(pages, exec, 0, B2L_RT_BO_LOW_PAGES, first)) {
+	const bool code = kind == B2L_RT_BO_KIND_CODE;
+	const bool highFirst = kind == B2L_RT_BO_KIND_DATA && pages > (B2L_RT_BO_SMALL >> 12);
+
+	if (!highFirst && boReserveIn(pages, code, 0, B2L_RT_BO_LOW_PAGES, first)) {
 		return true;
 	}
-	if (!high || exec || !boReserveIn(pages, false, B2L_RT_BO_LOW_PAGES, B2L_RT_BO_PAGES, first)) {
+	if (code) {
 		return false;
+	}
+	if (!boReserveIn(pages, false, B2L_RT_BO_LOW_PAGES, B2L_RT_BO_PAGES, first)) {
+		return highFirst && boReserveIn(pages, false, 0, B2L_RT_BO_LOW_PAGES, first);
 	}
 	boHighObjects++;
 	boHighBytes += pages << 12;
-	if (boHighObjects == 1 || boHighObjects % 1000 == 0) {
-		b2l_diag_record("B2L GPU BO: the first window is full: object %llu of the second at 0x%llx (%llu KB), "
-		    "%llu MB placed there so far; page tables %u of %u\n", boHighObjects, b2l_bo_page_va(*first),
-		    pages << 2, boHighBytes >> 20, pt.used, pt.capacity);
+	if (highFirst) {
+		return true;
+	}
+	boHighForced++;
+	const bool heap = kind == B2L_RT_BO_KIND_HEAP;
+	boHighHeaps += heap;
+	if (boHighForced == 1 || boHighForced % 1000 == 0 || (heap && boHighHeaps <= 8)) {
+		b2l_diag_record("B2L GPU BO: the first window is full: %s at 0x%llx (%llu KB) is object %llu that "
+		    "went to the second for that; %llu objects, %llu MB placed there so far; page tables %u of %u\n",
+		    heap ? "a tiler heap" : "a small object", b2l_bo_page_va(*first), pages << 2, boHighForced,
+		    boHighObjects, boHighBytes >> 20, pt.used, pt.capacity);
 	}
 	return true;
 }
@@ -2009,6 +2068,10 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 	if (bos == NULL || bytes == 0 || bytes > B2L_RT_BO_LIMIT || (flags & ~known)) {
 		return kIOReturnBadArgument;
 	}
+	if (bytes > B2L_RT_BO_ONE) {
+		boRefused(owner, bytes, flags, "more than one object may be");
+		return kIOReturnNoMemory;
+	}
 	/*
 	 * Boot 62: backboardd died in Mesa's pan_preload_fb_part writing at
 	 * 0x12f9c0068, 0x68 past a 16 KiB boundary (an earlier crash: 0x127300068).
@@ -2035,7 +2098,8 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 		boRefused(owner, bytes, flags, "no free handle");
 		return kIOReturnNoResources;
 	}
-	if (!boReserve(bytes >> 12, exec, !exec && !heap, &first)) {
+	if (!boReserve(bytes >> 12, exec ? B2L_RT_BO_KIND_CODE : heap ? B2L_RT_BO_KIND_HEAP : B2L_RT_BO_KIND_DATA,
+	    &first)) {
 		boRefused(owner, bytes, flags, "no free GPU address range");
 		return kIOReturnNoSpace;
 	}
@@ -2111,9 +2175,12 @@ void
 B2LMali::boRefused(void *owner, uint64_t bytes, uint64_t flags, const char *why)
 {
 	boRefusals++;
-	if (boRefusals > 12 && boRefusals % 100 != 0) {
+	/* Round 125: also the first of another reason (boot 124: the two refusals
+	 * that ended Weather were the 19th and the 20th, and the log had neither). */
+	if (boRefusals > 12 && boRefusals % 20 != 0 && why == boRefusedWhy) {
 		return;
 	}
+	boRefusedWhy = why;
 	uint64_t mine = 0, imported = 0;
 	unsigned objects = 0, mineObjects = 0;
 	for (unsigned i = 0; bos != NULL && i < B2L_MALI_MAX_BOS; i++) {
@@ -2240,7 +2307,7 @@ B2LMali::boImport(void *owner, uint32_t id, uint64_t *out)
 		index++;
 	}
 	uint64_t first = 0;
-	if (index == B2L_MALI_MAX_BOS || !boReserve(bytes >> 12, false, true, &first)) {
+	if (index == B2L_MALI_MAX_BOS || !boReserve(bytes >> 12, B2L_RT_BO_KIND_DATA, &first)) {
 		/* Round 116: refused imports said nothing before. */
 		boImportRefusals++;
 		boRefused(owner, bytes, B2L_MALI_BO_NOEXEC, index == B2L_MALI_MAX_BOS ? "an import: no free handle" :
@@ -2441,7 +2508,8 @@ B2LMali::clientBegin(bool draw)
 	}
 	/* Boot 91: the first call of every boot waited about 12 s for the
 	 * runtime lock, which the first client holds while the runtime starts
-	 * (tables, reset, ACPM): how long that takes. */
+	 * (tables, reset, ACPM): how long that takes. Round 125: it was
+	 * B2L_GPU_LOG_DRAIN_MS, eight times. */
 	const uint64_t begun = nowNS();
 	if (clients == 0 && !runtimeBegin()) {
 		runtimeEnd();
