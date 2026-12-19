@@ -485,10 +485,18 @@ private:
 	struct queuedJob {
 		uint64_t jc, requirements, seq;
 		int pid;
-	} jobQueueRing[B2L_JOB_QUEUE];
+	};
+	/*
+	 * Round 126: beside the class and not in it. A class of IOKit may be 16 KB
+	 * at most (KALLOC_SAFE_ALLOC_SIZE), and with the process in each entry this
+	 * one was past it. There when queueLock is; under it too.
+	 */
+	struct jobQueueMemory {
+		struct queuedJob ring[B2L_JOB_QUEUE];
+		uint32_t status[B2L_JOB_QUEUE]; /* by sequence number modulo B2L_JOB_QUEUE */
+	} *jobs;
 	uint64_t queueHead, queueTail;          /* chains taken and put, counted */
 	uint64_t queuedSeq, doneSeq;            /* the last chain queued, the last one done */
-	uint32_t doneStatus[B2L_JOB_QUEUE];     /* by sequence number modulo B2L_JOB_QUEUE */
 	uint64_t queueMax, queueFullWaits, queueDrains;
 	bool asyncJobs;
 	static void queueMain(void *owner, wait_result_t result);
@@ -2637,7 +2645,7 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 		while (self->queueHead == self->queueTail) {
 			IOLockSleep(self->queueLock, &self->queueTail, THREAD_UNINT);
 		}
-		struct queuedJob job = self->jobQueueRing[self->queueHead % B2L_JOB_QUEUE];
+		struct queuedJob job = self->jobs->ring[self->queueHead % B2L_JOB_QUEUE];
 		self->queueHead++;
 		IOLockWakeup(self->queueLock, &self->queueHead, false);         /* room for a waiting submit */
 		IOLockUnlock(self->queueLock);
@@ -2657,7 +2665,7 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 
 		IOLockLock(self->queueLock);
 		self->doneSeq = job.seq;
-		self->doneStatus[job.seq % B2L_JOB_QUEUE] = status;
+		self->jobs->status[job.seq % B2L_JOB_QUEUE] = status;
 		IOLockWakeup(self->queueLock, &self->doneSeq, false);
 		const bool note = job.seq % 5000 == 0;
 		const uint64_t most = self->queueMax, full = self->queueFullWaits, drains = self->queueDrains;
@@ -2683,7 +2691,7 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 		queueFullWaits++;
 		IOLockSleep(queueLock, &queueHead, THREAD_UNINT);
 	}
-	struct queuedJob *job = &jobQueueRing[queueTail % B2L_JOB_QUEUE];
+	struct queuedJob *job = &jobs->ring[queueTail % B2L_JOB_QUEUE];
 	job->jc = jc;
 	job->requirements = requirements;
 	job->pid = proc_selfpid();
@@ -2720,7 +2728,7 @@ B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out)
 		}
 	}
 	out[0] = doneSeq;
-	out[1] = seq != 0 && doneSeq >= seq && doneSeq - seq < B2L_JOB_QUEUE ? doneStatus[seq % B2L_JOB_QUEUE] : 0;
+	out[1] = seq != 0 && doneSeq >= seq && doneSeq - seq < B2L_JOB_QUEUE ? jobs->status[seq % B2L_JOB_QUEUE] : 0;
 	out[2] = asyncJobs;
 	IOLockUnlock(queueLock);
 }
@@ -3233,7 +3241,8 @@ B2LMali::start(IOService *provider)
 	thread_t thread;
 	int async = 1;
 	PE_parse_boot_argn("b2l_gpu_async", &async, sizeof(async));
-	queueLock = async ? IOLockAlloc() : NULL;
+	jobs = async ? (struct jobQueueMemory *)IOMallocZeroData(sizeof(*jobs)) : NULL;
+	queueLock = jobs != NULL ? IOLockAlloc() : NULL;
 	if (queueLock != NULL) {
 		retain();
 		if (kernel_thread_start(&B2LMali::queueMain, this, &thread) == KERN_SUCCESS) {

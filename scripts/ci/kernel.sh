@@ -80,7 +80,18 @@ cat > "$base/env.sh" <<'ENV'
 export KDKROOT B2L_DEPSROOT
 ENV
 bash scripts/build-firehose.sh
-scripts/build-kernel.sh CWARNFLAGS=-w CXXWARNFLAGS=-w
+build_status=0
+scripts/build-kernel.sh CWARNFLAGS=-w CXXWARNFLAGS=-w || build_status=$?
+if ((build_status)); then
+  # make stops a directory at its first error: once more past every error (what
+  # is compiled stays), so that one failed run names them all. Not after a
+  # signal: a failed test ends make that way.
+  if ((build_status < 128)); then
+    echo '== the build failed; every other file that does not compile:'
+    scripts/build-kernel.sh CWARNFLAGS=-w CXXWARNFLAGS=-w -k || true
+  fi
+  exit "$build_status"
+fi
 if [[ "${B2L_CCACHE:-0}" == 1 ]] && command -v ccache >/dev/null; then ccache --show-stats --verbose || true; fi
 mkdir -p out/ci-kernel
 kernel="$(find out/xnu -name mach.development.b2l -type f -print -quit)"
