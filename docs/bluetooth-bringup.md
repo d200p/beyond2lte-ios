@@ -44,8 +44,13 @@ BlueTool (`b2l_exec_devices.h`, `b2l_amfi_constraint.h`):
   platform, so that the BCM4375's is taken. ios-b1lte knows that call by its
   address in iOS 27.2 (24B119). For another build the library reads the
   code after each call (`userspace/b2l_bt_site.h`, `tests/test_bt_site.py`)
-  and logs the first sites it sees. Whether 27.2.1 (24B156) has the same
-  bluetoothd is not known yet;
+  and logs the first sites it sees. 27.2.1 (24B156) has another bluetoothd
+  (UUID 5BC9E651-...), with the same table 12 bytes further on. Read on the
+  phone's own file (19 December): 91 of its 92 calls of
+  `MGIsDeviceOneOfType` have the shape the library looks for, 32 of them
+  for platform 0x16, the first at +0x517f8c, where 24B119 has +0x517f80.
+  BlueTool's option string and the XPC names the stand-in answers to are
+  in 24B156's files too;
 - bluetoothd also gets `BT_HCI_TRANSPORT=H4:POSIX:com.b2l.bluetooth,115200`;
 - in BlueTool it answers bluetoothd's requests in the place of Apple's
   bring-up scripts: the kernel has brought the chip up.
