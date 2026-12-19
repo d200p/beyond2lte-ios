@@ -50,7 +50,9 @@ TEST = r'''
 #define cdevsw k_cdevsw
 #undef printf
 #define printf k_printf
+#undef strnstr
 #define strnstr k_strnstr
+#undef strlcpy                  /* a macro of its own in macOS's string.h */
 #define strlcpy k_strlcpy
 #undef bzero
 #define bzero(p, n) memset((p), 0, (n))
