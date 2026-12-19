@@ -34,6 +34,19 @@ void b2l_cpu_load_sample(uint64_t*busy,uint64_t*idle)
         *idle+=ticks[CPU_STATE_IDLE];
     }
 }
+/* The same for each CPU (round 124: the clock of a cluster follows its busiest one). */
+unsigned b2l_cpu_load_each(uint64_t*busy,uint64_t*idle,unsigned slots)
+{
+    unsigned cpus=real_ncpus<slots?real_ncpus:slots;
+    for(unsigned cpu=0;cpu<cpus;cpu++){
+        processor_t processor=cpu_to_processor((int)cpu);
+        natural_t ticks[CPU_STATE_MAX]={0};
+        if(processor!=PROCESSOR_NULL)processor_cpu_load_info(processor,ticks);
+        busy[cpu]=(uint64_t)ticks[CPU_STATE_USER]+ticks[CPU_STATE_SYSTEM];
+        idle[cpu]=ticks[CPU_STATE_IDLE];
+    }
+    return cpus;
+}
 static struct b2l_log_ring console_ring;
 extern void b2l_fb_swap_snapshot(uint64_t out[7]);
 extern void b2l_acpm_dvfs_snapshot(int32_t temps[4], uint32_t sent_khz[3]);

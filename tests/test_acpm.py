@@ -95,6 +95,11 @@ int main(void) {
  b2l_acpm_load_step(&load, 8, 15, 8, 3); assert(load.boosted && load.quiet == 0);
  for (int n = 0; n < 2; n++) { b2l_acpm_load_step(&load, 0, 15, 8, 3); assert(load.boosted); }
  b2l_acpm_load_step(&load, 0, 15, 8, 3); assert(!load.boosted);
+ /* Round 124: the busiest CPU of a cluster; one with no ticks counts for nothing. */
+ uint64_t b0[8] = { 0 }, i0[8] = { 0 }, b1[8] = { 1, 2, 3, 0, 5, 1, 9, 0 }, i1[8] = { 9, 8, 7, 0, 5, 9, 1, 10 };
+ assert(b2l_acpm_busiest(b0, i0, b1, i1, 8, 0x0f) == 30 && b2l_acpm_busiest(b0, i0, b1, i1, 8, 0x30) == 50);
+ assert(b2l_acpm_busiest(b0, i0, b1, i1, 8, 0xc0) == 90 && b2l_acpm_busiest(b0, i0, b1, i1, 6, 0xc0) == 0);
+ assert(b2l_acpm_busiest(b1, i1, b1, i1, 8, 0xff) == 0);
  assert(!b2l_acpm_thermal_hold(0, 79, 80, 70) && b2l_acpm_thermal_hold(0, 80, 80, 70));
  assert(b2l_acpm_thermal_hold(1, 71, 80, 70) && !b2l_acpm_thermal_hold(1, 70, 80, 70));
  assert(rate_of(&d, B2L_DVFS_G3D) == 156000);

@@ -46,7 +46,7 @@
 
 extern "C" void b2l_task_dump(const char *name);
 extern "C" void b2l_cpu_clock_measure(void);
-extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
+extern "C" unsigned b2l_cpu_load_each(uint64_t *busy, uint64_t *idle, unsigned slots);
 
 /*
  * The boot chain's rates and the sustained ones. The targets are entries in the
@@ -69,10 +69,12 @@ extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
 static const struct {
 	const char *name;
 	uint32_t domain, boot_khz, boost_khz, standby_khz;
+	uint32_t cpus;                  /* by XNU's numbers */
+	bool touch;                     /* up at a touch: the two that run what is on the screen */
 } b2l_cpu_clusters[] = {
-	{ "cl0", B2L_DVFS_CPUCL0, 1053000, 1586000, 442000 },
-	{ "cl1", B2L_DVFS_CPUCL1, 1222000, 2002000, 377000 },
-	{ "cl2", B2L_DVFS_CPUCL2, 1378000, 2080000, 520000 },
+	{ "cl0", B2L_DVFS_CPUCL0, 1053000, 1586000, 442000, 0x0f, false },
+	{ "cl1", B2L_DVFS_CPUCL1, 1222000, 2002000, 377000, 0x30, true },
+	{ "cl2", B2L_DVFS_CPUCL2, 1378000, 2080000, 520000, 0xc0, true },
 };
 extern "C" int b2l_fb_display_is_off(void);
 #define B2L_CPU_CLUSTERS (sizeof(b2l_cpu_clusters) / sizeof(b2l_cpu_clusters[0]))
@@ -234,13 +236,27 @@ b2l_bo_va_page(uint64_t va)
 #define B2L_MIF_TEST_BYTES     (8u << 20)
 #define B2L_CPU_ALL_HOT_C      88              /* any sensor: every cluster goes to its boot rate */
 #define B2L_CPU_ALL_COOL_C     78
-#define B2L_CPU_POLL_MS        250
+/*
+ * Round 124: 100 ms with the display on, and two more reasons to go up. The load
+ * of all eight CPUs, looked at every 250 ms, stayed under B2L_CPU_LOAD_UP while
+ * one thread drew the screen with a CPU of its own (one of eight is 12 %): the
+ * phone answered a finger at 1378 MHz. Now a touch raises the two faster clusters
+ * at once, and each cluster follows its busiest CPU.
+ */
+#define B2L_CPU_POLL_MS        100
+#define B2L_CPU_STANDBY_POLL_MS 250
+#define B2L_CPU_TOUCH_NS       1500000000ull   /* from the last touch event */
+#define B2L_CPU_ONE_UP         70              /* percent of the busiest CPU in a cluster */
+#define B2L_CPU_ONE_DOWN       40
+#define B2L_CPU_ONE_QUIET      10              /* 1 s */
+#define B2L_CPU_SLOTS          16
 #define B2L_CPU_LOAD_UP        15              /* percent of all CPUs: about one core busy */
 #define B2L_CPU_LOAD_DOWN      8
-#define B2L_CPU_QUIET_POLLS    12              /* 3 s under the lower mark */
+#define B2L_CPU_QUIET_POLLS    30              /* 3 s under the lower mark */
+#define B2L_CPU_STANDBY_QUIET  12              /* 3 s at the slower look */
 #define B2L_CPU_STANDBY_UP     30              /* display off: percent of all CPUs to lift the rates */
 #define B2L_CPU_STANDBY_DOWN   15
-#define B2L_CPU_TEMP_POLLS     8               /* polls per temperature reading */
+#define B2L_CPU_TEMP_NS        2000000000ull   /* between two temperature readings */
 #define B2L_CPU_REPORT_READS   8               /* readings per log line */
 #define B2L_GPU_TEMP_EVERY_NS  2000000000ull
 #define B2L_GPU_STATS_EVERY    5               /* temperature readings per log line */
@@ -298,6 +314,19 @@ class B2LMali : public IOService {
 
 	/* Runtime: everything below is guarded by runtimeLock. */
 	IOLock *runtimeLock;
+	/*
+	 * Round 124: whose turn it is. The queue's runner takes runtimeLock again as
+	 * soon as it has let it go, chain after chain; now that several chains wait
+	 * at once, whoever makes or frees a buffer object, or sets a clock, would
+	 * wait for all of them. Through lockRuntime it waits for the one running.
+	 */
+	IOLock *turnLock;
+	void lockRuntime()
+	{
+		IOLockLock(turnLock);
+		IOLockLock(runtimeLock);
+		IOLockUnlock(turnLock);
+	}
 	bool selfTestPassed, runtimeReady, clientOpen, coresOn;
 	thread_call_t idleCall;
 	uint64_t lastJobNS;
@@ -508,8 +537,10 @@ B2LMali::ioWrite(void *ctx, uint32_t offset, uint32_t value)
  * Animation's other render threads, apps). Where blocking is not allowed
  * (interrupts off, preemption disabled) it spins as before. A wait only gets
  * longer, never shorter. b2l_gpu_poll_sleep=0 restores the spin.
+ *
+ * Round 124: 25 us, was 50. The chains of a frame are some 30, of 0.2 ms each.
  */
-#define B2L_GPU_POLL_US 50
+#define B2L_GPU_POLL_US 25
 static int gB2LGpuPollSleep = 1;
 
 void
@@ -935,7 +966,7 @@ B2LMali::threadMain(void *owner, wait_result_t result __unused)
 	self->selfTest();
 	self->teardown();
 	if (self->selfTestPassed) {
-		IOLockLock(self->runtimeLock);
+		self->lockRuntime();
 		self->runtimeReady = true;
 		IOLockUnlock(self->runtimeLock);
 		self->setProperty(kIOUserClientClassKey, "B2LMaliUserClient");
@@ -1091,7 +1122,7 @@ B2LMali::busyDump(unsigned second)
 bool
 B2LMali::setCluster(unsigned cluster, uint32_t khz)
 {
-	IOLockLock(runtimeLock);
+	lockRuntime();
 	int answered = acpmReady && b2l_acpm_set_rate(&acpm, &acpmDvfs, b2l_cpu_clusters[cluster].domain, khz);
 	IOLockUnlock(runtimeLock);
 	if (!answered) {
@@ -1141,7 +1172,7 @@ B2LMali::memoryClock()
 	uint64_t before = b2l_copy_bandwidth(from, to);
 	b2l_diag_record("B2L ACPM: copy %llu MB/s before, asking mif %d kHz\n", before >> 20, khz);
 	IOSleep(B2L_GPU_LOG_DRAIN_MS);
-	IOLockLock(runtimeLock);
+	lockRuntime();
 	int answered = acpmReady && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, (uint32_t)khz);
 	if (answered) {
 		mifKHz = (uint32_t)khz;
@@ -1151,6 +1182,26 @@ B2LMali::memoryClock()
 	b2l_diag_record("B2L ACPM: mif reply=%d, copy %llu MB/s after\n", answered, after >> 20);
 	IOFree(from, B2L_MIF_TEST_BYTES);
 	IOFree(to, B2L_MIF_TEST_BYTES);
+}
+
+/* Round 124: until when a touch keeps the CPUs up. Called from the touch driver's
+ * thread at every event; only the first one of a run wakes the clusters' thread. */
+static IOLock *gB2LBoostLock;
+static uint64_t gB2LTouchedUntil;               /* ns of mach_absolute_time, as nowNS */
+extern "C" void
+b2l_cpu_touch_boost(void)
+{
+	if (gB2LBoostLock == NULL) {
+		return;
+	}
+	uint64_t now = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	IOLockLock(gB2LBoostLock);
+	if (now >= gB2LTouchedUntil) {
+		IOLockWakeup(gB2LBoostLock, &gB2LTouchedUntil, true);
+	}
+	gB2LTouchedUntil = now + B2L_CPU_TOUCH_NS;
+	IOLockUnlock(gB2LBoostLock);
 }
 
 /*
@@ -1165,7 +1216,7 @@ B2LMali::clusterBoost()
 	static const unsigned dumps[] = { 60, 120 };
 	int enabled = 1;
 	PE_parse_boot_argn("b2l_cpu_boost", &enabled, sizeof(enabled));
-	IOLockLock(runtimeLock);
+	lockRuntime();
 	bool ready = acpmReady && tmuReady;
 	IOLockUnlock(runtimeLock);
 	if (!ready) {
@@ -1178,36 +1229,68 @@ B2LMali::clusterBoost()
 	 * just over B2L_CPU_LOAD_UP, so the standby rates hardly ever held. With the
 	 * display off the lift to boot rates takes a load of its own. */
 	struct b2l_acpm_load standbyLoad = { 0, 0 };
+	struct b2l_acpm_load one[B2L_CPU_CLUSTERS] = {};
 	unsigned bigStep = 0;
 	int holding = 0;
-	bool measured = false, wasStandby = false;
-	unsigned dumped = 0, changes = 0, reads = 0, percent = 0;
+	bool measured = false, wasStandby = false, touched = false;
+	unsigned dumped = 0, changes = 0, reads = 0, percent = 0, touches = 0;
+	uint32_t busiest[B2L_CPU_CLUSTERS] = {};
 	uint32_t rates[B2L_CPU_CLUSTERS];
 
 	for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
 		rates[i] = b2l_cpu_clusters[i].boot_khz;
 	}
-	uint64_t busy = 0, idle = 0;
+	uint64_t busy[B2L_CPU_SLOTS] = {}, idle[B2L_CPU_SLOTS] = {};
 
-	b2l_cpu_load_sample(&busy, &idle);
-	for (unsigned poll = 1;; poll++) {
-		IOSleep(B2L_CPU_POLL_MS);
+	b2l_cpu_load_each(busy, idle, B2L_CPU_SLOTS);
+	uint64_t sampled = nowNS(), warmth = sampled;
+	if (gB2LBoostLock == NULL) {
+		gB2LBoostLock = IOLockAlloc();
+	}
+	for (;;) {
+		const uint64_t every = wasStandby ? B2L_CPU_STANDBY_POLL_MS : B2L_CPU_POLL_MS;
+		if (gB2LBoostLock != NULL) {
+			IOLockLock(gB2LBoostLock);
+			if (touched || nowNS() >= gB2LTouchedUntil) {
+				uint64_t deadline;
+				clock_interval_to_deadline((uint32_t)every, kMillisecondScale, &deadline);
+				IOLockSleepDeadline(gB2LBoostLock, &gB2LTouchedUntil, deadline, THREAD_UNINT);
+			}
+			const bool now = nowNS() < gB2LTouchedUntil;
+			touches += now && !touched;
+			touched = now;
+			IOLockUnlock(gB2LBoostLock);
+		} else {
+			IOSleep((unsigned)every);
+		}
 		if (dumped < sizeof(dumps) / sizeof(dumps[0]) && nowNS() >= dumps[dumped] * 1000000000ull) {
 			busyDump(dumps[dumped++]);
 		}
-		uint64_t nowBusy, nowIdle;
-		b2l_cpu_load_sample(&nowBusy, &nowIdle);
-		uint64_t total = (nowBusy - busy) + (nowIdle - idle);
-		if (total != 0) {
-			percent = (unsigned)((nowBusy - busy) * 100 / total);
-			b2l_acpm_load_step(&load, percent, B2L_CPU_LOAD_UP, B2L_CPU_LOAD_DOWN, B2L_CPU_QUIET_POLLS);
-			b2l_acpm_load_step(&standbyLoad, percent, B2L_CPU_STANDBY_UP, B2L_CPU_STANDBY_DOWN, B2L_CPU_QUIET_POLLS);
-			busy = nowBusy;
-			idle = nowIdle;
+		/* A touch wakes this thread early: too short a time to measure a load. */
+		if (nowNS() - sampled >= every * 750000ull) {
+			uint64_t nowBusy[B2L_CPU_SLOTS] = {}, nowIdle[B2L_CPU_SLOTS] = {}, used = 0, total = 0;
+			const unsigned cpus = b2l_cpu_load_each(nowBusy, nowIdle, B2L_CPU_SLOTS);
+			for (unsigned i = 0; i < cpus; i++) {
+				used += nowBusy[i] - busy[i];
+				total += nowBusy[i] - busy[i] + nowIdle[i] - idle[i];
+			}
+			if (total != 0) {
+				percent = (unsigned)(used * 100 / total);
+				b2l_acpm_load_step(&load, percent, B2L_CPU_LOAD_UP, B2L_CPU_LOAD_DOWN, B2L_CPU_QUIET_POLLS);
+				b2l_acpm_load_step(&standbyLoad, percent, B2L_CPU_STANDBY_UP, B2L_CPU_STANDBY_DOWN, B2L_CPU_STANDBY_QUIET);
+				for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
+					busiest[i] = b2l_acpm_busiest(busy, idle, nowBusy, nowIdle, cpus, b2l_cpu_clusters[i].cpus);
+					b2l_acpm_load_step(&one[i], busiest[i], B2L_CPU_ONE_UP, B2L_CPU_ONE_DOWN, B2L_CPU_ONE_QUIET);
+				}
+				memcpy(busy, nowBusy, sizeof(busy));
+				memcpy(idle, nowIdle, sizeof(idle));
+				sampled = nowNS();
+			}
 		}
-		if (poll % B2L_CPU_TEMP_POLLS == 0) {
+		if (nowNS() - warmth >= B2L_CPU_TEMP_NS) {
+			warmth = nowNS();
 			int temperatures[B2L_TMU_COUNT], hottest = -1, lost = 0;
-			IOLockLock(runtimeLock);
+			lockRuntime();
 			readTemperatures(temperatures);
 			IOLockUnlock(runtimeLock);
 			for (unsigned i = 0; i < B2L_TMU_COUNT; i++) {
@@ -1228,9 +1311,11 @@ B2LMali::clusterBoost()
 				holding = hold;
 			}
 			if (++reads % B2L_CPU_REPORT_READS == 0) {
-				b2l_diag_record("B2L ACPM: cpu big %d mid %d little %d g3d %d C load %u%% big %u kHz changes=%u holding=%d\n",
+				b2l_diag_record("B2L ACPM: cpu big %d mid %d little %d g3d %d C load %u%% big %u kHz changes=%u holding=%d "
+				    "busiest %u %u %u%% mid %u little %u kHz touches=%u\n",
 				    temperatures[B2L_TMU_BIG], temperatures[B2L_TMU_MID], temperatures[B2L_TMU_LITTLE],
-				    temperatures[B2L_TMU_G3D], percent, rates[B2L_CPU_CLUSTERS - 1], changes, holding);
+				    temperatures[B2L_TMU_G3D], percent, rates[B2L_CPU_CLUSTERS - 1], changes, holding,
+				    busiest[2], busiest[1], busiest[0], rates[1], rates[0], touches);
 			}
 		}
 		bool raised = false;
@@ -1247,7 +1332,8 @@ B2LMali::clusterBoost()
 			uint32_t want = b2l_cpu_clusters[i].boot_khz;
 			if (standby) {
 				want = standbyLoad.boosted ? b2l_cpu_clusters[i].boot_khz : b2l_cpu_clusters[i].standby_khz;
-			} else if (enabled && load.boosted && !holding) {
+			} else if (enabled && !holding &&
+			    (load.boosted || one[i].boosted || (touched && b2l_cpu_clusters[i].touch))) {
 				want = i == B2L_CPU_CLUSTERS - 1 ? b2l_big_steps[bigStep] : b2l_cpu_clusters[i].boost_khz;
 			}
 			if (want != rates[i]) {
@@ -1458,7 +1544,7 @@ B2LMali::idleExpired(thread_call_param_t owner, thread_call_param_t unused __unu
 {
 	B2LMali *self = (B2LMali *)owner;
 
-	IOLockLock(self->runtimeLock);
+	self->lockRuntime();
 	if (self->coresOn && nowNS() - self->lastJobNS >= B2L_RT_IDLE_MS * 1000000ull) {
 		self->gpuClock(false);
 		b2l_mali_power_off(&self->io);
@@ -2389,7 +2475,7 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 		IOLockUnlock(self->queueLock);
 
 		uint64_t out[2] = { 0, 0 };
-		IOLockLock(self->runtimeLock);
+		self->lockRuntime();
 		IOReturn ret = self->jobSubmit(job.jc, job.requirements, out);
 		IOLockUnlock(self->runtimeLock);
 		const uint32_t status = ret == kIOReturnSuccess ? (uint32_t)out[0] : 0xffffffffu;
@@ -2563,7 +2649,7 @@ B2LMaliUserClient::clientClose(void)
 {
 	if (opened) {
 		owner->jobDrain();
-		IOLockLock(owner->runtimeLock);
+		owner->lockRuntime();
 		owner->clientEnd(clientType == B2L_MALI_CLIENT_DRAW, this);
 		IOLockUnlock(owner->runtimeLock);
 		opened = false;
@@ -2586,7 +2672,7 @@ B2LMali::presentScaled(uint32_t source_id, uint32_t panel_id, uint32_t width, ui
 {
 	int done = 0;
 	uint64_t src[5] = { 0, 0, 0, 0, 0 }, dst[5] = { 0, 0, 0, 0, 0 };
-	IOLockLock(runtimeLock);
+	lockRuntime();
 	if (!clientOpen || runtimeTables == NULL) {
 		IOLockUnlock(runtimeLock);
 		return 0;
@@ -2688,7 +2774,7 @@ B2LMali::displayMemory(bool on)
 	if (runtimeLock == NULL) {
 		return;         /* before start() finished: ACPM is not up either */
 	}
-	IOLockLock(runtimeLock);
+	lockRuntime();
 	bool ready = acpmReady && want != mifKHz;
 	int answered = ready && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want);
 	if (answered) {
@@ -2779,7 +2865,7 @@ B2LMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMem
 	if (!opened || (bo ? (type & ~0xffffu) != B2L_MALI_BO_MEMORY(0) : type >= B2L_MALI_MAX_BUFFERS)) {
 		return kIOReturnBadArgument;
 	}
-	IOLockLock(owner->runtimeLock);
+	owner->lockRuntime();
 	IOMemoryDescriptor *buffer = bo ? owner->boMemory(this, type & 0xffffu) : owner->buffers[type];
 	if (buffer != NULL && !bo) {
 		buffer->retain();
@@ -2837,7 +2923,7 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 
 	IOReturn ret = kIOReturnUnsupported;
 	uint64_t asked = B2LMali::nowNS();
-	IOLockLock(owner->runtimeLock);
+	owner->lockRuntime();
 	uint64_t locked = B2LMali::nowNS();
 	owner->lockWaitNS += locked - asked;
 	if (locked - asked > owner->lockWaitMaxNS) {
@@ -2968,8 +3054,9 @@ B2LMali::start(IOService *provider)
 	}
 	PE_parse_boot_argn("b2l_gpu_poll_sleep", &gB2LGpuPollSleep, sizeof(gB2LGpuPollSleep));
 	b2l_diag_record("B2L GPU: waits for jobs %s\n", gB2LGpuPollSleep ? "sleep between polls" : "spin");
-	runtimeLock = IOLockAlloc();
-	if (runtimeLock == NULL) {
+	turnLock = IOLockAlloc();
+	runtimeLock = IOLockAlloc();    /* last: others take it to mean both are there */
+	if (runtimeLock == NULL || turnLock == NULL) {
 		return false;
 	}
 	thread_t thread;

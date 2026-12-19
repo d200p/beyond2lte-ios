@@ -53,7 +53,9 @@
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +67,7 @@
 #include <unistd.h>
 #include "b2l_mali_uapi.h"
 #include "b2l_mtl.h"
+#include "b2l_say_limit.h"
 
 typedef mach_port_t io_object_t, io_service_t, io_connect_t;
 extern const mach_port_t kIOMainPortDefault;
@@ -120,6 +123,18 @@ say(const char *format, ...)
 		return;
 	}
 	size_t len = strnlen(text, sizeof(text));
+	static struct b2l_said said;
+	static pthread_mutex_t said_lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&said_lock);
+	const uint32_t times = b2l_said(&said, text + head);
+	pthread_mutex_unlock(&said_lock);
+	if (times == 0) {
+		return;
+	}
+	if (times > B2L_SAID_ALWAYS && len < sizeof(text) - 1) {
+		snprintf(text + len, sizeof(text) - len, " (%u times)", times);
+		len = strnlen(text, sizeof(text));
+	}
 	pthread_once(&log_once, log_open);
 	if (log_connection != MACH_PORT_NULL) {
 		IOConnectCallMethod(log_connection, kB2LMaliLog, NULL, 0, text, len, NULL, NULL, NULL, NULL);
@@ -272,12 +287,19 @@ shown_to_this_process(int level)
 	 * snapshots and the screenshot editor). One not named here is added by the
 	 * kernel when it ends badly (patch 0078): then it is as named on the console. */
 	static const char *const metal_only[] = { "Weather", "Maps", "Photos", "Measure", "Games", "Fitness", "Freeform",
-	    "AppleVisionProApp", "ScreenshotServicesService", "SBRendererService" };
+	    "Journal", "MobileNotes", "AppleVisionProApp", "ScreenshotServicesService", "SBRendererService" };
 	for (size_t i = 0; level >= 2 && name != NULL && i < sizeof(metal_only) / sizeof(metal_only[0]); i++) {
 		if (strcmp(name, metal_only[i]) == 0) {
 			say("M3: %s shown the device too: it does not work without one (b2l_metal=%d)", name, level);
 			return true;
 		}
+	}
+	/* Boot 123: the wallpapers. Each is an extension that draws itself, and the
+	 * one in use was started again every second, ending each time on the nil it
+	 * got: a constant load on the phone, and no wallpaper. */
+	if (level >= 2 && name != NULL && strstr(name, "Poster") != NULL && strcmp(name, "PosterBoard") != 0) {
+		say("M3: %s shown the device too, for the wallpaper (b2l_metal=%d)", name, level);
+		return true;
 	}
 	if (level >= 1 && named_on_the_console(name)) {
 		say("M3: %s shown the device too, as asked on the USB console", name);
@@ -1957,6 +1979,25 @@ library_new_function_constants(id self, SEL _cmd, id name, id values, id *error)
 	return library_function(self, name, values, error);
 }
 
+/* Round 124: the same question as a pipeline library puts it, with a cache of
+ * compiled functions (nothing this device can use) beside the constants. */
+static id
+library_new_function_cached(id self, SEL _cmd, id name, id values, id cache, id *error)
+{
+	(void)_cmd;
+	(void)cache;
+	return library_function(self, name, values, error);
+}
+
+static id
+library_new_function_cached_named(id self, SEL _cmd, id name, id values, id cache, id specialized, id *error)
+{
+	(void)_cmd;
+	(void)cache;
+	(void)specialized;
+	return library_function(self, name, values, error);
+}
+
 /* MTLFunctionDescriptor: Core Animation's way (name and constantValues). */
 static id
 library_new_function_descriptor(id self, SEL _cmd, id descriptor, id *error)
@@ -2799,6 +2840,8 @@ enum {
 
 typedef void (^handler_t)(id);
 
+#define MAX_PRESENTS 4
+
 struct cmdbuf_state {
 	struct base b;
 	struct b2l_mtl_cmdbuf *mc;
@@ -2827,6 +2870,14 @@ struct cmdbuf_state {
 	 * three back (framebuffer fetch); targets 1 and 2 are read as well. */
 	id probe_texture;               /* retained */
 	id probe_more[2];               /* retained: colour targets 1 and 2 */
+	/* Round 124: -presentDrawable: and its two kin, done when the work is. */
+	struct presented {
+		id drawable;            /* retained */
+		double time;
+		enum { PRESENT_NOW, PRESENT_AT, PRESENT_AFTER } when;
+	} present[MAX_PRESENTS];
+	unsigned num_present;
+	_Atomic(id) dictionary;         /* -userDictionary, retained */
 };
 
 static void
@@ -2861,6 +2912,12 @@ cmdbuf_free(void *p)
 		if (s->probe_more[i] != nil) {
 			objc_release(s->probe_more[i]);
 		}
+	}
+	for (unsigned i = 0; i < s->num_present; i++) {
+		objc_release(s->present[i].drawable);
+	}
+	if (s->dictionary != nil) {
+		objc_release(s->dictionary);
 	}
 }
 
@@ -2943,13 +3000,19 @@ queue_command_buffer_descriptor(id self, SEL _cmd, id descriptor)
 	return queue_command_buffer(self, _cmd);
 }
 
-/* On the completion queue: the handlers, then the reference commit took. */
+static void cmdbuf_show(const struct cmdbuf_state *s);
+
+/* On the completion queue: the drawables, the handlers, then the reference
+ * commit took. */
 static void
 cmdbuf_handlers(void *context)
 {
 	id self = context;
 	struct cmdbuf_state *s = state_of(self);
 	void *pool = objc_autoreleasePoolPush();
+	if (s != NULL && s->num_present != 0) {
+		cmdbuf_show(s);
+	}
 	for (unsigned i = 0; s != NULL && i < s->num_scheduled; i++) {
 		s->scheduled[i](self);
 	}
@@ -3122,6 +3185,88 @@ cmdbuf_add_scheduled(id self, SEL _cmd, handler_t handler)
 	if (s != NULL && !s->committed && handler != NULL && s->num_scheduled < MAX_HANDLERS) {
 		s->scheduled[s->num_scheduled++] = Block_copy(handler);
 	}
+}
+
+/*
+ * Round 124: -presentDrawable: was not here at all, and the stand-in for what
+ * is missing answers nothing: a program that shows its drawables this way drew
+ * every frame and showed none. Metal sends the drawable -present once the
+ * buffer is scheduled; here the GPU's work is over by then.
+ */
+static void
+cmdbuf_present_when(id self, id drawable, int when, double time)
+{
+	struct cmdbuf_state *s = state_of(self);
+	if (s == NULL || s->committed || drawable == nil) {
+		return;
+	}
+	if (s->num_present >= MAX_PRESENTS) {
+		say("-presentDrawable: more than %u in one command buffer, the rest not shown", MAX_PRESENTS);
+		return;
+	}
+	struct presented *p = &s->present[s->num_present++];
+	p->drawable = objc_retain(drawable);
+	p->time = time;
+	p->when = when;
+}
+
+static void
+cmdbuf_present(id self, SEL _cmd, id drawable)
+{
+	(void)_cmd;
+	cmdbuf_present_when(self, drawable, PRESENT_NOW, 0);
+}
+
+static void
+cmdbuf_present_at(id self, SEL _cmd, id drawable, double time)
+{
+	(void)_cmd;
+	cmdbuf_present_when(self, drawable, PRESENT_AT, time);
+}
+
+static void
+cmdbuf_present_after(id self, SEL _cmd, id drawable, double time)
+{
+	(void)_cmd;
+	cmdbuf_present_when(self, drawable, PRESENT_AFTER, time);
+}
+
+static void
+cmdbuf_show(const struct cmdbuf_state *s)
+{
+	static const char *const how[] = { "present", "presentAtTime:", "presentAfterMinimumDuration:" };
+	for (unsigned i = 0; i < s->num_present; i++) {
+		const struct presented *p = &s->present[i];
+		if (p->when == PRESENT_NOW) {
+			((void (*)(id, SEL))objc_msgSend)(p->drawable, S(how[p->when]));
+		} else {
+			((void (*)(id, SEL, double))objc_msgSend)(p->drawable, S(how[p->when]), p->time);
+		}
+	}
+}
+
+/*
+ * Round 124 (boot 123): -userDictionary. Metal Performance Shaders keeps the
+ * list of its encoders in it: puts the list in, lets go of its own hold on it
+ * and adds to it. With no dictionary the list was already freed by then, and
+ * Weather ended inside objc_msgSend. Made at the first request, as Metal does.
+ */
+static id
+cmdbuf_user_dictionary(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct cmdbuf_state *s = state_of(self);
+	if (s == NULL) {
+		return nil;
+	}
+	if (s->dictionary == nil) {
+		id made = ((send0_t)objc_msgSend)((id)objc_getClass("NSMutableDictionary"), S("new"));
+		id none = nil;
+		if (!atomic_compare_exchange_strong(&s->dictionary, &none, made)) {
+			objc_release(made);
+		}
+	}
+	return s->dictionary;
 }
 
 static unsigned long
@@ -4367,6 +4512,8 @@ encoder_fence_stages(id self, SEL _cmd, id fence, unsigned long stages)
 
 /* ---- the device ---- */
 
+static void plain_layer_formats(void);
+
 static id
 device_init(id self, SEL _cmd, unsigned port)
 {
@@ -4378,6 +4525,7 @@ device_init(id self, SEL _cmd, unsigned port)
 	say("device for accelerator port %u: %s", port, self != nil ? "made" : "_MTLDevice's init gave nil");
 	if (self != nil) {
 		mesa_open();
+		plain_layer_formats();
 	}
 	return self;
 }
@@ -4448,29 +4596,62 @@ device_max_fragment_samplers(id self, SEL _cmd)
 	return 16;
 }
 
+/* Whether the caller is Metal Performance Shaders. Asked of dyld once for each of
+ * the last two callers: boot 123 spent two thirds of backboardd's own time there,
+ * when every question was looked up. */
+static bool
+called_by_mps(const void *caller)
+{
+	static const void *_Atomic mps, *_Atomic other;
+	if (caller == mps) {
+		return true;
+	}
+	if (caller == other) {
+		return false;
+	}
+	Dl_info info = { 0 };
+	const bool yes = dladdr(caller, &info) != 0 && info.dli_fname != NULL &&
+	    strstr(info.dli_fname, "MetalPerformanceShaders") != NULL;
+	if (yes) {
+		mps = caller;
+	} else {
+		other = caller;
+	}
+	return yes;
+}
+
 /*
- * Which of Apple's GPU families this one is: none, as before, for everyone but
- * Metal Performance Shaders. MPS takes a device only with one of Apple2 (A8) to
- * Apple11, and aborts the program without (boot 121: Weather, for its map). The
- * lowest keeps it off the tile shaders and image blocks of Apple4 and later. The
- * others ask only to choose a faster way (framebuffer fetch, memoryless targets,
- * bindless), and their way for "none" is the one that has been tried here.
+ * Which of Apple's GPU families this one is: what Metal's own class answers for a
+ * device with feature profile 0, the lowest, Apple1 and Common1. Metal
+ * Performance Shaders also hear Apple2 (A8): they take a device only with one of
+ * Apple2 to Apple11, and abort the program without (boot 121: Weather, for its
+ * map). Nothing above keeps everyone off the tile shaders and image blocks of
+ * Apple4 and later.
+ *
+ * Round 122 said no to everyone but MPS here, also to Apple1, and that was the
+ * cause of most of what boots 122 and 123 showed. Core Animation takes Apple1 to
+ * mean half precision is worth having (new_metal_context: bit 0 goes into the bit
+ * for supportsNativeHardwareFP16) and drew with fixed_frag_lph_cpf instead of
+ * _cph: the same first frames took 24 ms instead of 2 and every 500 jobs of the
+ * GPU 1 to 2 s instead of 0.1. And RenderBox clipped with a Stencil8 texture,
+ * never asked for before: black widgets, Photos' share sheet stuck.
  */
 static bool
 device_supports_family(id self, SEL _cmd, long family)
 {
-	(void)self;
-	(void)_cmd;
-	Dl_info info = { 0 };
-	const void *caller = __builtin_return_address(0);
-	bool mps = dladdr(caller, &info) != 0 && info.dli_fname != NULL &&
-	    strstr(info.dli_fname, "MetalPerformanceShaders") != NULL;
-	bool yes = mps && (family == 1001 || family == 1002);
+	static Class _Atomic metals;            /* _MTLDevice */
+	if (metals == Nil) {
+		metals = class_getSuperclass(objc_getClass("B2LMetalDevice"));
+	}
+	struct objc_super up = { self, metals };
+	bool yes = ((bool (*)(struct objc_super *, SEL, long))objc_msgSendSuper)(&up, _cmd, family);
+	if (!yes && family == 1002) {
+		yes = called_by_mps(__builtin_return_address(0));
+	}
 	static _Atomic unsigned told;
 	if (told < 24) {
 		told++;
-		const char *name = info.dli_fname != NULL ? strrchr(info.dli_fname, '/') : NULL;
-		say("supportsFamily:%ld from %s: %s", family, name != NULL ? name + 1 : "?", yes ? "yes" : "no");
+		say("supportsFamily:%ld: %s", family, yes ? "yes" : "no");
 	}
 	return yes;
 }
@@ -4550,6 +4731,117 @@ device_new_queue_max(id self, SEL _cmd, unsigned long count)
 {
 	(void)count;
 	return device_new_queue(self, _cmd);
+}
+
+/* Round 124 (boot 123): the only way RealityKit asks for a queue; _MTLDevice's
+ * own answers nil, and the Apple Vision Pro app ended on it. What the
+ * descriptor holds (how many buffers, a log) asks nothing of this queue. */
+static id
+device_new_queue_descriptor(id self, SEL _cmd, id descriptor)
+{
+	(void)descriptor;
+	return device_new_queue(self, _cmd);
+}
+
+/*
+ * Round 124 (boot 123): what chip this is, for the pipeline libraries. Fitness's
+ * rings, PencilKit (Freeform, Journal, Notes), the stickers, the keyboard, Siri
+ * and Wallet open theirs with -newPipelineLibraryWithFilePath:error:, a folder
+ * with one description (names, states, functions of the bundle's .metallib) and
+ * one file of compiled shaders per Apple chip. Metal names that file after
+ * -targetDeviceInfo and reads it without looking: _MTLDevice's own answers
+ * NULL, and each of those programs ended at address 0x10. The compiled shaders
+ * are of no use here, but the file has to be there with the version asked for.
+ * The rest comes back to this device: -newLibraryWithFile:error:, the functions
+ * by name and -newRenderPipelineStateWithDescriptor:options:reflection:error:.
+ *
+ * The chip is the A18 Pro's, of the iPhone this port says it is.
+ */
+struct target_info {
+	uint32_t cpu_type, cpu_subtype, version;
+	const char *name;
+};
+_Static_assert(offsetof(struct target_info, version) == 8 && offsetof(struct target_info, name) == 16,
+    "as Metal's MTLPipelineLibraryBuilder reads it");
+
+#define TARGET_NAME "g17p"
+static struct target_info target = { 0x1000013, 0, 0x30000, TARGET_NAME };
+
+static const struct target_info *
+device_target_info(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return &target;
+}
+
+/* The version in the header of a file of compiled shaders ("LPPM", 1, 1, version);
+ * -1 when it is no such file. */
+static int64_t
+pipelines_version(const char *folder)
+{
+	char path[1100];
+	uint32_t head[4] = { 0 };
+	snprintf(path, sizeof(path), "%s/pipelines." TARGET_NAME, folder);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t got = fd >= 0 ? read(fd, head, sizeof(head)) : -1;
+	if (fd >= 0) {
+		close(fd);
+	}
+	return got == (ssize_t)sizeof(head) && head[0] == 0x4d50504c ? (int64_t)head[3] : -1;
+}
+
+static id
+device_new_pipeline_library(id self, SEL _cmd, id file, id *error)
+{
+	char path[1024] = "";
+	cstring(file, path, sizeof(path));
+	int64_t version = pipelines_version(path);
+	if (version >= 0) {
+		target.version = (uint32_t)version;
+	}
+	id theirs = nil;
+	struct objc_super up = { self, gDeviceBase };
+	id made = ((id (*)(struct objc_super *, SEL, id, id *))objc_msgSendSuper)(&up, _cmd, file,
+	    error != NULL ? error : &theirs);
+	say("pipeline library %s: version 0x%llx of " TARGET_NAME ", %s", path, (unsigned long long)version,
+	    made != nil ? "opened" : "refused");
+	return made;
+}
+
+/*
+ * Round 124 (boot 123): the ten-bit formats with room above white (552 to 555).
+ * The Mali has none of them, the device says so (-supportsExtendedXR10Formats),
+ * and Core Animation raises an exception when a layer is given one: Weather's
+ * moon and the sky of the wallpapers ended there, as they never ask first. Their
+ * layers get the eight-bit format of the same kind instead, which is also what
+ * libb2l-mesa draws these formats as.
+ */
+static void (*set_layer_format)(id self, SEL _cmd, unsigned long format);
+
+static void
+layer_format(id self, SEL _cmd, unsigned long format)
+{
+	static _Atomic unsigned told;
+	if (format >= 552 && format <= 555) {
+		if (told++ < 4) {
+			say("a layer's format %lu: %u instead", format, format & 1 ? 81 : 80);
+		}
+		format = format & 1 ? 81 : 80;
+	}
+	set_layer_format(self, _cmd, format);
+}
+
+static void
+plain_layer_formats(void)
+{
+	static _Atomic bool done;
+	Class layer = objc_getClass("CAMetalLayer");
+	Method m = layer != Nil ? class_getInstanceMethod(layer, S("setPixelFormat:")) : NULL;
+	if (m != NULL && !atomic_exchange(&done, true)) {
+		set_layer_format = (void (*)(id, SEL, unsigned long))method_getImplementation(m);
+		method_setImplementation(m, (IMP)layer_format);
+	}
 }
 
 /* ---- the queue ---- */
@@ -4763,6 +5055,12 @@ register_object_classes(Class device)
 		class_addMethod(c, S("newFunctionWithDescriptor:error:"), (IMP)library_new_function_descriptor, "@@:@^@");
 		class_addMethod(c, S("newFunctionWithDescriptor:completionHandler:"),
 		    (IMP)library_new_function_descriptor_async, "v@:@@?");
+		class_addMethod(c, S("newFunctionWithName:constantValues:functionCache:error:"),
+		    (IMP)library_new_function_cached, "@@:@@@^@");
+		class_addMethod(c, S("newFunctionWithName:constantValues:functionCache:specializedName:error:"),
+		    (IMP)library_new_function_cached_named, "@@:@@@@^@");
+		class_addMethod(c, S("newFunctionWithName:constantValues:pipelineLibrary:error:"),
+		    (IMP)library_new_function_cached, "@@:@@@^@");
 		class_addMethod(c, S("newFunctionWithName:constantValues:completionHandler:"),
 		    (IMP)library_new_function_constants_async, "v@:@@@?");
 		class_addMethod(c, S("type"), (IMP)object_zero, "q@:");        /* MTLLibraryTypeExecutable */
@@ -5033,6 +5331,10 @@ register_object_classes(Class device)
 		class_addMethod(c, S("waitUntilCompleted"), (IMP)cmdbuf_wait, "v@:");
 		class_addMethod(c, S("waitUntilScheduled"), (IMP)cmdbuf_wait, "v@:");
 		class_addMethod(c, S("addCompletedHandler:"), (IMP)cmdbuf_add_completed, "v@:@?");
+		class_addMethod(c, S("presentDrawable:"), (IMP)cmdbuf_present, "v@:@");
+		class_addMethod(c, S("presentDrawable:atTime:"), (IMP)cmdbuf_present_at, "v@:@d");
+		class_addMethod(c, S("presentDrawable:afterMinimumDuration:"), (IMP)cmdbuf_present_after, "v@:@d");
+		class_addMethod(c, S("userDictionary"), (IMP)cmdbuf_user_dictionary, "@@:");
 		class_addMethod(c, S("addScheduledHandler:"), (IMP)cmdbuf_add_scheduled, "v@:@?");
 		class_addMethod(c, S("status"), (IMP)cmdbuf_status, "Q@:");
 		class_addMethod(c, S("error"), (IMP)cmdbuf_error, "@@:");
@@ -5122,6 +5424,9 @@ b2l_metal_load(void)
 	class_addMethod(cls, S("maxBufferLength"), (IMP)device_max_buffer_length, "Q@:");
 	class_addMethod(cls, S("newCommandQueue"), (IMP)device_new_queue, "@@:");
 	class_addMethod(cls, S("newCommandQueueWithMaxCommandBufferCount:"), (IMP)device_new_queue_max, "@@:Q");
+	class_addMethod(cls, S("newCommandQueueWithDescriptor:"), (IMP)device_new_queue_descriptor, "@@:@");
+	class_addMethod(cls, S("targetDeviceInfo"), (IMP)device_target_info, "^v@:");
+	class_addMethod(cls, S("newPipelineLibraryWithFilePath:error:"), (IMP)device_new_pipeline_library, "@@:@^@");
 	class_addMethod(cls, S("methodSignatureForSelector:"), (IMP)object_signature, "@@::");
 	class_addMethod(cls, S("forwardInvocation:"), (IMP)object_forward, "v@:@");
 	/* the object classes and the device's methods for them, before the

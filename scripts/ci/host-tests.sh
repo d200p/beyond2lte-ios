@@ -48,6 +48,12 @@ python3 tests/test-input-poll.py
 python3 tests/test_exec_gpu_ui.py
 python3 tests/test_kbd_library.py
 python3 tests/test_swift_clock.py
+python3 tests/test_acpm.py
+python3 tests/test-input-init.py
+python3 tests/test_wl_owner.py
+python3 tests/test_plain_calls.py
+python3 tests/test_say_limit.py
+python3 tests/test_drm_mapping.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?

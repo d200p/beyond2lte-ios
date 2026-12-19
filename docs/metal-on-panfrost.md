@@ -1374,9 +1374,9 @@ other bindings with the same low bits. A command that writes a buffer makes the 
 with 4 samples, so what they showed was never written. A Gallium blit from 4 samples to 1 does it
 at the end of the pass; depth and stencil take sample 0, Metal's default.
 
-**Families.** `supportsFamily:` still says no to everyone but Metal Performance Shaders, which
-gets Apple 1 and 2: it aborts the program on a device of no family, and the lowest one keeps it
-off tile shaders and image blocks.
+**Families.** `supportsFamily:` gives the answer of Metal's own class, and Apple 2 to Metal
+Performance Shaders alone: it aborts the program on a device without it. (Round 122 said no to
+Apple 1 as well, which made everything slower: corrected in round 124.)
 
 **Smaller:** depth bias (API 8), clip distances as planes of the rasterizer, ETC2, EAC and ASTC
 textures, `setScissorRects:count:`.
@@ -1388,3 +1388,30 @@ through `select`, `&&`, `||` and phis, so a branch on a function constant is dec
 hid it. Still refused: argument buffers with inline constants or with sets inside them (the
 particles of Weather's rain and snow), imageblocks that are really used, and shaders that choose
 a texture at run time.
+
+## Round 124: pipeline libraries, two-plane surfaces, what a frame costs
+
+**Pipeline libraries** (`newPipelineLibraryWithFilePath:error:`): a folder with a description
+of the states and one file of compiled shaders per Apple chip. Metal's own code opens it, asks
+this device for `targetDeviceInfo` (the chip's name at 0x10, the version at 8: `g17p`, and the
+version the file itself gives), never uses the compiled shaders, and comes back for the library,
+the functions (`newFunctionWithName:constantValues:functionCache:error:`) and the states. The
+shaders of ActivityRings, PencilKit, StickerKit, SiriUICore and TextInputUI call nothing the
+translator does not know.
+
+**Command buffers** have `presentDrawable:`, `presentDrawable:atTime:`,
+`presentDrawable:afterMinimumDuration:` and a `userDictionary`; the device has
+`newCommandQueueWithDescriptor:`.
+
+**Extended-range formats** (552 to 555): the device says no to them, a `CAMetalLayer` given one
+takes the eight-bit format of the same kind, and a texture or a state of one is drawn as that.
+Only as render targets: what the CPU writes in such a format would be read wrong.
+
+**Surfaces with rows the Mali cannot use** get a shadow per plane now, and a shadow still in use
+is filled again when the CPU has written the surface since (its seed moved): a video keeps its
+textures and changes what is in them.
+
+**Where a frame's time goes** (boot 123, backboardd, 600 command buffers): encoding 16.9 s, of it
+15.1 s in Panfrost's `draw_vbo`, waiting for the GPU 2.3 s. A millisecond a draw was the unmapping
+of freed memory, which waited for the GPU's queue. Command buffers still wait for the GPU at
+commit; that is 4 ms a frame and can stay.

@@ -260,8 +260,10 @@ struct b2l_mtl_device {
 	unsigned translated_next, translated_hits, translated_saved_ms;
 	/* M4: IOSurfaces whose rows the Mali cannot use (texture_shadow). */
 	struct surface_shadow {
-		uint32_t sid, width, height;
+		uint32_t sid, plane, width, height;
 		enum pipe_format format;
+		size_t offset, stride;                  /* of the plane in the surface */
+		uint32_t seed;                          /* IOSurfaceGetSeed when it was last filled */
 		IOSurfaceRef surface;                   /* retained: its ID is not reused while the entry lives */
 		struct pipe_resource *res;              /* held; NULL: a free entry */
 		bool written;                           /* drawn into: newer than the surface */
@@ -432,6 +434,12 @@ settle(struct b2l_mtl_device *dev)
 
 /* ---- formats ---- */
 
+static bool
+xr_format(uint32_t mtl)
+{
+	return mtl >= 552 && mtl <= 555;
+}
+
 static enum pipe_format
 pixel_format(uint32_t mtl)
 {
@@ -532,7 +540,13 @@ pixel_format(uint32_t mtl)
 	case 253: return PIPE_FORMAT_S8_UINT;
 	case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;
 	case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
-	default: return PIPE_FORMAT_NONE;   /* the XR formats, A1BGR5, BC, ASTC HDR */
+	case 261: return PIPE_FORMAT_X32_S8X24_UINT;    /* the stencil of 260 and of 255, for a view */
+	case 262: return PIPE_FORMAT_X24S8_UINT;
+	/* Round 124: BGRA10_XR and BGR10_XR and their sRGB ones, drawn with eight
+	 * bits and no room above white (see texture_template). */
+	case 552: case 554: return PIPE_FORMAT_B8G8R8A8_UNORM;
+	case 553: case 555: return PIPE_FORMAT_B8G8R8A8_SRGB;
+	default: return PIPE_FORMAT_NONE;   /* A1BGR5, BC, ASTC HDR */
 	}
 }
 
@@ -942,6 +956,9 @@ struct b2l_mtl_texture {
 	size_t linear_packed_row;
 	uint64_t own_bytes;             /* M4 (boot 91): counted in alive_texture_bytes */
 	bool cpu_tiled;                 /* made without AFBC, for the CPU's writes */
+	/* Round 124 (boot 123): MTLPixelFormatStencil8 as an attachment, kept as
+	 * Z24S8 with the stencil in the top byte (stencil8_rows). */
+	bool stencil8;
 	/* Round 116: on the census list while own_bytes counts (census_say). */
 	uint64_t born_us;
 	struct b2l_mtl_texture *census_prev, *census_next;
@@ -1023,6 +1040,13 @@ texture_template(const struct b2l_mtl_texture_desc *d, struct pipe_resource *t, 
 		say(why, why_size, "pixel format %u not handled", d->pixel_format);
 		return false;
 	}
+	/* What draws into an XR format and what reads it back both go through here;
+	 * what the CPU or another process fills one with does not, and would be
+	 * taken for something else. */
+	if (xr_format(d->pixel_format) && !(d->usage & 4)) {
+		say(why, why_size, "pixel format %u only as a render target", d->pixel_format);
+		return false;
+	}
 	unsigned layers = MAX2(d->array_length, 1);
 	t->width0 = MAX2(d->width, 1);
 	t->height0 = MAX2(d->height, 1);
@@ -1045,6 +1069,17 @@ texture_template(const struct b2l_mtl_texture_desc *d, struct pipe_resource *t, 
 	t->nr_storage_samples = t->nr_samples;
 	t->usage = PIPE_USAGE_DEFAULT;
 	bool zs = util_format_is_depth_or_stencil(t->format);
+	/*
+	 * Round 124 (boot 123): Panfrost draws into no S8 alone ("the gallium
+	 * driver doesn't handle this correctly"), and RenderBox clips what it
+	 * draws with one. Refused, it asks again without end: the widgets stayed
+	 * black and their renderer used a core, Photos stopped for good at its
+	 * share sheet, and the log got 150000 lines in three minutes. The stencil
+	 * of a Z24S8 is the same eight bits for every draw.
+	 */
+	if (t->format == PIPE_FORMAT_S8_UINT && (d->usage == 0 || (d->usage & 4))) {
+		t->format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+	}
 	t->bind = PIPE_BIND_SAMPLER_VIEW;
 	if (util_format_is_compressed(t->format)) {
 		return true;            /* only read, whatever the usage says */
@@ -1094,6 +1129,7 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	t->dev = dev;
 	t->format = templat.format;
 	t->desc = *desc;
+	t->stencil8 = desc->pixel_format == 253 && templat.format != PIPE_FORMAT_S8_UINT;
 	const uint64_t c0 = now_us();
 	pthread_mutex_lock(&dev->lock);
 	/* A usage the Mali cannot give (an image of this format, say) is dropped
@@ -1144,20 +1180,24 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	    templat.width0 >= 2 && templat.height0 >= 2 && dev->screen->resource_create_with_modifiers != NULL) {
 		t->cpu_tiled = true;
 	}
+	/* Round 124: Panfrost reads the stencil of an AFBC Z24S8 only after
+	 * unpacking all of it into another texture, at each pass that samples it. */
+	const bool as_tiles = t->cpu_tiled || (t->stencil8 && flat && templat.width0 >= 2 && templat.height0 >= 2 &&
+	    dev->screen->resource_create_with_modifiers != NULL);
 	bool room = budget_has(&templat);
 	if (!room) {
 		settle(dev);            /* what the GPU's unfinished work holds goes first */
 		room = budget_has(&templat);
 	}
 	t->res = !room ? NULL :
-	    t->cpu_tiled ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
+	    as_tiles ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
 	    dev->screen->resource_create(dev->screen, &templat);
 	/* Round 116: refused, the GPU's work so far is finished (what it held
 	 * goes back to Panfrost's cache, which a failing create empties) and the
 	 * create tried once more. */
 	if (t->res == NULL && room) {
 		settle(dev);
-		t->res = t->cpu_tiled ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
+		t->res = as_tiles ? dev->screen->resource_create_with_modifiers(dev->screen, &templat, &tiled, 1) :
 		    dev->screen->resource_create(dev->screen, &templat);
 		static unsigned second;
 		if (t->res != NULL && ++second <= 16) {
@@ -1429,8 +1469,8 @@ texture_from_buffer(struct b2l_mtl_buffer *b, const struct b2l_mtl_texture_desc 
 	d.depth = 1;
 	d.sample_count = 1;
 	const enum pipe_format format = pixel_format(d.pixel_format);
-	if (d.type != 2 || format == PIPE_FORMAT_NONE || util_format_is_compressed(format) || d.width == 0 ||
-	    d.height == 0) {
+	if (d.type != 2 || format == PIPE_FORMAT_NONE || xr_format(d.pixel_format) || util_format_is_compressed(format) ||
+	    d.width == 0 || d.height == 0) {
 		say(why, why_size, "a linear texture is one 2D level of an uncompressed format (type %u, format %u)", d.type,
 		    d.pixel_format);
 		return NULL;
@@ -1478,16 +1518,51 @@ texture_from_buffer(struct b2l_mtl_buffer *b, const struct b2l_mtl_texture_desc 
  * shadow nothing has drawn into is filled again from the surface when the
  * next texture of it is made (another process may have drawn it with the
  * CPU). The surface is not written back.
+ *
+ * Round 124 (boot 123): the planes of a surface too. Photos' pictures and video
+ * frames come as two planes (Y, CbCr) of 368-byte rows, and both were refused,
+ * so they were not drawn. A video keeps its textures and decodes the next frame
+ * into the same surface: before each command buffer, a shadow in use whose
+ * surface the CPU has written since (its seed moved) is filled again.
  */
+static void
+shadow_fill(struct b2l_mtl_device *dev, struct surface_shadow *s)
+{
+	if (IOSurfaceLock(s->surface, kIOSurfaceLockReadOnly, NULL) != 0) {
+		return;
+	}
+	struct pipe_box box;
+	u_box_2d(0, 0, (int)s->width, (int)s->height, &box);
+	s->seed = IOSurfaceGetSeed(s->surface);
+	dev->pipe->texture_subdata(dev->pipe, s->res, 0, PIPE_MAP_WRITE, &box,
+	    (const char *)IOSurfaceGetBaseAddress(s->surface) + s->offset, (unsigned)s->stride, 0);
+	IOSurfaceUnlock(s->surface, kIOSurfaceLockReadOnly, NULL);
+	dev->pending = true;
+}
+
+/* Under dev->lock, before a command buffer runs. */
+static void
+shadows_refresh(struct b2l_mtl_device *dev)
+{
+	for (unsigned i = 0; dev->shadow_made != 0 && i < ARRAY_SIZE(dev->shadows); i++) {
+		struct surface_shadow *s = &dev->shadows[i];
+		if (s->res != NULL && !s->written && p_atomic_read(&s->res->reference.count) > 1 &&
+		    IOSurfaceGetSeed(s->surface) != s->seed) {
+			shadow_fill(dev, s);
+			dev->shadow_refreshed++;
+		}
+	}
+}
+
 static struct b2l_mtl_texture *
 texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, IOSurfaceRef surface,
-    struct pipe_resource *templat, size_t stride, char *why, size_t why_size)
+    uint32_t plane, size_t offset, struct pipe_resource *templat, size_t stride, char *why, size_t why_size)
 {
 	const uint32_t sid = IOSurfaceGetID(surface);
 	const unsigned block = util_format_get_blocksize(templat->format);
 	if (util_format_is_compressed(templat->format) || util_format_is_depth_or_stencil(templat->format) ||
 	    stride < (size_t)templat->width0 * block ||
-	    stride * templat->height0 > IOSurfaceGetAllocSize(surface)) {
+	    offset + stride * templat->height0 > IOSurfaceGetAllocSize(surface)) {
 		say(why, why_size, "rows of %zu bytes (the Mali needs multiples of 64), no shadow for %s %ux%u", stride,
 		    util_format_short_name(templat->format), templat->width0, templat->height0);
 		return NULL;
@@ -1506,8 +1581,8 @@ texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *de
 	struct surface_shadow *s = NULL;
 	for (unsigned i = 0; i < ARRAY_SIZE(dev->shadows); i++) {
 		struct surface_shadow *e = &dev->shadows[i];
-		if (e->res != NULL && e->sid == sid && e->width == templat->width0 && e->height == templat->height0 &&
-		    e->format == templat->format) {
+		if (e->res != NULL && e->sid == sid && e->plane == plane && e->width == templat->width0 &&
+		    e->height == templat->height0 && e->format == templat->format) {
 			s = e;
 			break;
 		}
@@ -1532,26 +1607,24 @@ texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *de
 		s->surface = (IOSurfaceRef)CFRetain(surface);
 		s->res = res;
 		s->sid = sid;
+		s->plane = plane;
+		s->offset = offset;
+		s->stride = stride;
 		s->width = templat->width0;
 		s->height = templat->height0;
 		s->format = templat->format;
 		s->written = false;
 	}
 	pipe_resource_reference(&t->res, s->res);
-	if (fill && IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == 0) {
-		struct pipe_box box;
-		u_box_2d(0, 0, (int)templat->width0, (int)templat->height0, &box);
-		dev->pipe->texture_subdata(dev->pipe, s->res, 0, PIPE_MAP_WRITE, &box, IOSurfaceGetBaseAddress(surface),
-		    (unsigned)stride, 0);
-		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
-		dev->pending = true;
+	if (fill) {
+		shadow_fill(dev, s);
 	}
 	const unsigned n = made ? ++dev->shadow_made : dev->shadow_made;
 	const unsigned refreshed = !made && fill ? ++dev->shadow_refreshed : dev->shadow_refreshed;
 	pthread_mutex_unlock(&dev->lock);
 	if ((made && (n <= 24 || n % 100 == 0)) || (!made && fill && (refreshed <= 8 || refreshed % 100 == 0))) {
-		b2l_drm_note("mtl M4: IOSurface %u, %s %ux%u, rows of %zu bytes: %s (%u shadows made, %u filled again)", sid,
-		    util_format_short_name(templat->format), templat->width0, templat->height0, stride,
+		b2l_drm_note("mtl M4: IOSurface %u plane %u, %s %ux%u, rows of %zu bytes: %s (%u shadows made, %u filled again)",
+		    sid, plane, util_format_short_name(templat->format), templat->width0, templat->height0, stride,
 		    made ? "a shadow of its own as the Mali wants it, filled from the surface" :
 		    "its shadow, not drawn into, filled again from the surface", n, refreshed);
 	}
@@ -1591,6 +1664,10 @@ texture_from_iosurface(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_
 		say(why, why_size, "an IOSurface texture is one 2D level");
 		return NULL;
 	}
+	if (xr_format(desc->pixel_format)) {            /* another process reads it as what it says it is */
+		say(why, why_size, "pixel format %u not in a surface", desc->pixel_format);
+		return NULL;
+	}
 	size_t planes = IOSurfaceGetPlaneCount(surface);
 	size_t stride = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
 	size_t offset = 0;
@@ -1602,12 +1679,8 @@ texture_from_iosurface(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_
 		offset = (size_t)((const char *)IOSurfaceGetBaseAddressOfPlane(surface, plane) -
 		    (const char *)IOSurfaceGetBaseAddress(surface));
 	}
-	if ((stride % 64 || offset % 64) && planes <= 1 && plane == 0) {
-		return texture_shadow(dev, desc, surface, &templat, stride, why, why_size);
-	}
 	if (stride % 64 || offset % 64) {
-		say(why, why_size, "rows of %zu bytes at offset %zu (the Mali needs multiples of 64)", stride, offset);
-		return NULL;
+		return texture_shadow(dev, desc, surface, plane, offset, &templat, stride, why, why_size);
 	}
 	if (stride < (size_t)templat.width0 * util_format_get_blocksize(templat.format)) {
 		say(why, why_size, "rows of %zu bytes for %u pixels of %s", stride, templat.width0,
@@ -1677,7 +1750,7 @@ texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t typ
 		say(why, why_size, "no texture");
 		return NULL;
 	}
-	enum pipe_format format = pixel_format(mtl_format);
+	enum pipe_format format = base->stencil8 && mtl_format == 253 ? base->format : pixel_format(mtl_format);
 	if (format == PIPE_FORMAT_NONE) {
 		say(why, why_size, "pixel format %u not handled", mtl_format);
 		return NULL;
@@ -1703,6 +1776,7 @@ texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t typ
 	obj_init(&t->base, texture_destroy);
 	t->dev = base->dev;
 	t->format = format;
+	t->stencil8 = base->stencil8;
 	t->desc = base->desc;
 	t->desc.pixel_format = mtl_format;
 	t->desc.type = type;
@@ -1737,6 +1811,41 @@ texture_box(const struct b2l_mtl_texture *t, const struct b2l_mtl_region *r, uin
 	    is3d ? MAX2(r->depth, 1) : 1, box);
 }
 
+/*
+ * Round 124: the pixels of a Stencil8 texture on their way in or out. The
+ * caller's are a byte each, the resource's four with the stencil in the last
+ * one, so its own row of bytes must never be used as a row of the resource.
+ * The depth written with them is 1, which is what a cleared one holds.
+ */
+static void
+stencil8_rows(struct b2l_mtl_texture *t, const struct pipe_box *box, uint32_t level, uint8_t *out,
+    const uint8_t *in, uint64_t bytes_per_row, uint64_t bytes_per_image)
+{
+	struct pipe_context *pipe = t->dev->pipe;
+	struct pipe_transfer *transfer = NULL;
+	uint8_t *map = pipe_texture_map_3d(pipe, t->res, level, in != NULL ? PIPE_MAP_WRITE : PIPE_MAP_READ, box->x,
+	    box->y, box->z, box->width, box->height, box->depth, &transfer);
+	if (map == NULL) {
+		return;
+	}
+	const uint64_t image = bytes_per_image != 0 ? bytes_per_image : bytes_per_row * (uint64_t)box->height;
+	for (int z = 0; z < box->depth; z++) {
+		for (int y = 0; y < box->height; y++) {
+			const uint64_t at = (uint64_t)z * image + (uint64_t)y * bytes_per_row;
+			uint32_t *texel = (uint32_t *)(void *)(map + (size_t)z * transfer->layer_stride +
+			    (size_t)y * transfer->stride);
+			for (int x = 0; x < box->width; x++) {
+				if (in != NULL) {
+					texel[x] = (uint32_t)in[at + (uint64_t)x] << 24 | 0xffffffu;
+				} else {
+					out[at + (uint64_t)x] = (uint8_t)(texel[x] >> 24);
+				}
+			}
+		}
+	}
+	pipe_texture_unmap(pipe, transfer);
+}
+
 static void
 texture_replace(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, uint32_t level, uint32_t slice,
     const void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image)
@@ -1751,8 +1860,12 @@ texture_replace(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, 
 	    bytes_per_row * util_format_get_nblocksy(t->format, box.height);
 	const uint64_t u0 = now_us();
 	pthread_mutex_lock(&t->dev->lock);
-	t->dev->pipe->texture_subdata(t->dev->pipe, t->res, texture_level(t, level), PIPE_MAP_WRITE, &box, bytes,
-	    (unsigned)bytes_per_row, (uintptr_t)image);
+	if (t->stencil8) {
+		stencil8_rows(t, &box, texture_level(t, level), NULL, bytes, bytes_per_row, bytes_per_image);
+	} else {
+		t->dev->pipe->texture_subdata(t->dev->pipe, t->res, texture_level(t, level), PIPE_MAP_WRITE, &box, bytes,
+		    (unsigned)bytes_per_row, (uintptr_t)image);
+	}
 	pthread_mutex_unlock(&t->dev->lock);
 	__atomic_add_fetch(&upload_count, 1, __ATOMIC_RELAXED);
 	__atomic_add_fetch(&upload_bytes, (uint64_t)util_format_get_nblocks(t->format, box.width, box.height) *
@@ -1767,6 +1880,10 @@ static void
 texture_read_locked(struct b2l_mtl_texture *t, const struct pipe_box *box, uint32_t level, uint8_t *out,
     uint64_t bytes_per_row, uint64_t bytes_per_image)
 {
+	if (t->stencil8) {
+		stencil8_rows(t, box, level, out, NULL, bytes_per_row, bytes_per_image);
+		return;
+	}
 	struct pipe_context *pipe = t->dev->pipe;
 	struct pipe_transfer *transfer = NULL;
 	const uint8_t *map = pipe_texture_map_3d(pipe, t->res, level, PIPE_MAP_READ, box->x, box->y, box->z,
@@ -4770,7 +4887,8 @@ texture_view(struct b2l_mtl_device *dev, struct b2l_mtl_texture *t)
 {
 	if (t->view == NULL) {
 		struct pipe_sampler_view templ;
-		u_sampler_view_default_template(&templ, t->res, t->format);
+		/* a shader reads the stencil itself (texture2d<uint>), not the depth it is kept with */
+		u_sampler_view_default_template(&templ, t->res, t->stencil8 ? PIPE_FORMAT_X24S8_UINT : t->format);
 		templ.target = t->target;
 		templ.u.tex.first_level = t->first_level;
 		templ.u.tex.last_level = t->first_level + t->levels - 1;
@@ -5573,6 +5691,7 @@ exec_pass_begin(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, const struc
 		unsigned w = u_minify(zs->texture->res->width0, l), h = u_minify(zs->texture->res->height0, l);
 		width = width != 0 ? MIN2(width, w) : w;
 		height = height != 0 ? MIN2(height, h) : h;
+		samples = MAX2(samples, zs->texture->res->nr_samples);  /* round 124: a pass of stencil alone */
 	}
 	fb.width = (uint16_t)width;
 	fb.height = (uint16_t)height;
@@ -5608,16 +5727,24 @@ exec_pass_begin(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, const struc
 	}
 	if (fb.zsbuf != NULL) {
 		unsigned buffers = 0;
-		if (pass->depth.texture != NULL && pass->depth.load == 2) {
+		double depth = 1.0;
+		unsigned stencil = 0;
+		/* Round 124: DontCare (0) is a clear here too, as for the colours above:
+		 * no pass to load what nobody asked for. */
+		if (pass->depth.texture != NULL && pass->depth.load != 1) {
 			buffers |= PIPE_CLEAR_DEPTH;
+			depth = pass->depth.load == 2 ? pass->depth.clear[0] : 1.0;
 		}
-		if (pass->stencil.texture != NULL && pass->stencil.load == 2) {
+		if (pass->stencil.texture != NULL && pass->stencil.load != 1) {
 			buffers |= PIPE_CLEAR_STENCIL;
+			stencil = pass->stencil.load == 2 ? pass->stencil.clear_stencil & 0xff : 0;
+			/* the depth a Stencil8 is kept with is nobody's: cleared with it, it is not loaded */
+			buffers |= zs->texture->stencil8 ? PIPE_CLEAR_DEPTH : 0;
 		}
 		if (buffers != 0) {
 			union pipe_color_union none;
 			memset(&none, 0, sizeof(none));
-			pipe->clear(pipe, buffers, NULL, &none, pass->depth.clear[0], pass->stencil.clear_stencil & 0xff);
+			pipe->clear(pipe, buffers, NULL, &none, depth, stencil);
 			cb->dev->pending = true;
 		}
 	}
@@ -5699,7 +5826,9 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 	/* the buffer is read or written by the CPU here, through its mapping */
 	settle(cb->dev);
 	uint8_t *bytes = buffer_cpu(b) + op->u.buffer_texture.offset;
-	if (op->kind == OP_BUFFER_TO_TEXTURE) {
+	if (op->kind == OP_BUFFER_TO_TEXTURE && t->stencil8) {
+		stencil8_rows(t, &box, level, NULL, bytes, row, image);
+	} else if (op->kind == OP_BUFFER_TO_TEXTURE) {
 		cb->dev->pipe->texture_subdata(cb->dev->pipe, t->res, level, PIPE_MAP_WRITE, &box, bytes, (unsigned)row,
 		    (uintptr_t)image);
 	} else {
@@ -5947,6 +6076,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	for (unsigned i = 0; i < linears; i++) {
 		linear_sync(linear[i], false);
 	}
+	shadows_refresh(dev);
 	const struct b2l_mtl_pass_desc *pass = NULL;    /* the one that is open */
 	dev->gpu_wrote = false;
 	util_dynarray_foreach(&cb->ops, struct op, op) {

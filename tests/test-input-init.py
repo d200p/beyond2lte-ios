@@ -18,7 +18,8 @@ struct Op {bool write;unsigned cmd;std::vector<uint8_t> bytes;bool ok;};
 struct B2LInput {
  unsigned initAttempts=0,timeoutUS=20000,quiesced=0;bool touch=false,initPending=false;
  uint64_t nextInitUS=0;bool timing=true;std::vector<Op> ops;unsigned next=0;
- uint32_t r(unsigned off){assert(off==0x60||off==0x64);return timing?1:0;}
+ bool slowBus=false;alignas(uint32_t) uint8_t backing[64]={};uint8_t*gpio=backing;
+ uint32_t r(unsigned off){assert(off==0x60||off==0x64||off==0x68);return timing?1:0;}
  static uint64_t uptimeUS(){return tick;}
  void quiesce(){++quiesced;}
  bool command(uint8_t cmd,uint8_t *p,unsigned n){assert(next<ops.size());auto &op=ops[next++];
@@ -37,18 +38,20 @@ post=r'''
 int main(){
  // A failed startup probe becomes eligible one second later, then real setup succeeds.
  {B2LInput s;s.ops={{false,0x22,{0,0,0,0,0},false}};s.initializeTouch();
-  assert(!s.touch&&s.initPending&&s.initAttempts==1&&s.next==1&&s.timeoutUS==20000);
+  assert(!s.touch&&s.initPending&&s.initAttempts==1&&s.next==1&&s.timeoutUS==8000);
   assert(s.nextInitUS==tick+1000000&&s.quiesced==1);
   tick=s.nextInitUS;s.good();s.initializeTouch();
-  assert(s.touch&&!s.initPending&&s.initAttempts==2&&s.next==6&&s.timeoutUS==20000&&s.quiesced==2);}
+  assert(s.touch&&!s.initPending&&s.initAttempts==2&&s.next==6&&s.timeoutUS==8000&&s.quiesced==2);}
  // Four failed attempts stop further scheduling; no unbounded retry loop.
  {B2LInput s;for(unsigned i=1;i<=4;++i){s.next=0;s.ops={{false,0x22,{0,0,0,0,0},false}};
-  s.initializeTouch();assert(s.initAttempts==i&&!s.touch&&s.initPending==(i<4));tick=s.nextInitUS;}}
+  s.initializeTouch();assert(s.initAttempts==i&&!s.touch&&s.initPending==(i<4));
+  /* the last two at the timing the firmware left */
+  assert(s.slowBus==(i>=3)&&s.timeoutUS==(i>=3?20000u:8000u));tick=s.nextInitUS;}}
  // Missing inherited timing never touches sensor and never schedules another attempt.
- {B2LInput s;s.timing=false;s.initializeTouch();assert(!s.touch&&!s.initPending&&s.next==0&&s.timeoutUS==20000);}
+ {B2LInput s;s.timing=false;s.initializeTouch();assert(!s.touch&&!s.initPending&&s.next==0&&s.timeoutUS==8000);}
  // Every read/write failure aborts setup and cannot report ready.
  for(unsigned fail=0;fail<6;++fail){B2LInput s;s.good();s.ops[fail].ok=false;s.initializeTouch();
-  assert(!s.touch&&s.initPending&&s.next==fail+1&&s.timeoutUS==20000);}
+  assert(!s.touch&&s.initPending&&s.next==fail+1&&s.timeoutUS==8000);}
  // Valid bus reads with wrong integrity or boot status must not enable sensing.
  for(unsigned which=0;which<2;++which){B2LInput s;s.good();s.ops[which?2:1].bytes[0]=0;
   s.initializeTouch();assert(!s.touch&&s.initPending&&s.next==3);}

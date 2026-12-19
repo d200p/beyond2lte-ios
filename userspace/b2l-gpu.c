@@ -2949,10 +2949,12 @@ b2l_ca_context(void *server)
  * QuartzCore, libsystem...), what the waiting ones wait in (mach_msg2_trap is
  * idle, __ioctl the GPU, __psynch_* a lock), and the busiest 64-byte code
  * ranges as image+offset, to symbolise offline (Mesa's nm list, the shared
- * cache's symbols). Diagnostics only: B2L_PROFILE=0 builds without it.
+ * cache's symbols). Diagnostics only: B2L_PROFILE=1 builds with it. Off since
+ * round 124: 200 looks a second from inside backboardd, and the kernel's own
+ * samples (b2l_persistent_log.c) say the same without them.
  */
 #ifndef B2L_PROFILE
-#define B2L_PROFILE 1
+#define B2L_PROFILE 0
 #endif
 #define PROF_HZ          200
 #define PROF_PERIOD_S    15

@@ -11,7 +11,10 @@ only defines B2L_HAS_MESA_PAYLOAD 0 and the kernel builds without it.
 import argparse
 import hashlib
 import pathlib
+import shutil
 import zlib
+
+import plain_calls
 
 LIMIT = 64 * 1024 * 1024        # what the kernel accepts, inflated
 
@@ -27,7 +30,13 @@ def main():
                           '#define B2L_HAS_MESA_PAYLOAD 0\n')
         print('no Mesa library: kernel built without it')
         return
-    data = a.input.read_bytes()
+    # Its calls to the system made plain (plain_calls.py), on a copy: the input is the
+    # Mesa workflow's artifact.
+    plain = header.parent / 'b2l-mesa-plain.dylib'
+    shutil.copyfile(a.input, plain)
+    plain_calls.convert_and_sign(plain)
+    data = plain.read_bytes()
+    plain.unlink()
     if not data.startswith(b'\xcf\xfa\xed\xfe') or len(data) > LIMIT:
         raise SystemExit('libb2l-mesa.dylib is not a 64-bit Mach-O under the size limit')
     packed = zlib.compress(data, 9)

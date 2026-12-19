@@ -242,6 +242,47 @@ corrects the two sums in the cache (one page); `tests/test_swift_clock.py` runs 
 fix is data on the phone, not kernel: written to iOS 27's root on 19 December, not to iOS 26's. CoreAudio, caulk and the
 other audio libraries hold 24 MHz constants as well: to look at when audio is worked on.
 
+## Boot 123: round 123 on the phone, and what is slow (19 December)
+
+Apps start again. iOS 27 is faster than with build 115 and still slower than iOS 26, several
+apps end or freeze. The crash reports were read in the recovery; round 124 (build 117) answers
+them.
+
+**A mistake of round 122.** `supportsFamily:` answered no for Apple 1 too, where Metal's own
+class says yes. Core Animation and RenderBox took slower ways, the widgets stayed black, and the
+Photos share sheet hung. The device now gives Metal's own answer, and Apple 2 to Metal
+Performance Shaders alone.
+
+**Where the time went**, all measured on this boot:
+
+| What | Found | Round 124 |
+|---|---|---|
+| Unmapping GPU memory waits for the GPU's queue | 82 % of the time inside Mesa; 28 ms of CPU a frame against 4 ms of GPU | mappings kept, frees put off, each caller in turn for the lock (`b2l_drm.c`, `B2LMali.cpp`) |
+| Pointer authentication this CPU lacks, emulated by a trap | 270,000 to 390,000 a second, in our own libraries' stubs | `scripts/plain_calls.py` writes plain calls when they are built |
+| The touch panel's bus | about 52 kHz, so each read took milliseconds | 400 kHz |
+| CPU clocks | rose only after the load was there | a touch raises them at once |
+| The log | floods from single programs | `b2l_say_limit.h` |
+| A thread waiting on a workloop did not lend its priority | Maps and locationd could not end | `patches/0079-b2l-workloop-owner.patch` |
+
+**The apps:**
+
+- Fitness, Freeform, Journal's drawing: *pipeline libraries*. Fifteen frameworks have one (PencilKit,
+  the stickers, the keyboard, Siri, Wallet too). Metal asks the device which chip it is
+  (`targetDeviceInfo`) and reads the answer without looking; ours was NULL;
+- Weather: Metal Performance Shaders keeps its encoders in the command buffer's `userDictionary`,
+  which answered nil, and used a freed array; then a layer of the ten-bit extended range, which
+  Core Animation refuses with an exception on a device without it;
+- Apple Vision Pro: `newCommandQueueWithDescriptor:` was nil;
+- Journal and Notes were not shown the device at all; Journal, Photos and the widgets then asked
+  for a stencil texture without end, until the watchdog;
+- Photos: pictures and video in two planes whose rows are not multiples of 64 bytes were refused,
+  so they were not drawn;
+- `presentDrawable:` was missing. Nothing had asked for it yet; RenderBox and the wallpapers do,
+  once past the points above.
+
+Known and not corrected: the particles of Weather (argument buffers with structures inside), lskdd
+and seputil started again by launchd all the time, terminusd, the rest of the missing services.
+
 ## Two roots in USERDATA
 
 iOS 27 does not replace iOS 26. USERDATA is 110.9 GiB and iOS 26's volume takes the first
@@ -276,7 +317,8 @@ reads the second root.
 6. **Done on 19 December.** The stub pages converted on the phone, then Mesa and build 114 with
    round 121 (boot 121, above).
 7. **Done on 19 December, and wrong** (boot 122, above): build 115 with round 122.
-8. Build 116 with round 123, the same Mesa.
+8. **Done on 19 December.** Build 116 with round 123, the same Mesa (boot 123, above).
+9. Build 117 with round 124 and a new Mesa.
 
 ## Known unknowns
 

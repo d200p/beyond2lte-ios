@@ -14,6 +14,8 @@ import pathlib
 import plistlib
 import subprocess
 
+import plain_calls
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 LIMIT = 4 * 1024 * 1024
 
@@ -25,7 +27,8 @@ def main():
     a = ap.parse_args()
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     a.output.parent.mkdir(parents=True, exist_ok=True)
-    # Pointer authentication would trap into the kernel emulator on every call.
+    # Pointer authentication would trap into the kernel emulator on every call; the
+    # linker's stubs still have it, and plain_calls.py takes it out of them.
     # S10 port: the Mesa library's path (scripts/build-mesa-payload.py runs first).
     defines = []
     mesa = a.xnu / 'bsd/kern/b2l_mesa_payload.h'
@@ -44,7 +47,7 @@ def main():
                     '-install_name', '/usr/local/lib/b2l-gpu.dylib',
                     str(ROOT / 'userspace/b2l-gpu.c'), str(ROOT / 'userspace/b2l-mtltest.c'),
                     '-o', str(a.output)], check=True)
-    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(a.output)], check=True)
+    plain_calls.convert_and_sign(a.output)
     data = a.output.read_bytes()
     if len(data) > LIMIT:
         raise SystemExit('library exceeds the publication limit')
@@ -59,7 +62,7 @@ def main():
                     '-framework', 'CoreFoundation', '-lobjc',
                     '-install_name', '/usr/lib/b2l-kbd.dylib',
                     str(ROOT / 'userspace/b2l-kbd.c'), '-o', str(kbd_out)], check=True)
-    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(kbd_out)], check=True)
+    plain_calls.convert_and_sign(kbd_out)
     kbd = kbd_out.read_bytes()
     if len(kbd) > LIMIT:
         raise SystemExit('keyboard library exceeds the publication limit')
@@ -80,7 +83,7 @@ def main():
                     '-framework', 'CoreFoundation', '-framework', 'IOKit', '-framework', 'IOSurface', '-lobjc',
                     '-install_name', '@rpath/B2LMetal',
                     str(ROOT / 'userspace/b2l-metal.c'), '-o', str(metal_out)], check=True)
-    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(metal_out)], check=True)
+    plain_calls.convert_and_sign(metal_out)
     metal = metal_out.read_bytes()
     if len(metal) > LIMIT:
         raise SystemExit('Metal plug-in exceeds the publication limit')

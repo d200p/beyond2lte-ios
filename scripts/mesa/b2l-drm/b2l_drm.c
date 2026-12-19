@@ -73,7 +73,13 @@ struct bo {
 	int live;
 	uint32_t surface;               /* imported IOSurface id, 0 for our own */
 	uint64_t last_seq;              /* boot 98: the last queued chain whose submit named it */
+	uint32_t next_mapped;           /* round 124: the next one in its drm.mapped list, or 0 */
 };
+
+/* Round 124: the mapped objects by address, so that an unmap finds its own. */
+#define MAPPED_LISTS 1024u
+#define MAPPED_LIST(p) ((uint32_t)((uintptr_t)(p) >> 14) & (MAPPED_LISTS - 1))
+#define CLOSE_LATER 256u                /* objects closed while the GPU works (bo_close) */
 
 /* Fds standing for IOSurfaces (b2l_drm_surface_fd), found again by fstat. */
 #define SURFACE_FDS 64
@@ -90,6 +96,9 @@ static struct {
 	ino_t ino;
 	struct b2l_mali_props props;
 	struct bo bos[B2L_MALI_MAX_BOS + 1];
+	uint32_t mapped[MAPPED_LISTS];  /* handles, by MAPPED_LIST of their address */
+	uint32_t later[CLOSE_LATER], later_count;
+	uint32_t top;                   /* the highest handle there has been */
 	uint8_t *syncs;
 	uint64_t *sync_seq;             /* boot 97: the chain a PENDING sync object waits for */
 	uint32_t sync_capacity;
@@ -374,6 +383,8 @@ bo_get(uint32_t handle)
 	return handle != 0 && handle <= B2L_MALI_MAX_BOS && drm.bos[handle].live ? &drm.bos[handle] : NULL;
 }
 
+static void close_the_later_ones(void);
+
 static int
 bo_create(struct drm_panfrost_create_bo *args)
 {
@@ -395,8 +406,17 @@ bo_create(struct drm_panfrost_create_bo *args)
 		count = 2;
 		kr = IOConnectCallMethod(drm.connection, kB2LMaliBoCreate, in, 2, NULL, 0, out, &count, NULL, NULL);
 	}
+	if ((kr != KERN_SUCCESS || out[0] == 0) && drm.later_count != 0) {
+		close_the_later_ones();         /* their memory may be what is missing */
+		in[0] = args->size;
+		count = 2;
+		kr = IOConnectCallMethod(drm.connection, kB2LMaliBoCreate, in, 2, NULL, 0, out, &count, NULL, NULL);
+	}
 	if (kr != KERN_SUCCESS || out[0] == 0 || out[0] > B2L_MALI_MAX_BOS) {
 		return fail(ENOMEM);
+	}
+	if (out[0] > drm.top) {
+		drm.top = (uint32_t)out[0];
 	}
 	struct bo *bo = &drm.bos[out[0]];
 	memset(bo, 0, sizeof(*bo));
@@ -409,14 +429,43 @@ bo_create(struct drm_panfrost_create_bo *args)
 	return 0;
 }
 
-static int
-bo_close(uint32_t handle)
+/* The object mapped at this address, or around it; NULL: none of ours. */
+static struct bo *
+mapped_at(const void *p)
 {
-	struct bo *bo = bo_get(handle);
-	if (bo == NULL) {
-		return fail(EINVAL);
+	for (uint32_t h = drm.mapped[MAPPED_LIST(p)]; h != 0; h = drm.bos[h].next_mapped) {
+		if (drm.bos[h].cpu == p) {
+			return &drm.bos[h];
+		}
 	}
+	for (uint32_t h = 1; h <= drm.top; h++) {
+		const uint8_t *cpu = drm.bos[h].cpu;
+		if (cpu != NULL && (const uint8_t *)p >= cpu && (const uint8_t *)p < cpu + drm.bos[h].size) {
+			return &drm.bos[h];
+		}
+	}
+	return NULL;
+}
+
+static void
+mapped_forget(struct bo *bo)
+{
+	const uint32_t handle = (uint32_t)(bo - drm.bos);
+	for (uint32_t *h = &drm.mapped[MAPPED_LIST(bo->cpu)]; *h != 0; h = &drm.bos[*h].next_mapped) {
+		if (*h == handle) {
+			*h = bo->next_mapped;
+			bo->next_mapped = 0;
+			return;
+		}
+	}
+}
+
+static int
+bo_close_now(uint32_t handle)
+{
+	struct bo *bo = &drm.bos[handle];
 	if (bo->cpu != NULL) {
+		mapped_forget(bo);
 		IOConnectUnmapMemory64(drm.connection, B2L_MALI_BO_MEMORY(handle), mach_task_self(),
 		    (mach_vm_address_t)bo->cpu);
 	}
@@ -426,6 +475,36 @@ bo_close(uint32_t handle)
 	    NULL);
 	memset(bo, 0, sizeof(*bo));
 	return kr == KERN_SUCCESS ? 0 : fail(EINVAL);
+}
+
+static void
+close_the_later_ones(void)
+{
+	while (drm.later_count != 0) {
+		bo_close_now(drm.later[--drm.later_count]);
+	}
+}
+
+/*
+ * Round 124: closed while chains of ours are queued, an object waits for the
+ * next moment none is (chain_wait), at the latest the end of the command buffer.
+ * The kernel lets every queued chain finish before it frees one, and Panfrost
+ * closes what its cache has not used for two seconds in the middle of a frame.
+ */
+static int
+bo_close(uint32_t handle)
+{
+	struct bo *bo = bo_get(handle);
+	if (bo == NULL) {
+		return fail(EINVAL);
+	}
+	if (drm.async && drm.done_seq < drm.last_seq && drm.later_count < CLOSE_LATER) {
+		bo->live = 0;
+		drm.later[drm.later_count++] = handle;
+		return 0;
+	}
+	close_the_later_ones();
+	return bo_close_now(handle);
 }
 
 int
@@ -462,6 +541,8 @@ b2l_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t off
 			if (IOConnectMapMemory64(drm.connection, B2L_MALI_BO_MEMORY(handle), mach_task_self(),
 			    &address, &size, options) == KERN_SUCCESS) {
 				bo->cpu = (uint8_t *)address;
+				bo->next_mapped = drm.mapped[MAPPED_LIST(bo->cpu)];
+				drm.mapped[MAPPED_LIST(bo->cpu)] = handle;
 				static unsigned short_maps;
 				if (size < bo->size && short_maps++ < 16) {
 					b2l_drm_note("libdrm: BO %u mapped %llu bytes of %llu (flags 0x%x)", handle,
@@ -481,26 +562,24 @@ b2l_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t off
 	return result;
 }
 
+/*
+ * Round 124: an object stays mapped until it is closed. Panfrost unmaps every
+ * buffer it gives back to its cache and maps it again when it takes it out, for
+ * each batch. The kernel's side of an unmap takes the lock that the chain now
+ * running holds, so the thread that draws the screen sat out every chain there:
+ * 82 % of its time in Mesa in boot 123 (b2l_drm_munmap, under
+ * panfrost_batch_cleanup). The memory was never freed by it, only its addresses.
+ */
 int
 b2l_drm_munmap(void *addr, size_t length)
 {
-	uint8_t *p = addr;
-
 	pthread_mutex_lock(&drm.lock);
-	for (uint32_t h = 1; drm.connection != MACH_PORT_NULL && h <= B2L_MALI_MAX_BOS; h++) {
-		struct bo *bo = &drm.bos[h];
-		if (bo->live && bo->cpu != NULL && p >= bo->cpu && p < bo->cpu + bo->size) {
-			if (bo->maps > 0 && --bo->maps == 0) {
-				IOConnectUnmapMemory64(drm.connection, B2L_MALI_BO_MEMORY(h), mach_task_self(),
-				    (mach_vm_address_t)bo->cpu);
-				bo->cpu = NULL;
-			}
-			pthread_mutex_unlock(&drm.lock);
-			return 0;
-		}
+	struct bo *bo = drm.connection != MACH_PORT_NULL ? mapped_at(addr) : NULL;
+	if (bo != NULL && bo->maps > 0) {
+		bo->maps--;
 	}
 	pthread_mutex_unlock(&drm.lock);
-	return munmap(addr, length);
+	return bo != NULL ? 0 : munmap(addr, length);
 }
 
 static int64_t
@@ -616,6 +695,9 @@ chain_wait(uint64_t target, int64_t deadline)
 		drm.wait_us += (uint64_t)(slept / 1000);
 		if (done > drm.done_seq) {
 			drm.done_seq = done;
+		}
+		if (drm.later_count != 0 && drm.done_seq >= drm.last_seq) {
+			close_the_later_ones();
 		}
 		if (target <= drm.done_seq) {
 			return true;
@@ -914,7 +996,7 @@ drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 	pthread_mutex_lock(&drm.lock);
 	/* As DRM does for one dma-buf: the same handle while it is open
 	 * (panfrost_bo_import asks twice, then closes it once). */
-	for (uint32_t h = 1; h <= B2L_MALI_MAX_BOS; h++) {
+	for (uint32_t h = 1; h <= drm.top; h++) {
 		if (drm.bos[h].live && drm.bos[h].surface == id) {
 			*handle = h;
 			pthread_mutex_unlock(&drm.lock);
@@ -926,6 +1008,9 @@ drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 		pthread_mutex_unlock(&drm.lock);
 		b2l_drm_note("libdrm: surface %u import refused kr=0x%x", id, kr);
 		return fail(ENOMEM);
+	}
+	if (out[0] > drm.top) {
+		drm.top = (uint32_t)out[0];
 	}
 	struct bo *bo = &drm.bos[out[0]];
 	memset(bo, 0, sizeof(*bo));
@@ -988,7 +1073,7 @@ param(uint32_t which, int *known)
 static int
 bo_read(uint64_t va, void *out, size_t bytes)
 {
-	for (uint32_t h = 1; h <= B2L_MALI_MAX_BOS; h++) {
+	for (uint32_t h = 1; h <= drm.top; h++) {
 		struct bo *bo = &drm.bos[h];
 		if (bo->live && bo->cpu != NULL && va >= bo->va && va + bytes <= bo->va + bo->size) {
 			memcpy(out, bo->cpu + (va - bo->va), bytes);
@@ -1043,7 +1128,7 @@ dump_bos(const struct drm_panfrost_submit *args, uint64_t status)
 	}
 	fprintf(dump_file, "=== submit %llu req=%u jc=%llx status=%llx\n", (unsigned long long)drm.jobs,
 	    args->requirements, (unsigned long long)args->jc, (unsigned long long)status);
-	for (uint32_t h = 1; h <= B2L_MALI_MAX_BOS; h++) {
+	for (uint32_t h = 1; h <= drm.top; h++) {
 		struct bo *bo = &drm.bos[h];
 		if (!bo->live || bo->cpu == NULL || (bo->flags & PANFROST_BO_HEAP)) {
 			continue;
