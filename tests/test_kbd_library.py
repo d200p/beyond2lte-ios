@@ -44,7 +44,7 @@ PROVIDER(STUIStatusBarVisualProvider_DynamicSplitSmallIsland, STUIStatusBarVisua
 @interface STUIStatusBarVisualProvider_DynamicSplitMediumSmallIsland : STUIStatusBarVisualProvider_DynamicSplit @end
 @implementation STUIStatusBarVisualProvider_DynamicSplitMediumSmallIsland @end
 
-static int calls, wide;
+static int calls, p3_calls;
 @interface CUICatalog : NSObject @end
 @implementation CUICatalog
 - (id)_resolvedRenditionKeyFromThemeRef:(const void *)theme withBaseKey:(id)base scaleFactor:(double)scale
@@ -55,7 +55,7 @@ static int calls, wide;
 	assert(theme == (void *)0x11 && scale == 3.0 && idiom == 12 && subtype == 13 && direction == 14 && h == 15 && v == 16);
 	assert(memory == 17 && graphics == 18 && [go isEqual:@"go"] && [so isEqual:@"so"] && [locale isEqual:@"it"] && [block isEqual:@"b"]);
 	if ([base isEqual:@"both"]) return gamut ? @"P3" : @"sRGB";
-	if ([base isEqual:@"wide"]) { wide += gamut == 1; return gamut == 1 ? @"P3" : nil; }
+	if ([base isEqual:@"wide"]) { p3_calls += gamut == 1; return gamut == 1 ? @"P3" : nil; }
 	return nil;
 }
 @end
@@ -71,7 +71,7 @@ int main(void) {
 		/* what is found stays, what is not is looked for once more in P3 */
 		assert([find(@"both", 0) isEqual:@"sRGB"] && calls == 1);
 		assert([find(@"both", 1) isEqual:@"P3"] && calls == 1);
-		assert([find(@"wide", 0) isEqual:@"P3"] && calls == 2 && wide == 1);
+		assert([find(@"wide", 0) isEqual:@"P3"] && calls == 2 && p3_calls == 1);
 		assert(find(@"none", 0) == nil && calls == 2);
 		assert(find(@"none", 1) == nil && calls == 1);
 		assert(find(nil, 0) == nil && calls == 1);

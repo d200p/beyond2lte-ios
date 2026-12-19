@@ -239,7 +239,7 @@ deadlines into counter ticks with a fixed 125/3 (24 MHz); this counter runs at 2
 deadline is already past once the phone has been on for 12 times the wait. Every
 `Task.sleep(for:)` of every program is concerned, on iOS 26 too. `scripts/fix-swift-clock.py`
 corrects the two sums in the cache (one page); `tests/test_swift_clock.py` runs them. The
-fix is data on the phone, not kernel: it is **not applied yet**. CoreAudio, caulk and the
+fix is data on the phone, not kernel: written to iOS 27's root on 19 December, not to iOS 26's. CoreAudio, caulk and the
 other audio libraries hold 24 MHz constants as well: to look at when audio is worked on.
 
 ## Two roots in USERDATA

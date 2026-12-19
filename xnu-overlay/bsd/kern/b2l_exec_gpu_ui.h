@@ -32,7 +32,7 @@ b2l_exec_gpu_ui(struct image_params *imgp, int pointer_size)
 	const char *setting = b2l_gpu_ui_setting;
 	if (!strcmp(path, B2L_GPU_UI_EXECUTABLE)) {
 		setting = b2l_gpu_ui_setting;
-	} else if (b2l_kbd_app_path(path) && b2l_kbd_is_ready() && b2l_kbd_setting[0] &&
+	} else if (b2l_kbd_app_path(path) && b2l_kbd_is_ready() && b2l_kbd_setting[0] != '\0' &&
 	    b2l_kbd_may_start()) {
 		setting = b2l_kbd_setting;
 	} else {
