@@ -15,7 +15,9 @@ in the source, over a made-up NIR of a few lines, and run:
 And the text of b2l_mtl.c: the pipelines take their bindings through it, the
 constant buffers are bound by the map and the device buffers are not, and a
 buffer shorter than what the shader reads of it gets its zeros
-(constant_short) before the unaligned copy is thought of.
+(constant_short) before the unaligned copy is thought of. A pipeline with no
+fragment function (RenderBox's path edges; Photos ended on it in boot 128)
+draws with a fragment shader that does nothing and no colour written.
 """
 from pathlib import Path
 import re
@@ -36,6 +38,15 @@ bind = source[source.index("\nbind_stage("):]
 assert bind.index("constant_short(dev, bb, fixed, &c, s, b->ubo_slot[i])") < bind.index("constant_unaligned(dev, bb->buffer")
 assert "if (copied || padded) {\n\t\t\tpipe_resource_reference(&c.buffer, NULL);" in bind
 assert re.search(r"b->ubo_slot\[i\] = \(uint8_t\)i;", source)
+# a binding bound whole is not good enough for a shader that reads past its end
+assert "k->copied == 0 ? fixed <= c.buffer_size : fixed != 0 && fixed <= k->copied" in bind
+# boot 128, Photos: a pipeline with no fragment function never binds NULL (Panfrost reads through it at the draw)
+draw = source[source.index("\nexec_draw("):source.index("\nunbind_all(")]
+assert "void *const fs = p->fs != NULL ? p->fs : no_fragment(dev);" in draw
+assert "void *const blend = p->fs != NULL ? p->blend : dev->no_blend;" in draw
+assert "bind_fs_state(pipe, fs);" in draw and "bind_fs_state(pipe, p->fs)" not in source
+assert draw.index("if (fs == NULL || blend == NULL) {\n\t\treturn;") < draw.index("pipe->draw_vbo(")
+assert "blend.rt[0].colormask = 0;" in source and "nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, dev->nir_options" in source
 
 TEST = r'''
 #include <assert.h>

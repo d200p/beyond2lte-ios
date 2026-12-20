@@ -1486,3 +1486,22 @@ draws of the pass by kind: how many uniform buffers, textures and samplers
 the state counts, which entries of the uniform table have no address, which
 textures have no surface, which tables are missing; and in which draw's table
 the GPU's address lies.
+
+**Photos ended** (once in boot 128, by a read of address 0xb0). The crash
+report's three frames inside this tree's library are
+`panfrost_update_shader_state` for the fragment stage, `panfrost_draw_vbo`
+and `cmdbuf_execute`: the context had no fragment shader. Metal lets a
+pipeline have none (depth and stencil only); RenderBox draws the edges of a
+path into the stencil with `path_edges_vertex` and nothing, and this layer
+bound NULL. Such a pipeline now draws with a fragment shader that does
+nothing and a blend state that writes no colour (`no_fragment`).
+
+**The whole log of boot 128**, read before round 128 was built: no panic;
+the GPU's time for 500 jobs is what it was (median 556 ms, 583 in boot 127),
+so reading buffer 0 through the table costs nothing that shows; the first
+start after a new Mesa compiles Core Animation's shader twice, 32 and 21 s;
+the big cores reach 86 C and step down to 1378 MHz as before. Ended by
+themselves: terminusd and fileindexerd four times each, fileproviderd twice,
+spotlightknowledged, contextstored, chronod (once, at second 85) and
+BackgroundShortcutRunner (a call through NULL, not in this tree's code as far
+as the frames say). bluetoothd ran from its start to the shutdown.

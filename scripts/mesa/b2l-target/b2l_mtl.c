@@ -221,6 +221,8 @@ struct b2l_mtl_device {
 	struct pipe_resource *zero_texture;             /* 1 x 1, RGBA 0 */
 	struct pipe_sampler_view *zero_view;
 	void *default_sampler, *default_dsa, *default_blend, *default_velems;
+	/* round 128: for a pipeline with no fragment function (no_fs is made at the first such draw) */
+	void *no_fs, *no_blend;
 	void *rasterizers[256 * 9];                     /* by rasterizer()'s key */
 	struct biased_rasterizer {                      /* those with a depth bias (round 122) */
 		unsigned key;
@@ -376,6 +378,8 @@ device_defaults(struct b2l_mtl_device *dev)
 	memset(&blend, 0, sizeof(blend));
 	blend.rt[0].colormask = PIPE_MASK_RGBA;
 	dev->default_blend = pipe->create_blend_state(pipe, &blend);
+	blend.rt[0].colormask = 0;              /* round 128: see no_fragment() */
+	dev->no_blend = pipe->create_blend_state(pipe, &blend);
 	/* for a vertex function with no attributes: one zero read from buffer 0 */
 	struct pipe_vertex_element e;
 	memset(&e, 0, sizeof(e));
@@ -383,7 +387,34 @@ device_defaults(struct b2l_mtl_device *dev)
 	dev->default_velems = pipe->create_vertex_elements_state(pipe, 1, &e);
 	pipe->set_sample_mask(pipe, ~0u);
 	return dev->zero_buffer != NULL && dev->zero_view != NULL && dev->default_sampler != NULL &&
-	    dev->default_dsa != NULL && dev->default_blend != NULL && dev->default_velems != NULL;
+	    dev->default_dsa != NULL && dev->default_blend != NULL && dev->default_velems != NULL && dev->no_blend != NULL;
+}
+
+/*
+ * Round 128 (boot 128): Photos ended in panfrost_update_shader_state, reading
+ * 0xb0 of a NULL: the context had no fragment shader. Metal lets a pipeline
+ * have none (depth and stencil are written, no colour): RenderBox draws the
+ * edges of a path into the stencil that way (path_edges_vertex + nothing),
+ * and this layer bound NULL, which Gallium has no draw for. Such a pipeline
+ * draws with a fragment shader that does nothing and a blend state that
+ * writes no colour, as Gallium's own frontends do. Made once, at the first
+ * such draw; NULL: the driver made none.
+ */
+static void *
+no_fragment(struct b2l_mtl_device *dev)
+{
+	if (dev->no_fs == NULL) {
+		nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, dev->nir_options, "b2l-no-fragment");
+		nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+		struct pipe_shader_state state;
+		memset(&state, 0, sizeof(state));
+		state.type = PIPE_SHADER_IR_NIR;
+		state.ir.nir = b.shader;        /* the driver's from here */
+		dev->no_fs = dev->pipe->create_fs_state(dev->pipe, &state);
+		b2l_drm_note("mtl: a draw with no fragment function: a fragment shader that does nothing %s",
+		    dev->no_fs != NULL ? "made for it" : "could NOT be made, such draws are left out");
+	}
+	return dev->no_fs;
 }
 
 static void *trim_main(void *arg);
@@ -5604,7 +5635,10 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 		 * compared */
 		struct bound_cbuf *k = &dev->bound.cbuf[s][i];
 		const uint32_t fixed = b->ubo_bytes[i];
-		if (k->set && (k->copied == 0 || (fixed != 0 && fixed <= k->copied)) && (c.user_buffer != NULL ?
+		/* (round 128: a binding bound whole does for a shader that reads no
+		 * further than it goes; one that does gets its zeros, constant_short) */
+		if (k->set && (k->copied == 0 ? fixed <= c.buffer_size : fixed != 0 && fixed <= k->copied) &&
+		    (c.user_buffer != NULL ?
 		    k->bytes != NULL && k->length == c.buffer_size &&
 		    (k->bytes == c.user_buffer || memcmp(k->bytes, c.user_buffer, c.buffer_size) == 0) :
 		    k->bytes == NULL && k->res == c.buffer && k->offset == c.buffer_offset && k->size == c.buffer_size)) {
@@ -5817,16 +5851,22 @@ exec_draw(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2l
 	} else {
 		skipped++;
 	}
-	if (bc->fs != p->fs) {
-		pipe->bind_fs_state(pipe, p->fs);
-		bc->fs = p->fs;
+	/* round 128: a pipeline with no fragment function (no_fragment) */
+	void *const fs = p->fs != NULL ? p->fs : no_fragment(dev);
+	void *const blend = p->fs != NULL ? p->blend : dev->no_blend;
+	if (fs == NULL || blend == NULL) {
+		return;
+	}
+	if (bc->fs != fs) {
+		pipe->bind_fs_state(pipe, fs);
+		bc->fs = fs;
 		set++;
 	} else {
 		skipped++;
 	}
-	if (bc->blend != p->blend) {
-		pipe->bind_blend_state(pipe, p->blend);
-		bc->blend = p->blend;
+	if (bc->blend != blend) {
+		pipe->bind_blend_state(pipe, blend);
+		bc->blend = blend;
 		set++;
 	} else {
 		skipped++;

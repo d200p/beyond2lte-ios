@@ -353,6 +353,7 @@ class B2LMali : public IOService {
 	void chainNote(uint64_t jc, unsigned slot, bool kinds);
 	uint64_t lastTilerChain;        /* the chain run just before, 0 after a fragment job */
 	int lastTilerPid;
+	unsigned gpuReadLast;           /* gpuRead: the object that held the last address, always below B2L_MALI_MAX_BOS */
 	void selfTest();
 	void teardown();
 
@@ -2500,10 +2501,13 @@ int
 B2LMali::gpuRead(void *owner, uint64_t va, void *to, unsigned bytes)
 {
 	B2LMali *self = (B2LMali *)owner;
-	for (unsigned i = 0; i < B2L_MALI_MAX_BOS; i++) {
+	/* (round 128: the object of the read before first; a pass's descriptors are in a few of them) */
+	for (unsigned n = 0; n <= B2L_MALI_MAX_BOS; n++) {
+		const unsigned i = n == 0 ? self->gpuReadLast : n - 1;
 		const struct b2l_mali_bo *bo = &self->bos[i];
 		if (bo->memory != NULL && bo->surface == NULL && va >= bo->va && va - bo->va < bo->bytes &&
 		    bo->bytes - (va - bo->va) >= bytes) {
+			self->gpuReadLast = i;
 			return bo->memory->readBytes(va - bo->va, to, bytes) == bytes;
 		}
 	}
@@ -2555,6 +2559,9 @@ B2LMali::chainNote(uint64_t jc, unsigned slot, bool kinds)
 	} else if (c.found) {
 		fault = c.fault;
 	}
+	if (!kinds) {           /* the walk reads every table of the pass: twice a process is enough */
+		goto job;
+	}
 	b2l_mali_pass_look(gpuRead, this, chain, fragment ? 1u << 7 : 1u << 4 | 1u << 5, fault, &p);
 	char where[72];
 	if (fault == 0) {
@@ -2568,12 +2575,13 @@ B2LMali::chainNote(uint64_t jc, unsigned slot, bool kinds)
 	b2l_diag_record("B2L GPU FAULT: %u %s draws looked at, of %u kinds (%u more draws of others); storage %08x %08x at"
 	    " 0x%x%08x; fault pointer: %s\n", p.draws, fragment ? "fragment" : "vertex", p.kinds, p.more, p.storage[0],
 	    p.storage[1], p.storage[3], p.storage[2], where);
-	for (unsigned k = 0; kinds && k < p.kinds; k++) {
+	for (unsigned k = 0; k < p.kinds; k++) {
 		const struct b2l_mali_look *l = &p.kind[k].look;
 		b2l_diag_record("B2L GPU FAULT: kind %u: %u draws from job %u: UBOs %u (no address 0x%x), textures %u (not there"
 		    " 0x%x), samplers %u, varyings %u, missing 0x%x, program 0x%llx\n", k, p.kind[k].count, p.kind[k].first,
 		    l->ubos, l->ubo_zero, l->textures, l->texture_zero, l->samplers, l->varyings, l->missing, l->program);
 	}
+job:
 	if (!c.found || !c.has_draw) {
 		return;
 	}
