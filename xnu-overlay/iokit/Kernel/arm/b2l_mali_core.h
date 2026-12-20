@@ -440,11 +440,23 @@ b2l_mali_chain_walk(b2l_mali_gpu_read read, void *ctx, uint64_t jc, struct b2l_m
 #define B2L_MALI_NO_STORAGE    0x10u
 #define B2L_MALI_NO_PROGRAM    0x20u
 #define B2L_MALI_UNREADABLE    0x40u   /* a table outside the process's buffers */
+/*
+ * Round 129 (boot 129): varyings counted in the state, and no table of them or
+ * of their buffers. Panfrost joined a vertex shader to the first fragment
+ * shader it drew with and kept that for every later partner; a first partner
+ * that read no varying left the later ones no table, and they read address 0
+ * (Maps). Found by reading Mesa, because nothing here looked at these two.
+ */
+#define B2L_MALI_NO_VARYINGS   0x80u
+#define B2L_MALI_DRAW_VARYING_BUFFERS 20
+#define B2L_MALI_DRAW_VARYINGS 22
+#define B2L_MALI_FORMAT_CONSTANT 95u   /* a varying nobody wrote: the GPU reads no memory for it */
 
 struct b2l_mali_look {
 	unsigned ubos, textures, samplers, attributes, varyings;
 	uint32_t ubo_zero;      /* bit i: entry i of the uniform table has no address (the first 32) */
 	uint32_t texture_zero;  /* bit i: descriptor i is no texture, or has no surface (the first 16) */
+	uint32_t varying_zero;  /* bit i: varying i is read from a buffer with no address (the first 16) */
 	uint32_t missing;       /* B2L_MALI_NO_* */
 	uint64_t program;
 };
@@ -489,6 +501,30 @@ b2l_mali_draw_look(b2l_mali_gpu_read read, void *ctx, const uint32_t *draw, stru
 			}
 		}
 	}
+	n = l->varyings < 16 ? l->varyings : 16;
+	if (n != 0) {
+		/* Attribute and Attribute Buffer of the same v7.xml: 8 and 16 bytes. */
+		const uint64_t records = b2l_mali_draw_pointer(draw, B2L_MALI_DRAW_VARYINGS),
+		    buffers = b2l_mali_draw_pointer(draw, B2L_MALI_DRAW_VARYING_BUFFERS);
+		if (records == 0 || buffers == 0) {
+			l->missing |= B2L_MALI_NO_VARYINGS;
+		} else {
+			for (i = 0; i < n; i++) {
+				uint32_t r[2], b[4];
+				if (!read(ctx, records + 8 * i, r, sizeof(r)) ||
+				    !read(ctx, buffers + 16 * (uint64_t)(r[0] & 0x1ff), b, sizeof(b))) {
+					l->missing |= B2L_MALI_UNREADABLE;
+					break;
+				}
+				/* the record: buffer in bits 0 to 8, format from bit 22; the buffer: type in
+				 * bits 0 to 5 (1: an array), the address in the 50 bits from bit 6 */
+				if ((r[0] >> 22 & 0xff) != B2L_MALI_FORMAT_CONSTANT && (b[0] & 0x3f) == 1 && (b[0] >> 6) == 0 &&
+				    (b[1] & 0xffffff) == 0) {
+					l->varying_zero |= 1u << i;
+				}
+			}
+		}
+	}
 	n = l->textures < 16 ? l->textures : 16;
 	if (n != 0) {
 		const uint64_t at = b2l_mali_draw_pointer(draw, 8);
@@ -525,6 +561,7 @@ struct b2l_mali_draws {
 	} kind[B2L_MALI_KINDS];
 	uint64_t near_bytes;            /* ~0: nothing within 1 MiB */
 	unsigned near_draw, near_word;  /* the draw's place in the chain, the pointer's word in the draw (0: its program) */
+	unsigned fault_job, fault_type; /* round 129: the job that begins at `fault`, from 1 (0: none does), and its type */
 	uint32_t storage[6];            /* the first draw's Local Storage */
 };
 
@@ -546,6 +583,13 @@ b2l_mali_draws_look(b2l_mali_gpu_read read, void *ctx, uint64_t jc, unsigned typ
 		struct b2l_mali_look l;
 
 		jobs++;
+		if (fault != 0 && fault == jc) {
+			/* Boot 129: a failed fragment job gave the address of a tiler job, the one
+			 * whose fragments it was shading; the nearest table (352 bytes into the
+			 * samplers of another draw) was reported instead and meant nothing. */
+			p->fault_job = jobs;
+			p->fault_type = type;
+		}
 		if ((type == 4 || type == 5 || type == 7) && (types & 1u << type) != 0 &&
 		    read(ctx, jc + (type == 7 ? 128 : 64), draw, sizeof(draw))) {
 			b2l_mali_draw_look(read, ctx, draw, &l);
@@ -555,7 +599,8 @@ b2l_mali_draws_look(b2l_mali_gpu_read read, void *ctx, uint64_t jc, unsigned typ
 			for (k = 0; k < p->kinds; k++) {
 				const struct b2l_mali_look *o = &p->kind[k].look;
 				if (o->ubos == l.ubos && o->textures == l.textures && o->samplers == l.samplers &&
-				    o->ubo_zero == l.ubo_zero && o->texture_zero == l.texture_zero && o->missing == l.missing) {
+				    o->ubo_zero == l.ubo_zero && o->texture_zero == l.texture_zero &&
+				    o->varying_zero == l.varying_zero && o->missing == l.missing) {
 					break;
 				}
 			}

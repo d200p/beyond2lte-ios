@@ -2187,6 +2187,25 @@ device_new_render_pipeline_options(id self, SEL _cmd, id d, unsigned long option
 	}
 	s->mp = mp;
 	snprintf(s->names, sizeof(s->names), "%s + %s", vname, fname);
+	/* Round 129: the colour attachments after the first, for the first 8
+	 * pipelines of a process that have any. RenderBox's uber pipeline writes
+	 * three and reads them back, and the line below showed only the first:
+	 * whether 1 and 2 have a format and a write mask was never in a log. */
+	static unsigned described_more;
+	unsigned more_colours = 0;
+	for (unsigned i = 1; i < B2L_MTL_MAX_COLORS; i++) {
+		more_colours += desc.color[i].pixel_format != 0;
+	}
+	if (more_colours != 0 && __atomic_fetch_add(&described_more, 1, __ATOMIC_RELAXED) < 8) {
+		for (unsigned i = 1; i < B2L_MTL_MAX_COLORS; i++) {
+			const struct b2l_mtl_color_desc *c = &desc.color[i];
+			if (c->pixel_format != 0) {
+				say("pipeline %s: colour %u format %u blend %d (rgb %u: %u,%u; alpha %u: %u,%u) write mask 0x%x",
+				    s->names, i, c->pixel_format, c->blend, c->rgb_op, c->src_rgb, c->dst_rgb, c->alpha_op,
+				    c->src_alpha, c->dst_alpha, c->write_mask);
+			}
+		}
+	}
 	/* S10 port: what each pipeline writes (boot 71: Core Animation's left
 	 * the target zero); the first 24 of a process. */
 	static unsigned described;

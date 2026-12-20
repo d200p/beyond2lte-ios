@@ -55,9 +55,10 @@ work of the programs above.
 
 | Step | iOS needs | Here |
 | --- | --- | --- |
-| iOS offers CarPlay at all | MobileGestalt `car-integration`, `iap2-protocol-supported`, `assistant` (Siri: CarPlay does not start without it) | Missing until round 128: each is the presence of a property in the device tree's `/product`, and the log of boots 127 and 128 has them among the lookups that found nothing. Given in round 128, not tried |
+| iOS offers CarPlay at all | MobileGestalt `car-integration`, `iap2-protocol-supported`, `assistant` (Siri: CarPlay does not start without it) | Missing until round 128: each is the presence of a property in the device tree's `/product`, and the log of boots 127 and 128 has them among the lookups that found nothing. **Boot 129: CarKit's own log says the device is CarPlay capable** (boot 128's said it was not), and `airplayd` no longer says CarPlay is not supported |
+| The row in Settings | **General > CarPlay** (not the first page). CarKit's preferences show it when the device is capable (the answer above: `car-integration` in `/product`, or a debug switch), the vehicle interface is allowed (a restriction, off by default) and the phone is not in lost mode | Boot 129: capable; no line about a restriction or lost mode; Settings logged nothing from CarKit in that boot, so the General page was most likely not opened. Not seen yet |
 | Bluetooth pairing | classic Bluetooth, Secure Simple Pairing | Works (boot 128: the owner paired a phone) |
-| Low energy roles | `bluetooth-le` | Given in round 128, not tried |
+| Low energy roles | `bluetooth-le` | Given in round 128. Boot 129: Bluetooth is no longer struck out in Control Centre |
 | iAP2 over Bluetooth | RFCOMM data through bluetoothd, `accessoryd` | Not known: no data connection has been tried. The Bluetooth worker counts data packets from round 128 on |
 | The car's certificate | `iapauthd` and Apple's roots, all software | Not known |
 | Joining the car's network | `carkitd` asks `wifid`; a WPA2 passphrase, the channel given | A join asked by iOS with a passphrase works (mode 26). `wifid` had 174 requests refused by this driver in boot 128 (the PHY mode, the country code, the rate, and numbers above 255 this tree has no names for); which of them CarPlay needs is not known |
@@ -99,8 +100,14 @@ The kernel's log has what this tree's code says and what the kernel refuses
 `videocodecd` and `wifid` say themselves goes to iOS's own log, on the
 phone's disk (`/private/var/db/diagnostics` and `/private/var/db/uuidtext`).
 Round 121 read it once: both folders copied from TWRP, put together as a
-log archive and read with `log show` on the Mac. A CarPlay attempt is read
-that way, by process.
+log archive and read with `log show` on the Mac. From boot 129 it is read
+on the PC, without the Mac: the files of the boot are copied from TWRP
+(read only) and decoded by a reader written here for the purpose, which
+stays outside this repository with the copies (they are Apple's programs'
+words and the owner's data). It takes the `tracev3` files, their LZBITMAP
+chunks, the `uuidtext` files for the message texts and the shared cache for
+the names; lines are picked by process, by library and by text. A CarPlay
+attempt is read that way.
 
 ## Where the facts are from
 

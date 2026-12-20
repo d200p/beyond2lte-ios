@@ -2514,6 +2514,17 @@ B2LMali::gpuRead(void *owner, uint64_t va, void *to, unsigned bytes)
 	return 0;
 }
 
+/* `n` words in hexadecimal, for a line of the log. */
+static void
+b2l_mali_words(char *to, size_t size, const uint32_t *w, unsigned n)
+{
+	size_t at = 0;
+	to[0] = 0;
+	for (unsigned i = 0; i < n && at + 10 < size; i++) {
+		at += (size_t)snprintf(to + at, size - at, i != 0 ? " %08x" : "%08x", w[i]);
+	}
+}
+
 /* Round 127: which job failed and what its draw points at (b2l_mali_chain_walk).
  * A fragment job is one for the whole pass: then the pass's draws, which came
  * in the chain before it, are counted instead.
@@ -2566,6 +2577,8 @@ B2LMali::chainNote(uint64_t jc, unsigned slot, bool kinds)
 	char where[72];
 	if (fault == 0) {
 		snprintf(where, sizeof(where), "none given");
+	} else if (p.fault_job != 0) {
+		snprintf(where, sizeof(where), "job %u of the pass, the one being shaded", p.fault_job);
 	} else if (p.near_bytes == ~0ull) {
 		snprintf(where, sizeof(where), "in no table of these draws");
 	} else {
@@ -2578,8 +2591,33 @@ B2LMali::chainNote(uint64_t jc, unsigned slot, bool kinds)
 	for (unsigned k = 0; k < p.kinds; k++) {
 		const struct b2l_mali_look *l = &p.kind[k].look;
 		b2l_diag_record("B2L GPU FAULT: kind %u: %u draws from job %u: UBOs %u (no address 0x%x), textures %u (not there"
-		    " 0x%x), samplers %u, varyings %u, missing 0x%x, program 0x%llx\n", k, p.kind[k].count, p.kind[k].first,
-		    l->ubos, l->ubo_zero, l->textures, l->texture_zero, l->samplers, l->varyings, l->missing, l->program);
+		    " 0x%x), samplers %u, varyings %u (no buffer 0x%x), missing 0x%x, program 0x%llx\n", k, p.kind[k].count,
+		    p.kind[k].first, l->ubos, l->ubo_zero, l->textures, l->texture_zero, l->samplers, l->varyings,
+		    l->varying_zero, l->missing, l->program);
+	}
+	/*
+	 * Round 129: the draw the GPU names, whole. Boot 129's 0x5a faults named
+	 * the first draw of the widgets' pass every time and the lines above could
+	 * only count what its tables hold: the draw's 32 words, its state's 16 and
+	 * the blend descriptors of three colour targets that follow the state
+	 * (Draw, Renderer State and Blend of v7.xml).
+	 */
+	if (fragment && p.fault_job != 0 && p.fault_type == 7) {        /* a tiler job: its draw is 128 bytes in */
+		uint32_t d[32] = {}, s[28] = {};
+		char text[300];
+		if (gpuRead(this, fault + 128, d, sizeof(d))) {
+			const uint64_t at = b2l_mali_draw_pointer(d, B2L_MALI_DRAW_STATE);
+			const bool blends = at != 0 && gpuRead(this, at, s, sizeof(s));
+			const bool state = blends || (at != 0 && gpuRead(this, at, s, 16 * sizeof(s[0])));
+			b2l_mali_words(text, sizeof(text), d, 32);
+			b2l_diag_record("B2L GPU FAULT: job %u's draw: %s\n", p.fault_job, text);
+			b2l_mali_words(text, sizeof(text), s, state ? 16 : 0);
+			b2l_diag_record("B2L GPU FAULT: job %u's state at 0x%llx%s: %s\n", p.fault_job, at,
+			    state ? "" : " (not read)", text);
+			b2l_mali_words(text, sizeof(text), s + 16, blends ? 12 : 0);
+			b2l_diag_record("B2L GPU FAULT: job %u's blend descriptors 0 to 2%s: %s\n", p.fault_job,
+			    blends ? "" : " (not read)", text);
+		}
 	}
 job:
 	if (!c.found || !c.has_draw) {

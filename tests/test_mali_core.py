@@ -104,17 +104,42 @@ static void look_test(uint64_t page, uint64_t va, uint64_t tables, uint64_t tva)
   j[0] = 1; j[4] = 1 | (i & 1 ? 7u : 5u) << 1; j[6] = i < 3 ? (uint32_t)(va + (i + 1) * 256) : 0;
   d[6] = (uint32_t)(tva + 0x100); d[8] = (uint32_t)(tva + 0x200); d[10] = (uint32_t)(tva + 0x400);
   d[14] = (uint32_t)tva; d[28] = (uint32_t)(tva + 0x500);
+  d[20] = (uint32_t)(tva + 0x880); d[22] = (uint32_t)(tva + 0x800);    /* round 129: the varyings and their buffers */
  }
  t[320] = 6; t[322] = 0x8000;                                           /* +0x500: local storage */
+ /* +0x800: five varying records (buffer in bits 0-8, format from bit 22), all read from buffer 0 but
+  * the third, a constant on buffer 1; +0x880: buffer 0 an array at 0x4000, buffer 1 an array nowhere */
+ for (unsigned i = 0; i < 5; i++) { t[512 + 2 * i] = 0x20u << 22; }
+ t[512 + 4] = 1 | B2L_MALI_FORMAT_CONSTANT << 22;
+ t[544] = 1 | 0x4000; t[548] = 1;
  uint32_t draw[32]; memcpy(draw, (uint32_t *)pa_ptr(page) + 32 + 64, sizeof(draw));
  b2l_mali_draw_look(chain_read, NULL, draw, &l);
  assert(l.ubos == 3 && l.textures == 2 && l.samplers == 1 && l.attributes == 4 && l.varyings == 5 && l.program == 0x9000);
- assert(l.ubo_zero == 2 && l.texture_zero == 2 && l.missing == 0);
+ assert(l.ubo_zero == 2 && l.texture_zero == 2 && l.missing == 0 && l.varying_zero == 0);
+ /* Round 129 (boot 129, Maps): a varying read from a buffer that has no address; and no table at all,
+  * what a vertex shader joined to a first partner that reads nothing leaves the second one */
+ t[512 + 6] = 1 | 0x20u << 22;
+ b2l_mali_draw_look(chain_read, NULL, draw, &l);
+ assert(l.varying_zero == 8 && l.missing == 0);
+ t[512 + 6] = 0x20u << 22;
+ draw[22] = 0;
+ b2l_mali_draw_look(chain_read, NULL, draw, &l);
+ assert(l.varying_zero == 0 && l.missing == B2L_MALI_NO_VARYINGS && l.texture_zero == 2);
+ draw[22] = (uint32_t)(tva + 0x800); draw[20] = 0;
+ b2l_mali_draw_look(chain_read, NULL, draw, &l);
+ assert(l.missing == B2L_MALI_NO_VARYINGS);
+ draw[20] = 0x30000000;                                                 /* buffers that are not there */
+ b2l_mali_draw_look(chain_read, NULL, draw, &l);
+ assert(l.missing == B2L_MALI_UNREADABLE && l.texture_zero == 2);
  /* the fragment side alone: the two tiler jobs, one kind; the address the GPU gave is in the textures */
  b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, tva + 0x224, &p);
  assert(p.draws == 2 && p.kinds == 1 && p.more == 0 && p.kind[0].count == 2 && p.kind[0].first == 2);
  assert(p.kind[0].look.ubo_zero == 2 && p.kind[0].look.texture_zero == 2);
  assert(p.near_bytes == 0x24 && p.near_word == 8 && p.near_draw == 2 && p.storage[0] == 6 && p.storage[2] == 0x8000);
+ assert(p.fault_job == 0);
+ /* round 129: the address of a job itself (boot 129: the tiler job being shaded) names that job */
+ b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, va + 3 * 256, &p);
+ assert(p.fault_job == 4 && p.fault_type == 7 && p.kinds == 1);
  /* in the program: word 0; far from everything: nothing */
  b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, 0x9010, &p);
  assert(p.near_bytes == 0x10 && p.near_word == 0);
