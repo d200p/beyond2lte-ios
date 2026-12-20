@@ -100,7 +100,9 @@
  * Boot-arg b2l_audio: 0 off, 1 A0 only (read only), 2 A0 + A1, 3 A0 + A1 + A2,
  * 4 + A3, 5 + A4, 6 + A5 audible beep (all undone after it), 7 (default) + A6 iOS: the A5 path with a silent
  * ring and no volume (no boot beep, B1L-0245), kept up if the RDMA moves and bot@40 powers up cleanly.
- * Boot-arg b2l_audio_max: the speaker's ceiling, eighths of a dB under 0 dB (default 48, at least 24).
+ * Boot-arg b2l_audio_max: the speakers' ceiling, eighths of a dB under 0 dB (S10 port, round 130: default 0, as
+ * Android has it; it was 48 and never under 24).  S10 port, round 130 also: b2l_audio_top=0 leaves the earpiece's
+ * amplifier off (one speaker, as before), b2l_audio_boost=0 leaves the boost converters off (battery voltage only).
  * Log lines go through b2l_diag_record (one reserved range per line, never mixed
  * with another CPU's output, unlike b2l_early_trace's byte-by-byte writes).
  */
@@ -436,9 +438,12 @@ static unsigned b2l_audio_amp_otp(struct b2l_aud_bus *b, uint8_t addr, uint32_t 
  * 11 V and the protection firmware watching. Here the boost is off and the amplifier has the battery's voltage,
  * about 3.8 V: taking full scale at 0 dB as 1 V rms (1.41 V peak), full scale under the ceiling of -6 dB may have
  * 13.5 dB (3.4 V peak) before its tops are cut. The gain is only ever turned down: a chip that starts lower than
- * this keeps its own. b2l_audio_gain=0..20 for another limit, above 20 (say 99) to leave the register alone. */
+ * this keeps its own. b2l_audio_gain=0..20 for another limit, above 20 (say 99) to leave the register alone.
+ * Round 130 (the owner: "for the amplifiers use Samsung's limits"): 17, what Android's mixer gives both amplifiers
+ * when the two speakers play ("AMP PCM Gain" 17 in gain-media-dual-speaker), now that the boost converter runs
+ * as it does there (see A6). b2l_audio_gain=13 with b2l_audio_boost=0 and b2l_audio_max=48 is round 127 again. */
 #define B2L_CS_AMP_GAIN         0x06c04u
-#define B2L_AUD_GAIN            13u
+#define B2L_AUD_GAIN            17u
 static unsigned b2l_audio_amp_gain(struct b2l_aud_bus *b, unsigned a)
 {
     const uint8_t addr = (uint8_t)(0x40 + a);
@@ -452,6 +457,42 @@ static unsigned b2l_audio_amp_gain(struct b2l_aud_bus *b, unsigned a)
     b2l_diag_record("B2L AUDIO: amp-gain %s 06c04:%08x>%08x: the chip starts at %u.5 dB, now %u.5 dB%s\n", b2l_aud_name[a],
         v, after, start, (after >> 5) & 0x1fu, r ? " | FAILED" : "");
     return r;
+}
+
+/* S10 port, round 130: what Samsung's driver also gives each amplifier on this board, and this one never did. From
+ * the phone's device tree (read on the phone, the same for both): the class H algorithm that makes the boost
+ * converter follow the sound (cirrus,classh-internal-algo: headroom 0x0b, release rate 4, memory depth 5, weak FET
+ * delay 4 and threshold 1) and the hardware noise gate (select 0x3f, threshold 6, delay 2). From Android's first
+ * mixer settings, the same for both: the limiter that turns the sound down when the battery's voltage falls under
+ * the boost converter's draw ("VPBR": threshold 2.687 V, at most 2 steps, 1 dB a step, attack 2.5 us, wait 10 ms,
+ * release 5 ms, enabled). Registers and fields as cs35l41.c has them (facts; no code taken). None of it makes a
+ * sound, and a field that reads back differently is said and nothing more: 0 = done, 1 = some differ, 2 = I2C error. */
+static unsigned b2l_audio_amp_board(struct b2l_aud_bus *b, unsigned a)
+{
+    const uint8_t addr = (uint8_t)(0x40 + a);
+    const uint32_t board[5][3] = {
+        { 0x06800, 0x007fff07u, 0x000b0405u },    /* CLASSH_CFG: headroom 22:16, release rate 15:8, memory depth 2:0 */
+        { 0x06804, 0x00000f1cu, 0x00000110u },    /* WKFET_CFG: threshold 11:8, delay 4:2 */
+        { 0x06808, 0x00003f77u, 0x00003f26u },    /* NG_CFG: select 13:8, delay 6:4, threshold 2:0 */
+        { 0x06404, 0x00ff7f1fu, 0x00005206u },    /* VPBR_CFG: release 23:21, wait 20:19, attack rate 18:16 and volume
+                                                    * 14:12, most attenuation 11:8, threshold 4:0 */
+        { 0x0201c, 0x00001000u, 0x00001000u },    /* PWR_CTRL3: VPBR_EN */
+    };
+    struct b2l_aud_txt t = { {0}, 0 };
+    uint32_t v1 = 0, v2 = 0;
+    unsigned differ = 0;
+    b2l_aud_ts(&t, "B2L AUDIO: amp-board "); b2l_aud_ts(&t, b2l_aud_name[a]);
+    for (unsigned i = 0; i < 5; ++i) {
+        const unsigned r = b2l_aud_upd(b, addr, board[i][0], board[i][1], board[i][2], &t);
+        if (r == 2) { b2l_aud_ts(&t, " | i2c-error\n"); b2l_diag_record("%s", t.s); return 2; }
+        differ += r;
+    }
+    /* what the boost converter's voltage is taken from, never written here: said for the log */
+    if (b2l_aud_read32(b, addr, 0x03800, &v1) || b2l_aud_read32(b, addr, 0x03804, &v2)) differ |= 0x100;
+    b2l_aud_ts(&t, " bst_vctrl="); b2l_aud_tx(&t, v1, 8); b2l_aud_ts(&t, "/"); b2l_aud_tx(&t, v2, 8);
+    b2l_aud_ts(&t, differ ? " | readback-differs\n" : " | as-android\n");
+    b2l_diag_record("%s", t.s);
+    return differ ? 1 : 0;
 }
 
 /* ---- A3: amplifier set-up, output stage and boost kept off, volume muted ---- */
@@ -510,6 +551,7 @@ static bool b2l_audio_amp_prep(struct b2l_aud_bus *b, unsigned a, uint32_t rev, 
         bad |= r == 2 ? 0x100 : r;
     }
     if (!(bad & 0x100) && b2l_audio_amp_gain(b, a) == 2) bad |= 0x100;      /* S10 port, round 127 */
+    if (!(bad & 0x100) && b2l_audio_amp_board(b, a) == 2) bad |= 0x100;     /* S10 port, round 130 */
     /* set_sysclk order: open loop, REFCLK_FREQ, disable, source SCLK, closed loop, enable. */
     uint32_t pll0 = 0, pll1 = 0;
     if (!(bad & 0x100) && !b2l_aud_read32(b, addr, B2L_CS_PLL_CLK_CTRL, &pll0)) {
@@ -632,7 +674,22 @@ static bool b2l_aud_path_off(volatile uint8_t *x, struct b2l_aud_path *p, bool *
  * the speaker amplifier (bot@40) up when sound arrives and down after 3 s of silence, follows iOS's volume and
  * reads the amplifier's error bits.  Level guard: the amplifier never plays louder than b2l_audio_max eighths of a
  * dB under 0 dB (default 48 = -6 dB, at least 24), the boost stays off (battery voltage only), and after an error
- * it stays off 30 s; after 3 errors, until the next boot. ---- */
+ * it stays off 30 s; after 3 errors, until the next boot.
+ *
+ * S10 port, round 130.  Two things the owner decided ("can both speakers of the phone really be used?", "for the
+ * amplifiers use Samsung's limits"):
+ * - both speakers play, as in Android's "dual speaker": the plug-in's first channel is the bottom speaker's
+ *   (slot 1, bot@40) and its second the top speaker's, the earpiece (slot 0, rcv@41); they are no longer added.
+ *   rcv@41 goes up one step (10 ms) after bot@40 and down with it.  Whatever goes wrong with it puts it out until
+ *   the next boot and the bottom speaker plays on alone, as it did before this round.
+ * - the levels are Android's for that path, for both amplifiers: PCM gain 17 (B2L_AUD_GAIN), the volume's ceiling
+ *   at 0 dB ("Digital PCM Volume" 817), the boost converter on ("Boost Enable"; its peak current, 4100 mA, was
+ *   set by A3 all along), with the class H and battery settings of b2l_audio_amp_board().
+ * What Android has and this has not: the protection firmware in the amplifiers' DSP ("DSP1 Firmware" Protection,
+ * the sound passing through it), which knows how warm the coil is and how far the membrane moves, and turns the
+ * sound down by that.  Here the amplifier plays what it is given.  What still stands guard: the error bits, read
+ * ten times a second (an error of the boost converter also leaves the converter off until the next boot: the
+ * sound goes on from the battery's voltage), and the plug-in's filters (b2l_speaker.h). ---- */
 #define B2L_AUD_LEAD            2048u   /* frames written ahead of the RDMA after a (re)start: 43 ms (B1L-0279: was 21) */
 #define B2L_AUD_GUARD           512u    /* frames the writer never fills just behind the RDMA */
 #define B2L_AUD_LAG             256u    /* the zeroing stays this far behind the read pointer */
@@ -644,10 +701,15 @@ struct b2l_aud_svc {
     uint32_t wpos, zpos, below, muted, max_below, faults, cool, vol_seen;
     volatile uint32_t tick, sound_tick, vol_gen;
     uint64_t in, lost, resyncs, played;
-    uint32_t peak;     /* iOS 27 diagnostic: the largest |L+R| (32 bit) since the amplifier went on */
+    uint32_t peak;     /* iOS 27 diagnostic: the largest sample (32 bit) of the bottom speaker since the amplifier went on */
     volatile bool running;
     uint32_t wahead;   /* frames the writer was ahead of the RDMA when last seen; only shrinks until a write */
     bool wvalid, amp_on, dead;
+    /* S10 port, round 130 */
+    volatile uint32_t amps;    /* the amplifiers that play: bit 0 bot@40, bit 1 rcv@41 (out until the next boot once cleared) */
+    bool boost;                /* the boost converter on while they play; off until the next boot after an error of its own */
+    bool top_on;               /* rcv@41 is up: it goes up one step after bot@40, so that no step keeps the thread longer than before */
+    uint32_t peak_top, top_faults;
 };
 static struct b2l_aud_svc b2l_aud_svc;
 
@@ -689,13 +751,17 @@ extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n)
         const uint32_t room = N - B2L_AUD_GUARD - ahead;
         taken = n < room ? n : room;
         bool loud = false;
+        const bool top = (s->amps & 2u) != 0;
         for (uint32_t i = 0; i < taken; ++i) {
             int32_t *f = s->ring + 4 * ((s->wpos + i) % N);
-            const int32_t m = ((int32_t)lr[2 * i] + (int32_t)lr[2 * i + 1]) * 32768;   /* (L + R) / 2, 32 bit */
-            f[0] = 0; f[1] = m; f[2] = 0; f[3] = 0;
-            loud = loud || m;
-            const uint32_t a = m < 0 ? (uint32_t)-(int64_t)m : (uint32_t)m;
+            /* S10 port, round 130: the first channel to the bottom speaker (slot 1), the second to the top one
+             * (slot 0) while its amplifier plays; it was (L + R) / 2 into slot 1 */
+            const int32_t m = (int32_t)lr[2 * i] * 65536, h = top ? (int32_t)lr[2 * i + 1] * 65536 : 0;
+            f[0] = h; f[1] = m; f[2] = 0; f[3] = 0;
+            loud = loud || m || h;
+            const uint32_t a = m < 0 ? (uint32_t)-(int64_t)m : (uint32_t)m, c = h < 0 ? (uint32_t)-(int64_t)h : (uint32_t)h;
             if (a > s->peak) s->peak = a;
+            if (c > s->peak_top) s->peak_top = c;
         }
         b2l_aud_ring_clean(s->ring, s->wpos, taken);
         s->wpos = (s->wpos + taken) % N; s->wahead = ahead + taken;
@@ -712,42 +778,88 @@ extern "C" void b2l_audio_volume_set(uint32_t below, uint32_t muted)
     s->below = below > 816 ? 816 : below; s->muted = muted != 0; s->vol_gen++;
 }
 
-/* bot@40: DAPM order (PCM source ASP, CLASS H, output unmuted, AMP_EN, boost off), power-up patch, GLOBAL_EN,
- * PUP_DONE, then the volume with the soft ramp.  0 = playing, else the step that failed. */
-static unsigned b2l_aud_amp_up(struct b2l_aud_svc *s)
+#define B2L_CS_ERR_RELEASE      0x02034u   /* PROTECT_REL_ERR_IGN: 6:1 let go of what an error latched */
+#define B2L_CS_ERR_BOOST        0x000001c0u /* BST_SHORT, BST_DCM_UVP, BST_OVP */
+/* One amplifier up to PUP_DONE, its volume still muted: what a fault latched let go (set and cleared, as
+ * cs35l41.c does when it sees one), then the DAPM order (PCM source ASP, CLASS H, output unmuted, AMP_EN, and the
+ * boost converter on or off: PWR_CTRL2 5:4 = 2 is on), power-up patch, GLOBAL_EN, PUP_DONE.
+ * 0 = up, else the step that failed.  S10 port, round 130: it was bot@40 alone, the boost off. */
+static unsigned b2l_aud_amp_up1(struct b2l_aud_svc *s, unsigned a)
 {
     struct b2l_aud_bus *b = &s->bus;
+    const uint8_t addr = (uint8_t)(0x40 + a);
     uint32_t v = 0;
-    const uint32_t dapm[4][3] = { { 0x04c00, 0x7f, 0x08 }, { 0x0201c, 0x10, 0x10 }, { 0x02024, 0x10, 0 }, { 0x02018, 0x31, 0x01 } };
-    for (unsigned i = 0; i < 4; ++i) if (b2l_aud_upd(b, 0x40, dapm[i][0], dapm[i][1], dapm[i][2], nullptr)) return 1;
-    if (b2l_aud_write32(b, 0x40, B2L_CS_IRQ1_STATUS1, (3u << 23) | B2L_CS_ERR_BITS)) return 2;   /* sticky bits cleared (W1C) */
-    if (!b2l_aud_seq(b, 0x40, b2l_aud_pup, 5) || b2l_aud_upd(b, 0x40, B2L_CS_PWR_CTRL1, 1, 1, nullptr)) return 3;
-    if (b2l_aud_poll(b, 0x40, B2L_CS_IRQ1_STATUS1, 1u << 24, 20, &v) > 20) return 4;
+    const uint32_t dapm[4][3] = { { 0x04c00, 0x7f, 0x08 }, { 0x0201c, 0x10, 0x10 }, { 0x02024, 0x10, 0 },
+                                  { 0x02018, 0x31, s->boost ? 0x21u : 0x01u } };
+    if ((s->faults || s->top_faults) && (b2l_aud_upd(b, addr, B2L_CS_ERR_RELEASE, 0x7eu, 0x7eu, nullptr) == 2 ||
+        b2l_aud_upd(b, addr, B2L_CS_ERR_RELEASE, 0x7eu, 0, nullptr) == 2)) return 7;
+    for (unsigned i = 0; i < 4; ++i) if (b2l_aud_upd(b, addr, dapm[i][0], dapm[i][1], dapm[i][2], nullptr)) return 1;
+    if (b2l_aud_write32(b, addr, B2L_CS_IRQ1_STATUS1, (3u << 23) | B2L_CS_ERR_BITS)) return 2;   /* sticky bits cleared (W1C) */
+    if (!b2l_aud_seq(b, addr, b2l_aud_pup, 5) || b2l_aud_upd(b, addr, B2L_CS_PWR_CTRL1, 1, 1, nullptr)) return 3;
+    if (b2l_aud_poll(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 24, 20, &v) > 20) return 4;
     if (v & B2L_CS_ERR_BITS) return 5;
-    if (b2l_aud_upd(b, 0x40, B2L_CS_VOL, (0x7ffu << 3) | 7u, (b2l_aud_vol_code(s) << 3) | 3u, nullptr)) return 6;
     return 0;
 }
-static void b2l_aud_amp_down(struct b2l_aud_svc *s)
+/* One amplifier down, its volume muted and ramped down before: GLOBAL_EN off, power-down patch, PDN_DONE, then the
+ * output stage and the boost converter off (as A3 left them). */
+static void b2l_aud_amp_down1(struct b2l_aud_svc *s, unsigned a)
 {
     struct b2l_aud_bus *b = &s->bus;
+    const uint8_t addr = (uint8_t)(0x40 + a);
     uint32_t v = 0;
-    b2l_aud_upd(b, 0x40, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, nullptr);
-    IODelay(20000);   /* the ramp down */
-    b2l_aud_write32(b, 0x40, B2L_CS_IRQ1_STATUS1, 1u << 23);
-    b2l_aud_upd(b, 0x40, B2L_CS_PWR_CTRL1, 1, 0, nullptr);
+    b2l_aud_write32(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 23);
+    b2l_aud_upd(b, addr, B2L_CS_PWR_CTRL1, 1, 0, nullptr);
     IODelay(1000);
-    b2l_aud_seq(b, 0x40, b2l_aud_pdn, 5);
-    b2l_aud_poll(b, 0x40, B2L_CS_IRQ1_STATUS1, 1u << 23, 20, &v);
-    b2l_aud_upd(b, 0x40, 0x02018, 0x01, 0, nullptr);
+    b2l_aud_seq(b, addr, b2l_aud_pdn, 5);
+    b2l_aud_poll(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 23, 20, &v);
+    b2l_aud_upd(b, addr, 0x02018, 0x31, 0, nullptr);
 }
-static void b2l_aud_fault(struct b2l_aud_svc *s, const char *what, uint32_t v)
+/* An error that may be the boost converter's own, with the converter on: it stays off until the next boot. */
+static const char *b2l_aud_boost_drop(struct b2l_aud_svc *s, bool its)
+{
+    if (!its || !s->boost) return "";
+    s->boost = false;
+    return " boost-off-until-reboot";
+}
+/* The top speaker's amplifier out until the next boot; the bottom one is not touched. */
+static void b2l_aud_top_off(struct b2l_aud_svc *s, const char *what, uint32_t v, bool boost)
+{
+    s->amps = s->amps & ~2u;   /* the writer gives slot 0 nothing from now on */
+    s->top_on = false;
+    b2l_aud_upd(&s->bus, 0x41, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, nullptr);
+    IODelay(20000);   /* the ramp down */
+    b2l_aud_amp_down1(s, 1);
+    ++s->top_faults;
+    b2l_diag_record("B2L AUDIO: ios-top-off %s value=%08x | rcv@41 off until reboot, the bottom speaker alone%s\n", what, v,
+        b2l_aud_boost_drop(s, boost));
+}
+/* One amplifier up and playing: to PUP_DONE, then its volume with the soft ramp.  0 = playing, else the step
+ * that failed. */
+static unsigned b2l_aud_amp_up(struct b2l_aud_svc *s, unsigned a)
+{
+    const unsigned e = b2l_aud_amp_up1(s, a);
+    if (e) return e;
+    return b2l_aud_upd(&s->bus, (uint8_t)(0x40 + a), B2L_CS_VOL, (0x7ffu << 3) | 7u, (b2l_aud_vol_code(s) << 3) | 3u, nullptr) ? 6 : 0;
+}
+/* Whatever is up, or was being brought up, down. */
+static void b2l_aud_amp_down(struct b2l_aud_svc *s)
+{
+    const bool top = s->top_on;
+    b2l_aud_upd(&s->bus, 0x40, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, nullptr);
+    if (top) b2l_aud_upd(&s->bus, 0x41, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, nullptr);
+    IODelay(20000);   /* the ramp down */
+    b2l_aud_amp_down1(s, 0);
+    if (top) b2l_aud_amp_down1(s, 1);
+    s->top_on = false;
+}
+static void b2l_aud_fault(struct b2l_aud_svc *s, const char *what, uint32_t v, bool boost)
 {
     b2l_aud_amp_down(s);
     s->amp_on = false;
     s->cool = s->tick + 3000;
     s->dead = ++s->faults >= 3;
-    b2l_diag_record("B2L AUDIO: ios-fault %s value=%08x faults=%u | %s\n", what, v, s->faults,
-        s->dead ? "speaker-off-until-reboot" : "speaker-off-30s");
+    b2l_diag_record("B2L AUDIO: ios-fault %s value=%08x faults=%u | %s%s\n", what, v, s->faults,
+        s->dead ? "speaker-off-until-reboot" : "speaker-off-30s", b2l_aud_boost_drop(s, boost));
 }
 /* One 10 ms step of the service thread (the host test calls it directly). */
 static void b2l_aud_svc_step(struct b2l_aud_svc *s)
@@ -779,27 +891,39 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
     if (s->dead) return;
     if (sound && !s->amp_on && t >= s->cool) {
         s->vol_seen = s->vol_gen;
-        const unsigned e = b2l_aud_amp_up(s);
-        if (e) { b2l_aud_fault(s, "amp-up", e); return; }
+        const unsigned e = b2l_aud_amp_up(s, 0);
+        if (e) { b2l_aud_fault(s, "amp-up", e, e == 4 || e == 5); return; }
         s->amp_on = true;
-        b2l_diag_record("B2L AUDIO: ios-play amp=on vol=%03x below=%u muted=%u in=%llu lost=%llu resyncs=%llu rpos=%u\n",
-            b2l_aud_vol_code(s), s->below, s->muted, (unsigned long long)in, (unsigned long long)lost, (unsigned long long)resyncs, r);
+        b2l_diag_record("B2L AUDIO: ios-play amp=on amps=%u boost=%u vol=%03x below=%u muted=%u in=%llu lost=%llu resyncs=%llu rpos=%u\n",
+            s->amps, s->boost, b2l_aud_vol_code(s), s->below, s->muted, (unsigned long long)in, (unsigned long long)lost,
+            (unsigned long long)resyncs, r);
     } else if (!sound && s->amp_on) {
         b2l_aud_amp_down(s);
         s->amp_on = false;
-        b2l_diag_record("B2L AUDIO: ios-stop amp=off in=%llu lost=%llu resyncs=%llu played=%llu peak=%08x\n",
-            (unsigned long long)in, (unsigned long long)lost, (unsigned long long)resyncs, (unsigned long long)s->played, s->peak);
-        s->peak = 0;
+        b2l_diag_record("B2L AUDIO: ios-stop amp=off in=%llu lost=%llu resyncs=%llu played=%llu peak=%08x top=%08x\n",
+            (unsigned long long)in, (unsigned long long)lost, (unsigned long long)resyncs, (unsigned long long)s->played, s->peak,
+            s->peak_top);
+        s->peak = s->peak_top = 0;
     } else if (s->amp_on) {
-        uint32_t v = 0;
+        if ((s->amps & 2u) && !s->top_on) {   /* S10 port, round 130: the top speaker's amplifier, a step after the bottom one's */
+            const unsigned e = b2l_aud_amp_up(s, 1);
+            if (e) b2l_aud_top_off(s, "amp-up", e, e == 4 || e == 5);
+            else { s->top_on = true; b2l_diag_record("B2L AUDIO: ios-play top=on (rcv@41) boost=%u vol=%03x\n", s->boost, b2l_aud_vol_code(s)); }
+        }
         if (s->vol_seen != s->vol_gen) {
             s->vol_seen = s->vol_gen;
             b2l_aud_upd(&s->bus, 0x40, B2L_CS_VOL, 0x7ffu << 3, b2l_aud_vol_code(s) << 3, nullptr);
+            if (s->top_on) b2l_aud_upd(&s->bus, 0x41, B2L_CS_VOL, 0x7ffu << 3, b2l_aud_vol_code(s) << 3, nullptr);
             b2l_diag_record("B2L AUDIO: ios-volume below=%u muted=%u vol=%03x\n", s->below, s->muted, b2l_aud_vol_code(s));
         }
-        if (t % 10 == 0) {   /* every 100 ms */
-            if (b2l_aud_read32(&s->bus, 0x40, B2L_CS_IRQ1_STATUS1, &v)) b2l_aud_fault(s, "i2c", 0);
-            else if (v & B2L_CS_ERR_BITS) b2l_aud_fault(s, "amp-error", v & B2L_CS_ERR_BITS);
+        for (unsigned a = 0; t % 10 == 0 && a < 2 && s->amp_on; ++a) {   /* every 100 ms, each amplifier that plays */
+            uint32_t v = 0;
+            if (a == 1 && !s->top_on) continue;
+            const bool io = b2l_aud_read32(&s->bus, (uint8_t)(0x40 + a), B2L_CS_IRQ1_STATUS1, &v) != 0;
+            const uint32_t err = io ? 0 : v & B2L_CS_ERR_BITS;
+            if (!io && !err) continue;
+            if (a == 0) b2l_aud_fault(s, io ? "i2c" : "amp-error", err, (err & B2L_CS_ERR_BOOST) != 0);
+            else b2l_aud_top_off(s, io ? "i2c" : "amp-error", err, (err & B2L_CS_ERR_BOOST) != 0);
         }
     }
 }
@@ -815,9 +939,12 @@ static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, 
     struct b2l_aud_svc *s = &b2l_aud_svc;
     s->lock = IOSimpleLockAlloc();
     if (!s->lock) return false;
-    uint32_t max = 48;
+    uint32_t max = 0, top = 1, boost = 1;   /* S10 port, round 130: Android's; they were 48 (24 at least), no top, no boost */
     PE_parse_boot_argn("b2l_audio_max", &max, sizeof(max));
-    s->max_below = max < 24 ? 24 : max;
+    PE_parse_boot_argn("b2l_audio_top", &top, sizeof(top));
+    PE_parse_boot_argn("b2l_audio_boost", &boost, sizeof(boost));
+    s->max_below = max > 816 ? 816 : max;
+    s->amps = top ? 3u : 1u; s->boost = boost != 0;
     s->bus = *b; s->x = x; s->ring = ring; s->tick = 1;
     const uint32_t r = b2l_aud_rpos(x);
     s->zpos = r < B2L_AUD_RING_FRAMES ? r : 0;
@@ -946,6 +1073,9 @@ static bool b2l_audio_uaif1(struct b2l_aud_bus *b, const struct b2l_aud_abox *ab
     if (kept) {
         b2l_diag_record("B2L AUDIO: ios-ready /dev/hakios-audio -> rdma0 ring_pa=%08x (%u frames) uaif1 6.144 MHz, bot@40 standby, max=-%u/8 dB, rpos=%u\n",
             (uint32_t)path.pa, B2L_AUD_RING_FRAMES, b2l_aud_svc.max_below, b2l_aud_rpos(x));
+        b2l_diag_record("B2L AUDIO: ios-speakers bottom (bot@40, slot 1)%s, boost %s, PCM gain %u.5 dB at most\n",
+            (b2l_aud_svc.amps & 2u) ? " and top (rcv@41, slot 0)" : " alone (b2l_audio_top=0)", b2l_aud_svc.boost ? "on" : "off",
+            B2L_AUD_GAIN);
     }
 
     /* Undo A4 in reverse (not when kept for iOS); the PMU pad stays released (abox.c never puts it back either). */

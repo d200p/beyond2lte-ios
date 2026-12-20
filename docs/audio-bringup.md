@@ -103,3 +103,71 @@ inference (cs35l41's own start-up patch writes 0 there); the log now says it
 `tests/test_speaker_sound.py`. Not heard on the phone yet. Still to do: the
 earpiece as a second speaker (how loud it may go without protection firmware
 is the owner's choice), the 20 to 25 ms lost when a sound starts.
+
+## Round 130 (boot 130): "many frequencies are missing"
+
+Three things found, the first corrected here.
+
+- **The two channels are not left and right.** iOS's graph for the route
+  (the tunings of the acoustic id the device tree names, `speaker_general`)
+  ends in one channel for the bottom speaker and one for the top one, each
+  through its own filters, after a stage that makes the two cancel each
+  other's sound at the far ear. The plug-in played their half sum, so what
+  was made to cancel in the air cancelled in the sum. The bottom speaker now
+  gets its own channel (`b2l_speaker.h`), and the top's goes to the earpiece
+  (below).
+  When the speaker stops, the plug-in says how strong each channel, their
+  half sum and their half difference were: if the two turn out to be plain
+  left and right after all, that line shows it.
+- **iOS's own stage for the amplifiers never runs.** 3024 lines of iOS's log
+  in one boot: "failed to run DSP". That graph (`speaker_hal`) takes the
+  sound and twelve channels of what the amplifiers measure; our device gives
+  two silent ones. With twelve it would run, and what its speaker protection
+  does on silence instead of measurements is not known: not tried yet.
+- **The audio thread's work interval is refused** on every cycle (2764
+  lines: "Failed to start the workgroup ... Operation not supported"). The
+  thread still has its real-time priority; which operation the kernel does
+  not know is to be found.
+
+### Both speakers, at Samsung's levels
+
+The owner's two decisions of this round: "can both speakers of the phone
+really be used?" and "for the amplifiers use Samsung's limits".
+
+Android plays media on this phone through both amplifiers ("dual speaker" in
+its mixer paths): the earpiece is the second speaker, with the same settings
+as the bottom one. So does the port now (`B2LAudio.h`, A6):
+
+| | before | now, as Android's dual-speaker path |
+| --- | --- | --- |
+| speakers | bottom (bot@40, slot 1), the half sum of the two channels | bottom gets the first channel, top (rcv@41, slot 0) the second |
+| PCM gain | 13.5 dB | 17.5 dB ("AMP PCM Gain" 17) |
+| volume's ceiling | -6 dB | 0 dB ("Digital PCM Volume" 817) |
+| boost converter | off: the battery's voltage | on ("Boost Enable"), peak 4100 mA as the device tree says |
+| class H, noise gate | the chip's own | the device tree's (`b2l_audio_amp_board`) |
+| battery limiter (VPBR) | off | on, Android's values (2.687 V, 2 steps of 1 dB) |
+
+The plug-in no longer adds its 3 dB (they stood in for the missing gain),
+filters each speaker's channel on its own (lows away below 180 Hz for the
+bottom one, below 300 Hz for the smaller top one: the port's figures, not
+Samsung's) and keeps a limiter for each.
+
+**What Android has and the port has not.** On Android the sound passes
+through a protection firmware in each amplifier's DSP ("DSP1 Firmware:
+Protection", with a tuning and a calibration file for each speaker). It knows
+the coil's temperature and the membrane's travel and turns the sound down by
+them; Samsung's levels are levels under that guard. Here the amplifiers play
+what they are given. What is left to stand guard: the amplifiers' error bits,
+read ten times a second (an error of the top one puts the top one out until
+the next boot; an error of a boost converter leaves the converters off, and
+the sound goes on from the battery's voltage; three errors of the bottom one
+silence it until the next boot), and the plug-in's filters. Loud for long is
+the case nothing here covers. Loading that firmware (the files are on the
+phone's vendor partition, private like the Wi-Fi's) is the next step of the
+audio, and the only one that makes these levels as safe as on Android.
+
+The way back, without a new build of the drivers: `b2l_audio_top=0` (one
+speaker), `b2l_audio_boost=0`, `b2l_audio_max=48`, `b2l_audio_gain=13`.
+
+Test: `tests/test_audio_two_speakers.py` runs the service on two made-up
+amplifiers, the bus followed wire by wire.

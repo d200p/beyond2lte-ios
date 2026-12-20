@@ -1065,6 +1065,8 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	return 0;
 }
 
+static void speaker_report(void);
+
 static OSStatus
 stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
 {
@@ -1087,6 +1089,7 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 			say("hakios: audio: stopped after %llu.%02llu s (%llu frames not taken by %s; %llu cycles skipped by the HAL, "
 			    "%llu frames)\n", written / HAKIOS_AUDIO_RATE, written % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, refused,
 			    HAKIOS_AUDIO_DEVICE, out_gaps, out_gap_frames);
+			speaker_report();
 		}
 	}
 	pthread_mutex_unlock(&io_lock);
@@ -1209,10 +1212,31 @@ actuator_write(const int16_t *samples, UInt32 frames)
  * down instead of cut) into a buffer of our own: the HAL's is not ours to change. One thread
  * plays (the HAL's I/O thread of this device), so the state needs no lock. */
 #include "b2l_speaker.h"
+static struct b2l_speaker speaker_state;
+
+/* Round 130: what iOS gave the two channels since the last time, said when the speaker stops (its thread has
+ * stopped by then): b2l_speaker.h says what the four figures tell apart. */
+static void
+speaker_report(void)
+{
+	struct b2l_speaker *s = &speaker_state;
+	const unsigned bottom = b2l_speaker_tenths_under(s->bottom2, s->frames), top = b2l_speaker_tenths_under(s->top2, s->frames),
+	    sum = b2l_speaker_tenths_under(s->sum2, s->frames), difference = b2l_speaker_tenths_under(s->difference2, s->frames);
+
+	if (s->frames != 0) {
+		/* (a line of the kernel's log holds 199 characters) */
+		say("hakios: audio: what came in %llu frames, dB under full scale: bottom's channel %u.%u, top's %u.%u, "
+		    "half sum %u.%u, half difference %u.%u\n",
+		    (unsigned long long)s->frames, bottom / 10, bottom % 10, top / 10, top % 10, sum / 10, sum % 10, difference / 10,
+		    difference % 10);
+	}
+	s->frames = s->bottom2 = s->top2 = s->sum2 = s->difference2 = 0;
+}
+
 static bool
 speaker_write(int fd, const void *buffer, UInt32 frames)
 {
-	static struct b2l_speaker state;
+	struct b2l_speaker *const state = &speaker_state;
 	static int16_t out[2 * 4096];
 	const int16_t *from = buffer;
 	bool ok = true;
@@ -1220,7 +1244,7 @@ speaker_write(int fd, const void *buffer, UInt32 frames)
 	while (frames > 0) {
 		const UInt32 n = frames < 4096 ? frames : 4096;
 
-		b2l_speaker_process(&state, from, out, n);
+		b2l_speaker_process(state, from, out, n);
 		ok = write(fd, out, (size_t)n * HAKIOS_AUDIO_FRAME) >= 0 && ok;
 		from += 2 * n;
 		frames -= n;

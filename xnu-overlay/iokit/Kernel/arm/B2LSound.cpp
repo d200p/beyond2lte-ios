@@ -16,6 +16,11 @@
  * The amplifiers have no protection firmware (ios-b1lte's notes): the driver
  * keeps the speaker's ceiling 6 dB under full scale (b2l_audio_max, eighths of
  * a dB, never less than 3 dB) and mutes on any error bit.
+ * Round 130, the owner's decision: both speakers play (the earpiece is the top
+ * one) and the amplifiers have the levels Android gives them: PCM gain 17, the
+ * ceiling at 0 dB, the boost converters on. The firmware is still not there;
+ * B2LAudio.h (A6) says what stands guard instead. b2l_audio_top=0,
+ * b2l_audio_boost=0, b2l_audio_max=48 and b2l_audio_gain=13 are the way back.
  *
  * Boot arguments, all ios-b1lte's: b2l_audio=0..7 (0 off, 1 to 5 the look and
  * the set-up stages, 6 an audible beep, 7 the default: iOS's path, silent
