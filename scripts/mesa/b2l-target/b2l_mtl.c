@@ -70,6 +70,8 @@
 #include "b2l_drm.h"
 #include "b2l_mtl.h"
 #include "b2l_ycc.h"
+#include "b2l_pass_clock.h"
+#include "b2l_written.h"
 
 #define B2L_EXPORT __attribute__((visibility("default")))
 
@@ -1077,6 +1079,11 @@ struct b2l_mtl_texture {
 	size_t linear_packed_row;
 	uint64_t own_bytes;             /* M4 (boot 91): counted in alive_texture_bytes */
 	bool cpu_tiled;                 /* made without AFBC, for the CPU's writes */
+	/* Round 131 (b2l_written.h): for a few small one- and two-channel textures, what replaceRegion wrote, as
+	 * packed rows of the whole texture, and how often; a look at a glyph's draw compares the texture with it.
+	 * Under dev->lock. */
+	uint8_t *written;
+	uint32_t replaces, replace_parts;
 	/* Round 124 (boot 123): MTLPixelFormatStencil8 as an attachment, kept as
 	 * Z24S8 with the stencil in the top byte (stencil8_rows). */
 	bool stencil8;
@@ -1127,6 +1134,19 @@ census_texture(struct b2l_mtl_texture *t, bool add)
 	pthread_mutex_unlock(&census_lock);
 }
 
+static unsigned written_kept;           /* round 131: textures with a kept copy (b2l_written.h) */
+
+/* Round 131: the kept copy of a texture is of no use any more (it goes, or something else than the CPU wrote it). */
+static void
+written_forget(struct b2l_mtl_texture *t)
+{
+	if (t->written != NULL) {
+		free(t->written);
+		t->written = NULL;
+		__atomic_sub_fetch(&written_kept, 1, __ATOMIC_RELAXED);
+	}
+}
+
 static void
 texture_destroy(void *self)
 {
@@ -1149,6 +1169,7 @@ texture_destroy(void *self)
 	}
 	obj_unref(t->linear_buffer);    /* after the lock: a buffer takes it to go */
 	free(t->linear_copy);
+	written_forget(t);
 	free(t);
 }
 
@@ -1230,6 +1251,59 @@ budget_has(const struct pipe_resource *templat)
 	const uint64_t bytes = resource_bytes(templat);
 	return bytes <= 65536 || __atomic_load_n(&alive_texture_bytes, __ATOMIC_RELAXED) +
 	    __atomic_load_n(&alive_buffer_bytes, __ATOMIC_RELAXED) + bytes <= TEXTURE_BUDGET;
+}
+
+/*
+ * Round 131 (boot 131): a texture the CPU fills, as it is made. An iPhone's reads zero, new memory from the
+ * kernel; this one's memory is Panfrost's, from its cache of what was freed, and held what it held: the parts an
+ * app never writes (the gutters of an atlas of glyphs, a texture filled a piece at a time) drew that. The small
+ * ones are written with zeroes here (b2l_written.h), a layer of a level at a time, the way replaceRegion writes.
+ * A few of one or two channels keep the zeroes as the start of a copy of what the CPU writes (glyph_look_written).
+ * Under dev->lock.
+ */
+static void
+texture_born_locked(struct b2l_mtl_texture *t)
+{
+	const struct pipe_resource *r = t->res;
+	const unsigned pixel = util_format_get_blocksize(t->format);
+	if (!t->cpu_tiled || !b2l_written_blank_wanted(resource_bytes(r), util_format_is_compressed(t->format),
+	    r->nr_samples)) {
+		return;
+	}
+	const uint64_t z0 = now_us();
+	uint8_t *zeroes = calloc((size_t)r->width0 * r->height0, pixel);
+	if (zeroes == NULL) {
+		return;
+	}
+	struct pipe_context *pipe = t->dev->pipe;
+	for (unsigned level = 0; level <= r->last_level; level++) {
+		const unsigned w = u_minify(r->width0, level), h = u_minify(r->height0, level);
+		const unsigned layers = r->target == PIPE_TEXTURE_3D ? u_minify(r->depth0, level) : MAX2(r->array_size, 1);
+		for (unsigned z = 0; z < layers; z++) {
+			struct pipe_box box;
+			u_box_3d(0, 0, (int)z, (int)w, (int)h, 1, &box);
+			pipe->texture_subdata(pipe, t->res, level, PIPE_MAP_WRITE, &box, zeroes, w * pixel,
+			    (uintptr_t)w * pixel * h);
+		}
+	}
+	static unsigned blanked;
+	static uint64_t blanked_us;
+	const uint64_t all_us = __atomic_add_fetch(&blanked_us, now_us() - z0, __ATOMIC_RELAXED);
+	const unsigned n = __atomic_add_fetch(&blanked, 1, __ATOMIC_RELAXED);
+	if (n <= 4 || n % 500 == 0) {
+		b2l_drm_note("mtl M4: a new %s %ux%u written with zeroes, as an iPhone's reads (%u so far, %llu ms in all)",
+		    util_format_short_name(t->format), r->width0, r->height0, n, (unsigned long long)(all_us / 1000));
+	}
+	const bool keep = r->target == PIPE_TEXTURE_2D && r->array_size <= 1 &&
+	    b2l_written_wanted(t->desc.pixel_format, r->width0, r->height0, r->last_level + 1u, pixel);
+	if (keep && __atomic_add_fetch(&written_kept, 1, __ATOMIC_RELAXED) <= B2L_WRITTEN_MOST) {
+		t->written = zeroes;            /* the start of the copy of what the CPU writes */
+		return;
+	}
+	if (keep) {
+		__atomic_sub_fetch(&written_kept, 1, __ATOMIC_RELAXED);
+	}
+	free(zeroes);
 }
 
 static struct b2l_mtl_texture *
@@ -1325,6 +1399,9 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 			b2l_drm_note("mtl: %s %ux%u made on the second try, after the GPU finished its work (%u so far)",
 			    util_format_short_name(templat.format), templat.width0, templat.height0, second);
 		}
+	}
+	if (t->res != NULL) {
+		texture_born_locked(t);
 	}
 	pthread_mutex_unlock(&dev->lock);
 	if (t->res == NULL) {
@@ -2073,6 +2150,7 @@ texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t typ
 	t->desc.swizzle = b2l_mtl_swizzle_over(base->desc.swizzle, swizzle);
 	pthread_mutex_lock(&base->dev->lock);
 	pipe_resource_reference(&t->res, base->res);
+	written_forget(base);           /* round 131: what is written through the view its copy would not have */
 	pthread_mutex_unlock(&base->dev->lock);
 	if (base->surface != NULL) {
 		t->surface = (IOSurfaceRef)CFRetain(base->surface);
@@ -2154,6 +2232,12 @@ texture_replace(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, 
 	} else {
 		t->dev->pipe->texture_subdata(t->dev->pipe, t->res, texture_level(t, level), PIPE_MAP_WRITE, &box, bytes,
 		    (unsigned)bytes_per_row, (uintptr_t)image);
+	}
+	if (t->written != NULL && level == 0 && slice == 0) {           /* round 131: the same rows, kept */
+		t->replaces++;
+		t->replace_parts += (uint32_t)box.width != t->res->width0 || (uint32_t)box.height != t->res->height0;
+		b2l_written_put(t->written, t->res->width0, t->res->height0, util_format_get_blocksize(t->format),
+		    (uint32_t)box.x, (uint32_t)box.y, (uint32_t)box.width, (uint32_t)box.height, bytes, bytes_per_row);
 	}
 	pthread_mutex_unlock(&t->dev->lock);
 	__atomic_add_fetch(&upload_count, 1, __ATOMIC_RELAXED);
@@ -6342,6 +6426,32 @@ exec_pass_end(struct b2l_mtl_device *dev, const struct b2l_mtl_pass_desc *pass)
 	exec_resolve(dev, &pass->stencil, PIPE_MASK_S);
 }
 
+/*
+ * Round 131: a copy between textures, into one with a kept copy of what the CPU wrote (b2l_written.h). The kept
+ * copy takes the same pixels from the source's own, when it has one of the same kind (an atlas grown into a new
+ * texture); if not, what the texture holds now is nobody's to say, and the copy goes. Under dev->lock.
+ */
+static void
+written_copied(struct b2l_mtl_texture *to, const struct b2l_mtl_texture *from, const struct pipe_box *box, uint32_t to_x,
+    uint32_t to_y)
+{
+	if (to->written == NULL) {
+		return;
+	}
+	const unsigned pixel = util_format_get_blocksize(to->format);
+	const uint32_t fw = from->res->width0, fh = from->res->height0;
+	if (from->written == NULL || util_format_get_blocksize(from->format) != pixel || box->x < 0 || box->y < 0 ||
+	    box->width <= 0 || box->height <= 0 || (uint32_t)box->x >= fw || (uint32_t)box->y >= fh ||
+	    (uint32_t)box->width > fw - (uint32_t)box->x || (uint32_t)box->height > fh - (uint32_t)box->y ||
+	    !b2l_written_put(to->written, to->res->width0, to->res->height0, pixel, to_x, to_y, (uint32_t)box->width,
+	    (uint32_t)box->height, from->written + ((size_t)box->y * fw + (size_t)box->x) * pixel, (uint64_t)fw * pixel)) {
+		written_forget(to);
+		return;
+	}
+	to->replaces++;
+	to->replace_parts += (uint32_t)box->width != to->res->width0 || (uint32_t)box->height != to->res->height0;
+}
+
 static void
 exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 {
@@ -6356,8 +6466,22 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 	uint64_t row = op->u.buffer_texture.bytes_per_row;
 	uint64_t image = op->u.buffer_texture.bytes_per_image != 0 ? op->u.buffer_texture.bytes_per_image :
 	    row * util_format_get_nblocksy(t->format, box.height);
-	uint64_t need = op->u.buffer_texture.offset + image * (uint64_t)box.depth;
-	if (need > b->length + 16) {
+	/* Round 131: Metal's rule (b2l_written_source_bytes): the last row ends where its pixels do. A whole
+	 * bytesPerRow was asked for it, and a copy from a buffer made just large enough was left out without a word:
+	 * a part of a texture that stays as it was. */
+	const uint64_t rows = util_format_get_nblocksy(t->format, box.height);
+	const uint64_t used = (uint64_t)util_format_get_nblocksx(t->format, box.width) * util_format_get_blocksize(t->format);
+	/* (no bytesPerRow at all: every row is read from the first one's place, as it was before this round) */
+	const uint64_t taken = row != 0 ? b2l_written_source_bytes(rows, used, row, image, (uint64_t)box.depth) : used;
+	if (taken == 0 || (row != 0 && row < used) || op->u.buffer_texture.offset + taken > b->length + 16) {
+		static unsigned refused;
+		if (__atomic_add_fetch(&refused, 1, __ATOMIC_RELAXED) <= 8) {
+			b2l_drm_note("mtl M4: a copy between a buffer and a texture left out: %dx%dx%d of %s, %llu bytes a row, "
+			    "%llu an image, from +%llu takes %llu of the buffer's %llu (%s)", box.width, box.height, box.depth,
+			    util_format_short_name(t->format), (unsigned long long)row, (unsigned long long)image,
+			    (unsigned long long)op->u.buffer_texture.offset, (unsigned long long)taken,
+			    (unsigned long long)b->length, op->kind == OP_BUFFER_TO_TEXTURE ? "to the texture" : "to the buffer");
+		}
 		return;
 	}
 	/* the buffer is read or written by the CPU here, through its mapping */
@@ -6368,6 +6492,12 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 	} else if (op->kind == OP_BUFFER_TO_TEXTURE) {
 		cb->dev->pipe->texture_subdata(cb->dev->pipe, t->res, level, PIPE_MAP_WRITE, &box, bytes, (unsigned)row,
 		    (uintptr_t)image);
+		if (t->written != NULL && level == 0 && box.z == 0) {           /* round 131: the same rows, kept */
+			t->replaces++;
+			t->replace_parts += (uint32_t)box.width != t->res->width0 || (uint32_t)box.height != t->res->height0;
+			b2l_written_put(t->written, t->res->width0, t->res->height0, util_format_get_blocksize(t->format),
+			    (uint32_t)box.x, (uint32_t)box.y, (uint32_t)box.width, (uint32_t)box.height, bytes, row);
+		}
 	} else {
 		texture_read_locked(t, &box, level, bytes, row, image);
 	}
@@ -6471,6 +6601,90 @@ slow_draw(const struct encoder_state *st, uint64_t us)
  * the constants their pipeline supplied, the start of every buffer the stage
  * has, its textures.
  */
+/*
+ * Round 131: a texture of the look that has a kept copy of what the CPU wrote (b2l_written.h): read back and
+ * compared, a line. Under dev->lock, as every draw of a command buffer is.
+ */
+static void
+glyph_look_written(struct b2l_mtl_texture *t, unsigned nth, unsigned index)
+{
+	const uint32_t width = t->res->width0, height = t->res->height0;
+	const unsigned pixel = util_format_get_blocksize(t->format);
+	uint8_t *now = calloc((size_t)width * height, pixel);
+	if (now == NULL) {
+		return;
+	}
+	struct pipe_box box;
+	u_box_3d(0, 0, 0, (int)width, (int)height, 1, &box);
+	texture_read_locked(t, &box, 0, now, (uint64_t)width * pixel, 0);
+	struct b2l_written_diff diff;
+	char line[B2L_WRITTEN_LINE];
+	b2l_written_compare(t->written, now, width, height, pixel, &diff);
+	b2l_written_line(line, sizeof(line), &diff, width, height, t->replaces, t->replace_parts);
+	b2l_drm_note("mtl M2: glyph draw %u texture %u: %s", nth, index, line);
+	free(now);
+}
+
+/*
+ * Round 131: the vertex the draw reads first: its start, or what its first index names. -1: not to be read here.
+ */
+static int64_t
+glyph_first_vertex(const struct b2l_mtl_draw *draw)
+{
+	const struct b2l_mtl_buffer *ib = draw->index_buffer;
+	if (ib == NULL) {
+		return draw->start;
+	}
+	const unsigned size = draw->index_type == 1 ? 4 : 2;
+	const uint8_t *base = buffer_cpu(ib);
+	if (base == NULL || draw->index_offset > ib->length || ib->length - draw->index_offset < size) {
+		return -1;
+	}
+	uint32_t index = 0;
+	memcpy(&index, base + draw->index_offset, size);
+	return (int64_t)index + draw->base_vertex;
+}
+
+/*
+ * Round 131: how the pipeline reads its vertex buffers (boot 131's lines had their bytes and not how to read
+ * them: where a glyph's place in the atlas is among them could not be told). Each attribute as its index, its
+ * MTLVertexFormat, its offset and its buffer; each buffer's stride, step function and rate.
+ */
+static void
+glyph_look_layout(const struct b2l_mtl_render_pipeline *p, const struct b2l_mtl_draw *draw, unsigned nth)
+{
+	char line[200];
+	int at = snprintf(line, sizeof(line), "%s, first vertex %lld; attributes (index:format@offset/buffer):",
+	    draw->index_buffer != NULL ? "indexed" : "not indexed", (long long)glyph_first_vertex(draw));
+	for (unsigned i = 0; i < B2L_MTL_MAX_ATTRIBUTES; i++) {
+		if (p->desc.attribute[i].format == 0) {
+			continue;
+		}
+		if (at > (int)sizeof(line) - 40) {
+			b2l_drm_note("mtl M2: glyph draw %u %s", nth, line);
+			at = snprintf(line, sizeof(line), "attributes, more:");
+		}
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " %u:%u@%u/%u", i, p->desc.attribute[i].format,
+		    p->desc.attribute[i].offset, p->desc.attribute[i].buffer);
+	}
+	b2l_drm_note("mtl M2: glyph draw %u %s", nth, line);
+	/* what becomes of the colour the fragment function gives: the letters and their halo differ in nothing else */
+	const struct b2l_mtl_color_desc *c = &p->desc.color[0];
+	b2l_drm_note("mtl M2: glyph draw %u target format %u, %u samples%s, write mask 0x%x, blending %s: colour op %u of "
+	    "factors %u and %u, alpha op %u of factors %u and %u", nth, c->pixel_format, p->desc.sample_count,
+	    p->desc.alpha_to_coverage ? ", alpha to coverage" : "", c->write_mask, c->blend ? "on" : "off", c->rgb_op,
+	    c->src_rgb, c->dst_rgb, c->alpha_op, c->src_alpha, c->dst_alpha);
+	at = snprintf(line, sizeof(line), "vertex buffers (buffer:stride/step/rate):");
+	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+		if (p->desc.layout[i].stride == 0 || at > (int)sizeof(line) - 40) {
+			continue;
+		}
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " %u:%u/%u/%u", i, p->desc.layout[i].stride,
+		    p->desc.layout[i].step_function, p->desc.layout[i].step_rate);
+	}
+	b2l_drm_note("mtl M2: glyph draw %u %s", nth, line);
+}
+
 static void
 glyph_look_stage(const struct encoder_state *st, unsigned s, struct b2l_mtl_function *f, const struct b2l_mtl_draw *draw,
     unsigned nth)
@@ -6496,10 +6710,23 @@ glyph_look_stage(const struct encoder_state *st, unsigned s, struct b2l_mtl_func
 		if (b->bytes == NULL && b->buffer == NULL) {
 			continue;
 		}
-		at = snprintf(line, sizeof(line), "buffer %u, %llu bytes from +%llu%s:", i, (unsigned long long)size,
+		/* Round 131: a buffer read a vertex at a time (MTLVertexStepFunctionPerVertex, 1) is shown from the
+		 * draw's first vertex, and for longer: two of the glyphs' vertices. */
+		const uint32_t stride = s == B2L_MTL_VERTEX && st->pipeline != NULL &&
+		    st->pipeline->desc.layout[i].step_function == 1 ? st->pipeline->desc.layout[i].stride : 0;
+		const int64_t first = stride != 0 ? glyph_first_vertex(draw) : 0;
+		const uint64_t skip = first > 0 ? (uint64_t)first * stride : 0;
+		char from[40] = "";
+		if (bytes != NULL && skip != 0 && skip < size) {
+			bytes += skip;
+			size -= skip;
+			snprintf(from, sizeof(from), ", vertex %lld of %u bytes", (long long)first, stride);
+		}
+		const unsigned words = stride != 0 ? 16 : 12;
+		at = snprintf(line, sizeof(line), "buffer %u, %llu bytes from +%llu%s%s:", i, (unsigned long long)size,
 		    (unsigned long long)(b->bytes != NULL ? 0 : b->offset), b->bytes != NULL ? " (setBytes)" : bytes == NULL ?
-		    " (not readable here)" : "");
-		for (unsigned w = 0; bytes != NULL && w < 12 && 4 * (uint64_t)w + 4 <= size && at < (int)sizeof(line) - 10; w++) {
+		    " (not readable here)" : "", from);
+		for (unsigned w = 0; bytes != NULL && w < words && 4 * (uint64_t)w + 4 <= size && at < (int)sizeof(line) - 10; w++) {
 			uint32_t word;
 			memcpy(&word, bytes + 4 * w, 4);
 			at += snprintf(line + at, sizeof(line) - (size_t)at, " %08x", word);
@@ -6507,12 +6734,16 @@ glyph_look_stage(const struct encoder_state *st, unsigned s, struct b2l_mtl_func
 		b2l_drm_note("mtl M2: glyph draw %u %s %s", nth, s == B2L_MTL_VERTEX ? "vertex" : "fragment", line);
 	}
 	for (unsigned i = 0; i < B2L_MTL_MAX_TEXTURES; i++) {
-		const struct b2l_mtl_texture *t = st->textures[s][i];
+		struct b2l_mtl_texture *t = st->textures[s][i];
 		if (t != NULL) {
-			b2l_drm_note("mtl M2: glyph draw %u %s texture %u: format %u, %ux%u, %u levels, swizzle %08x, usage 0x%x%s%s",
-			    nth, s == B2L_MTL_VERTEX ? "vertex" : "fragment", i, t->desc.pixel_format, t->desc.width, t->desc.height,
-			    t->desc.mip_levels, b2l_mtl_swizzle_over(0, t->desc.swizzle), t->desc.usage,
+			b2l_drm_note("mtl M2: glyph draw %u %s texture %u: format %u, %ux%u, %u levels, swizzle %08x, usage 0x%x, "
+			    "storage %u%s%s%s", nth, s == B2L_MTL_VERTEX ? "vertex" : "fragment", i, t->desc.pixel_format,
+			    t->desc.width, t->desc.height, t->desc.mip_levels, b2l_mtl_swizzle_over(0, t->desc.swizzle),
+			    t->desc.usage, t->desc.storage_mode, t->cpu_tiled ? " (the CPU's, in tiles)" : "",
 			    t->linear_buffer != NULL ? ", on a buffer" : "", st->samplers[s][i] != NULL ? "" : ", no sampler at its index");
+			if (t->written != NULL && s == B2L_MTL_FRAGMENT) {
+				glyph_look_written(t, nth, i);
+			}
 		}
 	}
 }
@@ -6535,6 +6766,7 @@ glyph_look(const struct encoder_state *st, const struct b2l_mtl_draw *draw)
 	}
 	glyph_look_stage(st, B2L_MTL_FRAGMENT, p->fragment, draw, nth);
 	if (p->vertex != NULL) {
+		glyph_look_layout(p, draw, nth);
 		glyph_look_stage(st, B2L_MTL_VERTEX, p->vertex, draw, nth);
 	}
 }
@@ -6626,6 +6858,111 @@ exec_mipmaps(struct b2l_mtl_device *dev, struct b2l_mtl_texture *t, char *first,
 	}
 }
 
+/*
+ * Round 131 (boot 131): one command buffer in sixteen takes the GPU's time a
+ * pass at a time (b2l_pass_clock.h says why and what the lines mean). The
+ * clock is the process's, under the device lock like execute_summary's sums.
+ */
+static struct b2l_pass_clock pass_clock;
+
+struct pass_timing {
+	bool on, open;                  /* this command buffer is a timed one; a pass of it is being drawn */
+	uint64_t waited_us;             /* the waits made here that the end of the command buffer would have made */
+	struct b2l_pass_clock_pass pass;
+};
+
+static void
+pass_timing_say(const char *line)
+{
+	b2l_drm_note("mtl M4: [%d %s] %s", (int)getpid(), getprogname(), line);
+}
+
+static uint64_t
+pass_timing_wait(struct b2l_mtl_device *dev, struct pass_timing *t)
+{
+	const uint64_t t0 = now_us();
+	settle(dev);
+	const uint64_t took = now_us() - t0;
+	t->waited_us += took;
+	return took;
+}
+
+/* Before a pass of a timed command buffer: what is still on its way (copies, blits, compute) is not the pass's. */
+static void
+pass_timing_before(struct b2l_mtl_device *dev, struct pass_timing *t)
+{
+	if (t->on && dev->pending) {
+		b2l_pass_clock_between(&pass_clock, pass_timing_wait(dev, t));
+	}
+}
+
+static void
+pass_timing_begin(struct pass_timing *t, const struct encoder_state *st, const struct b2l_mtl_pass_desc *pass)
+{
+	if (!t->on) {
+		return;
+	}
+	unsigned colours = 0, loads = 0, bits = 0;
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		const struct b2l_mtl_attachment *a = &pass->color[i];
+		if (a->texture != NULL) {
+			colours++;
+			loads += a->load == 1;          /* MTLLoadActionLoad */
+			bits += util_format_get_blocksizebits(a->texture->format);
+		}
+	}
+	b2l_pass_clock_open(&t->pass, st->width, st->height, st->samples, bits, colours, loads,
+	    pass->depth.texture != NULL || pass->stencil.texture != NULL);
+	t->open = true;
+}
+
+/* A draw of the timed pass: its fragment function, and the pixels its scissor and viewport leave it. */
+static void
+pass_timing_draw(struct pass_timing *t, const struct encoder_state *st)
+{
+	if (!t->open || st->pipeline == NULL) {
+		return;
+	}
+	const double x0 = MAX2((double)st->scissor.minx, st->viewport.x), y0 = MAX2((double)st->scissor.miny, st->viewport.y);
+	const double x1 = MIN2(MIN2((double)st->scissor.maxx, st->viewport.x + st->viewport.width), (double)st->width);
+	const double y1 = MIN2(MIN2((double)st->scissor.maxy, st->viewport.y + st->viewport.height), (double)st->height);
+	struct b2l_mtl_function *f = st->pipeline->fragment;
+	b2l_pass_clock_draw(&t->pass, f, f != NULL ? function_name(f) : NULL, f != NULL ? f->instructions : 0,
+	    x1 > x0 && y1 > y0 ? (uint64_t)((x1 - x0) * (y1 - y0)) : 0);
+}
+
+static void
+pass_timing_end(struct b2l_mtl_device *dev, struct pass_timing *t)
+{
+	if (!t->open) {
+		return;
+	}
+	t->open = false;
+	char line[B2L_PASS_CLOCK_LINE];
+	const uint64_t took = pass_timing_wait(dev, t);
+	if (b2l_pass_clock_close(&pass_clock, &t->pass, took, now_us(), line, sizeof(line))) {
+		pass_timing_say(line);
+	}
+}
+
+/* The timed command buffer is done; the table, when it is time for one. */
+static void
+pass_timing_done(struct pass_timing *t, uint64_t encode_us)
+{
+	if (!t->on) {
+		return;
+	}
+	b2l_pass_clock_buffer(&pass_clock, encode_us);
+	if (!b2l_pass_clock_due(&pass_clock, now_us())) {
+		return;
+	}
+	char line[B2L_PASS_CLOCK_LINE];
+	for (unsigned row = 0; b2l_pass_clock_table(&pass_clock, row, line, sizeof(line)); row++) {
+		pass_timing_say(line);
+	}
+	b2l_pass_clock_table_done(&pass_clock);
+}
+
 static int
 cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t why_size)
 {
@@ -6696,16 +7033,22 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	shadows_refresh(dev);
 	const struct b2l_mtl_pass_desc *pass = NULL;    /* the one that is open */
 	dev->gpu_wrote = false;
+	struct pass_timing timing;
+	memset(&timing, 0, sizeof(timing));
+	timing.on = b2l_pass_clock_pick(&pass_clock);   /* round 131 */
 	util_dynarray_foreach(&cb->ops, struct op, op) {
 		struct pipe_box box;
 		switch (op->kind) {
 		case OP_PASS_BEGIN:
+			pass_timing_before(dev, &timing);
 			exec_pass_begin(cb, st, &op->u.pass, first[0] == 0 ? first : NULL, sizeof(first));
 			pass = &op->u.pass;
+			pass_timing_begin(&timing, st, pass);
 			break;
 		case OP_PASS_END:
 			if (pass != NULL) {
 				exec_pass_end(dev, pass);
+				pass_timing_end(dev, &timing);
 				pass = NULL;
 			}
 			st->in_pass = false;
@@ -6728,6 +7071,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			const uint64_t d0 = now_us();
 			glyph_look(st, &op->u.draw);
 			exec_draw(dev, st, &op->u.draw, first, sizeof(first));
+			pass_timing_draw(&timing, st);
 			if (st->pipeline != NULL && (st->pipeline->bind[B2L_MTL_VERTEX].ssbo_written |
 			    st->pipeline->bind[B2L_MTL_FRAGMENT].ssbo_written) != 0) {
 				gpu_wrote_buffer(dev);
@@ -6789,6 +7133,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			    op->u.copy_texture.to_x, op->u.copy_texture.to_y, z, from->res,
 			    texture_level(from, op->u.copy_texture.from_level), &box);
 			shadow_drawn(dev, to->res);
+			written_copied(to, from, &box, op->u.copy_texture.to_x, op->u.copy_texture.to_y);
 			break;
 		}
 		case OP_BUFFER_TO_TEXTURE:
@@ -6812,7 +7157,10 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	}
 	const uint64_t t_wait = now_us();
 	settle(dev);
-	execute_summary(dev, t_wait - t0, now_us() - t_wait, st->draws, util_dynarray_num_elements(&cb->ops, struct op));
+	/* round 131: a timed command buffer's waits at its passes are waits, not encoding */
+	execute_summary(dev, t_wait - t0 - timing.waited_us, now_us() - t_wait + timing.waited_us, st->draws,
+	    util_dynarray_num_elements(&cb->ops, struct op));
+	pass_timing_done(&timing, t_wait - t0 - timing.waited_us);
 	last_done_us = now_us();
 	for (unsigned i = 0; i < linears; i++) {
 		if (linear_written[i]) {
