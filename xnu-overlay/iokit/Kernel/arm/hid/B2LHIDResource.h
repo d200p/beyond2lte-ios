@@ -51,6 +51,7 @@
 #define B2L_HID_RESOURCE_H
 
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOKitKeys.h>          /* the four kIOUserClient... keys */
 #include <IOKit/IOSharedDataQueue.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/OSAtomic.h>

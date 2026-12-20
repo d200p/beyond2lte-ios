@@ -494,6 +494,7 @@ assert "#define B2L_HIDRES_QUEUE            16384u" in res and "IOSharedDataQueu
 for key in ("kIOUserClientDefaultLockingKey, kOSBooleanTrue", "kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanTrue",
             "kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse", "kIOUserClientEntitlementsKey, kOSBooleanFalse"):
     assert key in res, key
+assert "#include <IOKit/IOKitKeys.h>" in res      # where those four are (build 123's first try failed without it)
 # The properties end in a zero byte before they are parsed, the sizes are bounded, and a device that ends lets go first.
 create = res.split("IOHIDResourceDeviceUserClient::create(IOExternalMethodArguments *arguments)")[1].split("\nIOReturn\n")[0]
 assert create.index("length > B2L_HIDRES_PROPERTIES_MAX") < create.index("IOMallocData") < create.index("strnlen(text, (size_t)length) >= length") < create.index("OSUnserializeXML(text, (size_t)length)")
