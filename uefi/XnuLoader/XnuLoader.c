@@ -475,8 +475,13 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * message 1 counted undecryptable. */
                 "b2l_wifi_band=5 "
                 /* Round 103 (the user's request): the Wi-Fi run a minute after
-                 * start instead of 360 s. */
-                "b2l_wifi_defer=60 "
+                 * start instead of 360 s. Round 128 (again the user's): 30 s,
+                 * the least the kernel takes. The wait was for a test window
+                 * that is gone; what is left to keep clear of is the memory
+                 * clock, set at seconds 20 to 28 (a change of it while the
+                 * chip writes into memory was boot 112's suspect), and the
+                 * run begins at second 48. Bluetooth follows Wi-Fi. */
+                "b2l_wifi_defer=30 "
                 /* The rear flashlight (S2MPB02, the S9's chip): boot 100 lit it
                  * (b2l_torch=2); from round 101 the bus and the chip are only
                  * read, so the LED does not light at every boot (B2LTorch.cpp).

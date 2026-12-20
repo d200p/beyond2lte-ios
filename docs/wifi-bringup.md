@@ -1917,3 +1917,19 @@ No name or passphrase appears in the log.
 - A YouTube video brought about 766 MB in two minutes with no error, but
   29,907 of the phone's frames, TCP acknowledgements mostly, were dropped
   because en0's output queue (64) was full. Round 117: 256.
+
+**Round 128: the wait before the run**
+
+- The run began 60 s after `b2l_wifi_diag_start` (second 78 of boots 127
+  and 128). It was 360 s when Wi-Fi was a test that had to keep clear of
+  the Metal tests at start; those are gone. It is 30 s now, the least the
+  kernel takes (`b2l_wifi_defer`).
+- What the run must still keep clear of is the memory clock: the GPU driver
+  asks for its rate at second 20, has the answer at 22 and its table at 28,
+  and nothing after. The run begins at second 48.
+- Seen while measuring, and not changed: from the run's start to the
+  moment iOS has the radio there are 68 s, almost all of them waits left
+  from the modes that looked at each step: 6 s before the firmware is let
+  run ("so these lines reach the disk") and 2 s after each of about 27
+  commands (`wifi_host_poll`), whether or not the chip has answered. A round
+  of its own.
