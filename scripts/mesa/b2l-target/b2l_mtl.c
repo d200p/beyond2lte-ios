@@ -406,6 +406,7 @@ no_fragment(struct b2l_mtl_device *dev)
 	if (dev->no_fs == NULL) {
 		nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, dev->nir_options, "b2l-no-fragment");
 		nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+		b.shader->info.separate_shader = true;  /* round 129: as every shader here, see render_pipeline_new */
 		struct pipe_shader_state state;
 		memset(&state, 0, sizeof(state));
 		state.type = PIPE_SHADER_IR_NIR;
@@ -4476,6 +4477,26 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 	}
 
 	struct pipe_context *pipe = dev->pipe;
+	/*
+	 * Round 129 (boot 129): every shader is a "separate" one. Gallium binds a
+	 * vertex and a fragment shader on their own, and Panfrost joins the two
+	 * (which varying the fragment shader reads from where: pan_linkage) once
+	 * for a vertex shader, the first time it draws, unless either says it may
+	 * meet other partners -- nir's separate_shader, which OpenGL sets for
+	 * separable programs only, since a linked program has shaders of its own.
+	 * Here one vertex shader serves many pipelines (shader_get: the same NIR is
+	 * made once): QuartzCore's plane__vertex went with six fragment shaders
+	 * in boot 129, VectorKit's glyph vertex shader with more than one variant
+	 * of its fragment function. The second partner read its varyings by the
+	 * first one's table; when the first read none there was no table, and the
+	 * GPU reads address 0 then (the likeliest cause of Maps's 29 lost fragment
+	 * jobs, each leaving the rest of the map as it was). The bit is in the
+	 * NIR's identity below, so it is set before the keys.
+	 */
+	vs->info.separate_shader = true;
+	if (fs != NULL) {
+		fs->info.separate_shader = true;
+	}
 	/* M4: the final NIR's identity, outside the lock (a large shader takes
 	 * some milliseconds to serialize). */
 	unsigned char vs_key[20], fs_key[20];

@@ -93,6 +93,9 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_os_mman.py" "$src/src/util/os_mman.h"
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_shader_idvs.py" "$src/src/gallium/drivers/panfrost/pan_shader.c"
 # Uniform buffer 0 is copied into the draw for OpenGL only (boot 127: widgets and Maps black): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_push_ubo.py" "$src/src/gallium/drivers/panfrost/pan_shader.c"
+# A shader's samplers are counted apart from its textures (boot 129: the widgets'
+# shader uses 16 samplers on 4 textures, and every job of theirs failed): see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_pan_sampler_count.py" "$src/src/panfrost/lib/pan_shader.c"
 # Tiler jobs wait for every earlier job (B2L_NO_TILER_BARRIER=1 undoes it): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_jm_barrier.py" "$src/src/gallium/drivers/panfrost/pan_jm.c"
 # A refused IOSurface import returns NULL instead of crashing (boot 58): see the script.

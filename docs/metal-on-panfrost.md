@@ -1351,8 +1351,8 @@ pipeline does pass all three targets' formats and blend states to Gallium
 ### Round 104, a test: uber_fragment without its discards
 
 The translator turns `air.discard_fragment` into `nir_demote`. With the boot
-argument `b2l_nodemote=FUNCTION` (the loader passes `uber_fragment` for this
-round), b2l-metal sets `B2L_AIR_NODEMOTE` before the device opens. The
+argument `b2l_nodemote=FUNCTION` (the loader passed `uber_fragment` from
+round 104 to round 128), b2l-metal sets `B2L_AIR_NODEMOTE` before the device opens. The
 translator then skips that one function's discards, and the translation's
 key gets a salt ("b2l:nodemote"), so neither the memory cache nor the disk
 cache gives back the old translation. If the widgets then show something
@@ -1505,3 +1505,83 @@ themselves: terminusd and fileindexerd four times each, fileproviderd twice,
 spotlightknowledged, contextstored, chronod (once, at second 85) and
 BackgroundShortcutRunner (a call through NULL, not in this tree's code as far
 as the frames say). bluetoothd ran from its start to the shutdown.
+
+## Round 129 (boot 129): two things Panfrost takes from OpenGL
+
+Boot 129 (build 121): no panic, backboardd without one failed job; 223 failed
+fragment jobs, 194 of the widgets' renderer (0x5a and after it 0x5b, no MMU
+fault) and 29 of Maps (a read of address 0, every one). Both come from what a
+Gallium driver may assume of Mesa's OpenGL frontend and not of this one. The
+uniform buffer 0 of round 127 was the first of the kind.
+
+**Samplers are not textures.** OpenGL's samplers are combined: sampler n
+goes with texture n, and Panfrost writes one number into a draw's state for
+both counts, the highest texture the shader uses. Metal numbers them apart.
+RenderBox's `uber_fragment` reads four textures (0 to 3) through sixteen
+samplers, fourteen of them written into the shader (constexpr), numbered up
+to 15; the state said 4 samplers. Of all the pipelines boot 129 logged it is
+the only one with a sampler above its textures, and the only one whose jobs
+failed with 0x5a: always at the first draw of the pass, in the fragment job,
+the address the GPU gave being that draw's tiler job. The hardware checks a
+sampler's number against the state's count; that this is what 0x5a means is
+inferred from this, not read anywhere. The AIR frontend now fills
+`nir_shader::info.samplers_used`, and `patch_pan_sampler_count.py` makes
+Panfrost's sampler count the higher of the two sets.
+
+Ruled out before this was found, each by the log or the code: a uniform
+buffer the shader reads and nobody bound (`bind_stage` binds a stand-in for
+every slot; the empty entries of the table are buffers the fragment shader
+does not read as uniform buffers); a buffer shorter than the shader reads
+(no `constant_short` line); index bounds (computed here); a stale binding
+cache (`unbind_all` clears it); the size of the thread storage (768 threads
+times 23 cores is what Mesa asks for).
+
+**A vertex shader has more than one partner.** Gallium binds the vertex and
+the fragment shader on their own. Panfrost joins them (which varying the
+fragment shader reads from where in the vertex shader's output, the size of
+a vertex's varyings, the two tables of records the GPU reads) the first time
+a vertex shader draws, keeps the result in the vertex shader and uses it for
+every later draw, unless one of the two says it is a "separate" shader
+(`nir_shader::info.separate_shader`). OpenGL sets that for separable
+programs only: a linked program has shader objects of its own, so there the
+first partner is the only one. Here a vertex shader made for one pipeline
+serves every pipeline with the same vertex NIR (M4's sharing): in boot 129
+QuartzCore's `plane__vertex` went with six fragment shaders, a blur's
+vertex shader (`downsample_blur_vert_lph`) with five, and VectorKit's glyph
+vertex shader with more than one variant of its fragment function. The
+second partner then read its varyings by the first one's
+table: the right bytes when both read the same varyings in the same order
+(most of Core Animation, which is why this stayed hidden), other bytes when
+they do not, and no table at all when the first partner read no varying.
+With no table the GPU reads the record at address 0. That this is Maps's
+fault is the likeliest reading, not a thing seen: boot 129's report did not
+look at a draw's varyings. A fragment job that stops there leaves every tile
+after it as it was, which is the map of which only a part follows the
+finger. Every shader made here is now a separate one, set before the
+NIR's identity is taken; Panfrost then joins the two at each draw, as for
+OpenGL's separable programs.
+
+What this may also have been doing: wrong colours or coordinates in any
+pipeline whose vertex shader had met another fragment shader first. Nothing
+of that is claimed fixed until it is seen.
+
+**Round 104's test is off.** `b2l_nodemote=uber_fragment` kept the widgets'
+shader from discarding; the discards were never why nothing was drawn, and
+a widget drawn without them has no shapes.
+
+**What the log says now.** A pipeline with more than one colour attachment
+names each one's format, blend and write mask (the first 8 such pipelines of
+a process). A failed fragment job's report counts, for each kind of draw,
+the varyings that are read from a buffer with no address, and marks a draw
+whose state counts varyings and has no table of them (0x80 in `missing`);
+when the address the GPU gives is a job of the pass it says which, and
+prints that draw's 32 words, its state's 16 and the blend descriptors of
+three colour targets.
+
+**Still open after this round**, in the order to look: whether a colour
+target the pipeline does not write (mask 0) and the shader reads back gets a
+usable conversion (Panfrost leaves the blend descriptor of such a target
+empty; the new lines show whether RenderBox has one); IOSurface's shared
+events, which Maps asks the kernel for once and is refused (`0xe00002c7`;
+this tree's `MTLSharedEvent` signals its listeners itself, so nothing is
+known to wait on it).

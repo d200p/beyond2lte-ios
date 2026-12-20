@@ -7700,6 +7700,14 @@ interface_read:
          c.nir->info.num_images = MAX2(c.nir->info.num_images, r->index + 1);
          BITSET_SET(c.nir->info.images_used, r->index);
          break;
+      case AIR_RESOURCE_SAMPLER:
+         /* Round 129 (boot 129): Metal numbers samplers apart from textures,
+          * and a driver that took the texture count for both (Panfrost, for
+          * OpenGL's combined samplers) told the GPU of 4 samplers where
+          * RenderBox's uber_fragment uses 16. The set holds 32. */
+         if (r->index < 32)
+            BITSET_SET(c.nir->info.samplers_used, r->index);
+         break;
       default:
          break;
       }
