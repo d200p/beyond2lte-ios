@@ -517,7 +517,7 @@ b2l_mali_draw_look(b2l_mali_gpu_read read, void *ctx, const uint32_t *draw, stru
  * `fault`: an address the GPU gave, or 0; the table of the pass that begins
  * nearest below it is named in near_*. */
 #define B2L_MALI_KINDS 8
-struct b2l_mali_pass {
+struct b2l_mali_draws {
 	unsigned draws, kinds, more;
 	struct {
 		struct b2l_mali_look look;
@@ -529,8 +529,8 @@ struct b2l_mali_pass {
 };
 
 static inline void
-b2l_mali_pass_look(b2l_mali_gpu_read read, void *ctx, uint64_t jc, unsigned types, uint64_t fault,
-    struct b2l_mali_pass *p)
+b2l_mali_draws_look(b2l_mali_gpu_read read, void *ctx, uint64_t jc, unsigned types, uint64_t fault,
+    struct b2l_mali_draws *p)
 {
 	static const uint8_t words[] = { B2L_MALI_DRAW_UBOS, 8, 10, B2L_MALI_DRAW_PUSH, B2L_MALI_DRAW_STATE, 16, 18, 20, 22,
 		                         B2L_MALI_DRAW_STORAGE };

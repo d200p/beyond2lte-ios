@@ -1479,7 +1479,7 @@ next boot will settle (`tests/test_ubo_compact.py` runs the renumbering).
 constant buffer with fewer bytes than the shader reads of it at fixed places
 now gets a copy with zeros after them, and says so (`constant_short`).
 
-**What a failed fragment job says now** (`b2l_mali_pass_look`): what the GPU
+**What a failed fragment job says now** (`b2l_mali_draws_look`): what the GPU
 left in the job's header (the first task not done and the address it gives),
 the framebuffer's words and its frame shaders, the local storage, and the
 draws of the pass by kind: how many uniform buffers, textures and samplers

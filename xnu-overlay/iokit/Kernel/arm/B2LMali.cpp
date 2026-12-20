@@ -2519,13 +2519,13 @@ B2LMali::gpuRead(void *owner, uint64_t va, void *to, unsigned bytes)
  * in the chain before it, are counted instead.
  * Round 128: for a fragment job also what the GPU left in its header (where
  * it stopped, and the address it gives), its framebuffer, and the draws of the
- * pass by what their tables hold (b2l_mali_pass_look); `kinds`: each kind on
+ * pass by what their tables hold (b2l_mali_draws_look); `kinds`: each kind on
  * a line of its own (the first two faults of a process). */
 void
 B2LMali::chainNote(uint64_t jc, unsigned slot, bool kinds)
 {
 	struct b2l_mali_chain c;
-	struct b2l_mali_pass p;
+	struct b2l_mali_draws p;
 	const bool fragment = slot == B2L_MALI_SLOT_FRAGMENT;
 	const bool pass = fragment && lastTilerChain != 0 && lastTilerPid == jobPid;
 	const uint64_t chain = pass ? lastTilerChain : jc;
@@ -2562,7 +2562,7 @@ B2LMali::chainNote(uint64_t jc, unsigned slot, bool kinds)
 	if (!kinds) {           /* the walk reads every table of the pass: twice a process is enough */
 		goto job;
 	}
-	b2l_mali_pass_look(gpuRead, this, chain, fragment ? 1u << 7 : 1u << 4 | 1u << 5, fault, &p);
+	b2l_mali_draws_look(gpuRead, this, chain, fragment ? 1u << 7 : 1u << 4 | 1u << 5, fault, &p);
 	char where[72];
 	if (fault == 0) {
 		snprintf(where, sizeof(where), "none given");

@@ -89,7 +89,7 @@ static void chain_test(uint64_t page, uint64_t va) {
  * a texture with its surface and one without. */
 static void look_test(uint64_t page, uint64_t va, uint64_t tables, uint64_t tva) {
  uint32_t *t = (uint32_t *)pa_ptr(tables);
- struct b2l_mali_pass p; struct b2l_mali_look l;
+ struct b2l_mali_draws p; struct b2l_mali_look l;
  memset(t, 0, 4096);
  /* +0: the state */
  t[0] = 0x9000; t[2] = 1 | 2u << 16; t[3] = 4 | 5u << 16; t[4] = 3 | 0xabc00;
@@ -111,28 +111,28 @@ static void look_test(uint64_t page, uint64_t va, uint64_t tables, uint64_t tva)
  assert(l.ubos == 3 && l.textures == 2 && l.samplers == 1 && l.attributes == 4 && l.varyings == 5 && l.program == 0x9000);
  assert(l.ubo_zero == 2 && l.texture_zero == 2 && l.missing == 0);
  /* the fragment side alone: the two tiler jobs, one kind; the address the GPU gave is in the textures */
- b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, tva + 0x224, &p);
+ b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, tva + 0x224, &p);
  assert(p.draws == 2 && p.kinds == 1 && p.more == 0 && p.kind[0].count == 2 && p.kind[0].first == 2);
  assert(p.kind[0].look.ubo_zero == 2 && p.kind[0].look.texture_zero == 2);
  assert(p.near_bytes == 0x24 && p.near_word == 8 && p.near_draw == 2 && p.storage[0] == 6 && p.storage[2] == 0x8000);
  /* in the program: word 0; far from everything: nothing */
- b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0x9010, &p);
+ b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, 0x9010, &p);
  assert(p.near_bytes == 0x10 && p.near_word == 0);
- b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0x40000000, &p);
+ b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, 0x40000000, &p);
  assert(p.near_bytes == ~0ull);
  /* the vertex side, and a second kind: the last tiler job loses its tables */
- b2l_mali_pass_look(chain_read, NULL, va, 1u << 5, 0, &p);
+ b2l_mali_draws_look(chain_read, NULL, va, 1u << 5, 0, &p);
  assert(p.draws == 2 && p.kinds == 1 && p.near_bytes == ~0ull);
  uint32_t *d = (uint32_t *)pa_ptr(page) + 3 * 64 + 32;
  d[6] = d[8] = d[10] = d[28] = 0;
- b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0, &p);
+ b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, 0, &p);
  assert(p.draws == 2 && p.kinds == 2 && p.kind[1].first == 4 && p.kind[1].count == 1);
  assert(p.kind[1].look.missing == (B2L_MALI_NO_UBOS | B2L_MALI_NO_TEXTURES | B2L_MALI_NO_SAMPLERS | B2L_MALI_NO_STORAGE));
  d[14] = 0;
- b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0, &p);
+ b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, 0, &p);
  assert(p.kind[1].look.missing == B2L_MALI_NO_STATE);
  d[14] = 0x30000000;                                                    /* a state that is not there */
- b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0, &p);
+ b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, 0, &p);
  assert(p.kind[1].look.missing == B2L_MALI_UNREADABLE);
  /* more kinds than are kept: counted */
  for (unsigned i = 0; i < 12; i++) {
@@ -142,7 +142,7 @@ static void look_test(uint64_t page, uint64_t va, uint64_t tables, uint64_t tva)
   j[32 + 14] = (uint32_t)(tva + 0x600 + i * 32); t[384 + i * 8] = 0x9000; t[384 + i * 8 + 2] = i + 1;
   j[32 + 10] = 0x1000; j[32 + 28] = 0x1000;
  }
- b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0, &p);
+ b2l_mali_draws_look(chain_read, NULL, va, 1u << 7, 0, &p);
  assert(p.draws == 12 && p.kinds == B2L_MALI_KINDS && p.more == 4 && p.kind[7].look.samplers == 8);
 }
 /* Decode and execute the fragment job as the hardware would. */
