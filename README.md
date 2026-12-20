@@ -1,13 +1,45 @@
 # beyond2lte-ios
 
 Boot Apple's open source XNU kernel on the Samsung Galaxy S10+ SM-G975F
-(`beyond2lte`, abbreviated **B2L**, Exynos 9820).
+(`beyond2lte`, abbreviated **B2L**, Exynos 9820) and, in this fork, on the
+Galaxy S10 SM-G973F (`beyond1lte`), where iOS 27 now runs with graphics on the
+GPU, Wi-Fi, Bluetooth and sound.
 
 The port boots XNU and iOS userspace on the physical device. SpringBoard UI
 has appeared, and all eight CPUs have passed timer and cross-CPU interrupt
 checks. This is an experimental bring-up: UI responsiveness, service stability
 and hardware coverage remain incomplete. An IPSW is needed for iOS userspace,
 but not for a standalone kernel/console boot.
+
+## This fork: the Galaxy S10 (SM-G973F, `beyond1lte`)
+
+This fork carries the port on to the smaller Galaxy S10, which has the same
+Exynos 9820, Mali-G76 MP12 and BCM4375 as the S10+. The work is on the branch
+[`s10-gpu`](https://github.com/d200p/beyond2lte-ios/tree/s10-gpu). The kernel
+is shared; firmware and the BOOT image are built per board
+([beyond1lte](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/beyond1lte.md)). Everything below this section is the S10+
+history the fork started from: where the two differ, this section is the
+current one.
+
+**State on 2026-12-20**, kernel build 122 on the phone. What is said to work
+was seen by the owner on this S10.
+
+| | State | Limits |
+| --- | --- | --- |
+| iOS | iOS 27.2.1 (24B156) runs, with iOS 26.6.2 (23G90) kept beside it; one of the two is chosen from recovery. The phone presents itself as an iPhone17,2. See [iOS 27](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ios27-port.md). | Not activated, no secure element: nothing that needs Apple's identity of the device. |
+| Graphics | iOS draws with Metal on the Mali-G76: this project's Metal layer over Mesa's Panfrost, with Apple's AIR shaders translated to NIR. Lock screen, Home, apps, widgets and the map in Maps are drawn, and the last boot had no GPU fault. See [Metal on Panfrost](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/metal-on-panfrost.md) and [Mesa](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/mesa-panfrost.md). | Glitches in some animations. A frame of the compositor costs 40 to 60 ms of GPU time while something moves, so motion is jerky. Labels in Maps come out wrong. Video in Safari is black above 144p. |
+| Wi-Fi | BCM4375 over PCIe with the vendor's firmware: iOS scans, joins a WPA2 network with its passphrase and has Internet. See [Wi-Fi](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/wifi-bringup.md). | Slow to come up. Many of iOS's requests to the driver are still refused (statistics, power states). |
+| Bluetooth | BCM4375 over the UART with the vendor's firmware: it is in Settings and another phone can pair. See [Bluetooth](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/bluetooth-bringup.md). | No audio or data profile tried. Its button in Control Centre is unreliable. |
+| Audio | Sound plays from the speaker (CS47L93 codec, CS35L40 amplifiers). See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). | Thin sound. The amplifiers' protection firmware is not loaded. No microphones. |
+| Touch, buttons, brightness, torch | Work. See [brightness](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/brightness-bringup.md) and [torch](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/torch-bringup.md). | |
+| USB | A serial console over USB gives the kernel's log live while iOS runs. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). | None of iOS's own USB functions (no Finder, no Xcode). |
+| CarPlay, wireless | iOS says the phone is CarPlay capable and the row is in Settings. The kernel service for the car's touch screen and buttons is written for the next build. See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | Never tried with a car. |
+| Not there | Cellular, GPS, the cameras' sensors, microphones, haptics, system sleep; the App Store and whatever needs FairPlay or activation. | |
+
+Builds run on GitHub Actions: `mesa-panfrost.yml` builds Mesa for iOS, and
+`kernel-diagnostic.yml` runs the host tests, builds the kernel and packages the
+BOOT image. The Wi-Fi and Bluetooth firmware, the board's calibration and every
+file of Apple's stay outside this repository.
 
 ## Boot chain
 
@@ -20,6 +52,9 @@ implementation files are not copied here. The XNU firmware profile omits ACPI
 and selects the XNU loader as its default boot application. U-Boot is not used.
 
 ## Device support and implementation
+
+What follows is the S10+ record; for the S10 see the section above. Cells of
+the table that say **S10** were brought up to date on 2026-12-20.
 
 Current installed checkpoint: **0100**. The owner confirms Settings opens on
 0099;0100 logs verify D94 touch-profile selection. Icons/alert backing and a
@@ -138,7 +173,7 @@ longest gap between swaps.
 | Persistent native-code cache | Verified | Four workers learn eligible executed instructions and commit checked A/B records to a roughly 5.52 GiB SYSTEM cache file. A 1.5 MiB RAM hot window and disk index avoid keeping the whole file in RAM. On the next normal boot, XNU applies matching pages to the HFS root before launchd, archives undo data and reclaims applied cells. This is selective reuse, not a complete offline ARM64e conversion. See [cache lifecycle](docs/native-cache.md). |
 | Display and SpringBoard UI | Partial; Settings opens on0099 | Native QuartzCore software rendering submits IOSurfaces; the B2L framebuffer path copies supported BGRA layers to physical scanout using the CPU. 0092 reaches the lock screen in about90s by owner timing and touch works. The owner reports malformed icons and a black screen after tapping Settings; CoreImage render failures are logged, but causality for the black screen is unresolved. See [CPU presentation](docs/build-0061.md). |
 | Source-image application migration | Blocked: native staging requires APFS | The owned arm64e helper invokes the shipped SystemAppMigrator once;0099 finds50 candidates but installs0. MIStagingManager rejects the HFS volume with error166. A real HFS-compatible staging path and native desired-state handling remain required. |
-| GPU acceleration | Partial: hardware path only | Visible frames still use the CPU path. [0124](docs/build-0124.md) verifies Mali-G76 reset, MMU and job execution under XNU at 156 MHz. Textured, blended multi-layer passes with the project's own shaders work under the recovery kernel. S10 port: Core Animation's render server (backboardd) draws the lock and home screens with Metal over Mesa's Panfrost since boot 82 (M3), slower than its OpenGL ES path for now; see [Metal on Panfrost](docs/metal-on-panfrost.md) and the [translation layer](docs/gpu-translation-layer.md). |
+| GPU acceleration | S10: Metal on Panfrost in use. S10+: hardware path only | S10+: visible frames still use the CPU path. [0124](docs/build-0124.md) verifies Mali-G76 reset, MMU and job execution under XNU at 156 MHz. Textured, blended multi-layer passes with the project's own shaders work under the recovery kernel. S10 port: Core Animation's render server (backboardd) draws the lock and home screens with Metal over Mesa's Panfrost since boot 82 (M3); since then apps and widgets draw with it too (boot 130: no GPU fault; still jerky). See [Metal on Panfrost](docs/metal-on-panfrost.md) and the [translation layer](docs/gpu-translation-layer.md). |
 | Touchscreen | Partial; touch accepted on0092 | Native sec_ts/HSI2C input reaches backboardd, which matches it as the main built-in digitizer. [0089](docs/build-0089.md) fixes current-format child framing. On0092 the owner confirms working touch, and the kernel records down/up events. Settings subsequently produces a black screen; sustained interaction remains unverified. |
 | Physical buttons | Partial | GPIO input becomes HID consumer events for power/volume; Bixby currently maps to Home. The power-off overlay has been observed. Button events do not imply working audio or complete power management. |
 | Kernel and iOS logs | Verified | Framed kernel records persist in a separate 16 MiB SYSTEM tail. Native tracev3, UUIDText, timesync and crash reports can be exported from recovery and decoded offline; redacted/missing strings and uncommitted panic-tail records remain possible. |
@@ -148,9 +183,9 @@ longest gap between swaps.
 | Watchdog service | Partial | IOWatchdog accepts the supported userspace check-ins. Hardware watchdog reset/recovery is not implemented by this service. |
 | Software product identity | Partial: native iPhone artwork profile verified on0098 | `hw.product`/`hw.machine` now advertise `iPhone17,2`; `/buttons/home-button-type=2` selects no physical Home button. Samsung driver matching is retained. Previously, the unknown product fell back to the iPod class. Native MobileGestalt now regenerates phone idiom, subtype2868, scale3 and iPhone16ProMax artwork metadata. The displayed identity still needs runtime confirmation. |
 | System suspend / resume | Not implemented | Deep system sleep is disabled to avoid entering unsupported CPU halt/resume paths. Display blanking and interrupt-driven CPU idle are separate; battery life and sustained thermal behavior are not validated. |
-| WiFi | Bring-up diagnostics; networking unavailable | Recovery identifies BCM4375 on PCIe. XNU powers the chip, trains a Gen1 x1 link, reads its identity, EROM, R4 state and TCM banks, and (S10, boot 68) copies the private firmware to the halted R4's RAM with every word read back, then powers down. Mode 11 (S10 port, boot 70) boots that firmware with the board NVRAM, reads its shared area and console, and halts it again; mode 12 (boots 72, 73) reads the ring layout it prepared for the host. Mode 13 (boot 74) sets up the host side: rings in phone memory, bus mastering, the hostready and control doorbells; the firmware took all six posted buffers from phone memory. Mode 14 (boot 75) sent one ioctl, WLC_GET_MAGIC, and the firmware answered in phone memory (0x14e46c77). Mode 15 (boot 76) read the firmware's "ver" (18.41.117, 2022) and "cur_etheraddr". Mode 16 (boot 77) found the chip already using the attachment's MAC. Mode 17 (boot 78) brought the radio up: WLC_UP answered 0 and the interface event came. Mode 18 runs one passive scan, which only listens, and logs counts, channels and signal levels, never a name or an address. In boot 79 the firmware refused the version-1 escan and said it wants version 2; in boot 80 it took version 2 and refused it as not permitted (BCME_EPERM); boot 81 showed why: only the minimal built-in CLM data and no country. Mode 19 (boot 82) loaded the board's CLM blob from the private attachment as DHD does, and the passive scan heard 2 networks (channels 1 and 58); boot 83 set the country to Italy (accepted) and heard 2 weak networks; mode 20 (boot 84) found 37 channels allowed and the same 2 networks in two passes; mode 21 (boots 90, 91) made one active scan, the first transmission, and heard 4 networks; the firmware has no supplicant of its own (sup_wpa unsupported), so a join needs one on the host; mode 22 switches the association events on and posts the receive path's buffers, sending nothing; mode 23 (next) joins the network a private record names, with the WPA2 4-way handshake in the kernel, sets the keys and checks the data path with a DHCP offer, then leaves. No IRQs or networking for iOS yet. See [Wi-Fi bring-up](docs/wifi-bringup.md). |
-| Bluetooth, cellular and audio | Not validated | No working Bluetooth, modem/call or speaker/microphone path is claimed. Installing an iPhone IPSW or advertising its product identity does not add these hardware drivers. |
-| USB / ADB | Recovery only | Logs and BOOT updates use Android recovery's USB/ADB stack. A working iOS USB gadget/ADB connection is not provided by XNU. |
+| WiFi | S10: works in iOS (mode 26). S10+: bring-up diagnostics only | Recovery identifies BCM4375 on PCIe. XNU powers the chip, trains a Gen1 x1 link, reads its identity, EROM, R4 state and TCM banks, and (S10, boot 68) copies the private firmware to the halted R4's RAM with every word read back, then powers down. Mode 11 (S10 port, boot 70) boots that firmware with the board NVRAM, reads its shared area and console, and halts it again; mode 12 (boots 72, 73) reads the ring layout it prepared for the host. Mode 13 (boot 74) sets up the host side: rings in phone memory, bus mastering, the hostready and control doorbells; the firmware took all six posted buffers from phone memory. Mode 14 (boot 75) sent one ioctl, WLC_GET_MAGIC, and the firmware answered in phone memory (0x14e46c77). Mode 15 (boot 76) read the firmware's "ver" (18.41.117, 2022) and "cur_etheraddr". Mode 16 (boot 77) found the chip already using the attachment's MAC. Mode 17 (boot 78) brought the radio up: WLC_UP answered 0 and the interface event came. Mode 18 runs one passive scan, which only listens, and logs counts, channels and signal levels, never a name or an address. In boot 79 the firmware refused the version-1 escan and said it wants version 2; in boot 80 it took version 2 and refused it as not permitted (BCME_EPERM); boot 81 showed why: only the minimal built-in CLM data and no country. Mode 19 (boot 82) loaded the board's CLM blob from the private attachment as DHD does, and the passive scan heard 2 networks (channels 1 and 58); boot 83 set the country to Italy (accepted) and heard 2 weak networks; mode 20 (boot 84) found 37 channels allowed and the same 2 networks in two passes; mode 21 (boots 90, 91) made one active scan, the first transmission, and heard 4 networks; the firmware has no supplicant of its own (sup_wpa unsupported), so a join needs one on the host; mode 22 switches the association events on and posts the receive path's buffers, sending nothing; mode 23 (next) joins the network a private record names, with the WPA2 4-way handshake in the kernel, sets the keys and checks the data path with a DHCP offer, then leaves. Modes 24 to 26 (S10) gave iOS the network: `wifid`'s requests are answered in the kernel, and a join asked from iOS with a passphrase works. See [Wi-Fi bring-up](docs/wifi-bringup.md). |
+| Bluetooth, cellular and audio | S10: Bluetooth pairs and the speaker plays. Cellular: absent | S10: see the section at the top. No modem/call or microphone path is claimed. Installing an iPhone IPSW or advertising its product identity does not add these hardware drivers. |
+| USB / ADB | Recovery; S10: a serial log console under iOS | Logs and BOOT updates use Android recovery's USB/ADB stack. S10: XNU also offers a serial console over USB with the kernel's log. An iOS USB gadget or ADB connection is not provided by XNU. |
 
 ## Source baseline
 
