@@ -239,7 +239,7 @@ static void b2l_accessibility_before_init(vfs_context_t ctx)
  * The backup's name changes with every set of new values: .b2l-before-corner-v2
  * was for display-corner-radius, .b2l-before-radios-v3 for round 127's
  * Bluetooth address, flash and cameras, .b2l-before-ble-v4 is for round 128's
- * bluetooth-le. Once the backup
+ * bluetooth-le and CarPlay's four (car-integration and the others). Once the backup
  * exists nothing more happens. Returns 0 renamed, EEXIST already done. */
 static const char mg_cache_path[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
 static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-ble-v4.plist";

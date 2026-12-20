@@ -9,6 +9,7 @@ static unsigned boot_lun_properties, secondary_properties;
 static unsigned wifi_firmware_properties;
 static unsigned development_security_properties, wifi_mac_properties, sleep_disabled_properties, wlan_mac_properties, wlan_compatible;
 static unsigned bluetooth_mac_properties, camera_flash_properties, isp_camera_properties, bluetooth_le_properties;
+static unsigned carplay_properties;
 static unsigned cpu_nodes, cpu_ids, product_nodes, manifest_nodes, target_type_properties;
 static uint64_t read64(const unsigned char*p){uint64_t v;memcpy(&v,p,8);return v;}
 static uint32_t read32(const unsigned char *p) { uint32_t n; memcpy(&n,p,4); return n; }
@@ -69,6 +70,13 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
         }
         assert(strcmp(name,"bluetooth-lea2"));   /* LE Audio: this chip has none */
+        /* round 128, wireless CarPlay's first step: what MobileGestalt looks for in /product */
+        if (!strcmp(name,"car-integration") || !strcmp(name,"iap2-protocol-supported") || !strcmp(name,"assistant") ||
+            !strcmp(name,"display-mirroring")) {
+            ++carplay_properties;
+            assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
+        }
+        assert(strcmp(name,"carplay-2") && strcmp(name,"wlan.lowlatency"));  /* not claimed */
         if (!strcmp(name,"flash")) {
             ++camera_flash_properties;
             assert(depth==2 && node_name && !strcmp(node_name,"camera") && !strcmp(parent_path,"/product"));
@@ -155,7 +163,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++memory_map_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product")) {
-        ++product_nodes; assert(nprops==13 && children==1);
+        ++product_nodes; assert(nprops==17 && children==1);
     }
     if(!strcmp(path,"/chosen/manifest-properties")) {
         ++manifest_nodes; assert(nprops==1 && children==0);
@@ -183,9 +191,9 @@ int main(void)
     assert(b2l_build_device_tree(buf,sizeof(buf),&c,&used)==0);
     unsigned nodes=0, props=0;
     assert(decode(buf,used,0,0,&nodes,&props,"")==used);
-    assert(nodes==25 && props>47 && seed_properties==1);
+    assert(nodes==25 && props>51 && seed_properties==1);
     assert(bluetooth_mac_properties==1 && camera_flash_properties==1 && isp_camera_properties==2);
-    assert(bluetooth_le_properties==1);
+    assert(bluetooth_le_properties==1 && carplay_properties==4);
     assert(wlan_mac_properties==1 && wlan_compatible==1);
     assert(memory_map_nodes==1 && defaults_nodes==1 && ctrr_properties==1);
     assert(boot_lun_properties==1 && secondary_properties==1);

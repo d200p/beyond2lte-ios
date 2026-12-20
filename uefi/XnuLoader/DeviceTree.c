@@ -178,6 +178,21 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * CoreBluetooth, showed it crossed out (boot 128). The BCM4375 has low
      * energy (Bluetooth 5.0); bluetooth-lea2, LE Audio, it has not. */
     prop(&w, &product, "bluetooth-le", &one, sizeof(one));
+    /* Round 128, wireless CarPlay, the first step (docs/carplay-wireless.md):
+     * what iOS asks MobileGestalt before it offers CarPlay at all, each the
+     * presence of a property here, as in the iPhone17,2's own /product (boots
+     * 127 and 128 have them among the lookups that found nothing):
+     * car-integration, CarPlay itself (audiomxd asks at start);
+     * iap2-protocol-supported, the accessory protocol the car speaks first,
+     * over Bluetooth; assistant, Siri, which CarPlay will not start without;
+     * display-mirroring, the screen sent to another display, the same path
+     * CarPlay's screen takes and one that can be tried at home.
+     * Not here: carplay-2 (the next generation), the Wi-Fi driver's
+     * wlan.lowlatency (it has no such mode yet). */
+    prop(&w, &product, "car-integration", &one, sizeof(one));
+    prop(&w, &product, "iap2-protocol-supported", &one, sizeof(one));
+    prop(&w, &product, "assistant", &one, sizeof(one));
+    prop(&w, &product, "display-mirroring", &one, sizeof(one));
     /* Round 127: MobileGestalt's camera-flash is whether /product/camera has a
      * "flash" property at all; without it Control Centre offers no Flashlight.
      * (Same node as ios-b1lte's and Scion's hackios-xnu-kernel.) */
