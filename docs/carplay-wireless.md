@@ -77,14 +77,30 @@ work of the programs above.
    there General > CarPlay in Settings, is there Screen Mirroring in Control
    Centre, and what does the log say the programs above look for and do not
    find (`B2L MISS` names the program).
-2. **Mirroring at home**, to an Apple TV, a Mac or a television with
-   AirPlay: the virtual display and the encoder, without a car.
+2. **The encoder and the display without a car.** Screen Recording from
+   Control Centre asks VideoToolbox for an encoder with no network at all:
+   it says whether the software H.264 is taken. Mirroring to an Apple TV, a
+   Mac or a television with AirPlay adds the virtual display, but may stop
+   before it: AirPlay to such receivers has a FairPlay step CarPlay does
+   not have (a car is checked by its own certificate), and FairPlay's
+   kernel driver is one of the things looked for here and not found
+   (`com_apple_driver_FairPlayIOKit`, by `lskdd` again and again).
 3. **A car.** Pairing from Settings > General > CarPlay; how far it gets is
    in the Bluetooth sums and in `B2L MISS`.
 4. **The encoder**, if step 2 shows it is not taken by itself.
 5. **The virtual HID device** in the kernel: a touch screen's reports into
    digitizer events of the car's display.
 6. What the car's side shows that nothing here could foresee.
+
+## Seeing what iOS's own programs say
+
+The kernel's log has what this tree's code says and what the kernel refuses
+(`B2L MISS`). What `carkitd`, `accessoryd`, `airplayd`, `bluetoothd`,
+`videocodecd` and `wifid` say themselves goes to iOS's own log, on the
+phone's disk (`/private/var/db/diagnostics` and `/private/var/db/uuidtext`).
+Round 121 read it once: both folders copied from TWRP, put together as a
+log archive and read with `log show` on the Mac. A CarPlay attempt is read
+that way, by process.
 
 ## Where the facts are from
 
