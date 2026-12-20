@@ -106,6 +106,7 @@ def test_kernel():
 #include <stdarg.h>
 #include <string.h>
 #include "b2l_wifi_crypto.h"
+#include "b2l_wifi_chanspec.h"
 #include "b2l_wifi_phy_data.h"
 #include "wifi_firmware_fixture.h"
 typedef uintptr_t vm_offset_t;

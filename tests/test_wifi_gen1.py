@@ -34,6 +34,7 @@ pre = r'''
 #include <stdarg.h>
 #include <string.h>
 #include "b2l_wifi_crypto.h"
+#include "b2l_wifi_chanspec.h"
 #include "b2l_wifi_phy_data.h"
 #include "wifi_firmware_fixture.h"
 typedef uintptr_t vm_offset_t;
@@ -344,12 +345,14 @@ static void console18(const char *line) {
     tcm11_put(0x2f0110, at + (unsigned)strlen(line));
 }
 static uint8_t mask18[16];
-static const struct { uint8_t bssid[6]; uint16_t chanspec; int16_t rssi; } scan18[5] = {
-    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x01 }, 0x1001, -40 },
-    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x02 }, 0x1006, -67 },
-    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x01 }, 0x1001, -42 },
-    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x03 }, 0xd024, -71 },
-    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x04 }, 0xd095, -80 },
+/* Round 131: the two 5 GHz networks are wide ones, as real ones are: 36 to 48 at 80 MHz (the chanspec's low byte is
+ * 42, the middle) and 149 with 153 at 40 MHz (151). `channel` is the primary one, which is all iOS may be told. */
+static const struct { uint8_t bssid[6]; uint16_t chanspec; int16_t rssi; uint8_t channel; } scan18[5] = {
+    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x01 }, 0x1001, -40, 1 },
+    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x02 }, 0x1006, -67, 6 },
+    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x01 }, 0x1001, -42, 1 },
+    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x03 }, 0xe02a, -71, 36 },
+    { { 0x00, 0x11, 0x22, 0xaa, 0xbb, 0x04 }, 0xd897, -80, 149 },
 };
 static unsigned buffer13(unsigned id) {
     return id <= 2 ? 0x12000 + 0x2000 * (id - 1) : id <= 6 ? EV_BASE + 0x800 * (id - 3) :
@@ -599,7 +602,7 @@ static void iovar15(uint32_t value) {
         assert(count == (mode >= 26 && (j26_lost1 || j26_gone) && j26_joins == 2 ? 0u : 1u));
         unsigned best = 0;
         for (unsigned k = 1; k < 5; k++) {
-            const unsigned ch = scan18[k].chanspec & 0xff, bch = scan18[best].chanspec & 0xff;
+            const unsigned ch = scan18[k].channel, bch = scan18[best].channel;
             const int ok = band23 == 5 ? ch > 14 : band23 == 2 ? ch <= 14 : 1;
             const int bok = band23 == 5 ? bch > 14 : band23 == 2 ? bch <= 14 : 1;
             if ((ok && !bok) || (ok == bok && scan18[k].rssi > scan18[best].rssi)) best = k;
@@ -1015,13 +1018,15 @@ void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigne
     unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len) {
     unsigned k = 0;
     while (k < 5 && (memcmp(bssid, scan18[k].bssid, 6) || rssi != scan18[k].rssi)) k++;   /* one is heard twice */
-    assert(mode >= 26 && k < 5 && ssid_len == 8 && !memcmp(ssid, "ModelNet", 8) && channel == (scan18[k].chanspec & 0xffu));
+    assert(mode >= 26 && k < 5 && ssid_len == 8 && !memcmp(ssid, "ModelNet", 8) && channel == scan18[k].channel);
     assert(rssi == scan18[k].rssi && !beacon && !capability && ies_len == 22 && !memcmp(ies, j23_rsn, 22));
     sta_heard++;
 }
 void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi) {
     assert(mode >= 26 && net_up && !memcmp(bssid, j23_aa, 6) && ssid_len == 8 && !memcmp(ssid, "ModelNet", 8));
-    assert(channel && rssi < 0);
+    unsigned k = 0;
+    while (k < 5 && memcmp(bssid, scan18[k].bssid, 6)) k++;
+    assert(k < 5 && channel == scan18[k].channel && rssi < 0);         /* round 131: its primary channel */
     sta_joined++;
 }
 void b2l_wifi_sta_left(int error) { assert(mode >= 26 && !net_up && sta_left_n < 4); sta_left_err[sta_left_n++] = error; }
@@ -2591,7 +2596,7 @@ int main(void) {
     assert(sta_heard == 5 * 8 && sta_heard_resets == 1 && escans18 == 8);
     assert(strstr(logs, "mode 26: en0 is a Wi-Fi interface (link down); the radio takes iOS's requests now, the private "
         "record's network asked for first\n"));
-    assert(strstr(logs, "mode 26: scan 1 for iOS (active): done; 4 networks (2 on 5 GHz, 4 named, 0 hidden)\n"));
+    assert(strstr(logs, "mode 26: scan 1 for iOS (active): done; 4 networks (2 on 5 GHz, 4 named, 0 hidden, 2 wider than 20 MHz)\n"));
     assert(strstr(logs, "mode 26: join 1 asked by iOS (a passphrase)\n"));
     assert(strstr(logs, "mode 26: the join's active pass: escan finished after about "));
     assert(strstr(logs, "mode 25: en0 is up: the link is iOS's now (shown as Wi-Fi)\n"));

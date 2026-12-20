@@ -81,6 +81,7 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 #include <arm64/b2l_wifi_crypto.h>
+#include <arm64/b2l_wifi_chanspec.h>
 
 #define wlog(...) b2l_early_trace("B2L WIFI: " __VA_ARGS__)
 #define WIFI_FIRMWARE_BYTES 1297036u
@@ -1749,6 +1750,9 @@ struct wifi_scan {
     unsigned named, hidden;             /* mode 21: networks with a name or without (never the name) */
     /* mode 23: the network the private record names, compared in memory */
     unsigned target, target_chanspec, target_rsn_len, directed;  /* directed: asked by name (boot 94) */
+    /* round 131: the target's primary channel (the chanspec's low byte is the middle of a wide network); networks
+     * wider than 20 MHz; results whose own primary-channel byte names another channel than their chanspec */
+    unsigned target_channel, wide, two_minds;
     unsigned compared;                  /* boot 95: networks compared with the record's name, as verdicts */
     int target_rssi;
     uint8_t target_bssid[6], target_rsn[64];
@@ -1837,14 +1841,18 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
         return;
     }
     /* wl_escan_result_t (buflen, version, sync_id, bss_count) then
-     * wl_bss_info_t: BSSID at 8, chanspec at 72, RSSI at 78, little-endian */
+     * wl_bss_info_t: BSSID at 8, chanspec at 72, RSSI at 78, n_cap at 81, ctl_ch at 88, little-endian */
     const uint8_t *e = m + 48, *bi = e + 12;
     if (datalen < 12 + 80 || 72u + datalen > length || (e[10] | e[11] << 8) < 1 || wifi_le32(bi + 4) < 80 ||
         12u + wifi_le32(bi + 4) > datalen) {
         s->malformed++;
         return;
     }
-    const unsigned chanspec = bi[72] | bi[73] << 8, channel = chanspec & 0xffu;
+    const unsigned chanspec = bi[72] | bi[73] << 8;
+    /* Round 131: the primary channel (arm64/b2l_wifi_chanspec.h), which is what iOS asks for and compares with. */
+    const unsigned ctl_ch = wifi_le32(bi + 4) > 88 && bi[81] != 0 ? bi[88] : 0u;
+    const unsigned channel = b2l_wifi_result_channel(chanspec, ctl_ch);
+    if (b2l_wifi_result_channel_differs(chanspec, ctl_ch)) s->two_minds++;
     const int rssi = (int16_t)(bi[78] | bi[79] << 8);
     const char *band = (chanspec & 0xc000u) == 0 ? "2.4" : (chanspec & 0xc000u) == 0xc000u ? "5" : "6";
     unsigned k = 0;
@@ -1856,6 +1864,7 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
         if (bi[18] != 0) s->named++;        /* wl_bss_info_t SSID_len: counted, the name never read */
         else s->hidden++;
         s->networks_5g += band[0] != '2';
+        s->wide += b2l_wifi_chanspec_width(chanspec) > 20;
         if (wifi_join && s->compared < 16) {
             unsigned v[4];
             s->compared++;
@@ -1890,6 +1899,7 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
         s->target_ssid_len = bi[18];
         memcpy(s->target_ssid, bi + 19, bi[18]);
         s->target_chanspec = chanspec;
+        s->target_channel = channel;
         s->target_rssi = rssi;
         s->target_rsn_len = 0;
         memcpy(s->target_bssid, bi + 8, 6);
@@ -2935,7 +2945,7 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     if (wifi_sta_mode) {
         /* Mode 26: the join iOS asked for is done; its answer goes back now, the link served after it. */
         wifi_sta_answered = 1;
-        b2l_wifi_sta_joined(j->aa, s->target_ssid, s->target_ssid_len, s->target_chanspec & 0xffu, s->target_rssi);
+        b2l_wifi_sta_joined(j->aa, s->target_ssid, s->target_ssid_len, s->target_channel, s->target_rssi);
     }
     unsigned ms = 0, reported = 0, idle = 0, sent = 0, unsent = 0, asked = 0, quiet = 0, stuck = 0, step = 0;
     const unsigned rx_start = j->rx_cmplt;
@@ -3093,7 +3103,7 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     }
     /* The network's RSN element, from its beacon or probe response. */
     const uint8_t *ie = s->target_rsn;
-    const unsigned n = s->target_rsn_len, channel = s->target_chanspec & 0xffu;
+    const unsigned n = s->target_rsn_len, channel = s->target_channel;
     unsigned group = 0, ccmp = 0, psk = 0, psk256 = 0, sae = 0, caps = 0;
     const int rsn = n >= 8 && ie[0] == 48 && (ie[2] | ie[3] << 8) == 1;
     if (rsn) {
@@ -3182,7 +3192,7 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     wlog("mode 23: wpaie (our RSN element, %u bytes): status %d\n", j.ie_len, status);
     if (wifi_band_pref)
         wlog("mode 24: band preference b2l_wifi_band=%u: the network chosen is on %s\n", wifi_band_pref,
-            (wifi_band_pref == 5) == ((s->target_chanspec & 0xff) > 14) ? "that band" : "the other band (none heard on it)");
+            (wifi_band_pref == 5) == (s->target_channel > 14) ? "that band" : "the other band (none heard on it)");
     /* Rounds 103-104 set msglevel; the firmware answered -14, then -37: dropped. */
     /* Round 102: boot 101's counters after the join had 4 data frames, all
      * "undecryptable" (likely the network's four copies of message 1); the
@@ -3650,9 +3660,12 @@ wifi_sta_radio(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             }
             scans++;
             if (scans <= 20 || scans % 50 == 0)
-                wlog("mode 26: scan %u for iOS (%s%s): %s; %u networks (%u on 5 GHz, %u named, %u hidden)\n", scans,
-                    (flags & 1u) ? "passive" : "active", name_len ? ", directed" : "", r ? "not done" : "done",
-                    s.networks, s.networks_5g, s.named, s.hidden);
+                wlog("mode 26: scan %u for iOS (%s%s): %s; %u networks (%u on 5 GHz, %u named, %u hidden, %u wider "
+                    "than 20 MHz)\n", scans, (flags & 1u) ? "passive" : "active", name_len ? ", directed" : "",
+                    r ? "not done" : "done", s.networks, s.networks_5g, s.named, s.hidden, s.wide);
+            if (s.two_minds && scans <= 20)
+                wlog("mode 26: scan %u: %u results whose own primary-channel byte names another channel than their "
+                    "chanspec does\n", scans, s.two_minds);
             b2l_wifi_sta_done(r ? WIFI_EIO : 0);
             if (!r && !name_len && wifi_sta_heard_any(regions, info, d2h_mb, last, next, s.networks)) return -1;
         } else if (kind == 2) {
