@@ -6,6 +6,7 @@
  *   - the wait for the chip is longer: here Wi-Fi starts a minute after the kernel, and Bluetooth after Wi-Fi;
  *   - bluetoothd's platform is forced by a table for the build that table was made for (iOS 27 24B119), and for
  *     any other build (this phone has 24B156) by reading the code after the call: see b2l_site_platform().
+ *   - round 130: H4's record gets the function bluetoothd calls when its stack goes down: see h4_init().
  *
  * b2l-bluetool-v4.dylib: stand-in for Apple's BlueTool on the S10 (Bluetooth step 3,
  * docs/bluetooth-plan.md section 6). The kernel (B2LBluetooth.cpp) already powers the
@@ -194,6 +195,51 @@ static bool is_bluetoothd_file(const char *name)
 	return name && !strcmp(name, want);
 }
 
+/* S10 port, round 130: the call bluetoothd makes when its stack goes down and H4's record does not have
+ * (b2l_bt_h4.h): Bluetooth switched off in Settings sent bluetoothd to address 0, and again at every start after
+ * that. The record gets this function, which has nothing to do: the transports that have one only set a flag of
+ * their own there. bluetoothd's image is found by its file name (see B1L-0274 below about image 0), the record in
+ * its writable data, and nothing is written when the record is not found exactly once. */
+#include "b2l_bt_h4.h"
+static volatile int h4_downs;
+
+static int b2l_h4_down(void)
+{
+	int n = ++h4_downs;
+	if (n <= 4) tool_log("bluetoothd (pid %d): the stack goes down (%d); H4 has nothing to do for it", getpid(), n);
+	return 0;
+}
+
+static void h4_init(void)
+{
+	for (uint32_t i = 0, count = _dyld_image_count(); i < count; i++) {
+		if (!is_bluetoothd_file(_dyld_get_image_name(i))) continue;
+		const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(i);
+		if (!mh || mh->magic != MH_MAGIC_64) break;
+		const struct segment_command_64 *text = NULL, *data = NULL;
+		const struct load_command *lc = (const void *)(mh + 1);
+		for (uint32_t c = 0; c < mh->ncmds; c++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
+			if (lc->cmd != LC_SEGMENT_64) continue;
+			const struct segment_command_64 *sg = (const void *)lc;
+			if (!strcmp(sg->segname, "__TEXT")) text = sg;
+			else if (!strcmp(sg->segname, "__DATA") && (sg->initprot & 2)) data = sg;   /* 2: writable */
+		}
+		if (!text || !data) break;
+		uintptr_t base = (uintptr_t)mh, slide = base - (uintptr_t)text->vmaddr;
+		uint64_t *slot = b2l_bt_h4_slot((uint64_t *)(uintptr_t)(data->vmaddr + slide), (size_t)(data->filesize / 8),   /* what the file gives: the record is not in the zero-filled end */
+		    base, base + text->vmsize);
+		if (!slot) {
+			tool_log("bluetoothd (pid %d): no H4 record without a function for the stack going down; nothing changed", getpid());
+			return;
+		}
+		*slot = (uint64_t)((uintptr_t)b2l_h4_down & B2L_BT_H4_ADDRESS);
+		tool_log("bluetoothd (pid %d): H4's record had no function for the stack going down (+%#lx): given one",
+		    getpid(), (unsigned long)((uintptr_t)slot - base));
+		return;
+	}
+	tool_log("bluetoothd (pid %d): its image or its data not found; H4's record left as it is", getpid());
+}
+
 /* B1L-0274: v2 took bluetoothd's header from _dyld_get_image_header(0), probably not bluetoothd once this library is
  * inserted (0273: no "platform ... armed" line, same crash; bluetoothd binds MGIsDeviceOneOfType normally, auth_got). v3 asks dladdr() which image made each call instead. */
 __attribute__((constructor)) static void plat_init(void)
@@ -202,6 +248,7 @@ __attribute__((constructor)) static void plat_init(void)
 	plat_want = (uint32_t)bootarg("b2l_bt_platform", 0x16);
 	os_log(OS_LOG_DEFAULT, "b2l-bluetool v4: in bluetoothd, platform %#x", plat_want);
 	tool_log("v4 in bluetoothd (pid %d), platform %#x", getpid(), plat_want);
+	h4_init();
 }
 
 static bool b2l_MGIsDeviceOneOfType(const void *first, ...)

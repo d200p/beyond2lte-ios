@@ -126,3 +126,20 @@ side is not switched on while its Wi-Fi side comes up (ios-b1lte's order).
 Bringing Bluetooth up first, while Wi-Fi is still off, would have it ready
 at about second 20; that changes the order the chip is powered in and has
 not been tried.
+
+## Round 130 (boot 130): switched off in Settings, the phone went slow and hot
+
+bluetoothd fell at address 0 fourteen times in a row, each time bringing the
+chip up again. When its stack goes down it calls a function of the
+transport's record without looking whether there is one; the record of the
+transport `BT_HCI_TRANSPORT` picks (H4, number 1) has none, the other
+transports' only set a flag. Launchd starts bluetoothd again, it finds
+Bluetooth off, and falls the same way. The library in bluetoothd now gives
+H4's record a function that returns 0, found by the record's shape and not
+by an address (`userspace/b2l_bt_h4.h`, `tests/test_bt_h4.py`); nothing is
+written if no record or more than one has that shape. Boot 129's one fall
+at shutdown was the same call.
+
+Control Centre: iOS's own log has the module "connected, operative" from
+its first opening (2.7 s after it was first asked) until Bluetooth was
+switched off, and flipping every ten seconds after that, with the falls.
