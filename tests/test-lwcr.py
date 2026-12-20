@@ -134,6 +134,7 @@ int b2l_gpu_ui_is_ready(void);int b2l_gpu_ui_is_ready(void){return gpu_ui_ready;
 static int kbd_ready;int b2l_kbd_is_ready(void);int b2l_kbd_is_ready(void){return kbd_ready;}
 static int bt_ready,cam_ready;int b2l_bt_tool_is_ready(void);int b2l_bt_tool_is_ready(void){return bt_ready;}
 int b2l_cam_is_ready(void);int b2l_cam_is_ready(void){return cam_ready;}
+static int vtenc_ready;int b2l_vtenc_is_ready(void);int b2l_vtenc_is_ready(void){return vtenc_ready;}
 static vnode_t proc_getexecutablevnode(proc_t p){(void)p;if(!exe_path)return NULLVP;vnode_refs++;return (vnode_t)&vnode_refs;}
 static int vn_getpath(vnode_t v,char *path,int *length){(void)v;if((int)strlen(exe_path)>=*length)return 63;strcpy(path,exe_path);return 0;}
 static int vnode_put(vnode_t v){(void)v;vnode_refs--;return 0;}
@@ -281,6 +282,16 @@ int main(void){
   exe_path="/usr/libexec/backboardd";gpu_ui_ready=1;assert(POLICY()==(1|2|32));gpu_ui_ready=0;assert(POLICY()==1);
   exe_path="/usr/libexec/cameracaptured";process.setugid=true;assert(POLICY()==0);process.setugid=false;cam_ready=0;
   exe_path=NULL;bt_ready=1;assert(POLICY()==1&&!vnode_refs);bt_ready=0;
+  /* Round 130, videocodecd: its library may be inserted once it is published, and it gets no interposing
+   * (no 64): the library replaces no call. The other programs' libraries do not open it, nor it them. */
+  exe_path="/usr/libexec/videocodecd";assert(POLICY()==1&&!vnode_refs);
+  bt_ready=1;cam_ready=1;assert(POLICY()==1&&!vnode_refs);bt_ready=0;cam_ready=0;
+  vtenc_ready=1;assert(POLICY()==(1|2|32)&&!vnode_refs);
+  exe_path="/usr/libexec/videocodecd2";assert(POLICY()==1);
+  exe_path="/usr/libexec/cameracaptured";assert(POLICY()==1);
+  exe_path="/usr/sbin/bluetoothd";assert(POLICY()==1&&!vnode_refs);
+  exe_path="/usr/libexec/videocodecd";process.setugid=true;assert(POLICY()==0);process.setugid=false;
+  exe_path=NULL;assert(POLICY()==1&&!vnode_refs);vtenc_ready=0;
   reset(fixture0,sizeof(fixture0));in[1]=0;memcpy(memory+0x1000,in,16);assert(b2l_amfi_constraint_syscall(&process,90,0x1000)==EINVAL&&!writes);
   reset(fixture0,sizeof(fixture0));in[1]=UINT64_MAX;memcpy(memory+0x1000,in,16);assert(b2l_amfi_constraint_syscall(&process,90,0x1000)==EFAULT);
   reset(fixture0,sizeof(fixture0));fail_read=1;assert(b2l_amfi_constraint_syscall(&process,90,0x1000)==EFAULT&&!writes);

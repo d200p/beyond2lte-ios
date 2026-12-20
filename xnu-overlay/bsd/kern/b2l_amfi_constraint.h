@@ -86,20 +86,26 @@ b2l_amfi_gpu_ui_process(struct proc *process)
 #include "b2l_device_paths.h"
 extern int b2l_bt_tool_is_ready(void);
 extern int b2l_cam_is_ready(void);
-static bool
-b2l_amfi_device_process(struct proc *process)
+/* Round 130: videocodecd too, for the library that registers the software HEVC
+ * encoder (userspace/b2l-vtenc.c). That one replaces no call, so videocodecd
+ * gets the insertion and not the interposing. The program of the process, or
+ * B2L_DEVICE_NONE when it is none of the list or its library is not there. */
+extern int b2l_vtenc_is_ready(void);
+static int
+b2l_amfi_device_which(struct proc *process)
 {
     char path[64];
     int length = sizeof(path);
-    if (!b2l_bt_tool_is_ready() && !b2l_cam_is_ready()) return false;
+    if (!b2l_bt_tool_is_ready() && !b2l_cam_is_ready() && !b2l_vtenc_is_ready()) return B2L_DEVICE_NONE;
     vnode_t vnode = proc_getexecutablevnode(process);
-    if (vnode == NULLVP) return false;
+    if (vnode == NULLVP) return B2L_DEVICE_NONE;
     int error = vn_getpath(vnode, path, &length);
     vnode_put(vnode);
-    if (error) return false;
+    if (error) return B2L_DEVICE_NONE;
     int which = b2l_device_path(path);
-    return which == B2L_DEVICE_CAMERA ? b2l_cam_is_ready() != 0 :
+    int ready = which == B2L_DEVICE_CAMERA ? b2l_cam_is_ready() : which == B2L_DEVICE_VIDEOCODEC ? b2l_vtenc_is_ready() :
         which != B2L_DEVICE_NONE && b2l_bt_tool_is_ready();
+    return ready ? which : B2L_DEVICE_NONE;
 }
 
 static int
@@ -112,9 +118,12 @@ b2l_amfi_dyld_policy(struct proc *process, user_addr_t argument)
     uint64_t flags = proc_issetugid(process) ? 0 : B2L_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH;
     if (flags && b2l_amfi_gpu_ui_process(process)) {
         flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS | B2L_AMFI_DYLD_OUTPUT_ALLOW_FAILED_INSERTION;
-    } else if (flags && b2l_amfi_device_process(process)) {
-        flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS | B2L_AMFI_DYLD_OUTPUT_ALLOW_FAILED_INSERTION |
-            B2L_AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
+    } else if (flags) {
+        int which = b2l_amfi_device_which(process);
+        if (which != B2L_DEVICE_NONE) {
+            flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS | B2L_AMFI_DYLD_OUTPUT_ALLOW_FAILED_INSERTION;
+            if (which != B2L_DEVICE_VIDEOCODEC) flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
+        }
     }
     return copyout(&flags, args.output, sizeof(flags));
 }

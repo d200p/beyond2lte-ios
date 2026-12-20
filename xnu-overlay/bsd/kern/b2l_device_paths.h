@@ -9,6 +9,7 @@ enum {
 	B2L_DEVICE_BLUETOOTHD,   /* talks H4 to B2LBluetooth's kernel control */
 	B2L_DEVICE_BLUETOOL,     /* Apple's chip bring-up tool: our stand-in answers in its place */
 	B2L_DEVICE_CAMERA,       /* cameracaptured: the camera device and the flashlight */
+	B2L_DEVICE_VIDEOCODEC,   /* round 130: videocodecd, told of iOS's software HEVC encoder (userspace/b2l-vtenc.c) */
 };
 static inline int
 b2l_device_path(const char *path)
@@ -16,6 +17,7 @@ b2l_device_path(const char *path)
 	if (!strcmp(path, "/usr/sbin/bluetoothd")) return B2L_DEVICE_BLUETOOTHD;
 	if (!strcmp(path, "/usr/sbin/BlueTool")) return B2L_DEVICE_BLUETOOL;
 	if (!strcmp(path, "/usr/libexec/cameracaptured")) return B2L_DEVICE_CAMERA;
+	if (!strcmp(path, "/usr/libexec/videocodecd")) return B2L_DEVICE_VIDEOCODEC;
 	return B2L_DEVICE_NONE;
 }
 

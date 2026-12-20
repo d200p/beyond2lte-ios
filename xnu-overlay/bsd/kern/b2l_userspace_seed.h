@@ -137,11 +137,19 @@ const char b2l_kbd_setting[]="";
  *   leaves it out, and bluetoothd is then as it was (it ends without a platform).
  * - the camera and the flashlight (userspace/camera27): cameracaptured;
  *   b2l_cam_ios=0 leaves it out.
+ * - round 130, the software HEVC encoder (userspace/b2l-vtenc.c): videocodecd;
+ *   b2l_vtenc=0 leaves it out, and no 'hvc1' encoder exists then, as before.
  * And the devices those and the audio plug-in talk to (b2l_hakios_dev.h).
  * Like the others, a file whose name carries its hash. */
-static int b2l_bt_tool_ready,b2l_cam_ready;
+static int b2l_bt_tool_ready,b2l_cam_ready,b2l_vtenc_ready;
 int b2l_bt_tool_is_ready(void){return b2l_bt_tool_ready;}
 int b2l_cam_is_ready(void){return b2l_cam_ready;}
+int b2l_vtenc_is_ready(void){return b2l_vtenc_ready;}
+#ifdef B2L_HAS_VTENC_PAYLOAD
+const char b2l_vtenc_setting[]="DYLD_INSERT_LIBRARIES=" B2L_VTENC_LIBRARY;
+#else
+const char b2l_vtenc_setting[]="";
+#endif
 #ifdef B2L_HAS_BT_PAYLOAD
 const char b2l_bt_tool_setting[]="DYLD_INSERT_LIBRARIES=" B2L_BT_TOOL_LIBRARY;
 #else
@@ -176,6 +184,17 @@ static void b2l_devices_publish(vfs_context_t ctx)
         if(!error)error=VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
         if(!error)b2l_cam_ready=1;
         printf("B2L CAMERA SEED: %s publication error=%d bytes=%lu\n",B2L_CAM_LIBRARY,error,(unsigned long)sizeof(b2l_cam_library));
+    }
+#endif
+#ifdef B2L_HAS_VTENC_PAYLOAD
+    int vtenc=1;PE_parse_boot_argn("b2l_vtenc",&vtenc,sizeof(vtenc));
+    if(vtenc==1&&!b2l_vtenc_ready){
+        int error=b2l_apps_directory("/usr/local",ctx);
+        if(!error)error=b2l_apps_directory("/usr/local/lib",ctx);
+        if(!error)error=b2l_apps_publish(B2L_VTENC_LIBRARY,B2L_VTENC_STAGING,b2l_vtenc_library,sizeof(b2l_vtenc_library),0755,ctx);
+        if(!error)error=VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
+        if(!error)b2l_vtenc_ready=1;
+        printf("B2L VTENC SEED: %s publication error=%d bytes=%lu\n",B2L_VTENC_LIBRARY,error,(unsigned long)sizeof(b2l_vtenc_library));
     }
 #endif
 }
@@ -238,6 +257,8 @@ int b2l_bt_tool_is_ready(void){return 0;}
 const char b2l_bt_tool_setting[]="";
 int b2l_cam_is_ready(void){return 0;}
 const char b2l_cam_setting[]="";
+int b2l_vtenc_is_ready(void){return 0;}
+const char b2l_vtenc_setting[]="";
 #endif /* B2L_HAS_GPU_UI_PAYLOAD */
 /* S10 port: Mesa for iOS beside the GPU library (b2l_mesa_seed.h). */
 #if B2L_SEED_APPS || B2L_HAS_GPU_UI_PAYLOAD

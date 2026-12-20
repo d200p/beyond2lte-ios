@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Run the real exec hook that gives bluetoothd, BlueTool and cameracaptured their libraries.
+"""Run the real exec hook that gives bluetoothd, BlueTool, cameracaptured and videocodecd their libraries.
 
 Only the exact programs, only once the library is published; bluetoothd also gets
 its transport and speed; a caller's own value of a setting stays; no room leaves
 the exec as it was; a failing copy is reported; cameracaptured starting again
-and again loses its library until the next boot.
+and again loses its library until the next boot, and so does videocodecd, each
+by its own count.
 """
 from pathlib import Path
 import subprocess, tempfile
@@ -27,7 +28,7 @@ struct image_params {
  char *ip_strings, *ip_endargv, *ip_strendp;
  int ip_argspace, ip_strspace, ip_envc;
 };
-static int bt, cam, add_error, added, traced;
+static int bt, cam, vt, add_error, added, traced;
 static void b2l_early_trace(const char *format, ...) { (void)format; traced++; }
 static int exec_add_user_string(struct image_params *i, const char *s, int seg, int nul) {
  (void)seg; (void)nul; if (add_error) return add_error;
@@ -36,8 +37,10 @@ static int exec_add_user_string(struct image_params *i, const char *s, int seg, 
 }
 int b2l_bt_tool_is_ready(void) { return bt; }
 int b2l_cam_is_ready(void) { return cam; }
+int b2l_vtenc_is_ready(void) { return vt; }
 const char b2l_bt_tool_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-bluetool-test.dylib";
 const char b2l_cam_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-cam-test.dylib";
+const char b2l_vtenc_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-vtenc-test.dylib";
 #include "b2l_exec_devices.h"
 static char area[4096];
 static struct image_params setup(const char *path, const char *env) {
@@ -54,10 +57,12 @@ static int has(struct image_params *i, const char *s) {
 }
 int main(void) {
  const char *btd = "/usr/sbin/bluetoothd", *tool = "/usr/sbin/BlueTool", *camd = "/usr/libexec/cameracaptured";
+ const char *vcd = "/usr/libexec/videocodecd";
  struct image_params i;
  /* nothing published: nothing added, for anyone */
  i = setup(btd, "HOME=/"); assert(!b2l_exec_devices(&i, 8) && !added && i.ip_envc == 1);
  i = setup(camd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
  bt = 1;
  /* bluetoothd: the transport, the speed and the library, in that order */
  i = setup(btd, "HOME=/"); assert(!b2l_exec_devices(&i, 8) && added == 3 && i.ip_envc == 4);
@@ -103,6 +108,28 @@ int main(void) {
  for (int k = 0; k < 20; k++) { now_s += 5; i = setup(camd, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
  now_s += 100000; i = setup(camd, NULL); assert(!b2l_exec_devices(&i, 8) && !added && traced == 1);
  /* and Bluetooth is not concerned */
+ i = setup(tool, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1);
+ /* Round 130, videocodecd: nothing while its library is not published, whatever else is */
+ i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ vt = 1;
+ /* then its own library and nothing of the others; its neighbours by name are other programs */
+ i = setup(vcd, "A=1"); assert(!b2l_exec_devices(&i, 8) && added == 1 && i.ip_envc == 2 && has(&i, b2l_vtenc_setting) &&
+     !has(&i, b2l_cam_setting) && !has(&i, b2l_bt_tool_setting) && !has(&i, "BT_BAUDRATE=115200"));
+ i = setup("/usr/libexec/videocodecd2", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ i = setup("/usr/libexec/videocodec", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ i = setup("/usr/bin/videocodecd", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ /* a caller's own insertion stays, and a 32-bit process is left alone */
+ i = setup(vcd, "DYLD_INSERT_LIBRARIES=/x.dylib"); assert(!b2l_exec_devices(&i, 8) && !added);
+ now_s += 60; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1);   /* that start counted too */
+ now_s += 60; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 4) && !added);
+ /* the camera's guard is off since above; videocodecd has its own: far apart it keeps the library */
+ for (int k = 0; k < 6; k++) { now_s += 60; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ i = setup(camd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ /* it ends and starts again every 2 s (an encoder that takes it down): three more, then none until the next boot */
+ traced = 0;
+ for (int k = 0; k < 3; k++) { now_s += 2; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ for (int k = 0; k < 20; k++) { now_s += 2; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
+ now_s += 100000; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added && traced == 1);
  i = setup(tool, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1);
  puts("exec devices tests passed");
  return 0;
