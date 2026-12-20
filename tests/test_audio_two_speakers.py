@@ -25,6 +25,8 @@ ARM = ROOT / "xnu-overlay/iokit/Kernel/arm"
 kernel = (ARM / "B2LAudio.h").read_text(encoding="utf-8")
 assert "#define B2L_AUD_GAIN            17u" in kernel
 assert 'PE_parse_boot_argn("b2l_audio_top"' in kernel and 'PE_parse_boot_argn("b2l_audio_boost"' in kernel
+# round 131: the top speaker's amplifier plays only when its own trims were applied, as the bottom one's always had to be
+assert "s->amps = top && b2l_aud_top_trimmed ? 3u : 1u;" in kernel and "b2l_aud_top_trimmed = otp[1];" in kernel
 # the check at boot stays silent and from the battery: its own table, not the service's
 assert kernel.count("{ 0x02018, 0x31, 0x01 } };") == 1
 
@@ -150,6 +152,7 @@ static void rdma_at(uint32_t frame) {                       /* where the ABOX sa
  assert(b2l_aud_rpos(abox) == frame);
 }
 static struct b2l_aud_bus bus;
+static bool top_trimmed = true;         /* what amp-otp said of rcv@41 */
 static void boot(void) {
  memset(&b2l_aud_svc, 0, sizeof(b2l_aud_svc)); memset(amps, 0, sizeof(amps)); memset(ring, 0, sizeof(ring));
  memset(pins, 0, sizeof(pins)); scl = sda_master = true; slave_low = false; state = IDLE; logged[0] = 0;
@@ -159,6 +162,7 @@ static void boot(void) {
   *amp_reg(&amps[a], 0x02024) = 0x10; *amp_reg(&amps[a], 0x03804) = 1;
  }
  rdma_at(100);
+ b2l_aud_top_trimmed = top_trimmed;
  assert(b2l_aud_svc_start(&bus, abox, ring));
 }
 static void play(int16_t bottom, int16_t top, unsigned frames) {
@@ -268,6 +272,16 @@ int main(void) {
  assert(strstr(logged, "ios-play amp=on amps=1 boost=0 vol=7d0"));
  arg_max = 900; boot(); assert(s->max_below == 816);
  arg_top = arg_boost = arg_max = ~0u;
+
+ /* ---- round 131: an amplifier without its trims plays nothing; the bottom one is as it was ---- */
+ top_trimmed = false;
+ boot();
+ assert(s->amps == 1 && s->boost && s->max_below == 0);
+ play(1000, -2000, 64); steps(3);
+ assert(s->amp_on && is_up(0) && (amp_get(0, 0x02018) & 0x31) == 0x21 && !s->top_on);
+ assert(!is_up(1) && amps[1].writes == 0);
+ for (unsigned i = 0; i < B2L_AUD_RING_FRAMES; i++) assert(ring[4 * i] == 0);
+ top_trimmed = true;
 
  /* ---- the board's settings and the gain ---- */
  boot();

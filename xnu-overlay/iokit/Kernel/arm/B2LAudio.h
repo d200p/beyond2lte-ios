@@ -933,6 +933,11 @@ static void b2l_aud_svc_thread(void *, wait_result_t)
     for (;;) { IOSleep(10); b2l_aud_svc_step(&b2l_aud_svc); }
 }
 #endif
+/* S10 port, round 131: rcv@41 has its own trims (amp-otp ... result=ok). bot@40 never played without its own (A5's
+ * beep and A6 both ask for them); round 130 gave the top speaker's amplifier the boost and Android's gain without
+ * asking the same of it. They were there at every boot read so far; an amplifier without them plays nothing here.
+ * Set before the service starts. */
+static bool b2l_aud_top_trimmed;
 /* Hand the running path (ring silent, bot@40 in standby out of reset) to the service; false if it cannot start. */
 static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, int32_t *ring)
 {
@@ -944,7 +949,7 @@ static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, 
     PE_parse_boot_argn("b2l_audio_top", &top, sizeof(top));
     PE_parse_boot_argn("b2l_audio_boost", &boost, sizeof(boost));
     s->max_below = max > 816 ? 816 : max;
-    s->amps = top ? 3u : 1u; s->boost = boost != 0;
+    s->amps = top && b2l_aud_top_trimmed ? 3u : 1u; s->boost = boost != 0;
     s->bus = *b; s->x = x; s->ring = ring; s->tick = 1;
     const uint32_t r = b2l_aud_rpos(x);
     s->zpos = r < B2L_AUD_RING_FRAMES ? r : 0;
@@ -1074,7 +1079,8 @@ static bool b2l_audio_uaif1(struct b2l_aud_bus *b, const struct b2l_aud_abox *ab
         b2l_diag_record("B2L AUDIO: ios-ready /dev/hakios-audio -> rdma0 ring_pa=%08x (%u frames) uaif1 6.144 MHz, bot@40 standby, max=-%u/8 dB, rpos=%u\n",
             (uint32_t)path.pa, B2L_AUD_RING_FRAMES, b2l_aud_svc.max_below, b2l_aud_rpos(x));
         b2l_diag_record("B2L AUDIO: ios-speakers bottom (bot@40, slot 1)%s, boost %s, PCM gain %u.5 dB at most\n",
-            (b2l_aud_svc.amps & 2u) ? " and top (rcv@41, slot 0)" : " alone (b2l_audio_top=0)", b2l_aud_svc.boost ? "on" : "off",
+            (b2l_aud_svc.amps & 2u) ? " and top (rcv@41, slot 0)" : b2l_aud_top_trimmed ? " alone (b2l_audio_top=0)" :
+            " alone (rcv@41 has not its trims)", b2l_aud_svc.boost ? "on" : "off",
             B2L_AUD_GAIN);
     }
 
@@ -1153,6 +1159,7 @@ static void b2l_audio_amps(volatile uint8_t *p1, uint32_t level, const struct b2
         bool otp[2] = { false, false };
         const bool r0 = b2l_audio_amp_prep(&bus, 0, rev[0], &otp[0]);
         const bool r1 = b2l_audio_amp_prep(&bus, 1, rev[1], &otp[1]);
+        b2l_aud_top_trimmed = otp[1];   /* S10 port, round 131: the top speaker's amplifier plays only with its trims */
         if (level >= 5) {
             if (level >= 6 && !otp[0]) b2l_diag_record("B2L AUDIO: beep skipped (amp-otp bot@40 not ok)\n");
             if (r0 && r1) kept = b2l_audio_uaif1(&bus, ab, pmu, level >= 6 && otp[0], level >= 7);

@@ -521,13 +521,16 @@ b2l_surface_layout(B2LSurface *s, OSDictionary *props)
  * a small video and a large one of the same format are two lines, a format
  * only the large one has is its own. Two creations at once may say a line
  * twice or miss one; nothing else depends on the table.
+ * Round 131: a surface that was not made is said too, but eight times a
+ * format at most (a caller that asks again and again would be the whole log),
+ * and its size is no measure for the ones that are made.
  */
 static void
 b2l_surface_census(const B2LSurface *s, IOReturn ret)
 {
 	static struct {
 		volatile UInt32 format;
-		UInt32 count;
+		UInt32 count, made, refused;
 		uint64_t area;
 	} seen[32];
 	const UInt32 format = s->pixelFormat != 0 ? s->pixelFormat : 1;
@@ -540,11 +543,14 @@ b2l_surface_census(const B2LSurface *s, IOReturn ret)
 		if (seen[i].format != format) {
 			continue;
 		}
-		UInt32 count = ++seen[i].count;
-		if (count != 1 && area < seen[i].area * 4 && ret == kIOReturnSuccess) {
+		UInt32 count = ++seen[i].count, refused = 0;
+		if (ret != kIOReturnSuccess) {
+			if ((refused = ++seen[i].refused) > 8) {
+				return;
+			}
+		} else if (seen[i].made++ != 0 && (area == 0 || area < seen[i].area * 4)) {
 			return;
-		}
-		if (area > seen[i].area) {
+		} else if (area > seen[i].area) {
 			seen[i].area = area;
 		}
 		char name[5];
@@ -556,7 +562,8 @@ b2l_surface_census(const B2LSurface *s, IOReturn ret)
 		b2l_diag_record("B2L SURF FORMAT: '%s' (0x%08x) %ux%u, %u planes, %u bytes a row, %u KiB, by %s[%d]; "
 		    "%u of this format so far%s\n", name, s->pixelFormat, s->width, s->height, s->planeCount,
 		    s->bytesPerRow, s->allocSize >> 10, s->creator, proc_selfpid(), count,
-		    ret == kIOReturnSuccess ? "" : ": NOT MADE, its description refused");
+		    ret == kIOReturnSuccess ? "" : refused < 8 ? ": NOT MADE, its description refused" :
+		    ": NOT MADE, its description refused (the eighth of this format: no more are said)");
 		return;
 	}
 }
