@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * From malthiscode/ios-b1lte (branch ios-27, commit 8063f4d, drivers/audio/B2LAudio.h, BSD-2-Clause), the same
- * phone, unchanged but for where b2l_soc.h is included from ("S10 port"). Here it is part of B2LSound.cpp, whose
+ * phone, unchanged but for what is marked "S10 port" (where b2l_soc.h is included from, round 127's analog gain).
+ * Here it is part of B2LSound.cpp, whose
  * thread calls b2l_audio_probe() once.
  *
  * B2L audio, called once from B2LCPU's coordinator thread right after b2l_gpu_probe().
@@ -429,6 +430,30 @@ static unsigned b2l_audio_amp_otp(struct b2l_aud_bus *b, uint8_t addr, uint32_t 
     return r;
 }
 
+/* S10 port, round 127 (boot 127: "the sound is there, but of low quality"): the analog gain of the PCM path.
+ * Nobody set it, so it stayed at what the chip starts with. cs35l41.c: AMP_GAIN_CTRL, PCM gain in bits 9:5, code n
+ * is n + 0.5 dB, up to 20; Android uses 17 on this speaker, with the boost converter giving the amplifier up to
+ * 11 V and the protection firmware watching. Here the boost is off and the amplifier has the battery's voltage,
+ * about 3.8 V: taking full scale at 0 dB as 1 V rms (1.41 V peak), full scale under the ceiling of -6 dB may have
+ * 13.5 dB (3.4 V peak) before its tops are cut. The gain is only ever turned down: a chip that starts lower than
+ * this keeps its own. b2l_audio_gain=0..20 for another limit, above 20 (say 99) to leave the register alone. */
+#define B2L_CS_AMP_GAIN         0x06c04u
+#define B2L_AUD_GAIN            13u
+static unsigned b2l_audio_amp_gain(struct b2l_aud_bus *b, unsigned a)
+{
+    const uint8_t addr = (uint8_t)(0x40 + a);
+    uint32_t limit = B2L_AUD_GAIN, v = 0, after = 0;
+    PE_parse_boot_argn("b2l_audio_gain", &limit, sizeof(limit));
+    if (b2l_aud_read32(b, addr, B2L_CS_AMP_GAIN, &v)) return 2;
+    const uint32_t start = (v >> 5) & 0x1fu;
+    unsigned r = 0;
+    if (limit <= 20 && start > limit) r = b2l_aud_upd(b, addr, B2L_CS_AMP_GAIN, 0x1fu << 5, limit << 5, nullptr);
+    if (b2l_aud_read32(b, addr, B2L_CS_AMP_GAIN, &after)) r = 2;
+    b2l_diag_record("B2L AUDIO: amp-gain %s 06c04:%08x>%08x: the chip starts at %u.5 dB, now %u.5 dB%s\n", b2l_aud_name[a],
+        v, after, start, (after >> 5) & 0x1fu, r ? " | FAILED" : "");
+    return r;
+}
+
 /* ---- A3: amplifier set-up, output stage and boost kept off, volume muted ---- */
 static bool b2l_audio_amp_prep(struct b2l_aud_bus *b, unsigned a, uint32_t rev, bool *otp_ok)
 {
@@ -484,6 +509,7 @@ static bool b2l_audio_amp_prep(struct b2l_aud_bus *b, unsigned a, uint32_t rev, 
         unsigned r = b2l_aud_upd(b, addr, prep[i][0], prep[i][1], prep[i][2], &t);
         bad |= r == 2 ? 0x100 : r;
     }
+    if (!(bad & 0x100) && b2l_audio_amp_gain(b, a) == 2) bad |= 0x100;      /* S10 port, round 127 */
     /* set_sysclk order: open loop, REFCLK_FREQ, disable, source SCLK, closed loop, enable. */
     uint32_t pll0 = 0, pll1 = 0;
     if (!(bad & 0x100) && !b2l_aud_read32(b, addr, B2L_CS_PLL_CLK_CTRL, &pll0)) {

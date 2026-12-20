@@ -356,7 +356,7 @@ before (Mesa's run 6 minutes, of which the tools 28 s and not 523).
 
 Boot 126 compiled every shader again (`fixed_frag_lph_cpf`: 17.2 s of those 33). Weather was
 open and presenting at second 168; AegirPoster ended once, by SIGTERM. The GPU's job faults are
-those of boot 124, sixteen lines in both: `INSTR_TYPE_MISMATCH` (0x5a), `INSTR_OPERAND_FAULT`
+those of boot 124, sixteen lines in both: address out of range (0x5a), imprecise fault
 (0x5b) and translation faults at address 0, from shaders not looked at yet. The big cluster
 reaches 84-87 C under the boot's load and steps down to 1820 and 1560 MHz, as before.
 
@@ -430,7 +430,7 @@ What the log says:
 - **Maps.** The probes of round 125 read the resolve texture: all zero in the
   middle, one corner drawn. That is what a fragment job that faults after its
   first tiles leaves. The kernel logs the first 16 job faults of a boot (all in
-  the first minute: `INSTR_TYPE_MISMATCH`, `INSTR_OPERAND_FAULT`, translation
+  the first minute: 0x5a (address out of range), 0x5b (imprecise fault), translation
   faults at 0), counts the rest without ever printing the count, and resets the
   GPU at each.
 - **Freeform.** PencilKit's `sixChannelBlend` pipeline is refused: "an
@@ -560,3 +560,31 @@ the PHY mode 10).
 `tests/test_surface_properties.py`'s second part had not compiled since the
 planes of round 117 were added; it does again. None of this part has been
 compiled by the real toolchain or run on the phone either.
+
+## Round 127: what boot 127 showed
+
+Boot 127 (build 119) ran 90 minutes without a panic. The user's list, and
+what was found:
+
+| Seen | Cause | Where |
+| --- | --- | --- |
+| Bluetooth missing in Settings | no address in the device tree | `docs/bluetooth-bringup.md` |
+| Camera missing on the Home Screen, Flashlight in Control Centre | no camera nodes in the device tree | `docs/torch-bringup.md` |
+| the sound is of low quality | very likely the amplifier's analog gain, never set | `docs/audio-bringup.md` |
+| widgets and Maps black | Metal's buffer 0 taken for OpenGL's uniforms | `docs/metal-on-panfrost.md` |
+| GPU memory full after an hour | handlers past the 32nd dropped | the same |
+
+chronod (the widgets) also had IOSurface method 11 refused more than a
+hundred times: an empty key is `IOSurfaceRemoveAllValues`, which keeps the
+surface's name and its creation properties. It is done now
+(`tests/test_surface_properties.py`).
+
+Correction: 0x5a and 0x5b were named wrongly above until this round. Linux's
+table for this GPU has 0x5a as an address out of range and 0x5b as an
+imprecise fault.
+
+Still open from that log: cameracaptured ends when the front camera is
+chosen (its PrimaryScaler output has no pixel format); terminusd,
+fileindexerd, spotlightknowledged and fileproviderd end now and then;
+callservicesd and contextstored once, asking for the display before it was
+there; lskdd is started again and again.

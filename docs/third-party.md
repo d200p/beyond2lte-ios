@@ -16,6 +16,11 @@ two-plane YCbCr formats read a surface) follows what Scion measured on Apple
 GPUs and wrote down in the comment of its `mali-metal/src/ycbcr.h` (MIT, in
 ios-b1lte's `gpu/scion27`); the arithmetic and the code are this tree's.
 
+Likewise facts only: that iOS looks for a `flash` property in `/product/camera`
+and for `camera-front` and `camera-rear` in `/arm-io/isp` (round 127,
+`uefi/XnuLoader/DeviceTree.c`) is in ios-b1lte's and Scion's device trees;
+what each one is for was read here in MobileGestalt's logic.
+
 What this tree changed in them is marked "S10 port" in the files. The designs
 of `xnu-overlay/bsd/kern/b2l_exec_devices.h` and `b2l_hakios_dev.h` follow
 ios-b1lte's `b2l_exec_bluetooth.h`, `b2l_exec_camera.h` and

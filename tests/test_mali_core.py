@@ -53,6 +53,37 @@ static int gpu_write32(uint64_t va, uint32_t v) {
  uint64_t pa; if (!walk(va, &pa, 1)) return 0;
  memcpy(pa_ptr(pa), &v, 4); return 1;
 }
+static int chain_read(void *ctx, uint64_t va, void *p, unsigned n) { (void)ctx; return gpu_read(va, p, n); }
+/* Round 127: a chain as Panfrost makes it, with the second draw broken as boot 127's were. */
+static void chain_job(uint64_t page, unsigned at, unsigned type, uint32_t status, uint64_t next, uint64_t ubos, uint64_t push) {
+ uint32_t *j = (uint32_t *)pa_ptr(page) + at / 4, *d = j + (type == 7 ? 32 : 16);
+ memset(j, 0, 256);
+ j[0] = status; j[2] = 0x8; j[4] = 1 | type << 1 | 1u << 16; j[6] = (uint32_t)next; j[7] = (uint32_t)(next >> 32);
+ if (type != 2) { d[6] = (uint32_t)ubos; d[7] = (uint32_t)(ubos >> 32); d[12] = (uint32_t)push; d[14] = 0x7000; }
+}
+static void chain_test(uint64_t page, uint64_t va) {
+ struct b2l_mali_chain c;
+ chain_job(page, 0x000, 2, 1, va + 0x100, 0, 0);                       /* write value: no draw */
+ chain_job(page, 0x100, 5, 1, va + 0x200, 0x1200345000ull, 0x5000);    /* vertex */
+ chain_job(page, 0x200, 7, 1, va + 0x300, 0x1200345000ull, 0x5000);    /* tiler */
+ chain_job(page, 0x300, 5, 0x5a, va + 0x400, 0, 0);                    /* no tables: the one that fails */
+ chain_job(page, 0x400, 7, 0, 0, 0x6000, 0);                           /* never ran */
+ b2l_mali_chain_walk(chain_read, NULL, va, &c);
+ assert(c.jobs == 5 && c.draws == 4 && c.no_ubos == 1 && c.no_push == 2 && c.no_state == 0);
+ assert(c.found && c.position == 4 && c.type == 5 && c.status == 0x5a && c.va == va + 0x300 && c.fault == 8 && c.has_draw);
+ assert(b2l_mali_draw_pointer(c.draw, B2L_MALI_DRAW_UBOS) == 0 && b2l_mali_draw_pointer(c.draw, B2L_MALI_DRAW_STATE) == 0x7000);
+ chain_job(page, 0x300, 5, 1, va + 0x400, 0x1200345000ull, 0x5000);
+ b2l_mali_chain_walk(chain_read, NULL, va, &c);
+ assert(c.position == 5 && c.type == 7 && b2l_mali_draw_pointer(c.draw, B2L_MALI_DRAW_UBOS) == 0x6000);
+ chain_job(page, 0x400, 7, 1, 0, 0x6000, 0x5000);
+ b2l_mali_chain_walk(chain_read, NULL, va, &c);
+ assert(!c.found && c.jobs == 5 && !c.no_ubos && !c.no_push);
+ chain_job(page, 0x400, 7, 1, va, 0x6000, 0x5000);                     /* a chain that bites its tail ends */
+ b2l_mali_chain_walk(chain_read, NULL, va, &c);
+ assert(c.jobs == 2048 && !c.found);
+ b2l_mali_chain_walk(chain_read, NULL, 0x30000000, &c);                /* not there at all */
+ assert(!c.jobs && !c.found);
+}
 /* Decode and execute the fragment job as the hardware would. */
 static int execute(uint64_t job_va) {
  uint32_t job[12], fbd[16], rtd[16];
@@ -238,6 +269,8 @@ int main(void) {
  /* The tail of the last page lies beyond the surface and stays untouched. */
  { uint32_t v; assert(gpu_read(RT + S * H, &v, 4)); assert(v == 0x5aa55aa5); }
  assert(g.jobs == 1);
+
+ { uint64_t chain = pa_alloc(1); assert(b2l_mali_pt_map(&pt, JOB + 0x1000, chain)); chain_test(chain, JOB + 0x1000); }
 
  /* A job that reads an unmapped address reports the JS_STATUS fault. */
  assert(b2l_mali_run_job(&io, B2L_MALI_SLOT_FRAGMENT, 0x30000000, 1000) == 0x42);

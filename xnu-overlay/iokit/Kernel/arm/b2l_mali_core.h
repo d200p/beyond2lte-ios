@@ -355,6 +355,76 @@ b2l_mali_pt_map_code(struct b2l_mali_pt *pt, uint64_t va, uint64_t pa)
 	return b2l_mali_pt_map_flags(pt, va, pa, B2L_MALI_PT_PAGE & ~B2L_MALI_PT_EXECUTE);
 }
 
+/*
+ * Round 127: which job of a chain failed, and what its draw points at.
+ *
+ * Boot 127 had 1233 failed jobs and the log said only the chain's address and
+ * the address the GPU could not read; that the draws had no table of uniform
+ * buffers was found by reading Panfrost's machine code. Job header and draw
+ * descriptor as in Mesa's src/panfrost/lib/genxml/v7.xml (MIT): a vertex
+ * (compute) job's draw is 64 bytes in, a tiler job's 128.
+ */
+typedef int (*b2l_mali_gpu_read)(void *ctx, uint64_t va, void *to, unsigned bytes);
+
+struct b2l_mali_chain {
+	unsigned jobs, draws;
+	unsigned no_ubos, no_push, no_state;    /* draws whose pointer is 0 */
+	int found;                              /* a job that is not done, the first one: */
+	unsigned position, type;                /* from 1 */
+	uint32_t status;
+	uint64_t va, fault;
+	uint32_t draw[32];                      /* type 4, 5 or 7 */
+	int has_draw;
+};
+
+static inline uint64_t
+b2l_mali_draw_pointer(const uint32_t *draw, unsigned word)
+{
+	return (uint64_t)draw[word] | (uint64_t)draw[word + 1] << 32;
+}
+
+#define B2L_MALI_DRAW_UBOS     6
+#define B2L_MALI_DRAW_PUSH     12
+#define B2L_MALI_DRAW_STATE    14
+#define B2L_MALI_DRAW_STORAGE  28
+
+static inline void
+b2l_mali_chain_walk(b2l_mali_gpu_read read, void *ctx, uint64_t jc, struct b2l_mali_chain *c)
+{
+	uint32_t h[8], draw[32];
+	unsigned i;
+
+	for (i = 0; i < sizeof(*c); i++) {
+		((uint8_t *)c)[i] = 0;
+	}
+	while (jc != 0 && c->jobs < 2048 && read(ctx, jc, h, sizeof(h))) {
+		const unsigned type = h[4] >> 1 & 0x7f;
+		const int drawing = (type == 4 || type == 5 || type == 7) &&
+		    read(ctx, jc + (type == 7 ? 128 : 64), draw, sizeof(draw));
+
+		c->jobs++;
+		if (drawing) {
+			c->draws++;
+			c->no_ubos += b2l_mali_draw_pointer(draw, B2L_MALI_DRAW_UBOS) == 0;
+			c->no_push += b2l_mali_draw_pointer(draw, B2L_MALI_DRAW_PUSH) == 0;
+			c->no_state += b2l_mali_draw_pointer(draw, B2L_MALI_DRAW_STATE) == 0;
+		}
+		if (!c->found && h[0] != 1) {        /* 1: done */
+			c->found = 1;
+			c->position = c->jobs;
+			c->type = type;
+			c->status = h[0];
+			c->va = jc;
+			c->fault = (uint64_t)h[2] | (uint64_t)h[3] << 32;
+			c->has_draw = drawing;
+			for (i = 0; drawing && i < 32; i++) {
+				c->draw[i] = draw[i];
+			}
+		}
+		jc = (uint64_t)h[6] | (uint64_t)h[7] << 32;
+	}
+}
+
 /* Register access and bounded wait, supplied by the caller. */
 struct b2l_mali_io {
 	void *ctx;

@@ -97,3 +97,13 @@ camera device whose `TorchLevel` is written, in thousandths, to
 `b2l_torch_set()`. The most iOS can ask for is `b2l_torch_code` (default 3,
 60 mA), and the light stays off above 45 C as before. Not tried on the phone
 yet.
+
+## Round 127 (boot 127): no button to press
+
+The light was ready, but Control Centre did not offer Flashlight.
+MobileGestalt's `camera-flash` is whether `/product/camera` has a `flash`
+property, and there was no such node. `XnuLoader/DeviceTree.c` now makes it
+(as ios-b1lte and Scion do), and an `/arm-io/isp` node with `camera-front`
+and `camera-rear`, from which iOS 27 takes `still-camera`: the Camera app's
+icon is on the Home Screen only with that. Both cameras still show the test
+pattern. The button itself has not been tried yet.

@@ -1205,6 +1205,29 @@ actuator_write(const int16_t *samples, UInt32 frames)
 	}
 }
 
+/* S10 port, round 127: the speaker's samples go through b2l_speaker.h (no lows the speaker cannot play, peaks turned
+ * down instead of cut) into a buffer of our own: the HAL's is not ours to change. One thread
+ * plays (the HAL's I/O thread of this device), so the state needs no lock. */
+#include "b2l_speaker.h"
+static bool
+speaker_write(int fd, const void *buffer, UInt32 frames)
+{
+	static struct b2l_speaker state;
+	static int16_t out[2 * 4096];
+	const int16_t *from = buffer;
+	bool ok = true;
+
+	while (frames > 0) {
+		const UInt32 n = frames < 4096 ? frames : 4096;
+
+		b2l_speaker_process(&state, from, out, n);
+		ok = write(fd, out, (size_t)n * HAKIOS_AUDIO_FRAME) >= 0 && ok;
+		from += 2 * n;
+		frames -= n;
+	}
+	return ok;
+}
+
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
     __unused UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
@@ -1235,7 +1258,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		if (sink < 0) {         /* B2L: audiomxd can start before the kernel has the device */
 			sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
 		}
-		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
+		if (sink < 0 || !speaker_write(sink, buffer, frames)) {        /* S10 port: was write() */
 			refused += frames;
 		}
 		written += frames;

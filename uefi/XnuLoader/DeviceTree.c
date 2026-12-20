@@ -83,6 +83,13 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     prop(&w, &chosen, "random-seed", c->random_seed, sizeof(c->random_seed));
     if(c->has_wifi_mac)
         prop(&w, &chosen, "mac-address-wifi0", c->wifi_mac, B2L_WIFI_MAC_BYTES);
+    /* Round 127: MobileGestalt says "bluetooth" only when it finds an address
+     * that is not zero, and looks here first (read in 24B156). In boot 127 the
+     * radio worked but Settings had no Bluetooth and Control Centre's button
+     * was crossed out. The address is the made-up, locally administered one
+     * B2LBluetooth.cpp writes into the radio (bt_addr), not the phone's. */
+    static const unsigned char bluetooth_mac[6] = { 0x02, 0x42, 0x32, 0x4c, 0x10, 0x02 };
+    prop(&w, &chosen, "mac-address-bluetooth0", bluetooth_mac, sizeof(bluetooth_mac));
     /* dram-base/size span every owned RAM range (sorted, validated above), not
      * just the primary arena: XNU's pmap maps a write-combined page as Normal
      * Non-cacheable only when is_dram_addr() (this span) holds, else as Device
@@ -164,6 +171,14 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * that kind is not the display corner mask.) */
     b2l_u32 corner_radius[2] = { 38, 1 };
     prop(&w, &product, "display-corner-radius", corner_radius, sizeof(corner_radius));
+    /* Round 127: MobileGestalt's camera-flash is whether /product/camera has a
+     * "flash" property at all; without it Control Centre offers no Flashlight.
+     * (Same node as ios-b1lte's and Scion's hackios-xnu-kernel.) */
+    {
+        struct node camera = begin(&w, &product, "camera");
+        prop(&w, &camera, "flash", &one, sizeof(one));
+        end(&w, &camera);
+    }
     end(&w, &product);
     /* Native MG HomeButtonType reads this four-byte CFData as a number.
      * Absent metadata defaults to mechanical Home (0). This device has none. */
@@ -224,6 +239,16 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
         b2l_u64 display_regs[] = {c->video.base, c->video.row_bytes * c->video.height};
         prop(&w, &display, "reg", display_regs, sizeof(display_regs));
         end(&w, &display);
+    }
+    /* Round 127: iOS 27's MobileGestalt says still-camera, which the Camera
+     * app's SBAppTags ask for before its icon is on the Home Screen, when
+     * /arm-io/isp has camera-front or camera-rear. Nothing matches this node:
+     * it has no compatible and no registers. (As ios-b1lte and Scion do.) */
+    {
+        struct node isp = begin(&w, &arm_io, "isp");
+        prop(&w, &isp, "camera-front", &one, sizeof(one));
+        prop(&w, &isp, "camera-rear", &one, sizeof(one));
+        end(&w, &isp);
     }
     end(&w, &arm_io);
     if (c->video.base) {

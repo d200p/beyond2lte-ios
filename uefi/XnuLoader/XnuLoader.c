@@ -407,7 +407,8 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * kernels; boot 30 showed them on every context switch. */
                 "interrupt-masked-debug-mode=0 sched_preemption_disable_debug_mode=0 "
                 /* Rebuild MobileGestalt's cache once (the old one is kept), so
-                 * the new /product display-corner-radius is read. */
+                 * what the device tree now says (round 127: the Bluetooth
+                 * address, the flash, the cameras) is read. */
                 "b2l_mg_refresh=1 "
                 /* The GPU translation library is back in backboardd: boot 21,
                  * without it, showed the same glass-bar stripes. The GPU runs

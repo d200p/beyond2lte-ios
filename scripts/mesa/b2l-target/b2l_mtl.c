@@ -3351,8 +3351,11 @@ prepare_for_gallium(nir_shader *nir)
 	}
 	nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, nir->info.stage);
 	nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, nir->info.stage);
-	/* Metal's [[buffer(0)]] is UBO 0, which Panfrost pushes as uniforms. */
-	nir->info.first_ubo_is_default_ubo = true;
+	/* Round 127: Metal's [[buffer(0)]] is UBO 0 and may be any buffer, not
+	 * OpenGL's uniforms, which Panfrost copies on the CPU: a real buffer there
+	 * left the draw without its table of buffers (boot 127: the widgets and
+	 * Maps black). See scripts/mesa/b2l-drm/patch_pan_push_ubo.py. */
+	nir->info.first_ubo_is_default_ubo = false;
 }
 
 static unsigned

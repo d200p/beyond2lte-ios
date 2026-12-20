@@ -1415,3 +1415,40 @@ textures and changes what is in them.
 15.1 s in Panfrost's `draw_vbo`, waiting for the GPU 2.3 s. A millisecond a draw was the unmapping
 of freed memory, which waited for the GPU's queue. Command buffers still wait for the GPU at
 commit; that is 4 ms a frame and can stay.
+
+## Round 127 (boot 127): why the widgets and Maps were black
+
+Boot 127 had 1233 failed GPU jobs: translation faults reading addresses 0, 8
+and 16, and 0x5a (address out of range). A picture of Maps showed the first
+tiles of the map in a corner and nothing after them: the pass had stopped
+half way.
+
+**Buffer 0.** The shaders were compiled with `first_ubo_is_default_ubo`, which
+tells Panfrost that uniform buffer 0 is OpenGL's default block: bytes of the
+frontend's own, never a buffer object. Panfrost then copies the words a
+shader reads from it on the CPU, at every draw, into the push constants. In
+Metal `[[buffer(0)]]` is any buffer, and RenderBox (the widgets) and
+VectorKit (Maps) bind real ones there. `panfrost_emit_const_buf()` finds no
+user pointer and returns 0 half way: the draw goes to the GPU with no table
+of uniform buffers and with push constants that were never written. Read in
+the library this tree built (the check comes before the offset is added,
+which is why a binding with an offset did not crash either). Draws whose
+buffer 0 was set as bytes were right, which is why most of the screen was.
+
+`b2l_mtl.c` now leaves the bit clear, and
+`scripts/mesa/b2l-drm/patch_pan_push_ubo.py` makes Panfrost obey it: buffer 0
+is read through the table like the others, and only the driver's own system
+values are pushed. `tests/test_pan_push_ubo.py`.
+
+**Lost memory.** A command buffer kept 32 handlers and dropped the rest
+without a word. QuartzCore of iOS 27 releases its textures inside such
+handlers, one for each picture, so each one dropped was memory never given
+back: backboardd ended at the limit of 2560 MB. The lists grow now
+(`grow_one()` in `userspace/b2l-metal.c`, `tests/test_metal_handlers.py`).
+
+**What a fault says.** `B2L GPU FAULT` lines: after a failed job the kernel
+walks the chain and says which job it was, how many draws have no uniform
+table, push constants or state, and for the failed one its program, its
+tables and its first words (`b2l_mali_chain_walk`).
+
+None of this has run on the phone yet.

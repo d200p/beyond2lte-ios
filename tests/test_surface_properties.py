@@ -36,7 +36,7 @@ class OSNumber:public OSObject{public:uint32_t value;explicit OSNumber(uint32_t 
 class OSArray:public OSCollection{public:std::vector<OSObject*>items;~OSArray()override{for(auto*p:items)p->release();}static OSArray*withCapacity(unsigned){return allocation_fails()?nullptr:new OSArray;}unsigned getCount()override{return items.size();}OSObject*getObject(unsigned i)override{return i<items.size()?items[i]:nullptr;}void add(OSObject*p){p->retain();items.push_back(p);}bool setObject(OSObject*p){if(allocation_fails())return false;add(p);return true;}};
 class OSCollectionIterator:public OSObject{public:OSCollection*of;unsigned at=0;explicit OSCollectionIterator(OSCollection*c):of(c){c->retain();}~OSCollectionIterator()override{of->release();}static OSCollectionIterator*withCollection(OSCollection*c){return allocation_fails()?nullptr:new OSCollectionIterator(c);}OSObject*getNextObject(){return of->getObject(at++);}};
 static int copyout_error=0;using user_addr_t=uint64_t;static int copyout(const void*from,user_addr_t to,size_t n){if(copyout_error)return copyout_error;memcpy((void*)(size_t)to,from,n);return 0;}
-class OSDictionary:public OSCollection{public:std::map<std::string,OSObject*>items;~OSDictionary()override{for(auto&p:items)p.second->release();}static OSDictionary*withCapacity(unsigned){return allocation_fails()?nullptr:new OSDictionary;}static OSDictionary*withDictionary(OSDictionary*p){auto*d=withCapacity(0);if(d&&!d->merge(p)){d->release();return nullptr;}return d;}unsigned getCount()override{return items.size();}bool setObject(OSString*k,OSObject*v){if(allocation_fails())return false;v->retain();auto it=items.find(k->text);if(it!=items.end())it->second->release();items[k->text]=v;return true;}bool merge(OSDictionary*d){for(auto&p:d->items){OSString k(p.first.c_str());if(!setObject(&k,p.second))return false;}return true;}void removeObject(const char*k){auto it=items.find(k);if(it!=items.end()){it->second->release();items.erase(it);}}bool serialize(OSSerialize*)override;};
+class OSDictionary:public OSCollection{public:std::map<std::string,OSObject*>items;~OSDictionary()override{for(auto&p:items)p.second->release();}static OSDictionary*withCapacity(unsigned){return allocation_fails()?nullptr:new OSDictionary;}static OSDictionary*withDictionary(OSDictionary*p){auto*d=withCapacity(0);if(d&&!d->merge(p)){d->release();return nullptr;}return d;}unsigned getCount()override{return items.size();}bool setObject(OSString*k,OSObject*v){if(allocation_fails())return false;v->retain();auto it=items.find(k->text);if(it!=items.end())it->second->release();items[k->text]=v;return true;}bool merge(OSDictionary*d){for(auto&p:d->items){OSString k(p.first.c_str());if(!setObject(&k,p.second))return false;}return true;}void removeObject(const char*k){auto it=items.find(k);if(it!=items.end()){it->second->release();items.erase(it);}}using OSCollection::getObject;OSObject*getObject(const char*k){auto it=items.find(k);return it==items.end()?nullptr:it->second;}bool setObject(const char*k,OSObject*v){OSString key(k);return setObject(&key,v);}bool serialize(OSSerialize*)override;};
 class OSSerialize:public OSObject{public:std::string bytes;static OSSerialize*binaryWithCapacity(unsigned){return allocation_fails()?nullptr:new OSSerialize;}unsigned getLength(){return bytes.size();}const char*text(){return bytes.data();}};
 static bool fail_serialize=false, oversize_serialize=false;
 bool OSDictionary::serialize(OSSerialize*s){if(fail_serialize)return false;s->bytes="dictionary:";for(auto&p:items){s->bytes+=p.first;s->bytes+='=';if(auto*n=dynamic_cast<OSNumber*>(p.second))s->bytes+=std::to_string(n->value);s->bytes+=';';}if(oversize_serialize)s->bytes.resize(B2L_SURFACE_MAX_PROPS+1,'x');return true;}
@@ -121,6 +121,24 @@ int main(){
  uint32_t readseed;memcpy(&readseed,reply.data()+4,4);assert(readseed==word(s,0x20));
  assert(!memcmp(reply.data()+12,s->serializedProperties->text(),a.structureOutputSize-12));
  output(a,reply.data(),2);assert(client.metadata(10,&a)==kIOReturnNoSpace);
+ /* Selector 11 takes one value away by its key, and all of them by an empty one (round 127, chronod), which
+  * leaves the surface's name and its creation properties, as IOSurface.framework's own copy does. */
+ auto removal=[&](const char*k){std::vector<uint8_t>r(12+strlen(k)+1);memcpy(r.data(),&id,4);memcpy(r.data()+12,k,strlen(k));return r;};
+ {auto*n1=new OSString("IOSurfaceName");auto*n2=new OSString("CreationProperties");auto*v=new OSNumber(1);
+  assert(s->properties->setObject(n1,v)&&s->properties->setObject(n2,v));n1->release();n2->release();v->release();}
+ auto rm=removal("second");input(a,rm);output(a,&seed,4);uint32_t had=word(s,0x20);
+ assert(s->properties->items.size()==4&&client.metadata(11,&a)==0&&s->properties->items.size()==3&&!s->properties->items.count("second"));
+ assert(seed==(had|1)+2&&word(s,0x20)==seed);
+ auto none=removal("");assert(none.size()==13);input(a,none);had=word(s,0x20);old=s->properties;
+ assert(other.metadata(11,&a)==kIOReturnNotFound);
+ for(int f=0;f<6;f++){int objects=live,buf=buffers;fail_alloc=f;int ret=client.metadata(11,&a);fail_alloc=-1;if(ret==0)break;assert(old==s->properties&&word(s,0x20)==had&&live==objects&&buffers==buf);}
+ assert((s->properties!=old||client.metadata(11,&a)==0)&&seed==(had|1)+2&&word(s,0x20)==seed);
+ assert(s->properties->items.size()==2&&s->properties->items.count("IOSurfaceName")&&s->properties->items.count("CreationProperties"));
+ a.structureInputSize=12;assert(client.metadata(11,&a)==kIOReturnBadArgument);      /* no NUL at all */
+ auto two=removal("a");two.push_back(0);input(a,two);assert(client.metadata(11,&a)==kIOReturnBadArgument);
+ /* (and back to the two values the rest of this test goes on with) */
+ s->properties->removeObject("IOSurfaceName");s->properties->removeObject("CreationProperties");
+ {auto*v=new OSNumber(42);assert(s->properties->setObject("fixture",v));v->release();v=new OSNumber(7);assert(s->properties->setObject("second",v));v->release();}
  /* Descriptor lengths are checked before narrowing; read faults unwind. */
  Descriptor in(p.size());memcpy(in.bytes.data(),p.data(),p.size());a.structureInputDescriptor=&in;output(a,&seed,4);
  in.length_override=(1ULL<<32)+p.size();assert(client.metadata(9,&a)==kIOReturnBadArgument);

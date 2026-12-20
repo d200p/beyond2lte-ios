@@ -1445,11 +1445,11 @@ IOSurfaceRootUserClient::trapRemoveBulk(void *id, void *mask, void *, void *, vo
 static IOReturn b2l_surface_publish_values(B2LSurface *s, OSDictionary *next, bool ok,
     IOExternalMethodArguments *args);
 
-/* size bytes of text with one NUL, the last. */
+/* size bytes of text with one NUL, the last; the NUL alone is the empty string. */
 static bool
 b2l_c_string(const uint8_t *text, uint32_t size)
 {
-	if (size < 2) return false;
+	if (size < 1) return false;
 	for (uint32_t i = 0; i + 1 < size; i++) {
 		if (text[i] == 0) return false;
 	}
@@ -1479,16 +1479,30 @@ b2l_surface_set_values(B2LSurface *s, OSArray *array, IOExternalMethodArguments 
  * surface id, 8 more header bytes and the key as a C string (12 + length + 1
  * bytes) and reads back 4 bytes: the values' seed, which it expects moved on
  * as for a set ((seed | 1) + 2) to keep its own copy of the values.
+ * Round 127 (boot 127, chronod, over a hundred times, each refused): an empty
+ * key, 13 bytes, is IOSurfaceRemoveAllValues. The framework's own copy then
+ * keeps two keys, the surface's name and its creation properties, and so does
+ * this one.
  * Caller holds the surface lock.
  */
 static IOReturn
 b2l_surface_remove_value(B2LSurface *s, const char *key, IOExternalMethodArguments *args)
 {
-	OSDictionary *next = s->properties ? OSDictionary::withDictionary(s->properties) :
-	    OSDictionary::withCapacity(1);
+	const bool all = key[0] == 0;
+	OSDictionary *next = s->properties && !all ? OSDictionary::withDictionary(s->properties) :
+	    OSDictionary::withCapacity(2);
 	if (next == NULL) return kIOReturnNoMemory;
-	next->removeObject(key);
-	return b2l_surface_publish_values(s, next, true, args);
+	if (!all) {
+		next->removeObject(key);
+		return b2l_surface_publish_values(s, next, true, args);
+	}
+	bool ok = true;
+	static const char *const kept[] = { "IOSurfaceName", "CreationProperties" };
+	for (unsigned i = 0; i < 2; i++) {
+		OSObject *value = s->properties ? s->properties->getObject(kept[i]) : NULL;
+		ok = ok && (value == NULL || next->setObject(kept[i], value));
+	}
+	return b2l_surface_publish_values(s, next, ok, args);
 }
 
 /* Caller holds the surface lock; consumes next. Publish only after every
@@ -1624,7 +1638,7 @@ IOSurfaceRootUserClient::metadata(uint32_t selector, IOExternalMethodArguments *
 		if ((selector == kB2LSurfaceSetBulkAttachments && size != 160) ||
 		    (selector == kB2LSurfaceCopyValues && size != 13) ||
 		    (selector == kB2LSurfaceSetValue && size <= 12) ||
-		    (selector == kB2LSurfaceRemoveValue && (size < 14 || !b2l_c_string(input + 12, size - 12)))) {
+		    (selector == kB2LSurfaceRemoveValue && (size < 13 || !b2l_c_string(input + 12, size - 12)))) {
 			IOFreeData(input, size); return kIOReturnBadArgument;
 		}
 		memcpy(&id, input + (selector == kB2LSurfaceSetBulkAttachments ? 0x98 : 0), 4);

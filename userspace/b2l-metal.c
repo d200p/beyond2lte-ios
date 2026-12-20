@@ -2234,20 +2234,54 @@ handler_queue_make(void)
  * Listeners are called on their own dispatch queue once the value reaches
  * theirs.
  */
-#define MAX_LISTENERS 32
-
 typedef void (^listener_block_t)(id, uint64_t);
+
+/*
+ * Round 127: a list that grows. The listeners of an event and the handlers and
+ * signals of a command buffer had room for 32, and the 33rd was dropped without
+ * a word. iOS 27's QuartzCore releases each image it deletes (up to three
+ * textures) in a block of its own given to addScheduledHandler:, so whatever
+ * was dropped stayed in the GPU's memory until backboardd ended: in boot 127
+ * the purge gave back 67 MB at first and nothing later on.
+ */
+struct growing {
+	void *at;
+	unsigned count, room;
+};
+
+/* A new element at the end, zeroed; NULL only when there is no memory. */
+static void *
+grow_one(struct growing *g, size_t each)
+{
+	if (g->count == g->room) {
+		const unsigned room = g->room != 0 ? g->room * 2 : 8;
+		void *larger = calloc(room, each);
+		if (larger == NULL) {
+			return NULL;
+		}
+		if (g->count != 0) {
+			memcpy(larger, g->at, g->count * each);
+		}
+		free(g->at);
+		g->at = larger;
+		g->room = room;
+	}
+	void *slot = (char *)g->at + g->count++ * each;
+	memset(slot, 0, each);
+	return slot;
+}
+
+struct listener {
+	uint64_t value;
+	id queue;                               /* retained dispatch queue */
+	listener_block_t block;
+};
 
 struct event_state {
 	struct base b;
 	pthread_mutex_t lock;
 	uint64_t value;
-	struct {
-		uint64_t value;
-		id queue;                       /* retained dispatch queue */
-		listener_block_t block;
-	} listeners[MAX_LISTENERS];
-	unsigned num_listeners;
+	struct growing listeners;               /* struct listener */
 };
 
 struct listener_call {
@@ -2300,12 +2334,14 @@ static void
 event_free(void *p)
 {
 	struct event_state *s = p;
-	for (unsigned i = 0; i < s->num_listeners; i++) {
-		Block_release(s->listeners[i].block);
-		if (s->listeners[i].queue != nil) {
-			objc_release(s->listeners[i].queue);
+	struct listener *l = s->listeners.at;
+	for (unsigned i = 0; i < s->listeners.count; i++) {
+		Block_release(l[i].block);
+		if (l[i].queue != nil) {
+			objc_release(l[i].queue);
 		}
 	}
+	free(l);
 	pthread_mutex_destroy(&s->lock);
 }
 
@@ -2366,17 +2402,18 @@ event_signal(id event, uint64_t value)
 	}
 	pthread_mutex_lock(&s->lock);
 	s->value = value;
-	if (s->num_listeners && __atomic_fetch_add(&listener_logs, 1, __ATOMIC_RELAXED) < 16) {
-		say("event: value %llu, %u listeners waiting", (unsigned long long)value, s->num_listeners);
+	if (s->listeners.count && __atomic_fetch_add(&listener_logs, 1, __ATOMIC_RELAXED) < 16) {
+		say("event: value %llu, %u listeners waiting", (unsigned long long)value, s->listeners.count);
 	}
-	for (unsigned i = 0; i < s->num_listeners;) {
-		if (s->listeners[i].value <= value) {
-			listener_fire(event, s->listeners[i].queue, s->listeners[i].block, value);
-			Block_release(s->listeners[i].block);
-			if (s->listeners[i].queue != nil) {
-				objc_release(s->listeners[i].queue);
+	struct listener *l = s->listeners.at;
+	for (unsigned i = 0; i < s->listeners.count;) {
+		if (l[i].value <= value) {
+			listener_fire(event, l[i].queue, l[i].block, value);
+			Block_release(l[i].block);
+			if (l[i].queue != nil) {
+				objc_release(l[i].queue);
 			}
-			s->listeners[i] = s->listeners[--s->num_listeners];
+			l[i] = l[--s->listeners.count];
 		} else {
 			i++;
 		}
@@ -2427,11 +2464,11 @@ event_notify(id self, SEL _cmd, id listener, uint64_t value, listener_block_t bl
 		listener_fire(self, queue, block, now);
 		return;
 	}
-	if (s->num_listeners < MAX_LISTENERS) {
-		s->listeners[s->num_listeners].value = value;
-		s->listeners[s->num_listeners].queue = queue != nil ? objc_retain(queue) : nil;
-		s->listeners[s->num_listeners].block = Block_copy(block);
-		s->num_listeners++;
+	struct listener *l = grow_one(&s->listeners, sizeof(*l));
+	if (l != NULL) {
+		l->value = value;
+		l->queue = queue != nil ? objc_retain(queue) : nil;
+		l->block = Block_copy(block);
 	}
 	pthread_mutex_unlock(&s->lock);
 }
@@ -2836,9 +2873,12 @@ enum {
 	CB_NOT_ENQUEUED = 0, CB_ENQUEUED = 1, CB_COMMITTED = 2, CB_SCHEDULED = 3, CB_COMPLETED = 4, CB_ERROR = 5,
 };
 
-#define MAX_HANDLERS 32
-
 typedef void (^handler_t)(id);
+
+struct signal {
+	id event;                               /* retained */
+	uint64_t value;
+};
 
 #define MAX_PRESENTS 4
 
@@ -2846,15 +2886,12 @@ struct cmdbuf_state {
 	struct base b;
 	struct b2l_mtl_cmdbuf *mc;
 	id queue;                       /* retained */
-	handler_t completed[MAX_HANDLERS], scheduled[MAX_HANDLERS];
-	unsigned num_completed, num_scheduled;
+	struct growing completed, scheduled;    /* handler_t, copied blocks */
 	unsigned long status;
 	id error;                       /* retained NSError */
 	bool committed;
 	double gpu_start, gpu_end;
-	id signal_events[MAX_HANDLERS];         /* encodeSignalEvent:value:, retained */
-	uint64_t signal_values[MAX_HANDLERS];
-	unsigned num_signals;
+	struct growing signals;                 /* struct signal: encodeSignalEvent:value: */
 	/* S10 port: the buffers a traced encoder bound (one per stage and
 	 * index, the last offset), read again at each draw and at commit: boot
 	 * 73's Core Animation uniforms were zero when they were bound. */
@@ -2882,27 +2919,36 @@ struct cmdbuf_state {
 };
 
 static void
+handlers_free(struct growing *g)
+{
+	handler_t *h = g->at;
+	for (unsigned i = 0; i < g->count; i++) {
+		Block_release(h[i]);
+	}
+	free(h);
+	*g = (struct growing){ 0 };
+}
+
+static void
 cmdbuf_free(void *p)
 {
 	struct cmdbuf_state *s = p;
 	if (s->mc != NULL) {
 		mtl->cmdbuf_release(s->mc);
 	}
-	for (unsigned i = 0; i < s->num_completed; i++) {
-		Block_release(s->completed[i]);
-	}
-	for (unsigned i = 0; i < s->num_scheduled; i++) {
-		Block_release(s->scheduled[i]);
-	}
+	handlers_free(&s->completed);
+	handlers_free(&s->scheduled);
 	if (s->queue != nil) {
 		objc_release(s->queue);
 	}
 	if (s->error != nil) {
 		objc_release(s->error);
 	}
-	for (unsigned i = 0; i < s->num_signals; i++) {
-		objc_release(s->signal_events[i]);
+	struct signal *signals = s->signals.at;
+	for (unsigned i = 0; i < s->signals.count; i++) {
+		objc_release(signals[i].event);
 	}
+	free(signals);
 	for (unsigned i = 0; i < s->num_watch; i++) {
 		objc_release(s->watch[i].buffer);
 	}
@@ -3014,11 +3060,11 @@ cmdbuf_handlers(void *context)
 	if (s != NULL && s->num_present != 0) {
 		cmdbuf_show(self, s);
 	}
-	for (unsigned i = 0; s != NULL && i < s->num_scheduled; i++) {
-		s->scheduled[i](self);
+	for (unsigned i = 0; s != NULL && i < s->scheduled.count; i++) {
+		((handler_t *)s->scheduled.at)[i](self);
 	}
-	for (unsigned i = 0; s != NULL && i < s->num_completed; i++) {
-		s->completed[i](self);
+	for (unsigned i = 0; s != NULL && i < s->completed.count; i++) {
+		((handler_t *)s->completed.at)[i](self);
 	}
 	objc_autoreleasePoolPop(pool);
 	objc_release(self);
@@ -3121,8 +3167,9 @@ cmdbuf_commit(id self, SEL _cmd)
 		}
 	}
 	/* the GPU's work is done: the events this buffer signals take their values */
-	for (unsigned i = 0; i < s->num_signals; i++) {
-		event_signal(s->signal_events[i], s->signal_values[i]);
+	const struct signal *signals = s->signals.at;
+	for (unsigned i = 0; i < s->signals.count; i++) {
+		event_signal(signals[i].event, signals[i].value);
 	}
 	pthread_once(&handler_once, handler_queue_make);
 	dispatch_async_f(handler_queue, objc_retain(self), cmdbuf_handlers);
@@ -3142,10 +3189,10 @@ cmdbuf_encode_signal(id self, SEL _cmd, id event, uint64_t value)
 		}
 		return;
 	}
-	if (s->num_signals < MAX_HANDLERS) {
-		s->signal_events[s->num_signals] = objc_retain(event);
-		s->signal_values[s->num_signals] = value;
-		s->num_signals++;
+	struct signal *signal = grow_one(&s->signals, sizeof(*signal));
+	if (signal != NULL) {
+		signal->event = objc_retain(event);
+		signal->value = value;
 	}
 }
 
@@ -3169,23 +3216,48 @@ cmdbuf_encode_wait(id self, SEL _cmd, id event, uint64_t value)
 	}
 }
 
+/* Any thread may add a handler; the log says each time a buffer has twice as
+ * many as any before it, from 33 on (those past 32 used to be lost). */
+static pthread_mutex_t handlers_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+cmdbuf_add_handler(id self, SEL _cmd, struct growing *g, handler_t handler)
+{
+	static unsigned next = 33;
+	unsigned count = 0;
+	pthread_mutex_lock(&handlers_lock);
+	handler_t *slot = grow_one(g, sizeof(*slot));
+	if (slot != NULL) {
+		*slot = Block_copy(handler);
+		if (g->count >= next) {
+			count = g->count;
+			next = (g->count - 1) * 2 + 1;
+		}
+	}
+	pthread_mutex_unlock(&handlers_lock);
+	if (slot == NULL) {
+		say("-%s: no memory for a handler of %s", sel_getName(_cmd), class_getName(object_getClass(self)));
+	} else if (count != 0) {
+		say("-%s: %u handlers in one command buffer (before round 127 those past 32 were lost)",
+		    sel_getName(_cmd), count);
+	}
+}
+
 static void
 cmdbuf_add_completed(id self, SEL _cmd, handler_t handler)
 {
-	(void)_cmd;
 	struct cmdbuf_state *s = state_of(self);
-	if (s != NULL && !s->committed && handler != NULL && s->num_completed < MAX_HANDLERS) {
-		s->completed[s->num_completed++] = Block_copy(handler);
+	if (s != NULL && !s->committed && handler != NULL) {
+		cmdbuf_add_handler(self, _cmd, &s->completed, handler);
 	}
 }
 
 static void
 cmdbuf_add_scheduled(id self, SEL _cmd, handler_t handler)
 {
-	(void)_cmd;
 	struct cmdbuf_state *s = state_of(self);
-	if (s != NULL && !s->committed && handler != NULL && s->num_scheduled < MAX_HANDLERS) {
-		s->scheduled[s->num_scheduled++] = Block_copy(handler);
+	if (s != NULL && !s->committed && handler != NULL) {
+		cmdbuf_add_handler(self, _cmd, &s->scheduled, handler);
 	}
 }
 

@@ -77,3 +77,29 @@ code is used (`docs/third-party.md`):
 `b2l_audio_ios=0`: no device and no plug-in. Not here yet: the microphones
 (ios-b1lte's `B2LMic.h` needs its PMIC code), the earpiece as a route of its
 own, Bluetooth audio (it stutters there), haptics.
+
+## Round 127 (boot 127): it plays, and it sounds bad
+
+The log of 90 minutes: no amplifier error, music at peaks of 0.95 of full
+scale, 17067 frames lost of 50 million, most of them at the
+start of a sound.
+
+The likely cause is the analog gain. Nobody ever set or read `AMP_GAIN_CTRL`
+(0x06c04) of the CS35L40: it stayed at what the chip starts with. Android
+runs this speaker at 17.5 dB with the boost converter on and the protection
+firmware watching. Here the boost is off, so the amplifier cannot go past the
+battery's 3.8 V, and with 6 dB off in the digital domain full scale still
+asked for more: the tops were cut flat. That the chip starts this high is an
+inference (cs35l41's own start-up patch writes 0 there); the log now says it
+("B2L AUDIO: amp-gain").
+
+- Kernel (`b2l_audio_amp_gain`): the gain is turned down to 13.5 dB, never
+  up. `b2l_audio_gain=0..20` for another limit, 99 to leave the register
+  alone. The digital ceiling of -6 dB stays as it was.
+- Plug-in (`userspace/hakios-audio/b2l_speaker.h`): left and right mixed, the
+  lows under 180 Hz taken away, 3 dB more for the quiet parts, and a limiter
+  that turns peaks down instead of cutting them.
+
+`tests/test_speaker_sound.py`. Not heard on the phone yet. Still to do: the
+earpiece as a second speaker (how loud it may go without protection firmware
+is the owner's choice), the 20 to 25 ms lost when a sound starts.

@@ -62,3 +62,14 @@ Boot arguments: `b2l_bt_ios=0` publishes no library (bluetoothd as before),
 
 `bt_wake` is in the same pin bank as the flashlight's torch pin (gpg2): the
 two drivers do not share a lock. Bluetooth writes it once, when it starts.
+
+## Round 127 (boot 127): no Bluetooth in Settings
+
+The chip answered and bluetoothd talked to it, but Settings had no Bluetooth
+row and Control Centre's button was crossed out. Both ask MobileGestalt for
+`bluetooth`, and 24B156's answer is yes only when it finds a Bluetooth
+address of six bytes that are not all zero. It looks first at
+`/chosen mac-address-bluetooth0` in the device tree, which this port never
+gave. `XnuLoader/DeviceTree.c` now gives it, with the made-up address
+`B2LBluetooth.cpp` writes into the radio. MobileGestalt's cache is set aside
+once (`b2l_persona_seed.c`), so that the old answer is not kept.
