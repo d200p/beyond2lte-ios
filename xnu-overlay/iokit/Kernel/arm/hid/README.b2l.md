@@ -18,3 +18,15 @@ The iOS26 wire adapter serializes current-format160-byte digitizer data with
 a separate28-byte queue header for every child event, plus native depth and
 subtree counts. See docs/build-0089.md and tests/test-hid-collection.py. This
 format differs from the original IOHIDFamily flat legacy collection.
+
+Round 130 adds two files written for this port (BSD-2-Clause, no Apple code):
+`b2l_hid_report.h`, a reader of HID report descriptors and reports in plain C
+(what an event driver takes from them: touches, keys, scroll, a knob's axes),
+and `B2LHIDResource.h`, the `IOHIDResource` service and its user client, by
+which a program makes a HID device of its own (CarPlay does, for the car's
+touch screen and buttons). The interface is the one Apple's published
+IOHIDFamily describes; the device made here is the event service itself, not
+an IOHIDDevice with an interface and a driver on top. It is included at the
+end of `B2LHID.cpp` and published under the touch service's provider, so it
+needs no new file in the kernel's file list and no personality.
+`tests/test_hid_report.py` runs the reader on a computer.

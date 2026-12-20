@@ -50,6 +50,9 @@ python3 tests/test_exec_devices.py
 python3 tests/test_hakios_dev.py
 python3 tests/test_bt_slot.py
 python3 tests/test_bt_site.py
+python3 tests/test_bt_h4.py
+python3 tests/test_vtenc.py
+python3 tests/test_hid_report.py
 python3 tests/test_kbd_library.py
 python3 tests/test_swift_clock.py
 python3 tests/test_acpm.py
@@ -59,9 +62,11 @@ python3 tests/test_plain_calls.py
 python3 tests/test_say_limit.py
 python3 tests/test_drm_mapping.py
 python3 tests/test_metal_handlers.py
+python3 tests/test_texture_swizzle.py
 python3 tests/test_pan_push_ubo.py
 python3 tests/test_pan_sampler_count.py
 python3 tests/test_speaker_sound.py
+python3 tests/test_audio_two_speakers.py
 python3 tests/test_ubo_compact.py
 python3 tests/test_bt_traffic.py
 python3 tests/test_miss.py

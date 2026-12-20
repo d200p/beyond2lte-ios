@@ -59,17 +59,17 @@ work of the programs above.
 | The row in Settings | **General > CarPlay** (not the first page). CarKit's preferences show it when the device is capable (the answer above: `car-integration` in `/product`, or a debug switch), the vehicle interface is allowed (a restriction, off by default) and the phone is not in lost mode | Boot 129: capable; no line about a restriction or lost mode; Settings logged nothing from CarKit in that boot, so the General page was most likely not opened. Not seen yet |
 | Bluetooth pairing | classic Bluetooth, Secure Simple Pairing | Works (boot 128: the owner paired a phone) |
 | Low energy roles | `bluetooth-le` | Given in round 128. Boot 129: Bluetooth is no longer struck out in Control Centre |
-| iAP2 over Bluetooth | RFCOMM data through bluetoothd, `accessoryd` | Not known: no data connection has been tried. The Bluetooth worker counts data packets from round 128 on |
-| The car's certificate | `iapauthd` and Apple's roots, all software | Not known |
-| Joining the car's network | `carkitd` asks `wifid`; a WPA2 passphrase, the channel given | A join asked by iOS with a passphrase works (mode 26). `wifid` had 174 requests refused by this driver in boot 128 (the PHY mode, the country code, the rate, and numbers above 255 this tree has no names for); which of them CarPlay needs is not known |
+| iAP2 over Bluetooth | RFCOMM data through bluetoothd, `accessoryd` | Not known: no data connection has been tried. The Bluetooth worker counts data packets from round 128 on. Boot 130: `accessoryd` starts, opens its Bluetooth matching service, and says it finds no platform plugin; `carkitd`'s errors in that boot are the ones of bluetoothd dying again and again after Bluetooth was switched off (round 130 has the fix) |
+| The car's certificate | `iapauthd` and Apple's roots, all software | Not known. Boot 130: `accessoryd` asks at start for the phone's *own* accessory identity certificates and gets none (no activation, no key from a secure element). Whether a car asks the phone to prove itself that way is not known; the classic check is the phone checking the car |
+| Joining the car's network | `carkitd` asks `wifid`; a WPA2 passphrase, the channel given | A join asked by iOS with a passphrase works (mode 26). `wifid` had 174 requests refused by this driver in boot 128. Round 130 has their names from iOS 27's own table (below): states told to the driver and statistics asked of it, none of them a step of a join. `ACCESSORY_STATE` is among them, twice; what a real driver does with it is not known |
 | Low latency Wi-Fi | `wlan.lowlatency` in the device tree's wlan node | Not claimed: the driver has no such mode |
 | Bonjour, the control service | mDNSResponder, `airplayd` | The network stack works; not tried |
 | The session, its keys | AirPlaySender, corecrypto | Software; not tried |
 | The car's display | Core Animation's virtual display (`FigInstallVirtualDisplay`), drawn by the window server | Not known. It is drawn through this port's Metal like every other display; mirroring to an AirPlay receiver takes the same path and can be tried at home, hence `display-mirroring` in round 128 |
-| The screen's encoder | VideoToolbox H.264; on an iPhone the AVE hardware | **No hardware encoder here.** iOS has a software H.264 encoder (`H264SW.videocodec`, in the shared cache); whether MediaToolbox's processor takes it is not known. HEVC in software had to be registered by hand for the camera (Scion's library does), so H.264 may need the same |
+| The screen's encoder | VideoToolbox H.264; on an iPhone the AVE hardware | **No hardware encoder here, and none is asked for.** iOS's software H.264 encoder registers itself, and the processor that encodes a screen for mirroring and CarPlay does not require hardware (round 130, below). Screen Recording on the phone confirms it or not. HEVC has no software encoder registered in iOS 27; round 130 registers Apple's own in `videocodecd` |
 | Scaling, colour conversion | the scaler driver, or software | No scaler driver (`AppleM2ScalerCSCDriver` is looked for and not found); VideoToolbox has software for it |
 | Audio | CarPlay routes in `audiomxd`, AAC or Opus in software | Not known; `audiomxd` asks for `car-integration` at start |
-| The car's touches | AirPlaySender makes a **virtual HID device** from the car's descriptor ("Created virtual HID device") | **Missing.** This kernel has the HID event service and its user client, and nothing that takes a device and its reports from user space (IOHIDFamily's IOHIDResource and IOHIDUserDevice). Without it CarPlay would show and not answer to touch |
+| The car's touches | AirPlaySender makes a **virtual HID device** from the car's descriptor ("Created virtual HID device") | Missing until round 130. Now `IOHIDResource` is in the kernel (`hid/B2LHIDResource.h`): a device made by user space is an event service, and its reports become touches, keys, scroll and knob events (`hid/b2l_hid_report.h`, tried on a computer with descriptors written from the HID specification). **Never tried with a car or any real virtual device** |
 | The car's location | iAP2 location messages to `locationd` | Not needed for a first session |
 
 ## Order of work
@@ -88,9 +88,11 @@ work of the programs above.
    (`com_apple_driver_FairPlayIOKit`, by `lskdd` again and again).
 3. **A car.** Pairing from Settings > General > CarPlay; how far it gets is
    in the Bluetooth sums and in `B2L MISS`.
-4. **The encoder**, if step 2 shows it is not taken by itself.
-5. **The virtual HID device** in the kernel: a touch screen's reports into
-   digitizer events of the car's display.
+4. **The encoder**: read in round 130 (below). Nothing to add for H.264
+   unless step 2 says otherwise.
+5. **The virtual HID device** in the kernel: written in round 130 (below).
+   A car, or any program that makes a virtual HID device, says whether it
+   holds.
 6. What the car's side shows that nothing here could foresee.
 
 ## Seeing what iOS's own programs say
@@ -123,3 +125,114 @@ attempt is read that way.
 - <https://www.oligo.security/blog/pwn-my-ride-exploring-the-carplay-attack-surface>
   for the iAP2 message that carries the credentials and for which side is
   authenticated.
+
+## Boot 130: the row is there
+
+With build 122 the owner sees CarPlay in Settings. The capabilities declared in
+round 128 are therefore taken on screen too, not only in CarKit's log. Next,
+in this order: the video encoder (Screen Recording says whether the software
+H.264 is picked), the virtual HID device in the kernel, a car.
+
+## Round 130: the encoder, the virtual HID device, what boot 130's log says
+
+### The encoder
+
+Boot 130 had 135 failures of encoder selection in `videocodecd` (-12908, and
+-12782 for the tile session). They are not H.264 and not CarPlay: every one
+is a request for 'hvc1' from the widget process, which saves its pictures as
+HEIC. What the binaries of 24B156 do:
+
+- `H264SW.videocodec`'s registration function does register a software
+  encoder for 'avc1' (once, with a creation function and a dictionary).
+- `VCPHEVC.videocodec`'s registration function for the encoder is empty in
+  this iOS, although the function that makes an HEVC encoder is still there
+  and exported. So no software HEVC encoder exists unless someone registers it.
+- MediaToolbox's screen processor (the one mirroring and CarPlay use) builds
+  its encoder specification without requiring hardware: it says which session
+  the encoder belongs to and that the client process must not encode, then
+  sets usage, latency and colour. A software H.264 encoder satisfies it.
+- AirPlaySender has a switch for HEVC as CarPlay's stream type; H.264 is the
+  stream a car is guaranteed to take.
+
+So for CarPlay's video nothing is missing by what can be read; Screen
+Recording on the phone is the test. For the widgets, `userspace/b2l-vtenc.c`
+is put into `videocodecd` (and only there) and registers VCPHEVC's own
+encoder for 'hvc1' with VideoToolbox, saying it is software. `b2l_vtenc=0`
+leaves it out; a `videocodecd` that dies four times in quick succession loses
+it for the boot.
+
+### The virtual HID device
+
+`hid/B2LHIDResource.h` has the interface IOKit speaks, read in Apple's
+published IOHIDFamily and checked against iOS 27's IOKit: the service
+`IOHIDResource`, opened with type 0 by an entitled process; method 0 makes
+the device from serialized properties (with its report descriptor), 1 ends
+it, 2 is a report (also asynchronous), 4 announces it; a shared queue the
+client must be able to map. What an iPhone builds as three objects (device,
+interface, event driver) is one object here: the device is the event service.
+The kernel never asks such a device for a report, so the queue stays empty.
+
+`hid/b2l_hid_report.h` is the event driver's part: the descriptor is read
+into a table of fields, and each report becomes
+
+- touches: one contact for each digitizer collection that has X and Y
+  (finger collections, or the touch screen's own collection), touching by tip
+  switch, touch or button 1, named by contact identifier, limited by contact
+  count, at most ten at once, each keeping its place while it is down;
+- keys: bits and arrays of the keyboard, consumer, telephony and camera
+  pages and the generic desktop's system keys, told once per change;
+- scroll: wheel and dial, Z, AC pan;
+- for a multi-axis controller (the knob): six axes from -1 to 1 and a button
+  mask.
+
+A device that ends lets go of every finger and key first. The log says, in
+lines beginning `B2L HID RES`, who made a device, the names of its properties
+(never their values), the descriptor itself in hex, what the table holds, and
+counts of reports and events. `b2l_hid_resource=0` leaves the service out.
+
+`tests/test_hid_report.py` runs the reader on a computer: six descriptors of
+the kinds a car sends, the limits of every table, and random descriptors and
+reports under the sanitizers. Writing it found three real faults (a sum of
+scrolls that could overflow, a shift of a negative number, and more than ten
+contacts in one report written past the table), all fixed and each with its
+test.
+
+Not known: which properties CarPlay puts on its device to say which display
+the touches belong to. They are passed through untouched, so the first
+session's `B2L HID RES` line with the property names says what there is.
+
+### What boot 130's own log says of CarPlay's programs
+
+- `airplayd` makes its three CarPlay helper sessions at start (session over
+  Wi-Fi or USB, Bonjour over USB, Bonjour over Wi-Fi), with one property it
+  asks of the car manager not found.
+- `accessoryd` starts, listens for Bluetooth and cable accessories, finds no
+  platform plugin, and cannot get the phone's own accessory identity
+  certificates (see the table).
+- Many daemons, `carkitd` and `bluetoothd` among them, are told by `tccd` that
+  it cannot make an identity for them for the Bluetooth permission, because
+  they are plain programs and not bundles. The same programs sit at the same
+  paths on an iPhone, and Bluetooth works here for the ones that use it, so
+  this is probably the same there; not proven.
+- `B2L MISS` names two services these programs look for and do not find:
+  `IOAccessoryManager` (the port's accessory manager, for cables) and
+  FairPlay's kernel driver.
+
+### The Wi-Fi requests, named
+
+iOS 27's IO80211.framework has a table of the names of all 591 request types
+in the order of their numbers (`tools/dt/iocnames.py` outside this repository
+reads it). With it the requests this driver refused in boot 130 have names.
+Told to the driver: `EXTERNAL_POWER_STATE` (33 times in the first 800
+requests), `HEARTBEAT` (21), `APP_STATE` (19), `DISPLAY_STATE` (8),
+`IPV6_PARAMS` (6), `INTERFACE_SETTING` (5), `MIMO_CONFIG` (4),
+`ACCESSORY_STATE` (2), `DHCP_RENEWAL_DATA` (2), and once each
+`REAL_TIME_3PARTY_APP`, `DEVICE_ORIENTATION`, `ROAM_PARAMS`,
+`INFRA_ENUMERATED`, `IPV4_PARAMS`, `FASTLANE_PROFILE_STATE`, `POWER_PROFILE`,
+`MOVING_NETWORK`, `HOST_AP_MODE`. Asked of it: `POWER_DEBUG_INFO` (21),
+`PHY_MODE` (12), `COUNTRY_CODE` (9), `MCS`, `NOISE`, `RATE`, `POWERSAVE` (4
+each), and once each `LQM_SUMMARY`, `BEACON_INFO`, `VIRTUAL_IF_ROLE`,
+`VIRTUAL_IF_PARENT`, `DEVICE_TYPE_IN_DHCP_ALLOW`. The kernel's log now prints
+these names. None is answered yet, and none is a step of joining a network:
+the join itself (scan, associate, the result, the current network) is
+answered.

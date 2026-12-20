@@ -84,6 +84,19 @@ type_name(int32_t type)
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
 		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
 		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		/*
+		 * S10 port, round 130: the requests iOS 27.2.1 sent in boot 130 that had no name here. The names
+		 * are the ones its IO80211.framework has for these numbers (a table of 591, in the order of the
+		 * numbers). None of them is answered yet: the names are for reading the log.
+		 */
+		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 115, "POWER_DEBUG_INFO" }, { 346, "BEACON_INFO" },
+		{ 365, "DISPLAY_STATE" }, { 386, "LQM_SUMMARY" }, { 387, "COLOCATED_NETWORK_SCOPE_ID" },
+		{ 470, "DHCP_RENEWAL_DATA" }, { 471, "MOVING_NETWORK" }, { 473, "MIMO_CONFIG" }, { 479, "POWER_PROFILE" },
+		{ 480, "FASTLANE_PROFILE_STATE" }, { 481, "HEARTBEAT" }, { 482, "INTERFACE_SETTING" },
+		{ 483, "EXTERNAL_POWER_STATE" }, { 485, "APP_STATE" }, { 489, "IPV4_PARAMS" }, { 510, "IPV6_PARAMS" },
+		{ 512, "INFRA_ENUMERATED" }, { 531, "ROAM_PARAMS" }, { 552, "DEVICE_TYPE_IN_DHCP_ALLOW" },
+		{ 560, "PROTOCOL_CLEANUP_COMPLETE" }, { 563, "CONNECTION_ID" }, { 564, "FILTER_MONITOR_EVENTS" },
+		{ 571, "DEVICE_ORIENTATION" }, { 572, "ACCESSORY_STATE" }, { 582, "REAL_TIME_3PARTY_APP" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {

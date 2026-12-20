@@ -12,6 +12,9 @@
  *   B2LHIDButtons  consumer-control keys (power, volume, home)
  *   B2LHIDTouch    the built-in touch screen (digitizer collections)
  *
+ * and, from B2LHIDResource.h, IOHIDResource: the service through which user
+ * space makes HID devices of its own (CarPlay's touch screen, knob, buttons).
+ *
  * Hardware drivers feed them through the C entry points b2l_hid_key()
  * and b2l_hid_touch(). Boot-arg b2lhidtest=N (seconds) presses Home
  * every N seconds, to test the event path without input hardware.
@@ -31,6 +34,9 @@
 #include "IOHIDUsageTables.h"
 
 extern "C" uint64_t mach_absolute_time(void);
+
+/* The HID devices user space makes (B2LHIDResource.h, at the end of this file). */
+static void b2l_hid_resource_publish(IOService *provider);
 
 /* One open client: the user client and its event callback. */
 class IOHIDEventServiceClient : public OSObject {
@@ -429,6 +435,7 @@ B2LHIDTouch::start(IOService *provider)
 	gB2LTouch = this;
 	registerService();
 	IOLog("B2L HID: touch registered\n");
+	b2l_hid_resource_publish(provider);
 	return true;
 }
 
@@ -595,3 +602,10 @@ b2l_hid_touch(int finger, int down, int x, int y)
 		gB2LTouch->touch(finger, down != 0, x, y);
 	}
 }
+
+/*
+ * IOHIDResource: the HID devices user space makes, CarPlay's above all. In
+ * this file because the classes above are its base and no list of the build
+ * has to change for it.
+ */
+#include "B2LHIDResource.h"
