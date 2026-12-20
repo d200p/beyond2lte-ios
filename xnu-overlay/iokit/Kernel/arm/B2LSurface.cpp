@@ -513,6 +513,54 @@ b2l_surface_layout(B2LSurface *s, OSDictionary *props)
 	return kIOReturnSuccess;
 }
 
+/*
+ * Round 130 (boot 130): YouTube in Safari shows its video at 144p and a black
+ * rectangle with sound at anything larger, and no line of that boot says what
+ * the larger frames are. The pixel formats surfaces are made with, each said
+ * the first time and again when one four times as large as any before comes:
+ * a small video and a large one of the same format are two lines, a format
+ * only the large one has is its own. Two creations at once may say a line
+ * twice or miss one; nothing else depends on the table.
+ */
+static void
+b2l_surface_census(const B2LSurface *s, IOReturn ret)
+{
+	static struct {
+		volatile UInt32 format;
+		UInt32 count;
+		uint64_t area;
+	} seen[32];
+	const UInt32 format = s->pixelFormat != 0 ? s->pixelFormat : 1;
+	const uint64_t area = (uint64_t)s->width * s->height;
+
+	for (unsigned i = 0; i < 32; i++) {
+		if (seen[i].format == 0 && !OSCompareAndSwap(0, format, &seen[i].format) && seen[i].format != format) {
+			continue;
+		}
+		if (seen[i].format != format) {
+			continue;
+		}
+		UInt32 count = ++seen[i].count;
+		if (count != 1 && area < seen[i].area * 4 && ret == kIOReturnSuccess) {
+			return;
+		}
+		if (area > seen[i].area) {
+			seen[i].area = area;
+		}
+		char name[5];
+		for (unsigned c = 0; c < 4; c++) {
+			char ch = (char)(s->pixelFormat >> (24 - 8 * c));
+			name[c] = (ch >= 0x20 && ch < 0x7f) ? ch : '.';
+		}
+		name[4] = 0;
+		b2l_diag_record("B2L SURF FORMAT: '%s' (0x%08x) %ux%u, %u planes, %u bytes a row, %u KiB, by %s[%d]; "
+		    "%u of this format so far%s\n", name, s->pixelFormat, s->width, s->height, s->planeCount,
+		    s->bytesPerRow, s->allocSize >> 10, s->creator, proc_selfpid(), count,
+		    ret == kIOReturnSuccess ? "" : ": NOT MADE, its description refused");
+		return;
+	}
+}
+
 /* Per-client mapping of one surface. */
 class B2LSurfaceRef : public OSObject {
 	OSDeclareDefaultStructors(B2LSurfaceRef);
@@ -900,6 +948,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	proc_selfname(s->creator, sizeof(s->creator));
 	s->born = mach_absolute_time();
 	ret = b2l_surface_layout(s, props);  /* planes too: their records are in the lock result */
+	b2l_surface_census(s, ret);
 	if (ret == kIOReturnSuccess) {
 		IOBufferMemoryDescriptor *mem = NULL;
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&b2l_surface_wired) +

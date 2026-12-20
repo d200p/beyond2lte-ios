@@ -448,6 +448,10 @@ private:
 	unsigned boFirstFree;                   /* round 121: no handle below it is free */
 	void boRefused(void *owner, uint64_t bytes, uint64_t flags, const char *why);
 	uint64_t boRunNS, boCleanBeforeNS, boCleanAfterNS, boCleanBytes, boCleanSkips, powerUps, powerUpNS;
+	/* round 130: the jobs' time by what they are (b2l_mali_pass_kind), since the last line */
+	uint64_t passCount[B2L_MALI_PASS_KINDS], passNS[B2L_MALI_PASS_KINDS], passMaxNS[B2L_MALI_PASS_KINDS];
+	/* round 130: jobs whose end was seen before any sleep, and the sleep the others' end was found after (ioDelay) */
+	uint64_t waitNone, waitLastNS, waitLastMaxNS;
 	uint64_t boPagesTotal, boPagesDevice;   /* BO pages created; those outside the DRAM span */
 	/* Per selector (B2LMaliUserClient::externalMethod): calls, time under the lock, the
 	 * longest; and the time spent waiting for runtimeLock. Logged every 500 jobs. */
@@ -610,15 +614,33 @@ B2LMali::ioWrite(void *ctx, uint32_t offset, uint32_t value)
  */
 #define B2L_GPU_POLL_US 25
 static int gB2LGpuPollSleep = 1;
+/*
+ * Round 130 (boot 130: "very jerky"; a job takes 1.6 ms on average, eight
+ * times round 124's figure). A job's end is only ever found after one of
+ * these sleeps, so a sleep that takes much longer than the 25 us asked (the
+ * timer, or no core free for the thread that wakes) is time every job pays
+ * and the GPU does not use. Nothing measured them: how many, how long, the
+ * longest, and the last one (jobSubmit takes it as the one its job's end was
+ * found after). Written by whoever holds the GPU; figures for a log line.
+ */
+static uint64_t gB2LPollSleeps, gB2LPollSleptNS, gB2LPollLongestNS, gB2LPollLastNS;
 
 void
 B2LMali::ioDelay(void *ctx __unused, uint32_t us)
 {
 	if (gB2LGpuPollSleep && ml_get_interrupts_enabled() && get_preemption_level() == 0) {
-		uint64_t deadline = 0;
+		uint64_t deadline = 0, took = 0;
+		const uint64_t before = mach_absolute_time();
 		clock_interval_to_deadline(us > B2L_GPU_POLL_US ? us : B2L_GPU_POLL_US, NSEC_PER_USEC, &deadline);
 		assert_wait_deadline((event_t)&gB2LGpuPollSleep, THREAD_UNINT, deadline);
 		thread_block(THREAD_CONTINUE_NULL);
+		absolutetime_to_nanoseconds(mach_absolute_time() - before, &took);
+		gB2LPollSleeps++;
+		gB2LPollSleptNS += took;
+		gB2LPollLastNS = took;
+		if (took > gB2LPollLongestNS) {
+			gB2LPollLongestNS = took;
+		}
 		return;
 	}
 	IODelay(us);
@@ -2666,14 +2688,31 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	checkTemperature();
 	unsigned slot = (requirements & B2L_MALI_REQ_FS) ? B2L_MALI_SLOT_FRAGMENT : B2L_MALI_SLOT_TILER;
 	boSurfacesClean(true);          /* the CPU's writes reach memory */
+	const uint64_t sleepsBefore = gB2LPollSleeps;
 	uint64_t begin = nowNS();
 	uint32_t status = b2l_mali_run_job(&io, slot, jc, B2L_RT_JOB_TIMEOUT_US);
 	uint64_t ran = nowNS() - begin;
+	if (gB2LPollSleeps == sleepsBefore) {
+		waitNone++;
+	} else {
+		waitLastNS += gB2LPollLastNS;
+		if (gB2LPollLastNS > waitLastMaxNS) {
+			waitLastMaxNS = gB2LPollLastNS;
+		}
+	}
 	boSurfacesClean(false);         /* CPU readers will drop stale lines first */
 	out[0] = status;
 	out[1] = ran;
 	boRunNS += ran;
 	boJobs++;
+	{
+		const unsigned kind = b2l_mali_pass_kind(gpuRead, this, jc, slot == B2L_MALI_SLOT_FRAGMENT);
+		passCount[kind]++;
+		passNS[kind] += ran;
+		if (ran > passMaxNS[kind]) {
+			passMaxNS[kind] = ran;
+		}
+	}
 	if (boJobs % 500 == 0) {
 		b2l_diag_record("B2L GPU BO: %llu jobs: last 500 ran %llu ms, surface cleaning %llu ms before + %llu ms after"
 		    " (%llu MB, %llu skipped unchanged), %u surfaces imported, %llu power-ups (%llu ms); %llu MB resident"
@@ -2693,6 +2732,27 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 		bzero(callNS, sizeof(callNS));
 		bzero(callMaxNS, sizeof(callMaxNS));
 		lockWaitNS = lockWaitMaxNS = 0;
+		/* Round 130: where the 500 jobs' time went: count/total ms/longest us of each kind. */
+		b2l_diag_record("B2L GPU PASSES: vertex and tiler %llu/%llu/%llu; fragment on under 0.5 Mpx %llu/%llu/%llu, up to"
+		    " 3 Mpx %llu/%llu/%llu, the whole panel %llu/%llu/%llu, size not read %llu/%llu/%llu\n",
+		    passCount[B2L_MALI_PASS_TILER], passNS[B2L_MALI_PASS_TILER] / 1000000, passMaxNS[B2L_MALI_PASS_TILER] / 1000,
+		    passCount[B2L_MALI_PASS_SMALL], passNS[B2L_MALI_PASS_SMALL] / 1000000, passMaxNS[B2L_MALI_PASS_SMALL] / 1000,
+		    passCount[B2L_MALI_PASS_MEDIUM], passNS[B2L_MALI_PASS_MEDIUM] / 1000000, passMaxNS[B2L_MALI_PASS_MEDIUM] / 1000,
+		    passCount[B2L_MALI_PASS_FULL], passNS[B2L_MALI_PASS_FULL] / 1000000, passMaxNS[B2L_MALI_PASS_FULL] / 1000,
+		    passCount[B2L_MALI_PASS_UNKNOWN], passNS[B2L_MALI_PASS_UNKNOWN] / 1000000,
+		    passMaxNS[B2L_MALI_PASS_UNKNOWN] / 1000);
+		bzero(passCount, sizeof(passCount));
+		bzero(passNS, sizeof(passNS));
+		bzero(passMaxNS, sizeof(passMaxNS));
+		/* Round 130: what the waiting itself took (all sleeps since the last line, other waits' included). */
+		b2l_diag_record("B2L GPU WAIT: %llu sleeps of %u us asked took %llu us each on average (longest %llu us), %llu ms"
+		    " in all; of the 500 jobs %llu ended before any sleep, the others' end was found after a sleep of %llu us on"
+		    " average (longest %llu us)\n", gB2LPollSleeps, B2L_GPU_POLL_US,
+		    gB2LPollSleeps ? gB2LPollSleptNS / gB2LPollSleeps / 1000 : 0, gB2LPollLongestNS / 1000,
+		    gB2LPollSleptNS / 1000000, waitNone, waitNone < 500 ? waitLastNS / (500 - waitNone) / 1000 : 0,
+		    waitLastMaxNS / 1000);
+		gB2LPollSleeps = gB2LPollSleptNS = gB2LPollLongestNS = 0;
+		waitNone = waitLastNS = waitLastMaxNS = 0;
 		if (boJobs % 5000 == 0) {
 			b2l_diag_record("B2L GPU BO: pages outside the DRAM span (Device GRE when write-combined) %llu of %llu,"
 			    " dram 0x%llx + 0x%llx\n", boPagesDevice, boPagesTotal, gDramBase, gDramSize);

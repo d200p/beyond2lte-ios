@@ -1585,3 +1585,49 @@ empty; the new lines show whether RenderBox has one); IOSurface's shared
 events, which Maps asks the kernel for once and is refused (`0xe00002c7`;
 this tree's `MTLSharedEvent` signals its listeners itself, so nothing is
 known to wait on it).
+
+## Round 130 (boot 130): no faults, and what was still wrong
+
+Boot 130 ran build 122: not one GPU job fault (223 the boot before), with the
+widgets, Maps and Photos in use, and the widgets are no longer black. What
+the user still saw, and what this round does about each:
+
+- **Glitches.** A texture's swizzle was never looked at: the descriptor's
+  `swizzle` was not read, a view made with one said "not applied yet", and
+  the getter always answered the identity. RenderBox (SwiftUI, the widgets)
+  sets one on its descriptors; QuartzCore, CoreImage and IconRendering make
+  views with one. It is now in the texture's description
+  (`b2l_mtl_texture_desc.swizzle`, a view's taken over its parent's by
+  `b2l_mtl_swizzle_over`) and reaches the sampler view over what the format
+  itself gives (`swizzle_apply`). The first six of each kind are logged.
+  API version 9. Test: `tests/test_texture_swizzle.py`.
+- **Maps' labels**: letters missing, some labels a filled rectangle of the
+  halo's colour. Each glyph is drawn twice by one fragment function (a
+  constant tells the halo's pass from the letter's); the halo's alpha is
+  `1 - clamp((|distance| - size) / min(2, size))`, which covers the whole
+  quad when the number it scales the distance by is 0, when the size is
+  huge, or when the atlas's second channel is flat. Which one is not known:
+  `glyph_look` logs what the first twelve such draws are given (constants,
+  the start of every bound buffer, the textures).
+- **Fragment inputs with no vertex output.** `link_varyings` counted them
+  and said nothing more; three pipelines have some (Maps' glyphs three, the
+  widgets' image pipeline one, the stroke pipeline one). The files name the
+  same outputs on both sides, so the vertex function leaves some out for its
+  constants. They read zeros; the log now names each (the first 24).
+- **Jerky.** A frame of the compositor costs 40 to 60 ms of the GPU while
+  something moves: some thirty jobs of 1.6 ms. `B2L GPU PASSES` now splits
+  each 500 jobs' time into vertex/tiler chains and fragment jobs by how much
+  they draw on (`b2l_mali_pass_kind`): the next step depends on whether the
+  time is in a few passes over the whole panel or in many small ones.
+  The kernel does not get an interrupt for a job's end here: it sleeps and
+  looks. `B2L GPU WAIT` says, with the same 500 jobs, how many sleeps there
+  were, how long one really took against what was asked, how many jobs had
+  ended before any sleep and how long after the last sleep the others' end
+  was seen. If a sleep takes much longer than asked, the time is in the
+  waiting and not in the GPU. In boot 130 the 500 jobs of a line took under
+  150 ms in 12 lines of 219, 150 to 300 ms in 20, 300 to 600 ms in 64, 600 ms
+  to a second in 51 and more in 72.
+- **YouTube above 144p is black, with sound.** No line of boot 130 says what
+  the larger frames are. `B2L SURF FORMAT` now says each pixel format
+  surfaces are made with, by whom, and again when one four times larger
+  comes; a description that was refused is said too.

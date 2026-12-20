@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 8
+#define B2L_MTL_API_VERSION 9      /* 9: a texture's swizzle (its description and texture_view_new) */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -63,7 +63,45 @@ struct b2l_mtl_texture_desc {
 	uint32_t mip_levels, array_length, sample_count;
 	uint32_t usage;                 /* MTLTextureUsage */
 	uint32_t storage_mode;          /* MTLStorageMode */
+	uint32_t swizzle;               /* MTLTextureSwizzleChannels, see below; 0: none given */
 };
+
+/*
+ * Round 130: MTLTextureSwizzleChannels, the channel a shader gets for each of
+ * red, green, blue and alpha when it reads the texture: a byte each, red in
+ * the lowest, with MTLTextureSwizzle's values (0 zero, 1 one, 2 red, 3 green,
+ * 4 blue, 5 alpha). A descriptor has one (setSwizzle:) and a view can be
+ * made with one. Until boot 130 neither was looked at: RenderBox, which
+ * draws SwiftUI and the widgets, sets one on its descriptors.
+ * A view's is taken over its parent's: what the view calls red is what the
+ * parent gives for the channel the view names, so a view made without one
+ * reads as its parent does.
+ */
+#define B2L_MTL_SWIZZLE_IDENTITY 0x05040302u
+
+static inline uint32_t
+b2l_mtl_swizzle_over(uint32_t base, uint32_t view)
+{
+	if (base == 0) {
+		base = B2L_MTL_SWIZZLE_IDENTITY;
+	}
+	if (view == 0) {
+		view = B2L_MTL_SWIZZLE_IDENTITY;
+	}
+	uint32_t out = 0;
+	for (unsigned c = 0; c < 4; c++) {
+		uint32_t v = view >> (8 * c) & 0xff;
+		if (v > 5) {
+			v = 2 + c;              /* not a value of MTLTextureSwizzle: the channel itself */
+		}
+		uint32_t b = v < 2 ? v : (base >> (8 * (v - 2)) & 0xff);
+		if (b > 5) {
+			b = v;
+		}
+		out |= b << (8 * c);
+	}
+	return out;
+}
 
 struct b2l_mtl_region {
 	uint32_t x, y, z, width, height, depth;
@@ -307,8 +345,8 @@ struct b2l_mtl_api {
 	/* A view of a texture: the same memory, another format of the same size
 	 * per pixel, a type, a range of levels and of slices. */
 	struct b2l_mtl_texture *(*texture_view_new)(struct b2l_mtl_texture *texture, uint32_t pixel_format,
-	    uint32_t type, uint32_t first_level, uint32_t levels, uint32_t first_slice, uint32_t slices, char *why,
-	    size_t why_size);
+	    uint32_t type, uint32_t first_level, uint32_t levels, uint32_t first_slice, uint32_t slices,
+	    uint32_t swizzle, char *why, size_t why_size);
 
 	/* Version 3 (M4). A blit: every level of the texture after its first
 	 * made from the one before (generateMipmapsForTexture:). */

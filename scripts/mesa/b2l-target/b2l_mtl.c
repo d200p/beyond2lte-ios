@@ -2032,7 +2032,7 @@ target_of(uint32_t type, enum pipe_texture_target fallback)
  * resource, another format of the same size per pixel, a sub-range. */
 static struct b2l_mtl_texture *
 texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t type, uint32_t first_level,
-    uint32_t levels, uint32_t first_slice, uint32_t slices, char *why, size_t why_size)
+    uint32_t levels, uint32_t first_slice, uint32_t slices, uint32_t swizzle, char *why, size_t why_size)
 {
 	if (base == NULL) {
 		say(why, why_size, "no texture");
@@ -2070,6 +2070,7 @@ texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t typ
 	t->desc.type = type;
 	t->desc.mip_levels = levels;
 	t->desc.array_length = is3d ? 1 : slices;
+	t->desc.swizzle = b2l_mtl_swizzle_over(base->desc.swizzle, swizzle);
 	pthread_mutex_lock(&base->dev->lock);
 	pipe_resource_reference(&t->res, base->res);
 	pthread_mutex_unlock(&base->dev->lock);
@@ -3350,6 +3351,15 @@ link_varyings(nir_shader *fs, const struct air_shader_info *vi, const struct air
 			to = (int)spare;
 			taken |= BITFIELD64_BIT(spare);
 			report->varyings_unmatched++;
+			/* Round 130: which one (boot 130: the widgets' image pipeline has one, Maps' glyphs three; a
+			 * vertex function leaves out what its constants make it not write, and the fragment's then
+			 * reads zeros there) */
+			static unsigned said;
+			if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 24) {
+				b2l_drm_note("mtl M2: fragment input %s (%s, %u components) is no output of the vertex function "
+				    "(%u outputs): it reads zeros", in->link != NULL ? in->link : "?", in->name != NULL ? in->name : "?",
+				    in->components, vi->num_varyings);
+			}
 		} else {
 			report->varyings_linked++;
 		}
@@ -5297,6 +5307,26 @@ encoder_reset(struct encoder_state *st, unsigned width, unsigned height, unsigne
 	st->scissor.maxy = height;
 }
 
+/* Round 130: the texture's swizzle (b2l_mtl.h) over what the format itself gives for each channel. */
+static void
+swizzle_apply(struct pipe_sampler_view *templ, uint32_t swizzle)
+{
+	swizzle = b2l_mtl_swizzle_over(0, swizzle);
+	if (swizzle == B2L_MTL_SWIZZLE_IDENTITY) {
+		return;
+	}
+	const unsigned char from[4] = { templ->swizzle_r, templ->swizzle_g, templ->swizzle_b, templ->swizzle_a };
+	unsigned char to[4];
+	for (unsigned c = 0; c < 4; c++) {
+		unsigned v = swizzle >> (8 * c) & 0xff;
+		to[c] = v == 0 ? PIPE_SWIZZLE_0 : v == 1 ? PIPE_SWIZZLE_1 : from[v - 2];
+	}
+	templ->swizzle_r = to[0];
+	templ->swizzle_g = to[1];
+	templ->swizzle_b = to[2];
+	templ->swizzle_a = to[3];
+}
+
 static struct pipe_sampler_view *
 texture_view(struct b2l_mtl_device *dev, struct b2l_mtl_texture *t)
 {
@@ -5304,6 +5334,7 @@ texture_view(struct b2l_mtl_device *dev, struct b2l_mtl_texture *t)
 		struct pipe_sampler_view templ;
 		/* a shader reads the stencil itself (texture2d<uint>), not the depth it is kept with */
 		u_sampler_view_default_template(&templ, t->res, t->stencil8 ? PIPE_FORMAT_X24S8_UINT : t->format);
+		swizzle_apply(&templ, t->desc.swizzle);
 		templ.target = t->target;
 		templ.u.tex.first_level = t->first_level;
 		templ.u.tex.last_level = t->first_level + t->levels - 1;
@@ -6429,6 +6460,85 @@ slow_draw(const struct encoder_state *st, uint64_t us)
 	    "-", (unsigned long long)(us / 1000));
 }
 
+/*
+ * Round 130 (boot 130): Maps draws its map, but of its labels some letters
+ * are missing and some are a filled rectangle of the halo's colour. A glyph
+ * is drawn twice by one fragment function, a constant telling the halo's pass
+ * from the letter's, and the halo's covers its whole quad when one of the
+ * things it reads is not what Maps set: a number at the start of a small
+ * fragment buffer, the halo's size (a varying), the second channel of the
+ * atlas. What the first draws of such a function are given, a line a stage:
+ * the constants their pipeline supplied, the start of every buffer the stage
+ * has, its textures.
+ */
+static void
+glyph_look_stage(const struct encoder_state *st, unsigned s, struct b2l_mtl_function *f, const struct b2l_mtl_draw *draw,
+    unsigned nth)
+{
+	char line[230];
+	int at = snprintf(line, sizeof(line), "%s %s:", s == B2L_MTL_VERTEX ? "vertex" : "fragment", function_name(f));
+	for (unsigned i = 0; i < f->num_constants && at < (int)sizeof(line) - 24; i++) {
+		if (f->constants[i].supplied) {
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " #%u=%llx", f->constants[i].index,
+			    (unsigned long long)f->constants[i].bits);
+		}
+	}
+	b2l_drm_note("mtl M2: glyph draw %u (%u vertices, %u instances) %s", nth, draw->count, draw->instances, line);
+	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+		const struct bound *b = &st->buffers[s][i];
+		const uint8_t *bytes = b->bytes;
+		uint64_t size = b->length;
+		if (bytes == NULL && b->buffer != NULL && b->offset < b->buffer->length) {
+			const uint8_t *base = b->buffer->source != NULL ? b->buffer->source : b->buffer->map;
+			bytes = base != NULL ? base + b->offset : NULL;
+			size = b->buffer->length - b->offset;
+		}
+		if (b->bytes == NULL && b->buffer == NULL) {
+			continue;
+		}
+		at = snprintf(line, sizeof(line), "buffer %u, %llu bytes from +%llu%s:", i, (unsigned long long)size,
+		    (unsigned long long)(b->bytes != NULL ? 0 : b->offset), b->bytes != NULL ? " (setBytes)" : bytes == NULL ?
+		    " (not readable here)" : "");
+		for (unsigned w = 0; bytes != NULL && w < 12 && 4 * (uint64_t)w + 4 <= size && at < (int)sizeof(line) - 10; w++) {
+			uint32_t word;
+			memcpy(&word, bytes + 4 * w, 4);
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %08x", word);
+		}
+		b2l_drm_note("mtl M2: glyph draw %u %s %s", nth, s == B2L_MTL_VERTEX ? "vertex" : "fragment", line);
+	}
+	for (unsigned i = 0; i < B2L_MTL_MAX_TEXTURES; i++) {
+		const struct b2l_mtl_texture *t = st->textures[s][i];
+		if (t != NULL) {
+			b2l_drm_note("mtl M2: glyph draw %u %s texture %u: format %u, %ux%u, %u levels, swizzle %08x, usage 0x%x%s%s",
+			    nth, s == B2L_MTL_VERTEX ? "vertex" : "fragment", i, t->desc.pixel_format, t->desc.width, t->desc.height,
+			    t->desc.mip_levels, b2l_mtl_swizzle_over(0, t->desc.swizzle), t->desc.usage,
+			    t->linear_buffer != NULL ? ", on a buffer" : "", st->samplers[s][i] != NULL ? "" : ", no sampler at its index");
+		}
+	}
+}
+
+static void
+glyph_look(const struct encoder_state *st, const struct b2l_mtl_draw *draw)
+{
+	static unsigned looked;
+	if (__atomic_load_n(&looked, __ATOMIC_RELAXED) >= 12) {        /* (every draw comes by here) */
+		return;
+	}
+	const struct b2l_mtl_render_pipeline *p = st->pipeline;
+	const char *name = p != NULL && p->fragment != NULL ? function_name(p->fragment) : NULL;
+	if (name == NULL || strstr(name, "lyph") == NULL) {
+		return;
+	}
+	const unsigned nth = __atomic_fetch_add(&looked, 1, __ATOMIC_RELAXED);
+	if (nth >= 12) {
+		return;
+	}
+	glyph_look_stage(st, B2L_MTL_FRAGMENT, p->fragment, draw, nth);
+	if (p->vertex != NULL) {
+		glyph_look_stage(st, B2L_MTL_VERTEX, p->vertex, draw, nth);
+	}
+}
+
 /* M4: where a command buffer's time goes, encoding it (CPU) or waiting for
  * the GPU at its end; every 600 command buffers, under the device lock. */
 static void
@@ -6616,6 +6726,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			break;
 		case OP_DRAW: {
 			const uint64_t d0 = now_us();
+			glyph_look(st, &op->u.draw);
 			exec_draw(dev, st, &op->u.draw, first, sizeof(first));
 			if (st->pipeline != NULL && (st->pipeline->bind[B2L_MTL_VERTEX].ssbo_written |
 			    st->pipeline->bind[B2L_MTL_FRAGMENT].ssbo_written) != 0) {
@@ -6817,5 +6928,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* version 8 changed a structure */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 and 9 changed a structure */
 }

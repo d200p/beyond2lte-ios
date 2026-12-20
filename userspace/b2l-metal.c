@@ -1176,6 +1176,17 @@ texture_desc_of(id d, struct b2l_mtl_texture_desc *out)
 	out->sample_count = (uint32_t)msg_u(d, "sampleCount");
 	out->usage = (uint32_t)msg_u(d, "usage");
 	out->storage_mode = (uint32_t)msg_u(d, "storageMode");
+	/* Round 130: the descriptor's swizzle (b2l_mtl.h). Four bytes in a register, red in the lowest. */
+	if (responds(d, "swizzle")) {
+		out->swizzle = (uint32_t)msg_u(d, "swizzle");
+		static unsigned said;
+		if (b2l_mtl_swizzle_over(0, out->swizzle) != B2L_MTL_SWIZZLE_IDENTITY &&
+		    __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
+			say("texture %ux%u format %u made with a swizzle: red %u green %u blue %u alpha %u (0 zero, 1 one, 2 red ... 5 alpha)",
+			    out->width, out->height, out->pixel_format, out->swizzle & 0xff, out->swizzle >> 8 & 0xff,
+			    out->swizzle >> 16 & 0xff, out->swizzle >> 24);
+		}
+	}
 }
 
 static id
@@ -1362,13 +1373,13 @@ texture_iosurface(id self, SEL _cmd)
 	return s != NULL ? s->surface : NULL;
 }
 
-/* MTLTextureSwizzleChannels: red, green, blue, alpha (2, 3, 4, 5). */
+/* MTLTextureSwizzleChannels: red, green, blue, alpha (2, 3, 4, 5) when none was given. */
 static uint32_t
 texture_swizzle(id self, SEL _cmd)
 {
-	(void)self;
 	(void)_cmd;
-	return 0x05040302u;
+	struct texture_state *s = state_of(self);
+	return b2l_mtl_swizzle_over(0, s != NULL ? s->desc.swizzle : 0);
 }
 
 static struct b2l_mtl_texture *
@@ -1381,10 +1392,11 @@ mesa_texture(id texture)
 
 /* newTextureViewWithPixelFormat:[textureType:levels:slices:[swizzle:]]: the
  * same memory read as another format of the same size per pixel, over a
- * range of levels and slices. A swizzle other than the identity is not
- * applied yet (logged once). */
+ * range of levels and slices, with a swizzle (round 130; 0: none given)
+ * taken over the texture's own. */
 static id
-texture_view_make(id self, SEL _cmd, unsigned long format, unsigned long type, CFRange levels, CFRange slices)
+texture_view_make(id self, SEL _cmd, unsigned long format, unsigned long type, CFRange levels, CFRange slices,
+    uint32_t swizzle)
 {
 	struct texture_state *s = state_of(self);
 	if (s == NULL) {
@@ -1392,8 +1404,8 @@ texture_view_make(id self, SEL _cmd, unsigned long format, unsigned long type, C
 	}
 	char why[160] = "";
 	struct b2l_mtl_texture *mt = mtl->texture_view_new(s->mt, (uint32_t)format, (uint32_t)type,
-	    (uint32_t)levels.location, (uint32_t)levels.length, (uint32_t)slices.location, (uint32_t)slices.length, why,
-	    sizeof(why));
+	    (uint32_t)levels.location, (uint32_t)levels.length, (uint32_t)slices.location, (uint32_t)slices.length,
+	    swizzle, why, sizeof(why));
 	if (mt == NULL) {
 		say("-%s: %s", sel_getName(_cmd), why);
 		return nil;
@@ -1403,6 +1415,7 @@ texture_view_make(id self, SEL _cmd, unsigned long format, unsigned long type, C
 	desc.type = (uint32_t)type;
 	desc.mip_levels = (uint32_t)levels.length;
 	desc.array_length = (uint32_t)slices.length;
+	desc.swizzle = b2l_mtl_swizzle_over(s->desc.swizzle, swizzle);
 	id view = texture_wrap(mt, &desc, s->surface, s->plane, s->options);
 	struct texture_state *v = state_of(view);
 	if (v != NULL) {
@@ -1423,23 +1436,25 @@ texture_view_format(id self, SEL _cmd, unsigned long format)
 	CFRange levels = { 0, (CFIndex)ONE(s->desc.mip_levels) };
 	CFRange slices = { 0, (CFIndex)(s->desc.type == 5 ? 6 : s->desc.type == 6 ? 6 * ONE(s->desc.array_length) :
 	    ONE(s->desc.array_length)) };
-	return texture_view_make(self, _cmd, format, s->desc.type, levels, slices);
+	return texture_view_make(self, _cmd, format, s->desc.type, levels, slices, 0);
 }
 
 static id
 texture_view_range(id self, SEL _cmd, unsigned long format, unsigned long type, CFRange levels, CFRange slices)
 {
-	return texture_view_make(self, _cmd, format, type, levels, slices);
+	return texture_view_make(self, _cmd, format, type, levels, slices, 0);
 }
 
 static id
 texture_view_swizzle(id self, SEL _cmd, unsigned long format, unsigned long type, CFRange levels, CFRange slices,
     uint32_t swizzle)
 {
-	if (swizzle != 0x05040302u && first_time(_cmd)) {
-		say("-%s: swizzle 0x%08x not applied yet", sel_getName(_cmd), swizzle);
+	static unsigned said;
+	if (b2l_mtl_swizzle_over(0, swizzle) != B2L_MTL_SWIZZLE_IDENTITY && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
+		say("texture view of format %lu made with a swizzle: red %u green %u blue %u alpha %u", format, swizzle & 0xff,
+		    swizzle >> 8 & 0xff, swizzle >> 16 & 0xff, swizzle >> 24);
 	}
-	return texture_view_make(self, _cmd, format, type, levels, slices);
+	return texture_view_make(self, _cmd, format, type, levels, slices, swizzle);
 }
 
 static id

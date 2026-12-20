@@ -275,6 +275,10 @@ static uint64_t now(void *c) { (void)c; return clock_us; }
 static const struct b2l_mali_io io_clock = { NULL, r, w, d88, now };
 static uint64_t alloc_next;
 static uint64_t pa_alloc(unsigned pages) { uint64_t p = alloc_next; alloc_next += pages * 4096ull; return p; }
+int pass_read(void *ctx, uint64_t va, void *to, unsigned bytes) {
+ if (va < 0x1000 || va - 0x1000 > 256 - bytes) return 0;
+ memcpy(to, (const char *)ctx + (va - 0x1000), bytes); return 1;
+}
 int main(void) {
  mem = calloc(MEM_PAGES, 4096); assert(mem); alloc_next = PA_BASE;
  const unsigned W = 1440, H = 2904, S = W * 4, TABLES = 16;
@@ -398,6 +402,27 @@ int main(void) {
  g.ignore_shader = 1;
  const char *failed = b2l_mali_power_on(&io);
  assert(failed && !strcmp(failed, "shader"));
+ /* round 130: what a job's time is counted under */
+ {
+  static uint32_t mem[64];
+  extern int pass_read(void *ctx, uint64_t va, void *to, unsigned bytes);
+  memset(mem, 0, sizeof(mem));
+  mem[10] = 0x1080 | 1; mem[11] = 0;                    /* the framebuffer at 0x1080, tagged in its low bits */
+  mem[32 + 8] = (3040 - 1) << 16 | (1440 - 1);          /* (0x1080 - 0x1000) / 4 = 32: its ninth word */
+  assert(b2l_mali_pass_kind(pass_read, mem, 0x1000, 0) == B2L_MALI_PASS_TILER);
+  assert(b2l_mali_pass_kind(pass_read, mem, 0x1000, 1) == B2L_MALI_PASS_FULL);
+  mem[32 + 8] = (1024 - 1) << 16 | (1024 - 1);
+  assert(b2l_mali_pass_kind(pass_read, mem, 0x1000, 1) == B2L_MALI_PASS_MEDIUM);
+  mem[32 + 8] = (512 - 1) << 16 | (512 - 1);
+  assert(b2l_mali_pass_kind(pass_read, mem, 0x1000, 1) == B2L_MALI_PASS_SMALL);
+  mem[32 + 8] = 0;                                      /* one pixel */
+  assert(b2l_mali_pass_kind(pass_read, mem, 0x1000, 1) == B2L_MALI_PASS_SMALL);
+  mem[10] = 0x9000;                                     /* a framebuffer that is not there */
+  assert(b2l_mali_pass_kind(pass_read, mem, 0x1000, 1) == B2L_MALI_PASS_UNKNOWN);
+  mem[10] = 0;
+  assert(b2l_mali_pass_kind(pass_read, mem, 0x1000, 1) == B2L_MALI_PASS_UNKNOWN);
+  assert(b2l_mali_pass_kind(pass_read, mem, 0x8000, 1) == B2L_MALI_PASS_UNKNOWN);     /* nor the job */
+ }
  puts("PASS");
  return 0;
 }

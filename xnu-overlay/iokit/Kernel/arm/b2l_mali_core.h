@@ -882,4 +882,41 @@ b2l_mali_run_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, u
 	return 0;
 }
 
+/*
+ * Round 130 (boot 130: "the system is very jerky"). A frame of the compositor
+ * takes 40 to 60 ms of the GPU while something moves (some thirty jobs of
+ * 1.6 ms), so no more than twenty frames a second come out, and nothing said
+ * which jobs the time goes to. Where a job's time is counted: the vertex and
+ * tiler chains, and the fragment jobs by how much they draw on, which a
+ * fragment job's framebuffer says (its ninth word: width and height, each
+ * less one, 16 bits each).
+ */
+enum {
+	B2L_MALI_PASS_TILER,            /* a vertex/tiler chain */
+	B2L_MALI_PASS_SMALL,            /* a fragment job on less than half a million pixels */
+	B2L_MALI_PASS_MEDIUM,
+	B2L_MALI_PASS_FULL,             /* on three million and more: the panel has 4.4 */
+	B2L_MALI_PASS_UNKNOWN,          /* a fragment job whose framebuffer could not be read */
+	B2L_MALI_PASS_KINDS
+};
+
+static inline unsigned
+b2l_mali_pass_kind(b2l_mali_gpu_read read, void *ctx, uint64_t jc, int fragment)
+{
+	uint32_t at[2], size;
+
+	if (!fragment) {
+		return B2L_MALI_PASS_TILER;
+	}
+	if (!read(ctx, jc + 40, at, sizeof(at))) {      /* words 10 and 11 of the job: its framebuffer, tagged */
+		return B2L_MALI_PASS_UNKNOWN;
+	}
+	const uint64_t fbd = ((uint64_t)at[0] | (uint64_t)at[1] << 32) & ~0x3full;
+	if (fbd == 0 || !read(ctx, fbd + 32, &size, sizeof(size))) {
+		return B2L_MALI_PASS_UNKNOWN;
+	}
+	const uint64_t pixels = (uint64_t)((size & 0xffff) + 1) * ((size >> 16) + 1);
+	return pixels >= 3000000 ? B2L_MALI_PASS_FULL : pixels >= 500000 ? B2L_MALI_PASS_MEDIUM : B2L_MALI_PASS_SMALL;
+}
+
 #endif /* _B2L_MALI_CORE_H */
