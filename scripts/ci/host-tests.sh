@@ -60,6 +60,7 @@ python3 tests/test_say_limit.py
 python3 tests/test_drm_mapping.py
 python3 tests/test_metal_handlers.py
 python3 tests/test_pan_push_ubo.py
+python3 tests/test_pan_sampler_count.py
 python3 tests/test_speaker_sound.py
 python3 tests/test_ubo_compact.py
 python3 tests/test_bt_traffic.py
