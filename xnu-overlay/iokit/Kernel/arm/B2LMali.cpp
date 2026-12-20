@@ -350,7 +350,7 @@ class B2LMali : public IOService {
 	bool checkPass(uint64_t tilerNS, uint64_t fragmentNS);
 	void reportFault(unsigned run);
 	static int gpuRead(void *owner, uint64_t va, void *to, unsigned bytes);
-	void chainNote(uint64_t jc, unsigned slot);
+	void chainNote(uint64_t jc, unsigned slot, bool kinds);
 	uint64_t lastTilerChain;        /* the chain run just before, 0 after a fragment job */
 	int lastTilerPid;
 	void selfTest();
@@ -2512,32 +2512,84 @@ B2LMali::gpuRead(void *owner, uint64_t va, void *to, unsigned bytes)
 
 /* Round 127: which job failed and what its draw points at (b2l_mali_chain_walk).
  * A fragment job is one for the whole pass: then the pass's draws, which came
- * in the chain before it, are counted instead. */
+ * in the chain before it, are counted instead.
+ * Round 128: for a fragment job also what the GPU left in its header (where
+ * it stopped, and the address it gives), its framebuffer, and the draws of the
+ * pass by what their tables hold (b2l_mali_pass_look); `kinds`: each kind on
+ * a line of its own (the first two faults of a process). */
 void
-B2LMali::chainNote(uint64_t jc, unsigned slot)
+B2LMali::chainNote(uint64_t jc, unsigned slot, bool kinds)
 {
 	struct b2l_mali_chain c;
-	const bool pass = slot == B2L_MALI_SLOT_FRAGMENT && lastTilerChain != 0 && lastTilerPid == jobPid;
-	b2l_mali_chain_walk(gpuRead, this, pass ? lastTilerChain : jc, &c);
+	struct b2l_mali_pass p;
+	const bool fragment = slot == B2L_MALI_SLOT_FRAGMENT;
+	const bool pass = fragment && lastTilerChain != 0 && lastTilerPid == jobPid;
+	const uint64_t chain = pass ? lastTilerChain : jc;
+	uint64_t fault = 0;
+	b2l_mali_chain_walk(gpuRead, this, chain, &c);
 	b2l_diag_record("B2L GPU FAULT: pid %d %s: %u jobs, %u with a draw; no uniform table %u, no push constants %u, no state"
 	    " %u\n", jobPid, pass ? "fragment, its pass" : "its chain", c.jobs, c.draws, c.no_ubos,
 	    c.no_push, c.no_state);
+	if (fragment) {
+		uint32_t j[16] = {}, f[16] = {};
+		const bool got = gpuRead(this, jc, j, sizeof(j));
+		const uint64_t fbd = ((uint64_t)j[10] | (uint64_t)j[11] << 32) & ~0x3full;
+		const bool have = got && gpuRead(this, fbd, f, sizeof(f));
+		const uint64_t shaders = (uint64_t)f[6] | (uint64_t)f[7] << 32;
+		fault = (uint64_t)j[2] | (uint64_t)j[3] << 32;
+		b2l_diag_record("B2L GPU FAULT: fragment job 0x%llx%s: status 0x%x, first task not done %u, fault pointer 0x%llx;"
+		    " framebuffer 0x%llx%s: words 0 0x%x, 11 0x%x, 12 0x%x, sample positions 0x%x%08x, frame shaders 0x%llx,"
+		    " tiler 0x%x%08x\n", jc, got ? "" : " (not read)", j[0], j[1], fault, fbd, have ? "" : " (not read)", f[0],
+		    f[11], f[12], f[5], f[4], shaders, f[15], f[14]);
+		for (unsigned i = 0; have && shaders != 0 && i < 3; i++) {
+			uint32_t draw[32];
+			struct b2l_mali_look l;
+			if ((f[0] >> (3 * i) & 7) == 0 || !gpuRead(this, shaders + 128 * i, draw, sizeof(draw))) {
+				continue;
+			}
+			b2l_mali_draw_look(gpuRead, this, draw, &l);
+			b2l_diag_record("B2L GPU FAULT: frame shader %u (mode %u): UBOs %u (no address 0x%x), textures %u (not there"
+			    " 0x%x), samplers %u, missing 0x%x, program 0x%llx\n", i, f[0] >> (3 * i) & 7, l.ubos, l.ubo_zero,
+			    l.textures, l.texture_zero, l.samplers, l.missing, l.program);
+		}
+	} else if (c.found) {
+		fault = c.fault;
+	}
+	b2l_mali_pass_look(gpuRead, this, chain, fragment ? 1u << 7 : 1u << 4 | 1u << 5, fault, &p);
+	char where[72];
+	if (fault == 0) {
+		snprintf(where, sizeof(where), "none given");
+	} else if (p.near_bytes == ~0ull) {
+		snprintf(where, sizeof(where), "in no table of these draws");
+	} else {
+		snprintf(where, sizeof(where), "%llu bytes into word %u of the draw of job %u", p.near_bytes, p.near_word,
+		    p.near_draw);
+	}
+	b2l_diag_record("B2L GPU FAULT: %u %s draws looked at, of %u kinds (%u more draws of others); storage %08x %08x at"
+	    " 0x%x%08x; fault pointer: %s\n", p.draws, fragment ? "fragment" : "vertex", p.kinds, p.more, p.storage[0],
+	    p.storage[1], p.storage[3], p.storage[2], where);
+	for (unsigned k = 0; kinds && k < p.kinds; k++) {
+		const struct b2l_mali_look *l = &p.kind[k].look;
+		b2l_diag_record("B2L GPU FAULT: kind %u: %u draws from job %u: UBOs %u (no address 0x%x), textures %u (not there"
+		    " 0x%x), samplers %u, varyings %u, missing 0x%x, program 0x%llx\n", k, p.kind[k].count, p.kind[k].first,
+		    l->ubos, l->ubo_zero, l->textures, l->texture_zero, l->samplers, l->varyings, l->missing, l->program);
+	}
 	if (!c.found || !c.has_draw) {
 		return;
 	}
 	const uint64_t ubos = b2l_mali_draw_pointer(c.draw, B2L_MALI_DRAW_UBOS),
 	    push = b2l_mali_draw_pointer(c.draw, B2L_MALI_DRAW_PUSH),
 	    state = b2l_mali_draw_pointer(c.draw, B2L_MALI_DRAW_STATE);
-	uint32_t u[8] = {}, p[8] = {}, s[4] = {};
+	uint32_t u[8] = {}, pu[8] = {}, s[4] = {};
 	gpuRead(this, ubos, u, sizeof(u));
-	gpuRead(this, push, p, sizeof(p));
+	gpuRead(this, push, pu, sizeof(pu));
 	gpuRead(this, state, s, sizeof(s));
 	b2l_diag_record("B2L GPU FAULT: job %u type %u status 0x%x at 0x%llx, fault pointer 0x%llx; program 0x%08x%08x, storage"
 	    " 0x%llx\n", c.position, c.type, c.status, c.va, c.fault, s[1], s[0],
 	    b2l_mali_draw_pointer(c.draw, B2L_MALI_DRAW_STORAGE));
 	b2l_diag_record("B2L GPU FAULT: uniform table 0x%llx: %08x%08x %08x%08x %08x%08x %08x%08x; push 0x%llx: %08x %08x %08x"
-	    " %08x %08x %08x %08x %08x\n", ubos, u[1], u[0], u[3], u[2], u[5], u[4], u[7], u[6], push, p[0], p[1], p[2], p[3],
-	    p[4], p[5], p[6], p[7]);
+	    " %08x %08x %08x %08x %08x\n", ubos, u[1], u[0], u[3], u[2], u[5], u[4], u[7], u[6], push, pu[0], pu[1], pu[2],
+	    pu[3], pu[4], pu[5], pu[6], pu[7]);
 }
 
 /* One job chain, as DRM_IOCTL_PANFROST_SUBMIT, awaited here. */
@@ -2631,7 +2683,7 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			    (status & B2L_MALI_STATUS_MMU_FAULT) ? ", stopped on an MMU fault" : status == 0 ? ", timed out" : "",
 			    jobPid, faultBy[who].count, boFaults);
 			reportFault((unsigned)boJobs);
-			chainNote(jc, slot);
+			chainNote(jc, slot, faultBy[who].count <= 2);
 		}
 		/* A faulted address space stays stopped until the GPU is reset. */
 		if (b2l_mali_soft_reset(&io) && b2l_mali_power_on(&io) == NULL) {

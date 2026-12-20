@@ -1452,3 +1452,37 @@ table, push constants or state, and for the failed one its program, its
 tables and its first words (`b2l_mali_chain_walk`).
 
 None of this has run on the phone yet.
+
+## Round 128 (boot 128): half a fix, and what is left
+
+Boot 128 (build 120): backboardd had no failed job at all (428 at the same
+point of boot 127), the handlers of a command buffer reached 65, the memory
+stayed at 683 MB. Most widgets are drawn and Maps shows the map on the whole
+screen. Still wrong: 271 fragment jobs failed, and what a failed job has not
+drawn stays as it was (Maps moves and most of the map stands still) or is
+noise (the Weather and Photos widgets).
+
+**Maps: reads of address 0** (195 jobs). Seen from the log: the first passes
+(clear, grid) are whole; the ones that fail are the passes with the map in
+them. The fault's source is the shader's own load, not the fetch of a
+descriptor as in boot 127. In the whole system three pipelines have more than
+16 UBOs, VectorKit's DaVinci ground, fill and stroke: a Metal buffer index was
+the UBO's number, and they name buffers up to 26 (of which, with their
+function constants in, they read 3 to 6). Panfrost offers 16 a stage.
+`compact_ubos()` numbers the buffers such a shader reads again from 0; the
+pipeline keeps which Metal buffer each one is. Shaders with fewer than 16 are
+not touched. That more than 16 is what the GPU does not take is a guess the
+next boot will settle (`tests/test_ubo_compact.py` runs the renumbering).
+
+**Widgets: 0x5a, an address out of range** (75 jobs, RenderBox's
+`uber_fragment`). Not explained. One thing that could do it is closed: a
+constant buffer with fewer bytes than the shader reads of it at fixed places
+now gets a copy with zeros after them, and says so (`constant_short`).
+
+**What a failed fragment job says now** (`b2l_mali_pass_look`): what the GPU
+left in the job's header (the first task not done and the address it gives),
+the framebuffer's words and its frame shaders, the local storage, and the
+draws of the pass by kind: how many uniform buffers, textures and samplers
+the state counts, which entries of the uniform table have no address, which
+textures have no surface, which tables are missing; and in which draw's table
+the GPU's address lies.

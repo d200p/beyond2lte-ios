@@ -84,6 +84,67 @@ static void chain_test(uint64_t page, uint64_t va) {
  b2l_mali_chain_walk(chain_read, NULL, 0x30000000, &c);                /* not there at all */
  assert(!c.jobs && !c.found);
 }
+/* Round 128: the draws of a pass by what their tables hold. One page of descriptors after the jobs:
+ * a state with 3 uniform buffers, 2 textures and 1 sampler; a table whose entry 1 has no address;
+ * a texture with its surface and one without. */
+static void look_test(uint64_t page, uint64_t va, uint64_t tables, uint64_t tva) {
+ uint32_t *t = (uint32_t *)pa_ptr(tables);
+ struct b2l_mali_pass p; struct b2l_mali_look l;
+ memset(t, 0, 4096);
+ /* +0: the state */
+ t[0] = 0x9000; t[2] = 1 | 2u << 16; t[3] = 4 | 5u << 16; t[4] = 3 | 0xabc00;
+ /* +0x100: uniform table, entries 0 and 2 with an address, 1 without (its size alone does not count) */
+ t[64] = 3 | 0x5000u << 8; t[65] = 0; t[66] = 7; t[67] = 0; t[68] = 0; t[69] = 0x12;
+ /* +0x200: textures; +0x300: the first one's surface list */
+ t[128] = 2 | 1u << 4; t[132] = (uint32_t)(tva + 0x300); t[192] = 0x7000;
+ t[136] = 2 | 1u << 4; t[140] = (uint32_t)(tva + 0x340);                /* a list that begins with 0 */
+ for (unsigned i = 0; i < 4; i++) {
+  uint32_t *j = (uint32_t *)pa_ptr(page) + i * 64, *d = j + (i & 1 ? 32 : 16);
+  memset(j, 0, 256);
+  j[0] = 1; j[4] = 1 | (i & 1 ? 7u : 5u) << 1; j[6] = i < 3 ? (uint32_t)(va + (i + 1) * 256) : 0;
+  d[6] = (uint32_t)(tva + 0x100); d[8] = (uint32_t)(tva + 0x200); d[10] = (uint32_t)(tva + 0x400);
+  d[14] = (uint32_t)tva; d[28] = (uint32_t)(tva + 0x500);
+ }
+ t[320] = 6; t[322] = 0x8000;                                           /* +0x500: local storage */
+ uint32_t draw[32]; memcpy(draw, (uint32_t *)pa_ptr(page) + 32 + 64, sizeof(draw));
+ b2l_mali_draw_look(chain_read, NULL, draw, &l);
+ assert(l.ubos == 3 && l.textures == 2 && l.samplers == 1 && l.attributes == 4 && l.varyings == 5 && l.program == 0x9000);
+ assert(l.ubo_zero == 2 && l.texture_zero == 2 && l.missing == 0);
+ /* the fragment side alone: the two tiler jobs, one kind; the address the GPU gave is in the textures */
+ b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, tva + 0x224, &p);
+ assert(p.draws == 2 && p.kinds == 1 && p.more == 0 && p.kind[0].count == 2 && p.kind[0].first == 2);
+ assert(p.kind[0].look.ubo_zero == 2 && p.kind[0].look.texture_zero == 2);
+ assert(p.near_bytes == 0x24 && p.near_word == 8 && p.near_draw == 2 && p.storage[0] == 6 && p.storage[2] == 0x8000);
+ /* in the program: word 0; far from everything: nothing */
+ b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0x9010, &p);
+ assert(p.near_bytes == 0x10 && p.near_word == 0);
+ b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0x40000000, &p);
+ assert(p.near_bytes == ~0ull);
+ /* the vertex side, and a second kind: the last tiler job loses its tables */
+ b2l_mali_pass_look(chain_read, NULL, va, 1u << 5, 0, &p);
+ assert(p.draws == 2 && p.kinds == 1 && p.near_bytes == ~0ull);
+ uint32_t *d = (uint32_t *)pa_ptr(page) + 3 * 64 + 32;
+ d[6] = d[8] = d[10] = d[28] = 0;
+ b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0, &p);
+ assert(p.draws == 2 && p.kinds == 2 && p.kind[1].first == 4 && p.kind[1].count == 1);
+ assert(p.kind[1].look.missing == (B2L_MALI_NO_UBOS | B2L_MALI_NO_TEXTURES | B2L_MALI_NO_SAMPLERS | B2L_MALI_NO_STORAGE));
+ d[14] = 0;
+ b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0, &p);
+ assert(p.kind[1].look.missing == B2L_MALI_NO_STATE);
+ d[14] = 0x30000000;                                                    /* a state that is not there */
+ b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0, &p);
+ assert(p.kind[1].look.missing == B2L_MALI_UNREADABLE);
+ /* more kinds than are kept: counted */
+ for (unsigned i = 0; i < 12; i++) {
+  uint32_t *j = (uint32_t *)pa_ptr(page) + i * 64;
+  memset(j, 0, 256);
+  j[0] = 1; j[4] = 1 | 7u << 1; j[6] = i < 11 ? (uint32_t)(va + (i + 1) * 256) : 0;
+  j[32 + 14] = (uint32_t)(tva + 0x600 + i * 32); t[384 + i * 8] = 0x9000; t[384 + i * 8 + 2] = i + 1;
+  j[32 + 10] = 0x1000; j[32 + 28] = 0x1000;
+ }
+ b2l_mali_pass_look(chain_read, NULL, va, 1u << 7, 0, &p);
+ assert(p.draws == 12 && p.kinds == B2L_MALI_KINDS && p.more == 4 && p.kind[7].look.samplers == 8);
+}
 /* Decode and execute the fragment job as the hardware would. */
 static int execute(uint64_t job_va) {
  uint32_t job[12], fbd[16], rtd[16];
@@ -270,7 +331,9 @@ int main(void) {
  { uint32_t v; assert(gpu_read(RT + S * H, &v, 4)); assert(v == 0x5aa55aa5); }
  assert(g.jobs == 1);
 
- { uint64_t chain = pa_alloc(1); assert(b2l_mali_pt_map(&pt, JOB + 0x1000, chain)); chain_test(chain, JOB + 0x1000); }
+ { uint64_t chain = pa_alloc(1); assert(b2l_mali_pt_map(&pt, JOB + 0x1000, chain)); chain_test(chain, JOB + 0x1000);
+   uint64_t tables = pa_alloc(1); assert(b2l_mali_pt_map(&pt, JOB + 0x2000, tables));
+   look_test(chain, JOB + 0x1000, tables, JOB + 0x2000); }
 
  /* A job that reads an unmapped address reports the JS_STATUS fault. */
  assert(b2l_mali_run_job(&io, B2L_MALI_SLOT_FRAGMENT, 0x30000000, 1000) == 0x42);

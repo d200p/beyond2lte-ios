@@ -3107,6 +3107,10 @@ struct stage_bindings {
 	/* round 122: the bytes of each constant buffer the shader reads when it
 	 * reads fixed ones only, 0 when it also computes where to read */
 	uint32_t ubo_bytes[B2L_MTL_MAX_BUFFERS];
+	/* round 128: the Metal buffer index of each UBO: its own number, or what
+	 * compact_ubos() left of them */
+	uint8_t ubo_slot[B2L_MTL_MAX_BUFFERS];
+	uint32_t ubos_read;                     /* compact_ubos: the Metal indexes, 0 when left as they were */
 };
 
 struct b2l_mtl_render_pipeline {
@@ -3397,11 +3401,111 @@ blend_op(uint32_t op)
 	}
 }
 
+/*
+ * Round 128 (boot 128: Maps drew part of the map and left the rest as it was;
+ * 195 fragment jobs stopped reading address 0, each one a frame cut short).
+ *
+ * A Metal buffer index is the UBO's number, so a function that names
+ * [[buffer(26)]] had 27 UBOs, whichever of them it reads. In the whole system
+ * only three pipelines had more than 16, VectorKit's DaVinci ground, fill and
+ * stroke, and the jobs that stopped were the passes that draw with them.
+ * Panfrost itself offers 16 constant buffers a stage and nobody has run this
+ * GPU with more; an entry of the table the shader does not read is left zero.
+ *
+ * A shader with 16 UBOs or more gets them numbered again from 0, the ones it
+ * reads and no others (after the function constants are folded in,
+ * ground_fragment reads 3 to 6 of its 22). slot[n] is the Metal index of UBO
+ * n. Shaders with fewer are left as they are: they work.
+ * Returns -1 when the shader is left as it was (fewer than 16, or an index
+ * that is computed), else how many it reads.
+ */
+#define COMPACT_UBOS_FROM 16
+static int
+compact_ubos(nir_shader *nir, uint8_t slot[B2L_MTL_MAX_BUFFERS], uint32_t *read)
+{
+	*read = 0;
+	if (nir->info.num_ubos < COMPACT_UBOS_FROM) {
+		return -1;
+	}
+	uint32_t seen = 0;
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				if (instr->type != nir_instr_type_intrinsic) {
+					continue;
+				}
+				const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+				if (in->intrinsic != nir_intrinsic_load_ubo) {
+					continue;
+				}
+				if (!nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) >= B2L_MTL_MAX_BUFFERS) {
+					return -1;
+				}
+				seen |= 1u << nir_src_as_uint(in->src[0]);
+			}
+		}
+	}
+	unsigned dense[B2L_MTL_MAX_BUFFERS] = { 0 }, n = 0;
+	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+		if (seen & (1u << i)) {
+			dense[i] = n;
+			slot[n++] = (uint8_t)i;
+		}
+	}
+	nir_foreach_function_impl(impl, nir) {
+		nir_builder b = nir_builder_at(nir_before_impl(impl));
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr_safe(instr, block) {
+				if (instr->type != nir_instr_type_intrinsic) {
+					continue;
+				}
+				nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+				if (in->intrinsic != nir_intrinsic_load_ubo) {
+					continue;
+				}
+				b.cursor = nir_before_instr(instr);
+				nir_src_rewrite(&in->src[0], nir_imm_int(&b, (int)dense[nir_src_as_uint(in->src[0])]));
+			}
+		}
+		nir_metadata_preserve(impl, nir_metadata_control_flow);
+	}
+	nir_opt_dce(nir);               /* the old indexes */
+	nir->info.num_ubos = n;
+	*read = seen;
+	return (int)n;
+}
+
+static void collect_bindings(const struct air_shader_info *info, const nir_shader *nir, struct stage_bindings *b);
+
+/* compact_ubos, then what the stage reads; one line for a shader that was renumbered (the first 24). */
+static void
+stage_bindings_of(const struct air_shader_info *info, nir_shader *nir, const char *name, struct stage_bindings *b)
+{
+	uint8_t slot[B2L_MTL_MAX_BUFFERS] = { 0 };
+	uint32_t read = 0;
+	const unsigned before = nir->info.num_ubos;
+	const int n = compact_ubos(nir, slot, &read);
+	collect_bindings(info, nir, b);
+	if (n < 0) {
+		return;
+	}
+	memcpy(b->ubo_slot, slot, sizeof(b->ubo_slot));
+	b->ubos_read = read;
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24) {
+		b2l_drm_note("mtl M2: %s: %u constant buffers by number, %d read (0x%x): numbered again from 0%s", name, before, n,
+		    read, n >= COMPACT_UBOS_FROM ? "; STILL 16 or more" : "");
+	}
+}
+
 /* What one stage reads (struct stage_bindings), from its interface. */
 static void
 collect_bindings(const struct air_shader_info *info, const nir_shader *nir, struct stage_bindings *b)
 {
 	memset(b, 0, sizeof(*b));
+	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+		b->ubo_slot[i] = (uint8_t)i;
+	}
 	b->ubos = MIN2(nir->info.num_ubos, B2L_MTL_MAX_BUFFERS);
 	bool computed[B2L_MTL_MAX_BUFFERS] = { false };
 	nir_foreach_function_impl(impl, nir) {
@@ -4314,9 +4418,9 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 	if (vs->info.outputs_written & (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)) {
 		p->clip_planes = MIN2(vs->info.clip_distance_array_size, 8);
 	}
-	collect_bindings(&desc->vertex->info, vs, &p->bind[B2L_MTL_VERTEX]);
+	stage_bindings_of(&desc->vertex->info, vs, function_name(desc->vertex), &p->bind[B2L_MTL_VERTEX]);
 	if (fs != NULL) {
-		collect_bindings(&desc->fragment->info, fs, &p->bind[B2L_MTL_FRAGMENT]);
+		stage_bindings_of(&desc->fragment->info, fs, function_name(desc->fragment), &p->bind[B2L_MTL_FRAGMENT]);
 	}
 
 	struct pipe_blend_state blend;
@@ -4511,7 +4615,7 @@ compute_pipeline_new(struct b2l_mtl_device *dev, struct b2l_mtl_function *functi
 	nir_shader *nir = nir_shader_clone(NULL, function->nir);
 	fold_scratch(nir, function_name(function), NULL);
 	prepare_for_gallium(nir);
-	collect_bindings(&function->info, nir, &p->bind);
+	stage_bindings_of(&function->info, nir, function_name(function), &p->bind);
 	p->threadgroup_bytes = nir->info.shared_size;
 	report->threadgroup_bytes = p->threadgroup_bytes;
 	struct pipe_context *pipe = dev->pipe;
@@ -5421,6 +5525,58 @@ constant_unaligned(struct b2l_mtl_device *dev, const struct b2l_mtl_buffer *b, u
 	return true;
 }
 
+/*
+ * Round 128: `c` has fewer bytes than the `fixed` ones the shader reads of it
+ * at fixed places. On Apple's GPUs such a read gets whatever follows. This
+ * GPU is told each constant buffer's size, and a read past it may be what
+ * ends a fragment job with 0x5a, "address out of range" (the widgets'
+ * RenderBox shader in boot 128; not proven, hence the log line). The shader
+ * gets a copy with zeros after the bytes there are. The caller gives back
+ * c->buffer's reference. False: no memory, c is as it was.
+ */
+static bool
+constant_short(struct b2l_mtl_device *dev, const struct bound *bb, uint32_t fixed, struct pipe_constant_buffer *c,
+    unsigned stage, unsigned slot)
+{
+	const unsigned have = c->buffer_size;
+	const uint8_t *from = NULL;
+	if (c->user_buffer != NULL) {
+		from = c->user_buffer;
+	} else if (c->buffer != dev->zero_buffer) {
+		if (dev->gpu_wrote_since) {
+			settle(dev);
+		}
+		const uint8_t *base = dev->gpu_wrote && bb->buffer->map != NULL ? bb->buffer->map : buffer_cpu(bb->buffer);
+		if (base == NULL) {
+			return false;
+		}
+		from = base + bb->offset;
+	}
+	struct pipe_resource *res = NULL;
+	unsigned at = 0;
+	void *to = NULL;
+	u_upload_alloc(dev->pipe->stream_uploader, 0, fixed, 16, &at, &res, &to);
+	if (res == NULL || to == NULL) {
+		pipe_resource_reference(&res, NULL);
+		return false;
+	}
+	const unsigned kept = from != NULL ? have : 0;
+	if (kept != 0) {
+		memcpy(to, from, kept);
+	}
+	memset((uint8_t *)to + kept, 0, fixed - kept);
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 12) {
+		b2l_drm_note("mtl: constant buffer %u of stage %u has %u bytes and the shader reads %u: zeros after them", slot,
+		    stage, have, fixed);
+	}
+	c->user_buffer = NULL;
+	c->buffer = res;
+	c->buffer_offset = at;
+	c->buffer_size = fixed;
+	return true;
+}
+
 /* One stage's buffers, textures and samplers; a zero stand-in for what the
  * shader reads and the encoder did not bind. */
 static void
@@ -5429,7 +5585,7 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 {
 	struct pipe_context *pipe = dev->pipe;
 	for (unsigned i = 0; i < b->ubos; i++) {
-		const struct bound *bb = &st->buffers[s][i];
+		const struct bound *bb = &st->buffers[s][b->ubo_slot[i]];      /* round 128: compact_ubos */
 		struct pipe_constant_buffer c;
 		memset(&c, 0, sizeof(c));
 		if (bb->bytes != NULL) {
@@ -5463,13 +5619,14 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 		k->size = c.buffer_size;
 		k->copied = 0;
 		dev->state_set++;
-		const bool copied = c.user_buffer == NULL && (c.buffer_offset & 15) != 0 &&
+		const bool padded = fixed > c.buffer_size && constant_short(dev, bb, fixed, &c, s, b->ubo_slot[i]);
+		const bool copied = !padded && c.user_buffer == NULL && (c.buffer_offset & 15) != 0 &&
 		    constant_unaligned(dev, bb->buffer, bb->offset, fixed, &c);
-		if (copied && fixed != 0 && fixed <= UNALIGNED_FIXED) {
+		if (padded || (copied && fixed != 0 && fixed <= UNALIGNED_FIXED)) {
 			k->copied = fixed;
 		}
 		pipe->set_constant_buffer(pipe, shader, i, false, &c);
-		if (copied) {
+		if (copied || padded) {
 			pipe_resource_reference(&c.buffer, NULL);       /* the context has its own */
 		}
 	}

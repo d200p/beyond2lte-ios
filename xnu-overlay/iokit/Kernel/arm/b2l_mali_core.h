@@ -425,6 +425,162 @@ b2l_mali_chain_walk(b2l_mali_gpu_read read, void *ctx, uint64_t jc, struct b2l_m
 	}
 }
 
+/*
+ * Round 128 (boot 128): what the draws of a pass hold, for a job that fails
+ * while it shades pixels. Round 127's lines said the chain of vertex and
+ * tiler jobs was whole; Maps and the widgets still lost 271 fragment jobs
+ * and nothing said to which draw. A tiler job's draw is the fragment
+ * shader's: its state gives the counts of what the shader may index
+ * (Renderer State, Texture and Uniform Buffer of the same v7.xml).
+ */
+#define B2L_MALI_NO_STATE      0x01u
+#define B2L_MALI_NO_UBOS       0x02u   /* counted in the state, and no table */
+#define B2L_MALI_NO_TEXTURES   0x04u
+#define B2L_MALI_NO_SAMPLERS   0x08u
+#define B2L_MALI_NO_STORAGE    0x10u
+#define B2L_MALI_NO_PROGRAM    0x20u
+#define B2L_MALI_UNREADABLE    0x40u   /* a table outside the process's buffers */
+
+struct b2l_mali_look {
+	unsigned ubos, textures, samplers, attributes, varyings;
+	uint32_t ubo_zero;      /* bit i: entry i of the uniform table has no address (the first 32) */
+	uint32_t texture_zero;  /* bit i: descriptor i is no texture, or has no surface (the first 16) */
+	uint32_t missing;       /* B2L_MALI_NO_* */
+	uint64_t program;
+};
+
+static inline void
+b2l_mali_draw_look(b2l_mali_gpu_read read, void *ctx, const uint32_t *draw, struct b2l_mali_look *l)
+{
+	const uint64_t state = b2l_mali_draw_pointer(draw, B2L_MALI_DRAW_STATE);
+	uint32_t s[5], table[64];
+	unsigned i, n;
+
+	for (i = 0; i < sizeof(*l); i++) {
+		((uint8_t *)l)[i] = 0;
+	}
+	if (state == 0) {
+		l->missing = B2L_MALI_NO_STATE;
+		return;
+	}
+	if (!read(ctx, state, s, sizeof(s))) {
+		l->missing = B2L_MALI_UNREADABLE;
+		return;
+	}
+	l->program = (uint64_t)s[0] | (uint64_t)s[1] << 32;
+	l->samplers = s[2] & 0xffff;
+	l->textures = s[2] >> 16;
+	l->attributes = s[3] & 0xffff;
+	l->varyings = s[3] >> 16;
+	l->ubos = s[4] & 0xff;
+	l->missing |= l->program == 0 ? B2L_MALI_NO_PROGRAM : 0;
+	l->missing |= b2l_mali_draw_pointer(draw, B2L_MALI_DRAW_STORAGE) == 0 ? B2L_MALI_NO_STORAGE : 0;
+	l->missing |= l->samplers != 0 && b2l_mali_draw_pointer(draw, 10) == 0 ? B2L_MALI_NO_SAMPLERS : 0;
+	n = l->ubos < 32 ? l->ubos : 32;
+	if (n != 0) {
+		const uint64_t at = b2l_mali_draw_pointer(draw, B2L_MALI_DRAW_UBOS);
+		if (at == 0) {
+			l->missing |= B2L_MALI_NO_UBOS;
+		} else if (!read(ctx, at, table, n * 8)) {
+			l->missing |= B2L_MALI_UNREADABLE;
+		} else {
+			for (i = 0; i < n; i++) {       /* Entries in bits 0 to 11, the address from bit 12 */
+				l->ubo_zero |= (table[2 * i] >> 12) == 0 && table[2 * i + 1] == 0 ? 1u << i : 0;
+			}
+		}
+	}
+	n = l->textures < 16 ? l->textures : 16;
+	if (n != 0) {
+		const uint64_t at = b2l_mali_draw_pointer(draw, 8);
+		if (at == 0) {
+			l->missing |= B2L_MALI_NO_TEXTURES;
+			return;
+		}
+		for (i = 0; i < n; i++) {
+			uint32_t t[8], first[2];
+			if (!read(ctx, at + 32 * i, t, sizeof(t))) {
+				l->missing |= B2L_MALI_UNREADABLE;
+				return;
+			}
+			const uint64_t surfaces = (uint64_t)t[4] | (uint64_t)t[5] << 32;
+			if ((t[0] & 0xf) != 2 || surfaces == 0 || !read(ctx, surfaces, first, sizeof(first)) ||
+			    (first[0] | first[1]) == 0) {
+				l->texture_zero |= 1u << i;
+			}
+		}
+	}
+}
+
+/* The draws of a chain by what they hold: each different kind once, with how
+ * many draws are of it and the first one's place in the chain. `types`: a bit
+ * for each job type looked at (1 << 7: tiler jobs, the fragment shader's side).
+ * `fault`: an address the GPU gave, or 0; the table of the pass that begins
+ * nearest below it is named in near_*. */
+#define B2L_MALI_KINDS 8
+struct b2l_mali_pass {
+	unsigned draws, kinds, more;
+	struct {
+		struct b2l_mali_look look;
+		unsigned count, first;
+	} kind[B2L_MALI_KINDS];
+	uint64_t near_bytes;            /* ~0: nothing within 1 MiB */
+	unsigned near_draw, near_word;  /* the draw's place in the chain, the pointer's word in the draw (0: its program) */
+	uint32_t storage[6];            /* the first draw's Local Storage */
+};
+
+static inline void
+b2l_mali_pass_look(b2l_mali_gpu_read read, void *ctx, uint64_t jc, unsigned types, uint64_t fault,
+    struct b2l_mali_pass *p)
+{
+	static const uint8_t words[] = { B2L_MALI_DRAW_UBOS, 8, 10, B2L_MALI_DRAW_PUSH, B2L_MALI_DRAW_STATE, 16, 18, 20, 22,
+		                         B2L_MALI_DRAW_STORAGE };
+	uint32_t h[8], draw[32];
+	unsigned i, k, jobs = 0;
+
+	for (i = 0; i < sizeof(*p); i++) {
+		((uint8_t *)p)[i] = 0;
+	}
+	p->near_bytes = ~0ull;
+	while (jc != 0 && jobs < 2048 && read(ctx, jc, h, sizeof(h))) {
+		const unsigned type = h[4] >> 1 & 0x7f;
+		struct b2l_mali_look l;
+
+		jobs++;
+		if ((type == 4 || type == 5 || type == 7) && (types & 1u << type) != 0 &&
+		    read(ctx, jc + (type == 7 ? 128 : 64), draw, sizeof(draw))) {
+			b2l_mali_draw_look(read, ctx, draw, &l);
+			if (p->draws++ == 0) {
+				(void)read(ctx, b2l_mali_draw_pointer(draw, B2L_MALI_DRAW_STORAGE), p->storage, sizeof(p->storage));
+			}
+			for (k = 0; k < p->kinds; k++) {
+				const struct b2l_mali_look *o = &p->kind[k].look;
+				if (o->ubos == l.ubos && o->textures == l.textures && o->samplers == l.samplers &&
+				    o->ubo_zero == l.ubo_zero && o->texture_zero == l.texture_zero && o->missing == l.missing) {
+					break;
+				}
+			}
+			if (k < p->kinds) {
+				p->kind[k].count++;
+			} else if (p->kinds < B2L_MALI_KINDS) {
+				p->kind[p->kinds].look = l;
+				p->kind[p->kinds].count = 1;
+				p->kind[p->kinds++].first = jobs;
+			} else {
+				p->more++;
+			}
+			for (i = 0; fault != 0 && i <= sizeof(words); i++) {
+				const uint64_t at = i < sizeof(words) ? b2l_mali_draw_pointer(draw, words[i]) : l.program;
+				if (at != 0 && fault >= at && fault - at < p->near_bytes && fault - at < (1u << 20)) {
+					p->near_bytes = fault - at;
+					p->near_draw = jobs;
+					p->near_word = i < sizeof(words) ? words[i] : 0;
+				}
+			}
+		}
+		jc = (uint64_t)h[6] | (uint64_t)h[7] << 32;
+	}
+}
+
 /* Register access and bounded wait, supplied by the caller. */
 struct b2l_mali_io {
 	void *ctx;
