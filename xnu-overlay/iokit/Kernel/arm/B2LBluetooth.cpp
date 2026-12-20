@@ -4,7 +4,9 @@
  *   - the patch RAM file does not come from a SYSTEM partition (this tree has none) but from a slot inside the
  *     kernel image, empty in every public build and filled on the owner's computer by
  *     scripts/attach-bt-firmware.py (b2l_bt_slot.h); it is checked by its length and SHA-256;
- *   - "Wi-Fi's firmware is in" is this tree's b2l_wifi_dma_live (osfmk/arm64/b2l_wifi_diag.c).
+ *   - "Wi-Fi's firmware is in" is this tree's b2l_wifi_dma_live (osfmk/arm64/b2l_wifi_diag.c);
+ *   - round 128: the H4 worker counts what passes (b2l_bt_traffic.h) and says the sums, and a refusal's line
+ *     says the subcode the chip gives back and iOS's first parameter.
  * Everything else is as it was written there, log lines included.
  *
  * B2L Bluetooth, step 1 (B1L-0210): does the BCM4375's Bluetooth half answer HCI on its UART?
@@ -61,6 +63,7 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 }
 #define b2l_wifi_fw_state b2l_wifi_dma_live
 #include "b2l_bt_slot.h"
+#include "b2l_bt_traffic.h"   /* S10 port, round 128 */
 
 /* Step 2: patch RAM file. S10 port: the slot below is part of the kernel image; a public build has it empty
  * (length 0) and the chip then stays on its ROM, which bluetoothd does not accept. State: 0 pending, 1 ready,
@@ -685,10 +688,28 @@ B2LBluetooth::h4Serve(void)
 	PE_parse_boot_argn("b2l_bt_vsc", &bt_vsc_answer, sizeof(bt_vsc_answer));
 	uint16_t vsc_op = 0;     /* the last vendor command sent, and its first parameter byte */
 	uint8_t vsc_p0 = 0;
+	/* S10 port, round 128: the sums of b2l_bt_traffic.h, said each half minute in which something passed
+	 * (120 lines a boot at most; the passes of this loop are about a millisecond each). */
+	struct b2l_bt_traffic traffic = {}, said = {};
+	unsigned passes = 0, sums = 0;
 	for (;;) {
 		if (session != bt_session) {
 			session = bt_session;
 			cmds = 0;
+		}
+		if (++passes >= 30000) {
+			passes = 0;
+			if (b2l_bt_traffic_moved(&traffic, &said) && sums < 120) {
+				sums++;
+				b2l_diag_record("B2L BLUETOOTH H4: so far iOS sent %u commands (%u vendor) and %u data packets; the chip %u events"
+				    " and %u data packets; LE scan asked %u times (now %s), devices heard %u; inquiries %u, results %u;"
+				    " connections asked %u, made %u, failed %u, ended %u; advertising asked %u times (now %s)\n",
+				    traffic.commands, traffic.vendor, traffic.data_out, traffic.events, traffic.data_in, traffic.scans,
+				    traffic.scanning ? "on" : "off", traffic.reports, traffic.inquiries, traffic.inquiry_results,
+				    traffic.connects, traffic.connected, traffic.failed, traffic.disconnected, traffic.advertises,
+				    traffic.advertising ? "on" : "off");
+				said = traffic;
+			}
 		}
 		uint32_t fs = rd(uart, U_FSTAT);
 		unsigned avail = (fs & UFSTAT_RXFULL) ? 256u : (fs & 0xffu), got = carry, start = 0;
@@ -698,7 +719,11 @@ B2LBluetooth::h4Serve(void)
 				start = got;     /* where this packet begins in buf */
 			}
 			buf[got++] = b;
-			if (bt_h4_push(&rx, b) && rx.cap[0] == 4) {
+			const bool whole = bt_h4_push(&rx, b);
+			if (whole) {
+				b2l_bt_traffic_in(&traffic, rx.cap);    /* S10 port, round 128 */
+			}
+			if (whole && rx.cap[0] == 4) {
 				const uint8_t *c = rx.cap;
 				int op = c[1] == 0x0e ? (c[4] | (c[5] << 8)) : c[1] == 0x0f ? (c[5] | (c[6] << 8)) : -1;
 				int st = c[1] == 0x0e ? c[6] : c[1] == 0x0f ? c[3] : 0;
@@ -736,8 +761,12 @@ B2LBluetooth::h4Serve(void)
 					}
 				} else if (op > 0 && st && refused < 200) {
 					refused++;
-					b2l_diag_record("B2L BLUETOOTH H4: HCI %#06x refused by the chip: status %#x (%s, %u bytes in this poll)\n", op, st,
-					    c[1] == 0x0e ? "complete" : "status", got - start);
+					/* S10 port, round 128: with what follows the status (the chip gives a meta command's subcode
+					 * back there: 0xfce9, Apple's LE Meta, was refused 73 times in boot 128 and nothing said
+					 * which of its forty commands) and the first parameter iOS sent */
+					b2l_diag_record("B2L BLUETOOTH H4: HCI %#06x refused by the chip: status %#x (%s, %u bytes in this poll),"
+					    " then %#x; iOS's first parameter %#x\n", op, st, c[1] == 0x0e ? "complete" : "status", got - start,
+					    c[1] == 0x0e && c[2] >= 5 ? c[7] : 0xfff, op == vsc_op ? vsc_p0 : 0xfff);
 				}
 			}
 		}
@@ -757,7 +786,11 @@ B2LBluetooth::h4Serve(void)
 		while (bt_tx_head != bt_tx_tail && !(rd(uart, U_FSTAT) & UFSTAT_TXFULL)) {
 			uint8_t b = bt_tx[bt_tx_tail++ % BT_TX_RING];
 			wr(uart, U_TXH, b);
-			if (bt_h4_push(&tx, b) && tx.cap[0] == 1) {
+			const bool sent = bt_h4_push(&tx, b);
+			if (sent) {
+				b2l_bt_traffic_out(&traffic, tx.cap);   /* S10 port, round 128 */
+			}
+			if (sent && tx.cap[0] == 1) {
 				uint16_t op = (uint16_t)(tx.cap[1] | (tx.cap[2] << 8));
 				if ((op >> 10) == 0x3f) {
 					vsc_op = op;

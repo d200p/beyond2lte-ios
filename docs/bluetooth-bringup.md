@@ -73,3 +73,31 @@ address of six bytes that are not all zero. It looks first at
 gave. `XnuLoader/DeviceTree.c` now gives it, with the made-up address
 `B2LBluetooth.cpp` writes into the radio. MobileGestalt's cache is set aside
 once (`b2l_persona_seed.c`), so that the old answer is not kept.
+
+## Round 128: the commands the chip refuses
+
+Boot 128: bluetoothd ran from second 137 to the shutdown, and the chip
+refused 76 commands. Looked at before the round was built:
+
+- 0xfce9, 73 times (62 "unknown command", 11 "unsupported parameter"), is
+  the LE Meta command of the Broadcom firmware Apple ships: one opcode for
+  about forty commands (identity keys in the controller, scan filters,
+  proximity zones, matching rules for advertisements, sensors that are
+  followed). Samsung's firmware for this chip has a command of that number,
+  with other subcodes: it gives the subcode back after the status and knows
+  few of Apple's. All but two of the 73 came in the three seconds after
+  bluetoothd connected: iOS tries each once and takes the answer for "this
+  controller does not have it". It is not asked again and again.
+- 0xfd23, three times, reads what the controller keeps for fast LE
+  connections; refused, iOS makes the values up itself.
+
+ios-b1lte leaves both refused on purpose (answering 0xfd23 made bluetoothd
+stop on a length check), and so does this tree. What the log could not say is
+whether Bluetooth then works: only the first 80 commands were logged and no
+event. The worker now counts what passes (`b2l_bt_traffic.h`,
+`tests/test_bt_traffic.py`) and says every half minute in which something
+passed: commands and vendor commands, LE scans asked and whether one is on,
+devices heard, inquiries and their results, connections asked, made, failed
+and ended, advertising. A refusal's line has the subcode the chip gives back
+and iOS's first parameter, so that the next log names which LE Meta commands
+are missing.

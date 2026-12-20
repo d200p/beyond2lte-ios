@@ -62,6 +62,7 @@ python3 tests/test_metal_handlers.py
 python3 tests/test_pan_push_ubo.py
 python3 tests/test_speaker_sound.py
 python3 tests/test_ubo_compact.py
+python3 tests/test_bt_traffic.py
 python3 tests/test_miss.py
 python3 tests/test_ycc.py
 bash scripts/test-ufs-transport.sh
