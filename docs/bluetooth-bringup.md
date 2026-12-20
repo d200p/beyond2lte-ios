@@ -101,3 +101,28 @@ devices heard, inquiries and their results, connections asked, made, failed
 and ended, advertising. A refusal's line has the subcode the chip gives back
 and iOS's first parameter, so that the next log names which LE Meta commands
 are missing.
+
+## Round 128: crossed out in Control Centre
+
+Boot 128, from the phone's owner: Bluetooth is in Settings and finds another
+phone (which iOS offers only as a hotspot over Bluetooth, as it does on an
+iPhone), but Control Centre shows it crossed out, always.
+
+Control Centre's button is `CCUIBluetoothModuleViewController`, which goes
+through CoreBluetooth; Settings goes through BluetoothManager. bluetoothd asks
+MobileGestalt for `bluetooth-le` and without it does not take the low energy
+roles (its own words: "LE not supported"), so CoreBluetooth has nothing to
+offer. MobileGestalt's answer is whether `/product` in the device tree has a
+`bluetooth-le` property at all, and this tree's had none (the log has the
+lookup among the missing ones, by routined). `XnuLoader/DeviceTree.c` gives it
+now, and MobileGestalt's cache is set aside once more. `bluetooth-lea2` (LE
+Audio) stays absent: the BCM4375 is a Bluetooth 5.0 chip.
+
+Still as it was: bluetoothd is started eleven times, ten seconds apart, before
+the chip is up at second 126 (it waits ten seconds for BlueTool and gives
+up). The chip is late because the bring-up waits for Wi-Fi's firmware, which
+this tree puts off for a minute, and 30 s more, so that the chip's Bluetooth
+side is not switched on while its Wi-Fi side comes up (ios-b1lte's order).
+Bringing Bluetooth up first, while Wi-Fi is still off, would have it ready
+at about second 20; that changes the order the chip is powered in and has
+not been tried.

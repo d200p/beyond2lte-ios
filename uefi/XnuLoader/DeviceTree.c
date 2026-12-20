@@ -171,6 +171,13 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * that kind is not the display corner mask.) */
     b2l_u32 corner_radius[2] = { 38, 1 };
     prop(&w, &product, "display-corner-radius", corner_radius, sizeof(corner_radius));
+    /* Round 128: MobileGestalt's bluetooth-le is whether /product has this
+     * property (read in 24B156), and bluetoothd asks for it before it takes
+     * the low energy roles ("LE not supported"). Without it Bluetooth was in
+     * Settings and found a phone, but Control Centre, which goes through
+     * CoreBluetooth, showed it crossed out (boot 128). The BCM4375 has low
+     * energy (Bluetooth 5.0); bluetooth-lea2, LE Audio, it has not. */
+    prop(&w, &product, "bluetooth-le", &one, sizeof(one));
     /* Round 127: MobileGestalt's camera-flash is whether /product/camera has a
      * "flash" property at all; without it Control Centre offers no Flashlight.
      * (Same node as ios-b1lte's and Scion's hackios-xnu-kernel.) */
