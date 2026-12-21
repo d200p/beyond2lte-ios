@@ -33,6 +33,8 @@ python3 tests/test_wifi_sta.py
 python3 tests/test_wifi_scan_results.py
 python3 tests/test_wifi_chanspec.py
 python3 tests/test_wifi_result_time.py
+python3 tests/test_wifi_assoc_done.py
+python3 tests/test_necp_platform.py
 python3 tests/test_sha1_provider.py
 python3 tests/test_panic_log.py
 python3 tests/test_aks_core.py

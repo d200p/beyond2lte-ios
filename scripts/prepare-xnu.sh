@@ -93,7 +93,8 @@ python3 "$repo_root/scripts/apply-board-patches.py" "$xnu_path" \
   "$repo_root/patches/0078-b2l-metal-learn.patch" \
   "$repo_root/patches/0079-b2l-workloop-owner.patch" \
   "$repo_root/patches/0080-b2l-bluetooth-audio-camera.patch" \
-  "$repo_root/patches/0081-b2l-miss-census.patch"
+  "$repo_root/patches/0081-b2l-miss-census.patch" \
+  "$repo_root/patches/0082-b2l-necp-platform-binaries.patch"
 # New files have separate provenance and are kept as an overlay.
 while IFS= read -r -d '' source_file; do
   relative="${source_file#"$repo_root/xnu-overlay/"}"

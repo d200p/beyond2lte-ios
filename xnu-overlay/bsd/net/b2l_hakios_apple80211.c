@@ -6,6 +6,7 @@
  * (github.com/oosexgang/hakios-xnu-kernel, drivers/, APSL 2.0, commit of 2026-11-06). Changed here: the
  * include paths only; hakios_apple80211_ioctl's prototype is declared here instead of in hakios.net.h.
  * Round 114: the same project's 71ec7719 (a scan result has the channel flags the scan asked with).
+ * Round 133: the event that ends a join has the form of the system that reads it (b2l_assoc_done.h).
  */
 /* B1L-0152: ported from HakiOS (github.com/oosexgang/hakios-xnu-kernel, drivers/, APSL 2.0), commit of 2026-11-06. */
 /*
@@ -51,6 +52,7 @@
 #include <sys/kernel.h>
 #include <sys/proc.h>
 /* (B1L-0152: hakios.input.h not needed here) */
+#include "b2l_assoc_done.h"
 #include "b2l_hakios_sta.h"
 #include "b2l_scan_result_time.h"
 errno_t hakios_apple80211_ioctl(u_long command, void *data);
@@ -242,6 +244,9 @@ static struct apple80211_channel asked_channels[64];
 static unsigned asked_channel_count;
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
 static unsigned stamped;                        /* scan results given with the moment they were heard (round 132) */
+/* Round 133: which system's framework asks (0: not known yet, 26, 27), from the sizes of its requests; the data of
+ * the event that ends a join is laid out for it (b2l_assoc_done.h). */
+static unsigned asks_as;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -720,19 +725,30 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		lck_mtx_unlock(&apple80211_lock);
 		{
 			/*
-			 * B1L-0204: iOS 26 ends an asynchronous join (wifid's Apple80211AssociateAsync) with this event's data
-			 * (IO80211 23G90 __eventRead -> __dispatchAsyncAssocEvent): 10 tries of 44 bytes, then u32 at 448 (a
-			 * status 1000..1010), u32 at 452 the join's result (as ASSOCIATE_RESULT: 1 = joined, which
-			 * __errorForAssociateResult makes 0) and u32 at 456 "the result is here". With 456 at 0 it asks for
-			 * the result through the user client we do not have, and the join is said to have failed.
+			 * B1L-0204: iOS ends an asynchronous join (wifid's Apple80211AssociateAsync) with this event's data
+			 * (IO80211 __eventRead -> __dispatchAsyncAssocEvent): 10 tries, then a tail with a status (1000..1010),
+			 * the join's result (as ASSOCIATE_RESULT: 1 = joined, which __errorForAssociateResult makes 0) and a
+			 * word "the result is here". Without that word it asks for the result through the user client we do
+			 * not have, and the join is said to have failed. Round 133: a try is 44 bytes in iOS 26 (23G90: the
+			 * result at 452, the word at 456, 464 bytes) and 52 in iOS 27 (24B156: 532, 536, 544 bytes); given
+			 * the shorter form, iOS 27 read both past the end and called a join that had worked "unknown error"
+			 * (boot 133, CarPlay's network). The form is the asking system's (b2l_assoc_done.h).
 			 */
-			uint32_t done[116] = { 0 };     /* 464 bytes */
+			static unsigned told;
+			uint8_t done[B2L_ASSOC_DONE_MOST];
+			unsigned form;
+			size_t size;
 
 			lck_mtx_lock(&apple80211_lock);
-			done[452 / 4] = join_result;
+			form = asks_as;
+			size = b2l_assoc_done_fill(done, sizeof(done), form, join_result);
 			lck_mtx_unlock(&apple80211_lock);
-			done[456 / 4] = 1;
-			post(EVENT_ASSOC_DONE, done, sizeof(done));
+			if (told < 20) {
+				told++;
+				printf("apple80211: a join's end is told in the form of %s, %u bytes\n", form == B2L_ASSOC_DONE_IOS27 ?
+				    "iOS 27" : form == B2L_ASSOC_DONE_IOS26 ? "iOS 26" : "iOS 26 (who asks is not known yet)", (unsigned)size);
+			}
+			post(EVENT_ASSOC_DONE, done, (uint32_t)size);
 		}
 		break;
 	case HAKIOS_STA_LINK: {
@@ -818,6 +834,9 @@ hakios_apple80211_ioctl(u_long command, void *data)
 		return EOPNOTSUPP;
 	}
 	proc_selfname(who, sizeof(who));
+	lck_mtx_lock(&apple80211_lock);
+	asks_as = b2l_assoc_done_reader(asks_as, request->req_type, request->req_len);
+	lck_mtx_unlock(&apple80211_lock);
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
 	note(request, is_set, error);
 	/* (a request that is repeated for ever is said a few hundred times) */

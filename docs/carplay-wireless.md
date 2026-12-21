@@ -270,3 +270,54 @@ network, Bonjour, and the AirPlay session.
 Still open on the same path: iOS's list of channels does not reach the
 firmware, so each of these scans is a whole one (about 2.6 s instead of some
 tens of milliseconds); `COUNTRY_CODE` and `PHY_MODE` are not answered.
+
+### The third test (boot 133): joined, and nothing said
+
+Round 132 did what it was for. iOS's auto-join kept the car's network,
+found it, and asked the driver for the join with the key from the keychain.
+The radio joined: the handshake's check passed, the keys were set, the link
+came up, DHCP gave an address, and `airplayd` found the car's own AirPlay
+service on the new network. Then nothing for half a minute, and `carkitd`
+gave up as before. Two separate things were wrong.
+
+**iOS was told the join had failed.** The framework ends a join it asked
+for with the data of the "join is over" event: ten records about the tries,
+then the result. iOS 27 made a record 52 bytes long where iOS 26 has 44, so
+the result moved from offset 452 to 532 and the event grew from 464 bytes
+to 544. This driver sent iOS 26's form; iOS 27 read its result past the end
+of it, found none of the numbers it knows, and wrote the join down as an
+unknown error (and counted it as a CarPlay join failure) while the link was
+in fact up. Round 133 sends the form of the system that asks, known from the
+sizes of its own requests (`b2l_assoc_done.h`,
+`tests/test_wifi_assoc_done.py`).
+
+**The phone's Bonjour never left the phone.** The car has to learn of the
+phone's control service by multicast DNS before it connects back. During
+the two minutes on the car's network ten frames went out in all. The
+resolver's sends were refused with "no route to host", and the refusal came
+from the kernel's network rules (NECP), not from routing: a program built
+for iOS 14 or later may send multicast or broadcast only if it has the
+multicast entitlement or is a platform binary, and NECP takes a program for
+a platform binary only if its signature is also marked valid. No signature
+is checked on this port, so nothing is ever marked valid, and the system's
+own resolver was held to the rule for apps: 219 packets dropped in that
+boot, at home as much as in the car. Nobody had noticed because unicast
+(DNS, the web) is not touched. The same test also refused every daemon that
+asked for a session to install network policies (33 times in that boot:
+the configuration daemon's agents, the network-extension helpers, the
+telephony daemon, sharing, and the watch-link daemon, which stops on that
+at every start). Patch 0082 makes NECP's test follow the port's own
+development policy: where that stands in for the signature check, a program
+it classifies as a platform binary is one for NECP too
+(`tests/test_necp_platform.py`). Programs outside the root volume stay
+under the rules for apps.
+
+What comes after is again unseen: the car's connection to the phone's
+control port, the AirPlay session, the stream and its encoder, audio.
+
+Also seen in that test and not changed: the scan that found the car's
+network took 22 seconds (whole scans, queued one behind the other; iOS's
+channel list still does not reach the firmware, and a scan cannot be
+aborted); iOS chose a private address for the car's network and the request
+that carries its identifier (487) is refused, as are the DHCP-related
+`DEVICE_TYPE_IN_DHCP_ALLOW` and `CONNECTION_ID`.

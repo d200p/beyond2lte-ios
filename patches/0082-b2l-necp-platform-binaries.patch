@@ -1,0 +1,38 @@
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -995,9 +995,35 @@
+ 	.fo_kqfilter = fo_no_kqfilter,
+ };
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * B2L (round 133): on this port no signature is checked, so no process has
++ * CS_VALID, and with the test below no program was a platform binary for
++ * NECP. Two things followed (boot 133): every multicast or broadcast packet
++ * of a system program without the multicast entitlement was dropped (the
++ * rule for apps built for iOS 14 and later), so Bonjour announced nothing,
++ * and no daemon could open a session to install network policies. Where the
++ * development policy stands in for the signature check (b2l_amfi.c), a
++ * program it classifies as a platform binary is one here too. Programs that
++ * are not on the root volume stay under the rules for apps.
++ */
++extern bool b2l_amfi_active(void);
++#endif
++
+ static inline int
+ necp_is_platform_binary(proc_t proc)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (proc != NULL && b2l_amfi_active() && csproc_get_platform_binary(proc)) {
++		static int b2l_necp_said;
++
++		if (!b2l_necp_said) {
++			b2l_necp_said = 1;
++			printf("B2L NECP: the system's programs are platform binaries for the network rules\n");
++		}
++		return 1;
++	}
++#endif
+ 	return (proc != NULL) ? (csproc_get_platform_binary(proc) && cs_valid(proc)) : 0;
+ }
+ 
