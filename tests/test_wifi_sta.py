@@ -56,6 +56,9 @@ static wait_result_t lck_mtx_sleep(lck_mtx_t *m, int a, event_t e, int i);
 static wait_result_t lck_mtx_sleep_deadline(lck_mtx_t *m, int a, event_t e, int i, uint64_t d);
 static uint64_t now_ns;
 static uint64_t mach_absolute_time(void) { return now_ns; }
+/* the clock that also counts sleep: ahead of the other by what the phone slept (round 132) */
+static uint64_t slept_ns = 5 * 1000000000ull;
+static uint64_t mach_continuous_time(void) { return now_ns + slept_ns; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 #define KERNEL 1
 #include "b2l_wifi_sta.c"
@@ -89,6 +92,7 @@ static wait_result_t lck_mtx_sleep_deadline(lck_mtx_t *m, int a, event_t e, int 
 }
 
 static const uint8_t ap1[6] = { 2, 0, 0, 0, 0, 1 }, ap2[6] = { 2, 0, 0, 0, 0, 2 };
+static uint64_t scan_began, heard_home, heard_other;   /* on the clock that counts sleep */
 static uint8_t r_ssid[32], r_pass[64];
 static unsigned r_ssid_len, r_pass_len, r_flags;
 static int take(void) { return b2l_wifi_sta_next(5000, r_ssid, &r_ssid_len, r_pass, &r_pass_len, &r_flags); }
@@ -97,9 +101,14 @@ static void radio_scan(void) {
     static const uint8_t ies[4] = { 48, 2, 1, 0 };
     assert(take() == 1 && !r_ssid_len && !(r_flags & 1) && b2l_wifi_sta_pending());
     b2l_wifi_sta_heard_reset();
+    /* round 132: each result that comes sets the moment its network was last heard, 100 ms apart here */
+    scan_began = mach_continuous_time();
     b2l_wifi_sta_heard_add(ap1, (const uint8_t *)"HomeNet", 7, 36, -70, 100, 0x11, ies, 4);
+    now_ns += 100 * NSEC_PER_MSEC;
     b2l_wifi_sta_heard_add(ap2, (const uint8_t *)"Other", 5, 6, -80, 100, 0x1, NULL, 0);
+    now_ns += 100 * NSEC_PER_MSEC;
     b2l_wifi_sta_heard_add(ap1, (const uint8_t *)"HomeNet", 7, 36, -50, 100, 0x11, ies, 4);   /* again, stronger */
+    now_ns += 100 * NSEC_PER_MSEC;
     b2l_wifi_sta_heard_add(ap1, (const uint8_t *)"HomeNet", 7, 36, -90, 100, 0x11, ies, 4);   /* again, weaker */
     b2l_wifi_sta_done(0);
 }
@@ -140,8 +149,10 @@ static void each(const struct hakios_sta_bss *b, void *c) {
         assert(b->rssi == -50 && b->frequency == 5180 && b->ssid_length == 7 && !memcmp(b->ssid, "HomeNet", 7));
         assert(b->beacon_interval == 100 && b->capability == 0x11 && b->elements_length == 4 && b->elements[0] == 48);
         heard_strong++;
+        heard_home = b->heard_ns;
     } else {
         assert(!memcmp(b->bssid, ap2, 6) && b->frequency == 2437 && b->rssi == -80 && !b->elements_length);
+        heard_other = b->heard_ns;
     }
 }
 static int box_wiped(void) {
@@ -179,6 +190,11 @@ int main(void) {
     assert(s.phase == HAKIOS_STA_IDLE);
     attached->heard(each, &heard_n);
     assert(heard_n == 2 && heard_strong == 1);
+    /* round 132: the moments are the clock that counts sleep, never the other one; the network heard three times
+     * has the last of them, though that result was the weakest and changed nothing else */
+    assert(scan_began == 5 * NSEC_PER_SEC + (mach_absolute_time() - 300 * NSEC_PER_MSEC));
+    assert(heard_other == scan_began + 100 * NSEC_PER_MSEC && heard_home == scan_began + 300 * NSEC_PER_MSEC);
+    assert(heard_home == mach_continuous_time() && heard_home != mach_absolute_time());
 
     /* a join with the passphrase: joined, the state is the access point's */
     memset(&j, 0, sizeof(j));
@@ -189,6 +205,7 @@ int main(void) {
     state(&s);
     assert(s.phase == HAKIOS_STA_JOINED && !memcmp(s.bss.bssid, ap1, 6) && s.bss.frequency == 5180 && s.bss.rssi == -52);
     assert(s.bss.beacon_interval == 100 && s.bss.elements_length == 4 && s.bss.ssid_length == 7);
+    assert(s.bss.heard_ns == 0);                /* joined: heard all the time, no moment of a scan (round 132) */
 
     /* the same network again (wifid powering on asks for it), and a scan, while joined: the link stays */
     radio_do = radio_never;

@@ -41,15 +41,18 @@
  * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
 #include <sys/errno.h>
 #include <sys/kern_event.h>
 #include <sys/kernel.h>
 #include <sys/proc.h>
 /* (B1L-0152: hakios.input.h not needed here) */
 #include "b2l_hakios_sta.h"
+#include "b2l_scan_result_time.h"
 errno_t hakios_apple80211_ioctl(u_long command, void *data);
 #include <sys/sockio.h>
 #include <sys/systm.h>
@@ -160,7 +163,8 @@ struct apple80211_scan_request {
  * for 2280: the same fields at the same places up to the elements, which may be 2048 bytes long, then a tail that has
  * the timestamp (0x8d0) and the RSN priority (0x8d8, 0x8dc), and in 27 also the PHY mode (0x8e0) and whether the
  * connection is MRSNO, MLO and EMLSR (0x8e4 to 0x8e6). The framework fills its buffer with 0xaa before it asks, so a
- * tail not written reads as "a multi-link network": it is given as zeroes. */
+ * tail not written reads as "a multi-link network": it is given as zeroes, but for the timestamp (round 132: with
+ * zero there iOS takes every network as heard at boot and its auto-join drops them all, b2l_scan_result_time.h). */
 #define SCAN_RESULT_MOST        4096
 struct apple80211_scan_result {
 	uint32_t version;
@@ -237,6 +241,7 @@ static unsigned result_next;                    /* which of what the last scan h
 static struct apple80211_channel asked_channels[64];
 static unsigned asked_channel_count;
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static unsigned stamped;                        /* scan results given with the moment they were heard (round 132) */
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -284,6 +289,7 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	    request->req_len < SCAN_RESULT_MOST ? request->req_len : SCAN_RESULT_MOST;
 	struct apple80211_scan_result *result = kalloc_data(size, Z_WAITOK | Z_ZERO);
 	unsigned room = sizeof(result->elements);
+	uint64_t now = 0, heard;
 	int error;
 
 	if (result == NULL) {
@@ -294,6 +300,8 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 		room = result->elements_length;
 	}
 	bzero(result, sizeof(*result));
+	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
+	heard = b2l_scan_result_heard(now, bss->heard_ns);
 	result->version = 1;
 	channel_fill(&result->channel, bss->frequency, 0);
 	lck_mtx_lock(&apple80211_lock);
@@ -310,7 +318,19 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
 	result->ssid_length = bss->ssid_length;
 	memcpy(result->ssid, bss->ssid, bss->ssid_length);
-	result->age_ms = bss->age_ms;
+	result->age_ms = b2l_scan_result_age_ms(now, heard);
+	if (b2l_scan_result_stamp((uint8_t *)result, size, heard) && bss->heard_ns != 0) {
+		/* (the network that is joined has no such moment: it is heard all the time, and is given as heard now) */
+		unsigned nth;
+
+		lck_mtx_lock(&apple80211_lock);
+		nth = ++stamped;
+		lck_mtx_unlock(&apple80211_lock);
+		if (nth <= 4 || nth % 500 == 0) {
+			printf("apple80211: a scan's network is given with the moment it was heard, %u ms ago (%u so far)\n",
+			    result->age_ms, nth);
+		}
+	}
 	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : 0);
 	memcpy(result->elements, bss->elements, result->elements_length);
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */

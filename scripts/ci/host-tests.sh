@@ -32,6 +32,7 @@ python3 tests/test_rtc.py
 python3 tests/test_wifi_sta.py
 python3 tests/test_wifi_scan_results.py
 python3 tests/test_wifi_chanspec.py
+python3 tests/test_wifi_result_time.py
 python3 tests/test_sha1_provider.py
 python3 tests/test_panic_log.py
 python3 tests/test_aks_core.py
@@ -74,6 +75,7 @@ python3 tests/test_miss.py
 python3 tests/test_ycc.py
 python3 tests/test_pass_clock.py
 python3 tests/test_written.py
+python3 tests/test_narrow_varyings.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?

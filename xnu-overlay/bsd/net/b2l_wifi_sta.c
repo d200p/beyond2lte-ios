@@ -417,7 +417,21 @@ b2l_wifi_sta_heard_reset(void)
 	lck_mtx_unlock(&b2l_sta_lock);
 }
 
-/* One scan result: a network heard again keeps its strongest signal. */
+/*
+ * Round 132: the moment a result comes from the radio, on the clock iOS reads a result's timestamp against
+ * (b2l_scan_result_time.h). The firmware sends each result as it hears it, so this is within the scan and close
+ * to the frame.
+ */
+static uint64_t
+heard_now(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+	return ns;
+}
+
+/* One scan result: a network heard again keeps its strongest signal, and the later moment. */
 void
 b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi,
     unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len)
@@ -430,11 +444,15 @@ b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssi
 	if (i == heard_count && heard_count < HEARD_MOST) {
 		heard_count++;
 	} else if (i == heard_count || heard[i].rssi >= rssi) {
+		if (i < heard_count) {
+			heard[i].heard_ns = heard_now();
+		}
 		lck_mtx_unlock(&b2l_sta_lock);
 		return;
 	}
 	struct hakios_sta_bss *b = &heard[i];
 	bzero(b, sizeof(*b));
+	b->heard_ns = heard_now();
 	memcpy(b->bssid, bssid, 6);
 	b->ssid_length = (uint8_t)(ssid_len <= 32 ? ssid_len : 32);
 	memcpy(b->ssid, ssid, b->ssid_length);
@@ -465,6 +483,7 @@ b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_l
 	memcpy(joined.ssid, ssid, joined.ssid_length);
 	joined.frequency = (uint16_t)channel_mhz(channel);
 	joined.rssi = (int16_t)rssi;
+	joined.heard_ns = 0;                    /* heard all the time from now on: whoever asks is told "now" (round 132) */
 	phase = HAKIOS_STA_JOINED;
 	last_error = 0;
 	joined_at = mach_absolute_time();

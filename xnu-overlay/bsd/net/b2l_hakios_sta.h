@@ -4,7 +4,7 @@
  * S10 port, round 111: the station boundary between the radio and whoever wants a network.
  * From malthiscode/ios-b1lte at 0dfd340 (drivers/wifi/hakios.sta.h), which ported it from HakiOS
  * (github.com/oosexgang/hakios-xnu-kernel, drivers/, APSL 2.0, commit of 2026-11-06). Changed here: the
- * include paths only.
+ * include paths; round 132 (2026-12-21): an access point also carries the moment it was last heard.
  */
 /*
  * Darwin-on-hakios: the station boundary.
@@ -38,6 +38,8 @@ struct hakios_sta_bss {
 	uint16_t beacon_interval;               /* in units of 1024 microseconds */
 	uint16_t capability;                    /* the beacon's capability field */
 	uint32_t age_ms;                        /* how long ago it was last heard */
+	uint64_t heard_ns;                      /* when it was last heard: nanoseconds of the clock that counts through
+	                                         * sleep (mach_continuous_time); 0: not known. Round 132. */
 	uint16_t elements_length;               /* the beacon's information elements as received: who asks */
 	uint8_t elements[HAKIOS_STA_ELEMENTS_MOST];    /* reads the network's protection out of them itself */
 };

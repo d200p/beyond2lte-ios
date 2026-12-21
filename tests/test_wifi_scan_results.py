@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
 """Round 114: what wifid is given for each network a scan heard (xnu-overlay/bsd/net/b2l_hakios_apple80211.c). CoreWiFi's
-own auto-join keeps a result only if its channel is one of those it asked for, flags included."""
+own auto-join keeps a result only if its channel is one of those it asked for, flags included. Round 132: and only
+if the result says it was heard since the scan was asked for: the moment, 64 bits in the tail, and the age."""
 import os
 from pathlib import Path
 import shlex
@@ -36,6 +37,10 @@ static void *kalloc_data(size_t n, int flags) { void *p = malloc(n); assert(p); 
 static void kfree_data(void *p, size_t n) { (void)n; free(p); }
 static int copyin(user_addr_t from, void *to, size_t n) { memcpy(to, (const void *)(uintptr_t)from, n); return 0; }
 static int copyout(const void *from, user_addr_t to, size_t n) { memcpy((void *)(uintptr_t)to, from, n); return 0; }
+/* the clock that counts through sleep, one unit a nanosecond here (round 132) */
+static uint64_t clock_now = 700ull * 1000000000ull;
+static uint64_t mach_continuous_time(void) { return clock_now; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 bool hakios_sta_present(void);
 int hakios_sta_ask_scan(const struct hakios_sta_scan *what);
 bool hakios_sta_present(void) { return true; }
@@ -66,27 +71,47 @@ static struct apple80211_channel heard(unsigned frequency)
     assert(give_network(&request, &bss) == 0 && result.ssid_length == 3 && !memcmp(result.ssid, "abc", 3));
     return result.channel;
 }
-/* iOS 26 asks for 2272 bytes and 27.2.1 for 2280, filled with 0xaa: the tail says no more than "not known". */
-static void whole(uint32_t size)
+/* iOS 26 asks for 2272 bytes and 27.2.1 for 2280, filled with 0xaa: the tail says no more than "not known", but
+ * for the moment the network was heard (round 132: 64 bits at 0x8d0, nanoseconds), which iOS's auto-join reads.
+ * ago_ms: how long ago the scan heard it; UINT32_MAX: no moment kept (the network that is joined). */
+static void whole(uint32_t size, uint32_t ago_ms)
 {
     static uint8_t room[SCAN_RESULT_MOST + 64];
-    struct hakios_sta_bss bss = { .frequency = 2437, .ssid_length = 3, .ssid = "abc", .elements_length = 2, .elements = { 0, 0 } };
+    const uint64_t heard = ago_ms == UINT32_MAX ? 0 : clock_now - ago_ms * 1000000ull;
+    struct hakios_sta_bss bss = { .frequency = 2437, .ssid_length = 3, .ssid = "abc", .elements_length = 2, .elements = { 0, 0 },
+        .age_ms = 77777, .heard_ns = heard };
     struct apple80211req request = { .req_type = 11, .req_len = size, .req_data = (user_addr_t)(uintptr_t)room };
     const unsigned given = size < SCAN_RESULT_MOST ? size : SCAN_RESULT_MOST;
+    const unsigned before = stamped;
     memset(room, 0xaa, sizeof(room));
     assert(give_network(&request, &bss) == 0);
     const struct apple80211_scan_result *result = (const void *)room;
     assert(size < offsetof(struct apple80211_scan_result, elements) || (result->ssid_length == 3 && result->flags == 0));
+    /* the age is worked out, not the field nobody ever set */
+    assert(size < offsetof(struct apple80211_scan_result, elements) || result->age_ms == (ago_ms == UINT32_MAX ? 0 : ago_ms));
     for (unsigned i = sizeof(*result); i < given; i++)
-        assert(room[i] == 0);
+        assert(i >= 0x8d0 && i < 0x8d8 ? 1 : room[i] == 0);
+    if (given >= 0x8d8) {
+        uint64_t stamp = 0;
+        for (unsigned i = 0; i < 8; i++)
+            stamp |= (uint64_t)room[0x8d0 + i] << (8 * i);
+        /* never zero, never ahead of the clock: what was heard in the scan is not before the scan was asked for */
+        assert(stamp == (ago_ms == UINT32_MAX ? clock_now : heard) && stamp != 0 && stamp <= clock_now);
+        assert(stamped == before + (ago_ms != UINT32_MAX));
+    } else {
+        assert(stamped == before);
+    }
     for (unsigned i = given; i < sizeof(room); i++)
         assert(room[i] == 0xaa);
 }
 int main(void)
 {
     static const uint32_t sizes[] = { 64, 1164, 2272, 2280, SCAN_RESULT_MOST, 0xffffffffu };
-    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
-        whole(sizes[i]);
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        whole(sizes[i], 0);
+        whole(sizes[i], 1500);          /* in the middle of a scan of every channel */
+        whole(sizes[i], UINT32_MAX);
+    }
     const unsigned own_2 = CHANNEL_20MHZ | CHANNEL_2GHZ | CHANNEL_ACTIVE, own_5 = CHANNEL_20MHZ | CHANNEL_5GHZ | CHANNEL_ACTIVE;
     /* Before any scan was asked for: the radio's own flags. */
     assert(heard(2437).channel == 6 && heard(2437).flags == own_2 && heard(5180).flags == own_5);
@@ -102,7 +127,8 @@ int main(void)
     assert(scan(64, 36, CHANNEL_5GHZ | 0x400) == 64 && heard(5180).flags == (CHANNEL_5GHZ | 0x400));
     assert(scan(65, 36, CHANNEL_5GHZ | 0x400) == 0 && asked_channel_count == 0 && heard(5180).flags == own_5);
     assert(scan(0xffffffffu, 36, CHANNEL_5GHZ | 0x400) == 0 && asked_channel_count == 0 && heard(5180).flags == own_5);
-    puts("Wi-Fi scan results: the channel flags the scan asked with, the radio's own otherwise; a tail of zeroes: passed");
+    puts("Wi-Fi scan results: the channel flags the scan asked with, the radio's own otherwise; the moment heard in a tail "
+        "of zeroes: passed");
     return 0;
 }
 '''
@@ -120,7 +146,8 @@ def main():
     source += 'static int\n' + between(text, 'set_scan(const struct apple80211req', '\n}\n') + '\n}\n'
     with tempfile.TemporaryDirectory(prefix='b2l-scan-results-') as temporary:
         path, binary = Path(temporary) / 'test.c', Path(temporary) / 'test'
-        path.write_text((NET / 'b2l_hakios_sta.h').read_text(encoding='utf-8') + PRE + source + POST, encoding='utf-8')
+        path.write_text((NET / 'b2l_hakios_sta.h').read_text(encoding='utf-8') +
+                        (NET / 'b2l_scan_result_time.h').read_text(encoding='utf-8') + PRE + source + POST, encoding='utf-8')
         subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
                        '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unused-const-variable',
                        '-fsanitize=address,undefined', str(path), '-o', str(binary)], check=True)

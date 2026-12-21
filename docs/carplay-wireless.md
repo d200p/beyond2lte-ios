@@ -236,3 +236,37 @@ each), and once each `LQM_SUMMARY`, `BEACON_INFO`, `VIRTUAL_IF_ROLE`,
 these names. None is answered yet, and none is a step of joining a network:
 the join itself (scan, associate, the result, the current network) is
 answered.
+
+### Two tests in a car (boots 131 and 132)
+
+Both stopped at the same step, and it is a Wi-Fi step, not a CarPlay one.
+Pairing works. iAP2 over Bluetooth authenticates. The car hands over its
+Wi-Fi network's credentials, `wifid` adds the network, and `carkitd` starts
+its connection over the wireless transport. Then iOS's auto-join scans for
+the car's channel, this driver answers each scan with the network it heard,
+and CoreWiFi throws every answer away ("all scan results are filtered out"),
+so no join is ever asked of the driver. After 30 seconds `carkitd` gives up
+and the car drops the Bluetooth link.
+
+Round 131 gave iOS the primary channel of a 40 or 80 MHz network instead of
+the centre of its whole width (`b2l_wifi_chanspec.h`). That was wrong before
+and is right now, but it was not what the filter looked at first. The filter
+looks at a result's age. An auto-join scan asks for nothing heard before the
+scan began; a cached lookup asks for nothing older than some milliseconds.
+The moment a network was heard comes from the driver's scan result: 64 bits,
+nanoseconds of the clock that also counts sleep, in the part of the record
+that iOS 26 added after the information elements. This driver left it zero,
+which reads "heard when the phone was switched on". The list in Settings
+asks for no age at all, which is why it was always full, and the home
+network is joined from the kernel's own record, so iOS's own auto-join had
+never found anything on this port without anyone noticing.
+
+Round 132 stamps each network when the radio reports it and gives that
+moment and the age with the result (`b2l_scan_result_time.h`,
+`tests/test_wifi_result_time.py`). What comes after is unseen so far: the
+join asked by iOS with the password from the keychain, DHCP on the car's
+network, Bonjour, and the AirPlay session.
+
+Still open on the same path: iOS's list of channels does not reach the
+firmware, so each of these scans is a whole one (about 2.6 s instead of some
+tens of milliseconds); `COUNTRY_CODE` and `PHY_MODE` are not answered.
