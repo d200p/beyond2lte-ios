@@ -321,3 +321,87 @@ channel list still does not reach the firmware, and a scan cannot be
 aborted); iOS chose a private address for the car's network and the request
 that carries its identifier (487) is refused, as are the DHCP-related
 `DEVICE_TYPE_IN_DHCP_ALLOW` and `CONNECTION_ID`.
+
+### The fourth test (boot 134): everything in place, and the rules say no
+
+Round 133 on the phone (build 126). The join was accepted by iOS this time,
+the lease came within a second, the car's service was seen, the daemon that
+used to stop at every start stayed up. The car still never connected to
+the phone's control service, and CarPlay gave up at its 30 seconds. Two
+causes, both in iOS's own log and this kernel's; round 134 answers both.
+
+**iOS 27's Local Network rules, read by a kernel of iOS 26's generation.**
+The phone's resolver was still refused, with the same "no route to host",
+now by another rule: every multicast send of Bonjour, the router
+solicitations of IPv6, the first unicast queries to the router's own DNS,
+at home as in the car, from about 70 seconds after boot, which is when the
+network-extension daemon installs the rules of Local Network privacy. The
+system's alert service was even told that the local network was denied to
+the configuration daemon, the asset daemon and the resolver.
+
+The rules, as that daemon builds them in iOS 27 (its own program, read on
+the phone; orders are its numbers): at 18070 one rule for each program that
+has an answer, sending it to "allowed" (18120) or to one of two bands of
+rules that deny; at 18072 every platform binary goes to "allowed"; at 18074
+the user's own programs go to the deny band; at 18075 the rest goes to
+"allowed". The deny bands let a few things through (three entitlements,
+listeners and inbound flows, a list of addresses that looks like the DNS
+servers) and drop the rest when it is for a local network.
+
+New in iOS 27: the rules at 18070 carry the program's *signing identifier*
+as a condition, and the default for programs with no answer is a rule whose
+only condition, besides "any interface", is a signing identifier, a
+placeholder that is no program's. iOS 26's daemon (read from the other
+slot) has neither. XNU 12377, the newest kernel source there is and the one
+this port builds, looks at a rule's signing identifier only inside its test
+of the application the rule names. A rule that names no application never
+has its identifier compared: the placeholder's rule matched every program
+on the phone and sent it to the deny band, ahead of the rule for platform
+binaries. So the system's own daemons were held to the rule for apps that
+have been told no. Unicast to the internet is untouched, which is why the
+phone looked fine.
+
+Patch 0083 (`b2l_necp_rules.h`, `tests/test_necp_signing.py`): a rule that
+tests a signing identifier and names no application has it compared with
+the program's, by the comparison XNU already makes; and two rules that name
+different identifiers are no longer taken for one when the kernel throws
+out rules an earlier one makes useless. The kernel iOS 27 is written for
+must do the first (on an iPhone the same rules do not stop Bonjour); its
+source is not published, so this is the behaviour the rules need, not a
+copy. The log now names, as numbers only, the first rules this kernel
+refuses to take and the first packets a rule drops (process, the rule's
+order and conditions, the drop's flags), so the next such thing is read off
+the log.
+
+**CarPlay's scan waited 23 seconds for its turn.** Not because scans are
+slow (one of every channel takes 2.4 s). The phone had just left the
+network of home; the station side of this driver asks for that network
+again by itself, five times, and each ask was a join of about 5 s (two
+scans of every channel, the network not there) that asked for the next one
+as it failed. In the thread that asks the radio a join goes before a scan,
+so iOS's scans stood behind all five. Round 134:
+
+- an ask of ours that ends with the network not heard is not followed by
+  the next at once: that one is owed, and made when the radio has had
+  nothing to do for 5 s; any other join, a leave or power off forgets it;
+- the radio knows which joins are such asks, and between such a join's two
+  scans it asks whether somebody waits; if so the join ends there;
+- such an ask lets a scan that waits go first, twice in a row at most (for
+  the case where the network is heard and the join fails, and the next ask
+  is made at once); and it no longer leaves a "network to go back to" that
+  was the same network, asked for a second time by the thread itself;
+- the scan is the one iOS asked for: its channels (32 at most, each one the
+  radio's; otherwise every channel as before) and its time on each (no
+  less than 80 ms, no more than 200) go to the firmware as the list its
+  scan request ends with. Until a scan with a list has heard a network in
+  that boot, one that hears nothing is done once more on every channel,
+  and a list the firmware refuses likewise (after two refusals no more
+  lists): the worst case is what the port did before.
+
+`b2l_wifi_scan_plan.h`, `tests/test_wifi_scan_plan.py` (the decisions, and
+the thread's order with boot 134's sequence of events),
+`tests/test_wifi_sta.py`, `tests/test_wifi_gen1.py` (the request as the
+chip reads it, a list refused, a list not believed, a join that gives way).
+
+Not seen on a phone yet: what the firmware makes of a list of channels.
+What comes after the car's connection is still unseen.

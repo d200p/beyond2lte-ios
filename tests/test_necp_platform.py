@@ -44,12 +44,14 @@ assert " csproc_get_platform_binary(struct proc *p)\n {\n+#if defined(ARM64_BOAR
 said = function[function.index("printf("):]
 said = said[:said.index(";")]
 assert "%" not in said and "B2L NECP:" in said
-# its place: last in the sequence, after 0081
+# its place: after 0081
 prepare = (ROOT / "scripts/prepare-xnu.sh").read_text()
-assert prepare.index("patches/0081-b2l-miss-census.patch\" \\\n") < prepare.index("patches/0082-b2l-necp-platform-binaries.patch\"\n")
+assert prepare.index("patches/0081-b2l-miss-census.patch\" \\\n") < prepare.index("patches/0082-b2l-necp-platform-binaries.patch\" \\\n")
 assert prepare.count("0082-b2l-necp-platform-binaries.patch") == 1
-assert not [p for p in sorted((ROOT / "patches").glob("*.patch")) if p.name > "0082-b2l-necp-platform-binaries.patch"]
-assert not [p for p in (ROOT / "patches").glob("*.patch") if p.name != "0082-b2l-necp-platform-binaries.patch" and "bsd/net/necp.c" in p.read_text()]
+# round 134: one later patch is on the same file (0083), and it leaves this function as it is here
+later = [p for p in (ROOT / "patches").glob("*.patch") if p.name != "0082-b2l-necp-platform-binaries.patch" and "bsd/net/necp.c" in p.read_text()]
+assert [p.name for p in later] == ["0083-b2l-necp-signing-identifier.patch"]
+assert not [l for l in later[0].read_text().splitlines() if l[:1] in "+-" and ("csproc_get_platform_binary" in l or "cs_valid(" in l)]
 assert "python3 tests/test_necp_platform.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()
 SRC = r'''
 #include <assert.h>

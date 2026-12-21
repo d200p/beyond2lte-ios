@@ -23,6 +23,7 @@
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include "b2l_hakios_sta.h"
+#include "b2l_wifi_scan_plan.h"
 
 /* What the driver calls (declared there too, with C's own types). */
 int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
@@ -36,9 +37,14 @@ void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigne
     int rssi, unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len);
 void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi);
 void b2l_wifi_sta_left(int error);
+/* round 134: a scan's channels and time, what came of them, and a join of ours that lets iOS go first */
+unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms);
+int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks);
+int b2l_wifi_sta_gives_way(void);
 
 enum { STA_NONE, STA_SCAN, STA_JOIN, STA_LEAVE };
 #define STA_PASSIVE     1u
+#define STA_OURS        2u      /* a join: the standing network asked for again by this file (round 134) */
 #define HEARD_MOST      48u
 
 static LCK_GRP_DECLARE(b2l_sta_lck_grp, "b2l-wifi-sta");
@@ -67,6 +73,26 @@ static unsigned rejoins_left = 5;
 static uint64_t joined_at;
 #define REJOINS_MOST    5u
 #define JOINED_WELL_S   60u             /* a link that lasted this long gives the asks back */
+/*
+ * Round 134. Boot 134, the fourth try with a car: the phone had left home, the five asks above went one right after
+ * the other (two scans of every channel each, about 5 s, the network not there), and the scan iOS wanted for
+ * CarPlay waited 23 s of the 30 it has. Three things, so that what iOS asks for never waits long behind what this
+ * file asks for by itself:
+ *   - an ask of ours that ends with the network not heard is not followed by the next one at once: that one is
+ *     owed, and made when the radio has had nothing to do for one wait of its thread (5 s). Any other join, a
+ *     leave or power off: nothing is owed any more;
+ *   - the radio is told which joins are such asks (STA_OURS), and between a join's two scans it asks whether
+ *     somebody waits (b2l_wifi_sta_gives_way): then the second scan is left out and the join ends, not heard;
+ *   - they are asked of the boundary as "again" (hakios_sta_ask_join_again): a scan that waits goes first.
+ * And the scan itself: the channels iOS names and its time on each go to the radio (b2l_wifi_scan_plan.h), which
+ * until now scanned every channel whatever was asked. Under b2l_sta_lock.
+ */
+static int rejoin_owed;
+static uint16_t plan[B2L_SCAN_PLAN_MOST];
+static unsigned plan_count, plan_dwell_ms;
+static int plan_believed;                       /* a scan with a list has heard a network, this boot */
+static unsigned plan_refusals;                  /* the firmware would not take a list: after two, no more lists */
+static unsigned plans_made, plans_again, gave_way;
 
 static int
 is_standing(const struct hakios_sta_join *what)
@@ -145,6 +171,9 @@ op_power(bool on)
 	lck_mtx_lock(&b2l_sta_lock);
 	const int was = phase;
 	powered = on;
+	if (!on) {
+		rejoin_owed = 0;
+	}
 	lck_mtx_unlock(&b2l_sta_lock);
 	if (!on && (was == HAKIOS_STA_JOINED || was == HAKIOS_STA_JOINING)) {
 		error = ask(STA_LEAVE, NULL, 0, NULL, 0, 0, 10);
@@ -171,6 +200,11 @@ op_scan(const struct hakios_sta_scan *what)
 		return 0;
 	}
 	phase = HAKIOS_STA_SCANNING;
+	/* round 134: the channels iOS names and its time on each, for the radio (none: every channel) */
+	plan_count = plan_refusals < 2 && what->frequency_count <= 64 ?
+	    b2l_wifi_scan_plan(what->frequencies, what->frequency_count, plan, B2L_SCAN_PLAN_MOST) : 0;
+	plan_dwell_ms = b2l_wifi_scan_dwell(what->dwell_ms);
+	plans_made += plan_count != 0;
 	lck_mtx_unlock(&b2l_sta_lock);
 	int error = ask(STA_SCAN, what->ssid_length ? what->ssid : NULL, what->ssid_length, NULL, 0,
 	    what->passive ? STA_PASSIVE : 0, 20);
@@ -178,6 +212,7 @@ op_scan(const struct hakios_sta_scan *what)
 	if (phase == HAKIOS_STA_SCANNING) {
 		phase = HAKIOS_STA_IDLE;
 	}
+	plan_count = 0;
 	lck_mtx_unlock(&b2l_sta_lock);
 	return error;
 }
@@ -235,8 +270,10 @@ op_join(const struct hakios_sta_join *what)
 	}
 	phase = HAKIOS_STA_JOINING;
 	last_error = 0;
+	rejoin_owed = 0;                /* (round 134: a join is under way, ours or somebody's) */
 	lck_mtx_unlock(&b2l_sta_lock);
-	error = ask(STA_JOIN, what->ssid, what->ssid_length, pass, pass_len, 0, 60);
+	error = ask(STA_JOIN, what->ssid, what->ssid_length, pass, pass_len,
+	    is_standing(what) && standing_worked ? STA_OURS : 0, 60);
 	bzero(pass, sizeof(pass));
 	if (is_standing(what)) {
 		if (error == 0) {
@@ -255,8 +292,17 @@ op_join(const struct hakios_sta_join *what)
 	    error == ETIMEDOUT ? "timed out" : error == ENOENT ? "the network was not heard" : "failed", error);
 	if (error != 0 && error != EAUTH && standing_worked && is_standing(what) && powered && rejoins_left > 0) {
 		rejoins_left--;
-		printf("B2L WIFI STA: the standing network is asked for again (%u asks left)\n", rejoins_left);
-		hakios_sta_ask_join_standing(&standing);
+		if (error == ENOENT) {
+			/* round 134: not there now; the next ask waits until the radio has nothing to do */
+			lck_mtx_lock(&b2l_sta_lock);
+			rejoin_owed = 1;
+			lck_mtx_unlock(&b2l_sta_lock);
+			printf("B2L WIFI STA: the standing network was not heard: asked for again when the radio has had nothing "
+			    "to do for 5 s (%u asks left)\n", rejoins_left);
+		} else {
+			printf("B2L WIFI STA: the standing network is asked for again (%u asks left)\n", rejoins_left);
+			hakios_sta_ask_join_again(&standing);
+		}
 	}
 	return error;
 }
@@ -266,6 +312,7 @@ op_leave(void)
 {
 	lck_mtx_lock(&b2l_sta_lock);
 	const int was = phase;
+	rejoin_owed = 0;
 	lck_mtx_unlock(&b2l_sta_lock);
 	int error = was == HAKIOS_STA_JOINED || was == HAKIOS_STA_JOINING ? ask(STA_LEAVE, NULL, 0, NULL, 0, 0, 10) : 0;
 	lck_mtx_lock(&b2l_sta_lock);
@@ -321,6 +368,7 @@ b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_
 	lck_mtx_lock(&b2l_sta_lock);
 	phase = HAKIOS_STA_IDLE;
 	powered = 1;
+	rejoin_owed = 0;
 	bzero(&standing, sizeof(standing));
 	if (ssid != NULL && ssid_len >= 1 && ssid_len <= 32 && pass != NULL && pass_len >= 8 && pass_len <= 64) {
 		standing.security = HAKIOS_STA_WPA2_PSK;
@@ -360,7 +408,7 @@ b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_
 {
 	static unsigned summaries;
 	uint64_t deadline = 0;
-	int kind = STA_NONE;
+	int kind = STA_NONE, owed = 0;
 
 	if (wait_ms) {
 		clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
@@ -381,12 +429,84 @@ b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_
 		*pass_len = box.pass_len;
 		*flags = box.flags;
 		taken_seq = box_seq;
+	} else if (wait_ms != 0 && rejoin_owed && powered && phase == HAKIOS_STA_IDLE && standing.ssid_length != 0) {
+		/* round 134: nothing was asked of the radio for a whole wait: the ask of ours that was owed */
+		rejoin_owed = 0;
+		owed = 1;
 	}
 	lck_mtx_unlock(&b2l_sta_lock);
+	if (owed) {
+		printf("B2L WIFI STA: the radio has had nothing to do: the standing network is asked for again\n");
+		hakios_sta_ask_join_again(&standing);
+	}
 	if (kind == STA_NONE && summaries++ < 2) {
 		hakios_apple80211_summary();
 	}
 	return kind;
+}
+
+/*
+ * Round 134. The scan the radio has just taken: its list of channels (how many; 0: every channel) and the time on
+ * each in ms (0: the firmware's own).
+ */
+unsigned
+b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms)
+{
+	unsigned count;
+
+	lck_mtx_lock(&b2l_sta_lock);
+	count = box.busy && !box.done && box.kind == STA_SCAN && plan_count <= most ? plan_count : 0;
+	for (unsigned i = 0; i < count; i++) {
+		chanspecs[i] = plan[i];
+	}
+	*dwell_ms = count != 0 ? plan_dwell_ms : 0;
+	lck_mtx_unlock(&b2l_sta_lock);
+	return count;
+}
+
+/*
+ * What came of a scan with a list: refused by the firmware, or so many networks heard. 1: the radio is to do it
+ * once more on every channel (b2l_wifi_scan_plan.h).
+ */
+int
+b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks)
+{
+	int again;
+
+	lck_mtx_lock(&b2l_sta_lock);
+	if (refused) {
+		plan_refusals++;
+		again = chanspecs != 0;
+	} else {
+		again = b2l_wifi_scan_plan_again(chanspecs, networks, plan_believed);
+		if (chanspecs != 0 && networks != 0) {
+			plan_believed = 1;
+		}
+	}
+	plans_again += again != 0;
+	lck_mtx_unlock(&b2l_sta_lock);
+	if (refused && chanspecs != 0) {
+		printf("B2L WIFI STA: the firmware refused a scan of %u channels: every channel instead%s\n", chanspecs,
+		    plan_refusals >= 2 ? ", and no more lists in this boot" : "");
+	}
+	return again;
+}
+
+/*
+ * Between the two scans of a join that is an ask of ours (STA_OURS), the network not heard by the first: 1 when
+ * somebody waits for the radio, and the join is to end there.
+ */
+int
+b2l_wifi_sta_gives_way(void)
+{
+	const int waits = hakios_sta_waiting();
+
+	if (waits) {
+		lck_mtx_lock(&b2l_sta_lock);
+		gave_way++;
+		lck_mtx_unlock(&b2l_sta_lock);
+	}
+	return waits;
 }
 
 int
@@ -516,10 +636,15 @@ b2l_wifi_sta_left(int error)
 			rejoins_left--;
 			printf("B2L WIFI STA: the link was lost (%d) after %llu s: the standing network asked for again (%u asks "
 			    "left)\n", error, lasted / NSEC_PER_SEC, rejoins_left);
-			hakios_sta_ask_join_standing(&standing);
+			hakios_sta_ask_join_again(&standing);
 		}
 	}
 	printf("B2L WIFI STA: requests so far: scans %u (%u answered), joins %u (%u), leaves %u (%u)\n",
 	    asked[STA_SCAN], answered[STA_SCAN], asked[STA_JOIN], answered[STA_JOIN], asked[STA_LEAVE],
 	    answered[STA_LEAVE]);
+	if (plans_made != 0 || gave_way != 0) {
+		printf("B2L WIFI STA: scans with a list of channels %u (%u done again on every channel, lists %s, refused %u); "
+		    "joins of ours that let somebody go first %u\n", plans_made, plans_again,
+		    plan_believed ? "believed" : "not believed yet", plan_refusals, gave_way);
+	}
 }

@@ -151,6 +151,14 @@ void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned s
     (void)bssid; (void)ssid; (void)ssid_len; (void)channel; (void)rssi; assert(0);
 }
 void b2l_wifi_sta_left(int error) { (void)error; assert(0); }
+/* round 134: a scan's list of channels, what came of it, a join of ours that gives way: never reached here */
+unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms) {
+    (void)chanspecs; (void)most; (void)dwell_ms; assert(0); return 0;
+}
+int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks) {
+    (void)chanspecs; (void)refused; (void)networks; assert(0); return 0;
+}
+int b2l_wifi_sta_gives_way(void) { assert(0); return 0; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { (void)t; (void)ns; assert(0); }
 /* S10 port, mode 13's host memory, cache and RAM checks: never reached here. */
 typedef unsigned ppnum_t;

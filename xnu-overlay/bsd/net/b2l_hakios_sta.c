@@ -4,7 +4,8 @@
  * S10 port, round 111: the thread that asks the radio, one request at a time.
  * From malthiscode/ios-b1lte at 0dfd340 (drivers/wifi/b2l_hakios_sta.c), which ported it from HakiOS
  * (github.com/oosexgang/hakios-xnu-kernel, drivers/, APSL 2.0, commit of 2026-11-06). Changed here: the
- * include paths only.
+ * include paths; and, in round 134, who goes first when a join of the station side's own and a scan both wait
+ * ("Round 134" below).
  */
 /* B1L-0152: ported from HakiOS (github.com/oosexgang/hakios-xnu-kernel, drivers/, APSL 2.0), commit of 2026-11-06. */
 /*
@@ -58,6 +59,16 @@ static struct hakios_sta_scan asked_scan_what;
 static struct hakios_sta_join asked_join_what;
 static struct hakios_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
 static struct hakios_sta_join fallback;        /* ... as it was before a join that has not come through yet */
+/*
+ * Round 134. Boot 134, the fourth try with a car: the phone had left the standing network, the station side asked
+ * for it again and again (five joins of about 5 s each, one right after the other), and the scan iOS wanted for
+ * CarPlay waited 23 s behind them, because a join goes before a scan here; CarPlay gives the whole thing 30 s. A
+ * join the station side asks for again by itself (hakios_sta_ask_join_again) lets a scan that waits go first,
+ * twice in a row at most, so that it still gets its turn; a join anybody else asks for goes first as before.
+ */
+static bool asked_join_again;                   /* the join that waits is the station side's own, asked again */
+static unsigned scans_ahead;                    /* scans that went before it */
+#define SCANS_AHEAD_MOST 2u
 
 static struct hakios_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
@@ -99,15 +110,19 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		} else if (asked_leave) {
 			leave = true;
 			asked_leave = false;
-		} else if (asked_join) {
+		} else if (asked_join && !(asked_join_again && asked_scan && scans_ahead < SCANS_AHEAD_MOST)) {
 			do_join = true;
 			join = asked_join_what;
 			bzero(&asked_join_what, sizeof(asked_join_what));
 			asked_join = false;
+			asked_join_again = false;
+			scans_ahead = 0;
 		} else {
+			/* (a scan waits: nothing else did, or the join that does is our own, asked again) */
 			do_scan = true;
 			scan = asked_scan_what;
 			asked_scan = false;
+			scans_ahead += asked_join;
 		}
 		sta_calls = true;
 		lck_mtx_unlock(&sta_lock);
@@ -130,6 +145,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			if (error == 0 && power_on && standing.ssid_length != 0 && !asked_join) {
 				asked_join_what = standing;
 				asked_join = true;
+				asked_join_again = false;
 			}
 			lck_mtx_unlock(&sta_lock);
 		} else if (leave) {
@@ -147,6 +163,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			if (error != 0 && fallback.ssid_length != 0 && !asked_join && !asked_leave && !asked_power) {
 				standing = asked_join_what = fallback;
 				asked_join = true;
+				asked_join_again = false;
 			}
 			bzero(&fallback, sizeof(fallback));
 			lck_mtx_unlock(&sta_lock);
@@ -176,7 +193,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	if (ops == NULL) {
 		lck_mtx_lock(&sta_lock);
 		sta_ops = NULL;
-		asked_power = asked_scan = asked_join = asked_leave = false;
+		asked_power = asked_scan = asked_join = asked_leave = asked_join_again = false;
 		while (sta_calls || sta_reads != 0) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
@@ -252,7 +269,7 @@ hakios_sta_ask_power(bool on)
 	asked_power = true;
 	asked_power_on = on;
 	if (!on) {
-		asked_scan = asked_join = asked_leave = false;
+		asked_scan = asked_join = asked_leave = asked_join_again = false;
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
@@ -287,6 +304,41 @@ hakios_sta_ask_join_standing(const struct hakios_sta_join *what)
 	return error;
 }
 
+/*
+ * Round 134: the station side asks for the standing network once more, by itself (the link was lost, or a join of
+ * it did not come through). The same as above, and a scan that waits goes before it. If this join fails there is
+ * nothing "as it was before" to go back to: what was standing is this very network, and the thread would ask for
+ * it a second time at once, ahead of the scan (the station side decides when it is asked for next).
+ */
+int
+hakios_sta_ask_join_again(const struct hakios_sta_join *what)
+{
+	int error = hakios_sta_ask_join_standing(what);
+
+	lck_mtx_lock(&sta_lock);
+	if (error == 0) {
+		bzero(&fallback, sizeof(fallback));
+		if (asked_join) {
+			asked_join_again = true;
+			scans_ahead = 0;
+		}
+	}
+	lck_mtx_unlock(&sta_lock);
+	return error;
+}
+
+/* Round 134: something is asked for and has not begun: it waits behind the call the thread is in, if it is in one. */
+bool
+hakios_sta_waiting(void)
+{
+	bool waiting;
+
+	lck_mtx_lock(&sta_lock);
+	waiting = sta_ops != NULL && (asked_power || asked_leave || asked_join || asked_scan);
+	lck_mtx_unlock(&sta_lock);
+	return waiting;
+}
+
 int
 hakios_sta_ask_join(const struct hakios_sta_join *what)
 {
@@ -301,6 +353,7 @@ hakios_sta_ask_join(const struct hakios_sta_join *what)
 	bzero(&standing, sizeof(standing));     /* (whoever asks for a network now has the say) */
 	asked_join_what = *what;
 	asked_join = true;
+	asked_join_again = false;
 	asked_leave = false;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
@@ -317,6 +370,7 @@ hakios_sta_ask_leave(void)
 	}
 	asked_leave = true;
 	asked_join = false;
+	asked_join_again = false;
 	bzero(&asked_join_what, sizeof(asked_join_what));
 	bzero(&fallback, sizeof(fallback));
 	lck_mtx_unlock(&sta_lock);

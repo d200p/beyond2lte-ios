@@ -1,0 +1,112 @@
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -1010,6 +1010,21 @@
+ extern bool b2l_amfi_active(void);
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * B2L (round 134): iOS 27 installs rules that name a program by its signing
++ * identifier alone, and XNU 12377 looks at the identifier only in a rule that
++ * also names an application: the rule Local Network privacy makes for "no
++ * program" matched every program, and the system's own daemons were denied
++ * the local network (boot 134: no Bonjour, no router solicitation, at home as
++ * in a car). What is decided, and why, is in b2l_necp_rules.h. The log is told
++ * the first rules this kernel refuses and the first packets a rule drops, as
++ * numbers: no name, no address.
++ */
++#include "b2l_necp_rules.h"
++static unsigned int b2l_necp_refusals_said, b2l_necp_drops_said;
++#endif
++
+ static inline int
+ necp_is_platform_binary(proc_t proc)
+ {
+@@ -2865,6 +2880,13 @@
+ 	}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!validated && b2l_necp_say(b2l_necp_refusals_said, 16)) {
++		b2l_necp_refusals_said++;
++		printf("B2L NECP: a rule is refused: condition type %u with %u bytes, for result type %u\n",
++		    (unsigned int)type, (unsigned int)condition_length, (unsigned int)policy_result_type);
++	}
++#endif
+ 	if (necp_debug) {
+ 		NECPLOG(LOG_DEBUG, "Policy condition type %d, valid %d", type, validated);
+ 	}
+@@ -3024,6 +3046,14 @@
+ 	}
+ 	if (!necp_policy_result_is_valid(policy_result, policy_result_size, &is_pass_skip)) {
+ 		NECPLOG0(LOG_ERR, "Failed to validate policy result");
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (b2l_necp_say(b2l_necp_refusals_said, 16)) {
++			b2l_necp_refusals_said++;
++			printf("B2L NECP: a rule is refused: result type %u with %u bytes\n",
++			    (unsigned int)necp_policy_result_get_type_from_buffer(policy_result, policy_result_size),
++			    (unsigned int)policy_result_size);
++		}
++#endif
+ 		response_error = NECP_ERROR_POLICY_RESULT_INVALID;
+ 		goto fail;
+ 	}
+@@ -5545,6 +5575,15 @@
+ 			continue;
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		/* B2L (round 134): rules that name different signing identifiers do not hide one another */
++		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER &&
++		    compared_policy->cond_signing_identifier != NULL && policy->cond_signing_identifier != NULL &&
++		    strcmp(compared_policy->cond_signing_identifier, policy->cond_signing_identifier) != 0) {
++			continue;
++		}
++#endif
++
+ 		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_APP_ID &&
+ 		    compared_policy->cond_app_id != policy->cond_app_id) {
+ 			continue;
+@@ -9256,6 +9295,25 @@
+ 			}
+ 		}
+ 	}
++
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* B2L (round 134): the signing identifier of a rule that names no application (b2l_necp_rules.h) */
++	if (b2l_necp_signing_is_alone((kernel_policy->condition_mask & NECP_KERNEL_CONDITION_APP_ID) != 0,
++	    (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) != 0)) {
++		int b2l_same = 0;
++		const char *b2l_signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
++
++		if (b2l_signing_id != NULL && kernel_policy->cond_signing_identifier != NULL) {
++			if (strcmp(b2l_signing_id, kernel_policy->cond_signing_identifier) == 0) {
++				b2l_same = 1;
++			}
++		}
++		if (!b2l_necp_signing_matches((kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) != 0,
++		    b2l_same)) {
++			return FALSE;
++		}
++	}
++#endif
+ 
+ 	if (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_REAL_APP_ID) {
+ 		NECP_DATA_TRACE_LOG_CONDITION_SOCKET(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_REAL_APP_ID,
+@@ -13170,6 +13228,16 @@
+ 			send_local_network_denied_event = true;
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (matched_policy->result == NECP_KERNEL_POLICY_RESULT_DROP && b2l_necp_say(b2l_necp_drops_said, 24)) {
++			b2l_necp_drops_said++;
++			printf("B2L NECP: a rule drops a packet of process %d: order %u in session %u, conditions %#llx "
++			    "(negated %#llx), drop flags %#x\n", (int)info.pid, (unsigned int)matched_policy->order,
++			    (unsigned int)matched_policy->session_order, (unsigned long long)matched_policy->condition_mask,
++			    (unsigned long long)matched_policy->condition_negated_mask,
++			    (unsigned int)matched_policy->result_parameter.drop_flags);
++		}
++#endif
+ 		if (matched_policy->result == NECP_KERNEL_POLICY_RESULT_DROP ||
+ 		    matched_policy->result == NECP_KERNEL_POLICY_RESULT_SOCKET_DIVERT ||
+ 		    (matched_policy->result == NECP_KERNEL_POLICY_RESULT_IP_TUNNEL && input_interface &&

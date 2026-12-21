@@ -208,6 +208,13 @@ extern void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, 
 extern void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel,
     int rssi);
 extern void b2l_wifi_sta_left(int error);
+/* Round 134 (bsd/net/b2l_wifi_sta.c, b2l_wifi_scan_plan.h): the channels and the time of the scan just taken; what
+ * came of a scan with a list (1: once more, on every channel); a join of the station side's own, between its two
+ * scans: 1 when somebody waits for the radio. */
+#define WIFI_PLAN_MOST 32u
+extern unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms);
+extern int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks);
+extern int b2l_wifi_sta_gives_way(void);
 /* bsd/sys/errno.h's, for the station side */
 #define WIFI_ENOENT 2
 #define WIFI_EIO 5
@@ -3526,16 +3533,25 @@ wifi_host_datapath(struct wifi_region *regions, const uint32_t *info, uint32_t d
  * parameters and the DMA input as soon as the request is sent); its results go into *s and, through
  * wifi_scan_event, into what the station side heard. what: the log's words, NULL for none. 0: done; 1: refused or
  * not answered; -1: a failed access.
+ *
+ * Round 134: nchans chanspecs (WIFI_PLAN_MOST at most; params has room for them after its `size` bytes) are the
+ * only channels scanned, dwell ms of an active scan on each (0: the firmware's own); 0 chanspecs is every channel,
+ * as before. The count goes where the parameters end (channel_num, its low half) and the list right after them,
+ * in whole words; both leave the parameters with the request. *refused (NULL: not wanted): the firmware's own no.
  */
 static int
 wifi_sta_pass(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
     unsigned *next, struct wifi_scan *s, uint32_t *at, uint8_t *params, unsigned size, unsigned ssid, unsigned q,
-    int v2, const uint8_t *name, unsigned name_len, int passive, const char *what)
+    int v2, const uint8_t *name, unsigned name_len, int passive, const char *what, const uint16_t *chans,
+    unsigned nchans, unsigned dwell, int *refused)
 {
     const uint8_t *answer = NULL;
+    const unsigned times = v2 ? q + 52 : q + 44, sent = size + ((2 * nchans + 3) & ~3u);
     unsigned bytes = 0;
     int status = 0, r;
     uint64_t deadline;
+    if (refused) *refused = 0;
+    if (nchans > WIFI_PLAN_MOST) return 1;
     /* What a join or an earlier pass read and gave back is not read again: the scan starts where they stopped. */
     *at = wifi_d2h_parsed;
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
@@ -3549,10 +3565,20 @@ wifi_sta_pass(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
         wifi_put(params + ssid, name_len, 4);                    /* wlc_ssid_t: SSID_len, then the name */
         memcpy(params + ssid + 4, name, name_len);
     }
+    if (nchans) {
+        wifi_put(params + times + 16, nchans, 4);                /* channel_num: so many chanspecs follow, no names */
+        for (unsigned i = 0; i < nchans; i++) wifi_put(params + size + 2 * i, chans[i], 2);
+        if (dwell) wifi_put(params + times + 4, dwell, 4);       /* active_time */
+    }
     wifi_quick = 1;             /* round 115: the results are read as they come, not after 2 s */
-    r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, 263, "escan", params, size, size + 6,
+    r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, 263, "escan", params, sent, sent + 6,
         WIFI_HOST_IOVAR_IN + 0x200u, &answer, &bytes, &status);
     wifi_quick = 0;
+    if (nchans) {
+        wifi_put(params + times + 16, 0, 4);
+        memset(params + size, 0, 2 * WIFI_PLAN_MOST);
+        wifi_put(params + times + 4, 0xffffffffu, 4);
+    }
     if (name_len) {
         memset(params + ssid, 0, 36);
         memset(wifi_host + WIFI_HOST_IOVAR_IN + 0x200u, 0, 0x200u);
@@ -3561,6 +3587,7 @@ wifi_sta_pass(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
     if (r) return r < 0 ? -1 : 1;
     if (status) {
         if (what) wlog("mode 26: %s: escan refused, status %d\n", what, status);
+        if (refused) *refused = 1;
         return 1;
     }
     const unsigned results = s->results, networks = s->networks;
@@ -3651,14 +3678,32 @@ wifi_sta_radio(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             s.compared = 16;                    /* ... nor per network */
             s.others = 4;
             b2l_wifi_sta_heard_reset();
-            const int r = wifi_sta_pass(regions, info, d2h_mb, last, next, &s, at, params, size, ssid, q, v2,
-                name_len ? name : NULL, name_len, (flags & 1u) != 0, NULL);
+            /* Round 134: the channels iOS named and its time on each; none: every channel, as before. */
+            uint16_t chans[WIFI_PLAN_MOST] = { 0 };
+            unsigned dwell = 0, listed_ms = 0;
+            int no = 0;
+            const unsigned nchans = b2l_wifi_sta_scan_plan(chans, WIFI_PLAN_MOST, &dwell);
+            uint64_t began = mach_absolute_time(), ended = 0;
+            int r = wifi_sta_pass(regions, info, d2h_mb, last, next, &s, at, params, size, ssid, q, v2,
+                name_len ? name : NULL, name_len, (flags & 1u) != 0, NULL, chans, nchans, dwell, &no);
+            absolutetime_to_nanoseconds(mach_absolute_time() - began, &ended);
+            listed_ms = (unsigned)(ended / 1000000u);
+            /* ... and once more on every channel when the firmware would not take the list, or when a list heard
+             * nothing and no list has heard anything yet in this boot (the station side decides). */
+            const int again = nchans != 0 && r >= 0 && b2l_wifi_sta_scan_planned(nchans, no, r ? 0 : s.networks);
+            if (again)
+                r = wifi_sta_pass(regions, info, d2h_mb, last, next, &s, at, params, size, ssid, q, v2,
+                    name_len ? name : NULL, name_len, (flags & 1u) != 0, NULL, NULL, 0, 0, NULL);
             memset(name, 0, sizeof(name));
             if (r < 0) {
                 b2l_wifi_sta_done(WIFI_EIO);
                 return -1;
             }
             scans++;
+            if (nchans && (scans <= 40 || scans % 50 == 0))
+                wlog("mode 26: scan %u for iOS: a list of %u channels, %u ms on each (0: the firmware's own): about "
+                    "%u ms%s%s\n", scans, nchans, dwell, listed_ms, no ? ", refused by the firmware" : "",
+                    again ? "; done once more on every channel" : "");
             if (scans <= 20 || scans % 50 == 0)
                 wlog("mode 26: scan %u for iOS (%s%s): %s; %u networks (%u on 5 GHz, %u named, %u hidden, %u wider "
                     "than 20 MHz)\n", scans, (flags & 1u) ? "passive" : "active", name_len ? ", directed" : "",
@@ -3667,7 +3712,9 @@ wifi_sta_radio(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
                 wlog("mode 26: scan %u: %u results whose own primary-channel byte names another channel than their "
                     "chanspec does\n", scans, s.two_minds);
             b2l_wifi_sta_done(r ? WIFI_EIO : 0);
-            if (!r && !name_len && wifi_sta_heard_any(regions, info, d2h_mb, last, next, s.networks)) return -1;
+            /* (three scans that hear nothing: scans of every channel only, a list may well be of empty ones) */
+            if (!r && !name_len && (!nchans || again) &&
+                wifi_sta_heard_any(regions, info, d2h_mb, last, next, s.networks)) return -1;
         } else if (kind == 2) {
             /* A join: the network asked for becomes the join record mode 23 reads, in memory only. */
             joins++;
@@ -3692,14 +3739,21 @@ wifi_sta_radio(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             s.logged = 12;
             if (joins > 3) s.compared = 16;
             int r = wifi_sta_pass(regions, info, d2h_mb, last, next, &s, at, params, size, ssid, q, v2, NULL, 0, 0,
-                "the join's active pass");
+                "the join's active pass", NULL, 0, 0, NULL);
             if (r == 0 && wifi_sta_heard_any(regions, info, d2h_mb, last, next, s.networks)) r = -1;
-            if (r >= 0 && !s.target) {
+            /* Round 134: a join the station side asked for by itself (the standing network, again), the network not
+             * heard, and somebody waits for the radio: it ends here, not heard, and the other goes first. */
+            const int gives_way = r >= 0 && !s.target && (flags & 2u) && b2l_wifi_sta_gives_way();
+            if (gives_way) {
+                wifi_sta_error = WIFI_ENOENT;
+                wlog("mode 26: join %u is the station side's own and the network was not heard: the directed pass "
+                    "is left out, somebody waits for the radio\n", joins);
+            } else if (r >= 0 && !s.target) {
                 r = wifi_sta_pass(regions, info, d2h_mb, last, next, &s, at, params, size, ssid, q, v2,
-                    wifi_sta_record + 12, wifi_sta_record[8], 0, "the join's directed pass");
+                    wifi_sta_record + 12, wifi_sta_record[8], 0, "the join's directed pass", NULL, 0, 0, NULL);
                 s.directed = r == 0;
             }
-            if (r >= 0) r = wifi_host_join(regions, info, d2h_mb, last, next, &s);
+            if (r >= 0 && !gives_way) r = wifi_host_join(regions, info, d2h_mb, last, next, &s);
             wifi_join = file;
             memset(wifi_sta_record, 0, sizeof(wifi_sta_record));
             memset(&s, 0, sizeof(s));           /* the network's name and address */
@@ -3891,7 +3945,7 @@ wifi_host_scan(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
      * channel_num at 60. wl_scan_params_v2_t: its own version (2) and length
      * (sizeof, 76) first, SSID at 4, BSSID at 40, bss_type at 46, scan_type
      * (a word) at 48, the times at 52 to 64, channel_num at 68. */
-    uint8_t params[80];
+    uint8_t params[80 + 2 * WIFI_PLAN_MOST];    /* (round 134: room for a list of channels after the parameters) */
     const unsigned q = 8, ssid = v2 ? q + 4 : q, times = v2 ? q + 52 : q + 44, size = v2 ? 80u : 72u;
     memset(params, 0, sizeof(params));
     wifi_put(params, v2 ? 2u : 1u, 4);          /* ESCAN_REQ_VERSION(_V2) */

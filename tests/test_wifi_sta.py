@@ -9,6 +9,12 @@ joins with a passphrase and with a key, a join of the network already joined, le
 the state wifid reads, the channels, the standing network asked for again after a loss or a
 failed join (five times, again after a link that lasted), a request that times out, a late answer that must not close the next request,
 and that what a request carried is wiped.
+
+Round 134 (boot 134: the scan iOS wanted for CarPlay waited 23 s behind five asks of ours for the network of home,
+and was then one of every channel): the channels iOS names and its time on each reach the radio, and a list that
+comes to nothing is done once more on every channel until a list has been seen to work; a join that is an ask of
+ours is told to the radio as such, gives way when somebody waits, and when the network was not heard the next ask
+is owed until the radio has had nothing to do, and forgotten when anything else is asked.
 """
 import os
 import pathlib
@@ -65,11 +71,15 @@ static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 
 /* HakiOS's boundary, as b2l_wifi_sta.c calls it */
 static const struct hakios_sta_ops *attached;
-static unsigned standing_asks, lost_n, summaries_n;
+static unsigned standing_asks, again_asks, lost_n, summaries_n;
+static bool somebody_waits;
 static int last_lost;
 static struct hakios_sta_join standing_seen;
 void hakios_sta_attach(const struct hakios_sta_ops *o) { attached = o; }
 int hakios_sta_ask_join_standing(const struct hakios_sta_join *w) { standing_asks++; standing_seen = *w; return 0; }
+/* round 134: an ask of the station side's own (after a loss, after a join that failed), and who waits */
+int hakios_sta_ask_join_again(const struct hakios_sta_join *w) { again_asks++; return hakios_sta_ask_join_standing(w); }
+bool hakios_sta_waiting(void) { return somebody_waits; }
 void hakios_sta_lost(int e) { lost_n++; last_lost = e; }
 void hakios_apple80211_summary(void) { summaries_n++; }
 
@@ -139,6 +149,32 @@ static void radio_late_then_scan(void) {
     radio_scan();
 }
 static void radio_never(void) { assert(0); }
+/* round 134: a scan with (or without) a list, as wifi_sta_radio asks for it and says what came of it */
+static unsigned want_n, want_dwell, tell_networks;
+static int tell_refused, want_again;
+static void radio_scan_listed(void) {
+    uint16_t cs[32], one[1];
+    unsigned dwell = 99, other = 99;
+    assert(take() == 1);
+    const unsigned n = b2l_wifi_sta_scan_plan(cs, 32, &dwell);
+    assert(n == want_n && dwell == want_dwell);
+    if (n == 2) {
+        assert(cs[0] == 0xd095 && cs[1] == 0x1006);                     /* channels 149 and 6, 20 MHz wide */
+        assert(b2l_wifi_sta_scan_plan(one, 1, &other) == 0 && other == 0);  /* no room for it: no list */
+    }
+    if (n) assert(b2l_wifi_sta_scan_planned(n, tell_refused, tell_networks) == want_again);
+    b2l_wifi_sta_done(0);
+}
+/* ... and a join of the standing network after it worked: told as ours; the network is not there */
+static void radio_ours_not_heard(void) {
+    assert(take() == 2 && (r_flags & 2) && r_ssid_len == 7);
+    assert(b2l_wifi_sta_gives_way() == (int)somebody_waits);
+    b2l_wifi_sta_done(ENOENT);
+}
+static void radio_other_refused(void) {
+    assert(take() == 2 && !(r_flags & 2) && r_ssid_len == 5 && r_pass_len == 16);
+    b2l_wifi_sta_done(EAUTH);
+}
 
 static void state(struct hakios_sta_state *s) { memset(s, 0x55, sizeof(*s)); attached->state(s); }
 static unsigned heard_n, heard_strong;
@@ -202,6 +238,7 @@ int main(void) {
     memcpy(j.passphrase, "secret passphrase", 17); j.passphrase_length = 17;
     radio_do = radio_join_pass;
     assert(!attached->join(&j) && radio_runs == 2 && box_wiped());
+    assert(!(r_flags & 2));                     /* round 134: the first join of a boot is not "ours, again" */
     state(&s);
     assert(s.phase == HAKIOS_STA_JOINED && !memcmp(s.bss.bssid, ap1, 6) && s.bss.frequency == 5180 && s.bss.rssi == -52);
     assert(s.bss.beacon_interval == 100 && s.bss.elements_length == 4 && s.bss.ssid_length == 7);
@@ -296,6 +333,92 @@ int main(void) {
     /* the radio waiting with nothing asked: 0, and Apple80211's summary said (twice at most) */
     for (unsigned k = 0; k < 3; k++) assert(take() == 0);
     assert(summaries_n == 2);
+
+    /* ---- round 134 ---- */
+    assert(again_asks == standing_asks - 1 && standing_asks == 11);     /* all but the one at the start were "again" */
+    assert(!attached->power(true));
+    {
+        /* no scan with the radio: no list */
+        uint16_t cs[32];
+        unsigned dwell = 7;
+        assert(b2l_wifi_sta_scan_plan(cs, 32, &dwell) == 0 && dwell == 0);
+    }
+    /* two channels (one named twice), 40 ms asked: 80. Nothing heard and no list believed yet: once more */
+    memset(&sc, 0, sizeof(sc));
+    sc.frequencies[0] = 5745; sc.frequencies[1] = 2437; sc.frequencies[2] = 5745; sc.frequency_count = 3; sc.dwell_ms = 40;
+    want_n = 2; want_dwell = 80; tell_refused = 0; tell_networks = 0; want_again = 1;
+    radio_do = radio_scan_listed;
+    assert(!attached->scan(&sc));
+    /* heard: believed from now on; then nothing heard: the list is taken at its word */
+    tell_networks = 3; want_again = 0;
+    radio_do = radio_scan_listed;
+    assert(!attached->scan(&sc));
+    tell_networks = 0;
+    radio_do = radio_scan_listed;
+    assert(!attached->scan(&sc));
+    /* a channel that is not the radio's, or none named: every channel, the firmware's own time */
+    sc.frequencies[1] = 5955; want_n = 0; want_dwell = 0;
+    radio_do = radio_scan_listed;
+    assert(!attached->scan(&sc));
+    sc.frequency_count = 0; sc.dwell_ms = 110;
+    radio_do = radio_scan_listed;
+    assert(!attached->scan(&sc));
+    /* the firmware refuses a list: once more on every channel; twice: no more lists in this boot */
+    sc.frequencies[1] = 2437; sc.frequency_count = 2; sc.dwell_ms = 300;
+    want_n = 2; want_dwell = 200; tell_refused = 1; want_again = 1;
+    for (unsigned k = 0; k < 2; k++) {
+        radio_do = radio_scan_listed;
+        assert(!attached->scan(&sc));
+    }
+    want_n = 0; want_dwell = 0;
+    radio_do = radio_scan_listed;
+    assert(!attached->scan(&sc));
+
+    /* a link that lasted, lost: the ask at once is "again", and the join it brings is told to the radio as ours */
+    radio_do = radio_join_pass;
+    assert(!attached->join(&j) && (r_flags & 2));
+    now_ns += 61 * NSEC_PER_SEC;
+    b2l_wifi_sta_left(ECONNRESET);
+    assert(standing_asks == 12 && again_asks == 11 && rejoins_left == 4);
+    /* not heard, somebody waiting: the join ends there, and the next ask is owed, not made */
+    somebody_waits = true;
+    radio_do = radio_ours_not_heard;
+    assert(attached->join(&j) == ENOENT && standing_asks == 12 && rejoins_left == 3);
+    state(&s);
+    assert(s.phase == HAKIOS_STA_IDLE && s.last_error == ENOENT);
+    /* ... until the radio has had nothing to do for a whole wait: made then, once */
+    assert(take() == 0 && standing_asks == 13 && again_asks == 12);
+    assert(take() == 0 && standing_asks == 13);
+    /* owed, then a leave is asked: forgotten */
+    somebody_waits = false;
+    radio_do = radio_ours_not_heard;
+    assert(attached->join(&j) == ENOENT && rejoins_left == 2);
+    radio_do = radio_never;
+    assert(!attached->leave());
+    radio_do = NULL;
+    assert(take() == 0 && standing_asks == 13);
+    /* owed, then another network is asked for (and refused): forgotten, and that join is nobody's "ours" */
+    radio_do = radio_ours_not_heard;
+    assert(attached->join(&j) == ENOENT && rejoins_left == 1);
+    {
+        static struct hakios_sta_join other;
+        memcpy(other.ssid, "Other", 5); other.ssid_length = 5; other.security = HAKIOS_STA_WPA2_PSK;
+        memcpy(other.passphrase, "other passphrase", 16); other.passphrase_length = 16;
+        radio_do = radio_other_refused;
+        assert(attached->join(&other) == EAUTH);
+    }
+    assert(take() == 0 && standing_asks == 13);
+    /* owed, then the power goes off: forgotten */
+    radio_do = radio_ours_not_heard;
+    assert(attached->join(&j) == ENOENT && rejoins_left == 0);
+    radio_do = radio_never;
+    assert(!attached->power(false) && !attached->power(true));
+    radio_do = NULL;
+    assert(take() == 0 && standing_asks == 13);
+    /* no asks left: nothing is owed */
+    radio_do = radio_ours_not_heard;
+    assert(attached->join(&j) == ENOENT && rejoins_left == 0);
+    assert(take() == 0 && standing_asks == 13 && again_asks == 12);
 
     /* a standing record given as 64 hex digits is a key */
     char hex[65];

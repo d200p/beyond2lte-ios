@@ -115,6 +115,9 @@ int      hakios_sta_ask_scan(const struct hakios_sta_scan *what);
 int      hakios_sta_ask_join(const struct hakios_sta_join *what);
 /* ... and joined again whenever the radio is turned on, until some other network is asked for */
 int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);
+/* B2L, round 134: the station side asks for it again by itself: a scan that waits goes first (b2l_hakios_sta.c) */
+int      hakios_sta_ask_join_again(const struct hakios_sta_join *what);
+bool     hakios_sta_waiting(void);                                     /* something asked for has not begun */
 int      hakios_sta_ask_leave(void);
 bool     hakios_sta_busy(void);                                        /* something asked for is not over yet */
 bool     hakios_sta_powered(void);
