@@ -74,6 +74,11 @@ static void b2l_early_trace(const char *fmt, ...) {
     log_size += (unsigned)n;
 }
 static unsigned band23;          /* round 103: b2l_wifi_band, 0 when not given */
+static unsigned home135, slow135;        /* round 135: b2l_wifi_home, b2l_wifi_slow, 0 when not given */
+static unsigned refused135;              /* round 135: the scenario of a bring-up whose scan the firmware refuses */
+/* round 135: a join's first pass, where the network was last heard. 0: not heard anywhere (no such pass); 1: heard on
+ * channel 36 and still there; 2: heard there, gone now (the pass hears nothing, every channel follows) */
+static unsigned on135, on135_asked, on135_listed;
 static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     assert(size == 4);
     if (!strcmp(name, "b2l_wifi_defer")) return 0;     /* round 103: the default, 360 s */
@@ -82,6 +87,13 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
         *(uint32_t *)value = band23; return 1;
     }
     if (!strcmp(name, "b2l_wifi_hostcap")) return 0;   /* round 115: the default, 1 */
+    /* round 135: not given (the kernel joins nothing by itself; a brisk bring-up in mode 26), 1, or a value that
+     * means nothing */
+    if (!strcmp(name, "b2l_wifi_home") || !strcmp(name, "b2l_wifi_slow")) {
+        const unsigned given = name[9] == 'h' ? home135 : slow135;
+        if (!given) return 0;
+        *(uint32_t *)value = given; return 1;
+    }
     assert(!strcmp(name, "b2l_wifi_diag")); *(uint32_t *)value = mode; return 1;
 }
 static uint64_t mach_absolute_time(void) { return now_us; }
@@ -650,7 +662,12 @@ static void iovar15(uint32_t value) {
         /* mode 20: the second pass starts after the first one's final event */
         assert(mode >= 18 && length == (v2 ? 86u : 78u) + list_bytes && (mask18[8] & 0x20) &&
             (!escan18 || (mode >= 20 && scan18_next == 6)));
-        if (listed) {
+        const unsigned join135 = listed && on135 && q[ssid];    /* round 135: a list and a name: a join's first pass */
+        if (join135) {
+            assert(mode >= 26 && sta_started && listed == 1 && (unsigned)(q[list_at] | q[list_at + 1] << 8) == plan134[2]);
+            assert(!q[list_at + 2] && !q[list_at + 3] && active == 100);
+            on135_listed++;
+        } else if (listed) {
             assert(mode >= 26 && sta_started && listed == plan134_n);
             for (unsigned c = 0; c < listed; c++)
                 assert((unsigned)(q[list_at + 2 * c] | q[list_at + 2 * c + 1] << 8) == plan134[c]);
@@ -661,14 +678,14 @@ static void iovar15(uint32_t value) {
             assert(active == UINT32_MAX);
             if (mode >= 26 && sta_started) plan134_whole++;
         }
-        plan134_now_silent = listed && plan134_silent;
+        plan134_now_silent = join135 ? on135 == 2 : listed && plan134_silent;
         assert(version == (v2 ? 2u : 1u) && q[4] == 1 && !q[5] && q[6] == 0x18 && q[7] == 0x53);
         if (v2) assert(q[8] == 2 && !q[9] && q[10] == 76 && !q[11]);  /* wl_scan_params_v2_t version, length */
         /* mode 23: the fourth escan names it; mode 26: a join's directed pass names the network iOS asked for */
         const unsigned directed = mode >= 26 ? q[ssid] != 0 : mode >= 23 && escans18 == 3;
         if (directed) {
             assert(q[ssid] == 8 && !q[ssid + 1] && !q[ssid + 2] && !q[ssid + 3] &&
-                !memcmp(q + ssid + 4, mode >= 26 && !r134 ? "OtherNet" : "ModelNet", 8));
+                !memcmp(q + ssid + 4, mode >= 26 && !r134 && !join135 ? "OtherNet" : "ModelNet", 8));
             for (unsigned b = ssid + 12; b < ssid + 36; b++) assert(!q[b]);
         } else {
             for (unsigned b = ssid; b < ssid + 36; b++) assert(!q[b]);    /* no SSID */
@@ -676,7 +693,9 @@ static void iovar15(uint32_t value) {
         scan18_directed = directed;
         for (unsigned b = ssid + 36; b < ssid + 42; b++) assert(q[b] == 0xff);     /* the broadcast BSSID */
         assert(q[ssid + 42] == 2);                                    /* any BSS type */
-        const unsigned want_passive = !(mode >= 21 && escans18 >= 2);   /* mode 21: the third escan is active */
+        /* mode 21: the third escan is active; round 135, mode 26 without b2l_wifi_slow: the bring-up has one pass,
+         * the passive one, and every scan after it is iOS's (active in this model) */
+        const unsigned want_passive = mode >= 26 && slow135 != 1 ? !sta_started : !(mode >= 21 && escans18 >= 2);
         if (v2) assert(!q[55] && q[56] == want_passive && !q[57] && !q[58] && !q[59]);  /* pad, scan type (a word) */
         else assert(q[51] == want_passive);                           /* scan type (a byte) */
         assert(nprobes == UINT32_MAX && passive == 110 && home == UINT32_MAX);
@@ -994,7 +1013,11 @@ int b2l_net_attach_wireless(const uint8_t address[6]) {
 int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
     unsigned pass_len) {
     assert(mode >= 26 && net_wireless && !net_up && !sta_started++ && !memcmp(address, net_mac, 6));
-    assert(ssid_len == 8 && !memcmp(ssid, "ModelNet", 8) && pass_len == 16 && !memcmp(pass, "model passphrase", 16));
+    /* round 135: the private record's network is the station side's own only with b2l_wifi_home=1 */
+    if (home135 == 1)
+        assert(ssid_len == 8 && !memcmp(ssid, "ModelNet", 8) && pass_len == 16 && !memcmp(pass, "model passphrase", 16));
+    else
+        assert(!ssid && !ssid_len && !pass && !pass_len);
     return 0;
 }
 static unsigned sta_only_join;
@@ -1065,6 +1088,10 @@ int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, ui
             return -1;
         }
     }
+    if (refused135) {   /* round 135: one scan asked (the firmware refuses every one in that run), then nothing more */
+        if (sta_step++) { assert(sta_done_n == 1 && sta_done_err[0] == 5); return -1; }
+        return 1;
+    }
     if (j26_deaf && sta_step < 5) {     /* five scans: heard, three times nothing, heard */
         if (sta_step++) assert(j26_downs == (sta_step > 4));
         return 1;
@@ -1102,6 +1129,14 @@ int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, ui
 }
 int b2l_wifi_sta_pending(void) { return !sta_only_join && sta_step == 3 && net_dequeues >= 6; }  /* the leave, asked while served */
 void b2l_wifi_sta_done(int error) { assert(mode >= 26 && sta_done_n < 8); sta_done_err[sta_done_n++] = error; }
+/* round 135: where the network a join names was last heard: this model's ModelNet on channel 36, when told so */
+unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most) {
+    assert(mode >= 26 && sta_started && most == 4 && ssid && ssid_len == 8 && chanspecs);
+    on135_asked++;
+    if (!on135 || memcmp(ssid, "ModelNet", 8)) return 0;
+    chanspecs[0] = plan134[2];
+    return 1;
+}
 /* round 134: the scan just taken, its list and time; what came of a list; who waits */
 unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms) {
     assert(mode >= 26 && most == 32 && plan134_n <= 3);
@@ -1656,6 +1691,7 @@ static void reset(unsigned which, unsigned failure) {
     nrx23_free = 0; memset(j23_spa, 0, 6);
     sta_started = sta_step = sta_done_n = sta_heard = sta_heard_resets = sta_joined = sta_left_n = net_wireless = 0;
     plan134_n = plan134_dwell = plan134_refuse = plan134_silent = plan134_listed = plan134_whole = plan134_asked = 0;
+    on135_asked = on135_listed = 0;
     plan134_told = plan134_refused_told = plan134_again = plan134_networks = plan134_now_silent = 0;
     gives134 = gives134_asked = deaf134 = 0; plan134_believed = 0;
     net_wireless_calls = net_wireless_early = mif_raised = 0;
@@ -2691,22 +2727,66 @@ int main(void) {
     puts("Firmware join, mode 25: en0 carries the link (frames both ways, the group key renewed) until the network leaves passed");
     /* Round 111, mode 26: the radio given to iOS (a scan, joins, a leave asked while the link is served) */
     mode = 26;
+    /* Round 135: as built (the kernel joins nothing by itself, a brisk bring-up); with b2l_wifi_home=1; with
+     * b2l_wifi_slow=1; with values that mean nothing (as built). What iOS asks for is the same in all four. */
+    unsigned given135[6] = { 0 };
+    for (unsigned v135 = 0; v135 < 6; v135++) {
+    home135 = v135 == 1 ? 1 : v135 == 3 ? 7 : 0;
+    slow135 = v135 == 2 ? 1 : v135 == 3 ? 2 : 0;
+    /* ... and, as built, with the record's network heard by the last scan on one channel: still there (4), gone (5) */
+    on135 = v135 >= 4 ? v135 - 3 : 0;
+    const unsigned passes135 = slow135 == 1 ? 3 : 1;
     reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
     firmware_fixture_clm();
     firmware_fixture_join("ModelNet", "model passphrase");
     host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0;
+    const uint64_t began135 = now_us;
     b2l_wifi_diag_start();
     verify_quiet();
     assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase") && !strstr(logs, "OtherNet") &&
         !strstr(logs, "other passphrase"));
+    {
+        const char *given = strstr(logs, "mode 26: en0 is a Wi-Fi interface (link down); the radio takes iOS's requests now");
+        assert(given && strstr(given, "\n"));
+        const char *at = strstr(strstr(given, "requests now"), "); ");
+        assert(at && at < strstr(given, "\n") && strstr(at, " ms after the kernel started\n"));
+        unsigned said = 0;
+        for (const char *d = at + 3; *d >= '0' && *d <= '9'; d++) said = said * 10 + (unsigned)(*d - '0');
+        given135[v135] = said - (unsigned)(began135 / 1000);
+        assert(!!strstr(given, "now, the private record's network asked for first (b2l_wifi_home=1); ") == (home135 == 1));
+        assert(!!strstr(given, "now, and the kernel joins nothing by itself: the private record's network is iOS's to ask "
+            "for (Settings); ") == (home135 != 1));
+    }
+    assert(!!strstr(logs, "pausing 6 s so these lines reach the disk before the R4 runs\n") == (slow135 == 1));
+    assert(!!strstr(logs, "; the R4 runs now, ") == (slow135 != 1));
+    assert(!!strstr(logs, "after 2 s more: shared flags") == (slow135 == 1));
+    assert(!!strstr(logs, "after the layout: shared flags") == (slow135 != 1));
+    assert(!!strstr(logs, "mode 20: both passes: ") == (slow135 == 1));
+    assert(!!strstr(logs, "mode 21: all three passes: ") == (slow135 == 1));
+    assert(!!strstr(logs, "mode 26: from here every command is waited for until its answer only (b2l_wifi_slow=1: 2 s each, "
+        "three more scans and the pauses, as before round 135)\n") == (slow135 != 1));
+    assert(strstr(logs, "mode 18: escan finished after about ") && strstr(logs, "mode 18: channels heard:"));
+    assert(strstr(logs, "mode 22: the firmware took "));
     assert(sta_started == 1 && sta_step == 7 && net_wireless == 1 && net_attached == 1 && !net_up);
     assert(net_wireless_calls == 2 && net_wireless_early && mif_raised == 1);
     assert(strstr(logs, "mode 26: en0 made before launchd (link down), so that configd gives it a network service\n"));
-    assert(sta_heard == 5 * 8 && sta_heard_resets == 1 && escans18 == 8);
-    assert(strstr(logs, "mode 26: en0 is a Wi-Fi interface (link down); the radio takes iOS's requests now, the private "
-        "record's network asked for first\n"));
-    assert(strstr(logs, "mode 26: scan 1 for iOS (active): done; 4 networks (2 on 5 GHz, 4 named, 0 hidden, 2 wider than 20 MHz)\n"));
-    assert(strstr(logs, "mode 26: join 1 asked by iOS (a passphrase)\n"));
+    /* two of the three joins are of the network heard there: one pass of one channel each, in place of the pass of
+     * every channel when it is still there, before it when it is gone (and that pass brings no result) */
+    assert(on135_asked == 3 && on135_listed == (on135 ? 2u : 0u));
+    assert(escans18 == passes135 + 5 + (on135 == 2 ? 2u : 0u) && sta_heard == 5 * (escans18 - (on135 == 2 ? 2u : 0u)));
+    assert(sta_heard_resets == 1);
+    {
+        const char *first = strstr(logs, "mode 26: the join's pass where the network was last heard: escan finished after ");
+        assert(!!first == (on135 != 0));
+        /* found there: no pass of every channel in that join; gone: one, after it */
+        const char *whole = strstr(logs, "mode 26: the join's active pass: escan finished after about ");
+        const char *second = strstr(logs, "mode 26: join 2 asked by iOS");
+        assert(whole && second && (on135 == 1) == (whole > second));
+        if (on135 == 2) assert(first < whole);
+    }
+    assert(strstr(logs, "mode 26: scan 1 for iOS (active): done; 4 networks (2 on 5 GHz, 4 named, 0 hidden, 2 wider than 20 MHz); "
+        "answered at "));
+    assert(strstr(logs, "mode 26: join 1 asked by iOS (a passphrase) at "));
     assert(strstr(logs, "mode 26: the join's active pass: escan finished after about "));
     assert(strstr(logs, "mode 25: en0 is up: the link is iOS's now (shown as Wi-Fi)\n"));
     assert(strstr(logs, "mode 25: group key (id 2, 16 bytes) set: status 0\n"));
@@ -2714,17 +2794,43 @@ int main(void) {
         "keys renewed 1\n"));
     assert(strstr(logs, "mode 23: WLC_DISASSOC: status 0; link down\n"));
     assert(strstr(logs, "mode 26: flow ring 2 deleted: status 0\n"));
-    assert(strstr(logs, "mode 26: join 1: joined, then left as iOS asked\n"));
+    assert(strstr(logs, "mode 26: join 1: joined, then left as iOS asked; ended at "));
     assert(strstr(logs, "mode 26: leave 1 asked by iOS: nothing joined now\n"));
     assert(strstr(logs, "mode 26: the join's directed pass: escan finished after about "));
-    assert(strstr(logs, "mode 26: join 2: not done, the network was not heard\n"));
-    assert(strstr(logs, "mode 26: join 3: joined, then the network let us go\n"));
+    assert(strstr(logs, "mode 26: join 2: not done, the network was not heard; ended at "));
+    assert(strstr(logs, "mode 26: join 3: joined, then the network let us go; ended at "));
     assert(strstr(logs, "mode 25: the link ended after about 0 s: the network let us go (reason 3); "));
     assert(strstr(strstr(logs, "mode 26: join 3 asked"), "mode 26: flow ring 2 deleted: status 0\n"));
     assert(!strstr(logs, "mode 24: counters") && !strstr(logs, "mode 24: dump") && j26_pm == 2);
     assert(strstr(logs, "host_cap 0x801407: written and read back") && strstr(logs, "bytes, tid 0), write index"));
     assert(strstr(logs, "mode 26: the radio's power saving off (WLC_SET_PM 0): status 0\n"));
     assert(!strstr(logs, "no transmit completion") && !strstr(logs, "never came whole"));
+    }
+    home135 = slow135 = on135 = 0;
+    printf("Firmware bring-up, mode 26, round 135: the radio is iOS's %u ms after the run begins (%u ms with "
+        "b2l_wifi_slow=1)\n", given135[0], given135[2]);
+    /* the 2 s of each command, the two pauses and the three scans the brisk bring-up leaves out */
+    assert(given135[0] == given135[1] && given135[0] == given135[3] && given135[2] >= given135[0] + 50000);
+    assert(given135[0] == given135[4] && given135[0] == given135[5]);
+    /* Round 135: the commands come one after the other now; a bring-up scan the firmware refuses does not cost the
+     * boot its Wi-Fi (the radio is iOS's all the same), as it still does with b2l_wifi_slow=1 */
+    for (unsigned v135 = 0; v135 < 2; v135++) {
+        slow135 = v135;
+        reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+        firmware_fixture_clm();
+        firmware_fixture_join("ModelNet", "model passphrase");
+        host13_fault = 12; firmware_mac_mode = 2; j23_fault = 0; refused135 = 1;
+        b2l_wifi_diag_start();
+        verify_quiet();
+        assert(!!strstr(logs, "mode 26: the bring-up's scan was refused (status -2); the radio is given to iOS without "
+            "it\n") == !slow135);
+        assert(!!strstr(logs, "mode 26: en0 is a Wi-Fi interface (link down); the radio takes iOS's requests now") == !slow135);
+        assert(sta_started == !slow135 && sta_done_n == !slow135 && escans18 == (slow135 ? 1u : 2u));
+        assert(!!strstr(logs, "mode 26: scan 1 for iOS (active): not done; 0 networks") == !slow135);
+        assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase"));
+    }
+    slow135 = refused135 = 0; host13_fault = 0;
+    puts("Firmware bring-up, mode 26, round 135: a first scan the firmware refuses, the radio given to iOS all the same: passed");
     /* Round 115: one join each, with what went wrong in boot 114 */
     static const char *const what115[] = { "every completion", "no completion for data frames", "the firmware takes no more",
         "not found at first", "let go before the handshake", "an item never whole" };
@@ -2740,7 +2846,7 @@ int main(void) {
         verify_quiet();
         assert(now_us > began && sta_joined == 1 && sta_left_n == 1 && sta_left_err[0] == 54 && j23_keys == 2);
         assert(!strstr(logs, "passphrase looks wrong"));
-        assert(strstr(logs, "mode 26: join 1: joined, then the network let us go\n"));
+        assert(strstr(logs, "mode 26: join 1: joined, then the network let us go; ended at "));
         if (c == 2) {
             assert(j23_arp == 0 && strstr(logs, "63 frames waiting") && strstr(logs, "the firmware has not taken them\n"));
             assert(strstr(logs, "mode 26: the link is given up after about 10 s: the firmware takes no more frames; "));
@@ -2778,12 +2884,13 @@ int main(void) {
         firmware_fixture_clm();
         firmware_fixture_join("ModelNet", "model passphrase");
         host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0; deaf134 = r134 == 3;
+        home135 = r134 == 3;    /* round 135: the station side has joins of its own only with b2l_wifi_home=1 */
         b2l_wifi_diag_start();
         verify_quiet();
         assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase"));
         assert(strstr(logs, "mode 26: en0 is a Wi-Fi interface (link down); the radio takes iOS's requests now"));
         if (r134 == 1) {
-            assert(sta_step == 4 && plan134_asked == 3 && escans18 == 3 + 3);
+            assert(sta_step == 4 && plan134_asked == 3 && escans18 == 1 + 3);
             assert(strstr(logs, "mode 26: scan 1 for iOS: a list of 2 channels, 80 ms on each (0: the firmware's own): about "));
             assert(strstr(logs, "mode 26: scan 1 for iOS (active): done; 4 networks"));
             assert(strstr(logs, "mode 26: scan 2 for iOS: a list of 1 channels, 0 ms on each (0: the firmware's own): about "));
@@ -2793,7 +2900,7 @@ int main(void) {
             /* (a list of empty channels is no reason to take the radio down and up) */
             assert(!strstr(logs, "three scans in a row heard nothing"));
         } else if (r134 == 2) {
-            assert(sta_step == 3 && plan134_asked == 2 && escans18 == 3 + 4);
+            assert(sta_step == 3 && plan134_asked == 2 && escans18 == 1 + 4);
             assert(strstr(logs, "mode 26: scan 1 for iOS: a list of 3 channels, 200 ms on each (0: the firmware's own): about "));
             assert(strstr(strstr(logs, "mode 26: scan 1 for iOS: a list"), ", refused by the firmware; done once more on every channel\n"));
             assert(strstr(logs, "mode 26: scan 1 for iOS (active): done; 4 networks"));
@@ -2801,13 +2908,13 @@ int main(void) {
             assert(second && strstr(second, "; done once more on every channel\n") && !strstr(second, "refused"));
             assert(strstr(logs, "mode 26: scan 2 for iOS (active): done; 4 networks"));
         } else {
-            assert(sta_step == 6 && escans18 == 3 + 7 && !plan134_told && plan134_asked == 2);
+            assert(sta_step == 6 && escans18 == 1 + 7 && !plan134_told && plan134_asked == 2);
             assert(strstr(logs, "mode 26: join 1 is the station side's own and the network was not heard: the directed "
                 "pass is left out, somebody waits for the radio\n"));
-            assert(strstr(logs, "mode 26: join 1: not done, the network was not heard\n"));
+            assert(strstr(logs, "mode 26: join 1: not done, the network was not heard; ended at "));
             assert(!strstr(logs, "mode 26: join 2 is the station side's own") && !strstr(logs, "mode 26: join 3 is the station"));
-            assert(strstr(logs, "mode 26: join 2: not done, the network was not heard\n"));
-            assert(strstr(logs, "mode 26: join 3: not done, the network was not heard\n"));
+            assert(strstr(logs, "mode 26: join 2: not done, the network was not heard; ended at "));
+            assert(strstr(logs, "mode 26: join 3: not done, the network was not heard; ended at "));
             const char *first = strstr(logs, "mode 26: join 1 asked"), *second = strstr(logs, "mode 26: join 2 asked");
             const char *directed = strstr(logs, "mode 26: the join's directed pass: escan ");
             assert(first && second && directed && directed > second);      /* none in the join that gave way */
@@ -2819,7 +2926,7 @@ int main(void) {
             r134 == 2 ? "a list refused, a list not believed yet: every channel once more" :
             "a join of ours gives way after its first scan, only when somebody waits");
     }
-    r134 = 0;
+    r134 = 0; home135 = 0;
     puts("Firmware join, mode 26: iOS's scan, joins and leave; flow ring 2 deleted and made again between links passed");
 }
 '''

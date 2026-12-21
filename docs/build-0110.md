@@ -89,3 +89,41 @@ the cycle count reads 0, and remaining capacity (RepCap) is about 1% above
 full capacity (FullCapRep), so the mAh scaling needs a second look; the
 percentage does not depend on it. powerd's battery-health reporting
 (`BatteryHealthMetrics`, `poweruiagent`) appears in the unified log.
+
+## When the battery is "empty" (round 135)
+
+Boot 135 ran for 4 h 51 min on the battery and was then shut down by iOS,
+and so was the next start, 48 s in: SpringBoard's reason both times was the
+battery at its critical level. That level was this driver's own: "critical"
+at 5% and below, with no charger. The phone's owner asked for what the stock
+phone does instead.
+
+What the stock S10 does (its device tree and fuel-gauge driver, read for
+their facts): the percentage shown is the gauge's reported charge, scaled
+and cut to a whole number; the phone powers off at 0%, not before. The gauge
+itself takes its reported charge to zero when the cell is at its "empty
+voltage" (register 0x3A, which Android programs at start), and when it is
+cold the driver has a voltage alarm of its own: 3200 mV means 0%, until the
+cell is back at 3480 mV.
+
+So `AtCriticalLevel` is now `b2l_battery_is_empty()` (`b2l_battery_model.h`):
+
+- the reported charge under 1%, which is the stock phone's 0%; or
+- the cell under 3200 mV in two readings in a row (20 s apart), which holds
+  until it reads 3480 mV again or a charger is there. Two readings, because
+  one is a load's dip: at the moment boot 135's screen came on the cell
+  read 3239 mV with 2.4 A drawn, and 3640 mV before and after;
+- never with a charger connected, never from a reading that is not
+  plausible.
+
+The warning level stays at 10%. The gauge's own empty voltage is read once
+and logged (`B2L BATTERY: the gauge's own empty voltage is ...`), never
+written: whatever Android or the recovery left there stands. Each change of
+the verdict is one log line. `tests/test_battery_model.py` has the cases,
+boot 135's numbers among them.
+
+Still open from that boot: the temperature this driver reports does not
+move (36.80 °C for five hours). On this phone the gauge's temperature
+register is written by Android from a thermistor on the application
+processor's ADC; nothing writes it here. Until that thermistor is read,
+iOS has no battery temperature worth the name.

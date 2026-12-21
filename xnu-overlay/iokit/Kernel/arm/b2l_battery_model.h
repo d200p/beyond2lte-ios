@@ -6,7 +6,7 @@
  * i.e. a 5 mOhm sense resistor). Only reads are ever performed.
  *   fuel gauge (I2C 0x36): RepCap 0x05, RepSOC 0x06, Temp 0x08, VCell 0x09,
  *     Current 0x0A, AvgCurrent 0x0B, FullCapRep 0x10, TTE 0x11, Cycles 0x17,
- *     DesignCap 0x18, TTF 0x20; 16-bit little endian.
+ *     DesignCap 0x18, TTF 0x20, VEmpty 0x3A; 16-bit little endian.
  *   charger (I2C 0x69): CHG_INT_OK 0xB2 (CHGIN_OK bit 6, WCIN_OK bit 5),
  *     CHG_DETAILS_00 0xB3 (CHGIN_DTLS [6:5], WCIN_DTLS [4:3], 3 = valid),
  *     CHG_DETAILS_01 0xB4 (CHG_DTLS [3:0]: 0 prequal, 1 fast CC, 2 fast CV,
@@ -32,6 +32,7 @@
 #define B2L_FG_CYCLES        0x17
 #define B2L_FG_DESIGNCAP     0x18
 #define B2L_FG_TTF           0x20
+#define B2L_FG_VEMPTY        0x3A
 #define B2L_CHG_INT_OK       0xB2
 #define B2L_CHG_DETAILS_00   0xB3
 #define B2L_CHG_DETAILS_01   0xB4
@@ -89,6 +90,7 @@ struct b2l_battery_state {
     int temp_centi_c;
     bool external, charging, full;
     int minutes_to_empty, minutes_to_full;   /* -1: unknown */
+    bool empty;                        /* b2l_battery_is_empty()'s word, put here by the driver */
 };
 
 /* Fuel-gauge time registers: 5.625 s per LSB; 0xFFFF means unknown. */
@@ -147,6 +149,76 @@ b2l_battery_decode(const struct b2l_battery_raw *r, struct b2l_battery_state *s)
     }
     if (s->charging) s->minutes_to_full = b2l_fg_minutes(r->ttf);
     else if (!s->external) s->minutes_to_empty = b2l_fg_minutes(r->tte);
+}
+
+/*
+ * Round 135. When the battery is empty, as the stock S10 has it (the user's choice, 21/12/2026). Until now this port
+ * called 5% the critical level, and iOS turns itself off at the critical level: on the afternoon of boot 135 it did
+ * so twice, with 118 mAh still in the cell. What the stock phone does, from Samsung's battery data for this phone
+ * and its fuel-gauge driver, read for their facts (GPL: nothing copied):
+ *   - Android turns the phone off when the charge it shows is 0% and nothing powers the phone. The charge it shows
+ *     is the gauge's reported one (RepSOC), scaled by a full point the driver learns (never under 70% of the
+ *     gauge's own) and cut to a whole percent, so 0% is "under 1%". This port has no learned full point, and without
+ *     one the gauge's own 1% comes first: no later than the stock phone.
+ *   - The gauge takes its reported charge to nothing by itself when the cell is at the empty voltage in its
+ *     register 0x3A, which Samsung's driver writes and the gauge keeps while the battery is in (this port only
+ *     reads it, for the log): that is in the 0% already.
+ *   - In the cold Samsung's driver also watches the cell itself: under 3200 mV while discharging is empty, and
+ *     stays so until 3480 mV. The battery's temperature is not known to this port (the gauge's register is only
+ *     ever written by Android), so the rule is kept at every temperature, as the lower guard: two readings in a
+ *     row (the poll is 20 s), because a worn cell dips under it for a moment when the screen comes on.
+ * Nothing is empty while something powers the phone, and a reading that is not plausible changes nothing.
+ */
+#define B2L_BATT_EMPTY_REPSOC       0x0100u     /* under 1.0%, in the gauge's 1/256 % */
+#define B2L_BATT_EMPTY_MILLIVOLTS   3200u       /* stock fuelgauge,sw_v_empty_voltage */
+#define B2L_BATT_EMPTY_RECOVER_MV   3480u       /* stock fuelgauge,sw_v_empty_recover_voltage */
+#define B2L_BATT_EMPTY_READINGS     2u
+
+struct b2l_battery_empty_watch {
+    unsigned low_readings;             /* readings in a row with the cell under the empty voltage */
+    bool held;                         /* the cell was empty by voltage and has not recovered */
+};
+
+static inline bool
+b2l_battery_is_empty(struct b2l_battery_empty_watch *w, const struct b2l_battery_raw *r,
+    const struct b2l_battery_state *s)
+{
+    if (!s->valid) {
+        return false;
+    }
+    if (s->external) {
+        w->low_readings = 0;
+        w->held = false;
+        return false;
+    }
+    if (s->millivolts < B2L_BATT_EMPTY_MILLIVOLTS) {
+        if (w->low_readings < B2L_BATT_EMPTY_READINGS) {
+            w->low_readings++;
+        }
+        if (w->low_readings >= B2L_BATT_EMPTY_READINGS) {
+            w->held = true;
+        }
+    } else {
+        w->low_readings = 0;
+        if (s->millivolts >= B2L_BATT_EMPTY_RECOVER_MV) {
+            w->held = false;
+        }
+    }
+    return r->repsoc < B2L_BATT_EMPTY_REPSOC || w->held;
+}
+
+/* The gauge's empty-voltage register (ModelGauge m5 layout): bits 15..7 the empty voltage in 10 mV, bits 6..0 the
+ * voltage at which empty is taken back, in 40 mV. Samsung's value for this phone is 0xA7E2: 3350 and 3920 mV. */
+static inline unsigned
+b2l_fg_vempty_millivolts(uint16_t raw)
+{
+    return (unsigned)(raw >> 7) * 10u;
+}
+
+static inline unsigned
+b2l_fg_vempty_recover_millivolts(uint16_t raw)
+{
+    return (unsigned)(raw & 0x7Fu) * 40u;
 }
 
 #endif

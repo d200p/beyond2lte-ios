@@ -21,6 +21,23 @@ assert "b2l_bt_traffic_moved(&traffic, &said) && sums < 120" in driver and "said
 assert "c[1] == 0x0e && c[2] >= 5 ? c[7] : 0xfff, op == vsc_op ? vsc_p0 : 0xfff" in driver
 # the answers this tree gives in the chip's place are as they were: 0xfce9 stays refused, as ios-b1lte left it
 assert "st == 0x01 && (op >> 10) == 0x3f && got - start == 7" in driver
+# Round 135 (boot 138): the registry entry "bluetooth" is there from start(), before the chip's thread, with an address
+# of six zeros (bluetoothd ends on that, as it did on finding no entry); MobileBluetooth's attach, which refuses at once
+# when no service has that name, is then taken and tried again by itself. The chip's address comes when it is up, on
+# the same entry, never a second one.
+start = driver[driver.index("B2LBluetooth::start(IOService *provider)"):driver.index("B2LBluetooth::auditPins")]
+assert "static const uint8_t none[6] = { 0 };" in start and "publishEntry(none, false)" in start
+assert start.index("publishEntry(none, false)") < start.index("kernel_thread_start(&B2LBluetooth::btThread")
+assert start.index('b2l_diag_record("B2L BLUETOOTH: off (b2l_bt=0)') < start.index("publishEntry(none, false)")
+assert 'PE_parse_boot_argn("b2l_bt_early", &early, sizeof(early));' in start
+publish = driver[driver.index("B2LBluetooth::publishEntry(const uint8_t address[6], bool ready)"):
+                 driver.index("B2LBluetooth::h4Serve(void)\n{")]
+assert publish.index("if (btEntry) {") < publish.index("new IOService")
+assert publish.count('setName("bluetooth")') == 1 and publish.count("registerService()") == 1
+assert publish.count('setProperty("local-mac-address", d)') == 2 and "btEntry = entry;" in publish
+serve = driver[driver.index("B2LBluetooth::h4Serve(void)\n{"):driver.index("B2LBluetooth::hciTest(uint32_t rate)")]
+assert "const bool published = !e && publishEntry(bt_addr, true);" in serve and "new IOService" not in serve
+assert driver.count("new IOService") == 1 and driver.count('setName("bluetooth")') == 1
 
 TEST = r'''
 #include <assert.h>

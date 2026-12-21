@@ -67,7 +67,36 @@ int main(void){
  assert(b2l_chg_needs_restart(0xCF,0x4B) && b2l_chg_needs_restart(0x40,0x0B));
  assert(!b2l_chg_needs_restart(0x8F,0x4B) && !b2l_chg_needs_restart(0xCF,0x31) && !b2l_chg_needs_restart(0xCF,0x48));
  assert(b2l_chg_charge_mode_value(0x14)==0x15 && b2l_chg_charge_mode_value(0x10)==0x15 && b2l_chg_charge_mode_value(0xF4)==0xF5);
- puts("Battery model: UEFI fast-mode timing, MAX77705 units/rounding, charger states, fallback and plausibility charger watchdog keep-alive PASS");
+ /* Round 135: empty as the stock S10 has it, not at 5%. A reading of boot 135's afternoon first: 5%, 3636 mV, unplugged. */
+ {
+  struct b2l_battery_raw e={0}; struct b2l_battery_empty_watch w={0}; struct b2l_battery_state t;
+  e.charger_ok=true; e.repsoc=0x0500; e.vcell=46541; t=run(e);
+  assert(t.valid&&t.percent==5&&t.millivolts==3636&&!t.external&&!b2l_battery_is_empty(&w,&e,&t));
+  /* the screen comes on: one reading at 3239 mV, as on the phone, is not empty; nor is 1.0% */
+  e.vcell=41460; t=run(e); assert(t.millivolts==3239&&!b2l_battery_is_empty(&w,&e,&t)&&w.low_readings==0);
+  e.repsoc=0x0100; t=run(e); assert(t.percent==1&&!b2l_battery_is_empty(&w,&e,&t));
+  /* under 1% is the stock phone's 0%: empty; not while something powers the phone */
+  e.repsoc=0x00FF; t=run(e); assert(t.percent==1&&b2l_battery_is_empty(&w,&e,&t)&&!w.held);
+  e.repsoc=0; t=run(e); assert(t.percent==0&&b2l_battery_is_empty(&w,&e,&t));
+  e.int_ok=0x40; e.details01=0x01; t=run(e); assert(t.external&&!b2l_battery_is_empty(&w,&e,&t));
+  e.int_ok=0; e.details01=0x08;
+  /* the cell under 3200 mV: the second reading in a row is empty, and it holds until 3480 mV */
+  e.repsoc=0x0800; e.vcell=40947; t=run(e); assert(t.millivolts==3198&&!b2l_battery_is_empty(&w,&e,&t)&&w.low_readings==1);
+  e.vcell=40960; t=run(e); assert(t.millivolts==3200&&!b2l_battery_is_empty(&w,&e,&t)&&w.low_readings==0);
+  e.vcell=40947; t=run(e); assert(!b2l_battery_is_empty(&w,&e,&t));
+  t=run(e); assert(b2l_battery_is_empty(&w,&e,&t)&&w.held);
+  t=run(e); assert(b2l_battery_is_empty(&w,&e,&t)&&w.low_readings==B2L_BATT_EMPTY_READINGS);
+  e.vcell=44530; t=run(e); assert(t.millivolts==3478&&b2l_battery_is_empty(&w,&e,&t));
+  e.vcell=44544; t=run(e); assert(t.millivolts==3480&&!b2l_battery_is_empty(&w,&e,&t)&&!w.held);
+  /* held, then a charger: nothing is empty and nothing is remembered; a reading that is not plausible changes nothing */
+  e.vcell=40947; t=run(e); (void)b2l_battery_is_empty(&w,&e,&t); t=run(e); assert(b2l_battery_is_empty(&w,&e,&t));
+  e.vcell=0; t=run(e); assert(!t.valid&&!b2l_battery_is_empty(&w,&e,&t)&&w.held);
+  e.vcell=40947; e.int_ok=0x40; t=run(e); assert(!b2l_battery_is_empty(&w,&e,&t)&&!w.held&&w.low_readings==0);
+  /* the gauge's empty-voltage register: Samsung's two values for this phone */
+  assert(b2l_fg_vempty_millivolts(0xA7E2)==3350&&b2l_fg_vempty_recover_millivolts(0xA7E2)==3920);
+  assert(b2l_fg_vempty_millivolts(0x7D54)==2500&&b2l_fg_vempty_recover_millivolts(0x7D54)==3360);
+ }
+ puts("Battery model: UEFI fast-mode timing, MAX77705 units/rounding, charger states, fallback and plausibility charger watchdog keep-alive, empty as the stock phone has it PASS");
  return 0;
 }
 '''

@@ -174,7 +174,9 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	setCurrentCapacity(s->percent);
 	setMaxCapacity(100);
 	setAtWarnLevel(!s->external && s->percent <= 10);
-	setAtCriticalLevel(!s->external && s->percent <= 5);
+	/* Round 135: iOS turns the phone off at the critical level, so that is where the stock S10 turns off, not 5%
+	 * (b2l_battery_model.h, b2l_battery_is_empty). */
+	setAtCriticalLevel(s->empty);
 	setVoltage(s->millivolts);
 	setAmperage(s->avg_milliamps);
 	setNumber("InstantAmperage", s->milliamps);
@@ -263,6 +265,7 @@ class B2LBattery : public IOService {
 	AppleSmartBatteryPack *pack;    /* may be missing: iOS 27 only */
 	unsigned failures, logs, transferLogs, keepAliveLogs;
 	struct b2l_battery_state last;
+	struct b2l_battery_empty_watch emptyWatch;      /* round 135: empty as the stock phone has it */
 	bool published, keepAlive;
 public:
 	volatile bool halting;          /* the power-off path owns the bus: the poll stands down */
@@ -456,6 +459,23 @@ B2LBattery::sample()
 		return;
 	}
 	failures = 0;
+	s.empty = b2l_battery_is_empty(&emptyWatch, &raw, &s);
+	if (s.empty != last.empty || !published) {
+		/* Round 135: said whenever it changes, and once at the start with the gauge's own empty voltage (read only). */
+		uint16_t vempty = 0;
+		const bool read = !published && readFG(B2L_FG_VEMPTY, &vempty);
+		if (read) {
+			b2l_diag_record("B2L BATTERY: the gauge's own empty voltage is %u mV, taken back at %u mV (register 0x3a = 0x%x); "
+			    "empty for iOS is the stock phone's 0%%: under 1%% reported, or the cell under %u mV twice in a row\n",
+			    b2l_fg_vempty_millivolts(vempty), b2l_fg_vempty_recover_millivolts(vempty), vempty,
+			    B2L_BATT_EMPTY_MILLIVOLTS);
+		}
+		if (s.empty || published) {
+			b2l_diag_record("B2L BATTERY: %s: reported charge 0x%x (0x100 is 1%%), %u mV%s; iOS is told the critical level is %s\n",
+			    s.empty ? "empty, as the stock phone has it" : "no longer empty", raw.repsoc, s.millivolts,
+			    emptyWatch.held ? ", held by the cell's voltage" : "", s.empty ? "reached" : "not reached");
+		}
+	}
 	if (!published || s.percent != last.percent || s.external != last.external ||
 	    s.charging != last.charging || s.full != last.full) {
 		if (logs++ < 200) {

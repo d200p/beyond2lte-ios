@@ -19,7 +19,8 @@
  * Wi-Fi, registry entries under an IO80211Controller), made as soon as the radio is up with its link down, and
  * Apple80211's ioctls (SIOCGA80211/SIOCSA80211, from wifid) go to b2l_hakios_apple80211.c.
  *
- * Logged: counts only. No address (hardware, IPv4 or IPv6), no network name, no host name, ever.
+ * Logged: counts, and of each link's first frames what kind they are (b2l_net_trace.h). No address (hardware, IPv4
+ * or IPv6), no network name, no host name, ever.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -44,8 +45,15 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
+#include "b2l_net_kinds.h"
+#include "b2l_net_trace.h"
+
 extern void B2LNetRegistryStart(const char *name, const uint8_t *address, int wireless);
 extern errno_t hakios_apple80211_ioctl(u_long command, void *data);
+/* Round 135: the long lines go straight into the port's log, 640 characters each at most. Through printf a line ends
+ * at 255: the report of en0's counts had always lost its end there (boot 138: "... addresses: IPv4 1, IPv6", and the
+ * next record glued to it), and the counts by kind, with their lists of ports, would have lost the TCP ones. */
+extern void b2l_diag_record(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 #define B2L_SIOCSA80211         0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
 #define B2L_SIOCGA80211         0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
@@ -79,6 +87,85 @@ static struct b2l_net_counts {
 	uint64_t frames, bytes, dropped;
 	uint32_t arp, ipv4, ipv6, other, dhcp, dns, tcp_open;
 } b2l_net_out, b2l_net_in;
+
+/* Round 135 (b2l_net_kinds.h): the frames of the link that is up, or of the last one, by kind: whom they are for,
+ * mDNS, connections opened, accepted and refused, the ports meant. They start again when a link comes up, so a
+ * report made at a link's end is that link's own. */
+static struct b2l_net_kinds b2l_net_kinds_out, b2l_net_kinds_in;
+static unsigned b2l_net_links;
+
+/*
+ * Round 135, after boot 138 (b2l_net_trace.h): the first frames of each link, each as a few words, a handful to a
+ * line: "B2L NET: link 2 frames: 0.412< one 4 UDP 67>68 DHCP offer 342b; 0.431> all ARP ask (about itself) 42b".
+ * The number is the seconds since the link came up; "<" came in, ">" went out. Of each link the first
+ * B2L_NET_TRACE_FIRST frames of each direction, and after those the notable ones (a connection asked for, accepted
+ * or refused, "cannot be reached") up to B2L_NET_TRACE_LATER; of a whole boot B2L_NET_TRACE_BOOT at most. The car's
+ * link of boot 138 was 70 frames in all. Boot argument b2l_net_trace=0: none.
+ */
+#define B2L_NET_TRACE_FIRST     160u
+#define B2L_NET_TRACE_LATER     64u
+#define B2L_NET_TRACE_BOOT      1600u
+#define B2L_NET_TRACE_LINE      512u    /* a line of the log is 640 at most */
+static LCK_MTX_DECLARE(b2l_net_trace_lock, &b2l_net_lck_grp);     /* one says at a time; taken before b2l_net_lock */
+static char b2l_net_trace_line[B2L_NET_TRACE_LINE];               /* under b2l_net_lock, as the counts below */
+static char b2l_net_trace_said[B2L_NET_TRACE_LINE];               /* under b2l_net_trace_lock */
+static unsigned b2l_net_trace_used, b2l_net_trace_first[2], b2l_net_trace_later, b2l_net_trace_boot;
+static uint64_t b2l_net_trace_since;
+static int b2l_net_trace_on = 1;
+
+/* With b2l_net_lock held: a frame of the link that is up. 1 when the line is long enough to be said. */
+static int
+b2l_net_trace_note(const uint8_t *frame, size_t length, int out)
+{
+	char words[B2L_NET_TRACE_WORDS];
+	uint64_t now = 0, ns = 0;
+
+	if (!b2l_net_trace_on || b2l_net_trace_boot >= B2L_NET_TRACE_BOOT ||
+	    (b2l_net_trace_first[out] >= B2L_NET_TRACE_FIRST && b2l_net_trace_later >= B2L_NET_TRACE_LATER)) {
+		return 0;
+	}
+	const unsigned notable = b2l_net_trace(frame, length, words, sizeof(words));
+	if (b2l_net_trace_first[out] < B2L_NET_TRACE_FIRST) {
+		b2l_net_trace_first[out]++;
+	} else if (notable & B2L_NET_TRACE_NOTABLE) {
+		b2l_net_trace_later++;
+	} else {
+		return 0;
+	}
+	b2l_net_trace_boot++;
+	clock_get_uptime(&now);
+	absolutetime_to_nanoseconds(now - b2l_net_trace_since, &ns);
+	const unsigned ms = (unsigned)(ns / 1000000u);
+	const int w = snprintf(b2l_net_trace_line + b2l_net_trace_used, sizeof(b2l_net_trace_line) - b2l_net_trace_used,
+	    "%s%u.%03u%c %s", b2l_net_trace_used ? "; " : "", ms / 1000u, ms % 1000u, out ? '>' : '<', words);
+	if (w > 0) {
+		b2l_net_trace_used += (unsigned)w;
+		if (b2l_net_trace_used >= sizeof(b2l_net_trace_line)) {
+			b2l_net_trace_used = sizeof(b2l_net_trace_line) - 1;
+		}
+	}
+	/* (room left for one more frame's words and its time, or the line is said) */
+	return b2l_net_trace_used + B2L_NET_TRACE_WORDS + 24 > sizeof(b2l_net_trace_line);
+}
+
+/* Say the frames that wait in the line. Never with b2l_net_lock held. */
+static void
+b2l_net_trace_say(void)
+{
+	unsigned link;
+
+	lck_mtx_lock(&b2l_net_trace_lock);
+	lck_mtx_lock(&b2l_net_lock);
+	memcpy(b2l_net_trace_said, b2l_net_trace_line, sizeof(b2l_net_trace_said));
+	b2l_net_trace_line[0] = 0;
+	b2l_net_trace_used = 0;
+	link = b2l_net_links;
+	lck_mtx_unlock(&b2l_net_lock);
+	if (b2l_net_trace_said[0] != 0) {
+		b2l_diag_record("B2L NET: link %u frames: %s\n", link, b2l_net_trace_said);
+	}
+	lck_mtx_unlock(&b2l_net_trace_lock);
+}
 
 /*
  * Count a frame by kind: ARP, IPv4, IPv6 or other; among IPv4 frames, DHCP (UDP 68 to 67 out, 67 to 68 in), DNS
@@ -129,7 +216,7 @@ static errno_t
 b2l_net_output(ifnet_t ifp, mbuf_t packet)
 {
 	const size_t length = mbuf_pkthdr_len(packet);
-	int queued = 0;
+	int queued = 0, say = 0;
 
 	if (b2l_net_up) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
@@ -141,6 +228,8 @@ b2l_net_output(ifnet_t ifp, mbuf_t packet)
 			b2l_net_lengths[slot] = (uint16_t)length;
 			b2l_net_count++;
 			b2l_net_tally(&b2l_net_out, b2l_net_frames[slot], length, 1);
+			b2l_net_kind(&b2l_net_kinds_out, b2l_net_frames[slot], length);
+			say = b2l_net_trace_note(b2l_net_frames[slot], length, 1);
 			queued = 1;
 		}
 	}
@@ -148,6 +237,9 @@ b2l_net_output(ifnet_t ifp, mbuf_t packet)
 		b2l_net_out.dropped++;
 	}
 	lck_mtx_unlock(&b2l_net_lock);
+	if (say) {
+		b2l_net_trace_say();
+	}
 	if (queued) {
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
 	} else {
@@ -208,6 +300,13 @@ b2l_net_input(const uint8_t *frame, unsigned length)
 	mbuf_setlen(packet, length);
 	mbuf_pkthdr_setlen(packet, length);
 	b2l_net_tally(&b2l_net_in, frame, length, 0);
+	b2l_net_kind(&b2l_net_kinds_in, frame, length);
+	lck_mtx_lock(&b2l_net_lock);
+	const int say = b2l_net_up && b2l_net_trace_note(frame, length, 0);
+	lck_mtx_unlock(&b2l_net_lock);
+	if (say) {
+		b2l_net_trace_say();
+	}
 	/* As Ethernet drivers do before ifnet_input: note the header, then step over it. */
 	header = mbuf_data(packet);
 	mbuf_pkthdr_setrcvif(packet, b2l_net_ifp);
@@ -338,11 +437,21 @@ b2l_net_link(int up)
 	if (b2l_net_ifp == NULL || !up == !b2l_net_up) {
 		return;
 	}
+	b2l_net_trace_say();            /* what waits is the link's that was: said under its number */
 	lck_mtx_lock(&b2l_net_lock);
 	b2l_net_up = up != 0;
 	if (!up) {
 		b2l_net_out.dropped += b2l_net_count;   /* what waited goes nowhere */
 		b2l_net_head = b2l_net_count = 0;
+	} else {
+		/* round 135: this link's own counts by kind */
+		bzero(&b2l_net_kinds_out, sizeof(b2l_net_kinds_out));
+		bzero(&b2l_net_kinds_in, sizeof(b2l_net_kinds_in));
+		b2l_net_links++;
+		/* and its own first frames, timed from now */
+		PE_parse_boot_argn("b2l_net_trace", &b2l_net_trace_on, sizeof(b2l_net_trace_on));
+		b2l_net_trace_first[0] = b2l_net_trace_first[1] = b2l_net_trace_later = 0;
+		clock_get_uptime(&b2l_net_trace_since);
 	}
 	lck_mtx_unlock(&b2l_net_lock);
 	printf("B2L NET: en0's link is %s\n", up ? "up" : "down");
@@ -451,15 +560,44 @@ void
 b2l_net_report(void)
 {
 	struct b2l_net_counts out, in;
+	static struct b2l_net_kinds kinds[2];   /* (only the radio's thread reports) */
+	static char opened[2][96], udp[2][96];
+	static unsigned told_link, told;
+	unsigned links;
+	int up;
 
 	if (b2l_net_ifp == NULL) {
 		return;
 	}
+	b2l_net_trace_say();            /* a line that is not full does not wait past a report */
 	lck_mtx_lock(&b2l_net_lock);
 	out = b2l_net_out;
 	in = b2l_net_in;
+	kinds[0] = b2l_net_kinds_in;
+	kinds[1] = b2l_net_kinds_out;
+	links = b2l_net_links;
+	up = b2l_net_up;
 	lck_mtx_unlock(&b2l_net_lock);
-	printf("B2L NET: en0 link %s; out %llu frames (%llu bytes, %llu dropped: ARP %u, IPv4 %u, IPv6 %u, other %u; "
+	/* Round 135: the link's own frames by kind, what came first. "Opened": a connection asked for (TCP SYN);
+	 * "accepted": the yes to one (SYN with ACK); "refused": a reset. So a car that asks for the phone's CarPlay
+	 * port shows as "in: ... opened 1 (to ports 49153 x1)" and the phone's answer as "out: ... accepted 1" or
+	 * "refused 1". */
+	if (told_link != links) {
+		told_link = links;
+		told = 0;
+	}
+	told++;
+	/* (a report a minute while a link is up: its first five, then every tenth; and always the one at its end) */
+	for (unsigned d = 0; d < 2 && (!up || told <= 5 || told % 10 == 0); d++) {
+		const struct b2l_net_kinds *k = &kinds[d];
+		b2l_net_ports_text(k->opened_to, k->opened_to_more, opened[d], sizeof(opened[d]));
+		b2l_net_ports_text(k->udp_to, k->udp_to_more, udp[d], sizeof(udp[d]));
+		b2l_diag_record("B2L NET: link %u, %s: for one station %u, for everyone %u, for groups %u; UDP %u (mDNS %u; to ports%s); "
+		    "TCP %u (opened %u, to ports%s; accepted %u, refused %u); ICMP %u, IGMP %u, later pieces %u\n", links,
+		    d ? "out" : "in", k->alone, k->everyone, k->groups, k->udp, k->mdns, udp[d], k->tcp, k->tcp_opened,
+		    opened[d], k->tcp_accepted, k->tcp_refused, k->icmp, k->igmp, k->pieces);
+	}
+	b2l_diag_record("B2L NET: en0 link %s; out %llu frames (%llu bytes, %llu dropped: ARP %u, IPv4 %u, IPv6 %u, other %u; "
 	    "DHCP %u, DNS %u, TCP opened %u); in %llu frames (%llu bytes, %llu dropped: ARP %u, IPv4 %u, IPv6 %u, "
 	    "other %u; DHCP %u, DNS %u); addresses: IPv4 %u, IPv6 %u (none logged)\n", b2l_net_up ? "up" : "down",
 	    out.frames, out.bytes, out.dropped, out.arp, out.ipv4, out.ipv6, out.other, out.dhcp, out.dns, out.tcp_open,

@@ -159,6 +159,9 @@ int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks
     (void)chanspecs; (void)refused; (void)networks; assert(0); return 0;
 }
 int b2l_wifi_sta_gives_way(void) { assert(0); return 0; }
+unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most) {
+    (void)ssid; (void)ssid_len; (void)chanspecs; (void)most; assert(0); return 0;
+}
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { (void)t; (void)ns; assert(0); }
 /* S10 port, mode 13's host memory, cache and RAM checks: never reached here. */
 typedef unsigned ppnum_t;
@@ -218,6 +221,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     if (!strcmp(name, "b2l_wifi_band") && size == 4) return 0;     /* round 103: not given */
     if (!strcmp(name, "b2l_wifi_hostcap") && size == 4) return 0;  /* round 115: the default */
     if (!strcmp(name, "b2l_wifi_defer") && size == 4) return 0;
+    if ((!strcmp(name, "b2l_wifi_home") || !strcmp(name, "b2l_wifi_slow")) && size == 4) return 0;  /* round 135: not given */
     assert(!strcmp(name, "b2l_wifi_diag") && size == 4);
     if (mode == -1) return 0;
     *(uint32_t *)value = (uint32_t)mode; return 1;

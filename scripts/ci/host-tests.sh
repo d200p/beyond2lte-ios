@@ -35,6 +35,8 @@ python3 tests/test_wifi_chanspec.py
 python3 tests/test_wifi_result_time.py
 python3 tests/test_wifi_assoc_done.py
 python3 tests/test_wifi_scan_plan.py
+python3 tests/test_net_kinds.py
+python3 tests/test_net_trace.py
 python3 tests/test_necp_platform.py
 python3 tests/test_necp_signing.py
 python3 tests/test_sha1_provider.py

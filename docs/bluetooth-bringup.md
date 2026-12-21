@@ -143,3 +143,61 @@ at shutdown was the same call.
 Control Centre: iOS's own log has the module "connected, operative" from
 its first opening (2.7 s after it was first asked) until Bluetooth was
 switched off, and flipping every ten seconds after that, with the falls.
+
+## Round 135 (boot 138): struck out in Control Centre again, and why
+
+Boot 138: Bluetooth worked (a car paired with it, iAP2 ran over it) and
+Control Centre showed it struck out from the first look to the last, as in
+boot 134; in boots 129 to 131 the button was right. iOS's own log has the
+reason.
+
+- A program that wants Bluetooth asks BluetoothManager for its shared
+  object. Making it attaches a session to bluetoothd. MobileBluetooth's
+  attach first looks in the registry for a service named `marconi-bt` or
+  `bluetooth` and, finding neither, refuses at once with error 9 ("no
+  server found"); the object is then not made, and nobody tries again:
+  whoever asked keeps nothing.
+- This port published `bluetooth` when the chip was up, about 105 s into
+  the boot (it waits for the Wi-Fi firmware, then 30 s). SpringBoard asked
+  at 42.7, 72.19 and 72.34 s: three times "failed to attach with error 9".
+  Control Centre's Bluetooth button took its reference at 72 s, got
+  nothing, and for the rest of the boot answered every change with
+  "unavailable, inoperative": at 304.5 s SpringBoard did get a session (the
+  pairing made it ask again) and sent "connected", and the button, still
+  holding nothing, said "unavailable" 5 ms later.
+- carkitd had asked at 30.1 s, with the same error. When the car asked to
+  pair at 272.9 s it had no session, the attach it then began was not done
+  when the pairing call was made, and the phone showed "Bluetooth failed";
+  the second try, 21 s later, worked. routined, contextstored, ndoagent,
+  sharingd and Settings were refused the same way.
+- In the boots where the button was right, Control Centre was first opened
+  after the chip was up.
+
+On an iPhone the device tree's node is there from the start, so the attach
+is always taken: when bluetoothd is not answering yet, MobileBluetooth
+tries again by itself, with a pause that grows to 10 s at most, and
+BluetoothManager, on any ending of its session, attaches again.
+
+So `B2LBluetooth::start` now publishes the entry at once
+(`publishEntry`), before the chip's thread exists, with everything it had
+but the address, which is six zeros until the chip is up; the same entry
+is then given the address, never a second one. Six zeros because that is
+what bluetoothd already had: it looks for its address in the environment,
+then in the entry, finds "all 00s" and ends, and launchd starts it again
+every 10 s until the chip is there, as in every boot so far. Nothing about
+when the chip is powered, or its order with Wi-Fi, changes.
+`b2l_bt_early=0` publishes the entry only when the chip is up, as before.
+
+What to look for in the next boot: no "failed to attach with error 9" in
+iOS's log; SpringBoard's "Got a session" within about 10 s of "THE RADIO IS
+UP"; the button right without opening Settings; a car's first pairing
+taken.
+
+Not tried, and a step further: giving the entry its real address from the
+start. bluetoothd would then stay up from second 27 and wait inside
+BlueTool's "boot" for the chip (the stand-in already waits for the
+kernel's control), as it does on an iPhone; it depends on how long
+bluetoothd waits there.
+
+Tests: `tests/test_bt_traffic.py` (the driver's text: the entry before the
+thread, zeros first, one entry only).

@@ -41,6 +41,7 @@ void b2l_wifi_sta_left(int error);
 unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms);
 int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks);
 int b2l_wifi_sta_gives_way(void);
+unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most);
 
 enum { STA_NONE, STA_SCAN, STA_JOIN, STA_LEAVE };
 #define STA_PASSIVE     1u
@@ -359,7 +360,12 @@ static struct hakios_sta_ops ops = {
 
 /* ---- what the radio (osfmk/arm64/b2l_wifi_diag.c, its thread) calls ----------------------------------------- */
 
-/* Once the radio is up: the boundary starts, and the private record's network is the standing one. */
+/*
+ * Once the radio is up: the boundary starts. A network given here is the standing one: asked for now, and again
+ * when its link is lost or a join of it fails. Round 135: none is given unless the boot argument b2l_wifi_home=1
+ * asks for the private record's (b2l_wifi_diag.c); with none this side asks for nothing by itself, ever: every
+ * join is one iOS asked for (its owner in Settings, or its own auto-join of a network it remembers).
+ */
 int
 b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
     unsigned pass_len)
@@ -393,6 +399,8 @@ b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_
 	if (standing.ssid_length != 0) {
 		const int error = hakios_sta_ask_join_standing(&standing);
 		printf("B2L WIFI STA: the private record's network is the standing one: asked, %d\n", error);
+	} else {
+		printf("B2L WIFI STA: no standing network: nothing is joined unless iOS asks\n");
 	}
 	printf("B2L WIFI STA: the radio is given to Apple80211 (wifid, Settings)\n");
 	return 0;
@@ -507,6 +515,42 @@ b2l_wifi_sta_gives_way(void)
 		lck_mtx_unlock(&b2l_sta_lock);
 	}
 	return waits;
+}
+
+/*
+ * Round 135: where the last scans heard the network a join names: its channels as the firmware's chanspecs, for
+ * the radio to look there first. 0: not heard, or on more channels than there is room for: every channel.
+ */
+unsigned
+b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most)
+{
+	unsigned n = 0;
+
+	if (ssid == NULL || ssid_len == 0 || ssid_len > 32) {
+		return 0;
+	}
+	lck_mtx_lock(&b2l_sta_lock);
+	for (unsigned i = 0; i < heard_count; i++) {
+		if (heard[i].ssid_length != ssid_len || memcmp(heard[i].ssid, ssid, ssid_len) != 0) {
+			continue;
+		}
+		const unsigned chanspec = b2l_wifi_scan_chanspec(heard[i].frequency);
+		unsigned k = 0;
+
+		while (k < n && chanspecs[k] != chanspec) {
+			k++;
+		}
+		if (chanspec == 0 || k < n) {
+			continue;
+		}
+		if (n == most) {
+			n = 0;
+			break;
+		}
+		chanspecs[n++] = (uint16_t)chanspec;
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	return n;
 }
 
 int

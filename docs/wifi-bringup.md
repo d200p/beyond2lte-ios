@@ -1933,3 +1933,24 @@ No name or passphrase appears in the log.
   run ("so these lines reach the disk") and 2 s after each of about 27
   commands (`wifi_host_poll`), whether or not the chip has answered. A round
   of its own.
+
+**Round 135: the bring-up without its waits, and no network of the kernel's own**
+
+- The 68 s of round 128's note are gone in mode 26: a command is waited for
+  until its answer from mode 15 on (`wifi_quick_base`), the 6 s before the
+  firmware runs and the 2 s after its layout are left out, and of the four
+  bring-up scans the first, passive one stays. Against the model of the chip
+  the radio is iOS's 8.6 s after the run begins, 64 s the old way
+  (`b2l_wifi_slow=1`). The posts and mode 14's one ioctl keep their 2 s.
+- A bring-up scan the firmware refuses, or one that does not finish, no
+  longer ends the run in mode 26: the radio is given to iOS without it.
+- `b2l_wifi_home=1` makes the private record's network the kernel's own
+  again (asked for at the start and after every loss, rounds 111 to 134).
+  Without it the station side starts with no standing network and asks for
+  nothing; the record stays in the image, unused.
+- A join asked by iOS first scans the channels the network was last heard
+  on (`b2l_wifi_sta_heard_on`, four at most), by name, 100 ms each.
+- Times (ms since the kernel started) on: the deferred run's start, the
+  firmware's, the radio given to iOS, each scan answered, each join asked
+  and ended. en0's report has two more lines for each link
+  (`b2l_net_kinds.h`), the first after 15 s of a link.

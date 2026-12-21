@@ -405,3 +405,142 @@ chip reads it, a list refused, a list not believed, a join that gives way).
 
 Not seen on a phone yet: what the firmware makes of a list of channels.
 What comes after the car's connection is still unseen.
+
+### The fifth test (boot 137): the rules are right, and the phone is late
+
+Round 134 on the phone (build 127). Both of its answers hold: not one
+packet dropped by a rule in two boots, Bonjour registered and announced on
+the car's network, and iOS's scan of the one channel the car names took
+0.1 s. The car still did not connect. The times, in seconds after the
+kernel started:
+
+| | |
+| --- | --- |
+| 36 to 105 | this driver's Wi-Fi bring-up; the radio is iOS's at 105 |
+| 102 | the car's Bluetooth |
+| 105 to 131 | the driver's own join of the home network, which from the car is heard and too weak to answer: three tries, 26 s of the radio |
+| 112, 124 | the car's credentials, twice (it starts its accessory session again every 6 to 12 s until the phone shows up) |
+| 131 | iOS's scan (0.1 s) and its join of the car's network, which began with 2.3 s of every channel |
+| 135 | on the car's network, address, control service registered and announced |
+| 154 | CarPlay gives up: nothing came for its control port in 18.6 s |
+
+A real iPhone is on the car's network two or three seconds after the
+credentials. This one was there 11 and 23 s after them, and by then the car
+no longer came. Whether it tried at all the log could not say: en0 counted
+no incoming connections.
+
+Round 135, all of it about being there in time and being able to tell:
+
+- **The kernel joins nothing by itself.** The private record's network was
+  asked for when the radio was given to iOS and again after every loss;
+  that is gone unless the boot argument `b2l_wifi_home=1` asks for it. iOS
+  joins what its owner picks in Settings (its join path is the one that
+  joined the car's network), and the station side has no network of its
+  own to go back to.
+- **The radio is iOS's about a minute earlier.** Of the 69 s of bring-up,
+  52 were the 2 s every command's answer was watched for, 8 two pauses, and
+  9 three more scans of every channel. In mode 26 a command is waited for
+  until its answer, as every command after the bring-up already was, the
+  pauses are gone and one scan is left. A first scan the firmware refuses
+  no longer costs the boot its Wi-Fi. `b2l_wifi_slow=1` is the old way.
+- **A join looks first where the network was just heard**: one pass of
+  that channel, by name, 100 ms; the pass of every channel only when it is
+  not there.
+- **en0 says what came for the phone**: for each link, each way: frames
+  for this station, for everyone, for groups; UDP and how much of it mDNS;
+  TCP connections opened, accepted and refused; the ports meant
+  (`b2l_net_kinds.h`). A link's first report comes after 15 s. The car
+  asking for the control port, and what iOS answered, is now two numbers.
+- The lines that matter carry their time (ms since the kernel started):
+  the run's start, the firmware's, the radio given to iOS, each scan
+  answered, each join asked and ended.
+
+Tests: `tests/test_wifi_gen1.py` (the bring-up both ways against the model
+of the chip: 8.6 s against 64 s in the model's time; with and without the
+record's network; a first scan refused; a join that finds its network on
+the channel it was heard on, and one that does not), `tests/test_wifi_sta.py`
+(no network of its own: nothing asked for, after a loss or a failure
+either), `tests/test_net_kinds.py`.
+
+Known and not done: a scan asked for while a network is joined is still
+answered from the last one, so CarPlay from a phone that sits on the home
+network finds nothing new (boot 135's own try, in the garage).
+
+### The sixth test (boot 138): on time, and the car still does not come
+
+Build 127 again (round 135 was not built yet), the car removed from the
+phone and the phone from the car, paired anew. Seconds since the kernel
+started:
+
+| when | what |
+| --- | --- |
+| 303.8 | pairing done (the first try, at 272.9, failed at once: see below) |
+| 308.1 | the car's iAP2 session, its certificate accepted |
+| 311.0 | "use CarPlay" accepted on the phone |
+| 316.50 | the car gives its network and password; carkitd starts the control service and the wireless try |
+| 316.6 | wifid's own scan of the one channel: the network is there |
+| 319.88 | joined: 3.4 s after the password (the 4-way handshake took 180 ms) |
+| 320.04 | airplayd's control server listens, `_carplay-ctrl._tcp` registered |
+| 320.93 | DHCP bound: 4.4 s after the password |
+| 320.99 to 327.09 | six mDNS answers sent to the group over IPv4 (the announcements) |
+| 325.16 | airplayd sees the car's AirPlay service ("CarPlayControlSupported: Y") |
+| 346.72 | carkitd gives the wireless try up, 30.2 s after it began |
+| about 375 | the link ends; at 382.7 the car drops Bluetooth |
+
+So the fifth test's explanation, "the phone is late", was not it, or not
+all of it: 3.4 s is what an iPhone takes, and the result is the same.
+airplayd's listener never accepted a connection.
+
+What boot 138 rules out: the Bluetooth address (the chip's, the one iAP2
+tells the car and the one in `/chosen` are the same six bytes), the join
+being refused by iOS, frames lost on the way out (3, all after the link was
+down), the group filter (the chip is asked to pass every group at each
+link, and at home 1055 IPv6 frames came in).
+
+What it cannot say, with the counts build 127 had: what the 20 frames that
+came in over that link were (4 ARP, 16 IPv4 of which 2 DHCP, no IPv6 at
+all) and so whether the car ever asked for the control service or tried
+the port. mDNSResponder does not log what it receives.
+
+Round 135 therefore also writes down **the first frames of every link**
+(`xnu-overlay/bsd/net/b2l_net_trace.h`, used by `b2l_net.c`), each as a few
+words, a handful to a line:
+
+    B2L NET: link 2 frames: 0.412< one 4 UDP 67>68 DHCP offer 342b; 0.431> all ARP ask (about itself) 42b
+
+The number is the seconds since the link came up, `<` came in, `>` went
+out; then whom the frame is for (`one` station, `all`, a `grp`), what it
+is (ARP; IPv4 or IPv6 with UDP or TCP, both ports, the TCP flags as
+letters, the bytes of data; DHCP's message; ICMP's kind and neighbour
+discovery's), and its length. An mDNS message says whether it asks or
+answers, how many records each of its four sections has, and of the first
+six their type and the service they are about, such as
+`PTR _carplay-ctrl._tcp QU` or `SRV _carplay-ctrl._tcp port 49153`: the
+last two labels of the name that begin with `_`. Never an address, an
+instance's or a host's name, a text record's words or a byte of data. The
+first 160 frames of each direction of each link, then only connections
+asked for, accepted or refused and "cannot be reached" (64 more), 1600 in a
+boot; `b2l_net_trace=0` turns it off. The car's link of boot 138 was 70
+frames in all.
+
+With it the seventh test reads one of four ways: the car never asks about
+`_carplay-ctrl._tcp` (it waits for something over iAP2 or Bluetooth); it
+asks and the phone's answer does not satisfy it (it asks again and again,
+and never opens a connection: then the answer's records are the thing to
+compare with an iPhone's); it opens a connection and nothing answers (`S`
+coming in with no `SA` going out: the phone's side); or it is refused
+(`R` going out).
+
+Found on the way: a line written with `printf` ends at 255 characters.
+en0's report of its counts had always lost its last words there, and round
+135's counts by kind, with their lists of ports, would have lost the TCP
+ones. The three long lines of `b2l_net.c` now go straight to the port's
+log, which takes 640.
+
+The pairing that failed at 272.9 s, and Bluetooth struck out in Control
+Centre for the whole boot, have one cause, which round 135 also corrects:
+see docs/bluetooth-bringup.md, "Round 135".
+
+Tests: `tests/test_net_trace.py` (51 frames built by Python and worded by
+the header; then the part of `b2l_net.c` that keeps the lines, compiled
+with the kernel's calls replaced).

@@ -171,6 +171,11 @@ static void radio_ours_not_heard(void) {
     assert(b2l_wifi_sta_gives_way() == (int)somebody_waits);
     b2l_wifi_sta_done(ENOENT);
 }
+/* round 135: with no standing network the same join, not heard, is nobody's "ours" */
+static void radio_ours_not_heard_135(void) {
+    assert(take() == 2 && !(r_flags & 2) && r_ssid_len == 7);
+    b2l_wifi_sta_done(ENOENT);
+}
 static void radio_other_refused(void) {
     assert(take() == 2 && !(r_flags & 2) && r_ssid_len == 5 && r_pass_len == 16);
     b2l_wifi_sta_done(EAUTH);
@@ -425,6 +430,59 @@ int main(void) {
     for (unsigned i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02X", (unsigned)(0x10 + i));
     assert(!b2l_wifi_sta_start(mac, (const uint8_t *)"HomeNet", 7, (const uint8_t *)hex, 64));
     assert(standing_seen.passphrase_length == 0 && standing_seen.pmk[0] == 0x10 && standing_seen.pmk[31] == 0x2f);
+
+    /* ---- round 135: started with no network of its own (the boot argument b2l_wifi_home not given) ---- */
+    {
+        const unsigned asks = standing_asks, agains = again_asks, lost = lost_n;
+        assert(!b2l_wifi_sta_start(mac, NULL, 0, NULL, 0));
+        assert(standing_asks == asks);                  /* nothing asked for at the start */
+        state(&s);
+        assert(s.phase == HAKIOS_STA_IDLE);
+        assert(take() == 0 && take() == 0 && standing_asks == asks && again_asks == agains);
+        /* the network that used to be the standing one, asked for by iOS: a join like any other, nobody's "ours" */
+        radio_do = radio_join_pass;
+        assert(!attached->join(&j) && !(r_flags & 2));
+        state(&s);
+        assert(s.phase == HAKIOS_STA_JOINED);
+        /* the link lost after a good while: iOS is told, and this side asks for nothing */
+        now_ns += 61 * NSEC_PER_SEC;
+        b2l_wifi_sta_left(ECONNRESET);
+        assert(lost_n == lost + 1 && standing_asks == asks && again_asks == agains);
+        state(&s);
+        assert(s.phase == HAKIOS_STA_IDLE && s.last_error == ECONNRESET);
+        /* a join that fails: its own error (never turned into a timeout), and nothing owed or asked afterwards */
+        radio_do = radio_refused;
+        assert(attached->join(&j) == EAUTH);
+        radio_do = radio_ours_not_heard_135;
+        assert(attached->join(&j) == ENOENT);
+        radio_do = NULL;
+        for (unsigned k = 0; k < 3; k++) assert(take() == 0);
+        assert(standing_asks == asks && again_asks == agains);
+        /* where a join's network was last heard, for the radio to look there first: the channel as a chanspec */
+        {
+            uint16_t on[8] = { 0 };
+            memset(&sc, 0, sizeof(sc));
+            radio_do = radio_scan;                      /* HomeNet on channel 36 (three results), Other on 6 */
+            assert(!attached->scan(&sc));
+            assert(b2l_wifi_sta_heard_on((const uint8_t *)"HomeNet", 7, on, 4) == 1 && on[0] == 0xd024);
+            assert(b2l_wifi_sta_heard_on((const uint8_t *)"Other", 5, on, 4) == 1 && on[0] == 0x1006);
+            assert(b2l_wifi_sta_heard_on((const uint8_t *)"Nobody", 6, on, 4) == 0);
+            assert(b2l_wifi_sta_heard_on((const uint8_t *)"HomeNe", 6, on, 4) == 0);    /* a name that only begins alike */
+            assert(b2l_wifi_sta_heard_on(NULL, 0, on, 4) == 0 && b2l_wifi_sta_heard_on((const uint8_t *)"x", 33, on, 4) == 0);
+            /* the same name from other access points: each channel once; more channels than room: none, every channel */
+            for (unsigned k = 0; k < 4; k++) {
+                const uint8_t ap[6] = { 2, 0, 0, 0, 1, (uint8_t)k };
+                b2l_wifi_sta_heard_add(ap, (const uint8_t *)"HomeNet", 7, k < 2 ? 36 : 149 + 4 * (k - 2), -60, 100, 0x11, NULL, 0);
+            }
+            assert(b2l_wifi_sta_heard_on((const uint8_t *)"HomeNet", 7, on, 4) == 3 && on[0] == 0xd024 && on[1] == 0xd095 &&
+                on[2] == 0xd099);
+            assert(b2l_wifi_sta_heard_on((const uint8_t *)"HomeNet", 7, on, 2) == 0);
+            assert(b2l_wifi_sta_heard_on((const uint8_t *)"HomeNet", 7, on, 3) == 3);
+        }
+        /* a half record is no record: a name without a passphrase asks for nothing either */
+        assert(!b2l_wifi_sta_start(mac, (const uint8_t *)"HomeNet", 7, NULL, 0) && standing_asks == asks);
+        assert(!b2l_wifi_sta_start(mac, NULL, 0, (const uint8_t *)"secret passphrase", 17) && standing_asks == asks);
+    }
     assert(wakeups >= 2 * radio_runs && sleeps_out >= 5);    /* every request and answer woke the other side */
     puts("ok");
     return 0;

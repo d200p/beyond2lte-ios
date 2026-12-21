@@ -167,6 +167,7 @@ static_assert(bt_div(BT_OSCCLK_HZ, 115200) / 16 - 1 == 13 && bt_div(BT_OSCCLK_HZ
 class B2LBluetooth : public IOService {
 	OSDeclareDefaultStructors(B2LBluetooth);
 	volatile uint8_t *alive, *peri0, *cmgp, *cmu, *uart;
+	IOService *btEntry;      /* the registry entry "bluetooth", there from the start (round 135) */
 	int level;
 	uint32_t muxBoot;
 
@@ -199,6 +200,7 @@ class B2LBluetooth : public IOService {
 	unsigned otherEvents;
 	bool sendCmd(uint16_t op, const uint8_t *p, uint8_t n);
 	bool setAddress(void);
+	bool publishEntry(const uint8_t address[6], bool ready);
 	void h4Serve(void);
 	int readEvent(uint8_t *buf, int max, unsigned ms);
 	int cmd(uint16_t op, const uint8_t *p, uint8_t n, unsigned ms, uint8_t *ev, int *evLen);
@@ -220,10 +222,29 @@ B2LBluetooth::start(IOService *provider)
 	}
 	level = 4;
 	otherEvents = 0;
+	btEntry = nullptr;
 	PE_parse_boot_argn("b2l_bt", &level, sizeof(level));
 	if (level <= 0) {
 		b2l_diag_record("B2L BLUETOOTH: off (b2l_bt=0)\n");
 		return true;
+	}
+	/* S10 port, round 135 (boot 138): the registry entry "bluetooth" is there from the start, as the device tree
+	 * node of an iPhone is. MobileBluetooth's session attach looks for a service of that name (or "marconi-bt")
+	 * before anything else and, finding none, refuses at once (error 9, "no server found"); BluetoothManager's
+	 * shared object is then not made at all, and nothing tries again. The entry used to be published when the chip
+	 * was up, about 105 s into the boot: SpringBoard had asked at 43 and 72 s, so Control Centre kept no object and
+	 * showed Bluetooth struck out for the whole boot, and carkitd had asked at 30 s, so the first pairing a car
+	 * asked for failed. With the entry there the attach is taken, and MobileBluetooth tries it again by itself (10 s
+	 * apart at most) until bluetoothd answers. Until the chip is up the entry's address is six zeros: bluetoothd
+	 * reads that as "no address" and ends, as it did when it found no entry, and launchd starts it again every
+	 * 10 s, as before. Nothing about when the chip is powered changes. b2l_bt_early=0: the entry only when the chip
+	 * is up, as before. */
+	int early = 1;
+	static const uint8_t none[6] = { 0 };
+	PE_parse_boot_argn("b2l_bt_early", &early, sizeof(early));
+	if (early) {
+		b2l_diag_record("B2L BLUETOOTH: registry \"bluetooth\" %s from the start, without an address until the chip is up\n",
+		    publishEntry(none, false) ? "published" : "MISSING");
 	}
 	thread_t th;
 	retain();
@@ -622,6 +643,44 @@ B2LBluetooth::setAddress(void)
 	return st == 0;
 }
 
+/* The registry entry "bluetooth": who the controller is, for bluetoothd and for MobileBluetooth's attach. Made once;
+ * called again it only gives the entry its address and says whether the chip is up. */
+bool
+B2LBluetooth::publishEntry(const uint8_t address[6], bool ready)
+{
+	OSData *d = OSData::withBytes(address, 6);
+	if (btEntry) {
+		btEntry->setProperty("local-mac-address", d);
+		btEntry->setProperty("B2LBluetoothReady", ready);
+		OSSafeReleaseNULL(d);
+		return true;
+	}
+	IOService *platform = IOService::getPlatform();
+	IOService *entry = new IOService;
+	if (platform && entry && entry->init()) {
+		static const uint8_t speed[4] = { 0x00, 0xc2, 0x01, 0x00 };   /* 115200 LE: bluetoothd reads 4 bytes (ios-pipa 0142) */
+		static const uint8_t h4[4] = { 1, 0, 0, 0 };   /* transport-encoding 1 = H4, as Jesvi-iOS publishes */
+		entry->setName("bluetooth");
+		entry->setProperty("local-mac-address", d);
+		OSData *v = OSData::withBytes(speed, 4);
+		entry->setProperty("transport-speed", v);
+		OSSafeReleaseNULL(v);
+		v = OSData::withBytes(h4, 4);
+		entry->setProperty("transport-encoding", v);
+		OSSafeReleaseNULL(v);
+		entry->setProperty("compatible", "brcm,bcm4375");
+		entry->setProperty("B2LBluetoothReady", ready);
+		if (entry->attach(platform)) {
+			entry->registerService();
+			btEntry = entry;        /* kept for as long as the system runs */
+			entry = nullptr;
+		}
+	}
+	OSSafeReleaseNULL(entry);
+	OSSafeReleaseNULL(d);
+	return btEntry != nullptr;
+}
+
 void
 B2LBluetooth::h4Serve(void)
 {
@@ -649,30 +708,8 @@ B2LBluetooth::h4Serve(void)
 		}
 	}
 
-	IOService *platform = IOService::getPlatform();
-	IOService *entry = new IOService;
-	bool published = false;
-	if (!e && platform && entry && entry->init()) {
-		static const uint8_t speed[4] = { 0x00, 0xc2, 0x01, 0x00 };   /* 115200 LE: bluetoothd reads 4 bytes (ios-pipa 0142) */
-		entry->setName("bluetooth");
-		OSData *d = OSData::withBytes(bt_addr, 6);
-		entry->setProperty("local-mac-address", d);
-		OSSafeReleaseNULL(d);
-		d = OSData::withBytes(speed, 4);
-		entry->setProperty("transport-speed", d);
-		OSSafeReleaseNULL(d);
-		static const uint8_t h4[4] = { 1, 0, 0, 0 };   /* transport-encoding 1 = H4, as Jesvi-iOS publishes */
-		d = OSData::withBytes(h4, 4);
-		entry->setProperty("transport-encoding", d);
-		OSSafeReleaseNULL(d);
-		entry->setProperty("compatible", "brcm,bcm4375");
-		entry->setProperty("B2LBluetoothReady", true);
-		if (entry->attach(platform)) {
-			entry->registerService();
-			published = true;
-		}
-	}
-	OSSafeReleaseNULL(entry);
+	/* round 135: the entry is there since start() (or is made now, with b2l_bt_early=0); now it has its address */
+	const bool published = !e && publishEntry(bt_addr, true);
 	b2l_diag_record("B2L BLUETOOTH: THE RADIO IS UP for iOS: H4 control %s errno %d, registry \"bluetooth\" %s\n",
 	    BT_CTL_NAME, e, published ? "published" : "MISSING");
 	if (e) {
