@@ -3454,11 +3454,46 @@ link_varyings(nir_shader *fs, const struct air_shader_info *vi, const struct air
 	fs->info.inputs_read = (fs->info.inputs_read & ~old_bits) | new_bits;
 }
 
+/*
+ * Round 132: the same rule where a function writes a texture. Panfrost's
+ * image store takes its value from 32-bit registers too
+ * (bi_emit_image_store: the type "does not work for 16-bit stores", another
+ * assert a release build does not have), and AIR's write of a half or of a
+ * short came through 16-bit: a kernel writing halves (Core Image's, a video
+ * scaler's) would have written what the varyings drew (widen_varyings). The
+ * value is widened by its own kind and the store typed 32-bit.
+ */
+static bool
+widen_image_store(nir_builder *b, nir_intrinsic_instr *in, void *count)
+{
+	if (in->intrinsic != nir_intrinsic_image_store || in->src[3].ssa->bit_size >= 32) {
+		return false;
+	}
+	const nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_src_type(in));
+	nir_def *value = in->src[3].ssa;
+	b->cursor = nir_before_instr(&in->instr);
+	nir_src_rewrite(&in->src[3], base == nir_type_float ? nir_f2f32(b, value) :
+	    base == nir_type_int ? nir_i2i32(b, value) : nir_u2u32(b, value));
+	nir_intrinsic_set_src_type(in,
+	    (nir_alu_type)((base == nir_type_float || base == nir_type_int ? base : nir_type_uint) | 32));
+	++*(unsigned *)count;
+	return true;
+}
+
 /* What a Gallium frontend gives the driver: system values lowered, the
  * fragment position at the half pixel, driver locations. */
 static void
 prepare_for_gallium(nir_shader *nir)
 {
+	/* round 132: a texture is written from 32-bit registers (widen_image_store) */
+	unsigned stores = 0;
+	nir_shader_intrinsics_pass(nir, widen_image_store, nir_metadata_control_flow, &stores);
+	static unsigned noted;
+	if (stores != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24) {
+		b2l_drm_note("mtl M2: %u writes of a texture narrower than 32 bits made 32-bit (a %s function)", stores,
+		    nir->info.stage == MESA_SHADER_COMPUTE ? "compute" : nir->info.stage == MESA_SHADER_FRAGMENT ? "fragment" :
+		    "vertex");
+	}
 	nir_lower_system_values(nir);
 	if (nir->info.stage == MESA_SHADER_COMPUTE) {
 		nir_lower_compute_system_values(nir, NULL);
@@ -4171,24 +4206,60 @@ forward_scratch(nir_shader *nir, struct scratch_fold *r)
 
 /*
  * S10 port, M2c (boot 78): with the scratch choice settled, Core Animation's
- * 2D colour is color_lin, a 16-bit (f16vec4) noperspective varying. Panfrost
- * has no noperspective interpolation of its own: it keys a vertex shader
- * variant on the fragment shader's noperspective inputs and corrects the
- * values by w in both stages (pan_nir_lower_static_noperspective and
- * pan_nir_lower_noperspective_fs), code written for GL, where such a varying
- * is 32-bit. Here a 16-bit float noperspective input becomes 32-bit in both
- * stages: the vertex shader converts before its store, the fragment shader
- * converts back after its load. The tests' label "b2l:narrow" skips this
- * (their control). Returns how many fragment inputs were widened.
+ * 2D colour is color_lin, a 16-bit (f16vec4) noperspective varying, and it
+ * drew wrong until it was made 32-bit in both stages: the vertex shader
+ * converts before its store, the fragment shader converts back after its
+ * load. That was put down to Panfrost's noperspective code (written for GL,
+ * where such a varying is 32-bit) and done for noperspective varyings only.
+ *
+ * Round 132 (boot 132): the rule is wider, and it is Panfrost's own. On
+ * Bifrost (the S10's Mali-G76) its compiler writes a vertex stage's varying
+ * from 32-bit registers whatever the value is (bi_emit_store_vary: "we
+ * require 32-bit", an assert a release build does not have, as is the one in
+ * bi_emit_load_vary for a flat varying read); GL never asks for anything
+ * else there, since it narrows only a fragment stage's inputs. Metal's half
+ * varyings came through as 16-bit stores: four halves in two registers read
+ * as four floats, so the first two components were each a pair of halves
+ * taken as one float (close to zero for any colour) and the other two were
+ * whatever the next registers held. Maps' labels pass the text's and the
+ * halo's colour so (the halo, a light grey, drew pure blue), its ground the
+ * light of each vertex (land and sea drew black), and RenderBox's and
+ * SwiftUI's shaders are full of them. Every varying narrower than 32 bits,
+ * float or integer, whatever its interpolation, is now 32-bit in both
+ * stages; a vertex function with no fragment function too. The tests' label
+ * "b2l:narrow" skips this (their control).
  */
 static bool
-is_f16_value(const struct glsl_type *t)
+is_narrow_value(const struct glsl_type *t)
 {
-	return glsl_type_is_vector_or_scalar(t) && glsl_get_base_type(t) == GLSL_TYPE_FLOAT16;
+	if (!glsl_type_is_vector_or_scalar(t)) {
+		return false;
+	}
+	switch (glsl_get_base_type(t)) {
+	case GLSL_TYPE_FLOAT16:
+	case GLSL_TYPE_INT16:
+	case GLSL_TYPE_UINT16:
+	case GLSL_TYPE_INT8:
+	case GLSL_TYPE_UINT8:
+		return true;
+	default:
+		return false;
+	}
 }
 
+static const struct glsl_type *
+wide_type(const struct glsl_type *t)
+{
+	const enum glsl_base_type base = glsl_get_base_type(t);
+	return glsl_vector_type(base == GLSL_TYPE_FLOAT16 ? GLSL_TYPE_FLOAT :
+	    base == GLSL_TYPE_UINT16 || base == GLSL_TYPE_UINT8 ? GLSL_TYPE_UINT : GLSL_TYPE_INT, glsl_get_components(t));
+}
+
+/* The loads and stores of the variables in the set, which are 32-bit now: a
+ * load gives 32 bits and is narrowed to what the function reads, a store's
+ * value is widened first. */
 static void
-widen_derefs(nir_shader *nir, struct set *vars, bool fragment)
+widen_derefs(nir_shader *nir, struct set *vars)
 {
 	nir_function_impl *impl = nir_shader_get_entrypoint(nir);
 	nir_builder b = nir_builder_at(nir_before_impl(impl));
@@ -4217,48 +4288,49 @@ widen_derefs(nir_shader *nir, struct set *vars, bool fragment)
 			if (var == NULL || _mesa_set_search(vars, var) == NULL) {
 				continue;
 			}
-			if (fragment && load && in->def.bit_size == 16) {
+			const enum glsl_base_type base = glsl_get_base_type(var->type);
+			if (load && in->def.bit_size < 32) {
+				const unsigned bits = in->def.bit_size;
 				in->def.bit_size = 32;
 				b.cursor = nir_after_instr(instr);
-				nir_def *narrow = nir_f2f16(&b, &in->def);
+				nir_def *narrow = base == GLSL_TYPE_FLOAT ? nir_f2fN(&b, &in->def, bits) : nir_u2uN(&b, &in->def, bits);
 				nir_def_rewrite_uses_after(&in->def, narrow, narrow->parent_instr);
-			} else if (!fragment && in->intrinsic == nir_intrinsic_store_deref && in->src[1].ssa->bit_size == 16) {
+			} else if (!load && in->src[1].ssa->bit_size < 32) {
 				b.cursor = nir_before_instr(instr);
-				nir_src_rewrite(&in->src[1], nir_f2f32(&b, in->src[1].ssa));
+				nir_def *value = in->src[1].ssa;
+				nir_src_rewrite(&in->src[1], base == GLSL_TYPE_FLOAT ? nir_f2f32(&b, value) :
+				    base == GLSL_TYPE_UINT ? nir_u2u32(&b, value) : nir_i2i32(&b, value));
 			}
 		}
 	}
 	nir_metadata_preserve(impl, nir_metadata_control_flow);
 }
 
+/* One stage's varyings (a vertex function's outputs, a fragment function's
+ * inputs) made 32-bit. Returns how many were narrower. */
 static unsigned
-widen_noperspective(nir_shader *vs, nir_shader *fs)
+widen_stage_varyings(nir_shader *nir, nir_variable_mode mode)
 {
-	struct set *fvars = _mesa_pointer_set_create(NULL), *vvars = _mesa_pointer_set_create(NULL);
-	uint64_t slots = 0;
-	nir_foreach_shader_in_variable(var, fs) {
-		if (var->data.interpolation == INTERP_MODE_NOPERSPECTIVE && is_f16_value(var->type) &&
-		    var->data.location >= 0 && var->data.location < 64) {
-			slots |= BITFIELD64_BIT(var->data.location);
-			var->type = glsl_vector_type(GLSL_TYPE_FLOAT, glsl_get_components(var->type));
-			_mesa_set_add(fvars, var);
+	struct set *vars = _mesa_pointer_set_create(NULL);
+	nir_foreach_variable_with_modes(var, nir, mode) {
+		if (is_narrow_value(var->type)) {
+			var->type = wide_type(var->type);
+			_mesa_set_add(vars, var);
 		}
 	}
-	nir_foreach_shader_out_variable(var, vs) {
-		if (var->data.location >= 0 && var->data.location < 64 && (slots & BITFIELD64_BIT(var->data.location)) &&
-		    is_f16_value(var->type)) {
-			var->type = glsl_vector_type(GLSL_TYPE_FLOAT, glsl_get_components(var->type));
-			_mesa_set_add(vvars, var);
-		}
-	}
-	const unsigned n = fvars->entries;
+	const unsigned n = vars->entries;
 	if (n != 0) {
-		widen_derefs(fs, fvars, true);
-		widen_derefs(vs, vvars, false);
+		widen_derefs(nir, vars);
 	}
-	_mesa_set_destroy(fvars, NULL);
-	_mesa_set_destroy(vvars, NULL);
+	_mesa_set_destroy(vars, NULL);
 	return n;
+}
+
+static unsigned
+widen_varyings(nir_shader *vs, nir_shader *fs)
+{
+	const unsigned out = widen_stage_varyings(vs, nir_var_shader_out);
+	return out + (fs != NULL ? widen_stage_varyings(fs, nir_var_shader_in) : 0);
 }
 
 /* forward_scratch, and one line about it (the first 60 of a process). */
@@ -4434,12 +4506,13 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 			    function_name(desc->fragment), dropped);
 		}
 	}
-	if (fs != NULL && strstr(desc->label, "b2l:narrow") == NULL) {
+	if (strstr(desc->label, "b2l:narrow") == NULL) {
 		static unsigned noted;
-		const unsigned widened = widen_noperspective(vs, fs);
+		const unsigned widened = widen_varyings(vs, fs);
 		if (widened != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
-			b2l_drm_note("mtl M2: %s + %s: %u 16-bit noperspective varyings made 32-bit", function_name(desc->vertex),
-			    function_name(desc->fragment), widened);
+			b2l_drm_note("mtl M2: %s + %s: %u varyings narrower than 32 bits made 32-bit in both stages",
+			    function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "no fragment function",
+			    widened);
 		}
 	}
 	fold_scratch(vs, function_name(desc->vertex), desc->label);

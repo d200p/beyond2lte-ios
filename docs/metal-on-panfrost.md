@@ -655,6 +655,27 @@ stages, code written for GL, where such varyings are 32-bit. Such inputs
 are now made 32-bit in both stages, converted around the store and the
 load. The label `b2l:narrow` skips that.
 
+Round 132 (boot 132) found the rule behind it, and it is not about
+noperspective. On Bifrost, Panfrost's compiler writes a vertex stage's
+varying from 32-bit registers whatever the value's size
+(`bi_emit_store_vary`: "we require 32-bit", an assert that a release build
+leaves out; `bi_emit_load_vary` has the same one for a flat varying read,
+`bi_emit_image_store` for a texture write). GL never asks for anything else:
+it narrows only a fragment stage's inputs. Metal's `half` varyings arrived as
+16-bit stores, so four halves in two registers were read as four floats: the
+first two components became a pair of halves taken as one float (next to
+zero for any colour), the other two whatever the next registers held. Maps
+showed it whole in its light style: label text, bytes 33 29 24, drew as
+`#0016ff` (red zero, green the float made of the blue and alpha halves, blue
+whatever was there), the ground's light per vertex made land and sea black,
+the borders lost their green. `tests/test_narrow_varyings.py` does that
+arithmetic on the host. Every varying narrower than 32 bits (half, short,
+char; smooth, flat or noperspective) is now 32-bit in both stages, a vertex
+function with no fragment function included, and a texture write from a
+narrow value is widened the same way in every stage. RenderBox's and
+SwiftUI's shaders use half varyings throughout, so the widgets are expected
+to change too; that is to be seen on the phone.
+
 With the vertices in buffer 0 nothing was drawn. The attribute the
 descriptor does not describe (the vertex shader's `point_size`) read buffer
 0 with stride 0, and Panfrost keeps one stride per vertex buffer, so every
