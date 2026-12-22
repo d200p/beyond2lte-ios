@@ -85,19 +85,20 @@ int main(void) {
 }
 '''
 # SpringBoard by name, with the five methods that take a frame rate (round 139); one has other arguments than known.
+# A Mac has CADisplayLink and CAAnimation of its own in every program: the two have other names here, in the library too.
 RATES = r'''
 #import <Foundation/Foundation.h>
 #undef assert
 #define assert(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 typedef struct CAFrameRateRange { float minimum, maximum, preferred; } CAFrameRateRange;
 static CAFrameRateRange got; static long got_fps; static unsigned got_reason;
-@interface CADisplayLink : NSObject @end
-@implementation CADisplayLink
+@interface B2LDisplayLink : NSObject @end
+@implementation B2LDisplayLink
 - (void)setPreferredFrameRateRange:(CAFrameRateRange)r { got = r; }
 - (void)setPreferredFramesPerSecond:(NSInteger)fps { got_fps = fps; }
 @end
-@interface CAAnimation : NSObject @end
-@implementation CAAnimation - (void)setPreferredFrameRateRange:(CAFrameRateRange)r { got = r; } @end
+@interface B2LAnimation : NSObject @end
+@implementation B2LAnimation - (void)setPreferredFrameRateRange:(CAFrameRateRange)r { got = r; } @end
 @interface SBFFluidBehaviorSettings : NSObject @end
 @implementation SBFFluidBehaviorSettings
 - (void)setFrameRateRange:(CAFrameRateRange)r highFrameRateReason:(unsigned)why { got = r; got_reason = why; }
@@ -110,7 +111,7 @@ static bool is(float a, float b, float c) { return got.minimum == a && got.maxim
 int main(void) {
 	@autoreleasepool {
 		const float top = RAISED ? 60 : 30, link = RAISED ? 60 : 15;
-		CADisplayLink *l = [CADisplayLink new];
+		B2LDisplayLink *l = [B2LDisplayLink new];
 		[l setPreferredFrameRateRange:(CAFrameRateRange){15, 120, 15}]; assert(is(15, 120, link));
 		[l setPreferredFrameRateRange:(CAFrameRateRange){10, 30, 0}]; assert(is(10, top, RAISED ? 60 : 0));
 		[l setPreferredFrameRateRange:(CAFrameRateRange){80, 120, 120}]; assert(is(80, 120, 120));
@@ -118,7 +119,7 @@ int main(void) {
 		[l setPreferredFramesPerSecond:30]; assert(got_fps == (long)top);
 		[l setPreferredFramesPerSecond:0]; assert(got_fps == 0);
 		[l setPreferredFramesPerSecond:120]; assert(got_fps == 120);
-		[[CAAnimation new] setPreferredFrameRateRange:(CAFrameRateRange){30, 30, 30}]; assert(is(30, top, top));
+		[[B2LAnimation new] setPreferredFrameRateRange:(CAFrameRateRange){30, 30, 30}]; assert(is(30, top, top));
 		[[SBFFluidBehaviorSettings new] setFrameRateRange:(CAFrameRateRange){15, 30, 30} highFrameRateReason:7];
 		assert(is(15, top, top) && got_reason == 7);
 		/* a method with other arguments keeps its own code */
@@ -146,12 +147,18 @@ with tempfile.TemporaryDirectory() as tmp:
         assert seen.returncode == 0 and seen.stdout.strip() == f'{name} ok', \
             f'{name}: {seen.returncode} {seen.stdout} {seen.stderr[-600:]}'
     # SpringBoard's rates are raised; not in another program, and not with b2l_sb_fps=0
-    asked = tmp / 'asked.dylib'
-    subprocess.run(['clang', *warn, '-dynamiclib', '-fblocks', '-framework', 'CoreFoundation', '-lobjc',
-                    '-DB2L_KBD_BOOT_ARGS="b2l_sb_fps=0"', '-install_name', str(asked),
-                    str(ROOT / 'userspace/b2l-kbd.c'), '-o', str(asked)], check=True)
+    source = (ROOT / 'userspace/b2l-kbd.c').read_text()
+    for theirs, ours in (('"CADisplayLink"', '"B2LDisplayLink"'), ('"CAAnimation"', '"B2LAnimation"')):
+        assert theirs in source
+        source = source.replace(theirs, ours)
+    (tmp / 'rates.c').write_text(source)
+    raises, asked = tmp / 'raises.dylib', tmp / 'asked.dylib'
+    for out, arg in ((raises, 'b2l_fb_top_inset=0'), (asked, 'b2l_sb_fps=0')):
+        subprocess.run(['clang', *warn, '-dynamiclib', '-fblocks', '-framework', 'CoreFoundation', '-lobjc',
+                        '-I', str(ROOT / 'userspace'), f'-DB2L_KBD_BOOT_ARGS="{arg}"', '-install_name', str(out),
+                        str(tmp / 'rates.c'), '-o', str(out)], check=True)
     (tmp / 'rates.m').write_text(RATES)
-    for name, insert, raised in (('SpringBoard', library, 1), ('Preferences', library, 0), ('asked/SpringBoard', asked, 0)):
+    for name, insert, raised in (('SpringBoard', raises, 1), ('Preferences', raises, 0), ('asked/SpringBoard', asked, 0)):
         program = tmp / 'rates' / str(raised) / name
         program.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['clang', '-Wall', '-fobjc-arc', f'-DRAISED={raised}', '-framework', 'Foundation',
