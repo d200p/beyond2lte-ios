@@ -196,28 +196,54 @@ give_input(nir_builder *b, nir_intrinsic_instr *in, void *data)
 	return true;
 }
 
+/* What nobody wrote may be anything: a pattern, so that an answer that used it is wrong. */
+static bool
+give_undefined(nir_builder *b, nir_instr *instr, void *data)
+{
+	(void)data;
+	if (instr->type != nir_instr_type_undef) {
+		return false;
+	}
+	nir_def *def = &nir_instr_as_undef(instr)->def;
+	nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+	for (unsigned c = 0; c < def->num_components; c++) {
+		v[c] = nir_const_value_for_raw_uint(0xa5a5a5a5a5a5a5a5ull, def->bit_size);
+	}
+	b->cursor = nir_instr_remove(instr);
+	nir_def_rewrite_uses(def, nir_build_imm(b, def->num_components, def->bit_size, v));
+	return true;
+}
+
+struct answer {
+	bool found;
+	uint32_t value;
+};
+
 static bool
 read_answer(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
 	(void)b;
+	struct answer *a = data;
 	if (in->intrinsic == nir_intrinsic_store_deref && nir_intrinsic_get_var(in, 0)->data.mode == nir_var_shader_out) {
 		nir_scalar s = nir_scalar_resolved(in->src[1].ssa, 0);
-		assert(nir_scalar_is_const(s));
-		*(uint32_t *)data = nir_scalar_as_uint(s);
+		a->found = nir_scalar_is_const(s);
+		a->value = a->found ? (uint32_t)nir_scalar_as_uint(s) : 0;
 	}
 	return false;
 }
 
 /* The shader with its input given: constant folding leaves the answer. */
-static uint32_t
+static struct answer
 answer_of(const nir_shader *shader, const uint32_t *in)
 {
 	nir_shader *nir = nir_shader_clone(NULL, shader);
-	uint32_t answer = 0;
+	struct answer answer = { 0 };
 	nir_shader_intrinsics_pass(nir, give_input, nir_metadata_control_flow, (void *)in);
 	bool progress;
 	do {
 		progress = false;
+		NIR_PASS(progress, nir, nir_shader_instructions_pass, give_undefined, nir_metadata_control_flow, NULL);
+		NIR_PASS(progress, nir, nir_opt_dce);
 		NIR_PASS(progress, nir, nir_opt_constant_folding);
 		NIR_PASS(progress, nir, nir_opt_algebraic);
 		NIR_PASS(progress, nir, nir_copy_prop);
@@ -226,6 +252,10 @@ answer_of(const nir_shader *shader, const uint32_t *in)
 		NIR_PASS(progress, nir, nir_opt_dce);
 	} while (progress);
 	nir_shader_intrinsics_pass(nir, read_answer, nir_metadata_all, &answer);
+	if (!answer.found) {
+		fprintf(stderr, "no answer: what is left of the shader\n");
+		nir_print_shader(nir, stderr);
+	}
 	ralloc_free(nir);
 	return answer;
 }
@@ -265,11 +295,11 @@ main(int argc, char **argv)
 		fold_scratch(nir, "check", "");
 		nir_validate_shader(nir, "after fold_scratch");
 		if (nir->scratch_size == 0) {
-			const uint32_t got = answer_of(nir, s.in);
-			if (got != s.answer) {
+			const struct answer got = answer_of(nir, s.in);
+			if (!got.found || got.value != s.answer) {
 				nir_print_shader(s.nir, stderr);
 				nir_print_shader(nir, stderr);
-				fprintf(stderr, "seed %u: %08x, not %08x (%s)\n", seed, got, s.answer, said);
+				fprintf(stderr, "seed %u: %08x, not %08x (%s)\n", seed, got.value, s.answer, said);
 				return 1;
 			}
 			gone++;
