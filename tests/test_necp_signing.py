@@ -70,7 +70,7 @@ for name in ("b2l_necp_signing_is_alone", "b2l_necp_signing_matches", "b2l_necp_
 prepare = (ROOT / "scripts/prepare-xnu.sh").read_text()
 assert prepare.index('patches/0082-b2l-necp-platform-binaries.patch" \\\n') < prepare.index('patches/' + NAME + '"')
 assert prepare.count(NAME) == 1
-assert [p.name for p in (ROOT / "patches").glob("*.patch") if p.name > NAME] == ["0084-b2l-device-interrupts.patch", "0085-b2l-video-codec.patch",
+assert sorted(p.name for p in (ROOT / "patches").glob("*.patch") if p.name > NAME) == ["0084-b2l-device-interrupts.patch", "0085-b2l-video-codec.patch",
     "0086-b2l-vibration-motor.patch", "0087-b2l-sensor-hub.patch"]
 assert sorted(p.name for p in (ROOT / "patches").glob("*.patch") if "bsd/net/necp.c" in p.read_text()) == [
     "0082-b2l-necp-platform-binaries.patch", NAME]

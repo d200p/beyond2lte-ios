@@ -47,7 +47,7 @@ def unencrypted_getattr(text):
 def upgrade_unencrypted_getattr(destination, data):
     path = destination / 'core/hfs_vnops.c'
     revision = data.get('unencrypted_getattr_revision', 0)
-    if revision == 2:
+    if revision >= 2:       # 3 is upgrade_class_noop's: a second build of the same tree finds it
         return
     text = path.read_text()
     if not revision:

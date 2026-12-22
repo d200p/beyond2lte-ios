@@ -281,6 +281,13 @@ static void host_write(uintptr_t address, unsigned offset, uint32_t value) {
     }
     assert(0); /* No controller or clock writes. */
 }
+/* bsd/dev/b2l_shub.c: the pins the chip shares a register with, changed under one lock; it has to be GPG0's bank */
+void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
+void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value) {
+    const uintptr_t off = (uintptr_t)reg - (uintptr_t)memory[1];
+    assert(physical[1] == 0x10430000 && off < 0x4000);
+    host_write((uintptr_t)memory[1], (unsigned)off, (host_read((uintptr_t)memory[1], (unsigned)off) & ~mask) | (value & mask));
+}
 '''
     post = r'''
 static void reset(int requested, unsigned fail) {
