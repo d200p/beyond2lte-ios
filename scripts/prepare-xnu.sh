@@ -95,7 +95,11 @@ python3 "$repo_root/scripts/apply-board-patches.py" "$xnu_path" \
   "$repo_root/patches/0080-b2l-bluetooth-audio-camera.patch" \
   "$repo_root/patches/0081-b2l-miss-census.patch" \
   "$repo_root/patches/0082-b2l-necp-platform-binaries.patch" \
-  "$repo_root/patches/0083-b2l-necp-signing-identifier.patch"
+  "$repo_root/patches/0083-b2l-necp-signing-identifier.patch" \
+  "$repo_root/patches/0084-b2l-device-interrupts.patch" \
+  "$repo_root/patches/0085-b2l-video-codec.patch" \
+  "$repo_root/patches/0086-b2l-vibration-motor.patch" \
+  "$repo_root/patches/0087-b2l-sensor-hub.patch"
 # New files have separate provenance and are kept as an overlay.
 while IFS= read -r -d '' source_file; do
   relative="${source_file#"$repo_root/xnu-overlay/"}"

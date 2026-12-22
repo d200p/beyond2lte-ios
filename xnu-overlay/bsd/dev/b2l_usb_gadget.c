@@ -57,7 +57,9 @@ extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, vo
 extern void b2l_power_request_recovery(void);   /* B2LPower.cpp */
 void b2l_usb_gadget_start(unsigned wanted);     /* called by B2LUSB.cpp */
 
-#define say(...)                b2l_diag_record("B2L USB: " __VA_ARGS__)
+/* (round 136: not while `hush`, the slow retries that are not written to the log) */
+static bool hush;
+#define say(...)                do { if (!hush) { b2l_diag_record("B2L USB: " __VA_ARGS__); } } while (0)
 
 static inline uint32_t
 reg_rd(vm_offset_t b, uint32_t o)
@@ -386,6 +388,11 @@ static bool started, connected, high_speed;
  * is seen. A PC's reset without a SETUP after it, four in a row (or twelve without a configuration), means the link is
  * stuck on the old transfers: it is restarted, as Android does on every attach, at most every 2 s, doubling to 30 s.
  * No PC heard for 5 s and never configured: the same, five times at most (a wall charger never talks).
+ *
+ * Round 136 (boot 139): after those five (49 s) nothing tried again, and a PC whose port had given up on the phone
+ * while it restarted did not see it for 18 minutes, until the cable was taken out and put back. Nothing here can tell
+ * a cable from none, so after the five it goes on, slowly: every half minute the pull-up is taken off for a second
+ * (a cable taken out, to the PC) and the link restarted. The first three say so, then one in thirty.
  */
 #define STORM_NO_SETUP          4
 #define STORM_NO_CONFIG         12
@@ -393,11 +400,17 @@ static bool started, connected, high_speed;
 #define RESTART_WAIT_MOST       30
 #define QUIET_SECONDS           5
 #define QUIET_RESTARTS          5
+#define SLOW_DROP_MS            1000    /* round 136: the pull-up off this long before a slow retry */
+#define SLOW_SAID               3       /* slow retries that say so; then one in SLOW_SAID_EVERY */
+#define SLOW_SAID_EVERY         30
 #define ASLEEP_SECONDS          2       /* no frame from the PC for this long: polled less */
 static bool watch_storms = true;        /* the console's usb watch */
 static bool want_restart;               /* the console's usb restart */
 static uint32_t want_drop_ms;           /* the console's usb drop */
 static uint32_t resets_no_setup, resets_no_config, quiet_restarts;
+static uint32_t slow_restarts;          /* round 136: the retries after the five */
+static uint64_t slow_drop_until;        /* the pull-up is off for a slow retry until then; 0: it is not */
+static bool restart_unsaid;             /* this restart is not written to the log */
 static uint64_t last_heard;             /* mach_absolute_time of the PC's last frame or reset, or of the last restart */
 static uint32_t last_sof;
 static uint32_t restart_wait = RESTART_WAIT_FIRST;
@@ -589,6 +602,7 @@ apply(const struct usbacm_reply *r)
 			usb_state = "configured";
 			resets_no_config = 0;
 			quiet_restarts = 0;
+			slow_restarts = 0;
 			restart_wait = RESTART_WAIT_FIRST;
 			say("configured (%s speed)\n", high_speed ? "high" : "full");
 		} else {
@@ -1272,6 +1286,7 @@ link_restart(const char *why)
 	bool ok = false;
 
 	n_restarts++;
+	hush = restart_unsaid;
 	say_link(why);
 	for (int p = 0; p < NPEPS; p++) {
 		end_xfer(p);
@@ -1288,7 +1303,9 @@ link_restart(const char *why)
 		memset(pep, 0, sizeof(pep));
 		ok = core_init() == 0 && run() == 0;
 	}
+	hush = restart_unsaid && ok;    /* one that fails is always said */
 	say("the link restarted (%llu; %s): %s\n", n_restarts, why, ok ? "up" : "NOT up");
+	hush = restart_unsaid = false;
 	resets_no_setup = ok ? 0 : STORM_NO_SETUP;      /* a failed one is tried again */
 	resets_no_config = 0;
 	say_resets = say_resets < 4 ? 4 : say_resets;
@@ -1307,6 +1324,15 @@ link_watch(void)
 	uint64_t now = mach_absolute_time();
 	uint32_t sof = (rd(DSTS) >> 3) & 0x3fffu;       /* [16:3], SOFFN: the PC's frame counter */
 
+	if (slow_drop_until != 0) {     /* round 136: a slow retry's second half, once the pull-up was off long enough */
+		if (now < slow_drop_until) {
+			return;
+		}
+		slow_drop_until = 0;
+		restart_unsaid = slow_restarts > SLOW_SAID && slow_restarts % SLOW_SAID_EVERY != 0;
+		link_restart("no PC talking, the pull-up off for a second first");
+		return;
+	}
 	if (want_restart) {
 		want_restart = false;
 		link_restart("asked on the console");
@@ -1337,10 +1363,18 @@ link_watch(void)
 		last_sof = sof;
 		last_heard = now;
 	}
-	if (watch_storms && acm.config == 0 && quiet_restarts < QUIET_RESTARTS && now >= restart_after &&
-	    ms_since(last_heard) > QUIET_SECONDS * 1000) {
-		quiet_restarts++;
-		link_restart("no PC talking");
+	if (watch_storms && acm.config == 0 && now >= restart_after && ms_since(last_heard) > QUIET_SECONDS * 1000) {
+		if (quiet_restarts < QUIET_RESTARTS) {
+			quiet_restarts++;
+			link_restart("no PC talking");
+		} else {
+			uint64_t wait;
+
+			slow_restarts++;
+			wr(DCTL, rd(DCTL) & ~DCTL_RUN_STOP);
+			nanoseconds_to_absolutetime((uint64_t)SLOW_DROP_MS * NSEC_PER_MSEC, &wait);
+			slow_drop_until = now + wait;
+		}
 	}
 }
 

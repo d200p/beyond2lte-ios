@@ -106,6 +106,7 @@ class B2LSound : public IOService {
 	OSDeclareDefaultStructors(B2LSound);
 	static void soundThread(void *arg, wait_result_t);
 	static void acousticId(void);
+	static void haptics(void);
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 };
@@ -155,6 +156,116 @@ B2LSound::acousticId(void)
 	OSSafeReleaseNULL(product);
 }
 
+/*
+ * Round 136: haptics: iOS told that the phone has a motor (bsd/dev/b2l_haptic.c drives it; b2l_haptics=0 is none,
+ * b2l_haptics=2 a dry run). What iOS wants before it plays anything on the plug-in's "Actuator" device, as the iPhone17,2's own device tree
+ * has it and as Scion's notes for the Galaxy S9 say (docs/ios27/HAPTICS.md there; not tried on a phone either):
+ *  - IODeviceTree:/product/haptics with closed-loop and supports-3rd-party-haptics (1 each) and
+ *    power-control-features (2): MobileGestalt's DeviceSupportsClosedLoopHaptics. The iPhone's fourth property,
+ *    the name of its calibration in syscfg, is not copied: there is no such calibration here;
+ *  - a service AHSFirmwareReadyNotifier on IOResources, which the haptic server inside audiomxd waits for; that
+ *    it is there is all the server asks of it (24B156).
+ * The haptic server lives inside audiomxd: if it stumbled over something else that is missing here, the phone's
+ * sound would stop with it. So audiomxd's starts are counted (bsd/kern/b2l_exec_devices.h), and both are taken
+ * back for the rest of the boot when it keeps starting again: b2l_haptics_retract(), from the motor's thread.
+ */
+class AHSFirmwareReadyNotifier : public IOService {
+	OSDeclareDefaultStructors(AHSFirmwareReadyNotifier);
+};
+OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier, IOService);
+
+extern "C" int b2l_haptic_mode(void);
+extern "C" void b2l_haptics_retract(void);
+/* what was made for iOS, kept so that it can be taken back */
+static IORegistryEntry *gB2LHapticNode;
+static AHSFirmwareReadyNotifier *gB2LHapticReady;
+
+void
+B2LSound::haptics(void)
+{
+	static const struct {
+		const char *name;
+		uint32_t value;
+	} facts[] = { { "closed-loop", 1 }, { "supports-3rd-party-haptics", 1 }, { "power-control-features", 2 } };
+	const int mode = b2l_haptic_mode();
+	int ios = 1;
+	PE_parse_boot_argn("b2l_audio_ios", &ios, sizeof(ios));
+	if (mode == 0 || ios != 1) {
+		b2l_diag_record("B2L AUDIO: haptics: no motor for iOS (%s)\n", mode == 0 ? "b2l_haptics=0" : "b2l_audio_ios=0");
+		return;
+	}
+	IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
+	IORegistryEntry *node = product ? IORegistryEntry::fromPath("/product/haptics", gIODTPlane) : nullptr;
+	bool made = false, published = false;
+	if (product && !node) {
+		node = new IORegistryEntry;
+		if (node && !node->init()) {
+			OSSafeReleaseNULL(node);
+		}
+		if (node) {
+			node->setName("haptics");
+			OSData *name = OSData::withBytes("haptics", 8);
+			if (name) {
+				node->setProperty("name", name);
+				name->release();
+			}
+			for (unsigned i = 0; i < sizeof(facts) / sizeof(facts[0]); i++) {
+				OSData *v = OSData::withBytes(&facts[i].value, sizeof(facts[i].value));
+				if (v) {
+					node->setProperty(facts[i].name, v);
+					v->release();
+				}
+			}
+			if (node->attachToParent(product, gIODTPlane)) {
+				made = true;
+			} else {
+				OSSafeReleaseNULL(node);
+			}
+		}
+	}
+	IOService *resources = IOService::getResourceService();
+	AHSFirmwareReadyNotifier *ready = node && resources ? OSTypeAlloc(AHSFirmwareReadyNotifier) : nullptr;
+	if (ready && ready->init() && ready->attach(resources)) {
+		ready->setName("AHSFirmwareReadyNotifier");
+		ready->registerService();
+		published = true;
+	}
+	b2l_diag_record("B2L AUDIO: haptics: device tree /product/haptics %s; AHSFirmwareReadyNotifier %s%s\n",
+	    !product ? "FAILED: no /product" : made ? "made" : node ? "as found" : "FAILED",
+	    published ? "published" : "NOT published", mode == 2 ? "; a dry run, the motor is not driven (b2l_haptics=2)" : "");
+	if (made) {
+		gB2LHapticNode = node;
+	} else {
+		OSSafeReleaseNULL(node);
+	}
+	if (published) {
+		gB2LHapticReady = ready;
+	} else {
+		OSSafeReleaseNULL(ready);
+	}
+	OSSafeReleaseNULL(product);
+}
+
+/* Once, from the motor's thread (bsd/dev/b2l_haptic.c), never from audiomxd's own exec. */
+extern "C" void
+b2l_haptics_retract(void)
+{
+	AHSFirmwareReadyNotifier *ready = gB2LHapticReady;
+	IORegistryEntry *node = gB2LHapticNode;
+	gB2LHapticReady = nullptr;
+	gB2LHapticNode = nullptr;
+	if (ready) {
+		ready->terminate();
+		ready->release();
+	}
+	if (node) {
+		node->detachAll(gIODTPlane);
+		node->release();
+	}
+	b2l_diag_record("B2L AUDIO: haptics: taken back: service %s, device tree node %s\n", ready ? "ended" : "none",
+	    node ? "removed" : "none");
+}
+
 void
 B2LSound::soundThread(void *arg, wait_result_t)
 {
@@ -175,6 +286,7 @@ B2LSound::start(IOService *provider)
 	PE_parse_boot_argn("b2l_audio", &level, sizeof(level));
 	if (level != 0) {
 		acousticId();   /* before audiomxd can ask */
+		haptics();
 	}
 	thread_t th;
 	retain();

@@ -506,7 +506,7 @@ for end in ("IOHIDResourceDeviceUserClient::clientClose(void)", "IOHIDResourceDe
 # Values of properties and contents of reports never reach the log: only names, sizes and counts.
 assert "getCStringNoCopy()" in res and "OSString, " not in res and "bytes[0]" not in res
 # It is part of the kernel only through B2LHID.cpp, and a boot argument leaves it out.
-assert main.rstrip().endswith('#include "B2LHIDResource.h"') and main.count("b2l_hid_resource_publish(provider);") == 1
+assert main.split("\n}\n")[-1].count('#include "B2LHIDResource.h"') == 1 and main.count("b2l_hid_resource_publish(provider);") == 1
 assert 'PE_parse_boot_argn("b2l_hid_resource"' in res
 assert "python3 tests/test_hid_report.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()
 print("test_hid_report: sources ok")

@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 9      /* 9: a texture's swizzle (its description and texture_view_new) */
+#define B2L_MTL_API_VERSION 10     /* 10: a texture's rotation (its description) */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -64,6 +64,7 @@ struct b2l_mtl_texture_desc {
 	uint32_t usage;                 /* MTLTextureUsage */
 	uint32_t storage_mode;          /* MTLStorageMode */
 	uint32_t swizzle;               /* MTLTextureSwizzleChannels, see below; 0: none given */
+	uint32_t rotation;              /* round 136: MTLTextureRotation, quarter turns (b2l_turn.h); 0: none */
 };
 
 /*

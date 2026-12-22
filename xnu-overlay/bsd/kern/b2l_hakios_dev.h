@@ -16,8 +16,8 @@
  * - /dev/hakios-camera gives the test pattern only: the sensor driver is not
  *   here yet (ios-b1lte's B2LCamSensor.h and B2LCamStream.h write the
  *   cameras' supplies on a bus this tree's battery driver also uses);
- * - no /dev/hakios-mic and no /dev/hakios-haptic yet: the plug-in finds them
- *   absent, records silence and plays no haptics.
+ * - no /dev/hakios-mic yet: the plug-in finds it absent and records silence.
+ *   /dev/hakios-haptic is bsd/dev/b2l_haptic.c's (round 136).
  *
  * 1. /dev/hakios-audio, 0666: write() takes whole frames, s16 stereo 48 kHz,
  *    never blocks, and hands them to b2l_audio_sink() (B2LAudio.h, stage A6),
@@ -28,7 +28,9 @@
  *    hakios.camera.h): a grey ramp with a moving white band, RAW10, 30 frames
  *    a second, so that iOS's capture path can be checked end to end.
  * Boot arguments: b2l_audio_ios=0 no audio device and no plug-in;
- * b2l_cam_ios=0 no torch and camera devices (and no camera library). */
+ * b2l_cam_ios=0 no torch and camera devices (and no camera library).
+ * The video decoder's device, /dev/hakios-mfc, is made from here too (round 136; bsd/dev/b2l_mfc.c; b2l_mfc=0 none),
+ * and the orientation's, /dev/hakios-orientation (bsd/dev/b2l_shub.c; b2l_shub=0 none). */
 #ifndef B2L_HAKIOS_DEV_H
 #define B2L_HAKIOS_DEV_H
 #include <sys/conf.h>
@@ -41,6 +43,9 @@ extern uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count);   /* ioki
 extern void b2l_audio_volume_set(uint32_t below, uint32_t muted);
 extern int b2l_torch_set(uint32_t permille);                             /* iokit/Kernel/arm/B2LTorch.cpp */
 extern void IOSleep(unsigned milliseconds);
+extern void b2l_mfc_init(void);                                          /* bsd/dev/b2l_mfc.c */
+extern void b2l_haptic_init(void);                                       /* bsd/dev/b2l_haptic.c */
+extern void b2l_shub_init(void);                                         /* bsd/dev/b2l_shub.c */
 
 struct b2l_haud_volume { uint32_t below, muted; };
 #define B2L_HAUD_SET_VOLUME _IOW('r', 1, struct b2l_haud_volume)
@@ -212,12 +217,15 @@ b2l_hakios_seed(vfs_context_t ctx)
 		printf("B2L CAMERA: /dev/hakios-torch major=%d node=%d; /dev/hakios-camera (test pattern) major=%d node=%d\n",
 		    tmaj, tnode != NULL, cmaj, cnode != NULL);
 	}
+	b2l_mfc_init();         /* /dev/hakios-mfc (bsd/dev/b2l_mfc.c): the block itself is not touched before a program opens it */
+	b2l_shub_init();        /* /dev/hakios-orientation, and the sensor hub's thread, which starts the hub 40 s later */
 	int on = 1;
 	PE_parse_boot_argn("b2l_audio_ios", &on, sizeof(on));
 	if (on != 1) {
 		printf("B2L AUDIO: ios side disabled (b2l_audio_ios=0)\n");
 		return;
 	}
+	b2l_haptic_init();      /* /dev/hakios-haptic: before audiomxd, whose plug-in opens it once; the motor is not touched before iOS plays on it */
 	int major = cdevsw_add(-1, &b2l_haud_cdevsw);
 	void *node = major < 0 ? NULL : devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-audio");
 	int e = ENOENT;

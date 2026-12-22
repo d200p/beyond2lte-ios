@@ -267,12 +267,12 @@ static void w(void *c, uint32_t o, uint32_t v) {
  }
 }
 static void d(void *c, uint32_t us) { (void)c; (void)us; g.delays++; }
-static const struct b2l_mali_io io = { NULL, r, w, d, NULL };
+static const struct b2l_mali_io io = { NULL, r, w, d, NULL, NULL };
 /* Boot 91: a delay that sleeps 88 us whatever it is asked, and a clock. */
 static uint64_t clock_us;
 static void d88(void *c, uint32_t us) { (void)c; (void)us; clock_us += 88; g.delays++; }
 static uint64_t now(void *c) { (void)c; return clock_us; }
-static const struct b2l_mali_io io_clock = { NULL, r, w, d88, now };
+static const struct b2l_mali_io io_clock = { NULL, r, w, d88, now, NULL };
 static uint64_t alloc_next;
 static uint64_t pa_alloc(unsigned pages) { uint64_t p = alloc_next; alloc_next += pages * 4096ull; return p; }
 int pass_read(void *ctx, uint64_t va, void *to, unsigned bytes) {
@@ -369,6 +369,17 @@ int main(void) {
  /* The tiler slot reports through its own interrupt bits. */
  assert(b2l_mali_run_job(&io, B2L_MALI_SLOT_TILER, JOB, 1000) == 1);
  assert(g.tiler_jobs == 1);
+ /* Round 136: flush reduction is asked for with bit 14 and the count read when the job was queued, in the slot's
+  * FLUSH_ID_NEXT before the start; a job not queued asks for neither and leaves the register alone. */
+ assert(B2L_MALI_LATEST_FLUSH == 0x38 && B2L_MALI_JS_FLUSH_ID_NEXT == 0x70 && B2L_MALI_JS_CONFIG_REDUCE == 0x4000u);
+ assert(!(g.regs[(B2L_MALI_JS0 + B2L_MALI_JS_CONFIG_NEXT) / 4] & B2L_MALI_JS_CONFIG_REDUCE));
+ assert(g.regs[(B2L_MALI_JS0 + B2L_MALI_JS_FLUSH_ID_NEXT) / 4] == 0);
+ assert(b2l_mali_run_job_from(&io, B2L_MALI_SLOT_FRAGMENT, JOB, 1000, 1, 0x1234) == 1);
+ assert(g.regs[(B2L_MALI_JS0 + B2L_MALI_JS_CONFIG_NEXT) / 4] == (B2L_MALI_JS_CONFIG | B2L_MALI_JS_CONFIG_REDUCE));
+ assert(g.regs[(B2L_MALI_JS0 + B2L_MALI_JS_FLUSH_ID_NEXT) / 4] == 0x1234);
+ assert(b2l_mali_run_job_from(&io, B2L_MALI_SLOT_FRAGMENT, JOB, 1000, 0, 0x9999) == 1);
+ assert(g.regs[(B2L_MALI_JS0 + B2L_MALI_JS_CONFIG_NEXT) / 4] == B2L_MALI_JS_CONFIG);
+ assert(g.regs[(B2L_MALI_JS0 + B2L_MALI_JS_FLUSH_ID_NEXT) / 4] == 0x1234);
  /* A hung job is hard-stopped and reported as a timeout. */
  g.hang = 1;
  assert(b2l_mali_run_job(&io, B2L_MALI_SLOT_FRAGMENT, JOB, 100) == 0);

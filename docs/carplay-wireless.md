@@ -544,3 +544,235 @@ see docs/bluetooth-bringup.md, "Round 135".
 Tests: `tests/test_net_trace.py` (51 frames built by Python and worded by
 the header; then the part of `b2l_net.c` that keeps the lines, compiled
 with the kernel's calls replaced).
+
+### The seventh test (boot 139, build 128): the car asks, has the answer, and does not come
+
+Build 128 (round 135), 21 December 2026. Two links to the car's network in
+one boot, 51 s and 34 s long; the frame log of round 135 was there for
+both. Times are seconds since each link came up.
+
+| Link 1 | What |
+| --- | --- |
+| 0.03–0.04 | ARP, DHCP request and ack: an address 40 ms after the link |
+| 0.35 | the phone claims `_carplay-ctrl._tcp` (port 49153) and asks the car, one to one, for `_airplay._tcp` |
+| 0.46 | the car answers one to one: its `_airplay._tcp`, port 7000, a 156-byte text record |
+| 0.98 | **the car asks everyone for `PTR _carplay-ctrl._tcp`** |
+| 1.11 | the phone announces: the service's PTR, SRV (port 49153), a 39-byte text record, its addresses |
+| 3.8, 5.8 | the car says goodbye for its `_airplay._tcp` |
+| 5.47 | the car asks the phone's ARP one to one, the phone answers |
+| 7.4–14.4 | the car announces `_airplay._tcp` again (four times) |
+| 7.5–52.4 | the car asks `PTR _carplay-ctrl._tcp` eight more times, **each time carrying the phone's PTR as an answer it already knows** |
+| 32.6–36.6 | the car says goodbye again; 39.2: announces again |
+| 51 | iOS leaves the network |
+
+Not one TCP frame in either direction on either link (`TCP 0 (opened 0;
+accepted 0, refused 0)` both ways), and nothing over IPv6 from the car at
+all. The second link is the same story in 34 s, ended by the car's side.
+
+So, of the four readings set out after the sixth test, it is the second:
+the car looks for the control service, hears the phone's announcement (it
+repeats the phone's PTR back as known), never asks for the SRV, the text
+record or the address by themselves (they came with the announcement), and
+never opens the control connection. The phone, which is to wait for that
+connection, sees the car's AirPlay service and does not connect either.
+The car's goodbye-and-again of its own service every half minute is its
+attempt starting over. The ARP question at 5.47 s is not an attempt: it
+comes 5.0 s after the one frame the car sent to the phone alone, which is
+how a Linux neighbour table checks an entry it has used.
+
+Nothing on the radio or the IP side is left to blame: the join takes
+100 ms of scan on the channel the network was heard on, the address comes
+in 40 ms, multicast and one-to-one frames pass both ways, the service is
+announced 0.13 s after the car first asks.
+
+What is left is what the announcement says and what the car expects. The
+car has to decide that this control service is the phone it holds over
+Bluetooth; the natural key is the `id` in the 39-byte text record against
+the Bluetooth address it knows (and iAP2's transport identifier). The sixth
+test checked that the chip's address, the one iAP2 tells and the one in
+`/chosen` agree; it did not read what the text record carries. Two things
+to read in iOS's own log of this boot, from the recovery: the records
+airplayd registers for the control service, and what accessoryd and carkitd
+say between the password and the giving up. One thing of this round to
+rule out there: the registry entry "bluetooth" now exists from the start
+with an address of six zeros until the chip is up (88 s in this boot); if
+anything reads the phone's Bluetooth address from that entry early and
+keeps it, the text record's `id` would be zeros.
+
+Also seen in this boot, on the home network (link 3, 620 MB received):
+23 086 of 43 839 frames going out were dropped while the download ran
+(none on the car's links): the send queue is too short for the
+acknowledgements of a fast download.
+
+#### What iOS's own log of boot 139 says (read from the recovery)
+
+**The text record is right.** The control service's record has two keys
+and no more: `id` and `srcvers`. `id` is the phone's Bluetooth address as
+MobileGestalt gives it: six bytes written in lower-case hex with colons, 17
+characters; MobileGestalt reads `/chosen`'s `mac-address-bluetooth0` first
+and the registry entry "bluetooth" only when that is missing, so the six
+zeros of the early registry entry cannot get in. `srcvers` is the AirPlay
+source version in its short form (three numbers). 17 + 9 + 13 bytes of
+keys, signs and lengths make the 39 bytes on the air. The address the chip
+was given (written and read back), the one bluetoothd reports for the
+controller, and the one CarKit hands to iAP2 as the Bluetooth transport
+identifier come from the same six bytes; compared in a script, verdicts
+only: equal. MobileGestalt's cache file on the data partition holds no
+Bluetooth address (the answer is made fresh each time). So the reading
+"wrong `id`" is out.
+
+**iOS waits, as it should.** When the car's `_airplay._tcp` is found,
+airplayd adds it as an endpoint whose control channel is supported, finds
+no connection waiting to be made, and sits. 30 s later it tells CarKit the
+attempt failed. Public notes on real head units and adapters agree on the
+direction: the car browses `_carplay-ctrl._tcp`, takes the service whose
+`id` equals the Bluetooth address of the phone it holds, and sends
+`GET /ctrl-int/1/connect` to it; only then does the phone open the AirPlay
+session to the car's port 7000.
+
+**The Bluetooth and iAP2 side**, seconds since the kernel started:
+
+| When | What |
+| --- | --- |
+| 692.0 | the car connects (a phone it knows); 692.4 wireless iAP |
+| 692.5 | carkitd joins the car's network at once with the saved password (up at 693.6) |
+| 693.0–693.6 | identification and authentication pass: "identified for CarPlay" |
+| 693.69 | iOS sends its transport identifiers; 693.78 asks the car for its Wi-Fi settings: **no answer** |
+| 711.5 | the car ends Bluetooth, 19 s after it began |
+| 721.3 | the car connects again; 722.86 identifiers; 722.89 Wi-Fi settings asked; **723.12 answered** (5 GHz, WPA2, "supports wireless CarPlay") |
+| 749–750 | the car is removed from the phone by hand; Bluetooth ended by the phone |
+| 762–773 | paired afresh from the phone |
+| 776.4–778.2 | the car opens wireless iAP: identified for CarPlay |
+| 780.28 | the "use CarPlay?" question on the phone is answered yes; identifiers sent, Wi-Fi settings asked: **no answer** |
+| 781.6 | **the car closes the iAP2 channel and opens it again 0.4 s later** |
+| 784.4–784.6 | identified again; identifiers; Wi-Fi settings asked and **answered in 75 ms** |
+| 784.8–785.6 | joined (link 2 of the table above), control service registered |
+| 786.5 | the car's AirPlay found, endpoint added, iOS waits |
+| 784.5–794.2 | the car opens the phone-book profile four times; each closes after 0.6 s |
+| 794.8 | the last thing heard from the car over Bluetooth |
+| 811.95 | **the Bluetooth link is lost by timeout** (not ended by either side) |
+| 815.6 | airplayd gives up (30 s); 819.3 the car's network drops the phone |
+
+So the car answers the Wi-Fi question only in the second iAP2 session of
+each try, restarts its AirPlay service about four seconds after every
+"identifiers" message, browses, hears the phone, and stops there.
+
+**How iOS decides what it tells the car.** accessoryd's "device
+notifications" feature sends two things of interest: *wireless CarPlay
+update* (message 0x4E0D, one value: available or not) and the *device
+transport identifiers* (0x4E0E: the Bluetooth address and the device id).
+At the start of the feature it looks at which messages the accessory
+declared it takes, and notes "takes 0x4E0D" and "takes 0x4E0E". The
+availability comes from CarKit by way of a small XPC service: not
+restricted, and the vehicle known by its certificate's serial number with
+its pairing state. 0x4E0D goes out only if the accessory takes it, when the
+value changes or the first one has not gone yet; the identifiers go out
+only if the accessory takes them **and** wireless CarPlay is available
+**and** the vehicle is paired for CarPlay. So every "sending device
+transport identifiers" line in the log proves "available" and "paired"
+were both true at that moment. What the log does not prove is that 0x4E0D
+itself went out and with which value: those lines are below the level iOS
+keeps, and whether this car declares it takes 0x4E0D is in the
+identification message, which is not logged either.
+
+A real iPhone, by the public captures, sends in this order: Wi-Fi settings
+asked (0x5702), answered (0x5703), then language, time, *wireless CarPlay
+update: available*, *transport identifiers*; then it joins. Ours sends the
+identifiers before asking for the Wi-Fi settings, at least in the lines iOS
+keeps. Whether that order matters to this car is not known.
+
+**What is left.** The radio, the address, the announcement, its `id`, the
+credentials exchange and iOS's waiting are all as they should be, as far
+as the phone can tell. Unknown, and not readable from iOS's log: what goes
+over iAP2 in each session and in which order (above all 0x4E0D and what
+the car declares it takes), why the car does not answer the first Wi-Fi
+question and restarts the session, and why the Bluetooth link dies of
+silence 9 s after the join (the car's radio, or ours while Wi-Fi is on
+5 GHz). Next round: the Bluetooth transport logs every iAP2 message's
+number, direction and time (never its contents: 0x5703 carries the
+password), the one value of 0x4E0D, the list of message numbers in the
+car's identification, and the reason of every Bluetooth disconnection. A
+real iPhone in the same car, if one can be had for a minute, would tell at
+once whether the car does wireless CarPlay with phones it has not seen.
+
+**Round 135's Bluetooth entry, checked.** No "attach failed" from
+MobileBluetooth anywhere in this boot (boot 138 had them from SpringBoard
+before Settings was opened). SpringBoard asks at 34 s and 37 s, is
+attached at 98.4 s when bluetoothd is up, and goes from "unavailable" to
+"off" to "on" without Settings being opened.
+
+### Round 136: what the kernel writes down for the eighth test
+
+Nothing of the car's or of the network's is in these lines: no address, no
+name, no value of a parameter except the one number of 0x4E0D.
+
+**`B2L BLUETOOTH IAP2:`** (`b2l_iap2_trace.h`; boot argument
+`b2l_bt_iap2=0` turns it off). The bytes of the H4 stream are followed, in
+both directions, down to iAP2's control session: ACL fragments are put
+together, L2CAP's signalling channel says which service a channel is opened
+for and how the request was answered, RFCOMM frames say which channel opens,
+agrees, refuses or closes, and inside RFCOMM's data the iAP2 link packets are
+found by their start bytes. Said for each message: its direction, its number,
+its length and its parameters as number and length. For 0x4E0D the one value;
+for the car's identification (0x1D01) the two lists of message numbers, what
+it sends and what it takes; for 0x5703 nothing but that it went, because its
+parameters are the network's name and password. A link packet with the
+sequence number of the one before is "sent again" and its messages are not
+said twice. Each number is said three times for a session, the ones that
+matter (0x4E0D, 0x4E0E, 0x5702, 0x5703, the identification, the
+authentication) always; 900 lines a boot at most, and a line of sums every
+half minute while anything moved.
+
+**`B2L BLUETOOTH LINK:`** (`b2l_bt_links.h`). The life of each link from the
+controller's own events: made or failed with its status, encryption, role,
+sniff or active with the interval, the supervision timeout whenever it
+changes, and at the end the reason of the disconnection with how long the
+link lasted, how long before the end data was last heard and last said, and
+whether it was in sniff mode. Commands of iOS that touch a link are said too
+(disconnect, sniff, the link policy, the supervision timeout).
+
+What the eighth test has to answer, in this order:
+
+1. Does iOS send 0x5703 in the *first* session, and does the car ask (0x5702)
+   before it? In boot 139 the car only acted on the second session.
+2. What 0x4E0D says each time, and whether a 0x4E0E follows.
+3. Whether the car's identification lists the wireless CarPlay messages in
+   what it takes.
+4. What ends the Bluetooth link 9 s after the join: the reason code, which
+   side was silent, and whether the link was in sniff mode with a
+   supervision timeout shorter than the silence.
+
+### Round 136: which of iOS's two ways this car takes
+
+iOS 27's carkitd has two ways to tell a paired vehicle that CarPlay is there
+(read in its own code, in my words). It first asks whether the vehicle
+supports the "CarPlay connection request". If it does, carkitd sends a
+message called CarPlayAvailability (wired, wireless, theme assets) and the
+car asks for the connection. If it does not, carkitd sends the phone's
+transport identifiers and, for a Bluetooth vehicle that supports wireless
+CarPlay, asks the accessory for the Wi-Fi credentials: the older way.
+
+Boot 139 has exactly the second: "sending device transport identifiers",
+then "requesting WiFi credentials". So the missing "sending
+CarPlayAvailability" line, which a success on another car shows about four
+seconds after [connect CarPlay] (Apple Developer Forums, thread 839066), is
+not a defect of this port: this car does not take that way. What is wrong
+comes after: the pairing steps go [connect CarPlay], [paired and connected],
+[Onboarding CarPlay] with carkitd's own complaint that onboarding was reached
+"without waiting on the session first", the accessory goes away about 1.3 s
+after the credentials were asked for, and the next attempt skips the fast
+reconnection because no credentials were ever kept. The pairing event itself
+(the one whose absence marks the failures in that thread) is recorded here,
+twice.
+
+So the eighth test's first question stays the one above, and gains a
+precise form: in the 1.3 s between the request for the credentials and the
+accessory's going away, does the car answer on iAP2 at all (0x5703 or
+anything else), and which side ends the link.
+
+**The apple80211 request log.** Its 800 lines were used up long before the
+drive: 615 of them were one question of wifid's (the current network, asked
+while there is none, error 6). A request that ends the same way as the last
+time is now said three times and then every 200th, with the count; a
+different ending starts again. The requests iOS makes while the car's
+network is joined are in the log again.

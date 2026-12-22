@@ -96,7 +96,27 @@ int main(void){
   assert(b2l_fg_vempty_millivolts(0xA7E2)==3350&&b2l_fg_vempty_recover_millivolts(0xA7E2)==3920);
   assert(b2l_fg_vempty_millivolts(0x7D54)==2500&&b2l_fg_vempty_recover_millivolts(0x7D54)==3360);
  }
- puts("Battery model: UEFI fast-mode timing, MAX77705 units/rounding, charger states, fallback and plausibility charger watchdog keep-alive, empty as the stock phone has it PASS");
+ /* Round 136: a line for each stretch of display on or off. */
+ {
+  struct b2l_power_period p={0},done={0};unsigned secs=0;
+  /* Two readings with the display on are not a stretch worth a line. */
+  assert(!b2l_power_period_feed(&p,false,100,-900,false,&done,&secs));
+  assert(!b2l_power_period_feed(&p,false,120,-700,false,&done,&secs));
+  assert(!b2l_power_period_feed(&p,true,140,-440,false,&done,&secs)&&p.off&&p.samples==1&&p.began_s==140);
+  assert(!b2l_power_period_feed(&p,true,160,-430,false,&done,&secs));
+  assert(!b2l_power_period_feed(&p,true,180,-450,true,&done,&secs));
+  assert(!b2l_power_period_feed(&p,true,200,-436,false,&done,&secs));
+  /* The display comes on: the stretch off is said, 80 s of it, a charger seen in it. */
+  assert(b2l_power_period_feed(&p,false,220,-1200,false,&done,&secs)&&secs==80&&done.off&&done.samples==4&&done.external);
+  assert(b2l_power_period_mean(&done)==-439&&done.lowest==-450&&done.highest==-430);
+  assert(!p.off&&p.samples==1&&!p.external&&p.lowest==-1200&&p.highest==-1200&&p.began_s==220);
+  /* A long one is said every 90 readings and goes on. */
+  unsigned lines=0;
+  for(unsigned i=1;i<=200;i++)lines+=b2l_power_period_feed(&p,false,220+20*i,-1000-(int)(i%3),false,&done,&secs);
+  assert(lines==2&&done.samples==90&&secs==1800&&!done.off&&b2l_power_period_mean(&done)<=-1000&&b2l_power_period_mean(&done)>=-1002);
+  struct b2l_power_period none={0};assert(b2l_power_period_mean(&none)==0);
+ }
+ puts("Battery model: UEFI fast-mode timing, MAX77705 units/rounding, charger states, fallback and plausibility charger watchdog keep-alive, empty as the stock phone has it, the drain of each stretch PASS");
  return 0;
 }
 '''

@@ -609,3 +609,6 @@ b2l_hid_touch(int finger, int down, int x, int y)
  * has to change for it.
  */
 #include "B2LHIDResource.h"
+
+/* The sensor hub's sensors (round 136): in this file for the same reason. */
+#include "B2LHIDSensors.h"

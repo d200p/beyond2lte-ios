@@ -102,3 +102,66 @@ B2LSecTsRemainingEvents (
 
   return Event[7] & 0x3F;
 }
+
+B2L_SEC_TS_PARSE_RESULT
+B2LSecTsParseTouch (
+  const B2L_U8         Event[B2L_SEC_TS_EVENT_SIZE],
+  B2L_SEC_TS_TOUCHES  *Touches,
+  unsigned            *Finger
+  )
+{
+  B2L_U8               Action;
+  B2L_U8               TouchId;
+  B2L_SEC_TS_POINTER  *Pointer;
+
+  if ((Event == 0) || (Touches == 0) || (Finger == 0)) {
+    return B2LSecTsInvalid;
+  }
+
+  if ((Event[0] & 0x03) != SEC_TS_COORDINATE_EVENT) {
+    return B2LSecTsIgnored;
+  }
+
+  Action  = (Event[0] >> 6) & 0x03;
+  TouchId = (Event[0] >> 2) & 0x0F;
+  if ((TouchId == 0) || (Action == 0)) {
+    return B2LSecTsInvalid;
+  }
+
+  if (TouchId > B2L_SEC_TS_FINGERS) {
+    return B2LSecTsIgnored;
+  }
+
+  /*
+   * The one-pointer parser does the rest: with a pointer that is not down it
+   * takes this touch's press, and with one that is down it takes only the
+   * events of the number it holds, which is this one.
+   */
+  Pointer = &Touches->Finger[TouchId - 1];
+  if (B2LSecTsParseEvent (Event, Pointer) != B2LSecTsUpdated) {
+    return B2LSecTsIgnored;
+  }
+
+  *Finger = (unsigned)TouchId - 1;
+  return B2LSecTsUpdated;
+}
+
+unsigned
+B2LSecTsTouchesDown (
+  const B2L_SEC_TS_TOUCHES  *Touches
+  )
+{
+  unsigned  Down;
+  unsigned  Index;
+
+  if (Touches == 0) {
+    return 0;
+  }
+
+  Down = 0;
+  for (Index = 0; Index < B2L_SEC_TS_FINGERS; Index++) {
+    Down += Touches->Finger[Index].Active ? 1u : 0u;
+  }
+
+  return Down;
+}

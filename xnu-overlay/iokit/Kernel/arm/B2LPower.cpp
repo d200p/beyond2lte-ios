@@ -30,7 +30,9 @@ extern "C" void b2l_power_schedule_recovery(void);
 extern "C" unsigned b2l_fb_panel_off_now(void);
 extern "C" void b2l_pmic_power_off_prepare(void);
 extern "C" void b2l_battery_halt_begin(void);
+extern "C" void b2l_haptic_quiesce(void);               /* bsd/dev/b2l_haptic.c: the motor still, no bus used */
 extern "C" void b2l_battery_halt_kick(void);
+extern "C" void b2l_shub_quiesce(void);                 /* bsd/dev/b2l_shub.c: the sensor hub in standby */
 
 static volatile uint8_t *b2l_power_pmu, *b2l_power_gpio;
 static volatile bool b2l_power_to_recovery;
@@ -101,6 +103,8 @@ b2l_power_halt_restart(unsigned int type)
 		b2l_diag_record("B2L POWER: still powered after PS_HOLD (charger), panel off (%u DCS writes), "
 		    "staying off; hold the power key to start\n", panel);
 		IODelay(B2L_POWER_LOG_DRAIN_US);
+		b2l_haptic_quiesce();
+		b2l_shub_quiesce();
 		b2l_battery_halt_begin();
 		IODelay(200000);        /* a battery poll's I2C transfer in flight ends */
 		uint32_t held = 0;

@@ -55,12 +55,17 @@ assert "BITSET_SET(c.nir->info.samplers_used, r->index);" in case and "r->index 
 
 mtl = (ROOT / "scripts/mesa/b2l-target/b2l_mtl.c").read_text(encoding="utf-8")
 assert re.findall(r"(\w+(?:\.shader)?)->info\.separate_shader = (\w+);", mtl) == [
-    ("b.shader", "true"), ("vs", "true"), ("fs", "true")]
+    ("b.shader", "true"), ("vs", "true"), ("fs", "true"),
+    ("b.shader", "true"), ("b.shader", "true")]     # round 136: the pass that turns a picture, both its shaders
 new = mtl[mtl.index("\nrender_pipeline_new("):]
 assert new.index("vs->info.separate_shader = true;") < new.index("shader_key(vs, vs_key)")   # it is in the key
 assert new.index("fs->info.separate_shader = true;") < new.index("shader_key(fs, fs_key)")
 no_fs = mtl[mtl.index("\nno_fragment("):]
 assert no_fs.index("separate_shader = true;") < no_fs.index("create_fs_state")
+turn = mtl[mtl.index('"b2l-turn-vertex"'):]
+assert turn.index("separate_shader = true;") < turn.index("create_vs_state")
+turn = turn[turn.index("create_vs_state"):]
+assert turn.index("separate_shader = true;") < turn.index("create_fs_state")
 
 loader = (ROOT / "uefi/XnuLoader/XnuLoader.c").read_text(encoding="utf-8")
 assert not re.search(r'"[^"\n]*b2l_nodemote=', loader), "round 104's test is over"

@@ -230,15 +230,27 @@ static void b2l_aud_bank(volatile uint8_t *pin, uint32_t off, const char *name, 
 /* ---- A1: bit-banged I2C on gph0 (open drain: input = released, output 0 = low) ---- */
 struct b2l_aud_bus { volatile uint8_t *p1; bool stuck; };
 
+/* gph0-0 to -3 are the sensor hub's bus (round 136): a pin register is changed under the lock its driver takes too
+ * (b2l_pins_rmw, bsd/dev/b2l_shub.c). The host test's pins are not memory, and nobody else's. */
+#ifdef B2L_AUDIO_HOST_TEST
+static void b2l_aud_bits(volatile uint8_t *p1, uint32_t off, uint32_t mask, uint32_t value)
+{
+    b2l_aud_wr(p1, off, (b2l_aud_rd(p1, off) & ~mask) | value);
+}
+#else
+extern "C" void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
+static inline void b2l_aud_bits(volatile uint8_t *p1, uint32_t off, uint32_t mask, uint32_t value)
+{
+    b2l_pins_rmw((volatile uint32_t *)(p1 + off), mask, value);
+}
+#endif
 static void b2l_aud_pin_mode(volatile uint8_t *p1, uint32_t bank, unsigned pin, unsigned fn)
 {
-    uint32_t con = b2l_aud_rd(p1, bank);
-    b2l_aud_wr(p1, bank, (con & ~(0xfu << (pin * 4))) | (fn << (pin * 4)));
+    b2l_aud_bits(p1, bank, 0xfu << (pin * 4), fn << (pin * 4));
 }
 static void b2l_aud_pin_dat(volatile uint8_t *p1, uint32_t bank, unsigned pin, unsigned v)
 {
-    uint32_t dat = b2l_aud_rd(p1, bank + 4);
-    b2l_aud_wr(p1, bank + 4, v ? (dat | (1u << pin)) : (dat & ~(1u << pin)));
+    b2l_aud_bits(p1, bank + 4, 1u << pin, v ? 1u << pin : 0);
 }
 static inline unsigned b2l_aud_pin_get(volatile uint8_t *p1, unsigned pin) { return (b2l_aud_rd(p1, B2L_AUD_GPH0 + 4) >> pin) & 1u; }
 static inline void b2l_aud_low(struct b2l_aud_bus *b, unsigned pin) { b2l_aud_pin_mode(b->p1, B2L_AUD_GPH0, pin, 1); IODelay(5); }
@@ -1130,7 +1142,7 @@ static void b2l_audio_amps(volatile uint8_t *p1, uint32_t level, const struct b2
     /* One write for both latches: DAT reads back the level of input pins, so a second
      * read-modify-write would put the first line's pulled-up 1 back into its latch.
      * gph0's DAT is not written again until the restore below. */
-    b2l_aud_wr(p1, B2L_AUD_GPH0 + 4, b2l_aud_rd(p1, B2L_AUD_GPH0 + 4) & ~B2L_AUD_D0);
+    b2l_aud_bits(p1, B2L_AUD_GPH0 + 4, B2L_AUD_D0, 0);
     IODelay(20);
     const unsigned idle_scl = b2l_aud_pin_get(p1, B2L_AUD_SCL), idle_sda = b2l_aud_pin_get(p1, B2L_AUD_SDA);
 
@@ -1174,8 +1186,8 @@ static void b2l_audio_amps(volatile uint8_t *p1, uint32_t level, const struct b2
     /* Back to the start state: resets first (the amplifiers return to reset), then the bus pins. */
     b2l_aud_wr(p1, B2L_AUD_GPH1 + 4, (b2l_aud_rd(p1, B2L_AUD_GPH1 + 4) & ~B2L_AUD_D1) | (dat1 & B2L_AUD_D1));
     b2l_aud_wr(p1, B2L_AUD_GPH1, (b2l_aud_rd(p1, B2L_AUD_GPH1) & ~B2L_AUD_M1) | (con1 & B2L_AUD_M1));
-    b2l_aud_wr(p1, B2L_AUD_GPH0, (b2l_aud_rd(p1, B2L_AUD_GPH0) & ~B2L_AUD_M0) | (con0 & B2L_AUD_M0));
-    b2l_aud_wr(p1, B2L_AUD_GPH0 + 4, (b2l_aud_rd(p1, B2L_AUD_GPH0 + 4) & ~B2L_AUD_D0) | (dat0 & B2L_AUD_D0));
+    b2l_aud_bits(p1, B2L_AUD_GPH0, B2L_AUD_M0, con0 & B2L_AUD_M0);
+    b2l_aud_bits(p1, B2L_AUD_GPH0 + 4, B2L_AUD_D0, dat0 & B2L_AUD_D0);
     const bool restored = ((b2l_aud_rd(p1, B2L_AUD_GPH0) ^ con0) & B2L_AUD_M0) == 0 && ((b2l_aud_rd(p1, B2L_AUD_GPH1) ^ con1) & B2L_AUD_M1) == 0;
     b2l_diag_record("B2L AUDIO: amps-off pins-restored=%d (resets and bus pins back to the start state)\n", restored);
 }

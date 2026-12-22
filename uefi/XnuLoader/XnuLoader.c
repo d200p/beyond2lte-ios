@@ -488,6 +488,11 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * Round 126: 3, the chip set up as Android does and left dark,
                  * for Control Center's flashlight (/dev/hakios-torch). */
                 "b2l_torch=3 "
+                /* Round 136: once a boot, 200 s after the window server
+                 * starts, a few seconds of passes over a panel-size target
+                 * that say what a layer costs (userspace/b2l-mtltest.c,
+                 * "bench:"). 0 or absent: not run. */
+                "b2l_gpu_bench=1 "
                 /* Round 115: the USB port in iOS as a serial port with the
                  * log and a small console (bsd/dev/b2l_usb_gadget.c); 0 off. */
                 "b2l_usb=5 "
@@ -511,11 +516,11 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * the discards were not why the widgets stayed empty (their
                  * jobs failed: boots 121, 127 and 129), and a widget drawn
                  * without them has no shapes. The argument still works. */
-                /* M4 (boot 91: backboardd's rendering spent 43-82% of its
-                 * time in libsystem_malloc): the PC sampler and the stack
-                 * sampler follow backboardd, the stacks its Core Animation
-                 * render thread (b2l_persistent_log.c), to say who calls it. */
-                "b2l_pcs_app=backboardd b2l_stack_thread=coreanimation.display "
+                /* Round 136: the PC sampler and the stack sampler (boot 91) are
+                 * off; they are asked for with "b2l_pcs=1 b2l_stack=1
+                 * b2l_pcs_app=backboardd b2l_stack_thread=coreanimation.display"
+                 * (b2l_persistent_log.c). The stack sampler stopped the window
+                 * server's drawing thread fifty times a second. */
                 /* S10: the per-syscall/IPC boundary diagnostics are off in
                  * the working system. With b2l_diag=1 every system call of
                  * backboardd, SpringBoard and Settings went through them, and

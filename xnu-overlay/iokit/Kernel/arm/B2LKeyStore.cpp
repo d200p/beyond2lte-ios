@@ -25,12 +25,13 @@ static bool b2l_aks_enabled(void)
 static void b2l_aks_log(uint32_t selector,IOReturn result)
 {
     /* Round 115: refusals have a budget of their own, so the selectors still
-     * missing show up after the first 24 answers too. */
+     * missing show up after the first 24 answers too. Round 136: only the
+     * refusals are said. */
     static uint32_t counts[2];
     const unsigned refused=result!=kIOReturnSuccess;
     uint32_t *count=&counts[refused];
     uint32_t n=os_atomic_load(count,relaxed);
-    while(n<(refused?64u:24u)){
+    while(n<(refused?64u:0u)){
         if(os_atomic_cmpxchgv(count,n,n+1,&n,relaxed)){
             IOLog("B2L AKS: selector=%u result=0x%x\n",selector,(unsigned)result);break;
         }

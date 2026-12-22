@@ -1021,10 +1021,15 @@ drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 	bo->surface = id;
 	*handle = (uint32_t)out[0];
 	pthread_mutex_unlock(&drm.lock);
-	b2l_drm_note("libdrm: surface %u (%llux%llu, %llu bytes a row, format %c%c%c%c) is handle %llu at 0x%llx",
-	    id, (unsigned long long)out[4], (unsigned long long)out[5], (unsigned long long)out[3],
-	    (char)(out[6] >> 24), (char)(out[6] >> 16), (char)(out[6] >> 8), (char)out[6],
-	    (unsigned long long)out[0], (unsigned long long)out[1]);
+	/* (round 136: a process's first four, not every one: 322 lines in boot 139) */
+	static unsigned imported;         /* (a line more or less when two threads meet here) */
+	if (imported < 4) {
+		imported++;
+		b2l_drm_note("libdrm: surface %u (%llux%llu, %llu bytes a row, format %c%c%c%c) is handle %llu at 0x%llx",
+		    id, (unsigned long long)out[4], (unsigned long long)out[5], (unsigned long long)out[3],
+		    (char)(out[6] >> 24), (char)(out[6] >> 16), (char)(out[6] >> 8), (char)out[6],
+		    (unsigned long long)out[0], (unsigned long long)out[1]);
+	}
 	return 0;
 }
 
@@ -1087,6 +1092,9 @@ bo_read(uint64_t va, void *out, size_t bytes)
  * Boot 39 diagnostic: the jobs of the first submissions as the GPU left them.
  * Each job header starts with the exception status the GPU writes back (1
  * done, 0 never reached) and holds the type, the index and the next job.
+ * Round 136: only of the chains that did not end well (they are run one at a
+ * time, when b2l_gpu_async is off), the first 300 of them; every process's
+ * first 300 chains made some three hundred lines a boot.
  */
 #define CHAIN_LOGGED 300
 static void
@@ -1190,9 +1198,6 @@ submit(struct drm_panfrost_submit *args)
 				used->last_seq = out[0];
 			}
 		}
-		if (drm.jobs <= CHAIN_LOGGED) {
-			chain_note(args, 0);
-		}
 		if (args->out_sync != 0) {
 			drm.syncs[args->out_sync] = SYNC_PENDING;
 			drm.sync_seq[args->out_sync] = out[0];
@@ -1217,7 +1222,7 @@ submit(struct drm_panfrost_submit *args)
 		b2l_drm_note("libdrm: job %llu jc=0x%llx req=%u status=0x%llx", (unsigned long long)drm.jobs,
 		    (unsigned long long)args->jc, args->requirements, (unsigned long long)out[0]);
 	}
-	if (drm.jobs <= CHAIN_LOGGED) {
+	if (out[0] != B2L_MALI_STATUS_DONE && drm.faults <= CHAIN_LOGGED) {
 		chain_note(args, out[0]);
 	}
 	dump_bos(args, out[0]);

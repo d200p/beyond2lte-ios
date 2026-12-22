@@ -94,6 +94,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
         if (!given) return 0;
         *(uint32_t *)value = given; return 1;
     }
+    if (!strcmp(name, "b2l_wifi_dark_ms")) return 0;   /* round 136: the default, 50 ms (the display is lit here) */
     assert(!strcmp(name, "b2l_wifi_diag")); *(uint32_t *)value = mode; return 1;
 }
 static uint64_t mach_absolute_time(void) { return now_us; }
@@ -952,6 +953,10 @@ void b2l_net_input(const uint8_t *frame, unsigned length) {
     net_inputs++;
 }
 static uint64_t burst_end_us;
+/* round 136: whether frames wait (the service loop counts why it left them) */
+unsigned b2l_net_waiting(void) { return j26_burst && net_dequeues != j26_burst; }
+/* round 136: the display, for the slower look at an idle link (lit in every case here) */
+int b2l_fb_display_is_off(void) { return 0; }
 unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) {
     assert(net_up && room >= 1514 && net_dequeues < 100000);
     if (j26_burst) {
@@ -1659,6 +1664,19 @@ static void host_write(uintptr_t address, unsigned off, uint32_t value) {
             if (scenario == 11) invalid_profile_once = 1;
         }
     }
+}
+/* bsd/dev/b2l_shub.c: the pins the chip shares a register with, changed under one lock; it has to be GPG0's bank */
+void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
+void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value) {
+    for (unsigned i = 0; i < maps; i++) {
+        const uintptr_t off = (uintptr_t)reg - (uintptr_t)memory[i];
+        if (off < 0x4000) {
+            assert(physical[i] == 0x10430000);
+            host_write((uintptr_t)memory[i], (unsigned)off, (host_read((uintptr_t)memory[i], (unsigned)off) & ~mask) | (value & mask));
+            return;
+        }
+    }
+    assert(0);
 }
 '''
 

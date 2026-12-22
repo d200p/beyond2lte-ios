@@ -50,6 +50,9 @@ python3 tests/test_boot_payload.py
 python3 tests/test_fb_timing.py
 python3 tests/test_platform_uuid.py
 python3 tests/test_battery_model.py
+python3 tests/test_thermistor.py
+python3 tests/test_gpu_bench.py
+python3 tests/test_haptics_announce.py
 python3 tests/test_torch_model.py
 python3 tests/test_power.py
 python3 tests/test-input-poll.py
@@ -77,11 +80,23 @@ python3 tests/test_speaker_sound.py
 python3 tests/test_audio_two_speakers.py
 python3 tests/test_ubo_compact.py
 python3 tests/test_bt_traffic.py
+python3 tests/test_bt_links.py
+python3 tests/test_iap2_trace.py
 python3 tests/test_miss.py
 python3 tests/test_ycc.py
 python3 tests/test_pass_clock.py
 python3 tests/test_written.py
+python3 tests/test_turn.py
+python3 tests/test_shub.py
+python3 tests/test_shub_slot.py
 python3 tests/test_narrow_varyings.py
+python3 tests/test_gic_spi.py
+python3 tests/test_mali_irq.py
+python3 tests/test_mali_core.py
+python3 tests/test_mfc_session.py
+python3 tests/test_mfc_driver.py
+python3 tests/test_mfc_slot.py
+python3 tests/test_haptic.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?

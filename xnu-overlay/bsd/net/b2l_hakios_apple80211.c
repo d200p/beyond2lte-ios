@@ -780,13 +780,21 @@ static struct {
 	bool set;
 	unsigned times, answered;
 	int last_error;
+	int outcome;            /* how the last one of this kind ended */
+	unsigned same;          /* and how many in a row ended so */
 } kinds[96];
 static unsigned kind_count;
 
-static void
+/*
+ * Round 136 (boot 139): the 800 lines a run may say were spent in minutes, 615 of them on one request that wifid
+ * repeats while no network is joined (103, refused with 6 each time), and nothing was said of the requests of the
+ * test in the car a quarter of an hour later. A request is said the first three times it ends one way, then every
+ * two hundredth time; a different ending starts the count again. Returns how many in a row, or 0 for "not said".
+ */
+static unsigned
 note(const struct apple80211req *request, bool is_set, int error)
 {
-	unsigned i;
+	unsigned i, row = 1;
 
 	lck_mtx_lock(&apple80211_lock);
 	for (i = 0; i < kind_count && !(kinds[i].type == request->req_type && kinds[i].set == is_set); i++) {
@@ -798,8 +806,12 @@ note(const struct apple80211req *request, bool is_set, int error)
 		kinds[i].times++;
 		kinds[i].answered += error == 0;
 		kinds[i].last_error = error != 0 ? error : kinds[i].last_error;
+		kinds[i].same = kinds[i].times > 1 && kinds[i].outcome == error ? kinds[i].same + 1 : 1;
+		kinds[i].outcome = error;
+		row = kinds[i].same <= 3 || kinds[i].same % 200 == 0 ? kinds[i].same : 0;
 	}
 	lck_mtx_unlock(&apple80211_lock);
+	return row;
 }
 
 void
@@ -838,16 +850,20 @@ hakios_apple80211_ioctl(u_long command, void *data)
 	asks_as = b2l_assoc_done_reader(asks_as, request->req_type, request->req_len);
 	lck_mtx_unlock(&apple80211_lock);
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
-	note(request, is_set, error);
-	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
+	const unsigned row = note(request, is_set, error);
+	/* (a request that is repeated for ever is said three times, then every two hundredth) */
+	if (row != 0 && said < 2000) {
 		said++;
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
-		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
-		    EOPNOTSUPP ? "REFUSED\n" : "");
+		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered" : error ==
+		    EOPNOTSUPP ? "REFUSED" : "");
 		if (error != 0 && error != EOPNOTSUPP) {
-			printf("error %d\n", error);
+			printf("error %d", error);
 		}
+		if (row > 3) {
+			printf(" (%u times in a row)", row);
+		}
+		printf("\n");
 	}
 	return error;
 }

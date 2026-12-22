@@ -354,6 +354,7 @@ static void restart_everything(unsigned n)
 	memset(&pep, 0, sizeof(pep)); memset(ep, 0, sizeof(ep)); memset(&log_out, 0, sizeof(log_out));
 	call = NULL; started = connected = false; stage = 0; text_end = 0; pc_ev = 0; taken_n = 0; frames = false;
 	resets_no_setup = resets_no_config = quiet_restarts = 0; last_heard = restart_after = n_restarts = last_phy_say = 0;
+	slow_restarts = 0; slow_drop_until = 0; restart_unsaid = hush = false;
 	n_resets = n_setups = n_stalls = n_in = n_out = n_events = 0; restart_wait = RESTART_WAIT_FIRST; say_waits = 3;
 	phy_quiet = false; ep0_state = EP0_IDLE; writes = touched_dwc = 0; next_tick = 0;
 	memset(dwc_r, 0, sizeof(dwc_r)); memset(con_r, 0, sizeof(con_r)); memset(pmu_r, 0, sizeof(pmu_r)); memset(cmu_r, 0, sizeof(cmu_r));
@@ -411,15 +412,33 @@ int main(void)
 	pass(1000);
 	assert(said("did not finish") && next_tick == 0 && !(dwc_r[0xc704 / 4] >> 31));
 
-	/* no PC: five tries, then left alone; polled slowly; few lines in the log */
+	/* no PC: five tries in 49 s; then (round 136) one every half minute, the pull-up off for a second before each;
+	 * polled slowly; few lines in the log (the first three slow ones, then one in thirty) */
 	restart_everything(5);
 	pass(1000);
 	assert((dwc_r[0xc704 / 4] >> 31) && stage == 5);
+	pass(60 * 1000);
+	assert(n_restarts == QUIET_RESTARTS && quiet_restarts == QUIET_RESTARTS);
+	uint64_t off_ms = 0, slow_seen = 0;
+	for (unsigned i = 0; i < 540 * 20; i++) {       /* 540 s more, looked at every 50 ms */
+		const uint64_t before = n_restarts;
+		const bool off = !(dwc_r[0xc704 / 4] >> 31);
+		pass(50);
+		off_ms += off ? 50 : 0;
+		if (n_restarts != before) {
+			/* each slow retry came after about a second without the pull-up, and leaves it on */
+			assert(off_ms >= SLOW_DROP_MS - 100 && off_ms <= SLOW_DROP_MS + 200 && (dwc_r[0xc704 / 4] >> 31));
+			off_ms = 0;
+			slow_seen++;
+		}
+	}
+	/* one every 31 s; the last may still be in its second without the pull-up */
+	assert(slow_restarts - slow_seen <= 1 && slow_seen >= 16 && slow_seen <= 19 && n_restarts == QUIET_RESTARTS + slow_seen);
+	assert(said("the pull-up off for a second first"));
+	assert(text_end < 16000);
+	const uint64_t quiet = text_end, slow_before = slow_restarts;
 	pass(600 * 1000);
-	assert(n_restarts == QUIET_RESTARTS && text_end < 12000);
-	const uint64_t quiet = text_end;
-	pass(600 * 1000);
-	assert(text_end == quiet);
+	assert(slow_restarts >= slow_before + 15 && text_end - quiet < 1200);   /* twenty more, one of them said */
 
 	/* a PC comes: enumerated; nothing goes out before the port is open, then everything from the start */
 	enumerate();

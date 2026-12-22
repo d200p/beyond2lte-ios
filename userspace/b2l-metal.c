@@ -180,6 +180,22 @@ boot_arg(const char *name, char *value, size_t bytes)
 	return false;
 }
 
+/*
+ * Round 136: the traces of the first calls (the "ca:" lines of boot 71, the pixels read back of boots 100 and 124,
+ * the constants of boot 72) are written only with b2l_mtl_trace=1 among the boot arguments. Boot 139 had some nine
+ * hundred of these lines, and every pixel read back waits for the GPU; the black frames they were made for are gone.
+ */
+static bool
+trace_wanted(void)
+{
+	static int wanted = -1;
+	if (wanted < 0) {
+		char value[4] = "";
+		wanted = boot_arg("b2l_mtl_trace", value, sizeof(value)) && value[0] == '1';
+	}
+	return wanted > 0;
+}
+
 static int
 metal_level(void)
 {
@@ -1176,6 +1192,8 @@ texture_desc_of(id d, struct b2l_mtl_texture_desc *out)
 	out->sample_count = (uint32_t)msg_u(d, "sampleCount");
 	out->usage = (uint32_t)msg_u(d, "usage");
 	out->storage_mode = (uint32_t)msg_u(d, "storageMode");
+	/* Round 136: quarter turns, for a texture over a surface shown on its side (b2l_turn.h). */
+	out->rotation = responds(d, "rotation") ? (uint32_t)msg_u(d, "rotation") : 0;
 	/* Round 130: the descriptor's swizzle (b2l_mtl.h). Four bytes in a register, red in the lowest. */
 	if (responds(d, "swizzle")) {
 		out->swizzle = (uint32_t)msg_u(d, "swizzle");
@@ -1362,6 +1380,7 @@ TEXTURE_FIELD(texture_sample_count, ONE(s->desc.sample_count))
 TEXTURE_FIELD(texture_usage, s->desc.usage)
 TEXTURE_FIELD(texture_storage_mode, s->desc.storage_mode)
 TEXTURE_FIELD(texture_plane, s->plane)
+TEXTURE_FIELD(texture_rotation, s->desc.rotation)
 TEXTURE_FIELD(texture_options, s->options)
 TEXTURE_FIELD(texture_allocated_size, mtl->texture_allocated_size(s->mt))
 
@@ -1852,7 +1871,7 @@ constants_of(id values, struct b2l_mtl_constant *out, char (*names)[64])
 		/* S10 port: boot 72's Core Animation shaders came out as with no
 		 * constants at all; say what each array held. */
 		static unsigned array_logs;
-		if (__atomic_fetch_add(&array_logs, 1, __ATOMIC_RELAXED) < 16) {
+		if (trace_wanted() && __atomic_fetch_add(&array_logs, 1, __ATOMIC_RELAXED) < 16) {
 			say("constant values %s: -%s gave %s with %lu", class_getName(object_getClass(values)), arrays[a],
 			    array != nil ? class_getName(object_getClass(array)) : "nil", count);
 		}
@@ -1929,7 +1948,7 @@ library_function(id self, id name, id values, id *error)
 	/* S10 port: every function made, with the constants it was given (the
 	 * first 40 of a process), and what function_new said about them. */
 	static unsigned described;
-	if (__atomic_fetch_add(&described, 1, __ATOMIC_RELAXED) < 40) {
+	if (trace_wanted() && __atomic_fetch_add(&described, 1, __ATOMIC_RELAXED) < 40) {
 		/* The summary first: boot 73's one line was cut at 256 bytes in
 		 * the middle of 60 constants, before what function_new said. The
 		 * constants follow, as many lines as they take. */
@@ -3354,7 +3373,7 @@ cmdbuf_show(id self, const struct cmdbuf_state *s)
 		 * the way to the screen).
 		 */
 		static unsigned said;
-		if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
+		if (trace_wanted() && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
 			id texture = class_respondsToSelector(object_getClass(p->drawable), S("texture")) ?
 			    msg(p->drawable, "texture") : nil;
 			char text[96];
@@ -3520,6 +3539,9 @@ static bool
 traced_cmdbuf(id cmdbuf)
 {
 	static int whole = -1;
+	if (!trace_wanted()) {
+		return false;
+	}
 	if (whole < 0) {
 		whole = strcmp(getprogname(), "Maps") == 0 || strcmp(getprogname(), "Weather") == 0;
 	}
@@ -4795,10 +4817,11 @@ device_supports_family(id self, SEL _cmd, long family)
 	if (!yes && family == 1002) {
 		yes = called_by_mps(__builtin_return_address(0));
 	}
+	/* (round 136: the refusals only, eight a process; 24 answers of each process until then) */
 	static _Atomic unsigned told;
-	if (told < 24) {
+	if (!yes && told < 8) {
 		told++;
-		say("supportsFamily:%ld: %s", family, yes ? "yes" : "no");
+		say("supportsFamily:%ld: no", family);
 	}
 	return yes;
 }
@@ -5132,6 +5155,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("allocatedSize"), (IMP)texture_allocated_size, "Q@:");
 		class_addMethod(c, S("iosurface"), (IMP)texture_iosurface, "^{__IOSurface=}@:");
 		class_addMethod(c, S("iosurfacePlane"), (IMP)texture_plane, "Q@:");
+		class_addMethod(c, S("rotation"), (IMP)texture_rotation, "Q@:");
 		class_addMethod(c, S("isFramebufferOnly"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("isShareable"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("isAliasable"), (IMP)object_no, "B@:");

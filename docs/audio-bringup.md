@@ -75,8 +75,51 @@ code is used (`docs/third-party.md`):
   for 1200 ticks.
 
 `b2l_audio_ios=0`: no device and no plug-in. Not here yet: the microphones
-(ios-b1lte's `B2LMic.h` needs its PMIC code), the earpiece as a route of its
-own, Bluetooth audio (it stutters there), haptics.
+(see below), the earpiece as a route of its own, Bluetooth audio (it stutters
+in ios-b1lte).
+
+## Round 136: the vibration motor
+
+Not run on a phone yet, neither here nor on Scion's S9, whose driver this is
+(`bsd/dev/b2l_haptic.c`, the rules in `bsd/dev/haptic/`).
+
+The motor is driven by the haptic block of the MAX77705, its strength by a
+PWM of the SoC (channel 1, on gpp3-1), its boost by gpg1-7. The MAX77705 is
+also the charger and the fuel gauge: the driver may change two registers of
+it and nothing else, and its transfers run on the battery driver's own work
+loop.
+
+iOS plays haptics on the plug-in's "Actuator" device, once it is told the
+phone has a motor: the device tree gets `/product/haptics` with the iPhone's
+three facts, and a service `AHSFirmwareReadyNotifier` appears on IOResources.
+The haptic server lives inside audiomxd. If audiomxd starts again and again
+the announcement is taken back for the rest of the boot, so the sound does
+not go with it.
+
+A write that is not silence keeps the motor going for 30 ms; a run is cut at
+500 ms and rests as long. `b2l_haptics=0` no motor, `=2` a dry run ("would
+buzz"); `b2l_haptics_max=` the strength's cap (default 6000 of 10000);
+`b2l_haptics_ms=` the cut. Tests: `tests/test_haptic.py`,
+`test_haptics_announce.py`.
+
+## The microphones: what is missing
+
+Looked at in round 136, not written. Scion's S9 records with iOS 27; its path
+is a digital microphone on the CS47L93 codec, the codec's I2S into ABOX, and
+ABOX writing a ring in memory. The plug-in here already has the input side
+(`/dev/hakios-mic`). Two pieces are missing:
+
+1. **The codec itself.** The speaker does not go through it, so nothing here
+   has spoken to the CS47L93 yet (`spi@10470000`, reset gpg1-0, supplies LDO17
+   and LDO18, both to be switched on). By the device tree the two microphones
+   sit where the S9's do: DMIC1 on IN3L with MICBIAS1A, DMIC2 on IN4L with
+   MICBIAS1B, both clocked from MICBIAS1's supply. Scion's steps for the
+   inputs should fit; the bring-up before them is this phone's own.
+2. **ABOX's capture side** for the 9820 (UAIF0, NSRC, WDMA). The speaker's
+   path was brought up here register by register, and the 9810's register
+   numbers do not carry over.
+
+It is a round of its own: it shares ABOX with the speaker, which works.
 
 ## Round 127 (boot 127): it plays, and it sounds bad
 

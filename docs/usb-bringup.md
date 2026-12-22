@@ -100,3 +100,12 @@ the link's five restarts had given up at about 58 s: most likely when the cable
 was plugged in again, which points again at the MAX77705's switch.
 
     pwsh -NoProfile -File scripts/usb-console.ps1 -Out ..\logs\usb.txt
+
+## Round 136: it keeps trying
+
+Boot 139 ran 1915 s with the cable in and the PC never saw the phone: after
+the five quick restarts (49 s) the gadget waited for a reset that never came.
+VBUS is forced valid, so the driver cannot see a cable arrive. Now, after the
+five, the pull-up is taken off for a second and the link restarted about
+every 31 s for as long as no PC talks. The first three of these are written
+to the log, then one in thirty; a restart that fails is always written.

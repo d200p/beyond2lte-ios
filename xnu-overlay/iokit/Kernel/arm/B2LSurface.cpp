@@ -56,6 +56,8 @@
 #include <kern/clock.h>
 
 #include "B2LMemoryIO.h"
+#include <sys/errno.h>
+#include "../../../bsd/dev/mfc/b2l_mfc.h"      /* round 136: a surface as a frame of the video codec block */
 
 enum {
 	kB2LSurfaceCreate             = 0,
@@ -324,6 +326,97 @@ b2l_surface_current_seed(B2LSurface *s)
 }
 
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+
+/*
+ * Round 136: a client's surface as a frame the video codec block decodes into (bsd/dev/b2l_mfc_dec.c). The block has
+ * address tables of its own (bsd/dev/mfc/b2l_sysmmu.h), so any surface of two planes will do, whatever pages it has.
+ * The surface is retained and its memory wired until b2l_mfc_frame_done(). Its caches are the caller's affair.
+ */
+extern "C" int
+b2l_mfc_frame(uint32_t surface, struct b2l_mfc_frame *frame)
+{
+	B2LSurface *s = b2l_surface_copy(surface);
+	if (s == NULL) {
+		return ENOENT;
+	}
+	IOBufferMemoryDescriptor *memory = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
+	if (memory == NULL || s->planeCount != 2 || memory->getLength() < s->allocSize) {
+		s->release();
+		return EINVAL;
+	}
+	const struct b2l_surface_plane *y = &s->planes[0], *uv = &s->planes[1];
+	/* the planes one after the other, each inside the surface: a frame's room is what lies between a plane's start and the next thing */
+	if (y->offset >= uv->offset || uv->offset >= s->allocSize) {
+		s->release();
+		return EINVAL;
+	}
+	if (memory->prepare() != kIOReturnSuccess) {
+		s->release();
+		return ENOMEM;
+	}
+	bzero(frame, sizeof(*frame));
+	frame->hold = s;                /* b2l_surface_copy's reference */
+	frame->descriptor = memory;
+	frame->memory = (uint8_t *)memory->getBytesNoCopy();
+	frame->bytes = s->allocSize;
+	frame->y_offset = y->offset;
+	frame->uv_offset = uv->offset;
+	frame->y_room = uv->offset - y->offset;
+	frame->uv_room = s->allocSize - uv->offset;
+	frame->y_stride = y->bytesPerRow;
+	frame->uv_stride = uv->bytesPerRow;
+	frame->width = s->width;
+	frame->height = s->height;
+	frame->format = s->pixelFormat;
+	return 0;
+}
+
+/* the block wrote a picture: the seed moves, as after a CPU lock for writing, and whoever keeps a copy by it makes a new one */
+extern "C" void
+b2l_mfc_frame_written(void *hold)
+{
+	OSIncrementAtomic((volatile SInt32 *)b2l_surface_seed((B2LSurface *)hold));
+}
+
+extern "C" void
+b2l_mfc_frame_done(void *hold)
+{
+	B2LSurface *s = (B2LSurface *)hold;
+	s->memory->complete();
+	s->release();
+}
+
+extern "C" void *
+b2l_mfc_memory(uint32_t bytes, uint8_t **memory)
+{
+	IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+	    kIODirectionInOut | kIOMemoryKernelUserShared, round_page(bytes), page_size);
+	if (m == NULL) {
+		return NULL;
+	}
+	if (m->prepare() != kIOReturnSuccess) {
+		m->release();
+		return NULL;
+	}
+	*memory = (uint8_t *)m->getBytesNoCopy();
+	bzero(*memory, round_page(bytes));
+	return m;
+}
+
+extern "C" void
+b2l_mfc_memory_free(void *descriptor)
+{
+	IOMemoryDescriptor *m = (IOMemoryDescriptor *)descriptor;
+	m->complete();
+	m->release();
+}
+
+extern "C" uint64_t
+b2l_mfc_memory_pa(void *descriptor, uint32_t at)
+{
+	IOByteCount length = 0;
+	return ((IOMemoryDescriptor *)descriptor)->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
+}
 
 /*
  * Boot 57: the GPU driver cleaned every imported surface whole after every
@@ -1025,12 +1118,6 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
     __unused void *reference)
 {
-    static unsigned samples;
-    if(__atomic_fetch_add(&samples,1,__ATOMIC_RELAXED)<64)
-        b2l_diag_record("B2L SURF CALL: pid=%d selector=%u scalar_in=%u struct_in=%llu struct_out=%llu\n",
-            proc_selfpid(),selector,args?args->scalarInputCount:0,
-            args?(uint64_t)args->structureInputSize:0,args?(uint64_t)args->structureOutputSize:0);
-
 	if(!args || (args->scalarInputCount && !args->scalarInput))return kIOReturnBadArgument;
     uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
 
@@ -1264,7 +1351,10 @@ IOSurfaceRootUserClient::useChange(uint32_t id, uintptr_t category, int delta)
 	const int now = (int)s->useCategory[category];
 	const uint32_t width = s->width, height = s->height;
 	IOLockUnlock(fLock);
-	if (b2l_surface_use_logs < 48 || (b2l_surface_use_logs < 4096 && b2l_surface_use_logs % 256 == 0)) {
+	/* (round 136: only the decrements nobody made are said, the first sixteen; the changes that went well filled
+	 * sixty lines a boot) */
+	static unsigned unmatched;
+	if (!changed && unmatched < 16 && ++unmatched) {
 		char name[32];
 		proc_selfname(name, sizeof(name));
 		IOLog("B2L SURF USE: %s %s id %u category %lu: %d holding (%ux%u)%s; %u changes so far\n", name,

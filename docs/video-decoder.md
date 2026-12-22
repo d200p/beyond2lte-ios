@@ -1,0 +1,38 @@
+# Video: the Exynos 9820's codec block
+
+Round 136. Written and tested on the host only: **the block has not been
+switched on on an S10 yet.** Until now H.264 and HEVC were decoded by iOS's
+software decoders alone. The driver and the decoder library are Scion's for
+the Galaxy S9 ([third-party](third-party.md)); on that phone H.264 has run
+under iOS 27, HEVC has not.
+
+| Piece | File |
+| --- | --- |
+| The block switched on, its address tables, its firmware started | `xnu-overlay/bsd/dev/b2l_mfc.c`, `mfc/b2l_sysmmu.h` |
+| Decoding, `/dev/hakios-mfc`, the self-test | `xnu-overlay/bsd/dev/b2l_mfc_dec.c`, `mfc/hakios.mfc_*.h` |
+| Frames in IOSurfaces | `xnu-overlay/iokit/Kernel/arm/B2LSurface.cpp` |
+| The decoder VideoToolbox sees, in videocodecd | `userspace/mfc27/mfc27.c`, linked into `b2l-vtenc` |
+| The firmware's place and the script that fills it | `mfc/b2l_mfc_slot.h`, `scripts/attach-mfc-firmware.py` |
+| Tests | `tests/test_mfc_session.py`, `test_mfc_driver.py`, `test_mfc_slot.py` |
+
+What differs from the S9: this block's memory goes through two SysMMUs that
+translate, so it can write only to pages it was given and needs no memory of
+a special kind; one power bit instead of four.
+
+Nothing of the block is touched at boot. The first program that wants a
+video opens the device: the block is switched on, its firmware (Samsung's,
+in the private image only) started, and six frames of a test stream decoded
+and compared with their checksums. Anything wrong and the device refuses for
+the rest of the boot, and video stays in software as before. A mark on the
+disk (`/usr/local/lib/.b2l-mfc-start`) keeps a block that would bring the
+phone down from doing it at every boot.
+
+Taken: 8-bit 4:2:0 H.264 and HEVC, one stream at a time. Everything else
+goes on to iOS's software decoders.
+
+`b2l_mfc=0`: no device. `b2l_mfc=2`: H.264 only. Log lines: `B2L MFC:`.
+
+**What this does not promise.** YouTube in Safari is black above 144p. It is
+not known whether the software decoder is why; sites also choose VP9 or AV1
+when they are offered them, which this block's port does not take. The log of
+the next boot says which formats are asked for and who decodes them.

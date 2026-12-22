@@ -1652,3 +1652,103 @@ the user still saw, and what this round does about each:
   the larger frames are. `B2L SURF FORMAT` now says each pixel format
   surfaces are made with, by whom, and again when one four times larger
   comes; a description that was refused is said too.
+
+## Round 136: what a panel of pixels costs, and the stores nobody reads
+
+Boot 139's frame clock: 91.7 % of the GPU's time is in passes that cover the
+whole panel with Core Animation's simple shader, about 12 ms for each
+full-screen layer, and iOS renders 1179 x 2556. Two things in this round.
+
+**The stores.** `forward_scratch` turns a load of a constant from the
+shader's scratch memory into the constant, and drops the stores when no load
+is left. Where one load stayed, every store stayed: the variants that blend
+in the shader kept 124 stores of constants for one load ("1 of 2 loads
+forwarded, 0 stores dropped"), written again for every pixel of a layer.
+`drop_unread_scratch_stores` now removes a store none of whose bytes any
+remaining load reads. It does nothing when a load's offset is not a constant
+(such a load could read anything) and leaves values narrower than a byte
+alone. Only loads read scratch, so nothing else can miss a store.
+
+**The bench.** `b2l_gpu_bench=1` (on in this round's loader) runs, once a
+boot and 200 s after the window server starts, a few seconds of passes on a
+1179 x 2556 target in the test process and says for each what one layer
+costs: a clear alone, a load alone, a constant colour with and without the
+target loaded, the same blended by the chip, a texture with nearest and with
+linear sampling, and Core Animation's own colour layer with and without its
+blending. Each case is run with one layer and with eight, three times, and
+the fastest is kept, so the cost of a layer is told apart from the cost of
+the pass. The lines are `mtl M2: test: bench: ...`; the long test
+(`b2l_mtl_test=1`) is still off and would run the bench at its end. The
+screen may stutter for those seconds.
+
+What the numbers decide: if a layer of constant colour costs about as much
+as Core Animation's, the 12 ms are the chip's fill rate at this size and the
+ways left are fewer pixels or fewer layers; if it costs much less, the
+shader's own work is the cost and the translator is where to look.
+
+### Round 136, second part: the samplers are off, and the GPU's flush
+
+**The samplers.** Since boot 91 the loader pointed the kernel's stack sampler
+at backboardd's `coreanimation.display` thread: every 20 ms that thread was
+held and stopped so that its stack could be read, fifty times a second, on
+the one thread every frame goes through. The PC sampler looked at the
+process's name in every timer interrupt. Nobody has read either since round
+130. Both are off now and are asked for by hand: `b2l_pcs=1` for the PC
+sampler, `b2l_stack=1` for the stacks, with `b2l_pcs_app=` and
+`b2l_stack_thread=` as before. (The paragraph of round 91 above describes
+the old default.)
+
+**Bring-up lines that are gone.** `B2L FB PERF`, `B2L FB CALL`, `B2L FB
+DETAIL`, `B2L FB RECORD`, `B2L SURF CALL`, and the answers that went well of
+`B2L SURF USE`, the key store, AMFI's launch constraints and the sandbox
+extensions: they said the first calls of a boot and nothing after. What is
+refused, unmatched or in error is still said. `B2L EMU PERF` is written only
+when one of its numbers is not zero (none was in boot 139); `B2L FRAMES`
+lost its two fields that had been -1 and 0 since the clocks got a line of
+their own. A selector of the display that is not answered is said twice,
+not 24 times. In the Metal bridge the per-command-buffer "ca:" lines, the
+pixel probes and the notes on function constants wait for
+`b2l_mtl_trace=1`; `supportsFamily` says its refusals only; libdrm says a
+chain only when it failed and a process's first four surfaces.
+
+**Flush reduction.** Every job began with a flush of the GPU's caches
+(`JS_CONFIG` start flush: clean and invalidate). Bifrost can skip it: the
+GPU counts its flushes (`GPU_LATEST_FLUSH_ID`, 0x38), a job is given the
+count read when its memory was last written (`JS_FLUSH_ID_NEXT`, the slot's
+0x70) with bit 14 of its configuration, and the GPU flushes at the start
+only if it has not flushed since. Linux's panfrost does this on the
+Mali-G76. Here the count is read when a chain is queued, after the client's
+writes, and only the queued chains use it; a synchronous submit and
+everything the kernel runs for itself start with the flush as before. `B2L
+GPU WAIT` says how many jobs began without one; `b2l_gpu_flushred=0` turns
+it off. It is a small saving for each job, and there are thousands a
+second.
+
+### Round 136, third part: the job interrupt, one layer, turned textures
+
+None of this has run on the phone yet.
+
+**The end of a job, by interrupt.** It was found by looking every 25 us (a
+sleep that takes 64 to 87 us in fact: about 28 of them and 2.5 ms for an
+average job, the end seen 75 to 97 us late). The GPU's job line is now
+delivered: `patches/0084` lets the interrupt controller's driver take a
+device's shared interrupt (`pexpert/arm/b2l_gic_spi.h`), and `B2LMali.cpp`
+sleeps until it comes. The rules for an interrupt that gets lost are Scion's
+(`b2l_mali_irq.h`): after sixteen in a row the driver goes back to looking,
+and tries the interrupt again later. `b2l_gpu_irq=0` leaves it off.
+
+**One layer a frame.** The window server took this display for one that shows
+several layers at once and YCbCr ones among them, and gave it a map's Metal
+layer beside the rest. Such a frame left the GPU's way (1.6 ms) for the CPU's
+copy (10 to 14 ms). The display now says what it takes, one BGRA layer, and
+everything is drawn into it by the GPU. The keys are Scion's finding.
+`b2l_fb_layers=0` publishes nothing, as before.
+
+**Turned textures.** With the interface in landscape Core Animation asks for
+a texture of the turned size over the panel's surface, with a `rotation` in
+its descriptor (3 on a phone on its side). It was refused, and the panel kept
+its last upright picture. Now the caller draws into a texture of its own and
+one more pass at the end of the command buffer writes it, turned, into the
+surface (`b2l_turn.h`, after Scion's `TurnShaders.metal`). Upright nothing
+changes. The turning itself comes from the sensor hub
+([sensors-bringup.md](sensors-bringup.md)).

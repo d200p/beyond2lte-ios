@@ -427,6 +427,18 @@ log_line(const char *format, ...)
 	}
 }
 
+/* For the orientation's part of this library (b2l-orientation.c); false while there is no connection yet. */
+bool b2l_gpu_log(const char *line) __attribute__((visibility("hidden")));
+bool
+b2l_gpu_log(const char *line)
+{
+	if (connection == MACH_PORT_NULL) {
+		return false;
+	}
+	log_line("%s", line);
+	return true;
+}
+
 enum reject {
 	R_NONE, R_SHAPE_CALL, R_BLEND, R_ALIGNMENT, R_DETACHED, R_BITS, R_TRANSFORM, R_KIND, R_NOT_QUAD,
 	R_GEOMETRY, R_MANY_QUADS, R_FRACTIONAL, R_SMALL, R_TEXTURE, R_TEXTURE_STRIDE, R_TINT, R_ROTATED, R_COUNT
@@ -2340,7 +2352,8 @@ mtl_test_thread(__unused void *argument)
 	for (unsigned i = 0; i < envc; i++) {
 		envp[i] = environ[i];
 	}
-	envp[envc] = "B2L_MTL_TEST=1";
+	/* round 136: with b2l_gpu_bench=1 and no b2l_mtl_test=1, the fill bench alone */
+	envp[envc] = boot_arg_int("b2l_mtl_test=") < 1 ? "B2L_MTL_TEST=bench" : "B2L_MTL_TEST=1";
 	char *argv[] = { path, NULL };
 	pid_t pid = 0;
 	int error = posix_spawn(&pid, path, NULL, NULL, argv, envp);
@@ -2381,7 +2394,7 @@ mtl_test_start(void)
 {
 	/* M4 (boot 89): the test child (about 20 s of CPU and GPU in each boot)
 	 * runs only with b2l_mtl_test=1. */
-	if (boot_arg_int("b2l_metal=") < 1 || boot_arg_int("b2l_mtl_test=") < 1) {
+	if (boot_arg_int("b2l_metal=") < 1 || (boot_arg_int("b2l_mtl_test=") < 1 && boot_arg_int("b2l_gpu_bench=") < 1)) {
 		return;
 	}
 	if (!once_per_boot(MTL_TEST_MARKER)) {

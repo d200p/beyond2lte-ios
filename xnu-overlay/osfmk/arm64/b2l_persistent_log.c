@@ -137,7 +137,10 @@ static void b2l_cputop_report(void)
  * Each report window prints the busiest buckets and starts a new table:
  *   B2L PCS: samples=N user=N kernel=N app=NAME app_samples=N app_user=N lost=N buckets=N shown=N kept=N anchor=0x...
  *   B2L PCS: bucket=count ... (eight per line, busiest first)
+ * Round 136: off unless b2l_pcs=1. Rounds 124 to 130 read it for the last time; since then it cost a look at the
+ * process's name in every timer interrupt and some four thousand lines a boot that nobody read.
  */
+static uint32_t b2l_pcs_on;
 #define B2L_PCS_SLOTS 8192u     /* power of two */
 #define B2L_PCS_PROBE 32u
 #define B2L_PCS_SHOW  384u
@@ -168,6 +171,7 @@ static void b2l_pcs_add(unsigned set, uint64_t key)
 void b2l_pc_sample(arm_saved_state_t *state);
 void b2l_pc_sample(arm_saved_state_t *state)
 {
+    if (!__atomic_load_n(&b2l_pcs_on, __ATOMIC_RELAXED)) return;
     task_t task = current_task();
     if (state == NULL || task == TASK_NULL || task == kernel_task) return;
     void *p = get_bsdtask_info(task);
@@ -207,6 +211,7 @@ void b2l_pc_sample(arm_saved_state_t *state)
 }
 static void b2l_pcs_report(void)
 {
+    if (!__atomic_load_n(&b2l_pcs_on, __ATOMIC_RELAXED)) return;
     if (!__atomic_load_n(&b2l_pcs_app_ready, __ATOMIC_ACQUIRE)) {
         char app[sizeof(b2l_pcs_app)] = { 0 };
         if (PE_parse_boot_argn("b2l_pcs_app", app, sizeof(app)) && app[0]) strlcpy(b2l_pcs_app, app, sizeof(b2l_pcs_app));
@@ -259,7 +264,9 @@ static void b2l_pcs_report(void)
 }
 /*
  * S10 port diagnostic: user call stacks of one app's main thread
- * (b2l_pcs_app, default MobileNotes; b2l_stack=0 turns it off). Boot 33:
+ * (b2l_pcs_app, default MobileNotes; round 136: only with b2l_stack=1, because
+ * with b2l_stack_thread=coreanimation.display, as the loader had it since boot
+ * 91, it stopped the window server's drawing thread fifty times a second). Boot 33:
  * MobileNotes held a core at 100% with the keyboard idle and wrote nothing
  * about it to the unified log, and the PC sampler only sees single frames.
  * Every 20 ms a kernel thread stops that thread for an instant (thread_hold
@@ -415,7 +422,7 @@ static void b2l_stack_report(task_t task, const char *app, uint32_t samples, uin
 
 static void b2l_stack_thread(void *arg __unused, wait_result_t result __unused)
 {
-    int enabled = 1;
+    int enabled = 0;
     (void)PE_parse_boot_argn("b2l_stack", &enabled, sizeof(enabled));
     if (!enabled) return;
     char app[20] = "MobileNotes";
@@ -514,10 +521,14 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
         if(early){if(++ticks<5)goto sleep;ticks=0;}
         if(++reports==6){
             uint64_t v[4];b2l_arm64e_compat_snapshot(v);reports=0;
+            /* Round 136: all eight numbers were zero in every line of boot 139 (nothing is emulated any more);
+             * the line is written only when one of them is not. */
             uint64_t perf[6];b2l_arm64e_perf_snapshot(perf);
             uint64_t elided[2];b2l_arm64e_precompiled_snapshot(elided);
-            b2l_early_trace("B2L EMU PERF: samples=%llu wrapper_ns=%llu vm_ns=%llu hash_ns=%llu paired=%llu pair_fallback=%llu elided=%llu lookups=%llu\n",
-                perf[0],perf[1],perf[2],perf[3],perf[4],perf[5],elided[0],elided[1]);
+            if(perf[0]|perf[1]|perf[2]|perf[3]|perf[4]|perf[5]|elided[0]|elided[1]){
+                b2l_early_trace("B2L EMU PERF: samples=%llu wrapper_ns=%llu vm_ns=%llu hash_ns=%llu paired=%llu pair_fallback=%llu elided=%llu lookups=%llu\n",
+                    perf[0],perf[1],perf[2],perf[3],perf[4],perf[5],elided[0],elided[1]);
+            }
             b2l_diag_progress();
             uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
             unsigned cpu=0;uint64_t mhz=b2l_cpu_mhz_sample(&cpu);
@@ -527,9 +538,9 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             absolutetime_to_nanoseconds(swaps[1],&gap_ns);
             absolutetime_to_nanoseconds(swaps[5],&copy_total_ns);
             absolutetime_to_nanoseconds(swaps[6],&copy_max_ns);
-            int32_t temps[4];uint32_t sent[3];b2l_acpm_dvfs_snapshot(temps,sent);
-            b2l_early_trace("B2L FRAMES: swaps=%llu max_gap_ms=%llu gaps_over_2s=%llu temps=%d/%d/%d/%d sent_mhz=%u/%u/%u copies=%llu copy_total_ms=%llu copy_max_ms=%llu\n",
-                swaps[0],gap_ns/1000000,swaps[2],temps[0],temps[1],temps[2],temps[3],sent[0]/1000,sent[1]/1000,sent[2]/1000,swaps[4],copy_total_ns/1000000,copy_max_ns/1000000);
+            /* (round 136: without temps= and sent_mhz=, -1 and 0 since the clocks moved to B2L ACPM's own line) */
+            b2l_early_trace("B2L FRAMES: swaps=%llu max_gap_ms=%llu gaps_over_2s=%llu copies=%llu copy_total_ms=%llu copy_max_ms=%llu\n",
+                swaps[0],gap_ns/1000000,swaps[2],swaps[4],copy_total_ns/1000000,copy_max_ns/1000000);
             b2l_iokit_busy_report();
             b2l_cputop_report();
             b2l_pcs_report();
@@ -548,6 +559,7 @@ int b2l_log_start(const struct b2l_log_sink*sink)
     thread_t worker; kern_return_t kr=kernel_thread_start(b2l_log_worker,0,&worker);
     if(kr!=KERN_SUCCESS){disk_writer.active=0;__atomic_store_n(&start_state,0,__ATOMIC_RELEASE);return (int)kr;}
     thread_deallocate(worker);__atomic_store_n(&start_state,2,__ATOMIC_RELEASE);
+    int pcs=0;(void)PE_parse_boot_argn("b2l_pcs",&pcs,sizeof(pcs));__atomic_store_n(&b2l_pcs_on,pcs!=0,__ATOMIC_RELAXED);
     thread_t sampler;if(kernel_thread_start(b2l_stack_thread,0,&sampler)==KERN_SUCCESS)thread_deallocate(sampler);
     return 0;
 }

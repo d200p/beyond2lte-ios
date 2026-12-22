@@ -63,12 +63,17 @@ int b2l_net_attach_wireless(const uint8_t address[6]);
 void b2l_net_link(int up);
 void b2l_net_input(const uint8_t *frame, unsigned length);
 unsigned b2l_net_dequeue(uint8_t *frame, unsigned room);
+unsigned b2l_net_waiting(void);
 void b2l_net_report(void);
 
 #define B2L_NET_FRAME_MAX       (ETHER_HDR_LEN + ETHERMTU)      /* 1514: no VLAN tag, no jumbo frame */
 /* Round 117 (boot 116): 64 filled while a video came in (500,000 frames in two minutes) and 29,907 of the
  * phone's frames, TCP acknowledgements mostly, were dropped here; 256 holds such bursts (390 KB). */
-#define B2L_NET_QUEUE           256u
+/* Round 136 (boot 139): 256 filled again. While 565 MB came in within a minute the radio's thread took about 630
+ * frames a second from here and the stack gave it about 930: 18,212 of the phone's frames were dropped in that
+ * minute, and whatever else the phone meant to send then went with them. 1024 (1.5 MB) holds a second of that;
+ * why the thread takes so few is counted there now (b2l_wifi_diag.c, "sending:"), and here what a drop was for. */
+#define B2L_NET_QUEUE           1024u
 
 static LCK_GRP_DECLARE(b2l_net_lck_grp, "b2l-net");
 static LCK_MTX_DECLARE(b2l_net_lock, &b2l_net_lck_grp);
@@ -81,6 +86,9 @@ static int b2l_net_wireless;            /* mode 26: en0 is shown as Wi-Fi and an
 static uint8_t b2l_net_frames[B2L_NET_QUEUE][B2L_NET_FRAME_MAX];
 static uint16_t b2l_net_lengths[B2L_NET_QUEUE];
 static unsigned b2l_net_head, b2l_net_count;
+/* Round 136: why a frame was dropped (the link down, the queue full, or its size or its copy), and the most that waited. */
+static uint64_t b2l_net_drop_down, b2l_net_drop_full, b2l_net_drop_other;
+static unsigned b2l_net_deepest;
 
 /* What went through, by kind. Counted when a frame is queued (out) or handed up (in). */
 static struct b2l_net_counts {
@@ -231,10 +239,20 @@ b2l_net_output(ifnet_t ifp, mbuf_t packet)
 			b2l_net_kind(&b2l_net_kinds_out, b2l_net_frames[slot], length);
 			say = b2l_net_trace_note(b2l_net_frames[slot], length, 1);
 			queued = 1;
+			if (b2l_net_count > b2l_net_deepest) {
+				b2l_net_deepest = b2l_net_count;
+			}
 		}
 	}
 	if (!queued) {
 		b2l_net_out.dropped++;
+		if (!b2l_net_up) {
+			b2l_net_drop_down++;
+		} else if (b2l_net_count >= B2L_NET_QUEUE) {
+			b2l_net_drop_full++;
+		} else {
+			b2l_net_drop_other++;
+		}
 	}
 	lck_mtx_unlock(&b2l_net_lock);
 	if (say) {
@@ -247,6 +265,16 @@ b2l_net_output(ifnet_t ifp, mbuf_t packet)
 	}
 	mbuf_freem(packet);
 	return 0;
+}
+
+/* How many frames wait for the network. */
+unsigned
+b2l_net_waiting(void)
+{
+	lck_mtx_lock(&b2l_net_lock);
+	const unsigned waiting = b2l_net_count;
+	lck_mtx_unlock(&b2l_net_lock);
+	return waiting;
 }
 
 /* The next frame for the network, copied into `frame`: its length, or 0 when none waits. */
@@ -442,6 +470,7 @@ b2l_net_link(int up)
 	b2l_net_up = up != 0;
 	if (!up) {
 		b2l_net_out.dropped += b2l_net_count;   /* what waited goes nowhere */
+		b2l_net_drop_down += b2l_net_count;
 		b2l_net_head = b2l_net_count = 0;
 	} else {
 		/* round 135: this link's own counts by kind */
@@ -560,6 +589,8 @@ void
 b2l_net_report(void)
 {
 	struct b2l_net_counts out, in;
+	uint64_t drop_down, drop_full, drop_other;
+	unsigned deepest;
 	static struct b2l_net_kinds kinds[2];   /* (only the radio's thread reports) */
 	static char opened[2][96], udp[2][96];
 	static unsigned told_link, told;
@@ -577,6 +608,10 @@ b2l_net_report(void)
 	kinds[1] = b2l_net_kinds_out;
 	links = b2l_net_links;
 	up = b2l_net_up;
+	drop_down = b2l_net_drop_down;
+	drop_full = b2l_net_drop_full;
+	drop_other = b2l_net_drop_other;
+	deepest = b2l_net_deepest;
 	lck_mtx_unlock(&b2l_net_lock);
 	/* Round 135: the link's own frames by kind, what came first. "Opened": a connection asked for (TCP SYN);
 	 * "accepted": the yes to one (SYN with ACK); "refused": a reset. So a car that asks for the phone's CarPlay
@@ -603,4 +638,9 @@ b2l_net_report(void)
 	    out.frames, out.bytes, out.dropped, out.arp, out.ipv4, out.ipv6, out.other, out.dhcp, out.dns, out.tcp_open,
 	    in.frames, in.bytes, in.dropped, in.arp, in.ipv4, in.ipv6, in.other, in.dhcp, in.dns,
 	    b2l_net_addresses(AF_INET), b2l_net_addresses(AF_INET6));
+	if (out.dropped != 0) {         /* round 136 */
+		b2l_diag_record("B2L NET: en0 out drops: %llu with the link down, %llu with the queue full, %llu for their size or "
+		    "copy; the queue holds %u, the most that waited %u\n", drop_down, drop_full, drop_other, B2L_NET_QUEUE,
+		    deepest);
+	}
 }

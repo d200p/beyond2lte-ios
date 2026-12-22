@@ -20,7 +20,11 @@
  * cameracaptured ran without a library before round 126: when it starts four
  * times in a row within 30 s of each other with the library, the library is
  * left out until the next boot (b2l_device_guard_allows). videocodecd, which
- * decodes every video of the phone, has the same guard, of its own. */
+ * decodes every video of the phone, has the same guard, of its own.
+ * audiomxd (round 136) is given nothing here, only counted by the same guard: iOS's
+ * haptic server lives in it, and when it keeps starting again the kernel stops
+ * telling iOS of a vibration motor (bsd/dev/b2l_haptic.c), so that the phone
+ * keeps its sound. */
 #ifndef B2L_EXEC_DEVICES_H
 #define B2L_EXEC_DEVICES_H
 #include "b2l_device_paths.h"
@@ -30,6 +34,7 @@ extern int b2l_cam_is_ready(void);
 extern const char b2l_cam_setting[];
 extern int b2l_vtenc_is_ready(void);
 extern const char b2l_vtenc_setting[];
+extern void b2l_haptic_audio_restarts(void);
 #define B2L_BT_TRANSPORT "BT_HCI_TRANSPORT=H4:POSIX:com.b2l.bluetooth,115200"
 #define B2L_BT_BAUDRATE  "BT_BAUDRATE=115200"
 #ifndef B2L_EXEC_DEVICES_HOST
@@ -72,6 +77,14 @@ b2l_exec_devices(struct image_params *imgp, int pointer_size)
 	static int traced;
 	if (pointer_size != 8) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+	if (!strcmp(path, "/usr/libexec/audiomxd")) {
+		static struct b2l_device_guard guard;
+		if (!b2l_device_guard_allows(&guard, b2l_exec_devices_seconds()) && guard.off == 1) {
+			guard.off = 2;
+			b2l_haptic_audio_restarts();
+		}
+		return 0;
+	}
 	int which = b2l_device_path(path), error = 0;
 	if (which == B2L_DEVICE_BLUETOOTHD || which == B2L_DEVICE_BLUETOOL) {
 		if (!b2l_bt_tool_is_ready()) return 0;

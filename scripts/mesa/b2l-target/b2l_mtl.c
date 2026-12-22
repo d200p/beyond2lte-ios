@@ -72,6 +72,7 @@
 #include "b2l_ycc.h"
 #include "b2l_pass_clock.h"
 #include "b2l_written.h"
+#include "b2l_turn.h"
 
 #define B2L_EXPORT __attribute__((visibility("default")))
 
@@ -331,6 +332,19 @@ struct b2l_mtl_device {
 		struct b2l_mtl_render_pipeline *pipeline;      /* held */
 	} pipelines[256];
 	unsigned pipeline_next, pipeline_hits;
+	/* Round 136 (b2l_turn.h): the pictures of turned textures, and whether this command buffer drew into them.
+	 * Not held: a texture leaves the list when it goes. Core Animation makes one for each swap surface. */
+	struct turned_texture {
+		struct b2l_mtl_texture *picture;        /* NULL: a free entry */
+		bool drawn;
+	} turned[16];
+	unsigned turned_count;
+	struct turn_pipeline {
+		uint32_t turn, across, down;
+		struct b2l_mtl_render_pipeline *pipeline;
+	} turn_pipelines[8];
+	unsigned turn_pipeline_next, turned_written;
+	void *turn_vs;
 };
 
 static struct b2l_mtl_device *the_device;
@@ -1091,6 +1105,10 @@ struct b2l_mtl_texture {
 	uint64_t born_us;
 	struct b2l_mtl_texture *census_prev, *census_next;
 	char label[40];                 /* round 121: Core Animation's name for it, under census_lock */
+	/* Round 136 (b2l_turn.h): a texture asked for with a rotation: this one is the picture as the caller draws
+	 * it, turn_into (held) the texture over the surface, written from it at the end of a command buffer. A view
+	 * of the picture holds it (turn_root), so that what is drawn through the view gets there too. */
+	struct b2l_mtl_texture *turn_into, *turn_root;
 };
 
 static void
@@ -1147,6 +1165,19 @@ written_forget(struct b2l_mtl_texture *t)
 	}
 }
 
+/* Round 136: a turned texture's picture goes. Under dev->lock. */
+static void
+turned_forget(struct b2l_mtl_texture *t)
+{
+	for (unsigned i = 0; t->turn_into != NULL && i < ARRAY_SIZE(t->dev->turned); i++) {
+		if (t->dev->turned[i].picture == t) {
+			t->dev->turned[i].picture = NULL;
+			t->dev->turned[i].drawn = false;
+			t->dev->turned_count--;
+		}
+	}
+}
+
 static void
 texture_destroy(void *self)
 {
@@ -1155,6 +1186,7 @@ texture_destroy(void *self)
 		census_texture(t, false);
 	}
 	pthread_mutex_lock(&t->dev->lock);
+	turned_forget(t);
 	pipe_sampler_view_reference(&t->view, NULL);
 	pipe_resource_reference(&t->res, NULL);
 	pthread_mutex_unlock(&t->dev->lock);
@@ -1168,6 +1200,8 @@ texture_destroy(void *self)
 		CFRelease(t->surface);
 	}
 	obj_unref(t->linear_buffer);    /* after the lock: a buffer takes it to go */
+	obj_unref(t->turn_into);
+	obj_unref(t->turn_root);
 	free(t->linear_copy);
 	written_forget(t);
 	free(t);
@@ -1881,10 +1915,16 @@ texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *de
 	return t;
 }
 
-/* M4: a pass draws into a shadow: from now on it is newer than its surface. */
+/* M4: a pass draws into a shadow: from now on it is newer than its surface.
+ * Round 136: or into the picture of a turned texture, which its surface takes at the end (turned_write). */
 static void
 shadow_drawn(struct b2l_mtl_device *dev, const struct pipe_resource *res)
 {
+	for (unsigned i = 0; dev->turned_count != 0 && i < ARRAY_SIZE(dev->turned); i++) {
+		if (dev->turned[i].picture != NULL && dev->turned[i].picture->res == res) {
+			dev->turned[i].drawn = true;
+		}
+	}
 	if (dev->shadow_made == 0) {
 		return;
 	}
@@ -1985,11 +2025,89 @@ texture_ycc(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc,
 	    why, why_size);
 }
 
+/*
+ * Round 136 (b2l_turn.h): a texture over a surface with a rotation, as two:
+ * the picture, of the asked shape in memory of its own, which is what the
+ * caller draws into, samples and copies; and the texture over the surface,
+ * unturned, which turned_write fills from it.
+ */
+static struct b2l_mtl_texture *texture_from_iosurface(struct b2l_mtl_device *dev,
+    const struct b2l_mtl_texture_desc *desc, void *iosurface, uint32_t plane, char *why, size_t why_size);
+
+static struct b2l_mtl_texture *
+texture_turned(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, IOSurfaceRef surface,
+    uint32_t plane, char *why, size_t why_size)
+{
+	uint32_t across, down;
+	const size_t planes = surface != NULL ? IOSurfaceGetPlaneCount(surface) : 0;
+	if (surface == NULL || !b2l_turn_surface(desc->rotation, desc->width, desc->height, &across, &down) ||
+	    desc->type != 2 || desc->mip_levels > 1 || desc->array_length > 1 || desc->sample_count > 1 || plane >= MAX2(planes, 1)) {
+		say(why, why_size, "rotation %u of a texture of type %u, %ux%u, %u levels, %u slices, %u samples", desc->rotation,
+		    desc->type, desc->width, desc->height, desc->mip_levels, desc->array_length, desc->sample_count);
+		return NULL;
+	}
+	const size_t sw = planes != 0 ? IOSurfaceGetWidthOfPlane(surface, plane) : IOSurfaceGetWidth(surface);
+	const size_t sh = planes != 0 ? IOSurfaceGetHeightOfPlane(surface, plane) : IOSurfaceGetHeight(surface);
+	const size_t stride = planes != 0 ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
+	if (across > sw || down > sh || stride % 64 != 0) {
+		say(why, why_size, "rotation %u: %ux%u lies over %ux%u pixels, the surface has %zux%zu, rows of %zu bytes",
+		    desc->rotation, desc->width, desc->height, across, down, sw, sh, stride);
+		return NULL;
+	}
+	struct b2l_mtl_texture_desc flat = *desc, shape = *desc;
+	flat.rotation = shape.rotation = 0;
+	flat.width = across;
+	flat.height = down;
+	flat.swizzle = 0;
+	flat.usage = shape.usage = desc->usage | 5;     /* drawn into; and the picture is read */
+	struct b2l_mtl_texture *into = texture_from_iosurface(dev, &flat, surface, plane, why, why_size);
+	struct b2l_mtl_texture *t = into != NULL ? texture_new(dev, &shape, why, why_size) : NULL;
+	if (t == NULL || t->format != into->format) {
+		if (t != NULL) {
+			say(why, why_size, "rotation %u: the picture is %s, the surface %s", desc->rotation,
+			    util_format_short_name(t->format), util_format_short_name(into->format));
+		}
+		obj_unref(t);
+		obj_unref(into);
+		return NULL;
+	}
+	t->desc = *desc;
+	t->surface = (IOSurfaceRef)CFRetain(surface);
+	pthread_mutex_lock(&dev->lock);
+	unsigned at = 0;
+	while (at < ARRAY_SIZE(dev->turned) && dev->turned[at].picture != NULL) {
+		at++;
+	}
+	if (at < ARRAY_SIZE(dev->turned)) {
+		t->turn_into = into;
+		dev->turned[at].picture = t;
+		dev->turned[at].drawn = false;
+		dev->turned_count++;
+	}
+	pthread_mutex_unlock(&dev->lock);
+	if (t->turn_into == NULL) {
+		say(why, why_size, "rotation %u: %u turned textures already", desc->rotation, (unsigned)ARRAY_SIZE(dev->turned));
+		obj_unref(t);
+		obj_unref(into);
+		return NULL;
+	}
+	static unsigned said;
+	if (p_atomic_inc_return(&said) <= 12) {
+		b2l_drm_note("mtl: a turned texture: %ux%u %s, rotation %u, over surface %u (%zux%zu, rows of %zu bytes)",
+		    desc->width, desc->height, util_format_short_name(t->format), desc->rotation, IOSurfaceGetID(surface), sw, sh,
+		    stride);
+	}
+	return t;
+}
+
 static struct b2l_mtl_texture *
 texture_from_iosurface(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc, void *iosurface,
     uint32_t plane, char *why, size_t why_size)
 {
 	IOSurfaceRef surface = iosurface;
+	if (desc->rotation != 0) {
+		return texture_turned(dev, desc, surface, plane, why, why_size);
+	}
 	struct pipe_resource templat;
 	struct b2l_ycc ycc;
 	memset(&ycc, 0, sizeof(ycc));
@@ -2155,6 +2273,7 @@ texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t typ
 	if (base->surface != NULL) {
 		t->surface = (IOSurfaceRef)CFRetain(base->surface);
 	}
+	t->turn_root = obj_ref(base->turn_into != NULL ? base : base->turn_root);       /* round 136 */
 	t->first_level = base->first_level + first_level;
 	t->levels = levels;
 	t->first_layer = is3d ? 0 : base->first_layer + first_slice;
@@ -4062,6 +4181,76 @@ count_intrinsics(nir_shader *nir, nir_intrinsic_op op)
 	return n;
 }
 
+/*
+ * Round 136 (boot 139): where a scratch load is left after the forwarding,
+ * every store stayed. Core Animation's variants that blend in the shader keep
+ * one load of two and with it all 124 stores of constants ("1 of 2 loads
+ * forwarded, 0 stores dropped, 152 -> 152 bytes"): 124 writes to memory for
+ * each pixel of a layer. Scratch is a shader's own memory and only its loads
+ * read it, so a store none of whose bytes any load reads does nothing: with
+ * every load left at a constant offset, those stores go. A load at an offset
+ * that is not a constant could read anything, and then all stay. Returns how
+ * many were dropped.
+ */
+static unsigned
+drop_unread_scratch_stores(nir_shader *nir, unsigned size)
+{
+	uint8_t *read = calloc(size, 1);
+	if (read == NULL) {
+		return 0;
+	}
+	bool wild = false;
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				if (instr->type != nir_instr_type_intrinsic ||
+				    nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_load_scratch) {
+					continue;
+				}
+				nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+				const unsigned bytes = in->def.bit_size / 8 * in->def.num_components;
+				unsigned off;
+				if (in->def.bit_size < 8 || !scratch_offset(in->src[0], size, bytes, &off)) {
+					wild = true;
+				} else {
+					memset(read + off, 1, bytes);
+				}
+			}
+		}
+	}
+	unsigned dropped = 0;
+	if (!wild) {
+		nir_foreach_function_impl(impl, nir) {
+			nir_foreach_block(block, impl) {
+				nir_foreach_instr_safe(instr, block) {
+					if (instr->type != nir_instr_type_intrinsic ||
+					    nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_scratch) {
+						continue;
+					}
+					nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+					const nir_def *v = in->src[0].ssa;
+					const unsigned bytes = v->bit_size / 8 * v->num_components;
+					unsigned off;
+					if (v->bit_size < 8 || !scratch_offset(in->src[1], size, bytes, &off)) {
+						continue;
+					}
+					bool used = false;
+					for (unsigned k = 0; !used && k < bytes; k++) {
+						used = read[off + k] != 0;
+					}
+					if (!used) {
+						nir_instr_remove(instr);
+						dropped++;
+					}
+				}
+			}
+			nir_metadata_preserve(impl, nir_metadata_control_flow);
+		}
+	}
+	free(read);
+	return dropped;
+}
+
 static void
 forward_scratch(nir_shader *nir, struct scratch_fold *r)
 {
@@ -4166,10 +4355,7 @@ forward_scratch(nir_shader *nir, struct scratch_fold *r)
 	free(value);
 	free(known);
 	free(later);
-	if (r->forwarded == 0) {
-		return;
-	}
-	bool progress = true;
+	bool progress = r->forwarded != 0;
 	for (unsigned i = 0; progress && i < 16; i++) {
 		progress = false;
 		progress |= nir_copy_prop(nir);
@@ -4178,6 +4364,16 @@ forward_scratch(nir_shader *nir, struct scratch_fold *r)
 		progress |= nir_opt_dce(nir);
 		progress |= nir_opt_dead_cf(nir);
 		progress |= nir_opt_cse(nir);
+	}
+	if (count_intrinsics(nir, nir_intrinsic_load_scratch) != 0) {
+		/* round 136: the stores no load left reads */
+		r->stores_dropped = drop_unread_scratch_stores(nir, size);
+		if (r->stores_dropped != 0) {
+			nir_opt_dce(nir);
+		}
+	}
+	if (r->forwarded == 0) {
+		return;
 	}
 	if (count_intrinsics(nir, nir_intrinsic_load_scratch) == 0) {
 		nir_foreach_function_impl(fi, nir) {
@@ -7036,6 +7232,141 @@ pass_timing_done(struct pass_timing *t, uint64_t encode_us)
 	b2l_pass_clock_table_done(&pass_clock);
 }
 
+/*
+ * Round 136 (b2l_turn.h): the pipeline that writes a picture, turned, over
+ * across x down pixels of a surface: one triangle over all of it, whose
+ * fragments read the picture's pixel for their place, no filter and no
+ * coordinate between 0 and 1. The pixel's place is arithmetic on the numbers
+ * of the shape, which are in the shader: another shape is another pipeline,
+ * and there is one for a phone's screen. Under dev->lock; NULL: not made.
+ */
+static struct b2l_mtl_render_pipeline *
+turn_pipeline(struct b2l_mtl_device *dev, uint32_t turn, uint32_t across, uint32_t down)
+{
+	for (unsigned i = 0; i < ARRAY_SIZE(dev->turn_pipelines); i++) {
+		const struct turn_pipeline *have = &dev->turn_pipelines[i];
+		if (have->pipeline != NULL && have->turn == turn && have->across == across && have->down == down) {
+			return have->pipeline;
+		}
+	}
+	struct b2l_turn_map map;
+	if (!b2l_turn_map(turn, across, down, &map)) {
+		return NULL;
+	}
+	struct pipe_context *pipe = dev->pipe;
+	struct pipe_shader_state state;
+	const uint64_t t0 = now_us();
+	if (dev->turn_vs == NULL) {
+		nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, dev->nir_options, "b2l-turn-vertex");
+		nir_def *id = nir_load_vertex_id(&b);
+		/* (-1, 1) (3, 1) (-1, -3) */
+		nir_def *x = nir_i2f32(&b, nir_iadd_imm(&b, nir_iand_imm(&b, nir_ishl_imm(&b, id, 2), 4), -1));
+		nir_def *y = nir_i2f32(&b, nir_isub(&b, nir_imm_int(&b, 1), nir_iand_imm(&b, nir_ishl_imm(&b, id, 1), 4)));
+		nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "position");
+		out->data.location = VARYING_SLOT_POS;
+		nir_store_var(&b, out, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+		prepare_for_gallium(b.shader);
+		b.shader->info.separate_shader = true;
+		memset(&state, 0, sizeof(state));
+		state.type = PIPE_SHADER_IR_NIR;
+		state.ir.nir = b.shader;        /* the driver's from here */
+		dev->turn_vs = pipe->create_vs_state(pipe, &state);
+	}
+	nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, dev->nir_options, "b2l-turn-%u-%ux%u", turn,
+	    across, down);
+	nir_def *at = nir_f2i32(&b, nir_load_frag_coord(&b));   /* the centre of a pixel: its number and a half */
+	nir_def *sx = nir_channel(&b, at, 0), *sy = nir_channel(&b, at, 1);
+	nir_def *from[2];
+	for (unsigned c = 0; c < 2; c++) {
+		const int32_t *m = c == 0 ? map.x : map.y;
+		from[c] = nir_iadd_imm(&b, nir_iadd(&b, nir_imul_imm(&b, sx, m[0]), nir_imul_imm(&b, sy, m[1])), m[2]);
+	}
+	nir_tex_instr *fetch = nir_tex_instr_create(b.shader, 2);
+	fetch->op = nir_texop_txf;
+	fetch->sampler_dim = GLSL_SAMPLER_DIM_2D;
+	fetch->dest_type = nir_type_float32;
+	fetch->coord_components = 2;
+	fetch->texture_index = fetch->sampler_index = 0;
+	fetch->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord, .src = nir_src_for_ssa(nir_vec2(&b, from[0], from[1])) };
+	fetch->src[1] = (nir_tex_src){ .src_type = nir_tex_src_lod, .src = nir_src_for_ssa(nir_imm_int(&b, 0)) };
+	nir_def_init(&fetch->instr, &fetch->def, 4, 32);
+	nir_builder_instr_insert(&b, &fetch->instr);
+	nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+	out->data.location = FRAG_RESULT_DATA0;
+	nir_store_var(&b, out, &fetch->def, 0xf);
+	b.shader->info.num_textures = 1;
+	BITSET_SET(b.shader->info.textures_used, 0);
+	BITSET_SET(b.shader->info.samplers_used, 0);
+	prepare_for_gallium(b.shader);
+	b.shader->info.separate_shader = true;
+	memset(&state, 0, sizeof(state));
+	state.type = PIPE_SHADER_IR_NIR;
+	state.ir.nir = b.shader;
+	void *fs = pipe->create_fs_state(pipe, &state);
+	struct b2l_mtl_render_pipeline *p = calloc(1, sizeof(*p));
+	const bool made = p != NULL && fs != NULL && dev->turn_vs != NULL;
+	b2l_drm_note("mtl: the pipeline that turns a picture (rotation %u over %ux%u): %s, %llu ms", turn, across, down,
+	    made ? "made" : "NOT made, the surface stays as it is", (unsigned long long)((now_us() - t0) / 1000));
+	if (!made) {
+		if (fs != NULL) {
+			pipe->delete_fs_state(pipe, fs);
+		}
+		free(p);
+		return NULL;
+	}
+	p->dev = dev;                   /* no object of Metal's: never given out, kept for good */
+	p->vs = dev->turn_vs;
+	p->fs = fs;
+	p->blend = dev->default_blend;
+	p->zero_slot = -1;
+	p->desc.rasterization = true;
+	p->bind[B2L_MTL_FRAGMENT].texture_mask = p->bind[B2L_MTL_FRAGMENT].sampler_mask = 1;
+	struct turn_pipeline *slot = &dev->turn_pipelines[dev->turn_pipeline_next++ % ARRAY_SIZE(dev->turn_pipelines)];
+	if (slot->pipeline != NULL) {
+		unbind_all(dev);
+		pipe->delete_fs_state(pipe, slot->pipeline->fs);
+		free(slot->pipeline);
+	}
+	*slot = (struct turn_pipeline){ turn, across, down, p };
+	return p;
+}
+
+/* Round 136: the pictures this command buffer drew into, turned, into their surfaces. Before the wait for the GPU:
+ * the display takes the surface once the command buffer is done. */
+static void
+turned_write(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, char *why, size_t why_size)
+{
+	struct b2l_mtl_device *dev = cb->dev;
+	for (unsigned i = 0; dev->turned_count != 0 && i < ARRAY_SIZE(dev->turned); i++) {
+		struct b2l_mtl_texture *picture = dev->turned[i].picture;
+		if (picture == NULL || !dev->turned[i].drawn) {
+			continue;
+		}
+		dev->turned[i].drawn = false;
+		struct b2l_mtl_texture *into = picture->turn_into;
+		struct b2l_mtl_render_pipeline *p = turn_pipeline(dev, picture->desc.rotation, into->res->width0,
+		    into->res->height0);
+		if (p == NULL) {
+			say(why, why_size, "a turned texture without its pipeline");
+			continue;
+		}
+		struct b2l_mtl_pass_desc pass;
+		memset(&pass, 0, sizeof(pass));
+		pass.color[0].texture = into;           /* load 0: every pixel is written */
+		pass.color[0].store = 1;
+		exec_pass_begin(cb, st, &pass, why, why_size);
+		st->pipeline = p;
+		st->textures[B2L_MTL_FRAGMENT][0] = picture;
+		const struct b2l_mtl_draw draw = { .primitive = 3, .count = 3, .instances = 1 };
+		exec_draw(dev, st, &draw, why, why_size);
+		st->in_pass = false;
+		if (dev->turned_written++ == 0) {
+			b2l_drm_note("mtl: the first turned picture is on its surface's way (%ux%u, rotation %u)",
+			    picture->res->width0, picture->res->height0, picture->desc.rotation);
+		}
+	}
+}
+
 static int
 cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t why_size)
 {
@@ -7228,6 +7559,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			break;
 		}
 	}
+	turned_write(cb, st, first[0] == 0 ? first : NULL, sizeof(first));
 	const uint64_t t_wait = now_us();
 	settle(dev);
 	/* round 131: a timed command buffer's waits at its passes are waits, not encoding */
@@ -7349,5 +7681,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 and 9 changed a structure */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure */
 }

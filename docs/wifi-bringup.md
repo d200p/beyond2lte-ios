@@ -1954,3 +1954,33 @@ No name or passphrase appears in the log.
   firmware's, the radio given to iOS, each scan answered, each join asked
   and ended. en0's report has two more lines for each link
   (`b2l_net_kinds.h`), the first after 15 s of a link.
+
+### Round 136: en0's queue, and why frames wait
+
+Boot 139 dropped 23,086 of the phone's own frames, 18,212 of them in one
+minute while 565 MB came in: the stack offered about 930 frames a second and
+the radio's thread took about 630. The queue is 1024 frames now (256 before),
+a drop is counted by its cause (the link down, the queue full, the frame's
+size or its copy) with the most that ever waited, and the thread says with
+each report how many passes it made, the longest of them, the most frames it
+sent in one, and how often frames were left waiting for the chip's fill or
+for a slot still out. Not changed: the answers to the apple80211 requests
+wifid has refused (country code, rate, PHY mode, noise, MCS, power save):
+they need new questions to the firmware and the link works without them.
+
+### Round 136, second part: the display off
+
+The service loop looked at the rings every 2 ms while frames moved and
+every 10 ms when none did: a hundred wake-ups a second with the phone lying
+there dark. With the display off and nothing moving for 100 ms it now looks
+every 50 ms (`b2l_wifi_dark_ms`: 0 to 10 leaves it as it was, 200 at most);
+the first frame in either direction brings the 2 ms back. A frame that
+arrives in the dark waits 50 ms at most.
+
+The radio's own power saving stays off (`WLC_SET_PM` 0, since round 115).
+With it on the firmware asks the host, through the device-to-host mailbox,
+to let the bus go to deep sleep and waits for the host's answer; this
+driver polls the rings and does not read that mailbox, which fits the drops
+with the display off that round 115 ended by turning the saving off. It
+needs the mailbox's request and acknowledgement first: a piece of work of
+its own.

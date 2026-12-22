@@ -135,6 +135,9 @@ uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count) {
 static uint32_t vol_below = 99, vol_muted = 99;
 void b2l_audio_volume_set(uint32_t below, uint32_t muted);
 void b2l_audio_volume_set(uint32_t below, uint32_t muted) { vol_below = below; vol_muted = muted; }
+static int video_inits; void b2l_mfc_init(void); void b2l_mfc_init(void) { video_inits++; }
+static int sensor_inits; void b2l_shub_init(void); void b2l_shub_init(void) { sensor_inits++; }
+static int motor_inits; void b2l_haptic_init(void); void b2l_haptic_init(void) { motor_inits++; }
 static uint32_t torch_level = 99; static int torch_result;
 int b2l_torch_set(uint32_t permille);
 int b2l_torch_set(uint32_t permille) { torch_level = permille; return torch_result; }
@@ -181,15 +184,15 @@ int main(void) {
 #if SCENARIO == 1
  arg_cam = 0; arg_audio = 0;
  b2l_hakios_seed(&context);
- assert(!majors && !node_count && !made_count && !publish_count && lines == 1);
+ assert(!majors && !node_count && !made_count && !publish_count && lines == 1 && video_inits == 1 && sensor_inits == 1 && !motor_inits);
 #elif SCENARIO == 3
  fail_directory = 2;
  b2l_hakios_seed(&context);
- assert(node_count == 3 && made_count == 2 && !publish_count && !syncs && table("hakios-audio"));
+ assert(node_count == 3 && made_count == 2 && !publish_count && !syncs && table("hakios-audio") && video_inits == 1 && sensor_inits == 1 && motor_inits == 1);
 #else
  b2l_hakios_seed(&context);
  b2l_hakios_seed(&context);                                   /* once only */
- assert(majors == 3 && node_count == 3 && table("hakios-torch") && table("hakios-camera") && table("hakios-audio"));
+ assert(video_inits == 1 && majors == 3 && node_count == 3 && table("hakios-torch") && table("hakios-camera") && table("hakios-audio"));
  const struct k_cdevsw *audio = table("hakios-audio"), *torch = table("hakios-torch"), *camera = table("hakios-camera");
  assert(audio != torch && torch != camera && !audio->d_open(0, 0, 0, NULL) && !audio->d_close(0, 0, 0, NULL));
  char current[64]; memset(current, 'x', sizeof current);

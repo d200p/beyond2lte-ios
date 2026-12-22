@@ -202,6 +202,7 @@ AppleCLCD::aorWrite(uint32_t aor, bool verify)
 		b2l_diag_record("B2L BACKLIGHT: AOR %04x %s (read back %04x)\n", aor, sent ? "does not read back" : "not sent", back);
 		return -1;
 	}
+	b2l_shub_panel(aor);            /* the light sensor sits under the panel */
 	return 1;
 }
 

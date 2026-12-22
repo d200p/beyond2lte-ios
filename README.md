@@ -21,7 +21,7 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-20**, kernel build 122 on the phone. What is said to work
+**State on 2026-12-22**, kernel build 128 on the phone. What is said to work
 was seen by the owner on this S10.
 
 | | State | Limits |
@@ -30,11 +30,12 @@ was seen by the owner on this S10.
 | Graphics | iOS draws with Metal on the Mali-G76: this project's Metal layer over Mesa's Panfrost, with Apple's AIR shaders translated to NIR. Lock screen, Home, apps, widgets and the map in Maps are drawn, and the last boot had no GPU fault. See [Metal on Panfrost](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/metal-on-panfrost.md) and [Mesa](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/mesa-panfrost.md). | Glitches in some animations. A frame of the compositor costs 40 to 60 ms of GPU time while something moves, so motion is jerky. Labels in Maps come out wrong. Video in Safari is black above 144p. |
 | Wi-Fi | BCM4375 over PCIe with the vendor's firmware: iOS scans, joins a WPA2 network with its passphrase and has Internet. See [Wi-Fi](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/wifi-bringup.md). | Slow to come up. Many of iOS's requests to the driver are still refused (statistics, power states). |
 | Bluetooth | BCM4375 over the UART with the vendor's firmware: it is in Settings and another phone can pair. See [Bluetooth](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/bluetooth-bringup.md). | No audio or data profile tried. Its button in Control Centre is unreliable. |
-| Audio | Sound plays from the speaker (CS47L93 codec, CS35L40 amplifiers). See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). | Thin sound. The amplifiers' protection firmware is not loaded. No microphones. |
+| Audio | Sound plays from both speakers (CS35L40 amplifiers). See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). | Thin sound. The amplifiers' protection firmware is not loaded. No microphones. |
 | Touch, buttons, brightness, torch | Work. See [brightness](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/brightness-bringup.md) and [torch](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/torch-bringup.md). | |
 | USB | A serial console over USB gives the kernel's log live while iOS runs. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). | None of iOS's own USB functions (no Finder, no Xcode). |
 | CarPlay, wireless | iOS says the phone is CarPlay capable and the row is in Settings. The kernel service for the car's touch screen and buttons is written for the next build. See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | Never tried with a car. |
-| Not there | Cellular, GPS, the cameras' sensors, microphones, haptics, system sleep; the App Store and whatever needs FairPlay or activation. | |
+| Written, not run yet | Round 136: the [motion sensors](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sensors-bringup.md) with the interface turning, the [hardware video decoder](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/video-decoder.md), the [vibration motor](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md), the GPU's job interrupt. | Tested on the host only. |
+| Not there | Cellular, GPS, the cameras' sensors, microphones, system sleep; the App Store and whatever needs FairPlay or activation. | |
 
 Builds run on GitHub Actions: `mesa-panfrost.yml` builds Mesa for iOS, and
 `kernel-diagnostic.yml` runs the host tests, builds the kernel and packages the

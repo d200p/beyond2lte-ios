@@ -56,6 +56,7 @@ b2l_ext_issue_trace(proc_t process, const char *name, uint64_t type, uint64_t fl
     static unsigned samples[class_count + B2L_EXT_TYPES][2];
     unsigned slot = type == B2L_EXT_FILE ? (name ? b2l_ext_class(name) : 0) :
         class_count + (type < B2L_EXT_TYPES ? (unsigned)type : 0);
+    if (!error) return;         /* (round 136: only the ones refused are said) */
     if (__atomic_fetch_add(&samples[slot][error != 0], 1, __ATOMIC_RELAXED) >= 4) return;
     char text[96];
     size_t n = name ? strlen(name) : 0;
@@ -412,7 +413,7 @@ b2l_extension_syscall(proc_t process, int operation, user_addr_t argument)
     default: return ENOTSUP;
     }
     static unsigned samples[2][2];
-    if (__atomic_fetch_add(&samples[operation != 6][error != 0], 1, __ATOMIC_RELAXED) < 8)
+    if (error && __atomic_fetch_add(&samples[operation != 6][error != 0], 1, __ATOMIC_RELAXED) < 8)
         b2l_diag_record("B2L EXT RESULT: pid=%d op=%d error=%d\n", proc_pid(process), operation, error);
     return error;
 }

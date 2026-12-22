@@ -66,11 +66,12 @@ assert added.count("printf(") == 3
 header = (ROOT / "xnu-overlay/bsd/net/b2l_necp_rules.h").read_text()
 for name in ("b2l_necp_signing_is_alone", "b2l_necp_signing_matches", "b2l_necp_say"):
     assert header.count("\n" + name + "(") == 1 and name + "(" in added
-# its place: last, after round 133's patch, and the only other one on that file
+# its place: after round 133's patch, and the only other one on that file (round 136's 0084 to 0087 are on others)
 prepare = (ROOT / "scripts/prepare-xnu.sh").read_text()
-assert prepare.index('patches/0082-b2l-necp-platform-binaries.patch" \\\n') < prepare.index('patches/' + NAME + '"\n')
+assert prepare.index('patches/0082-b2l-necp-platform-binaries.patch" \\\n') < prepare.index('patches/' + NAME + '"')
 assert prepare.count(NAME) == 1
-assert not [p for p in (ROOT / "patches").glob("*.patch") if p.name > NAME]
+assert [p.name for p in (ROOT / "patches").glob("*.patch") if p.name > NAME] == ["0084-b2l-device-interrupts.patch", "0085-b2l-video-codec.patch",
+    "0086-b2l-vibration-motor.patch", "0087-b2l-sensor-hub.patch"]
 assert sorted(p.name for p in (ROOT / "patches").glob("*.patch") if "bsd/net/necp.c" in p.read_text()) == [
     "0082-b2l-necp-platform-binaries.patch", NAME]
 assert "python3 tests/test_necp_signing.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()

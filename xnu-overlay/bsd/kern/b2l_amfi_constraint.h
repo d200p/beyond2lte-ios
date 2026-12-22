@@ -144,13 +144,15 @@ b2l_amfi_constraint_trace(struct proc *process, int error, const uint8_t *bytes,
     static unsigned counts[2];
     unsigned *lines = &counts[error != 0];
     const char *what = !error ? "no match" : error == EINVAL ? "malformed" : "not understood";
-    if (__atomic_load_n(lines, __ATOMIC_RELAXED) >= 64) return;
+    /* (round 136: sixteen lines for the constraints that did not match, 64 as before for the ones not understood) */
+    const unsigned most = error ? 64u : 16u;
+    if (__atomic_load_n(lines, __ATOMIC_RELAXED) >= most) return;
     if (length > 384) length = 384;
     for (size_t done = 0; done < length; done += 48) {
         char text[97];
         size_t take = length - done < 48 ? length - done : 48;
         for (size_t i = 0; i < take; i++) snprintf(text + 2 * i, 3, "%02x", bytes[done + i]);
-        if (__atomic_fetch_add(lines, 1, __ATOMIC_RELAXED) >= 64) return;
+        if (__atomic_fetch_add(lines, 1, __ATOMIC_RELAXED) >= most) return;
         printf("B2L LWCR: pid=%d %s +%lu: %s\n", proc_pid(process), what, (unsigned long)done, text);
     }
 }
@@ -230,8 +232,9 @@ b2l_amfi_constraint_syscall(struct proc *process, int operation, user_addr_t arg
     /* The facts are the ones of the process that the token names. */
     bool same = target && proc_pidversion(target) == token.val[7];
     if (target) {
+        /* (round 136: the constraints that match are not said any more, 48 lines a boot that told nothing) */
         static unsigned verdicts[2];
-        if (!error && __atomic_fetch_add(&verdicts[match], 1, __ATOMIC_RELAXED) < 48) {
+        if (!error && !match && __atomic_fetch_add(&verdicts[match], 1, __ATOMIC_RELAXED) < 24) {
             printf("B2L LWCR: pid=%d asks about pid=%d (%s, category %lld): %s%s%s\n",
                 proc_pid(process), proc_pid(target),
                 facts.identity_length ? facts.identity : "no identifier", (long long)facts.category,

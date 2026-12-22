@@ -11,6 +11,12 @@ these sources by this repository's own workflow.
 | `userspace/hakios-audio/` | HakiOS's audio plug-in (oosexgang/hakios-xnu-kernel), with ios-b1lte's changes for this phone | APSL 2.0 (`LICENSE.APSL-2.0.txt` there) |
 | `userspace/camera27/` | Scion's camera library (Scion-Project/hackios-xnu-kernel), as ios-b1lte builds it | MIT, MIT-0 where a file says so (`NOTICE`, `LICENSE.MIT.txt` there) |
 
+| `xnu-overlay/bsd/dev/b2l_shub.c`, `bsd/dev/ssp/hakios.bcm_shub.h` | Scion-Project/scion-kernel at b5d1759, `drivers/input/ssp`, `drivers/soc/exynos/hakios.exynos_spi.c` (round 136) | APSL 2.0 (the text: `userspace/hakios-audio/LICENSE.APSL-2.0.txt`) |
+| `bsd/dev/ssp/hakios.ssp_*.h`, `iokit/Kernel/arm/hid/B2LHIDSensors.h`, `userspace/b2l-orientation.c` | the same and Scion-Project/xnu (`scion/xnu-12377` at 0c97181a): the samples' units, the HID services, `tools/ios27/sensors/orientation.c` | MIT-0 |
+| `bsd/dev/b2l_mfc.c`, `b2l_mfc_dec.c`, `bsd/dev/mfc/hakios.*`, `userspace/mfc27/`, `tests/mfc/mfc_session_test.c`, `tests/mfc/mfc-session/` | the same two: the Exynos video codec's driver, its session and its decoder library | MIT-0 |
+| `bsd/dev/b2l_haptic.c`, `bsd/dev/haptic/`, two of the tests in `tests/haptic/` | the same two: the MAX77705's vibration motor | MIT-0 |
+| `iokit/Kernel/arm/b2l_mali_irq.h` | scion-kernel, `drivers/gpu/mali/hakios.starlte_gpu_irq.h` | MIT-0 |
+
 Facts only, no code: `scripts/mesa/b2l-target/b2l_ycc.h` (how Metal's
 two-plane YCbCr formats read a surface) follows what Scion measured on Apple
 GPUs and wrote down in the comment of its `mali-metal/src/ycbcr.h` (MIT, in
@@ -26,6 +32,18 @@ of `xnu-overlay/bsd/kern/b2l_exec_devices.h` and `b2l_hakios_dev.h` follow
 ios-b1lte's `b2l_exec_bluetooth.h`, `b2l_exec_camera.h` and
 `b2l_audio_seed.h` (BSD-2-Clause); the device names and their protocols are
 HakiOS's and Scion's.
+
+Round 136, facts from Scion's documents and code, written anew here: the keys
+that tell the window server how many layers the display takes
+(`docs/ios27/DISPLAY-LAYERS.md`), and how a turned texture over the display's
+surface is answered (`docs/ios27/METAL-ROTATION.md`,
+`tools/ios27/metal2/TurnShaders.metal`, MIT-0).
+
+Registers, pins, clocks and the sensors' settings of this phone were read as
+facts in Samsung's kernel for it (GPL, nothing copied) and in the phone's own
+device tree. The firmware of the video block and of the sensor hub is
+Samsung's and Broadcom's: it is not here, and the scripts that put it into an
+image run on the owner's computer.
 
 Not taken from ios-b1lte: its Wi-Fi driver and its display code (other
 licences), its microphone, camera sensor, autofocus and scaler drivers (they

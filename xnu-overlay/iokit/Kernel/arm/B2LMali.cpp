@@ -39,6 +39,7 @@
 #include <pexpert/pexpert.h>
 #include <arm64/b2l_diag.h>
 #include "b2l_mali_core.h"
+#include "b2l_mali_irq.h"
 #include "b2l_mali_draw.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_acpm.h"
@@ -334,6 +335,9 @@ class B2LMali : public IOService {
 	static void ioWrite(void *ctx, uint32_t offset, uint32_t value);
 	static void ioDelay(void *ctx, uint32_t us);
 	static uint64_t ioNow(void *ctx);
+	static void ioJobWait(void *ctx, uint32_t finished);
+	static int gpuInterrupt(void *ctx, unsigned intid);
+	void interruptAttach();
 	static void acpmDelay(void *ctx, uint32_t us);
 	static void threadMain(void *owner, wait_result_t result);
 	static void clusterMain(void *owner, wait_result_t result);
@@ -494,6 +498,7 @@ private:
 	struct queuedJob {
 		uint64_t jc, requirements, seq;
 		int pid;
+		uint32_t flush;                 /* round 136: the GPU's flush count when the chain was queued */
 	};
 	/*
 	 * Round 126: beside the class and not in it. A class of IOKit may be 16 KB
@@ -624,6 +629,14 @@ static int gB2LGpuPollSleep = 1;
  * found after). Written by whoever holds the GPU; figures for a log line.
  */
 static uint64_t gB2LPollSleeps, gB2LPollSleptNS, gB2LPollLongestNS, gB2LPollLastNS;
+/*
+ * Round 136: flush reduction for the queued chains (b2l_mali_core.h; b2l_gpu_flushred=0 turns it off). The count
+ * read when a chain is queued goes with it to the job; under runtimeLock from the queue's thread to the job.
+ * gB2LFlushSkips counts the jobs whose count had moved on when they began: the GPU began those without a flush.
+ */
+static uint32_t gB2LFlushReduce, gB2LJobFlush;
+static bool gB2LJobFlushValid;
+static uint64_t gB2LFlushSkips;
 
 void
 B2LMali::ioDelay(void *ctx __unused, uint32_t us)
@@ -644,6 +657,134 @@ B2LMali::ioDelay(void *ctx __unused, uint32_t us)
 		return;
 	}
 	IODelay(us);
+}
+
+/*
+ * Round 136: THE END OF A JOB BY INTERRUPT.
+ *
+ * Boot 139: a job took some 28 of the sleeps above, 64 to 87 us each and not
+ * the 25 asked, its end was found 75 to 97 us late, and a busy GPU meant some
+ * 11 000 wake-ups a second. The GPU has a line for its jobs and one for its
+ * address spaces, taken by nobody until now (SPI 288 and 287, the phone's own
+ * device tree). The thread that waits for a job sets the masks for that job's
+ * two bits and for a fault of address space 0, and sleeps; the handler clears
+ * the masks, which takes the line down, and wakes it. The third line (289,
+ * the GPU's own faults) stays off: b2l_mali_run_job_from does not look at
+ * those and never clears them, so one old fault would wake every wait.
+ *
+ * What says that a job is done does not change: the raw status, read by
+ * b2l_mali_run_job_from after each wait. The interrupt only ends the sleep. A
+ * sleep lasts B2L_GPU_IRQ_SLEEP_US at most, so a lost interrupt costs that
+ * once; sixteen lost in a row and the waits are the old ones again for a
+ * while (b2l_mali_irq.h, from Scion). A line that stays up with nobody
+ * waiting is turned off at the GIC (pexpert/arm/b2l_gic_spi.h).
+ *
+ * b2l_gpu_irq=0 never attaches it. Everything here but the handler runs under
+ * runtimeLock, one wait at a time.
+ */
+#define B2L_GPU_IRQ_JOB         320u    /* SPI 288 */
+#define B2L_GPU_IRQ_MMU         319u    /* SPI 287 */
+#define B2L_GPU_IRQ_SLEEP_US    2000
+extern "C" kern_return_t b2l_spi_attach(unsigned intid, int (*handler)(void *context, unsigned intid), void *context);
+extern "C" uint64_t b2l_spi_count(unsigned intid, bool *off);
+static struct b2l_mali_irq gB2LGpuIrq;
+static uint32_t gB2LGpuIrqArmed;                /* a wait set the masks and wants the interrupt */
+static uint64_t gB2LGpuIrqCount, gB2LGpuIrqAt;  /* interrupts a wait had asked for; the last one's time */
+static int gB2LGpuIrqEvent;
+/* since the last log line: waits the interrupt ended, how long after it, sleeps that ran out */
+static uint64_t gB2LIrqWoken, gB2LIrqLagNS, gB2LIrqLagMaxNS, gB2LIrqRanOut, gB2LIrqMissed;
+
+/* Interrupt context. With nobody waiting the GPU may be off, so its registers are not touched then. */
+int
+B2LMali::gpuInterrupt(void *ctx, unsigned intid __unused)
+{
+	volatile uint32_t *r = ((B2LMali *)ctx)->base;
+
+	if (!__atomic_exchange_n(&gB2LGpuIrqArmed, 0, __ATOMIC_ACQ_REL)) {
+		return 0;
+	}
+	r[B2L_MALI_JOB_IRQ_MASK / 4] = 0;
+	r[B2L_MALI_MMU_IRQ_MASK / 4] = 0;
+	(void)r[B2L_MALI_JOB_IRQ_MASK / 4];     /* the line is down before the interrupt is ended */
+	__builtin_arm_dsb(15);
+	__atomic_store_n(&gB2LGpuIrqAt, mach_absolute_time(), __ATOMIC_RELAXED);
+	__atomic_add_fetch(&gB2LGpuIrqCount, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&gB2LGpuIrqEvent);
+	return 1;
+}
+
+void
+B2LMali::ioJobWait(void *ctx, uint32_t finished)
+{
+	B2LMali *self = (B2LMali *)ctx;
+	const struct b2l_mali_io *regsIO = &self->io;
+	uint64_t deadline = 0, lag = 0;
+
+	if (!gB2LGpuIrq.live && b2l_mali_irq_should_recover(&gB2LGpuIrq, nowNS())) {
+		b2l_diag_record("B2L GPU IRQ: the interrupt is tried again (time %u)\n", gB2LGpuIrq.recovers);
+	}
+	if (!gB2LGpuIrq.live || !gB2LGpuPollSleep || !ml_get_interrupts_enabled() || get_preemption_level() != 0) {
+		ioDelay(ctx, 10);
+		return;
+	}
+	const uint64_t before = __atomic_load_n(&gB2LGpuIrqCount, __ATOMIC_ACQUIRE);
+	clock_interval_to_deadline(B2L_GPU_IRQ_SLEEP_US, NSEC_PER_USEC, &deadline);
+	/* The wait is there before the masks: an interrupt that comes at once still ends it. */
+	assert_wait_deadline((event_t)&gB2LGpuIrqEvent, THREAD_UNINT, deadline);
+	__atomic_store_n(&gB2LGpuIrqArmed, 1, __ATOMIC_RELEASE);
+	b2l_mali_w(regsIO, B2L_MALI_MMU_IRQ_MASK, B2L_MALI_MMU_AS0_FAULT);
+	b2l_mali_w(regsIO, B2L_MALI_JOB_IRQ_MASK, finished);
+	const wait_result_t woke = thread_block(THREAD_CONTINUE_NULL);
+	/* What the GPU says, before the masks go: a job done with no interrupt taken for it is a lost one. */
+	const bool pending = (b2l_mali_r(regsIO, B2L_MALI_JOB_IRQ_RAWSTAT) & finished) ||
+	    (b2l_mali_r(regsIO, B2L_MALI_MMU_IRQ_RAWSTAT) & B2L_MALI_MMU_AS0_FAULT);
+	__atomic_store_n(&gB2LGpuIrqArmed, 0, __ATOMIC_RELEASE);
+	b2l_mali_w(regsIO, B2L_MALI_JOB_IRQ_MASK, 0);
+	b2l_mali_w(regsIO, B2L_MALI_MMU_IRQ_MASK, 0);
+	(void)b2l_mali_r(regsIO, B2L_MALI_JOB_IRQ_MASK);
+	const uint64_t after = __atomic_load_n(&gB2LGpuIrqCount, __ATOMIC_ACQUIRE);
+	const int how = b2l_mali_irq_on_wait(&gB2LGpuIrq, woke == THREAD_AWAKENED, after != before, pending, nowNS());
+	if (how == B2L_MALI_WAIT_IRQ) {
+		absolutetime_to_nanoseconds(mach_absolute_time() - __atomic_load_n(&gB2LGpuIrqAt, __ATOMIC_RELAXED), &lag);
+		gB2LIrqWoken++;
+		gB2LIrqLagNS += lag;
+		if (lag > gB2LIrqLagMaxNS) {
+			gB2LIrqLagMaxNS = lag;
+		}
+	} else if (how == B2L_MALI_WAIT_NAP) {
+		gB2LIrqRanOut++;                /* a long job: looked at, and asleep again */
+	} else {
+		gB2LIrqMissed++;
+		if (how == B2L_MALI_WAIT_LOST) {
+			b2l_diag_record("B2L GPU IRQ: %u jobs in a row ended and no interrupt came (%llu taken so far): %s\n",
+			    B2L_MALI_IRQ_MISS_LIMIT, after, gB2LGpuIrq.given_up ? "sleeping and looking from now on" :
+			    "sleeping and looking for a while");
+		}
+	}
+}
+
+/* Under runtimeLock, once, when the self test has passed. */
+void
+B2LMali::interruptAttach()
+{
+	int wanted = 1;
+	kern_return_t job, mmu = KERN_FAILURE;
+
+	PE_parse_boot_argn("b2l_gpu_irq", &wanted, sizeof(wanted));
+	if (!wanted || base == NULL || gB2LGpuIrq.attached) {
+		b2l_diag_record("B2L GPU IRQ: not used (b2l_gpu_irq=0): the end of a job is looked for every %u us\n", B2L_GPU_POLL_US);
+		return;
+	}
+	job = b2l_spi_attach(B2L_GPU_IRQ_JOB, gpuInterrupt, this);
+	if (job == KERN_SUCCESS) {
+		/* Without this one a fault is seen when the sleep runs out, by the same look. */
+		mmu = b2l_spi_attach(B2L_GPU_IRQ_MMU, gpuInterrupt, this);
+	}
+	b2l_mali_irq_init(&gB2LGpuIrq, job == KERN_SUCCESS);
+	io.job_wait = job == KERN_SUCCESS ? ioJobWait : NULL;
+	b2l_diag_record("B2L GPU IRQ: interrupt %u (jobs) %s (%d), %u (memory faults) %d; a wait sleeps %u us at most\n",
+	    B2L_GPU_IRQ_JOB, job == KERN_SUCCESS ? "attached" : "NOT attached, jobs are looked at as before", job,
+	    B2L_GPU_IRQ_MMU, mmu, B2L_GPU_IRQ_SLEEP_US);
 }
 
 /* Boot 91: the clock b2l_mali_wait ends its waits by (see now_us). */
@@ -703,7 +844,7 @@ B2LMali::identify()
 		return false;
 	}
 	base = (volatile uint32_t *)regs->getVirtualAddress();
-	io = { this, ioRead, ioWrite, ioDelay, ioNow };
+	io = { this, ioRead, ioWrite, ioDelay, ioNow, NULL };
 
 	/* A stall on this read means the block is unclocked: date it in the log. */
 	b2l_diag_record("B2L GPU: reading GPU_ID\n");
@@ -1065,6 +1206,7 @@ B2LMali::threadMain(void *owner, wait_result_t result __unused)
 	IOLockUnlock(self->runtimeLock);
 	if (self->selfTestPassed) {
 		self->lockRuntime();
+		self->interruptAttach();
 		self->runtimeReady = true;
 		IOLockUnlock(self->runtimeLock);
 		self->setProperty(kIOUserClientClassKey, "B2LMaliUserClient");
@@ -2688,12 +2830,17 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	checkTemperature();
 	unsigned slot = (requirements & B2L_MALI_REQ_FS) ? B2L_MALI_SLOT_FRAGMENT : B2L_MALI_SLOT_TILER;
 	boSurfacesClean(true);          /* the CPU's writes reach memory */
-	const uint64_t sleepsBefore = gB2LPollSleeps;
+	const uint64_t sleepsBefore = gB2LPollSleeps, irqBefore = gB2LIrqWoken + gB2LIrqRanOut + gB2LIrqMissed;
+	const bool reduce = gB2LFlushReduce != 0 && gB2LJobFlushValid;
+	gB2LJobFlushValid = false;
+	if (reduce && b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) != gB2LJobFlush) {
+		gB2LFlushSkips++;
+	}
 	uint64_t begin = nowNS();
-	uint32_t status = b2l_mali_run_job(&io, slot, jc, B2L_RT_JOB_TIMEOUT_US);
+	uint32_t status = b2l_mali_run_job_from(&io, slot, jc, B2L_RT_JOB_TIMEOUT_US, reduce ? 1 : 0, gB2LJobFlush);
 	uint64_t ran = nowNS() - begin;
 	if (gB2LPollSleeps == sleepsBefore) {
-		waitNone++;
+		waitNone += gB2LIrqWoken + gB2LIrqRanOut + gB2LIrqMissed == irqBefore;
 	} else {
 		waitLastNS += gB2LPollLastNS;
 		if (gB2LPollLastNS > waitLastMaxNS) {
@@ -2747,10 +2894,21 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 		/* Round 130: what the waiting itself took (all sleeps since the last line, other waits' included). */
 		b2l_diag_record("B2L GPU WAIT: %llu sleeps of %u us asked took %llu us each on average (longest %llu us), %llu ms"
 		    " in all; of the 500 jobs %llu ended before any sleep, the others' end was found after a sleep of %llu us on"
-		    " average (longest %llu us)\n", gB2LPollSleeps, B2L_GPU_POLL_US,
+		    " average (longest %llu us); %llu began without the cache flush%s\n", gB2LPollSleeps, B2L_GPU_POLL_US,
 		    gB2LPollSleeps ? gB2LPollSleptNS / gB2LPollSleeps / 1000 : 0, gB2LPollLongestNS / 1000,
 		    gB2LPollSleptNS / 1000000, waitNone, waitNone < 500 ? waitLastNS / (500 - waitNone) / 1000 : 0,
-		    waitLastMaxNS / 1000);
+		    waitLastMaxNS / 1000, gB2LFlushSkips, gB2LFlushReduce ? "" : " (flush reduction is off)");
+		if (gB2LGpuIrq.attached) {
+			bool off = false;
+			const uint64_t taken = b2l_spi_count(B2L_GPU_IRQ_JOB, &off);
+			b2l_diag_record("B2L GPU IRQ: %llu waits ended by the interrupt, %llu us after it on average (longest %llu us);"
+			    " %llu sleeps ran out with the job still running, %llu with the job done and no interrupt; %u raced;"
+			    " %llu taken since the start%s%s\n", gB2LIrqWoken, gB2LIrqWoken ? gB2LIrqLagNS / gB2LIrqWoken / 1000 : 0,
+			    gB2LIrqLagMaxNS / 1000, gB2LIrqRanOut, gB2LIrqMissed, gB2LGpuIrq.raced_total, taken,
+			    gB2LGpuIrq.live ? "" : "; NOT in use now", off ? "; the line was turned off, it came unasked" : "");
+		}
+		gB2LIrqWoken = gB2LIrqLagNS = gB2LIrqLagMaxNS = gB2LIrqRanOut = gB2LIrqMissed = 0;
+		gB2LFlushSkips = 0;
 		gB2LPollSleeps = gB2LPollSleptNS = gB2LPollLongestNS = 0;
 		waitNone = waitLastNS = waitLastMaxNS = 0;
 		if (boJobs % 5000 == 0) {
@@ -2863,7 +3021,10 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 		uint64_t out[2] = { 0, 0 };
 		self->lockRuntime();
 		self->jobPid = job.pid;
+		gB2LJobFlush = job.flush;
+		gB2LJobFlushValid = true;
 		IOReturn ret = self->jobSubmit(job.jc, job.requirements, out);
+		gB2LJobFlushValid = false;      /* (a chain that was not run leaves nothing for the next job) */
 		IOLockUnlock(self->runtimeLock);
 		const uint32_t status = ret == kIOReturnSuccess ? (uint32_t)out[0] : 0xffffffffu;
 		if (ret != kIOReturnSuccess) {
@@ -2905,6 +3066,9 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 	job->jc = jc;
 	job->requirements = requirements;
 	job->pid = proc_selfpid();
+	/* The client has written the chain and everything it names (the dsb above): what the GPU flushes from here
+	 * on, it flushes after those writes. Nothing to compare with while the cores are off: 0, as Linux has it. */
+	job->flush = gB2LFlushReduce != 0 && coresOn ? b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) : 0;
 	job->seq = ++queuedSeq;
 	*seq = job->seq;
 	queueTail++;
@@ -3462,8 +3626,12 @@ B2LMali::start(IOService *provider)
 			release();
 		}
 	}
-	b2l_diag_record("B2L GPU: job chains %s\n", asyncJobs ? "queued and run by a thread of their own (b2l_gpu_async)" :
-	    "run inside each submit (synchronous)");
+	int flushred = 1;
+	PE_parse_boot_argn("b2l_gpu_flushred", &flushred, sizeof(flushred));
+	gB2LFlushReduce = asyncJobs && flushred != 0;
+	b2l_diag_record("B2L GPU: job chains %s; %s\n", asyncJobs ? "queued and run by a thread of their own (b2l_gpu_async)" :
+	    "run inside each submit (synchronous)", gB2LFlushReduce ? "a queued job skips the cache flush at its start when "
+	    "the GPU has flushed since it was queued (b2l_gpu_flushred)" : "every job starts with a cache flush");
 	retain();
 	if (kernel_thread_start(&B2LMali::threadMain, this, &thread) != KERN_SUCCESS) {
 		release();

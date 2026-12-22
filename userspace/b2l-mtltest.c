@@ -38,6 +38,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "b2l_mali_uapi.h"
@@ -488,6 +489,75 @@ draw_quad(id device, id queue, id pipeline, id target)
 }
 
 
+
+/*
+ * Round 136: textures over a surface with a rotation, as Core Animation asks
+ * for them when the interface is on its side (b2l_turn.h). A picture whose
+ * every pixel is its own is copied into each, and the surface's memory must
+ * hold it turned, pixel for pixel; the surface is not square.
+ */
+#define TURN_W 48
+#define TURN_H 64
+static void
+turned_test(id device, id queue)
+{
+	for (unsigned turn = 1; turn <= 3; turn++) {
+		const unsigned w = turn == 2 ? TURN_W : TURN_H, h = turn == 2 ? TURN_H : TURN_W;
+		char why[200] = "", label[64];
+		uint64_t ms = 0;
+		snprintf(label, sizeof(label), "a texture over a surface, rotation %u", turn);
+		id td = MSG(id, unsigned long, unsigned long, unsigned long, bool)(cls("MTLTextureDescriptor"),
+		    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, w, h, false);
+		MSG(void, unsigned long)(td, S("setUsage:"), 5);
+		static uint8_t pixels[TURN_H * TURN_H * 4];
+		for (unsigned y = 0; y < h; y++) {
+			for (unsigned x = 0; x < w; x++) {
+				uint8_t *p = pixels + (y * w + x) * 4;
+				p[0] = (uint8_t)(x * 3), p[1] = (uint8_t)(y * 3), p[2] = (uint8_t)(64 * turn), p[3] = 255;
+			}
+		}
+		id from = MSG(id, id)(device, S("newTextureWithDescriptor:"), td);
+		region_t whole = { { 0, 0, 0 }, { w, h, 1 } };
+		if (from != nil) {
+			MSG(void, region_t, unsigned long, const void *, unsigned long)(from,
+			    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), whole, 0, pixels, w * 4);
+		}
+		const bool asks = MSG(bool, SEL)(td, S("respondsToSelector:"), S("setRotation:"));
+		if (asks) {
+			MSG(void, unsigned long)(td, S("setRotation:"), turn);
+		}
+		IOSurfaceRef surface = make_surface_sized(TURN_W, TURN_H, TURN_W * 4);
+		id over = asks && surface != NULL ? MSG(id, id, IOSurfaceRef, unsigned long)(device,
+		    S("newTextureWithDescriptor:iosurface:plane:"), td, surface, 0) : nil;
+		unsigned wrong = TURN_W * TURN_H;
+		unsigned long status = 0;
+		if (from != nil && over != nil) {
+			id cb = MSG(id)(queue, S("commandBuffer"));
+			id blit = MSG(id)(cb, S("blitCommandEncoder"));
+			MSG(void, id, id)(blit, S("copyFromTexture:toTexture:"), from, over);
+			MSG(void)(blit, S("endEncoding"));
+			status = run(cb, why, sizeof(why), &ms);
+			wrong = 0;
+			IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+			const uint8_t *rows = IOSurfaceGetBaseAddress(surface);
+			const size_t row = IOSurfaceGetBytesPerRow(surface);
+			for (unsigned y = 0; y < TURN_H; y++) {
+				for (unsigned x = 0; x < TURN_W; x++) {
+					const unsigned px = turn == 1 ? TURN_H - 1 - y : turn == 2 ? TURN_W - 1 - x : y;
+					const unsigned py = turn == 1 ? x : turn == 2 ? TURN_H - 1 - y : TURN_W - 1 - x;
+					wrong += memcmp(rows + y * row + x * 4, pixels + (py * w + px) * 4, 4) != 0;
+				}
+			}
+			IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+		}
+		verdict(label, over != nil && status == 4 && wrong == 0, "%s, %s, status %lu, %u of %u pixels wrong, %llu ms %s",
+		    asks ? "Metal's descriptor has a rotation" : "Metal's descriptor has NO rotation", name_of(over), status, wrong,
+		    (unsigned)(TURN_W * TURN_H), (unsigned long long)ms, why);
+		if (surface != NULL) {
+			CFRelease(surface);
+		}
+	}
+}
 
 /* ---- more draws, compute, events, heaps, views (M2b) ---- */
 
@@ -1223,6 +1293,288 @@ carenderer_test(id device, id queue)
 	    "render %llu ms;%s", (unsigned long long)render_ms, probes);
 }
 
+/*
+ * ---- round 136: what a panel of pixels costs ----
+ *
+ * Boot 139's clocks: 92 % of the GPU's time goes in passes over the whole
+ * panel, about 12 ms for each layer that covers it, and the largest shader in
+ * them is Core Animation's plain one. A clear of a larger target takes 2 ms,
+ * so the cores are not slow; what could not be told is whether those 12 ms
+ * are the shader's arithmetic, its texture reads, the blending, or the load
+ * and store of the target around the pass. Here, on a target of the size iOS
+ * draws at (boot arguments b2l_fb_render_width and _height), one pass with one
+ * layer and one with eight, each kind of layer by itself: the difference is a
+ * layer, the rest is the pass. Each pass is run three times and the fastest
+ * kept (the window server draws meanwhile).
+ *
+ * Lines "mtl M2: test: bench: ...", not counted as tests. Runs with the whole
+ * test (b2l_mtl_test=1) or alone (b2l_gpu_bench=1: B2L_MTL_TEST=bench).
+ */
+#define BENCH_W 1179
+#define BENCH_H 2556
+
+static uint64_t
+now_us(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return mach_absolute_time() * tb.numer / tb.denom / 1000;
+}
+
+enum bench_kind { BENCH_NONE, BENCH_SOLID, BENCH_IMAGE, BENCH_CA };
+
+struct bench {
+	id queue, target;
+	id pipeline;
+	enum bench_kind kind;
+	id vertices, indices;           /* BENCH_SOLID, BENCH_CA */
+	id texture, sampler;            /* BENCH_IMAGE */
+};
+
+/* One layer over the whole target. */
+static void
+bench_layer(const struct bench *b, id e)
+{
+	static const float transform[4] = { 1, 0, 0, 1 };
+	static const float u[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
+	static const struct {
+		float min[2], max[2], st_min[2], st_max[2];
+		uint32_t edge_mask, pad;
+	} rect = { { -1, -1 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, 0, 0 };
+	static const float mvp[16] = { 2.0f / BENCH_W, 0, 0, 0, 0, -2.0f / BENCH_H, 0, 0, 0, 0, 0, 0, -1, 1, 0, 1 };
+	static const uint8_t uniforms[256];
+	switch (b->kind) {
+	case BENCH_SOLID:
+		MSG(void, id, unsigned long, unsigned long)(e, S("setVertexBuffer:offset:atIndex:"), b->vertices, 0, 0);
+		MSG(void, const void *, unsigned long, unsigned long)(e, S("setVertexBytes:length:atIndex:"), identity4,
+		    sizeof(identity4), 2);
+		MSG(void, unsigned long, unsigned long, unsigned long)(e, S("drawPrimitives:vertexStart:vertexCount:"), 3, 0, 6);
+		break;
+	case BENCH_IMAGE:
+		MSG(void, const void *, unsigned long, unsigned long)(e, S("setVertexBytes:length:atIndex:"), &rect,
+		    sizeof(rect), 1);
+		MSG(void, const void *, unsigned long, unsigned long)(e, S("setVertexBytes:length:atIndex:"), identity4,
+		    sizeof(identity4), 2);
+		MSG(void, const void *, unsigned long, unsigned long)(e, S("setVertexBytes:length:atIndex:"), transform,
+		    sizeof(transform), 5);
+		MSG(void, const void *, unsigned long, unsigned long)(e, S("setFragmentBytes:length:atIndex:"), u, sizeof(u), 1);
+		MSG(void, id, unsigned long)(e, S("setFragmentTexture:atIndex:"), b->texture, 3);
+		MSG(void, id, unsigned long)(e, S("setFragmentSamplerState:atIndex:"), b->sampler, 0);
+		MSG(void, unsigned long, unsigned long, unsigned long)(e, S("drawPrimitives:vertexStart:vertexCount:"), 4, 0, 4);
+		break;
+	case BENCH_CA:
+		MSG(void, id, unsigned long, unsigned long)(e, S("setVertexBuffer:offset:atIndex:"), b->vertices, 0, 1);
+		MSG(void, const void *, unsigned long, unsigned long)(e, S("setVertexBytes:length:atIndex:"), mvp, sizeof(mvp), 2);
+		MSG(void, const void *, unsigned long, unsigned long)(e, S("setFragmentBytes:length:atIndex:"), uniforms,
+		    sizeof(uniforms), 1);
+		MSG(void, unsigned long, unsigned long, unsigned long, id, unsigned long)(e,
+		    S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), 3, 6, 0, b->indices, 0);
+		break;
+	default:
+		break;
+	}
+}
+
+/* One pass of `layers` layers, three times; the fastest in microseconds, 0 when a pass did not complete. */
+static uint64_t
+bench_pass(const struct bench *b, unsigned layers, bool load, uint64_t *first)
+{
+	uint64_t best = 0;
+	for (unsigned turn = 0; turn < 3; turn++) {
+		id cb = MSG(id)(b->queue, S("commandBuffer"));
+		id pass = MSG(id)(cls("MTLRenderPassDescriptor"), S("renderPassDescriptor"));
+		id a = at(MSG(id)(pass, S("colorAttachments")), 0);
+		MSG(void, id)(a, S("setTexture:"), b->target);
+		MSG(void, unsigned long)(a, S("setLoadAction:"), load ? 1 : 2);      /* MTLLoadActionLoad, Clear */
+		MSG(void, unsigned long)(a, S("setStoreAction:"), 1);
+		MSG(void, clear_color)(a, S("setClearColor:"), (clear_color){ 0.25, 0.5, 0.75, 1.0 });
+		id e = MSG(id, id)(cb, S("renderCommandEncoderWithDescriptor:"), pass);
+		if (layers != 0 && b->pipeline != nil) {
+			MSG(void, id)(e, S("setRenderPipelineState:"), b->pipeline);
+		}
+		for (unsigned i = 0; i < layers; i++) {
+			bench_layer(b, e);
+		}
+		MSG(void)(e, S("endEncoding"));
+		const uint64_t t0 = now_us();
+		MSG(void)(cb, S("commit"));
+		MSG(void)(cb, S("waitUntilCompleted"));
+		const uint64_t us = now_us() - t0;
+		if (MSG(unsigned long)(cb, S("status")) != 4) {
+			return 0;
+		}
+		if (turn == 0) {
+			*first = us;
+		}
+		if (best == 0 || us < best) {
+			best = us;
+		}
+	}
+	return best;
+}
+
+/* A kind of layer: one and eight in a pass. */
+static void
+bench_pair(const struct bench *b, const char *what, bool load)
+{
+	if (b->pipeline == nil) {
+		say("bench: %s: no pipeline", what);
+		return;
+	}
+	uint64_t first1 = 0, first8 = 0;
+	const uint64_t one = bench_pass(b, 1, load, &first1), eight = bench_pass(b, 8, load, &first8);
+	if (one == 0 || eight == 0) {
+		say("bench: %s: a pass did not complete", what);
+		return;
+	}
+	const long long layer = ((long long)eight - (long long)one) / 7;
+	say("bench: %s%s: 1 layer %llu us (first run %llu), 8 layers %llu us (first %llu): %lld us a layer, %lld us the pass",
+	    what, load ? ", target loaded" : "", (unsigned long long)one, (unsigned long long)first1,
+	    (unsigned long long)eight, (unsigned long long)first8, layer, (long long)one - layer);
+}
+
+/* Core Animation's pipeline as ca_uber_draw makes it: a colour layer, with the shader's own blending or without. */
+static id
+bench_ca_pipeline(id device, id library, bool fetch)
+{
+	id values = make("MTLFunctionConstantValues");
+	for (unsigned i = 0; i < 60; i++) {
+		uint8_t v[4] = { 0, 0, 0, 0 };
+		if (!strcmp(ca_constants[i].name, "fc_attachment_count")) {
+			v[0] = 1;
+		}
+		if (fetch && !strcmp(ca_constants[i].name, "fc_framebuffer_fetch")) {
+			v[0] = 1;
+		}
+		if (fetch && !strcmp(ca_constants[i].name, "fc_blend_function")) {
+			v[0] = 0x3e;
+		}
+		MSG(void, const void *, unsigned long, id)(values, S("setConstantValue:type:withName:"), v,
+		    ca_constants[i].type, nsstr(ca_constants[i].name));
+	}
+	id vvalues = make("MTLFunctionConstantValues");
+	static const char *const vnames[5] = { "fc_generic", "fc_perspective", "fc_texcoord_count0", "fc_texcoord_count1",
+		"fc_vertex_layout" };
+	static const unsigned char vtypes[5] = { CA_B, CA_B, CA_U, CA_U, CA_U };
+	for (unsigned i = 0; i < 5; i++) {
+		uint8_t value = 0;
+		MSG(void, const void *, unsigned long, id)(vvalues, S("setConstantValue:type:withName:"), &value, vtypes[i],
+		    nsstr(vnames[i]));
+	}
+	id error = nil;
+	id v = MSG(id, id, id, id *)(library, S("newFunctionWithName:constantValues:error:"), nsstr("fixed_vert_lph_spc"),
+	    vvalues, &error);
+	id f = v == nil ? nil : MSG(id, id, id, id *)(library, S("newFunctionWithName:constantValues:error:"),
+	    nsstr("fixed_frag_lph_cph"), values, &error);
+	if (v == nil || f == nil) {
+		return nil;
+	}
+	id d = make("MTLRenderPipelineDescriptor");
+	MSG(void, id)(d, S("setVertexFunction:"), v);
+	MSG(void, id)(d, S("setFragmentFunction:"), f);
+	MSG(void, unsigned long)(at(MSG(id)(d, S("colorAttachments")), 0), S("setPixelFormat:"), 80);
+	id vd = MSG(id)(cls("MTLVertexDescriptor"), S("vertexDescriptor"));
+	id attributes = MSG(id)(vd, S("attributes"));
+	static const unsigned long format[] = { 31, 29, 29, 27 }, offset[] = { 0, 16, 24, 32 };
+	for (unsigned i = 0; i < 4; i++) {
+		id a = at(attributes, i);
+		MSG(void, unsigned long)(a, S("setFormat:"), format[i]);
+		MSG(void, unsigned long)(a, S("setOffset:"), offset[i]);
+		MSG(void, unsigned long)(a, S("setBufferIndex:"), 1);
+	}
+	MSG(void, unsigned long)(at(MSG(id)(vd, S("layouts")), 1), S("setStride:"), 48);
+	MSG(void, id)(d, S("setVertexDescriptor:"), vd);
+	error = nil;
+	return MSG(id, id, id *)(device, S("newRenderPipelineStateWithDescriptor:error:"), d, &error);
+}
+
+static void
+fill_bench(id device, id queue, id library, id solid, id image)
+{
+	id td = MSG(id, unsigned long, unsigned long, unsigned long, bool)(cls("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, BENCH_W, BENCH_H, false);
+	MSG(void, unsigned long)(td, S("setUsage:"), 5);   /* shader read, render target */
+	id target = MSG(id, id)(device, S("newTextureWithDescriptor:"), td);
+	id source = MSG(id, id)(device, S("newTextureWithDescriptor:"), td);
+	if (target == nil || source == nil) {
+		say("bench: no %u x %u texture", BENCH_W, BENCH_H);
+		return;
+	}
+	struct bench b = { .queue = queue, .target = target };
+	uint64_t first = 0;
+	/* the source of the textured layers: a colour, put there by a pass (its pixels are read all the same) */
+	struct bench fill = { .queue = queue, .target = source };
+	(void)bench_pass(&fill, 0, false, &first);
+	uint64_t us = bench_pass(&b, 0, false, &first);
+	say("bench: %u x %u, a pass that only clears: %llu us (first run %llu)", BENCH_W, BENCH_H, (unsigned long long)us,
+	    (unsigned long long)first);
+	us = bench_pass(&b, 0, true, &first);
+	say("bench: a pass that only loads and stores the target: %llu us (first run %llu)", (unsigned long long)us,
+	    (unsigned long long)first);
+
+	/* a constant colour: std_vert0 + attachment_clear, without blending and with the fixed-function one */
+	static const struct {
+		float position[4], st[2];
+		uint16_t colour[4];
+	} whole[6] = {
+		{ { -1, 1, 0, 1 }, { 0, 0 }, { 0, 0, 0, 0 } }, { { 1, 1, 0, 1 }, { 1, 0 }, { 0, 0, 0, 0 } },
+		{ { -1, -1, 0, 1 }, { 0, 1 }, { 0, 0, 0, 0 } }, { { 1, 1, 0, 1 }, { 1, 0 }, { 0, 0, 0, 0 } },
+		{ { 1, -1, 0, 1 }, { 1, 1 }, { 0, 0, 0, 0 } }, { { -1, -1, 0, 1 }, { 0, 1 }, { 0, 0, 0, 0 } },
+	};
+	b.kind = BENCH_SOLID;
+	b.vertices = MSG(id, const void *, unsigned long, unsigned long)(device, S("newBufferWithBytes:length:options:"),
+	    whole, sizeof(whole), 0);
+	b.pipeline = solid;
+	bench_pair(&b, "a constant colour", false);
+	bench_pair(&b, "a constant colour", true);
+	b.pipeline = blend_pipeline(device, library);
+	bench_pair(&b, "a constant colour, blended by the chip", false);
+
+	/* a texture of the target's size, each pixel read once: nearest, then linear */
+	b.kind = BENCH_IMAGE;
+	b.pipeline = image;
+	b.texture = source;
+	id sd = make("MTLSamplerDescriptor");
+	b.sampler = MSG(id, id)(device, S("newSamplerStateWithDescriptor:"), sd);
+	bench_pair(&b, "a texture (image_rect_blit), nearest", false);
+	MSG(void, unsigned long)(sd, S("setMinFilter:"), 1);
+	MSG(void, unsigned long)(sd, S("setMagFilter:"), 1);
+	b.sampler = MSG(id, id)(device, S("newSamplerStateWithDescriptor:"), sd);
+	bench_pair(&b, "a texture (image_rect_blit), linear", false);
+
+	/* Core Animation's own shader, a colour layer: plain, then with its blending (it reads the target) */
+	static const struct {
+		float position[4], st0[2], st1[2];
+		uint16_t colour[4];
+		uint32_t pad[2];
+	} quad[4] = {
+		{ { 0, 0, 0, 1 }, { 0, 0 }, { 0, 0 }, { 0x3c00, 0, 0, 0x3c00 }, { 0, 0 } },
+		{ { BENCH_W, 0, 0, 1 }, { 0, 0 }, { 0, 0 }, { 0x3c00, 0, 0, 0x3c00 }, { 0, 0 } },
+		{ { BENCH_W, BENCH_H, 0, 1 }, { 0, 0 }, { 0, 0 }, { 0x3c00, 0, 0, 0x3c00 }, { 0, 0 } },
+		{ { 0, BENCH_H, 0, 1 }, { 0, 0 }, { 0, 0 }, { 0x3c00, 0, 0, 0x3c00 }, { 0, 0 } },
+	};
+	static const uint16_t indices[6] = { 0, 1, 2, 2, 3, 0 };
+	b.kind = BENCH_CA;
+	b.vertices = MSG(id, const void *, unsigned long, unsigned long)(device, S("newBufferWithBytes:length:options:"),
+	    quad, sizeof(quad), 0);
+	b.indices = MSG(id, const void *, unsigned long, unsigned long)(device, S("newBufferWithBytes:length:options:"),
+	    indices, sizeof(indices), 0);
+	b.pipeline = bench_ca_pipeline(device, library, false);
+	bench_pair(&b, "Core Animation's shader, a colour layer, no blending", false);
+	b.pipeline = bench_ca_pipeline(device, library, true);
+	bench_pair(&b, "Core Animation's shader, a colour layer, its own blending", false);
+	bench_pair(&b, "Core Animation's shader, a colour layer, its own blending", true);
+	/* the red layer is where it should be: the middle of the target, read back */
+	static uint8_t pixel[4];
+	region_t middle = { { BENCH_W / 2, BENCH_H / 2, 0 }, { 1, 1, 1 } };
+	MSG(void, void *, unsigned long, region_t, unsigned long)(target, S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+	    pixel, 4, middle, 0);
+	say("bench: the middle pixel after the last pass: %02x%02x%02x%02x (BGRA; a red layer is 0000ffff)", pixel[0], pixel[1],
+	    pixel[2], pixel[3]);
+}
+
 void
 b2l_mtl_test_run(void)
 {
@@ -1242,6 +1594,23 @@ b2l_mtl_test_run(void)
 		return;
 	}
 	id queue = MSG(id)(device, S("newCommandQueue"));
+	/* round 136: the bench alone (b2l_gpu_bench=1) */
+	const char *mode = getenv("B2L_MTL_TEST");
+	if (mode != NULL && strcmp(mode, "bench") == 0) {
+		id bench_error = nil;
+		id bench_url = MSG(id, id)(cls("NSURL"), S("fileURLWithPath:"), nsstr(QC_LIBRARY));
+		id bench_library = MSG(id, id, id *)(device, S("newLibraryWithURL:error:"), bench_url, &bench_error);
+		if (bench_library == nil) {
+			say("bench: QuartzCore's library did not load: %s", error_text(bench_error, why, sizeof(why)));
+			return;
+		}
+		id bench_solid = pipeline_test(device, bench_library, "std_vert0_lph", "attachment_clear_frag_lph", true, false);
+		id bench_image = pipeline_test(device, bench_library, "image_rect_blit_vert_lph", "image_rect_blit_frag_lph", false,
+		    false);
+		fill_bench(device, queue, bench_library, bench_solid, bench_image);
+		say("bench done");
+		return;
+	}
 	verdict("supportsMemorylessRenderTargets is NO", !MSG(bool)(device, S("supportsMemorylessRenderTargets")), "");
 
 	/* buffers */
@@ -1505,6 +1874,7 @@ b2l_mtl_test_run(void)
 			}
 		}
 		compute_copy(device, queue, library);
+		fill_bench(device, queue, library, solid, image);   /* round 136 */
 		/* M2c: Core Animation's draw by hand, with and without its blending */
 		ca_uber_draw(device, queue, library, true, false, false, NULL);
 		/* boot 81: with fc_blend_function 0 the layer comes out zero while
@@ -1547,6 +1917,7 @@ b2l_mtl_test_run(void)
 	if (t != nil) {
 		texture_view_test(queue, t);
 	}
+	turned_test(device, queue);
 	/* last: Core Animation's own Metal renderer */
 	carenderer_test(device, queue);
 	say("done: %u passed, %u failed", passed, failed);

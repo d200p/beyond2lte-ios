@@ -163,6 +163,17 @@ extern int b2l_net_attach(const uint8_t address[6]);
 extern void b2l_net_link(int up);
 extern void b2l_net_input(const uint8_t *frame, unsigned length);
 extern unsigned b2l_net_dequeue(uint8_t *frame, unsigned room);
+extern unsigned b2l_net_waiting(void);          /* round 136 */
+/*
+ * Round 136: the service loop looks at the rings every 2 ms while frames move and every 10 ms when they do not:
+ * a hundred wake-ups a second for a phone that lies there with its display off. With the display off and nothing
+ * moving it now looks every b2l_wifi_dark_ms (50; 0 or less than 11: as before; 200 at most); the first frame
+ * either way brings the 2 ms back. The radio's own power saving (WLC_SET_PM) stays off: with it the chip asks the
+ * host to let the bus sleep through the mailbox, which this driver does not read (round 115's drops with the
+ * display off).
+ */
+extern int b2l_fb_display_is_off(void);
+static uint32_t wifi_dark_ms = 50;
 extern void b2l_net_report(void);
 /* Mode 23: the private join record after the CLM blob (B2LFW004). */
 #define WIFI_JOIN_BYTES 128u
@@ -438,6 +449,9 @@ wifi_write(const struct wifi_region *region, unsigned offset, uint32_t value)
     __asm__ volatile ("dsb sy" ::: "memory");
 }
 
+#define WIFI_PINS_PERIC0 0x10430000ul
+extern void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
+
 /* Change and restore only owned bits, preserving every other pin and PMU bit.
  * An all-ones register is not used as the input to a read-modify-write. */
 static int
@@ -450,7 +464,10 @@ wifi_bits(const struct wifi_region *region, unsigned offset, uint32_t mask, uint
         return -1;
     }
     uint32_t after = (before & ~mask) | (value & mask);
-    if (after != before) wifi_write(region, offset, after);
+    /* GPG0 has the sensor hub's pin beside the chip's power: both change it under one lock (bsd/dev/b2l_shub.c). */
+    if (after != before && region->physical == WIFI_PINS_PERIC0) {
+        b2l_pins_rmw((volatile uint32_t *)(region->mapped + offset), mask, value);
+    } else if (after != before) wifi_write(region, offset, after);
     uint32_t checked = wifi_read(region, offset);
     if (checked != UINT32_MAX && (checked & mask) == (value & mask)) return 0;
     wlog("bits mismatch pa=%#lx off=%#x mask=%#x before=%#x got=%#x want=%#x\n",
@@ -2987,7 +3004,14 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     }
     unsigned ms = 0, reported = 0, idle = 0, sent = 0, unsent = 0, asked = 0, quiet = 0, stuck = 0, step = 0;
     const unsigned rx_start = j->rx_cmplt;
+    /* Round 136 (boot 139): while 565 MB came in within a minute this loop sent about 630 frames a second and a
+     * third of the phone's own were dropped in en0's queue. Counted between two reports: the passes and the longest
+     * one's work (`ms` only adds the sleeps), the most frames one pass sent, and how often frames were left waiting
+     * because the chip had its fill in flight or because the next slot of the ring was still out. */
+    unsigned passes = 0, longest = 0, most = 0, held_window = 0, held_slot = 0, real_start = wifi_ms();
     for (;;) {
+        const unsigned began = wifi_ms();
+        unsigned pass_sent = 0;
         const unsigned rx_before = j->rx_cmplt, tx_before = j->tx_w, done_before = j->tx_done;
         r = wifi_join_look(regions, info, d2h_mb, last, next, j);
         if (r) break;
@@ -3039,10 +3063,27 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             }
             if (sr) unsent++;
             else sent++;
+            pass_sent++;
         }
         if (r) break;
+        if (b2l_net_waiting() != 0) {
+            if ((unsigned)__builtin_popcountll(j->tx_busy) >= wifi_txbufs - 1) held_window++;
+            else held_slot++;
+        }
+        if (pass_sent > most) most = pass_sent;
+        passes++;
+        if (wifi_ms() - began > longest) longest = wifi_ms() - began;
         idle = j->rx_cmplt != rx_before || j->tx_w != tx_before ? 0 : idle + 1;
         step = idle < 100 ? 2 : 10;
+        if (idle >= 100 && wifi_dark_ms > 10 && b2l_fb_display_is_off()) {
+            static int said_dark;
+            step = wifi_dark_ms;
+            if (!said_dark) {
+                said_dark = 1;
+                wlog("mode 25: the display is off and nothing moves: the link is looked at every %u ms until a frame "
+                    "comes or goes (b2l_wifi_dark_ms)\n", step);
+            }
+        }
         delay_for_interval(step, NSEC_PER_MSEC);
         ms += step;
         /* (round 135: a link's first report after 15 s, for the links that last less than a minute: a car's) */
@@ -3051,6 +3092,11 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             wlog("mode 25: after about %u s: %u frames received, %u sent (%u not sent, %u in flight, %u completed, %u "
                 "given up on, %u completions not ok); group keys renewed %u\n", ms / 1000, j->rx_cmplt - rx_start, sent,
                 unsent, (unsigned)__builtin_popcountll(j->tx_busy), j->tx_done, j->tx_lost, j->tx_bad, j->group_keys);
+            wlog("mode 25: sending: %u passes in %u ms by the clock, the longest %u ms of work; at most %u frames in one "
+                "pass; frames left waiting %u times for the chip's fill (%u in flight) and %u times for a slot still out\n",
+                passes, wifi_ms() - real_start, longest, most, held_window, wifi_txbufs - 1, held_slot);
+            passes = longest = most = held_window = held_slot = 0;
+            real_start = wifi_ms();
             b2l_net_report();
         }
     }
@@ -5107,6 +5153,7 @@ b2l_wifi_diag_start(void)
     /* Round 135: see wifi_home. Anything but 1 is "not asked for". */
     if (!PE_parse_boot_argn("b2l_wifi_home", &wifi_home, sizeof(wifi_home)) || wifi_home != 1) wifi_home = 0;
     if (!PE_parse_boot_argn("b2l_wifi_slow", &wifi_slow, sizeof(wifi_slow)) || wifi_slow != 1) wifi_slow = 0;
+    if (PE_parse_boot_argn("b2l_wifi_dark_ms", &wifi_dark_ms, sizeof(wifi_dark_ms)) && wifi_dark_ms > 200) wifi_dark_ms = 200;
     if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 26) {
         wlog("diagnostic disabled; no MMIO access\n");
         return;

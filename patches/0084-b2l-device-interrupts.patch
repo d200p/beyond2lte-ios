@@ -1,0 +1,32 @@
+S10 port, round 136: interrupts of the chip's devices (pexpert/arm/b2l_gic_spi.h).
+
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -104,6 +104,8 @@
+     for (unsigned i = 0; i < MAX_CPUS; ++i) total += b2l_cpu_irq_count(i, timer);
+     return total;
+ }
++
++#include "b2l_gic_spi.h"
+ 
+ void
+ pe_init_fiq(void)
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3067,6 +3067,7 @@
+ extern uint32_t b2l_irq_ack(void);
+ extern void b2l_irq_eoi(uint32_t iar);
+ extern void b2l_irq_record(unsigned intid);
++extern bool b2l_spi_handle(unsigned intid);     /* pexpert/arm/b2l_gic_spi.h */
+ extern void b2l_pc_sample(arm_saved_state_t *state);
+ #endif
+ 
+@@ -3101,7 +3102,7 @@
+ 			ml_interrupt_masked_debug_end();
+ 		} else if (intid == 1) {
+ 			cpu_signal_handler();
+-		} else {
++		} else if (!b2l_spi_handle(intid)) {
+ 			b2l_irq_eoi(iar);
+ 			panic("B2L GIC: unexpected unregistered IRQ %u", intid);
+ 		}

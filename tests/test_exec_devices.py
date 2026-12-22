@@ -5,7 +5,8 @@ Only the exact programs, only once the library is published; bluetoothd also get
 its transport and speed; a caller's own value of a setting stays; no room leaves
 the exec as it was; a failing copy is reported; cameracaptured starting again
 and again loses its library until the next boot, and so does videocodecd, each
-by its own count.
+by its own count. audiomxd is given nothing: when it starts again and again the
+vibration motor's driver is told, once.
 """
 from pathlib import Path
 import subprocess, tempfile
@@ -38,6 +39,8 @@ static int exec_add_user_string(struct image_params *i, const char *s, int seg, 
 int b2l_bt_tool_is_ready(void) { return bt; }
 int b2l_cam_is_ready(void) { return cam; }
 int b2l_vtenc_is_ready(void) { return vt; }
+static int audio_restarts;
+void b2l_haptic_audio_restarts(void) { audio_restarts++; }
 const char b2l_bt_tool_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-bluetool-test.dylib";
 const char b2l_cam_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-cam-test.dylib";
 const char b2l_vtenc_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-vtenc-test.dylib";
@@ -131,6 +134,12 @@ int main(void) {
  for (int k = 0; k < 20; k++) { now_s += 2; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
  now_s += 100000; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added && traced == 1);
  i = setup(tool, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1);
+ /* audiomxd (round 136): nothing added, ever; far apart its starts say nothing, the fourth quick one in a row does, once */
+ const char *audio = "/usr/libexec/audiomxd";
+ for (int k = 0; k < 6; k++) { now_s += 60; i = setup(audio, "A=1"); assert(!b2l_exec_devices(&i, 8) && !added && !audio_restarts); }
+ for (int k = 0; k < 3; k++) { now_s += 11; i = setup(audio, NULL); assert(!b2l_exec_devices(&i, 8) && !added && !audio_restarts); }
+ for (int k = 0; k < 9; k++) { now_s += 11; i = setup(audio, NULL); assert(!b2l_exec_devices(&i, 8) && !added && audio_restarts == 1); }
+ for (int k = 0; k < 9; k++) { now_s += 1; i = setup("/usr/libexec/audiomxd2", NULL); assert(!b2l_exec_devices(&i, 8) && !added && audio_restarts == 1); }
  puts("exec devices tests passed");
  return 0;
 }

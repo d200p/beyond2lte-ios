@@ -25,6 +25,8 @@ extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_ro
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* S10 port: B2LMali draws the scaled frame onto the panel (see runCopy). */
 extern "C" void b2l_mif_for_display(int on);
+extern "C" void b2l_shub_panel(uint32_t aor);           /* the panel's level, for the light sensor's log lines */
+extern "C" void b2l_shub_screen(int on);                /* bsd/dev/b2l_shub.c: the sensors slower, or off, in the dark */
 extern "C" int b2l_mali_present_scaled(uint32_t source_id, uint32_t panel_id, uint32_t width, uint32_t height,
     uint64_t *gpu_ns);
 
@@ -116,6 +118,7 @@ class AppleCLCD : public IOMobileFramebuffer {
 	IOTimerEventSource *fVsync;
 	uint64_t            fVsyncCount;
 
+	void publishLayerLimits(void);
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
 	static void deconDumpMain(void *owner, wait_result_t result);
 	void deconDump(void);
@@ -144,7 +147,7 @@ public:
 	bool          fConsolePaused;
 	/* Present-path counters, reported every 10 s for the first 60 reports;
 	 * guarded by fLock. */
-	uint32_t      fPerfSwaps, fPerfCopies, fPerfFull, fPerfReports, fPerfWaits, fCopyLogs;
+	uint32_t      fPerfSwaps, fPerfCopies, fPerfFull, fPerfWaits, fCopyLogs;
 	uint64_t      fPerfPixels, fPerfTicks, fPerfMaxTicks, fPerfWritten, fPerfWaitTicks;
 	/* One queued presentation (guarded by fLock) and the copy worker. */
 	struct Layer { B2LSurface *s; int32_t sx, sy, dx, dy, w, h; };
@@ -462,6 +465,7 @@ AppleCLCD::start(IOService *provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
+	publishLayerLimits();
 	/*
 	 * Round 125 (boot 124): no "DisplayPipePlaneBaseAlignment" here. It was a
 	 * number (64) since October; iOS wants a dictionary there
@@ -479,6 +483,48 @@ AppleCLCD::start(IOService *provider)
 	return true;
 }
 
+/*
+ * Round 136: what this display takes as a layer.
+ *
+ * QuartzCore's window server reads these keys from the display's service when
+ * it starts, and takes a display that says nothing for one of Apple's: several
+ * layers in a frame, YCbCr ones among them. It then hands a full-screen Metal
+ * layer or a video's '420f' surface to SwapEnd as a layer of its own and
+ * composites only the rest. Here a frame of more than one layer leaves the
+ * GPU's way (1.6 ms) for the CPU's copy, and a layer that is not BGRA is not
+ * drawn at all. Boot 127, with Maps open: some 2000 frames in a row at 10 to
+ * 14 ms each. Told the truth, the window server draws everything into one
+ * layer on the GPU.
+ *
+ * The keys and what they mean were found by Scion on the same iOS
+ * (docs/ios27/DISPLAY-LAYERS.md; docs/third-party.md); there it gave Maps its
+ * map and the camera its viewfinder. b2l_fb_layers=N publishes N layers, 0
+ * nothing at all, as before.
+ */
+void
+AppleCLCD::publishLayerLimits(void)
+{
+	unsigned layers = 1;
+
+	PE_parse_boot_argn("b2l_fb_layers", &layers, sizeof(layers));
+	if (layers == 0) {
+		b2l_diag_record("B2L FB: layer limits not published (b2l_fb_layers=0): several layers a frame are taken for possible\n");
+		return;
+	}
+	setProperty("IOMFBYUVSupportKey", false);
+	setProperty("IOMFBYUVPackedUnSupported", true);
+	setProperty("IOMFBYUV420UnSupported", true);
+	setProperty("IOMFBRGBMultiPlaneSupportKey", false);
+	OSDictionary *limits = OSDictionary::withCapacity(1);
+	OSNumber *most = OSNumber::withNumber((unsigned long long)layers, 32);
+	if (limits != NULL && most != NULL && limits->setObject("MaxNumLayers", most)) {
+		setProperty("IOMFBNumLayers", limits);
+	}
+	OSSafeReleaseNULL(most);
+	OSSafeReleaseNULL(limits);
+	b2l_diag_record("B2L FB: published: %u layer%s a frame, BGRA only (b2l_fb_layers)\n", layers, layers == 1 ? "" : "s");
+}
+
 void
 AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 {
@@ -493,25 +539,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 
 	if (fb->fProbe != NULL && count % 300 == 0) fb->probeTick();
 	IOLockLock(fb->fLock);
-	if (count % 600 == 0 && fb->fPerfReports < 60) {
-		uint64_t total_ns, max_ns;
-		absolutetime_to_nanoseconds(fb->fPerfTicks, &total_ns);
-		absolutetime_to_nanoseconds(fb->fPerfMaxTicks, &max_ns);
-		fb->fPerfReports++;
-		uint64_t wait_ns;
-		absolutetime_to_nanoseconds(fb->fPerfWaitTicks, &wait_ns);
-		uint64_t flip_ns = 0, clean_ns = 0;
-		absolutetime_to_nanoseconds(fb->fPerfFlipTicks, &flip_ns);
-		absolutetime_to_nanoseconds(fb->fPerfCleanTicks, &clean_ns);
-		IOLog("B2L FB PERF: vsync=%llu swaps=%u copies=%u full=%u kpix=%llu written_kb=%llu copy_ms=%llu max_copy_us=%llu waits=%u wait_ms=%llu flips=%u flip_ms=%llu clean_ms=%llu fallbacks=%u\n",
-		    count, fb->fPerfSwaps, fb->fPerfCopies, fb->fPerfFull, fb->fPerfPixels / 1000,
-		    fb->fPerfWritten / 1024, total_ns / 1000000, max_ns / 1000, fb->fPerfWaits, wait_ns / 1000000,
-		    fb->fPerfFlips, flip_ns / 1000000, clean_ns / 1000000, fb->fPerfFallbacks);
-		fb->fPerfFlips = fb->fPerfFallbacks = 0;
-		fb->fPerfFlipTicks = fb->fPerfCleanTicks = 0;
-		fb->fPerfSwaps = fb->fPerfCopies = fb->fPerfFull = fb->fPerfWaits = 0;
-		fb->fPerfPixels = fb->fPerfTicks = fb->fPerfMaxTicks = fb->fPerfWritten = fb->fPerfWaitTicks = 0;
-	}
+	/* (round 136: the B2L FB PERF line of the first ten minutes is gone, B2L FRAMES and the GPU's pass clock say it
+	 * for the whole run; its counters are no longer set to zero under the wake's fPerfCopies comparison) */
 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
 		IOMobileFramebufferUserClient *client =
 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
@@ -548,7 +577,7 @@ get32(const uint8_t *p, uint32_t off)
 	return v;
 }
 
-static uint32_t b2l_fb_swaps_logged;
+static uint32_t b2l_fb_swaps_logged, b2l_fb_odd_frames;
 /* Presentation telemetry for the LIVE reporter: swaps, the longest gap between
  * two swaps since the last snapshot and how many gaps exceeded two seconds. */
 static uint64_t b2l_fb_swap_count, b2l_fb_swap_last_abs, b2l_fb_swap_max_gap_abs, b2l_fb_swap_long_gaps;
@@ -1049,6 +1078,7 @@ AppleCLCD::applyBlank(void)
 	 */
 	panelWatch(off ? "before off" : "before on");
 	if (!off) b2l_mif_for_display(1);
+	b2l_shub_screen(!off);
 	/* Build 37: the black goes out with the frames still running; then the
 	 * frames are held and the panel gets display off + sleep in. On wake it
 	 * gets sleep out + display on, still held, and only then frames resume. */
@@ -1930,12 +1960,6 @@ AppleCLCD::swap(const uint8_t *rec)
 	uint32_t mask = get32(rec, 0x14c);
 	uint32_t disabled = get32(rec, 0x150);
 	b2l_fb_swap_note();
-	static unsigned records;
-	if (__atomic_fetch_add(&records, 1, __ATOMIC_RELAXED) < 32) {
-		b2l_diag_record("B2L FB RECORD: swap=%u updated=0x%x disabled=0x%x ids=%u,%u,%u,%u\n",
-		    get32(rec, 0x98), mask, disabled, get32(rec, 0x9c),
-		    get32(rec, 0xa0), get32(rec, 0xa4), get32(rec, 0xa8));
-	}
 
 	Job job;
 	job.count = 0;
@@ -1965,6 +1989,17 @@ AppleCLCD::swap(const uint8_t *rec)
 		Layer *l = &job.layer[job.count++];
 		l->s = s;     /* reference released by runCopy */
 		l->sx = sx; l->sy = sy; l->dx = dx; l->dy = dy; l->w = w; l->h = h;
+	}
+
+	/* Round 136: frames the GPU's way does not take: more than one layer, or one that is not BGRA (the first, then
+	 * every 256th). None is expected now that the limits are published. */
+	if (job.count > 1 || (job.count == 1 && job.layer[0].s->pixelFormat != B2L_FB_FORMAT_BGRA)) {
+		const uint32_t n = ++b2l_fb_odd_frames;
+		if (n <= 4 || n % 256 == 0) {
+			const Layer *l = &job.layer[job.count - 1];
+			b2l_diag_record("B2L FB: frame of %u layers (%u so far); the last one: %ux%u fmt 0x%x at %d,%d %dx%d\n", job.count, n,
+			    l->s->width, l->s->height, l->s->pixelFormat, l->dx, l->dy, l->w, l->h);
+		}
 	}
 
 	/* The previous presentation's buffers stay readable until it is copied;
@@ -2069,34 +2104,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
     __unused void *reference)
 {
     if (args == NULL) return kIOReturnBadArgument;
-    static unsigned samples;
-    if(__atomic_fetch_add(&samples,1,__ATOMIC_RELAXED)<64)
-        b2l_diag_record("B2L FB CALL: pid=%d selector=%u scalar_in=%u struct_in=%llu struct_out=%llu\n",
-            proc_selfpid(),selector,args?args->scalarInputCount:0,
-            args?(uint64_t)args->structureInputSize:0,args?(uint64_t)args->structureOutputSize:0);
 
 	IOReturn ret = kIOReturnSuccess;
 	uint64_t out[2] = { 0, 0 };
 	uint32_t outCount = 0;
 
-	/* 0058: preserve unknown block/parameter failures while capturing their ABI.
-	 * No profile data is fabricated from the requested output length. */
-	if (selector == 68 || selector == 79 || selector == kB2LFBSetContrast) {
-		static unsigned detailSamples;
-		if (__atomic_fetch_add(&detailSamples, 1, __ATOMIC_RELAXED) < 24) {
-			uint64_t values[3] = { 0, 0, 0 }, input = 0;
-			if (args->scalarInput != NULL) {
-				for (unsigned i = 0; i < args->scalarInputCount && i < 3; ++i)
-					values[i] = args->scalarInput[i];
-			}
-			if (args->structureInputDescriptor == NULL && args->structureInput != NULL)
-				memcpy(&input, args->structureInput,
-				    args->structureInputSize < sizeof(input) ? args->structureInputSize : sizeof(input));
-			b2l_diag_record("B2L FB DETAIL: pid=%d selector=%u values=0x%llx,0x%llx,0x%llx input=0x%llx\n",
-			    proc_selfpid(), selector, values[0], values[1], values[2], input);
-		}
-	}
-
+	/* (round 136: the B2L FB CALL, FB DETAIL and FB RECORD samples of the first calls are gone; a selector
+	 * that is not answered still says so below, twice) */
 	switch (selector) {
 	/* Native wrappers: 0x2294bf384 (74), 0x2294c00d4 (84),
 	 * 0x2294c1adc (88), pristine iOS 26.6.2 cache, unslid addresses. */
@@ -2208,13 +2222,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		break;
     default:
 		ret = kIOReturnUnsupported;
-		/* S10 port: up to 24 calls per unsupported scalar-only selector, with
-		 * their values and time, to find iOS's display power request. */
+		/* S10 port: the first two calls of each unsupported scalar-only selector,
+		 * with their values and time (24 of each until round 136: they found
+		 * iOS's display power request in boot 16). */
 		if (selector < 128 && args->structureInputSize == 0 && args->structureOutputSize == 0 &&
 		    args->structureInputDescriptor == NULL && args->structureOutputDescriptor == NULL) {
 			static uint32_t powerSamples[128];
-			if (__atomic_load_n(&powerSamples[selector], __ATOMIC_RELAXED) < 24 &&
-			    __atomic_fetch_add(&powerSamples[selector], 1, __ATOMIC_RELAXED) < 24) {
+			if (__atomic_load_n(&powerSamples[selector], __ATOMIC_RELAXED) < 2 &&
+			    __atomic_fetch_add(&powerSamples[selector], 1, __ATOMIC_RELAXED) < 2) {
 				uint64_t v[2] = { 0, 0 }, ns = 0;
 				for (unsigned i = 0; args->scalarInput != NULL && i < args->scalarInputCount && i < 2; ++i)
 					v[i] = args->scalarInput[i];

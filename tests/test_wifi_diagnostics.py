@@ -131,6 +131,8 @@ int b2l_net_attach(const uint8_t address[6]) { (void)address; assert(0); return 
 void b2l_net_link(int up) { (void)up; assert(0); }
 void b2l_net_input(const uint8_t *frame, unsigned length) { (void)frame; (void)length; assert(0); }
 unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) { (void)frame; (void)room; assert(0); return 0; }
+unsigned b2l_net_waiting(void) { assert(0); return 0; }
+int b2l_fb_display_is_off(void) { assert(0); return 0; }
 void b2l_net_report(void) { assert(0); }
 /* round 111: iOS's Wi-Fi (bsd/net/b2l_wifi_sta.c), never reached here */
 void b2l_mif_for_display(int on) { (void)on; }
@@ -222,6 +224,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     if (!strcmp(name, "b2l_wifi_hostcap") && size == 4) return 0;  /* round 115: the default */
     if (!strcmp(name, "b2l_wifi_defer") && size == 4) return 0;
     if ((!strcmp(name, "b2l_wifi_home") || !strcmp(name, "b2l_wifi_slow")) && size == 4) return 0;  /* round 135: not given */
+    if (!strcmp(name, "b2l_wifi_dark_ms") && size == 4) return 0;  /* round 136: the default */
     assert(!strcmp(name, "b2l_wifi_diag") && size == 4);
     if (mode == -1) return 0;
     *(uint32_t *)value = (uint32_t)mode; return 1;

@@ -21,6 +21,10 @@
 
 #define B2L_FG_ADDR          0x36
 #define B2L_CHG_ADDR         0x69
+/* round 136: the chip's top block, for the vibration motor alone (bsd/dev/haptic/hakios.max77705_haptic.h names the bits) */
+#define B2L_MAX77705_TOP_ADDR       0x66
+#define B2L_MAX77705_TOP_MAINCTRL1  0x02
+#define B2L_MAX77705_TOP_MCONFIG    0x10
 #define B2L_FG_REPCAP        0x05
 #define B2L_FG_REPSOC        0x06
 #define B2L_FG_TEMP          0x08
@@ -219,6 +223,59 @@ static inline unsigned
 b2l_fg_vempty_recover_millivolts(uint16_t raw)
 {
     return (unsigned)(raw & 0x7Fu) * 40u;
+}
+
+/*
+ * Round 136: what the phone draws, one line for each stretch of display on or off (and one every 90 readings,
+ * half an hour, of a long stretch). The standby drain was worked out by hand from the percentages so far
+ * (about 435 mA); this gives it for every stretch, with a charger or without.
+ */
+#define B2L_POWER_PERIOD_MIN   3u      /* shorter stretches are not said */
+#define B2L_POWER_PERIOD_MAX   90u
+
+struct b2l_power_period {
+    bool started, off, external;       /* external: a charger was there at some reading */
+    unsigned samples;
+    int64_t sum;
+    int lowest, highest;
+    uint64_t began_s;
+};
+
+/* One reading. True when a stretch ended that is worth a line: `done` holds it and `seconds` its length. */
+static inline bool
+b2l_power_period_feed(struct b2l_power_period *p, bool off, uint64_t now_s, int milliamps, bool external,
+    struct b2l_power_period *done, unsigned *seconds)
+{
+    bool said = false;
+    if (p->started && (p->off != off || p->samples >= B2L_POWER_PERIOD_MAX)) {
+        if (p->samples >= B2L_POWER_PERIOD_MIN) {
+            *done = *p;
+            *seconds = (unsigned)(now_s - p->began_s);
+            said = true;
+        }
+        p->started = false;
+    }
+    if (!p->started) {
+        p->started = true;
+        p->off = off;
+        p->external = false;
+        p->samples = 0;
+        p->sum = 0;
+        p->lowest = p->highest = milliamps;
+        p->began_s = now_s;
+    }
+    p->samples++;
+    p->sum += milliamps;
+    if (milliamps < p->lowest) p->lowest = milliamps;
+    if (milliamps > p->highest) p->highest = milliamps;
+    if (external) p->external = true;
+    return said;
+}
+
+static inline int
+b2l_power_period_mean(const struct b2l_power_period *p)
+{
+    return p->samples != 0 ? (int)(p->sum / (int64_t)p->samples) : 0;
 }
 
 #endif

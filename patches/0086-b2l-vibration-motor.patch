@@ -1,0 +1,12 @@
+S10 port, round 136: the vibration motor (bsd/dev/b2l_haptic.c), ported from Scion's driver for the Galaxy S9.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -236,6 +236,7 @@
+ bsd/dev/b2l_usb_gadget.c optional b2l
+ bsd/dev/b2l_mfc.c optional b2l
+ bsd/dev/b2l_mfc_dec.c optional b2l
++bsd/dev/b2l_haptic.c optional b2l
+ bsd/net/flowadv.c			optional networking bound-checks
+ bsd/net/content_filter.c		optional content_filter bound-checks
+ bsd/net/content_filter_crypto.c         optional content_filter bound-checks

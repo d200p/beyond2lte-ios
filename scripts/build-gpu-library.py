@@ -46,6 +46,8 @@ def main():
                     '-framework', 'IOSurface', '-lobjc',
                     '-install_name', '/usr/local/lib/b2l-gpu.dylib',
                     str(ROOT / 'userspace/b2l-gpu.c'), str(ROOT / 'userspace/b2l-mtltest.c'),
+                    # S10 port, round 136: the phone's orientation, from the sensor hub
+                    str(ROOT / 'userspace/b2l-orientation.c'),
                     '-o', str(a.output)], check=True)
     plain_calls.convert_and_sign(a.output)
     data = a.output.read_bytes()
@@ -177,13 +179,21 @@ def main():
     cam_rows = [','.join('0x%02x' % b for b in cam[i:i + 20]) for i in range(0, len(cam), 20)]
     # S10 port, round 130: the library that registers iOS's software HEVC encoder in videocodecd
     # (userspace/b2l-vtenc.c). It links nothing of VideoToolbox: it looks the functions up when it starts.
+    # Round 136: and Scion's hardware decoder for this phone's video codec block, in the same library: it registers
+    # nothing when the kernel has no /dev/hakios-mfc (userspace/mfc27/mfc27.c). Its warnings do not stop the build.
     vtenc_out = a.output.parent / 'b2l-vtenc.dylib'
+    mfc_object = a.output.parent / 'mfc27.o'
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
+                    '-O2', '-Wall', '-Wextra', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics',
+                    '-I', str(ROOT / 'xnu-overlay/bsd/dev/mfc'),
+                    '-c', str(ROOT / 'userspace/mfc27/mfc27.c'), '-o', str(mfc_object)], check=True)
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
                     '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', '-fno-ptrauth-returns',
                     '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-fblocks',
                     '-I', str(ROOT / 'userspace'), '-framework', 'CoreFoundation',
+                    '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'IOSurface',
                     '-install_name', '/usr/local/lib/b2l-vtenc.dylib',
-                    str(ROOT / 'userspace/b2l-vtenc.c'), '-o', str(vtenc_out)], check=True)
+                    str(ROOT / 'userspace/b2l-vtenc.c'), str(mfc_object), '-o', str(vtenc_out)], check=True)
     plain_calls.convert_and_sign(vtenc_out)
     vtenc = vtenc_out.read_bytes()
     if len(vtenc) > LIMIT:

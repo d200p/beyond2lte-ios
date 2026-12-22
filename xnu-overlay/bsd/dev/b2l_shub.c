@@ -1,0 +1,1398 @@
+// SPDX-License-Identifier: APSL-2.0
+/*
+ * S10 port, round 136: the Galaxy S10's sensor hub: the accelerometer, the gyroscope, the magnetometer and the barometer
+ * as iOS's own sensors, and the interface turned with the phone.
+ *
+ * The sensors hang on a Broadcom BCM47752 (satellite navigation and a small processor in one chip), on an SPI bus of the
+ * Exynos. At every start the chip runs its ROM and is given its program, Samsung's, from the kernel image's slot
+ * (ssp/b2l_shub_slot.h, filled on the owner's computer; an empty slot: nothing of this runs).
+ *
+ * From Scion-Project/scion-kernel (main at b5d1759), whose drivers/ is under the Apple Public Source License 2.0:
+ * drivers/input/ssp/hakios.ssp_{power,link,fw,proto,screen}.c and drivers/soc/exynos/hakios.exynos_spi.c, seen running
+ * on a Galaxy S9. MODIFIED on 22 December 2026 and put in one file: the frames, the packets and their acknowledgements,
+ * the sync with the ROM, the program's writing and the sensors' protocol are theirs. What is this phone's own, read as
+ * facts in Samsung's kernel for it, in its device tree and on the phone itself:
+ *   - the bus (USI16, spi@10970000, in PERIC1), its clocks and all the pins; the clock is the 26 MHz oscillator, so the
+ *     wire runs at 6.5 MHz whatever CMU_TOP does (Samsung: up to 25);
+ *   - no supply is switched: LDO21, the hub's, is always on; the chip is held in standby and let go instead;
+ *   - what the hub is told of the board: positions, thermistor, the magnetometer's matrix;
+ *   - the sizes of the samples (ssp/hakios.bcm_shub.h).
+ * And of this tree: sensors run only while somebody listens, slower or not at all with the screen dark; the phone's
+ * orientation is worked out here and handed out on /dev/hakios-orientation, one number each time it changes, to the
+ * library in backboardd (userspace/b2l-orientation.c), which therefore sleeps until the phone is turned; no console, no
+ * raw device, no satellite navigation.
+ *
+ * A pin bank has no "set" register, and two of the hub's banks are other drivers' too (the amplifiers' bus on GPH0, the
+ * Wi-Fi chip's power on GPG0): every change of a shared bank goes through b2l_pins_rmw() here.
+ *
+ * Boot arguments: b2l_shub=0 leaves the hub alone; b2l_shub_hid= the sensors iOS is given (1 accelerometer, 2 gyroscope,
+ * 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity; 0xf by itself: the light sensor sits under the panel and what
+ * it reads of the panel's own light is only logged for now, the proximity sensor's lamp is seen through it);
+ * b2l_shub_turn=1 swaps the two landscapes, =2 leaves the orientation out. Log lines start with "B2L SHUB:".
+ */
+#if defined(ARM64_BOARD_CONFIG_B2L)
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <mach/mach_time.h>
+#include <mach/mach_types.h>
+#include <miscfs/devfs/devfs.h>
+#include <pexpert/pexpert.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/fcntl.h>
+#include <sys/kauth.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/proc.h>
+#include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#include <arm64/b2l_diag.h>
+#include "mfc/b2l_mfc_mark.h"
+#include "ssp/b2l_shub_model.h"
+#include "ssp/b2l_shub_slot.h"
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern void delay(int usec);
+extern void IOSleep(unsigned milliseconds);
+extern void b2l_sha256(const void *, size_t, uint8_t[32]);
+/* iokit/Kernel/arm/hid/B2LHIDSensors.h: the services made (bits by B2L_SENSOR_*), and one event of one of them */
+extern void b2l_hid_sensors_publish(uint32_t mask);
+extern void b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3]);
+
+void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
+void b2l_shub_init(void);
+void b2l_shub_screen(int on);
+void b2l_shub_panel(uint32_t aor);
+void b2l_shub_interval(int sensor, uint32_t interval_us);
+void b2l_shub_quiesce(void);
+
+#define say(...)                b2l_diag_record("B2L SHUB: " __VA_ARGS__)
+
+/* PERIC1's clocks: the bus's gates, its divider, the choice of its source */
+#define CMU_PERIC1_PA           0x10800000ull
+#define CMU_SIZE                0x4000
+#define CMU_BUS_MUX             0x02A0          /* bit 4: CMU_TOP's clock rather than the oscillator's; bit 7: busy */
+#define CMU_BUS_DIV             0x1830          /* [3:0] ratio - 1; bit 16: busy */
+#define CMU_GATE_BUS_RESET      0x2080
+#define CMU_GATE_BUS_CLOCK      0x2108
+#define CMU_GATE_BUS_PCLK       0x210C
+#define CMU_QCH_BUS             0x3070
+#define CMU_GATE_ON             ((1u << 20) | (1u << 21))       /* manual, open */
+#define USI16_MODE_PA           0x10821048ull   /* 2: the block is an SPI */
+#define USI_MODE_SPI            2u
+#define SPI_PA                  0x10970000ull
+
+#define CH_CFG                  0x00
+#define  CH_TXCH_ON             (1u << 0)
+#define  CH_RXCH_ON             (1u << 1)
+#define  CH_CPHA                (1u << 2)
+#define  CH_CPOL                (1u << 3)
+#define  CH_SW_RST              (1u << 5)
+#define MODE_CFG                0x08
+#define  MODE_TRAILCNT          (0x3ffu << 19)
+#define SLAVE_SEL               0x0C
+#define INT_EN                  0x10
+#define STATUS                  0x14
+#define TX_DATA                 0x18
+#define RX_DATA                 0x1C
+#define PACKET_CNT              0x20
+#define PENDING_CLR             0x24
+#define  PND_ALL                0x1e
+#define SWAP_CFG                0x28
+#define FB_CLK                  0x2C
+#define USI_CON                 0xC4
+#define FIFO_LEVEL              0x7fu           /* a FIFO of 64 */
+#define FIFO_LOAD               32u             /* half of it: the receive side never fills */
+
+/* the pins; a bank is CON, DAT, PUD, DRV */
+#define GPIO_PERIC1_PA          0x10830000ull
+#define GPIO_PERIC0_PA          0x10430000ull
+#define GPIO_ALIVE_PA           0x15850000ull
+#define GPH0                    0x0E0           /* PERIC1: 0-3 the bus, 6 and 7 the amplifiers' */
+#define GPG0                    0x080           /* PERIC0: 2 NSTDBY; the Wi-Fi chip's power beside it */
+#define PIN_NSTDBY              2
+#define GPG4                    0x0E0           /* PERIC0: 1 MCU_REQ, 2 MCU_RESP */
+#define PIN_MCU_REQ             1
+#define PIN_MCU_RESP            2
+#define GPA0                    0x000           /* ALIVE: 5 AP_SLEEP, high while the phone runs */
+#define PIN_AP_SLEEP            5
+#define GPA1                    0x020           /* ALIVE: 7 HOST_REQ, high while the hub has something */
+#define PIN_HOST_REQ            7
+#define PIN_CON                 0x0
+#define PIN_DAT                 0x4
+#define PIN_PUD                 0x8
+
+/* what the board's device tree says of the sensors */
+#define AP_TYPE                 1
+#define AP_REVISION             1
+#define ACCEL_POSITION          4
+#define MAG_POSITION            7
+static const uint8_t thermistor[4] = { 0x41, 0x04, 0x4a, 0x04 };        /* up 0x0441, sub 0x044a */
+static const uint8_t mag_matrix[27] = {
+	0x69, 0x53, 0xba, 0x25, 0x91, 0x0a, 0x00, 0xdb, 0xd3, 0x37, 0x5f, 0xee, 0xe1, 0x19,
+	0x00, 0xa8, 0xff, 0x6c, 0x86, 0x07, 0xbf, 0xfd, 0x5c, 0x63, 0x0a, 0x99, 0x1c
+};
+
+#define START_AFTER_MS          40000u          /* after the device was made: iOS has started, the first Wi-Fi join is over */
+#define LOCK_TRIES              1000000u
+#define NSTDBY_LOW_MS           20
+#define AFTER_POWER_MS          50
+#define AUTOBAUD_BYTES          36
+#define AUTOBAUD_MS             100
+#define SYNC_TRIES              6
+#define SYNC_EVERY_MS           100
+#define AUTOBAUD_TRIES          5
+#define VERSION_MS              250
+#define VERSION_TRIES           5
+#define RELIABLE_MS             500
+#define RELIABLE_TRIES          10
+#define START_MS                40
+#define SSP_MS                  400
+#define TIME_MS                 20
+#define INIT_DONE_MS            1000
+#define ACK_EVERY               100
+#define WAKE_SETTLE_MS          2000            /* the screen dark this long before the hub hears of it */
+#define SILENT_MS               5000            /* an accelerometer that is on and says nothing this long: start again */
+#define STARTS_MOST             3
+#define TRY_LASTS_MS            5000            /* the mark on the disk becomes "done" after this much running */
+#define TEXTS_SAID              24
+#define LIGHTS_SAID             40
+
+/* Filled by the script; volatile, because a compiler sees only zeros here. */
+__attribute__((used, aligned(16)))
+volatile struct b2l_shub_slot b2l_shub_slot_image = { B2L_SHUB_SLOT_MAGIC_INIT, 0, 0, { 0 }, { 0 } };
+
+static vm_offset_t cmu, usi, spi, gpio1, gpio0, alive;
+static uint32_t given = B2L_SENSORS_DEFAULT, turning;
+static volatile uint32_t interval_us[B2L_SENSORS];      /* what iOS last asked of each */
+static volatile bool stopped;                           /* the phone is being turned off */
+static volatile uint64_t dark_since_ms;                 /* 0: the screen is lit */
+static volatile uint32_t panel_aor;
+static uint8_t kernel_digest[32];
+
+static LCK_GRP_DECLARE(shub_grp, "b2l_shub");
+static LCK_SPIN_DECLARE(pins_lock, &shub_grp);
+static LCK_MTX_DECLARE(turn_lock, &shub_grp);           /* the orientation: the hub's thread and the device's reader */
+static int turn_now, turn_told;
+
+static inline uint32_t
+reg_get(vm_offset_t base, uint32_t off)
+{
+	return *(volatile uint32_t *)(base + off);
+}
+
+static inline void
+reg_put(vm_offset_t base, uint32_t off, uint32_t value)
+{
+	*(volatile uint32_t *)(base + off) = value;
+	__asm__ volatile("dsb oshst" ::: "memory");
+}
+
+static uint64_t
+now_ms(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+static uint64_t
+deadline(uint32_t n, uint32_t scale)
+{
+	uint64_t at = 0;
+
+	clock_interval_to_deadline(n, scale, &at);
+	return at;
+}
+
+/* ---- the pins ------------------------------------------------------------------------------------------------- */
+
+/*
+ * A register of a pin bank, some bits of it changed, in one hold of the one lock every driver of a shared bank uses. It
+ * is asked for a bounded number of times: nobody holds it for longer than a read and a write, so a lock that cannot be
+ * had is held by a processor that was stopped (a restart stops the others where they are), and waiting would hang that.
+ */
+void
+b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value)
+{
+	boolean_t held = FALSE;
+
+	for (uint32_t tries = 0; tries < LOCK_TRIES && !held; tries++) {
+		held = lck_spin_try_lock(&pins_lock);
+	}
+	{
+		const uint32_t was = reg_get((vm_offset_t)reg, 0), want = (was & ~mask) | (value & mask);
+
+		if (want != was) {
+			reg_put((vm_offset_t)reg, 0, want);
+		}
+	}
+	if (held) {
+		lck_spin_unlock(&pins_lock);
+	}
+}
+
+static void
+pin_field(vm_offset_t bank, uint32_t reg, unsigned pin, uint32_t value)
+{
+	b2l_pins_rmw((volatile uint32_t *)(bank + reg), 0xfu << (4 * pin), value << (4 * pin));
+}
+
+static void
+pin_set(vm_offset_t bank, unsigned pin, bool high)
+{
+	b2l_pins_rmw((volatile uint32_t *)(bank + PIN_DAT), 1u << pin, high ? 1u << pin : 0);
+}
+
+/* an output: the level first, so that it never drives the other one */
+static void
+pin_out(vm_offset_t bank, unsigned pin, bool high)
+{
+	pin_set(bank, pin, high);
+	pin_field(bank, PIN_CON, pin, 1);
+}
+
+static bool
+host_req(void)
+{
+	return ((reg_get(alive, GPA1 + PIN_DAT) >> PIN_HOST_REQ) & 1) != 0;
+}
+
+/* ---- the bus: Scion's Exynos SPI master, polled, the chip select by hand ---------------------------------------- */
+
+static void
+bus_flush(void)
+{
+	const uint32_t ch = reg_get(spi, CH_CFG) & ~(CH_TXCH_ON | CH_RXCH_ON);
+	const uint64_t end = deadline(1, NSEC_PER_MSEC);
+
+	reg_put(spi, PACKET_CNT, 0);
+	reg_put(spi, CH_CFG, ch);
+	reg_put(spi, CH_CFG, ch | CH_SW_RST);
+	while (((reg_get(spi, STATUS) >> 6) & FIFO_LEVEL) != 0 && mach_absolute_time() < end) {
+	}
+	while (((reg_get(spi, STATUS) >> 15) & FIFO_LEVEL) != 0 && mach_absolute_time() < end) {
+		(void)reg_get(spi, RX_DATA);
+	}
+	reg_put(spi, CH_CFG, ch);
+	reg_put(spi, PENDING_CLR, PND_ALL);
+	reg_put(spi, PENDING_CLR, 0);
+}
+
+static bool
+bus_start(void)
+{
+	static const uint16_t gates[] = { CMU_GATE_BUS_PCLK, CMU_GATE_BUS_CLOCK, CMU_GATE_BUS_RESET };
+	uint64_t end;
+
+	for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
+		reg_put(cmu, gates[i], reg_get(cmu, gates[i]) | CMU_GATE_ON);
+		if ((reg_get(cmu, gates[i]) & CMU_GATE_ON) != CMU_GATE_ON) {
+			say("a gate of the bus's clocks stays shut (%04x: %08x): the block is not touched\n", gates[i], reg_get(cmu, gates[i]));
+			return false;
+		}
+	}
+	reg_put(cmu, CMU_QCH_BUS, reg_get(cmu, CMU_QCH_BUS) | 3);
+	reg_put(cmu, CMU_BUS_MUX, reg_get(cmu, CMU_BUS_MUX) & ~(1u << 4));
+	reg_put(cmu, CMU_BUS_DIV, reg_get(cmu, CMU_BUS_DIV) & ~0xfu);
+	end = deadline(1, NSEC_PER_MSEC);
+	while (((reg_get(cmu, CMU_BUS_MUX) & (1u << 7)) != 0 || (reg_get(cmu, CMU_BUS_DIV) & (1u << 16)) != 0) && mach_absolute_time() < end) {
+	}
+	reg_put(usi, USI16_MODE_PA & 0xfff, USI_MODE_SPI);
+	b2l_pins_rmw((volatile uint32_t *)(gpio1 + GPH0 + PIN_PUD), 0xffffu, 0);
+	b2l_pins_rmw((volatile uint32_t *)(gpio1 + GPH0 + PIN_CON), 0xffffu, 0x2222u);
+	reg_put(spi, USI_CON, 0);                               /* its reset value holds the block in reset */
+	reg_put(spi, SLAVE_SEL, 1);                             /* nobody selected, by hand */
+	reg_put(spi, INT_EN, 0);
+	reg_put(spi, MODE_CFG, 0);
+	reg_put(spi, PACKET_CNT, 0);
+	reg_put(spi, SWAP_CFG, 0);
+	reg_put(spi, CH_CFG, CH_CPOL | CH_CPHA);
+	reg_put(spi, MODE_CFG, MODE_TRAILCNT);                  /* bytes, no DMA */
+	reg_put(spi, FB_CLK, 0);
+	bus_flush();
+	say("bus: clocks mux %08x divider %08x, mode %x, pins %08x\n", reg_get(cmu, CMU_BUS_MUX), reg_get(cmu, CMU_BUS_DIV),
+	    reg_get(usi, USI16_MODE_PA & 0xfff), reg_get(gpio1, GPH0 + PIN_CON));
+	return true;
+}
+
+static uint8_t txf[SHUB_SSI_FRAME + 8], rxf[SHUB_SSI_FRAME + 8];
+static uint32_t bus_errors;
+
+/* txf's first bytes out, as many back into rxf */
+static bool
+xfer(uint32_t len)
+{
+	uint32_t done = 0;
+
+	reg_put(spi, SLAVE_SEL, 0);
+	while (done < len) {
+		const uint32_t n = len - done > FIFO_LOAD ? FIFO_LOAD : len - done;
+		const uint64_t end = deadline(10, NSEC_PER_MSEC);
+		uint32_t got = 0;
+
+		bus_flush();
+		for (uint32_t i = 0; i < n; i++) {
+			reg_put(spi, TX_DATA, txf[done + i]);
+		}
+		reg_put(spi, CH_CFG, reg_get(spi, CH_CFG) | CH_TXCH_ON | CH_RXCH_ON);
+		while (got < n) {
+			if (((reg_get(spi, STATUS) >> 15) & FIFO_LEVEL) != 0) {
+				rxf[done + got++] = (uint8_t)reg_get(spi, RX_DATA);
+			} else if (mach_absolute_time() > end) {
+				break;
+			}
+		}
+		reg_put(spi, CH_CFG, reg_get(spi, CH_CFG) & ~(CH_TXCH_ON | CH_RXCH_ON));
+		if (got != n) {
+			if (bus_errors++ < 3) {
+				say("bus: a transfer of %u bytes stopped at %u (status %08x)\n", len, done + got, reg_get(spi, STATUS));
+			}
+			bus_flush();
+			break;
+		}
+		done += n;
+	}
+	reg_put(spi, SLAVE_SEL, 1);
+	return done == len;
+}
+
+/* ---- frames and packets: Scion's hakios.ssp_link.c ---------------------------------------------------------------- */
+
+static struct shub_tl_rx tlrx;
+static struct {
+	uint8_t tx_seq, tx_rel;                 /* next to send */
+	uint8_t rx_seq, rx_rel;                 /* last received */
+	bool rx_rel_any, rel_ack_seen, rel_nacked, synced;
+	uint8_t rel_acked;
+	uint32_t unacked, packets, bad;
+} tl;
+static struct {                                 /* the acknowledgement owed to the hub, paid once a frame has been read */
+	bool want;
+	uint16_t flags;
+	uint8_t rel;
+} owed;
+static struct { bool seen; uint32_t asic, rom, patch; } hubver;
+static struct shub_ssp_rx ssprx;
+static uint8_t last_status;
+static uint64_t bytes_in;
+static uint32_t look_ms;                        /* the thread's sleep between two looks; 0: loading, 0.5 ms and awake */
+static bool hub_fell;                           /* the hub reported an exception of its own */
+static uint32_t texts_said;
+
+static bool pay_ack(void);
+static void handle_packet(const uint8_t *raw, size_t len);
+static void ssp_stream(void);
+
+static void
+feed(const uint8_t *p, size_t n)
+{
+	bytes_in += n;
+	for (size_t i = 0; i < n; i++) {
+		if (shub_tl_byte(&tlrx, p[i]) == SHUB_TL_PACKET) {
+			handle_packet(tlrx.buf, tlrx.len);
+		}
+	}
+}
+
+/* one frame of the hub's */
+static bool
+ssi_rx(void)
+{
+	uint32_t len, len2;
+
+	memset(txf, 0, 3);
+	txf[0] = SHUB_SSI_RX;
+	if (!xfer(3)) {
+		return false;
+	}
+	last_status = rxf[0];
+	len = shub_le16(rxf + 1);
+	if (len == 0) {
+		len = 254;              /* no length: read anyway, as Samsung's driver does */
+	}
+	if (len > SHUB_SSI_FRAME - 3) {
+		len = SHUB_SSI_FRAME - 3;
+	}
+	memset(txf, 0, (size_t)len + 3);
+	txf[0] = SHUB_SSI_RX;
+	if (!xfer(len + 3)) {
+		return false;
+	}
+	last_status = rxf[0];
+	len2 = shub_le16(rxf + 1);
+	feed(rxf + 3, len2 < len ? len2 : len);
+	return true;
+}
+
+/* m bytes to the hub, what it did not take sent again, three times at most; what it says meanwhile is heard */
+static bool
+ssi_tx(const uint8_t *p, uint32_t m)
+{
+	static uint8_t pending[SHUB_SSI_PAYLOAD];
+	uint32_t left = m;
+
+	if (m > sizeof(pending)) {
+		return false;
+	}
+	memcpy(pending, p, m);
+	if (shub_ssi_room(last_status) != 0 && m > shub_ssi_room(last_status)) {
+		IOSleep(1);
+	}
+	for (int tries = 0; tries < 3 && left > 0; tries++) {
+		uint32_t nread, taken;
+
+		txf[0] = SHUB_SSI_TX;
+		txf[1] = (uint8_t)left;
+		txf[2] = (uint8_t)(left >> 8);
+		memcpy(txf + 3, pending, left);
+		txf[3 + left] = 0;
+		txf[4 + left] = 0;
+		if (!xfer(left + 5)) {
+			return false;
+		}
+		last_status = rxf[0];
+		nread = shub_le16(rxf + 1);
+		taken = shub_le16(rxf + 3 + left);
+		if (nread > 0) {
+			feed(rxf + 3, nread < left ? nread : left);
+		}
+		if (taken >= left) {
+			return true;
+		}
+		memmove(pending, pending + taken, left - taken);
+		left -= taken;
+	}
+	return left == 0;
+}
+
+/* one exchange: the hub woken with MCU_REQ, what it has read, then ours written */
+static bool
+exchange(const uint8_t *p, uint32_t n)
+{
+	bool ok = true;
+	int frames = 0;
+
+	pin_set(gpio0 + GPG4, PIN_MCU_REQ, true);
+	IOSleep(1);
+	while (ok && host_req() && frames++ < 64) {
+		ok = ssi_rx() && pay_ack();
+	}
+	for (uint32_t at = 0; ok && at < n;) {
+		const uint32_t chunk = n - at > SHUB_SSI_PAYLOAD - 8 ? SHUB_SSI_PAYLOAD - 8 : n - at;
+
+		ok = ssi_tx(p + at, chunk) && pay_ack();
+		at += chunk;
+		while (ok && host_req() && frames++ < 64) {
+			ok = ssi_rx() && pay_ack();
+		}
+	}
+	pin_set(gpio0 + GPG4, PIN_MCU_REQ, false);
+	return ok;
+}
+
+/* the hub listened to for `ms`, or until done() is true */
+static void
+pump(uint32_t ms, bool (*done)(void))
+{
+	const uint64_t end = deadline(ms, NSEC_PER_MSEC);
+
+	do {
+		if (stopped || (done != NULL && done())) {
+			return;
+		}
+		if (host_req()) {
+			(void)exchange(NULL, 0);
+		} else if (look_ms != 0) {
+			IOSleep(look_ms);
+		} else {
+			delay(500);
+		}
+	} while (mach_absolute_time() < end);
+}
+
+static bool
+send_packet(uint16_t flags, const uint8_t *payload, uint16_t size, bool reliable)
+{
+	static uint8_t framed[2 * SHUB_TL_MAX + 64];
+	struct shub_pkt p = { .seq = tl.tx_seq, .flags = flags, .payload = payload, .size = size };
+	size_t n;
+
+	if (!(flags & SHUB_F_INTERNAL)) {
+		if (tl.unacked > 0) {
+			p.flags |= SHUB_F_ACK;
+			p.detail[0] = tl.rx_seq;
+			tl.unacked = 0;
+		}
+		if (reliable) {
+			p.flags |= SHUB_F_RELIABLE;
+			p.detail[1] = tl.tx_rel;
+		}
+	}
+	n = shub_tl_build(framed, sizeof(framed), &p);
+	if (n == 0) {
+		return false;
+	}
+	tl.tx_seq++;
+	return exchange(framed, (uint32_t)n);
+}
+
+static void
+owe(uint16_t flags, uint8_t rel)
+{
+	owed.want = true;
+	owed.flags = flags;
+	owed.rel = rel;
+}
+
+static bool
+pay_ack(void)
+{
+	struct shub_pkt p = { .seq = tl.tx_seq, .flags = (uint16_t)(SHUB_F_ACK | owed.flags) };
+	uint8_t b[32];
+	size_t n;
+
+	if (!owed.want) {
+		return true;
+	}
+	owed.want = false;
+	p.detail[0] = tl.rx_seq;
+	p.detail[2] = owed.rel;
+	p.detail[3] = owed.rel;
+	tl.unacked = 0;
+	n = shub_tl_build(b, sizeof(b), &p);
+	if (n == 0) {
+		return false;
+	}
+	tl.tx_seq++;
+	return ssi_tx(b, (uint32_t)n);
+}
+
+static void
+hub_text(const char *what, const uint8_t *d, size_t n)
+{
+	char text[140];
+	size_t k = 0;
+
+	if (texts_said++ >= TEXTS_SAID) {
+		return;
+	}
+	for (size_t i = 0; i < n && k + 1 < sizeof(text); i++) {
+		text[k++] = d[i] >= 0x20 && d[i] < 0x7f ? (char)d[i] : '.';
+	}
+	text[k] = 0;
+	say("the hub's %s: %s\n", what, text);
+}
+
+static void
+deliver_rpcs(const uint8_t *p, size_t n)
+{
+	size_t at = 0;
+	uint16_t id, len;
+	const uint8_t *d;
+	int r;
+
+	while ((r = shub_rpc_next(p, n, &at, &id, &d, &len)) == 1) {
+		switch (id) {
+		case SHUB_RPC_VERSION:
+			if (len >= 12) {
+				hubver.asic = shub_le32(d);
+				hubver.rom = shub_le32(d + 4);
+				hubver.patch = shub_le32(d + 8);
+				hubver.seen = true;
+			}
+			break;
+		case SHUB_RPC_SENSOR_RSP:
+			if (len >= 2 && shub_le16(d) <= len - 2) {
+				shub_ssp_rx_add(&ssprx, d + 2, shub_le16(d));
+				ssp_stream();
+			}
+			break;
+		case SHUB_RPC_EXCEPTION:
+		case SHUB_RPC_EXCEPTION_TEXT:
+			hub_fell = hub_fell || id == SHUB_RPC_EXCEPTION;
+			hub_text("exception", d, len);
+			break;
+		case SHUB_RPC_LOG:
+		case SHUB_RPC_LOG2:
+			if (len > 2) {
+				hub_text("log", d + 2, (size_t)len - 2);
+			}
+			break;
+		default:
+			break;                  /* the satellites' side of the chip: nobody here asks it anything */
+		}
+	}
+	if (r < 0) {
+		tl.bad++;
+	}
+}
+
+static void
+handle_packet(const uint8_t *raw, size_t len)
+{
+	struct shub_pkt p;
+
+	if (shub_tl_parse(raw, len, &p) != SHUB_TL_OK) {
+		tl.bad++;
+		return;
+	}
+	tl.packets++;
+	if (p.flags & SHUB_F_RELIABLE_ACK) {
+		tl.rel_acked = p.detail[2];
+		tl.rel_ack_seen = true;
+	}
+	if (p.flags & SHUB_F_RELIABLE_NACK) {
+		tl.rel_nacked = true;
+	}
+	if (p.flags & SHUB_F_INTERNAL) {
+		if (p.size >= 8 && p.payload[0] == SHUB_TLI_SEQ_RESPONSE) {
+			tl.tx_seq = (uint8_t)(p.payload[2] + 1);
+			tl.tx_rel = (uint8_t)(p.payload[4] + 1);
+			tl.rx_seq = p.payload[5];
+			tl.rx_rel = (uint8_t)(p.payload[6] - 1);
+			tl.rx_rel_any = true;
+			tl.synced = true;
+		}
+		return;
+	}
+	tl.rx_seq = p.seq;
+	if (p.flags & SHUB_F_RELIABLE) {
+		const uint8_t rel = p.detail[1];
+
+		if (tl.rx_rel_any && rel == tl.rx_rel) {
+			owe(SHUB_F_RELIABLE_ACK, rel);
+			return;                 /* heard before */
+		}
+		if (tl.rx_rel_any && rel != (uint8_t)(tl.rx_rel + 1)) {
+			owe(SHUB_F_RELIABLE_NACK, tl.rx_rel);
+			return;
+		}
+		tl.rx_rel = rel;
+		tl.rx_rel_any = true;
+		owe(SHUB_F_RELIABLE_ACK, rel);
+	} else if (p.size > 0 && ++tl.unacked >= ACK_EVERY) {
+		owe(0, 0);
+	}
+	if (p.size > 0) {
+		deliver_rpcs(p.payload, p.size);
+	}
+}
+
+static bool
+is_synced(void)
+{
+	return tl.synced;
+}
+
+static bool
+autobaud_and_sync(const char *who)
+{
+	uint8_t burst[AUTOBAUD_BYTES];
+
+	memset(burst, 0x80, sizeof(burst));
+	tl.synced = false;
+	for (int a = 0; a < AUTOBAUD_TRIES && !stopped; a++) {
+		(void)exchange(burst, sizeof(burst));
+		pump(AUTOBAUD_MS, NULL);
+		for (int s = 1; s <= SYNC_TRIES; s++) {
+			const uint8_t req[2] = { SHUB_TLI_SEQ_REQUEST, (uint8_t)s };
+
+			(void)send_packet(SHUB_F_INTERNAL | SHUB_F_IGNORE_SEQID, req, 2, false);
+			pump(SYNC_EVERY_MS, is_synced);
+			if (tl.synced) {
+				return true;
+			}
+		}
+	}
+	say("%s does not answer (%llu bytes read, %u packets, %u refused, %u of garbage, status %02x, HOST_REQ %u, MCU_RESP %u)\n", who,
+	    bytes_in, tl.packets, tl.bad, tlrx.garbage, last_status, host_req(), (reg_get(gpio0, GPG4 + PIN_DAT) >> PIN_MCU_RESP) & 1);
+	return false;
+}
+
+static bool
+rel_heard(void)
+{
+	return tl.rel_ack_seen || tl.rel_nacked;
+}
+
+/* sent again until the hub has acknowledged it */
+static bool
+send_reliable(const uint8_t *payload, uint16_t size)
+{
+	const uint8_t rel = tl.tx_rel;
+	bool taken = false;
+
+	for (int t = 0; t < RELIABLE_TRIES && !taken && !stopped; t++) {
+		tl.rel_ack_seen = false;
+		tl.rel_nacked = false;
+		tl.tx_rel = rel;
+		if (send_packet(0, payload, size, true)) {
+			pump(RELIABLE_MS, rel_heard);
+			taken = tl.rel_ack_seen && tl.rel_acked == rel;
+		}
+	}
+	tl.tx_rel = (uint8_t)(rel + 1);
+	return taken;
+}
+
+static bool
+version_seen(void)
+{
+	return hubver.seen;
+}
+
+static bool
+ask_version(const char *who)
+{
+	static const uint8_t req[2] = { SHUB_RPC_VERSION_REQ, 0 };
+
+	hubver.seen = false;
+	for (int t = 0; t < VERSION_TRIES && !hubver.seen && !stopped; t++) {
+		(void)send_reliable(req, sizeof(req));
+		pump(VERSION_MS, version_seen);
+	}
+	say("%s: %s, chip %08x, ROM %08x, patch level %08x\n", who, hubver.seen ? "answers" : "no version", hubver.asic, hubver.rom,
+	    hubver.patch);
+	return hubver.seen;
+}
+
+static void
+link_forget(void)
+{
+	memset(&tl, 0, sizeof(tl));
+	memset(&tlrx, 0, sizeof(tlrx));
+	memset(&owed, 0, sizeof(owed));
+	memset(&ssprx, 0, sizeof(ssprx));
+}
+
+/* ---- the program ------------------------------------------------------------------------------------------------- */
+
+static bool
+load_program(void)
+{
+	static uint8_t body[4 + 2 + SHUB_PATCH_MAX_RECORD], pay[SHUB_TL_MAX];
+	const uint8_t *program = (const uint8_t *)(uintptr_t)b2l_shub_slot_image.data;
+	const uint32_t bytes = b2l_shub_slot_image.length, entry = b2l_shub_slot_image.entry;
+	const uint64_t from = now_ms();
+	const uint8_t *data;
+	size_t at = 0;
+	uint32_t addr, sent = 0;
+	uint16_t n;
+
+	while (shub_patch_next(program, bytes, &at, &addr, &data, &n) == 1) {
+		shub_put32(body, addr);
+		body[4] = (uint8_t)n;
+		body[5] = (uint8_t)(n >> 8);
+		memcpy(body + 6, data, n);
+		if (!send_reliable(pay, (uint16_t)shub_rpc_put(pay, SHUB_RPC_WRITE_MEM, body, (uint16_t)(6 + n)))) {
+			say("the program's write %u (%08x, %u bytes) is not acknowledged\n", sent + 1, addr, n);
+			return false;
+		}
+		sent++;
+	}
+	say("the program is written: %u writes in %llu ms; started at %08x\n", sent, now_ms() - from, entry);
+	shub_put32(body, entry);
+	(void)send_packet(0, pay, (uint16_t)shub_rpc_put(pay, SHUB_RPC_START_APP, body, 4), false);
+	IOSleep(START_MS);
+	link_forget();
+	return autobaud_and_sync("the program") && ask_version("the program");
+}
+
+/* what the slot holds is what was put there, and a program of writes only; said once */
+static bool
+program_whole(void)
+{
+	const uint32_t bytes = b2l_shub_slot_image.length;
+	const uint8_t *program = (const uint8_t *)(uintptr_t)b2l_shub_slot_image.data;
+	struct shub_patch_info info;
+	uint8_t have[32];
+	bool same = true;
+
+	if (bytes > B2L_SHUB_SLOT_CAP) {
+		say("not a slot this kernel reads\n");
+		return false;
+	}
+	b2l_sha256(program, bytes, have);
+	for (unsigned i = 0; i < 32; i++) {
+		same = same && have[i] == b2l_shub_slot_image.sha256[i];
+	}
+	if (!same || !shub_patch_check(program, bytes, &info)) {
+		say("the slot's %u bytes are %s: the hub stays off\n", bytes, same ? "not a program of writes" : "not the ones that were put there");
+		return false;
+	}
+	say("the program: %u writes, %u bytes, %08x-%08x\n", info.records, info.bytes, info.lo, info.hi);
+	return true;
+}
+
+/* ---- the sensors' protocol: Scion's hakios.ssp_proto.c --------------------------------------------------------------- */
+
+static struct {
+	uint32_t init_done, frames, frame_errors;
+	bool answered;
+	uint16_t answer_opts, answer_len;
+	uint8_t answer[64];
+	uint64_t found;
+	uint32_t fw_rev;
+	uint8_t accel_range;
+} ssp;
+static uint32_t period[B2L_SENSORS];            /* what the hub was told, in ms; 0: off */
+static struct shub_hid_als als;
+static struct shub_hid_prox prox;
+static struct b2l_turn turn;
+static uint32_t lights_said, light_last;
+static uint32_t light_aor;
+static uint64_t accel_at_ms;
+static uint32_t samples[B2L_SENSORS];
+
+static void
+on_turn(int now)
+{
+	lck_mtx_lock(&turn_lock);
+	turn_now = now;
+	wakeup(&turn_now);
+	lck_mtx_unlock(&turn_lock);
+}
+
+static void
+on_light(const uint8_t *data)
+{
+	const uint32_t aor = panel_aor;
+	int32_t v[3];
+
+	if (!b2l_shub_event(B2L_SENSOR_LIGHT, data, 0, v) || lights_said >= LIGHTS_SAID) {
+		return;
+	}
+	/* for whoever sets auto-brightness up one day: what the sensor reads at each level of the panel above it */
+	if (lights_said == 0 || aor != light_aor || (uint32_t)v[0] > light_last + light_last / 4 + 3 || (uint32_t)v[0] + (uint32_t)v[0] / 4 + 3 < light_last) {
+		lights_said++;
+		light_last = (uint32_t)v[0];
+		light_aor = aor;
+		say("light: %d lux, %d K; r %u g %u b %u w %u, the panel at AOR %04x\n", v[0], v[1], shub_le16(data + 8), shub_le16(data + 10),
+		    shub_le16(data + 12), shub_le16(data + 14), aor);
+	}
+}
+
+static void
+on_sample(void *ctx __unused, const struct shub_sample *s)
+{
+	const uint64_t now = mach_absolute_time(), ms = now_ms();
+	unsigned sensor = 0;
+	int32_t v[3];
+	bool due = true;
+
+	while (sensor < B2L_SENSORS && b2l_sensor_ssp[sensor] != s->sensor) {
+		sensor++;
+	}
+	if (sensor == B2L_SENSORS) {
+		return;
+	}
+	samples[sensor]++;
+	if (sensor == B2L_SENSOR_LIGHT) {
+		on_light(s->data);
+	}
+	if (sensor == B2L_SENSOR_ACCEL) {
+		accel_at_ms = ms;
+	}
+	if (!b2l_shub_event(sensor, s->data, ssp.accel_range != 0 ? ssp.accel_range : SSP_ACCEL_RANGE_DEFAULT, v)) {
+		return;
+	}
+	if (sensor == B2L_SENSOR_ACCEL && turning < 2 && b2l_turn_step(&turn, v, ms, turning == 1)) {
+		on_turn(turn.now);
+	}
+	if ((given & (1u << sensor)) == 0) {
+		return;
+	}
+	switch (sensor) {
+	case B2L_SENSOR_LIGHT:
+		due = shub_hid_als_due(&als, (uint32_t)v[0], ms * 1000);
+		if (due) {
+			shub_hid_als_sent(&als, (uint32_t)v[0], ms * 1000);
+		}
+		break;
+	case B2L_SENSOR_PROXIMITY:
+		due = shub_hid_prox_due(&prox, (uint32_t)v[0]);
+		if (due) {
+			shub_hid_prox_sent(&prox, (uint32_t)v[0]);
+		}
+		break;
+	default:
+		due = interval_us[sensor] != 0; /* as on an iPhone: nothing before somebody asks */
+		break;
+	}
+	if (due) {
+		b2l_hid_sensor((int)sensor, now, v);
+	}
+}
+
+static void
+on_text(void *ctx __unused, const uint8_t *p, size_t n)
+{
+	hub_text("words", p, n);
+}
+
+static void
+ssp_stream(void)
+{
+	uint16_t opts;
+	const uint8_t *d;
+	size_t n, used;
+	int k;
+
+	while ((k = shub_ssp_rx_peek(&ssprx, &opts, &d, &n, &used)) != SSP_RX_NONE) {
+		if (k == SSP_RX_DATA) {
+			struct shub_frame_counts c = { 0 };
+
+			if (shub_ssp_frame(d, n, &c, NULL, on_sample, on_text) != SSP_FRAME_OK && ssp.frame_errors++ < 8) {
+				char hex[3 * 40 + 1];
+				size_t w = 0;
+
+				for (size_t i = c.stopped_at; i < n && i < c.stopped_at + 40; i++) {
+					w += (size_t)snprintf(hex + w, sizeof(hex) - w, "%02x ", d[i]);
+				}
+				hex[w] = 0;
+				say("a frame of %zu bytes is not understood from byte %zu: %s\n", n, c.stopped_at, hex);
+			}
+			ssp.frames++;
+			ssp.init_done += c.init_done;
+		} else {
+			ssp.answered = true;
+			ssp.answer_opts = opts;
+			ssp.answer_len = (uint16_t)(n < sizeof(ssp.answer) ? n : sizeof(ssp.answer));
+			memcpy(ssp.answer, d, ssp.answer_len);
+			ssprx.want_read = 0;
+		}
+		shub_ssp_rx_consume(&ssprx, used);
+	}
+}
+
+static bool
+ssp_answered(void)
+{
+	return ssp.answered;
+}
+
+static bool
+ssp_send(const uint8_t *p, uint16_t n)
+{
+	uint8_t pay[8 + 2 + 48], body[2 + 48];
+
+	if (n > 48) {
+		return false;
+	}
+	body[0] = (uint8_t)n;
+	body[1] = 0;
+	memcpy(body + 2, p, n);
+	return send_packet(0, pay, (uint16_t)shub_rpc_put(pay, SHUB_RPC_SENSOR_REQ, body, (uint16_t)(n + 2)), false);
+}
+
+/* one command: its 9-byte head, then the hub's answer (a read), or its go-ahead and our bytes (a write) */
+static bool
+ssp_cmd(uint8_t cmd, uint16_t type, uint8_t *buf, uint16_t len)
+{
+	const uint32_t look = look_ms;
+	uint8_t h[9];
+
+	shub_ssp_header(h, cmd, len, type, 0);
+	ssp.answered = false;
+	ssprx.want_read = type == SSP_AP2HUB_READ ? len : 0;
+	if (!ssp_send(h, sizeof(h))) {
+		return false;
+	}
+	if (len == 0) {
+		return true;
+	}
+	look_ms = look_ms > 2 ? 2 : look_ms;
+	pump(SSP_MS, ssp_answered);
+	look_ms = look;
+	if (!ssp.answered || ssp.answer_opts != type) {
+		say("command %02x: %s (options %x)\n", cmd, ssp.answered ? "another answer" : "no answer", ssp.answered ? ssp.answer_opts : 0);
+		ssprx.want_read = 0;
+		return false;
+	}
+	if (type == SSP_AP2HUB_READ) {
+		memcpy(buf, ssp.answer, len < ssp.answer_len ? len : ssp.answer_len);
+		return true;
+	}
+	return ssp_send(buf, len);
+}
+
+static bool
+init_seen(void)
+{
+	return ssp.init_done > 0;
+}
+
+/* the phone's clock to the hub, in ns: head and bytes in one packet; a go-ahead, if one comes, is not the next command's */
+static void
+send_time(void)
+{
+	uint8_t m[9 + 8];
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	shub_ssp_header(m, SSP_CURRENT_TIMESTAMP, 8, SSP_AP2HUB_WRITE, 0);
+	for (int i = 0; i < 8; i++) {
+		m[9 + i] = (uint8_t)(ns >> (8 * i));
+	}
+	ssp.answered = false;
+	if (ssp_send(m, sizeof(m))) {
+		pump(TIME_MS, ssp_answered);
+	}
+}
+
+/* the protocol's start, in the order Samsung's driver has for this phone */
+static bool
+ssp_start(void)
+{
+	uint8_t b[27] = { 0 };
+	unsigned taken = 0;
+
+	memset(&ssp, 0, sizeof(ssp));
+	memset(period, 0, sizeof(period));
+	pump(INIT_DONE_MS, init_seen);
+	if (!ssp_cmd(SSP_WHOAMI, SSP_AP2HUB_READ, b, 1) || b[0] != SSP_WHOAMI_ANSWER) {
+		say("the program is not the sensors' (%02x, not 55)\n", b[0]);
+		return false;
+	}
+	b[0] = AP_TYPE;
+	b[1] = AP_REVISION;
+	taken += ssp_cmd(SSP_AP_INFORMATION, SSP_AP2HUB_WRITE, b, 2);
+	b[0] = b[1] = ACCEL_POSITION;
+	b[2] = MAG_POSITION;
+	taken += ssp_cmd(SSP_SENSOR_FORMATION, SSP_AP2HUB_WRITE, b, 3);
+	b[0] = 0;
+	taken += ssp_cmd(SSP_GLASS_TYPE, SSP_AP2HUB_WRITE, b, 1);
+	memset(b, 0, sizeof(b));
+	if (ssp_cmd(SSP_SENSOR_SCANNING, SSP_AP2HUB_READ, b, 8)) {
+		ssp.found = (uint64_t)shub_le32(b) | (uint64_t)shub_le32(b + 4) << 32;
+	}
+	if ((ssp.found & (1ull << SSP_MAG)) != 0) {
+		memcpy(b, mag_matrix, sizeof(mag_matrix));
+		taken += ssp_cmd(SSP_SET_MAG_MATRIX, SSP_AP2HUB_WRITE, b, sizeof(mag_matrix));
+	}
+	memcpy(b, thermistor, sizeof(thermistor));
+	taken += ssp_cmd(SSP_SET_THERMISTOR, SSP_AP2HUB_WRITE, b, sizeof(thermistor));
+	if (ssp_cmd(SSP_FIRMWARE_REV, SSP_AP2HUB_READ, b, 4)) {
+		ssp.fw_rev = shub_le32(b);
+	}
+	if (ssp_cmd(SSP_GET_ACCEL_RANGE, SSP_AP2HUB_READ, b, 1)) {
+		ssp.accel_range = b[0] <= 16 ? b[0] : 0;
+	}
+	(void)ssp_cmd(SSP_AP_STATUS_WAKEUP, SSP_AP2HUB_WRITE, NULL, 0);
+	(void)ssp_cmd(SSP_AP_STATUS_RESUME, SSP_AP2HUB_WRITE, NULL, 0);
+	say("the sensors found: %016llx; program %u, accelerometer range %u g, %u of 5 settings taken\n", ssp.found, ssp.fw_rev, ssp.accel_range,
+	    taken);
+	send_time();
+	return ssp.found != 0;
+}
+
+/* ---- the hub's life -------------------------------------------------------------------------------------------------- */
+
+static void
+hub_off(void)
+{
+	pin_set(gpio0 + GPG0, PIN_NSTDBY, false);
+	pin_set(gpio0 + GPG4, PIN_MCU_REQ, false);
+}
+
+static bool
+bring_up(void)
+{
+	look_ms = 0;
+	hub_fell = false;
+	last_status = 0;
+	link_forget();
+	pin_field(gpio0 + GPG4, PIN_CON, PIN_MCU_RESP, 0);
+	pin_out(gpio0 + GPG4, PIN_MCU_REQ, false);
+	pin_field(alive + GPA1, PIN_PUD, PIN_HOST_REQ, 1);      /* pulled down, as the device tree has it */
+	pin_field(alive + GPA1, PIN_CON, PIN_HOST_REQ, 0);
+	pin_out(alive + GPA0, PIN_AP_SLEEP, true);
+	pin_out(gpio0 + GPG0, PIN_NSTDBY, false);
+	IOSleep(NSTDBY_LOW_MS);
+	pin_set(gpio0 + GPG0, PIN_NSTDBY, true);
+	IOSleep(AFTER_POWER_MS);
+	(void)exchange(NULL, 0);
+	return autobaud_and_sync("the ROM") && ask_version("the ROM") && load_program() && ssp_start();
+}
+
+/* each sensor at the period it is to have now; true if the hub took every change */
+static bool
+set_rates(bool dark)
+{
+	bool all = true;
+
+	for (unsigned i = 0; i < B2L_SENSORS; i++) {
+		const uint8_t id = b2l_sensor_ssp[i];
+		const uint32_t ms = (ssp.found & (1ull << id)) == 0 ? 0 :
+		    b2l_shub_period(i, interval_us[i], given, dark, lights_said < LIGHTS_SAID && samples[B2L_SENSOR_LIGHT] < 600);
+		uint8_t b[10] = { id };
+		bool ok;
+
+		if (ms == period[i]) {
+			continue;
+		}
+		shub_put32(b + 1, ms);
+		ok = ms == 0 ? ssp_cmd(SSP_SENSOR_REMOVE, SSP_AP2HUB_WRITE, b, 5) :
+		    ssp_cmd(period[i] != 0 ? SSP_CHANGE_DELAY : SSP_SENSOR_ADD, SSP_AP2HUB_WRITE, b, sizeof(b));
+		if (!ok) {
+			all = false;
+			continue;
+		}
+		period[i] = ms;
+		if (i == B2L_SENSOR_ACCEL) {
+			accel_at_ms = now_ms();
+			turn.primed = false;
+		}
+	}
+	look_ms = b2l_shub_look_ms(period);
+	return all;
+}
+
+static void
+mark_write(char state)
+{
+	const vfs_context_t ctx = vfs_context_kernel();
+	char text[B2L_MFC_MARK_BYTES];
+	vnode_t vp = NULLVP;
+	int resid = 0;
+
+	if (vnode_open(B2L_SHUB_MARK_PATH, FREAD | FWRITE | O_CREAT, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
+		return;
+	}
+	b2l_mfc_mark_make(text, state, kernel_digest);
+	if (vnode_isreg(vp) && vn_rdwr(UIO_WRITE, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, IO_SYNC, vfs_context_ucred(ctx), &resid,
+	    vfs_context_proc(ctx)) == 0) {
+		(void)VNOP_IOCTL(vp, F_FULLFSYNC, NULL, 0, ctx);
+	}
+	(void)vnode_close(vp, FREAD | FWRITE, ctx);
+}
+
+/* the letter this kernel left on the disk, or '\0' */
+static char
+mark_read(void)
+{
+	const vfs_context_t ctx = vfs_context_kernel();
+	char text[B2L_MFC_MARK_BYTES], mine[B2L_MFC_MARK_BYTES];
+	vnode_t vp = NULLVP;
+	int resid = 0;
+	char left = '\0';
+
+	if (vnode_open(B2L_SHUB_MARK_PATH, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
+		return left;
+	}
+	if (vnode_isreg(vp) && vn_rdwr(UIO_READ, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
+	    vfs_context_proc(ctx)) == 0 && resid == 0) {
+		b2l_mfc_mark_make(mine, text[0], kernel_digest);
+		left = memcmp(text, mine, sizeof(text)) == 0 ? text[0] : '\0';
+	}
+	(void)vnode_close(vp, FREAD, ctx);
+	return left;
+}
+
+/* the hub running, until it falls silent or the phone goes off */
+static void
+run(bool *marked)
+{
+	const uint64_t from = now_ms();
+	uint64_t timed = from, tried = 0;
+	bool told_dark = false;
+
+	while (!stopped) {
+		const uint64_t off = dark_since_ms, now = now_ms();
+		const bool dark = off != 0 && now >= off + WAKE_SETTLE_MS;
+
+		if (dark != told_dark) {
+			(void)ssp_cmd(dark ? SSP_AP_STATUS_SLEEP : SSP_AP_STATUS_WAKEUP, SSP_AP2HUB_WRITE, NULL, 0);
+			told_dark = dark;
+			tried = 0;
+			accel_at_ms = now;
+		}
+		if (tried == 0 || now - tried >= 1000) {
+			tried = set_rates(dark) ? 0 : now;
+		}
+		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, NULL);
+		if (!*marked && now - from >= TRY_LASTS_MS) {
+			*marked = true;
+			mark_write(B2L_SHUB_MARK_DONE);
+			say("running: %u accelerometer samples in the first %llu ms, %u frames not understood\n", samples[B2L_SENSOR_ACCEL], now - from,
+			    ssp.frame_errors);
+		}
+		if (now - timed >= 60000) {
+			timed = now;
+			send_time();
+		}
+		if (hub_fell || (!dark && period[B2L_SENSOR_ACCEL] != 0 && now_ms() - accel_at_ms > SILENT_MS)) {
+			say("%s after %llu s\n", hub_fell ? "the hub's program fell" : "the accelerometer says nothing any more", (now - from) / 1000);
+			return;
+		}
+	}
+}
+
+static void
+hub_thread(void *arg __unused, wait_result_t wait __unused)
+{
+	const char mark = b2l_shub_mark_next(mark_read());
+	bool marked = false, published = false;
+
+	IOSleep(START_AFTER_MS);
+	if (mark == '\0') {
+		say("TWO TRIES NEVER ENDED (%s): this kernel leaves the hub alone; another build tries again\n", B2L_SHUB_MARK_PATH);
+	} else if (!stopped && program_whole()) {
+		mark_write(mark);
+		cmu = ml_io_map(CMU_PERIC1_PA, CMU_SIZE);
+		usi = ml_io_map(USI16_MODE_PA & ~0xfffull, 0x1000);
+		spi = ml_io_map(SPI_PA, 0x1000);
+		gpio1 = ml_io_map(GPIO_PERIC1_PA, 0x1000);
+		alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
+		gpio0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
+		if (cmu == 0 || usi == 0 || spi == 0 || gpio1 == 0 || gpio0 == 0 || alive == 0) {
+			say("a block could not be mapped\n");
+		} else if (bus_start()) {
+			for (unsigned n = 0; n < STARTS_MOST && !stopped; n++) {
+				if (!bring_up()) {
+					continue;
+				}
+				if (!published) {
+					uint32_t have = 0;
+
+					for (unsigned i = 0; i < B2L_SENSORS; i++) {
+						have |= (ssp.found & (1ull << b2l_sensor_ssp[i])) != 0 ? 1u << i : 0;
+					}
+					given &= have;
+					published = true;
+					b2l_hid_sensors_publish(given);
+				}
+				run(&marked);
+			}
+			if (!stopped) {
+				hub_off();
+				say("the hub is left in standby: no sensors until the next boot\n");
+			}
+		}
+		if (!marked && !stopped) {
+			mark_write(B2L_SHUB_MARK_DONE);         /* it did not work, and did no harm */
+		}
+	}
+	thread_terminate(current_thread());
+	/* NOTREACHED */
+}
+
+/* ---- what the rest of the kernel tells it ------------------------------------------------------------------------------- */
+
+/* iokit/Kernel/arm/B2LFramebuffer.cpp, from any thread: the panel went dark (0) or came back */
+void
+b2l_shub_screen(int on)
+{
+	const uint64_t ms = on ? 0 : now_ms();
+
+	dark_since_ms = on || ms != 0 ? ms : 1;
+}
+
+/* iokit/Kernel/arm/B2LBacklight.h: the panel's level, for the light sensor's lines */
+void
+b2l_shub_panel(uint32_t aor)
+{
+	panel_aor = aor;
+}
+
+/* iokit/Kernel/arm/hid/B2LHIDSensors.h: the shortest interval any client of a service wants, in microseconds; 0: none */
+void
+b2l_shub_interval(int sensor, uint32_t us)
+{
+	if (sensor >= 0 && sensor < B2L_SENSORS) {
+		interval_us[sensor] = us;
+	}
+}
+
+/* the phone goes off: the hub in standby, no bus used */
+void
+b2l_shub_quiesce(void)
+{
+	stopped = true;
+	if (gpio0 != 0) {
+		hub_off();
+	}
+}
+
+/* ---- /dev/hakios-orientation ------------------------------------------------------------------------------------------------ */
+
+/* one reader, backboardd: read() waits until the orientation is another than the one it was last given, and gives it */
+static int
+turn_open(dev_t dev __unused, int flags __unused, int type __unused, struct proc *p __unused)
+{
+	lck_mtx_lock(&turn_lock);
+	turn_told = 0;
+	lck_mtx_unlock(&turn_lock);
+	return 0;
+}
+
+static int
+turn_close(dev_t dev __unused, int flags __unused, int type __unused, struct proc *p __unused)
+{
+	return 0;
+}
+
+static int
+turn_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
+{
+	int32_t now;
+	int error = 0;
+
+	if (uio_resid(uio) < (user_ssize_t)sizeof(now)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&turn_lock);
+	while (error == 0 && turn_now == turn_told) {
+		error = msleep(&turn_now, &turn_lock, PZERO | PCATCH, "b2l_turn", NULL);
+	}
+	now = turn_now;
+	if (error == 0) {
+		turn_told = now;
+	}
+	lck_mtx_unlock(&turn_lock);
+	return error != 0 ? error : uiomove((caddr_t)&now, (int)sizeof(now), uio);
+}
+
+static const struct cdevsw turn_cdevsw = {
+	.d_open = turn_open, .d_close = turn_close, .d_read = turn_read,
+	.d_write = eno_rdwrt, .d_ioctl = eno_ioctl, .d_stop = eno_stop,
+	.d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc, .d_type = 0,
+};
+
+/* bsd/kern/b2l_hakios_dev.h, once, before launchd: the device is there when backboardd starts, the hub later */
+void
+b2l_shub_init(void)
+{
+	thread_t thread = THREAD_NULL;
+	int on = 1, major;
+
+	PE_parse_boot_argn("b2l_shub", &on, sizeof(on));
+	PE_parse_boot_argn("b2l_shub_hid", &given, sizeof(given));
+	PE_parse_boot_argn("b2l_shub_turn", &turning, sizeof(turning));
+	if (on != 1 || b2l_shub_slot_image.length == 0) {
+		say("%s: no sensors, as before\n", on != 1 ? "b2l_shub=0" : "the image's firmware slot is empty (a public image)");
+		return;
+	}
+	b2l_sha256(version, strlen(version), kernel_digest);
+	if (turning < 2) {
+		major = cdevsw_add(-1, &turn_cdevsw);
+		if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-orientation") == NULL) {
+			say("/dev/hakios-orientation could not be made: the interface will not turn\n");
+		}
+	}
+	if (kernel_thread_start(hub_thread, NULL, &thread) != KERN_SUCCESS) {
+		say("no thread: no sensors\n");
+		return;
+	}
+	thread_deallocate(thread);
+}
+#endif /* ARM64_BOARD_CONFIG_B2L */

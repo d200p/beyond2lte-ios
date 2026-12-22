@@ -141,3 +141,62 @@ unmodified upstream tree. The causes are Windows-only: reopening a
 * The generated package renames the codename inside comments too. Measurements
   quoted in comments were taken on the S10+.
 * Neither upstream repository declares a license.
+
+## The battery's temperature (round 136)
+
+The fuel gauge's Temp register is written only by Android, from the
+battery's thermistor: under iOS it held the last value Android or the
+recovery left (23.00 C for the whole of boot 139). The thermistor is read
+now as the stock phone reads it: the processor's 12-bit converter at
+0x15C40000, channel 4 (3 is the charger's thermistor, 1 the USB port's),
+five conversions with the highest and the lowest left out, and the stock
+table of 23 points from 90 C to -20 C. The converter has two clock gates
+(CMU_CMGP + 0x2004 and + 0x2008) and two Q-channel words (+ 0x3008 and
++ 0x300C), as the stock kernel's clock tables have them and as Scion's
+driver for the S9 opens them: all four are opened for the reading, only the
+ones that were not open are written, and they are put back last first. (The
+first version of this round opened one gate only.)
+The first reading is made 90 s after the start and compared with the
+gauge's register: within 20 C iOS is given the thermistor's temperature
+from then on; further apart it keeps the register and the log says both
+(`B2L BATTERY: thermistor: ...`). Boot argument `b2l_batt_adc`: 0 never
+touches the converter, 2 measures and says only, 3 skips the comparison.
+
+The same driver says what the phone draws for each stretch of display on
+or off (`B2L BATTERY: the display was off for ...`), with the CPUs' load
+over it: the standby drain was only ever worked out by hand (about 435 mA).
+
+## Ten fingers (round 136)
+
+The touch controller reports each finger in its own event with a finger
+number; the driver kept one. All ten are passed to iOS now, each with its
+own identity, and all are lifted when the display goes off or the
+controller stops answering: pinch and two-finger gestures need it.
+
+## What is still missing (22 December 2026, round 136)
+
+From what iOS looked for and did not find in boot 139, and from what the
+followed projects now have. In the order in which it would be felt.
+
+| What | State here | What it needs |
+| --- | --- | --- |
+| Wireless CarPlay | pairs, the car goes away (docs/carplay-wireless.md) | the eighth test with the iAP2 and link log |
+| Video above 144p | the MFC block decodes H.264 and HEVC, written in this round and not run (docs/video-decoder.md) | the phone's first boot with it |
+| Fluid animation | about 12 ms for each full-screen layer; the job interrupt is in this round | the bench of this round decides what comes next |
+| Haptics | the MAX77705's motor, written in this round and not run (docs/audio-bringup.md) | the phone's first boot with it |
+| Microphones | none | the codec brought up and ABOX's capture side (docs/audio-bringup.md) |
+| Cameras | the torch only | sensors, the image processor: far |
+| Motion, compass, barometer | the BCM47752 sensor hub, written in this round and not run (docs/sensors-bringup.md) | the phone's first boot with it |
+| Automatic brightness, proximity | read for the log only | the panel's own light taken out of the light sensor's reading |
+| GPS | none | a position engine: Broadcom's is closed, and Scion has none either |
+| Cellular | none | the Shannon modem's link; far |
+| NFC, ultra wideband | none | not planned (no such radio for iOS's stack) |
+| Wi-Fi power saving | off | the mailbox's deep-sleep handshake (docs/wifi-bringup.md) |
+| System sleep | none | everything above it first |
+| Speaker protection | none: keep the volume at 60 to 70 % | the amplifiers' protection firmware |
+| Daemons that restart for ever | seputil, lskdd and others | a write on iOS's own partition, with the owner's word |
+| `kern.monotonicclock_usecs` | not answered | on an iPhone a platform driver gives it; its rate's meaning is not known, so it is not made up |
+| Display selectors 50 and 55 | not answered | brightness correction and a data block not understood: not made up |
+| fileindexerd | ends twice a boot | it cannot subscribe to file events (ENODEV) |
+
+App Store and whatever needs FairPlay or activation stay out.

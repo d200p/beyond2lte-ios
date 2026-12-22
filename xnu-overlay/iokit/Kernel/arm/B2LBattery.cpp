@@ -8,6 +8,13 @@
  * platform UEFI HsI2cDxe does (pins GPM12-0/GPM13-0 function 2, USI mode I2C,
  * reset, 400 kHz timing from the 200 MHz input clock) unless the boot chain
  * already left it configured. Boot argument b2l_battery=0 disables the driver.
+ *
+ * Round 136: the battery's temperature is its thermistor's, measured with the
+ * processor's converter as the stock phone does (b2l_thermistor.h), no longer
+ * the gauge's Temp register that only Android writes. Boot argument
+ * b2l_batt_adc: 0 the converter is never touched, 1 (the default) iOS is given
+ * the thermistor's temperature when its first reading is within 20 C of that
+ * register, 2 measured and said only, 3 given without the comparison.
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -21,6 +28,7 @@
 #include <libkern/OSAtomic.h>
 #include <arm64/b2l_diag.h>
 #include "b2l_battery_model.h"
+#include "b2l_thermistor.h"
 
 #define B2L_BAT_HSI2C        0x15D60000ull
 #define B2L_BAT_GPIO         0x15C30000ull   /* pinctrl@15C30000 (CMGP) */
@@ -31,6 +39,8 @@
 #define B2L_BAT_USI_I2C      0x4             /* I2C_SW_CONF */
 #define B2L_BAT_CLOCK        200000000u
 #define B2L_BAT_POLL_MS      20000
+#define B2L_BAT_THERM_AFTER_US  90000000ull     /* round 136: the converter is first read a minute and a half in */
+#define B2L_BAT_THERM_LINES  150
 
 /* The power source powerd matches by class name (IOServiceMatching). */
 class AppleSmartBattery : public IOPMPowerSource {
@@ -267,9 +277,24 @@ class B2LBattery : public IOService {
 	struct b2l_battery_state last;
 	struct b2l_battery_empty_watch emptyWatch;      /* round 135: empty as the stock phone has it */
 	bool published, keepAlive;
+	/* Round 136: the battery's real temperature, from its thermistor (b2l_thermistor.h). */
+	IOMemoryMap *adcMap, *gateMap, *qchMap;
+	volatile uint8_t *adc, *gate, *qch;
+	int thermMode;                  /* boot-arg b2l_batt_adc: 0 off, 1 used when it agrees, 2 said only, 3 used */
+	struct b2l_therm_watch thermWatch;
+	unsigned thermLines, thermMissed;
+	bool thermHave, thermSaid;
+	int thermLast, thermSaidCenti;
+	/* Round 136: what the phone draws in each stretch of display on or off. */
+	struct b2l_power_period period;
+	uint64_t periodBusy, periodIdle;
+	unsigned periodLines;
 public:
 	volatile bool halting;          /* the power-off path owns the bus: the poll stands down */
 	void haltKick();
+	/* Round 136: the vibration motor's two registers of the chip's top block (bsd/dev/b2l_haptic.c). */
+	IOReturn motorTransfer(uint8_t reg, uint8_t *value, bool write);
+	static IOReturn motorGate(OSObject *owner, void *reg, void *value, void *write, void *unused);
 private:
 
 	uint32_t r(unsigned off) { uint32_t v = *(volatile uint32_t *)(i2c + off); __asm__ volatile("dmb oshld" ::: "memory"); return v; }
@@ -285,6 +310,10 @@ private:
 	void chargerKeepAlive(uint8_t int_ok, uint8_t details01);
 	const char *bringUpBus();
 	void sample();
+	static uint32_t adcRead(void *ctx, unsigned off);
+	static void adcWrite(void *ctx, unsigned off, uint32_t value);
+	static void adcWait(void *ctx, unsigned us);
+	void thermistor(struct b2l_battery_state *s);
 	static void poll(OSObject *owner, IOTimerEventSource *sender);
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -424,6 +453,147 @@ B2LBattery::bringUpBus()
 	return "configured";
 }
 
+/*
+ * Round 136: the battery's thermistor, read with the processor's own converter as the stock phone does
+ * (b2l_thermistor.h has the facts). Until now iOS was told the gauge's Temp register, which only Android
+ * writes: the same number for a whole boot. The converter's clock (two gates and two Q-channel words of
+ * CMU_CMGP) is opened the stock kernel's way for the reading and put back as it was; fifteen conversions,
+ * each a few microseconds.
+ */
+uint32_t
+B2LBattery::adcRead(void *ctx, unsigned off)
+{
+	const uint32_t v = *(volatile uint32_t *)(((B2LBattery *)ctx)->adc + off);
+	__asm__ volatile("dmb oshld" ::: "memory");
+	return v;
+}
+
+void
+B2LBattery::adcWrite(void *ctx, unsigned off, uint32_t value)
+{
+	*(volatile uint32_t *)(((B2LBattery *)ctx)->adc + off) = value;
+	__asm__ volatile("dsb oshst" ::: "memory");
+}
+
+void
+B2LBattery::adcWait(void *ctx, unsigned us)
+{
+	(void)ctx;
+	IODelay(us);
+}
+
+/* One thermistor's reading in words. */
+static void
+b2l_therm_words(char *to, size_t room, const struct b2l_therm_reading *r)
+{
+	if (!r->converted) {
+		snprintf(to, room, "no end of conversion after %u us", r->waited);
+	} else if (!r->steady) {
+		snprintf(to, room, "unsteady (raw %u..%u)", r->lowest, r->highest);
+	} else if (!r->valid) {
+		snprintf(to, room, "no thermistor answers (raw %u)", r->raw);
+	} else {
+		const int c = r->centi < 0 ? -r->centi : r->centi;
+		snprintf(to, room, "%s%d.%02d C (raw %u, %u..%u)", r->centi < 0 ? "-" : "", c / 100, c % 100, r->raw, r->lowest,
+		    r->highest);
+	}
+}
+
+void
+B2LBattery::thermistor(struct b2l_battery_state *s)
+{
+	const struct b2l_adc_io io = { &B2LBattery::adcRead, &B2LBattery::adcWrite, &B2LBattery::adcWait, this };
+	volatile uint32_t *const word[B2L_ADC_CLOCK_WORDS] = {
+		(volatile uint32_t *)(gate + B2L_ADC_GATE_OFF), (volatile uint32_t *)(gate + B2L_ADC_GATE2_OFF),
+		(volatile uint32_t *)(qch + B2L_ADC_QCH_OFF), (volatile uint32_t *)(qch + B2L_ADC_QCH2_OFF),
+	};
+	struct b2l_adc_clock words4;
+	uint32_t now[B2L_ADC_CLOCK_WORDS];
+	struct b2l_therm_reading got[B2L_THERM_KINDS];
+	char words[B2L_THERM_KINDS][64];
+	const bool first = !thermWatch.decided && thermWatch.failures == 0 && thermLines == 0;
+
+	for (unsigned i = 0; i < B2L_ADC_CLOCK_WORDS; i++) {
+		now[i] = *word[i];              /* (the clock controller's own words: they answer whatever the gates hold) */
+	}
+	const bool change = b2l_adc_clock_plan(&words4, now);
+	if (first) {
+		/* Said before the converter is touched, so that the log holds it whatever follows. */
+		thermLines++;
+		b2l_diag_record("B2L BATTERY: thermistor: reading the converter for the first time; its clock gates hold 0x%x "
+		    "0x%x and its Q-channels 0x%x 0x%x, %s\n", words4.was[0], words4.was[1], words4.was[2], words4.was[3],
+		    change ? "opened for the reading and put back after" : "which lets the clock pass");
+	}
+	if (change) {
+		for (unsigned i = 0; i < B2L_ADC_CLOCK_WORDS; i++) {
+			if (words4.opened[i] != words4.was[i]) {
+				*word[i] = words4.opened[i];
+			}
+		}
+		__asm__ volatile("dsb oshst" ::: "memory");
+		IODelay(50);
+	}
+	bzero(got, sizeof(got));
+	for (unsigned k = 0; k < B2L_THERM_KINDS; k++) {
+		b2l_therm_read(&io, k, &got[k]);
+		if (!got[k].converted) {
+			break;                  /* the others would wait as long for nothing */
+		}
+	}
+	if (change) {
+		for (unsigned i = B2L_ADC_CLOCK_WORDS; i-- > 0;) {
+			if (words4.opened[i] != words4.was[i]) {
+				*word[i] = words4.was[i];
+			}
+		}
+		__asm__ volatile("dsb oshst" ::: "memory");
+	}
+	for (unsigned k = 0; k < B2L_THERM_KINDS; k++) {
+		b2l_therm_words(words[k], sizeof(words[k]), &got[k]);
+	}
+
+	const struct b2l_therm_reading *b = &got[B2L_THERM_BATTERY];
+	const bool was_decided = thermWatch.decided;
+	const int gauge = s->temp_valid ? s->temp_centi_c : 0;
+	const bool give = b2l_therm_trust(&thermWatch, thermMode, b, s->temp_valid, s->temp_centi_c);
+	if (b->valid) {
+		thermLast = b->centi;
+		thermHave = true;
+		thermMissed = 0;
+	} else {
+		thermMissed++;
+	}
+	if (thermWatch.decided && !was_decided) {
+		b2l_diag_record("B2L BATTERY: thermistor: battery %s, charger %s, USB port %s; the conversions took up to %u us "
+		    "(DAT's bit 31 %s); the gauge's register, which Android last wrote, says %d.%02d C: %s\n", words[0], words[1],
+		    words[2], b->waited, b->flag ? "set" : "clear", gauge / 100, (gauge < 0 ? -gauge : gauge) % 100,
+		    give ? "iOS is given the thermistor's temperature from now on" :
+		    thermMode == 2 ? "measured and said only (b2l_batt_adc=2); iOS keeps the register's value" :
+		    "too far apart, or no register to compare with: iOS keeps the register's value this boot");
+		thermSaid = true;
+		thermSaidCenti = b->centi;
+	} else if (!b->valid) {
+		if (thermMissed <= 3 || thermMissed == 15) {
+			b2l_diag_record("B2L BATTERY: thermistor: no reading (%u in a row): battery %s; clock gate 0x%x%s\n", thermMissed,
+			    words[0], words4.was[0], thermWatch.off ? "; the converter is left alone for the rest of the boot" :
+			    thermWatch.trusted ? "; iOS keeps the last one" : "");
+		}
+	} else if (thermLines < B2L_BAT_THERM_LINES &&
+	    (!thermSaid || b->centi - thermSaidCenti >= 200 || thermSaidCenti - b->centi >= 200)) {
+		thermLines++;
+		thermSaid = true;
+		thermSaidCenti = b->centi;
+		b2l_diag_record("B2L BATTERY: thermistor: battery %s, charger %s, USB port %s\n", words[0], words[1], words[2]);
+	}
+	if (thermWatch.trusted && thermHave) {
+		s->temp_centi_c = thermLast;
+		s->temp_valid = true;
+	}
+}
+
+extern "C" int b2l_fb_display_is_off(void);
+extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
+
 /* The last plausible battery temperature, for B2LTorch's heat guard. */
 static volatile int gB2LBatteryTempCenti;
 static volatile bool gB2LBatteryTempValid;
@@ -459,6 +629,9 @@ B2LBattery::sample()
 		return;
 	}
 	failures = 0;
+	if (adc != NULL && gate != NULL && qch != NULL && !thermWatch.off && uptimeUS() >= B2L_BAT_THERM_AFTER_US) {
+		thermistor(&s);         /* round 136: the real temperature, in place of the gauge's stale register */
+	}
 	s.empty = b2l_battery_is_empty(&emptyWatch, &raw, &s);
 	if (s.empty != last.empty || !published) {
 		/* Round 135: said whenever it changes, and once at the start with the gauge's own empty voltage (read only). */
@@ -488,6 +661,28 @@ B2LBattery::sample()
 				battery->readers(who, sizeof(who));
 				b2l_diag_record("B2L BATTERY: since the last change: %s\n", who);
 			}
+		}
+	}
+	{
+		/* Round 136: the drain of each stretch of display on or off, with the CPUs' load over it. */
+		struct b2l_power_period done = {};
+		unsigned seconds = 0;
+		uint64_t busy = 0, idle = 0;
+		b2l_cpu_load_sample(&busy, &idle);
+		if (b2l_power_period_feed(&period, b2l_fb_display_is_off() != 0, uptimeUS() / 1000000, s.avg_milliamps, s.external,
+		    &done, &seconds) && periodLines < 150) {
+			const uint64_t ticks = (busy - periodBusy) + (idle - periodIdle);
+			const int t = s.temp_valid ? s.temp_centi_c : 0;
+			periodLines++;
+			b2l_diag_record("B2L BATTERY: the display was %s for %u s: %d mA on average into the battery (between %d and %d; "
+			    "negative is out of it), %s; the CPUs were busy %u%% of that time; the battery is at %d.%02d C%s\n",
+			    done.off ? "off" : "on", seconds, b2l_power_period_mean(&done), done.lowest, done.highest,
+			    done.external ? "a charger was attached" : "no charger", ticks != 0 ? (unsigned)(((busy - periodBusy) * 100) / ticks) : 0,
+			    t / 100, (t < 0 ? -t : t) % 100, thermWatch.trusted ? "" : " by the gauge's old register");
+		}
+		if (period.samples == 1) {
+			periodBusy = busy;
+			periodIdle = idle;
 		}
 	}
 	last = s;
@@ -560,6 +755,46 @@ b2l_battery_halt_kick(void)
 	}
 }
 
+/*
+ * Round 136: one transfer for the vibration motor (bsd/dev/b2l_haptic.c), on this driver's work loop, so that it never
+ * falls inside one of the gauge's or the charger's. The motor's two registers of the MAX77705's top block and no other;
+ * the caller changes only its own bits of them. 0, or -1 with nothing sent or the transfer failed.
+ */
+static B2LBattery *gB2LBatteryBus;
+
+IOReturn
+B2LBattery::motorGate(OSObject *owner, void *reg, void *value, void *write, void *)
+{
+	B2LBattery *me = (B2LBattery *)owner;
+	const uint8_t r = (uint8_t)(uintptr_t)reg;
+	if (me->halting || me->i2c == NULL) return kIOReturnNotReady;
+	const bool done = write != NULL ? me->writeReg(B2L_MAX77705_TOP_ADDR, r, *(uint8_t *)value) :
+	    me->readRegs(B2L_MAX77705_TOP_ADDR, r, (uint8_t *)value, 1);
+	return done ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn
+B2LBattery::motorTransfer(uint8_t reg, uint8_t *value, bool write)
+{
+	if (reg != B2L_MAX77705_TOP_MAINCTRL1 && reg != B2L_MAX77705_TOP_MCONFIG) return kIOReturnNotPermitted;
+	return loop->runAction(&B2LBattery::motorGate, this, (void *)(uintptr_t)reg, value, write ? this : NULL, NULL);
+}
+
+extern "C" int b2l_max77705_top_read(uint8_t reg, uint8_t *value);
+extern "C" int b2l_max77705_top_write(uint8_t reg, uint8_t value);
+
+extern "C" int
+b2l_max77705_top_read(uint8_t reg, uint8_t *value)
+{
+	return gB2LBatteryBus != NULL && gB2LBatteryBus->motorTransfer(reg, value, false) == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int
+b2l_max77705_top_write(uint8_t reg, uint8_t value)
+{
+	return gB2LBatteryBus != NULL && gB2LBatteryBus->motorTransfer(reg, &value, true) == kIOReturnSuccess ? 0 : -1;
+}
+
 bool
 B2LBattery::start(IOService *provider)
 {
@@ -575,6 +810,19 @@ B2LBattery::start(IOService *provider)
 	const char *bus = bringUpBus();
 	b2l_diag_record("B2L BATTERY: HSI2C45 %s, charger watchdog keep-alive %s\n", bus, keepAlive ? "on" : "off");
 	if (!i2c) return false;
+	thermMode = 1;
+	PE_parse_boot_argn("b2l_batt_adc", &thermMode, sizeof(thermMode));
+	if (thermMode != 0) {
+		adcMap = mapPage(B2L_ADC_PHYS);
+		gateMap = mapPage(B2L_ADC_GATE_PAGE);
+		qchMap = mapPage(B2L_ADC_QCH_PAGE);
+		adc = adcMap ? (volatile uint8_t *)adcMap->getVirtualAddress() : NULL;
+		gate = gateMap ? (volatile uint8_t *)gateMap->getVirtualAddress() : NULL;
+		qch = qchMap ? (volatile uint8_t *)qchMap->getVirtualAddress() : NULL;
+	}
+	b2l_diag_record("B2L BATTERY: thermistor: %s\n", thermMode == 0 ? "not read (b2l_batt_adc=0)" :
+	    (adc == NULL || gate == NULL || qch == NULL) ? "the converter could not be mapped; not read" :
+	    "the converter is first read a minute and a half after the start");
 	battery = OSTypeAlloc(AppleSmartBattery);
 	if (!battery || !battery->init() || !battery->attach(this) || !battery->start(this)) {
 		OSSafeReleaseNULL(battery);
@@ -592,6 +840,7 @@ B2LBattery::start(IOService *provider)
 	timer = IOTimerEventSource::timerEventSource(this, &B2LBattery::poll);
 	if (!loop || !timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
 	if (keepAlive) gB2LBatteryForHalt = this;
+	gB2LBatteryBus = this;
 	timer->setTimeoutMS(1);
 	return true;
 }

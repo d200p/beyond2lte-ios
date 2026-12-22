@@ -1,0 +1,209 @@
+/* SPDX-License-Identifier: BSD-2-Clause
+ * S10 port, round 136: the sensor hub's rules, plain C (tests/test_shub.py): what of the hub is switched on and how
+ * often, a sample as iOS's event, which way up the phone is, and the mark on the disk. bsd/dev/b2l_shub.c has the
+ * hardware. The orientation's rule (the axis that holds more than 0.75 g, kept for 300 ms) and the events' units are
+ * Scion's (tools/ios27/sensors/orientation.c and the fork's SweetHIDSensors.cpp, MIT-0), here in whole numbers.
+ */
+#ifndef B2L_SHUB_MODEL_H
+#define B2L_SHUB_MODEL_H
+#include <stdbool.h>
+#include <stdint.h>
+#include "hakios.bcm_shub.h"
+#include "hakios.ssp_motion.h"
+#include "hakios.ssp_mag.h"
+#include "hakios.ssp_baro.h"
+#include "hakios.ssp_light.h"
+#include "hakios.ssp_prox.h"
+
+/* the sensors iOS is given, in the order of iokit/Kernel/arm/hid/B2LHIDSensors.h's table */
+enum { B2L_SENSOR_ACCEL, B2L_SENSOR_GYRO, B2L_SENSOR_COMPASS, B2L_SENSOR_PRESSURE, B2L_SENSOR_LIGHT, B2L_SENSOR_PROXIMITY, B2L_SENSORS };
+#define B2L_SENSORS_DEFAULT     0x0fu           /* b2l_shub_hid=: light and proximity are not given to iOS by themselves */
+
+static const uint8_t b2l_sensor_ssp[B2L_SENSORS] = { SSP_ACCEL, SSP_GYRO, SSP_MAG, SSP_PRESSURE, SSP_LIGHT, SSP_PROXIMITY };
+
+/* the shortest period in ms each sensor is asked for, whatever iOS wants */
+static const uint16_t b2l_sensor_least_ms[B2L_SENSORS] = { 10, 10, 20, 200, 200, 200 };
+
+#define B2L_SHUB_TURN_MS        60u             /* the accelerometer, for the orientation alone */
+#define B2L_SHUB_DARK_MS        200u            /* the accelerometer with the screen dark, if iOS listens to it */
+#define B2L_SHUB_PROBE_MS       1000u           /* the light sensor, read for the log alone */
+#define B2L_SHUB_MOST_MS        1000u
+#define B2L_SHUB_IDLE_MS        250u            /* between two looks at a hub with every sensor off */
+
+/*
+ * The period in ms a sensor is to run at; 0: off. `interval_us` is what iOS last asked for (0: nobody listens), `given`
+ * the sensors iOS has, `dark` the screen off, `probe` the light sensor's readings for the log not finished yet.
+ */
+static inline uint32_t
+b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark, bool probe)
+{
+	uint32_t ms = interval_us / 1000u;
+
+	if (sensor >= B2L_SENSORS) {
+		return 0;
+	}
+	if (interval_us != 0 && ms < b2l_sensor_least_ms[sensor]) {
+		ms = b2l_sensor_least_ms[sensor];
+	}
+	if (ms > B2L_SHUB_MOST_MS) {
+		ms = B2L_SHUB_MOST_MS;
+	}
+	if ((given & (1u << sensor)) == 0) {
+		ms = 0;
+	}
+	switch (sensor) {
+	case B2L_SENSOR_ACCEL:
+		if (dark) {
+			return ms == 0 ? 0 : ms > B2L_SHUB_DARK_MS ? ms : B2L_SHUB_DARK_MS;
+		}
+		return ms != 0 && ms < B2L_SHUB_TURN_MS ? ms : B2L_SHUB_TURN_MS;
+	case B2L_SENSOR_LIGHT:
+		/* CoreBrightness reads it without asking for an interval */
+		return dark ? 0 : (given & (1u << sensor)) ? B2L_SHUB_DARK_MS : probe ? B2L_SHUB_PROBE_MS : 0;
+	case B2L_SENSOR_PROXIMITY:
+		return (given & (1u << sensor)) ? B2L_SHUB_DARK_MS : 0;
+	default:
+		return dark ? 0 : ms;
+	}
+}
+
+/* how long the hub's thread sleeps between two looks at the hub's line, in ms: a quarter of the fastest sensor's period */
+static inline uint32_t
+b2l_shub_look_ms(const uint32_t period[B2L_SENSORS])
+{
+	uint32_t least = 0;
+
+	for (unsigned i = 0; i < B2L_SENSORS; i++) {
+		if (period[i] != 0 && (least == 0 || period[i] < least)) {
+			least = period[i];
+		}
+	}
+	if (least == 0) {
+		return B2L_SHUB_IDLE_MS;
+	}
+	least /= 4;
+	return least < 3 ? 3 : least > 25 ? 25 : least;
+}
+
+/*
+ * A sample as iOS's event: v[0..2] in 16.16 for motion, field and pressure (kPa in v[0]), lux and colour temperature
+ * for light, the detection mask for proximity. False: not a reading, nothing is sent.
+ */
+static inline bool
+b2l_shub_event(unsigned sensor, const uint8_t *data, int32_t range_g, int32_t v[3])
+{
+	int32_t raw[4] = { 0, 0, 0, 0 };
+	uint32_t n = 0;
+
+	v[0] = v[1] = v[2] = 0;
+	switch (sensor) {
+	case B2L_SENSOR_ACCEL:
+		/* counts * range / 32768 g; Android's sign turned into iOS's (at rest -1 g on the axis that points up) */
+		ssp_accel_sample(data, raw);
+		for (int i = 0; i < 3; i++) {
+			v[i] = -2 * range_g * raw[i];
+		}
+		return true;
+	case B2L_SENSOR_GYRO:
+		/* a count is 35e-6 degrees a second = 6.1087e-7 rad/s, 0.040034 in 16.16 */
+		ssp_gyro_sample(data, raw);
+		for (int i = 0; i < 3; i++) {
+			v[i] = (int32_t)((int64_t)raw[i] * 40034 / 1000000);
+		}
+		return true;
+	case B2L_SENSOR_COMPASS:
+		ssp_mag_sample(data, raw);
+		return shub_hid_mag(raw, v, &n);
+	case B2L_SENSOR_PRESSURE:
+		ssp_baro_sample(data, raw);
+		return shub_hid_pressure(raw[0], &v[0]);
+	case B2L_SENSOR_LIGHT:
+		ssp_light_sample(data, raw);
+		if (!shub_hid_lux(raw[0], &n)) {
+			return false;
+		}
+		v[0] = (int32_t)n;
+		v[1] = (int32_t)shub_hid_cct(raw[1]);
+		return true;
+	case B2L_SENSOR_PROXIMITY:
+		ssp_prox_sample(data, raw);
+		if (!shub_hid_proximity(raw[0], &n)) {
+			return false;
+		}
+		v[0] = (int32_t)n;
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Which way up the phone is, UIDeviceOrientation's numbers, from the accelerometer in iOS's sign (16.16 g):
+ *   1 portrait (y -1 g), 2 upside down (y +1), 3 landscape with the top of the phone to the left (x -1), 4 with the top to
+ *   the right (x +1), 5 face up (z -1), 6 face down (z +1). A new one counts once it has held for 300 ms.
+ * 3 and 4 are Apple's: 3 turns the interface so that its top is the phone's right edge, which is where the turned
+ * picture's top goes too (scripts/mesa/b2l-target/b2l_turn.h, turn 3). Scion's library has the two the other way round
+ * since 18 November, by its own words not checked on a phone; `swap` (b2l_shub_turn=1) is that way.
+ */
+#define B2L_TURN_LEAST          49152           /* 0.75 g */
+#define B2L_TURN_HOLD_MS        300u
+
+struct b2l_turn {
+	bool    primed;
+	int32_t f[3];                   /* the filtered axes */
+	int     now;                    /* the orientation told; 0: none yet */
+	int     candidate;
+	uint64_t since_ms;
+};
+
+/* one sample; true when `now` changed */
+static inline bool
+b2l_turn_step(struct b2l_turn *t, const int32_t v[3], uint64_t ms, bool swap)
+{
+	int32_t a[3];
+	int o = 0;
+
+	for (int i = 0; i < 3; i++) {
+		t->f[i] = t->primed ? t->f[i] + (v[i] - t->f[i]) / 2 : v[i];
+		a[i] = t->f[i] < 0 ? -t->f[i] : t->f[i];
+	}
+	t->primed = true;
+	if (a[1] >= a[0] && a[1] >= a[2] && a[1] > B2L_TURN_LEAST) {
+		o = t->f[1] < 0 ? 1 : 2;
+	} else if (a[0] >= a[1] && a[0] >= a[2] && a[0] > B2L_TURN_LEAST) {
+		o = (t->f[0] < 0) != swap ? 3 : 4;
+	} else if (a[2] > B2L_TURN_LEAST) {
+		o = t->f[2] < 0 ? 5 : 6;
+	}
+	if (o == 0) {
+		return false;           /* held at an angle: what was true stays true */
+	}
+	if (o != t->candidate) {
+		t->candidate = o;
+		t->since_ms = ms;
+		return false;
+	}
+	if (o == t->now || ms - t->since_ms < B2L_TURN_HOLD_MS) {
+		return false;
+	}
+	t->now = o;
+	return true;
+}
+
+/*
+ * The mark on the disk, as the video block's (mfc/b2l_mfc_mark.h) with one more letter: a kernel's first try is written
+ * 'S', its second 'T'. A boot that finds this kernel's 'T' leaves the hub alone: two tries that never ended are a phone
+ * that goes down with it, one may be a phone somebody switched off.
+ */
+#define B2L_SHUB_MARK_PATH      "/usr/local/lib/.b2l-shub-start"
+#define B2L_SHUB_MARK_FIRST     'S'
+#define B2L_SHUB_MARK_SECOND    'T'
+#define B2L_SHUB_MARK_DONE      'D'
+
+/* the letter to write before a try, given the one this kernel left ('\0': none); '\0': no try */
+static inline char
+b2l_shub_mark_next(char left)
+{
+	return left == B2L_SHUB_MARK_SECOND ? '\0' : left == B2L_SHUB_MARK_FIRST ? B2L_SHUB_MARK_SECOND : B2L_SHUB_MARK_FIRST;
+}
+#endif
