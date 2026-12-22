@@ -9,6 +9,10 @@
 # EAGL layer Core Animation's GLESContext uses (b2l-target/b2l_eagl.c).
 #
 # Usage: build-panfrost-ios.sh MESA_SOURCE_DIR BUILD_DIR
+#
+# With B2L_PASS_CHECK=1 (round 138) nothing is made for the phone: the same Mesa,
+# with the same patches, is built for this machine as far as b2l-pass-check
+# needs, and b2l_mtl.c's scratch passes run in it (b2l-target/b2l_pass_check.c).
 set -euo pipefail
 src=$(cd "$1" && pwd)
 build=$2
@@ -147,8 +151,10 @@ cp "$repo/scripts/mesa/b2l-target/meson.build" "$repo/scripts/mesa/b2l-target/b2
   "$repo/scripts/mesa/b2l-target/b2l_mtl.h" "$repo/scripts/mesa/b2l-target/b2l_ycc.h" \
   "$repo/scripts/mesa/b2l-target/b2l_pass_clock.h" \
   "$repo/scripts/mesa/b2l-target/b2l_written.h" "$repo/scripts/mesa/b2l-target/b2l_turn.h" \
+  "$repo/scripts/mesa/b2l-target/b2l_pass_check.c" \
   "$repo/scripts/mesa/b2l-drm/b2l_drm.c" "$repo/scripts/mesa/b2l-drm/b2l_drm.h" \
   "$repo/xnu-overlay/iokit/Kernel/arm/b2l_mali_uapi.h" "$target/"
+python3 "$repo/scripts/mesa/b2l-target/take_passes.py" "$repo/scripts/mesa/b2l-target/b2l_mtl.c" "$target/b2l_passes.inc"
 # The EAGL layer's GLI dispatch table, from the build machine's macOS SDK
 # (Apple's header is read here, never copied into the repository or the
 # artifacts); the script stops if the layout is not the one 23G90 uses.
@@ -164,6 +170,29 @@ echo "gli: $gli_header" | tee "$build/gli.log"
 python3 "$repo/scripts/mesa/b2l-target/gen-gli-dispatch.py" "$gli_header" "$target/b2l_gli_table.h" \
   2>&1 | tee -a "$build/gli.log"
 grep -q "targets/b2l" "$src/src/gallium/meson.build" || printf "\nsubdir('targets/b2l')\n" >> "$src/src/gallium/meson.build"
+if [[ "${B2L_PASS_CHECK:-}" == 1 ]]; then
+  # debugoptimized: Mesa's assertions and the NIR validator are in.
+  cat > "$build/host.txt" <<EOF
+[binaries]
+pkg-config = 'false'
+
+[built-in options]
+c_args = ['-D_DARWIN_C_SOURCE', '-I$repo/scripts/mesa/include']
+cpp_args = ['-D_DARWIN_C_SOURCE', '-I$repo/scripts/mesa/include']
+EOF
+  meson setup "$build/host" "$src" --native-file "$build/host.txt" --buildtype=debugoptimized \
+    --default-library=static "${args[@]}" 2>&1 | tee "$build/configure.log"
+  check=src/gallium/targets/b2l/b2l-pass-check
+  ninja -C "$build/host" "$check" 2>&1 | tee "$build/build.log" | tail -5
+  # It must see what boot 141 saw before it is believed.
+  if ("$build/host/$check" no-types) > "$build/no-types.log" 2>&1; then
+    echo "pass-check: without Mesa's table of types it did not crash: it proves nothing" >&2
+    exit 1
+  fi
+  echo "pass-check: without Mesa's table of types it crashes, as boot 141 did"
+  "$build/host/$check" 2>&1 | tee "$build/pass-check.log" | tail -200
+  exit 0
+fi
 meson setup "$build/out" "$src" --cross-file "$cross" --buildtype=release \
   --default-library=static "${args[@]}" 2>&1 | tee "$build/configure.log"
 ninja -C "$build/out" -k 0 2>&1 | tee "$build/build.log" || true

@@ -27,6 +27,14 @@ permissions:
 
 jobs:
   panfrost-ios:
+    # Round 138: "check" builds the same Mesa for the runner itself and runs our
+    # NIR passes in it, beside the library's build; either failing fails the run,
+    # and the kernel build takes no library from a run that failed.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [library, check]
+    name: ${{ matrix.part }}
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 60
     steps:
@@ -60,6 +68,7 @@ jobs:
         shell: bash
         env:
           MESA_VERSION: ${{ inputs.mesa_version || '25.0.7' }}
+          B2L_PASS_CHECK: ${{ matrix.part == 'check' && '1' || '' }}
         run: |
           set -uo pipefail
           export PATH="$PWD/out/mesa/venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
@@ -72,11 +81,12 @@ jobs:
           echo '--- first errors'; grep -n 'error:' out/mesa/ios/build.log | head -80 || true
           echo '--- b2l-drm'; cat out/mesa/ios/b2l-drm.log || true
           echo '--- b2l-mesa'; cat out/mesa/ios/b2l-mesa.log || true
+          echo '--- pass-check'; cat out/mesa/ios/no-types.log out/mesa/ios/pass-check.log || true
           exit "$status"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: mesa-panfrost-ios-logs
+          name: mesa-panfrost-ios-logs${{ matrix.part == 'check' && '-check' || '' }}
           path: |
             out/mesa/mesa.sha256
             out/mesa/ios/*.log
@@ -84,14 +94,14 @@ jobs:
           if-no-files-found: warn
       # Our code and Mesa (MIT) only, built against the public iOS SDK.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+        if: always() && matrix.part == 'library'
         with:
           name: b2l-mesa
           path: out/mesa/ios/b2l-mesa/libb2l-mesa.dylib
           if-no-files-found: warn
       # The same library unstripped, with its symbol map, for crash backtraces.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+        if: always() && matrix.part == 'library'
         with:
           name: b2l-mesa-symbols
           path: out/mesa/ios/b2l-mesa-symbols/

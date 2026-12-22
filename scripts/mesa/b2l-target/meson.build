@@ -25,3 +25,16 @@ libb2l_mesa = shared_library(
   dependencies : [driver_panfrost, idep_mesautil, idep_xmlconfig, dep_thread, idep_air],
   install : false,
 )
+
+# Round 138: b2l_mtl.c's scratch passes, run on the build machine in Mesa's own
+# NIR (validated) and Panfrost's compiler for this GPU. Never built for the phone.
+executable(
+  'b2l-pass-check',
+  files('b2l_pass_check.c'),
+  include_directories : [inc_include, inc_src, include_directories('.')],
+  c_args : ['-Wno-unused-function'],
+  link_args : ['-Wl,-dead_strip', '-lc++'],
+  dependencies : [libpanfrost_dep, idep_nir, idep_mesautil, dep_thread],
+  build_by_default : false,
+  install : false,
+)

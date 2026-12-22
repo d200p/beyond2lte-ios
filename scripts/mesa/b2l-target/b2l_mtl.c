@@ -66,6 +66,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_serialize.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/glsl_types.h"
 #include "nir_air.h"
 #include "b2l_drm.h"
 #include "b2l_mtl.h"
@@ -436,6 +437,25 @@ no_fragment(struct b2l_mtl_device *dev)
 
 static void *trim_main(void *arg);
 
+/*
+ * Round 138 (boot 141): Mesa keeps its array and structure types in a table
+ * made when the first user asks for it and freed with the last one. OpenGL's
+ * state tracker is such a user; nothing on this side was, so the first NIR pass
+ * that wanted an array type (nir_lower_scratch_to_var, round 137) read a table
+ * that was not there: WidgetRenderer, then backboardd and with it iOS, at
+ * RenderBox's gradients. Held here from the first device to the end of the
+ * process. Called with open_lock held.
+ */
+static void
+hold_types(void)
+{
+	static bool held;
+	if (!held) {
+		held = true;
+		glsl_type_singleton_init_or_ref();
+	}
+}
+
 static struct b2l_mtl_device *
 device_open(char *why, size_t why_size)
 {
@@ -451,6 +471,7 @@ device_open(char *why, size_t why_size)
 		pthread_mutex_unlock(&open_lock);
 		return NULL;
 	}
+	hold_types();
 	struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
 	if (pipe == NULL) {
 		say(why, why_size, "Panfrost gave no context");
@@ -4297,10 +4318,12 @@ drop_unread_scratch_stores(nir_shader *nir, unsigned size)
  * register allocator starts again for each value it has to spill, up to a
  * thousand times, and what it does after that is a crash; Core Animation's
  * generic shader (28,500 instructions, 34 s to compile as it is) and the uber
- * shader stay as they were. Returns how many loads went.
+ * shader stay as they were. Half of the 64 registers at most (128 bytes).
+ * Round 138: b2l_pass_check.c runs all of this in Mesa itself and Panfrost's
+ * compiler, on the build machine. Returns how many loads went.
  */
 #define SCRATCH_VALUES_INSTRS   4000
-#define SCRATCH_VALUES_BYTES    256
+#define SCRATCH_VALUES_BYTES    128
 
 static unsigned
 scratch_to_values(nir_shader *nir)

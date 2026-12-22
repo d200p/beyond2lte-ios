@@ -12,7 +12,9 @@
  * the service is not why, and it stays. Boot 120: withdrawn after a crash of the
  * GPU's memory 24 minutes in, it left iOS 27 without a way to switch the display
  * off, and every sleep of the screen ended SpringBoard ("BLS CB_DM watchdog:
- * transitionToDisplayMode:Off").
+ * transitionToDisplayMode:Off"). Boot 141: the same after a crash of our shader
+ * code 103 s in. Round 138: nor is the service why once CoreBrightness has read
+ * it and set a level through it; it stays then too, however early the end.
  *
  * The commands go through the framebuffer's own path to the panel, with its
  * frames held and never while it sleeps, so there is one user of DSIM0. Only
@@ -40,6 +42,7 @@ public:
 OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
 
 static AppleARMBacklight *gB2LBacklight;
+static bool gB2LBacklightUsed;          /* iOS has set a level through it in this boot */
 
 void
 AppleARMBacklight::range(OSDictionary *parameters, const char *key, uint32_t lowest, uint32_t highest, uint32_t now)
@@ -109,6 +112,9 @@ AppleARMBacklight::setProperties(OSObject *properties)
 	OSNumber *nits = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
 	OSNumber *kept = OSDynamicCast(OSNumber, d->getObject("DisplayBrightnessNitsNVRAM"));
 	AppleCLCD *fb = gB2LCLCD;
+	if (nits != NULL || kept != NULL || d->getObject("DisplayBrightness") != NULL) {
+		__atomic_store_n(&gB2LBacklightUsed, true, __ATOMIC_RELAXED);
+	}
 	if (fb != NULL && (nits != NULL || kept != NULL)) {
 		fb->brightnessAsk(nits != NULL ? nits->unsigned32BitValue() : kept->unsigned32BitValue(), nits != NULL);
 	} else if (logged < 12) {
@@ -127,8 +133,10 @@ AppleARMBacklight::setProperties(OSObject *properties)
 extern "C" void
 b2l_backlight_backboardd_ended(uint64_t lived)
 {
-	if (lived >= 120) {
-		b2l_diag_record("B2L BACKLIGHT: backboardd ended after %llu s: not the service's doing, it stays\n", lived);
+	const bool used = __atomic_load_n(&gB2LBacklightUsed, __ATOMIC_RELAXED);
+	if (lived >= 120 || used) {
+		b2l_diag_record("B2L BACKLIGHT: backboardd ended after %llu s%s: not the service's doing, it stays\n", lived,
+		    used ? ", its level set before" : "");
 		return;
 	}
 	AppleARMBacklight *service = (AppleARMBacklight *)__atomic_exchange_n(&gB2LBacklight, (AppleARMBacklight *)NULL, __ATOMIC_ACQ_REL);

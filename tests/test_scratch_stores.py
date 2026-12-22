@@ -3,14 +3,17 @@
 
 Boot 140: Core Animation's plain copy has 123 stores to scratch and no load, and all of them stayed, 123 writes to memory
 for each pixel. Mesa's headers are not here, so NIR is a short stand-in: instructions in a list, one block, with the few
-functions these passes call. The real ones are compiled by the Mesa workflow."""
+functions these passes call. The real ones run in the Mesa workflow (b2l_pass_check.c, round 138): boot 141 ended at a
+thing no stand-in knew, Mesa's table of types, so here an array type without hold_types() is an error too."""
 from pathlib import Path
-import re, subprocess, sys, tempfile
+import subprocess, sys, tempfile
 ROOT = Path(__file__).resolve().parents[1]
 text = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "scripts/mesa/b2l-target/b2l_mtl.c").read_text(encoding="utf-8")
-part = text[text.index("struct scratch_fold {"):text.index("/*\n * S10 port, M2c (boot 78): with the scratch choice settled")]
-fold = text[text.index("static void\nfold_scratch(nir_shader *nir"):]
-part += fold[:fold.index("\n}\n") + 3]
+sys.path.insert(0, str(ROOT / "scripts/mesa/b2l-target"))
+from take_passes import function, take
+part = take(text)
+opened = function(text, "static struct b2l_mtl_device *\ndevice_open(")
+assert opened.index("hold_types();") < opened.index("->context_create(")
 HEAD = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -62,10 +65,12 @@ static bool nir_opt_dce(nir_shader *s) { (void)s; return false; }
 #define nir_opt_dead_cf nir_opt_dce
 #define nir_opt_cse nir_opt_dce
 static void nir_intrinsic_set_align(nir_intrinsic_instr *i, unsigned mul, unsigned off) { assert(off < mul); i->align_mul = mul; i->align_offset = off; }
-static unsigned lowered;
+static unsigned lowered, types;
+static void glsl_type_singleton_init_or_ref(void) { types++; }
 static unsigned left(nir_shader *s, nir_intrinsic_op op);
 /* Mesa's: every access is a constant offset with its place in the word known, or it could not become a value */
 static bool nir_lower_scratch_to_var(nir_shader *s) {
+ assert(types == 1);
  nir_foreach_block(b, &s->f) { nir_foreach_instr(i, b) {
   if (i->type != nir_instr_type_intrinsic || i->in->intrinsic > nir_intrinsic_store_scratch) continue;
   const bool load = i->in->intrinsic == nir_intrinsic_load_scratch;
@@ -108,6 +113,7 @@ static void alu(unsigned n) { while (n-- > 0) list[0][sh.f.b[0].n++].type = nir_
 #define STORE nir_intrinsic_store_scratch
 #define LOAD nir_intrinsic_load_scratch
 int main(void) {
+ hold_types(); hold_types();
  /* Core Animation's plain copy: only stores, and a fetch asked for that is not there */
  fresh(MESA_SHADER_FRAGMENT, 152, true);
  for (int i = 0; i < 123; i++) add(0, STORE, 8, 1, true, i, true, 1);
@@ -149,13 +155,13 @@ int main(void) {
  assert(lowered == 1 && left(&sh, LOAD) == 0 && sh.scratch_size == 0 && strstr(said, "0 of 1 loads forwarded, 1 kept in registers, 1 stores dropped") != NULL);
  /* ... not in a big one, nor with much scratch, an unknown offset, a byte, a word across two */
  for (int k = 0; k < 6; k++) {
-  fresh(MESA_SHADER_FRAGMENT, k == 1 ? 512 : 64, false);
+  fresh(MESA_SHADER_FRAGMENT, k == 1 ? 132 : 64, false);
   add(0, STORE, k == 3 ? 8 : 32, 1, true, 16, false, 0);
   add(1, LOAD, k == 3 ? 8 : 32, 1, k != 2, k == 4 ? 18 : 16, false, 0);
   if (k == 0) alu(SCRATCH_VALUES_INSTRS);
   if (k == 5) add(1, STORE, 32, 1, false, 0, false, 0);
   fold_scratch(&sh, "kept", "");
-  assert(lowered == 0 && left(&sh, LOAD) == 1 && left(&sh, STORE) == (k == 5 ? 2u : 1u) && sh.scratch_size == (k == 1 ? 512u : 64u));
+  assert(lowered == 0 && left(&sh, LOAD) == 1 && left(&sh, STORE) == (k == 5 ? 2u : 1u) && sh.scratch_size == (k == 1 ? 132u : 64u));
  }
  /* the tests' control */
  fresh(MESA_SHADER_FRAGMENT, 8, true);

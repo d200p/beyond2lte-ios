@@ -1792,3 +1792,30 @@ is no longer marked clean.
 
 **Waiting for a job** woke every program that was waiting for any job. Each
 now waits on its own job's word.
+
+### Round 138: boot 141 ended at a gradient
+
+Build 130 lasted two minutes: WidgetRenderer ended at RenderBox's
+`primitive_gradient_fragment`, and 20 s later backboardd at the same shader,
+with iOS's screens. Both in `glsl_array_type`, called by
+`nir_lower_scratch_to_var`, which round 137 had begun to use. Mesa keeps its
+array and structure types in a table that exists while someone holds a
+reference to it. OpenGL's state tracker holds one; the Metal side never did, and
+no pass before had asked for an array type. `hold_types()` takes the reference
+with the first device and keeps it.
+
+The test had not seen it because its NIR was a stand-in. So the Mesa workflow has
+a second job beside the library's: the same patched Mesa, built for the runner
+with its assertions, runs our scratch passes (taken from `b2l_mtl.c` by
+`take_passes.py`, never copied) on 400 made-up shaders. NIR's validator looks
+after every pass, the answer is compared with a model of the memory, and
+Panfrost's compiler makes Mali-G76 code of each (`b2l_pass_check.c`). It first
+runs without `hold_types()` and must crash. A failure there fails the run, and
+the kernel build takes no library from a failed run. What may become registers is
+now 128 bytes, half of the register file, not 256.
+
+**The second end of boot 141** followed from the first. backboardd had lived
+103 s, and the kernel withdraws the brightness service when backboardd ends in
+its first two minutes; without it the next sleep of the screen ends SpringBoard.
+Once iOS has set a level through the service it is not why, and it stays
+(`B2LBacklight.h`, `tests/test_backlight_withdraw.py`).
