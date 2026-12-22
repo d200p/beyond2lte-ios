@@ -121,10 +121,18 @@ b2l_strategy_now(struct buf *bp)
 		uint64_t block = (uint64_t)buf_blkno(bp);
 		if (block > UINT64_MAX / sector) {
 			error = EINVAL;
-		} else if ((error = buf_map(bp, &data)) == 0) {
+		} else if ((error = buf_map_range(bp, &data)) == 0) {
+			/*
+			 * The range, not buf_map: the pieces of one long request share their list of pages (the UPL), and
+			 * XNU maps such a list once at a time. buf_map takes the whole list: with two threads on two of its
+			 * pieces the second is refused, that piece fails, and the pages of the pieces that are over are freed
+			 * while the first thread still has them mapped (boot 144: a panic in pmap_assert_free as launchd
+			 * started). buf_map_range maps this piece's pages alone, and a second thread waits for its turn. The
+			 * same thread must undo it, before buf_biodone gives the pages back.
+			 */
 			error = b2l_io(&b2l_reader, v->base, v->size, block * sector, count,
 			    !(buf_flags(bp) & B_READ), data, &done);
-			buf_unmap(bp);
+			(void)buf_unmap_range(bp);
 		}
 	}
 	buf_setresid(bp, count - (uint32_t)done);

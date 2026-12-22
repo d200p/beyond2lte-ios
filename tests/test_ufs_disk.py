@@ -124,8 +124,8 @@ static int buf_flags(struct buf*b){return b->flags;}
 static int64_t buf_blkno(struct buf*b){return b->blkno;}
 static void buf_seterror(struct buf*b,int e){b->error=e;}
 static void buf_biodone(struct buf*b){assert(!b->completed);b->completed=1;}
-static int buf_map(struct buf*b,caddr_t*out){map_calls++;if(map_error)return map_error;b->mapped=1;*out=(void*)b->data;return 0;}
-static void buf_unmap(struct buf*b){assert(b->mapped);b->mapped=0;}
+static int buf_map_range(struct buf*b,caddr_t*out){map_calls++;if(map_error)return map_error;b->mapped=1;*out=(void*)b->data;return 0;}
+static int buf_unmap_range(struct buf*b){assert(b->mapped&&!b->completed);b->mapped=0;return 0;}
 static int uio_rw(struct uio*u){return u->rw;}
 static int64_t uio_resid(struct uio*u){return u->resid;}
 static int64_t uio_offset(struct uio*u){return u->offset;}

@@ -149,3 +149,13 @@ model of the controller which answers in any order, has caches that are not
 coherent (memory the CPU did not clean is not seen by the device, nor the other
 way round), a volatile write cache whose contents go at a power cut, lost
 interrupts, failing commands and one that is never answered.
+
+**Boot 144 (build 133): what the threads found.** The queue itself passed its check on the phone (1024 KB in 3.9 ms one
+command at a time, in 1.6 ms all together, the same bytes), and the kernel stopped as launchd started, in
+`pmap_assert_free`: pages freed while still mapped. The pieces of one long request share one list of pages (a UPL), and
+XNU can map such a list once at a time. `buf_map` maps all of it, which was right as long as the disk did one thing at a
+time; with two threads on two pieces the second was refused, its piece failed, and its pages were freed while the first
+thread had the whole list mapped. The strategy routine now uses `buf_map_range`: this piece's pages only, one thread
+after the other for the same list (requests with lists of their own still go side by side).
+`tests/test_ufs_shared_pages.py` runs the adapter with real threads against a model of such a list, and checks that the
+code of boot 144 fails there.
