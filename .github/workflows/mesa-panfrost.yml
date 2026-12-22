@@ -63,12 +63,16 @@ jobs:
         run: |
           set -uo pipefail
           export PATH="$PWD/out/mesa/venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
-          bash scripts/mesa/build-panfrost-ios.sh "out/mesa/mesa-${MESA_VERSION}" out/mesa/ios || true
+          # A build without the library fails this run, after what follows has said why: until round 136 an "|| true"
+          # here made it a success, and the kernel took the library of the run before.
+          status=0
+          bash scripts/mesa/build-panfrost-ios.sh "out/mesa/mesa-${MESA_VERSION}" out/mesa/ios || status=$?
           echo '--- gli'; cat out/mesa/ios/gli.log || true
           echo '--- configure tail'; tail -60 out/mesa/ios/configure.log || true
           echo '--- first errors'; grep -n 'error:' out/mesa/ios/build.log | head -80 || true
           echo '--- b2l-drm'; cat out/mesa/ios/b2l-drm.log || true
           echo '--- b2l-mesa'; cat out/mesa/ios/b2l-mesa.log || true
+          exit "$status"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

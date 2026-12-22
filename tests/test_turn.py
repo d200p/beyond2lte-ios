@@ -9,6 +9,7 @@ once, none outside it, the corners where a quarter turn puts them, the same answ
 (how Scion-Project, who saw it on a panel, does it), and one turn after another adding up. Broken variants of the
 header must fail. The Metal layer's side is checked as text: Mesa is not built here.
 """
+import re
 from pathlib import Path
 import subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,4 +141,11 @@ assert gone.index('turned_forget(t)') < gone.index('pthread_mutex_unlock') < gon
 assert 'obj_unref(t->turn_root)' in gone
 plugin = (ROOT / 'userspace/b2l-metal.c').read_text(encoding='utf-8')
 assert 'out->rotation = responds(d, "rotation")' in plugin and 'S("rotation"), (IMP)texture_rotation' in plugin
+# every header of ours the library's sources ask for is one the build puts beside them (round 136: this one was not)
+target = ROOT / "scripts/mesa/b2l-target"
+build = (ROOT / "scripts/mesa/build-panfrost-ios.sh").read_text(encoding="utf-8")
+for source in sorted(target.glob("*.[ch]")):
+    assert f"/b2l-target/{source.name}\"" in build, source.name + " is not copied into Mesa's tree"
+    for name in re.findall(r'^#include "(b2l_\w+\.h)"', source.read_text(encoding="utf-8"), re.M):
+        assert name == "b2l_gli_table.h" or f"/{name}\"" in build, name
 print('turned textures: the map for three turns, five shapes, %d broken variants seen: PASS' % len(BROKEN))

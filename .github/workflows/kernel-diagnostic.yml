@@ -81,8 +81,18 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          B2L_COMPONENT: ${{ inputs.component || 'all' }}
         run: |
           set -uo pipefail
+          # The newest Mesa run of the branch has to be a finished and good one: a phone's image never carries the
+          # library of the run before without a word (it did in round 136). The kernel alone only says it.
+          last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow mesa-panfrost.yml --branch "$GITHUB_REF_NAME" \
+              --limit 1 --json databaseId,status,conclusion -q '.[]|"\(.databaseId) \(.status) \(.conclusion)"')
+          case "$last" in
+            ''|*' completed success') ;;
+            *) echo "the newest Mesa run is not a good one: $last"
+               [[ "$B2L_COMPONENT" == kernel ]] || { echo '##[error]Mesa first, then the kernel'; exit 1; } ;;
+          esac
           for run in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow mesa-panfrost.yml --branch "$GITHUB_REF_NAME" \
               --status success --limit 5 --json databaseId -q '.[].databaseId'); do
             if gh run download "$run" --repo "$GITHUB_REPOSITORY" -n b2l-mesa -D out/b2l-mesa 2>/dev/null; then
