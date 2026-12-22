@@ -25,7 +25,9 @@ TEST = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-typedef uintptr_t user_addr_t;
+typedef uintptr_t addr_of_the_test;     /* macOS's own headers have a user_addr_t */
+#define user_addr_t addr_of_the_test
+#undef USER_ADDR_NULL
 #define USER_ADDR_NULL ((user_addr_t)0)
 #define os_atomic_inc(p, m) (__c11_atomic_fetch_add((p), 1, __ATOMIC_RELAXED) + 1)
 struct work_interval { uint64_t wi_id, wi_creator_uniqueid; int wi_creator_pidversion; };

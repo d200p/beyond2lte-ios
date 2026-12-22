@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 source = (ROOT / "userspace/b2l-orientation.c").read_text(encoding="utf-8")
 room = re.search(r"^#define PATH_ROOM\s+\d+$", source, re.M)[0]
 start = source[source.index("__attribute__((constructor))"):]
+# called by main() for each scene, and not by the loader before it
+start = start.replace("__attribute__((constructor))", "", 1)
 assert start.count("return;") == 1, "a silent return more than the one for b2l-gpu.c's helpers"
 
 HARNESS = r"""

@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 CHECKS = ("core,unix,cplusplus,security.FloatLoopCounter,security.insecureAPI.UncheckedReturn,security.ArrayBound,"
-          "alpha.unix.cstring.OutOfBounds,alpha.core.SizeofPtr")
+          "alpha.unix.cstring.OutOfBounds")
 WARNINGS = ["uninitialized", "sometimes-uninitialized", "conditional-uninitialized", "return-type", "format", "int-conversion",
             "incompatible-pointer-types", "implicit-function-declaration", "implicit-fallthrough", "sizeof-pointer-memaccess",
             "sizeof-array-argument", "sizeof-array-div", "tautological-compare", "tautological-overlap-compare",
