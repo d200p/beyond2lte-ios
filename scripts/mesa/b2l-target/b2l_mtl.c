@@ -1091,6 +1091,7 @@ struct b2l_mtl_texture {
 	 * 1.5 MB at every command buffer otherwise). */
 	uint8_t *linear_copy;
 	size_t linear_packed_row;
+	bool linear_filled;             /* round 137: the storage holds the pixels that linear_copy says */
 	uint64_t own_bytes;             /* M4 (boot 91): counted in alive_texture_bytes */
 	bool cpu_tiled;                 /* made without AFBC, for the CPU's writes */
 	/* Round 131 (b2l_written.h): for a few small one- and two-channel textures, what replaceRegion wrote, as
@@ -1659,8 +1660,15 @@ linear_sync(struct b2l_mtl_texture *t, bool to_buffer)
 	if (to_buffer) {
 		texture_read_locked(t, &box, 0, buffer_cpu(b) + t->linear_offset, t->linear_row, 0);
 		dev->linear_writebacks++;
+		for (unsigned y = 0; t->linear_copy != NULL && y < height; y++) {
+			memcpy(t->linear_copy + y * row, src + y * t->linear_row, row);
+		}
 	} else {
-		bool same = t->linear_copy != NULL;
+		/* Round 137 (boot 140): never before the first fill. linear_copy comes from malloc with what it held, and
+		 * a label made again ("Foto", the battery's figures) often got the block its twin had just freed, with
+		 * these very pixels in it: "the same", nothing copied, and the new storage was drawn with what
+		 * Panfrost's cache had left there, the compressed rows of an older target. */
+		bool same = t->linear_copy != NULL && t->linear_filled;
 		for (unsigned y = 0; same && y < height; y++) {
 			same = memcmp(t->linear_copy + y * row, src + y * t->linear_row, row) == 0;
 		}
@@ -1669,11 +1677,35 @@ linear_sync(struct b2l_mtl_texture *t, bool to_buffer)
 			dev->linear_us += now_us() - t0;
 			return;
 		}
-		dev->pipe->texture_subdata(dev->pipe, t->res, 0, PIPE_MAP_WRITE, &box, src, (unsigned)t->linear_row, 0);
-		dev->linear_uploads++;
-	}
-	for (unsigned y = 0; t->linear_copy != NULL && y < height; y++) {
-		memcpy(t->linear_copy + y * row, src + y * t->linear_row, row);
+		/* What the caller may still be writing is read once, into the copy, and the storage filled from the copy:
+		 * the two never differ. The map is texture_subdata's, which says nothing when it is refused: then the
+		 * storage is not filled, and the next command buffer tries again. */
+		const uint8_t *from = src;
+		size_t from_row = (size_t)t->linear_row;
+		if (t->linear_copy != NULL) {
+			for (unsigned y = 0; y < height; y++) {
+				memcpy(t->linear_copy + y * row, src + y * t->linear_row, row);
+			}
+			from = t->linear_copy;
+			from_row = row;
+		}
+		struct pipe_transfer *transfer = NULL;
+		uint8_t *to = pipe_texture_map_3d(dev->pipe, t->res, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, 0, 0, 0,
+		    (int)t->res->width0, (int)height, 1, &transfer);
+		t->linear_filled = to != NULL;
+		if (to != NULL) {
+			for (unsigned y = 0; y < height; y++) {
+				memcpy(to + (size_t)y * transfer->stride, from + y * from_row, row);
+			}
+			pipe_texture_unmap(dev->pipe, transfer);
+			dev->linear_uploads++;
+		} else {
+			static unsigned refused;
+			if (++refused <= 8 || refused % 1000 == 0) {
+				b2l_drm_note("mtl M4: a texture on a buffer (%ux%u) not filled: its storage was not mapped (%u so "
+				    "far)", t->res->width0, height, refused);
+			}
+		}
 	}
 	dev->linear_us += now_us() - t0;
 }
@@ -4143,13 +4175,15 @@ drop_missing_targets(nir_shader *fs, const struct b2l_mtl_render_pipeline_desc *
  * entry block, in order, a load_scratch whose bytes the stores before it set
  * to constants becomes those constants; in a later block, the same for bytes
  * no store outside the entry block touches (the entry block runs once, before
- * every other). Then the usual folding; with no scratch load left the stores
- * go and the shader needs no scratch, and a fragment shader with no
- * framebuffer fetch left no longer asks for one. The tests' pipeline label
+ * every other). Then the usual folding; with no scratch load left, or none
+ * from the start, the stores go and the shader needs no scratch; a fragment
+ * shader with no framebuffer fetch left no longer asks for one
+ * (drop_unused_fetch). The tests' pipeline label
  * "b2l:raw-scratch" skips this (their control).
  */
 struct scratch_fold {
 	unsigned loads, forwarded, stores_dropped, bytes_before, bytes_after;
+	unsigned in_registers;          /* round 137: the loads left whose memory became values */
 	bool fbfetch_before, fbfetch_after;
 };
 
@@ -4251,12 +4285,75 @@ drop_unread_scratch_stores(nir_shader *nir, unsigned size)
 	return dropped;
 }
 
+/*
+ * Round 137: what a small shader still keeps in scratch, as values in
+ * registers (Mesa's nir_lower_scratch_to_var and nir_lower_vars_to_ssa):
+ * RenderBox's primitives and strokes kept one to seven loads each, and with
+ * them a store or more to memory for every pixel. Only when every access left
+ * is at a constant offset: a single one that is not would leave an array
+ * Panfrost has to put back into scratch. Only for halves and whole words,
+ * whose packing its compiler has (bytes would come apart by an operation it
+ * may not have). And only in a small shader: its
+ * register allocator starts again for each value it has to spill, up to a
+ * thousand times, and what it does after that is a crash; Core Animation's
+ * generic shader (28,500 instructions, 34 s to compile as it is) and the uber
+ * shader stay as they were. Returns how many loads went.
+ */
+#define SCRATCH_VALUES_INSTRS   4000
+#define SCRATCH_VALUES_BYTES    256
+
+static unsigned
+scratch_to_values(nir_shader *nir)
+{
+	const unsigned size = nir->scratch_size;
+	unsigned instrs = 0, loads = 0;
+	if (size == 0 || size > SCRATCH_VALUES_BYTES) {
+		return 0;
+	}
+	for (unsigned pass = 0; pass < 2; pass++) {
+		nir_foreach_function_impl(impl, nir) {
+			nir_foreach_block(block, impl) {
+				nir_foreach_instr(instr, block) {
+					instrs += pass == 0;
+					if (instr->type != nir_instr_type_intrinsic) {
+						continue;
+					}
+					nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+					const bool load = in->intrinsic == nir_intrinsic_load_scratch;
+					if (!load && in->intrinsic != nir_intrinsic_store_scratch) {
+						continue;
+					}
+					const nir_def *v = load ? &in->def : in->src[0].ssa;
+					unsigned off;
+					if ((v->bit_size != 16 && v->bit_size != 32) ||
+					    !scratch_offset(in->src[load ? 0 : 1], size, v->bit_size / 8 * v->num_components, &off) ||
+					    off % (v->bit_size / 8) != 0) {
+						return 0;       /* the first pass: nothing is changed yet */
+					}
+					if (pass == 0) {
+						loads += load;
+					} else {
+						/* scratch starts at 0: where a constant offset lies in a word is known */
+						nir_intrinsic_set_align(in, 16, off % 16);
+					}
+				}
+			}
+		}
+		if (loads == 0 || instrs > SCRATCH_VALUES_INSTRS) {
+			return 0;
+		}
+	}
+	if (!nir_lower_scratch_to_var(nir)) {
+		return 0;
+	}
+	nir_remove_dead_variables(nir, nir_var_function_temp, NULL);
+	return loads;
+}
+
 static void
 forward_scratch(nir_shader *nir, struct scratch_fold *r)
 {
 	memset(r, 0, sizeof(*r));
-	const bool fs = nir->info.stage == MESA_SHADER_FRAGMENT;
-	r->fbfetch_before = r->fbfetch_after = fs && nir->info.fs.uses_fbfetch_output;
 	r->bytes_before = r->bytes_after = nir->scratch_size;
 	nir_function_impl *impl = nir_shader_get_entrypoint(nir);
 	const unsigned size = nir->scratch_size;
@@ -4372,9 +4469,13 @@ forward_scratch(nir_shader *nir, struct scratch_fold *r)
 			nir_opt_dce(nir);
 		}
 	}
-	if (r->forwarded == 0) {
-		return;
-	}
+	/*
+	 * Round 137 (boot 140): with no load at all, the function returned here
+	 * and every store stayed: Core Animation's plain copy (fixed_frag_lph_cph)
+	 * has none, and its 123 stores, 123 writes to memory for each pixel that
+	 * nothing reads, were most of the 20 ms the GPU took for one layer of the
+	 * whole panel.
+	 */
 	if (count_intrinsics(nir, nir_intrinsic_load_scratch) == 0) {
 		nir_foreach_function_impl(fi, nir) {
 			nir_foreach_block(block, fi) {
@@ -4390,13 +4491,31 @@ forward_scratch(nir_shader *nir, struct scratch_fold *r)
 		}
 		nir_opt_dce(nir);
 		nir->scratch_size = 0;
+	} else {
+		r->in_registers = scratch_to_values(nir);
 	}
-	if (fs && nir->info.fs.uses_fbfetch_output && count_intrinsics(nir, nir_intrinsic_load_output) == 0) {
+	r->bytes_after = nir->scratch_size;
+}
+
+/*
+ * A fragment shader that asks for a framebuffer fetch and makes none. Metal's
+ * frontend turns every fetch into a load_output, and folding the function's
+ * constants often removes the last one, but the shader stayed marked: for
+ * Panfrost it reads the target, so no pixel of it may be skipped under an
+ * opaque one drawn later, nor may it hide those before it. Until round 137
+ * the mark went only where a scratch load had been forwarded, which left it on
+ * Core Animation's plain copy ("0 framebuffer fetches (fbfetch on)").
+ */
+static void
+drop_unused_fetch(nir_shader *nir, struct scratch_fold *r)
+{
+	const bool fs = nir->info.stage == MESA_SHADER_FRAGMENT;
+	r->fbfetch_before = fs && nir->info.fs.uses_fbfetch_output;
+	if (r->fbfetch_before && count_intrinsics(nir, nir_intrinsic_load_output) == 0) {
 		nir->info.fs.uses_fbfetch_output = false;
 		nir->info.fs.fbfetch_coherent = false;
 		nir->info.outputs_read = 0;
 	}
-	r->bytes_after = nir->scratch_size;
 	r->fbfetch_after = fs && nir->info.fs.uses_fbfetch_output;
 }
 
@@ -4529,7 +4648,7 @@ widen_varyings(nir_shader *vs, nir_shader *fs)
 	return out + (fs != NULL ? widen_stage_varyings(fs, nir_var_shader_in) : 0);
 }
 
-/* forward_scratch, and one line about it (the first 60 of a process). */
+/* forward_scratch and drop_unused_fetch, and one line about them (the first 60 of a process). */
 static void
 fold_scratch(nir_shader *nir, const char *name, const char *label)
 {
@@ -4540,9 +4659,10 @@ fold_scratch(nir_shader *nir, const char *name, const char *label)
 	}
 	struct scratch_fold r;
 	forward_scratch(nir, &r);
-	if (r.loads != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 60) {
-		b2l_drm_note("mtl M2: %s: scratch %u of %u loads forwarded, %u stores dropped, %u -> %u bytes%s", name,
-		    r.forwarded, r.loads, r.stores_dropped, r.bytes_before, r.bytes_after,
+	drop_unused_fetch(nir, &r);
+	if ((r.loads != 0 || r.stores_dropped != 0 || r.fbfetch_before != r.fbfetch_after) && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 60) {
+		b2l_drm_note("mtl M2: %s: scratch %u of %u loads forwarded, %u kept in registers, %u stores dropped, %u -> %u bytes%s",
+		    name, r.forwarded, r.loads, r.in_registers, r.stores_dropped, r.bytes_before, r.bytes_after,
 		    r.fbfetch_before && !r.fbfetch_after ? ", framebuffer fetch no longer needed" : "");
 	}
 }

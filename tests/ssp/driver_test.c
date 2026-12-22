@@ -530,6 +530,7 @@ int vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, 
 }
 int vnode_close(vnode_t vp, int flags, vfs_context_t ctx) { (void)vp; (void)flags; (void)ctx; CHECK(file_open, "closed twice"); file_open = false; return 0; }
 int vnode_isreg(vnode_t vp) { (void)vp; return 1; }
+static int proc_pid(struct proc *p) { (void)p; return 77; }
 int vn_rdwr(enum uio_rw rw, vnode_t vp, caddr_t base, int len, long long offset, int seg, int ioflg, kauth_cred_t cred, int *resid, struct proc *p)
 {
 	(void)vp; (void)offset; (void)seg; (void)ioflg; (void)cred; (void)p;

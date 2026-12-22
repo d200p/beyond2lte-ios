@@ -18,6 +18,7 @@ for name in ("hakios.mfc_session.h", "hakios.mfc_stream.h", "hakios.mfc_check.h"
 MUTANTS = [
     ("rows always of 16", "s->row_align != 0 ? s->row_align : 16u", "16u"),
     ("the firmware told of rows of 16", "io->wr(io->ctx, MFC_R_D_FIRST_STRIDE, s->stride);", "io->wr(io->ctx, MFC_R_D_FIRST_STRIDE, (s->width + 15) & ~15u);"),
+    ("least sizes of rows of 16 kept for longer ones (854x480)", "return (uint32_t)(((uint64_t)least * stride + own - 1) / own);", "return (void)own, (void)stride, least;"),
     ("rows of any length", "if (align < 16 || align > 256 || (align & (align - 1)) != 0) {", "if (align < 16 || align > 256) {"),
     ("frames the block holds offered for the next picture", "io->wr(io->ctx, MFC_R_D_AVAILABLE_LOWER, 1u << slot);",
      "io->wr(io->ctx, MFC_R_D_AVAILABLE_LOWER, s->used | (1u << slot));"),

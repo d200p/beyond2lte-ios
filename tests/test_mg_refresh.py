@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Round 137: what the kernel tells iOS in the device tree is read through MobileGestalt's cache, which iOS writes once.
+bsd/kern/b2l_persona_seed.c moves that cache aside once for every NEW backup name. Round 136 announced a vibration motor
+without a new name, and iOS went on without one. Here the facts told and the name in use are kept side by side: a fact
+added, changed or taken away fails until both this table and the name are new."""
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parents[1]
+seed = (ROOT / 'xnu-overlay/bsd/kern/b2l_persona_seed.c').read_text(encoding='utf-8')
+sound = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LSound.cpp').read_text(encoding='utf-8')
+
+NAME = 'haptics-v5'
+FACTS = {'acoustic-id': 8017, 'closed-loop': 1, 'supports-3rd-party-haptics': 1, 'power-control-features': 2}
+
+names = re.findall(r'com\.apple\.MobileGestalt\.b2l-before-([a-z0-9-]+)\.plist"', seed)
+assert names == [NAME], names
+assert seed.count('.b2l-before-' + NAME + ' for') == 1, 'the name is not explained where it is used'
+body = sound[sound.index('\nB2LSound::haptics(void)\n{'):sound.index('\nb2l_haptics_retract(void)\n{')]
+table = body[body.index('facts[] = {'):body.index('};', body.index('facts[] = {'))]
+told = {k: int(v) for k, v in re.findall(r'\{ "([a-z0-9-]+)", (\d+) \}', table)}
+told['acoustic-id'] = int(re.search(r'const uint32_t id = (\d+);', sound)[1])
+assert told == FACTS, told
+# moved aside before launchd starts, by default in the image the workflow builds
+loader = (ROOT / 'uefi/XnuLoader/XnuLoader.c').read_text(encoding='utf-8')
+assert 'b2l_mg_refresh=1' in loader
+print('MobileGestalt: a new backup name for the new facts, asked for by the loader PASS')

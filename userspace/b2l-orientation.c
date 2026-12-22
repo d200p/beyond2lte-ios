@@ -14,6 +14,7 @@
 #include <Block.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -28,6 +29,9 @@
 #define DEVICE          "/dev/hakios-orientation"
 #define COREMOTION      "/System/Library/Frameworks/CoreMotion.framework/CoreMotion"
 
+/* The kernel refuses a buffer shorter than MAXPATHLEN (ENOMEM), and the answer is then no path at all: round 136 gave it
+ * 256 bytes, and in build 129 nothing below ever started. */
+#define PATH_ROOM       4096
 extern int proc_pidpath(int pid, void *buffer, uint32_t size);
 /* b2l-gpu.c: a line to the kernel's log, false while the library's connection to the kernel is not open yet */
 bool b2l_gpu_log(const char *line) __attribute__((visibility("hidden")));
@@ -199,6 +203,7 @@ turn_thread(void *arg)
 		say_first(arg);
 		return NULL;
 	}
+	say_first("orientation: CoreMotion's manager answers from the sensor hub");
 	while (read(device, &now, sizeof(now)) == (ssize_t)sizeof(now)) {
 		if (now < 1 || now > 6) {
 			continue;
@@ -216,30 +221,31 @@ turn_thread(void *arg)
 }
 
 /* A constructor of its own. Only in the real backboardd: b2l-gpu.c starts others with work of its own, marked by an
- * environment variable, which exit in its constructor or never ask for an orientation. */
+ * environment variable, which exit in its constructor or never ask for an orientation. Whatever stops it is said. */
 __attribute__((constructor))
 static void
 orientation_start(void)
 {
-	static char refused[] = "orientation: CoreMotion's manager is not as expected: left as it is";
-	char path[256] = "";
+	static char path[PATH_ROOM], refused[160];
 	pthread_t thread;
-	bool ours;
+	int error;
 
-	if (proc_pidpath(getpid(), path, sizeof(path)) <= 0 || strcmp(path, "/usr/libexec/backboardd") != 0 ||
-	    getenv("B2L_MTL_TEST") != NULL || getenv("B2L_MTL_SWEEP") != NULL) {
+	if (getenv("B2L_MTL_TEST") != NULL || getenv("B2L_MTL_SWEEP") != NULL) {
 		return;
 	}
-	device = open(DEVICE, O_RDONLY | O_CLOEXEC);
-	if (device < 0) {
-		return;
-	}
-	ours = take_over();
-	if (!ours) {
+	if (proc_pidpath(getpid(), path, sizeof(path)) <= 0) {
+		snprintf(refused, sizeof(refused), "orientation: not started, this program's path is not known (errno %d)", errno);
+	} else if (strcmp(path, "/usr/libexec/backboardd") != 0) {
+		snprintf(refused, sizeof(refused), "orientation: not started, this is %.80s", path);
+	} else if ((device = open(DEVICE, O_RDONLY | O_CLOEXEC)) < 0) {
+		snprintf(refused, sizeof(refused), "orientation: not started, " DEVICE " does not open (errno %d)", errno);
+	} else if (!take_over()) {
+		snprintf(refused, sizeof(refused), "orientation: CoreMotion's manager is not as expected: left as it is");
 		close(device);
 		device = -1;
 	}
-	if (pthread_create(&thread, NULL, turn_thread, ours ? NULL : refused) == 0) {
+	error = pthread_create(&thread, NULL, turn_thread, refused[0] != '\0' ? refused : NULL);
+	if (error == 0) {
 		pthread_detach(thread);
 	}
 }

@@ -1,0 +1,110 @@
+S10 port, round 137: iOS's work_interval_instance_start, _update and _finish.
+
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -38,6 +38,70 @@
+ 
+ #include <libkern/libkern.h>
+ 
++/*
++ * S10 port, round 137 (boot 140).  iOS's libsystem_kernel marks each turn of a
++ * work interval -- an audio cycle, a frame -- with three operations Apple
++ * leaves out of its published source, where the numbers go from 5 to 9.  Here
++ * they were ENOTSUP: 2272 lines "Failed to start the workgroup" by CoreAudio
++ * in half an hour.
++ *
++ * All three pass the caller's instance (work_interval_instance_t) and its
++ * size.  What the kernel owes is known from the callback Apple does publish
++ * (struct perfcontrol_work_interval_instance, arm/machine_routines.h: "out:
++ * start, in: update/finish"): a start gives the turn its number, without
++ * which libsystem_kernel makes no call at all for the finish; the rest is for
++ * the performance controller, which this phone does not have.  Who may: a
++ * thread that joined the interval, of the process that made it, as for
++ * WORK_INTERVAL_OPERATION_NOTIFY.  The counters of an interval made with
++ * ENABLE_TELEMETRY_DATA stay as the caller gave them.
++ */
++#define B2L_WORK_INTERVAL_OPERATION_START       0x00000006
++#define B2L_WORK_INTERVAL_OPERATION_UPDATE      0x00000007
++#define B2L_WORK_INTERVAL_OPERATION_FINISH      0x00000008
++
++struct b2l_work_interval_instance {
++	uint64_t        work_interval_id;
++	uint64_t        instance_id;
++	uint64_t        start;
++	uint64_t        finish;
++	uint64_t        deadline;
++	uint64_t        complexity;
++	uint32_t        create_flags;
++	uint32_t        reserved;
++	uint64_t        telemetry[5];
++};
++_Static_assert(sizeof(struct b2l_work_interval_instance) == 0x60, "libsystem_kernel's instance");
++
++extern bool b2l_work_interval_joined_own(thread_t thread, uint64_t work_interval_id);
++static _Atomic uint64_t b2l_work_interval_turns;
++
++static int
++b2l_work_interval_turn(uint32_t operation, uint64_t work_interval_id, user_addr_t arg, size_t len)
++{
++	struct b2l_work_interval_instance turn;
++	int error;
++
++	if (arg == USER_ADDR_NULL || work_interval_id == 0 || len < sizeof(turn)) {
++		return EINVAL;
++	}
++	if ((error = copyin(arg, &turn, sizeof(turn))) != 0) {
++		return error;
++	}
++	if (operation != B2L_WORK_INTERVAL_OPERATION_START && turn.instance_id == 0) {
++		return EINVAL;
++	}
++
++	if (!b2l_work_interval_joined_own(current_thread(), work_interval_id)) {
++		return EINVAL;
++	}
++	if (operation == B2L_WORK_INTERVAL_OPERATION_START) {
++		turn.instance_id = os_atomic_inc(&b2l_work_interval_turns, relaxed);
++		return copyout(&turn.instance_id, arg + offsetof(struct b2l_work_interval_instance, instance_id),
++		           sizeof(turn.instance_id));
++	}
++	return 0;
++}
++
+ int
+ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+     __unused int32_t *retval)
+@@ -265,6 +329,11 @@
+ 
+ 		break;
+ 
++	case B2L_WORK_INTERVAL_OPERATION_START:
++	case B2L_WORK_INTERVAL_OPERATION_UPDATE:
++	case B2L_WORK_INTERVAL_OPERATION_FINISH:
++		return b2l_work_interval_turn(operation, uap->work_interval_id, uap->arg, uap->len);
++
+ 	default:
+ 		return ENOTSUP;
+ 	}
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -1088,6 +1088,20 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++/* S10 port, round 137: the thread has joined this work interval and its process made it (bsd/kern/sys_work_interval.c) */
++extern bool b2l_work_interval_joined_own(thread_t thread, uint64_t work_interval_id);
++bool
++b2l_work_interval_joined_own(thread_t thread, uint64_t work_interval_id)
++{
++	assert(thread == current_thread());
++	const struct work_interval *work_interval = thread->th_work_interval;
++	const task_t task = current_task();
++
++	return work_interval != NULL && work_interval->wi_id == work_interval_id &&
++	       work_interval->wi_creator_uniqueid == get_task_uniqueid(task) &&
++	       work_interval->wi_creator_pidversion == get_task_version(task);
++}
++
+ /* Start at 1, 0 is not a valid work interval ID */
+ static _Atomic uint64_t unique_work_interval_id = 1;
+ 

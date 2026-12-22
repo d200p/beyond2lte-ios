@@ -740,7 +740,9 @@ B2LBluetooth::h4Serve(void)
 		return;
 	}
 
-	/* Worker: UART <-> kernel control, polled every 1 ms (256-byte RX FIFO = 22 ms at 115200). */
+	/* Worker: UART <-> kernel control, polled every 1 ms (256-byte RX FIFO = 22 ms at 115200). Round 137: every 8 ms
+	 * once nothing has passed for a quarter of a second (it woke a processor a thousand times a second for as long as
+	 * the phone was on); the first byte either way brings it back to 1 ms, and RTS holds the chip meanwhile. */
 	struct bt_h4 tx = {}, rx = {};
 	uint8_t buf[1536];       /* a held-back event (<= 258) + one FIFO (256) + answers' growth (250 each) */
 	unsigned carry = 0;      /* bytes of an unfinished event kept at buf[0] from the last poll */
@@ -753,6 +755,7 @@ B2LBluetooth::h4Serve(void)
 	 * (120 lines a boot at most; the passes of this loop are about a millisecond each). */
 	struct b2l_bt_traffic traffic = {}, said = {};
 	unsigned passes = 0, sums = 0;
+	unsigned quiet = 0;      /* milliseconds since a byte passed */
 	/* S10 port, round 136 */
 	PE_parse_boot_argn("b2l_bt_iap2", &bt_iap2_on, sizeof(bt_iap2_on));
 	b2l_iap2_begin(&bt_iap2, bt_iap2_say, NULL);
@@ -763,7 +766,8 @@ B2LBluetooth::h4Serve(void)
 			session = bt_session;
 			cmds = 0;
 		}
-		if (++passes >= 30000) {
+		const unsigned pause = quiet >= 250 ? 8 : 1;
+		if ((passes += pause) >= 30000) {
 			passes = 0;
 			if (b2l_bt_traffic_moved(&traffic, &said) && sums < 120) {
 				sums++;
@@ -862,11 +866,13 @@ B2LBluetooth::h4Serve(void)
 			memmove(buf, buf + start, keep);
 		}
 		carry = keep;
+		quiet = avail != 0 || rx.used != 0 ? 0 : quiet < 250 ? quiet + pause : quiet;
 		/* TX: as much as the FIFO takes now; RTS/CTS by hardware (UMCON AFC). */
 		IOLockLock(bt_lock);
 		while (bt_tx_head != bt_tx_tail && !(rd(uart, U_FSTAT) & UFSTAT_TXFULL)) {
 			uint8_t b = bt_tx[bt_tx_tail++ % BT_TX_RING];
 			wr(uart, U_TXH, b);
+			quiet = 0;
 			if (bt_iap2_on) {       /* S10 port, round 136 */
 				b2l_iap2_h4(&bt_iap2, B2L_IAP2_OUT, tx.used ? tx.cap[0] : b, tx.used, b);
 			}
@@ -890,7 +896,7 @@ B2LBluetooth::h4Serve(void)
 			}
 		}
 		IOLockUnlock(bt_lock);
-		IOSleep(1);
+		IOSleep(quiet >= 250 ? 8 : 1);
 	}
 }
 

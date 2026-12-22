@@ -302,8 +302,12 @@ shown_to_this_process(int level)
 	 * Freeform, Apple Vision Pro) or drew for others without one (SpringBoard's
 	 * snapshots and the screenshot editor). One not named here is added by the
 	 * kernel when it ends badly (patch 0078): then it is as named on the console. */
+	/* Boot 140: the player of the lock screen (MediaRemoteUI) ended on the nil it
+	 * got at its first start of every boot with music, and the service that draws
+	 * the small maps of other apps refuses each one ("without valid metal device"). */
 	static const char *const metal_only[] = { "Weather", "Maps", "Photos", "Measure", "Games", "Fitness", "Freeform",
-	    "Journal", "MobileNotes", "AppleVisionProApp", "ScreenshotServicesService", "SBRendererService" };
+	    "Journal", "MobileNotes", "AppleVisionProApp", "ScreenshotServicesService", "SBRendererService",
+	    "MediaRemoteUI", "com.apple.MapKit.SnapshotService" };
 	for (size_t i = 0; level >= 2 && name != NULL && i < sizeof(metal_only) / sizeof(metal_only[0]); i++) {
 		if (strcmp(name, metal_only[i]) == 0) {
 			say("M3: %s shown the device too: it does not work without one (b2l_metal=%d)", name, level);

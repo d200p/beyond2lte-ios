@@ -80,7 +80,7 @@ in ios-b1lte).
 
 ## Round 136: the vibration motor
 
-Not run on a phone yet, neither here nor on Scion's S9, whose driver this is
+Never felt on a phone yet, neither here nor on Scion's S9, whose driver this is
 (`bsd/dev/b2l_haptic.c`, the rules in `bsd/dev/haptic/`).
 
 The motor is driven by the haptic block of the MAX77705, its strength by a
@@ -101,6 +101,32 @@ A write that is not silence keeps the motor going for 30 ms; a run is cut at
 buzz"); `b2l_haptics_max=` the strength's cap (default 6000 of 10000);
 `b2l_haptics_ms=` the cut. Tests: `tests/test_haptic.py`,
 `test_haptics_announce.py`.
+
+**Boot 140 (build 129): nothing moved, and nothing asked.** iOS said
+"Haptics: unsupported" from the first minute. The three facts were in the
+device tree, but MobileGestalt answers from a file it keeps on the disk, and
+the kernel sets that file aside only when its backup's name is new. The name
+had not been changed with the facts. It is now
+(`com.apple.MobileGestalt.b2l-before-haptics-v5.plist`), and
+`tests/test_mg_refresh.py` fails when a fact is added without a new name.
+
+## Round 137: the start of a sound, and the work intervals
+
+**A gap of 24 ms just after a sound began.** With cycles of 4096 frames iOS
+writes the second one 30 ms after the first, since it starts by filling two.
+Put 2048 frames ahead of the reader, the two did not fit in the ring and 1170
+frames were lost, once a sound. A long write is a reserve by itself, so the
+distance now gives way until two of them fit (`b2l_aud_lead`). `lost=` in the
+lines `B2L AUDIO: ios-stop` should stay 0.
+
+**The audio thread's work interval** ("Failed to start the workgroup",
+2272 lines in half an hour). iOS marks each cycle with three operations of
+`work_interval_ctl` that Apple leaves out of its published source: 6 begins a
+turn, 7 changes it, 8 ends it. The kernel did not know them. `patches/0088`
+answers what the published callback says the kernel owes, the turn's number,
+and checks the caller as for the operation beside them; the rest is for a
+performance controller this phone does not have. Test:
+`tests/test_work_interval_turns.py`.
 
 ## The microphones: what is missing
 
@@ -169,8 +195,8 @@ Three things found, the first corrected here.
   does on silence instead of measurements is not known: not tried yet.
 - **The audio thread's work interval is refused** on every cycle (2764
   lines: "Failed to start the workgroup ... Operation not supported"). The
-  thread still has its real-time priority; which operation the kernel does
-  not know is to be found.
+  thread still has its real-time priority. (Found in round 137: three
+  operations, see above.)
 
 ### Both speakers, at Samsung's levels
 

@@ -339,6 +339,15 @@ mfc_session_decode_order(struct mfc_session *s)
 	return 0;
 }
 
+/* a plane's least size, given for rows of `width` rounded to 16, for rows of `stride` (at most MFC_BUFFER_MAX * 16) */
+static inline uint32_t
+mfc_min_plane_of(uint32_t least, uint32_t stride, uint32_t width)
+{
+	const uint64_t own = MFC_ROUND_UP(width, 16);
+
+	return (uint32_t)(((uint64_t)least * stride + own - 1) / own);
+}
+
 /*
  * Have the firmware read the header: `bytes` of Annex B parameter sets the driver put at the start of the stream buffer.
  * `probe` is what hakios.mfc_stream.h read from the same bytes: the firmware has to agree with it on the picture, or the
@@ -403,6 +412,14 @@ mfc_session_header(struct mfc_session *s, const struct mfc_io *io, uint32_t byte
 	}
 	s->stride = (uint32_t)MFC_ROUND_UP(s->width, s->row_align != 0 ? s->row_align : 16u);
 	rows = (uint32_t)MFC_ROUND_UP(s->height, 16);
+	/*
+	 * S10 port (boot 140): the firmware counts its least sizes on rows of the picture's own length, to 16, and asks for a
+	 * few bytes past the last one; INIT_BUFFERS checks them on the length it is given. 854x480 in rows of 896 was refused
+	 * (error 57, a frame buffer too small): the only common size with longer rows and no spare ones, 480 being a multiple
+	 * of 32 already. So the least sizes grow with the rows.
+	 */
+	min0 = mfc_min_plane_of(min0, s->stride, s->width);
+	min1 = mfc_min_plane_of(min1, s->stride, s->width);
 	s->plane0 = s->stride * (s->codec == MFC_STREAM_H264 ? (uint32_t)MFC_ROUND_UP(rows, 32) : rows);
 	s->plane1 = s->stride * (rows / 2 + 16);
 	s->plane0 = (uint32_t)MFC_ROUND_UP(s->plane0 > min0 ? s->plane0 : min0, 256);

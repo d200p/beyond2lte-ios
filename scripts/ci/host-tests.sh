@@ -97,6 +97,12 @@ python3 tests/test_mfc_session.py
 python3 tests/test_mfc_driver.py
 python3 tests/test_mfc_slot.py
 python3 tests/test_haptic.py
+python3 tests/test_linear_fill.py
+python3 tests/test_scratch_stores.py
+python3 tests/test_mg_refresh.py
+python3 tests/test_work_interval_turns.py
+python3 tests/test_orientation_start.py
+python3 tests/test_surface_layout.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?

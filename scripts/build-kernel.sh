@@ -46,6 +46,10 @@ while [ "$left" -gt 0 ]; do
   fi
 done
 WRAPPER
+      # Round 137: B2L_ANALYZE=FOLDER puts what clang's analyzer and warnings say of the port's own files there.
+      if [[ -n "${B2L_ANALYZE:-}" ]]; then
+        printf 'python3 %s %s "$@" || true\n' "$repo_root/scripts/ci/analyze-one.py" "$(xcrun -sdk macosx -find "$tool")"
+      fi
       printf 'exec ccache %s "$@"\n' "$(xcrun -sdk macosx -find "$tool")"
     } > "$wrap_dir/$tool"
     chmod +x "$wrap_dir/$tool"

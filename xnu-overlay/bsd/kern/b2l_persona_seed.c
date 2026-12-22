@@ -239,10 +239,14 @@ static void b2l_accessibility_before_init(vfs_context_t ctx)
  * The backup's name changes with every set of new values: .b2l-before-corner-v2
  * was for display-corner-radius, .b2l-before-radios-v3 for round 127's
  * Bluetooth address, flash and cameras, .b2l-before-ble-v4 is for round 128's
- * bluetooth-le and CarPlay's four (car-integration and the others). Once the backup
- * exists nothing more happens. Returns 0 renamed, EEXIST already done. */
+ * bluetooth-le and CarPlay's four (car-integration and the others),
+ * .b2l-before-haptics-v5 for round 137: /product/haptics came in round 136 with
+ * no new name here, so iOS went on reading "no motor" (boot 140: "Haptics:
+ * unsupported"; nothing ever asked the motor to move). Whoever adds a fact to
+ * the device tree gives this a new name (tests/test_mg_refresh.py). Once the
+ * backup exists nothing more happens. Returns 0 renamed, EEXIST already done. */
 static const char mg_cache_path[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
-static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-ble-v4.plist";
+static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-haptics-v5.plist";
 static int b2l_mg_cache_refresh(vfs_context_t ctx)
 {
     vnode_t saved=NULLVP;

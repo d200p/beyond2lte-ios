@@ -39,7 +39,7 @@
 #include <miscfs/devfs/devfs.h>
 #include <kern/clock.h>
 
-extern uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count);   /* iokit/Kernel/arm/B2LAudio.h */
+extern uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count, uint32_t whole);   /* iokit/Kernel/arm/B2LAudio.h */
 extern void b2l_audio_volume_set(uint32_t below, uint32_t muted);
 extern int b2l_torch_set(uint32_t permille);                             /* iokit/Kernel/arm/B2LTorch.cpp */
 extern void IOSleep(unsigned milliseconds);
@@ -69,10 +69,11 @@ b2l_haud_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	int16_t buf[512];   /* 256 frames */
 	while (uio_resid(uio) > 0) {
 		user_ssize_t n = uio_resid(uio);
+		const uint32_t whole = n > UINT32_MAX ? UINT32_MAX / 4 : (uint32_t)(n / 4);
 		if (n > (user_ssize_t)sizeof(buf)) n = sizeof(buf);
 		int e = uiomove((caddr_t)buf, (int)n, uio);
 		if (e) return e;
-		if (n >= 4) (void)b2l_audio_sink(buf, (uint32_t)(n / 4));   /* what is not taken is lost, as on HakiOS */
+		if (n >= 4) (void)b2l_audio_sink(buf, (uint32_t)(n / 4), whole);   /* what is not taken is lost, as on HakiOS */
 	}
 	return 0;
 }

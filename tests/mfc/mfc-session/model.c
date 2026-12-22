@@ -246,11 +246,13 @@ model_command(uint32_t cmd)
 	case MFC_H2R_INIT_BUFFERS: {
 		uint32_t scratch = *R(MFC_R_D_SCRATCH_ADDR), scratch_bytes = *R(MFC_R_D_SCRATCH_SIZE), mv = *R(MFC_R_D_MV_SIZE),
 		    n = *R(MFC_R_D_NUM_MV), ctx = *R(MFC_R_CONTEXT_MEM_ADDR), cpb = *R(MFC_R_D_CPB_ADDR), cpb_bytes = *R(MFC_R_D_CPB_SIZE);
+		const uint32_t rows16 = (M.hdr.height + 15) & ~15u;
 		uint32_t lo[40], hi[40], k = 0;
 
 		if (!M.header || M.buffers || *R(MFC_R_INSTANCE_ID) != 7 || !(*R(MFC_R_D_INIT_OPTIONS) & 8) || n != M.hdr.mv_count || n > 32 ||
-		    scratch_bytes < M.hdr.scratch || *R(MFC_R_D_FIRST_SIZE) < *R(MFC_R_D_MIN_FIRST_PLANE) ||
-		    *R(MFC_R_D_SECOND_SIZE) < *R(MFC_R_D_MIN_SECOND_PLANE) || *R(MFC_R_D_NUM_DPB) < M.hdr.dpb || *R(MFC_R_D_NUM_DPB) > 32 ||
+		    /* the least sizes counted on the rows it is given, as the S10's firmware does (boot 140: error 57) */
+		    scratch_bytes < M.hdr.scratch || *R(MFC_R_D_FIRST_SIZE) < *R(MFC_R_D_FIRST_STRIDE) * rows16 + M.hdr.extra0 ||
+		    *R(MFC_R_D_SECOND_SIZE) < *R(MFC_R_D_SECOND_STRIDE) * rows16 / 2 + M.hdr.extra1 || *R(MFC_R_D_NUM_DPB) < M.hdr.dpb || *R(MFC_R_D_NUM_DPB) > 32 ||
 		    *R(MFC_R_D_FIRST_STRIDE) != ((M.hdr.width + rows_of - 1) & ~(rows_of - 1)) || *R(MFC_R_D_SECOND_STRIDE) != *R(MFC_R_D_FIRST_STRIDE) ||
 		    mv < (start_codec == MFC_STREAM_HEVC ? ((M.hdr.width + 63) / 64) * ((M.hdr.height + 63) / 64) * 256 + 512 :
 		    ((M.hdr.width + 15) / 16) * ((M.hdr.height + 15) / 16) * 16)) {

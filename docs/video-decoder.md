@@ -32,7 +32,13 @@ goes on to iOS's software decoders.
 
 `b2l_mfc=0`: no device. `b2l_mfc=2`: H.264 only. Log lines: `B2L MFC:`.
 
-**What this does not promise.** YouTube in Safari is black above 144p. It is
-not known whether the software decoder is why; sites also choose VP9 or AV1
-when they are offered them, which this block's port does not take. The log of
-the next boot says which formats are asked for and who decodes them.
+**Boot 140 (build 129).** Videos above 144p play: 1080p H.264 and others were
+decoded by the block. One size was refused, 854x480 (YouTube's 480p): the
+firmware gives the least size of a frame for rows of the picture's own
+length, and checks it against the longer rows it is then told to use, 896
+bytes here. No other common size has longer rows and no spare ones. The least
+sizes now grow with the rows (`mfc_min_plane_of`), and the made-up firmware
+of `tests/test_mfc_session.py` checks them the same way.
+
+Sites also choose VP9 or AV1 when they are offered them, which this block's
+port does not take.

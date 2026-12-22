@@ -747,8 +747,21 @@ static uint32_t b2l_aud_vol_code(const struct b2l_aud_svc *s)
     return s->muted || total >= 816 ? 0x4cfu : (0x800u - total) & 0x7ffu;
 }
 
-/* Called from write() on any thread; never waits.  Returns the frames taken (the rest are lost). */
-extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n)
+/* How far ahead of the RDMA a (re)start puts a write of `n` frames.  Round 137 (boot 140): with cycles of 4096 frames iOS writes
+ * the second one 30 ms after the first, not 85 (it starts by filling two), and 2048 frames ahead those two did not fit:
+ * every sound longer than a cycle lost 1170 frames, 24 ms, just after it began.  A long write is its own reserve, so
+ * the lead gives way to the second one; short ones keep it whole. */
+#define B2L_AUD_LEAD_MIN        512u
+static uint32_t b2l_aud_lead(uint32_t n)
+{
+    const uint32_t hold = B2L_AUD_RING_FRAMES - B2L_AUD_GUARD;
+    if (n <= (hold - B2L_AUD_LEAD) / 2) return B2L_AUD_LEAD;
+    return n >= (hold - B2L_AUD_LEAD_MIN) / 2 ? B2L_AUD_LEAD_MIN : hold - 2 * n;   /* two of them just fit */
+}
+
+/* Called from write() on any thread; never waits.  `whole` is what is left of the write these `n` frames begin (it
+ * comes in pieces).  Returns the frames taken (the rest are lost). */
+extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n, uint32_t whole)
 {
     struct b2l_aud_svc *s = &b2l_aud_svc;
     if (!s->running) return 0;
@@ -758,7 +771,7 @@ extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n)
     if (r < N) {
         uint32_t ahead = (s->wpos + N - r) % N;
         if (!s->wvalid || ahead > s->wahead || ahead < 64 || ahead > N - B2L_AUD_GUARD) {   /* first write, or the RDMA caught up: restart ahead of it */
-            s->wpos = (r + B2L_AUD_LEAD) % N; ahead = B2L_AUD_LEAD; s->wvalid = true; s->resyncs++;
+            ahead = b2l_aud_lead(whole); s->wpos = (r + ahead) % N; s->wvalid = true; s->resyncs++;
         }
         const uint32_t room = N - B2L_AUD_GUARD - ahead;
         taken = n < room ? n : room;

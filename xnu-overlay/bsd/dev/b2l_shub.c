@@ -163,6 +163,7 @@ static const uint8_t mag_matrix[27] = {
 #define TRY_LASTS_MS            5000            /* the mark on the disk becomes "done" after this much running */
 #define TEXTS_SAID              24
 #define LIGHTS_SAID             40
+#define TURNS_SAID              24
 
 /* Filled by the script; volatile, because a compiler sees only zeros here. */
 __attribute__((used, aligned(16)))
@@ -855,6 +856,13 @@ static uint32_t samples[B2L_SENSORS];
 static void
 on_turn(int now)
 {
+	static unsigned said;
+
+	if (said < TURNS_SAID) {
+		said++;
+		say("the phone is %s\n", now == 1 ? "upright" : now == 2 ? "upside down" : now == 3 ? "on its left side" :
+		    now == 4 ? "on its right side" : now == 5 ? "lying, face up" : "lying, face down");
+	}
 	lck_mtx_lock(&turn_lock);
 	turn_now = now;
 	wakeup(&turn_now);
@@ -1326,11 +1334,12 @@ b2l_shub_quiesce(void)
 
 /* one reader, backboardd: read() waits until the orientation is another than the one it was last given, and gives it */
 static int
-turn_open(dev_t dev __unused, int flags __unused, int type __unused, struct proc *p __unused)
+turn_open(dev_t dev __unused, int flags __unused, int type __unused, struct proc *p)
 {
 	lck_mtx_lock(&turn_lock);
 	turn_told = 0;
 	lck_mtx_unlock(&turn_lock);
+	say("the orientation is read by pid %d\n", p != NULL ? proc_pid(p) : -1);
 	return 0;
 }
 

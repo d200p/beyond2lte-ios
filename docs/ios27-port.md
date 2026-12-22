@@ -588,3 +588,22 @@ chosen (its PrimaryScaler output has no pixel format); terminusd,
 fileindexerd, spotlightknowledged and fileproviderd end now and then;
 callservicesd and contextstored once, asking for the display before it was
 there; lskdd is started again and again.
+
+## Known limits seen in boot 140
+
+- **The Files app is empty.** Its service (`fileproviderd`) keeps only
+  volumes on APFS and ends itself when none of them is the user's data; this
+  port's data volume is HFS.
+- **`analyticsd` ends three times in the first minute**, then stays. It
+  subscribes to IOReport, whose hub is in a driver family Apple does not
+  publish; this kernel has none. Nothing the owner sees depends on it.
+- `chronod`, `contextstored`, `replicatord` and `callservicesd` may end once at
+  the first boot after a new image: the display server does not answer while it
+  compiles its shaders.
+
+## Looking for faults in the kernel without a phone
+
+`kernel-diagnostic.yml` has a switch, `analyze`: every source of the port is
+also read by clang's analyzer while the kernel is built, with XNU's own
+headers. The findings are in the artifact `kernel-diagnostics`, one file a
+source under `analyze/` (`scripts/ci/analyze-one.py`). It never stops a build.

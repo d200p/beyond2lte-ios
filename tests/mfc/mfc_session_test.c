@@ -569,11 +569,13 @@ test_rows(void)
 		struct hdr h = header_of(t[i].width, t[i].height, 4, 2, 3);
 		const uint32_t rows = (t[i].height + 15) & ~15u;
 
+		h.extra0 = h.extra1 = 64;       /* what the firmware asks past the last row */
+		const uint64_t own = (t[i].width + 15) & ~15u, least = (own * rows + 64) * t[i].stride, held = (uint64_t)t[i].stride * ((rows + 31) & ~31u);
 		rows_of = t[i].align;
 		model_reset();
 		CHECK(start(&s, &h, 256 << 10) == 0 && M.violations == 0, "%ux%u in rows of %u: %s", t[i].width, t[i].height, t[i].align, M.why);
 		CHECK(s.stride == t[i].stride && s.crop_w == t[i].width, "%ux%u in rows of %u: %u", t[i].width, t[i].height, t[i].align, s.stride);
-		CHECK(s.plane0 == MFC_ROUND_UP(t[i].stride * ((rows + 31) & ~31u), 256) && s.plane1 == MFC_ROUND_UP(t[i].stride * (rows / 2 + 16), 256) &&
+		CHECK(s.plane0 == MFC_ROUND_UP(held * own >= least ? held : (least + own - 1) / own, 256) && s.plane1 == MFC_ROUND_UP(t[i].stride * (rows / 2 + 16), 256) &&
 		    s.rows * s.stride >= s.plane0, "planes %u %u, rows %u", s.plane0, s.plane1, s.rows);
 		CHECK(mfc_session_close(&s, &io) == 0, "close");
 	}

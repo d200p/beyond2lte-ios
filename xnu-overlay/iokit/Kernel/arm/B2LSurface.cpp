@@ -436,7 +436,7 @@ b2l_surface_cpu_access(B2LSurface *s)
 	if (s != NULL && OSCompareAndSwap(1, 0, &s->gpuWritten)) {
 		uintptr_t address = s->kernelAddress();
 		if (address != 0) {
-			flush_dcache64((addr64_t)address + s->offset, s->bytesPerRow * s->height, FALSE);
+			flush_dcache64((addr64_t)address, s->usedBytes, FALSE);
 		}
 	}
 }
@@ -496,6 +496,7 @@ b2l_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 	s->bytesPerElement = 4;
 	s->elementWidth = s->elementHeight = 1;
 	s->pixelFormat = pixelFormat;
+	s->usedBytes = bytesPerRow * height;
 	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
 	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
 	s->mapCache = kIOMapWriteCombineCache;
@@ -603,6 +604,7 @@ b2l_surface_layout(B2LSurface *s, OSDictionary *props)
 		return kIOReturnNoMemory;
 	}
 	s->allocSize = (uint32_t)alloc;
+	s->usedBytes = (uint32_t)end;   /* alloc is not smaller */
 	return kIOReturnSuccess;
 }
 

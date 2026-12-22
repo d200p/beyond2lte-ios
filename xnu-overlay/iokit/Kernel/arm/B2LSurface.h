@@ -37,6 +37,10 @@ public:
 	uint32_t cacheMode, planeCount, parentID;
 	uint32_t purgeState;    /* last requested purgeable state; never reclaimed */
 	struct b2l_surface_plane planes[B2L_SURFACE_MAX_PLANES];
+	/* Round 137: where the pixels end, counted from the start of the memory, every plane included: what a cache
+	 * clean covers. Rows times height was not it: planes may lie past it, and with elements more than a pixel high
+	 * (compressed blocks) it went past the end of the memory. */
+	uint32_t usedBytes;
 
 	IOMemoryDescriptor       *memory;       /* pixels (buffer or physical) */
 	IOOptionBits              mapCache;     /* cache mode for user mappings */

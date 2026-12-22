@@ -169,7 +169,23 @@ static void play(int16_t bottom, int16_t top, unsigned frames) {
  static int16_t lr[2 * 512];
  assert(frames <= 512);
  for (unsigned i = 0; i < frames; i++) { lr[2 * i] = bottom; lr[2 * i + 1] = top; }
- assert(b2l_audio_sink(lr, frames) == frames);
+ assert(b2l_audio_sink(lr, frames, frames) == frames);
+}
+/* one cycle of the HAL, as /dev/hakios-audio hands it over: pieces of 256 frames.  The frames lost. */
+static uint32_t cycle(unsigned frames) {
+ static const int16_t lr[2 * 256] = { 0 };
+ const uint64_t lost = b2l_aud_svc.lost;
+ for (unsigned left = frames; left != 0;) { const unsigned n = left < 256 ? left : 256; b2l_audio_sink(lr, n, left); left -= n; }
+ return (uint32_t)(b2l_aud_svc.lost - lost);
+}
+/* iOS starts a sound: a cycle, the second 1422 frames (30 ms) after it, then one a cycle for two seconds */
+static uint32_t start_of_sound(unsigned frames) {
+ uint32_t at = 100, lost = 0;
+ boot();
+ lost += cycle(frames); at += 1422;
+ for (unsigned i = 0; i < 96000 / frames; i++) { rdma_at(at % B2L_AUD_RING_FRAMES); lost += cycle(frames); at += frames; }
+ assert(b2l_aud_svc.resyncs == 1);      /* and the RDMA never caught up */
+ return lost;
 }
 static void steps(unsigned n) { for (unsigned i = 0; i < n; i++) b2l_aud_svc_step(&b2l_aud_svc); }
 static bool is_up(unsigned a) { return (amp_get(a, 0x02014) & 1) != 0; }
@@ -260,6 +276,11 @@ int main(void) {
  amps[0].gone = true;
  play(1000, 1000, 64); steps(3);
  assert(!s->amp_on && s->faults == 1 && !is_up(1) && amps[1].writes == 0);
+
+ /* ---- round 137: the start of a sound is whole, long cycles or short (it lost 1170 frames of 4096) ---- */
+ for (unsigned n = 1024; n <= 4096; n += 512) assert(start_of_sound(n) == 0);
+ assert(b2l_aud_lead(256) == 2048 && b2l_aud_lead(1024) == 2048 && b2l_aud_lead(2048) == 2048 && b2l_aud_lead(4096) == 512);
+ for (uint32_t n = 1; n < 20000; n++) assert(b2l_aud_lead(n) >= 512 && b2l_aud_lead(n) <= 2048 && b2l_aud_lead(n + 1) <= b2l_aud_lead(n));
 
  /* ---- the boot arguments: round 127 again ---- */
  arg_top = 0; arg_boost = 0; arg_max = 48;

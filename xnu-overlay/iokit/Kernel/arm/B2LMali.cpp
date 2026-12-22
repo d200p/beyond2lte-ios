@@ -531,7 +531,7 @@ class B2LMaliUserClient : public IOUserClient {
 	B2LMali *owner;
 	task_t clientTask;
 	UInt32 clientType;              /* B2L_MALI_CLIENT_DRAW or B2L_MALI_CLIENT_BO */
-	bool opened;
+	bool opened, closed;            /* under the owner's runtimeLock */
 public:
 	bool initWithTask(task_t task, void *security, UInt32 type) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -2085,10 +2085,10 @@ B2LMali::submit(const struct b2l_mali_submit *request, uint64_t *out)
 		if (slot >= 0 && (is_target || !slots[slot].cleaned || slots[slot].cleaned_seed != seed)) {
 			uintptr_t address = surface->kernelAddress();
 			if (address != 0) {
-				flush_dcache64((addr64_t)address + surface->offset, surface->bytesPerRow * surface->height, FALSE);
+				flush_dcache64((addr64_t)address, surface->usedBytes, FALSE);
+				slots[slot].cleaned = 1;
+				slots[slot].cleaned_seed = seed;
 			}
-			slots[slot].cleaned = 1;
-			slots[slot].cleaned_seed = seed;
 		}
 		surface->release();
 		if (slot < 0) {
@@ -2126,7 +2126,7 @@ B2LMali::submit(const struct b2l_mali_submit *request, uint64_t *out)
 		if (surface != NULL) {
 			uintptr_t address = surface->kernelAddress();
 			if (address != 0) {
-				flush_dcache64((addr64_t)address + surface->offset, surface->bytesPerRow * surface->height, FALSE);
+				flush_dcache64((addr64_t)address, surface->usedBytes, FALSE);
 			}
 			surface->release();
 		}
@@ -2646,12 +2646,12 @@ B2LMali::boSurfacesClean(bool before)
 		}
 		uintptr_t address = surface->kernelAddress();
 		if (address != 0) {
-			unsigned bytes = surface->bytesPerRow * surface->height;
-			flush_dcache64((addr64_t)address + surface->offset, bytes, FALSE);
-			boCleanBytes += bytes;
+			flush_dcache64((addr64_t)address, surface->usedBytes, FALSE);
+			boCleanBytes += surface->usedBytes;
+			/* Round 137: only when it was: without a mapping it is tried again at the next job. */
+			bos[i].cleaned = true;
+			bos[i].cleanedSeed = seed;
 		}
-		bos[i].cleaned = true;
-		bos[i].cleanedSeed = seed;
 	}
 	if (before) {
 		boCleanBeforeNS += nowNS() - start;
@@ -3037,7 +3037,9 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 		IOLockLock(self->queueLock);
 		self->doneSeq = job.seq;
 		self->jobs->status[job.seq % B2L_JOB_QUEUE] = status;
-		IOLockWakeup(self->queueLock, &self->doneSeq, false);
+		/* Round 137: whoever waits for this chain (jobWait), not every waiter at every chain: a frame is some
+		 * thirty chains and its thread waits for the last one. */
+		IOLockWakeup(self->queueLock, &self->jobs->status[job.seq % B2L_JOB_QUEUE], false);
 		const bool note = job.seq % 5000 == 0;
 		const uint64_t most = self->queueMax, full = self->queueFullWaits, drains = self->queueDrains;
 		self->queueMax = 0;
@@ -3093,7 +3095,8 @@ B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out)
 	}
 	IOLockLock(queueLock);
 	while (doneSeq < seq && timeoutUS != 0) {
-		assert_wait_deadline((event_t)&doneSeq, THREAD_UNINT, deadline);
+		/* the chain's own place: one 256 chains before it wakes this thread too, which looks and waits again */
+		assert_wait_deadline((event_t)&jobs->status[seq % B2L_JOB_QUEUE], THREAD_UNINT, deadline);
 		IOLockUnlock(queueLock);
 		wait_result_t waited = thread_block(THREAD_CONTINUE_NULL);
 		IOLockLock(queueLock);
@@ -3201,11 +3204,16 @@ B2LMaliUserClient::clientClose(void)
 {
 	if (opened) {
 		owner->jobDrain();
-		owner->lockRuntime();
+	}
+	owner->lockRuntime();
+	/* Round 137: closed for good. A call of another thread still on its way opened the client again, and nobody
+	 * would have closed it: its objects and the GPU's runtime stayed for the rest of the boot. */
+	closed = true;
+	if (opened) {
 		owner->clientEnd(clientType == B2L_MALI_CLIENT_DRAW, this);
-		IOLockUnlock(owner->runtimeLock);
 		opened = false;
 	}
+	IOLockUnlock(owner->runtimeLock);
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -3482,6 +3490,10 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		owner->lockWaitMaxNS = locked - asked;
 	}
 	bool draw = clientType == B2L_MALI_CLIENT_DRAW;
+	if (closed) {
+		IOLockUnlock(owner->runtimeLock);
+		return kIOReturnNotOpen;
+	}
 	if (!opened) {
 		ret = owner->clientBegin(draw);
 		if (ret != kIOReturnSuccess) {

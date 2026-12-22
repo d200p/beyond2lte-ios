@@ -1,7 +1,7 @@
 # The Galaxy S10's sensors
 
-Round 136. Written and tested on the host only: **no part of this has run on
-an S10 yet.** The accelerometer, the gyroscope, the magnetometer, the
+Round 136, on the phone since build 129 (boot 140): the hub starts, runs its
+program and gives readings. The interface did not turn, see below. The accelerometer, the gyroscope, the magnetometer, the
 barometer, the light sensor and the proximity sensor hang on a Broadcom
 BCM47752, a satellite receiver with a small processor in it (`SHUB`), on an
 SPI bus. The driver is Scion's for the Galaxy S9
@@ -61,6 +61,14 @@ kept its last upright picture. See "Turned textures" in
 Which landscape is which was taken from Apple's documentation and checked
 against the turn Core Animation asks for: 3 is the top of the phone to the
 left. If the interface turns the wrong way, `b2l_shub_turn=1` swaps the two.
+
+**Boot 140: it never turned.** The part inside backboardd first asks which
+program it is in, and gave the call 256 bytes for the path. iOS's kernel
+refuses anything shorter than 4096, so the answer was no path, and the part
+left without a word. It has the room now, and whatever stops it is said in
+the log (`orientation: ...`). The kernel says when the orientation is read and
+the first 24 changes (`B2L SHUB: the phone is ...`). Test:
+`tests/test_orientation_start.py`.
 
 ## Boot arguments
 

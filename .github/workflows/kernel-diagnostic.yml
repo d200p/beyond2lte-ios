@@ -23,6 +23,10 @@ on:
         type: choice
         options: [all, kernel, firmware, package]
         default: all
+      analyze:
+        description: Also run clang's analyzer on the port's own kernel files (report in kernel-diagnostics)
+        type: boolean
+        default: false
       kernel_run:
         description: Successful kernel run ID (package mode only)
         type: string
@@ -147,6 +151,7 @@ jobs:
         run: |
           set -o pipefail
           export BUILD_JOBS="$(sysctl -n hw.logicalcpu)"
+          if [ '${{ inputs.analyze }}' = true ]; then export B2L_ANALYZE="$PWD/out/ci-logs/analyze"; fi
           echo "cores: $BUILD_JOBS, memory: $(($(sysctl -n hw.memsize) / 1073741824)) GB"
           bash scripts/ci/host-tests.sh & tests=$!
           { bash scripts/ci/kernel.sh build 2>&1 | tee -a out/ci-logs/kernel.log; } & build=$!

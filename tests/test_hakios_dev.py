@@ -127,8 +127,10 @@ static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 void IOSleep(unsigned ms);
 void IOSleep(unsigned ms) { sleeps++; slept_ms += ms; now_ns += (uint64_t)ms * 1000000; }
 static uint32_t sink_calls, sink_frames, sink_most; static int16_t sink_first, sink_last;
-uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count);
-uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count) {
+static uint32_t sink_whole;                              /* what the first piece was told of the write it begins */
+uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count, uint32_t whole);
+uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count, uint32_t whole) {
+ assert(whole >= count); if (!sink_calls) sink_whole = whole;
  if (!sink_calls) sink_first = frames[0];
  sink_calls++; sink_frames += count; if (count > sink_most) sink_most = count; sink_last = frames[2 * count - 1]; return count;
 }
@@ -212,7 +214,7 @@ int main(void) {
  static int16_t pcm[2 * 1000 + 1];
  for (int i = 0; i < 2001; i++) pcm[i] = (int16_t)(i - 900);
  u = (struct k_uio){ (char *)pcm, 4000, 0, 1 };
- assert(!audio->d_write(0, &u, 0) && !u.resid && sink_frames == 1000 && sink_calls == 4 && sink_most == 256 &&
+ assert(!audio->d_write(0, &u, 0) && !u.resid && sink_frames == 1000 && sink_calls == 4 && sink_most == 256 && sink_whole == 1000 &&
      sink_first == -900 && sink_last == 1999 - 900);
  sink_calls = sink_frames = 0;
  u = (struct k_uio){ (char *)pcm, 4 * 256 + 3, 0, 1 };

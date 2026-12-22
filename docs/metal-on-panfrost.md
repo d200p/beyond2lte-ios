@@ -1726,7 +1726,8 @@ second.
 
 ### Round 136, third part: the job interrupt, one layer, turned textures
 
-None of this has run on the phone yet.
+On the phone since build 129 (boot 140); the turned textures have not been
+seen, because the interface did not turn.
 
 **The end of a job, by interrupt.** It was found by looking every 25 us (a
 sleep that takes 64 to 87 us in fact: about 28 of them and 2.5 ms for an
@@ -1752,3 +1753,42 @@ one more pass at the end of the command buffer writes it, turned, into the
 surface (`b2l_turn.h`, after Scion's `TurnShaders.metal`). Upright nothing
 changes. The turning itself comes from the sensor hub
 ([sensors-bringup.md](sensors-bringup.md)).
+
+### Round 137: broken labels, 123 stores a pixel, clean surfaces
+
+Written from boot 140's log and screenshots, not run on the phone yet.
+
+**Labels drawn broken** ("Foto" under its icon, the battery's figures, rows of
+Settings). A texture made on a buffer has its own storage here, filled from
+the buffer when the pixels differ from a copy kept beside it. That copy came
+from `malloc` with whatever it held. A label made again often got the block
+its twin had just freed, with the very same pixels in it: "nothing changed",
+nothing filled, and the new storage was drawn with the compressed rows of an
+older target. The copy counts only after the first fill now. Test:
+`tests/test_linear_fill.py`.
+
+**20 ms for one layer of the panel.** Core Animation's plain copy
+(`fixed_frag_lph_cph`) has 123 stores to scratch memory and not one load. The
+pass that removes unread stores returned early when there was no load to
+forward, so each pixel wrote 123 times to memory for nothing. It also left the
+shader marked as reading the target, and Panfrost then neither skips it under
+an opaque layer nor lets it hide what lies below. Both are gone. What small
+shaders still keep in scratch at constant offsets becomes values in registers
+(`scratch_to_values`); Core Animation's generic shader and the uber shader are
+left alone, since the compiler's register allocator would not survive them.
+Test: `tests/test_scratch_stores.py`. Any change here renames the disk cache of
+compiled shaders, so the first boot compiles them again: about a minute, once.
+
+**Two more programs are shown the device**: the lock screen's player
+(MediaRemoteUI ended on the missing device at its first start of every boot
+with music) and the service that draws the small maps of other programs.
+
+**What a cache clean covers.** Between CPU and GPU a surface's rows times
+its height was cleaned, from its offset. A second plane may lie past that, and
+with elements more than a pixel high it went past the end of the memory. A
+surface now knows where its pixels end (`usedBytes`,
+`tests/test_surface_layout.py`). And a surface whose memory could not be mapped
+is no longer marked clean.
+
+**Waiting for a job** woke every program that was waiting for any job. Each
+now waits on its own job's word.
