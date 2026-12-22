@@ -43,7 +43,7 @@ static void prepare(struct fake *f,uint32_t bytes)
 int main(void)
 {
     struct fake f;prepare(&f,65536);
-    assert(sizeof(f.tr)==32 && sizeof(f.ucd)==2304);
+    assert(sizeof(f.tr)==32 && sizeof(f.ucd)==2560);
     assert(f.tr.dword[0]==0x05000000 && f.tr.dword[2]==15);
     assert(f.tr.command_low==0x50002000 && f.tr.command_high==9);
     assert(f.tr.response_offset==1024 && f.tr.response_length==1024);
@@ -70,6 +70,12 @@ int main(void)
     assert(b2l_ufs_execute(&io,&f.tr,&f.ucd,3,0)==B2L_UFS_IO_ERROR && !f.submitted);
     prepare(&f,8);f.doorbell=2;io=io_for(&f);
     assert(b2l_ufs_execute(&io,&f.tr,&f.ucd,3,0)==B2L_UFS_BUSY && !f.submitted);
+    /* Round 140: a full slot, in the last place of the list that is used. */
+    uint8_t full[16]={0x28};
+    assert(!b2l_ufs_build_read(&f.tr,&f.ucd,0x950002000ULL,0x950004000ULL,3,28,full,B2L_UFS_SLOT_BYTES));
+    assert(f.ucd.command[3]==28 && f.tr.prdt_length==32*16 && f.ucd.prdt[31].low==0x50004000+31*4096);
+    f.tr.dword[2]=0;f.ucd.response[0]=0x21;f.ucd.response[2]=3;f.ucd.response[3]=28;
+    assert(!b2l_ufs_result(&f.tr,&f.ucd,3,28) && b2l_ufs_result(&f.tr,&f.ucd,3,24)==B2L_UFS_IO_ERROR);
     uint8_t cdb[16]={0x2a};
     assert(b2l_ufs_build_read(&f.tr,&f.ucd,0x1000,0x2000,0,0,cdb,4096)==B2L_UFS_BAD_ARGUMENT);
     assert(!b2l_ufs_build_write(&f.tr,&f.ucd,0x950002000ULL,0x950003000ULL,3,0,cdb,65536));
@@ -114,8 +120,8 @@ int main(void)
     cdb[0]=0x42;assert(b2l_ufs_build_write(&f.tr,&f.ucd,0x1000,0x2000,3,0,cdb,4096)==B2L_UFS_BAD_ARGUMENT);
     cdb[0]=4;assert(b2l_ufs_build_write(&f.tr,&f.ucd,0x1000,0x2000,3,0,cdb,4096)==B2L_UFS_BAD_ARGUMENT);
     struct b2l_ufs_geometry g={1000,4096,3};
-    assert(!b2l_ufs_transfer_bounds(&g,984,16,&f));
-    assert(b2l_ufs_transfer_bounds(&g,984,17,&f)==B2L_UFS_BAD_ARGUMENT);
+    assert(!b2l_ufs_transfer_bounds(&g,872,128,&f));
+    assert(b2l_ufs_transfer_bounds(&g,871,129,&f)==B2L_UFS_BAD_ARGUMENT);
     assert(b2l_ufs_transfer_bounds(&g,999,2,&f)==B2L_UFS_BAD_ARGUMENT);
     assert(b2l_ufs_transfer_bounds(&g,UINT64_MAX,1,&f)==B2L_UFS_BAD_ARGUMENT);
     assert(b2l_ufs_transfer_bounds(&g,0,1,NULL)==B2L_UFS_BAD_ARGUMENT);
@@ -123,8 +129,8 @@ int main(void)
     assert(b2l_ufs_transfer_bounds(&g,1001,0,NULL)==B2L_UFS_BAD_ARGUMENT);
     cdb[0]=0x28;
     assert(b2l_ufs_build_write(&f.tr,&f.ucd,0x1000,0x2000,0,0,cdb,4096)==B2L_UFS_BAD_ARGUMENT);
-    assert(b2l_ufs_build_read(&f.tr,&f.ucd,0x1000,0x2000,0,1,cdb,4096)==B2L_UFS_BAD_ARGUMENT);
-    assert(b2l_ufs_build_read(&f.tr,&f.ucd,0x1000,0x2000,0,0,cdb,65537)==B2L_UFS_BAD_ARGUMENT);
+    assert(b2l_ufs_build_read(&f.tr,&f.ucd,0x1000,0x2000,0,32,cdb,4096)==B2L_UFS_BAD_ARGUMENT);
+    assert(b2l_ufs_build_read(&f.tr,&f.ucd,0x1000,0x2000,0,0,cdb,B2L_UFS_SLOT_BYTES+1)==B2L_UFS_BAD_ARGUMENT);
     assert(b2l_ufs_build_read(&f.tr,&f.ucd,0x1000,UINT64_MAX-4095,0,0,cdb,4096)==B2L_UFS_BAD_ARGUMENT);
     assert(b2l_ufs_build_read(&f.tr,&f.ucd,0x1001,0x2000,0,0,cdb,4096)==B2L_UFS_BAD_ARGUMENT);
     assert(b2l_ufs_build_read(&f.tr,&f.ucd,0x1000,0x2000,8,0,cdb,4096)==B2L_UFS_BAD_ARGUMENT);

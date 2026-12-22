@@ -1913,6 +1913,18 @@ buffer of the boot loader stays the first of the three; the CPU's paths, the
 black of a sleeping panel and the text of a panic go there and the panel is
 pointed back at it. If eight requests in a row are not taken the driver says so
 and goes on with one buffer. `b2l_fb_flip=0`: one buffer from the start.
+
+**Pictures queue (round 140).** The user felt scrolling jerky with build 132, and
+the counters agreed: about one picture in ten came a refresh late and the next
+one then took its place, so the eye saw one twice and one never. The panel
+refreshes 59.90 times a second and backboardd makes 60.00 pictures. There are
+four buffers now and an early picture waits its turn behind the one before
+(`b2l_fb_flip=2`, the default; `1` is the newest-wins of round 139). In the model
+600 pictures with the measured lateness give at most one repeat and no skip,
+against more than fifty of each. The six pictures a minute that the panel has no
+refresh for are still dropped, one at a time. While a picture waits, what is seen
+is up to one refresh older. `flip one|newest|queue` on the USB console changes it
+on a running phone.
 `tests/test_flip.py` runs the driver's own functions against a model of the
 controller. The log has the first four pictures ("picture 1, buffer 1 at ...:
 taken after ... us") and then, beside "B2L FRAMES", how many were shown whole and
@@ -1927,3 +1939,35 @@ hand. It now shows the text for 30 seconds and restarts into recovery
 (`b2l_power_panic_unsaved`; `b2l_panic_recovery=0` keeps it halted). For that the
 registers that restart the phone are mapped as soon as threads run, not when the
 platform expert starts.
+
+### Round 140: scrolling, YouTube's buttons, opening an app
+
+Written after boot 143 (build 132), where the user reported scrolling a little
+jerky, buttons missing from YouTube's player, and apps slow to open. Pictures
+that queue are above ("Pictures queue"); the disk is in `native-ufs-transport.md`.
+
+**A finger is told at even steps.** The panel looks at the finger every 8.33 ms by
+its own clock and the kernel looked at the panel every 8.5 to 9 ms by another, so
+one picture got the way of one look and the next that of three: a finger that
+moves evenly gave uneven steps. `b2l_touch_pace.h` keeps the panel's reports with
+their times and tells where the finger was 5 ms ago, on the line between two
+reports or a little past the newest, 240 times a second. In a model of finger,
+panel and display the frames whose step differs from the finger's by more than a
+tenth go from 16.5 % to 1 %, and the picture trails the finger by 7.3 ms instead
+of 8.5. A press is told at once; a release once the finger has been told where it
+left. `b2l_touch_hz=0` tells the reports as they come; `tests/test_touch_pace.py`.
+
+**YouTube's buttons.** Previous, next, captions, full screen and the total time
+were not there; play and the elapsed time were. The missing ones are drawn half
+transparent or with a shadow, that is through CoreGraphics' transparency layers.
+In iOS 27 `com.apple.WebKit.GPU`, which draws every web page, gives those to
+QuartzCore's renderer: on the Metal device if the process has one, else on a
+software renderer that no iPhone uses. It was not shown the device. It is now;
+that this is the whole cause is to be seen on the phone. `metal
+-com.apple.WebKit.GPU` on the USB console takes it away again.
+
+**Where an app's opening goes.** `launch on` on the USB console: from then on the
+main thread of each app that starts is looked at every 10 ms for 3 seconds, and
+the log says how often it was waiting, what the disk read meanwhile and its
+commonest call stacks, each with the time it was first seen ("B2L LAUNCH", "B2L
+STACK").

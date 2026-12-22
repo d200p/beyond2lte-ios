@@ -286,16 +286,25 @@ public:
 	uint64_t      fPerfFlipTicks, fPerfCleanTicks;
 	bool flipTo(B2LSurface *s, const Layer *l);
 	void pointAtPanel(void);
-	/* Round 139 (b2l_flip.h): the GPU draws the scaled picture into a buffer the panel is not reading, and the
-	 * controller is then pointed at it. fRing[0] is fSurface, the boot loader's buffer. Guarded by fBusy. */
+	/* Rounds 139 and 140 (b2l_flip.h): the GPU draws the scaled picture into a buffer the panel is not reading, and the
+	 * controller is then pointed at it. fRing[0] is fSurface, the boot loader's buffer. Guarded by fRingLock; a
+	 * buffer ringTarget() gave is the caller's until ringShow() or the next ringTarget(), under fBusy. */
 	struct b2l_flip fFlip;
+	IOLock       *fRingLock;
+	thread_call_t fRingCall;        /* asks for the queued picture once the one before it is taken */
 	B2LSurface   *fRing[B2L_FLIP_BUFFERS];
 	uint32_t      fRingBase[B2L_FLIP_BUFFERS];
 	uint64_t      fFlipAsked;       /* since when the controller has a request to take (mach_absolute_time) */
+	uint64_t      fRefreshSeen;     /* a refresh, when a look before it and one after it told its time; 0: not known */
+	uint64_t      fRingLooked;      /* when ringPump() last knew of a request not taken yet */
 	void ringStart(void);
 	B2LSurface *ringTarget(unsigned *buffer);
 	void ringShow(unsigned buffer);
+	void ringAsk(unsigned buffer);
+	void ringPump(void);
+	void ringPumpLater(void);
 	bool ringTaken(void);
+	static void ringWorker(thread_call_param_t owner, thread_call_param_t unused);
 	void programChannel(uint32_t base, uint32_t stride_px, uint32_t w, uint32_t h, uint32_t top);
 
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -357,6 +366,7 @@ AppleCLCD::start(IOService *provider)
 	}
 	fLock = IOLockAlloc();
 	fPanelLock = IOLockAlloc();
+	fRingLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
 	fSurface = b2l_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, B2L_FB_FORMAT_BGRA);
 	fPanelPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
@@ -1749,9 +1759,11 @@ AppleCLCD::programChannel(uint32_t base, uint32_t stride_px, uint32_t w, uint32_
 void
 AppleCLCD::pointAtPanel(void)
 {
+	IOLockLock(fRingLock);
 	if (fFlip.on && !b2l_flip_shows(&fFlip, 0)) {
-		ringShow(0);
+		ringAsk((unsigned)b2l_flip_now(&fFlip, 0, ringTaken()));
 	}
+	IOLockUnlock(fRingLock);
 	if (!fFlipped) {
 		return;
 	}
@@ -1761,26 +1773,38 @@ AppleCLCD::pointAtPanel(void)
 	fPerfFallbacks++;
 }
 
+static unsigned gB2LFlipWanted = B2L_FLIP_QUEUE;       /* b2l_fb_flip, then the console's `flip` */
+
+static const char *
+b2l_flip_name(const struct b2l_flip *f)
+{
+	return !f->on ? "a picture is drawn where it is read" : f->queue ? "a picture is shown whole, one that comes early queues" :
+	    "a picture is shown whole, the newest one";
+}
+
 /*
- * Round 139: two more buffers for the panel, drawn into by the GPU alone. Contiguous and under 4 GB, as the base
+ * Rounds 139 and 140: three more buffers for the panel, drawn into by the GPU alone. Contiguous and under 4 GB, as the base
  * register wants them; the CPU's lines are dropped once here and no CPU touches the pixels again. Nothing is started
  * unless the controller reads the boot loader's buffer at its physical address, laid out as it was handed over.
- * b2l_fb_flip=0: one buffer, as before.
+ * b2l_fb_flip: 0 one buffer, as before; 1 the newest picture; 2, without it, the queue. The console's `flip` changes it.
  */
+
 void
 AppleCLCD::ringStart(void)
 {
-	unsigned want = 1;
+	unsigned want = B2L_FLIP_QUEUE, buffers = 1;
 	const uint32_t bytes = fRowBytes * fOutHeight, whole = fOutHeight << 16 | fRowBytes / 4;
 	const char *why = NULL;
 
-	b2l_flip_start(&fFlip, false);
+	b2l_flip_start(&fFlip, 1, B2L_FLIP_ONE);
+	fRingCall = thread_call_allocate_with_priority(&AppleCLCD::ringWorker, this, THREAD_CALL_PRIORITY_KERNEL_HIGH);
 	fRing[0] = fSurface;
 	fRingBase[0] = (uint32_t)fPhys;
 	PE_parse_boot_argn("b2l_fb_flip", &want, sizeof(want));
-	if (want != 1) {
-		why = "b2l_fb_flip";
-	} else if (!fGpuPresent || fDecon == NULL || fDma == NULL) {
+	if (want >= B2L_FLIP_MODES) {
+		want = B2L_FLIP_QUEUE;
+	}
+	if (!fGpuPresent || fDecon == NULL || fDma == NULL) {
 		why = "the GPU does not draw the panel's pictures";
 	} else if (fScanWanted || fScanout) {
 		why = "b2l_fb_scan or b2l_scanout";
@@ -1804,11 +1828,17 @@ AppleCLCD::ringStart(void)
 		fRingBase[i] = (uint32_t)pa;    /* the memory is never given back: the panel reads it */
 		if (fRing[i] == NULL) {
 			why = "no surface";
+			break;
 		}
+		buffers++;
 	}
-	b2l_flip_start(&fFlip, why == NULL);
-	b2l_diag_record("B2L FB: %s%s%s\n", why == NULL ? "three buffers for the panel, a picture is shown whole (b2l_fb_flip)" :
-	    "one buffer for the panel (", why == NULL ? "" : why, why == NULL ? "" : ")");
+	if (buffers < 3) {
+		want = B2L_FLIP_ONE;
+	}
+	__atomic_store_n(&gB2LFlipWanted, want, __ATOMIC_RELAXED);
+	b2l_flip_start(&fFlip, buffers, want);
+	b2l_diag_record("B2L FB: %u buffer%s for the panel%s%s%s (b2l_fb_flip): %s\n", buffers, buffers == 1 ? "" : "s",
+	    why == NULL ? "" : " (", why == NULL ? "" : why, why == NULL ? "" : ")", b2l_flip_name(&fFlip));
 }
 
 bool
@@ -1817,41 +1847,82 @@ AppleCLCD::ringTaken(void)
 	return fDecon[B2L_DECON_UPDATE / 4] == 0;
 }
 
-/* Where the next picture goes. The frames of a panel that is asleep or gets commands are held: a request then waits
- * for as long as that lasts, and is not late. */
-B2LSurface *
-AppleCLCD::ringTarget(unsigned *buffer)
-{
-	if (fFlip.on) {
-		uint64_t late = 0;
-		clock_interval_to_absolutetime_interval(34, NSEC_PER_MSEC, &late);
-		const bool held = fPanelAsleep || (fDecon[B2L_DECON_TRIG_CONTROL / 4] & B2L_DECON_TRIG_MASK);
-		if (!b2l_flip_look(&fFlip, ringTaken(), !held && mach_absolute_time() - fFlipAsked > late)) {
-			b2l_diag_record("B2L FB: the controller does not take the pictures asked for (update %08x irq %08x base %08x): "
-			    "one buffer from now on\n", fDecon[B2L_DECON_UPDATE / 4], fDma[B2L_DMA0_IRQ / 4], fDma[B2L_DMA0_BASE / 4]);
-			ringShow(0);
-			fFlip.on = false;
-		}
-	}
-	*buffer = b2l_flip_free(&fFlip);
-	return fRing[*buffer];
-}
-
-/* The panel shows this buffer from its next refresh on: one register, so a refresh in between takes the old address or
- * the new one, never half of each. */
+/* The controller is asked for a buffer: one register, so a refresh in between takes the old address or the new one,
+ * never half of each. fRingLock is held. */
 void
-AppleCLCD::ringShow(unsigned buffer)
+AppleCLCD::ringAsk(unsigned buffer)
 {
-	const bool taken = ringTaken();
-	b2l_flip_ask(&fFlip, buffer, taken);
-	if (taken) {
+	if (ringTaken()) {
 		fFlipAsked = mach_absolute_time();      /* else: since the first of those that still wait */
 	}
 	fDma[B2L_DMA0_BASE / 4] = fRingBase[buffer];
 	__asm__ volatile("dsb sy":::"memory");
 	fDecon[B2L_DECON_UPDATE / 4] = B2L_DECON_UPDATE_ALL;
 	__asm__ volatile("dsb sy":::"memory");
-	if (fFlip.shows > 4 || fPanelAsleep) {
+}
+
+/* Where the next picture goes. The frames of a panel that is asleep or gets commands are held: a request then waits
+ * for as long as that lasts, and is not late. */
+B2LSurface *
+AppleCLCD::ringTarget(unsigned *buffer)
+{
+	bool stuck = false, changed = false;
+	uint32_t update = 0;
+
+	IOLockLock(fRingLock);
+	const unsigned want = __atomic_load_n(&gB2LFlipWanted, __ATOMIC_RELAXED);
+	if (fFlip.on) {
+		uint64_t late = 0;
+		clock_interval_to_absolutetime_interval(34, NSEC_PER_MSEC, &late);
+		const bool held = fPanelAsleep || (fDecon[B2L_DECON_TRIG_CONTROL / 4] & B2L_DECON_TRIG_MASK);
+		if (!b2l_flip_look(&fFlip, ringTaken(), !held && mach_absolute_time() - fFlipAsked > late)) {
+			update = fDecon[B2L_DECON_UPDATE / 4];
+			ringAsk((unsigned)b2l_flip_now(&fFlip, 0, false));
+			__atomic_store_n(&gB2LFlipWanted, (unsigned)B2L_FLIP_ONE, __ATOMIC_RELAXED);
+			b2l_flip_start(&fFlip, 1, B2L_FLIP_ONE);        /* and `flip` does not bring it back */
+			stuck = true;
+		} else if (want == B2L_FLIP_ONE && fFlip.waiting < 0 && fFlip.next < 0 && fFlip.shown == 0) {
+			b2l_flip_start(&fFlip, fFlip.buffers, B2L_FLIP_ONE);
+			changed = true;
+		} else if (fFlip.queue != (want == B2L_FLIP_QUEUE && fFlip.buffers >= 4)) {
+			fFlip.queue = !fFlip.queue;
+			changed = want != B2L_FLIP_ONE;
+		}
+	} else if (want != B2L_FLIP_ONE && fFlip.buffers >= 3) {
+		b2l_flip_start(&fFlip, fFlip.buffers, want);    /* the controller reads buffer 0 */
+		changed = true;
+	}
+	*buffer = b2l_flip_free(&fFlip);
+	/* on the way back to one buffer: the boot loader's, as soon as nothing shows it any more */
+	if (fFlip.on && want == B2L_FLIP_ONE && !b2l_flip_shows(&fFlip, 0) && fFlip.shown != 0 && fFlip.waiting != 0) {
+		*buffer = 0;
+	}
+	B2LSurface *surface = fRing[*buffer];
+	IOLockUnlock(fRingLock);
+	if (stuck) {
+		b2l_diag_record("B2L FB: the controller does not take the pictures asked for (update %08x irq %08x base %08x): "
+		    "one buffer from now on\n", update, fDma[B2L_DMA0_IRQ / 4], fDma[B2L_DMA0_BASE / 4]);
+	} else if (changed) {
+		b2l_diag_record("B2L FB: from now on %s\n", b2l_flip_name(&fFlip));
+	}
+	return surface;
+}
+
+/* The picture in this buffer is ready: shown from the next refresh on, or after the one that waits for it. */
+void
+AppleCLCD::ringShow(unsigned buffer)
+{
+	IOLockLock(fRingLock);
+	const int ask = b2l_flip_ready(&fFlip, buffer, ringTaken());
+	if (ask >= 0) {
+		ringAsk((unsigned)ask);
+	}
+	if (fFlip.next >= 0) {
+		ringPumpLater();
+	}
+	const uint64_t shows = fFlip.shows;
+	IOLockUnlock(fRingLock);
+	if (shows > 4 || fPanelAsleep) {
 		return;
 	}
 	/* the first ones: watched until they are taken */
@@ -1860,27 +1931,96 @@ AppleCLCD::ringShow(unsigned buffer)
 		IODelay(100);
 		us += 100;
 	}
-	b2l_diag_record("B2L FB: picture %llu, buffer %u at %08x: %s after %u us, irq %08x, refresh %u\n", fFlip.shows, buffer,
+	b2l_diag_record("B2L FB: picture %llu, buffer %u at %08x: %s after %u us, irq %08x, refresh %u\n", shows, buffer,
 	    fRingBase[buffer], ringTaken() ? "taken" : "NOT taken", us, fDma[B2L_DMA0_IRQ / 4], fDecon[B2L_DECON_FRAMES / 4]);
 }
 
-/* Round 139 (b2l_flip.h): pictures shown whole, those never seen because the next one was ready within the same refresh,
- * and the panel's refreshes, all since the last line; false when the panel has one buffer. */
-extern "C" bool
-b2l_fb_flip_snapshot(uint64_t out[3])
+/*
+ * The next look at whether the controller took the last request: a millisecond from now, or just before the next
+ * refresh when the last one's time is known. Only while a picture queues. fRingLock is held.
+ */
+void
+AppleCLCD::ringPumpLater(void)
 {
-	static uint64_t before[3];
+	uint64_t step = 0, period = 0;
+
+	clock_interval_to_absolutetime_interval(1000, NSEC_PER_USEC, &step);
+	clock_interval_to_absolutetime_interval(15200, NSEC_PER_USEC, &period);
+	uint64_t deadline = mach_absolute_time() + step;
+	if (fRefreshSeen + period > deadline) {
+		deadline = fRefreshSeen + period;
+	}
+	thread_call_enter_delayed_with_leeway(fRingCall, NULL, deadline, 0, THREAD_CALL_DELAY_SYS_CRITICAL | THREAD_CALL_DELAY_LEEWAY);
+}
+
+void
+AppleCLCD::ringPump(void)
+{
+	uint64_t longest = 0, close = 0;
+
+	clock_interval_to_absolutetime_interval(40, NSEC_PER_MSEC, &longest);
+	clock_interval_to_absolutetime_interval(2, NSEC_PER_MSEC, &close);
+	IOLockLock(fRingLock);
+	const bool taken = ringTaken();
+	const uint64_t now = mach_absolute_time();
+	if (!taken) {
+		fRingLooked = now;
+	} else if (now - fRingLooked < close) {
+		fRefreshSeen = now;     /* between that look and this one */
+	}
+	if (fFlip.on) {
+		const int ask = b2l_flip_pump(&fFlip, taken, now - fFlipAsked > longest);
+		if (ask >= 0) {
+			ringAsk((unsigned)ask);
+			fRingLooked = now;
+		}
+		if (fFlip.next >= 0) {
+			ringPumpLater();
+		}
+	}
+	IOLockUnlock(fRingLock);
+}
+
+void
+AppleCLCD::ringWorker(thread_call_param_t owner, thread_call_param_t unused __unused)
+{
+	((AppleCLCD *)owner)->ringPump();
+}
+
+/* Rounds 139 and 140 (b2l_flip.h): pictures ready, those never seen because newer ones took their place, those that
+ * queued behind another, and the panel's refreshes, all since the last line; false when the panel has one buffer. */
+extern "C" bool
+b2l_fb_flip_snapshot(uint64_t out[4])
+{
+	static uint64_t before[4];
 	AppleCLCD *fb = gB2LCLCD;
 	if (fb == NULL || !fb->fFlip.on || fb->fDecon == NULL) {
 		return false;
 	}
-	const uint64_t now[3] = { __atomic_load_n(&fb->fFlip.shows, __ATOMIC_RELAXED),
-		__atomic_load_n(&fb->fFlip.unseen, __ATOMIC_RELAXED), fb->fDecon[B2L_DECON_FRAMES / 4] };
-	out[0] = now[0] - before[0];
-	out[1] = now[1] - before[1];
-	out[2] = (uint32_t)(now[2] - before[2]);
+	const uint64_t now[4] = { __atomic_load_n(&fb->fFlip.shows, __ATOMIC_RELAXED),
+		__atomic_load_n(&fb->fFlip.unseen, __ATOMIC_RELAXED), __atomic_load_n(&fb->fFlip.queued, __ATOMIC_RELAXED),
+		fb->fDecon[B2L_DECON_FRAMES / 4] };
+	for (unsigned i = 0; i < 3; i++) {
+		out[i] = now[i] >= before[i] ? now[i] - before[i] : now[i];     /* `flip` starts them from nothing */
+	}
+	out[3] = (uint32_t)(now[3] - before[3]);
 	memcpy(before, now, sizeof(before));
 	return true;
+}
+
+/* The console's `flip`: 0 one buffer, 1 the newest picture, 2 the queue, from the next picture on; -1 asks. */
+extern "C" const char *
+b2l_fb_flip_set(int mode)
+{
+	AppleCLCD *fb = gB2LCLCD;
+	if (fb == NULL || fb->fFlip.buffers < 3) {
+		return "one buffer only";
+	}
+	if (mode >= 0 && mode < B2L_FLIP_MODES) {
+		__atomic_store_n(&gB2LFlipWanted, (unsigned)mode, __ATOMIC_RELAXED);
+	}
+	static const char *const names[B2L_FLIP_MODES] = { "one buffer", "the newest picture", "the queue" };
+	return names[__atomic_load_n(&gB2LFlipWanted, __ATOMIC_RELAXED)];
 }
 
 /* The end of a panic that stays on the screen (arm64/b2l_early.c): its text is in the boot loader's buffer. No lock. */

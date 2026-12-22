@@ -18,7 +18,8 @@ descriptor configuration. It never resets HCE, PHY, link, regulators or clocks.
 Controller interrupt enables are cleared for synchronous polling.
 
 Fresh contiguous kernel memory contains a transfer-list page, stopped task-list
-page, command/response/PRDT page, and a 64 KiB bounce buffer. Every physical page
+page, nine command/response/PRDT pages, eight 128 KiB bounce buffers and one of
+16 KiB for a panic (round 140; one of each before). Every physical page
 is checked for contiguity and inclusion in one of the EFI-allocated owned RAM
 spans. The primary bootstrap arena is not the only valid DMA bank. Physical
 holes, reservations and buffers that cross a span boundary are rejected before
@@ -28,9 +29,10 @@ are cleaned before DMA and cleaned/invalidated after completion, with barriers.
 ## Read contract and failures
 
 `b2l_ufs_transport_read(lba, blocks, out)` uses **native device blocks**, not BSD
-512-byte sectors, and accepts at most `B2L_UFS_MAX_READ_BYTES` (64 KiB) per call.
-The BSD adapter provides any smaller-sector view. All accesses are serialized,
-checked against actual device geometry, and copied out of private DMA memory.
+512-byte sectors, and accepts at most `B2L_UFS_MAX_TRANSFER_BYTES` (512 KiB) per
+call. The BSD adapter provides any smaller-sector view. All accesses are checked
+against actual device geometry and copied out of private DMA memory. Up to round
+139 they were serialized, 64 KiB each; see "Several commands at once" below.
 
 Build 0012 allowed only TEST UNIT READY, REQUEST SENSE, READ CAPACITY and READ.
 The 0013 extension additionally permits bounded WRITE(10)/(16) and actual
@@ -38,7 +40,7 @@ SYNCHRONIZE CACHE(10). Write requests are admitted only through the BSD layer's
 validated HFS SYSTEM capability. Whole-LU and other partition views remain
 read-only. Samsung UTRD lengths and offsets use the working
 firmware's byte units; generic UFS DWORD-offset descriptors are not substituted.
-Slot and task tag 0 are used with only one outstanding command.
+The start of the driver uses slot and task tag 0, with one outstanding command.
 
 Every command has a five-second deadline and validates OCS, response transaction,
 LUN, task tag, SCSI status, residual count and overflow/underflow flags. A pending
@@ -76,9 +78,74 @@ byte descriptor layout, UPIU write flag and UTRD data-out direction. Strict
 completion/error checks and poisoned outstanding-DMA handling are unchanged.
 No discard, query modification, firmware update or format opcode is admitted.
 
-FUA capability has not been measured. Every successful native write therefore
-issues non-IMMED SYNCHRONIZE CACHE(10) before reporting success. The separate
-sync operation issues the same real command; unsupported/failed flushing returns
-an error. The first completed write plus cache flush produces a single proof
-line without data or addresses. A passing descriptor test or an enabled write
-permission is not physical device-write proof.
+FUA capability has not been measured. Up to round 139 every successful native
+write therefore issued non-IMMED SYNCHRONIZE CACHE(10) before reporting success,
+and so it still is with `b2l_ufs_queue=0`. The separate sync operation issues
+the same real command; unsupported/failed flushing returns an error. The first
+completed write plus cache flush produces a single proof line without data or
+addresses. A passing descriptor test or an enabled write permission is not
+physical device-write proof.
+
+## Several commands at once (round 140)
+
+Opening an app that is not in memory takes 1.2 to 2.3 s on this phone (boot
+143). Part of that is this driver: one command of 64 KiB at a time, a core that
+turned in a loop until it ended, one lock for the whole disk, and a flush of the
+device's cache after every write. The device itself does better. Read at random
+places from the recovery, without the page cache:
+
+| one read of | 4K | 16K | 64K | 128K | 256K | 512K | 1M |
+|---|---|---|---|---|---|---|---|
+| takes (us) | 449 | 548 | 811 | 1136 | 1676 | 2902 | 2845 |
+
+and each of four readers at once is as fast as one alone.
+
+`b2l_ufs_queue.h` therefore:
+
+- has eight commands of 128 KiB on their way at once, each with a place of its
+  own in the controller's list (every fourth, so that no two share a cache line),
+  its own descriptors and its own bounce buffer; at most half are writes, so a
+  read never waits behind a queue of them;
+- cuts a request of up to 512 KiB in pieces that travel together;
+- lets the thread sleep until the controller's interrupt (GIC INTID 281). If
+  eight commands in a row end and no interrupt came, it says so and looks every
+  100 us instead;
+- flushes the device's cache when somebody asks (HFS does, before and after its
+  journal header, and so does `F_FULLFSYNC`), at the latest 500 ms after the
+  first write nobody asked about, and before a power off or a restart. Threads
+  that ask together share one flush, and one with nothing written since the last
+  is spared.
+
+**What this gives up:** cutting the power, or the restart held on two keys, can
+lose the last half second of file contents that no program asked to have on the
+flash. The file system's own structures are in its journal, which does ask.
+
+A command that is never answered keeps its slot for good and stops the
+transport, as before: its memory may still be written by the controller.
+
+A panic closes the queue, waits up to one second for the commands on their way,
+and writes the log with descriptors and memory nobody else ever has.
+
+In the BSD layer, requests of whole device blocks run side by side; one that
+begins or ends inside a block reads it, changes a part and writes it back, and
+has the disk alone. Requests that nobody waits for (`B_ASYNC`: read ahead, pages
+on their way out) are done by six threads instead of holding up whoever asked.
+(`spec_strategy` and `buf_strategy` still write a time and a vnode into such a
+request after the driver has it. XNU never frees these headers, only uses them
+again, and nothing on this phone reads either field: left as they are.)
+
+At every start, before the queue is trusted with anything, eight places of the
+disk are read by the old path and then four times by the queue, all together
+(`queue_check`). The log says how long each way took. If one byte differs or one
+command fails, the old path stays in use for that boot.
+
+`b2l_ufs_queue=0` is the old path. The log says "B2L UFS: 8 commands at once" at
+the start, and "B2L UFS PERF" beside the other periodic lines: how many reads,
+writes and flushes, how long each took and the longest since the line before,
+how often a slot was waited for, and ends that came without an interrupt.
+
+`tests/test_ufs_queue.py` runs the whole transport with real threads against a
+model of the controller which answers in any order, has caches that are not
+coherent (memory the CPU did not clean is not seen by the device, nor the other
+way round), a volatile write cache whose contents go at a power cut, lost
+interrupts, failing commands and one that is never answered.

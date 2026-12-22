@@ -16,6 +16,7 @@ extern const char b2l_gpu_ui_setting[];
 extern int b2l_kbd_is_ready(void);
 extern int b2l_kbd_may_start(void);
 extern const char b2l_kbd_setting[];
+extern void b2l_launch_starts(const char *path);        /* osfmk/arm64/b2l_persistent_log.c: launch on */
 static int
 b2l_gpu_ui_enabled(void)
 {
@@ -27,8 +28,10 @@ static int
 b2l_exec_gpu_ui(struct image_params *imgp, int pointer_size)
 {
 	static const char key[] = "DYLD_INSERT_LIBRARIES=";
-	if (pointer_size != 8 || !b2l_gpu_ui_enabled()) return 0;
+	if (pointer_size != 8) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+	if (b2l_kbd_app_path(path)) b2l_launch_starts(path);
+	if (!b2l_gpu_ui_enabled()) return 0;
 	const char *setting = b2l_gpu_ui_setting;
 	if (!strcmp(path, B2L_GPU_UI_EXECUTABLE)) {
 		setting = b2l_gpu_ui_setting;

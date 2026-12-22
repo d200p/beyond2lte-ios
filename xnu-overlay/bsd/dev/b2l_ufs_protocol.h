@@ -5,13 +5,28 @@
 /* Samsung's inherited byte-granular descriptor format, not generic DWORD
  * offsets. Preserve VS_DATA_REORDER and PRDT entry-size configuration. */
 #define B2L_UFS_UPIU_SIZE 1024U
-#define B2L_UFS_PRDT_COUNT (B2L_UFS_MAX_READ_BYTES / 4096U)
+/* Round 140: B2L_UFS_SLOTS commands at once (b2l_ufs_queue.h), one of
+ * B2L_UFS_SLOT_BYTES each, in every fourth place of the controller's list. The
+ * start of the driver uses the first. A panic has one of its own after them,
+ * in the third place of the list: whatever another thread was putting into a
+ * slot when it was stopped, or is still putting there, is not what is written. */
+#define B2L_UFS_SLOTS 8U
+#define B2L_UFS_SLOT_STRIDE 4U
+#define B2L_UFS_SLOT_BYTES 131072U
+#define B2L_UFS_PANIC_SLOT B2L_UFS_SLOTS
+#define B2L_UFS_PANIC_TAG 2U
+#define B2L_UFS_PANIC_BYTES 16384U
+#define B2L_UFS_PRDT_COUNT (B2L_UFS_SLOT_BYTES / 4096U)
 #define B2L_UFS_UTRL_OFFSET 0U
 #define B2L_UFS_UTMR_OFFSET 4096U
 #define B2L_UFS_UCD_OFFSET 8192U
-#define B2L_UFS_DATA_OFFSET 12288U
-#define B2L_UFS_DMA_SIZE (B2L_UFS_DATA_OFFSET + B2L_UFS_MAX_READ_BYTES)
-#define B2L_UFS_FATAL ((1U<<2)|(1U<<7)|(1U<<11)|(1U<<16)|(1U<<17))
+#define B2L_UFS_UCD_STRIDE 4096U
+#define B2L_UFS_DATA_OFFSET 49152U
+#define B2L_UFS_DMA_SIZE (B2L_UFS_DATA_OFFSET + B2L_UFS_SLOTS * B2L_UFS_SLOT_BYTES + B2L_UFS_PANIC_BYTES)
+/* What stops the controller. Bit 2, an error of the link's own layers, is not
+ * one of them (until round 139 it was): a frame sent again raises it too, and
+ * a link that is really gone ends in the command's time running out. */
+#define B2L_UFS_FATAL ((1U<<7)|(1U<<11)|(1U<<16)|(1U<<17))
 enum { B2L_UFS_OK, B2L_UFS_BAD_ARGUMENT, B2L_UFS_IO_ERROR,
        B2L_UFS_TIMEOUT, B2L_UFS_BUSY, B2L_UFS_SCSI_ERROR };
 struct b2l_ufs_prdt { uint32_t low, high, reserved, length_minus_one; };
@@ -24,7 +39,10 @@ struct b2l_ufs_ucd {
     struct b2l_ufs_prdt prdt[B2L_UFS_PRDT_COUNT];
 };
 _Static_assert(sizeof(struct b2l_ufs_utrd)==32,"UTRD ABI");
-_Static_assert(sizeof(struct b2l_ufs_ucd)==2304,"Samsung UCD ABI");
+_Static_assert(sizeof(struct b2l_ufs_ucd)==2048+16*B2L_UFS_PRDT_COUNT,"Samsung UCD ABI");
+_Static_assert(sizeof(struct b2l_ufs_ucd)<=B2L_UFS_UCD_STRIDE &&
+    B2L_UFS_UCD_OFFSET+(B2L_UFS_PANIC_SLOT+1)*B2L_UFS_UCD_STRIDE<=B2L_UFS_DATA_OFFSET &&
+    B2L_UFS_SLOTS*B2L_UFS_SLOT_STRIDE<=32,"UFS slots");
 struct b2l_ufs_io {
     void *context;
     uint32_t (*read)(void *, uint32_t);
@@ -54,7 +72,7 @@ static inline int b2l_ufs_build_command(struct b2l_ufs_utrd *tr,
     uint8_t lun,uint8_t tag,const uint8_t cdb[16],uint32_t bytes,int data_out)
 {
     uint32_t n,i,part;
-    if (!tr || !ucd || !cdb || lun>7 || tag!=0 || bytes>B2L_UFS_MAX_READ_BYTES ||
+    if (!tr || !ucd || !cdb || lun>7 || tag>31 || bytes>B2L_UFS_SLOT_BYTES ||
         (data_out ? (!bytes || !b2l_ufs_write_opcode(cdb)) :
             !(b2l_ufs_read_opcode(cdb) || (cdb[0]==0x35 && !bytes))) ||
         (command_pa&127) || (data_pa&4095) ||
@@ -133,11 +151,11 @@ static inline int b2l_ufs_execute(struct b2l_ufs_io *io,
     io->write(io->context,0x20,status);
     io->sync(io->context,0);
     start=io->clock(io->context);
-    io->write(io->context,0x58,1);
+    io->write(io->context,0x58,1U<<tag);
     for(;;) {
         status=io->read(io->context,0x20);
         if(status&B2L_UFS_FATAL)return B2L_UFS_IO_ERROR;
-        if(!(io->read(io->context,0x58)&1))break;
+        if(!(io->read(io->context,0x58)&(1U<<tag)))break;
         if(io->clock(io->context)-start>=io->timeout_ticks)return B2L_UFS_TIMEOUT;
         io->pause(io->context);
     }

@@ -109,6 +109,8 @@ python3 tests/test_flip.py
 python3 tests/test_framebuffer_swap.py
 python3 tests/test_touch_inset.py
 python3 tests/test_touch_still.py
+python3 tests/test_touch_pace.py
+python3 tests/test_ufs_queue.py
 python3 tests/test_module_once.py
 bash scripts/test-ufs-transport.sh
 TESTS

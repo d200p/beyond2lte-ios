@@ -205,9 +205,10 @@ metal_level(void)
 
 /* The programs named on the USB console ("metal Weather,Maps" or "metal all"):
  * the kernel adds b2l_metal_apps= to kern.bootargs, so that an app can be tried
- * with the device without another build. */
+ * with the device without another build; one named with a '-' before it
+ * ("metal -com.apple.WebKit.GPU") is tried without. */
 static bool
-named_on_the_console(const char *name)
+named_on_the_console(const char *name, bool without)
 {
 	char list[256];
 	if (name == NULL || !boot_arg("b2l_metal_apps", list, sizeof(list))) {
@@ -216,7 +217,8 @@ named_on_the_console(const char *name)
 	size_t length = strlen(name);
 	for (const char *p = list; *p != 0;) {
 		size_t n = strcspn(p, ",");
-		if ((n == 3 && strncmp(p, "all", 3) == 0) || (n == length && strncmp(p, name, n) == 0)) {
+		if (without ? n == length + 1 && *p == '-' && strncmp(p + 1, name, length) == 0 :
+		    (n == 3 && strncmp(p, "all", 3) == 0) || (n == length && strncmp(p, name, n) == 0)) {
 			return true;
 		}
 		p += n + (p[n] == ',');
@@ -290,6 +292,10 @@ shown_to_this_process(int level)
 	 * WidgetRenderer_* (and chronod), which were not shown the device: shown
 	 * it too, as backboardd is. */
 	const char *name = getprogname();
+	if (named_on_the_console(name, true)) {
+		say("M3: %s not shown the device, as asked on the USB console", name);
+		return false;
+	}
 	if (level >= 2 && name != NULL && (strncmp(name, "WidgetRenderer", 14) == 0 || strcmp(name, "chronod") == 0)) {
 		say("M3: %s shown the device too, for widgets (b2l_metal=%d)", name, level);
 		return true;
@@ -305,9 +311,14 @@ shown_to_this_process(int level)
 	/* Boot 140: the player of the lock screen (MediaRemoteUI) ended on the nil it
 	 * got at its first start of every boot with music, and the service that draws
 	 * the small maps of other apps refuses each one ("without valid metal device"). */
+	/* Boot 143: in Safari YouTube's player had no previous, next, captions and
+	 * full screen buttons and no total time: what it draws half transparent or
+	 * with a shadow. The process that draws every web page (com.apple.WebKit.GPU)
+	 * gives CoreGraphics' drawing to QuartzCore, on the device when there is one
+	 * and else on a software renderer that no iPhone ever uses. */
 	static const char *const metal_only[] = { "Weather", "Maps", "Photos", "Measure", "Games", "Fitness", "Freeform",
 	    "Journal", "MobileNotes", "AppleVisionProApp", "ScreenshotServicesService", "SBRendererService",
-	    "MediaRemoteUI", "com.apple.MapKit.SnapshotService" };
+	    "MediaRemoteUI", "com.apple.MapKit.SnapshotService", "com.apple.WebKit.GPU" };
 	for (size_t i = 0; level >= 2 && name != NULL && i < sizeof(metal_only) / sizeof(metal_only[0]); i++) {
 		if (strcmp(name, metal_only[i]) == 0) {
 			say("M3: %s shown the device too: it does not work without one (b2l_metal=%d)", name, level);
@@ -321,7 +332,7 @@ shown_to_this_process(int level)
 		say("M3: %s shown the device too, for the wallpaper (b2l_metal=%d)", name, level);
 		return true;
 	}
-	if (level >= 1 && named_on_the_console(name)) {
+	if (level >= 1 && named_on_the_console(name, false)) {
 		say("M3: %s shown the device too, as asked on the USB console", name);
 		return true;
 	}

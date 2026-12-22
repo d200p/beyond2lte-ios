@@ -43,6 +43,7 @@ def main():
 #include <string.h>
 #include <sys/types.h>
 #include <sys/fcntl.h>
+#define PAGE_SIZE 16384
 #include "b2l_ufs_core.h"
 #include "b2l_ufs_transport.h"
 #include "b2l_root_slot.h"
@@ -57,6 +58,7 @@ def main():
 #define minor(x) ((unsigned)(x) & 0xffffU)
 #define makedev(m,n) ((dev_t)(((unsigned)(m)<<16)|(n)))
 #define B_READ 1
+#define B_ASYNC 2
 #define DKIOCGETBLOCKSIZE 1
 #define DKIOCGETPHYSICALBLOCKSIZE 2
 #define DKIOCGETBLOCKCOUNT 3
@@ -73,13 +75,17 @@ def main():
 #define DKIOCGETMAXSEGMENTCOUNTWRITE 14
 #define DKIOCSYNCHRONIZE 15
 #define DKIOCSYNCHRONIZECACHE 16
+#define DKIOCGETMAXSEGMENTBYTECOUNTREAD 17
+#define DKIOCGETMAXSEGMENTBYTECOUNTWRITE 18
+#define DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT 19
+#define DKIOCGETCOMMANDPOOLSIZE 20
 #define UIO_READ 0
 #define UIO_WRITE 1
 struct proc;
 struct uio { int64_t offset, resid; int rw; unsigned char *data; size_t cursor; size_t iov_len[8]; unsigned iov_index,iov_count; };
 struct buf { dev_t dev; uint32_t count,resid; int flags,error,completed,mapped; int64_t blkno; unsigned char *data; };
 static unsigned held, read_calls, write_calls, sync_calls, map_calls, fault_call, fault_write_call;
-static int map_error, sync_error, move_error, move_calls, fault_move_call, b2l_ufs_disk_lock;
+static int map_error, sync_error, move_error, move_calls, fault_move_call, b2l_ufs_disk_lock, b2l_io_lock, listed, woken;
 static unsigned char image[256*4096], scratch[4096];
 static uint32_t bs=4096;
 static struct b2l_ufs_reader b2l_reader;
@@ -101,8 +107,16 @@ static int host_printf(const char *fmt,...){va_list ap;va_start(ap,fmt);int n=vs
 #define printf host_printf
 struct b2l_ufs_view { uint64_t base,size; uint32_t sector_size; int ready,writable; void *block_node,*char_node; };
 static struct b2l_ufs_view b2l_views[B2L_GPT_MAX_ENTRIES+1];
-static void lck_mtx_lock(int *l){(void)l; assert(!held);held=1;}
-static void lck_mtx_unlock(int *l){(void)l;assert(held);held=0;}
+/* 1: with others; 2: alone. The list of the later requests has a lock of its own, never held around the disk's. */
+static void lck_rw_lock_shared(int *l){assert(l==&b2l_ufs_disk_lock&&!held&&!listed);held=1;}
+static void lck_rw_unlock_shared(int *l){(void)l;assert(held==1);held=0;}
+static void lck_rw_lock_exclusive(int *l){assert(l==&b2l_ufs_disk_lock&&!held&&!listed);held=2;}
+static void lck_rw_unlock_exclusive(int *l){(void)l;assert(held==2);held=0;}
+static void lck_mtx_lock(int *l){assert(l==&b2l_io_lock&&!held&&!listed);listed=1;}
+static void lck_mtx_unlock(int *l){(void)l;assert(listed);listed=0;}
+typedef void*event_t;
+static void thread_wakeup_one(event_t e){(void)e;assert(listed);woken++;}
+int b2l_ufs_transport_queued(void){return 1;}
 static dev_t buf_device(struct buf*b){return b->dev;}
 static uint32_t buf_count(struct buf*b){return b->count;}
 static void buf_setresid(struct buf*b,uint32_t n){b->resid=n;}
@@ -140,20 +154,22 @@ static struct uio make_uio(int64_t offset,int64_t count,unsigned char*data){
  struct uio u={.offset=offset,.resid=count,.rw=UIO_WRITE,.data=data,.iov_len={(size_t)count},.iov_count=1};return u;
 }
 static int media_read(uint64_t lba,uint32_t count,void*out){
- read_calls++;if(fault_call&&read_calls==fault_call)return EIO;
+ read_calls++;assert(!listed&&(out!=scratch||held!=1));if(fault_call&&read_calls==fault_call)return EIO;
  assert(count&&count*bs<=65536&&lba<256&&count<=256-lba);
  memcpy(out,image+lba*bs,count*bs);return 0;
 }
 static int media_write(uint64_t lba,uint32_t count,const void*in){
- write_calls++;if(fault_write_call&&write_calls==fault_write_call)return EIO;
+ write_calls++;assert(!listed&&(in!=scratch||held!=1));if(fault_write_call&&write_calls==fault_write_call)return EIO;
  assert(count&&count*bs<=65536&&lba<256&&count<=256-lba);
  assert(lba*bs>=b2l_reader.writable_base&&(lba+count)*bs<=b2l_reader.writable_base+b2l_reader.writable_size);
  memcpy(image+lba*bs,in,count*bs);return 0;
 }
-int b2l_ufs_transport_sync(void){assert(held);sync_calls++;return sync_error;}
+int b2l_ufs_transport_sync(void){assert(!held);sync_calls++;return sync_error;}
 '''
-    bodies = "\n".join(function(source, name) for name in
-                         ("b2l_view", "b2l_open", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_select_root_slot", "b2l_probe_selected", "b2l_ufs_root_device", "b2l_publish"))
+    listed = source[source.index("#define B2L_IO_THREADS"):source.index("static struct buf *\nb2l_io_next(void)")]
+    listed = "\n".join(line for line in listed.splitlines() if "LCK_MTX_DECLARE" not in line) + "\n"
+    bodies = "static uint64_t b2l_io_edges, b2l_io_later, b2l_io_full;\n" + listed + "\n".join(function(source, name) for name in
+                         ("b2l_view", "b2l_io", "b2l_open", "b2l_strategy_now", "b2l_io_next", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_select_root_slot", "b2l_probe_selected", "b2l_ufs_root_device", "b2l_publish"))
     post = r'''
 static void w32(unsigned char*p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(unsigned char)(n>>(8*i));}
 static void w64(unsigned char*p,uint64_t n){w32(p,(uint32_t)n);w32(p+4,(uint32_t)(n>>32));}
@@ -314,7 +330,7 @@ static void write_adapter_tests(void){
  uint64_t value=0;assert(!b2l_ioctl_common(1,DKIOCISWRITABLE,(void*)&value,0)&&value==1);
  assert(!b2l_ioctl_common(1,DKIOCGETMAXBYTECOUNTWRITE,(void*)&value,0)&&value==65536);
  assert(!b2l_ioctl_common(1,DKIOCGETMAXBLOCKCOUNTWRITE,(void*)&value,0)&&value==128);
- assert(!b2l_ioctl_common(1,DKIOCGETMAXSEGMENTCOUNTWRITE,(void*)&value,0)&&value==1);
+ assert(!b2l_ioctl_common(1,DKIOCGETMAXSEGMENTCOUNTWRITE,(void*)&value,0)&&value==4);
  assert(!b2l_ioctl_common(1,DKIOCSYNCHRONIZECACHE,NULL,0)&&sync_calls==1);
  sync_error=EIO;assert(b2l_ioctl_common(1,DKIOCSYNCHRONIZE,NULL,0)==EIO&&sync_calls==2);sync_error=0;
  assert(b2l_ioctl_common(0,DKIOCSYNCHRONIZECACHE,NULL,0)==EROFS&&sync_calls==2);
@@ -337,6 +353,47 @@ static void write_adapter_tests(void){
  move_calls=0;fault_move_call=2;before=write_calls;
  assert(b2l_write(1,&u,0)==EFAULT&&u.resid==512&&u.offset==512&&u.cursor==512&&u.iov_index==1);
  assert(write_calls==before+1&&u.iov_len[1]==512);fault_move_call=0;
+}
+/* Round 140: whole blocks with others, the edges of a block alone; what nobody waits for goes to the list. */
+static void side_by_side_tests(void){
+ fixture(4096);for(size_t i=0;i<sizeof(image);i++)image[i]=(unsigned char)(i*5+i/4096);
+ memset(b2l_views,0,sizeof(b2l_views));b2l_views[1]=(struct b2l_ufs_view){.base=4096,.size=131072,.sector_size=512,.ready=1,.writable=1};
+ b2l_reader.writable_base=4096;b2l_reader.writable_size=131072;
+ static unsigned char data[B2L_IO_ROOM+1][8192];struct buf list[B2L_IO_ROOM+1];
+ uint64_t edges=b2l_io_edges;
+ struct buf b={.dev=1,.count=8192,.flags=B_READ,.blkno=8,.data=data[0]};b2l_strategy(&b);
+ assert(b.completed&&!b.error&&b2l_io_edges==edges&&!memcmp(data[0],image+8192,8192));
+ b=(struct buf){.dev=1,.count=8192,.flags=B_READ,.blkno=9,.data=data[0]};b2l_strategy(&b);
+ assert(b.completed&&!b.error&&b2l_io_edges==edges+1&&!memcmp(data[0],image+8704,8192));
+ b=(struct buf){.dev=1,.count=512,.flags=0,.blkno=9,.data=data[0]};b2l_strategy(&b);assert(!b.error&&b2l_io_edges==edges+2);
+ /* No threads (the old path, or before they are started): done at once, whatever its flags. */
+ b2l_io_threads=0;b=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.blkno=0,.data=data[0]};b2l_strategy(&b);assert(b.completed&&!b2l_io_later);
+ b2l_io_threads=B2L_IO_THREADS;
+ for(unsigned round=0;round<3;round++){
+  /* A few come and go first: the ring begins elsewhere every time. */
+  for(unsigned i=0;i<=round;i++){b=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.data=data[0]};b2l_strategy(&b);assert(!b.completed&&b2l_io_next()==&b);b2l_strategy_now(&b);assert(b.completed);}
+  unsigned calls=read_calls;woken=0;
+  for(unsigned i=0;i<B2L_IO_ROOM;i++){list[i]=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.blkno=8*(i%32),.data=data[i]};b2l_strategy(&list[i]);assert(!list[i].completed);}
+  assert(read_calls==calls&&woken==B2L_IO_ROOM&&b2l_io_held==B2L_IO_ROOM&&b2l_io_full==round);
+  /* Full: whoever asks does it, and so does whoever waits. */
+  list[B2L_IO_ROOM]=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.data=data[B2L_IO_ROOM]};b2l_strategy(&list[B2L_IO_ROOM]);
+  assert(list[B2L_IO_ROOM].completed&&b2l_io_full==round+1);
+  b=(struct buf){.dev=1,.count=4096,.flags=B_READ,.data=data[B2L_IO_ROOM]};b2l_strategy(&b);assert(b.completed);
+  for(unsigned i=0;i<B2L_IO_ROOM;i++){struct buf*n=b2l_io_next();assert(n==&list[i]);b2l_strategy_now(n);assert(n->completed&&!n->error&&!memcmp(data[i],image+4096+4096*(i%32),4096));}
+  for(unsigned i=0;i<B2L_IO_ROOM;i++)assert(list[i].completed==1);
+  assert(!b2l_io_next());
+ }
+ assert(b2l_io_later==3*B2L_IO_ROOM+6);
+ /* An error is the request's own, told when it is done. */
+ fault_call=read_calls+1;b=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.data=data[0]};b2l_strategy(&b);assert(!b.completed&&!b.error);
+ b2l_strategy_now(b2l_io_next());assert(b.completed&&b.error==EIO&&b.resid==4096);fault_call=0;b2l_io_threads=0;
+ /* Every question of vfs_init_io_attributes has an answer. */
+ uint64_t v=99;assert(!b2l_ioctl_common(1,DKIOCGETMAXBYTECOUNTREAD,(void*)&v,0)&&v==B2L_UFS_MAX_IO_BYTES);
+ assert(!b2l_ioctl_common(1,DKIOCGETMAXSEGMENTCOUNTREAD,(void*)&v,0)&&v==B2L_UFS_MAX_IO_BYTES/PAGE_SIZE);
+ assert(!b2l_ioctl_common(1,DKIOCGETMAXSEGMENTBYTECOUNTREAD,(void*)&v,0)&&!v);v=99;
+ assert(!b2l_ioctl_common(1,DKIOCGETMAXSEGMENTBYTECOUNTWRITE,(void*)&v,0)&&!v);v=99;
+ assert(!b2l_ioctl_common(1,DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT,(void*)&v,0)&&!v);
+ uint32_t pool=0;assert(!b2l_ioctl_common(1,DKIOCGETCOMMANDPOOLSIZE,(void*)&pool,0)&&pool==B2L_IO_THREADS);
 }
 static void be32(unsigned char*p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(unsigned char)(n>>(24-8*i));}
 static void hfs_header(unsigned lba,unsigned version){
@@ -470,7 +527,7 @@ static void root_slot_tests(void){
  /* An explicit SYSTEM root never looks at it. */
  big_fixture("B2L-ROOT-SLOT=1\n",part);strcpy(b2l_partitions.partitions[0].name,"system");boot_rd=NULL;big_expect(GIB,part);
 }
-int main(void){root_slot_tests();auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();signature_tests();userdata_selector_tests();puts("UFS GPT/SYSTEM/USERDATA selection, root slots, write boundaries, RMW, strategy and flush tests passed");return 0;}
+int main(void){root_slot_tests();auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();side_by_side_tests();signature_tests();userdata_selector_tests();puts("UFS GPT/SYSTEM/USERDATA selection, root slots, write boundaries, RMW, strategy, later requests and flush tests passed");return 0;}
 '''
     with tempfile.TemporaryDirectory(prefix="b2l-ufs-test-") as td:
         path = Path(td)
@@ -479,6 +536,8 @@ int main(void){root_slot_tests();auxiliary_view_test();gpt_tests();read_tests();
         binary = path / "test"
         compiler = shlex.split(os.environ.get("CC", "clang"))
         subprocess.run(compiler + ["-std=c11", "-D_DARWIN_C_SOURCE", "-DB2L_UFS_HOST_TEST",
+                       # the tests' own ceiling, to see it work on a small disk
+                       "-DB2L_UFS_MAX_IO_BYTES=65536U",
                        "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-g", "-O1",
                        "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                        "-I" + str(dev_root), str(cfile),

@@ -42,6 +42,8 @@ int b2l_kbd_is_ready(void) { return kbd_ready; }
 static int kbd_burst;
 int b2l_kbd_may_start(void) { return !kbd_burst; }
 const char b2l_kbd_setting[] = "DYLD_INSERT_LIBRARIES=/usr/lib/b2l-kbd-test.dylib";
+static char launched[128];
+void b2l_launch_starts(const char *path) { strcpy(launched, path); }
 #include "b2l_exec_gpu_ui.h"
 #include "b2l_kbd_guard.h"
 static char area[4096];
@@ -64,6 +66,7 @@ int main(void) {
  const char *others[] = { "/usr/libexec/backboardd2", "/usr/libexec/backboard", "/System/backboardd",
   "/System/Library/CoreServices/SpringBoard.app/SpringBoard" };
  for (unsigned k = 0; k < 4; k++) { i = setup(others[k], NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added); }
+ assert(!strcmp(launched, others[3])); launched[0] = 0;
  /* Every app gets the keyboard library, only once it is published. */
  const char *notes = "/Applications/MobileNotes.app/MobileNotes";
  i = setup(notes, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added);
@@ -78,6 +81,8 @@ int main(void) {
   i = setup(apps[k], NULL); assert(!b2l_exec_gpu_ui(&i, 8) && added == 1);
   assert(!strcmp(i.ip_strendp - sizeof(b2l_kbd_setting), b2l_kbd_setting));
  }
+ /* An app's start is told whatever is published; a daemon's never is. */
+ ready = 0; i = setup(notes, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added && !strcmp(launched, notes)); launched[0] = 0; ready = 1;
  /* Left out while apps start in a burst; a person's starts are none. */
  kbd_burst = 1; i = setup(notes, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added); kbd_burst = 0;
  uint64_t now = 100000; unsigned k;
@@ -93,7 +98,9 @@ int main(void) {
   "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd",
   "/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex/ClockPosterExtension",
   "/System/Library/CoreServices/SpringBoard.app/SpringBoard2", "/Applications/.app/x", "/Applications/" };
+ launched[0] = 0;
  for (unsigned k = 0; k < 9; k++) { i = setup(not_apps[k], NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added); }
+ assert(!launched[0]);
  /* backboardd keeps the GPU library while the keyboard one is published. */
  i = setup(bbd, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && added == 1);
  assert(!strcmp(i.ip_strendp - sizeof(b2l_gpu_ui_setting), b2l_gpu_ui_setting)); kbd_ready = 0;

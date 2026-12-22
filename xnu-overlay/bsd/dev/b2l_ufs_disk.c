@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <miscfs/devfs/devfs.h>
@@ -34,7 +36,14 @@ struct b2l_ufs_view {
 };
 
 static LCK_GRP_DECLARE(b2l_ufs_disk_group, "b2l-ufs-disk");
-static LCK_MTX_DECLARE(b2l_ufs_disk_lock, &b2l_ufs_disk_group);
+/*
+ * Round 140: requests of whole device blocks run side by side, holding this lock shared; the transport tells them
+ * apart. A request that begins or ends inside a block goes through the one scratch block, and a write of that kind
+ * reads the block, changes a part and writes it back: it holds the lock alone, so that no other write of the same
+ * block falls in between.
+ */
+static LCK_RW_DECLARE(b2l_ufs_disk_lock, &b2l_ufs_disk_group);
+static uint64_t b2l_io_edges, b2l_io_later, b2l_io_full;
 static struct b2l_ufs_reader b2l_reader;
 static unsigned char b2l_read_scratch[B2L_UFS_MAX_BLOCK_SIZE];
 static struct b2l_gpt b2l_partitions;
@@ -43,11 +52,39 @@ static int b2l_block_major = -1, b2l_char_major = -1;
 static unsigned b2l_root_index, b2l_aux_cache_index;
 static uint64_t b2l_aux_cache_size;
 
+_Static_assert(B2L_UFS_DISK_PERF_COUNT == B2L_UFS_PERF_COUNT + 3, "B2L UFS PERF");
+_Static_assert(B2L_UFS_MAX_IO_BYTES == B2L_UFS_MAX_TRANSFER_BYTES, "one request");
+
 static struct b2l_ufs_view *
 b2l_view(dev_t dev)
 {
 	unsigned n = (unsigned)minor(dev);
 	return n <= B2L_GPT_MAX_ENTRIES && b2l_views[n].ready ? &b2l_views[n] : NULL;
+}
+
+/* All reads and writes of a view once the disk is in use. */
+static int
+b2l_io(struct b2l_ufs_reader *r, uint64_t base, uint64_t size, uint64_t offset, size_t count, int write, void *data,
+    size_t *done)
+{
+	const uint32_t block = r->block_size;
+	const int whole = block && !(base % block) && !(size % block) && !(offset % block) && !(count % block);
+	int error;
+
+	if (whole) {
+		lck_rw_lock_shared(&b2l_ufs_disk_lock);
+	} else {
+		lck_rw_lock_exclusive(&b2l_ufs_disk_lock);
+		b2l_io_edges++;
+	}
+	error = write ? b2l_ufs_write_view(r, base, size, offset, count, data, done) :
+	    b2l_ufs_read_view(r, base, size, offset, count, 0, data, done);
+	if (whole) {
+		lck_rw_unlock_shared(&b2l_ufs_disk_lock);
+	} else {
+		lck_rw_unlock_exclusive(&b2l_ufs_disk_lock);
+	}
+	return error;
 }
 
 static int
@@ -65,7 +102,7 @@ b2l_close(__unused dev_t dev, __unused int flags, __unused int type,
 }
 
 static void
-b2l_strategy(struct buf *bp)
+b2l_strategy_now(struct buf *bp)
 {
 	struct b2l_ufs_view *v = b2l_view(buf_device(bp));
 	uint32_t count = buf_count(bp);
@@ -80,24 +117,100 @@ b2l_strategy(struct buf *bp)
 	} else if (buf_blkno(bp) < 0) {
 		error = EINVAL;
 	} else {
-		lck_mtx_lock(&b2l_ufs_disk_lock);
+		const uint32_t sector = v->sector_size;
 		uint64_t block = (uint64_t)buf_blkno(bp);
-		if (block > UINT64_MAX / v->sector_size) {
+		if (block > UINT64_MAX / sector) {
 			error = EINVAL;
 		} else if ((error = buf_map(bp, &data)) == 0) {
-			if (buf_flags(bp) & B_READ)
-				error = b2l_ufs_read_view(&b2l_reader, v->base, v->size,
-				    block * v->sector_size, count, 0, data, &done);
-			else
-				error = b2l_ufs_write_view(&b2l_reader, v->base, v->size,
-				    block * v->sector_size, count, data, &done);
+			error = b2l_io(&b2l_reader, v->base, v->size, block * sector, count,
+			    !(buf_flags(bp) & B_READ), data, &done);
 			buf_unmap(bp);
 		}
-		lck_mtx_unlock(&b2l_ufs_disk_lock);
 	}
 	buf_setresid(bp, count - (uint32_t)done);
 	if (error) buf_seterror(bp, error);
 	buf_biodone(bp);
+}
+
+/*
+ * Round 140: a request nobody is waiting for at once (B_ASYNC: what a reader will want next, a file's pages on their
+ * way out, the pieces of a long read whose thread then waits for all of them) is done by one of a few threads, and
+ * the one that asked goes on. With no room in the list it does it itself, as every request until here.
+ */
+#define B2L_IO_THREADS 6
+#define B2L_IO_ROOM 64
+static LCK_MTX_DECLARE(b2l_io_lock, &b2l_ufs_disk_group);
+static struct buf *b2l_io_list[B2L_IO_ROOM];
+static unsigned b2l_io_first, b2l_io_held, b2l_io_threads;
+
+static struct buf *
+b2l_io_next(void)
+{
+	struct buf *bp = NULL;
+	if (b2l_io_held) {
+		bp = b2l_io_list[b2l_io_first];
+		b2l_io_first = (b2l_io_first + 1) % B2L_IO_ROOM;
+		b2l_io_held--;
+	}
+	return bp;
+}
+
+static void
+b2l_io_thread(__unused void *argument, __unused wait_result_t result)
+{
+	/* Pages on their way out pass here: like the threads that ask for it, this one may use the last of the memory. */
+	(void)set_vm_privilege(TRUE);
+	for (;;) {
+		struct buf *bp;
+		lck_mtx_lock(&b2l_io_lock);
+		while ((bp = b2l_io_next()) == NULL)
+			lck_mtx_sleep(&b2l_io_lock, LCK_SLEEP_DEFAULT, (event_t)&b2l_io_list, THREAD_UNINT);
+		lck_mtx_unlock(&b2l_io_lock);
+		b2l_strategy_now(bp);
+	}
+}
+
+static void
+b2l_io_start(void)
+{
+	if (!b2l_ufs_transport_queued()) return;
+	for (unsigned i = 0; i < B2L_IO_THREADS; i++) {
+		thread_t thread;
+		if (kernel_thread_start(b2l_io_thread, NULL, &thread) != KERN_SUCCESS) break;
+		thread_deallocate(thread);
+		b2l_io_threads++;
+	}
+	printf("B2L UFS: %u threads for the requests nobody waits for\n", b2l_io_threads);
+}
+
+static void
+b2l_strategy(struct buf *bp)
+{
+	if ((buf_flags(bp) & B_ASYNC) && b2l_io_threads) {
+		int taken = 0;
+		lck_mtx_lock(&b2l_io_lock);
+		if (b2l_io_held < B2L_IO_ROOM) {
+			b2l_io_list[(b2l_io_first + b2l_io_held++) % B2L_IO_ROOM] = bp;
+			b2l_io_later++;
+			taken = 1;
+			thread_wakeup_one((event_t)&b2l_io_list);
+		} else {
+			b2l_io_full++;
+		}
+		lck_mtx_unlock(&b2l_io_lock);
+		if (taken) return;
+	}
+	b2l_strategy_now(bp);
+}
+
+/* For the periodic lines of the log: the transport's counts, then this file's three. */
+void
+b2l_ufs_disk_perf(uint64_t out[B2L_UFS_DISK_PERF_COUNT])
+{
+	b2l_ufs_transport_perf(out);
+	out[B2L_UFS_PERF_COUNT] = b2l_io_later;
+	out[B2L_UFS_PERF_COUNT + 1] = b2l_io_full;
+	out[B2L_UFS_PERF_COUNT + 2] = b2l_io_edges;
 }
 
 static int
@@ -113,10 +226,7 @@ b2l_read(dev_t dev, struct uio *uio, __unused int flags)
 		size_t n = (size_t)uio_resid(uio) > sizeof(scratch) ?
 		    sizeof(scratch) : (size_t)uio_resid(uio);
 		size_t done = 0;
-		lck_mtx_lock(&b2l_ufs_disk_lock);
-		error = b2l_ufs_read_view(&b2l_reader, v->base, v->size,
-		    (uint64_t)uio_offset(uio), n, 0, scratch, &done);
-		lck_mtx_unlock(&b2l_ufs_disk_lock);
+		error = b2l_io(&b2l_reader, v->base, v->size, (uint64_t)uio_offset(uio), n, 0, scratch, &done);
 		/* Preserve completed bytes even if the next physical read failed. */
 		if (done) {
 			/* No disk mutex across copyout/user faults. */
@@ -136,10 +246,8 @@ b2l_write(dev_t dev, struct uio *uio, __unused int flags)
 	if (!v->writable) return EROFS;
 	if (!uio || uio_rw(uio) != UIO_WRITE || uio_offset(uio) < 0 ||
 	    uio_resid(uio) < 0) return EINVAL;
-	lck_mtx_lock(&b2l_ufs_disk_lock);
 	int error = b2l_ufs_write_bounds(&b2l_reader, v->base, v->size,
 	    (uint64_t)uio_offset(uio), (size_t)uio_resid(uio));
-	lck_mtx_unlock(&b2l_ufs_disk_lock);
 	if (error || !uio_resid(uio)) return error;
 	struct uio *copy = uio_duplicate(uio);
 	if (!copy) return ENOMEM;
@@ -155,10 +263,7 @@ b2l_write(dev_t dev, struct uio *uio, __unused int flags)
 		/* copyin and user faults must never run while holding the disk mutex. */
 		error = uiomove((caddr_t)scratch, (int)n, copy);
 		if (error) break;
-		lck_mtx_lock(&b2l_ufs_disk_lock);
-		error = b2l_ufs_write_view(&b2l_reader, v->base, v->size,
-		    (uint64_t)uio_offset(uio), n, scratch, &done);
-		lck_mtx_unlock(&b2l_ufs_disk_lock);
+		error = b2l_io(&b2l_reader, v->base, v->size, (uint64_t)uio_offset(uio), n, 1, scratch, &done);
 		if (done) uio_update(uio, done);
 		if (error || !done) break;
 	}
@@ -172,17 +277,13 @@ b2l_ioctl_common(dev_t dev, u_long cmd, caddr_t data, int is_char)
 	struct b2l_ufs_view *v = b2l_view(dev);
 	if (!v) return ENXIO;
 	int error = 0;
-	lck_mtx_lock(&b2l_ufs_disk_lock);
-	/* The no-argument SYNCHRONIZECACHE form legitimately passes NULL. */
+	/* The no-argument SYNCHRONIZECACHE form legitimately passes NULL. No lock
+	 * of this file's: the reads that go on meanwhile do not wait for it. */
 	if (cmd == DKIOCSYNCHRONIZE || cmd == DKIOCSYNCHRONIZECACHE) {
-		error = v->writable ? b2l_ufs_transport_sync() : EROFS;
-		lck_mtx_unlock(&b2l_ufs_disk_lock);
-		return error;
+		return v->writable ? b2l_ufs_transport_sync() : EROFS;
 	}
-	if (!data) {
-		lck_mtx_unlock(&b2l_ufs_disk_lock);
-		return EINVAL;
-	}
+	if (!data) return EINVAL;
+	lck_rw_lock_exclusive(&b2l_ufs_disk_lock);
 	switch (cmd) {
 	case DKIOCGETBLOCKSIZE:
 		*(uint32_t *)data = v->sector_size; break;
@@ -205,23 +306,32 @@ b2l_ioctl_common(dev_t dev, u_long cmd, caddr_t data, int is_char)
 		*(uint64_t *)data = v->base; break;
 	case DKIOCGETFEATURES:
 		*(uint32_t *)data = 0; break;
+	/* Until round 139 the answers were 64 KB and one segment, and nothing came of them: the kernel gives up on
+	 * the whole list at the first question that has no answer (the size of a segment, below) and keeps its own
+	 * 512 KB in 32 pages. Now all are answered, with those same figures. */
 	case DKIOCGETMAXBLOCKCOUNTREAD:
-		*(uint64_t *)data = B2L_UFS_MAX_READ_BYTES / v->sector_size; break;
+		*(uint64_t *)data = B2L_UFS_MAX_IO_BYTES / v->sector_size; break;
 	case DKIOCGETMAXBYTECOUNTREAD:
-		*(uint64_t *)data = B2L_UFS_MAX_READ_BYTES; break;
+		*(uint64_t *)data = B2L_UFS_MAX_IO_BYTES; break;
 	case DKIOCGETMAXSEGMENTCOUNTREAD:
-		*(uint64_t *)data = 1; break;
+		*(uint64_t *)data = B2L_UFS_MAX_IO_BYTES / PAGE_SIZE; break;
+	case DKIOCGETMAXSEGMENTBYTECOUNTREAD:
+	case DKIOCGETMAXSEGMENTBYTECOUNTWRITE:
+	case DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT:
+		*(uint64_t *)data = 0; break;           /* no limit of its own: the memory is copied */
+	case DKIOCGETCOMMANDPOOLSIZE:
+		*(uint32_t *)data = b2l_ufs_transport_queued() ? B2L_IO_THREADS : 1; break;
 	case DKIOCGETMAXBLOCKCOUNTWRITE:
 		*(uint64_t *)data = v->writable ? B2L_UFS_MAX_IO_BYTES / v->sector_size : 0; break;
 	case DKIOCGETMAXBYTECOUNTWRITE:
 		*(uint64_t *)data = v->writable ? B2L_UFS_MAX_IO_BYTES : 0; break;
 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
-		*(uint64_t *)data = v->writable ? 1 : 0; break;
+		*(uint64_t *)data = v->writable ? B2L_UFS_MAX_IO_BYTES / PAGE_SIZE : 0; break;
 	default:
 		/* Unknown controls include all media modification operations. */
 		error = ENOTTY; break;
 	}
-	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	lck_rw_unlock_exclusive(&b2l_ufs_disk_lock);
 	return error;
 }
 
@@ -392,13 +502,13 @@ b2l_ufs_root_device(dev_t *dev)
 {
 	if (!dev) return EINVAL;
 	int error = ENXIO;
-	lck_mtx_lock(&b2l_ufs_disk_lock);
+	lck_rw_lock_shared(&b2l_ufs_disk_lock);
 	if (b2l_block_major >= 0 && b2l_root_index &&
 	    b2l_views[b2l_root_index].ready && b2l_views[b2l_root_index].writable) {
 		*dev = makedev(b2l_block_major, b2l_root_index);
 		error = 0;
 	}
-	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	lck_rw_unlock_shared(&b2l_ufs_disk_lock);
 	return error;
 }
 
@@ -409,24 +519,17 @@ static int b2l_aux_log_read(void *context,uint64_t off,void*out,size_t count)
 {
  struct b2l_ufs_reader*r=context;size_t done=0;
  if(off>r->writable_size||count>r->writable_size-off)return EINVAL;
- lck_mtx_lock(&b2l_ufs_disk_lock);
- int error=b2l_ufs_read_view(r,r->writable_base,r->writable_size,off,count,0,out,&done);
- lck_mtx_unlock(&b2l_ufs_disk_lock);
+ int error=b2l_io(r,r->writable_base,r->writable_size,off,count,0,out,&done);
  return error?error:(done==count?0:EIO);
 }
 static int b2l_aux_log_write(void *context,uint64_t off,const void*in,size_t count)
 {
  struct b2l_ufs_reader*r=context;size_t done=0;
- lck_mtx_lock(&b2l_ufs_disk_lock);
- int error=b2l_ufs_write_view(r,r->writable_base,r->writable_size,off,count,in,&done);
- lck_mtx_unlock(&b2l_ufs_disk_lock);
+ /* (in is only read) */
+ int error=b2l_io(r,r->writable_base,r->writable_size,off,count,1,__DECONST(void *,in),&done);
  return error?error:(done==count?0:EIO);
 }
-static int b2l_aux_log_sync(void *context __unused)
-{
- lck_mtx_lock(&b2l_ufs_disk_lock);int error=b2l_ufs_transport_sync();
- lck_mtx_unlock(&b2l_ufs_disk_lock);return error;
-}
+static int b2l_aux_log_sync(void *context __unused){return b2l_ufs_transport_sync();}
 /* Round 114: the same region from a panic, without locks: whole device blocks inside it and nothing else. */
 static int b2l_aux_log_panic_write(void *context,uint64_t off,const void*in,size_t count)
 {
@@ -444,12 +547,12 @@ static void b2l_start_system_log(void)
  int error=b2l_ufs_capacity(&b2l_reader,&capacity);
  if(!error)error=b2l_ufs_aux_layout(&b2l_partitions,b2l_root_index,b2l_reader.block_size,capacity,&layout);
  if(!error){
-  lck_mtx_lock(&b2l_ufs_disk_lock);
+  lck_rw_lock_exclusive(&b2l_ufs_disk_lock);
   error=b2l_ufs_read_view(&b2l_reader,layout.partition_base,layout.hfs_size,1024,sizeof(first),0,first,&done);
   if(!error&&done!=sizeof(first))error=EIO;
   if(!error)error=b2l_ufs_read_view(&b2l_reader,layout.partition_base,layout.hfs_size,layout.hfs_size-1024,sizeof(last),0,last,&done);
   if(!error&&done!=sizeof(last))error=EIO;
-  lck_mtx_unlock(&b2l_ufs_disk_lock);
+  lck_rw_unlock_exclusive(&b2l_ufs_disk_lock);
  }
  if(!error)error=b2l_ufs_aux_hfs(first,last,layout.hfs_size);
  if(error){printf("B2L LOG: SYSTEM auxiliary layout rejected error=%d\n",error);return;}
@@ -486,9 +589,9 @@ static void b2l_start_native_cache(void)
  if(!error)error=b2l_hfs_find(&b2l_cache_hfs,"b2l-cache.bin",&file);
  if(!error)error=b2l_hfs_cache_view(&b2l_cache_hfs,&file,&b2l_cache_fork,&sink);
  uint8_t vh[512],id[12];size_t done=0;
- if(!error){lck_mtx_lock(&b2l_ufs_disk_lock);
+ if(!error){lck_rw_lock_exclusive(&b2l_ufs_disk_lock);
   error=b2l_ufs_read_view(&b2l_reader,b2l_reader.writable_base,b2l_reader.writable_size,1024,sizeof(vh),0,vh,&done);
-  lck_mtx_unlock(&b2l_ufs_disk_lock);if(!error&&done!=sizeof(vh))error=EIO;
+  lck_rw_unlock_exclusive(&b2l_ufs_disk_lock);if(!error&&done!=sizeof(vh))error=EIO;
  }
  if(error){printf("B2L NCACHE: provisioned file unavailable error=%d; emulation retained\n",error);return;}
  memcpy(id,vh+104,8);memcpy(id+8,vh+16,4);
@@ -535,18 +638,19 @@ b2l_ufs_disk_init(void)
 		printf("B2L UFS: device node failed error=%d\n", error); return;
 	}
 	printf("B2L UFS: /dev/b2lufs0 and /dev/rb2lufs0 ready (read-only)\n");
-	lck_mtx_lock(&b2l_ufs_disk_lock);
+	lck_rw_lock_exclusive(&b2l_ufs_disk_lock);
 	error = b2l_gpt_read(&b2l_reader, &b2l_partitions);
-	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	lck_rw_unlock_exclusive(&b2l_ufs_disk_lock);
 	if (error) {
 		printf("B2L UFS: GPT validation failed error=%d; no partition nodes\n", error);
 		return;
 	}
 	printf("B2L UFS: primary+backup GPT CRC verified entries=%u partitions=%u\n",
 	    b2l_partitions.entry_count, b2l_partitions.partition_count);
-	lck_mtx_lock(&b2l_ufs_disk_lock);
+	lck_rw_lock_exclusive(&b2l_ufs_disk_lock);
 	b2l_probe_selected();
-	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	lck_rw_unlock_exclusive(&b2l_ufs_disk_lock);
+	b2l_io_start();
 	b2l_start_system_log();
 	b2l_start_native_cache();
 	for (unsigned i = 0; i < b2l_partitions.partition_count; i++) {

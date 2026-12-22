@@ -8,6 +8,10 @@
 #include <sys/errno.h>
 #include <kern/locks.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
@@ -20,6 +24,7 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t,vm_size_t);
 extern ppnum_t pmap_find_phys(pmap_t,addr64_t);
+extern kern_return_t b2l_spi_attach(unsigned intid,int (*handler)(void *context,unsigned intid),void *context);
 static LCK_GRP_DECLARE(b2l_ufs_group,"b2l_ufs_transport");
 static LCK_MTX_DECLARE(b2l_ufs_mutex,&b2l_ufs_group);
 static struct {
@@ -28,9 +33,11 @@ static struct {
     struct b2l_ufs_io io;
     struct b2l_ufs_geometry geometry;
     int initialized,error,poisoned,write_reported;
+    uint32_t slot,tag; /* the polled path's: 0 and 0, or the panic's */
 } host;
-/* Round 114. in_use: a thread holds the mutex and uses the one DMA buffer. panicked: the first panic owns the
- * transport (b2l_ufs_transport_panic_write below); every other thread that comes for it waits here for good. */
+/* Round 114. in_use: a thread holds the mutex and uses the one DMA buffer; with the queue, threads about to ring a
+ * doorbell. panicked: the first panic owns the transport (b2l_ufs_transport_panic_write below); every other thread
+ * that comes for it waits here for good. */
 static uint32_t host_in_use,host_panicked;
 static void host_lock(void)
 {
@@ -59,12 +66,28 @@ static uint64_t native_clock(void *unused)
 { (void)unused;return mach_absolute_time(); }
 static void native_pause(void *unused)
 { (void)unused;delay(1); }
+static vm_offset_t polled_utrd(void)
+{ return host.dma+B2L_UFS_UTRL_OFFSET+host.tag*sizeof(struct b2l_ufs_utrd); }
+static vm_offset_t polled_ucd(void)
+{ return host.dma+B2L_UFS_UCD_OFFSET+host.slot*B2L_UFS_UCD_STRIDE; }
+static vm_offset_t polled_data(void)
+{ return host.dma+B2L_UFS_DATA_OFFSET+host.slot*B2L_UFS_SLOT_BYTES; }
 static void native_sync(void *unused,int completed)
 {
     (void)unused;
-    /* No dirty CPU accesses to these lines between the two synchronizations. */
-    if(completed)FlushPoC_DcacheRegion(host.dma,B2L_UFS_DMA_SIZE);
-    else CleanPoC_DcacheRegion(host.dma,B2L_UFS_DMA_SIZE);
+    /* No dirty CPU accesses to these lines between the two synchronizations.
+     * The polled path's slot only: its place in the list, command and data. */
+    const vm_offset_t tr=polled_utrd(),ucd=polled_ucd(),data=polled_data();
+    const uint32_t bytes=host.slot==B2L_UFS_PANIC_SLOT?B2L_UFS_PANIC_BYTES:B2L_UFS_SLOT_BYTES;
+    if(completed) {
+        FlushPoC_DcacheRegion(tr,sizeof(struct b2l_ufs_utrd));
+        FlushPoC_DcacheRegion(ucd,B2L_UFS_UCD_STRIDE);
+        FlushPoC_DcacheRegion(data,bytes);
+    } else {
+        CleanPoC_DcacheRegion(tr,sizeof(struct b2l_ufs_utrd));
+        CleanPoC_DcacheRegion(ucd,B2L_UFS_UCD_STRIDE);
+        CleanPoC_DcacheRegion(data,bytes);
+    }
     __builtin_arm_dsb(0xf);
 }
 static int to_errno(int error)
@@ -77,19 +100,22 @@ static int to_errno(int error)
     default:return EIO;
     }
 }
+/* One command, polled: the start of the driver, everything when the queue is
+ * off, and in a slot of its own a panic. */
 static int command(const uint8_t cdb[16],uint32_t bytes,const void *data_out)
 {
-    struct b2l_ufs_utrd *tr=(void *)(host.dma+B2L_UFS_UTRL_OFFSET);
-    struct b2l_ufs_ucd *ucd=(void *)(host.dma+B2L_UFS_UCD_OFFSET);
+    struct b2l_ufs_utrd *tr=(void *)polled_utrd();
+    struct b2l_ufs_ucd *ucd=(void *)polled_ucd();
     int error;
     if(host.poisoned)return B2L_UFS_IO_ERROR;
-    error=b2l_ufs_build_command(tr,ucd,host.dma_pa+B2L_UFS_UCD_OFFSET,
-        host.dma_pa+B2L_UFS_DATA_OFFSET,(uint8_t)host.geometry.lun,0,cdb,bytes,data_out!=NULL);
+    if(host.slot==B2L_UFS_PANIC_SLOT && bytes>B2L_UFS_PANIC_BYTES)return B2L_UFS_BAD_ARGUMENT;
+    error=b2l_ufs_build_command(tr,ucd,host.dma_pa+(polled_ucd()-host.dma),
+        host.dma_pa+(polled_data()-host.dma),(uint8_t)host.geometry.lun,(uint8_t)host.tag,cdb,bytes,data_out!=NULL);
     if(error)return error;
-    if(data_out)memcpy((void *)(host.dma+B2L_UFS_DATA_OFFSET),data_out,bytes);
-    else b2l_ufs_zero((void *)(host.dma+B2L_UFS_DATA_OFFSET),bytes);
+    if(data_out)memcpy((void *)polled_data(),data_out,bytes);
+    else b2l_ufs_zero((void *)polled_data(),bytes);
     vs_write(0x40,0xffffffffU); /* SCSI nexus, preserving existing vendor format. */
-    error=b2l_ufs_execute(&host.io,tr,ucd,(uint8_t)host.geometry.lun,0);
+    error=b2l_ufs_execute(&host.io,tr,ucd,(uint8_t)host.geometry.lun,(uint8_t)host.tag);
     if(error) {
         uint32_t status=native_read(NULL,0x20);
         /* An unfinished transaction may still DMA. Keep its permanent memory
@@ -153,7 +179,8 @@ static int takeover(void)
     native_write(NULL,0x24,0); /* Disable controller interrupts, poll completion. */
     native_write(NULL,0x60,0);native_write(NULL,0x80,0);
     if(wait_run_bit(0x60,0) || wait_run_bit(0x80,0))return ETIMEDOUT;
-    bzero((void *)host.dma,B2L_UFS_DMA_SIZE);native_sync(NULL,0);
+    bzero((void *)host.dma,B2L_UFS_DMA_SIZE);
+    CleanPoC_DcacheRegion(host.dma,B2L_UFS_DMA_SIZE);__builtin_arm_dsb(0xf);
     native_write(NULL,0x50,(uint32_t)list);native_write(NULL,0x54,(uint32_t)(list>>32));
     native_write(NULL,0x70,(uint32_t)task);native_write(NULL,0x74,(uint32_t)(task>>32));
     native_write(NULL,0x60,1); /* Task management remains stopped; never used. */
@@ -163,6 +190,9 @@ static int takeover(void)
         native_read(NULL,0x74)!=(uint32_t)(task>>32))return EIO;
     return 0;
 }
+#include "b2l_ufs_queue.h"
+int b2l_ufs_transport_queued(void)
+{ return (int)__atomic_load_n(&queue.on,__ATOMIC_ACQUIRE); }
 int b2l_ufs_transport_init(struct b2l_ufs_geometry *out)
 {
     DTEntry chosen;
@@ -212,26 +242,42 @@ int b2l_ufs_transport_init(struct b2l_ufs_geometry *out)
     error=takeover();if(!error)error=geometry();
     if(!error)printf("B2L UFS: native LUN %u block=%u capacity=%llu blocks; writes restricted by SYSTEM adapter\n",
         host.geometry.lun,host.geometry.block_size,host.geometry.block_count);
+    if(!error)queue_start();
 done:
     host.error=error;
     if(!error)*out=host.geometry;
     lck_mtx_unlock(&b2l_ufs_mutex);
     return error;
 }
+/* The old path's piece of a request: what one command carries. */
+static uint32_t piece(uint32_t blocks)
+{
+    const uint32_t most=B2L_UFS_SLOT_BYTES/host.geometry.block_size;
+    return blocks<most?blocks:most;
+}
 int b2l_ufs_transport_read(uint64_t lba,uint32_t blocks,void *out)
 {
     uint8_t cdb[16]={0};
+    uint8_t *to=out;
     int error;
+    if(b2l_ufs_transport_queued()) {
+        if(host.poisoned)return ENXIO;
+        if(b2l_ufs_transfer_bounds(&host.geometry,lba,blocks,out))return EINVAL;
+        return queue_transfer(lba,blocks,out,NULL);
+    }
     host_lock();
     if(!host.initialized || host.error || host.poisoned) { error=ENXIO;goto done; }
     if(b2l_ufs_transfer_bounds(&host.geometry,lba,blocks,out)) {
         error=EINVAL;goto done;
     }
-    if(!blocks) { error=0;goto done; }
-    error=to_errno(b2l_ufs_rw_cdb(cdb,lba,blocks,0));if(error)goto done;
-    uint32_t bytes=blocks*host.geometry.block_size;
-    error=to_errno(command(cdb,bytes,NULL));
-    if(!error)memcpy(out,(void *)(host.dma+B2L_UFS_DATA_OFFSET),bytes);
+    error=0;
+    while(blocks && !error) {
+        const uint32_t n=piece(blocks),bytes=n*host.geometry.block_size;
+        error=to_errno(b2l_ufs_rw_cdb(cdb,lba,n,0));if(error)break;
+        error=to_errno(command(cdb,bytes,NULL));if(error)break;
+        memcpy(to,(void *)(host.dma+B2L_UFS_DATA_OFFSET),bytes);
+        lba+=n;blocks-=n;to+=bytes;
+    }
 done:
     host_unlock();return error;
 }
@@ -249,15 +295,26 @@ int b2l_ufs_transport_write(uint64_t lba,uint32_t blocks,const void *in)
     return EROFS;
 #else
     uint8_t cdb[16];
+    const uint8_t *from=in;
     int error;
+    if(b2l_ufs_transport_queued()) {
+        if(host.poisoned)return ENXIO;
+        if(b2l_ufs_transfer_bounds(&host.geometry,lba,blocks,in))return EINVAL;
+        return queue_transfer(lba,blocks,NULL,in);
+    }
     host_lock();
     if(!host.initialized || host.error || host.poisoned) { error=ENXIO;goto done; }
     if(b2l_ufs_transfer_bounds(&host.geometry,lba,blocks,in)) { error=EINVAL;goto done; }
     if(!blocks) { error=0;goto done; }
-    error=to_errno(b2l_ufs_rw_cdb(cdb,lba,blocks,1));if(error)goto done;
-    error=to_errno(command(cdb,blocks*host.geometry.block_size,in));
-    /* DPOFUA has not been probed. Use an actual flush after every write,
-     * rather than assuming FUA support or claiming cached writes are durable. */
+    error=0;
+    while(blocks && !error) {
+        const uint32_t n=piece(blocks),bytes=n*host.geometry.block_size;
+        error=to_errno(b2l_ufs_rw_cdb(cdb,lba,n,1));if(error)break;
+        error=to_errno(command(cdb,bytes,from));
+        lba+=n;blocks-=n;from+=bytes;
+    }
+    /* DPOFUA has not been probed. Without the queue there is an actual flush
+     * after every write, as there always was. */
     if(!error)error=sync_locked();
     if(!error && !host.write_reported) {
         host.write_reported=1;
@@ -270,6 +327,7 @@ done:
 int b2l_ufs_transport_sync(void)
 {
     int error;
+    if(b2l_ufs_transport_queued())return host.poisoned?ENXIO:queue_flush();
     host_lock();
     if(!host.initialized || host.error || host.poisoned)error=ENXIO;
     else error=sync_locked();
@@ -278,7 +336,9 @@ int b2l_ufs_transport_sync(void)
 /*
  * Round 114: from a panic (arm64/b2l_early.c), with interrupts off and the other CPUs perhaps still running. No lock
  * is taken and nothing is printed. A transfer under way on another CPU is given a second to end; a thread that was
- * stopped with the mutex held never will, and then only an idle controller is used. Polled, as every command here.
+ * stopped with the mutex held never will, and then only an idle controller is used. Polled. With the queue, commands
+ * given before the panic are the controller's to end: they are waited for (one of them may be the log's own, writing
+ * the block that is about to be written again), its interrupt is shut, and this uses a slot nobody else ever has.
  * The caller writes whole blocks of the log's own region and nothing else (b2l_ufs_disk.c).
  */
 int b2l_ufs_transport_panic_write(uint64_t lba,uint32_t blocks,const void *in)
@@ -292,6 +352,11 @@ int b2l_ufs_transport_panic_write(uint64_t lba,uint32_t blocks,const void *in)
     __atomic_store_n(&host_panicked,1,__ATOMIC_SEQ_CST);
     if(!host.initialized || host.error || host.poisoned)return ENXIO;
     for(unsigned ms=0;ms<1000 && __atomic_load_n(&host_in_use,__ATOMIC_SEQ_CST);ms++)delay(1000);
+    if(b2l_ufs_transport_queued()) {
+        native_write(NULL,0x24,0);
+        host.slot=B2L_UFS_PANIC_SLOT;host.tag=B2L_UFS_PANIC_TAG;
+        for(unsigned ms=0;ms<1000 && native_read(NULL,0x58)!=0;ms++)delay(1000);
+    }
     if(native_read(NULL,0x58)!=0)return EBUSY;
     if(!blocks || b2l_ufs_transfer_bounds(&host.geometry,lba,blocks,in))return EINVAL;
     error=to_errno(b2l_ufs_rw_cdb(cdb,lba,blocks,1));if(error)return error;

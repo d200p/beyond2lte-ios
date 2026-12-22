@@ -47,12 +47,19 @@ static int printed;
 static uint64_t clock_now;
 static uint64_t native_clock(void *u) { (void)u; return clock_now++; }
 static void native_pause(void *u) { (void)u; }
-static void native_sync(void *u, int completed) { (void)u; (void)completed; }
 static uint32_t native_read(void *u, uint32_t offset) { (void)u; return offset == 0x58 ? doorbell : 0; }
 static void vs_write(uint32_t offset, uint32_t value) { (void)offset; (void)value; }
 static void run_command(void);
+#define CleanPoC_DcacheRegion(at, n) ((void)(at), (void)(n))
+#define FlushPoC_DcacheRegion(at, n) ((void)(at), (void)(n))
+#define __builtin_arm_dsb(x) ((void)0)
+static int queued;
+int b2l_ufs_transport_queued(void) { return queued; }
+static int queue_flush(void) { return EIO; }
+static int queue_transfer(uint64_t lba, uint32_t blocks, uint8_t *out, const uint8_t *in)
+{ (void)lba; (void)blocks; (void)out; (void)in; return EIO; }
 static void native_write(void *u, uint32_t offset, uint32_t value)
-{ (void)u; if (offset == 0x58 && value == 1) run_command(); }
+{ (void)u; if (offset == 0x58) { assert(value == 1); run_command(); } }
 '''
 RUN = r'''
 static void run_command(void)
@@ -174,12 +181,14 @@ def main():
     log = (ARM / 'b2l_persistent_log.c').read_text()
     state = between(transport, 'static struct {', 'static uint32_t native_read(')
     commands = between(transport, 'static int to_errno(', 'static int geometry(')
-    rest = transport[transport.index('static int sync_locked('):transport.rindex('#endif')]
+    rest = between(transport, '/* The old path\'s piece of a request', 'int b2l_ufs_transport_read(') + \
+        transport[transport.index('static int sync_locked('):transport.rindex('#endif')]
+    memory = between(transport, 'static vm_offset_t polled_utrd(', 'static int to_errno(')
     panic = log[log.index('static struct b2l_log_sink panic_sink;'):]
     protocol = (DEV / 'b2l_ufs_protocol.h').read_text().replace('#include "b2l_ufs_transport.h"',
                                                               (DEV / 'b2l_ufs_transport.h').read_text())
     core = (ARM / 'b2l_log_core.c').read_text().replace('#include "b2l_log_core.h"', (ARM / 'b2l_log_core.h').read_text())
-    source = PRE + protocol + core + DISK + state + commands + rest + RUN + POST.replace('PANIC_LOG', panic)
+    source = PRE + protocol + core + DISK + state + memory + commands + rest + RUN + POST.replace('PANIC_LOG', panic)
     with tempfile.TemporaryDirectory(prefix='b2l-panic-log-') as temporary:
         path, binary = Path(temporary) / 'test.c', Path(temporary) / 'test'
         path.write_text(source)

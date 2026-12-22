@@ -6,8 +6,8 @@
 #else
 #include <stdint.h>
 #endif
-#define B2L_UFS_MAX_TRANSFER_BYTES 65536U
-#define B2L_UFS_MAX_READ_BYTES B2L_UFS_MAX_TRANSFER_BYTES
+/* One request of the adapter's; the transport cuts it into commands. */
+#define B2L_UFS_MAX_TRANSFER_BYTES 524288U
 struct b2l_ufs_geometry {
     uint64_t block_count;
     uint32_t block_size;
@@ -18,9 +18,22 @@ struct b2l_ufs_geometry {
  * extent before every write; no whole-LU or other-partition writes are allowed. */
 int b2l_ufs_transport_init(struct b2l_ufs_geometry *out);
 int b2l_ufs_transport_read(uint64_t lba, uint32_t blocks, void *out);
-/* A successful write includes a successful device SYNCHRONIZE CACHE command. */
+/* Round 140: a write that has succeeded is in the device, perhaps only in its cache. It is on the flash after the next
+ * b2l_ufs_transport_sync, or by itself about half a second later (b2l_ufs_queue.h). */
 int b2l_ufs_transport_write(uint64_t lba, uint32_t blocks, const void *in);
 int b2l_ufs_transport_sync(void);
+/* More than one command at a time: requests may come from several threads at once and be told apart. */
+int b2l_ufs_transport_queued(void);
+enum {
+    B2L_UFS_PERF_READS, B2L_UFS_PERF_READ_BYTES, B2L_UFS_PERF_READ_TICKS,
+    B2L_UFS_PERF_WRITES, B2L_UFS_PERF_WRITE_BYTES, B2L_UFS_PERF_WRITE_TICKS,
+    B2L_UFS_PERF_FLUSHES, B2L_UFS_PERF_FLUSH_TICKS, B2L_UFS_PERF_FLUSHES_SPARED,
+    B2L_UFS_PERF_SLOT_WAITS, B2L_UFS_PERF_SLOT_WAIT_TICKS,
+    B2L_UFS_PERF_IRQS, B2L_UFS_PERF_MISSED, B2L_UFS_PERF_ERRORS,
+    B2L_UFS_PERF_READ_MAX, B2L_UFS_PERF_WRITE_MAX, B2L_UFS_PERF_FLUSH_MAX, B2L_UFS_PERF_DEPTH_MAX,
+    B2L_UFS_PERF_COUNT
+};
+void b2l_ufs_transport_perf(uint64_t out[B2L_UFS_PERF_COUNT]);
 /* From a panic only: no lock, no print, polled. The first call closes the transport to every other thread for good.
  * The caller enforces the log region's bounds. A write is durable only after b2l_ufs_transport_panic_sync. */
 int b2l_ufs_transport_panic_write(uint64_t lba, uint32_t blocks, const void *in);

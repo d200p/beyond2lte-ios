@@ -50,7 +50,8 @@ unsigned b2l_cpu_load_each(uint64_t*busy,uint64_t*idle,unsigned slots)
 static struct b2l_log_ring console_ring;
 extern void b2l_fb_swap_snapshot(uint64_t out[7]);
 extern void b2l_fb_pace_snapshot(uint64_t out[6]); /* B2LFramebuffer.cpp, b2l_pace.h */
-extern bool b2l_fb_flip_snapshot(uint64_t out[3]); /* the same, b2l_flip.h */
+extern bool b2l_fb_flip_snapshot(uint64_t out[4]); /* the same, b2l_flip.h */
+extern void b2l_ufs_disk_perf(uint64_t out[21]); /* bsd/dev/b2l_ufs_disk.h */
 extern void b2l_acpm_dvfs_snapshot(int32_t temps[4], uint32_t sent_khz[3]);
 extern void b2l_iokit_busy_report(void);
 struct proc;
@@ -289,7 +290,7 @@ static void b2l_pcs_report(void)
 #define B2L_STK_SHOW    30u
 #define B2L_STK_MS      20u
 #define B2L_STK_VA_MASK 0x0000ffffffffffffull   /* drops pointer-authentication bits */
-struct b2l_stack { uint64_t f[B2L_STK_DEPTH]; uint32_t depth, count; };
+struct b2l_stack { uint64_t f[B2L_STK_DEPTH]; uint32_t depth, count, first; /* first: ms, a launch's */ };
 static struct b2l_stack b2l_stacks[B2L_STK_SLOTS];
 static uint32_t b2l_stack_used;
 
@@ -314,6 +315,8 @@ static task_t b2l_stack_find(const char *app, size_t size)
 #define B2L_STK_NAME 64                         /* MAXTHREADNAMESIZE */
 static char b2l_stack_want[B2L_STK_NAME];       /* b2l_stack_thread: a part of the name */
 static bool b2l_stack_matched;                  /* the last sample's thread had it */
+static bool b2l_stack_waited;                   /* the last sample's thread was waiting for something */
+static bool b2l_stack_times;                    /* the report says when each stack was first seen */
 
 static bool b2l_stack_name_has(const char *name, const char *part)
 {
@@ -350,6 +353,7 @@ static unsigned b2l_stack_sample(task_t task, uint64_t *f)
     b2l_stack_matched = matched;
     if (thread == THREAD_NULL) return 0;
     uint64_t pc = 0, lr = 0, fp = 0;
+    b2l_stack_waited = (thread->state & TH_WAIT) != 0;
     thread_mtx_lock(thread);
     if (thread->active) {
         thread_hold(thread);
@@ -412,6 +416,8 @@ static void b2l_stack_report(task_t task, const char *app, uint32_t samples, uin
         for (unsigned d0 = 0; d0 < b2l_stacks[best].depth; d0 += 12) {
             char line[256];
             int used = d0 == 0 ?
+                b2l_stack_times ?
+                snprintf(line, sizeof(line), "B2L STACK: #%u n=%u t=%u f=", rank, b2l_stacks[best].count, b2l_stacks[best].first) :
                 snprintf(line, sizeof(line), "B2L STACK: #%u n=%u f=", rank, b2l_stacks[best].count) :
                 snprintf(line, sizeof(line), "B2L STACK: #%u+ f=", rank);
             for (unsigned d = d0; d < d0 + 12 && d < b2l_stacks[best].depth && used > 0 &&
@@ -420,6 +426,133 @@ static void b2l_stack_report(task_t task, const char *app, uint32_t samples, uin
             b2l_early_trace("%s\n", line);
         }
     }
+}
+
+/* One more of this stack; false when the table is full. */
+static bool b2l_stack_count(const uint64_t *f, unsigned depth, uint32_t ms)
+{
+    unsigned slot = B2L_STK_SLOTS;
+    for (unsigned i = 0; i < b2l_stack_used; i++) {
+        if (b2l_stacks[i].depth == depth && !memcmp(b2l_stacks[i].f, f, depth * sizeof(f[0]))) { slot = i; break; }
+    }
+    if (slot == B2L_STK_SLOTS) {
+        if (b2l_stack_used == B2L_STK_SLOTS) return false;
+        slot = b2l_stack_used++;
+        memcpy(b2l_stacks[slot].f, f, depth * sizeof(f[0]));
+        b2l_stacks[slot].depth = depth;
+        b2l_stacks[slot].count = 0;
+        b2l_stacks[slot].first = ms;
+    }
+    b2l_stacks[slot].count++;
+    return true;
+}
+
+/*
+ * Round 140: launch [on | off] on the USB console. What the main thread of an
+ * app does in the first three seconds after it starts, with the sampler above
+ * every 10 ms, and what the disk read in that time: opening an app that is not
+ * in memory takes 1.2 to 2.3 s on this phone (boot 143), most of it inside the
+ * app, and nothing else says where. Off, and with no thread, until it is asked
+ * for; one app at a time, one that starts meanwhile is not followed.
+ *   B2L LAUNCH: NAME: N samples in T ms, W waiting; disk: R reads, K KB, D ms
+ *   B2L STACK: ... as above, with t= the time each was first seen
+ */
+#define B2L_LAUNCH_MS   3000u
+#define B2L_LAUNCH_STEP 10u
+static bool b2l_launch_on, b2l_launch_made;
+static uint32_t b2l_launch_busy;                /* 1: a name is there to follow */
+static char b2l_launch_name[32];                /* the program's file name, cut as proc_name_address has it */
+
+static task_t b2l_launch_find(void)
+{
+    task_t task, found = TASK_NULL;
+    lck_mtx_lock(&tasks_threads_lock);
+    queue_iterate(&tasks, task, task_t, tasks) {
+        if (task == kernel_task) continue;
+        void *p = get_bsdtask_info(task);
+        const char *name = p ? proc_name_address((struct proc *)p) : NULL;
+        /* The last one: an older copy of the same app may still be on its way out. */
+        if (name != NULL && strncmp(name, b2l_launch_name, sizeof(b2l_launch_name) - 1) == 0) found = task;
+    }
+    if (found != TASK_NULL) task_reference(found);
+    lck_mtx_unlock(&tasks_threads_lock);
+    return found;
+}
+
+static uint64_t b2l_launch_since(uint64_t from)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
+    return ns / NSEC_PER_MSEC;
+}
+
+static void b2l_launch_thread(void *arg __unused, wait_result_t result __unused)
+{
+    for (;;) {
+        if (__atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) == 0) {
+            delay_for_interval(20, NSEC_PER_MSEC);
+            continue;
+        }
+        const uint64_t began = mach_absolute_time();
+        uint64_t before[21], after[21], ms = 0;
+        uint32_t samples = 0, waits = 0, lost = 0, misses = 0;
+        task_t task = TASK_NULL;
+        b2l_ufs_disk_perf(before);
+        b2l_stack_used = 0;
+        while ((ms = b2l_launch_since(began)) < B2L_LAUNCH_MS) {
+            if (task == TASK_NULL) task = b2l_launch_find();
+            if (task != TASK_NULL) {
+                uint64_t f[B2L_STK_DEPTH];
+                unsigned depth = b2l_stack_sample(task, f);
+                if (depth == 0) {
+                    misses++;
+                } else {
+                    samples++;
+                    waits += b2l_stack_waited;
+                    if (!b2l_stack_count(f, depth, (uint32_t)ms)) lost++;
+                }
+            }
+            delay_for_interval(B2L_LAUNCH_STEP, NSEC_PER_MSEC);
+        }
+        b2l_ufs_disk_perf(after);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(after[2] - before[2], &ns);
+        b2l_early_trace("B2L LAUNCH: %s: %u samples in %llu ms, %u waiting; disk: %llu reads, %llu KB, %llu ms\n",
+            b2l_launch_name, samples, ms, waits, after[0] - before[0], (after[1] - before[1]) >> 10, ns / NSEC_PER_MSEC);
+        b2l_stack_times = true;
+        b2l_stack_report(task, b2l_launch_name, samples, lost, misses);
+        if (task != TASK_NULL) task_deallocate(task);
+        __atomic_store_n(&b2l_launch_busy, 0, __ATOMIC_RELEASE);
+    }
+}
+
+/* bsd/kern/b2l_exec_gpu_ui.h: an app is about to start. */
+void b2l_launch_starts(const char *path);
+void b2l_launch_starts(const char *path)
+{
+    if (!b2l_launch_on || __atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) != 0) return;
+    const char *name = path;
+    for (const char *c = path; *c; c++)
+        if (*c == '/') name = c + 1;
+    strlcpy(b2l_launch_name, name, sizeof(b2l_launch_name));
+    __atomic_store_n(&b2l_launch_busy, 1, __ATOMIC_RELEASE);
+}
+
+/* The console's: 1 on, 0 off, -1 only to know. It says what it is now; the table is one, so not with b2l_stack=1. */
+int b2l_launch_set(int on);
+int b2l_launch_set(int on)
+{
+    int stacks = 0;
+    (void)PE_parse_boot_argn("b2l_stack", &stacks, sizeof(stacks));
+    if (on == 1 && !stacks && !b2l_launch_made) {
+        thread_t thread;
+        if (kernel_thread_start(b2l_launch_thread, NULL, &thread) == KERN_SUCCESS) {
+            thread_deallocate(thread);
+            b2l_launch_made = true;
+        }
+    }
+    if (on >= 0) b2l_launch_on = on == 1 && b2l_launch_made;
+    return b2l_launch_on;
 }
 
 static void b2l_stack_thread(void *arg __unused, wait_result_t result __unused)
@@ -445,17 +578,7 @@ static void b2l_stack_thread(void *arg __unused, wait_result_t result __unused)
                 misses++;
             } else {
                 samples++;
-                unsigned slot = B2L_STK_SLOTS;
-                for (unsigned i = 0; i < b2l_stack_used; i++) {
-                    if (b2l_stacks[i].depth == depth && !memcmp(b2l_stacks[i].f, f, depth * sizeof(f[0]))) { slot = i; break; }
-                }
-                if (slot == B2L_STK_SLOTS && b2l_stack_used < B2L_STK_SLOTS) {
-                    slot = b2l_stack_used++;
-                    memcpy(b2l_stacks[slot].f, f, depth * sizeof(f[0]));
-                    b2l_stacks[slot].depth = depth;
-                    b2l_stacks[slot].count = 0;
-                }
-                if (slot == B2L_STK_SLOTS) lost++; else b2l_stacks[slot].count++;
+                if (!b2l_stack_count(f, depth, 0)) lost++;
             }
         }
         uint64_t ns = 0;
@@ -504,6 +627,18 @@ void b2l_log_append(char c){b2l_log_ring_append(&console_ring,(uint8_t)c);}
 void b2l_log_append_bytes(const void*p,size_t n){b2l_log_ring_append_bytes(&console_ring,p,n);}
 uint64_t b2l_log_console_end(void){return b2l_log_ring_end(&console_ring);}
 int b2l_log_console_read(uint64_t position,uint8_t*byte){return b2l_log_ring_read(&console_ring,position,byte);}
+/* Round 140: how the disk serves (b2l_ufs_queue.h). Counts since the start; the longest ones since the last line. */
+static uint64_t b2l_ufs_us(uint64_t ticks){uint64_t ns=0;absolutetime_to_nanoseconds(ticks,&ns);return ns/1000;}
+static void b2l_ufs_report(void)
+{
+    uint64_t p[21];b2l_ufs_disk_perf(p);
+    if(!p[0])return;        /* the queue is off */
+    b2l_early_trace("B2L UFS PERF: %llu reads, %llu MB, %llu us each, longest %llu; %llu writes, %llu MB, %llu us, longest %llu; %llu flushes, %llu us, longest %llu, %llu not needed\n",
+        p[0],p[1]>>20,b2l_ufs_us(p[2])/p[0],b2l_ufs_us(p[14]),p[3],p[4]>>20,p[3]?b2l_ufs_us(p[5])/p[3]:0,b2l_ufs_us(p[15]),
+        p[6],p[6]?b2l_ufs_us(p[7])/p[6]:0,b2l_ufs_us(p[16]),p[8]);
+    b2l_early_trace("B2L UFS PERF: %llu commands at once at most; %llu waits for a slot (%llu ms); %llu requests handed to a thread (%llu found the list full), %llu began or ended inside a block; %llu interrupts, %llu ends without one, %llu errors\n",
+        p[17],p[9],b2l_ufs_us(p[10])/1000,p[18],p[19],p[20],p[11],p[12],p[13]);
+}
 static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
 {
     unsigned reports=0,ticks=0;
@@ -546,9 +681,10 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             uint64_t pace[6];b2l_fb_pace_snapshot(pace);
             if(pace[4]>=500)b2l_early_trace("B2L FRAMES: while something moved (%llu ms): %llu.%llu pictures a second; %llu on time, %llu a refresh late, %llu two or three, %llu more\n",
                 pace[4],pace[5]/10,pace[5]%10,pace[0],pace[1],pace[2],pace[3]);
-            uint64_t flips[3];
-            if(b2l_fb_flip_snapshot(flips)&&flips[0])b2l_early_trace("B2L FRAMES: %llu pictures shown whole, %llu never seen (the next one was ready first); %llu refreshes of the panel\n",
-                flips[0]-(flips[1]<flips[0]?flips[1]:flips[0]),flips[1],flips[2]);
+            uint64_t flips[4];
+            if(b2l_fb_flip_snapshot(flips)&&flips[0])b2l_early_trace("B2L FRAMES: %llu pictures shown whole, %llu never seen (the next one was ready first), %llu queued for a refresh; %llu refreshes of the panel\n",
+                flips[0]-(flips[1]<flips[0]?flips[1]:flips[0]),flips[1],flips[2],flips[3]);
+            b2l_ufs_report();
             b2l_iokit_busy_report();
             b2l_cputop_report();
             b2l_pcs_report();

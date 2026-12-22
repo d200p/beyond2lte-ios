@@ -100,6 +100,13 @@ int b2l_kbd_is_ready(void);
 int b2l_kbd_is_ready(void) { return library; }
 void b2l_kbd_set(int on);
 void b2l_kbd_set(int on) { library = on; }
+static int flip = 2, touch = 240, launch;
+const char *b2l_fb_flip_set(int mode);
+const char *b2l_fb_flip_set(int mode) { static const char *const n[] = { "one picture", "the newest", "a queue" }; if (mode >= 0) flip = mode; return n[flip]; }
+unsigned b2l_touch_hz_set(int hz);
+unsigned b2l_touch_hz_set(int hz) { if (hz >= 0) touch = hz; return (unsigned)touch; }
+int b2l_launch_set(int on);
+int b2l_launch_set(int on) { if (on >= 0) launch = on; return launch; }
 char b2l_metal_apps[160];                                       /* patch 0077's, in kern_sysctl.c */
 static int proc_pid(proc_t p) { return (int)(uintptr_t)p; }
 static int proc_ppid(proc_t p) { return p ? 1 : 0; }
@@ -477,6 +484,26 @@ int main(void)
 	assert(library == 0 && said("library: not in the apps"));
 	type("library on\r");
 	assert(library == 1);
+	type("metal -com.apple.WebKit.GPU\r");
+	assert(strcmp(b2l_metal_apps, "-com.apple.WebKit.GPU") == 0);
+	type("metal off\r");
+	type("flip\r"); type("flip two\r");
+	assert(flip == 2);
+	type("flip one\r");
+	assert(flip == 0 && said("flip: one picture"));
+	type("flip queue\r");
+	type("touch\r"); type("touch 59\r"); type("touch 1001\r"); type("touch 12x\r"); type("touch 99999999999999999999\r");
+	assert(flip == 2 && touch == 240);
+	type("touch 120\r");
+	assert(touch == 120);
+	type("touch raw\r");
+	assert(touch == 0 && said("as the panel's reports come"));
+	type("launch\r"); type("launch x\r");
+	assert(!launch && said("launch [on | off]"));
+	type("launch on\r");
+	assert(launch == 1 && said("followed for 3 s"));
+	type("launch off\r");
+	assert(!launch);
 	type("recovery\r");
 	assert(recoveries == 1);
 

@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""Round 140: the disk's commands side by side. The whole of b2l_ufs_transport.c and b2l_ufs_queue.h, with threads,
+against a controller that has its own view of memory: it sees what was cleaned and nothing else, the processor sees what
+was invalidated and nothing else, commands end out of order, and the device's cache is lost unless it was flushed."""
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+DEV = ROOT / 'xnu-overlay/bsd/dev'
+
+PRE = r'''
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sched.h>
+#define yield() sched_yield()
+#define B2L_DIAGNOSTIC_READ_ONLY 0
+typedef uintptr_t vm_offset_t;
+typedef uint64_t ppnum_t, addr64_t;
+typedef void *event_t, *DTEntry, *thread_call_param_t;
+typedef int wait_result_t, kern_return_t;
+#define THREAD_AWAKENED 0
+#define THREAD_TIMED_OUT 1
+#define THREAD_NOT_WAITING 10
+#define THREAD_WAITING (-1)
+#define THREAD_UNINT 0
+#define THREAD_CONTINUE_NULL 0
+#define TIMEOUT_URGENCY_SYS_CRITICAL 1
+#define LCK_SLEEP_DEFAULT 0
+#define KERN_SUCCESS 0
+#define kSuccess 0
+#define NSEC_PER_USEC 1000ull
+#define NSEC_PER_MSEC 1000000ull
+#define NSEC_PER_SEC 1000000000ull
+#define PAGE_SIZE 16384
+#define PAGE_MASK (PAGE_SIZE - 1)
+#define ptoa_64(x) ((uint64_t)(x) * PAGE_SIZE)
+#define KMA_DATA 1
+#define KMA_ZERO 2
+#define KMA_PERMANENT 4
+#define VM_KERN_MEMORY_IOKIT 1
+#define __builtin_arm_dsb(x) __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define LCK_GRP_DECLARE(g, n) int g
+#define LCK_MTX_DECLARE(m, g) pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER
+#define lck_mtx_lock(m) pthread_mutex_lock(m)
+#define lck_mtx_unlock(m) pthread_mutex_unlock(m)
+#ifndef bzero
+#define bzero(p, n) memset((p), 0, (n))
+#endif
+static _Thread_local int me = -1;               /* the place of this thread in the table of the sleepers */
+/* Time is the controller's: it moves when the controller does, whatever this computer is busy with. */
+static uint64_t ticks = 1000;
+static uint64_t mach_absolute_time(void) { return __atomic_load_n(&ticks, __ATOMIC_SEQ_CST); }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static void clock_interval_to_deadline(uint32_t n, uint64_t scale, uint64_t *t) { *t = mach_absolute_time() + n * scale; }
+static void delay(int us) { const uint64_t end = mach_absolute_time() + (uint64_t)us * 1000; while (mach_absolute_time() < end) yield(); }
+
+#define SLEEPERS 32
+static pthread_mutex_t sched_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { event_t event; uint64_t deadline; int woken; } sleeper[SLEEPERS];
+static int current_thread(void) { return me; }
+static wait_result_t assert_wait_deadline_with_leeway(event_t e, int how, int urgency, uint64_t deadline, uint64_t leeway)
+{
+    (void)how; (void)urgency; (void)leeway;
+    assert(me >= 0 && me < SLEEPERS);
+    pthread_mutex_lock(&sched_lock);
+    assert(!sleeper[me].event);
+    sleeper[me].event = e; sleeper[me].deadline = deadline; sleeper[me].woken = 0;
+    pthread_mutex_unlock(&sched_lock);
+    return THREAD_WAITING;
+}
+static wait_result_t thread_block(int continuation)
+{
+    (void)continuation;
+    for (;;) {
+        int result = THREAD_WAITING;
+        pthread_mutex_lock(&sched_lock);
+        assert(sleeper[me].event);
+        if (sleeper[me].woken) result = THREAD_AWAKENED;
+        else if (sleeper[me].deadline && mach_absolute_time() >= sleeper[me].deadline) result = THREAD_TIMED_OUT;
+        if (result != THREAD_WAITING) sleeper[me].event = NULL;
+        pthread_mutex_unlock(&sched_lock);
+        if (result != THREAD_WAITING) return result;
+        yield();
+    }
+}
+static void clear_wait(int thread, int result)
+{
+    (void)result;
+    pthread_mutex_lock(&sched_lock);
+    assert(sleeper[thread].event);
+    sleeper[thread].event = NULL;
+    pthread_mutex_unlock(&sched_lock);
+}
+static void thread_wakeup(event_t e)
+{
+    pthread_mutex_lock(&sched_lock);
+    for (int i = 0; i < SLEEPERS; i++) if (sleeper[i].event == e) sleeper[i].woken = 1;
+    pthread_mutex_unlock(&sched_lock);
+}
+static void lck_mtx_sleep(pthread_mutex_t *m, int action, event_t e, int how)
+{
+    (void)action;
+    assert_wait_deadline_with_leeway(e, how, 0, 0, 0);
+    pthread_mutex_unlock(m);
+    thread_block(0);
+    pthread_mutex_lock(m);
+}
+/* One thread call: a thread of its own runs it when its time has come. */
+typedef struct call { void (*function)(void *, void *); uint64_t at; uint32_t set, runs; } *thread_call_t;
+#define THREAD_CALL_PRIORITY_KERNEL 1
+#define THREAD_CALL_OPTIONS_ONCE 1
+static struct call the_call;
+static int no_calls;
+static thread_call_t thread_call_allocate_with_options(void (*f)(void *, void *), void *p, int priority, int options)
+{ (void)p; (void)priority; (void)options; the_call.function = f; return no_calls ? NULL : &the_call; }
+static void thread_call_enter_delayed(thread_call_t c, uint64_t at)
+{ assert(!__atomic_load_n(&c->set, __ATOMIC_SEQ_CST)); c->at = at; __atomic_store_n(&c->set, 1, __ATOMIC_SEQ_CST); }
+
+static char said[4096];
+static pthread_mutex_t said_lock = PTHREAD_MUTEX_INITIALIZER;
+static int host_printf(const char *format, ...)
+{
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    pthread_mutex_lock(&said_lock);
+    if (strlen(said) + strlen(line) + 1 < sizeof(said)) memcpy(said + strlen(said), line, strlen(line) + 1);
+    pthread_mutex_unlock(&said_lock);
+    return 0;
+}
+static int queue_wanted = 1;
+static int PE_parse_boot_argn(const char *name, void *out, size_t n)
+{ assert(!strcmp(name, "b2l_ufs_queue") && n == 4); memcpy(out, &queue_wanted, 4); return 1; }
+
+/* The DMA memory, three times: the processor's caches, the RAM the controller reads, and what a line of the first was
+ * when the two last agreed (it differs: the line is dirty). */
+#define MEMORY (B2L_UFS_DMA_SIZE + 65536u)
+#define RAM_AT 0x890000000ull
+static _Alignas(16384) uint8_t cpu[MEMORY];
+static uint8_t ram[MEMORY], agreed[MEMORY];
+static pthread_mutex_t model = PTHREAD_MUTEX_INITIALIZER;
+static void lines(vm_offset_t at, size_t n, int invalidate)
+{
+    size_t from = (at - (uintptr_t)cpu) & ~(size_t)63;
+    const size_t to = at - (uintptr_t)cpu + n;
+    assert(to <= MEMORY);
+    pthread_mutex_lock(&model);
+    for (; from < to; from += 64) {
+        if (memcmp(cpu + from, agreed + from, 64)) {
+            assert(!memcmp(ram + from, agreed + from, 64));     /* a dirty line over what the controller wrote */
+            memcpy(ram + from, cpu + from, 64);
+            memcpy(agreed + from, cpu + from, 64);
+        }
+        if (invalidate) {
+            memcpy(cpu + from, ram + from, 64);
+            memcpy(agreed + from, ram + from, 64);
+        }
+    }
+    pthread_mutex_unlock(&model);
+}
+static void CleanPoC_DcacheRegion(vm_offset_t at, size_t n) { lines(at, n, 0); }
+static void FlushPoC_DcacheRegion(vm_offset_t at, size_t n) { lines(at, n, 1); }
+static void clean_here(uint64_t at, size_t n) { assert(!memcmp(cpu + at, agreed + at, n)); }
+
+static int kernel_map, kernel_pmap;
+static uint32_t lun = 2;
+static int SecureDTLookupEntry(void *a, const char *path, DTEntry *e) { (void)a; (void)path; *e = NULL; return 0; }
+static int SecureDTGetProperty(DTEntry e, const char *name, const void **p, unsigned *n)
+{ (void)e; (void)name; *p = &lun; *n = 4; return 0; }
+static vm_offset_t ml_io_map(vm_offset_t p, vm_offset_t n) { (void)n; return p; }
+static int kmem_alloc_contig(int map, vm_offset_t *p, unsigned n, unsigned mask, int a, int b, int c, int d)
+{ (void)map; (void)mask; (void)a; (void)b; (void)c; (void)d; assert(n <= MEMORY); *p = (vm_offset_t)cpu; return 0; }
+static ppnum_t pmap_find_phys(int pmap, addr64_t va) { (void)pmap; return (RAM_AT + (va - (uintptr_t)cpu)) / PAGE_SIZE; }
+static int b2l_owned_ram; static unsigned b2l_owned_ram_count = 1;
+static int b2l_ram_contains_range(int r, unsigned n, uint64_t at, uint64_t size)
+{ (void)r; (void)n; return at == RAM_AT && size == B2L_UFS_DMA_SIZE; }
+
+/* The registers. */
+static uint32_t doorbell, status_bits, enabled, list_low, list_high, task_low, task_high, list_runs, nexus, gathering = 0x80000000u;
+static int (*handler)(void *, unsigned);
+static int no_attach, no_interrupts, fatal_now, takeovers;
+static uint32_t rung;                           /* bells the controller has not looked at yet */
+static uint64_t rang_at[32], order[32], writes_begun[32], written_so_far;
+static uint32_t in_flight_max, commands, flushes_seen;
+static int b2l_spi_attach(unsigned intid, int (*f)(void *, unsigned), void *context)
+{ (void)context; assert(intid == 281); if (no_attach) return 5; handler = f; return 0; }
+static uint32_t ones(uint32_t v) { uint32_t n = 0; for (; v; v &= v - 1) n++; return n; }
+/* The panic's own is the third place of the list, and the ninth slot. */
+static uint64_t slot_of(unsigned bell) { assert(bell % 4 == 0 || bell == 2); return bell == 2 ? 8 : bell / 4; }
+static uint32_t reg_read(uint32_t offset)
+{
+    uint32_t v = 0;
+    pthread_mutex_lock(&model);
+    switch (offset) {
+    case 0: v = 1u << 24 | 31; break;
+    case 0x20: v = status_bits; break;
+    case 0x24: v = enabled; break;
+    case 0x30: v = 0xf; break;
+    case 0x34: v = 1; break;
+    case 0x50: v = list_low; break;
+    case 0x54: v = list_high; break;
+    case 0x58: v = doorbell; break;
+    case 0x60: v = list_runs; break;
+    case 0x70: v = task_low; break;
+    case 0x74: v = task_high; break;
+    case 0x78: case 0x80: break;
+    default: assert(!"a register nobody reads");
+    }
+    pthread_mutex_unlock(&model);
+    return v;
+}
+static void reg_write(uint32_t offset, uint32_t value)
+{
+    pthread_mutex_lock(&model);
+    switch (offset) {
+    case 0x20: status_bits &= ~value; break;
+    case 0x24: enabled = value; break;
+    case 0x4c: gathering = value; break;
+    case 0x50: list_low = value; break;
+    case 0x54: list_high = value; break;
+    case 0x58:
+        assert(ones(value) == 1 && !(doorbell & value) && nexus == 0xffffffffu && list_runs);
+        for (unsigned i = 0; i < 32; i++) if (value >> i & 1) {
+            /* Nothing the controller is about to write may lie dirty in a cache. */
+            const uint64_t slot = slot_of(i);
+            clean_here(i * 32u & ~63u, 64);
+            clean_here(8192 + slot * 4096, 4096);
+            clean_here(B2L_UFS_DATA_OFFSET + slot * B2L_UFS_SLOT_BYTES, i == 2 ? B2L_UFS_PANIC_BYTES : B2L_UFS_SLOT_BYTES);
+            rang_at[i] = ticks;
+            order[i] = written_so_far;
+        }
+        doorbell |= value; rung |= value; commands++;
+        if (ones(doorbell) > in_flight_max) in_flight_max = ones(doorbell);
+        break;
+    case 0x60: list_runs = value; break;
+    case 0x70: task_low = value; break;
+    case 0x74: task_high = value; break;
+    case 0x80: takeovers++; break;
+    default: assert(!"a register nobody writes");
+    }
+    pthread_mutex_unlock(&model);
+}
+static uint32_t vendor_read(uint32_t offset) { return offset == 0x60 ? 0xa : 12; }
+static void vendor_write(uint32_t offset, uint32_t value) { assert(offset == 0x40); __atomic_store_n(&nexus, value, __ATOMIC_SEQ_CST); }
+'''
+
+CONTROLLER = r'''
+/* The device: what a block is now, what of it is on the flash, and when it was written. */
+#define BLOCKS 3072u
+static uint8_t disk[BLOCKS][4096], flash[BLOCKS][4096];
+static uint64_t written[BLOCKS], safe[BLOCKS];
+#define NONE 0xffu
+static uint32_t fail_op = NONE, stick_op = NONE;        /* the next command with this opcode fails, or never ends */
+static uint32_t dice = 12345;
+static uint32_t roll(void) { dice = dice * 1103515245u + 12345u; return dice >> 8; }
+static uint32_t stop_controller, controller_stopped, slow;
+static uint32_t skip_ops, mixes;                           /* several reads at once: one gets what another asked for */
+
+static void answer(unsigned bell, struct b2l_ufs_utrd *tr, struct b2l_ufs_ucd *ucd, uint32_t ocs)
+{
+    ucd->response[0] = 0x21; ucd->response[2] = ucd->command[2]; ucd->response[3] = ucd->command[3];
+    tr->dword[2] = ocs;
+    doorbell &= ~(1u << bell);
+    status_bits |= 1;
+}
+static void run(unsigned bell)
+{
+    assert(((uint64_t)list_high << 32 | list_low) == RAM_AT);
+    struct b2l_ufs_utrd *tr = (struct b2l_ufs_utrd *)(void *)ram + bell;
+    const uint64_t at = (uint64_t)tr->command_high << 32 | tr->command_low;
+    assert(at == RAM_AT + 8192 + slot_of(bell) * 4096 && tr->dword[2] == 15);
+    struct b2l_ufs_ucd *ucd = (struct b2l_ufs_ucd *)(void *)(ram + (at - RAM_AT));
+    const uint8_t *cdb = ucd->command + 16;
+    const uint32_t bytes = b2l_ufs_be32(ucd->command + 12);
+    assert(ucd->command[0] == 1 && ucd->command[2] == lun && ucd->command[3] == bell);
+    assert(!ucd->response[0] && tr->prdt_length == (bytes + 4095) / 4096 * 16);
+    if (cdb[0] == fail_op && skip_ops) skip_ops--;
+    else if (cdb[0] == fail_op) { fail_op = NONE; answer(bell, tr, ucd, 7); return; }
+    if (cdb[0] == 0) { answer(bell, tr, ucd, 0); return; }
+    if (cdb[0] == 0x25) {
+        uint8_t *to = ram + B2L_UFS_DATA_OFFSET;
+        b2l_ufs_be32_store(to, BLOCKS - 1); b2l_ufs_be32_store(to + 4, 4096);
+        answer(bell, tr, ucd, 0);
+        return;
+    }
+    if (cdb[0] == 0x35) {
+        /* What had ended when the bell rang; no more is promised. */
+        for (unsigned b = 0; b < BLOCKS; b++) if (safe[b] < written[b] && written[b] <= order[bell]) {
+            memcpy(flash[b], disk[b], 4096);
+            safe[b] = written[b];
+        }
+        flushes_seen++;
+        answer(bell, tr, ucd, 0);
+        return;
+    }
+    assert(cdb[0] == 0x28 || cdb[0] == 0x2a);
+    const uint32_t lba = b2l_ufs_be32(cdb + 2), count = (uint32_t)cdb[7] << 8 | cdb[8];
+    assert(count && lba + count <= BLOCKS && count * 4096 == bytes && bytes <= B2L_UFS_SLOT_BYTES);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint64_t page = (uint64_t)ucd->prdt[i].high << 32 | ucd->prdt[i].low;
+        const uint64_t room = RAM_AT + B2L_UFS_DATA_OFFSET + slot_of(bell) * B2L_UFS_SLOT_BYTES;
+        assert(page == room + i * 4096 && ucd->prdt[i].length_minus_one == 4095);
+        if (cdb[0] == 0x28) {
+            memcpy(ram + (page - RAM_AT), disk[mixes && bell == 12 && doorbell & (doorbell - 1) ? lba + i + 1 : lba + i], 4096);
+        } else {
+            memcpy(disk[lba + i], ram + (page - RAM_AT), 4096);
+            written[lba + i] = written_so_far + 1;
+        }
+    }
+    if (cdb[0] == 0x2a) written_so_far++;
+    answer(bell, tr, ucd, 0);
+}
+static void *controller(void *unused)
+{
+    (void)unused;
+    while (!__atomic_load_n(&stop_controller, __ATOMIC_SEQ_CST)) {
+        int raise = 0;
+        pthread_mutex_lock(&model);
+        __atomic_store_n(&ticks, ticks + 5000, __ATOMIC_SEQ_CST);               /* 5 us */
+        if (rung && !fatal_now) {
+            unsigned bell = roll() % 32;
+            while (!(rung >> bell & 1)) bell = (bell + 1) % 32;                 /* in no order */
+            const struct b2l_ufs_utrd *tr = (struct b2l_ufs_utrd *)(void *)ram + bell;
+            const uint8_t op = ram[(((uint64_t)tr->command_high << 32 | tr->command_low) - RAM_AT) + 16];
+            const uint64_t takes = slow ? slow : op == 0x35 ? 900000 : 150000 + roll() % 300000;
+            if (ticks - rang_at[bell] >= takes) {
+                rung &= ~(1u << bell);
+                if (op == stick_op) stick_op = NONE;     /* its bell stays up for ever */
+                else run(bell);
+            }
+        }
+        if (fatal_now == 1) { fatal_now = 2; status_bits |= 1u << 16; }
+        raise = (status_bits & enabled) && handler && !no_interrupts;
+        pthread_mutex_unlock(&model);
+        if (raise) handler(NULL, 281);
+        yield();
+    }
+    __atomic_store_n(&controller_stopped, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+static void *caller(void *unused)
+{
+    (void)unused;
+    me = SLEEPERS - 1;
+    while (!__atomic_load_n(&stop_controller, __ATOMIC_SEQ_CST)) {
+        if (__atomic_load_n(&the_call.set, __ATOMIC_SEQ_CST) && mach_absolute_time() >= the_call.at) {
+            __atomic_store_n(&the_call.set, 0, __ATOMIC_SEQ_CST);
+            the_call.function(NULL, NULL);
+            __atomic_fetch_add(&the_call.runs, 1, __ATOMIC_SEQ_CST);
+        }
+        yield();
+    }
+    return NULL;
+}
+
+/* A block says which it is and how many times it was written. */
+static void fill(uint8_t *p, uint32_t block, uint32_t version)
+{
+    uint32_t v = block * 2654435761u ^ version * 40503u;
+    for (unsigned i = 0; i < 1024; i++) { v = v * 1664525u + 1013904223u; memcpy(p + i * 4, &v, 4); }
+}
+static int is(const uint8_t *p, uint32_t block, uint32_t version)
+{
+    static _Thread_local uint8_t want[4096];
+    fill(want, block, version);
+    return !memcmp(p, want, 4096);
+}
+static uint32_t version[BLOCKS];
+#define SHARED 512u                             /* the first blocks: everybody reads them, nobody writes */
+#define THREADS 8u
+#define OWN ((BLOCKS - SHARED) / THREADS)
+static uint32_t rounds, trouble;
+static void *user(void *argument)
+{
+    const uint32_t who = (uint32_t)(uintptr_t)argument, base = SHARED + who * OWN;
+    uint32_t seed = who * 7919 + 17;
+    uint8_t *data = malloc(128 * 4096);
+    me = (int)who + 1;
+    assert(data);
+    for (uint32_t i = 0; i < rounds; i++) {
+        seed = seed * 1103515245u + 12345u;
+        const uint32_t what = seed >> 8 & 7, count = 1 + (seed >> 12) % (seed >> 11 & 1 ? 128 : 8);
+        const uint32_t at = base + (seed >> 20) % (OWN - count);
+        int error;
+        if (what < 3) {
+            for (uint32_t b = 0; b < count; b++) fill(data + b * 4096, at + b, ++version[at + b]);
+            error = b2l_ufs_transport_write(at, count, data);
+            if (error) for (uint32_t b = 0; b < count; b++) version[at + b] = 0;       /* unknown from here on */
+        } else if (what < 5) {
+            memset(data, 0xa5, count * 4096);
+            error = b2l_ufs_transport_read(at, count, data);
+            for (uint32_t b = 0; !error && b < count; b++) assert(!version[at + b] || is(data + b * 4096, at + b, version[at + b]));
+        } else if (what < 7) {
+            const uint32_t from = (seed >> 20) % (SHARED - count);
+            error = b2l_ufs_transport_read(from, count, data);
+            for (uint32_t b = 0; !error && b < count; b++) assert(is(data + b * 4096, from + b, 1));
+        } else {
+            error = b2l_ufs_transport_sync();
+            pthread_mutex_lock(&model);
+            for (uint32_t b = base; !error && b < base + OWN; b++) assert(!version[b] || is(flash[b], b, version[b]));
+            pthread_mutex_unlock(&model);
+        }
+        if (error) __atomic_fetch_add(&trouble, 1, __ATOMIC_SEQ_CST);
+    }
+    free(data);
+    return NULL;
+}
+static void all_users(uint32_t n)
+{
+    pthread_t t[THREADS];
+    rounds = n; trouble = 0;
+    for (uintptr_t i = 0; i < THREADS; i++) assert(!pthread_create(&t[i], NULL, user, (void *)i));
+    for (unsigned i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
+}
+static pthread_t threads[2];
+static uint32_t fails_in_check;
+static void begin(int wanted)
+{
+    struct b2l_ufs_geometry g = { 0, 0, 0 };
+    memset(&host, 0, sizeof(host)); memset(&queue, 0, sizeof(queue)); memset(&the_call, 0, sizeof(the_call));
+    memset(sleeper, 0, sizeof(sleeper));
+    memset(cpu, 0x5a, sizeof(cpu)); memset(ram, 0x5a, sizeof(ram)); memset(agreed, 0x5a, sizeof(agreed));
+    doorbell = rung = enabled = list_runs = nexus = 0; gathering = 0x80000000u; status_bits = 1u << 2;    /* an old, harmless one */
+    handler = NULL; fatal_now = 0; fail_op = stick_op = NONE; in_flight_max = commands = flushes_seen = 0; takeovers = 0;
+    host_in_use = host_panicked = 0; said[0] = 0; stop_controller = 0; written_so_far = 0; slow = 0;
+    for (uint32_t b = 0; b < BLOCKS; b++) { version[b] = 1; fill(disk[b], b, 1); memcpy(flash[b], disk[b], 4096); written[b] = safe[b] = 0; }
+    queue_wanted = wanted;
+    skip_ops = fails_in_check ? 8 + 5 : 0;      /* the eight one by one go well, the sixth of those together does not */
+    fail_op = fails_in_check ? 0x28 : NONE;
+    assert(!pthread_create(&threads[0], NULL, controller, NULL) && !pthread_create(&threads[1], NULL, caller, NULL));
+    assert(!b2l_ufs_transport_init(&g) && g.block_count == BLOCKS && g.block_size == 4096 && g.lun == lun);
+    assert(b2l_ufs_transport_queued() == (wanted && !no_calls && !mixes && !fails_in_check));
+    in_flight_max = 0;
+}
+static void end(void)
+{
+    __atomic_store_n(&stop_controller, 1, __ATOMIC_SEQ_CST);
+    pthread_join(threads[0], NULL); pthread_join(threads[1], NULL);
+}
+static void wait_for(uint64_t ns) { const uint64_t until = mach_absolute_time() + ns; while (mach_absolute_time() < until) yield(); }
+static uint32_t the_same(void)
+{
+    uint32_t n = 0;
+    pthread_mutex_lock(&model);
+    for (uint32_t b = 0; b < BLOCKS; b++) n += safe[b] == written[b];
+    pthread_mutex_unlock(&model);
+    return n == BLOCKS;
+}
+static uint64_t count_of(unsigned what) { uint64_t p[B2L_UFS_PERF_COUNT]; b2l_ufs_transport_perf(p); return p[what]; }
+
+struct one { uint32_t lba, count, write; int error; uint8_t *data; int who; };
+static void *one_request(void *p)
+{
+    struct one *o = p;
+    me = o->who;
+    o->error = o->write == 2 ? b2l_ufs_transport_sync() : o->write ? b2l_ufs_transport_write(o->lba, o->count, o->data) :
+        b2l_ufs_transport_read(o->lba, o->count, o->data);
+    return NULL;
+}
+'''
+
+MAIN = r'''
+static uint8_t big[2][128 * 4096];
+int main(void)
+{
+    me = 0;
+    /* Eight threads for a while, with the interrupt. */
+    begin(1);
+    assert(strstr(said, "8 commands at once, 128 KB each; interrupt 281 attached") && takeovers == 1 && !gathering);
+    assert(enabled == (1u | B2L_UFS_FATAL) && queue.count == 8 && commands == 2 + 8 + 4 * 8);
+    assert(strstr(said, "1024 KB read one command at a time in ") && strstr(said, " us, the same") && !count_of(B2L_UFS_PERF_READS));
+    all_users(ROUNDS);
+    assert(!trouble && !host.poisoned && !queue.busy && !queue.writing && !queue.given && !doorbell && queue.irq);
+    assert(in_flight_max >= 6 && count_of(B2L_UFS_PERF_IRQS) > 100 && !count_of(B2L_UFS_PERF_ERRORS));
+    /* Few ends are found by a sleep running out: those that came just as it did. */
+    assert(count_of(B2L_UFS_PERF_MISSED) * 20 < count_of(B2L_UFS_PERF_READS));
+    /* Nobody asks: what was written is on the flash about half a second later, and then the disk is left alone. */
+    wait_for(520000000);
+    while (queue.flushing) yield();
+    assert(the_same() && !the_call.set);
+    const uint32_t quiet = commands, spared = (uint32_t)count_of(B2L_UFS_PERF_FLUSHES_SPARED);
+    assert(!b2l_ufs_transport_sync() && commands == quiet && count_of(B2L_UFS_PERF_FLUSHES_SPARED) == spared + 1);
+    for (unsigned b = 0; b < 128; b++) fill(big[0] + b * 4096, 600 + b, 77);
+    assert(!b2l_ufs_transport_write(600, 128, big[0]) && commands == quiet + 4 && !the_same() && the_call.set);
+    for (const uint64_t at = the_call.at;;) {           /* not before its time */
+        const uint32_t so_far = __atomic_load_n(&commands, __ATOMIC_SEQ_CST);
+        if (mach_absolute_time() >= at) break;
+        assert(so_far == quiet + 4);
+        yield();
+    }
+    wait_for(20000000);
+    while (queue.flushing) yield();
+    assert(the_same() && commands == quiet + 5 && is(flash[727], 727, 77));
+    /* A long request: its pieces go together, and come back each to its own place. */
+    in_flight_max = 0;
+    slow = 200000000;
+    memset(big[1], 0, sizeof(big[1]));
+    assert(!b2l_ufs_transport_read(600, 128, big[1]) && in_flight_max == 4 && !memcmp(big[0], big[1], sizeof(big[0])));
+    slow = 0;
+    /* Bounds, as before the queue: nothing reaches the controller. */
+    const uint32_t before = commands;
+    assert(b2l_ufs_transport_read(BLOCKS - 1, 2, big[1]) == EINVAL && b2l_ufs_transport_write(BLOCKS, 1, big[0]) == EINVAL);
+    assert(b2l_ufs_transport_write(0, 129, big[0]) == EINVAL && b2l_ufs_transport_read(0, 1, NULL) == EINVAL);
+    assert(!b2l_ufs_transport_read(0, 0, NULL) && commands == before);
+    /* One command fails: its request does, the others and the disk do not. */
+    for (int write = 0; write < 2; write++) {
+        fail_op = write ? 0x2a : 0x28;
+        said[0] = 0;
+        assert((write ? b2l_ufs_transport_write(600, 128, big[0]) : b2l_ufs_transport_read(600, 128, big[1])) == EIO);
+        assert(strstr(said, "failed error=2 OCS=0x7") && !host.poisoned && !queue.busy && !queue.given && fail_op == NONE);
+        assert(!b2l_ufs_transport_read(600, 128, big[1]) && !memcmp(big[0], big[1], sizeof(big[0])));
+    }
+    fail_op = 0x35;
+    assert(b2l_ufs_transport_sync() == EIO && queue.kept < queue.wrote);        /* not taken for done */
+    assert(!b2l_ufs_transport_sync() && queue.kept == queue.wrote && the_same());
+    end();
+
+    /* The interrupt was attached and never comes: found out after eight, and nothing is lost meanwhile. */
+    no_interrupts = 1;
+    begin(1);
+    all_users(ROUNDS / 4);
+    assert(!trouble && !queue.irq && !enabled && strstr(said, "8 commands in a row ended and no interrupt came"));
+    end();
+    no_interrupts = 0;
+    /* It could not be attached. */
+    no_attach = 1;
+    begin(1);
+    assert(strstr(said, "NOT attached, looked for (5)") && !enabled);
+    all_users(ROUNDS / 4);
+    assert(!trouble && in_flight_max >= 6);
+    end();
+    no_attach = 0;
+
+    /* The check at the start finds that several at once do not get what the old path reads, or that one fails: the old
+     * path stays, and works. */
+    for (int how = 0; how < 2; how++) {
+        if (how) fails_in_check = 1; else mixes = 1;
+        begin(1);
+        assert(strstr(said, how ? "failed error=2 OCS=0x7" : "slot 3 does not have what the old path read"));
+        assert(strstr(said, "the check of several commands at once failed (5)") && !enabled && !host.poisoned && !queue.given && !doorbell);
+        all_users(ROUNDS / 8);
+        assert(!trouble && in_flight_max == 1 && the_same());
+        end();
+        mixes = fails_in_check = 0;
+    }
+
+    /* A command that never ends: its request is told after five seconds, the disk refuses from then on, nobody hangs,
+     * and the slot is never used again. */
+    begin(1);
+    stick_op = 0x28;
+    said[0] = 0;
+    all_users(200);
+    assert(trouble > 100 && host.poisoned && ones(queue.busy) == 1 && ones(doorbell) == 1);
+    assert(strstr(said, "failed error=3") && strstr(said, "the disk is given up"));
+    assert(b2l_ufs_transport_read(0, 1, big[1]) == ENXIO && b2l_ufs_transport_write(600, 1, big[0]) == ENXIO &&
+        b2l_ufs_transport_sync() == ENXIO);
+    end();
+    /* The controller stops with an error of its own. */
+    begin(1);
+    pthread_t late;
+    struct one stopped = { 600, 128, 0, 0, big[1], 9 };
+    slow = 3000000000ull;
+    assert(!pthread_create(&late, NULL, one_request, &stopped));
+    while (ones(__atomic_load_n(&doorbell, __ATOMIC_SEQ_CST)) < 4) yield();
+    fatal_now = 1;
+    pthread_join(late, NULL);
+    assert(stopped.error == EIO && host.poisoned && b2l_ufs_transport_sync() == ENXIO);
+    end();
+
+    /* Writes never take more than half of the slots, and a reader does not wait for them. */
+    begin(1);
+    {
+        pthread_t w[3];
+        struct one writer[3];
+        slow = 200000000;
+        for (int i = 0; i < 3; i++) {
+            writer[i] = (struct one){ SHARED + 130u * (uint32_t)i, 128, 1, 0, big[0], 10 + i };
+            assert(!pthread_create(&w[i], NULL, one_request, &writer[i]));
+        }
+        while (ones(__atomic_load_n(&doorbell, __ATOMIC_SEQ_CST)) < 4) yield();
+        wait_for(5000000);
+        assert(ones(doorbell) == 4);
+        assert(!b2l_ufs_transport_read(0, 1, big[1]) && written_so_far < 12);   /* of the writers' twelve */
+        for (int i = 0; i < 3; i++) { pthread_join(w[i], NULL); assert(!writer[i].error); }
+    }
+    /* A flush on its way covers what had ended when it left; who wrote afterwards gets another one. */
+    slow = 0;
+    assert(!b2l_ufs_transport_sync());
+    assert(!b2l_ufs_transport_write(700, 1, big[0]));
+    {
+        pthread_t f;
+        struct one flush = { 0, 0, 2, 0, NULL, 14 };
+        const uint32_t seen = flushes_seen;
+        slow = 20000000;
+        assert(!pthread_create(&f, NULL, one_request, &flush));
+        while (!(__atomic_load_n(&doorbell, __ATOMIC_SEQ_CST))) yield();
+        assert(!b2l_ufs_transport_write(701, 1, big[0]) && !b2l_ufs_transport_sync());
+        pthread_join(f, NULL);
+        assert(!flush.error && the_same() && flushes_seen == seen + 2);
+    }
+    end();
+
+    /* b2l_ufs_queue=0: one command at a time and a flush after each request that writes; long requests cut. */
+    begin(0);
+    assert(strstr(said, "one command at a time, a flush after every write") && !enabled && !handler);
+    all_users(ROUNDS / 8);
+    assert(!trouble && in_flight_max == 1 && the_same() && !queue.busy);
+    end();
+    /* No thread call to be had: the same. */
+    no_calls = 1;
+    begin(1);
+    assert(!b2l_ufs_transport_write(600, 128, big[0]) && the_same() && flushes_seen == 1);
+    end();
+    no_calls = 0;
+
+    /* A panic in the middle of it all: what is on its way ends, the doorbell is shut to the rest, the log is written. */
+    begin(1);
+    {
+        pthread_t u;
+        rounds = 1000000;
+        for (uintptr_t i = 0; i < THREADS; i++) assert(!pthread_create(&u, NULL, user, (void *)i));
+        while (__atomic_load_n(&commands, __ATOMIC_SEQ_CST) < 200) yield();
+        fill(big[0], 3000, 99);
+        const uint32_t log = 5;         /* a shared block: nobody else writes it */
+        assert(!b2l_ufs_transport_panic_write(log, 1, big[0]) && !enabled);
+        assert(!b2l_ufs_transport_panic_sync());
+        assert(host.slot == 8 && host.tag == 2 && b2l_ufs_transport_panic_write(log, 5, big[0]) == EINVAL);
+        const uint32_t last = commands;
+        assert(!memcmp(flash[log], big[0], 4096));
+        wait_for(20000000);
+        assert(commands == last && !doorbell);
+        assert(b2l_ufs_transport_panic_write(BLOCKS, 1, big[0]) == EINVAL);
+    }
+    puts("UFS queue: threads, order, caches, flushes, a lost interrupt, failures, one that never ends, a panic: passed");
+    exit(0);                                    /* (the threads the panic stopped never return) */
+}
+'''
+
+
+def main():
+    text = (DEV / 'b2l_ufs_transport.c').read_text(encoding='utf-8')
+    body = text[text.index('static LCK_GRP_DECLARE('):text.rindex('#endif')]
+    for old, new in (
+            (r'\{ \(void\)unused; return \*\(volatile uint32_t \*\)\(host\.hci\+offset\); \}', '{ (void)unused; return reg_read(offset); }'),
+            (r'\{ \(void\)unused; \*\(volatile uint32_t \*\)\(host\.hci\+offset\)=value; __builtin_arm_dsb\(0xf\); \}',
+             '{ (void)unused; reg_write(offset,value); }'),
+            (r'\{ return \*\(volatile uint32_t \*\)\(host\.vs\+offset\); \}', '{ return vendor_read(offset); }'),
+            (r'\{ \*\(volatile uint32_t \*\)\(host\.vs\+offset\)=value; __builtin_arm_dsb\(0xf\); \}', '{ vendor_write(offset,value); }')):
+        body, n = re.subn(old, new, body)
+        assert n == 1, old
+    assert body.count('#include "b2l_ufs_queue.h"') == 1 and '(volatile' not in body
+    body = body.replace('#include "b2l_ufs_queue.h"', (DEV / 'b2l_ufs_queue.h').read_text(encoding='utf-8'))
+    protocol = (DEV / 'b2l_ufs_protocol.h').read_text(encoding='utf-8').replace(
+        '#include "b2l_ufs_transport.h"', (DEV / 'b2l_ufs_transport.h').read_text(encoding='utf-8'))
+    source = PRE.replace('#define MEMORY', protocol + '\n#define MEMORY', 1) + '#define printf host_printf\n' + body + \
+        '#undef printf\n' + CONTROLLER + MAIN
+    source = source.replace('ROUNDS', os.environ.get('B2L_UFS_ROUNDS', '1200'))
+    with tempfile.TemporaryDirectory(prefix='b2l-ufs-queue-') as temporary:
+        path, binary = Path(temporary) / 'test.c', Path(temporary) / 'test'
+        path.write_text(source, encoding='utf-8')
+        subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
+                       '-Wno-unused-function', '-Wno-unused-variable', '-fsanitize=address,undefined', '-pthread', str(path), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True, timeout=600)
+
+
+if __name__ == '__main__':
+    main()

@@ -69,7 +69,7 @@ b2l_ufs_read_bytes(struct b2l_ufs_reader *r, uint64_t offset, size_t count,
 		uint64_t pos = offset + *done;
 		size_t within = (size_t)(pos % r->block_size);
 		size_t remaining = count - *done;
-		/* The native transport accepts up to 64 KiB. Only partial edge
+		/* The native transport accepts up to 512 KiB. Only partial edge
 		 * blocks need the shared scratch buffer; read complete blocks
 		 * directly into the caller's bounded output. */
 		if (!within && remaining >= r->block_size) {

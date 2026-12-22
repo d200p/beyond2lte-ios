@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess,tempfile
 r=Path(__file__).resolve().parents[1]
 s=(r/'xnu-overlay/bsd/dev/b2l_ufs_transport.c').read_text()
-a=s.index('int b2l_ufs_transport_init(');b=s.index('\nint b2l_ufs_transport_read(',a)
+a=s.index('int b2l_ufs_transport_init(');b=s.index("\n/* The old path's piece of a request",a)
 initializer=s[a:b]
 program=r'''
 #include <stdint.h>
@@ -34,7 +34,7 @@ static int b2l_ufs_mutex,kernel_map,kernel_pmap;
 static struct {
  vm_offset_t hci,vs,dma;uint64_t dma_pa;
  struct b2l_ufs_io io;struct b2l_ufs_geometry geometry;
- int initialized,error,poisoned,write_reported;
+ int initialized,error,poisoned,write_reported;uint32_t slot,tag;
 } host;
 static struct b2l_ram_range b2l_owned_ram[B2L_RAM_MAX_RANGES];
 static unsigned b2l_owned_ram_count;
@@ -53,12 +53,13 @@ static void native_pause(void*p){(void)p;}
 static void native_sync(void*p,int v){(void)p;(void)v;}
 static void nanoseconds_to_absolutetime(uint64_t a,uint64_t*b){*b=a;}
 static int takeover(void){takeovers++;return 0;}
+static int queues;static void queue_start(void){assert(host.geometry.block_size==4096);queues++;}
 static int geometry(void){host.geometry.block_count=100;host.geometry.block_size=4096;return 0;}
 ''' + initializer + r'''
 static void run(uint64_t pa,int fragmented,int expected){
- memset(&host,0,sizeof(host));allocation=pa;discontinuity=fragmented;takeovers=0;
+ memset(&host,0,sizeof(host));allocation=pa;discontinuity=fragmented;takeovers=queues=0;
  struct b2l_ufs_geometry g={0};assert(b2l_ufs_transport_init(&g)==expected);
- assert(takeovers==(expected==0));
+ assert(takeovers==(expected==0)&&queues==takeovers);
  if(!expected)assert(g.block_count==100&&g.block_size==4096);
 }
 int main(void){

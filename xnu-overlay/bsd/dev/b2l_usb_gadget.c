@@ -988,7 +988,7 @@ console_usb(const char *arg)
 
 /*
  * metal [NAME[,NAME...] | all | off]: the programs that see the Metal device besides backboardd
- * and the widgets', from their next start to the next boot. kern.bootargs carries the list to
+ * and the widgets', and with -NAME one that does not, from their next start to the next boot. kern.bootargs carries the list to
  * them (patch 0077): programs in a sandbox can read that one.
  */
 extern char b2l_metal_apps[160];
@@ -1003,7 +1003,7 @@ console_metal(const char *arg)
 		char c = arg[i];
 		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
 		    c == '-' || c == ',')) {
-			say("metal [NAME[,NAME...] | all | off]\n");
+			say("metal [NAME[,NAME...] | -NAME | all | off]\n");
 			return;
 		}
 	}
@@ -1016,7 +1016,55 @@ console_metal(const char *arg)
 	} else if (n != 0) {
 		memcpy(b2l_metal_apps, arg, n + 1);
 	}
-	say("metal: also shown to %s, from their next start\n", b2l_metal_apps[0] ? b2l_metal_apps : "no one");
+	say("metal: also shown to %s (a -NAME: not shown), from their next start\n", b2l_metal_apps[0] ? b2l_metal_apps : "no one");
+}
+
+/* flip [one | newest | queue], touch [raw | HZ]: round 140's two changes to how motion looks, switched on a running
+ * phone to compare them by eye. Until the next boot. */
+extern const char *b2l_fb_flip_set(int mode);   /* B2LFramebuffer.cpp, b2l_flip.h */
+extern unsigned b2l_touch_hz_set(int hz);       /* B2LInput.cpp, b2l_touch_pace.h */
+
+static void
+console_flip(const char *arg)
+{
+	static const char *const names[] = { "one", "newest", "queue" };
+	int mode = -1;
+
+	for (int i = 0; i < 3; i++) {
+		if (strcmp(arg, names[i]) == 0) {
+			mode = i;
+		}
+	}
+	if (mode < 0 && *arg != 0) {
+		say("flip [one | newest | queue]\n");
+		return;
+	}
+	say("flip: %s for the panel's pictures\n", b2l_fb_flip_set(mode));
+}
+
+static void
+console_touch(const char *arg)
+{
+	int hz = -1;
+
+	if (strcmp(arg, "raw") == 0) {
+		hz = 0;
+	} else if (*arg != 0) {
+		hz = 0;
+		for (const char *c = arg; *c != 0; c++) {
+			hz = *c >= '0' && *c <= '9' && hz < 10000 ? hz * 10 + (*c - '0') : 10000;
+		}
+		if (hz < 60 || hz > 1000) {
+			say("touch [raw | HZ], from 60 to 1000\n");
+			return;
+		}
+	}
+	const unsigned now = b2l_touch_hz_set(hz);
+	if (now == 0) {
+		say("touch: a moving finger is told as the panel's reports come\n");
+	} else {
+		say("touch: a moving finger is told %u times a second\n", now);
+	}
 }
 
 extern int b2l_kbd_is_ready(void);      /* bsd/kern/b2l_userspace_seed.h */
@@ -1035,6 +1083,23 @@ console_library(const char *arg)
 	say("library: %s the apps that start from now on\n", b2l_kbd_is_ready() ? "in" : "not in");
 }
 
+/* launch [on | off]: what the apps that start from now on do in their first three seconds, in the log. Until the next boot. */
+extern int b2l_launch_set(int on);      /* osfmk/arm64/b2l_persistent_log.c */
+
+static void
+console_launch(const char *arg)
+{
+	int on = -1;
+
+	if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
+		on = arg[1] == 'n';
+	} else if (*arg != 0) {
+		say("launch [on | off]\n");
+		return;
+	}
+	say("launch: the apps that start are %s\n", b2l_launch_set(on) ? "followed for 3 s" : "not followed");
+}
+
 static void
 console(char *line)
 {
@@ -1049,7 +1114,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | all | off], library [on|off], recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], launch [on|off], recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1075,6 +1140,12 @@ console(char *line)
 		console_metal(arg);
 	} else if (strcmp(line, "library") == 0) {
 		console_library(arg);
+	} else if (strcmp(line, "flip") == 0) {
+		console_flip(arg);
+	} else if (strcmp(line, "touch") == 0) {
+		console_touch(arg);
+	} else if (strcmp(line, "launch") == 0) {
+		console_launch(arg);
 	} else if (strcmp(line, "recovery") == 0) {
 		b2l_power_request_recovery();
 	} else {

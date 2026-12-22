@@ -8,6 +8,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/thread.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/reboot.h>
 #include <arm64/b2l_diag.h>
@@ -31,6 +32,7 @@ extern "C" void b2l_power_schedule_recovery(void);
 extern "C" unsigned b2l_fb_panel_off_now(void);
 extern "C" void b2l_pmic_power_off_prepare(void);
 extern "C" void b2l_battery_halt_begin(void);
+extern "C" int b2l_ufs_transport_sync(void);           /* bsd/dev/b2l_ufs_transport.h */
 extern "C" void b2l_haptic_quiesce(void);               /* bsd/dev/b2l_haptic.c: the motor still, no bus used */
 extern "C" void b2l_battery_halt_kick(void);
 extern "C" void b2l_shub_quiesce(void);                 /* bsd/dev/b2l_shub.c: the sensor hub in standby */
@@ -93,6 +95,11 @@ b2l_power_halt_restart(unsigned int type)
 		/* The PMIC must not start the phone again by itself (B2LMali.cpp,
 		 * pmicPowerOffPrepare); both lines are let drain, power may go next. */
 		b2l_pmic_power_off_prepare();
+	}
+	/* Round 140: what was written in the last half second and nobody asked to have on the flash
+	 * (bsd/dev/b2l_ufs_queue.h). The volumes are already unmounted here, and that asks; this is for the rest. */
+	if (ml_get_interrupts_enabled()) {
+		(void)b2l_ufs_transport_sync();
 	}
 	IODelay(B2L_POWER_LOG_DRAIN_US);
 	if (type == kPEHaltCPU) {

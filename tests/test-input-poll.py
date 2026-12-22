@@ -4,6 +4,7 @@ from pathlib import Path
 import os,shlex,subprocess,tempfile
 root=Path(__file__).resolve().parents[1];arm=root/'xnu-overlay/iokit/Kernel/arm'
 s=(arm/'B2LInput.cpp').read_text();body=s[s.index('void B2LInput::poll('):s.index('void B2LInput::stop(')]
+lift=s[s.index('    void liftAll(){'):s.index('    uint32_t r(')]
 pre=r'''
 #include <cassert>
 #include <cstdint>
@@ -16,9 +17,13 @@ pre=r'''
 extern "C" {
 #include "B2LSecTsParser.h"
 #include "b2l_touch_bus.h"
+#include "b2l_touch_pace.h"
+#include "b2l_touch_kinds.h"
 }
 struct OSObject{};
-struct IOTimerEventSource{unsigned ms=0;void setTimeoutMS(unsigned n){ms=n;}};
+struct IOTimerEventSource{unsigned ms=0,us=0;void setTimeoutMS(unsigned n){ms=n;us=0;}void setTimeoutUS(unsigned n){us=n;ms=0;}};
+static unsigned hz;
+extern "C" unsigned b2l_touch_hz_set(int){return hz;}
 static uint64_t tick=1;
 static std::vector<std::tuple<int,int,int,int>> delivered;
 static unsigned activity_hints;
@@ -28,7 +33,7 @@ static unsigned boosts;
 void b2l_cpu_touch_boost(){boosts++;}
 static unsigned recovery_requests;
 void b2l_power_request_recovery(){recovery_requests++;}
-void b2l_hid_touch(int f,int d,int x,int y){delivered.emplace_back(f,d,x,y);}
+extern "C" void b2l_hid_touch(int f,int d,int x,int y){delivered.emplace_back(f,d,x,y);}
 static bool is(size_t i,int f,int d,int x,int y){
  return i<delivered.size()&&std::get<0>(delivered[i])==f&&std::get<1>(delivered[i])==d&&std::get<2>(delivered[i])==x&&std::get<3>(delivered[i])==y;
 }
@@ -55,6 +60,8 @@ public:
  unsigned initAttempts=0,initCalls=0;bool initPending=false;uint64_t nextInitUS=0;
  uint64_t transferTimeUS=0,maxTransferUS=0;
  bool slowBus=false;uint64_t lastEventUS=0;struct b2l_touch_line line={};
+ struct b2l_touch_pace pace={};struct b2l_touch_kinds kinds={};uint64_t lastKeysUS=0;
+LIFTALL
  void pin(bool high){if(high)gpio[0x24]|=1;else gpio[0x24]&=~1;}
  std::vector<Read> script;size_t next=0;
  B2LInput(){memset(backing,0xff,sizeof(backing));}
@@ -164,13 +171,45 @@ int main(){
   assert(!s.touch&&delivered.size()==5&&B2LSecTsTouchesDown(&s.touches)==0);
   assert(is(2,0,0,0,0)&&is(3,1,0,10,20)&&is(4,4,0,30,40));
  }
+ // Round 140, a finger told at even steps: the press at once, then looks at the line every millisecond and no read
+ // while it is high; the moves come 5 ms behind at 240 a second, the release after the last of them, all in order;
+ // the keys still hold for two looks 8 ms apart, and a line that is not believed is asked no more often than before.
+ {hz=240;tick=10000000;B2LInput s;delivered.clear();s.line.low=100;s.pin(false);
+  s.add(0x60,{event(1,1000,2000,0)});B2LInput::poll(&s,&timer);
+  assert(s.pace.hz==240&&delivered.size()==1&&is(0,0,1,1000,2000)&&!timer.ms&&timer.us>=200&&timer.us<=1000);
+  const uint64_t from=tick;unsigned moves=0,polls=0;
+  while(moves<8){tick+=timer.us;++polls;
+   const bool due=tick>=from+(moves+1)*8333;s.pin(!due);
+   if(due){++moves;s.add(0x60,{event(2,1000,2000+80*moves,0)});}
+   B2LInput::poll(&s,&timer);assert(s.next==1+moves&&timer.us>=200&&timer.us<=1000);}
+  assert(polls>60&&delivered.size()>=13&&delivered.size()<=17);
+  for(size_t i=1;i<delivered.size();i++)assert(std::get<1>(delivered[i])==1&&std::get<3>(delivered[i])>std::get<3>(delivered[i-1])&&std::get<3>(delivered[i])-std::get<3>(delivered[i-1])<=62);
+  for(unsigned i=0;i<14;i++){tick+=timer.us;s.pin(true);B2LInput::poll(&s,&timer);}
+  s.pin(false);s.add(0x60,{event(3,1000,2640,0)});B2LInput::poll(&s,&timer);
+  assert(std::get<1>(delivered.back())==0&&timer.ms==8&&!b2l_touch_pace_any(&s.pace)&&s.kinds.n[B2L_TOUCH_KIND_MOVE]==8&&s.kinds.n[B2L_TOUCH_KIND_PRESS]==1&&s.kinds.n[B2L_TOUCH_KIND_RELEASE]==1);
+  // the power key while a finger is down: not before 7 ms
+  s.add(0x60,{event(1,5,5,0)});B2LInput::poll(&s,&timer);s.pin(true);*(uint32_t*)(s.gpio+0x44)&=~(1u<<4);
+  unsigned looks=0;while(!s.stable[0]){tick+=1000;B2LInput::poll(&s,&timer);assert(++looks<40);}
+  assert(looks>=7);
+  // the display goes off: the finger is lifted once
+  delivered.clear();display_off=1;B2LInput::poll(&s,&timer);assert(delivered.size()==1&&is(0,0,0,5,5)&&timer.ms==100);display_off=0;
+  // back to the reports as they come, once no finger is down
+  hz=0;s.pin(false);s.add(0x60,{event(1,7,7,0)});B2LInput::poll(&s,&timer);assert(s.pace.hz==0);
+  s.add(0x60,{event(2,9,9,0)});B2LInput::poll(&s,&timer);assert(is(delivered.size()-1,0,1,9,9)&&timer.ms==8);
+  hz=240;s.add(0x60,{event(2,11,11,0)});B2LInput::poll(&s,&timer);assert(s.pace.hz==0&&is(delivered.size()-1,0,1,11,11));
+  s.add(0x60,{event(3,11,11,0)});B2LInput::poll(&s,&timer);s.pin(true);B2LInput::poll(&s,&timer);assert(s.pace.hz==240);
+  // the line is not believed: one read in 7 ms
+  B2LInput t;t.add(0x60,{event(1,50,50,0)});B2LInput::poll(&t,&timer);
+  for(unsigned i=0;i<5;i++){tick+=900;B2LInput::poll(&t,&timer);}assert(t.next==1);
+  tick+=3000;t.add(0x60,{event(2,60,60,0)});B2LInput::poll(&t,&timer);assert(t.next==2);
+  hz=0;}
  // The timing registers: 52 kHz as found, 400 kHz as set, the other fields kept.
  {const uint32_t found[3]={0x0180ff00,0x030003f8,0x00ff0000};uint32_t fast[3];b2l_touch_fast_timing(found,fast);
   assert(fast[0]==0x01f0ff00&&fast[1]==0x030003e0&&fast[2]==0x00210000);}
 }
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-input-poll-') as td:
- p=Path(td);(p/'test.cpp').write_text(pre+body+post)
+ p=Path(td);(p/'test.cpp').write_text(pre.replace('LIFTALL',lift)+body+post)
  subprocess.run(shlex.split(os.environ.get('CC','clang'))+['-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(arm),'-c',str(arm/'B2LSecTsParser.c'),'-o',str(p/'parser.o')],check=True)
  subprocess.run(shlex.split(os.environ.get('CXX','clang++'))+['-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(arm),str(p/'test.cpp'),str(p/'parser.o'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
