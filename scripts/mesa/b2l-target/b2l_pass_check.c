@@ -10,6 +10,10 @@
  * validated after every one, the answer is compared with a model of the memory,
  * and Panfrost's compiler for the Mali-G76 makes code of the result.
  *
+ * Round 139: and the shader that gives a video's frames their colours
+ * (b2l_ycc_nir.h), pixel by pixel against b2l_ycc_convert, which did it on a
+ * core until now.
+ *
  * b2l-pass-check             all of it
  * b2l-pass-check no-types    without hold_types(): must crash, as the phone did
  */
@@ -35,6 +39,7 @@ static char said[512];
 #define b2l_drm_note(...) snprintf(said, sizeof(said), __VA_ARGS__)
 
 #include "b2l_passes.inc"
+#include "b2l_ycc_nir.h"
 
 #define GPU_ID 0x7211u          /* Mali-G76 */
 #define WORDS  4                /* the input: one flat uvec4 */
@@ -279,6 +284,169 @@ compile(nir_shader *nir, unsigned *registers, unsigned *memory)
 	return size;
 }
 
+/* ---- a video's colours (b2l_ycc_nir.h) ---- */
+
+struct frame {
+	struct b2l_ycc ycc;
+	uint32_t w, h, x, y;                    /* the size; the pixel asked for */
+	const uint8_t *plane[2];
+	size_t stride[2];
+	struct b2l_ycc_uniform uniform;
+};
+
+/* The pixel's place, the uniforms and the texels as constants: what is read outside a plane stops the check. */
+static bool
+give_frame(nir_builder *b, nir_instr *instr, void *data)
+{
+	const struct frame *f = data;
+	b->cursor = nir_before_instr(instr);
+	if (instr->type == nir_instr_type_intrinsic) {
+		nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+		if (in->intrinsic == nir_intrinsic_load_frag_coord) {
+			nir_def_rewrite_uses(&in->def, nir_imm_vec4(b, (float)f->x + 0.5f, (float)f->y + 0.5f, 0.0f, 1.0f));
+			nir_instr_remove(instr);
+			return true;
+		}
+		if (in->intrinsic == nir_intrinsic_load_ubo) {
+			int32_t v[4];
+			assert(nir_src_is_const(in->src[0]) && nir_src_as_uint(in->src[0]) == 0 && nir_src_is_const(in->src[1]));
+			const uint64_t at = nir_src_as_uint(in->src[1]);
+			assert(in->def.num_components == 4 && in->def.bit_size == 32 && at % 16 == 0 && at + 16 <= sizeof(f->uniform));
+			memcpy(v, (const uint8_t *)&f->uniform + at, sizeof(v));
+			nir_def_rewrite_uses(&in->def, nir_imm_ivec4(b, v[0], v[1], v[2], v[3]));
+			nir_instr_remove(instr);
+			return true;
+		}
+		return false;
+	}
+	if (instr->type != nir_instr_type_tex) {
+		return false;
+	}
+	nir_tex_instr *tex = nir_instr_as_tex(instr);
+	const int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord), lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+	assert(tex->op == nir_texop_txf && tex->texture_index < 2 && coord >= 0 && lod >= 0);
+	const nir_scalar cx = nir_scalar_resolved(tex->src[coord].src.ssa, 0), cy = nir_scalar_resolved(tex->src[coord].src.ssa, 1);
+	if (!nir_scalar_is_const(cx) || !nir_scalar_is_const(cy)) {
+		return false;                   /* not folded yet */
+	}
+	assert(nir_src_is_const(tex->src[lod].src) && nir_src_as_uint(tex->src[lod].src) == 0);
+	const int64_t x = nir_scalar_as_int(cx), y = nir_scalar_as_int(cy);
+	const unsigned p = tex->texture_index;
+	const bool wide = f->ycc.bits > 8;
+	assert(x >= 0 && y >= 0 && x < (p == 0 ? f->w : b2l_ycc_pairs(&f->ycc, f->w)) &&
+	       y < (p == 0 ? f->h : b2l_ycc_rows(&f->ycc, f->h)));
+	const uint8_t *row = f->plane[p] + (size_t)y * f->stride[p];
+	int v[2] = { 0, 0 };
+	for (unsigned c = 0; c <= p; c++) {
+		const size_t i = p == 0 ? (size_t)x : 2 * (size_t)x + c;
+		v[c] = wide ? row[2 * i] | row[2 * i + 1] << 8 : row[i];
+	}
+	nir_def_rewrite_uses(&tex->def, nir_imm_ivec4(b, v[0], v[1], 0, 1));
+	nir_instr_remove(instr);
+	return true;
+}
+
+struct colour {
+	bool found;
+	float value[4];
+};
+
+static bool
+read_colour(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+	(void)b;
+	struct colour *a = data;
+	if (in->intrinsic == nir_intrinsic_store_deref && nir_intrinsic_get_var(in, 0)->data.mode == nir_var_shader_out) {
+		a->found = in->num_components == 4;
+		for (unsigned c = 0; c < 4 && a->found; c++) {
+			const nir_scalar v = nir_scalar_resolved(in->src[1].ssa, c);
+			a->found = nir_scalar_is_const(v);
+			a->value[c] = a->found ? (float)nir_scalar_as_float(v) : 0.0f;
+		}
+	}
+	return false;
+}
+
+static struct colour
+colour_of(const nir_shader *shader, struct frame *f)
+{
+	nir_shader *nir = nir_shader_clone(NULL, shader);
+	struct colour colour = { 0 };
+	bool progress;
+	do {
+		progress = false;
+		NIR_PASS(progress, nir, nir_shader_instructions_pass, give_frame, nir_metadata_control_flow, f);
+		NIR_PASS(progress, nir, nir_opt_constant_folding);
+		NIR_PASS(progress, nir, nir_opt_dce);
+	} while (progress);
+	nir_shader_intrinsics_pass(nir, read_colour, nir_metadata_all, &colour);
+	if (!colour.found) {
+		nir_print_shader(nir, stderr);
+	}
+	ralloc_free(nir);
+	return colour;
+}
+
+static int
+check_colours(void)
+{
+	static const uint32_t sizes[][2] = { { 16, 8 }, { 17, 9 }, { 1, 1 } };
+	const nir_shader_compiler_options *options = pan_shader_get_compiler_options_v7();
+	unsigned pixels = 0, kinds = 0, most = 0, biggest = 0;
+	state = 139;
+	for (unsigned layout = 0; layout < 6; layout++) {
+		struct frame f = { .ycc = { .bits = layout < 3 ? 8 : 10, .sx = layout % 3 < 2, .sy = layout % 3 == 0 } };
+		nir_shader *nir = b2l_ycc_shader(options, &f.ycc);
+		nir_validate_shader(nir, "a video's colours");
+		for (unsigned kind = 0; kind < 6 * ARRAY_SIZE(sizes); kind++) {
+			f.ycc.video = kind & 1;
+			f.ycc.matrix = (uint8_t)(kind / 2 % 3);
+			f.w = sizes[kind / 6][0];
+			f.h = sizes[kind / 6][1];
+			f.uniform = b2l_ycc_uniform(&f.ycc, f.w, f.h);
+			static uint8_t luma[2 * 17 * 9], chroma[4 * 17 * 9], want[4 * 17 * 9];
+			int32_t blend[2 * 17];
+			for (unsigned i = 0; i < sizeof(luma); i++) {
+				luma[i] = (uint8_t)rnd(256);
+			}
+			for (unsigned i = 0; i < sizeof(chroma); i++) {
+				chroma[i] = (uint8_t)rnd(256);
+			}
+			f.plane[0] = luma;
+			f.plane[1] = chroma;
+			f.stride[0] = b2l_ycc_bytes(&f.ycc, f.w);
+			f.stride[1] = b2l_ycc_bytes(&f.ycc, 2 * (size_t)b2l_ycc_pairs(&f.ycc, f.w));
+			b2l_ycc_convert(&f.ycc, want, 4 * f.w, f.w, f.h, luma, f.stride[0], chroma, f.stride[1], blend);
+			for (unsigned n = 0; n < 24; n++) {
+				/* the four corners, then anywhere */
+				f.x = n < 4 ? (n & 1) * (f.w - 1) : rnd(f.w);
+				f.y = n < 4 ? (n >> 1) * (f.h - 1) : rnd(f.h);
+				const struct colour got = colour_of(nir, &f);
+				const uint8_t *right = want + 4 * (f.y * f.w + f.x);
+				for (unsigned c = 0; c < 4; c++) {
+					if (!got.found || (int)(got.value[c] * 255.0f + 0.5f) != right[c]) {
+						fprintf(stderr, "colours: %u bits, chroma %u %u, %s range, matrix %u, %ux%u at %u,%u: channel %u is "
+						    "%f, not %u\n", f.ycc.bits, f.ycc.sx, f.ycc.sy, f.ycc.video ? "video" : "full", f.ycc.matrix,
+						    f.w, f.h, f.x, f.y, c, got.value[c] * 255.0f, right[c]);
+						return 1;
+					}
+				}
+				pixels++;
+			}
+			kinds++;
+		}
+		unsigned registers = 0, memory = 0;
+		const unsigned bytes = compile(nir, &registers, &memory);
+		assert(bytes > 0 && memory == 0);
+		most = MAX2(most, registers);
+		biggest = MAX2(biggest, bytes);
+		ralloc_free(nir);
+	}
+	printf("pass-check: a video's colours: %u pixels of %u kinds of frames as b2l_ycc_convert's, 6 shaders for the Mali-G76 of "
+	       "at most %u bytes and %u registers PASS\n", pixels, kinds, biggest, most);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -317,5 +485,5 @@ main(int argc, char **argv)
 	}
 	printf("pass-check: %u shaders, %u with nothing left in scratch and the right answer, all compiled for the Mali-G76 "
 	       "(at most %u registers, %u spilled) PASS\n", shaders, gone, most, spilled);
-	return 0;
+	return check_colours();
 }

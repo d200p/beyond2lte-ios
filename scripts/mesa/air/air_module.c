@@ -1481,7 +1481,9 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       if (!fty || fty->kind != AIR_TYPE_FUNCTION)
          return fail(r, "call without a function type");
       unsigned n = fty->num_members;
-      unsigned ids[64];
+      /* S10 port, round 139: 64 until boot 142. A function of iOS 27's effects library
+       * (Weather's) calls another with 66: two of its 651 were refused for it. */
+      unsigned ids[256];
       if (n >= ARRAY_SIZE(ids))
          return fail(r, "call of %u arguments", n);
       for (unsigned i = 0; i < n; i++) {

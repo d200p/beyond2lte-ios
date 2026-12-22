@@ -26,6 +26,9 @@ Likewise facts only: that iOS looks for a `flash` property in `/product/camera`
 and for `camera-front` and `camera-rear` in `/arm-io/isp` (round 127,
 `uefi/XnuLoader/DeviceTree.c`) is in ios-b1lte's and Scion's device trees;
 what each one is for was read here in MobileGestalt's logic.
+That the haptic server finds the motor's settings by the first name the device
+tree's root is `compatible` with (round 139, `B2LPlatformExpert.cpp`) is ios-b1lte's
+finding (B1L-0274, BSD-2-Clause).
 
 What this tree changed in them is marked "S10 port" in the files. The designs
 of `xnu-overlay/bsd/kern/b2l_exec_devices.h` and `b2l_hakios_dev.h` follow
@@ -37,7 +40,16 @@ Round 136, facts from Scion's documents and code, written anew here: the keys
 that tell the window server how many layers the display takes
 (`docs/ios27/DISPLAY-LAYERS.md`), and how a turned texture over the display's
 surface is answered (`docs/ios27/METAL-ROTATION.md`,
-`tools/ios27/metal2/TurnShaders.metal`, MIT-0).
+`tools/ios27/metal2/TurnShaders.metal`, MIT-0). The direction of its quarter
+turns is not used since round 139.
+
+Round 139, the same way: which of SpringBoard's requests for a low frame rate to
+raise, by which rule, and what it gains (`tools/ios27/metal/sbfps.m`,
+`docs/ios27/PACING.md`, MIT); the two keys of `IOMFBDisplayRefresh`; several
+buffers for the panel with the newest picture taking the place of one still
+waiting (its xnu fork's display driver at 7f4141a, APSL 2.0; for the Exynos 9810);
+and that a panic too early to be saved should still restart the phone. The
+registers of this phone's controller are facts from Samsung's kernel.
 
 Registers, pins, clocks and the sensors' settings of this phone were read as
 facts in Samsung's kernel for it (GPL, nothing copied) and in the phone's own

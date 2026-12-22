@@ -319,6 +319,7 @@ struct b2l_mali_bo {
 	B2LSurface *surface;                    /* an imported IOSurface (kB2LMaliBoImport) */
 	uint32_t cleanedSeed;                   /* the surface's seed at its last clean */
 	bool cleaned;                           /* cleaned since the import */
+	bool readOnly;                          /* round 139: B2L_MALI_IMPORT_READ */
 	int pid;                                /* round 126: the process that made it */
 };
 
@@ -478,7 +479,7 @@ private:
 	IOReturn boFree(void *owner, uint64_t handle);
 	void boFreeAll(void *owner);
 	IOMemoryDescriptor *boMemory(void *owner, uint32_t handle);
-	IOReturn boImport(void *owner, uint32_t id, uint64_t *out);
+	IOReturn boImport(void *owner, uint32_t id, bool readOnly, uint64_t *out);
 	void boSurfacesClean(bool before);
 	unsigned boSurfaces;            /* imported surfaces alive */
 	IOReturn jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out);
@@ -1819,7 +1820,7 @@ B2LMali::runtimeEnd()
 			bos[i].memory->complete();
 			OSSafeReleaseNULL(bos[i].memory);
 		}
-		if (bos[i].surface != NULL) {
+		if (bos[i].surface != NULL && !bos[i].readOnly) {
 			OSDecrementAtomic(&bos[i].surface->gpuImports);
 		}
 		OSSafeReleaseNULL(bos[i].surface);
@@ -2467,7 +2468,9 @@ B2LMali::boDrop(struct b2l_mali_bo *bo)
 	bo->memory->complete();
 	OSSafeReleaseNULL(bo->memory);
 	if (bo->surface != NULL) {
-		OSDecrementAtomic(&bo->surface->gpuImports);
+		if (!bo->readOnly) {
+			OSDecrementAtomic(&bo->surface->gpuImports);
+		}
 		OSSafeReleaseNULL(bo->surface);
 		boSurfaces--;
 	}
@@ -2530,9 +2533,14 @@ B2LMali::boMemory(void *owner, uint32_t handle)
  * imported surface is cleaned before and invalidated after each job
  * (boSurfacesClean). out: handle, GPU VA, bytes, bytes per row, width,
  * height, pixel format, offset of the pixels.
+ * Round 139, readOnly: the client only samples it (a video frame's planes,
+ * b2l_mtl.c's ycc_plane). The CPU's writes are cleaned before a job like any
+ * other's, but no job is taken to have written it, and the decoder's lock of
+ * the next frame does not wait for the GPU to be idle: whoever shows a frame
+ * holds its use count until the GPU is done with it.
  */
 IOReturn
-B2LMali::boImport(void *owner, uint32_t id, uint64_t *out)
+B2LMali::boImport(void *owner, uint32_t id, bool readOnly, uint64_t *out)
 {
 	if (bos == NULL) {
 		return kIOReturnNotReady;
@@ -2592,7 +2600,10 @@ B2LMali::boImport(void *owner, uint32_t id, uint64_t *out)
 	bo->resident = bytes;
 	bo->flags = B2L_MALI_BO_NOEXEC;
 	bo->surface = surface;          /* keeps b2l_surface_copy's reference */
-	OSIncrementAtomic(&surface->gpuImports);
+	bo->readOnly = readOnly;
+	if (!readOnly) {
+		OSIncrementAtomic(&surface->gpuImports);
+	}
 	boSurfaces++;
 	out[0] = index + 1;
 	out[1] = base;
@@ -2636,7 +2647,9 @@ B2LMali::boSurfacesClean(bool before)
 		}
 		seen++;
 		if (!before) {
-			b2l_surface_gpu_wrote(surface);
+			if (!bos[i].readOnly) {
+				b2l_surface_gpu_wrote(surface);
+			}
 			continue;
 		}
 		uint32_t seed = b2l_surface_current_seed(surface);
@@ -3567,7 +3580,8 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		break;
 	case kB2LMaliBoImport:
 		if (args->scalarInputCount == 1 && args->scalarOutputCount == 8) {
-			ret = owner->boImport(this, (uint32_t)args->scalarInput[0], args->scalarOutput);
+			ret = owner->boImport(this, (uint32_t)args->scalarInput[0],
+			    (args->scalarInput[0] & B2L_MALI_IMPORT_READ) != 0, args->scalarOutput);
 		} else {
 			ret = kIOReturnBadArgument;
 		}

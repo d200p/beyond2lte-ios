@@ -242,11 +242,13 @@ static void b2l_accessibility_before_init(vfs_context_t ctx)
  * bluetooth-le and CarPlay's four (car-integration and the others),
  * .b2l-before-haptics-v5 for round 137: /product/haptics came in round 136 with
  * no new name here, so iOS went on reading "no motor" (boot 140: "Haptics:
- * unsupported"; nothing ever asked the motor to move). Whoever adds a fact to
+ * unsupported"; nothing ever asked the motor to move),
+ * .b2l-before-model-v6 for round 139: the root's first name is D94AP
+ * (HWModelStr), not Samsung's (B2LPlatformExpert.cpp). Whoever adds a fact to
  * the device tree gives this a new name (tests/test_mg_refresh.py). Once the
  * backup exists nothing more happens. Returns 0 renamed, EEXIST already done. */
 static const char mg_cache_path[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
-static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-haptics-v5.plist";
+static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-model-v6.plist";
 static int b2l_mg_cache_refresh(vfs_context_t ctx)
 {
     vnode_t saved=NULLVP;

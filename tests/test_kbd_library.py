@@ -84,6 +84,51 @@ int main(void) {
 	return 0;
 }
 '''
+# SpringBoard by name, with the five methods that take a frame rate (round 139); one has other arguments than known.
+RATES = r'''
+#import <Foundation/Foundation.h>
+#undef assert
+#define assert(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+typedef struct CAFrameRateRange { float minimum, maximum, preferred; } CAFrameRateRange;
+static CAFrameRateRange got; static long got_fps; static unsigned got_reason;
+@interface CADisplayLink : NSObject @end
+@implementation CADisplayLink
+- (void)setPreferredFrameRateRange:(CAFrameRateRange)r { got = r; }
+- (void)setPreferredFramesPerSecond:(NSInteger)fps { got_fps = fps; }
+@end
+@interface CAAnimation : NSObject @end
+@implementation CAAnimation - (void)setPreferredFrameRateRange:(CAFrameRateRange)r { got = r; } @end
+@interface SBFFluidBehaviorSettings : NSObject @end
+@implementation SBFFluidBehaviorSettings
+- (void)setFrameRateRange:(CAFrameRateRange)r highFrameRateReason:(unsigned)why { got = r; got_reason = why; }
+@end
+@interface SBFAnimationSettings : NSObject @end
+@implementation SBFAnimationSettings
+- (void)setFrameRateRange:(CAFrameRateRange)r highFrameRateReason:(short)why { got = r; got_reason = (unsigned)why; }
+@end
+static bool is(float a, float b, float c) { return got.minimum == a && got.maximum == b && got.preferred == c; }
+int main(void) {
+	@autoreleasepool {
+		const float top = RAISED ? 60 : 30, link = RAISED ? 60 : 15;
+		CADisplayLink *l = [CADisplayLink new];
+		[l setPreferredFrameRateRange:(CAFrameRateRange){15, 120, 15}]; assert(is(15, 120, link));
+		[l setPreferredFrameRateRange:(CAFrameRateRange){10, 30, 0}]; assert(is(10, top, RAISED ? 60 : 0));
+		[l setPreferredFrameRateRange:(CAFrameRateRange){80, 120, 120}]; assert(is(80, 120, 120));
+		[l setPreferredFrameRateRange:(CAFrameRateRange){0, 0, 0}]; assert(is(0, 0, 0));
+		[l setPreferredFramesPerSecond:30]; assert(got_fps == (long)top);
+		[l setPreferredFramesPerSecond:0]; assert(got_fps == 0);
+		[l setPreferredFramesPerSecond:120]; assert(got_fps == 120);
+		[[CAAnimation new] setPreferredFrameRateRange:(CAFrameRateRange){30, 30, 30}]; assert(is(30, top, top));
+		[[SBFFluidBehaviorSettings new] setFrameRateRange:(CAFrameRateRange){15, 30, 30} highFrameRateReason:7];
+		assert(is(15, top, top) && got_reason == 7);
+		/* a method with other arguments keeps its own code */
+		[[SBFAnimationSettings new] setFrameRateRange:(CAFrameRateRange){15, 30, 30} highFrameRateReason:9];
+		assert(is(15, 30, 30) && got_reason == 9);
+		puts("rates ok");
+	}
+	return 0;
+}
+'''
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     library = tmp / 'b2l-kbd.dylib'
@@ -100,4 +145,19 @@ with tempfile.TemporaryDirectory() as tmp:
         assert 'b2l-kbd.dylib' in seen.stderr, 'the library was not inserted: ' + seen.stderr[-400:]
         assert seen.returncode == 0 and seen.stdout.strip() == f'{name} ok', \
             f'{name}: {seen.returncode} {seen.stdout} {seen.stderr[-600:]}'
-print('keyboard library: inserted into a plain program and into one with every class PASS')
+    # SpringBoard's rates are raised; not in another program, and not with b2l_sb_fps=0
+    asked = tmp / 'asked.dylib'
+    subprocess.run(['clang', *warn, '-dynamiclib', '-fblocks', '-framework', 'CoreFoundation', '-lobjc',
+                    '-DB2L_KBD_BOOT_ARGS="b2l_sb_fps=0"', '-install_name', str(asked),
+                    str(ROOT / 'userspace/b2l-kbd.c'), '-o', str(asked)], check=True)
+    (tmp / 'rates.m').write_text(RATES)
+    for name, insert, raised in (('SpringBoard', library, 1), ('Preferences', library, 0), ('asked/SpringBoard', asked, 0)):
+        program = tmp / 'rates' / str(raised) / name
+        program.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['clang', '-Wall', '-fobjc-arc', f'-DRAISED={raised}', '-framework', 'Foundation',
+                        str(tmp / 'rates.m'), '-o', str(program)], check=True)
+        seen = subprocess.run([str(program)], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, 'DYLD_INSERT_LIBRARIES': str(insert)})
+        assert seen.returncode == 0 and seen.stdout.strip() == 'rates ok', \
+            f'rates, {name}: {seen.returncode} {seen.stdout} {seen.stderr[-600:]}'
+print('keyboard library: inserted into a plain program and into one with every class; frame rates raised in SpringBoard alone PASS')

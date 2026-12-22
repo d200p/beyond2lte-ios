@@ -26,6 +26,7 @@ extern "C" void b2l_power_schedule_recovery(void);
 #define B2L_POWER_STEP_MS      100             /* "off" on a charger: power key poll */
 #define B2L_POWER_KICK_MS      10000           /* and charger watchdog kick */
 #define B2L_POWER_ON_HOLD_MS   1000            /* power key held this long starts the phone */
+#define B2L_POWER_READ_S       30              /* the text of a panic that could not be saved stays this long */
 
 extern "C" unsigned b2l_fb_panel_off_now(void);
 extern "C" void b2l_pmic_power_off_prepare(void);
@@ -64,10 +65,14 @@ delay_ms(void *ctx __unused, uint32_t ms)
 
 static const struct b2l_power_io b2l_power_ops = { NULL, pmu_read, pmu_write, power_key_down, delay_ms };
 
-/* Mapped at start: the halt path must not depend on the VM still working. */
+/* Mapped at start: the halt path must not depend on the VM still working. Since round 139 from arm64/b2l_early.c, as
+ * soon as threads run and long before the platform expert, so that an early panic can restart the phone. */
 extern "C" void
 b2l_power_init(void)
 {
+	if (b2l_power_gpio != NULL) {
+		return;
+	}
 	b2l_power_pmu = (volatile uint8_t *)ml_io_map(B2L_POWER_PMU, B2L_PMU_BYTES);
 	b2l_power_gpio = (volatile uint8_t *)ml_io_map(B2L_POWER_GPIO, 4096);
 }
@@ -144,6 +149,28 @@ b2l_power_panic_recovery(void)
 	for (;;) {
 		__builtin_arm_wfi();
 	}
+}
+
+/*
+ * Round 139: a panic before the log has its disk used to end with the text on the screen and a phone that only the
+ * side and volume keys could restart. The text stays B2L_POWER_READ_S seconds, long enough for a picture of it, then
+ * the phone goes into recovery as after any other panic. That a panic this early should restart at all is Scion's idea
+ * (docs/third-party.md); there it starts iOS again, which here would only meet the same panic.
+ * b2l_panic_recovery=0, or no registers yet: it returns, and the phone stays halted as before.
+ */
+extern "C" void
+b2l_power_panic_unsaved(void)
+{
+	int wanted = 1;
+
+	(void)PE_parse_boot_argn("b2l_panic_recovery", &wanted, sizeof(wanted));
+	if (!wanted || b2l_power_pmu == NULL || b2l_power_gpio == NULL) {
+		return;
+	}
+	for (unsigned s = 0; s < B2L_POWER_READ_S; s++) {
+		IODelay(1000000);
+	}
+	b2l_power_panic_recovery();
 }
 
 enum { B2L_RECOVERY_KEYS = 1, B2L_RECOVERY_TIMER = 2 };

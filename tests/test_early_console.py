@@ -40,6 +40,9 @@ static int host_quiet_arg;
 static int PE_parse_boot_argn(const char *name,void *out,size_t size){
  assert(size==sizeof(int));*(int*)out=!strcmp(name,"b2l_console_quiet")?host_quiet_arg:0;return 1;
 }
+#define __startup_func __attribute__((unused))
+#define STARTUP(phase,rank,function)
+enum {B2L_LOG_BAD_ARGUMENT=-1};
 static uint64_t mach_absolute_time(void){return 123000000;}
 static void absolutetime_to_nanoseconds(uint64_t ticks,uint64_t *ns){*ns=ticks;}
 static _Thread_local unsigned long long host_mpidr;
@@ -56,6 +59,10 @@ static int ml_set_interrupts_enabled(int on){int was=host_interrupts;host_interr
 static int ml_validate_nofault(vm_offset_t at,size_t size){(void)at;(void)size;return 0;}
 int b2l_log_panic_flush(void){assert(!host_interrupts);host_flushes++;return host_flush_error;}
 void b2l_power_panic_recovery(void){assert(host_flushes==2);host_recovery++;}
+static int host_shown,host_unsaved;
+void b2l_power_init(void){}
+void b2l_fb_panic_show(void){host_shown++;}
+void b2l_power_panic_unsaved(void){assert(host_shown);host_unsaved++;}
 void b2l_early_putc(char c);
 static void _doprnt(const char *fmt,va_list *args,void (*putc_fn)(char),int radix) {
  char text[512]; (void)radix; vsnprintf(text,sizeof(text),fmt,*args);
@@ -122,9 +129,17 @@ int main(void) {
  host_mpidr=0;panic_format("nested owner");
  assert(host_flushes==2&&host_recovery==1);
  assert(memcmp(snapshot,second+64,size)==0);
+ assert(!host_shown&&!host_unsaved);
  for(unsigned i=0;i<200;++i)b2l_early_trace("later panic detail %u\n",i);
  assert(memcmp(header,second+64,band)==0);
  free(snapshot);free(header);
+ /* The log has no disk yet: the text is shown and the phone restarts by itself later; an error of the disk itself
+  * leaves it on the screen; a second save that works restarts at once. */
+ b2l_panic_owner=0;host_flushes=0;host_flush_error=B2L_LOG_BAD_ARGUMENT;panic_format("too early");
+ assert(host_flushes==2&&host_recovery==1&&host_shown==1&&host_unsaved==1);
+ b2l_panic_owner=0;host_flushes=0;host_flush_error=5;panic_format("disk error");
+ assert(host_flushes==2&&host_recovery==1&&host_shown==2&&host_unsaved==1);
+ host_flush_error=0;
  const uint64_t bad_bases[]={B2L_FB_RESERVED_BASE-4096,B2L_FB_RESERVED_BASE+B2L_FB_RESERVED_SIZE-4096,UINT64_MAX-8};
  for(unsigned i=0;i<sizeof(bad_bases)/sizeof(bad_bases[0]);++i){
   b2l_active=0;args.Video.v_baseAddr=bad_bases[i];b2l_early_init(&args);assert(!b2l_active);

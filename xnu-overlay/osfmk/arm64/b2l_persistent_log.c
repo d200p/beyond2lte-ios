@@ -49,6 +49,8 @@ unsigned b2l_cpu_load_each(uint64_t*busy,uint64_t*idle,unsigned slots)
 }
 static struct b2l_log_ring console_ring;
 extern void b2l_fb_swap_snapshot(uint64_t out[7]);
+extern void b2l_fb_pace_snapshot(uint64_t out[6]); /* B2LFramebuffer.cpp, b2l_pace.h */
+extern bool b2l_fb_flip_snapshot(uint64_t out[3]); /* the same, b2l_flip.h */
 extern void b2l_acpm_dvfs_snapshot(int32_t temps[4], uint32_t sent_khz[3]);
 extern void b2l_iokit_busy_report(void);
 struct proc;
@@ -541,6 +543,12 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             /* (round 136: without temps= and sent_mhz=, -1 and 0 since the clocks moved to B2L ACPM's own line) */
             b2l_early_trace("B2L FRAMES: swaps=%llu max_gap_ms=%llu gaps_over_2s=%llu copies=%llu copy_total_ms=%llu copy_max_ms=%llu\n",
                 swaps[0],gap_ns/1000000,swaps[2],swaps[4],copy_total_ns/1000000,copy_max_ns/1000000);
+            uint64_t pace[6];b2l_fb_pace_snapshot(pace);
+            if(pace[4]>=500)b2l_early_trace("B2L FRAMES: while something moved (%llu ms): %llu.%llu pictures a second; %llu on time, %llu a refresh late, %llu two or three, %llu more\n",
+                pace[4],pace[5]/10,pace[5]%10,pace[0],pace[1],pace[2],pace[3]);
+            uint64_t flips[3];
+            if(b2l_fb_flip_snapshot(flips)&&flips[0])b2l_early_trace("B2L FRAMES: %llu pictures shown whole, %llu never seen (the next one was ready first); %llu refreshes of the panel\n",
+                flips[0]-(flips[1]<flips[0]?flips[1]:flips[0]),flips[1],flips[2]);
             b2l_iokit_busy_report();
             b2l_cputop_report();
             b2l_pcs_report();

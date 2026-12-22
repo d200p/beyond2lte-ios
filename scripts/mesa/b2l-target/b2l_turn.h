@@ -17,6 +17,14 @@
  * texture of the asked shape in memory of its own, and one more pass at the
  * end of the command buffer writes it, turned, into the surface.
  *
+ * Which way 1 and 3 turn is Core Animation's, not Scion's, whose shaders have
+ * the two the other way round. For a texture with rotation 3 it projects the
+ * panel's point (x, y) to the picture's column "height - y" and row "x"
+ * (MetalContext::update_projection_matrix of iOS 27.2.1, the case of a turned
+ * destination; tests/test_turn.py has the numbers). Read the other way, as in
+ * rounds 136 to 138, every landscape picture is upside down whichever way the
+ * phone is held, and the touches do not match it (boot 142, seen by the user).
+ *
  * Here: which pixel of the picture goes to a pixel of the surface, without
  * Mesa, so that tests/test_turn.py can run it.
  */
@@ -50,13 +58,13 @@ b2l_turn_map(uint32_t turn, uint32_t across, uint32_t down, struct b2l_turn_map 
 	const int32_t right = (int32_t)across - 1, bottom = (int32_t)down - 1;
 	switch (turn) {
 	case 1:
-		*m = (struct b2l_turn_map){ { 0, -1, bottom }, { 1, 0, 0 } };
+		*m = (struct b2l_turn_map){ { 0, 1, 0 }, { -1, 0, right } };
 		return true;
 	case 2:
 		*m = (struct b2l_turn_map){ { -1, 0, right }, { 0, -1, bottom } };
 		return true;
 	case 3:
-		*m = (struct b2l_turn_map){ { 0, 1, 0 }, { -1, 0, right } };
+		*m = (struct b2l_turn_map){ { 0, -1, bottom }, { 1, 0, 0 } };
 		return true;
 	default:
 		return false;

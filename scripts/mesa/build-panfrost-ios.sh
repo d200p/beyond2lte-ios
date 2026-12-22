@@ -149,6 +149,7 @@ cp "$repo/scripts/mesa/b2l-target/meson.build" "$repo/scripts/mesa/b2l-target/b2
   "$repo/scripts/mesa/b2l-target/b2l_eagl.c" "$repo/scripts/mesa/b2l-target/b2l_memset.c" \
   "$repo/scripts/mesa/b2l-target/b2l_mtl_sweep.c" "$repo/scripts/mesa/b2l-target/b2l_mtl.c" \
   "$repo/scripts/mesa/b2l-target/b2l_mtl.h" "$repo/scripts/mesa/b2l-target/b2l_ycc.h" \
+  "$repo/scripts/mesa/b2l-target/b2l_ycc_nir.h" \
   "$repo/scripts/mesa/b2l-target/b2l_pass_clock.h" \
   "$repo/scripts/mesa/b2l-target/b2l_written.h" "$repo/scripts/mesa/b2l-target/b2l_turn.h" \
   "$repo/scripts/mesa/b2l-target/b2l_pass_check.c" \

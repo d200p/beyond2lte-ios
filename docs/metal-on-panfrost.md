@@ -1750,7 +1750,8 @@ a texture of the turned size over the panel's surface, with a `rotation` in
 its descriptor (3 on a phone on its side). It was refused, and the panel kept
 its last upright picture. Now the caller draws into a texture of its own and
 one more pass at the end of the command buffer writes it, turned, into the
-surface (`b2l_turn.h`, after Scion's `TurnShaders.metal`). Upright nothing
+surface (`b2l_turn.h`, after Scion's `TurnShaders.metal`, whose direction was
+wrong: see round 139). Upright nothing
 changes. The turning itself comes from the sensor hub
 ([sensors-bringup.md](sensors-bringup.md)).
 
@@ -1819,3 +1820,110 @@ now 128 bytes, half of the register file, not 256.
 its first two minutes; without it the next sleep of the screen ends SpringBoard.
 Once iOS has set a level through the service it is not why, and it stays
 (`B2LBacklight.h`, `tests/test_backlight_withdraw.py`).
+
+### Round 139: landscape was upside down
+
+Boot 142 (build 131), seen by the user: the interface turns, but the wrong way
+round. The log has the phone on its left side and on its right side told apart
+(orientation 3 and 4), and the same texture rotation, 3, asked for in both.
+
+Core Animation keeps one bit for a turned destination. With it the texture has
+the turned size and `rotation` 3, and the projection sends the panel's point
+(x, y) to the picture's column `height - y` and row `x`. The numbers come from
+running `MetalContext::update_projection_matrix` of iOS 27.2.1 for a panel of
+1179 x 2556. The pass that stores the picture read column `y` and row
+`width - x`, half a turn away, so both landscapes were upside down and a touch
+landed on the opposite side of what was under the finger. Turns 1 and 3 are
+exchanged in `b2l_turn.h`, and `tests/test_turn.py` now holds turn 3 against
+that projection instead of against Scion's shaders. Scion exchanged the two
+landscape codes of the sensor instead (18 November): the picture is upright
+that way, the touches are not. Not on the phone yet.
+
+### Round 139, second part: a video's colours on the GPU, and what a video left behind
+
+The target is a steady 60 pictures a second. Boot 142 showed 43 to 54 in its
+best half minutes.
+
+**The colours of a video frame.** iOS's decoder writes two planes, and one
+texture over both was filled by the CPU: 11 ms a 1080p frame and one more to
+upload it, 18.6 s for the 1501 frames of one video. A pass of the port's own
+does it now (`b2l_ycc_nir.h`): the planes are bound as integer textures and the
+fragment shader does the CPU's integer arithmetic, not a float version of it, so
+the two can be compared exactly. The first frames of each layout are: two rows of
+the GPU's picture against the CPU's. After three that differ the CPU does the
+rest of the boot ("mtl M4: ... on the core"). `tests/test_ycc.py` runs the
+shader on the host, and `b2l_pass_check.c` folds it in the real Mesa.
+
+The planes are imported **read only** (`B2L_MALI_IMPORT_READ`): the decoder's
+next lock of the surface does not wait for the GPU, and the surface's
+"written by the GPU" mark stays as it is.
+
+**24 pictures of 8 MB each stayed after the video**, with the surfaces under
+them about 270 MB. A shadow nobody has drawn from for two seconds is given back
+(`shadows_let_go`), and all of them when memory is short.
+
+**Weather stood still for 0.9 and 1.3 s.** It asks for each of the 17 functions
+of an effects library about a hundred times. One was not understood by the
+reader ("call of 66 arguments": the limit was 63), and what is not understood was
+read three times again at each request, 6 ms a read. The limit is 255, and a
+module once refused is not read again. All 1371 functions of iOS 27's libraries
+extracted so far are read. Weather's animated backgrounds are still refused:
+their buffers hold constants of their own (`air.indirect_constant`), which the
+front end does not bind.
+
+**What was late is now counted.** Every 30 seconds in which something moved for
+half a second or more, the log has "B2L FRAMES: while something moved": pictures
+a second over the moving time alone, and how many came on time, one refresh
+late, two or three, or more (`b2l_pace.h`, `tests/test_pace.py`). The counts of
+the rounds before divided by the whole time, still moments too.
+
+### Round 139, third part: a tap that trembles
+
+YouTube's controls came up at one tap in many. While they are hidden its page
+prevents every touchmove that is not where the touch began, and WebKit then
+makes no click. The panel reports every tremble. The two taps of boot 142 that
+brought the controls up lasted 17 and 26 ms and did not move; most of those
+longer than 90 ms were not tried as clicks at all. A finger now stays where it
+came down until it is 0.7 mm away (`b2l_touch_still.h`, boot-arg
+`b2l_touch_still` in micrometres, 0 for the old way; `tests/test_touch_still.py`).
+63 of that boot's 64 taps ended within that distance; UIKit asks for 1.7 mm
+before it scrolls. That this was the whole cause is to be seen on the phone.
+
+### Round 139, fourth part: towards 60 pictures a second
+
+Written and tried on the host only; the phone has not run it yet.
+
+**The Home Screen asked for less.** iOS 27's SpringBoard tells Core Animation it
+would like 15 or 30 pictures a second for much of its own motion, which saves
+power on a ProMotion iPhone. `userspace/b2l-kbd.c` raises those requests to 60
+in SpringBoard alone (`rate_install`): five methods, each changed only if its
+arguments are the ones known. Scion found and measured this on a Galaxy S9 with
+the same iOS (44 pictures a second in a swipe before, 58 after, and a phone 1 to
+3 degrees warmer). `b2l_sb_fps=0` leaves the requests alone. The log has "B2L SB
+FPS": which methods were changed, and once a minute how many requests were
+raised.
+
+**The panel had one buffer.** Every picture was drawn into the memory the
+display controller was reading, so a picture in motion could show the top of one
+frame and the bottom of another. There are three now (`b2l_flip.h`): the GPU
+draws where the controller is not reading, then the controller is given the new
+address, which it takes at its next refresh. Nobody waits for that refresh. A
+picture that is ready while the one before still waits takes its place. The
+buffer of the boot loader stays the first of the three; the CPU's paths, the
+black of a sleeping panel and the text of a panic go there and the panel is
+pointed back at it. If eight requests in a row are not taken the driver says so
+and goes on with one buffer. `b2l_fb_flip=0`: one buffer from the start.
+`tests/test_flip.py` runs the driver's own functions against a model of the
+controller. The log has the first four pictures ("picture 1, buffer 1 at ...:
+taken after ... us") and then, beside "B2L FRAMES", how many were shown whole and
+how many were never seen.
+
+**The panel's rate is said.** backboardd asked the display for
+`IOMFBDisplayRefresh` and got nothing. It is told 60 Hz (`publishRefresh`,
+`b2l_fb_refresh=0` not to). Where Scion tried it the pace did not change.
+
+**A panic before the log has its disk** left the phone halted, to be restarted by
+hand. It now shows the text for 30 seconds and restarts into recovery
+(`b2l_power_panic_unsaved`; `b2l_panic_recovery=0` keeps it halted). For that the
+registers that restart the phone are mapped as soon as threads run, not when the
+platform expert starts.

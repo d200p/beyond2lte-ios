@@ -49,7 +49,7 @@ public:
 	OSSerialize              *serializedProperties; /* immutable readback snapshot */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 	volatile UInt32           gpuWritten;   /* the GPU may have written it since a CPU reader last looked */
-	volatile SInt32           gpuImports;   /* buffer objects Mesa made of it (B2LMali::boImport) that are alive */
+	volatile SInt32           gpuImports;   /* buffer objects Mesa made of it to draw into (B2LMali::boImport) that are alive */
 	/* IOSurfaceIncrementUseCount/DecrementUseCount (traps 0, 1): processes
 	 * holding the surface, per category (0, 1). Boot 101: iOS's library
 	 * answers IOSurfaceIsInUse from the state page's u64 at +0x18, which

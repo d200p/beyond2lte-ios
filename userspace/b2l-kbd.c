@@ -21,17 +21,21 @@
  *
  * Round 122: the same library also keeps the status bar clear of the S10's
  * camera hole (hole_install, below) and finds the images iOS has for a
- * wide-color display only (gamut_install).
+ * wide-color display only (gamut_install). Round 139: in SpringBoard it also
+ * raises the frame rates the Home Screen asks for (rate_install).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
 #include <os/log.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #define B2L_KBD_INTERVAL_NS 2000000000ull
 
@@ -264,6 +268,164 @@ hole_start(const char *args)
 	hole_install();
 }
 
+/* ---- 60 pictures a second ---- */
+
+/*
+ * iOS 27's SpringBoard asks Core Animation for fewer pictures than the panel
+ * can show for much of its own motion: the Home Screen's display link wants 15
+ * to 120 a second and prefers 15 (or 20 to 120 and 30), and some of its spring
+ * and fade settings end at 20 or 30. On an iPhone with ProMotion that saves
+ * power; on a 60 Hz panel a third of a swipe's pictures are never drawn.
+ *
+ * Found, measured and first corrected by Scion on a Galaxy S9 with this same
+ * build of iOS (tools/ios27/metal/sbfps.m, docs/ios27/PACING.md, MIT; see
+ * docs/third-party.md): 44 pictures a second in a swipe as asked, 58 raised, and
+ * the phone 1 to 3 degrees warmer. The rule is theirs: a range that ends below
+ * 60 ends at 60 and prefers it; one that goes further but prefers less than 60
+ * prefers 60; everything else is left as it is. A method whose arguments are not
+ * the ones known is not touched. b2l_sb_fps=0 in the boot arguments: as Apple asks.
+ */
+#define PANEL_HZ 60.0f
+
+struct rate_range {
+	float minimum, maximum, preferred;      /* CAFrameRateRange */
+};
+static unsigned rate_seen, rate_changed;
+
+static struct rate_range
+rate_raised(struct rate_range r)
+{
+	const int ends = r.maximum > 0 && r.maximum < PANEL_HZ;
+
+	__atomic_fetch_add(&rate_seen, 1, __ATOMIC_RELAXED);
+	if (ends || (r.preferred > 0 && r.preferred < PANEL_HZ)) {
+		__atomic_fetch_add(&rate_changed, 1, __ATOMIC_RELAXED);
+		r.preferred = PANEL_HZ;
+		r.maximum = ends ? PANEL_HZ : r.maximum;
+	}
+	return r;
+}
+
+typedef void (*range_fn)(id self, SEL cmd, struct rate_range r);
+typedef void (*reason_fn)(id self, SEL cmd, struct rate_range r, unsigned reason);
+typedef void (*fps_fn)(id self, SEL cmd, long fps);
+static range_fn link_range_original, animation_range_original;
+static reason_fn fluid_range_original, settings_range_original;
+static fps_fn link_fps_original;
+
+static void
+link_range(id self, SEL cmd, struct rate_range r)
+{
+	link_range_original(self, cmd, rate_raised(r));
+}
+
+static void
+animation_range(id self, SEL cmd, struct rate_range r)
+{
+	animation_range_original(self, cmd, rate_raised(r));
+}
+
+static void
+fluid_range(id self, SEL cmd, struct rate_range r, unsigned reason)
+{
+	fluid_range_original(self, cmd, rate_raised(r), reason);
+}
+
+static void
+settings_range(id self, SEL cmd, struct rate_range r, unsigned reason)
+{
+	settings_range_original(self, cmd, rate_raised(r), reason);
+}
+
+static void
+link_fps(id self, SEL cmd, long fps)
+{
+	__atomic_fetch_add(&rate_seen, 1, __ATOMIC_RELAXED);
+	if (fps > 0 && fps < (long)PANEL_HZ) {
+		__atomic_fetch_add(&rate_changed, 1, __ATOMIC_RELAXED);
+		fps = (long)PANEL_HZ;
+	}
+	link_fps_original(self, cmd, fps);
+}
+
+#define RANGE_TYPES "v28@0:8{CAFrameRateRange=fff}16"
+#define REASON_TYPES "v32@0:8{CAFrameRateRange=fff}16I28"
+static const struct {
+	const char *class, *method, *types;
+	IMP with;
+	void *original;
+} rate_methods[] = {
+	{ "CADisplayLink", "setPreferredFrameRateRange:", RANGE_TYPES, (IMP)link_range, &link_range_original },
+	{ "CADisplayLink", "setPreferredFramesPerSecond:", "v24@0:8q16", (IMP)link_fps, &link_fps_original },
+	{ "CAAnimation", "setPreferredFrameRateRange:", RANGE_TYPES, (IMP)animation_range, &animation_range_original },
+	{ "SBFFluidBehaviorSettings", "setFrameRateRange:highFrameRateReason:", REASON_TYPES, (IMP)fluid_range,
+	    &fluid_range_original },
+	{ "SBFAnimationSettings", "setFrameRateRange:highFrameRateReason:", REASON_TYPES, (IMP)settings_range,
+	    &settings_range_original },
+};
+#define RATE_METHODS (sizeof(rate_methods) / sizeof(rate_methods[0]))
+
+/* A line on the kernel's console, where the USB log shows it. */
+static void
+console_line(const char *line)
+{
+	const int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	if (fd >= 0) {
+		(void)!write(fd, line, strlen(line));
+		close(fd);
+	}
+	os_log(log_handle, "%{public}s", line);
+}
+
+static void
+rate_install(const char *args)
+{
+	if (strcmp(getprogname(), "SpringBoard") != 0) {
+		return;
+	}
+	if (boot_number(args, "b2l_sb_fps", 60) != 60) {
+		console_line("B2L SB FPS: the Home Screen's frame rates as Apple asks for them (b2l_sb_fps)\n");
+		return;
+	}
+	unsigned raised = 0;
+	for (unsigned i = 0; i < RATE_METHODS; i++) {
+		Class c = objc_lookUpClass(rate_methods[i].class);
+		Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName(rate_methods[i].method)) : NULL;
+		const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+		if (types == NULL || strcmp(types, rate_methods[i].types) != 0) {
+			continue;
+		}
+		/* the original first: another thread may call the method from the moment it is changed */
+		const IMP original = method_getImplementation(m);
+		memcpy(rate_methods[i].original, &original, sizeof(original));
+		method_setImplementation(m, rate_methods[i].with);
+		raised |= 1u << i;
+	}
+	char line[160];
+	snprintf(line, sizeof(line), "B2L SB FPS: the Home Screen asks for 60 pictures a second at least (b2l_sb_fps): methods 0x%x of 0x%x\n",
+	    raised, (1u << RATE_METHODS) - 1);
+	console_line(line);
+
+	static dispatch_source_t timer;
+	static unsigned said;
+	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+	if (timer == NULL) {
+		return;
+	}
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 60 * (int64_t)NSEC_PER_SEC), 60 * NSEC_PER_SEC, NSEC_PER_SEC);
+	dispatch_source_set_event_handler(timer, ^{
+		const unsigned changed = __atomic_load_n(&rate_changed, __ATOMIC_RELAXED);
+		if (changed != said) {
+			char text[96];
+			snprintf(text, sizeof(text), "B2L SB FPS: %u of %u requests raised so far\n", changed,
+			    __atomic_load_n(&rate_seen, __ATOMIC_RELAXED));
+			console_line(text);
+			said = changed;
+		}
+	});
+	dispatch_resume(timer);
+}
+
 __attribute__((constructor)) static void
 b2l_kbd_start(void)
 {
@@ -280,6 +442,7 @@ b2l_kbd_start(void)
 			gamut_install();
 		}
 		hole_start(args);
+		rate_install(args);
 	}
 	/* UIKit is up once the main queue runs (UIApplicationMain). */
 	dispatch_async(dispatch_get_main_queue(), ^{

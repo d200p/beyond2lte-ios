@@ -26,6 +26,9 @@ void b2l_drm_note(const char *format, ...) __attribute__((format(printf, 1, 2)))
  * belongs to the caller; b2l_drm_surface_fd_close closes it. -1 on failure.
  */
 int b2l_drm_surface_fd(uint32_t surface_id, uint64_t bytes);
+/* Round 139: the same for a surface that is only sampled: the kernel neither marks it as drawn after each job nor has
+ * the CPU's next lock of it wait for the GPU (B2L_MALI_IMPORT_READ). */
+int b2l_drm_surface_fd_read(uint32_t surface_id, uint64_t bytes);
 void b2l_drm_surface_fd_close(int fd);
 
 #ifdef __cplusplus

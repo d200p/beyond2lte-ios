@@ -110,6 +110,17 @@ had not been changed with the facts. It is now
 (`com.apple.MobileGestalt.b2l-before-haptics-v5.plist`), and
 `tests/test_mg_refresh.py` fails when a fact is added without a new name.
 
+**Boot 142 (build 131): asked for, and the server had no settings.** iOS now
+knows of the motor, and the haptic server ended each time it was started,
+because it looks for the motor's settings in a folder named after the model
+the device tree's root is `compatible` with. Ours said `samsung,beyond2lte`;
+iOS has a folder for the iPhone we say we are. Every request made SpringBoard
+wait 1 to 6 seconds for a server that was gone, so it was also a source of
+lost frames. Since round 139 the root is compatible with the iPhone's two names
+first and with the phone's own after them (`b2l_model_name` in
+`B2LPlatformExpert.cpp`; `b2l_hw_model=0` leaves it alone). That this is what
+the server wants was found by ios-b1lte (B1L-0274). Not on the phone yet.
+
 ## Round 137: the start of a sound, and the work intervals
 
 **A gap of 24 ms just after a sound began.** With cycles of 4096 frames iOS

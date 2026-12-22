@@ -9,6 +9,7 @@
 #if defined(B2L)
 #include <kern/misc_protos.h>
 #include <kern/clock.h>
+#include <kern/startup.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 extern unsigned char iso_font[256 * 16];
@@ -33,6 +34,9 @@ static unsigned b2l_console_cpu(void)
 }
 extern void b2l_smp_dump(void);
 extern void b2l_power_panic_recovery(void);     /* iokit/Kernel/arm/B2LPower.cpp */
+extern void b2l_power_panic_unsaved(void);      /* the same */
+extern void b2l_power_init(void);
+extern void b2l_fb_panic_show(void);            /* iokit/Kernel/arm/B2LFramebuffer.cpp */
 
 static void
 b2l_clear_row(unsigned row)
@@ -180,6 +184,14 @@ void b2l_early_critical_exit(int pid,unsigned name_space,uint64_t code,int signa
     __atomic_store_n(&b2l_critical_exit.ready,1,__ATOMIC_RELEASE);
 }
 
+/* The registers that restart the phone, from here on also for a panic before IOKit has its platform expert. */
+__startup_func
+static void b2l_early_power(void)
+{
+    if (b2l_active) b2l_power_init();
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, b2l_early_power);
+
 /* The return addresses of this CPU's kernel stack, from here through the exception it came in by. Slid: the anchor is
  * where b2l_early_panic was loaded. */
 static void b2l_panic_stack(void)
@@ -201,7 +213,8 @@ static void b2l_panic_stack(void)
  * once iOS runs, and to a log whose thread had stopped; only a forced reset was left (boots 112 and 113). Now the
  * panicking CPU saves the log itself, first with the typed fault above, then again with the panic's own message and
  * the stack, and the phone restarts into recovery by itself (b2l_panic_recovery=0: it stays halted). If the log
- * cannot be saved, as in a panic before the disk is up, the old path goes on and the text stays on the screen.
+ * cannot be saved the text stays on the screen: for good, or (round 139) for half a minute when the log had no disk yet,
+ * as in a panic early in the start, and then the phone restarts into recovery too.
  */
 static void b2l_panic_record(const char *fmt, va_list *args)
 {
@@ -216,7 +229,14 @@ static void b2l_panic_record(const char *fmt, va_list *args)
     }
     b2l_panic_stack();
     b2l_early_trace("B2L PANIC: end of the record (first save %d)\n", saved);
-    if (b2l_log_panic_flush() && saved) return;
+    if (b2l_log_panic_flush() && saved) {
+        b2l_fb_panic_show();
+        if (saved == B2L_LOG_BAD_ARGUMENT) {
+            b2l_early_trace("B2L PANIC: the log has no disk yet: into recovery in half a minute\n");
+            b2l_power_panic_unsaved();
+        }
+        return;
+    }
     b2l_power_panic_recovery();
 }
 

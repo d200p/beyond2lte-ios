@@ -18,10 +18,13 @@ pre = r'''
 #include <cstdint>
 #include <thread>
 #include <cstdio>
-constexpr uint64_t NSEC_PER_SEC = 1000000000;
+#include <cstring>
+constexpr uint64_t NSEC_PER_SEC = 1000000000, NSEC_PER_MSEC = 1000000;
+#include "b2l_pace.h"
 static uint64_t now;
 static uint64_t mach_absolute_time() { return now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *ticks) { *ticks = ns; }
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
 '''
 post = r'''
 int main() {
@@ -49,5 +52,6 @@ with tempfile.TemporaryDirectory(prefix='b2l-fb-timing-') as temporary:
     c.write_text(pre + body + post)
     subprocess.run(shlex.split(os.environ.get('CXX', 'clang++')) +
                    ['-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror',
+                    '-I', str(repo / 'xnu-overlay/iokit/Kernel/arm'),
                     '-pthread', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

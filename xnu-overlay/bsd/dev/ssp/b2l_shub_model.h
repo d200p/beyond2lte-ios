@@ -141,9 +141,9 @@ b2l_shub_event(unsigned sensor, const uint8_t *data, int32_t range_g, int32_t v[
  * Which way up the phone is, UIDeviceOrientation's numbers, from the accelerometer in iOS's sign (16.16 g):
  *   1 portrait (y -1 g), 2 upside down (y +1), 3 landscape with the top of the phone to the left (x -1), 4 with the top to
  *   the right (x +1), 5 face up (z -1), 6 face down (z +1). A new one counts once it has held for 300 ms.
- * 3 and 4 are Apple's: 3 turns the interface so that its top is the phone's right edge, which is where the turned
- * picture's top goes too (scripts/mesa/b2l-target/b2l_turn.h, turn 3). Scion's library has the two the other way round
- * since 18 November, by its own words not checked on a phone; `swap` (b2l_shub_turn=1) is that way.
+ * 3 and 4 are Apple's: 3 turns the interface so that its top is the phone's right edge. Scion's library has the two the
+ * other way round since 18 November; `swap` (b2l_shub_turn=1) is that way. It hides a picture that is stored upside down
+ * (scripts/mesa/b2l-target/b2l_turn.h, corrected in round 139) and leaves the touches the wrong way round.
  */
 #define B2L_TURN_LEAST          49152           /* 0.75 g */
 #define B2L_TURN_HOLD_MS        300u

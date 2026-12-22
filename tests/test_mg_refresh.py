@@ -10,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 seed = (ROOT / 'xnu-overlay/bsd/kern/b2l_persona_seed.c').read_text(encoding='utf-8')
 sound = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LSound.cpp').read_text(encoding='utf-8')
 
-NAME = 'haptics-v5'
-FACTS = {'acoustic-id': 8017, 'closed-loop': 1, 'supports-3rd-party-haptics': 1, 'power-control-features': 2}
+NAME = 'model-v6'
+FACTS = {'compatible': 'D94AP iPhone17,2', 'acoustic-id': 8017, 'closed-loop': 1, 'supports-3rd-party-haptics': 1, 'power-control-features': 2}
 
 names = re.findall(r'com\.apple\.MobileGestalt\.b2l-before-([a-z0-9-]+)\.plist"', seed)
 assert names == [NAME], names
@@ -19,6 +19,8 @@ assert seed.count('.b2l-before-' + NAME + ' for') == 1, 'the name is not explain
 body = sound[sound.index('\nB2LSound::haptics(void)\n{'):sound.index('\nb2l_haptics_retract(void)\n{')]
 table = body[body.index('facts[] = {'):body.index('};', body.index('facts[] = {'))]
 told = {k: int(v) for k, v in re.findall(r'\{ "([a-z0-9-]+)", (\d+) \}', table)}
+expert = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LPlatformExpert.cpp').read_text(encoding='utf-8')
+told['compatible'] = re.search(r'names\[\] = "([^"]+)"', expert)[1].replace('\\0', ' ')
 told['acoustic-id'] = int(re.search(r'const uint32_t id = (\d+);', sound)[1])
 assert told == FACTS, told
 # moved aside before launchd starts, by default in the image the workflow builds

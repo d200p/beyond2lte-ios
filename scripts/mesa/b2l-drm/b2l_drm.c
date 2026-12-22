@@ -72,6 +72,7 @@ struct bo {
 	uint8_t *cpu;
 	int live;
 	uint32_t surface;               /* imported IOSurface id, 0 for our own */
+	int read_only;                  /* round 139: imported to be sampled only */
 	uint64_t last_seq;              /* boot 98: the last queued chain whose submit named it */
 	uint32_t next_mapped;           /* round 124: the next one in its drm.mapped list, or 0 */
 };
@@ -85,7 +86,7 @@ struct bo {
 #define SURFACE_FDS 64
 static struct {
 	pthread_mutex_t lock;
-	struct { int fd; dev_t dev; ino_t ino; uint32_t id; } e[SURFACE_FDS];
+	struct { int fd; dev_t dev; ino_t ino; uint32_t id; int read_only; } e[SURFACE_FDS];
 } surface_fds = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 static struct {
@@ -917,8 +918,8 @@ drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle)
  * b2l_drm_surface_fd (an unlinked sparse file of the surface's size, so
  * Mesa's lseek finds the size); exporting is not supported.
  */
-int
-b2l_drm_surface_fd(uint32_t surface_id, uint64_t bytes)
+static int
+surface_fd(uint32_t surface_id, uint64_t bytes, int read_only)
 {
 	char path[] = "/private/var/tmp/b2l-surface-XXXXXX";
 	int fd = mkstemp(path);
@@ -941,6 +942,7 @@ b2l_drm_surface_fd(uint32_t surface_id, uint64_t bytes)
 		surface_fds.e[i].dev = st.st_dev;
 		surface_fds.e[i].ino = st.st_ino;
 		surface_fds.e[i].id = surface_id;
+		surface_fds.e[i].read_only = read_only;
 	}
 	pthread_mutex_unlock(&surface_fds.lock);
 	if (i == SURFACE_FDS) {
@@ -948,6 +950,18 @@ b2l_drm_surface_fd(uint32_t surface_id, uint64_t bytes)
 		return -1;
 	}
 	return fd;
+}
+
+int
+b2l_drm_surface_fd(uint32_t surface_id, uint64_t bytes)
+{
+	return surface_fd(surface_id, bytes, 0);
+}
+
+int
+b2l_drm_surface_fd_read(uint32_t surface_id, uint64_t bytes)
+{
+	return surface_fd(surface_id, bytes, 1);
 }
 
 void
@@ -978,6 +992,7 @@ drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 {
 	struct stat st;
 	uint32_t id = 0;
+	int read_only = 0;
 	if (!ours(fd) || fstat(prime_fd, &st) != 0) {
 		return fail(EBADF);
 	}
@@ -985,19 +1000,21 @@ drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 	for (unsigned i = 0; i < SURFACE_FDS; i++) {
 		if (surface_fds.e[i].id != 0 && surface_fds.e[i].dev == st.st_dev && surface_fds.e[i].ino == st.st_ino) {
 			id = surface_fds.e[i].id;
+			read_only = surface_fds.e[i].read_only;
 		}
 	}
 	pthread_mutex_unlock(&surface_fds.lock);
 	if (id == 0) {
 		return fail(EBADF);
 	}
-	uint64_t in[1] = { id }, out[8] = { 0 };
+	uint64_t in[1] = { id | (read_only ? B2L_MALI_IMPORT_READ : 0) }, out[8] = { 0 };
 	uint32_t count = 8;
 	pthread_mutex_lock(&drm.lock);
 	/* As DRM does for one dma-buf: the same handle while it is open
-	 * (panfrost_bo_import asks twice, then closes it once). */
+	 * (panfrost_bo_import asks twice, then closes it once). Round 139: one
+	 * that may be drawn into does for sampling too, not the other way round. */
 	for (uint32_t h = 1; h <= drm.top; h++) {
-		if (drm.bos[h].live && drm.bos[h].surface == id) {
+		if (drm.bos[h].live && drm.bos[h].surface == id && (read_only || !drm.bos[h].read_only)) {
 			*handle = h;
 			pthread_mutex_unlock(&drm.lock);
 			return 0;
@@ -1019,6 +1036,7 @@ drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 	bo->flags = PANFROST_BO_NOEXEC;
 	bo->live = 1;
 	bo->surface = id;
+	bo->read_only = read_only;
 	*handle = (uint32_t)out[0];
 	pthread_mutex_unlock(&drm.lock);
 	/* (round 136: a process's first four, not every one: 322 lines in boot 139) */

@@ -58,9 +58,15 @@ texture over the panel's surface. Refused, as until this round, the panel
 kept its last upright picture. See "Turned textures" in
 [metal-on-panfrost.md](metal-on-panfrost.md).
 
-Which landscape is which was taken from Apple's documentation and checked
-against the turn Core Animation asks for: 3 is the top of the phone to the
-left. If the interface turns the wrong way, `b2l_shub_turn=1` swaps the two.
+Which landscape is which was taken from Apple's documentation: 3 is the top
+of the phone to the left. `b2l_shub_turn=1` swaps the two.
+
+**Boot 142: it turned, upside down on both sides.** The orientation was right
+(3 on the left side, 4 on the right side in the log); the picture was stored
+half a turn round. That is corrected where the picture is stored (round 139 in
+[metal-on-panfrost.md](metal-on-panfrost.md)). Swapping the two landscapes
+would straighten the picture and leave the touches the wrong way round. Not
+on the phone yet.
 
 **Boot 140: it never turned.** The part inside backboardd first asks which
 program it is in, and gave the call 256 bytes for the path. iOS's kernel

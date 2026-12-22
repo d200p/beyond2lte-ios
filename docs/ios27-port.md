@@ -528,7 +528,8 @@ times for a texture of pixel format 500 over the frames' surfaces, and Photos
 two-plane YCbCr formats: one texture over both planes of a surface, read as
 colours. `scripts/mesa/b2l-target/b2l_ycc.h` converts the planes on the CPU
 (8 and 10 bits; 4:2:0, 4:2:2, 4:4:4; video and full range; BT.601, 709,
-2020), and `b2l_mtl.c` keeps the result as an RGBA8 shadow of the surface
+2020; since round 139 the GPU does it, see `docs/metal-on-panfrost.md`), and
+`b2l_mtl.c` keeps the result as an RGBA8 shadow of the surface
 like the ones of round 124, filled again when the decoder writes the next
 frame. The log says what a frame costs ("video frames as colours"). Not
 done: the packed 10-bit formats, the formats that read the codes

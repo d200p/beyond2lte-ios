@@ -251,6 +251,44 @@ IONetworkStackUserClient::setProperties(OSObject *properties)
 	return kIOReturnUnsupported;
 }
 
+/*
+ * Round 139: the model's internal name. hw.model (IODTPlatformExpert::getModelName) is the first "compatible" of the
+ * root, and MobileGestalt's HWModelStr is hw.model. Here it was "samsung,beyond2lte", and what iOS keeps in a folder of
+ * the model's name was not found: the haptic server in audiomxd looked for /Library/Audio/Tunings/samsung,beyond2lte/
+ * Haptics/hapticengineconfig.plist and gave up ("Haptic Engine & Server Failure", boot 142), so the phone never
+ * vibrated and every feedback kept SpringBoard waiting for a server that was not there. As in an iPhone17,2's own
+ * device tree the root says "D94AP", "iPhone17,2" now, and "D94AP" as its target-sub-type; the Samsung name stays after
+ * them for this port's drivers, which have matched by now. The way of malthiscode/ios-b1lte (B1L-0274, BSD-2-Clause),
+ * on this same phone. b2l_hw_model=0 leaves the root as it was. MobileGestalt keeps the old name on the disk:
+ * bsd/kern/b2l_persona_seed.c sets that file aside once more.
+ */
+static void
+b2l_model_name(IOService *root)
+{
+	static const char names[] = "D94AP\0iPhone17,2"; /* and the last one's end */
+	int on = 1;
+	PE_parse_boot_argn("b2l_hw_model", &on, sizeof(on));
+	OSData *have = OSDynamicCast(OSData, root->getProperty("compatible"));
+	bool changed = false;
+	if (on != 0 && have != nullptr && have->getLength() >= sizeof("D94AP") &&
+	    memcmp(have->getBytesNoCopy(), "D94AP", sizeof("D94AP")) != 0) {
+		OSData *all = OSData::withCapacity((unsigned)sizeof(names) + have->getLength());
+		if (all != nullptr && all->appendBytes(names, sizeof(names)) && all->appendBytes(have)) {
+			changed = root->setProperty("compatible", all);
+		}
+		OSSafeReleaseNULL(all);
+	}
+	if (changed && root->getProperty("target-sub-type") == nullptr) {
+		OSData *type = OSData::withBytes("D94AP", sizeof("D94AP"));
+		if (type != nullptr) {
+			root->setProperty("target-sub-type", type);
+			type->release();
+		}
+	}
+	IOLog("B2L: the model's internal name: %s\n", changed ? "D94AP (hw.model), the Samsung name after it" :
+	    on == 0 ? "left alone (b2l_hw_model=0)" : "left alone");
+}
+
 bool
 B2LPlatformExpert::start(IOService *provider)
 {
@@ -259,6 +297,7 @@ B2LPlatformExpert::start(IOService *provider)
 	if (!IODTPlatformExpert::start(provider)) {
 		return false;
 	}
+	b2l_model_name(provider);
     IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
     OSData *wifi=chosen?OSDynamicCast(OSData,chosen->getProperty("mac-address-wifi0")):nullptr;
     bool wifiPresent=wifi&&wifi->getLength()==6;

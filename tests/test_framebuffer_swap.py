@@ -24,6 +24,9 @@ static void span_check(uintptr_t row,size_t a,size_t b,size_t n){
 }
 #define B2L_BLIT_SPAN_CHECK(row,a,b,n) span_check(row,a,b,n)
 #include "B2LBlit.h"
+#include "b2l_pace.h"
+#include "b2l_flip.h"
+#define NSEC_PER_MSEC 1000000ull
 #define B2L_FB_LAYERS 4
 #define B2L_FB_FORMAT_BGRA 0x42475241
 #define THREAD_UNINT 0
@@ -83,6 +86,8 @@ class AppleCLCD {
  /* Scanout is off in this harness: every frame takes the copy path under test. */
  bool flipTo(B2LSurface*,const Layer*){return false;}
  void pointAtPanel(){}
+ /* Its three buffers are tests/test_flip.py's. */
+ b2l_flip fFlip{};B2LSurface *ringTarget(unsigned *b){*b=0;return fSurface;}void ringShow(unsigned){}
  /* Nor does it scale or present with the GPU, or turn the display off. */
  bool fBlanked=false,fScaled=false,fGpuPresent=false;uint32_t fShadowStride=20,fOutWidth=4,fOutHeight=3,fGpuLogs=0,fGpuFallbacks=0;
  uint32_t fLastSeed=0;uint64_t fGpuFrames=0,fLastGpuFrame=0;B2LSurface *fLastSource=nullptr;
@@ -105,7 +110,9 @@ static void layer(uint8_t *client,unsigned i,unsigned id,unsigned mask=0,unsigne
  put(client,0x124+i*16,0);put(client,0x128+i*16,0);
  put(client,0x12c+i*16,w);put(client,0x130+i*16,h);
 }
-static uint8_t client[0x5a0],panel[68],shadow[60];
+static uint8_t client[0x5a0],shadow[60];
+/* The spans are cut at 64 bytes: a row of the panel is in one line wherever the linker puts it. */
+alignas(64) static uint8_t panel[68];
 static AppleCLCD fb;
 static void fill(unsigned id){
  for(unsigned y=0;y<3;++y)for(unsigned x=0;x<4;++x)

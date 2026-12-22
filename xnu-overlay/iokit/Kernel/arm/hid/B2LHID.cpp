@@ -32,6 +32,7 @@
 #include "IOHIDKeys.h"
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDUsageTables.h"
+#include "b2l_touch_still.h"
 
 extern "C" uint64_t mach_absolute_time(void);
 
@@ -373,6 +374,8 @@ private:
 	bool fEdge[B2L_TOUCH_FINGERS];          /* the touch began at a screen edge */
 	IOFixed fX[B2L_TOUCH_FINGERS];
 	IOFixed fY[B2L_TOUCH_FINGERS];
+	struct b2l_touch_still fStill[B2L_TOUCH_FINGERS];       /* round 139: a tap's tremble is no movement */
+	int fStillUM;                           /* boot-arg b2l_touch_still, in micrometres; 0: off */
 };
 OSDefineMetaClassAndStructors(B2LHIDTouch, IOHIDEventService);
 
@@ -432,9 +435,11 @@ B2LHIDTouch::start(IOService *provider)
 	setProperty("DisplayIntegrated", kOSBooleanTrue);
 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
 	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+	fStillUM = B2L_TOUCH_STILL_UM;
+	PE_parse_boot_argn("b2l_touch_still", &fStillUM, sizeof(fStillUM));
 	gB2LTouch = this;
 	registerService();
-	IOLog("B2L HID: touch registered\n");
+	IOLog("B2L HID: touch registered; a finger is still within %d um of where it came down\n", fStillUM);
 	b2l_hid_resource_publish(provider);
 	return true;
 }
@@ -454,6 +459,7 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 
 	IOLockLock(fLock);
 	bool was = fDown[finger];
+	b2l_touch_still_report(&fStill[finger], was, down, fStillUM, &x, &y);
 	IOFixed nx = (IOFixed)(((int64_t)x << 16) / 4095);
 	IOFixed ny = (IOFixed)(((int64_t)y << 16) / 4095);
 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);

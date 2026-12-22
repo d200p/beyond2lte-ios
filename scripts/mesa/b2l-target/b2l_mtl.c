@@ -70,7 +70,7 @@
 #include "nir_air.h"
 #include "b2l_drm.h"
 #include "b2l_mtl.h"
-#include "b2l_ycc.h"
+#include "b2l_ycc_nir.h"
 #include "b2l_pass_clock.h"
 #include "b2l_written.h"
 #include "b2l_turn.h"
@@ -284,13 +284,25 @@ struct b2l_mtl_device {
 		 * shadow is RGBA8 and offset and stride are the luma plane's. */
 		struct b2l_ycc ycc;                     /* bits 0: not one */
 		size_t chroma_offset, chroma_stride;
+		/* Round 139: its colours are worked out by the GPU (ycc_by_gpu) from the two planes, textures of the
+		 * entry's own over the surface's memory; NULL: by a core (shadow_fill_ycc). */
+		struct b2l_mtl_texture *planes[2];
+		struct b2l_ycc_uniform uniform;         /* bound by its address (dev->bound): the same while the entry lives */
+		bool stale;                             /* to be done before the next command buffer's passes */
+		uint64_t used_us;                       /* when a texture of it was last alive */
 	} shadows[64];
-	unsigned shadow_next, shadow_made, shadow_refreshed;
+	unsigned shadow_next, shadow_made, shadow_refreshed, shadow_gone;
+	struct ycc_pipeline {
+		uint8_t bits, sx, sy;
+		struct b2l_mtl_render_pipeline *pipeline;       /* NULL: a free entry */
+	} ycc_pipelines[6];                             /* every layout there is */
+	unsigned ycc_looked, ycc_right;                 /* ycc_look */
+	bool ycc_on_core;                               /* the GPU's colours are not to be used */
 	/* Round 126: where a YCbCr shadow's colours are worked out before they go
 	 * to the texture; one for the device, as large as the largest frame so far. */
 	uint8_t *ycc_pixels;
 	size_t ycc_pixels_size;
-	unsigned ycc_fills;
+	unsigned ycc_fills, ycc_passes;
 	uint64_t ycc_ns;
 	/*
 	 * M4 (boot 84): 600 command buffers took 8.6 s of CPU to encode and 0.8 s
@@ -532,6 +544,8 @@ device_worked(struct b2l_mtl_device *dev)
 	pthread_mutex_unlock(&dev->trim_lock);
 }
 
+static void shadows_let_go(struct b2l_mtl_device *dev, uint64_t now);
+
 static void *
 trim_main(void *arg)
 {
@@ -555,6 +569,7 @@ trim_main(void *arg)
 		free(dev->ycc_pixels);
 		dev->ycc_pixels = NULL;
 		dev->ycc_pixels_size = 0;
+		shadows_let_go(dev, now_us());          /* round 139: those of a video that has ended */
 		pthread_mutex_unlock(&dev->lock);
 		pthread_mutex_lock(&dev->trim_lock);
 		if (os_time_get_nano() - dev->worked_ns >= TRIM_IDLE_NS) {
@@ -1814,6 +1829,7 @@ texture_from_buffer(struct b2l_mtl_buffer *b, const struct b2l_mtl_texture_desc 
  * Round 126: a YCbCr shadow's colours from the surface's two planes
  * (b2l_ycc.h). The surface is locked. Every 300th frame says what they cost:
  * the conversion runs on a core, in the process that draws the video.
+ * Round 139: only where the GPU cannot (ycc_by_gpu).
  */
 static void
 shadow_fill_ycc(struct b2l_mtl_device *dev, struct surface_shadow *s, const struct pipe_box *box)
@@ -1851,6 +1867,7 @@ shadow_fill(struct b2l_mtl_device *dev, struct surface_shadow *s)
 	struct pipe_box box;
 	u_box_2d(0, 0, (int)s->width, (int)s->height, &box);
 	s->seed = IOSurfaceGetSeed(s->surface);
+	s->stale = false;
 	if (s->ycc.bits != 0) {
 		shadow_fill_ycc(dev, s, &box);
 		IOSurfaceUnlock(s->surface, kIOSurfaceLockReadOnly, NULL);
@@ -1863,18 +1880,134 @@ shadow_fill(struct b2l_mtl_device *dev, struct surface_shadow *s)
 	dev->pending = true;
 }
 
+/* A texture of this layer's own, never given out (ycc_plane). Under dev->lock. */
+static void
+own_texture_free(struct b2l_mtl_texture **t)
+{
+	if (*t != NULL) {
+		pipe_sampler_view_reference(&(*t)->view, NULL);
+		pipe_resource_reference(&(*t)->res, NULL);
+		free(*t);
+		*t = NULL;
+	}
+}
+
+/* An entry of the shadows is free again; textures of it keep the storage they share. Under dev->lock. */
+static void
+shadow_free(struct surface_shadow *s)
+{
+	own_texture_free(&s->planes[0]);
+	own_texture_free(&s->planes[1]);
+	pipe_resource_reference(&s->res, NULL);
+	if (s->surface != NULL) {
+		CFRelease(s->surface);
+	}
+	memset(s, 0, sizeof(*s));
+}
+
+/*
+ * Round 139 (boot 142): 24 shadows of a video's frames, 8 MB each, and the
+ * surfaces they came from stayed in backboardd after the video, until 64 newer
+ * ones took their places. One that no texture shares has nothing to give that
+ * its surface does not have, unless something was drawn into it: it goes after
+ * a while. Under dev->lock.
+ */
+#define SHADOW_IDLE_US 2000000u
+static void
+shadows_let_go(struct b2l_mtl_device *dev, uint64_t now)
+{
+	for (unsigned i = 0; dev->shadow_made != 0 && i < ARRAY_SIZE(dev->shadows); i++) {
+		struct surface_shadow *s = &dev->shadows[i];
+		if (s->res == NULL) {
+			continue;
+		}
+		if (s->written || p_atomic_read(&s->res->reference.count) > 1) {
+			s->used_us = now;
+		} else if (now - s->used_us > SHADOW_IDLE_US) {
+			shadow_free(s);
+			dev->shadow_gone++;
+		}
+	}
+}
+
+struct encoder_state;
+static bool ycc_by_gpu(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, struct surface_shadow *s);
+
 /* Under dev->lock, before a command buffer runs. */
 static void
-shadows_refresh(struct b2l_mtl_device *dev)
+shadows_refresh(struct b2l_mtl_device *dev, struct b2l_mtl_cmdbuf *cb, struct encoder_state *st)
 {
 	for (unsigned i = 0; dev->shadow_made != 0 && i < ARRAY_SIZE(dev->shadows); i++) {
 		struct surface_shadow *s = &dev->shadows[i];
 		if (s->res != NULL && !s->written && p_atomic_read(&s->res->reference.count) > 1 &&
-		    IOSurfaceGetSeed(s->surface) != s->seed) {
-			shadow_fill(dev, s);
-			dev->shadow_refreshed++;
+		    (s->stale || IOSurfaceGetSeed(s->surface) != s->seed)) {
+			dev->shadow_refreshed += !s->stale;     /* (a stale one was counted when it became so) */
+			if (!ycc_by_gpu(cb, st, s)) {
+				shadow_fill(dev, s);
+			}
 		}
 	}
+	shadows_let_go(dev, now_us());
+}
+
+/* The CPU asks for a texture's pixels: a shadow whose colours wait for the next command buffer gets them now. */
+static void
+shadow_ready(struct b2l_mtl_device *dev, const struct pipe_resource *res)
+{
+	for (unsigned i = 0; dev->shadow_made != 0 && i < ARRAY_SIZE(dev->shadows); i++) {
+		if (dev->shadows[i].res == res && dev->shadows[i].stale) {
+			shadow_fill(dev, &dev->shadows[i]);
+		}
+	}
+}
+
+/*
+ * Round 139: one plane of a surface as a texture of whole numbers, only read.
+ * NULL where the Mali cannot take it in place (rows or a start that are no
+ * multiple of 64). Under dev->lock.
+ */
+static struct b2l_mtl_texture *
+ycc_plane(struct b2l_mtl_device *dev, IOSurfaceRef surface, size_t offset, size_t stride, uint32_t w, uint32_t h,
+    enum pipe_format format)
+{
+	struct pipe_resource templat;
+	memset(&templat, 0, sizeof(templat));
+	templat.target = PIPE_TEXTURE_2D;
+	templat.format = format;
+	templat.width0 = w;
+	templat.height0 = (uint16_t)h;
+	templat.depth0 = 1;
+	templat.array_size = 1;
+	templat.usage = PIPE_USAGE_DEFAULT;
+	templat.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
+	if (offset % 64 != 0 || stride % 64 != 0 || offset > UINT32_MAX ||
+	    !dev->screen->is_format_supported(dev->screen, format, PIPE_TEXTURE_2D, 1, 1, PIPE_BIND_SAMPLER_VIEW)) {
+		return NULL;
+	}
+	const int fd = b2l_drm_surface_fd_read(IOSurfaceGetID(surface), IOSurfaceGetAllocSize(surface));
+	struct b2l_mtl_texture *t = fd >= 0 ? calloc(1, sizeof(*t)) : NULL;
+	if (t != NULL) {
+		struct winsys_handle wh;
+		memset(&wh, 0, sizeof(wh));
+		wh.type = WINSYS_HANDLE_TYPE_FD;
+		wh.handle = (unsigned)fd;
+		wh.stride = (unsigned)stride;
+		wh.offset = (unsigned)offset;
+		wh.modifier = DRM_FORMAT_MOD_LINEAR;
+		t->dev = dev;
+		t->format = format;
+		t->res = dev->screen->resource_from_handle(dev->screen, &templat, &wh, 0);
+		if (t->res != NULL) {
+			texture_whole(t);
+		} else {
+			free(t);
+			t = NULL;
+		}
+	}
+	if (fd >= 0) {
+		b2l_drm_surface_fd_close(fd);
+	}
+	return t;
 }
 
 static struct b2l_mtl_texture *
@@ -1929,11 +2062,12 @@ texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *de
 			free(t);
 			return NULL;
 		}
-		s = &dev->shadows[dev->shadow_next++ % ARRAY_SIZE(dev->shadows)];
-		pipe_resource_reference(&s->res, NULL);         /* the oldest one: its textures keep theirs */
-		if (s->surface != NULL) {
-			CFRelease(s->surface);
+		/* a free entry (round 139: they come back, shadows_let_go), or the oldest one: its textures keep theirs */
+		for (unsigned i = 0; i < ARRAY_SIZE(dev->shadows) && dev->shadows[dev->shadow_next % ARRAY_SIZE(dev->shadows)].res != NULL; i++) {
+			dev->shadow_next++;
 		}
+		s = &dev->shadows[dev->shadow_next++ % ARRAY_SIZE(dev->shadows)];
+		shadow_free(s);
 		s->surface = (IOSurfaceRef)CFRetain(surface);
 		s->res = res;
 		s->sid = sid;
@@ -1947,18 +2081,35 @@ texture_shadow(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *de
 		s->ycc = kind;
 		s->chroma_offset = chroma_offset;
 		s->chroma_stride = chroma_stride;
+		if (kind.bits != 0 && !dev->ycc_on_core) {
+			const bool wide = kind.bits > 8;
+			s->planes[0] = ycc_plane(dev, surface, offset, stride, s->width, s->height,
+			    wide ? PIPE_FORMAT_R16_UINT : PIPE_FORMAT_R8_UINT);
+			s->planes[1] = s->planes[0] == NULL ? NULL : ycc_plane(dev, surface, chroma_offset, chroma_stride,
+			    b2l_ycc_pairs(&kind, s->width), b2l_ycc_rows(&kind, s->height),
+			    wide ? PIPE_FORMAT_R16G16_UINT : PIPE_FORMAT_R8G8_UINT);
+			if (s->planes[1] == NULL) {
+				own_texture_free(&s->planes[0]);
+			}
+			s->uniform = b2l_ycc_uniform(&kind, s->width, s->height);
+		}
 	}
 	pipe_resource_reference(&t->res, s->res);
-	if (fill) {
+	s->used_us = now_us();
+	if (fill && s->planes[0] != NULL && !dev->ycc_on_core) {
+		s->stale = true;                        /* by the GPU, before the next command buffer's passes */
+	} else if (fill) {
 		shadow_fill(dev, s);
 	}
+	const bool by_gpu = s->stale;
 	const unsigned n = made ? ++dev->shadow_made : dev->shadow_made;
 	const unsigned refreshed = !made && fill ? ++dev->shadow_refreshed : dev->shadow_refreshed;
 	pthread_mutex_unlock(&dev->lock);
 	if ((made && (n <= 24 || n % 100 == 0)) || (!made && fill && (refreshed <= 8 || refreshed % 100 == 0))) {
 		b2l_drm_note("mtl M4: IOSurface %u plane %u, %s %ux%u, rows of %zu bytes: %s (%u shadows made, %u filled again)",
 		    sid, plane, util_format_short_name(templat->format), templat->width0, templat->height0, stride,
-		    kind.bits != 0 ? (made ? "both planes as colours in a shadow (a YCbCr format)" :
+		    kind.bits != 0 ? (made ? (by_gpu ? "both planes as colours in a shadow (a YCbCr format), by the GPU" :
+		    "both planes as colours in a shadow (a YCbCr format), by a core") :
 		    "its colours worked out again from the planes") :
 		    made ? "a shadow of its own as the Mali wants it, filled from the surface" :
 		    "its shadow, not drawn into, filled again from the surface", n, refreshed);
@@ -2458,6 +2609,7 @@ texture_get(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, uint
 	struct pipe_box box;
 	texture_box(t, region, slice, &box);
 	pthread_mutex_lock(&t->dev->lock);
+	shadow_ready(t->dev, t->res);
 	texture_read_locked(t, &box, texture_level(t, level), bytes, bytes_per_row, bytes_per_image);
 	pthread_mutex_unlock(&t->dev->lock);
 }
@@ -2663,7 +2815,7 @@ struct b2l_mtl_library {
 	pthread_mutex_t modules_lock;
 	void *modules_mem;
 	struct air_module **modules;
-	bool *module_failed;
+	bool *module_failed;            /* read once and not understood: never read again (round 139) */
 };
 
 static void
@@ -2797,8 +2949,8 @@ library_release(struct b2l_mtl_library *l)
 }
 
 /* Boot 94: the module of function index, read once (see modules above);
- * NULL when it cannot be read, and then the callers read the bytes as before
- * and fail the way they always did. */
+ * NULL when it cannot be read, and then a translation reads the bytes as
+ * before and fails the way it always did. */
 static const struct air_module *
 library_module(struct b2l_mtl_library *l, uint32_t index)
 {
@@ -2806,6 +2958,7 @@ library_module(struct b2l_mtl_library *l, uint32_t index)
 	const struct air_module *m = NULL;
 	bool read = false;
 	uint64_t us = 0;
+	char reason[96] = "";
 	pthread_mutex_lock(&l->modules_lock);
 	if (l->modules_mem == NULL && l->lib.num_functions != 0) {
 		l->modules_mem = ralloc_context(NULL);
@@ -2819,6 +2972,9 @@ library_module(struct b2l_mtl_library *l, uint32_t index)
 			const uint64_t t0 = now_us();
 			l->modules[index] = air_module_open(l->modules_mem, mf->bitcode, mf->bitcode_size, &error);
 			l->module_failed[index] = l->modules[index] == NULL;
+			if (l->modules[index] == NULL) {
+				snprintf(reason, sizeof(reason), ", unreadable: %s", error != NULL ? error : "no reason");
+			}
 			us = now_us() - t0;
 			read = true;
 		}
@@ -2827,11 +2983,10 @@ library_module(struct b2l_mtl_library *l, uint32_t index)
 	pthread_mutex_unlock(&l->modules_lock);
 	if (read) {
 		const unsigned n = __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
-		if (n <= 12 || n % 50 == 0) {
+		if (n <= 12 || n % 50 == 0 || m == NULL) {
 			b2l_drm_note("mtl M4: %s: module read once in %llu ms (%u bytes of bitcode)%s; %u read so far",
 			    l->lib.functions[index].name, (unsigned long long)(us / 1000),
-			    (unsigned)l->lib.functions[index].bitcode_size, m != NULL ? ", kept with its library" :
-			    ", unreadable", n);
+			    (unsigned)l->lib.functions[index].bitcode_size, m != NULL ? ", kept with its library" : reason, n);
 		}
 	} else if (m != NULL) {
 		const unsigned n = __atomic_add_fetch(&reuses, 1, __ATOMIC_RELAXED);
@@ -2841,6 +2996,16 @@ library_module(struct b2l_mtl_library *l, uint32_t index)
 		}
 	}
 	return m;
+}
+
+/* Whether library_module() has read function index and did not understand it. */
+static bool
+library_module_unreadable(struct b2l_mtl_library *l, uint32_t index)
+{
+	pthread_mutex_lock(&l->modules_lock);
+	const bool unreadable = l->module_failed != NULL && index < l->lib.num_functions && l->module_failed[index];
+	pthread_mutex_unlock(&l->modules_lock);
+	return unreadable;
 }
 
 struct b2l_mtl_function {
@@ -2903,6 +3068,13 @@ function_new(struct b2l_mtl_library *l, uint32_t index, const struct b2l_mtl_con
 		f->stage = air_module_stage_of(f->mem, module, NULL);
 		f->num_constants = air_module_function_constants_of(f->mem, module, &f->constants);
 		num_decls = air_module_function_constant_decls_of(f->mem, module, &decls);
+	} else if (library_module_unreadable(l, index)) {
+		/* Round 139: what the three calls below answer for bytes the reader does
+		 * not take, without reading them three times more. Weather asks for every
+		 * function of its effects library again and again (boot 142: 1645 and then
+		 * 1548 times, about a hundred each); one of its 17 is not understood, 6 ms
+		 * a read, and the app stood still for 0.9 and 1.3 s. */
+		f->stage = -1;
 	} else {
 		f->stage = air_module_stage(f->mem, mf->bitcode, mf->bitcode_size, NULL, &error);
 		f->num_constants = air_module_function_constants(f->mem, mf->bitcode, mf->bitcode_size, &f->constants);
@@ -7376,6 +7548,57 @@ pass_timing_done(struct pass_timing *t, uint64_t encode_us)
 }
 
 /*
+ * A pass of this layer's own over a whole target (round 136: a turned
+ * picture; round 139: a video frame's colours): one triangle over all of it
+ * and the given fragment shader, which becomes the driver's. No object of
+ * Metal's: never given out, kept. Under dev->lock; NULL: not made.
+ */
+static struct b2l_mtl_render_pipeline *
+own_pipeline(struct b2l_mtl_device *dev, nir_shader *fragment)
+{
+	struct pipe_context *pipe = dev->pipe;
+	struct pipe_shader_state state;
+	if (dev->turn_vs == NULL) {
+		nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, dev->nir_options, "b2l-turn-vertex");
+		nir_def *id = nir_load_vertex_id(&b);
+		/* (-1, 1) (3, 1) (-1, -3) */
+		nir_def *x = nir_i2f32(&b, nir_iadd_imm(&b, nir_iand_imm(&b, nir_ishl_imm(&b, id, 2), 4), -1));
+		nir_def *y = nir_i2f32(&b, nir_isub(&b, nir_imm_int(&b, 1), nir_iand_imm(&b, nir_ishl_imm(&b, id, 1), 4)));
+		nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "position");
+		out->data.location = VARYING_SLOT_POS;
+		nir_store_var(&b, out, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+		prepare_for_gallium(b.shader);
+		b.shader->info.separate_shader = true;
+		memset(&state, 0, sizeof(state));
+		state.type = PIPE_SHADER_IR_NIR;
+		state.ir.nir = b.shader;        /* the driver's from here */
+		dev->turn_vs = pipe->create_vs_state(pipe, &state);
+	}
+	prepare_for_gallium(fragment);
+	fragment->info.separate_shader = true;
+	memset(&state, 0, sizeof(state));
+	state.type = PIPE_SHADER_IR_NIR;
+	state.ir.nir = fragment;
+	void *fs = pipe->create_fs_state(pipe, &state);
+	struct b2l_mtl_render_pipeline *p = calloc(1, sizeof(*p));
+	if (p == NULL || fs == NULL || dev->turn_vs == NULL) {
+		if (fs != NULL) {
+			pipe->delete_fs_state(pipe, fs);
+		}
+		free(p);
+		return NULL;
+	}
+	p->dev = dev;
+	p->vs = dev->turn_vs;
+	p->fs = fs;
+	p->blend = dev->default_blend;
+	p->zero_slot = -1;
+	p->desc.rasterization = true;
+	p->bind[B2L_MTL_FRAGMENT].texture_mask = p->bind[B2L_MTL_FRAGMENT].sampler_mask = 1;
+	return p;
+}
+
+/*
  * Round 136 (b2l_turn.h): the pipeline that writes a picture, turned, over
  * across x down pixels of a surface: one triangle over all of it, whose
  * fragments read the picture's pixel for their place, no filter and no
@@ -7397,24 +7620,7 @@ turn_pipeline(struct b2l_mtl_device *dev, uint32_t turn, uint32_t across, uint32
 		return NULL;
 	}
 	struct pipe_context *pipe = dev->pipe;
-	struct pipe_shader_state state;
 	const uint64_t t0 = now_us();
-	if (dev->turn_vs == NULL) {
-		nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, dev->nir_options, "b2l-turn-vertex");
-		nir_def *id = nir_load_vertex_id(&b);
-		/* (-1, 1) (3, 1) (-1, -3) */
-		nir_def *x = nir_i2f32(&b, nir_iadd_imm(&b, nir_iand_imm(&b, nir_ishl_imm(&b, id, 2), 4), -1));
-		nir_def *y = nir_i2f32(&b, nir_isub(&b, nir_imm_int(&b, 1), nir_iand_imm(&b, nir_ishl_imm(&b, id, 1), 4)));
-		nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "position");
-		out->data.location = VARYING_SLOT_POS;
-		nir_store_var(&b, out, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
-		prepare_for_gallium(b.shader);
-		b.shader->info.separate_shader = true;
-		memset(&state, 0, sizeof(state));
-		state.type = PIPE_SHADER_IR_NIR;
-		state.ir.nir = b.shader;        /* the driver's from here */
-		dev->turn_vs = pipe->create_vs_state(pipe, &state);
-	}
 	nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, dev->nir_options, "b2l-turn-%u-%ux%u", turn,
 	    across, down);
 	nir_def *at = nir_f2i32(&b, nir_load_frag_coord(&b));   /* the centre of a pixel: its number and a half */
@@ -7440,30 +7646,12 @@ turn_pipeline(struct b2l_mtl_device *dev, uint32_t turn, uint32_t across, uint32
 	b.shader->info.num_textures = 1;
 	BITSET_SET(b.shader->info.textures_used, 0);
 	BITSET_SET(b.shader->info.samplers_used, 0);
-	prepare_for_gallium(b.shader);
-	b.shader->info.separate_shader = true;
-	memset(&state, 0, sizeof(state));
-	state.type = PIPE_SHADER_IR_NIR;
-	state.ir.nir = b.shader;
-	void *fs = pipe->create_fs_state(pipe, &state);
-	struct b2l_mtl_render_pipeline *p = calloc(1, sizeof(*p));
-	const bool made = p != NULL && fs != NULL && dev->turn_vs != NULL;
+	struct b2l_mtl_render_pipeline *p = own_pipeline(dev, b.shader);
 	b2l_drm_note("mtl: the pipeline that turns a picture (rotation %u over %ux%u): %s, %llu ms", turn, across, down,
-	    made ? "made" : "NOT made, the surface stays as it is", (unsigned long long)((now_us() - t0) / 1000));
-	if (!made) {
-		if (fs != NULL) {
-			pipe->delete_fs_state(pipe, fs);
-		}
-		free(p);
+	    p != NULL ? "made" : "NOT made, the surface stays as it is", (unsigned long long)((now_us() - t0) / 1000));
+	if (p == NULL) {
 		return NULL;
 	}
-	p->dev = dev;                   /* no object of Metal's: never given out, kept for good */
-	p->vs = dev->turn_vs;
-	p->fs = fs;
-	p->blend = dev->default_blend;
-	p->zero_slot = -1;
-	p->desc.rasterization = true;
-	p->bind[B2L_MTL_FRAGMENT].texture_mask = p->bind[B2L_MTL_FRAGMENT].sampler_mask = 1;
 	struct turn_pipeline *slot = &dev->turn_pipelines[dev->turn_pipeline_next++ % ARRAY_SIZE(dev->turn_pipelines)];
 	if (slot->pipeline != NULL) {
 		unbind_all(dev);
@@ -7508,6 +7696,150 @@ turned_write(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, char *why, siz
 			    picture->res->width0, picture->res->height0, picture->desc.rotation);
 		}
 	}
+}
+
+/* Round 139 (b2l_ycc_nir.h): the pipeline that gives a frame its colours, one for a layout of the planes. */
+static struct b2l_mtl_render_pipeline *
+ycc_pipeline(struct b2l_mtl_device *dev, const struct b2l_ycc *ycc)
+{
+	struct ycc_pipeline *slot = NULL;
+	for (unsigned i = 0; i < ARRAY_SIZE(dev->ycc_pipelines); i++) {
+		slot = &dev->ycc_pipelines[i];
+		if (slot->pipeline == NULL) {
+			break;
+		}
+		if (slot->bits == ycc->bits && slot->sx == ycc->sx && slot->sy == ycc->sy) {
+			return slot->pipeline;
+		}
+	}
+	const uint64_t t0 = now_us();
+	struct b2l_mtl_render_pipeline *p = slot->pipeline == NULL ?
+	    own_pipeline(dev, b2l_ycc_shader(dev->nir_options, ycc)) : NULL;
+	b2l_drm_note("mtl M4: pid %d the pipeline for a video's colours (%u bits, chroma 1/%u x 1/%u): %s, %llu ms", (int)getpid(),
+	    ycc->bits, 1 + ycc->sx, 1 + ycc->sy, p != NULL ? "made" : "NOT made", (unsigned long long)((now_us() - t0) / 1000));
+	if (p == NULL) {
+		return NULL;
+	}
+	p->bind[B2L_MTL_FRAGMENT].texture_mask = 3;
+	p->bind[B2L_MTL_FRAGMENT].ubos = 1;
+	p->bind[B2L_MTL_FRAGMENT].ubo_bytes[0] = sizeof(struct b2l_ycc_uniform);
+	*slot = (struct ycc_pipeline){ ycc->bits, ycc->sx, ycc->sy, p };
+	return p;
+}
+
+/*
+ * A process's first frames by the GPU are looked at: two rows in the middle
+ * against b2l_ycc_convert's. As they should be: it is said once and never done
+ * again. Three frames in a row that are not (one may have been written anew by
+ * the decoder in between): from there on a core does it, as until now.
+ */
+static void
+ycc_look(struct b2l_mtl_device *dev, struct surface_shadow *s)
+{
+	const uint32_t w = s->width, top = (s->height / 2 - 2) & ~1u, rows = 6;
+	const size_t row = 4 * (size_t)w;
+	uint8_t *got = malloc(2 * row), *want = malloc(rows * row);
+	int32_t *blend = malloc(2 * sizeof(int32_t) * b2l_ycc_pairs(&s->ycc, w));
+	int most = -1;
+	uint32_t off = 0;
+	struct pipe_box box;
+	u_box_2d(0, (int)top + 2, (int)w, 2, &box);
+	struct pipe_transfer *transfer = NULL;
+	const uint8_t *map = got != NULL && want != NULL && blend != NULL ?
+	    dev->pipe->texture_map(dev->pipe, s->res, 0, PIPE_MAP_READ, &box, &transfer) : NULL;
+	if (map != NULL) {
+		for (unsigned y = 0; y < 2; y++) {
+			memcpy(got + y * row, map + y * (size_t)transfer->stride, row);
+		}
+		dev->pipe->texture_unmap(dev->pipe, transfer);
+		if (IOSurfaceLock(s->surface, kIOSurfaceLockReadOnly, NULL) == 0) {
+			/* six rows from an even one: the chroma rows the middle two lean on are among theirs */
+			const uint8_t *base = IOSurfaceGetBaseAddress(s->surface);
+			b2l_ycc_convert(&s->ycc, want, row, w, rows, base + s->offset + top * s->stride, s->stride,
+			    base + s->chroma_offset + b2l_ycc_rows(&s->ycc, top) * s->chroma_stride, s->chroma_stride, blend);
+			IOSurfaceUnlock(s->surface, kIOSurfaceLockReadOnly, NULL);
+			most = 0;
+			for (size_t i = 0; i < 2 * row; i++) {
+				const int by = abs((int)got[i] - (int)want[2 * row + i]);
+				most = MAX2(most, by);
+				off += by > 2;
+			}
+		}
+	}
+	free(got);
+	free(want);
+	free(blend);
+	dev->ycc_looked++;
+	if (most >= 0 && off <= row / 100) {
+		dev->ycc_right++;
+	} else if (dev->ycc_looked >= 3) {
+		dev->ycc_on_core = true;
+	}
+	b2l_drm_note("mtl M4: pid %d a video frame's colours, the GPU's against a core's: %ux%u, two rows of %u: %u values more "
+	    "than 2 off, %d at most: %s", (int)getpid(), w, s->height, w, off, most, dev->ycc_right != 0 ?
+	    "right, the GPU does them from now on" : dev->ycc_on_core ? "WRONG again, a core does them from now on" :
+	    "WRONG, the next frame is looked at too");
+}
+
+/*
+ * Round 139: a shadow's colours by the GPU, in a pass of their own before the
+ * command buffer's. The planes are the surface's memory: what the decoder
+ * wrote with the CPU is cleaned by the kernel before the job (the seed moved).
+ * False: not by the GPU, and a core must. Under dev->lock.
+ */
+static bool
+ycc_by_gpu(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, struct surface_shadow *s)
+{
+	struct b2l_mtl_device *dev = cb->dev;
+	if (s->planes[0] == NULL || dev->ycc_on_core) {
+		return false;
+	}
+	struct b2l_mtl_render_pipeline *p = ycc_pipeline(dev, &s->ycc);
+	if (p == NULL) {
+		dev->ycc_on_core = true;
+		return false;
+	}
+	s->seed = IOSurfaceGetSeed(s->surface);
+	s->stale = false;
+	struct b2l_mtl_texture into;            /* the storage as plain numbers, whatever the texture says it decodes */
+	memset(&into, 0, sizeof(into));
+	into.dev = dev;
+	into.res = s->res;
+	into.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+	texture_whole(&into);
+	struct b2l_mtl_pass_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.color[0].texture = &into;          /* load 0: every pixel is written */
+	pass.color[0].store = 1;
+	char why[96] = "";
+	const unsigned before = st->draws;
+	exec_pass_begin(cb, st, &pass, why, sizeof(why));
+	s->written = false;                     /* (shadow_drawn: not by the caller) */
+	st->pipeline = p;
+	st->textures[B2L_MTL_FRAGMENT][0] = s->planes[0];
+	st->textures[B2L_MTL_FRAGMENT][1] = s->planes[1];
+	st->buffers[B2L_MTL_FRAGMENT][0] = (struct bound){ .bytes = (const uint8_t *)&s->uniform, .length = sizeof(s->uniform) };
+	const struct b2l_mtl_draw draw = { .primitive = 3, .count = 3, .instances = 1 };
+	exec_draw(dev, st, &draw, why, sizeof(why));
+	const unsigned after = st->draws;
+	memset(st, 0, sizeof(*st));             /* nothing of it is for the caller's encoders */
+	st->draws = after;
+	if (after == before) {
+		b2l_drm_note("mtl M4: a video frame's colours: no draw (%s), a core does them from now on", why);
+		dev->ycc_on_core = true;
+		return false;
+	}
+	if (dev->ycc_right == 0 && s->height >= 16) {
+		ycc_look(dev, s);
+		if (dev->ycc_on_core) {
+			return false;
+		}
+	}
+	if (++dev->ycc_passes % 1800 == 1) {
+		b2l_drm_note("mtl M4: video frames as colours by the GPU: %u so far, %ux%u (%u by a core); shadows given back: %u",
+		    dev->ycc_passes, s->width, s->height, dev->ycc_fills, dev->shadow_gone);
+	}
+	return true;
 }
 
 static int
@@ -7577,7 +7909,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	for (unsigned i = 0; i < linears; i++) {
 		linear_sync(linear[i], false);
 	}
-	shadows_refresh(dev);
+	shadows_refresh(dev, cb, st);
 	const struct b2l_mtl_pass_desc *pass = NULL;    /* the one that is open */
 	dev->gpu_wrote = false;
 	struct pass_timing timing;

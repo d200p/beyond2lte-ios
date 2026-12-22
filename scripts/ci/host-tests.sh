@@ -104,6 +104,12 @@ python3 tests/test_mg_refresh.py
 python3 tests/test_work_interval_turns.py
 python3 tests/test_orientation_start.py
 python3 tests/test_surface_layout.py
+python3 tests/test_pace.py
+python3 tests/test_flip.py
+python3 tests/test_framebuffer_swap.py
+python3 tests/test_touch_inset.py
+python3 tests/test_touch_still.py
+python3 tests/test_module_once.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?
