@@ -104,6 +104,8 @@ void hakios_apple80211_summary(void) { summaries_n++; }
 static struct b2l_wifi_signal signal_heard;
 static unsigned signals_n;
 void hakios_apple80211_signal(const struct b2l_wifi_signal *now) { signal_heard = *now; signals_n++; }
+static int quality_told = -9;
+void b2l_net_quality(int q) { assert(!b2l_sta_lock.held); quality_told = q; }
 
 /* The radio: what it does when the station side waits for it. NULL: it does nothing (the wait times out). */
 static void (*radio_do)(void);
@@ -147,9 +149,12 @@ static void radio_scan(void) {
 static void radio_join_pass(void) {
     assert(take() == 2 && r_ssid_len == 7 && !memcmp(r_ssid, "HomeNet", 7));
     assert(r_pass_len == 17 && !memcmp(r_pass, "secret passphrase", 17));
+    quality_told = -9;
     b2l_wifi_sta_signal(-60, -90, 433000, 1, 0, 2);
+    assert(quality_told == -9);         /* nothing of a link that is not there yet */
     assert(signals_n == 0);             /* round 144: no network joined, no signal of one */
     b2l_wifi_sta_joined(ap1, r_ssid, r_ssid_len, 36, -52);
+    assert(quality_told == 100);
     b2l_wifi_sta_signal(-61, -90, 433000, 1, 0, 2);
     assert(joined.rssi == -61 && signals_n == 1 && signal_heard.rssi == -61 && signal_heard.heard == 2);
     signals_n = 0;
@@ -167,6 +172,7 @@ static void radio_join_key_refused(void) {
 }
 static void radio_join_after_end(void) {        /* the end of the old link comes first, then the join is taken */
     b2l_wifi_sta_left(ECONNRESET);
+    assert(quality_told == 0);          /* no link */
     radio_join_pass();
 }
 static void radio_leave(void) {

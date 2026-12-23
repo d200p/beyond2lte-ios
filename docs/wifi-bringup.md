@@ -2033,4 +2033,10 @@ moves, every 30 s while something does, never with the display off. iOS is told 
 has gone by, with the frames sent and heard since (`b2l_wifi_signal.h` has the record, `b2l_wifi_signal_pace.h` the pace).
 What is not known stays out. The noise (request 17) and the speed (8) are answered from the same look.
 `b2l_wifi_signal=0`: never asked. In the kernel's log: "apple80211: the signal is …", 60 lines a start at most.
+
+The same reading gives the interface a quality (`ifnet_set_link_quality`): 100 from -72 dBm up, 50 from -82, 20 below, with 3 dB more
+asked to go back up, and "off" when the link ends. Until round 144 it was never given, and `dasd`, which decides when work in the
+background may use the network, counted the Wi-Fi as no network: in boot 147 one background download of 600 went through. The step
+under 20 is never given: XNU takes it as the order to close the interface's connections. `b2l_wifi_lqm=0`: never told.
+In the log: "B2L NET: en0's quality for iOS's scheduler".
 Not seen on the phone yet. If iOS drops a good network now and did not before, this is the first thing to turn off.

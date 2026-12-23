@@ -533,6 +533,37 @@ b2l_net_link(int up)
 	b2l_net_link_event(b2l_net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }
 
+/*
+ * Round 144: how good the link is (b2l_wifi_signal_quality; 0: there is no link, -1: not known), told to XNU, which
+ * tells configd, dasd and whoever listens when it changes. From the radio's thread, with no lock held.
+ * b2l_wifi_lqm=0: never, as before.
+ */
+void b2l_net_quality(int quality);
+void
+b2l_net_quality(int quality)
+{
+	static int told = -1, on = -1;
+	static unsigned said;
+
+	if (on < 0) {
+		on = 1;
+		PE_parse_boot_argn("b2l_wifi_lqm", &on, sizeof(on));
+	}
+	if (b2l_net_ifp == NULL || on == 0 || quality == told) {
+		return;
+	}
+	const errno_t error = ifnet_set_link_quality(b2l_net_ifp, quality == 0 ? IFNET_LQM_THRESH_OFF :
+	    quality < 0 ? IFNET_LQM_THRESH_UNKNOWN : quality);
+	if (error == 0) {
+		told = quality;
+	}
+	if (said < 40 || error != 0) {
+		said++;
+		printf("B2L NET: en0's quality for iOS's scheduler: %d (100 good, 50 poor, 20 just enough, 0 no link)%s\n",
+		    quality, error == 0 ? "" : ", not taken");
+	}
+}
+
 /* en0, once: 0 when it is there (now or from before), -1 when it cannot be made. */
 int
 b2l_net_attach(const uint8_t address[6])

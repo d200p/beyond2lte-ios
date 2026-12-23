@@ -56,6 +56,8 @@ int b2l_wifi_sta_air_cut(void);
 void b2l_wifi_sta_air_done(int what, unsigned networks);
 /* the link is served no longer and is about to end; b2l_wifi_sta_left says that it has */
 void b2l_wifi_sta_ending(void);
+/* b2l_net.c: how good the link is, for iOS's scheduler (b2l_wifi_signal_quality; 0: no link) */
+void b2l_net_quality(int quality);
 
 enum { STA_NONE, STA_SCAN, STA_JOIN, STA_LEAVE };
 #define STA_PASSIVE     1u
@@ -863,6 +865,9 @@ b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssi
 	lck_mtx_unlock(&b2l_sta_lock);
 }
 
+/* Round 144: the step the link's quality is at (b2l_wifi_signal.h). Only the radio's thread. */
+static int quality = -1;
+
 /* The keys are in: the join asked for is done, and frames can pass. */
 void
 b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi)
@@ -885,6 +890,8 @@ b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_l
 	last_error = 0;
 	joined_at = mach_absolute_time();
 	lck_mtx_unlock(&b2l_sta_lock);
+	quality = b2l_wifi_signal_quality(rssi, -1);
+	b2l_net_quality(quality);
 	b2l_wifi_sta_done(0);
 }
 
@@ -902,6 +909,8 @@ b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned 
 	}
 	lck_mtx_unlock(&b2l_sta_lock);
 	if (served) {
+		quality = b2l_wifi_signal_quality(rssi, quality);
+		b2l_net_quality(quality);
 		hakios_apple80211_signal(&now);
 	}
 }
@@ -923,6 +932,8 @@ b2l_wifi_sta_left(int error)
 		air_over(B2L_AIR_GONE);         /* asked while the link was ending: no loop takes it any more (air_scan) */
 	}
 	lck_mtx_unlock(&b2l_sta_lock);
+	quality = -1;
+	b2l_net_quality(0);
 	if (was_joined && error != 0) {
 		uint64_t lasted = 0;
 		hakios_sta_lost(error);

@@ -75,6 +75,16 @@ int main(void)
 	assert(b2l_wifi_signal_tell(&p, 100, -57) && !b2l_wifi_signal_tell(&p, 10100, -58) && !b2l_wifi_signal_tell(&p, 20100, -55));
 	assert(b2l_wifi_signal_tell(&p, 30100, -60) && !b2l_wifi_signal_tell(&p, 40100, -62) && b2l_wifi_signal_tell(&p, 50100, -57));
 	assert(!b2l_wifi_signal_tell(&p, 110099, -57) && b2l_wifi_signal_tell(&p, 110100, -57) && !b2l_wifi_signal_tell(&p, 200000, 1));
+	/* the link's quality: never 10, which is an order to XNU to close the connections; better comes 3 dB later than worse */
+	assert(b2l_wifi_signal_quality(0, 50) == -1 && b2l_wifi_signal_quality(-111, 50) == -1);
+	assert(b2l_wifi_signal_quality(-40, -1) == 100 && b2l_wifi_signal_quality(-72, -1) == 100 && b2l_wifi_signal_quality(-73, -1) == 50);
+	assert(b2l_wifi_signal_quality(-82, -1) == 50 && b2l_wifi_signal_quality(-83, -1) == 20 && b2l_wifi_signal_quality(-110, -1) == 20);
+	assert(b2l_wifi_signal_quality(-72, 100) == 100 && b2l_wifi_signal_quality(-73, 100) == 50 && b2l_wifi_signal_quality(-70, 50) == 50);
+	assert(b2l_wifi_signal_quality(-69, 50) == 100 && b2l_wifi_signal_quality(-80, 20) == 20 && b2l_wifi_signal_quality(-79, 20) == 50);
+	for (int now = -110; now < 0; now++) for (int before = -1; before <= 100; before++) {
+		const int q = b2l_wifi_signal_quality(now, before);
+		assert((q == 20 || q == 50 || q == 100) && b2l_wifi_signal_quality(now, q) == q);     /* and it stays there */
+	}
 	puts("the signal told to iOS: the record, what is not known, how often PASS");
 	return 0;
 }
@@ -100,4 +110,8 @@ serve = radio[radio.index('\nwifi_service('):]
 serve = serve[:serve.index('\n}\n')]
 assert 'b2l_wifi_signal_due(' in serve and 'wifi_signal_look(' in serve and '"b2l_wifi_signal"' in radio
 assert '    b2l_wifi_sta_signal(got[0],' in radio
+net = (ROOT / 'xnu-overlay/bsd/net/b2l_net.c').read_text(encoding='utf-8')
+quality = net[net.index('\nb2l_net_quality('):]
+quality = quality[:quality.index('\n}\n')]
+assert 'ifnet_set_link_quality(' in quality and 'lck_mtx' not in quality and 'THRESH_ABORT' not in quality and 'THRESH_BAD' not in quality
 print('the signal: from the radio by the station side to iOS, no lock held PASS')

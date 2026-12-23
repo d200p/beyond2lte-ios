@@ -71,4 +71,24 @@ b2l_wifi_signal_fill(uint8_t *out, size_t room, const struct b2l_wifi_signal *s)
 	return B2L_WIFI_SIGNAL_SIZE;
 }
 
+/*
+ * How good the link is, in the steps XNU has for an interface (IFNET_LQM_THRESH_GOOD, _POOR, _MINIMALLY_VIABLE), or -1:
+ * not known. Without it dasd, which decides when work in the background may use the network, counts the Wi-Fi as no
+ * network at all: in boot 147 one download of 600 went through (voices, dictionaries, wallpapers, the apps' own).
+ * BEFORE is the step it was at: a better one is given 3 dB later than it is taken away, or a phone at the edge would
+ * change every minute. The step below, 10, is not a worse signal but an order: XNU closes every connection of the
+ * interface. It is never given.
+ */
+static inline int
+b2l_wifi_signal_quality(int32_t dbm, int before)
+{
+	if (!b2l_wifi_signal_possible(dbm)) {
+		return -1;
+	}
+	if (dbm >= -72 + (before >= 0 && before < 100 ? 3 : 0)) {
+		return 100;
+	}
+	return dbm >= -82 + (before >= 0 && before < 50 ? 3 : 0) ? 50 : 20;
+}
+
 #endif
