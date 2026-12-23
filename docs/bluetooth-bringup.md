@@ -201,3 +201,27 @@ bluetoothd waits there.
 
 Tests: `tests/test_bt_traffic.py` (the driver's text: the entry before the
 thread, zeros first, one entry only).
+
+## Round 144: bytes that bluetoothd could not take
+
+Read in the code, not seen in a log (the counts of dropped bytes were 0 in
+every boot so far). H4 has no mark where a packet begins: a reader that
+loses bytes in the middle stays lost.
+
+- The worker gave each pass's bytes to bluetoothd's socket and, when that
+  refused them (64 KiB waiting, or no mbuf), threw them away. They are kept
+  and given again each pass; the UART is not read meanwhile, and RTS holds
+  the chip once its FIFO is full. The log says "no room for N bytes" (20
+  times at most).
+- A bluetoothd that came back while a data packet was arriving got its tail
+  as its first bytes. The rest of such a packet goes to nobody now. An event
+  is held back whole, as before.
+
+Tests: `tests/test_bt_serve.py` compiles the worker itself between a
+pretended UART and a pretended bluetoothd.
+
+Known limit, unchanged: the UART stays at 115200 baud (about 11 KB/s), which
+carries HCI, HID and CarPlay's iAP2 but not music (A2DP needs 30 to 40 KB/s).
+Moving the chip (command 0xfc18) and the port to 921600 needs the phone:
+26 MHz / 28 = 928571, 0.8 % off; and a way back when the chip does not
+follow.

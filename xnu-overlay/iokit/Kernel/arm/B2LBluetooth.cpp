@@ -8,6 +8,8 @@
  *   - round 136: the H4 worker says each link's life (b2l_bt_links.h: made, ended and why, how long each side had
  *     been silent, sniff mode, supervision timeout) and which iAP2 messages pass with an accessory
  *     (b2l_iap2_trace.h: numbers and lengths, never a value); boot-arg b2l_bt_iap2=0 turns the second off.
+ *   - round 144: what bluetoothd's socket has no room for is kept and given again, never dropped in the middle of
+ *     the stream; a bluetoothd that comes back does not get the tail of a packet that began before it.
  *   - round 128: the H4 worker counts what passes (b2l_bt_traffic.h) and says the sums, and a refusal's line
  *     says the subcode the chip gives back and iOS's first parameter.
  * Everything else is as it was written there, log lines included.
@@ -762,6 +764,12 @@ B2LBluetooth::h4Serve(void)
 	struct bt_h4 tx = {}, rx = {};
 	uint8_t buf[1536];       /* a held-back event (<= 258) + one FIFO (256) + answers' growth (250 each) */
 	unsigned carry = 0;      /* bytes of an unfinished event kept at buf[0] from the last poll */
+	/* S10 port, round 144: the bytes before carry's that bluetoothd's socket had no room for (or the kernel no mbuf).
+	 * They are given again each pass, and the UART is not read meanwhile: RTS holds the chip. They were thrown away,
+	 * and nothing in H4 tells where the next packet begins: bluetoothd stayed out of step until it was restarted. */
+	unsigned owed = 0, held = 0;
+	uint32_t reader = 0;     /* round 144: who the bytes go to (bt_unit as this pass began) ... */
+	bool tail = false;       /* ... and the rest of a data packet that began before it came: for nobody */
 	unsigned cmds = 0, refused = 0, answered = 0;
 	uint32_t session = bt_session;
 	PE_parse_boot_argn("b2l_bt_vsc", &bt_vsc_answer, sizeof(bt_vsc_answer));
@@ -811,8 +819,18 @@ B2LBluetooth::h4Serve(void)
 				    bt_links.unsaid);
 			}
 		}
+		const uint32_t unit = bt_unit;
+		if (unit != reader) {
+			reader = unit;
+			tail = rx.used != 0 && rx.cap[0] != 4;   /* (an event is held back whole: it is given whole) */
+			if (owed) {
+				bt_rx_drop += owed;      /* the one before's */
+				memmove(buf, buf + owed, carry);
+				owed = 0;
+			}
+		}
 		uint32_t fs = rd(uart, U_FSTAT);
-		unsigned avail = (fs & UFSTAT_RXFULL) ? 256u : (fs & 0xffu), got = carry, start = 0;
+		unsigned avail = owed ? 0 : (fs & UFSTAT_RXFULL) ? 256u : (fs & 0xffu), got = owed + carry, start = owed;
 		for (unsigned k = 0; k < avail; k++) {
 			uint8_t b = (uint8_t)rd(uart, U_RXH);
 			if (rx.used == 0) {
@@ -828,6 +846,10 @@ B2LBluetooth::h4Serve(void)
 				if (b2l_bt_links_in(&bt_links, rx.cap, bt_now_ms(), words, sizeof(words))) {
 					b2l_diag_record("B2L BLUETOOTH LINK: %s\n", words);
 				}
+			}
+			if (tail) {             /* round 144 */
+				got--;
+				tail = !whole;
 			}
 			if (whole && rx.cap[0] == 4) {
 				const uint8_t *c = rx.cap;
@@ -879,15 +901,24 @@ B2LBluetooth::h4Serve(void)
 		/* B1L-0279: an event still arriving stays here for the next poll (a 7-byte refusal takes 0.6 ms, the poll is 1 ms),
 		 * so it is always seen whole above. ACL/SCO data goes on as it comes. */
 		unsigned keep = (rx.used != 0 && rx.cap[0] == 4) ? got - start : 0;
-		uint32_t unit = bt_unit;
-		if (got > keep && unit && ctl_enqueuedata(bt_ctl, unit, buf, got - keep, 0)) {
-			bt_rx_drop += got - keep;
-		}
-		if (keep) {
-			memmove(buf, buf + start, keep);
+		const unsigned give = got - keep;
+		const errno_t no = give && unit ? ctl_enqueuedata(bt_ctl, unit, buf, give, 0) : 0;
+		if (no == ENOBUFS || no == ENOMEM) {     /* all of it or nothing: kept as it is (round 144) */
+			if (!owed && held++ < 20) {
+				b2l_diag_record("B2L BLUETOOTH H4: no room for %u bytes of the chip's (%d): kept, the chip waits\n", give, no);
+			}
+			owed = give;
+		} else {
+			if (no) {
+				bt_rx_drop += give;      /* it has just gone */
+			}
+			if (keep) {
+				memmove(buf, buf + give, keep);
+			}
+			owed = 0;
 		}
 		carry = keep;
-		quiet = avail != 0 || rx.used != 0 ? 0 : quiet < 250 ? quiet + pause : quiet;
+		quiet = avail != 0 || owed || rx.used != 0 ? 0 : quiet < 250 ? quiet + pause : quiet;
 		/* TX: as much as the FIFO takes now; RTS/CTS by hardware (UMCON AFC). */
 		IOLockLock(bt_lock);
 		while (bt_tx_head != bt_tx_tail && !(rd(uart, U_FSTAT) & UFSTAT_TXFULL)) {
