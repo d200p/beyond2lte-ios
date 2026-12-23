@@ -10,7 +10,17 @@ ROOT = Path(__file__).resolve().parents[1]
 seed = (ROOT / 'xnu-overlay/bsd/kern/b2l_persona_seed.c').read_text(encoding='utf-8')
 sound = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LSound.cpp').read_text(encoding='utf-8')
 
-NAME = 'model-v6'
+NAME = 'software-v7'
+# what the loader says of the product (uefi/XnuLoader/DeviceTree.c), node by node
+LOADER = {
+    'product': 'product-name model board-config product-description artwork-device-idiom artwork-device-subtype '
+               'artwork-scale-factor artwork-display-gamut graphics-featureset-class graphics-featureset-fallbacks '
+               'display-corner-radius bluetooth-le car-integration iap2-protocol-supported assistant display-mirroring '
+               'ui-pip ui-reachability location-reminders',
+    'camera': 'flash',
+    'maps': 'navigation 3d-maps 3d-imagery',
+    'device-supports-gf2': '',
+}
 FACTS = {'compatible': 'D94AP iPhone17,2', 'acoustic-id': 8017, 'closed-loop': 1, 'supports-3rd-party-haptics': 1, 'power-control-features': 2}
 
 names = re.findall(r'com\.apple\.MobileGestalt\.b2l-before-([a-z0-9-]+)\.plist"', seed)
@@ -23,6 +33,13 @@ expert = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LPlatformExpert.cpp').read_text
 told['compatible'] = re.search(r'names\[\] = "([^"]+)"', expert)[1].replace('\\0', ' ')
 told['acoustic-id'] = int(re.search(r'const uint32_t id = (\d+);', sound)[1])
 assert told == FACTS, told
+tree = (ROOT / 'uefi/XnuLoader/DeviceTree.c').read_text(encoding='utf-8')
+tree = re.sub(r'/\*.*?\*/', '', tree[tree.index('product = begin(&w, &root, "product");'):tree.index('end(&w, &product);')], flags=re.S)
+nodes = {'product': 'product'} | {v: n for v, n in re.findall(r'struct node (\w+) = begin\(&w, &product, "([^"]+)"\)', tree)}
+said = {n: [] for n in nodes.values()}
+for node, name in re.findall(r'\bprop\(\s*&w\s*,\s*&(\w+)\s*,\s*"([^"]+)"', tree.replace('text_prop(', ' prop(')):
+    said[nodes[node]].append(name)
+assert said == {n: v.split() for n, v in LOADER.items()}, said
 # moved aside before launchd starts, by default in the image the workflow builds
 loader = (ROOT / 'uefi/XnuLoader/XnuLoader.c').read_text(encoding='utf-8')
 assert 'b2l_mg_refresh=1' in loader

@@ -188,6 +188,8 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	 * (b2l_battery_model.h, b2l_battery_is_empty). */
 	setAtCriticalLevel(s->empty);
 	setVoltage(s->millivolts);
+	/* round 144: the same gauge's reading; symptomsd and Settings ask for it by this name */
+	setNumber("AppleRawBatteryVoltage", s->millivolts);
 	setAmperage(s->avg_milliamps);
 	setNumber("InstantAmperage", s->milliamps);
 	setNumber("AppleRawCurrentCapacity", s->remaining_mah);

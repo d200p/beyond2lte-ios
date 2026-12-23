@@ -9,7 +9,7 @@ static unsigned boot_lun_properties, secondary_properties;
 static unsigned wifi_firmware_properties;
 static unsigned development_security_properties, wifi_mac_properties, sleep_disabled_properties, wlan_mac_properties, wlan_compatible;
 static unsigned bluetooth_mac_properties, camera_flash_properties, isp_camera_properties, bluetooth_le_properties;
-static unsigned carplay_properties, no_lskdd_nodes;
+static unsigned carplay_properties, no_lskdd_nodes, software_properties, maps_nodes;
 static unsigned cpu_nodes, cpu_ids, product_nodes, manifest_nodes, target_type_properties;
 static uint64_t read64(const unsigned char*p){uint64_t v;memcpy(&v,p,8);return v;}
 static uint32_t read32(const unsigned char *p) { uint32_t n; memcpy(&n,p,4); return n; }
@@ -76,6 +76,17 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             ++carplay_properties;
             assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
         }
+        /* round 144: functions that are software and the GPU */
+        if (!strcmp(name,"ui-pip") || !strcmp(name,"ui-reachability") || !strcmp(name,"location-reminders")) {
+            ++software_properties;
+            assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
+        }
+        if (!strcmp(name,"navigation") || !strcmp(name,"3d-maps") || !strcmp(name,"3d-imagery")) {
+            ++software_properties;
+            assert(depth==2 && node_name && !strcmp(node_name,"maps") && !strcmp(parent_path,"/product"));
+            assert(len==4 && read32(buf+off)==1);
+        }
+        assert(strcmp(name,"oled-display"));    /* nobody has tried what it switches on */
         assert(strcmp(name,"carplay-2") && strcmp(name,"wlan.lowlatency"));  /* not claimed */
         if (!strcmp(name,"flash")) {
             ++camera_flash_properties;
@@ -163,7 +174,10 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++memory_map_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product")) {
-        ++product_nodes; assert(nprops==17 && children==2);
+        ++product_nodes; assert(nprops==20 && children==3);
+    }
+    if(!strcmp(path,"/product/maps")) {
+        ++maps_nodes; assert(nprops==4 && children==0);
     }
     if(!strcmp(path,"/product/device-supports-gf2")) {      /* round 143: launchd does not start lskdd */
         ++no_lskdd_nodes; assert(nprops==1 && children==0);
@@ -194,7 +208,7 @@ int main(void)
     assert(b2l_build_device_tree(buf,sizeof(buf),&c,&used)==0);
     unsigned nodes=0, props=0;
     assert(decode(buf,used,0,0,&nodes,&props,"")==used);
-    assert(nodes==26 && props>51 && seed_properties==1);
+    assert(nodes==27 && props>51 && seed_properties==1);
     assert(bluetooth_mac_properties==1 && camera_flash_properties==1 && isp_camera_properties==2);
     assert(bluetooth_le_properties==1 && carplay_properties==4 && no_lskdd_nodes==1);
     assert(wlan_mac_properties==1 && wlan_compatible==1);
@@ -204,6 +218,7 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
+    assert(maps_nodes==1 && software_properties==6);
     /* Firmware staging must remain inside the owned kernel arena. */
     c.wifi_firmware_base=c.memory_base+256*1024*1024;c.wifi_firmware_size=B2L_WIFI_FIRMWARE_BYTES;
     assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);

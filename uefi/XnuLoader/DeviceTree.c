@@ -193,6 +193,10 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     prop(&w, &product, "iap2-protocol-supported", &one, sizeof(one));
     prop(&w, &product, "assistant", &one, sizeof(one));
     prop(&w, &product, "display-mirroring", &one, sizeof(one));
+    /* (round 144: see /product/maps below) */
+    prop(&w, &product, "ui-pip", &one, sizeof(one));
+    prop(&w, &product, "ui-reachability", &one, sizeof(one));
+    prop(&w, &product, "location-reminders", &one, sizeof(one));
     /* Round 127: MobileGestalt's camera-flash is whether /product/camera has a
      * "flash" property at all; without it Control Centre offers no Flashlight.
      * (Same node as ios-b1lte's and Scion's hackios-xnu-kernel.) */
@@ -211,6 +215,25 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     {
         struct node no_lskdd = begin(&w, &product, "device-supports-gf2");
         end(&w, &no_lskdd);
+    }
+    /* Round 144: functions of iOS that are only software and the GPU, each
+     * asked of MobileGestalt as the presence of a property (read in 24B156).
+     * /product/maps: navigation, turn by turn directions; 3d-maps, the map
+     * tilted with two fingers; 3d-imagery, Flyover. Position comes from the
+     * Wi-Fi networks around (docs/location.md), so directions follow the phone
+     * only as well as that does.
+     * ui-pip, a video in a small window over the rest; ui-reachability, the
+     * screen pulled down for one hand; location-reminders, a reminder at a
+     * place.
+     * Not here, because the phone has not got it or nobody has tried what it
+     * switches on: oled-display (other paths in backboardd), Face ID, NFC,
+     * the coprocessor's crash detection, dictation. */
+    {
+        struct node maps = begin(&w, &product, "maps");
+        prop(&w, &maps, "navigation", &one, sizeof(one));
+        prop(&w, &maps, "3d-maps", &one, sizeof(one));
+        prop(&w, &maps, "3d-imagery", &one, sizeof(one));
+        end(&w, &maps);
     }
     end(&w, &product);
     /* Native MG HomeButtonType reads this four-byte CFData as a number.

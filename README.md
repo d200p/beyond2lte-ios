@@ -49,6 +49,7 @@ tested on a computer only, and is listed on its own below.
 | Motion for apps, proximity | Core Motion is told of the sensors; the screen can go off at the ear. See [sensors](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sensors-bringup.md). | Never run. |
 | Graphics | The interrupt that ends a job chain starts the next one; a pass taken up again is not a new one; defects in the Metal layer. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). | Measured on the host only. |
 | CarPlay | Three things that kept the car's connection from coming, by a reading of the last try and of others' logs. See [CarPlay](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | To be tried with the car. |
+| What iOS asks of a phone | It is told how good the Wi-Fi is, without which it put off nearly every download in the background; the date survives a restart, in the power chip's clock ([clock](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/rtc-bringup.md)); directions and the tilted map in Maps, picture in picture and Reachability are offered. | Never run. |
 
 Builds run on GitHub Actions: `mesa-panfrost.yml` builds Mesa for iOS, and
 `kernel-diagnostic.yml` runs the host tests, builds the kernel and packages the
