@@ -48,12 +48,13 @@ public:
 	OSDictionary             *properties;   /* protected by the surface lock */
 	OSSerialize              *serializedProperties; /* immutable readback snapshot */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
-	volatile UInt32           gpuWritten;   /* the GPU may have written it since a CPU reader last looked */
+	volatile UInt32           gpuWrites;    /* counted up after every GPU job that may have written it */
+	volatile UInt32           gpuDropped;   /* round 144: up to which of them the stale CPU lines are dropped */
 	volatile SInt32           gpuImports;   /* buffer objects Mesa made of it to draw into (B2LMali::boImport) that are alive */
 	/* IOSurfaceIncrementUseCount/DecrementUseCount (traps 0, 1): processes
 	 * holding the surface, per category (0, 1). Boot 101: iOS's library
 	 * answers IOSurfaceIsInUse from the state page's u64 at +0x18, which
-	 * the kernel now keeps (b2l_surface_use_publish). */
+	 * the kernel now keeps (b2l_surface_use_add). */
 	volatile SInt32           useCount;
 	volatile SInt32           useCategory[2];
 	/* Round 117 (boot 116): who made it and when, for the census (b2l_surface_census). */

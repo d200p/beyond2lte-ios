@@ -436,17 +436,34 @@ b2l_mfc_memory_pa(void *descriptor, uint32_t at)
 void
 b2l_surface_gpu_wrote(B2LSurface *s)
 {
-	s->gpuWritten = 1;
+	OSAddAtomic(1, (volatile SInt32 *)&s->gpuWrites);
 }
 
+/*
+ * Round 144: the lines are dropped before it is said that they are. A mark
+ * was taken off first, and a second reader that came while the first was
+ * still at it (a screen's worth takes a millisecond) found nothing to do and
+ * read the old lines. Now it drops them too.
+ */
 void
 b2l_surface_cpu_access(B2LSurface *s)
 {
-	if (s != NULL && OSCompareAndSwap(1, 0, &s->gpuWritten)) {
-		uintptr_t address = s->kernelAddress();
-		if (address != 0) {
-			flush_dcache64((addr64_t)address, s->usedBytes, FALSE);
-		}
+	if (s == NULL) {
+		return;
+	}
+	const UInt32 wrote = __atomic_load_n(&s->gpuWrites, __ATOMIC_ACQUIRE);
+	UInt32 dropped = __atomic_load_n(&s->gpuDropped, __ATOMIC_ACQUIRE);
+	if (wrote == dropped) {
+		return;
+	}
+	uintptr_t address = s->kernelAddress();
+	if (address == 0) {
+		return;
+	}
+	flush_dcache64((addr64_t)address, s->usedBytes, FALSE);
+	/* Never back: whoever began after a later job says more than this. */
+	while ((SInt32)(wrote - dropped) > 0 && !OSCompareAndSwap(dropped, wrote, &s->gpuDropped)) {
+		dropped = __atomic_load_n(&s->gpuDropped, __ATOMIC_ACQUIRE);
 	}
 }
 
@@ -693,24 +710,21 @@ public:
  * own count (and calls traps 0 and 1 only when it goes 0 <-> 1, per
  * category); the shared word is the kernel's: here the processes holding
  * the surface, category 0 in the low half, category 1 in the high half.
+ *
+ * Round 144: each half is added to where it is. The word was made from the
+ * two counts and stored whole, and of two processes that let go at the same
+ * moment (only a client's own lock is held here) the one that counted first
+ * could store last: "in use" with nobody holding it, for as long as the
+ * surface lived, and whoever recycles its surfaces makes a new one each time.
  */
-static void
-b2l_surface_use_publish(B2LSurface *s)
-{
-	if (s == NULL || s->state == NULL) {
-		return;
-	}
-	const uint64_t word = (uint64_t)(uint32_t)s->useCategory[1] << 32 | (uint32_t)s->useCategory[0];
-	__atomic_store_n((volatile uint64_t *)((uint8_t *)s->state->getBytesNoCopy() + B2L_SURFACE_STATE_USE), word,
-	    __ATOMIC_RELEASE);
-}
-
 static void
 b2l_surface_use_add(B2LSurface *s, unsigned category, int delta)
 {
 	OSAddAtomic(delta, &s->useCategory[category]);
 	OSAddAtomic(delta, &s->useCount);
-	b2l_surface_use_publish(s);
+	if (s->state != NULL) {
+		OSAddAtomic(delta, (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + B2L_SURFACE_STATE_USE) + category);
+	}
 }
 
 OSDefineMetaClassAndStructors(B2LSurfaceRef, OSObject);

@@ -670,6 +670,16 @@ b2l_mali_w(const struct b2l_mali_io *io, uint32_t offset, uint32_t value)
 	io->write(io->ctx, offset, value);
 }
 
+/*
+ * Round 144: how long a wait looks without a pause. A command of the address
+ * space ends in a few microseconds, and the pause is a sleep of 50 us and more
+ * in B2LMali: every buffer object freed or mapped cost two of those with the
+ * GPU's lock held (boot 150: 120 us a free, 4860 frees). B2L_MALI_SPIN_LOOKS
+ * ends the looking under a clock that stands still.
+ */
+#define B2L_MALI_SPIN_US        10
+#define B2L_MALI_SPIN_LOOKS     200
+
 /* Wait until (register & mask) == value; 0 on timeout. */
 static inline int
 b2l_mali_wait(const struct b2l_mali_io *io, uint32_t offset, uint32_t mask,
@@ -679,14 +689,17 @@ b2l_mali_wait(const struct b2l_mali_io *io, uint32_t offset, uint32_t mask,
 
 	if (io->now_us != NULL) {
 		const uint64_t start = io->now_us(io->ctx);
-		for (;;) {
+		for (unsigned looks = 0;; looks++) {
 			if ((b2l_mali_r(io, offset) & mask) == value) {
 				return 1;
 			}
-			if (io->now_us(io->ctx) - start > timeout_us) {
+			const uint64_t passed = io->now_us(io->ctx) - start;
+			if (passed > timeout_us) {
 				return 0;
 			}
-			io->delay_us(io->ctx, 10);
+			if (passed >= B2L_MALI_SPIN_US || looks >= B2L_MALI_SPIN_LOOKS) {
+				io->delay_us(io->ctx, 10);
+			}
 		}
 	}
 	for (waited = 0; waited <= timeout_us; waited += 10) {
@@ -814,6 +827,22 @@ b2l_mali_flush_region(const struct b2l_mali_io *io, uint64_t va, unsigned log2_b
 	}
 	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_COMMAND, B2L_MALI_AS_CMD_FLUSH_PT);
 	return b2l_mali_wait(io, B2L_MALI_AS0 + B2L_MALI_AS_STATUS, B2L_MALI_AS_ACTIVE, 0, 100000);
+}
+
+/*
+ * After a fault or a timeout: the address space stays stopped until the GPU is
+ * reset. 1 with the GPU ready for the next job; 0 with the cores off, because
+ * a GPU that did not come back from its reset runs nothing that could be
+ * waited for: the caller resets it again before its next job.
+ */
+static inline int
+b2l_mali_recover(const struct b2l_mali_io *io, uint64_t root_pa)
+{
+	if (b2l_mali_soft_reset(io) && b2l_mali_power_on(io) == NULL && b2l_mali_set_as0(io, root_pa)) {
+		return 1;
+	}
+	b2l_mali_power_off(io);
+	return 0;
 }
 
 /*

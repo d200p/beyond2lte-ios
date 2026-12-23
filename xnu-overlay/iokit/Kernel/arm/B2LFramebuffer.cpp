@@ -131,6 +131,7 @@ class AppleCLCD : public IOMobileFramebuffer {
 	IOWorkLoop         *fWorkLoop;
 	IOTimerEventSource *fVsync;
 	uint64_t            fVsyncCount;
+	bool                fVsyncRuns;         /* under fLock: the timer is set */
 
 	void publishLayerLimits(void);
 	void publishRefresh(void);
@@ -158,6 +159,7 @@ public:
 	B2LSurface *fSurface;         /* the panel memory as an IOSurface */
 	IOLock       *fLock;            /* swaps and client list */
 	OSArray      *fClients;
+	void vsyncStart(void);
 	uint32_t      fSwapID;
 	bool          fConsolePaused;
 	/* Present-path counters, reported every 10 s for the first 60 reports;
@@ -340,6 +342,11 @@ public:
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 	    IOExternalMethodDispatch *dispatch, OSObject *target,
 	    void *reference) APPLE_KEXT_OVERRIDE;
+	/* fLock held: somebody waits for these. */
+	bool wants(uint32_t type) const
+	{
+		return type < B2L_FB_NOTIFY_TYPES && fFunc[type] != 0 && fPort != MACH_PORT_NULL;
+	}
 	void notify(uint32_t type, const uint64_t *values, uint32_t count);
 };
 
@@ -500,7 +507,9 @@ AppleCLCD::start(IOService *provider)
 		IOLog("B2L FB: no vsync timer\n");
 		return false;
 	}
-	fVsync->setTimeoutUS(B2L_FB_VSYNC_US);
+	IOLockLock(fLock);
+	vsyncStart();
+	IOLockUnlock(fLock);
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
@@ -597,6 +606,22 @@ AppleCLCD::publishRefresh(void)
 	OSSafeReleaseNULL(refresh);
 }
 
+/* Under fLock. */
+void
+AppleCLCD::vsyncStart(void)
+{
+	if (!fVsyncRuns && fVsync != NULL) {
+		fVsyncRuns = true;
+		fVsync->setTimeoutUS(B2L_FB_VSYNC_US);
+	}
+}
+
+/*
+ * Round 144: only while somebody waits for it. It ran from the start of the
+ * kernel to its end, sixty wake-ups a second with the screen off as well; iOS
+ * turns this notification off when it has nothing to draw and on again when
+ * it does, and a client that turns it on starts the timer.
+ */
 void
 AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 {
@@ -613,13 +638,22 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	IOLockLock(fb->fLock);
 	/* (round 136: the B2L FB PERF line of the first ten minutes is gone, B2L FRAMES and the GPU's pass clock say it
 	 * for the whole run; its counters are no longer set to zero under the wake's fPerfCopies comparison) */
+	bool wanted = fb->fProbe != NULL;
 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
 		IOMobileFramebufferUserClient *client =
 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+		wanted |= client->wants(B2L_FB_NOTIFY_VSYNC);
 		client->notify(B2L_FB_NOTIFY_VSYNC, values, 6);
 	}
+	fb->fVsyncRuns = wanted;
+	if (wanted) {
+		sender->setTimeoutUS(B2L_FB_VSYNC_US);
+	}
 	IOLockUnlock(fb->fLock);
-	sender->setTimeoutUS(B2L_FB_VSYNC_US);
+	static unsigned said;
+	if (!wanted && said++ < 4) {
+		b2l_diag_record("B2L FB: nobody waits for the refresh any more: its timer stops (after %llu)\n", count);
+	}
 }
 
 void
@@ -2539,6 +2573,9 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, __unus
 	IOLockLock(fFB->fLock);
 	old = fPort;
 	fPort = port;
+	if (wants(B2L_FB_NOTIFY_VSYNC)) {
+		fFB->vsyncStart();
+	}
 	IOLockUnlock(fFB->fLock);
 	if (old != MACH_PORT_NULL) {
 		releaseNotificationPort(old);
@@ -2552,7 +2589,7 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
 {
 	OSAsyncReference64 ref;
 
-	if (type >= B2L_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
+	if (!wants(type)) {
 		return;
 	}
 	bzero(ref, sizeof(ref));
@@ -2665,6 +2702,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			IOLockLock(fFB->fLock);
 			fFunc[type] = args->scalarInput[0];
 			fRefcon[type] = args->scalarInput[1];
+			if (wants(B2L_FB_NOTIFY_VSYNC)) {
+				fFB->vsyncStart();
+			}
 			IOLockUnlock(fFB->fLock);
 			char name[32];
 			proc_selfname(name, sizeof(name));

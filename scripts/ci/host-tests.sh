@@ -136,6 +136,10 @@ python3 tests/test_jetsam_graphics_limit.py
 python3 tests/test_exception_classes.py
 python3 tests/test_bt_serve.py
 python3 tests/test_hid_client_lifetime.py
+python3 tests/test_fb_vsync.py
+python3 tests/test_surface_races.py
+python3 tests/test_mali_recover.py
+python3 tests/test_mali_ask.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?

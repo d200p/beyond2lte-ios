@@ -40,6 +40,7 @@
 #include <arm64/b2l_diag.h>
 #include "b2l_mali_core.h"
 #include "b2l_mali_irq.h"
+#include "b2l_mali_ask.h"
 #include "b2l_mali_draw.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_acpm.h"
@@ -394,7 +395,9 @@ class B2LMali : public IOService {
 	struct b2l_acpm_io acpm;
 	struct b2l_acpm_channel acpmDvfs, acpmTmu, acpmPmic;
 	bool acpmReady, tmuReady, thermalHold, clockChecked, pmicReady;
-	uint32_t gpuBaseKHz, gpuBoostKHz, gpuRateKHz, temperatureReads;
+	uint32_t gpuBaseKHz, gpuBoostKHz, gpuRateKHz, temperatureReads;         /* gpuRateKHz 0: not known */
+	struct b2l_ask clockAsk, sensorAsk;     /* round 144: when to ask again after a lost reply */
+	bool gpuBlind;                          /* the last look at the GPU's sensor got no answer */
 	uint64_t lastTemperatureNS;
 	static uint32_t acpmRead(void *ctx, uint32_t offset);
 	static void acpmWrite(void *ctx, uint32_t offset, uint32_t value);
@@ -402,6 +405,7 @@ class B2LMali : public IOService {
 	void acpmDump();
 	void readTemperatures(int *temperatures);
 	void busyDump(unsigned second);
+	bool setRate(uint32_t domain, uint32_t khz);
 	bool setCluster(unsigned cluster, uint32_t khz);
 	void memoryClock();
 	uint32_t mifKHz;                /* the last memory clock asked for, 0 unknown */
@@ -425,6 +429,8 @@ private:
 	void flushTables();
 	static void idleExpired(thread_call_param_t owner, thread_call_param_t unused);
 	bool coresUp();
+	void recover();
+	bool resetNeeded;               /* round 144: the last reset did not work, coresUp starts with one */
 	void evictSlot(unsigned index);
 	bool evictOldest();
 	int slotFor(B2LSurface *surface);
@@ -1376,15 +1382,33 @@ B2LMali::busyDump(unsigned second)
 	IOSleep(B2L_GPU_LOG_DRAIN_MS);
 }
 
+/*
+ * Ask ACPM for a rate; under runtimeLock. False when no reply came, or when
+ * one did not a moment ago and it is not time to ask again (b2l_mali_ask.h).
+ * After that the rate is not known: the firmware may have done what it was
+ * asked all the same.
+ */
+bool
+B2LMali::setRate(uint32_t domain, uint32_t khz)
+{
+	if (!acpmReady || !b2l_ask_due(&clockAsk, nowNS())) {
+		return false;
+	}
+	if (b2l_ask_heard(&clockAsk, b2l_acpm_set_rate(&acpm, &acpmDvfs, domain, khz), nowNS())) {
+		return true;
+	}
+	acpmReady = !b2l_ask_over(&clockAsk);
+	b2l_diag_record("B2L ACPM: domain %u, %u kHz: no reply, %u in a row; %s\n", domain, khz, clockAsk.lost,
+	    acpmReady ? "asked again after a pause" : "the clocks are left alone from now on");
+	return false;
+}
+
 bool
 B2LMali::setCluster(unsigned cluster, uint32_t khz)
 {
 	lockRuntime();
-	int answered = acpmReady && b2l_acpm_set_rate(&acpm, &acpmDvfs, b2l_cpu_clusters[cluster].domain, khz);
+	const bool answered = setRate(b2l_cpu_clusters[cluster].domain, khz);
 	IOLockUnlock(runtimeLock);
-	if (!answered) {
-		b2l_diag_record("B2L ACPM: %s %u kHz got no reply\n", b2l_cpu_clusters[cluster].name, khz);
-	}
 	return answered;
 }
 
@@ -1529,7 +1553,7 @@ B2LMali::clusterBoost()
 	struct b2l_acpm_load one[B2L_CPU_CLUSTERS] = {};
 	unsigned bigStep = 0;
 	int holding = 0;
-	bool measured = false, wasStandby = false, touched = false;
+	bool measured = false, wasStandby = false, touched = false, blind = false;
 	unsigned dumped = 0, changes = 0, reads = 0, percent = 0, touches = 0;
 	uint32_t busiest[B2L_CPU_CLUSTERS] = {};
 	uint32_t rates[B2L_CPU_CLUSTERS];
@@ -1594,15 +1618,17 @@ B2LMali::clusterBoost()
 				lost |= temperatures[i] < 0;
 				hottest = temperatures[i] > hottest ? temperatures[i] : hottest;
 			}
-			if (lost) {
-				b2l_diag_record("B2L ACPM: sensor lost, CPUs back at boot clocks\n");
-				for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
-					setCluster(i, b2l_cpu_clusters[i].boot_khz);
-				}
-				return;
+			/* Round 144: no boost while a sensor does not answer, and only so long: the reading
+			 * goes on, after a pause that grows (readTemperatures). */
+			if ((lost != 0) != blind) {
+				blind = lost != 0;
+				b2l_diag_record("B2L ACPM: %s\n", blind ? "sensor lost, CPUs back at boot clocks until it answers" :
+				    "the sensors answer again");
 			}
-			bigStep = b2l_acpm_big_step(bigStep, temperatures[B2L_TMU_BIG], B2L_CPU_BIG_FIRST_C, B2L_CPU_BIG_PER_C, B2L_BIG_STEPS);
-			int hold = b2l_acpm_thermal_hold(holding, hottest, B2L_CPU_ALL_HOT_C, B2L_CPU_ALL_COOL_C);
+			if (!blind) {
+				bigStep = b2l_acpm_big_step(bigStep, temperatures[B2L_TMU_BIG], B2L_CPU_BIG_FIRST_C, B2L_CPU_BIG_PER_C, B2L_BIG_STEPS);
+			}
+			int hold = blind ? holding : b2l_acpm_thermal_hold(holding, hottest, B2L_CPU_ALL_HOT_C, B2L_CPU_ALL_COOL_C);
 			if (hold != holding) {
 				b2l_diag_record("B2L ACPM: hottest %d C, CPUs %s\n", hottest, hold ? "held at boot clocks" : "released");
 				holding = hold;
@@ -1629,13 +1655,17 @@ B2LMali::clusterBoost()
 			uint32_t want = b2l_cpu_clusters[i].boot_khz;
 			if (standby) {
 				want = standbyLoad.boosted ? b2l_cpu_clusters[i].boot_khz : b2l_cpu_clusters[i].standby_khz;
-			} else if (enabled && !holding &&
+			} else if (enabled && !holding && !blind &&
 			    (load.boosted || one[i].boosted || (touched && b2l_cpu_clusters[i].touch))) {
 				want = i == B2L_CPU_CLUSTERS - 1 ? b2l_big_steps[bigStep] : b2l_cpu_clusters[i].boost_khz;
 			}
 			if (want != rates[i]) {
 				if (!setCluster(i, want)) {
-					return;
+					if (!acpmReady) {
+						return;         /* eight lost in a row: nobody is there */
+					}
+					rates[i] = 0;           /* not known: asked for again after a pause */
+					continue;
 				}
 				raised |= want == b2l_cpu_clusters[i].boost_khz;
 				rates[i] = want;
@@ -1659,11 +1689,21 @@ B2LMali::clusterMain(void *owner, wait_result_t result __unused)
 	thread_terminate(current_thread());
 }
 
+/* All of them, -1 each when one does not answer or it is not time to ask again; under runtimeLock. */
 void
 B2LMali::readTemperatures(int *temperatures)
 {
-	for (unsigned i = 0; i < B2L_TMU_COUNT; i++) {
-		temperatures[i] = b2l_acpm_read_temp(&acpm, &acpmTmu, i);
+	bool answered = b2l_ask_due(&sensorAsk, nowNS());
+
+	if (answered) {
+		for (unsigned i = 0; i < B2L_TMU_COUNT && answered; i++) {
+			temperatures[i] = b2l_acpm_read_temp(&acpm, &acpmTmu, i);
+			answered = temperatures[i] >= 0;
+		}
+		b2l_ask_heard(&sensorAsk, answered, nowNS());
+	}
+	for (unsigned i = 0; i < B2L_TMU_COUNT && !answered; i++) {
+		temperatures[i] = -1;
 	}
 }
 
@@ -1749,16 +1789,12 @@ B2LMali::gpuClock(bool busy)
 	if (!acpmReady) {
 		return;
 	}
-	uint32_t want = busy && !thermalHold ? gpuBoostKHz : gpuBaseKHz;
-	if (want == gpuRateKHz) {
+	uint32_t most = gpuBlind && gpuBoostKHz > B2L_GPU_UNGUARDED_KHZ ? B2L_GPU_UNGUARDED_KHZ : gpuBoostKHz;
+	uint32_t want = busy && !thermalHold ? most : gpuBaseKHz;
+	if (want == gpuRateKHz || !b2l_ask_due(&clockAsk, nowNS())) {
 		return;
 	}
-	if (!b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_G3D, want)) {
-		b2l_diag_record("B2L ACPM: set %u kHz got no reply, leaving ACPM alone\n", want);
-		acpmReady = false;
-		return;
-	}
-	gpuRateKHz = want;
+	gpuRateKHz = setRate(B2L_DVFS_G3D, want) ? want : 0;
 }
 
 /* Called between jobs. Over the limit, stay at the boot level until it cools. */
@@ -1767,15 +1803,19 @@ B2LMali::checkTemperature()
 {
 	uint64_t now = nowNS();
 
-	if (!acpmReady || !tmuReady || now - lastTemperatureNS < B2L_GPU_TEMP_EVERY_NS) {
+	if (!acpmReady || !tmuReady || now - lastTemperatureNS < B2L_GPU_TEMP_EVERY_NS || !b2l_ask_due(&sensorAsk, now)) {
 		return;
 	}
 	lastTemperatureNS = now;
 	int g3d = b2l_acpm_read_temp(&acpm, &acpmTmu, B2L_TMU_G3D);
-	if (g3d < 0) {
-		gpuBoostKHz = gpuBoostKHz > B2L_GPU_UNGUARDED_KHZ ? B2L_GPU_UNGUARDED_KHZ : gpuBoostKHz;
-		tmuReady = false;
-		b2l_diag_record("B2L ACPM: sensor lost, capped at %u kHz\n", gpuBoostKHz);
+	b2l_ask_heard(&sensorAsk, g3d >= 0, nowNS());
+	if ((g3d < 0) != gpuBlind) {
+		gpuBlind = g3d < 0;
+		b2l_diag_record("B2L ACPM: %s\n", gpuBlind ? "the GPU's sensor lost, its clock capped until it answers" :
+		    "the GPU's sensor answers again");
+	}
+	if (gpuBlind) {
+		gpuClock(true);         /* down to what may run without a temperature, now and not at the next pause */
 		return;
 	}
 	if (!thermalHold && g3d >= B2L_GPU_HOT_C) {
@@ -1799,6 +1839,12 @@ B2LMali::coresUp()
 		return true;
 	}
 	uint64_t powerStart = nowNS();
+	if (resetNeeded) {
+		if (!b2l_mali_soft_reset(&io)) {
+			return false;
+		}
+		resetNeeded = false;
+	}
 	/*
 	 * S10: drop every GPU TLB entry after the address space is set again.
 	 * evictSlot only flushes while the cores are on, but the cores go off
@@ -1819,7 +1865,7 @@ B2LMali::coresUp()
 	}
 	uint64_t before = nowNS();
 	gpuClock(true);
-	if (!clockChecked && gpuRateKHz != gpuBaseKHz) {
+	if (!clockChecked && gpuRateKHz != 0 && gpuRateKHz != gpuBaseKHz) {
 		clockChecked = true;    /* trust the cycle counter, not the reply */
 		b2l_diag_record("B2L ACPM: change took %llu ns\n", nowNS() - before);
 		measureClock();
@@ -1827,6 +1873,28 @@ B2LMali::coresUp()
 	powerUps++;
 	powerUpNS += nowNS() - powerStart;
 	return true;
+}
+
+/*
+ * After a job that faulted or did not end. Round 144: a reset that fails used
+ * to be passed by, with coresOn left true, and every job after it waited out
+ * its whole timeout on a GPU that was not there, about a second of the screen
+ * each. Now the cores count as off, the next job resets first, and says
+ * "not ready" when that fails too.
+ */
+void
+B2LMali::recover()
+{
+	static unsigned said;
+
+	if (b2l_mali_recover(&io, pt.tables_pa)) {
+		return;
+	}
+	coresOn = false;
+	resetNeeded = true;
+	if (said++ < 8) {
+		b2l_diag_record("B2L GPU: the reset after a fault did not work (time %u); tried again before the next job\n", said);
+	}
 }
 
 /* The client has gone quiet: drop the L2, tiler and shader cores. */
@@ -1910,9 +1978,7 @@ B2LMali::evictSlot(unsigned index)
 		b2l_mali_pt_unmap(&pt, va + off);
 	}
 	flushTables();
-	if (coresOn) {
-		b2l_mali_flush_region(&io, va, B2L_RT_SLOT_LOG2);
-	}
+	flushRange(va, bytes);          /* round 144: a region's flush leaves entries behind (see there) */
 	mappedBytes -= bytes;
 	if (slot->range != NULL) {
 		slot->range->complete();
@@ -2165,10 +2231,7 @@ B2LMali::submit(const struct b2l_mali_submit *request, uint64_t *out)
 	out[2] = nowNS() - fragment_begin;
 	if (status != B2L_MALI_STATUS_DONE) {
 		reportFault((unsigned)submits);
-		/* A faulted address space stays stopped until the GPU is reset. */
-		if (b2l_mali_soft_reset(&io) && b2l_mali_power_on(&io) == NULL) {
-			b2l_mali_set_as0(&io, pt.tables_pa);
-		}
+		recover();
 	} else if (request->target) {
 		B2LSurface *surface = b2l_surface_copy(request->target);
 		if (surface != NULL) {
@@ -3009,10 +3072,7 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			reportFault((unsigned)boJobs);
 			chainNote(jc, slot, faultBy[who].count <= 2);
 		}
-		/* A faulted address space stays stopped until the GPU is reset. */
-		if (b2l_mali_soft_reset(&io) && b2l_mali_power_on(&io) == NULL) {
-			b2l_mali_set_as0(&io, pt.tables_pa);
-		}
+		recover();
 	}
 	lastTilerChain = slot == B2L_MALI_SLOT_FRAGMENT ? 0 : jc;
 	lastTilerPid = jobPid;
@@ -3102,7 +3162,9 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 		IOLockWakeup(self->queueLock, &self->jobs->status[job.seq % B2L_JOB_QUEUE], false);
 		const bool note = job.seq % 5000 == 0;
 		const uint64_t most = self->queueMax, full = self->queueFullWaits, drains = self->queueDrains;
-		self->queueMax = 0;
+		if (note) {
+			self->queueMax = 0;     /* (round 144: it was set to 0 at every chain, and the line said 0 or 1) */
+		}
 		IOLockUnlock(self->queueLock);
 		if (note) {
 			b2l_diag_record("B2L GPU QUEUE: %llu chains so far; in the last 5000 at most %llu waiting at once, %llu "
@@ -3400,9 +3462,11 @@ B2LMali::displayMemory(bool on)
 	}
 	lockRuntime();
 	bool ready = acpmReady && want != mifKHz;
-	int answered = ready && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want);
-	if (answered) {
-		mifKHz = want;
+	/* Once a display change, so asked twice rather than after a pause. Without a reply the clock is not known. */
+	int answered = ready && (b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want) ||
+	    b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want));
+	if (ready) {
+		mifKHz = answered ? want : 0;
 	}
 	IOLockUnlock(runtimeLock);
 	if (ready) {
