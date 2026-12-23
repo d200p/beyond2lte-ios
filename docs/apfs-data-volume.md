@@ -60,6 +60,9 @@ Not copied, on purpose: the unified log and its texts, the swap file, the symbol
 `dirs_cleaner` had set aside, the old crash reports. The folders are kept. `ls` and `get` read files of the volume from the
 recovery.
 
+Files kept compressed (`com.apple.decmpfs`) are stored as they are: `unpack.py` knows zlib, LZVN, LZFSE and LZBITMAP
+(`tests/test_unpack.py`; on a Mac against Apple's libcompression). The driver itself reads zlib and LZBITMAP only.
+
 The HFS+ `/private/var` stays under the mount, untouched: with the description erased, or `b2l_data_apfs=0`, the phone is
 back at the day of the move.
 

@@ -163,7 +163,7 @@ main(void)
 			}
 			forget();
 			/* a part, one past the edge, and a level that is not there */
-			uint8_t *line = calloc(1, 1 << 16);
+			uint8_t *line = calloc(1, 1 << 17);              /* (73 rows of 1000 bytes at the most) */
 			texture_memory_copy(&m, 0, w / 2 / m.block.width * m.block.width, 0, 1000, 1000, memory, line, 1000, false);
 			texture_memory_copy(&m, 0, 5000, 5000, 1, 1, memory, line, 16, true);
 			texture_memory_copy(&m, 7, 0, 0, 1, 1, memory, line, 16, true);

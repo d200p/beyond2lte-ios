@@ -394,12 +394,16 @@ def scan(volume, folder):
 
 # ---------------------------------------------------------------- the list, and the bytes it names
 
-def apfs_reader():
-    spec = importlib.util.spec_from_file_location('b2l_apfs', os.path.join(HERE, 'apfs.py'))
+def beside(name):
+    spec = importlib.util.spec_from_file_location('b2l_' + name, os.path.join(HERE, name + '.py'))
     m = importlib.util.module_from_spec(spec)
-    sys.modules['b2l_apfs'] = m                 # (apfs_space.py asks for it by name)
+    sys.modules['b2l_' + name] = m              # (apfs_space.py asks for b2l_apfs by name)
     spec.loader.exec_module(m)
     return m
+
+
+def apfs_reader():
+    return beside('apfs')
 
 
 def collect(dev, volume, folder, work):
@@ -444,8 +448,7 @@ def collect(dev, volume, folder, work):
             out.append(plain.read(n))
         return b''.join(out)[:size]
 
-    m = apfs_reader()
-    unpacked = 0
+    unpacker, unpacked, kinds = beside('unpack'), 0, {}
     for it in items:
         it.pieces = moved(it.pieces)
         it.attrs = [(n, i, s, None if p is None else moved(p)) for n, i, s, p in it.attrs]
@@ -457,10 +460,11 @@ def collect(dev, volume, folder, work):
             if head is None or it.size:
                 raise SystemExit('%s: compressed, and not as it should be' % it.path)
             _magic, kind, size = struct.unpack_from('<IIQ', head, 0)
-            d = m.decmpfs_attr(kind, head[16:], size) if kind in (1, 3, 7, 9, 11) else m.decmpfs_rsrc(
-                kind, a['com.apple.ResourceFork'], size)
-            if len(d) != size:
-                raise SystemExit('%s: does not decompress' % it.path)
+            try:
+                d = unpacker.contents(kind, head[16:], a.get('com.apple.ResourceFork'), size)
+            except unpacker.Bad as e:
+                raise SystemExit('%s: does not decompress: %s' % (it.path, e))
+            kinds[kind] = kinds.get(kind, 0) + 1
             plain.seek(0, 2)
             it.size, it.pieces = size, [(plain.tell(), size)] if size else []
             plain.write(d)
@@ -504,9 +508,10 @@ def collect(dev, volume, folder, work):
         json.dump([[it.kind, it.path, it.id, it.mode, it.uid, it.gid, it.flags, it.rdev, it.times, it.size, it.pieces,
                     it.target.hex() if it.target is not None else None,
                     [[n, i.hex() if i is not None else None, s, p] for n, i, s, p in it.attrs]] for it in items], f)
-    print('%d folders, %d files, %d links, %d further names, %d others; %d attributes; %d files unpacked; %d bytes of files'
+    print('%d folders, %d files, %d links, %d further names, %d others; %d attributes; %d files unpacked%s; %d bytes of files'
           % (sum(i.kind in 'DR' for i in items), sum(i.kind == 'F' for i in items), sum(i.kind == 'L' for i in items),
              sum(i.kind == 'H' for i in items), sum(i.kind == 'O' for i in items), sum(len(i.attrs) for i in items), unpacked,
+             ''.join(' (kind %d: %d)' % k for k in sorted(kinds.items())),
              sum(i.size for i in items if i.kind == 'F')))
     for why, (n, b) in dropped.items():
         print('left out: %d files, %d bytes: %s' % (n, b, why))
