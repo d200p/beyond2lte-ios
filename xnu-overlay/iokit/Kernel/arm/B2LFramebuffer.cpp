@@ -724,6 +724,76 @@ b2l_fb_pace_snapshot(uint64_t out[6])
 	out[B2L_PACE_CLASSES] = moving / NSEC_PER_MSEC;
 	out[B2L_PACE_CLASSES + 1] = b2l_pace_rate10(pictures, moving);
 }
+/*
+ * Round 144: what those pictures were late for. B2LMali says when the process that shows the pictures queued a chain
+ * and how long each ran (two calls, from its own threads); the swap takes them. Pictures and nanoseconds by cause, all
+ * the moving pictures' drawing, GPU time and chains, and the worst late one (b2l_pace_pack).
+ */
+static int b2l_fb_pace_pid;
+static uint64_t b2l_fb_drawing_from, b2l_fb_drawing_gpu, b2l_fb_drawing_chains;        /* since the last swap */
+static uint64_t b2l_fb_late[2 * B2L_PACE_CAUSES], b2l_fb_drawn[3], b2l_fb_late_worst;
+extern "C" void
+b2l_fb_pace_queued(int pid, uint64_t now_ns)
+{
+	uint64_t none = 0;
+	if (pid != 0 && pid == __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED)) {
+		(void)__atomic_compare_exchange_n(&b2l_fb_drawing_from, &none, now_ns, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&b2l_fb_drawing_chains, 1, __ATOMIC_RELAXED);
+	}
+}
+extern "C" void
+b2l_fb_pace_ran(int pid, uint64_t ran_ns)
+{
+	/* another process's chain, while a picture is being drawn, is time that picture waited for the GPU too */
+	if (pid == __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED) || __atomic_load_n(&b2l_fb_drawing_from, __ATOMIC_RELAXED) != 0) {
+		__atomic_fetch_add(&b2l_fb_drawing_gpu, ran_ns, __ATOMIC_RELAXED);
+	}
+}
+static void
+b2l_fb_pace_drawn(uint64_t now_ns, uint64_t gap_ns, unsigned pace)
+{
+	const uint64_t from = __atomic_exchange_n(&b2l_fb_drawing_from, 0, __ATOMIC_RELAXED);
+	const uint64_t gpu = __atomic_exchange_n(&b2l_fb_drawing_gpu, 0, __ATOMIC_RELAXED);
+	const uint64_t chains = __atomic_exchange_n(&b2l_fb_drawing_chains, 0, __ATOMIC_RELAXED);
+	const uint64_t drawing = from != 0 && now_ns > from ? now_ns - from : 0;
+	if (pace >= B2L_PACE_CLASSES) {
+		return;
+	}
+	__atomic_fetch_add(&b2l_fb_drawn[0], drawing, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&b2l_fb_drawn[1], gpu, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&b2l_fb_drawn[2], chains, __ATOMIC_RELAXED);
+	if (pace != B2L_PACE_ON_TIME) {
+		const unsigned cause = b2l_pace_cause(drawing, gpu);
+		__atomic_fetch_add(&b2l_fb_late[cause], 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&b2l_fb_late[B2L_PACE_CAUSES + cause], gap_ns, __ATOMIC_RELAXED);
+		const uint64_t word = b2l_pace_pack(gap_ns, drawing, gpu, chains);
+		uint64_t worst = __atomic_load_n(&b2l_fb_late_worst, __ATOMIC_RELAXED);
+		while (cause != B2L_PACE_BEGUN_LATE && word > worst && !__atomic_compare_exchange_n(&b2l_fb_late_worst, &worst, word, 0,
+		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+	}
+}
+/* After b2l_fb_pace_snapshot(), with what it said: pictures by cause, milliseconds by cause, tenths of a picture a second
+ * without those begun late; a picture's drawing and GPU time in microseconds, its chains in tenths; the worst one. */
+extern "C" void
+b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[11])
+{
+	uint64_t ns[B2L_PACE_CAUSES], pictures = 0;
+	for (unsigned i = 0; i < B2L_PACE_CLASSES; i++) {
+		pictures += pace[i];
+	}
+	for (unsigned i = 0; i < B2L_PACE_CAUSES; i++) {
+		out[i] = __atomic_exchange_n(&b2l_fb_late[i], 0, __ATOMIC_RELAXED);
+		ns[i] = __atomic_exchange_n(&b2l_fb_late[B2L_PACE_CAUSES + i], 0, __ATOMIC_RELAXED);
+		out[B2L_PACE_CAUSES + i] = ns[i] / NSEC_PER_MSEC;
+	}
+	const uint64_t moving = pace[B2L_PACE_CLASSES] * NSEC_PER_MSEC;
+	out[6] = pictures > out[0] && moving > ns[0] ? b2l_pace_rate10(pictures - out[0], moving - ns[0]) : 0;
+	for (unsigned i = 0; i < 3; i++) {
+		const uint64_t all = __atomic_exchange_n(&b2l_fb_drawn[i], 0, __ATOMIC_RELAXED);
+		out[7 + i] = pictures == 0 ? 0 : i < 2 ? all / pictures / 1000 : 10 * all / pictures;
+	}
+	out[10] = __atomic_exchange_n(&b2l_fb_late_worst, 0, __ATOMIC_RELAXED);
+}
 extern "C" void
 b2l_fb_swap_snapshot(uint64_t out[7])
 {
@@ -856,6 +926,7 @@ b2l_fb_swap_note(void)
 		uint64_t gap_ns = 0;
 		absolutetime_to_nanoseconds(gap, &gap_ns);
 		const unsigned pace = b2l_pace_class(gap_ns);
+		b2l_fb_pace_drawn(b2l_fb_now_ns(), gap_ns, pace);
 		if (pace < B2L_PACE_CLASSES) {
 			__atomic_fetch_add(&b2l_fb_pace[pace], 1, __ATOMIC_RELAXED);
 			__atomic_fetch_add(&b2l_fb_pace_moving_ns, gap_ns, __ATOMIC_RELAXED);
@@ -2789,6 +2860,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		IOLockLock(fFB->fLock);
 		out[0] = ++fFB->fSwapID;
 		IOLockUnlock(fFB->fLock);
+		__atomic_store_n(&b2l_fb_pace_pid, proc_selfpid(), __ATOMIC_RELAXED);   /* whose chains the pace counts */
 		outCount = 1;
 		break;
 	case kB2LFBSwapEnd: {

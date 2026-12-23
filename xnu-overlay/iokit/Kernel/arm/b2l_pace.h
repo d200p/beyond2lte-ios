@@ -35,4 +35,33 @@ b2l_pace_rate10(uint64_t pictures, uint64_t moving_ns)
 	return moving_ns == 0 ? 0 : (pictures * 10000000000ull + moving_ns / 2) / moving_ns;
 }
 
+/*
+ * What a late picture was late for (round 144). The classes above count every gap under 250 ms as movement: a clock's
+ * hand that moves twenty times a second, a finger that rests a moment, an animation whose app is slow to say what
+ * comes next, all pull the figure down and no work on the drawing can mend them. The time from the first job chain of
+ * the process that shows the pictures to its SwapEnd is the drawing's own (its processor's share before that chain is
+ * not in it). When that fits in a refresh, the picture was begun late; when not, the GPU or the processor was.
+ */
+#define B2L_PACE_REFRESH_NS 16666667ull
+
+enum { B2L_PACE_BEGUN_LATE, B2L_PACE_BY_GPU, B2L_PACE_BY_CPU, B2L_PACE_CAUSES };
+
+/* drawing_ns: 0 when no chain was queued for it. */
+static inline unsigned
+b2l_pace_cause(uint64_t drawing_ns, uint64_t gpu_ns)
+{
+	return drawing_ns <= B2L_PACE_REFRESH_NS ? B2L_PACE_BEGUN_LATE : 2 * gpu_ns >= drawing_ns ? B2L_PACE_BY_GPU : B2L_PACE_BY_CPU;
+}
+
+/* A late picture in one word, the longest gap the largest: milliseconds of the gap, of the drawing and of the GPU, and
+ * the chains. */
+static inline uint64_t
+b2l_pace_pack(uint64_t gap_ns, uint64_t drawing_ns, uint64_t gpu_ns, uint64_t chains)
+{
+	const uint64_t ms[3] = { gap_ns / 1000000, drawing_ns / 1000000, gpu_ns / 1000000 };
+
+	return (ms[0] < 0xffff ? ms[0] : 0xffff) << 48 | (ms[1] < 0xffff ? ms[1] : 0xffff) << 32 |
+	    (ms[2] < 0xffff ? ms[2] : 0xffff) << 16 | (chains < 0xffff ? chains : 0xffff);
+}
+
 #endif

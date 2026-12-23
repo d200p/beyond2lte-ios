@@ -722,6 +722,8 @@ B2LMali::ioDelay(void *ctx __unused, uint32_t us)
 extern "C" kern_return_t b2l_spi_attach(unsigned intid, int (*handler)(void *context, unsigned intid), void *context);
 extern "C" uint64_t b2l_spi_count(unsigned intid, bool *off);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
+extern "C" void b2l_fb_pace_queued(int pid, uint64_t now_ns);   /* B2LFramebuffer.cpp, b2l_pace.h */
+extern "C" void b2l_fb_pace_ran(int pid, uint64_t ran_ns);
 extern "C" void b2l_try_end(const char *path);
 static struct b2l_mali_irq gB2LGpuIrq;
 static uint32_t gB2LGpuIrqArmed;                /* a wait set the masks and wants the interrupt */
@@ -3030,6 +3032,9 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 		ran = nowNS() - begin;
 		absolutetime_to_nanoseconds(__atomic_load_n(&gB2LGpuIrqAt, __ATOMIC_RELAXED), &ended);
 	}
+	if (queued) {
+		b2l_fb_pace_ran(jobPid, ran);
+	}
 	if (queued) {   /* the interrupt says when the GPU was done; `ran` also has the thread's wake-up when not chained */
 		b2l_chain_still(gB2LJobQueuedNS, begin, ended > begin && ended < begin + ran ? ended : begin + ran);
 	}
@@ -3364,6 +3369,7 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 	 * on, it flushes after those writes. Nothing to compare with while the cores are off: 0, as Linux has it. */
 	job->flush = gB2LFlushReduce != 0 && coresOn ? b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) : 0;
 	job->queuedNS = nowNS();
+	b2l_fb_pace_queued(job->pid, job->queuedNS);
 	job->seq = ++queuedSeq;
 	*seq = job->seq;
 	queueTail++;

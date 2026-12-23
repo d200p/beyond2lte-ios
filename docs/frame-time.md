@@ -102,3 +102,26 @@ panel's memory (docs/build-0113.md). Nothing of that copy runs in this path.
 On the phone: `B2L FB BEHIND` every 1000 pictures: how long the drawing took and
 how often, and for how long, iOS had to wait for one. If the waits are near 1000
 and the time near the drawing's own, the change gives nothing.
+
+## What a late picture was late for
+
+`b2l_pace.h`, `B2LFramebuffer.cpp` (`b2l_fb_pace_*`), `tests/test_pace.py`.
+
+`B2L FRAMES: while something moved` counts every gap under 250 ms as movement.
+A clock's hand that moves twenty times a second, a finger that rests a moment or
+an app that is slow to say what comes next lower the figure, and no work on the
+drawing can mend them. That line stays as it was, to be compared with older
+logs. Two more follow it:
+
+- `of the late ones N were begun late (ms), N waited for the GPU (ms) and N for
+  the processor (ms); without those begun late N pictures a second`. The time
+  from backboardd's first job chain to its SwapEnd is the drawing; when it fits
+  in a refresh the picture was late before it was begun. This last figure is the
+  one to hold against 60.
+- `a picture took N us from its first job chain to SwapEnd, the GPU at work for N
+  of them, N chains; the worst of the late: ...`: the figure that the sections
+  above should bring down.
+
+What backboardd's processor does before its first chain is not seen by the
+kernel and counts as begun late; with the passes taken up again the first chain
+also comes later in a heavy picture, by up to the 2 ms its encoding takes.

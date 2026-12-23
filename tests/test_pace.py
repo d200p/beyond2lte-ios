@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Round 139: how evenly pictures reach the panel (xnu-overlay/iokit/Kernel/arm/b2l_pace.h)."""
+"""Round 139: how evenly pictures reach the panel (xnu-overlay/iokit/Kernel/arm/b2l_pace.h).
+
+Round 144: and what the late ones were late for, by B2LFramebuffer.cpp's own counters: a clock that moves twenty times a
+second is not drawn late, a picture that takes the GPU 40 ms is.
+"""
 from pathlib import Path
 import subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,5 +37,70 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
     print(subprocess.run([str(tmp / "t")], check=True, capture_output=True, text=True).stdout, end="")
 fb = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp").read_text(encoding="utf-8")
+CAUSES = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include "b2l_pace.h"
+#define NSEC_PER_MSEC 1000000ull
+''' + fb[fb.index("static uint64_t b2l_fb_pace[B2L_PACE_CLASSES]"):fb.index('extern "C" void\nb2l_fb_swap_snapshot(')] + r'''
+#define US 1000ull
+static uint64_t now = 1000000000;
+/* One picture: `idle` until its first chain, `drawing` from there to SwapEnd, `gpu` of it on the GPU, half of that somebody else's. */
+static void picture(uint64_t idle, uint64_t drawing, uint64_t gpu, unsigned chains)
+{
+	const uint64_t last = now;
+	b2l_fb_pace_ran(9, 5000 * US);                  /* another process, before this one began: not its affair */
+	b2l_fb_pace_queued(9, now + 1);
+	now += idle;
+	for (unsigned i = 0; i < chains; i++) b2l_fb_pace_queued(66, now + i);
+	b2l_fb_pace_ran(66, gpu - gpu / 2);
+	b2l_fb_pace_ran(9, chains != 0 ? gpu / 2 : 0);
+	now += drawing;
+	const unsigned pace = b2l_pace_class(now - last);
+	b2l_fb_pace_drawn(now, now - last, pace);
+	if (pace < B2L_PACE_CLASSES) { b2l_fb_pace[pace]++; b2l_fb_pace_moving_ns += now - last; }
+}
+int main()
+{
+	uint64_t pace[6], out[11];
+	b2l_fb_pace_pid = 66;
+	for (unsigned i = 0; i < 600; i++) picture(10000 * US, 6667 * US, 4000 * US, 30);
+	b2l_fb_pace_snapshot(pace);
+	b2l_fb_pace_causes(pace, out);
+	assert(pace[0] == 600 && pace[5] == 600 && out[0] + out[1] + out[2] == 0 && out[6] == 600);
+	assert(out[7] == 6667 && out[8] == 4000 && out[9] == 300 && out[10] == 0);
+	/* the clock's hand with the same drawing: the old figure falls, the new one does not */
+	for (unsigned i = 0; i < 600; i++) picture(10000 * US, 6667 * US, 4000 * US, 30);
+	for (unsigned i = 0; i < 40; i++) picture(43000 * US, 7000 * US, 4000 * US, 30);
+	for (unsigned i = 0; i < 3; i++) picture(40000 * US, 0, 0, 0);          /* a swap with nothing drawn for it */
+	b2l_fb_pace_snapshot(pace);
+	b2l_fb_pace_causes(pace, out);
+	assert(pace[5] < 535 && out[0] == 43 && out[1] == 0 && out[2] == 0 && out[3] == 2120 && out[6] == 600 && out[10] == 0);
+	/* late by the drawing: the GPU's and the processor's; the worst of them, not of those begun late */
+	for (unsigned i = 0; i < 10; i++) picture(3000 * US, 30000 * US, 20000 * US, 60);
+	for (unsigned i = 0; i < 5; i++) picture(3000 * US, 30000 * US, 5000 * US, 60);
+	picture(10000 * US, 90000 * US, 80000 * US, 77);
+	picture(200000 * US, 5000 * US, 4000 * US, 2);
+	picture(900000 * US, 40000 * US, 40000 * US, 2);        /* the screen at rest before it: counts for nothing */
+	b2l_fb_pace_snapshot(pace);
+	b2l_fb_pace_causes(pace, out);
+	assert(out[0] == 1 && out[1] == 11 && out[2] == 5 && out[4] == 430 && out[5] == 165);
+	assert(out[10] >> 48 == 100 && (out[10] >> 32 & 0xffff) == 90 && (out[10] >> 16 & 0xffff) == 80 && (out[10] & 0xffff) == 77);
+	b2l_fb_pace_snapshot(pace);
+	b2l_fb_pace_causes(pace, out);
+	for (unsigned i = 0; i < 11; i++) assert(out[i] == 0);
+	puts("what the late pictures were late for PASS");
+	return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    (tmp / "late.cpp").write_text(CAUSES)
+    subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "xnu-overlay/iokit/Kernel/arm"),
+                    str(tmp / "late.cpp"), "-o", str(tmp / "late")], check=True)
+    print(subprocess.run([str(tmp / "late")], check=True, capture_output=True, text=True).stdout, end="")
+mali = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LMali.cpp").read_text(encoding="utf-8")
+assert "b2l_fb_pace_queued(job->pid, job->queuedNS);" in mali and "b2l_fb_pace_ran(jobPid, ran);" in mali
 log = (ROOT / "xnu-overlay/osfmk/arm64/b2l_persistent_log.c").read_text(encoding="utf-8")
 assert '#include "b2l_pace.h"' in fb and "b2l_fb_pace_snapshot(uint64_t out[6])" in fb and "b2l_fb_pace_snapshot(uint64_t out[6])" in log
