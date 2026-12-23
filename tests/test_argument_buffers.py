@@ -11,6 +11,7 @@ body = r'''
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "b2l_argbuf.h"
 #include "b2l_arg_layout.h"
