@@ -21,7 +21,7 @@
  * And of this tree: sensors run only while somebody listens, slower or not at all with the screen dark; the phone's
  * orientation is worked out here and handed out on /dev/hakios-orientation, one number each time it changes, to the
  * library in backboardd (userspace/b2l-orientation.c), which therefore sleeps until the phone is turned; no console, no
- * raw device, no satellite navigation.
+ * raw device. The chip's other half, the satellite receiver, is ssp/b2l_shub_gnss.h's: off without b2l_gnss=1.
  *
  * A pin bank has no "set" register, and two of the hub's banks are other drivers' too (the amplifiers' bus on GPH0, the
  * Wi-Fi chip's power on GPG0): every change of a shared bank goes through b2l_pins_rmw() here.
@@ -32,7 +32,8 @@
  * it active); b2l_shub_turn=1 swaps the two landscapes, =2 leaves the orientation out. Log lines start with "B2L SHUB:".
  * b2l_motion= who is told that iOS's motion frameworks have sensors here (1 the apps, 2 locationd, 3 by itself): the
  * library in the apps (userspace/b2l-motion.h) reads the sysctl kern.b2l_sensors, the sensors in bits 0 to 3 and this
- * argument in bits 8 and 9; it is 0 without a hub that runs.
+ * argument in bits 8 and 9; it is 0 without a hub that runs. b2l_gnss=1 lets the satellite receiver be asked
+ * for (docs/location.md).
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -413,6 +414,7 @@ static uint32_t texts_said;
 static bool pay_ack(void);
 static void handle_packet(const uint8_t *raw, size_t len);
 static void ssp_stream(void);
+static bool gnss_heard(uint16_t id, const uint8_t *d, uint16_t len);
 
 static void
 feed(const uint8_t *p, size_t n)
@@ -623,6 +625,9 @@ deliver_rpcs(const uint8_t *p, size_t n)
 	int r;
 
 	while ((r = shub_rpc_next(p, n, &at, &id, &d, &len)) == 1) {
+		if (id != SHUB_RPC_SENSOR_RSP && gnss_heard(id, d, len)) {
+			continue;
+		}
 		switch (id) {
 		case SHUB_RPC_VERSION:
 			if (len >= 12) {
@@ -650,7 +655,7 @@ deliver_rpcs(const uint8_t *p, size_t n)
 			}
 			break;
 		default:
-			break;                  /* the satellites' side of the chip: nobody here asks it anything */
+			break;                  /* the satellites' side of the chip: gnss_heard() had it */
 		}
 	}
 	if (r < 0) {
@@ -1334,6 +1339,8 @@ tell_locationd(uint64_t now)
 	say("locationd is told of the sensors: %d started again\n", b2l_locationd_end());
 }
 
+#include "ssp/b2l_shub_gnss.h"
+
 /* the hub running, until it falls silent or the phone goes off */
 static void
 run(bool *marked)
@@ -1342,6 +1349,7 @@ run(bool *marked)
 	uint64_t timed = from, tried = 0;
 	bool told_dark = false, told_sleep = false;
 
+	gnss_hub_runs();
 	while (!stopped) {
 		const uint64_t off = dark_since_ms, now = now_ms();
 		const bool dark = off != 0 && now >= off + WAKE_SETTLE_MS;
@@ -1360,7 +1368,9 @@ run(bool *marked)
 		if (tried == 0 || now - tried >= 1000) {
 			tried = set_rates(dark) ? 0 : now;
 		}
-		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, NULL);
+		look_ms = gnss_look(look_ms);
+		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, gnss_wants);
+		gnss_turn();
 		if (!*marked && now - from >= TRY_LASTS_MS) {
 			*marked = true;
 			mark_write(B2L_SHUB_MARK_PATH, B2L_SHUB_MARK_DONE);
@@ -1424,6 +1434,9 @@ live(void)
 			proximity_off();
 			if (now_ms() - from >= RAN_WELL_MS) {
 				failed = rests = 0;
+			}
+			if (!stopped && gnss_hub_fell()) {
+				continue;       /* the satellite receiver was in use: the sensors do not pay for it (once a boot) */
 			}
 		}
 		if (stopped || ++failed < STARTS_MOST) {
@@ -1592,6 +1605,7 @@ b2l_shub_init(void)
 		}
 	}
 	tell_motion(true);
+	gnss_init();
 	if (kernel_thread_start(hub_thread, NULL, &thread) != KERN_SUCCESS) {
 		tell_motion(false);
 		say("no thread: no sensors\n");

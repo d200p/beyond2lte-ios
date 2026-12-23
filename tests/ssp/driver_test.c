@@ -5,6 +5,16 @@
  * puts the driver's text below (driver.h: the kernel's headers left out, its two register accessors turned into
  * host_reg_get/put) and breaks it on purpose. argv[1] is the scene. */
 #include "fakekernel.h"
+/* what ssp/b2l_shub_gnss.h needs besides; its own scenes are tests/test_gnss_pipe.py's */
+#define timespec k_timespec
+struct k_timespec { long tv_sec, tv_nsec; };
+#ifndef EWOULDBLOCK
+#define EWOULDBLOCK EAGAIN
+#endif
+#undef IO_NDELAY
+#define IO_NDELAY 0x10
+static const char *who = "gpsd";
+void proc_selfname(char *name, int bytes) { snprintf(name, (size_t)bytes, "%s", who); }
 #define THREAD_NULL 0
 #define KERN_SUCCESS 0
 #define NSEC_PER_SEC 1000000000ull
