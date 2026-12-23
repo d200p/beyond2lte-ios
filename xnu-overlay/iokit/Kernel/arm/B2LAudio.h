@@ -103,6 +103,7 @@
  * Boot-arg b2l_audio_max: the speakers' ceiling, eighths of a dB under 0 dB (S10 port, round 130: default 0, as
  * Android has it; it was 48 and never under 24).  S10 port, round 130 also: b2l_audio_top=0 leaves the earpiece's
  * amplifier off (one speaker, as before), b2l_audio_boost=0 leaves the boost converters off (battery voltage only).
+ * b2l_audio_rest=0: the service thread never rests (see b2l_aud_idle).
  * Log lines go through b2l_diag_record (one reserved range per line, never mixed
  * with another CPU's output, unlike b2l_early_trace's byte-by-byte writes).
  */
@@ -740,6 +741,7 @@ struct b2l_aud_svc {
     uint32_t peak_top, top_faults;
     uint32_t clean;            /* frames zeroed one after the other since the last write: a whole ring of them is silence */
     bool asleep;               /* the thread waits for a write */
+    bool rest;                 /* it may: b2l_audio_rest=0 has it look every 10 ms for ever, as before */
 };
 static struct b2l_aud_svc b2l_aud_svc;
 
@@ -989,7 +991,7 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
  * screen dark included.  Called with the lock held. */
 static bool b2l_aud_idle(const struct b2l_aud_svc *s)
 {
-    return s->clean >= B2L_AUD_RING_FRAMES && !s->wvalid && !s->amp_on && !s->bus.stuck && (s->dead || s->tick >= s->cool) &&
+    return s->rest && s->clean >= B2L_AUD_RING_FRAMES && !s->wvalid && !s->amp_on && !s->bus.stuck && (s->dead || s->tick >= s->cool) &&
         !(s->sound_tick && s->tick - s->sound_tick < 300);
 }
 #ifndef B2L_AUDIO_HOST_TEST
@@ -1023,10 +1025,12 @@ static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, 
     struct b2l_aud_svc *s = &b2l_aud_svc;
     s->lock = IOSimpleLockAlloc();
     if (!s->lock) return false;
-    uint32_t max = 0, top = 1, boost = 1;   /* S10 port, round 130: Android's; they were 48 (24 at least), no top, no boost */
+    uint32_t max = 0, top = 1, boost = 1, rest = 1;   /* S10 port, round 130: Android's; they were 48 (24 at least), no top, no boost */
     PE_parse_boot_argn("b2l_audio_max", &max, sizeof(max));
     PE_parse_boot_argn("b2l_audio_top", &top, sizeof(top));
     PE_parse_boot_argn("b2l_audio_boost", &boost, sizeof(boost));
+    PE_parse_boot_argn("b2l_audio_rest", &rest, sizeof(rest));
+    s->rest = rest != 0;
     s->max_below = max > 816 ? 816 : max;
     s->amps = top && b2l_aud_top_trimmed ? 3u : 1u; s->boost = boost != 0;
     s->bus = *b; s->x = x; s->ring = ring; s->tick = 1;

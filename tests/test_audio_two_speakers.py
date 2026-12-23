@@ -56,10 +56,11 @@ extern "C" void b2l_diag_record(const char *f, ...) {
  if (n > sizeof(logged) - 700) n = 0;
  int k = vsnprintf(logged + n, sizeof(logged) - n, f, a); va_end(a); assert(k > 0 && k < 640);
 }
-static uint32_t arg_max = ~0u, arg_top = ~0u, arg_boost = ~0u, arg_gain = ~0u;
+static uint32_t arg_max = ~0u, arg_top = ~0u, arg_boost = ~0u, arg_gain = ~0u, arg_rest = ~0u;
 static bool PE_parse_boot_argn(const char *n, void *v, int size) {
  const uint32_t *from = !strcmp(n, "b2l_audio_max") ? &arg_max : !strcmp(n, "b2l_audio_top") ? &arg_top :
-     !strcmp(n, "b2l_audio_boost") ? &arg_boost : !strcmp(n, "b2l_audio_gain") ? &arg_gain : NULL;
+     !strcmp(n, "b2l_audio_boost") ? &arg_boost : !strcmp(n, "b2l_audio_gain") ? &arg_gain :
+     !strcmp(n, "b2l_audio_rest") ? &arg_rest : NULL;
  if (from == NULL || *from == ~0u) return false;
  assert(size == 4); memcpy(v, from, 4); return true;
 }
@@ -379,6 +380,11 @@ int main(void) {
  TURN(2700);
  assert(b2l_aud_idle(s));
  assert(slept > 0);
+ arg_rest = 0;
+ boot();
+ TURN(400);
+ assert(!s->amp_on && s->clean == B2L_AUD_RING_FRAMES && !b2l_aud_idle(s));
+ arg_rest = ~0u;
 
  /* ---- round 137: the start of a sound is whole, long cycles or short (it lost 1170 frames of 4096) ---- */
  for (unsigned n = 1024; n <= 4096; n += 512) assert(start_of_sound(n) == 0);
