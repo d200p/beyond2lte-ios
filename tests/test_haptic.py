@@ -26,6 +26,7 @@ MUTANTS = [
     ("the chip left enabled after a run", "\t(void)motor_bits(MAX77705_HAPTIC_MCONFIG, MAX77705_HAPTIC_ENABLE, 0);\n", ""),
     ("a run that goes on though the chip did not answer", "\t\tpwm_duty(0);\n\t\treg_put(pwm, PWM_TCON, reg_get(pwm, PWM_TCON) & ~(TCON1_START | TCON1_RELOAD));\n\t\tboost(false);\n\t\tmotor_on = false;\n", ""),
     ("the boost an output before it is low", "\tboost(false);\n\tb2l_pins_rmw(", "\tb2l_pins_rmw("),
+    ("the boost's level not written again once its pin is an output", "1u << (4 * BOOST_PIN));\n\tboost(false);\n", "1u << (4 * BOOST_PIN));\n"),
     ("the pin's neighbours cleared", "(reg_get(gpio, GPP3) & ~(0xfu << (4 * TOUT1_PIN)))", "0"),
     ("the shared bank changed without the lock", "\tb2l_pins_rmw((volatile uint32_t *)(gpio + GPG1 + 4), 1u << BOOST_PIN, high ? 1u << BOOST_PIN : 0);",
      "\treg_put(gpio, GPG1 + 4, (reg_get(gpio, GPG1 + 4) & ~(1u << BOOST_PIN)) | (high ? 1u << BOOST_PIN : 0));"),

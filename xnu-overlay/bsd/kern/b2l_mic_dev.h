@@ -17,7 +17,7 @@
 
 /* iokit/Kernel/arm/B2LMic.h, all five; the first is given the two that keep the mark, for that file is in kernels
  * without this one too */
-extern int b2l_mic_prepare(char (*mark_read)(void), void (*mark_write)(char state));
+extern int b2l_mic_prepare(char (*mark_read)(void), int (*mark_write)(char state));
 extern int b2l_mic_open(void);
 extern void b2l_mic_close(void);
 extern uint32_t b2l_mic_ready(uint32_t want);
@@ -85,20 +85,33 @@ b2l_mic_mark_text(char out[B2L_MFC_MARK_BYTES], char state)
 	}
 	b2l_mfc_mark_make(out, state, digest);
 }
-static void
+/* 1: the whole mark is written. A disk that is full or read only says so here, and the microphones then do not start (they
+ * ask again every few seconds: an error is said once). The flush's own answer is not asked for more than that: the write
+ * was already a synchronous one. */
+static int
 b2l_mic_mark_write(char state)
 {
+	static int told;
 	const vfs_context_t ctx = vfs_context_kernel();
 	char text[B2L_MFC_MARK_BYTES];
 	vnode_t vp = NULLVP;
 	int resid = 0;
-	if (vnode_open(B2L_MIC_MARK_PATH, FREAD | FWRITE | O_CREAT, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) return;
-	b2l_mic_mark_text(text, state);
-	if (vnode_isreg(vp) && vn_rdwr(UIO_WRITE, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, IO_SYNC, vfs_context_ucred(ctx),
-	    &resid, vfs_context_proc(ctx)) == 0) {
-		(void)VNOP_IOCTL(vp, F_FULLFSYNC, NULL, 0, ctx);
+	int e = vnode_open(B2L_MIC_MARK_PATH, FREAD | FWRITE | O_CREAT, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+	if (e == 0) {
+		b2l_mic_mark_text(text, state);
+		if (!vnode_isreg(vp)) {
+			e = EINVAL;
+		} else {
+			e = vn_rdwr(UIO_WRITE, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, IO_SYNC, vfs_context_ucred(ctx), &resid,
+			    vfs_context_proc(ctx));
+			if (e == 0 && resid != 0) e = ENOSPC;
+		}
+		if (e == 0) (void)VNOP_IOCTL(vp, F_FULLFSYNC, NULL, 0, ctx);
+		(void)vnode_close(vp, FREAD | FWRITE, ctx);
 	}
-	(void)vnode_close(vp, FREAD | FWRITE, ctx);
+	if (e != 0 && e != told) printf("B2L MIC: the mark %s could not be written: error %d\n", B2L_MIC_MARK_PATH, e);
+	told = e;
+	return e == 0;
 }
 /* the letter this kernel left, or 0 */
 static char

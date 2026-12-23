@@ -37,6 +37,7 @@ extern "C" void b2l_haptic_quiesce(void);               /* bsd/dev/b2l_haptic.c:
 extern "C" void b2l_battery_halt_kick(void);
 extern "C" void b2l_shub_quiesce(void);                 /* bsd/dev/b2l_shub.c: the sensor hub in standby */
 extern "C" void b2l_camera_quiesce(void);               /* bsd/dev/b2l_camera.c: a camera still on is switched off; no sleeping */
+extern "C" void b2l_mic_quiesce(void);                  /* B2LMic.h: the microphones off, if they are not already */
 
 static volatile uint8_t *b2l_power_pmu, *b2l_power_gpio;
 static volatile bool b2l_power_to_recovery;
@@ -121,6 +122,7 @@ b2l_power_halt_restart(unsigned int type)
 		IODelay(B2L_POWER_LOG_DRAIN_US);
 		b2l_haptic_quiesce();
 		b2l_shub_quiesce();
+		b2l_mic_quiesce();
 		b2l_battery_halt_begin();
 		IODelay(200000);        /* a battery poll's I2C transfer in flight ends */
 		uint32_t held = 0;

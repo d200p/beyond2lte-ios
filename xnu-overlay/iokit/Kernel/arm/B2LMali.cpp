@@ -409,7 +409,6 @@ class B2LMali : public IOService {
 	uint32_t gpuBaseKHz, gpuBoostKHz, gpuRateKHz, temperatureReads;         /* gpuRateKHz 0: not known */
 	struct b2l_ask clockAsk, sensorAsk;     /* round 144: when to ask again after a lost reply */
 	bool gpuBlind;                          /* the last look at the GPU's sensor got no answer */
-	uint32_t pmicUsers;                     /* one at a time on the PMIC's channel */
 	uint64_t lastTemperatureNS;
 	static uint32_t acpmRead(void *ctx, uint32_t offset);
 	static void acpmWrite(void *ctx, uint32_t offset, uint32_t value);
@@ -3666,26 +3665,15 @@ b2l_mif_for_display(int on)
  * s2mps19mfd has acpm-ipc-channel 2 and speedy channel 0, and acpm_mfd.c packs
  * cmd[0] = type << 8 | reg | channel << 12 (RTC type 2) and cmd[1] = func |
  * value << 8 | mask << 16 (read 0, update 2), the reply's status in cmd[1] bits
- * 31:24 and a read value in bits 15:8. Polled IPC on its own channel, no lock:
- * the power-off path may not sleep.
+ * 31:24 and a read value in bits 15:8. Polled IPC on its own channel, no lock
+ * of its own: the power-off path may not sleep. Since round 144 three callers use
+ * it (the power-off, the sensor hub's supply, the microphones'), each after b2l_pmic_take().
  */
 int
 B2LMali::pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read)
 {
 	uint32_t cmd[4] = { (uint32_t)(type & 0xf) << 8 | reg, (uint32_t)func | (uint32_t)value << 8 | (uint32_t)mask << 16, 0, 0 };
-	/* Round 144: the microphone asks too (b2l_pmic_rw), and two at once would take each other's place in the queue.
-	 * A call ends within 50 ms by itself; whoever holds the queue longer was stopped for good (the power going off),
-	 * and is not waited for. */
-	static bool busy;
-	if (!pmicReady) {
-		return -1;
-	}
-	for (uint32_t us = 0; __atomic_exchange_n(&busy, true, __ATOMIC_ACQUIRE) && us < 100000; us += 10) {
-		IODelay(10);
-	}
-	bool answered = b2l_acpm_call(&acpm, &acpmPmic, cmd) != 0;
-	__atomic_store_n(&busy, false, __ATOMIC_RELEASE);
-	if (!answered) {
+	if (!pmicReady || !b2l_acpm_call(&acpm, &acpmPmic, cmd)) {
 		return -1;
 	}
 	if (read != NULL) {
@@ -3694,26 +3682,53 @@ B2LMali::pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_
 	return (int)((cmd[1] >> 24) & 0xff);
 }
 
+/*
+ * Round 144: the microphones and the sensor hub ask the PMIC too, and two callers at once would take each other's place in the
+ * channel's queue. The channel is taken by turning a flag, with a bounded wait and no sleep. A call ends within 50 ms by
+ * itself, so a flag that stays up for 100 ms belongs to somebody who was stopped for good, the phone going off. Then the
+ * power-off goes on without it, for nobody else can go on either (a reply is known by its number: the other's is not
+ * taken for its own), and leaves it as it is; the microphones give up.
+ */
+static bool b2l_pmic_busy;
+
+static bool
+b2l_pmic_take(void)
+{
+	for (uint32_t us = 0; us < 100000; us += 10) {
+		if (!__atomic_exchange_n(&b2l_pmic_busy, true, __ATOMIC_ACQUIRE)) {
+			return true;
+		}
+		IODelay(10);
+	}
+	return false;
+}
+
+static void
+b2l_pmic_drop(bool taken)
+{
+	if (taken) {
+		__atomic_store_n(&b2l_pmic_busy, false, __ATOMIC_RELEASE);
+	}
+}
+
 void
 B2LMali::pmicPowerOffPrepare()
 {
 	uint8_t before = 0, after = 0, capsel = 0;
-	/* the sensor hub's supply being looked at this very moment: a few calls, then the channel is free. Never waited for longer */
-	for (unsigned tries = 0; tries < 200 && __atomic_exchange_n(&pmicUsers, 1u, __ATOMIC_ACQUIRE) != 0; tries++) {
-		IODelay(50);
-	}
+	const bool taken = b2l_pmic_take();     /* once for all five */
 	int r0 = pmicCall(B2L_PMIC_FUNC_READ, B2L_PMIC_TYPE_RTC, B2L_PMIC_RTC_WTSR_SMPL, 0, 0, &before);
 	int r1 = pmicCall(B2L_PMIC_FUNC_UPDATE, B2L_PMIC_TYPE_RTC, B2L_PMIC_RTC_WTSR_SMPL, 0, B2L_PMIC_WTSR_SMPL_EN, NULL);
 	int r2 = pmicCall(B2L_PMIC_FUNC_UPDATE, B2L_PMIC_TYPE_RTC, B2L_PMIC_RTC_CAPSEL, 0, B2L_PMIC_SUB_SMPL_EN, NULL);
 	int r3 = pmicCall(B2L_PMIC_FUNC_READ, B2L_PMIC_TYPE_RTC, B2L_PMIC_RTC_WTSR_SMPL, 0, 0, &after);
 	int r4 = pmicCall(B2L_PMIC_FUNC_READ, B2L_PMIC_TYPE_RTC, B2L_PMIC_RTC_CAPSEL, 0, 0, &capsel);
+	b2l_pmic_drop(taken);
 	b2l_diag_record("B2L POWER: PMIC WTSR/SMPL 0x%02x -> 0x%02x, CAPSEL 0x%02x (replies %d %d %d %d %d)\n",
 	    before, after, capsel, r0, r1, r2, r3, r4);
 }
 
 /*
  * Round 144: the sensor hub's supply (b2l_hub_supply.h), for bsd/dev/b2l_shub.c, from its own thread, 40 s and more
- * after the start. Once the phone goes off the channel stays taken, and nothing more is asked of the PMIC here.
+ * after the start.
  */
 static int
 b2lPmicMainRegister(void *ctx, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read)
@@ -3724,11 +3739,11 @@ b2lPmicMainRegister(void *ctx, uint8_t reg, uint8_t value, uint8_t mask, uint8_t
 int
 B2LMali::hubSupply(int apply, uint8_t *was, uint8_t *is)
 {
-	if (__atomic_exchange_n(&pmicUsers, 1u, __ATOMIC_ACQUIRE) != 0) {
+	if (!b2l_pmic_take()) {                 /* once for all it asks */
 		return B2L_HUB_SUPPLY_FAILED;
 	}
 	const int answer = b2l_hub_supply_check(&b2lPmicMainRegister, this, apply, was, is);
-	__atomic_store_n(&pmicUsers, 0u, __ATOMIC_RELEASE);
+	b2l_pmic_drop(true);
 	return answer;
 }
 
@@ -3754,7 +3769,8 @@ b2l_pmic_power_off_prepare(void)
 /*
  * Round 144, for the microphones (B2LMic.h): one register of the PMIC's supplies (type 1), read (func 0) or written
  * (func 1). The only one that may be written is LDO18M's, "vdd_codec_1p2", the audio codec's core, and never above the
- * 1.2 V the device tree gives it: a wrong number here must not reach another supply. 0: done.
+ * 1.2 V the device tree gives it: a wrong number here must not reach another supply. 0: done; -1: refused, no answer, or
+ * the channel is somebody else's for longer than a call can take.
  */
 extern "C" int
 b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
@@ -3765,8 +3781,13 @@ b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
 	    (*v & 0x3f) > B2L_PMIC_L18_1V2))) {
 		return -1;
 	}
-	return mali->pmicCall((uint8_t)func, (uint8_t)type, (uint8_t)reg, func == B2L_PMIC_FUNC_WRITE ? *v : 0, 0,
-	           func == B2L_PMIC_FUNC_READ ? v : NULL);
+	if (!b2l_pmic_take()) {
+		return -1;
+	}
+	const int e = mali->pmicCall((uint8_t)func, (uint8_t)type, (uint8_t)reg, func == B2L_PMIC_FUNC_WRITE ? *v : 0, 0,
+	        func == B2L_PMIC_FUNC_READ ? v : NULL);
+	b2l_pmic_drop(true);
+	return e;
 }
 
 bool

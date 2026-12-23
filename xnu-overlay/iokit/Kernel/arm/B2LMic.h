@@ -22,6 +22,11 @@
  *     public, read for facts); that CTRL's format and burst fields lie where RDMA0's do is taken from the S9.
  *   - the top microphone: the device tree's word only.
  *
+ * THE FIRST TIME. While the mark on the disk does not say that this build has done it before, the first start is a whole
+ * round made for nobody: on, more than a turn of the ring, off; then on again for iOS. So the switching-off, which could
+ * stop the bus as well as the switching-on, runs for the first time while the mark still says "trying", however long the
+ * recording is. It costs the first recording of a build another half a second of silence.
+ *
  * WHO WAITS FOR WHOM. open() and close() only say what is wanted; a thread of its own does the work. read() never
  * waits: it gives what came, and nothing before the first sample. iOS's sound thread therefore never stands on an SPI
  * transfer or a supply's ramp; the plug-in plays silence into the first tenth of a second.
@@ -29,6 +34,10 @@
  * WHAT THE LOUDSPEAKER SEES OF IT: nothing. Shared with B2LAudio.h's path are ABOX's SYSPOWER (DRAM, on already: only
  * looked at) and QCHANNEL_DISABLE (only bit 2, UAIF0's, is set and taken back). It starts only while that path runs, so
  * the power domain, the PLL and ABOX's clocks are known to be up; they are looked at again each time.
+ *
+ * WHAT IS NOT A FAILURE. As long as something it stands on is missing (the loudspeaker's path not up yet, no memory for the
+ * ring, no mark on the disk) nothing is touched, nothing is counted, and it asks again while iOS listens. Three starts
+ * that did touch the hardware and came to nothing are the last of the boot.
  *
  * Boot arguments: b2l_mic=0 no microphone (no device either), 1 the main one (default), 2 the top one, to try it;
  * b2l_mic_vol= the digital volume, 0x80 is 0 dB, 0.5 dB a step, 0x90 (+8 dB) by itself, 0x9a (+13 dB) at most: more is
@@ -56,6 +65,7 @@ extern "C" int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *
 #define B2L_MIC_PMIC_TYPE       1u
 #define B2L_MIC_L18CTRL         0x57u
 #define B2L_MIC_L18_ON_1V2      0xe8u
+#define B2L_MIC_L18_OFF_1V2     0x28u       /* as S-Boot leaves it on this model (ios-b1lte's reading) */
 #define B2L_MIC_PMU_CLKOUT0     0x0a00u     /* SEL [13:8] 1 the 26 MHz crystal, bit 0 clear: on. The codec's MCLK1 */
 #define B2L_MIC_ID              0x6371u
 /* ABOX, UAIF0's half */
@@ -88,8 +98,11 @@ extern "C" int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *
 #define B2L_MIC_LOOK_MS         100u
 #define B2L_MIC_STILL_LOOKS     3u          /* so many looks without a new frame: it stands still */
 #define B2L_MIC_AGAIN_MS        1000u
+#define B2L_MIC_RARELY_MS       5000u       /* after three that found something missing */
 #define B2L_MIC_FAILS_MOST      3u
+#define B2L_MIC_TURN_MS         400u        /* the round for nobody: a turn of the ring is 320 ms */
 #define B2L_MIC_MARK_MS         2000u       /* the mark on the disk becomes "done" after this much listening */
+#define B2L_MIC_QUIESCE_MS      1500u       /* longer than a first start, or a stop with its wait, can take */
 #define B2L_MIC_VOL             0x90u
 #define B2L_MIC_VOL_MOST        0x9au
 
@@ -143,15 +156,20 @@ struct b2l_mic {
     void *mem;                  /* the ring, kept once made: a WDMA that would not stop could still write it */
     int16_t *ring;
     uint64_t pa;
-    bool thread, want, on, up, dead, marked, said;      /* on: samples may be taken; up: the thread has it powered */
+    bool thread, want, on, up, dead, said;              /* on: samples may be taken; up: the thread has it powered */
     bool primed;
-    uint32_t fails, still, wlast, gaps, late, opens;
+    bool harm;                  /* WDMA1 did not stop, or wrote past its ring: not a thing the mark may call done */
+    volatile bool gone;         /* the phone is off (b2l_mic_quiesce): no more starts, and no sleep */
+    uint32_t fails, waits, still, wlast, gaps, late;
+    const char *missing;        /* the last thing said to be missing */
     uint64_t wtotal, rtotal, wseen, start, given, now_ms, left_ms, up_ms, again_ms;      /* frames since the capture began */
     struct b2l_mic_level level;
     char (*mark_read)(void);            /* bsd/kern/b2l_mic_dev.h: the letter this kernel left on the disk, or 0 */
-    void (*mark_write)(char state);
-    /* what is to be put back, and what of it was touched */
-    unsigned stage;
+    int (*mark_write)(char state);      /* 1: it is on the disk */
+    char mark, before;                  /* that letter, '?' until it was read; and what it was before this try */
+    /* what is to be put back, and what of it was touched: not 0 from before the first register is changed until the last
+     * one is back */
+    volatile unsigned stage;
     uint8_t l18;
     uint32_t clkout, gpp_con, gpp_dat, rst_con, rst_dat;
     uint32_t div, mux, gate, pin_con, pin_pud, qch, route, spum0, sbank, c0, c1;
@@ -165,6 +183,18 @@ static uint64_t b2l_mic_clock(void)
     clock_get_uptime(&t);
     absolutetime_to_nanoseconds(t, &ns);
     return ns / 1000000;
+}
+
+/* the wait of what runs when the phone goes off too: there nobody may sleep */
+static void b2l_mic_rest(const struct b2l_mic *c, unsigned ms) { if (c->gone) IODelay(ms * 1000); else IOSleep(ms); }
+
+/* Pins made outputs at a level. It is written before the pin turns round and again after it: b2l_pins_rmw() leaves out a
+ * write that changes nothing, and what a pin still an input reads is its wire, not the level it is going to have. */
+static void b2l_mic_out(volatile uint8_t *p0, uint32_t bank, uint32_t cons, uint32_t con, uint32_t dats, uint32_t dat)
+{
+    b2l_aud_bits(p0, bank + 4, dats, dat);
+    b2l_aud_bits(p0, bank, cons, con);
+    b2l_aud_bits(p0, bank + 4, dats, dat);
 }
 
 /* ---- the codec's SPI, by hand: mode 0, most significant bit first; 32 bits of address (its top bit: a read), 16 of
@@ -230,7 +260,7 @@ static bool b2l_mic_steps(struct b2l_mic *c, const char *what, const struct b2l_
 
 /* ---- before anything is touched: everything this path stands on is up and clocked. A register of a block without its
  * clock stops the bus, so the order is B2LAudio.h's: what is always on first, then what it says is open. ---- */
-static bool b2l_mic_look(struct b2l_mic *c)
+static const char *b2l_mic_look(struct b2l_mic *c)      /* what is missing, or null */
 {
     const char *no = nullptr;
     if (!c->pmu) c->pmu = (volatile uint8_t *)ml_io_map(B2L_AUD_PMU_PA, 0x3000);
@@ -255,8 +285,17 @@ static bool b2l_mic_look(struct b2l_mic *c)
         !b2l_aud_qch_open(b2l_aud_rd(c->cmu, B2L_AUD_A_QCH_GPIO))) no = "the sound's pins are gated";
     else if (!(b2l_aud_rd(c->x, 0x14) & 1u)) no = "ABOX has no way to memory";
     else if ((b2l_aud_rd(c->x, B2L_MIC_X_WDMA1) & 1u) || (b2l_aud_rd(c->x, B2L_MIC_X_WDMA1 + 0x30) >> 31)) no = "WDMA1 is running already";
-    if (no) b2l_diag_record("B2L MIC: not started, nothing touched: %s\n", no);
-    return no == nullptr;
+    return no;
+}
+
+/* the ring, once in a boot, and the first time iOS listens: contiguous memory may be short for a while, not for good */
+static const char *b2l_mic_memory(struct b2l_mic *c)
+{
+    int32_t *va = nullptr;
+    if (c->mem) return nullptr;
+    c->mem = b2l_aud_dma_alloc(B2L_MIC_RING_BYTES + B2L_MIC_FENCE_BYTES, &va, &c->pa);
+    c->ring = (int16_t *)(void *)va;
+    return c->mem ? nullptr : "no memory for the ring below 4 GB";
 }
 
 /* ---- the codec, from nothing to a microphone on both slots of AIF1 ---- */
@@ -264,14 +303,13 @@ static bool b2l_mic_codec_up(struct b2l_mic *c)
 {
     /* the reset held, then the supply, 5 ms (its ramp), then let go */
     c->rst_con = b2l_aud_rd(c->p0, B2L_AUD_GPG1); c->rst_dat = b2l_aud_rd(c->p0, B2L_AUD_GPG1 + 4);
-    c->stage |= B2L_MIC_S_RESET;
-    b2l_aud_bits(c->p0, B2L_AUD_GPG1 + 4, 1u, 0);
-    b2l_aud_bits(c->p0, B2L_AUD_GPG1, 0xfu, 1u);
+    c->stage = B2L_MIC_S_RESET;
+    b2l_mic_out(c->p0, B2L_AUD_GPG1, 0xfu, 1u, 1u, 0);
 
     uint8_t v = B2L_MIC_L18_ON_1V2, back = 0;
     int e = b2l_pmic_rw(B2L_MIC_PMIC_TYPE, B2L_MIC_L18CTRL, 0, &c->l18);
     if (!e) {
-        c->stage |= B2L_MIC_S_L18;
+        c->stage = c->stage | B2L_MIC_S_L18;
         e = b2l_pmic_rw(B2L_MIC_PMIC_TYPE, B2L_MIC_L18CTRL, 1, &v);
         if (!e) e = b2l_pmic_rw(B2L_MIC_PMIC_TYPE, B2L_MIC_L18CTRL, 0, &back);
     }
@@ -282,9 +320,9 @@ static bool b2l_mic_codec_up(struct b2l_mic *c)
     IOSleep(5);
 
     c->gpp_con = b2l_aud_rd(c->p0, B2L_MIC_GPP0); c->gpp_dat = b2l_aud_rd(c->p0, B2L_MIC_GPP0 + 4);
-    c->stage |= B2L_MIC_S_PINS;
-    b2l_aud_bits(c->p0, B2L_MIC_GPP0 + 4, B2L_MIC_SPI_DAT, 1u << B2L_MIC_CS);               /* levels first: nobody selected */
-    b2l_aud_bits(c->p0, B2L_MIC_GPP0, B2L_MIC_SPI_CON, 0x10110000u);                        /* clock, out, select; in: input */
+    c->stage = c->stage | B2L_MIC_S_PINS;
+    /* clock, out and select outputs, nobody selected; in an input. All while the reset is held */
+    b2l_mic_out(c->p0, B2L_MIC_GPP0, B2L_MIC_SPI_CON, 0x10110000u, B2L_MIC_SPI_DAT, 1u << B2L_MIC_CS);
     b2l_aud_bits(c->p0, B2L_AUD_GPG1 + 4, 1u, 1u);
     unsigned ms = 0;
     uint16_t id = 0, done = 0;
@@ -302,7 +340,7 @@ static bool b2l_mic_codec_up(struct b2l_mic *c)
     if (!(done & 0x80u)) b2l_diag_record("B2L MIC: the codec has not said it started (%04x): going on\n", done);
 
     c->clkout = b2l_aud_rd(c->pmu, B2L_MIC_PMU_CLKOUT0);
-    c->stage |= B2L_MIC_S_MCLK | B2L_MIC_S_CODEC;
+    c->stage = c->stage | B2L_MIC_S_MCLK | B2L_MIC_S_CODEC;
     b2l_aud_wr(c->pmu, B2L_MIC_PMU_CLKOUT0, (c->clkout & ~(0x3fu << 8 | 1u)) | 1u << 8);
     IOSleep(1);
     if (!c->said) b2l_diag_record("B2L MIC: codec %04x after %u ms, L18CTRL %02x -> %02x, CLKOUT0 %08x -> %08x, gpp0 con %08x dat %02x, "
@@ -367,7 +405,7 @@ static bool b2l_mic_abox_up(struct b2l_mic *c)
     c->qch = b2l_aud_rd(x, B2L_AUD_X_QCH_DISABLE); c->route = b2l_aud_rd(x, B2L_MIC_X_ROUTE1);
     c->spum0 = b2l_aud_rd(x, B2L_MIC_X_SPUM0); c->sbank = b2l_aud_rd(x, B2L_MIC_X_SBANK_NSRC0);
     c->c0 = b2l_aud_rd(x, B2L_MIC_X_UAIF0_CTRL0); c->c1 = b2l_aud_rd(x, B2L_MIC_X_UAIF0_CTRL1);
-    c->stage |= B2L_MIC_S_ABOX;
+    c->stage = c->stage | B2L_MIC_S_ABOX;
 
     b2l_aud_wr(cmu, B2L_MIC_A_DIV_UAIF0, (c->div & ~0x1ffu) | (uint32_t)(n - 1));
     for (unsigned i = 0; i < 100 && (b2l_aud_rd(cmu, B2L_MIC_A_DIV_UAIF0) & (1u << 16)); ++i) IODelay(1);
@@ -420,17 +458,16 @@ static bool b2l_mic_abox_up(struct b2l_mic *c)
 static void b2l_mic_down(struct b2l_mic *c)
 {
     const unsigned stage = c->stage;
-    c->stage = 0;
     if (stage & B2L_MIC_S_ABOX) {
         volatile uint8_t *x = c->x;
         const uint32_t w = B2L_MIC_X_WDMA1;
         b2l_aud_wr(x, B2L_MIC_X_UAIF0_CTRL0, b2l_aud_rd(x, B2L_MIC_X_UAIF0_CTRL0) & ~2u);
         b2l_aud_wr(x, w, b2l_aud_rd(x, w) & ~1u);
         unsigned ms = 0;
-        for (; ms < 40 && (b2l_aud_rd(x, w + 0x30) >> 31); ++ms) IOSleep(1);
+        for (; ms < 40 && (b2l_aud_rd(x, w + 0x30) >> 31); ++ms) b2l_mic_rest(c, 1);
         const bool idle = !(b2l_aud_rd(x, w + 0x30) >> 31);
         if (!idle) {            /* it may write the ring still: the ring stays, and so does what it hangs from */
-            c->dead = true;
+            c->dead = c->harm = true;
             b2l_diag_record("B2L MIC: WDMA1 DOES NOT STOP (status %08x): no microphone until the next boot\n", b2l_aud_rd(x, w + 0x30));
         }
         b2l_aud_wr(x, B2L_MIC_X_UAIF0_CTRL0, c->c0);
@@ -451,7 +488,7 @@ static void b2l_mic_down(struct b2l_mic *c)
         unsigned broken = 0;
         for (unsigned i = 0; i < B2L_MIC_FENCE_BYTES / 4; ++i) broken += fence[i] != B2L_MIC_FENCE;
         if (broken) {
-            c->dead = true;
+            c->dead = c->harm = true;
             b2l_diag_record("B2L MIC: WDMA1 WROTE PAST ITS RING (%u words): no microphone until the next boot\n", broken);
         }
     }
@@ -468,26 +505,23 @@ static void b2l_mic_down(struct b2l_mic *c)
         b2l_aud_bits(c->p0, B2L_MIC_GPP0 + 4, B2L_MIC_SPI_DAT, c->gpp_dat & B2L_MIC_SPI_DAT);
     }
     if (stage & B2L_MIC_S_L18) {
-        uint8_t v = c->l18;
+        /* Off, however it was found. Nothing but the codec hangs from this supply (the device tree) and S-Boot leaves it off:
+         * found on, it was a recording's that a panic cut short, and put back "as found" it would stay on for good. */
+        uint8_t v = (c->l18 & 0xc0u) || (c->l18 & 0x3fu) > B2L_MIC_L18_OFF_1V2 ? (uint8_t)B2L_MIC_L18_OFF_1V2 : c->l18;
         if (b2l_pmic_rw(B2L_MIC_PMIC_TYPE, B2L_MIC_L18CTRL, 1, &v) != 0) {
-            b2l_diag_record("B2L MIC: the codec's supply did not go back (L18CTRL %02x)\n", c->l18);
+            b2l_diag_record("B2L MIC: the codec's supply did not go off (found at %02x)\n", c->l18);
         }
     }
     if (stage & B2L_MIC_S_RESET) {          /* held low while the supply went; then as it was found */
         b2l_aud_bits(c->p0, B2L_AUD_GPG1 + 4, 1u, c->rst_dat & 1u);
         b2l_aud_bits(c->p0, B2L_AUD_GPG1, 0xfu, c->rst_con & 0xfu);
     }
+    c->stage = 0;
 }
 
+/* after b2l_mic_look() and b2l_mic_memory() found nothing missing */
 static bool b2l_mic_up(struct b2l_mic *c)
 {
-    if (!b2l_mic_look(c)) return false;
-    if (!c->mem) {
-        int32_t *va = nullptr;
-        c->mem = b2l_aud_dma_alloc(B2L_MIC_RING_BYTES + B2L_MIC_FENCE_BYTES, &va, &c->pa);
-        if (!c->mem) { b2l_diag_record("B2L MIC: no memory for the ring below 4 GB\n"); return false; }
-        c->ring = (int16_t *)(void *)va;
-    }
     memset(c->ring, 0, B2L_MIC_RING_BYTES);         /* nothing of the last capture is there for the next one */
     uint32_t *fence = (uint32_t *)(void *)((uint8_t *)c->ring + B2L_MIC_RING_BYTES);
     for (unsigned i = 0; i < B2L_MIC_FENCE_BYTES / 4; ++i) fence[i] = B2L_MIC_FENCE;
@@ -495,6 +529,21 @@ static bool b2l_mic_up(struct b2l_mic *c)
     if (b2l_mic_codec_up(c) && b2l_mic_abox_up(c)) return true;
     b2l_mic_down(c);
     return false;
+}
+
+/* on for iOS, and before that, while the mark says "trying", the round for nobody. What b2l_mic_look() looked at half a
+ * second before is not looked at again: none of it goes off while the kernel runs. */
+static bool b2l_mic_begin(struct b2l_mic *c)
+{
+    if (c->mark != 'D') {
+        if (!b2l_mic_up(c)) return false;
+        IOSleep(B2L_MIC_TURN_MS);
+        b2l_mic_down(c);
+        if (c->harm || c->gone) return false;
+        c->said = true;
+        b2l_diag_record("B2L MIC: the first time of this kernel: on, a turn of the ring, and off again without harm\n");
+    }
+    return b2l_mic_up(c);
 }
 
 /* ---- the reader ---- */
@@ -611,17 +660,42 @@ static void b2l_mic_report(const struct b2l_mic *c)
         l->peak, b2l_mic_zeroes(l), b2l_mic_noise_zeroes(rms), b2l_mic_verdict(l));
 }
 
-/* the first try of this boot: a mark on the disk before, "done" after; two that never ended are the last (b2l_shub.c) */
+/* The mark on the disk, as the sensor hub's (b2l_shub.c): S, or T the second time, before the first register that this kernel
+ * changes; D when all of it has been on and off again; F when it came to nothing and did no harm. Two tries that never ended
+ * are the last. False: this kernel had its two. */
 static bool b2l_mic_may(struct b2l_mic *c)
 {
-    const char left = c->mark_read();
-    if (left == 'T') {
-        b2l_diag_record("B2L MIC: TWO TRIES NEVER ENDED: this kernel leaves the microphones alone; another build tries again\n");
-        return false;
+    if (c->mark == '?') {
+        c->mark = c->mark_read();
+        if (c->mark == 'T') {
+            b2l_diag_record("B2L MIC: TWO TRIES NEVER ENDED: this kernel leaves the microphones alone; another build tries again\n");
+            return false;
+        }
     }
-    if (left == 'D') c->marked = true;              /* it has worked, or failed and done no harm: nothing to write */
-    else c->mark_write(left == 'S' ? 'T' : 'S');
     return true;
+}
+/* The last thing before the hardware. Without a mark on the disk nothing would stop a phone that hangs here from hanging at
+ * every recording: no mark, no start. */
+static const char *b2l_mic_mark_first(struct b2l_mic *c)
+{
+    if (c->mark == 'D') return nullptr;                 /* it has all run before: nothing to write */
+    const char next = c->mark == 'S' ? 'T' : 'S';
+    c->before = c->mark;
+    if (!c->mark_write(next)) return "the mark on the disk could not be written";
+    c->mark = next;
+    return nullptr;
+}
+/* A start that came to nothing is not "done": what comes after the place it stopped at has not run yet (ABOX's half, when the
+ * codec does not answer), and is to run under a mark when it does. A try that never ended, before this one, stays counted. */
+static void b2l_mic_mark_back(struct b2l_mic *c)
+{
+    const char back = c->before == 'S' ? 'S' : 'F';
+    if (c->mark_write(back)) c->mark = back;
+}
+static void b2l_mic_mark_done(struct b2l_mic *c)
+{
+    c->mark = 'D';
+    if (!c->mark_write('D')) b2l_diag_record("B2L MIC: the mark on the disk could not be made \"done\": the next boot tries afresh\n");
 }
 
 /*
@@ -636,36 +710,42 @@ static uint32_t b2l_mic_step(struct b2l_mic *c)
         b2l_mic_follow(c);
         c->still = c->wtotal == c->wseen ? c->still + 1 : 0;
         c->wseen = c->wtotal;
-        if (c->still >= B2L_MIC_STILL_LOOKS) why = "WDMA1 stands still";
+        if (c->gone) why = "the phone goes off";
+        else if (c->still >= B2L_MIC_STILL_LOOKS) why = "WDMA1 stands still";
         else if (!c->want && now - c->left_ms >= B2L_MIC_LINGER_MS) why = "nobody listens";
-        const bool mark = !c->marked && (why || now - c->up_ms >= B2L_MIC_MARK_MS);
+        const bool mark = c->mark != 'D' && !c->gone && (why || now - c->up_ms >= B2L_MIC_MARK_MS);
         if (why) {
             c->on = false;
             if (c->still >= B2L_MIC_STILL_LOOKS) b2l_mic_failed(c, now);
             else c->fails = 0;
         }
-        if (mark) c->marked = true;
         if (why || mark) {
             IOLockUnlock(c->lock);
             if (why) {
                 b2l_mic_down(c);
                 b2l_diag_record("B2L MIC: off after %llu ms: %s\n", (unsigned long long)(b2l_mic_clock() - c->up_ms), why);
             }
-            if (mark) c->mark_write('D');
+            if (mark && !c->harm) b2l_mic_mark_done(c);
             IOLockLock(c->lock);
             if (why) c->up = false;
         }
         return why ? 1 : B2L_MIC_LOOK_MS;
     }
-    if (!c->want || c->dead) return 0;
+    if (!c->want || c->dead || c->gone) return 0;
     if (now < c->again_ms) return (uint32_t)(c->again_ms - now);
 
-    const bool first = c->opens != 0 && c->up_ms == 0;
+    const char *const missed = c->missing;
     IOLockUnlock(c->lock);
-    const bool may = !first || b2l_mic_may(c);
-    const bool ok = may && b2l_mic_up(c);
-    const bool mark = may && !ok && !c->marked;
-    if (mark) { c->marked = true; c->mark_write('D'); }    /* it did not work, and did no harm */
+    const bool may = b2l_mic_may(c);
+    const char *no = nullptr;
+    bool ok = false;
+    if (may && !(no = b2l_mic_look(c)) && !(no = b2l_mic_memory(c)) && !(no = b2l_mic_mark_first(c))) {
+        ok = b2l_mic_begin(c);
+        if (!ok && c->mark != 'D' && !c->harm && !c->gone) b2l_mic_mark_back(c);
+    }
+    if (no && (!missed || strcmp(no, missed))) {
+        b2l_diag_record("B2L MIC: not started, nothing touched: %s; asking again while iOS listens\n", no);
+    }
     const uint64_t then = b2l_mic_clock();
     if (ok) {
         c->said = true;
@@ -673,18 +753,40 @@ static uint32_t b2l_mic_step(struct b2l_mic *c)
             c->vol < 0x80 ? "-" : "+", (c->vol < 0x80 ? 0x80 - c->vol : c->vol - 0x80) / 2, (c->vol & 1u) * 5);
     }
     IOLockLock(c->lock);
-    c->up_ms = then ? then : 1;
+    c->missing = no;
     if (!may) c->dead = true;
+    if (no) {
+        const uint32_t ms = ++c->waits > 3 ? B2L_MIC_RARELY_MS : B2L_MIC_AGAIN_MS;
+        c->again_ms = then + ms;
+        return ms;
+    }
+    c->waits = 0;
     if (!ok) {
         if (!c->dead) b2l_mic_failed(c, then);
         return c->dead ? 0 : B2L_MIC_AGAIN_MS;
     }
+    c->up_ms = then;
     c->up = c->on = true;
     c->still = 0;
     c->wtotal = c->wseen = 0;
     c->wlast = b2l_mic_wpos(c->x) % B2L_MIC_RING_FRAMES;
     b2l_mic_listen(c);
     return B2L_MIC_LOOK_MS;
+}
+
+/*
+ * The phone was told to go off and is still there, on a charger (B2LPower.cpp): iOS has gone and with it its last close(),
+ * so as a rule nothing is up. If something is, its thread is let finish; if that does not run any more, it is done here.
+ * No lock (its holder may have been stopped for good) and no sleep.
+ */
+extern "C" void b2l_mic_quiesce(void)
+{
+    struct b2l_mic *c = &b2l_mic;
+    c->gone = true;
+    for (unsigned ms = 0; c->stage && ms < B2L_MIC_QUIESCE_MS; ms += 10) IODelay(10000);
+    if (!c->stage) return;
+    b2l_diag_record("B2L MIC: still up with the phone off: switched off by hand\n");
+    b2l_mic_down(c);
 }
 
 #ifndef B2L_AUDIO_HOST_TEST
@@ -714,7 +816,7 @@ static bool b2l_mic_thread_start(void)
 #endif
 
 /* Once, before launchd: the boot arguments and a lock; no register, no thread. False: there is to be no device. */
-extern "C" int b2l_mic_prepare(char (*mark_read)(void), void (*mark_write)(char state))
+extern "C" int b2l_mic_prepare(char (*mark_read)(void), int (*mark_write)(char state))
 {
     struct b2l_mic *c = &b2l_mic;
     uint32_t which = 1, vol = B2L_MIC_VOL;
@@ -729,6 +831,7 @@ extern "C" int b2l_mic_prepare(char (*mark_read)(void), void (*mark_write)(char 
     c->vol = vol;
     c->mark_read = mark_read;
     c->mark_write = mark_write;
+    c->mark = '?';
     if (!c->lock) c->lock = IOLockAlloc();
     return c->lock != nullptr;
 }
@@ -745,7 +848,7 @@ extern "C" int b2l_mic_open(void)
     else if (!c->thread && !(c->thread = b2l_mic_thread_start())) e = ENOMEM;
     if (!e) {
         c->want = true;
-        c->opens++;
+        if (c->waits) { c->waits = 0; c->again_ms = 0; c->missing = nullptr; }  /* nothing was touched: look at once, and say it anew */
         if (c->on) b2l_mic_listen(c);       /* it is still up from the last one */
         else { c->given = c->wtotal = c->start = 0; c->gaps = c->late = 0; memset(&c->level, 0, sizeof(c->level)); }
         IOLockWakeup(c->lock, &b2l_mic.want, false);

@@ -35,8 +35,8 @@
  *     arguments are as on 16.5 in iOS 27.0.1 (checked here by the number of arguments and the return type before it is
  *     replaced; a method that differs is left alone and said):
  *       +[BWCoreImageFilterRenderer prewarmPortraitFilterVersion:semanticStyleFilters:]  skipped (no portrait here)
- *       -[BWAudioSourceNode start:]                     a 'nope' (no capture audio) or a -10868 (a format the sound
- *                                                       server does not give) taken as started
+ *       -[BWAudioSourceNode start:]                     a 'nope' (no capture audio) taken as started, and the third
+ *                                                       -10868 in a row (a format the sound server does not give)
  *       -[FigVideoCaptureConnectionConfiguration videoStabilizationMethod], -videoStabilizationType   0: none (no ISP)
  *       -[FigCaptureStillImageSettings qualityPrioritization]   at most 1 (one frame, no SIS bracket)
  *       -[BWGNRNode renderSampleBuffer:forInput:]       the picture passed on as it came (no noise reduction to do)
@@ -149,17 +149,31 @@ prewarm_portrait_filter(id self, SEL selector, unsigned version, BOOL styles)
 	(void)self, (void)selector, (void)version, (void)styles;
 }
 
-#define ERROR_NO_SUCH_THING     1852797029L     /* 'nope' */
-#define ERROR_FORMAT            (-10868L)       /* S10 port, round 144: kAudioUnitErr_FormatNotSupported, now that the audio plug-in has inputs. On a
-	                                         * Galaxy S9 (scion-kernel 75fa9d9b1) it came instead of 'nope', and passed on
-	                                         * it ended the session and began it again every second and a half */
+#define ERROR_NO_SUCH_THING     1852797029L     /* 'nope': there is no capture audio at all */
+#define ERROR_FORMAT            (-10868L)       /* kAudioUnitErr_FormatNotSupported */
+#define FORMAT_TRIES            2
 static IMP original_audio_source_start;
 
-/* only the sound is missing: the picture can run without it */
+/*
+ * S10 port, round 144. Whether a start that failed is taken as started.
+ * 'nope': at once, as before. -10868: not in this phone's logs so far, but on a Galaxy S9 (scion-kernel 75fa9d9b1) it came at
+ * every start, and iOS ended the session and began it again every second and a half, for ever: no photographs either. It
+ * may also come once, while the sound's route is not settled, and iOS's own new try is then the real cure. So the error
+ * is passed on twice, and only the third in a row is taken. What that costs: iOS's file writer begins a video when every
+ * input has given something, and this source then gives nothing, not even silence. Photographs work, a video does not
+ * begin. Every start still asks iOS's own code first, so the sound is back as soon as it can be.
+ */
 static bool
-audio_source_may_fail(long code)
+audio_source_go_on(BOOL started, long code)
 {
-	return code == ERROR_NO_SUCH_THING || code == ERROR_FORMAT;
+	static unsigned in_a_row;
+
+	if (started) {
+		__atomic_store_n(&in_a_row, 0, __ATOMIC_RELAXED);
+		return false;
+	}
+	return code == ERROR_NO_SUCH_THING ||
+	       (code == ERROR_FORMAT && __atomic_fetch_add(&in_a_row, 1, __ATOMIC_RELAXED) >= FORMAT_TRIES);
 }
 
 static BOOL
@@ -168,16 +182,17 @@ audio_source_start(id self, SEL selector, id *error)
 	BOOL started = ((BOOL (*)(id, SEL, id *))original_audio_source_start)(self, selector, error);
 	id made = error != NULL ? *error : nil;
 	long code = started || made == nil ? 0 : ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code"));
-	static bool said;
+	bool go_on = audio_source_go_on(started, code);
+	static unsigned said;
 
-	if (!audio_source_may_fail(code)) {
+	if (!started && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 10) {
+		say("the session's audio source did not start (error %ld): %s", code, go_on ?
+		    "taken as started: photographs go on, a video waits for a sound that does not come" : "iOS is told");
+	}
+	if (!go_on) {
 		return started;
 	}
 	*error = nil;
-	if (!said) {
-		said = true;
-		say("there is no capture audio (error %ld): the session's audio source gives nothing, and the camera runs without it", code);
-	}
 	return YES;
 }
 

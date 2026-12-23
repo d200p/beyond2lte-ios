@@ -65,7 +65,7 @@ static int b2l_max77705_top_write(uint8_t reg, uint8_t value)
 
 /* after every write of a register: what must hold at all times */
 static uint64_t on_since, longest, driven;
-static bool was_on, pins_held;
+static bool was_on, pins_held, wire_high;
 static void host_wrote(vm_offset_t base, uint32_t off)
 {
 	const uint32_t *word = (const uint32_t *)(base + off);
@@ -76,7 +76,8 @@ static void host_wrote(vm_offset_t base, uint32_t off)
 		CHECK((GPIO(0x60) & ~0xf0u) == 0x12345608u && (GPIO(0xA0) & ~0xf0000000u) == 0x01111111u && (GPIO(0xA4) & ~0x80u) == 0x15u,
 		    "another pin's bits changed");
 		CHECK(!(off == 0x60 && PWM_RUNS), "the pin given to a PWM that already runs");
-		CHECK(!(off == 0xA0 && BOOST_HIGH), "the boost made an output while its level is high");
+		CHECK(!(off == 0xA0 && BOOST_HIGH && wire_high), "the boost made an output while its level is high");
+		CHECK(!(off == 0x60 && BOOST_HIGH), "the boost left high once its pin is an output");
 	}
 	if (word >= pwm_regs && word < pwm_regs + 0x400) {
 		CHECK((PWM(8) & ~0xf00u) == 0x500007u, "another timer's bits of TCON changed: %x", PWM(8));
@@ -87,8 +88,12 @@ static void host_wrote(vm_offset_t base, uint32_t off)
 		}
 	}
 }
+/* as the real one: a write that changes nothing is left out, and the boost's pin, while an input, reads as its wire */
 static void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value)
 {
+	const uint32_t reads = reg != &GPIO(0xA4) || BOOST_IS_OUTPUT ? *reg : (*reg & ~0x80u) | (wire_high ? 0x80u : 0);
+
+	if (((reads & ~mask) | (value & mask)) == reads) return;
 	pins_held = true;
 	*reg = (*reg & ~mask) | (value & mask);
 	host_wrote((vm_offset_t)gpio_regs, (uint32_t)((const volatile uint8_t *)reg - (const volatile uint8_t *)gpio_regs));
@@ -213,6 +218,7 @@ static void fresh(int m, int cap, int ms)
 	mode = 0; started = false; pwm = cmu = gpio = 0; pwm_count = 0; motor_tried = motor_ready = motor_broken = motor_on = false;
 	stopped = retract = false; heard_us = 0; heard_peak = 0; writes = 0; memset(&st, 0, sizeof(st));
 	was_on = waiting = false; longest = driven = 0; retracted = 0; thread_body = NULL; thread_fails = 0;
+	wire_high = true;                                                    /* so that the driver can see it */
 	arg_mode = m; arg_max = cap; arg_ms = ms; clock_us = 5000000; memset(&play, 0, sizeof(play));
 	b2l_haptic_init();
 }
@@ -284,6 +290,10 @@ int main(void)
 	fresh(1, 0, 0); bus_lies = 1;
 	run(1000, 40000, 10000, 20000, 1000000);
 	CHECK(motor_broken && !PWM_RUNS && !BOOST_HIGH, "a write that did not take");
+	/* the boost's pin an input whose wire is low, with a high level behind it: nobody can see that before it is an output */
+	fresh(1, 0, 0); wire_high = false;
+	run(1000, 40000, 10000, 20000, 1000000);
+	CHECK(motor_ready && BOOST_IS_OUTPUT && !BOOST_HIGH && !PWM_RUNS && st.runs == 1, "after a tap on a pin found low");
 	/* a clock too slow for the period */
 	fresh(1, 0, 0); PWM(0) = 0x01ff; PWM(4) = 0;
 	run(1000, 40000, 10000, 20000, 1000000);

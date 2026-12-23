@@ -3,7 +3,8 @@
 
 b2l_mic_dev.h as it is against a made-up kernel, read by the audio plug-in's
 own functions as they are: who may open the device, whole reads or silence,
-the mark's file (missing, another kernel's, cut short), no device when the
+the mark's file (missing, another kernel's, cut short, a disk that takes no
+write), no device when the
 driver says so. And two things iOS's programs do with it: a rate or a format
 the plug-in has not is refused and named, a few times only; the camera goes on
 without sound when its audio source does not find its format.
@@ -55,6 +56,12 @@ TEST = r'''
 #endif
 #ifndef EFAULT
 #define EFAULT 14
+#endif
+#ifndef ENOSPC
+#define ENOSPC 28
+#endif
+#ifndef EINVAL
+#define EINVAL 22
 #endif
 /* ---- the kernel ---- */
 #define dev_t k_dev_t
@@ -124,11 +131,13 @@ typedef int *vnode_t; typedef void *vfs_context_t;
 #define IO_SYNC 4
 #define F_FULLFSYNC 51
 static char file[64]; static int file_bytes = -1, file_open, flushed; static bool file_odd; static int the_vnode;
+static int disk_opens = 0, disk_writes = 0, disk_leaves = 0;                    /* errors, and bytes that did not fit */
 static vfs_context_t vfs_context_kernel(void) { return &the_vnode; }
 static int vfs_context_ucred(vfs_context_t c) { (void)c; return 0; }
 static void *vfs_context_proc(vfs_context_t c) { return c; }
 static int vnode_open(const char *path, int mode, int cmode, int flags, vnode_t *vp, vfs_context_t c) {
  (void)c; assert(!strcmp(path, "/usr/local/lib/.b2l-mic-start") && flags == VNODE_LOOKUP_NOFOLLOW);
+ if (disk_opens && (mode & O_CREAT)) return disk_opens;
  if (file_bytes < 0) { if (!(mode & O_CREAT)) return 2; assert(cmode == 0644); file_bytes = 0; }
  file_open++; *vp = &the_vnode; return 0;
 }
@@ -136,6 +145,7 @@ static int vnode_close(vnode_t vp, int flags, vfs_context_t c) { (void)c; (void)
 static bool vnode_isreg(vnode_t vp) { (void)vp; return !file_odd; }
 static int vn_rdwr(int rw, vnode_t vp, char *base, int len, long long offset, int seg, int ioflag, int cred, int *resid, void *p) {
  (void)vp; (void)ioflag; (void)cred; (void)p; assert(seg == UIO_SYSSPACE && offset == 0 && len == 19);
+ if (rw == UIO_WRITE && (disk_writes || disk_leaves)) { *resid = disk_leaves; return disk_writes; }
  if (rw == UIO_WRITE) { memcpy(file, base, (size_t)len); if (file_bytes < len) file_bytes = len; *resid = 0; return 0; }
  const int n = file_bytes < len ? file_bytes : len; memcpy(base, file, (size_t)n); *resid = len - n; return 0;
 }
@@ -144,9 +154,9 @@ static char version[32] = "Darwin one";
 void b2l_sha256(const void *p, size_t n, uint8_t out[32]);
 void b2l_sha256(const void *p, size_t n, uint8_t out[32]) { memset(out, 0, 32); for (size_t i = 0; i < n; i++) out[i % 8] = (uint8_t)(out[i % 8] * 31 + ((const char *)p)[i]); }
 /* the driver */
-static char (*mark_read_)(void); static void (*mark_write_)(char); static int prepared = 1, driver_error, listening; static uint32_t have, asked_for; static int16_t next_sample;
-int b2l_mic_prepare(char (*r)(void), void (*w)(char));
-int b2l_mic_prepare(char (*r)(void), void (*w)(char)) { mark_read_ = r; mark_write_ = w; return prepared; }
+static char (*mark_read_)(void); static int (*mark_write_)(char); static int prepared = 1, driver_error, listening; static uint32_t have, asked_for; static int16_t next_sample;
+int b2l_mic_prepare(char (*r)(void), int (*w)(char));
+int b2l_mic_prepare(char (*r)(void), int (*w)(char)) { mark_read_ = r; mark_write_ = w; return prepared; }
 int b2l_mic_open(void); void b2l_mic_close(void); uint32_t b2l_mic_ready(uint32_t want); uint32_t b2l_mic_take(int16_t *out, uint32_t n);
 int b2l_mic_open(void) { if (driver_error) return driver_error; if (listening) return EBUSY; listening = 1; return 0; }
 void b2l_mic_close(void) { listening = 0; }
@@ -248,7 +258,14 @@ int main(void) {
 
  /* the mark: this kernel's letter and nobody else's */
  assert(mark_read_() == 0 && file_bytes == -1);
- mark_write_('S'); assert(file_bytes == 19 && flushed == 1 && mark_read_() == 'S'); mark_write_('D'); assert(mark_read_() == 'D' && !file_open);
+ assert(mark_write_('S') && file_bytes == 19 && flushed == 1 && mark_read_() == 'S'); assert(mark_write_('D') && mark_read_() == 'D' && !file_open);
+ /* a disk that takes nothing: the driver is told so, and the log once for each error */
+ { unsigned from = lines;
+   disk_opens = 30; for (int i = 0; i < 9; i++) assert(!mark_write_('S')); assert(lines == from + 1 && strstr(line_, "error 30")); disk_opens = 0;
+   disk_writes = 28; for (int i = 0; i < 9; i++) assert(!mark_write_('S')); assert(lines == from + 2 && strstr(line_, "error 28")); disk_writes = 0;
+   disk_leaves = 5; assert(!mark_write_('S') && lines == from + 2 + (ENOSPC != 28)); disk_leaves = 0;
+   file_odd = true; assert(!mark_write_('S')); file_odd = false; assert(strstr(line_, "could not be written"));
+   assert(flushed == 2 && !file_open && mark_read_() == 'D' && mark_write_('D')); }
  letter = file[5]; file[5] = letter == '0' ? '1' : '0'; assert(mark_read_() == 0); file[5] = letter; assert(mark_read_() == 'D');
  file_bytes = 18; assert(mark_read_() == 0); file_bytes = 19; file_odd = true; assert(mark_read_() == 0 && !file_open);
 
@@ -261,13 +278,22 @@ int main(void) {
  for (int i = 0; i < 100; i++) assert(set(6, 2, sizeof f, &f) == kAudioDeviceUnsupportedFormatError);
  assert(tellings == 40);
 
- /* the camera: no sound device, or not its format: the picture goes on. Anything else stays an error. */
+ /* the camera. No sound device: the picture goes on. A format it does not get: iOS is told twice and may begin again,
+  * the third in a row is taken; a start that works begins the count again. Anything else stays an error. */
  original_audio_source_start = source; id e = nil;
- source_starts = true; assert(audio_source_start(nil, "start:", &e) && e == nil); source_starts = false; tellings = 0;
- source_error.code = -10868; assert(audio_source_start(nil, "start:", &e) && e == nil && tellings == 1 && strstr(told, "error -10868"));
- source_error.code = 1852797029; assert(audio_source_start(nil, "start:", &e) && e == nil && tellings == 1);
- source_error.code = -10851; assert(!audio_source_start(nil, "start:", &e) && e == &source_error);
- source_error.code = 0; e = nil; assert(!audio_source_start(nil, "start:", &e) && !audio_source_start(nil, "start:", NULL));
+#define STARTS() (e = nil, audio_source_start(nil, "start:", &e))
+ source_starts = true; tellings = 0; assert(STARTS() && !e && !tellings); source_starts = false;
+ source_error.code = 1852797029; assert(STARTS() && !e && tellings == 1 && strstr(told, "error 1852797029") && strstr(told, "a video waits"));
+ source_error.code = -10868;
+ for (int round = 0; round < 2; round++) {
+   assert(!STARTS() && e == &source_error && strstr(told, "error -10868") && strstr(told, "iOS is told"));
+   assert(!STARTS() && e == &source_error);
+   assert(STARTS() && !e && strstr(told, "a video waits") && STARTS() && !e);
+   source_starts = true; assert(STARTS() && !e); source_starts = false;
+ }
+ source_error.code = -10851; for (int i = 0; i < 9; i++) assert(!STARTS() && e == &source_error);
+ source_error.code = 0; assert(!STARTS() && !audio_source_start(nil, "start:", NULL));
+ assert(tellings == 10);
  puts("PASS");
  return 0;
 }

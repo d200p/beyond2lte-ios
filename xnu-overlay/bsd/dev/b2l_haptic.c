@@ -242,13 +242,15 @@ motor_setup(void)
 		    reg_get(pwm, PWM_TCFG1));
 		return false;
 	}
-	/* still and at 50 % before its pin is the PWM's; the boost low before its pin is an output */
+	/* still and at 50 % before its pin is the PWM's; the boost low before its pin is an output, and once more after it:
+	 * b2l_pins_rmw() leaves out a write that changes nothing, and an input reads as its wire, not as its next level */
 	pwm_duty(0);
 	tcon = (reg_get(pwm, PWM_TCON) & ~(TCON1_START | TCON1_RELOAD)) | TCON1_UPDATE | TCON1_INVERT;
 	reg_put(pwm, PWM_TCON, tcon);
 	reg_put(pwm, PWM_TCON, tcon & ~TCON1_UPDATE);
 	boost(false);
 	b2l_pins_rmw((volatile uint32_t *)(gpio + GPG1), 0xfu << (4 * BOOST_PIN), 1u << (4 * BOOST_PIN));
+	boost(false);
 	reg_put(gpio, GPP3, (reg_get(gpio, GPP3) & ~(0xfu << (4 * TOUT1_PIN))) | (2u << (4 * TOUT1_PIN)));
 	/* the bias on; MCONFIG: an LRA, PWM divided by 128, not enabled (bit 5, the internal PWM, is not ours to touch) */
 	if (!motor_bits(MAX77705_HAPTIC_MAINCTRL1, MAX77705_HAPTIC_BIAS, MAX77705_HAPTIC_BIAS) ||

@@ -179,9 +179,15 @@ ABOX is the master.
 Only while iOS has the device open. At boot nothing is touched but the boot
 arguments. `open()` and `close()` only say what is wanted; a thread does the
 work, so iOS's sound thread never waits. The first samples come about a tenth
-of a second after the opening, by the test's clock (silence until then). Half a second after the
-last close everything is as it was found: the capture stopped, the codec in
-reset, its supply, its clock and all the pins put back.
+of a second after the opening, by the test's clock (silence until then). Half a
+second after the last close it is all off: the capture stopped, the codec in
+reset, its clock and all the pins as they were found, its supply off.
+
+The supply goes off however it was found. Nothing but the codec hangs from
+LDO18M, and S-Boot leaves it off; found on, it was a recording's that a panic
+cut short, and put back "as found" it would stay on for good. When the phone is
+off and waits on its charger, `b2l_mic_quiesce` looks once more that nothing
+was left on.
 
 Before the first register the driver looks at the power domain, the clock
 gates of both blocks and the PLL, and starts only while the loudspeaker's path
@@ -192,12 +198,40 @@ passes through UAIF0.
 
 The codec's reset shares its pin bank (gpg1) with the vibration motor's boost.
 The motor's driver changed that bank without a lock, which was right while it
-was alone; both now go through `b2l_pins_rmw`.
+was alone; both now go through `b2l_pins_rmw`. That helper leaves out a write that
+changes nothing, and what it reads of an input is the wire, not the level the
+pin will have as an output: so both drivers write the level before the pin is
+turned round and once more after.
 
-If something does not answer, it is put back and tried again a second later,
-three times; then the microphones stay off until the next boot. The first try
-of a build leaves a mark on the disk (`/usr/local/lib/.b2l-mic-start`), as the
-sensor hub does: two tries that never ended are the last.
+**When something is missing** (the loudspeaker's path not up yet, no memory for
+the ring, a gate shut, a disk that does not take the mark), nothing is touched
+and nothing is counted. It asks again after a second, three times, then every
+five, as long as iOS listens, and at once when iOS opens the device anew.
+
+**When something does not answer**, it is all put back and tried again a second
+later; the third time in a row the microphones stay off until the next boot.
+
+**The mark on the disk** (`/usr/local/lib/.b2l-mic-start`) keeps a build whose
+microphones hang the phone from doing it at every recording:
+
+| Letter | Means | The next start |
+| --- | --- | --- |
+| none, or another build's | never tried | writes `S` |
+| `S` | one try that never ended | writes `T` |
+| `T` | two | none: this build leaves the microphones alone |
+| `F` | it came to nothing and did no harm | writes `S` |
+| `D` | all of it has been on and off again | writes nothing |
+
+It is written last, just before the first register. If it cannot be written
+there is no start, and the log says so. A start that fails puts back what was
+there before it: "done" is only for a whole round, because what comes after the
+place it stopped at has not run yet.
+
+**The first time of a build** is a round made for nobody: on, a turn of the
+ring, off, and on again for iOS. So the switching-off, which could stop the bus
+as well as the switching-on, runs for the first time under the mark, and not
+after a long recording that has already said "done". The first recording of a
+build therefore starts with about six tenths of a second of silence, once.
 
 Only `audiomxd` may open the device (and root). iOS asks the owner before an
 app may use the microphone, and it asks inside audiomxd: a device that any
@@ -235,10 +269,16 @@ program could open would go round the question.
   which is not in this kernel. Nothing waits for an answer. Not made up.
 - A program that asks the plug-in for 44100 Hz, or for another format, is
   refused as before, and the log now names what it asked for.
-- **The camera.** With a sound device that has inputs, the capture's audio
-  source can fail with -10868 (a format it does not find) where it failed with
-  'nope' before. On Scion's S9 that ended the camera's session again and again.
-  `camera27.c` now lets the picture go on without sound in both cases.
+- **The camera.** Its sound comes from this same input. On Scion's S9 the
+  capture's audio source failed with -10868 (a format it does not get) at every
+  start, and iOS ended the camera's session and began it again every second and
+  a half. Not in our phone's logs so far. `camera27.c` passes the error on twice, for
+  iOS's own new try is the real cure when the sound's route was only not ready,
+  and takes the third in a row as started, as it always did with 'nope' (no
+  sound device at all). The price of taking it, read in iOS's code: the file
+  writer begins a video when every input has given something, and this source
+  then gives nothing, not even silence. Photographs work, a video does not
+  begin. The log says each case.
 
 ### Not done
 
@@ -263,7 +303,20 @@ changes; later ones take one line.
     B2L MIC: iOS stops listening: 5.90 s given of 6.00 s recorded, 0 gaps, ...
     B2L MIC: level: RMS 2.3, peak 9 of 32768, zeroes 172 of 1000 (...): floor: a live microphone in a silent room
 
-The last word is the verdict: `sound` or `floor` are a microphone that works,
+Other lines worth knowing:
+
+| Line | Means |
+| --- | --- |
+| `the first time of this kernel: on, a turn of the ring, and off again without harm` | the round for nobody went well; once per build |
+| `not started, nothing touched: ...; asking again while iOS listens` | something is missing, said once |
+| `the mark ... could not be written: error N` | the disk; there is no start without the mark |
+| `failed 3 times: no microphone until the next boot` | the line before it says where |
+| `TWO TRIES NEVER ENDED` | this build hung twice here and leaves the microphones alone |
+| `off after N ms: ...` | why: nobody listens, WDMA1 stands still, the phone goes off |
+| `the codec's supply did not go off` | the PMIC refused; it stays on until the next use |
+| `the session's audio source did not start (error N): ...` | the camera's sound (`SCIONCAM:`), first ten |
+
+Of the level, the last word is the verdict: `sound` or `floor` are a microphone that works,
 `ZEROES` a path that gives nothing, `FAINT` a stuck or shifted bit, `CLIPS` too
 much gain. `NOT MOVING` after `wdma1` means the codec's clocks did not reach
 the capture, or a field of WDMA1's is elsewhere. No sample is ever logged.
