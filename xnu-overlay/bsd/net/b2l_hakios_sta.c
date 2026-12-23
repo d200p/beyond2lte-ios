@@ -339,6 +339,19 @@ hakios_sta_waiting(void)
 	return waiting;
 }
 
+/* As above, but only what wants the link itself (power off, a leave, another network), not one more scan: a scan
+ * made while the link is served ends early for these (b2l_wifi_sta.c, air_scan). */
+bool
+hakios_sta_waiting_for_link(void)
+{
+	bool waiting;
+
+	lck_mtx_lock(&sta_lock);
+	waiting = sta_ops != NULL && (asked_power || asked_leave || asked_join);
+	lck_mtx_unlock(&sta_lock);
+	return waiting;
+}
+
 int
 hakios_sta_ask_join(const struct hakios_sta_join *what)
 {

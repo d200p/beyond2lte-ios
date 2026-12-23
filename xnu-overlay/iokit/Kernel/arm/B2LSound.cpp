@@ -31,7 +31,7 @@
  *   has no routing for the phone ("Product with Acoustic ID '0' is not
  *   handled") and never starts the speaker. 8017 is the iPhone17,2's, the
  *   model this port presents.
- * - /product product-id, for audiomxd alone: b2l_product_id_for() below.
+ * - /product product-id, for audiomxd (and locationd): b2l_product_id_for() below.
  */
 #include <pexpert/arm64/board_config.h>
 #if defined(B2L)
@@ -46,8 +46,10 @@
 #include <sys/errno.h>
 #include <string.h>
 #include "B2LAudio.h"
+#include "b2l_product_id.h"
 
 extern "C" void proc_selfname(char *buf, int size);
+extern "C" int proc_selfpid(void);
 
 /* MobileGestalt's product type is found by /product product-id (20 bytes),
  * and audiomxd's VirtualAudio wants it (its ProductID) beside the acoustic
@@ -58,8 +60,9 @@ extern "C" void proc_selfname(char *buf, int size);
  * (iokit/Kernel/IOUserClient.cpp, the four by-name reads), so that no other
  * process can come to see it, whole-dictionary reads included. The value is
  * the iPhone17,2's public per-model id, as ios-b1lte gives it.
- * Boot argument b2l_product_id=0: nobody gets it. An object the caller
- * releases, or NULL. */
+ * locationd is the second one told (b2l_product_id.h says why, and when it is
+ * told no more). Boot argument b2l_product_id: 1 audiomxd, 2 locationd, 3 both
+ * (the default), 0 nobody. An object the caller releases, or NULL. */
 extern "C" OSObject *
 b2l_product_id_for(IORegistryEntry *entry, const char *name)
 {
@@ -76,9 +79,9 @@ b2l_product_id_for(IORegistryEntry *entry, const char *name)
 		return nullptr;
 	}
 	if (mode < 0) {
-		int v = 1;
+		int v = B2L_PRODUCT_ID_DEFAULT;
 		PE_parse_boot_argn("b2l_product_id", &v, sizeof(v));
-		mode = v;
+		mode = v < 0 ? 0 : v;
 	}
 	if (mode == 0) {
 		return nullptr;
@@ -86,7 +89,8 @@ b2l_product_id_for(IORegistryEntry *entry, const char *name)
 	char who[32];
 	who[0] = 0;
 	proc_selfname(who, sizeof(who));
-	if (strcmp(who, "audiomxd") != 0) {
+	const unsigned one = b2l_product_id_who(who) & (unsigned)mode;
+	if (one == 0) {
 		return nullptr;
 	}
 	IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
@@ -95,9 +99,31 @@ b2l_product_id_for(IORegistryEntry *entry, const char *name)
 	if (!is_product) {
 		return nullptr;
 	}
-	static unsigned said;
-	if (said++ < 4) {
-		b2l_diag_record("B2L AUDIO: audiomxd reads /product product-id: the iPhone17,2's\n");
+	if (one == B2L_PRODUCT_ID_LOCATION) {
+		/* (Two threads of locationd asking at once can only miscount a start by one.) */
+		static struct b2l_product_id_guard guard;
+		static unsigned told, stopped;
+		clock_sec_t s;
+		clock_usec_t us;
+		clock_get_system_microtime(&s, &us);
+		const unsigned before = guard.starts;
+		if (!b2l_product_id_tell(&guard, proc_selfpid(), (unsigned long long)s)) {
+			if (stopped++ == 0) {
+				b2l_diag_record("B2L LOCATION: locationd started %u times within %u s of the start before: "
+				    "it is told no model any more (b2l_product_id=1 for never)\n", B2L_PRODUCT_ID_QUICK_MOST,
+				    B2L_PRODUCT_ID_QUICK_S);
+			}
+			return nullptr;
+		}
+		if (guard.starts != before && told++ < 8) {
+			b2l_diag_record("B2L LOCATION: locationd reads /product product-id: the iPhone17,2's (start %u, "
+			    "quick ones in a row %u)\n", guard.starts, guard.quick);
+		}
+	} else {
+		static unsigned said;
+		if (said++ < 4) {
+			b2l_diag_record("B2L AUDIO: audiomxd reads /product product-id: the iPhone17,2's\n");
+		}
 	}
 	return OSData::withBytes(d94, sizeof(d94));
 }

@@ -108,6 +108,7 @@ def test_kernel():
 #include "b2l_wifi_crypto.h"
 #include "b2l_wifi_chanspec.h"
 #include "b2l_wifi_signal_pace.h"
+#include "b2l_wifi_air.h"
 #include "b2l_wifi_phy_data.h"
 #include "wifi_firmware_fixture.h"
 typedef uintptr_t vm_offset_t;
@@ -166,6 +167,15 @@ int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks
     (void)chanspecs; (void)refused; (void)networks; assert(0); return 0;
 }
 int b2l_wifi_sta_gives_way(void) { assert(0); return 0; }
+/* a scan while a network is joined: never reached here */
+int b2l_wifi_sta_air_wanted(void) { assert(0); return 0; }
+unsigned b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32],
+    unsigned *ssid_len, int *passive) {
+    (void)chanspecs; (void)most; (void)dwell_ms; (void)ssid; (void)ssid_len; (void)passive; assert(0); return 0;
+}
+void b2l_wifi_sta_air_begun(void) { assert(0); }
+int b2l_wifi_sta_air_cut(void) { assert(0); return 0; }
+void b2l_wifi_sta_air_done(int what, unsigned networks) { (void)what; (void)networks; assert(0); }
 unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most) {
     (void)ssid; (void)ssid_len; (void)chanspecs; (void)most; assert(0); return 0;
 }
@@ -409,6 +419,7 @@ int main(void) {
         subprocess.run(compiler + ['-std=c11', '-Wall', '-Wextra', '-Werror',
                                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                                    '-I', str(REPO / 'xnu-overlay/osfmk/arm64'), '-I', str(REPO / 'tests'),
+                                   '-I', str(REPO / 'xnu-overlay/bsd/net'),
                                    str(path), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 

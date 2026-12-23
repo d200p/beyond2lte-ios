@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""When the radio may leave its network's channel for a scan (xnu-overlay/bsd/net/b2l_wifi_air.h), on a computer.
+
+Not early after the kernel's start nor after a join, not while frames pass at a video's rate, not one after the
+other, and no more at all once the link was lost twice right after one. The milliseconds wrap after 49 days.
+What the radio does with the answer is run in tests/test_wifi_gen1.py, the list in tests/test_wifi_sta.py.
+"""
+import os
+import pathlib
+import shlex
+import subprocess
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+TEST = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "b2l_wifi_air.h"
+
+int main(void) {
+    struct b2l_air_rules r;
+    memset(&r, 0, sizeof(r));
+    /* joined 65 s after the start: neither before 90 s, nor before 20 s of link */
+    assert(b2l_air_may(&r, 66000, 65000, 0, 0) == B2L_AIR_SOON && b2l_air_may(&r, 89999, 65000, 0, 0) == B2L_AIR_SOON);
+    assert(b2l_air_may(&r, 90000, 65000, 0, 0) == B2L_AIR_GO);
+    assert(b2l_air_may(&r, 500000, 480001, 0, 0) == B2L_AIR_SOON && b2l_air_may(&r, 500000, 480000, 0, 0) == B2L_AIR_GO);
+    /* frames: a page being read lets every scan through, a video only a short list, a download none */
+    assert(b2l_air_may(&r, 100000, 65000, 300, 0) == B2L_AIR_GO && b2l_air_may(&r, 100000, 65000, 301, 0) == B2L_AIR_BUSY);
+    assert(b2l_air_may(&r, 100000, 65000, 301, 24) == B2L_AIR_BUSY && b2l_air_may(&r, 100000, 65000, 1500, 1) == B2L_AIR_GO);
+    assert(b2l_air_may(&r, 100000, 65000, 1501, 1) == B2L_AIR_BUSY && b2l_air_may(&r, 100000, 65000, 1000, 5) == B2L_AIR_BUSY);
+    /* one of every channel: ten seconds of rest from its end; one channel (CarPlay's): a second and a bit */
+    b2l_air_began(&r, 100000);
+    b2l_air_ended(&r, 103500, 0);
+    assert(b2l_air_may(&r, 113499, 65000, 0, 1) == B2L_AIR_SOON && b2l_air_may(&r, 113500, 65000, 0, 1) == B2L_AIR_GO);
+    b2l_air_began(&r, 120000);
+    b2l_air_ended(&r, 120100, 1);
+    assert(b2l_air_may(&r, 121349, 65000, 0, 0) == B2L_AIR_SOON && b2l_air_may(&r, 121350, 65000, 0, 0) == B2L_AIR_GO);
+    /* (one that never said it was over still counts from its start) */
+    b2l_air_began(&r, 130000);
+    assert(b2l_air_may(&r, 139999, 65000, 0, 0) == B2L_AIR_SOON && b2l_air_may(&r, 140000, 65000, 0, 0) == B2L_AIR_GO);
+    /* the clock wraps */
+    b2l_air_ended(&r, UINT32_MAX - 5000u, 0);
+    assert(b2l_air_may(&r, UINT32_MAX - 1000u, 65000, 0, 0) == B2L_AIR_SOON);
+    assert(b2l_air_may(&r, 90000, UINT32_MAX - 100000u, 0, 0) == B2L_AIR_GO);
+
+    /* the link lost: not these scans' doing when it comes later or before any; twice right after one, and that is all */
+    memset(&r, 0, sizeof(r));
+    assert(!b2l_air_link_lost(&r, 100000) && !r.losses);
+    b2l_air_began(&r, 100000); b2l_air_ended(&r, 104000, 0);
+    assert(!b2l_air_link_lost(&r, 114000) && !r.losses);
+    assert(!b2l_air_link_lost(&r, 113999) && r.losses == 1 && b2l_air_may(&r, 200000, 150000, 0, 0) == B2L_AIR_GO);
+    b2l_air_began(&r, 200000);
+    assert(b2l_air_link_lost(&r, 201000) && r.off && b2l_air_may(&r, 900000, 300000, 0, 1) == B2L_AIR_OFF);
+    assert(!b2l_air_link_lost(&r, 201001));     /* (said once) */
+    for (int i = 0; i <= B2L_AIR_GONE; i++) assert(strlen(b2l_air_word(i)) > 3);
+    assert(!strcmp(b2l_air_word(-1), "?") && !strcmp(b2l_air_word(B2L_AIR_GONE + 1), "?"));
+    puts("Wi-Fi scan with a network joined: when it may be made ok");
+    return 0;
+}
+'''
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        source, program = pathlib.Path(tmp) / 'air.c', pathlib.Path(tmp) / 'air'
+        source.write_text(TEST, encoding='utf-8')
+        subprocess.run([*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-I', str(ROOT / 'xnu-overlay/bsd/net'), str(source), '-o', str(program)], check=True)
+        subprocess.run([str(program)], check=True)
+
+
+if __name__ == '__main__':
+    main()

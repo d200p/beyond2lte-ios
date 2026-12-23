@@ -83,6 +83,7 @@
 #include <arm64/b2l_wifi_crypto.h>
 #include <arm64/b2l_wifi_chanspec.h>
 #include <arm64/b2l_wifi_signal_pace.h>
+#include "../../bsd/net/b2l_wifi_air.h"
 
 #define wlog(...) b2l_early_trace("B2L WIFI: " __VA_ARGS__)
 #define WIFI_FIRMWARE_BYTES 1297036u
@@ -233,6 +234,14 @@ extern void b2l_wifi_sta_gone(void);            /* round 144: wifi_sta_radio has
 extern unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms);
 extern int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks);
 extern int b2l_wifi_sta_gives_way(void);
+/* A scan asked for while a network is joined (b2l_wifi_air.h): asked, taken (its channels, its time on each, its name),
+ * about to be sent, called off by who asked, over. */
+extern int b2l_wifi_sta_air_wanted(void);
+extern unsigned b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32],
+    unsigned *ssid_len, int *passive);
+extern void b2l_wifi_sta_air_begun(void);
+extern int b2l_wifi_sta_air_cut(void);
+extern void b2l_wifi_sta_air_done(int what, unsigned networks);
 /* Round 135: the channels the network a join names was last heard on (0: not heard), for the join's first pass. */
 #define WIFI_JOIN_ON 4u
 extern unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most);
@@ -1875,6 +1884,19 @@ struct wifi_scan {
     uint8_t seen[48][6];
 };
 
+/*
+ * The scan made while the link is served (wifi_air_step). params to v2: what wifi_sta_radio was given to ask for a
+ * scan with, kept for the service loop. running: sent and not over; its results come as events, wifi_join_event
+ * passes them on to `s`. off_at: when it was called off, 0 if it was not.
+ */
+static struct {
+    uint8_t *params;
+    unsigned size, ssid, q, channels, off_at, made;
+    int v2, running, off;
+    struct b2l_air_rules rules;
+    struct wifi_scan s;
+} wifi_air;
+
 /* Boot 95: the board type and revision the module's OTP carries, from a
  * "cisdump" answer: CIS tuples (tag, length, data) up to 0xff, perhaps after
  * a header, so the walk is tried from 0, 4, 8 and 12. Only Broadcom's HNBU
@@ -2179,7 +2201,10 @@ wifi_join_event(struct wifi_join_state *j, const uint8_t *packet, unsigned lengt
     const uint8_t *m = packet + 24;     /* wl_event_msg_t, big-endian */
     const uint32_t type = wifi_be32(m + 4), status = wifi_be32(m + 8), reason = wifi_be32(m + 12);
     const unsigned flags = (unsigned)(m[2] << 8 | m[3]);
-    if (type == 69) return;             /* a late escan result */
+    if (type == 69) {                   /* of the scan made while the link is served, or a late one */
+        if (wifi_air.running) wifi_scan_event(&wifi_air.s, packet, length);
+        return;
+    }
     j->events++;
     if (type == 0) j->set_ssid = (int)status + 1;               /* WLC_E_SET_SSID: 1 is success */
     else if (type == 16) j->link = (flags & 1u) ? 1 : -1;       /* WLC_E_LINK */
@@ -3084,6 +3109,175 @@ wifi_tx_unanswered(struct wifi_region *regions, const uint32_t *info, const stru
 }
 
 /*
+ * One escan asked of the firmware, with the parameters mode 18 laid out: active unless passive, directed when a name
+ * is given, on the nchans channels named (0: every one). What it carried leaves the parameters and the DMA input as
+ * soon as it is sent. 0: *status is the firmware's answer; 1: no answer; -1: a failed access.
+ */
+static int
+wifi_escan_send(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, uint8_t *params, unsigned size, unsigned ssid, unsigned q, int v2, const uint8_t *name,
+    unsigned name_len, int passive, const uint16_t *chans, unsigned nchans, unsigned dwell, int *status)
+{
+    const uint8_t *answer = NULL;
+    const unsigned times = v2 ? q + 52 : q + 44, sent = size + ((2 * nchans + 3) & ~3u);
+    unsigned bytes = 0;
+    const int quick = wifi_quick;
+    int r;
+    r = wifi_host_repost(regions, info, last, *next, 11);
+    if (r < 0) return -1;
+    *next += (unsigned)r;
+    /* Round 144: the event buffers a command's wait read (wifi_host_var: WLC_UP brings an event, a refused escan may)
+     * go back too. The scan gives back the ones of its own events only, so each radio restart cost one of the
+     * four, and without any the firmware has nowhere to put an event: every scan silent, until the phone restarts.
+     * The command that follows writes the ring's index past them. */
+    for (unsigned id = 3; id <= 6; id++)
+        if (!(wifi_events_held & (1u << id))) wifi_host_event_post((*next)++, id);
+    if (v2) wifi_put(params + q + 48, passive ? 1u : 0u, 4);    /* WL_SCANFLAGS_PASSIVE, or 0: active */
+    else params[q + 43] = passive ? 1 : 0;
+    if (name_len) {
+        wifi_put(params + ssid, name_len, 4);                    /* wlc_ssid_t: SSID_len, then the name */
+        memcpy(params + ssid + 4, name, name_len);
+    }
+    if (nchans) {
+        wifi_put(params + times + 16, nchans, 4);                /* channel_num: so many chanspecs follow, no names */
+        for (unsigned i = 0; i < nchans; i++) wifi_put(params + size + 2 * i, chans[i], 2);
+        if (dwell) wifi_put(params + times + 4, dwell, 4);       /* active_time */
+    }
+    wifi_quick = 1;             /* round 115: the results are read as they come, not after 2 s */
+    r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, 263, "escan", params, sent, sent + 6,
+        WIFI_HOST_IOVAR_IN + 0x200u, &answer, &bytes, status);
+    wifi_quick = quick;
+    if (nchans) {
+        wifi_put(params + times + 16, 0, 4);
+        memset(params + size, 0, 2 * WIFI_PLAN_MOST);
+        wifi_put(params + times + 4, 0xffffffffu, 4);
+    }
+    if (name_len) {
+        memset(params + ssid, 0, 36);
+        memset(wifi_host + WIFI_HOST_IOVAR_IN + 0x200u, 0, 0x200u);
+        CleanPoC_DcacheRegion((vm_offset_t)wifi_host + WIFI_HOST_IOVAR_IN + 0x200u, 0x200u);
+    }
+    return r;
+}
+
+/* The scan under way is over, whatever came of it. */
+static void
+wifi_air_over(int what)
+{
+    const unsigned took = wifi_ms() - wifi_air.rules.began;
+    wifi_air.running = 0;
+    b2l_air_ended(&wifi_air.rules, wifi_ms(), wifi_air.channels);
+    if (wifi_air.made <= 20 || wifi_air.made % 100 == 0)
+        wlog("mode 26: scan %u with the network joined: %s after %u ms (final status %u, %u channels asked, 0 is all): "
+            "%u results, %u networks (%u on 5 GHz)\n", wifi_air.made, b2l_air_word(what), took, wifi_air.s.final_status,
+            wifi_air.channels, wifi_air.s.results, wifi_air.s.networks, wifi_air.s.networks_5g);
+    b2l_wifi_sta_air_done(what, wifi_air.s.networks);
+}
+
+/* It is called off, as DHD does: WLC_SCAN with the one channel 0xffff. Its last event still comes. -1: a failed access. */
+static int
+wifi_air_call_off(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next)
+{
+    uint8_t p[76];
+    const unsigned q = wifi_air.q, n = wifi_air.size - q, times = (wifi_air.v2 ? q + 52 : q + 44) - q;
+    const int quick = wifi_quick;
+    int status = 0;
+    wifi_air.off = 1;
+    wifi_air.off_at = wifi_ms();
+    if (n + 4 > sizeof(p)) return 0;
+    memset(p, 0, sizeof(p));
+    memcpy(p, wifi_air.params + q, n);          /* wl_scan_params_t, or its second version, as every scan has it */
+    wifi_put(p + times + 16, 1, 4);
+    wifi_put(p + n, 0xffffu, 2);
+    wifi_quick = 1;
+    const int r = wifi_join_set(regions, info, d2h_mb, last, next, 50, "WLC_SCAN", p, n + 4, 0x200u, &status);
+    wifi_quick = quick;
+    return r < 0 ? -1 : 0;
+}
+
+/*
+ * The scan iOS asked for while its network is joined, one small step of the service's loop: taken, refused by the
+ * rules (b2l_wifi_air.h: then the list stands as it was) or sent; its results come with the other events; ended by
+ * the firmware's own last one, or called off when it takes too long or somebody wants the link. joined: when the link
+ * came up; frames: how many passed in the last second. -1: a failed access.
+ */
+static int
+wifi_air_step(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, unsigned joined, unsigned frames)
+{
+    static uint8_t name[32];
+    uint16_t chans[WIFI_PLAN_MOST] = { 0 };
+    unsigned dwell = 0, name_len = 0;
+    int passive = 0, status = 0;
+    if (!wifi_air.running) {
+        if (!b2l_wifi_sta_air_wanted()) return 0;
+        const unsigned n = b2l_wifi_sta_air_take(chans, WIFI_PLAN_MOST, &dwell, name, &name_len, &passive);
+        const int may = wifi_air.params ? b2l_air_may(&wifi_air.rules, wifi_ms(), joined, frames, n) : B2L_AIR_OFF;
+        if (may != B2L_AIR_GO) {
+            b2l_wifi_sta_air_done(may, 0);
+            return 0;
+        }
+        memset(&wifi_air.s, 0, sizeof(wifi_air.s));
+        wifi_air.s.rssi_min = 1000;
+        wifi_air.s.rssi_max = -1000;
+        wifi_air.s.logged = 12;                 /* no line per result, nor per network */
+        wifi_air.s.compared = 16;
+        wifi_air.s.others = 4;
+        wifi_air.channels = n;
+        wifi_air.off = 0;
+        wifi_air.made++;
+        b2l_wifi_sta_air_begun();
+        b2l_air_began(&wifi_air.rules, wifi_ms());
+        wifi_air.running = 1;                   /* (the first results may come with the answer) */
+        const int r = wifi_escan_send(regions, info, d2h_mb, last, next, wifi_air.params, wifi_air.size, wifi_air.ssid,
+            wifi_air.q, wifi_air.v2, name_len ? name : NULL, name_len, passive, chans, n, dwell, &status);
+        memset(name, 0, sizeof(name));
+        if (r || status) {
+            if (!r) wlog("mode 26: a scan with the network joined: refused, status %d\n", status);
+            wifi_air_over(B2L_AIR_REFUSED);
+        }
+        return r < 0 ? -1 : 0;
+    }
+    const unsigned now = wifi_ms();
+    if (wifi_air.s.done) {
+        wifi_air_over(wifi_air.off ? B2L_AIR_CUT : wifi_air.s.final_status ? B2L_AIR_REFUSED : B2L_AIR_GO);
+    } else if (!wifi_air.off) {
+        if (b2l_wifi_sta_air_cut() || now - wifi_air.rules.began >= B2L_AIR_MOST_MS)
+            return wifi_air_call_off(regions, info, d2h_mb, last, next);
+    } else if (now - wifi_air.off_at >= B2L_AIR_CALLED_OFF_MS) {
+        wifi_air_over(B2L_AIR_CUT);
+    }
+    return 0;
+}
+
+/*
+ * The service ends. A scan still under way is called off and its last event waited for, a second at most, so that the
+ * scan of the next join finds the firmware free (r: a failed access already, then nothing is asked of it). lost: the
+ * link ended by itself: after such a scan that counts against them.
+ */
+static int
+wifi_air_end(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, struct wifi_join_state *j, int r, int lost)
+{
+    const int was = wifi_air.running;
+    if (lost && b2l_air_link_lost(&wifi_air.rules, wifi_ms()))
+        wlog("mode 26: the link was lost right after a scan made on it, for the second time: no more of them in this "
+            "boot\n");
+    if (was) {
+        if (!r && !wifi_air.off) r = wifi_air_call_off(regions, info, d2h_mb, last, next);
+        for (unsigned waited = 0; !r && waited < 1000 && !wifi_air.s.done; waited += 20) {
+            r = wifi_join_look(regions, info, d2h_mb, last, next, j);
+            if (!r) delay_for_interval(20, NSEC_PER_MSEC);
+        }
+        wifi_air_over(B2L_AIR_GONE);
+    } else if (b2l_wifi_sta_air_wanted()) {
+        b2l_wifi_sta_air_done(B2L_AIR_GONE, 0);
+    }
+    return r;
+}
+
+/*
  * Round 110, mode 25: the link stays. Boot 109 joined (message 1 read from
  * the receive buffers), set both keys and got a DHCP offer with a normal
  * completion; mode 24 then leaves. Mode 25 skips that test and hands the
@@ -3201,6 +3395,9 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     unsigned passes = 0, longest = 0, most = 0, held_window = 0, held_slot = 0, real_start = wifi_ms();
     unsigned dark_looks = 0, dark_group = j->rx_group;          /* round 144 */
     struct wifi_signal_state signal = { .off = !wifi_sta_mode || !wifi_signal_on, .failed = j->tx_bad, .heard = j->rx_cmplt };
+    /* The frames of the last second, both ways, for a scan with the network joined (b2l_wifi_air.h). */
+    const unsigned joined = real_start;
+    unsigned second = real_start, second_at = j->rx_cmplt + j->tx_w, frames = 0;
     for (;;) {
         const unsigned began = wifi_ms();
         unsigned pass_sent = 0;
@@ -3264,6 +3461,17 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             asked = 1;                  /* mode 26: iOS asks for something else (a leave, another network, off) */
             break;
         }
+        if (began - second >= 1000u) {
+            frames = (unsigned)((uint64_t)(j->rx_cmplt + j->tx_w - second_at) * 1000u / (began - second));
+            second = began;
+            second_at = j->rx_cmplt + j->tx_w;
+        }
+        if (wifi_sta_mode) {
+            /* (the second under way counts as soon as it has more than the one before) */
+            const unsigned so_far = j->rx_cmplt + j->tx_w - second_at;
+            r = wifi_air_step(regions, info, d2h_mb, last, next, joined, so_far > frames ? so_far : frames);
+            if (r) break;
+        }
         /* Round 144: every frame of the pass goes on the ring, then one write index and one doorbell for them all, as
          * DHD does. They lie in two windows, so a pair for each frame took about 0.15 ms of it (boot 150: up to 33
          * frames in a pass, the longest pass 4 to 6 ms), and what was coming in waited meanwhile. */
@@ -3287,7 +3495,7 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
         if (pass_sent > most) most = pass_sent;
         passes++;
         if (wifi_ms() - began > longest) longest = wifi_ms() - began;
-        const int dark = wifi_dark_ms > 10 && b2l_fb_display_is_off();
+        const int dark = wifi_dark_ms > 10 && !wifi_air.running && b2l_fb_display_is_off();
         lively = wifi_lively(lively, j->rx_cmplt - rx_before, j->rx_group - group_before, j->tx_w != tx_before, dark);
         step = lively ? 2 : 10;
         if (!lively && dark) {
@@ -3322,6 +3530,7 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             b2l_net_report();
         }
     }
+    if (wifi_sta_mode) r = wifi_air_end(regions, info, d2h_mb, last, next, j, r, !asked);
     wifi_serving = 0;
     b2l_net_link(0);
     if (wifi_sta_mode) wifi_sta_lost = asked ? 0 : r ? WIFI_EIO : WIFI_ECONNRESET;
@@ -3845,9 +4054,6 @@ wifi_sta_pass(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
     int v2, const uint8_t *name, unsigned name_len, int passive, const char *what, const uint16_t *chans,
     unsigned nchans, unsigned dwell, int *refused)
 {
-    const uint8_t *answer = NULL;
-    const unsigned times = v2 ? q + 52 : q + 44, sent = size + ((2 * nchans + 3) & ~3u);
-    unsigned bytes = 0;
     int status = 0, r;
     uint64_t deadline;
     if (refused) *refused = 0;
@@ -3856,40 +4062,8 @@ wifi_sta_pass(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
     *at = wifi_d2h_parsed;
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
     if (wifi_host_view(regions, info, d2h_mb, last, deadline)) return -1;
-    r = wifi_host_repost(regions, info, last, *next, 11);
-    if (r < 0) return -1;
-    *next += (unsigned)r;
-    /* Round 144: the event buffers a command's wait read (wifi_host_var: WLC_UP brings an event, a refused escan may)
-     * go back too. The scan below gives back the ones of its own events only, so each radio restart cost one of the
-     * four, and without any the firmware has nowhere to put an event: every scan silent, until the phone restarts.
-     * The command that follows writes the ring's index past them. */
-    for (unsigned id = 3; id <= 6; id++)
-        if (!(wifi_events_held & (1u << id))) wifi_host_event_post((*next)++, id);
-    if (v2) wifi_put(params + q + 48, passive ? 1u : 0u, 4);    /* WL_SCANFLAGS_PASSIVE, or 0: active */
-    else params[q + 43] = passive ? 1 : 0;
-    if (name_len) {
-        wifi_put(params + ssid, name_len, 4);                    /* wlc_ssid_t: SSID_len, then the name */
-        memcpy(params + ssid + 4, name, name_len);
-    }
-    if (nchans) {
-        wifi_put(params + times + 16, nchans, 4);                /* channel_num: so many chanspecs follow, no names */
-        for (unsigned i = 0; i < nchans; i++) wifi_put(params + size + 2 * i, chans[i], 2);
-        if (dwell) wifi_put(params + times + 4, dwell, 4);       /* active_time */
-    }
-    wifi_quick = 1;             /* round 115: the results are read as they come, not after 2 s */
-    r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, 263, "escan", params, sent, sent + 6,
-        WIFI_HOST_IOVAR_IN + 0x200u, &answer, &bytes, &status);
-    wifi_quick = wifi_quick_base;
-    if (nchans) {
-        wifi_put(params + times + 16, 0, 4);
-        memset(params + size, 0, 2 * WIFI_PLAN_MOST);
-        wifi_put(params + times + 4, 0xffffffffu, 4);
-    }
-    if (name_len) {
-        memset(params + ssid, 0, 36);
-        memset(wifi_host + WIFI_HOST_IOVAR_IN + 0x200u, 0, 0x200u);
-        CleanPoC_DcacheRegion((vm_offset_t)wifi_host + WIFI_HOST_IOVAR_IN + 0x200u, 0x200u);
-    }
+    r = wifi_escan_send(regions, info, d2h_mb, last, next, params, size, ssid, q, v2, name, name_len, passive, chans, nchans,
+        dwell, &status);
     if (r) return r < 0 ? -1 : 1;
     if (status) {
         if (what) wlog("mode 26: %s: escan refused, status %d\n", what, status);
@@ -3966,6 +4140,15 @@ wifi_sta_radio(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         wlog("mode 26: en0 could not be made; Wi-Fi is not given to iOS\n");
         return 0;
     }
+    /* What a scan is asked with, for the service loop too (wifi_air_step); b2l_wifi_air=0: never there. */
+    uint32_t air_on = 1;
+    PE_parse_boot_argn("b2l_wifi_air", &air_on, sizeof(air_on));
+    memset(&wifi_air, 0, sizeof(wifi_air));
+    if (air_on) wifi_air.params = params;
+    wifi_air.size = size;
+    wifi_air.ssid = ssid;
+    wifi_air.q = q;
+    wifi_air.v2 = v2;
     /* Round 135: the record's network is the kernel's own only with b2l_wifi_home=1 (see wifi_home). */
     const uint8_t *const own = wifi_home ? wifi_join : NULL;
     b2l_wifi_sta_start(spa, own ? own + 12 : NULL, own ? own[8] : 0, own ? own + 44 : NULL, own ? own[9] : 0);

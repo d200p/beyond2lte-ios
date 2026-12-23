@@ -8,7 +8,8 @@
  * (b2l_hakios_sta.c) calls the operations below one at a time; each that needs the chip leaves its request in a
  * one-slot mailbox and sleeps until the radio has done it. The radio takes requests between its own work: when
  * it is serving a network (mode 25's loop), a request ends the service first. A scan asked for while a network
- * is joined is answered from what the last scan heard, without stopping the link.
+ * is joined does not go through the mailbox: the radio makes it between two frames when it may (b2l_wifi_air.h,
+ * air_scan below), and else what the last scan heard stands; the link stays either way.
  *
  * Darwin's side (wifid, Settings) talks Apple80211 to b2l_hakios_apple80211.c, which asks the boundary.
  *
@@ -25,6 +26,7 @@
 #include "b2l_hakios_sta.h"
 #include "b2l_wifi_scan_plan.h"
 #include "b2l_wifi_signal.h"
+#include "b2l_wifi_air.h"
 
 /* What the driver calls (declared there too, with C's own types). */
 int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
@@ -45,6 +47,13 @@ int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks
 int b2l_wifi_sta_gives_way(void);
 unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most);
 void b2l_wifi_sta_gone(void);
+/* a scan while a network is joined: asked, taken by the radio's service loop, begun, over */
+int b2l_wifi_sta_air_wanted(void);
+unsigned b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32],
+    unsigned *ssid_len, int *passive);
+void b2l_wifi_sta_air_begun(void);
+int b2l_wifi_sta_air_cut(void);
+void b2l_wifi_sta_air_done(int what, unsigned networks);
 
 enum { STA_NONE, STA_SCAN, STA_JOIN, STA_LEAVE };
 #define STA_PASSIVE     1u
@@ -98,6 +107,20 @@ static unsigned plan_count, plan_dwell_ms;
 static int plan_believed;                       /* a scan with a list has heard a network, this boot */
 static unsigned plan_refusals;                  /* the firmware would not take a list: after two, no more lists */
 static unsigned plans_made, plans_again, gave_way;
+/*
+ * A scan while a network is joined (b2l_wifi_air.h). wanted: asked and not taken yet, read by the radio's service
+ * loop without the lock; cut: whoever asked wants it over. While `on` the list holds both what was heard before
+ * (since is the moment it began) and what this scan hears. Under b2l_sta_lock.
+ */
+static struct {
+	int wanted, cut, done, what, on, passive, whole;
+	uint8_t ssid[32];
+	unsigned ssid_len;
+	uint64_t since;
+} air;
+static unsigned air_asked, air_made, air_not[B2L_AIR_GONE + 1];
+#define AIR_WAIT_MS     100u
+#define AIR_WAITS       120u            /* 12 s: longer than the radio's own limit for one (9.5 s) */
 
 static int
 is_standing(const struct hakios_sta_join *what)
@@ -198,15 +221,72 @@ op_power(bool on)
 	return error;
 }
 
+/*
+ * A scan asked for while the link is served: left for the radio's loop, which makes it if it may and says what became
+ * of it. Whatever that is, what has been heard so far stands, each network with the moment it was heard, so iOS is
+ * never told that a network was there later than it was. A leave, another network or power off that comes meanwhile
+ * does not wait for the end of it.
+ */
+static int
+air_scan(const struct hakios_sta_scan *what)
+{
+	static unsigned said;
+	int finished = 0, result;
+	unsigned networks = 0;
+
+	lck_mtx_lock(&b2l_sta_lock);
+	plan_count = plan_refusals < 2 && what->frequency_count <= 64 ?
+	    b2l_wifi_scan_plan(what->frequencies, what->frequency_count, plan, B2L_SCAN_PLAN_MOST) : 0;
+	plan_dwell_ms = b2l_wifi_scan_dwell(what->dwell_ms);
+	air.ssid_len = what->ssid_length <= 32 ? what->ssid_length : 0;
+	memcpy(air.ssid, what->ssid, air.ssid_len);
+	air.passive = what->passive != 0;
+	air.whole = plan_count == 0 && air.ssid_len == 0;
+	air.cut = air.done = 0;
+	air.what = B2L_AIR_GONE;
+	air.wanted = 1;
+	air_asked++;
+	for (unsigned i = 0; i < AIR_WAITS && !air.done; i++) {
+		uint64_t deadline;
+
+		clock_interval_to_deadline(AIR_WAIT_MS, NSEC_PER_MSEC, &deadline);
+		lck_mtx_sleep_deadline(&b2l_sta_lock, LCK_SLEEP_DEFAULT, (event_t)&air.done, THREAD_UNINT, deadline);
+		if (!air.done && !air.cut) {
+			/* (the boundary has a lock of its own: never asked with this one held) */
+			lck_mtx_unlock(&b2l_sta_lock);
+			const int waits = hakios_sta_waiting_for_link();
+			lck_mtx_lock(&b2l_sta_lock);
+			air.cut = waits;
+		}
+	}
+	finished = air.done;
+	result = air.what;
+	air.wanted = 0;
+	air.on = 0;
+	plan_count = 0;
+	bzero(air.ssid, sizeof(air.ssid));
+	air_made += finished && result == B2L_AIR_GO;
+	air_not[result] += !finished || result != B2L_AIR_GO;
+	networks = heard_count;
+	const unsigned n = said++;
+	lck_mtx_unlock(&b2l_sta_lock);
+	if (n < 20 || n % 100 == 0) {
+		printf("B2L WIFI STA: a scan asked while a network is joined: %s; %u networks in the list (so far %u asked, %u "
+		    "made, %u too soon, %u with frames passing)\n", finished ? b2l_air_word(result) : "no answer", networks,
+		    air_asked, air_made, air_not[B2L_AIR_SOON], air_not[B2L_AIR_BUSY]);
+	}
+	return 0;
+}
+
 static int
 op_scan(const struct hakios_sta_scan *what)
 {
 	lck_mtx_lock(&b2l_sta_lock);
 	const int was = phase;
 	if (was == HAKIOS_STA_JOINED) {
-		/* Not while the link is served: what the last scan heard stands, the network joined among it. */
+		/* The link is served: the radio's loop makes it between two frames, or what the last scan heard stands. */
 		lck_mtx_unlock(&b2l_sta_lock);
-		return 0;
+		return air_scan(what);
 	}
 	phase = HAKIOS_STA_SCANNING;
 	/* round 134: the channels iOS names and its time on each, for the radio (none: every channel) */
@@ -563,6 +643,95 @@ b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspec
 	return n;
 }
 
+/*
+ * Round 132: the moment a result comes from the radio, on the clock iOS reads a result's timestamp against
+ * (b2l_scan_result_time.h). The firmware sends each result as it hears it, so this is within the scan and close
+ * to the frame.
+ */
+static uint64_t
+heard_now(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+	return ns;
+}
+
+/* ---- a scan while a network is joined: the radio's side of air_scan (its service loop calls these) ---------- */
+
+int
+b2l_wifi_sta_air_wanted(void)
+{
+	return __atomic_load_n(&air.wanted, __ATOMIC_RELAXED);
+}
+
+/* The scan asked for, taken: its channels (how many; 0: every one), its time on each, its name if it has one. */
+unsigned
+b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32], unsigned *ssid_len,
+    int *passive)
+{
+	unsigned count;
+
+	lck_mtx_lock(&b2l_sta_lock);
+	air.wanted = 0;
+	count = plan_count <= most ? plan_count : 0;
+	for (unsigned i = 0; i < count; i++) {
+		chanspecs[i] = plan[i];
+	}
+	*dwell_ms = count != 0 ? plan_dwell_ms : 0;
+	*ssid_len = air.ssid_len;
+	memcpy(ssid, air.ssid, 32);
+	*passive = air.passive;
+	lck_mtx_unlock(&b2l_sta_lock);
+	return count;
+}
+
+/* It is about to be sent: from here what is heard takes the place of what was heard before. */
+void
+b2l_wifi_sta_air_begun(void)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	air.since = heard_now();
+	air.on = 1;
+	lck_mtx_unlock(&b2l_sta_lock);
+}
+
+int
+b2l_wifi_sta_air_cut(void)
+{
+	return __atomic_load_n(&air.cut, __ATOMIC_RELAXED);
+}
+
+/*
+ * What became of it. A scan of every channel that ran to its end and heard something has heard whoever is there: the
+ * networks it did not hear leave the list, all but the one joined. After any other the old ones stay, with their age.
+ */
+void
+b2l_wifi_sta_air_done(int what, unsigned networks)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	if (what == B2L_AIR_GO && air.on && air.whole && networks != 0) {
+		unsigned kept = 0;
+
+		for (unsigned i = 0; i < heard_count; i++) {
+			if (heard[i].heard_ns < air.since && memcmp(heard[i].bssid, joined.bssid, 6) != 0) {
+				continue;
+			}
+			if (kept != i) {
+				heard[kept] = heard[i];
+			}
+			kept++;
+		}
+		heard_count = kept;
+	}
+	air.on = 0;
+	air.wanted = 0;
+	air.what = what >= 0 && what <= B2L_AIR_GONE ? what : B2L_AIR_GONE;
+	air.done = 1;
+	lck_mtx_unlock(&b2l_sta_lock);
+	thread_wakeup((event_t)&air.done);
+}
+
 int
 b2l_wifi_sta_pending(void)
 {
@@ -592,20 +761,10 @@ b2l_wifi_sta_heard_reset(void)
 }
 
 /*
- * Round 132: the moment a result comes from the radio, on the clock iOS reads a result's timestamp against
- * (b2l_scan_result_time.h). The firmware sends each result as it hears it, so this is within the scan and close
- * to the frame.
+ * One scan result: a network heard again keeps its strongest signal, and the later moment. While a scan is made with
+ * a network joined, that is among this scan's own results only: what an earlier scan said of the network is replaced,
+ * and when the list is full the oldest of the earlier ones gives its place.
  */
-static uint64_t
-heard_now(void)
-{
-	uint64_t ns = 0;
-
-	absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
-	return ns;
-}
-
-/* One scan result: a network heard again keeps its strongest signal, and the later moment. */
 void
 b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi,
     unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len)
@@ -615,9 +774,24 @@ b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssi
 	lck_mtx_lock(&b2l_sta_lock);
 	for (i = 0; i < heard_count && memcmp(heard[i].bssid, bssid, 6); i++) {
 	}
+	int before = air.on && i < heard_count && heard[i].heard_ns < air.since;
+	if (air.on && !memcmp(joined.bssid, bssid, 6)) {
+		joined.rssi = (int16_t)rssi;    /* the network joined, as it is heard now and not as it was at the join */
+	}
+	if (air.on && i == heard_count && heard_count == HEARD_MOST) {
+		uint64_t oldest = air.since;
+
+		for (unsigned k = 0; k < heard_count; k++) {
+			if (heard[k].heard_ns < oldest && memcmp(heard[k].bssid, joined.bssid, 6) != 0) {
+				oldest = heard[k].heard_ns;
+				i = k;
+				before = 1;
+			}
+		}
+	}
 	if (i == heard_count && heard_count < HEARD_MOST) {
 		heard_count++;
-	} else if (i == heard_count || heard[i].rssi >= rssi) {
+	} else if (i == heard_count || (!before && heard[i].rssi >= rssi)) {
 		if (i < heard_count) {
 			heard[i].heard_ns = heard_now();
 		}

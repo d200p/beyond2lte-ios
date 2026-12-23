@@ -15,6 +15,11 @@ and was then one of every channel): the channels iOS names and its time on each 
 comes to nothing is done once more on every channel until a list has been seen to work; a join that is an ask of
 ours is told to the radio as such, gives way when somebody waits, and when the network was not heard the next ask
 is owed until the radio has had nothing to do, and forgotten when anything else is asked.
+
+A scan asked for while a network is joined (b2l_wifi_air.h): the radio's service loop is offered it and not the
+mailbox; what it hears replaces what was heard before; a scan of every channel takes the networks it did not hear off
+the list, but never the one joined; one refused, called off or never answered leaves the list as it was, with the
+moments it had; a leave that waits ends it early.
 """
 import os
 import pathlib
@@ -81,6 +86,8 @@ int hakios_sta_ask_join_standing(const struct hakios_sta_join *w) { standing_ask
 /* round 134: an ask of the station side's own (after a loss, after a join that failed), and who waits */
 int hakios_sta_ask_join_again(const struct hakios_sta_join *w) { again_asks++; return hakios_sta_ask_join_standing(w); }
 bool hakios_sta_waiting(void) { return somebody_waits; }
+static unsigned link_waits_after;       /* a leave comes after that many looks (0: none) */
+bool hakios_sta_waiting_for_link(void) { assert(!b2l_sta_lock.held); return link_waits_after && !--link_waits_after; }
 void hakios_sta_lost(int e) { lost_n++; last_lost = e; }
 void hakios_apple80211_summary(void) { summaries_n++; }
 static struct b2l_wifi_signal signal_heard;
@@ -95,7 +102,7 @@ static wait_result_t lck_mtx_sleep_deadline(lck_mtx_t *m, int a, event_t e, int 
     (void)a; (void)i;
     assert(m == &b2l_sta_lock && m->held && d);
     if (e == (event_t)&box.kind || radio_do == NULL) { sleeps_out++; return THREAD_TIMED_OUT; }
-    assert(e == (event_t)&box.done);
+    assert(e == (event_t)&box.done || e == (event_t)&air.done);
     m->held = 0;
     void (*step)(void) = radio_do;
     radio_do = NULL;                    /* one step per wait */
@@ -193,6 +200,58 @@ static void radio_other_refused(void) {
 
 /* round 144: the radio takes the scan and ends before it is done */
 static void radio_ends(void) { assert(take() == 1); b2l_wifi_sta_gone(); }
+/* a scan while a network is joined, as wifi_air_step makes it: it never goes through the mailbox */
+static const uint8_t ap3[6] = { 2, 0, 0, 0, 0, 3 };
+static unsigned air_want_n, air_want_ssid;
+static int air_tell, air_seen_cut;
+static unsigned air_took(void) {
+    uint16_t cs[32];
+    uint8_t name[32];
+    unsigned dwell = 99, len = 99;
+    int passive = 9;
+    assert(b2l_wifi_sta_air_wanted() && !b2l_wifi_sta_pending());
+    const unsigned n = b2l_wifi_sta_air_take(cs, 32, &dwell, name, &len, &passive);
+    assert(n == air_want_n && len == air_want_ssid && !passive && dwell == (n ? 80u : 0u) && !b2l_wifi_sta_air_wanted());
+    if (n) assert(cs[0] == 0xd095);
+    if (len) assert(!memcmp(name, "Other", 5));
+    return n;
+}
+static void radio_air_no(void) { air_took(); b2l_wifi_sta_air_done(air_tell, 0); }
+static void radio_air(void) {           /* home weaker than it was at the join, a new network, the other one gone */
+    static const uint8_t ies[4] = { 48, 2, 1, 0 };
+    const unsigned n = air_took();
+    now_ns += 30 * NSEC_PER_SEC;
+    b2l_wifi_sta_air_begun();
+    now_ns += 200 * NSEC_PER_MSEC;
+    if (!n) b2l_wifi_sta_heard_add(ap1, (const uint8_t *)"HomeNet", 7, 36, -71, 100, 0x11, ies, 4);
+    if (!n) b2l_wifi_sta_heard_add(ap1, (const uint8_t *)"HomeNet", 7, 36, -77, 100, 0x11, ies, 4);
+    b2l_wifi_sta_heard_add(ap3, (const uint8_t *)"Third", 5, 149, -60, 100, 0x1, NULL, 0);
+    b2l_wifi_sta_air_done(air_tell, 2);
+}
+static void radio_air_many(void) {      /* more networks than the list holds */
+    air_took();
+    now_ns += NSEC_PER_SEC;
+    b2l_wifi_sta_air_begun();
+    for (unsigned k = 0; k < 60; k++) {
+        const uint8_t ap[6] = { 2, 0, 0, 0, 9, (uint8_t)k };
+        now_ns += NSEC_PER_MSEC;
+        b2l_wifi_sta_heard_add(ap, (const uint8_t *)"Other", 5, 36, -60, 100, 0x11, NULL, 0);
+    }
+    b2l_wifi_sta_air_done(B2L_AIR_GO, 60);
+}
+static void radio_air_cut(void) {       /* taken; still running when a leave comes; it hears of it and ends */
+    air_took();
+    b2l_wifi_sta_air_begun();
+    assert(!b2l_wifi_sta_air_cut());
+    air_seen_cut = 0;
+}
+static unsigned list_has(const uint8_t bssid[6], int *rssi, uint64_t *at) {
+    for (unsigned i = 0; i < heard_count; i++) {
+        if (!memcmp(heard[i].bssid, bssid, 6)) { *rssi = heard[i].rssi; *at = heard[i].heard_ns; return 1; }
+    }
+    return 0;
+}
+
 static void state(struct hakios_sta_state *s) { memset(s, 0x55, sizeof(*s)); attached->state(s); }
 static unsigned heard_n, heard_strong;
 static void each(const struct hakios_sta_bss *b, void *c) {
@@ -263,10 +322,62 @@ int main(void) {
 
     /* the same network again (wifid powering on asks for it), and a scan, while joined: the link stays */
     radio_do = radio_never;
-    assert(!attached->join(&j) && !attached->scan(&sc) && !attached->power(true) && radio_runs == 2);
+    assert(!attached->join(&j) && !attached->power(true) && radio_runs == 2);
     radio_do = NULL;
     state(&s);
     assert(s.phase == HAKIOS_STA_JOINED);
+
+    /* a scan asked for while joined */
+    {
+        int rssi = 0;
+        uint64_t at = 0, before;
+        const unsigned runs = radio_runs, n0 = heard_count;
+        /* nobody answers (the radio is not in its loop): 12 s, and the list stands as it was */
+        assert(list_has(ap2, &rssi, &before) && n0 == 2);
+        assert(!attached->scan(&sc) && radio_runs == runs && heard_count == n0 && !b2l_wifi_sta_air_wanted());
+        assert(list_has(ap2, &rssi, &at) && at == before);
+        /* the rules say no: likewise */
+        for (air_tell = B2L_AIR_OFF; air_tell <= B2L_AIR_GONE; air_tell++) {
+            radio_do = radio_air_no;
+            assert(!attached->scan(&sc) && heard_count == n0 && list_has(ap2, &rssi, &at) && at == before);
+        }
+        /* a list of channels: the new network is added, the ones not on them stay, with their own moments */
+        const uint16_t one[] = { 5745 };
+        memset(&sc, 0, sizeof(sc));
+        memcpy(sc.frequencies, one, sizeof(one)); sc.frequency_count = 1; sc.dwell_ms = 40;
+        air_want_n = 1; air_tell = B2L_AIR_GO; radio_do = radio_air;
+        assert(!attached->scan(&sc) && heard_count == n0 + 1);
+        assert(list_has(ap2, &rssi, &at) && at == before && list_has(ap3, &rssi, &at) && at > before && rssi == -60);
+        state(&s);
+        assert(s.bss.rssi == -52);              /* (its own network was not on that channel) */
+        /* one by name: the same */
+        memset(&sc, 0, sizeof(sc));
+        memcpy(sc.ssid, "Other", 5); sc.ssid_length = 5;
+        air_want_n = 0; air_want_ssid = 5; air_tell = B2L_AIR_CUT; radio_do = radio_air;
+        assert(!attached->scan(&sc) && heard_count == n0 + 1 && list_has(ap2, &rssi, &at) && at == before);
+        /* every channel, called off: nothing is dropped, what was heard is new and weaker than at the join */
+        memset(&sc, 0, sizeof(sc));
+        air_want_ssid = 0; radio_do = radio_air;
+        assert(!attached->scan(&sc) && heard_count == n0 + 1 && list_has(ap2, &rssi, &at) && at == before);
+        assert(list_has(ap1, &rssi, &at) && rssi == -71 && at == mach_continuous_time());
+        state(&s);
+        assert(s.phase == HAKIOS_STA_JOINED && s.bss.rssi == -77 && !s.bss.heard_ns);   /* the joined one: its last */
+        /* ... to its end: the network not there any more leaves the list */
+        air_tell = B2L_AIR_GO; radio_do = radio_air;
+        assert(!attached->scan(&sc) && heard_count == 2 && !list_has(ap2, &rssi, &at) && list_has(ap3, &rssi, &at));
+        /* sixty networks: the list is full, the old ones gave their place, the one joined kept its own */
+        radio_do = radio_air_many;
+        assert(!attached->scan(&sc) && heard_count == HEARD_MOST && list_has(ap1, &rssi, &at) && !list_has(ap3, &rssi, &at));
+        /* a leave comes while one runs: it is told to end */
+        radio_do = radio_air_cut; link_waits_after = 3;
+        assert(!attached->scan(&sc) && !link_waits_after && air.cut && !air.on && heard_count == HEARD_MOST);
+        assert(b2l_wifi_sta_air_cut());
+        /* (what the rest of this test looks for in the list) */
+        heard_count = 0;
+        b2l_wifi_sta_heard_add(ap1, (const uint8_t *)"HomeNet", 7, 36, -50, 100, 0x11, (const uint8_t *)"\x30\x02\x01", 4);
+        radio_runs = runs;
+        assert(box_wiped());
+    }
 
     /* a leave */
     radio_do = radio_leave;
