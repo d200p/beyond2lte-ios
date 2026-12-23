@@ -37,3 +37,35 @@ the interrupt and how long the GPU stood still with a chain waiting. The same
 line is there before the trial begins, so one boot has both figures. `last 500
 ran` no longer has the thread's wake-up in it once chains are handed over, and
 is not to be compared with older logs.
+
+## A target taken up again
+
+`scripts/mesa/b2l-target/b2l_mtl.c` (`pass_keeps`, `pass_surface`),
+`tests/test_pass_again.py`.
+
+Core Animation draws into the panel's texture, leaves it for a layer of its own
+(a group with an opacity, a mask, a shadow) and comes back to it with a load.
+Boot 150's tables of passes are full of these: of 129 passes in six command
+buffers thirty were of the whole panel, nearly all of them loads, about 1 ms of
+GPU each. Every one was a new pass for the GPU too, with two more chains, and
+all that was drawn so far read back into the tiles and written out again.
+
+Panfrost goes on with a batch that is still open when the same framebuffer is
+set again; OpenGL programs that go back and forth between targets live on it.
+It knows a framebuffer by its surfaces, and the Metal layer made new ones for
+each pass. Now a pass that loads all it draws on gets the ones of the last pass
+on those targets, in the same command buffer.
+
+- Whether the batch is still open is Panfrost's to say: who reads what it draws
+  or writes what it reads submits it first, and the pass is a new one as before.
+- A pass that clears is always a new one: after draws, a clear is a draw.
+- Panfrost knows textures by their resources, so a command buffer that has an
+  IOSurface as two of them, or a pipeline that finds textures in an argument
+  buffer, is left as it was.
+- `b2l_gpu_again=0` turns it off.
+
+How many passes this takes away on the phone is not known: a pool texture that
+is used for one layer after another ends the batch that read it. The line `mtl
+M4: ... N passes, N of them a target taken up again; N job chains`, every 600
+command buffers, says it: with every pass by itself the chains are about
+twice the passes.

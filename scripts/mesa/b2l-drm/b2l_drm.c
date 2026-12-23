@@ -1173,6 +1173,12 @@ dump_bos(const struct drm_panfrost_submit *args, uint64_t status)
 	fflush(dump_file);
 }
 
+uint64_t
+b2l_drm_chains(void)
+{
+	return __atomic_load_n(&drm.jobs, __ATOMIC_RELAXED);
+}
+
 static int
 submit(struct drm_panfrost_submit *args)
 {

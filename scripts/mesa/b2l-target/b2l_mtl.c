@@ -5859,6 +5859,7 @@ struct b2l_mtl_cmdbuf {
 	struct b2l_mtl_device *dev;
 	struct util_dynarray ops;
 	struct util_dynarray surfaces;  /* pipe_surface *, while executing */
+	int once;                       /* round 144, surfaces_once: 0 not asked yet, 1 yes, -1 no */
 	bool executed;
 };
 
@@ -7317,8 +7318,129 @@ exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct
 	dev->pending = true;
 }
 
+/*
+ * Round 144: a pass taken up again. Core Animation draws into the panel's
+ * texture, leaves it for a layer of its own (a group with an opacity, a mask,
+ * a shadow) and comes back to it with a load. For Metal that is a new pass,
+ * and it was one for the GPU too: two more jobs, and everything drawn so far
+ * read back into the tiles first. Panfrost itself goes on with a batch that is
+ * still open when the same framebuffer is set again, which is how OpenGL
+ * programs that switch back and forth run on it; it knows the framebuffer by
+ * its surfaces, and each pass here made new ones. So a pass that loads all it
+ * draws on gets the surfaces of the last pass on the same targets.
+ *
+ * Whether the batch is still open is Panfrost's to say: whoever reads what it
+ * draws, or writes what it reads, submits it first, and the pass is a new one
+ * as before. It knows textures by their resources, so a surface that is in
+ * this command buffer as two of them is left alone. b2l_gpu_again=0 turns this
+ * off.
+ */
+static unsigned passes_run, passes_again;       /* since the last summary; under dev->lock */
+
+extern int sysctlbyname(const char *name, void *old, size_t *old_size, void *new_value, size_t new_size);
+
+/* `what` ("name=0"), a word of the boot arguments. */
+static bool
+switched_off(const char *what)
+{
+	char args[2048];
+	size_t size = sizeof(args) - 1;
+	const size_t length = strlen(what);
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
+	for (const char *p = strstr(args, what); p != NULL; p = strstr(p + 1, what)) {
+		if ((p == args || p[-1] == ' ') && (p[length] == ' ' || p[length] == 0)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* No IOSurface of the command buffer is in it as two resources (nor are there more of them than are looked at). */
+static bool
+surfaces_once(const struct b2l_mtl_cmdbuf *cb)
+{
+	struct {
+		const struct pipe_resource *res;
+		uint32_t id;
+	} seen[48];
+	unsigned count = 0;
+	util_dynarray_foreach(&cb->ops, struct op, op) {
+		const struct b2l_mtl_texture *t[2 * B2L_MTL_MAX_COLORS] = { NULL };
+		switch (op->kind) {
+		case OP_SET_TEXTURE: case OP_GENERATE_MIPMAPS: t[0] = op->u.resource.texture; break;
+		case OP_COPY_TEXTURE: t[0] = op->u.copy_texture.from; t[1] = op->u.copy_texture.to; break;
+		case OP_BUFFER_TO_TEXTURE: case OP_TEXTURE_TO_BUFFER: t[0] = op->u.buffer_texture.texture; break;
+		case OP_PASS_BEGIN:
+			for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+				t[2 * i] = op->u.pass.color[i].texture;
+				t[2 * i + 1] = op->u.pass.color[i].resolve;
+			}
+			break;
+		case OP_SET_PIPELINE:                   /* textures it finds in argument buffers are not commands */
+			if (op->u.pipeline != NULL && (op->u.pipeline->bind[B2L_MTL_VERTEX].nargs != 0 ||
+			    op->u.pipeline->bind[B2L_MTL_FRAGMENT].nargs != 0)) {
+				return false;
+			}
+			break;
+		default: continue;
+		}
+		for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+			if (t[i] == NULL || t[i]->surface == NULL) {
+				continue;
+			}
+			unsigned k = 0;
+			while (k < count && seen[k].res != t[i]->res) {
+				k++;
+			}
+			if (k < count) {
+				continue;
+			}
+			const uint32_t id = IOSurfaceGetID(t[i]->surface);
+			for (k = 0; k < count; k++) {
+				if (seen[k].id == id) {
+					return false;
+				}
+			}
+			if (count == ARRAY_SIZE(seen)) {
+				return false;
+			}
+			seen[count].res = t[i]->res;
+			seen[count++].id = id;
+		}
+	}
+	return true;
+}
+
+/* Does the pass load all that it draws on? (MTLLoadActionLoad is 1; a clear after draws would be one more draw.) */
+static bool
+pass_keeps(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *pass)
+{
+	static int off = -1;
+	if (off < 0) {
+		off = switched_off("b2l_gpu_again=0");
+	}
+	if (off || util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) == 0) {
+		return false;
+	}
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		if (pass->color[i].texture != NULL && pass->color[i].load != 1) {
+			return false;
+		}
+	}
+	if ((pass->depth.texture != NULL && pass->depth.load != 1) || (pass->stencil.texture != NULL && pass->stencil.load != 1)) {
+		return false;
+	}
+	if (cb->once == 0) {
+		cb->once = surfaces_once(cb) ? 1 : -1;  /* the commands do not change any more */
+	}
+	return cb->once > 0;
+}
+
 static struct pipe_surface *
-pass_surface(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_attachment *a)
+pass_surface(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_attachment *a, bool keeps)
 {
 	struct b2l_mtl_texture *t = a->texture;
 	if (t == NULL || texture_level(t, a->level) > t->res->last_level) {
@@ -7329,6 +7451,13 @@ pass_surface(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_attachment *a)
 	templ.format = t->format;
 	templ.u.tex.level = texture_level(t, a->level);
 	templ.u.tex.first_layer = templ.u.tex.last_layer = texture_layer(t, a->slice, a->depth_plane);
+	for (unsigned i = keeps ? util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) : 0; i-- > 0;) {
+		struct pipe_surface *last = *util_dynarray_element(&cb->surfaces, struct pipe_surface *, i);
+		if (last->texture == t->res && last->format == templ.format && last->u.tex.level == templ.u.tex.level &&
+		    last->u.tex.first_layer == templ.u.tex.first_layer && last->u.tex.last_layer == templ.u.tex.last_layer) {
+			return last;
+		}
+	}
 	struct pipe_surface *s = cb->dev->pipe->create_surface(cb->dev->pipe, t->res, &templ);
 	if (s != NULL) {
 		util_dynarray_append(&cb->surfaces, struct pipe_surface *, s);
@@ -7344,12 +7473,14 @@ exec_pass_begin(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, const struc
 	struct pipe_framebuffer_state fb;
 	memset(&fb, 0, sizeof(fb));
 	unsigned width = pass->width, height = pass->height, samples = 0;
+	const bool keeps = pass_keeps(cb, pass);
+	const unsigned made = util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *);
 	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 		const struct b2l_mtl_attachment *a = &pass->color[i];
 		if (a->texture == NULL) {
 			continue;
 		}
-		fb.cbufs[i] = pass_surface(cb, a);
+		fb.cbufs[i] = pass_surface(cb, a, keeps);
 		if (fb.cbufs[i] == NULL) {
 			say(why, why_size, "colour attachment %u: no surface", i);
 			continue;
@@ -7364,7 +7495,7 @@ exec_pass_begin(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, const struc
 	}
 	const struct b2l_mtl_attachment *zs = pass->depth.texture != NULL ? &pass->depth : &pass->stencil;
 	if (zs->texture != NULL) {
-		fb.zsbuf = pass_surface(cb, zs);
+		fb.zsbuf = pass_surface(cb, zs, keeps);
 		unsigned l = texture_level(zs->texture, zs->level);
 		unsigned w = u_minify(zs->texture->res->width0, l), h = u_minify(zs->texture->res->height0, l);
 		width = width != 0 ? MIN2(width, w) : w;
@@ -7375,6 +7506,8 @@ exec_pass_begin(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, const struc
 	fb.height = (uint16_t)height;
 	fb.layers = 1;
 	fb.samples = (uint8_t)MAX2(samples, 1);
+	passes_run++;
+	passes_again += keeps && util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) == made;
 	pipe->set_framebuffer_state(pipe, &fb);
 	for (unsigned i = 0; i < fb.nr_cbufs; i++) {
 		const struct b2l_mtl_attachment *a = &pass->color[i];
@@ -7863,6 +7996,12 @@ execute_summary(struct b2l_mtl_device *dev, uint64_t encode_us, uint64_t wait_us
 	    (unsigned long long)(dev->draw_vbo_us / 1000), (unsigned long long)(dev->linear_us / 1000), dev->linear_uploads,
 	    dev->linear_unchanged, dev->linear_writebacks, __atomic_exchange_n(&linear_skipped, 0, __ATOMIC_RELAXED),
 	    dev->linear_most);
+	static uint64_t chains_said;
+	const uint64_t chains = b2l_drm_chains();
+	b2l_drm_note("mtl M4: ... %u passes, %u of them a target taken up again; %llu job chains", passes_run, passes_again,
+	    (unsigned long long)(chains - chains_said));
+	chains_said = chains;
+	passes_run = passes_again = 0;
 	char alive[160];
 	alive_say(alive, sizeof(alive));
 	b2l_drm_note("mtl M4: ... replaceRegion %llu times, %llu MB in %llu ms; alive: %s",

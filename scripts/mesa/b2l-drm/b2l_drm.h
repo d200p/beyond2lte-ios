@@ -30,6 +30,8 @@ int b2l_drm_surface_fd(uint32_t surface_id, uint64_t bytes);
  * the CPU's next lock of it wait for the GPU (B2L_MALI_IMPORT_READ). */
 int b2l_drm_surface_fd_read(uint32_t surface_id, uint64_t bytes);
 void b2l_drm_surface_fd_close(int fd);
+/* Round 144: job chains this process has submitted. */
+uint64_t b2l_drm_chains(void);
 
 #ifdef __cplusplus
 }
