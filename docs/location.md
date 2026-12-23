@@ -79,7 +79,7 @@ The switch of Location Services is the owner's and is not touched.
 | --- | --- | --- |
 | Positions from the engine in the chip, as NMEA sentences in the hub's log | Scion has it running on the S9: started, searching, a GGA and an RMC every second. No satellite was ever measured in full and no position came, under the open sky either | can be asked for; a position is unproven |
 | Raw measurements for a solver of our own | the chip's messages with measurements are not understood by anybody in public, and a solver also needs each satellite's orbit, from the same unread messages | no solver was written: there is nothing to feed it |
-| The vendor's own program on the host | on Android the ordinary navigation is made there. Scion's S20 has real positions, with Samsung's unmodified `gpsd` in a virtual machine | works, closed; not for this port |
+| The vendor's own program on the host | on Android the ordinary navigation is made there: the S10's `gpsd` holds the position engine and the reading of the satellites' orbits, and uses the chip's own engine beside it, for when the phone rests. Scion's S20 has real positions, with Samsung's unmodified `gpsd` in a virtual machine | works, closed; not for this port |
 
 So the first way is here, behind `b2l_gnss=1`, and off. What it gives today is
 the log of how far the receiver comes: searching, satellites found, measured,
@@ -97,8 +97,9 @@ there and writes it into a slot of the private image
     python3 scripts/attach-gnss-esw.py --gpsd /private/gpsd --check
     python3 scripts/attach-gnss-esw.py --boot boot-private.img --gpsd /private/gpsd --output boot-private-gnss.img
 
-The script was tried on made-up programs only; the first run with `--check`
-tells whether the S10's `gpsd` has the shape Scion found in the S9's.
+Run with `--check` on this phone's own `gpsd` it finds the three pieces, 528,
+25844 and 12 bytes: the shape Scion found in the S9's. The program calls itself
+Samsung's build for the S10 family and its chip a "47752 B0".
 
 ### The kernel's part
 
