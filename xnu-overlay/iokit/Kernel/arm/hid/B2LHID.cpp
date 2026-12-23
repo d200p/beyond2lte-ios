@@ -39,14 +39,37 @@ extern "C" uint64_t mach_absolute_time(void);
 /* The HID devices user space makes (B2LHIDResource.h, at the end of this file). */
 static void b2l_hid_resource_publish(IOService *provider);
 
-/* One open client: the user client and its event callback. */
+/*
+ * One open client: the user client and its event callback. It holds the user
+ * client: dispatchEvent calls it from a snapshot of the list without the lock,
+ * and a backboardd or a hidd that ends just then would have freed it already.
+ * handleClose takes the record out, so the two do not hold each other for ever.
+ */
 class IOHIDEventServiceClient : public OSObject {
 	OSDeclareDefaultStructors(IOHIDEventServiceClient);
 public:
-	bool                       initClient() { return OSObject::init(); }
+	bool
+	initClient(IOService *who)
+	{
+		if (!OSObject::init()) {
+			return false;
+		}
+		client = who;
+		if (client) {
+			client->retain();
+		}
+		return true;
+	}
 	IOService                 *client;
 	void                      *context;
 	IOHIDEventService::Action  action;
+protected:
+	virtual void
+	free(void) APPLE_KEXT_OVERRIDE
+	{
+		OSSafeReleaseNULL(client);
+		OSObject::free();
+	}
 };
 OSDefineMetaClassAndStructors(IOHIDEventServiceClient, OSObject);
 
@@ -128,8 +151,7 @@ IOHIDEventService::open(IOService *client, IOOptionBits options, void *context, 
 	IOHIDEventServiceClient *data = OSTypeAlloc(IOHIDEventServiceClient);
 	bool ok = false;
 
-	if (data && data->initClient()) {
-		data->client = client;
+	if (data && data->initClient(client)) {
 		data->context = context;
 		data->action = action;
 		ok = super::open(client, options, data);

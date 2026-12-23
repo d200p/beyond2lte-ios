@@ -135,6 +135,7 @@ bash tests/test-persistent-log.sh
 python3 tests/test_jetsam_graphics_limit.py
 python3 tests/test_exception_classes.py
 python3 tests/test_bt_serve.py
+python3 tests/test_hid_client_lifetime.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?
