@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/*
+ * S10 port, round 144: a mark on the disk around the first use of something
+ * that could not be tried on the phone before the build, as the sensor hub's
+ * (b2l_shub.c) and the video block's (mfc/b2l_mfc_mark.h), for any path.
+ *
+ * b2l_try_begin() says whether this kernel may go ahead: no when it began twice
+ * before and never came to b2l_try_end(). Another build tries again. Both write
+ * to the disk: from a thread of one's own, never with a lock held.
+ */
+#ifndef B2L_TRY_H
+#define B2L_TRY_H
+#include <stdbool.h>
+
+#define B2L_TRY_FIRST   'S'
+#define B2L_TRY_SECOND  'T'
+#define B2L_TRY_DONE    'D'
+
+/* From what this kernel left ('\0' nothing) to what it writes now; '\0': it stops. */
+static inline char
+b2l_try_next(char left)
+{
+	return left == B2L_TRY_SECOND ? '\0' : left == B2L_TRY_FIRST ? B2L_TRY_SECOND : B2L_TRY_FIRST;
+}
+
+bool b2l_try_begin(const char *path);
+void b2l_try_end(const char *path);
+#endif

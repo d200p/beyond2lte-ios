@@ -881,14 +881,11 @@ b2l_mali_flush_everything(const struct b2l_mali_io *io, unsigned log2_bytes)
  * and the timeout (8.8 s, see now_us) froze the screen three times. A fault
  * now stops the job at once.
  */
-static inline uint32_t
-b2l_mali_run_job_from(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, uint32_t timeout_us, int reduce,
-    uint32_t flush_id)
+static inline void
+b2l_mali_start_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
 {
 	const uint32_t js = B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE;
-	const uint32_t finished = B2L_MALI_JOB_DONE(slot) | B2L_MALI_JOB_FAILED(slot);
-	uint32_t shader = b2l_mali_r(io, B2L_MALI_SHADER_READY);
-	uint32_t status;
+	const uint32_t shader = b2l_mali_r(io, B2L_MALI_SHADER_READY);
 
 	b2l_mali_w(io, B2L_MALI_JOB_IRQ_CLEAR, 0xffffffffu);
 	b2l_mali_w(io, B2L_MALI_MMU_IRQ_CLEAR, B2L_MALI_MMU_AS0_FAULT);
@@ -901,6 +898,16 @@ b2l_mali_run_job_from(const struct b2l_mali_io *io, unsigned slot, uint64_t job_
 		b2l_mali_w(io, js + B2L_MALI_JS_FLUSH_ID_NEXT, flush_id);
 	}
 	b2l_mali_w(io, js + B2L_MALI_JS_COMMAND_NEXT, B2L_MALI_JS_START);
+}
+
+/* (round 144: the start and the wait apart, for b2l_mali_chain.h) */
+static inline uint32_t
+b2l_mali_finish_job(const struct b2l_mali_io *io, unsigned slot, uint32_t timeout_us)
+{
+	const uint32_t js = B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE;
+	const uint32_t finished = B2L_MALI_JOB_DONE(slot) | B2L_MALI_JOB_FAILED(slot);
+	uint32_t status;
+
 	/* As b2l_mali_wait, but a fault of the address space ends the wait too. */
 	const uint64_t start = io->now_us != NULL ? io->now_us(io->ctx) : 0;
 	uint32_t waited = 0, irq;
@@ -934,6 +941,14 @@ b2l_mali_run_job_from(const struct b2l_mali_io *io, unsigned slot, uint64_t job_
 	b2l_mali_w(io, js + B2L_MALI_JS_COMMAND, B2L_MALI_JS_HARD_STOP);
 	b2l_mali_wait_any(io, B2L_MALI_JOB_IRQ_RAWSTAT, finished, 100000);
 	return 0;
+}
+
+static inline uint32_t
+b2l_mali_run_job_from(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, uint32_t timeout_us, int reduce,
+    uint32_t flush_id)
+{
+	b2l_mali_start_job(io, slot, job_va, reduce, flush_id);
+	return b2l_mali_finish_job(io, slot, timeout_us);
 }
 
 /* A job that always starts with the flush: every job until round 136, and still the ones not queued. */

@@ -332,6 +332,10 @@ struct b2l_mali_bo {
 	int pid;                                /* round 126: the process that made it */
 };
 
+/* Round 144 (b2l_mali_runner.h): somebody waits for runtimeLock, and has got it. */
+static void b2l_chain_ask(void);
+static void b2l_chain_got(void);
+
 class B2LMali : public IOService {
 	OSDeclareDefaultStructors(B2LMali);
 	friend class B2LMaliUserClient;
@@ -383,7 +387,9 @@ class B2LMali : public IOService {
 	void lockRuntime()
 	{
 		IOLockLock(turnLock);
+		b2l_chain_ask();
 		IOLockLock(runtimeLock);
+		b2l_chain_got();
 		IOLockUnlock(turnLock);
 	}
 	bool selfTestPassed, runtimeReady, clientOpen, coresOn;
@@ -518,6 +524,7 @@ private:
 		uint64_t jc, requirements, seq;
 		int pid;
 		uint32_t flush;                 /* round 136: the GPU's flush count when the chain was queued */
+		uint64_t queuedNS;
 	};
 	/*
 	 * Round 126: beside the class and not in it. A class of IOKit may be 16 KB
@@ -533,6 +540,8 @@ private:
 	uint64_t queueMax, queueFullWaits, queueDrains;
 	bool asyncJobs;
 	static void queueMain(void *owner, wait_result_t result);
+	static void chainStage(void *owner);
+	static void chainTrial(void *owner, wait_result_t result);
 	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
 	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out);
 	void jobDrain();
@@ -657,6 +666,7 @@ static uint64_t gB2LPollSleeps, gB2LPollSleptNS, gB2LPollLongestNS, gB2LPollLast
  */
 static uint32_t gB2LFlushReduce, gB2LJobFlush;
 static bool gB2LJobFlushValid;
+static uint64_t gB2LJobQueuedNS;                /* and when it was queued */
 static uint64_t gB2LFlushSkips;
 
 void
@@ -708,25 +718,33 @@ B2LMali::ioDelay(void *ctx __unused, uint32_t us)
 #define B2L_GPU_IRQ_SLEEP_US    2000
 extern "C" kern_return_t b2l_spi_attach(unsigned intid, int (*handler)(void *context, unsigned intid), void *context);
 extern "C" uint64_t b2l_spi_count(unsigned intid, bool *off);
+extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
+extern "C" void b2l_try_end(const char *path);
 static struct b2l_mali_irq gB2LGpuIrq;
 static uint32_t gB2LGpuIrqArmed;                /* a wait set the masks and wants the interrupt */
 static uint64_t gB2LGpuIrqCount, gB2LGpuIrqAt;  /* interrupts a wait had asked for; the last one's time */
 static int gB2LGpuIrqEvent;
 /* since the last log line: waits the interrupt ended, how long after it, sleeps that ran out */
 static uint64_t gB2LIrqWoken, gB2LIrqLagNS, gB2LIrqLagMaxNS, gB2LIrqRanOut, gB2LIrqMissed;
+#include "b2l_mali_runner.h"
 
 /* Interrupt context. With nobody waiting the GPU may be off, so its registers are not touched then. */
 int
 B2LMali::gpuInterrupt(void *ctx, unsigned intid __unused)
 {
 	volatile uint32_t *r = ((B2LMali *)ctx)->base;
+	const uint32_t armed = __atomic_exchange_n(&gB2LGpuIrqArmed, 0, __ATOMIC_ACQ_REL);
 
-	if (!__atomic_exchange_n(&gB2LGpuIrqArmed, 0, __ATOMIC_ACQ_REL)) {
+	if (!armed) {
 		return 0;
 	}
-	r[B2L_MALI_JOB_IRQ_MASK / 4] = 0;
-	r[B2L_MALI_MMU_IRQ_MASK / 4] = 0;
-	(void)r[B2L_MALI_JOB_IRQ_MASK / 4];     /* the line is down before the interrupt is ended */
+	if (armed == B2L_GPU_ARMED_CHAINS) {
+		b2l_chain_interrupt(&((B2LMali *)ctx)->io);     /* round 144: the next chain starts here */
+	} else {
+		r[B2L_MALI_JOB_IRQ_MASK / 4] = 0;
+		r[B2L_MALI_MMU_IRQ_MASK / 4] = 0;
+		(void)r[B2L_MALI_JOB_IRQ_MASK / 4];     /* the line is down before the interrupt is ended */
+	}
 	__builtin_arm_dsb(15);
 	__atomic_store_n(&gB2LGpuIrqAt, mach_absolute_time(), __ATOMIC_RELAXED);
 	__atomic_add_fetch(&gB2LGpuIrqCount, 1, __ATOMIC_RELEASE);
@@ -739,7 +757,7 @@ B2LMali::ioJobWait(void *ctx, uint32_t finished)
 {
 	B2LMali *self = (B2LMali *)ctx;
 	const struct b2l_mali_io *regsIO = &self->io;
-	uint64_t deadline = 0, lag = 0;
+	uint64_t deadline = 0;
 
 	if (!gB2LGpuIrq.live && b2l_mali_irq_should_recover(&gB2LGpuIrq, nowNS())) {
 		b2l_diag_record("B2L GPU IRQ: the interrupt is tried again (time %u)\n", gB2LGpuIrq.recovers);
@@ -764,24 +782,8 @@ B2LMali::ioJobWait(void *ctx, uint32_t finished)
 	b2l_mali_w(regsIO, B2L_MALI_MMU_IRQ_MASK, 0);
 	(void)b2l_mali_r(regsIO, B2L_MALI_JOB_IRQ_MASK);
 	const uint64_t after = __atomic_load_n(&gB2LGpuIrqCount, __ATOMIC_ACQUIRE);
-	const int how = b2l_mali_irq_on_wait(&gB2LGpuIrq, woke == THREAD_AWAKENED, after != before, pending, nowNS());
-	if (how == B2L_MALI_WAIT_IRQ) {
-		absolutetime_to_nanoseconds(mach_absolute_time() - __atomic_load_n(&gB2LGpuIrqAt, __ATOMIC_RELAXED), &lag);
-		gB2LIrqWoken++;
-		gB2LIrqLagNS += lag;
-		if (lag > gB2LIrqLagMaxNS) {
-			gB2LIrqLagMaxNS = lag;
-		}
-	} else if (how == B2L_MALI_WAIT_NAP) {
-		gB2LIrqRanOut++;                /* a long job: looked at, and asleep again */
-	} else {
-		gB2LIrqMissed++;
-		if (how == B2L_MALI_WAIT_LOST) {
-			b2l_diag_record("B2L GPU IRQ: %u jobs in a row ended and no interrupt came (%llu taken so far): %s\n",
-			    B2L_MALI_IRQ_MISS_LIMIT, after, gB2LGpuIrq.given_up ? "sleeping and looking from now on" :
-			    "sleeping and looking for a while");
-		}
-	}
+	b2l_irq_waited(b2l_mali_irq_on_wait(&gB2LGpuIrq, woke == THREAD_AWAKENED, after != before, pending, nowNS()),
+	    __atomic_load_n(&gB2LGpuIrqAt, __ATOMIC_RELAXED));
 }
 
 /* Under runtimeLock, once, when the self test has passed. */
@@ -2995,18 +2997,39 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			    flushed ? "done" : "TIMED OUT");
 		}
 	}
-	checkTemperature();
+	/* Round 144: begun already, behind the chain before it: what follows was done before that (chainStage). */
+	const bool chained = gB2LChainOn != 0 && gB2LJobFlushValid;
+	const bool begun = chained && b2l_mali_chain_ahead(&gB2LChains);
+	if (!begun) {
+		checkTemperature();
+	}
 	unsigned slot = (requirements & B2L_MALI_REQ_FS) ? B2L_MALI_SLOT_FRAGMENT : B2L_MALI_SLOT_TILER;
-	boSurfacesClean(true);          /* the CPU's writes reach memory */
+	if (!begun) {
+		boSurfacesClean(true);          /* the CPU's writes reach memory */
+	}
 	const uint64_t sleepsBefore = gB2LPollSleeps, irqBefore = gB2LIrqWoken + gB2LIrqRanOut + gB2LIrqMissed;
-	const bool reduce = gB2LFlushReduce != 0 && gB2LJobFlushValid;
+	const bool queued = gB2LJobFlushValid, reduce = gB2LFlushReduce != 0 && queued;
 	gB2LJobFlushValid = false;
-	if (reduce && b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) != gB2LJobFlush) {
+	if (reduce && !chained && b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) != gB2LJobFlush) {
 		gB2LFlushSkips++;
 	}
-	uint64_t begin = nowNS();
-	uint32_t status = b2l_mali_run_job_from(&io, slot, jc, B2L_RT_JOB_TIMEOUT_US, reduce ? 1 : 0, gB2LJobFlush);
-	uint64_t ran = nowNS() - begin;
+	uint64_t begin = nowNS(), ran, ended = 0;
+	uint32_t status;
+	if (chained) {
+		struct b2l_mali_chain_job record;
+		status = b2l_chain_run(&io, slot, jc, reduce ? 1 : 0, gB2LJobFlush, B2L_RT_JOB_TIMEOUT_US, chainStage, this, &record);
+		begin = record.began;
+		ran = record.ended - record.began;      /* the GPU's own time: without the thread's wake-up */
+		gB2LFlushSkips += record.flushed;
+		gB2LChainFollowed += record.followed;
+	} else {
+		status = b2l_mali_run_job_from(&io, slot, jc, B2L_RT_JOB_TIMEOUT_US, reduce ? 1 : 0, gB2LJobFlush);
+		ran = nowNS() - begin;
+		absolutetime_to_nanoseconds(__atomic_load_n(&gB2LGpuIrqAt, __ATOMIC_RELAXED), &ended);
+	}
+	if (queued) {   /* the interrupt says when the GPU was done; `ran` also has the thread's wake-up when not chained */
+		b2l_chain_still(gB2LJobQueuedNS, begin, ended > begin && ended < begin + ran ? ended : begin + ran);
+	}
 	if (gB2LPollSleeps == sleepsBefore) {
 		waitNone += gB2LIrqWoken + gB2LIrqRanOut + gB2LIrqMissed == irqBefore;
 	} else {
@@ -3075,6 +3098,12 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			    gB2LIrqLagMaxNS / 1000, gB2LIrqRanOut, gB2LIrqMissed, gB2LGpuIrq.raced_total, taken,
 			    gB2LGpuIrq.live ? "" : "; NOT in use now", off ? "; the line was turned off, it came unasked" : "");
 		}
+		/* Round 144: what the interrupt's start is worth: how long the GPU did nothing with a chain waiting. */
+		b2l_diag_record("B2L GPU CHAINS: %llu of 500 chains started by the interrupt of the one before (%s); with a chain"
+		    " waiting the GPU stood still %llu us in all, %llu at most; %llu handed over and taken back\n", gB2LChainFollowed,
+		    gB2LChainOn ? "on" : "off", gB2LStillNS / 1000, gB2LStillMaxNS / 1000, gB2LChainBack);
+		gB2LChainFollowedEver += gB2LChainFollowed;
+		gB2LChainFollowed = gB2LChainBack = gB2LStillNS = gB2LStillMaxNS = 0;
 		gB2LIrqWoken = gB2LIrqLagNS = gB2LIrqLagMaxNS = gB2LIrqRanOut = gB2LIrqMissed = 0;
 		gB2LFlushSkips = 0;
 		gB2LPollSleeps = gB2LPollSleptNS = gB2LPollLongestNS = 0;
@@ -3168,11 +3197,96 @@ B2LMali::clientBegin(bool draw)
 	return kIOReturnSuccess;
 }
 
+/*
+ * Round 144: the chains that wait behind the one that runs are handed to its
+ * interrupt (b2l_mali_chain.h). The queue's thread, under runtimeLock, once
+ * the GPU is at a chain. The queue keeps them until the thread comes to them.
+ * Their surfaces are cleaned now, for all of them: what a chain reads was
+ * written before it was queued. Not handed over: a chain that asks for a flush
+ * of everything first (diagnostics); any while somebody waits for runtimeLock,
+ * or after B2L_CHAIN_GROUP in a row (the temperature is looked at with the GPU
+ * still).
+ */
+#define B2L_CHAIN_GROUP         128u
+#define B2L_CHAIN_AFTER_JOBS    10000u          /* some 1400 pictures: a minute or more after the home screen */
+#define B2L_CHAIN_TRIAL         5000u           /* chains started by the interrupt, and the mark goes */
+#define B2L_CHAIN_MARK_PATH     "/usr/local/lib/.b2l-gpu-chain"
+static unsigned gB2LChainGroup;
+
+void
+B2LMali::chainStage(void *owner)
+{
+	B2LMali *self = (B2LMali *)owner;
+	struct queuedJob next[B2L_MALI_CHAIN_DEPTH];
+	unsigned found = 0;
+
+	if (!gB2LGpuIrq.live || __atomic_load_n(&gB2LChainWanted, __ATOMIC_SEQ_CST) != 0) {
+		return;
+	}
+	IOLockLock(self->queueLock);
+	const uint64_t ahead = gB2LChains.staged - gB2LChains.taken;
+	for (uint64_t at = self->queueHead + ahead; at < self->queueTail && ahead + found + 1 < B2L_MALI_CHAIN_DEPTH &&
+	    gB2LChainGroup + ahead + found < B2L_CHAIN_GROUP; at++) {
+		const struct queuedJob *job = &self->jobs->ring[at % B2L_JOB_QUEUE];
+		if (job->requirements & B2L_MALI_REQ_FLUSH) {
+			break;
+		}
+		next[found++] = *job;
+	}
+	IOLockUnlock(self->queueLock);
+	if (found == 0) {
+		return;
+	}
+	self->boSurfacesClean(true);
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
+	if (__atomic_load_n(&gB2LChainWanted, __ATOMIC_SEQ_CST) == 0 && gB2LChains.staged - gB2LChains.taken == ahead) {
+		for (unsigned i = 0; i < found; i++) {
+			(void)b2l_mali_chain_stage(&gB2LChains, (next[i].requirements & B2L_MALI_REQ_FS) ? B2L_MALI_SLOT_FRAGMENT :
+			    B2L_MALI_SLOT_TILER, next[i].jc, gB2LFlushReduce != 0, next[i].flush);
+		}
+	}
+	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
+}
+
+/*
+ * Round 144: chains are not handed over while iOS starts, and a kernel that
+ * hung or fell twice in the first ones leaves it alone (bsd/dev/b2l_try.c).
+ * b2l_gpu_chain=0: never.
+ */
+void
+B2LMali::chainTrial(void *owner, wait_result_t result __unused)
+{
+	B2LMali *self = (B2LMali *)owner;
+	int wanted = 1;
+
+	PE_parse_boot_argn("b2l_gpu_chain", &wanted, sizeof(wanted));
+	while (wanted && self->boJobs < B2L_CHAIN_AFTER_JOBS) {
+		IOSleep(2000);
+	}
+	if (!wanted || !gB2LGpuIrq.live) {
+		b2l_diag_record("B2L GPU CHAINS: off (%s): each chain is started by the queue's thread\n",
+		    wanted ? "no interrupt" : "b2l_gpu_chain=0");
+	} else if (!b2l_try_begin(B2L_CHAIN_MARK_PATH)) {
+		b2l_diag_record("B2L GPU CHAINS: off: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_CHAIN_MARK_PATH);
+	} else {
+		b2l_diag_record("B2L GPU CHAINS: from now on a chain's interrupt starts the next one\n");
+		__atomic_store_n(&gB2LChainOn, 1, __ATOMIC_RELEASE);
+		for (unsigned tries = 0; gB2LChainFollowedEver < B2L_CHAIN_TRIAL && tries < 600; tries++) {
+			IOSleep(1000);
+		}
+		b2l_try_end(B2L_CHAIN_MARK_PATH);
+		b2l_diag_record("B2L GPU CHAINS: the trial is over, %llu started by the interrupt\n", gB2LChainFollowedEver);
+	}
+	self->release();
+	thread_terminate(current_thread());
+}
+
 /* Boot 97: the queue's runner. One chain at a time, in order, under runtimeLock. */
 void
 B2LMali::queueMain(void *owner, wait_result_t result __unused)
 {
 	B2LMali *self = (B2LMali *)owner;
+	bool kept = false;                      /* round 144: the GPU is at the next chain already, runtimeLock stays */
 	for (;;) {
 		IOLockLock(self->queueLock);
 		while (self->queueHead == self->queueTail) {
@@ -3184,13 +3298,21 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 		IOLockUnlock(self->queueLock);
 
 		uint64_t out[2] = { 0, 0 };
-		self->lockRuntime();
+		if (!kept) {
+			self->lockRuntime();
+			gB2LChainGroup = 0;
+		}
+		gB2LChainGroup++;
 		self->jobPid = job.pid;
+		gB2LJobQueuedNS = job.queuedNS;
 		gB2LJobFlush = job.flush;
 		gB2LJobFlushValid = true;
 		IOReturn ret = self->jobSubmit(job.jc, job.requirements, out);
 		gB2LJobFlushValid = false;      /* (a chain that was not run leaves nothing for the next job) */
-		IOLockUnlock(self->runtimeLock);
+		kept = b2l_mali_chain_ahead(&gB2LChains) != 0;
+		if (!kept) {
+			IOLockUnlock(self->runtimeLock);
+		}
 		const uint32_t status = ret == kIOReturnSuccess ? (uint32_t)out[0] : 0xffffffffu;
 		if (ret != kIOReturnSuccess) {
 			static unsigned said;
@@ -3238,6 +3360,7 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 	/* The client has written the chain and everything it names (the dsb above): what the GPU flushes from here
 	 * on, it flushes after those writes. Nothing to compare with while the cores are off: 0, as Linux has it. */
 	job->flush = gB2LFlushReduce != 0 && coresOn ? b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) : 0;
+	job->queuedNS = nowNS();
 	job->seq = ++queuedSeq;
 	*seq = job->seq;
 	queueTail++;
@@ -3459,6 +3582,7 @@ B2LMali::presentScaled(uint32_t source_id, uint32_t panel_id, uint32_t width, ui
 			b2l_diag_record("B2L GPU PRESENT: failed ret=0x%x status=%llu\n", ret, out[0]);
 		}
 	}
+	gB2LChainEndNS = nowNS();       /* the GPU was at this: a chain that waited did not see it idle */
 	IOLockUnlock(runtimeLock);
 	return done;
 }
@@ -3857,6 +3981,15 @@ B2LMali::start(IOService *provider)
 		if (kernel_thread_start(&B2LMali::queueMain, this, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 			asyncJobs = true;
+		} else {
+			release();
+		}
+	}
+	gB2LChainLock = IOSimpleLockAlloc();
+	if (asyncJobs && gB2LChainLock != NULL) {
+		retain();
+		if (kernel_thread_start(&B2LMali::chainTrial, this, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
 		} else {
 			release();
 		}
