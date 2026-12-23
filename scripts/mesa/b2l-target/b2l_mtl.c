@@ -248,6 +248,7 @@ struct b2l_mtl_device {
 	uint64_t serial;                                /* round 143: command buffers run so far, this one included */
 	bool gpu_wrote;                                 /* a buffer, in this command buffer */
 	bool gpu_wrote_since;                           /* in any, and not waited for yet (settle) */
+	struct b2l_mtl_buffer *wrote;                   /* round 144: shared buffers to give back to their callers */
 	/*
 	 * M4 (boot 82): backboardd asked for Core Animation's generic fragment
 	 * shader (fixed_frag_lph_cpf, 25,996 NIR instructions) with six pipelines
@@ -832,6 +833,12 @@ struct b2l_mtl_buffer {
 	struct b2l_mtl_buffer *census_prev, *census_next;
 	uint32_t handle;                /* round 143: handle_of */
 	uint64_t in_step;               /* the command buffer (dev->serial) that last looked at the caller's memory */
+	/* Round 144: the bytes of a shared buffer that the GPU has written in its copy and the caller does not see
+	 * yet (buffer_wrote): on dev->wrote while wrote_to is not 0. */
+	uint64_t wrote_from, wrote_to;
+	struct b2l_mtl_buffer *wrote_next;
+	void (*over)(void *context);    /* round 144: buffer_on_release */
+	void *over_context;
 };
 
 /*
@@ -897,6 +904,50 @@ census_buffer(struct b2l_mtl_buffer *b, bool add)
 	pthread_mutex_unlock(&census_lock);
 }
 
+/*
+ * Round 144: the GPU writes [from, to) of a buffer. A shared (NoCopy) one's
+ * contents are the caller's memory, and what the GPU wrote stayed in its copy:
+ * the caller read what was there before, and the next command buffer took that
+ * back over the copy. Under dev->lock.
+ */
+static void
+buffer_wrote(struct b2l_mtl_buffer *b, uint64_t from, uint64_t to)
+{
+	to = MIN2(to, b->length);
+	if (b->source == NULL || b->map == NULL || from >= to) {
+		return;
+	}
+	if (b->wrote_to == 0) {
+		b->wrote_next = b->dev->wrote;
+		b->dev->wrote = b;
+		b->wrote_from = from;
+		b->wrote_to = to;
+	} else {
+		b->wrote_from = MIN2(b->wrote_from, from);
+		b->wrote_to = MAX2(b->wrote_to, to);
+	}
+}
+
+/* Those bytes into the callers' memory. Under dev->lock, the GPU done with them (settle). Only the pieces that
+ * differ: a shader's range goes to the buffer's end whatever it wrote, the caller may be writing elsewhere in it,
+ * and a file mapped for reading only takes no write. */
+static void
+buffers_give_back(struct b2l_mtl_device *dev)
+{
+	while (dev->wrote != NULL) {
+		struct b2l_mtl_buffer *b = dev->wrote;
+		dev->wrote = b->wrote_next;
+		for (uint64_t at = b->wrote_from, n; at < b->wrote_to; at += n) {
+			n = MIN2(b->wrote_to - at, 4096);
+			if (memcmp(buffer_cpu(b) + at, b->map + at, (size_t)n) != 0) {
+				memcpy(buffer_cpu(b) + at, b->map + at, (size_t)n);
+			}
+		}
+		b->wrote_from = b->wrote_to = 0;
+		b->wrote_next = NULL;
+	}
+}
+
 static void
 buffer_destroy(void *self)
 {
@@ -904,6 +955,12 @@ buffer_destroy(void *self)
 	b2l_handle_free(&handles, b->handle);
 	census_buffer(b, false);
 	pthread_mutex_lock(&b->dev->lock);
+	for (struct b2l_mtl_buffer **at = &b->dev->wrote; *at != NULL; at = &(*at)->wrote_next) {
+		if (*at == b) {
+			*at = b->wrote_next;
+			break;
+		}
+	}
 	if (b->transfer != NULL) {
 		pipe_buffer_unmap(b->dev->pipe, b->transfer);
 	}
@@ -914,7 +971,18 @@ buffer_destroy(void *self)
 	}
 	pipe_resource_reference(&b->res, NULL);
 	pthread_mutex_unlock(&b->dev->lock);
+	if (b->over != NULL) {
+		b->over(b->over_context);       /* the caller's memory is the caller's alone again */
+	}
 	free(b);
+}
+
+/* Version 12 (round 144). */
+static void
+buffer_on_release(struct b2l_mtl_buffer *b, void (*over)(void *context), void *context)
+{
+	b->over = over;
+	b->over_context = context;
 }
 
 /* A buffer's GPU copy: a resource mapped for good (not filled). Under
@@ -6616,6 +6684,9 @@ bind_stage_as_is(struct b2l_mtl_device *dev, const struct encoder_state *st, enu
 				sb[i].buffer = bb->buffer->res;
 				sb[i].buffer_offset = (unsigned)bb->offset;
 				sb[i].buffer_size = (unsigned)(bb->buffer->length - bb->offset);
+				if ((b->ssbo_written & (1u << i)) != 0) {
+					buffer_wrote(bb->buffer, bb->offset, bb->buffer->length);       /* where in it, nobody says */
+				}
 			} else {
 				sb[i].buffer = dev->zero_buffer;
 				sb[i].buffer_size = ZERO_BYTES;
@@ -6696,13 +6767,14 @@ bind_stage_as_is(struct b2l_mtl_device *dev, const struct encoder_state *st, enu
 }
 
 /* Round 143: a buffer that only an argument buffer names, before the GPU or the CPU reads it: its copy, and the
- * caller's memory in it, once in a command buffer. Not over what the GPU wrote there in this one. */
+ * caller's memory in it, once in a command buffer. Not over what the GPU wrote there in this one (round 144: in
+ * this buffer; once in any, the others kept old bytes). */
 static bool
 argument_buffer_ready(struct b2l_mtl_device *dev, struct b2l_mtl_buffer *b)
 {
 	if (b->in_step != dev->serial) {
 		b->in_step = dev->serial;
-		if (b->res == NULL || !dev->gpu_wrote) {
+		if (b->wrote_to == 0) {
 			buffer_refresh(b);
 		}
 	}
@@ -7402,6 +7474,7 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 	}
 	/* the buffer is read or written by the CPU here, through its mapping */
 	settle(cb->dev);
+	buffers_give_back(cb->dev);
 	uint8_t *bytes = buffer_cpu(b) + op->u.buffer_texture.offset;
 	if (op->kind == OP_BUFFER_TO_TEXTURE && t->stencil8) {
 		stencil8_rows(t, &box, level, NULL, bytes, row, image);
@@ -7416,6 +7489,10 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 		}
 	} else {
 		texture_read_locked(t, &box, level, bytes, row, image);
+		if (b->source != NULL && b->map != NULL) {      /* round 144: and in the GPU's copy, for what comes next */
+			const uint64_t from = MIN2(op->u.buffer_texture.offset, b->length);
+			memcpy(b->map + from, buffer_cpu(b) + from, (size_t)MIN2(taken, b->length - from));
+		}
 	}
 }
 
@@ -8231,8 +8308,10 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			}
 		} else if (sop->kind == OP_COPY_BUFFER) {
 			buffer_refresh(sop->u.copy_buffer.from);
+			buffer_refresh(sop->u.copy_buffer.to);  /* round 144: whole, as what is given back is one range */
 			buffer_ready(sop->u.copy_buffer.to);
 		} else if (sop->kind == OP_FILL_BUFFER) {
+			buffer_refresh(sop->u.fill.buffer);
 			buffer_ready(sop->u.fill.buffer);
 		} else if (sop->kind == OP_DRAW) {
 			buffer_refresh(sop->u.draw.index_buffer);
@@ -8251,7 +8330,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	dev->gpu_wrote = false;
 	struct pass_timing timing;
 	memset(&timing, 0, sizeof(timing));
-	timing.on = b2l_pass_clock_pick(&pass_clock);   /* round 131 */
+	timing.on = b2l_pass_clock_pick(&pass_clock, now_us()); /* round 131 */
 	util_dynarray_foreach(&cb->ops, struct op, op) {
 		struct pipe_box box;
 		switch (op->kind) {
@@ -8322,6 +8401,8 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			u_box_1d((unsigned)op->u.copy_buffer.from_offset, (unsigned)op->u.copy_buffer.size, &box);
 			pipe->resource_copy_region(pipe, op->u.copy_buffer.to->res, 0, (unsigned)op->u.copy_buffer.to_offset,
 			    0, 0, op->u.copy_buffer.from->res, 0, &box);
+			buffer_wrote(op->u.copy_buffer.to, op->u.copy_buffer.to_offset,
+			    op->u.copy_buffer.to_offset + op->u.copy_buffer.size);
 			gpu_wrote_buffer(dev);
 			break;
 		case OP_FILL_BUFFER:
@@ -8336,6 +8417,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 			}
 			pipe->clear_buffer(pipe, op->u.fill.buffer->res, (unsigned)op->u.fill.offset,
 			    (unsigned)op->u.fill.length, &op->u.fill.value, 1);
+			buffer_wrote(op->u.fill.buffer, op->u.fill.offset, op->u.fill.offset + op->u.fill.length);
 			gpu_wrote_buffer(dev);
 			break;
 		case OP_COPY_TEXTURE: {
@@ -8379,6 +8461,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	    util_dynarray_num_elements(&cb->ops, struct op));
 	pass_timing_done(&timing, t_wait - t0 - timing.waited_us);
 	last_done_us = now_us();
+	buffers_give_back(dev);
 	for (unsigned i = 0; i < linears; i++) {
 		if (linear_written[i]) {
 			linear_sync(linear[i], true);   /* the GPU is done: back into the buffer */
@@ -8490,6 +8573,7 @@ static const struct b2l_mtl_api api = {
 	.texture_handle = texture_handle,
 	.sampler_handle = sampler_handle,
 	.function_argument_buffer = function_argument_buffer,
+	.buffer_on_release = buffer_on_release,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
@@ -8497,5 +8581,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 adds to the end */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 and 12 add to the end */
 }

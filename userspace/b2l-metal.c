@@ -569,13 +569,46 @@ object_forward(id self, SEL _cmd, id invocation)
 
 struct base {
 	id label;
+	id heap;                        /* round 144: the MTLHeap it was made from, retained (heap_charge) */
+	_Atomic unsigned long heap_bytes;       /* what it takes of that heap */
 };
 
+/*
+ * Round 144: every message to an object of ours comes here, some thousands a
+ * frame, and class_getInstanceVariable looks the name up under the lock of the
+ * whole Objective-C runtime. The classes of ours met so far are kept, each
+ * with its ivar's offset in the low 16 bits; others' take the long way.
+ */
+#define MET_CLASSES 128u
 static void **
 slot_of(id self)
 {
-	Ivar ivar = self != nil ? class_getInstanceVariable(object_getClass(self), "_b2l") : NULL;
-	return ivar != NULL ? (void **)((char *)self + ivar_getOffset(ivar)) : NULL;
+	static _Atomic uint64_t met[MET_CLASSES];
+	if (self == nil) {
+		return NULL;
+	}
+	Class cls = object_getClass(self);
+	const uint64_t key = (uint64_t)(uintptr_t)cls << 16;
+	unsigned at = (unsigned)((uintptr_t)cls >> 4 ^ (uintptr_t)cls >> 11) % MET_CLASSES;
+	for (unsigned i = 0; i < MET_CLASSES; i++, at = (at + 1) % MET_CLASSES) {
+		const uint64_t entry = atomic_load_explicit(&met[at], memory_order_relaxed);
+		if (entry == 0) {
+			break;
+		}
+		if ((entry & ~0xffffull) == key) {
+			return (void **)((char *)self + (entry & 0xffff));
+		}
+	}
+	Ivar ivar = class_getInstanceVariable(cls, "_b2l");
+	if (ivar == NULL) {
+		return NULL;
+	}
+	const ptrdiff_t offset = ivar_getOffset(ivar);
+	if (offset > 0 && offset <= 0xffff && strncmp(class_getName(cls), "B2LMetal", 8) == 0) {
+		uint64_t none = 0;      /* taken by another thread meanwhile: the next message tries again */
+		atomic_compare_exchange_strong(&met[at], &none, key | (uint64_t)offset);
+	}
+	return (void **)((char *)self + offset);
 }
 
 static void *
@@ -752,6 +785,8 @@ object_class(const char *name, const char *const *protocols)
 	return cls;
 }
 
+static void heap_give_back(struct base *b);
+
 /* -dealloc: the state's own parts by `release`, the label, the state, then
  * NSObject's -dealloc. */
 static void
@@ -765,6 +800,10 @@ dealloc_with(id self, void (*release)(void *))
 		}
 		if (b->label != nil) {
 			objc_release(b->label);
+		}
+		if (b->heap != nil) {
+			heap_give_back(b);
+			objc_release(b->heap);
 		}
 		free(b);
 		*slot = NULL;
@@ -922,8 +961,6 @@ struct buffer_state {
 	struct b2l_mtl_buffer *mb;
 	uint64_t length;
 	unsigned long options;
-	void (^deallocator)(void *, unsigned long);
-	void *nocopy;
 };
 
 static void
@@ -932,10 +969,6 @@ buffer_free(void *p)
 	struct buffer_state *s = p;
 	if (s->mb != NULL) {
 		mtl->buffer_release(s->mb);
-	}
-	if (s->deallocator != NULL) {
-		s->deallocator(s->nocopy, (unsigned long)s->length);
-		Block_release(s->deallocator);
 	}
 }
 
@@ -1007,11 +1040,36 @@ device_new_buffer_bytes(id self, SEL _cmd, const void *bytes, unsigned long leng
  * the GPU copy is made only when the GPU uses the buffer as one; Core
  * Animation's images (a linear texture on each) never are, and their copies
  * held about 200 MB of the GPU's memory when it ran out (buffer_new_shared). */
+/* Round 144: the caller's memory is given back when the last user of the
+ * buffer is gone (buffer_on_release), not with the object: a texture made on
+ * it, or a command buffer in progress, went on reading memory already freed. */
+struct nocopy {
+	void (^deallocator)(void *, unsigned long);
+	void *bytes;
+	unsigned long length;
+};
+
+static void
+nocopy_over(void *context)
+{
+	struct nocopy *n = context;
+	n->deallocator(n->bytes, n->length);
+	Block_release(n->deallocator);
+	free(n);
+}
+
 static id
 device_new_buffer_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, unsigned long options,
     void (^deallocator)(void *, unsigned long))
 {
 	(void)self;
+	if (!gpu_ready("newBufferWithBytesNoCopy:length:options:deallocator:")) {
+		return nil;
+	}
+	struct nocopy *over = deallocator != NULL ? calloc(1, sizeof(*over)) : NULL;
+	if (deallocator != NULL && over == NULL) {
+		return nil;
+	}
 	const bool shared = mtl->version >= 5, lazy = mtl->version >= 6 && bytes != NULL;
 	if (first_time(_cmd)) {
 		say("newBufferWithBytesNoCopy: %s", lazy ? "the caller's memory is the contents; a GPU copy only when the "
@@ -1023,9 +1081,11 @@ device_new_buffer_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, u
 	if (s != NULL && shared && !lazy && bytes != NULL) {
 		mtl->buffer_share(s->mb, bytes);
 	}
-	if (s != NULL && deallocator != NULL) {
-		s->deallocator = Block_copy(deallocator);
-		s->nocopy = bytes;
+	if (s != NULL && over != NULL) {
+		*over = (struct nocopy){ Block_copy(deallocator), bytes, length };
+		mtl->buffer_on_release(s->mb, nocopy_over, over);
+	} else {
+		free(over);
 	}
 	return o;
 }
@@ -2598,6 +2658,7 @@ static void
 handler_queue_make(void)
 {
 	handler_queue = dispatch_queue_create("dev.b2l.metal.completion", NULL);
+	dispatch_queue_set_specific(handler_queue, &handler_queue, &handler_queue, NULL);       /* "am I on it?" */
 }
 
 /* ---- events, fences, heaps, residency sets, binary archives (M2b) ---- */
@@ -2884,8 +2945,48 @@ fence_make(id self, SEL _cmd)
  * its own and the heap counts what it has handed out against its size. */
 struct heap_state {
 	struct base b;
-	unsigned long size, used, options, type;
+	unsigned long size, options, type;
+	_Atomic unsigned long used;
 };
+
+/* `resource` takes `bytes` of the heap, until it goes or is made aliasable. */
+static void
+heap_charge(id heap, id resource, unsigned long bytes)
+{
+	struct heap_state *s = state_of(heap);
+	struct base *b = state_of(resource);
+	if (s != NULL && b != NULL) {
+		b->heap = objc_retain(heap);
+		b->heap_bytes = bytes;
+		s->used += bytes;
+	}
+}
+
+/*
+ * Round 144: once for each resource. What was given out was never given back:
+ * a heap kept for one frame after another (Metal Performance Shaders' own for
+ * its temporary images) was full after a while, and every buffer asked of it
+ * nil from then on.
+ */
+static void
+heap_give_back(struct base *b)
+{
+	struct heap_state *s = state_of(b->heap);
+	const unsigned long bytes = atomic_exchange(&b->heap_bytes, 0);
+	if (s != NULL) {
+		s->used -= bytes;
+	}
+}
+
+static void
+resource_make_aliasable(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct base *b = state_of(self);
+	if (b != NULL && b->heap != nil) {
+		heap_give_back(b);
+	}
+}
 
 static void
 heap_dealloc(id self, SEL _cmd)
@@ -2934,7 +3035,8 @@ heap_available(id self, SEL _cmd, unsigned long alignment)
 	(void)alignment;
 	struct heap_state *s = state_of(self);
 	(void)_cmd;
-	return s != NULL && s->size > s->used ? s->size - s->used : 0;
+	const unsigned long used = s != NULL ? s->used : 0;
+	return s != NULL && s->size > used ? s->size - used : 0;
 }
 
 static id
@@ -2949,7 +3051,7 @@ heap_new_buffer(id self, SEL _cmd, unsigned long length, unsigned long options)
 	}
 	id b = buffer_make(length, NULL, options, "-[MTLHeap newBufferWithLength:options:]");
 	if (b != nil) {
-		s->used += (length + 255) & ~255ul;
+		heap_charge(self, b, (length + 255) & ~255ul);
 	}
 	return b;
 }
@@ -2957,18 +3059,21 @@ heap_new_buffer(id self, SEL _cmd, unsigned long length, unsigned long options)
 static id
 heap_new_buffer_offset(id self, SEL _cmd, unsigned long length, unsigned long options, unsigned long offset)
 {
-	(void)offset;
+	/* Round 144: in a placement heap (type 1) the caller says where, and may put one over another */
+	const struct heap_state *s = state_of(self);
+	if (s != NULL && s->type == 1 && length <= s->size && offset <= s->size - length) {
+		return buffer_make(length, NULL, options, "-[MTLHeap newBufferWithLength:options:offset:]");
+	}
 	return heap_new_buffer(self, _cmd, length, options);
 }
 
 static id
 heap_new_texture(id self, SEL _cmd, id descriptor)
 {
-	struct heap_state *s = state_of(self);
 	id t = device_new_texture(gDevice, _cmd, descriptor);
 	struct texture_state *ts = state_of(t);
-	if (s != NULL && ts != NULL) {
-		s->used += (mtl->texture_allocated_size(ts->mt) + 4095) & ~4095ul;
+	if (ts != NULL) {
+		heap_charge(self, t, (mtl->texture_allocated_size(ts->mt) + 4095) & ~4095ul);
 	}
 	return t;
 }
@@ -3267,6 +3372,7 @@ struct cmdbuf_state {
 	id queue;                       /* retained */
 	struct growing completed, scheduled;    /* handler_t, copied blocks */
 	bool handled;                   /* the completed ones have all been called (handlers_lock) */
+	bool over;                      /* commit is done with it (handlers_lock) */
 	unsigned long status;
 	id error;                       /* retained NSError */
 	bool committed;
@@ -3431,6 +3537,8 @@ static void cmdbuf_show(id self, const struct cmdbuf_state *s);
 
 /* The lists of handlers of every command buffer: any thread may add one. */
 static pthread_mutex_t handlers_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t handlers_cond = PTHREAD_COND_INITIALIZER;         /* a command buffer over, or handled */
+static unsigned handlers_waiting;                                       /* threads in cmdbuf_wait_for */
 
 /* The I-th completed handler of S; NULL once there is none left, and from then on nobody will look again. */
 static handler_t
@@ -3441,6 +3549,17 @@ cmdbuf_next_completed(struct cmdbuf_state *s, unsigned i)
 	s->handled = handler == NULL;
 	pthread_mutex_unlock(&handlers_lock);
 	return handler;
+}
+
+/* A command buffer is over, or its handlers have been called: whoever waits for it looks again. */
+static void
+cmdbuf_tell(void)
+{
+	pthread_mutex_lock(&handlers_lock);
+	if (handlers_waiting != 0) {
+		pthread_cond_broadcast(&handlers_cond);
+	}
+	pthread_mutex_unlock(&handlers_lock);
 }
 
 /* On the completion queue: the drawables, the handlers, then the reference
@@ -3461,6 +3580,7 @@ cmdbuf_handlers(void *context)
 	for (unsigned i = 0; s != NULL && (handler = cmdbuf_next_completed(s, i)) != NULL; i++) {
 		handler(self);
 	}
+	cmdbuf_tell();
 	objc_autoreleasePoolPop(pool);
 	objc_release(self);
 }
@@ -3516,7 +3636,8 @@ cmdbuf_commit(id self, SEL _cmd)
 	watch_dump(s, "at commit");
 	uint64_t gpu_us = 0;
 	char why[192] = "";
-	double start = CFAbsoluteTimeGetCurrent();
+	/* Round 144: the host's clock (CACurrentMediaTime), which Metal's times are in, not the calendar's */
+	const double start = (double)now_us() / 1e6;
 	int result = mtl->cmdbuf_execute(s->mc, &gpu_us, why, sizeof(why));
 	s->gpu_start = start;
 	s->gpu_end = start + (double)gpu_us / 1e6;
@@ -3566,6 +3687,10 @@ cmdbuf_commit(id self, SEL _cmd)
 	for (unsigned i = 0; i < s->signals.count; i++) {
 		event_signal(signals[i].event, signals[i].value);
 	}
+	pthread_mutex_lock(&handlers_lock);
+	s->over = true;
+	pthread_mutex_unlock(&handlers_lock);
+	cmdbuf_tell();
 	pthread_once(&handler_once, handler_queue_make);
 	dispatch_async_f(handler_queue, objc_retain(self), cmdbuf_handlers);
 }
@@ -3820,15 +3945,76 @@ cmdbuf_enqueue(id self, SEL _cmd)
 	}
 }
 
-/* The GPU's work is done when commit returns (B2LMali runs each job to its
- * end), so there is nothing to wait for. */
+/* Until *flag of a command buffer is set, `us` at most; false: it was not. */
+static bool
+cmdbuf_wait_for(const bool *flag, uint64_t us)
+{
+	const uint64_t until = now_us() + us;
+	pthread_mutex_lock(&handlers_lock);
+	handlers_waiting++;
+	for (uint64_t now; !*flag && (now = now_us()) < until;) {
+		const struct timespec left = { (time_t)((until - now) / 1000000), (long)((until - now) % 1000000 * 1000) };
+		pthread_cond_timedwait_relative_np(&handlers_cond, &handlers_lock, &left);
+	}
+	handlers_waiting--;
+	const bool set = *flag;
+	pthread_mutex_unlock(&handlers_lock);
+	return set;
+}
+
+/*
+ * -waitUntilScheduled, -waitUntilCompleted. The GPU's work is done when commit
+ * returns, so the thread that committed has nothing to wait for but the
+ * handlers. Round 144: another thread has: it went on, and read the result,
+ * with the commit still in progress on the first one. And Metal comes back
+ * from -waitUntilCompleted after the completed handlers, which often keep what
+ * the waiting thread takes next.
+ *
+ * All handlers are called on one queue here, Metal has one for each command
+ * queue: a handler that waits for another buffer's would wait for itself, so
+ * on that queue only the work is waited for; and a wait that came to nothing
+ * once is not tried again in this process.
+ */
+static bool
+cmdbuf_wait_over(id self)
+{
+	struct cmdbuf_state *s = state_of(self);
+	if (s == NULL || !s->committed) {
+		if (s != NULL && first_time(S("waitUntilCompleted before commit"))) {
+			say("waitUntilCompleted on a command buffer not committed");
+		}
+		return false;
+	}
+	if (!cmdbuf_wait_for(&s->over, 10000000)) {
+		say("a command buffer waited for, not over after 10 s");
+		return false;
+	}
+	return true;
+}
+
+static void
+cmdbuf_wait_scheduled(id self, SEL _cmd)
+{
+	(void)_cmd;
+	cmdbuf_wait_over(self);
+}
+
 static void
 cmdbuf_wait(id self, SEL _cmd)
 {
 	(void)_cmd;
+	static bool never;
+	if (!cmdbuf_wait_over(self) || __atomic_load_n(&never, __ATOMIC_RELAXED) ||
+	    dispatch_get_specific(&handler_queue) != NULL) {
+		return;
+	}
 	struct cmdbuf_state *s = state_of(self);
-	if (s != NULL && !s->committed && first_time(S("waitUntilCompleted before commit"))) {
-		say("waitUntilCompleted on a command buffer not committed");
+	pthread_mutex_lock(&handlers_lock);
+	const bool any = s->completed.count != 0;
+	pthread_mutex_unlock(&handlers_lock);
+	if (any && !cmdbuf_wait_for(&s->handled, 1000000)) {
+		__atomic_store_n(&never, true, __ATOMIC_RELAXED);
+		say("waitUntilCompleted: the completed handlers did not end in 1 s; not waited for from now on");
 	}
 }
 
@@ -6076,7 +6262,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("newTextureWithDescriptor:offset:bytesPerRow:"), (IMP)buffer_new_texture, "@@:@QQ");
 		class_addMethod(c, S("setPurgeableState:"), (IMP)object_non_volatile, "Q@:Q");
 		class_addMethod(c, S("isAliasable"), (IMP)object_no, "B@:");
-		class_addMethod(c, S("makeAliasable"), (IMP)object_nothing, "v@:");
+		class_addMethod(c, S("makeAliasable"), (IMP)resource_make_aliasable, "v@:");
 		class_addMethod(c, S("heap"), (IMP)object_nil, "@@:");
 		class_addMethod(c, S("removeAllDebugMarkers"), (IMP)object_nothing, "v@:");
 		objc_registerClassPair(c);
@@ -6110,7 +6296,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("allowGPUOptimizedContents"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("isShareable"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("isAliasable"), (IMP)object_no, "B@:");
-		class_addMethod(c, S("makeAliasable"), (IMP)object_nothing, "v@:");
+		class_addMethod(c, S("makeAliasable"), (IMP)resource_make_aliasable, "v@:");
 		class_addMethod(c, S("parentTexture"), (IMP)texture_parent, "@@:");
 		class_addMethod(c, S("parentRelativeLevel"), (IMP)texture_parent_level, "Q@:");
 		class_addMethod(c, S("parentRelativeSlice"), (IMP)texture_parent_slice, "Q@:");
@@ -6473,7 +6659,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("commitAndWaitUntilSubmitted"), (IMP)cmdbuf_commit, "v@:");
 		class_addMethod(c, S("enqueue"), (IMP)cmdbuf_enqueue, "v@:");
 		class_addMethod(c, S("waitUntilCompleted"), (IMP)cmdbuf_wait, "v@:");
-		class_addMethod(c, S("waitUntilScheduled"), (IMP)cmdbuf_wait, "v@:");
+		class_addMethod(c, S("waitUntilScheduled"), (IMP)cmdbuf_wait_scheduled, "v@:");
 		class_addMethod(c, S("addCompletedHandler:"), (IMP)cmdbuf_add_completed, "v@:@?");
 		class_addMethod(c, S("__waitUntilCompletedAsync:"), (IMP)cmdbuf_when_completed, "v@:@?");
 		class_addMethod(c, S("setResponsibleTaskIDs:count:"), (IMP)object_ignore_pointer_count, "v@:r^IQ");

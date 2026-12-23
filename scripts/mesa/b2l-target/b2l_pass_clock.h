@@ -11,6 +11,11 @@
  * at the end of each of its render passes instead and takes the time. The
  * same work in more waits, and nothing at all once the last table is said.
  *
+ * Round 144: that was so to the end of boot 150 (57 tables of the 60), a frame
+ * now and then that waited at each of its passes with nothing encoded
+ * meanwhile. After the first tables, one command buffer in ten seconds is
+ * enough to say what changed.
+ *
  * What is kept of a timed pass: its size, samples and the bits a pixel of its
  * colours takes together (what the tile memory must hold); how many of its
  * colour attachments kept what was there (a load: the old contents are drawn
@@ -42,6 +47,8 @@
 #include <string.h>
 
 #define B2L_PASS_CLOCK_EVERY    16u             /* one command buffer in so many is timed */
+#define B2L_PASS_CLOCK_OFTEN    4u              /* for the first so many tables; after them ... */
+#define B2L_PASS_CLOCK_REST_US  10000000ull     /* ... one in this time */
 #define B2L_PASS_CLOCK_TABLE    128u            /* timed passes that make a table ... */
 #define B2L_PASS_CLOCK_FEW      16u             /* ... or so many, when the first of them is ... */
 #define B2L_PASS_CLOCK_OLD_US   20000000ull     /* ... this old */
@@ -86,6 +93,7 @@ struct b2l_pass_clock {
 	uint64_t gpu_us, between_us, encode_us, first_us;
 	/* since the start */
 	uint32_t seen, tables, longs;
+	uint64_t picked_us;
 };
 
 static inline unsigned
@@ -103,12 +111,14 @@ b2l_pass_clock_name(char to[B2L_PASS_CLOCK_NAME], const char *from)
 
 /* A command buffer arrives: is it one of the timed ones? */
 static inline bool
-b2l_pass_clock_pick(struct b2l_pass_clock *c)
+b2l_pass_clock_pick(struct b2l_pass_clock *c, uint64_t now_us)
 {
-	if (c->tables >= B2L_PASS_CLOCK_TABLES) {
+	if (c->tables >= B2L_PASS_CLOCK_TABLES || (c->tables >= B2L_PASS_CLOCK_OFTEN &&
+	    now_us - c->picked_us < B2L_PASS_CLOCK_REST_US) || c->seen++ % B2L_PASS_CLOCK_EVERY != B2L_PASS_CLOCK_EVERY - 1) {
 		return false;
 	}
-	return c->seen++ % B2L_PASS_CLOCK_EVERY == B2L_PASS_CLOCK_EVERY - 1;
+	c->picked_us = now_us;
+	return true;
 }
 
 static inline void

@@ -36,7 +36,7 @@ int main(void)
 	char line[B2L_PASS_CLOCK_LINE];
 	/* one command buffer in sixteen, the sixteenth */
 	unsigned picked = 0;
-	for (unsigned i = 0; i < 160; i++) { const bool on = b2l_pass_clock_pick(&c); picked += on; assert(on == (i % 16 == 15)); }
+	for (unsigned i = 0; i < 160; i++) { const bool on = b2l_pass_clock_pick(&c, i); picked += on; assert(on == (i % 16 == 15)); }
 	assert(picked == 10);
 	/* sizes, as the kernel's */
 	assert(b2l_pass_clock_size(1179, 2556) == B2L_PASS_CLOCK_PANEL && b2l_pass_clock_size(1000, 2999) == B2L_PASS_CLOCK_MEDIUM);
@@ -146,11 +146,21 @@ int main(void)
 	/* after the sixtieth table nothing is picked any more */
 	c.seen = 15;
 	for (unsigned t = c.tables; t < B2L_PASS_CLOCK_TABLES; t++) {
-		assert(b2l_pass_clock_pick(&c));
+		assert(b2l_pass_clock_pick(&c, (t + 1) * B2L_PASS_CLOCK_REST_US));
 		c.seen = 15;
 		b2l_pass_clock_table_done(&c);
 	}
-	for (unsigned i = 0; i < 64; i++) assert(!b2l_pass_clock_pick(&c));
+	for (unsigned i = 0; i < 64; i++) assert(!b2l_pass_clock_pick(&c, UINT64_MAX));
+	/* round 144: after the first tables, not a frame in sixteen for the rest of the day: 60 command buffers a second
+	 * for ten minutes, one in ten seconds picked (and the few that make up sixteen) */
+	static struct b2l_pass_clock r;
+	picked = 0;
+	for (r.tables = B2L_PASS_CLOCK_OFTEN - 1; picked < 100;) picked += b2l_pass_clock_pick(&r, 1000);
+	assert(r.seen == 1600);
+	r.tables++;
+	picked = 0;
+	for (unsigned i = 0; i < 36000; i++) picked += b2l_pass_clock_pick(&r, 1000 + i * 16667ull);
+	assert(picked >= 55 && picked <= 60);
 	printf("pass clock: picking, a pass's functions, the long pass's line, the table and its end PASS\n");
 	return 0;
 }
@@ -158,7 +168,7 @@ int main(void)
 mtl = (ROOT / "scripts/mesa/b2l-target/b2l_mtl.c").read_text()
 execute = mtl[mtl.index("\ncmdbuf_execute(struct b2l_mtl_cmdbuf *cb"):mtl.index("\ncmdbuf_release(struct b2l_mtl_cmdbuf *cb")]
 assert '#include "b2l_pass_clock.h"' in mtl
-assert "timing.on = b2l_pass_clock_pick(&pass_clock);" in execute
+assert "timing.on = b2l_pass_clock_pick(&pass_clock, now_us());" in execute
 # the wait before a pass comes before its clears, the pass's own wait after its resolves
 begin = execute.index("case OP_PASS_BEGIN:")
 assert execute.index("pass_timing_before(dev, &timing);", begin) < execute.index("exec_pass_begin(cb, st,", begin) \

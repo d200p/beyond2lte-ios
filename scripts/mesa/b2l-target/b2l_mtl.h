@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 11     /* 11: what argument buffers hold */
+#define B2L_MTL_API_VERSION 12     /* 11: what argument buffers hold; 12: buffer_on_release */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -406,6 +406,11 @@ struct b2l_mtl_api {
 	int32_t (*function_argument_buffer)(struct b2l_mtl_function *function, uint32_t buffer, const uint32_t *path,
 	    uint32_t steps, struct b2l_mtl_argument_member *members, uint32_t max, uint32_t *size, char *why,
 	    size_t why_size);
+
+	/* Version 12 (round 144). `over(context)` once, when nothing here looks at
+	 * the buffer's memory any more: neither the buffer, nor a texture on it,
+	 * nor a command buffer that uses either. Called with no lock held. */
+	void (*buffer_on_release)(struct b2l_mtl_buffer *buffer, void (*over)(void *context), void *context);
 };
 
 /* The table, or NULL if this library does not have that version. */

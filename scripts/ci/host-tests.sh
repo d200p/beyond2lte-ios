@@ -153,6 +153,9 @@ python3 tests/test_camera_model.py
 python3 tests/test_camera_slot.py
 python3 tests/test_camera_driver.py
 python3 tests/test_camera_isp.py
+python3 tests/test_metal_objects.py
+python3 tests/test_metal_wait.py
+python3 tests/test_shared_buffer.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?
