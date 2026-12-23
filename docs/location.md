@@ -10,8 +10,10 @@ phone yet**.
 
 ### What stopped it
 
-`locationd` ran for the whole of boot 150 with one pid, Location Services were
-on, and it never asked for a scan. Its log says why:
+`locationd` ran for the whole of boot 150 with one pid and Location Services
+were on. Two things stood in the way, and its log shows both.
+
+**No provider.** Eight times:
 
     @ClxWifi, supported, 0
     @ClxCell, supported, 0
@@ -29,6 +31,33 @@ registry on purpose, because backboardd ends when MobileGestalt knows the model
   more until the next boot, and is as it was. (Scion sees it end up to three
   times at the start of a boot on its phones, then run for hours.)
 
+**A scan asked too early.** It did ask for one scan in that boot, for another
+of its clients (the guess of which place this is), 42.6 s after the kernel's
+start, and got an error in the same millisecond:
+
+    WifiScan, enqueue, placeinference, Normal, lowpri, 0, passive, 0, pending, 1
+    WifiScan, execute, placeinference, Normal, flags, nda, n, 1, error, -3902
+
+wifid's log of that millisecond says whose error it is: it took the request,
+asked the kernel which channels the radio has (`APPLE80211_IOC_HW_SUPPORTED_CHANNELS`),
+was told error 6, and gave up ("Device failed to return supported channels").
+en0 is there from before launchd, but the radio behind it is brought up late on
+purpose: until then the driver has no channels to name. In boot 150 it was given
+to iOS at 61.1 s (between 51.7 and 62.2 s in the boots 142 to 150); at that
+moment wifid notes "Updated supported channels", its own scans went through from
+then on, and at 730 s locationd took two networks out of one of them with no
+error and none too old.
+
+- Nothing is changed for this. The error is true, and naming the channels
+  earlier would only move the refusal to the scan itself.
+- It passes: by its code locationd keeps no pause after a refusal of this kind
+  (it does, 10 s, only after a scan that began and ended in error 6), so the
+  next ask of any client goes straight to wifid.
+- So **the same line before the radio is iOS's is expected** in the next boots
+  too, more than once now that the provider runs. After it, it is a third
+  obstacle, and the place to look is the scan's way, not the product's number.
+  A scan of locationd's own with the radio up has not been seen yet.
+
 The list a scan gives iOS has what a position needs: address, channel, signal
 and age of every network. The question to Apple's servers needs no account.
 
@@ -42,6 +71,12 @@ frames (`bsd/net/b2l_wifi_air.h` has the rules):
 - not in the first seconds of a link, not while frames pass, not two close to
   one another; a network not heard any more leaves the list by its age;
 - a link lost within 10 s of such a scan, twice, ends them until the next boot;
+- a leave, another network or power off goes first: a scan under way is called
+  off, one not begun is taken back;
+- asked for while the link is ending (iOS sees en0's link go down up to two
+  seconds before the firmware has left the network), it waits for that end and
+  is then a scan like any other. In that time a join of the same network is a
+  real one too: before, it was answered "joined";
 - CarPlay gains by it as well: it looks for the car's network while the phone
   is still on the one of home.
 
@@ -157,8 +192,12 @@ In the kernel's log:
 
 In iOS's log:
 
-- `@ClxWifi, supported, 1` where it was 0; `WifiScan, execute` and then
-  answers of the location servers; a `#gpsd,status` line with `device_init,0`;
+- `@ClxWifi, supported, 1` where it was 0; a `#gpsd,status` line with
+  `device_init,0`;
+- `WifiScan, execute, ... error, 0`, then `WifiScan, addAps, ... returned, N`
+  and answers of the location servers. **`error, -3902`** is expected before the
+  kernel's line `the radio takes iOS's requests now` (about a minute after the
+  start) and not after it: then look at wifid's lines of the same millisecond;
 - `b2l-gnss`: `in the place of gpsd: ...`, `locationd is connected`, each
   START and STOP with its answer; with a receiver, a line of counts a minute;
 - the pid of locationd, the same from the first minutes on.
@@ -173,6 +212,8 @@ on the driver of the hub, against the made-up hub of `tests/ssp`, with twelve
 broken variants), `test_gnss_slot.py`, `test_gnss_service.py` (the service's
 words read back, its answers, and the receiver's start against a made-up
 baseband); `test_exec_devices.py` and `test-lwcr.py` for the library's way in.
+The scans with a network joined, and the ones asked for as its link ends:
+`test_wifi_sta.py` (the station side), `test_wifi_gen1.py` (the radio's).
 
 ## Not here
 

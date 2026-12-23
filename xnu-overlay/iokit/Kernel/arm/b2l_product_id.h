@@ -9,8 +9,9 @@
  *
  *   audiomxd    its VirtualAudio picks the routes by it (docs/audio-bringup.md);
  *   locationd   its table of what a model can do is by product. With no product the table's row is the first one,
- *               all zero, and the phone "supports" neither Wi-Fi nor any other source: locationd runs, asks for no
- *               scan and never has a position (docs/location.md; boot 150's log: "@ClxWifi, supported, 0").
+ *               all zero, and the phone "supports" neither Wi-Fi nor any other source: locationd runs, its sources of a
+ *               position ask for no scan and it never has one (docs/location.md; boot 150's log: "@ClxWifi,
+ *               supported, 0").
  *
  * backboardd must never have it: it ends there (ios-b1lte's build 0275).
  *
