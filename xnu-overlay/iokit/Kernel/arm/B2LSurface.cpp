@@ -762,6 +762,7 @@ public:
 	uint64_t           options, number;
 	uint32_t           page, slot;
 
+	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
 };
 

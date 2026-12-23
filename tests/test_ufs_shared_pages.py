@@ -6,6 +6,10 @@ The BSD adapter's own code (b2l_ufs_disk.c) runs with real threads against a sma
 list: it can be mapped once at a time, a second mapping is refused, a range is mapped by one thread after the other,
 and the pages of a transaction are given back as soon as its last request is over. Pages given back while they are
 mapped stop the kernel (boot 144, pmap_assert_free).
+
+Who waits here sleeps.  Until round 143 it asked again and again for the processor (sched_yield), and beside a
+compilation on a machine with few of them each of those turns was somebody else's: 4 seconds became 28, then more than
+the minute it was given.
 """
 import os
 from pathlib import Path
@@ -29,11 +33,11 @@ PRE = r'''
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -118,7 +122,7 @@ buf_map_range(struct buf *b, caddr_t *out)
 	while (p->owner) {
 		assert(p->owner != b);
 		pthread_mutex_unlock(&p->lock);
-		sched_yield();
+		usleep(50);
 		pthread_mutex_lock(&p->lock);
 	}
 	p->owner = b;
@@ -180,9 +184,7 @@ b2l_io(struct b2l_ufs_reader *r, uint64_t base, uint64_t size, uint64_t offset, 
 	unsigned most = __atomic_load_n(&side_most, __ATOMIC_SEQ_CST);
 	while (now > most && !__atomic_compare_exchange_n(&side_most, &most, now, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
 	}
-	for (unsigned i = 0; i < 200; i++) {
-		sched_yield();
-	}
+	usleep(200);                    /* the disk's time: the other threads go on */
 	for (size_t i = 0; i < count; i++) {
 		if (write) {
 			assert(((uint8_t *)data)[i] == stored(base + offset + i));
@@ -217,7 +219,7 @@ static pthread_mutex_t b2l_io_lock = PTHREAD_MUTEX_INITIALIZER;
 #define lck_mtx_lock pthread_mutex_lock
 #define lck_mtx_unlock pthread_mutex_unlock
 #define lck_mtx_sleep(l, how, event, interruptible) \
-	((void)(event), pthread_mutex_unlock(l), sched_yield(), pthread_mutex_lock(l))
+	((void)(event), pthread_mutex_unlock(l), usleep(50), pthread_mutex_lock(l))
 static void thread_wakeup_one(event_t e) { (void)e; }
 static int set_vm_privilege(int on) { return on; }
 static int b2l_ufs_transport_queued(void) { return 1; }
@@ -259,7 +261,7 @@ one_list(int write, uint64_t disk)
 		b2l_strategy(&b[i]);
 	}
 	while (__atomic_load_n(&over, __ATOMIC_SEQ_CST) < PIECES) {
-		sched_yield();
+		usleep(50);
 	}
 	for (unsigned i = 0; i < PIECES; i++) {
 		assert(b[i].done && !b[i].error && !b[i].resid);
@@ -331,7 +333,7 @@ def build_and_run(text, folder, name):
     sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
     subprocess.run(shlex.split(os.environ.get("CC", "cc")) + ["-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                    *sanitize, str(source), "-o", str(binary), "-lpthread"], check=True)
-    return subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+    return subprocess.run([str(binary)], capture_output=True, text=True, timeout=600)
 
 
 def main():

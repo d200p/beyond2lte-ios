@@ -675,7 +675,9 @@ def main():
         path.write_text(source, encoding='utf-8')
         subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
                        '-Wno-unused-function', '-Wno-unused-variable', '-fsanitize=address,undefined', '-pthread', str(path), '-o', str(binary)], check=True)
-        subprocess.run([str(binary)], check=True, timeout=600)
+        # Only against one that hangs: fourteen threads take turns here, and beside a compilation on GitHub's Macs the
+        # same test took 198 s, 228 s, 413 s and more than 600 s.
+        subprocess.run([str(binary)], check=True, timeout=2400)
 
 
 if __name__ == '__main__':

@@ -18,6 +18,8 @@ run_one() {
 export -f run_one
 # The longest ones first.
 xargs -P "${TEST_JOBS:-2}" -I{} bash -c 'run_one "$0" "$1"' "$logs" {} <<'TESTS'
+python3 tests/test_mfc_session.py
+python3 tests/test_ufs_queue.py
 python3 tests/test_wifi_gen1.py
 python3 tests/test_wifi_diagnostics.py
 bash scripts/test-native-cache.sh
@@ -96,7 +98,6 @@ python3 tests/test_narrow_varyings.py
 python3 tests/test_gic_spi.py
 python3 tests/test_mali_irq.py
 python3 tests/test_mali_core.py
-python3 tests/test_mfc_session.py
 python3 tests/test_mfc_driver.py
 python3 tests/test_mfc_slot.py
 python3 tests/test_haptic.py
@@ -115,7 +116,6 @@ python3 tests/test_framebuffer_swap.py
 python3 tests/test_touch_inset.py
 python3 tests/test_touch_still.py
 python3 tests/test_touch_pace.py
-python3 tests/test_ufs_queue.py
 python3 tests/test_ufs_shared_pages.py
 python3 tests/test_apfs_volume.py
 python3 tests/test_unpack.py
