@@ -11,6 +11,8 @@ root = pathlib.Path(__file__).resolve().parents[1]
 arm = root / 'xnu-overlay/iokit/Kernel/arm'
 source = (arm / 'B2LTorch.cpp').read_text(encoding='utf-8')
 code = source[source.index('void\nB2LTorch::dark()'):source.index('bool\nB2LTorch::start(')]
+cameras = code.index('/* 0: done; anything else: the chip did not answer')         # (the cameras' way to the same chip: its own test)
+code = code[:cameras] + code[code.index('void\nB2LTorch::fire('):]
 ask = [l for l in source.split('\n') if l.startswith(('\tIOReturn ask(', '\tstatic IOReturn asked('))]
 body = r'''
 #include <cassert>
