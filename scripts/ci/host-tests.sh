@@ -146,6 +146,9 @@ python3 tests/test_sensor_service.py
 python3 tests/test_motion_types.py
 python3 tests/test_product_id.py
 python3 tests/test_wifi_air.py
+python3 tests/test_gnss_pipe.py
+python3 tests/test_gnss_slot.py
+python3 tests/test_gnss_service.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?

@@ -1,0 +1,13 @@
+The stand-in for Apple's gpsd (docs/location.md), built by scripts/build-gpu-library.py as b2l-gnss.dylib and given to
+/usr/libexec/gpsd by the kernel (xnu-overlay/bsd/kern/b2l_exec_devices.h).
+
+From Scion-Project/scion-kernel at 87eb1fbed (December 2026):
+  gpsd_wire.c|h, nmea_fix.c|h, gnss_report.h   tools/ios27/gnss/, MIT-0
+  gnss_receiver.c|h                            after tools/ios27/gnss/gnss_bringup.c and receiver_s9.c, MIT-0
+  b2l-gnss.c                                   its service after tools/ios27/gnss/scion-gnssd.c, MIT-0
+  gnss_chip.c|h                                userland/src/, MIT, Copyright (c) 2025-2026 the HakiOS authors
+                                               (LICENSE.MIT.txt in this folder)
+Each file says what this tree changed. gnss_service.h is this tree's own (BSD-2-Clause).
+
+No firmware is here: the receiver's own software comes from the owner's phone, through the kernel's slot
+(scripts/attach-gnss-esw.py).

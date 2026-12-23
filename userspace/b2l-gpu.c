@@ -2124,6 +2124,36 @@ boot_arg_present(const char *token)
 	return 0;
 }
 
+/*
+ * S10, round 144: locationd has two clients for the satellite service
+ * com.apple.gpsd, and picks one when it starts by its own setting
+ * UseLegacyLibXpc. The older one speaks what our service in the place of gpsd
+ * answers (userspace/gnss27/b2l-gnss.c). Written once, for the next start of
+ * locationd; taken away again with the service (b2l_gnss_ios=0). The switch of
+ * Location Services itself is the owner's, in Settings, and is not touched.
+ */
+static void
+location_client(void)
+{
+	CFStringRef domain = CFSTR("com.apple.locationd");
+	CFStringRef key = CFSTR("UseLegacyLibXpc");
+	CFStringRef user = CFSTR("mobile");
+	int wanted = boot_arg_present("b2l_gnss_ios=0") ? -1 : 1;
+	CFPropertyListRef value = CFPreferencesCopyValue(key, domain, user, kCFPreferencesAnyHost);
+	int before = value == NULL ? -1 : CFGetTypeID(value) == CFBooleanGetTypeID() ? CFBooleanGetValue(value) : -2;
+
+	if (value != NULL) {
+		CFRelease(value);
+	}
+	if (before == wanted) {
+		log_line("location: UseLegacyLibXpc is %d (-1 unset), as wanted", before);
+		return;
+	}
+	CFPreferencesSetValue(key, wanted == 1 ? kCFBooleanTrue : NULL, domain, user, kCFPreferencesAnyHost);
+	Boolean synced = CFPreferencesSynchronize(domain, user, kCFPreferencesAnyHost);
+	log_line("location: UseLegacyLibXpc was %d (-1 unset), now %d for locationd's next start: synchronize=%d", before, wanted, (int)synced);
+}
+
 /* "<job> <phase>" (b2l_mtl_sweep.c): the job, and the phase in *phase when
  * asked for (a AIR, p preprocess, b Bifrost, - between jobs). */
 static long
@@ -3490,6 +3520,7 @@ start_thread(void *unused)
 	}
 	keyboard_dictation_languages();
 	keyboard_dictation_off();
+	location_client();
 	if (!B2L_GPU_HOOKS) {
 		/* S10: only the GPU client the kernel's screen copy needs (B2LMali runs
 		 * its runtime while a client is open); Core Animation stays untouched. */

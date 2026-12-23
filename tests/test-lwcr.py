@@ -136,6 +136,7 @@ static int bt_ready,cam_ready;int b2l_bt_tool_is_ready(void);int b2l_bt_tool_is_
 int b2l_cam_is_ready(void);int b2l_cam_is_ready(void){return cam_ready;}
 static int vtenc_ready;int b2l_vtenc_is_ready(void);int b2l_vtenc_is_ready(void){return vtenc_ready;}
 static int tells;int b2l_shub_tells_locationd(void);int b2l_shub_tells_locationd(void){return tells;}
+static int gnss_ready;int b2l_gnss_is_ready(void);int b2l_gnss_is_ready(void){return gnss_ready;}
 static vnode_t proc_getexecutablevnode(proc_t p){(void)p;if(!exe_path)return NULLVP;vnode_refs++;return (vnode_t)&vnode_refs;}
 static int vn_getpath(vnode_t v,char *path,int *length){(void)v;if((int)strlen(exe_path)>=*length)return 63;strcpy(path,exe_path);return 0;}
 static int vnode_put(vnode_t v){(void)v;vnode_refs--;return 0;}
@@ -301,6 +302,12 @@ int main(void){
   exe_path="/usr/libexec/videocodecd";assert(POLICY()==1&&!vnode_refs);
   exe_path="/usr/libexec/locationd";process.setugid=true;assert(POLICY()==0);process.setugid=false;
   exe_path=NULL;tells=0;kbd_ready=0;
+  /* Round 144, gpsd: as videocodecd. */
+  exe_path="/usr/libexec/gpsd";assert(POLICY()==1&&!vnode_refs);
+  vtenc_ready=1;assert(POLICY()==1&&!vnode_refs);vtenc_ready=0;
+  gnss_ready=1;assert(POLICY()==(1|2|32)&&!vnode_refs);
+  exe_path="/usr/libexec/videocodecd";assert(POLICY()==1);
+  exe_path="/usr/libexec/gpsd";process.setugid=true;assert(POLICY()==0);process.setugid=false;gnss_ready=0;
   reset(fixture0,sizeof(fixture0));in[1]=0;memcpy(memory+0x1000,in,16);assert(b2l_amfi_constraint_syscall(&process,90,0x1000)==EINVAL&&!writes);
   reset(fixture0,sizeof(fixture0));in[1]=UINT64_MAX;memcpy(memory+0x1000,in,16);assert(b2l_amfi_constraint_syscall(&process,90,0x1000)==EFAULT);
   reset(fixture0,sizeof(fixture0));fail_read=1;assert(b2l_amfi_constraint_syscall(&process,90,0x1000)==EFAULT&&!writes);

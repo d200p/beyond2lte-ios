@@ -11,6 +11,7 @@ enum {
 	B2L_DEVICE_CAMERA,       /* cameracaptured: the camera device and the flashlight */
 	B2L_DEVICE_VIDEOCODEC,   /* round 130: videocodecd, told of iOS's software HEVC encoder (userspace/b2l-vtenc.c) */
 	B2L_DEVICE_LOCATION,     /* round 144: locationd, told of the motion sensors (userspace/b2l-motion.h) */
+	B2L_DEVICE_GPSD,         /* round 144: locationd's satellite service: our stand-in in its place (userspace/gnss27) */
 };
 static inline int
 b2l_device_path(const char *path)
@@ -20,6 +21,7 @@ b2l_device_path(const char *path)
 	if (!strcmp(path, "/usr/libexec/cameracaptured")) return B2L_DEVICE_CAMERA;
 	if (!strcmp(path, "/usr/libexec/videocodecd")) return B2L_DEVICE_VIDEOCODEC;
 	if (!strcmp(path, "/usr/libexec/locationd")) return B2L_DEVICE_LOCATION;
+	if (!strcmp(path, "/usr/libexec/gpsd")) return B2L_DEVICE_GPSD;
 	return B2L_DEVICE_NONE;
 }
 
