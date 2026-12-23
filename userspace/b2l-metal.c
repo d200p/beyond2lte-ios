@@ -69,6 +69,7 @@
 #include "b2l_mtl.h"
 #include "b2l_arg_layout.h"
 #include "b2l_say_limit.h"
+#include "b2l_texture_source.h"
 
 typedef mach_port_t io_object_t, io_service_t, io_connect_t;
 extern const mach_port_t kIOMainPortDefault;
@@ -329,7 +330,10 @@ shown_to_this_process(int level)
 	/* Boot 123: the wallpapers. Each is an extension that draws itself, and the
 	 * one in use was started again every second, ending each time on the nil it
 	 * got: a constant load on the phone, and no wallpaper. */
-	if (level >= 2 && name != NULL && strstr(name, "Poster") != NULL && strcmp(name, "PosterBoard") != 0) {
+	/* Boot 150: PosterBoard too, which was left out: it draws the preview of the
+	 * home screen with a CARenderer on the queue of the device it asks for, and
+	 * ended on the nil the first time a wallpaper was chosen. */
+	if (level >= 2 && name != NULL && strstr(name, "Poster") != NULL) {
 		say("M3: %s shown the device too, for the wallpaper (b2l_metal=%d)", name, level);
 		return true;
 	}
@@ -1609,13 +1613,14 @@ texture_memory_level(const struct texture_memory *m, uint32_t level, uint64_t *r
 }
 
 /* The blocks of a region between texture memory and rows of the caller's. What
- * falls outside the level is left alone. */
+ * falls outside the level is left alone. Without memory to read from, the rows
+ * are set to zero: no ASTC block is that, so a decoder refuses the picture. */
 static void
 texture_memory_copy(const struct texture_memory *m, uint32_t level, uint64_t x, uint64_t y, uint64_t width,
     uint64_t height, uint8_t *memory, uint8_t *linear, uint64_t bytes_per_row, bool into_memory)
 {
 	uint64_t row = 0, rows = 0;
-	if (level >= m->levels || memory == NULL || linear == NULL) {
+	if (level >= m->levels || (memory == NULL && into_memory) || linear == NULL) {
 		return;
 	}
 	const uint64_t at = texture_memory_level(m, level, &row, &rows);
@@ -1628,7 +1633,12 @@ texture_memory_copy(const struct texture_memory *m, uint32_t level, uint64_t x, 
 	length = length < row - x0 ? length : row - x0;
 	count = count < rows - y0 ? count : rows - y0;
 	for (uint64_t i = 0; i < count; i++) {
-		uint8_t *ours = memory + at + (y0 + i) * row + x0, *theirs = linear + i * bytes_per_row;
+		uint8_t *theirs = linear + i * bytes_per_row;
+		if (memory == NULL) {
+			memset(theirs, 0, (size_t)length);
+			continue;
+		}
+		uint8_t *ours = memory + at + (y0 + i) * row + x0;
 		memcpy(into_memory ? ours : theirs, into_memory ? theirs : ours, (size_t)length);
 	}
 }
@@ -1746,6 +1756,26 @@ layout_from_linear(id self, SEL _cmd, const void *bytes, unsigned long offset, u
 	}
 }
 
+/* This process's map, for b2l_texture_source.h. */
+static int
+map_entry(uint64_t address, struct b2l_map_entry *entry)
+{
+	vm_address_t start = (vm_address_t)address;
+	vm_size_t size = 0;
+	vm_region_basic_info_data_64_t info;
+	mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t object = MACH_PORT_NULL;
+	const kern_return_t kr = vm_region_64(mach_task_self(), &start, &size, VM_REGION_BASIC_INFO_64,
+	    (vm_region_info_t)&info, &count, &object);
+	if (kr != KERN_SUCCESS) {
+		return kr == KERN_INVALID_ADDRESS ? 0 : -1;
+	}
+	*entry = (struct b2l_map_entry){ start, size, info.offset, (info.protection & VM_PROT_READ) != 0 };
+	return 1;
+}
+
+/* Boot 150: the memory comes without a length, and may be a file that holds no
+ * picture (b2l_texture_source.h). What is not all there is not read. */
 static void
 layout_to_linear(id self, SEL _cmd, const void *memory, unsigned long slice, unsigned long level, mtl_region region,
     void *bytes, unsigned long offset, unsigned long bytes_per_row, unsigned long bytes_per_image)
@@ -1753,7 +1783,16 @@ layout_to_linear(id self, SEL _cmd, const void *memory, unsigned long slice, uns
 	(void)_cmd;
 	(void)bytes_per_image;
 	const struct layout_state *s = state_of(self);
-	if (s != NULL && bytes != NULL && slice == 0) {
+	if (s != NULL && bytes != NULL && slice == 0 && level < s->memory.levels) {
+		uint64_t row, rows;
+		const uint64_t end = texture_memory_level(&s->memory, (uint32_t)level, &row, &rows) + row * rows;
+		const uint64_t there = memory == NULL ? 0 :
+		    b2l_texture_source_bytes((uint64_t)(uintptr_t)memory, end, map_entry);
+		if (there < end) {
+			say("texture memory: %ux%u, %llu bytes, only %llu there: no picture", s->memory.width,
+			    s->memory.height, (unsigned long long)end, (unsigned long long)there);
+			memory = NULL;
+		}
 		texture_memory_copy(&s->memory, (uint32_t)level, region.origin.x, region.origin.y, region.size.width,
 		    region.size.height, (uint8_t *)(uintptr_t)memory, (uint8_t *)bytes + offset, bytes_per_row, false);
 	}
