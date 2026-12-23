@@ -720,7 +720,8 @@ def verify(work):
                 bad.append('%s: %d bytes instead of %d' % (path, i.size, size))
             elif size:
                 same(path, i.private_id, size, pieces)
-        if kind == 'O' and rdev and i.rdev != rdev:
+        # (only a device has a number: what HFS keeps there for a socket is something else, and the volume leaves it out)
+        if kind == 'O' and stat.S_IFMT(mode) in (stat.S_IFCHR, stat.S_IFBLK) and i.rdev != rdev:
             bad.append('%s: another device' % path)
         if kind == 'L' and i.symlink_target_bytes().rstrip(b'\0') != bytes.fromhex(target).rstrip(b'\0'):
             bad.append('%s: another target' % path)
@@ -833,8 +834,7 @@ def push(phone, work):
     print('%d blocks (%d bytes) in %d runs' % (total, total * BS, len(runs)))
     # From here the data volume is not one until the end: no description, whatever was there.
     write(phone, work, [(DATA_AT // BS, bytes(4096))])
-    print(phone.sh('blkdiscard -o 0 -l %d %s 2>&1; blkdiscard -o %d -l %d %s 2>&1' % (
-        pieces[0][1], phone.node, pieces[1][0], pieces[1][1], phone.node)).strip() or 'the old contents given up')
+    print(give_up(phone, pieces))
     part, held, done, begun = [], 0, 0, time.time()
     limit = (256 << 20) // BS
     for at, n, place in runs:
@@ -871,6 +871,26 @@ def push(phone, work):
     if phone.run('exec-out', 'dd if=%s bs=4096 skip=%d count=1 2>/dev/null' % (phone.node, DATA_AT // BS)) != description(pieces):
         raise SystemExit('the description is not there')
     print('DATA-VOLUME-WRITTEN: %d s' % (time.time() - begun))
+
+
+def give_up(phone, pieces):
+    """Tell the flash that nothing of the old contents is wanted. Only for speed and wear: every block the volume has is
+    written anyway, so a recovery without the command (TWRP has none; B2L_BLKDISCARD names one to send) does not stop it."""
+    for at, n in pieces:                        # never the selector, the second root, or past the end
+        if not (0 <= at and n > 0 and (at + n <= SELECTOR or (at >= ROOT2_END and at + n <= phone.size))):
+            raise SystemExit('a piece out of its place: nothing given up')
+    command = 'blkdiscard'
+    if os.environ.get('B2L_BLKDISCARD'):
+        command = '/tmp/b2l-blkdiscard'
+        phone.run('push', os.environ['B2L_BLKDISCARD'], command)
+        phone.sh('chmod 755 ' + command)
+    elif not phone.sh('which blkdiscard || true').strip():
+        return 'the recovery has no blkdiscard: the old contents stay in the blocks the volume does not use'
+    for at, n in pieces:
+        said = phone.sh('%s -o %d -l %d %s 2>&1; echo "end $?"' % (command, at, n, phone.node)).split('\n')
+        if 'end 0' not in said:
+            return 'the old contents could not be given up (%s)' % ' '.join(said).strip()[:80]
+    return 'the old contents given up'
 
 
 def write_part(phone, work, pack, part):
