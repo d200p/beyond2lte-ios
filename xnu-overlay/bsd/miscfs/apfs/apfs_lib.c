@@ -1945,6 +1945,12 @@ names_equal(const char *a, size_t a_len, const char *b, size_t b_len, bool fold)
 	return a_len == b_len && memcmp(a, b, a_len) == 0;
 }
 
+bool
+apfs_names_equal(const char *a, size_t a_len, const char *b, size_t b_len, bool fold)
+{
+	return names_equal(a, a_len, b, b_len, fold);
+}
+
 /*
  * A name in a directory by its hash: straight to the records with that hash and compare
  * only those, instead of reading the directory from its start. Gives ENOENT for a name that

@@ -95,7 +95,11 @@ int apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struc
 
 /* ---- names ---- */
 
-/* NAME (LEN bytes) in directory PARENT: its inode and its d_type; ENOENT */
+/*
+ * NAME (LEN bytes) in directory PARENT: its inode and its d_type; ENOENT. S10 port: a name is found by any of its
+ * spellings (an accent in one character or in two: the volume is normalization-insensitive), here and below; the
+ * record keeps the one it was made with.
+ */
 int apfs_fs_lookup(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len, uint64_t *id, uint8_t *dtype);
 
 /*
@@ -115,6 +119,12 @@ int apfs_fs_readdir(struct apfs_wvol *v, uint64_t dir, uint64_t cookie, apfs_fs_
  */
 int apfs_fs_make(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len, uint32_t mask,
     const struct apfs_fs_attr *a, const char *target, uint32_t rdev, uint64_t *id);
+/*
+ * S10 port: a regular file with no name yet, an orphan as below -- to be filled, and then given its NAME in PARENT
+ * (EEXIST; its kind and links counted from then on). A crash before that, and the next mount purges it.
+ */
+int apfs_fs_make_orphan(struct apfs_wvol *v, uint32_t mask, const struct apfs_fs_attr *a, uint64_t *id);
+int apfs_fs_adopt(struct apfs_wvol *v, uint64_t id, uint64_t parent, const char *name, size_t len);
 int apfs_fs_mkdir(struct apfs_wvol *v, uint64_t parent, const char *name, uint16_t mode, uint64_t *id);
 int apfs_fs_create(struct apfs_wvol *v, uint64_t parent, const char *name, uint16_t mode, uint64_t *id);
 int apfs_fs_symlink(struct apfs_wvol *v, uint64_t parent, const char *name, const char *target, uint64_t *id);
@@ -136,7 +146,8 @@ int apfs_fs_orphans(struct apfs_wvol *v, int (*cb)(void *ctx, uint64_t id), void
 /*
  * NAME in SPARENT renamed DNAME in DPARENT. A target there is removed first (an empty directory for a directory, a
  * file's name for anything else) -- unless KEEP_TARGET says it is open: then, if it was its file's last name, the
- * file is made an orphan (*ORPHANED its number). SWAP: the two names exchange what they name.
+ * file is made an orphan (*ORPHANED its number). SWAP: the two names exchange what they name. S10 port: EINVAL for a
+ * directory that would go under itself.
  */
 #define APFS_RENAME_SWAP 1
 int apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, size_t slen, uint64_t dparent,
@@ -152,8 +163,26 @@ int apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, siz
 int apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool alloc, uint64_t *pblk,
     uint64_t *run);
 
-/* The length made SIZE: blocks past it given back, a hole after the old end (and the last block's tail zeroed) */
+/*
+ * The longest a file may be (S10 port): EFBIG past it. A hole is one extent, whose length has 56 bits: a longer one was
+ * cut short without a word, and the next write to such a file stopped the volume.
+ */
+#define APFS_FS_SIZE_MAX (1ULL << 55)
+
+/*
+ * The length made SIZE: blocks past it given back, a hole after the old end (and the last block's tail zeroed). S10 port:
+ * blocks past the old end too, of a write that a crash came before the end of: with SIZE the length it has, only those.
+ */
 int apfs_fs_truncate(struct apfs_wvol *v, uint64_t id, uint64_t size);
+
+/*
+ * S10 port: a step towards that, or towards the file's end altogether (SIZE 0): the MOST extents that come last given
+ * back, the length made no more than what is left; *MORE: call again. Nothing is done, and there is no more, once what
+ * is past SIZE is MOST blocks or fewer: the truncation or the purge that follows does the rest. What frees a file calls
+ * this first, a transaction committed between two steps when it must be: one transaction's free queue holds so many
+ * records and no more, and an orphan of too many pieces stopped the volume at every mount.
+ */
+int apfs_fs_cut(struct apfs_wvol *v, uint64_t id, uint64_t size, uint32_t most, bool *more);
 
 /* The length made SIZE when it is more, nothing else */
 int apfs_fs_grow(struct apfs_wvol *v, uint64_t id, uint64_t size);
@@ -165,8 +194,14 @@ int apfs_fs_written(struct apfs_wvol *v, uint64_t id, uint64_t size);
 int apfs_fs_write(struct apfs_wvol *v, uint64_t id, uint64_t off, const void *buf, uint64_t len);
 int apfs_fs_read(struct apfs_wvol *v, uint64_t id, uint64_t off, void *buf, uint64_t len, uint64_t *got);
 
-/* DST (a new regular file) given a copy of SRC's contents: blocks of its own, holes where SRC has them */
-int apfs_fs_copy_data(struct apfs_wvol *v, uint64_t src, uint64_t dst);
+/*
+ * DST (a new regular file) given a copy of SRC's contents: blocks of its own, holes where SRC has them. S10 port: a
+ * part at a time, from byte *AT on, MOST blocks at most; *AT where the next begins, UINT64_MAX when there is none (0 to
+ * begin with: DST gets SRC's length then) -- so that a big file is copied in many transactions, and who else wants the
+ * volume has it between two. When it is the reading or writing of the bytes that fails, what is there of DST is whole,
+ * only short, and the writer's CHANGES says nothing was left half done: DST can be removed.
+ */
+int apfs_fs_copy_data(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t *at, uint64_t most);
 
 /* ---- extended attributes ---- */
 
@@ -179,8 +214,10 @@ int apfs_fs_removexattr(struct apfs_wvol *v, uint64_t id, const char *name);
 int apfs_fs_getxattr(struct apfs_wvol *v, uint64_t id, const char *name, void *buf, uint32_t room, uint32_t *len);
 /* Every attribute's name to CB, the file system's own (a link's target) left out */
 int apfs_fs_listxattr(struct apfs_wvol *v, uint64_t id, int (*cb)(void *ctx, const char *name, size_t len), void *ctx);
-/* DST given copies of SRC's attributes (its ACL too with WITH_ACL) */
+/* DST given copies of SRC's attributes (its ACL too with WITH_ACL); one that cannot be read: as with the bytes above */
 int apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_acl);
+/* The blocks ID's attributes with streams of their own take (S10 port: what a copy of them will) */
+int apfs_fs_xattr_blocks(struct apfs_wvol *v, uint64_t id, uint64_t *blocks);
 
 /* A symbolic link's target into BUF (room ROOM), *LEN its length without the terminating zero */
 int apfs_fs_readlink(struct apfs_wvol *v, uint64_t id, char *buf, uint32_t room, uint32_t *len);

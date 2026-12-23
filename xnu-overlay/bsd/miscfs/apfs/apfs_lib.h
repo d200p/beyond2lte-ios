@@ -464,6 +464,8 @@ int apfs_nx_open(struct apfs_nx *nx, const struct apfs_dev *dev);
 void apfs_nx_close(struct apfs_nx *nx);
 /* The hash APFS keeps with a name in its directory record (22 bits); false: the name cannot be hashed */
 bool apfs_name_hash(const char *name, size_t name_len, bool fold, uint32_t *hash);
+/* Are two names one, as the volume sees names (S10 port: the writer's lookups ask it too)? */
+bool apfs_names_equal(const char *a, size_t a_len, const char *b, size_t b_len, bool fold);
 /* Free the retired blocks' memory no operation that began at `oldest` or later can see (lock held) */
 void apfs_nx_reclaim(struct apfs_nx *nx, uint64_t oldest);
 #ifndef KERNEL

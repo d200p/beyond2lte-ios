@@ -262,6 +262,7 @@ apfs_w_dirty(struct apfs_w *w, uint64_t addr)
 {
 	struct apfs_wblk *b;
 
+	w->changes++;
 	clk(w);
 	if ((b = blk_find(w, addr)) != NULL) {
 		blk_set_dirty(w, b);
@@ -474,6 +475,10 @@ mark_main(struct apfs_w *w, uint64_t addr, uint64_t count, bool on)
 {
 	uint32_t bpc = SM(w)->sm_blocks_per_chunk;
 
+	w->changes++;
+	if (!on) {
+		w->run_most = 0;        /* (a longer run may be there now) */
+	}
 	for (uint64_t a = addr; a < addr + count; a++) {
 		uint64_t chunk = a / bpc;
 		struct apfs_wcib *cib;
@@ -870,9 +875,12 @@ apfs_w_close(struct apfs_w *w)
 
 /* ---- allocation ---- */
 
-/* In chunk bitmap BM of BLOCKS bits, the first run of COUNT clear bits from FROM on, before TO; -1 if none */
+/*
+ * In chunk bitmap BM of BLOCKS bits, the first run of COUNT clear bits from FROM on, before TO; -1 if none, and *MOST
+ * made the longest run seen when that is longer.
+ */
 static int64_t
-bm_find_run(const uint8_t *bm, uint64_t blocks, uint64_t from, uint64_t to, uint64_t count)
+bm_find_run(const uint8_t *bm, uint64_t blocks, uint64_t from, uint64_t to, uint64_t count, uint64_t *most)
 {
 	uint64_t run = 0, i = from;
 
@@ -895,11 +903,13 @@ bm_find_run(const uint8_t *bm, uint64_t blocks, uint64_t from, uint64_t to, uint
 				}
 				run += 64;
 				i += 64;
+				*most = run > *most ? run : *most;
 				continue;
 			}
 		}
 		run = (bm[i / 8] >> (i % 8)) & 1 ? 0 : run + 1;
 		i++;
+		*most = run > *most ? run : *most;
 		if (run == count) {
 			return (int64_t)(i - count);
 		}
@@ -907,11 +917,15 @@ bm_find_run(const uint8_t *bm, uint64_t blocks, uint64_t from, uint64_t to, uint
 	return -1;
 }
 
-int
-apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr)
+/*
+ * COUNT blocks together, or ENOSPC (S10 port: not said in the log -- a fragmented volume says it for every run it does
+ * not have -- and *MOST, when asked for, the longest run there is: found in the same pass)
+ */
+static int
+alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr, uint64_t *most)
 {
 	uint32_t bpc = SM(w)->sm_blocks_per_chunk;
-	uint64_t first, start_off;
+	uint64_t first, start_off, seen = 0;
 	int err;
 
 	if (count == 0 || count > bpc) {
@@ -927,13 +941,13 @@ apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr)
 		uint64_t from = k == 0 ? start_off : 0, to = k == w->chunk_count ? start_off + count : ~0ULL;
 		int64_t at;
 
-		if (ci == NULL || ci->ci_free_count < count) {
+		if (ci == NULL || ci->ci_free_count < (most != NULL ? seen + 1 : count)) {
 			continue;
 		}
 		if ((err = chunk_bitmap(w, c, &bm)) != 0) {
 			return err;
 		}
-		if ((at = bm_find_run(bm->data, ci->ci_block_count, from, to, count)) < 0) {
+		if ((at = bm_find_run(bm->data, ci->ci_block_count, from, to, count, &seen)) < 0) {
 			continue;
 		}
 		*addr = (uint64_t)ci->ci_addr + (uint64_t)at;
@@ -947,7 +961,35 @@ apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr)
 		}
 		return 0;
 	}
-	return fail(w, ENOSPC, "no free run of blocks that long");
+	if (most != NULL) {
+		*most = seen;
+	}
+	w->why = "no free run of blocks that long";
+	return ENOSPC;
+}
+
+int
+apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr)
+{
+	return alloc_run(w, count, addr, NULL);
+}
+
+int
+apfs_w_alloc_most(struct apfs_w *w, uint64_t want, uint64_t *addr, uint64_t *got)
+{
+	const uint64_t bpc = SM(w)->sm_blocks_per_chunk;
+	uint64_t n = want < bpc ? want : bpc, most = 0;
+	int err;
+
+	if (w->run_most != 0 && n > w->run_most) {
+		n = w->run_most;
+	}
+	if ((err = alloc_run(w, n, addr, &most)) == ENOSPC && most != 0) {
+		w->run_most = n = most;
+		err = alloc_run(w, n, addr, NULL);
+	}
+	*got = n;
+	return err;
 }
 
 int
@@ -996,6 +1038,7 @@ apfs_w_free(struct apfs_w *w, uint64_t addr, uint64_t count)
 	}
 	cul(w);
 	w->freed += count;
+	w->changes++;
 	if (w->account != NULL) {
 		*w->account -= (int64_t)count;
 	}
@@ -1011,6 +1054,7 @@ apfs_w_cow(struct apfs_w *w, uint64_t addr, uint64_t *new_addr, uint8_t **out)
 
 	clk(w);
 	if ((old = blk_find(w, addr)) != NULL && old->fresh) {
+		w->changes++;
 		blk_set_dirty(w, old);
 		*new_addr = addr;
 		*out = old->data;
@@ -1231,6 +1275,14 @@ apfs_w_queues_full(struct apfs_w *w)
 	       (limit != 0 && (w->fq[APFS_SFQ_MAIN].count + 512 + per - 1) / per > (limit + 1) / 2);
 }
 
+uint64_t
+apfs_w_queue_room(struct apfs_w *w)
+{
+	const uint64_t limit = SM(w)->sm_fq[APFS_SFQ_MAIN].sfq_tree_node_limit;
+
+	return limit == 0 ? ~0ULL : limit / 2 * FQ_PER_LEAF(w);
+}
+
 static int
 dev_write(struct apfs_w *w, uint64_t addr, const uint8_t *data)
 {
@@ -1363,6 +1415,14 @@ apfs_w_io_done(struct apfs_w *w, struct apfs_wiolist *l, int err)
 		w->durable = l->xid;
 	}
 	io_free(l, w->bs);
+}
+
+int
+apfs_w_give_back(struct apfs_w *w)
+{
+	int err = fq_flush(w, APFS_SFQ_IP);
+
+	return err != 0 ? err : fq_flush(w, APFS_SFQ_MAIN);
 }
 
 int

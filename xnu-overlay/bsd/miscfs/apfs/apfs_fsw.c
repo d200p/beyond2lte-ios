@@ -652,6 +652,76 @@ drec_put(struct apfs_wvol *v, const uint8_t *key, uint32_t klen, const struct dr
 	return apfs_bt_put(&v->fs, key, klen, val, vlen);
 }
 
+/* What drec_find() looks for among the records of one hash, and the key it found it under */
+struct same_ctx {
+	const uint8_t *key;             /* the name's own key */
+	uint32_t       klen;
+	bool           fold, found;
+	uint8_t       *out;
+	uint32_t       olen;
+	struct drec    d;
+};
+
+static int
+same_cb(void *c, const uint8_t *key, uint32_t klen, const uint8_t *val, uint32_t vlen)
+{
+	struct same_ctx *sc = c;
+	uint32_t nlh, want;
+
+	if (klen < 13 || klen > DREC_KEY_MAX || memcmp(key, sc->key, 8) != 0) {
+		return -1;
+	}
+	memcpy(&nlh, key + 8, 4);
+	memcpy(&want, sc->key + 8, 4);
+	if ((nlh ^ want) & ~(uint32_t)APFS_J_DREC_LEN_MASK) {
+		return -1;              /* (past the hash's) */
+	}
+	if (!apfs_names_equal((const char *)key + 12, strnlen((const char *)key + 12, klen - 12), (const char *)sc->key + 12,
+	    sc->klen - 13, sc->fold)) {
+		return 0;
+	}
+	if (drec_decode(val, vlen, &sc->d) != 0) {
+		return EIO;
+	}
+	memcpy(sc->out, key, klen);
+	sc->olen = klen;
+	sc->found = true;
+	return -1;
+}
+
+/*
+ * S10 port: the record of the name whose own key is KEY, and in KEY the one it is under: the same bytes, or another
+ * spelling of the name. A name typed on the phone comes composed; what HFS+ kept is decomposed: without this the file
+ * was not there, and another of the same name could be made beside it. (Plain ASCII has one spelling: no second look.)
+ */
+static int
+drec_find(struct apfs_wvol *v, uint8_t *key, uint32_t *klen, struct drec *d)
+{
+	int err = drec_get(v, key, *klen, d);
+	uint8_t own[DREC_KEY_MAX], lo[12];
+	struct same_ctx sc = { .key = own, .klen = *klen, .fold = v->case_fold, .out = key };
+	bool ascii = !v->case_fold;
+
+	for (uint32_t i = 12; i < *klen && ascii; i++) {
+		ascii = key[i] < 0x80;
+	}
+	if (err != ENOENT || ascii) {
+		return err;
+	}
+	memcpy(own, key, *klen);
+	memcpy(lo, key, 12);
+	err = apfs_bt_walk(&v->fs, lo, 12, NULL, 0, same_cb, &sc);
+	if (err != 0 && err != -1) {
+		return err;
+	}
+	if (!sc.found) {
+		return ENOENT;
+	}
+	*klen = sc.olen;
+	*d = sc.d;
+	return 0;
+}
+
 int
 apfs_fs_lookup(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len, uint64_t *id, uint8_t *dtype)
 {
@@ -663,7 +733,7 @@ apfs_fs_lookup(struct apfs_wvol *v, uint64_t parent, const char *name, size_t le
 	if (klen == 0) {
 		return len > 255 ? ENAMETOOLONG : ENOENT;
 	}
-	if ((err = drec_get(v, key, klen, &d)) != 0) {
+	if ((err = drec_find(v, key, &klen, &d)) != 0) {
 		return err;
 	}
 	*id = d.id;
@@ -859,25 +929,12 @@ struct extent {
 struct extents {
 	struct extent *e;
 	uint32_t       n, room;
-	uint64_t       stream;
 };
 
+/* One more at the end of the list */
 static int
-extents_cb(void *ctx, const uint8_t *key, uint32_t klen, const uint8_t *val, uint32_t vlen)
+extents_add(struct extents *xs, struct extent x)
 {
-	struct extents *xs = ctx;
-	uint64_t hdr, logical, lf, phys;
-
-	if (klen < 16 || vlen < 24) {
-		return EIO;
-	}
-	memcpy(&hdr, key, 8);
-	if ((hdr & APFS_OBJ_ID_MASK) != xs->stream || (uint8_t)(hdr >> APFS_OBJ_TYPE_SHIFT) != APFS_TYPE_FILE_EXTENT) {
-		return -1;
-	}
-	memcpy(&logical, key + 8, 8);
-	memcpy(&lf, val, 8);
-	memcpy(&phys, val + 8, 8);
 	if (xs->n == xs->room) {
 		uint32_t room = xs->room ? xs->room * 2 : 16;
 		struct extent *e = apfs_alloc(room * sizeof(*e));
@@ -892,7 +949,7 @@ extents_cb(void *ctx, const uint8_t *key, uint32_t klen, const uint8_t *val, uin
 		xs->e = e;
 		xs->room = room;
 	}
-	xs->e[xs->n++] = (struct extent){ logical, lf & APFS_J_FILE_EXTENT_LEN_MASK, phys };
+	xs->e[xs->n++] = x;
 	return 0;
 }
 
@@ -903,26 +960,6 @@ extents_free(struct extents *xs)
 		apfs_free(xs->e, xs->room * sizeof(*xs->e));
 	}
 	memset(xs, 0, sizeof(*xs));
-}
-
-/* Every extent of STREAM, in order */
-static int
-extents_read(struct apfs_wvol *v, uint64_t stream, struct extents *xs)
-{
-	uint8_t lo[16];
-	uint64_t h = jkey(stream, APFS_TYPE_FILE_EXTENT), z = 0, hi = jkey(stream, APFS_TYPE_FILE_EXTENT + 1);
-	int err;
-
-	memset(xs, 0, sizeof(*xs));
-	xs->stream = stream;
-	memcpy(lo, &h, 8);
-	memcpy(lo + 8, &z, 8);
-	err = apfs_bt_walk(&v->fs, lo, 16, &hi, 8, extents_cb, xs);
-	if (err != 0 && err != -1) {
-		extents_free(xs);
-		return err;
-	}
-	return 0;
 }
 
 /* The extent of STREAM that holds byte AT: ENOENT if none (past the end) */
@@ -1061,11 +1098,7 @@ stream_fill(struct apfs_wvol *v, struct stream *s, uint64_t lblk, uint64_t want,
 	}
 	hs = h.logical / bs;
 	he = (h.logical + h.length) / bs;
-	n = MIN(want, he - lblk);
-	while ((err = apfs_w_alloc_run(v->w, n, &p)) == ENOSPC && n > 1) {
-		n = (n + 1) / 2;
-	}
-	if (err != 0) {
+	if ((err = apfs_w_alloc_most(v->w, MIN(want, he - lblk), &p, &n)) != 0) {
 		return err;
 	}
 	/* the hole's record goes; what is left of it before and after, and the blocks, take its place */
@@ -1103,13 +1136,10 @@ stream_append(struct apfs_wvol *v, struct stream *s, uint64_t count)
 	uint32_t bs = v->w->bs;
 
 	while (count > 0) {
-		uint64_t n = count, p, at = s->ds->alloced_size / bs;
+		uint64_t n, p, at = s->ds->alloced_size / bs;
 		int err;
 
-		while ((err = apfs_w_alloc_run(v->w, n, &p)) == ENOSPC && n > 1) {
-			n = (n + 1) / 2;
-		}
-		if (err != 0 || (err = ext_put(v, s->id, at * bs, n * bs, p)) != 0 || (err = ref_put(v, p, n, s->id)) != 0) {
+		if ((err = apfs_w_alloc_most(v->w, count, &p, &n)) != 0 || (err = ext_put(v, s->id, at * bs, n * bs, p)) != 0 || (err = ref_put(v, p, n, s->id)) != 0) {
 			return err;
 		}
 		s->ds->alloced_size += n * bs;
@@ -1118,27 +1148,35 @@ stream_append(struct apfs_wvol *v, struct stream *s, uint64_t count)
 	return 0;
 }
 
-/* The stream cut to KEEP blocks: extents past it given back, the one across shortened */
+/*
+ * The stream cut to KEEP blocks: extents past it given back, the one across shortened. S10 port: with MOST not zero no
+ * more than MOST extents, from the last back: what is left then is a whole stream, only longer than asked.
+ */
 static int
-stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep)
+stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep, uint32_t most)
 {
 	uint32_t bs = v->w->bs;
-	struct extents ex;
-	int err;
+	uint64_t left = s->ds->alloced_size;
+	struct extents ex = { NULL, 0, 0 };
+	int err = 0;
 
-	if (keep * bs >= s->ds->alloced_size) {
+	if (keep * bs >= left) {
 		return 0;
 	}
-	if ((err = extents_read(v, s->id, &ex)) != 0) {
-		return err;
+	while (left > keep * bs && (most == 0 || ex.n < most) && err == 0) {
+		struct extent e;
+
+		if ((err = extent_at(v, s->id, left - 1, &e)) == ENOENT) {
+			err = fail(v, EIO, "no extent where one should be");
+		} else if (err == 0 && (err = extents_add(&ex, e)) == 0) {
+			left = e.logical;
+		}
 	}
-	for (uint32_t k = 0; k < ex.n && err == 0; k++) {
+	/* (in the order of the file: the free queue takes blocks in order best) */
+	for (uint32_t k = ex.n; k-- > 0 && err == 0;) {
 		struct extent *e = &ex.e[k];
 		uint64_t first = e->logical / bs, blocks = e->length / bs;
 
-		if (first + blocks <= keep) {
-			continue;
-		}
 		if (first >= keep) {
 			if ((err = ext_del(v, s->id, e->logical)) == 0 && e->phys != 0 && (err = ref_del(v, e->phys)) == 0) {
 				err = apfs_w_free(v->w, e->phys, blocks);
@@ -1160,8 +1198,8 @@ stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep)
 	}
 	extents_free(&ex);
 	if (err == 0) {
-		s->ds->alloced_size = keep * bs;
-		if (keep == 0 && s->dsid) {
+		s->ds->alloced_size = MAX(left, keep * bs);
+		if (s->ds->alloced_size == 0 && s->dsid) {
 			err = dsid_put(v, s->id, false);
 		}
 	}
@@ -1286,6 +1324,9 @@ apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool
 		*run = MIN(want, (e.logical + e.length) / bs - lblk);
 		return 0;
 	}
+	if (lblk > APFS_FS_SIZE_MAX / bs || want > APFS_FS_SIZE_MAX / bs - lblk) {
+		return EFBIG;
+	}
 	op_begin(v);
 	if ((err = ino_load(v, id, &i)) != 0) {
 		return op_end(v, err);
@@ -1307,6 +1348,9 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 	struct ino i;
 	int err;
 
+	if (size > APFS_FS_SIZE_MAX) {
+		return EFBIG;
+	}
 	op_begin(v);
 	if ((err = ino_load(v, id, &i)) != 0) {
 		return op_end(v, err);
@@ -1314,32 +1358,37 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 	if ((err = file_stream(v, &i, &s)) != 0) {
 		goto out;
 	}
-	if (size > i.ds.size) {
-		/* longer: a hole to the new end (past what is allocated already) */
-		err = stream_extend(v, &s, (size + bs - 1) / bs);
-	} else if (size < i.ds.size && shrink) {
-		uint64_t keep = (size + bs - 1) / bs;
+	if (shrink && (size != i.ds.size || i.ds.alloced_size / bs > (i.ds.size + bs - 1) / bs)) {
+		/*
+		 * S10 port: longer too: what a write put past the end, and a crash left there before the length was moved,
+		 * goes first. The new length would have made it the file's.
+		 */
+		const uint64_t end = MIN(size, i.ds.size);
 
-		err = stream_shrink(v, &s, keep);
+		err = stream_shrink(v, &s, (end + bs - 1) / bs, 0);
 		/* the last block's bytes past the end: zeroes, for a later growth to find */
-		if (err == 0 && size % bs != 0) {
+		if (err == 0 && end % bs != 0 && size != i.ds.size) {
 			struct extent e;
 
-			if (extent_at(v, s.id, size, &e) == 0 && e.phys != 0) {
-				uint8_t *z = apfs_alloc(bs - size % bs);
+			if (extent_at(v, s.id, end, &e) == 0 && e.phys != 0) {
+				uint8_t *z = apfs_alloc(bs - end % bs);
 
 				if (z == NULL) {
 					err = ENOMEM;
 				} else {
-					err = stream_put_bytes(v, s.id, size, z, bs - size % bs);
-					apfs_free(z, bs - size % bs);
+					err = stream_put_bytes(v, s.id, end, z, bs - end % bs);
+					apfs_free(z, bs - end % bs);
 				}
 			}
 		}
-	} else if (!touch_always && (size == i.ds.size || !shrink)) {
+	} else if (!touch_always && size <= i.ds.size) {
 		goto out;
-	} else if (size < i.ds.size && !shrink) {
+	} else if (size < i.ds.size) {
 		size = i.ds.size;               /* (written within: the length stays) */
+	}
+	if (err == 0 && size > i.ds.size) {
+		/* longer: a hole to the new end (past what is allocated already) */
+		err = stream_extend(v, &s, (size + bs - 1) / bs);
 	}
 	if (err == 0) {
 		i.ds.size = size;
@@ -1356,6 +1405,31 @@ int
 apfs_fs_truncate(struct apfs_wvol *v, uint64_t id, uint64_t size)
 {
 	return resize(v, id, size, true, false);
+}
+
+int
+apfs_fs_cut(struct apfs_wvol *v, uint64_t id, uint64_t size, uint32_t most, bool *more)
+{
+	const uint32_t bs = v->w->bs;
+	const uint64_t keep = size / bs + (size % bs != 0);
+	struct stream s;
+	struct ino i;
+	int err;
+
+	*more = false;
+	op_begin(v);
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return op_end(v, err);
+	}
+	if (S_TYPE(IV(&i)->mode) == S_REG && i.has_ds && i.ds.alloced_size / bs > keep + most && (err = file_stream(v, &i, &s)) == 0 &&
+	    (err = stream_shrink(v, &s, keep, most)) == 0) {
+		*more = i.ds.alloced_size / bs > keep;
+		i.ds.size = MIN(i.ds.size, i.ds.alloced_size);
+		i.has_ds = i.ds.size != 0 || i.ds.alloced_size != 0;
+		err = ino_store(v, &i);
+	}
+	ino_free(v, &i);
+	return op_end(v, err);
 }
 
 int
@@ -1447,51 +1521,59 @@ apfs_fs_read(struct apfs_wvol *v, uint64_t id, uint64_t off, void *buf, uint64_t
 }
 
 int
-apfs_fs_copy_data(struct apfs_wvol *v, uint64_t src, uint64_t dst)
+apfs_fs_copy_data(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t *at, uint64_t most)
 {
 	struct apfs_w *w = v->w;
-	uint32_t bs = w->bs;
-	struct apfs_fs_inode st;
-	struct extents ex;
-	uint8_t *buf = NULL;
+	const uint32_t bs = w->bs;
 	const uint64_t chunk = 64;      /* blocks a read and a write */
+	const uint64_t before = w->changes;
+	struct apfs_fs_inode st;
+	bool whole = false;             /* (an error between two operations: nothing half done) */
+	uint8_t *buf;
 	int err;
 
-	op_begin(v);
-	if ((err = apfs_fs_stat(v, src, &st)) != 0 || (err = extents_read(v, st.stream, &ex)) != 0) {
-		return op_end(v, err);
+	if ((err = apfs_fs_stat(v, src, &st)) != 0) {
+		return err;
 	}
 	if ((buf = apfs_alloc(chunk * bs)) == NULL) {
-		err = ENOMEM;
+		return ENOMEM;
 	}
+	op_begin(v);
 	/* the length first (a hole all through), then blocks where SRC has them */
-	if (err == 0) {
+	if (*at == 0) {
 		err = apfs_fs_grow(v, dst, st.size);
 	}
-	for (uint32_t k = 0; k < ex.n && err == 0; k++) {
-		struct extent *e = &ex.e[k];
+	while (err == 0 && most != 0 && *at != UINT64_MAX) {
+		const uint64_t lb = *at / bs;
+		struct extent e;
+		uint64_t n, p, run;
 
-		if (e->phys == 0) {
+		if (*at >= st.size || (err = extent_at(v, st.stream, *at, &e)) == ENOENT) {
+			err = 0;
+			*at = UINT64_MAX;
+			break;
+		}
+		if (err == 0 && e.phys == 0) {
+			*at = e.logical + e.length;
 			continue;
 		}
-		for (uint64_t at = 0; at < e->length / bs && err == 0;) {
-			uint64_t lb = e->logical / bs + at, n = MIN(chunk, e->length / bs - at), p, run;
-
-			if ((err = w->dev.read(w->dev.ctx, (e->phys + at) * bs, buf, n * bs)) != 0) {
-				break;
-			}
-			for (uint64_t done = 0; done < n && err == 0; done += run) {
-				if ((err = apfs_fs_map(v, dst, lb + done, n - done, true, &p, &run)) == 0) {
-					err = w->dev.write(w->dev.ctx, p * bs, buf + done * bs, run * bs);
-				}
-			}
-			at += n;
+		n = err != 0 ? 0 : MIN(MIN(chunk, most), (MIN(e.logical + e.length, st.size) + bs - 1) / bs - lb);
+		if (err != 0 || (err = w->dev.read(w->dev.ctx, (e.phys + (*at - e.logical) / bs) * bs, buf, n * bs)) != 0) {
+			whole = true;
+			break;
 		}
+		for (uint64_t done = 0; done < n && err == 0; done += run) {
+			if ((err = apfs_fs_map(v, dst, lb + done, n - done, true, &p, &run)) == 0) {
+				whole = (err = w->dev.write(w->dev.ctx, p * bs, buf + done * bs, run * bs)) != 0;
+			}
+		}
+		*at += n * bs;
+		most -= n;
 	}
-	if (buf != NULL) {
-		apfs_free(buf, chunk * bs);
+	apfs_free(buf, chunk * bs);
+	if (err != 0 && whole) {
+		w->changes = before;
 	}
-	extents_free(&ex);
 	return op_end(v, err);
 }
 
@@ -1559,7 +1641,7 @@ xstream_free(struct apfs_wvol *v, struct apfs_j_xattr_dstream *xd)
 {
 	struct stream s = { xd->xattr_obj_id, &xd->dstream, NULL, false };
 
-	return stream_shrink(v, &s, 0);
+	return stream_shrink(v, &s, 0, 0);
 }
 
 static int
@@ -1682,7 +1764,12 @@ apfs_fs_setxattr(struct apfs_wvol *v, uint64_t id, const char *name, const void 
 		return ENOATTR_APFS;
 	}
 	op_begin(v);
-	if ((err = xattr_set(v, id, name, val, len, 0)) == 0 && (err = ino_load(v, id, &i)) == 0) {
+	/* (S10 port: the inode first: an attribute of a file that is gone would be nobody's) */
+	if ((err = ino_load(v, id, &i)) == 0) {
+		if ((err = xattr_set(v, id, name, val, len, 0)) != 0) {
+			ino_free(v, &i);
+			return op_end(v, err);
+		}
 		touch(v, &i, false);
 		if ((err = xattr_flags_sync(v, &i)) == 0) {
 			err = ino_store(v, &i);
@@ -1721,7 +1808,11 @@ apfs_fs_removexattr(struct apfs_wvol *v, uint64_t id, const char *name)
 	int err;
 
 	op_begin(v);
-	if ((err = xattr_remove(v, id, name)) == 0 && (err = ino_load(v, id, &i)) == 0) {
+	if ((err = ino_load(v, id, &i)) == 0) {
+		if ((err = xattr_remove(v, id, name)) != 0) {
+			ino_free(v, &i);
+			return op_end(v, err);
+		}
 		touch(v, &i, false);
 		if ((err = xattr_flags_sync(v, &i)) == 0) {
 			err = ino_store(v, &i);
@@ -1808,6 +1899,10 @@ xl_cb(void *c, const uint8_t *key, uint32_t klen, const uint8_t *val, uint32_t v
 		}
 		return r;
 	}
+	if (xl->names == NULL) {
+		xl->used += nl;         /* (S10 port: counted only) */
+		return 0;
+	}
 	if (xl->used + nl > xl->room) {
 		xl->more = true;
 		return -1;
@@ -1893,18 +1988,24 @@ xattrs_free(struct apfs_wvol *v, uint64_t id)
 int
 apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_acl)
 {
-	struct xl_ctx xl = { .id = src, .all = false, .room = 16384 };
+	struct xl_ctx xl = { .id = src, .all = false };
 	uint8_t *buf = NULL;
 	const uint32_t room = 16u << 20;
+	const uint64_t before = v->w->changes;
+	bool whole = true;
 	int err = 0;
 
+	/* (S10 port: the names counted first, then room for all of them: 16 KiB was not enough for every file) */
+	if ((err = xattr_walk(v, &xl)) != 0) {
+		return err;
+	}
+	xl.room = xl.used + 1;
+	xl.used = 0;
 	if ((xl.names = apfs_alloc(xl.room)) == NULL) {
 		return ENOMEM;
 	}
 	op_begin(v);
-	if ((err = xattr_walk(v, &xl)) == 0 && xl.more) {
-		err = fail(v, E2BIG, "more attributes than a copy takes");
-	}
+	err = xattr_walk(v, &xl);
 	for (size_t at = 0; at < xl.used && err == 0; at += strlen(xl.names + at) + 1) {
 		const char *name = xl.names + at;
 		uint32_t len;
@@ -1924,12 +2025,15 @@ apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_a
 			break;
 		}
 		if ((err = apfs_fs_getxattr(v, src, name, buf, len, &len)) == 0) {
-			err = xattr_set(v, dst, name, buf, len, 0);
+			whole = (err = xattr_set(v, dst, name, buf, len, 0)) == 0;
 		}
 		apfs_free(buf, len ? len : 1);
 		buf = NULL;
 	}
 	apfs_free(xl.names, xl.room);
+	if (err != 0 && whole) {
+		v->w->changes = before;         /* (an attribute that was not read: those before it are there, whole) */
+	}
 	if (err == 0) {
 		struct ino i;
 
@@ -1941,6 +2045,42 @@ apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_a
 		}
 	}
 	return op_end(v, err);
+}
+
+struct xb_ctx {
+	uint64_t id, bytes;
+};
+
+static int
+xb_cb(void *c, const uint8_t *key, uint32_t klen, const uint8_t *val, uint32_t vlen)
+{
+	struct xb_ctx *xb = c;
+	struct apfs_j_xattr_dstream xs;
+	uint64_t h;
+	uint16_t flags;
+
+	(void)klen;
+	memcpy(&h, key, 8);
+	if ((h & APFS_OBJ_ID_MASK) != xb->id || (uint8_t)(h >> APFS_OBJ_TYPE_SHIFT) != APFS_TYPE_XATTR) {
+		return -1;
+	}
+	if (vlen >= 4 + sizeof(xs)) {
+		memcpy(&flags, val, 2);
+		memcpy(&xs, val + 4, sizeof(xs));
+		xb->bytes += (flags & APFS_XATTR_DATA_STREAM) ? xs.dstream.alloced_size : 0;
+	}
+	return 0;
+}
+
+int
+apfs_fs_xattr_blocks(struct apfs_wvol *v, uint64_t id, uint64_t *blocks)
+{
+	struct xb_ctx xb = { .id = id };
+	uint64_t lo = jkey(id, APFS_TYPE_XATTR), hi = jkey(id, APFS_TYPE_XATTR + 1);
+	int err = apfs_bt_walk(&v->fs, &lo, 8, &hi, 8, xb_cb, &xb);
+
+	*blocks = xb.bytes / v->w->bs;
+	return err == -1 ? 0 : err;
 }
 
 int
@@ -2023,9 +2163,15 @@ apfs_fs_make(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len,
 		err = ENOTDIR;
 		goto out;
 	}
-	if (drec_get(v, key, klen, &d) == 0) {
-		err = EEXIST;
-		goto out;
+	{
+		uint8_t there[DREC_KEY_MAX];
+		uint32_t tl = klen;
+
+		memcpy(there, key, klen);
+		if ((err = drec_find(v, there, &tl, &d)) != ENOENT) {
+			err = err != 0 ? err : EEXIST;
+			goto out;
+		}
 	}
 	id = vsb->apfs_next_obj_id++;
 	if ((err = ino_new(v, id, &i)) != 0) {
@@ -2138,8 +2284,10 @@ apfs_fs_link(struct apfs_wvol *v, uint64_t id, uint64_t parent, const char *name
 		err = EPERM;
 		goto out;
 	}
-	if (drec_get(v, key, klen, &d) == 0) {
-		err = EEXIST;
+	memcpy(okey, key, klen);
+	oklen = klen;
+	if ((err = drec_find(v, okey, &oklen, &d)) != ENOENT) {
+		err = err != 0 ? err : EEXIST;
 		goto out;
 	}
 	if ((err = sib_first(v, id, &sf)) != 0) {
@@ -2233,7 +2381,7 @@ destroy(struct apfs_wvol *v, struct ino *i, bool counted)
 		struct stream s;
 
 		if ((err = file_stream(v, i, &s)) == 0) {
-			err = stream_shrink(v, &s, 0);
+			err = stream_shrink(v, &s, 0, 0);
 		}
 	}
 	if (err == 0) {
@@ -2318,7 +2466,7 @@ apfs_fs_remove(struct apfs_wvol *v, uint64_t parent, const char *name, size_t le
 		return len > 255 ? ENAMETOOLONG : ENOENT;
 	}
 	op_begin(v);
-	if ((err = drec_get(v, key, klen, &d)) != 0 || (err = ino_load(v, d.id, &i)) != 0) {
+	if ((err = drec_find(v, key, &klen, &d)) != 0 || (err = ino_load(v, d.id, &i)) != 0) {
 		return op_end(v, err);
 	}
 	if (S_TYPE(IV(&i)->mode) == S_DIR && IV(&i)->nchildren != 0) {
@@ -2357,6 +2505,84 @@ apfs_fs_purge(struct apfs_wvol *v, uint64_t id)
 		err = destroy(v, &i, false);   /* (an orphan is in no count of the volume's) */
 		ino_free(v, &i);
 	}
+	return op_end(v, err);
+}
+
+int
+apfs_fs_make_orphan(struct apfs_wvol *v, uint32_t mask, const struct apfs_fs_attr *a, uint64_t *id)
+{
+	char oname[32];
+	struct ino i;
+	int err;
+
+	if (S_TYPE(a->mode) != S_REG) {
+		return EINVAL;
+	}
+	op_begin(v);
+	if ((err = priv_dir(v)) == 0) {
+		/* (the number apfs_fs_make gives it: the next) */
+		orphan_name(VSB(v)->apfs_next_obj_id, oname, sizeof(oname));
+		err = apfs_fs_make(v, APFS_PRIV_DIR_INO_NUM, oname, strlen(oname), mask, a, NULL, 0, id);
+	}
+	if (err == 0 && (err = ino_load(v, *id, &i)) == 0) {
+		IV(&i)->nlink = 0;      /* (as unname() leaves one) */
+		count_kind(v, IV(&i)->mode, -1);
+		err = ino_store(v, &i);
+		ino_free(v, &i);
+	}
+	return op_end(v, err);
+}
+
+int
+apfs_fs_adopt(struct apfs_wvol *v, uint64_t id, uint64_t parent, const char *name, size_t len)
+{
+	char oname[32];
+	uint8_t key[DREC_KEY_MAX], okey[DREC_KEY_MAX];
+	uint32_t klen = drec_key(v, parent, name, len, key), oklen;
+	struct drec d;
+	struct ino p, i;
+	int err;
+
+	if (klen == 0) {
+		return name_refused(name, len);
+	}
+	op_begin(v);
+	memset(&p, 0, sizeof(p));
+	memset(&i, 0, sizeof(i));
+	if ((err = ino_load(v, parent, &p)) != 0) {
+		goto out;
+	}
+	if (S_TYPE(IV(&p)->mode) != S_DIR) {
+		err = ENOTDIR;
+		goto out;
+	}
+	memcpy(okey, key, klen);
+	oklen = klen;
+	if ((err = drec_find(v, okey, &oklen, &d)) != ENOENT) {
+		err = err != 0 ? err : EEXIST;
+		goto out;
+	}
+	orphan_name(id, oname, sizeof(oname));
+	oklen = drec_key(v, APFS_PRIV_DIR_INO_NUM, oname, strlen(oname), okey);
+	if ((err = ino_load(v, id, &i)) != 0 || (err = drec_get(v, okey, oklen, &d)) != 0 ||
+	    (err = apfs_bt_del(&v->fs, okey, oklen)) != 0 || (err = dir_count(v, APFS_PRIV_DIR_INO_NUM, -1)) != 0) {
+		goto out;
+	}
+	d.date_added = v->now;
+	if ((err = drec_put(v, key, klen, &d)) != 0 || (err = dir_count(v, parent, 1)) != 0) {
+		goto out;
+	}
+	IV(&i)->parent_id = parent;
+	IV(&i)->nlink = 1;
+	memcpy(i.name, name, len);
+	i.name[len] = 0;
+	i.has_name = true;
+	touch(v, &i, false);
+	count_kind(v, IV(&i)->mode, 1);
+	err = ino_store(v, &i);
+out:
+	ino_free(v, &p);
+	ino_free(v, &i);
 	return op_end(v, err);
 }
 
@@ -2431,12 +2657,40 @@ renamed(struct apfs_wvol *v, struct ino *i, const struct drec *d, uint64_t dpare
 	return ino_store(v, i);
 }
 
+/*
+ * S10 port: may directory TOP go into directory DIR? EINVAL if DIR is TOP or somewhere under it: the tree below TOP would
+ * hang from itself and from nothing else, and all of it be out of reach. (VFS looks only at the parents one step up and
+ * leaves the rest to the file system.) So many steps up and no more: ENAMETOOLONG.
+ */
+static int
+not_under(struct apfs_wvol *v, uint64_t dir, uint64_t top)
+{
+	for (uint32_t k = 0; k < 16384; k++) {
+		struct ino i;
+		int err;
+
+		if (dir == top) {
+			return EINVAL;
+		}
+		if (dir <= APFS_ROOT_DIR_INO_NUM) {
+			return 0;
+		}
+		if ((err = ino_load(v, dir, &i)) != 0) {
+			return err;
+		}
+		dir = IV(&i)->parent_id;
+		ino_free(v, &i);
+	}
+	return ENAMETOOLONG;
+}
+
 int
 apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, size_t slen, uint64_t dparent,
     const char *dname, size_t dlen, uint32_t flags, bool keep_target, uint64_t *orphaned)
 {
-	uint8_t skey[DREC_KEY_MAX], dkey[DREC_KEY_MAX];
-	uint32_t sl = drec_key(v, sparent, sname, slen, skey), dl = drec_key(v, dparent, dname, dlen, dkey);
+	/* (DKEY the new name's, TKEY the one a target is under now: another spelling of it, perhaps) */
+	uint8_t skey[DREC_KEY_MAX], dkey[DREC_KEY_MAX], tkey[DREC_KEY_MAX];
+	uint32_t sl = drec_key(v, sparent, sname, slen, skey), dl = drec_key(v, dparent, dname, dlen, dkey), tl = dl;
 	char sn[256], dn[256];
 	struct drec sd, dd;
 	struct ino si, di;
@@ -2454,14 +2708,27 @@ apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, size_t 
 	op_begin(v);
 	memset(&si, 0, sizeof(si));
 	memset(&di, 0, sizeof(di));
-	if ((err = drec_get(v, skey, sl, &sd)) != 0) {
+	if ((err = drec_find(v, skey, &sl, &sd)) != 0) {
 		return op_end(v, err);
 	}
-	have_target = drec_get(v, dkey, dl, &dd) == 0;
-	if (sparent == dparent && sl == dl && memcmp(skey, dkey, sl) == 0) {
+	memcpy(tkey, dkey, dl);
+	if ((err = drec_find(v, tkey, &tl, &dd)) != 0 && err != ENOENT) {
+		return op_end(v, err);
+	}
+	have_target = err == 0;
+	if (sl == dl && memcmp(skey, dkey, sl) == 0) {
 		return op_end(v, 0);
 	}
+	if (have_target && sl == tl && memcmp(skey, tkey, sl) == 0) {
+		if (flags & APFS_RENAME_SWAP) {
+			return op_end(v, 0);
+		}
+		have_target = false;            /* (the same name, spelled another way from now on) */
+	}
 	if ((err = ino_load(v, sd.id, &si)) != 0) {
+		goto out;
+	}
+	if (sparent != dparent && S_TYPE(IV(&si)->mode) == S_DIR && (err = not_under(v, dparent, sd.id)) != 0) {
 		goto out;
 	}
 	if (flags & APFS_RENAME_SWAP) {
@@ -2475,12 +2742,17 @@ apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, size_t 
 		if ((err = ino_load(v, dd.id, &di)) != 0) {
 			goto out;
 		}
-		/* each record names the other's file; each file is told where it is now */
+		if (sparent != dparent && S_TYPE(IV(&di)->mode) == S_DIR && (err = not_under(v, sparent, dd.id)) != 0) {
+			goto out;
+		}
+		/* each record names the other's file; each file is told where it is now (the names stay as they are spelled) */
+		memcpy(sn, skey + 12, sl - 12);
+		memcpy(dn, tkey + 12, tl - 12);
 		{
 			struct drec a = sd, b = dd;
 
 			a.date_added = b.date_added = v->now;
-			if ((err = drec_put(v, dkey, dl, &a)) != 0 || (err = drec_put(v, skey, sl, &b)) != 0) {
+			if ((err = drec_put(v, tkey, tl, &a)) != 0 || (err = drec_put(v, skey, sl, &b)) != 0) {
 				goto out;
 			}
 			if ((err = renamed(v, &si, &sd, dparent, dn)) != 0 || (err = renamed(v, &di, &dd, sparent, sn)) != 0) {
@@ -2517,7 +2789,7 @@ apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, size_t 
 			si.docid = di.docid;
 			IV(&si)->bsd_flags |= 0x40;
 		}
-		if ((err = unname(v, dparent, dn, dkey, dl, &dd, &di, keep_target, &orph)) != 0) {
+		if ((err = unname(v, dparent, dn, tkey, tl, &dd, &di, keep_target, &orph)) != 0) {
 			goto out;
 		}
 		if (orph) {

@@ -115,6 +115,13 @@ struct apfs_w {
 	uint64_t             durable;
 	uint64_t          allocated, freed;     /* in this transaction, for the counts */
 	int64_t          *account;              /* when set: blocks allocated added to it, blocks freed taken off (a volume's) */
+	/*
+	 * S10 port: CHANGES moves whenever something of the transaction does (a block allocated, freed, made dirty): an
+	 * operation that fails and has not moved it has left nothing half done. RUN_MOST: no free run is longer than
+	 * this (0: not known); a run of more is not looked for again through every bitmap.
+	 */
+	uint64_t          changes;
+	uint64_t          run_most;
 	const char       *why;                  /* the last error's reason */
 };
 
@@ -130,6 +137,9 @@ int apfs_w_alloc(struct apfs_w *w, uint64_t *addr, uint8_t **out);
 
 /* COUNT contiguous blocks allocated (file data): the first's address; nothing is buffered for them */
 int apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr);
+
+/* As many of WANT blocks as lie together (S10 port): a run of WANT, or the longest there is; *GOT how many */
+int apfs_w_alloc_most(struct apfs_w *w, uint64_t want, uint64_t *addr, uint64_t *got);
 
 /* Blocks ADDR..ADDR+COUNT-1 freed: into the main free queue, back in the bitmaps from the next transaction on */
 int apfs_w_free(struct apfs_w *w, uint64_t addr, uint64_t count);
@@ -153,8 +163,18 @@ void apfs_w_obj_init(uint8_t *blk, uint64_t oid, apfs_xid_t xid, uint32_t type, 
 /* Would the free queues grow past what their trees may hold, were the transaction to go on? (Commit now, then.) */
 bool apfs_w_queues_full(struct apfs_w *w);
 
+/* Runs of blocks one operation may free when the queues are not full (S10 port): a small container's queue takes few */
+uint64_t apfs_w_queue_room(struct apfs_w *w);
+
 /* Blocks free for allocation now (those freed in this transaction come back after the next commit) */
 uint64_t apfs_w_space(struct apfs_w *w);
+
+/*
+ * After apfs_w_io_done (S10 port): the blocks freed by the transactions on the medium now, back to their bitmaps. A
+ * deferred commit cannot do it itself -- it ends before its writes are down -- and without this what a delete freed
+ * came back only two commits later: a full volume went on saying it was full.
+ */
+int apfs_w_give_back(struct apfs_w *w);
 
 /*
  * After a commit: the blocks held for reading again dropped down to KEEP of them, the least lately used first.

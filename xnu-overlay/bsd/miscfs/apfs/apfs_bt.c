@@ -184,7 +184,7 @@ fs_number(const uint8_t *k, uint32_t kl, uint8_t type)
 {
 	switch (type) {
 	case APFS_TYPE_DIR_REC:
-		return kl >= 12 ? (uint64_t)(rd64(k + 8) & 0xffffffffu & ~0x3ffu) : 0;
+		return kl >= 12 ? (uint64_t)(rd32(k + 8) & ~0x3ffu) : 0;
 	case APFS_TYPE_FILE_EXTENT:
 	case APFS_TYPE_SIBLING_LINK:
 		return kl >= 16 ? rd64(k + 8) : 0;
@@ -827,6 +827,11 @@ apfs_bt_del(struct apfs_wtree *t, const void *key, uint32_t klen)
 		info_of(p)->bt_node_count--;
 		apfs_enode_remove(p->node[d - 1].n, p->idx[d - 1]);
 		tnode_free(t, tn);
+	}
+	if (d == 0 && p->node[0].n->nrec == 0 && p->node[0].n->level != 0) {
+		/* S10 port: nothing left in the tree: its root a leaf again (an index of no children is read as damage) */
+		p->node[0].n->level = 0;
+		p->node[0].n->flags |= APFS_BTNODE_LEAF;
 	}
 	{
 		int depth = p->depth;
