@@ -31,7 +31,7 @@ int gnss_start(void);                   /* 0: it searches, 1: the hub cannot be 
 int gnss_poll(double seconds);          /* 0, or -1: the device failed (closed) */
 void gnss_stop(void);                   /* the search ended; the receiver stays up */
 void gnss_off(void);                    /* the receiver at rest, the device closed */
-void gnss_ask_state(void);              /* for GNSS_BARE: the engine's state, for the log */
+int gnss_ask_state(void);               /* for GNSS_BARE: the engine's state, for the log; 1: the hub cannot be asked yet */
 int gnss_counts(char *line, size_t cap);        /* what is searched, seen and used */
 
 #endif

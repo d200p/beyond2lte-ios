@@ -33,6 +33,7 @@
 
 #define REST_S          60              /* no client for so long: the receiver put to rest, the device closed */
 #define NOT_YET_S       10              /* the hub has not run for long enough: asked again */
+#define STATE_ASKS      20              /* half a minute apart */
 #define COUNTS_S        60
 #define FAILURES_MOST   3               /* starts of the receiver that failed, one after the other: none is tried any more */
 
@@ -48,6 +49,7 @@ static atomic_bool have;                /* a receiver that can be started */
 static bool bare;                       /* the device without the receiver's software */
 static dispatch_semaphore_t change;     /* wakes the receiver's thread */
 static atomic_bool wanted;
+static atomic_bool asked_for;           /* locationd wants to know of a receiver */
 static atomic_uint starts;              /* START requests: a failure holds until the next one */
 static atomic_int receiver;             /* enum gs_receiver, written by the receiver's thread */
 static unsigned requests, not_read, positions;
@@ -129,9 +131,10 @@ requested(const uint8_t *b, size_t n)
 	send("gpsdResponse", &w);
 	if (a.status) send_status();
 	if (a.completed != 0) send_completed(a.completed, GW_RESULT_SUCCESS);
-	if (a.want >= 0) {
-		if (a.want) atomic_fetch_add(&starts, 1);
-		atomic_store(&wanted, a.want != 0);
+	if (r.type == GW_REQ_BUILD_DEVICE || r.type == GW_REQ_START) atomic_store(&asked_for, true);
+	if (a.want >= 0 || r.type == GW_REQ_BUILD_DEVICE) {
+		if (a.want == 1) atomic_fetch_add(&starts, 1);
+		if (a.want >= 0) atomic_store(&wanted, a.want == 1);
 		dispatch_semaphore_signal(change);
 	}
 }
@@ -229,16 +232,19 @@ receiver_thread(void *arg)
 	unsigned failures = 0;
 	double counted = 0;
 	uint64_t left_ns = 0;           /* when the last search ended; 0: the device is closed */
-	bool asked = false;
+	unsigned state_asks = 0;        /* without the receiver's software: tries to ask the engine's state */
 
 	(void)arg;
 	for (;;) {
 		const unsigned start = atomic_load(&starts);
 
 		if (!atomic_load(&wanted) || !have || start == failed_at) {
-			if (!have && bare && !asked && atomic_load(&wanted)) {
-				asked = true;
-				gnss_ask_state();
+			if (bare && state_asks < STATE_ASKS && atomic_load(&asked_for)) {
+				if (gnss_ask_state() == 1 && ++state_asks < STATE_ASKS) {
+					dispatch_semaphore_wait(change, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+					continue;
+				}
+				state_asks = STATE_ASKS;
 			}
 			if (atomic_load(&receiver) == GS_SEARCHING || atomic_load(&receiver) == GS_STARTING) {
 				gnss_stop();

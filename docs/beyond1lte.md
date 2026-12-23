@@ -188,7 +188,7 @@ followed projects now have. In the order in which it would be felt.
 | Cameras | the torch only | sensors, the image processor: far |
 | Motion, compass, barometer | the BCM47752 sensor hub, written in this round and not run (docs/sensors-bringup.md) | the phone's first boot with it |
 | Automatic brightness, proximity | read for the log only | the panel's own light taken out of the light sensor's reading |
-| GPS | none | a position engine: Broadcom's is closed, and Scion has none either |
+| Position | from Wi-Fi networks, written and not run; satellites off, `b2l_gnss=1` for trials (docs/location.md) | the phone's first boot with it; for satellites a position engine: Broadcom's is closed, and the one in the chip has given nobody a position |
 | Cellular | none | the Shannon modem's link; far |
 | NFC, ultra wideband | none | not planned (no such radio for iOS's stack) |
 | Wi-Fi power saving | off | the mailbox's deep-sleep handshake (docs/wifi-bringup.md) |

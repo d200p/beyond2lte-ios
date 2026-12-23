@@ -18,6 +18,8 @@ these sources by this repository's own workflow.
 | `bsd/miscfs/apfs/`, `scripts/data-volume/apfs.py`, `mkapfs.py` | oosexgang/hakios-xnu-kernel at af2c289, `fs/apfs` and `tools/apfs` (round 142) | APSL 2.0 (the text: `userspace/hakios-audio/LICENSE.APSL-2.0.txt`) |
 | `bsd/miscfs/apfs/libdeflate/` | Eric Biggers's libdeflate, as HakiOS has it | MIT (`COPYING` there) |
 | `bsd/miscfs/apfs/libzbitmap/` | Corellium's libzbitmap, as HakiOS has it | MIT (one of its two licences) |
+| `bsd/dev/ssp/b2l_shub_gnss.h` | Scion-Project/scion-kernel at 87eb1fbed, `drivers/input/ssp/hakios.ssp_gnss.c`: the sensor hub's satellite side | APSL 2.0 (the text: `userspace/hakios-audio/LICENSE.APSL-2.0.txt`) |
+| `userspace/gnss27/` | the same, `tools/ios27/gnss/` and `userland/src/gnss_chip.*`: the words of locationd's older client, NMEA, the receiver's start | MIT-0, and MIT for `gnss_chip.*` (`NOTICE`, `LICENSE.MIT.txt` there) |
 | `iokit/Kernel/arm/b2l_mali_irq.h` | scion-kernel, `drivers/gpu/mali/hakios.starlte_gpu_irq.h` | MIT-0 |
 
 Facts only, no code: `scripts/mesa/b2l-target/b2l_ycc.h` (how Metal's

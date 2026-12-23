@@ -1615,8 +1615,9 @@ the radio to iOS's Wi-Fi: wifid, the Settings page, the status bar.
     the 4-way handshake on the host) and mode 25's service follow.
   - **What ends the service**: anything iOS asks while a network is
     joined (a leave, another network, power off), or the network
-    letting go. A scan asked while joined is answered from the last
-    list.
+    letting go. A scan asked while joined was answered from the last
+    list; it is a real one now, within limits (`b2l_wifi_air.h`,
+    [location](location.md)).
   - **After every link** the driver sends `WLC_DISASSOC` if still
     associated. It then deletes flow ring 2
     (`MSG_TYPE_FLOW_RING_DELETE`, completion `0x06`), so the next join

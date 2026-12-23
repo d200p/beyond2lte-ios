@@ -35,7 +35,7 @@ gs_request(uint32_t type, bool have, enum gs_receiver rx)
 		a.status = true;
 		break;
 	case GW_REQ_START:
-		a.want = 1;             /* without the receiver's software too: it is then asked for its state, once */
+		a.want = 1;
 		if (have) {
 			a.result = GW_RESULT_SUCCESS;
 			a.completed = rx == GS_SEARCHING ? GW_IND_START_COMPLETED : 0;

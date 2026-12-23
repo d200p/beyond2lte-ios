@@ -513,7 +513,7 @@ Boot arguments of this part: `b2l_bt` (0 to 4), `b2l_bt_ios`,
 
 Not in this round: the microphones, the camera sensors with autofocus and the
 scaler (their drivers use ios-b1lte's PMIC and battery-bus code), haptics, and
-GPS. Nobody has a GPS fix on this phone: the BCM4775 hub needs Samsung's
+GPS (since then: [location](location.md)). Nobody has a GPS fix on this phone: the BCM4775 hub needs Samsung's
 firmware and protocol. The first step proposed is position from Wi-Fi: iOS's
 locationd asks Apple's servers with the access points it sees, and the Wi-Fi
 scan already works (mode 26).

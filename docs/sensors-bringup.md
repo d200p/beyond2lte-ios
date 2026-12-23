@@ -202,9 +202,10 @@ drivers at once could undo each other's. All three now go through one lock
 
 ## Not here
 
-- **GPS.** The same chip. Scion has spoken to its satellite side on the S9
-  and has no position yet: the chip only measures, and the engine that makes a
-  position of it is Broadcom's closed program on Android.
+- **GPS.** The same chip. `b2l_gnss=1` (off by default) opens a way to its
+  satellite side for one program, with this driver's thread as the only one
+  that speaks to the hub ([location](location.md)). Nobody has a position from
+  it without Broadcom's closed program.
 - The step counter and gestures the hub offers: iOS takes those from its own
   coprocessor.
 

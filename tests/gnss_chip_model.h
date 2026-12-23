@@ -8,6 +8,7 @@
  * takes a tenth of a second of it, a write a hundredth. */
 #include <errno.h>
 #include <stdbool.h>
+#include "b2l_gnss_model.h"      /* the kernel's own rules: which calls pass */
 
 enum { M_HEALTHY, M_NO_DEVICE, M_NOT_YET, M_DAMAGED_BLOCK, M_NO_ROM, M_SILENT_ENGINE, M_FALLS };
 static struct {
@@ -249,10 +250,10 @@ t_write(int fd, const void *v, size_t n)
 {
 	const uint8_t *p = v;
 
-	assert(fd == 7 && m.open && n > 0 && n <= 1003);
+	assert(fd == 7 && m.open && n > 0 && n <= B2L_GNSS_ASK_MOST);
 	m.now += 0.01;
 	if (p[0] == 'L') {
-		assert(n <= 161);
+		assert(n <= 1 + B2L_GNSS_SAY_MOST);
 		if (m.lines < 40) { memcpy(m.said[m.lines], p + 1, n - 1); m.said[m.lines][n - 1] = 0; }
 		m.lines++;
 		return (long)n;
@@ -270,6 +271,7 @@ t_write(int fd, const void *v, size_t n)
 	}
 	assert(p[0] == 'R');
 	if (m.kind == M_NOT_YET) { errno = EAGAIN; return -1; }
+	assert(b2l_gnss_check((uint16_t)(p[1] | p[2] << 8), p + 3, n - 3, (uint64_t)((m.now - m.last_kind) * 1000)) == B2L_GNSS_GOOD);
 	m_rpc(p[1] | p[2] << 8, p + 3, (unsigned)n - 3);
 	m_record('A', 1, p[1] | p[2] << 8, NULL, 0);
 	return (long)n;

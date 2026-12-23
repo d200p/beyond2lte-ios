@@ -1,0 +1,181 @@
+# Where the phone is
+
+Two ways: from the Wi-Fi networks around (iOS's own, with Apple's servers) and
+from satellites (the BCM47752, the chip that is also the
+[sensor hub](sensors-bringup.md)). Written on 23 December 2026 from the logs of
+boot 150 and from iOS 27.2.1's own code (24B156); **none of it has run on the
+phone yet**.
+
+## From Wi-Fi
+
+### What stopped it
+
+`locationd` ran for the whole of boot 150 with one pid, Location Services were
+on, and it never asked for a scan. Its log says why:
+
+    @ClxWifi, supported, 0
+    @ClxCell, supported, 0
+
+It has a table of what each product can do (satellites, Wi-Fi, cell towers),
+by the number MobileGestalt makes of `/product product-id` in the device tree.
+Without that number the product is unknown, the table's answer is "nothing",
+and every provider switches itself off. This port keeps the number out of the
+registry on purpose, because backboardd ends when MobileGestalt knows the model
+([audio](audio-bringup.md)); only audiomxd was told.
+
+- `locationd` is told too now (`iokit/Kernel/arm/b2l_product_id.h`). With the
+  iPhone17,2's number its table says satellites, Wi-Fi and cell.
+- If it starts five times, each within 90 s of the one before, it is told no
+  more until the next boot, and is as it was. (Scion sees it end up to three
+  times at the start of a boot on its phones, then run for hours.)
+
+The list a scan gives iOS has what a position needs: address, channel, signal
+and age of every network. The question to Apple's servers needs no account.
+
+### Scans while a network is joined
+
+A scan asked with a network joined was answered with the list of the last scan
+before the join, hours old. locationd would have found the phone where it was
+then. It is a real scan now, made by the thread that owns the radio between two
+frames (`bsd/net/b2l_wifi_air.h` has the rules):
+
+- not in the first seconds of a link, not while frames pass, not two close to
+  one another; a network not heard any more leaves the list by its age;
+- a link lost within 10 s of such a scan, twice, ends them until the next boot;
+- CarPlay gains by it as well: it looks for the car's network while the phone
+  is still on the one of home.
+
+## The service in the place of gpsd
+
+Told that it has a satellite receiver, locationd asks `com.apple.gpsd`. Apple's
+own `gpsd` looks for a receiver of Apple's, ends after a minute without it and
+is started again, for as long as the phone is on (seen by Scion on its S9).
+
+`userspace/gnss27` is a library the kernel gives to `/usr/libexec/gpsd`
+(`b2l_exec_devices.h`). It takes the program's place before its `main` and
+answers locationd:
+
+- **no receiver** (the case of every build as it is): "not initialized", START
+  "not done", nothing else; it sleeps. locationd uses Wi-Fi;
+- **a receiver**: it runs from START to STOP, and rests a minute later. A
+  position is sent when the receiver has a valid one. A void sentence, one that
+  calls itself estimated, typed in or simulated, and 0,0 are not positions.
+
+There is no made-up position in it, not as a test either: Scion saw locationd
+take a false one, move the access points around it to that place in its own
+notes, and find nothing any more until its cache was deleted.
+
+locationd has two clients for this service and chooses by its setting
+`UseLegacyLibXpc`. The words of the older one are known, so
+`userspace/b2l-gpu.c` sets it. It is read when locationd starts, so the first
+boot of a new build may still use the other client, and the second boot counts.
+The switch of Location Services is the owner's and is not touched.
+
+## From satellites
+
+### What the chip can be asked for
+
+| Way | What is known | Verdict |
+| --- | --- | --- |
+| Positions from the engine in the chip, as NMEA sentences in the hub's log | Scion has it running on the S9: started, searching, a GGA and an RMC every second. No satellite was ever measured in full and no position came, under the open sky either | can be asked for; a position is unproven |
+| Raw measurements for a solver of our own | the chip's messages with measurements are not understood by anybody in public, and a solver also needs each satellite's orbit, from the same unread messages | no solver was written: there is nothing to feed it |
+| The vendor's own program on the host | on Android the ordinary navigation is made there. Scion's S20 has real positions, with Samsung's unmodified `gpsd` in a virtual machine | works, closed; not for this port |
+
+So the first way is here, behind `b2l_gnss=1`, and off. What it gives today is
+the log of how far the receiver comes: searching, satellites found, measured,
+used.
+
+### What is missing in the phone's own file
+
+The receiver's baseband runs software that is loaded at every start (26 KB).
+The hub's program has a place for it, and on this phone that place holds a stub
+of 432 bytes: checked in the owner's own `bcm47752_shub.patch`. The real one is
+inside the vendor's `/vendor/bin/hw/gpsd`. `scripts/attach-gnss-esw.py` finds it
+there and writes it into a slot of the private image
+(`bsd/dev/ssp/b2l_gnss_slot.h`), like the hub's program and the Wi-Fi's:
+
+    python3 scripts/attach-gnss-esw.py --gpsd /private/gpsd --check
+    python3 scripts/attach-gnss-esw.py --boot boot-private.img --gpsd /private/gpsd --output boot-private-gnss.img
+
+The script was tried on made-up programs only; the first run with `--check`
+tells whether the S10's `gpsd` has the shape Scion found in the S9's.
+
+### The kernel's part
+
+`/dev/hakios-gnss` (`bsd/dev/ssp/b2l_shub_gnss.h`, after Scion's
+`hakios.ssp_gnss.c`) exists only with `b2l_gnss=1`. The hub it goes through
+gives the phone its rotation, compass and barometer, so:
+
+- one program may open it, `gpsd`, once at a time;
+- nothing is sent before the hub has run for 180 s, and one call at a time;
+- only the calls the receiver's start needs pass: the pin of the antenna's
+  amplifier, four kinds of the hub's log, the receiver's stream and messages,
+  four words of its debug interface. Anything else is refused before the hub
+  sees it (Scion found that some calls hang it, and that too many kinds of log
+  at once end it);
+- a hub that falls while the receiver is in use is started again without it,
+  and the receiver is over until the next boot;
+- when the program goes away the hub's thread ends the search itself;
+- the hub's text can hold positions: with the receiver in use it goes to the
+  program and no more to the kernel's log, and the program logs counts.
+
+### The receiver's start
+
+`userspace/gnss27/gnss_receiver.c`, in Scion's order: the amplifier's pin, the
+hub's log, the stream; the engine to PASSTHROUGH and the software written into
+the baseband through its boot ROM, in 28 blocks, each checked by a sum and a
+CRC; the engine to IDLE and ON; the search. About 20 s. Three starts that fail
+one after the other are the last ones. The radio table the S9 needs cut short is
+left as it is: this phone's program has another one, at another place.
+
+Without the software in the image but with `b2l_gnss=1`, the engine is only
+asked for its state, once, when locationd looks for a receiver and the hub has
+run long enough; the answer is a line in the log.
+
+## Boot arguments
+
+| Argument | |
+| --- | --- |
+| `b2l_product_id` | who is told the product's number: 3 audiomxd and locationd (default), 1 audiomxd, 2 locationd, 0 nobody |
+| `b2l_wifi_air` | 0: a scan with a network joined is answered from the old list, as before |
+| `b2l_gnss_ios` | 0: Apple's gpsd is left as it is, and locationd's setting is taken away |
+| `b2l_gnss` | 1: the satellite receiver may be used; default 0 |
+
+## What to look at
+
+In the kernel's log:
+
+- `B2L LOCATION: locationd reads /product product-id`, once or a few times;
+  `it is told no model any more` means it kept ending;
+- `B2L LOCATION SEED:` with `error=0`, and
+  `B2L DEVICES: library selected for /usr/libexec/gpsd`;
+- `B2L WIFI STA: a scan asked while a network is joined:` and
+  `mode 26: scan N with the network joined: done after X ms`; a link lost
+  after them is said too;
+- with `b2l_gnss=1`, the lines of `B2L SHUB: the satellites:`.
+
+In iOS's log:
+
+- `@ClxWifi, supported, 1` where it was 0; `WifiScan, execute` and then
+  answers of the location servers; a `#gpsd,status` line with `device_init,0`;
+- `b2l-gnss`: `in the place of gpsd: ...`, `locationd is connected`, each
+  START and STOP with its answer; with a receiver, a line of counts a minute;
+- the pid of locationd, the same from the first minutes on.
+
+On the phone: Maps with the arrow's button shows a blue circle some tens of
+metres wide indoors; Weather offers the place where one is.
+
+## Tests
+
+`tests/test_product_id.py`, `test_wifi_air.py`, `test_gnss_pipe.py` (the device
+on the driver of the hub, against the made-up hub of `tests/ssp`, with twelve
+broken variants), `test_gnss_slot.py`, `test_gnss_service.py` (the service's
+words read back, its answers, and the receiver's start against a made-up
+baseband); `test_exec_devices.py` and `test-lwcr.py` for the library's way in.
+
+## Not here
+
+- A position from satellites. See the table above.
+- Help for the receiver (time, orbits, a rough place): locationd offers it, and
+  what this engine takes is not known. It is answered "not done".
+- Cell towers: there is no modem.

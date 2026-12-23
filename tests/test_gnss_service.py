@@ -3,9 +3,9 @@
 - what it says to locationd, read back by a small protobuf reader of this file's own;
 - what it answers when there is a receiver and when there is none: a success only when it is true;
 - a position is made only of a receiver's own valid sentence, never of an estimated, typed in, simulated or empty one;
-- the receiver's start against a made-up device and a made-up baseband (gnss_chip_model.h): every byte of its software
-  arrives where it belongs, a damaged block is written again, each way of failing ends, in bounded time, with the
-  device closed; without the software nothing is started."""
+- the receiver's start against a made-up device and a made-up baseband (gnss_chip_model.h): each call is one the
+  kernel's own rule lets through, every byte of the software arrives where it belongs, a damaged block is written
+  again, each way of failing ends in bounded time with the device closed; without the software nothing is started."""
 from pathlib import Path
 import struct, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -205,7 +205,8 @@ int main(void)
 
 	/* 8. no software in the image: the engine's state is asked for, and nothing else is */
 	fresh(M_HEALTHY); m.pieces = 0; assert(gnss_find(&sink_) == GNSS_BARE);
-	gnss_ask_state();
+	m.kind = M_NOT_YET; assert(gnss_ask_state() == 1 && !m.open && lines_said == 0); m.kind = M_HEALTHY;
+	assert(gnss_ask_state() == 0);
 	assert(!m.open && !m.stream && m.resets == 0 && m.kinds == 0 && !m.pin && m.state == 2 && strstr(last_line, "state 2"));
 	assert(gnss_start() == -1 && m.resets == 0 && !m.pin && !m.open);
 	puts("end");
@@ -252,7 +253,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     (tmp / "t.c").write_text(TEST, encoding="utf-8")
     subprocess.run(["cc", "-std=gnu11", "-O0", "-g", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "userspace/gnss27"),
-                    "-I", str(ROOT / "tests"), str(tmp / "t.c"), "-o", str(tmp / "t"), "-lm"], check=True)
+                    "-I", str(ROOT / "tests"), "-I", str(ROOT / "xnu-overlay/bsd/dev/ssp"), str(tmp / "t.c"), "-o", str(tmp / "t"), "-lm"], check=True)
     out = subprocess.run([str(tmp / "t")], check=True, capture_output=True, text=True).stdout.splitlines()
 assert out[-1] == "end"
 build = (ROOT / "scripts/build-gpu-library.py").read_text(encoding="utf-8")

@@ -67,8 +67,9 @@ code is used (`docs/third-party.md`):
 - What iOS must know of the phone: `/product/audio acoustic-id` 8017 (the
   iPhone17,2's; `b2l_audio_adt=0` leaves it out) and `/product product-id`.
   The second one is not put in the registry: only audiomxd's reads by name
-  are answered with it (`b2l_product_id_for`, patch 0080; `b2l_product_id=0`
-  for nobody). ios-b1lte found that backboardd ends when MobileGestalt knows
+  are answered with it (`b2l_product_id_for`, patch 0080), and locationd's
+  ([location](location.md)); `b2l_product_id` is 1 for the first, 2 for the
+  second, 3 for both (the default) and 0 for nobody. ios-b1lte found that backboardd ends when MobileGestalt knows
   the model.
 - The scheduler's smallest realtime computation is 40 us instead of 50
   (patch 0080): the phone's counter runs at 26 MHz and iOS's audio thread asks

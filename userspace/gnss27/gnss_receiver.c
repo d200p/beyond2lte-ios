@@ -182,20 +182,21 @@ gnss_off(void)
 	is_open = powered = false;
 }
 
-void
+int
 gnss_ask_state(void)
 {
 	char s[120];
-	int state;
+	int state, ready;
 
-	if (opened() != 0) return;
-	if (gc_ready() == 1) {
+	if (opened() != 0) return 0;
+	if ((ready = gc_ready()) == 1) {
 		state = gc_state_asked();
 		snprintf(s, sizeof(s), state < 0 ? "the engine does not say its state" : "the engine is in state %d; its software is not in the image", state);
 		line(s);
 	}
 	gc_close();
 	is_open = false;
+	return ready == 0;
 }
 
 int
