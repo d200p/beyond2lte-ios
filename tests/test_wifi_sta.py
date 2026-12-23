@@ -215,6 +215,8 @@ static void radio_other_refused(void) {
 
 /* round 144: the radio takes the scan and ends before it is done */
 static void radio_ends(void) { assert(take() == 1); b2l_wifi_sta_gone(); }
+/* the same while a scan of a joined network's waits: nobody took it, nobody will */
+static void radio_ends_joined(void) { assert(b2l_wifi_sta_air_wanted()); b2l_wifi_sta_gone(); radio_do = NULL; }
 /* a scan while a network is joined, as wifi_air_step makes it: it never goes through the mailbox */
 static const uint8_t ap3[6] = { 2, 0, 0, 0, 0, 3 };
 static unsigned air_want_n, air_want_ssid;
@@ -728,6 +730,15 @@ int main(void) {
         assert(!b2l_wifi_sta_start(mac, NULL, 0, NULL, 0));
         radio_do = radio_scan;
         assert(!attached->scan(&sc));
+        /* and when it ends with a network joined, a scan does not wait its 12 s either */
+        memset(&j, 0, sizeof(j));
+        memcpy(j.ssid, "HomeNet", 7); j.ssid_length = 7; j.security = HAKIOS_STA_WPA2_PSK;
+        memcpy(j.passphrase, "secret passphrase", 17); j.passphrase_length = 17;
+        radio_do = radio_join_pass;
+        assert(!attached->join(&j));
+        const unsigned before = sleeps_out;
+        radio_do = radio_ends_joined;
+        assert(ops.scan(&sc) == ENXIO && attached == NULL && sleeps_out == before && !b2l_wifi_sta_air_wanted());
     }
     assert(wakeups >= 2 * radio_runs && sleeps_out >= 5);    /* every request and answer woke the other side */
     puts("ok");
