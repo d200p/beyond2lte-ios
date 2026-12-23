@@ -103,7 +103,8 @@ Checked on the computer only: every function that reads the number, in the three
 images, was run in an emulator with 0 and with 0x20. What differs is the set of
 sensors, an antenna's number for a satellite receiver that is not there, one
 number in CoreLocation whose use is not known, and locationd's list of position
-providers, which the library keeps as it is today, empty. Thirteen readers
+providers. The library writes that list itself: empty, as it is today, or Wi-Fi
+alone when the kernel tells locationd the model. Thirteen readers
 (eight in locationd, all of satellite positioning, five in CoreLocation) could
 not be followed to their end.
 

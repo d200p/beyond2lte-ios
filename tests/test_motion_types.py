@@ -59,7 +59,7 @@ int main(void)
 		for (unsigned k = 0; k < m->answers; k++) assert((m->answer[k].token & 7) == 0 && (m->answer[k].at & 3) == 0 && m->answer[k].token - m->base < 0x50000000 &&
 		    (m->answer[k].at + 4 <= m->answer[k].token || m->answer[k].at >= m->answer[k].token + 8));
 	}
-	assert(loc && loc->answers == 2 && loc->answer[0].value == 0);          /* the providers: none, and first */
+	assert(loc && loc->answers == 2 && loc->answer[0].value == B2L_MOTION_PROVIDERS);       /* the providers first */
 	memory = calloc(1, BYTES);
 	assert(memory && ((uintptr_t)memory & 7) == 0);
 	const intptr_t slide = (intptr_t)((uintptr_t)memory - loc->base);
@@ -72,6 +72,10 @@ int main(void)
 		for (uint64_t at = 0x25c0000; at < 0x25c2000; at++) others += memory[at];
 		assert(others == 16 * 255 + 0x20);
 	}
+	/* a kernel that tells locationd the model: Wi-Fi, and nothing else */
+	plain(); motion_providers = B2L_MOTION_WIFI; LOADED();
+	assert(token(0) == ~0ull && value(0) == 2 && value(1) == 0x20 && motion_told == 4);
+	motion_providers = 0; plain(); LOADED();
 	/* dyld may say it twice: then the answers are there, and stay */
 	motion_image_loaded((const struct mach_header *)memory, slide);
 	assert(value(1) == 0x20 && motion_told == 4 && motion_refused == 4);
@@ -119,7 +123,8 @@ BROKEN = [
     ("l->cmdsize < sizeof(*l) || l->cmdsize > (uint64_t)(end - c)", "l->cmdsize == 1"),
     ("*(const volatile uint64_t *)(uintptr_t)(a->token + (uint64_t)slide) != 0 ||", "false_ ||"),
     ("*(const volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) != 0)", "false_)"),
-    ("0x1025c0f60, 0x1025c0f68, 0 }", "0x1025c0f60, 0x1025c0f68, B2L_MOTION_TYPE }"),
+    ("a->value == B2L_MOTION_PROVIDERS ? motion_providers : a->value", "a->value"),
+    ("0x1025c0f70, 0x1025c0f68, B2L_MOTION_PROVIDERS", "0x1025c0f70, 0x1025c0f68, B2L_MOTION_TYPE"),
     ("|| !strcmp(program, \"SpringBoard\")", ""),
     ("(sensors & B2L_MOTION_NEEDED) != B2L_MOTION_NEEDED", "(sensors & B2L_MOTION_NEEDED) == 0"),
 ]

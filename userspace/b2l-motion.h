@@ -19,7 +19,8 @@
  * untouched; anything else and nothing at all is written. Nothing of the image's code is changed.
  *
  * locationd has one more answer that hangs on the type: the set of its position providers, which with 0x20 would name
- * a GPS receiver this phone's iOS does not have. It is written down first as what it is today, none.
+ * a GPS receiver this phone's iOS does not have. It is written down first: none, as today; or Wi-Fi alone in a kernel
+ * that tells locationd the model (/product product-id), which is there for positions made of the networks around.
  *
  * The kernel says whom to tell and what is there: the sysctl kern.b2l_sensors (bsd/dev/b2l_shub.c), 0 when the hub does
  * not run. Boot argument b2l_motion: 1 the apps, 2 locationd, 3 both (as it is by itself), 0 nobody.
@@ -36,6 +37,8 @@
 #define B2L_MOTION_TYPE 0x20u           /* HID accelerometer, gyroscope, compass, barometer; no coprocessor */
 #define B2L_MOTION_APPS 0x100           /* kern.b2l_sensors, beside the sensors in bits 0 to 3 */
 #define B2L_MOTION_LOCATIOND 0x200
+#define B2L_MOTION_PROVIDERS 0xffffffffu /* in the table: motion_providers, below */
+#define B2L_MOTION_WIFI 0x2u            /* the providers' bit of the Wi-Fi one ("@ClxWifi, supported") */
 #define B2L_MOTION_NEEDED 0x7           /* accelerometer, gyroscope and magnetometer: the type promises all three */
 
 struct motion_answer {
@@ -56,11 +59,12 @@ static const struct motion_image motion_images[] = {
 	{ "CoreLocation", 0x1a7b82000, { 0xb3, 0xfb, 0x74, 0x82, 0x6f, 0xa8, 0x3c, 0x0b, 0x9a, 0x02, 0x59, 0x1b, 0xaa, 0xdb, 0x87, 0xaa },
 	    1, { { 0x1edf2a018, 0x1edf2a000, B2L_MOTION_TYPE } } },
 	{ "locationd", 0x100000000, { 0x41, 0xb9, 0x46, 0xf0, 0xa9, 0x84, 0x3d, 0x21, 0xbc, 0x0e, 0xc9, 0x43, 0xa4, 0x04, 0x6f, 0xf7 },
-	    2, { { 0x1025c0f60, 0x1025c0f68, 0 }, { 0x1025c1118, 0x1025c1110, B2L_MOTION_TYPE } } },
+	    2, { { 0x1025c0f70, 0x1025c0f68, B2L_MOTION_PROVIDERS }, { 0x1025c1118, 0x1025c1110, B2L_MOTION_TYPE } } },
 };
 #define MOTION_IMAGES (sizeof(motion_images) / sizeof(motion_images[0]))
 
 static unsigned motion_told, motion_refused;    /* bits by motion_images[] */
+static uint32_t motion_providers;
 
 /* does the image write to all of [at, at + bytes) itself? */
 static int
@@ -125,7 +129,7 @@ motion_image_tell(const struct motion_image *image, const struct mach_header_64 
 	for (unsigned i = 0; i < image->answers; i++) {
 		const struct motion_answer *a = &image->answer[i];
 
-		*(volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) = a->value;
+		*(volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) = a->value == B2L_MOTION_PROVIDERS ? motion_providers : a->value;
 		/* ~0: done, for whoever asks from now on, on any processor */
 		__atomic_store_n((uint64_t *)(uintptr_t)(a->token + (uint64_t)slide), ~0ull, __ATOMIC_RELEASE);
 	}

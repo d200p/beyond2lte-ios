@@ -28,6 +28,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
@@ -430,6 +431,31 @@ rate_install(const char *args)
 	dispatch_resume(timer);
 }
 
+/* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
+static int
+motion_model_told(void)
+{
+	unsigned (*from_path)(unsigned, const char *) = (unsigned (*)(unsigned, const char *))dlsym(RTLD_DEFAULT, "IORegistryEntryFromPath");
+	CFTypeRef (*property)(unsigned, CFStringRef, CFAllocatorRef, unsigned) =
+	    (CFTypeRef (*)(unsigned, CFStringRef, CFAllocatorRef, unsigned))dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
+	int (*release)(unsigned) = (int (*)(unsigned))dlsym(RTLD_DEFAULT, "IOObjectRelease");
+
+	if (from_path == NULL || property == NULL || release == NULL) {
+		return 0;
+	}
+	const unsigned product = from_path(0, "IODeviceTree:/product");
+	if (product == 0) {
+		return 0;
+	}
+	CFTypeRef id = property(product, CFSTR("product-id"), kCFAllocatorDefault, 0);
+	release(product);
+	if (id == NULL) {
+		return 0;
+	}
+	CFRelease(id);
+	return 1;
+}
+
 /* the motion sensors: before CoreMotion's own code, or CoreLocation's, first asks what the phone has */
 static void
 motion_start(void)
@@ -441,10 +467,13 @@ motion_start(void)
 	    !motion_wanted(getprogname(), sensors)) {
 		return;
 	}
+	if (strcmp(getprogname(), "locationd") == 0 && motion_model_told()) {
+		motion_providers = B2L_MOTION_WIFI;
+	}
 	_dyld_register_func_for_add_image(motion_image_loaded);
 	if (motion_told != 0 || motion_refused != 0) {
-		os_log(log_handle, "motion sensors: told to images %{public}#x, refused by %{public}#x (1 CoreMotion, 2 CoreLocation, 4 locationd)",
-		    motion_told, motion_refused);
+		os_log(log_handle, "motion sensors: told to images %{public}#x, refused by %{public}#x (1 CoreMotion, 2 CoreLocation, 4 locationd); providers %{public}#x",
+		    motion_told, motion_refused, motion_providers);
 	}
 }
 
