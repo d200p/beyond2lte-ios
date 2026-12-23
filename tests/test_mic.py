@@ -48,6 +48,7 @@ def cut(text, first, last):
 power = (ARM / "B2LPower.cpp").read_text(encoding="utf-8")
 assert power.index("\t\tb2l_shub_quiesce();\n") < power.index("\t\tb2l_mic_quiesce();\n") < power.index("\t\tb2l_battery_halt_begin();")
 
+clock = (ARM / "b2l_rtc.h").read_text(encoding="utf-8")
 # the PMIC: only the codec's supply may be written, never above 1.2 V, and two callers never share the queue
 PMIC = r'''
 #include <cassert>
@@ -65,6 +66,7 @@ static int b2l_acpm_call(const struct b2l_acpm_io *, struct b2l_acpm_channel *, 
 }
 @@NAMES@@
 @@SUPPLY@@
+@@CLOCK@@
 struct B2LMali {
  bool pmicReady = true; struct b2l_acpm_io acpm; struct b2l_acpm_channel acpmPmic;
  int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read);
@@ -81,6 +83,8 @@ static void second() {
  for (int i = 0; i < 2; i++) { waited = 0; assert(b2l_pmic_rw(1, 0x57, 0, &v) == -1 && waited >= 100000 && waited < 101000 && calls == was); }
  /* the sensor hub's supply is on the same turn */
  { uint8_t a, b; waited = 0; assert(b2l_hub_supply(1, &a, &b) == B2L_HUB_SUPPLY_FAILED && waited >= 100000 && waited < 101000 && calls == was); }
+ /* and so is the clock */
+ waited = 0; assert(b2l_pmic_clock_set(1798064642) == -1 && waited >= 100000 && waited < 101000 && calls == was);
 }
 /* the power going off waits once for all its five calls, goes on without the turn, and does not give it away either */
 static void going_off() {
@@ -109,11 +113,16 @@ int main() {
  { uint8_t a, b; meanwhile = second; const unsigned n = calls; assert(b2l_hub_supply(1, &a, &b) == B2L_HUB_SUPPLY_ON && a == 0xab && calls == n + 1 && last[0] == 0x15a); }
  { uint8_t a, b; answers = false; assert(b2l_hub_supply(1, &a, &b) == B2L_HUB_SUPPLY_FAILED); answers = true; }
  waited = 0; assert(b2l_pmic_rw(1, 0x57, 0, &v) == 0 && !waited);
+ /* the clock: its chip counts in some other way (0xab), so one question and no more; the turn is given back */
+ { meanwhile = second; const unsigned n = calls; assert(b2l_pmic_clock_set(1798064642) == 3 && calls == n + 1 && last[0] == 0x200); }
+ { answers = false; assert(b2l_pmic_clock_set(1798064642) == 2); answers = true; }
+ waited = 0; assert(b2l_pmic_rw(1, 0x57, 0, &v) == 0 && !waited);
  one.pmicReady = false; assert(b2l_pmic_rw(1, 0x57, 0, &v) == -1);
  puts("PASS"); return 0;
 }
 '''.replace("@@NAMES@@", cut(mali, "#define B2L_PMIC_TYPE_RTC ", 'extern "C" int proc_selfpid(')).replace(
     "@@SUPPLY@@", (ROOT / "xnu-overlay/bsd/dev/ssp/b2l_hub_supply.h").read_text(encoding="utf-8")).replace(
+    "@@CLOCK@@", cut(clock, "#define B2L_RTC_CHANNEL", "/* One MFD request") + cut(clock, "/* The registers' bytes", "#endif /* _B2L_RTC_H")).replace(
     "@@CALL@@", cut(mali, "int\nB2LMali::pmicCall(", 'extern "C" void\nb2l_pmic_power_off_prepare(')).replace(
     "@@RW@@", cut(mali, 'extern "C" int\nb2l_pmic_rw(', "bool\nb2l_mali_queue_idle("))
 
