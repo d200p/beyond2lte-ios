@@ -2,10 +2,10 @@ S10 port, round 144: the mark of a try (bsd/dev/b2l_try.c), for what a build doe
 
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -238,6 +238,7 @@
- bsd/dev/b2l_mfc_dec.c optional b2l
+@@ -239,6 +239,7 @@
  bsd/dev/b2l_haptic.c optional b2l
  bsd/dev/b2l_shub.c optional b2l
+ bsd/dev/b2l_camera.c optional b2l
 +bsd/dev/b2l_try.c optional b2l
  bsd/kern/b2l_data_volume.c optional b2l
  bsd/miscfs/apfs/apfs_deflate.c optional b2l
