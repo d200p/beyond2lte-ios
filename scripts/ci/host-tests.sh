@@ -31,6 +31,7 @@ python3 tests/test_early_console.py xnu
 python3 tests/test_platform_error.py xnu
 python3 tests/test_acpm_diagnostics.py
 python3 tests/test_rtc.py
+python3 tests/test_clock_set.py
 python3 tests/test_wifi_sta.py
 python3 tests/test_wifi_scan_results.py
 python3 tests/test_wifi_chanspec.py

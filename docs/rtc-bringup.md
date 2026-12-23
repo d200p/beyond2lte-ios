@@ -35,3 +35,28 @@ simulated APM firmware.
 The way to the clock (MFD channel 2, the latch, the registers) follows
 malthiscode/ios-b1lte's build 0207 (BSD-2-Clause, APSL-2.0 and MIT
 files). Its own code is not copied here.
+
+## Round 144: the clock is set
+
+The chip counts from the battery, with the phone off too, but nothing had
+ever told it the date: it said 2019. So every start was at the build's
+date until the Wi-Fi was there, 65 to 72 s in, and then jumped forward by
+hours; without a network it stayed there.
+
+- **When**: XNU calls the platform's `setGMTTimeOfDay` after iOS sets the
+  time (`timed`, once it has the network's). When the chip is 2 s off or
+  more it is written. A date from before the kernel was made is not.
+- **How**: as Samsung's driver does. The control register must say 24
+  hours, binary; else nothing is written. The seven registers from 0x05
+  are a buffer; WUDR (bit 1 of 0x02) moves them into the counters. Then
+  they are latched and read back. The PMIC's channel is taken by turns
+  with the other callers (`b2l_pmic_take`).
+- **The log**: "B2L RTC: iOS has set the time; the PMIC's clock was N s
+  off: set, the next start has the date". At the next start: "calendar
+  set from the PMIC".
+- **Off**: the boot-arg `b2l_rtc_set=0`.
+- `kern.monotonicclock` goes on from the chip, so at the first start
+  after this it is years ahead of the last one, once.
+- `kern.monotoniclock_offset_usecs`, where `timed` keeps the date's
+  distance from `kern.monotonicclock_usecs`, is there now, from 0 at each
+  start.

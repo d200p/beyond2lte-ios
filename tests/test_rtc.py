@@ -78,7 +78,51 @@ static void set_time(unsigned y, unsigned mo, unsigned d, unsigned h, unsigned m
  pmic[5] = (uint8_t)s; pmic[6] = (uint8_t)mi; pmic[7] = (uint8_t)h; pmic[8] = 1 << 3; pmic[9] = (uint8_t)d;
  pmic[10] = (uint8_t)mo; pmic[11] = (uint8_t)(y - 2000);
 }
+/* Setting it (round 144): a chip whose counters move only with WUDR, and are read only after RUDR. */
+static uint8_t chip[32], buffer[7], seen[7];
+static int fails_at, calls, moved;
+static int one(void *c, uint8_t reg, int value) {
+ (void)c;
+ if (++calls == fails_at) return -1;
+ assert(reg <= 0x0B && reg != 1 && reg != 3 && reg != 4);              /* never WTSR/SMPL, the capacitor, the hundredths */
+ if (value < 0) return reg >= B2L_RTC_REG_SEC ? seen[reg - B2L_RTC_REG_SEC] : chip[reg];
+ assert(value <= 0xff && reg != B2L_RTC_REG_CTRL);
+ if (reg >= B2L_RTC_REG_SEC) { buffer[reg - B2L_RTC_REG_SEC] = (uint8_t)value; return 0; }
+ assert(reg == B2L_RTC_REG_UPDATE && !(value & 0x14));                  /* no alarm, no freeze */
+ if (value & B2L_RTC_WUDR) { memcpy(&chip[B2L_RTC_REG_SEC], buffer, 7); moved++; }
+ if (value & B2L_RTC_RUDR) memcpy(seen, &chip[B2L_RTC_REG_SEC], 7);
+ chip[reg] = (uint8_t)(value & ~3);
+ return 0;
+}
+static void setting(void) {
+ uint8_t d[7];
+ /* there and back, every 11 hours and a bit for a century, and the days of the week */
+ for (int64_t t = 946684800; t < 4102444800; t += 40009) {
+  assert(b2l_rtc_from_epoch(t, d) && b2l_rtc_to_epoch(d) == t);
+  assert(d[3] == 1u << ((t / 86400 + 4) % 7) && !!(d[2] & 0x40) == ((d[2] & 0x1f) >= 12));
+ }
+ assert(!b2l_rtc_from_epoch(946684799, d) && !b2l_rtc_from_epoch(4102444800, d));
+ assert(b2l_rtc_from_epoch(1798064642, d) && d[6] == 26 && d[5] == 12 && d[4] == 23 && d[3] == 1 << 3);        /* a Wednesday */
+ chip[0] = B2L_RTC_MODEL24; chip[2] = 0x54; chip[11] = 19;
+ assert(b2l_rtc_set(one, NULL, dl, 1798064642) == 0 && moved == 1 && b2l_rtc_to_epoch(&chip[5]) == 1798064642);
+ assert(chip[2] == 0x40);                                               /* the other bits are kept, FREEZE and AUDR are not */
+ /* a chip that answers nothing at some step: until the buffer is moved the counters are as they were */
+ for (int i = 1; i <= 20; i++) {
+  static const int8_t step[21] = { 0, 2, 4, 5, 5, 5, 5, 5, 5, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7 };
+  uint8_t was[7];
+  memcpy(was, &chip[5], 7);
+  calls = moved = 0; fails_at = i;
+  const int e = b2l_rtc_set(one, NULL, dl, 1798064642 + 86400 * i);
+  assert(e == step[i]);
+  assert(e == 0 || e == 7 ? moved == 1 : !moved && !memcmp(was, &chip[5], 7));
+ }
+ fails_at = 0; moved = 0;
+ chip[0] = 0; assert(b2l_rtc_set(one, NULL, dl, 1798064642) == 3 && !moved);
+ chip[0] = 3; assert(b2l_rtc_set(one, NULL, dl, 1798064642) == 3 && !moved);
+ assert(b2l_rtc_set(one, NULL, dl, 0) == 1 && !moved);
+}
 int main(void) {
+ setting();
  uint8_t d[B2L_RTC_NREGS];
  int why;
  S(B2L_ACPM_INITDATA + B2L_ACPM_FW_CHANNELS) = TABLE;
@@ -127,7 +171,7 @@ def main():
         assert run.returncode == 0, (run.stdout or '') + (run.stderr or '')[-1500:]
         got = [int(x) for x in run.stdout.split()]
         assert got == [calendar.timegm((2026, 12, 14, 18, 30, 5)), calendar.timegm((2024, 2, 29, 23, 59, 59))], got
-    print('RTC: MFD latch and bulk read, stale reply dropped, leap day, refusals passed')
+    print('RTC: MFD latch and bulk read, stale reply dropped, leap day, refusals, and the clock set passed')
 
 
 if __name__ == '__main__':

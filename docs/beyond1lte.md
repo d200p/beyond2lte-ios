@@ -196,7 +196,6 @@ followed projects now have. In the order in which it would be felt.
 | System sleep | none | everything above it first |
 | Speaker protection | none: keep the volume at 60 to 70 % | the amplifiers' protection firmware |
 | Daemons that restart for ever | seputil, lskdd and others | a write on iOS's own partition, with the owner's word |
-| `kern.monotonicclock_usecs` | not answered | on an iPhone a platform driver gives it; its rate's meaning is not known, so it is not made up |
 | Display selectors 50 and 55 | not answered | brightness correction and a data block not understood: not made up |
 | fileindexerd | ends twice a boot | it cannot subscribe to file events (ENODEV) |
 

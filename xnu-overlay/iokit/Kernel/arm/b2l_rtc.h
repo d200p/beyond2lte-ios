@@ -15,6 +15,10 @@
  * the reply's cmd[1] bits 24-31 are the APM status, bits 8-15 a read byte, and a
  * bulk read's bytes come in cmd[2] (first four) and cmd[3].
  *
+ * Round 144: and set, once iOS has the time from the network, so that the next start has the right date from its first
+ * second (b2l_rtc_set, below). The order is the one of Samsung's driver: the seven registers, which are a buffer, then
+ * WUDR in the update register, which moves them into the counters.
+ *
  * Free of kernel types so the host test can run it.
  */
 #ifndef _B2L_RTC_H
@@ -29,7 +33,11 @@
 #define B2L_RTC_REG_SEC     0x05u
 #define B2L_RTC_NREGS       7u
 #define B2L_RTC_RUDR        0x01u   /* latch the counters into the read buffer */
+#define B2L_RTC_WUDR        0x02u   /* move the buffer written into the counters */
 #define B2L_RTC_UDR_BITS    0x17u   /* WUDR | FREEZE | RUDR | AUDR, cleared before RUDR */
+#define B2L_RTC_REG_CTRL    0x00u
+#define B2L_RTC_MODEL24     0x02u   /* CTRL: hours to 24 */
+#define B2L_RTC_BCD         0x01u   /* CTRL: not binary */
 #define B2L_RTC_FUNC_READ   0u
 #define B2L_RTC_FUNC_WRITE  1u
 #define B2L_RTC_FUNC_BULK   3u
@@ -106,6 +114,81 @@ b2l_rtc_read(const struct b2l_acpm_io *io, uint8_t d[B2L_RTC_NREGS], int *why)
 	int64_t t = b2l_rtc_to_epoch(d);
 	*why = t >= B2L_RTC_FLOOR ? 0 : 5;
 	return *why ? 0 : t;
+}
+
+/* The registers' bytes for that many seconds since 1970 UTC; 0 when the chip cannot hold the date (2000 to 2099). */
+static inline int
+b2l_rtc_from_epoch(int64_t t, uint8_t d[B2L_RTC_NREGS])
+{
+	if (t < 946684800 || t >= 4102444800) {
+		return 0;
+	}
+	const int64_t days = t / 86400, left = t % 86400, z = days + 719468;
+	const int64_t era = z / 146097, doe = z - era * 146097;
+	const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+	const int64_t month = mp < 10 ? mp + 3 : mp - 9, year = yoe + era * 400 + (month <= 2), hour = left / 3600;
+
+	d[0] = (uint8_t)(left % 60);
+	d[1] = (uint8_t)(left / 60 % 60);
+	d[2] = (uint8_t)(hour | (hour >= 12 ? 0x40 : 0));       /* bit 6: afternoon, which Samsung sets with 24 hours too */
+	d[3] = (uint8_t)(1u << ((days + 4) % 7));               /* 1970 began on a Thursday; Sunday is bit 0 */
+	d[4] = (uint8_t)(doy - (153 * mp + 2) / 5 + 1);
+	d[5] = (uint8_t)month;
+	d[6] = (uint8_t)(year - 2000);
+	return 1;
+}
+
+/* One register of the block, read (value < 0) or written; the byte read, 0 for a write, or -1. */
+typedef int (*b2l_rtc_reg_fn)(void *ctx, uint8_t reg, int value);
+
+/*
+ * Set the counters, and read them back. 0 done; else the step that failed: 1 no such date, 2 the control register not read,
+ * 3 the chip does not count to 24 in binary (its mode is left alone), 4 the update register, 5 the buffer, 6 the move
+ * into the counters, 7 the counters say something else afterwards. Up to step 5 the counters are as they were.
+ */
+static inline int
+b2l_rtc_set(b2l_rtc_reg_fn reg, void *ctx, void (*delay_us)(void *ctx, uint32_t us), int64_t t)
+{
+	uint8_t d[B2L_RTC_NREGS], back[B2L_RTC_NREGS];
+
+	if (!b2l_rtc_from_epoch(t, d)) {
+		return 1;
+	}
+	const int mode = reg(ctx, B2L_RTC_REG_CTRL, -1);
+	if (mode < 0) {
+		return 2;
+	}
+	if ((mode & (B2L_RTC_MODEL24 | B2L_RTC_BCD)) != B2L_RTC_MODEL24) {
+		return 3;
+	}
+	int update = reg(ctx, B2L_RTC_REG_UPDATE, -1);
+	if (update < 0) {
+		return 4;
+	}
+	update &= (int)~B2L_RTC_UDR_BITS;
+	for (uint8_t i = 0; i < B2L_RTC_NREGS; i++) {
+		if (reg(ctx, (uint8_t)(B2L_RTC_REG_SEC + i), d[i]) != 0) {
+			return 5;
+		}
+	}
+	if (reg(ctx, B2L_RTC_REG_UPDATE, update | (int)B2L_RTC_WUDR) != 0) {
+		return 6;
+	}
+	delay_us(ctx, 1000);
+	if (reg(ctx, B2L_RTC_REG_UPDATE, update | (int)B2L_RTC_RUDR) != 0) {
+		return 7;
+	}
+	delay_us(ctx, 1000);
+	for (uint8_t i = 0; i < B2L_RTC_NREGS; i++) {
+		const int v = reg(ctx, (uint8_t)(B2L_RTC_REG_SEC + i), -1);
+		if (v < 0) {
+			return 7;
+		}
+		back[i] = (uint8_t)v;
+	}
+	const int64_t is = b2l_rtc_to_epoch(back);
+	return is >= t && is <= t + 2 ? 0 : 7;
 }
 
 #endif /* _B2L_RTC_H */

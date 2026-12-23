@@ -19,6 +19,7 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
+#include <arm64/b2l_diag.h>
 #include "b2l_rtc.h"
 extern "C" void b2l_early_trace(const char *fmt, ...);
 /* configd's InterfaceNamer logs "timed out waiting for IOKit to quiesce" and
@@ -54,6 +55,7 @@ public:
 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
 	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
+	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(B2LPlatformExpert, IODTPlatformExpert);
 
@@ -135,7 +137,7 @@ b2l_pmic_rtc_seconds(void)
 
 /*
  * Round 122: kern.monotonicclock (bsd/kern/b2l_diag.c), the seconds of a clock
- * that is never set and goes on across sleeps and restarts. locationd keeps its
+ * that is never set while the phone runs and goes on across sleeps and restarts. locationd keeps its
  * times in it and logged a fault 93 times in boot 121 because it was missing.
  * The PMIC's counter plus the time since it was read; without it, the time
  * since boot.
@@ -150,27 +152,85 @@ b2l_monotonic_seconds(void)
 	return seconds > INT32_MAX ? INT32_MAX : (uint32_t)seconds;
 }
 
+/* The calendar less the time since the start, in nanoseconds; 0: not known yet. One word, so that whoever reads it while
+ * it is set has the one or the other. */
+static int64_t b2l_calendar_ns;
+
+static int64_t
+b2l_uptime_ns(void)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return (int64_t)ns;
+}
+
 long
 B2LPlatformExpert::getGMTTimeOfDay(void)
 {
-	static int64_t base;
-	static uint64_t at;
 	static bool read;
 	if (!read) {
 		read = true;
-		base = b2l_pmic_rtc_seconds();
+		int64_t base = b2l_pmic_rtc_seconds();
 		if (base < B2L_BUILD_EPOCH) {
 			base = B2L_BUILD_EPOCH;
 			IOLog("B2L RTC: the clock starts at the build's date\n");
 		}
-		at = mach_absolute_time();
+		if (base != 0) {
+			__atomic_store_n(&b2l_calendar_ns, base * (int64_t)NSEC_PER_SEC - b2l_uptime_ns(), __ATOMIC_RELEASE);
+		}
 	}
-	if (!base) {
-		return 0;
+	const int64_t calendar = __atomic_load_n(&b2l_calendar_ns, __ATOMIC_ACQUIRE);
+	return calendar ? (long)((calendar + b2l_uptime_ns()) / (int64_t)NSEC_PER_SEC) : 0;
+}
+
+/*
+ * Round 144: iOS has set the time (settimeofday, once the network has told it; XNU calls this after it with no lock held).
+ * The PMIC counts through restarts and with the phone off, but nobody had ever told it the date: every start was at the
+ * build's date until the Wi-Fi was there, 65 to 72 s in, and stayed there without a network: a wrong clock in the car,
+ * certificates judged on a wrong day, and then a jump of hours. Now it is told, when it is 2 s off or more, and the
+ * next start reads it (b2l_pmic_rtc_seconds). Registers fed by the battery, not a memory that wears; at most 32 times
+ * a start all the same. b2l_rtc_set=0: never.
+ *
+ * kern.monotonicclock counts from the PMIC as this start found it, so it does not jump now; with the next start it goes
+ * on from the date given here, once by years, from then on by what the clock was off.
+ */
+extern "C" int b2l_pmic_clock_set(int64_t seconds);     /* B2LMali.cpp */
+
+void
+B2LPlatformExpert::setGMTTimeOfDay(long secs)
+{
+	static int64_t chip_ns;         /* the chip's date less the uptime, as last written here; 0: not yet */
+	static volatile UInt32 writing;
+	static unsigned times;
+	int on = 1;
+
+	if (secs < B2L_RTC_FLOOR || secs < B2L_BUILD_EPOCH) {
+		return;                 /* a date from before this kernel was made is not one to keep */
 	}
-	uint64_t ns;
-	absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
-	return (long)(base + (int64_t)(ns / NSEC_PER_SEC));
+	const int64_t uptime = b2l_uptime_ns(), want = secs * (int64_t)NSEC_PER_SEC - uptime;
+	__atomic_store_n(&b2l_calendar_ns, want, __ATOMIC_RELEASE);
+	PE_parse_boot_argn("b2l_rtc_set", &on, sizeof(on));
+	if (!on || !OSCompareAndSwap(0, 1, &writing)) {
+		return;
+	}
+	int64_t chip = chip_ns;
+	if (chip == 0 && b2l_rtc_counter > 0) {
+		uint64_t since;
+		absolutetime_to_nanoseconds(mach_continuous_time() - b2l_rtc_counter_at, &since);
+		chip = (b2l_rtc_counter + 946684800) * (int64_t)NSEC_PER_SEC + (int64_t)since - uptime;
+	}
+	const int64_t off = (want - chip) / (int64_t)NSEC_PER_SEC;
+	if ((chip == 0 || off >= 2 || off <= -2) && times < 32) {
+		times++;
+		const int e = b2l_pmic_clock_set(secs);
+		if (e == 0) {
+			chip_ns = want;
+		}
+		/* how far off it was, not the date, which is the user's */
+		b2l_diag_record("B2L RTC: iOS has set the time; the PMIC's clock was %lld s off: %s (%d)\n",
+		    chip == 0 ? 0LL : (long long)off, e == 0 ? "set, the next start has the date" : "not set", e);
+	}
+	OSCompareAndSwap(1, 0, &writing);
 }
 
 /* From StachowiakDawid/beyond2lte-ios (B2LPower.cpp): real power-off and restart

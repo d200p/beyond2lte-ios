@@ -8,6 +8,8 @@
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
+#include <sys/time.h>
+#include <IOKit/IOBSD.h>
 #include <kern/thread.h>
 #include <kern/thread_group.h>
 #include <machine/cpu_number.h>
@@ -62,6 +64,30 @@ SYSCTL_PROC(_kern, OID_AUTO, monotonicclock_usecs, CTLTYPE_OPAQUE | CTLFLAG_RD |
 static const uint64_t b2l_monotonicclock_rate = 1;
 SYSCTL_QUAD(_kern, OID_AUTO, monotonicclock_rate_usecs, CTLFLAG_RD | CTLFLAG_LOCKED,
     __DECONST(uint64_t *, &b2l_monotonicclock_rate), "its step, in microseconds");
+
+/*
+ * Round 144: what CoreTime adds to that clock to have the date, in microseconds: timed puts it here once it knows the
+ * time. Since the clock itself is there (round 143) CoreTime takes the phone for one with a power chip that keeps
+ * both, and stopped working the number out by itself: "Could not get/set kern.monotoniclock_offset_usecs". The name is
+ * Apple's, without the second c. The clock starts again with the phone, so this starts from 0, which is "not known":
+ * timed throws the pair of the start before away. Set by who may set the time.
+ */
+static int
+b2l_sysctl_monotonicclock_offset SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    static int64_t offset;
+    int64_t value = __atomic_load_n(&offset, __ATOMIC_RELAXED);
+    int error = SYSCTL_OUT(req, &value, sizeof(value));
+    if (error || req->newptr == USER_ADDR_NULL) return error;
+    if (!IOCurrentTaskHasEntitlement(SETTIME_ENTITLEMENT)) return EPERM;
+    if (req->newlen != sizeof(value)) return EINVAL;
+    error = SYSCTL_IN(req, &value, sizeof(value));
+    if (!error) __atomic_store_n(&offset, value, __ATOMIC_RELAXED);
+    return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, monotoniclock_offset_usecs, CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    b2l_sysctl_monotonicclock_offset, "Q", "microseconds from that clock to the date");
 #endif
 #include "b2l_miss.h"
 

@@ -44,6 +44,7 @@
 #include "b2l_mali_draw.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_acpm.h"
+#include "b2l_rtc.h"
 #include "../../../bsd/dev/ssp/b2l_hub_supply.h"
 #include "B2LSurface.h"
 
@@ -3672,8 +3673,8 @@ b2l_mif_for_display(int on)
  * cmd[0] = type << 8 | reg | channel << 12 (RTC type 2) and cmd[1] = func |
  * value << 8 | mask << 16 (read 0, update 2), the reply's status in cmd[1] bits
  * 31:24 and a read value in bits 15:8. Polled IPC on its own channel, no lock
- * of its own: the power-off path may not sleep. Since round 144 three callers use
- * it (the power-off, the sensor hub's supply, the microphones'), each after b2l_pmic_take().
+ * of its own: the power-off path may not sleep. Since round 144 four callers use
+ * it (the power-off, the sensor hub's supply, the microphones', the clock), each after b2l_pmic_take().
  */
 int
 B2LMali::pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read)
@@ -3792,6 +3793,39 @@ b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
 	}
 	const int e = mali->pmicCall((uint8_t)func, (uint8_t)type, (uint8_t)reg, func == B2L_PMIC_FUNC_WRITE ? *v : 0, 0,
 	        func == B2L_PMIC_FUNC_READ ? v : NULL);
+	b2l_pmic_drop(true);
+	return e;
+}
+
+/*
+ * Round 144: the PMIC's clock, set from the time iOS has got (B2LPlatformExpert.cpp). Its answer is b2l_rtc_set()'s;
+ * -1: no channel, or somebody else has it. A register that does not answer ends it there.
+ */
+static int
+b2lPmicClockRegister(void *ctx, uint8_t reg, int value)
+{
+	uint8_t v = 0;
+	const int e = value < 0 ? ((B2LMali *)ctx)->pmicCall(B2L_PMIC_FUNC_READ, B2L_PMIC_TYPE_RTC, reg, 0, 0, &v) :
+	    ((B2LMali *)ctx)->pmicCall(B2L_PMIC_FUNC_WRITE, B2L_PMIC_TYPE_RTC, reg, (uint8_t)value, 0, NULL);
+	return e != 0 ? -1 : v;
+}
+
+static void
+b2lPmicClockDelay(void *, uint32_t us)
+{
+	IODelay(us);
+}
+
+extern "C" int b2l_pmic_clock_set(int64_t seconds);
+extern "C" int
+b2l_pmic_clock_set(int64_t seconds)
+{
+	B2LMali *mali = gB2LMaliPresent;
+
+	if (mali == NULL || !b2l_pmic_take()) {
+		return -1;
+	}
+	const int e = b2l_rtc_set(&b2lPmicClockRegister, mali, &b2lPmicClockDelay, seconds);
 	b2l_pmic_drop(true);
 	return e;
 }
