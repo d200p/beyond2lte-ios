@@ -833,8 +833,8 @@ Added for build 82:
 
 - Panfrost's disk shader cache. The build enables Mesa's `shader-cache`
   (zlib is there). `patch_pan_disk_cache.py` names the driver by a SHA-1 of
-  the Mesa release and every file under `scripts/mesa`, as a Mach-O library
-  has no ELF build-id note. That build-id lookup is what upstream uses, and
+  the Mesa release and every file under `scripts/mesa` (since round 144 only of
+  what compiles, see the end), as a Mach-O library has no ELF build-id note. That build-id lookup is what upstream uses, and
   without the note a release build would read through a null pointer.
   `B2L_IDVS` joins the cache key, as it changes the programs. The cache
   lives in `/private/var/tmp/b2l-mesa-cache`, 256 MB at most. backboardd can
@@ -2037,11 +2037,15 @@ The lock screen has been black since the first build. Five causes, one behind th
 All 124 functions of iOS 26's four wallpaper libraries are read, and call nothing that is not translated. What they look
 like on the panel is not known yet, and iOS 27 has one library more (`Celosia.metallib`).
 
-**Texture memory.** iOS asks the device for the GPU's order of blocks (`newTextureLayoutWithDescriptor:
-isHeapOrBufferBacked:`) and was told nothing. It now gets an object that puts blocks in and takes them out, and whose
-order is the plainest: row after row, level after level. A program that is shown no device (PosterBoard, SpringBoard)
-finds nobody to ask, stores the blocks as they are and leaves the file's mark at zero; the object's mark is zero too, so
-either reads what the other wrote, and the files already on the phone stay good. HDR ASTC and anything but one plain 2D
+**Texture memory.** iOS asks the device for the GPU's order of blocks
+(`newTextureLayoutWithDescriptor:isHeapOrBufferBacked:`) and was told nothing. It now gets an object that puts blocks in
+and takes them out, and whose order is the plainest: row after row, level after level. A program that is shown no device
+(SpringBoard; PosterBoard too, until boot 150) finds nobody to ask, stores the blocks as they are and leaves the file's
+mark at zero; the object's mark is zero too, so either reads what the other wrote. The files written before by a program
+that saw the device are not good: told a size of zero, it wrote a file with no picture (16392 bytes), and 39 of the 43
+pictures PosterBoard kept were such at boot 150. ImageIO gives the address of the blocks and no length, so PosterBoard,
+once it saw the device, read 3 MB past the file and ended. `b2l_texture_source.h` now looks at what is mapped there: a
+picture that is not all there comes out as zeroes, which Apple's decoder refuses. HDR ASTC and anything but one plain 2D
 picture get no object. Left open: such a file drawn by the processor, in a program with no device, cannot be turned back
 and comes out in one flat colour.
 
@@ -2104,3 +2108,18 @@ One thing is refused on purpose, trap 10: adding an event to what a surface's re
 drawable shown "on finish", and then waits for the GPU's driver to signal, which `b2l-metal` does not do; refused, it shows
 the drawable at once, and by then our GPU has always finished. Before this round the trap was not refused but missing, and
 XNU answers a missing trap with success.
+
+### Round 144: an update no longer compiles everything again
+
+Boot 150, the first with its build, showed its first picture after 66 s: one thread of backboardd compiled Core Animation's
+generic fragment shader twice, 38.7 and 25.1 s, for two formats of the target. Its NIR (0fa81e14) is the one boots 140, 142
+and 143 had compiled: nothing of it had changed, but the disk cache's name covered every file under `scripts/mesa`, so each
+build that touched our layer began with an empty cache.
+
+Two names now. The driver's covers the Mesa release, its options and our patches to it, which is all that decides how a NIR is
+compiled. Our own layer's (`B2L_LAYER_ID`, every file under `scripts/mesa`) goes into the keys of what the layer makes: the
+translations of Metal's bitcode, and the name a shader gets from its pipeline. Beside that name a shader now has the SHA-1 of
+its NIR, and Panfrost's binary is stored and looked for under both: the first finds it at every start, whatever a NIR's bytes
+do; the second after an update that gives the same NIR. `tests/test_disk_cache_names.py`.
+
+The first start of the build that brings this still compiles everything, once more.

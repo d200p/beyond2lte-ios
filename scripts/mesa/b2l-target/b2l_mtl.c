@@ -70,6 +70,7 @@
 #include "nir_air.h"
 #include "b2l_argbuf.h"
 #include "b2l_drm.h"
+#include "b2l_layer_id.h"                   /* made by build-panfrost-ios.sh: B2L_LAYER_ID */
 #include "b2l_mtl.h"
 #include "b2l_ycc_nir.h"
 #include "b2l_pass_clock.h"
@@ -3413,8 +3414,9 @@ function_keep(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const unsi
  * boot, up to 2.2 s at a time (the lock screen's stops). A translated function
  * (its NIR, cleaned up, and the air_shader_info beside it) is stored in the
  * same disk cache by its key (function_key: bitcode and constants), and the
- * next boot reads it back instead of translating. The cache's name for the
- * driver covers every file under scripts/mesa, the translator included.
+ * next boot reads it back instead of translating. The key holds B2L_LAYER_ID,
+ * a SHA-1 of every file under scripts/mesa, the translator included (the
+ * cache's own name for the driver covers only what compiles, round 144).
  */
 #define AIR_DISK_MAGIC 0x42324c41u              /* "B2LA" */
 #define AIR_DISK_VERSION 1u
@@ -3429,9 +3431,10 @@ air_disk(struct b2l_mtl_device *dev)
 static void
 air_disk_key(struct disk_cache *dc, const unsigned char key[20], cache_key out)
 {
-	unsigned char data[28];
+	unsigned char data[28 + sizeof(B2L_LAYER_ID)];
 	memcpy(data, "b2l:air:", 8);
 	memcpy(data + 8, key, 20);
+	memcpy(data + 28, B2L_LAYER_ID, sizeof(B2L_LAYER_ID));
 	disk_cache_compute_key(dc, data, sizeof(data), out);
 }
 
@@ -5106,19 +5109,29 @@ pipeline_key(const struct b2l_mtl_render_pipeline_desc *desc, unsigned char sha1
  * is named "b2l:" and the SHA-1 of the pipeline's key and the stage, what it
  * was made from; patch_pan_disk_cache.py keys such a shader by its name. Done
  * after shader_key(), so that sharing within the process still goes by NIR.
+ *
+ * Round 144: what a pipeline becomes also depends on this layer, so its name
+ * holds B2L_LAYER_ID; and that alone made every new build compile everything
+ * again (boot 150: 38.7 and 25.1 s before the first picture, for a NIR three
+ * earlier builds had compiled). A second name follows, the NIR's own SHA-1
+ * (shader_key): the shader is found by it when only this layer has changed.
  */
 static void
-name_for_disk(nir_shader *nir, const unsigned char pkey[20], char stage)
+name_for_disk(nir_shader *nir, const unsigned char pkey[20], char stage, const unsigned char *nir_sha1)
 {
 	unsigned char sha1[20];
 	struct mesa_sha1 ctx;
 	_mesa_sha1_init(&ctx);
 	_mesa_sha1_update(&ctx, pkey, 20);
 	_mesa_sha1_update(&ctx, &stage, 1);
+	_mesa_sha1_update(&ctx, B2L_LAYER_ID, sizeof(B2L_LAYER_ID));
 	_mesa_sha1_final(&ctx, sha1);
-	char hex[41];
+	char hex[41], own[41] = "";
 	_mesa_sha1_format(hex, sha1);
-	nir->info.name = ralloc_asprintf(nir, "b2l:%s", hex);
+	if (nir_sha1 != NULL) {
+		_mesa_sha1_format(own, nir_sha1);
+	}
+	nir->info.name = ralloc_asprintf(nir, "b2l:%s%s%s", hex, nir_sha1 != NULL ? ":" : "", own);
 }
 
 static struct b2l_mtl_render_pipeline *
@@ -5388,9 +5401,9 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 	const bool vs_keyed = strstr(desc->label, "b2l:no-share") == NULL && shader_key(vs, vs_key);
 	const bool fs_keyed = fs != NULL && strstr(desc->label, "b2l:no-share") == NULL && shader_key(fs, fs_key);
 	if (pkeyed) {
-		name_for_disk(vs, pkey, 'v');
+		name_for_disk(vs, pkey, 'v', vs_keyed ? vs_key : NULL);
 		if (fs != NULL) {
-			name_for_disk(fs, pkey, 'f');
+			name_for_disk(fs, pkey, 'f', fs_keyed ? fs_key : NULL);
 		}
 	}
 	const uint64_t p_passes = now_us();     /* boot 91: the end of this layer's own passes */

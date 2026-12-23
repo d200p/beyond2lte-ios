@@ -121,11 +121,16 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_util_compress.py" "$src/src/util/compr
 # GPU's memory full of them with eight apps open): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_trim.py" "$src/src/gallium/drivers/panfrost/pan_screen.c"
 # M4 (boot 83): Panfrost's disk shader cache (shader-cache=enabled above), the
-# driver named by a SHA-1 of the Mesa release and every file under
-# scripts/mesa instead of an ELF build-id: see the script.
-cache_id=$( { basename "$src"; cd "$repo" && find scripts/mesa -type f ! -name '*.pyc' | LC_ALL=C sort |
-  while IFS= read -r f; do shasum -a 1 "$f"; done; } | shasum -a 1 | cut -c1-40 )
-echo "disk shader cache id: $cache_id" | tee "$build/cache-id.txt"
+# driver named by a SHA-1 instead of an ELF build-id: see the script. Round 144:
+# of what decides how a NIR is compiled, the Mesa release, its options and our
+# patches to it; what our own layer makes of a Metal shader before that is in
+# the names it gives (layer_id, b2l_mtl.c), so that a build that changes only the
+# layer finds the shaders the phone has already compiled.
+sum_of() { while IFS= read -r f; do shasum -a 1 "$f"; done | shasum -a 1 | cut -c1-40; }
+layer_id=$(cd "$repo" && find scripts/mesa -type f ! -name '*.pyc' | LC_ALL=C sort | sum_of)
+patches_id=$(cd "$repo" && find scripts/mesa/b2l-drm -type f -name 'patch_*.py' | LC_ALL=C sort | sum_of)
+cache_id=$(printf '%s\n' "$(basename "$src")" "${args[@]}" "$patches_id" | shasum -a 1 | cut -c1-40)
+echo "disk shader cache id: $cache_id, layer $layer_id" | tee "$build/cache-id.txt"
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_disk_cache.py" "$src/src/gallium/drivers/panfrost/pan_disk_cache.c" \
   "$cache_id"
 # The AIR (Metal shader) frontend, HakiOS's (scripts/mesa/air, MIT): it lives
@@ -156,6 +161,7 @@ cp "$repo/scripts/mesa/b2l-target/meson.build" "$repo/scripts/mesa/b2l-target/b2
   "$repo/scripts/mesa/b2l-target/b2l_pass_check.c" \
   "$repo/scripts/mesa/b2l-drm/b2l_drm.c" "$repo/scripts/mesa/b2l-drm/b2l_drm.h" \
   "$repo/xnu-overlay/iokit/Kernel/arm/b2l_mali_uapi.h" "$target/"
+printf '#define B2L_LAYER_ID "%s"\n' "$layer_id" > "$target/b2l_layer_id.h"
 python3 "$repo/scripts/mesa/b2l-target/take_passes.py" "$repo/scripts/mesa/b2l-target/b2l_mtl.c" "$target/b2l_passes.inc"
 # The EAGL layer's GLI dispatch table, from the build machine's macOS SDK
 # (Apple's header is read here, never copied into the repository or the

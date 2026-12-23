@@ -11,10 +11,15 @@ enabled, but it names the driver by the ELF build-id note of its own code
 note is NULL, and a release build (no assertions) would read through it.
 
 The driver's name becomes a SHA-1 the build script computes over the Mesa
-release and every file under scripts/mesa (our frontend, target and patches
-to Panfrost), so any change to what compiles shaders gives a new cache. As
-B2L_IDVS changes the programs Panfrost makes (patch_pan_shader_idvs.py), it
-joins the flags Panfrost already folds into the key.
+release, its options and our patches to it, so any change to what compiles
+shaders gives a new cache. As B2L_IDVS changes the programs Panfrost makes
+(patch_pan_shader_idvs.py), it joins the flags Panfrost already folds into
+the key.
+
+Until round 144 the SHA-1 covered every file under scripts/mesa, our own
+layer too: every build that touched it compiled everything again, 66 s before
+the first picture in boot 150, for a NIR that boots 140, 142 and 143 had
+compiled already. The layer's part is in the names it gives now (b2l_mtl.c).
 
 Usage: patch_pan_disk_cache.py src/gallium/drivers/panfrost/pan_disk_cache.c SHA1
 """
@@ -39,7 +44,7 @@ old_id = ('   const struct build_id_note *note =\n'
           '   char timestamp[41];\n'
           '   _mesa_sha1_format(timestamp, id_sha1);\n')
 new_id = ('   /* S10 port: no ELF build-id in a Mach-O library; the build names the\n'
-          '    * driver by a SHA-1 of the Mesa release and scripts/mesa\n'
+          '    * driver by a SHA-1 of the Mesa release, its options and patches\n'
           '    * (patch_pan_disk_cache.py). */\n'
           '   const char *timestamp = "%s";\n' % cache_id)
 old_flags = ('   driver_flags |= ((uint64_t)(midgard_debug | bifrost_debug) << 32);\n')
@@ -53,23 +58,63 @@ new_include = '#include <stdlib.h>\n#include <string.h>\n'
 # SHA-1 is not the same from one boot to the next. A shader the Metal layer
 # names "b2l:" and 40 hex digits (b2l_mtl.c: the SHA-1 of the functions'
 # bitcode and constants and the pipeline's descriptor, which made it) is
-# keyed by that name instead.
+# keyed by that name instead. Round 144: a second name may follow, ":" and 40
+# more digits, the SHA-1 of the final NIR. The binary is stored under both and
+# looked for under both: the first finds it at the next boot whatever the NIR's
+# bytes do, the second after an update that gives the same NIR.
 old_key = '   memcpy(data, uncompiled->nir_sha1, sizeof(uncompiled->nir_sha1));\n'
 new_key = ('   memcpy(data, uncompiled->nir_sha1, sizeof(uncompiled->nir_sha1));\n'
-           '   /* S10 port: a shader named "b2l:" and 40 hex digits by the Metal layer is\n'
-           '    * keyed by that name, what it was made from (patch_pan_disk_cache.py). */\n'
-           '   const char *b2l_name = uncompiled->nir != NULL ? uncompiled->nir->info.name : NULL;\n'
-           '   if (b2l_name != NULL && strncmp(b2l_name, "b2l:", 4) == 0 && strlen(b2l_name) == 44) {\n'
-           '      for (unsigned i = 0; i < 20 && i < sizeof(uncompiled->nir_sha1); i++) {\n'
-           '         unsigned v = 0;\n'
-           '         for (unsigned h = 0; h < 2; h++) {\n'
-           '            const char c = b2l_name[4 + 2 * i + h];\n'
-           '            v = v * 16 + (c >= \'a\' ? (unsigned)(c - \'a\' + 10) : (unsigned)(c - \'0\'));\n'
-           '         }\n'
-           '         data[i] = (uint8_t)v;\n'
-           '      }\n'
-           '   }\n')
-for old, new in ((old_id, new_id), (old_flags, new_flags), (old_include, new_include), (old_key, new_key)):
+           '   b2l_name_key(uncompiled, 0, data, sizeof(uncompiled->nir_sha1));\n')
+old_compute = ('/**\n'
+               ' * Compute a disk cache key for the given uncompiled shader and shader key.\n'
+               ' */\n')
+new_compute = ('/* S10 port: a shader named "b2l:" and 40 hex digits by the Metal layer is\n'
+               ' * keyed by that name, what it was made from, and a second time by the 40\n'
+               ' * after another ":", what it is (patch_pan_disk_cache.py). */\n'
+               'static bool\n'
+               'b2l_name_key(const struct panfrost_uncompiled_shader *uncompiled, unsigned which,\n'
+               '             uint8_t *data, size_t size)\n'
+               '{\n'
+               '   const char *name = uncompiled->nir != NULL ? uncompiled->nir->info.name : NULL;\n'
+               '   const size_t at = which ? 45 : 4;\n'
+               '   if (name == NULL || strncmp(name, "b2l:", 4) != 0 || size < 20 ||\n'
+               '       (strlen(name) != 44 && (strlen(name) != 85 || name[44] != \':\')) ||\n'
+               '       strlen(name) < at + 40)\n'
+               '      return false;\n'
+               '   for (unsigned i = 0; i < 20; i++) {\n'
+               '      unsigned v = 0;\n'
+               '      for (unsigned h = 0; h < 2; h++) {\n'
+               '         const char c = name[at + 2 * i + h];\n'
+               '         v = v * 16 + (c >= \'a\' ? (unsigned)(c - \'a\' + 10) : (unsigned)(c - \'0\'));\n'
+               '      }\n'
+               '      data[i] = (uint8_t)v;\n'
+               '   }\n'
+               '   return true;\n'
+               '}\n'
+               '\n'
+               'static bool\n'
+               'b2l_second_key(struct disk_cache *cache, const struct panfrost_uncompiled_shader *uncompiled,\n'
+               '               const struct panfrost_shader_key *shader_key, cache_key cache_key)\n'
+               '{\n'
+               '   uint8_t data[sizeof(uncompiled->nir_sha1) + sizeof(*shader_key)];\n'
+               '   memset(data, 0, sizeof(data));\n'
+               '   if (!b2l_name_key(uncompiled, 1, data, sizeof(uncompiled->nir_sha1)))\n'
+               '      return false;\n'
+               '   memcpy(data + sizeof(uncompiled->nir_sha1), shader_key, sizeof(*shader_key));\n'
+               '   disk_cache_compute_key(cache, data, sizeof(data), cache_key);\n'
+               '   return true;\n'
+               '}\n'
+               '\n') + old_compute
+old_put = '   disk_cache_put(cache, cache_key, blob.data, blob.size, NULL);\n'
+new_put = (old_put +
+           '   if (b2l_second_key(cache, uncompiled, key, cache_key)) /* S10 port */\n'
+           '      disk_cache_put(cache, cache_key, blob.data, blob.size, NULL);\n')
+old_get = '   void *buffer = disk_cache_get(cache, cache_key, &size);\n'
+new_get = (old_get +
+           '   if (!buffer && b2l_second_key(cache, uncompiled, key, cache_key)) /* S10 port */\n'
+           '      buffer = disk_cache_get(cache, cache_key, &size);\n')
+for old, new in ((old_id, new_id), (old_flags, new_flags), (old_include, new_include), (old_key, new_key),
+                 (old_compute, new_compute), (old_put, new_put), (old_get, new_get)):
     if text.count(old) != 1:
         sys.exit(f'pan_disk_cache.c: expected code not found:\n{old}')
     text = text.replace(old, new, 1)
