@@ -949,6 +949,13 @@ buffers_give_back(struct b2l_mtl_device *dev)
 				memcpy(buffer_cpu(b) + at, b->map + at, (size_t)n);
 			}
 		}
+		static unsigned given;
+		if (given < 8) {
+			given++;
+			b2l_drm_note("mtl: bytes %llu to %llu of a shared buffer of %llu, written by the GPU, given back to its "
+			    "owner", (unsigned long long)b->wrote_from, (unsigned long long)b->wrote_to,
+			    (unsigned long long)b->length);
+		}
 		b->wrote_from = b->wrote_to = 0;
 		b->wrote_next = NULL;
 	}
@@ -991,6 +998,14 @@ gone_put(struct b2l_mtl_device *dev, struct obj *o, void (*locked)(void *), void
 	while (!__atomic_compare_exchange_n(&dev->gone, &o->gone_next, o, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
 	}
 	gone_take(dev);
+	if (__atomic_load_n(&dev->gone, __ATOMIC_RELAXED) != NULL) {
+		static unsigned left;
+		const unsigned n = __atomic_add_fetch(&left, 1, __ATOMIC_RELAXED);
+		if (n == 1 || n == 100 || n % 5000 == 0) {
+			b2l_drm_note("mtl: %u textures and buffers let go of with the device busy, left for later (each waited for "
+			    "the GPU before round 144)", n);
+		}
+	}
 }
 
 static void

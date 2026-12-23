@@ -3985,9 +3985,15 @@ cmdbuf_wait_over(id self)
 		}
 		return false;
 	}
+	const uint64_t t0 = now_us();
 	if (!cmdbuf_wait_for(&s->over, 10000000)) {
 		say("a command buffer waited for, not over after 10 s");
 		return false;
+	}
+	const uint64_t us = now_us() - t0;
+	if (us >= 1000 && first_time(S("waitUntilCompleted on another thread"))) {
+		say("waitUntilCompleted: %llu us for another thread's commit (not waited for before round 144)",
+		    (unsigned long long)us);
 	}
 	return true;
 }

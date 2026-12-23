@@ -53,7 +53,7 @@ static struct cmdbuf_state *state_of(id o) { return o; }
 static unsigned said;
 static char line[200];
 #define say(...) (said++, (void)snprintf(line, sizeof(line), __VA_ARGS__))
-static bool first_time(SEL s) { (void)s; static bool done; const bool was = done; done = true; return !was; }
+static bool first_time(SEL s) { static bool done[2]; bool *d = &done[strstr(s, "another thread") != NULL]; const bool was = *d; *d = true; return !was; }
 static uint64_t clock_us = 5000000;
 static uint64_t now_us(void) { return clock_us; }
 static int handler_queue;
@@ -106,7 +106,7 @@ int main(void)
 	assert(sleeps == 0 && said == 1);
 	again(true, false, false, 1);           /* another thread is committing it */
 	cmdbuf_wait(&s, "x");
-	assert(s.over && s.handled && step == 5 && said == 0);
+	assert(s.over && s.handled && step == 5 && said == 1 && strstr(line, "another thread") != NULL);
 	again(true, false, false, 1);           /* scheduled: not the handlers */
 	cmdbuf_wait_scheduled(&s, "x");
 	assert(s.over && !s.handled && step == 3);

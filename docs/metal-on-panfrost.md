@@ -2123,3 +2123,28 @@ its NIR, and Panfrost's binary is stored and looked for under both: the first fi
 do; the second after an update that gives the same NIR. `tests/test_disk_cache_names.py`.
 
 The first start of the build that brings this still compiles everything, once more.
+
+### Round 144: a second reading of the display and GPU code
+
+Nothing here was seen on the phone: the code was read against what Metal, Linux's Panfrost and XNU do, and what could be
+shown wrong was put right. Each has a host test with the function as it is.
+
+- **Memory lent to the GPU** (`newBufferWithBytesNoCopy`). It went back to the program with the buffer's object, while a
+  texture on it or a command buffer in progress still read it: now with their last use. What the GPU writes there reaches
+  the program; it used to stay in the GPU's copy, and the next command buffer took it away.
+  `tests/test_shared_buffer.py`, `tests/test_metal_objects.py`.
+- **Waiting.** `waitUntilCompleted` did nothing, which was right for the thread that commits and for no other. It also comes
+  back after the completed handlers now, as Metal's does. Both waits end by themselves. `tests/test_metal_wait.py`.
+- **Time.** Letting go of a texture no longer waits for the GPU (the completion queue did, with a frame's handlers behind it);
+  the Objective-C runtime is not asked for an object's ivar at every message; one command buffer in ten seconds is timed
+  pass by pass after the first four tables, not one in sixteen; a new object's pages are made before the kernel's GPU lock is
+  taken; the driver looks for 10 us before it sleeps; the vertical sync's timer runs only while somebody asks for it.
+- **The kernel's side.** A GPU reset that fails is tried again before the next job, not taken for done; an answer of the
+  power controller that never comes no longer stops a clock change for good, and after eight in a row it is asked less
+  often; a surface's use counts are changed with one atomic addition. `tests/test_mali_recover.py`, `tests/test_mali_ask.py`,
+  `tests/test_surface_races.py`, `tests/test_fb_vsync.py`.
+
+Known and left: the device's lock is still held while the GPU works, so a new texture or pipeline of another thread waits for
+it; a command buffer waits for the GPU before its commit returns; the kernel runs all programs' work in the order it came; and
+a shader that puts a different pointer in a local in each branch gets the last branch's (`air_to_nir.c`, `slot_at_zero`). Of
+the libraries at hand only VFX has such shaders, its ray tracing kernels and `compute_pbr_lighting`.
