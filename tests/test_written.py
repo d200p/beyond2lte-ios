@@ -163,9 +163,9 @@ assert "b2l_written_wanted(t->desc.pixel_format, r->width0, r->height0, r->last_
 assert born.index("pipe->texture_subdata(") < born.index("<= B2L_WRITTEN_MOST) {") < born.index("t->written = zeroes;") < \
     born.index("__atomic_sub_fetch(&written_kept, 1, __ATOMIC_RELAXED);") < born.rindex("free(zeroes);")
 # the copy goes with the texture, once
-forget = part("\nwritten_forget(struct b2l_mtl_texture *t)", "\ntexture_destroy(void *self)")
+forget = part("\nwritten_forget(struct b2l_mtl_texture *t)", "\ntexture_gone_locked(void *self)")
 assert forget.index("free(t->written);") < forget.index("t->written = NULL;") < forget.index("__atomic_sub_fetch(&written_kept, 1")
-destroy = part("\ntexture_destroy(void *self)", "\ntexture_template(const struct b2l_mtl_texture_desc")
+destroy = part("\ntexture_gone_locked(void *self)", "\ntexture_template(const struct b2l_mtl_texture_desc")
 assert destroy.index("written_forget(t);") < destroy.rindex("free(t);") and "free(t->written)" not in destroy
 # a view starts from zeroes (no copy of its own to free a second time), and its parent's copy goes: what is written
 # through the view it would not have

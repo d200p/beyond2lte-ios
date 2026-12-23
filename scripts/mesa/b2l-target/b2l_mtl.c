@@ -181,6 +181,9 @@ now_us(void)
 struct obj {
 	int32_t refs;
 	void (*destroy)(void *self);
+	/* round 144: gone_put */
+	struct obj *gone_next;
+	void (*gone_locked)(void *self), (*gone_last)(void *self);
 };
 
 static void
@@ -249,6 +252,7 @@ struct b2l_mtl_device {
 	bool gpu_wrote;                                 /* a buffer, in this command buffer */
 	bool gpu_wrote_since;                           /* in any, and not waited for yet (settle) */
 	struct b2l_mtl_buffer *wrote;                   /* round 144: shared buffers to give back to their callers */
+	struct obj *gone;                               /* round 144: gone_put */
 	/*
 	 * M4 (boot 82): backboardd asked for Core Animation's generic fragment
 	 * shader (fixed_frag_lph_cpf, 25,996 NIR instructions) with six pipelines
@@ -549,6 +553,7 @@ device_worked(struct b2l_mtl_device *dev)
 }
 
 static void shadows_let_go(struct b2l_mtl_device *dev, uint64_t now);
+static void gone_take(struct b2l_mtl_device *dev);
 
 static void *
 trim_main(void *arg)
@@ -575,6 +580,7 @@ trim_main(void *arg)
 		dev->ycc_pixels_size = 0;
 		shadows_let_go(dev, now_us());          /* round 139: those of a video that has ended */
 		pthread_mutex_unlock(&dev->lock);
+		gone_take(dev);
 		pthread_mutex_lock(&dev->trim_lock);
 		if (os_time_get_nano() - dev->worked_ns >= TRIM_IDLE_NS) {
 			dev->trim_armed = false;        /* nothing since: until the next command buffer */
@@ -948,13 +954,49 @@ buffers_give_back(struct b2l_mtl_device *dev)
 	}
 }
 
+/*
+ * Round 144: a texture or a buffer that nobody holds any more goes under
+ * dev->lock, which a command buffer in progress has until the GPU has finished
+ * it. Whoever let go of one waited there for up to a frame of the GPU: often
+ * the completion queue, where Core Animation's handlers release the images of
+ * one frame while the next is drawn, with that frame's other handlers behind
+ * them. Now one that cannot have the lock at once leaves it on a list, which
+ * is looked at after each command buffer, at each new or released texture or
+ * buffer, and when the process has been idle. `locked` is called with the
+ * lock, `last` without it.
+ */
 static void
-buffer_destroy(void *self)
+gone_take(struct b2l_mtl_device *dev)
+{
+	while (__atomic_load_n(&dev->gone, __ATOMIC_SEQ_CST) != NULL && pthread_mutex_trylock(&dev->lock) == 0) {
+		struct obj *list = __atomic_exchange_n(&dev->gone, NULL, __ATOMIC_SEQ_CST);
+		for (struct obj *o = list; o != NULL; o = o->gone_next) {
+			o->gone_locked(o);
+		}
+		pthread_mutex_unlock(&dev->lock);
+		while (list != NULL) {
+			struct obj *o = list;
+			list = o->gone_next;
+			o->gone_last(o);
+		}
+	}
+}
+
+static void
+gone_put(struct b2l_mtl_device *dev, struct obj *o, void (*locked)(void *), void (*last)(void *))
+{
+	o->gone_locked = locked;
+	o->gone_last = last;
+	o->gone_next = __atomic_load_n(&dev->gone, __ATOMIC_RELAXED);
+	while (!__atomic_compare_exchange_n(&dev->gone, &o->gone_next, o, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+	}
+	gone_take(dev);
+}
+
+static void
+buffer_gone_locked(void *self)
 {
 	struct b2l_mtl_buffer *b = self;
-	b2l_handle_free(&handles, b->handle);
-	census_buffer(b, false);
-	pthread_mutex_lock(&b->dev->lock);
 	for (struct b2l_mtl_buffer **at = &b->dev->wrote; *at != NULL; at = &(*at)->wrote_next) {
 		if (*at == b) {
 			*at = b->wrote_next;
@@ -970,11 +1012,25 @@ buffer_destroy(void *self)
 		alive_add(&alive_lazy_buffers, &alive_lazy_bytes, -1, -(int64_t)b->length);
 	}
 	pipe_resource_reference(&b->res, NULL);
-	pthread_mutex_unlock(&b->dev->lock);
+}
+
+static void
+buffer_gone_last(void *self)
+{
+	struct b2l_mtl_buffer *b = self;
 	if (b->over != NULL) {
 		b->over(b->over_context);       /* the caller's memory is the caller's alone again */
 	}
 	free(b);
+}
+
+static void
+buffer_destroy(void *self)
+{
+	struct b2l_mtl_buffer *b = self;
+	b2l_handle_free(&handles, b->handle);
+	census_buffer(b, false);
+	gone_put(b->dev, &b->base, buffer_gone_locked, buffer_gone_last);
 }
 
 /* Version 12 (round 144). */
@@ -1061,6 +1117,7 @@ buffer_new(struct b2l_mtl_device *dev, uint64_t length, const void *bytes, char 
 	census_buffer(b, true);
 	const uint64_t b0 = now_us();
 	unsigned size = (unsigned)align64(length, 16);
+	gone_take(dev);
 	pthread_mutex_lock(&dev->lock);
 	const bool made = buffer_gpu_locked(b, why, why_size);
 	pthread_mutex_unlock(&dev->lock);
@@ -1320,18 +1377,18 @@ turned_forget(struct b2l_mtl_texture *t)
 }
 
 static void
-texture_destroy(void *self)
+texture_gone_locked(void *self)
 {
 	struct b2l_mtl_texture *t = self;
-	b2l_handle_free(&handles, t->handle);
-	if (t->own_bytes != 0) {
-		census_texture(t, false);
-	}
-	pthread_mutex_lock(&t->dev->lock);
 	turned_forget(t);
 	pipe_sampler_view_reference(&t->view, NULL);
 	pipe_resource_reference(&t->res, NULL);
-	pthread_mutex_unlock(&t->dev->lock);
+}
+
+static void
+texture_gone_last(void *self)
+{
+	struct b2l_mtl_texture *t = self;
 	if (t->own_bytes != 0) {
 		alive_add(&alive_textures, &alive_texture_bytes, -1, -(int64_t)t->own_bytes);
 	}
@@ -1347,6 +1404,17 @@ texture_destroy(void *self)
 	free(t->linear_copy);
 	written_forget(t);
 	free(t);
+}
+
+static void
+texture_destroy(void *self)
+{
+	struct b2l_mtl_texture *t = self;
+	b2l_handle_free(&handles, t->handle);
+	if (t->own_bytes != 0) {
+		census_texture(t, false);
+	}
+	gone_put(t->dev, &t->base, texture_gone_locked, texture_gone_last);
 }
 
 static bool
@@ -1503,6 +1571,7 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	t->desc = *desc;
 	t->stencil8 = desc->pixel_format == 253 && templat.format != PIPE_FORMAT_S8_UINT;
 	const uint64_t c0 = now_us();
+	gone_take(dev);         /* their memory first */
 	pthread_mutex_lock(&dev->lock);
 	/* A usage the Mali cannot give (an image of this format, say) is dropped
 	 * rather than refusing the texture: CA asks for ShaderWrite broadly. */
@@ -8483,6 +8552,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	util_dynarray_clear(&cb->surfaces);
 	uint64_t took = now_us() - t0;
 	pthread_mutex_unlock(&dev->lock);
+	gone_take(dev);         /* what others let go of meanwhile */
 	if (gpu_us != NULL) {
 		*gpu_us = took;
 	}

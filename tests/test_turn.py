@@ -152,8 +152,10 @@ assert run.index('turned_write(cb, st') < run.index('settle(dev);'), 'the surfac
 assert run.index('OP_GENERATE_MIPMAPS') < run.index('turned_write(cb, st'), 'the picture is taken before the commands have run'
 drawn = mtl[mtl.index('\nshadow_drawn('):mtl.index('\n}\n', mtl.index('\nshadow_drawn('))]
 assert drawn.index('turned[i].drawn = true') < drawn.index('shadow_made == 0'), 'without shadows no turned picture is written'
-gone = mtl[mtl.index('\ntexture_destroy('):mtl.index('\n}\n', mtl.index('\ntexture_destroy('))]
-assert gone.index('turned_forget(t)') < gone.index('pthread_mutex_unlock') < gone.index('obj_unref(t->turn_into)')
+# under dev->lock the one, after it the other (gone_put, tests/test_shared_buffer.py)
+gone = mtl[mtl.index('\ntexture_gone_locked('):mtl.index('\n}\n', mtl.index('\ntexture_destroy('))]
+assert gone.index('turned_forget(t)') < gone.index('\ntexture_gone_last(') < gone.index('obj_unref(t->turn_into)')
+assert 'gone_put(t->dev, &t->base, texture_gone_locked, texture_gone_last);' in gone
 assert 'obj_unref(t->turn_root)' in gone
 plugin = (ROOT / 'userspace/b2l-metal.c').read_text(encoding='utf-8')
 assert 'out->rotation = responds(d, "rotation")' in plugin and 'S("rotation"), (IMP)texture_rotation' in plugin
