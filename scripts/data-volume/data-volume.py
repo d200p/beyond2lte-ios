@@ -40,6 +40,7 @@ DATA_AT = SELECTOR + 4096               # xnu-overlay/bsd/dev/b2l_data_volume.h
 NODE = '/dev/block/by-name/userdata'
 VAR = 'private/var'
 ABSENT, ZEROES = 0xffffffff, 0xfffffffe
+SHELL = 'TMPDIR=/tmp\n'                 # (the recovery's shell keeps what follows << in a file, by itself in a folder that is not there)
 
 LEFT_OUT = (                            # (relative to /private/var, why it is not missed)
     ('db/diagnostics/', 'the system log'),
@@ -136,7 +137,7 @@ class Phone:
     @staticmethod
     def script(node, ranges):
         """A script that writes the ranges (in blocks) one after another."""
-        return ('while read s c; do dd if=%s bs=4096 skip=$s count=$c 2>/dev/null; done <<EOF\n' % node +
+        return (SHELL + 'while read s c; do dd if=%s bs=4096 skip=$s count=$c 2>/dev/null; done <<EOF\n' % node +
                 ''.join('%d %d\n' % r for r in ranges) + 'EOF\n')
 
     def copy(self, ranges, out):
@@ -340,7 +341,7 @@ def scan(volume, folder):
             it.mode = 0o40755 if kind == 1 else 0o100644
         t = stat.S_IFMT(it.mode)
         it.kind = 'D' if kind == 1 else 'F' if t == stat.S_IFREG else 'L' if t == stat.S_IFLNK else 'O'
-        if it.kind not in 'O':
+        if t not in (stat.S_IFCHR, stat.S_IFBLK):       # (a pipe has some other number there)
             it.rdev = 0
         if kind == 2:
             data = volume.fork_of(rec, 88)
@@ -880,7 +881,7 @@ def send(phone, path, places, digest):
     phone.run('push', path, '/tmp/b2l-part.bin')
     if phone.sh('sha256sum /tmp/b2l-part.bin').split()[0] != digest:
         raise SystemExit('a part arrived damaged')
-    script = 'k=0\nwhile read s c; do dd if=/tmp/b2l-part.bin of=%s bs=4096 skip=$k seek=$s count=$c conv=notrunc 2>/dev/null || exit 1; k=$((k + c)); done <<EOF\n' % phone.node
+    script = SHELL + 'k=0\nwhile read s c; do dd if=/tmp/b2l-part.bin of=%s bs=4096 skip=$k seek=$s count=$c conv=notrunc 2>/dev/null || exit 1; k=$((k + c)); done <<EOF\n' % phone.node
     script += ''.join('%d %d\n' % p for p in places) + 'EOF\necho written\n'
     phone.run('push', phone.temporary(script), '/tmp/b2l-write.sh')
     if phone.sh('sh /tmp/b2l-write.sh; rm -f /tmp/b2l-write.sh /tmp/b2l-part.bin').strip() != 'written':

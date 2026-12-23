@@ -201,6 +201,7 @@ def small(path, clean=True):
         ('scattered', noise('scattered', 4096 * 30), 19), ('none', b'', 'inline')])
     s.item(var, 'link', 0o120755, b'db/name 2', uid=0)
     s.item(var, 'null', 0o20666, special=0x03000002, uid=0)
+    s.item(var, 'pipe', 0o10644, special=1)     # (HFS keeps a number there that is no device: a Mac's mkfifo)
     s.item(var, 'socket', 0o140777)
     plain = noise('packed', 1000) * 200
     parts = [zlib.compress(plain[i:i + 65536]) for i in range(0, len(plain), 65536)]
