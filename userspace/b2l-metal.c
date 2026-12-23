@@ -67,6 +67,7 @@
 #include <unistd.h>
 #include "b2l_mali_uapi.h"
 #include "b2l_mtl.h"
+#include "b2l_arg_layout.h"
 #include "b2l_say_limit.h"
 
 typedef mach_port_t io_object_t, io_service_t, io_connect_t;
@@ -1078,11 +1079,9 @@ buffer_did_modify(id self, SEL _cmd, CFRange range)
 static uint64_t
 buffer_gpu_address(id self, SEL _cmd)
 {
-	(void)self;
-	if (first_time(_cmd)) {
-		say("gpuAddress: 0 (argument buffers are not M2a's)");
-	}
-	return 0;
+	(void)_cmd;
+	struct buffer_state *s = state_of(self);
+	return s != NULL && s->mb != NULL ? mtl->buffer_address(s->mb) : 0;
 }
 
 static struct b2l_mtl_buffer *
@@ -1424,6 +1423,15 @@ mesa_texture(id texture)
 	    ((struct texture_state *)state_of(texture))->mt : NULL;
 }
 
+
+/* What an argument buffer keeps of a texture (round 143): the same as the argument encoder writes. */
+static uint64_t
+texture_resource_id(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct texture_state *s = state_of(self);
+	return s != NULL && s->mt != NULL ? mtl->texture_handle(s->mt) : 0;
+}
 
 /* newTextureViewWithPixelFormat:[textureType:levels:slices:[swizzle:]]: the
  * same memory read as another format of the same size per pixel, over a
@@ -1803,6 +1811,14 @@ sampler_free(void *p)
 	if (s->ms != NULL) {
 		mtl->sampler_release(s->ms);
 	}
+}
+
+static uint64_t
+sampler_resource_id(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct sampler_state *s = state_of(self);
+	return s != NULL && s->ms != NULL ? mtl->sampler_handle(s->ms) : 0;
 }
 
 static void
@@ -4067,6 +4083,582 @@ mesa_depth_stencil(id state)
 	    ((struct depth_stencil_state *)state_of(state))->md : NULL;
 }
 
+/* ---- argument buffers (round 143) ---- */
+
+/*
+ * Weather's animated sky (boot 146) puts a material's textures, samplers and numbers into argument buffers. Metal has
+ * the public half: -newArgumentEncoderWithArguments: and the like make an MTLStructType, ask this device for a layout
+ * of it (-newIndirectArgumentBufferLayoutWithStructType:, whose own part Metal keeps in the base class) and then for
+ * an encoder of that layout. The set is laid out as the shader has it (b2l_arg_layout.h), a resource is the eight bytes
+ * libb2l-mesa gave it, and the draw that uses the set looks them up (b2l_argbuf.h).
+ */
+struct argument_layout_state {
+	struct base base;
+	struct b2l_arg_layout l;
+};
+
+struct argument_encoder_state {
+	struct base base;
+	const struct b2l_arg_layout *l;         /* the layout object's, or `own` */
+	struct b2l_arg_layout own;
+	id layout;                              /* made from an MTLStructType: held */
+	id function;                            /* made from a function: held, with where the set is in it */
+	uint32_t index, steps, path[4];
+	id buffer;                              /* held */
+	uint64_t offset;
+};
+
+static Class gArgumentLayoutClass, gArgumentEncoderClass;
+
+static uint32_t
+arguments_of_member(struct b2l_arg_layout *l, unsigned long type, id from, bool element, uint32_t id_, uint64_t offset,
+    int depth);
+
+/* The members of an MTLStructType from [[id(first)]] and byte `offset`: how many ids they take. */
+static uint32_t
+arguments_of_struct(struct b2l_arg_layout *l, id type, uint32_t first, uint64_t offset, int depth)
+{
+	id members = msg(type, "members");
+	const unsigned long count = msg_u(members, "count");
+	uint32_t most = 0;
+	for (unsigned long i = 0; i < count && !l->failed; i++) {
+		id m = msg_at(members, i);
+		const uint32_t at = (uint32_t)msg_u(m, "argumentIndex");
+		const uint32_t used = at + arguments_of_member(l, msg_u(m, "dataType"), m, false, first + at,
+		    offset + msg_u(m, "offset"), depth + 1);
+		most = used > most ? used : most;
+	}
+	return most;
+}
+
+/* One value of a struct (`from` a member of it) or of an array (`from` the array's type). */
+static uint32_t
+arguments_of_member(struct b2l_arg_layout *l, unsigned long type, id from, bool element, uint32_t id_, uint64_t offset,
+    int depth)
+{
+	if (depth > 8 || l->failed) {
+		l->failed = true;
+		return 1;
+	}
+	if (type == 1) {                        /* MTLDataTypeStruct */
+		return arguments_of_struct(l, msg(from, element ? "elementStructType" : "structType"), id_, offset, depth);
+	}
+	uint32_t count = 1;
+	uint64_t stride = 0;
+	id binding = nil;
+	if (type == 2) {                        /* MTLDataTypeArray: each element takes the ids after the one before */
+		id array = msg(from, element ? "elementArrayType" : "arrayType");
+		type = msg_u(array, "elementType");
+		count = (uint32_t)msg_u(array, "arrayLength");
+		stride = msg_u(array, "stride");
+		if (type == 1 || type == 2) {
+			uint32_t used = 0;
+			for (uint32_t i = 0; i < count && !l->failed; i++) {
+				used += arguments_of_member(l, type, array, true, id_ + used, offset + i * stride, depth + 1);
+			}
+			return used;
+		}
+		if (type == 57) {
+			binding = msg(array, "elementIndirectArgumentType");
+		}
+		if (count == 0) {
+			return 0;
+		}
+	} else if (type == 57) {
+		binding = msg(from, "indirectArgumentType");
+	}
+	uint32_t align = 8, size = b2l_data_type_size(type, &align), kind = B2L_MTL_ARGUMENT_OTHER;
+	if (type == 57) {                       /* Metal's own: an MTLBinding says what it is */
+		const unsigned long what = msg_u(binding, "type");
+		kind = what == 0 ? B2L_MTL_ARGUMENT_BUFFER : what == 2 ? B2L_MTL_ARGUMENT_TEXTURE :
+		    what == 3 ? B2L_MTL_ARGUMENT_SAMPLER : B2L_MTL_ARGUMENT_OTHER;
+		if (what == 4) {                /* a number, with its size */
+			kind = B2L_MTL_ARGUMENT_VALUE;
+			size = b2l_data_type_size(msg_u(binding, "dataType"), &align);
+		}
+	} else if (type == 58) {
+		kind = B2L_MTL_ARGUMENT_TEXTURE;
+	} else if (type == 59) {
+		kind = B2L_MTL_ARGUMENT_SAMPLER;
+	} else if (type == 60) {
+		kind = B2L_MTL_ARGUMENT_BUFFER;
+	} else if (size != 0 && !(type >= 78 && type <= 80) && !(type >= 115 && type <= 118) && type < 139) {
+		kind = B2L_MTL_ARGUMENT_VALUE;  /* the others: pipelines, tables, acceleration structures, a depth state */
+	}
+	if (size == 0) {
+		size = stride != 0 && stride <= 256 ? (uint32_t)stride : 8;
+		align = 1;
+	}
+	b2l_arg_layout_add(l, kind, id_, count, offset, stride, size, align);
+	return count;
+}
+
+/* -dealloc of the two classes: the base class' own afterwards. */
+static void
+argument_dealloc(id self, Class cls, void (*release)(void *))
+{
+	void **slot = slot_of(self);
+	if (slot != NULL && *slot != NULL) {
+		struct base *b = *slot;
+		release(b);
+		if (b->label != nil) {
+			objc_release(b->label);
+		}
+		free(b);
+		*slot = NULL;
+	}
+	struct objc_super sup = { self, class_getSuperclass(cls) };
+	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, S("dealloc"));
+}
+
+static void
+argument_layout_free(void *p)
+{
+	b2l_arg_layout_free(&((struct argument_layout_state *)p)->l);
+}
+
+static void
+argument_layout_dealloc(id self, SEL _cmd)
+{
+	(void)_cmd;
+	argument_dealloc(self, gArgumentLayoutClass, argument_layout_free);
+}
+
+static const struct b2l_arg_layout *
+argument_layout(id layout)
+{
+	return layout != nil && object_getClass(layout) == gArgumentLayoutClass && state_of(layout) != NULL ?
+	    &((struct argument_layout_state *)state_of(layout))->l : NULL;
+}
+
+static id
+device_new_argument_layout(id self, SEL _cmd, id type)
+{
+	(void)self;
+	(void)_cmd;
+	struct argument_layout_state *s = calloc(1, sizeof(*s));
+	if (s == NULL) {
+		return nil;
+	}
+	arguments_of_struct(&s->l, type, 0, 0, 0);
+	if (s->l.failed) {
+		say("argument buffer: a struct of %lu members that cannot be laid out", msg_u(msg(type, "members"), "count"));
+		b2l_arg_layout_free(&s->l);
+		free(s);
+		return nil;
+	}
+	id o = make_object(gArgumentLayoutClass, s);
+	if (o == nil) {
+		b2l_arg_layout_free(&s->l);
+		free(s);
+	}
+	return o;
+}
+
+static unsigned long
+argument_layout_length(id self, SEL _cmd)
+{
+	(void)_cmd;
+	const struct b2l_arg_layout *l = argument_layout(self);
+	return l != NULL ? (unsigned long)b2l_arg_layout_length(l) : 0;
+}
+
+static unsigned long
+argument_layout_alignment(id self, SEL _cmd)
+{
+	(void)_cmd;
+	const struct b2l_arg_layout *l = argument_layout(self);
+	return l != NULL ? b2l_arg_layout_alignment(l) : 8;
+}
+
+static unsigned long
+argument_layout_constant(id self, SEL _cmd, unsigned long index)
+{
+	(void)_cmd;
+	const struct b2l_arg_layout *l = argument_layout(self);
+	uint64_t offset = 0;
+	return l != NULL && b2l_arg_layout_find(l, index, &offset) != NULL ? (unsigned long)offset : 0;
+}
+
+/* Where member `index` of the set at `offset` of `buffer` is, if `size` bytes of it are there. */
+static void *
+argument_place(const struct b2l_arg_layout *l, id buffer, uint64_t offset, unsigned long index, uint32_t size,
+    const struct b2l_mtl_argument_member **member)
+{
+	uint64_t at = 0;
+	const struct b2l_mtl_argument_member *m = l != NULL ? b2l_arg_layout_find(l, index, &at) : NULL;
+	struct b2l_mtl_buffer *mb = mesa_buffer(buffer);
+	if (m == NULL || mb == NULL) {
+		return NULL;
+	}
+	const uint64_t length = mtl->buffer_length(mb);
+	char *bytes = mtl->buffer_contents(mb);
+	if (bytes == NULL || offset > length || at + size > length - offset) {
+		return NULL;
+	}
+	if (member != NULL) {
+		*member = m;
+	}
+	return bytes + offset + at;
+}
+
+/* -virtualAddressForBufferAtIndex:inIndirectArgumentBuffer:atOffset: and the -uniqueIdentifierFor... ones. */
+static uint64_t
+argument_layout_read(id self, SEL _cmd, unsigned long index, id buffer, unsigned long offset)
+{
+	(void)_cmd;
+	uint64_t value = 0;
+	const void *place = argument_place(argument_layout(self), buffer, offset, index, sizeof(value), NULL);
+	if (place != NULL) {
+		memcpy(&value, place, sizeof(value));
+	}
+	return value;
+}
+
+static void
+argument_encoder_free(void *p)
+{
+	struct argument_encoder_state *s = p;
+	b2l_arg_layout_free(&s->own);
+	if (s->layout != nil) {
+		objc_release(s->layout);
+	}
+	if (s->function != nil) {
+		objc_release(s->function);
+	}
+	if (s->buffer != nil) {
+		objc_release(s->buffer);
+	}
+}
+
+static void
+argument_encoder_dealloc(id self, SEL _cmd)
+{
+	(void)_cmd;
+	argument_dealloc(self, gArgumentEncoderClass, argument_encoder_free);
+}
+
+static id
+device_new_argument_encoder(id self, SEL _cmd, id layout)
+{
+	(void)self;
+	(void)_cmd;
+	const struct b2l_arg_layout *l = argument_layout(layout);
+	struct argument_encoder_state *s = l != NULL ? calloc(1, sizeof(*s)) : NULL;
+	id o = s != NULL ? make_object(gArgumentEncoderClass, s) : nil;
+	if (o == nil) {
+		free(s);
+		return nil;
+	}
+	s->l = l;
+	s->layout = objc_retain(layout);
+	return o;
+}
+
+/* The encoder of a set a function takes, or of one inside it: the layout from the shader itself. */
+static id
+argument_encoder_of_function(id function, uint32_t index, const uint32_t *path, uint32_t steps)
+{
+	struct b2l_mtl_function *mf = mesa_function(function);
+	char why[256] = "";
+	uint32_t size = 0;
+	int32_t count = mf != NULL && steps <= 4 ?
+	    mtl->function_argument_buffer(mf, index, path, steps, NULL, 0, &size, why, sizeof(why)) : -1;
+	struct b2l_mtl_argument_member *members = count > 0 ? calloc((size_t)count, sizeof(*members)) : NULL;
+	struct argument_encoder_state *s = count >= 0 && (count == 0 || members != NULL) ? calloc(1, sizeof(*s)) : NULL;
+	id o = s != NULL ? make_object(gArgumentEncoderClass, s) : nil;
+	if (o == nil) {
+		say("argument buffer %u of %s: no encoder (%s)", index, mf != NULL ? mtl->function_name(mf) : "no function",
+		    why);
+		free(members);
+		free(s);
+		return nil;
+	}
+	if (count > 0) {
+		mtl->function_argument_buffer(mf, index, path, steps, members, (uint32_t)count, &size, why, sizeof(why));
+	}
+	for (int32_t i = 0; i < count; i++) {
+		const struct b2l_mtl_argument_member *m = &members[i];
+		b2l_arg_layout_add(&s->own, m->kind, m->id, m->count, m->offset, m->stride, m->size,
+		    m->kind != B2L_MTL_ARGUMENT_VALUE ? 8 : m->size >= 16 ? 16 : 1);
+	}
+	free(members);
+	s->own.size = size > s->own.size ? size : s->own.size;
+	s->l = &s->own;
+	s->function = objc_retain(function);
+	s->index = index;
+	s->steps = steps;
+	for (uint32_t i = 0; i < steps; i++) {
+		s->path[i] = path[i];
+	}
+	return o;
+}
+
+static id
+function_new_argument_encoder(id self, SEL _cmd, unsigned long index)
+{
+	(void)_cmd;
+	return argument_encoder_of_function(self, (uint32_t)index, NULL, 0);
+}
+
+static id
+function_new_argument_encoder_reflection(id self, SEL _cmd, unsigned long index, id *reflection)
+{
+	(void)_cmd;
+	if (reflection != NULL) {
+		*reflection = nil;
+	}
+	return argument_encoder_of_function(self, (uint32_t)index, NULL, 0);
+}
+
+static id
+argument_encoder_layout(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct argument_encoder_state *s = state_of(self);
+	return s != NULL ? s->layout : nil;
+}
+
+static unsigned long
+argument_encoder_length(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct argument_encoder_state *s = state_of(self);
+	return s != NULL ? (unsigned long)b2l_arg_layout_length(s->l) : 0;
+}
+
+static unsigned long
+argument_encoder_alignment(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct argument_encoder_state *s = state_of(self);
+	return s != NULL ? b2l_arg_layout_alignment(s->l) : 8;
+}
+
+static void
+argument_encoder_target(id self, SEL _cmd, id buffer, unsigned long offset)
+{
+	(void)_cmd;
+	struct argument_encoder_state *s = state_of(self);
+	if (s == NULL) {
+		return;
+	}
+	if (buffer != s->buffer) {
+		id before = s->buffer;
+		s->buffer = buffer != nil ? objc_retain(buffer) : nil;
+		if (before != nil) {
+			objc_release(before);
+		}
+	}
+	s->offset = offset;
+}
+
+static void
+argument_encoder_target_element(id self, SEL _cmd, id buffer, unsigned long start, unsigned long element)
+{
+	argument_encoder_target(self, _cmd, buffer, start + element * argument_encoder_length(self, _cmd));
+}
+
+/* The eight bytes `value` as member `index`; what the set does not have there is said once per kind. */
+static void
+argument_encoder_put(id self, unsigned long index, uint32_t kind, uint64_t value)
+{
+	struct argument_encoder_state *s = state_of(self);
+	if (s == NULL || s->buffer == nil) {
+		return;
+	}
+	const struct b2l_mtl_argument_member *m = NULL;
+	void *place = argument_place(s->l, s->buffer, s->offset, index, sizeof(value), &m);
+	if (place == NULL || !(m->kind == kind || (m->kind == B2L_MTL_ARGUMENT_SET && kind == B2L_MTL_ARGUMENT_BUFFER))) {
+		say("argument buffer: %s at [[id(%lu)]], where the set has %s",
+		    kind == B2L_MTL_ARGUMENT_BUFFER ? "a buffer" : kind == B2L_MTL_ARGUMENT_TEXTURE ? "a texture" : "a sampler",
+		    index, place == NULL ? "nothing, or its buffer ends before" : "something else");
+		return;
+	}
+	memcpy(place, &value, sizeof(value));
+}
+
+static void
+argument_encoder_buffer(id self, SEL _cmd, id buffer, unsigned long offset, unsigned long index)
+{
+	(void)_cmd;
+	struct b2l_mtl_buffer *mb = mesa_buffer(buffer);
+	const uint64_t address = mb != NULL ? mtl->buffer_address(mb) : 0;
+	argument_encoder_put(self, index, B2L_MTL_ARGUMENT_BUFFER, address != 0 ? address + offset : 0);
+}
+
+static void
+argument_encoder_buffers(id self, SEL _cmd, const id *buffers, const unsigned long *offsets, CFRange range)
+{
+	for (CFIndex i = 0; i < range.length; i++) {
+		argument_encoder_buffer(self, _cmd, buffers != NULL ? buffers[i] : nil, offsets != NULL ? offsets[i] : 0,
+		    (unsigned long)(range.location + i));
+	}
+}
+
+static void
+argument_encoder_texture(id self, SEL _cmd, id texture, unsigned long index)
+{
+	(void)_cmd;
+	struct b2l_mtl_texture *mt = mesa_texture(texture);
+	argument_encoder_put(self, index, B2L_MTL_ARGUMENT_TEXTURE, mt != NULL ? mtl->texture_handle(mt) : 0);
+}
+
+static void
+argument_encoder_textures(id self, SEL _cmd, const id *textures, CFRange range)
+{
+	for (CFIndex i = 0; i < range.length; i++) {
+		argument_encoder_texture(self, _cmd, textures != NULL ? textures[i] : nil, (unsigned long)(range.location + i));
+	}
+}
+
+static void
+argument_encoder_sampler(id self, SEL _cmd, id sampler, unsigned long index)
+{
+	(void)_cmd;
+	struct b2l_mtl_sampler *ms = mesa_sampler(sampler);
+	argument_encoder_put(self, index, B2L_MTL_ARGUMENT_SAMPLER, ms != NULL ? mtl->sampler_handle(ms) : 0);
+}
+
+static void
+argument_encoder_samplers(id self, SEL _cmd, const id *samplers, CFRange range)
+{
+	for (CFIndex i = 0; i < range.length; i++) {
+		argument_encoder_sampler(self, _cmd, samplers != NULL ? samplers[i] : nil, (unsigned long)(range.location + i));
+	}
+}
+
+/* Where the program writes a number itself: never NULL, since it writes there without looking. */
+static void *
+argument_encoder_constant(id self, SEL _cmd, unsigned long index)
+{
+	(void)_cmd;
+	static uint64_t nowhere[32];            /* the largest number is a 4x4 matrix, 64 bytes */
+	struct argument_encoder_state *s = state_of(self);
+	void *place = s != NULL ? argument_place(s->l, s->buffer, s->offset, index, 1, NULL) : NULL;
+	if (place == NULL) {
+		say("argument buffer: a number at [[id(%lu)]], where the set has nothing", index);
+		return nowhere;
+	}
+	return place;
+}
+
+static id
+argument_encoder_inner(id self, SEL _cmd, unsigned long index)
+{
+	(void)_cmd;
+	struct argument_encoder_state *s = state_of(self);
+	if (s == NULL) {
+		return nil;
+	}
+	if (s->function != nil) {
+		uint32_t path[4];
+		if (s->steps >= 4) {
+			return nil;
+		}
+		memcpy(path, s->path, sizeof(path));
+		path[s->steps] = (uint32_t)index;
+		return argument_encoder_of_function(s->function, s->index, path, s->steps + 1);
+	}
+	id inner = ((id (*)(id, SEL, unsigned long))objc_msgSend)(s->layout, S("bufferLayoutForResourceAtIndex:"), index);
+	return inner != nil ? device_new_argument_encoder(gDevice, _cmd, inner) : nil;
+}
+
+/* What Metal can put in a set and this device has none of: pipelines, function tables, acceleration structures. */
+static void
+argument_encoder_none(id self, SEL _cmd, id object, unsigned long index)
+{
+	if (object != nil && first_time(_cmd)) {
+		say("%s asked -%s (%lu): nothing here makes one", class_getName(object_getClass(self)), sel_getName(_cmd), index);
+	}
+}
+
+static void
+argument_encoder_none_range(id self, SEL _cmd, const id *objects, CFRange range)
+{
+	(void)self;
+	(void)_cmd;
+	(void)objects;
+	(void)range;
+}
+
+static void
+register_argument_classes(Class device)
+{
+	static const char *const encoder[] = { "MTLArgumentEncoder", NULL };
+	static const char *const one[] = { "setRenderPipelineState:atIndex:", "setComputePipelineState:atIndex:",
+	    "setIndirectCommandBuffer:atIndex:", "setAccelerationStructure:atIndex:", "setVisibleFunctionTable:atIndex:",
+	    "setIntersectionFunctionTable:atIndex:", "setDepthStencilState:atIndex:",
+	    "setVisibleFunctionTable:atBufferIndex:", "setIntersectionFunctionTable:atBufferIndex:" };
+	static const char *const many[] = { "setRenderPipelineStates:withRange:", "setComputePipelineStates:withRange:",
+	    "setIndirectCommandBuffers:withRange:", "setVisibleFunctionTables:withRange:",
+	    "setIntersectionFunctionTables:withRange:", "setDepthStencilStates:withRange:",
+	    "setVisibleFunctionTables:withBufferRange:", "setIntersectionFunctionTables:withBufferRange:" };
+	static const char *const read[] = { "virtualAddressForBufferAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForTextureAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForSamplerAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForRenderPipelineAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForComputePipelineAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForVisibleFunctionTableAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForIntersectionFunctionTableAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForInstanceAccelerationStructureAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForPrimitiveAccelerationStructureAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForIndirectCommandBufferAtIndex:inIndirectArgumentBuffer:atOffset:",
+	    "uniqueIdentifierForDepthStencilStateAtIndex:inIndirectArgumentBuffer:atOffset:" };
+	static const char *const zero[] = { "hashValue", "hashOffset", "hashMask", "hashSignature" };
+	Class base = objc_getClass("_MTLIndirectArgumentBufferLayout");
+	Class c = base != Nil ? objc_allocateClassPair(base, "B2LMetalArgumentLayout", 0) : Nil;
+	if (c == Nil) {
+		say("this system has no _MTLIndirectArgumentBufferLayout: no argument buffers");
+		return;
+	}
+	class_addIvar(c, "_b2l", sizeof(void *), 3, "^v");
+	class_addMethod(c, S("dealloc"), (IMP)argument_layout_dealloc, "v@:");
+	class_addMethod(c, S("encodedLength"), (IMP)argument_layout_length, "Q@:");
+	class_addMethod(c, S("alignment"), (IMP)argument_layout_alignment, "Q@:");
+	class_addMethod(c, S("bufferLayoutMatchesFrontEndLayout"), (IMP)object_yes, "B@:");
+	class_addMethod(c, S("constantOffsetAtIndex:"), (IMP)argument_layout_constant, "Q@:Q");
+	for (unsigned i = 0; i < sizeof(read) / sizeof(read[0]); i++) {
+		class_addMethod(c, S(read[i]), (IMP)argument_layout_read, "Q@:Q@Q");
+	}
+	for (unsigned i = 0; i < sizeof(zero) / sizeof(zero[0]); i++) {
+		class_addMethod(c, S(zero[i]), (IMP)object_zero, "Q@:");
+	}
+	objc_registerClassPair(c);
+	gArgumentLayoutClass = c;
+
+	if ((c = object_class("B2LMetalArgumentEncoder", encoder)) == Nil) {
+		return;
+	}
+	class_addMethod(c, S("dealloc"), (IMP)argument_encoder_dealloc, "v@:");
+	class_addMethod(c, S("layout"), (IMP)argument_encoder_layout, "@@:");
+	class_addMethod(c, S("encodedLength"), (IMP)argument_encoder_length, "Q@:");
+	class_addMethod(c, S("alignment"), (IMP)argument_encoder_alignment, "Q@:");
+	class_addMethod(c, S("setArgumentBuffer:offset:"), (IMP)argument_encoder_target, "v@:@Q");
+	class_addMethod(c, S("setIndirectArgumentBuffer:offset:"), (IMP)argument_encoder_target, "v@:@Q");
+	class_addMethod(c, S("setArgumentBuffer:startOffset:arrayElement:"), (IMP)argument_encoder_target_element,
+	    "v@:@QQ");
+	class_addMethod(c, S("setBuffer:offset:atIndex:"), (IMP)argument_encoder_buffer, "v@:@QQ");
+	class_addMethod(c, S("setBuffers:offsets:withRange:"), (IMP)argument_encoder_buffers, "v@:r^@r^Q{_NSRange=QQ}");
+	class_addMethod(c, S("setTexture:atIndex:"), (IMP)argument_encoder_texture, "v@:@Q");
+	class_addMethod(c, S("setTextures:withRange:"), (IMP)argument_encoder_textures, "v@:r^@{_NSRange=QQ}");
+	class_addMethod(c, S("setSamplerState:atIndex:"), (IMP)argument_encoder_sampler, "v@:@Q");
+	class_addMethod(c, S("setSamplerStates:withRange:"), (IMP)argument_encoder_samplers, "v@:r^@{_NSRange=QQ}");
+	class_addMethod(c, S("constantDataAtIndex:"), (IMP)argument_encoder_constant, "^v@:Q");
+	class_addMethod(c, S("newArgumentEncoderForBufferAtIndex:"), (IMP)argument_encoder_inner, "@@:Q");
+	for (unsigned i = 0; i < sizeof(one) / sizeof(one[0]); i++) {
+		class_addMethod(c, S(one[i]), (IMP)argument_encoder_none, "v@:@Q");
+	}
+	for (unsigned i = 0; i < sizeof(many) / sizeof(many[0]); i++) {
+		class_addMethod(c, S(many[i]), (IMP)argument_encoder_none_range, "v@:r^@{_NSRange=QQ}");
+	}
+	objc_registerClassPair(c);
+	gArgumentEncoderClass = c;
+	class_addMethod(device, S("newIndirectArgumentBufferLayoutWithStructType:"), (IMP)device_new_argument_layout,
+	    "@@:@");
+	class_addMethod(device, S("newIndirectArgumentEncoderWithLayout:"), (IMP)device_new_argument_encoder, "@@:@");
+}
+
 /* An object of another device's where this encoder needs one of its own:
  * the command buffer's error. */
 static void
@@ -5435,7 +6027,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("heap"), (IMP)object_nil, "@@:");
 		class_addMethod(c, S("compressionType"), (IMP)object_zero, "q@:");
 		class_addMethod(c, S("swizzle"), (IMP)texture_swizzle, "{?=CCCC}@:");
-		class_addMethod(c, S("gpuResourceID"), (IMP)object_resource_id, "{?=Q}@:");
+		class_addMethod(c, S("gpuResourceID"), (IMP)texture_resource_id, "{?=Q}@:");
 		class_replaceMethod(c, S("setLabel:"), (IMP)texture_set_label, "v@:@");
 		class_addMethod(c, S("setPurgeableState:"), (IMP)object_non_volatile, "Q@:Q");
 		class_addMethod(c, S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), (IMP)texture_replace,
@@ -5474,7 +6066,7 @@ register_object_classes(Class device)
 	}
 	if ((c = object_class("B2LMetalSamplerState", sampler)) != Nil) {
 		class_addMethod(c, S("dealloc"), (IMP)sampler_dealloc, "v@:");
-		class_addMethod(c, S("gpuResourceID"), (IMP)object_resource_id, "{?=Q}@:");
+		class_addMethod(c, S("gpuResourceID"), (IMP)sampler_resource_id, "{?=Q}@:");
 		objc_registerClassPair(c);
 		gSamplerClass = c;
 		class_addMethod(device, S("newSamplerStateWithDescriptor:"), (IMP)device_new_sampler, "@@:@");
@@ -5495,9 +6087,13 @@ register_object_classes(Class device)
 		class_addMethod(c, S("patchType"), (IMP)object_zero, "Q@:");
 		class_addMethod(c, S("patchControlPointCount"), (IMP)object_zero, "q@:");
 		class_addMethod(c, S("options"), (IMP)object_zero, "Q@:");
+		class_addMethod(c, S("newArgumentEncoderWithBufferIndex:"), (IMP)function_new_argument_encoder, "@@:Q");
+		class_addMethod(c, S("newArgumentEncoderWithBufferIndex:reflection:"),
+		    (IMP)function_new_argument_encoder_reflection, "@@:Q^@");
 		objc_registerClassPair(c);
 		gFunctionClass = c;
 	}
+	register_argument_classes(device);
 	if ((c = object_class("B2LMetalLibrary", library)) != Nil) {
 		class_addMethod(c, S("dealloc"), (IMP)library_dealloc, "v@:");
 		class_addMethod(c, S("functionNames"), (IMP)library_function_names, "@@:");

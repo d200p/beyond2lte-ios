@@ -56,3 +56,8 @@ made in a commit of its own so the difference from upstream stays readable:
   does not fold here; every one of them would have been refused.
 - `air_intrinsics.c`: `llvm.umax`, `llvm.umin`, `llvm.smax` and `llvm.smin`
   (iOS 27's `stroke_arc_instanced_vert_lpf` and `_lph`).
+- Round 143, `air_to_nir.c`, `air_private.h`, `nir_air.h`: argument buffers with
+  numbers in them (`air.indirect_constant`, and structs of numbers), arrays and
+  sets inside sets; members get their binding when a load reads them, and
+  `air_resource.argbuf_path` says at which byte of which set each one is.
+  `air_module_argument_buffer` describes a set without translating the shader.

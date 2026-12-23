@@ -31,10 +31,11 @@ enum air_ptr_class {
    AIR_PTR_SAMPLER,       /* a sampler handle */
 
    /* An ARGUMENT BUFFER (`air.indirect_buffer`): .binding is the set's number
-    * in air_ctx.argbufs and .offset the byte offset into it. Nothing is ever
-    * loaded from such a pointer as a value -- a load through it RESOLVES to
-    * the member that byte offset names (argbuf_load), which is the whole of
-    * why argument buffers need no addresses here.
+    * in air_ctx.argbufs and .offset the byte offset into it. A pointer loaded
+    * through it RESOLVES to the member that byte offset names (argbuf_load),
+    * which is the whole of why argument buffers need no addresses here; a
+    * number loaded through it is read from the set's own buffer
+    * (argbuf_bytes, round 143).
     */
    AIR_PTR_ARGBUF,
 
@@ -96,39 +97,57 @@ struct air_val {
    struct air_val **elems;
 };
 
-/* One member of an argument buffer, as `air.struct_type_info` declares it and
- * the module's own struct type confirms it.
+/* One member of an argument buffer, as `air.struct_type_info` declares it.
  *
- * Keyed on `offset` and not on the member number, which is what makes the
+ * Found by `offset` and not by the member number, which is what makes the
  * three shapes SPIRV-Cross emits one case: a buffer member is the pointer
  * itself, while a texture or sampler member is a one-field
  * `metal::texture2d` / `metal::sampler` wrapper whose field sits at byte 0 of
  * it -- so the extra `getelementptr` into the wrapper adds nothing to the
  * offset and resolves by the same lookup (docs/air.md section 8.2).
+ *
+ * S10 port, round 143 (boot 146, Weather's background): a member may also be a
+ * NUMBER kept in the set (`air.indirect_constant`), a set of its own reached
+ * through a pointer, or a kind nothing here binds; the last is refused when a
+ * shader reads it and not for being declared.
  */
+enum air_argbuf_what {
+   AIR_ARGBUF_VALUE,       /* bytes of the set itself */
+   AIR_ARGBUF_RESOURCE,    /* a buffer, a texture or a sampler: .kind */
+   AIR_ARGBUF_SET,         /* a pointer to another set: .node describes it */
+   AIR_ARGBUF_OTHER,       /* .other says what */
+};
+
 struct air_argbuf_member {
    uint64_t offset;        /* bytes from the start of the set: the KEY */
+   uint64_t size;          /* one element's bytes */
+   unsigned count;         /* elements: `array<texture2d<half>, 3>` is one member */
+   enum air_argbuf_what what;
    enum air_resource_kind kind;
    unsigned metal_id;      /* the member's own air.location_index: Metal's [[id(n)]] */
-   unsigned index;         /* the flat per-kind index this frontend allocated */
 
-   /* A buffer member: 1 device, 2 constant. The metadata does not say -- not
-    * one of the 82 048 members of Resident Evil 4's 7 857 argument buffers
-    * carries `air.address_space` -- so this comes from the module's own struct
-    * type, and every load through the member checks the pointer it loads
-    * against it (argbuf_load). 0 for a texture or a sampler.
+   /* A buffer member: 1 device, 2 constant, 0 when only the load can say. The
+    * metadata does not -- not one of the 82 048 members of Resident Evil 4's
+    * 7 857 argument buffers carries `air.address_space` -- so this comes from
+    * the module's own struct type, and every load through the member checks the
+    * pointer it loads against it (argbuf_load).
     */
    unsigned addrspace;
    bool read, write;
-   const char *name, *type_name;
+   const char *name, *type_name, *other;
    const struct air_md *node;   /* the member's own air.indirect_argument descriptor */
+   const struct air_md *numbers;   /* a struct of numbers: its own air.struct_type_info */
 };
 
 struct air_argbuf {
-   unsigned metal_index;   /* the SET's own Metal [[buffer(n)]] */
-   unsigned size;          /* air.buffer_size: eight bytes per member */
+   unsigned metal_index;   /* the outermost SET's own Metal [[buffer(n)]] */
+   unsigned size;          /* air.buffer_size */
+   unsigned addrspace;     /* 1 device, 2 constant: what a load of its own bytes is */
    unsigned param;         /* the entry point's parameter the set arrives as */
+   /* round 143: the pointers that lead to a set inside a set, each one's byte in the set before it */
+   unsigned steps, path[AIR_ARGBUF_STEPS];
    const char *name, *type_name;
+   const struct air_md *node;
    unsigned num_members;
    struct air_argbuf_member *members;
 };

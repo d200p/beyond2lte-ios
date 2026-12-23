@@ -73,6 +73,7 @@ python3 tests/test-input-init.py
 python3 tests/test_wl_owner.py
 python3 tests/test_plain_calls.py
 python3 tests/test_say_limit.py
+python3 tests/test_argument_buffers.py
 python3 tests/test_drm_mapping.py
 python3 tests/test_metal_handlers.py
 python3 tests/test_texture_swizzle.py

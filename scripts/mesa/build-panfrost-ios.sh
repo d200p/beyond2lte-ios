@@ -152,6 +152,7 @@ cp "$repo/scripts/mesa/b2l-target/meson.build" "$repo/scripts/mesa/b2l-target/b2
   "$repo/scripts/mesa/b2l-target/b2l_ycc_nir.h" \
   "$repo/scripts/mesa/b2l-target/b2l_pass_clock.h" \
   "$repo/scripts/mesa/b2l-target/b2l_written.h" "$repo/scripts/mesa/b2l-target/b2l_turn.h" \
+  "$repo/scripts/mesa/b2l-target/b2l_argbuf.h" \
   "$repo/scripts/mesa/b2l-target/b2l_pass_check.c" \
   "$repo/scripts/mesa/b2l-drm/b2l_drm.c" "$repo/scripts/mesa/b2l-drm/b2l_drm.h" \
   "$repo/xnu-overlay/iokit/Kernel/arm/b2l_mali_uapi.h" "$target/"

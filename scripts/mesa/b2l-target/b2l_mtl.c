@@ -68,6 +68,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/glsl_types.h"
 #include "nir_air.h"
+#include "b2l_argbuf.h"
 #include "b2l_drm.h"
 #include "b2l_mtl.h"
 #include "b2l_ycc_nir.h"
@@ -243,6 +244,7 @@ struct b2l_mtl_device {
 		unsigned at;
 	} unaligned[32];
 	unsigned unaligned_count;
+	uint64_t serial;                                /* round 143: command buffers run so far, this one included */
 	bool gpu_wrote;                                 /* a buffer, in this command buffer */
 	bool gpu_wrote_since;                           /* in any, and not waited for yet (settle) */
 	/*
@@ -786,6 +788,27 @@ vertex_format(uint32_t mtl)
 
 /* ---- buffers ---- */
 
+/* Round 143: the numbers that argument buffers name buffers, textures and samplers with (b2l_argbuf.h).
+ * An object's destroy function takes its own back first and frees it only after the device's lock: what a
+ * command buffer that runs (under that lock) has found here stays until it is done. */
+static struct b2l_handles handles = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+/* `object`'s number, given at the first request and kept in *handle. */
+static uint32_t
+handle_of(uint32_t *handle, enum b2l_handle_kind kind, void *object)
+{
+	uint32_t have = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
+	if (have != 0) {
+		return have;
+	}
+	const uint32_t made = b2l_handle_new(&handles, kind, object);
+	if (made != 0 && !__atomic_compare_exchange_n(handle, &have, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		b2l_handle_free(&handles, made);        /* another thread was first */
+		return have;
+	}
+	return made;
+}
+
 struct b2l_mtl_buffer {
 	struct obj base;
 	struct b2l_mtl_device *dev;
@@ -806,6 +829,8 @@ struct b2l_mtl_buffer {
 	bool lazy;
 	uint64_t born_us;
 	struct b2l_mtl_buffer *census_prev, *census_next;
+	uint32_t handle;                /* round 143: handle_of */
+	uint64_t in_step;               /* the command buffer (dev->serial) that last looked at the caller's memory */
 };
 
 /*
@@ -875,6 +900,7 @@ static void
 buffer_destroy(void *self)
 {
 	struct b2l_mtl_buffer *b = self;
+	b2l_handle_free(&handles, b->handle);
 	census_buffer(b, false);
 	pthread_mutex_lock(&b->dev->lock);
 	if (b->transfer != NULL) {
@@ -1097,6 +1123,13 @@ buffer_length(struct b2l_mtl_buffer *b)
 	return b != NULL ? b->length : 0;
 }
 
+/* Version 11 (round 143): -[MTLBuffer gpuAddress], what an argument buffer holds for it. */
+static uint64_t
+buffer_address(struct b2l_mtl_buffer *b)
+{
+	return b != NULL ? b2l_handle_address(handle_of(&b->handle, B2L_HANDLE_BUFFER, b), 0) : 0;
+}
+
 static void
 buffer_release(struct b2l_mtl_buffer *b)
 {
@@ -1146,6 +1179,8 @@ struct b2l_mtl_texture {
 	 * it, turn_into (held) the texture over the surface, written from it at the end of a command buffer. A view
 	 * of the picture holds it (turn_root), so that what is drawn through the view gets there too. */
 	struct b2l_mtl_texture *turn_into, *turn_root;
+	uint32_t handle;                /* round 143: handle_of */
+	uint64_t in_step;               /* a texture on a buffer: as b2l_mtl_buffer's */
 };
 
 static void
@@ -1219,6 +1254,7 @@ static void
 texture_destroy(void *self)
 {
 	struct b2l_mtl_texture *t = self;
+	b2l_handle_free(&handles, t->handle);
 	if (t->own_bytes != 0) {
 		census_texture(t, false);
 	}
@@ -2645,18 +2681,27 @@ texture_release(struct b2l_mtl_texture *t)
 	obj_unref(t);
 }
 
+/* Version 11 (round 143): -[MTLTexture gpuResourceID]. */
+static uint64_t
+texture_handle(struct b2l_mtl_texture *t)
+{
+	return t != NULL ? b2l_handle_address(handle_of(&t->handle, B2L_HANDLE_TEXTURE, t), 0) : 0;
+}
+
 /* ---- samplers and depth-stencil states ---- */
 
 struct b2l_mtl_sampler {
 	struct obj base;
 	struct b2l_mtl_device *dev;
 	void *cso;
+	uint32_t handle;                /* round 143: handle_of */
 };
 
 static void
 sampler_destroy(void *self)
 {
 	struct b2l_mtl_sampler *s = self;
+	b2l_handle_free(&handles, s->handle);
 	pthread_mutex_lock(&s->dev->lock);
 	if (s->cso != NULL) {
 		s->dev->pipe->delete_sampler_state(s->dev->pipe, s->cso);
@@ -2675,6 +2720,13 @@ sampler_wrap(uint32_t mode)
 	case 4: case 5: return PIPE_TEX_WRAP_CLAMP_TO_BORDER;
 	default: return PIPE_TEX_WRAP_CLAMP_TO_EDGE;
 	}
+}
+
+/* Version 11 (round 143): -[MTLSamplerState gpuResourceID]. */
+static uint64_t
+sampler_handle(struct b2l_mtl_sampler *s)
+{
+	return s != NULL ? b2l_handle_address(handle_of(&s->handle, B2L_HANDLE_SAMPLER, s), 0) : 0;
 }
 
 static struct b2l_mtl_sampler *
@@ -3191,6 +3243,56 @@ function_name(struct b2l_mtl_function *f)
 	return f != NULL ? f->library->lib.functions[f->index].name : NULL;
 }
 
+/*
+ * Round 143: the argument buffer a function takes, for Metal's -newArgumentEncoderWithBufferIndex: (VectorKit's way).
+ */
+static int32_t
+function_argument_buffer(struct b2l_mtl_function *f, uint32_t buffer, const uint32_t *path, uint32_t steps,
+    struct b2l_mtl_argument_member *members, uint32_t max, uint32_t *size, char *why, size_t why_size)
+{
+	if (f == NULL) {
+		say(why, why_size, "no function");
+		return -1;
+	}
+	void *mem = ralloc_context(NULL);
+	const struct air_metallib_function *mf = &f->library->lib.functions[f->index];
+	const struct air_module *module = library_module(f->library, f->index);
+	const char *error = NULL;
+	if (module == NULL) {
+		module = air_module_open(mem, mf->bitcode, mf->bitcode_size, &error);
+	}
+	struct air_set_member *found = NULL;
+	unsigned bytes = 0, ids[AIR_ARGBUF_STEPS] = { 0 };
+	int count = -1;
+	if (steps > AIR_ARGBUF_STEPS) {
+		error = "a set inside too many others";
+	} else if (module != NULL) {
+		for (uint32_t i = 0; i < steps; i++) {
+			ids[i] = path[i];
+		}
+		count = air_module_argument_buffer(mem, module, buffer, ids, steps, &found, &bytes, &error);
+	}
+	if (count < 0) {
+		say(why, why_size, "%s", error != NULL ? error : "the module cannot be read");
+	}
+	for (int i = 0; i < count && (uint32_t)i < max; i++) {
+		static const uint32_t kinds[] = {
+			[AIR_SET_VALUE] = B2L_MTL_ARGUMENT_VALUE, [AIR_SET_BUFFER] = B2L_MTL_ARGUMENT_BUFFER,
+			[AIR_SET_TEXTURE] = B2L_MTL_ARGUMENT_TEXTURE, [AIR_SET_SAMPLER] = B2L_MTL_ARGUMENT_SAMPLER,
+			[AIR_SET_SET] = B2L_MTL_ARGUMENT_SET, [AIR_SET_OTHER] = B2L_MTL_ARGUMENT_OTHER,
+		};
+		members[i] = (struct b2l_mtl_argument_member){
+			.id = found[i].id, .count = found[i].count, .offset = found[i].offset, .stride = found[i].stride,
+			.size = found[i].size, .kind = kinds[found[i].kind],
+		};
+	}
+	if (size != NULL) {
+		*size = bytes;
+	}
+	ralloc_free(mem);
+	return count;
+}
+
 static void
 function_release(struct b2l_mtl_function *f)
 {
@@ -3314,6 +3416,7 @@ function_keep(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const unsi
  */
 #define AIR_DISK_MAGIC 0x42324c41u              /* "B2LA" */
 #define AIR_DISK_VERSION 1u
+#define ARGBUF_STEPS 0x80000000u                /* in front of the number of an argument buffer's addresses */
 
 static struct disk_cache *
 air_disk(struct b2l_mtl_device *dev)
@@ -3375,7 +3478,11 @@ air_info_write(struct blob *b, const struct air_shader_info *info)
 		blob_write_uint32(b, (uint32_t)r->raster_order_group);
 		blob_write_uint32(b, r->argbuf_set);
 		blob_write_uint32(b, r->argbuf_id);
-		blob_write_uint32(b, r->argbuf_offset);
+		/* round 143: a record of before has a byte offset here, below 2^31, and is made again if it has a set */
+		blob_write_uint32(b, r->argbuf_set == ~0u ? 0 : ARGBUF_STEPS | r->argbuf_steps);
+		for (unsigned k = 0; r->argbuf_set != ~0u && k < r->argbuf_steps; k++) {
+			blob_write_uint32(b, r->argbuf_path[k]);
+		}
 	}
 	blob_write_uint32(b, info->num_varyings);
 	for (unsigned i = 0; i < info->num_varyings; i++) {
@@ -3448,7 +3555,16 @@ air_info_read(struct blob_reader *r, void *mem, struct air_shader_info *info)
 		x->raster_order_group = (int)blob_read_uint32(r);
 		x->argbuf_set = blob_read_uint32(r);
 		x->argbuf_id = blob_read_uint32(r);
-		x->argbuf_offset = blob_read_uint32(r);
+		const uint32_t steps = blob_read_uint32(r);
+		if (x->argbuf_set != ~0u) {
+			x->argbuf_steps = steps & ~ARGBUF_STEPS;
+			if ((steps & ARGBUF_STEPS) == 0 || x->argbuf_steps == 0 || x->argbuf_steps > AIR_ARGBUF_STEPS) {
+				return false;
+			}
+			for (unsigned k = 0; k < x->argbuf_steps; k++) {
+				x->argbuf_path[k] = blob_read_uint32(r);
+			}
+		}
 	}
 	info->num_varyings = blob_read_uint32(r);
 	if (r->overrun || info->num_varyings > 4096) {
@@ -3622,7 +3738,9 @@ struct stage_bindings {
 	uint32_t sampler_mask;
 	uint32_t image_mask, image_written;     /* textures written (storage images) */
 	void *inline_samplers[B2L_MTL_MAX_SAMPLERS];    /* constexpr samplers, made here */
-	unsigned argument_members;              /* not bound yet: logged when made */
+	/* round 143: the resources that are members of argument buffers (b2l_argbuf.h) */
+	unsigned nargs, args_left_out;
+	struct b2l_arg args[48];
 	/* round 122: the bytes of each constant buffer the shader reads when it
 	 * reads fixed ones only, 0 when it also computes where to read */
 	uint32_t ubo_bytes[B2L_MTL_MAX_BUFFERS];
@@ -4106,8 +4224,22 @@ collect_bindings(const struct air_shader_info *info, const nir_shader *nir, stru
 	for (unsigned i = 0; i < info->num_resources; i++) {
 		const struct air_resource *r = &info->resources[i];
 		if (r->argbuf_set != ~0u) {
-			b->argument_members++;
-			continue;
+			_Static_assert(AIR_ARGBUF_STEPS == B2L_ARG_STEPS, "the translator's paths");
+			const bool fits = r->index < (r->kind == AIR_RESOURCE_SAMPLER ? B2L_MTL_MAX_SAMPLERS :
+			    r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE ? B2L_MTL_MAX_TEXTURES :
+			    B2L_MTL_MAX_BUFFERS);
+			if (!fits || r->argbuf_set >= B2L_MTL_MAX_BUFFERS || b->nargs == ARRAY_SIZE(b->args)) {
+				b->args_left_out++;
+				continue;
+			}
+			struct b2l_arg *a = &b->args[b->nargs++];
+			a->kind = r->kind == AIR_RESOURCE_SAMPLER ? B2L_HANDLE_SAMPLER :
+			    r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE ? B2L_HANDLE_TEXTURE :
+			    B2L_HANDLE_BUFFER;
+			a->index = (uint8_t)r->index;
+			a->root = (uint8_t)r->argbuf_set;
+			a->steps = (uint8_t)r->argbuf_steps;
+			memcpy(a->path, r->argbuf_path, sizeof(a->path));
 		}
 		switch (r->kind) {
 		case AIR_RESOURCE_DEVICE_BUFFER:
@@ -4143,6 +4275,21 @@ collect_bindings(const struct air_shader_info *info, const nir_shader *nir, stru
 			break;
 		}
 	}
+}
+
+/* For a pipeline's line in the log: how much of it comes through argument buffers. */
+static const char *
+arguments_text(const struct stage_bindings *a, const struct stage_bindings *b, char *text, size_t size)
+{
+	const unsigned n = a->nargs + (b != NULL ? b->nargs : 0), out = a->args_left_out + (b != NULL ? b->args_left_out : 0);
+	text[0] = 0;
+	if (n + out != 0) {
+		snprintf(text, size, "; %u through argument buffers", n);
+	}
+	if (out != 0) {
+		snprintf(text + strlen(text), size - strlen(text), ", %u NOT bound", out);
+	}
+	return text;
 }
 
 static unsigned
@@ -5308,13 +5455,14 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 		    fs_keyed ? fs_key[3] : 0, pkeyed ? "yes" : "no");
 	}
 	const struct stage_bindings *bv = &p->bind[B2L_MTL_VERTEX], *bf = &p->bind[B2L_MTL_FRAGMENT];
+	char text[64];
 	if (note_pipeline)
 	b2l_drm_note("mtl M2: pipeline %s binds: UBOs %u + %u, SSBOs 0x%x + 0x%x, textures 0x%x + 0x%x (null 0x%x), "
 	    "images 0x%x + 0x%x, samplers 0x%x + 0x%x (%u inline), vertex buffers 0x%x (zero slot %d)%s",
 	    function_name(desc->vertex), bv->ubos, bf->ubos, bv->ssbo_mask, bf->ssbo_mask, bv->texture_mask,
 	    bf->texture_mask, bv->null_texture_mask | bf->null_texture_mask, bv->image_mask, bf->image_mask,
 	    bv->sampler_mask, bf->sampler_mask, inline_count, p->vb_mask, p->zero_slot,
-	    bv->argument_members + bf->argument_members != 0 ? "; argument buffers NOT bound" : "");
+	    arguments_text(bv, bf, text, sizeof(text)));
 	if (pkeyed) {
 		pipeline_keep(dev, pkey, p);
 	}
@@ -5441,12 +5589,13 @@ compute_pipeline_new(struct b2l_mtl_device *dev, struct b2l_mtl_function *functi
 		report->max_threads = 256;
 	}
 	p->max_threads = report->max_threads;
+	char text[64];
 	b2l_drm_note("mtl M2: compute %s: AIR %u ms, Panfrost %u ms; %u NIR instructions, %u threads at most, "
 	    "SIMD %u, %u threadgroup bytes; UBOs %u, SSBOs 0x%x, textures 0x%x, images 0x%x, samplers 0x%x%s",
 	    function_name(function), report->translate_ms, report->compile_ms, report->instructions,
 	    report->max_threads, report->simd_width, report->threadgroup_bytes, p->bind.ubos, p->bind.ssbo_mask,
 	    p->bind.texture_mask, p->bind.image_mask, p->bind.sampler_mask,
-	    p->bind.argument_members != 0 ? "; argument buffers NOT bound" : "");
+	    arguments_text(&p->bind, NULL, text, sizeof(text)));
 	return p;
 }
 
@@ -6389,7 +6538,7 @@ constant_short(struct b2l_mtl_device *dev, const struct bound *bb, uint32_t fixe
 /* One stage's buffers, textures and samplers; a zero stand-in for what the
  * shader reads and the encoder did not bind. */
 static void
-bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe_shader_type shader, unsigned s,
+bind_stage_as_is(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe_shader_type shader, unsigned s,
     const struct stage_bindings *b)
 {
 	struct pipe_context *pipe = dev->pipe;
@@ -6529,6 +6678,116 @@ bind_stage(struct b2l_mtl_device *dev, const struct encoder_state *st, enum pipe
 			pipe->bind_sampler_states(pipe, shader, 0, n, states);
 		}
 	}
+}
+
+/* Round 143: a buffer that only an argument buffer names, before the GPU or the CPU reads it: its copy, and the
+ * caller's memory in it, once in a command buffer. Not over what the GPU wrote there in this one. */
+static bool
+argument_buffer_ready(struct b2l_mtl_device *dev, struct b2l_mtl_buffer *b)
+{
+	if (b->in_step != dev->serial) {
+		b->in_step = dev->serial;
+		if (b->res == NULL || !dev->gpu_wrote) {
+			buffer_refresh(b);
+		}
+	}
+	return b->res != NULL;
+}
+
+/* b2l_arg_bytes */
+static bool
+argument_bytes(void *who, void *buffer, uint64_t offset, const uint8_t **bytes, uint64_t *left)
+{
+	struct b2l_mtl_device *dev = who;
+	const struct b2l_mtl_buffer *b = buffer;
+	if (offset >= b->length) {
+		return false;
+	}
+	if (dev->gpu_wrote_since) {
+		settle(dev);
+	}
+	const uint8_t *base = dev->gpu_wrote && b->map != NULL ? b->map : buffer_cpu(b);
+	*bytes = base != NULL ? base + offset : NULL;
+	*left = b->length - offset;
+	return base != NULL;
+}
+
+/*
+ * What the stage reads through argument buffers put where its shader reads it,
+ * for one draw: the application may write the buffer again before the next.
+ */
+static void
+bind_arguments(struct b2l_mtl_device *dev, struct encoder_state *st, unsigned s, const struct stage_bindings *b)
+{
+	for (unsigned i = 0; i < b->nargs; i++) {
+		const struct b2l_arg *a = &b->args[i];
+		const struct bound *root = &st->buffers[s][a->root];
+		const uint8_t *bytes = root->bytes;
+		uint64_t left = root->length;
+		if (bytes == NULL && (root->buffer == NULL || !argument_bytes(dev, root->buffer, root->offset, &bytes, &left))) {
+			bytes = NULL;
+		}
+		const uint64_t address = b2l_arg_address(a, &handles, bytes, left, argument_bytes, dev);
+		void *object = address != 0 ? b2l_handle_find(&handles, a->kind, address) : NULL;
+		if (object == NULL) {
+			/* (often right: an application leaves empty what its shader reads behind a switch) */
+			static unsigned noted;
+			if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 16) {
+				b2l_drm_note("mtl: stage %u reads a %s at byte %u of argument buffer %u (%u deep): %s", s,
+				    a->kind == B2L_HANDLE_BUFFER ? "buffer" : a->kind == B2L_HANDLE_TEXTURE ? "texture" : "sampler",
+				    a->path[a->steps - 1], a->root, a->steps, bytes == NULL ? "no such buffer is bound" :
+				    address == 0 ? "empty" : "it names nothing that is alive");
+			}
+		}
+		switch (a->kind) {
+		case B2L_HANDLE_BUFFER: {
+			struct bound *to = &st->buffers[s][a->index];
+			memset(to, 0, sizeof(*to));
+			if (object != NULL && argument_buffer_ready(dev, object)) {
+				to->buffer = object;
+				to->offset = (uint32_t)address;
+			}
+			break;
+		}
+		case B2L_HANDLE_TEXTURE: {
+			struct b2l_mtl_texture *t = object;
+			if (t != NULL && t->linear_buffer != NULL && t->in_step != dev->serial) {
+				t->in_step = dev->serial;
+				linear_sync(t, false);
+			}
+			st->textures[s][a->index] = t;
+			break;
+		}
+		default:
+			st->samplers[s][a->index] = object;
+			break;
+		}
+	}
+}
+
+static void
+bind_stage(struct b2l_mtl_device *dev, struct encoder_state *st, enum pipe_shader_type shader, unsigned s,
+    const struct stage_bindings *b)
+{
+	if (b->nargs == 0) {
+		bind_stage_as_is(dev, st, shader, s, b);
+		return;
+	}
+	/* The numbers the members got are free in this shader, not in the encoder: another pipeline may read there
+	 * what the application bound. */
+	struct {
+		struct bound buffers[B2L_MTL_MAX_BUFFERS];
+		struct b2l_mtl_texture *textures[B2L_MTL_MAX_TEXTURES];
+		struct b2l_mtl_sampler *samplers[B2L_MTL_MAX_SAMPLERS];
+	} kept;
+	memcpy(kept.buffers, st->buffers[s], sizeof(kept.buffers));
+	memcpy(kept.textures, st->textures[s], sizeof(kept.textures));
+	memcpy(kept.samplers, st->samplers[s], sizeof(kept.samplers));
+	bind_arguments(dev, st, s, b);
+	bind_stage_as_is(dev, st, shader, s, b);
+	memcpy(st->buffers[s], kept.buffers, sizeof(kept.buffers));
+	memcpy(st->textures[s], kept.textures, sizeof(kept.textures));
+	memcpy(st->samplers[s], kept.samplers, sizeof(kept.samplers));
 }
 
 /* The lowest and highest index a draw reads, from the buffer's mapping (the
@@ -7947,10 +8206,14 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	/* M4: textures on buffers take what the CPU wrote there since. */
 	struct b2l_mtl_texture *linear[LINEAR_MAX];
 	bool linear_written[LINEAR_MAX];
+	dev->serial++;
 	/* Boot 99: shared (NoCopy) buffers the GPU reads, in step with their memory. */
 	util_dynarray_foreach(&cb->ops, struct op, sop) {
 		if (sop->kind == OP_SET_BUFFER) {
 			buffer_refresh(sop->u.bind.buffer);
+			if (sop->u.bind.buffer != NULL) {
+				sop->u.bind.buffer->in_step = dev->serial;
+			}
 		} else if (sop->kind == OP_COPY_BUFFER) {
 			buffer_refresh(sop->u.copy_buffer.from);
 			buffer_ready(sop->u.copy_buffer.to);
@@ -7966,6 +8229,7 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	}
 	for (unsigned i = 0; i < linears; i++) {
 		linear_sync(linear[i], false);
+		linear[i]->in_step = dev->serial;
 	}
 	shadows_refresh(dev, cb, st);
 	const struct b2l_mtl_pass_desc *pass = NULL;    /* the one that is open */
@@ -8207,6 +8471,10 @@ static const struct b2l_mtl_api api = {
 	.buffer_new_shared = buffer_new_shared,
 	.texture_label = texture_label,
 	.alive_bytes = alive_bytes,
+	.buffer_address = buffer_address,
+	.texture_handle = texture_handle,
+	.sampler_handle = sampler_handle,
+	.function_argument_buffer = function_argument_buffer,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
@@ -8214,5 +8482,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 adds to the end */
 }

@@ -126,6 +126,9 @@ struct air_sampler_state {
  */
 #define AIR_MAX_TEXTURES 16
 
+/* S10 port, round 143: how many addresses deep in argument buffers a resource may be */
+#define AIR_ARGBUF_STEPS 4
+
 struct air_resource {
    enum air_resource_kind kind;
    unsigned index;   /* Metal's [[buffer(n)]], [[texture(n)]], [[sampler(n)]] --
@@ -228,22 +231,25 @@ struct air_resource {
     * `air.location_index` is per set -- set 0's member 0 and set 1's member 0
     * both say 0, and 237 of Resident Evil 4's modules have two sets -- so it is
     * not a binding. The runtime binds by `.index`, which this frontend
-    * allocates: one flat counter per kind (buffer, texture, sampler), in
-    * (set, member) order, continuing above the highest index any DIRECT
-    * argument of that kind already took, so that a member and an argument
-    * cannot land in one Gallium slot.
+    * allocates: a number of that kind that no direct argument has and at which
+    * no set is bound, so that a member and an argument cannot land in one
+    * Gallium slot.
     *
-    * The allocation is over every member the set declares, used or not, so
-    * that it depends on the metadata alone: the runtime's encoder has to answer
-    * `encodedLength` for a set whichever of its members this shader reads, and
-    * a numbering that skipped the unread ones would differ between two shaders
-    * sharing one set. See docs/air.md section 8.2.
+    * S10 port, round 143: only for the members the shader reads, in the order
+    * it reads them. The sets of Weather's shaders declare up to seventeen
+    * resources each, seven sets to a shader, and the GPU has 31 buffers; what
+    * the encoder has to answer comes from Metal's own reflection and not from
+    * this table.
     */
    unsigned argbuf_set;
    unsigned argbuf_id;
-   /* ...and where its eight bytes are in the set (air_argbuf_member.offset):
-    * what the runtime reads to find what was encoded there */
-   unsigned argbuf_offset;
+   /* ...and where the runtime finds what was encoded: the eight bytes at
+    * argbuf_path[0] of the buffer bound at the set's index are an address, the
+    * eight at argbuf_path[1] of what is there another, and the last of the
+    * argbuf_steps is the resource (one step for a member of a set, more for a
+    * set inside a set) */
+   unsigned argbuf_steps;
+   unsigned argbuf_path[AIR_ARGBUF_STEPS];
 };
 
 struct air_varying {
@@ -635,6 +641,29 @@ unsigned air_module_function_constants_of(void *mem_ctx, const struct air_module
                                           struct air_constant_value **out);
 unsigned air_module_function_constant_decls_of(void *mem_ctx, const struct air_module *m,
                                                struct air_constant_decl **out);
+
+/* S10 port, round 143: the argument buffer a module's entry point takes at a
+ * buffer index, or the one inside it that the ids of `path` lead to, for
+ * Metal's `newArgumentEncoderWithBufferIndex:`. How many members there are, in
+ * *out (on mem_ctx), and the struct's size; -1, with the reason in *error,
+ * when there is no set there. */
+enum air_set_member_kind {
+   AIR_SET_VALUE,       /* a number kept in the set */
+   AIR_SET_BUFFER,
+   AIR_SET_TEXTURE,
+   AIR_SET_SAMPLER,
+   AIR_SET_SET,         /* a pointer to another set */
+   AIR_SET_OTHER,
+};
+struct air_set_member {
+   unsigned id, count;  /* `[[id(id)]]` and how many follow it */
+   unsigned offset, stride, size;
+   enum air_set_member_kind kind;
+};
+int air_module_argument_buffer(void *mem_ctx, const struct air_module *m, unsigned buffer,
+                               const unsigned *path, unsigned steps,
+                               struct air_set_member **out, unsigned *size,
+                               const char **error);
 
 #ifdef __cplusplus
 }

@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 10     /* 10: a texture's rotation (its description) */
+#define B2L_MTL_API_VERSION 11     /* 11: what argument buffers hold */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -219,6 +219,21 @@ struct b2l_mtl_draw {
 	uint64_t index_offset;
 };
 
+/* What a member of an argument buffer is. */
+enum {
+	B2L_MTL_ARGUMENT_VALUE = 0,             /* a number, in the set itself */
+	B2L_MTL_ARGUMENT_BUFFER,
+	B2L_MTL_ARGUMENT_TEXTURE,
+	B2L_MTL_ARGUMENT_SAMPLER,
+	B2L_MTL_ARGUMENT_SET,                   /* a pointer to another set */
+	B2L_MTL_ARGUMENT_OTHER,                 /* a pipeline, a function table...: nothing here fills it */
+};
+
+/* A member of an argument buffer: from [[id(id)]], `count` in a row, each at `stride` bytes from the one before. */
+struct b2l_mtl_argument_member {
+	uint32_t id, count, offset, stride, size, kind;
+};
+
 struct b2l_mtl_api {
 	uint32_t version;
 
@@ -377,6 +392,20 @@ struct b2l_mtl_api {
 	 * what is alive, and the bytes of every texture and buffer alive. */
 	void (*texture_label)(struct b2l_mtl_texture *texture, const char *label);
 	uint64_t (*alive_bytes)(void);
+
+	/* Version 11 (round 143): the eight bytes that name a buffer (its first
+	 * byte: add the offset), a texture and a sampler in an argument buffer
+	 * (b2l_argbuf.h), the same as long as the object lives; 0: none. */
+	uint64_t (*buffer_address)(struct b2l_mtl_buffer *buffer);
+	uint64_t (*texture_handle)(struct b2l_mtl_texture *texture);
+	uint64_t (*sampler_handle)(struct b2l_mtl_sampler *sampler);
+
+	/* The set a function takes at Metal's buffer index `buffer`, or the one inside it that the ids of `path` lead
+	 * to: how many members it has (the first `max` are written) and its size in bytes, as its shader has them.
+	 * -1, with the reason in why, when the function has no set there. */
+	int32_t (*function_argument_buffer)(struct b2l_mtl_function *function, uint32_t buffer, const uint32_t *path,
+	    uint32_t steps, struct b2l_mtl_argument_member *members, uint32_t max, uint32_t *size, char *why,
+	    size_t why_size);
 };
 
 /* The table, or NULL if this library does not have that version. */

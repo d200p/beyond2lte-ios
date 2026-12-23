@@ -348,7 +348,7 @@ with std_vert0 into an IOSurface and read back.
   - A pipeline records what each stage reads, from its functions' interface:
     the UBO count, device buffers, textures (null textures), samplers; the
     shader's own constexpr samplers become sampler CSOs when it is made.
-    Storage images and argument buffers are logged as not bound.
+    Storage images are logged as not bound (argument buffers: round 143).
   - The encoder's state starts afresh with each pass (viewport and scissor the
     whole target, Metal's defaults). A draw binds the shaders, blend, the
     depth-stencil state (none: depth off), stencil reference and blend colour,
@@ -2058,3 +2058,24 @@ with `b2l_stack=1`.
 With the display off the keys were looked at every 100 ms, and a press counts when two looks agree: a short one fell
 between them, and had to be repeated. Now every 30 ms, and 8 ms after a look that found something changing. In the test
 a press of 50 ms counts once wherever it falls, and a spike of 5 ms never.
+
+### Round 143: argument buffers, for Weather's sky
+
+Boot 146: every pipeline of Weather's animated background was refused (`member dt of the argument buffer globals is
+air.indirect_constant`), and the encoders its program asked for did not exist. All of iOS 27's VFX framework binds this
+way: a struct in a buffer, with numbers as they are and eight bytes for each buffer, texture and sampler.
+
+- **The shader's side** (`scripts/mesa/air`): a set may hold numbers, structs of numbers, arrays, and pointers to other
+  sets, up to four deep. Nothing is followed on the GPU. Each resource the shader really reads gets a number of its own
+  among Metal's buffers, textures or samplers, and the record says at which byte of which set its eight bytes are. The
+  numbers are read from the set's buffer. A member of an unknown kind is refused when it is read, not when it is there.
+- **The draw's side** (`b2l_argbuf.h`, `bind_stage` in `b2l_mtl.c`): the eight bytes are an entry of a table and an
+  offset. At each draw they are read where the program wrote them, and what they name is bound like any other argument.
+  Something that was let go of is found missing, not mistaken for what came after it.
+- **The program's side** (`b2l_arg_layout.h`, `b2l-metal.c`): Metal's own classes make the struct's description, and ask
+  the device for a layout and an encoder of it; both exist now, and so do `newArgumentEncoderWithBufferIndex:` (what
+  VectorKit calls) and `gpuAddress` / `gpuResourceID` with the same eight bytes.
+
+Limits: the set is read when the draw is encoded, so a program that fills it afterwards, or on the GPU, is not followed;
+pipelines, function tables and acceleration structures in a set are ignored. `tests/test_argument_buffers.py` goes from
+what the program writes by `[[id(n)]]` to what the draw finds by byte. What the sky looks like is not known yet.
