@@ -241,7 +241,8 @@ what they are given. What is left to stand guard: the amplifiers' error bits,
 read ten times a second (an error of the top one puts the top one out until
 the next boot; an error of a boost converter leaves the converters off, and
 the sound goes on from the battery's voltage; three errors of the bottom one
-silence it until the next boot), and the plug-in's filters. Loud for long is
+silence it until the next boot; a wire of their bus held low is one of those
+errors, and they are muted as soon as it is let go), and the plug-in's filters. Loud for long is
 the case nothing here covers. Loading that firmware (the files are on the
 phone's vendor partition, private like the Wi-Fi's) is the next step of the
 audio, and the only one that makes these levels as safe as on Android.

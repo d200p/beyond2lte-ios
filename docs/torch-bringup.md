@@ -41,7 +41,8 @@ code 12, and Samsung's five user steps at code 10 (200 mA).
 - Each write is read back. A write that does not read back ends all writing
   for the run.
 - The pins are the SoC's, so a restart turns the LED off.
-- The light stays off while the battery is above 45 °C.
+- The light stays off while the battery is above 45 °C. One that is lit goes
+  out then: the driver looks every 20 seconds.
 
 ## Steps (`b2l_torch=N`)
 

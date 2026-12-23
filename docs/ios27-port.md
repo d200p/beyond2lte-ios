@@ -606,6 +606,41 @@ there; lskdd is started again and again.
   the first boot after a new image: the display server does not answer while it
   compiles its shaders.
 
+## Round 144: the rest of the kernel, read again
+
+Fourteen places reported by a reading of the kernel's side, each one looked at
+again before it was believed. None of these faults was seen on the phone, and
+none of the corrections has been on it yet.
+
+Corrected:
+
+| Fault | Correction | Test |
+| --- | --- | --- |
+| Jetsam kept iOS's memory limit while the ledger had the graphics library's 96 MB more: under pressure such a process went first | the same is added in the three places that compare (patch 0091) | `test_jetsam_graphics_limit.py` |
+| A word shared by all CPUs written at every exception from a program | read first (patch 0008) | `test_exception_classes.py` |
+| A HID client freed while an event was on its way to it | the record holds its client | `test_hid_client_lifetime.py` |
+| The third silence of the sensor hub, however far apart, left it off until a restart | ten minutes of running give the three starts back | `test_shub.py` |
+| One clock wire of the amplifiers' bus held low made every later answer an error, the ones that mute among them | the bus is let go, and asked again every second | `test_audio_two_speakers.py` |
+| The sound's thread woke 100 times a second in a silent phone | it waits for a write | the same |
+| The flashlight looked at the battery's temperature only when asked for | every 20 s while it is lit | `test_torch_heat.py` |
+| A page looked for among the fourteen ranges of memory from the first | from the last, which are the large ones | `test_ram_lookup.py` |
+| A late reply of ACPM taken for the answer of a later call | the queue is emptied before a request | `test_acpm.py` |
+
+Not faults: the order of `filt_wlupdate()` (iOS 27's kernel has the same one,
+`b2l_wl_owner.h`), and the shared region's pager, whose branch for smaller
+pages is never taken because this kernel's pages are the slide's, 16 KB.
+
+Left as they are, and why:
+
+- The buttons are asked every 30 ms with the screen dark, and the sensor hub's
+  request pin is asked too. Both could be interrupts; nobody has tried these
+  two pins as interrupts on this phone, and one of them is the power key.
+- Each build leaves its graphics library, 16 MB, in `/usr/local/lib`, and
+  nothing takes the older ones away. Taking them away at boot would be a new
+  thing done to the system volume at every start; it is better done from the
+  computer, and one older library is the way back to the build before.
+- `lskdd` and `seputil` are started again and again (above).
+
 ## Looking for faults in the kernel without a phone
 
 `kernel-diagnostic.yml` has a switch, `analyze`: every source of the port is

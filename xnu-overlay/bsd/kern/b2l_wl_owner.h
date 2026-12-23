@@ -14,6 +14,10 @@
  *  - an ordinary thread request without NOTE_WL_DISCOVER_OWNER puts an end to it: the queue below is free;
  *  - an ordinary NOTE_WL_DISCOVER_OWNER that finds the same thread makes it an owner like any other;
  *  - the knote of the kevent is never attached, touched or waited for.
+ *
+ * They are looked at only by a kevent that has something to do: one that changes no owner, asks for no thread
+ * and wakes nobody leaves filt_wlupdate() before them, in iOS 27's kernel too (its code was read for this). So
+ * an ordinary NOTE_WL_DISCOVER_OWNER alone, for the thread that is already the provisional owner, leaves it so.
  */
 #ifndef B2L_WL_OWNER_H
 #define B2L_WL_OWNER_H
