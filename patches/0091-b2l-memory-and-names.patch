@@ -1,6 +1,7 @@
 S10 port, round 143 (boot 146).
 
 1. Room for the graphics library in a process's memory limit.
+   Jetsam compares with its own copy of the limit: the same is added there.
 2. vm.compressor.swapper.*: the names iOS 27's PerfPowerServices asks for the
    counters this kernel has under its older ones.
 
@@ -18,7 +19,7 @@ S10 port, round 143 (boot 146).
  
 --- a/osfmk/kern/task.c
 +++ b/osfmk/kern/task.c
-@@ -7601,6 +7601,48 @@
+@@ -7601,6 +7601,56 @@
  	return KERN_SUCCESS;
  }
  
@@ -62,12 +63,20 @@ S10 port, round 143 (boot 146).
 +	}
 +	task_unlock(task);
 +}
++
++/* The same for jetsam, which keeps iOS's number of its own (bsd/kern/kern_memorystatus.c). */
++int b2l_task_graphics_mb(task_t task, int mb);
++int
++b2l_task_graphics_mb(task_t task, int mb)
++{
++	return (task->t_flags & TF_B2L_GRAPHICS) != 0 ? b2l_graphics_limit_mb(mb) : mb;
++}
 +#endif /* ARM64_BOARD_CONFIG_B2L */
 +
  kern_return_t
  task_set_phys_footprint_limit_internal(
  	task_t task,
-@@ -7676,6 +7718,11 @@
+@@ -7676,6 +7726,11 @@
  
  	task_lock(task);
  
@@ -79,6 +88,54 @@ S10 port, round 143 (boot 146).
  	if ((memlimit_is_active == task_get_memlimit_is_active(task)) &&
  	    (memlimit_is_fatal == task_get_memlimit_is_fatal(task)) &&
  	    (((ledger_amount_t)new_limit_mb << 20) == old)) {
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -93,6 +93,18 @@
+ #include <net/necp.h>
+ 
+ errno_t mach_to_bsd_errno(kern_return_t mach_err);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * S10 port: a process with a limit and the graphics library in it (osfmk/kern/task.c).
++ * Its ledger has the library's part added, this file's number has not: such a process
++ * was over its limit here while it was under it there, and went first under pressure.
++ */
++extern int b2l_task_graphics_mb(task_t task, int mb);
++#define MEMLIMIT_MB(p)  (b2l_task_graphics_mb(proc_task(p), (p)->p_memstat_memlimit))
++#else
++#define MEMLIMIT_MB(p)  ((p)->p_memstat_memlimit)
++#endif
++
+ extern uint32_t vm_compressor_pool_size(void);
+ extern uint32_t vm_compressor_fragmentation_level(void);
+ 
+@@ -6481,7 +6493,7 @@
+ 			 */
+ 			if (cause == kMemorystatusKilledHiwat) {
+ 				uint64_t footprint_in_bytes = get_task_phys_footprint(proc_task(p));
+-				uint64_t memlimit_in_bytes  = (((uint64_t)p->p_memstat_memlimit) * 1024ULL * 1024ULL);  /* convert MB to bytes */
++				uint64_t memlimit_in_bytes  = (((uint64_t)MEMLIMIT_MB(p)) * 1024ULL * 1024ULL);  /* convert MB to bytes */
+ 				success = (footprint_in_bytes <= memlimit_in_bytes);
+ 			} else {
+ 				success = !(memorystatus_get_available_page_count() < memorystatus_get_soft_memlimit_page_shortage_threshold());
+@@ -7205,7 +7217,7 @@
+ 		}
+ 
+ 		footprint_in_bytes = get_task_phys_footprint(proc_task(p));
+-		memlimit_in_bytes  = (((uint64_t)p->p_memstat_memlimit) * 1024ULL * 1024ULL);   /* convert MB to bytes */
++		memlimit_in_bytes  = (((uint64_t)MEMLIMIT_MB(p)) * 1024ULL * 1024ULL);   /* convert MB to bytes */
+ 		skip = (footprint_in_bytes <= memlimit_in_bytes);
+ 
+ #if CONFIG_FREEZE
+@@ -9768,7 +9780,7 @@
+ 	}
+ 
+ 	if (p->p_memstat_memlimit > 0) {
+-		memlimit_mb = p->p_memstat_memlimit;
++		memlimit_mb = MEMLIMIT_MB(p);
+ 	} else if (task_convert_phys_footprint_limit(-1, &memlimit_mb) != KERN_SUCCESS) {
+ 		return 0;
+ 	}
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
 @@ -4809,6 +4809,19 @@

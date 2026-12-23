@@ -98,7 +98,7 @@
  #endif
  #include <kern/cpc.h>
  #include <arm64/instructions.h>
-@@ -786,6 +787,20 @@
+@@ -786,6 +787,22 @@
  #endif /* CONFIG_XNUPOST */
  
  	ASSERT_CONTEXT_SANITY(context);
@@ -109,7 +109,9 @@
 +	    PSR64_IS_USER64(get_saved_state_cpsr(state))) {
 +		static uint64_t seen_classes;
 +		uint64_t bit = UINT64_C(1) << (unsigned)class;
-+		if (!(os_atomic_or_orig(&seen_classes, bit, relaxed) & bit)) {
++		/* read first: written on every system call, the line went from CPU to CPU */
++		if (!(os_atomic_load(&seen_classes, relaxed) & bit) &&
++		    !(os_atomic_or_orig(&seen_classes, bit, relaxed) & bit)) {
 +			b2l_early_trace("B2L EL0: sync ec=0x%x pc=0x%llx lr=0x%llx far=0x%llx esr=0x%llx x16=0x%llx\n",
 +			    (unsigned)class, get_saved_state_pc(state), get_saved_state_lr(state),
 +			    (uint64_t)far, esr, get_saved_state_reg(state, 16));
@@ -119,7 +121,7 @@
  
  	task_vtimer_check(thread);
  
-@@ -1195,7 +1210,20 @@
+@@ -1195,7 +1212,20 @@
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
  
  #if defined(ARM64_BOARD_CONFIG_B2L)
@@ -141,7 +143,7 @@
  #endif
  
  #if CONFIG_DTRACE
-@@ -3025,6 +3053,12 @@
+@@ -3025,6 +3055,12 @@
  	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
  
  #if defined(B2L)
