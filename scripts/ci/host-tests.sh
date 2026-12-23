@@ -162,6 +162,7 @@ python3 tests/test_mic_dev.py
 bash scripts/test-ufs-transport.sh
 python3 tests/test_mali_chain.py
 python3 tests/test_pass_again.py
+python3 tests/test_behind.py
 TESTS
 status=$?
 [[ $status == 0 ]] && echo "host tests: all passed in $SECONDS s" || echo "##[error]host tests failed"

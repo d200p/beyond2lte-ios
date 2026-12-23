@@ -27,6 +27,7 @@ static void span_check(uintptr_t row,size_t a,size_t b,size_t n){
 #include "b2l_pace.h"
 #include "b2l_flip.h"
 #include "b2l_answer.h"
+#include "b2l_behind.h"
 /* no lock: how the screen answers a finger is not looked at here (tests/test_fb_timing.py does) */
 struct IOSimpleLock;
 static IOSimpleLock *b2l_fb_answer_lock;
@@ -89,6 +90,8 @@ class AppleCLCD {
  struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; };
  Job fJob{};bool fBusy=false;thread_call_t fCopyCall=nullptr;uint8_t *fShadow=nullptr;bool fShadowValid=false;
  void swap(const uint8_t*);void waitIdle(void);void runCopy(void);
+ /* Nor does a thread draw behind it: tests/test_behind.py. */
+ bool fBehindOn=false,fBehindJob=false;uint32_t fJobSwap=0,fBehindWaits=0;uint64_t fBehindWaitTicks=0;
  static void copyWorker(thread_call_param_t owner, thread_call_param_t unused);
  /* Scanout is off in this harness: every frame takes the copy path under test. */
  bool flipTo(B2LSurface*,const Layer*){return false;}

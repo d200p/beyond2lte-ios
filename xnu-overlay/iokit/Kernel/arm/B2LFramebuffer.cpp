@@ -24,6 +24,7 @@
 #include "b2l_flip.h"
 #include "b2l_pace.h"
 #include "b2l_answer.h"
+#include "b2l_behind.h"
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* S10 port: B2LMali draws the scaled frame onto the panel (see runCopy). */
@@ -32,6 +33,8 @@ extern "C" void b2l_shub_panel(uint32_t aor);           /* the panel's level, fo
 extern "C" void b2l_shub_screen(int on);                /* bsd/dev/b2l_shub.c: the sensors slower, or off, in the dark */
 extern "C" int b2l_mali_present_scaled(uint32_t source_id, uint32_t panel_id, uint32_t width, uint32_t height,
     uint64_t *gpu_ns);
+extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
+extern "C" void b2l_try_end(const char *path);
 
 #if defined(B2L)
 #include <IOKit/IOService.h>
@@ -172,6 +175,15 @@ public:
 	Job           fJob;
 	bool          fBusy;            /* a job is queued or being copied */
 	thread_call_t fCopyCall;
+	/* Round 144 (b2l_behind.h): the GPU's picture drawn by a thread of its own; all under fLock. */
+	bool          fBehindOn, fBehindJob;
+	uint32_t      fJobSwap;         /* the swap fJob is of */
+	uint32_t      fBehindRuns, fBehindWaits;
+	uint64_t      fBehindTicks, fBehindMaxTicks, fBehindWaitTicks;
+	void behindRun(void);
+	void waitSwap(uint32_t id);
+	static void behindMain(void *owner, wait_result_t result);
+	static void behindTrial(void *owner, wait_result_t result);
 	uint8_t      *fShadow;          /* cached copy of what the panel shows */
 	bool          fShadowValid;     /* set once a copy covered the whole panel */
 	/* S10 port: rendering below panel resolution (boot argument
@@ -436,8 +448,9 @@ AppleCLCD::start(IOService *provider)
 	if (probe) probeStart();
 	/* 0109 copied on a worker thread and SwapEnd returned before the copy;
 	 * backboardd then presented almost nothing and the screen stayed dark.
-	 * Until that contract is understood, copy inside SwapEnd (the worker
-	 * path stays, unused, behind fCopyCall). */
+	 * The thread was not why: the kernel stalled on unaligned writes of the
+	 * dirty copy into the panel's memory (docs/build-0113.md). The path stays,
+	 * unused, behind fCopyCall; round 144's thread is behindMain. */
 	fCopyCall = NULL;
 	IOLog("B2L FB: present shadow %s, copy worker %s\n", fShadow ? "on" : "off", fCopyCall ? "on" : "off");
 	/* S10 port: display off from iOS (selector 12). b2l_fb_blank=0 disables it. */
@@ -497,6 +510,15 @@ AppleCLCD::start(IOService *provider)
 		thread_t thread;
 		retain();
 		if (kernel_thread_start(&AppleCLCD::deconDumpMain, this, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		} else {
+			release();
+		}
+	}
+	if (fGpuPresent && fFlip.on) {
+		thread_t thread;
+		retain();
+		if (kernel_thread_start(&AppleCLCD::behindTrial, this, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		} else {
 			release();
@@ -933,6 +955,97 @@ AppleCLCD::probeTick(void)
 		fProbeFilled = true;
 		IOLog("B2L FB PROBE: filled at sec=%llu\n", b2l_probe_uptime());
 	}
+}
+
+/* Round 144 (b2l_behind.h): one picture handed over by swap(), or none for now. fLock is held, and let go of while it
+ * is drawn. */
+void
+AppleCLCD::behindRun(void)
+{
+	while (!fBehindJob) {
+		IOLockSleep(fLock, &fBehindJob, THREAD_UNINT);
+	}
+	fBehindJob = false;
+	IOLockUnlock(fLock);
+	const uint64_t start = mach_absolute_time();
+	runCopy();
+	const uint64_t ticks = mach_absolute_time() - start;
+	IOLockLock(fLock);
+	fBehindTicks += ticks;
+	if (ticks > fBehindMaxTicks) fBehindMaxTicks = ticks;
+	if (++fBehindRuns % 1000 == 0) {
+		uint64_t each = 0, most = 0, waited = 0;
+		absolutetime_to_nanoseconds(fBehindTicks / 1000, &each);
+		absolutetime_to_nanoseconds(fBehindMaxTicks, &most);
+		absolutetime_to_nanoseconds(fBehindWaitTicks, &waited);
+		b2l_diag_record("B2L FB BEHIND: %u pictures drawn onto the panel after SwapEnd had returned; the last 1000 took "
+		    "%llu us each, %llu at most, and iOS waited for one %u times, %llu us in all\n", fBehindRuns, each / 1000,
+		    most / 1000, fBehindWaits, waited / 1000);
+		fBehindTicks = fBehindMaxTicks = fBehindWaitTicks = 0;
+		fBehindWaits = 0;
+	}
+}
+
+void
+AppleCLCD::behindMain(void *owner, wait_result_t result __unused)
+{
+	AppleCLCD *self = (AppleCLCD *)owner;
+	IOLockLock(self->fLock);
+	self->fBehindOn = true;
+	for (;;) {
+		self->behindRun();
+	}
+}
+
+/* Not while iOS starts, not without the flipped buffers, and not when a kernel began twice and never got through
+ * (bsd/dev/b2l_try.c). b2l_fb_behind=0: SwapEnd draws as it did. */
+void
+AppleCLCD::behindTrial(void *owner, wait_result_t result __unused)
+{
+	AppleCLCD *self = (AppleCLCD *)owner;
+	int wanted = 1;
+	thread_t thread;
+
+	PE_parse_boot_argn("b2l_fb_behind", &wanted, sizeof(wanted));
+	while (wanted && self->fGpuFrames < B2L_BEHIND_AFTER) {
+		IOSleep(2000);
+	}
+	if (!wanted || !self->fFlip.on) {
+		b2l_diag_record("B2L FB BEHIND: off (%s): SwapEnd draws the picture itself\n", wanted ? "one buffer" : "b2l_fb_behind=0");
+	} else if (!b2l_try_begin(B2L_BEHIND_MARK_PATH)) {
+		b2l_diag_record("B2L FB BEHIND: off: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_BEHIND_MARK_PATH);
+	} else if (kernel_thread_start(&AppleCLCD::behindMain, self, &thread) != KERN_SUCCESS) {
+		b2l_diag_record("B2L FB BEHIND: off: no thread\n");
+	} else {
+		thread_deallocate(thread);
+		b2l_diag_record("B2L FB BEHIND: from now on SwapEnd returns and a thread draws the picture\n");
+		for (unsigned tries = 0; __atomic_load_n(&self->fBehindRuns, __ATOMIC_RELAXED) < B2L_BEHIND_TRIAL && tries < 600; tries++) {
+			IOSleep(1000);
+		}
+		b2l_try_end(B2L_BEHIND_MARK_PATH);
+	}
+	thread_terminate(current_thread());
+}
+
+/* SwapWait: until swap `id` has been drawn; 0, or while SwapEnd still draws by itself: until nothing is. */
+void
+AppleCLCD::waitSwap(uint32_t id)
+{
+	IOLockLock(fLock);
+	const uint64_t start = mach_absolute_time();
+	bool waited = false;
+	while (fBusy && !(fBehindOn && b2l_behind_done(fJobSwap, id))) {
+		waited = true;
+		IOLockSleep(fLock, &fBusy, THREAD_UNINT);
+	}
+	if (waited) {
+		const uint64_t ticks = mach_absolute_time() - start;
+		fPerfWaits++;
+		fPerfWaitTicks += ticks;
+		fBehindWaits++;
+		fBehindWaitTicks += ticks;
+	}
+	IOLockUnlock(fLock);
 }
 
 /* Wait until no presentation is queued or being copied. */
@@ -2510,6 +2623,8 @@ AppleCLCD::swap(const uint8_t *rec)
 		while (fBusy) IOLockSleep(fLock, &fBusy, THREAD_UNINT);
 		fPerfWaits++;
 		fPerfWaitTicks += mach_absolute_time() - start;
+		fBehindWaits++;
+		fBehindWaitTicks += mach_absolute_time() - start;
 	}
 	if (job.count == 0) {
 		IOLockUnlock(fLock);
@@ -2517,7 +2632,16 @@ AppleCLCD::swap(const uint8_t *rec)
 	}
 	fJob = job;
 	fBusy = true;
+	fJobSwap = get32(rec, 0x98);
+	const bool behind = b2l_behind_may(fBehindOn, fBlanked, job.count, fGpuFrames, fLastGpuFrame);
+	if (behind) {
+		fBehindJob = true;
+		IOLockWakeup(fLock, &fBehindJob, true);
+	}
 	IOLockUnlock(fLock);
+	if (behind) {
+		return;                 /* round 144 (b2l_behind.h): behindRun() draws it */
+	}
 	if (fCopyCall != NULL) {
 		thread_call_enter(fCopyCall);
 	} else {
@@ -2712,8 +2836,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			    args->scalarInput[0] ? "on" : "off");
 		}
 		break;
-	case kB2LFBSwapWait:
-		fFB->waitIdle();
+	case kB2LFBSwapWait:            /* the swap's ID, flags, 0 (24B156's kern_SwapWait) */
+		fFB->waitSwap(args->scalarInputCount >= 1 && args->scalarInput != NULL ? (uint32_t)args->scalarInput[0] : 0);
 		break;
 	case B2L_FB_SEL_DISPLAY_POWER:
 		/* S10 port: iOS's display power request. Boot 16: backboardd sends

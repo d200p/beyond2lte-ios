@@ -69,3 +69,36 @@ is used for one layer after another ends the batch that read it. The line `mtl
 M4: ... N passes, N of them a target taken up again; N job chains`, every 600
 command buffers, says it: with every pass by itself the chains are about
 twice the passes.
+
+## The picture goes onto the panel after SwapEnd has returned
+
+`b2l_behind.h`, `B2LFramebuffer.cpp` (`behindRun`, `waitSwap`),
+`tests/test_behind.py`.
+
+backboardd encodes a picture, waits for the GPU and calls SwapEnd, which had the
+GPU scale it onto the panel's buffer before it returned: 1.6 ms of every picture
+(boot 150: `copies=22551`, `B2L FB: GPU present`) in which the next one could
+not be begun. In a heavy picture encoding, GPU and present came to 16.8 ms, and
+a refresh is 16.7. A thread draws it now; the next picture's encoding goes on
+beside it.
+
+- One picture at a time, in order: the next SwapEnd waits for it, as does the
+  display when it is switched off.
+- Core Animation has three pages and, before it draws into one, asks with
+  SwapWait for the swap of the page after it (read from QuartzCore of 24B156,
+  `can_update_`). That was answered when nothing was being drawn, which would
+  have waited for the picture in hand and given the time back. The call names
+  the swap: one older than the one in hand is done and is answered at once, the
+  one in hand is waited for. Nothing is said to be shown earlier than before.
+- Only pictures the GPU draws whole. When it fails the thread lets the processor
+  draw that one, and SwapEnd draws by itself until the GPU has worked again.
+- After the 3000th picture, behind the mark of a try
+  (`/usr/local/lib/.b2l-behind`); `b2l_fb_behind=0` turns it off.
+
+Round 0109 had a thread here and the screen stayed dark; the comment that blamed
+it was wrong: the kernel stalled on unaligned writes of the dirty copy into the
+panel's memory (docs/build-0113.md). Nothing of that copy runs in this path.
+
+On the phone: `B2L FB BEHIND` every 1000 pictures: how long the drawing took and
+how often, and for how long, iOS had to wait for one. If the waits are near 1000
+and the time near the drawing's own, the change gives nothing.
