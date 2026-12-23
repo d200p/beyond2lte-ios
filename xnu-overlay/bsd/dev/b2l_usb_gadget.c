@@ -851,6 +851,10 @@ events(void)
 {
 	uint32_t count = rd(GEVNTCOUNT) & GEVNTCOUNT_MASK;
 
+	/* Round 144: the events, and the TRBs and data they speak of, are read after the count, as Linux's readl does it.
+	 * The count is a device's register and they are ordinary memory: without this the processor may have read an
+	 * event's word before the controller wrote it, and an old event would be taken for the new one. */
+	__asm__ volatile ("dmb oshld" ::: "memory");
 	while (count >= 4) {
 		uint32_t ev = *(volatile uint32_t *)(dma + EVT_OFF + ev_pos);
 

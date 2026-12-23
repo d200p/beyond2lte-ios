@@ -579,6 +579,11 @@ def main():
     driver = (DEV / 'b2l_usb_gadget.c').read_text(encoding='utf-8')
     driver = re.sub(r'#include <[^>]*>\n', '', driver)
     driver = driver.replace('__asm__ volatile ("dsb sy" ::: "memory");', '')
+    # round 144: the events' memory is read after their count, on arm64 too
+    barrier = '__asm__ volatile ("dmb oshld" ::: "memory");'
+    taken = driver[driver.index('\nevents(void)\n{'):]
+    assert taken.index('rd(GEVNTCOUNT)') < taken.index(barrier) < taken.index('(dma + EVT_OFF + ev_pos)')
+    driver = driver.replace(barrier, '')
     # the two accessors become the pretended hardware's
     start = driver.index('static inline uint32_t\nreg_rd')
     driver = driver[:start] + driver[driver.index("/* ---- the Exynos 9820's side"):]
