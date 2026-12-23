@@ -39,6 +39,7 @@
 #define B2L_TORCH_CODE_CAP      10u     /* 200 mA: Samsung's brightest user step on the S10 */
 #define B2L_TORCH_TIMEOUT       0x0Fu   /* the S10's torch-sec1 timeout */
 #define B2L_TORCH_HOT_CENTI_C   4500    /* off above 45 C of battery */
+#define B2L_TORCH_WATCH_MS      20000u  /* while it is lit: as often as the battery's temperature is read */
 
 /* The SoC's side (see above). */
 #define B2L_TORCH_HSI2C_PA      0x10920000ull

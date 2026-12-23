@@ -140,6 +140,7 @@ python3 tests/test_fb_vsync.py
 python3 tests/test_surface_races.py
 python3 tests/test_mali_recover.py
 python3 tests/test_mali_ask.py
+python3 tests/test_torch_heat.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?

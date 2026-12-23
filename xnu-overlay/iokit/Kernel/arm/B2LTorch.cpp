@@ -23,7 +23,7 @@
  *      (round 126, the loader's value from then on)
  * b2l_torch_code=C: the current code of the test, and the most iOS can ask
  * for (1 to 10, 20 mA a step; default 3). Off and staying off while the
- * battery is above 45 C.
+ * battery is above 45 C, looked at when it is lit and every 20 s from then on.
  * The iOS side, round 126: Control Center's button and the Camera app reach
  * b2l_torch_set() through /dev/hakios-torch (bsd/kern/b2l_hakios_dev.h),
  * written by the camera library in cameracaptured (userspace/camera27), as on
@@ -72,6 +72,9 @@ class B2LTorch : public IOService {
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn setLevel(uint32_t permille);
+	/* the same from a program's thread: not while the timer is at work */
+	static IOReturn asked(OSObject *me, void *permille, void *, void *, void *) { return ((B2LTorch *)me)->setLevel((uint32_t)(uintptr_t)permille); }
+	IOReturn ask(uint32_t permille) { return loop->runAction(&B2LTorch::asked, this, (void *)(uintptr_t)permille); }
 };
 OSDefineMetaClassAndStructors(B2LTorch, IOService);
 
@@ -291,20 +294,32 @@ B2LTorch::setLevel(uint32_t permille)
 	pin(gpio1 + B2L_TORCH_GPG3, B2L_TORCH_FLASH_PIN, false);
 	pin(gpio0 + B2L_TORCH_GPG2, B2L_TORCH_PIN, true);
 	lit = true;
+	if (testDone) timer->setTimeoutMS(B2L_TORCH_WATCH_MS);
 	return kIOReturnSuccess;
 }
 
 extern "C" int
 b2l_torch_set(uint32_t permille)
 {
-	return gB2LTorch != NULL ? (int)gB2LTorch->setLevel(permille) : (int)kIOReturnNotReady;
+	return gB2LTorch != NULL ? (int)gB2LTorch->ask(permille) : (int)kIOReturnNotReady;
 }
 
 void
 B2LTorch::fire(OSObject *owner, IOTimerEventSource *sender)
 {
 	B2LTorch *me = (B2LTorch *)owner;
-	if (me->testDone) return;
+	if (me->testDone) {
+		/* lit for iOS: a light left on is looked at again, not only the asking for one */
+		int centi;
+		if (!me->lit) return;
+		if (me->tooHot(&centi)) {
+			me->dark();
+			b2l_diag_record("B2L TORCH: the battery is at %d.%02d C: the light goes out\n", centi / 100, centi % 100);
+			return;
+		}
+		sender->setTimeoutMS(B2L_TORCH_WATCH_MS);
+		return;
+	}
 	if (me->lit) {
 		me->dark();
 		me->testDone = true;
