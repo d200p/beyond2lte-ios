@@ -7347,9 +7347,15 @@ exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct
  * Whether the batch is still open is Panfrost's to say: whoever reads what it
  * draws, or writes what it reads, submits it first, and the pass is a new one
  * as before. It knows textures by their resources, so a surface that is in
- * this command buffer as two of them is left alone. b2l_gpu_again=0 turns this
- * off.
+ * this command buffer as two of them is left alone. So is a command buffer in
+ * which a pass reads the texture it draws into: a pass of its own finds there
+ * what the passes before it left, one that goes on with their batch would find
+ * what was there before them. Not for the first command buffers of a process:
+ * iOS starts as it did, and the first two summaries have the figures without
+ * this.
+ * b2l_gpu_again=0 turns it off.
  */
+#define PASS_AGAIN_AFTER        1200u   /* command buffers: two of execute_summary's periods */
 static unsigned passes_run, passes_again;       /* since the last summary; under dev->lock */
 
 extern int sysctlbyname(const char *name, void *old, size_t *old_size, void *new_value, size_t new_size);
@@ -7373,10 +7379,28 @@ switched_off(const char *what)
 	return false;
 }
 
-/* No IOSurface of the command buffer is in it as two resources (nor are there more of them than are looked at). */
+/* Is it one of the textures the pass draws into? */
+static bool
+pass_draws_into(const struct b2l_mtl_pass_desc *pass, const struct b2l_mtl_texture *t)
+{
+	if (pass == NULL || t == NULL) {
+		return false;
+	}
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		if (pass->color[i].texture != NULL && pass->color[i].texture->res == t->res) {
+			return true;
+		}
+	}
+	return (pass->depth.texture != NULL && pass->depth.texture->res == t->res) ||
+	    (pass->stencil.texture != NULL && pass->stencil.texture->res == t->res);
+}
+
+/* No IOSurface of the command buffer is in it as two resources (nor are there more of them than are looked at), and no
+ * pass reads what it draws into. */
 static bool
 surfaces_once(const struct b2l_mtl_cmdbuf *cb)
 {
+	const struct b2l_mtl_pass_desc *pass = NULL;    /* the one that is open */
 	struct {
 		const struct pipe_resource *res;
 		uint32_t id;
@@ -7385,15 +7409,23 @@ surfaces_once(const struct b2l_mtl_cmdbuf *cb)
 	util_dynarray_foreach(&cb->ops, struct op, op) {
 		const struct b2l_mtl_texture *t[2 * B2L_MTL_MAX_COLORS] = { NULL };
 		switch (op->kind) {
-		case OP_SET_TEXTURE: case OP_GENERATE_MIPMAPS: t[0] = op->u.resource.texture; break;
+		case OP_SET_TEXTURE:
+			if (pass_draws_into(pass, op->u.resource.texture)) {
+				return false;
+			}
+			t[0] = op->u.resource.texture;
+			break;
+		case OP_GENERATE_MIPMAPS: t[0] = op->u.resource.texture; break;
 		case OP_COPY_TEXTURE: t[0] = op->u.copy_texture.from; t[1] = op->u.copy_texture.to; break;
 		case OP_BUFFER_TO_TEXTURE: case OP_TEXTURE_TO_BUFFER: t[0] = op->u.buffer_texture.texture; break;
 		case OP_PASS_BEGIN:
+			pass = &op->u.pass;
 			for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 				t[2 * i] = op->u.pass.color[i].texture;
 				t[2 * i + 1] = op->u.pass.color[i].resolve;
 			}
 			break;
+		case OP_PASS_END: pass = NULL; break;
 		case OP_SET_PIPELINE:                   /* textures it finds in argument buffers are not commands */
 			if (op->u.pipeline != NULL && (op->u.pipeline->bind[B2L_MTL_VERTEX].nargs != 0 ||
 			    op->u.pipeline->bind[B2L_MTL_FRAGMENT].nargs != 0)) {
@@ -7437,7 +7469,7 @@ pass_keeps(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *pass)
 	if (off < 0) {
 		off = switched_off("b2l_gpu_again=0");
 	}
-	if (off || util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) == 0) {
+	if (off || cb->dev->serial <= PASS_AGAIN_AFTER || util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) == 0) {
 		return false;
 	}
 	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {

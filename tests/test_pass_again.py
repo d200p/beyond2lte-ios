@@ -10,6 +10,8 @@ resource, who reads one by its memory, the current batch first at a flush. Check
 - three thousand random command buffers leave in every texture what drawing pass by pass, in order, leaves there;
 - with an IOSurface in a command buffer as two textures nothing is different from before;
 - a pass that clears starts anew: a clear after draws would be a draw;
+- a pass that reads the texture it draws into finds what the passes before it left there, not what their batch began with;
+- the first 1200 command buffers of a process, iOS's start among them, are as before;
 - b2l_gpu_again=0 is every pass by itself, as before.
 """
 from pathlib import Path
@@ -63,10 +65,10 @@ struct b2l_mtl_texture { struct pipe_resource *res; IOSurfaceRef surface; enum p
 struct b2l_mtl_attachment { struct b2l_mtl_texture *texture; uint32_t level, slice, depth_plane, load, store; double clear[4]; uint32_t clear_stencil; struct b2l_mtl_texture *resolve; };
 struct b2l_mtl_pass_desc { struct b2l_mtl_attachment color[B2L_MTL_MAX_COLORS], depth, stencil; uint32_t width, height; };
 struct b2l_mtl_render_pipeline { struct { unsigned nargs; } bind[2]; };
-enum op_kind { OP_PASS_BEGIN, OP_SET_TEXTURE, OP_GENERATE_MIPMAPS, OP_COPY_TEXTURE, OP_BUFFER_TO_TEXTURE, OP_TEXTURE_TO_BUFFER, OP_SET_PIPELINE, OP_DRAW };
+enum op_kind { OP_PASS_BEGIN, OP_PASS_END, OP_SET_TEXTURE, OP_GENERATE_MIPMAPS, OP_COPY_TEXTURE, OP_BUFFER_TO_TEXTURE, OP_TEXTURE_TO_BUFFER, OP_SET_PIPELINE, OP_DRAW };
 struct op { enum op_kind kind; union { struct b2l_mtl_pass_desc pass; struct { struct b2l_mtl_texture *texture; } resource, buffer_texture;
 	struct { struct b2l_mtl_texture *from, *to; } copy_texture; struct b2l_mtl_render_pipeline *pipeline; } u; };
-struct b2l_mtl_device { struct pipe_context *pipe; bool pending; };
+struct b2l_mtl_device { struct pipe_context *pipe; uint64_t serial; bool pending; };
 struct b2l_mtl_cmdbuf { struct b2l_mtl_device *dev; struct util_dynarray ops, surfaces; int once; bool executed; };
 struct encoder_state { unsigned width; };
 static unsigned texture_level(const struct b2l_mtl_texture *t, uint32_t level) { (void)t; return level; }
@@ -100,8 +102,10 @@ static struct pipe_resource *target(const struct pipe_framebuffer_state *fb) { r
 static void submit_batch(struct batch *b)
 {
 	const unsigned to = target(&b->key)->memory;
+	const uint64_t found = memory[to];      /* what a read of the target itself sees: the tiles are written at the end */
 	for (unsigned i = 0; i < b->works; i++) {
-		memory[to] = b->work[i].clear ? b->work[i].what : mix(memory[to], mix(b->work[i].what, b->work[i].reads >= 0 ? memory[b->work[i].reads] : 1));
+		const int reads = b->work[i].reads;
+		memory[to] = b->work[i].clear ? b->work[i].what : mix(memory[to], mix(b->work[i].what, reads < 0 ? 1 : reads == (int)to ? found : memory[reads]));
 	}
 	if (b->works != 0) chains += 2;         /* the tiler's and the fragments' */
 	for (unsigned i = 0; i < ARRAY_SIZE(writer); i++) if (writer[i] == b) writer[i] = NULL;
@@ -177,7 +181,7 @@ static void flush(void)
 
 /* ---- command buffers ---- */
 static struct pipe_context pipe_ = { create_surface, set_framebuffer_state, clear };
-static struct b2l_mtl_device device = { &pipe_, false };
+static struct b2l_mtl_device device = { &pipe_, 1201, false };
 static struct pipe_resource resources[2 * MEMORIES];
 static struct surface surfaces[MEMORIES];
 static struct b2l_mtl_texture textures[2 * MEMORIES];           /* the second half: other textures over the same memory */
@@ -208,6 +212,9 @@ static unsigned run(const struct step *step, unsigned steps, uint64_t out[MEMORI
 			op.u.resource.texture = &textures[step[i].from];
 			util_dynarray_append(&cb.ops, struct op, op);
 		}
+		memset(&op, 0, sizeof(op));
+		op.kind = OP_PASS_END;
+		util_dynarray_append(&cb.ops, struct op, op);
 	}
 	unsigned i = 0;
 	util_dynarray_foreach(&cb.ops, struct op, op) {
@@ -229,10 +236,11 @@ static void in_order(const struct step *step, unsigned steps, uint64_t out[MEMOR
 {
 	for (unsigned i = 0; i < MEMORIES; i++) out[i] = 1000 + i;
 	for (unsigned i = 0; i < steps; i++) {
-		const unsigned to = textures[step[i].to].res->memory;
+		const unsigned to = textures[step[i].to].res->memory, from = textures[step[i].from].res->memory;
+		const uint64_t found = out[to];
 		if (step[i].load != 1) out[to] = mix((uint64_t)((float)(step[i].load == 2 ? step[i].colour : 0) * 1000), PIPE_CLEAR_COLOR0);
 		for (unsigned d = 0; d < step[i].draws; d++)
-			out[to] = mix(out[to], mix(100 * i + d, step[i].samples ? out[textures[step[i].from].res->memory] : 1));
+			out[to] = mix(out[to], mix(100 * i + d, !step[i].samples ? 1 : from == to ? found : out[from]));
 	}
 }
 
@@ -263,13 +271,24 @@ int main(int argc, char **argv)
 	n = run(reused, 5, got);
 	in_order(reused, 5, want);
 	assert(memcmp(got, want, sizeof(want)) == 0 && n == (off ? 10u : 8u));
+	/* The third pass of the panel reads the panel: what the first two drew has to be in it by then. */
+	const struct step itself[] = { { 0, 0, 0, 5, false, 0 }, { 7, 1, 2, 3, true, 0.5 }, { 0, 7, 1, 2, true, 0 }, { 0, 0, 1, 2, true, 0 } };
+	n = run(itself, 4, got);
+	in_order(itself, 4, want);
+	assert(memcmp(got, want, sizeof(want)) == 0 && n == 8);
+	/* iOS's start: nothing is taken up again, and the 1201st command buffer is the first that may. */
+	const unsigned started = passes_again;
+	device.serial = 1200;
+	assert(run(scene, 7, got) == 14 && passes_again == started);
+	device.serial = 1201;
 	unsigned long before = 0, now = 0;
 	for (unsigned round = 0; round < 3000; round++) {
 		struct step step[24];
 		const unsigned steps = 1 + roll(24), used = 2 + roll(MEMORIES - 2);
+		const bool reads_itself = roll(4) == 0; /* a pass of this command buffer may read what it draws into */
 		for (unsigned i = 0; i < steps; i++) {
 			step[i].to = roll(2) ? 0 : roll(used);
-			do step[i].from = roll(used); while (step[i].from == step[i].to);
+			do step[i].from = roll(used); while (step[i].from == step[i].to && !reads_itself);
 			step[i].load = roll(4) == 0 ? 0 : roll(3) == 0 ? 2 : 1;
 			step[i].draws = roll(6);
 			step[i].samples = roll(4) != 0;
@@ -296,6 +315,7 @@ with tempfile.TemporaryDirectory(prefix='b2l-again-') as d:
     subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', str(c), '-o', str(exe)], check=True)
     for args in ([], ['off']):
         print(subprocess.run([str(exe)] + args, check=True, capture_output=True, text=True).stdout, end='')
+assert '#define PASS_AGAIN_AFTER        1200u' in MTL and 'if (++count < 600) {' in MTL     # the first two summaries are without it
 for wanted in ('fb.cbufs[i] = pass_surface(cb, a, keeps);', 'fb.zsbuf = pass_surface(cb, zs, keeps);'):
     assert wanted in MTL, wanted
 print('passes taken up again: ok')

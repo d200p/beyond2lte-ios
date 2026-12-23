@@ -62,6 +62,15 @@ on those targets, in the same command buffer.
 - Panfrost knows textures by their resources, so a command buffer that has an
   IOSurface as two of them, or a pipeline that finds textures in an argument
   buffer, is left as it was.
+- So is a command buffer with a pass that reads the texture it draws into. By
+  itself such a pass finds there what the passes before it drew, because
+  Panfrost submits theirs first. As a part of their batch it would find what was
+  there before them: Panfrost does not submit a batch for its own reads. Metal
+  leaves the result undefined; here it stays what it was.
+- The first 1200 command buffers of a process are as before: nothing new runs
+  while iOS starts (boot 150 had a finger on the screen before the 600th of
+  backboardd), and the first two of the lines below have the figures without
+  this.
 - `b2l_gpu_again=0` turns it off.
 
 How many passes this takes away on the phone is not known: a pool texture that
