@@ -49,14 +49,13 @@ protected:
 class OSArray : public OSObject {
 public:
     static OSArray *withCapacity(unsigned) { return new OSArray(); }
-    static OSArray *withArray(const OSArray *a, unsigned) { OSArray *c = new OSArray(); for (unsigned i = 0; i < a->n; i++) c->setObject(a->all[i]); return c; }
-    bool setObject(OSObject *o) { assert(n < 4); o->retain(); all[n++] = o; return true; }
-    unsigned getCount() const { return n; }
-    OSObject *getObject(unsigned i) const { return i < n ? all[i] : NULL; }
-    OSObject *all[4];
-    unsigned n = 0;
+    static OSArray *withArray(const OSArray *a, unsigned) { OSArray *c = new OSArray(); for (OSObject *o : a->all) c->setObject(o); return c; }
+    bool setObject(OSObject *o) { o->retain(); all.push_back(o); return true; }
+    unsigned getCount() const { return (unsigned)all.size(); }
+    OSObject *getObject(unsigned i) const { return i < all.size() ? all[i] : NULL; }
+    std::vector<OSObject *> all;
 protected:
-    void free() override { while (n) all[--n]->release(); OSObject::free(); }
+    void free() override { for (OSObject *o : all) o->release(); all.clear(); OSObject::free(); }
 };
 struct IOLock { bool held; };
 static void IOLockLock(IOLock *l) { assert(!l->held); l->held = true; }
