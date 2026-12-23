@@ -242,6 +242,15 @@ corrects the two sums in the cache (one page); `tests/test_swift_clock.py` runs 
 fix is data on the phone, not kernel: written to iOS 27's root on 19 December, not to iOS 26's. CoreAudio, caulk and the
 other audio libraries hold 24 MHz constants as well: to look at when audio is worked on.
 
+Round 145: AVFAudio is one of them, and Voice Memos saved memos of 0 s because of it (boots 151
+and 152: the microphone's samples were there, the waveform moved). The application keeps a buffer
+once its end, in seconds, is in the past; AVFAudio makes the seconds with 1/24000000, 1/12 of the
+uptime too late, so no buffer ever was. The same script corrects its two numbers.
+
+The counter itself cannot run at 24 MHz: it is the board's 26 MHz crystal. It could be made to
+look so: `mach_absolute_time` in iOS 27's libsystem_kernel has two branches this processor never
+takes, room enough for a multiplication by 12/13, with the kernel counting in the same unit. Not done.
+
 ## Boot 123: round 123 on the phone, and what is slow (19 December)
 
 Apps start again. iOS 27 is faster than with build 115 and still slower than iOS 26, several
@@ -502,7 +511,8 @@ before the sensor is added. The viewfinder is expected to stay black in this
 round: CMCapture builds its preview only with a Metal device in
 cameracaptured (Scion's finding, `camera_metal.c`), and this tree shows the
 device to backboardd and the apps only (boot 126: "cameracaptured not shown
-the device"). What the round gives is the flashlight and that log.
+the device"; corrected after boot 152, [cameras](camera-bringup.md)). What the round
+gives is the flashlight and that log.
 cameracaptured ran without a library in boot
 126, so `b2l_exec_devices.h` takes the library away for the rest of the boot
 when it starts four times in a row within 30 s of each other.
@@ -647,3 +657,47 @@ Left as they are, and why:
 also read by clang's analyzer while the kernel is built, with XNU's own
 headers. The findings are in the artifact `kernel-diagnostics`, one file a
 source under `analyze/` (`scripts/ci/analyze-one.py`). It never stops a build.
+
+### Network statistics and the validation category (round 145)
+
+Found by reading every error line of the boots 151 and 152 of build 138.
+
+**The report about a TCP connection is 16 bytes longer in iOS 27.** `symptomsd`
+logged 28,000 errors "Unexpected extended item type: 0, length: 0" in the two
+boots, 81 a second in the car. The first word of one of them was the letters 9
+to 12 of a site's name: NetworkStatistics was reading the added information 16
+bytes too far. What it reads by, from its own code:
+
+| Structure | XNU 12377 | iOS 27.2.1 |
+| --- | --- | --- |
+| `nstat_tcp_descriptor`, also used for QUIC | 344 bytes | 360 bytes: `muuid`, 16 bytes at +0x144, between `fuuid` and `persona_id` |
+| `nstat_udp_descriptor` | 280 | 280 |
+| `nstat_connection_descriptor` | 200 | 200 |
+| `nstat_ifnet_descriptor` | 248 | 248 |
+| `nstat_counts`, `nstat_detailed_counts` | 112, 448 | 112, 448 |
+
+`muuid` names a QUIC connection that moved from one network to another; null
+means it never did, and that is what is given. A plain report was below the
+least size (0x350) and dropped. One with an extension was read out of step, so
+its interface was garbage: "Don't recognize interface type", "failed
+consistency checks", "no route lookup" and "Ignoring TCP source of unknown
+interface type" were all this one defect. Patch 0093 adds the field and has the
+compiler check every size in the table.
+
+**The category of a program.** `CS_OPS_VALIDATION_CATEGORY` was refused with
+EINVAL for every program, because it asks for `CS_VALID` in the program's flags
+and nothing sets it here (no signed pages). `CS_OPS_STATUS` has answered "valid
+platform binary" for the system's programs since patch 0025; patch 0094 gives
+the category that goes with it, and still refuses for any other program. It was
+asked by assetsd, for the programs that open the photo library.
+
+Looked at and left alone, because they follow from something else or are normal:
+
+- backboardd's "primary page is zero" for CarPlay's virtual touch screen: it
+  looked at the device 6 ms after airplayd had closed it. The usage is published.
+- CarKit's "endpoint is not authenticated because it is missing serial data":
+  every session is made before the car is verified. The notice that it was
+  verified is posted later, and in boot 152 came after the session had failed.
+- cfprefsd's "Couldn't open": preferences nobody has written yet.
+- `HALS_IOStreamDSP`: the loudspeaker's protection (`docs/audio-bringup.md`).
+- Spotlight's "Could not link journal": the file to link was not there yet.

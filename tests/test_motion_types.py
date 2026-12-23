@@ -3,7 +3,7 @@
 """Round 144: telling iOS which motion sensors the phone has (userspace/b2l-motion.h), on images made in memory.
 
 Written only into the image the addresses were read in, only where the image itself writes, only while nobody asked yet;
-the value before the token; locationd's position providers first, the coprocessor's abilities (none) before the type; every
+the value before the token; locationd's position providers first, the coprocessor's abilities (none; in locationd the object they are asked of) before the type; every
 image is reported, also one that comes long after the start. Then broken on purpose, one rule at a time."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -58,9 +58,11 @@ int main(void)
 	for (unsigned i = 0; i < MOTION_IMAGES; i++) {
 		const struct motion_image *m = &motion_images[i];
 		if (!strcmp(m->name, "locationd")) loc = m;
-		/* in every image: the word of abilities, 8 bytes and 0, and after it the type */
+		/* in every image: the word of abilities, 8 bytes, and after it the type */
 		assert(m->answers >= 2 && m->answers <= 3 && m->answer[m->answers - 1].value == 0x20 && m->answer[m->answers - 1].bytes == 4 && (m->base & 0xfff) == 0);
-		assert(m->answer[m->answers - 2].value == B2L_MOTION_ABILITIES && B2L_MOTION_ABILITIES == 0 && m->answer[m->answers - 2].bytes == 8);
+		assert(B2L_MOTION_ABILITIES == 0 && B2L_MOTION_OBJECT == 1u << 1 && m->answer[m->answers - 2].bytes == 8);
+		/* the apps are promised nothing; locationd's object must be there: with 0 it fell four times in boot 151 and in 152 */
+		assert(m->answer[m->answers - 2].value == (!strcmp(m->name, "locationd") ? B2L_MOTION_OBJECT : B2L_MOTION_ABILITIES));
 		for (unsigned k = 0; k < m->answers; k++) {
 			const struct motion_answer *a = &m->answer[k];
 			assert((a->token & 7) == 0 && (a->at & (a->bytes - 1)) == 0 && a->token - m->base < 0x50000000);
@@ -73,13 +75,13 @@ int main(void)
 	const intptr_t slide = (intptr_t)((uintptr_t)memory - loc->base);
 	#define LOADED() motion_image_loaded((const struct mach_header *)image(loc), slide)
 
-	#define TOLD() (token(0) == ~0ull && token(1) == ~0ull && token(2) == ~0ull && value(1) == 0 && value(2) == 0x20)
+	#define TOLD() (token(0) == ~0ull && token(1) == ~0ull && token(2) == ~0ull && value(1) == 2 && value(2) == 0x20)
 	plain(); LOADED();
 	assert(TOLD() && value(0) == 0 && motion_told == 4 && motion_refused == 0);
 	{       /* nothing else of the image is written */
 		uint64_t others = 0;
 		for (uint64_t at = 0x25c0000; at < 0x25c2000; at++) others += memory[at];
-		assert(others == 24 * 255 + 0x20);
+		assert(others == 24 * 255 + 2 + 0x20);
 	}
 	/* whoever hears of it: when an image of ours comes, not at every other one, and with the answer already noted */
 	motion_heard = hears;
@@ -144,6 +146,9 @@ BROKEN = [
     ("0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_PROVIDERS", "0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_TYPE"),
     ("{ { 0x1ee1caf78, 0x1ee1caf80, 8, B2L_MOTION_ABILITIES }, { 0x1ee1caef0, 0x1ee1caed4, 4, B2L_MOTION_TYPE } }", "{ { 0x1ee1caef0, 0x1ee1caed4, 4, B2L_MOTION_TYPE }, { 0x1ee1caf78, 0x1ee1caf80, 8, B2L_MOTION_ABILITIES } }"),
     ("#define B2L_MOTION_ABILITIES 0u ", "#define B2L_MOTION_ABILITIES 0x14078001u "),
+    ("0x1025c10d8, 8, B2L_MOTION_OBJECT", "0x1025c10d8, 8, B2L_MOTION_ABILITIES"),
+    ("#define B2L_MOTION_OBJECT 0x2u ", "#define B2L_MOTION_OBJECT 0x1u "),
+    ("0x1ee1caf80, 8, B2L_MOTION_ABILITIES", "0x1ee1caf80, 8, B2L_MOTION_OBJECT"),
     ("0x1edf2a098, 8, ", "0x1edf2a098, 4, "),
     ("(a->bytes == 8 && ", "(a->bytes == 9 && "),
     ("\t\t\t\tif (motion_heard != NULL) {", "\t\t\t\tif (motion_heard != NULL && answer > 0) {"),

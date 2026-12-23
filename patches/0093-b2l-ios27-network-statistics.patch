@@ -1,0 +1,48 @@
+--- a/bsd/net/ntstat.c
++++ b/bsd/net/ntstat.c
+@@ -2391,6 +2391,29 @@ nstat_pcb_update_last_owner(struct inpcb *inp)
+ 	}
+ }
+ 
++/*
++ * B2L (round 145): the sizes and places NetworkStatistics of iOS 27.2.1 reads by
++ * (docs/ios27-port.md). A structure that is longer or shorter here is read out of
++ * step there, without any refusal the kernel could see.
++ */
++static_assert(sizeof(nstat_counts) == 0x70);
++static_assert(sizeof(nstat_detailed_counts) == 0x1c0);
++static_assert(offsetof(nstat_tcp_descriptor, fuuid) == 0x134);
++static_assert(offsetof(nstat_tcp_descriptor, muuid) == 0x144);
++static_assert(offsetof(nstat_tcp_descriptor, persona_id) == 0x154);
++static_assert(offsetof(nstat_tcp_descriptor, connstatus) == 0x15c);
++static_assert(offsetof(nstat_tcp_descriptor, ifnet_properties) == 0x160);
++static_assert(sizeof(nstat_tcp_descriptor) == 0x168);
++static_assert(offsetof(nstat_udp_descriptor, ifnet_properties) == 0x110);
++static_assert(sizeof(nstat_udp_descriptor) == 0x118);
++static_assert(offsetof(nstat_connection_descriptor, persona_id) == 0xbc);
++static_assert(sizeof(nstat_connection_descriptor) == 0xc8);
++static_assert(offsetof(nstat_ifnet_descriptor, link_status) == 0xc);
++static_assert(sizeof(nstat_ifnet_descriptor) == 0xf8);
++static_assert(sizeof(nstat_domain_info) == 0x420);
++static_assert(sizeof(nstat_msg_src_update_hdr) == 0x98);
++static_assert(sizeof(nstat_msg_src_details_hdr) == 0x1e8);
++
+ static errno_t
+ nstat_tcp_copy_descriptor(
+ 	nstat_provider_cookie_t cookie,
+--- a/bsd/net/ntstat.h
++++ b/bsd/net/ntstat.h
+@@ -501,6 +501,13 @@ typedef struct nstat_tcp_descriptor {
+ 	uuid_t          euuid;
+ 	uuid_t          vuuid;
+ 	uuid_t          fuuid;
++	/*
++	 * B2L (round 145): iOS 27 has one more identifier here, that of a connection
++	 * which moved from one network to another (null for one that never did). XNU
++	 * 12377 ends the structure 16 bytes earlier, and symptomsd then drops every
++	 * plain report about TCP and reads the others out of step.
++	 */
++	uuid_t          muuid;
+ 	uid_t           persona_id;
+ 	uid_t           uid;
+ 	union {

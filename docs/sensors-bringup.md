@@ -103,6 +103,17 @@ right for one of them:
   round it was left to 0x20, and apps would have been told that activity is
   available.)
 
+  locationd's word has one bit since round 145, the one that makes the object it
+  talks to the coprocessor through. Boots 151 and 152: started again with the
+  library and with 0, it fell four times in a row. A client asked for the absolute
+  height, `CLBarometerCalibration registerClient:forNotification:` reached for that
+  object and it was null; the kernel then left locationd without the library, and
+  there was no heading. Its code takes for granted that who has a barometer has the
+  object (259 places take it, 205 without a look). The object alone promises
+  nothing: it finds no service, and what is asked of it fails and is logged. The
+  locationd without the library, which has that bit because it is told the model,
+  served the same request in the same boots and lived.
+
 The library in the apps writes the word and the number where the frameworks keep
 them, before they first ask. It writes only in the images it was made for, by
 their UUID, so another build of iOS is as it was. SpringBoard is not told yet: it

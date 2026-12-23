@@ -924,7 +924,17 @@ apfs_rw_lookup(struct vnop_lookup_args *ap)
 
 /* ---- making ---- */
 
-/* What VAP asks of a new inode, into A and the mask (the parent's class when it asks for none) */
+/*
+ * The class of an inode that has none of its own (0): None, as HFS here has always said, because nothing on this volume is
+ * encrypted. S10 port, round 145: files that asked for no class were made C, and read as C, for spotlightknowledged. In
+ * boots 151 and 152, the first with the data here, PosterBoard then never had a store: its folder and its database must
+ * be None, copyfile() leaves the class out where the mount has no MNT_CPROTECT, and the copy it had just made was C. The
+ * store it had was thrown away for the same reason, and the wallpapers and the clock's style with it.
+ * spotlightknowledged asks for C when it makes its folder, and what is made in a folder has the folder's class.
+ */
+#define APFS_RW_NO_CLASS        PROTECTION_CLASS_D
+
+/* What VAP asks of a new inode, into A and the mask (the parent's class, which can be none, when it asks for none) */
 static uint32_t
 rw_attr_from(struct vnode_attr *vap, enum vtype type, uint32_t dir_pclass, struct apfs_fs_attr *a)
 {
@@ -932,7 +942,7 @@ rw_attr_from(struct vnode_attr *vap, enum vtype type, uint32_t dir_pclass, struc
 
 	bzero(a, sizeof(*a));
 	a->mode = (uint16_t)(VTTOIF(type) | (type == VDIR || type == VLNK ? 0755 : 0644));
-	a->pclass = dir_pclass != 0 ? dir_pclass : PROTECTION_CLASS_C;
+	a->pclass = dir_pclass;
 	if (vap == NULL) {
 		return mask;
 	}
@@ -1649,11 +1659,7 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_fsid, vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
-	/*
-	 * A file with no class of its own has the volume's: C, "until first unlocked" (boot 146: spotlightknowledged makes
-	 * a file, asks for its class, and stops with an assertion when it is not C). Nothing is encrypted here either way.
-	 */
-	VATTR_RETURN(vap, va_dataprotect_class, node->n_type == VREG && st.pclass == 0 ? PROTECTION_CLASS_C : st.pclass);
+	VATTR_RETURN(vap, va_dataprotect_class, st.pclass != 0 ? st.pclass : APFS_RW_NO_CLASS);
 	VATTR_RETURN(vap, va_document_id, st.docid);
 	VATTR_RETURN(vap, va_write_gencount, st.gencount != 0 ? st.gencount : 1);
 	VATTR_RETURN(vap, va_parentid, node->n_id == APFS_ROOT_DIR_INO_NUM ? APFS_ROOT_DIR_INO_NUM : st.parent);

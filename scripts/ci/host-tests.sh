@@ -42,6 +42,7 @@ python3 tests/test_net_kinds.py
 python3 tests/test_net_trace.py
 python3 tests/test_necp_platform.py
 python3 tests/test_necp_signing.py
+python3 tests/test_ios27_answers.py
 python3 tests/test_sha1_provider.py
 python3 tests/test_panic_log.py
 python3 tests/test_aks_core.py
@@ -154,6 +155,7 @@ python3 tests/test_camera_model.py
 python3 tests/test_camera_slot.py
 python3 tests/test_camera_driver.py
 python3 tests/test_camera_isp.py
+python3 tests/test_camera_transfer.py
 python3 tests/test_metal_objects.py
 python3 tests/test_metal_wait.py
 python3 tests/test_shared_buffer.py

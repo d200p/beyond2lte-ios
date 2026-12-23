@@ -350,6 +350,7 @@ enum {
 #define VATTR_SET(v, a, x) ((v)->a = (x), VATTR_WANTED(v, a))
 #define VATTR_RETURN(v, a, x) ((v)->a = (x), VATTR_SET_SUPPORTED(v, a))
 #define PROTECTION_CLASS_C 3
+#define PROTECTION_CLASS_D 4
 #define UF_COMPRESSED 0x20
 #define UF_TRACKED 0x40
 #define UF_DATAVAULT 0x80

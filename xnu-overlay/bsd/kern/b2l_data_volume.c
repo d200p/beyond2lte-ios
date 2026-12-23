@@ -16,6 +16,7 @@
 #include <sys/mount_internal.h>
 #include <sys/vnode_internal.h>
 #include <sys/disk.h>
+#include <sys/fcntl.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
@@ -67,6 +68,44 @@ thread_runnable_and_run_self(uint64_t *runnable, uint64_t *run)
 	*runnable = *run = 0;
 }
 
+/*
+ * Round 145. timed keeps on the disk the last date it was sure of next to what its clock said then, and that clock
+ * starts again with the phone. A pair older than the start is "RTC reset likely. Cache invalid.", and timed then takes
+ * the date the file was written for the time: boot 152 started with the right date from the PMIC, and 16 s in iOS put
+ * it back by 464 s, to stay so until there was a network. (It also told the PMIC.) With the file empty timed says
+ * "Cache is empty." and leaves the time alone, as after an erase; it writes the file again at its first good date.
+ *
+ * Only when the PMIC had a date: without one the file's is the better of the two. No program has started yet.
+ */
+#define B2L_TIMED_CACHE   B2L_DATA_MOUNT_AT "/db/timed/com.apple.timed.plist"
+extern bool b2l_clock_date_known(void);         /* B2LPlatformExpert.cpp */
+
+static void
+b2l_timed_cache_forget(vfs_context_t ctx)
+{
+	struct vnode_attr va;
+	vnode_t vp = NULLVP;
+	int error;
+
+	if (!b2l_clock_date_known()) {
+		printf("B2L DATA: the PMIC has no date: timed keeps the one of its file\n");
+		return;
+	}
+	/* O_TRUNC is open(2)'s work, not vnode_open's: the size is set here. */
+	error = vnode_open(B2L_TIMED_CACHE, FWRITE, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+	if (!error) {
+		int closed;
+
+		VATTR_INIT(&va);
+		VATTR_SET(&va, va_data_size, 0);
+		error = vnode_isreg(vp) ? vnode_setattr(vp, &va, ctx) : EINVAL;
+		closed = vnode_close(vp, FWRITE, ctx);
+		error = error ? error : closed;
+	}
+	printf("B2L DATA: timed's pair of the last start %s (error=%d)\n", error ? "not emptied" : "emptied: the PMIC's date stands",
+	    error);
+}
+
 void
 b2l_data_volume_mount(void)
 {
@@ -105,6 +144,7 @@ b2l_data_volume_mount(void)
 		return;
 	}
 	strlcpy(swapfilename, B2L_DATA_SWAP, sizeof(swapfilename));
+	b2l_timed_cache_forget(ctx);
 	printf("B2L DATA: APFS volume of %llu MiB on /private/var in %llu ms; free %llu MiB\n", bytes >> 20, ns / 1000000,
 	    (vfs_statfs(b2l_data_mount)->f_bavail * vfs_statfs(b2l_data_mount)->f_bsize) >> 20);
 }

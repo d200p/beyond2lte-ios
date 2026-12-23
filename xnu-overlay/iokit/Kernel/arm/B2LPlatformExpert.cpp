@@ -156,6 +156,9 @@ b2l_monotonic_seconds(void)
  * it is set has the one or the other. */
 static int64_t b2l_calendar_ns;
 
+/* The PMIC had a date to believe when the phone started. */
+static bool b2l_date_known;
+
 static int64_t
 b2l_uptime_ns(void)
 {
@@ -174,6 +177,8 @@ B2LPlatformExpert::getGMTTimeOfDay(void)
 		if (base < B2L_BUILD_EPOCH) {
 			base = B2L_BUILD_EPOCH;
 			IOLog("B2L RTC: the clock starts at the build's date\n");
+		} else {
+			b2l_date_known = base != 0;
 		}
 		if (base != 0) {
 			__atomic_store_n(&b2l_calendar_ns, base * (int64_t)NSEC_PER_SEC - b2l_uptime_ns(), __ATOMIC_RELEASE);
@@ -181,6 +186,30 @@ B2LPlatformExpert::getGMTTimeOfDay(void)
 	}
 	const int64_t calendar = __atomic_load_n(&b2l_calendar_ns, __ATOMIC_ACQUIRE);
 	return calendar ? (long)((calendar + b2l_uptime_ns()) / (int64_t)NSEC_PER_SEC) : 0;
+}
+
+/* Round 145, for b2l_data_volume.c: iOS starts with a date that needs nobody's correction. */
+extern "C" bool
+b2l_clock_date_known(void)
+{
+	return b2l_date_known;
+}
+
+/*
+ * Round 145, for kern.monotoniclock_offset_usecs until timed has set it: what the microseconds since the start
+ * (kern.monotonicclock_usecs) want added to be the date. 0, "not known", when the PMIC had no date.
+ */
+extern "C" int64_t
+b2l_clock_offset_usecs(void)
+{
+	const int64_t calendar = __atomic_load_n(&b2l_calendar_ns, __ATOMIC_ACQUIRE);
+	uint64_t since;
+
+	if (!b2l_date_known || calendar == 0) {
+		return 0;
+	}
+	absolutetime_to_nanoseconds(mach_continuous_time(), &since);
+	return (calendar + b2l_uptime_ns() - (int64_t)since) / (int64_t)NSEC_PER_USEC;
 }
 
 /*

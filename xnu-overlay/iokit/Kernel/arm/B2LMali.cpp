@@ -306,7 +306,13 @@ b2l_bo_va_page(uint64_t va)
 #define B2L_CPU_SLOTS          16
 #define B2L_CPU_LOAD_UP        15              /* percent of all CPUs: about one core busy */
 #define B2L_CPU_LOAD_DOWN      8
-#define B2L_CPU_QUIET_POLLS    30              /* 3 s under the lower mark */
+/*
+ * Round 145: 1 s, as for one CPU below; it was 3. Boot 152, CarPlay trying again and again (a session every 4.4 s, 6 % of
+ * the CPUs on average): some daemon's burst came before the 3 s were over, every time, and 13 of 14 readings found the
+ * clusters raised, 10 of them with next to nothing running. Whatever draws keeps them up by itself: over the lower mark,
+ * or 40 % of one CPU, there is no quiet to count; and a touch holds them on its own.
+ */
+#define B2L_CPU_QUIET_POLLS    10              /* 1 s under the lower mark */
 #define B2L_CPU_STANDBY_QUIET  12              /* 3 s at the slower look */
 #define B2L_CPU_STANDBY_UP     30              /* display off: percent of all CPUs to lift the rates */
 #define B2L_CPU_STANDBY_DOWN   15
@@ -1577,9 +1583,10 @@ B2LMali::clusterBoost()
 		rates[i] = b2l_cpu_clusters[i].boot_khz;
 	}
 	uint64_t busy[B2L_CPU_SLOTS] = {}, idle[B2L_CPU_SLOTS] = {};
+	uint64_t up[B2L_CPU_CLUSTERS] = {};     /* ns over the boot rate since the last line, and what it is a part of */
 
 	b2l_cpu_load_each(busy, idle, B2L_CPU_SLOTS);
-	uint64_t sampled = nowNS(), warmth = sampled;
+	uint64_t sampled = nowNS(), warmth = sampled, reported = sampled, passed = sampled;
 	if (gB2LBoostLock == NULL) {
 		gB2LBoostLock = IOLockAlloc();
 	}
@@ -1599,6 +1606,11 @@ B2LMali::clusterBoost()
 		} else {
 			IOSleep((unsigned)every);
 		}
+		const uint64_t pass = nowNS();
+		for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
+			up[i] += rates[i] > b2l_cpu_clusters[i].boot_khz ? pass - passed : 0;
+		}
+		passed = pass;
 		if (dumped < sizeof(dumps) / sizeof(dumps[0]) && nowNS() >= dumps[dumped] * 1000000000ull) {
 			busyDump(dumps[dumped++]);
 		}
@@ -1650,10 +1662,14 @@ B2LMali::clusterBoost()
 			}
 			if (++reads % B2L_CPU_REPORT_READS == 0) {
 				b2l_diag_record("B2L ACPM: cpu big %d mid %d little %d g3d %d C load %u%% big %u kHz changes=%u holding=%d "
-				    "busiest %u %u %u%% mid %u little %u kHz touches=%u\n",
+				    "busiest %u %u %u%% mid %u little %u kHz touches=%u raised %llu %llu %llu%% of %llu s\n",
 				    temperatures[B2L_TMU_BIG], temperatures[B2L_TMU_MID], temperatures[B2L_TMU_LITTLE],
 				    temperatures[B2L_TMU_G3D], percent, rates[B2L_CPU_CLUSTERS - 1], changes, holding,
-				    busiest[2], busiest[1], busiest[0], rates[1], rates[0], touches);
+				    busiest[2], busiest[1], busiest[0], rates[1], rates[0], touches,
+				    up[2] * 100 / (passed - reported + 1), up[1] * 100 / (passed - reported + 1),
+				    up[0] * 100 / (passed - reported + 1), (passed - reported) / 1000000000ull);
+				memset(up, 0, sizeof(up));
+				reported = passed;
 			}
 		}
 		bool raised = false;

@@ -69,15 +69,17 @@ SYSCTL_QUAD(_kern, OID_AUTO, monotonicclock_rate_usecs, CTLFLAG_RD | CTLFLAG_LOC
  * Round 144: what CoreTime adds to that clock to have the date, in microseconds: timed puts it here once it knows the
  * time. Since the clock itself is there (round 143) CoreTime takes the phone for one with a power chip that keeps
  * both, and stopped working the number out by itself: "Could not get/set kern.monotoniclock_offset_usecs". The name is
- * Apple's, without the second c. The clock starts again with the phone, so this starts from 0, which is "not known":
- * timed throws the pair of the start before away. Set by who may set the time.
+ * Apple's, without the second c. The clock starts again with the phone; until timed has spoken this is worked out from
+ * the date the PMIC gave (round 145; 0, "not known", when it gave none). Set by who may set the time.
  */
+extern int64_t b2l_clock_offset_usecs(void);            /* B2LPlatformExpert.cpp */
 static int
 b2l_sysctl_monotonicclock_offset SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
     static int64_t offset;
     int64_t value = __atomic_load_n(&offset, __ATOMIC_RELAXED);
+    if (value == 0) value = b2l_clock_offset_usecs();
     int error = SYSCTL_OUT(req, &value, sizeof(value));
     if (error || req->newptr == USER_ADDR_NULL) return error;
     if (!IOCurrentTaskHasEntitlement(SETTIME_ENTITLEMENT)) return EPERM;

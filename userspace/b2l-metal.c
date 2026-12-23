@@ -327,6 +327,16 @@ shown_to_this_process(int level)
 			return true;
 		}
 	}
+	/* Boot 151: the Camera app stayed black with the sensor giving 30 good pictures
+	 * a second. cameracaptured asks for the device when it lays out the way to the
+	 * viewfinder; on the nil it gave up that whole branch and went on, telling
+	 * nobody. Only with the camera library in the process: after four quick ends
+	 * the kernel starts it without (b2l_exec_devices.h), and then without this. */
+	if (level >= 2 && name != NULL && strcmp(name, "cameracaptured") == 0 &&
+	    dlsym(RTLD_DEFAULT, "hakios_camera_say") != NULL) {
+		say("M3: %s shown the device too, for the viewfinder (b2l_metal=%d)", name, level);
+		return true;
+	}
 	/* Boot 123: the wallpapers. Each is an extension that draws itself, and the
 	 * one in use was started again every second, ending each time on the nil it
 	 * got: a constant load on the phone, and no wallpaper. */

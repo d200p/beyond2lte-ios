@@ -489,7 +489,18 @@ places = [res.index("&IOHIDResourceDeviceUserClient::" + m) for m in methods]
 assert places == sorted(places) and res.count("(IOExternalMethodAction) &IOHIDResourceDeviceUserClient::") == 6
 assert '"com.apple.hid.manager.user-access-device"' in res and "if (type != 0) {" in res
 for key in ("IOUserClientClass", "IOClass", "IOProviderClass", "IOKitDebug", "IOServiceDEXTEntitlements", "Privileged"):
-    assert '"%s"' % key in res.split("b2l_hidres_refused(OSDictionary *properties)")[1].split("}")[0], key
+    assert '"%s"' % key in res.split("static const char *const kB2LHIDResRefused[] = {")[1].split("}")[0], key
+assert "getObject(kB2LHIDResRefused[i])" in res.split("b2l_hidres_refused(OSDictionary *properties)")[1].split("\n}\n")[0]
+# Properties set on the client are the device's (IOHIDUserDeviceSetProperty). Boot 152: with none to take them AirPlaySender
+# ended the car's session, 64 times. The device is held across it, the six keys are passed over, no value is logged.
+assert "virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;" in res
+sets = res.split("IOHIDResourceDeviceUserClient::setProperties(OSObject *properties)")[1].split("\n}\n")[0]
+order = [sets.index(x) for x in ("if (isInactive()) {\n\t\treturn kIOReturnOffline;", "if (wanted == NULL) {\n\t\treturn kIOReturnSuccess;",
+         "IOLockLock(fLock);", "device = fDevice;", "device->retain();", "IOLockUnlock(fLock);",
+         "if (device == NULL) {\n\t\treturn kIOReturnOffline;", "OSCollectionIterator::withCollection(wanted)",
+         "refused = b2l_hidres_refused_key(key);", "if (!refused) {\n\t\t\tdevice->setProperty(key, wanted->getObject(key));",
+         "keys->release();\n\tdevice->release();\n\treturn kIOReturnSuccess;")]
+assert order == sorted(order) and sets.count("IOLog(") == 1 and "key->getCStringNoCopy()" in sets
 assert "#define B2L_HIDRES_QUEUE            16384u" in res and "IOSharedDataQueue::withCapacity(B2L_HIDRES_QUEUE)" in res
 for key in ("kIOUserClientDefaultLockingKey, kOSBooleanTrue", "kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanTrue",
             "kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse", "kIOUserClientEntitlementsKey, kOSBooleanFalse"):

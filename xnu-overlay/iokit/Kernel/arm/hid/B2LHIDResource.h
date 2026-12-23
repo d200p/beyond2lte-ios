@@ -29,7 +29,11 @@
  *  - the client maps one piece of memory, a shared queue on which the kernel
  *    would ask the device for a report, and sets the port that says the queue
  *    has something; IOKit asserts that the mapping works;
- *  - the client's service (IOConnectGetService) is the device.
+ *  - the client's service (IOConnectGetService) is the device;
+ *  - properties set on the client (IOHIDUserDeviceSetProperty) are the
+ *    device's, but for the six keys above, which are passed over. (IOHIDFamily
+ *    has one more, which stops the reports for a while; its name is not in the
+ *    published headers and no library of iOS 27.2.1 has one like it.)
  *
  * What is different here, and why. An iPhone puts three objects under the
  * client: the device, its interface, and the driver that reads the descriptor
@@ -43,8 +47,12 @@
  * process that opens the device itself as an IOHIDDevice (IOHIDManager) does
  * not find one.
  *
- * Not tried with a car, nor with any virtual device, when this was written:
- * every step says what it did in a line that begins "B2L HID RES". The boot
+ * In the car (boot 152, round 145): the touch screen and the buttons were made
+ * and announced, then AirPlaySender set "restricted mode" on them, there was
+ * nobody to take a property, and with that one error it ended the session the
+ * moment it had begun: 64 times in 280 s. Hence setProperties below.
+ *
+ * Every step says what it did in a line that begins "B2L HID RES". The boot
  * argument b2l_hid_resource=0 leaves the service out.
  */
 #ifndef B2L_HID_RESOURCE_H
@@ -89,15 +97,27 @@ static SInt32 gB2LHIDResDevices;        /* alive now */
 static SInt32 gB2LHIDResMade;           /* since boot: the first ones are described in the log */
 
 /* The keys IOHIDFamily refuses in a device's properties. */
+static const char *const kB2LHIDResRefused[] = {
+	"IOUserClientClass", "IOClass", "IOProviderClass", "IOKitDebug", "IOServiceDEXTEntitlements", "Privileged",
+};
+#define B2L_HIDRES_REFUSED      (sizeof(kB2LHIDResRefused) / sizeof(kB2LHIDResRefused[0]))
+
 static bool
 b2l_hidres_refused(OSDictionary *properties)
 {
-	static const char *const keys[] = {
-		"IOUserClientClass", "IOClass", "IOProviderClass", "IOKitDebug", "IOServiceDEXTEntitlements", "Privileged",
-	};
+	for (unsigned i = 0; i < B2L_HIDRES_REFUSED; i++) {
+		if (properties->getObject(kB2LHIDResRefused[i]) != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
 
-	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-		if (properties->getObject(keys[i]) != NULL) {
+static bool
+b2l_hidres_refused_key(const OSSymbol *key)
+{
+	for (unsigned i = 0; i < B2L_HIDRES_REFUSED; i++) {
+		if (key->isEqualTo(kB2LHIDResRefused[i])) {
 			return true;
 		}
 	}
@@ -468,7 +488,7 @@ private:
 	IOSharedDataQueue *fQueue;
 	mach_port_t fPort;
 	bool fWait;                     /* the device is announced by method 4, not when it is made */
-	uint64_t fAnswers, fTokens;
+	uint64_t fAnswers, fTokens, fSets;
 	char fWho[32];
 
 	IOReturn create(IOExternalMethodArguments *arguments);
@@ -492,6 +512,7 @@ public:
 	virtual bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(IOHIDResourceDeviceUserClient, IOUserClient2022);
 
@@ -612,6 +633,54 @@ IOHIDResourceDeviceUserClient::queueLocked(void)
 		fQueue = IOSharedDataQueue::withCapacity(B2L_HIDRES_QUEUE);
 	}
 	return fQueue != NULL;
+}
+
+/*
+ * IOHIDUserDeviceSetProperty, with IOHIDFamily's answers: nothing wrong with what is no dictionary, offline without a
+ * device. The names set go in the log the first times, never the values.
+ */
+IOReturn
+IOHIDResourceDeviceUserClient::setProperties(OSObject *properties)
+{
+	OSDictionary *wanted = OSDynamicCast(OSDictionary, properties);
+	OSCollectionIterator *keys;
+	B2LHIDUserService *device;
+	OSSymbol *key;
+
+	if (isInactive()) {
+		return kIOReturnOffline;
+	}
+	if (wanted == NULL) {
+		return kIOReturnSuccess;
+	}
+	IOLockLock(fLock);
+	device = fDevice;
+	if (device != NULL) {
+		device->retain();
+	}
+	IOLockUnlock(fLock);
+	if (device == NULL) {
+		return kIOReturnOffline;
+	}
+	keys = OSCollectionIterator::withCollection(wanted);
+	if (keys == NULL) {
+		device->release();
+		return kIOReturnNoMemory;
+	}
+	while ((key = OSDynamicCast(OSSymbol, keys->getNextObject())) != NULL) {
+		const bool refused = b2l_hidres_refused_key(key);
+
+		if (!refused) {
+			device->setProperty(key, wanted->getObject(key));
+		}
+		if (OSIncrementAtomic64((SInt64 *)&fSets) < 8) {
+			IOLog("B2L HID RES: %s sets %s on device 0x%llx%s\n", fWho, key->getCStringNoCopy(),
+			    device->getRegistryEntryID(), refused ? ": passed over" : "");
+		}
+	}
+	keys->release();
+	device->release();
+	return kIOReturnSuccess;
 }
 
 /* The port that would say the queue has a question. IOKit sets it when the device is activated and clears it at the end. */

@@ -42,15 +42,46 @@ static void supplies(void)
 		allowed++;
 	}
 	assert(allowed == 12);
-	/* the guard lets nothing else through: every register, every value, whatever BUCK2 holds */
-	for (unsigned ctrl = 0; ctrl < 256; ctrl += 1) for (unsigned v = 0x8f; v < 0x92; v++) for (unsigned reg = 0; reg < 256; reg++) for (unsigned value = 0; value < 256; value++) {
+	/* the guard lets nothing else through: every register, every value, whatever the register's converter holds */
+	static const uint8_t held[] = { 0, 0x40, 0x70, 0x71, 0x8f, 0x90, 0x91, 0xff };
+	for (unsigned ctrl = 0; ctrl < 256; ctrl += 1) for (unsigned h = 0; h < sizeof(held); h++) for (unsigned reg = 0; reg < 256; reg++) for (unsigned value = 0; value < 256; value++) {
+		const unsigned v = held[h];
 		const bool may = b2l_pb02_camera_may((uint8_t)reg, (uint8_t)value, (uint8_t)ctrl, (uint8_t)v); bool right = false;
 		for (unsigned i = 0; i < B2L_CAM_RAILS; i++) right = right || (b2l_cam_rails[i].chip == 1 && b2l_cam_rails[i].reg == reg && (value == b2l_cam_rails[i].value || value < 0x80));
 		if (reg == B2L_CAM_BUCK_VOLTS) right = (ctrl & 0xc0) == 0;
 		if (reg == B2L_CAM_BUCK_CTRL) right = (value & 0x3f) == (ctrl & 0x3f) && (value < 0x40 || (value >= 0xc0 && v == B2L_CAM_BUCK_VALUE));
+		/* what is always on under Android: on, and never off; BUCK1 at 1.3 V alone, the buck-boost at what it has, up to 4 V */
+		if (reg == b2l_cam_bases[0].volts) right = value == 0x90;
+		if (reg == b2l_cam_bases[0].ctrl) right = value == (ctrl | 0xc0) && v == 0x90;
+		if (reg == b2l_cam_bases[1].ctrl) right = value == (ctrl | 0xc0) && v <= 0x70;
 		assert(may == right);
 	}
-	for (unsigned reg = 0x10; reg < 0x20; reg++) assert(!b2l_pb02_camera_reads((uint8_t)reg));      /* the flash's own */
+	for (unsigned reg = 0; reg < 256; reg++) {
+		uint8_t ctrl = 0, at = 0; const bool buck = b2l_pb02_buck_of((uint8_t)reg, &ctrl, &at);
+		assert(buck == (reg >= 0x0b && reg <= 0x10) && (!buck || ((ctrl == reg || at == reg) && at == ctrl + 1 && (ctrl & 1))));
+	}
+	assert(b2l_cam_bases[0].ctrl == 0x0b && b2l_cam_bases[0].volts == 0x0c && 400000 + 6250 * b2l_cam_bases[0].want == 1300000);
+	assert(b2l_cam_bases[1].ctrl == 0x0f && b2l_cam_bases[1].volts == 0x10 && b2l_cam_bases[1].want == 0 && 2600000 + 12500 * b2l_cam_bases[1].most == 4000000);
+	for (unsigned reg = 0x11; reg < 0x20; reg++) assert(!b2l_pb02_camera_reads((uint8_t)reg));      /* the flash's own */
+}
+/* the time of a frame found ended already: the sensor's beats counted, and never the same twice, nor after now */
+static void beat(void)
+{
+	const uint64_t frame = 33316000;
+	for (int off = -60; off <= 60; off += 5) {              /* tenths of a percent the sensor's clock is off by */
+		const uint64_t real = frame + (int64_t)frame * off / 10000;
+		uint64_t said = 1000000000, end = said, seed = (uint64_t)(off + 100);
+		for (unsigned n = 0; n < 300; n++) {
+			const uint64_t before = said; seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+			const uint64_t passed = 1 + (seed >> 40) % 3, look = (seed >> 20) % (real / 2);
+			end += passed * real;
+			said = b2l_cam_beat(said, end + look, frame);
+			assert(said > before && said <= end + look);
+			assert(said + real / 8 > end && said < end + real / 8);
+			if (n % 5 == 4) said = end;     /* seen again: the reckoning begins anew */
+		}
+	}
+	assert(b2l_cam_beat(100, 100, frame) == 101 && b2l_cam_beat(100, 50, frame) == 101 && b2l_cam_beat(0, frame - 1, frame) == frame - 1 && b2l_cam_beat(0, 10 * frame + 5, frame) == 10 * frame);
 }
 static void ways(void)
 {
@@ -60,7 +91,7 @@ static void ways(void)
 		assert(s->on_steps <= B2L_CAM_STEPS_MOST && s->off_steps <= B2L_CAM_STEPS_MOST && s->on_steps > 5);
 		for (unsigned i = 0; i < s->on_steps; i++) {
 			const struct b2l_cam_step *t = &s->on[i];
-			assert(t->us <= 10000);
+			assert(t->us <= 25000);
 			if (t->kind == B2L_CAM_STEP_RAIL) { assert(t->which <= B2L_CAM_RAILS && !on[t->which] && !reset && !clock); on[t->which] = true; turned++; }
 			if (t->kind == B2L_CAM_STEP_RESET) { if (t->which) { assert(low_first); reset = true; } else { assert(!reset); low_first = true; } }
 			if (t->kind == B2L_CAM_STEP_CLOCK) { assert(t->which == 1 && !clock); clock = true; }
@@ -182,12 +213,21 @@ static void memory(void)
 		assert(offset == from);
 		assert(b2l_cam_slot_of(1, false, &offset, 0xf) == (1 + from) % 4 && offset == from);
 	}
+	/* "a frame began", latched: whose? Frame f is at pointer f % 4; `last' was handled, `now' is the newest that has ended, the next one begun or not */
+	for (uint32_t last = 0; last < 4; last++) for (uint32_t now = last + 1; now < last + 4; now++) for (uint32_t next = 0; next < 2; next++) {
+		const uint32_t pointer = (now + next) % 4, frame = now + next - b2l_cam_next_began(true, pointer, last % 4, true);
+		assert(frame > last && frame <= now && (now != last + 1 || frame == now));
+	}
+	for (uint32_t p = 0; p < 4; p++) for (uint32_t last = 0; last <= 4; last++) {
+		assert(!b2l_cam_next_began(false, p, last, true) && !b2l_cam_next_began(false, p, last, false) && b2l_cam_next_began(true, p, last, false));
+		assert(b2l_cam_next_began(true, p, 4, true));
+	}
 }
 static unsigned puts_of[2]; static uint32_t phy_regs[0x140];
 static void put(void *ctx, uint32_t reg, uint32_t mask, uint32_t value) { (void)ctx; assert(reg < 0x500 && (reg & 3) == 0 && (value & ~mask) == 0); phy_regs[reg / 4] = (phy_regs[reg / 4] & ~mask) | value; puts_of[0]++; }
 int main(void)
 {
-	supplies(); ways(); tables(); exposure(); memory();
+	supplies(); beat(); ways(); tables(); exposure(); memory();
 	for (uint32_t c = 1; c < B2L_CAM_COUNT; c++) {
 		const struct b2l_cam_sensor *s = &b2l_cam_sensors[c];
 		memset(phy_regs, 0, sizeof(phy_regs)); puts_of[0] = 0;

@@ -98,6 +98,25 @@ b2l_cam_rail_found(unsigned rail, uint8_t now, uint8_t buck_volts)
 	       ((now ^ r.value) & B2L_CAM_RAIL_VOLTS(r.chip)) == 0) ? B2L_CAM_FOUND_ON : B2L_CAM_FOUND_OTHER;
 }
 
+/*
+ * What Samsung's kernel keeps on from its start to its end, and nobody did under iOS (iokit/Kernel/arm/b2l_s2mpb02_model.h
+ * tells what boots 151 and 152 showed): the S2MPB02's BUCK1 at 1.3 V, from which the other chip's outputs of 1.0 to 1.1 V
+ * are taken to come, the wide camera's cores and its link among them; and the buck-boost, at the voltage it has. Before a
+ * camera is started they are put on as they are under Android, and they stay on.
+ */
+struct b2l_cam_base {
+	const char *name;
+	uint8_t ctrl, volts;            /* registers of the S2MPB02; on: B2L_CAM_BUCK_ON */
+	uint8_t want;                   /* the voltage told; 0: left as it is, */
+	uint8_t most;                   /* and not switched on above this */
+};
+#define B2L_CAM_BASES           2u
+static const struct b2l_cam_base b2l_cam_bases[B2L_CAM_BASES] = {
+	{ "BUCK1", 0x0b, 0x0c, B2L_CAM_BUCK_VALUE, B2L_CAM_BUCK_VALUE },
+	{ "the buck-boost", 0x0f, 0x10, 0, 0x70 },
+};
+#define B2L_CAM_BASE_US         250u            /* until it stands */
+
 /* ---- one step of a power-up or a power-down ------------------------------------------------------------------------- */
 
 enum { B2L_CAM_STEP_RAIL, B2L_CAM_STEP_RESET, B2L_CAM_STEP_SELECT, B2L_CAM_STEP_CLOCK };
@@ -165,7 +184,7 @@ static const struct b2l_cam_sensor b2l_cam_sensors[B2L_CAM_COUNT] = {
 		.lens_address = 0x0c, .lens_bank = B2L_CAM_GPC0, .lens_scl = 6, .lens_sda = 7, .seen = true,
 		.on = { B2L_CAM_S_RESET(0, 0), B2L_CAM_S_RAIL(KEEP, 1), B2L_CAM_S_RAIL(ANALOG28, 0), B2L_CAM_S_RAIL(ANALOG24, 1),
 		    B2L_CAM_S_RAIL(CORE, 1), B2L_CAM_S_RAIL(WIDE_LENS, 1), B2L_CAM_S_RAIL(IO, 1), B2L_CAM_S_RAIL(LINK, 1000),
-		    B2L_CAM_S_CLOCK(1, 1500), B2L_CAM_S_RESET(1, 3000) }, .on_steps = 10,
+		    B2L_CAM_S_CLOCK(1, 1500), B2L_CAM_S_RESET(1, 23000) }, .on_steps = 10,     /* (3 ms, and Samsung's 20 for the stabilizer beside it) */
 		.off = { B2L_CAM_S_RAIL(WIDE_LENS, 10), B2L_CAM_S_RAIL(LINK, 1), B2L_CAM_S_RAIL(CORE, 10), B2L_CAM_S_RAIL(ANALOG28, 0),
 		    B2L_CAM_S_RAIL(ANALOG24, 0), B2L_CAM_S_CLOCK(0, 0), B2L_CAM_S_RESET(0, 10), B2L_CAM_S_RAIL(KEEP, 100),
 		    B2L_CAM_S_RAIL(IO, 10) }, .off_steps = 9,
@@ -535,6 +554,19 @@ b2l_cam_dma_map(uint32_t *tables, uint32_t frame, uint64_t (*table_pa)(void *ctx
 }
 
 /*
+ * When the frame ended that is found ended already: a whole number of the sensor's beats after the one before, an eighth of
+ * a beat allowed for what its clock and ours do not agree in. Later than the one before whatever happens (two frames of
+ * one time are not two frames to iOS), and not after now.
+ */
+static inline uint64_t
+b2l_cam_beat(uint64_t before, uint64_t now, uint64_t frame)
+{
+	const uint64_t since = now > before ? now - before : 1, beats = (since + frame / 8) / frame, on = (beats != 0 ? beats : 1) * frame;
+
+	return before + (on < since ? on : since);
+}
+
+/*
  * That SysMMU's TLB ports as the phone's own device tree gives them, after the first, which is everyone else's (setting
  * 0x10a): each a setting, 0x1010a for reads or 0x1020a for writes, and whose requests it is for, 0x7f0000 and a byte. Here
  * 0x100 or 0x200 and that byte.
@@ -573,6 +605,19 @@ b2l_cam_slot_of(uint32_t pointer, bool next_began, uint32_t *offset, uint32_t fr
 		slot = truth;
 	}
 	return slot;
+}
+
+/*
+ * A frame has ended and "a frame began" is latched too: is that the next one, so that the pointer has moved on, or the ended
+ * one's own beginning, which nobody was there to see? The pointer tells: one place after the frame handled last (`last`, as
+ * the pointer counts; B2L_CAM_SLOTS: none) it is still the ended frame's. Taken for the next one's, the frame given would be
+ * the last one again (boots 151 and 152: 275 frames of 381 were found so). With more than three frames gone by (`lately`
+ * false) the pointer may have been all the way round, and the frame before it is the one that is surely whole.
+ */
+static inline bool
+b2l_cam_next_began(bool began, uint32_t pointer, uint32_t last, bool lately)
+{
+	return began && (!lately || last >= B2L_CAM_SLOTS || pointer % B2L_CAM_SLOTS != (last + 1) % B2L_CAM_SLOTS);
 }
 
 /* ---- the lens motor, an AK7374: 9 bits, 0 far to 511 near; the frames and iOS's side count to 1023 --------------------------- */

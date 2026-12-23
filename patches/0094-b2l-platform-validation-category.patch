@@ -1,0 +1,25 @@
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -4083,6 +4083,22 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 	{
+ 		unsigned int validation_category = CS_VALIDATION_CATEGORY_INVALID;
+ 		error = csproc_get_validation_category(pt, &validation_category);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		/*
++		 * B2L (round 145): the same answer CS_OPS_STATUS gives above. A program of
++		 * the system has no signed pages here, so its flags do not carry CS_VALID
++		 * and the category was refused with EINVAL; its category is known all the
++		 * same. Any other program is still refused.
++		 */
++		if (error == EINVAL && b2l_amfi_active()) {
++			proc_lock(pt);
++			if (csproc_get_platform_binary(pt)) {
++				validation_category = CS_VALIDATION_CATEGORY_PLATFORM;
++				error = 0;
++			}
++			proc_unlock(pt);
++		}
++#endif
+ 		if (error) {
+ 			goto out;
+ 		}

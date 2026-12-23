@@ -396,6 +396,81 @@ case_cycle(void)
 	ALIVE();
 }
 
+static uint32_t
+class_of(vnode_t vp)
+{
+	struct vnode_attr va;
+	struct vnop_getattr_args a = { .a_vp = vp, .a_vap = &va };
+
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_dataprotect_class);
+	CHECK(apfs_rw_getattr(&a) == 0 && ((va.supported >> Bva_dataprotect_class) & 1));
+	return va.va_dataprotect_class;
+}
+
+static void
+set_class(vnode_t vp, uint32_t class)
+{
+	struct vnode_attr va;
+	struct vnop_setattr_args a = { .a_vp = vp, .a_vap = &va };
+
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_dataprotect_class, class);
+	CHECK(apfs_rw_setattr(&a) == 0 && ((va.supported >> Bva_dataprotect_class) & 1));
+}
+
+/*
+ * PosterBoard's store was never good: made None, copied without its class (copyfile() asks for one only where the mount has
+ * MNT_CPROTECT), and the copy was C. spotlightknowledged's folder: made C, and a file made in it has to be C.
+ */
+static void
+case_classes(void)
+{
+	const uint32_t none = PROTECTION_CLASS_D;
+	vnode_t store = opened(root, "59", VDIR), copy = opened(root, "60", VDIR), knowledge = opened(root, "knowledge", VDIR), vp, dst;
+
+	CHECK(class_of(root) == none && class_of(store) == none);
+	set_class(store, none);
+	set_class(knowledge, PROTECTION_CLASS_C);
+	for (int again = 0; again < 2; again++) {
+		CHECK(class_of(store) == none && class_of(copy) == none && class_of(knowledge) == PROTECTION_CLASS_C);
+		vp = opened(store, "database", VREG);
+		CHECK(class_of(vp) == none);
+		vnode_put(vp);
+		vp = opened(copy, "database", VREG);
+		CHECK(class_of(vp) == none);
+		vnode_put(vp);
+		vp = opened(knowledge, "folder", VDIR);
+		CHECK(class_of(vp) == PROTECTION_CLASS_C);
+		vnode_put(vp);
+		vp = opened(knowledge, "probe", VREG);
+		CHECK(class_of(vp) == PROTECTION_CLASS_C);
+		/* a clone has the class of what it is a clone of, not of where it is put; and a class can be changed */
+		if (again == 0) {
+			CHECK(clone_name(vp, store, "clone", &dst) == 0);
+			CHECK(class_of(dst) == PROTECTION_CLASS_C);
+			set_class(dst, none);
+		} else {
+			CHECK(lookup(store, "clone", 0, &dst) == 0);
+		}
+		CHECK(class_of(dst) == none);
+		vnode_put(dst);
+		vnode_put(vp);
+		vnode_put(store);
+		vnode_put(copy);
+		vnode_put(knowledge);
+		CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+		if (again == 0) {
+			crash();
+			CHECK(mount_it() == 0);
+			store = opened(root, "59", VDIR);
+			copy = opened(root, "60", VDIR);
+			knowledge = opened(root, "knowledge", VDIR);
+		}
+	}
+	ALIVE();
+}
+
 /* A name that is not UTF-8 stopped the volume until the next start */
 static void
 case_names(void)
@@ -1168,6 +1243,7 @@ main(int argc, char **argv)
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "refused", case_refused }, { "emptied", case_emptied },
+		{ "classes", case_classes },
 	};
 	const uint32_t absent = 0xffffffffu, zeroes = 0xfffffffeu;
 	uint32_t *map, held = 0;

@@ -279,6 +279,42 @@ register_hevc_encoder(void)
 	say("the software HEVC encoder of VCPHEVC.videocodec registered for 'hvc1' (%d)", status);
 }
 
+/*
+ * S10 port, round 145: how far a picture may be scaled. FigM2MController reads it from the capabilities of the iPhone's scaler
+ * ("AppleM2ScalerCSCDriver"), which this kernel has none of: it answers 0 x 0, and the preview stitcher divides by it. Its
+ * rectangles came out empty and the viewfinder would stay black with every other part working. 16 is what camera_transfer.c's
+ * own transfer does; an answer that is not 0 is passed on.
+ */
+#define SCALE_MOST      16
+static IMP original_max_upscale, original_max_downscale;
+
+static CGSize
+scale_most(IMP original, id self, SEL selector, const char *what)
+{
+	CGSize most = ((CGSize (*)(id, SEL))original)(self, selector);
+	static unsigned said;
+
+	if (most.width > 0 && most.height > 0) {
+		return most;
+	}
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 2) {
+		say("the scaler's %s is %g x %g (no scaler here): %d taken", what, most.width, most.height, SCALE_MOST);
+	}
+	return CGSizeMake(SCALE_MOST, SCALE_MOST);
+}
+
+static CGSize
+max_upscale(id self, SEL selector)
+{
+	return scale_most(original_max_upscale, self, selector, "greatest enlargement");
+}
+
+static CGSize
+max_downscale(id self, SEL selector)
+{
+	return scale_most(original_max_downscale, self, selector, "greatest reduction");
+}
+
 /* ---- the methods replaced, each when its class is there ------------------------------------------------------ */
 
 static struct replacement {
@@ -300,6 +336,8 @@ static struct replacement {
 	  &original_quality_prioritization, false },
 	{ "BWGNRNode", "renderSampleBuffer:forInput:", true, 4, 'v', (IMP)gnr_render, NULL, false },
 	{ "BWNodeOutput", "emitSampleBuffer:", true, 3, 'v', (IMP)emit_sample_buffer, &original_emit_sample_buffer, false },
+	{ "FigM2MController", "maxUpscale", false, 2, '{', (IMP)max_upscale, &original_max_upscale, false },
+	{ "FigM2MController", "maxDownscale", false, 2, '{', (IMP)max_downscale, &original_max_downscale, false },
 };
 #define REPLACEMENTS (sizeof(replacements) / sizeof(replacements[0]))
 
@@ -349,6 +387,7 @@ image_added(const struct mach_header *header, intptr_t slide)
 	scioncam_layout_fallback();
 	scioncam_no_thumbnails();
 	scioncam_colour_info();
+	scioncam_transfer();            /* camera_transfer.c */
 	if (trace_level > 0) {
 		scioncam_trace_vendor();
 		scioncam_trace_state();

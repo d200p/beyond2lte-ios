@@ -9,4 +9,8 @@ without pointer authentication, as this tree's other libraries) and given to cam
 (xnu-overlay/bsd/kern/b2l_exec_devices.h). The kernel side here is xnu-overlay/bsd/kern/b2l_hakios_dev.h:
 /dev/hakios-torch (the flashlight) and /dev/hakios-camera: the sensors' frames (xnu-overlay/bsd/dev/b2l_camera.c, round
 144), or a test pattern when the image has no register tables for them.
+m2m_core.h is malthiscode/ios-b1lte's drivers/media/b2l_m2m_core.h at 8063f4d (MIT-0, after Scion's
+hackios-xnu-kernel): the scaler's arithmetic in plain C. Here it runs in cameracaptured, for the viewfinder, and its
+rows can be shared out among threads (`part', `parts'). camera_transfer.c and camera_transfer_check.h are this tree's
+own (MIT-0).
 The MIT License's text is LICENSE.MIT.txt in this folder.

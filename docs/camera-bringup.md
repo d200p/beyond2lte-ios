@@ -1,8 +1,10 @@
 # The cameras
 
-Round 144. **Written and tested on a computer only: no camera has been
-switched on by this kernel yet.** Until now iOS's Camera app showed a test
-pattern. The way from the sensor to `/dev/hakios-camera` is ios-b1lte's, seen
+Round 144, run on the phone in boots 151 and 152 with build 138: the front camera
+gives frames (its first by anybody but Samsung's kernel), the wide one three in
+boot 151 and none in 152, and the viewfinder stayed black.
+[What was wrong](#boots-151-and-152) is corrected in the next build, **tested on a
+computer only**. Until round 144 iOS's Camera app showed a test pattern. The way from the sensor to `/dev/hakios-camera` is ios-b1lte's, seen
 working on this phone's model with the wide camera
 ([third-party](third-party.md)); the picture is made from it by Scion's library
 in cameracaptured, which was here already (`userspace/camera27`).
@@ -15,7 +17,27 @@ in cameracaptured, which was here already (`userspace/camera27`).
 | The power chip shared with the flash LED | `iokit/Kernel/arm/B2LTorch.cpp`, `b2l_s2mpb02_model.h` |
 | `/dev/hakios-camera` | `bsd/kern/b2l_hakios_dev.h` |
 | The picture, exposure, white balance and focus | `userspace/camera27/camera_isp.c`, `camera_device.c` |
-| Tests | `tests/test_camera_model.py`, `test_camera_slot.py`, `test_camera_driver.py`, `test_camera_isp.py` |
+| The picture on its way to the viewfinder | `userspace/camera27/camera_transfer.c`, `camera_transfer_check.h`, `m2m_core.h` |
+| Tests | `tests/test_camera_model.py`, `test_camera_slot.py`, `test_camera_driver.py`, `test_camera_isp.py`, `test_camera_transfer.py`, `test_metal_shown.py` |
+
+## Boots 151 and 152
+
+The front camera gave 381 and 196 frames, iOS's session ran and the pictures
+reached the preview's scaler; nothing came to the screen.
+
+| Seen | Why | Now |
+| --- | --- | --- |
+| Viewfinder black, no error from iOS | CMCapture asks for a Metal device as it builds the preview, and without one it leaves the viewfinder out and calls that a success. cameracaptured was "not shown the device" | `b2l-metal.c` shows it the device, only while it runs with the camera library (`b2l_metal=2`, as by itself) |
+| The same, one step further on | iOS holds a picture to what its scaler can enlarge, and asks Apple's scaler driver, which is not here: 0 times, so an empty rectangle | The library answers 16 for that 0 |
+| Not known yet: whether VideoToolbox's transfer into the viewfinder's surface is right on this GPU | It has no scaler block; its Metal way was never seen here | The library looks at the first results. Two that are right: iOS's way is kept. Two wrong ones or three errors: the processor makes them all, with ios-b1lte's scaler core on four threads |
+| Wide camera "no answer at 0x10" in boot 152, but not in 151 | Samsung's kernel keeps the S2MPB02's BUCK1 (1.3 V) and buck-boost on always; iOS's side left them as found. In 151 the recovery's Linux had run just before, 152 was a start from nothing (BUCK2 and the flash block at the chip's own defaults). The wide camera's cores are taken to hang on BUCK1: **an inference, not measured** | Both are put on as under Android before a camera starts, and stay on |
+| Wide camera "does not begin to stream" at the first try of boot 151, well at the second | Not known | Samsung's 23 ms after the reset instead of 3; 300 ms between two tries instead of 100; a failed start writes every supply, the pins and the clock to the log |
+| 275 of 381 frames "late" | Two things. The reader slept to a millisecond before a frame's end, and iOS lets a sleeper lie up to a millisecond longer. And a frame found ended already had its own beginning taken for the next one's, so **the frame before it was given again** | Woken 3 ms before; the DMA's pointer says whose beginning it is; two frames never have the same time |
+| 1.5 to 3.7 s from tapping to the first frame | The registers told over a bus driven by the pins, at some 120 kHz | Half a clock is 1 us instead of 2; Samsung runs these buses at 400 kHz and 1 MHz |
+
+What is no fault: "graph finished starting with error" ends in error 0, and
+FigMotionProcessingUtilities' -12780 and -12783 are of the lens's data beside each
+frame, which the callers do without.
 
 ## The four cameras
 
@@ -24,13 +46,12 @@ in cameracaptured, which was here already (`userspace/camera27`).
 | Wide | S5K2L4 | 0x20C4 | CSIS0 | 2016x1512 | everything, by ios-b1lte: frames in iOS's viewfinder, exposure, focus |
 | Telephoto | S5K3M3 | 0x30D3 | CSIS2 | 2016x1512 | that it answers with its identity (ios-b1lte); no frame |
 | Ultra-wide | S5K3P9 | 0x3109 | CSIS1 | 2304x1728 | the same |
-| Front | S5K3J1 | 0x30A1 | CSIS2 | 1824x1368 | nothing, by nobody but Samsung's kernel |
+| Front | S5K3J1 | 0x30A1 | CSIS2 | 1824x1368 | frames, here (boot 151): 30 a second, the lens motor found, no error of the link |
 
 The front one is the S5K3J1 by the phone's own device tree. Its numbers (pins,
 supplies, the order they come up in, the link's rate) are Samsung's driver's and
 the device tree's; its identity is what a Linux driver for the same chip expects,
-so a front camera that answers with another one is refused, and the log says
-which.
+and what this phone's answered. Another one is refused, and the log says which.
 
 Telephoto and front share the third link through a switch (gpg4-3). One camera
 is on at a time.
@@ -58,7 +79,8 @@ pixel, into a ring of four frames. What this tree does its own way:
 - **Pins and the power chip.** The banks are shared with the hub, Wi-Fi's power,
   the torch and Bluetooth, so they go through the one lock (`b2l_pins_rmw`). The
   S2MPB02's bus has a lock of its own now, and lets the cameras write only their
-  supplies, each at the one voltage the device tree gives it, or off.
+  supplies, each at the one voltage the device tree gives it, or off; and what
+  Samsung's kernel keeps on, BUCK1 at 1.3 V and the buck-boost, on and never off.
 
 ## The register tables
 
@@ -140,6 +162,8 @@ The step goes after the sensor hub's and before the image is padded.
 | `b2l_camera_bayer=` | the order of the colours: 0 RGGB, 1 GRBG (by itself), 2 GBRG, 3 BGGR |
 | `b2l_camera_black=` | the black level, 64 by itself |
 | `b2l_cam_ios=0` | as before: neither camera nor flashlight for iOS |
+| `cam_transfer=` | the viewfinder's transfers: 1 looked at (by itself), 0 left to iOS, 2 all made by the processor |
+| `b2l_metal_apps=-cameracaptured` | cameracaptured without the Metal device, as before: no viewfinder |
 | `cam_early=1` | the library reads the camera as soon as cameracaptured starts, as before this round |
 
 ## Colours
@@ -192,13 +216,22 @@ is colour from RAW.
    two minutes in or when Camera is opened before. Anything but 0 after `on` means
    that a restart had left a sensor under power.
 3. `clocks: bus mux ... SysMMU version ..., translates`, when Camera is opened.
-4. `wide S5K2L4 on: 2016x1512...`, with whether the lens motor was found.
+4. `BUCK1 as found 58 40: on now, and it stays on` (after a start from nothing), or
+   `on` (after the recovery), and the same of the buck-boost.
+   `wide S5K2L4 on: 2016x1512...`, with whether the lens motor was found and how
+   long it took to tell it.
 5. `frame 1 after ... ms, slot ...`, then `a cell's means`.
-6. `off (...)`: how many frames were given, how many came late, the errors of the
-   link and of the DMA.
+6. `off (...)`: how many frames were given, how many were found ended already
+   (`late`: a few), the errors of the link and of the DMA.
+
+And of the viewfinder, in cameracaptured: `M3: cameracaptured shown the device too,
+for the viewfinder`; `the scaler's greatest enlargement is 0 x 0 (no scaler here): 16
+taken`; `B2L transfer 1: ...`, with the two rectangles, the verdict (right, flat,
+turned, wrong), who made it and in how many microseconds.
 
 A start that fails says at which step (a supply, `identity ... want ...`, a table's
-entry, `no frame in a second`) and writes the link's, the PHY's and the DMA's
+entry, `no frame in a second`) and writes `did not start: supplies ...`, each
+supply's register as it reads then, and the link's, the PHY's and the DMA's
 registers (eight times in a boot at most). `TWO STARTS OR STOPS OF CAMERA N NEVER
 ENDED` means that the phone hung twice with that sensor, `A SUPPLY MAY BE LEFT ON`
 that a power chip did not take the last word.

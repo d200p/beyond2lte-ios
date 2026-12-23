@@ -33,7 +33,13 @@ static bool phone_going_off;
 static uint64_t off_at; static void (*goes_off)(void);  /* another processor begins to switch the phone off then */
 static void delay(int us) { CHECK(us >= 0 && us <= 1000, "awake for %d us at a time", us); passes((uint64_t)us * 1000); }
 static uint64_t nap;
-static int assert_wait_timeout(event_t e, int how, uint32_t n, uint32_t scale) { (void)e; (void)how; nap = (uint64_t)n * scale; return 0; }
+/* iOS lets a sleeper lie for an eighth longer, a millisecond at most, to wake several at once */
+static int assert_wait_timeout(event_t e, int how, uint32_t n, uint32_t scale)
+{
+	(void)e; (void)how; nap = (uint64_t)n * scale;
+	if (SCENE("slack")) nap += nap / 8 < 1000000 ? nap / 8 : 1000000;
+	return 0;
+}
 static int thread_block(int c)
 {
 	(void)c; CHECK(!phone_going_off, "asleep while the phone goes off");
@@ -58,8 +64,12 @@ static bool said(const char *what) { return strstr(lines, what) != NULL; }
 
 /* ---- what is on ---- */
 static uint8_t pb03[16], pb02[64];              /* the two power chips' registers */
+static bool base_on(void) { return (pb02[0x0b] & 0xc0) == 0xc0 && pb02[0x0c] == 0x90; }
+static unsigned base_writes;
 static bool rail_is(unsigned rail)
 {
+	/* the S2MPB03's outputs of 1.0 to 1.1 V are made from the other chip's BUCK1 */
+	if (rail < B2L_CAM_RAILS && !b2l_cam_rails[rail].chip && (rail == B2L_CAM_RAIL_CORE || rail == B2L_CAM_RAIL_LINK || rail == B2L_CAM_RAIL_KEEP) && !base_on()) return false;
 	if (rail == B2L_CAM_RAIL_BUCK) return (pb02[0x0d] & 0xc0) == 0xc0 && pb02[0x0e] == 0x90;
 	return (b2l_cam_rails[rail].chip ? pb02 : pb03)[b2l_cam_rails[rail].reg] == b2l_cam_rails[rail].value;
 }
@@ -72,9 +82,13 @@ static int b2l_s2mpb02_read(uint8_t reg, uint8_t *value)
 static unsigned refused;
 static int b2l_s2mpb02_write(uint8_t reg, uint8_t value)
 {
+	uint8_t ctrl = 0, volts = 0;
 	passes(500000);
-	CHECK(b2l_pb02_camera_may(reg, value, pb02[0x0d], pb02[0x0e]), "the S2MPB02's register %x gets %x", reg, value);
-	if (!b2l_pb02_camera_may(reg, value, pb02[0x0d], pb02[0x0e])) return 6;
+	const bool buck = b2l_pb02_buck_of(reg, &ctrl, &volts), may = b2l_pb02_camera_may(reg, value, buck ? pb02[ctrl] : 0, buck ? pb02[volts] : 0);
+	CHECK(may, "the S2MPB02's register %x gets %x", reg, value);
+	if (!may) return 6;
+	if (reg == 0x0b || reg == 0x0c || reg == 0x0f) base_writes++;
+	if (SCENE("base-fails") && reg == 0x0b) return 5;
 	if (SCENE("rail-fails") && reg == 0x2b && (value & 0x80)) return 5;
 	if (SCENE("rail-late") && reg == 0x2b && !(value & 0x80) && now < 60 * NSEC_PER_SEC && refused++ < 2) return 5;
 	pb02[reg] = value; return 0;
@@ -148,7 +162,8 @@ static bool device_there(const struct device *d)
 	if (d->kind == 1) return rail_is(lens_rail[d->n]) && !SCENE("no-lens");
 	return sensor_alive(&sensors[d->n]) && !((SCENE("absent") || absent) && d->n == B2L_CAM_WIDE) && !(SCENE("tele-dies") && d->n == B2L_CAM_TELE);
 }
-static uint64_t period(const struct sensor *x, uint32_t frame) { return (uint64_t)frame * x->s->line_ns; }
+/* (a sensor's clock is not the phone's: here it runs half a percent fast) */
+static uint64_t period(const struct sensor *x, uint32_t frame) { return (uint64_t)frame * x->s->line_ns / 1000 * (SCENE("fast-beat") ? 995 : 1000); }
 static void sensor_written(struct sensor *x, uint16_t reg, uint16_t value, unsigned bytes)
 {
 	if (reg == 0x0104 && value == 1 && !x->held) { x->held = true; x->told_first = x->told; }
@@ -208,7 +223,7 @@ static void supplies_first(void)
 		const struct b2l_cam_sensor *s = sensors[i].s; bool all = true;
 		for (unsigned k = 0; k < s->on_steps; k++) all = all && (s->on[k].kind != B2L_CAM_STEP_RAIL || rail_is(s->on[k].which));
 		const bool out = out_high((s->reset_block ? PERIC1 : PERIC0) + s->reset_bank, s->reset_pin);
-		CHECK(all || !out || was[i], "camera %u out of reset without its supplies", i);
+		CHECK(all || !out || was[i] || SCENE("base-fails"), "camera %u out of reset without its supplies", i);
 		was[i] = out;
 	}
 }
@@ -411,7 +426,7 @@ static void host_reg_put(uint64_t at, uint32_t v)
 }
 
 /* ---- frames ---- */
-static uint32_t frame_lines_of[4096], frame_gain_of[4096], frame_len_of[4096]; static uint64_t frame_end_of[4096]; static uint32_t last_whole, being_written_slot; static bool lost;
+static uint32_t frame_lines_of[4096], frame_gain_of[4096], frame_len_of[4096]; static uint64_t frame_end_of[4096]; static uint32_t last_whole; static bool lost;
 static void frame_edges(void)
 {
 	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) {
@@ -424,7 +439,7 @@ static void frame_edges(void)
 				if (dma_running && (hw_links[l][1] & 1) && domain_on()) {
 					dma[0x408 / 4] |= 1u << 4;
 					if (dma_frames > 0) pointer = (pointer + 1) % 4;
-					being_written_slot = pointer; dma[0x90 / 4] = 1 | pointer << 2;
+					dma[0x90 / 4] = 1 | pointer << 2;
 				}
 				continue;
 			}
@@ -547,8 +562,15 @@ static void remember(void)
 	memcpy(pb03_0, pb03, sizeof pb03); memcpy(pb02_0, pb02, sizeof pb02);
 	for (unsigned i = 0; i < BANKS; i++) { banks[i].con0 = banks[i].con; banks[i].dat0 = banks[i].dat; }
 }
+/* what Samsung's kernel has on all the time is on after a start, and stays */
+static void bases_stay(void)
+{
+	if (base_on() && (pb02[0x0f] & 0xc0) == 0xc0) { pb02_0[0x0b] |= 0xc0; pb02_0[0x0c] = 0x90; pb02_0[0x0f] |= 0xc0; }
+	if (SCENE("base-fails")) { pb02_0[0x0c] = 0x90; pb02_0[0x0f] |= 0xc0; }
+}
 static void as_before(const char *when)
 {
+	bases_stay();
 	if (SCENE("domain-stays") || SCENE("domain-stuck")) pmu0[0x2500 / 4] = pmu0[0x2504 / 4] = 1;  /* found off, and it will not go off again */
 	CHECK(!memcmp(top0, hw_cmu_top, sizeof top0), "%s: CMU_TOP is not as it was found", when);
 	CHECK(!memcmp(pmu0, hw_pmu, sizeof pmu0), "%s: the PMU: the domain is %s, as found %s", when, hw_pmu[0x2504 / 4] & 1 ? "on" : "off", pmu0[0x2504 / 4] & 1 ? "on" : "off");
@@ -572,6 +594,7 @@ static void as_before(const char *when)
 
 /* ---- the reader ---- */
 static uint8_t picture[120 + 2880 * 1728]; static struct frame_header head; static uint32_t frame_seen, said_late; static bool steady;
+static uint64_t time_seen;
 static int look(size_t bytes)
 {
 	struct uio u = { (char *)picture, (long long)bytes, 0 }; const uint64_t from = now; memset(&head, 0, sizeof head);
@@ -602,6 +625,7 @@ static void whole_frame(uint32_t sensor, uint32_t given_as)
 	CHECK(right, "frame %u says %u lines, gain %u, of %u; it had %u, %u, %u", n, head.exposure_lines, head.gain, head.frame_lines, frame_lines_of[n % 4096], frame_gain_of[n % 4096], frame_len_of[n % 4096]);
 	const long long off = (long long)head.time - (long long)frame_end_of[n % 4096], one = (long long)head.frame_lines * s->line_ns;
 	CHECK(off > (steady ? -1000000 : -one) && off < (steady || SCENE("whole") ? 0 : one) + 3000000, "the frame's time is %lld us off", off / 1000);
+	CHECK(head.time > time_seen && head.time <= now, "two frames of one time (%llu)", (unsigned long long)head.time); time_seen = head.time;
 	frame_seen = n;
 }
 static void sensor_right(uint32_t sensor)
@@ -628,6 +652,9 @@ int main(int argc, char **argv)
 	memcpy(pb03, (const uint8_t[16]){ 0x11, 0, 0, 0x1c, 0x20, 0x2c, 0x1a, 0x18, 0x28 }, 16);
 	for (unsigned r = 0x20; r <= 0x2d; r++) pb02[r] = b2l_pb02_ldo_value((uint8_t)r) & 0x7f;
 	pb02[0x0d] = 0x15; pb02[0x0e] = 0x50; pb02[0x2e] = 0x99;
+	pb02[0x0b] = 0x58; pb02[0x0c] = 0x40; pb02[0x0f] = 0x58; pb02[0x10] = 0x2a;     /* a phone that comes from nothing: both half on, one too low */
+	if (SCENE("base-on")) { pb02[0x0b] = 0xd8; pb02[0x0c] = 0x90; pb02[0x0f] = 0xd8; }      /* one that ran the recovery before */
+	if (SCENE("base-other")) { pb02[0x0b] = 0xd8; pb02[0x10] = 0x71; }
 	hw_pmu[0x1e04 / 4] = !SCENE("panel-off");
 	hw_pmu[0x2504 / 4] = hw_pmu[0x2500 / 4] = !SCENE("domain-off") && !SCENE("domain-dead") && !SCENE("monitor-refuses") && !SCENE("domain-stays") && !SCENE("domain-stuck") && !SCENE("refused-stuck");
 	hw_cmu_top[0x1094 / 4] = 3; hw_cmu_top[0x1884 / 4] = 15; hw_cmu_top[0x20a0 / 4] = 0x100000; hw_cmu_top[0x1010 / 4] = 1; hw_cmu_top[0x180c / 4] = 7; hw_cmu_top[0x3008 / 4] = 4; hw_cmu_top[0x2028 / 4] = 0x8000;
@@ -650,6 +677,7 @@ int main(int argc, char **argv)
 		pb02[0x0d] |= 0xc0; pb02[0x0e] = 0x90; pb02_0[0x0e] = 0x90;
 		for (unsigned i = 0; i < B2L_CAM_RAILS; i++) (b2l_cam_rails[i].chip ? pb02_0 : pb03_0)[b2l_cam_rails[i].reg] = (b2l_cam_rails[i].chip ? pb02 : pb03)[b2l_cam_rails[i].reg] & 0x7f;
 	}
+	if (SCENE("left-on") || SCENE("left-on-idle") || SCENE("rail-late")) { pb02[0x0b] = pb02_0[0x0b] = 0xd8; pb02[0x0c] = pb02_0[0x0c] = 0x90; }
 	if (SCENE("rail-other")) { pb03[5] = 0xb0; remember(); }
 	if (SCENE("buck-half")) { pb02[0x0d] = 0x55; }          /* off in the end: 0x15 */
 	if (SCENE("buck-other")) { pb02[0x0d] = 0xd5; remember(); }
@@ -675,7 +703,7 @@ int main(int argc, char **argv)
 	CHECK(nblocks == 0 && nhistory == 0 && behind_the_domain == 0, "something was touched while iOS starts");
 	CHECK(look(100) == EINVAL, "a buffer smaller than the header");
 
-	if (SCENE("whole") || SCENE("domain-off") || SCENE("domain-stays") || SCENE("domain-stuck") || SCENE("left-on") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("other-slot") || SCENE("no-lens")) {
+	if (SCENE("whole") || SCENE("domain-off") || SCENE("domain-stays") || SCENE("domain-stuck") || SCENE("left-on") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("other-slot") || SCENE("no-lens") || SCENE("slack") || SCENE("base-on")) {
 		CHECK(look(120) == 0 && head.width == 2016 && head.lenses == 0x16, "the first header (lenses %x)", head.lenses);
 		sensor_right(B2L_CAM_WIDE);
 		frame_seen = 0;
@@ -697,6 +725,9 @@ int main(int argc, char **argv)
 		}
 		CHECK(b2l_camera_command(2, 0, 0, 0) == ENOTSUP, "a kept picture");
 		{ const uint64_t from = now; const uint32_t n = frame_seen; steady = true; for (unsigned i = 0; i < 30; i++) whole_frame(1, 1); steady = false; CHECK(frame_seen - n == 30 && now - from < 30 * 34000000ull, "30 frames in %llu ms, %u passed over", (unsigned long long)((now - from) / 1000000), frame_seen - n - 30); }
+		/* a reader that is in time finds each frame's end itself */
+		CHECK(cam.late <= 2, "%u of %llu frames late", cam.late, (unsigned long long)cam.sequence);
+		CHECK(SCENE("base-on") ? base_writes == 0 && said("BUCK1 as found d8 90: on\n") : SCENE("left-on") || (base_writes == 3 && said("BUCK1 as found 58 40: on now") && said("the buck-boost as found 58 2a: on now")), "%u writes to what is always on", base_writes);
 		/* a slow reader: the newest frame each time, never one that is being written */
 		if (!SCENE("whole")) for (unsigned i = 0; i < 6; i++) { idle(70 + 13 * i); whole_frame(1, 1); }
 		{ struct uio u = { (char *)picture, 120 + 2520 * 10 + 7, 0 }; CHECK(b2l_camera_read(&u) == 0 && u.left == 0, "a short buffer"); }
@@ -744,6 +775,8 @@ int main(int argc, char **argv)
 		CHECK(!strcmp(history, "1S1N1S1N1S1N"), "the marks %s", history);
 		CHECK(said("it has failed, not again in this boot"), "tried without end");
 		CHECK(!SCENE("sysmmu-refuses") || dma_frames == 0, "frames without a SysMMU");
+		CHECK(!SCENE("absent") || (said("did not start: supplies (chip:register=value) 0:06=9a 0:08=a8 0:07=98 0:03=9c 1:2b=ec 0:05=ac 0:04=a0; the S2MPB03's status 00 00; BUCK1 d8 90, buck-boost d8 2a\n") &&
+		    said("did not start: reset pin 1, reads 1; clock pin 2, mux 00000000 divider 00000000 gate 00308000 00000007; the bus reads 1 1; the lens motor: answered\n")), "a sensor that does not answer, and nothing said of what it lives on");
 		b2l_camera_close(); as_before("closed");
 		if (SCENE("absent")) { CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == 0 && head.lenses == 0x14, "the front camera pays for the wide one (%x)", head.lenses); b2l_camera_close(); as_before("the front one closed"); }
 	} else if (SCENE("panel-off") || SCENE("no-chip")) {
@@ -779,6 +812,24 @@ int main(int argc, char **argv)
 	} else if (SCENE("buck-other")) {
 		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == EAGAIN && look(120) == EAGAIN && look(120) == EIO, "BUCK2 at a voltage of its own"); b2l_camera_close(); as_before("closed");
 		CHECK(look(120) == 0, "the wide camera, which has nothing of it"); b2l_camera_close(); as_before("the wide one closed");
+	} else if (SCENE("base-other")) {
+		/* BUCK1 on at a voltage of nobody's: 1.3 V, as Samsung's kernel makes it; the buck-boost above what it may be: left off */
+		CHECK(look(120) == 0 && base_on() && base_writes == 1 && said("BUCK1 as found d8 40: on now") && said("the buck-boost as found 58 71: NOT ON"), "a frame, %u writes", base_writes);
+		pb02_0[0x0c] = 0x90; b2l_camera_close(); as_before("closed");
+	} else if (SCENE("base-fails")) {
+		for (unsigned i = 0; i < 3; i++) { CHECK(look(120) == (i < 2 ? EAGAIN : EIO), "the wide camera without BUCK1"); as_before("after a failure"); }
+		CHECK(said("BUCK1 as found 58 40: NOT ON") && said("BUCK1 58 90"), "not said");
+		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == 0, "the front camera, which has nothing of it"); b2l_camera_close(); as_before("the front one closed");
+	} else if (SCENE("round")) {
+		/* a reader that stays away for so long that the DMA is where it was: never the frame that is being written */
+		CHECK(look(120) == 0, "a frame"); frame_seen = 0;
+		for (unsigned i = 0; i < 90; i++) { passes(100000000 + i * 1700000); whole_frame(1, 1); }
+		b2l_camera_close(); as_before("closed");
+	} else if (SCENE("fast-beat")) {
+		/* the reader comes just after a frame's end, by the sensor's clock, which is not ours: never one time for two frames */
+		CHECK(look(120) == 0, "a frame"); frame_seen = 0;
+		for (unsigned i = 0; i < 120; i++) { passes(31500000 + i % 40 * 25000); whole_frame(1, 1); }
+		CHECK(cam.late > 5, "%u late: nothing was tried", cam.late); b2l_camera_close(); as_before("closed");
 	} else if (SCENE("black")) {
 		CHECK(look(120) == 0, "a frame"); frame_seen = 0; whole_frame(1, 1); CHECK(said("black 80; exposure"), "the log says another black level than the frames"); b2l_camera_close();
 	} else if (SCENE("slow-copy")) {
@@ -821,6 +872,7 @@ int main(int argc, char **argv)
 	} else if (SCENE("goes-off")) {
 		CHECK(look(120) == 0, "a frame"); phone_going_off = true; const unsigned marks = nhistory; const uint64_t from = now;
 		b2l_camera_quiesce(); CHECK(now - from < 600 * NSEC_PER_MSEC && nhistory == marks, "%llu ms", (unsigned long long)((now - from) / 1000000));
+		bases_stay();
 		CHECK(!memcmp(pmu0, hw_pmu, sizeof pmu0) && !memcmp(pb03_0, pb03, sizeof pb03) && !memcmp(pb02_0, pb02, sizeof pb02) && !dma_running, "a camera on in a phone that is off");
 		{ const unsigned spoken = buses[0].messages, behind = behind_the_domain; CHECK(look(120) == EIO && buses[0].messages == spoken && behind_the_domain == behind, "switched on again"); }
 	} else if (SCENE("goes-off-busy")) {

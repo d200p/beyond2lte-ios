@@ -213,12 +213,11 @@ B2LTorch::cameraRead(uint8_t reg, uint8_t *value)
 IOReturn
 B2LTorch::cameraWrite(uint8_t reg, uint8_t value)
 {
-	uint8_t ctrl = 0, volts = 0, back = 0;
+	uint8_t ctrlAt = 0, voltsAt = 0, ctrl = 0, volts = 0, back = 0;
 	IOReturn result = kIOReturnIOError;
 	if (!busUp || !b2l_pb02_camera_reads(reg)) return kIOReturnNotPermitted;
 	if (!lockBus()) return kIOReturnTimeout;
-	if ((reg != B2L_PB02_BUCK2_CTRL && reg != B2L_PB02_BUCK2_VOLTS) ||
-	    (fetch(B2L_PB02_BUCK2_CTRL, &ctrl) && fetch(B2L_PB02_BUCK2_VOLTS, &volts))) {
+	if (!b2l_pb02_buck_of(reg, &ctrlAt, &voltsAt) || (fetch(ctrlAt, &ctrl) && fetch(voltsAt, &volts))) {
 		result = !b2l_pb02_camera_may(reg, value, ctrl, volts) ? kIOReturnNotPermitted :
 		    store(reg, value, &back) ? kIOReturnSuccess : kIOReturnIOError;
 	}

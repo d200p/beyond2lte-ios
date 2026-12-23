@@ -17,6 +17,15 @@
  * stay "not available", which is the truth: they are the coprocessor's work. The altimeter's relative height is not: the
  * program works it out from the barometer.
  *
+ * locationd's word has one bit, 1: the object it talks to the coprocessor through is made. It wants it wherever there is
+ * a barometer: most of its code uses the object without looking whether it is there. With 0 it fell four times in a row,
+ * in both boots of round 144 (151 and 152): somebody asked for the absolute height, CLBarometerCalibration
+ * registerClient:forNotification: reached for the object, null, and after four quick starts the kernel left locationd
+ * without the library, so without a heading. The object alone promises nothing: no service of a coprocessor is found, what
+ * is asked of it fails and is logged ("Failed to configure motion coprocessor"), and nothing is ever heard from it. That
+ * is how the locationd without the library lived through the same two boots, that same request served. The apps' word
+ * stays 0: it is there that a program is told what it can have.
+ *
  * Each of the three images keeps each answer in a variable beside a dispatch_once token. Both are written here, before
  * anybody asked, when the image is loaded; then its own code finds the answer already there. Only for the very images
  * these addresses were read in (24B156, by UUID), only in memory the image itself writes to, only while both are still
@@ -43,6 +52,7 @@
 
 #define B2L_MOTION_TYPE 0x20u           /* its set of sensors: HID accelerometer, gyroscope, compass, barometer */
 #define B2L_MOTION_ABILITIES 0u         /* the word of abilities: none of the motion coprocessor's */
+#define B2L_MOTION_OBJECT 0x2u          /* and locationd's: none either, but the object they are asked of is made */
 #define B2L_MOTION_APPS 0x100           /* kern.b2l_sensors, beside the sensors in bits 0 to 3 */
 #define B2L_MOTION_LOCATIOND 0x200
 #define B2L_MOTION_PROVIDERS 0xffffffffu /* in the table: motion_providers, below */
@@ -67,7 +77,7 @@ static const struct motion_image motion_images[] = {
 	{ "CoreLocation", 0x1a7b82000, { 0xb3, 0xfb, 0x74, 0x82, 0x6f, 0xa8, 0x3c, 0x0b, 0x9a, 0x02, 0x59, 0x1b, 0xaa, 0xdb, 0x87, 0xaa },
 	    2, { { 0x1edf2a090, 0x1edf2a098, 8, B2L_MOTION_ABILITIES }, { 0x1edf2a018, 0x1edf2a000, 4, B2L_MOTION_TYPE } } },
 	{ "locationd", 0x100000000, { 0x41, 0xb9, 0x46, 0xf0, 0xa9, 0x84, 0x3d, 0x21, 0xbc, 0x0e, 0xc9, 0x43, 0xa4, 0x04, 0x6f, 0xf7 },
-	    3, { { 0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_PROVIDERS }, { 0x1025c10d0, 0x1025c10d8, 8, B2L_MOTION_ABILITIES },
+	    3, { { 0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_PROVIDERS }, { 0x1025c10d0, 0x1025c10d8, 8, B2L_MOTION_OBJECT },
 	    { 0x1025c1118, 0x1025c1110, 4, B2L_MOTION_TYPE } } },
 };
 #define MOTION_IMAGES (sizeof(motion_images) / sizeof(motion_images[0]))

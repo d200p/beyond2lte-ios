@@ -44,6 +44,10 @@ void scioncam_single_frame_stills(void);
    attachments, which its colour space check wants (camera_colour.c) */
 void scioncam_colour_info(void);
 
+/* cameracaptured, always (not the trace): the viewfinder's transfers looked at, and made by the processor where iOS's own
+   way does not make them (S10 port, camera_transfer.c) */
+void scioncam_transfer(void);
+
 /* SpringBoard, with the trace: wrap FBSDisplayLayoutPublisher's element, backlight, suppression and flush methods
    (camera_sbtrace.c) */
 void scioncam_trace_layout_publisher(void);

@@ -73,4 +73,5 @@ Samsung's and Broadcom's: it is not here, and the scripts that put it into an
 image run on the owner's computer.
 
 Not taken from ios-b1lte: its Wi-Fi driver and its display code (other
-licences), its scaler driver, and any of its prebuilt payloads.
+licences), its scaler driver (but the arithmetic beside it, `b2l_m2m_core.h`,
+MIT-0, is `userspace/camera27/m2m_core.h`), and any of its prebuilt payloads.

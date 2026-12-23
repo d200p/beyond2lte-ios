@@ -29,7 +29,8 @@ driver = driver.replace('#include "b2l_mfc.h"\n', "")
 SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-stays", "domain-stuck", "refused-stuck", "left-on", "left-on-idle", "rail-late", "buck-half",
           "buck-other", "no-lens", "other-slot", "tried-once", "other-kernel", "tried-twice", "empty", "damaged", "off", "absent", "wrong-id", "held",
           "rail-other", "rail-fails", "sysmmu-refuses", "no-frames", "domain-dead", "monitor-refuses", "no-memory", "panel-off", "no-chip", "tele-dies",
-          "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting"]
+          "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting", "slack", "fast-beat",
+          "round", "base-on", "base-other", "base-fails"]
 MUTANTS = [
     ("sensors while iOS starts", "whole", "if (now_ns() - made_at < START_AFTER_MS * NSEC_PER_MSEC) {", "if (now_ns() - made_at < 0 * START_AFTER_MS) {"),
     ("a frame not taken out of the caches", "whole", "\tb2l_mfc_out(frame, B2L_CAM_FRAME(s));", "\t//"),
@@ -82,6 +83,15 @@ MUTANTS = [
     ("a start that goes on as the phone goes off", "goes-off-starting", "\tif (halting && us > AWAKE_MOST_US) {", "\tif (us > AWAKE_MOST_US && false) {"),
     ("a phone that waits for its camera", "goes-off-busy", "for (unsigned ms = 0; ms < LOCK_WAIT_MS; ms++) {", "for (unsigned ms = 0; ms < 5 * LOCK_WAIT_MS; ms++) {"),
     ("a damaged table sent", "damaged", "if (digest[i] != b2l_cam_slot_image.sha256[i]) {", "if (digest[0] != digest[0] + 0 * i) {"),
+    ("what the phone keeps on not switched on", "whole", "\tbases_up();\n", ""),
+    ("BUCK1 on before its voltage", "whole", "\t\tif (!told) {\n\t\t\tok = chip_put(1, b->volts, b->want);\n\t\t}\n", ""),
+    ("the buck-boost on at any voltage", "base-other", "ok = (told ? volts : b->want) <= b->most && chip_put(", "ok = chip_put("),
+    ("a sleeper woken at the frame's end", "slack", "#define FRAME_EARLY_US          3000u", "#define FRAME_EARLY_US          1000u"),
+    ("the last frame given again", "fast-beat", "b2l_cam_next_began((after & DMA_FRAME_BEGAN) != 0, pointer, cam.last, lately);", "(after & DMA_FRAME_BEGAN) != 0;"),
+    ("a frame whose end was waited for called late", "slack", "\t\twaited = true;\n", ""),
+    ("a frame reckoned by a pointer that has been round", "round", "const bool lately = now < cam.ended_at + 3 * frame,", "const bool lately = true,"),
+    ("one time for two frames", "fast-beat", "cam.ended_at = b2l_cam_beat(cam.ended_at, now, frame);", "cam.ended_at += now > cam.ended_at ? (now - cam.ended_at) / frame * frame : 0;"),
+    ("nothing said of what a dead sensor lives on", "absent", "\t\texplain_power(\"did not start\");\n", ""),
     ("an app given the camera", "whole", "\t\treturn EPERM;\n", ""),
 ]
 

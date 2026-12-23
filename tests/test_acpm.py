@@ -6,8 +6,11 @@ including replies that arrive out of order, and too late. Layouts come from the 
 9820 kernel; real behaviour is judged on the device by the clock it reaches.
 """
 from pathlib import Path
-import subprocess, tempfile
+import re, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
+DRIVER = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LMali.cpp').read_text(encoding='utf-8')
+# the marks as the driver has them
+MARKS = {n: re.search(r'(?m)^#define B2L_CPU_%s +(\d+)\b' % n, DRIVER)[1] for n in ('LOAD_UP', 'LOAD_DOWN', 'QUIET_POLLS', 'ONE_UP', 'ONE_DOWN', 'ONE_QUIET', 'POLL_MS')}
 TEST = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -95,6 +98,30 @@ int main(void) {
  b2l_acpm_load_step(&load, 8, 15, 8, 3); assert(load.boosted && load.quiet == 0);
  for (int n = 0; n < 2; n++) { b2l_acpm_load_step(&load, 0, 15, 8, 3); assert(load.boosted); }
  b2l_acpm_load_step(&load, 0, 15, 8, 3); assert(!load.boosted);
+ /* Round 145, a look every 100 ms. Bursts of 200 ms, one every 2.4 s with next to nothing between them, as with CarPlay
+  * trying again and again (boot 152): the clocks come down in between. What draws without a finger keeps them up, by the
+  * whole phone's load or by one CPU's; and when it ends they are down a second later. */
+ {
+  struct b2l_acpm_load all = { 0, 0 }, cpu = { 0, 0 };
+  int up = 0;
+  assert(POLL_MS == 100);
+  for (int n = 0; n < 2400; n++) {
+   const int burst = n % 24 < 2;
+   b2l_acpm_load_step(&all, burst ? 30 : 3, LOAD_UP, LOAD_DOWN, QUIET_POLLS);
+   b2l_acpm_load_step(&cpu, burst ? 100 : 15, ONE_UP, ONE_DOWN, ONE_QUIET);
+   up += all.boosted || cpu.boosted;
+  }
+  assert(up >= 200 && up <= 1200);
+  for (int one = 0; one < 2; one++) {
+   for (int n = 0; n < 600; n++) {
+    b2l_acpm_load_step(&all, n == 0 ? 30 : one ? 5 : 9, LOAD_UP, LOAD_DOWN, QUIET_POLLS);
+    b2l_acpm_load_step(&cpu, n == 0 ? 100 : one ? 45 : 30, ONE_UP, ONE_DOWN, ONE_QUIET);
+    assert(all.boosted || cpu.boosted);
+   }
+   for (int n = 0; n < 10; n++) { b2l_acpm_load_step(&all, 1, LOAD_UP, LOAD_DOWN, QUIET_POLLS); b2l_acpm_load_step(&cpu, 5, ONE_UP, ONE_DOWN, ONE_QUIET); }
+   assert(!all.boosted && !cpu.boosted);
+  }
+ }
  /* Round 124: the busiest CPU of a cluster; one with no ticks counts for nothing. */
  uint64_t b0[8] = { 0 }, i0[8] = { 0 }, b1[8] = { 1, 2, 3, 0, 5, 1, 9, 0 }, i1[8] = { 9, 8, 7, 0, 5, 9, 1, 10 };
  assert(b2l_acpm_busiest(b0, i0, b1, i1, 8, 0x0f) == 30 && b2l_acpm_busiest(b0, i0, b1, i1, 8, 0x30) == 50);
@@ -158,7 +185,7 @@ with tempfile.TemporaryDirectory() as tmp:
     src.write_text(TEST)
     exe = Path(tmp) / 'acpm_test'
     subprocess.run(['clang', '-std=gnu11', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-variable', '-fsanitize=address,undefined',
-                    '-I', str(ROOT / 'xnu-overlay/iokit/Kernel/arm'), str(src), '-o', str(exe)], check=True)
+                    *(f'-D{n}={v}' for n, v in MARKS.items()), '-I', str(ROOT / 'xnu-overlay/iokit/Kernel/arm'), str(src), '-o', str(exe)], check=True)
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0 and run.stdout.strip() == 'PASS', run.stdout + run.stderr[-1500:]
 print('acpm tests passed')

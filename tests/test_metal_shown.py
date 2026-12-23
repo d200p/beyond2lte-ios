@@ -4,7 +4,8 @@
 
 Compiles userspace/b2l-metal.c's shown_to_this_process() and named_on_the_console() as they are, with the program's
 name and the boot arguments given here. PosterBoard ended on the nil it got the first time a wallpaper was chosen, and
-saw the device only from its next start.
+saw the device only from its next start. Boot 151: cameracaptured laid out no viewfinder on the nil it got; it sees the
+device while the camera library is in it.
 """
 from pathlib import Path
 import shlex
@@ -42,6 +43,13 @@ static bool boot_arg(const char *name, char *value, size_t bytes)
 	return console != NULL && snprintf(value, bytes, "%s", console) > 0;
 }
 static int backboardd_starts_before(void) { return 0; }
+static bool camera_library;
+#define RTLD_DEFAULT NULL
+static void *dlsym(void *where, const char *symbol)
+{
+	assert(where == RTLD_DEFAULT && strcmp(symbol, "hakios_camera_say") == 0);
+	return camera_library ? &camera_library : NULL;
+}
 #define say(...) ((void)snprintf(line, sizeof(line), __VA_ARGS__))
 static char line[256];
 NAMED
@@ -67,6 +75,11 @@ main(void)
 	/* and the console can still take it away */
 	assert(!shown("PosterBoard", "-PosterBoard", 2) && shown("PosterBoard", "-PosterBoar", 2));
 	assert(strstr(line, "for the wallpaper") != NULL);
+	/* the camera's: with its library only, and as the console says */
+	assert(!shown("cameracaptured", NULL, 2));
+	camera_library = true;
+	assert(shown("cameracaptured", NULL, 2) && strstr(line, "for the viewfinder") != NULL);
+	assert(!shown("cameracaptured", NULL, 1) && !shown("cameracaptured", "-cameracaptured", 2) && !shown("Camera", NULL, 2));
 	puts("shown the device: ok");
 	return 0;
 }

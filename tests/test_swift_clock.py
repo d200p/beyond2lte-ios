@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""scripts/fix-swift-clock.py: run the sums, before and after, instruction by instruction."""
+"""scripts/fix-swift-clock.py: run Swift's sums, before and after, instruction by instruction; AVFAudio's two numbers;
+and the whole script on a made-up cache."""
 import importlib.util
 import os
 import random
 import struct
+import subprocess
+import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location('clock', os.path.join(HERE, '..', 'scripts', 'fix-swift-clock.py'))
@@ -42,6 +46,28 @@ def run(words, ns):
     return x[21]
 
 
+def voice_memos(seconds):
+    """Boot 151, 446 s after the start: does the application keep a buffer of 4096 frames that has ended 0.5 s ago?"""
+    ticks = 446 * 26_000_000
+    return ticks * seconds + 4096 / 48000 <= 446 + 4096 / 48000 + 0.5
+
+
+def cache(folder, swift, audio):
+    """A cache of one file with the two images, at the places its tables say."""
+    path, start = os.path.join(folder, 'dyld_shared_cache_arm64e'), 0x180000000
+    head = bytearray(0x8000)
+    head[:8] = b'dyld_v1 '
+    struct.pack_into('<II', head, 0x10, 0x200, 1)
+    struct.pack_into('<QQQII', head, 0x200, start, 0x10000, 0, 5, 5)
+    struct.pack_into('<II', head, 0x1C0, 0x300, 2)
+    for i, (image, at) in enumerate(((clock.IMAGE, 0x8000), (clock.AUDIO, 0xC000))):
+        struct.pack_into('<QQQII', head, 0x300 + 32 * i, start + at, 0, 0, 0x400 + 0x80 * i, 0)
+        head[0x400 + 0x80 * i:0x400 + 0x80 * i + len(image)] = image
+    with open(path, 'wb') as f:
+        f.write(bytes(head) + swift.ljust(0x4000, b'\0') + audio.ljust(0x4000, b'\0'))
+    return path
+
+
 def main():
     (low_old, low_new), (high_old, high_new) = clock.shapes()
     assert len(low_old) == len(low_new) and len(high_old) == len(high_new)
@@ -68,7 +94,35 @@ def main():
     for at, old, new, _ in found:
         image = image[:at] + pack(new) + image[at + 4 * len(new):]
     assert [p[3] for p in clock.places(image)] == ['new', 'new']
-    print('swift clock: ok')
+
+    # AVFAudio
+    old, new = struct.unpack('<2d', pack(clock.pair(24_000_000))), struct.unpack('<2d', pack(clock.pair(26_000_000)))
+    assert old == (1 / 24e6, 24e6) and new == (1 / 26e6, 26e6)
+    assert not voice_memos(old[0]) and voice_memos(new[0])
+    assert abs(26_000_000 * 3600 * new[0] - 3600) < 1e-9 and round(3600 * new[1]) == 26_000_000 * 3600
+    numbers = struct.pack('<3d', 1e7, 0.01, 0.02) + pack(clock.pair(24_000_000)) + struct.pack('<2d', 0.333, 0.1)
+    assert [(p[0], p[3]) for p in clock.audio_places(numbers)] == [(24, 'old')]
+    assert clock.audio_places(numbers + struct.pack('<d', 24e6)) == []          # one more, alone: not the known library
+    assert clock.audio_places(b'\0' * 4 + numbers) == []                        # not where a number can be
+
+    script = os.path.join(HERE, '..', 'scripts', 'fix-swift-clock.py')
+    swift = pack([clock.NOP] * 5 + high_old + [0xD65F03C0] * 3 + low_old + [0xD65F03C0])
+    with tempfile.TemporaryDirectory() as folder:
+        path = cache(folder, swift, numbers)
+        before = open(path, 'rb').read()
+        say = lambda *a: subprocess.run([sys.executable, script, folder, *a], capture_output=True, text=True)  # noqa: E731
+        r = say('--check')
+        assert r.returncode == 0 and r.stdout.count('24 MHz') == 3 and open(path, 'rb').read() == before, r
+        assert say().stdout.endswith('done\n') and say('--check').stdout.count('26 MHz') == 3
+        after = open(path, 'rb').read()
+        differ = [i for i in range(len(before)) if before[i] != after[i]]
+        assert len(before) == len(after) and all(0x8000 <= i < 0x8000 + len(swift) or 0xC018 <= i < 0xC028 for i in differ)
+        assert say('--undo').returncode == 0 and open(path, 'rb').read() == before
+        # one of the two is not the library known: neither is written
+        path = cache(folder, swift, numbers + numbers)
+        before = open(path, 'rb').read()
+        assert say().returncode != 0 and open(path, 'rb').read() == before
+    print('swift and audio clock: ok')
 
 
 if __name__ == '__main__':
