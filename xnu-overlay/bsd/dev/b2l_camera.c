@@ -41,7 +41,6 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
-#include <libkern/version.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>

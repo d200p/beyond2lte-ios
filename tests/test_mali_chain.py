@@ -50,7 +50,9 @@ struct IOLock { int held; };
 enum { THREAD_AWAKENED, THREAD_TIMED_OUT, THREAD_UNINT };
 #define THREAD_CONTINUE_NULL    NULL
 #define NSEC_PER_USEC           1000ull
+#ifndef __unused                /* macOS has it */
 #define __unused                __attribute__((unused))
+#endif
 #define __builtin_arm_dsb(x)    ((void)0)
 #define b2l_diag_record(...)    ((void)snprintf(said, sizeof(said), __VA_ARGS__))
 static char said[400];

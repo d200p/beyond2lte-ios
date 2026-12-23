@@ -2,7 +2,6 @@
 /* S10 port, round 144: the mark of a try, see b2l_try.h. The file has the form of the video block's. */
 #ifdef ARM64_BOARD_CONFIG_B2L
 #include <libkern/libkern.h>
-#include <libkern/version.h>
 #include <string.h>
 #include <sys/fcntl.h>
 #include <sys/kauth.h>

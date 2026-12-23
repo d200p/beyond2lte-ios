@@ -44,6 +44,7 @@ src = r"""#include <assert.h>
 typedef long time_t;
 struct time_left { time_t tv_sec; long tv_nsec; };
 #define timespec time_left
+#define pthread_cond_timedwait_relative_np wait_relative       /* macOS has the real one */
 struct growing { void *at; unsigned count, room; };
 struct cmdbuf_state { bool committed, over, handled; struct growing completed; };
 typedef struct cmdbuf_state *id;

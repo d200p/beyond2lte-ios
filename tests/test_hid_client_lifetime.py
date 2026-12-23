@@ -26,7 +26,9 @@ body = r'''
 #include <cstdint>
 #include <vector>
 #define APPLE_KEXT_OVERRIDE override
+#ifndef __unused          /* macOS has it */
 #define __unused __attribute__((unused))
+#endif
 #define IOLog(...) ((void)0)
 #define OSDeclareDefaultStructors(c)
 #define OSDefineMetaClassAndStructors(c, p)
