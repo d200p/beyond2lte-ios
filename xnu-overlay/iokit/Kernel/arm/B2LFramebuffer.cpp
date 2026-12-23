@@ -730,7 +730,7 @@ b2l_fb_pace_snapshot(uint64_t out[6])
  * the moving pictures' drawing, GPU time and chains, and the worst late one (b2l_pace_pack).
  */
 static int b2l_fb_pace_pid;
-static uint64_t b2l_fb_drawing_from, b2l_fb_drawing_gpu, b2l_fb_drawing_chains;        /* since the last swap */
+static uint64_t b2l_fb_drawing_asked, b2l_fb_drawing_from, b2l_fb_drawing_gpu, b2l_fb_drawing_chains;  /* since the last swap */
 static uint64_t b2l_fb_late[2 * B2L_PACE_CAUSES], b2l_fb_drawn[3], b2l_fb_late_worst;
 extern "C" void
 b2l_fb_pace_queued(int pid, uint64_t now_ns)
@@ -749,10 +749,20 @@ b2l_fb_pace_ran(int pid, uint64_t ran_ns)
 		__atomic_fetch_add(&b2l_fb_drawing_gpu, ran_ns, __ATOMIC_RELAXED);
 	}
 }
+/* SwapWait: the page of the next picture is asked for. The first time since the last swap counts. */
+extern "C" void
+b2l_fb_pace_asked(int pid, uint64_t now_ns)
+{
+	uint64_t none = 0;
+	if (pid != 0 && pid == __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED)) {
+		(void)__atomic_compare_exchange_n(&b2l_fb_drawing_asked, &none, now_ns, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+	}
+}
 static void
 b2l_fb_pace_drawn(uint64_t now_ns, uint64_t gap_ns, unsigned pace)
 {
-	const uint64_t from = __atomic_exchange_n(&b2l_fb_drawing_from, 0, __ATOMIC_RELAXED);
+	const uint64_t asked = __atomic_exchange_n(&b2l_fb_drawing_asked, 0, __ATOMIC_RELAXED);
+	const uint64_t from = b2l_pace_began(asked, __atomic_exchange_n(&b2l_fb_drawing_from, 0, __ATOMIC_RELAXED));
 	const uint64_t gpu = __atomic_exchange_n(&b2l_fb_drawing_gpu, 0, __ATOMIC_RELAXED);
 	const uint64_t chains = __atomic_exchange_n(&b2l_fb_drawing_chains, 0, __ATOMIC_RELAXED);
 	const uint64_t drawing = from != 0 && now_ns > from ? now_ns - from : 0;
@@ -2909,6 +2919,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		break;
 	case kB2LFBSwapWait:            /* the swap's ID, flags, 0 (24B156's kern_SwapWait) */
+		b2l_fb_pace_asked(proc_selfpid(), b2l_fb_now_ns());
 		fFB->waitSwap(args->scalarInputCount >= 1 && args->scalarInput != NULL ? (uint32_t)args->scalarInput[0] : 0);
 		break;
 	case B2L_FB_SEL_DISPLAY_POWER:

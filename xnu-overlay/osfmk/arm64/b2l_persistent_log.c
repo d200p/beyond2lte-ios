@@ -853,7 +853,7 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             uint64_t late[11];b2l_fb_pace_causes(pace,late);
             if(pace[4]>=500)b2l_early_trace("B2L FRAMES: of the late ones %llu were begun late (%llu ms), %llu waited for the GPU (%llu ms) and %llu for the processor (%llu ms); without those begun late %llu.%llu pictures a second\n",
                 late[0],late[3],late[1],late[4],late[2],late[5],late[6]/10,late[6]%10);
-            if(pace[4]>=500)b2l_early_trace("B2L FRAMES: a picture took %llu us from its first job chain to SwapEnd, the GPU at work for %llu of them, %llu.%llu chains; the worst of the late: %llu ms after the last, %llu ms of drawing, the GPU %llu, %llu chains\n",
+            if(pace[4]>=500)b2l_early_trace("B2L FRAMES: a picture took %llu us from asking for its page to SwapEnd, the GPU at work for %llu of them, %llu.%llu chains; the worst of the late: %llu ms after the last, %llu ms of drawing, the GPU %llu, %llu chains\n",
                 late[7],late[8],late[9]/10,late[9]%10,late[10]>>48,late[10]>>32&0xffff,late[10]>>16&0xffff,late[10]&0xffff);
             struct b2l_answer answer;
             if(b2l_fb_answer_tell(&answer))b2l_early_trace("B2L ANSWER: the second after a finger left, %u times: the first picture after %llu ms, at worst %llu; the longest time without one under 42 ms %u times, under 100 %u, under 250 %u, more %u (at worst %llu ms)\n",

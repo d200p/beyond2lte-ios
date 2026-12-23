@@ -124,13 +124,22 @@ logs. Two more follow it:
 
 - `of the late ones N were begun late (ms), N waited for the GPU (ms) and N for
   the processor (ms); without those begun late N pictures a second`. The time
-  from backboardd's first job chain to its SwapEnd is the drawing; when it fits
-  in a refresh the picture was late before it was begun. This last figure is the
-  one to hold against 60.
-- `a picture took N us from its first job chain to SwapEnd, the GPU at work for N
+  from where backboardd begins a picture to its SwapEnd is the drawing; when it
+  fits in a refresh the picture counts as begun late.
+- `a picture took N us from asking for its page to SwapEnd, the GPU at work for N
   of them, N chains; the worst of the late: ...`: the figure that the sections
   above should bring down.
 
-What backboardd's processor does before its first chain is not seen by the
-kernel and counts as begun late; with the passes taken up again the first chain
-also comes later in a heavy picture, by up to the 2 ms its encoding takes.
+A picture begins when backboardd asks for its page (SwapWait), before it encodes
+anything. Counted from the first job chain, as this was at first, a picture that
+takes 3 ms to encode and 15 to draw is late every time and was "begun late"
+every time; and with the passes taken up again the first chain comes later, so
+the figure would have risen by that alone. When no page was asked for in the
+refresh before the first chain, the chain is still the beginning.
+
+The figure without those begun late is an upper bound, not the one to hold
+against 60. What backboardd does before it asks (taking in the apps' changes,
+the layers' animation) the kernel does not see, nor whether a picture that fits
+in a refresh was begun a moment after the panel's tick because of the one before
+it. The first line, `while something moved`, has all of that in it and is the
+one to hold against 60; these two say where to look.

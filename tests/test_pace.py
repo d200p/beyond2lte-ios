@@ -26,6 +26,10 @@ int main(void)
 	assert(b2l_pace_class(~0ull) == B2L_PACE_STILL && B2L_PACE_STILL == B2L_PACE_CLASSES);
 	assert(b2l_pace_rate10(0, 0) == 0 && b2l_pace_rate10(60, 1000000000ull) == 600 && b2l_pace_rate10(1608, 30000000000ull) == 536);
 	assert(b2l_pace_rate10(1800, 30000006000ull) == 600);
+	/* a picture's beginning: the asking for its page, unless that is too old, was not made, or came after the first chain */
+	assert(b2l_pace_began(5000000, 8000000) == 5000000 && b2l_pace_began(0, 8000000) == 8000000);
+	assert(b2l_pace_began(9000000, 8000000) == 8000000 && b2l_pace_began(5000000, 0) == 0 && b2l_pace_began(0, 0) == 0);
+	assert(b2l_pace_began(1, 1 + REFRESH) == 1 && b2l_pace_began(1, 2 + REFRESH) == 2 + REFRESH);
 	puts("pictures a second while something moves: the classes of the gaps, the rate PASS");
 	return 0;
 }
@@ -46,12 +50,18 @@ CAUSES = r'''
 ''' + fb[fb.index("static uint64_t b2l_fb_pace[B2L_PACE_CLASSES]"):fb.index('extern "C" void\nb2l_fb_swap_snapshot(')] + r'''
 #define US 1000ull
 static uint64_t now = 1000000000;
-/* One picture: `idle` until its first chain, `drawing` from there to SwapEnd, `gpu` of it on the GPU, half of that somebody else's. */
-static void picture(uint64_t idle, uint64_t drawing, uint64_t gpu, unsigned chains)
+/* One picture: `idle` until its first chain, the last `encoding` of that from asking for the page on (0: it does not ask),
+ * `drawing` from there to SwapEnd, `gpu` of it on the GPU, half of that somebody else's. */
+static void picture(uint64_t idle, uint64_t drawing, uint64_t gpu, unsigned chains, uint64_t encoding = 0)
 {
 	const uint64_t last = now;
 	b2l_fb_pace_ran(9, 5000 * US);                  /* another process, before this one began: not its affair */
 	b2l_fb_pace_queued(9, now + 1);
+	b2l_fb_pace_asked(9, now + 1);
+	if (encoding != 0) {
+		b2l_fb_pace_asked(66, now + idle - encoding);
+		b2l_fb_pace_asked(66, now + idle - 1);  /* a second look does not move the beginning */
+	}
 	now += idle;
 	for (unsigned i = 0; i < chains; i++) b2l_fb_pace_queued(66, now + i);
 	b2l_fb_pace_ran(66, gpu - gpu / 2);
@@ -90,6 +100,12 @@ int main()
 	b2l_fb_pace_snapshot(pace);
 	b2l_fb_pace_causes(pace, out);
 	for (unsigned i = 0; i < 11; i++) assert(out[i] == 0);
+	/* 19 ms from the page to SwapEnd, 3 of them before the first chain: each is a refresh late, and by the drawing */
+	for (unsigned i = 0; i < 100; i++) picture(17333 * US, 16000 * US, 9000 * US, 45, 3000 * US);
+	picture(35000 * US, 5000 * US, 4000 * US, 30, 34000 * US);      /* it asked, drew nothing, and went on much later */
+	b2l_fb_pace_snapshot(pace);
+	b2l_fb_pace_causes(pace, out);
+	assert(pace[1] == 101 && out[0] == 1 && out[1] == 0 && out[2] == 100 && out[6] == 300);
 	puts("what the late pictures were late for PASS");
 	return 0;
 }
@@ -101,6 +117,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(tmp / "late.cpp"), "-o", str(tmp / "late")], check=True)
     print(subprocess.run([str(tmp / "late")], check=True, capture_output=True, text=True).stdout, end="")
 mali = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LMali.cpp").read_text(encoding="utf-8")
+assert "b2l_fb_pace_asked(proc_selfpid(), b2l_fb_now_ns());\n\t\tfFB->waitSwap(" in fb      # before the wait: it is the picture's too
 assert "b2l_fb_pace_queued(job->pid, job->queuedNS);" in mali and "b2l_fb_pace_ran(jobPid, ran);" in mali
 log = (ROOT / "xnu-overlay/osfmk/arm64/b2l_persistent_log.c").read_text(encoding="utf-8")
 assert '#include "b2l_pace.h"' in fb and "b2l_fb_pace_snapshot(uint64_t out[6])" in fb and "b2l_fb_pace_snapshot(uint64_t out[6])" in log

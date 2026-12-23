@@ -38,13 +38,22 @@ b2l_pace_rate10(uint64_t pictures, uint64_t moving_ns)
 /*
  * What a late picture was late for (round 144). The classes above count every gap under 250 ms as movement: a clock's
  * hand that moves twenty times a second, a finger that rests a moment, an animation whose app is slow to say what
- * comes next, all pull the figure down and no work on the drawing can mend them. The time from the first job chain of
- * the process that shows the pictures to its SwapEnd is the drawing's own (its processor's share before that chain is
- * not in it). When that fits in a refresh, the picture was begun late; when not, the GPU or the processor was.
+ * comes next, all pull the figure down and no work on the drawing can mend them. The time from where the process that
+ * shows the pictures begins one (b2l_pace_began) to its SwapEnd is the drawing's own. When that fits in a refresh, the
+ * picture was begun late; when not, the GPU or the processor was.
  */
 #define B2L_PACE_REFRESH_NS 16666667ull
 
 enum { B2L_PACE_BEGUN_LATE, B2L_PACE_BY_GPU, B2L_PACE_BY_CPU, B2L_PACE_CAUSES };
+
+/* A picture begins when iOS asks for the page it is going to draw into (SwapWait), then it is encoded, and only then does
+ * its first chain come: counted from that chain, a picture of 18 ms of which 3 are encoding would pass for one begun
+ * late. An asking more than a refresh before the chain was not for this picture, or nothing was drawn then. */
+static inline uint64_t
+b2l_pace_began(uint64_t asked_ns, uint64_t chain_ns)
+{
+	return asked_ns != 0 && asked_ns < chain_ns && chain_ns - asked_ns <= B2L_PACE_REFRESH_NS ? asked_ns : chain_ns;
+}
 
 /* drawing_ns: 0 when no chain was queued for it. */
 static inline unsigned
