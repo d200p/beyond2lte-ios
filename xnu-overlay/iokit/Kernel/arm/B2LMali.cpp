@@ -488,7 +488,9 @@ private:
 	void unmapRange(uint64_t va, uint64_t bytes);
 	void releaseBuffers();
 	void boDrop(struct b2l_mali_bo *bo);
-	IOReturn boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle, uint64_t *va);
+	IOBufferMemoryDescriptor *boPagesMake(uint64_t bytes, uint64_t flags);
+	IOReturn boCreate(void *owner, uint64_t bytes, uint64_t flags, IOBufferMemoryDescriptor **made, uint64_t *handle,
+	    uint64_t *va);
 	IOReturn boFree(void *owner, uint64_t handle);
 	void boFreeAll(void *owner);
 	IOMemoryDescriptor *boMemory(void *owner, uint32_t handle);
@@ -554,6 +556,8 @@ public:
 	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
 	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
 	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
+private:
+	IOReturn externalMethodLocked(uint32_t selector, IOExternalMethodArguments *args, IOBufferMemoryDescriptor **made);
 };
 OSDefineMetaClassAndStructors(B2LMaliUserClient, IOUserClient);
 
@@ -2373,8 +2377,72 @@ B2LMali::boRelease(uint64_t first, uint64_t pages)
 	}
 }
 
+/* What of an object is there from the start, in whole pages of the CPU's (boCreate). */
+static uint64_t
+b2l_bo_resident(uint64_t bytes, uint64_t flags)
+{
+	bytes = (bytes + B2L_BO_CPU_PAGE - 1) & ~(B2L_BO_CPU_PAGE - 1);
+	return (flags & B2L_MALI_BO_HEAP) != 0 && bytes > B2L_MALI_BO_HEAP_RESIDENT ? B2L_MALI_BO_HEAP_RESIDENT : bytes;
+}
+
+/*
+ * The pages of a new object, wired and clean, or NULL.
+ *
+ * Round 144: made before runtimeLock is taken. Finding, wiring and cleaning
+ * the pages took up to 13 ms (boot 150, a third of a millisecond on average),
+ * and every process's job chains waited for it; with little memory left the
+ * wait for a free page also kept a process that ended from giving its own
+ * back. Nothing of the driver's is changed here; the limit is looked at
+ * without the lock, and once more under it (boCreate).
+ *
+ * Write-combined everywhere, as IOSurface does it: pageable memory makes
+ * its own VM object, created with that cache mode, so no mapping of these
+ * pages (kernel or client) is cacheable; prepare() wires them for the
+ * GPU. The zero fill went through the cacheable physical aperture: clean
+ * it out once by physical address.
+ *
+ * Round 121 (boot 120): no task, so no mapping in the kernel, which never
+ * reads an object. With kernel_task each one took its size of IOKit's one
+ * pageable map, 16 x 96 MiB for every driver together: at 1523 MB here
+ * creates well under the limit were refused, and an IOSurface would have
+ * been too.
+ */
+IOBufferMemoryDescriptor *
+B2LMali::boPagesMake(uint64_t bytes, uint64_t flags)
+{
+	if (bytes == 0 || bytes > B2L_RT_BO_ONE) {
+		return NULL;
+	}
+	const uint64_t resident = b2l_bo_resident(bytes, flags);
+	if (boBytes + resident > B2L_RT_BO_LIMIT + B2L_RT_BO_RESERVE) {
+		return NULL;
+	}
+	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions((task_t)NULL,
+	    kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache, resident, 4096);
+	if (memory == NULL || memory->prepare() != kIOReturnSuccess) {
+		OSSafeReleaseNULL(memory);
+		return NULL;
+	}
+	uint64_t pages = 0, device = 0;
+	for (uint64_t off = 0; off < resident; off += 4096) {
+		IOByteCount length = 0;
+		addr64_t pa = memory->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
+		if (pa) {
+			flush_dcache64(pa, 4096, TRUE);
+			/* Diagnostics: XNU maps a write-combined page outside /chosen's
+			 * dram span as Device GRE (slow stores, no unaligned access). */
+			pages++;
+			device += pa < gDramBase || pa >= gDramBase + gDramSize;
+		}
+	}
+	__atomic_fetch_add(&boPagesTotal, pages, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&boPagesDevice, device, __ATOMIC_RELAXED);
+	return memory;
+}
+
+/* *made: boPagesMake's, or NULL; taken when the object is there, the caller's otherwise. */
 IOReturn
-B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle, uint64_t *va)
+B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, IOBufferMemoryDescriptor **made, uint64_t *handle, uint64_t *va)
 {
 	const uint64_t known = B2L_MALI_BO_NOEXEC | B2L_MALI_BO_HEAP;
 
@@ -2396,7 +2464,7 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 	bytes = (bytes + B2L_BO_CPU_PAGE - 1) & ~(B2L_BO_CPU_PAGE - 1);
 	bool heap = (flags & B2L_MALI_BO_HEAP) != 0;
 	bool exec = !heap && !(flags & B2L_MALI_BO_NOEXEC);
-	uint64_t resident = heap && bytes > B2L_MALI_BO_HEAP_RESIDENT ? B2L_MALI_BO_HEAP_RESIDENT : bytes;
+	uint64_t resident = b2l_bo_resident(bytes, flags);
 	if (boBytes + resident > B2L_RT_BO_LIMIT + (bytes <= B2L_RT_BO_SMALL ? B2L_RT_BO_RESERVE : 0)) {
 		boRefused(owner, bytes, flags, "over the limit");
 		return kIOReturnNoMemory;
@@ -2416,47 +2484,20 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 		boRefused(owner, bytes, flags, "no free GPU address range");
 		return kIOReturnNoSpace;
 	}
-	/*
-	 * Write-combined everywhere, as IOSurface does it: pageable memory makes
-	 * its own VM object, created with that cache mode, so no mapping of these
-	 * pages (kernel or client) is cacheable; prepare() wires them for the
-	 * GPU. The zero fill went through the cacheable physical aperture: clean
-	 * it out once by physical address.
-	 *
-	 * Round 121 (boot 120): no task, so no mapping in the kernel, which never
-	 * reads an object. With kernel_task each one took its size of IOKit's one
-	 * pageable map, 16 x 96 MiB for every driver together: at 1523 MB here
-	 * creates well under the limit were refused, and an IOSurface would have
-	 * been too.
-	 */
-	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions((task_t)NULL,
-	    kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache, resident, 4096);
 	uint64_t base = b2l_bo_page_va(first);
-	if (memory == NULL || memory->prepare() != kIOReturnSuccess) {
-		const bool made = memory != NULL;
-		OSSafeReleaseNULL(memory);
-		boRelease(first, bytes >> 12);
-		boRefused(owner, bytes, flags, made ? "the pages could not be wired" : "no memory object");
-		return kIOReturnNoMemory;
+	/* (There was no room a moment ago and there is now: here after all.) */
+	if (*made == NULL) {
+		*made = boPagesMake(bytes, flags);
 	}
-	for (uint64_t off = 0; off < resident; off += 4096) {
-		IOByteCount length = 0;
-		addr64_t pa = memory->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
-		if (pa) {
-			flush_dcache64(pa, 4096, TRUE);
-			/* Diagnostics: XNU maps a write-combined page outside /chosen's
-			 * dram span as Device GRE (slow stores, no unaligned access). */
-			boPagesTotal++;
-			if (pa < gDramBase || pa >= gDramBase + gDramSize) {
-				boPagesDevice++;
-			}
-		}
+	IOBufferMemoryDescriptor *memory = *made;
+	if (memory == NULL) {
+		boRelease(first, bytes >> 12);
+		boRefused(owner, bytes, flags, "no memory object, or its pages could not be wired");
+		return kIOReturnNoMemory;
 	}
 	if (!mapMemory(memory, base, resident, exec)) {
 		unmapRange(base, resident);
 		boRelease(first, bytes >> 12);
-		memory->complete();
-		memory->release();
 		boRefused(owner, bytes, flags, "GPU page tables full");
 		return kIOReturnNoSpace;
 	}
@@ -2464,6 +2505,7 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, uint64_t *handle,
 	flushRange(base, bytes);
 	struct b2l_mali_bo *bo = &bos[index];
 	bo->memory = memory;
+	*made = NULL;
 	bo->owner = owner;
 	bo->pid = proc_selfpid();
 	bo->va = base;
@@ -3608,7 +3650,21 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 	if (selector == kB2LMaliBoFree) {
 		owner->jobDrain();
 	}
+	IOBufferMemoryDescriptor *made = NULL;
+	if (selector == kB2LMaliBoCreate && args->scalarInputCount == 2 && clientType == B2L_MALI_CLIENT_BO) {
+		made = owner->boPagesMake(args->scalarInput[0], args->scalarInput[1]);
+	}
+	const IOReturn ret = externalMethodLocked(selector, args, &made);
+	if (made != NULL) {             /* no object came of them */
+		made->complete();
+		made->release();
+	}
+	return ret;
+}
 
+IOReturn
+B2LMaliUserClient::externalMethodLocked(uint32_t selector, IOExternalMethodArguments *args, IOBufferMemoryDescriptor **made)
+{
 	IOReturn ret = kIOReturnUnsupported;
 	uint64_t asked = B2LMali::nowNS();
 	owner->lockRuntime();
@@ -3684,7 +3740,7 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		break;
 	case kB2LMaliBoCreate:
 		if (args->scalarInputCount == 2 && args->scalarOutputCount == 2) {
-			ret = owner->boCreate(this, args->scalarInput[0], args->scalarInput[1],
+			ret = owner->boCreate(this, args->scalarInput[0], args->scalarInput[1], made,
 			    &args->scalarOutput[0], &args->scalarOutput[1]);
 		} else {
 			ret = kIOReturnBadArgument;

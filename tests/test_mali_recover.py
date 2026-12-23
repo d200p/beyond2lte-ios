@@ -21,6 +21,14 @@ assert submit.count("recover();") == 1 and chain.count("recover();") == 1
 assert "b2l_mali_soft_reset" not in submit + chain
 queue = function("queueMain", "void")
 assert queue.count("queueMax = 0;") == 1 and "if (note) {\n\t\t\tself->queueMax = 0;" in queue
+# a new object's pages are found, wired and cleaned before the GPU's lock is taken
+at = s.index("\nB2LMaliUserClient::externalMethod(")
+call = s[at:s.index("\n}\n", at)]
+assert call.index("made = owner->boPagesMake(") < call.index("externalMethodLocked(selector, args, &made)") and "lockRuntime" not in call
+assert call.index("externalMethodLocked(") < call.index("made->complete();") < call.index("made->release();")
+create = function("boCreate", "IOReturn")
+assert "flush_dcache64" not in create and create.count("*made = NULL;") == 1
+assert create.index("mapMemory(memory, base, resident, exec)") < create.index("*made = NULL;"), "taken once nothing can fail any more"
 SRC = r'''
 #include <cassert>
 #include <cstdint>
