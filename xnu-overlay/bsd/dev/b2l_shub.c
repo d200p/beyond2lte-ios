@@ -1502,9 +1502,13 @@ tell_motion(bool runs)
 	sensors_told = sensors == 0 || (motion & 3) == 0 ? 0 : (int)(sensors | (motion & 3) << 8);
 }
 
-/* started, and started again when it falls silent: three times in a row, then a minute's rest, and that three times */
+/*
+ * Started, and started again when it falls silent: three times in a row, then a minute's rest, and that three times. MARK
+ * is this start's (b2l_shub_mark_next): three starts that fail do no harm and close it, but each three after a rest are a
+ * try again. It stayed closed, and a phone that stopped in one of those was counted by nobody.
+ */
 static void
-live(void)
+live(const char mark)
 {
 	bool marked = false, published = false;
 
@@ -1536,8 +1540,8 @@ live(void)
 			continue;
 		}
 		hub_off();
-		if (!marked) {
-			marked = true;
+		const bool again = !marked;
+		if (again) {
 			mark_write(B2L_SHUB_MARK_PATH, B2L_SHUB_MARK_DONE);         /* it did not work, and did no harm */
 		}
 		if (rests++ >= RESTS_MOST) {
@@ -1548,6 +1552,9 @@ live(void)
 		say("the hub is left in standby for a minute, then tried again (%u of %u)\n", rests, RESTS_MOST);
 		failed = 0;
 		rest();
+		if (again && !stopped) {
+			mark_write(B2L_SHUB_MARK_PATH, mark);
+		}
 	}
 }
 
@@ -1573,7 +1580,7 @@ hub_thread(void *arg __unused, wait_result_t wait __unused)
 		} else if (!bus_start()) {
 			mark_write(B2L_SHUB_MARK_PATH, B2L_SHUB_MARK_DONE);
 		} else {
-			live();
+			live(mark);
 		}
 	}
 	tell_motion(false);

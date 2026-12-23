@@ -28,6 +28,7 @@ SCENES = ["whole", "swap", "silence", "exception", "no-mag", "stuck-lock", "ligh
           "other-kernel", "gate-shut", "mute", "not-sensors", "bus-stuck", "falls-silent", "cold", "cold-left", "pmic-silent", "rail-late",
           "falls-often", "no-times", "told-once", "told-twice", "cold-mute", "home-late", "told-falls", "told-late", "off-in-start", "off-between"]
 MUTANTS = [
+    ("a start after the rest without its mark", "mute", "if (again && !stopped) {", "if (false) {"),
     ("the bus's clocks not opened", "whole", "reg_put(cmu, gates[i], reg_get(cmu, gates[i]) | CMU_GATE_ON);", "(void)0;"),
     ("a shut gate not noticed", "gate-shut", "if ((reg_get(cmu, gates[i]) & CMU_GATE_ON) != CMU_GATE_ON) {", "if (false) {"),
     ("another driver's pins written over", "whole", "want = (was & ~mask) | (value & mask);", "want = value & mask;"),
@@ -44,8 +45,8 @@ MUTANTS = [
     ("the program started though a write failed", "whole", "for (int t = 0; t < RELIABLE_TRIES && !taken && !stopped; t++) {", "for (int t = 0; t < 1 && !taken && !stopped; t++) {"),
     ("a damaged program sent", "damaged", "same = same && have[i] == b2l_shub_slot_image.sha256[i];", "same = same && have[0] == have[0] + 0 * i;"),
     ("a third try", "tried-twice", "\tif (mark == '\\0') {\n\t\tsay(\"TWO", "\tif (mark == 'x') {\n\t\tsay(\"TWO"),
-    ("no mark before the hub is touched", "whole", "\t\tmark_write(B2L_SHUB_MARK_PATH, mark);\n", ""),
-    ("the hub left on when it does not work", "mute", "\t\thub_off();\n\t\tif (!marked) {", "\t\tif (!marked) {"),
+    ("no mark before the hub is touched", "whole", "\t\tmark_write(B2L_SHUB_MARK_PATH, mark);\n\t\tcmu = ", "\t\tcmu = "),
+    ("the hub left on when it does not work", "mute", "\t\thub_off();\n\t\tconst bool again", "\t\tconst bool again"),
     ("services for sensors the hub has not", "no-mag", "\t\t\t\tgiven &= have;\n", ""),
     ("services made at every start", "silence", "\t\t\t\tpublished = true;\n", ""),
     ("a silent hub not noticed", "silence", "now_ms() - accel_at_ms > SILENT_MS", "now_ms() - accel_at_ms > 1000000"),

@@ -592,7 +592,7 @@ void *devfs_make_node(dev_t dev, int type, int uid, int gid, int mode, const cha
 	return node;
 }
 /* the mark's file */
-static char file[32]; static int file_bytes = -1; static char history[8]; static unsigned nhistory; static bool file_open;
+static char file[32]; static int file_bytes = -1; static char history[16]; static unsigned nhistory; static bool file_open;
 static char told_file[32]; static int told_bytes = -1; static char told_history[8]; static unsigned ntold;      /* locationd's */
 static uint64_t told_done_at;
 struct k_vnode { int x; }; static struct k_vnode file_vnode, told_vnode;
@@ -917,6 +917,8 @@ int main(int argc, char **argv)
 		CHECK(!hub.on && (gpg0_dat & 4) == 0 && (gpg4_dat & 2) == 0, "a hub that does not work is left on");
 		CHECK(publishes == (SCENE("falls-silent") ? 1u : 0u) || SCENE("bus-stuck"), "services of a hub that does not work");
 		CHECK(history[nhistory - 1] == 'D', "the marks %s", history);
+		/* (each three starts after a rest are a try again: one that never ends is counted) */
+		if (SCENE("mute")) CHECK(!strcmp(history, "SDSDSDSD"), "the marks %s", history);
 		CHECK(strstr(lines, "left in standby") != NULL, "not said");
 		if (!SCENE("bus-stuck")) CHECK(strstr(lines, "tried again (3 of 3)") && strstr(lines, "no sensors until the next boot") && rail_asks == 12, "%u starts", rail_asks);
 		if (SCENE("cold-left")) CHECK(rail == 0x2C && !lets_go && strstr(lines, "left so (b2l_shub_ldo=0): no start"), "the supply switched against the argument, or the chip let go without it");
