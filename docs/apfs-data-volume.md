@@ -73,3 +73,35 @@ back at the day of the move.
 
 `tests/test_apfs_volume.py`: 62 GiB filled, emptied and filled again, a small root moved and compared, and on a Mac Apple's
 own `fsck_apfs` and driver on the result.
+
+## Round 144: the driver read again
+
+Twenty-three places reported by a reading of the driver. The ones in this table were made to happen on the computer first
+(the driver as it was, over a model of the kernel: `tests/test_apfs_rw.py`). None was seen on the phone, and none of the
+corrections has been on it yet.
+
+What could lose files, or stop the volume (nothing more written to it until the next start):
+
+| Fault | Now |
+|---|---|
+| A folder moved into one of its own folders: all of it out of reach | refused, `EINVAL` |
+| A name that is not UTF-8, a clone of a file with many attributes, any refusal the list of harmless ones forgot | the volume stops only when an operation failed after it had changed something |
+| A full volume was found out when the pages went out, the bytes already accepted | `write(2)` asks for the room and says `ENOSPC`; a page that finds none waits in memory |
+| More chunks touched by one transaction than the internal pool's queue holds | committed before |
+| Two threads appending, or writing the pieces of a new file: one's bytes gone | one at a time when the length moves |
+| Remove and rename acted on what the name says now, not on the file that was looked up | they are the same or the operation is asked again |
+| A length of 2^56 or more | `EFBIG` past 2^55 |
+| A file of too many pieces deleted in one transaction; left by a crash, no mount succeeded any more | in steps; and a mount goes on without the ones it cannot purge |
+| A `truncate` that was refused had already dropped the pages | asked first |
+| `fsync` did not say that a page had not gone out, and did not empty the flash's cache when there was nothing to commit | both |
+| What a write put past the end just before a crash was in the file when it grew again | given back, or zeroed |
+
+And besides: what a deletion frees comes back with its own commit, and a full volume can be emptied; `Perché` typed on the
+phone finds the `Perché` HFS+ kept decomposed; a byte written far past the end leaves a hole; a clone is copied 4 MB at a
+time, and the others wait for no more than that.
+
+Left as it is: after a power cut a file that nobody called `fsync` for may have the length and not all the bytes; pages
+changed through `mmap` are promised no room.
+
+`tests/test_apfs_rw.py` also runs programs at random, on a volume that is often full, with the power cut at any write;
+after each cut the volume is mounted again, read, and every block accounted for.
