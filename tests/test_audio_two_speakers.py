@@ -13,6 +13,10 @@ code. What is looked at:
 - an error of the top one puts the top one out, alone, and an error of a boost
   converter leaves the converters off afterwards;
 - the three boot arguments give back one speaker, no boost, a lower ceiling;
+- a clock wire held low for a moment costs one fault, not the speakers until
+  the next boot: the amplifiers are muted and powered down all the same;
+- with the ring silent and the amplifiers down the service has nothing to do
+  until a write, and what is written then is played whole;
 - the board's settings (class H, noise gate, battery limiter) are the ones of
   the device tree and of Android's mixer, and the gain is Android's 17.
 """
@@ -43,7 +47,9 @@ typedef int IOSimpleLock; static IOSimpleLock the_lock; static int locked;
 static IOSimpleLock *IOSimpleLockAlloc(void) { return &the_lock; }
 static void IOSimpleLockLock(IOSimpleLock *) { assert(!locked); locked = 1; }
 static void IOSimpleLockUnlock(IOSimpleLock *) { assert(locked); locked = 0; }
-static void IODelay(unsigned) {}
+static void IODelay(unsigned us) { assert(us <= 1000); }      /* the service does not keep a processor busy for longer */
+static unsigned slept;
+static void IOSleep(unsigned ms) { assert(!locked); slept += ms; }
 static char logged[1 << 16];
 extern "C" void b2l_diag_record(const char *f, ...) {
  va_list a; va_start(a, f); size_t n = strlen(logged);
@@ -86,10 +92,12 @@ static void amp_write(struct amp *a, uint32_t r, uint32_t v) {
 static uint8_t pins[0x200];             /* PERIC1's pin bank: only gph0's CON is kept */
 static bool scl = true, sda_master = true, slave_low;
 static int state, bits, index_, chosen = -1; static bool reading, acked; static uint32_t shift, reg_at, data, tx;
+static unsigned clock_held, data_held;  /* a clock that reads low so many times, data held low for so many clocks */
 enum { IDLE, ADDRESS, WRITING, READING };
 static void bus_edges(uint32_t con) {
- const bool new_scl = ((con >> 24) & 0xf) != 1, new_sda = ((con >> 28) & 0xf) != 1;
+ const bool new_scl = ((con >> 24) & 0xf) != 1 && !clock_held, new_sda = ((con >> 28) & 0xf) != 1;
  const bool was_scl = scl, was_sda = sda_master;
+ if (new_scl && !was_scl && data_held) data_held--;
  scl = new_scl; sda_master = new_sda;
  if (was_scl && new_scl && was_sda != new_sda) {           /* the data wire moved with the clock high */
   if (!new_sda) { state = ADDRESS; bits = 0; shift = 0; slave_low = false; }         /* start */
@@ -135,7 +143,10 @@ static void bus_edges(uint32_t con) {
 static uint8_t abox[0x2000];
 static uint32_t b2l_aud_rd(volatile uint8_t *b, uint32_t off) {
  uint32_t v;
- if (b == pins && off == 0x0e4) return (scl ? 1u << 6 : 0) | (sda_master && !slave_low ? 1u << 7 : 0);
+ if (b == pins && off == 0x0e4) {
+  if (clock_held && --clock_held == 0) { memcpy(&v, pins + 0x0e0, 4); bus_edges(v); }
+  return (scl ? 1u << 6 : 0) | (sda_master && !slave_low && !data_held ? 1u << 7 : 0);
+ }
  memcpy(&v, (const uint8_t *)b + off, 4); return v;
 }
 static void b2l_aud_wr(volatile uint8_t *b, uint32_t off, uint32_t v) {
@@ -144,6 +155,8 @@ static void b2l_aud_wr(volatile uint8_t *b, uint32_t off, uint32_t v) {
 }
 #include "B2LAudio.h"
 
+static unsigned woken;
+static void b2l_aud_wake(struct b2l_aud_svc *s) { assert(!locked && !s->asleep); woken++; }
 static int32_t ring[4 * B2L_AUD_RING_FRAMES];
 static void rdma_at(uint32_t frame) {                       /* where the ABOX says it is reading */
  const uint32_t p = frame * 16, off = p - p % B2L_AUD_PERIOD_BYTES;
@@ -156,7 +169,7 @@ static bool top_trimmed = true;         /* what amp-otp said of rcv@41 */
 static void boot(void) {
  memset(&b2l_aud_svc, 0, sizeof(b2l_aud_svc)); memset(amps, 0, sizeof(amps)); memset(ring, 0, sizeof(ring));
  memset(pins, 0, sizeof(pins)); scl = sda_master = true; slave_low = false; state = IDLE; logged[0] = 0;
- bus.p1 = pins; bus.stuck = false;
+ bus.p1 = pins; bus.stuck = false; clock_held = data_held = 0;
  for (unsigned a = 0; a < 2; a++) {      /* as A3 leaves them: muted, output stage and boost off, the chip's own gain */
   *amp_reg(&amps[a], 0x06000) = 0x4cfu << 3; *amp_reg(&amps[a], 0x02018) = 0; *amp_reg(&amps[a], 0x06c04) = 19u << 5 | 0x13;
   *amp_reg(&amps[a], 0x02024) = 0x10; *amp_reg(&amps[a], 0x03804) = 1;
@@ -276,6 +289,96 @@ int main(void) {
  amps[0].gone = true;
  play(1000, 1000, 64); steps(3);
  assert(!s->amp_on && s->faults == 1 && !is_up(1) && amps[1].writes == 0);
+
+ /* ---- a clock held low once, longer than the driver waits: a fault, both amplifiers muted and down, and sound again
+  * after the thirty seconds; the second time it is let go only after the fault ---- */
+ for (unsigned late = 0; late < 2; late++) {
+  boot();
+  play(1000, 1000, 64); steps(2);
+  assert(is_up(0) && is_up(1));
+  s->sound_tick = s->tick;
+  clock_held = late ? ~0u : 1200;
+  steps(10);
+  assert(!s->amp_on && s->faults == 1 && !s->dead && strstr(logged, "ios-fault i2c"));
+  assert(s->bus.stuck == (late != 0) && s->top_on == (late != 0));
+  if (late) { assert(is_up(0) && is_up(1) && !b2l_aud_idle(s)); clock_held = 1; steps(100); }
+  assert(!clock_held && !s->bus.stuck && !s->top_on);
+  for (unsigned a = 0; a < 2; a++) assert(!is_up(a) && volume(a) == 0x4cf && (amp_get(a, 0x02018) & 0x31) == 0);
+  steps(3000);
+  play(1000, 1000, 64); steps(2);
+  assert(s->amp_on && s->top_on && is_up(0) && is_up(1) && volume(0) == 0 && volume(1) == 0 && s->faults == 1);
+ }
+ /* an amplifier that was inside a byte holds the data until it has had the rest of its clocks: nine at most, no more */
+ for (unsigned held = 0; held < 12; held++) {
+  boot();
+  bus.stuck = true; data_held = held;
+  assert(b2l_aud_bus_free(&bus) == (held <= 10) && bus.stuck == (held > 10));     /* the first let go is one too */
+  data_held = 0;
+  assert(b2l_aud_bus_free(&bus) && !b2l_aud_write32(&bus, 0x40, 0x12345, held) && amp_get(0, 0x12345) == held);
+ }
+ /* held for ever: three faults, and the speakers are left alone until the next boot, as before */
+ boot();
+ play(1000, 1000, 64); steps(2);
+ clock_held = ~0u;
+ for (unsigned i = 0; i < 7000; i++) { s->sound_tick = s->tick; clock_held = ~0u; steps(1); }
+ assert(s->dead && s->faults == 3 && !s->amp_on && s->bus.stuck && is_up(0) && is_up(1));
+ assert(!b2l_aud_idle(s));
+ s->clean = B2L_AUD_RING_FRAMES; s->wvalid = false; s->sound_tick = 0;
+ assert(!b2l_aud_idle(s));                                  /* the thread does not rest while they are up */
+ clock_held = 1; steps(100);                                /* and they are put down when they can be */
+ assert(s->dead && !is_up(0) && !is_up(1) && volume(0) == 0x4cf && volume(1) == 0x4cf);
+
+ /* ---- nothing to do until the next write ---- */
+ boot();
+ uint32_t at = 100;
+ #define TURN(n) for (unsigned i_ = 0; i_ < (n); i_++) { at += 480; rdma_at(at % B2L_AUD_RING_FRAMES); b2l_aud_svc_step(s); }
+ play(1000, -2000, 512);
+ assert(!b2l_aud_idle(s));
+ TURN(100);
+ assert(s->amp_on && !b2l_aud_idle(s));                    /* three seconds of silence first */
+ for (unsigned i = 0; i < 4 * B2L_AUD_RING_FRAMES; i++) assert(ring[i] == 0);
+ TURN(220);
+ assert(!s->amp_on && b2l_aud_idle(s));
+ /* a write of silence is a write: it is zeroed, and the wait begins again; the thread is told once */
+ s->asleep = true; woken = 0;
+ play(0, 0, 256); play(0, 0, 256);
+ assert(woken == 1 && !b2l_aud_idle(s));
+ TURN(40);
+ assert(b2l_aud_idle(s) && !s->amp_on);
+ /* the RDMA goes on for any time while the thread sleeps: what is written then is there when it is read, all of it */
+ for (unsigned gap = 1; gap < B2L_AUD_RING_FRAMES; gap += 97) {
+  assert(b2l_aud_idle(s));
+  at += gap; rdma_at(at % B2L_AUD_RING_FRAMES);
+  s->asleep = true;
+  play(1000, 1000, 512);
+  const uint32_t from = (s->wpos + B2L_AUD_RING_FRAMES - 512) % B2L_AUD_RING_FRAMES;
+  for (unsigned n = 0; n < 4; n++) {
+   TURN(1);
+   for (unsigned i = 0; i < 512; i++) assert(ring[4 * ((from + i) % B2L_AUD_RING_FRAMES) + 1] == 1000 * 65536);
+  }
+  assert(s->amp_on);
+  TURN(340);
+  for (unsigned i = 0; i < 4 * B2L_AUD_RING_FRAMES; i++) assert(ring[i] == 0);
+ }
+ /* speakers left off until the next boot: iOS writes on, and the thread rests only when all of it has been zeroed */
+ s->dead = true;
+ for (unsigned gap = 1; gap < B2L_AUD_RING_FRAMES; gap += 97) {
+  at += gap; rdma_at(at % B2L_AUD_RING_FRAMES);
+  play(1000, 1000, 1 + gap % 512);
+  s->sound_tick = s->tick - 300;
+  unsigned n = 0;
+  while (!b2l_aud_idle(s)) { TURN(1); assert(++n < 60); }
+  for (unsigned i = 0; i < 4 * B2L_AUD_RING_FRAMES; i++) assert(ring[i] == 0);
+ }
+ s->dead = false;
+ /* a fault cools: its time is counted in steps, so there is no wait before it is over */
+ play(1000, 1000, 64); TURN(2);
+ *amp_reg(&amps[0], 0x10010) |= 0x80000000u;
+ TURN(400);
+ assert(s->faults == 1 && !s->amp_on && !b2l_aud_idle(s));
+ TURN(2700);
+ assert(b2l_aud_idle(s));
+ assert(slept > 0);
 
  /* ---- round 137: the start of a sound is whole, long cycles or short (it lost 1170 frames of 4096) ---- */
  for (unsigned n = 1024; n <= 4096; n += 512) assert(start_of_sound(n) == 0);

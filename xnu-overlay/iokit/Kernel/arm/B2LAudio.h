@@ -272,6 +272,22 @@ static void b2l_aud_stop(struct b2l_aud_bus *b)
 {
     b2l_aud_low(b, B2L_AUD_SDA); b2l_aud_scl_rel(b); b2l_aud_sda_rel(b);
 }
+/* S10 port: a wire that stayed low once is asked again.  `stuck` was for good: every register after it answered 7,
+ * the ones that mute and power down among them, and three faults later the speakers were off until the next boot.
+ * Both wires let go, up to nine clocks for an amplifier that still holds the data of a byte, a stop.  False: still
+ * held, and nothing is worth sending. */
+static bool b2l_aud_bus_free(struct b2l_aud_bus *b)
+{
+    if (!b->stuck) return true;
+    b->stuck = false;
+    b2l_aud_sda_rel(b); b2l_aud_scl_rel(b);
+    for (unsigned i = 0; i < 9 && !b->stuck && !b2l_aud_pin_get(b->p1, B2L_AUD_SDA); ++i) {
+        b2l_aud_low(b, B2L_AUD_SCL); b2l_aud_scl_rel(b);
+    }
+    if (!b->stuck) { b2l_aud_low(b, B2L_AUD_SCL); b2l_aud_stop(b); }
+    if (!b2l_aud_pin_get(b->p1, B2L_AUD_SDA)) b->stuck = true;
+    return !b->stuck;
+}
 /* Returns true on ACK. */
 static bool b2l_aud_put(struct b2l_aud_bus *b, uint8_t v)
 {
@@ -722,6 +738,8 @@ struct b2l_aud_svc {
     bool boost;                /* the boost converter on while they play; off until the next boot after an error of its own */
     bool top_on;               /* rcv@41 is up: it goes up one step after bot@40, so that no step keeps the thread longer than before */
     uint32_t peak_top, top_faults;
+    uint32_t clean;            /* frames zeroed one after the other since the last write: a whole ring of them is silence */
+    bool asleep;               /* the thread waits for a write */
 };
 static struct b2l_aud_svc b2l_aud_svc;
 
@@ -746,6 +764,12 @@ static uint32_t b2l_aud_vol_code(const struct b2l_aud_svc *s)
     const uint32_t total = s->max_below + s->below;
     return s->muted || total >= 816 ? 0x4cfu : (0x800u - total) & 0x7ffu;
 }
+
+#ifndef B2L_AUDIO_HOST_TEST
+static void b2l_aud_wake(struct b2l_aud_svc *s) { thread_wakeup((event_t)&s->asleep); }
+#else
+static void b2l_aud_wake(struct b2l_aud_svc *s);
+#endif
 
 /* How far ahead of the RDMA a (re)start puts a write of `n` frames.  Round 137 (boot 140): with cycles of 4096 frames iOS writes
  * the second one 30 ms after the first, not 85 (it starts by filling two), and 2048 frames ahead those two did not fit:
@@ -793,7 +817,11 @@ extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n, uint32_t whole
         if (loud) s->sound_tick = s->tick;
     }
     s->in += n; s->lost += n - taken;
+    s->clean = 0;
+    const bool wake = s->asleep;
+    s->asleep = false;
     IOSimpleLockUnlock(s->lock);
+    if (wake) b2l_aud_wake(s);
     return taken;
 }
 /* HAKIOS_AUDIO_SET_VOLUME: eighths of a dB under the loudest, and muted. */
@@ -850,9 +878,9 @@ static const char *b2l_aud_boost_drop(struct b2l_aud_svc *s, bool its)
 static void b2l_aud_top_off(struct b2l_aud_svc *s, const char *what, uint32_t v, bool boost)
 {
     s->amps = s->amps & ~2u;   /* the writer gives slot 0 nothing from now on */
-    s->top_on = false;
+    s->top_on = !b2l_aud_bus_free(&s->bus);   /* not heard: it is still up (see b2l_aud_svc_step) */
     b2l_aud_upd(&s->bus, 0x41, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, nullptr);
-    IODelay(20000);   /* the ramp down */
+    IOSleep(20);   /* the ramp down; it was a wait with the processor kept busy */
     b2l_aud_amp_down1(s, 1);
     ++s->top_faults;
     b2l_diag_record("B2L AUDIO: ios-top-off %s value=%08x | rcv@41 off until reboot, the bottom speaker alone%s\n", what, v,
@@ -872,13 +900,14 @@ static void b2l_aud_amp_down(struct b2l_aud_svc *s)
     const bool top = s->top_on;
     b2l_aud_upd(&s->bus, 0x40, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, nullptr);
     if (top) b2l_aud_upd(&s->bus, 0x41, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, nullptr);
-    IODelay(20000);   /* the ramp down */
+    IOSleep(20);   /* the ramp down */
     b2l_aud_amp_down1(s, 0);
     if (top) b2l_aud_amp_down1(s, 1);
-    s->top_on = false;
+    s->top_on = top && s->bus.stuck;
 }
 static void b2l_aud_fault(struct b2l_aud_svc *s, const char *what, uint32_t v, bool boost)
 {
+    b2l_aud_bus_free(&s->bus);   /* or they would go on playing */
     b2l_aud_amp_down(s);
     s->amp_on = false;
     s->cool = s->tick + 3000;
@@ -898,7 +927,7 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
             /* B1L-0279: the writer is ahead of the RDMA: a late step never zeroes its frames (r..wpos), which lie
              * just behind z once the writer is more than N - LAG - d ahead */
             const uint32_t free_ = (z + N - s->wpos) % N;
-            if (d > free_) { s->zpos = s->wpos; d = free_; }
+            if (d > free_) { s->zpos = s->wpos; d = free_; s->clean = 0; }
         }
         for (uint32_t i = 0; i < d; ++i) {
             int32_t *f = s->ring + 4 * ((s->zpos + i) % N);
@@ -906,6 +935,7 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
         }
         b2l_aud_ring_clean(s->ring, s->zpos, d);
         s->zpos = z; s->played += d;
+        s->clean = s->clean < N ? s->clean + d : N;
         const uint32_t ahead = (s->wpos + N - r) % N;   /* grew without a write: the RDMA passed the writer (a gap) */
         if (ahead > s->wahead) s->wvalid = false; else s->wahead = ahead;
     }
@@ -913,6 +943,8 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
     const uint64_t in = s->in, lost = s->lost, resyncs = s->resyncs;
     IOSimpleLockUnlock(s->lock);
 
+    /* what a fault could not say to the amplifiers because the wires were held: asked again every second */
+    if (s->bus.stuck && !s->amp_on && t % 100 == 0 && b2l_aud_bus_free(&s->bus)) b2l_aud_amp_down(s);
     if (s->dead) return;
     if (sound && !s->amp_on && t >= s->cool) {
         s->vol_seen = s->vol_gen;
@@ -952,10 +984,32 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
         }
     }
 }
+/* S10 port: nothing to do until the next write: the ring is silent all round, the amplifiers are down and no fault
+ * cools.  The thread woke a hundred times a second, and zeroed what was zero, for as long as the phone was on, the
+ * screen dark included.  Called with the lock held. */
+static bool b2l_aud_idle(const struct b2l_aud_svc *s)
+{
+    return s->clean >= B2L_AUD_RING_FRAMES && !s->wvalid && !s->amp_on && !s->bus.stuck && (s->dead || s->tick >= s->cool) &&
+        !(s->sound_tick && s->tick - s->sound_tick < 300);
+}
 #ifndef B2L_AUDIO_HOST_TEST
 static void b2l_aud_svc_thread(void *, wait_result_t)
 {
-    for (;;) { IOSleep(10); b2l_aud_svc_step(&b2l_aud_svc); }
+    struct b2l_aud_svc *s = &b2l_aud_svc;
+    for (;;) {
+        IOSimpleLockLock(s->lock);
+        const bool idle = b2l_aud_idle(s);
+        s->asleep = idle;
+        if (idle) {   /* a write wakes it; a look a second whatever happens */
+            uint64_t until;
+            clock_interval_to_deadline(1, NSEC_PER_SEC, &until);
+            assert_wait_deadline((event_t)&s->asleep, THREAD_UNINT, until);
+        }
+        IOSimpleLockUnlock(s->lock);
+        if (idle) thread_block(THREAD_CONTINUE_NULL);
+        else IOSleep(10);
+        b2l_aud_svc_step(s);
+    }
 }
 #endif
 /* S10 port, round 131: rcv@41 has its own trims (amp-otp ... result=ok). bot@40 never played without its own (A5's
