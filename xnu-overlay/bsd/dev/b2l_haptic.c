@@ -48,6 +48,8 @@
 #include "haptic/hakios.max77705_haptic.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+/* bsd/dev/b2l_shub.c: some bits of a shared pin bank, under the one lock its drivers have */
+extern void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
 /* iokit/Kernel/arm/B2LBattery.cpp: one transfer each, on the battery's work loop; MAINCTRL1 and MCONFIG only */
 extern int b2l_max77705_top_read(uint8_t reg, uint8_t *value);
 extern int b2l_max77705_top_write(uint8_t reg, uint8_t value);
@@ -77,7 +79,8 @@ void b2l_haptic_quiesce(void);
 #define CMU_QCH_PWM             0x3014
 #define CMU_GATE_ON             ((1u << 20) | (1u << 21))       /* manual, open */
 #define CMU_QCH_ON              3u
-/* PERIC0's pins: CON, then DAT at +4. No other driver of this tree writes these two banks while the phone runs */
+/* PERIC0's pins: CON, then DAT at +4. GPG1 is shared since round 144 (its pin 0 is the audio codec's reset, which the
+ * microphones move while the motor may run: B2LMic.h), so it changes only through b2l_pins_rmw; GPP3 is the motor's alone */
 #define GPIO_PERIC0_PA          0x10430000ull
 #define GPP3                    0x060           /* pin 1: the PWM's output (function 2, TOUT1) */
 #define GPG1                    0x0A0           /* pin 7: the motor's boost, an output */
@@ -172,9 +175,7 @@ pwm_duty(uint32_t strength)
 static void
 boost(bool high)
 {
-	const uint32_t dat = reg_get(gpio, GPG1 + 4);
-
-	reg_put(gpio, GPG1 + 4, high ? dat | (1u << BOOST_PIN) : dat & ~(1u << BOOST_PIN));
+	b2l_pins_rmw((volatile uint32_t *)(gpio + GPG1 + 4), 1u << BOOST_PIN, high ? 1u << BOOST_PIN : 0);
 }
 
 static void
@@ -247,7 +248,7 @@ motor_setup(void)
 	reg_put(pwm, PWM_TCON, tcon);
 	reg_put(pwm, PWM_TCON, tcon & ~TCON1_UPDATE);
 	boost(false);
-	reg_put(gpio, GPG1, (reg_get(gpio, GPG1) & ~(0xfu << (4 * BOOST_PIN))) | (1u << (4 * BOOST_PIN)));
+	b2l_pins_rmw((volatile uint32_t *)(gpio + GPG1), 0xfu << (4 * BOOST_PIN), 1u << (4 * BOOST_PIN));
 	reg_put(gpio, GPP3, (reg_get(gpio, GPP3) & ~(0xfu << (4 * TOUT1_PIN))) | (2u << (4 * TOUT1_PIN)));
 	/* the bias on; MCONFIG: an LRA, PWM divided by 128, not enabled (bit 5, the internal PWM, is not ours to touch) */
 	if (!motor_bits(MAX77705_HAPTIC_MAINCTRL1, MAX77705_HAPTIC_BIAS, MAX77705_HAPTIC_BIAS) ||

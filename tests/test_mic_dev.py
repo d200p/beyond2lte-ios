@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Round 144: /dev/hakios-mic, from the kernel's side and from iOS's.
+
+b2l_mic_dev.h as it is against a made-up kernel, read by the audio plug-in's
+own functions as they are: who may open the device, whole reads or silence,
+the mark's file (missing, another kernel's, cut short), no device when the
+driver says so. And two things iOS's programs do with it: a rate or a format
+the plug-in has not is refused and named, a few times only; the camera goes on
+without sound when its audio source does not find its format.
+"""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+KERN = ROOT / "xnu-overlay/bsd/kern"
+plugin = (ROOT / "userspace/hakios-audio/audio_plugin.c").read_text(encoding="utf-8")
+camera = (ROOT / "userspace/camera27/camera27.c").read_text(encoding="utf-8")
+seed = (KERN / "b2l_userspace_seed.h").read_text(encoding="utf-8")
+hakios = (KERN / "b2l_hakios_dev.h").read_text(encoding="utf-8")
+assert seed.index('#include "b2l_hakios_dev.h"') < seed.index('#include "b2l_mic_dev.h"')
+# made before the audio device, so before audiomxd could look for either
+assert hakios.index("\tb2l_mic_dev_init();") < hakios.index("cdevsw_add(-1, &b2l_haud_cdevsw)")
+assert 'open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK)' in plugin
+
+
+def cut(text, first, last):
+    a = text.index(first)
+    return text[a:text.index(last, a)]
+
+
+MIC = cut(plugin, "static int mic = -1;", "/* the codec's input: the microphone's samples in each")
+REFUSED = cut(plugin, "static bool\nrefusal_said(void)", "static OSStatus\nset_property_data(")
+ASKED = cut(plugin, "\tif (address->mSelector == kAudioDevicePropertyNominalSampleRate) {\n\t\tif (size == sizeof(Float64)",
+            "\n}\n\n/*\n * The microphone (the device")
+SOURCE = cut(camera, "#define ERROR_NO_SUCH_THING", "static int\nno_stabilization(")
+
+TEST = r'''
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#ifndef EPERM
+#define EPERM 1
+#endif
+#ifndef ENXIO
+#define ENXIO 6
+#endif
+#ifndef EBUSY
+#define EBUSY 16
+#endif
+#ifndef EFAULT
+#define EFAULT 14
+#endif
+/* ---- the kernel ---- */
+#define dev_t k_dev_t
+#define caddr_t k_caddr_t
+#define user_ssize_t k_user_ssize_t
+#define uio k_uio
+#define proc k_proc
+#define cdevsw k_cdevsw
+#define printf k_printf
+#undef makedev
+#define makedev(a, b) (((a) << 8) | (b))
+#undef __unused
+#define __unused __attribute__((unused))
+#define DEVFS_CHAR 1
+#define UID_ROOT 0
+#define GID_WHEEL 0
+#define FREAD 1
+#undef FWRITE
+#define FWRITE 2
+#undef O_CREAT
+#define O_CREAT 0x200
+typedef int k_dev_t; typedef char *k_caddr_t; typedef long long k_user_ssize_t;
+struct k_proc;
+struct k_uio { char *at; k_user_ssize_t resid; int fail; };
+static k_user_ssize_t uio_resid(struct k_uio *u) { return u->resid; }
+static int uiomove(k_caddr_t p, int n, struct k_uio *u) {
+ if (u->fail) return EFAULT;
+ assert(n > 0 && n <= u->resid && n <= 512); memcpy(u->at, p, (size_t)n); u->at += n; u->resid -= n; return 0;
+}
+struct k_cdevsw {
+ int (*d_open)(k_dev_t, int, int, struct k_proc *), (*d_close)(k_dev_t, int, int, struct k_proc *);
+ int (*d_read)(k_dev_t, struct k_uio *, int), (*d_write)(k_dev_t, struct k_uio *, int);
+ int (*d_ioctl)(void), (*d_stop)(void), (*d_reset)(void); void *d_ttys;
+ int (*d_select)(void), (*d_mmap)(void), (*d_strategy)(void), (*d_reserved_1)(void), (*d_reserved_2)(void); int d_type;
+};
+static int eno_rdwrt(k_dev_t d, struct k_uio *u, int f) { (void)d; (void)u; (void)f; return 19; }
+static int eno_no(void) { return 19; }
+#define eno_ioctl eno_no
+#define eno_stop eno_no
+#define eno_reset eno_no
+#define eno_select eno_no
+#define eno_mmap eno_no
+#define eno_strat eno_no
+#define eno_getc eno_no
+#define eno_putc eno_no
+static const struct k_cdevsw *device; static unsigned node_mode; static char node_name[24];
+static int cdevsw_add(int index, const struct k_cdevsw *t) { assert(index == -1 && !device); device = t; return 24; }
+static void *devfs_make_node(int dev, int type, int uid, int gid, unsigned mode, const char *name) {
+ assert(dev == 24 << 8 && type == DEVFS_CHAR && !uid && !gid); node_mode = mode; snprintf(node_name, 24, "%s", name); return node_name;
+}
+static unsigned lines; static char line_[512];
+__attribute__((__format__(__printf__, 1, 2))) static void k_printf(const char *f, ...) {
+ va_list a; va_start(a, f); assert(vsnprintf(line_, sizeof line_, f, a) < 255); va_end(a); lines++;
+}
+static const char *who_runs = "audiomxd"; static bool root_runs;
+static void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "%s", who_runs); }
+typedef int kauth_cred_t;
+static kauth_cred_t kauth_cred_get(void) { return 1; }
+static int kauth_cred_issuser(kauth_cred_t c) { return c && root_runs; }
+/* the mark's file */
+typedef int *vnode_t; typedef void *vfs_context_t;
+#define NULLVP NULL
+#define VNODE_LOOKUP_NOFOLLOW 1
+#define UIO_READ 0
+#define UIO_WRITE 1
+#define UIO_SYSSPACE 2
+#define IO_SYNC 4
+#define F_FULLFSYNC 51
+static char file[64]; static int file_bytes = -1, file_open, flushed; static bool file_odd; static int the_vnode;
+static vfs_context_t vfs_context_kernel(void) { return &the_vnode; }
+static int vfs_context_ucred(vfs_context_t c) { (void)c; return 0; }
+static void *vfs_context_proc(vfs_context_t c) { return c; }
+static int vnode_open(const char *path, int mode, int cmode, int flags, vnode_t *vp, vfs_context_t c) {
+ (void)c; assert(!strcmp(path, "/usr/local/lib/.b2l-mic-start") && flags == VNODE_LOOKUP_NOFOLLOW);
+ if (file_bytes < 0) { if (!(mode & O_CREAT)) return 2; assert(cmode == 0644); file_bytes = 0; }
+ file_open++; *vp = &the_vnode; return 0;
+}
+static int vnode_close(vnode_t vp, int flags, vfs_context_t c) { (void)c; (void)flags; assert(vp == &the_vnode); file_open--; return 0; }
+static bool vnode_isreg(vnode_t vp) { (void)vp; return !file_odd; }
+static int vn_rdwr(int rw, vnode_t vp, char *base, int len, long long offset, int seg, int ioflag, int cred, int *resid, void *p) {
+ (void)vp; (void)ioflag; (void)cred; (void)p; assert(seg == UIO_SYSSPACE && offset == 0 && len == 19);
+ if (rw == UIO_WRITE) { memcpy(file, base, (size_t)len); if (file_bytes < len) file_bytes = len; *resid = 0; return 0; }
+ const int n = file_bytes < len ? file_bytes : len; memcpy(base, file, (size_t)n); *resid = len - n; return 0;
+}
+static int VNOP_IOCTL(vnode_t vp, int what, void *a, int b, vfs_context_t c) { (void)vp; (void)a; (void)b; (void)c; assert(what == F_FULLFSYNC); flushed++; return 0; }
+static char version[32] = "Darwin one";
+void b2l_sha256(const void *p, size_t n, uint8_t out[32]);
+void b2l_sha256(const void *p, size_t n, uint8_t out[32]) { memset(out, 0, 32); for (size_t i = 0; i < n; i++) out[i % 8] = (uint8_t)(out[i % 8] * 31 + ((const char *)p)[i]); }
+/* the driver */
+static char (*mark_read_)(void); static void (*mark_write_)(char); static int prepared = 1, driver_error, listening; static uint32_t have, asked_for; static int16_t next_sample;
+int b2l_mic_prepare(char (*r)(void), void (*w)(char));
+int b2l_mic_prepare(char (*r)(void), void (*w)(char)) { mark_read_ = r; mark_write_ = w; return prepared; }
+int b2l_mic_open(void); void b2l_mic_close(void); uint32_t b2l_mic_ready(uint32_t want); uint32_t b2l_mic_take(int16_t *out, uint32_t n);
+int b2l_mic_open(void) { if (driver_error) return driver_error; if (listening) return EBUSY; listening = 1; return 0; }
+void b2l_mic_close(void) { listening = 0; }
+uint32_t b2l_mic_ready(uint32_t want) { asked_for = want; return have >= want ? want : 0; }
+uint32_t b2l_mic_take(int16_t *out, uint32_t n) {
+ if (!listening) return 0;
+ assert(n && n <= 256 && n <= have); for (uint32_t i = 0; i < n; i++) out[i] = next_sample++; have -= n; return n;
+}
+#include "b2l_mic_dev.h"
+#undef printf
+
+/* ---- iOS: the plug-in's functions over that device ---- */
+typedef uint32_t UInt32; typedef uint64_t UInt64; typedef double Float64; typedef int32_t OSStatus;
+#define HAKIOS_AUDIO_RATE 48000
+#undef O_RDONLY
+#define O_RDONLY 0
+#undef O_NONBLOCK
+#define O_NONBLOCK 4
+#undef errno
+#undef strerror
+static int errno_;
+#define errno errno_
+#define strerror(e) ((e) == EPERM ? "not permitted" : (e) == ENXIO ? "not configured" : "another error")
+static char told[4096]; static unsigned tellings;
+__attribute__((__format__(__printf__, 1, 2))) static void say(const char *f, ...) {
+ char l[512]; va_list a; va_start(a, f); int n = vsnprintf(l, sizeof l, f, a); va_end(a);
+ assert(n < 199);                                                              /* the kernel takes no more of a line */
+ snprintf(told, sizeof told, "%s", l); tellings++;
+}
+static int k_open(const char *path, int flags) {
+ assert(!strcmp(path, "/dev/hakios-mic") && flags == (O_RDONLY | O_NONBLOCK));
+ int e = device->d_open(0, FREAD, 0, NULL); if (e) { errno = e; return -1; } return 7;
+}
+static long k_read(int fd, void *p, size_t n) {
+ struct k_uio u = { (char *)p, (k_user_ssize_t)n, 0 }; assert(fd == 7);
+ int e = device->d_read(0, &u, O_NONBLOCK); return e ? -1 : (long)((k_user_ssize_t)n - u.resid);
+}
+static void k_close(int fd) { assert(fd == 7); device->d_close(0, 0, 0, NULL); }
+#define open k_open
+#define read k_read
+#define close k_close
+#define ssize_t long
+@@MIC@@
+#undef open
+#undef read
+#undef close
+enum { kAudioDevicePropertyNominalSampleRate = 1, kAudioDeviceUnsupportedFormatError = -1000, kAudioHardwareBadPropertySizeError = -1001,
+       kAudioFormatFlagIsSignedInteger = 4 };
+typedef struct { Float64 mSampleRate; UInt32 mFormatID, mFormatFlags, mBytesPerPacket, mFramesPerPacket, mBytesPerFrame, mChannelsPerFrame, mBitsPerChannel; } AudioStreamBasicDescription;
+static AudioStreamBasicDescription format_of(UInt32 object) { (void)object; return (AudioStreamBasicDescription){ 48000, 'lpcm', 12, 8, 1, 8, 4, 16 }; }
+@@REFUSED@@
+static OSStatus set(UInt32 object, UInt32 selector, UInt32 size, const void *data) {
+ const struct { UInt32 mSelector; } where = { selector }, *address = &where;
+@@ASKED@@
+}
+/* ---- iOS: the camera's audio source ---- */
+typedef struct error { long code; } *id; typedef const char *SEL; typedef bool BOOL; typedef BOOL (*IMP)(id, SEL, id *);
+#define nil NULL
+#define YES true
+static long k_code(id e, SEL s) { assert(!strcmp(s, "code")); return e->code; }
+#define objc_msgSend k_code
+#define sel_registerName(n) n
+@@SOURCE@@
+static struct error source_error; static BOOL source_starts;
+static BOOL source(id self, SEL s, id *e) { (void)self; (void)s; if (!source_starts && e) *e = source_error.code ? &source_error : nil; return source_starts; }
+
+int main(void) {
+ int16_t pcm[5000]; char letter;
+ /* no microphone wanted: no device, and the plug-in gives silence */
+ prepared = 0; b2l_mic_dev_init(); assert(!device);
+ prepared = 1; b2l_mic_dev_init(); assert(device && node_mode == 0666 && !strcmp(node_name, "hakios-mic") && lines == 1 && !listening);
+ assert(device->d_write(0, NULL, 0) == 19);
+
+ /* who may listen */
+ who_runs = "SomeApp"; assert(device->d_open(0, FREAD, 0, NULL) == EPERM && !listening && lines == 2 && strstr(line_, "SomeApp may not listen"));
+ who_runs = "audiomxd2"; assert(device->d_open(0, FREAD, 0, NULL) == EPERM);
+ who_runs = ""; assert(device->d_open(0, FREAD, 0, NULL) == EPERM);
+ for (int i = 0; i < 100; i++) assert(device->d_open(0, FREAD, 0, NULL) == EPERM);
+ assert(lines == 17);                                                          /* said sixteen times */
+ who_runs = "sh"; root_runs = true; assert(device->d_open(0, FREAD, 0, NULL) == 0 && listening); device->d_close(0, 0, 0, NULL); root_runs = false;
+ who_runs = "audiomxd"; assert(device->d_open(0, FREAD | FWRITE, 0, NULL) == EPERM && !listening);
+
+ /* the plug-in listens: silence until there is a whole read, then everything in order */
+ codec_open(); assert(listening && strstr(told, "(/dev/hakios-mic: open)") && device->d_open(0, FREAD, 0, NULL) == EBUSY);
+ have = 511; next_sample = 1000; memset(pcm, 9, sizeof pcm);
+ codec_read_mono(pcm, 512); assert(asked_for == 512 && !pcm[0] && !pcm[511] && pcm[512] && mic_short == 0);
+ have = 512 + 4096; codec_read_mono(pcm, 512); assert(pcm[0] == 1000 && pcm[511] == 1511 && have == 4096 && mic_first == 512);
+ codec_read_mono(pcm, 4096); assert(pcm[0] == 1512 && pcm[4095] == 5607 && have == 0);
+ codec_read_mono(pcm, 512); assert(!pcm[0] && mic_short == 1);
+ codec_close(); assert(!listening && mic == -1);
+ driver_error = ENXIO; codec_open(); assert(mic == -1 && strstr(told, "not configured")); codec_read_mono(pcm, 512); codec_close(); driver_error = 0;
+ /* a read larger than the largest, an odd one, none, one that faults */
+ listening = 1; have = 1u << 20;
+ { struct k_uio u = { (char *)pcm, 10000, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 4096 && u.resid == 10000 - 8192); }
+ { struct k_uio u = { (char *)pcm, 7, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 3 && u.resid == 1); }
+ { struct k_uio u = { (char *)pcm, 0, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 0); }
+ { struct k_uio u = { (char *)pcm, 512, 1 }; assert(device->d_read(0, &u, 0) == EFAULT); }
+ listening = 0; { struct k_uio u = { (char *)pcm, 512, 0 }; assert(!device->d_read(0, &u, 0) && u.resid == 512); }     /* switched off between */
+
+ /* the mark: this kernel's letter and nobody else's */
+ assert(mark_read_() == 0 && file_bytes == -1);
+ mark_write_('S'); assert(file_bytes == 19 && flushed == 1 && mark_read_() == 'S'); mark_write_('D'); assert(mark_read_() == 'D' && !file_open);
+ letter = file[5]; file[5] = letter == '0' ? '1' : '0'; assert(mark_read_() == 0); file[5] = letter; assert(mark_read_() == 'D');
+ file_bytes = 18; assert(mark_read_() == 0); file_bytes = 19; file_odd = true; assert(mark_read_() == 0 && !file_open);
+
+ /* a rate and a format the plug-in has not: refused, named, forty times at most */
+ Float64 rate = 48000; assert(set(5, 1, 8, &rate) == 0); tellings = 0;
+ rate = 44100; assert(set(5, 1, 8, &rate) == kAudioDeviceUnsupportedFormatError && strstr(told, "object 5: a nominal rate of "));
+ AudioStreamBasicDescription f = format_of(0); assert(set(6, 2, sizeof f, &f) == 0 && set(6, 2, 4, &f) == kAudioHardwareBadPropertySizeError && tellings == 1);
+ f.mChannelsPerFrame = 1; f.mFormatFlags = 9; f.mBitsPerChannel = 32; f.mBytesPerFrame = 4; f.mSampleRate = 16000;
+ assert(set(6, 2, sizeof f, &f) == kAudioDeviceUnsupportedFormatError && strstr(told, "stream 6: refused "));
+ for (int i = 0; i < 100; i++) assert(set(6, 2, sizeof f, &f) == kAudioDeviceUnsupportedFormatError);
+ assert(tellings == 40);
+
+ /* the camera: no sound device, or not its format: the picture goes on. Anything else stays an error. */
+ original_audio_source_start = source; id e = nil;
+ source_starts = true; assert(audio_source_start(nil, "start:", &e) && e == nil); source_starts = false; tellings = 0;
+ source_error.code = -10868; assert(audio_source_start(nil, "start:", &e) && e == nil && tellings == 1 && strstr(told, "error -10868"));
+ source_error.code = 1852797029; assert(audio_source_start(nil, "start:", &e) && e == nil && tellings == 1);
+ source_error.code = -10851; assert(!audio_source_start(nil, "start:", &e) && e == &source_error);
+ source_error.code = 0; e = nil; assert(!audio_source_start(nil, "start:", &e) && !audio_source_start(nil, "start:", NULL));
+ puts("PASS");
+ return 0;
+}
+'''.replace("@@MIC@@", MIC).replace("@@REFUSED@@", REFUSED).replace("@@ASKED@@", ASKED).replace("@@SOURCE@@", SOURCE)
+with tempfile.TemporaryDirectory() as tmp:
+    src, exe = Path(tmp) / "micdev.c", Path(tmp) / "micdev"
+    src.write_text(TEST, encoding="utf-8")
+    subprocess.run(["clang", "-std=gnu11", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-four-char-constants", "-Wno-multichar",
+                    "-fsanitize=address,undefined", "-I", str(KERN), str(src), "-o", str(exe)], check=True)
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0 and run.stdout.strip() == "PASS", run.stdout + run.stderr[-2000:]
+print("test_mic_dev: ok")

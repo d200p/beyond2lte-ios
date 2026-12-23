@@ -169,6 +169,7 @@ const char b2l_cam_setting[]="DYLD_INSERT_LIBRARIES=" B2L_CAM_LIBRARY;
 const char b2l_cam_setting[]="";
 #endif
 #include "b2l_hakios_dev.h"
+#include "b2l_mic_dev.h"
 static void b2l_devices_publish(vfs_context_t ctx)
 {
     b2l_hakios_seed(ctx);   /* /dev/hakios-audio, -torch, -camera and the audio plug-in */

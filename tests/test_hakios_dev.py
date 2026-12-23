@@ -151,6 +151,7 @@ int b2l_camera_command(uint32_t command, uint32_t a, uint32_t b, uint32_t c) {
 }
 int b2l_camera_open(struct k_proc *p); int b2l_camera_open(struct k_proc *p) { (void)p; return camera_answer == ENODEV ? 0 : camera_answer; }
 void b2l_camera_close(void); void b2l_camera_close(void) { camera_closes++; }
+static int mic_inits; void b2l_mic_dev_init(void); void b2l_mic_dev_init(void) { mic_inits++; }     /* tests/test_mic_dev.py */
 static uint32_t torch_level = 99; static int torch_result;
 int b2l_torch_set(uint32_t permille);
 int b2l_torch_set(uint32_t permille) { torch_level = permille; return torch_result; }
@@ -197,15 +198,15 @@ int main(void) {
 #if SCENARIO == 1
  arg_cam = 0; arg_audio = 0;
  b2l_hakios_seed(&context);
- assert(!majors && !node_count && !made_count && !publish_count && lines == 1 && !camera_inits && video_inits == 1 && sensor_inits == 1 && !motor_inits);
+ assert(!majors && !node_count && !made_count && !publish_count && lines == 1 && !camera_inits && video_inits == 1 && sensor_inits == 1 && !motor_inits && !mic_inits);
 #elif SCENARIO == 3
  fail_directory = 2;
  b2l_hakios_seed(&context);
- assert(node_count == 3 && made_count == 2 && !publish_count && !syncs && table("hakios-audio") && video_inits == 1 && sensor_inits == 1 && motor_inits == 1);
+ assert(node_count == 3 && made_count == 2 && !publish_count && !syncs && table("hakios-audio") && video_inits == 1 && sensor_inits == 1 && motor_inits == 1 && mic_inits == 1);
 #else
  b2l_hakios_seed(&context);
  b2l_hakios_seed(&context);                                   /* once only */
- assert(video_inits == 1 && camera_inits == 1 && majors == 3 && node_count == 3 && table("hakios-torch") && table("hakios-camera") && table("hakios-audio"));
+ assert(video_inits == 1 && camera_inits == 1 && mic_inits == 1 && majors == 3 && node_count == 3 && table("hakios-torch") && table("hakios-camera") && table("hakios-audio"));
  const struct k_cdevsw *audio = table("hakios-audio"), *torch = table("hakios-torch"), *camera = table("hakios-camera");
  assert(audio != torch && torch != camera && !audio->d_open(0, 0, 0, NULL) && !audio->d_close(0, 0, 0, NULL));
  char current[64]; memset(current, 'x', sizeof current);
@@ -233,7 +234,7 @@ int main(void) {
  u = (struct k_uio){ (char *)pcm, 400, 1, 1 };
  assert(audio->d_write(0, &u, 0) == EFAULT && sink_frames == 256);
  u = (struct k_uio){ (char *)pcm, 64, 0, 0 };
- assert(audio->d_read(0, &u, 0) == 19);                      /* nothing to read: no microphone yet */
+ assert(audio->d_read(0, &u, 0) == 19);                      /* nothing to read: the microphone is another device */
  /* the volume iOS sets */
  struct b2l_haud_volume volume = { 12, 1 };
  assert(!audio->d_ioctl(0, B2L_HAUD_SET_VOLUME, (char *)&volume, 0, NULL) && vol_below == 12 && vol_muted == 1);

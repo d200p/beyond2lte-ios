@@ -7,8 +7,10 @@ these sources by this repository's own workflow.
 | Where | From | Licence |
 | --- | --- | --- |
 | `xnu-overlay/iokit/Kernel/arm/B2LBluetooth.cpp`, `B2LAudio.h`, `b2l_soc.h` | malthiscode/ios-b1lte, branch `ios-27` at 8063f4d (the Galaxy S10 itself) | BSD-2-Clause |
-| `userspace/b2l-bluetool.c` | the same (its `userland/bluetool`) | BSD-2-Clause |
-| `userspace/hakios-audio/` | HakiOS's audio plug-in (oosexgang/hakios-xnu-kernel), with ios-b1lte's changes for this phone | APSL 2.0 (`LICENSE.APSL-2.0.txt` there) |
+| `xnu-overlay/iokit/Kernel/arm/B2LMic.h` | the same (its `drivers/audio/B2LMic.h`), modified: powered only while iOS records (round 144) | BSD-2-Clause |
+| `xnu-overlay/iokit/Kernel/arm/b2l_mic_level.h` | Scion-Project/scion-kernel at c6d7c0fd5, `drivers/audio/hakios.mic_level.h` (round 144) | MIT-0 |
+| `userspace/b2l-bluetool.c` | the same as `B2LMic.h` (its `userland/bluetool`) | BSD-2-Clause |
+| `userspace/hakios-audio/` | HakiOS's audio plug-in (oosexgang/hakios-xnu-kernel), with ios-b1lte's changes for this phone; the refused formats' lines from scion-kernel at 52ef477ea | APSL 2.0 (`LICENSE.APSL-2.0.txt` there) |
 | `xnu-overlay/bsd/dev/b2l_camera.c`, `bsd/dev/camera/b2l_cam_model.h` | malthiscode/ios-b1lte, `ios-27` at 8063f4d: `drivers/camera/B2LCamSensor.h`, `B2LCamStream.h`, `B2LCamFocus.h` (round 144) | APSL 2.0 (the text: `userspace/hakios-audio/LICENSE.APSL-2.0.txt`) |
 | `userspace/camera27/` | Scion's camera library (Scion-Project/hackios-xnu-kernel), as ios-b1lte builds it | MIT, MIT-0 where a file says so (`NOTICE`, `LICENSE.MIT.txt` there) |
 
@@ -71,5 +73,4 @@ Samsung's and Broadcom's: it is not here, and the scripts that put it into an
 image run on the owner's computer.
 
 Not taken from ios-b1lte: its Wi-Fi driver and its display code (other
-licences), its microphone and scaler drivers (they need its PMIC and battery-bus
-code, which this tree does differently), and any of its prebuilt payloads.
+licences), its scaler driver, and any of its prebuilt payloads.

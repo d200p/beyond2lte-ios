@@ -184,7 +184,7 @@ followed projects now have. In the order in which it would be felt.
 | Video above 144p | the MFC block decodes H.264 and HEVC, written in this round and not run (docs/video-decoder.md) | the phone's first boot with it |
 | Fluid animation | about 12 ms for each full-screen layer; the job interrupt is in this round | the bench of this round decides what comes next |
 | Haptics | the MAX77705's motor, written in this round and not run (docs/audio-bringup.md) | the phone's first boot with it |
-| Microphones | none | the codec brought up and ABOX's capture side (docs/audio-bringup.md) |
+| Microphones | the two on the CS47L93 codec, on only while iOS records, written in round 144 and not run (docs/audio-bringup.md) | the phone's first recording with it |
 | Cameras | the torch only | sensors, the image processor: far |
 | Motion, compass, barometer | the BCM47752 sensor hub, written in this round and not run (docs/sensors-bringup.md) | the phone's first boot with it |
 | Automatic brightness, proximity | read for the log only | the panel's own light taken out of the light sensor's reading |

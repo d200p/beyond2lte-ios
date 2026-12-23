@@ -13,7 +13,7 @@ assert "SPDX-License-Identifier: MIT-0" in driver[:60]
 BARRIER = '__asm__ volatile("dsb oshst" ::: "memory");'
 assert driver.count(BARRIER) == 1
 driver = re.sub(r"^#include <.*>\n", "", driver, flags=re.M).replace('#include "haptic/', '#include "').replace(BARRIER, "host_wrote(base, off);")
-driver = re.sub(r"^extern (vm_offset_t ml_io_map|int b2l_max77705_top_(read|write)|void b2l_haptics_retract)\(.*\);\n", "", driver, flags=re.M)
+driver = re.sub(r"^extern (vm_offset_t ml_io_map|int b2l_max77705_top_(read|write)|void b2l_haptics_retract|void b2l_pins_rmw)\(.*\);\n", "", driver, flags=re.M)
 driver = driver.replace("void b2l_haptic_init(void);\nint b2l_haptic_mode(void);\nvoid b2l_haptic_audio_restarts(void);\nvoid b2l_haptic_quiesce(void);\n",
                         "static void b2l_haptic_init(void);\nstatic int b2l_haptic_mode(void);\nstatic void b2l_haptic_audio_restarts(void);\nstatic void b2l_haptic_quiesce(void);\n")
 driver = re.sub(r"\bprintf\(", "driver_said(", driver)
@@ -25,8 +25,10 @@ MUTANTS = [
      "\treg_put(pwm, PWM_TCON, reg_get(pwm, PWM_TCON) & ~(TCON1_START | TCON1_RELOAD));\n\t(void)motor_bits"),
     ("the chip left enabled after a run", "\t(void)motor_bits(MAX77705_HAPTIC_MCONFIG, MAX77705_HAPTIC_ENABLE, 0);\n", ""),
     ("a run that goes on though the chip did not answer", "\t\tpwm_duty(0);\n\t\treg_put(pwm, PWM_TCON, reg_get(pwm, PWM_TCON) & ~(TCON1_START | TCON1_RELOAD));\n\t\tboost(false);\n\t\tmotor_on = false;\n", ""),
-    ("the boost an output before it is low", "\tboost(false);\n\treg_put(gpio, GPG1, (reg_get", "\treg_put(gpio, GPG1, (reg_get"),
+    ("the boost an output before it is low", "\tboost(false);\n\tb2l_pins_rmw(", "\tb2l_pins_rmw("),
     ("the pin's neighbours cleared", "(reg_get(gpio, GPP3) & ~(0xfu << (4 * TOUT1_PIN)))", "0"),
+    ("the shared bank changed without the lock", "\tb2l_pins_rmw((volatile uint32_t *)(gpio + GPG1 + 4), 1u << BOOST_PIN, high ? 1u << BOOST_PIN : 0);",
+     "\treg_put(gpio, GPG1 + 4, (reg_get(gpio, GPG1 + 4) & ~(1u << BOOST_PIN)) | (high ? 1u << BOOST_PIN : 0));"),
     ("another timer stopped", "tcon = (reg_get(pwm, PWM_TCON) & ~TCON1_START) | TCON1_UPDATE", "tcon = TCON1_UPDATE"),
     ("the PWM's clock not opened", "\treg_put(cmu, CMU_GATE_PWM, reg_get(cmu, CMU_GATE_PWM) | CMU_GATE_ON);\n", ""),
     ("the S9's gate", "#define CMU_GATE_PWM            0x2020", "#define CMU_GATE_PWM            0x2044"),

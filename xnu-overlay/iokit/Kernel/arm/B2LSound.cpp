@@ -26,6 +26,9 @@
  * the set-up stages, 6 an audible beep, 7 the default: iOS's path, silent
  * until iOS plays), b2l_audio_max, b2l_audio_adt=0 (no acoustic id).
  *
+ * Round 144: the microphones, B2LMic.h (b2l_mic=0..2, b2l_mic_vol): nothing of
+ * theirs runs until iOS opens /dev/hakios-mic (bsd/kern/b2l_mic_dev.h).
+ *
  * What iOS needs to know (ios-b1lte builds 0273 to 0277):
  * - IODeviceTree:/product/audio acoustic-id: without it iOS's VirtualAudio
  *   has no routing for the phone ("Product with Acoustic ID '0' is not
@@ -47,6 +50,7 @@
 #include <string.h>
 #include "B2LAudio.h"
 #include "b2l_product_id.h"
+#include "B2LMic.h"
 
 extern "C" void proc_selfname(char *buf, int size);
 extern "C" int proc_selfpid(void);

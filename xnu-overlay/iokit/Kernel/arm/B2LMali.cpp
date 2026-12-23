@@ -91,7 +91,11 @@ extern "C" uint64_t gDramBase, gDramSize;      /* osfmk/arm/arm_init.c, from /ch
 #define B2L_CALL_KINDS         12              /* selectors timed by externalMethod */
 #define B2L_ACPM_CHANNEL_PMIC  2               /* DT s2mps19mfd acpm-ipc-channel */
 #define B2L_PMIC_TYPE_RTC      2               /* s2mps19_core.c I2C_ADDR_RTC */
+#define B2L_PMIC_TYPE_PM       1               /* the supplies' registers */
+#define B2L_PMIC_L18CTRL       0x57            /* LDO18M: enable [7:6], 0.7 V + 12.5 mV a step [5:0] */
+#define B2L_PMIC_L18_1V2       40
 #define B2L_PMIC_FUNC_READ     0               /* acpm_mfd.h FUNC_* */
+#define B2L_PMIC_FUNC_WRITE    1
 #define B2L_PMIC_FUNC_UPDATE   2
 #define B2L_PMIC_RTC_WTSR_SMPL 0x01            /* rtc-s2mp.h */
 #define B2L_PMIC_RTC_CAPSEL    0x03
@@ -3669,7 +3673,19 @@ int
 B2LMali::pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read)
 {
 	uint32_t cmd[4] = { (uint32_t)(type & 0xf) << 8 | reg, (uint32_t)func | (uint32_t)value << 8 | (uint32_t)mask << 16, 0, 0 };
-	if (!pmicReady || !b2l_acpm_call(&acpm, &acpmPmic, cmd)) {
+	/* Round 144: the microphone asks too (b2l_pmic_rw), and two at once would take each other's place in the queue.
+	 * A call ends within 50 ms by itself; whoever holds the queue longer was stopped for good (the power going off),
+	 * and is not waited for. */
+	static bool busy;
+	if (!pmicReady) {
+		return -1;
+	}
+	for (uint32_t us = 0; __atomic_exchange_n(&busy, true, __ATOMIC_ACQUIRE) && us < 100000; us += 10) {
+		IODelay(10);
+	}
+	bool answered = b2l_acpm_call(&acpm, &acpmPmic, cmd) != 0;
+	__atomic_store_n(&busy, false, __ATOMIC_RELEASE);
+	if (!answered) {
 		return -1;
 	}
 	if (read != NULL) {
@@ -3733,6 +3749,24 @@ b2l_pmic_power_off_prepare(void)
 	if (mali != NULL) {
 		mali->pmicPowerOffPrepare();
 	}
+}
+
+/*
+ * Round 144, for the microphones (B2LMic.h): one register of the PMIC's supplies (type 1), read (func 0) or written
+ * (func 1). The only one that may be written is LDO18M's, "vdd_codec_1p2", the audio codec's core, and never above the
+ * 1.2 V the device tree gives it: a wrong number here must not reach another supply. 0: done.
+ */
+extern "C" int
+b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
+{
+	B2LMali *mali = gB2LMaliPresent;
+	if (mali == NULL || v == NULL || type != B2L_PMIC_TYPE_PM || reg > 0xff ||
+	    (func != B2L_PMIC_FUNC_READ && (func != B2L_PMIC_FUNC_WRITE || reg != B2L_PMIC_L18CTRL ||
+	    (*v & 0x3f) > B2L_PMIC_L18_1V2))) {
+		return -1;
+	}
+	return mali->pmicCall((uint8_t)func, (uint8_t)type, (uint8_t)reg, func == B2L_PMIC_FUNC_WRITE ? *v : 0, 0,
+	           func == B2L_PMIC_FUNC_READ ? v : NULL);
 }
 
 bool

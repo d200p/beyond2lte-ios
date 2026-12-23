@@ -35,7 +35,8 @@
  *     arguments are as on 16.5 in iOS 27.0.1 (checked here by the number of arguments and the return type before it is
  *     replaced; a method that differs is left alone and said):
  *       +[BWCoreImageFilterRenderer prewarmPortraitFilterVersion:semanticStyleFilters:]  skipped (no portrait here)
- *       -[BWAudioSourceNode start:]                     a 'nope' (no capture audio) taken as started
+ *       -[BWAudioSourceNode start:]                     a 'nope' (no capture audio) or a -10868 (a format the sound
+ *                                                       server does not give) taken as started
  *       -[FigVideoCaptureConnectionConfiguration videoStabilizationMethod], -videoStabilizationType   0: none (no ISP)
  *       -[FigCaptureStillImageSettings qualityPrioritization]   at most 1 (one frame, no SIS bracket)
  *       -[BWGNRNode renderSampleBuffer:forInput:]       the picture passed on as it came (no noise reduction to do)
@@ -148,23 +149,34 @@ prewarm_portrait_filter(id self, SEL selector, unsigned version, BOOL styles)
 	(void)self, (void)selector, (void)version, (void)styles;
 }
 
-#define ERROR_NO_SUCH_THING     1852797029      /* 'nope' */
+#define ERROR_NO_SUCH_THING     1852797029L     /* 'nope' */
+#define ERROR_FORMAT            (-10868L)       /* S10 port, round 144: kAudioUnitErr_FormatNotSupported, now that the audio plug-in has inputs. On a
+	                                         * Galaxy S9 (scion-kernel 75fa9d9b1) it came instead of 'nope', and passed on
+	                                         * it ended the session and began it again every second and a half */
 static IMP original_audio_source_start;
+
+/* only the sound is missing: the picture can run without it */
+static bool
+audio_source_may_fail(long code)
+{
+	return code == ERROR_NO_SUCH_THING || code == ERROR_FORMAT;
+}
 
 static BOOL
 audio_source_start(id self, SEL selector, id *error)
 {
 	BOOL started = ((BOOL (*)(id, SEL, id *))original_audio_source_start)(self, selector, error);
 	id made = error != NULL ? *error : nil;
+	long code = started || made == nil ? 0 : ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code"));
 	static bool said;
 
-	if (started || made == nil || ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code")) != ERROR_NO_SUCH_THING) {
+	if (!audio_source_may_fail(code)) {
 		return started;
 	}
 	*error = nil;
 	if (!said) {
 		said = true;
-		say("there is no capture audio: the session's audio source gives nothing, and the camera runs without it");
+		say("there is no capture audio (error %ld): the session's audio source gives nothing, and the camera runs without it", code);
 	}
 	return YES;
 }

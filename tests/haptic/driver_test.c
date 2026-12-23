@@ -65,10 +65,12 @@ static int b2l_max77705_top_write(uint8_t reg, uint8_t value)
 
 /* after every write of a register: what must hold at all times */
 static uint64_t on_since, longest, driven;
-static bool was_on;
+static bool was_on, pins_held;
 static void host_wrote(vm_offset_t base, uint32_t off)
 {
 	const uint32_t *word = (const uint32_t *)(base + off);
+	/* GPG1 is not the motor's alone (the audio codec's reset is its pin 0) */
+	CHECK((word != &GPIO(0xA0) && word != &GPIO(0xA4)) || pins_held, "the shared pin bank changed without its lock");
 	if (word >= gpio_regs && word < gpio_regs + 0x400) {
 		CHECK(off == 0x60 || off == 0xA0 || off == 0xA4, "pin bank at %x", off);
 		CHECK((GPIO(0x60) & ~0xf0u) == 0x12345608u && (GPIO(0xA0) & ~0xf0000000u) == 0x01111111u && (GPIO(0xA4) & ~0x80u) == 0x15u,
@@ -84,6 +86,13 @@ static void host_wrote(vm_offset_t base, uint32_t off)
 			    PWM(0x18) - PWM(0x1C), PWM(0x18) + 1);
 		}
 	}
+}
+static void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value)
+{
+	pins_held = true;
+	*reg = (*reg & ~mask) | (value & mask);
+	host_wrote((vm_offset_t)gpio_regs, (uint32_t)((const volatile uint8_t *)reg - (const volatile uint8_t *)gpio_regs));
+	pins_held = false;
 }
 static void look(void)
 {

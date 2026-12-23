@@ -75,8 +75,8 @@ code is used (`docs/third-party.md`):
   (patch 0080): the phone's counter runs at 26 MHz and iOS's audio thread asks
   for 1200 ticks.
 
-`b2l_audio_ios=0`: no device and no plug-in. Not here yet: the microphones
-(see below), the earpiece as a route of its own, Bluetooth audio (it stutters
+`b2l_audio_ios=0`: no device and no plug-in. The microphones came with round
+144 (see below). Not here yet: the earpiece as a route of its own, Bluetooth audio (it stutters
 in ios-b1lte).
 
 ## Round 136: the vibration motor
@@ -140,24 +140,137 @@ and checks the caller as for the operation beside them; the rest is for a
 performance controller this phone does not have. Test:
 `tests/test_work_interval_turns.py`.
 
-## The microphones: what is missing
+## Round 144: the microphones
 
-Looked at in round 136, not written. Scion's S9 records with iOS 27; its path
-is a digital microphone on the CS47L93 codec, the codec's I2S into ABOX, and
-ABOX writing a ring in memory. The plug-in here already has the input side
-(`/dev/hakios-mic`). Two pieces are missing:
+Written and tested on the computer; **not run on this phone yet**.
 
-1. **The codec itself.** The speaker does not go through it, so nothing here
-   has spoken to the CS47L93 yet (`spi@10470000`, reset gpg1-0, supplies LDO17
-   and LDO18, both to be switched on). By the device tree the two microphones
-   sit where the S9's do: DMIC1 on IN3L with MICBIAS1A, DMIC2 on IN4L with
-   MICBIAS1B, both clocked from MICBIAS1's supply. Scion's steps for the
-   inputs should fit; the bring-up before them is this phone's own.
-2. **ABOX's capture side** for the 9820 (UAIF0, NSRC, WDMA). The speaker's
-   path was brought up here register by register, and the 9810's register
-   numbers do not carry over.
+| Part | Where |
+| --- | --- |
+| The codec, the capture, their life | `xnu-overlay/iokit/Kernel/arm/B2LMic.h`, part of `B2LSound.cpp` |
+| What the samples say of the microphone | `b2l_mic_level.h` beside it |
+| `/dev/hakios-mic` and the mark on the disk | `xnu-overlay/bsd/kern/b2l_mic_dev.h` |
+| The codec's supply (LDO18M) | `b2l_pmic_rw` in `B2LMali.cpp`, which owns the PMIC's channel |
+| Tests | `tests/test_mic.py` (the driver on a made-up phone), `tests/test_mic_dev.py` (the device, the plug-in, the camera) |
 
-It is a round of its own: it shares ABOX with the speaker, which works.
+### What the phone has
+
+Two microphones of its own, both digital, both on the Cirrus CS47L93:
+
+| | Place | Data | Supply switch | Used by |
+| --- | --- | --- | --- | --- |
+| DMIC1 | bottom, the main one | IN3L | MICBIAS1A | the default (`b2l_mic=1`) |
+| DMIC2 | top | IN4L | MICBIAS1B | `b2l_mic=2`, to try it |
+| a headset's | the 3.5 mm jack | IN1BL, analog | MICBIAS2A | nobody: there is no jack detection here |
+
+The codec is on `spi@10470000` (gpp0-4 to 7, spoken to by hand, as ios-b1lte
+does), its reset on gpg1-0, its core on LDO18M of the PMIC (1.2 V, the only
+value the driver can write), its I/O on LDO17M, always on. It takes the 26 MHz
+of the SoC's CLKOUT0 and makes 49.152 MHz with its own FLL1. It is an I2S slave:
+ABOX is the master.
+
+    microphone -> CS47L93 IN3L -> AIF1 (both slots) -> gpb0-1..4 -> UAIF0
+      -> NSRC0 -> SIFM0 -> WDMA1 -> a ring in memory -> /dev/hakios-mic
+      -> the audio plug-in's device "Codec" (four channels, all the same) -> iOS
+
+48 kHz, 16 bits. The ring holds 16 periods of 20 ms.
+
+### When it runs
+
+Only while iOS has the device open. At boot nothing is touched but the boot
+arguments. `open()` and `close()` only say what is wanted; a thread does the
+work, so iOS's sound thread never waits. The first samples come about a tenth
+of a second after the opening, by the test's clock (silence until then). Half a second after the
+last close everything is as it was found: the capture stopped, the codec in
+reset, its supply, its clock and all the pins put back.
+
+Before the first register the driver looks at the power domain, the clock
+gates of both blocks and the PLL, and starts only while the loudspeaker's path
+is up (it always is, from a few seconds after the boot). The two share two
+registers of ABOX: one is only read, in the other only UAIF0's bit is changed.
+Whatever the route of the playback is (speaker, Bluetooth, USB), none of it
+passes through UAIF0.
+
+The codec's reset shares its pin bank (gpg1) with the vibration motor's boost.
+The motor's driver changed that bank without a lock, which was right while it
+was alone; both now go through `b2l_pins_rmw`.
+
+If something does not answer, it is put back and tried again a second later,
+three times; then the microphones stay off until the next boot. The first try
+of a build leaves a mark on the disk (`/usr/local/lib/.b2l-mic-start`), as the
+sensor hub does: two tries that never ended are the last.
+
+Only `audiomxd` may open the device (and root). iOS asks the owner before an
+app may use the microphone, and it asks inside audiomxd: a device that any
+program could open would go round the question.
+
+### What was seen, and where
+
+- **On this phone's model**, by ios-b1lte (boots 0496 and 0515): the supply goes
+  on, the codec answers (ID 6371), FLL1 locks, the main microphone's supply and
+  input go on.
+- **On a Galaxy S9**, by Scion: the same codec, the same steps, and sound
+  recorded with iOS 27 through this plug-in. Its ABOX is the version before.
+- **Nowhere yet**: sound through WDMA1 on this phone's ABOX (2.0.1). The
+  registers' places are Samsung's; that the format and burst fields of WDMA1's
+  control lie where the playback's do is inferred from the S9.
+- **Tried by nobody**: DMIC2. That it is the one at the top is what Android's
+  mixer calls it.
+
+### Why iOS stopped recording
+
+- **Here it did not.** In boot 148 Siri went the whole way: the permission was
+  given, the route was the built-in microphone, the voice chain ran at 48 kHz
+  with four channels, and the plug-in was asked for 0.36 s of sound. It found no
+  `/dev/hakios-mic` and gave silence; Siri then stopped because its server was
+  out of reach. The missing piece on that road was the device.
+- **ios-b1lte's Voice Memos** never opened the microphone. One cause was its
+  sandbox, which refused the extension class tccd hands out with the
+  permission; here that has been given since round 122
+  (`b2l_sandbox_extensions.h`). It said a second one remained and did not find
+  it. Voice Memos has never been opened on our phone, so this stays open.
+- `HALS_IOStreamDSP ... failed to run DSP` belongs to the loudspeaker's chain
+  (the speaker's protection, which wants the amplifiers' feedback), never to
+  the microphone's. The sound plays all the same. Left alone.
+- `security.mac.sandbox.audio_active failed: 2` is a notice to Apple's sandbox,
+  which is not in this kernel. Nothing waits for an answer. Not made up.
+- A program that asks the plug-in for 44100 Hz, or for another format, is
+  refused as before, and the log now names what it asked for.
+- **The camera.** With a sound device that has inputs, the capture's audio
+  source can fail with -10868 (a format it does not find) where it failed with
+  'nope' before. On Scion's S9 that ended the camera's session again and again.
+  `camera27.c` now lets the picture go on without sound in both cases.
+
+### Not done
+
+- The headset's microphone and the jack.
+- Four channels that differ: iOS gets the same microphone in each, so its beam
+  forming has nothing to work with.
+- The input's delay (about 21 ms in the ring) is not told to iOS: the plug-in
+  says 0, as on the two phones that record.
+- iOS's sound programs convert host time with a 24 MHz clock built in, and
+  this phone's counter runs at 26. Pitch and speed come from the sample clock
+  and are right; times worked out from the host clock are 8 % off. Scion
+  changes 12 files of iOS's cache for it; here that is not done.
+- Calls over the net need the network and the other side; nothing of theirs
+  was tried.
+
+### What the log says
+
+Lines start with `B2L MIC:`. The first start of a boot lists every register it
+changes; later ones take one line.
+
+    B2L MIC: listening after 80 ms: the main microphone (bottom, IN3L) at +8.0 dB
+    B2L MIC: iOS stops listening: 5.90 s given of 6.00 s recorded, 0 gaps, ...
+    B2L MIC: level: RMS 2.3, peak 9 of 32768, zeroes 172 of 1000 (...): floor: a live microphone in a silent room
+
+The last word is the verdict: `sound` or `floor` are a microphone that works,
+`ZEROES` a path that gives nothing, `FAINT` a stuck or shifted bit, `CLIPS` too
+much gain. `NOT MOVING` after `wdma1` means the codec's clocks did not reach
+the capture, or a field of WDMA1's is elsewhere. No sample is ever logged.
+
+Boot arguments: `b2l_mic=0` none (no device: the plug-in records silence, as
+before), `1` the main one, `2` the top one; `b2l_mic_vol=` the digital volume,
+0x80 is 0 dB, half a dB a step, 0x90 by itself, 0x9a at most.
 
 ## Round 127 (boot 127): it plays, and it sounds bad
 

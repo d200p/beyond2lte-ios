@@ -10,3 +10,6 @@ more change for this tree, marked "S10 port" in audio_plugin.c: a bundle the ker
 aside (b2l_bundle_is_current). Built by scripts/build-gpu-library.py; the kernel side is
 xnu-overlay/bsd/kern/b2l_hakios_dev.h and xnu-overlay/iokit/Kernel/arm/B2LAudio.h. The licence text is
 LICENSE.APSL-2.0.txt in this folder.
+Round 144 (23 December 2026): what a client asks for and is refused (a rate, a format) is said in the log, after
+Scion-Project/scion-kernel's userland/src/audio_plugin.c at 52ef477ea, the same plug-in and licence; the same words made
+shorter, and at most 40 times. Nothing else of the microphone's side changed: /dev/hakios-mic is now there (B2LMic.h).
