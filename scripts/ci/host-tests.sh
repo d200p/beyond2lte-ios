@@ -159,6 +159,7 @@ python3 tests/test_shared_buffer.py
 python3 tests/test_air_lod.py
 python3 tests/test_mic.py
 python3 tests/test_mic_dev.py
+python3 tests/test_apfs_rw.py
 bash scripts/test-ufs-transport.sh
 python3 tests/test_mali_chain.py
 python3 tests/test_pass_again.py
