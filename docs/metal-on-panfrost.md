@@ -2140,8 +2140,8 @@ shown wrong was put right. Each has a host test with the function as it is.
   pass by pass after the first four tables, not one in sixteen; a new object's pages are made before the kernel's GPU lock is
   taken; the driver looks for 10 us before it sleeps; the vertical sync's timer runs only while somebody asks for it.
 - **The kernel's side.** A GPU reset that fails is tried again before the next job, not taken for done; an answer of the
-  power controller that never comes no longer stops a clock change for good, and after eight in a row it is asked less
-  often; a surface's use counts are changed with one atomic addition. `tests/test_mali_recover.py`, `tests/test_mali_ask.py`,
+  power controller that never comes no longer ends the clock's management at once: it is asked again after pauses that
+  double, and given up after eight lost in a row; a surface's use counts are changed with one atomic addition. `tests/test_mali_recover.py`, `tests/test_mali_ask.py`,
   `tests/test_surface_races.py`, `tests/test_fb_vsync.py`.
 
 Known and left: the device's lock is still held while the GPU works, so a new texture or pipeline of another thread waits for
