@@ -910,16 +910,20 @@ public:
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
 
-static uint64_t b2l_surf_logged;      /* selectors / traps already logged (< 64) */
+/*
+ * What has been logged already. Round 144: selectors, those not served and traps had one word between them, 48 bits
+ * apart: selector 54 hid trap 6, and a selector that was not served was not named if it had been logged before.
+ */
+static uint64_t b2l_surf_logged[3][2];
 
 static void
 b2l_surf_log_once(const char *what, uint32_t n)
 {
-	uint32_t bit = (what[0] == 't' ? 48 : 0) + n;
-	if (bit >= 64 || (b2l_surf_logged & (1ULL << bit))) {
+	uint64_t *const words = b2l_surf_logged[what[0] == 't' ? 2 : what[0] == 'u' ? 1 : 0];
+	if (n >= 128 || (words[n / 64] & (1ULL << (n % 64)))) {
 		return;
 	}
-	b2l_surf_logged |= 1ULL << bit;
+	words[n / 64] |= 1ULL << (n % 64);
 	char name[32];
 	proc_selfname(name, sizeof(name));
 	IOLog("B2L SURF: %s %s %u\n", name, what, n);

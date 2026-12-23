@@ -18,7 +18,7 @@ S10 port, round 143 (boot 146).
  
 --- a/osfmk/kern/task.c
 +++ b/osfmk/kern/task.c
-@@ -7601,6 +7601,37 @@
+@@ -7601,6 +7601,48 @@
  	return KERN_SUCCESS;
  }
  
@@ -34,6 +34,17 @@ S10 port, round 143 (boot 146).
 + */
 +#define B2L_GRAPHICS_MB 96
 +
++/*
++ * Round 144: runningboardd says "no limit" as 0x7fffffff MB as well as -1.  96
++ * more made it a negative one, and jetsam ended the wallpapers' extension for
++ * it at once (boot 150).  What leaves no room for the sum is left as it is.
++ */
++static int
++b2l_graphics_limit_mb(int mb)
++{
++	return mb > 0 && mb <= 0x7fffffff - B2L_GRAPHICS_MB ? mb + B2L_GRAPHICS_MB : mb;
++}
++
 +void b2l_task_graphics_memory(task_t task);
 +void
 +b2l_task_graphics_memory(task_t task)
@@ -44,7 +55,7 @@ S10 port, round 143 (boot 146).
 +	if ((task->t_flags & TF_B2L_GRAPHICS) == 0) {
 +		task->t_flags |= TF_B2L_GRAPHICS;
 +		if (ledger_get_limit(task->ledger, task_ledgers.phys_footprint, &now) == KERN_SUCCESS &&
-+		    now != LEDGER_LIMIT_INFINITY) {
++		    now != LEDGER_LIMIT_INFINITY && (now >> 20) <= 0x7fffffff - B2L_GRAPHICS_MB) {
 +			ledger_set_limit(task->ledger, task_ledgers.phys_footprint,
 +			    now + ((ledger_amount_t)B2L_GRAPHICS_MB << 20), PHYS_FOOTPRINT_WARNING_LEVEL);
 +		}
@@ -56,13 +67,13 @@ S10 port, round 143 (boot 146).
  kern_return_t
  task_set_phys_footprint_limit_internal(
  	task_t task,
-@@ -7676,6 +7707,11 @@
+@@ -7676,6 +7718,11 @@
  
  	task_lock(task);
  
 +#if defined(ARM64_BOARD_CONFIG_B2L)
 +	if (task->t_flags & TF_B2L_GRAPHICS) {
-+		new_limit_mb += B2L_GRAPHICS_MB;
++		new_limit_mb = b2l_graphics_limit_mb(new_limit_mb);
 +	}
 +#endif
  	if ((memlimit_is_active == task_get_memlimit_is_active(task)) &&
