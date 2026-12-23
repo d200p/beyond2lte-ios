@@ -340,14 +340,15 @@ hakios_sta_waiting(void)
 }
 
 /* As above, but only what wants the link itself (power off, a leave, another network), not one more scan: a scan
- * made while the link is served ends early for these (b2l_wifi_sta.c, air_scan). */
+ * made while the link is served ends early for these (b2l_wifi_sta.c, air_scan). A join the station side asks for
+ * again by itself is not one of them: a scan goes before it (round 134). */
 bool
 hakios_sta_waiting_for_link(void)
 {
 	bool waiting;
 
 	lck_mtx_lock(&sta_lock);
-	waiting = sta_ops != NULL && (asked_power || asked_leave || asked_join);
+	waiting = sta_ops != NULL && (asked_power || asked_leave || (asked_join && !asked_join_again));
 	lck_mtx_unlock(&sta_lock);
 	return waiting;
 }

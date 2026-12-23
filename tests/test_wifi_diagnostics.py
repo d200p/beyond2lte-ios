@@ -169,13 +169,14 @@ int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks
 int b2l_wifi_sta_gives_way(void) { assert(0); return 0; }
 /* a scan while a network is joined: never reached here */
 int b2l_wifi_sta_air_wanted(void) { assert(0); return 0; }
-unsigned b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32],
+int b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32],
     unsigned *ssid_len, int *passive) {
     (void)chanspecs; (void)most; (void)dwell_ms; (void)ssid; (void)ssid_len; (void)passive; assert(0); return 0;
 }
 void b2l_wifi_sta_air_begun(void) { assert(0); }
 int b2l_wifi_sta_air_cut(void) { assert(0); return 0; }
 void b2l_wifi_sta_air_done(int what, unsigned networks) { (void)what; (void)networks; assert(0); }
+void b2l_wifi_sta_ending(void) { assert(0); }
 unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most) {
     (void)ssid; (void)ssid_len; (void)chanspecs; (void)most; assert(0); return 0;
 }

@@ -237,11 +237,12 @@ extern int b2l_wifi_sta_gives_way(void);
 /* A scan asked for while a network is joined (b2l_wifi_air.h): asked, taken (its channels, its time on each, its name),
  * about to be sent, called off by who asked, over. */
 extern int b2l_wifi_sta_air_wanted(void);
-extern unsigned b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32],
+extern int b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32],
     unsigned *ssid_len, int *passive);
 extern void b2l_wifi_sta_air_begun(void);
 extern int b2l_wifi_sta_air_cut(void);
 extern void b2l_wifi_sta_air_done(int what, unsigned networks);
+extern void b2l_wifi_sta_ending(void);          /* the loop has ended; b2l_wifi_sta_left comes when the link is down */
 /* Round 135: the channels the network a join names was last heard on (0: not heard), for the join's first pass. */
 #define WIFI_JOIN_ON 4u
 extern unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most);
@@ -3212,7 +3213,9 @@ wifi_air_step(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
     int passive = 0, status = 0;
     if (!wifi_air.running) {
         if (!b2l_wifi_sta_air_wanted()) return 0;
-        const unsigned n = b2l_wifi_sta_air_take(chans, WIFI_PLAN_MOST, &dwell, name, &name_len, &passive);
+        const int took = b2l_wifi_sta_air_take(chans, WIFI_PLAN_MOST, &dwell, name, &name_len, &passive);
+        if (took < 0) return 0;                 /* (taken back this very moment) */
+        const unsigned n = (unsigned)took;
         const int may = wifi_air.params ? b2l_air_may(&wifi_air.rules, wifi_ms(), joined, frames, n) : B2L_AIR_OFF;
         if (may != B2L_AIR_GO) {
             b2l_wifi_sta_air_done(may, 0);
@@ -3254,7 +3257,8 @@ wifi_air_step(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
 /*
  * The service ends. A scan still under way is called off and its last event waited for, a second at most, so that the
  * scan of the next join finds the firmware free (r: a failed access already, then nothing is asked of it). lost: the
- * link ended by itself: after such a scan that counts against them.
+ * link ended by itself: after such a scan that counts against them. One that is asked for and not begun is left to
+ * b2l_wifi_sta_left, as is any that comes from here on: it is made as an ordinary scan when the network is left.
  */
 static int
 wifi_air_end(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
@@ -3271,8 +3275,6 @@ wifi_air_end(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             if (!r) delay_for_interval(20, NSEC_PER_MSEC);
         }
         wifi_air_over(B2L_AIR_GONE);
-    } else if (b2l_wifi_sta_air_wanted()) {
-        b2l_wifi_sta_air_done(B2L_AIR_GONE, 0);
     }
     return r;
 }
@@ -3530,7 +3532,10 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             b2l_net_report();
         }
     }
-    if (wifi_sta_mode) r = wifi_air_end(regions, info, d2h_mb, last, next, j, r, !asked);
+    if (wifi_sta_mode) {
+        b2l_wifi_sta_ending();
+        r = wifi_air_end(regions, info, d2h_mb, last, next, j, r, !asked);
+    }
     wifi_serving = 0;
     b2l_net_link(0);
     if (wifi_sta_mode) wifi_sta_lost = asked ? 0 : r ? WIFI_EIO : WIFI_ECONNRESET;

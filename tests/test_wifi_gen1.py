@@ -86,7 +86,7 @@ static unsigned signal144;      /* round 144: 0 the signal is not asked (b2l_wif
 /* a scan iOS asks for while its network is joined: which case (0: none is asked), and the model's side of it */
 static unsigned air150, air_steps, air_done_n, air_begun_n, air_cut_said, air_called_off, air_final, air_joined_ms, air_begun_ms;
 static int air_done_what[8];
-static unsigned air_done_nets[8], air_over_ms[8];
+static unsigned air_done_nets[8], air_over_ms[8], air_ending_n;
 static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     assert(size == 4);
     if (!strcmp(name, "b2l_wifi_defer")) return 0;     /* round 103: the default, 360 s */
@@ -1306,6 +1306,11 @@ int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, ui
         return n < 11 ? 1 : -1;
     }
     if (sta_only_join) {
+        if (sta_step == 1 && air150 == 8) {     /* what was asked for as the link ended: the station side asks it here */
+            assert(sta_left_n == 1 && !sta_done_n && !air_done_n);
+            sta_step++;
+            return 1;
+        }
         if (sta_step++) return -1;
         memcpy(ssid, "ModelNet", 8); *ssid_len = 8; memcpy(pass, "model passphrase", 16); *pass_len = 16;
         return 2;
@@ -1380,7 +1385,12 @@ void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned s
     sta_joined++;
     air_joined_ms = (unsigned)(now_us / 1000);
 }
-void b2l_wifi_sta_left(int error) { assert(mode >= 26 && !net_up && sta_left_n < 4); sta_left_err[sta_left_n++] = error; }
+/* the loop has ended: said once a link, before en0's link goes down (iOS asks for things from that moment on) */
+void b2l_wifi_sta_ending(void) { assert(mode >= 26 && net_up && air_ending_n == sta_left_n); air_ending_n++; }
+void b2l_wifi_sta_left(int error) {
+    assert(mode >= 26 && !net_up && sta_left_n < 4 && air_ending_n == sta_left_n + 1);
+    sta_left_err[sta_left_n++] = error;
+}
 /* round 144: how the network joined is heard */
 void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames) {
     assert(mode >= 26 && net_up && r144 == 7 && signal144 == 1 && rssi == rssi144 && noise == -91 && rate == 433000);
@@ -1394,7 +1404,7 @@ void b2l_wifi_sta_gone(void) { assert(mode >= 26 && !net_up && !gone144++); }
  * scan is wanted. 1: too soon after the join, then (90 s after the kernel's start) one of every channel, one right
  * after it (too soon), one of a list later. 2: the firmware refuses it. 3: called off by who asked. 4: it never ends,
  * and does not end when it is called off either. 5: the network lets go while it runs. 6: frames are passing. 7:
- * b2l_wifi_air=0. 8: asked, and the link ends before the loop's next turn.
+ * b2l_wifi_air=0. 8: asked, and the link ends before the loop's next turn. 9: taken back as the radio takes it.
  */
 static unsigned air_ms(void) { return (unsigned)(now_us / 1000); }
 int b2l_wifi_sta_air_wanted(void) {
@@ -1409,11 +1419,13 @@ int b2l_wifi_sta_air_wanted(void) {
     }
     if (air150 == 6) return !air_steps && net_dequeues >= 3000;
     if (air150 == 8) return !air_steps && net_dequeues == 1;        /* (the loop has stopped asking: the service's end) */
+    if (air150 == 9) return !air_steps && at >= B2L_AIR_UPTIME_MS + 2000;
     return !air_steps && at >= B2L_AIR_UPTIME_MS + 2000 && since >= B2L_AIR_JOINED_MS;
 }
-unsigned b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32],
+int b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms, uint8_t ssid[32],
     unsigned *ssid_len, int *passive) {
     assert(most == 32);
+    if (air150 == 9) { air_steps++; return -1; }                /* (nothing is written) */
     memset(ssid, 0, 32);
     *ssid_len = 0;
     *passive = 0;
@@ -1422,7 +1434,7 @@ unsigned b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwe
     plan134_refuse = 0;
     for (unsigned c = 0; c < plan134_n; c++) chanspecs[c] = plan134[c];
     air_steps++;
-    return plan134_n;
+    return (int)plan134_n;
 }
 void b2l_wifi_sta_air_begun(void) {
     air_begun_n++;
@@ -1452,7 +1464,7 @@ static unsigned air_dequeue(uint8_t *frame) {
     }
     const unsigned wanted = air150 == 1 ? 4 : 1;
     if (net_dequeues == 1 || net_dequeues == 7000) return 0;    /* (it has let go already) */
-    if (air150 == 5 ? air_begun_n && air_ms() >= air_begun_ms + 300 : air150 == 8 ? air_ms() >= 95000 :
+    if (air150 == 5 ? air_begun_n && air_ms() >= air_begun_ms + 300 : air150 >= 8 ? air_ms() >= 95000 :
         air_done_n >= wanted && (over_at ? air_ms() >= over_at + 200 : !(over_at = air_ms()))) {
         net_dequeues = air150 == 6 ? 7000 : 1;
         over_at = 0;
@@ -2003,7 +2015,7 @@ static void reset(unsigned which, unsigned failure) {
     gives134 = gives134_asked = deaf134 = 0; plan134_believed = 0;
     told144 = sent144 = failed144 = heard144 = 0; memset(asked144, 0, sizeof(asked144));
     gone144 = step144 = reads144 = writes144 = moves144 = tx_db144 = pair144 = keys144 = quick144 = mark144 = 0;
-    air_steps = air_done_n = air_begun_n = air_cut_said = air_called_off = air_final = air_joined_ms = 0;
+    air_steps = air_done_n = air_begun_n = air_cut_said = air_called_off = air_final = air_joined_ms = air_ending_n = 0;
     net_wireless_calls = net_wireless_early = mif_raised = 0;
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
     wifi_host = NULL; wifi_host_pa = 0; wifi_master = 0;
@@ -3278,8 +3290,8 @@ int main(void) {
     /* A scan asked for while the network is joined (b2l_wifi_air.h) */
     static const char *const whatair[] = { "", "too soon, every channel, too soon again, a list", "refused by the firmware",
         "called off by who asked", "one that never ends", "the network lets go while it runs", "frames passing",
-        "b2l_wifi_air=0", "asked as the link ends" };
-    for (air150 = 1; air150 <= 8; air150++) {
+        "b2l_wifi_air=0", "asked as the link ends: made when it has", "taken back as the radio takes it" };
+    for (air150 = 1; air150 <= 9; air150++) {
         reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
         firmware_fixture_clm();
         firmware_fixture_join("ModelNet", "model passphrase");
@@ -3317,8 +3329,12 @@ int main(void) {
             assert(air_done_n == 1 && air_done_what[0] == B2L_AIR_BUSY && !scans && !air_begun_n);
         } else if (air150 == 7) {
             assert(air_done_n == 1 && air_done_what[0] == B2L_AIR_OFF && !scans && !air_begun_n);
+        } else if (air150 == 8) {
+            /* left to the station side, which knows when the link has gone (tests/test_wifi_sta.py) */
+            assert(!air_done_n && !air_steps && !air_begun_n && scans == 1 && sta_done_n == 1 && !sta_done_err[0]);
+            assert(sta_step == 3);
         } else {
-            assert(air_done_n == 1 && air_done_what[0] == B2L_AIR_GONE && !scans && !air_begun_n);
+            assert(air_steps == 1 && !air_done_n && !air_begun_n && !scans);
         }
         assert(!wifi_air.running);
         printf("Firmware scan, mode 26, with the network joined: %s: passed\n", whatair[air150]);

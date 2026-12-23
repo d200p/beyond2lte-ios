@@ -216,6 +216,9 @@ static void step(void) {
         assert(!hakios_sta_ask_scan(&anything) && hakios_sta_waiting() && !hakios_sta_waiting_for_link());
         /* (a scan is not something that wants the link itself; a join is, b2l_wifi_air.h) */
         assert(!hakios_sta_ask_join(&car) && hakios_sta_waiting() && hakios_sta_waiting_for_link());
+        /* (nor is a join the station side asks for again by itself: the scan goes before that one) */
+        assert(!hakios_sta_ask_join_again(&home) && hakios_sta_waiting() && !hakios_sta_waiting_for_link());
+        assert(!hakios_sta_ask_join(&car) && hakios_sta_waiting_for_link());
         return;
     case 1:
         expect("JS");
