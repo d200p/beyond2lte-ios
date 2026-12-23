@@ -100,6 +100,27 @@ b2l_acpm_open(const struct b2l_acpm_io *io, uint32_t id, struct b2l_acpm_channel
 	return 1;
 }
 
+/*
+ * Empty the queue of replies: called with no request on its way, so whatever is
+ * there answers one that was given up. Left there, it would be taken for the
+ * answer to the request that gets its number again, 63 calls later (or at once,
+ * where the channel is opened twice, as the PMIC's is).
+ */
+static inline void
+b2l_acpm_forget(const struct b2l_acpm_io *io, const struct b2l_acpm_channel *c)
+{
+	const uint32_t rear = io->sram_read(io->ctx, c->rx_rear), front = io->sram_read(io->ctx, c->rx_front);
+
+	if (rear == front || rear >= c->len || front >= c->len) {
+		return;
+	}
+	io->sram_write(io->ctx, c->rx_rear, front);
+	io->mailbox_write(io->ctx, B2L_ACPM_INTCR1, 1u << c->id);
+	if (front != io->sram_read(io->ctx, c->rx_front)) {
+		io->mailbox_write(io->ctx, B2L_ACPM_INTGR1, 1u << c->id);
+	}
+}
+
 /* Send four words and wait for the reply to them. 1 with cmd holding the reply. */
 static inline int
 b2l_acpm_call(const struct b2l_acpm_io *io, struct b2l_acpm_channel *c, uint32_t *cmd)
@@ -111,6 +132,7 @@ b2l_acpm_call(const struct b2l_acpm_io *io, struct b2l_acpm_channel *c, uint32_t
 	if (front >= c->len || next == io->sram_read(io->ctx, c->tx_rear)) {
 		return 0;               /* full, or not a queue at all */
 	}
+	b2l_acpm_forget(io, c);
 	c->seq = c->seq % 63 + 1;
 	cmd[0] = (cmd[0] & ~(B2L_ACPM_SEQ_MASK << B2L_ACPM_SEQ_SHIFT)) | (c->seq << B2L_ACPM_SEQ_SHIFT);
 	for (i = 0; i < c->elem / 4; i++) {

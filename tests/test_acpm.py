@@ -2,7 +2,7 @@
 """Run the ACPM client against a simulated firmware in SRAM.
 
 The firmware answers on the same queues and in the same layout as the real one,
-including replies that arrive out of order. Layouts come from the public Exynos
+including replies that arrive out of order, and too late. Layouts come from the public Exynos
 9820 kernel; real behaviour is judged on the device by the clock it reaches.
 """
 from pathlib import Path
@@ -125,6 +125,25 @@ int main(void) {
  assert(!b2l_acpm_set_rate(&io, &d, B2L_DVFS_G3D, 702000));
  assert(rate[B2L_DVFS_G3D] == before && rate_of(&d, B2L_DVFS_G3D) == 0);
  silent = 0;
+ /* A reply that comes after its request was given up is nobody's, not that of the call that gets its number again. */
+ uint32_t rear_at = S(chan(B2L_ACPM_CHANNEL_DVFS) + B2L_ACPM_CH_RX_REAR), front_at = S(chan(B2L_ACPM_CHANNEL_DVFS) + B2L_ACPM_CH_RX_FRONT);
+ for (unsigned n = 0; n < 3; n++) {
+  silent = 1;
+  assert(!b2l_acpm_set_rate(&io, &d, B2L_DVFS_G3D, 260000));
+  silent = 0;
+  uint32_t late[4] = { d.seq << 16 | B2L_DVFS_G3D, 111, 222, 333 };
+  reply(B2L_ACPM_CHANNEL_DVFS, late);
+  for (uint32_t i = 0; i < 200; i++) {
+   assert(b2l_acpm_set_rate(&io, &d, B2L_DVFS_G3D, 300000 + i) && rate_of(&d, B2L_DVFS_G3D) == 300000 + i);
+   assert(S(S(chan(B2L_ACPM_CHANNEL_DVFS) + B2L_ACPM_CH_RX_REAR)) == S(front_at));
+  }
+ }
+ /* The same with the channel opened again, which counts from the start: the clock at boot, then the power-off. */
+ struct b2l_acpm_channel again;
+ assert(b2l_acpm_open(&io, B2L_ACPM_CHANNEL_DVFS, &again));
+ uint32_t first[4] = { 1u << 16 | B2L_DVFS_G3D, 111, 222, 333 };
+ reply(B2L_ACPM_CHANNEL_DVFS, first);
+ assert(rate_of(&again, B2L_DVFS_G3D) == 300199 && S(rear_at) == S(front_at));
  /* A full queue refuses without ringing. */
  uint32_t r = S(S(chan(B2L_ACPM_CHANNEL_DVFS) + B2L_ACPM_CH_TX_REAR));
  S(S(chan(B2L_ACPM_CHANNEL_DVFS) + B2L_ACPM_CH_TX_FRONT)) = (r + LEN - 1) % LEN;
