@@ -456,6 +456,28 @@ motion_model_told(void)
 	return 1;
 }
 
+/* What the images were told, once for every change. Most apps load CoreMotion or CoreLocation long after their start, so
+ * it is not said there but whenever dyld brings one; and not in dyld's callback, where its locks are held. */
+static void
+motion_say(void *context)
+{
+	static unsigned said;
+	const unsigned told = __atomic_load_n(&motion_told, __ATOMIC_RELAXED), refused = __atomic_load_n(&motion_refused, __ATOMIC_RELAXED);
+	const unsigned now = told | refused << 8;
+
+	(void)context;
+	if (__atomic_exchange_n(&said, now, __ATOMIC_RELAXED) != now) {
+		os_log(log_handle, "motion sensors: told to images %{public}#x, refused by %{public}#x (1 CoreMotion, 2 CoreLocation, 4 locationd); providers %{public}#x",
+		    told, refused, motion_providers);
+	}
+}
+
+static void
+motion_say_soon(void)
+{
+	dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, motion_say);
+}
+
 /* the motion sensors: before CoreMotion's own code, or CoreLocation's, first asks what the phone has */
 static void
 motion_start(void)
@@ -470,11 +492,8 @@ motion_start(void)
 	if (strcmp(getprogname(), "locationd") == 0 && motion_model_told()) {
 		motion_providers = B2L_MOTION_WIFI;
 	}
+	motion_heard = motion_say_soon;
 	_dyld_register_func_for_add_image(motion_image_loaded);
-	if (motion_told != 0 || motion_refused != 0) {
-		os_log(log_handle, "motion sensors: told to images %{public}#x, refused by %{public}#x (1 CoreMotion, 2 CoreLocation, 4 locationd); providers %{public}#x",
-		    motion_told, motion_refused, motion_providers);
-	}
 }
 
 __attribute__((constructor)) static void

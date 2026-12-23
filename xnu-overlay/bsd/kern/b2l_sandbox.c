@@ -190,8 +190,28 @@ b2l_sandbox_seconds_lived(proc_t process)
     return ns / NSEC_PER_SEC;
 }
 
-/* Round 144, bsd/dev/b2l_shub.c: launchd's locationd is ended once, two minutes after the start, and launchd starts it
- * again with the library that tells it of the motion sensors. How many there were. */
+/* Round 144, bsd/dev/b2l_shub.c: how long launchd's SpringBoard has lived, in seconds; 0 when there is none. */
+static int
+b2l_home_screen_one(proc_t process, void *seconds)
+{
+    if (proc_ppid(process) == 1 && strncmp(proc_best_name(process), "SpringBoard", sizeof("SpringBoard")) == 0) {
+        *(uint64_t *)seconds = b2l_sandbox_seconds_lived(process);
+        return PROC_RETURNED_DONE;
+    }
+    return PROC_RETURNED;
+}
+
+extern uint64_t b2l_home_screen_seconds(void);
+uint64_t
+b2l_home_screen_seconds(void)
+{
+    uint64_t seconds = 0;
+    proc_iterate(PROC_ALLPROCLIST, b2l_home_screen_one, &seconds, NULL, NULL);
+    return seconds;
+}
+
+/* Also for it: launchd's locationd is ended once, when the Home Screen has long been there, and launchd starts it again
+ * with the library that tells it of the motion sensors. How many there were. */
 static int
 b2l_locationd_end_one(proc_t process, void *count)
 {

@@ -16,8 +16,8 @@
  * Proximity (0xFF00/8; round 144) is asked for otherwise: backboardd writes "DetectionMode" (read in iOS 27.2.1's own:
  * 0 off, 1 passive, 2 active, 3 pocket, 4 monitoring, 5 passive pocket; 2 is what a call and an app that watches the
  * sensor come to). This sensor is a lamp and has one way of working: it is lit at 2 and dark at every other. Should
- * backboardd end soon after it was given the service, or right after it asked for the lamp, the service goes until the next
- * boot, as the brightness does (B2LBacklight.h): without backboardd there is no interface.
+ * backboardd end soon after it was given the service, right after it asked for the lamp, or right after an event of it, the
+ * service goes until the next boot, as the brightness does (B2LBacklight.h): without backboardd there is no interface.
  *
  * SPDX-License-Identifier: MIT-0
  */
@@ -68,7 +68,8 @@ OSDefineMetaClassAndStructors(B2LHIDSensor, IOHIDEventService);
 static B2LHIDSensor *gB2LSensors[B2L_HID_SENSORS];
 #define B2L_HID_PROXIMITY       5
 #define B2L_HID_DETECT_ACTIVE   2
-static uint64_t gB2LProximityGiven, gB2LProximityLit;   /* when, for b2l_hid_sensors_backboardd_ended(); 0: never */
+/* when the service was given, the lamp last asked for and an event last sent, for b2l_hid_sensors_backboardd_ended(); 0: never */
+static uint64_t gB2LProximityGiven, gB2LProximityLit, gB2LProximitySent;
 
 bool
 B2LHIDSensor::start(IOService *provider)
@@ -203,6 +204,9 @@ B2LHIDSensor::value(uint64_t time, const int32_t v[3])
 		IOLog("B2L HID: %s's first event (%d %d %d; %u clients)\n", b2l_hid_sensor_kinds[fKind].name, v[0], v[1], v[2],
 		    _clients ? _clients->getCount() : 0);
 	}
+	if (fKind == B2L_HID_PROXIMITY) {
+		__atomic_store_n(&gB2LProximitySent, mach_absolute_time(), __ATOMIC_RELAXED);
+	}
 	event->retain();
 	IOLockLock(fLastLock);
 	old = fLast;
@@ -248,31 +252,46 @@ b2l_hid_sensors_publish(uint32_t mask)
 	}
 }
 
+/* less than `seconds` between the two; never happened: no */
+static bool
+b2lProximityJust(uint64_t then, uint64_t now, uint64_t seconds)
+{
+	uint64_t ns = 0;
+
+	if (then == 0) {
+		return false;
+	}
+	if (now > then) {                               /* an event may be sent this very moment */
+		absolutetime_to_nanoseconds(now - then, &ns);
+	}
+	return ns < seconds * NSEC_PER_SEC;
+}
+
 /* bsd/kern/b2l_sandbox.c: backboardd ended. Its own thread, before launchd hears of it. */
 extern "C" void b2l_hid_sensors_backboardd_ended(void);
 extern "C" void
 b2l_hid_sensors_backboardd_ended(void)
 {
-	const uint64_t now = mach_absolute_time(), given = __atomic_load_n(&gB2LProximityGiven, __ATOMIC_RELAXED),
-	    lit = __atomic_load_n(&gB2LProximityLit, __ATOMIC_RELAXED);
-	uint64_t since_given = 0, since_lit = 0;
+	const uint64_t now = mach_absolute_time(), given = __atomic_load_n(&gB2LProximityGiven, __ATOMIC_RELAXED);
+	/* read before the lamp goes out below: the hub's thread then sends a last event, which this backboardd never saw */
+	const bool fresh = b2lProximityJust(given, now, 120), lit = b2lProximityJust(__atomic_load_n(&gB2LProximityLit, __ATOMIC_RELAXED), now, 10),
+	    told = b2lProximityJust(__atomic_load_n(&gB2LProximitySent, __ATOMIC_RELAXED), now, 10);
 	B2LHIDSensor *sensor;
 
 	if (given == 0) {
 		return;
 	}
-	absolutetime_to_nanoseconds(now - given, &since_given);
-	absolutetime_to_nanoseconds(now - lit, &since_lit);
 	sensor = __atomic_load_n(&gB2LSensors[B2L_HID_PROXIMITY], __ATOMIC_ACQUIRE);
 	if (sensor != NULL) {
 		sensor->detect(0);                      /* whoever asked is gone; the next one asks anew */
 	}
-	if (since_given >= 120 * NSEC_PER_SEC && (lit == 0 || since_lit >= 10 * NSEC_PER_SEC)) {
+	if (!fresh && !lit && !told) {
 		return;
 	}
 	sensor = __atomic_exchange_n(&gB2LSensors[B2L_HID_PROXIMITY], (B2LHIDSensor *)NULL, __ATOMIC_ACQ_REL);
 	if (sensor != NULL) {
-		IOLog("B2L HID: backboardd ended %llu s after it was given the proximity sensor: withdrawn for this boot\n", since_given / NSEC_PER_SEC);
+		IOLog("B2L HID: backboardd ended right after it was given the proximity sensor (%d), asked for its lamp (%d) or heard of it (%d): withdrawn for this boot\n",
+		    fresh, lit, told);
 		sensor->terminate();                    /* not released: the hub's thread may be in the middle of an event */
 	}
 }

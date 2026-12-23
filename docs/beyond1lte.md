@@ -186,8 +186,9 @@ followed projects now have. In the order in which it would be felt.
 | Haptics | the MAX77705's motor, written in this round and not run (docs/audio-bringup.md) | the phone's first boot with it |
 | Microphones | the two on the CS47L93 codec, on only while iOS records, written in round 144 and not run (docs/audio-bringup.md) | the phone's first recording with it |
 | Cameras | the torch only | sensors, the image processor: far |
-| Motion, compass, barometer | the BCM47752 sensor hub, written in this round and not run (docs/sensors-bringup.md) | the phone's first boot with it |
-| Automatic brightness, proximity | read for the log only | the panel's own light taken out of the light sensor's reading |
+| Motion, compass, barometer | the BCM47752 sensor hub: readings since boot 140, no program told of them until round 144 (docs/sensors-bringup.md) | the phone's first boot with round 144 |
+| Proximity | written in round 144, not run (docs/sensors-bringup.md) | a call with it |
+| Automatic brightness | read for the log only | the panel's own light taken out of the light sensor's reading |
 | Position | from Wi-Fi networks, written and not run; satellites off, `b2l_gnss=1` for trials (docs/location.md) | the phone's first boot with it; for satellites a position engine: Broadcom's is closed, and the one in the chip has given nobody a position |
 | Cellular | none | the Shannon modem's link; far |
 | NFC, ultra wideband | none | not planned (no such radio for iOS's stack) |

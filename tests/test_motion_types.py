@@ -3,7 +3,8 @@
 """Round 144: telling iOS which motion sensors the phone has (userspace/b2l-motion.h), on images made in memory.
 
 Written only into the image the addresses were read in, only where the image itself writes, only while nobody asked yet;
-the value before the token; locationd's position providers first. Then broken on purpose, one rule at a time."""
+the value before the token; locationd's position providers first, the coprocessor's abilities (none) before the type; every
+image is reported, also one that comes long after the start. Then broken on purpose, one rule at a time."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re, subprocess, sys, tempfile
@@ -48,37 +49,51 @@ static uint64_t token(int i) { uint64_t v; memcpy(&v, memory + (loc->answer[i].t
 static uint32_t value(int i) { uint32_t v; memcpy(&v, memory + (loc->answer[i].at - loc->base), 4); return v; }
 static void put(uint64_t at, uint64_t v, int n) { memcpy(memory + (at - loc->base), &v, (size_t)n); }
 static void plain(void) { how.data = 0x1024c4000; how.bytes = 0x110000; how.prot = 3; how.flags = 0; how.with_uuid = 1; how.size0 = 0; motion_told = motion_refused = 0; }
-static int untouched(void) { return token(0) == 0 && token(1) == 0 && value(0) == 0 && value(1) == 0; }
+static int untouched(void) { for (int i = 0; i < 3; i++) if (token(i) || value(i)) return 0; return 1; }
+static unsigned heard, heard_with;
+static void hears(void) { heard++; heard_with = motion_told | motion_refused << 8; }
 int main(void)
 {
 	assert(MOTION_IMAGES == 3);
 	for (unsigned i = 0; i < MOTION_IMAGES; i++) {
 		const struct motion_image *m = &motion_images[i];
 		if (!strcmp(m->name, "locationd")) loc = m;
-		assert(m->answers >= 1 && m->answers <= 2 && m->answer[m->answers - 1].value == 0x20 && (m->base & 0xfff) == 0);
-		for (unsigned k = 0; k < m->answers; k++) assert((m->answer[k].token & 7) == 0 && (m->answer[k].at & 3) == 0 && m->answer[k].token - m->base < 0x50000000 &&
-		    (m->answer[k].at + 4 <= m->answer[k].token || m->answer[k].at >= m->answer[k].token + 8));
+		/* in every image: the word of abilities, 8 bytes and 0, and after it the type */
+		assert(m->answers >= 2 && m->answers <= 3 && m->answer[m->answers - 1].value == 0x20 && m->answer[m->answers - 1].bytes == 4 && (m->base & 0xfff) == 0);
+		assert(m->answer[m->answers - 2].value == B2L_MOTION_ABILITIES && B2L_MOTION_ABILITIES == 0 && m->answer[m->answers - 2].bytes == 8);
+		for (unsigned k = 0; k < m->answers; k++) {
+			const struct motion_answer *a = &m->answer[k];
+			assert((a->token & 7) == 0 && (a->at & (a->bytes - 1)) == 0 && a->token - m->base < 0x50000000);
+			for (unsigned j = 0; j < m->answers; j++) assert(a->at + a->bytes <= m->answer[j].token || a->at >= m->answer[j].token + 8);
+		}
 	}
-	assert(loc && loc->answers == 2 && loc->answer[0].value == B2L_MOTION_PROVIDERS);       /* the providers first */
+	assert(loc && loc->answers == 3 && loc->answer[0].value == B2L_MOTION_PROVIDERS && loc->answer[0].bytes == 4);  /* the providers first */
 	memory = calloc(1, BYTES);
 	assert(memory && ((uintptr_t)memory & 7) == 0);
 	const intptr_t slide = (intptr_t)((uintptr_t)memory - loc->base);
 	#define LOADED() motion_image_loaded((const struct mach_header *)image(loc), slide)
 
+	#define TOLD() (token(0) == ~0ull && token(1) == ~0ull && token(2) == ~0ull && value(1) == 0 && value(2) == 0x20)
 	plain(); LOADED();
-	assert(token(0) == ~0ull && value(0) == 0 && token(1) == ~0ull && value(1) == 0x20 && motion_told == 4 && motion_refused == 0);
+	assert(TOLD() && value(0) == 0 && motion_told == 4 && motion_refused == 0);
 	{       /* nothing else of the image is written */
 		uint64_t others = 0;
 		for (uint64_t at = 0x25c0000; at < 0x25c2000; at++) others += memory[at];
-		assert(others == 16 * 255 + 0x20);
+		assert(others == 24 * 255 + 0x20);
 	}
+	/* whoever hears of it: when an image of ours comes, not at every other one, and with the answer already noted */
+	motion_heard = hears;
+	plain(); LOADED(); assert(heard == 1 && heard_with == 4);
+	plain(); motion_image_loaded((const struct mach_header *)image(loc), slide + 0x4000); assert(heard == 1);
+	plain(); how.prot = 1; LOADED(); assert(heard == 2 && heard_with == 4 << 8);
+	motion_heard = NULL;
 	/* a kernel that tells locationd the model: Wi-Fi, and nothing else */
 	plain(); motion_providers = B2L_MOTION_WIFI; LOADED();
-	assert(token(0) == ~0ull && value(0) == 2 && value(1) == 0x20 && motion_told == 4);
+	assert(TOLD() && value(0) == 2 && motion_told == 4);
 	motion_providers = 0; plain(); LOADED();
 	/* dyld may say it twice: then the answers are there, and stay */
 	motion_image_loaded((const struct mach_header *)memory, slide);
-	assert(value(1) == 0x20 && motion_told == 4 && motion_refused == 4);
+	assert(TOLD() && motion_told == 4 && motion_refused == 4);
 	/* another program at the same address: every main program has it */
 	plain(); image(loc); { uint8_t *u = memory + 32 + 24 + sizeof(struct segment_command_64) + 8; assert(!memcmp(u, loc->uuid, 16)); u[15] ^= 1; }
 	motion_image_loaded((const struct mach_header *)memory, slide);
@@ -91,26 +106,28 @@ int main(void)
 	plain(); how.flags = 0x10; LOADED(); assert(untouched() && motion_refused == 4);
 	plain(); how.bytes = 0x1025c1110 - how.data; LOADED(); assert(untouched() && motion_refused == 4);
 	plain(); how.bytes = 0x1025c1118 + 7 - how.data; LOADED(); assert(untouched() && motion_refused == 4);          /* half a token */
-	plain(); how.bytes = 0x1025c1118 + 8 - how.data; LOADED(); assert(value(1) == 0x20 && motion_told == 4);
+	plain(); how.bytes = 0x1025c1118 + 8 - how.data; LOADED(); assert(TOLD() && motion_told == 4);
 	/* a list of commands that lies */
 	plain(); how.size0 = 0x10000; LOADED(); assert(untouched() && !motion_told);
 	plain(); how.size0 = 4; LOADED(); assert(untouched() && !motion_told);
 	plain(); image(loc)->sizeofcmds = 24 + sizeof(struct segment_command_64) + 16;          /* it ends in the middle of the UUID */
 	motion_image_loaded((const struct mach_header *)memory, slide); assert(untouched() && !motion_told && !motion_refused);
 	/* somebody asked already: all of it stays, the first pair too */
-	for (int i = 0; i < 2; i++) for (int what = 0; what < 2; what++) {
+	for (int i = 0; i < 3; i++) for (int what = 0; what < 3; what++) {
+		if (what == 2 && loc->answer[i].bytes == 4) continue;                   /* the upper half of an 8-byte one */
 		plain(); image(loc);
-		const uint64_t at = what ? loc->answer[i].token : loc->answer[i].at;
-		put(at, what ? ~0ull : 0x1f, what ? 8 : 4);
+		const uint64_t at = what == 1 ? loc->answer[i].token : loc->answer[i].at + (what == 2 ? 4 : 0);
+		put(at, what == 1 ? ~0ull : 0x1f, what == 1 ? 8 : 4);
 		motion_image_loaded((const struct mach_header *)memory, slide);
 		assert(motion_told == 0 && motion_refused == 4);
-		assert(token(0) == (i == 0 && what ? ~0ull : 0) && token(1) == (i == 1 && what ? ~0ull : 0) && value(0) == (i == 0 && !what ? 0x1fu : 0) && value(1) == (i == 1 && !what ? 0x1fu : 0));
+		for (int k = 0; k < 3; k++) assert(token(k) == (i == k && what == 1 ? ~0ull : 0) && value(k) == (i == k && what == 0 ? 0x1fu : 0));
 	}
 	/* who is told, by kern.b2l_sensors */
-	assert(motion_wanted("Maps", 0x30f) && motion_wanted("Maps", 0x10f) && motion_wanted("Maps", 0x107) && !motion_wanted("Maps", 0x20f));
+	assert(motion_wanted("Maps", 0x30f) && motion_wanted("Maps", 0x10f) && !motion_wanted("Maps", 0x20f));
 	assert(motion_wanted("locationd", 0x30f) && motion_wanted("locationd", 0x20f) && !motion_wanted("locationd", 0x10f));
 	assert(!motion_wanted("SpringBoard", 0x30f) && !motion_wanted("Maps", 0) && !motion_wanted("locationd", 0) && !motion_wanted("Maps", 0x0f));
 	assert(!motion_wanted("Maps", 0x30b) && !motion_wanted("Maps", 0x308) && !motion_wanted("locationd", 0x30b));   /* a phone whose magnetometer was not found */
+	assert(!motion_wanted("Maps", 0x307) && !motion_wanted("locationd", 0x207));            /* or its barometer: the type promises it too */
 	free(memory);
 	return 0;
 }
@@ -122,9 +139,15 @@ BROKEN = [
     ("bytes <= s->vmsize - (at - s->vmaddr)", "bytes"),
     ("l->cmdsize < sizeof(*l) || l->cmdsize > (uint64_t)(end - c)", "l->cmdsize == 1"),
     ("*(const volatile uint64_t *)(uintptr_t)(a->token + (uint64_t)slide) != 0 ||", "false_ ||"),
-    ("*(const volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) != 0)", "false_)"),
+    ("*(const volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) != 0 ||", "false_ ||"),
     ("a->value == B2L_MOTION_PROVIDERS ? motion_providers : a->value", "a->value"),
-    ("0x1025c0f70, 0x1025c0f68, B2L_MOTION_PROVIDERS", "0x1025c0f70, 0x1025c0f68, B2L_MOTION_TYPE"),
+    ("0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_PROVIDERS", "0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_TYPE"),
+    ("{ { 0x1ee1caf78, 0x1ee1caf80, 8, B2L_MOTION_ABILITIES }, { 0x1ee1caef0, 0x1ee1caed4, 4, B2L_MOTION_TYPE } }", "{ { 0x1ee1caef0, 0x1ee1caed4, 4, B2L_MOTION_TYPE }, { 0x1ee1caf78, 0x1ee1caf80, 8, B2L_MOTION_ABILITIES } }"),
+    ("#define B2L_MOTION_ABILITIES 0u ", "#define B2L_MOTION_ABILITIES 0x14078001u "),
+    ("0x1edf2a098, 8, ", "0x1edf2a098, 4, "),
+    ("(a->bytes == 8 && ", "(a->bytes == 9 && "),
+    ("\t\t\t\tif (motion_heard != NULL) {", "\t\t\t\tif (motion_heard != NULL && answer > 0) {"),
+    ("#define B2L_MOTION_NEEDED 0xf ", "#define B2L_MOTION_NEEDED 0x7 "),
     ("|| !strcmp(program, \"SpringBoard\")", ""),
     ("(sensors & B2L_MOTION_NEEDED) != B2L_MOTION_NEEDED", "(sensors & B2L_MOTION_NEEDED) == 0"),
 ]
@@ -158,4 +181,9 @@ library = (ROOT / "userspace/b2l-kbd.c").read_text(encoding="utf-8")
 start = library[library.index("\nb2l_kbd_start(void)"):]
 assert start.index("motion_start();") < start.index('"locationd") == 0) {\n\t\treturn;') < start.index("gamut_install();"), "locationd gets more than the motion part"
 assert re.search(r"\n/\* dyld, at every image.*?\nmotion_image_loaded\(.*?\n}\n", HEADER, re.S) and "objc_" not in HEADER
+# every image is reported, and never from dyld's callback itself, whose locks are held
+soon = re.search(r"\nmotion_say_soon\(void\)\n\{\n(.*?)\n\}\n", library, re.S)
+assert soon and soon[1].strip().startswith("dispatch_async_f(") and soon[1].count(";") == 1
+told = library[library.index("\nmotion_start(void)"):]
+assert told.index("motion_heard = motion_say_soon;") < told.index("_dyld_register_func_for_add_image(motion_image_loaded);")
 print(f"motion types: told once, to the right image, in its own memory, and {len(BROKEN)} variants broken on purpose caught: PASS")

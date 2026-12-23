@@ -12,8 +12,8 @@ FLAGS = ["-std=gnu11", "-DARM64_BOARD_CONFIG_B2L=1", "-O1", "-g", "-Wall", "-Wex
 driver = (DEV / "b2l_shub.c").read_text(encoding="utf-8")
 assert "SPDX-License-Identifier: APSL-2.0" in driver[:60]
 driver = re.sub(r"^#include <.*>\n", "", driver, flags=re.M).replace('#include "mfc/', '#include "').replace('#include "ssp/', '#include "')
-driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void IOSleep|void b2l_sha256|void b2l_hid_sensors_publish|void b2l_hid_sensor|int b2l_hub_supply|int b2l_locationd_end)\(.*\);\n", "", driver, flags=re.M)
-assert n == 8, n
+driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void IOSleep|void b2l_sha256|void b2l_hid_sensors_publish|void b2l_hid_sensor|int b2l_hub_supply|int b2l_locationd_end|uint64_t b2l_home_screen_seconds)\(.*\);\n", "", driver, flags=re.M)
+assert n == 9, n
 for name in ("b2l_pins_rmw", "b2l_shub_init", "b2l_shub_screen", "b2l_shub_panel", "b2l_shub_interval", "b2l_shub_quiesce"):
     driver, n = re.subn(rf"^void {name}\(", f"static void {name}(", driver, flags=re.M)
     driver, m = re.subn(rf"^void\n{name}\(", f"static void\n{name}(", driver, flags=re.M)
@@ -26,7 +26,7 @@ assert driver.count("#define LOCK_TRIES              1000000u\n") == 1
 driver = driver.replace("              1000000u\n", "              200u\n")       # a made-up lock is not worth a million questions
 SCENES = ["whole", "swap", "silence", "exception", "no-mag", "stuck-lock", "light", "off", "empty", "damaged", "tried-once", "tried-twice",
           "other-kernel", "gate-shut", "mute", "not-sensors", "bus-stuck", "falls-silent", "cold", "cold-left", "pmic-silent", "rail-late",
-          "falls-often", "no-times", "told-once", "told-twice"]
+          "falls-often", "no-times", "told-once", "told-twice", "cold-mute", "home-late", "told-falls", "told-late", "off-in-start", "off-between"]
 MUTANTS = [
     ("the bus's clocks not opened", "whole", "reg_put(cmu, gates[i], reg_get(cmu, gates[i]) | CMU_GATE_ON);", "(void)0;"),
     ("a shut gate not noticed", "gate-shut", "if ((reg_get(cmu, gates[i]) & CMU_GATE_ON) != CMU_GATE_ON) {", "if (false) {"),
@@ -56,9 +56,19 @@ MUTANTS = [
     ("a wake-up for every sample", "whole", "\tlck_mtx_unlock(&turn_lock);\n\treturn error != 0 ? error : uiomove(", "\tturn_told = 0;\n\tlck_mtx_unlock(&turn_lock);\n\treturn error != 0 ? error : uiomove("),
     ("the hub on after the phone went off", "whole", "\tif (gpio0 != 0) {\n\t\thub_off();\n\t}\n", ""),
     ("the hub's thread goes on after the phone went off", "whole", "\tstopped = true;\n", ""),
-    ("the hub's supply not looked at", "cold", "\tsupply_check();\n", ""),
-    ("the supply looked at with the chip let go", "cold", "\tsupply_check();\n\tIOSleep(NSTDBY_LOW_MS);\n\tpin_set(gpio0 + GPG0, PIN_NSTDBY, true);", "\tIOSleep(NSTDBY_LOW_MS);\n\tpin_set(gpio0 + GPG0, PIN_NSTDBY, true);\n\tsupply_check();"),
-    ("the supply switched against the argument", "cold-left", "b2l_hub_supply(supply != 0, &was, &is)", "b2l_hub_supply(1, &was, &is)"),
+    ("the hub's supply not looked at", "cold", "\tif (!supply_check()) {", "\tif (false && !supply_check()) {"),
+    ("the supply looked at with the chip let go", "cold", "\tif (!supply_check()) {", "\tpin_set(gpio0 + GPG0, PIN_NSTDBY, true);\n\tif (!supply_check()) {"),
+    ("the supply switched against the argument", "cold-left", "b2l_hub_supply(supply != 0 ? B2L_HUB_SUPPLY_WANTED : B2L_HUB_SUPPLY_LOOK, &was, &is)", "b2l_hub_supply(B2L_HUB_SUPPLY_WANTED, &was, &is)"),
+    ("the bus's pins high before the supply", "cold", "\tif (!supply_check()) {", "\tpins_drive();\n\tif (!supply_check()) {"),
+    ("a chip without its supply started", "cold-left", "\treturn !off;\n", "\treturn true;\n"),
+    ("a refusal taken for silence", "rail-late", "off = answer == B2L_HUB_SUPPLY_OFF || answer == B2L_HUB_SUPPLY_REFUSED;", "off = answer == B2L_HUB_SUPPLY_OFF;"),
+    ("an earlier answer forgotten when the PMIC is silent", "rail-late", "\tif (answer != B2L_HUB_SUPPLY_FAILED) {\n", "\tif (true) {\n"),
+    ("a silent PMIC taken for a supply that is off", "pmic-silent", "\treturn !off;\n", "\treturn !off && answer != B2L_HUB_SUPPLY_FAILED;\n"),
+    ("the supply left on for a hub given up", "cold-mute", "\t\t\tsupply_back();\n", ""),
+    ("the supply taken from under the pins", "cold-mute", "\tpins_park();\n\tanswer = b2l", "\tanswer = b2l"),
+    ("another's supply switched off", "mute", "if (!supply_ours || stopped) {", "if (stopped) {"),
+    ("standby left though the phone goes off", "off-in-start", "\tif (stopped) {\n\t\treturn false;\n\t}\n\tpin_set(gpio0 + GPG0, PIN_NSTDBY, true);", "\tpin_set(gpio0 + GPG0, PIN_NSTDBY, true);"),
+    ("the phone goes off just before standby is left", "off-between", "\tif (stopped) {\n\t\thub_off();\n\t\treturn false;\n\t}\n", ""),
     ("given up for the whole boot after three starts", "rail-late", "if (rests++ >= RESTS_MOST) {", "if (true) {"),
     ("tried for ever", "mute", "if (rests++ >= RESTS_MOST) {", "if (rests++ >= 1000) {"),
     ("good hours not counted", "falls-often", "\t\t\t\tfailed = rests = 0;\n", ""),
@@ -67,12 +77,18 @@ MUTANTS = [
     ("the lamp left as it was after the call", "whole", "\t\t\tproximity_off();\n\t\t}\n\t}\n\tlook_ms", "\t\t}\n\t}\n\tlook_ms"),
     ("a stale ear after a fall", "silence", "\t\t\trun(&marked);\n\t\t\tproximity_off();\n", "\t\t\trun(&marked);\n"),
     ("the hub put to sleep during a call", "whole", "dark && interval_us[B2L_SENSOR_PROXIMITY] == 0;", "dark;"),
-    ("iOS told of a hub that does not run", "mute", "\ttell_motion(false);\n\tthread_terminate(", "\tthread_terminate("),
+    ("iOS told of a hub that does not run", "falls-silent", "\ttell_motion(false);\n\twhile (", "\twhile ("),
+    ("iOS told before the hub has started", "whole", "\tif (kernel_thread_start(hub_thread,", "\ttell_motion(true);\n\tif (kernel_thread_start(hub_thread,"),
     ("locationd told against the argument", "swap", "(int)(sensors | (motion & 3) << 8)", "(int)(sensors | 0x300)"),
-    ("locationd told during the boot", "whole", "|| now < TELL_AT_MS) {", ") {"),
+    ("locationd told during the boot", "whole", "if (b2l_home_screen_seconds() < TELL_HOME_S) {", "if (false) {"),
+    ("locationd told by the phone's clock", "home-late", "if (b2l_home_screen_seconds() < TELL_HOME_S) {", "if (now < 265000) {"),
+    ("the mark open while the hub rests", "told-falls", "\t\tIOSleep(500);\n\t\ttell_lasted();\n\t}\n}\n", "\t\tIOSleep(500);\n\t}\n}\n"),
+    ("the mark left open by a hub given up", "told-late", "\twhile (told_at != 0 && !stopped) {\n", "\twhile (false) {\n"),
+    ("the mark closed at once", "told-late", "now_ms() - told_at >= TELL_LASTS_MS", "true"),
     ("locationd ended without its mark", "whole", "\tmark_write(B2L_MOTION_MARK_PATH, mark);\n", ""),
     ("locationd ended before the library is due", "whole", "\tlocationd_due = true;\n", ""),
-    ("locationd ended again and again", "whole", "\ttold_at = now;\n", ""),
+    ("locationd ended again and again", "whole", "\tdone = true;\n", ""),
+    ("its mark never closed", "whole", "\ttold_at = now;\n", ""),
     ("a third try with locationd", "told-twice", "b2l_shub_mark_next(mark_read(B2L_MOTION_MARK_PATH))", "'S'"),
     ("the time sent once", "whole", "\t\t\ttimed = now;\n\t\t\tsend_time();\n", "\t\t\ttimed = now;\n"),
 ]
@@ -123,6 +139,49 @@ wifi = (ROOT / "xnu-overlay/osfmk/arm64/b2l_wifi_diag.c").read_text(encoding="ut
 assert "region->physical == WIFI_PINS_PERIC0) {\n        b2l_pins_rmw(" in wifi
 power = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LPower.cpp").read_text(encoding="utf-8")
 assert "\t\tb2l_shub_quiesce();\n" in power
+# whose life the driver waits for, and whom it ends: launchd's own SpringBoard and locationd, on a made-up list of processes
+sandbox = (ROOT / "xnu-overlay/bsd/kern/b2l_sandbox.c").read_text(encoding="utf-8")
+first, last = "static uint64_t\nb2l_sandbox_seconds_lived(", "static void\nb2l_sandbox_process_exit("
+PROCESSES = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#undef SIGKILL
+#define SIGKILL 9
+#define NSEC_PER_SEC 1000000000ull
+enum { PROC_RETURNED, PROC_RETURNED_DONE }; enum { PROC_ALLPROCLIST = 1 };
+struct stats { uint64_t ps_start; };
+typedef struct proc { int ppid; const char *name; struct stats *p_stats; int killed; } *proc_t;
+static uint64_t now; static uint64_t mach_absolute_time(void) { return now; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static int proc_ppid(proc_t p) { return p->ppid; }
+static const char *proc_best_name(proc_t p) { return p->name; }
+static void psignal(proc_t p, int s) { assert(s == SIGKILL); p->killed++; }
+static struct proc list[6]; static int processes;
+static void proc_iterate(int flags, int (*each)(proc_t, void *), void *arg, void *filter, void *filterarg)
+{ assert(flags == PROC_ALLPROCLIST && !filter && !filterarg); for (int i = 0; i < processes; i++) if (each(&list[i], arg) == PROC_RETURNED_DONE) return; }
+#include "part.h"
+int main(void)
+{
+	struct stats early = { 20 * NSEC_PER_SEC }, late = { 200 * NSEC_PER_SEC };
+	now = 300 * NSEC_PER_SEC;
+	assert(b2l_home_screen_seconds() == 0 && b2l_locationd_end() == 0);     /* nobody */
+	list[0] = (struct proc){ 1, "SpringBoardX", &early, 0 }; list[1] = (struct proc){ 7, "SpringBoard", &early, 0 };
+	list[2] = (struct proc){ 7, "locationd", &early, 0 }; list[3] = (struct proc){ 1, "locationdX", &early, 0 }; processes = 4;
+	assert(b2l_home_screen_seconds() == 0 && b2l_locationd_end() == 0);     /* the same names, not launchd's; other names */
+	list[4] = (struct proc){ 1, "SpringBoard", &late, 0 }; list[5] = (struct proc){ 1, "locationd", &early, 0 }; processes = 6;
+	assert(b2l_home_screen_seconds() == 100 && b2l_locationd_end() == 1 && list[5].killed == 1 && !list[2].killed && !list[3].killed && !list[4].killed);
+	list[4].p_stats = 0;
+	assert(b2l_home_screen_seconds() == 0);                                 /* its start is not known: as if it were not there */
+	return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    (tmp / "part.h").write_text(sandbox[sandbox.index(first):sandbox.index(last)], encoding="utf-8")
+    (tmp / "processes.c").write_text(PROCESSES, encoding="utf-8")
+    subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(tmp), str(tmp / "processes.c"), "-o", str(tmp / "processes")], check=True)
+    subprocess.run([str(tmp / "processes")], check=True)
 # the library: in backboardd only, on the device the driver makes
 library = (ROOT / "userspace/b2l-orientation.c").read_text(encoding="utf-8")
 assert '"/dev/hakios-orientation"' in library and '"hakios-orientation"' in driver and '"/usr/libexec/backboardd"' in library

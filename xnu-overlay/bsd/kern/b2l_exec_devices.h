@@ -86,7 +86,7 @@ b2l_exec_devices_add(struct image_params *imgp, int pointer_size, const char *se
 static int
 b2l_exec_devices(struct image_params *imgp, int pointer_size)
 {
-	static int traced;
+	static int traced, traced_location;
 	if (pointer_size != 8) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 	if (!strcmp(path, "/usr/libexec/audiomxd")) {
@@ -152,8 +152,9 @@ b2l_exec_devices(struct image_params *imgp, int pointer_size)
 	} else {
 		return 0;
 	}
-	/* bluetoothd started 27 times in boot 126: a line each would be the log. */
-	if (!error && traced++ < 12) b2l_early_trace("B2L DEVICES: library selected for %s\n", path);
+	/* bluetoothd started 27 times in boot 126: a line each would be the log. locationd's
+	 * start with the library comes minutes later than theirs: it has its own few lines. */
+	if (!error && (which == B2L_DEVICE_LOCATION ? traced_location++ < 4 : traced++ < 12)) b2l_early_trace("B2L DEVICES: library selected for %s\n", path);
 	return error;
 }
 #endif

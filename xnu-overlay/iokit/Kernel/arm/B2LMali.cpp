@@ -423,7 +423,7 @@ class B2LMali : public IOService {
 public:
 	void displayMemory(bool on);
 	void pmicPowerOffPrepare();
-	int hubSupply(int apply, uint8_t *was, uint8_t *is);
+	int hubSupply(int what, uint8_t *was, uint8_t *is);
 	int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read);
 private:
 	void clusterBoost();
@@ -3743,24 +3743,24 @@ b2lPmicMainRegister(void *ctx, uint8_t reg, uint8_t value, uint8_t mask, uint8_t
 }
 
 int
-B2LMali::hubSupply(int apply, uint8_t *was, uint8_t *is)
+B2LMali::hubSupply(int what, uint8_t *was, uint8_t *is)
 {
 	if (!b2l_pmic_take()) {                 /* once for all it asks */
 		return B2L_HUB_SUPPLY_FAILED;
 	}
-	const int answer = b2l_hub_supply_check(&b2lPmicMainRegister, this, apply, was, is);
+	const int answer = b2l_hub_supply_check(&b2lPmicMainRegister, this, what, was, is);
 	b2l_pmic_drop(true);
 	return answer;
 }
 
-extern "C" int b2l_hub_supply(int apply, uint8_t *was, uint8_t *is);
+extern "C" int b2l_hub_supply(int what, uint8_t *was, uint8_t *is);
 extern "C" int
-b2l_hub_supply(int apply, uint8_t *was, uint8_t *is)
+b2l_hub_supply(int what, uint8_t *was, uint8_t *is)
 {
 	B2LMali *mali = gB2LMaliPresent;
 
 	*was = *is = 0;
-	return mali != NULL ? mali->hubSupply(apply, was, is) : B2L_HUB_SUPPLY_FAILED;
+	return mali != NULL ? mali->hubSupply(what, was, is) : B2L_HUB_SUPPLY_FAILED;
 }
 
 extern "C" void

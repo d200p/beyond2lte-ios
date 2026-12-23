@@ -79,7 +79,8 @@ static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t bytes)
 	CHECK((pa & 0xfff) == 0 && bytes >= 0x1000 && bytes <= 0x4000, "a map of %llx + %llx", (unsigned long long)pa, (unsigned long long)bytes);
 	return pa;
 }
-static int lck_spin_try_lock(int *l) { (void)l; if (SCENE("stuck-lock")) return 0; CHECK(!lock_held, "the lock taken twice"); lock_held = 1; return 1; }
+static void another_processor(void);
+static int lck_spin_try_lock(int *l) { (void)l; another_processor(); if (SCENE("stuck-lock")) return 0; CHECK(!lock_held, "the lock taken twice"); lock_held = 1; return 1; }
 static void lck_spin_unlock(int *l) { (void)l; CHECK(lock_held, "a lock not held let go"); lock_held = 0; }
 
 /* the SPI block */
@@ -141,6 +142,8 @@ static uint32_t host_reg_get(uint64_t at)
 	}
 }
 static void nstdby(bool high);
+static bool powered(void);
+static uint64_t driven_at;              /* AP_SLEEP went high: the start's last pin before standby is left */
 static void host_reg_put(uint64_t at, uint32_t v)
 {
 	uint32_t *pin = pin_reg(at);
@@ -153,6 +156,11 @@ static void host_reg_put(uint64_t at, uint32_t v)
 		if (changed & ~ours) foreign_bits++;
 		CHECK((changed & ~ours) == 0, "another pin's bits of %llx changed: %08x", (unsigned long long)at, changed);
 		CHECK(!(at == PERIC0 + 0x80 && (gpg0_dat & 4) != 0 && (gpg0_con & 0xf00) == 0), "standby made an output while its level is high");
+		if (!powered()) {       /* a chip without its supply is given no level that is high */
+			CHECK(at != PERIC1 + 0xE0 || (v & 0xffff) == 0, "the bus's pins driven into a chip without its supply");
+			CHECK((at != ALIVE + 4 && at != PERIC0 + 0xE4 && at != PERIC0 + 0x84) || (v & changed) == 0, "a pin of %llx high into a chip without its supply", (unsigned long long)at);
+		}
+		if (at == ALIVE + 4 && (changed & v & 0x20)) driven_at = now;
 		*pin = v;
 		if (at == PERIC0 + 0x80 || at == PERIC0 + 0x84) nstdby((gpg0_con & 0xf00) == 0x100 && (gpg0_dat & 4) != 0);
 		return;
@@ -374,32 +382,45 @@ static void hub_hears(const uint8_t *p, unsigned n)
 }
 static struct { bool on; unsigned at, len, avail, take; uint8_t cmd, in[2100]; } tr;
 /* the PMIC, by b2l_hub_supply(): the rail is what the scene's boot left. A hub without it says nothing. */
-static uint8_t rail = 0xEC; static unsigned rail_asks, rail_writes;
+static uint8_t rail = 0xEC; static unsigned rail_asks, rail_writes, rail_backs;
 static bool powered(void) { return (rail & 0xC0) != 0; }
-static int b2l_hub_supply(int apply, uint8_t *was, uint8_t *is)
+static int b2l_hub_supply(int what, uint8_t *was, uint8_t *is)
 {
+	if (what == B2L_HUB_SUPPLY_BACK) {
+		rail_backs++;
+		CHECK(rail_writes == 1 && (gph0_con & 0xffff) == 0 && (gph0_pud & 0xffff) == 0x1111 && (gpa0_dat & 0x20) == 0 && (gpg0_dat & 4) == 0 && (gpg4_dat & 2) == 0,
+		    "the supply taken from under pins that are high: %08x %02x %02x %02x", gph0_con, gpa0_dat, gpg0_dat, gpg4_dat);
+		*was = rail; *is = rail = 0x2C;
+		return B2L_HUB_SUPPLY_OFF;
+	}
 	rail_asks++;
+	CHECK(what == (SCENE("cold-left") ? B2L_HUB_SUPPLY_LOOK : B2L_HUB_SUPPLY_WANTED), "the question %d", what);
 	CHECK((gpg0_dat & 4) == 0 && (gpg4_dat & 2) == 0 && !lock_held, "the supply looked at with the chip let go");
 	*was = *is = rail;
 	if (SCENE("pmic-silent")) { *was = *is = 0; return B2L_HUB_SUPPLY_FAILED; }
 	if (powered()) return B2L_HUB_SUPPLY_ON;
-	if (!apply) return B2L_HUB_SUPPLY_OFF;
-	if (SCENE("rail-late") && rail_asks < 4) return B2L_HUB_SUPPLY_FAILED;
+	if (what == B2L_HUB_SUPPLY_LOOK) return B2L_HUB_SUPPLY_OFF;
+	if (SCENE("rail-late") && rail_asks == 2) { *was = *is = 0; return B2L_HUB_SUPPLY_FAILED; }     /* silent, and it was off a moment ago */
+	if (SCENE("rail-late") && rail_asks < 4) return B2L_HUB_SUPPLY_REFUSED;
 	rail_writes++;
 	*is = rail = 0xEC;
 	return B2L_HUB_SUPPLY_SWITCHED;
 }
+static unsigned locationd_ends, lets_go; static bool quiesced;
 static void nstdby(bool high)
 {
 	if (high == hub.on) return;
 	if (!high) { hub.on = false; return; }
+	lets_go++;
+	CHECK(!quiesced || SCENE("off-between"), "let go after the phone went off");
 	const int g[3] = { hub.g[0], hub.g[1], hub.g[2] };
 	const unsigned starts = hub.starts;
 	memset(&hub, 0, sizeof(hub));
 	memcpy(hub.g, g, sizeof(g));
 	hub.starts = starts;
 	hub.on = true; hub.since = now; hub.tx_seq = 7; hub.tx_rel = 3; hub.rx_rel = 90;
-	hub.silent = SCENE("mute") || !powered();
+	hub.silent = SCENE("mute") || SCENE("cold-mute") || !powered() || (SCENE("told-falls") && locationd_ends) ||
+	    (SCENE("told-late") && (now < 235000000000ull || locationd_ends));
 	memset(got, 0, sizeof(got)); got_records = 0;
 }
 static bool hub_wants(void) { return hub.on && !hub.silent && hub.nout > 0 && now - hub.since > 1000000; }
@@ -512,11 +533,18 @@ static void b2l_sha256(const void *p, size_t n, uint8_t out[32])
 	for (int i = 0; i < 32; i++) { h = h * 1103515245u + 12345; out[i] = (uint8_t)(h >> 16); }
 }
 static uint32_t published; static unsigned publishes;
-static unsigned locationd_ends; static bool locationd_with; static uint64_t locationd_at;
+static bool locationd_with; static uint64_t locationd_at;
 int b2l_shub_tells_locationd(void);
+/* SpringBoard: there from the 25th second; or, a slow start, from the 200th, and again from the 310th */
+static uint64_t b2l_home_screen_seconds(void)
+{
+	const uint64_t s = now / NSEC_PER_SEC, from = !SCENE("home-late") ? 25 : s < 300 ? 200 : 310;
+	return s > from ? s - from : 0;
+}
 static int b2l_locationd_end(void)
 {
 	locationd_ends++; locationd_at = now;
+	if (SCENE("told-falls") || SCENE("told-late")) hub.silent = true;       /* and from here on the hub says nothing any more */
 	locationd_with = b2l_shub_tells_locationd() != 0;       /* launchd starts it again at once */
 	return 1;
 }
@@ -566,6 +594,7 @@ void *devfs_make_node(dev_t dev, int type, int uid, int gid, int mode, const cha
 /* the mark's file */
 static char file[32]; static int file_bytes = -1; static char history[8]; static unsigned nhistory; static bool file_open;
 static char told_file[32]; static int told_bytes = -1; static char told_history[8]; static unsigned ntold;      /* locationd's */
+static uint64_t told_done_at;
 struct k_vnode { int x; }; static struct k_vnode file_vnode, told_vnode;
 vfs_context_t vfs_context_kernel(void) { return (vfs_context_t)1; }
 int vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx)
@@ -586,6 +615,7 @@ int vn_rdwr(enum uio_rw rw, vnode_t vp, caddr_t base, int len, long long offset,
 		if (rw == UIO_READ) { const int n = told_bytes < len ? told_bytes : len; memcpy(base, told_file, (size_t)n); *resid = len - n; return 0; }
 		memcpy(told_file, base, (size_t)len); told_bytes = len; *resid = 0;
 		if (ntold < sizeof(told_history) - 1) told_history[ntold++] = base[0];
+		if (base[0] == 'D') told_done_at = now;
 		return 0;
 	}
 	if (rw == UIO_READ) { const int n = file_bytes < len ? file_bytes : len; memcpy(base, file, (size_t)n); *resid = len - n; return 0; }
@@ -597,6 +627,11 @@ int VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_
 
 #include "driver.h"
 
+/* the phone goes off on another processor, in the one moment that counts: standby is about to be left, the lock not yet had */
+static void another_processor(void)
+{
+	if (SCENE("off-between") && !quiesced && driven_at && now - driven_at >= 19000000ull && !hub.on) { quiesced = true; b2l_shub_quiesce(); }
+}
 static int turned(void)         /* what backboardd's thread would read now; 0: it would sleep */
 {
 	int32_t v = 0;
@@ -617,7 +652,7 @@ static void steps(void)
 	if (thread_body == NULL) return;
 	switch (step++) {
 	case 0:                                                 /* 39 s: the hub has not been touched */
-		CHECK(*sysctl_b2l_sensors == (SCENE("swap") ? 0x10f : 0x30f), "iOS is told late: %x", *sysctl_b2l_sensors);
+		CHECK(*sysctl_b2l_sensors == 0, "iOS is told of sensors before the hub has them: %x", *sysctl_b2l_sensors);
 		CHECK(NOW_MS >= 39000 && !hub.on && bus_uses == 0 && maps == 0, "the hub before its time");
 		AFTER(20000);
 	case 1:                                                 /* ready, nobody listens: the accelerometer alone, for the orientation */
@@ -682,11 +717,11 @@ static void steps(void)
 		AFTER(3000);
 	case 15:
 		CHECK(!hub.asleep && PERIOD(SSP_ACCEL) == 60, "light again: %u", PERIOD(SSP_ACCEL));
-		AFTER(130000);
+		AFTER(320000);
 	case 16:                                                /* a call: the lamp, the ear, the screen dark by it, and back */
 		CHECK(!PERIOD(SSP_PROXIMITY) && ev[5].n == 0, "the lamp before a call");
 		if (SCENE("swap")) CHECK(!locationd_ends && !ntold && !b2l_shub_tells_locationd(), "locationd told against the argument");
-		else CHECK(locationd_ends == 1 && locationd_with && locationd_at >= 120000000000ull && locationd_at < 125000000000ull && strcmp(told_history, "SD") == 0,
+		else CHECK(locationd_ends == 1 && locationd_with && locationd_at >= 265000000000ull && locationd_at < 272000000000ull && strcmp(told_history, "SD") == 0,
 		    "locationd: ended %u times, at %llu s, marks %s", locationd_ends, (unsigned long long)locationd_at / 1000000000, told_history);
 		near = 0;
 		b2l_shub_interval(B2L_SENSOR_PROXIMITY, 200000);
@@ -746,14 +781,17 @@ static void steps(void)
 		if (SCENE("silence") || SCENE("exception")) CHECK(ev[5].n == 8 && ev[5].v[0] == 0x40, "a hub that fell leaves the ear where it was: %u events", ev[5].n);
 		CHECK(hub.starts == (SCENE("silence") || SCENE("exception") ? 2u : 1u), "started %u times", hub.starts);
 		CHECK(publishes == 1, "the services made again");
-		if (NOW_MS > 250000 && !SCENE("told-twice")) CHECK(locationd_ends == (SCENE("swap") ? 0u : 1u) && ntold == 2 * locationd_ends && (!ntold || told_history[1] == 'D'), "locationd's mark at the end: %s", told_history);
+		if (NOW_MS > 400000 && !SCENE("told-twice")) CHECK(locationd_ends == (SCENE("swap") ? 0u : 1u) && ntold == 2 * locationd_ends && (!ntold || told_history[1] == 'D'), "locationd's mark at the end: %s", told_history);
 		CHECK(PERIOD(SSP_ACCEL) == 60 && hub.owed_acks == 0 && hub.acks > 0, "running at the end; %u packets not acknowledged", hub.owed_acks);
+		quiesced = true;
 		b2l_shub_quiesce();
 		CHECK(!hub.on, "the hub on after the phone went off");
 		uses_then = bus_uses;
 		AFTER(5000);
 	default:
 		if (SCENE("falls-silent")) hub.silent = true;
+		if (SCENE("mute") || SCENE("cold-mute") || SCENE("cold-left")) CHECK(*sysctl_b2l_sensors == 0, "iOS is told of sensors that never came");
+		if (SCENE("off-in-start")) { quiesced = true; b2l_shub_quiesce(); }
 		if (SCENE("falls-often") && step > 1001) { if (step > 1006) b2l_shub_quiesce(); else hub.silent = true; }
 		if (SCENE("falls-often")) { AFTER(700000); }
 		AFTER(60000);
@@ -797,8 +835,8 @@ int main(int argc, char **argv)
 	if (SCENE("light")) arg_motion = 0;
 	if (SCENE("off")) arg_shub = 0;
 	if (SCENE("light")) arg_hid = 0x3f;
-	if (SCENE("cold") || SCENE("rail-late")) rail = 0x2C;
-	if (SCENE("cold-left")) rail = 0x2C, arg_ldo = 0;
+	if (SCENE("cold") || SCENE("rail-late") || SCENE("cold-mute") || SCENE("cold-left")) rail = 0x2C, gph0_con = 0x22110000;       /* no Linux was there before */
+	if (SCENE("cold-left")) arg_ldo = 0;
 	if (SCENE("tried-once") || SCENE("tried-twice")) {
 		uint8_t d[32];
 		b2l_sha256(version, strlen(version), d);
@@ -826,9 +864,10 @@ int main(int argc, char **argv)
 	if (!walks) {
 		/* one look each */
 		static uint64_t stop_at;
-		stop_at = SCENE("light") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("cold") || SCENE("pmic-silent") ? 60000 : SCENE("rail-late") ? 200000 : SCENE("told-once") || SCENE("told-twice") ? 270000 : 0;
+		stop_at = SCENE("light") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("cold") || SCENE("pmic-silent") ? 60000 : SCENE("rail-late") ? 200000 : SCENE("told-once") || SCENE("told-twice") ? 400000 : SCENE("home-late") ? 700000 : 0;
 		if (stop_at) { step = 28; next_step = stop_at * 1000000; hub.starts = 0; }
 	}
+	if (SCENE("off-in-start")) next_step = 40010000000ull;          /* the supply is there, standby about to be left */
 	thread_body(NULL, 0);
 	CHECK(thread_ended, "the thread goes on");
 	CHECK(*sysctl_b2l_sensors == 0 && !b2l_shub_tells_locationd(), "iOS is told of sensors nobody runs");
@@ -852,11 +891,24 @@ int main(int argc, char **argv)
 	} else if (SCENE("told-twice")) {
 		CHECK(!locationd_ends && !ntold && strstr(lines, "two tries never ended"), "a third try with locationd");
 	} else if (SCENE("cold")) {
-		CHECK(rail == 0xEC && rail_writes == 1 && rail_asks == 1 && strstr(lines, "supply: LDO21 2c, off: switched on at 1.8 V (ec)"), "the supply: %02x, %u writes", rail, rail_writes);
+		CHECK(rail == 0xEC && rail_writes == 1 && rail_asks == 1 && !rail_backs && lets_go == 1 && strstr(lines, "supply: LDO21 2c, off: switched on at 1.8 V (ec)"), "the supply: %02x, %u writes", rail, rail_writes);
 	} else if (SCENE("pmic-silent")) {
 		CHECK(rail_writes == 0 && strstr(lines, "the PMIC does not answer"), "a PMIC that says nothing");
 	} else if (SCENE("rail-late")) {
-		CHECK(rail_writes == 1 && rail_asks == 4 && publishes == 1 && strstr(lines, "tried again (1 of 3)"), "the supply after a rest: %u asks", rail_asks);
+		CHECK(rail_writes == 1 && rail_asks == 4 && lets_go == 1 && publishes == 1 && strstr(lines, "tried again (1 of 3)") && strstr(lines, "did not take the change: no start"),
+		    "the supply after a rest: %u asks, the chip let go %u times", rail_asks, lets_go);
+	} else if (SCENE("home-late")) {
+		CHECK(locationd_ends == 1 && locationd_at >= 550000000000ull && locationd_at < 557000000000ull && strcmp(told_history, "SD") == 0,
+		    "after a slow start, locationd: ended %u times, at %llu s", locationd_ends, (unsigned long long)locationd_at / 1000000000);
+	} else if (SCENE("told-falls") || SCENE("told-late")) {
+		CHECK(locationd_ends == 1 && strcmp(told_history, "SD") == 0 && told_done_at - locationd_at >= 120000000000ull && told_done_at - locationd_at < 128000000000ull,
+		    "the mark of a hub that fell: %s, %llu s after", told_history, (unsigned long long)(told_done_at - locationd_at) / 1000000000);
+		CHECK(!hub.on && strstr(lines, "no sensors until the next boot"), "a hub that does not work is left on");
+	} else if (SCENE("off-in-start") || SCENE("off-between")) {
+		CHECK(!hub.on && lets_go == (SCENE("off-between") ? 1u : 0u) && publishes == 0, "a start goes on after the phone went off: let go %u times", lets_go);
+	} else if (SCENE("cold-mute")) {
+		CHECK(rail == 0x2C && rail_writes == 1 && rail_backs == 1 && lets_go == 12 && strstr(lines, "supply: LDO21 ec, switched off again (2c)\n"), "the supply of a hub given up: %02x, %u times back",
+		    rail, rail_backs);
 	} else if (SCENE("falls-often")) {
 		CHECK(!strstr(lines, "left in standby") && hub.starts >= 6 && publishes == 1, "good hours are not counted: %u starts", hub.starts);
 	} else if (SCENE("gate-shut")) {
@@ -867,7 +919,8 @@ int main(int argc, char **argv)
 		CHECK(history[nhistory - 1] == 'D', "the marks %s", history);
 		CHECK(strstr(lines, "left in standby") != NULL, "not said");
 		if (!SCENE("bus-stuck")) CHECK(strstr(lines, "tried again (3 of 3)") && strstr(lines, "no sensors until the next boot") && rail_asks == 12, "%u starts", rail_asks);
-		if (SCENE("cold-left")) CHECK(rail == 0x2C && strstr(lines, "left so (b2l_shub_ldo=0)"), "the supply switched against the argument");
+		if (SCENE("cold-left")) CHECK(rail == 0x2C && !lets_go && strstr(lines, "left so (b2l_shub_ldo=0): no start"), "the supply switched against the argument, or the chip let go without it");
+		else CHECK(!rail_backs && rail == 0xEC, "a supply another switched on taken away");
 	} else CHECK(false, "no such scene: %s", scene);
 done:
 	CHECK(foreign_bits == 0 && !lock_held && !mutex_held && !file_open, "left behind");

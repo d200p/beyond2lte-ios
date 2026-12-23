@@ -20,7 +20,7 @@ Scion's for the Galaxy S9 ([third-party](third-party.md)), brought to this phone
 | iOS's sensor services | `xnu-overlay/iokit/Kernel/arm/hid/B2LHIDSensors.h` |
 | iOS told which motion sensors there are | `userspace/b2l-motion.h`, in `b2l-kbd.c` |
 | The orientation for backboardd | `userspace/b2l-orientation.c` |
-| Tests: the whole driver against a made-up hub, 26 scenes, 47 broken variants | `tests/test_shub.py`, `tests/test_shub_slot.py`, `tests/ssp/` |
+| Tests: the whole driver against a made-up hub, 32 scenes, 63 broken variants | `tests/test_shub.py`, `tests/test_shub_slot.py`, `tests/ssp/` |
 | Tests: supply, times, the proximity service; the motion types | `tests/test_sensor_service.py`, `tests/test_motion_types.py` |
 
 The hub's program is Samsung's. It is in no public build: the kernel has an
@@ -34,7 +34,9 @@ left alone.
    not touched for 40 s.
 2. The bus (USI16, `spi@10970000`) gets its clocks: the 26 MHz oscillator,
    6.5 MHz on the wire. The chip is held in standby, its supply is looked at
-   and switched on if it is off, and 20 ms later it is let go.
+   and switched on if it is off. Only then are the bus's pins and AP_SLEEP
+   driven, and 20 ms later the chip is let go. With the supply off and not to be
+   had, the pins stay low and there is no start.
 3. Its ROM is woken (autobaud, a sync), given the program (486 writes, each
    acknowledged), and started. The program is asked who it is (0x55) and told
    where the sensors sit on the board.
@@ -74,6 +76,11 @@ off it sets 1.8 V, reads that back, switches it on and waits 50 ms. A rail that
 is on is left as it is at any level, and no other register is ever written.
 `ec` in the log is on at 1.8 V.
 
+What the driver switched on it switches off again when the hub is given up for
+the boot, with the pins low first. A PMIC that has never answered says nothing
+about the rail, and then the start is tried as it was before this round. One
+that answered "off" and does not take the change ends the try.
+
 ## The motion sensors for programs (round 144)
 
 **Seen:** no program ever asked the kernel for a reading, in any boot;
@@ -83,24 +90,45 @@ CoreMotion and locationd write "Unsupported HW type".
 product's name, once, and that says which sensors there are and who runs them.
 This phone gives no product name, so the number is 0: no sensors.
 
-Among the numbers iOS 27.2.1 knows, 0x20 describes this phone's parts:
-accelerometer, gyroscope, compass and barometer as plain HID services, which the
-program reads and fuses itself, and no motion coprocessor. The library in the
-apps writes that number where the frameworks keep it, before they first ask.
-It writes only in the images it was made for, by their UUID, so another build of
-iOS is as it was. SpringBoard is not told yet: it has no need of it, and it is
-the interface.
+Two answers hang on that number, and among the numbers iOS 27.2.1 knows 0x20 is
+right for one of them:
+
+- **The set of sensors.** With 0x20: accelerometer, gyroscope, compass and
+  barometer as plain HID services, which the program reads and fuses itself.
+  These are this phone's parts.
+- **A word of abilities**, one bit each. With 0x20 it says that there is Apple's
+  older motion coprocessor: walking and driving recognised, a phone felt on the
+  body, fusion beside the processor. That is false here, so the word is written
+  down on its own, as 0, which is what it is today. (Until the review of this
+  round it was left to 0x20, and apps would have been told that activity is
+  available.)
+
+The library in the apps writes the word and the number where the frameworks keep
+them, before they first ask. It writes only in the images it was made for, by
+their UUID, so another build of iOS is as it was. SpringBoard is not told yet: it
+has no need of it, and it is the interface.
+
+A program asks the kernel once, when it starts, and the kernel says that there
+are sensors only when the hub has started and they are found, some 45 s after the
+phone's start. Said earlier, a program would wait for readings from a hub that may
+never come up. So an app that was already there, also one that iOS had started by
+itself in the background, has no motion sensors until it is closed and opened again.
 
 locationd, which works out the heading, gets the same library for this alone.
-Its start with the phone is as it always was; two minutes later, with the hub
-running, it is ended once, and launchd starts it again with the library. A mark
-on the disk (`/usr/local/lib/.b2l-motion-start`) says whether the phone lived two
-more minutes with that; two tries unfinished, or four quick starts in a row, and
-locationd is left as it was. Until the two minutes are over there is no heading;
-the other motion sensors do not wait for it.
+Its start with the phone is as it always was. When SpringBoard has lived for four
+minutes, with the hub running, locationd is ended once, and launchd starts it
+again with the library. It is SpringBoard's life that counts and not the phone's
+clock: in boot 150 the Home Screen was at work until about 90 s and locationd was
+asked for at 105 s, and a first start after the data has moved takes longer. A
+mark on the disk (`/usr/local/lib/.b2l-motion-start`) says whether the phone lived
+two more minutes with that; it is closed then, also when the hub has fallen
+meanwhile. Two tries unfinished, or four quick starts in a row, and locationd is
+left as it was. Until it has started again there is no heading; the other motion
+sensors do not wait for it.
 
 Checked on the computer only: every function that reads the number, in the three
-images, was run in an emulator with 0 and with 0x20. What differs is the set of
+images, was run in an emulator with 0 and with 0x20. What differs, beside the word
+of abilities, is the set of
 sensors, an antenna's number for a satellite receiver that is not there, one
 number in CoreLocation whose use is not known, and locationd's list of position
 providers. The library writes that list itself: empty, as it is today, or Wi-Fi
@@ -112,7 +140,8 @@ not be followed to their end.
 | --- | --- |
 | Accelerometer, gyroscope, magnetometer, device motion | expected to work in any app |
 | Heading (Compass, Maps) | expected; locationd's own calibration has to settle first |
-| Altimeter, relative altitude | "not available": wants the coprocessor |
+| Altimeter, relative altitude | expected: CoreMotion works it out from the barometer's service. The correction it asks locationd for was not followed |
+| Altimeter, absolute altitude | "not available" |
 | Steps, activity (walking, driving), floors | "not available": wants the coprocessor |
 
 The hub does count steps, and iOS has no way in for them but the coprocessor's
@@ -131,8 +160,9 @@ backboardd says so with the service's `DetectionMode`; 2, "active", is what a
 call and an app that watches the sensor come to. The hub is not told that the
 phone sleeps while the screen is dark for an ear. When the lamp goes out, or
 the hub falls, a last "near" is taken back: a screen kept dark by it would stay
-dark. If backboardd ends within two minutes of being given the service, or ten
-seconds after asking for the lamp, the service is withdrawn until the next boot.
+dark. If backboardd ends within two minutes of being given the service, or within
+ten seconds of asking for the lamp or of an event of the sensor, the service is
+withdrawn until the next boot.
 
 Not tried on the phone. The distance at which "near" is said is the hub
 program's own; Android's driver has commands to change it, not used here.
@@ -187,8 +217,8 @@ the first 24 changes (`B2L SHUB: the phone is ...`). Test:
 | Argument | Meaning |
 | --- | --- |
 | `b2l_shub=0` | the hub is left alone, no sensors |
-| `b2l_shub_ldo=0` | the hub's supply is looked at and never switched |
-| `b2l_shub_hid=N` | the sensors iOS is given: 1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity (default 0x2f; 0xf as until round 143) |
+| `b2l_shub_ldo=0` | the hub's supply is looked at and never switched; if it is off there is no start |
+| `b2l_shub_hid=N` | the sensors iOS is given: 1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity (default 0x2f; 0xf as until round 143). Without all of the first four no program is told of motion sensors |
 | `b2l_motion=N` | who is told of the motion sensors: 1 the apps, 2 locationd, 3 both (default), 0 nobody |
 | `b2l_shub_turn=N` | 1 swaps the two landscapes, 2 leaves the orientation out |
 

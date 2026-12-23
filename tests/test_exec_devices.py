@@ -163,8 +163,9 @@ int main(void) {
  i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
  kbd = 1; i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
  kbd = 0; tells = 1; i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
- kbd = 1; now_s += 60;
+ kbd = 1; now_s += 60; traced = 0;
  i = setup(locd, "A=1"); assert(!b2l_exec_devices(&i, 8) && added == 1 && i.ip_envc == 2 && has(&i, b2l_kbd_setting) && !has(&i, b2l_vtenc_setting));
+ assert(traced == 1);    /* said, though bluetoothd's hundred starts above have used up the others' lines */
  i = setup("/usr/libexec/locationd2", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
  i = setup(locd, "DYLD_INSERT_LIBRARIES=/x.dylib"); now_s += 60; assert(!b2l_exec_devices(&i, 8) && !added);
  for (int k = 0; k < 6; k++) { now_s += 60; i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }

@@ -32,29 +32,36 @@ static int call(void *ctx, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *re
 	return 0;
 }
 static uint8_t was, is;
-static int supply(uint8_t now, int apply, int dead_from)
+static int supply(uint8_t now, int what, int dead_from)
 {
 	memset(&pmic, 0, sizeof(pmic)); memset(pmic.reg, 0x77, sizeof(pmic.reg));
 	pmic.reg[0x5a] = now; pmic.dead_from = dead_from;
-	return b2l_hub_supply_check(call, &pmic, apply, &was, &is);
+	return b2l_hub_supply_check(call, &pmic, what, &was, &is);
 }
 int main(void)
 {
 	for (int v = 0; v < 256; v++) {
-		const int answer = supply((uint8_t)v, 1, 1000);
+		const int answer = supply((uint8_t)v, B2L_HUB_SUPPLY_WANTED, 1000);
 		assert(was == v);
 		if (v & 0xc0) assert(answer == B2L_HUB_SUPPLY_ON && pmic.writes == 0 && is == v);                    /* on, at any level: not ours to change */
 		else assert(answer == B2L_HUB_SUPPLY_SWITCHED && pmic.reg[0x5a] == 0xec && is == 0xec && pmic.enabled_at == 44 && pmic.writes == (v == 44 ? 1 : 2));
 		for (int i = 0; i < 256; i++) assert(i == 0x5a || pmic.reg[i] == 0x77);
-		assert(supply((uint8_t)v, 0, 1000) == (v & 0xc0 ? B2L_HUB_SUPPLY_ON : B2L_HUB_SUPPLY_OFF) && pmic.writes == 0);
+		assert(supply((uint8_t)v, B2L_HUB_SUPPLY_LOOK, 1000) == (v & 0xc0 ? B2L_HUB_SUPPLY_ON : B2L_HUB_SUPPLY_OFF) && pmic.writes == 0);
+		/* off again: the mode alone, and nothing written when it is off already */
+		assert(supply((uint8_t)v, B2L_HUB_SUPPLY_BACK, 1000) == B2L_HUB_SUPPLY_OFF && was == v && is == (v & 0x3f) && pmic.reg[0x5a] == (v & 0x3f) && pmic.writes == (v & 0xc0 ? 1 : 0));
 	}
-	for (int dead = 1; dead < 6; dead++) assert(supply(0x10, 1, dead) == B2L_HUB_SUPPLY_FAILED);    /* the PMIC gone at any moment */
-	assert(supply(0x10, 1, 2) == B2L_HUB_SUPPLY_FAILED && pmic.writes == 0 && was == 0x10);
+	/* the PMIC gone from the start: nothing is known; gone later: it was off, and is not to be counted on */
+	assert(supply(0x10, B2L_HUB_SUPPLY_WANTED, 1) == B2L_HUB_SUPPLY_FAILED && pmic.writes == 0 && supply(0x10, B2L_HUB_SUPPLY_LOOK, 1) == B2L_HUB_SUPPLY_FAILED);
+	for (int dead = 2; dead < 6; dead++) assert(supply(0x10, B2L_HUB_SUPPLY_WANTED, dead) == B2L_HUB_SUPPLY_REFUSED && was == 0x10);
+	assert(supply(0x10, B2L_HUB_SUPPLY_WANTED, 2) == B2L_HUB_SUPPLY_REFUSED && pmic.writes == 0);
+	assert(supply(0xec, B2L_HUB_SUPPLY_BACK, 1) == B2L_HUB_SUPPLY_FAILED && supply(0xec, B2L_HUB_SUPPLY_BACK, 2) == B2L_HUB_SUPPLY_REFUSED && supply(0xec, B2L_HUB_SUPPLY_BACK, 3) == B2L_HUB_SUPPLY_REFUSED);
 	memset(&pmic, 0, sizeof(pmic)); pmic.dead_from = 1000; pmic.stuck = 1;                                 /* it says yes and does nothing: not switched on */
 	pmic.reg[0x5a] = 0x10;
-	assert(b2l_hub_supply_check(call, &pmic, 1, &was, &is) == B2L_HUB_SUPPLY_FAILED && pmic.writes == 1);
+	assert(b2l_hub_supply_check(call, &pmic, B2L_HUB_SUPPLY_WANTED, &was, &is) == B2L_HUB_SUPPLY_REFUSED && pmic.writes == 1);
 	pmic.reg[0x5a] = 44; pmic.writes = 0;
-	assert(b2l_hub_supply_check(call, &pmic, 1, &was, &is) == B2L_HUB_SUPPLY_FAILED && pmic.writes == 1 && is == 44);
+	assert(b2l_hub_supply_check(call, &pmic, B2L_HUB_SUPPLY_WANTED, &was, &is) == B2L_HUB_SUPPLY_REFUSED && pmic.writes == 1 && is == 44);
+	pmic.reg[0x5a] = 0xec; pmic.writes = 0;
+	assert(b2l_hub_supply_check(call, &pmic, B2L_HUB_SUPPLY_BACK, &was, &is) == B2L_HUB_SUPPLY_REFUSED && pmic.writes == 1 && is == 0xec);
 	assert(700 + 25 * B2L_HUB_LDO_1V8 == 1800);
 
 	const uint64_t s = 1000000000ull;
@@ -120,10 +127,11 @@ struct IOHIDEvent : OSObject { int type; int32_t v; static IOHIDEvent *of(int t,
 void IOHIDEventService::dispatchEvent(IOHIDEvent *e) { sent[e->type]++; last[e->type] = e->v; }
 #include "sensors.h"
 static uint32_t asked[6]; static int asks;
-extern "C" void b2l_shub_interval(int sensor, uint32_t us) { asked[sensor] = us; asks++; }
+static bool last_word;
+extern "C" void b2l_shub_interval(int sensor, uint32_t us) { asked[sensor] = us; asks++; const int32_t none[3] = { 0, 0, 0 }; if (last_word && us == 0) b2l_hid_sensor(sensor, 1, none); }
 static void set(int sensor, const char *key, uint32_t v, const char *other = "", uint32_t w = 0)
 { OSDictionary d; d.key[0] = key; d.n[0].v = v; d.key[1] = other; d.n[1].v = w; assert(gB2LSensors[sensor]->setProperties(&d) == kIOReturnSuccess); }
-static void anew() { for (auto &s : gB2LSensors) s = nullptr; memset(asked, 0, sizeof(asked)); gB2LProximityGiven = gB2LProximityLit = 0; asks = 0; said[0] = 0; }
+static void anew() { for (auto &s : gB2LSensors) s = nullptr; memset(asked, 0, sizeof(asked)); gB2LProximityGiven = gB2LProximityLit = gB2LProximitySent = 0; asks = 0; said[0] = 0; }
 int main()
 {
 	const int32_t near[3] = { 0x40, 0, 0 };
@@ -155,6 +163,17 @@ int main()
 	assert(asked[5] == 0 && gB2LSensors[5] == nullptr && gone->ended == 1 && gone->refs >= 1 && strstr(said, "withdrawn") && gB2LSensors[0] && gB2LSensors[0]->ended == 0);
 	b2l_hid_sensor(5, 1, near); assert(sent[6] == 1);
 	b2l_hid_sensors_backboardd_ended(); assert(gone->ended == 1);
+	/* right after an event of it, though the lamp has long been asked for: the second time the ear came near */
+	anew(); b2l_hid_sensors_publish(0x21); now += 500 * NSEC_PER_SEC; set(5, "DetectionMode", 2);
+	now += 60 * NSEC_PER_SEC; b2l_hid_sensor(5, 1, near); now += 11 * NSEC_PER_SEC;
+	b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[5] != nullptr && !strstr(said, "withdrawn"));
+	set(5, "DetectionMode", 2); now += 60 * NSEC_PER_SEC; b2l_hid_sensor(0, 1, near); now += NSEC_PER_SEC;          /* another sensor's event says nothing of it */
+	b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[5] != nullptr);
+	set(5, "DetectionMode", 2); now += 60 * NSEC_PER_SEC; b2l_hid_sensor(5, 1, near); now += 9 * NSEC_PER_SEC;
+	b2l_hid_sensors_backboardd_ended(); assert(asked[5] == 0 && gB2LSensors[5] == nullptr && gB2LSensors[0] != nullptr && strstr(said, "withdrawn"));
+	/* the lamp's last word, sent because backboardd is gone, is not held against it: made here in the same moment */
+	anew(); b2l_hid_sensors_publish(0x20); now += 500 * NSEC_PER_SEC; set(5, "DetectionMode", 2); now += 60 * NSEC_PER_SEC; last_word = true;
+	b2l_hid_sensors_backboardd_ended(); last_word = false; assert(gB2LSensors[5] != nullptr && last[6] == 0 && gB2LProximitySent == now);
 	/* soon after it was given */
 	anew(); b2l_hid_sensors_publish(0x20); now += 60 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[5] == nullptr);
 	anew(); b2l_hid_sensors_publish(0x20); now += 121 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[5] != nullptr);
@@ -167,7 +186,7 @@ BROKEN = [      # which text, what, with what
     ("supply", "if ((v & B2L_HUB_LDO_MODE) != 0) {", "if ((v & B2L_HUB_LDO_MODE) == B2L_HUB_LDO_MODE) {"),
     ("supply", "|| v != B2L_HUB_LDO_1V8) {", ") {"),
     ("supply", "B2L_HUB_LDO_1V8, B2L_HUB_LDO_LEVEL, NULL", "0xec, 0xff, NULL"),
-    ("supply", "if (!apply) {", "if (apply == 7) {"),
+    ("supply", "if (what != B2L_HUB_SUPPLY_WANTED) {", "if (what == 7) {"),
     ("supply", "#define B2L_HUB_LDO_1V8         44u", "#define B2L_HUB_LDO_1V8         45u"),
     ("model", "hub_ns > last_ns && ", ""),
     ("model", "hub_ns <= now_ns && now_ns - hub_ns <= B2L_SHUB_TAKEN_NS", "true"),
@@ -175,8 +194,15 @@ BROKEN = [      # which text, what, with what
     ("sensors", "if (fKind != B2L_HID_PROXIMITY) {", "if (true) {"),
     ("sensors", "mode == B2L_HID_DETECT_ACTIVE ? b2l_hid", "mode != 0 ? b2l_hid"),
     ("sensors", "\t\tsensor->detect(0);", "\t\tb2l_shub_interval(5, 0);"),
-    ("sensors", "(lit == 0 || since_lit >= 10 * NSEC_PER_SEC)", "true"),
-    ("sensors", "since_given >= 120 * NSEC_PER_SEC && ", ""),
+    ("sensors", "!fresh && !lit && !told", "!fresh && !told"),
+    ("sensors", "!fresh && !lit && !told", "!lit && !told"),
+    ("sensors", "!fresh && !lit && !told", "!fresh && !lit"),
+    ("sensors", "\tif (fKind == B2L_HID_PROXIMITY) {\n\t\t__atomic_store_n(&gB2LProximitySent", "\tif (true) {\n\t\t__atomic_store_n(&gB2LProximitySent"),
+    ("sensors", "\tif (!fresh && !lit && !told) {", "\tif (!fresh && !lit && !b2lProximityJust(gB2LProximitySent, now, 10)) {"),
+    ("supply", "if (what == B2L_HUB_SUPPLY_BACK) {", "if (what == 7) {"),
+    ("supply", "call(ctx, B2L_HUB_LDO_REG, 0, B2L_HUB_LDO_MODE, NULL)", "call(ctx, B2L_HUB_LDO_REG, 0, 0xff, NULL)"),
+    ("supply", "return (v & B2L_HUB_LDO_MODE) == 0 ? B2L_HUB_SUPPLY_OFF : B2L_HUB_SUPPLY_REFUSED;", "return B2L_HUB_SUPPLY_OFF;"),
+    ("supply", "if (call(ctx, B2L_HUB_LDO_REG, 0, 0, &v) != 0) {\n\t\treturn B2L_HUB_SUPPLY_FAILED;", "if (call(ctx, B2L_HUB_LDO_REG, 0, 0, &v) != 0) {\n\t\treturn B2L_HUB_SUPPLY_REFUSED;"),
 ]
 with tempfile.TemporaryDirectory() as d:
     d = Path(d)

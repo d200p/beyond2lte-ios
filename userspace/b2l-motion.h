@@ -8,22 +8,29 @@
  * name, so the type is 0, "Unsupported HW type" in their log, and there is no accelerometer, gyroscope or compass for
  * any program, though the kernel has the HID services (boots 137 to 150: not one of them was ever asked for a report).
  *
- * The type is not the phone's name and nothing else is taken from it: it is a number for a set of parts. Among the ones
- * iOS 27.2.1 knows, 0x20 is what this phone has: accelerometer, gyroscope, compass and barometer as plain HID services,
- * read and fused by the program itself, and none of the abilities of Apple's motion coprocessor. With it the step
- * counter, the activity and the altimeter stay "not available", which is the truth: they are the coprocessor's work.
+ * The type is not the phone's name: it is a number for a set of parts. Two answers are worked out from it. One is the
+ * set of sensors, and there 0x20 is what this phone has, among the ones iOS 27.2.1 knows: accelerometer, gyroscope,
+ * compass and barometer as plain HID services, read and fused by the program itself. The other is a word of abilities,
+ * and there 0x20 is a phone with Apple's motion coprocessor: walking and driving recognised, a phone felt on the body,
+ * the fusion done beside the processor. Nothing here does any of that, and a program told so would wait for what never
+ * comes, so the word is written down on its own: 0, what it is today (type 0 gives the same). Steps, floors and activity
+ * stay "not available", which is the truth: they are the coprocessor's work. The altimeter's relative height is not: the
+ * program works it out from the barometer.
  *
- * Each of the three images keeps the type in a variable beside a dispatch_once token. Both are written here, before
+ * Each of the three images keeps each answer in a variable beside a dispatch_once token. Both are written here, before
  * anybody asked, when the image is loaded; then its own code finds the answer already there. Only for the very images
  * these addresses were read in (24B156, by UUID), only in memory the image itself writes to, only while both are still
- * untouched; anything else and nothing at all is written. Nothing of the image's code is changed.
+ * untouched; anything else and nothing at all is written. Nothing of the image's code is changed. The abilities go
+ * before the type: whoever finds the type finds them there.
  *
  * locationd has one more answer that hangs on the type: the set of its position providers, which with 0x20 would name
  * a GPS receiver this phone's iOS does not have. It is written down first: none, as today; or Wi-Fi alone in a kernel
  * that tells locationd the model (/product product-id), which is there for positions made of the networks around.
  *
- * The kernel says whom to tell and what is there: the sysctl kern.b2l_sensors (bsd/dev/b2l_shub.c), 0 when the hub does
- * not run. Boot argument b2l_motion: 1 the apps, 2 locationd, 3 both (as it is by itself), 0 nobody.
+ * The kernel says whom to tell and what is there: the sysctl kern.b2l_sensors (bsd/dev/b2l_shub.c), 0 until the hub has
+ * started and its sensors are found, and again when it is given up. It is read once, at a program's start: one that
+ * was there before the sensors has none until it is started again. Boot argument b2l_motion: 1 the apps, 2 locationd,
+ * 3 both (as it is by itself), 0 nobody.
  */
 #ifndef B2L_MOTION_H
 #define B2L_MOTION_H
@@ -34,37 +41,40 @@
 #include <mach-o/loader.h>
 #endif
 
-#define B2L_MOTION_TYPE 0x20u           /* HID accelerometer, gyroscope, compass, barometer; no coprocessor */
+#define B2L_MOTION_TYPE 0x20u           /* its set of sensors: HID accelerometer, gyroscope, compass, barometer */
+#define B2L_MOTION_ABILITIES 0u         /* the word of abilities: none of the motion coprocessor's */
 #define B2L_MOTION_APPS 0x100           /* kern.b2l_sensors, beside the sensors in bits 0 to 3 */
 #define B2L_MOTION_LOCATIOND 0x200
 #define B2L_MOTION_PROVIDERS 0xffffffffu /* in the table: motion_providers, below */
 #define B2L_MOTION_WIFI 0x2u            /* the providers' bit of the Wi-Fi one ("@ClxWifi, supported") */
-#define B2L_MOTION_NEEDED 0x7           /* accelerometer, gyroscope and magnetometer: the type promises all three */
+#define B2L_MOTION_NEEDED 0xf           /* accelerometer, gyroscope, magnetometer and barometer: the type promises all four */
 
 struct motion_answer {
-	uint64_t token, at;             /* unslid addresses: the dispatch_once token, the 32 bits it guards */
-	uint32_t value;
+	uint64_t token, at;             /* unslid addresses: the dispatch_once token, the variable it guards */
+	uint32_t bytes, value;          /* the variable's size, 4 or 8, and what goes there */
 };
 struct motion_image {
 	const char *name;
 	uint64_t base;                  /* unslid address of the header */
 	uint8_t uuid[16];
 	unsigned answers;
-	struct motion_answer answer[2]; /* in the order they are written */
+	struct motion_answer answer[3]; /* in the order they are written */
 };
 
 static const struct motion_image motion_images[] = {
 	{ "CoreMotion", 0x1a8404000, { 0xf6, 0xdf, 0xd6, 0xeb, 0xc2, 0x3c, 0x36, 0xcf, 0xaf, 0xa3, 0x11, 0xe0, 0xbc, 0xa0, 0x8e, 0x16 },
-	    1, { { 0x1ee1caef0, 0x1ee1caed4, B2L_MOTION_TYPE } } },
+	    2, { { 0x1ee1caf78, 0x1ee1caf80, 8, B2L_MOTION_ABILITIES }, { 0x1ee1caef0, 0x1ee1caed4, 4, B2L_MOTION_TYPE } } },
 	{ "CoreLocation", 0x1a7b82000, { 0xb3, 0xfb, 0x74, 0x82, 0x6f, 0xa8, 0x3c, 0x0b, 0x9a, 0x02, 0x59, 0x1b, 0xaa, 0xdb, 0x87, 0xaa },
-	    1, { { 0x1edf2a018, 0x1edf2a000, B2L_MOTION_TYPE } } },
+	    2, { { 0x1edf2a090, 0x1edf2a098, 8, B2L_MOTION_ABILITIES }, { 0x1edf2a018, 0x1edf2a000, 4, B2L_MOTION_TYPE } } },
 	{ "locationd", 0x100000000, { 0x41, 0xb9, 0x46, 0xf0, 0xa9, 0x84, 0x3d, 0x21, 0xbc, 0x0e, 0xc9, 0x43, 0xa4, 0x04, 0x6f, 0xf7 },
-	    2, { { 0x1025c0f70, 0x1025c0f68, B2L_MOTION_PROVIDERS }, { 0x1025c1118, 0x1025c1110, B2L_MOTION_TYPE } } },
+	    3, { { 0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_PROVIDERS }, { 0x1025c10d0, 0x1025c10d8, 8, B2L_MOTION_ABILITIES },
+	    { 0x1025c1118, 0x1025c1110, 4, B2L_MOTION_TYPE } } },
 };
 #define MOTION_IMAGES (sizeof(motion_images) / sizeof(motion_images[0]))
 
 static unsigned motion_told, motion_refused;    /* bits by motion_images[] */
 static uint32_t motion_providers;
+static void (*motion_heard)(void);              /* called when one of the two above has changed; dyld's locks may be held */
 
 /* does the image write to all of [at, at + bytes) itself? */
 static int
@@ -120,15 +130,17 @@ motion_image_tell(const struct motion_image *image, const struct mach_header_64 
 	for (unsigned i = 0; i < image->answers; i++) {
 		const struct motion_answer *a = &image->answer[i];
 
-		if (!motion_writable(h, a->token, 8) || !motion_writable(h, a->at, 4) ||
+		if (!motion_writable(h, a->token, 8) || !motion_writable(h, a->at, a->bytes) ||
 		    *(const volatile uint64_t *)(uintptr_t)(a->token + (uint64_t)slide) != 0 ||
-		    *(const volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) != 0) {
+		    *(const volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) != 0 ||
+		    (a->bytes == 8 && *(const volatile uint32_t *)(uintptr_t)(a->at + 4 + (uint64_t)slide) != 0)) {
 			return -1;
 		}
 	}
 	for (unsigned i = 0; i < image->answers; i++) {
 		const struct motion_answer *a = &image->answer[i];
 
+		/* the upper half of an 8-byte one is 0 and stays it */
 		*(volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) = a->value == B2L_MOTION_PROVIDERS ? motion_providers : a->value;
 		/* ~0: done, for whoever asks from now on, on any processor */
 		__atomic_store_n((uint64_t *)(uintptr_t)(a->token + (uint64_t)slide), ~0ull, __ATOMIC_RELEASE);
@@ -147,6 +159,9 @@ motion_image_loaded(const struct mach_header *h, intptr_t slide)
 
 			if (answer != 0) {
 				__atomic_fetch_or(answer > 0 ? &motion_told : &motion_refused, 1u << i, __ATOMIC_RELAXED);
+				if (motion_heard != NULL) {
+					motion_heard();
+				}
 			}
 		}
 	}

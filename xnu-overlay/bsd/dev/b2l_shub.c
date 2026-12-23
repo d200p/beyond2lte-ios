@@ -15,7 +15,8 @@
  *   - the bus (USI16, spi@10970000, in PERIC1), its clocks and all the pins; the clock is the 26 MHz oscillator, so the
  *     wire runs at 6.5 MHz whatever CMU_TOP does (Samsung: up to 25);
  *   - the supply, LDO21 of the PMIC, is looked at before every start and switched on when nobody has (round 144: after a
- *     real power-on it is off; ssp/b2l_hub_supply.h); between two starts the chip is only held in standby;
+ *     real power-on it is off; ssp/b2l_hub_supply.h); the bus's pins and AP_SLEEP wait for it; between two starts the
+ *     chip is only held in standby, and a hub given up for good has its supply taken back if it was switched on here;
  *   - what the hub is told of the board: positions, thermistor, the magnetometer's matrix;
  *   - the sizes of the samples (ssp/hakios.bcm_shub.h).
  * And of this tree: sensors run only while somebody listens, slower or not at all with the screen dark; the phone's
@@ -32,8 +33,8 @@
  * it active); b2l_shub_turn=1 swaps the two landscapes, =2 leaves the orientation out. Log lines start with "B2L SHUB:".
  * b2l_motion= who is told that iOS's motion frameworks have sensors here (1 the apps, 2 locationd, 3 by itself): the
  * library in the apps (userspace/b2l-motion.h) reads the sysctl kern.b2l_sensors, the sensors in bits 0 to 3 and this
- * argument in bits 8 and 9; it is 0 without a hub that runs. b2l_gnss=1 lets the satellite receiver be asked
- * for (docs/location.md).
+ * argument in bits 8 and 9; it is 0 until the hub has started and its sensors are known, and again when it is given up.
+ * b2l_gnss=1 lets the satellite receiver be asked for (docs/location.md).
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -71,9 +72,12 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 /* iokit/Kernel/arm/hid/B2LHIDSensors.h: the services made (bits by B2L_SENSOR_*), and one event of one of them */
 extern void b2l_hid_sensors_publish(uint32_t mask);
 extern void b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3]);
-/* iokit/Kernel/arm/B2LMali.cpp, which has the PMIC's channel: b2l_hub_supply.h's answers; `was` and `is` the register */
-extern int b2l_hub_supply(int apply, uint8_t *was, uint8_t *is);
-/* bsd/kern/b2l_sandbox.c: locationd is ended, and launchd starts it again; how many there were */
+/* iokit/Kernel/arm/B2LMali.cpp, which has the PMIC's channel: b2l_hub_supply.h's questions and answers; `was` and `is` the
+ * register */
+extern int b2l_hub_supply(int what, uint8_t *was, uint8_t *is);
+/* bsd/kern/b2l_sandbox.c: how long the Home Screen's program has lived (0: there is none); locationd is ended, and launchd
+ * starts it again: how many there were */
+extern uint64_t b2l_home_screen_seconds(void);
 extern int b2l_locationd_end(void);
 
 void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
@@ -176,8 +180,9 @@ static const uint8_t mag_matrix[27] = {
 #define RESTS_MOST              3
 #define RAN_WELL_MS             600000          /* a hub that ran this long has all its starts again */
 #define SUPPLY_MS               50              /* the rail's rise, and the chip's own start */
-#define TELL_AT_MS              120000          /* since the start: the home screen is long there */
-#define TELL_LASTS_MS           120000          /* locationd has lived this long with it: the mark becomes "done" */
+#define TELL_HOME_S             240             /* SpringBoard has lived this long: the start and its rush are over */
+#define TELL_LOOK_MS            5000            /* how often that is asked */
+#define TELL_LASTS_MS           120000          /* the phone has lived this long with it: the mark becomes "done" */
 #define TRY_LASTS_MS            5000            /* the mark on the disk becomes "done" after this much running */
 #define TEXTS_SAID              24
 #define LIGHTS_SAID             60
@@ -194,6 +199,8 @@ static uint32_t given = B2L_SENSORS_DEFAULT, turning, supply = 1;
 static uint32_t motion = 3;                             /* b2l_motion= */
 static int sensors_told;                                /* kern.b2l_sensors */
 static bool locationd_due;                              /* its next start is with the library */
+static uint64_t told_at;                                /* its mark is open since then; 0: it is not */
+static bool supply_ours;                                /* LDO21 was off and this driver switched it on */
 static volatile uint32_t interval_us[B2L_SENSORS];      /* what iOS last asked of each */
 static volatile bool stopped;                           /* the phone is being turned off */
 static volatile uint64_t dark_since_ms;                 /* 0: the screen is lit */
@@ -330,8 +337,6 @@ bus_start(void)
 	while (((reg_get(cmu, CMU_BUS_MUX) & (1u << 7)) != 0 || (reg_get(cmu, CMU_BUS_DIV) & (1u << 16)) != 0) && mach_absolute_time() < end) {
 	}
 	reg_put(usi, USI16_MODE_PA & 0xfff, USI_MODE_SPI);
-	b2l_pins_rmw((volatile uint32_t *)(gpio1 + GPH0 + PIN_PUD), 0xffffu, 0);
-	b2l_pins_rmw((volatile uint32_t *)(gpio1 + GPH0 + PIN_CON), 0xffffu, 0x2222u);
 	reg_put(spi, USI_CON, 0);                               /* its reset value holds the block in reset */
 	reg_put(spi, SLAVE_SEL, 1);                             /* nobody selected, by hand */
 	reg_put(spi, INT_EN, 0);
@@ -342,7 +347,7 @@ bus_start(void)
 	reg_put(spi, MODE_CFG, MODE_TRAILCNT);                  /* bytes, no DMA */
 	reg_put(spi, FB_CLK, 0);
 	bus_flush();
-	say("bus: clocks mux %08x divider %08x, mode %x, pins %08x\n", reg_get(cmu, CMU_BUS_MUX), reg_get(cmu, CMU_BUS_DIV),
+	say("bus: clocks mux %08x divider %08x, mode %x, pins as found %08x\n", reg_get(cmu, CMU_BUS_MUX), reg_get(cmu, CMU_BUS_DIV),
 	    reg_get(usi, USI16_MODE_PA & 0xfff), reg_get(gpio1, GPH0 + PIN_CON));
 	return true;
 }
@@ -1188,23 +1193,87 @@ hub_off(void)
 	pin_set(gpio0 + GPG4, PIN_MCU_REQ, false);
 }
 
-/* the chip's supply, with the chip in standby: on already, or switched on now */
+/*
+ * The pins that are high while the hub runs or rests (the bus's clock and its select, AP_SLEEP) are driven only once the
+ * chip has its supply: without one, current would flow from them into the chip through its inputs.
+ */
 static void
+pins_drive(void)
+{
+	b2l_pins_rmw((volatile uint32_t *)(gpio1 + GPH0 + PIN_PUD), 0xffffu, 0);
+	b2l_pins_rmw((volatile uint32_t *)(gpio1 + GPH0 + PIN_CON), 0xffffu, 0x2222u);
+	pin_out(alive + GPA0, PIN_AP_SLEEP, true);
+}
+
+/* all of them low, for a chip without a supply */
+static void
+pins_park(void)
+{
+	hub_off();
+	pin_out(alive + GPA0, PIN_AP_SLEEP, false);
+	b2l_pins_rmw((volatile uint32_t *)(gpio1 + GPH0 + PIN_CON), 0xffffu, 0);          /* inputs, pulled down */
+	b2l_pins_rmw((volatile uint32_t *)(gpio1 + GPH0 + PIN_PUD), 0xffffu, 0x1111u);
+}
+
+/*
+ * The chip's supply, with the chip in standby: on already, or switched on now. False: it is off, and the chip is not to be
+ * touched. A PMIC that has never answered says nothing of the rail, and then the start is tried as it was before round 144.
+ */
+static bool
 supply_check(void)
 {
 	static unsigned said;
+	static bool off;
 	uint8_t was = 0, is = 0;
-	const int answer = b2l_hub_supply(supply != 0, &was, &is);
+	const int answer = b2l_hub_supply(supply != 0 ? B2L_HUB_SUPPLY_WANTED : B2L_HUB_SUPPLY_LOOK, &was, &is);
 
 	if (said < 6 || answer == B2L_HUB_SUPPLY_SWITCHED) {
 		said++;
 		say("supply: LDO21 %02x%s (%02x)\n", was, answer == B2L_HUB_SUPPLY_ON ? ", on" : answer == B2L_HUB_SUPPLY_SWITCHED ?
-		    ", off: switched on at 1.8 V" : answer == B2L_HUB_SUPPLY_OFF ? ", off, and left so (b2l_shub_ldo=0)" :
-		    ": the PMIC does not answer, or did not take the change", is);
+		    ", off: switched on at 1.8 V" : answer == B2L_HUB_SUPPLY_OFF ? ", off, and left so (b2l_shub_ldo=0): no start" :
+		    answer == B2L_HUB_SUPPLY_REFUSED ? ", off, and the PMIC did not take the change: no start" : ": the PMIC does not answer", is);
+	}
+	if (answer == B2L_HUB_SUPPLY_SWITCHED || answer == B2L_HUB_SUPPLY_REFUSED) {
+		supply_ours = true;
+	}
+	if (answer != B2L_HUB_SUPPLY_FAILED) {
+		off = answer == B2L_HUB_SUPPLY_OFF || answer == B2L_HUB_SUPPLY_REFUSED;
 	}
 	if (answer == B2L_HUB_SUPPLY_SWITCHED) {
 		IOSleep(SUPPLY_MS);
 	}
+	return !off;
+}
+
+/* the hub is given up for this boot: its supply is again as the start left it, if it was switched on here */
+static void
+supply_back(void)
+{
+	uint8_t was = 0, is = 0;
+	int answer;
+
+	if (!supply_ours || stopped) {
+		return;
+	}
+	pins_park();
+	answer = b2l_hub_supply(B2L_HUB_SUPPLY_BACK, &was, &is);
+	say("supply: LDO21 %02x, switched off again (%02x)%s\n", was, is, answer == B2L_HUB_SUPPLY_OFF ? "" : ": the PMIC did not take it");
+}
+
+/* out of standby; but not once the phone goes off, whichever of the two comes first (b2l_shub_quiesce(), another thread's:
+ * the lock of the pins puts the two in a row) */
+static bool
+hub_let_go(void)
+{
+	if (stopped) {
+		return false;
+	}
+	pin_set(gpio0 + GPG0, PIN_NSTDBY, true);
+	if (stopped) {
+		hub_off();
+		return false;
+	}
+	return true;
 }
 
 static bool
@@ -1218,11 +1287,19 @@ bring_up(void)
 	pin_out(gpio0 + GPG4, PIN_MCU_REQ, false);
 	pin_field(alive + GPA1, PIN_PUD, PIN_HOST_REQ, 1);      /* pulled down, as the device tree has it */
 	pin_field(alive + GPA1, PIN_CON, PIN_HOST_REQ, 0);
-	pin_out(alive + GPA0, PIN_AP_SLEEP, true);
 	pin_out(gpio0 + GPG0, PIN_NSTDBY, false);
-	supply_check();
+	if (!supply_check()) {
+		pins_park();
+		return false;
+	}
+	if (stopped) {
+		return false;
+	}
+	pins_drive();
 	IOSleep(NSTDBY_LOW_MS);
-	pin_set(gpio0 + GPG0, PIN_NSTDBY, true);
+	if (!hub_let_go()) {
+		return false;
+	}
 	IOSleep(AFTER_POWER_MS);
 	(void)exchange(NULL, 0);
 	return autobaud_and_sync("the ROM") && ask_version("the ROM") && load_program() && ssp_start();
@@ -1307,29 +1384,29 @@ mark_read(const char *path)
 
 /*
  * locationd, told of the sensors (userspace/b2l-motion.h). It starts with the phone, and that start is as it always was;
- * two minutes later, with the hub running, it is ended once and launchd starts it again, now with the library. Should the
- * phone not live two minutes with that, twice, this kernel leaves locationd alone.
+ * once SpringBoard has lived four minutes, with the hub running, it is ended once and launchd starts it again, now with
+ * the library. Not by the phone's clock: a slow start (boot 150: the Home Screen's work until about 90 s, locationd asked
+ * for at 105 s; a first one after the data has moved takes longer) would have locationd taken away in the middle of it,
+ * and a SpringBoard that starts again starts the count again. Should the phone not live two minutes with that, twice, this
+ * kernel leaves locationd alone.
  */
 static void
 tell_locationd(uint64_t now)
 {
-	static uint64_t told_at;
+	static uint64_t looked;
 	static bool done;
 	char mark;
 
-	if (done || (sensors_told & 0x200) == 0 || now < TELL_AT_MS) {
+	if (done || (sensors_told & 0x200) == 0 || now - looked < TELL_LOOK_MS) {
 		return;
 	}
-	if (told_at != 0) {
-		if (now - told_at >= TELL_LASTS_MS) {
-			done = true;
-			mark_write(B2L_MOTION_MARK_PATH, B2L_SHUB_MARK_DONE);
-		}
+	looked = now;
+	if (b2l_home_screen_seconds() < TELL_HOME_S) {
 		return;
 	}
+	done = true;
 	mark = b2l_shub_mark_next(mark_read(B2L_MOTION_MARK_PATH));
 	if (mark == '\0') {
-		done = true;
 		say("locationd is not told of the sensors: two tries never ended (%s)\n", B2L_MOTION_MARK_PATH);
 		return;
 	}
@@ -1337,6 +1414,16 @@ tell_locationd(uint64_t now)
 	told_at = now;
 	locationd_due = true;
 	say("locationd is told of the sensors: %d started again\n", b2l_locationd_end());
+}
+
+/* its two minutes are over: the mark is closed, whatever has become of the hub meanwhile */
+static void
+tell_lasted(void)
+{
+	if (told_at != 0 && now_ms() - told_at >= TELL_LASTS_MS) {
+		told_at = 0;
+		mark_write(B2L_MOTION_MARK_PATH, B2L_SHUB_MARK_DONE);
+	}
 }
 
 #include "ssp/b2l_shub_gnss.h"
@@ -1380,6 +1467,7 @@ run(bool *marked)
 		if (*marked) {
 			tell_locationd(now);
 		}
+		tell_lasted();
 		if (now - timed >= 60000) {
 			timed = now;
 			send_time();
@@ -1397,10 +1485,15 @@ rest(void)
 {
 	for (uint32_t ms = 0; ms < REST_MS && !stopped; ms += 500) {
 		IOSleep(500);
+		tell_lasted();
 	}
 }
 
-/* what kern.b2l_sensors says. iOS finds the services whenever they come: it is told from the start */
+/*
+ * What kern.b2l_sensors says: the sensors there are, once there are any. The library in the apps reads it once, at the
+ * app's start: an app that is there before the hub (the first 45 s, among them those iOS starts by itself) has no motion
+ * sensors until it is started again, as in every build before; told of sensors that never come it would wait for them.
+ */
 static void
 tell_motion(bool runs)
 {
@@ -1449,6 +1542,7 @@ live(void)
 		}
 		if (rests++ >= RESTS_MOST) {
 			say("the hub is left in standby: no sensors until the next boot\n");
+			supply_back();
 			return;
 		}
 		say("the hub is left in standby for a minute, then tried again (%u of %u)\n", rests, RESTS_MOST);
@@ -1483,6 +1577,10 @@ hub_thread(void *arg __unused, wait_result_t wait __unused)
 		}
 	}
 	tell_motion(false);
+	while (told_at != 0 && !stopped) {
+		IOSleep(500);
+		tell_lasted();
+	}
 	thread_terminate(current_thread());
 	/* NOTREACHED */
 }
@@ -1604,10 +1702,8 @@ b2l_shub_init(void)
 			say("/dev/hakios-orientation could not be made: the interface will not turn\n");
 		}
 	}
-	tell_motion(true);
 	gnss_init();
 	if (kernel_thread_start(hub_thread, NULL, &thread) != KERN_SUCCESS) {
-		tell_motion(false);
 		say("no thread: no sensors\n");
 		return;
 	}
