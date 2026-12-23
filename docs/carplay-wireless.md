@@ -776,3 +776,50 @@ while there is none, error 6). A request that ends the same way as the last
 time is now said three times and then every 200th, with the count; a
 different ending starts again. The requests iOS makes while the car's
 network is joined are in the log again.
+
+### Round 144: the phone calls the car
+
+Eight tries in a car, and by boot 150 everything iOS does can be followed: it pairs, gives the car's network its credentials,
+joins, announces `_carplay-ctrl._tcp` (the car keeps that record: it lists it as known when it asks again) and waits. The car
+never opens a connection. In every try it withdraws its own `_airplay._tcp` some seconds after the join, announces it again,
+asks again, and in the end closes Bluetooth.
+
+**Why iOS waits.** AirPlaySender opens the connection by itself to a car whose AirPlay features lack bit 37, CarPlayControl.
+This car has the bit, which says that the car will invite the phone (`GET /ctrl-int/1/connect` at the control service), so iOS
+waits for that, as a real iPhone does.
+
+**Why it does not have to.** Two public reports about head units of the same maker (Marelli, "CARLINE"): in fw867/hypercar
+issue 182 the car invites within 23 ms in some runs and never in others, and in a run without an invitation the phone called
+port 7000 itself and the session went as far as video; in 0312birdzhang/harbour-sailplay pull request 3 the phone always
+calls. The port refuses for about 10 s after the credentials were given.
+
+**What changes.** `bsd/net/b2l_net_car.h`, in what comes in on en0 and only for a device that says it is a car (bit 32):
+
+- bit 37 is taken out of the `features` of its `_airplay._tcp` text record, one digit and the checksum, so iOS calls;
+- a refusal from port 7000 before any connection is held back, up to 90 on a link, so that iOS's TCP asks again after a second
+  instead of failing at the first try.
+
+`b2l_net_car=0` leaves all as it comes. The log of the first frames still shows what the car sent, and says once that iOS was
+told otherwise; a link's report counts both. `tests/test_net_car.py`.
+
+**The half of 0x4E0E that was missing.** This message tells the car two names of the phone, so that it knows it again on the
+other road: its Bluetooth address and its serial number on USB. accessoryd reads the second from a service of class
+IOUSBDeviceController (`DeviceDescription`, `serialNumber`), which this kernel did not have: the message went out with the
+address alone, 28 bytes. The platform expert now publishes such a service 100 s after the start, with 24 made-up hexadecimal
+digits that never change (`b2l_usb_name=0`: none).
+
+This is the best explanation there is for a car that never invites. In the hypercar logs the head unit lists the same iAP2
+messages as this one. In the six sessions in which it heard a 0x4E0E of 28 bytes like ours (and a 0x4300, which our iOS never
+sends) it withdrew its AirPlay service 2 to 4 s later and did not invite; in the six without either, minutes apart, it did.
+Here too each withdrawal followed a 0x4E0E. A real iPhone sends both names, and what this family does with a whole message is
+not in any public log.
+
+**So both forms are tried in one drive.** The first two times a car hears 0x4E0E it hears it whole. If no connection has been
+made with a car by then, either way, the message is taken away from the third time on: it cannot be cut out of a link packet
+that iOS has numbered, so it goes out as number 0x4EFE, which nobody has, with the packet's check byte put right
+(`b2l_iap2_trace.h`, `tests/test_iap2_names.py`). `b2l_bt_names=0`: never taken away; `2`: always.
+
+What the next try should show, in this order: 0x4E0E of 57 bytes; "a car's AirPlay says that the car calls the phone"; a
+connection, from the car to our control port (the invitation) or from us to its port 7000; in iOS's own log an endpoint with
+CarPlayControlSupported N. iAP2's lines and en0's link have the time since the start now, so the two can be laid side by side.
+The phone should have been on for two minutes before (the name on USB comes 100 s after the start).

@@ -17,6 +17,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include "b2l_rtc.h"
 extern "C" void b2l_early_trace(const char *fmt, ...);
@@ -252,6 +253,64 @@ IONetworkStackUserClient::setProperties(OSObject *properties)
 }
 
 /*
+ * Round 144, for CarPlay without a cable. A phone tells the car two names of its own over Bluetooth, so that the car
+ * knows it again on the other road: its Bluetooth address and the serial number it has on USB. accessoryd reads the
+ * second one here, "serialNumber" in the "DeviceDescription" of a service of class IOUSBDeviceController; this kernel
+ * has no such class, so every car got the message with half of it missing (0x4e0e, 28 bytes, boots 139 to 150).
+ * The number is made up (b2l_platform_uuid.h) and never goes in the log. The service has nothing else: no user client,
+ * and what somebody wants to set in it is refused, as an IOService does.
+ * It comes B2L_USB_NAME_SECONDS after the start and not with the others: lockdownd looks for the class for 30 s at its
+ * own start, to describe the phone on a USB controller that is not there. b2l_usb_name=0: no service, as before.
+ */
+#define B2L_USB_NAME_SECONDS 100
+
+class IOUSBDeviceController : public IOService {
+	OSDeclareDefaultStructors(IOUSBDeviceController);
+};
+OSDefineMetaClassAndStructors(IOUSBDeviceController, IOService);
+
+static char b2l_usb_name[B2L_USB_SERIAL_DIGITS + 1];
+
+static void
+b2l_usb_name_publish(thread_call_param_t owner, thread_call_param_t)
+{
+	IOUSBDeviceController *controller = OSTypeAlloc(IOUSBDeviceController);
+	OSDictionary *description = OSDictionary::withCapacity(1);
+	OSString *serial = OSString::withCString(b2l_usb_name);
+	bool there = false;
+
+	if (controller != nullptr && description != nullptr && serial != nullptr && description->setObject("serialNumber", serial) &&
+	    controller->init() && controller->setProperty("DeviceDescription", description) &&
+	    controller->attach((IOService *)owner)) {
+		controller->registerService();
+		there = true;
+	}
+	IOLog("B2L: the phone's name on USB, for a car's second road: %s\n", there ? "published" : "could not be published");
+	OSSafeReleaseNULL(serial);
+	OSSafeReleaseNULL(description);
+	OSSafeReleaseNULL(controller);
+}
+
+static void
+b2l_usb_name_later(IOService *owner, const void *id, size_t length)
+{
+	int on = 1;
+	uint64_t when;
+
+	PE_parse_boot_argn("b2l_usb_name", &on, sizeof(on));
+	if (on == 0) {
+		IOLog("B2L: the phone's name on USB: left out (b2l_usb_name=0)\n");
+		return;
+	}
+	b2l_usb_serial(id, length, b2l_usb_name);
+	thread_call_t call = thread_call_allocate(b2l_usb_name_publish, owner);
+	if (call != nullptr) {
+		clock_interval_to_deadline(B2L_USB_NAME_SECONDS, NSEC_PER_SEC, &when);
+		thread_call_enter_delayed(call, when);
+	}
+}
+
+/*
  * Round 139: the model's internal name. hw.model (IODTPlatformExpert::getModelName) is the first "compatible" of the
  * root, and MobileGestalt's HWModelStr is hw.model. Here it was "samsung,beyond2lte", and what iOS keeps in a folder of
  * the model's name was not found: the haptic server in audiomxd looked for /Library/Audio/Tunings/samsung,beyond2lte/
@@ -316,6 +375,7 @@ B2LPlatformExpert::start(IOService *provider)
         OSSafeReleaseNULL(string);
         IOLog("B2L: IOPlatformUUID published, %s\n",wifiPresent?"unit-specific":"constant");
     }
+    b2l_usb_name_later(this,wifiPresent?wifi->getBytesNoCopy():nullptr,wifiPresent?wifi->getLength():0);
     if(chosen)chosen->release();
     uint32_t sleepDisabled=0;
     if(PE_get_default("sleep-disabled",&sleepDisabled,sizeof(sleepDisabled)) && sleepDisabled)

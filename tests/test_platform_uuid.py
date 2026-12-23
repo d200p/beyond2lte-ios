@@ -27,6 +27,25 @@ int main(void) {
   assert((u[6] >> 4) == 5 && (u[8] >> 6) == 2);
  }
  assert(!memmem(a, 16, one, 6));
+ /* Round 144: the name on USB, told to a car: 24 capital hexadecimal digits, always the same for one phone. */
+ char s[4][B2L_USB_SERIAL_DIGITS + 1], hex[3];
+ b2l_usb_serial(one, 6, s[0]);
+ b2l_usb_serial(one, 6, s[1]);
+ b2l_usb_serial(two, 6, s[2]);
+ b2l_usb_serial(NULL, 0, s[3]);
+ assert(!strcmp(s[0], s[1]) && strcmp(s[0], s[2]) && strcmp(s[0], s[3]));
+ for (int i = 0; i < 4; i++) {
+  assert(strlen(s[i]) == 24);
+  for (int k = 0; k < 24; k++) assert(strchr("0123456789ABCDEF", s[i][k]) != NULL);
+  assert(strncmp(s[i], s[i] + 16, 8));
+ }
+ /* neither the address nor a piece of the UUID in it */
+ assert(!strstr(s[0], "020000000001") && !strstr(s[0], "010000000002"));
+ for (int i = 0; i + 4 <= 16; i++) {
+  char piece[9] = "";
+  for (int k = 0; k < 4; k++) { snprintf(hex, sizeof(hex), "%02X", a[i + k]); strcat(piece, hex); }
+  assert(!strstr(s[0], piece));
+ }
  puts("PASS");
  return 0;
 }
@@ -60,6 +79,12 @@ def main():
     assert 'class IONetworkStackUserClient : public IOUserClient' in source
     assert source.index('kIOUserClientClassKey') < source.index('stack->registerService()')
     assert source.index('stack->registerService()') > source.index('publishResource(kIOPlatformUUIDKey')
+    # The car's message: accessoryd looks for this class, and in it for this key of this dictionary.
+    assert 'class IOUSBDeviceController : public IOService' in source
+    assert 'setObject("serialNumber", serial)' in source and 'setProperty("DeviceDescription", description)' in source
+    # The number stays out of the log.
+    for line in source.splitlines():
+        assert not ('IOLog' in line and ('b2l_usb_name)' in line or 'serial' in line)), line
     print('platform uuid tests passed')
 
 

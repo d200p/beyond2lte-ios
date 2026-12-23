@@ -43,4 +43,22 @@ b2l_platform_uuid(const void *id, size_t length, uint8_t uuid[16])
 	uuid[8] = (uuid[8] & 0x3f) | 0x80;
 }
 
+/*
+ * Round 144: the serial number this phone would say on USB, 24 capital hexadecimal digits (the form of an iPhone's of
+ * the last years). Made up like the UUID and from the same address, not an Apple number, and as stable.
+ */
+#define B2L_USB_SERIAL_DIGITS 24
+static inline void
+b2l_usb_serial(const void *id, size_t length, char text[B2L_USB_SERIAL_DIGITS + 1])
+{
+	const uint8_t *const bytes = (const uint8_t *)id;
+	const uint64_t parts[2] = { b2l_platform_uuid_mix(bytes, id != NULL ? length : 0, 0x6c62272e07bb0142ull),
+		                    b2l_platform_uuid_mix(bytes, id != NULL ? length : 0, 0x62b821756295c58dull) };
+
+	for (unsigned i = 0; i < B2L_USB_SERIAL_DIGITS; i++) {
+		text[i] = "0123456789ABCDEF"[(parts[i / 16] >> (4 * (i % 16))) & 15];
+	}
+	text[B2L_USB_SERIAL_DIGITS] = 0;
+}
+
 #endif /* _B2L_PLATFORM_UUID_H */

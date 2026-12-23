@@ -692,17 +692,33 @@ B2LBluetooth::publishEntry(const uint8_t address[6], bool ready)
 static struct b2l_bt_links bt_links;
 static struct b2l_iap2 bt_iap2;
 static int bt_iap2_on = 1;                /* boot-arg b2l_bt_iap2 */
-static void
-bt_iap2_say(void *, const char *line)
-{
-	b2l_diag_record("B2L BLUETOOTH IAP2: %s\n", line);
-}
 static uint64_t
 bt_now_ms(void)
 {
 	uint64_t ns;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000000;
+}
+static void
+bt_iap2_say(void *, const char *line)
+{
+	const uint64_t now = bt_now_ms();       /* round 144: beside the times of en0's link, seconds since the start */
+	b2l_diag_record("B2L BLUETOOTH IAP2: %u.%03u %s\n", (unsigned)(now / 1000), (unsigned)(now % 1000), line);
+}
+
+/*
+ * S10 port, round 144: the phone's names (0x4E0E, b2l_iap2_trace.h) and the car that never invites. The first two times
+ * a car hears them whole, as from an iPhone (the USB one is new: B2LPlatformExpert.cpp). If by then no connection was
+ * made with any car (b2l_net.c), they are taken away from the third time on, the form that worked with another car of
+ * the same maker: one drive tries both. Boot-arg b2l_bt_names=0: never taken away; 2: always.
+ */
+#define BT_NAMES_TRIES 2
+extern "C" int b2l_net_car_spoken(void);
+static int bt_names = 1;
+static bool
+bt_names_away(uint32_t said)
+{
+	return bt_names >= 2 || (bt_names == 1 && said >= BT_NAMES_TRIES && !b2l_net_car_spoken());
 }
 
 void
@@ -758,6 +774,7 @@ B2LBluetooth::h4Serve(void)
 	unsigned quiet = 0;      /* milliseconds since a byte passed */
 	/* S10 port, round 136 */
 	PE_parse_boot_argn("b2l_bt_iap2", &bt_iap2_on, sizeof(bt_iap2_on));
+	PE_parse_boot_argn("b2l_bt_names", &bt_names, sizeof(bt_names));
 	b2l_iap2_begin(&bt_iap2, bt_iap2_say, NULL);
 	uint32_t iap2_said = 0;
 	char words[256];
@@ -765,6 +782,10 @@ B2LBluetooth::h4Serve(void)
 		if (session != bt_session) {
 			session = bt_session;
 			cmds = 0;
+		}
+		/* S10 port, round 144: asked here, without bt_lock (it takes en0's lock); a packet under way keeps its answer */
+		if (tx.used == 0) {
+			bt_iap2.away = bt_names_away(bt_iap2.names);
 		}
 		const unsigned pause = quiet >= 250 ? 8 : 1;
 		if ((passes += pause) >= 30000) {
@@ -871,11 +892,14 @@ B2LBluetooth::h4Serve(void)
 		IOLockLock(bt_lock);
 		while (bt_tx_head != bt_tx_tail && !(rd(uart, U_FSTAT) & UFSTAT_TXFULL)) {
 			uint8_t b = bt_tx[bt_tx_tail++ % BT_TX_RING];
-			wr(uart, U_TXH, b);
 			quiet = 0;
-			if (bt_iap2_on) {       /* S10 port, round 136 */
+			if (bt_iap2_on) {       /* S10 port, round 136; round 144: before the byte goes, it may be another */
 				b2l_iap2_h4(&bt_iap2, B2L_IAP2_OUT, tx.used ? tx.cap[0] : b, tx.used, b);
+				if (bt_iap2.swap) {
+					b = bt_iap2.with;
+				}
 			}
+			wr(uart, U_TXH, b);
 			const bool sent = bt_h4_push(&tx, b);
 			if (sent) {
 				b2l_bt_traffic_out(&traffic, tx.cap);   /* S10 port, round 128 */

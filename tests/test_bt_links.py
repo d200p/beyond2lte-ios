@@ -31,7 +31,7 @@ assert serve.index(send) < serve.index('const bool sent = bt_h4_push(&tx, b);')
 assert 'if (b2l_bt_links_in(&bt_links, rx.cap, bt_now_ms(), words, sizeof(words))) {' in serve
 assert 'if (b2l_bt_links_out(&bt_links, tx.cap, bt_now_ms(), words, sizeof(words))) {' in serve
 assert serve.count('b2l_diag_record("B2L BLUETOOTH LINK: %s\\n", words);') == 2
-assert 'b2l_diag_record("B2L BLUETOOTH IAP2: %s\\n", line);' in driver
+assert 'b2l_diag_record("B2L BLUETOOTH IAP2: %u.%03u %s\\n", ' in driver       # round 144: with the time
 # the longest line of the iAP2 reader and its prefix fit what b2l_diag_record takes (640)
 header = (CORE / 'b2l_iap2_trace.h').read_text(encoding='utf-8')
 assert '#define B2L_IAP2_LINE      600u' in header and 600 + len('B2L BLUETOOTH IAP2: \n') < 640

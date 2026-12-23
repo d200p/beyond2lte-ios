@@ -45,6 +45,15 @@
  * A link packet may come in several RFCOMM frames and a message in several
  * link packets; both are followed, one stream a data-link channel.
  *
+ * Round 144: and one message can be taken away. 0x4E0E tells the car the
+ * phone's names on Bluetooth and on USB. In the public logs of a car with the
+ * same maker's head unit (github.com, fw867/hypercar issue 182) the phone was
+ * invited to CarPlay in the six sessions without it and in none of the six
+ * with it. A message cannot be cut out of a link packet that iOS has numbered,
+ * so its number becomes one that nobody has, B2L_IAP2_NOBODY, and the packet's
+ * check byte follows; what an accessory does not know it passes over. Only
+ * when `away` is set, which the worker does (B2LBluetooth.cpp).
+ *
  * Nothing here knows the kernel: tests/test_iap2_trace.py runs it on the
  * host. One struct b2l_iap2, fed by the H4 worker alone.
  */
@@ -67,6 +76,8 @@
 #define B2L_IAP2_PARAMS    10u     /* parameters said of a message */
 #define B2L_IAP2_LINE      600u    /* a line: under b2l_diag_record's 640 with what goes before it */
 #define B2L_IAP2_TAIL      520u    /* what a message's line says after its number and length */
+#define B2L_IAP2_NAMES     0x4e0eu /* the message with the phone's names */
+#define B2L_IAP2_NOBODY    0x4efeu /* and the number it goes under when it is taken away: the first byte is the same */
 
 enum { B2L_IAP2_OUT = 0, B2L_IAP2_IN = 1 };     /* from iOS to the chip; from the chip to iOS */
 
@@ -81,6 +92,9 @@ struct b2l_iap2_stream {
 	uint8_t detect;                 /* place in FF 55 02 00 EE 10, the "do you speak iAP2" bytes */
 	uint8_t syn[32], syn_have;
 	uint8_t last_sequence, last_valid;
+	/* round 144: the packet with a changed number: its sequence, where in it, and what its check byte is to make up for */
+	uint8_t changed, changed_sequence, owed;
+	uint32_t changed_left;
 	/* message */
 	uint8_t message[6], message_have, message_session;
 	uint32_t message_left;          /* bytes of the message after its six */
@@ -124,6 +138,9 @@ struct b2l_iap2 {
 	uint32_t lines, unsaid;         /* lines said; messages counted and not said */
 	uint32_t openings;
 	uint32_t messages[2], packets[2], repeated[2], bad_checks[2];
+	uint32_t names, taken;          /* 0x4E0E: said by iOS, and those of them that were taken away */
+	uint8_t away;                   /* take it away */
+	uint8_t swap, with;             /* for the byte just fed: another goes in its place, and which */
 	char line[B2L_IAP2_LINE];       /* here and not on the worker's stack */
 	char tail[B2L_IAP2_TAIL];
 };
@@ -255,6 +272,9 @@ b2l_iap2_message_end(struct b2l_iap2 *t, unsigned direction, struct b2l_iap2_str
 	if (s->said_have != 0 && b2l_iap2_tells(s->number)) {
 		have = b2l_iap2_put(tail, have, B2L_IAP2_TAIL, "%s parameters (number/bytes)%s", have ? ";" : ":", s->said);
 	}
+	if (direction == B2L_IAP2_OUT && s->number == B2L_IAP2_NAMES && s->changed) {
+		have = b2l_iap2_put(tail, have, B2L_IAP2_TAIL, "; taken away from the car (it gets number %04x)", B2L_IAP2_NOBODY);
+	}
 	(void)have;
 	b2l_iap2_line(t, direction, "message %04x, %u bytes%s%s", s->number, s->length, tail,
 	    times == B2L_IAP2_EACH && !b2l_iap2_always(s->number) ? " (this number is only counted from now on)" : "");
@@ -306,6 +326,15 @@ b2l_iap2_parameter_byte(struct b2l_iap2_stream *s, uint8_t b)
 	}
 }
 
+/* The byte just fed goes out as another; the packet's check byte makes up for it. */
+static inline void
+b2l_iap2_change(struct b2l_iap2 *t, struct b2l_iap2_stream *s, uint8_t b)
+{
+	t->swap = 1;
+	t->with = B2L_IAP2_NOBODY & 0xffu;
+	s->owed = (uint8_t)(s->owed + b - t->with);
+}
+
 /* One byte of a session's bytes in a link packet. */
 static inline void
 b2l_iap2_session_byte(struct b2l_iap2 *t, unsigned direction, struct b2l_iap2_stream *s, uint8_t b)
@@ -332,6 +361,17 @@ b2l_iap2_session_byte(struct b2l_iap2 *t, unsigned direction, struct b2l_iap2_st
 		s->message_session = s->session;
 		s->length = (uint16_t)(s->message[2] << 8 | s->message[3]);
 		s->number = (uint16_t)(s->message[4] << 8 | s->message[5]);
+		if (direction == B2L_IAP2_OUT && s->number == B2L_IAP2_NAMES) {
+			t->names++;
+			s->changed = 0;
+			if (t->away) {
+				b2l_iap2_change(t, s, b);
+				t->taken++;
+				s->changed = 1;
+				s->changed_sequence = s->header[5];
+				s->changed_left = s->left;
+			}
+		}
 		s->parameter_have = 0;
 		s->parameter_left = 0;
 		s->parameters = 0;
@@ -367,6 +407,7 @@ b2l_iap2_header(struct b2l_iap2 *t, unsigned direction, struct b2l_iap2_stream *
 	s->control = s->header[4];
 	s->session = s->header[7];
 	s->left = length - 9;
+	s->owed = 0;
 	s->skipping = 0;
 	s->syn_have = 0;
 	const int again = s->left != 0 && s->last_valid && s->last_sequence == s->header[5];
@@ -381,6 +422,7 @@ b2l_iap2_header(struct b2l_iap2 *t, unsigned direction, struct b2l_iap2_stream *
 		s->message_left = 0;
 		s->message_have = 0;
 		s->last_valid = 0;
+		s->changed = 0;
 		if (s->left == 0) {
 			b2l_iap2_line(t, direction, "link packet SYN%s without its settings, sequence %u", s->control & 0x40 ? "+ACK" : "",
 			    s->header[5]);
@@ -464,6 +506,11 @@ b2l_iap2_data_byte(struct b2l_iap2 *t, unsigned direction, struct b2l_iap2_strea
 	default:
 		if (--s->left == 0) {
 			/* the check byte; a SYN's settings are said now */
+			if (s->owed != 0) {
+				t->swap = 1;
+				t->with = (uint8_t)(b + s->owed);
+				s->owed = 0;
+			}
 			if (s->control & 0x80) {
 				b2l_iap2_syn(t, direction, s);
 			}
@@ -475,6 +522,10 @@ b2l_iap2_data_byte(struct b2l_iap2 *t, unsigned direction, struct b2l_iap2_strea
 				s->syn[s->syn_have++] = b;
 			}
 			return;
+		}
+		if (s->skipping && s->changed && s->changed_sequence == s->header[5] && s->changed_left == s->left &&
+		    b == (B2L_IAP2_NAMES & 0xffu)) {
+			b2l_iap2_change(t, s, b);       /* the same packet once more: the same change */
 		}
 		b2l_iap2_session_byte(t, direction, s, b);
 		return;
@@ -620,11 +671,13 @@ b2l_iap2_pdu_byte(struct b2l_iap2 *t, unsigned direction, uint8_t b)
 /*
  * One byte of the H4 stream in one direction. `type`: the packet's first
  * byte (2: ACL data); `place`: where this byte is in the packet, the type
- * byte at 0. Other packets are not looked at.
+ * byte at 0. Other packets are not looked at. Afterwards `swap` says whether
+ * the byte `with` is to go on in this one's place (from iOS only).
  */
 static inline void
 b2l_iap2_h4(struct b2l_iap2 *t, unsigned direction, unsigned type, unsigned place, uint8_t b)
 {
+	t->swap = 0;
 	if (type != 2 || place == 0) {
 		return;
 	}
