@@ -64,10 +64,12 @@ static int b2l_acpm_call(const struct b2l_acpm_io *, struct b2l_acpm_channel *, 
  cmd[1] = 0xabu << 8; return answers;
 }
 @@NAMES@@
+@@SUPPLY@@
 struct B2LMali {
  bool pmicReady = true; struct b2l_acpm_io acpm; struct b2l_acpm_channel acpmPmic;
  int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read);
  void pmicPowerOffPrepare();
+ int hubSupply(int apply, uint8_t *was, uint8_t *is);
 };
 static struct B2LMali one, *gB2LMaliPresent;
 static unsigned recorded; static void b2l_diag_record(const char *, ...) { recorded++; }
@@ -77,6 +79,8 @@ static unsigned recorded; static void b2l_diag_record(const char *, ...) { recor
 static void second() {
  uint8_t v = 0; const unsigned was = calls;
  for (int i = 0; i < 2; i++) { waited = 0; assert(b2l_pmic_rw(1, 0x57, 0, &v) == -1 && waited >= 100000 && waited < 101000 && calls == was); }
+ /* the sensor hub's supply is on the same turn */
+ { uint8_t a, b; waited = 0; assert(b2l_hub_supply(1, &a, &b) == B2L_HUB_SUPPLY_FAILED && waited >= 100000 && waited < 101000 && calls == was); }
 }
 /* the power going off waits once for all its five calls, goes on without the turn, and does not give it away either */
 static void going_off() {
@@ -101,10 +105,15 @@ int main() {
  { const unsigned n = calls; waited = 0; one.pmicPowerOffPrepare(); assert(calls == n + 5 && !waited && last[1] == 0); }
  waited = 0; assert(b2l_pmic_rw(1, 0x57, 0, &v) == 0 && !waited);
  answers = false; assert(b2l_pmic_rw(1, 0x57, 0, &v) == -1); answers = true; assert(b2l_pmic_rw(1, 0x57, 0, &v) == 0 && !waited);
+ /* the hub's supply takes the turn once, keeps it from the microphones meanwhile, and gives it back */
+ { uint8_t a, b; meanwhile = second; const unsigned n = calls; assert(b2l_hub_supply(1, &a, &b) == B2L_HUB_SUPPLY_ON && a == 0xab && calls == n + 1 && last[0] == 0x15a); }
+ { uint8_t a, b; answers = false; assert(b2l_hub_supply(1, &a, &b) == B2L_HUB_SUPPLY_FAILED); answers = true; }
+ waited = 0; assert(b2l_pmic_rw(1, 0x57, 0, &v) == 0 && !waited);
  one.pmicReady = false; assert(b2l_pmic_rw(1, 0x57, 0, &v) == -1);
  puts("PASS"); return 0;
 }
 '''.replace("@@NAMES@@", cut(mali, "#define B2L_PMIC_TYPE_RTC ", 'extern "C" int proc_selfpid(')).replace(
+    "@@SUPPLY@@", (ROOT / "xnu-overlay/bsd/dev/ssp/b2l_hub_supply.h").read_text(encoding="utf-8")).replace(
     "@@CALL@@", cut(mali, "int\nB2LMali::pmicCall(", 'extern "C" void\nb2l_pmic_power_off_prepare(')).replace(
     "@@RW@@", cut(mali, 'extern "C" int\nb2l_pmic_rw(', "bool\nb2l_mali_queue_idle("))
 
@@ -353,6 +362,7 @@ extern "C" int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *
 }
 static bool b2l_mic_thread_start(void) { threads++; return true; }
 #include "B2LAudio.h"
+static void b2l_aud_wake(struct b2l_aud_svc *) { }     /* (the loudspeaker plays nothing here) */
 #include "B2LMic.h"
 extern "C" vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t) {
  for (int k = PMU; k <= PINS; k++) if (pa == (k == P0 ? B2L_AUD_PERIC0_PIN_PA : places[k])) return ((vm_offset_t)k << 24) + 0x1000;
