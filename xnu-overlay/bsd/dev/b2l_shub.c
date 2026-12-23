@@ -72,6 +72,8 @@ extern void b2l_hid_sensors_publish(uint32_t mask);
 extern void b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3]);
 /* iokit/Kernel/arm/B2LMali.cpp, which has the PMIC's channel: b2l_hub_supply.h's answers; `was` and `is` the register */
 extern int b2l_hub_supply(int apply, uint8_t *was, uint8_t *is);
+/* bsd/kern/b2l_sandbox.c: locationd is ended, and launchd starts it again; how many there were */
+extern int b2l_locationd_end(void);
 
 void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
 void b2l_shub_init(void);
@@ -173,6 +175,8 @@ static const uint8_t mag_matrix[27] = {
 #define RESTS_MOST              3
 #define RAN_WELL_MS             600000          /* a hub that ran this long has all its starts again */
 #define SUPPLY_MS               50              /* the rail's rise, and the chip's own start */
+#define TELL_AT_MS              120000          /* since the start: the home screen is long there */
+#define TELL_LASTS_MS           120000          /* locationd has lived this long with it: the mark becomes "done" */
 #define TRY_LASTS_MS            5000            /* the mark on the disk becomes "done" after this much running */
 #define TEXTS_SAID              24
 #define LIGHTS_SAID             60
@@ -188,6 +192,7 @@ static vm_offset_t cmu, usi, spi, gpio1, gpio0, alive;
 static uint32_t given = B2L_SENSORS_DEFAULT, turning, supply = 1;
 static uint32_t motion = 3;                             /* b2l_motion= */
 static int sensors_told;                                /* kern.b2l_sensors */
+static bool locationd_due;                              /* its next start is with the library */
 static volatile uint32_t interval_us[B2L_SENSORS];      /* what iOS last asked of each */
 static volatile bool stopped;                           /* the phone is being turned off */
 static volatile uint64_t dark_since_ms;                 /* 0: the screen is lit */
@@ -1255,14 +1260,14 @@ set_rates(bool dark)
 }
 
 static void
-mark_write(char state)
+mark_write(const char *path, char state)
 {
 	const vfs_context_t ctx = vfs_context_kernel();
 	char text[B2L_MFC_MARK_BYTES];
 	vnode_t vp = NULLVP;
 	int resid = 0;
 
-	if (vnode_open(B2L_SHUB_MARK_PATH, FREAD | FWRITE | O_CREAT, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
+	if (vnode_open(path, FREAD | FWRITE | O_CREAT, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
 		return;
 	}
 	b2l_mfc_mark_make(text, state, kernel_digest);
@@ -1275,7 +1280,7 @@ mark_write(char state)
 
 /* the letter this kernel left on the disk, or '\0' */
 static char
-mark_read(void)
+mark_read(const char *path)
 {
 	const vfs_context_t ctx = vfs_context_kernel();
 	char text[B2L_MFC_MARK_BYTES], mine[B2L_MFC_MARK_BYTES];
@@ -1283,7 +1288,7 @@ mark_read(void)
 	int resid = 0;
 	char left = '\0';
 
-	if (vnode_open(B2L_SHUB_MARK_PATH, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
+	if (vnode_open(path, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
 		return left;
 	}
 	if (vnode_isreg(vp) && vn_rdwr(UIO_READ, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
@@ -1293,6 +1298,40 @@ mark_read(void)
 	}
 	(void)vnode_close(vp, FREAD, ctx);
 	return left;
+}
+
+/*
+ * locationd, told of the sensors (userspace/b2l-motion.h). It starts with the phone, and that start is as it always was;
+ * two minutes later, with the hub running, it is ended once and launchd starts it again, now with the library. Should the
+ * phone not live two minutes with that, twice, this kernel leaves locationd alone.
+ */
+static void
+tell_locationd(uint64_t now)
+{
+	static uint64_t told_at;
+	static bool done;
+	char mark;
+
+	if (done || (sensors_told & 0x200) == 0 || now < TELL_AT_MS) {
+		return;
+	}
+	if (told_at != 0) {
+		if (now - told_at >= TELL_LASTS_MS) {
+			done = true;
+			mark_write(B2L_MOTION_MARK_PATH, B2L_SHUB_MARK_DONE);
+		}
+		return;
+	}
+	mark = b2l_shub_mark_next(mark_read(B2L_MOTION_MARK_PATH));
+	if (mark == '\0') {
+		done = true;
+		say("locationd is not told of the sensors: two tries never ended (%s)\n", B2L_MOTION_MARK_PATH);
+		return;
+	}
+	mark_write(B2L_MOTION_MARK_PATH, mark);
+	told_at = now;
+	locationd_due = true;
+	say("locationd is told of the sensors: %d started again\n", b2l_locationd_end());
 }
 
 /* the hub running, until it falls silent or the phone goes off */
@@ -1324,9 +1363,12 @@ run(bool *marked)
 		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, NULL);
 		if (!*marked && now - from >= TRY_LASTS_MS) {
 			*marked = true;
-			mark_write(B2L_SHUB_MARK_DONE);
+			mark_write(B2L_SHUB_MARK_PATH, B2L_SHUB_MARK_DONE);
 			say("running: %u accelerometer samples in the first %llu ms, %u frames not understood\n", samples[B2L_SENSOR_ACCEL], now - from,
 			    ssp.frame_errors);
+		}
+		if (*marked) {
+			tell_locationd(now);
 		}
 		if (now - timed >= 60000) {
 			timed = now;
@@ -1390,7 +1432,7 @@ live(void)
 		hub_off();
 		if (!marked) {
 			marked = true;
-			mark_write(B2L_SHUB_MARK_DONE);         /* it did not work, and did no harm */
+			mark_write(B2L_SHUB_MARK_PATH, B2L_SHUB_MARK_DONE);         /* it did not work, and did no harm */
 		}
 		if (rests++ >= RESTS_MOST) {
 			say("the hub is left in standby: no sensors until the next boot\n");
@@ -1405,13 +1447,13 @@ live(void)
 static void
 hub_thread(void *arg __unused, wait_result_t wait __unused)
 {
-	const char mark = b2l_shub_mark_next(mark_read());
+	const char mark = b2l_shub_mark_next(mark_read(B2L_SHUB_MARK_PATH));
 
 	IOSleep(START_AFTER_MS);
 	if (mark == '\0') {
 		say("TWO TRIES NEVER ENDED (%s): this kernel leaves the hub alone; another build tries again\n", B2L_SHUB_MARK_PATH);
 	} else if (!stopped && program_whole()) {
-		mark_write(mark);
+		mark_write(B2L_SHUB_MARK_PATH, mark);
 		cmu = ml_io_map(CMU_PERIC1_PA, CMU_SIZE);
 		usi = ml_io_map(USI16_MODE_PA & ~0xfffull, 0x1000);
 		spi = ml_io_map(SPI_PA, 0x1000);
@@ -1420,9 +1462,9 @@ hub_thread(void *arg __unused, wait_result_t wait __unused)
 		gpio0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
 		if (cmu == 0 || usi == 0 || spi == 0 || gpio1 == 0 || gpio0 == 0 || alive == 0) {
 			say("a block could not be mapped\n");
-			mark_write(B2L_SHUB_MARK_DONE);
+			mark_write(B2L_SHUB_MARK_PATH, B2L_SHUB_MARK_DONE);
 		} else if (!bus_start()) {
-			mark_write(B2L_SHUB_MARK_DONE);
+			mark_write(B2L_SHUB_MARK_PATH, B2L_SHUB_MARK_DONE);
 		} else {
 			live();
 		}
@@ -1473,7 +1515,7 @@ b2l_shub_quiesce(void)
 int
 b2l_shub_tells_locationd(void)
 {
-	return (sensors_told & 0x200) != 0;
+	return locationd_due && (sensors_told & 0x200) != 0;
 }
 
 /* ---- /dev/hakios-orientation ------------------------------------------------------------------------------------------------ */

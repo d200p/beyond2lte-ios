@@ -190,6 +190,27 @@ b2l_sandbox_seconds_lived(proc_t process)
     return ns / NSEC_PER_SEC;
 }
 
+/* Round 144, bsd/dev/b2l_shub.c: launchd's locationd is ended once, two minutes after the start, and launchd starts it
+ * again with the library that tells it of the motion sensors. How many there were. */
+static int
+b2l_locationd_end_one(proc_t process, void *count)
+{
+    if (proc_ppid(process) == 1 && strncmp(proc_best_name(process), "locationd", sizeof("locationd")) == 0) {
+        psignal(process, SIGKILL);
+        *(int *)count += 1;
+    }
+    return PROC_RETURNED;
+}
+
+extern int b2l_locationd_end(void);
+int
+b2l_locationd_end(void)
+{
+    int count = 0;
+    proc_iterate(PROC_ALLPROCLIST, b2l_locationd_end_one, &count, NULL, NULL);
+    return count;
+}
+
 static void
 b2l_sandbox_process_exit(proc_t process)
 {

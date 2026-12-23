@@ -12,8 +12,8 @@ FLAGS = ["-std=gnu11", "-DARM64_BOARD_CONFIG_B2L=1", "-O1", "-g", "-Wall", "-Wex
 driver = (DEV / "b2l_shub.c").read_text(encoding="utf-8")
 assert "SPDX-License-Identifier: APSL-2.0" in driver[:60]
 driver = re.sub(r"^#include <.*>\n", "", driver, flags=re.M).replace('#include "mfc/', '#include "').replace('#include "ssp/', '#include "')
-driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void IOSleep|void b2l_sha256|void b2l_hid_sensors_publish|void b2l_hid_sensor|int b2l_hub_supply)\(.*\);\n", "", driver, flags=re.M)
-assert n == 7, n
+driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void IOSleep|void b2l_sha256|void b2l_hid_sensors_publish|void b2l_hid_sensor|int b2l_hub_supply|int b2l_locationd_end)\(.*\);\n", "", driver, flags=re.M)
+assert n == 8, n
 for name in ("b2l_pins_rmw", "b2l_shub_init", "b2l_shub_screen", "b2l_shub_panel", "b2l_shub_interval", "b2l_shub_quiesce"):
     driver, n = re.subn(rf"^void {name}\(", f"static void {name}(", driver, flags=re.M)
     driver, m = re.subn(rf"^void\n{name}\(", f"static void\n{name}(", driver, flags=re.M)
@@ -26,7 +26,7 @@ assert driver.count("#define LOCK_TRIES              1000000u\n") == 1
 driver = driver.replace("              1000000u\n", "              200u\n")       # a made-up lock is not worth a million questions
 SCENES = ["whole", "swap", "silence", "exception", "no-mag", "stuck-lock", "light", "off", "empty", "damaged", "tried-once", "tried-twice",
           "other-kernel", "gate-shut", "mute", "not-sensors", "bus-stuck", "falls-silent", "cold", "cold-left", "pmic-silent", "rail-late",
-          "falls-often", "no-times"]
+          "falls-often", "no-times", "told-once", "told-twice"]
 MUTANTS = [
     ("the bus's clocks not opened", "whole", "reg_put(cmu, gates[i], reg_get(cmu, gates[i]) | CMU_GATE_ON);", "(void)0;"),
     ("a shut gate not noticed", "gate-shut", "if ((reg_get(cmu, gates[i]) & CMU_GATE_ON) != CMU_GATE_ON) {", "if (false) {"),
@@ -43,8 +43,8 @@ MUTANTS = [
     ("the hub's reliable packets not acknowledged", "whole", "\t\towe(SHUB_F_RELIABLE_ACK, rel);\n\t} else if", "\t} else if"),
     ("the program started though a write failed", "whole", "for (int t = 0; t < RELIABLE_TRIES && !taken && !stopped; t++) {", "for (int t = 0; t < 1 && !taken && !stopped; t++) {"),
     ("a damaged program sent", "damaged", "same = same && have[i] == b2l_shub_slot_image.sha256[i];", "same = same && have[0] == have[0] + 0 * i;"),
-    ("a third try", "tried-twice", "\tif (mark == '\\0') {", "\tif (mark == 'x') {"),
-    ("no mark before the hub is touched", "whole", "\t\tmark_write(mark);\n", ""),
+    ("a third try", "tried-twice", "\tif (mark == '\\0') {\n\t\tsay(\"TWO", "\tif (mark == 'x') {\n\t\tsay(\"TWO"),
+    ("no mark before the hub is touched", "whole", "\t\tmark_write(B2L_SHUB_MARK_PATH, mark);\n", ""),
     ("the hub left on when it does not work", "mute", "\t\thub_off();\n\t\tif (!marked) {", "\t\tif (!marked) {"),
     ("services for sensors the hub has not", "no-mag", "\t\t\t\tgiven &= have;\n", ""),
     ("services made at every start", "silence", "\t\t\t\tpublished = true;\n", ""),
@@ -69,6 +69,11 @@ MUTANTS = [
     ("the hub put to sleep during a call", "whole", "dark && interval_us[B2L_SENSOR_PROXIMITY] == 0;", "dark;"),
     ("iOS told of a hub that does not run", "mute", "\ttell_motion(false);\n\tthread_terminate(", "\tthread_terminate("),
     ("locationd told against the argument", "swap", "(int)(sensors | (motion & 3) << 8)", "(int)(sensors | 0x300)"),
+    ("locationd told during the boot", "whole", "|| now < TELL_AT_MS) {", ") {"),
+    ("locationd ended without its mark", "whole", "\tmark_write(B2L_MOTION_MARK_PATH, mark);\n", ""),
+    ("locationd ended before the library is due", "whole", "\tlocationd_due = true;\n", ""),
+    ("locationd ended again and again", "whole", "\ttold_at = now;\n", ""),
+    ("a third try with locationd", "told-twice", "b2l_shub_mark_next(mark_read(B2L_MOTION_MARK_PATH))", "'S'"),
     ("the time sent once", "whole", "\t\t\ttimed = now;\n\t\t\tsend_time();\n", "\t\t\ttimed = now;\n"),
 ]
 

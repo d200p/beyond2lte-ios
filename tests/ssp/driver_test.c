@@ -502,6 +502,14 @@ static void b2l_sha256(const void *p, size_t n, uint8_t out[32])
 	for (int i = 0; i < 32; i++) { h = h * 1103515245u + 12345; out[i] = (uint8_t)(h >> 16); }
 }
 static uint32_t published; static unsigned publishes;
+static unsigned locationd_ends; static bool locationd_with; static uint64_t locationd_at;
+int b2l_shub_tells_locationd(void);
+static int b2l_locationd_end(void)
+{
+	locationd_ends++; locationd_at = now;
+	locationd_with = b2l_shub_tells_locationd() != 0;       /* launchd starts it again at once */
+	return 1;
+}
 static struct { unsigned n, uneven; int32_t v[3]; uint64_t at, gap; } ev[6];
 static uint64_t even_gap;               /* the gyroscope's period, when its events' times are looked at */
 static void b2l_hid_sensors_publish(uint32_t mask) { publishes++; published = mask; }
@@ -547,21 +555,29 @@ void *devfs_make_node(dev_t dev, int type, int uid, int gid, int mode, const cha
 }
 /* the mark's file */
 static char file[32]; static int file_bytes = -1; static char history[8]; static unsigned nhistory; static bool file_open;
-struct k_vnode { int x; }; static struct k_vnode file_vnode;
+static char told_file[32]; static int told_bytes = -1; static char told_history[8]; static unsigned ntold;      /* locationd's */
+struct k_vnode { int x; }; static struct k_vnode file_vnode, told_vnode;
 vfs_context_t vfs_context_kernel(void) { return (vfs_context_t)1; }
 int vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx)
 {
 	(void)cmode; (void)ctx;
-	CHECK(strcmp(path, "/usr/local/lib/.b2l-shub-start") == 0 && flags == VNODE_LOOKUP_NOFOLLOW && !file_open, "the file %s", path);
-	if (file_bytes < 0 && !(fmode & O_CREAT)) return ENOENT;
-	file_open = true; *vpp = &file_vnode; return 0;
+	const bool hub_s = strcmp(path, "/usr/local/lib/.b2l-shub-start") == 0;
+	CHECK((hub_s || strcmp(path, "/usr/local/lib/.b2l-motion-start") == 0) && flags == VNODE_LOOKUP_NOFOLLOW && !file_open, "the file %s", path);
+	if ((hub_s ? file_bytes : told_bytes) < 0 && !(fmode & O_CREAT)) return ENOENT;
+	file_open = true; *vpp = hub_s ? &file_vnode : &told_vnode; return 0;
 }
 int vnode_close(vnode_t vp, int flags, vfs_context_t ctx) { (void)vp; (void)flags; (void)ctx; CHECK(file_open, "closed twice"); file_open = false; return 0; }
 int vnode_isreg(vnode_t vp) { (void)vp; return 1; }
 static int proc_pid(struct proc *p) { (void)p; return 77; }
 int vn_rdwr(enum uio_rw rw, vnode_t vp, caddr_t base, int len, long long offset, int seg, int ioflg, kauth_cred_t cred, int *resid, struct proc *p)
 {
-	(void)vp; (void)offset; (void)seg; (void)ioflg; (void)cred; (void)p;
+	(void)offset; (void)seg; (void)ioflg; (void)cred; (void)p;
+	if (vp == &told_vnode) {
+		if (rw == UIO_READ) { const int n = told_bytes < len ? told_bytes : len; memcpy(base, told_file, (size_t)n); *resid = len - n; return 0; }
+		memcpy(told_file, base, (size_t)len); told_bytes = len; *resid = 0;
+		if (ntold < sizeof(told_history) - 1) told_history[ntold++] = base[0];
+		return 0;
+	}
 	if (rw == UIO_READ) { const int n = file_bytes < len ? file_bytes : len; memcpy(base, file, (size_t)n); *resid = len - n; return 0; }
 	memcpy(file, base, (size_t)len); file_bytes = len; *resid = 0;
 	if (nhistory < sizeof(history) - 1) history[nhistory++] = base[0];
@@ -596,7 +612,7 @@ static void steps(void)
 		AFTER(20000);
 	case 1:                                                 /* ready, nobody listens: the accelerometer alone, for the orientation */
 		CHECK(hub.app && publishes == 1 && published == (SCENE("no-mag") ? 0x2bu : 0x2fu) && *sysctl_b2l_sensors == (SCENE("no-mag") ? 0x30b : SCENE("swap") ? 0x10f : 0x30f) &&
-		    b2l_shub_tells_locationd() == !SCENE("swap"), "published %x (%u times)", published, publishes);
+		    !b2l_shub_tells_locationd() && !locationd_ends, "published %x (%u times)", published, publishes);
 		CHECK(PERIOD(SSP_ACCEL) == 60 && !PERIOD(SSP_GYRO) && !PERIOD(SSP_MAG) && !PERIOD(SSP_PRESSURE) && !PERIOD(SSP_PROXIMITY) && PERIOD(SSP_LIGHT) == 1000,
 		    "rates %u %u %u %u %u %u", PERIOD(SSP_ACCEL), PERIOD(SSP_GYRO), PERIOD(SSP_MAG), PERIOD(SSP_PRESSURE), PERIOD(SSP_PROXIMITY), PERIOD(SSP_LIGHT));
 		CHECK(!ev[0].n && !ev[1].n && !ev[2].n && !ev[3].n, "events nobody asked for");
@@ -659,6 +675,9 @@ static void steps(void)
 		AFTER(130000);
 	case 16:                                                /* a call: the lamp, the ear, the screen dark by it, and back */
 		CHECK(!PERIOD(SSP_PROXIMITY) && ev[5].n == 0, "the lamp before a call");
+		if (SCENE("swap")) CHECK(!locationd_ends && !ntold && !b2l_shub_tells_locationd(), "locationd told against the argument");
+		else CHECK(locationd_ends == 1 && locationd_with && locationd_at >= 120000000000ull && locationd_at < 125000000000ull && strcmp(told_history, "SD") == 0,
+		    "locationd: ended %u times, at %llu s, marks %s", locationd_ends, (unsigned long long)locationd_at / 1000000000, told_history);
 		near = 0;
 		b2l_shub_interval(B2L_SENSOR_PROXIMITY, 200000);
 		AFTER(1500);
@@ -717,6 +736,7 @@ static void steps(void)
 		if (SCENE("silence") || SCENE("exception")) CHECK(ev[5].n == 8 && ev[5].v[0] == 0x40, "a hub that fell leaves the ear where it was: %u events", ev[5].n);
 		CHECK(hub.starts == (SCENE("silence") || SCENE("exception") ? 2u : 1u), "started %u times", hub.starts);
 		CHECK(publishes == 1, "the services made again");
+		if (NOW_MS > 250000 && !SCENE("told-twice")) CHECK(locationd_ends == (SCENE("swap") ? 0u : 1u) && ntold == 2 * locationd_ends && (!ntold || told_history[1] == 'D'), "locationd's mark at the end: %s", told_history);
 		CHECK(PERIOD(SSP_ACCEL) == 60 && hub.owed_acks == 0 && hub.acks > 0, "running at the end; %u packets not acknowledged", hub.owed_acks);
 		b2l_shub_quiesce();
 		CHECK(!hub.on, "the hub on after the phone went off");
@@ -774,6 +794,11 @@ int main(int argc, char **argv)
 		b2l_sha256(version, strlen(version), d);
 		b2l_mfc_mark_make(file, SCENE("tried-once") ? 'S' : 'T', d); file_bytes = 19;
 	}
+	if (SCENE("told-once") || SCENE("told-twice")) {
+		uint8_t d[32];
+		b2l_sha256(version, strlen(version), d);
+		b2l_mfc_mark_make(told_file, SCENE("told-once") ? 'S' : 'T', d); told_bytes = 19;
+	}
 	if (SCENE("other-kernel")) { const uint8_t d[32] = { 1, 2, 3 }; b2l_mfc_mark_make(file, 'T', d); file_bytes = 19; }
 	next_step = 39000000000ull;
 	b2l_shub_init();
@@ -791,7 +816,7 @@ int main(int argc, char **argv)
 	if (!walks) {
 		/* one look each */
 		static uint64_t stop_at;
-		stop_at = SCENE("light") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("cold") || SCENE("pmic-silent") ? 60000 : SCENE("rail-late") ? 200000 : 0;
+		stop_at = SCENE("light") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("cold") || SCENE("pmic-silent") ? 60000 : SCENE("rail-late") ? 200000 : SCENE("told-once") || SCENE("told-twice") ? 270000 : 0;
 		if (stop_at) { step = 28; next_step = stop_at * 1000000; hub.starts = 0; }
 	}
 	thread_body(NULL, 0);
@@ -812,6 +837,10 @@ int main(int argc, char **argv)
 		CHECK(history[0] == 'S', "another kernel's mark stops this one");
 	} else if (SCENE("tried-twice") || SCENE("damaged")) {
 		CHECK(!maps && !bus_uses && !hub.on && nhistory == 0, "the hub touched");
+	} else if (SCENE("told-once")) {
+		CHECK(locationd_ends == 1 && told_history[0] == 'T' && told_history[1] == 'D', "the second try: %s", told_history);
+	} else if (SCENE("told-twice")) {
+		CHECK(!locationd_ends && !ntold && strstr(lines, "two tries never ended"), "a third try with locationd");
 	} else if (SCENE("cold")) {
 		CHECK(rail == 0xEC && rail_writes == 1 && rail_asks == 1 && strstr(lines, "supply: LDO21 2c, off: switched on at 1.8 V (ec)"), "the supply: %02x, %u writes", rail, rail_writes);
 	} else if (SCENE("pmic-silent")) {

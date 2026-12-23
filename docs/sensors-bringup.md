@@ -1,11 +1,13 @@
 # The Galaxy S10's sensors
 
 Round 136, on the phone since build 129 (boot 140): the hub starts, runs its
-program and gives readings. The interface did not turn, see below. The accelerometer, the gyroscope, the magnetometer, the
-barometer, the light sensor and the proximity sensor hang on a Broadcom
-BCM47752, a satellite receiver with a small processor in it (`SHUB`), on an
-SPI bus. The driver is Scion's for the Galaxy S9
-([third-party](third-party.md)), brought to this phone.
+program and gives readings. Round 144 (a hub that starts after a real power-on,
+proximity, the motion sensors for programs) is not on the phone yet.
+
+The accelerometer, the gyroscope, the magnetometer, the barometer, the light
+sensor and the proximity sensor hang on a Broadcom BCM47752, a satellite
+receiver with a small processor in it (`SHUB`), on an SPI bus. The driver is
+Scion's for the Galaxy S9 ([third-party](third-party.md)), brought to this phone.
 
 ## The pieces
 
@@ -14,9 +16,12 @@ SPI bus. The driver is Scion's for the Galaxy S9
 | The hub: bus, start, program, sensor protocol, `/dev/hakios-orientation` | `xnu-overlay/bsd/dev/b2l_shub.c`, `ssp/hakios.bcm_shub.h` |
 | Rules without hardware: rates, units, the phone's orientation, the mark on the disk | `ssp/b2l_shub_model.h`, `ssp/hakios.ssp_*.h` |
 | The program's place in the kernel image, and the script that fills it | `ssp/b2l_shub_slot.h`, `scripts/attach-shub-firmware.py` |
-| iOS's four sensor services | `xnu-overlay/iokit/Kernel/arm/hid/B2LHIDSensors.h` |
+| The hub's supply on the PMIC | `ssp/b2l_hub_supply.h`, called from `B2LMali.cpp`, which has the PMIC's channel |
+| iOS's sensor services | `xnu-overlay/iokit/Kernel/arm/hid/B2LHIDSensors.h` |
+| iOS told which motion sensors there are | `userspace/b2l-motion.h`, in `b2l-kbd.c` |
 | The orientation for backboardd | `userspace/b2l-orientation.c` |
-| Tests: the whole driver against a made-up hub, 18 scenes, 29 broken variants | `tests/test_shub.py`, `tests/test_shub_slot.py`, `tests/ssp/` |
+| Tests: the whole driver against a made-up hub, 26 scenes, 47 broken variants | `tests/test_shub.py`, `tests/test_shub_slot.py`, `tests/ssp/` |
+| Tests: supply, times, the proximity service; the motion types | `tests/test_sensor_service.py`, `tests/test_motion_types.py` |
 
 The hub's program is Samsung's. It is in no public build: the kernel has an
 empty slot of 448 KiB, and the owner's computer writes the phone's own file
@@ -28,13 +33,13 @@ left alone.
 1. The device `/dev/hakios-orientation` is made before launchd. The hub is
    not touched for 40 s.
 2. The bus (USI16, `spi@10970000`) gets its clocks: the 26 MHz oscillator,
-   6.5 MHz on the wire. No supply is switched: LDO21 is always on. The chip is
-   held in standby 20 ms and let go.
+   6.5 MHz on the wire. The chip is held in standby, its supply is looked at
+   and switched on if it is off, and 20 ms later it is let go.
 3. Its ROM is woken (autobaud, a sync), given the program (486 writes, each
    acknowledged), and started. The program is asked who it is (0x55) and told
    where the sensors sit on the board.
 4. iOS gets a service for each sensor the hub found: accelerometer,
-   gyroscope, magnetometer, barometer.
+   gyroscope, magnetometer, barometer, proximity.
 
 A small file (`/usr/local/lib/.b2l-shub-start`) is written before step 2 and
 again when the hub has run for five seconds. A kernel that finds its own try
@@ -42,8 +47,108 @@ unfinished twice leaves the hub alone; another build tries again.
 
 A sensor runs only while something in iOS listens to it. The exception is the
 accelerometer at 60 ms, for the orientation. Two seconds after the screen goes
-dark everything stops but an accelerometer iOS asked for, at 200 ms. A hub
-that falls silent is started again, three times at most.
+dark everything stops but an accelerometer iOS asked for, at 200 ms, and the
+proximity sensor during a call. A hub that falls silent is started again;
+after three starts in a row it rests for a minute, and that three times. A hub
+that ran for ten minutes has all its starts again.
+
+An event carries the hub's own time for the sample. The hub's clock is set from
+the phone's once a minute; a time of the future, older than half a second or
+not after the one before is not believed, and the time of the reading is taken.
+
+## The supply (round 144)
+
+**Seen:** in boot 149, after a real power-on, the hub's ROM said nothing in all
+three starts, and the hub was given up until the next boot. iOS's own logs of
+boots 148 and 149 have the orientation as unknown throughout. In the seven boots
+that came from TWRP the same code started it at the first try.
+
+**Known:** the hub's node in the phone's device tree names its supply,
+`vdd_mcu_1p8`, LDO21 of the S2MPS19, 1.8 V and no other. It is marked always
+on, which is an order to Linux: under TWRP and Android the kernel switches it
+on, and iOS then finds it on.
+
+**Inferred:** that the boot loader alone leaves it off. The driver now reads the
+rail before every start and logs it (`B2L SHUB: supply: LDO21 ..`). When it is
+off it sets 1.8 V, reads that back, switches it on and waits 50 ms. A rail that
+is on is left as it is at any level, and no other register is ever written.
+`ec` in the log is on at 1.8 V.
+
+## The motion sensors for programs (round 144)
+
+**Seen:** no program ever asked the kernel for a reading, in any boot;
+CoreMotion and locationd write "Unsupported HW type".
+
+**Why:** the frameworks do not look for sensors. Each works out a number from the
+product's name, once, and that says which sensors there are and who runs them.
+This phone gives no product name, so the number is 0: no sensors.
+
+Among the numbers iOS 27.2.1 knows, 0x20 describes this phone's parts:
+accelerometer, gyroscope, compass and barometer as plain HID services, which the
+program reads and fuses itself, and no motion coprocessor. The library in the
+apps writes that number where the frameworks keep it, before they first ask.
+It writes only in the images it was made for, by their UUID, so another build of
+iOS is as it was. SpringBoard is not told yet: it has no need of it, and it is
+the interface.
+
+locationd, which works out the heading, gets the same library for this alone.
+Its start with the phone is as it always was; two minutes later, with the hub
+running, it is ended once, and launchd starts it again with the library. A mark
+on the disk (`/usr/local/lib/.b2l-motion-start`) says whether the phone lived two
+more minutes with that; two tries unfinished, or four quick starts in a row, and
+locationd is left as it was. Until the two minutes are over there is no heading;
+the other motion sensors do not wait for it.
+
+Checked on the computer only: every function that reads the number, in the three
+images, was run in an emulator with 0 and with 0x20. What differs is the set of
+sensors, an antenna's number for a satellite receiver that is not there, one
+number in CoreLocation whose use is not known, and locationd's list of position
+providers, which the library keeps as it is today, empty. Thirteen readers
+(eight in locationd, all of satellite positioning, five in CoreLocation) could
+not be followed to their end.
+
+| What | With 0x20 |
+| --- | --- |
+| Accelerometer, gyroscope, magnetometer, device motion | expected to work in any app |
+| Heading (Compass, Maps) | expected; locationd's own calibration has to settle first |
+| Altimeter, relative altitude | "not available": wants the coprocessor |
+| Steps, activity (walking, driving), floors | "not available": wants the coprocessor |
+
+The hub does count steps, and iOS has no way in for them but the coprocessor's
+own protocol. Pretending to have one would be an invented answer.
+
+The magnetometer's scale and axes were never compared with anything. The driver
+logs twelve readings with their strength (`B2L SHUB: field: x y z uT, strength N`).
+In Italy it should be about 46 away from metal and magnets, much the same
+whichever way the phone is held. A strength that changes a lot with the direction
+is the phone's own iron, which iOS calibrates away; the figure of eight is for that.
+
+## Proximity (round 144)
+
+The sensor is a lamp under the panel, so it is lit only while iOS wants it.
+backboardd says so with the service's `DetectionMode`; 2, "active", is what a
+call and an app that watches the sensor come to. The hub is not told that the
+phone sleeps while the screen is dark for an ear. When the lamp goes out, or
+the hub falls, a last "near" is taken back: a screen kept dark by it would stay
+dark. If backboardd ends within two minutes of being given the service, or ten
+seconds after asking for the lamp, the service is withdrawn until the next boot.
+
+Not tried on the phone. The distance at which "near" is said is the hub
+program's own; Android's driver has commands to change it, not used here.
+
+## Light: still not given to iOS
+
+The readings kept up to boot 150 (about 230 lines) do not allow a correction. All are
+from dim rooms, 0 to 35 lux. Between the panel's darkest and brightest level the
+reading moves by 8 lux at most, and the sign of the slope changes from boot to
+boot; the blue channel follows the picture on the screen and the lux value hardly
+does. So the panel's share seems small, but nothing shows how the sensor reads in
+daylight, and a wrong sensor sets the panel's brightness for the whole phone.
+
+Missing: readings beside a window and outdoors (now logged for an hour of lit
+screen, 60 lines), and the hub's command 0x91, with which Android tells it the
+panel's brightness and duty so that it takes the share out itself. The scale of
+that brightness is not known here. `b2l_shub_hid=0x3f` gives the service as it is.
 
 ## The interface turned with the phone
 
@@ -81,14 +186,10 @@ the first 24 changes (`B2L SHUB: the phone is ...`). Test:
 | Argument | Meaning |
 | --- | --- |
 | `b2l_shub=0` | the hub is left alone, no sensors |
-| `b2l_shub_hid=N` | the sensors iOS is given: 1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity (default 0xf) |
+| `b2l_shub_ldo=0` | the hub's supply is looked at and never switched |
+| `b2l_shub_hid=N` | the sensors iOS is given: 1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity (default 0x2f; 0xf as until round 143) |
+| `b2l_motion=N` | who is told of the motion sensors: 1 the apps, 2 locationd, 3 both (default), 0 nobody |
 | `b2l_shub_turn=N` | 1 swaps the two landscapes, 2 leaves the orientation out |
-
-Light and proximity are not given to iOS by default. The light sensor sits
-under the panel and reads the panel's own light too, so auto-brightness would
-follow itself up and down; for now its readings are written to the log with
-the panel's level (40 lines at most), which is what a correction needs. The
-proximity sensor's lamp shines through the panel and would be seen.
 
 ## Two drivers, one register
 
@@ -103,7 +204,17 @@ drivers at once could undo each other's. All three now go through one lock
 - **GPS.** The same chip. Scion has spoken to its satellite side on the S9
   and has no position yet: the chip only measures, and the engine that makes a
   position of it is Broadcom's closed program on Android.
-- The magnetometer's scale is Scion's inference from the size of the earth's
-  field, not checked against a compass.
 - The step counter and gestures the hub offers: iOS takes those from its own
   coprocessor.
+
+The rest of the phone's sensors, by its device tree:
+
+| Part | Where | Why it is left |
+| --- | --- | --- |
+| Heart rate and blood oxygen, MAX86915 | I2C at 108E0000, address 0x57 | reachable, but iOS on a phone has no use for it: Health takes these from a watch |
+| NFC | the same bus, 0x27 | reachable, but iOS's NFC speaks to Apple's own controller and its secure element |
+| Grip, SX9330 | I2C at 104F0000, 0x28 | only lowers the modem's transmit power, and there is no modem here |
+| Cover magnets, two hall switches | GPA3-6, GPA0-2 | for a cover that closes, which no iPhone has |
+| Fingerprint, under the panel | not in the device tree's normal part | belongs to the secure world, which gives it to nobody else |
+| Thermistors by the processor, the Wi-Fi chip and the power amplifier | ADC at 15C40000, channels 0, 2, 7 | the kernel already watches the processor's own sensors; iOS's thermal daemon has a table for each product, and a sensor under the wrong name would slow the phone down or dim it |
+| Battery's temperature | the charger's and the gauge's driver | given to iOS already |
