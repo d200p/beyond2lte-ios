@@ -70,6 +70,34 @@ static const struct b2l_cam_rail b2l_cam_rails[B2L_CAM_RAILS] = {
 #define B2L_CAM_BUCK_VALUE      0x90u           /* 1.3 V */
 #define B2L_CAM_BUCK_US         100u
 
+/* the chip, the register and the value a supply is switched on with, and which of its bits mean "on" */
+static inline struct b2l_cam_rail
+b2l_cam_rail_of(unsigned rail, uint8_t *on)
+{
+	*on = rail == B2L_CAM_RAIL_BUCK ? B2L_CAM_BUCK_ON : B2L_CAM_RAIL_ON;
+	return rail == B2L_CAM_RAIL_BUCK ? (struct b2l_cam_rail){ 1, B2L_CAM_BUCK_CTRL, 0 } : b2l_cam_rails[rail];
+}
+
+/*
+ * What a supply was found as. The device tree gives every one of these to the cameras alone and lets none be on by itself,
+ * and only this driver uses them here: on at its one voltage means that a camera of ours was cut off, by a restart, before
+ * its supplies were. At another voltage it is nobody's we know. HALF is BUCK2 with one of its two bits: Samsung's driver
+ * takes it for on and ios-b1lte's for off; it is switched off whole before it is told its voltage.
+ */
+enum { B2L_CAM_FOUND_OFF, B2L_CAM_FOUND_HALF, B2L_CAM_FOUND_ON, B2L_CAM_FOUND_OTHER };
+static inline unsigned
+b2l_cam_rail_found(unsigned rail, uint8_t now, uint8_t buck_volts)
+{
+	uint8_t on = 0;
+	const struct b2l_cam_rail r = b2l_cam_rail_of(rail, &on);
+
+	if ((now & on) != on) {
+		return (now & on) != 0 ? B2L_CAM_FOUND_HALF : B2L_CAM_FOUND_OFF;
+	}
+	return (rail == B2L_CAM_RAIL_BUCK ? buck_volts == B2L_CAM_BUCK_VALUE :
+	       ((now ^ r.value) & B2L_CAM_RAIL_VOLTS(r.chip)) == 0) ? B2L_CAM_FOUND_ON : B2L_CAM_FOUND_OTHER;
+}
+
 /* ---- one step of a power-up or a power-down ------------------------------------------------------------------------- */
 
 enum { B2L_CAM_STEP_RAIL, B2L_CAM_STEP_RESET, B2L_CAM_STEP_SELECT, B2L_CAM_STEP_CLOCK };
@@ -355,20 +383,35 @@ struct b2l_cam_exposure {
 #define B2L_CAM_GAIN_USUAL      0x200u          /* 16x: when the sensor does not say */
 #define B2L_CAM_GAIN_CAP        0x7c0u          /* 62x: the most any of the four gives (the front one) */
 
+/*
+ * The longest a frame may be, in lines. The register would take 65535: 1.5 seconds for the front camera, and a driver that
+ * gives a camera up after one second without a frame would take a healthy one for a dead one. The first frame of a stream
+ * takes up to two lengths, so 400 ms.
+ */
+#define B2L_CAM_FRAME_MS_MOST   400u
+static inline uint32_t
+b2l_cam_frame_most(const struct b2l_cam_sensor *s)
+{
+	const uint32_t lines = B2L_CAM_FRAME_MS_MOST * 1000000u / s->line_ns;
+
+	return lines > 0xffff ? 0xffff : lines;
+}
+
 /* what is asked, held to what the sensor can do; frame 0: the shortest that holds the lines */
 static inline struct b2l_cam_exposure
 b2l_cam_exposure_fit(const struct b2l_cam_sensor *s, uint32_t gain_most, uint32_t lines, uint32_t gain, uint32_t frame)
 {
+	const uint32_t most = b2l_cam_frame_most(s);
 	struct b2l_cam_exposure e;
 
 	gain_most = gain_most < B2L_CAM_GAIN_UNITY || gain_most > B2L_CAM_GAIN_CAP ? B2L_CAM_GAIN_USUAL : gain_most;
 	e.gain = gain < B2L_CAM_GAIN_UNITY ? B2L_CAM_GAIN_UNITY : gain > gain_most ? gain_most : gain;
-	lines = lines > 0xffff ? 0xffff : lines;
-	frame = frame > 0xffff ? 0xffff : frame;
+	lines = lines > most ? most : lines;
+	frame = frame > most ? most : frame;
 	if (frame < lines + s->margin) {
 		frame = lines + s->margin;
 	}
-	e.frame = frame < s->frame_lines ? s->frame_lines : frame > 0xffff ? 0xffff : frame;
+	e.frame = frame < s->frame_lines ? s->frame_lines : frame > most ? most : frame;
 	e.lines = lines > e.frame - s->margin ? e.frame - s->margin : lines;
 	e.lines = e.lines < s->lines_least ? s->lines_least : e.lines;
 	e.at = 0;
@@ -544,12 +587,17 @@ b2l_cam_slot_of(uint32_t pointer, bool next_began, uint32_t *offset, uint32_t fr
 #define B2L_CAM_LENS_STEP       24u             /* the walk to rest: thrown there it knocks */
 #define B2L_CAM_NO_FOCUS        0xffffffffu
 
-/* ---- the mark on the disk: a sensor's first start by this kernel that never ended is tried once more, and then no more -------- */
-
+/*
+ * ---- the mark on the disk: it is there while a sensor this kernel has not seen through is switched on or off --------------------
+ * A start or a stop that never ended (the phone hung) leaves it; it is tried once more, and then no more. One that ended,
+ * well or badly, puts back what was there before: only a start that gave frames for a while and a stop after it make it
+ * "done", after which no mark is left any more.
+ */
 #define B2L_CAM_MARK_PATH       "/usr/local/lib/.b2l-camera-"   /* and the sensor's number */
 #define B2L_CAM_MARK_FIRST      'S'
 #define B2L_CAM_MARK_SECOND     'T'
 #define B2L_CAM_MARK_DONE       'D'
+#define B2L_CAM_MARK_NONE       'N'             /* nothing under way, and nothing seen to hang */
 
 /* the letter to write before a start, given the one this kernel left ('\0': none); '\0': no start */
 static inline char

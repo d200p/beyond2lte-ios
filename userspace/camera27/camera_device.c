@@ -1625,6 +1625,19 @@ camera_pace_every(int every, int32_t mc)
 	return every >= 2 && mc >= 68000 ? 2 : 1;
 }
 
+/*
+ * A worker is at its end, also when nobody stopped it (the kernel's camera has had a fault, no memory for a frame): its stream
+ * says so, or the graph's next start would find it running, make no worker, and be told that all is well with no frame
+ * ever given (stream_begin(), which joins this one first).
+ */
+static void
+worker_ends(struct stream *s)
+{
+	pthread_mutex_lock(&s->lock);
+	s->running = false;
+	pthread_mutex_unlock(&s->lock);
+}
+
 static void *
 worker(void *context)
 {
@@ -1653,6 +1666,7 @@ worker(void *context)
 	pthread_setname_np("hakios-camera");
 	if (device < 0) {
 		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(errno));
+		worker_ends(s);
 		return NULL;
 	}
 	isp_init(&isp);
@@ -1915,6 +1929,7 @@ worker(void *context)
 		}
 	}
 	free(buffer);
+	worker_ends(s);         /* before the close, which may take the kernel a while: a start meanwhile waits for this worker */
 	close(device);
 	say("the frames stopped (%llu)", s->frames);
 	return NULL;

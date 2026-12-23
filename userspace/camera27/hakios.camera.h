@@ -8,7 +8,8 @@
  *   read()   waits (at most a second) for the newest frame not read yet: a struct
  *            hakios_camera_frame, then as many of the frame's bytes as the buffer has room for.
  *            A buffer of the header's size learns the frame's size and nothing else is copied.
- *            EIO when the camera has had a fault: it stays off for the rest of the run.
+ *            EIO when the camera has had a fault: it stays off for the rest of the run. (On the S10
+ *            EAGAIN comes first, after a wait: not now, or that try failed and there is another.)
  *   write()  commands: a struct hakios_camera_command, then what it says follows.
  */
 #ifndef _SYS_HAKIOS_CAMERA_H_

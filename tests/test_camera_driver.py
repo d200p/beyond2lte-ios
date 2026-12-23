@@ -26,39 +26,61 @@ for line in ("void b2l_mfc_out(const void *memory, uint32_t bytes);", "void *b2l
              "void b2l_mfc_memory_free(void *descriptor);", "uint64_t b2l_mfc_memory_pa(void *descriptor, uint32_t at);"):
     assert header.count(line) == 1, line
 driver = driver.replace('#include "b2l_mfc.h"\n', "")
-SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "rail-on", "no-lens", "other-slot", "tried-once", "other-kernel", "tried-twice",
-          "empty", "damaged", "off", "absent", "wrong-id", "held", "rail-other", "rail-fails", "sysmmu-refuses", "no-frames", "domain-dead",
-          "monitor-refuses", "no-memory", "panel-off", "no-chip", "tele-dies", "no-tele-table", "dma-stuck", "goes-off", "goes-off-busy"]
+SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-stays", "domain-stuck", "refused-stuck", "left-on", "left-on-idle", "rail-late", "buck-half",
+          "buck-other", "no-lens", "other-slot", "tried-once", "other-kernel", "tried-twice", "empty", "damaged", "off", "absent", "wrong-id", "held",
+          "rail-other", "rail-fails", "sysmmu-refuses", "no-frames", "domain-dead", "monitor-refuses", "no-memory", "panel-off", "no-chip", "tele-dies",
+          "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting"]
 MUTANTS = [
     ("sensors while iOS starts", "whole", "if (now_ns() - made_at < START_AFTER_MS * NSEC_PER_MSEC) {", "if (now_ns() - made_at < 0 * START_AFTER_MS) {"),
     ("a frame not taken out of the caches", "whole", "\tb2l_mfc_out(frame, B2L_CAM_FRAME(s));", "\t//"),
     ("a new exposure said too early", "whole", "h.exposure_lines = e.lines;", "h.exposure_lines = cam.exposures.q[cam.exposures.count - 1].lines + 0 * e.lines;"),
     ("the bus's clock left as found", "whole", "\tbits(cmu_top, TOP_BUS_DIV, 0xf, 0);\n", ""),
     ("the clocks not put back", "whole", "\t\tclocks_back();\n", ""),
-    ("a supply left on", "whole", "B2L_CAM_RAIL_ON) != 0) {", "B2L_CAM_RAIL_ON) != 0 || rail == B2L_CAM_RAIL_LINK) {") ,
-    ("somebody else's supply switched off", "rail-on", "\t\t\treturn true;\n\t\t}\n\t\tsay(\"%s: supply %u is on at another", "\t\t\tcam.rails_mine |= 1u << rail;\n\t\t\treturn true;\n\t\t}\n\t\tsay(\"%s: supply %u is on at another"),
-    ("a supply's voltage changed under somebody", "rail-other", "if (buck ? (was & B2L_CAM_BUCK_ON) != 0 : (was & B2L_CAM_RAIL_ON) != 0) {", "if (buck ? (was & B2L_CAM_BUCK_ON) != 0 : (was & B2L_CAM_RAIL_ON) == 0x100) {"),
+    ("a supply left on", "whole", "if ((cam.rails_mine & (1u << rail)) == 0) {", "if ((cam.rails_mine & (1u << rail)) == 0 || rail == B2L_CAM_RAIL_LINK) {"),
+    ("a supply found on left on", "rail-late", "\t\tif (found == B2L_CAM_FOUND_ON) {\n", "\t\tif (found == B2L_CAM_FOUND_ON) {\n\t\t\tcam.rails_mine &= ~(1u << rail);\n"),
+    ("the supplies a restart left on not looked for", "left-on", "\tif (!swept) {\n", "\tif (false) {\n"),
+    ("nor when no camera is opened", "left-on-idle", "\t\tthread_call_enter_delayed(sweep_call, at);\n", ""),
+    ("BUCK2 told its voltage while half on", "buck-half", "\t\tif (!chip_put(r.chip, r.reg, was & (uint8_t)~on)) {\n\t\t\treturn false;\n\t\t}\n", ""),
+    ("a supply's voltage changed under somebody", "rail-other", "if (found == B2L_CAM_FOUND_OTHER) {", "if (false) {"),
     ("the wrong camera taken for the right one", "wrong-id", "answer != BUS_OK || (id[0] << 8 | id[1]) != s->id", "answer != BUS_OK"),
     ("the DMA started though the SysMMU did not take its table", "sysmmu-refuses", "if (rd(sysmmu, B2L_SYSMMU_CTRL) != B2L_SYSMMU_ON || rd(sysmmu, B2L_SYSMMU_BASE) != base) {", "if (rd(sysmmu, B2L_SYSMMU_BASE) != base) {"),
     ("the tables left in the caches", "whole", "\tb2l_mfc_out(tables, B2L_CAM_TABLE_BYTES);\n\treturn true;", "\treturn true;"),
     ("memory given back under the DMA", "dma-stuck", "if (ring_memory != NULL && idle && !halting) {", "if (ring_memory != NULL && !halting) {"),
     ("a DMA that did not stop started again", "dma-stuck", "return broken ? 0 : can;", "return can;"),
-    ("the domain touched with the panel's off", "panel-off", "if ((rd(pmu, PMU_PANEL_STATUS) & 1) == 0) {\n\t\tsay(\"the panel's power domain is off, and", "if (false) {\n\t\tsay(\"the panel's power domain is off, and"),
+    ("the domain touched with the panel's off", "panel-off", "if ((rd(pmu, PMU_PANEL_STATUS) & 1) == 0) {\n\t\tif (!dark_told) {", "if (false) {\n\t\tif (!dark_told) {"),
     ("the domain's own power not looked at", "domain-off", "if ((rd(pmu, PMU_DOMAIN_STATUS) & 1) == 0) {", "if (false) {"),
-    ("the monitor's refusal not heard", "monitor-refuses", "if ((uint32_t)answer != 0) {", "if (false) {"),
+    ("the monitor's refusal not heard", "monitor-refuses", "if ((uint32_t)answer != 0) {\n\t\t\tdomain_refused();", "if (false) {\n\t\t\tdomain_refused();"),
+    ("the domain left on", "domain-off", "\t\tdomain_down();\n", ""),
+    ("the domain taken from under the monitor's no", "domain-stays", "if ((uint32_t)answer != 0) {\n\t\tsay(\"the monitor does not let", "if (false) {\n\t\tsay(\"the monitor does not let"),
+    ("a domain nobody opened taken for one found on", "refused-stuck", "\t\tbroken = true;\n\t\tsay(\"the cameras' power domain neither", "\t\tsay(\"the cameras' power domain neither"),
+    ("the pins of the supplies touched though the other chip does not answer", "no-chip", " && map_all() && b2l_s2mpb02_read(B2L_CAM_BUCK_CTRL, &supply) == 0) {", " && map_all()) {"),
+    ("a domain that did not go off left half off", "domain-stuck", "\tbits(pmu, PMU_DOMAIN_CONFIG, 1, 1);\n\tanswer = monitor(MONITOR_DOMAIN, 1, MONITOR_THIS, MONITOR_GROUP);\n\tbroken", "\tbroken"),
+    ("the domain's registers at the bus's rate", "domain-off", "\t\tbits(cmu, CMU_BUSP_DIV, 7, 1);\n", ""),
     ("a third try", "tried-twice", "if (next == '\\0') {", "if (next == 'x') {"),
-    ("no mark before the hardware", "whole", "\t\t\tmark_write(which, next);\n", ""),
-    ("a stop in good order that leaves the mark", "absent", "\tif (!marked[which] && !halting) {", "\tif (false) {"),
-    ("tried without end", "absent", "\tstop(\"it did not start\");\n\tfailures[which]++;", "\tstop(\"it did not start\");"),
-    ("no end to the wait for a frame", "no-frames", "if (now > until) {", "if (now > until + 5 * NSEC_PER_SEC) {"),
+    ("no mark before the hardware", "whole", "\tmark_write(which, next);\n", ""),
+    ("no mark before the hardware goes off", "whole", "\tif (proven) {\n\t\t(void)mark_begin(which);\n\t}\n", ""),
+    ("a stop in good order that leaves the mark", "absent", "\tif (!halting) {\n\t\tmark_end(", "\tif (false) {\n\t\tmark_end("),
+    ("a start that failed taken for a good one", "absent", "mark_end(which, proven && idle);", "mark_end(which, true);"),
+    ("a start of no time taken for a good one", "fails-then-hangs", "mark_end(which, proven && idle);", "mark_end(which, idle && s != NULL && clean && which != 0 && cam.s == NULL && failures[which] == 0);"),
+    ("tried without end", "absent", "\tfailures[which]++;\n\treturn (lenses_now()", "\treturn (lenses_now()"),
+    ("the first fault the last", "absent", "return (lenses_now() & 1u << which) != 0 ? EAGAIN : EIO;", "return EIO;"),
+    ("a frame with a part of a newer one given", "slow-copy", "\t\tuio_setresid(uio, asked);\n\t\terror = EAGAIN;\n", ""),
+    ("EAGAIN though bytes have gone, which read() makes a success", "slow-copy", "\t\tuio_setresid(uio, asked);\n", ""),
+    ("frames longer than are waited for", "front", "h.frame_lines_max = b2l_cam_frame_most(s);", "h.frame_lines_max = 0xffff;"),
+    ("a stream not waited for as long as its first frame", "front", "ms < STREAM_ON_MS + frame_ms() && !halting", "ms < STREAM_ON_MS && !halting"),
+    ("another black level in the log", "black", "cam.s->link, black,", "cam.s->link, B2L_CAM_BLACK,"),
+    ("a program nobody knows given the camera", "whole", "if (error != 0 || strncmp(", "if (error == 0 && strncmp("),
+    ("no end to the wait for a frame", "no-frames", "if (now > until || halting) {", "if (now > until + 5 * NSEC_PER_SEC) {"),
     ("on with nobody there", "whole", "if (now_ns() - cam.read_at > UNREAD_MS * NSEC_PER_MSEC) {", "if (false) {"),
     ("the slots counted from 0 whatever is seen", "other-slot", "fresh = alone ? all & ~cam.written : 0;", "fresh = 0 & all;"),
     ("the lens thrown to its rest", "whole", "\twhile (cam.lens_at > 0 && lens_go(", "\twhile (false && lens_go("),
     ("two cameras at once", "switch", "\t\tstop(\"another camera is asked for\");\n", "\t\tbzero(&cam, sizeof(cam));\n"),
     ("a telephoto that failed is offered again", "tele-dies", "(i == B2L_CAM_WIDE || i == B2L_CAM_FRONT ? FAILURES_MOST : 1)", "(i == B2L_CAM_WIDE || i == B2L_CAM_FRONT ? FAILURES_MOST : 9)"),
-    ("asleep as the phone goes off", "goes-off", "if (us < 200 || halting) {", "if (us < 200) {"),
-    ("switched on again as the phone goes off", "goes-off", "if (!halting && (cam.s != NULL || start(wanted))) {", "if (cam.s != NULL || start(wanted)) {"),
-    ("a phone that waits for its camera", "goes-off-busy", "for (unsigned ms = 0; ms < 150; ms++) {", "for (unsigned ms = 0; ms < 1500; ms++) {"),
+    ("asleep as the phone goes off", "goes-off", "if (us >= 200 && !halting) {", "if (us >= 200) {"),
+    ("switched on again as the phone goes off", "goes-off", "\tif (!halting) {\n\t\terror = cam.s", "\tif (true) {\n\t\terror = cam.s"),
+    ("a start cut short counted as a failure", "goes-off-starting", "\tif (halting) {\n\t\tstop(\"the phone goes off\");\n\t\treturn EIO;\n\t}\n", ""),
+    ("a start that goes on as the phone goes off", "goes-off-starting", "\tif (halting && us > AWAKE_MOST_US) {", "\tif (us > AWAKE_MOST_US && false) {"),
+    ("a phone that waits for its camera", "goes-off-busy", "for (unsigned ms = 0; ms < LOCK_WAIT_MS; ms++) {", "for (unsigned ms = 0; ms < 5 * LOCK_WAIT_MS; ms++) {"),
     ("a damaged table sent", "damaged", "if (digest[i] != b2l_cam_slot_image.sha256[i]) {", "if (digest[0] != digest[0] + 0 * i) {"),
     ("an app given the camera", "whole", "\t\treturn EPERM;\n", ""),
 ]
@@ -103,7 +125,12 @@ assert not re.search(r"\bwr\((bank|gpio[01]), ", torch), "a pin bank of the ligh
 bluetooth = (KERNEL / "B2LBluetooth.cpp").read_text(encoding="utf-8")
 assert not re.search(r"wrl?\([^;]*bank \+ PIN_(CON|DAT)", bluetooth), "a pin bank of Bluetooth's written without the lock"
 power = (KERNEL / "B2LPower.cpp").read_text(encoding="utf-8")
-assert power.count("\tb2l_camera_quiesce();\n") == 1
+# (a panic comes there too, with the interrupts off: the cameras' registers are then left alone)
+assert re.search(r"\tif \(ml_get_interrupts_enabled\(\)\) \{\n(\t\t.*\n)*?\t\tb2l_camera_quiesce\(\);\n\t\}\n", power) and power.count("b2l_camera_quiesce();") == 1
+# the library: a worker that ends says that its stream does not run, by whichever door it goes out
+library = (ROOT / "userspace/camera27/camera_device.c").read_text(encoding="utf-8")
+worker = library[library.index("\nworker(void *context)\n"):library.index("\n}\n", library.index("\nworker(void *context)\n"))]
+assert worker.count("return NULL;") == 2 == len(re.findall(r"\tworker_ends\(s\);[^\n]*\n(?:\t(?:close|say)\([^\n]*\n)*\t+return NULL;", worker))
 assert "\n+bsd/dev/b2l_camera.c optional b2l\n" in (ROOT / "patches/0092-b2l-cameras.patch").read_text(encoding="utf-8")
 assert "patches/0092-b2l-cameras.patch" in (ROOT / "scripts/prepare-xnu.sh").read_text(encoding="utf-8")
 print(f"cameras: the driver whole on a made-up phone in {len(SCENES)} scenes, and {len(MUTANTS)} variants broken on purpose caught: PASS")

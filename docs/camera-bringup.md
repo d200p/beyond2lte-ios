@@ -49,7 +49,12 @@ pixel, into a ring of four frames. What this tree does its own way:
   millisecond, rather than spinning.
 - **Exposure.** What a sensor is told shows two frames later. A frame says the
   exposure it was taken with, not the one written last; told the new one too
-  early, the auto exposure corrects twice.
+  early, the auto exposure corrects twice. No frame is longer than 400 ms, though
+  the sensors' registers would take 1.5 seconds: a reader gives a camera up after
+  one second.
+- **A copy overtaken.** The ring goes round in four frames. If copying one out took
+  as long as three, a part of a newer one may be in it: it is not given, and the
+  next read has a whole one.
 - **Pins and the power chip.** The banks are shared with the hub, Wi-Fi's power,
   the torch and Bluetooth, so they go through the one lock (`b2l_pins_rmw`). The
   S2MPB02's bus has a lock of its own now, and lets the cameras write only their
@@ -88,21 +93,40 @@ The step goes after the sensor hub's and before the image is padded.
 - Nothing is touched at boot, nor in its first 45 seconds: cameracaptured looks
   at its cameras at every start of iOS, and is told to come back.
 - The panel's power domain, which feeds the cameras', and the cameras' own are
-  looked at before any register behind them. If the panel's is off, not now.
-- Each sensor's first start by a kernel leaves a mark on the disk
-  (`/usr/local/lib/.b2l-camera-N`); after two that never ended this kernel leaves
-  that sensor alone.
-- Every wait ends. Whatever fails, all that was switched on is switched off and
-  the reader gets an error: the wide and front cameras are tried three times in a
-  boot, the others once.
-- A supply found on at its own voltage is somebody else's and left on; found on
-  at another, the camera is refused.
+  looked at before any register behind them. If the panel's is off, not now
+  (EAGAIN, and no failure is counted).
+- **The mark on the disk** (`/usr/local/lib/.b2l-camera-N`) is there while a
+  sensor this kernel has not seen through is switched on or off. A start or a
+  stop that ended, well or badly, puts back what was there before; only two
+  seconds of frames and the stop after them write "done". So a phone that hangs
+  leaves the mark, also when an earlier start of the same boot had failed in good
+  order, and after two that never ended this kernel leaves that sensor alone.
+- Every wait ends. Whatever fails, all that was switched on is switched off. The
+  wide and front cameras are tried three times in a boot, the others once: the
+  reader gets EAGAIN while there is another try, after a tenth of a second, and
+  EIO when there is none. Two seconds of frames forgive the failures before them.
+- **Supplies found on.** The cameras' supplies are nobody else's (the device tree
+  gives them to no other part, and lets none be on by itself), so one found on at
+  its own voltage was left by a restart that cut a camera off: by the keys, or
+  after a panic. They are looked at once in a boot, at the first start or two
+  minutes after the kernel's, and switched off; one still on when a camera needs
+  it is off with that camera. One at another voltage is not touched, and the
+  camera that needs it is refused. BUCK2 with one of its two bits set is switched
+  off before it is told its voltage.
+- **The power domain** is switched off again if this driver switched it on, in
+  Samsung's order (the monitor's call, then the power). If the monitor does not
+  let it go it stays on; if it is neither usable nor off, no camera until the
+  next boot.
 - A DMA that does not stop keeps its memory, and there is no camera until the
   next boot.
-- Nobody reads for five seconds: off. The phone goes off: off, without sleeping
-  (`b2l_camera_quiesce`).
+- Nobody reads for five seconds: off.
+- **The phone goes off or restarts:** `b2l_camera_quiesce` says so, wakes whoever
+  waits for a camera, who switches it off, and waits for half a second at most.
+  After a panic it is not called: a camera's registers may be what brought the
+  kernel down, and the next boot looks at the supplies.
 - `/dev/hakios-camera` is open to all, so that cameracaptured has it; an app
-  that opens it itself, without iOS's question to the user, is refused.
+  that opens it itself, without iOS's question to the user, is refused, and so is
+  a program the kernel cannot name.
 - The sensors' and modules' EEPROMs are neither written nor read.
 
 ## Boot arguments
@@ -164,15 +188,20 @@ is colour from RAW.
 
 1. `9 register tables, 50196 bytes; sensors offered 0x16...` at the boot. `no
    register tables in this image` means the script was not run.
-2. `clocks: bus mux ... SysMMU version ..., translates`, when Camera is opened.
-3. `wide S5K2L4 on: 2016x1512...`, with whether the lens motor was found.
-4. `frame 1 after ... ms, slot ...`, then `a cell's means`.
-5. `off (...)`: how many frames were given, how many came late, the errors of the
+2. `supplies as this boot finds them (a bit each): on 0, switched off 0; ...`, once,
+   two minutes in or when Camera is opened before. Anything but 0 after `on` means
+   that a restart had left a sensor under power.
+3. `clocks: bus mux ... SysMMU version ..., translates`, when Camera is opened.
+4. `wide S5K2L4 on: 2016x1512...`, with whether the lens motor was found.
+5. `frame 1 after ... ms, slot ...`, then `a cell's means`.
+6. `off (...)`: how many frames were given, how many came late, the errors of the
    link and of the DMA.
 
 A start that fails says at which step (a supply, `identity ... want ...`, a table's
 entry, `no frame in a second`) and writes the link's, the PHY's and the DMA's
-registers.
+registers (eight times in a boot at most). `TWO STARTS OR STOPS OF CAMERA N NEVER
+ENDED` means that the phone hung twice with that sensor, `A SUPPLY MAY BE LEFT ON`
+that a power chip did not take the last word.
 
 ## Found on the way
 
@@ -185,3 +214,6 @@ registers.
   sensor's limits. Corrected.
 - The picture took the black level written in the library, not the frame's own.
   Corrected.
+- A worker of the library that ended by itself, after a fault, left its stream
+  marked as running: iOS's next start made no worker, was told that all was well,
+  and no frame came until cameracaptured was started again. Corrected.

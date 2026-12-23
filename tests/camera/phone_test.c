@@ -13,6 +13,7 @@
 #define MAXPATHLEN 1024
 typedef long long user_ssize_t; typedef void *event_t, *thread_call_param_t; typedef struct call { void (*run)(void *, void *); } *thread_call_t;
 struct uio { char *to; long long left; int fails; };
+static void uio_setresid(struct uio *u, long long left) { u->left = left; }
 static unsigned checks, wrong;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { if (wrong++ < 25) { printf("FAIL line %d: ", __LINE__); \
 	printf(__VA_ARGS__); printf("\n"); } } } while (0)
@@ -29,10 +30,18 @@ void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *at) { *at = now + (uint64_t)n * scale; }
 static bool phone_going_off;
+static uint64_t off_at; static void (*goes_off)(void);  /* another processor begins to switch the phone off then */
 static void delay(int us) { CHECK(us >= 0 && us <= 1000, "awake for %d us at a time", us); passes((uint64_t)us * 1000); }
 static uint64_t nap;
 static int assert_wait_timeout(event_t e, int how, uint32_t n, uint32_t scale) { (void)e; (void)how; nap = (uint64_t)n * scale; return 0; }
-static int thread_block(int c) { (void)c; CHECK(!phone_going_off, "asleep while the phone goes off"); passes(nap); return 0; }
+static int thread_block(int c)
+{
+	(void)c; CHECK(!phone_going_off, "asleep while the phone goes off");
+	while (nap > 1000000 && !phone_going_off) { passes(1000000); nap -= 1000000; }  /* that other processor wakes who sleeps */
+	if (!phone_going_off) passes(nap);
+	return 0;
+}
+static int thread_wakeup(event_t e) { (void)e; return 0; }
 
 static char lines[65536];
 static size_t lines_at;
@@ -60,12 +69,14 @@ static int b2l_s2mpb02_read(uint8_t reg, uint8_t *value)
 	if (SCENE("no-chip") || !b2l_pb02_camera_reads(reg)) return 5;
 	*value = pb02[reg]; return 0;
 }
+static unsigned refused;
 static int b2l_s2mpb02_write(uint8_t reg, uint8_t value)
 {
 	passes(500000);
 	CHECK(b2l_pb02_camera_may(reg, value, pb02[0x0d], pb02[0x0e]), "the S2MPB02's register %x gets %x", reg, value);
 	if (!b2l_pb02_camera_may(reg, value, pb02[0x0d], pb02[0x0e])) return 6;
 	if (SCENE("rail-fails") && reg == 0x2b && (value & 0x80)) return 5;
+	if (SCENE("rail-late") && reg == 0x2b && !(value & 0x80) && now < 60 * NSEC_PER_SEC && refused++ < 2) return 5;
 	pb02[reg] = value; return 0;
 }
 
@@ -129,12 +140,13 @@ static bool sensor_alive(const struct sensor *x)
 	       (hw_cmu_top[(0x1010 + 4 * n) / 4] & 1) == 0 && (hw_cmu_top[(0x180c + 4 * n) / 4] & 0x1f) == 0 && (hw_cmu_top[(0x3008 + 4 * n) / 4] & 3) == 3 &&
 	       (hw_cmu_top[(0x2028 + 4 * n) / 4] & 0x300000) == 0x300000;
 }
+static bool absent;
 static bool device_there(const struct device *d)
 {
 	static const uint8_t lens_rail[3] = { B2L_CAM_RAIL_WIDE_LENS, B2L_CAM_RAIL_FRONT_LENS, B2L_CAM_RAIL_TELE_LENS };
 	if (d->kind == 2) return true;
 	if (d->kind == 1) return rail_is(lens_rail[d->n]) && !SCENE("no-lens");
-	return sensor_alive(&sensors[d->n]) && !(SCENE("absent") && d->n == B2L_CAM_WIDE) && !(SCENE("tele-dies") && d->n == B2L_CAM_TELE);
+	return sensor_alive(&sensors[d->n]) && !((SCENE("absent") || absent) && d->n == B2L_CAM_WIDE) && !(SCENE("tele-dies") && d->n == B2L_CAM_TELE);
 }
 static uint64_t period(const struct sensor *x, uint32_t frame) { return (uint64_t)frame * x->s->line_ns; }
 static void sensor_written(struct sensor *x, uint16_t reg, uint16_t value, unsigned bytes)
@@ -143,7 +155,7 @@ static void sensor_written(struct sensor *x, uint16_t reg, uint16_t value, unsig
 	x->told = (x->told ^ (uint32_t)(reg << 4 | bytes)) * 16777619u; x->told = (x->told ^ value) * 16777619u;
 	if (reg == 0x0100) {
 		const bool on = x->reg[0x0100] == 1;
-		if (on && !x->streams) { x->began = now + 5000000; x->frames = 0; x->exposing = x->reading = x->next; }
+		if (on && !x->streams) { x->exposing = x->reading = x->next; x->began = now + 5000000 + (uint64_t)x->next.frame * x->s->line_ns; x->frames = 0; }
 		x->streams = on;
 	}
 	if (reg == 0x0104 && value == 0) {
@@ -244,8 +256,10 @@ static void bus_moves(struct bus *b)
 		if (b->last_sda == sda) return;
 	}
 }
+static unsigned pins_touched;
 static void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value)
 {
+	pins_touched++;
 	const uint64_t at = (uint64_t)(uintptr_t)reg; struct bank *b = bank_at(at & ~0x1full);
 	CHECK(b != NULL && ((at & 0x1f) == 0 || (at & 0x1f) == 4) && (value & ~mask) == 0, "pins %llx: %x of %x", (unsigned long long)at, value, mask);
 	if (!b) return;
@@ -310,10 +324,19 @@ void host_zero(void *at, size_t bytes) { memset(at, 0, bytes); }
 /* ---- the domain ---- */
 static unsigned behind_the_domain, monitor_calls; static bool dma_running; static uint32_t pointer, dma_frames;
 static bool domain_on(void) { return (hw_pmu[0x1e04 / 4] & 1) && (hw_pmu[0x2504 / 4] & 1); }
+static void mark_there(const char *when);
+/* what its registers hold as it comes on; as it goes off, nothing anybody may count on */
+static void domain_changes(bool on)
+{
+	memset(hw_cmu, on ? 0 : 0xee, sizeof(hw_cmu)); memset(hw_sysreg, on ? 0 : 0xee, sizeof(hw_sysreg)); memset(hw_dma_top, on ? 0 : 0xee, sizeof(hw_dma_top));
+	memset(hw_links, on ? 0 : 0xee, sizeof(hw_links)); memset(hw_dmas, on ? 0 : 0xee, sizeof(hw_dmas)); memset(hw_sysmmu, on ? 0 : 0xee, sizeof(hw_sysmmu));
+}
 uint64_t host_monitor(uint64_t f, uint64_t a, uint64_t b, uint64_t c)
 {
-	CHECK(f == 0x82000410 && a == 1 && b == 0x17010204 && c == 2, "the monitor's call"); monitor_calls++;
-	return SCENE("monitor-refuses") ? ~0ull : 0;
+	CHECK(f == 0x82000410 && a <= 1 && b == 0x17010204 && c == 2 && domain_on(), "the monitor's call"); monitor_calls++;
+	CHECK(a == 1 || (!dma_running && hw_sysmmu[0] != 5), "the domain goes off under the DMA");
+	mark_there("the monitor");
+	return SCENE("monitor-refuses") || SCENE("refused-stuck") || (SCENE("domain-stays") && a == 0) ? ~0ull : 0;
 }
 static uint32_t *reg_at(uint64_t at, bool write)
 {
@@ -365,7 +388,14 @@ static void host_reg_put(uint64_t at, uint32_t v)
 	CHECK(bank_at(at & ~0x1full) == NULL, "a pin bank written without the lock");
 	passes(100);
 	*r = v;
-	if (at == 0x15860000ull + 0x2500) hw_pmu[0x2504 / 4] = SCENE("domain-dead") ? 0 : v & 1;
+	if (at == 0x15860000ull + 0x2500) {
+		const uint32_t before = hw_pmu[0x2504 / 4];
+		mark_there("the domain's switch");
+		CHECK(before == 0 || (v & 1) || !dma_running, "the domain switched off under the DMA");
+		hw_pmu[0x2504 / 4] = SCENE("domain-dead") ? 0 : (SCENE("domain-stuck") || SCENE("refused-stuck")) && before ? before : v & 1;
+		if (hw_pmu[0x2504 / 4] != before) domain_changes(v & 1);
+	}
+	if (at == 0x17210000ull) mark_there("the SysMMU");
 	if (at == 0x17210000ull && (v & 1) && SCENE("sysmmu-refuses")) *r = 0;
 	for (unsigned i = 0; i < 3; i++) {
 		if (r == &hw_links[i][1] && (v & 2)) memset(hw_links[i], 0, sizeof(hw_links[i]));
@@ -376,12 +406,12 @@ static void host_reg_put(uint64_t at, uint32_t v)
 			dma_running = on;
 			hw_dmas[i][0x90 / 4] = on || SCENE("dma-stuck") ? (hw_dmas[i][0x90 / 4] | 1) : 0;
 		}
-		if (r == &hw_dmas[i][0x414 / 4] && (v & 1)) hw_dmas[i][0x408 / 4] |= 1u << 16;
+		if (r == &hw_dmas[i][0x414 / 4] && (v & 1)) { mark_there("the DMA's stop"); hw_dmas[i][0x408 / 4] |= 1u << 16; }
 	}
 }
 
 /* ---- frames ---- */
-static uint32_t frame_lines_of[4096], frame_gain_of[4096], frame_len_of[4096]; static uint64_t frame_end_of[4096]; static uint32_t last_whole, being_written_slot;
+static uint32_t frame_lines_of[4096], frame_gain_of[4096], frame_len_of[4096]; static uint64_t frame_end_of[4096]; static uint32_t last_whole, being_written_slot; static bool lost;
 static void frame_edges(void)
 {
 	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) {
@@ -399,13 +429,14 @@ static void frame_edges(void)
 				continue;
 			}
 			if (end[i] != 0 && now >= end[i]) {
-				if (dma_running && (hw_links[l][1] & 1) && domain_on() && !SCENE("no-frames")) {
+				if (dma_running && (hw_links[l][1] & 1) && domain_on() && !SCENE("no-frames") && !lost) {
 					const uint32_t n = ++dma_frames, address = dma[(0x10 + 4 * (SCENE("other-slot") ? (pointer + 3) % 4 : pointer)) / 4], bytes = x->s->width * 2u * x->s->height;
 					struct block *m = NULL; uint32_t at = 0;
 					CHECK((dma[0xa4 / 4] & 0x3fff) == x->s->width && (hw_links[l][0x44 / 4] == ((uint32_t)x->s->height << 16 | x->s->width)) && (hw_links[l][0x40 / 4] & 0x3fff) == (1u << 12 | 0x2b << 2),
 					    "the picture's size told to the link and the DMA");
 					CHECK((dma[0] >> 2 & 15) == 0 && (dma[0xb0 / 4] & 15) == 15 && hw_sysreg[(0x40c + 4 * l) / 4] == 0 && (hw_links[l][0x704 / 4] & 0x1f) == 0x1f, "the DMA's slots");
 					CHECK((hw_cmu_top[0x1094 / 4] & 3) == 0 && (hw_cmu_top[0x1884 / 4] & 15) == 0, "the bus slower than a frame needs");
+					CHECK((hw_cmu[0x1804 / 4] & 7) == 1, "the registers' clock at the bus's rate");
 					for (uint32_t page = 0; page < bytes; page += 4096) {
 						struct block *t = NULL; uint32_t to = 0; const uint32_t va = address + page;
 						const uint32_t *l1 = (const uint32_t *)(const void *)behind_pa(((uint64_t)hw_sysmmu[3] << 12) + (va >> 20) * 4, &t, &to);
@@ -424,21 +455,21 @@ static void frame_edges(void)
 		if (!x->streams) end[i] = 0;
 	}
 }
-static struct call the_call; static uint64_t call_at; static bool in_call;
-static void passes(uint64_t ns) { now += ns; frame_edges(); }
+static struct call the_calls[2]; static uint64_t call_at[2]; static unsigned ncalls; static bool in_call;
+static void passes(uint64_t ns) { now += ns; frame_edges(); if (off_at != 0 && now >= off_at) { off_at = 0; phone_going_off = true; goes_off(); } }
 
 /* ---- the rest of the kernel ---- */
 static int held; static bool lock_kept;
 void lck_mtx_lock(int *l) { (void)l; CHECK(!held, "the lock taken twice"); held = 1; }
 void lck_mtx_unlock(int *l) { (void)l; CHECK(held, "a lock not held let go"); held = 0; }
 static int lck_mtx_try_lock(int *l) { (void)l; if (held || lock_kept) return 0; held = 1; return 1; }
-static thread_call_t thread_call_allocate(void (*f)(void *, void *), void *p) { (void)p; the_call.run = f; return &the_call; }
-static int thread_call_enter_delayed(thread_call_t c, uint64_t at) { (void)c; call_at = at; return 0; }
-static void calls_run(void) { while (call_at != 0 && now >= call_at && !in_call) { call_at = 0; in_call = true; the_call.run(NULL, NULL); in_call = false; } }
+static thread_call_t thread_call_allocate(void (*f)(void *, void *), void *p) { (void)p; CHECK(ncalls < 2, "calls"); the_calls[ncalls].run = f; return &the_calls[ncalls++]; }
+static int thread_call_enter_delayed(thread_call_t c, uint64_t at) { call_at[c - the_calls] = at; return 0; }
+static void calls_run(void) { for (unsigned i = 0; i < ncalls; i++) while (call_at[i] != 0 && now >= call_at[i] && !in_call) { call_at[i] = 0; in_call = true; the_calls[i].run(NULL, NULL); in_call = false; } }
 static void idle(uint64_t ms) { for (uint64_t i = 0; i < ms; i += 10) { passes(10000000); calls_run(); } }
-static ptrdiff_t moved_most;
+static ptrdiff_t moved_most; static uint64_t slow;       /* nanoseconds more, for one piece of a copy */
 static user_ssize_t uio_resid(const struct uio *u) { return u->left; }
-static int uiomove(const char *p, int n, struct uio *u) { if (u->fails) return EFAULT; CHECK(n >= 0 && n <= u->left, "too much"); memcpy(u->to, p, (size_t)n); u->to += n; u->left -= n; if (n > moved_most) moved_most = n; passes((uint64_t)n / 8); return 0; }
+static int uiomove(const char *p, int n, struct uio *u) { if (u->fails) return EFAULT; CHECK(n >= 0 && n <= u->left, "too much"); memcpy(u->to, p, (size_t)n); u->to += n; u->left -= n; if (n > moved_most) moved_most = n; passes((uint64_t)n / 8 + (n > 120 ? slow : 0)); if (n > 120) slow = 0; return 0; }
 static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t bytes) { CHECK((pa & 0xfff) == 0 && bytes <= 0x9000, "a map of %llx", (unsigned long long)pa); return pa; }
 static const char *args[8]; static uint32_t arg_values[8]; static unsigned nargs;
 int PE_parse_boot_argn(const char *name, void *value, int size) { CHECK(size == 4, "an argument's size"); for (unsigned i = 0; i < nargs; i++) if (!strcmp(args[i], name)) { memcpy(value, &arg_values[i], 4); return 1; } return 0; }
@@ -464,10 +495,10 @@ int vn_rdwr(enum uio_rw rw, vnode_t vp, caddr_t base, int len, long long offset,
 	return 0;
 }
 int VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_t ctx) { (void)vp; (void)data; (void)fflag; (void)ctx; CHECK(command == F_FULLFSYNC, "ioctl"); return 0; }
-static const char *app_path = "/System/Library/Frameworks/x"; static unsigned vnodes_held;
-static vnode_t proc_getexecutablevnode(struct proc *p) { (void)p; vnodes_held++; return &app_vnode; }
+static const char *app_path = "/System/Library/Frameworks/x"; static unsigned vnodes_held; static int no_path;
+static vnode_t proc_getexecutablevnode(struct proc *p) { (void)p; if (no_path == 2) return NULL; vnodes_held++; return &app_vnode; }
 static int vnode_put(vnode_t vp) { (void)vp; vnodes_held--; return 0; }
-static int vn_getpath(vnode_t vp, char *to, int *bytes) { (void)vp; *bytes = snprintf(to, (size_t)*bytes, "%s", app_path) + 1; return 0; }
+static int vn_getpath(vnode_t vp, char *to, int *bytes) { (void)vp; if (no_path) return 2; *bytes = snprintf(to, (size_t)*bytes, "%s", app_path) + 1; return 0; }
 
 #include "driver.h"
 
@@ -486,7 +517,7 @@ static void fill_slot(void)
 		if (kind < 2) {
 			three(0x6028, 0x2000 + i, 2); three(0x602a, 0x1000 * (kind + 1), 2); three(0xf0000001, 0x6f12, 0);
 			for (unsigned j = 0; j < 40; j++) three(0xf0000002, (j * 2654435761u) >> 16, 0);
-			three(0x0136, 0x1a00, 2); three(0xf0000003, 5000, 0); three(0x0b04, 1, 1);
+			three(0x0136, 0x1a00, 2); three(0xf0000003, i == B2L_CAM_WIDE ? 90000 : 5000, 0); three(0x0b04, 1, 1);
 		} else { three(0x034c, s->width, 2); three(0x034e, s->height, 2); three(0x0340, i == B2L_CAM_ULTRA ? s->frame_lines / 2 : s->frame_lines, 2); three(0x0114, 3, 1); }
 		dir[n++] = (struct b2l_cam_table){ i, kind, (uint32_t)((uint8_t *)from - (uint8_t *)data), (uint32_t)(put_at - from) };
 		if (SCENE("no-tele-table") && i == B2L_CAM_TELE) n--;
@@ -507,21 +538,26 @@ static void fill_slot(void)
 }
 
 /* ---- the phone before and after ---- */
+static bool found_on;
 static uint32_t top0[0x1000], cmu0[0x1000], pmu0[0xc00], sys0[0x400], dtop0[8]; static uint8_t pb03_0[16], pb02_0[64];
 static void remember(void)
 {
+	found_on = domain_on();
 	memcpy(top0, hw_cmu_top, sizeof top0); memcpy(cmu0, hw_cmu, sizeof cmu0); memcpy(pmu0, hw_pmu, sizeof pmu0); memcpy(sys0, hw_sysreg, sizeof sys0); memcpy(dtop0, hw_dma_top, sizeof dtop0);
 	memcpy(pb03_0, pb03, sizeof pb03); memcpy(pb02_0, pb02, sizeof pb02);
 	for (unsigned i = 0; i < BANKS; i++) { banks[i].con0 = banks[i].con; banks[i].dat0 = banks[i].dat; }
 }
 static void as_before(const char *when)
 {
-	pmu0[0x2500 / 4] = hw_pmu[0x2500 / 4]; pmu0[0x2504 / 4] = hw_pmu[0x2504 / 4];        /* (the domain stays on) */
-	sys0[0x500 / 4] = hw_sysreg[0x500 / 4];
+	if (SCENE("domain-stays") || SCENE("domain-stuck")) pmu0[0x2500 / 4] = pmu0[0x2504 / 4] = 1;  /* found off, and it will not go off again */
 	CHECK(!memcmp(top0, hw_cmu_top, sizeof top0), "%s: CMU_TOP is not as it was found", when);
-	CHECK(!memcmp(cmu0, hw_cmu, sizeof cmu0), "%s: the domain's clocks are not as they were", when);
-	CHECK(!memcmp(pmu0, hw_pmu, sizeof pmu0) && !memcmp(sys0, hw_sysreg, sizeof sys0) && !memcmp(dtop0, hw_dma_top, sizeof dtop0), "%s: PMU, SYSREG or the DMA's top", when);
-	CHECK((hw_sysreg[0x500 / 4] & 7) == 0 || behind_the_domain == 0, "%s: a PHY out of reset", when);
+	CHECK(!memcmp(pmu0, hw_pmu, sizeof pmu0), "%s: the PMU: the domain is %s, as found %s", when, hw_pmu[0x2504 / 4] & 1 ? "on" : "off", pmu0[0x2504 / 4] & 1 ? "on" : "off");
+	if (domain_on() && found_on) {
+		sys0[0x500 / 4] = hw_sysreg[0x500 / 4];
+		CHECK(!memcmp(cmu0, hw_cmu, sizeof cmu0), "%s: the domain's clocks are not as they were", when);
+		CHECK(!memcmp(sys0, hw_sysreg, sizeof sys0) && !memcmp(dtop0, hw_dma_top, sizeof dtop0), "%s: SYSREG or the DMA's top", when);
+	}
+	CHECK(!domain_on() || (hw_sysreg[0x500 / 4] & 7) == 0 || behind_the_domain == 0, "%s: a PHY out of reset", when);
 	CHECK(!memcmp(pb03_0, pb03, sizeof pb03) && !memcmp(pb02_0, pb02, sizeof pb02), "%s: a supply is not as it was", when);
 	CHECK(!dma_running && live <= 1 && !held, "%s: the DMA runs, or %u pieces of memory are left", when, live);
 	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) CHECK(!sensor_alive(&sensors[i]) && !(out_high((sensors[i].s->reset_block ? PERIC1 : PERIC0) + sensors[i].s->reset_bank, sensors[i].s->reset_pin)), "%s: camera %u is on", when, i);
@@ -539,7 +575,8 @@ static uint8_t picture[120 + 2880 * 1728]; static struct frame_header head; stat
 static int look(size_t bytes)
 {
 	struct uio u = { (char *)picture, (long long)bytes, 0 }; const uint64_t from = now; memset(&head, 0, sizeof head);
-	const int e = b2l_camera_read(&u); calls_run();
+	int e = b2l_camera_read(&u); calls_run();
+	if (e == EAGAIN && u.left != (long long)bytes) e = 0;   /* read(), as bsd/kern/sys_generic.c has it: some bytes have gone, so it is no error */
 	CHECK(now - from < 4 * NSEC_PER_SEC, "a read of %llu ms", (unsigned long long)((now - from) / 1000000)); CHECK(!held, "the lock is kept");
 	if (e == 0 && bytes >= 120) memcpy(&head, picture, sizeof head);
 	return e;
@@ -553,7 +590,7 @@ static void whole_frame(uint32_t sensor, uint32_t given_as)
 	const int e = look(bytes); uint32_t n = 0;
 	CHECK(e == 0, "a frame: error %d", e); if (e) return;
 	CHECK(!memcmp(head.magic, "RWFRAME1", 8) && head.header_bytes == 120 && head.width == s->width && head.height == s->height && head.stride == s->width / 4u * 5 && head.format == 1 &&
-	    head.bayer == 1 && head.black == 64 && head.sensor == given_as && head.line_ns == s->line_ns && head.margin == s->margin && head.frame_lines_min == s->frame_lines, "the frame's header");
+	    head.bayer == 1 && head.black == (SCENE("black") ? 80 : 64) && head.frame_lines_max == b2l_cam_frame_most(s) && head.sensor == given_as && head.line_ns == s->line_ns && head.margin == s->margin && head.frame_lines_min == s->frame_lines, "the frame's header");
 	for (uint32_t k = before > 8 ? before - 8 : 1; k <= last_whole + 1 && !n; k++) if (px(0, 0) == value_of(k, 0) && px(1, 3) == value_of(k, 3 * s->width + 1)) n = k;
 	CHECK(n != 0 && n + 1 >= last_whole && n > frame_seen, "the frame given is %u, the newest %u, the one before %u", n, last_whole, frame_seen);
 	for (uint32_t y = 0; y < s->height; y += 97) for (uint32_t x = y % 13; x < s->width; x += 41) if (px(x, y) != value_of(n, y * s->width + x)) { CHECK(false, "frame %u at %u,%u", n, x, y); y = s->height; break; }
@@ -573,7 +610,15 @@ static void sensor_right(uint32_t sensor)
 	CHECK(x->held && x->told_first == expect_told[sensor], "camera %u was not told its tables whole and in order", sensor);
 	CHECK(x->streams && sensor_alive(x), "camera %u does not run", sensor);
 }
-static unsigned marks_of(char which) { unsigned n = 0; for (unsigned i = 0; i < nhistory; i += 2) n += history[i] == which; return n; }
+/* the phone hangs here, if anywhere: does the disk say that this sensor is being switched on or off, or that it was seen through? */
+static void mark_there(const char *when)
+{
+	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) if (sensor_alive(&sensors[i]) && !halting)
+		CHECK(file_there[i] && (files[i][0] == 'S' || files[i][0] == 'T' || files[i][0] == 'D'), "%s of camera %u with '%c' on the disk", when, i, file_there[i] ? files[i][0] : '-');
+}
+/* what b2l_camera_quiesce() does first; it goes on once the lock is free */
+static void another_processor(void) { halting = true; }
+static bool all_off(void) { bool on = dma_running; for (unsigned i = 0; i <= B2L_CAM_RAILS; i++) on = on || rail_is(i); return !on; }
 
 int main(int argc, char **argv)
 {
@@ -583,9 +628,12 @@ int main(int argc, char **argv)
 	memcpy(pb03, (const uint8_t[16]){ 0x11, 0, 0, 0x1c, 0x20, 0x2c, 0x1a, 0x18, 0x28 }, 16);
 	for (unsigned r = 0x20; r <= 0x2d; r++) pb02[r] = b2l_pb02_ldo_value((uint8_t)r) & 0x7f;
 	pb02[0x0d] = 0x15; pb02[0x0e] = 0x50; pb02[0x2e] = 0x99;
-	hw_pmu[0x1e04 / 4] = !SCENE("panel-off"); hw_pmu[0x2504 / 4] = hw_pmu[0x2500 / 4] = !SCENE("domain-off") && !SCENE("domain-dead") && !SCENE("monitor-refuses");
+	hw_pmu[0x1e04 / 4] = !SCENE("panel-off");
+	hw_pmu[0x2504 / 4] = hw_pmu[0x2500 / 4] = !SCENE("domain-off") && !SCENE("domain-dead") && !SCENE("monitor-refuses") && !SCENE("domain-stays") && !SCENE("domain-stuck") && !SCENE("refused-stuck");
 	hw_cmu_top[0x1094 / 4] = 3; hw_cmu_top[0x1884 / 4] = 15; hw_cmu_top[0x20a0 / 4] = 0x100000; hw_cmu_top[0x1010 / 4] = 1; hw_cmu_top[0x180c / 4] = 7; hw_cmu_top[0x3008 / 4] = 4; hw_cmu_top[0x2028 / 4] = 0x8000;
-	hw_cmu[0x100 / 4] = 0x10; hw_cmu[0x304c / 4] = 1; hw_cmu[0x3054 / 4] = 1; hw_sysreg[0x40c / 4] = 2; hw_sysreg[0x414 / 4] = 2; hw_dma_top[0] = 0xf5; hw_dma_top[2] = 1; hw_dma_top[3] = 0xf1230123; hw_dma_top[4] = 0x1f; hw_sysmmu[0x34 / 4] = 0x70600000;
+	hw_cmu[0x100 / 4] = 0x10; hw_cmu[0x304c / 4] = 1; hw_cmu[0x3054 / 4] = 1; hw_sysreg[0x40c / 4] = 2; hw_sysreg[0x414 / 4] = 2; hw_dma_top[0] = 0xf5; hw_dma_top[2] = 1; hw_dma_top[3] = 0xf1230123; hw_dma_top[4] = 0x1f; hw_sysmmu[0x34 / 4] = 0x70600000; hw_cmu[0x1804 / 4] = 1;
+	if (!domain_on()) domain_changes(false);
+	goes_off = another_processor;
 	for (unsigned i = 0; i < BUSES; i++) { buses[i].last_scl = line(&buses[i], 0, false); buses[i].last_sda = line(&buses[i], 1, false); }
 	remember();
 	if (!SCENE("empty")) fill_slot();
@@ -596,8 +644,16 @@ int main(int argc, char **argv)
 		uint8_t d[32]; b2l_sha256(version, strlen(version), d); b2l_mfc_mark_make(files[1], SCENE("tried-once") ? 'S' : 'T', d); file_there[1] = true;
 	}
 	if (SCENE("other-kernel")) { const uint8_t d[32] = { 1, 2, 3 }; b2l_mfc_mark_make(files[1], 'T', d); file_there[1] = true; }
-	if (SCENE("rail-on")) { pb03[5] = 0xac; remember(); }
+	/* a restart while the wide camera ran, and the front one at that: what is on is to be off in the end */
+	if (SCENE("left-on") || SCENE("left-on-idle") || SCENE("rail-late")) {
+		for (unsigned i = 0; i < B2L_CAM_RAILS; i++) if (!b2l_cam_rails[i].chip || i == B2L_CAM_RAIL_WIDE_LENS || i == B2L_CAM_RAIL_FRONT_IO) (b2l_cam_rails[i].chip ? pb02 : pb03)[b2l_cam_rails[i].reg] = b2l_cam_rails[i].value;
+		pb02[0x0d] |= 0xc0; pb02[0x0e] = 0x90; pb02_0[0x0e] = 0x90;
+		for (unsigned i = 0; i < B2L_CAM_RAILS; i++) (b2l_cam_rails[i].chip ? pb02_0 : pb03_0)[b2l_cam_rails[i].reg] = (b2l_cam_rails[i].chip ? pb02 : pb03)[b2l_cam_rails[i].reg] & 0x7f;
+	}
 	if (SCENE("rail-other")) { pb03[5] = 0xb0; remember(); }
+	if (SCENE("buck-half")) { pb02[0x0d] = 0x55; }          /* off in the end: 0x15 */
+	if (SCENE("buck-other")) { pb02[0x0d] = 0xd5; remember(); }
+	if (SCENE("black")) arg("b2l_camera_black", 80);
 
 	b2l_camera_init();
 	CHECK(nblocks == 0 && behind_the_domain == 0, "hardware or memory at the start");
@@ -610,6 +666,7 @@ int main(int argc, char **argv)
 	/* the first 45 seconds: asked, and told to come back */
 	CHECK(b2l_camera_open(NULL) == 0, "iOS refused");
 	app_path = "/private/var/containers/Bundle/Application/X/Y.app/Y"; CHECK(b2l_camera_open(NULL) == EPERM && vnodes_held == 0, "an app has the camera without asking"); app_path = "/usr/libexec/x";
+	for (no_path = 1; no_path < 3; no_path++) CHECK(b2l_camera_open(NULL) == EPERM && vnodes_held == 0, "nobody knows who, and it has the camera"); no_path = 0;
 	{
 		unsigned answers = 0;
 		while (now < 47900ull * NSEC_PER_MSEC) { CHECK(look(120) == EAGAIN, "a frame while iOS starts"); answers++; }
@@ -618,7 +675,7 @@ int main(int argc, char **argv)
 	CHECK(nblocks == 0 && nhistory == 0 && behind_the_domain == 0, "something was touched while iOS starts");
 	CHECK(look(100) == EINVAL, "a buffer smaller than the header");
 
-	if (SCENE("whole") || SCENE("domain-off") || SCENE("rail-on") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("other-slot") || SCENE("no-lens")) {
+	if (SCENE("whole") || SCENE("domain-off") || SCENE("domain-stays") || SCENE("domain-stuck") || SCENE("left-on") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("other-slot") || SCENE("no-lens")) {
 		CHECK(look(120) == 0 && head.width == 2016 && head.lenses == 0x16, "the first header (lenses %x)", head.lenses);
 		sensor_right(B2L_CAM_WIDE);
 		frame_seen = 0;
@@ -646,14 +703,15 @@ int main(int argc, char **argv)
 		{ struct uio u = { (char *)picture, 1000, 1 }; CHECK(b2l_camera_read(&u) == EFAULT && !held, "a bad buffer"); }
 		const unsigned jumps = lens_jumps, moves = lens_moves;
 		b2l_camera_close(); as_before("closed");
-		CHECK(nhistory == 4 && history[0] == '1' && history[1] == (SCENE("tried-once") ? 'T' : 'S') && history[2] == '1' && history[3] == 'D', "the marks %s", history);
+		CHECK(!strcmp(history, SCENE("tried-once") ? "1T1S1T1D" : "1S1N1S1D"), "the marks %s", history);
 		CHECK(SCENE("no-lens") || (lens_regs[0][0] == 0 && lens_regs[0][2] == 0x20), "the lens is not at rest");
 		CHECK(lens_jumps == jumps && (lens_moves > moves + 3 || SCENE("no-lens")), "the lens is thrown to its rest: it knocks");
-		CHECK(monitor_calls == (SCENE("domain-off") ? 1u : 0u), "the monitor's calls");
+		CHECK(monitor_calls == (SCENE("domain-off") || SCENE("domain-stays") ? 2u : SCENE("domain-stuck") ? 3u : 0u), "the monitor's calls: %u", monitor_calls);
+		CHECK(said("as this boot finds them (a bit each): on 0, ") == !SCENE("left-on"), "the supplies are not told as found");
 		/* again: the exposure where it was, and no new mark */
 		CHECK(look(120) == 0 && head.exposure_lines == 8000 && head.gain == 100, "the second time: %u lines, gain %u", head.exposure_lines, head.gain);
 		frame_seen = 0; whole_frame(1, 1);
-		idle(9000); as_before("nobody reads"); CHECK(said("nobody reads it") && nhistory == 4, "it stays on with nobody there");
+		idle(9000); as_before("nobody reads"); CHECK(said("nobody reads it") && nhistory == 8, "it stays on with nobody there");
 		CHECK(look(120) == 0, "it does not come back"); b2l_camera_close(); as_before("closed again");
 	} else if (SCENE("front") || SCENE("tele") || SCENE("ultra")) {
 		const uint32_t which = SCENE("front") ? B2L_CAM_FRONT : SCENE("tele") ? B2L_CAM_TELE : B2L_CAM_ULTRA, as = SCENE("ultra") ? B2L_CAM_WIDE : which;
@@ -662,6 +720,11 @@ int main(int argc, char **argv)
 		for (unsigned i = 0; i < 8; i++) whole_frame(which, as);
 		CHECK(b2l_camera_command(1, 700, 3000, 0) == 0, "its exposure"); for (unsigned i = 0; i < 6; i++) whole_frame(which, as);
 		CHECK(head.exposure_lines == 700 && head.gain == (SCENE("front") ? 0x7c0 : 0x200) && head.gain_max == head.gain, "its most gain %u", head.gain);
+		/* the longest it is said to take, and it is still a camera: also when it begins with that */
+		CHECK(b2l_camera_command(1, 0xffff, 32, 0xffff) == 0, "its longest exposure"); for (unsigned i = 0; i < 5; i++) whole_frame(which, as);
+		CHECK(head.frame_lines == head.frame_lines_max && head.exposure_lines == head.frame_lines_max - head.margin, "%u lines of %u, at most %u", head.exposure_lines, head.frame_lines, head.frame_lines_max);
+		b2l_camera_close(); as_before("closed with a long exposure"); CHECK(b2l_camera_command(3, as, 0, 0) == 0 && look(120) == 0, "again"); frame_seen = 0; whole_frame(which, as);
+		CHECK(head.frame_lines == head.frame_lines_max, "it begins with %u lines", head.frame_lines);
 		CHECK((head.focus != 0xffffffffu) == !SCENE("ultra"), "its lens");
 		CHECK(!SCENE("ultra") || (head.lenses == 0x1e), "the lenses %x", head.lenses);
 		b2l_camera_close(); as_before("closed");
@@ -676,16 +739,19 @@ int main(int argc, char **argv)
 		b2l_camera_close(); as_before("closed"); CHECK(live == 1, "memory: %u pieces", live);
 		CHECK(look(120) == 0 && head.sensor == B2L_CAM_WIDE, "the next program does not begin with the wide camera"); b2l_camera_close();
 	} else if (SCENE("absent") || SCENE("wrong-id") || SCENE("held") || SCENE("rail-other") || SCENE("rail-fails") || SCENE("sysmmu-refuses") || SCENE("no-frames") || SCENE("domain-dead") || SCENE("monitor-refuses") || SCENE("no-memory")) {
-		for (unsigned i = 0; i < 6; i++) { CHECK(look(120) == EIO, "a frame from nowhere"); as_before("after a failure"); }
-		CHECK(marks_of('1') == 2 && history[nhistory - 1] == 'D', "the marks %s", history);
+		/* tried three times, the reader told to come back while there is one more */
+		for (unsigned i = 0; i < 6; i++) { CHECK(look(120) == (i < 2 ? EAGAIN : EIO), "try %u: a frame from nowhere, or no other try", i); as_before("after a failure"); CHECK(files[1][0] == 'N', "a failure leaves '%c' on the disk", files[1][0]); }
+		CHECK(!strcmp(history, "1S1N1S1N1S1N"), "the marks %s", history);
 		CHECK(said("it has failed, not again in this boot"), "tried without end");
 		CHECK(!SCENE("sysmmu-refuses") || dma_frames == 0, "frames without a SysMMU");
 		b2l_camera_close(); as_before("closed");
 		if (SCENE("absent")) { CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == 0 && head.lenses == 0x14, "the front camera pays for the wide one (%x)", head.lenses); b2l_camera_close(); as_before("the front one closed"); }
 	} else if (SCENE("panel-off") || SCENE("no-chip")) {
-		for (unsigned i = 0; i < 6; i++) CHECK(look(120) == EIO, "a frame");
+		if (SCENE("no-chip")) { const unsigned moved = pins_touched; idle(130000); CHECK(pins_touched == moved && !said("supplies as this boot"), "pins whose clock nobody opened are touched"); }
+		{ const uint64_t from = now; for (unsigned i = 0; i < 6; i++) CHECK(look(120) == (SCENE("panel-off") || i < 2 ? EAGAIN : EIO), "a frame"); CHECK(SCENE("no-chip") || now - from > 500 * NSEC_PER_MSEC, "the reader does not rest"); }
+		{ const char *once = strstr(lines, "hangs on it: not now"); CHECK(!SCENE("panel-off") || (once && !strstr(once + 1, "hangs on it: not now")), "said again and again"); }
 		as_before("nothing begun"); CHECK(behind_the_domain == 0 && nhistory == 0 && nblocks == 0, "something was touched");
-		if (SCENE("panel-off")) { hw_pmu[0x1e04 / 4] = 1; pmu0[0x1e04 / 4] = 1; CHECK(look(120) == 0, "not when the panel is back"); b2l_camera_close(); as_before("closed"); }
+		if (SCENE("panel-off")) { hw_pmu[0x1e04 / 4] = 1; domain_changes(true); hw_cmu[0x1804 / 4] = 1; remember(); CHECK(look(120) == 0, "not when the panel is back"); b2l_camera_close(); as_before("closed"); }
 	} else if (SCENE("tele-dies") || SCENE("no-tele-table")) {
 		CHECK(look(120) == 0 && head.lenses == 0x16, "lenses %x", head.lenses);
 		CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(120) == EIO, "a telephoto that is dead"); as_before("the telephoto failed");
@@ -698,13 +764,67 @@ int main(int argc, char **argv)
 		CHECK(look(120) == 0, "a frame"); b2l_camera_close();
 		CHECK(live == 2 && hw_sysmmu[0] == 3, "a DMA at work, and its memory given back"); CHECK(!memcmp(pb03_0, pb03, sizeof pb03), "a supply");
 		CHECK(look(120) == EIO && said("no camera until the next boot"), "started again over a DMA that is at work"); b2l_camera_close();
+	} else if (SCENE("left-on-idle")) {
+		CHECK(!all_off(), "nothing was left on"); idle(60000); CHECK(!all_off() && nhistory == 0, "the supplies touched while iOS starts");
+		idle(20000); CHECK(all_off(), "a sensor on for the whole of the boot"); as_before("never opened"); CHECK(nhistory == 0 && nblocks == 0 && behind_the_domain == 0, "more than the supplies touched");
+	} else if (SCENE("refused-stuck")) {
+		/* the monitor does not open the domain, and it does not go off: it is on, and nobody may read in it */
+		for (unsigned i = 0; i < 3; i++) CHECK(look(120) == EIO, "a camera behind a domain nobody opened");
+		CHECK(behind_the_domain == 0 && monitor_calls == 1 && all_off() && said("neither works nor goes off"), "the closed domain touched");
+	} else if (SCENE("rail-late")) {
+		/* the chip does not take the first "off": what is still on as the camera is started is off with it */
+		CHECK(look(120) == 0 && said("supply 15 is on already"), "a frame"); b2l_camera_close(); as_before("closed");
+	} else if (SCENE("buck-half")) {
+		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == 0 && said("half on"), "a frame of the front camera"); b2l_camera_close(); as_before("closed");
+	} else if (SCENE("buck-other")) {
+		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == EAGAIN && look(120) == EAGAIN && look(120) == EIO, "BUCK2 at a voltage of its own"); b2l_camera_close(); as_before("closed");
+		CHECK(look(120) == 0, "the wide camera, which has nothing of it"); b2l_camera_close(); as_before("the wide one closed");
+	} else if (SCENE("black")) {
+		CHECK(look(120) == 0, "a frame"); frame_seen = 0; whole_frame(1, 1); CHECK(said("black 80; exposure"), "the log says another black level than the frames"); b2l_camera_close();
+	} else if (SCENE("slow-copy")) {
+		CHECK(look(120) == 0, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		slow = 110 * NSEC_PER_MSEC; CHECK(look(sizeof picture) == EAGAIN, "a frame with a part of a newer one in it");
+		slow = 60 * NSEC_PER_MSEC; frame_seen = 0; { const int e = look(120 + 2520 * 1512); CHECK(e == 0, "a frame copied in time: %d", e); } whole_frame(1, 1);
+		/* with frames of 86 ms there is more time */
+		CHECK(b2l_camera_command(1, 65000, 32, 0) == 0, "a long exposure"); for (unsigned i = 0; i < 6; i++) whole_frame(1, 1);
+		slow = 180 * NSEC_PER_MSEC; { const int e = look(120 + 2520 * 1512); CHECK(e == 0, "a frame copied in the time there is: %d", e); } b2l_camera_close(); as_before("closed"); CHECK(said(" 1 overtaken"), "not counted");
+	} else if (SCENE("hiccup")) {
+		/* no frames for a while: the reader is told to come back, and they are there again; before two seconds of them and after */
+		CHECK(look(120) == 0, "a frame"); for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		for (unsigned round = 0; round < 6; round++) {
+			lost = true; CHECK(look(120) == EAGAIN, "round %u: a fault, and no other try", round); as_before("after a fault"); lost = false;
+			CHECK(look(120) == 0, "round %u: it does not come back", round); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(1, 1);
+		}
+		CHECK(files[1][0] == 'D', "'%c' on the disk", files[1][0]); b2l_camera_close(); as_before("closed");
+		lost = true; for (unsigned i = 0; i < 5; i++) CHECK(look(120) == (i < 2 ? EAGAIN : EIO), "try %u", i);
+	} else if (SCENE("fails-then-hangs")) {
+		/* the first start ends early and well, the next one reaches the hardware: were the phone to hang there the disk would say so (mark_there) */
+		absent = true; CHECK(look(120) == EAGAIN, "a sensor that does not answer"); absent = false; CHECK(files[1][0] == 'N', "'%c'", files[1][0]);
+		CHECK(look(120) == 0 && files[1][0] == 'S', "the next start leaves '%c'", files[1][0]); b2l_camera_close(); as_before("closed at once");
+		CHECK(files[1][0] == 'N' && !marked[1], "a start of no time at all is taken for a good one: '%c'", files[1][0]);
+	} else if (SCENE("goes-off-starting")) {
+		/* another processor begins to switch the phone off at some moment of a start, or of the wait for a frame: who has the lock lets go of it soon, with everything off */
+		unsigned in_start = 0; uint64_t longest = 0;
+		for (uint64_t ms = 1; ms < 1200; ms += ms < 330 ? 7 : 47) {
+			const unsigned marks = nhistory; const uint64_t at = now + ms * NSEC_PER_MSEC; int e = 0;
+			lines_at = 0; lines[0] = '\0'; off_at = at; while (off_at != 0 && e == 0) e = look(120);
+			in_start += !said("S5K2L4 on");
+			longest = now - at > longest ? now - at : longest; CHECK(now >= at && now - at < 60 * NSEC_PER_MSEC, "%llu ms into a start: %llu ms more", (unsigned long long)ms, (unsigned long long)((now - at) / 1000000));
+			b2l_camera_quiesce(); CHECK(now - at < 700 * NSEC_PER_MSEC && all_off() && live <= 2 && !held, "%llu ms into a start: a camera on in a phone that goes off", (unsigned long long)ms);
+			CHECK(!said("not known to be off") && failures[1] == 0 && nhistory - marks <= 4, "it counts as a failure");
+			for (unsigned i = 0; i < nblocks; i++) if (blocks[i].used && blocks[i].bytes > 1000000) { blocks[i].used = false; live--; } /* (the memory goes with the phone) */
+			as_before("going off");
+			halting = phone_going_off = false; now += NSEC_PER_SEC; if (nblocks > 50) nblocks = 1;
+			memset(files, 0, sizeof files); memset(file_there, 0, sizeof file_there);
+		}
+		CHECK(in_start > 30, "%u of them during a start", in_start); printf("the longest until all is off: %llu ms; ", (unsigned long long)(longest / 1000000));
 	} else if (SCENE("goes-off")) {
 		CHECK(look(120) == 0, "a frame"); phone_going_off = true; const unsigned marks = nhistory; const uint64_t from = now;
 		b2l_camera_quiesce(); CHECK(now - from < 600 * NSEC_PER_MSEC && nhistory == marks, "%llu ms", (unsigned long long)((now - from) / 1000000));
-		pmu0[0x2500 / 4] = 1; CHECK(!memcmp(pb03_0, pb03, sizeof pb03) && !memcmp(pb02_0, pb02, sizeof pb02) && !dma_running, "a camera on in a phone that is off");
-		CHECK(look(120) == EIO, "switched on again");
+		CHECK(!memcmp(pmu0, hw_pmu, sizeof pmu0) && !memcmp(pb03_0, pb03, sizeof pb03) && !memcmp(pb02_0, pb02, sizeof pb02) && !dma_running, "a camera on in a phone that is off");
+		{ const unsigned spoken = buses[0].messages, behind = behind_the_domain; CHECK(look(120) == EIO && buses[0].messages == spoken && behind_the_domain == behind, "switched on again"); }
 	} else if (SCENE("goes-off-busy")) {
-		CHECK(look(120) == 0, "a frame"); lock_kept = true; const uint64_t from = now; b2l_camera_quiesce(); CHECK(now - from < 300 * NSEC_PER_MSEC, "the phone waits for a camera"); lock_kept = false;
+		CHECK(look(120) == 0, "a frame"); lock_kept = true; const uint64_t from = now; b2l_camera_quiesce(); CHECK(now - from < 700 * NSEC_PER_MSEC && now - from > 300 * NSEC_PER_MSEC, "the phone waits %llu ms for a camera", (unsigned long long)((now - from) / 1000000)); lock_kept = false;
 	} else CHECK(false, "no scene %s", scene);
 end:
 	CHECK(checks > 10, "nothing was checked");

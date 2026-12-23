@@ -115,9 +115,11 @@ static void exposure(void)
 		static const uint32_t some[] = { 0, 1, 4, 100, 1000, 0x5a3, 0x62c0, 40000, 0xfff0, 0xffff, 0x10000, 0xffffffff };
 		for (unsigned i = 0; i < 12; i++) for (unsigned j = 0; j < 12; j++) for (unsigned k = 0; k < 12; k++) {
 			const struct b2l_cam_exposure e = b2l_cam_exposure_fit(s, 0x200, some[i], some[j], some[k]);
-			assert(e.gain >= 0x20 && e.gain <= 0x200 && e.frame >= s->frame_lines && e.frame <= 0xffff && e.lines >= s->lines_least && e.lines + s->margin <= e.frame);
-			assert(some[i] < s->lines_least || (uint64_t)some[i] + s->margin > 0xffff || e.lines == some[i]);
+			assert(e.gain >= 0x20 && e.gain <= 0x200 && e.frame >= s->frame_lines && e.frame <= b2l_cam_frame_most(s) && e.lines >= s->lines_least && e.lines + s->margin <= e.frame);
+			assert(some[i] < s->lines_least || (uint64_t)some[i] + s->margin > b2l_cam_frame_most(s) || e.lines == some[i]);
 		}
+		/* the reader gives a camera up after a second: two of the longest frames are less than that, and it is longer than the usual one */
+		assert((uint64_t)b2l_cam_frame_most(s) * s->line_ns <= 400000000 && b2l_cam_frame_most(s) <= 0xffff && b2l_cam_frame_most(s) > 2 * s->frame_lines);
 		assert(b2l_cam_exposure_fit(s, 0, 100, 0x7c0, 0).gain == 0x200 && b2l_cam_exposure_fit(s, 0x7c0, 100, 0x7c0, 0).gain == 0x7c0);
 		/* a sensor beside it: what is written shows in the second frame after, whatever the lengths; never told early, and told within one frame of true */
 		for (uint32_t trial = 0; trial < 400; trial++) {
@@ -197,7 +199,14 @@ int main(void)
 	assert(B2L_CAM_PORTS == 64);
 	uint8_t two[2];
 	for (uint32_t p = 0; p < 700; p++) { b2l_cam_lens_bytes(p, two); assert((two[0] << 1 | two[1] >> 7) == (int)(p > 511 ? 511 : p) && (two[1] & 0x7f) == 0); }
-	assert(b2l_cam_mark_next('\0') == 'S' && b2l_cam_mark_next('S') == 'T' && b2l_cam_mark_next('T') == '\0' && b2l_cam_mark_next('D') == 'S');
+	assert(b2l_cam_mark_next('\0') == 'S' && b2l_cam_mark_next('S') == 'T' && b2l_cam_mark_next('T') == '\0' && b2l_cam_mark_next('D') == 'S' && b2l_cam_mark_next(B2L_CAM_MARK_NONE) == 'S');
+	/* what a supply is found as: off, on at its one voltage, at another, and BUCK2 with one of its two bits */
+	for (unsigned r = 0; r <= B2L_CAM_RAILS; r++) {
+		uint8_t on = 0; const struct b2l_cam_rail rail = b2l_cam_rail_of(r, &on); const uint8_t value = r == B2L_CAM_RAIL_BUCK ? 0xd5 : rail.value, volts = r == B2L_CAM_RAIL_BUCK ? 0x90 : 0;
+		assert(on == (r == B2L_CAM_RAIL_BUCK ? 0xc0 : 0x80) && b2l_cam_rail_found(r, value, volts) == B2L_CAM_FOUND_ON && b2l_cam_rail_found(r, value & (uint8_t)~on, volts) == B2L_CAM_FOUND_OFF);
+		assert(b2l_cam_rail_found(r, r == B2L_CAM_RAIL_BUCK ? value : value ^ 1, volts ^ 1) == B2L_CAM_FOUND_OTHER);
+		if (r == B2L_CAM_RAIL_BUCK) assert(b2l_cam_rail_found(r, 0x55, 0x90) == B2L_CAM_FOUND_HALF && b2l_cam_rail_found(r, 0x95, 0x90) == B2L_CAM_FOUND_HALF);
+	}
 	printf("cameras: supplies, ways on and off, tables, exposure, memory as the kernel's code has them: PASS\n");
 	return 0;
 }
