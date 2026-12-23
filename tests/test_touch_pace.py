@@ -10,6 +10,7 @@ PROGRAM = r"""
 #include <stdlib.h>
 #include <string.h>
 #include "b2l_touch_pace.h"
+#include "b2l_touch_bus.h"
 
 static struct b2l_touch_pace p;
 static uint64_t now;
@@ -34,9 +35,14 @@ static void wait_to(uint64_t us)
 
 /* 20 s of a finger down the screen at `speed` thousandths of a unit a microsecond, back at the top when it is at the
  * bottom (a new touch); at every frame of iOS the newest position. How many frames in a thousand moved by a quarter
- * more or less than they should, and the lag. */
+ * more or less than they should, and the lag.
+ *
+ * `line`: how the driver finds a report. IDEAL, at its first look after the panel's. For the others the interrupt line
+ * drops 1.5 ms after the report can be read: BOOT145 asks every 7 ms until it believes the line, which that keeps it
+ * from; LEARNED is b2l_touch_line_read (round 141). */
+enum { IDEAL, BOOT145, LEARNED };
 static unsigned
-uneven(unsigned hz, unsigned speed, uint64_t *lag)
+uneven(unsigned hz, unsigned speed, int line, uint64_t *lag)
 {
 	unsigned bad = 0, frames = 0;
 	uint64_t lags = 0;
@@ -49,19 +55,33 @@ uneven(unsigned hz, unsigned speed, uint64_t *lag)
 		scan = from; look = from; frame = from + 9000 + phase * 521;
 		bool down = false, have = false;
 		int before = 0;
-		uint64_t pressed = 0, reported = 0;
+		uint64_t pressed = 0, reported = 0, arrived = 0;
+		struct b2l_touch_line pin = { 0 };
 #define PLACE(us) ((int)(300 + ((us) - pressed) * speed / 1000 / 1000))
 		while (now < end) {
 			/* the panel's look at the finger, 8.33 ms by its clock */
 			while (scan <= now) {
 				if (down && PLACE(scan) > 3700) { b2l_touch_pace_report(&p, 0, false, p.t[0].s[0].x, p.t[0].s[0].y, now, tell); down = false; }
 				if (!down) { pressed = scan; down = have = true; }
+				if (!have || arrived == 0) arrived = scan;
 				reported = scan; have = true;
 				scan += B2L_TOUCH_SCAN_US;
 			}
 			/* the driver's: every millisecond at the line, or every 8.6 ms with a read */
 			if (now >= look) {
-				if (have) { b2l_touch_pace_report(&p, 0, true, 700, PLACE(reported), now, tell); have = false; }
+				const bool low = have && now >= arrived + 1500;
+				bool ask = true;
+				if (line == BOOT145) {
+					ask = b2l_touch_line_believed(&pin) ? low : now - pin.last_read_us >= 7000;
+					if (ask) pin.last_read_us = now;
+				} else if (line == LEARNED) {
+					ask = b2l_touch_line_read(&pin, low, true, now);
+				}
+				if (ask && have) {
+					b2l_touch_line_event(&pin, low);
+					b2l_touch_pace_report(&p, 0, true, 700, PLACE(reported), now, tell);
+					have = false; arrived = 0;
+				}
 				if (hz == 0) look = now + 8450 + (unsigned)rand() % 400;
 			}
 			b2l_touch_pace_step(&p, now, tell);
@@ -178,11 +198,14 @@ int main(void)
 
 	/* The scroll: today's way against the even steps, at three speeds. */
 	for (unsigned speed = 1000; speed <= 4000; speed *= 2) {
-		uint64_t lag0, lag120, lag240;
-		const unsigned raw = uneven(0, speed, &lag0), even120 = uneven(120, speed, &lag120), even = uneven(240, speed, &lag240);
+		uint64_t lag0, lag120, lag240, lag145, lagline;
+		const unsigned raw = uneven(0, speed, IDEAL, &lag0), even120 = uneven(120, speed, IDEAL, &lag120), even = uneven(240, speed, IDEAL, &lag240);
 		printf("%u units a ms: uneven frames in a thousand: as they come %u (%llu us behind), 120 a second %u (%llu), 240 %u (%llu)\n",
 		    speed / 1000, raw, (unsigned long long)lag0, even120, (unsigned long long)lag120, even, (unsigned long long)lag240);
 		assert(raw >= 80 && even <= raw / 4 && lag240 < lag0 + 1000);
+		const unsigned was = uneven(240, speed, BOOT145, &lag145), is = uneven(240, speed, LEARNED, &lagline);
+		printf("  with the line as it is: boot 145 %u (%llu), now %u (%llu)\n", was, (unsigned long long)lag145, is, (unsigned long long)lagline);
+		assert(was >= 4 * is && is <= 20);
 	}
 	puts("ok");
 	return 0;

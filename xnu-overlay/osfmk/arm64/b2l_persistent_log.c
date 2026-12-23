@@ -12,6 +12,8 @@
 #include <kern/task.h>
 #include <kern/processor.h>
 #include <kern/recount.h>
+#include <kern/counter.h>
+#include <kern/locks.h>
 #include <arm64/proc_reg.h>
 #include <kern/misc_protos.h>
 #include <vm/vm_map_xnu.h>
@@ -20,6 +22,7 @@
 #include <string.h>
 #include "b2l_cpu_clock.h"
 #include "b2l_task_dump.h"
+#include "../../iokit/Kernel/arm/b2l_answer.h"
 void b2l_cpu_clock_measure(void){b2l_cpu_clock_report();}
 /* Scheduler ticks of all CPUs so far, for a load figure over an interval. */
 void b2l_cpu_load_sample(uint64_t*busy,uint64_t*idle)
@@ -123,6 +126,72 @@ static void b2l_cputop_report(void)
         used += snprintf(line + used, sizeof(line) - (size_t)used, " %s(%d)=%llu", top[i].name, top[i].pid, ns / 1000000);
     }
     b2l_early_trace("%s\n", line);
+}
+/*
+ * Round 141, for B2LFramebuffer.cpp (b2l_answer.h): what the processors did so
+ * far, for the program that draws iOS's own screens and the one that shows them.
+ * The times are up to date within the last entry of the kernel of each thread.
+ * It runs at every picture of the second after a finger left: the two tasks are
+ * kept, and looked for again only once they have ended.
+ */
+extern bool b2l_fb_answer_tell(struct b2l_answer *told);
+static task_t b2l_stack_find(const char *app, size_t size);
+static LCK_GRP_DECLARE(b2l_use_group, "b2l-use");
+static LCK_MTX_DECLARE(b2l_use_lock, &b2l_use_group);
+
+static task_t b2l_use_task(task_t *kept, const char *name, size_t size)
+{
+    if (*kept != TASK_NULL && !(*kept)->active) {
+        task_deallocate(*kept);
+        *kept = TASK_NULL;
+    }
+    if (*kept == TASK_NULL) *kept = b2l_stack_find(name, size);
+    return *kept;
+}
+
+void b2l_use_snapshot(struct b2l_use *out);
+void b2l_use_snapshot(struct b2l_use *out)
+{
+    static task_t ui_task, server_task;
+    uint64_t busy = 0, idle = 0;
+    memset(out, 0, sizeof(*out));
+    lck_mtx_lock(&b2l_use_lock);
+    task_t task = b2l_use_task(&server_task, "backboardd", sizeof("backboardd"));
+    if (task != TASK_NULL) {
+        struct recount_times_mach t = recount_task_times(task);
+        absolutetime_to_nanoseconds(t.rtm_user + t.rtm_system, &out->server);
+    }
+    task = b2l_use_task(&ui_task, "SpringBoard", sizeof("SpringBoard"));
+    if (task != TASK_NULL) {
+        struct recount_times_mach t = recount_task_times(task);
+        struct recount_usage usage[RECOUNT_CPU_KIND_COUNT];
+        uint64_t user = 0, system = 0;
+        thread_t thread;
+        memset(usage, 0, sizeof(usage));
+        absolutetime_to_nanoseconds(t.rtm_user + t.rtm_system, &out->ui);
+        out->faults = counter_load(&task->faults);
+        task_lock(task);
+        out->mach = task->syscalls_mach;        /* of the threads that ended */
+        out->bsd = task->syscalls_unix;
+        queue_iterate(&task->threads, thread, thread_t, task_threads) {
+            out->mach += thread->syscalls_mach;
+            out->bsd += thread->syscalls_unix;
+        }
+        if (!queue_empty(&task->threads)) recount_thread_perf_level_usage((thread_t)queue_first(&task->threads), usage);
+        task_unlock(task);
+        for (unsigned i = 0; i < RECOUNT_CPU_KIND_COUNT; i++) {
+            struct recount_times_mach part = recount_usage_times_mach(&usage[i]);
+            user += part.rtm_user;
+            system += part.rtm_system;
+            if (i < sizeof(out->main_kind) / sizeof(out->main_kind[0]))
+                absolutetime_to_nanoseconds(part.rtm_user + part.rtm_system, &out->main_kind[i]);
+        }
+        absolutetime_to_nanoseconds(user, &out->main_user);
+        absolutetime_to_nanoseconds(system, &out->main_system);
+    }
+    lck_mtx_unlock(&b2l_use_lock);
+    b2l_cpu_load_sample(&busy, &idle);
+    out->all = busy * (NSEC_PER_SEC / 100);     /* ticks of 10 ms */
 }
 /*
  * S10 port diagnostic: where backboardd's CPU time goes, and one app's
@@ -454,13 +523,18 @@ static bool b2l_stack_count(const uint64_t *f, unsigned depth, uint32_t ms)
  * in memory takes 1.2 to 2.3 s on this phone (boot 143), most of it inside the
  * app, and nothing else says where. Off, and with no thread, until it is asked
  * for; one app at a time, one that starts meanwhile is not followed.
+ * Round 141: launch NAME, the same of a program that runs already, for the next
+ * three seconds and every 4 ms: `stack` shows where a thread last entered the
+ * kernel, this where it is.
  *   B2L LAUNCH: NAME: N samples in T ms, W waiting; disk: R reads, K KB, D ms
  *   B2L STACK: ... as above, with t= the time each was first seen
  */
 #define B2L_LAUNCH_MS   3000u
 #define B2L_LAUNCH_STEP 10u
+#define B2L_LAUNCH_NOW_STEP 4u                  /* three seconds of these fit the table of stacks */
 static bool b2l_launch_on, b2l_launch_made;
 static uint32_t b2l_launch_busy;                /* 1: a name is there to follow */
+static bool b2l_launch_now;                     /* it runs already */
 static char b2l_launch_name[32];                /* the program's file name, cut as proc_name_address has it */
 
 static task_t b2l_launch_find(void)
@@ -512,7 +586,7 @@ static void b2l_launch_thread(void *arg __unused, wait_result_t result __unused)
                     if (!b2l_stack_count(f, depth, (uint32_t)ms)) lost++;
                 }
             }
-            delay_for_interval(B2L_LAUNCH_STEP, NSEC_PER_MSEC);
+            delay_for_interval(b2l_launch_now ? B2L_LAUNCH_NOW_STEP : B2L_LAUNCH_STEP, NSEC_PER_MSEC);
         }
         b2l_ufs_disk_perf(after);
         uint64_t ns = 0;
@@ -535,24 +609,39 @@ void b2l_launch_starts(const char *path)
     for (const char *c = path; *c; c++)
         if (*c == '/') name = c + 1;
     strlcpy(b2l_launch_name, name, sizeof(b2l_launch_name));
+    b2l_launch_now = false;
     __atomic_store_n(&b2l_launch_busy, 1, __ATOMIC_RELEASE);
 }
 
 /* The console's: 1 on, 0 off, -1 only to know. It says what it is now; the table is one, so not with b2l_stack=1. */
-int b2l_launch_set(int on);
-int b2l_launch_set(int on)
+static bool b2l_launch_make(void)
 {
     int stacks = 0;
     (void)PE_parse_boot_argn("b2l_stack", &stacks, sizeof(stacks));
-    if (on == 1 && !stacks && !b2l_launch_made) {
+    if (!stacks && !b2l_launch_made) {
         thread_t thread;
         if (kernel_thread_start(b2l_launch_thread, NULL, &thread) == KERN_SUCCESS) {
             thread_deallocate(thread);
             b2l_launch_made = true;
         }
     }
-    if (on >= 0) b2l_launch_on = on == 1 && b2l_launch_made;
+    return b2l_launch_made;
+}
+int b2l_launch_set(int on);
+int b2l_launch_set(int on)
+{
+    if (on >= 0) b2l_launch_on = on == 1 && b2l_launch_make();
     return b2l_launch_on;
+}
+/* The program of this name, from now on; false while another one is followed. */
+int b2l_launch_follow(const char *name);
+int b2l_launch_follow(const char *name)
+{
+    if (!b2l_launch_make() || __atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) != 0) return 0;
+    strlcpy(b2l_launch_name, name, sizeof(b2l_launch_name));
+    b2l_launch_now = true;
+    __atomic_store_n(&b2l_launch_busy, 1, __ATOMIC_RELEASE);
+    return 1;
 }
 
 static void b2l_stack_thread(void *arg __unused, wait_result_t result __unused)
@@ -681,6 +770,9 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             uint64_t pace[6];b2l_fb_pace_snapshot(pace);
             if(pace[4]>=500)b2l_early_trace("B2L FRAMES: while something moved (%llu ms): %llu.%llu pictures a second; %llu on time, %llu a refresh late, %llu two or three, %llu more\n",
                 pace[4],pace[5]/10,pace[5]%10,pace[0],pace[1],pace[2],pace[3]);
+            struct b2l_answer answer;
+            if(b2l_fb_answer_tell(&answer))b2l_early_trace("B2L ANSWER: the second after a finger left, %u times: the first picture after %llu ms, at worst %llu; the longest time without one under 42 ms %u times, under 100 %u, under 250 %u, more %u (at worst %llu ms)\n",
+                answer.looked,answer.first_sum/answer.looked/NSEC_PER_MSEC,answer.first_worst/NSEC_PER_MSEC,answer.classes[0],answer.classes[1],answer.classes[2],answer.classes[3],answer.hole_worst/NSEC_PER_MSEC);
             uint64_t flips[4];
             if(b2l_fb_flip_snapshot(flips)&&flips[0])b2l_early_trace("B2L FRAMES: %llu pictures shown whole, %llu never seen (the next one was ready first), %llu queued for a refresh; %llu refreshes of the panel\n",
                 flips[0]-(flips[1]<flips[0]?flips[1]:flips[0]),flips[1],flips[2],flips[3]);

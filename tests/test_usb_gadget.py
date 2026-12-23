@@ -107,6 +107,9 @@ unsigned b2l_touch_hz_set(int hz);
 unsigned b2l_touch_hz_set(int hz) { if (hz >= 0) touch = hz; return (unsigned)touch; }
 int b2l_launch_set(int on);
 int b2l_launch_set(int on) { if (on >= 0) launch = on; return launch; }
+static char followed[32];
+int b2l_launch_follow(const char *name);
+int b2l_launch_follow(const char *name) { if (followed[0]) return 0; snprintf(followed, sizeof(followed), "%s", name); return 1; }
 char b2l_metal_apps[160];                                       /* patch 0077's, in kern_sysctl.c */
 static int proc_pid(proc_t p) { return (int)(uintptr_t)p; }
 static int proc_ppid(proc_t p) { return p ? 1 : 0; }
@@ -498,8 +501,12 @@ int main(void)
 	assert(touch == 120);
 	type("touch raw\r");
 	assert(touch == 0 && said("as the panel's reports come"));
-	type("launch\r"); type("launch x\r");
-	assert(!launch && said("launch [on | off]"));
+	type("launch\r");
+	assert(!launch && said("not followed") && !followed[0]);
+	type("launch SpringBoard\r");
+	assert(!launch && !strcmp(followed, "SpringBoard") && said("launch: SpringBoard, for 3 s"));
+	type("launch x\r");
+	assert(!launch && !strcmp(followed, "SpringBoard") && said("one at a time, not x now"));
 	type("launch on\r");
 	assert(launch == 1 && said("followed for 3 s"));
 	type("launch off\r");

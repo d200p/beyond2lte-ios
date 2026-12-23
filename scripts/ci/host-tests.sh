@@ -57,6 +57,7 @@ python3 tests/test_haptics_announce.py
 python3 tests/test_torch_model.py
 python3 tests/test_power.py
 python3 tests/test-input-poll.py
+python3 tests/test-input-transfer.py
 python3 tests/test_exec_gpu_ui.py
 python3 tests/test_exec_devices.py
 python3 tests/test_hakios_dev.py
@@ -105,6 +106,8 @@ python3 tests/test_work_interval_turns.py
 python3 tests/test_orientation_start.py
 python3 tests/test_surface_layout.py
 python3 tests/test_pace.py
+python3 tests/test_answer.py
+python3 tests/test_kernel_checks.py
 python3 tests/test_flip.py
 python3 tests/test_framebuffer_swap.py
 python3 tests/test_touch_inset.py

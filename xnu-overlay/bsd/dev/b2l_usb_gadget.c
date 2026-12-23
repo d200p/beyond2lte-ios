@@ -1083,8 +1083,10 @@ console_library(const char *arg)
 	say("library: %s the apps that start from now on\n", b2l_kbd_is_ready() ? "in" : "not in");
 }
 
-/* launch [on | off]: what the apps that start from now on do in their first three seconds, in the log. Until the next boot. */
+/* launch [on | off]: what the apps that start from now on do in their first three seconds, in the log. Until the next boot.
+ * launch NAME: what this program, which runs already, does in the next three. */
 extern int b2l_launch_set(int on);      /* osfmk/arm64/b2l_persistent_log.c */
+extern int b2l_launch_follow(const char *name);
 
 static void
 console_launch(const char *arg)
@@ -1094,7 +1096,11 @@ console_launch(const char *arg)
 	if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
 		on = arg[1] == 'n';
 	} else if (*arg != 0) {
-		say("launch [on | off]\n");
+		if (b2l_launch_follow(arg)) {
+			say("launch: %s, for 3 s\n", arg);
+		} else {
+			say("launch: one at a time, not %s now (launch [on | off | NAME])\n", arg);
+		}
 		return;
 	}
 	say("launch: the apps that start are %s\n", b2l_launch_set(on) ? "followed for 3 s" : "not followed");
@@ -1114,7 +1120,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], launch [on|off], recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], launch [on|off|NAME], recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,

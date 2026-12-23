@@ -72,7 +72,7 @@ assert prepare.index('patches/0082-b2l-necp-platform-binaries.patch" \\\n') < pr
 assert prepare.count(NAME) == 1
 assert sorted(p.name for p in (ROOT / "patches").glob("*.patch") if p.name > NAME) == ["0084-b2l-device-interrupts.patch", "0085-b2l-video-codec.patch",
     "0086-b2l-vibration-motor.patch", "0087-b2l-sensor-hub.patch",
-    "0088-b2l-work-interval-turns.patch"]
+    "0088-b2l-work-interval-turns.patch", "0089-b2l-static-branch-cache.patch"]
 assert sorted(p.name for p in (ROOT / "patches").glob("*.patch") if "bsd/net/necp.c" in p.read_text()) == [
     "0082-b2l-necp-platform-binaries.patch", NAME]
 assert "python3 tests/test_necp_signing.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()

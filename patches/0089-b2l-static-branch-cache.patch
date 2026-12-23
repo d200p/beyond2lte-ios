@@ -1,0 +1,24 @@
+S10 port, round 141: an instruction written over is cleaned out of the data cache.
+
+static_if() is a branch that boot arguments turn into a nop, or back, before
+anything runs: the loader now asks for it (validation_disables, which takes a
+development kernel's checks out of its paths; docs/kernel-checks.md).  Apple's
+processors fetch instructions from where their stores go.  The ones here need
+the line cleaned to the point of unification first: without it a processor may
+go on fetching the old branch until the line happens to leave the cache, and a
+check be done at one place and not at the other it belongs with.
+
+--- a/osfmk/arm64/static_if.c
++++ b/osfmk/arm64/static_if.c
+@@ -65,6 +65,11 @@
+ 		asm volatile (""
+ 		     /* patch the instruction */
+                      "str     %w1, [%0]"     "\n\t"
++#if defined(B2L)
++		     /* the instruction cache is filled from beyond the data cache */
++                     "dc      cvau, %0"      "\n\t"
++                     "dsb     ish"           "\n\t"
++#endif /* defined(B2L) */
+ #if !__ARM_IC_NOALIAS_ICACHE__
+ 		     /* invalidate icache cacheline */
+                      "ic      ivau, %0"      "\n\t"

@@ -23,6 +23,7 @@
 #include "b2l_decon_dump.h"
 #include "b2l_flip.h"
 #include "b2l_pace.h"
+#include "b2l_answer.h"
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* S10 port: B2LMali draws the scaled frame onto the panel (see runCopy). */
@@ -47,6 +48,8 @@ extern "C" int b2l_mali_present_scaled(uint32_t source_id, uint32_t panel_id, ui
 #include <kern/thread_call.h>
 #include <sys/proc.h>
 #include <arm64/b2l_early.h>
+
+static IOSimpleLock *b2l_fb_answer_lock;        /* b2l_fb_answer_finger, below; made by start() */
 
 enum {
 	kB2LFBGetLayerDefaultSurface  = 3,
@@ -365,6 +368,9 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	fLock = IOLockAlloc();
+	if (b2l_fb_answer_lock == NULL) {
+		b2l_fb_answer_lock = IOSimpleLockAlloc();
+	}
 	fPanelLock = IOLockAlloc();
 	fRingLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
@@ -682,9 +688,90 @@ b2l_fb_copy_note(uint64_t elapsed)
     while (elapsed > maximum && !__atomic_compare_exchange_n(&b2l_fb_copy_max_abs,
         &maximum, elapsed, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 }
+/*
+ * Round 141 (b2l_answer.h): the second after the last finger left. The touch
+ * driver's thread says when, the swaps come on backboardd's; what the processors
+ * did is read outside the lock, at the finger and at each picture of that second.
+ */
+extern "C" void b2l_use_snapshot(struct b2l_use *out);  /* osfmk/arm64/b2l_persistent_log.c */
+static struct b2l_answer b2l_fb_answer;
+static struct b2l_use b2l_fb_answer_use;
+static uint32_t b2l_fb_answer_lines;
+
+static uint64_t
+b2l_fb_now_ns(void)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+extern "C" void
+b2l_fb_answer_finger(int down)
+{
+	struct b2l_use use = {};
+
+	if (b2l_fb_answer_lock == NULL) {
+		return;
+	}
+	if (!down) {
+		b2l_use_snapshot(&use);
+	}
+	const uint64_t now = b2l_fb_now_ns();
+	IOSimpleLockLock(b2l_fb_answer_lock);
+	b2l_answer_finger(&b2l_fb_answer, down, now);
+	b2l_fb_answer_use = use;
+	IOSimpleLockUnlock(b2l_fb_answer_lock);
+}
+
+static void
+b2l_fb_answer_picture(void)
+{
+	if (b2l_fb_answer_lock == NULL || __atomic_load_n(&b2l_fb_answer.from, __ATOMIC_RELAXED) == 0) {
+		return;
+	}
+	struct b2l_use use = {}, before;
+	uint64_t at = 0;
+
+	b2l_use_snapshot(&use);
+	const uint64_t now = b2l_fb_now_ns();
+	IOSimpleLockLock(b2l_fb_answer_lock);
+	const uint64_t hole = b2l_answer_picture(&b2l_fb_answer, now, &at);
+	before = b2l_fb_answer_use;
+	b2l_fb_answer_use = use;
+	IOSimpleLockUnlock(b2l_fb_answer_lock);
+	if (hole == 0 || __atomic_fetch_add(&b2l_fb_answer_lines, 1, __ATOMIC_RELAXED) >= B2L_ANSWER_LINES) {
+		return;
+	}
+	b2l_diag_record("B2L ANSWER: %llu ms without a picture, %llu ms after the finger left: SpringBoard's main thread %llu ms in the app "
+	    "and %llu in the kernel (fast cores %llu, the others %llu), %llu faults, %llu Mach calls, %llu others\n",
+	    hole / NSEC_PER_MSEC, at / NSEC_PER_MSEC, b2l_use_ms(before.main_user, use.main_user), b2l_use_ms(before.main_system, use.main_system),
+	    b2l_use_ms(before.main_kind[0], use.main_kind[0]), b2l_use_ms(before.main_kind[1], use.main_kind[1]), use.faults - before.faults, use.mach - before.mach, use.bsd - before.bsd);
+	b2l_diag_record("B2L ANSWER: meanwhile all of SpringBoard %llu ms, backboardd %llu, everything %llu\n",
+	    b2l_use_ms(before.ui, use.ui), b2l_use_ms(before.server, use.server), b2l_use_ms(before.all, use.all));
+}
+
+/* For the log's worker: false when no finger left since the last time. */
+extern "C" bool
+b2l_fb_answer_tell(struct b2l_answer *told)
+{
+	if (b2l_fb_answer_lock == NULL) {
+		return false;
+	}
+	const uint64_t now = b2l_fb_now_ns();
+	IOSimpleLockLock(b2l_fb_answer_lock);
+	if (b2l_fb_answer.from != 0 && now - b2l_fb_answer.from > B2L_ANSWER_WINDOW_NS) {
+		b2l_answer_close(&b2l_fb_answer);
+	}
+	b2l_answer_tell(&b2l_fb_answer, told);
+	IOSimpleLockUnlock(b2l_fb_answer_lock);
+	return told->looked != 0;
+}
+
 static void
 b2l_fb_swap_note(void)
 {
+	b2l_fb_answer_picture();
 	uint64_t now = mach_absolute_time(), last = __atomic_exchange_n(&b2l_fb_swap_last_abs, now, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&b2l_fb_swap_count, 1, __ATOMIC_RELAXED);
 	if (last && now > last) {

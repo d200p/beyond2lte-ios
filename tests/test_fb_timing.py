@@ -19,12 +19,32 @@ pre = r'''
 #include <thread>
 #include <cstdio>
 #include <cstring>
+#include <cstdarg>
 constexpr uint64_t NSEC_PER_SEC = 1000000000, NSEC_PER_MSEC = 1000000;
 #include "b2l_pace.h"
+#include "b2l_answer.h"
 static uint64_t now;
 static uint64_t mach_absolute_time() { return now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *ticks) { *ticks = ns; }
 static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
+struct IOSimpleLock { int held; };
+static void IOSimpleLockLock(IOSimpleLock *l) { assert(!l->held); l->held = 1; }
+static void IOSimpleLockUnlock(IOSimpleLock *l) { assert(l->held); l->held = 0; }
+static IOSimpleLock *b2l_fb_answer_lock;
+static IOSimpleLock answers;
+/* While a finger is waited for: 7 of 10 ms in the app, 2 in the kernel, on the fast cores but for the last tenth. */
+static unsigned snapshots, recorded;
+static char record[4][256];
+extern "C" void b2l_use_snapshot(struct b2l_use *u) {
+    assert(!answers.held); snapshots++;
+    *u = {}; u->main_user = now / 10 * 7; u->main_system = now / 10 * 2; u->main_kind[0] = now / 10 * 8; u->main_kind[1] = now / 10;
+    u->ui = now; u->server = now / 10; u->all = now * 2; u->faults = now / 1000000; u->mach = 3 * u->faults; u->bsd = 2 * u->faults;
+}
+__attribute__((format(printf, 1, 2))) static void b2l_diag_record(const char *f, ...) {
+    va_list a; va_start(a, f); assert(!answers.held);
+    const int n = vsnprintf(record[recorded++ % 4], sizeof(record[0]), f, a); va_end(a);
+    assert(n > 0 && n < 250);
+}
 '''
 post = r'''
 int main() {
@@ -43,6 +63,28 @@ int main() {
     for (auto &worker : workers) worker.join();
     b2l_fb_swap_snapshot(out);
     assert(out[0] == 2 && out[4] == 4001 && out[5] == 68040 && out[6] == 17);
+    /* round 141: nothing without a lock, nothing before a finger */
+    struct b2l_answer told;
+    b2l_fb_answer_finger(0); b2l_fb_swap_note();
+    assert(!snapshots && !b2l_fb_answer_tell(&told));
+    b2l_fb_answer_lock = &answers;
+    now = 100000000000; b2l_fb_swap_note(); assert(!snapshots);
+    b2l_fb_answer_finger(1); assert(!snapshots);
+    b2l_fb_answer_finger(0); assert(snapshots == 1);
+    now += 20000000; b2l_fb_swap_note(); now += 16000000; b2l_fb_swap_note(); assert(snapshots == 3 && !recorded);
+    now += 310000000; b2l_fb_swap_note();
+    assert(snapshots == 4 && recorded == 2);
+    assert(!strcmp(record[0], "B2L ANSWER: 310 ms without a picture, 36 ms after the finger left: SpringBoard's main thread 217 ms in the app "
+        "and 62 in the kernel (fast cores 248, the others 31), 310 faults, 930 Mach calls, 620 others\n"));
+    assert(!strcmp(record[1], "B2L ANSWER: meanwhile all of SpringBoard 310 ms, backboardd 31, everything 620\n"));
+    assert(!b2l_fb_answer_tell(&told));         /* its second is not over */
+    now += 700000000;
+    assert(b2l_fb_answer_tell(&told) && told.looked == 1 && told.classes[B2L_ANSWER_STUCK] == 1 && told.first_worst == 20000000);
+    b2l_fb_swap_note(); assert(snapshots == 4 && !b2l_fb_answer_tell(&told));
+    /* no more than so many lines a boot; the counts go on */
+    for (unsigned i = 0; i < 500; i++) { b2l_fb_answer_finger(0); now += 150000000; b2l_fb_swap_note(); }
+    assert(recorded == 2 * B2L_ANSWER_LINES);
+    b2l_fb_answer_finger(1); assert(b2l_fb_answer_tell(&told) && told.looked == 500 && told.classes[B2L_ANSWER_LONG] == 500);
     puts("Framebuffer timing: frame gaps and copy elapsed time stay separate, interval maxima reset, concurrent totals retained");
 }
 '''

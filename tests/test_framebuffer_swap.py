@@ -26,6 +26,13 @@ static void span_check(uintptr_t row,size_t a,size_t b,size_t n){
 #include "B2LBlit.h"
 #include "b2l_pace.h"
 #include "b2l_flip.h"
+#include "b2l_answer.h"
+/* no lock: how the screen answers a finger is not looked at here (tests/test_fb_timing.py does) */
+struct IOSimpleLock;
+static IOSimpleLock *b2l_fb_answer_lock;
+static void IOSimpleLockLock(IOSimpleLock *) { __builtin_trap(); }
+static void IOSimpleLockUnlock(IOSimpleLock *) { __builtin_trap(); }
+extern "C" void b2l_use_snapshot(struct b2l_use *) { __builtin_trap(); }
 #define NSEC_PER_MSEC 1000000ull
 #define B2L_FB_LAYERS 4
 #define B2L_FB_FORMAT_BGRA 0x42475241

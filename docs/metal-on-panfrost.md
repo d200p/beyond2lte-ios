@@ -1971,3 +1971,48 @@ main thread of each app that starts is looked at every 10 ms for 3 seconds, and
 the log says how often it was waiting, what the disk read meanwhile and its
 commonest call stacks, each with the time it was first seen ("B2L LAUNCH", "B2L
 STACK").
+
+### Round 141: touches, and half a second to the page of the widgets
+
+Written after boot 145 (build 134), where the user found the phone much smoother and
+reported a touch that seems to be skipped at times, a jerk at times in swipes and
+animations, and half a second from the swipe to the page of the widgets.
+
+**No touch was lost on the way.** 197 presses, 197 releases, 197 of each told to iOS.
+What there was:
+
+- The last byte of a touch event has the number of those still waiting in five
+  bits; six were read. The sixth says that the touch is the strongest one, so every
+  press and release looked like 32 more events, and 31 empty places were fetched: 7 ms
+  of the bus, 27,000 of 30,000 events read.
+- An event can be read about 1.5 ms before the interrupt line drops for it. Round 140
+  asked every 7 ms until the line was believed, met one event in five with the line
+  still high, and so never believed it: the finger was sampled by the driver's clock,
+  and the even steps were steps between uneven samples. With the line as it is the
+  model has 170 to 220 uneven frames in a thousand for boot 145, as many as without
+  the even steps, and 12 to 16 now (`tests/test_touch_pace.py`). A line that may be
+  alive is given 12 ms to drop; one that was high at event after event is asked every
+  7 ms; one that is low with nothing to read is not run after.
+- 25 reads in 15 minutes never began, 8 ms each. 3 ms now, and the next look asks
+  again; the controller is set up again only after 60 ms of failures. When the time
+  is over the FIFO is looked at once more: it may have gone to another thread.
+- A finger the controller takes for a palm or for a wet one is a finger, as on
+  Android. What touched the dark screen is thrown away when it lights up.
+- Without a finger down a believed line is looked at every 4 ms, or 8 at rest, half of
+  what a read took.
+
+**The half second is work.** Twelve swipes sampled with `stack SpringBoard`: once the
+finger has left, the main thread runs without a pause for 350 to 500 ms (the scenes of
+the widgets are told that they appear, views laid out, snapshots decoded), alone, on
+the big cores at 2080 MHz. That is their limit: Samsung's own table goes to 2340 MHz
+only with the two middle cores switched off, and to 2730 with one big core left. So
+what can go is what is not iOS's: the kernel's checks (`kernel-checks.md`). The
+interconnect's clock, which nobody here had asked for, is now asked for at Android's
+534 MHz, with the wait for one line of memory measured before and after.
+
+**B2L ANSWER.** The second after the last finger left is measured by itself: the first
+picture, the longest time without one, and for a hole of 100 ms or more what
+SpringBoard's main thread did in it (in the app, in the kernel, on which cores, page
+faults, system calls) and what the other programs did. `launch NAME` on the USB
+console looks at the main thread of a program that runs already, every 4 ms for 3
+seconds: `stack` shows where a thread last entered the kernel, this where it is.

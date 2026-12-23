@@ -24,6 +24,7 @@ extern "C" void b2l_power_request_recovery(void);
 extern "C" void b2l_hid_touch(int,int,int,int);
 extern "C" void b2l_native_cache_input_activity(void);
 extern "C" int b2l_fb_display_is_off(void);
+extern "C" void b2l_fb_answer_finger(int);       /* B2LFramebuffer.cpp: how the screen answers */
 extern "C" void b2l_cpu_touch_boost(void);      /* B2LMali.cpp: the CPUs up at once */
 /* Boot 62: with the display off the touch reads went on, 50 a second at about
  * 2 ms of polled bus each (9 % of a core), through 4.4 h of standby that cost 52 %
@@ -44,7 +45,7 @@ class B2LInput : public IOService {
     IOWorkLoop *loop;
     IOTimerEventSource *timer;
     volatile uint8_t *gpio,*i2c;
-    bool stable[4],candidate[4],touch,touchResting;
+    bool stable[4],candidate[4],touch,touchResting,told;
     unsigned debounce[4],failures,keyLogs,transferLogs,timeoutUS;
     unsigned initAttempts;
     bool initPending;
@@ -60,7 +61,7 @@ class B2LInput : public IOService {
     struct b2l_touch_line line;
     struct b2l_touch_pace pace;
     struct b2l_touch_kinds kinds;
-    uint64_t lastKeysUS;
+    uint64_t lastKeysUS,firstFailUS;
     static uint64_t uptimeUS(){uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
     uint8_t lastCommand;
     B2L_SEC_TS_TOUCHES touches;   /* round 136: every finger the panel tells of, not the first only */
@@ -91,10 +92,10 @@ class B2LInput : public IOService {
     bool message(uint8_t *buf,unsigned n,bool read){
         if(!buf||!n||n>256)return false;
         /* A loop count is not a time limit: MMIO, interrupts and scheduling
-         * also consume time. Preserve the probe budget and give a 31-record
-         * bulk the original 100 ms transport budget; small runtime transfers
-         * use 20 ms. Check the monotonic clock even while draining a FIFO. */
-        const unsigned budgetUS=(n>8 && timeoutUS<100000)?100000:timeoutUS;
+         * also consume time. b2l_touch_budget_us says how long. Once it is over
+         * there is one more look: the time may have gone to another thread, with
+         * the whole answer waiting in the FIFO (round 141). */
+        const unsigned budgetUS=b2l_touch_budget_us(timeoutUS,slowBus,n);
         const uint64_t begin=uptimeUS();
         w(0x48,r(0x48)&~(1u<<31));
         unsigned level=n<8?n:8;
@@ -105,9 +106,10 @@ class B2LInput : public IOService {
         w(0x24,r(0x24));w(0x20,0x80);
         w(0x44,(r(0x44)&~0x8003ffffu)|0x80020000u|(read?0x10000u:0)|n);
         unsigned at=0;
-        while(uptimeUS()-begin<budgetUS){
+        for(bool last=false;;){
             unsigned before=at;
-            while(at<n && uptimeUS()-begin<budgetUS){
+            last=uptimeUS()-begin>=budgetUS;
+            while(at<n){
                 uint32_t fifo=r(0x30);
                 if(read){
                     if(fifo&(1u<<24))break;
@@ -117,10 +119,10 @@ class B2LInput : public IOService {
                     w(0x34,buf[at++]);
                 }
             }
-            if(uptimeUS()-begin>=budgetUS)break;
             if(at==n && (r(0x24)&0x80) && (read||(r(0x30)&0x100))){
                 quiesce();noteTransfer(begin);return true;
             }
+            if(last)break;
             /* Do not stall between bytes already available in the FIFO. */
             if(at==before || at==n)IODelay(1);
         }
@@ -139,7 +141,7 @@ OSDefineMetaClassAndStructors(B2LInput,IOService);
 void B2LInput::initializeTouch(){
         ++initAttempts;
         if(initAttempts>=3)slowBus=true;
-        timeoutUS=100000;
+        timeoutUS=B2L_TOUCH_SETUP_US;
         uint8_t boot=0,integrity=0,device[5]={0};
         const char *stage="timing";
         /* Never touch PMIC state. The timing is Android's 400 kHz, and from the
@@ -164,7 +166,7 @@ void B2LInput::initializeTouch(){
                 }
             }
         }
-        timeoutUS=slowBus?20000:8000;   /* eight bytes take 0.3 ms at 400 kHz */
+        timeoutUS=slowBus?20000:B2L_TOUCH_SHORT_US;   /* eight bytes take 0.3 ms at 400 kHz */
         initPending=!touch && initAttempts<4 && r(0x60) && r(0x64);
         nextInitUS=uptimeUS()+1000000;
         b2l_diag_record("B2L TOUCH INIT: stage=%s ready=%d boot=0x%x integrity=0x%x id=%02x%02x%02x%02x%02x attempt=%u retry_pending=%d\n",
@@ -186,7 +188,7 @@ bool B2LInput::start(IOService *provider){
     if(i2cDesc)i2cMap=i2cDesc->map(kIOMapInhibitCache);
     if(i2cMap){
         i2c=(volatile uint8_t*)i2cMap->getVirtualAddress();
-        timeoutUS=100000; /* same bounded probe budget as the touch branch */
+        timeoutUS=B2L_TOUCH_SETUP_US; /* same bounded probe budget as the touch branch */
         bootTiming[0]=r(0x60);bootTiming[1]=r(0x64);bootTiming[2]=r(0x68);
         b2l_touch_fast_timing(bootTiming,fastTiming);
         int fastBus=1;PE_parse_boot_argn("b2l_touch_fast",&fastBus,sizeof(fastBus));
@@ -243,22 +245,26 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
         s->touchResting=true;
         /* no finger left down while the reads stop */
         s->liftAll();
-    }else if(!displayOff)s->touchResting=false;
+    }else if(!displayOff && s->touchResting){
+        s->touchResting=false;
+        /* What touched the dark screen waits in the controller, up to 32 events: it was meant for nobody. */
+        uint8_t clear=0x62;
+        if(s->touch && !s->writeCommand(&clear,1))++s->transferFailures;
+    }
     const bool pending=!(*(volatile uint32_t*)(s->gpio+0x24)&1u);
     if(!b2l_touch_pace_any(&s->pace)&&s->pace.hz!=b2l_touch_hz_set(-1)){
         s->pace.hz=b2l_touch_hz_set(-1);
         b2l_diag_record(s->pace.hz?"B2L TOUCH: a moving finger is told %u times a second, where it was 5 ms before\n":
             "B2L TOUCH: a moving finger is told as the panel's reports come (%u)\n",s->pace.hz);
     }
-    /* a line that is not believed tells nothing: then the controller is asked, no more often than before */
-    const bool ask=!s->pace.hz||b2l_touch_line_believed(&s->line)||begin-s->line.last_read_us>=7000;
-    if(s->touch && !displayOff && ask && b2l_touch_line_read(&s->line,pending,begin)){
+    if(s->touch && !displayOff && b2l_touch_line_read(&s->line,pending,s->pace.hz!=0,begin)){
         /* Same bounded READ_ONE / READ_ALL sequence as B2LTouchDxe. Read
          * up to 32 FIFO records per tick instead of four individual commands.
          * Deliver the first event before the bulk read so a failed bulk read
          * cannot silently swallow a valid press/release already consumed. */
         uint8_t events[32][B2L_SEC_TS_EVENT_SIZE]={{0}};
         bool ok=s->command(0x60,events[0],B2L_SEC_TS_EVENT_SIZE);
+        if(ok && pending && !events[0][0])b2l_touch_line_nothing(&s->line);
         if(ok && events[0][0]){
             ++s->eventCount;s->lastEventUS=begin;
             b2l_touch_line_event(&s->line,pending);
@@ -297,35 +303,38 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
         }
         if(!ok)++s->transferFailures;
         if(ok)s->failures=0;
-        else if(++s->failures>=3){
+        else if(!s->failures++)s->firstFailUS=begin;
+        if(!ok && b2l_touch_give_up(s->failures,s->firstFailUS,uptimeUS())){
             /* Started again a second later, at the firmware's timing: before
              * round 124 the touch stayed off until the next boot. */
             s->touch=false;s->quiesce();
             s->liftAll();
-            b2l_diag_record("B2L INPUT: 3 touch transfers failed in a row at %s: set up again in a second\n",
-                s->slowBus?"the firmware's timing":"400 kHz");
+            b2l_diag_record("B2L INPUT: %u touch transfers failed in a row at %s: set up again in a second\n",
+                s->failures,s->slowBus?"the firmware's timing":"400 kHz");
             s->slowBus=true;s->failures=0;s->initAttempts=0;s->initPending=true;s->nextInitUS=begin+1000000;
         }
     }
     if(!displayOff)b2l_touch_pace_step(&s->pace,uptimeUS(),b2l_hid_touch);
+    const bool down=b2l_touch_pace_any(&s->pace);
+    if(down!=s->told){s->told=down;b2l_fb_answer_finger(down);}
     uint64_t end=uptimeUS(),work=end-begin;
     if(work>s->maxPollWorkUS)s->maxPollWorkUS=work;
     /* Boot 92: every 10 s while touched, every 2 minutes at rest (12 % of a
      * 9-hour log was this line with nothing changed). */
     if(end-s->lastDiagnostic>=(s->updateCount!=s->lastDiagnosticUpdates?10000000ULL:120000000ULL)){
         s->lastDiagnostic=end;s->lastDiagnosticUpdates=s->updateCount;
-        b2l_diag_record("B2L INPUT PERF: sec=%llu polls=%llu wire=%llu updates=%llu bulk=%llu max_pending=%u transfer_failures=%llu max_gap_us=%llu max_work_us=%llu max_transfer_us=%llu bus_us=%llu enabled=%d init_attempts=%u init_pending=%d slow_bus=%d line low=%u high=%u skipped=%llu\n",
+        b2l_diag_record("B2L INPUT PERF: sec=%llu polls=%llu wire=%llu updates=%llu bulk=%llu max_pending=%u transfer_failures=%llu max_gap_us=%llu max_work_us=%llu max_transfer_us=%llu bus_us=%llu enabled=%d init_attempts=%u init_pending=%d slow_bus=%d line low=%u high=%u empty=%u skipped=%llu\n",
             end/1000000,s->pollCount,s->eventCount,s->updateCount,s->bulkCount,
             s->maxPending,s->transferFailures,s->maxPollGapUS,s->maxPollWorkUS,
             s->maxTransferUS,s->transferTimeUS,s->touch,s->initAttempts,s->initPending,s->slowBus,
-            s->line.low,s->line.high,s->line.skipped);
+            s->line.low,s->line.high,s->line.empty,s->line.skipped);
         if(s->pace.told)b2l_diag_record("B2L INPUT PERF: iOS told %llu times (%u a second at most); of the panel's events %u presses %u moves %u releases %u without an action %u status %u gesture %u other %u empty\n",
             s->pace.told,s->pace.hz,s->kinds.n[B2L_TOUCH_KIND_PRESS],s->kinds.n[B2L_TOUCH_KIND_MOVE],s->kinds.n[B2L_TOUCH_KIND_RELEASE],
             s->kinds.n[B2L_TOUCH_KIND_NONE],s->kinds.n[B2L_TOUCH_KIND_STATUS],s->kinds.n[B2L_TOUCH_KIND_GESTURE],s->kinds.n[B2L_TOUCH_KIND_OTHER],s->kinds.n[B2L_TOUCH_KIND_EMPTY]);
         s->maxPending=0;s->maxPollGapUS=0;s->maxPollWorkUS=0;s->maxTransferUS=0;
     }
     if(!displayOff&&s->touch&&s->pace.hz&&b2l_touch_pace_any(&s->pace))sender->setTimeoutUS(b2l_touch_pace_wait(&s->pace,end));
-    else sender->setTimeoutMS(displayOff?B2L_INPUT_STANDBY_MS:b2l_touch_poll_ms(B2LSecTsTouchesDown(&s->touches)!=0,s->lastEventUS,begin));
+    else sender->setTimeoutMS(displayOff?B2L_INPUT_STANDBY_MS:b2l_touch_poll_ms(&s->line,B2LSecTsTouchesDown(&s->touches)!=0,s->lastEventUS,begin));
 }
 void B2LInput::stop(IOService *p){if(timer)timer->cancelTimeout();if(i2c)quiesce();IOService::stop(p);}
 void B2LInput::free(){

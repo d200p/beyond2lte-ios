@@ -406,6 +406,14 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * preemption-disabled measurements are off, as in release
                  * kernels; boot 30 showed them on every context switch. */
                 "interrupt-masked-debug-mode=0 sched_preemption_disable_debug_mode=0 "
+                /* Round 141: and the checks Apple's own switch takes out of a
+                 * development kernel (docs/kernel-checks.md): a page's whole list
+                 * of mappings walked at every unmap, half of the pages an app
+                 * frees zeroed, a backtrace for every hold of a process, the
+                 * compressor's checksums, the log of device accesses, and the
+                 * assertions. 0x31564 keeps the assertions, for a build that
+                 * brings up something new. */
+                "validation_disables=0x31d64 "
                 /* Rebuild MobileGestalt's cache once (the old one is kept), so
                  * what the device tree now says (round 127: the Bluetooth
                  * address, the flash, the cameras) is read. */

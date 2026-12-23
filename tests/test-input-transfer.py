@@ -12,6 +12,9 @@ pre=r'''
 #include <vector>
 #include <array>
 #include <cstdio>
+extern "C" {
+#include "b2l_touch_bus.h"
+}
 static uint64_t tick=1,ioCost=1,delayCost=1,delays=0;
 static void IODelay(unsigned us){tick+=us+delayCost;++delays;}
 struct B2LInput{
@@ -19,7 +22,7 @@ struct B2LInput{
  uint64_t transferTimeUS=0,maxTransferUS=0,failedElapsed=0;
  unsigned failedBudget=0,failedAt=0;
  uint8_t lastCommand=0x60;
- bool run=false,reading=false,stuckDone=false,empty=false,full=false;
+ bool slowBus=true,run=false,reading=false,stuckDone=false,empty=false,full=false;
  unsigned length=0,at=0,completionDelay=0,byteInterval=0;
  uint64_t runAt=0;
  std::vector<uint8_t> bytes;
@@ -68,6 +71,18 @@ int main(){
  {resetTime();delayCost=750000;B2LInput s;s.empty=true;uint8_t out[8]={};
   assert(!s.message(out,8,true)&&delays==1&&s.failedAt==0&&s.resetCount==1);
  }
+ // Round 141: the thread was put aside for 750 ms and the answer came meanwhile: it is taken, late, and nothing failed.
+ {resetTime();delayCost=750000;B2LInput s;s.byteInterval=100;s.bytes={1,2,3,4,5,6,7,8};uint8_t out[8]={};
+  assert(s.message(out,8,true)&&delays==1&&out[7]==8&&s.at==8&&!s.failCount&&!s.resetCount);
+ }
+ // At 400 kHz: 3 ms for a short transfer, and 50 us more a byte for a long one, which needs 23.
+ {resetTime();B2LInput s;s.slowBus=false;s.timeoutUS=B2L_TOUCH_SHORT_US;s.empty=true;uint8_t out[248]={};
+  assert(!s.message(out,8,true)&&s.failedBudget==3000&&s.failedElapsed<3020);
+  assert(!s.message(out,248,true)&&s.failedBudget==15400&&s.failedElapsed<15420);
+ }
+ {resetTime();B2LInput s;s.slowBus=false;s.timeoutUS=B2L_TOUCH_SHORT_US;s.byteInterval=23;s.bytes.resize(248,0x37);uint8_t out[248]={};
+  assert(s.message(out,248,true)&&s.at==248&&s.maxTransferUS<6500);
+ }
  // A slow but valid 248-byte bulk (~50ms) retains the 100ms transport budget.
  {resetTime();B2LInput s;s.byteInterval=200;s.bytes.resize(248,0x37);uint8_t out[248]={};
   assert(s.message(out,248,true)&&s.at==248&&s.maxTransferUS>=49600&&s.maxTransferUS<100000);
@@ -101,5 +116,5 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-i2c-transfer-') as td:
  p=Path(td);(p/'test.cpp').write_text(pre+body+post)
- subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(root/'xnu-overlay/iokit/Kernel/arm'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

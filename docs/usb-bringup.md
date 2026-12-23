@@ -69,7 +69,8 @@ program), `metal NAME,...` (who else sees the Metal device), `sysctl NAME` (read
 `usb [restart | drop MS | watch on|off]`, `library on|off` (our library in the apps that
 start from now on), `flip [one|newest|queue]` and `touch [raw|HZ]` (round 140's
 two changes to how motion looks, to compare them by eye), `launch on|off` (what
-each app that starts does in its first three seconds, in the log), `metal -NAME`
+each app that starts does in its first three seconds, in the log) and `launch NAME`
+(what a program that runs already does in the next three), `metal -NAME`
 (one program is not shown the Metal device), `recovery` (syncs the log and
 restarts into TWRP). It cannot write files or signal processes, and sets
 nothing but these switches, which the next boot forgets.

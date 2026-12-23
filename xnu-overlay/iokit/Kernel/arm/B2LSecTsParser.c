@@ -8,7 +8,14 @@
 #define SEC_TS_TOUCHTYPE_NORMAL  0
 #define SEC_TS_TOUCHTYPE_GLOVE   3
 #define SEC_TS_TOUCHTYPE_STYLUS  4
+#define SEC_TS_TOUCHTYPE_PALM    5
+#define SEC_TS_TOUCHTYPE_WET     6
 
+/*
+ * The controller's own guess at what touches it. Round 141: a finger it takes
+ * for a palm or for a wet one is a finger too, as it is for Android on this
+ * phone; its press was dropped, and with it the whole touch.
+ */
 static int
 IsPointerTouchType (
   B2L_U8  TouchType
@@ -16,7 +23,9 @@ IsPointerTouchType (
 {
   return (TouchType == SEC_TS_TOUCHTYPE_NORMAL) ||
          (TouchType == SEC_TS_TOUCHTYPE_GLOVE)  ||
-         (TouchType == SEC_TS_TOUCHTYPE_STYLUS);
+         (TouchType == SEC_TS_TOUCHTYPE_STYLUS) ||
+         (TouchType == SEC_TS_TOUCHTYPE_PALM)   ||
+         (TouchType == SEC_TS_TOUCHTYPE_WET);
 }
 
 B2L_SEC_TS_PARSE_RESULT
@@ -100,7 +109,13 @@ B2LSecTsRemainingEvents (
     return 0;
   }
 
-  return Event[7] & 0x3F;
+  /*
+   * Five bits. The sixth says that this touch is the strongest one, and two
+   * more hold a part of its type: read as part of the count it was 32 events
+   * more than there were, and 31 empty places were fetched, 7 ms of the bus,
+   * at every press and release (boots 143 and 145).
+   */
+  return Event[7] & 0x1F;
 }
 
 B2L_SEC_TS_PARSE_RESULT

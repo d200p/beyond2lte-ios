@@ -267,6 +267,12 @@ b2l_bo_va_page(uint64_t va)
 #define B2L_CPU_BIG_FIRST_C    80              /* the big sensor: that cluster steps down from here */
 #define B2L_CPU_BIG_PER_C      4               /* and one more step for each of these */
 #define B2L_MIF_KHZ            2093000         /* Android's boot memory clock; 0 leaves it */
+/*
+ * Round 141: the clock of the interconnect between the processors and the memory.
+ * Nobody here ever asked for one. Android's device tree starts it at 534 MHz, its
+ * highest (the others: 100, 200, 267, 400); 0 leaves what the boot chain left.
+ */
+#define B2L_INT_KHZ            534000
 #define B2L_MIF_STANDBY_KHZ    421000          /* display off: the MIF table's lowest (421..2093 MHz; was 546) */
 /* S10: on again (build 41). Builds 36-40 kept the memory clock up while the
  * panel slept and the stripes stayed: they were S-Boot's self mask losing its
@@ -1399,6 +1405,36 @@ b2l_copy_bandwidth(void *from, void *to)
 }
 
 /*
+ * Nanoseconds a processor waits for one line of memory: a walk through 8 MiB where
+ * each line says which is next (x to 4213x + 2531 modulo their number goes through
+ * all of them), so nothing is fetched ahead. A copy is measured in how much, and
+ * programs that follow pointers, as iOS's do, wait for this instead. The best of three.
+ */
+static uint64_t
+b2l_load_latency(void *buffer)
+{
+	const uint32_t lines = B2L_MIF_TEST_BYTES / 64, steps = lines / 2;
+	volatile uint32_t *word = (volatile uint32_t *)buffer;
+	uint64_t best = ~0ull;
+
+	static_assert((B2L_MIF_TEST_BYTES / 64 & (B2L_MIF_TEST_BYTES / 64 - 1)) == 0, "the walk needs a power of two");
+	for (uint32_t i = 0; i < lines; i++) {
+		word[i * 16] = (i * 4213u + 2531u) & (lines - 1);
+	}
+	for (int run = 0; run < 3; run++) {
+		uint32_t at = (uint32_t)run * (lines / 3);
+		const uint64_t began = mach_absolute_time();
+		for (uint32_t i = 0; i < steps; i++) {
+			at = word[at * 16];
+		}
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		best = ns < best ? ns : best;
+	}
+	return (best + steps / 2) / steps;
+}
+
+/*
  * The memory clock: measure a copy, ask ACPM for Android's boot rate, measure
  * again. The two figures say whether the request did anything, since a rate read
  * returns 0. The display copy ran at about 5 GB/s in 0144, far under LPDDR4X.
@@ -1420,7 +1456,7 @@ B2LMali::memoryClock()
 	}
 	memset(from, 0x5a, B2L_MIF_TEST_BYTES);
 	uint64_t before = b2l_copy_bandwidth(from, to);
-	b2l_diag_record("B2L ACPM: copy %llu MB/s before, asking mif %d kHz\n", before >> 20, khz);
+	b2l_diag_record("B2L ACPM: copy %llu MB/s and %llu ns a load before, asking mif %d kHz\n", before >> 20, b2l_load_latency(to), khz);
 	IOSleep(B2L_GPU_LOG_DRAIN_MS);
 	lockRuntime();
 	int answered = acpmReady && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, (uint32_t)khz);
@@ -1429,7 +1465,17 @@ B2LMali::memoryClock()
 	}
 	IOLockUnlock(runtimeLock);
 	uint64_t after = b2l_copy_bandwidth(from, to);
-	b2l_diag_record("B2L ACPM: mif reply=%d, copy %llu MB/s after\n", answered, after >> 20);
+	b2l_diag_record("B2L ACPM: mif reply=%d, copy %llu MB/s and %llu ns a load after\n", answered, after >> 20, b2l_load_latency(to));
+	khz = B2L_INT_KHZ;
+	PE_parse_boot_argn("b2l_int_khz", &khz, sizeof(khz));
+	if (khz > 0) {
+		lockRuntime();
+		answered = acpmReady && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_INT, (uint32_t)khz);
+		IOLockUnlock(runtimeLock);
+		after = b2l_copy_bandwidth(from, to);
+		b2l_diag_record("B2L ACPM: int %d kHz reply=%d, copy %llu MB/s and %llu ns a load after\n", khz, answered, after >> 20,
+		    b2l_load_latency(to));
+	}
 	IOFree(from, B2L_MIF_TEST_BYTES);
 	IOFree(to, B2L_MIF_TEST_BYTES);
 }

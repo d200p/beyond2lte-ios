@@ -12,6 +12,9 @@ pre=r'''
 #include <vector>
 #include <initializer_list>
 #include <cstdarg>
+extern "C" {
+#include "b2l_touch_bus.h"
+}
 static uint64_t tick=123;
 void b2l_diag_record(const char*,...){}
 struct Op {bool write;unsigned cmd;std::vector<uint8_t> bytes;bool ok;};
@@ -38,20 +41,20 @@ post=r'''
 int main(){
  // A failed startup probe becomes eligible one second later, then real setup succeeds.
  {B2LInput s;s.ops={{false,0x22,{0,0,0,0,0},false}};s.initializeTouch();
-  assert(!s.touch&&s.initPending&&s.initAttempts==1&&s.next==1&&s.timeoutUS==8000);
+  assert(!s.touch&&s.initPending&&s.initAttempts==1&&s.next==1&&s.timeoutUS==3000);
   assert(s.nextInitUS==tick+1000000&&s.quiesced==1);
   tick=s.nextInitUS;s.good();s.initializeTouch();
-  assert(s.touch&&!s.initPending&&s.initAttempts==2&&s.next==6&&s.timeoutUS==8000&&s.quiesced==2);}
+  assert(s.touch&&!s.initPending&&s.initAttempts==2&&s.next==6&&s.timeoutUS==3000&&s.quiesced==2);}
  // Four failed attempts stop further scheduling; no unbounded retry loop.
  {B2LInput s;for(unsigned i=1;i<=4;++i){s.next=0;s.ops={{false,0x22,{0,0,0,0,0},false}};
   s.initializeTouch();assert(s.initAttempts==i&&!s.touch&&s.initPending==(i<4));
   /* the last two at the timing the firmware left */
-  assert(s.slowBus==(i>=3)&&s.timeoutUS==(i>=3?20000u:8000u));tick=s.nextInitUS;}}
+  assert(s.slowBus==(i>=3)&&s.timeoutUS==(i>=3?20000u:3000u));tick=s.nextInitUS;}}
  // Missing inherited timing never touches sensor and never schedules another attempt.
- {B2LInput s;s.timing=false;s.initializeTouch();assert(!s.touch&&!s.initPending&&s.next==0&&s.timeoutUS==8000);}
+ {B2LInput s;s.timing=false;s.initializeTouch();assert(!s.touch&&!s.initPending&&s.next==0&&s.timeoutUS==3000);}
  // Every read/write failure aborts setup and cannot report ready.
  for(unsigned fail=0;fail<6;++fail){B2LInput s;s.good();s.ops[fail].ok=false;s.initializeTouch();
-  assert(!s.touch&&s.initPending&&s.next==fail+1&&s.timeoutUS==8000);}
+  assert(!s.touch&&s.initPending&&s.next==fail+1&&s.timeoutUS==3000);}
  // Valid bus reads with wrong integrity or boot status must not enable sensing.
  for(unsigned which=0;which<2;++which){B2LInput s;s.good();s.ops[which?2:1].bytes[0]=0;
   s.initializeTouch();assert(!s.touch&&s.initPending&&s.next==3);}
@@ -59,6 +62,6 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-input-init-') as td:
  p=Path(td);(p/'test.cpp').write_text(pre+body+post)
- subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(root/'xnu-overlay/iokit/Kernel/arm'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
 print('actual initializeTouch: retry deadline, recovery, four-attempt cap, missing timings, read/write/integrity/boot failures PASS')
