@@ -18,6 +18,7 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include "b2l_amfi.h"
+#include "b2l_data_volume.h"
 extern vnode_t rootvnode;
 #endif
 static const char manifest_path[]="/private/var/keybags/persona.kb";
@@ -31,7 +32,7 @@ static const char initial_manifest[]=
     "<key>UserPersonaDictionary</key><dict/>"
     "</dict></plist>\n";
 static bool root_type(vnode_t vp,enum vtype type)
-{return vp&&vnode_vtype(vp)==type&&vnode_mount(vp)==vnode_mount(rootvnode);}
+{return vp&&vnode_vtype(vp)==type&&b2l_on_system_volumes(vp);}
 static void lookup_done(struct nameidata *nd)
 {
     nameidone(nd);

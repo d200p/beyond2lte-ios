@@ -28,7 +28,8 @@ static uint64_t tick=1;
 static std::vector<std::tuple<int,int,int,int>> delivered;
 static unsigned activity_hints;
 void b2l_native_cache_input_activity(){activity_hints++;}
-void b2l_hid_key(int,int){}
+static std::vector<int> keys;
+void b2l_hid_key(int k,int d){keys.push_back(k*2+d);}
 static unsigned boosts;
 void b2l_cpu_touch_boost(){boosts++;}
 static unsigned recovery_requests;
@@ -41,7 +42,8 @@ static std::vector<int> fingers;
 extern "C" void b2l_fb_answer_finger(int down){fingers.push_back(down);}
 static int display_off;
 int b2l_fb_display_is_off(){return display_off;}
-#define B2L_INPUT_STANDBY_MS 100
+#define B2L_INPUT_STANDBY_MS 30
+#define B2L_INPUT_SETTLE_MS 8
 void IOLog(const char*,...){}
 void b2l_diag_record(const char*,...){}
 using Event=std::array<uint8_t,8>;
@@ -142,14 +144,26 @@ int main(){
  // Diagnostics expose scheduling gaps without changing GPIO debounce cadence.
  {B2LInput s;s.add(0x60,{Event{}});B2LInput::poll(&s,&timer);tick+=75000;
   s.add(0x60,{Event{}});B2LInput::poll(&s,&timer);assert(s.maxPollGapUS>=75000&&s.maxPollWorkUS&&timer.ms==16);}
- // Display off: no touch reads, the keys every 100 ms, one release so no finger stays down;
+ // Display off: no touch reads, the keys every 30 ms, one release so no finger stays down;
  // back on, reads and the 20 ms cadence return.
  {B2LInput s;delivered.clear();display_off=1;B2LInput::poll(&s,&timer);
-  assert(s.next==0&&timer.ms==100&&delivered.size()==1&&std::get<1>(delivered[0])==0&&s.touchResting);
-  B2LInput::poll(&s,&timer);assert(s.next==0&&delivered.size()==1&&timer.ms==100);
+  assert(s.next==0&&timer.ms==30&&delivered.size()==1&&std::get<1>(delivered[0])==0&&s.touchResting);
+  B2LInput::poll(&s,&timer);assert(s.next==0&&delivered.size()==1&&timer.ms==30);
   display_off=0;s.add(0x60,{Event{}});B2LInput::poll(&s,&timer);assert(s.next==1&&timer.ms==16&&!s.touchResting);
   // what touched the dark screen is thrown away, once
   assert(s.clears==1);s.add(0x60,{Event{}});B2LInput::poll(&s,&timer);assert(s.clears==1);}
+ // Round 142, the screen dark: a press of the power key of 50 ms, whenever it falls between two looks, is one press and
+ // one release (at 100 ms a look most were none, and the key had to be pressed twice); a spike of 5 ms is none.
+ for(unsigned phase=0;phase<60000;phase+=1000){
+  B2LInput s;display_off=1;tick=50000000;keys.clear();B2LInput::poll(&s,&timer);assert(timer.ms==30);
+  uint32_t*pin=(uint32_t*)(s.backing+0x44);const uint64_t from=tick+100000+phase;unsigned looks=0;
+  while(tick<from+300000){tick+=timer.ms*1000;++looks;
+   const bool down=(tick>=from&&tick<from+50000)||(tick>=from+200000&&tick<from+205000);
+   if(down)*pin&=~(1u<<4);else *pin|=1u<<4;
+   B2LInput::poll(&s,&timer);}
+  assert(keys.size()==2&&keys[0]==1&&keys[1]==0&&!s.next&&looks<22);
+  display_off=0;
+ }
  // A moving finger: 8 ms, and the CPUs told at each event; 16 ms a second after the last one.
  {B2LInput s;unsigned before=boosts;s.add(0x60,{event(1,10,20,0)});B2LInput::poll(&s,&timer);assert(timer.ms==8&&boosts==before+1);
   s.add(0x60,{event(3,10,20,0)});B2LInput::poll(&s,&timer);assert(timer.ms==8&&boosts==before+2);
@@ -220,7 +234,7 @@ int main(){
   unsigned looks=0;while(!s.stable[0]){tick+=1000;B2LInput::poll(&s,&timer);assert(++looks<40);}
   assert(looks>=7);
   // the display goes off: the finger is lifted once
-  delivered.clear();display_off=1;B2LInput::poll(&s,&timer);assert(delivered.size()==1&&is(0,0,0,5,5)&&timer.ms==100);display_off=0;
+  delivered.clear();display_off=1;B2LInput::poll(&s,&timer);assert(delivered.size()==1&&is(0,0,0,5,5)&&timer.ms==30);display_off=0;
   // back to the reports as they come, once no finger is down
   hz=0;s.pin(false);s.add(0x60,{event(1,7,7,0)});B2LInput::poll(&s,&timer);assert(s.pace.hz==0);
   s.add(0x60,{event(2,9,9,0)});B2LInput::poll(&s,&timer);assert(is(delivered.size()-1,0,1,9,9)&&timer.ms==4);

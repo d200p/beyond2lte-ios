@@ -2016,3 +2016,45 @@ SpringBoard's main thread did in it (in the app, in the kernel, on which cores, 
 faults, system calls) and what the other programs did. `launch NAME` on the USB
 console looks at the main thread of a program that runs already, every 4 ms for 3
 seconds: `stack` shows where a thread last entered the kernel, this where it is.
+
+### Round 142: the black wallpapers
+
+The lock screen has been black since the first build. Five causes, one behind the other:
+
+- The default wallpaper asks `supportsTextureSampleCount:2`, was told no, and drew nothing. Panfrost has 4, 8 and 16
+  samples here, not 2: two are said yes to and drawn with four, and the texture still answers two.
+- The astronomy wallpapers' `Space.metallib` is no metallib: a Mach-O compiled for Apple's GPU, refused as "not a
+  metallib". The readable shaders are whole in its section `__metallib`, and are taken from there, alone or in a fat file
+  that has no AIR64 slice.
+- `air.sincos` (Metal's `sincos(x, cosval)`) was not translated, and a module with it was refused whole: the flower
+  wallpapers, and 35 functions of the frameworks.
+- Choosing another wallpaper exchanges two folders in one step, which HFS+ cannot do: `apfs-data-volume.md`.
+- The picture of a wallpaper that is kept and shown again is an ASTC file already in the GPU's order of blocks, and comes
+  to the compositor through `newTextureWithBytesNoCopy:length:descriptor:deallocator:`. Its length, in whole pages, was
+  shared out over the lines of the picture instead of its rows of blocks: 1179x2556 in 8x8 blocks has 320 rows of 2368
+  bytes and was read in steps of 301.
+
+All 124 functions of iOS 26's four wallpaper libraries are read, and call nothing that is not translated. What they look
+like on the panel is not known yet, and iOS 27 has one library more (`Celosia.metallib`).
+
+**Texture memory.** iOS asks the device for the GPU's order of blocks (`newTextureLayoutWithDescriptor:
+isHeapOrBufferBacked:`) and was told nothing. It now gets an object that puts blocks in and takes them out, and whose
+order is the plainest: row after row, level after level. A program that is shown no device (PosterBoard, SpringBoard)
+finds nobody to ask, stores the blocks as they are and leaves the file's mark at zero; the object's mark is zero too, so
+either reads what the other wrote, and the files already on the phone stay good. HDR ASTC and anything but one plain 2D
+picture get no object. Left open: such a file drawn by the processor, in a program with no device, cannot be turned back
+and comes out in one flat colour.
+
+### Round 142: where the half second of the widgets goes
+
+`B2L ANSWER` says how long the picture stood still after a swipe, not who was working. The kernel now looks by itself:
+when the last finger leaves and the picture then stays the same for 50 ms, SpringBoard's main thread is sampled every
+4 ms until it moves, and with 20 samples or more the log has `B2L ANSWER STACKS: N samples while the picture stood still,
+W waiting` and up to twelve `B2L STACK:` lines (`w=` how many of them were waiting). At most 16 times a boot, never
+with `b2l_stack=1`.
+
+### Round 142: the power key
+
+With the display off the keys were looked at every 100 ms, and a press counts when two looks agree: a short one fell
+between them, and had to be repeated. Now every 30 ms, and 8 ms after a look that found something changing. In the test
+a press of 50 ms counts once wherever it falls, and a spike of 5 ms never.

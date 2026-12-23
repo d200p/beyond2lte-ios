@@ -28,9 +28,13 @@ extern "C" void b2l_fb_answer_finger(int);       /* B2LFramebuffer.cpp: how the 
 extern "C" void b2l_cpu_touch_boost(void);      /* B2LMali.cpp: the CPUs up at once */
 /* Boot 62: with the display off the touch reads went on, 50 a second at about
  * 2 ms of polled bus each (9 % of a core), through 4.4 h of standby that cost 52 %
- * of the battery. Display off: no touch reads, the keys every 100 ms. */
+ * of the battery. Display off: no touch reads, the keys alone. */
 /* Display on: b2l_touch_bus.h, 8 ms while a finger moves and 16 ms at rest. */
-#define B2L_INPUT_STANDBY_MS   100
+/* Round 142: every 100 ms and two looks to believe a key, a press shorter than 100 to 200 ms was no press: the power
+ * key had to be pressed twice to light the screen. Now every 30 ms, and again 8 ms after a look that found a change;
+ * four registers read, no bus: 33 times a second instead of 10. */
+#define B2L_INPUT_STANDBY_MS   30
+#define B2L_INPUT_SETTLE_MS    8
 /* Round 140, b2l_touch_pace.h: how many times a second iOS is told where a moving finger is, 0 for each report as it
  * comes. Boot argument b2l_touch_hz, then the console's `touch`; a change waits until no finger is down. */
 static unsigned gB2LTouchHz=B2L_TOUCH_HZ;
@@ -333,8 +337,10 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
             s->kinds.n[B2L_TOUCH_KIND_NONE],s->kinds.n[B2L_TOUCH_KIND_STATUS],s->kinds.n[B2L_TOUCH_KIND_GESTURE],s->kinds.n[B2L_TOUCH_KIND_OTHER],s->kinds.n[B2L_TOUCH_KIND_EMPTY]);
         s->maxPending=0;s->maxPollGapUS=0;s->maxPollWorkUS=0;s->maxTransferUS=0;
     }
+    bool settling=false;
+    for(unsigned k=0;k<4;++k)settling=settling||s->candidate[k]!=s->stable[k];
     if(!displayOff&&s->touch&&s->pace.hz&&b2l_touch_pace_any(&s->pace))sender->setTimeoutUS(b2l_touch_pace_wait(&s->pace,end));
-    else sender->setTimeoutMS(displayOff?B2L_INPUT_STANDBY_MS:b2l_touch_poll_ms(&s->line,B2LSecTsTouchesDown(&s->touches)!=0,s->lastEventUS,begin));
+    else sender->setTimeoutMS(displayOff?(settling?B2L_INPUT_SETTLE_MS:B2L_INPUT_STANDBY_MS):b2l_touch_poll_ms(&s->line,B2LSecTsTouchesDown(&s->touches)!=0,s->lastEventUS,begin));
 }
 void B2LInput::stop(IOService *p){if(timer)timer->cancelTimeout();if(i2c)quiesce();IOService::stop(p);}
 void B2LInput::free(){

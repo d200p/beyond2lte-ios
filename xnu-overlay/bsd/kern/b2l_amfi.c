@@ -24,18 +24,21 @@
 #endif
 #include "b2l_amfi.h"
 #include "b2l_amfi_metadata.h"
+#include "b2l_data_volume.h"
 static int b2l_amfi_slot=-1;
 static bool b2l_amfi_registered;
 static bool b2l_amfi_requested(void)
 {return b2l_arm64e_compat_enabled()&&!cs_process_global_enforcement();}
 bool b2l_amfi_active(void)
 {return b2l_amfi_registered&&b2l_amfi_requested();}
-/* The rootfs development platform policy is independent of XML availability. */
+/* The rootfs development platform policy is independent of XML availability.
+ * Round 142: iOS's own apps of /private/var (staged_system_apps) are the same
+ * programs on the data volume they were in the root's folder. */
 bool b2l_amfi_vnode_is_platform(struct vnode *vp)
 {
     mount_t mp;
     return b2l_amfi_active()&&vp&&vnode_vtype(vp)==VREG&&
-           (mp=vnode_mount(vp))&&(vfs_flags(mp)&MNT_ROOTFS);
+           (mp=vnode_mount(vp))&&((vfs_flags(mp)&MNT_ROOTFS)||b2l_on_system_volumes(vp));
 }
 static void *label_ent(struct label *label)
 {return label&&b2l_amfi_slot>=0?(void*)mac_label_get(label,b2l_amfi_slot):NULL;}

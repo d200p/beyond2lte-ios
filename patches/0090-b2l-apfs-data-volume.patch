@@ -1,0 +1,127 @@
+S10 port, round 142: iOS's data on APFS.
+
+bsd/miscfs/apfs is hakios' read-write APFS (oosexgang/hakios-xnu-kernel at
+af2c289, fs/apfs); how it is entered among the file systems follows its
+0007-vfs.patch, APSL 2.0. bsd/kern/b2l_data_volume.c mounts the volume on
+/private/var before the first thing the kernel writes there.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -238,6 +238,19 @@
+ bsd/dev/b2l_mfc_dec.c optional b2l
+ bsd/dev/b2l_haptic.c optional b2l
+ bsd/dev/b2l_shub.c optional b2l
++bsd/kern/b2l_data_volume.c optional b2l
++bsd/miscfs/apfs/apfs_deflate.c optional b2l
++bsd/miscfs/apfs/apfs_zbitmap.c optional b2l
++bsd/miscfs/apfs/apfs_lib.c optional b2l
++bsd/miscfs/apfs/apfs_write.c optional b2l
++bsd/miscfs/apfs/apfs_store.c optional b2l
++bsd/miscfs/apfs/apfs_vfsops.c optional b2l
++bsd/miscfs/apfs/apfs_vnops.c optional b2l
++bsd/miscfs/apfs/apfs_node.c optional b2l
++bsd/miscfs/apfs/apfs_w.c optional b2l
++bsd/miscfs/apfs/apfs_bt.c optional b2l
++bsd/miscfs/apfs/apfs_fsw.c optional b2l
++bsd/miscfs/apfs/apfs_rw.c optional b2l
+ bsd/net/flowadv.c			optional networking bound-checks
+ bsd/net/content_filter.c		optional content_filter bound-checks
+ bsd/net/content_filter_crypto.c         optional content_filter bound-checks
+--- a/bsd/conf/Makefile.arm64
++++ b/bsd/conf/Makefile.arm64
+@@ -5,6 +5,11 @@
+ # Inline assembly doesn't interact well with LTO
+ fbt_arm.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)
+ 
++# libdeflate's arm headers (bsd/miscfs/apfs/libdeflate) include the compiler's own
++# <arm_acle.h> and <arm_neon.h>: after the kernel's paths, so that its <stdint.h>
++# and the rest are still the ones found.
++apfs_deflate.o_CFLAGS_ADD += -idirafter $(shell $(CC) -print-resource-dir)/include
++
+ kern_csr.o_INCFLAGS += -I$(SRCROOT)/osfmk
+ kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
+ 
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -103,12 +103,21 @@
+ extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
+ #endif /* MOCKFS */
+ 
++#if defined(B2L)
++extern struct vfsops apfs_vfsops;
++extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
++extern const struct vnodeopv_desc apfs_rw_vnodeop_opv_desc;
++#endif
++
+ enum fs_type_num {
+ 	FT_DEVFS = 19,
+ 	FT_SYNTHFS = 20,
+ 	FT_ROUTEFS = 21,
+ 	FT_NULLFS = 22,
+ 	FT_BINDFS = 23,
++#if defined(B2L)
++	FT_APFS = 0x61706673,
++#endif
+ 	FT_MOCKFS  = 0x6D6F636B
+ };
+ 
+@@ -192,6 +201,25 @@
+ 		.vfc_sysctl = NULL
+ 	},
+ #endif /* BINDFS */
++
++#if defined(B2L)
++	/* The data volume (bsd/kern/b2l_data_volume.c); never the root. */
++	{
++		.vfc_vfsops = &apfs_vfsops,
++		.vfc_name = "apfs",
++		.vfc_typenum = FT_APFS,
++		.vfc_refcount = 0,
++		.vfc_flags = MNT_LOCAL,
++		.vfc_mountroot = NULL,
++		.vfc_next = NULL,
++		.vfc_reserved1 = 0,
++		.vfc_reserved2 = 0,
++		.vfc_vfsflags = VFC_VFSGENERICARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR,
++		.vfc_descptr = NULL,
++		.vfc_descsize = 0,
++		.vfc_sysctl = NULL
++	},
++#endif
+ 
+ #if MOCKFS
+ 	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
+@@ -323,6 +351,10 @@
+ #if BINDFS
+ 	&bindfs_vnodeop_opv_desc,
+ #endif /* BINDFS */
++#if defined(B2L)
++	&apfs_vnodeop_opv_desc,
++	&apfs_rw_vnodeop_opv_desc,
++#endif
+ #if MOCKFS
+ 	&mockfs_vnodeop_opv_desc,
+ #endif /* MOCKFS */
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -678,7 +678,8 @@
+ 	                         ATTR_CMN_USERACCESS | ATTR_CMN_FILEID | \
+ 	                         ATTR_CMN_PARENTID | ATTR_CMN_RETURNED_ATTRS | \
+ 	                         ATTR_CMN_DOCUMENT_ID | ATTR_CMN_GEN_COUNT | \
+-	                         ATTR_CMN_DATA_PROTECT_FLAGS)
++	                         ATTR_CMN_DATA_PROTECT_FLAGS | \
++	                         ATTR_CMN_FULLPATH /* S10 port: this layer builds it for any file system */)
+ 
+ #define VFS_DFLT_ATTR_CMN_EXT   (ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID |  \
+ 	                         ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_REALDEVID |  \
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1118,6 +1118,8 @@
+ 	/* HFS root is mounted and its journal replayed; no EL0 has run yet. */
+ #if defined(B2L)
+ 	extern void b2l_boot_stage(const char *);
++	extern void b2l_data_volume_mount(void);
++	b2l_data_volume_mount();
+ 	b2l_boot_stage("root-mounted-cache-apply-begin");
+ 	extern void b2l_native_cache_before_init(void);
+ 	b2l_native_cache_before_init();

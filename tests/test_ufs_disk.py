@@ -47,6 +47,7 @@ def main():
 #include "b2l_ufs_core.h"
 #include "b2l_ufs_transport.h"
 #include "b2l_root_slot.h"
+#include "b2l_data_volume.h"
 #ifndef FWRITE
 #define FWRITE 2
 #endif
@@ -99,14 +100,17 @@ static int PE_parse_boot_argn(const char*name,void*out,size_t n){assert(!strcmp(
 #define DEVFS_CHAR 2
 #define UID_ROOT 0
 #define GID_OPERATOR 5
-static unsigned published_mode[2][B2L_GPT_MAX_ENTRIES+1];
+static unsigned published_mode[2][B2L_GPT_MAX_ENTRIES+2];
 static void*devfs_make_node(dev_t dev,int type,int uid,int gid,unsigned mode,const char*fmt,...){(void)fmt;assert(uid==UID_ROOT&&gid==GID_OPERATOR);assert(type==DEVFS_BLOCK||type==DEVFS_CHAR);published_mode[type-1][minor(dev)]=mode;return (void*)(uintptr_t)(minor(dev)+1);}
 static void devfs_remove(void*node){assert(node);}
 static char last_log[512];
 static int host_printf(const char *fmt,...){va_list ap;va_start(ap,fmt);int n=vsnprintf(last_log,sizeof(last_log),fmt,ap);va_end(ap);return n;}
 #define printf host_printf
 struct b2l_ufs_view { uint64_t base,size; uint32_t sector_size; int ready,writable; void *block_node,*char_node; };
-static struct b2l_ufs_view b2l_views[B2L_GPT_MAX_ENTRIES+1];
+#define B2L_DATA_VIEW (B2L_GPT_MAX_ENTRIES + 1)
+static struct b2l_ufs_view b2l_views[B2L_GPT_MAX_ENTRIES+2];
+static struct b2l_data_volume b2l_data;
+static struct b2l_ufs_reader b2l_data_reader[B2L_DATA_PIECES];
 /* 1: with others; 2: alone. The list of the later requests has a lock of its own, never held around the disk's. */
 static void lck_rw_lock_shared(int *l){assert(l==&b2l_ufs_disk_lock&&!held&&!listed);held=1;}
 static void lck_rw_unlock_shared(int *l){(void)l;assert(held==1);held=0;}
@@ -169,7 +173,7 @@ int b2l_ufs_transport_sync(void){assert(!held);sync_calls++;return sync_error;}
     listed = source[source.index("#define B2L_IO_THREADS"):source.index("static struct buf *\nb2l_io_next(void)")]
     listed = "\n".join(line for line in listed.splitlines() if "LCK_MTX_DECLARE" not in line) + "\n"
     bodies = "static uint64_t b2l_io_edges, b2l_io_later, b2l_io_full;\n" + listed + "\n".join(function(source, name) for name in
-                         ("b2l_view", "b2l_io", "b2l_open", "b2l_strategy_now", "b2l_io_next", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_select_root_slot", "b2l_probe_selected", "b2l_ufs_root_device", "b2l_publish"))
+                         ("b2l_view", "b2l_io", "b2l_view_io", "b2l_open", "b2l_strategy_now", "b2l_io_next", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_probe_data", "b2l_select_root_slot", "b2l_probe_selected", "b2l_ufs_root_device", "b2l_ufs_data_disk", "b2l_publish"))
     post = r'''
 static void w32(unsigned char*p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(unsigned char)(n>>(8*i));}
 static void w64(unsigned char*p,uint64_t n){w32(p,(uint32_t)n);w32(p+4,(uint32_t)(n>>32));}
@@ -461,13 +465,13 @@ static void auxiliary_view_test(void){
  unsigned before=write_calls;unsigned char data[512]={0};struct buf b={.dev=1,.count=512,.data=data};
  b2l_strategy(&b);assert(b.error==EROFS&&before==write_calls);b2l_aux_cache_index=0;b2l_aux_cache_size=0;
 }
-/* A 70 GiB LUN of which only four 16 KiB windows exist: the partition starts at
+/* A 70 GiB LUN of which only five 16 KiB windows exist: the partition starts at
  * 1 GiB; the rest reads as zeroes and must never be written. */
 #define GIB (1ULL<<30)
-static unsigned char window[4][16384];
-static const uint64_t window_at[4]={1*GIB,33*GIB-16384,33*GIB,34*GIB};
+static unsigned char window[5][16384];
+static const uint64_t window_at[5]={1*GIB,33*GIB-16384,33*GIB,34*GIB,66*GIB};
 static unsigned char*big_page(uint64_t at){
- for(unsigned i=0;i<4;i++)if(at>=window_at[i]&&at<window_at[i]+sizeof(window[i]))return window[i]+(at-window_at[i]);
+ for(unsigned i=0;i<5;i++)if(at>=window_at[i]&&at<window_at[i]+sizeof(window[i]))return window[i]+(at-window_at[i]);
  return NULL;
 }
 static int big_read(uint64_t lba,uint32_t count,void*out){
@@ -527,7 +531,78 @@ static void root_slot_tests(void){
  /* An explicit SYSTEM root never looks at it. */
  big_fixture("B2L-ROOT-SLOT=1\n",part);strcpy(b2l_partitions.partitions[0].name,"system");boot_rd=NULL;big_expect(GIB,part);
 }
-int main(void){root_slot_tests();auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();side_by_side_tests();signature_tests();userdata_selector_tests();puts("UFS GPT/SYSTEM/USERDATA selection, root slots, write boundaries, RMW, strategy, later requests and flush tests passed");return 0;}
+static void describe(char slot,unsigned pieces,const uint64_t at[][2]){
+ unsigned char*d=window[2]+4096;uint64_t sum=0;memset(d,0,4096);
+ memcpy(d,"B2L-DATA-APFS=1\n",16);d[14]=(unsigned char)slot;w32(d+16,1);w32(d+20,pieces);
+ for(unsigned i=0;i<pieces&&i<4;i++){w64(d+32+16*i,at[i][0]);w64(d+40+16*i,at[i][1]);sum+=at[i][1];}
+ w64(d+24,sum);w32(d+4092,crc(d,4092));
+}
+/* A root 1 of 32 GiB: 65 to 69 GiB of the partition are nobody's, and the first 32 when there is no root 0. */
+static void data_refused(const char*why){
+ const uint64_t part=69*GIB;uint64_t bytes=1;
+ big_expect(34*GIB,36*GIB);assert(!b2l_data.pieces&&!b2l_ufs_data_disk(&bytes)&&!bytes);
+ unsigned char*d=window[2]+4096;struct b2l_data_volume v;
+ const char*said=b2l_data_volume_read(d,window[0]+1024,window[3]+1024,1,part,&v);
+ assert(said&&!strcmp(said,why));
+}
+static void data_volume_tests(void){
+ const uint64_t part=69*GIB,both[2][2]={{0,32*GIB},{65*GIB,4*GIB}},end[1][2]={{65*GIB,4*GIB}};
+ static unsigned char data[16384],back[16384];uint64_t bytes=0;size_t done;
+ for(unsigned i=0;i<sizeof(data);i++)data[i]=(unsigned char)(i*7+i/251);
+ /* Beside the first root: only what neither has; the root's view ends with its volume. */
+ big_fixture("B2L-ROOT-SLOT=1\n",part);describe('1',1,end);big_expect(34*GIB,32*GIB);
+ assert(b2l_data.pieces==1&&b2l_data.bytes==4*GIB&&!b2l_publish(B2L_DATA_VIEW,0,b2l_data.bytes));
+ assert(b2l_ufs_data_disk(&bytes)&&bytes==4*GIB&&published_mode[0][B2L_DATA_VIEW]==0600&&published_mode[1][B2L_DATA_VIEW]==0600);
+ /* In its place, and across the two pieces. */
+ big_fixture("B2L-ROOT-SLOT=1\n",part);memset(window[0],0,sizeof(window[0]));describe('1',2,both);big_expect(34*GIB,32*GIB);
+ assert(b2l_data.pieces==2&&!b2l_publish(B2L_DATA_VIEW,0,b2l_data.bytes)&&b2l_ufs_data_disk(&bytes)&&bytes==36*GIB);
+ const dev_t disk=makedev(42,B2L_DATA_VIEW);uint32_t sector=0;uint64_t count=0;
+ assert(!b2l_ioctl_common(disk,DKIOCGETBLOCKSIZE,(void*)&sector,0)&&sector==4096);
+ assert(!b2l_ioctl_common(disk,DKIOCGETBLOCKCOUNT,(void*)&count,0)&&count==36*GIB/4096);
+ assert(!b2l_ioctl_common(disk,DKIOCSYNCHRONIZE,NULL,0)&&sync_calls);
+ assert(!b2l_open(disk,FWRITE,0,NULL));
+ struct buf b={.dev=disk,.count=16384,.blkno=(int64_t)((32*GIB-8192)/4096),.data=data};b2l_strategy(&b);
+ assert(!b.error&&!b.resid&&!memcmp(window[1]+8192,data,8192)&&!memcmp(window[4],data+8192,8192)&&!window[4][8192]);
+ b=(struct buf){.dev=disk,.count=16384,.blkno=(int64_t)((32*GIB-8192)/4096),.data=back,.flags=B_READ};b2l_strategy(&b);
+ assert(!b.error&&!b.resid&&!memcmp(back,data,16384));
+ b=(struct buf){.dev=disk,.count=4096,.blkno=0,.data=data};b2l_strategy(&b);assert(!b.error&&!memcmp(window[0],data,4096));
+ /* The bytes of a character write, inside a block and over the seam. */
+ memset(back,0x3c,sizeof(back));struct uio u=make_uio((int64_t)(32*GIB-100),300,back);
+ assert(!b2l_write(disk,&u,0)&&!u.resid&&window[1][16383]==0x3c&&window[1][16284]==0x3c&&window[1][16283]!=0x3c&&window[4][199]==0x3c&&window[4][200]!=0x3c);
+ /* Never past the end, nor a byte of the gap, of the root or of the description. */
+ unsigned before=write_calls;
+ b=(struct buf){.dev=disk,.count=8192,.blkno=(int64_t)((36*GIB-4096)/4096),.data=data};b2l_strategy(&b);assert(b.error==EINVAL&&b.resid==8192);
+ b=(struct buf){.dev=disk,.count=4096,.blkno=(int64_t)(36*GIB/4096),.data=data};b2l_strategy(&b);assert(b.error==EINVAL);
+ u=make_uio((int64_t)(36*GIB-4096),8192,data);assert(b2l_write(disk,&u,0)==EINVAL&&u.resid==8192);
+ b=(struct buf){.dev=31,.count=4096,.blkno=(int64_t)(32*GIB/512),.data=data};b2l_strategy(&b);assert(b.error==EINVAL&&write_calls==before);
+ b=(struct buf){.dev=31,.count=4096,.blkno=0,.data=data};b2l_strategy(&b);assert(!b.error&&!memcmp(window[3],data,4096));
+ assert(!memcmp(window[2],"B2L-ROOT-SLOT=1\n",16)&&!memcmp(window[2]+4096,"B2L-DATA-APFS=1\n",16));
+ /* A device error in the second piece: what was done is told. */
+ fault_write_call=0;memset(back,1,sizeof(back));read_calls=0;fault_call=2;
+ assert(b2l_view_io(&b2l_views[B2L_DATA_VIEW],32*GIB-8192,16384,0,back,&done)==EIO&&done==8192);fault_call=0;
+ /* The first root: nothing described for it. */
+ window[2][14]='0';big_hfs(0,32*GIB);big_expect(GIB,32*GIB);assert(!b2l_data.pieces);
+ /* What is refused, and that the root is then as before. */
+ big_fixture("B2L-ROOT-SLOT=1\n",part);data_refused("");
+ describe('1',2,both);data_refused("a piece reaches a root that is there");
+ describe('0',1,end);data_refused("it belongs to the other root");
+ describe('x',1,end);data_refused("");
+ describe('1',1,end);window[2][4096+200]^=1;data_refused("its description is damaged");
+ describe('1',1,end);w32(window[2]+4096+16,2);w32(window[2]+4096+4092,crc(window[2]+4096,4092));data_refused("its description is of another version");
+ describe('1',1,end);w64(window[2]+4096+24,5*GIB);w32(window[2]+4096+4092,crc(window[2]+4096,4092));data_refused("the pieces do not make its size");
+ describe('1',0,end);data_refused("no pieces, or too many");
+ describe('1',5,(const uint64_t[4][2]){{65*GIB,GIB},{66*GIB,GIB},{67*GIB,GIB},{68*GIB,GIB}});data_refused("no pieces, or too many");
+ describe('1',1,(const uint64_t[1][2]){{65*GIB,4*GIB+4096}});data_refused("a piece ends after the partition");
+ describe('1',1,(const uint64_t[1][2]){{UINT64_MAX-4095,8192}});data_refused("a piece ends after the partition");
+ describe('1',1,(const uint64_t[1][2]){{65*GIB+512,GIB}});data_refused("a piece is not of whole blocks");
+ describe('1',1,(const uint64_t[1][2]){{65*GIB,0}});data_refused("a piece is not of whole blocks");
+ describe('1',1,(const uint64_t[1][2]){{65*GIB-4096,GIB}});data_refused("a piece reaches a root that is there");
+ describe('1',2,(const uint64_t[2][2]){{65*GIB,GIB},{66*GIB-4096,GIB}});data_refused("two pieces overlap");
+ memset(window[0],0,sizeof(window[0]));
+ describe('1',1,(const uint64_t[1][2]){{0,32*GIB+4096}});data_refused("a piece reaches the gap between the roots");
+ describe('1',1,(const uint64_t[1][2]){{33*GIB-4096,4096}});data_refused("a piece reaches the gap between the roots");
+}
+int main(void){root_slot_tests();data_volume_tests();auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();side_by_side_tests();signature_tests();userdata_selector_tests();puts("UFS GPT/SYSTEM/USERDATA selection, root slots, the data volume of pieces, write boundaries, RMW, strategy, later requests and flush tests passed");return 0;}
 '''
     with tempfile.TemporaryDirectory(prefix="b2l-ufs-test-") as td:
         path = Path(td)

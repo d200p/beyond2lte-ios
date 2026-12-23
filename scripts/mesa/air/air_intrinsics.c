@@ -910,6 +910,36 @@ fc_defined_op(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+/* -- a result through a pointer ------------------------------------------ */
+
+/* S10 port (round 142): air.sincos.<type>(x, ptr) and air.fast_sincos: Metal's
+ * sincos(x, cosval), the sine returned and the cosine written where the second
+ * argument points. Before math_op for the reason fc_defined_op is: one argument
+ * is a pointer. The flowers of iOS's own wallpapers call it, and 35 functions of
+ * the frameworks; a module with one was refused whole.
+ */
+static bool
+sincos_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   if (in->num_operands != 3)
+      return air_error(c, "intrinsic: air.%s of %u arguments", n->part[0], in->num_operands - 1);
+   nir_def *x = air_get_ssa(c, in->operands[1]);
+   struct air_val *p = air_get(c, in->operands[2]);
+   if (!x || !p)
+      return false;
+   if (p->kind != AIR_VAL_PTR)
+      return air_error(c, "intrinsic: air.%s writes through something that is not a pointer", n->part[0]);
+   const struct air_ptr to = p->ptr;
+   const bool was_exact = c->b.exact;
+   c->b.exact = false;      /* as math_op: what sin and cos themselves are given */
+   nir_def *sine = nir_fsin(&c->b, x), *cosine = nir_fcos(&c->b, x);
+   c->b.exact = was_exact;
+   if (!air_store_ptr(c, to, cosine, 0))
+      return false;
+   air_set(c, &in->base, air_val_ssa(c, sine));
+   return true;
+}
+
 /* -- atomics ------------------------------------------------------------ */
 
 static bool
@@ -2711,6 +2741,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos"))
+      return sincos_op(c, in, &n);
    /* S10 port (iOS 26.6 AIR): `ptr addrspace(2) air.get_read_sampler()`, the
     * handle texture.read() passes after the texture (texture_op consumes it).
     * A sampler pointer bound to nothing: a texel fetch has no sampler state. */

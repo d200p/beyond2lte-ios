@@ -195,6 +195,13 @@ b2l_io(struct b2l_ufs_reader *r, uint64_t base, uint64_t size, uint64_t offset, 
 	return 0;
 }
 
+/* (Which part of the disk a view is made of: tests/test_ufs_disk.py.) */
+static int
+b2l_view_io(const struct b2l_ufs_view *v, uint64_t offset, size_t count, int write, void *data, size_t *done)
+{
+	return b2l_io(&b2l_reader, v->base, v->size, offset, count, write, data, done);
+}
+
 /* By name only: the Mac's own headers have some of these. */
 #define event_t void *
 #define wait_result_t int

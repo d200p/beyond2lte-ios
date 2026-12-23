@@ -15,6 +15,9 @@ these sources by this repository's own workflow.
 | `bsd/dev/ssp/hakios.ssp_*.h`, `iokit/Kernel/arm/hid/B2LHIDSensors.h`, `userspace/b2l-orientation.c` | the same and Scion-Project/xnu (`scion/xnu-12377` at 0c97181a): the samples' units, the HID services, `tools/ios27/sensors/orientation.c` | MIT-0 |
 | `bsd/dev/b2l_mfc.c`, `b2l_mfc_dec.c`, `bsd/dev/mfc/hakios.*`, `userspace/mfc27/`, `tests/mfc/mfc_session_test.c`, `tests/mfc/mfc-session/` | the same two: the Exynos video codec's driver, its session and its decoder library | MIT-0 |
 | `bsd/dev/b2l_haptic.c`, `bsd/dev/haptic/`, two of the tests in `tests/haptic/` | the same two: the MAX77705's vibration motor | MIT-0 |
+| `bsd/miscfs/apfs/`, `scripts/data-volume/apfs.py`, `mkapfs.py` | oosexgang/hakios-xnu-kernel at af2c289, `fs/apfs` and `tools/apfs` (round 142) | APSL 2.0 (the text: `userspace/hakios-audio/LICENSE.APSL-2.0.txt`) |
+| `bsd/miscfs/apfs/libdeflate/` | Eric Biggers's libdeflate, as HakiOS has it | MIT (`COPYING` there) |
+| `bsd/miscfs/apfs/libzbitmap/` | Corellium's libzbitmap, as HakiOS has it | MIT (one of its two licences) |
 | `iokit/Kernel/arm/b2l_mali_irq.h` | scion-kernel, `drivers/gpu/mali/hakios.starlte_gpu_irq.h` | MIT-0 |
 
 Facts only, no code: `scripts/mesa/b2l-target/b2l_ycc.h` (how Metal's

@@ -1278,7 +1278,8 @@ texture_template(const struct b2l_mtl_texture_desc *d, struct pipe_resource *t, 
 		return false;
 	}
 	t->last_level = d->mip_levels > 1 ? d->mip_levels - 1 : 0;
-	t->nr_samples = d->sample_count > 1 ? d->sample_count : 0;
+	/* Two samples are four here (Panfrost does 4, 8 and 16 on this GPU): the texture still says two to who asks. */
+	t->nr_samples = d->sample_count > 2 ? d->sample_count : d->sample_count == 2 ? 4 : 0;
 	t->nr_storage_samples = t->nr_samples;
 	t->usage = PIPE_USAGE_DEFAULT;
 	bool zs = util_format_is_depth_or_stencil(t->format);
@@ -2832,15 +2833,68 @@ library_destroy(void *self)
 	free(l);
 }
 
+/* b2l_native_metallib (tests/test_native_metallib.py takes it from here) */
+/*
+ * Round 142: a .metallib that is no metallib but a program for Apple's own GPU (a 64-bit Mach-O of the GPU's kind):
+ * iOS's astronomy wallpapers come so. The shaders as everyone can read them are inside, whole, in its section
+ * "__metallib"; without it, or with a file cut short, NULL.
+ */
+static const uint8_t *
+native_metallib(const uint8_t *data, size_t size, size_t *out_size)
+{
+	uint32_t head[8], command[2], sections, where[1];
+	uint64_t extent[2];
+	if (size < sizeof(head)) {
+		return NULL;
+	}
+	memcpy(head, data, sizeof(head));
+	if (head[0] != 0xfeedfacfu) {
+		return NULL;
+	}
+	size_t at = sizeof(head);
+	for (uint32_t i = 0; i < head[4] && at + sizeof(command) <= size; i++) {
+		memcpy(command, data + at, sizeof(command));
+		if (command[1] < sizeof(command) || command[1] > size - at) {
+			return NULL;
+		}
+		if (command[0] == 0x19 && command[1] >= 72) {           /* LC_SEGMENT_64 */
+			memcpy(&sections, data + at + 64, sizeof(sections));
+			for (uint32_t s = 0; s < sections && 72 + 80 * ((size_t)s + 1) <= command[1]; s++) {
+				const uint8_t *section = data + at + 72 + 80 * (size_t)s;
+				if (memcmp(section, "__metallib\0", 11) != 0) {
+					continue;
+				}
+				memcpy(extent, section + 32, sizeof(extent));   /* address, size */
+				memcpy(where, section + 48, sizeof(where));     /* place in the file */
+				if (where[0] > size || extent[1] > size - where[0] || extent[1] < 4 ||
+				    memcmp(data + where[0], "MTLB", 4) != 0) {
+					return NULL;
+				}
+				*out_size = (size_t)extent[1];
+				return data + where[0];
+			}
+		}
+		at += command[1];
+	}
+	return NULL;
+}
+/* b2l_native_metallib end */
+
 /* The AIR64 slice of a fat (0xCAFEBABE, big-endian) metallib, or the whole
- * file when it is thin; NULL when it has no AIR64 slice. */
+ * file when it is thin; NULL when it has no AIR64 slice, nor a slice for
+ * Apple's GPU that carries the same inside. */
 static const uint8_t *
 thin_slice(const uint8_t *data, size_t size, size_t *out_size)
 {
+	if (size >= 4 && data[0] == 0xcf && data[1] == 0xfa && data[2] == 0xed && data[3] == 0xfe) {
+		return native_metallib(data, size, out_size);
+	}
 	if (size < 8 || data[0] != 0xca || data[1] != 0xfe || data[2] != 0xba || data[3] != 0xbe) {
 		*out_size = size;
 		return data;
 	}
+	const uint8_t *inside = NULL;
+	size_t inside_size = 0;
 	uint32_t n = (uint32_t)data[4] << 24 | (uint32_t)data[5] << 16 | (uint32_t)data[6] << 8 | data[7];
 	for (uint32_t i = 0; i < n && 8 + 20 * (size_t)i + 20 <= size; i++) {
 		const uint8_t *e = data + 8 + 20 * i;
@@ -2851,8 +2905,12 @@ thin_slice(const uint8_t *data, size_t size, size_t *out_size)
 			*out_size = len;
 			return data + off;
 		}
+		if (inside == NULL && (size_t)off + len <= size) {
+			inside = native_metallib(data + off, len, &inside_size);
+		}
 	}
-	return NULL;
+	*out_size = inside_size;
+	return inside;
 }
 
 static struct b2l_mtl_library *

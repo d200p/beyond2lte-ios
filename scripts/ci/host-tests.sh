@@ -115,6 +115,11 @@ python3 tests/test_touch_still.py
 python3 tests/test_touch_pace.py
 python3 tests/test_ufs_queue.py
 python3 tests/test_ufs_shared_pages.py
+python3 tests/test_apfs_volume.py
+python3 tests/test_two_samples.py
+python3 tests/test_native_metallib.py
+python3 tests/test_texture_memory.py
+python3 tests/test_air_sincos.py
 python3 tests/test_module_once.py
 bash scripts/test-ufs-transport.sh
 TESTS

@@ -376,6 +376,10 @@ The selector is written from the recovery, so going back to iOS 26 needs no new 
 erases nothing. `tests/test_ufs_disk.py` covers it. `scripts/pull-b2l-unified-logs.py --slot 1`
 reads the second root.
 
+Round 142: once iOS's data are moved to APFS (`apfs-data-volume.md`) the first 32 GiB belong to
+that volume, together with what follows the second root. iOS 26 is gone then, and the selector
+must stay at 1.
+
 ## Steps
 
 1. **Done on 18 December.** The root, built in the macOS VM: the system and the two cryptexes

@@ -50,6 +50,9 @@ static bool cs_process_global_enforcement(void){return enforced;}
 static int vnode_vtype(struct vnode*v){return v->kind;}
 static mount_t vnode_mount(struct vnode*v){return v->mount;}
 static int vfs_flags(mount_t m){return m->flags;}
+/* The volume mounted over /private/var (b2l_data_volume.c). */
+static mount_t data_mount;
+static bool b2l_on_system_volumes(struct vnode*v){return data_mount&&vnode_mount(v)==data_mount;}
 static unsigned proc_getcsflags(proc_t p){return p->flags;}
 static intptr_t mac_label_get(struct label*l,int slot){assert(slot==0);return (intptr_t)l->value;}
 static void mac_label_set(struct label*l,int slot,intptr_t v){assert(slot==0);l->value=(void*)v;}
@@ -83,7 +86,7 @@ int main(void){
  enabled=true;enforced=true;register_interface();assert(!register_calls);
  enforced=false;register_interface();assert(register_calls==1&&earlylogs==1&&amfi==&b2l_amfi&&b2l_amfi_active());
  struct mount m={MNT_ROOTFS};struct vnode v={VREG,&m};
- assert(b2l_amfi_vnode_is_platform(&v));v.kind=2;assert(!b2l_amfi_vnode_is_platform(&v));v.kind=VREG;m.flags=0;assert(!b2l_amfi_vnode_is_platform(&v));m.flags=MNT_ROOTFS;
+ assert(b2l_amfi_vnode_is_platform(&v));v.kind=2;assert(!b2l_amfi_vnode_is_platform(&v));v.kind=VREG;m.flags=0;assert(!b2l_amfi_vnode_is_platform(&v));data_mount=&m;assert(b2l_amfi_vnode_is_platform(&v));data_mount=NULL;m.flags=MNT_ROOTFS;
  struct cred*a=cred_new(b2l_ent_create(true)),*b=cred_new(NULL);label_init(&b->label);label_associate(a,b);assert(((struct ent*)a->label.value)->refs==2);cred_drop(a);assert(((struct ent*)b->label.value)->refs==1);
  struct proc p={b,CS_PLATFORM_BINARY};void*copied_dict=NULL;assert(!b2l_amfi_proc_copy_dict(&p,&copied_dict)&&copied_dict==b->label.value);b2l_ent_release(copied_dict);
  /* The entitlement object itself (for b2l_ent_* queries), retained once. */

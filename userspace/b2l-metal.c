@@ -436,7 +436,8 @@ set_error(id *error, long code, const char *text)
 /* ---- classes ---- */
 
 static Class gDeviceBase, gQueueClass;
-static Class gBufferClass, gTextureClass, gSamplerClass, gDepthStencilClass, gLibraryClass, gFunctionClass;
+static Class gBufferClass, gTextureClass, gTextureLayoutClass, gSamplerClass, gDepthStencilClass, gLibraryClass;
+static Class gFunctionClass;
 static Class gRenderPipelineClass, gCommandBufferClass, gRenderEncoderClass, gBlitEncoderClass, gComputeEncoderClass;
 static Class gComputePipelineClass, gEventClass, gSharedEventClass, gFenceClass, gHeapClass, gResidencySetClass;
 static Class gBinaryArchiveClass;
@@ -1515,10 +1516,242 @@ texture_parent_slice(id self, SEL _cmd)
 	return s != NULL ? s->parent_slice : 0;
 }
 
-/* Core Animation's newTextureWithBytesNoCopy:length:descriptor:deallocator:
- * The GPU cannot use the caller's memory here: level 0 is copied (rows of
- * length / height bytes) and the deallocator is called when the texture
- * goes; later CPU writes to that memory do not reach it (logged once). */
+/*
+ * Round 142: a texture as it lies in memory, "texture memory" (MTLTextureLayout).
+ *
+ * iOS believes this GPU reads ASTC and keeps its big still pictures, the
+ * wallpapers and their snapshots first, as files already in the GPU's own order
+ * of blocks. The order here is the plainest: the blocks of a row side by side,
+ * the rows one after the other with nothing between them, then the next level.
+ * It is the order a program that was shown no device leaves in such a file, as
+ * it finds nobody to reorder the blocks and stores them as they are; its mark is
+ * then zero, and so is ours. So a file made by either is read by both.
+ */
+
+/* b2l_texture_memory (tests/test_texture_memory.py) */
+struct format_block {
+	uint32_t width, height, bytes;
+};
+
+/* The block of an MTLPixelFormat; bytes 0 for one not told here. */
+static struct format_block
+format_block(uint32_t format)
+{
+	static const uint8_t astc[15][2] = { { 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 0, 0 }, { 8, 5 }, { 8, 6 },
+	    { 8, 8 }, { 10, 5 }, { 10, 6 }, { 10, 8 }, { 10, 10 }, { 12, 10 }, { 12, 12 } };
+	const struct format_block none = { 1, 1, 0 };
+	/* sRGB from 186, plain from 204: the same order in each. The HDR ones, from
+	 * 222, no texture of ours can have (b2l_mtl.c). */
+	if (format >= 186 && format <= 218 && (format - 186) % 18 < 15) {
+		const uint8_t *b = astc[(format - 186) % 18];
+		return b[0] != 0 ? (struct format_block){ b[0], b[1], 16 } : none;
+	}
+	switch (format) {
+	case 170: case 172: case 180: case 181: case 182: case 183:             /* EAC R11, ETC2 RGB8 and RGB8A1 */
+		return (struct format_block){ 4, 4, 8 };
+	case 174: case 176: case 178: case 179:                                 /* EAC RG11 and RGBA8 */
+		return (struct format_block){ 4, 4, 16 };
+	case 1: case 10: case 11: case 12: case 13: case 14:                    /* A8, R8 */
+		return (struct format_block){ 1, 1, 1 };
+	case 20: case 22: case 23: case 24: case 25:                            /* R16 */
+	case 30: case 31: case 32: case 33: case 34:                            /* RG8 */
+	case 40: case 41: case 42: case 43:                                     /* 565, 5551, 4444 */
+		return (struct format_block){ 1, 1, 2 };
+	case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65: /* R32, RG16 */
+	case 70: case 71: case 72: case 73: case 74: case 80: case 81:          /* RGBA8, BGRA8 */
+	case 90: case 91: case 92: case 93: case 94:                            /* 10:10:10:2, 11:11:10, 9:9:9:5 */
+		return (struct format_block){ 1, 1, 4 };
+	case 103: case 104: case 105: case 110: case 112: case 113: case 114: case 115:         /* RG32, RGBA16 */
+		return (struct format_block){ 1, 1, 8 };
+	case 123: case 124: case 125:                                           /* RGBA32 */
+		return (struct format_block){ 1, 1, 16 };
+	default:
+		return none;
+	}
+}
+
+struct texture_memory {
+	struct format_block block;
+	uint32_t width, height, levels;
+};
+
+/* Where a level begins, how long is one of its rows of blocks and how many it
+ * has. With level == levels: the length of the whole. */
+static uint64_t
+texture_memory_level(const struct texture_memory *m, uint32_t level, uint64_t *row, uint64_t *rows)
+{
+	uint64_t at = 0;
+	for (uint32_t i = 0;; i++) {
+		const uint64_t w = i < 32 && m->width >> i != 0 ? m->width >> i : 1;
+		const uint64_t h = i < 32 && m->height >> i != 0 ? m->height >> i : 1;
+		*row = (w + m->block.width - 1) / m->block.width * m->block.bytes;
+		*rows = (h + m->block.height - 1) / m->block.height;
+		if (i >= level) {
+			return at;
+		}
+		at += *row * *rows;
+	}
+}
+
+/* The blocks of a region between texture memory and rows of the caller's. What
+ * falls outside the level is left alone. */
+static void
+texture_memory_copy(const struct texture_memory *m, uint32_t level, uint64_t x, uint64_t y, uint64_t width,
+    uint64_t height, uint8_t *memory, uint8_t *linear, uint64_t bytes_per_row, bool into_memory)
+{
+	uint64_t row = 0, rows = 0;
+	if (level >= m->levels || memory == NULL || linear == NULL) {
+		return;
+	}
+	const uint64_t at = texture_memory_level(m, level, &row, &rows);
+	const uint64_t x0 = x / m->block.width * m->block.bytes, y0 = y / m->block.height;
+	if (x0 >= row || y0 >= rows || width == 0 || height == 0) {
+		return;
+	}
+	uint64_t length = (width - 1) / m->block.width * m->block.bytes + m->block.bytes;
+	uint64_t count = (height - 1) / m->block.height + 1;
+	length = length < row - x0 ? length : row - x0;
+	count = count < rows - y0 ? count : rows - y0;
+	for (uint64_t i = 0; i < count; i++) {
+		uint8_t *ours = memory + at + (y0 + i) * row + x0, *theirs = linear + i * bytes_per_row;
+		memcpy(into_memory ? ours : theirs, into_memory ? theirs : ours, (size_t)length);
+	}
+}
+/* b2l_texture_memory end */
+
+struct layout_state {
+	struct base b;
+	struct texture_memory memory;
+	uint64_t size;
+};
+
+/* One plain 2D picture, whose format is told above; else false. */
+static bool
+texture_memory_of(const struct b2l_mtl_texture_desc *d, struct texture_memory *m, uint64_t *size)
+{
+	uint64_t row, rows;
+	m->block = format_block(d->pixel_format);
+	m->width = ONE(d->width);
+	m->height = ONE(d->height);
+	m->levels = ONE(d->mip_levels);
+	if (m->block.bytes == 0 || d->type != 2 || d->array_length > 1 || d->depth > 1 || d->sample_count > 1 ||
+	    m->width > 16384 || m->height > 16384 || m->levels > 15) {
+		return false;
+	}
+	*size = texture_memory_level(m, m->levels, &row, &rows);
+	return true;
+}
+
+static id
+device_new_texture_layout(id self, SEL _cmd, id descriptor, bool heap_or_buffer)
+{
+	(void)self;
+	(void)heap_or_buffer;
+	struct b2l_mtl_texture_desc d;
+	texture_desc_of(descriptor, &d);
+	struct layout_state *s = calloc(1, sizeof(*s));
+	if (s == NULL || descriptor == nil || !texture_memory_of(&d, &s->memory, &s->size)) {
+		if (first_time(_cmd)) {
+			say("newTextureLayoutWithDescriptor: %ux%u format %u type %u: none", d.width, d.height,
+			    d.pixel_format, d.type);
+		}
+		free(s);
+		return nil;
+	}
+	id o = make_object(gTextureLayoutClass, s);
+	if (o == nil) {
+		free(s);
+	}
+	return o;
+}
+
+static void
+layout_dealloc(id self, SEL _cmd)
+{
+	(void)_cmd;
+	dealloc_with(self, NULL);
+}
+
+static unsigned long
+layout_size(id self, SEL _cmd)
+{
+	(void)_cmd;
+	const struct layout_state *s = state_of(self);
+	return s != NULL ? (unsigned long)s->size : 0;
+}
+
+static unsigned long
+layout_alignment(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 16384;           /* whole pages: Core Animation hands such memory to another process */
+}
+
+typedef struct {
+	uint64_t first, second;
+} layout_mark;
+
+static layout_mark
+layout_watermark(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return (layout_mark){ 0, 0 };
+}
+
+static void
+layout_start(id self, SEL _cmd, void *memory)
+{
+	(void)_cmd;
+	const struct layout_state *s = state_of(self);
+	if (s != NULL && memory != NULL) {
+		memset(memory, 0, (size_t)s->size);
+	}
+}
+
+static void
+layout_finish(id self, SEL _cmd, void *memory)
+{
+	(void)self;
+	(void)_cmd;
+	(void)memory;
+}
+
+static void
+layout_from_linear(id self, SEL _cmd, const void *bytes, unsigned long offset, unsigned long bytes_per_row,
+    unsigned long bytes_per_image, void *memory, unsigned long slice, unsigned long level, mtl_region region)
+{
+	(void)_cmd;
+	(void)bytes_per_image;
+	const struct layout_state *s = state_of(self);
+	if (s != NULL && bytes != NULL && slice == 0) {
+		texture_memory_copy(&s->memory, (uint32_t)level, region.origin.x, region.origin.y, region.size.width,
+		    region.size.height, memory, (uint8_t *)(uintptr_t)bytes + offset, bytes_per_row, true);
+	}
+}
+
+static void
+layout_to_linear(id self, SEL _cmd, const void *memory, unsigned long slice, unsigned long level, mtl_region region,
+    void *bytes, unsigned long offset, unsigned long bytes_per_row, unsigned long bytes_per_image)
+{
+	(void)_cmd;
+	(void)bytes_per_image;
+	const struct layout_state *s = state_of(self);
+	if (s != NULL && bytes != NULL && slice == 0) {
+		texture_memory_copy(&s->memory, (uint32_t)level, region.origin.x, region.origin.y, region.size.width,
+		    region.size.height, (uint8_t *)(uintptr_t)memory, (uint8_t *)bytes + offset, bytes_per_row, false);
+	}
+}
+
+/* Core Animation's newTextureWithBytesNoCopy:length:descriptor:deallocator:, for
+ * a picture that came in texture memory. The GPU cannot use the caller's memory
+ * here: every level is copied and the deallocator is called when the texture
+ * goes; later CPU writes to that memory do not reach it (logged once).
+ *
+ * Round 142: the length is the caller's, in whole pages, and was shared out over
+ * the picture's lines, though an 8x8 picture has a row for every eight of them:
+ * so the wallpaper, 2368 bytes a row, was read in steps of 301. */
 static id
 device_new_texture_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, id descriptor,
     void (^deallocator)(void *, unsigned long))
@@ -1531,10 +1764,22 @@ device_new_texture_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, 
 	if (s == NULL) {
 		return nil;
 	}
-	unsigned long height = ONE(s->desc.height);
-	if (bytes != NULL && length >= height) {
-		struct b2l_mtl_region r = { 0, 0, 0, s->desc.width, (uint32_t)height, 1 };
-		mtl->texture_replace(s->mt, &r, 0, 0, bytes, length / height, 0);
+	struct texture_memory m;
+	uint64_t size = 0, row, rows;
+	if (bytes == NULL || !texture_memory_of(&s->desc, &m, &size)) {
+		say("newTextureWithBytesNoCopy: %ux%u format %u type %u: left empty", s->desc.width, s->desc.height,
+		    s->desc.pixel_format, s->desc.type);
+		m.levels = 0;
+	}
+	for (uint32_t level = 0; level < m.levels; level++) {
+		const uint64_t at = texture_memory_level(&m, level, &row, &rows);
+		if (at + row * rows > length) {
+			say("newTextureWithBytesNoCopy: %ux%u format %u: %lu bytes end before level %u", s->desc.width,
+			    s->desc.height, s->desc.pixel_format, length, level);
+			break;
+		}
+		const struct b2l_mtl_region r = { 0, 0, 0, ONE(m.width >> level), ONE(m.height >> level), 1 };
+		mtl->texture_replace(s->mt, &r, level, 0, (const uint8_t *)bytes + at, row, 0);
 	}
 	if (deallocator != NULL) {
 		s->deallocator = Block_copy(deallocator);
@@ -4846,7 +5091,9 @@ device_supports_samples(id self, SEL _cmd, unsigned long count)
 {
 	(void)self;
 	(void)_cmd;
-	return count == 1 || count == 4;
+	/* Round 142: two as well, drawn with four (b2l_mtl.c, texture_template): iOS's own wallpapers ask for two and drew
+	 * nothing at all when the answer was no -- the black lock screen since the first build. */
+	return count == 1 || count == 2 || count == 4;
 }
 
 static bool
@@ -5108,6 +5355,7 @@ register_object_classes(Class device)
 {
 	static const char *const buffer[] = { "MTLBuffer", "MTLResource", "MTLAllocation", NULL };
 	static const char *const texture[] = { "MTLTexture", "MTLResource", "MTLAllocation", NULL };
+	static const char *const texture_layout[] = { "MTLTextureLayout", NULL };
 	static const char *const sampler[] = { "MTLSamplerState", NULL };
 	static const char *const depth[] = { "MTLDepthStencilState", NULL };
 	static const char *const library[] = { "MTLLibrary", NULL };
@@ -5205,6 +5453,24 @@ register_object_classes(Class device)
 		    "@@:@^{__IOSurface=}Q");
 		class_addMethod(device, S("newTextureWithBytesNoCopy:length:descriptor:deallocator:"),
 		    (IMP)device_new_texture_nocopy, "@@:^vQ@@?");
+	}
+	if ((c = object_class("B2LMetalTextureLayout", texture_layout)) != Nil) {
+		class_addMethod(c, S("dealloc"), (IMP)layout_dealloc, "v@:");
+		class_addMethod(c, S("size"), (IMP)layout_size, "Q@:");
+		class_addMethod(c, S("alignment"), (IMP)layout_alignment, "Q@:");
+		class_addMethod(c, S("watermark"), (IMP)layout_watermark, "{?=QQ}@:");
+		class_addMethod(c, S("initializeTextureMemory:"), (IMP)layout_start, "v@:^v");
+		class_addMethod(c, S("finalizeTextureMemory:"), (IMP)layout_finish, "v@:^v");
+		class_addMethod(c, S("copyFromLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:"
+		    "toTextureMemory:textureSlice:textureLevel:textureRegion:"), (IMP)layout_from_linear,
+		    "v@:r^vQQQ^vQQ{?={?=QQQ}{?=QQQ}}");
+		class_addMethod(c, S("copyFromTextureMemory:textureSlice:textureLevel:textureRegion:"
+		    "toLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:"), (IMP)layout_to_linear,
+		    "v@:r^vQQ{?={?=QQQ}{?=QQQ}}^vQQQ");
+		objc_registerClassPair(c);
+		gTextureLayoutClass = c;
+		class_addMethod(device, S("newTextureLayoutWithDescriptor:isHeapOrBufferBacked:"),
+		    (IMP)device_new_texture_layout, "@@:@B");
 	}
 	if ((c = object_class("B2LMetalSamplerState", sampler)) != Nil) {
 		class_addMethod(c, S("dealloc"), (IMP)sampler_dealloc, "v@:");
