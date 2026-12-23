@@ -120,6 +120,9 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_util_compress.py" "$src/src/util/compr
 # A process that stopped drawing gives back the objects it freed (boot 126: the
 # GPU's memory full of them with eight apps open): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_trim.py" "$src/src/gallium/drivers/panfrost/pan_screen.c"
+# An operation the compiler does not know is said and reads as 0 (boot 153: the
+# Pride wallpaper's extension ended in the compiler): see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_bi_unhandled.py" "$src/src/panfrost/compiler/bifrost_compile.c"
 # M4 (boot 83): Panfrost's disk shader cache (shader-cache=enabled above), the
 # driver named by a SHA-1 instead of an ELF build-id: see the script. Round 144:
 # of what decides how a NIR is compiled, the Mesa release, its options and our
@@ -128,7 +131,10 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_trim.py" "$src/src/gallium/drivers
 # layer finds the shaders the phone has already compiled.
 sum_of() { while IFS= read -r f; do shasum -a 1 "$f"; done | shasum -a 1 | cut -c1-40; }
 layer_id=$(cd "$repo" && find scripts/mesa -type f ! -name '*.pyc' | LC_ALL=C sort | sum_of)
-patches_id=$(cd "$repo" && find scripts/mesa/b2l-drm -type f -name 'patch_*.py' | LC_ALL=C sort | sum_of)
+# patch_bi_unhandled.py is left out: it changes nothing for a NIR the compiler has all the code for, and the others
+# (a load_constant) no longer reach it, so what the phone has compiled stays good.
+patches_id=$(cd "$repo" && find scripts/mesa/b2l-drm -type f -name 'patch_*.py' ! -name patch_bi_unhandled.py |
+  LC_ALL=C sort | sum_of)
 cache_id=$(printf '%s\n' "$(basename "$src")" "${args[@]}" "$patches_id" | shasum -a 1 | cut -c1-40)
 echo "disk shader cache id: $cache_id, layer $layer_id" | tee "$build/cache-id.txt"
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_disk_cache.py" "$src/src/gallium/drivers/panfrost/pan_disk_cache.c" \
@@ -157,6 +163,8 @@ cp "$repo/scripts/mesa/b2l-target/meson.build" "$repo/scripts/mesa/b2l-target/b2
   "$repo/scripts/mesa/b2l-target/b2l_ycc_nir.h" \
   "$repo/scripts/mesa/b2l-target/b2l_pass_clock.h" \
   "$repo/scripts/mesa/b2l-target/b2l_written.h" "$repo/scripts/mesa/b2l-target/b2l_turn.h" \
+  "$repo/scripts/mesa/b2l-target/b2l_surface_at.h" \
+  "$repo/scripts/mesa/b2l-target/b2l_const_table.h" \
   "$repo/scripts/mesa/b2l-target/b2l_argbuf.h" \
   "$repo/scripts/mesa/b2l-target/b2l_pass_check.c" \
   "$repo/scripts/mesa/b2l-drm/b2l_drm.c" "$repo/scripts/mesa/b2l-drm/b2l_drm.h" \
@@ -199,6 +207,19 @@ EOF
   fi
   echo "pass-check: without Mesa's table of types it crashes, as boot 141 did"
   "$build/host/$check" 2>&1 | tee "$build/pass-check.log" | tail -200
+  # Round 146: small shaders of our own through the AIR frontend, run by NIR's constant folding (air2nir --eval).
+  # Said and not judged: this clang's bitcode is not the Metal compiler's, and the reader was made for that one.
+  air=src/compiler/air/air2nir
+  if ninja -C "$build/host" "$air" > "$build/air-build.log" 2>&1; then
+    for ll in "$repo"/tests/air/*.ll; do
+      name=$(basename "$ll" .ll)
+      echo "air-check: $name: $(grep '^; EXPECTS' "$ll")"
+      xcrun clang -x ir -c -emit-llvm -Wno-everything -target arm64-apple-macos13 "$ll" -o "$build/$name.bc" &&
+        "$build/host/$air" --eval "$build/$name.bc" 2>&1 | head -40 || echo "air-check: $name: NOT DONE"
+    done
+  else
+    echo "air-check: air2nir was not built"; tail -20 "$build/air-build.log"
+  fi
   exit 0
 fi
 meson setup "$build/out" "$src" --cross-file "$cross" --buildtype=release \

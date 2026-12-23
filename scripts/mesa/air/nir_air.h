@@ -341,6 +341,10 @@ struct air_vertex_attribute {
    const char *function_constant;
 };
 
+/* S10 port: the size the layer below gives the binding of a storage buffer nobody bound (zeros), and no other
+ * binding: what a comparison of a buffer with null reads. Odd, so that hardly any buffer has it. */
+#define AIR_NO_BUFFER_BYTES 4093u
+
 struct air_shader_info {
    gl_shader_stage stage;     /* MESA_SHADER_NONE for an air.visible function */
    const char *entry_point;

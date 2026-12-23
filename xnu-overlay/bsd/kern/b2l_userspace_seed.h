@@ -139,6 +139,7 @@ const char b2l_kbd_setting[]="";
  *   b2l_cam_ios=0 leaves it out.
  * - round 130, the software HEVC encoder (userspace/b2l-vtenc.c): videocodecd;
  *   b2l_vtenc=0 leaves it out, and no 'hvc1' encoder exists then, as before.
+ *   Round 146: airplayd too, where it is the encoder of CarPlay's picture.
  * - round 144, the stand-in for gpsd (userspace/gnss27): /usr/libexec/gpsd;
  *   b2l_gnss_ios=0 leaves it out, and Apple's then runs, without a receiver.
  * And the devices those and the audio plug-in talk to (b2l_hakios_dev.h).

@@ -88,8 +88,9 @@ extern int b2l_bt_tool_is_ready(void);
 extern int b2l_cam_is_ready(void);
 /* Round 130: videocodecd too, for the library that registers the software HEVC
  * encoder (userspace/b2l-vtenc.c). That one replaces no call, so videocodecd
- * gets the insertion and not the interposing; nor do locationd (round 144,
- * userspace/b2l-motion.h) and gpsd (round 144, userspace/gnss27). The program of the process, or
+ * gets the insertion and not the interposing; nor do airplayd (round 146, the
+ * same library), locationd (round 144, userspace/b2l-motion.h) and gpsd (round
+ * 144, userspace/gnss27). The program of the process, or
  * B2L_DEVICE_NONE when it is none of the list or its library is not there. */
 extern int b2l_vtenc_is_ready(void);
 extern int b2l_shub_tells_locationd(void);
@@ -107,7 +108,7 @@ b2l_amfi_device_which(struct proc *process)
     vnode_put(vnode);
     if (error) return B2L_DEVICE_NONE;
     int which = b2l_device_path(path);
-    int ready = which == B2L_DEVICE_CAMERA ? b2l_cam_is_ready() : which == B2L_DEVICE_VIDEOCODEC ? b2l_vtenc_is_ready() :
+    int ready = which == B2L_DEVICE_CAMERA ? b2l_cam_is_ready() : which == B2L_DEVICE_VIDEOCODEC || which == B2L_DEVICE_AIRPLAY ? b2l_vtenc_is_ready() :
         which == B2L_DEVICE_LOCATION ? b2l_kbd_is_ready() && b2l_shub_tells_locationd() :
         which == B2L_DEVICE_GPSD ? b2l_gnss_is_ready() : which != B2L_DEVICE_NONE && b2l_bt_tool_is_ready();
     return ready ? which : B2L_DEVICE_NONE;
@@ -127,7 +128,7 @@ b2l_amfi_dyld_policy(struct proc *process, user_addr_t argument)
         int which = b2l_amfi_device_which(process);
         if (which != B2L_DEVICE_NONE) {
             flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS | B2L_AMFI_DYLD_OUTPUT_ALLOW_FAILED_INSERTION;
-            if (which != B2L_DEVICE_VIDEOCODEC && which != B2L_DEVICE_LOCATION && which != B2L_DEVICE_GPSD)
+            if (which != B2L_DEVICE_VIDEOCODEC && which != B2L_DEVICE_AIRPLAY && which != B2L_DEVICE_LOCATION && which != B2L_DEVICE_GPSD)
                 flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
         }
     }

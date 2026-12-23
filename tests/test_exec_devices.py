@@ -142,6 +142,19 @@ int main(void) {
  for (int k = 0; k < 20; k++) { now_s += 2; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
  now_s += 100000; i = setup(vcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added && traced == 1);
  i = setup(tool, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1);
+ /* airplayd (round 146): videocodecd's library, whose count above is used up, with a count of its own; its first
+  * start is said though the others' lines are used up */
+ const char *airp = "/usr/libexec/airplayd";
+ vt = 0; i = setup(airp, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ vt = 1; traced = 0; now_s += 60;
+ i = setup(airp, "A=1"); assert(!b2l_exec_devices(&i, 8) && added == 1 && i.ip_envc == 2 && has(&i, b2l_vtenc_setting) && !has(&i, b2l_cam_setting));
+ assert(traced == 1);
+ for (int k = 0; k < 6; k++) { now_s += 60; i = setup(airp, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ i = setup("/usr/libexec/airplayd2", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ i = setup("/usr/libexec/airplay", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ traced = 0;
+ for (int k = 0; k < 3; k++) { now_s += 11; i = setup(airp, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ for (int k = 0; k < 20; k++) { now_s += 11; i = setup(airp, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
  /* gpsd (round 144): the same, with its own library and its own count */
  const char *gps = "/usr/libexec/gpsd";
  i = setup(gps, NULL); assert(!b2l_exec_devices(&i, 8) && !added);

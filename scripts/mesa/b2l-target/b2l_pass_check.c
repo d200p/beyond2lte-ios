@@ -14,6 +14,11 @@
  * (b2l_ycc_nir.h), pixel by pixel against b2l_ycc_convert, which did it on a
  * core until now.
  *
+ * Round 146: and tables of constants read at a computed place
+ * (b2l_const_table.h): the answers against the table, the code for the Mali;
+ * then the same read left to the compiler, which has no code for it (boot 153:
+ * the Pride wallpaper's extension ended there): it must say so and go on.
+ *
  * b2l-pass-check             all of it
  * b2l-pass-check no-types    without hold_types(): must crash, as the phone did
  */
@@ -40,6 +45,9 @@ static char said[512];
 
 #include "b2l_passes.inc"
 #include "b2l_ycc_nir.h"
+#include "b2l_const_table.h"
+
+extern void (*b2l_compiler_says)(const char *name);     /* patch_bi_unhandled.py */
 
 #define GPU_ID 0x7211u          /* Mali-G76 */
 #define WORDS  4                /* the input: one flat uvec4 */
@@ -448,6 +456,105 @@ check_colours(void)
 	return 0;
 }
 
+/* ---- tables of constants (b2l_const_table.h) ---- */
+
+static unsigned unknown;
+
+static void
+count_unknown(const char *name)
+{
+	assert(strcmp(name, "load_constant") == 0);
+	unknown++;
+}
+
+/* Up to three tables in the shader's data; eight reads at places computed from the input. */
+static struct made
+make_table(uint32_t seed, unsigned *reads, bool wide)
+{
+	struct made s = { 0 };
+	nir_def *in;
+	nir_variable *out;
+	state = seed * 2654435761u + 7;
+	for (unsigned i = 0; i < WORDS; i++) {
+		s.in[i] = rnd(1u << 24) << 8 | rnd(256);
+	}
+	nir_builder b = begin(&in, &out, 0);
+	const unsigned size = 4 * (1 + rnd(seed % 8 == 0 ? 60 : 16));
+	uint8_t *data = rzalloc_size(b.shader, size);
+	for (unsigned i = 0; i < size; i++) {
+		data[i] = (uint8_t)(rnd(4) == 0 ? 0 : rnd(256));
+	}
+	b.shader->constant_data = data;
+	b.shader->constant_data_size = size;
+	nir_def *acc = nir_channel(&b, in, 0);
+	s.answer = s.in[0];
+	for (unsigned n = 0; n < 8; n++) {
+		const unsigned bits = wide ? 16 : 8u << rnd(3), per = bits / 8, comps = wide ? 3 : 1 + rnd(4);
+		unsigned apart = wide ? 8 : per << rnd(3);              /* a half3 lies 8 bytes from the next */
+		if (per * comps > size) {
+			continue;
+		}
+		const unsigned last = (size - per * comps) / apart, word = rnd(WORDS);
+		const uint32_t place = s.in[word] % (last + 1);
+		const bool fixed = !wide && rnd(4) == 0;
+		nir_def *at = fixed ? nir_imm_int(&b, (int)(place * apart)) :
+		    nir_imul_imm(&b, nir_umod_imm(&b, nir_channel(&b, in, word), last + 1), apart);
+		nir_def *v = nir_load_constant(&b, comps, bits, at, .base = 0, .range = size, .align_mul = apart);
+		for (unsigned c = 0; c < comps; c++) {
+			uint32_t u = 0;
+			for (unsigned k = 0; k < per; k++) {
+				u |= (uint32_t)data[place * apart + c * per + k] << (8 * k);
+			}
+			acc = nir_iadd(&b, nir_imul_imm(&b, acc, 33), nir_u2u32(&b, nir_channel(&b, v, c)));
+			s.answer = s.answer * 33 + u;
+		}
+		(*reads)++;
+	}
+	finish(&b, out, acc);
+	s.nir = b.shader;
+	return s;
+}
+
+static int
+check_tables(void)
+{
+	unsigned shaders = 0, reads = 0, most = 0, biggest = 0, spilled = 0;
+	b2l_compiler_says = count_unknown;
+	for (uint32_t seed = 0; seed < 200; seed++) {
+		unsigned made = 0;
+		struct made s = make_table(seed, &made, false);
+		const struct b2l_const_tables t = b2l_const_tables(s.nir);
+		nir_validate_shader(s.nir, "after b2l_const_tables");
+		assert(t.reads == made && t.left == 0 && s.nir->constant_data_size == 0);
+		const struct answer got = answer_of(s.nir, s.in);
+		if (!got.found || got.value != s.answer) {
+			nir_print_shader(s.nir, stderr);
+			fprintf(stderr, "tables, seed %u: %08x, not %08x\n", seed, got.value, s.answer);
+			return 1;
+		}
+		unsigned registers = 0, memory = 0;
+		const unsigned bytes = compile(s.nir, &registers, &memory);
+		assert(bytes > 0);
+		spilled += memory != 0;
+		most = MAX2(most, registers);
+		biggest = MAX2(biggest, bytes);
+		reads += made;
+		shaders++;
+		ralloc_free(s.nir);
+	}
+	assert(unknown == 0);
+	/* left as it is: said, once for each read (two of one place are one by then), and the process goes on */
+	unsigned made = 0, registers, memory;
+	struct made s = make_table(1000, &made, true);
+	assert(made > 0 && compile(s.nir, &registers, &memory) > 0 && unknown > 0 && unknown <= made);
+	ralloc_free(s.nir);
+	b2l_compiler_says = NULL;
+	printf("pass-check: tables of constants: %u reads in %u shaders, the right answers, at most %u bytes of code and %u "
+	       "registers (%u spilled); %u reads the compiler does not know said, and it goes on PASS\n", reads, shaders, biggest,
+	       most, spilled, unknown);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -486,5 +593,5 @@ main(int argc, char **argv)
 	}
 	printf("pass-check: %u shaders, %u with nothing left in scratch and the right answer, all compiled for the Mali-G76 "
 	       "(at most %u registers, %u spilled) PASS\n", shaders, gone, most, spilled);
-	return check_colours();
+	return check_colours() || check_tables();
 }

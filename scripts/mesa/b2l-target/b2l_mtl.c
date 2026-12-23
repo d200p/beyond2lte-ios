@@ -75,6 +75,8 @@
 #include "b2l_ycc_nir.h"
 #include "b2l_pass_clock.h"
 #include "b2l_written.h"
+#include "b2l_surface_at.h"
+#include "b2l_const_table.h"
 #include "b2l_turn.h"
 
 #define B2L_EXPORT __attribute__((visibility("default")))
@@ -372,6 +374,7 @@ static struct b2l_mtl_device *the_device;
 static pthread_mutex_t open_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define ZERO_BYTES 4096
+_Static_assert(AIR_NO_BUFFER_BYTES <= ZERO_BYTES, "what stands for no buffer is inside the zeros");
 
 /* The device's stand-ins and default states (M2b), made with its context. */
 static bool
@@ -476,6 +479,18 @@ hold_types(void)
 	}
 }
 
+/* patch_bi_unhandled.py: Panfrost's compiler met an operation it has no code for (it reads as 0). */
+extern void (*b2l_compiler_says)(const char *name);
+
+static void
+compiler_says(const char *name)
+{
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
+		b2l_drm_note("mtl M2: THE COMPILER HAS NO CODE FOR %s: it reads as 0", name);
+	}
+}
+
 static struct b2l_mtl_device *
 device_open(char *why, size_t why_size)
 {
@@ -512,6 +527,7 @@ device_open(char *why, size_t why_size)
 	dev->screen = screen;
 	dev->pipe = pipe;
 	dev->nir_options = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
+	b2l_compiler_says = compiler_says;
 	if (!device_defaults(dev)) {
 		/* the device stays: what fails is a draw, which says so */
 		b2l_drm_note("mtl M2: the draw defaults were not all made");
@@ -2035,7 +2051,7 @@ shadow_fill_ycc(struct b2l_mtl_device *dev, struct surface_shadow *s, const stru
 		}
 	}
 	const int64_t t0 = os_time_get_nano();
-	const uint8_t *base = IOSurfaceGetBaseAddress(s->surface);
+	const uint8_t *base = b2l_surface_start(s->surface);
 	b2l_ycc_convert(&s->ycc, dev->ycc_pixels + blend, row, s->width, s->height, base + s->offset, s->stride,
 	    base + s->chroma_offset, s->chroma_stride, (int32_t *)(void *)dev->ycc_pixels);
 	const int64_t t1 = os_time_get_nano();
@@ -2065,7 +2081,7 @@ shadow_fill(struct b2l_mtl_device *dev, struct surface_shadow *s)
 		return;
 	}
 	dev->pipe->texture_subdata(dev->pipe, s->res, 0, PIPE_MAP_WRITE, &box,
-	    (const char *)IOSurfaceGetBaseAddress(s->surface) + s->offset, (unsigned)s->stride, 0);
+	    b2l_surface_start(s->surface) + s->offset, (unsigned)s->stride, 0);
 	IOSurfaceUnlock(s->surface, kIOSurfaceLockReadOnly, NULL);
 	dev->pending = true;
 }
@@ -2395,15 +2411,14 @@ texture_ycc(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc,
 	}
 	const uint32_t w = templat.width0, h = templat.height0;
 	const uint32_t cw = b2l_ycc_pairs(&ycc, w), ch = b2l_ycc_rows(&ycc, h);
-	const char *base = IOSurfaceGetBaseAddress(surface);
-	const char *luma = IOSurfaceGetBaseAddressOfPlane(surface, 0), *chroma = IOSurfaceGetBaseAddressOfPlane(surface, 1);
+	const size_t luma = b2l_plane_at(surface, 0), chroma = b2l_plane_at(surface, 1);
 	const size_t ls = IOSurfaceGetBytesPerRowOfPlane(surface, 0), cs = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
 	const size_t all = IOSurfaceGetAllocSize(surface);
-	if (base == NULL || luma < base || chroma < base || w > IOSurfaceGetWidthOfPlane(surface, 0) ||
+	if (b2l_surface_start(surface) == NULL || w > IOSurfaceGetWidthOfPlane(surface, 0) ||
 	    h > IOSurfaceGetHeightOfPlane(surface, 0) || cw > IOSurfaceGetWidthOfPlane(surface, 1) ||
 	    ch > IOSurfaceGetHeightOfPlane(surface, 1) || ls < b2l_ycc_bytes(&ycc, w) ||
-	    cs < b2l_ycc_bytes(&ycc, 2 * (size_t)cw) || (size_t)(luma - base) > all || ls * h > all - (size_t)(luma - base) ||
-	    (size_t)(chroma - base) > all || cs * ch > all - (size_t)(chroma - base)) {
+	    cs < b2l_ycc_bytes(&ycc, 2 * (size_t)cw) || luma > all || ls * h > all - luma || chroma > all ||
+	    cs * ch > all - chroma) {
 		say(why, why_size, "pixel format %u, %ux%u: the surface's planes are %zux%zu rows %zu and %zux%zu rows %zu "
 		    "in %zu bytes", desc->pixel_format, w, h, IOSurfaceGetWidthOfPlane(surface, 0),
 		    IOSurfaceGetHeightOfPlane(surface, 0), ls, IOSurfaceGetWidthOfPlane(surface, 1),
@@ -2417,8 +2432,7 @@ texture_ycc(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc,
 		    (int)(type >> 16 & 0xff), (int)(type >> 8 & 0xff), (int)(type & 0xff), w, h, ycc.bits,
 		    held.video ? "video" : "full", matrix);
 	}
-	return texture_shadow(dev, desc, surface, 0, (size_t)(luma - base), &templat, ls, &ycc, (size_t)(chroma - base), cs,
-	    why, why_size);
+	return texture_shadow(dev, desc, surface, 0, luma, &templat, ls, &ycc, chroma, cs, why, why_size);
 }
 
 /*
@@ -2526,15 +2540,11 @@ texture_from_iosurface(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_
 	}
 	size_t planes = IOSurfaceGetPlaneCount(surface);
 	size_t stride = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
-	size_t offset = 0;
-	if (plane > 0) {
-		if (plane >= planes) {
-			say(why, why_size, "plane %u of %zu", plane, planes);
-			return NULL;
-		}
-		offset = (size_t)((const char *)IOSurfaceGetBaseAddressOfPlane(surface, plane) -
-		    (const char *)IOSurfaceGetBaseAddress(surface));
+	if (plane != 0 && plane >= planes) {
+		say(why, why_size, "plane %u of %zu", plane, planes);
+		return NULL;
 	}
+	const size_t offset = b2l_plane_at(surface, plane);     /* round 146: plane 0 has a start of its own too */
 	/*
 	 * Round 126 (boot 126): what a surface of several planes holds when it
 	 * becomes a texture. The widgets' pictures and a video's frames are both
@@ -3869,6 +3879,13 @@ function_translate(struct b2l_mtl_device *dev, struct b2l_mtl_function *f)
 			f->failed = true;
 			snprintf(f->error, sizeof(f->error), "%s: %s", mf->name, error != NULL ? error : "refused");
 		} else {
+			/* round 146: before anything else, so that the choices of a known place fold */
+			static unsigned noted;
+			const struct b2l_const_tables t = b2l_const_tables(f->nir);
+			if ((t.reads != 0 || t.left != 0) && (t.left != 0 || __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24)) {
+				b2l_drm_note("mtl M2: %s: %u reads of a table of constants made choices, of %u places at most%s",
+				    mf->name, t.reads, t.places, t.left != 0 ? "; SOME LEFT, they read 0" : "");
+			}
 			tidy(f->nir);
 			f->instructions = count_instrs(f->nir);
 		}
@@ -6769,12 +6786,15 @@ bind_stage_as_is(struct b2l_mtl_device *dev, const struct encoder_state *st, enu
 				sb[i].buffer = bb->buffer->res;
 				sb[i].buffer_offset = (unsigned)bb->offset;
 				sb[i].buffer_size = (unsigned)(bb->buffer->length - bb->offset);
+				if (sb[i].buffer_size == AIR_NO_BUFFER_BYTES) {
+					sb[i].buffer_size--;    /* that size says "none bound"; nothing else reads it */
+				}
 				if ((b->ssbo_written & (1u << i)) != 0) {
 					buffer_wrote(bb->buffer, bb->offset, bb->buffer->length);       /* where in it, nobody says */
 				}
 			} else {
 				sb[i].buffer = dev->zero_buffer;
-				sb[i].buffer_size = ZERO_BYTES;
+				sb[i].buffer_size = AIR_NO_BUFFER_BYTES;        /* a shader may ask (translate_pointer_cmp) */
 			}
 		}
 		pipe->set_shader_buffers(pipe, shader, 0, n, sb, b->ssbo_written);
@@ -8418,7 +8438,7 @@ ycc_look(struct b2l_mtl_device *dev, struct surface_shadow *s)
 		dev->pipe->texture_unmap(dev->pipe, transfer);
 		if (IOSurfaceLock(s->surface, kIOSurfaceLockReadOnly, NULL) == 0) {
 			/* six rows from an even one: the chroma rows the middle two lean on are among theirs */
-			const uint8_t *base = IOSurfaceGetBaseAddress(s->surface);
+			const uint8_t *base = b2l_surface_start(s->surface);
 			b2l_ycc_convert(&s->ycc, want, row, w, rows, base + s->offset + top * s->stride, s->stride,
 			    base + s->chroma_offset + b2l_ycc_rows(&s->ycc, top) * s->chroma_stride, s->chroma_stride, blend);
 			IOSurfaceUnlock(s->surface, kIOSurfaceLockReadOnly, NULL);

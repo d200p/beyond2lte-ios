@@ -3562,9 +3562,63 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+/* S10 port, round 146: `if (buffer == nullptr)`, and two places in one buffer.
+ *
+ * A pointer here has no address: it is which binding, and how far into it. The two
+ * questions a shader asks of one have an answer all the same. Whether a storage
+ * buffer was bound: the layer below binds AIR_NO_BUFFER_BYTES of zeros where the
+ * encoder bound none, and gives no other buffer that size (b2l_mtl.c), so the
+ * binding's size says it. Whether two places are the same: in one binding, their
+ * offsets do. The first is what VFX's custom_mesh_vert asks of the transforms of
+ * the frame before (the Weather wallpaper, refused in boot 153).
+ */
+static bool
+translate_pointer_cmp(struct air_ctx *c, const struct air_inst *in)
+{
+   if (in->sub != AIR_ICMP_EQ && in->sub != AIR_ICMP_NE)
+      return air_error(c, "instruction: comparison %u of pointers", in->sub);
+   const struct air_ptr *p[2] = { NULL, NULL };   /* NULL: the null pointer */
+   for (unsigned i = 0; i < 2; i++) {
+      const struct air_constant *k = air_value_as_constant(in->operands[i]);
+      if (k && k->ckind == AIR_CONST_NULL)
+         continue;
+      const struct air_val *v = air_get(c, in->operands[i]);
+      if (!v)
+         return false;
+      if (v->kind != AIR_VAL_PTR || v->ptr.is_image)
+         return air_error(c, "instruction: a comparison of something that is not a plain pointer");
+      p[i] = &v->ptr;
+   }
+   nir_def *same;
+   if (!p[0] && !p[1]) {
+      same = nir_imm_true(&c->b);
+   } else if (!p[0] || !p[1]) {
+      const struct air_ptr *q = p[0] ? p[0] : p[1];
+      if (q->class == AIR_PTR_SCRATCH || q->class == AIR_PTR_SHARED || q->class == AIR_PTR_CONSTANT_DATA)
+         same = nir_imm_false(&c->b);   /* the shader's own memory is always there */
+      else if (q->class == AIR_PTR_SSBO)
+         same = nir_ieq_imm(&c->b, nir_get_ssbo_size(&c->b, nir_imm_int(&c->b, q->binding)), AIR_NO_BUFFER_BYTES);
+      else
+         return air_error(c, "instruction: whether a pointer (class %u) is null", (unsigned)q->class);
+   } else if (p[0]->class != p[1]->class || p[0]->binding != p[1]->binding ||
+              (p[0]->class != AIR_PTR_UBO && p[0]->class != AIR_PTR_SSBO && p[0]->class != AIR_PTR_SHARED &&
+               p[0]->class != AIR_PTR_SCRATCH && p[0]->class != AIR_PTR_CONSTANT_DATA)) {
+      return air_error(c, "instruction: a comparison of pointers into two different places");
+   } else {
+      nir_def *at[2];
+      for (unsigned i = 0; i < 2; i++)
+         at[i] = p[i]->offset ? nir_u2u32(&c->b, p[i]->offset) : nir_imm_int(&c->b, 0);
+      same = nir_ieq(&c->b, at[0], at[1]);
+   }
+   air_set(c, &in->base, air_val_ssa(c, in->sub == AIR_ICMP_EQ ? same : nir_inot(&c->b, same)));
+   return true;
+}
+
 static bool
 translate_cmp(struct air_ctx *c, const struct air_inst *in)
 {
+   if (in->operands[0] && in->operands[0]->type && in->operands[0]->type->kind == AIR_TYPE_POINTER)
+      return translate_pointer_cmp(c, in);
    nir_def *x = air_get_ssa(c, in->operands[0]);
    nir_def *y = air_get_ssa(c, in->operands[1]);
    if (!x || !y)
@@ -6023,12 +6077,18 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
          continue;
       if (undef_operand(in->operands[k]))
          continue;
-      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
-      if (!e) {
+      /* S10 port, round 146: a constant (the address of a global table, wrapped in an
+       * expression) is made when asked for, so it is not in the table yet and comes
+       * over no loop: PridePosterExtension's lightsMeshFragment, five palettes. */
+      const bool constant = in->operands[k] && in->operands[k]->kind == AIR_VALUE_CONSTANT;
+      struct hash_entry *e = constant ? NULL : _mesa_hash_table_search(c->values, in->operands[k]);
+      if (!e && !constant) {
          carried = true;   /* over a loop edge: stored, and checked, when the edge is */
          continue;
       }
-      struct air_val *v = e->data;
+      struct air_val *v = constant ? air_get(c, in->operands[k]) : e->data;
+      if (constant && !v)
+         return false;
       if (!v || v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a phi of pointers one of whose operands is "
                              "%s", v && v->kind == AIR_VAL_PTR_SELECT
@@ -6492,6 +6552,8 @@ translate_body(struct air_ctx *c)
                struct hash_entry *pe = _mesa_hash_table_search(c->values, &in->base);
                struct hash_entry *oe = _mesa_hash_table_search(c->values, in->operands[k]);
                const struct air_val *pv = pe ? pe->data : NULL, *ov = oe ? oe->data : NULL;
+               if (!oe && in->operands[k] && in->operands[k]->kind == AIR_VALUE_CONSTANT)
+                  ov = air_get(c, in->operands[k]);
                if (!pv || !ov || ov->kind != AIR_VAL_PTR || ov->ptr.class != pv->ptr.class ||
                    ov->ptr.binding != pv->ptr.binding || ov->ptr.is_image != pv->ptr.is_image)
                   return air_error(c, "instruction: a phi of pointers whose operand over "

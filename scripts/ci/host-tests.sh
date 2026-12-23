@@ -69,6 +69,7 @@ python3 tests/test_bt_slot.py
 python3 tests/test_bt_site.py
 python3 tests/test_bt_h4.py
 python3 tests/test_vtenc.py
+python3 tests/test_h264_check.py
 python3 tests/test_hid_report.py
 python3 tests/test_kbd_library.py
 python3 tests/test_swift_clock.py
@@ -94,6 +95,8 @@ python3 tests/test_ycc.py
 python3 tests/test_pass_clock.py
 python3 tests/test_written.py
 python3 tests/test_turn.py
+python3 tests/test_surface_at.py
+python3 tests/test_const_table.py
 python3 tests/test_shub.py
 python3 tests/test_shub_slot.py
 python3 tests/test_narrow_varyings.py

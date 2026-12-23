@@ -52,6 +52,7 @@
 #include <IOSurface/IOSurfaceRef.h>
 #include <objc/runtime.h>
 #include "b2l_drm.h"
+#include "b2l_surface_at.h"
 
 #define B2L_EXPORT __attribute__((visibility("default")))
 
@@ -1447,15 +1448,11 @@ image_get(IOSurfaceRef surface, unsigned plane, enum pipe_format format, unsigne
 	}
 	size_t planes = IOSurfaceGetPlaneCount(surface);
 	size_t stride = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
-	size_t offset = 0;
-	if (plane > 0) {
-		if (plane >= planes) {
-			snprintf(why, why_size, "plane %u of %zu", plane, planes);
-			goto fail;
-		}
-		offset = (size_t)((const char *)IOSurfaceGetBaseAddressOfPlane(surface, plane) -
-		    (const char *)IOSurfaceGetBaseAddress(surface));
+	if (plane != 0 && plane >= planes) {
+		snprintf(why, why_size, "plane %u of %zu", plane, planes);
+		goto fail;
 	}
+	const size_t offset = b2l_plane_at(surface, plane);     /* round 146: plane 0 has a start of its own too */
 	if (stride % 64 || offset % 64) {
 		snprintf(why, why_size, "rows of %zu bytes at offset %zu (the Mali needs multiples of 64)", stride, offset);
 		goto fail;

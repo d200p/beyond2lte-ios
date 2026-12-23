@@ -294,6 +294,12 @@ int main(void){
   exe_path="/usr/sbin/bluetoothd";assert(POLICY()==1&&!vnode_refs);
   exe_path="/usr/libexec/videocodecd";process.setugid=true;assert(POLICY()==0);process.setugid=false;
   exe_path=NULL;assert(POLICY()==1&&!vnode_refs);vtenc_ready=0;
+  /* Round 146, airplayd: the same library, the same rights. */
+  exe_path="/usr/libexec/airplayd";assert(POLICY()==1&&!vnode_refs);
+  vtenc_ready=1;assert(POLICY()==(1|2|32)&&!vnode_refs);
+  exe_path="/usr/libexec/airplayd2";assert(POLICY()==1);
+  exe_path="/usr/libexec/airplayd";process.setugid=true;assert(POLICY()==0);process.setugid=false;
+  exe_path=NULL;vtenc_ready=0;
   /* Round 144, locationd: the apps' library may be inserted while the sensor hub has something to tell it; no interposing. */
   exe_path="/usr/libexec/locationd";assert(POLICY()==1&&!vnode_refs);
   kbd_ready=1;assert(POLICY()==1&&!vnode_refs);kbd_ready=0;tells=1;assert(POLICY()==1&&!vnode_refs);

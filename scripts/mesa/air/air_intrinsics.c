@@ -1706,18 +1706,19 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
          return air_error(c, "intrinsic: memcpy of a run-time length");
       if (src->ptr.class == AIR_PTR_TEXTURE || src->ptr.class == AIR_PTR_SAMPLER)
          return air_copy_handles(c, dst, src, bytes);
-      /* in 4-byte pieces, which is what every memcpy in the corpus is a
-       * multiple of (they copy float vectors out of constant buffers)
+      /* in 4-byte pieces, then (S10 port, round 146) 2 and 1 for what is left, as
+       * the memset below: Pride's updateParticles copies the 14 bytes of a struct of
+       * floats and a half
        */
-      if (bytes % 4)
-         return air_error(c, "intrinsic: memcpy of %u bytes", (unsigned)bytes);
-      for (uint64_t off = 0; off < bytes; off += 4) {
+      for (uint64_t off = 0; off < bytes;) {
+         const unsigned step = bytes - off >= 4 ? 4 : bytes - off >= 2 ? 2 : 1;
          struct air_ptr s = air_ptr_add(c, src->ptr, nir_imm_int(&c->b, off));
          struct air_ptr d = air_ptr_add(c, dst->ptr, nir_imm_int(&c->b, off));
-         static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
-         nir_def *v = air_load_ptr(c, s, &u32, 4);
-         if (!v || !air_store_ptr(c, d, v, 4))
+         const struct air_type t = { .kind = AIR_TYPE_INT, .bits = step * 8 };
+         nir_def *v = air_load_ptr(c, s, &t, step);
+         if (!v || !air_store_ptr(c, d, v, step))
             return false;
+         off += step;
       }
       return true;
    }
@@ -1746,10 +1747,8 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
        * store of whatever bit size the value has.
        *
        * Three stores and not a byte loop, because the length is a constant and
-       * a byte loop would emit eighteen of them. `llvm.memcpy` keeps its
-       * multiple-of-four refusal: a tail there needs a LOAD of the same odd
-       * width as well, nothing in the image asks for one, and a lowering with
-       * no customer is a lowering with no test.
+       * a byte loop would emit eighteen of them. `llvm.memcpy`'s tail is done
+       * the same way.
        */
       uint64_t off = 0;
       for (; off + 4 <= bytes; off += 4) {

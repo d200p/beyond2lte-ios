@@ -2148,3 +2148,24 @@ Known and left: the device's lock is still held while the GPU works, so a new te
 it; a command buffer waits for the GPU before its commit returns; the kernel runs all programs' work in the order it came; and
 a shader that puts a different pointer in a local in each branch gets the last branch's (`air_to_nir.c`, `slot_at_zero`). Of
 the libraries at hand only VFX has such shaders, its ray tracing kernels and `compute_pbr_lighting`.
+
+## Round 146 (boot 153): tables of constants, buffers nobody bound, planes of a surface
+
+- **A table of constants read at a computed place.** `constant half3 colors[11]` and `colors[n]`: the AIR frontend makes it
+  NIR's `load_constant`, and Panfrost's Bifrost compiler has no code for that. It said "Unhandled intrinsic" on a stderr
+  nobody sees and went on with a value nothing had made. A lone number was whatever the register held; a vector ended the
+  process in the compiler, the first time its parts were asked for: the Pride wallpaper's extension, twice in boot 153. Of
+  the libraries at hand Pride (its quad's corners, its palettes), VectorKit (the weights of four blurs) and VFX (splines,
+  the instanced cube) have such tables. `b2l_const_table.h` makes the read a choice between the table's values, halving it
+  each time, before anything else sees the shader: 11 colours are at most ten choices for each part, none when the place is
+  known, and equal neighbours are one. `patch_bi_unhandled.py`: an operation the compiler has no code for is said in our log
+  ("THE COMPILER HAS NO CODE FOR ...") and reads as 0. `tests/test_const_table.py`; with Mesa itself, `b2l_pass_check.c`.
+- **Three refusals of the same boot.** A phi whose operands are constant expressions (the palettes of Pride's lights) was
+  taken for a loop's. A copy of 14 bytes (Pride's particles) was refused for not being whole words. And VFX's
+  `custom_mesh_vert` (the Weather wallpaper) asks whether a buffer is null, which has an answer now: a storage buffer nobody
+  bound is bound to zeros with a size no other binding is given (`AIR_NO_BUFFER_BYTES`), and the shader compares the size.
+  `tests/air/*.ll`, made up here, go through the frontend in the Mesa workflow.
+- **Where a surface's pixels begin.** A texture on a surface without planes, or on its plane 0, was taken to begin at the
+  surface's first byte. The surface AirPlay's encoder reads says 512 for its plane 0, so the brightness was written 512 bytes
+  before the place it is read from, and the car showed the colours 512 pixels to the side of what they belong to. Every plane
+  begins where the surface says now, for the GPU and for the processor: `b2l_surface_at.h`, `tests/test_surface_at.py`.

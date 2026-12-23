@@ -46,6 +46,7 @@
 #include "panfrost/util/pan_ir.h"
 #include "nir_air.h"
 #include "b2l_mali_uapi.h"
+#include "b2l_const_table.h"
 
 #define B2L_EXPORT __attribute__((visibility("default")))
 
@@ -289,6 +290,7 @@ run_job(unsigned job, const struct air_metallib_function *f, int texture_functio
    }
    unsigned air_instrs = count_instrs(nir);
    uint64_t tt = now_us();
+   b2l_const_tables(nir);
    tidy(nir);
    unsigned tidy_instrs = count_instrs(nir);
    if (slow || t1 - t0 > 5000000)

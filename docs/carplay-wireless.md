@@ -823,3 +823,27 @@ What the next try should show, in this order: 0x4E0E of 57 bytes; "a car's AirPl
 connection, from the car to our control port (the invitation) or from us to its port 7000; in iOS's own log an endpoint with
 CarPlayControlSupported N. iAP2's lines and en0's link have the time since the start now, so the two can be laid side by side.
 The phone should have been on for two minutes before (the name on USB comes 100 s after the start).
+
+## Round 146: the first picture in the car (boot 153)
+
+CarPlay opened in the car, with three defects in the picture. The session, the invitation and the touch were right: the
+events of the car's screen reach iOS.
+
+**The colours lay 512 pixels to the side.** Ours, in the graphics library: `docs/metal-on-panfrost.md`, round 146.
+
+**The picture only changed when CarPlay was opened again.** AirPlay's virtual display asks VideoToolbox for an encoder of kind
+'ftvc', and the one iOS gives it is FaceTime's, which is made to sit on Apple's encoder chip. Here it finds the software H.264
+encoder underneath, and gives back every frame after the first as dropped, thirty a second. The car keeps the first picture
+until a new session brings another. So airplayd gets the software encoder itself: `userspace/b2l-vtenc.c` registers in it an
+encoder of kind 'ftvc' with a rating above FaceTime's, whose making function makes iOS's own plain 'avc1' encoder and sets an
+average rate of 5 Mbit/s. If anything is missing on the way, or the encoder is not made, VideoToolbox goes on to FaceTime's as
+before (`tests/test_vtenc.py`, `tests/test_exec_devices.py`).
+
+**The bottom quarter had no detail**, exactly the last quarter, in each picture. Its blocks are there and carry no residual.
+Why is not proven; it is expected to go with the wrapper around the encoder. What is there instead of a proof is a test on the
+phone: 20 s after videocodecd starts, `userspace/b2l-h264-check.c` encodes a drawn picture of the car's size with the settings
+the car gets, decodes it, and compares it band by band, then does the same with other settings (rate, slices, cores). The lines
+are "b2l-vtenc: CarPlay's picture, <settings>: GOOD" or "NOT GOOD: ...", in iOS's log and without a car
+(`tests/test_h264_check.py`). In the longer run the right encoder is the Exynos chip's own.
+
+`b2l_vtenc=0` in the loader's arguments leaves both programs as iOS has them.
