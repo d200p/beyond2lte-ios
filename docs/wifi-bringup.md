@@ -1984,3 +1984,38 @@ driver polls the rings and does not read that mailbox, which fits the drops
 with the display off that round 115 ended by turning the saving off. It
 needs the mailbox's request and acknowledgement first: a piece of work of
 its own.
+
+### Round 144: a served link that lasts, and what it costs
+
+Found by reading, checked against the model of the chip (tests/test_wifi_gen1.py);
+none of it seen on the phone yet.
+
+- **Event buffers.** The firmware has four to put its events in. An event
+  read by a command's wait (WLC_UP brings one) did not go back when the next
+  thing was a scan: each radio restart after three silent scans lost one,
+  and with none left the firmware has nowhere to put a scan's results or a
+  link's end, until the phone starts again. Every scan gives them back first.
+- **A look at an idle link** read the control ring's read index and two
+  mailbox words nobody used, one of them in another 4 KiB window, made 48 KiB
+  of rings coherent and wrote an index that had not changed: 329 register
+  reads and 43 writes, 100 to 500 times a second. Now the three write indices
+  and the new items only: 31 and 4. A pass's frames share one doorbell (each
+  had its own, two window moves apart). `b2l_wifi_light=0`: as before.
+- **The display off**: a frame for a group (broadcast, multicast) keeps the
+  loop quick for five looks, not a hundred. With one a second the loop runs
+  about 1500 times a minute in the model, 7000 before; boots 142 to 146
+  showed 8000 to 10000 for a phone nobody used. A frame of the phone's or for
+  it still gives the hundred. The 60 s account says how many passes came
+  50 ms apart. `b2l_wifi_dark_ms=0` takes the whole of it away.
+- **The pairwise key renewed by the network** on a served link (some routers,
+  once an hour or so). Message 1 overwrote the key in use although nothing in
+  it proves who sent it, and the new key never went into the firmware: the
+  link was dead until the network let go. The new key is made beside the old
+  one, message 3 proves it, and it goes in when message 4 is out; the
+  phone's frames wait for that. A key in use is never set again, and a
+  replay counter that does not grow is ignored.
+- **A failed access to the rings** ends the radio's thread and with it Wi-Fi
+  until the phone starts again (not seen in any log so far). The station side
+  is told now and refuses at once what iOS asks; before, each scan waited
+  20 s and each join 60 s for a thread that was gone. Bringing the chip up a
+  second time is not done.

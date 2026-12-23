@@ -42,6 +42,7 @@ unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dw
 int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks);
 int b2l_wifi_sta_gives_way(void);
 unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most);
+void b2l_wifi_sta_gone(void);
 
 enum { STA_NONE, STA_SCAN, STA_JOIN, STA_LEAVE };
 #define STA_PASSIVE     1u
@@ -59,6 +60,7 @@ static struct {
 } box;
 static int sta_pending;                         /* read by the radio's service loop without the lock */
 static unsigned box_seq, taken_seq;             /* the request asked last; the one the radio took last */
+static int radio_given, radio_gone;             /* round 144: the radio's thread serves this file; it has ended */
 
 /* What the station is doing and has joined. Under b2l_sta_lock. */
 static enum hakios_sta_phase phase = HAKIOS_STA_OFF;
@@ -127,6 +129,10 @@ ask(int kind, const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass, unsig
 
 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
 	lck_mtx_lock(&b2l_sta_lock);
+	if (radio_gone) {
+		lck_mtx_unlock(&b2l_sta_lock);
+		return ENXIO;
+	}
 	box.kind = kind;
 	box.busy = 1;
 	box.done = 0;
@@ -375,6 +381,8 @@ b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_
 	phase = HAKIOS_STA_IDLE;
 	powered = 1;
 	rejoin_owed = 0;
+	radio_given = 1;
+	radio_gone = 0;
 	bzero(&standing, sizeof(standing));
 	if (ssid != NULL && ssid_len >= 1 && ssid_len <= 32 && pass != NULL && pass_len >= 8 && pass_len <= 64) {
 		standing.security = HAKIOS_STA_WPA2_PSK;
@@ -690,5 +698,33 @@ b2l_wifi_sta_left(int error)
 		printf("B2L WIFI STA: scans with a list of channels %u (%u done again on every channel, lists %s, refused %u); "
 		    "joins of ours that let somebody go first %u\n", plans_made, plans_again,
 		    plan_believed ? "believed" : "not believed yet", plan_refusals, gave_way);
+	}
+}
+
+/*
+ * Round 144: the radio's thread is about to end (an access to the chip's rings failed, the firmware is halted and the
+ * link to it closed). Nobody takes a request from the box any more: until now each scan iOS asked for waited its 20 s
+ * and each join its 60 s, one after the other, until the phone was restarted. The request that waits is refused, what
+ * comes after it too, and the boundary goes back to where it is before the radio is there. (The order matters: the
+ * boundary waits for the call under way, and that call is the one refused here.)
+ */
+void
+b2l_wifi_sta_gone(void)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	const int given = radio_given;
+	radio_given = 0;
+	radio_gone = 1;
+	rejoin_owed = 0;
+	if (box.busy && !box.done) {
+		box.error = ENXIO;
+		box.done = 1;
+	}
+	sta_pending = 0;
+	lck_mtx_unlock(&b2l_sta_lock);
+	thread_wakeup((event_t)&box.done);
+	if (given) {
+		hakios_sta_attach(NULL);
+		printf("B2L WIFI STA: the radio's thread has ended: no Wi-Fi until the phone starts again\n");
 	}
 }

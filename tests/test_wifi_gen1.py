@@ -79,6 +79,7 @@ static unsigned refused135;              /* round 135: the scenario of a bring-u
 /* round 135: a join's first pass, where the network was last heard. 0: not heard anywhere (no such pass); 1: heard on
  * channel 36 and still there; 2: heard there, gone now (the pass hears nothing, every channel follows) */
 static unsigned on135, on135_asked, on135_listed;
+static unsigned heavy144;       /* round 144: b2l_wifi_light=0 */
 static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     assert(size == 4);
     if (!strcmp(name, "b2l_wifi_defer")) return 0;     /* round 103: the default, 360 s */
@@ -95,6 +96,10 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
         *(uint32_t *)value = given; return 1;
     }
     if (!strcmp(name, "b2l_wifi_dark_ms")) return 0;   /* round 136: the default, 50 ms (the display is lit here) */
+    if (!strcmp(name, "b2l_wifi_light")) {      /* round 144: not given, or 0 (as before it) */
+        if (!heavy144) return 0;
+        *(uint32_t *)value = 0; return 1;
+    }
     assert(!strcmp(name, "b2l_wifi_diag")); *(uint32_t *)value = mode; return 1;
 }
 static uint64_t mach_absolute_time(void) { return now_us; }
@@ -112,6 +117,12 @@ typedef int wait_result_t;
 typedef struct host_thread *thread_t;
 typedef void (*thread_continue_t)(void *, wait_result_t);
 static unsigned thread_starts, thread_fail, threads_released, deferred_s;
+/* Round 144: a link that is served, one thing at a time. 1: nothing moves, what a look costs; 2: frames waiting in
+ * en0, what sending them costs; 3: the display off and a frame for everybody each second; 4: the pairwise key
+ * renewed, after somebody else's message 1; 5: scans, and the radio down and up, again and again; 6: an access to
+ * the chip's rings that fails. */
+static unsigned r144, step144, reads144, writes144, moves144, tx_db144, pair144, keys144, quick144, mark144, rx_posts144;
+static uint64_t since144;
 static void delay_for_interval(unsigned n, unsigned unit) {
     if (unit == NSEC_PER_SEC) {
         /* The deferral sleeps before any mapping; it is not part of the probe's time. */
@@ -119,7 +130,7 @@ static void delay_for_interval(unsigned n, unsigned unit) {
     }
     assert(unit == NSEC_PER_MSEC && (n == 1 || n == 20 || n == 200 ||
         (mode >= 5 && (n == 9 || n == 100)) || (mode >= 11 && n == 6000) || (mode >= 18 && n == 1000) ||
-        (mode >= 25 && (n == 2 || n == 10)))); now_us += n * 1000;
+        (mode >= 25 && (n == 2 || n == 10)) || (mode >= 26 && n == 50 && r144 == 3))); now_us += n * 1000;
 }
 static kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *out) {
     assert(mode >= 11 && !thread_starts++ && !maps);
@@ -131,7 +142,9 @@ static kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread
 static void thread_deallocate(thread_t thread) { assert(thread == (thread_t)&thread_starts); threads_released++; }
 void read_frandom(void *p, unsigned n) {
     assert(mode >= 11 && (n == 128 || (mode >= 23 && (n == 32 || n == 4))));   /* mode 23: SNonce, xid */
-    for (unsigned i = 0; i < n; i++) ((uint8_t *)p)[i] = (uint8_t)(0xa5u ^ i);
+    static unsigned nonces;
+    if (n == 32) nonces++;                      /* round 144: no nonce comes twice */
+    for (unsigned i = 0; i < n; i++) ((uint8_t *)p)[i] = (uint8_t)(0xa5u ^ i ^ (n == 32 ? nonces << 5 : 0));
 }
 /* S10 port, mode 13: phone memory as the CPU sees it (host_cpu) and as the
  * chip sees it (host_dram); only the cache calls move bytes between them. */
@@ -275,7 +288,7 @@ static void flowcreate23(const uint8_t *b);
 static void flowdelete23(const uint8_t *b);
 /* round 111, mode 26: bsd/net/b2l_wifi_sta.c as the radio sees it (a script of iOS's requests) */
 static unsigned sta_started, sta_step, sta_done_n, sta_heard, sta_heard_resets, sta_joined, sta_left_n, net_wireless;
-static int sta_done_err[8], sta_left_err[4];
+static int sta_done_err[16], sta_left_err[4];
 /* round 134: a scan's list of channels and time, what the radio says came of it, a join of ours that gives way.
  * r134: which script of requests (0: the older ones); plan134_*: the list the next scans carry, what the chip makes
  * of a list (refused; nothing heard); gives134: somebody waits for the radio. */
@@ -294,6 +307,7 @@ static void tcm13_write(uint32_t address, uint32_t value) {
         (address >= 0x2f0720 && address < 0x2f072c) || (address >= 0x2f0730 && address < 0x2f073c);
     int shared = address == 0x2f0034 || address == 0x2f0038 || address == 0x2f003c || address == 0x2f0054;
     assert(mode >= 13 && host_allocs == 1 && (ring_mem || index || shared));
+    if (r144 == 6 && step144 > 20 && address == 0x2f0738) return;      /* round 144: a write the chip loses */
     if (address == 0x2f0700 && hostready13)  /* mode 19: the indices wrap */
         assert(master13_on() && ((value == 6 && !db0_13) || (mode >= 14 && value == 7 && db0_13 == 1) ||
             (mode >= 15 && db0_13 >= 2 && value != tcm13(0x2f0700) && value < 64)));
@@ -396,6 +410,7 @@ static void scan18_deliver(void) {
     while (escan18 && scan18_next <= 5 && nev18) {
         if (scan18_next == 5 && host13_fault == 15) return;
         if (j26_deaf && sta_step > 1 && !j26_downs) { if (!scan18_next) j26_silent++; scan18_next = 5; }   /* only the final event */
+        if (r144 == 5 && quick144) { if (!scan18_next) j26_silent++; scan18_next = 5; }
         if (plan134_now_silent || (deaf134 && mode >= 26 && sta_started)) scan18_next = 5;    /* round 134: likewise */
         const unsigned id = ev18[--nev18], last = scan18_next == 5, datalen = last ? 12 : mode >= 23 ? 162 : 140;
         uint8_t packet[256] = { 0 };
@@ -639,7 +654,19 @@ static void iovar15(uint32_t value) {
         memcpy(&index, k, 4); memcpy(&len, k + 4, 4); memcpy(&algo, k + 112, 4); memcpy(&flags, k + 116, 4);
         memcpy(&init, k + 132, 4); memcpy(&hi, k + 140, 4); memcpy(&lo, k + 144, 2);
         assert(mode >= 23 && length == 173 && j23_msg == 4 && len == 16 && algo == 4);
-        if (j23_keys == 0) assert(index == 0 && flags == 2 && !memcmp(k + 8, j23_ptk + 32, 16) && !memcmp(k + 156, j23_aa, 6));
+        if (r144 == 4 && j23_keys >= 2) {       /* round 144: each key set once, the pairwise one after message 4 */
+            keys144++;
+            if (keys144 == 2) {
+                assert(pair144 == 3 && index == 0 && flags == 2 && !init && !memcmp(k + 8, j23_ptk + 32, 16) &&
+                    !memcmp(k + 156, j23_aa, 6));
+                pair144 = 4;
+            } else {
+                assert((keys144 == 1 && index == 2 && !memcmp(k + 8, j23_gtk2, 16)) ||
+                    (keys144 == 3 && index == 1 && !memcmp(k + 8, j23_gtk, 16) && pair144 == 6));
+                assert(!flags && init == 1 && lo == 5 && !hi && j23_rekey == 2);
+            }
+        }
+        else if (j23_keys == 0) assert(index == 0 && flags == 2 && !memcmp(k + 8, j23_ptk + 32, 16) && !memcmp(k + 156, j23_aa, 6));
         else if (j23_keys == 1) assert(index == 1 && !flags && !memcmp(k + 8, j23_gtk, 16) && init == 1 && lo == 5 && !hi);
         else assert(mode >= 25 && j23_keys == 2 && j23_rekey == 2 && index == 2 && !flags && !memcmp(k + 8, j23_gtk2, 16) &&
             init == 1 && lo == 5 && !hi);       /* round 110: the renewed group key */
@@ -684,6 +711,9 @@ static void iovar15(uint32_t value) {
         if (v2) assert(q[8] == 2 && !q[9] && q[10] == 76 && !q[11]);  /* wl_scan_params_v2_t version, length */
         /* mode 23: the fourth escan names it; mode 26: a join's directed pass names the network iOS asked for */
         const unsigned directed = mode >= 26 ? q[ssid] != 0 : mode >= 23 && escans18 == 3;
+        /* round 144: each scan iOS asks for starts with all four event buffers in the chip's hands, whatever took
+         * one before it (WLC_UP's event was read by its command's wait and its buffer never given back) */
+        if (mode >= 26 && sta_started) assert(nev18 == 4);
         if (directed) {
             assert(q[ssid] == 8 && !q[ssid + 1] && !q[ssid + 2] && !q[ssid + 3] &&
                 !memcmp(q + ssid + 4, mode >= 26 && !r134 && !join135 ? "OtherNet" : "ModelNet", 8));
@@ -703,7 +733,7 @@ static void iovar15(uint32_t value) {
         /* (what a list left in the parameters is gone with it: nothing after them but the list itself) */
         for (unsigned b = list_at + list_bytes; b < list_at + 64 + 8; b++) assert(!q[b]);
         /* mode 20: a second pass, 21: an active one, 23: a directed one when the network was not heard */
-        assert(escans18 < (mode >= 26 ? (r134 ? 12u : 8u) : mode >= 23 && (j23_fault == 4 || j23_fault == 5) ? 5u :
+        assert(escans18 < (mode >= 26 ? (r144 ? 20u : r134 ? 12u : 8u) : mode >= 23 && (j23_fault == 4 || j23_fault == 5) ? 5u :
             mode >= 21 ? 4u : mode >= 20 ? 3u : 2u));
         escans18++;
         console18("000001.500 wl0: escan from 00:90:4c:c5:12:38\n");
@@ -847,8 +877,17 @@ static void flowdelete23(const uint8_t *b) {
     const uint32_t done[6] = { 0x06u, 0x301u, 0x00020000u, 0, 0, 0 };
     d2h13(done);
 }
+static void message3_144(unsigned replay) {
+    /* the group key it carries is the one in use: key id 2 */
+    static const uint8_t kde[8] = { 0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x02, 0x00 };
+    uint8_t plain[48] = { 0 }, wrapped[56];
+    memcpy(plain, j23_rsn, 22); memcpy(plain + 22, kde, 8); memcpy(plain + 30, j23_gtk2, 16); plain[46] = 0xdd;
+    b2l_aes_wrap(j23_ptk + 16, plain, 6, wrapped);
+    eapol23(0x13ca, replay, wrapped, sizeof(wrapped), 1);
+}
 static void tx23(uint32_t value) {
     const unsigned w = tcm13(0x2f0708);
+    tx_db144++;
     if (j26_stuck && j23_keys >= 2) return;             /* the firmware takes no more frames */
     assert(mode >= 23 && j23_flow && value == (0xff000000u | w) && w != j23_tx_r);
     for (; j23_tx_r != w; j23_tx_r = (j23_tx_r + 1) % 64) {
@@ -869,7 +908,30 @@ static void tx23(uint32_t value) {
             const unsigned info = (unsigned)(p[5] << 8 | p[6]);
             uint8_t frame[256], mic[16];
             memcpy(frame, p, len);
-            if (info == 0x010a) {                           /* message 2 */
+            if (r144 == 4 && j23_msg == 4 && info == 0x010a && pair144 == 0) {
+                /* what the station says to somebody who does not know the network's key: nothing that counts */
+                assert(len == 121 && p[16] == 0x40);
+            } else if (r144 == 4 && j23_msg == 4 && info == 0x010a) {
+                assert(pair144 == 1 && len == 121 && p[16] == 4 && p[98] == 22 && !memcmp(p + 99, j23_rsn, 22));
+                assert(memcmp(j23_snonce, p + 17, 32));     /* a nonce of its own */
+                memcpy(j23_snonce, p + 17, 32);
+                ptk23();
+                mic23(frame, len, mic);
+                assert(!memcmp(mic, p + 81, 16));
+                pair144 = 2;
+                message3_144(5);
+            } else if (r144 == 4 && info == 0x030a && pair144) {
+                assert((pair144 == 2 && p[16] == 5) || (pair144 == 4 && p[16] == 6));
+                assert(len == 99);
+                mic23(frame, len, mic);
+                assert(!memcmp(mic, p + 81, 16));
+                pair144++;                                  /* 3: the new key is due; 5: message 4 a second time */
+            } else if (r144 == 4 && info == 0x0302 && pair144) {
+                assert(pair144 == 6 && j23_rekey == 1 && len == 99 && p[16] == 7);
+                mic23(frame, len, mic);
+                assert(!memcmp(mic, p + 81, 16));
+                j23_rekey = 2;
+            } else if (info == 0x010a) {                           /* message 2 */
                 assert(j23_msg == 0 && len == 121 && p[16] == 1 && p[98] == 22 && !memcmp(p + 99, j23_rsn, 22));
                 memcpy(j23_snonce, p + 17, 32);
                 ptk23();
@@ -900,6 +962,7 @@ static void tx23(uint32_t value) {
         if (mode >= 25) {
             /* round 110: en0's frame, the stub's ARP request (broadcast, who-has) */
             assert(type == 0x0806 && j23_keys >= 2 && len == 28 && p[0] == 0 && p[1] == 1 && p[7] == 1);
+            assert(pair144 != 3);       /* round 144: none between message 4 and the new pairwise key */
             for (unsigned i = 0; i < 6; i++) assert(t[8 + i] == 0xff);
             j23_arp++;
             assert(!j26_burst || p[27] == (uint8_t)(j23_arp - 1));      /* in order, none twice */
@@ -953,16 +1016,104 @@ void b2l_net_input(const uint8_t *frame, unsigned length) {
     net_inputs++;
 }
 static uint64_t burst_end_us;
+/* Round 144: asked once in each pass of the service loop, so the script of a served link is here. */
+static void frame144(int group) {
+    memset(net_frame23, 0, sizeof(net_frame23));
+    memcpy(net_frame23, j23_spa, 6); if (group) memset(net_frame23, 0xff, 6);
+    memcpy(net_frame23 + 6, j23_aa, 6); net_frame23[12] = 0x08;
+    net_frame23[14] = 0x45; net_frame23[17] = 36; net_frame23[22] = 64; net_frame23[23] = 17;
+    rx23(net_frame23, sizeof(net_frame23));
+}
+static void pass144(void) {
+    const unsigned pass = ++step144;
+    if (r144 == 1 || r144 == 2) {
+        if (pass == 10) { reads144 = writes144 = moves144 = tx_db144 = 0; }
+        if (r144 == 2 && pass == 10) { j23_arp = 0; j26_burst = 1200; net_dequeues = 0; }
+        /* (frames both ways, more than the completion rings hold: they wrap within a look) */
+        if (r144 == 2 && pass >= 10 && pass < 110) for (unsigned i = 0; i < 10; i++) frame144(0);
+        if (pass != 110) return;
+        if (r144 == 1) {
+            printf("  a look at a link where nothing moves: %u.%02u register reads, %u.%02u writes, %u window moves in 100\n",
+                reads144 / 100, reads144 % 100, writes144 / 100, writes144 % 100, moves144);
+            /* two guards and three indices, no window moved, the read index not written again */
+            assert(heavy144 ? moves144 == 200 && reads144 / 100 > 300 : !moves144 && reads144 / 100 <= 45);
+        } else {
+            printf("  1200 frames of en0 sent with %u doorbells, %u window moves while 1000 came in\n", tx_db144, moves144);
+            assert(j23_arp == 1200 && net_inputs == 1000 && (heavy144 ? tx_db144 == 1200 : tx_db144 <= 30));
+            j26_burst = 0;
+        }
+        ev23(6, 0, 3, 0);
+    } else if (r144 == 6) {
+        if (pass == 30) frame144(0);            /* its completion's read index does not reach the chip */
+        assert(pass < 40);
+    } else if (r144 == 3) {
+        /* the display off: a frame for everybody each second for a minute, then one for this phone */
+        if (pass == 1) since144 = now_us;
+        const unsigned s = (unsigned)((now_us - since144) / 1000000);
+        if (quick144 < s && s <= 60) { quick144 = s; frame144(1); if (s == 1) mark144 = pass; }
+        if (s == 61 && quick144 == 60) {
+            printf("  the display off, a frame for everybody each second: %u passes in 60 s\n", pass - mark144);
+            assert(net_inputs == 60 && pass - mark144 < 1800);
+            quick144 = 61; since144 = now_us - 61000000; frame144(0); mark144 = pass;
+        }
+        if (s == 62 && quick144 == 61) {        /* after it a hundred quick looks, as with the display lit */
+            assert(net_inputs == 61 && pass - mark144 >= 100 && pass - mark144 < 130);
+            quick144 = 62;
+            ev23(6, 0, 3, 0);
+        }
+    } else if (r144 == 4) {
+        static const uint8_t kde1[8] = { 0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x01, 0x00 };
+        uint8_t plain[24], wrapped[32], kept[32];
+        switch (pass) {
+        case 5:         /* somebody else's message 1: another nonce, a high replay counter, no MIC (it has none) */
+            memcpy(kept, j23_anonce, 32);
+            memset(j23_anonce, 0x99, 32);
+            eapol23(0x008a, 0x40, NULL, 0, 0);
+            memcpy(j23_anonce, kept, 32);
+            break;
+        case 15:        /* the keys in use are as before: the group key is renewed with them */
+            assert(!keys144); rekey23();
+            break;
+        case 25:        /* the network's own: a new nonce, the next replay counter */
+            assert(keys144 == 1 && j23_rekey == 2);
+            for (unsigned i = 0; i < 32; i++) j23_anonce[i] = (uint8_t)(0x31 + 11 * i);
+            pair144 = 1;
+            eapol23(0x008a, 4, NULL, 0, 0);
+            break;
+        case 45:        /* message 4 got lost: message 3 again, a counter higher */
+            assert(pair144 == 4 && keys144 == 2); message3_144(6);
+            break;
+        case 55:        /* and once more as it was, by somebody who heard it */
+            assert(pair144 == 5 && keys144 == 2); message3_144(6);
+            break;
+        case 65:        /* the group key is renewed with the new keys */
+            assert(pair144 == 5 && keys144 == 2);
+            pair144 = 6;
+            memcpy(plain, kde1, 8); memcpy(plain + 8, j23_gtk, 16);
+            b2l_aes_wrap(j23_ptk + 16, plain, 3, wrapped);
+            j23_rekey = 1;
+            eapol23(0x1382, 7, wrapped, sizeof(wrapped), 1);
+            break;
+        case 75:
+            assert(keys144 == 3 && j23_rekey == 2 && j23_arp >= 60);
+            ev23(6, 0, 3, 0);
+            break;
+        }
+    }
+}
 /* round 136: whether frames wait (the service loop counts why it left them) */
-unsigned b2l_net_waiting(void) { return j26_burst && net_dequeues != j26_burst; }
-/* round 136: the display, for the slower look at an idle link (lit in every case here) */
-int b2l_fb_display_is_off(void) { return 0; }
+unsigned b2l_net_waiting(void) {
+    if (r144) pass144();
+    return j26_burst && net_dequeues != j26_burst;
+}
+/* round 136: the display, for the slower look at an idle link (lit but in round 144's case 3) */
+int b2l_fb_display_is_off(void) { return r144 == 3; }
 unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) {
     assert(net_up && room >= 1514 && net_dequeues < 100000);
     if (j26_burst) {
         /* round 115: 200 ARP requests as fast as they are taken, then nothing, then the network lets go */
         if (net_dequeues == j26_burst) {
-            if (!j26_stuck && now_us > burst_end_us + 2000000) { j26_burst = 0; net_dequeues = 100; ev23(6, 0, 3, 0); }
+            if (!j26_stuck && !r144 && now_us > burst_end_us + 2000000) { j26_burst = 0; net_dequeues = 100; ev23(6, 0, 3, 0); }
             return 0;
         }
         uint8_t a[42] = { 0 };
@@ -972,7 +1123,8 @@ unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) {
         memcpy(frame, a, sizeof(a));
         return sizeof(a);
     }
-    switch (++net_dequeues) {
+    if (r144 && (r144 != 4 || (net_dequeues++ & 1))) return 0;      /* case 4: a frame of en0 in every pass */
+    switch (r144 ? 1 : ++net_dequeues) {
     case 1: {   /* the stack's ARP request: who has (an address), broadcast */
         uint8_t a[42] = { 0 };
         memset(a, 0xff, 6); memcpy(a + 6, net_mac, 6); a[12] = 0x08; a[13] = 0x06;
@@ -1101,6 +1253,12 @@ int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, ui
         if (sta_step++) assert(j26_downs == (sta_step > 4));
         return 1;
     }
+    if (r144 == 5) {    /* twelve scans: heard, then nothing nine times (the radio down and up after each three), heard */
+        const unsigned n = sta_step++;
+        quick144 = n > 0 && n < 10;             /* the chip hears nobody */
+        if (n) assert(j26_downs == (n - 1) / 3);
+        return n < 11 ? 1 : -1;
+    }
     if (sta_only_join) {
         if (sta_step++) return -1;
         memcpy(ssid, "ModelNet", 8); *ssid_len = 8; memcpy(pass, "model passphrase", 16); *pass_len = 16;
@@ -1133,7 +1291,7 @@ int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, ui
     }
 }
 int b2l_wifi_sta_pending(void) { return !sta_only_join && sta_step == 3 && net_dequeues >= 6; }  /* the leave, asked while served */
-void b2l_wifi_sta_done(int error) { assert(mode >= 26 && sta_done_n < 8); sta_done_err[sta_done_n++] = error; }
+void b2l_wifi_sta_done(int error) { assert(mode >= 26 && sta_done_n < 16); sta_done_err[sta_done_n++] = error; }
 /* round 135: where the network a join names was last heard: this model's ModelNet on channel 36, when told so */
 unsigned b2l_wifi_sta_heard_on(const uint8_t *ssid, unsigned ssid_len, uint16_t *chanspecs, unsigned most) {
     assert(mode >= 26 && sta_started && most == 4 && ssid && ssid_len == 8 && chanspecs);
@@ -1176,6 +1334,9 @@ void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned s
     sta_joined++;
 }
 void b2l_wifi_sta_left(int error) { assert(mode >= 26 && !net_up && sta_left_n < 4); sta_left_err[sta_left_n++] = error; }
+/* round 144: the radio's thread tells it once, as the last thing, however it ended */
+static unsigned gone144;
+void b2l_wifi_sta_gone(void) { assert(mode >= 26 && !net_up && !gone144++); }
 /* The station's receive buffers, posted again after each frame. */
 static void rxrepost23(uint32_t value) {
     const unsigned w = tcm13(0x2f0704), r = tcm13(0x2f0714);
@@ -1184,7 +1345,8 @@ static void rxrepost23(uint32_t value) {
         const uint8_t *b = host_dram + 0x1000 + 32 * i;
         uint32_t request, low, high;
         memcpy(&request, b + 4, 4); memcpy(&low, b + 24, 4); memcpy(&high, b + 28, 4);
-        assert(b[0] == 0x11 && b[3] == (1 + i) % 253 && request >= 0x100 && request < 0x100 + RX_COUNT);
+        /* (round 144: the epoch counts the posts, not the ring's places: another one after 512) */
+        assert(b[0] == 0x11 && b[3] == (1 + rx_posts144++) % 253 && request >= 0x100 && request < 0x100 + RX_COUNT);
         assert((unsigned)(b[10] | b[11] << 8) == RXLEN && low == HOST13_PA + RX_BASE + 2048 * (request - 0x100) && !high);
         for (unsigned k = 0; k < nrx23_free; k++) assert(rx23_free[k] != request);
         assert(nrx23_free < 512); rx23_free[nrx23_free++] = request;
@@ -1208,6 +1370,7 @@ static void rxpost22(uint32_t value) {
     }
     tcm11[(0x2f0714 - 0x170000) / 4] = rx22_take;
     for (unsigned i = 0; i < rx22_take; i++) rx23_free[nrx23_free++] = 0x100 + i;
+    rx_posts144 = RX_COUNT;
 }
 static void pcie13_write(unsigned off, uint32_t value) {
     static const uint32_t rings[5][3] = { { 0x00000, 64, 40 }, { 0x01000, 512, 32 }, { 0x05000, 64, 24 },
@@ -1301,6 +1464,7 @@ static int boot11_window(uint32_t window) {
          (mode >= 13 && window == 0x18003000));
 }
 static uint32_t host_read(uintptr_t address, unsigned off) {
+    reads144++;
     unsigned i = region_index(address); assert(!(off & 3) && off < 0x4000); powered(i);
     int allowed = (i == 0 && off == 0x71c) ||
         (i == 1 && (off == 0x80 || off == 0x84)) ||
@@ -1490,6 +1654,7 @@ static uint32_t host_read(uintptr_t address, unsigned off) {
     return memory[i][off/4];
 }
 static void host_write(uintptr_t address, unsigned off, uint32_t value) {
+    writes144++; moves144 += address == (uintptr_t)memory[9] && off == 0x2080;
     unsigned i = region_index(address); assert(!(off & 3) && off < 0x4000); powered(i);
     uint32_t before = memory[i][off/4], mask = 0;
     if (i == 10) {
@@ -1712,6 +1877,7 @@ static void reset(unsigned which, unsigned failure) {
     on135_asked = on135_listed = 0;
     plan134_told = plan134_refused_told = plan134_again = plan134_networks = plan134_now_silent = 0;
     gives134 = gives134_asked = deaf134 = 0; plan134_believed = 0;
+    gone144 = step144 = reads144 = writes144 = moves144 = tx_db144 = pair144 = keys144 = quick144 = mark144 = 0;
     net_wireless_calls = net_wireless_early = mif_raised = 0;
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
     wifi_host = NULL; wifi_host_pa = 0; wifi_master = 0;
@@ -2945,6 +3111,31 @@ int main(void) {
             "a join of ours gives way after its first scan, only when somebody waits");
     }
     r134 = 0; home135 = 0;
+    /* Round 144: a link that is served, one thing at a time; then the radio restarted three times */
+    for (unsigned c144 = 1; c144 <= 8; c144++) {
+        heavy144 = c144 > 6; r144 = heavy144 ? c144 - 6 : c144;     /* 7, 8: 1 and 2 with b2l_wifi_light=0 */
+        reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+        firmware_fixture_clm();
+        firmware_fixture_join("ModelNet", "model passphrase");
+        host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0; sta_only_join = r144 != 5;
+        b2l_wifi_diag_start();
+        verify_quiet();
+        assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase"));
+        assert(sta_joined == (r144 != 5) && sta_left_n == (r144 != 5) && gone144 == 1);
+        if (r144 == 6)
+            assert(sta_left_err[0] == 5 && sta_step == 1 && strstr(logs, ": a ring access failed\n"));
+        if (r144 == 3)
+            assert(strstr(logs, " of those passes came 50 ms after the one before, the display off; ") && quick144 == 62);
+        if (r144 == 4)
+            assert(strstr(logs, "mode 25: pairwise key renewed by the network (1 so far): status 0\n") && step144 == 75 &&
+                strstr(logs, "mode 25: a pairwise key message did not check (MIC, nonce or replay counter): ignored\n"));
+        if (r144 == 5) assert(j26_downs == 3 && sta_done_n == 11 && nev18 == 4);
+        static const char *const what144[] = { "a look at an idle link", "the frames of a pass, one doorbell",
+            "the display off, frames for everybody", "the pairwise key renewed on a served link",
+            "the radio restarted three times, no event buffer lost", "a failed ring access, the station side told" };
+        printf("Firmware join, mode 26, round 144: %s%s: passed\n", what144[r144 - 1], heavy144 ? " (b2l_wifi_light=0)" : "");
+    }
+    r144 = heavy144 = 0; sta_only_join = 0;
     puts("Firmware join, mode 26: iOS's scan, joins and leave; flow ring 2 deleted and made again between links passed");
 }
 '''

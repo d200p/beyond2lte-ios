@@ -35,6 +35,7 @@ PROGRAM = r'''
 /* XNU's errno values (bsd/sys/errno.h), as the radio passes them */
 #define ENOENT 2
 #define EIO 5
+#define ENXIO 6
 #define EINVAL 22
 #define EOPNOTSUPP 45
 #define ECONNRESET 54
@@ -181,6 +182,8 @@ static void radio_other_refused(void) {
     b2l_wifi_sta_done(EAUTH);
 }
 
+/* round 144: the radio takes the scan and ends before it is done */
+static void radio_ends(void) { assert(take() == 1); b2l_wifi_sta_gone(); }
 static void state(struct hakios_sta_state *s) { memset(s, 0x55, sizeof(*s)); attached->state(s); }
 static unsigned heard_n, heard_strong;
 static void each(const struct hakios_sta_bss *b, void *c) {
@@ -482,6 +485,28 @@ int main(void) {
         /* a half record is no record: a name without a passphrase asks for nothing either */
         assert(!b2l_wifi_sta_start(mac, (const uint8_t *)"HomeNet", 7, NULL, 0) && standing_asks == asks);
         assert(!b2l_wifi_sta_start(mac, NULL, 0, (const uint8_t *)"secret passphrase", 17) && standing_asks == asks);
+    }
+    /* ---- round 144: the radio's thread ends (a failed access to the chip) ---- */
+    {
+        assert(!b2l_wifi_sta_start(mac, NULL, 0, NULL, 0) && attached == &ops);
+        /* a scan is waiting when it does: it ends at once, refused, and not after its 20 s */
+        const unsigned out = sleeps_out;
+        memset(&sc, 0, sizeof(sc));
+        radio_do = radio_ends;
+        assert(attached->scan(&sc) == ENXIO && attached == NULL && !b2l_wifi_sta_pending());
+        ops.state(&s);
+        assert(s.phase == HAKIOS_STA_IDLE);
+        /* and nothing asked after it waits for a thread that is not there */
+        radio_do = NULL;
+        assert(ops.scan(&sc) == ENXIO && ops.join(&j) == ENXIO && sleeps_out == out && !b2l_wifi_sta_pending());
+        /* told twice (or before it was ever given): nothing more */
+        attached = &ops;
+        b2l_wifi_sta_gone();
+        assert(attached == &ops);
+        /* given again: it serves again */
+        assert(!b2l_wifi_sta_start(mac, NULL, 0, NULL, 0));
+        radio_do = radio_scan;
+        assert(!attached->scan(&sc));
     }
     assert(wakeups >= 2 * radio_runs && sleeps_out >= 5);    /* every request and answer woke the other side */
     puts("ok");
