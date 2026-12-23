@@ -44,6 +44,13 @@ uint32_t b2l_log_page_crc(const uint8_t page[B2L_LOG_PAGE_BYTES]);
 void b2l_log_make_header(uint8_t page[B2L_LOG_PAGE_BYTES],uint64_t epoch);
 int b2l_log_parse_header(const uint8_t page[B2L_LOG_PAGE_BYTES],uint64_t*epoch);
 int b2l_log_writer_open(struct b2l_log_writer*,const struct b2l_log_sink*);
+/*
+ * Round 144: a start goes on after the last record of the start before, instead of at the first one, so the region keeps
+ * the last few starts (boot 148's console, the one of a car test, was lost under boot 149's). The records are looked
+ * through once, by the worker, buffer_bytes at a time (whole pages); until then the writer begins at record 0. The
+ * layout on disk is the same: every record already names its epoch and its index.
+ */
+int b2l_log_writer_resume(struct b2l_log_writer*,void*buffer,size_t buffer_bytes);
 /* Single worker only. Cursor/index commit only after the entire batch syncs. */
 int b2l_log_writer_drain(struct b2l_log_writer*,const struct b2l_log_ring*,unsigned max_records);
 #endif

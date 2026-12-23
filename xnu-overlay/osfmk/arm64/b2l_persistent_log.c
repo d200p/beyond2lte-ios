@@ -807,6 +807,10 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
 {
     unsigned reports=0,ticks=0;
     bool clocks_reported=false;
+    static uint8_t pages[128*1024] __attribute__((aligned(4096)));
+    int resumed=b2l_log_writer_resume(&disk_writer,pages,sizeof(pages));
+    b2l_early_trace("B2L LOG: this start is epoch %llu, from record %llu of the region (%d): the starts before it stay until it comes round\n",
+        disk_writer.epoch,disk_writer.record_index,resumed);
     for(;;){
         /* For the first 300 s, drain every second and leave a TICK line, so
          * the last line on disk dates a stall to within about one second. */

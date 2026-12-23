@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
 """Read the B2L SYSTEM log tail from recovery and decode it; never write a device."""
-import argparse,json,re,shlex,subprocess,sys
+import argparse,importlib.util,json,re,shlex,struct,subprocess,sys
 from pathlib import Path
 REGION=16*1024*1024
 
@@ -23,6 +23,15 @@ def main():
  if len(data)!=REGION:p.error('short recovery read')
  with raw.open('xb') as f:f.write(data)
  subprocess.run([sys.executable,str(Path(__file__).with_name('b2l-log-region.py')),'decode',str(raw),'--text',str(a.output)],check=True)
+ # Round 144: the starts before the last one, as far as they are still there, beside it as NAME.epochN.txt.
+ spec=importlib.util.spec_from_file_location('region',Path(__file__).with_name('b2l-log-region.py'));region=importlib.util.module_from_spec(spec);spec.loader.exec_module(region)
+ heads=[]
+ for i in (0,1):
+  try:heads.append(region.parse_header(data[i*4096:(i+1)*4096])['epoch'])
+  except ValueError:pass
+ epochs={struct.unpack_from('<Q',data,at+16)[0] for at in range(8192,REGION,4096) if data[at:at+8]==region.RECORD_MAGIC}
+ for e in sorted(x for x in epochs if x<max(heads)):
+  subprocess.run([sys.executable,str(Path(__file__).with_name('b2l-log-region.py')),'decode',str(raw),'--epoch',str(e),'--text',str(a.output.with_suffix('.epoch%d.txt'%e))],check=True)
  print(json.dumps({'raw_bytes':len(data),'text_bytes':a.output.stat().st_size,'device_writes':False}))
 
 if __name__=='__main__':main()

@@ -125,6 +125,30 @@ int b2l_log_writer_open(struct b2l_log_writer*w,const struct b2l_log_sink*s)
     err=s->sync(s->context);if(err)return err;
     w->active=1;return 0;
 }
+int b2l_log_writer_resume(struct b2l_log_writer*w,void*buffer,size_t bytes)
+{
+    if(!w||!w->active||!buffer||bytes<B2L_LOG_PAGE_BYTES||bytes%B2L_LOG_PAGE_BYTES)return B2L_LOG_BAD_ARGUMENT;
+    if(w->cursor||w->record_index)return B2L_LOG_BAD_ARGUMENT;      /* it has begun to write */
+    uint64_t epoch=0,index=0;int found=0;
+    for(uint32_t slot=0;slot<B2L_LOG_RECORD_COUNT;){
+        uint32_t pages=(uint32_t)(bytes/B2L_LOG_PAGE_BYTES);
+        if(pages>B2L_LOG_RECORD_COUNT-slot)pages=B2L_LOG_RECORD_COUNT-slot;
+        int err=w->sink.read(w->sink.context,B2L_LOG_DATA_OFFSET+(uint64_t)slot*B2L_LOG_PAGE_BYTES,buffer,(size_t)pages*B2L_LOG_PAGE_BYTES);
+        if(err)return err;
+        for(uint32_t i=0;i<pages;i++,slot++){
+            const uint8_t*p=(const uint8_t*)buffer+(size_t)i*B2L_LOG_PAGE_BYTES;
+            if(!equal(p,record_magic,8)||get32(p+8)!=1||get32(p+12)!=64)continue;
+            uint64_t e=get64(p+16),n=get64(p+24);
+            if(e>=w->epoch||n>=B2L_LOG_SEQUENCE_LIMIT||n%B2L_LOG_RECORD_COUNT!=slot)continue;
+            if(found&&(e<epoch||(e==epoch&&n<=index)))continue;
+            /* The sum is slow (a bit at a time): only of a record that begins a later start, or stands before a gap. */
+            if((!found||e!=epoch||n!=index+1)&&get32(p+48)!=b2l_log_page_crc(p))continue;
+            found=1;epoch=e;index=n;
+        }
+    }
+    if(found)w->record_index=index+1;
+    return 0;
+}
 int b2l_log_writer_drain(struct b2l_log_writer*w,const struct b2l_log_ring*r,unsigned limit)
 {
     if(!w||!r||!w->active||!limit||limit>B2L_LOG_RECORD_COUNT)return B2L_LOG_BAD_ARGUMENT;

@@ -36,6 +36,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest='cmd',required=True)
     ini=sub.add_parser('init');ini.add_argument('output',type=Path)
     dec=sub.add_parser('decode');dec.add_argument('input',type=Path);dec.add_argument('--offset',type=lambda x:int(x,0),default=0);dec.add_argument('--text',type=Path)
+    dec.add_argument('--epoch',type=int,help='an earlier start (round 144: the region keeps the last few); by default the last one')
     a=ap.parse_args()
     if a.cmd=='init':
         with a.output.open('xb') as f:
@@ -48,9 +49,12 @@ def main():
             try:hs.append((parse_header(f.read(PAGE)),i))
             except ValueError:pass
         if not hs:raise SystemExit('no valid region header')
-        h,slot=max(hs,key=lambda x:(x[0]['epoch'],-x[1]));records=[];bad=0
+        h,slot=max(hs,key=lambda x:(x[0]['epoch'],-x[1]));records=[];bad=0;starts={}
+        if a.epoch is not None:h=dict(h,epoch=a.epoch)
         for i in range(h['count']):
             f.seek(a.offset+DATA_OFFSET+i*PAGE);q=f.read(PAGE)
+            if len(q)==PAGE and q[:8]==RECORD_MAGIC and struct.unpack_from('<I',q,48)[0]==crc(q):
+                e=struct.unpack_from('<Q',q,16)[0];starts[e]=starts.get(e,0)+1
             try:
                 r=parse_record(q,h['epoch'])
                 if r['index']%h['count']!=i:raise ValueError('misplaced record')
@@ -70,5 +74,6 @@ def main():
         if hole:text.extend(('\n[B2L LOG: %d missing byte positions]\n'%hole).encode())
         last=r['first']+r['span']
     if a.text:a.text.write_bytes(text)
-    print(json.dumps({'epoch':h['epoch'],'header_slot':slot,'valid_records':len(records),'ignored_pages':bad,'missing_positions':missing,'first_sequence':records[0]['first'] if records else None,'end_sequence':last,'producer_drops':records[-1]['drops'] if records else None,'text_bytes':len(text)}))
+    print(json.dumps({'epoch':h['epoch'],'header_slot':slot,'valid_records':len(records),'ignored_pages':bad,'missing_positions':missing,'first_sequence':records[0]['first'] if records else None,'end_sequence':last,'producer_drops':records[-1]['drops'] if records else None,'text_bytes':len(text),
+        'starts':{str(e):starts[e] for e in sorted(starts)}}))
 if __name__=='__main__':main()

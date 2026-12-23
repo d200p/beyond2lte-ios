@@ -19,7 +19,7 @@ static void*reader_thread(void*arg){(void)arg;while(atomic_load(&running)){
 static void*append_thread(void*arg){for(unsigned i=0;i<30000;i++)b2l_log_ring_append(&concurrent,(uint8_t)(uintptr_t)arg);return 0;}
 static void*bulk_thread(void*arg){uint8_t line[16];memset(line,(int)(uintptr_t)arg,16);for(unsigned i=0;i<1000;i++)b2l_log_ring_append_bytes(&concurrent,line,sizeof(line));return 0;}
 struct disk{uint8_t*data;unsigned reads,writes,syncs;unsigned failread,failwrite,failsync;};
-static int rd(void*ctx,uint64_t offset,void*out,size_t n){struct disk*d=ctx;assert(n==4096&&offset<=B2L_LOG_REGION_BYTES-n&&offset%4096==0);d->reads++;if(d->failread&&d->reads==d->failread)return 73;memcpy(out,d->data+offset,n);return 0;}
+static int rd(void*ctx,uint64_t offset,void*out,size_t n){struct disk*d=ctx;assert(n&&n%4096==0&&offset<=B2L_LOG_REGION_BYTES-n&&offset%4096==0);d->reads++;if(d->failread&&d->reads==d->failread)return 73;memcpy(out,d->data+offset,n);return 0;}
 static int wr(void*ctx,uint64_t offset,const void*in,size_t n){struct disk*d=ctx;assert(n==4096&&offset<=B2L_LOG_REGION_BYTES-n&&offset%4096==0);d->writes++;if(d->failwrite&&d->writes==d->failwrite){memcpy(d->data+offset,in,31);return 74;}memcpy(d->data+offset,in,n);return 0;}
 static int sy(void*ctx){struct disk*d=ctx;d->syncs++;return d->failsync&&d->syncs==d->failsync?75:0;}
 static uint32_t u32(const uint8_t*p){return p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -80,6 +80,30 @@ int main(int argc,char**argv){
  w.record_index=B2L_LOG_RECORD_COUNT+3;w.cursor=0;
  assert(!b2l_log_writer_drain(&w,&ring,1));p=d.data+8192+3*4096;assert(u64(p+24)==B2L_LOG_RECORD_COUNT+3);
  struct b2l_log_writer next={0};assert(!b2l_log_writer_open(&next,&sink)&&next.epoch==9);
+ /* Round 144: the next start goes on after the last record of the newest one before it. */
+ static uint8_t look[7*4096];
+ assert(b2l_log_writer_resume(&next,look,4097)==B2L_LOG_BAD_ARGUMENT&&b2l_log_writer_resume(&next,look,0)==B2L_LOG_BAD_ARGUMENT);
+ assert(!b2l_log_writer_resume(&next,look,sizeof look)&&next.record_index==B2L_LOG_RECORD_COUNT+4);
+ {
+  uint8_t*slot=d.data+8192+3*4096;                          /* its last record torn: the one before counts */
+  slot[600]^=1;next.record_index=0;assert(!b2l_log_writer_resume(&next,look,4096)&&next.record_index!=B2L_LOG_RECORD_COUNT+4&&next.record_index);slot[600]^=1;
+  next.record_index=0;d.failread=d.reads+2;assert(b2l_log_writer_resume(&next,look,sizeof look)==73&&next.record_index==0);d.failread=0;
+  uint8_t*kept=malloc(B2L_LOG_REGION_BYTES);assert(kept);memcpy(kept,d.data,B2L_LOG_REGION_BYTES);
+  /* Starts one after another, each with its own number of records; the last comes round the end of the region. */
+  memset(d.data,0,B2L_LOG_REGION_BYTES);b2l_log_make_header(d.data,20);b2l_log_make_header(d.data+4096,19);
+  uint64_t at=0;const unsigned lengths[5]={9,1,B2L_LOG_RECORD_COUNT-40,64,5};
+  for(unsigned s=0;s<5;s++){
+   struct b2l_log_writer o={0};static struct b2l_log_ring r;memset(&r,0,sizeof r);
+   assert(!b2l_log_writer_open(&o,&sink)&&o.epoch==21+s&&!b2l_log_writer_resume(&o,look,sizeof look)&&o.record_index==at);
+   for(unsigned k=0;k<lengths[s];k++){b2l_log_ring_append(&r,(uint8_t)('A'+s));assert(!b2l_log_writer_drain(&o,&r,1));}
+   at+=lengths[s];assert(o.record_index==at);
+   assert(b2l_log_writer_resume(&o,look,sizeof look)==B2L_LOG_BAD_ARGUMENT);
+  }
+  unsigned of[5]={0};
+  for(unsigned i=0;i<B2L_LOG_RECORD_COUNT;i++){const uint8_t*q=d.data+8192+(size_t)i*4096;if(!memcmp(q,"B2LLOGPG",8)){assert(u64(q+16)>=21&&u64(q+16)<=25&&u64(q+24)%B2L_LOG_RECORD_COUNT==i&&q[512]=='A'+u64(q+16)-21);of[u64(q+16)-21]++;}}
+  assert(of[0]==0&&of[1]==0&&of[3]==64&&of[4]==5&&of[2]==B2L_LOG_RECORD_COUNT-69);
+  memcpy(d.data,kept,B2L_LOG_REGION_BYTES);free(kept);next.record_index=0;assert(!b2l_log_writer_resume(&next,look,sizeof look)&&next.record_index==B2L_LOG_RECORD_COUNT+4);
+ }
  assert(!b2l_log_writer_drain(&next,&ring,1));
  if(argc>1){FILE*f=fopen(argv[1],"wb");assert(f);assert(fwrite(d.data,1,B2L_LOG_REGION_BYTES,f)==B2L_LOG_REGION_BYTES);assert(!fclose(f));}
  free(d.data);puts("actual log core concurrency, wrap, framing, IO failures: PASS");return 0;

@@ -28,6 +28,11 @@ The valid header with the highest epoch wins. A new epoch is written to the
 opposite header and synchronized before worker startup or any data record.
 Epoch exhaustion fails closed.
 
+Since round 144 a start does not write from the region's first page again but goes on after the newest record it finds
+there, so the earlier starts stay readable until the ring comes round to them (a start takes 700 to 3,000 of the 4,094
+pages). Boot 148's log was lost this way: the phone was started once more before it was read. The layout on the disk is the
+same; the header still names the newest epoch only.
+
 Provision a new private raw region file with:
 
 ```
@@ -106,8 +111,8 @@ Decode a saved region or full image using:
 python3 scripts/b2l-log-region.py decode IMAGE --offset REGION_OFFSET --text LOG.txt
 ```
 
-The decoder selects the latest valid epoch, reports ignored pages, truncation,
-missing positions and the producer-drop lower bound. It inserts explicit gap
+The decoder selects the latest valid epoch, or the one `--epoch N` names (the JSON's "starts" lists what the region holds),
+reports ignored pages, truncation, missing positions and the producer-drop lower bound. It inserts explicit gap
 markers instead of silently joining text across missing positions.
 
 ## Verification and limits
@@ -131,5 +136,5 @@ native UFS initialization, or failure in the disk path can prevent persistence.
 Run `python3 scripts/pull-b2l-log.py --serial DEVICE_SERIAL --output out/logs/BOOT.txt`
 from rooted beyond2lte recovery. The tool checks recovery/device identity, reads
 only the final 16 MiB of SYSTEM, saves the private raw region beside the decoded
-text and refuses existing output paths. It never writes a phone partition.
+text and refuses existing output paths; earlier starts that are still there go beside it as `NAME.epochN.txt`. It never writes a phone partition.
 The decoded hardware log, screenshots and raw region remain ignored artifacts.
