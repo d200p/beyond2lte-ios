@@ -58,14 +58,46 @@ static void setup(void){memset(memory,0,sizeof(memory));fail_write=false;strcpy(
 static int issue(proc_t p){putargs(&issueargs,sizeof(issueargs));return b2l_extension_syscall(p,5,0x1000);}
 static int consume(proc_t p,uint64_t*out){struct b2l_ext_consume_args a={0x4000,73,0x5000};putargs(&a,sizeof(a));int e=b2l_extension_syscall(p,6,0x1000);if(!e)memcpy(out,memory+0x5000,8);return e;}
 static int release(proc_t p,uint64_t handle){struct b2l_ext_release_args a={handle,0,0};putargs(&a,sizeof(a));return b2l_extension_syscall(p,7,0x1000);}
-static void reset_registry(void){for(unsigned i=0;i<B2L_EXT_TOKENS;i++)memset(&B2L_EXT_TOKEN_AT(i),0,sizeof(B2L_EXT_TOKEN_AT(i)));for(unsigned i=0;i<B2L_EXT_HANDLES;i++)memset(&B2L_EXT_HANDLE_AT(i),0,sizeof(B2L_EXT_HANDLE_AT(i)));}
-static unsigned token_count(void){unsigned n=0;for(unsigned i=0;i<B2L_EXT_TOKENS;i++)n+=B2L_EXT_TOKEN_AT(i).used;return n;}
+static void reset_registry(void){for(unsigned i=0;i<B2L_EXT_TOKENS;i++)memset(&B2L_EXT_TOKEN_AT(i),0,sizeof(B2L_EXT_TOKEN_AT(i)));for(unsigned i=0;i<B2L_EXT_HANDLES;i++)memset(&B2L_EXT_HANDLE_AT(i),0,sizeof(B2L_EXT_HANDLE_AT(i)));b2l_ext_spent=b2l_ext_free_from=b2l_ext_spent_from=0;}
+/* the tokens somebody holds, or is about to: not the spent ones */
+static unsigned token_count(void){unsigned n=0;for(unsigned i=0;i<B2L_EXT_TOKENS;i++)n+=B2L_EXT_TOKEN_AT(i).used&&!B2L_EXT_TOKEN_AT(i).spent;return n;}
 static unsigned handle_count(void){unsigned n=0;for(unsigned i=0;i<B2L_EXT_HANDLES;i++)n+=B2L_EXT_HANDLE_AT(i).used;return n;}
 static void test_basic(void){
  reset_registry();setup();assert(!issue(&processes[0]));assert(token_count()==1);assert(!memcmp(memory+0x4000,"b2l-dev-",8));uint64_t h,h2;
  assert(!consume(&processes[1],&h)&&h>0&&h<=INT64_MAX);assert(!consume(&processes[1],&h2)&&h2!=h);assert(handle_count()==2);
  assert(release(&processes[2],h)==ENOENT&&handle_count()==2);assert(!release(&processes[1],h));assert(release(&processes[1],h)==ENOENT);
- assert(!release(&processes[1],h2));assert(!token_count()&&!handle_count());assert(consume(&processes[1],&h)==ENOENT);
+ assert(!release(&processes[1],h2));assert(!token_count()&&!handle_count());
+}
+/* Round 143: a token is good until the restart, whoever released it or ended. */
+static void test_spent_tokens(void){
+ reset_registry();setup();assert(!issue(&processes[0]));uint64_t h,h2;
+ assert(!consume(&processes[1],&h)&&!release(&processes[1],h)&&b2l_ext_spent==1);
+ assert(!consume(&processes[2],&h)&&token_count()==1&&!b2l_ext_spent);   /* again, by another */
+ b2l_extension_process_exit(&processes[0]);assert(token_count()==1);      /* the issuer goes, it is held */
+ assert(!consume(&processes[1],&h2)&&!release(&processes[2],h)&&token_count()==1&&!release(&processes[1],h2)&&b2l_ext_spent==1);
+ fail_write=true;assert(consume(&processes[1],&h)==EFAULT);fail_write=false;assert(b2l_ext_spent==1&&!handle_count());
+ assert(!consume(&processes[1],&h)&&!release(&processes[1],h));
+ setup();assert(!issue(&processes[0])&&token_count()==1);b2l_extension_process_exit(&processes[0]);assert(b2l_ext_spent==2);
+ assert(!consume(&processes[3],&h)&&token_count()==1);                    /* its issuer ended before anyone took it */
+ b2l_extension_process_exit(&processes[3]);assert(b2l_ext_spent==2);
+ /* one meant for a process goes with it */
+ setup();issueargs.flags=0x30000;issueargs.target_pid=processes[1].pid;issueargs.target_version=processes[1].version;
+ assert(!issue(&processes[0])&&!consume(&processes[1],&h)&&!release(&processes[1],h)&&!consume(&processes[1],&h)&&!release(&processes[1],h)&&b2l_ext_spent==3);
+ b2l_extension_process_exit(&processes[1]);assert(b2l_ext_spent==2&&consume(&processes[1],&h)==ENOENT);
+ /* never more than the limit of them, the first spent going first, and never one that is held */
+ reset_registry();setup();assert(!issue(&processes[0])&&!consume(&processes[2],&h));char held[73],first[73],other[73];memcpy(held,memory+0x4000,73);
+ for(unsigned i=0;i<B2L_EXT_SPENT+500;i++){
+  setup();assert(!issue(&processes[0]));if(i==0)memcpy(first,memory+0x4000,73);if(i==600)memcpy(other,memory+0x4000,73);
+  assert(!consume(&processes[1],&h2)&&!release(&processes[1],h2)&&b2l_ext_spent<=B2L_EXT_SPENT+B2L_EXT_TOKEN_CHUNK);
+ }
+ assert(B2L_EXT_TOKENS<=B2L_EXT_SPENT+2*B2L_EXT_TOKEN_CHUNK&&token_count()==1);
+ memcpy(memory+0x4000,first,73);assert(consume(&processes[1],&h2)==ENOENT);
+ memcpy(memory+0x4000,other,73);assert(!consume(&processes[1],&h2)&&!release(&processes[1],h2));
+ memcpy(memory+0x4000,held,73);assert(!consume(&processes[1],&h2)&&!release(&processes[1],h2)&&!release(&processes[2],h));
+ /* with no memory for more, one spent is enough */
+ reset_registry();setup();while(token_count()<B2L_EXT_TOKENS-1)assert(!issue(&processes[0]));
+ assert(!issue(&processes[0])&&!consume(&processes[1],&h2)&&!release(&processes[1],h2)&&b2l_ext_spent==1);
+ allocation_fail=true;setup();assert(!issue(&processes[0])&&!b2l_ext_spent&&!consume(&processes[1],&h2));assert(issue(&processes[0])!=0);allocation_fail=false;
 }
 static void test_native_container_classes(void){
  const char*names[]={"com.apple.sandbox.container","com.apple.sandbox.application-group","com.apple.sandbox.system-container","com.apple.sandbox.system-group"};
@@ -114,7 +146,7 @@ static void test_resource_kinds(void){
  setup();strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServiceMediaLibrary");issueargs.type=B2L_EXT_GENERIC;issueargs.resource=0;
  assert(!issue(&processes[0])&&!B2L_EXT_TOKEN_AT(0).path[0]);assert(!consume(&processes[1],&h)&&!release(&processes[1],h)&&!token_count());
  for(unsigned type=B2L_EXT_MACH;type<=B2L_EXT_IOKIT_CLASS;type++){
-  setup();strcpy((char*)memory+0x2000,"com.apple.app-sandbox.mach");strcpy((char*)memory+0x3000,"com.apple.Sharing.AirDrop");issueargs.type=type;
+  reset_registry();setup();strcpy((char*)memory+0x2000,"com.apple.app-sandbox.mach");strcpy((char*)memory+0x3000,"com.apple.Sharing.AirDrop");issueargs.type=type;
   issueargs.flags=0x30000;issueargs.target_pid=processes[1].pid;issueargs.target_version=processes[1].version;
   assert(!issue(&processes[0])&&B2L_EXT_TOKEN_AT(0).type==type);assert(consume(&processes[2],&h)==EPERM);assert(!consume(&processes[1],&h));
   /* a release by path retires files only */
@@ -184,7 +216,7 @@ static void test_capacity_and_path_release(void){
  assert(token_count()==1024&&B2L_EXT_TOKENS>=1024);
  strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServicePhotos");strcpy((char*)memory+0x3000,"/");assert(!issue(&processes[0]));
  uint64_t photos;assert(!consume(&processes[1],&photos));assert(!release(&processes[1],photos));
- setup();unsigned target=B2L_EXT_TOKENS;while(token_count()<target)assert(!issue(&processes[0]));
+ reset_registry();setup();unsigned target=B2L_EXT_TOKENS;while(token_count()<target)assert(!issue(&processes[0]));
  allocation_fail=true;assert(issue(&processes[0])==ENOMEM);allocation_fail=false;
  assert(!issue(&processes[0]));b2l_extension_process_exit(&processes[0]);assert(!token_count());
  setup();assert(!issue(&processes[0]));uint64_t h;for(unsigned i=0;i<2048;i++)assert(!consume(&processes[1],&h));unsigned target_handles=B2L_EXT_HANDLES;while(handle_count()<target_handles)assert(!consume(&processes[1],&h));allocation_fail=true;assert(consume(&processes[1],&h)==ENOMEM);allocation_fail=false;assert(!consume(&processes[1],&h));
@@ -193,7 +225,7 @@ static void test_capacity_and_path_release(void){
 }
 static void *worker(void*arg){unsigned i=(unsigned)(uintptr_t)arg;for(unsigned n=0;n<300;n++){setup();struct b2l_ext_issue_args a=issueargs;putargs(&a,sizeof(a));assert(!b2l_extension_syscall(&processes[i],5,0x1000));uint64_t h;assert(!consume(&processes[i],&h));assert(!release(&processes[i],h));}return NULL;}
 static void test_concurrency(void){reset_registry();pthread_t ts[8];for(unsigned i=0;i<8;i++)assert(!pthread_create(&ts[i],NULL,worker,(void*)(uintptr_t)i));for(unsigned i=0;i<8;i++)assert(!pthread_join(ts[i],NULL));assert(!token_count()&&!handle_count());}
-int main(void){for(unsigned i=0;i<12;i++)processes[i]=(struct proc){10000+i,100+(int)i,20+i,true};test_issue_trace_budgets();test_native_container_classes();test_tcc_native_file_class();test_resource_kinds();test_basic();test_copy_rollback();test_bindings_and_exit();test_publication_races();test_validation();test_capacity_and_path_release();test_concurrency();assert(!strstr(diag_output,"b2l-dev-"));assert(diag_used<16384);puts("B2L extension actual registry: native container and TCC file classes, service, driver and generic kinds, bounded per-class diagnostics, malformed-name rejection, ABI, transfer/owner/refcount, copies/rollback, forged/stale/bound tokens, malformed input, growth beyond old limits, Photos after 1024 issues, ENOMEM rollback, exit cleanup and 8-thread concurrency passed");}
+int main(void){for(unsigned i=0;i<12;i++)processes[i]=(struct proc){10000+i,100+(int)i,20+i,true};test_issue_trace_budgets();test_native_container_classes();test_tcc_native_file_class();test_resource_kinds();test_basic();test_spent_tokens();test_copy_rollback();test_bindings_and_exit();test_publication_races();test_validation();test_capacity_and_path_release();test_concurrency();assert(!strstr(diag_output,"b2l-dev-"));assert(diag_used<16384);puts("B2L extension actual registry: native container and TCC file classes, service, driver and generic kinds, bounded per-class diagnostics, malformed-name rejection, ABI, transfer/owner/refcount, copies/rollback, forged/stale/bound tokens, malformed input, tokens good after a release and an exit, their limit, growth beyond old limits, Photos after 1024 issues, ENOMEM rollback, exit cleanup and 8-thread concurrency passed");}
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-ext-test-') as td:
     d=pathlib.Path(td);(d/'test.c').write_text(body)

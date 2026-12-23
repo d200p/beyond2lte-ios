@@ -1441,7 +1441,11 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_fsid, vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
-	VATTR_RETURN(vap, va_dataprotect_class, st.pclass);
+	/*
+	 * A file with no class of its own has the volume's: C, "until first unlocked" (boot 146: spotlightknowledged makes
+	 * a file, asks for its class, and stops with an assertion when it is not C). Nothing is encrypted here either way.
+	 */
+	VATTR_RETURN(vap, va_dataprotect_class, node->n_type == VREG && st.pclass == 0 ? PROTECTION_CLASS_C : st.pclass);
 	VATTR_RETURN(vap, va_document_id, st.docid);
 	VATTR_RETURN(vap, va_write_gencount, st.gencount != 0 ? st.gencount : 1);
 	VATTR_RETURN(vap, va_parentid, node->n_id == APFS_ROOT_DIR_INO_NUM ? APFS_ROOT_DIR_INO_NUM : st.parent);

@@ -99,6 +99,7 @@ extern "C" int proc_selfpid(void);
 extern "C" int get_preemption_level(void);
 extern "C" ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
 extern "C" pmap_t get_task_pmap(task_t task);
+extern "C" void b2l_task_graphics_memory(task_t task);          /* patches/0091 */
 
 #define B2L_GPU_PMU_PAGE       0x15862000ull
 #define B2L_GPU_PMU_EMBEDDED   0x104           /* EMBEDDED_G3D_STATUS */
@@ -3255,7 +3256,11 @@ bool
 B2LMaliUserClient::start(IOService *provider)
 {
 	owner = OSDynamicCast(B2LMali, provider);
-	return owner != NULL && IOUserClient::start(provider);
+	if (owner == NULL || !IOUserClient::start(provider)) {
+		return false;
+	}
+	b2l_task_graphics_memory(clientTask);
+	return true;
 }
 
 IOReturn

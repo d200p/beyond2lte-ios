@@ -2079,3 +2079,28 @@ way: a struct in a buffer, with numbers as they are and eight bytes for each buf
 Limits: the set is read when the draw is encoded, so a program that fills it afterwards, or on the GPU, is not followed;
 pipelines, function tables and acceleration structures in a set are ignored. `tests/test_argument_buffers.py` goes from
 what the program writes by `[[id(n)]]` to what the draw finds by byte. What the sky looks like is not known yet.
+
+### Round 143: what else boot 146 asked for
+
+- **Waiting without a thread.** Swift's `await commandBuffer.completed()` calls `__waitUntilCompletedAsync:`, which our
+  command buffers did not have. The block is called once, at once when the buffer is over already. With it came the methods
+  that only say who a thing belongs to (`setResponsibleProcess:`, `setResponsibleTaskIDs:count:`, `protectionOptions`,
+  `globalTraceObjectID`, `isCompressed`, `allowGPUOptimizedContents`). `tests/test_metal_handlers.py`.
+- **The codes of a video frame.** Pixel formats 540 to 545 read a frame's numbers as they are: red is Cr, green the luma,
+  blue Cb, and VideoToolbox does the colours in a shader of its own. Maps asked for one over every tile it had decoded,
+  more than 256 times, and got none. `tests/test_ycc.py`.
+- **Memory.** iOS gives its small services limits that count on a driver whose memory is the kernel's: 14 MB for MapKit's
+  snapshot service, which went over that with Mesa's compiler and caches in it, three times in one boot. A task that opens
+  the GPU gets 96 MB more (patch 0091).
+
+### Round 143: IOSurfaceSharedEvent
+
+SpringBoard asks for a listener of these events at its start, Core ML (Siri's own models too) for events and listeners, and
+each was told "unsupported". `B2LSurface.cpp` now makes them: the value lives in memory that every process holding the event
+can read and only the kernel writes; signalling, waiting and leaving word are two traps and five methods, listed above
+`B2LSurfaceEvent`. `tests/test_surface_event.py`.
+
+One thing is refused on purpose, trap 10: adding an event to what a surface's readers wait for. Core Animation does it for a
+drawable shown "on finish", and then waits for the GPU's driver to signal, which `b2l-metal` does not do; refused, it shows
+the drawable at once, and by then our GPU has always finished. Before this round the trap was not refused but missing, and
+XNU answers a missing trap with success.

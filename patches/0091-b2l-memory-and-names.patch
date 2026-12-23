@@ -1,0 +1,92 @@
+S10 port, round 143 (boot 146).
+
+1. Room for the graphics library in a process's memory limit.
+2. vm.compressor.swapper.*: the names iOS 27's PerfPowerServices asks for the
+   counters this kernel has under its older ones.
+
+--- a/osfmk/kern/task.h
++++ b/osfmk/kern/task.h
+@@ -403,6 +403,9 @@
+ #define TF_USE_PSET_HINT_CLUSTER_TYPE 0x00200000                        /* bind task to task->pset_hint->pset_type */
+ #define TF_DYLD_ALL_IMAGE_FINAL   0x00400000                            /* all_image_info_addr can no longer be changed */
+ #define TF_HASPROC              0x00800000                              /* task points to a proc */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#define TF_B2L_GRAPHICS         0x01000000                              /* round 143: has the graphics library in it */
++#endif
+ #define TF_GAME_MODE            0x40000000                              /* Set the game mode bit for CLPC */
+ #define TF_CARPLAY_MODE         0x80000000                              /* Set the carplay mode bit for CLPC */
+ 
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7601,6 +7601,37 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * S10 port, round 143.  iOS gives its small services limits that count on a
++ * driver whose memory is the kernel's: 14 MB for MapKit's SnapshotService.
++ * Here the shader compiler, its tables and its caches are Mesa's, in the
++ * process itself, so that service went over 14 MB four seconds into its work
++ * and jetsam ended it, three times in boot 146: no picture for the Maps
++ * widget.  Who opens the GPU has this much more, whatever limit it is given
++ * and whenever; one without a limit stays without.
++ */
++#define B2L_GRAPHICS_MB 96
++
++void b2l_task_graphics_memory(task_t task);
++void
++b2l_task_graphics_memory(task_t task)
++{
++	ledger_amount_t now;
++
++	task_lock(task);
++	if ((task->t_flags & TF_B2L_GRAPHICS) == 0) {
++		task->t_flags |= TF_B2L_GRAPHICS;
++		if (ledger_get_limit(task->ledger, task_ledgers.phys_footprint, &now) == KERN_SUCCESS &&
++		    now != LEDGER_LIMIT_INFINITY) {
++			ledger_set_limit(task->ledger, task_ledgers.phys_footprint,
++			    now + ((ledger_amount_t)B2L_GRAPHICS_MB << 20), PHYS_FOOTPRINT_WARNING_LEVEL);
++		}
++	}
++	task_unlock(task);
++}
++#endif /* ARM64_BOARD_CONFIG_B2L */
++
+ kern_return_t
+ task_set_phys_footprint_limit_internal(
+ 	task_t task,
+@@ -7676,6 +7707,11 @@
+ 
+ 	task_lock(task);
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (task->t_flags & TF_B2L_GRAPHICS) {
++		new_limit_mb += B2L_GRAPHICS_MB;
++	}
++#endif
+ 	if ((memlimit_is_active == task_get_memlimit_is_active(task)) &&
+ 	    (memlimit_is_fatal == task_get_memlimit_is_fatal(task)) &&
+ 	    (((ledger_amount_t)new_limit_mb << 20) == old)) {
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -4809,6 +4809,19 @@
+ SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapper_swapout_free_count_low, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.free_count_below_reserve, "");
+ SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapper_swapout_thrashing_detected, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.thrashing_detected, "");
+ SYSCTL_QUAD(_vm, OID_AUTO, compressor_swapper_swapout_fragmentation_detected, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.fragmentation_detected, "");
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* S10 port, round 143: the same counters by iOS 27's names. */
++SYSCTL_DECL(_vm_compressor_swapper);
++SYSCTL_QUAD(_vm_compressor_swapper, OID_AUTO, swapouts_under_30s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_30s, "");
++SYSCTL_QUAD(_vm_compressor_swapper, OID_AUTO, swapouts_under_60s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_60s, "");
++SYSCTL_QUAD(_vm_compressor_swapper, OID_AUTO, swapouts_under_300s, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.unripe_under_300s, "");
++SYSCTL_NODE(_vm_compressor_swapper, OID_AUTO, wakeups, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "why the swapper was woken");
++SYSCTL_QUAD(_vm_compressor_swapper_wakeups, OID_AUTO, swap_threshold_exceeded, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.compressor_swap_threshold_exceeded, "");
++SYSCTL_QUAD(_vm_compressor_swapper_wakeups, OID_AUTO, external_q_throttled, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.external_q_throttled, "");
++SYSCTL_QUAD(_vm_compressor_swapper_wakeups, OID_AUTO, free_below_reserved, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.free_count_below_reserve, "");
++SYSCTL_QUAD(_vm_compressor_swapper_wakeups, OID_AUTO, thrashing_detected, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.thrashing_detected, "");
++SYSCTL_QUAD(_vm_compressor_swapper_wakeups, OID_AUTO, fragmentation_detected, CTLFLAG_RD | CTLFLAG_LOCKED, &vmcs_stats.fragmentation_detected, "");
++#endif
+ 
+ SYSCTL_STRING(_vm, OID_AUTO, swapfileprefix, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, swapfilename, sizeof(swapfilename) - SWAPFILENAME_INDEX_LEN, "");
+ 

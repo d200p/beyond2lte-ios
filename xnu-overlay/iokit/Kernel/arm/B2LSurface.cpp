@@ -30,11 +30,13 @@
  * is accepted. Multi-plane surfaces are created, with their planes in the
  * lock result. Selector 43 keeps the detach mode code and 44 is accepted as
  * 21 is (round 126, from iOS 27's own kernel: docs/ios27-real-kernel.md).
- * Unsupported notification, accelerator, shared-event and memory-pool
- * selectors return kIOReturnUnsupported (logged once).
+ * Selectors 36 and 38 to 41 and traps 6 and 7 are IOSurfaceSharedEvent (round
+ * 143, further down). Unsupported accelerator and memory-pool selectors return
+ * kIOReturnUnsupported (logged once).
  */
 #include "B2LSurface.h"
 #include "b2l_surface_purgeable.h"
+#include "b2l_surface_event.h"
 
 #if defined(B2L)
 #include <IOKit/IOService.h>
@@ -72,6 +74,11 @@ enum {
 	kB2LSurfaceLimits             = 13,
 	kB2LSurfaceLookupFromPort     = 34,
 	kB2LSurfaceCreatePort         = 35,
+	kB2LSurfaceEventCreate        = 36,     /* -[IOSurfaceSharedEvent initWithOptions:] */
+	kB2LSurfaceEventInfo          = 38,     /* ...and -initWithMachPort: */
+	kB2LSurfaceEventNotify        = 39,     /* -[IOSurfaceSharedEvent notifyListener:atValue:block:] */
+	kB2LSurfaceListenerAdd        = 40,     /* -[IOSurfaceSharedEventListener initWithDispatchQueue:] */
+	kB2LSurfaceListenerRemove     = 41,     /* ...and its -dealloc */
 	kB2LSurfaceDetachModeCode     = 43,     /* IOSurfaceClientInitDetachModeCode, ...SetDetachModeCode */
 	kB2LSurfaceSetOwnershipId     = 44,     /* IOSurfaceClientSetOwnershipIdentity */
 	kB2LSurfaceSetCVBridgedKeys   = 54,     /* kIOSurfaceMethodSetCoreVideoBridgedKeys */
@@ -85,9 +92,11 @@ enum {
 	kB2LSurfaceTrapUnlock         = 3,
 	kB2LSurfaceTrapRelease        = 4,
 	kB2LSurfaceTrapReleaseFailed  = 5,
+	kB2LSurfaceTrapEventWait      = 6,      /* -[IOSurfaceSharedEvent waitUntilSignaledValue:timeoutMS:] */
+	kB2LSurfaceTrapEventSignal    = 7,      /* -[IOSurfaceSharedEvent setSignaledValue:] */
 	kB2LSurfaceTrapRemoveCVValues = 8,      /* kIOSurfaceTrapRemoveCoreVideoBridgedValues */
 	kB2LSurfaceTrapRemoveBulk     = 9,      /* kIOSurfaceTrapRemoveBulkAttachments */
-	kB2LSurfaceTrapCount          = 10,     /* boot 100: 6-9 logged with their arguments */
+	kB2LSurfaceTrapAppendEvent    = 10,     /* an event a surface's readers wait for: refused, see below */
 };
 
 #define B2L_SURFACE_RESULT_SIZE       0xc68
@@ -726,6 +735,112 @@ B2LSurfaceRef::free()
 	OSObject::free();
 }
 
+/*
+ * Round 143 (boot 146): IOSurfaceSharedEvent. SpringBoard asks for a listener
+ * of them at its start, Core ML (Siri's own models too) for events and
+ * listeners, and each was told "unsupported". Read in iOS 27.2.1's
+ * IOSurface.framework:
+ *
+ *   sel 36  in [options], out [port name, address of the value]
+ *   sel 38  in [port name], out [-, address of the value, a number, options]
+ *   sel 39  in [port name, listener, event, block, value]: tell the listener
+ *           (event, block and value go back to it as they are) at that value
+ *   sel 40  asynchronous, no arguments: the caller's own word for the listener
+ *           is the third of the reference (kIOAsyncCalloutRefconIndex)
+ *   sel 41  in [listener]
+ *   trap 6  (port name, value, milliseconds); trap 7 (port name, value)
+ *
+ * The value is read where it is, without a call, so it lives in memory every
+ * process that holds an event has read-only. The port is the event: the kernel
+ * object goes when nobody has it any more, in any process.
+ */
+class B2LSurfaceEvent : public OSObject {
+	OSDeclareDefaultStructors(B2LSurfaceEvent);
+
+public:
+	volatile uint64_t *word;                /* the value; NULL until it has a slot */
+	uint64_t           options, number;
+	uint32_t           page, slot;
+
+	void free() APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(B2LSurfaceEvent, OSObject);
+
+/* A listener of one client: where to send word. */
+struct b2l_event_listener {
+	struct b2l_event_listener *next;
+	const void        *client;
+	uint64_t           key;
+	OSAsyncReference64 reference;
+};
+
+#define B2L_EVENT_PAGES         8u      /* 16384 events at once, in all */
+#define B2L_EVENT_LISTENERS     4096u   /* and as many of these, */
+#define B2L_EVENT_NOTES         65536u  /* and of what they wait for */
+
+static IOLock                      *b2l_event_lock;     /* all that follows, and every event's value */
+static IOBufferMemoryDescriptor    *b2l_event_pages[B2L_EVENT_PAGES];
+static struct b2l_event_slots       b2l_event_used[B2L_EVENT_PAGES];
+static struct b2l_event_note       *b2l_event_notes;
+static struct b2l_event_listener   *b2l_event_listeners;
+static uint32_t                     b2l_event_note_count, b2l_event_listener_count;
+static uint64_t                     b2l_event_number;
+
+void
+B2LSurfaceEvent::free()
+{
+	if (word != NULL) {
+		IOLockLock(b2l_event_lock);
+		struct b2l_event_note *note;
+		while ((note = b2l_event_note_of(&b2l_event_notes, NULL, this)) != NULL) {
+			b2l_event_note_count--;
+			IOFreeType(note, struct b2l_event_note);
+		}
+		*word = 0;
+		b2l_event_slot_give(&b2l_event_used[page], slot);
+		word = NULL;
+		IOLockUnlock(b2l_event_lock);
+	}
+	OSObject::free();
+}
+
+static B2LSurfaceEvent *
+b2l_event_create(uint64_t options)
+{
+	B2LSurfaceEvent *e = OSTypeAlloc(B2LSurfaceEvent);
+	if (e == NULL || !e->init()) {
+		OSSafeReleaseNULL(e);
+		return NULL;
+	}
+	e->options = options;
+	IOLockLock(b2l_event_lock);
+	for (uint32_t p = 0; p < B2L_EVENT_PAGES && e->word == NULL; p++) {
+		if (b2l_event_pages[p] == NULL) {
+			b2l_event_pages[p] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+			    kIODirectionInOut | kIOMemoryKernelUserShared, round_page(B2L_EVENT_SLOTS * sizeof(uint64_t)),
+			    page_size);
+			if (b2l_event_pages[p] == NULL) {
+				break;
+			}
+			bzero(b2l_event_pages[p]->getBytesNoCopy(), round_page(B2L_EVENT_SLOTS * sizeof(uint64_t)));
+		}
+		const uint32_t at = b2l_event_slot_take(&b2l_event_used[p]);
+		if (at != B2L_EVENT_NONE) {
+			e->page = p;
+			e->slot = at;
+			e->number = ++b2l_event_number;
+			e->word = (volatile uint64_t *)b2l_event_pages[p]->getBytesNoCopy() + at;
+			*e->word = 0;
+		}
+	}
+	IOLockUnlock(b2l_event_lock);
+	if (e->word == NULL) {
+		OSSafeReleaseNULL(e);
+	}
+	return e;
+}
+
 class IOCoreSurfaceRoot : public IOService {
 	OSDeclareDefaultStructors(IOCoreSurfaceRoot);
 
@@ -742,6 +857,9 @@ IOCoreSurfaceRoot::start(IOService *provider)
 		return false;
 	}
 	b2l_surface_init_lock();
+	if (b2l_event_lock == NULL) {
+		b2l_event_lock = IOLockAlloc();
+	}
 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
 	registerService();
 	IOLog("B2L SURF: IOCoreSurfaceRoot registered\n");
@@ -754,7 +872,13 @@ class IOSurfaceRootUserClient : public IOUserClient {
 	task_t   fTask;
 	IOLock  *fLock;
 	OSArray *fRefs;
+	IOMemoryMap *fEventMaps[B2L_EVENT_PAGES];       /* the pages of events' values this client can read */
 
+	B2LSurfaceEvent *copyEvent(uint64_t port);
+	IOReturn eventAddress(B2LSurfaceEvent *e, uint64_t *address);
+	IOReturn eventMethod(uint32_t selector, IOExternalMethodArguments *args);
+	void dropListeners(const uint64_t *key);
+	static void eventSignal(B2LSurfaceEvent *e, uint64_t value);
 	B2LSurfaceRef *findRef(uint32_t id, unsigned int *index);
 	IOReturn addRef(B2LSurface *s, B2LSurfaceRef **refOut, bool cachedLookup, bool *counted);
 	IOReturn returnSurface(B2LSurface *s, IOExternalMethodArguments *args, bool cachedLookup = false);
@@ -772,8 +896,9 @@ public:
 
 	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
 	IOReturn trapUseDown(void *id, void *category, void *, void *, void *, void *);
-	IOReturn trapUnknown6(void *, void *, void *, void *, void *, void *);
-	IOReturn trapUnknown7(void *, void *, void *, void *, void *, void *);
+	IOReturn trapEventWait(void *port, void *value, void *ms, void *, void *, void *);
+	IOReturn trapEventSignal(void *port, void *value, void *, void *, void *, void *);
+	IOReturn trapRefused(void *, void *, void *, void *, void *, void *);
 	IOReturn trapRemoveCVValues(void *id, void *seed, void *, void *, void *, void *);
 	IOReturn trapRemoveBulk(void *id, void *mask, void *, void *, void *, void *);
 	IOReturn useChange(uint32_t id, uintptr_t category, int delta);
@@ -817,6 +942,10 @@ void
 IOSurfaceRootUserClient::free()
 {
 	OSSafeReleaseNULL(fRefs);
+	dropListeners(NULL);
+	for (unsigned int i = 0; i < B2L_EVENT_PAGES; i++) {
+		OSSafeReleaseNULL(fEventMaps[i]);
+	}
 	if (fLock != NULL) {
 		IOLockFree(fLock);
 		fLock = NULL;
@@ -830,6 +959,7 @@ IOSurfaceRootUserClient::clientClose(void)
 	IOLockLock(fLock);
 	fRefs->flushCollection();
 	IOLockUnlock(fLock);
+	dropListeners(NULL);
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -1158,6 +1288,13 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		return metadata(selector, args);
 	case kB2LSurfaceCreate:
 		return create(args);
+	case kB2LSurfaceEventCreate:
+	case kB2LSurfaceEventInfo:
+	case kB2LSurfaceEventNotify:
+	case kB2LSurfaceListenerAdd:
+	case kB2LSurfaceListenerRemove:
+		b2l_surf_log_once("sel", selector);
+		return eventMethod(selector, args);
 	case kB2LSurfaceDetachModeCode: {
 		/*
 		 * Round 126 (boot 126: backboardd asked for it and was refused). Read in
@@ -1379,31 +1516,261 @@ IOSurfaceRootUserClient::trapUseDown(void *id, void *category, void *, void *, v
 	return useChange((uint32_t)(uintptr_t)id, (uintptr_t)category, -1);
 }
 
-/* Boot 100: traps 8 and 9 (chronod, backboardd) were refused unseen. */
-static IOReturn
-b2l_surface_unknown_trap(unsigned index, void *a, void *b, void *c, void *d)
+/*
+ * Boot 100: traps nobody knows are said, and refused. Round 143: a trap that is
+ * not in the table (from 10 on) has to be refused here: without one, XNU's
+ * iokit_user_client_trap answers that all went well. The tenth adds an event to
+ * what a surface's readers wait for (IOSurfaceAppendSharedEvent...). Core
+ * Animation does it for a Metal drawable shown "on finish": told it went well,
+ * it waits for the GPU's driver to signal the event, which b2l-metal does not
+ * do; refused, it shows the drawable at once, and the GPU has always finished
+ * by then (the commit returns when it has).
+ */
+IOReturn
+IOSurfaceRootUserClient::trapRefused(void *a, void *b, void *c, void *d, void *, void *)
 {
-	if (b2l_surface_unknown_logs < 32) {
+	if (b2l_surface_unknown_logs < 8) {
 		b2l_surface_unknown_logs++;
 		char name[32];
 		proc_selfname(name, sizeof(name));
-		IOLog("B2L SURF TRAP: %s trap %u args %#llx %#llx %#llx %#llx: not known, refused\n", name, index,
+		IOLog("B2L SURF TRAP: %s trap 10 or more, args %#llx %#llx %#llx %#llx: refused\n", name,
 		    (unsigned long long)(uintptr_t)a, (unsigned long long)(uintptr_t)b, (unsigned long long)(uintptr_t)c,
 		    (unsigned long long)(uintptr_t)d);
 	}
 	return kIOReturnUnsupported;
 }
 
-IOReturn
-IOSurfaceRootUserClient::trapUnknown6(void *a, void *b, void *c, void *d, void *, void *)
+/* ---- IOSurfaceSharedEvent (see B2LSurfaceEvent) ---- */
+
+/* The event a port of this task is, retained; NULL when it is none. */
+B2LSurfaceEvent *
+IOSurfaceRootUserClient::copyEvent(uint64_t port)
 {
-	return b2l_surface_unknown_trap(6, a, b, c, d);
+	OSObject *object = NULL;
+	if (port == 0 || port >= UINT32_MAX ||
+	    IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)port, &object) != kIOReturnSuccess) {
+		return NULL;
+	}
+	B2LSurfaceEvent *e = OSDynamicCast(B2LSurfaceEvent, object);
+	if (e == NULL) {
+		OSSafeReleaseNULL(object);
+	}
+	return e;
+}
+
+/* Where this client reads E's value: its page is mapped the first time, and stays. */
+IOReturn
+IOSurfaceRootUserClient::eventAddress(B2LSurfaceEvent *e, uint64_t *address)
+{
+	IOLockLock(fLock);
+	if (fEventMaps[e->page] == NULL) {
+		fEventMaps[e->page] = b2l_event_pages[e->page]->createMappingInTask(fTask, 0,
+		    kIOMapAnywhere | kIOMapReadOnly);
+	}
+	IOMemoryMap *map = fEventMaps[e->page];
+	IOLockUnlock(fLock);
+	if (map == NULL) {
+		return kIOReturnVMError;
+	}
+	*address = map->getAddress() + e->slot * sizeof(uint64_t);
+	return kIOReturnSuccess;
+}
+
+/* A new value: who waits for it wakes up, who left word is told. */
+void
+IOSurfaceRootUserClient::eventSignal(B2LSurfaceEvent *e, uint64_t value)
+{
+	IOLockLock(b2l_event_lock);
+	if (b2l_event_moves(*e->word, value, e->options)) {
+		__atomic_store_n(e->word, value, __ATOMIC_RELEASE);
+		struct b2l_event_note *note;
+		while ((note = b2l_event_note_due(&b2l_event_notes, e, value)) != NULL) {
+			struct b2l_event_listener *l = (struct b2l_event_listener *)note->listener;
+			io_user_reference_t said[3] = { note->block, note->object, value };
+			b2l_event_note_count--;
+			IOFreeType(note, struct b2l_event_note);
+			/* (the kernel's own messages are queued, never waited for) */
+			sendAsyncResult64(l->reference, kIOReturnSuccess, said, 3);
+		}
+		IOLockWakeup(b2l_event_lock, e, false);
+	}
+	IOLockUnlock(b2l_event_lock);
+}
+
+/* This client's listener KEY, or all of them, with what they wait for. */
+void
+IOSurfaceRootUserClient::dropListeners(const uint64_t *key)
+{
+	if (b2l_event_lock == NULL) {
+		return;
+	}
+	IOLockLock(b2l_event_lock);
+	for (struct b2l_event_listener **at = &b2l_event_listeners; *at != NULL;) {
+		struct b2l_event_listener *l = *at;
+		if (l->client != this || (key != NULL && l->key != *key)) {
+			at = &l->next;
+			continue;
+		}
+		*at = l->next;
+		b2l_event_listener_count--;
+		struct b2l_event_note *note;
+		while ((note = b2l_event_note_of(&b2l_event_notes, l, NULL)) != NULL) {
+			b2l_event_note_count--;
+			IOFreeType(note, struct b2l_event_note);
+		}
+		releaseAsyncReference64(l->reference);
+		IOFreeType(l, struct b2l_event_listener);
+	}
+	IOLockUnlock(b2l_event_lock);
 }
 
 IOReturn
-IOSurfaceRootUserClient::trapUnknown7(void *a, void *b, void *c, void *d, void *, void *)
+IOSurfaceRootUserClient::eventMethod(uint32_t selector, IOExternalMethodArguments *args)
 {
-	return b2l_surface_unknown_trap(7, a, b, c, d);
+	const uint64_t *in = args->scalarInput;
+	if (b2l_event_lock == NULL) {
+		return kIOReturnNotReady;
+	}
+	switch (selector) {
+	case kB2LSurfaceEventCreate: {
+		if (args->scalarInputCount != 1 || args->scalarOutputCount < 2) return kIOReturnBadArgument;
+		B2LSurfaceEvent *e = b2l_event_create(in[0]);
+		if (e == NULL) return kIOReturnNoMemory;
+		uint64_t address = 0;
+		mach_port_name_t name = 0;
+		IOReturn ret = eventAddress(e, &address);
+		if (ret == kIOReturnSuccess) {
+			ret = IOUserClient::copyPortNameForObjectInTask(fTask, e, &name);
+			if (ret == kIOReturnSuccess && (name == 0 || name == (mach_port_name_t)-1)) ret = kIOReturnNoResources;
+		}
+		e->release();                   /* the port holds it now */
+		if (ret == kIOReturnSuccess) {
+			args->scalarOutput[0] = name;
+			args->scalarOutput[1] = address;
+			args->scalarOutputCount = 2;
+		}
+		return ret;
+	}
+	case kB2LSurfaceEventInfo: {
+		if (args->scalarInputCount != 1 || args->scalarOutputCount < 4) return kIOReturnBadArgument;
+		B2LSurfaceEvent *e = copyEvent(in[0]);
+		if (e == NULL) return kIOReturnBadArgument;
+		uint64_t address = 0;
+		IOReturn ret = eventAddress(e, &address);
+		if (ret == kIOReturnSuccess) {
+			args->scalarOutput[0] = in[0];
+			args->scalarOutput[1] = address;
+			args->scalarOutput[2] = e->number;
+			args->scalarOutput[3] = e->options;
+			args->scalarOutputCount = 4;
+		}
+		e->release();
+		return ret;
+	}
+	case kB2LSurfaceEventNotify: {
+		if (args->scalarInputCount != 5) return kIOReturnBadArgument;
+		B2LSurfaceEvent *e = copyEvent(in[0]);
+		if (e == NULL) return kIOReturnBadArgument;
+		struct b2l_event_note *note = IOMallocType(struct b2l_event_note);
+		IOReturn ret = kIOReturnNotFound;
+		IOLockLock(b2l_event_lock);
+		for (struct b2l_event_listener *l = b2l_event_listeners; l != NULL; l = l->next) {
+			if (l->client != this || l->key != in[1]) continue;
+			if (*e->word >= in[4]) {        /* there already */
+				io_user_reference_t said[3] = { in[3], in[2], *e->word };
+				ret = sendAsyncResult64(l->reference, kIOReturnSuccess, said, 3);
+			} else if (b2l_event_note_count >= B2L_EVENT_NOTES) {
+				ret = kIOReturnNoResources;
+			} else {
+				*note = (struct b2l_event_note){ NULL, e, l, in[4], in[2], in[3] };
+				b2l_event_note_add(&b2l_event_notes, note);
+				b2l_event_note_count++;
+				note = NULL;
+				ret = kIOReturnSuccess;
+			}
+			break;
+		}
+		IOLockUnlock(b2l_event_lock);
+		if (note != NULL) IOFreeType(note, struct b2l_event_note);
+		e->release();
+		return ret;
+	}
+	case kB2LSurfaceListenerAdd: {
+		if (args->asyncWakePort == MACH_PORT_NULL || args->asyncReference == NULL ||
+		    args->asyncReferenceCount <= kIOAsyncCalloutRefconIndex) {
+			return kIOReturnBadArgument;
+		}
+		struct b2l_event_listener *l = IOMallocType(struct b2l_event_listener);
+		bzero(l, sizeof(*l));
+		l->client = this;
+		l->key = args->asyncReference[kIOAsyncCalloutRefconIndex];
+		for (uint32_t i = 0; i < args->asyncReferenceCount && i < kOSAsyncRef64Count; i++) {
+			l->reference[i] = args->asyncReference[i];
+		}
+		IOLockLock(b2l_event_lock);
+		const bool room = b2l_event_listener_count < B2L_EVENT_LISTENERS;
+		if (room) {
+			l->next = b2l_event_listeners;
+			b2l_event_listeners = l;
+			b2l_event_listener_count++;
+		}
+		IOLockUnlock(b2l_event_lock);
+		if (!room) IOFreeType(l, struct b2l_event_listener);
+		return room ? kIOReturnSuccess : kIOReturnNoResources;
+	}
+	default:                                /* kB2LSurfaceListenerRemove */
+		if (args->scalarInputCount != 1) return kIOReturnBadArgument;
+		dropListeners(&in[0]);
+		return kIOReturnSuccess;
+	}
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapEventSignal(void *port, void *value, void *, void *, void *, void *)
+{
+	B2LSurfaceEvent *e = copyEvent((uintptr_t)port);
+	if (e == NULL) {
+		return kIOReturnBadArgument;
+	}
+	eventSignal(e, (uint64_t)(uintptr_t)value);
+	e->release();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapEventWait(void *port, void *wanted, void *milliseconds, void *, void *, void *)
+{
+	const uint64_t value = (uint64_t)(uintptr_t)wanted, ms = (uint64_t)(uintptr_t)milliseconds;
+	B2LSurfaceEvent *e = copyEvent((uintptr_t)port);
+	if (e == NULL) {
+		return kIOReturnBadArgument;
+	}
+	const uint64_t ns = b2l_event_wait_ns(ms);
+	uint64_t span = 0, deadline = 0;
+	if (ns != 0) {
+		nanoseconds_to_absolutetime(ns, &span);
+		clock_absolutetime_interval_to_deadline(span, &deadline);
+	}
+	IOReturn ret = kIOReturnSuccess;
+	IOLockLock(b2l_event_lock);
+	while (ret == kIOReturnSuccess && *e->word < value) {
+		if (ms == 0) {
+			ret = kIOReturnTimeout;
+			break;
+		}
+		const int why = ns != 0 ? IOLockSleepDeadline(b2l_event_lock, e, deadline, THREAD_ABORTSAFE) :
+		    IOLockSleep(b2l_event_lock, e, THREAD_ABORTSAFE);
+		if (why == THREAD_TIMED_OUT) {
+			ret = *e->word < value ? kIOReturnTimeout : kIOReturnSuccess;
+			break;
+		}
+		if (why != THREAD_AWAKENED) {
+			ret = kIOReturnAborted;         /* the program is going away */
+		}
+	}
+	IOLockUnlock(b2l_event_lock);
+	e->release();
+	return ret;
 }
 
 static IOReturn
@@ -1926,20 +2293,20 @@ static IOExternalTrap b2l_surface_traps[] = {
 	[kB2LSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
 	[kB2LSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
 	[kB2LSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
-	[6]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown6 },
-	[7]                            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnknown7 },
+	[kB2LSurfaceTrapEventWait]     = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapEventWait },
+	[kB2LSurfaceTrapEventSignal]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapEventSignal },
 	[kB2LSurfaceTrapRemoveCVValues] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveCVValues },
 	[kB2LSurfaceTrapRemoveBulk]    = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveBulk },
+	[kB2LSurfaceTrapAppendEvent]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRefused },
 };
 
 IOExternalTrap *
 IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
 {
-	if (index >= sizeof(b2l_surface_traps) / sizeof(b2l_surface_traps[0])) {
-		b2l_surf_log_once("trap", index);
-		return NULL;
-	}
 	b2l_surf_log_once("trap", index);
+	if (index >= sizeof(b2l_surface_traps) / sizeof(b2l_surface_traps[0])) {
+		index = kB2LSurfaceTrapAppendEvent;     /* refused, in so many words */
+	}
 	*targetP = this;
 	return &b2l_surface_traps[index];
 }

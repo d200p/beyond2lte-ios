@@ -100,6 +100,25 @@ main(int argc, char **argv)
 	apfs_w_set_deferred(&w, deferred);
 	begin();
 	begun = apfs_w_space(&w);
+	{       /* names: kept by the hash Apple's fsck_apfs works out (boot 146's round: it was 0), and only of UTF-8 */
+		static const struct { const char *name; uint32_t hash; } good[] = {
+			{ "cafe\xcc\x81 \xe6\x97\xa5\xe6\x9c\xac", 0x261b5e },
+		};
+		static const char *const bad[] = { "\xff", "\xc3", "a\xe2\x82", "\xed\xa0\x80", "\xc0\x80", "\xf4\x90\x80\x80", "\x80" };
+		struct apfs_fs_attr a = { .mode = 0100644 };
+		uint32_t hash = 0;
+		uint64_t id = 0;
+
+		if (!apfs_name_hash(good[0].name, strlen(good[0].name), false, &hash) || hash != good[0].hash) {
+			fail("a name's hash", (int)hash, NULL);
+		}
+		for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+			if (apfs_name_hash(bad[i], strlen(bad[i]), false, &hash) ||
+			    apfs_fs_make(&v, APFS_ROOT_DIR_INO_NUM, bad[i], strlen(bad[i]), APFS_SET_MODE, &a, NULL, 0, &id) != EILSEQ) {
+				fail("a name that is not UTF-8", (int)i, NULL);
+			}
+		}
+	}
 	/* three quarters full of files of 400 MiB */
 	for (uint64_t i = 0; i < begun * 3 / 4 / 102400; i++) {
 		snprintf(name, sizeof(name), "large-%llu", (unsigned long long)i);

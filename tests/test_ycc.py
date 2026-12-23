@@ -39,6 +39,10 @@ static void reference(const struct b2l_ycc *y, uint32_t w, uint32_t h, uint32_t 
 	const double top = (double)((1 << y->bits) - 1);
 	const double ys = y->video ? 255.0 / (219 << up) : 255.0 / top, cs2 = y->video ? 255.0 / (224 << up) : 255.0 / top;
 	const double l = ys * (code_at(luma + row * ls, x, wide) - (y->video ? 16 << up : 0));
+	if (y->codes) {         /* Cr, luma, Cb, each of the largest code */
+		rgb[0] = 255.0 / top * c[1] / 16; rgb[1] = 255.0 / top * code_at(luma + row * ls, x, wide); rgb[2] = 255.0 / top * c[0] / 16;
+		return;
+	}
 	const double cb = cs2 * (c[0] / 16 - (128 << up)), cr = cs2 * (c[1] / 16 - (128 << up));
 	rgb[0] = l + 2 * (1 - kr) * cr;
 	rgb[2] = l + 2 * (1 - kb) * cb;
@@ -102,6 +106,8 @@ int main(void)
 		{ 500, "420v", "420f" }, { 502, "422v", "422f" }, { 503, "444v", "444f" },
 		{ 505, "x420", "xf20" }, { 506, "x422", "xf22" }, { 507, "x444", "xf44" },
 		{ 520, "420v", "420f" }, { 525, "x420", "xf20" },
+		{ 540, "420v", "420f" }, { 541, "422v", "422f" }, { 542, "444v", "444f" },
+		{ 543, "x420", "xf20" }, { 544, "x422", "xf22" }, { 545, "x444", "xf44" },
 	};
 	static const uint32_t sizes[][2] = { { 1, 1 }, { 2, 2 }, { 3, 5 }, { 8, 6 }, { 17, 9 }, { 64, 33 } };
 	for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
@@ -117,7 +123,8 @@ int main(void)
 	assert(b2l_ycc_format(506, &y) && y.bits == 10 && y.sx && !y.sy);
 	assert(b2l_ycc_format(520, &y) && y.bits == 8 && y.srgb);
 	for (uint32_t no = 0; no < 600; no++) {
-		const int known = (no >= 500 && no <= 507 && no != 501 && no != 504) || (no >= 520 && no <= 527 && no != 521 && no != 524);
+		const int known = (no >= 500 && no <= 507 && no != 501 && no != 504) || (no >= 520 && no <= 527 && no != 521 && no != 524) ||
+		    (no >= 540 && no <= 545);
 		assert(b2l_ycc_format(no, &y) == known);
 	}
 	assert(!b2l_ycc_surface(0x42475241, &y) && !b2l_ycc_surface(0, &y));      /* 'BGRA' */
@@ -204,8 +211,8 @@ int main(void)
 {
 	static const uint32_t sizes[][2] = { { 1, 1 }, { 2, 2 }, { 3, 5 }, { 17, 9 }, { 34, 20 } };
 	unsigned pixels = 0; uint32_t seed = 7;
-	for (unsigned layout = 0; layout < 6; layout++) for (unsigned kind = 0; kind < 6; kind++) for (unsigned z = 0; z < 5; z++) {
-		Y = (struct b2l_ycc){ .bits = layout < 3 ? 8 : 10, .sx = layout % 3 < 2, .sy = layout % 3 == 0, .video = kind & 1, .matrix = (uint8_t)(kind / 2) };
+	for (unsigned layout = 0; layout < 6; layout++) for (unsigned kind = 0; kind < 7; kind++) for (unsigned z = 0; z < 5; z++) {
+		Y = (struct b2l_ycc){ .bits = layout < 3 ? 8 : 10, .sx = layout % 3 < 2, .sy = layout % 3 == 0, .video = kind & 1, .matrix = (uint8_t)(kind / 2 % 3), .codes = kind == 6 };
 		W = sizes[z][0]; H = sizes[z][1]; U = b2l_ycc_uniform(&Y, W, H);
 		S[0] = b2l_ycc_bytes(&Y, W); S[1] = b2l_ycc_bytes(&Y, 2 * (size_t)b2l_ycc_pairs(&Y, W));
 		P[0] = malloc(S[0] * H); P[1] = malloc(S[1] * b2l_ycc_rows(&Y, H));

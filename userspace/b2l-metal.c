@@ -736,6 +736,13 @@ object_class(const char *name, const char *const *protocols)
 	class_addMethod(cls, S("device"), (IMP)object_device, "@@:");
 	class_addMethod(cls, S("label"), (IMP)object_label, "@@:");
 	class_addMethod(cls, S("setLabel:"), (IMP)object_set_label, "v@:@");
+	/* Round 143: who asks for memory or work on another's behalf, for the
+	 * account of what each process uses; which copy protection it is under
+	 * (none here); its number in a trace: not two alike. */
+	class_addMethod(cls, S("setResponsibleProcess:"), (IMP)object_nothing_id, "v@:i");
+	class_addMethod(cls, S("protectionOptions"), (IMP)object_zero, "Q@:");
+	class_addMethod(cls, S("setProtectionOptions:"), (IMP)object_nothing_id, "v@:Q");
+	class_addMethod(cls, S("globalTraceObjectID"), (IMP)object_resource_id, "Q@:");
 	class_addMethod(cls, S("methodSignatureForSelector:"), (IMP)object_signature, "@@::");
 	class_addMethod(cls, S("forwardInvocation:"), (IMP)object_forward, "v@:@");
 	return cls;
@@ -2561,7 +2568,8 @@ handler_queue_make(void)
  * sets it when the buffer has run (commit, which returns with the GPU's work
  * done); encodeWaitForEvent needs nothing (one queue, run in order).
  * Listeners are called on their own dispatch queue once the value reaches
- * theirs.
+ * theirs. An event the kernel made (round 143: IOSurfaceSharedEvent, or
+ * Metal's own class over one, which a port gives) is told in its own way.
  */
 typedef void (^listener_block_t)(id, uint64_t);
 
@@ -2727,6 +2735,9 @@ event_signal(id event, uint64_t value)
 {
 	struct event_state *s = state_of(event);
 	if (s == NULL) {
+		if (event != nil && responds(event, "setSignaledValue:")) {
+			((void (*)(id, SEL, uint64_t))objc_msgSend)(event, S("setSignaledValue:"), value);
+		}
 		return;
 	}
 	pthread_mutex_lock(&s->lock);
@@ -3216,6 +3227,7 @@ struct cmdbuf_state {
 	struct b2l_mtl_cmdbuf *mc;
 	id queue;                       /* retained */
 	struct growing completed, scheduled;    /* handler_t, copied blocks */
+	bool handled;                   /* the completed ones have all been called (handlers_lock) */
 	unsigned long status;
 	id error;                       /* retained NSError */
 	bool committed;
@@ -3378,6 +3390,20 @@ queue_command_buffer_descriptor(id self, SEL _cmd, id descriptor)
 
 static void cmdbuf_show(id self, const struct cmdbuf_state *s);
 
+/* The lists of handlers of every command buffer: any thread may add one. */
+static pthread_mutex_t handlers_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The I-th completed handler of S; NULL once there is none left, and from then on nobody will look again. */
+static handler_t
+cmdbuf_next_completed(struct cmdbuf_state *s, unsigned i)
+{
+	pthread_mutex_lock(&handlers_lock);
+	handler_t handler = i < s->completed.count ? ((handler_t *)s->completed.at)[i] : NULL;
+	s->handled = handler == NULL;
+	pthread_mutex_unlock(&handlers_lock);
+	return handler;
+}
+
 /* On the completion queue: the drawables, the handlers, then the reference
  * commit took. */
 static void
@@ -3392,8 +3418,9 @@ cmdbuf_handlers(void *context)
 	for (unsigned i = 0; s != NULL && i < s->scheduled.count; i++) {
 		((handler_t *)s->scheduled.at)[i](self);
 	}
-	for (unsigned i = 0; s != NULL && i < s->completed.count; i++) {
-		((handler_t *)s->completed.at)[i](self);
+	handler_t handler;
+	for (unsigned i = 0; s != NULL && (handler = cmdbuf_next_completed(s, i)) != NULL; i++) {
+		handler(self);
 	}
 	objc_autoreleasePoolPop(pool);
 	objc_release(self);
@@ -3511,8 +3538,9 @@ cmdbuf_encode_signal(id self, SEL _cmd, id event, uint64_t value)
 	if (s == NULL || s->committed || event == nil) {
 		return;
 	}
-	if (state_of(event) == NULL || (object_getClass(event) != gEventClass &&
-	    object_getClass(event) != gSharedEventClass)) {
+	const bool ours = state_of(event) != NULL && (object_getClass(event) == gEventClass ||
+	    object_getClass(event) == gSharedEventClass);
+	if (!ours && (slot_of(event) != NULL || !responds(event, "setSignaledValue:"))) {
 		if (first_time(_cmd)) {
 			say("-%s: %s is not this device's", sel_getName(_cmd), class_getName(object_getClass(event)));
 		}
@@ -3547,8 +3575,6 @@ cmdbuf_encode_wait(id self, SEL _cmd, id event, uint64_t value)
 
 /* Any thread may add a handler; the log says each time a buffer has twice as
  * many as any before it, from 33 on (those past 32 used to be lost). */
-static pthread_mutex_t handlers_lock = PTHREAD_MUTEX_INITIALIZER;
-
 static void
 cmdbuf_add_handler(id self, SEL _cmd, struct growing *g, handler_t handler)
 {
@@ -3578,6 +3604,35 @@ cmdbuf_add_completed(id self, SEL _cmd, handler_t handler)
 	struct cmdbuf_state *s = state_of(self);
 	if (s != NULL && !s->committed && handler != NULL) {
 		cmdbuf_add_handler(self, _cmd, &s->completed, handler);
+	}
+}
+
+/*
+ * Round 143 (boot 146): -__waitUntilCompletedAsync:, what Swift's "await
+ * commandBuffer.completed()" is. The block is called once the buffer is over:
+ * after the other handlers, or here and now when that has been already, which
+ * is the one difference from -addCompletedHandler: (it comes after commit as a
+ * rule). The stand-in for what is missing never called it, and the task of
+ * Weather that waited so stayed there for good.
+ */
+static void
+cmdbuf_when_completed(id self, SEL _cmd, handler_t handler)
+{
+	(void)_cmd;
+	struct cmdbuf_state *s = state_of(self);
+	if (s == NULL || handler == NULL) {
+		return;
+	}
+	handler_t mine = Block_copy(handler);
+	pthread_mutex_lock(&handlers_lock);
+	handler_t *slot = s->handled ? NULL : grow_one(&s->completed, sizeof(*slot));
+	if (slot != NULL) {
+		*slot = mine;
+	}
+	pthread_mutex_unlock(&handlers_lock);
+	if (slot == NULL) {                     /* over, or no memory: better early than never */
+		mine(self);
+		Block_release(mine);
 	}
 }
 
@@ -6012,6 +6067,8 @@ register_object_classes(Class device)
 		class_addMethod(c, S("iosurfacePlane"), (IMP)texture_plane, "Q@:");
 		class_addMethod(c, S("rotation"), (IMP)texture_rotation, "Q@:");
 		class_addMethod(c, S("isFramebufferOnly"), (IMP)object_no, "B@:");
+		class_addMethod(c, S("isCompressed"), (IMP)object_no, "B@:");
+		class_addMethod(c, S("allowGPUOptimizedContents"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("isShareable"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("isAliasable"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("makeAliasable"), (IMP)object_nothing, "v@:");
@@ -6379,6 +6436,8 @@ register_object_classes(Class device)
 		class_addMethod(c, S("waitUntilCompleted"), (IMP)cmdbuf_wait, "v@:");
 		class_addMethod(c, S("waitUntilScheduled"), (IMP)cmdbuf_wait, "v@:");
 		class_addMethod(c, S("addCompletedHandler:"), (IMP)cmdbuf_add_completed, "v@:@?");
+		class_addMethod(c, S("__waitUntilCompletedAsync:"), (IMP)cmdbuf_when_completed, "v@:@?");
+		class_addMethod(c, S("setResponsibleTaskIDs:count:"), (IMP)object_ignore_pointer_count, "v@:r^IQ");
 		class_addMethod(c, S("presentDrawable:"), (IMP)cmdbuf_present, "v@:@");
 		class_addMethod(c, S("presentDrawable:atTime:"), (IMP)cmdbuf_present_at, "v@:@d");
 		class_addMethod(c, S("presentDrawable:afterMinimumDuration:"), (IMP)cmdbuf_present_after, "v@:@d");

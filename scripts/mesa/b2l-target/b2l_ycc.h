@@ -27,10 +27,15 @@
  *    16-240 of 8 bits; full: the whole code) and the matrix the surface's
  *    kIOSurfaceYCbCrMatrix when the texture is made: BT.601 when it has
  *    none, BT.709 (SMPTE 240M is read as that too), BT.2020; alpha is 1.
- * Not done here: the packed 10-bit formats (508-510, 528-530), the formats
- * that read the codes themselves (540-545), and writing a texture drawn into
- * back to its planes; each is refused by name as before. The result is 8 bits
- * a channel: a 10-bit frame loses its last two.
+ *  - 540 to 545 (RGB8_420_2P and on, round 143) read the codes themselves: red
+ *    is Cr, green the luma, blue Cb, each over the largest code, whatever the
+ *    surface's range and matrix. VideoToolbox does the colours in a shader of
+ *    its own then, which puts the three in that order (its swizzle 3); boot
+ *    146's Maps asked for one over every tile it had decoded, more than 256
+ *    times, and none was handled.
+ * Not done here: the packed 10-bit formats (508-510, 528-530, 546-548), and
+ * writing a texture drawn into back to its planes; each is refused by name as
+ * before. The result is 8 bits a channel: a 10-bit frame loses its last two.
  *
  * Tested on the host against the same arithmetic in floating point by
  * tests/test_ycc.py.
@@ -48,15 +53,20 @@ struct b2l_ycc {
 	uint8_t video;                          /* the surface's range */
 	uint8_t matrix;                         /* 0 BT.601, 1 BT.709, 2 BT.2020 */
 	uint8_t srgb;                           /* the texture decodes sRGB */
+	uint8_t codes;                          /* the codes and not their colour */
 };
 
 /* A Metal pixel format's layout: bits, sx, sy and srgb. */
 static inline bool
 b2l_ycc_format(uint32_t mtl, struct b2l_ycc *y)
 {
-	static const struct { uint16_t mtl; uint8_t bits, sub, srgb; } known[] = {
-		{ 500, 8, 0, 0 }, { 502, 8, 1, 0 }, { 503, 8, 2, 0 }, { 505, 10, 0, 0 }, { 506, 10, 1, 0 }, { 507, 10, 2, 0 },
-		{ 520, 8, 0, 1 }, { 522, 8, 1, 1 }, { 523, 8, 2, 1 }, { 525, 10, 0, 1 }, { 526, 10, 1, 1 }, { 527, 10, 2, 1 },
+	static const struct { uint16_t mtl; uint8_t bits, sub, srgb, codes; } known[] = {
+		{ 500, 8, 0, 0, 0 }, { 502, 8, 1, 0, 0 }, { 503, 8, 2, 0, 0 },
+		{ 505, 10, 0, 0, 0 }, { 506, 10, 1, 0, 0 }, { 507, 10, 2, 0, 0 },
+		{ 520, 8, 0, 1, 0 }, { 522, 8, 1, 1, 0 }, { 523, 8, 2, 1, 0 },
+		{ 525, 10, 0, 1, 0 }, { 526, 10, 1, 1, 0 }, { 527, 10, 2, 1, 0 },
+		{ 540, 8, 0, 0, 1 }, { 541, 8, 1, 0, 1 }, { 542, 8, 2, 0, 1 },
+		{ 543, 10, 0, 0, 1 }, { 544, 10, 1, 0, 1 }, { 545, 10, 2, 0, 1 },
 	};
 	for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
 		if (known[i].mtl == mtl) {
@@ -64,6 +74,7 @@ b2l_ycc_format(uint32_t mtl, struct b2l_ycc *y)
 			y->sx = known[i].sub < 2;
 			y->sy = known[i].sub == 0;
 			y->srgb = known[i].srgb;
+			y->codes = known[i].codes;
 			return true;
 		}
 	}
@@ -102,6 +113,7 @@ static inline size_t b2l_ycc_bytes(const struct b2l_ycc *y, size_t n) { return y
 struct b2l_ycc_coef {
 	int32_t y_off, c_mid;                   /* codes: black's luma, no colour's chroma */
 	int32_t y;                              /* 65536 times what a luma code is worth, of 255 */
+	int32_t y_rb;                           /* in red and blue: the same, or nothing where those are Cr and Cb */
 	int32_t r_cr, g_cb, g_cr, b_cb;         /* 4096 times what a sixteenth of a chroma code is worth */
 };
 
@@ -121,9 +133,13 @@ b2l_ycc_coefficients(const struct b2l_ycc *y)
 	const double ys = y->video ? 255.0 / (double)(219u << up) : 255.0 / top;
 	const double cs = y->video ? 255.0 / (double)(224u << up) : 255.0 / top;
 	struct b2l_ycc_coef c;
+	if (y->codes) {
+		const int32_t code = b2l_ycc_round(255.0 / top * 65536.0), sixteenth = b2l_ycc_round(255.0 / top * 4096.0);
+		return (struct b2l_ycc_coef){ .y_off = 0, .c_mid = 0, .y = code, .y_rb = 0, .r_cr = sixteenth, .b_cb = sixteenth };
+	}
 	c.y_off = y->video ? (int32_t)(16u << up) : 0;
 	c.c_mid = (int32_t)(128u << up);
-	c.y = b2l_ycc_round(ys * 65536.0);
+	c.y = c.y_rb = b2l_ycc_round(ys * 65536.0);
 	c.r_cr = b2l_ycc_round(2.0 * (1.0 - kr) * cs * 4096.0);
 	c.b_cb = b2l_ycc_round(2.0 * (1.0 - kb) * cs * 4096.0);
 	c.g_cb = b2l_ycc_round(-2.0 * kb * (1.0 - kb) / kg * cs * 4096.0);
@@ -141,10 +157,10 @@ b2l_ycc_clamp(int32_t v)
 static inline void
 b2l_ycc_texel(const struct b2l_ycc_coef *c, uint8_t *out, int32_t luma, int32_t cb, int32_t cr)
 {
-	const int32_t l = c->y * (luma - c->y_off) + 32768;
-	out[0] = b2l_ycc_clamp((l + c->r_cr * cr) >> 16);
+	const int32_t l = c->y * (luma - c->y_off) + 32768, rb = c->y_rb * (luma - c->y_off) + 32768;
+	out[0] = b2l_ycc_clamp((rb + c->r_cr * cr) >> 16);
 	out[1] = b2l_ycc_clamp((l + c->g_cb * cb + c->g_cr * cr) >> 16);
-	out[2] = b2l_ycc_clamp((l + c->b_cb * cb) >> 16);
+	out[2] = b2l_ycc_clamp((rb + c->b_cb * cb) >> 16);
 	out[3] = 255;
 }
 

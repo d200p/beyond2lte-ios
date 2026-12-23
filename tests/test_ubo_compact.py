@@ -34,7 +34,7 @@ assert source.count("stage_bindings_of(") == 4
 assert "const struct bound *bb = &st->buffers[s][b->ubo_slot[i]];" in source
 ssbo = source[source.index("unsigned n = util_last_bit(b->ssbo_mask);"):]
 assert "const struct bound *bb = &st->buffers[s][i];" in ssbo[:400]          # device buffers keep Metal's numbers
-bind = source[source.index("\nbind_stage("):]
+bind = source[source.index("\nbind_stage_as_is("):]
 assert bind.index("constant_short(dev, bb, fixed, &c, s, b->ubo_slot[i])") < bind.index("constant_unaligned(dev, bb->buffer")
 assert "if (copied || padded) {\n\t\t\tpipe_resource_reference(&c.buffer, NULL);" in bind
 assert re.search(r"b->ubo_slot\[i\] = \(uint8_t\)i;", source)

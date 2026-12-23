@@ -398,11 +398,12 @@ check_colours(void)
 		struct frame f = { .ycc = { .bits = layout < 3 ? 8 : 10, .sx = layout % 3 < 2, .sy = layout % 3 == 0 } };
 		nir_shader *nir = b2l_ycc_shader(options, &f.ycc);
 		nir_validate_shader(nir, "a video's colours");
-		for (unsigned kind = 0; kind < 6 * ARRAY_SIZE(sizes); kind++) {
-			f.ycc.video = kind & 1;
-			f.ycc.matrix = (uint8_t)(kind / 2 % 3);
-			f.w = sizes[kind / 6][0];
-			f.h = sizes[kind / 6][1];
+		for (unsigned kind = 0; kind < 7 * ARRAY_SIZE(sizes); kind++) {
+			f.ycc.codes = kind % 7 == 6;            /* 540 to 545 */
+			f.ycc.video = !f.ycc.codes && (kind % 7 & 1);
+			f.ycc.matrix = (uint8_t)(kind % 7 / 2 % 3);
+			f.w = sizes[kind / 7][0];
+			f.h = sizes[kind / 7][1];
 			f.uniform = b2l_ycc_uniform(&f.ycc, f.w, f.h);
 			static uint8_t luma[2 * 17 * 9], chroma[4 * 17 * 9], want[4 * 17 * 9];
 			int32_t blend[2 * 17];

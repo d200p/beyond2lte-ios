@@ -562,7 +562,18 @@ struct drec {
 
 #define DREC_KEY_MAX (12 + 256)
 
-/* A directory record's key for NAME (LEN bytes) in PARENT into KEY, its length; 0 for a name of no or too many bytes */
+/* Why a name was refused by drec_key() */
+static int
+name_refused(const char *name, size_t len)
+{
+	return len > 255 ? ENAMETOOLONG : len == 0 || memchr(name, 0, len) != NULL ? EINVAL : EILSEQ;
+}
+
+/*
+ * A directory record's key for NAME (LEN bytes) in PARENT into KEY, its length; 0 for a name of no or too many bytes,
+ * and for one that is not UTF-8, which has no hash: with a zero in its place (round 142) nobody would find it again,
+ * and fsck_apfs calls it damage.
+ */
 static uint32_t
 drec_key(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len, uint8_t *key)
 {
@@ -577,7 +588,9 @@ drec_key(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len, uin
 			return 0;
 		}
 	}
-	(void)apfs_name_hash(name, len, v->case_fold, &hash);
+	if (!apfs_name_hash(name, len, v->case_fold, &hash)) {
+		return 0;
+	}
 	memcpy(key, &hdr, 8);
 	nlh = (hash << APFS_J_DREC_HASH_SHIFT) | (uint32_t)((len + 1) & APFS_J_DREC_LEN_MASK);
 	memcpy(key + 8, &nlh, 4);
@@ -1995,7 +2008,7 @@ apfs_fs_make(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len,
 	int err;
 
 	if (klen == 0) {
-		return len > 255 ? ENAMETOOLONG : EINVAL;
+		return name_refused(name, len);
 	}
 	if (S_TYPE(mode) == 0 || (S_TYPE(mode) == S_LNK && (target == NULL || strlen(target) + 1 > 1024))) {
 		return EINVAL;
@@ -2115,7 +2128,7 @@ apfs_fs_link(struct apfs_wvol *v, uint64_t id, uint64_t parent, const char *name
 	int err;
 
 	if (klen == 0) {
-		return len > 255 ? ENAMETOOLONG : EINVAL;
+		return name_refused(name, len);
 	}
 	op_begin(v);
 	if ((err = ino_load(v, id, &i)) != 0) {
@@ -2432,7 +2445,7 @@ apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, size_t 
 
 	*orphaned = 0;
 	if (sl == 0 || dl == 0) {
-		return slen > 255 || dlen > 255 ? ENAMETOOLONG : EINVAL;
+		return sl == 0 ? name_refused(sname, slen) : name_refused(dname, dlen);
 	}
 	memcpy(sn, sname, slen);
 	sn[slen] = 0;

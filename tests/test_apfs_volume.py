@@ -14,12 +14,14 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -263,6 +265,8 @@ def moved(builder, folder):
     Path(pack).write_bytes(keep[:at + 9] + bytes([keep[at + 9] ^ 1]) + keep[at + 10:])
     code, said = quiet(work, 'verify', work)
     assert code and 'other bytes' in said and ' 1 differences' in said, said
+    # What Apple's fsck_apfs expects of this name (round 143), composed or not.
+    assert d.name_hash('cafe\u0301 \u65e5\u672c') == d.name_hash('caf\u00e9 \u65e5\u672c') == 0x261b5e
     Path(pack).write_bytes(keep)
     tree = Path(work, 'tree.json').read_text(encoding='utf-8')
     Path(work, 'tree.json').write_text(tree.replace('"many/f0009", ', '"many/f0009x", '), encoding='utf-8')
@@ -357,8 +361,20 @@ def apple(builder, folder):
     try:
         r = run('fsck_apfs', '-n', disks[0].replace('/dev/', '/dev/r'))
         print('APPLE: fsck_apfs says %d:\n  %s' % (r.returncode, (r.stdout + r.stderr).strip().replace('\n', '\n  ')))
+        # The volume's own device, which the driver makes after the container's.
+        volume, parent = None, disks[-1].replace('/dev/', '')
+        for _ in range(20):
+            volume = next((line for line in run('ls', '/dev').stdout.split() if re.fullmatch(parent + r's\d+', line)), None)
+            if volume:
+                volume = '/dev/' + volume
+                break
+            time.sleep(0.5)
         r = run('diskutil', 'apfs', 'list')
-        volume = next((d_ for d_ in reversed(disks) if d_ != disks[0] and d_.count('s') >= 2), None)
+        said = r.stdout[max(r.stdout.find(parent) - 200, 0):] if parent in r.stdout else 'not in the list'
+        print('APPLE: diskutil: %s' % said[:1800].strip().replace('\n', '\n  '))
+        if not volume:
+            r = run('log', 'show', '--last', '2m', '--style', 'compact', '--predicate', 'process == "kernel" AND eventMessage CONTAINS "apfs"')
+            print('APPLE: no volume; the kernel says:\n  %s' % '\n  '.join(r.stdout.strip().splitlines()[-40:]))
         at = os.path.join(folder, 'mounted')
         os.mkdir(at)
         r = run('mount_apfs', '-o', 'rdonly,nobrowse', volume or disks[-1], at)

@@ -24,7 +24,8 @@ struct b2l_ycc_uniform {
 	int32_t y, r_cr;
 	int32_t g_cb, g_cr, b_cb;
 	int32_t last_pair, last_row;            /* of the chroma plane */
-	int32_t unused[3];
+	int32_t y_rb;                           /* y again, or 0 where red and blue are the codes */
+	int32_t unused[2];
 };
 
 static inline struct b2l_ycc_uniform
@@ -33,7 +34,7 @@ b2l_ycc_uniform(const struct b2l_ycc *y, uint32_t w, uint32_t h)
 	const struct b2l_ycc_coef c = b2l_ycc_coefficients(y);
 	return (struct b2l_ycc_uniform){
 		.y_off = c.y_off, .middle = 16 * c.c_mid, .y = c.y, .r_cr = c.r_cr, .g_cb = c.g_cb, .g_cr = c.g_cr,
-		.b_cb = c.b_cb, .last_pair = (int32_t)b2l_ycc_pairs(y, w) - 1, .last_row = (int32_t)b2l_ycc_rows(y, h) - 1,
+		.b_cb = c.b_cb, .y_rb = c.y_rb, .last_pair = (int32_t)b2l_ycc_pairs(y, w) - 1, .last_row = (int32_t)b2l_ycc_rows(y, h) - 1,
 	};
 }
 
@@ -104,11 +105,13 @@ b2l_ycc_shader(const nir_shader_compiler_options *options, const struct b2l_ycc 
 		luma = nir_ushr_imm(&b, luma, 6);
 	}
 	nir_def *cb = nir_isub(&b, chroma[0], B2L_YCC_U(middle)), *cr = nir_isub(&b, chroma[1], B2L_YCC_U(middle));
-	nir_def *l = nir_iadd_imm(&b, nir_imul(&b, B2L_YCC_U(y), nir_isub(&b, luma, B2L_YCC_U(y_off))), 32768);
+	nir_def *above = nir_isub(&b, luma, B2L_YCC_U(y_off));
+	nir_def *l = nir_iadd_imm(&b, nir_imul(&b, B2L_YCC_U(y), above), 32768);
+	nir_def *rb = nir_iadd_imm(&b, nir_imul(&b, B2L_YCC_U(y_rb), above), 32768);
 	nir_def *rgb[3] = {
-		nir_iadd(&b, l, nir_imul(&b, B2L_YCC_U(r_cr), cr)),
+		nir_iadd(&b, rb, nir_imul(&b, B2L_YCC_U(r_cr), cr)),
 		nir_iadd(&b, nir_iadd(&b, l, nir_imul(&b, B2L_YCC_U(g_cb), cb)), nir_imul(&b, B2L_YCC_U(g_cr), cr)),
-		nir_iadd(&b, l, nir_imul(&b, B2L_YCC_U(b_cb), cb)),
+		nir_iadd(&b, rb, nir_imul(&b, B2L_YCC_U(b_cb), cb)),
 	};
 #undef B2L_YCC_U
 	for (unsigned c = 0; c < 3; c++) {

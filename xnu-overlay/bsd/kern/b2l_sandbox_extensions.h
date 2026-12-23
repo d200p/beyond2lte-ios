@@ -11,6 +11,16 @@
 #define B2L_EXT_HANDLES b2l_ext_handle_capacity
 #define B2L_EXT_PATH 1024u
 #define B2L_EXT_TOKEN 73u
+/*
+ * Round 143 (boot 146): a token is good until the phone restarts. The native
+ * provider keeps none: what it hands out carries its own proof, so it can be
+ * consumed again after a release and after the end of who issued it. Here it
+ * went with either, and "no such token" was the answer to the accessibility
+ * assets' extension and to a file WebKit's GPU process was given. Such a token
+ * is "spent" now: still there, and its place the first to be taken over once
+ * there are this many of them (1.2 MB).
+ */
+#define B2L_EXT_SPENT 1024u
 /* Classes whose requests are traced apart. Round 122: any other well-formed
  * name is issued too, as the native provider does: refusing it made tccd turn
  * an authorization it had just given into a denial (boot 121: the media
@@ -79,7 +89,7 @@ _Static_assert(sizeof(struct b2l_ext_last_args) == 32, "iOS26 release-last ABI")
 struct b2l_ext_token_entry {
     uint64_t issuer, target, serial;
     uint32_t refs, class_id, type;
-    bool used, ready, writable, consumed;
+    bool used, ready, writable, consumed, spent;
     char token[B2L_EXT_TOKEN], path[B2L_EXT_PATH];
 };
 struct b2l_ext_handle_entry {
@@ -96,6 +106,9 @@ static unsigned b2l_ext_handle_capacity = B2L_EXT_HANDLE_CHUNK;
 #define B2L_EXT_TOKEN_AT(i) b2l_ext_token_chunks[(i) / B2L_EXT_TOKEN_CHUNK][(i) % B2L_EXT_TOKEN_CHUNK]
 #define B2L_EXT_HANDLE_AT(i) b2l_ext_handle_chunks[(i) / B2L_EXT_HANDLE_CHUNK][(i) % B2L_EXT_HANDLE_CHUNK]
 static uint64_t b2l_ext_serial;
+static unsigned b2l_ext_spent;          /* how many are */
+static unsigned b2l_ext_free_from;      /* every token slot before this one is used */
+static unsigned b2l_ext_spent_from;     /* where to look for the next spent one: they go in turn */
 static LCK_GRP_DECLARE(b2l_ext_lock_group, "b2l_extensions");
 static LCK_SPIN_DECLARE(b2l_ext_lock, &b2l_ext_lock_group);
 
@@ -185,6 +198,49 @@ b2l_ext_target(const struct b2l_ext_issue_args *a, uint64_t *identity)
     return error;
 }
 
+/* A slot is free again. */
+static void
+b2l_ext_clear_token(unsigned index)
+{
+    struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(index);
+    if (t->spent) b2l_ext_spent--;
+    memset(t, 0, sizeof(*t));
+    if (index < b2l_ext_free_from) b2l_ext_free_from = index;
+}
+
+/* Nobody holds T and nobody is about to: it stays good, and may be taken over. */
+static void
+b2l_ext_spend_token(struct b2l_ext_token_entry *t)
+{
+    t->consumed = true;
+    if (t->spent) return;
+    t->spent = true;
+    b2l_ext_spent++;
+}
+
+/* A slot for a new token, the capacity when there is none. */
+static unsigned
+b2l_ext_token_slot(bool take_spent)
+{
+    const unsigned capacity = B2L_EXT_TOKENS;
+    while (b2l_ext_free_from < capacity && B2L_EXT_TOKEN_AT(b2l_ext_free_from).used) b2l_ext_free_from++;
+    if (b2l_ext_free_from < capacity) return b2l_ext_free_from;
+    if (!b2l_ext_spent || (!take_spent && b2l_ext_spent < B2L_EXT_SPENT)) return capacity;
+    for (unsigned n = 0; n < capacity; n++) {
+        const unsigned i = (b2l_ext_spent_from + n) % capacity;
+        if (B2L_EXT_TOKEN_AT(i).spent) {
+            b2l_ext_spent_from = i + 1;
+            b2l_ext_clear_token(i);
+            return i;
+        }
+    }
+    return capacity;
+}
+
+/* The digits of a token after its prefix: the first four are its slot. */
+static const char b2l_ext_digits[] = "0123456789abcdef";
+_Static_assert(B2L_EXT_CHUNKS * B2L_EXT_TOKEN_CHUNK <= 65536, "a slot is four digits");
+
 static void
 b2l_ext_drop_handle(unsigned index, bool retire)
 {
@@ -193,7 +249,7 @@ b2l_ext_drop_handle(unsigned index, bool retire)
     struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(h->token_index);
     if (t->used && t->serial == h->serial && t->refs) {
         t->refs--;
-        if (!t->refs && (retire || t->consumed)) memset(t, 0, sizeof(*t));
+        if (!t->refs && (retire || t->consumed)) b2l_ext_spend_token(t);
     }
     memset(h, 0, sizeof(*h));
 }
@@ -248,26 +304,20 @@ b2l_ext_issue(proc_t process, user_addr_t argument)
     uint64_t issuer = proc_uniqueid(process);
     read_random(random, sizeof(random));
     memcpy(token, "b2l-dev-", 8);
-    const char *hex = "0123456789abcdef";
     for (unsigned i = 0; i < sizeof(random); i++) {
-        token[8 + 2 * i] = hex[random[i] >> 4];
-        token[9 + 2 * i] = hex[random[i] & 15];
+        token[8 + 2 * i] = b2l_ext_digits[random[i] >> 4];
+        token[9 + 2 * i] = b2l_ext_digits[random[i] & 15];
     }
     token[72] = 0;
     unsigned slot;
     uint64_t serial = 0;
+    bool take_spent = false;
 retry_issue:
     lck_spin_lock(&b2l_ext_lock);
-    slot = B2L_EXT_TOKENS;
-    for (unsigned i = 0; i < B2L_EXT_TOKENS; i++) {
-        if (B2L_EXT_TOKEN_AT(i).used && !strcmp(B2L_EXT_TOKEN_AT(i).token, token)) {
-            lck_spin_unlock(&b2l_ext_lock);
-            b2l_ext_issue_trace(process, class_name, a.type, a.flags, EAGAIN);
-            return EAGAIN;
-        }
-        if (!B2L_EXT_TOKEN_AT(i).used && slot == B2L_EXT_TOKENS) slot = i;
-    }
+    slot = b2l_ext_token_slot(take_spent);
     if (slot != B2L_EXT_TOKENS) {
+        /* its slot among the digits: no other token has the same, and consume finds it at once */
+        for (unsigned i = 0; i < 4; i++) token[8 + i] = b2l_ext_digits[(slot >> (12 - 4 * i)) & 15];
         struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(slot);
         serial = ++b2l_ext_serial;
         if (!serial) serial = ++b2l_ext_serial;
@@ -280,7 +330,13 @@ retry_issue:
     bool full = slot == B2L_EXT_TOKENS;
     lck_spin_unlock(&b2l_ext_lock);
     if (full) {
-        error = b2l_ext_grow(false);
+        if (take_spent) error = ENOSPC;
+        else if ((error = b2l_ext_grow(false)) != 0) {
+            lck_spin_lock(&b2l_ext_lock);
+            take_spent = b2l_ext_spent != 0;    /* no room: a spent one, however few they are */
+            lck_spin_unlock(&b2l_ext_lock);
+            if (take_spent) error = 0;
+        }
         if (!error) goto retry_issue;
         b2l_ext_issue_trace(process, class_name, a.type, a.flags, error);
         return error;
@@ -297,7 +353,7 @@ retry_issue:
     lck_spin_lock(&b2l_ext_lock);
     struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(slot);
     if (t->used && t->serial == serial) {
-        if (error) memset(t, 0, sizeof(*t));
+        if (error) b2l_ext_clear_token(slot);
         else t->ready = true;
     } else if (!error) error = ESRCH;
     lck_spin_unlock(&b2l_ext_lock);
@@ -319,6 +375,8 @@ b2l_ext_consume(proc_t process, user_addr_t argument)
     for (unsigned i = 8; i < 72; i++) {
         if (!((token[i] >= '0' && token[i] <= '9') || (token[i] >= 'a' && token[i] <= 'f'))) return EINVAL;
     }
+    unsigned named = 0;                 /* the slot it says it is in */
+    for (unsigned i = 8; i < 12; i++) named = named << 4 | (unsigned)(token[i] <= '9' ? token[i] - '0' : token[i] - 'a' + 10);
     uint64_t owner = proc_uniqueid(process), handle;
     read_random(&handle, sizeof(handle));
     handle &= INT64_MAX;
@@ -334,9 +392,9 @@ retry_consume:
         }
         if (!B2L_EXT_HANDLE_AT(i).used && hi == B2L_EXT_HANDLES) hi = i;
     }
-    for (unsigned i = 0; i < B2L_EXT_TOKENS; i++) {
-        struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(i);
-        if (t->used && t->ready && !strcmp(t->token, token)) { ti = i; break; }
+    if (named < B2L_EXT_TOKENS) {
+        const struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(named);
+        if (t->used && t->ready && !strcmp(t->token, token)) ti = named;
     }
     if (ti == B2L_EXT_TOKENS) error = ENOENT;
     else if (B2L_EXT_TOKEN_AT(ti).target && B2L_EXT_TOKEN_AT(ti).target != owner) error = EPERM;
@@ -349,6 +407,7 @@ retry_consume:
     else {
         struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(ti);
         serial = t->serial; t->refs++;
+        if (t->spent) { t->spent = false; b2l_ext_spent--; }
         B2L_EXT_HANDLE_AT(hi) = (struct b2l_ext_handle_entry){handle, owner, serial, ti, true, false};
     }
     lck_spin_unlock(&b2l_ext_lock);
@@ -429,9 +488,9 @@ b2l_extension_process_exit(proc_t process)
     }
     for (unsigned i = 0; i < B2L_EXT_TOKENS; i++) {
         struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(i);
-        if (t->used && (t->target == identity || (!t->refs && t->issuer == identity))) {
-            memset(t, 0, sizeof(*t));
-        }
+        if (!t->used) continue;
+        if (t->target == identity) b2l_ext_clear_token(i);              /* nobody else may consume it */
+        else if (!t->refs && t->issuer == identity) b2l_ext_spend_token(t);
     }
     lck_spin_unlock(&b2l_ext_lock);
 }

@@ -63,6 +63,11 @@ recovery.
 Files kept compressed (`com.apple.decmpfs`) are stored as they are: `unpack.py` knows zlib, LZVN, LZFSE and LZBITMAP
 (`tests/test_unpack.py`; on a Mac against Apple's libcompression). The driver itself reads zlib and LZBITMAP only.
 
+A name's hash is of the name decomposed and with its letters folded. `fsck_apfs` found the first rehearsal's `café 日本` with
+none: the builder has no XNU to decompose with, and stored zero. Now a name that cannot be decomposed is hashed as it is
+written, one that is not UTF-8 is refused, and step 4 works out every hash again by itself. A volume made before round 143
+must not be used: pull and make it again.
+
 The HFS+ `/private/var` stays under the mount, untouched: with the description erased, or `b2l_data_apfs=0`, the phone is
 back at the day of the move.
 

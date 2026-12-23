@@ -2225,9 +2225,11 @@ texture_ycc(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc,
 		    planes);
 		return NULL;
 	}
-	ycc.video = held.video;
-	char matrix[32];
-	ycc.matrix = (uint8_t)ycc_matrix(surface, matrix, sizeof(matrix));
+	char matrix[32] = "of the reader";
+	if (!ycc.codes) {
+		ycc.video = held.video;
+		ycc.matrix = (uint8_t)ycc_matrix(surface, matrix, sizeof(matrix));
+	}
 	struct b2l_mtl_texture_desc as = *desc;
 	as.pixel_format = ycc.srgb ? 71 : 70;           /* RGBA8Unorm_sRGB, RGBA8Unorm: what the shadow holds */
 	struct pipe_resource templat;
@@ -2260,7 +2262,7 @@ texture_ycc(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc,
 		b2l_drm_note("mtl M4: pid %d pixel format %u over surface %u '%c%c%c%c' %ux%u: %u bits, %s range, matrix %s",
 		    (int)getpid(), desc->pixel_format, IOSurfaceGetID(surface), (int)(type >> 24 & 0xff),
 		    (int)(type >> 16 & 0xff), (int)(type >> 8 & 0xff), (int)(type & 0xff), w, h, ycc.bits,
-		    ycc.video ? "video" : "full", matrix);
+		    held.video ? "video" : "full", matrix);
 	}
 	return texture_shadow(dev, desc, surface, 0, (size_t)(luma - base), &templat, ls, &ycc, (size_t)(chroma - base), cs,
 	    why, why_size);

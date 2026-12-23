@@ -19,9 +19,7 @@
 #include <arm64/b2l_diag.h>
 #include <arm64/b2l_persistent_log.h>
 
-/* Round 122: see b2l_monotonic_seconds in B2LPlatformExpert.cpp. The "_usecs"
- * one is left out on purpose: the calendar code (osfmk/kern/clock.c) would take
- * the time asleep from it. */
+/* Round 122: see b2l_monotonic_seconds in B2LPlatformExpert.cpp. */
 extern uint32_t b2l_monotonic_seconds(void);
 static int
 b2l_sysctl_monotonicclock SYSCTL_HANDLER_ARGS
@@ -32,6 +30,38 @@ b2l_sysctl_monotonicclock SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern, OID_AUTO, monotonicclock, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     b2l_sysctl_monotonicclock, "I", "seconds of a clock that is never set");
+
+/*
+ * Round 143: the same clock in microseconds, with mach_absolute_time() at that
+ * moment for who gives room for it. PowerlogCore asked 171 times in boot 146
+ * and dated its records without; timed asks too.
+ *
+ * It counts from the start of the phone and not from the PMIC's counter, as
+ * the seconds above do: timed keeps the last (this clock, date) pair on the
+ * disk, and it wrote those with the time since boot, what CoreTime takes when
+ * this is missing. The PMIC's 800 million seconds next to one of those pairs
+ * would be a date in 2052. A clock that starts again is a case timed knows
+ * ("RTC reset likely. Cache invalid."), and every start has been one so far.
+ *
+ * Not for the kernel itself: osfmk/kern/clock.c, which asks once at the start,
+ * would take the time asleep from it instead of from the calendar.
+ */
+static int
+b2l_sysctl_monotonicclock_usecs SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    uint64_t reply[2], ns;
+    if (current_proc() == kernproc) return ENOENT;
+    reply[1] = mach_absolute_time();
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    reply[0] = ns / NSEC_PER_USEC;
+    return SYSCTL_OUT(req, reply, req->oldptr != USER_ADDR_NULL && req->oldlen < sizeof(reply) ? sizeof(reply[0]) : sizeof(reply));
+}
+SYSCTL_PROC(_kern, OID_AUTO, monotonicclock_usecs, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    b2l_sysctl_monotonicclock_usecs, "S,monotonic_time", "microseconds since the start, and mach_absolute_time() then");
+static const uint64_t b2l_monotonicclock_rate = 1;
+SYSCTL_QUAD(_kern, OID_AUTO, monotonicclock_rate_usecs, CTLFLAG_RD | CTLFLAG_LOCKED,
+    __DECONST(uint64_t *, &b2l_monotonicclock_rate), "its step, in microseconds");
 #endif
 #include "b2l_miss.h"
 

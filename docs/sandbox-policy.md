@@ -19,7 +19,7 @@ Existing patch 0015's op 0x43 fallback is retained. Normal registered-policy dis
 | --- | --- |
 | Sandbox operation 2 (`sandbox_check`) | NULL operation ("is this pid sandboxed?"): writes 1 when the target's entitlements request a sandbox, else unchanged; every permission query keeps the unconfined "allowed" answer |
 | Sandbox operation 4 (container path) | The caller's container recorded from launchd's spawn attributes; else its own `HOME`, if its entitlements request a sandbox and `HOME` is an absolute directory; otherwise ENOENT. Other pids always get ENOENT |
-| Sandbox operations 5/6 | ENOENT; no fabricated extension token/state |
+| Sandbox operations 5/6 | Issue, consume and release extensions (`b2l_sandbox_extensions.h`). A token stays good until the restart, also after a release and after the end of the program that issued it (round 143; boot 146: WebKit's GPU process and PlugInKit were told ENOENT for tokens already used once). The last 1024 used ones are kept |
 | Sandbox operation 0x43 | Copy in two 64-bit output pointers; write 64-bit zero to each non-NULL output; return copyio error or success |
 | Other Sandbox operations | Success, matching the requested unconfined A5 default |
 | PRIV_WORK_INTERVAL (`1008`) | Grant through `mpo_priv_grant` |

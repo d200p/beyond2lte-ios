@@ -1870,14 +1870,44 @@ apfs_name_hash(const char *name, size_t name_len, bool fold, uint32_t *hash)
 		return true;
 	}
 #if APFS_HAVE_UNICODE
-	if (utf8_normalizeOptCaseFoldAndHash(name, name_len, !fold, name_hash_feed, &crc) != 0) {
-		return false;                   /* not well-formed UTF-8 (or not stream safe) */
+	if (utf8_normalizeOptCaseFoldAndHash(name, name_len, !fold, name_hash_feed, &crc) == 0) {
+		*hash = crc & 0x3fffff;
+		return true;
+	}
+	crc = 0xffffffffu;
+#endif
+	/*
+	 * A name the table does not have in full (a character newer than the kernel's Unicode, too many marks on one
+	 * letter), and every name on a computer, which has no table: its code points as they are. What HFS+ kept is
+	 * decomposed already, so there it is the same number (data-volume.py's verify compares each with its own).
+	 */
+	for (i = 0; i < name_len;) {
+		const uint32_t c = (uint8_t)name[i];
+		const size_t more = c < 0x80 ? 0 : c >= 0xc2 && c < 0xe0 ? 1 : (c & 0xf0) == 0xe0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : 4;
+		uint32_t cp = more == 0 ? c : c & (0x3fu >> more);
+
+		if (more == 4 || name_len - i <= more || c == 0) {
+			return false;                   /* not UTF-8: a name APFS does not take */
+		}
+		for (size_t k = 1; k <= more; k++) {
+			const uint32_t t = (uint8_t)name[i + k];
+
+			if ((t & 0xc0) != 0x80) {
+				return false;
+			}
+			cp = cp << 6 | (t & 0x3f);
+		}
+		if ((more == 2 && cp < 0x800) || (more == 3 && cp < 0x10000) || cp > 0x10ffff || (cp >= 0xd800 && cp < 0xe000)) {
+			return false;
+		}
+		if (fold && cp >= 'A' && cp <= 'Z') {
+			cp += 'a' - 'A';
+		}
+		crc = crc32c_code_point(crc, cp);
+		i += more + 1;
 	}
 	*hash = crc & 0x3fffff;
 	return true;
-#else
-	return false;
-#endif
 }
 
 /*

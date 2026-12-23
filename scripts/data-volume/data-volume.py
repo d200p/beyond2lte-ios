@@ -28,6 +28,7 @@ import struct
 import subprocess
 import sys
 import time
+import unicodedata
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -644,6 +645,21 @@ def open_volume(image):
     return m, c, m.pick_volume(c, None)
 
 
+CRC32C = []
+for _i in range(256):
+    for _ in range(8):
+        _i = _i >> 1 ^ (0x82f63b78 if _i & 1 else 0)
+    CRC32C.append(_i)
+
+
+def name_hash(name):
+    """The 22 bits APFS keeps with a name on a volume that tells capitals apart."""
+    crc = 0xffffffff
+    for b in unicodedata.normalize('NFD', name).encode('utf-32-le', 'surrogatepass'):
+        crc = CRC32C[(crc ^ b) & 255] ^ crc >> 8
+    return crc & 0x3fffff
+
+
 def verify(work):
     """What the independent reader finds in the container, against the list and the bytes pulled."""
     pack = Pack(work)
@@ -674,9 +690,17 @@ def verify(work):
         if (hashlib.sha256(got).digest() != want) if want else got != b''.join(run):
             bad.append('%s: other bytes' % path)
 
-    found = {}
-    for path, _name, fid, _dt in m.walk(v, m.ROOT_DIR_INO_NUM):
+    found, folders = {}, [m.ROOT_DIR_INO_NUM]
+    for path, _name, fid, dt in m.walk(v, m.ROOT_DIR_INO_NUM):
         found[path.strip('/')] = fid
+        if dt == 4:
+            folders.append(fid)
+    # A name with another hash is there for who lists the folder and not for who asks for it; ls would show it all.
+    for folder in folders:
+        for key, _value in v.records(folder, m.TYPE_DIR_REC):
+            kept, name = struct.unpack_from('<I', key, 8)[0] >> 10, key[12:].split(b'\0', 1)[0].decode('utf-8', 'surrogateescape')
+            if kept != name_hash(name):
+                bad.append('%r in folder %d: kept by %#x and not by %#x' % (name, folder, kept, name_hash(name)))
     made = {}
     for kind, path, number, mode, uid, gid, flags, rdev, times, size, pieces, target, attrs in items:
         fid = m.ROOT_DIR_INO_NUM if kind == 'R' else found.pop(path, None)

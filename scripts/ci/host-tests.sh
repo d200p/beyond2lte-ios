@@ -106,6 +106,7 @@ python3 tests/test_mg_refresh.py
 python3 tests/test_work_interval_turns.py
 python3 tests/test_orientation_start.py
 python3 tests/test_surface_layout.py
+python3 tests/test_surface_event.py
 python3 tests/test_pace.py
 python3 tests/test_answer.py
 python3 tests/test_kernel_checks.py

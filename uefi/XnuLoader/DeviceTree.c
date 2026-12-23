@@ -201,6 +201,17 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
         prop(&w, &camera, "flash", &one, sizeof(one));
         end(&w, &camera);
     }
+    /* Round 143: launchd leaves com.apple.lskdd alone when a node of this name
+     * is anywhere in the tree (_LimitLoadFromDeviceTree in its job; no other
+     * program of 24B156 asks for the name). The daemon hands out FairPlay's
+     * keys with the secure enclave's help; here there is none, so it ends as
+     * soon as it starts, and its job sets no pause between one start and the
+     * next: 1527 in boot 146's 95 minutes, 126 s of launchd's time. This only
+     * keeps it from being started: what needs those keys still has none. */
+    {
+        struct node no_lskdd = begin(&w, &product, "device-supports-gf2");
+        end(&w, &no_lskdd);
+    }
     end(&w, &product);
     /* Native MG HomeButtonType reads this four-byte CFData as a number.
      * Absent metadata defaults to mechanical Home (0). This device has none. */
