@@ -156,6 +156,7 @@ python3 tests/test_camera_isp.py
 python3 tests/test_metal_objects.py
 python3 tests/test_metal_wait.py
 python3 tests/test_shared_buffer.py
+python3 tests/test_air_lod.py
 bash scripts/test-ufs-transport.sh
 python3 tests/test_mali_chain.py
 python3 tests/test_pass_again.py

@@ -2315,6 +2315,16 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                        n->part[0]);
    if (t.is_buffer)
       return air_error(c, "intrinsic: air.%s (texture buffers, not yet)", n->part[0]);
+   /* S10 port (round 144): calculate_clamped_lod and calculate_unclamped_lod. The
+    * name was taken apart and nothing below knew the operation, so it went through
+    * the branch of read: a texel fetched at the coordinate's bits, handed to the
+    * shader as the level. NIR has the operation (nir_texop_lod) and Panfrost too,
+    * but no module at hand calls it (iOS 27's QuartzCore, RenderBox, VectorKit, VFX,
+    * MPSImage and the wallpapers), so its operands have not been seen. Said by name.
+    */
+   if (!strcmp(t.op, "lod"))
+      return air_error(c, "intrinsic: air.%s (the level a sample would take, not yet)",
+                       n->part[0]);
    /* A comparison belongs to a depth texture and to a sample: Apple's header declares
     * sample_compare and gather_compare on depth2d and depth2d_array and on nothing
     * else, so a name claiming either of the other two shapes is a misparse and not a
@@ -2343,8 +2353,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
 
    unsigned arg = 2;   /* operands[0] is the callee, [1] the texture */
    struct air_ptr samp = { 0 };
-   bool have_sampler = !strcmp(t.op, "sample") || !strcmp(t.op, "gather") ||
-                       !strcmp(t.op, "lod");
+   bool have_sampler = !strcmp(t.op, "sample") || !strcmp(t.op, "gather");
    if (have_sampler) {
       if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
          return false;
