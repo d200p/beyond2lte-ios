@@ -9,6 +9,7 @@ these sources by this repository's own workflow.
 | `xnu-overlay/iokit/Kernel/arm/B2LBluetooth.cpp`, `B2LAudio.h`, `b2l_soc.h` | malthiscode/ios-b1lte, branch `ios-27` at 8063f4d (the Galaxy S10 itself) | BSD-2-Clause |
 | `userspace/b2l-bluetool.c` | the same (its `userland/bluetool`) | BSD-2-Clause |
 | `userspace/hakios-audio/` | HakiOS's audio plug-in (oosexgang/hakios-xnu-kernel), with ios-b1lte's changes for this phone | APSL 2.0 (`LICENSE.APSL-2.0.txt` there) |
+| `xnu-overlay/bsd/dev/b2l_camera.c`, `bsd/dev/camera/b2l_cam_model.h` | malthiscode/ios-b1lte, `ios-27` at 8063f4d: `drivers/camera/B2LCamSensor.h`, `B2LCamStream.h`, `B2LCamFocus.h` (round 144) | APSL 2.0 (the text: `userspace/hakios-audio/LICENSE.APSL-2.0.txt`) |
 | `userspace/camera27/` | Scion's camera library (Scion-Project/hackios-xnu-kernel), as ios-b1lte builds it | MIT, MIT-0 where a file says so (`NOTICE`, `LICENSE.MIT.txt` there) |
 
 | `xnu-overlay/bsd/dev/b2l_shub.c`, `bsd/dev/ssp/hakios.bcm_shub.h` | Scion-Project/scion-kernel at b5d1759, `drivers/input/ssp`, `drivers/soc/exynos/hakios.exynos_spi.c` (round 136) | APSL 2.0 (the text: `userspace/hakios-audio/LICENSE.APSL-2.0.txt`) |
@@ -56,6 +57,13 @@ waiting (its xnu fork's display driver at 7f4141a, APSL 2.0; for the Exynos 9810
 and that a panic too early to be saved should still restart the phone. The
 registers of this phone's controller are facts from Samsung's kernel.
 
+Round 144, the cameras: the front sensor's supplies, pins, order and rates, the
+order of the colours, and the shape of the register tables are facts from
+Samsung's kernel (LineageOS's copy for the Exynos 9820 at 5d7843b, GPL-2.0); the
+front sensor's identity and most gain are facts from Intel's Linux driver for the
+same chip (GPL-2.0). The register tables themselves are Samsung's: not here, taken
+by `scripts/attach-camera-tables.py` from the owner's own kernel.
+
 Registers, pins, clocks and the sensors' settings of this phone were read as
 facts in Samsung's kernel for it (GPL, nothing copied) and in the phone's own
 device tree. The firmware of the video block and of the sensor hub is
@@ -63,6 +71,5 @@ Samsung's and Broadcom's: it is not here, and the scripts that put it into an
 image run on the owner's computer.
 
 Not taken from ios-b1lte: its Wi-Fi driver and its display code (other
-licences), its microphone, camera sensor, autofocus and scaler drivers (they
-need its PMIC and battery-bus code, which this tree does differently), and any
-of its prebuilt payloads.
+licences), its microphone and scaler drivers (they need its PMIC and battery-bus
+code, which this tree does differently), and any of its prebuilt payloads.

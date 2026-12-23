@@ -149,6 +149,10 @@ python3 tests/test_wifi_air.py
 python3 tests/test_gnss_pipe.py
 python3 tests/test_gnss_slot.py
 python3 tests/test_gnss_service.py
+python3 tests/test_camera_model.py
+python3 tests/test_camera_slot.py
+python3 tests/test_camera_driver.py
+python3 tests/test_camera_isp.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?

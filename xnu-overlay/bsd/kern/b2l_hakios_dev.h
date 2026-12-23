@@ -13,9 +13,9 @@
  *   it published). The HAL loads every bundle in its folder, so an older
  *   bundle asks which one is current (ioctl 'r' 3) and steps aside;
  * - /dev/hakios-torch goes to this tree's B2LTorch.cpp;
- * - /dev/hakios-camera gives the test pattern only: the sensor driver is not
- *   here yet (ios-b1lte's B2LCamSensor.h and B2LCamStream.h write the
- *   cameras' supplies on a bus this tree's battery driver also uses);
+ * - /dev/hakios-camera's frames are the sensors' (bsd/dev/b2l_camera.c, round
+ *   144); the test pattern when the image has no register tables or with
+ *   b2l_camera=0;
  * - no /dev/hakios-mic yet: the plug-in finds it absent and records silence.
  *   /dev/hakios-haptic is bsd/dev/b2l_haptic.c's (round 136).
  *
@@ -25,8 +25,9 @@
  *    of the plug-in (audiomxd has no console), 'r' 3 the current bundle.
  * 2. /dev/hakios-torch, 0666: a 32-bit level in thousandths, 0 dark.
  * 3. /dev/hakios-camera, 0666: Scion's protocol (userspace/camera27/
- *    hakios.camera.h): a grey ramp with a moving white band, RAW10, 30 frames
- *    a second, so that iOS's capture path can be checked end to end.
+ *    hakios.camera.h). Without the sensors a grey ramp with a moving white band,
+ *    RAW10, 30 frames a second, so that iOS's capture path can be checked end to
+ *    end.
  * Boot arguments: b2l_audio_ios=0 no audio device and no plug-in;
  * b2l_cam_ios=0 no torch and camera devices (and no camera library).
  * The video decoder's device, /dev/hakios-mfc, is made from here too (round 136; bsd/dev/b2l_mfc.c; b2l_mfc=0 none),
@@ -46,6 +47,11 @@ extern void IOSleep(unsigned milliseconds);
 extern void b2l_mfc_init(void);                                          /* bsd/dev/b2l_mfc.c */
 extern void b2l_haptic_init(void);                                       /* bsd/dev/b2l_haptic.c */
 extern void b2l_shub_init(void);                                         /* bsd/dev/b2l_shub.c */
+extern void b2l_camera_init(void);                                       /* bsd/dev/b2l_camera.c */
+extern int b2l_camera_read(struct uio *uio);                             /* ENODEV: the test pattern is to be given */
+extern int b2l_camera_command(uint32_t command, uint32_t a, uint32_t b, uint32_t c);
+extern int b2l_camera_open(struct proc *p);
+extern void b2l_camera_close(void);
 
 struct b2l_haud_volume { uint32_t below, muted; };
 #define B2L_HAUD_SET_VOLUME _IOW('r', 1, struct b2l_haud_volume)
@@ -138,7 +144,7 @@ static const struct cdevsw b2l_htorch_cdevsw = {
 	.d_reserved_2 = eno_putc, .d_type = 0,
 };
 
-/* /dev/hakios-camera: the test pattern. */
+/* /dev/hakios-camera: the sensors', and where there are none the test pattern. */
 #define B2L_CAM_W 1280u
 #define B2L_CAM_H 960u
 #define B2L_CAM_STRIDE (B2L_CAM_W * 5u / 4u)
@@ -155,6 +161,8 @@ static int
 b2l_hcam_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	struct b2l_cam_frame h;
+	const int real = b2l_camera_read(uio);
+	if (real != ENODEV) return real;
 	if (uio_resid(uio) < (user_ssize_t)sizeof(h)) return EINVAL;
 	uint64_t now = mach_absolute_time(), ns = 0;
 	absolutetime_to_nanoseconds(now - b2l_cam_last, &ns);
@@ -190,12 +198,29 @@ b2l_hcam_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if (uio_resid(uio) < (user_ssize_t)sizeof(c)) return EINVAL;
 	int e = uiomove((caddr_t)&c, sizeof(c), uio);
 	if (e) return e;
+	e = b2l_camera_command(c.command, c.a, c.b, c.c);
+	if (e != ENODEV) {
+		if (e == 0) uio_setresid(uio, 0);
+		return e;
+	}
 	if (c.command == 3 && c.a <= 4) b2l_cam_sensor = c.a;  /* HAKIOS_CAMERA_SENSOR: the frames say which was asked */
-	uio_setresid(uio, 0);                                 /* exposure, focus, a kept picture: nothing to give them to yet */
+	uio_setresid(uio, 0);                                 /* exposure, focus, a kept picture: the test pattern has no use for them */
+	return 0;
+}
+static int
+b2l_hcam_open(__unused dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
+{
+	return b2l_camera_open(p);
+}
+/* the last close: the camera off, also when its program was killed */
+static int
+b2l_hcam_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	b2l_camera_close();
 	return 0;
 }
 static const struct cdevsw b2l_hcam_cdevsw = {
-	.d_open = b2l_haud_open, .d_close = b2l_haud_close, .d_read = b2l_hcam_read,
+	.d_open = b2l_hcam_open, .d_close = b2l_hcam_close, .d_read = b2l_hcam_read,
 	.d_write = b2l_hcam_write, .d_ioctl = eno_ioctl, .d_stop = eno_stop,
 	.d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_reserved_1 = eno_getc,
@@ -211,11 +236,12 @@ b2l_hakios_seed(vfs_context_t ctx)
 	int cam = 1;
 	PE_parse_boot_argn("b2l_cam_ios", &cam, sizeof(cam));
 	if (cam == 1) {
+		b2l_camera_init();      /* looks at the image's register tables; no sensor is touched before a program reads the device */
 		int tmaj = cdevsw_add(-1, &b2l_htorch_cdevsw);
 		void *tnode = tmaj < 0 ? NULL : devfs_make_node(makedev(tmaj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-torch");
 		int cmaj = cdevsw_add(-1, &b2l_hcam_cdevsw);
 		void *cnode = cmaj < 0 ? NULL : devfs_make_node(makedev(cmaj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-camera");
-		printf("B2L CAMERA: /dev/hakios-torch major=%d node=%d; /dev/hakios-camera (test pattern) major=%d node=%d\n",
+		printf("B2L CAMERA: /dev/hakios-torch major=%d node=%d; /dev/hakios-camera major=%d node=%d\n",
 		    tmaj, tnode != NULL, cmaj, cnode != NULL);
 	}
 	b2l_mfc_init();         /* /dev/hakios-mfc (bsd/dev/b2l_mfc.c): the block itself is not touched before a program opens it */

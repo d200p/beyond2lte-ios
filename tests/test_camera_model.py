@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""What is known of the four cameras (round 144), run on the computer: bsd/dev/camera/b2l_cam_model.h's supplies against the
+voltages of the phone's device tree and against what the power chip's own guard lets through (b2l_s2mpb02_model.h), each
+camera's way on and off, its timing, the table walker, the exposure and the frame it shows in, RAW10, the DMA's tables."""
+from pathlib import Path
+import subprocess, tempfile
+ROOT = Path(__file__).resolve().parents[1]
+TEST = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "b2l_cam_model.h"
+#include "b2l_s2mpb02_model.h"
+
+/* microvolts of a register's value, by the two chips' steps */
+static uint32_t volts(const struct b2l_cam_rail *r)
+{
+	if (r->chip == 0) {
+		const uint32_t n = r->value & 0x3f, ldo = r->reg - 2u;
+		return ldo == 5 || ldo == 6 ? 1800000 + 25000 * n : ldo == 3 ? 700000 + 25000 * n : 700000 + 12500 * n;
+	}
+	const uint32_t n = r->value & 0x7f, ldo = r->reg - 0x1du;
+	return ldo >= 3 && ldo <= 5 ? 600000 + 12500 * n : 600000 + 25000 * n;
+}
+static const uint32_t wanted[B2L_CAM_RAILS] = {
+	[B2L_CAM_RAIL_CORE] = 1050000, [B2L_CAM_RAIL_LINK] = 1100000, [B2L_CAM_RAIL_IO] = 1800000, [B2L_CAM_RAIL_KEEP] = 1025000,
+	[B2L_CAM_RAIL_ANALOG24] = 2400000, [B2L_CAM_RAIL_ANALOG28] = 2800000, [B2L_CAM_RAIL_TELE_CORE] = 1050000,
+	[B2L_CAM_RAIL_ULTRA_CORE] = 1050000, [B2L_CAM_RAIL_FRONT_CORE] = 1050000, [B2L_CAM_RAIL_FRONT_IO] = 1800000,
+	[B2L_CAM_RAIL_TELE_IO] = 1800000, [B2L_CAM_RAIL_ULTRA_IO] = 1800000, [B2L_CAM_RAIL_TELE_ANALOG] = 2800000,
+	[B2L_CAM_RAIL_TELE_LENS] = 2800000, [B2L_CAM_RAIL_FRONT_ANALOG] = 2950000, [B2L_CAM_RAIL_WIDE_LENS] = 3300000,
+	[B2L_CAM_RAIL_ULTRA_ANALOG] = 2800000, [B2L_CAM_RAIL_FRONT_LENS] = 2800000,
+};
+static void supplies(void)
+{
+	unsigned allowed = 0;
+	for (unsigned i = 0; i < B2L_CAM_RAILS; i++) {
+		const struct b2l_cam_rail *r = &b2l_cam_rails[i];
+		assert(volts(r) == wanted[i] && (r->value & B2L_CAM_RAIL_ON) != 0);
+		for (unsigned j = 0; j < i; j++) assert(b2l_cam_rails[j].chip != r->chip || b2l_cam_rails[j].reg != r->reg);
+		if (r->chip == 0) { assert(r->reg >= 3 && r->reg <= 8); continue; }
+		assert(b2l_pb02_ldo_value(r->reg) == r->value);
+		allowed++;
+	}
+	assert(allowed == 12);
+	/* the guard lets nothing else through: every register, every value, whatever BUCK2 holds */
+	for (unsigned ctrl = 0; ctrl < 256; ctrl += 1) for (unsigned v = 0x8f; v < 0x92; v++) for (unsigned reg = 0; reg < 256; reg++) for (unsigned value = 0; value < 256; value++) {
+		const bool may = b2l_pb02_camera_may((uint8_t)reg, (uint8_t)value, (uint8_t)ctrl, (uint8_t)v); bool right = false;
+		for (unsigned i = 0; i < B2L_CAM_RAILS; i++) right = right || (b2l_cam_rails[i].chip == 1 && b2l_cam_rails[i].reg == reg && (value == b2l_cam_rails[i].value || value < 0x80));
+		if (reg == B2L_CAM_BUCK_VOLTS) right = (ctrl & 0xc0) == 0;
+		if (reg == B2L_CAM_BUCK_CTRL) right = (value & 0x3f) == (ctrl & 0x3f) && (value < 0x40 || (value >= 0xc0 && v == B2L_CAM_BUCK_VALUE));
+		assert(may == right);
+	}
+	for (unsigned reg = 0x10; reg < 0x20; reg++) assert(!b2l_pb02_camera_reads((uint8_t)reg));      /* the flash's own */
+}
+static void ways(void)
+{
+	for (uint32_t c = 1; c < B2L_CAM_COUNT; c++) {
+		const struct b2l_cam_sensor *s = &b2l_cam_sensors[c];
+		bool on[B2L_CAM_RAILS + 1] = { false }, reset = false, clock = false, low_first = false; unsigned turned = 0;
+		assert(s->on_steps <= B2L_CAM_STEPS_MOST && s->off_steps <= B2L_CAM_STEPS_MOST && s->on_steps > 5);
+		for (unsigned i = 0; i < s->on_steps; i++) {
+			const struct b2l_cam_step *t = &s->on[i];
+			assert(t->us <= 10000);
+			if (t->kind == B2L_CAM_STEP_RAIL) { assert(t->which <= B2L_CAM_RAILS && !on[t->which] && !reset && !clock); on[t->which] = true; turned++; }
+			if (t->kind == B2L_CAM_STEP_RESET) { if (t->which) { assert(low_first); reset = true; } else { assert(!reset); low_first = true; } }
+			if (t->kind == B2L_CAM_STEP_CLOCK) { assert(t->which == 1 && !clock); clock = true; }
+		}
+		assert(reset && clock);
+		/* the 1.05 V of the S2MPB02 is made from BUCK2: with one, the other */
+		assert((c == B2L_CAM_WIDE) == !on[B2L_CAM_RAIL_BUCK]);
+		for (unsigned i = 0; i < s->off_steps; i++) {
+			const struct b2l_cam_step *t = &s->off[i];
+			if (t->kind == B2L_CAM_STEP_RAIL) { assert(on[t->which]); on[t->which] = false; turned--; }
+			if (t->kind == B2L_CAM_STEP_RESET) { assert(t->which == 0); reset = false; }
+			if (t->kind == B2L_CAM_STEP_CLOCK) { assert(t->which == 0); clock = false; }
+		}
+		assert(turned == 0 && !reset && !clock);
+		/* 30 frames a second, the lines with their gaps in what the lanes carry, a frame in its place in the DMA's addresses */
+		const uint64_t frame = B2L_CAM_FRAME_NS(s, s->frame_lines);
+		assert(frame > 33000000 && frame < 34000000);
+		assert((uint64_t)s->width * s->height * 10 * 30 < (uint64_t)s->mbps * 4 * 1000000 / 2);
+		assert(s->width % 32 == 0 && s->height % 2 == 0 && B2L_CAM_FRAME(s) < B2L_CAM_DMA_PLACE && s->link < B2L_CAM_LINKS);
+		assert(s->seen == (c == B2L_CAM_WIDE));
+		for (unsigned k = 0; k < 4; k++) {
+			const struct b2l_cam_write *w = k == 0 ? s->before_mode : k == 1 ? s->after_mode : k == 2 ? s->stream_on : s->stream_off; unsigned n = 0; bool streams = false;
+			while (n < B2L_CAM_WRITES_MOST && (w[n].reg != 0)) { assert(w[n].bytes <= 2 && (w[n].bytes != 1 || w[n].value < 256)); if (w[n].reg == 0x0100) streams = true; n++; }
+			assert(streams == (k >= 2));
+		}
+	}
+	/* no two cameras on the same lines, but for the two whose lines a switch shares */
+	for (uint32_t a = 1; a < B2L_CAM_COUNT; a++) for (uint32_t b = 1; b < a; b++) {
+		const struct b2l_cam_sensor *x = &b2l_cam_sensors[a], *y = &b2l_cam_sensors[b];
+		assert(x->id != y->id && (x->reset_block != y->reset_block || x->reset_bank != y->reset_bank || x->reset_pin != y->reset_pin));
+		assert(x->bus_bank != y->bus_bank || x->scl != y->scl);
+	}
+}
+static void tables(void)
+{
+	static const uint32_t t[] = { 0x1234, 0xabcd, 2, 0xf0000001, 0x6f12, 0, 0xf0000002, 1, 0, 0xf0000002, 0xffff, 0, 0xf0000003, 500, 0, 0x100, 1, 1, 0x1234, 7, 2 };
+	uint32_t at = 0, wrong[12]; struct b2l_cam_op op;
+	op = b2l_cam_table_next(t, 21, &at); assert(op.kind == B2L_CAM_OP_WRITE && op.reg == 0x1234 && op.value == 0xabcd && op.bytes == 2 && at == 3);
+	op = b2l_cam_table_next(t, 21, &at); assert(op.kind == B2L_CAM_OP_BURST && op.reg == 0x6f12 && op.count == 2 && op.data[1] == 1 && op.data[4] == 0xffff && at == 12);
+	op = b2l_cam_table_next(t, 21, &at); assert(op.kind == B2L_CAM_OP_PAUSE && op.value == 500);
+	op = b2l_cam_table_next(t, 21, &at); assert(op.kind == B2L_CAM_OP_WRITE && op.bytes == 1);
+	op = b2l_cam_table_next(t, 21, &at); op = b2l_cam_table_next(t, 21, &at); assert(op.kind == B2L_CAM_OP_END && at == 21);
+	assert(b2l_cam_table_says(t, 21, 0x1234, 9) == 7 && b2l_cam_table_says(t, 21, 0x5555, 9) == 9);
+	at = 0; assert(b2l_cam_table_next(t, 2, &at).kind == B2L_CAM_OP_WRONG && at == 0);
+	static const uint32_t bad[][3] = { { 0x10000, 0, 2 }, { 1, 0x10000, 2 }, { 1, 256, 1 }, { 1, 0, 3 }, { 1, 0, 0 }, { 0xf0000002, 1, 0 }, { 0xf0000001, 0x6f12, 0 }, { 0xf0000003, 100001, 0 }, { 0xf0000004, 0, 0 } };
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) { memcpy(wrong, bad[i], 12); at = 0; assert(b2l_cam_table_next(wrong, 3, &at).kind == B2L_CAM_OP_WRONG); }
+}
+static void exposure(void)
+{
+	for (uint32_t c = 1; c < B2L_CAM_COUNT; c++) {
+		const struct b2l_cam_sensor *s = &b2l_cam_sensors[c];
+		static const uint32_t some[] = { 0, 1, 4, 100, 1000, 0x5a3, 0x62c0, 40000, 0xfff0, 0xffff, 0x10000, 0xffffffff };
+		for (unsigned i = 0; i < 12; i++) for (unsigned j = 0; j < 12; j++) for (unsigned k = 0; k < 12; k++) {
+			const struct b2l_cam_exposure e = b2l_cam_exposure_fit(s, 0x200, some[i], some[j], some[k]);
+			assert(e.gain >= 0x20 && e.gain <= 0x200 && e.frame >= s->frame_lines && e.frame <= 0xffff && e.lines >= s->lines_least && e.lines + s->margin <= e.frame);
+			assert(some[i] < s->lines_least || (uint64_t)some[i] + s->margin > 0xffff || e.lines == some[i]);
+		}
+		assert(b2l_cam_exposure_fit(s, 0, 100, 0x7c0, 0).gain == 0x200 && b2l_cam_exposure_fit(s, 0x7c0, 100, 0x7c0, 0).gain == 0x7c0);
+		/* a sensor beside it: what is written shows in the second frame after, whatever the lengths; never told early, and told within one frame of true */
+		for (uint32_t trial = 0; trial < 400; trial++) {
+			struct b2l_cam_exposures x = { .count = 0 };
+			const uint32_t f0 = trial & 1 ? s->frame_lines : 60048, f1 = trial & 2 ? s->frame_lines : 60048;
+			struct b2l_cam_exposure a = b2l_cam_exposure_fit(s, 0, 100, 32, f0), b = b2l_cam_exposure_fit(s, 0, 200, 64, f1), exposing = a, reading = a;
+			const uint32_t part = 50 + trial % 7 * 6;       /* of a hundred: how long a frame is read */
+			uint64_t begins = 1000000000; bool written = false; unsigned late = 0;
+			a.at = 0; b2l_cam_exposure_written(&x, a);
+			for (unsigned n = 0; n < 9; n++) {
+				reading = exposing; exposing = written ? b : a;
+				const uint64_t length = B2L_CAM_FRAME_NS(s, exposing.frame), end = begins + length * part / 100;
+				const uint64_t when = begins + length * (trial % 100) / 100;
+				if (n == 2 && when < end) { b.at = when; b2l_cam_exposure_written(&x, b); written = true; }
+				const struct b2l_cam_exposure said = b2l_cam_exposure_of(&x, s, end);
+				assert(!(said.lines == 200 && reading.lines == 100));
+				late += said.lines == 100 && reading.lines == 200;
+				if (n == 2 && !written) { b.at = when; b2l_cam_exposure_written(&x, b); written = true; }
+				begins += length;
+			}
+			assert(late <= f0 / f1);         /* a long one let go: known only when the longest it can last is over */
+		}
+	}
+	struct b2l_cam_exposures x = { .count = 0 };
+	for (uint32_t i = 0; i < 10; i++) b2l_cam_exposure_written(&x, (struct b2l_cam_exposure){ i, 32, 1000, i });
+	assert(x.count == B2L_CAM_EXPOSURES && x.q[0].lines == 6 && x.q[3].lines == 9);
+}
+static uint32_t pages[2][4096]; static unsigned bad_at;
+static uint64_t table_at(void *c, uint32_t at) { return *(const uint64_t *)c + at + (bad_at == 1 && at == 8192 ? 4096 : 0); }
+static uint64_t ring_at(void *c, uint32_t at) { (void)c; return bad_at == 2 && at > 9000000 ? 1ull << 36 : 0x8a0000000ull + (at ^ 0x4000); }
+static void memory(void)
+{
+	uint16_t v[64]; uint8_t g[80], h[80]; uint32_t seed = 1;
+	for (unsigned round = 0; round < 1000; round++) {
+		for (unsigned i = 0; i < 64; i++) { seed = seed * 1103515245u + 12345u; v[i] = seed >> 16 & 0x3ff; }
+		memset(h, 0, sizeof(h));
+		for (unsigned i = 0; i < 64; i++) { h[i / 4 * 5 + i % 4] = (uint8_t)(v[i] >> 2); h[i / 4 * 5 + 4] |= (uint8_t)((v[i] & 3) << (2 * (i % 4))); }
+		b2l_cam_pack(v, g, 64);
+		assert(!memcmp(g, h, 80));
+	}
+	static uint32_t map[B2L_CAM_TABLE_BYTES / 4]; uint64_t base = 0x880004000ull; (void)pages;
+	const uint32_t frame = B2L_CAM_FRAME(&b2l_cam_sensors[B2L_CAM_WIDE]), slot = (frame + 4095) & ~4095u;
+	assert(b2l_cam_dma_map(map, frame, table_at, ring_at, &base));
+	for (uint32_t page = 0; page < 1u << 20; page++) {
+		const uint32_t l1 = map[page >> 8]; const uint32_t at = (page << 12) - B2L_CAM_DMA_AT, n = at / B2L_CAM_DMA_PLACE;
+		const bool ours = (page << 12) >= B2L_CAM_DMA_AT && n < B2L_CAM_SLOTS;
+		uint32_t l2 = 0;
+		if (l1 != 0) { assert((l1 & 0x3f) == 1); l2 = map[(((uint64_t)(l1 & ~3u) << 4) - base) / 4 + (page & 255)]; }
+		if (ours && at % B2L_CAM_DMA_PLACE < slot) assert((l2 & 0xff) == 2 && (uint64_t)(l2 & ~3u) << 4 == ring_at(NULL, n * slot + at % B2L_CAM_DMA_PLACE));
+		else assert(l2 == 0);
+	}
+	bad_at = 1; assert(!b2l_cam_dma_map(map, frame, table_at, ring_at, &base));
+	bad_at = 2; assert(!b2l_cam_dma_map(map, frame, table_at, ring_at, &base)); bad_at = 0;
+	assert(!b2l_cam_dma_map(map, B2L_CAM_DMA_PLACE, table_at, ring_at, &base) && !b2l_cam_dma_map(map, 0, table_at, ring_at, &base));
+	base += 4096; assert(!b2l_cam_dma_map(map, frame, table_at, ring_at, &base)); base = 0; assert(!b2l_cam_dma_map(map, frame, table_at, ring_at, &base));
+	/* the slot: whatever the pointer counts from, right from the first frame on */
+	for (uint32_t from = 0; from < 4; from++) {
+		uint32_t offset = 0;
+		for (uint32_t n = 0; n < 9; n++) assert(b2l_cam_slot_of((n + (n & 1) + 4 - from) % 4, n & 1, &offset, n == 0 ? 1u << (n % 4) : 0) == n % 4);
+		assert(offset == from);
+		assert(b2l_cam_slot_of(1, false, &offset, 0xf) == (1 + from) % 4 && offset == from);
+	}
+}
+static unsigned puts_of[2]; static uint32_t phy_regs[0x140];
+static void put(void *ctx, uint32_t reg, uint32_t mask, uint32_t value) { (void)ctx; assert(reg < 0x500 && (reg & 3) == 0 && (value & ~mask) == 0); phy_regs[reg / 4] = (phy_regs[reg / 4] & ~mask) | value; puts_of[0]++; }
+int main(void)
+{
+	supplies(); ways(); tables(); exposure(); memory();
+	for (uint32_t c = 1; c < B2L_CAM_COUNT; c++) {
+		const struct b2l_cam_sensor *s = &b2l_cam_sensors[c];
+		memset(phy_regs, 0, sizeof(phy_regs)); puts_of[0] = 0;
+		b2l_cam_phy(&b2l_cam_links[s->link], s->mbps, s->settle, put, NULL);
+		assert(puts_of[0] > 40);
+		for (unsigned lane = 1; lane <= 4; lane++) assert((phy_regs[(lane * 0x100 + 0x30) / 4] & 0xff) == (s->settle & 0xffu) && phy_regs[(lane * 0x100 + 0x40) / 4] == (s->mbps >= 1500 ? 1u : 0u));
+	}
+	for (unsigned i = 0; i < B2L_CAM_PORTS; i++) { assert((B2L_CAM_PORT_SETTING(b2l_cam_ports[i]) & 0xfffffcff) == 0x1000a); for (unsigned j = 0; j < i; j++) assert(b2l_cam_ports[i] != b2l_cam_ports[j]); }
+	assert(B2L_CAM_PORTS == 64);
+	uint8_t two[2];
+	for (uint32_t p = 0; p < 700; p++) { b2l_cam_lens_bytes(p, two); assert((two[0] << 1 | two[1] >> 7) == (int)(p > 511 ? 511 : p) && (two[1] & 0x7f) == 0); }
+	assert(b2l_cam_mark_next('\0') == 'S' && b2l_cam_mark_next('S') == 'T' && b2l_cam_mark_next('T') == '\0' && b2l_cam_mark_next('D') == 'S');
+	printf("cameras: supplies, ways on and off, tables, exposure, memory as the kernel's code has them: PASS\n");
+	return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    (tmp / "t.c").write_text(TEST, encoding="utf-8", newline="\n")
+    subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-missing-field-initializers",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", str(ROOT / "xnu-overlay/bsd/dev/camera"),
+                    "-I", str(ROOT / "xnu-overlay/iokit/Kernel/arm"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+    subprocess.run([str(tmp / "t")], check=True)

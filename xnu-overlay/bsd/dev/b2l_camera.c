@@ -1,0 +1,1728 @@
+// SPDX-License-Identifier: APSL-2.0
+/*
+ * S10 port, round 144: the Galaxy S10's cameras behind /dev/hakios-camera: a sensor powered and told its registers, its
+ * frames taken off the wire by the Exynos's own camera link and DMA, its exposure and its lens set as the library in
+ * cameracaptured asks (userspace/camera27), which makes the picture.
+ *
+ * From malthiscode/ios-b1lte (branch ios-27 at 8063f4d), drivers/camera/B2LCamSensor.h, B2LCamStream.h and B2LCamFocus.h,
+ * under the Apple Public Source License 2.0 by that tree's NOTICE; its design follows Scion's drivers for the Galaxy S9.
+ * There the wide camera was SEEN in iOS's viewfinder on this phone's model. MODIFIED on 23 December 2026, in C and in one
+ * file. What is theirs: the order of the power-up, of the link's and the DMA's start and stop, the pointer checked
+ * against the filled slots, the two buses driven by their pins. What is this tree's:
+ *   - the DMA reaches memory through the domain's SysMMU, as the video block does here (b2l_mfc.c): any pages will do, so
+ *     nothing is kept from the boot on for the camera (24 MB in one piece there), and a DMA gone wrong faults rather than
+ *     write over something else;
+ *   - four sensors in one table (camera/b2l_cam_model.h), one at a time; the front one is new, and like the telephoto and
+ *     the ultra-wide NOT SEEN by anybody outside Samsung's kernel;
+ *   - the wait for a frame sleeps; a frame says the exposure it was taken with, not the one written last;
+ *   - the register tables come from the kernel image's slot (camera/b2l_cam_slot.h), filled on the owner's computer;
+ *   - the shared pins' banks through b2l_pins_rmw(), the S2MPB02 through B2LTorch.cpp, which has its bus.
+ *
+ * What is safe about it. Nothing is touched before a program reads the device, nor in the first 45 seconds of a boot
+ * (cameracaptured looks at its cameras at every start of iOS): until then a read is told to come back. The first start of
+ * each sensor by a kernel leaves a mark on the disk, and two that never ended keep that kernel from trying it again
+ * (b2l_cam_mark_next). Every wait ends; whatever fails, everything that was switched on is switched off, in order, and
+ * the reader gets EIO. A camera nobody reads for five seconds is switched off too. The power domain and the panel's,
+ * which feeds it, are looked at before any register behind them: an access to a block without power hangs this chip.
+ *
+ * Boot arguments: b2l_camera=0 leaves the test pattern (as an empty slot does); b2l_camera_lenses= the sensors offered, a
+ * bit for each number (2 wide, 4 front, 8 ultra-wide, 0x10 telephoto; 0x16 by itself: no part of iOS here asks for the
+ * ultra-wide); b2l_camera_rear=N the back camera's frames from sensor N instead, to look at one in the Camera app;
+ * b2l_camera_focus=0 leaves the lens motors alone; b2l_camera_bayer= the order of the colours told to iOS (0 RGGB, 1 GRBG,
+ * 2 GBRG, 3 BGGR; 1 by itself) and b2l_camera_black= the black level (64), should the picture's colours be wrong. Log lines start with "B2L CAMERA:". docs/camera-bringup.md.
+ */
+#if defined(ARM64_BOARD_CONFIG_B2L)
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <libkern/libkern.h>
+#include <libkern/version.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/fcntl.h>
+#include <sys/kauth.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/proc.h>
+#include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#include <arm64/b2l_diag.h>
+#include "camera/b2l_cam_model.h"
+#include "camera/b2l_cam_slot.h"
+#include "mfc/b2l_mfc.h"
+#include "mfc/b2l_mfc_mark.h"
+#include "mfc/b2l_sysmmu.h"
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern void delay(int usec);
+extern void b2l_sha256(const void *, size_t, uint8_t[32]);
+extern void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);        /* b2l_shub.c */
+extern int b2l_s2mpb02_read(uint8_t reg, uint8_t *value);                               /* iokit/Kernel/arm/B2LTorch.cpp */
+extern int b2l_s2mpb02_write(uint8_t reg, uint8_t value);
+
+void b2l_camera_init(void);
+int b2l_camera_open(struct proc *p);
+int b2l_camera_read(struct uio *uio);
+int b2l_camera_command(uint32_t command, uint32_t a, uint32_t b, uint32_t c);
+void b2l_camera_close(void);
+void b2l_camera_quiesce(void);
+
+#define say(...)                b2l_diag_record("B2L CAMERA: " __VA_ARGS__)
+
+#define GPIO_PERIC0_PA          0x10430000ull
+#define GPIO_PERIC1_PA          0x10830000ull
+#define GPIO_CMGP_PA            0x15c30000ull
+#define PIN_CON                 0x0
+#define PIN_DAT                 0x4
+#define PB03_ADDRESS            0x56            /* the S2MPB03, on a pin of each of two CMGP banks */
+#define PB03_SCL_BANK           0xc0            /* gpm6 */
+#define PB03_SDA_BANK           0xe0            /* gpm7 */
+
+#define PMU_PA                  0x15860000ull
+#define PMU_PANEL_STATUS        0x1e04          /* the display's domain, this one's parent; bit 0: on */
+#define PMU_DOMAIN_CONFIG       0x2500
+#define PMU_DOMAIN_STATUS       0x2504
+#define CMU_TOP_PA              0x1a240000ull
+#define TOP_SENSOR_MUX(n)       (0x1010 + 4 * (n))      /* 0: the 26 MHz oscillator */
+#define TOP_SENSOR_DIV(n)       (0x180c + 4 * (n))
+#define TOP_SENSOR_GATE(n)      (0x2028 + 4 * (n))
+#define TOP_SENSOR_QCH(n)       (0x3008 + 4 * (n))
+#define TOP_BUS_MUX             0x1094
+#define TOP_BUS_DIV             0x1884
+#define TOP_BUS_GATE            0x20a0
+#define GATE_ON                 ((1u << 20) | (1u << 21))       /* manual, open */
+#define CMU_PA                  0x17000000ull   /* the domain's own clocks */
+#define CMU_BUS_USER            0x0100          /* bit 4: CMU_TOP's clock rather than the oscillator's; bit 7: busy */
+#define CMU_QCH_LINK(n)         (0x304c + 4 * (n))
+#define CMU_QCH_DMA             0x305c
+#define CMU_QCH_TOP             0x3064
+#define CMU_QCH_SYSMMU          0x3088
+#define QCH_REQ                 (1u << 1)
+#define SYSREG_PA               0x17020000ull
+#define SYSREG_DMA_INPUT(n)     (0x40c + 4 * (n))       /* 0: the link of the same number */
+#define SYSREG_PHY_RESET        0x500           /* a bit a PHY; 0 holds it */
+#define LINK_PA(n)              (0x17030000ull + 0x10000ull * (n))
+#define DMA_PA(n)               (0x170a0000ull + 0x10000ull * (n))
+#define DMA_TOP_PA              0x170e0000ull
+#define SYSMMU_PA               0x17210000ull
+#define PHY_PA                  0x19160000ull
+#define MONITOR_DOMAIN          0x82000410u     /* the secure monitor's "a power domain came on (1)" call */
+#define MONITOR_THIS            0x17010204u
+#define MONITOR_GROUP           2u
+
+/* a link */
+#define LINK_CTRL               0x004           /* 0 on, 1 reset, [9:8] lanes - 1, [11:10] by channel, [19:16] take the shadow, 20 its Q-channel, 21 C-PHY */
+#define LINK_MASK0              0x010
+#define LINK_SOURCE0            0x014
+#define  LINK_ERRORS0           0x000fff1fu
+#define LINK_MASK1              0x018
+#define LINK_SOURCE1            0x01c
+#define LINK_CONFIG(c)          (0x040 + 0x10 * (c))
+#define LINK_SIZE(c)            (0x044 + 0x10 * (c))
+#define LINK_FRAMES             0x100
+#define LINK_DEBUG              0x500
+#define LINK_PHY_STATUS         0x700
+#define LINK_PHY_CTRL           0x704           /* 0 clock lane, [4:1] data lanes */
+#define FORMAT_RAW10            0x2bu
+#define FORMAT_USER             0x3fu
+/* its DMA's first channel, and what the four channels share */
+#define DMA_CTRL                0x000           /* 0 on, 1 the pointer moves by itself, 2.. a frame's bit */
+#define DMA_FORMAT              0x004
+#define DMA_ADDRESS(i)          (0x010 + 4 * (i))
+#define DMA_NOW                 0x090           /* 0 at work, [6:2] the pointer */
+#define DMA_WIDTH               0x0a4
+#define DMA_SEQUENCE            0x0b0
+#define DMA_DATA                0x400
+#define DMA_MASK                0x404
+#define DMA_SOURCE              0x408
+#define  DMA_FRAME_BEGAN        (1u << 4)
+#define  DMA_FRAME_ENDED        (1u << 8)
+#define  DMA_ERROR              (1u << 12)
+#define  DMA_ABORTED            (1u << 16)
+#define DMA_ABORT               0x414
+#define DMA_ERROR_CODE          0x418
+#define DMA_INPUT_FORMAT        0x41c
+
+#define START_AFTER_MS          45000u          /* of the boot: iOS has started, the torch's driver has found the S2MPB02 */
+#define COME_BACK_MS            100u
+#define FRAME_WAIT_MS           1000u
+#define FRAME_LOOK_US           500u
+#define STREAM_ON_MS            300u
+#define UNREAD_MS               5000u           /* nobody reads: off */
+#define TRY_LASTS_NS            (2 * NSEC_PER_SEC)      /* the mark becomes "done" after this much of a stream */
+#define FAILURES_MOST           3u              /* starts of one sensor that fail, in one boot */
+#define FILL                    0xa5a5a5a5a5a5a5a5ull
+#define LENSES_USUAL            ((1u << B2L_CAM_WIDE) | (1u << B2L_CAM_FRONT) | (1u << B2L_CAM_TELE))
+#define STRIDE_MOST             2880u           /* the ultra-wide's */
+#define ROWS_AT_ONCE            4u
+
+/* the commands of userspace/camera27/hakios.camera.h, and its frame */
+enum { COMMAND_EXPOSURE = 1, COMMAND_KEEP, COMMAND_SENSOR, COMMAND_FOCUS };
+struct frame_header {
+	char magic[8];
+	uint32_t header_bytes, width, height, stride, format, bayer, black;
+	uint64_t sequence, time;
+	uint32_t exposure_lines, line_ns, gain, gain_unity, gain_max, frame_lines, frame_lines_min, frame_lines_max, margin;
+	uint32_t sensor, focus;
+	uint32_t lenses;                /* the sensors that can be asked for, a bit each (reserved[0]: 0 from another kernel) */
+	uint32_t reserved[4];
+};
+_Static_assert(sizeof(struct frame_header) == 120, "hakios.camera.h's frame");
+
+/* Filled by the script; volatile, because a compiler sees only zeros here. */
+__attribute__((used, aligned(16)))
+volatile struct b2l_cam_slot b2l_cam_slot_image = { B2L_CAM_SLOT_MAGIC_INIT, 0, 0, { 0 }, { 0 } };
+
+static LCK_GRP_DECLARE(camera_grp, "b2l_camera");
+static LCK_MTX_DECLARE(camera_lock, &camera_grp);       /* all of what follows, and the hardware */
+
+static bool offered;                            /* the slot holds tables, and no boot argument says no */
+static uint32_t lenses, rear;
+static bool focus_wanted = true;
+static uint32_t bayer = B2L_CAM_BAYER_GRBG, black = B2L_CAM_BLACK;
+static uint64_t made_at;
+static uint8_t kernel_digest[32];
+static thread_call_t unread_call;
+
+static vm_offset_t pins[2], cmgp, pmu, cmu_top, cmu, sysreg, dma_top, sysmmu, phy, links[B2L_CAM_LINKS], dmas[B2L_CAM_LINKS];
+static uint32_t *tables;
+static uint8_t *ring;
+static void *tables_memory, *ring_memory;
+static uint8_t packed[STRIDE_MOST * ROWS_AT_ONCE];
+
+static uint32_t wanted = B2L_CAM_WIDE;          /* the sensor asked for last */
+static uint32_t failures[B2L_CAM_COUNT];
+static bool marked[B2L_CAM_COUNT];              /* this kernel's mark for it says "done" */
+static struct b2l_cam_exposure last_exposure[B2L_CAM_COUNT];    /* where a stream left it: the next one begins there */
+static bool broken;                             /* the DMA did not stop: its memory is kept, and no camera until the next boot */
+static volatile bool halting;                   /* the phone goes off: no sleeping, no waiting for others */
+
+/* two lines of a bus, driven by their pins: an input is high, by the board's resistor; an output is low */
+struct wires {
+	vm_offset_t block;
+	uint8_t bank[2], pin[2];                /* 0 the clock, 1 the data */
+	uint8_t us;                             /* half a clock */
+	bool stuck;
+};
+
+static struct {
+	const struct b2l_cam_sensor *s;         /* NULL: nothing is on */
+	uint32_t which, given_as;
+	struct wires bus, lens_bus;
+	/* what was switched on, and as it was found */
+	bool powered, clocked, linked, isolated, translating;
+	uint32_t rails_mine;                    /* a bit a rail */
+	uint8_t rail_was[B2L_CAM_RAILS + 1];
+	uint8_t buck_volts_was;
+	bool sensor_clock;
+	uint32_t sensor_clock_was[4];
+	uint32_t top_gate_was, top_mux_was, top_div_was, user_was, qch_was[4], input_was, dma_top_was[4];
+	/* the stream */
+	struct b2l_cam_exposures exposures;
+	uint32_t gain_most;
+	bool lens;
+	uint32_t lens_at;
+	uint32_t slot_bytes, slot_offset, written;
+	uint64_t sequence, started_at, read_at, ended_at;       /* nanoseconds */
+	bool sure;                      /* ended_at was seen, not reckoned */
+	uint32_t late, link_errors, link_error_bits, dma_errors, overtaken;
+} cam;
+
+/* ---- registers, time ------------------------------------------------------------------------------------------------ */
+
+static inline uint32_t
+rd(vm_offset_t base, uint32_t off)
+{
+	return *(volatile uint32_t *)(base + off);
+}
+
+static inline void
+wr(vm_offset_t base, uint32_t off, uint32_t value)
+{
+	__builtin_arm_dsb(15);
+	*(volatile uint32_t *)(base + off) = value;
+	__builtin_arm_dsb(15);
+}
+
+static inline void
+bits(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t value)
+{
+	wr(base, off, (rd(base, off) & ~mask) | (value & mask));
+}
+
+static uint64_t
+now_ns(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+/* not for less than this: asleep when it is worth it, awake when the phone is going off */
+static void
+pause_us(uint32_t us)
+{
+	if (us == 0) {
+		return;
+	}
+	if (us < 200 || halting) {
+		for (; us > 1000; us -= 1000) {
+			delay(1000);
+		}
+		delay((int)us);
+		return;
+	}
+	assert_wait_timeout((event_t)&cam, THREAD_UNINT, us, NSEC_PER_USEC);
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
+static bool
+wait_bits(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, uint32_t us)
+{
+	for (uint32_t i = 0; i < us; i += 10) {
+		if ((rd(base, off) & mask) == want) {
+			return true;
+		}
+		delay(10);
+	}
+	return (rd(base, off) & mask) == want;
+}
+
+static uint64_t
+monitor(uint64_t function, uint64_t first, uint64_t second, uint64_t third)
+{
+	register uint64_t x0 __asm__("x0") = function;
+	register uint64_t x1 __asm__("x1") = first;
+	register uint64_t x2 __asm__("x2") = second;
+	register uint64_t x3 __asm__("x3") = third;
+
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	return x0;
+}
+
+/* ---- the buses: I2C by hand, as seen working there ------------------------------------------------------------------------ */
+
+enum { BUS_OK, BUS_NO_ANSWER, BUS_HELD };
+
+static void
+wire(struct wires *w, unsigned line, bool low)
+{
+	b2l_pins_rmw((volatile uint32_t *)(w->block + w->bank[line] + PIN_CON), 0xfu << (4 * w->pin[line]), low ? 1u << (4 * w->pin[line]) : 0);
+}
+
+static bool
+wire_high(const struct wires *w, unsigned line)
+{
+	return ((rd(w->block, w->bank[line] + PIN_DAT) >> w->pin[line]) & 1) != 0;
+}
+
+/* the clock let go, and up: whoever is spoken to may hold it down for a while */
+static bool
+clock_up(struct wires *w)
+{
+	wire(w, 0, false);
+	for (unsigned i = 0; i < 1000 && !wire_high(w, 0); i++) {
+		delay(1);
+	}
+	w->stuck = w->stuck || !wire_high(w, 0);
+	delay(w->us);
+	return !w->stuck;
+}
+
+static void
+clock_down(struct wires *w)
+{
+	wire(w, 0, true);
+	delay(w->us);
+}
+
+static bool
+bus_begin(struct wires *w)
+{
+	const uint32_t clock = 1u << w->pin[0], data = 1u << w->pin[1];
+
+	w->stuck = false;
+	/* what the pins say as outputs: low. One write where both are in a bank, whose data register reads the lines' levels */
+	b2l_pins_rmw((volatile uint32_t *)(w->block + w->bank[0] + PIN_DAT), w->bank[0] == w->bank[1] ? clock | data : clock, 0);
+	if (w->bank[0] != w->bank[1]) {
+		b2l_pins_rmw((volatile uint32_t *)(w->block + w->bank[1] + PIN_DAT), data, 0);
+	}
+	wire(w, 1, false);
+	wire(w, 0, false);
+	delay(w->us);
+	w->stuck = !wire_high(w, 0) || !wire_high(w, 1);
+	return !w->stuck;
+}
+
+static bool
+bus_start(struct wires *w)
+{
+	wire(w, 1, false);
+	delay(w->us);
+	if (!clock_up(w) || !wire_high(w, 1)) {
+		w->stuck = true;
+		return false;
+	}
+	wire(w, 1, true);
+	delay(w->us);
+	if (!wire_high(w, 0)) {         /* no start was seen, and what follows would be data */
+		w->stuck = true;
+		return false;
+	}
+	clock_down(w);
+	return true;
+}
+
+static bool
+bus_out(struct wires *w, uint8_t byte)
+{
+	for (int i = 7; i >= 0; i--) {
+		const bool one = ((byte >> i) & 1) != 0;
+
+		wire(w, 1, !one);
+		delay(w->us);
+		if (!clock_up(w) || (one && !wire_high(w, 1))) {
+			w->stuck = true;
+			return false;
+		}
+		clock_down(w);
+	}
+	wire(w, 1, false);
+	delay(w->us);
+	if (!clock_up(w)) {
+		return false;
+	}
+	const bool taken = !wire_high(w, 1);
+
+	clock_down(w);
+	return taken;
+}
+
+static uint8_t
+bus_in(struct wires *w, bool more)
+{
+	uint8_t byte = 0;
+
+	wire(w, 1, false);
+	delay(w->us);
+	for (unsigned i = 0; i < 8; i++) {
+		if (!clock_up(w)) {
+			return 0;
+		}
+		byte = (uint8_t)(byte << 1 | wire_high(w, 1));
+		clock_down(w);
+	}
+	wire(w, 1, more);
+	delay(w->us);
+	if (clock_up(w)) {
+		clock_down(w);
+	}
+	return byte;
+}
+
+static int
+bus_end(struct wires *w, bool ok)
+{
+	if (!w->stuck) {
+		wire(w, 1, true);
+		delay(w->us);
+		(void)clock_up(w);
+		wire(w, 1, false);
+		delay(w->us);
+		w->stuck = w->stuck || !wire_high(w, 1);
+	}
+	wire(w, 1, false);
+	wire(w, 0, false);
+	return w->stuck ? BUS_HELD : ok ? BUS_OK : BUS_NO_ANSWER;
+}
+
+/* one message: `out` written, then `in` read */
+static int
+bus_message(struct wires *w, uint8_t address, const uint8_t *out, unsigned outs, uint8_t *in, unsigned ins)
+{
+	bool ok;
+
+	if (!bus_begin(w)) {
+		return BUS_HELD;
+	}
+	ok = bus_start(w) && bus_out(w, (uint8_t)(address << 1));
+	for (unsigned i = 0; ok && i < outs; i++) {
+		ok = bus_out(w, out[i]);
+	}
+	if (ok && ins != 0) {
+		ok = bus_start(w) && bus_out(w, (uint8_t)(address << 1 | 1));
+	}
+	for (unsigned i = 0; ok && i < ins; i++) {
+		in[i] = bus_in(w, i + 1 < ins);
+		ok = !w->stuck;
+	}
+	return bus_end(w, ok);
+}
+
+static const char *
+bus_said(int result)
+{
+	return result == BUS_OK ? "answered" : result == BUS_HELD ? "bus held" : "no answer";
+}
+
+/* the sensor's registers: 16 bits of address, one or two bytes */
+static bool
+sensor_put(uint16_t reg, uint16_t value, uint8_t bytes)
+{
+	const uint8_t out[4] = { (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(bytes == 2 ? value >> 8 : value), (uint8_t)value };
+
+	return bus_message(&cam.bus, cam.s->address, out, 2u + bytes, NULL, 0) == BUS_OK;
+}
+
+static int
+sensor_get(uint16_t reg, uint8_t *in, unsigned bytes)
+{
+	const uint8_t out[2] = { (uint8_t)(reg >> 8), (uint8_t)reg };
+
+	return bus_message(&cam.bus, cam.s->address, out, 2, in, bytes);
+}
+
+static bool
+sensor_list(const struct b2l_cam_write list[B2L_CAM_WRITES_MOST])
+{
+	for (unsigned i = 0; i < B2L_CAM_WRITES_MOST && list[i].reg != 0; i++) {
+		if (list[i].bytes == 0) {
+			pause_us(list[i].value * 1000u);
+		} else if (!sensor_put(list[i].reg, list[i].value, list[i].bytes)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* the frames a sensor has sent since its stream began; 0xff: it sends none */
+static uint8_t
+sensor_count(void)
+{
+	uint8_t count = 0xee;
+
+	(void)sensor_get(0x0005, &count, 1);
+	return count;
+}
+
+/* ---- the supplies, the pins, the sensor's clock ------------------------------------------------------------------------------- */
+
+static bool
+chip_get(unsigned chip, uint8_t reg, uint8_t *value)
+{
+	struct wires w = { cmgp, { PB03_SCL_BANK, PB03_SDA_BANK }, { 0, 0 }, 5, false };
+
+	return chip != 0 ? b2l_s2mpb02_read(reg, value) == 0 : bus_message(&w, PB03_ADDRESS, &reg, 1, value, 1) == BUS_OK;
+}
+
+static bool
+chip_put(unsigned chip, uint8_t reg, uint8_t value)
+{
+	struct wires w = { cmgp, { PB03_SCL_BANK, PB03_SDA_BANK }, { 0, 0 }, 5, false };
+	const uint8_t out[2] = { reg, value };
+	uint8_t back = 0;
+
+	if (chip != 0) {
+		return b2l_s2mpb02_write(reg, value) == 0;
+	}
+	if (bus_message(&w, PB03_ADDRESS, out, 2, NULL, 0) == BUS_OK && chip_get(0, reg, &back) && back == value) {
+		return true;
+	}
+	say("S2MPB03 register %02x: wrote %02x, reads %02x\n", reg, value, back);
+	return false;
+}
+
+/* a supply on, at the one voltage it may have. Found on at that voltage it is somebody else's and stays as it is. */
+static bool
+rail_on(unsigned rail)
+{
+	const bool buck = rail == B2L_CAM_RAIL_BUCK;
+	const struct b2l_cam_rail r = buck ? (struct b2l_cam_rail){ 1, B2L_CAM_BUCK_CTRL, 0 } : b2l_cam_rails[rail];
+	uint8_t was = 0, volts = 0;
+
+	if (!chip_get(r.chip, r.reg, &was) || (buck && !chip_get(1, B2L_CAM_BUCK_VOLTS, &volts))) {
+		say("%s: supply %u (chip %u register %02x) cannot be read\n", cam.s->name, rail, r.chip, r.reg);
+		return false;
+	}
+	if (buck ? (was & B2L_CAM_BUCK_ON) != 0 : (was & B2L_CAM_RAIL_ON) != 0) {
+		if (buck ? (was & B2L_CAM_BUCK_ON) == B2L_CAM_BUCK_ON && volts == B2L_CAM_BUCK_VALUE :
+		    (was & B2L_CAM_RAIL_VOLTS(r.chip)) == (r.value & B2L_CAM_RAIL_VOLTS(r.chip))) {
+			return true;
+		}
+		say("%s: supply %u is on at another voltage (%02x %02x): not used\n", cam.s->name, rail, was, volts);
+		return false;
+	}
+	cam.rail_was[rail] = was;
+	cam.rails_mine |= 1u << rail;
+	if (buck) {
+		cam.buck_volts_was = volts;
+		if (!chip_put(1, B2L_CAM_BUCK_VOLTS, B2L_CAM_BUCK_VALUE) || !chip_put(1, B2L_CAM_BUCK_CTRL, was | B2L_CAM_BUCK_ON)) {
+			return false;
+		}
+		pause_us(B2L_CAM_BUCK_US);
+		return true;
+	}
+	if (!chip_put(r.chip, r.reg, r.value)) {
+		return false;
+	}
+	pause_us(B2L_CAM_RAIL_US(r.chip));
+	return true;
+}
+
+static bool
+rail_off(unsigned rail)
+{
+	const bool buck = rail == B2L_CAM_RAIL_BUCK;
+
+	if ((cam.rails_mine & (1u << rail)) == 0) {
+		return true;
+	}
+	/* (tried twice: a supply left on empties the battery) */
+	for (unsigned tries = 0; tries < 2; tries++) {
+		if (buck ? chip_put(1, B2L_CAM_BUCK_CTRL, cam.rail_was[rail]) : chip_put(b2l_cam_rails[rail].chip, b2l_cam_rails[rail].reg, cam.rail_was[rail])) {
+			cam.rails_mine &= ~(1u << rail);
+			if (buck) {
+				(void)chip_put(1, B2L_CAM_BUCK_VOLTS, cam.buck_volts_was);
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+/* an output: the level first, so that it never drives the other one */
+static void
+pin_out(unsigned block, uint32_t bank, unsigned pin, bool high)
+{
+	b2l_pins_rmw((volatile uint32_t *)(pins[block] + bank + PIN_DAT), 1u << pin, high ? 1u << pin : 0);
+	b2l_pins_rmw((volatile uint32_t *)(pins[block] + bank + PIN_CON), 0xfu << (4 * pin), 1u << (4 * pin));
+}
+
+static void
+sensor_clock(bool on)
+{
+	const unsigned n = cam.s->clock, pin = 4 + n;
+	const uint32_t regs[4] = { TOP_SENSOR_GATE(n), TOP_SENSOR_QCH(n), TOP_SENSOR_DIV(n), TOP_SENSOR_MUX(n) };
+
+	if (on && !cam.sensor_clock) {
+		for (unsigned i = 0; i < 4; i++) {
+			cam.sensor_clock_was[i] = rd(cmu_top, regs[i]);
+		}
+		cam.sensor_clock = true;
+		b2l_pins_rmw((volatile uint32_t *)(pins[1] + B2L_CAM_GPC1 + PIN_CON), 0xfu << (4 * pin), 2u << (4 * pin));
+		bits(cmu_top, TOP_SENSOR_MUX(n), 1, 0);
+		bits(cmu_top, TOP_SENSOR_DIV(n), 0x1f, 0);
+		bits(cmu_top, TOP_SENSOR_QCH(n), 3, 3);
+		bits(cmu_top, TOP_SENSOR_GATE(n), GATE_ON, GATE_ON);
+	} else if (!on && cam.sensor_clock) {
+		for (unsigned i = 0; i < 4; i++) {
+			wr(cmu_top, regs[i], cam.sensor_clock_was[i]);
+		}
+		cam.sensor_clock = false;
+		pin_out(1, B2L_CAM_GPC1, pin, false);
+	}
+}
+
+static bool
+power_step(const struct b2l_cam_step *step, bool up)
+{
+	bool ok = true;
+
+	switch (step->kind) {
+	case B2L_CAM_STEP_RAIL:
+		ok = up ? rail_on(step->which) : rail_off(step->which);
+		break;
+	case B2L_CAM_STEP_RESET:
+		pin_out(cam.s->reset_block, cam.s->reset_bank, cam.s->reset_pin, step->which != 0);
+		break;
+	case B2L_CAM_STEP_SELECT:
+		pin_out(0, B2L_CAM_GPG4, B2L_CAM_SELECT_PIN, step->which != 0);
+		break;
+	case B2L_CAM_STEP_CLOCK:
+		sensor_clock(step->which != 0);
+		break;
+	}
+	pause_us(ok ? step->us : 0);
+	return ok;
+}
+
+/* ---- the lens ------------------------------------------------------------------------------------------------------------------ */
+
+static bool
+lens_put(uint8_t reg, uint8_t value)
+{
+	const uint8_t out[2] = { reg, value };
+
+	return bus_message(&cam.lens_bus, cam.s->lens_address, out, 2, NULL, 0) == BUS_OK;
+}
+
+static bool
+lens_go(uint32_t position)
+{
+	uint8_t b[2];
+
+	b2l_cam_lens_bytes(position, b);
+	if (!lens_put(0x00, b[0]) || !lens_put(0x01, b[1])) {
+		return false;
+	}
+	cam.lens_at = position > B2L_CAM_LENS_MOST ? B2L_CAM_LENS_MOST : position;
+	return true;
+}
+
+static void
+lens_up(void)
+{
+	uint8_t reg = B2L_CAM_LENS_PRODUCT, product = 0;
+	int answer;
+
+	cam.lens = false;
+	if (cam.s->lens_address == 0 || !focus_wanted) {
+		return;
+	}
+	cam.lens_bus = (struct wires){ pins[1], { cam.s->lens_bank, cam.s->lens_bank }, { cam.s->lens_scl, cam.s->lens_sda }, 2, false };
+	answer = bus_message(&cam.lens_bus, cam.s->lens_address, &reg, 1, &product, 1);
+	if (answer != BUS_OK || product != B2L_CAM_LENS_AK7374) {
+		say("%s: no lens motor at %#x (%s, product %02x): the picture is not focused\n", cam.s->name, cam.s->lens_address, bus_said(answer), product);
+		return;
+	}
+	cam.lens = lens_put(B2L_CAM_LENS_MODE, B2L_CAM_LENS_SLEEP) && lens_go(B2L_CAM_LENS_FIRST);
+	pause_us(2000);
+	cam.lens = cam.lens && lens_put(B2L_CAM_LENS_MODE, B2L_CAM_LENS_ACTIVE);
+}
+
+/* before its supply goes: walked to where it rests, then asleep */
+static void
+lens_down(void)
+{
+	if (!cam.lens) {
+		return;
+	}
+	while (cam.lens_at > 0 && lens_go(cam.lens_at > B2L_CAM_LENS_STEP ? cam.lens_at - B2L_CAM_LENS_STEP : 0)) {
+		pause_us(3000);
+	}
+	(void)lens_put(B2L_CAM_LENS_MODE, B2L_CAM_LENS_SLEEP);
+	cam.lens = false;
+}
+
+/* ---- the exposure ------------------------------------------------------------------------------------------------------------------ */
+
+static bool
+expose(uint32_t lines, uint32_t gain, uint32_t frame)
+{
+	struct b2l_cam_exposure e = b2l_cam_exposure_fit(cam.s, cam.gain_most, lines, gain, frame);
+	bool ok = sensor_put(0x0104, 1, 1) && sensor_put(0x0340, (uint16_t)e.frame, 2) && sensor_put(0x0202, (uint16_t)e.lines, 2) &&
+	    sensor_put(0x0204, (uint16_t)e.gain, 2);
+
+	/* the group let go whatever happened: held, the sensor would take nothing more */
+	ok = sensor_put(0x0104, 0, 1) && ok;
+	e.at = now_ns();
+	if (ok) {
+		b2l_cam_exposure_written(&cam.exposures, e);
+		last_exposure[cam.which] = e;
+	}
+	return ok;
+}
+
+static void mark_write(uint32_t which, char state);
+
+/* ---- off ------------------------------------------------------------------------------------------------------------------------------- */
+
+static void
+clocks_back(void)
+{
+	const unsigned n = cam.s->link;
+
+	if (!cam.clocked) {
+		return;
+	}
+	wr(cmu, CMU_QCH_SYSMMU, cam.qch_was[3]);
+	wr(cmu, CMU_QCH_TOP, cam.qch_was[2]);
+	wr(cmu, CMU_QCH_DMA, cam.qch_was[1]);
+	wr(cmu, CMU_QCH_LINK(n), cam.qch_was[0]);
+	wr(cmu, CMU_BUS_USER, cam.user_was);
+	/* the divider first: the clock is never faster than it was asked to be */
+	wr(cmu_top, TOP_BUS_DIV, cam.top_div_was);
+	wr(cmu_top, TOP_BUS_MUX, cam.top_mux_was);
+	wr(cmu_top, TOP_BUS_GATE, cam.top_gate_was);
+	cam.clocked = false;
+}
+
+/* what the hardware says of itself, when a stream does not do what it should */
+static void
+explain(const char *when)
+{
+	const vm_offset_t link = links[cam.s->link], dma = dmas[cam.s->link];
+
+	say("%s: link control %08x sources %08x %08x frames %x phy %08x; config %08x %08x, %08x %08x\n", when, rd(link, LINK_CTRL),
+	    rd(link, LINK_SOURCE0), rd(link, LINK_SOURCE1), rd(link, LINK_FRAMES), rd(link, LINK_PHY_STATUS), rd(link, LINK_CONFIG(0)),
+	    rd(link, LINK_SIZE(0)), rd(link, LINK_CONFIG(1)), rd(link, LINK_SIZE(1)));
+	say("%s: DMA control %08x now %08x sources %08x error %08x format %x width %x sequence %x; top %08x %08x %08x %08x\n", when,
+	    rd(dma, DMA_CTRL), rd(dma, DMA_NOW), rd(dma, DMA_SOURCE), rd(dma, DMA_ERROR_CODE), rd(dma, DMA_FORMAT), rd(dma, DMA_WIDTH),
+	    rd(dma, DMA_SEQUENCE), rd(dma_top, 0), rd(dma_top, 8), rd(dma_top, 0xc), rd(dma_top, 0x10));
+	say("%s: clocks: bus %08x %08x %08x, user %08x, gates %08x %08x %08x %08x; the sensor has sent %02x frames (ff: none)\n", when,
+	    rd(cmu_top, TOP_BUS_MUX), rd(cmu_top, TOP_BUS_DIV), rd(cmu_top, TOP_BUS_GATE), rd(cmu, CMU_BUS_USER),
+	    rd(cmu, CMU_QCH_LINK(cam.s->link)), rd(cmu, CMU_QCH_DMA), rd(cmu, CMU_QCH_TOP), rd(cmu, CMU_QCH_SYSMMU), sensor_count());
+	for (uint32_t i = 0; ring != NULL && i < B2L_CAM_SLOTS; i++) {
+		uint32_t pages = 0, last = 0;
+
+		for (uint32_t at = 0; at + 4096 <= cam.slot_bytes; at += 4096) {
+			const uint8_t *p = ring + i * cam.slot_bytes + at;
+
+			b2l_mfc_out(p, 64);
+			if (*(const volatile uint64_t *)(const void *)p != 0) {
+				pages++;
+				last = at;
+			}
+		}
+		say("%s: slot %u: %u of %u pages written, the last at %#x\n", when, i, pages, cam.slot_bytes / 4096, last);
+	}
+}
+
+static bool
+sysmmu_fault(const char *when)
+{
+	const uint32_t status = cam.translating ? rd(sysmmu, B2L_SYSMMU_INT_STATUS) : 0;
+
+	if (status == 0) {
+		return false;
+	}
+	say("%s: the SysMMU says %#x: a %s at %#x (%#x), which its table has not\n", when, status,
+	    (rd(sysmmu, B2L_SYSMMU_FAULT_INFO) & (1u << 20)) ? "write" : "read", rd(sysmmu, B2L_SYSMMU_FAULT_AT), rd(sysmmu, B2L_SYSMMU_FAULT_INFO));
+	wr(sysmmu, B2L_SYSMMU_INT_CLEAR, status);
+	return true;
+}
+
+/* everything that is on, off in the reverse order; what was found on stays on */
+static void
+stop(const char *why)
+{
+	const struct b2l_cam_sensor *s = cam.s;
+	const uint32_t which = cam.which;
+	const uint64_t from = now_ns();
+	bool idle = true, clean = true;
+
+	if (s == NULL) {
+		return;
+	}
+	if (cam.linked) {
+		const vm_offset_t link = links[s->link], dma = dmas[s->link];
+
+		(void)sensor_list(s->stream_off);
+		for (uint32_t ms = 0; ms < (halting ? 40 : STREAM_ON_MS) && sensor_count() != 0xff; ms += 4) {
+			pause_us(4000);
+		}
+		(void)sysmmu_fault("at the stop");
+		wr(dma, DMA_SOURCE, DMA_ABORTED);                       /* the frame in flight dropped */
+		bits(dma, DMA_ABORT, 1, 1);
+		(void)wait_bits(dma, DMA_SOURCE, DMA_ABORTED, DMA_ABORTED, 10000);
+		bits(dma, DMA_ABORT, 1, 0);
+		bits(dma, DMA_CTRL, 3, 0);
+		bits(link, LINK_PHY_CTRL, 0x1f, 0);
+		bits(link, LINK_CTRL, 1, 0);
+		bits(link, LINK_CTRL, 1u << 20, 1u << 20);
+		bits(link, LINK_CTRL, 2, 2);
+		(void)wait_bits(link, LINK_CTRL, 2, 0, 100);
+		wr(link, LINK_MASK0, 0);
+		wr(link, LINK_MASK1, 0);
+		wr(dma, DMA_MASK, 0);
+		idle = wait_bits(dma, DMA_NOW, 1, 0, 1000);
+		for (unsigned i = 0; i < 4; i++) {
+			static const uint8_t regs[4] = { 0x0, 0x8, 0xc, 0x10 };
+
+			wr(dma_top, regs[i], cam.dma_top_was[i]);
+		}
+		wr(sysreg, SYSREG_DMA_INPUT(s->link), cam.input_was);
+	}
+	if (cam.isolated) {
+		bits(sysreg, SYSREG_PHY_RESET, 1u << b2l_cam_links[s->link].reset_bit, 0);
+		bits(pmu, b2l_cam_links[s->link].isolation, 1, 0);
+	}
+	if (cam.translating) {
+		/* the tables emptied, and nothing let through any more: the pages may go */
+		wr(sysmmu, B2L_SYSMMU_CTRL, B2L_SYSMMU_BLOCKED);
+		if (idle) {
+			bzero(tables + B2L_CAM_L1_BYTES / 4, B2L_CAM_TABLE_BYTES - B2L_CAM_L1_BYTES);
+			b2l_mfc_out(tables, B2L_CAM_TABLE_BYTES);
+		}
+		wr(sysmmu, B2L_SYSMMU_FLUSH_ALL, 1);
+		(void)rd(sysmmu, B2L_SYSMMU_STATUS);
+	}
+	if (!idle) {
+		broken = true;
+		say("the DMA is still at work: its memory is kept, and there is no camera until the next boot\n");
+	} else {
+		clocks_back();
+	}
+	if (ring_memory != NULL && idle && !halting) {
+		b2l_mfc_memory_free(ring_memory);
+	}
+	ring_memory = NULL;
+	ring = NULL;
+	lens_down();
+	if (cam.powered) {
+		for (unsigned i = 0; i < s->off_steps; i++) {
+			clean = power_step(&s->off[i], false) && clean;
+		}
+	}
+	say("%s off (%s), %llu ms: %llu frames given, %u late, %u overtaken; the link's errors %u (%08x), the DMA's %u%s\n", s->name, why,
+	    (now_ns() - from) / NSEC_PER_MSEC, cam.sequence, cam.late, cam.overtaken, cam.link_errors, cam.link_error_bits, cam.dma_errors,
+	    clean && cam.rails_mine == 0 ? "" : "; A SUPPLY MAY BE LEFT ON");
+	bzero(&cam, sizeof(cam));
+	if (!marked[which] && !halting) {
+		mark_write(which, B2L_CAM_MARK_DONE);           /* worked or not, it did no harm */
+	}
+}
+
+/* ---- on ----------------------------------------------------------------------------------------------------------------------------------- */
+
+static bool
+map_all(void)
+{
+	if (pins[0] == 0) {
+		pins[1] = ml_io_map(GPIO_PERIC1_PA, 0x1000);
+		cmgp = ml_io_map(GPIO_CMGP_PA, 0x1000);
+		pmu = ml_io_map(PMU_PA, 0x3000);
+		cmu_top = ml_io_map(CMU_TOP_PA, 0x4000);
+		cmu = ml_io_map(CMU_PA, 0x4000);
+		sysreg = ml_io_map(SYSREG_PA, 0x1000);
+		dma_top = ml_io_map(DMA_TOP_PA, 0x1000);
+		sysmmu = ml_io_map(SYSMMU_PA, 0x9000);
+		phy = ml_io_map(PHY_PA, 0x4000);
+		for (unsigned i = 0; i < B2L_CAM_LINKS; i++) {
+			links[i] = ml_io_map(LINK_PA(i), 0x1000);
+			dmas[i] = ml_io_map(DMA_PA(i), 0x1000);
+		}
+		pins[0] = ml_io_map(GPIO_PERIC0_PA, 0x1000);
+	}
+	return pins[0] != 0 && pins[1] != 0 && cmgp != 0 && pmu != 0 && cmu_top != 0 && cmu != 0 && sysreg != 0 && dma_top != 0 && sysmmu != 0 &&
+	       phy != 0 && links[2] != 0 && dmas[2] != 0;
+}
+
+static bool
+sensor_table(uint32_t kind, bool needed)
+{
+	uint32_t words = 0, entries = 0;
+	const volatile uint32_t *table = b2l_cam_table(b2l_cam_slot_image.data, b2l_cam_slot_image.length, b2l_cam_slot_image.tables, cam.which,
+	    kind, &words);
+	struct b2l_cam_op op;
+
+	if (table == NULL || (kind == B2L_CAM_TABLE_MODE && !b2l_cam_mode_ok(cam.s, table, words))) {
+		if (needed) {
+			say("%s: the image has no table %u for it\n", cam.s->name, kind);
+		}
+		return !needed;
+	}
+	pause_us(3000);
+	for (uint32_t at = 0; (op = b2l_cam_table_next(table, words, &at)).kind != B2L_CAM_OP_END; entries++) {
+		bool ok = false;
+
+		if (op.kind == B2L_CAM_OP_PAUSE) {
+			pause_us(op.value);
+			ok = true;
+		} else if (op.kind == B2L_CAM_OP_WRITE) {
+			ok = sensor_put(op.reg, (uint16_t)op.value, op.bytes);
+		} else if (op.kind == B2L_CAM_OP_BURST && bus_begin(&cam.bus)) {
+			ok = bus_start(&cam.bus) && bus_out(&cam.bus, (uint8_t)(cam.s->address << 1)) && bus_out(&cam.bus, (uint8_t)(op.reg >> 8)) &&
+			    bus_out(&cam.bus, (uint8_t)op.reg);
+			for (uint32_t i = 0; ok && i < op.count; i++) {
+				const uint32_t word = op.data[3 * i + 1];
+
+				ok = bus_out(&cam.bus, (uint8_t)(word >> 8)) && bus_out(&cam.bus, (uint8_t)word);
+			}
+			ok = bus_end(&cam.bus, ok) == BUS_OK;
+		}
+		if (!ok) {
+			say("%s: table %u stopped at entry %u of %u\n", cam.s->name, kind, entries, words / 3);
+			return false;
+		}
+	}
+	return true;
+}
+
+/* the sensor on, told everything, and still */
+static bool
+sensor_up(void)
+{
+	const struct b2l_cam_sensor *s = cam.s;
+	uint8_t id[2] = { 0, 0 }, most[2] = { 0, 0 };
+	int answer;
+
+	cam.powered = true;
+	for (unsigned i = 0; i < s->on_steps; i++) {
+		if (!power_step(&s->on[i], true)) {
+			return false;
+		}
+	}
+	cam.bus = (struct wires){ pins[s->bus_block], { s->bus_bank, s->bus_bank }, { s->scl, s->sda }, 2, false };
+	answer = sensor_get(0x0000, id, 2);
+	if (answer != BUS_OK) {
+		pause_us(20000);
+		answer = sensor_get(0x0000, id, 2);
+	}
+	if (answer != BUS_OK || (id[0] << 8 | id[1]) != s->id) {
+		say("%s: %s at %#x, identity %02x%02x, want %04x\n", s->name, bus_said(answer), s->address, id[0], id[1], s->id);
+		return false;
+	}
+	if (!sensor_table(B2L_CAM_TABLE_PATCH, false) || !sensor_table(B2L_CAM_TABLE_GLOBAL, true) || !sensor_list(s->before_mode) ||
+	    !sensor_table(B2L_CAM_TABLE_MODE, true) || !sensor_list(s->after_mode)) {
+		return false;
+	}
+	cam.gain_most = s->gain_most;
+	if (cam.gain_most == 0) {
+		cam.gain_most = sensor_get(0x0086, most, 2) == BUS_OK ? (uint32_t)(most[0] << 8 | most[1]) : 0;
+		cam.gain_most = b2l_cam_exposure_fit(s, cam.gain_most, 0, B2L_CAM_GAIN_CAP, 0).gain;
+	}
+	const struct b2l_cam_exposure from = last_exposure[cam.which];
+
+	if (!(from.lines != 0 ? expose(from.lines, from.gain, from.frame) : expose(s->frame_lines / 3, 2 * B2L_CAM_GAIN_UNITY, 0))) {
+		say("%s: its exposure cannot be set\n", s->name);
+		return false;
+	}
+	cam.exposures.q[0].at = 0;
+	lens_up();
+	return true;
+}
+
+static uint64_t
+tables_pa(void *ctx __unused, uint32_t at)
+{
+	return b2l_mfc_memory_pa(tables_memory, at);
+}
+
+static uint64_t
+ring_pa(void *ctx __unused, uint32_t at)
+{
+	return b2l_mfc_memory_pa(ring_memory, at);
+}
+
+/* the slots, and the tables that give them, and nothing else, to the DMA */
+static bool
+memory_up(void)
+{
+	const uint32_t frame = B2L_CAM_FRAME(cam.s);
+
+	cam.slot_bytes = (frame + 4095) & ~4095u;
+	if (tables_memory == NULL) {
+		tables_memory = b2l_mfc_memory(B2L_CAM_TABLE_BYTES, (uint8_t **)&tables);
+	}
+	ring_memory = b2l_mfc_memory(cam.slot_bytes * B2L_CAM_SLOTS, &ring);
+	if (tables_memory == NULL || ring_memory == NULL) {
+		say("no memory for %u frames of %u KB\n", B2L_CAM_SLOTS, cam.slot_bytes >> 10);
+		return false;
+	}
+	if (!b2l_cam_dma_map(tables, frame, tables_pa, ring_pa, NULL)) {
+		say("the memory's addresses will not do (the tables at %#llx)\n", tables_pa(NULL, 0));
+		return false;
+	}
+	for (uint32_t i = 0; i < B2L_CAM_SLOTS; i++) {
+		*(uint64_t *)(void *)(ring + i * cam.slot_bytes + frame - 8) = FILL;
+	}
+	/* nothing of ours left in the caches, to be written back over a frame */
+	b2l_mfc_out(ring, cam.slot_bytes * B2L_CAM_SLOTS);
+	b2l_mfc_out(tables, B2L_CAM_TABLE_BYTES);
+	return true;
+}
+
+static void
+sysmmu_put(void *ctx, uint32_t reg, uint32_t value)
+{
+	wr((vm_offset_t)ctx, reg, value);
+}
+
+static uint32_t
+sysmmu_get(void *ctx, uint32_t reg)
+{
+	return rd((vm_offset_t)ctx, reg);
+}
+
+static bool
+domain_up(void)
+{
+	static struct b2l_sysmmu_port ports[1 + B2L_CAM_PORTS];
+	const uint32_t base = (uint32_t)(tables_pa(NULL, 0) >> 12), n = cam.s->link;
+	uint32_t found;
+
+	if ((rd(pmu, PMU_PANEL_STATUS) & 1) == 0) {
+		say("the panel's power domain went off\n");
+		return false;
+	}
+	if ((rd(pmu, PMU_DOMAIN_STATUS) & 1) == 0) {
+		/* (on the phone where this was seen the bootloader had left it on) */
+		uint64_t answer;
+
+		bits(pmu, PMU_DOMAIN_CONFIG, 1, 1);
+		if (!wait_bits(pmu, PMU_DOMAIN_STATUS, 1, 1, 20000)) {
+			say("the cameras' power domain does not come on (%#x)\n", rd(pmu, PMU_DOMAIN_STATUS));
+			return false;
+		}
+		answer = monitor(MONITOR_DOMAIN, 1, MONITOR_THIS, MONITOR_GROUP);
+		say("the cameras' power domain was off, now it is on; the monitor's call answered %#llx\n", answer);
+		if ((uint32_t)answer != 0) {
+			bits(pmu, PMU_DOMAIN_CONFIG, 1, 0);
+			return false;
+		}
+	}
+	/* the bus at its full rate: at the one the bootloader leaves the link overflows at every frame (seen) */
+	cam.top_gate_was = rd(cmu_top, TOP_BUS_GATE);
+	cam.top_mux_was = rd(cmu_top, TOP_BUS_MUX);
+	cam.top_div_was = rd(cmu_top, TOP_BUS_DIV);
+	bits(cmu_top, TOP_BUS_GATE, GATE_ON, GATE_ON);
+	cam.user_was = rd(cmu, CMU_BUS_USER);
+	cam.qch_was[0] = rd(cmu, CMU_QCH_LINK(n));
+	cam.qch_was[1] = rd(cmu, CMU_QCH_DMA);
+	cam.qch_was[2] = rd(cmu, CMU_QCH_TOP);
+	cam.qch_was[3] = rd(cmu, CMU_QCH_SYSMMU);
+	cam.clocked = true;
+	bits(cmu_top, TOP_BUS_MUX, 3, 0);
+	bits(cmu_top, TOP_BUS_DIV, 0xf, 0);
+	bits(cmu, CMU_BUS_USER, 1u << 4, 1u << 4);
+	if (!wait_bits(cmu, CMU_BUS_USER, 1u << 7, 0, 1000)) {
+		say("the domain's clock stays busy (%#x)\n", rd(cmu, CMU_BUS_USER));
+		return false;
+	}
+	bits(cmu, CMU_QCH_LINK(n), QCH_REQ, QCH_REQ);
+	bits(cmu, CMU_QCH_DMA, QCH_REQ, QCH_REQ);
+	bits(cmu, CMU_QCH_TOP, QCH_REQ, QCH_REQ);
+	bits(cmu, CMU_QCH_SYSMMU, QCH_REQ, QCH_REQ);
+	delay(20);
+
+	/* the SysMMU before the DMA, and read back: one that did not take its table would let addresses through as they are */
+	ports[0] = (struct b2l_sysmmu_port){ B2L_CAM_PORT_REST, 0 };
+	for (unsigned i = 0; i < B2L_CAM_PORTS; i++) {
+		ports[1 + i] = (struct b2l_sysmmu_port){ B2L_CAM_PORT_SETTING(b2l_cam_ports[i]), B2L_CAM_PORT_ID(b2l_cam_ports[i]) };
+	}
+	found = rd(sysmmu, B2L_SYSMMU_CTRL);
+	b2l_sysmmu_start((void *)sysmmu, sysmmu_put, sysmmu_get, ports, 1 + B2L_CAM_PORTS, tables_pa(NULL, 0));
+	cam.translating = true;
+	if (rd(sysmmu, B2L_SYSMMU_CTRL) != B2L_SYSMMU_ON || rd(sysmmu, B2L_SYSMMU_BASE) != base) {
+		say("the SysMMU (version %#x, control %#x as found) did not take its table: control %#x, base %#x\n", rd(sysmmu, B2L_SYSMMU_VERSION),
+		    found, rd(sysmmu, B2L_SYSMMU_CTRL), rd(sysmmu, B2L_SYSMMU_BASE));
+		return false;
+	}
+	say("clocks: bus mux %x divider %x gate %x as found, now %x %x; SysMMU version %#x, control %#x as found, translates\n", cam.top_mux_was,
+	    cam.top_div_was, cam.top_gate_was, rd(cmu_top, TOP_BUS_MUX), rd(cmu_top, TOP_BUS_DIV), rd(sysmmu, B2L_SYSMMU_VERSION), found);
+	return true;
+}
+
+static void
+phy_put(void *ctx __unused, uint32_t reg, uint32_t mask, uint32_t value)
+{
+	bits(phy, b2l_cam_links[cam.s->link].phy + reg, mask, value);
+}
+
+static bool
+link_up(void)
+{
+	const struct b2l_cam_sensor *s = cam.s;
+	const struct b2l_cam_link *l = &b2l_cam_links[s->link];
+	const vm_offset_t link = links[s->link], dma = dmas[s->link];
+
+	if ((rd(pmu, l->isolation) & 1) == 0) {
+		cam.isolated = true;
+		bits(pmu, l->isolation, 1, 1);
+	}
+	bits(sysreg, SYSREG_PHY_RESET, 1u << l->reset_bit, 0);
+	bits(sysreg, SYSREG_PHY_RESET, 1u << l->reset_bit, 1u << l->reset_bit);
+	bits(link, LINK_CTRL, 2, 2);
+	if (!wait_bits(link, LINK_CTRL, 2, 0, 1000)) {
+		say("%s: the link's reset does not end (%08x)\n", s->name, rd(link, LINK_CTRL));
+		return false;
+	}
+	cam.input_was = rd(sysreg, SYSREG_DMA_INPUT(s->link));
+	cam.dma_top_was[0] = rd(dma_top, 0x0);
+	cam.dma_top_was[1] = rd(dma_top, 0x8);
+	cam.dma_top_was[2] = rd(dma_top, 0xc);
+	cam.dma_top_was[3] = rd(dma_top, 0x10);
+	cam.linked = true;                                      /* from here on the stop resets the link again */
+	/* the sources latch only what is not masked; no interrupt of theirs is let through to a processor */
+	wr(link, LINK_MASK0, 0x011fff1f);
+	wr(link, LINK_MASK1, 0x0000fff0);
+	wr(link, LINK_SOURCE0, rd(link, LINK_SOURCE0));
+	wr(link, LINK_SOURCE1, rd(link, LINK_SOURCE1));
+	b2l_cam_phy(l, s->mbps, s->settle, phy_put, NULL);
+	bits(link, LINK_CTRL, 3u << 8, 3u << 8);                /* four lanes */
+	bits(link, LINK_PHY_CTRL, 0xfu << 1, 0xfu << 1);
+	bits(link, LINK_CTRL, 3u << 10, 2u << 10);              /* told apart by virtual channel alone */
+	wr(link, LINK_DEBUG, 1);
+	for (uint32_t c = 0; c < 4; c++) {
+		const bool picture = c == 0, beside = c == 1 && s->vc1_width != 0;
+		const uint32_t pixels = beside ? s->vc1_pixels : 1, format = picture || beside ? FORMAT_RAW10 : FORMAT_USER;
+
+		bits(link, LINK_CONFIG(c), 0x3fff, pixels << 12 | format << 2 | c);
+		wr(link, LINK_SIZE(c), picture ? (uint32_t)s->height << 16 | s->width : beside ? (uint32_t)s->vc1_height << 16 | s->vc1_width : 0);
+	}
+	/* the picture's channel to memory, a pixel in 16 bits, round the slots */
+	bits(dma, DMA_FORMAT, 0x7f, 0);
+	bits(dma, DMA_WIDTH, 0x3fff, s->width);
+	wr(dma, DMA_SEQUENCE, 0);
+	for (uint32_t i = 0; i < B2L_CAM_SLOTS; i++) {
+		bits(dma, DMA_CTRL, 1u << (2 + i), 0);
+		wr(dma, DMA_ADDRESS(i), B2L_CAM_DMA_AT + i * B2L_CAM_DMA_PLACE);
+		bits(dma, DMA_SEQUENCE, 1u << i, 1u << i);
+	}
+	bits(dma, DMA_INPUT_FORMAT, 3, 0);
+	bits(dma, DMA_DATA, 1, 0);
+	wr(dma, DMA_MASK, 0x00f11f00);
+	wr(dma, DMA_SOURCE, rd(dma, DMA_SOURCE));
+	wr(sysreg, SYSREG_DMA_INPUT(s->link), 0);
+	wr(dma_top, 0x0, (cam.dma_top_was[0] & ~0xfu) | 6);
+	wr(dma_top, 0x8, cam.dma_top_was[1] | 2);
+	wr(dma_top, 0xc, (cam.dma_top_was[2] & ~0x0fff0fffu) | 0x04800480u);
+	wr(dma_top, 0x10, cam.dma_top_was[3] & ~0x1fu);
+	bits(dma, DMA_CTRL, 3, 3);
+	bits(link, LINK_CTRL, 0xfu << 16, 0xfu << 16);
+	bits(link, LINK_CTRL, 1u << 21, 0);
+	bits(link, LINK_PHY_CTRL, 1, 1);
+	bits(link, LINK_CTRL, 1u << 20, 0);
+	bits(link, LINK_CTRL, 1, 1);
+	return true;
+}
+
+static bool
+stream_up(void)
+{
+	uint8_t count = 0xff;
+
+	if (!sensor_list(cam.s->stream_on)) {
+		say("%s: it cannot be told to stream\n", cam.s->name);
+		return false;
+	}
+	for (uint32_t ms = 0; ms < STREAM_ON_MS && (count = sensor_count()) == 0xff; ms += 4) {
+		pause_us(4000);
+	}
+	if (count == 0xff) {
+		say("%s: it does not begin to stream\n", cam.s->name);
+		return false;
+	}
+	return true;
+}
+
+/* ---- the mark on the disk (see b2l_cam_mark_next) -------------------------------------------------------------------------------------- */
+
+static vnode_t
+mark_open(uint32_t which, int flags, vfs_context_t ctx)
+{
+	char path[] = B2L_CAM_MARK_PATH "0";
+	vnode_t vp = NULLVP;
+
+	path[sizeof(path) - 2] = (char)('0' + which);
+	if (vnode_open(path, flags, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
+		return NULLVP;
+	}
+	if (!vnode_isreg(vp)) {
+		(void)vnode_close(vp, flags & (FREAD | FWRITE), ctx);
+		return NULLVP;
+	}
+	return vp;
+}
+
+static void
+mark_write(uint32_t which, char state)
+{
+	const vfs_context_t ctx = vfs_context_kernel();
+	const vnode_t vp = mark_open(which, FREAD | FWRITE | O_CREAT, ctx);
+	char text[B2L_MFC_MARK_BYTES];
+	int resid = 0;
+
+	marked[which] = state == B2L_CAM_MARK_DONE;
+	if (vp == NULLVP) {
+		return;
+	}
+	b2l_mfc_mark_make(text, state, kernel_digest);
+	if (vn_rdwr(UIO_WRITE, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, IO_SYNC, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0) {
+		(void)VNOP_IOCTL(vp, F_FULLFSYNC, NULL, 0, ctx);
+	}
+	(void)vnode_close(vp, FREAD | FWRITE, ctx);
+}
+
+/* the letter this kernel left on the disk, or '\0' */
+static char
+mark_read(uint32_t which)
+{
+	const vfs_context_t ctx = vfs_context_kernel();
+	const vnode_t vp = mark_open(which, FREAD, ctx);
+	char text[B2L_MFC_MARK_BYTES], mine[B2L_MFC_MARK_BYTES], left = '\0';
+	int resid = 0;
+
+	if (vp == NULLVP) {
+		return left;
+	}
+	if (vn_rdwr(UIO_READ, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 && resid == 0) {
+		b2l_mfc_mark_make(mine, text[0], kernel_digest);
+		left = memcmp(text, mine, sizeof(text)) == 0 ? text[0] : '\0';
+	}
+	(void)vnode_close(vp, FREAD, ctx);
+	return left;
+}
+
+/* ---- one camera from nothing to frames ------------------------------------------------------------------------------------------------- */
+
+static uint32_t
+lenses_now(void)
+{
+	uint32_t can = lenses;
+
+	for (uint32_t i = 1; i < B2L_CAM_COUNT; i++) {
+		if (failures[i] >= (i == B2L_CAM_WIDE || i == B2L_CAM_FRONT ? FAILURES_MOST : 1)) {
+			can &= ~(1u << i);      /* (a lens of the back camera's others stand in for: one failure is enough) */
+		}
+	}
+	return broken ? 0 : can;
+}
+
+static void
+unread_later(void)
+{
+	uint64_t at = 0;
+
+	clock_interval_to_deadline(UNREAD_MS / 2, NSEC_PER_MSEC, &at);
+	thread_call_enter_delayed(unread_call, at);
+}
+
+static bool
+start(uint32_t given_as)
+{
+	const uint32_t which = given_as == B2L_CAM_WIDE ? rear : given_as;
+	const uint64_t from = now_ns();
+	uint64_t told;
+	uint8_t supply = 0;
+
+	if (which == B2L_CAM_NONE || which >= B2L_CAM_COUNT || (lenses_now() & (1u << which)) == 0) {
+		say("camera %u is asked for: %s\n", given_as, which == B2L_CAM_NONE || which >= B2L_CAM_COUNT ? "there is none" :
+		    broken || failures[which] != 0 ? "it has failed, not again in this boot" : "not offered (b2l_camera_lenses)");
+		return false;
+	}
+	/* before the mark and the count: that the panel sleeps is no failure of the camera's */
+	if (!map_all()) {
+		say("a block could not be mapped\n");
+		return false;
+	}
+	if ((rd(pmu, PMU_PANEL_STATUS) & 1) == 0) {
+		say("the panel's power domain is off, and the cameras' hangs on it: not now\n");
+		return false;
+	}
+	/* the S2MPB02 feeds all four; and its driver is who opened the clocks of the pins' banks, touched next */
+	if (b2l_s2mpb02_read(B2L_CAM_BUCK_CTRL, &supply) != 0) {
+		say("camera %u: the S2MPB02 does not answer (B2LTorch.cpp; b2l_torch=0?): nothing is switched on\n", which);
+		return false;
+	}
+	if (!marked[which]) {
+		const char left = mark_read(which), next = b2l_cam_mark_next(left);
+
+		if (next == '\0') {
+			failures[which] = FAILURES_MOST;
+			say("TWO STARTS OF CAMERA %u NEVER ENDED (%s%u): this kernel leaves it alone; another build tries again\n", which,
+			    B2L_CAM_MARK_PATH, which);
+			return false;
+		}
+		if (left == B2L_CAM_MARK_DONE) {
+			marked[which] = true;
+		} else {
+			mark_write(which, next);
+		}
+	}
+	bzero(&cam, sizeof(cam));
+	cam.s = &b2l_cam_sensors[which];
+	cam.which = which;
+	cam.given_as = given_as;
+	if (memory_up() && sensor_up() && (told = now_ns()) != 0 && domain_up() && link_up() && stream_up()) {
+		cam.started_at = cam.read_at = cam.ended_at = now_ns();
+		say("%s on%s: %ux%u, %u Mb/s a lane on link %u, black %u; exposure %u lines of %u, gain %u/32 of %u; lens %s; %llu ms to tell it, %llu in all\n",
+		    cam.s->name, cam.s->seen ? "" : " (NOT SEEN BEFORE)", cam.s->width, cam.s->height, cam.s->mbps, cam.s->link, B2L_CAM_BLACK,
+		    cam.exposures.q[0].lines, cam.exposures.q[0].frame, cam.exposures.q[0].gain, cam.gain_most, cam.lens ? "found" : "none",
+		    (told - from) / NSEC_PER_MSEC, (cam.started_at - from) / NSEC_PER_MSEC);
+		unread_later();
+		return true;
+	}
+	if (cam.linked) {
+		explain("did not start");
+	}
+	stop("it did not start");
+	failures[which]++;
+	return false;
+}
+
+/* a bit for each slot whose fill the DMA has written over */
+static uint32_t
+slots_written(void)
+{
+	uint32_t mask = 0;
+
+	for (uint32_t i = 0; i < B2L_CAM_SLOTS; i++) {
+		const uint8_t *p = ring + i * cam.slot_bytes + B2L_CAM_FRAME(cam.s) - 8;
+
+		b2l_mfc_out(p, 8);
+		mask |= *(const volatile uint64_t *)(const void *)p != FILL ? 1u << i : 0;
+	}
+	return mask;
+}
+
+/*
+ * The slot of the newest whole frame, waited for; -1: none came in a second. The thread sleeps until just before the
+ * next frame's end is due and then looks twice a millisecond: no interrupt, and no processor kept busy.
+ */
+static int
+frame_wait(void)
+{
+	const vm_offset_t dma = dmas[cam.s->link];
+	const uint64_t until = now_ns() + FRAME_WAIT_MS * NSEC_PER_MSEC;
+	uint64_t frame = B2L_CAM_FRAME_NS(cam.s, cam.exposures.q[0].frame);
+	bool alone = false;             /* its beginning was seen, and nothing after it: the pointer can be trusted to be this frame's */
+	uint64_t now = now_ns();
+
+	/* as a long exposure is let go the frames are short again before its settings are known to be out of force */
+	for (uint32_t i = 1; i < cam.exposures.count; i++) {
+		const uint64_t other = B2L_CAM_FRAME_NS(cam.s, cam.exposures.q[i].frame);
+
+		frame = other < frame ? other : frame;
+	}
+	/* the first frame is looked for from the start: which slot it is in is learnt from it, and its beginning has to be seen */
+	if (cam.written != 0 && cam.ended_at + frame > now + 2 * NSEC_PER_MSEC && cam.ended_at + frame < now + NSEC_PER_SEC) {
+		pause_us((uint32_t)((cam.ended_at + frame - now) / NSEC_PER_USEC) - 1000);
+	}
+	for (;;) {
+		uint32_t source = rd(dma, DMA_SOURCE);
+
+		if ((source & DMA_ERROR) != 0) {
+			cam.dma_errors++;
+			wr(dma, DMA_SOURCE, DMA_ERROR);
+		}
+		if ((source & (DMA_FRAME_BEGAN | DMA_FRAME_ENDED)) == DMA_FRAME_BEGAN) {
+			wr(dma, DMA_SOURCE, DMA_FRAME_BEGAN);
+			alone = true;
+			source = rd(dma, DMA_SOURCE);
+		}
+		now = now_ns();
+		if ((source & DMA_FRAME_ENDED) != 0) {
+			const uint32_t pointer = (rd(dma, DMA_NOW) >> 2) & 0x1f, after = rd(dma, DMA_SOURCE), errors = rd(links[cam.s->link], LINK_SOURCE0) & LINK_ERRORS0;
+			const bool next_began = (after & DMA_FRAME_BEGAN) != 0;
+			uint32_t fresh = 0, slot;
+
+			wr(dma, DMA_SOURCE, DMA_FRAME_ENDED | (after & DMA_FRAME_BEGAN));
+			if (errors != 0) {
+				cam.link_errors++;
+				cam.link_error_bits |= errors;
+				wr(links[cam.s->link], LINK_SOURCE0, errors);
+			}
+			if (cam.written != (1u << B2L_CAM_SLOTS) - 1) {
+				const uint32_t all = slots_written();
+
+				fresh = alone ? all & ~cam.written : 0;
+				cam.written |= all;
+			}
+			/* late: the frame ended some time ago. When, by the sensor's own beat: the next wait is measured from there */
+			cam.sure = alone || frame == 0;
+			if (cam.sure) {
+				cam.ended_at = now;
+			} else {
+				cam.late++;
+				cam.ended_at += now > cam.ended_at ? (now - cam.ended_at) / frame * frame : 0;
+			}
+			slot = b2l_cam_slot_of(pointer % B2L_CAM_SLOTS, next_began, &cam.slot_offset, fresh);
+			if ((cam.written & 1u << slot) != 0) {
+				return (int)slot;
+			}
+			alone = false;          /* a slot no frame has filled yet is not a picture: the next one */
+		}
+		if (now > until) {
+			return -1;
+		}
+		pause_us(FRAME_LOOK_US);
+	}
+}
+
+/*
+ * What a frame says of two things no source told: the mean of each of a cell's four sites (two of them alike on anything
+ * grey: the greens; red under a lamp, blue at a window is the stronger of the others) and the least value there is (with
+ * the lens covered, the black level).
+ */
+static void
+describe(const uint16_t *frame)
+{
+	const uint32_t w = cam.s->width, h = cam.s->height;
+	uint32_t sum[4] = { 0, 0, 0, 0 }, count = 0, least = 0xffff, most = 0;
+
+	for (uint32_t y = 16; y + 1 < h; y += 32) {
+		for (uint32_t x = 16; x + 1 < w; x += 32, count++) {
+			for (uint32_t i = 0; i < 4; i++) {
+				const uint32_t v = frame[(size_t)(y + (i >> 1)) * w + x + (i & 1)];
+
+				sum[i] += v;
+				least = v < least ? v : least;
+				most = v > most ? v : most;
+			}
+		}
+	}
+	say("%s: frame %llu, %u places: a cell's means %u %u / %u %u, least %u, most %u; told to iOS as order %u, black %u\n", cam.s->name,
+	    cam.sequence, count, sum[0] / count, sum[1] / count, sum[2] / count, sum[3] / count, least, most, bayer, black);
+}
+
+static int
+frame_give(struct uio *uio, uint32_t slot)
+{
+	const struct b2l_cam_sensor *s = cam.s;
+	/* a frame that was waiting may be the one before the last: then what it was exposed with is the older too */
+	const uint64_t one = B2L_CAM_FRAME_NS(s, cam.exposures.q[0].frame);
+	const struct b2l_cam_exposure e = b2l_cam_exposure_of(&cam.exposures, s, cam.sure || cam.ended_at < one ? cam.ended_at : cam.ended_at - one);
+	const uint8_t *frame = ring + slot * cam.slot_bytes;
+	const uint32_t stride = B2L_CAM_STRIDE(s), line = B2L_CAM_LINE(s);
+	struct frame_header h;
+	int error;
+
+	bzero(&h, sizeof(h));
+	memcpy(h.magic, "RWFRAME1", 8);
+	h.header_bytes = sizeof(h);
+	h.width = s->width;
+	h.height = s->height;
+	h.stride = stride;
+	h.format = 1;                   /* MIPI RAW10 */
+	h.bayer = bayer;
+	h.black = black;
+	h.sequence = ++cam.sequence;
+	nanoseconds_to_absolutetime(cam.ended_at, &h.time);
+	h.exposure_lines = e.lines;
+	h.line_ns = s->line_ns;
+	h.gain = e.gain;
+	h.gain_unity = B2L_CAM_GAIN_UNITY;
+	h.gain_max = cam.gain_most;
+	h.frame_lines = e.frame;
+	h.frame_lines_min = s->frame_lines;
+	h.frame_lines_max = 0xffff;
+	h.margin = s->margin;
+	h.sensor = cam.given_as;
+	h.focus = cam.lens ? cam.lens_at * 2 : B2L_CAM_NO_FOCUS;
+	h.lenses = lenses_now();
+	error = uiomove((const char *)&h, (int)sizeof(h), uio);
+	if (error != 0 || uio_resid(uio) <= 0) {
+		return error;           /* a buffer the size of the header asks what the frames are */
+	}
+	b2l_mfc_out(frame, B2L_CAM_FRAME(s));                   /* what the DMA wrote, not lines read before it */
+	if (cam.sequence <= 2 || cam.sequence == 60 || cam.sequence % 1800 == 0) {
+		describe((const uint16_t *)(const void *)frame);
+	}
+	for (uint32_t y = 0; y < s->height && uio_resid(uio) > 0 && error == 0; y += ROWS_AT_ONCE) {
+		const uint32_t rows = s->height - y < ROWS_AT_ONCE ? s->height - y : ROWS_AT_ONCE;
+		const user_ssize_t left = uio_resid(uio);
+
+		for (uint32_t i = 0; i < rows; i++) {
+			b2l_cam_pack((const uint16_t *)(const void *)(frame + (y + i) * line), packed + i * stride, s->width);
+		}
+		error = uiomove((const char *)packed, (int)(left < (user_ssize_t)(rows * stride) ? left : (user_ssize_t)(rows * stride)), uio);
+	}
+	/* the slots go round in four frames: a copy that took as long as three has a part of a newer frame in it */
+	if (now_ns() - cam.ended_at > 3 * B2L_CAM_FRAME_NS(s, s->frame_lines)) {
+		cam.overtaken++;
+	}
+	return error;
+}
+
+/* ---- what the device calls (bsd/kern/b2l_hakios_dev.h) ------------------------------------------------------------------------------------- */
+
+/* ENODEV: no camera in this kernel, the test pattern is the device's */
+int
+b2l_camera_read(struct uio *uio)
+{
+	int slot = -1, error = EIO;
+
+	if (!offered) {
+		return ENODEV;
+	}
+	if (uio_resid(uio) < (user_ssize_t)sizeof(struct frame_header)) {
+		return EINVAL;
+	}
+	if (now_ns() - made_at < START_AFTER_MS * NSEC_PER_MSEC) {
+		pause_us(COME_BACK_MS * 1000);
+		return EAGAIN;
+	}
+	lck_mtx_lock(&camera_lock);
+	if (cam.s != NULL && cam.given_as != wanted) {
+		stop("another camera is asked for");
+	}
+	if (!halting && (cam.s != NULL || start(wanted))) {
+		slot = frame_wait();
+		if (slot < 0) {
+			const uint32_t which = cam.which;
+
+			(void)sysmmu_fault("no frame in a second");
+			explain("no frame in a second");
+			stop("no frames come");
+			failures[which]++;
+		} else {
+			cam.read_at = now_ns();
+			error = frame_give(uio, (uint32_t)slot);
+			if (cam.sequence == 1 || cam.sequence == 30 || cam.sequence % 1800 == 0) {
+				say("%s: frame %llu after %llu ms, slot %d (counted from %u); %u late, the link's errors %u (%08x), the DMA's %u\n", cam.s->name,
+				    cam.sequence, (cam.ended_at - cam.started_at) / NSEC_PER_MSEC, slot, cam.slot_offset, cam.late, cam.link_errors,
+				    cam.link_error_bits, cam.dma_errors);
+				(void)sysmmu_fault("while it runs");
+			}
+			if (now_ns() - cam.started_at > TRY_LASTS_NS) {
+				failures[cam.which] = 0;
+				if (!marked[cam.which]) {
+					mark_write(cam.which, B2L_CAM_MARK_DONE);
+				}
+			}
+		}
+	}
+	lck_mtx_unlock(&camera_lock);
+	return error;
+}
+
+int
+b2l_camera_command(uint32_t command, uint32_t a, uint32_t b, uint32_t c)
+{
+	static uint32_t missed;
+	int error = 0;
+
+	if (!offered) {
+		return ENODEV;
+	}
+	lck_mtx_lock(&camera_lock);
+	switch (command) {
+	case COMMAND_SENSOR:
+		/* (one that there is not: the next read says so) */
+		wanted = a;
+		break;
+	case COMMAND_EXPOSURE:
+		error = cam.s == NULL ? ENXIO : expose(a, b, c) ? 0 : EIO;
+		break;
+	case COMMAND_FOCUS:
+		error = cam.s == NULL || !cam.lens ? ENXIO : a > 1023 ? EINVAL : lens_go(a >> 1) ? 0 : EIO;
+		break;
+	default:
+		error = ENOTSUP;        /* (COMMAND_KEEP is a debugging tool's) */
+		break;
+	}
+	if (error == EIO && missed++ < 8) {
+		say("%s: command %u (%u, %u, %u) did not reach it\n", cam.s->name, command, a, b, c);
+	}
+	lck_mtx_unlock(&camera_lock);
+	return error;
+}
+
+/*
+ * cameracaptured is who gives an app the camera, and who asks the owner first. The device is open to all (its test pattern
+ * was nobody's secret); an app that came from outside iOS and goes to it directly would go round that question.
+ */
+int
+b2l_camera_open(struct proc *p)
+{
+	static const char apps[] = "/private/var/containers/Bundle/";
+	static uint32_t refused;
+	char path[MAXPATHLEN];
+	int bytes = sizeof(path), error;
+	vnode_t vp;
+
+	if (!offered || (vp = proc_getexecutablevnode(p)) == NULLVP) {
+		return 0;
+	}
+	error = vn_getpath(vp, path, &bytes);
+	(void)vnode_put(vp);
+	if (error == 0 && strncmp(path, apps, sizeof(apps) - 1) == 0) {
+		if (refused++ < 4) {
+			say("an app goes to the device itself (%s): refused\n", path + sizeof(apps) - 1);
+		}
+		return EPERM;
+	}
+	return 0;
+}
+
+/* the last one that had the device open is gone, by itself or killed */
+void
+b2l_camera_close(void)
+{
+	if (!offered) {
+		return;
+	}
+	lck_mtx_lock(&camera_lock);
+	stop("closed");
+	wanted = B2L_CAM_WIDE;
+	lck_mtx_unlock(&camera_lock);
+}
+
+static void
+unread(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	lck_mtx_lock(&camera_lock);
+	if (cam.s != NULL) {
+		if (now_ns() - cam.read_at > UNREAD_MS * NSEC_PER_MSEC) {
+			stop("nobody reads it");
+		} else {
+			unread_later();
+		}
+	}
+	lck_mtx_unlock(&camera_lock);
+}
+
+/* iokit/Kernel/arm/B2LPower.cpp, as the phone goes off or restarts: the two power chips would keep a sensor on through it */
+void
+b2l_camera_quiesce(void)
+{
+	halting = true;
+	if (!offered) {
+		return;
+	}
+	/* (a read holds the lock for a frame; one that never lets go does not keep the phone from going off) */
+	for (unsigned ms = 0; ms < 150; ms++) {
+		if (lck_mtx_try_lock(&camera_lock)) {
+			stop("the phone goes off");
+			lck_mtx_unlock(&camera_lock);
+			return;
+		}
+		delay(1000);
+	}
+	say("in use to the end: not switched off\n");
+}
+
+/* once, as the devices are made; no hardware is touched */
+void
+b2l_camera_init(void)
+{
+	const uint32_t length = b2l_cam_slot_image.length;
+	uint32_t on = 1, focus = 1;
+	uint8_t digest[32];
+
+	PE_parse_boot_argn("b2l_camera", &on, sizeof(on));
+	lenses = LENSES_USUAL;
+	PE_parse_boot_argn("b2l_camera_lenses", &lenses, sizeof(lenses));
+	rear = B2L_CAM_WIDE;
+	PE_parse_boot_argn("b2l_camera_rear", &rear, sizeof(rear));
+	rear = rear == B2L_CAM_NONE || rear >= B2L_CAM_COUNT ? B2L_CAM_WIDE : rear;
+	lenses = (lenses & ((1u << B2L_CAM_COUNT) - 2)) | 1u << rear;
+	PE_parse_boot_argn("b2l_camera_focus", &focus, sizeof(focus));
+	PE_parse_boot_argn("b2l_camera_bayer", &bayer, sizeof(bayer));
+	bayer &= 3;
+	PE_parse_boot_argn("b2l_camera_black", &black, sizeof(black));
+	black = black > 256 ? B2L_CAM_BLACK : black;
+	focus_wanted = focus != 0;
+	made_at = now_ns();
+	if (on == 0 || length == 0) {
+		say("%s: /dev/hakios-camera gives the test pattern\n", on == 0 ? "b2l_camera=0" :
+		    "no register tables in this image (scripts/attach-camera-tables.py puts them there)");
+		return;
+	}
+	if (length > B2L_CAM_SLOT_CAP) {
+		say("the image's register tables are longer than their place\n");
+		return;
+	}
+	b2l_sha256((const void *)(uintptr_t)b2l_cam_slot_image.data, length, digest);
+	for (unsigned i = 0; i < sizeof(digest); i++) {
+		if (digest[i] != b2l_cam_slot_image.sha256[i]) {
+			say("the image's register tables are not whole: the test pattern\n");
+			return;
+		}
+	}
+	b2l_sha256(version, strlen(version), kernel_digest);
+	unread_call = thread_call_allocate(unread, NULL);
+	offered = unread_call != NULL;
+	say("%u register tables, %u bytes; sensors offered %#x, the back camera's is %u; nothing is powered before a program reads the device\n",
+	    b2l_cam_slot_image.tables, length, lenses, rear);
+}
+#endif

@@ -36,6 +36,7 @@ extern "C" int b2l_ufs_transport_sync(void);           /* bsd/dev/b2l_ufs_transp
 extern "C" void b2l_haptic_quiesce(void);               /* bsd/dev/b2l_haptic.c: the motor still, no bus used */
 extern "C" void b2l_battery_halt_kick(void);
 extern "C" void b2l_shub_quiesce(void);                 /* bsd/dev/b2l_shub.c: the sensor hub in standby */
+extern "C" void b2l_camera_quiesce(void);               /* bsd/dev/b2l_camera.c: a camera still on is switched off; no sleeping */
 
 static volatile uint8_t *b2l_power_pmu, *b2l_power_gpio;
 static volatile bool b2l_power_to_recovery;
@@ -101,6 +102,9 @@ b2l_power_halt_restart(unsigned int type)
 	if (ml_get_interrupts_enabled()) {
 		(void)b2l_ufs_transport_sync();
 	}
+	/* Round 144: the cameras' two power chips are not the main one: a restart would leave a sensor on. Usually there is
+	 * nothing to do, the program that had the camera is gone. */
+	b2l_camera_quiesce();
 	IODelay(B2L_POWER_LOG_DRAIN_US);
 	if (type == kPEHaltCPU) {
 		b2l_power_off(&b2l_power_ops);

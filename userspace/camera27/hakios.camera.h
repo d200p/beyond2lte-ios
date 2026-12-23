@@ -42,7 +42,8 @@ struct hakios_camera_frame {
 	                                 * (HAKIOS_CAMERA_SENSOR_TELE: Star2's S5K3M3) */
 	uint32_t        focus;          /* the lens's position as last set, 0 (the furthest) to 1023: HAKIOS_CAMERA_NO_FOCUS where it
 	                                 * has no motor (or it does not answer) */
-	uint32_t        reserved[5];
+	uint32_t        lenses;         /* S10 port, round 144: the sensors that can be asked for now, bit n for sensor n; 0: not said */
+	uint32_t        reserved[4];
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu

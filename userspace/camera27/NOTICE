@@ -7,5 +7,6 @@ This copy: from malthiscode/ios-b1lte, branch ios-27 at 8063f4d (userland/camera
 d200p/beyond2lte-ios. Changes of this tree are marked "S10 port". Built by scripts/build-gpu-library.py (arm64e
 without pointer authentication, as this tree's other libraries) and given to cameracaptured by the kernel
 (xnu-overlay/bsd/kern/b2l_exec_devices.h). The kernel side here is xnu-overlay/bsd/kern/b2l_hakios_dev.h:
-/dev/hakios-torch (the flashlight) and /dev/hakios-camera, which for now gives a test pattern only.
+/dev/hakios-torch (the flashlight) and /dev/hakios-camera: the sensors' frames (xnu-overlay/bsd/dev/b2l_camera.c, round
+144), or a test pattern when the image has no register tables for them.
 The MIT License's text is LICENSE.MIT.txt in this folder.

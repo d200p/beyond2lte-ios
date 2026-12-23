@@ -4,7 +4,8 @@
 The devices and the audio plug-in's publication for each boot argument; whole
 frames to the audio driver in pieces it can take, the volume, the plug-in's
 log lines and the current bundle's name; the flashlight's level; the camera's
-test frames as the camera library reads them (its own header describes them).
+test frames as the camera library reads them (its own header describes them),
+and the real cameras in their place when their driver has them.
 """
 from pathlib import Path
 import subprocess, tempfile
@@ -140,6 +141,16 @@ void b2l_audio_volume_set(uint32_t below, uint32_t muted) { vol_below = below; v
 static int video_inits; void b2l_mfc_init(void); void b2l_mfc_init(void) { video_inits++; }
 static int sensor_inits; void b2l_shub_init(void); void b2l_shub_init(void) { sensor_inits++; }
 static int motor_inits; void b2l_haptic_init(void); void b2l_haptic_init(void) { motor_inits++; }
+/* the cameras' driver (bsd/dev/b2l_camera.c): none (ENODEV) at first */
+static int camera_inits, camera_closes, camera_answer = ENODEV, camera_reads; static uint32_t camera_asked[4];
+void b2l_camera_init(void); void b2l_camera_init(void) { camera_inits++; }
+int b2l_camera_read(struct k_uio *u); int b2l_camera_read(struct k_uio *u) { (void)u; camera_reads++; return camera_answer; }
+int b2l_camera_command(uint32_t command, uint32_t a, uint32_t b, uint32_t c);
+int b2l_camera_command(uint32_t command, uint32_t a, uint32_t b, uint32_t c) {
+ camera_asked[0] = command; camera_asked[1] = a; camera_asked[2] = b; camera_asked[3] = c; return camera_answer;
+}
+int b2l_camera_open(struct k_proc *p); int b2l_camera_open(struct k_proc *p) { (void)p; return camera_answer == ENODEV ? 0 : camera_answer; }
+void b2l_camera_close(void); void b2l_camera_close(void) { camera_closes++; }
 static uint32_t torch_level = 99; static int torch_result;
 int b2l_torch_set(uint32_t permille);
 int b2l_torch_set(uint32_t permille) { torch_level = permille; return torch_result; }
@@ -186,7 +197,7 @@ int main(void) {
 #if SCENARIO == 1
  arg_cam = 0; arg_audio = 0;
  b2l_hakios_seed(&context);
- assert(!majors && !node_count && !made_count && !publish_count && lines == 1 && video_inits == 1 && sensor_inits == 1 && !motor_inits);
+ assert(!majors && !node_count && !made_count && !publish_count && lines == 1 && !camera_inits && video_inits == 1 && sensor_inits == 1 && !motor_inits);
 #elif SCENARIO == 3
  fail_directory = 2;
  b2l_hakios_seed(&context);
@@ -194,7 +205,7 @@ int main(void) {
 #else
  b2l_hakios_seed(&context);
  b2l_hakios_seed(&context);                                   /* once only */
- assert(video_inits == 1 && majors == 3 && node_count == 3 && table("hakios-torch") && table("hakios-camera") && table("hakios-audio"));
+ assert(video_inits == 1 && camera_inits == 1 && majors == 3 && node_count == 3 && table("hakios-torch") && table("hakios-camera") && table("hakios-audio"));
  const struct k_cdevsw *audio = table("hakios-audio"), *torch = table("hakios-torch"), *camera = table("hakios-camera");
  assert(audio != torch && torch != camera && !audio->d_open(0, 0, 0, NULL) && !audio->d_close(0, 0, 0, NULL));
  char current[64]; memset(current, 'x', sizeof current);
@@ -291,6 +302,16 @@ int main(void) {
  now_ns += 40000000; u = (struct k_uio){ (char *)frame, sizeof *h, 0, 0 }; assert(!camera->d_read(0, &u, 0) && h->sensor == 2);
  u = (struct k_uio){ (char *)&command, sizeof command - 1, 0, 1 }; assert(camera->d_write(0, &u, 0) == EINVAL);
  assert(camera->d_ioctl(0, 1, text, 0, NULL) == 19);
+ /* the sensors: their driver's answer is the device's, a frame's as an error's, and nothing of the pattern with it */
+ assert(!camera->d_open(0, 0, 0, NULL) && !camera_closes && !camera->d_close(0, 0, 0, NULL) && camera_closes == 1 && camera_reads);
+ for (int i = 0; i < 2; i++) {
+  camera_answer = i ? EIO : 0; memset(frame, 0x5A, sizeof *h);
+  u = (struct k_uio){ (char *)frame, sizeof frame, 0, 0 }; assert(camera->d_read(0, &u, 0) == camera_answer && frame[0] == 0x5A);
+  command = (struct hakios_camera_command){ HAKIOS_CAMERA_EXPOSURE, 0, 100, 300, 7, 0 };
+  u = (struct k_uio){ (char *)&command, sizeof command, 0, 1 };
+  assert(camera->d_write(0, &u, 0) == camera_answer && camera_asked[0] == 1 && camera_asked[1] == 100 && camera_asked[2] == 300 && camera_asked[3] == 7);
+ }
+ assert(camera->d_open(0, 0, 0, NULL) == EIO);
 #endif
  puts("hakios device tests passed");
  return 0;

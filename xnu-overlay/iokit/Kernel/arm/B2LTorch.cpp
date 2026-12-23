@@ -28,6 +28,13 @@
  * b2l_torch_set() through /dev/hakios-torch (bsd/kern/b2l_hakios_dev.h),
  * written by the camera library in cameracaptured (userspace/camera27), as on
  * malthiscode/ios-b1lte and Scion.
+ *
+ * Round 144: the chip has a second user, the camera driver (bsd/dev/b2l_camera.c),
+ * whose sensors it feeds. It comes through b2l_s2mpb02_read() and _write():
+ * the cameras' registers only, each at its one voltage (b2l_s2mpb02_model.h).
+ * One lock for the bus, asked for a bounded time. And the pins' banks are
+ * other drivers' too (GPG2: Bluetooth's wake line and two sensors' resets):
+ * they are changed through b2l_pins_rmw() like everybody else's.
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -38,10 +45,15 @@
 #include <pexpert/pexpert.h>
 #include <arm64/b2l_diag.h>
 #include "b2l_battery_model.h"
+#include "b2l_s2mpb02_model.h"
 #include "b2l_torch_model.h"
 
 extern "C" bool b2l_battery_temperature_centi(int *centi);
 extern "C" int b2l_torch_set(uint32_t permille);
+extern "C" void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);     /* bsd/dev/b2l_shub.c */
+extern "C" int b2l_s2mpb02_read(uint8_t reg, uint8_t *value);
+extern "C" int b2l_s2mpb02_write(uint8_t reg, uint8_t value);
+#define B2L_TORCH_LOCK_MS 200           /* the bus's: a message takes under one; no wait without an end, a restart may have stopped its holder */
 
 class B2LTorch : public IOService {
 	OSDeclareDefaultStructors(B2LTorch);
@@ -49,6 +61,8 @@ class B2LTorch : public IOService {
 	volatile uint8_t *cmu0, *cmu1, *sysreg, *gpio0, *gpio1, *i2c;
 	IOWorkLoop *loop;
 	IOTimerEventSource *timer;
+	IOLock *busLock;
+	bool busUp;             /* the bus answered: the camera driver may use it */
 	unsigned stage, secs, code, delayS, transferLogs;
 	bool broken, ready, lit, testDone;
 
@@ -61,11 +75,15 @@ class B2LTorch : public IOService {
 	void quiesce() { w(0x20, 0); w(0x24, r(0x24)); w(0x44, r(0x44) & ~(1u << 31)); w(0, r(0) & ~0xc0u); }
 	void resetController() { w(0, r(0) | (1u << 31)); w(0, r(0) & ~(1u << 31)); w(0, 8); w(8, 0x00ffffff); w(0x40, r(0x40) | (1u << 31)); }
 	bool message(uint8_t *buf, unsigned n, bool read);
+	bool lockBus();
+	bool fetch(uint8_t reg, uint8_t *value);
+	bool store(uint8_t reg, uint8_t value, uint8_t *back);
 	bool get(uint8_t reg, uint8_t *value);
 	bool put(uint8_t reg, uint8_t value);
 	bool clocksOn();
 	bool look();
 	void pin(volatile uint8_t *bank, unsigned number, bool high);
+	static void pins(volatile uint8_t *bank, unsigned off, uint32_t mask, uint32_t value) { b2l_pins_rmw((volatile uint32_t *)(bank + off), mask, value); }
 	void dark();
 	bool tooHot(int *centi);
 	static void fire(OSObject *owner, IOTimerEventSource *sender);
@@ -75,10 +93,13 @@ public:
 	/* the same from a program's thread: not while the timer is at work */
 	static IOReturn asked(OSObject *me, void *permille, void *, void *, void *) { return ((B2LTorch *)me)->setLevel((uint32_t)(uintptr_t)permille); }
 	IOReturn ask(uint32_t permille) { return loop->runAction(&B2LTorch::asked, this, (void *)(uintptr_t)permille); }
+	IOReturn cameraRead(uint8_t reg, uint8_t *value);
+	IOReturn cameraWrite(uint8_t reg, uint8_t value);
 };
 OSDefineMetaClassAndStructors(B2LTorch, IOService);
 
-static B2LTorch *gB2LTorch;
+static B2LTorch *gB2LTorch;             /* the light may be set */
+static B2LTorch *gB2LPowerChip;         /* the chip answers: the cameras' supplies may be set */
 
 IOMemoryMap *
 B2LTorch::mapRange(uint64_t phys, IOByteCount length)
@@ -132,9 +153,37 @@ B2LTorch::message(uint8_t *buf, unsigned n, bool read)
 }
 
 bool
-B2LTorch::get(uint8_t reg, uint8_t *value)
+B2LTorch::lockBus()
+{
+	for (unsigned ms = 0; ms < B2L_TORCH_LOCK_MS; ms++) {
+		if (IOLockTryLock(busLock)) return true;
+		IODelay(1000);
+	}
+	b2l_diag_record("B2L TORCH I2C: the bus is not given back\n");
+	return false;
+}
+
+/* with the bus held: a register read is two messages, a write and its check four */
+bool
+B2LTorch::fetch(uint8_t reg, uint8_t *value)
 {
 	return message(&reg, 1, false) && message(value, 1, true);
+}
+
+bool
+B2LTorch::store(uint8_t reg, uint8_t value, uint8_t *back)
+{
+	uint8_t b[2] = { reg, value };
+	return message(b, 2, false) && fetch(reg, back) && *back == value;
+}
+
+bool
+B2LTorch::get(uint8_t reg, uint8_t *value)
+{
+	if (!lockBus()) return false;
+	const bool ok = fetch(reg, value);
+	IOLockUnlock(busLock);
+	return ok;
 }
 
 /* The flash block's registers only, every write read back. */
@@ -142,12 +191,43 @@ bool
 B2LTorch::put(uint8_t reg, uint8_t value)
 {
 	if (broken || !b2l_torch_writable(reg)) return false;
-	uint8_t b[2] = { reg, value }, back = 0;
-	if (message(b, 2, false) && get(reg, &back) && back == value) return true;
+	uint8_t back = 0;
+	if (!lockBus()) return false;
+	const bool ok = store(reg, value, &back);
+	IOLockUnlock(busLock);
+	if (ok) return true;
 	b2l_diag_record("B2L TORCH: register 0x%x: wrote 0x%x, read back 0x%x: no more writing for this run\n",
 	    reg, value, back);
 	broken = true;
 	return false;
+}
+
+/* The camera driver's: its registers and no other, each write read back. What fails is said to it: the light is not its business. */
+IOReturn
+B2LTorch::cameraRead(uint8_t reg, uint8_t *value)
+{
+	if (!busUp || value == NULL || !b2l_pb02_camera_reads(reg)) return kIOReturnNotPermitted;
+	return get(reg, value) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn
+B2LTorch::cameraWrite(uint8_t reg, uint8_t value)
+{
+	uint8_t ctrl = 0, volts = 0, back = 0;
+	IOReturn result = kIOReturnIOError;
+	if (!busUp || !b2l_pb02_camera_reads(reg)) return kIOReturnNotPermitted;
+	if (!lockBus()) return kIOReturnTimeout;
+	if ((reg != B2L_PB02_BUCK2_CTRL && reg != B2L_PB02_BUCK2_VOLTS) ||
+	    (fetch(B2L_PB02_BUCK2_CTRL, &ctrl) && fetch(B2L_PB02_BUCK2_VOLTS, &volts))) {
+		result = !b2l_pb02_camera_may(reg, value, ctrl, volts) ? kIOReturnNotPermitted :
+		    store(reg, value, &back) ? kIOReturnSuccess : kIOReturnIOError;
+	}
+	IOLockUnlock(busLock);
+	if (result != kIOReturnSuccess) {
+		b2l_diag_record("B2L TORCH: the cameras' register 0x%x: 0x%x %s (reads 0x%x)\n", reg, value,
+		    result == kIOReturnNotPermitted ? "is not for it" : "did not take", back);
+	}
+	return result;
 }
 
 /* The clocks of USI10, of PERIC1's GPIO and SYSREG, and of PERIC0's GPIO:
@@ -210,15 +290,15 @@ B2LTorch::look()
 		return false;
 	}
 	const uint32_t ipclk = b2l_torch_ipclk(rd(cmu1, B2L_TORCH_MUX_USI10), rd(cmu1, B2L_TORCH_DIV_USI10));
-	const uint32_t usi = rd(sysreg, B2L_TORCH_USI10_OFF), pins = rd(gpio1, B2L_TORCH_GPP6);
+	const uint32_t usi = rd(sysreg, B2L_TORCH_USI10_OFF), pinsNow = rd(gpio1, B2L_TORCH_GPP6);
 	b2l_diag_record("B2L TORCH BUS: usi10 0x%x (4 is I2C), gpp6 CON 0x%x PUD 0x%x, input clock %u Hz; torch pin gpg2-4 "
-	    "CON %x DAT %u, flash pin gpg3-6 CON %x DAT %u\n", usi, pins, rd(gpio1, B2L_TORCH_GPP6 + 8), ipclk,
+	    "CON %x DAT %u, flash pin gpg3-6 CON %x DAT %u\n", usi, pinsNow, rd(gpio1, B2L_TORCH_GPP6 + 8), ipclk,
 	    (rd(gpio0, B2L_TORCH_GPG2) >> (4 * B2L_TORCH_PIN)) & 0xF, (rd(gpio0, B2L_TORCH_GPG2 + 4) >> B2L_TORCH_PIN) & 1,
 	    (rd(gpio1, B2L_TORCH_GPG3) >> (4 * B2L_TORCH_FLASH_PIN)) & 0xF,
 	    (rd(gpio1, B2L_TORCH_GPG3 + 4) >> B2L_TORCH_FLASH_PIN) & 1);
 	if ((usi & 0x7) != B2L_TORCH_USI_I2C) wr(sysreg, B2L_TORCH_USI10_OFF, B2L_TORCH_USI_I2C);
-	if (!b2l_torch_bus_pins_ok(pins)) wr(gpio1, B2L_TORCH_GPP6, b2l_torch_bus_pins(pins));
-	wr(gpio1, B2L_TORCH_GPP6 + 8, rd(gpio1, B2L_TORCH_GPP6 + 8) & ~0xFFu);     /* no pull: the DT's pin-pud 0 */
+	if (!b2l_torch_bus_pins_ok(pinsNow)) pins(gpio1, B2L_TORCH_GPP6, 0xFFu, b2l_torch_bus_pins(pinsNow));
+	pins(gpio1, B2L_TORCH_GPP6 + 8, 0xFFu, 0);       /* no pull: the DT's pin-pud 0 */
 	__asm__ volatile("dsb sy" ::: "memory");
 
 	uint32_t div, t, t1;
@@ -243,6 +323,9 @@ B2LTorch::look()
 	    get(B2L_TORCH_FLED_CUR1, &now.cur1) && get(B2L_TORCH_FLED_TIME1, &now.time1);
 	b2l_diag_record("B2L TORCH: S2MPB02 ID 0x%x; FLED_CTRL1 0x%x CTRL2 0x%x CUR1 0x%x TIME1 0x%x%s\n", id, now.ctrl1,
 	    now.ctrl2, now.cur1, now.time1, all ? "" : " (not all read)");
+	busUp = all;
+	__asm__ volatile("dmb ish" ::: "memory");
+	if (all) gB2LPowerChip = this;
 	return all;
 }
 
@@ -250,8 +333,8 @@ B2LTorch::look()
 void
 B2LTorch::pin(volatile uint8_t *bank, unsigned number, bool high)
 {
-	wr(bank, 4, b2l_torch_dat(rd(bank, 4), number, high));
-	wr(bank, 0, b2l_torch_con_output(rd(bank, 0), number));
+	pins(bank, 4, 1u << number, b2l_torch_dat(0, number, high));
+	pins(bank, 0, 0xFu << (4 * number), b2l_torch_con_output(0, number));
 }
 
 void
@@ -302,6 +385,19 @@ extern "C" int
 b2l_torch_set(uint32_t permille)
 {
 	return gB2LTorch != NULL ? (int)gB2LTorch->ask(permille) : (int)kIOReturnNotReady;
+}
+
+/* 0: done; anything else: the chip did not answer, or this is not a register of the cameras' */
+extern "C" int
+b2l_s2mpb02_read(uint8_t reg, uint8_t *value)
+{
+	return gB2LPowerChip != NULL ? (int)gB2LPowerChip->cameraRead(reg, value) : (int)kIOReturnNotReady;
+}
+
+extern "C" int
+b2l_s2mpb02_write(uint8_t reg, uint8_t value)
+{
+	return gB2LPowerChip != NULL ? (int)gB2LPowerChip->cameraWrite(reg, value) : (int)kIOReturnNotReady;
 }
 
 void
@@ -390,7 +486,8 @@ B2LTorch::start(IOService *provider)
 	delayS = delayS > 120 ? 120 : delayS;
 	loop = IOWorkLoop::workLoop();
 	timer = IOTimerEventSource::timerEventSource(this, &B2LTorch::fire);
-	if (!loop || !timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
+	busLock = IOLockAlloc();
+	if (!loop || !timer || !busLock || loop->addEventSource(timer) != kIOReturnSuccess) return false;
 	b2l_diag_record("B2L TORCH: b2l_torch=%u: in %u s, %s\n", stage, delayS,
 	    stage >= 3 ? "the bus, the chip, Android's setup, and no light: ready for iOS" :
 	    stage == 2 ? "the bus, the chip, then the rear light for a moment" : "the bus and the chip, read only");

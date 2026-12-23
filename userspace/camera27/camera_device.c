@@ -32,6 +32,11 @@
  * tools/ios27/camera/camera27.c and build.sh (cam.dylib), with the iPhone 11's formats (HAKIOS_CAMERA_N104) and its lines
  * to the console (HAKIOS_CAMERA_CONSOLE); docs/ios27/CAMERA.md.
  *
+ * S10 port, round 144 (the kernel's frames are the S10's own sensors' now, bsd/dev/b2l_camera.c): on iOS 27 the kernel is
+ * asked for frames only once the graph starts a stream (device_request_streams()); the sensor wanted is named before the
+ * first read, so that no other is powered up for nothing; the frames say whether there is a telephoto, and one that fails
+ * gives way to the wide camera instead of ending the picture (worker()).
+ *
  * Everything asked of the device and the streams that is not answered here is said in mediaserverd's
  * log ("hakios: camera: ..."), once per property.
  */
@@ -470,6 +475,28 @@ wanted_sensor(const struct camera *c)
 		return c->fallback;
 	}
 	return c->sensor;
+}
+
+/*
+ * The telephoto for tele_for_zoom(): the frames say which sensors there are (`lenses', the S10's kernel), and it is not asked
+ * for again by a worker it has failed; from a kernel whose frames do not say, the sysctl.
+ */
+static uint32_t
+tele_now(uint32_t lenses, bool failed)
+{
+	if (failed) {
+		return 0;
+	}
+	return lenses == 0 ? tele_state() : (lenses >> HAKIOS_CAMERA_SENSOR_TELE & 1) != 0 ? 2 : 0;
+}
+
+/* the kernel's next frames from the sensor `which' */
+static void
+ask_sensor(int device, uint32_t which)
+{
+	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = which, .b = ~0u };
+
+	(void)write(device, &c, sizeof(c));
 }
 
 struct stream {
@@ -1608,8 +1635,8 @@ worker(void *context)
 	struct isp_stats st;
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
-	uint32_t tuned_for = ~0u, want = wanted_sensor(s->camera), tele = tele_state();
-	bool switched = false, on_tele = tele_for_zoom(s->camera, s->zoom, false, tele);
+	uint32_t tuned_for = ~0u, want = wanted_sensor(s->camera), tele = tele_state(), lenses = 0;
+	bool switched = false, on_tele = tele_for_zoom(s->camera, s->zoom, false, tele), tele_failed = false;
 
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
@@ -1629,33 +1656,43 @@ worker(void *context)
 		return NULL;
 	}
 	isp_init(&isp);
+	ask_sensor(device, want);
 	while (s->running && failures < 5) {
 		ssize_t n;
 
-		tele = tele_state(); /* refresh after a telephoto probe or stream failure */
+		tele = tele_now(lenses, tele_failed); /* refresh after a telephoto probe or stream failure */
 
 		if (buffer == NULL) {
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
+				if (n < 0 && errno == EIO && on_tele) {
+					say("the kernel has no frames of the telephoto: the wide lens's, zoomed");
+					tele_failed = true;
+					on_tele = false;
+					failures = 0;
+					switched = false;
+					ask_sensor(device, wanted_sensor(s->camera));
+					continue;
+				}
 				if (n < 0 && errno == EIO) {
 					say("the kernel's camera has had a fault: no frames");
 					break;
 				}
 				continue;
 			}
+			lenses = head.lenses;
+			tele = tele_now(lenses, tele_failed);
 			on_tele = tele_for_zoom(s->camera, s->zoom, on_tele, tele);
 			want = on_tele ? HAKIOS_CAMERA_SENSOR_TELE : wanted_sensor(s->camera);
 			if (head.sensor != want) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
 				if (!switched) {
-					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = want, .b = ~0u };
-
 					switched = true;
 					say("the kernel's frames are camera %u's: to %u, the %s%s", head.sensor, want, s->camera->name,
 					    want != s->camera->sensor ? " (its own is gone in the kernel: the wide camera's, zoomed, stand in)" :
 					    "");
-					(void)write(device, &c, sizeof(c));
+					ask_sensor(device, want);
 				}
 				continue;
 			}
@@ -1697,6 +1734,11 @@ worker(void *context)
 			continue;
 		}
 		if (n != (ssize_t)bytes) {
+			if (n < 0 && errno == EIO && on_tele) {
+				free(buffer);
+				buffer = NULL;          /* (the header's read finds the same, and has the wide lens back) */
+				continue;
+			}
 			if (n < 0 && errno == EIO) {
 				say("the kernel's camera has had a fault: no more frames");
 				break;
@@ -1705,6 +1747,7 @@ worker(void *context)
 			continue;
 		}
 		failures = 0;
+		lenses = f->lenses;
 		if (tele_for_zoom(s->camera, s->zoom, on_tele, tele) != on_tele) {
 			/* zoomed across 2x: the other lens's frames from the next header on (see above) */
 			say("zoom %.2fx: the back camera to the %s", s->zoom, on_tele ? "wide lens" : "telephoto");
@@ -2192,7 +2235,22 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 	 * streams through here, but it never calls the FigCaptureStream start method, so start the stream's
 	 * frame worker from the reservation. stream_start is idempotent (it no-ops when already running),
 	 * and relinquish does not stop the worker, so the reservation thrash does not tear it down.
+	 *
+	 * On iOS 27 the graph does start its streams (the S10's log: "the graph starts the stream" whenever a program shows the
+	 * camera), and cameracaptured also reserves both at every start of iOS, for nobody: with real sensors that would power
+	 * them up one after the other behind the lock screen. So there the start alone begins the frames; cam_early=1 has the
+	 * reservation do it as before (the exposure settles a moment earlier).
 	 */
+#ifdef HAKIOS_CAMERA_N104
+	static int early = -1;
+
+	if (early < 0) {
+		early = scion_boot_arg_number("cam_early", 0) > 0;
+	}
+	if (!early) {
+		return 0;
+	}
+#endif
 	if (streams != NULL) {
 		CFIndex n = CFArrayGetCount(streams);
 

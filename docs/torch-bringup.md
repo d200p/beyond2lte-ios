@@ -37,7 +37,10 @@ code 12, and Samsung's five user steps at code 10 (200 mA).
 ## Safety
 
 - The S2MPB02 also makes the cameras' supplies. So only `FLED_CTRL1`,
-  `FLED_CTRL2`, `FLED_CUR1` and `FLED_TIME1` (0x12 to 0x15) are ever written.
+  `FLED_CTRL2`, `FLED_CUR1` and `FLED_TIME1` (0x12 to 0x15) are ever written
+  for the light. Since round 144 the [cameras](camera-bringup.md) write their
+  supplies through the same bus, under one lock, and only those
+  (`b2l_s2mpb02_model.h`).
 - Each write is read back. A write that does not read back ends all writing
   for the run.
 - The pins are the SoC's, so a restart turns the LED off.

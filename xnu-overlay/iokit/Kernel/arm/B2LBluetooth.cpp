@@ -61,6 +61,7 @@
 #include <libkern/c++/OSData.h>
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern "C" void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);     /* bsd/dev/b2l_shub.c */
 extern "C" {
 /* S10 port: 1 from the Wi-Fi firmware's download on (osfmk/arm64/b2l_wifi_diag.c); 0 while it has not started. */
 extern volatile int b2l_wifi_dma_live;
@@ -194,12 +195,16 @@ class B2LBluetooth : public IOService {
 		b2l_diag_record("B2L BLUETOOTH: write %s +%#x %#x -> %#x (read back %#x)\n", what, o, before, v, rd(b, o));
 	}
 	static void setPinFunc(const char *what, volatile uint8_t *b, unsigned bank, unsigned pin, uint32_t func) {
-		uint32_t con = rd(b, bank + PIN_CON);
-		wrl(what, b, bank + PIN_CON, (con & ~(0xfu << (pin * 4))) | (func << (pin * 4)));
+		pinBits(what, b, bank + PIN_CON, 0xfu << (pin * 4), func << (pin * 4));
+	}
+	/* Round 144: GPG2 is the torch's and two cameras' too, and a bank has no "set" register: the one lock of all of them. */
+	static void pinBits(const char *what, volatile uint8_t *b, unsigned o, uint32_t mask, uint32_t value) {
+		uint32_t before = rd(b, o);
+		b2l_pins_rmw((volatile uint32_t *)(b + o), mask, value);
+		b2l_diag_record("B2L BLUETOOTH: write %s +%#x %#x: bits %#x to %#x (read back %#x)\n", what, o, before, mask, value, rd(b, o));
 	}
 	static void setPinOut(const char *what, volatile uint8_t *b, unsigned bank, unsigned pin, bool high) {
-		uint32_t dat = rd(b, bank + PIN_DAT);
-		wrl(what, b, bank + PIN_DAT, high ? (dat | (1u << pin)) : (dat & ~(1u << pin)));
+		pinBits(what, b, bank + PIN_DAT, 1u << pin, high ? 1u << pin : 0);
 		setPinFunc(what, b, bank, pin, 1);   /* function 1 = output */
 	}
 	void auditPins(const char *when);
