@@ -35,6 +35,7 @@ pre = r'''
 #include <string.h>
 #include "b2l_wifi_crypto.h"
 #include "b2l_wifi_chanspec.h"
+#include "b2l_wifi_signal_pace.h"
 #include "b2l_wifi_phy_data.h"
 #include "wifi_firmware_fixture.h"
 typedef uintptr_t vm_offset_t;
@@ -80,6 +81,7 @@ static unsigned refused135;              /* round 135: the scenario of a bring-u
  * channel 36 and still there; 2: heard there, gone now (the pass hears nothing, every channel follows) */
 static unsigned on135, on135_asked, on135_listed;
 static unsigned heavy144;       /* round 144: b2l_wifi_light=0 */
+static unsigned signal144;      /* round 144: 0 the signal is not asked (b2l_wifi_signal=0), 1 it is, 2 and the chip does not answer */
 static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     assert(size == 4);
     if (!strcmp(name, "b2l_wifi_defer")) return 0;     /* round 103: the default, 360 s */
@@ -98,6 +100,10 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     if (!strcmp(name, "b2l_wifi_dark_ms")) return 0;   /* round 136: the default, 50 ms (the display is lit here) */
     if (!strcmp(name, "b2l_wifi_light")) {      /* round 144: not given, or 0 (as before it) */
         if (!heavy144) return 0;
+        *(uint32_t *)value = 0; return 1;
+    }
+    if (!strcmp(name, "b2l_wifi_signal")) {
+        if (signal144) return 0;
         *(uint32_t *)value = 0; return 1;
     }
     assert(!strcmp(name, "b2l_wifi_diag")); *(uint32_t *)value = mode; return 1;
@@ -120,9 +126,11 @@ static unsigned thread_starts, thread_fail, threads_released, deferred_s;
 /* Round 144: a link that is served, one thing at a time. 1: nothing moves, what a look costs; 2: frames waiting in
  * en0, what sending them costs; 3: the display off and a frame for everybody each second; 4: the pairwise key
  * renewed, after somebody else's message 1; 5: scans, and the radio down and up, again and again; 6: an access to
- * the chip's rings that fails. */
+ * the chip's rings that fails; 7: how the network is heard, asked and told for a minute and a half. */
 static unsigned r144, step144, reads144, writes144, moves144, tx_db144, pair144, keys144, quick144, mark144, rx_posts144;
 static uint64_t since144;
+static int rssi144;
+static unsigned asked144[3], told144, sent144, failed144, heard144;
 static void delay_for_interval(unsigned n, unsigned unit) {
     if (unit == NSEC_PER_SEC) {
         /* The deferral sleeps before any mapping; it is not part of the probe's time. */
@@ -629,6 +637,15 @@ static void iovar15(uint32_t value) {
         }
     } else if (cmd == 263 && !strcmp(input, "wpaie")) {
         assert(mode >= 23 && length == 28 && !memcmp(input + 6, j23_rsn, 22));
+    } else if (cmd == 127 || cmd == 135 || cmd == 12) {      /* round 144: the signal, the noise, the speed */
+        static const uint8_t none[12];
+        static uint32_t said;
+        assert(r144 == 7 && signal144 && net_up && length == (cmd == 127 ? 12 : 4) && !memcmp(input, none, length));
+        asked144[cmd == 127 ? 0 : cmd == 135 ? 1 : 2]++;
+        said = cmd == 127 ? (uint32_t)rssi144 : cmd == 135 ? (uint32_t)-91 : 866;
+        data = &said; resp = cmd == 127 ? 12 : 4; answer = signal144 == 1;
+        static uint8_t whole[12];
+        memset(whole, 0, sizeof(whole)); memcpy(whole, &said, 4); data = whole;
     } else if (cmd == 86) {                          /* round 115: WLC_SET_PM 0 */
         uint32_t v; memcpy(&v, input, 4);
         assert(mode >= 26 && length == 4 && !v && j23_keys == 2); j26_pm++;
@@ -747,7 +764,10 @@ static void iovar15(uint32_t value) {
         printf("model: unexpected ioctl %u %s in mode %u\n", cmd, iovar_name(cmd, input), mode);
         assert(0);
     }
-    if (!answer) return;
+    if (!answer) {
+        if (cmd == 127) { tcm11[(0x2f0710 - 0x170000) / 4] = w; h2d_seen13 = end; }     /* (taken, and nothing said) */
+        return;
+    }
     tcm11[(0x2f0710 - 0x170000) / 4] = w;
     h2d_seen13 = end;
     assert(nposted15);
@@ -1061,6 +1081,13 @@ static void pass144(void) {
             quick144 = 62;
             ev23(6, 0, 3, 0);
         }
+    } else if (r144 == 7) {
+        /* nothing moves but one frame of the network's a second; after half a minute it is heard less */
+        if (pass == 1) { since144 = now_us; j23_arp = 0; }
+        const unsigned s = (unsigned)((now_us - since144) / 1000000);
+        if (quick144 < s && s <= 97) { quick144 = s; if (s % 2) frame144(0); }
+        rssi144 = s < 30 ? -57 : -70;
+        if (s == 97 && !mark144) { mark144 = 1; ev23(6, 0, 3, 0); }
     } else if (r144 == 4) {
         static const uint8_t kde1[8] = { 0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x01, 0x00 };
         uint8_t plain[24], wrapped[32], kept[32];
@@ -1334,6 +1361,11 @@ void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned s
     sta_joined++;
 }
 void b2l_wifi_sta_left(int error) { assert(mode >= 26 && !net_up && sta_left_n < 4); sta_left_err[sta_left_n++] = error; }
+/* round 144: how the network joined is heard */
+void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames) {
+    assert(mode >= 26 && net_up && r144 == 7 && signal144 == 1 && rssi == rssi144 && noise == -91 && rate == 433000);
+    told144++; sent144 += sent; failed144 += failed; heard144 += heard_frames;
+}
 /* round 144: the radio's thread tells it once, as the last thing, however it ended */
 static unsigned gone144;
 void b2l_wifi_sta_gone(void) { assert(mode >= 26 && !net_up && !gone144++); }
@@ -1877,6 +1909,7 @@ static void reset(unsigned which, unsigned failure) {
     on135_asked = on135_listed = 0;
     plan134_told = plan134_refused_told = plan134_again = plan134_networks = plan134_now_silent = 0;
     gives134 = gives134_asked = deaf134 = 0; plan134_believed = 0;
+    told144 = sent144 = failed144 = heard144 = 0; memset(asked144, 0, sizeof(asked144));
     gone144 = step144 = reads144 = writes144 = moves144 = tx_db144 = pair144 = keys144 = quick144 = mark144 = 0;
     net_wireless_calls = net_wireless_early = mif_raised = 0;
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
@@ -3112,8 +3145,9 @@ int main(void) {
     }
     r134 = 0; home135 = 0;
     /* Round 144: a link that is served, one thing at a time; then the radio restarted three times */
-    for (unsigned c144 = 1; c144 <= 8; c144++) {
-        heavy144 = c144 > 6; r144 = heavy144 ? c144 - 6 : c144;     /* 7, 8: 1 and 2 with b2l_wifi_light=0 */
+    for (unsigned c144 = 1; c144 <= 10; c144++) {
+        heavy144 = c144 == 7 || c144 == 8; r144 = heavy144 ? c144 - 6 : c144 > 8 ? 7 : c144;    /* 7, 8: 1 and 2 with b2l_wifi_light=0 */
+        signal144 = c144 > 8 ? c144 - 8 : 0;
         reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
         firmware_fixture_clm();
         firmware_fixture_join("ModelNet", "model passphrase");
@@ -3132,10 +3166,22 @@ int main(void) {
         if (r144 == 5) assert(j26_downs == 3 && sta_done_n == 11 && nev18 == 4);
         static const char *const what144[] = { "a look at an idle link", "the frames of a pass, one doorbell",
             "the display off, frames for everybody", "the pairwise key renewed on a served link",
-            "the radio restarted three times, no event buffer lost", "a failed ring access, the station side told" };
-        printf("Firmware join, mode 26, round 144: %s%s: passed\n", what144[r144 - 1], heavy144 ? " (b2l_wifi_light=0)" : "");
+            "the radio restarted three times, no event buffer lost", "a failed ring access, the station side told",
+            "how the network is heard, asked every 10 s and told when it changes" };
+        if (r144 == 7) {
+            printf("  the signal asked %u times, the noise %u, the speed %u; told %u times, %u frames heard\n", asked144[0],
+                asked144[1], asked144[2], told144, heard144);
+            if (signal144 == 1)     /* after 5 s, then every 10 s; told at 5 s, when it changed (35 s) and a minute later */
+                assert(asked144[0] >= 10 && asked144[0] <= 11 && told144 == 3 && asked144[1] == 3 && asked144[2] == 3 && heard144 >= 45 &&
+                    heard144 <= 49 && !failed144);
+            else
+                assert(asked144[0] == 1 && !told144 && !asked144[1] && strstr(logs, "it is not asked again on this link\n"));
+            assert(mark144);
+        }
+        printf("Firmware join, mode 26, round 144: %s%s%s: passed\n", what144[r144 - 1], heavy144 ? " (b2l_wifi_light=0)" : "",
+            signal144 == 2 ? " (a chip that does not answer)" : "");
     }
-    r144 = heavy144 = 0; sta_only_join = 0;
+    r144 = heavy144 = signal144 = 0; sta_only_join = 0;
     puts("Firmware join, mode 26: iOS's scan, joins and leave; flow ring 2 deleted and made again between links passed");
 }
 '''

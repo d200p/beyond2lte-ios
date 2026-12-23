@@ -129,6 +129,8 @@ bool     hakios_sta_address(uint8_t *address);
 
 /* ---- the listener: drivers/wifi/hakios.apple80211.c ---- */
 void     hakios_apple80211_event(enum hakios_sta_event event, int status);
+struct b2l_wifi_signal;
+void     hakios_apple80211_signal(const struct b2l_wifi_signal *now);  /* round 144: the network joined, as heard now */
 void     hakios_apple80211_summary(void);                              /* what was asked in this run, to the log */
 #endif
 

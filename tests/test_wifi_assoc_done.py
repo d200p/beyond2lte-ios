@@ -191,6 +191,17 @@ int main(void)
     assert(sent.code == 10 && sent.length == 0);
     hakios_apple80211_event(HAKIOS_STA_LINK, 1);
     assert(sent.code == 4 && sent.length == sizeof(struct apple80211_link_changed));
+    /* round 144: the signal of the network joined, told to iOS 27 alone and kept for whoever asks until the link changes */
+    const struct b2l_wifi_signal heard = { .rssi = -61, .noise = -90, .rate = 866500, .sent = 3, .heard = 9 };
+    const unsigned so_far = events;
+    hakios_apple80211_signal(&heard);
+    assert(events == so_far && signal_now.noise == -90 && signal_now.rate == 866500 && !apple80211_lock.held);
+    asks_as = B2L_ASSOC_DONE_IOS27;
+    hakios_apple80211_signal(&heard);
+    assert(events == so_far + 1 && sent.code == 39 && sent.length == 592 && sent.data[0] == 1 && word(4) == (uint32_t)-61);
+    assert(word(0x6c) == 3 && word(0x74) == 9 && word(0x90) == 866500);
+    hakios_apple80211_event(HAKIOS_STA_LINK, 0);
+    assert(signal_now.rssi == 0 && signal_now.noise == 0 && signal_now.rate == 0);
     puts("wifi join's end, the driver's own code: the event in the asking system's form PASS");
     return 0;
 }
@@ -202,7 +213,7 @@ NET = ROOT / "xnu-overlay/bsd/net"
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     (tmp / "e.c").write_text((NET / "b2l_hakios_sta.h").read_text() + (NET / "b2l_scan_result_time.h").read_text() +
-                             (NET / "b2l_assoc_done.h").read_text() + PRE + EVENT + source + RUN)
+                             (NET / "b2l_assoc_done.h").read_text() + (NET / "b2l_wifi_signal.h").read_text() + PRE + EVENT + source + RUN)
     exe = tmp / "e"
     subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
                     "-Wno-unused-const-variable", "-fsanitize=address,undefined", str(tmp / "e.c"), "-o", str(exe)], check=True)

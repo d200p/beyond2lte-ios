@@ -107,6 +107,7 @@ def test_kernel():
 #include <string.h>
 #include "b2l_wifi_crypto.h"
 #include "b2l_wifi_chanspec.h"
+#include "b2l_wifi_signal_pace.h"
 #include "b2l_wifi_phy_data.h"
 #include "wifi_firmware_fixture.h"
 typedef uintptr_t vm_offset_t;
@@ -154,6 +155,9 @@ void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned s
 }
 void b2l_wifi_sta_left(int error) { (void)error; assert(0); }
 void b2l_wifi_sta_gone(void) { assert(0); }
+void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames) {
+    (void)rssi; (void)noise; (void)rate; (void)sent; (void)failed; (void)heard_frames; assert(0);
+}
 /* round 134: a scan's list of channels, what came of it, a join of ours that gives way: never reached here */
 unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms) {
     (void)chanspecs; (void)most; (void)dwell_ms; assert(0); return 0;
@@ -227,6 +231,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     if ((!strcmp(name, "b2l_wifi_home") || !strcmp(name, "b2l_wifi_slow")) && size == 4) return 0;  /* round 135: not given */
     if (!strcmp(name, "b2l_wifi_dark_ms") && size == 4) return 0;  /* round 136: the default */
     if (!strcmp(name, "b2l_wifi_light") && size == 4) return 0;    /* round 144: likewise */
+    if (!strcmp(name, "b2l_wifi_signal") && size == 4) return 0;
     assert(!strcmp(name, "b2l_wifi_diag") && size == 4);
     if (mode == -1) return 0;
     *(uint32_t *)value = (uint32_t)mode; return 1;

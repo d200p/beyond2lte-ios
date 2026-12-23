@@ -2019,3 +2019,16 @@ none of it seen on the phone yet.
   is told now and refuses at once what iOS asks; before, each scan waited
   20 s and each join 60 s for a thread that was gone. Bringing the chip up a
   second time is not done.
+
+### The bars (round 144)
+
+iOS knew the signal of the moment the network was joined and no other: wifid asks a handful of times at the start and then
+waits for an event, APPLE80211_M_RSSI_CHANGED (39), that never came. So the bars stood still wherever the phone went, and
+symptomsd complained that it was never told.
+
+The radio's thread asks the chip now (WLC_GET_RSSI, and with it WLC_GET_PHY_NOISE and WLC_GET_RATE): every 10 s while nothing
+moves, every 30 s while something does, never with the display off. iOS is told when the signal has moved by 3 dB or a minute
+has gone by, with the frames sent and heard since (`b2l_wifi_signal.h` has the record, `b2l_wifi_signal_pace.h` the pace).
+What is not known stays out. The noise (request 17) and the speed (8) are answered from the same look.
+`b2l_wifi_signal=0`: never asked. In the kernel's log: "apple80211: the signal is …", 60 lines a start at most.
+Not seen on the phone yet. If iOS drops a good network now and did not before, this is the first thing to turn off.

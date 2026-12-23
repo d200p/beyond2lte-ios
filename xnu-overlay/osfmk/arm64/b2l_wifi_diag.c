@@ -82,6 +82,7 @@
 #include <vm/vm_kern_xnu.h>
 #include <arm64/b2l_wifi_crypto.h>
 #include <arm64/b2l_wifi_chanspec.h>
+#include <arm64/b2l_wifi_signal_pace.h>
 
 #define wlog(...) b2l_early_trace("B2L WIFI: " __VA_ARGS__)
 #define WIFI_FIRMWARE_BYTES 1297036u
@@ -174,6 +175,7 @@ extern unsigned b2l_net_waiting(void);          /* round 136 */
  */
 extern int b2l_fb_display_is_off(void);
 static uint32_t wifi_dark_ms = 50;
+static uint32_t wifi_signal_on = 1;     /* round 144: iOS is told how the network is heard; b2l_wifi_signal=0: not */
 /* Round 144: what a look at a served link costs (wifi_ring_view) and one doorbell for a pass's frames; with
  * b2l_wifi_light=0 as before: the whole view, the three rings made coherent, a doorbell for each frame. */
 static uint32_t wifi_light = 1;
@@ -222,6 +224,7 @@ extern void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, 
 extern void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel,
     int rssi);
 extern void b2l_wifi_sta_left(int error);
+extern void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames);
 extern void b2l_wifi_sta_gone(void);            /* round 144: wifi_sta_radio has ended, nobody answers any more */
 /* Round 134 (bsd/net/b2l_wifi_sta.c, b2l_wifi_scan_plan.h): the channels and the time of the scan just taken; what
  * came of a scan with a list (1: once more, on every channel); a join of the station side's own, between its two
@@ -1437,14 +1440,16 @@ wifi_nvram_mac(uint8_t mac[6])
 }
 
 /* S10 port, mode 19: every 20 ms for up to 2 s, until a MSG_TYPE_IOCTL_CMPLT
- * comes after completion `done`; one line only if none came. */
+ * comes after completion `done`; one line only if none came. Round 144: every
+ * millisecond at first for a question asked while en0's frames wait. */
+static int wifi_prompt;
 static int
 wifi_host_wait(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, uint32_t done,
     struct wifi_host_view *last)
 {
     uint64_t deadline;
     for (unsigned i = 0; i < 100; i++) {
-        delay_for_interval(20, NSEC_PER_MSEC);
+        delay_for_interval(wifi_prompt && i < 20 ? 1 : 20, NSEC_PER_MSEC);
         clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
         if (wifi_host_view(regions, info, d2h_mb, last, deadline)) {
             wlog("mode 19: the link/BAR guard was lost while waiting\n");
@@ -3113,6 +3118,49 @@ wifi_lively(unsigned lively, unsigned received, unsigned group, int sent, int da
     return lively ? lively - 1 : 0;
 }
 
+/*
+ * Round 144: how the network joined is heard now (bsd/net/b2l_wifi_signal.h has why, b2l_wifi_signal_pace.h how often). WLC_GET_RSSI, as DHD asks
+ * it for the network joined (a record of 12 bytes, all zero), and when iOS is to be told also the noise
+ * (WLC_GET_PHY_NOISE) and the speed (WLC_GET_RATE, in units of 500 kbit/s). 0: go on, 1: no answer (it is not asked
+ * again on this link), -1: a failed access.
+ */
+struct wifi_signal_state {
+    struct b2l_wifi_signal_pace pace;
+    unsigned off, sent, failed, heard;
+};
+
+static int
+wifi_signal_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, struct wifi_signal_state *s, unsigned sent, unsigned failed, unsigned heard)
+{
+    static const struct { unsigned cmd, bytes; const char *name; } asks[3] = {
+        { 127, 12, "WLC_GET_RSSI" }, { 135, 4, "WLC_GET_PHY_NOISE" }, { 12, 4, "WLC_GET_RATE" },
+    };
+    static const uint8_t zero[12];
+    int32_t got[3] = { 0, 0, 0 };
+    for (unsigned i = 0; i < 3; i++) {
+        const uint8_t *answer = NULL;
+        unsigned bytes = 0;
+        int status = 0, r = wifi_host_repost(regions, info, last, *next, 11);
+        if (r < 0) return -1;
+        *next += (unsigned)r;
+        wifi_prompt = 1;
+        r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, asks[i].cmd, asks[i].name, zero,
+            asks[i].bytes, asks[i].bytes, WIFI_HOST_IOVAR_IN + 0x400u, &answer, &bytes, &status);
+        wifi_prompt = 0;
+        if (r) return r;
+        if (!status && bytes >= 4 && answer) got[i] = (int32_t)wifi_le32(answer);
+        if (i == 0 && !b2l_wifi_signal_tell(&s->pace, wifi_ms(), got[0])) return 0;
+    }
+    const unsigned rate = got[2] > 0 && got[2] < 20000 ? (unsigned)got[2] * 500u : 0;
+    b2l_wifi_sta_signal(got[0], b2l_wifi_signal_real(got[1]) ? got[1] : 0, rate, sent - s->sent, failed - s->failed,
+        heard - s->heard);
+    s->sent = sent;
+    s->failed = failed;
+    s->heard = heard;
+    return 0;
+}
+
 static int
 wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
     unsigned *next, struct wifi_join_state *j, const struct wifi_scan *s)
@@ -3152,6 +3200,7 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
      * because the chip had its fill in flight or because the next slot of the ring was still out. */
     unsigned passes = 0, longest = 0, most = 0, held_window = 0, held_slot = 0, real_start = wifi_ms();
     unsigned dark_looks = 0, dark_group = j->rx_group;          /* round 144 */
+    struct wifi_signal_state signal = { .off = !wifi_sta_mode || !wifi_signal_on, .failed = j->tx_bad, .heard = j->rx_cmplt };
     for (;;) {
         const unsigned began = wifi_ms();
         unsigned pass_sent = 0;
@@ -3198,6 +3247,17 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             if (r) break;
             j->pair_keys++;
             wlog("mode 25: pairwise key renewed by the network (%u so far): status %d\n", j->pair_keys, status);
+        }
+        /* Round 144: never while a key waits for its turn (what a renewed key asks for comes first) */
+        if (!signal.off && !j->ptk_after && !j->ptk_pending &&
+            b2l_wifi_signal_due(&signal.pace, wifi_ms(), lively != 0, b2l_fb_display_is_off())) {
+            r = wifi_signal_look(regions, info, d2h_mb, last, next, &signal, sent, j->tx_bad, j->rx_cmplt);
+            if (r < 0) break;
+            if (r) {
+                wlog("mode 26: the chip did not say how the network is heard; it is not asked again on this link\n");
+                signal.off = 1;
+                r = 0;
+            }
         }
         if (j->deauth || j->link == -1) break;
         if (wifi_sta_mode && b2l_wifi_sta_pending()) {
@@ -5326,6 +5386,7 @@ b2l_wifi_diag_start(void)
     if (!PE_parse_boot_argn("b2l_wifi_home", &wifi_home, sizeof(wifi_home)) || wifi_home != 1) wifi_home = 0;
     if (!PE_parse_boot_argn("b2l_wifi_slow", &wifi_slow, sizeof(wifi_slow)) || wifi_slow != 1) wifi_slow = 0;
     if (PE_parse_boot_argn("b2l_wifi_dark_ms", &wifi_dark_ms, sizeof(wifi_dark_ms)) && wifi_dark_ms > 200) wifi_dark_ms = 200;
+    if (!PE_parse_boot_argn("b2l_wifi_signal", &wifi_signal_on, sizeof(wifi_signal_on)) || wifi_signal_on != 0) wifi_signal_on = 1;
     if (!PE_parse_boot_argn("b2l_wifi_light", &wifi_light, sizeof(wifi_light)) || wifi_light != 0) wifi_light = 1;
     if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 26) {
         wlog("diagnostic disabled; no MMIO access\n");

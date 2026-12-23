@@ -55,6 +55,7 @@
 #include "b2l_assoc_done.h"
 #include "b2l_hakios_sta.h"
 #include "b2l_scan_result_time.h"
+#include "b2l_wifi_signal.h"
 errno_t hakios_apple80211_ioctl(u_long command, void *data);
 #include <sys/sockio.h>
 #include <sys/systm.h>
@@ -247,6 +248,8 @@ static unsigned stamped;                        /* scan results given with the m
 /* Round 133: which system's framework asks (0: not known yet, 26, 27), from the sizes of its requests; the data of
  * the event that ends a join is laid out for it (b2l_assoc_done.h). */
 static unsigned asks_as;
+/* Round 144: what the radio last said of the network joined (rssi 0: nothing yet), b2l_wifi_signal.h */
+static struct b2l_wifi_signal signal_now;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -473,7 +476,28 @@ get(struct apple80211req *request)
 		return ENOMEM;
 	}
 	hakios_sta_state(state);
+	lck_mtx_lock(&apple80211_lock);
+	const int32_t noise = signal_now.noise;
+	const uint32_t rate = signal_now.rate;
+	lck_mtx_unlock(&apple80211_lock);
 	switch (request->req_type) {
+	case 8:                                 /* round 144: the speed of what is sent, Mbit/s, once the radio has said it */
+		if (state->phase != HAKIOS_STA_JOINED || rate == 0) {
+			error = state->phase != HAKIOS_STA_JOINED ? ENXIO : EOPNOTSUPP;
+		} else {
+			request->req_val = (int32_t)(rate / 1000);
+		}
+		break;
+	case 17: {                              /* round 144: the noise, laid out as the signal is (16) */
+		struct {
+			uint32_t version, radios, unit;
+			int32_t each[4], all, each_ext[4], all_ext;
+		} answer = { .version = 1, .radios = 1, .each = { noise }, .all = noise, .each_ext = { noise }, .all_ext = noise };
+
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : noise == 0 ? EOPNOTSUPP :
+		    give(request, &answer, sizeof(answer));
+		break;
+	}
 	case 13:                                /* the state: APPLE80211_S_INIT 0, _SCAN 1, _AUTH 2, _ASSOC 3, _RUN 4 */
 		request->req_val = state->phase == HAKIOS_STA_JOINED ? 4 : state->phase == HAKIOS_STA_JOINING ? 2 :
 		    state->phase == HAKIOS_STA_SCANNING ? 1 : 0;
@@ -752,6 +776,9 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		}
 		break;
 	case HAKIOS_STA_LINK: {
+		lck_mtx_lock(&apple80211_lock);
+		bzero(&signal_now, sizeof(signal_now));
+		lck_mtx_unlock(&apple80211_lock);
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
 		struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
@@ -766,6 +793,32 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
 		break;
 	}
+	}
+}
+
+/* Round 144: how the network joined is heard now (b2l_wifi_sta.c, on the radio's thread). */
+void
+hakios_apple80211_signal(const struct b2l_wifi_signal *now)
+{
+	static unsigned said;
+	uint8_t *data;
+	size_t size = 0;
+
+	lck_mtx_lock(&apple80211_lock);
+	signal_now = *now;
+	const unsigned form = asks_as;
+	lck_mtx_unlock(&apple80211_lock);
+	if (form == B2L_ASSOC_DONE_IOS27 && (data = kalloc_data(B2L_WIFI_SIGNAL_SIZE, Z_WAITOK)) != NULL) {
+		if ((size = b2l_wifi_signal_fill(data, B2L_WIFI_SIGNAL_SIZE, now)) != 0) {
+			post(B2L_WIFI_SIGNAL_EVENT, data, (uint32_t)size);
+		}
+		kfree_data(data, B2L_WIFI_SIGNAL_SIZE);
+	}
+	if (said < 60) {
+		said++;
+		printf("apple80211: the signal is %d dBm, the noise %d, %u Mbit/s; since the last time %u frames sent (%u not "
+		    "taken), %u heard: iOS %s\n", now->rssi, now->noise, now->rate / 1000, now->sent, now->failed, now->heard,
+		    size != 0 ? "told" : "not told");
 	}
 }
 

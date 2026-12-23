@@ -24,6 +24,7 @@
 #include <sys/systm.h>
 #include "b2l_hakios_sta.h"
 #include "b2l_wifi_scan_plan.h"
+#include "b2l_wifi_signal.h"
 
 /* What the driver calls (declared there too, with C's own types). */
 int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
@@ -37,6 +38,7 @@ void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigne
     int rssi, unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len);
 void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi);
 void b2l_wifi_sta_left(int error);
+void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames);
 /* round 134: a scan's channels and time, what came of them, and a join of ours that lets iOS go first */
 unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms);
 int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks);
@@ -661,6 +663,24 @@ b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_l
 	joined_at = mach_absolute_time();
 	lck_mtx_unlock(&b2l_sta_lock);
 	b2l_wifi_sta_done(0);
+}
+
+/* Round 144: how the network joined is heard now, for whoever asks and, through the listener, for iOS. */
+void
+b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames)
+{
+	const struct b2l_wifi_signal now = { .rssi = rssi, .noise = noise, .rate = rate, .sent = sent, .failed = failed,
+		                             .heard = heard_frames };
+
+	lck_mtx_lock(&b2l_sta_lock);
+	const int served = phase == HAKIOS_STA_JOINED;
+	if (served) {
+		joined.rssi = (int16_t)rssi;
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	if (served) {
+		hakios_apple80211_signal(&now);
+	}
 }
 
 /* The link ended: 0 when asked (a leave, another join, power off), else why (the network let us go). */

@@ -147,7 +147,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='b2l-scan-results-') as temporary:
         path, binary = Path(temporary) / 'test.c', Path(temporary) / 'test'
         path.write_text((NET / 'b2l_hakios_sta.h').read_text(encoding='utf-8') +
-                        (NET / 'b2l_scan_result_time.h').read_text(encoding='utf-8') + PRE + source + POST, encoding='utf-8')
+                        (NET / 'b2l_scan_result_time.h').read_text(encoding='utf-8') +
+                        (NET / 'b2l_wifi_signal.h').read_text(encoding='utf-8') + PRE + source + POST, encoding='utf-8')
         subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
                        '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unused-const-variable',
                        '-fsanitize=address,undefined', str(path), '-o', str(binary)], check=True)
