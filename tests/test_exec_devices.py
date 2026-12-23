@@ -5,7 +5,8 @@ Only the exact programs, only once the library is published; bluetoothd also get
 its transport and speed; a caller's own value of a setting stays; no room leaves
 the exec as it was; a failing copy is reported; cameracaptured starting again
 and again loses its library until the next boot, and so does videocodecd, each
-by its own count. audiomxd is given nothing: when it starts again and again the
+by its own count. locationd (round 144) gets the apps' library, only while the
+sensor hub has something to tell it. audiomxd is given nothing: when it starts again and again the
 vibration motor's driver is told, once.
 """
 from pathlib import Path
@@ -39,6 +40,10 @@ static int exec_add_user_string(struct image_params *i, const char *s, int seg, 
 int b2l_bt_tool_is_ready(void) { return bt; }
 int b2l_cam_is_ready(void) { return cam; }
 int b2l_vtenc_is_ready(void) { return vt; }
+static int kbd, tells;
+int b2l_kbd_is_ready(void) { return kbd; }
+int b2l_shub_tells_locationd(void) { return tells; }
+const char b2l_kbd_setting[] = "DYLD_INSERT_LIBRARIES=/usr/lib/b2l-kbd-test.dylib";
 static int audio_restarts;
 void b2l_haptic_audio_restarts(void) { audio_restarts++; }
 const char b2l_bt_tool_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-bluetool-test.dylib";
@@ -140,6 +145,20 @@ int main(void) {
  for (int k = 0; k < 3; k++) { now_s += 11; i = setup(audio, NULL); assert(!b2l_exec_devices(&i, 8) && !added && !audio_restarts); }
  for (int k = 0; k < 9; k++) { now_s += 11; i = setup(audio, NULL); assert(!b2l_exec_devices(&i, 8) && !added && audio_restarts == 1); }
  for (int k = 0; k < 9; k++) { now_s += 1; i = setup("/usr/libexec/audiomxd2", NULL); assert(!b2l_exec_devices(&i, 8) && !added && audio_restarts == 1); }
+ /* locationd (round 144): the library is there and the hub has sensors, both; then that library and nothing else */
+ const char *locd = "/usr/libexec/locationd";
+ i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ kbd = 1; i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ kbd = 0; tells = 1; i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ kbd = 1; now_s += 60;
+ i = setup(locd, "A=1"); assert(!b2l_exec_devices(&i, 8) && added == 1 && i.ip_envc == 2 && has(&i, b2l_kbd_setting) && !has(&i, b2l_vtenc_setting));
+ i = setup("/usr/libexec/locationd2", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ i = setup(locd, "DYLD_INSERT_LIBRARIES=/x.dylib"); now_s += 60; assert(!b2l_exec_devices(&i, 8) && !added);
+ for (int k = 0; k < 6; k++) { now_s += 60; i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ traced = 0;
+ for (int k = 0; k < 3; k++) { now_s += 10; i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ for (int k = 0; k < 20; k++) { now_s += 10; i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
+ assert(traced == 1);
  puts("exec devices tests passed");
  return 0;
 }

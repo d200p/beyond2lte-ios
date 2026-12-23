@@ -23,6 +23,7 @@ static unsigned checks, failures;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { if (failures++ < 25) { printf("FAIL line %d: ", __LINE__); \
 	printf(__VA_ARGS__); printf("\n"); } } } while (0)
 #include "hakios.bcm_shub.h"
+#include "b2l_hub_supply.h"
 
 static const char *scene;
 #define SCENE(name) (strcmp(scene, name) == 0)
@@ -30,6 +31,8 @@ static uint64_t now;                    /* ns */
 static void passes(uint64_t ns);
 uint64_t k_now(void) { passes(200); return now; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
+#define SYSCTL_INT(parent, nbr, name, access, ptr, val, descr) static int *const sysctl_##name = (ptr)
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *at) { *at = now + (uint64_t)n * scale; }
 static void delay(int us) { passes((uint64_t)us * 1000); }
 static void IOSleep(unsigned ms) { passes((uint64_t)ms * 1000000); }
@@ -197,7 +200,7 @@ static struct {
 	unsigned sent[SSP_SENSORS];
 	int g[3];                                       /* gravity, in the hub's counts and sign */
 	bool asleep, silent, fell;
-	uint64_t clock;
+	uint64_t clock, clock_at;                       /* the time it was told, and when */
 	unsigned owed_acks, acks;
 } hub;
 static uint8_t settings[256][32]; static unsigned settings_seen[256];
@@ -251,7 +254,7 @@ static void setting(uint8_t cmd, const uint8_t *d, unsigned n)
 		uint64_t t = 0;
 		for (int i = 7; i >= 0; i--) t = t << 8 | d[i];
 		CHECK(t <= now && now - t < 100000000ull, "the time sent is %llu, now %llu", (unsigned long long)t, (unsigned long long)now);
-		hub.clock = t;
+		hub.clock = t; hub.clock_at = now;
 	}
 }
 static void ssp_in(const uint8_t *d, unsigned n)
@@ -360,6 +363,22 @@ static void hub_hears(const uint8_t *p, unsigned n)
 	}
 }
 static struct { bool on; unsigned at, len, avail, take; uint8_t cmd, in[2100]; } tr;
+/* the PMIC, by b2l_hub_supply(): the rail is what the scene's boot left. A hub without it says nothing. */
+static uint8_t rail = 0xEC; static unsigned rail_asks, rail_writes;
+static bool powered(void) { return (rail & 0xC0) != 0; }
+static int b2l_hub_supply(int apply, uint8_t *was, uint8_t *is)
+{
+	rail_asks++;
+	CHECK((gpg0_dat & 4) == 0 && (gpg4_dat & 2) == 0 && !lock_held, "the supply looked at with the chip let go");
+	*was = *is = rail;
+	if (SCENE("pmic-silent")) { *was = *is = 0; return B2L_HUB_SUPPLY_FAILED; }
+	if (powered()) return B2L_HUB_SUPPLY_ON;
+	if (!apply) return B2L_HUB_SUPPLY_OFF;
+	if (SCENE("rail-late") && rail_asks < 4) return B2L_HUB_SUPPLY_FAILED;
+	rail_writes++;
+	*is = rail = 0xEC;
+	return B2L_HUB_SUPPLY_SWITCHED;
+}
 static void nstdby(bool high)
 {
 	if (high == hub.on) return;
@@ -370,7 +389,7 @@ static void nstdby(bool high)
 	memcpy(hub.g, g, sizeof(g));
 	hub.starts = starts;
 	hub.on = true; hub.since = now; hub.tx_seq = 7; hub.tx_rel = 3; hub.rx_rel = 90;
-	hub.silent = SCENE("mute");
+	hub.silent = SCENE("mute") || !powered();
 	memset(got, 0, sizeof(got)); got_records = 0;
 }
 static bool hub_wants(void) { return hub.on && !hub.silent && hub.nout > 0 && now - hub.since > 1000000; }
@@ -423,6 +442,7 @@ static uint8_t slave_byte(uint8_t out)
 	CHECK(out == 0, "the write's tail");
 	return i == 3 + tr.len ? (uint8_t)tr.take : (uint8_t)(tr.take >> 8);
 }
+static uint8_t near = 1; static uint64_t clock_jumps;
 static void put16(uint8_t *p, int v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void sample(int s)
 {
@@ -435,9 +455,13 @@ static void sample(int s)
 	else if (s == SSP_MAG) { put16(d, 1000); put16(d + 2, -2000); put16(d + 4, 300); d[6] = 3; }
 	else if (s == SSP_PRESSURE) { shub_put32(d, 1013 * 4096); put16(d + 4, 2500); }
 	else if (s == SSP_LIGHT) { shub_put32(d, 120 + (hub.sent[s] / 5) * 500); shub_put32(d + 4, 4000); }
-	else if (s == SSP_PROXIMITY) { d[0] = 1; put16(d + 1, 300); }
+	else if (s == SSP_PROXIMITY) { d[0] = near; put16(d + 1, 300); }
 	n += ssp_sample_size[s];
-	memset(f + n, 0x11, 8); n += 8;
+	{       /* the hub's own time of the sample; after the second setting its clock is made to jump, and later to rave */
+		uint64_t t = SCENE("no-times") ? 0x1111111111111111ull : hub.clock + (now - hub.clock_at);
+		if (clock_jumps) t -= clock_jumps;
+		for (int i = 0; i < 8; i++) f[n++] = (uint8_t)(t >> (8 * i));
+	}
 	if (hub.sent[s] == 3 && s == SSP_ACCEL) { f[n++] = SSP_REC_BIG_COLLECT; f[n++] = 1; f[n++] = 1; memset(f + n, 0xB0, 17); n += 17; }
 	if (hub.sent[s] == 5 && s == SSP_ACCEL) { f[n++] = 0x99; f[n++] = 1; }           /* a record nobody knows */
 	hub.sent[s]++;
@@ -451,7 +475,7 @@ static bool in_step;
 static void passes(uint64_t ns)
 {
 	const uint64_t end = now + ns;
-	if (now > 1500 * NSEC_PER_SEC) {
+	if (now > (SCENE("falls-often") ? 9000 : 1700) * NSEC_PER_SEC) {
 		printf("%s: it never ends\n", scene);
 		exit(1);
 	}
@@ -478,18 +502,22 @@ static void b2l_sha256(const void *p, size_t n, uint8_t out[32])
 	for (int i = 0; i < 32; i++) { h = h * 1103515245u + 12345; out[i] = (uint8_t)(h >> 16); }
 }
 static uint32_t published; static unsigned publishes;
-static struct { unsigned n; int32_t v[3]; uint64_t at, gap; } ev[6];
+static struct { unsigned n, uneven; int32_t v[3]; uint64_t at, gap; } ev[6];
+static uint64_t even_gap;               /* the gyroscope's period, when its events' times are looked at */
 static void b2l_hid_sensors_publish(uint32_t mask) { publishes++; published = mask; }
 static void b2l_hid_sensor(int s, uint64_t t, const int32_t v[3])
 {
 	CHECK(s >= 0 && s < 6 && (published & (1u << s)), "an event of a sensor iOS was not given (%d)", s);
 	CHECK(t <= now, "an event of the future");
+	CHECK(t > ev[s].at, "sensor %d: a time that does not go on", s);
+	if (s == 1 && even_gap && (t - ev[1].at + 1000000 < even_gap || t - ev[1].at > even_gap + 1000000)) ev[1].uneven++;
 	ev[s].n++; memcpy(ev[s].v, v, 12); ev[s].gap = t - ev[s].at; ev[s].at = t;
 }
-static int arg_shub = -1, arg_hid = -1, arg_turn = -1;
+static int arg_shub = -1, arg_hid = -1, arg_turn = -1, arg_ldo = -1, arg_motion = -1;
 int PE_parse_boot_argn(const char *name, void *value, int size)
 {
-	const int v = strcmp(name, "b2l_shub") == 0 ? arg_shub : strcmp(name, "b2l_shub_hid") == 0 ? arg_hid : strcmp(name, "b2l_shub_turn") == 0 ? arg_turn : -1;
+	const int v = strcmp(name, "b2l_shub") == 0 ? arg_shub : strcmp(name, "b2l_shub_hid") == 0 ? arg_hid : strcmp(name, "b2l_shub_turn") == 0 ? arg_turn :
+	    strcmp(name, "b2l_shub_ldo") == 0 ? arg_ldo : strcmp(name, "b2l_motion") == 0 ? arg_motion : -1;
 	CHECK(size == 4, "an argument of %d bytes", size);
 	if (v >= 0) memcpy(value, &v, 4);
 	return v >= 0;
@@ -563,10 +591,12 @@ static void steps(void)
 	if (thread_body == NULL) return;
 	switch (step++) {
 	case 0:                                                 /* 39 s: the hub has not been touched */
+		CHECK(*sysctl_b2l_sensors == (SCENE("swap") ? 0x10f : 0x30f), "iOS is told late: %x", *sysctl_b2l_sensors);
 		CHECK(NOW_MS >= 39000 && !hub.on && bus_uses == 0 && maps == 0, "the hub before its time");
 		AFTER(20000);
 	case 1:                                                 /* ready, nobody listens: the accelerometer alone, for the orientation */
-		CHECK(hub.app && publishes == 1 && published == (SCENE("no-mag") ? 0xbu : 0xfu), "published %x (%u times)", published, publishes);
+		CHECK(hub.app && publishes == 1 && published == (SCENE("no-mag") ? 0x2bu : 0x2fu) && *sysctl_b2l_sensors == (SCENE("no-mag") ? 0x30b : SCENE("swap") ? 0x10f : 0x30f) &&
+		    b2l_shub_tells_locationd() == !SCENE("swap"), "published %x (%u times)", published, publishes);
 		CHECK(PERIOD(SSP_ACCEL) == 60 && !PERIOD(SSP_GYRO) && !PERIOD(SSP_MAG) && !PERIOD(SSP_PRESSURE) && !PERIOD(SSP_PROXIMITY) && PERIOD(SSP_LIGHT) == 1000,
 		    "rates %u %u %u %u %u %u", PERIOD(SSP_ACCEL), PERIOD(SSP_GYRO), PERIOD(SSP_MAG), PERIOD(SSP_PRESSURE), PERIOD(SSP_PROXIMITY), PERIOD(SSP_LIGHT));
 		CHECK(!ev[0].n && !ev[1].n && !ev[2].n && !ev[3].n, "events nobody asked for");
@@ -602,7 +632,8 @@ static void steps(void)
 		CHECK(SCENE("no-mag") ? ev[2].n == 0 : ev[2].n > 150 && NEAR_(ev[2].v[0], 983040, 3000), "the magnetometer: %u events, %d", ev[2].n, ev[2].v[0]);
 		CHECK(ev[3].n >= 2 && ev[3].n <= 5 && NEAR_(ev[3].v[0], 6638797, 700), "the barometer: %u events, %d", ev[3].n, ev[3].v[0]);
 		CHECK(ev[0].gap < 40000000, "%llu us between two events", (unsigned long long)ev[0].gap / 1000);
-		CHECK(ev[4].n == 0 && ev[5].n == 0, "light or proximity given to iOS");
+		CHECK(ev[4].n == 0 && ev[5].n == 0 && !PERIOD(SSP_PROXIMITY), "light given to iOS, or the proximity's lamp lit unasked");
+		CHECK(strstr(lines, "us before ours") != NULL && (SCENE("no-mag") || strstr(lines, "field: ") != NULL), "the times' and the field's lines");
 		b2l_shub_interval(B2L_SENSOR_GYRO, 0); b2l_shub_interval(B2L_SENSOR_COMPASS, 0);
 		b2l_shub_screen(0);
 		AFTER(1500);
@@ -626,12 +657,64 @@ static void steps(void)
 	case 15:
 		CHECK(!hub.asleep && PERIOD(SSP_ACCEL) == 60, "light again: %u", PERIOD(SSP_ACCEL));
 		AFTER(130000);
-	case 16:
+	case 16:                                                /* a call: the lamp, the ear, the screen dark by it, and back */
+		CHECK(!PERIOD(SSP_PROXIMITY) && ev[5].n == 0, "the lamp before a call");
+		near = 0;
+		b2l_shub_interval(B2L_SENSOR_PROXIMITY, 200000);
+		AFTER(1500);
+	case 17:
+		CHECK(PERIOD(SSP_PROXIMITY) == 200 && ev[5].n == 1 && ev[5].v[0] == 0, "asked: %u ms, %u events", PERIOD(SSP_PROXIMITY), ev[5].n);
+		near = 1;
+		AFTER(1500);
+	case 18:
+		CHECK(ev[5].n == 2 && ev[5].v[0] == 0x40, "near: %u events, %x", ev[5].n, ev[5].v[0]);
+		b2l_shub_screen(0);
+		AFTER(6000);
+	case 19:
+		CHECK(!hub.asleep && PERIOD(SSP_PROXIMITY) == 200 && !PERIOD(SSP_LIGHT), "at the ear, the screen dark: asleep %d, %u ms", hub.asleep, PERIOD(SSP_PROXIMITY));
+		near = 0;
+		AFTER(1500);
+	case 20:
+		CHECK(ev[5].n == 3 && ev[5].v[0] == 0, "the ear gone is not told in the dark: %u events", ev[5].n);
+		near = 1;
+		AFTER(1500);
+	case 21:
+		CHECK(ev[5].n == 4 && ev[5].v[0] == 0x40, "near again");
+		b2l_shub_interval(B2L_SENSOR_PROXIMITY, 0);        /* the call ends with the phone at the ear */
+		AFTER(1500);
+	case 22:
+		CHECK(!PERIOD(SSP_PROXIMITY) && ev[5].n == 5 && ev[5].v[0] == 0, "the lamp out: %u ms, %u events, the last %x", PERIOD(SSP_PROXIMITY), ev[5].n, ev[5].v[0]);
+		CHECK(hub.asleep, "the dark after the call");
+		b2l_shub_screen(1);
+		b2l_shub_interval(B2L_SENSOR_GYRO, 10000);
+		AFTER(2000);
+	case 23:                                                /* the gyroscope's times are the hub's, not those of the reading */
+		CHECK(!hub.asleep && PERIOD(SSP_GYRO) == 10, "back");
+		even_gap = SCENE("no-times") ? 0 : 10000000; ev[1].uneven = 0; seen[1] = ev[1].n;
+		AFTER(5000);
+	case 24:
+		CHECK(ev[1].n - seen[1] > 400 && ev[1].uneven <= 3, "%u events, %u of them out of step", ev[1].n - seen[1], ev[1].uneven);
+		even_gap = 0; seen[1] = ev[1].n;
+		clock_jumps = 30000000;                         /* the hub's clock goes back, further than two samples */
+		AFTER(3000);
+	case 25:
+		CHECK(ev[1].n - seen[1] > 250, "%u events after the hub's clock went back", ev[1].n - seen[1]);
+		clock_jumps = 900000000; seen[1] = ev[1].n;     /* and is no use at all */
+		AFTER(3000);
+	case 26:
+		CHECK(ev[1].n - seen[1] > 250, "%u events with a clock that raves", ev[1].n - seen[1]);
+		clock_jumps = 0;
+		b2l_shub_interval(B2L_SENSOR_GYRO, 0);
+		b2l_shub_interval(B2L_SENSOR_PROXIMITY, 200000);
+		AFTER(2000);
+	case 27:
+		CHECK(ev[5].v[0] == 0x40 && ev[5].n == 6, "near, before the end");
 		CHECK(settings_seen[0xA7] >= 3 && now - hub.clock < 70000000000ull, "the time is not sent again");
 		if (SCENE("silence")) hub.silent = true;
 		if (SCENE("exception")) { out_rpc(SHUB_RPC_EXCEPTION, (const uint8_t *)"\1", 1, true); }
 		AFTER(20000);
-	case 17:
+	case 28:
+		if (SCENE("silence") || SCENE("exception")) CHECK(ev[5].n == 8 && ev[5].v[0] == 0x40, "a hub that fell leaves the ear where it was: %u events", ev[5].n);
 		CHECK(hub.starts == (SCENE("silence") || SCENE("exception") ? 2u : 1u), "started %u times", hub.starts);
 		CHECK(publishes == 1, "the services made again");
 		CHECK(PERIOD(SSP_ACCEL) == 60 && hub.owed_acks == 0 && hub.acks > 0, "running at the end; %u packets not acknowledged", hub.owed_acks);
@@ -641,6 +724,8 @@ static void steps(void)
 		AFTER(5000);
 	default:
 		if (SCENE("falls-silent")) hub.silent = true;
+		if (SCENE("falls-often") && step > 1001) { if (step > 1006) b2l_shub_quiesce(); else hub.silent = true; }
+		if (SCENE("falls-often")) { AFTER(700000); }
 		AFTER(60000);
 	}
 }
@@ -678,9 +763,12 @@ int main(int argc, char **argv)
 		b2l_sha256(program, program_bytes, slot->sha256);
 	}
 	if (SCENE("damaged")) slot->data[5000] ^= 1;
-	if (SCENE("swap")) arg_turn = 1;
+	if (SCENE("swap")) arg_turn = 1, arg_motion = 1;
+	if (SCENE("light")) arg_motion = 0;
 	if (SCENE("off")) arg_shub = 0;
 	if (SCENE("light")) arg_hid = 0x3f;
+	if (SCENE("cold") || SCENE("rail-late")) rail = 0x2C;
+	if (SCENE("cold-left")) rail = 0x2C, arg_ldo = 0;
 	if (SCENE("tried-once") || SCENE("tried-twice")) {
 		uint8_t d[32];
 		b2l_sha256(version, strlen(version), d);
@@ -690,6 +778,7 @@ int main(int argc, char **argv)
 	next_step = 39000000000ull;
 	b2l_shub_init();
 	if (SCENE("off") || SCENE("empty")) {
+		CHECK(*sysctl_b2l_sensors == 0 && !b2l_shub_tells_locationd(), "sensors without a hub");
 		CHECK(!thread_body && !device && !maps && file_bytes < 0, "something of the hub's without its program");
 		b2l_shub_screen(0); b2l_shub_quiesce();
 		CHECK(!maps && !bus_uses, "something touched");
@@ -697,38 +786,49 @@ int main(int argc, char **argv)
 	}
 	CHECK(thread_body && device && strcmp(node, "hakios-orientation") == 0, "the device and the thread");
 	CHECK(device->d_open(0, 0, 0, NULL) == 0 && turned() == 0, "an orientation before the hub");
-	const bool walks = SCENE("whole") || SCENE("swap") || SCENE("silence") || SCENE("exception") || SCENE("no-mag") || SCENE("stuck-lock");
+	const bool walks = SCENE("whole") || SCENE("swap") || SCENE("silence") || SCENE("exception") || SCENE("no-mag") || SCENE("stuck-lock") || SCENE("no-times");
 	if (!walks) step = 1000, next_step = 180000000000ull;
 	if (!walks) {
 		/* one look each */
 		static uint64_t stop_at;
-		stop_at = SCENE("light") || SCENE("tried-once") || SCENE("other-kernel") ? 60000 : 0;
-		if (stop_at) { step = 17; next_step = stop_at * 1000000; hub.starts = 0; }
+		stop_at = SCENE("light") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("cold") || SCENE("pmic-silent") ? 60000 : SCENE("rail-late") ? 200000 : 0;
+		if (stop_at) { step = 28; next_step = stop_at * 1000000; hub.starts = 0; }
 	}
 	thread_body(NULL, 0);
 	CHECK(thread_ended, "the thread goes on");
+	CHECK(*sysctl_b2l_sensors == 0 && !b2l_shub_tells_locationd(), "iOS is told of sensors nobody runs");
 	if (walks) {
-		CHECK(step >= 18, "the scene ended at step %u", step);
+		CHECK(step >= 29, "the scene ended at step %u", step);
 		CHECK(bus_uses == uses_then || bus_uses - uses_then < 60, "the bus used %llu times after the phone went off", (unsigned long long)(bus_uses - uses_then));
 		CHECK(reliable_seen > made_records && dropped_acks > 5 && reliable_twice > 2 && partial > 2, "the hub's bad moments: %u %u %u %u", reliable_seen, dropped_acks, reliable_twice, partial);
 		CHECK(got_records == made_records, "%u writes of %u", got_records, made_records);
 		CHECK(strstr(lines, "light: 120 lux, 4000 K") && strstr(lines, "at AOR 0123"), "the light's lines");
 		CHECK(strstr(lines, "is not understood from byte") != NULL, "the record nobody knows is not said");
 	} else if (SCENE("light")) {
-		CHECK(published == 0x3f && ev[4].n > 10 && ev[4].v[1] == 4000 && ev[5].n == 1 && ev[5].v[0] != 0, "light and proximity given: %x, %u %u events", published, ev[4].n, ev[5].n);
+		CHECK(published == 0x3f && ev[4].n > 10 && ev[4].v[1] == 4000 && ev[5].n == 0, "light given, proximity not asked: %x, %u %u events", published, ev[4].n, ev[5].n);
 	} else if (SCENE("tried-once")) {
 		CHECK(history[0] == 'T' && history[1] == 'D', "the marks %s", history);
 	} else if (SCENE("other-kernel")) {
 		CHECK(history[0] == 'S', "another kernel's mark stops this one");
 	} else if (SCENE("tried-twice") || SCENE("damaged")) {
 		CHECK(!maps && !bus_uses && !hub.on && nhistory == 0, "the hub touched");
+	} else if (SCENE("cold")) {
+		CHECK(rail == 0xEC && rail_writes == 1 && rail_asks == 1 && strstr(lines, "supply: LDO21 2c, off: switched on at 1.8 V (ec)"), "the supply: %02x, %u writes", rail, rail_writes);
+	} else if (SCENE("pmic-silent")) {
+		CHECK(rail_writes == 0 && strstr(lines, "the PMIC does not answer"), "a PMIC that says nothing");
+	} else if (SCENE("rail-late")) {
+		CHECK(rail_writes == 1 && rail_asks == 4 && publishes == 1 && strstr(lines, "tried again (1 of 3)"), "the supply after a rest: %u asks", rail_asks);
+	} else if (SCENE("falls-often")) {
+		CHECK(!strstr(lines, "left in standby") && hub.starts >= 6 && publishes == 1, "good hours are not counted: %u starts", hub.starts);
 	} else if (SCENE("gate-shut")) {
 		CHECK(!bus_uses && !hub.on && history[1] == 'D', "the bus without its clocks");
-	} else if (SCENE("mute") || SCENE("not-sensors") || SCENE("bus-stuck") || SCENE("falls-silent")) {
+	} else if (SCENE("cold-left") || SCENE("mute") || SCENE("not-sensors") || SCENE("bus-stuck") || SCENE("falls-silent")) {
 		CHECK(!hub.on && (gpg0_dat & 4) == 0 && (gpg4_dat & 2) == 0, "a hub that does not work is left on");
 		CHECK(publishes == (SCENE("falls-silent") ? 1u : 0u) || SCENE("bus-stuck"), "services of a hub that does not work");
 		CHECK(history[nhistory - 1] == 'D', "the marks %s", history);
 		CHECK(strstr(lines, "left in standby") != NULL, "not said");
+		if (!SCENE("bus-stuck")) CHECK(strstr(lines, "tried again (3 of 3)") && strstr(lines, "no sensors until the next boot") && rail_asks == 12, "%u starts", rail_asks);
+		if (SCENE("cold-left")) CHECK(rail == 0x2C && strstr(lines, "left so (b2l_shub_ldo=0)"), "the supply switched against the argument");
 	} else CHECK(false, "no such scene: %s", scene);
 done:
 	CHECK(foreign_bits == 0 && !lock_held && !mutex_held && !file_open, "left behind");

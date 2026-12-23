@@ -13,6 +13,10 @@
  * - cameracaptured: the camera library (userspace/camera27).
  * - videocodecd (round 130): the library that registers iOS's software HEVC
  *   encoder (userspace/b2l-vtenc.c); b2l_vtenc=0 publishes none.
+ * - locationd (round 144): the library of the apps (userspace/b2l-kbd.c), which
+ *   does nothing there but say which motion sensors the phone has
+ *   (userspace/b2l-motion.h); only while the sensor hub's driver has them
+ *   (bsd/dev/b2l_shub.c, b2l_motion=).
  * Only once the library is published (b2l_userspace_seed.h); a caller's own
  * value of a setting stays; no room leaves the exec as it was.
  * Boot arguments b2l_bt_ios=0 and b2l_cam_ios=0 publish nothing, and nothing
@@ -20,7 +24,7 @@
  * cameracaptured ran without a library before round 126: when it starts four
  * times in a row within 30 s of each other with the library, the library is
  * left out until the next boot (b2l_device_guard_allows). videocodecd, which
- * decodes every video of the phone, has the same guard, of its own.
+ * decodes every video of the phone, has the same guard, of its own; so has locationd.
  * audiomxd (round 136) is given nothing here, only counted by the same guard: iOS's
  * haptic server lives in it, and when it keeps starting again the kernel stops
  * telling iOS of a vibration motor (bsd/dev/b2l_haptic.c), so that the phone
@@ -34,6 +38,9 @@ extern int b2l_cam_is_ready(void);
 extern const char b2l_cam_setting[];
 extern int b2l_vtenc_is_ready(void);
 extern const char b2l_vtenc_setting[];
+extern int b2l_kbd_is_ready(void);
+extern const char b2l_kbd_setting[];
+extern int b2l_shub_tells_locationd(void);
 extern void b2l_haptic_audio_restarts(void);
 #define B2L_BT_TRANSPORT "BT_HCI_TRANSPORT=H4:POSIX:com.b2l.bluetooth,115200"
 #define B2L_BT_BAUDRATE  "BT_BAUDRATE=115200"
@@ -115,6 +122,17 @@ b2l_exec_devices(struct image_params *imgp, int pointer_size)
 			return 0;
 		}
 		error = b2l_exec_devices_add(imgp, pointer_size, b2l_vtenc_setting);
+	} else if (which == B2L_DEVICE_LOCATION) {
+		static struct b2l_device_guard guard;
+		if (!b2l_kbd_is_ready() || !b2l_shub_tells_locationd()) return 0;
+		if (!b2l_device_guard_allows(&guard, b2l_exec_devices_seconds())) {
+			if (guard.off == 1) {
+				guard.off = 2;
+				b2l_early_trace("B2L DEVICES: %s keeps starting again: no library until the next boot\n", path);
+			}
+			return 0;
+		}
+		error = b2l_exec_devices_add(imgp, pointer_size, b2l_kbd_setting);
 	} else {
 		return 0;
 	}

@@ -14,7 +14,8 @@
  * facts in Samsung's kernel for it, in its device tree and on the phone itself:
  *   - the bus (USI16, spi@10970000, in PERIC1), its clocks and all the pins; the clock is the 26 MHz oscillator, so the
  *     wire runs at 6.5 MHz whatever CMU_TOP does (Samsung: up to 25);
- *   - no supply is switched: LDO21, the hub's, is always on; the chip is held in standby and let go instead;
+ *   - the supply, LDO21 of the PMIC, is looked at before every start and switched on when nobody has (round 144: after a
+ *     real power-on it is off; ssp/b2l_hub_supply.h); between two starts the chip is only held in standby;
  *   - what the hub is told of the board: positions, thermistor, the magnetometer's matrix;
  *   - the sizes of the samples (ssp/hakios.bcm_shub.h).
  * And of this tree: sensors run only while somebody listens, slower or not at all with the screen dark; the phone's
@@ -25,10 +26,13 @@
  * A pin bank has no "set" register, and two of the hub's banks are other drivers' too (the amplifiers' bus on GPH0, the
  * Wi-Fi chip's power on GPG0): every change of a shared bank goes through b2l_pins_rmw() here.
  *
- * Boot arguments: b2l_shub=0 leaves the hub alone; b2l_shub_hid= the sensors iOS is given (1 accelerometer, 2 gyroscope,
- * 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity; 0xf by itself: the light sensor sits under the panel and what
- * it reads of the panel's own light is only logged for now, the proximity sensor's lamp is seen through it);
- * b2l_shub_turn=1 swaps the two landscapes, =2 leaves the orientation out. Log lines start with "B2L SHUB:".
+ * Boot arguments: b2l_shub=0 leaves the hub alone; b2l_shub_ldo=0 only looks at its supply; b2l_shub_hid= the sensors iOS
+ * is given (1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity; 0x2f by itself: what
+ * the light sensor reads under the panel is only logged for now; the proximity sensor's lamp is lit only while iOS wants
+ * it active); b2l_shub_turn=1 swaps the two landscapes, =2 leaves the orientation out. Log lines start with "B2L SHUB:".
+ * b2l_motion= who is told that iOS's motion frameworks have sensors here (1 the apps, 2 locationd, 3 by itself): the
+ * library in the apps (userspace/b2l-motion.h) reads the sysctl kern.b2l_sensors, the sensors in bits 0 to 3 and this
+ * argument in bits 8 and 9; it is 0 without a hub that runs.
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -48,6 +52,7 @@
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -56,6 +61,7 @@
 #include "mfc/b2l_mfc_mark.h"
 #include "ssp/b2l_shub_model.h"
 #include "ssp/b2l_shub_slot.h"
+#include "ssp/b2l_hub_supply.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void delay(int usec);
@@ -64,6 +70,8 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 /* iokit/Kernel/arm/hid/B2LHIDSensors.h: the services made (bits by B2L_SENSOR_*), and one event of one of them */
 extern void b2l_hid_sensors_publish(uint32_t mask);
 extern void b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3]);
+/* iokit/Kernel/arm/B2LMali.cpp, which has the PMIC's channel: b2l_hub_supply.h's answers; `was` and `is` the register */
+extern int b2l_hub_supply(int apply, uint8_t *was, uint8_t *is);
 
 void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
 void b2l_shub_init(void);
@@ -71,6 +79,7 @@ void b2l_shub_screen(int on);
 void b2l_shub_panel(uint32_t aor);
 void b2l_shub_interval(int sensor, uint32_t interval_us);
 void b2l_shub_quiesce(void);
+int b2l_shub_tells_locationd(void);
 
 #define say(...)                b2l_diag_record("B2L SHUB: " __VA_ARGS__)
 
@@ -159,22 +168,30 @@ static const uint8_t mag_matrix[27] = {
 #define ACK_EVERY               100
 #define WAKE_SETTLE_MS          2000            /* the screen dark this long before the hub hears of it */
 #define SILENT_MS               5000            /* an accelerometer that is on and says nothing this long: start again */
-#define STARTS_MOST             3
+#define STARTS_MOST             3               /* in a row; then a rest */
+#define REST_MS                 60000
+#define RESTS_MOST              3
+#define RAN_WELL_MS             600000          /* a hub that ran this long has all its starts again */
+#define SUPPLY_MS               50              /* the rail's rise, and the chip's own start */
 #define TRY_LASTS_MS            5000            /* the mark on the disk becomes "done" after this much running */
 #define TEXTS_SAID              24
-#define LIGHTS_SAID             40
+#define LIGHTS_SAID             60
+#define LIGHTS_READ             3600            /* one a second with the screen lit: an hour, a window or a street among it */
 #define TURNS_SAID              24
+#define FIELDS_SAID             12
 
 /* Filled by the script; volatile, because a compiler sees only zeros here. */
 __attribute__((used, aligned(16)))
 volatile struct b2l_shub_slot b2l_shub_slot_image = { B2L_SHUB_SLOT_MAGIC_INIT, 0, 0, { 0 }, { 0 } };
 
 static vm_offset_t cmu, usi, spi, gpio1, gpio0, alive;
-static uint32_t given = B2L_SENSORS_DEFAULT, turning;
+static uint32_t given = B2L_SENSORS_DEFAULT, turning, supply = 1;
+static uint32_t motion = 3;                             /* b2l_motion= */
+static int sensors_told;                                /* kern.b2l_sensors */
 static volatile uint32_t interval_us[B2L_SENSORS];      /* what iOS last asked of each */
 static volatile bool stopped;                           /* the phone is being turned off */
 static volatile uint64_t dark_since_ms;                 /* 0: the screen is lit */
-static volatile uint32_t panel_aor;
+static volatile uint32_t panel_aor = 0xffff;            /* not told yet */
 static uint8_t kernel_digest[32];
 
 static LCK_GRP_DECLARE(shub_grp, "b2l_shub");
@@ -852,6 +869,7 @@ static uint32_t lights_said, light_last;
 static uint32_t light_aor;
 static uint64_t accel_at_ms;
 static uint32_t samples[B2L_SENSORS];
+static uint64_t taken_ns[B2L_SENSORS];           /* the time given to each sensor's last sample */
 
 static void
 on_turn(int now)
@@ -888,10 +906,56 @@ on_light(const uint8_t *data)
 	}
 }
 
+/* the magnetometer's axes and strength, now and then: the earth's field is the one ruler this phone has for it */
+static void
+on_field(const int32_t v[3], uint64_t ms)
+{
+	static unsigned said;
+	static uint64_t at;
+
+	if (said >= FIELDS_SAID || (said >= 3 && ms - at < 30000)) {
+		return;
+	}
+	said++;
+	at = ms;
+	say("field: %d %d %d uT, strength %u\n", v[0] / 65536, v[1] / 65536, v[2] / 65536, b2l_shub_strength(v));
+}
+
+/* a sample's time for iOS, from the hub's: b2l_shub_taken() */
+static uint64_t
+when_taken(unsigned sensor, uint64_t hub_ns)
+{
+	static bool said;
+	const uint64_t now = mach_absolute_time();
+	uint64_t now_ns = 0, back = 0;
+
+	absolutetime_to_nanoseconds(now, &now_ns);
+	if (!said) {
+		said = true;
+		say("the first sample's time is %lld us before ours\n", (int64_t)(now_ns - hub_ns) / 1000);
+	}
+	taken_ns[sensor] = b2l_shub_taken(now_ns, hub_ns, taken_ns[sensor]);
+	nanoseconds_to_absolutetime(now_ns - taken_ns[sensor], &back);
+	return now - back;
+}
+
+/* the proximity sensor is off: nothing is near any more, as far as anybody can tell. A screen kept dark by its last word
+ * would stay dark */
+static void
+proximity_off(void)
+{
+	static const int32_t nothing[3] = { 0, 0, 0 };
+
+	if (prox.have && prox.mask != 0) {
+		b2l_hid_sensor(B2L_SENSOR_PROXIMITY, mach_absolute_time(), nothing);
+	}
+	prox.have = false;
+}
+
 static void
 on_sample(void *ctx __unused, const struct shub_sample *s)
 {
-	const uint64_t now = mach_absolute_time(), ms = now_ms();
+	const uint64_t ms = now_ms();
 	unsigned sensor = 0;
 	int32_t v[3];
 	bool due = true;
@@ -926,7 +990,7 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 		}
 		break;
 	case B2L_SENSOR_PROXIMITY:
-		due = shub_hid_prox_due(&prox, (uint32_t)v[0]);
+		due = period[sensor] != 0 && shub_hid_prox_due(&prox, (uint32_t)v[0]);  /* a last one may come after the lamp went out */
 		if (due) {
 			shub_hid_prox_sent(&prox, (uint32_t)v[0]);
 		}
@@ -936,7 +1000,10 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 		break;
 	}
 	if (due) {
-		b2l_hid_sensor((int)sensor, now, v);
+		if (sensor == B2L_SENSOR_COMPASS) {
+			on_field(v, ms);
+		}
+		b2l_hid_sensor((int)sensor, when_taken(sensor, s->time), v);
 	}
 }
 
@@ -1111,6 +1178,25 @@ hub_off(void)
 	pin_set(gpio0 + GPG4, PIN_MCU_REQ, false);
 }
 
+/* the chip's supply, with the chip in standby: on already, or switched on now */
+static void
+supply_check(void)
+{
+	static unsigned said;
+	uint8_t was = 0, is = 0;
+	const int answer = b2l_hub_supply(supply != 0, &was, &is);
+
+	if (said < 6 || answer == B2L_HUB_SUPPLY_SWITCHED) {
+		said++;
+		say("supply: LDO21 %02x%s (%02x)\n", was, answer == B2L_HUB_SUPPLY_ON ? ", on" : answer == B2L_HUB_SUPPLY_SWITCHED ?
+		    ", off: switched on at 1.8 V" : answer == B2L_HUB_SUPPLY_OFF ? ", off, and left so (b2l_shub_ldo=0)" :
+		    ": the PMIC does not answer, or did not take the change", is);
+	}
+	if (answer == B2L_HUB_SUPPLY_SWITCHED) {
+		IOSleep(SUPPLY_MS);
+	}
+}
+
 static bool
 bring_up(void)
 {
@@ -1124,6 +1210,7 @@ bring_up(void)
 	pin_field(alive + GPA1, PIN_CON, PIN_HOST_REQ, 0);
 	pin_out(alive + GPA0, PIN_AP_SLEEP, true);
 	pin_out(gpio0 + GPG0, PIN_NSTDBY, false);
+	supply_check();
 	IOSleep(NSTDBY_LOW_MS);
 	pin_set(gpio0 + GPG0, PIN_NSTDBY, true);
 	IOSleep(AFTER_POWER_MS);
@@ -1140,7 +1227,7 @@ set_rates(bool dark)
 	for (unsigned i = 0; i < B2L_SENSORS; i++) {
 		const uint8_t id = b2l_sensor_ssp[i];
 		const uint32_t ms = (ssp.found & (1ull << id)) == 0 ? 0 :
-		    b2l_shub_period(i, interval_us[i], given, dark, lights_said < LIGHTS_SAID && samples[B2L_SENSOR_LIGHT] < 600);
+		    b2l_shub_period(i, interval_us[i], given, dark, lights_said < LIGHTS_SAID && samples[B2L_SENSOR_LIGHT] < LIGHTS_READ);
 		uint8_t b[10] = { id };
 		bool ok;
 
@@ -1158,6 +1245,9 @@ set_rates(bool dark)
 		if (i == B2L_SENSOR_ACCEL) {
 			accel_at_ms = now_ms();
 			turn.primed = false;
+		}
+		if (i == B2L_SENSOR_PROXIMITY && ms == 0) {
+			proximity_off();
 		}
 	}
 	look_ms = b2l_shub_look_ms(period);
@@ -1211,14 +1301,19 @@ run(bool *marked)
 {
 	const uint64_t from = now_ms();
 	uint64_t timed = from, tried = 0;
-	bool told_dark = false;
+	bool told_dark = false, told_sleep = false;
 
 	while (!stopped) {
 		const uint64_t off = dark_since_ms, now = now_ms();
 		const bool dark = off != 0 && now >= off + WAKE_SETTLE_MS;
+		/* a screen dark because the phone is at an ear is no sleep: the hub has to say when the ear is gone */
+		const bool sleep = dark && interval_us[B2L_SENSOR_PROXIMITY] == 0;
 
+		if (sleep != told_sleep) {
+			(void)ssp_cmd(sleep ? SSP_AP_STATUS_SLEEP : SSP_AP_STATUS_WAKEUP, SSP_AP2HUB_WRITE, NULL, 0);
+			told_sleep = sleep;
+		}
 		if (dark != told_dark) {
-			(void)ssp_cmd(dark ? SSP_AP_STATUS_SLEEP : SSP_AP_STATUS_WAKEUP, SSP_AP2HUB_WRITE, NULL, 0);
 			told_dark = dark;
 			tried = 0;
 			accel_at_ms = now;
@@ -1244,11 +1339,73 @@ run(bool *marked)
 	}
 }
 
+/* the hub in standby for a while, or until the phone goes off */
+static void
+rest(void)
+{
+	for (uint32_t ms = 0; ms < REST_MS && !stopped; ms += 500) {
+		IOSleep(500);
+	}
+}
+
+/* what kern.b2l_sensors says. iOS finds the services whenever they come: it is told from the start */
+static void
+tell_motion(bool runs)
+{
+	const uint32_t sensors = runs ? given & B2L_SENSORS_MOTION : 0;
+
+	sensors_told = sensors == 0 || (motion & 3) == 0 ? 0 : (int)(sensors | (motion & 3) << 8);
+}
+
+/* started, and started again when it falls silent: three times in a row, then a minute's rest, and that three times */
+static void
+live(void)
+{
+	bool marked = false, published = false;
+
+	for (unsigned failed = 0, rests = 0; !stopped;) {
+		const uint64_t from = now_ms();
+
+		if (bring_up()) {
+			if (!published) {
+				uint32_t have = 0;
+
+				for (unsigned i = 0; i < B2L_SENSORS; i++) {
+					have |= (ssp.found & (1ull << b2l_sensor_ssp[i])) != 0 ? 1u << i : 0;
+				}
+				given &= have;
+				published = true;
+				tell_motion(true);
+				b2l_hid_sensors_publish(given);
+			}
+			run(&marked);
+			proximity_off();
+			if (now_ms() - from >= RAN_WELL_MS) {
+				failed = rests = 0;
+			}
+		}
+		if (stopped || ++failed < STARTS_MOST) {
+			continue;
+		}
+		hub_off();
+		if (!marked) {
+			marked = true;
+			mark_write(B2L_SHUB_MARK_DONE);         /* it did not work, and did no harm */
+		}
+		if (rests++ >= RESTS_MOST) {
+			say("the hub is left in standby: no sensors until the next boot\n");
+			return;
+		}
+		say("the hub is left in standby for a minute, then tried again (%u of %u)\n", rests, RESTS_MOST);
+		failed = 0;
+		rest();
+	}
+}
+
 static void
 hub_thread(void *arg __unused, wait_result_t wait __unused)
 {
 	const char mark = b2l_shub_mark_next(mark_read());
-	bool marked = false, published = false;
 
 	IOSleep(START_AFTER_MS);
 	if (mark == '\0') {
@@ -1263,32 +1420,14 @@ hub_thread(void *arg __unused, wait_result_t wait __unused)
 		gpio0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
 		if (cmu == 0 || usi == 0 || spi == 0 || gpio1 == 0 || gpio0 == 0 || alive == 0) {
 			say("a block could not be mapped\n");
-		} else if (bus_start()) {
-			for (unsigned n = 0; n < STARTS_MOST && !stopped; n++) {
-				if (!bring_up()) {
-					continue;
-				}
-				if (!published) {
-					uint32_t have = 0;
-
-					for (unsigned i = 0; i < B2L_SENSORS; i++) {
-						have |= (ssp.found & (1ull << b2l_sensor_ssp[i])) != 0 ? 1u << i : 0;
-					}
-					given &= have;
-					published = true;
-					b2l_hid_sensors_publish(given);
-				}
-				run(&marked);
-			}
-			if (!stopped) {
-				hub_off();
-				say("the hub is left in standby: no sensors until the next boot\n");
-			}
-		}
-		if (!marked && !stopped) {
-			mark_write(B2L_SHUB_MARK_DONE);         /* it did not work, and did no harm */
+			mark_write(B2L_SHUB_MARK_DONE);
+		} else if (!bus_start()) {
+			mark_write(B2L_SHUB_MARK_DONE);
+		} else {
+			live();
 		}
 	}
+	tell_motion(false);
 	thread_terminate(current_thread());
 	/* NOTREACHED */
 }
@@ -1328,6 +1467,13 @@ b2l_shub_quiesce(void)
 	if (gpio0 != 0) {
 		hub_off();
 	}
+}
+
+/* bsd/kern/b2l_exec_devices.h and b2l_amfi_constraint.h: is locationd given the library that tells it of the sensors? */
+int
+b2l_shub_tells_locationd(void)
+{
+	return (sensors_told & 0x200) != 0;
 }
 
 /* ---- /dev/hakios-orientation ------------------------------------------------------------------------------------------------ */
@@ -1378,6 +1524,8 @@ static const struct cdevsw turn_cdevsw = {
 	.d_reserved_2 = eno_putc, .d_type = 0,
 };
 
+SYSCTL_INT(_kern, OID_AUTO, b2l_sensors, CTLFLAG_RD | CTLFLAG_LOCKED, &sensors_told, 0, "the motion sensors iOS is given");
+
 /* bsd/kern/b2l_hakios_dev.h, once, before launchd: the device is there when backboardd starts, the hub later */
 void
 b2l_shub_init(void)
@@ -1386,8 +1534,10 @@ b2l_shub_init(void)
 	int on = 1, major;
 
 	PE_parse_boot_argn("b2l_shub", &on, sizeof(on));
+	PE_parse_boot_argn("b2l_shub_ldo", &supply, sizeof(supply));
 	PE_parse_boot_argn("b2l_shub_hid", &given, sizeof(given));
 	PE_parse_boot_argn("b2l_shub_turn", &turning, sizeof(turning));
+	PE_parse_boot_argn("b2l_motion", &motion, sizeof(motion));
 	if (on != 1 || b2l_shub_slot_image.length == 0) {
 		say("%s: no sensors, as before\n", on != 1 ? "b2l_shub=0" : "the image's firmware slot is empty (a public image)");
 		return;
@@ -1399,7 +1549,9 @@ b2l_shub_init(void)
 			say("/dev/hakios-orientation could not be made: the interface will not turn\n");
 		}
 	}
+	tell_motion(true);
 	if (kernel_thread_start(hub_thread, NULL, &thread) != KERN_SUCCESS) {
+		tell_motion(false);
 		say("no thread: no sensors\n");
 		return;
 	}

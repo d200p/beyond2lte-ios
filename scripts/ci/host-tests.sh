@@ -142,6 +142,8 @@ python3 tests/test_mali_recover.py
 python3 tests/test_mali_ask.py
 python3 tests/test_torch_heat.py
 python3 tests/test_ram_lookup.py
+python3 tests/test_sensor_service.py
+python3 tests/test_motion_types.py
 bash scripts/test-ufs-transport.sh
 TESTS
 status=$?

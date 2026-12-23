@@ -12,8 +12,8 @@ FLAGS = ["-std=gnu11", "-DARM64_BOARD_CONFIG_B2L=1", "-O1", "-g", "-Wall", "-Wex
 driver = (DEV / "b2l_shub.c").read_text(encoding="utf-8")
 assert "SPDX-License-Identifier: APSL-2.0" in driver[:60]
 driver = re.sub(r"^#include <.*>\n", "", driver, flags=re.M).replace('#include "mfc/', '#include "').replace('#include "ssp/', '#include "')
-driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void IOSleep|void b2l_sha256|void b2l_hid_sensors_publish|void b2l_hid_sensor)\(.*\);\n", "", driver, flags=re.M)
-assert n == 6, n
+driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void IOSleep|void b2l_sha256|void b2l_hid_sensors_publish|void b2l_hid_sensor|int b2l_hub_supply)\(.*\);\n", "", driver, flags=re.M)
+assert n == 7, n
 for name in ("b2l_pins_rmw", "b2l_shub_init", "b2l_shub_screen", "b2l_shub_panel", "b2l_shub_interval", "b2l_shub_quiesce"):
     driver, n = re.subn(rf"^void {name}\(", f"static void {name}(", driver, flags=re.M)
     driver, m = re.subn(rf"^void\n{name}\(", f"static void\n{name}(", driver, flags=re.M)
@@ -25,7 +25,8 @@ for real, made in (("\treturn *(volatile uint32_t *)(base + off);\n", "\treturn 
 assert driver.count("#define LOCK_TRIES              1000000u\n") == 1
 driver = driver.replace("              1000000u\n", "              200u\n")       # a made-up lock is not worth a million questions
 SCENES = ["whole", "swap", "silence", "exception", "no-mag", "stuck-lock", "light", "off", "empty", "damaged", "tried-once", "tried-twice",
-          "other-kernel", "gate-shut", "mute", "not-sensors", "bus-stuck", "falls-silent"]
+          "other-kernel", "gate-shut", "mute", "not-sensors", "bus-stuck", "falls-silent", "cold", "cold-left", "pmic-silent", "rail-late",
+          "falls-often", "no-times"]
 MUTANTS = [
     ("the bus's clocks not opened", "whole", "reg_put(cmu, gates[i], reg_get(cmu, gates[i]) | CMU_GATE_ON);", "(void)0;"),
     ("a shut gate not noticed", "gate-shut", "if ((reg_get(cmu, gates[i]) & CMU_GATE_ON) != CMU_GATE_ON) {", "if (false) {"),
@@ -44,9 +45,9 @@ MUTANTS = [
     ("a damaged program sent", "damaged", "same = same && have[i] == b2l_shub_slot_image.sha256[i];", "same = same && have[0] == have[0] + 0 * i;"),
     ("a third try", "tried-twice", "\tif (mark == '\\0') {", "\tif (mark == 'x') {"),
     ("no mark before the hub is touched", "whole", "\t\tmark_write(mark);\n", ""),
-    ("the hub left on when it does not work", "mute", "\t\t\t\thub_off();\n\t\t\t\tsay(", "\t\t\t\tsay("),
-    ("services for sensors the hub has not", "no-mag", "\t\t\t\t\tgiven &= have;\n", ""),
-    ("services made at every start", "silence", "\t\t\t\t\tpublished = true;\n", ""),
+    ("the hub left on when it does not work", "mute", "\t\thub_off();\n\t\tif (!marked) {", "\t\tif (!marked) {"),
+    ("services for sensors the hub has not", "no-mag", "\t\t\t\tgiven &= have;\n", ""),
+    ("services made at every start", "silence", "\t\t\t\tpublished = true;\n", ""),
     ("a silent hub not noticed", "silence", "now_ms() - accel_at_ms > SILENT_MS", "now_ms() - accel_at_ms > 1000000"),
     ("the hub's exception not heard", "exception", "hub_fell = hub_fell || id == SHUB_RPC_EXCEPTION;", ""),
     ("events nobody asked for", "whole", "\t\tdue = interval_us[sensor] != 0;", "\t\tdue = true;"),
@@ -55,6 +56,19 @@ MUTANTS = [
     ("a wake-up for every sample", "whole", "\tlck_mtx_unlock(&turn_lock);\n\treturn error != 0 ? error : uiomove(", "\tturn_told = 0;\n\tlck_mtx_unlock(&turn_lock);\n\treturn error != 0 ? error : uiomove("),
     ("the hub on after the phone went off", "whole", "\tif (gpio0 != 0) {\n\t\thub_off();\n\t}\n", ""),
     ("the hub's thread goes on after the phone went off", "whole", "\tstopped = true;\n", ""),
+    ("the hub's supply not looked at", "cold", "\tsupply_check();\n", ""),
+    ("the supply looked at with the chip let go", "cold", "\tsupply_check();\n\tIOSleep(NSTDBY_LOW_MS);\n\tpin_set(gpio0 + GPG0, PIN_NSTDBY, true);", "\tIOSleep(NSTDBY_LOW_MS);\n\tpin_set(gpio0 + GPG0, PIN_NSTDBY, true);\n\tsupply_check();"),
+    ("the supply switched against the argument", "cold-left", "b2l_hub_supply(supply != 0, &was, &is)", "b2l_hub_supply(1, &was, &is)"),
+    ("given up for the whole boot after three starts", "rail-late", "if (rests++ >= RESTS_MOST) {", "if (true) {"),
+    ("tried for ever", "mute", "if (rests++ >= RESTS_MOST) {", "if (rests++ >= 1000) {"),
+    ("good hours not counted", "falls-often", "\t\t\t\tfailed = rests = 0;\n", ""),
+    ("the time of the reading", "whole", "b2l_shub_taken(now_ns, hub_ns, taken_ns[sensor])", "now_ns"),
+    ("the hub's time believed as it is", "whole", "b2l_shub_taken(now_ns, hub_ns, taken_ns[sensor])", "hub_ns"),
+    ("the lamp left as it was after the call", "whole", "\t\t\tproximity_off();\n\t\t}\n\t}\n\tlook_ms", "\t\t}\n\t}\n\tlook_ms"),
+    ("a stale ear after a fall", "silence", "\t\t\trun(&marked);\n\t\t\tproximity_off();\n", "\t\t\trun(&marked);\n"),
+    ("the hub put to sleep during a call", "whole", "dark && interval_us[B2L_SENSOR_PROXIMITY] == 0;", "dark;"),
+    ("iOS told of a hub that does not run", "mute", "\ttell_motion(false);\n\tthread_terminate(", "\tthread_terminate("),
+    ("locationd told against the argument", "swap", "(int)(sensors | (motion & 3) << 8)", "(int)(sensors | 0x300)"),
     ("the time sent once", "whole", "\t\t\ttimed = now;\n\t\t\tsend_time();\n", "\t\t\ttimed = now;\n"),
 ]
 

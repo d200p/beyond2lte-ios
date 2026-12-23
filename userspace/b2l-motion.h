@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: BSD-2-Clause
+/*
+ * S10, round 144: iOS is told which motion sensors this phone has. Part of userspace/b2l-kbd.c, which is in every app;
+ * locationd is given the same library for this alone (bsd/kern/b2l_exec_devices.h). SpringBoard is left as it is.
+ *
+ * CoreMotion, CoreLocation and locationd do not look for the sensors: each works out once, from the product's name, a
+ * "hardware type", and that says which sensors there are and who runs them. This phone gives MobileGestalt no product
+ * name, so the type is 0, "Unsupported HW type" in their log, and there is no accelerometer, gyroscope or compass for
+ * any program, though the kernel has the HID services (boots 137 to 150: not one of them was ever asked for a report).
+ *
+ * The type is not the phone's name and nothing else is taken from it: it is a number for a set of parts. Among the ones
+ * iOS 27.2.1 knows, 0x20 is what this phone has: accelerometer, gyroscope, compass and barometer as plain HID services,
+ * read and fused by the program itself, and none of the abilities of Apple's motion coprocessor. With it the step
+ * counter, the activity and the altimeter stay "not available", which is the truth: they are the coprocessor's work.
+ *
+ * Each of the three images keeps the type in a variable beside a dispatch_once token. Both are written here, before
+ * anybody asked, when the image is loaded; then its own code finds the answer already there. Only for the very images
+ * these addresses were read in (24B156, by UUID), only in memory the image itself writes to, only while both are still
+ * untouched; anything else and nothing at all is written. Nothing of the image's code is changed.
+ *
+ * locationd has one more answer that hangs on the type: the set of its position providers, which with 0x20 would name
+ * a GPS receiver this phone's iOS does not have. It is written down first as what it is today, none.
+ *
+ * The kernel says whom to tell and what is there: the sysctl kern.b2l_sensors (bsd/dev/b2l_shub.c), 0 when the hub does
+ * not run. Boot argument b2l_motion: 1 the apps, 2 locationd, 3 both (as it is by itself), 0 nobody.
+ */
+#ifndef B2L_MOTION_H
+#define B2L_MOTION_H
+#include <stdint.h>
+#include <string.h>
+#ifndef B2L_MOTION_HOST
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#endif
+
+#define B2L_MOTION_TYPE 0x20u           /* HID accelerometer, gyroscope, compass, barometer; no coprocessor */
+#define B2L_MOTION_APPS 0x100           /* kern.b2l_sensors, beside the sensors in bits 0 to 3 */
+#define B2L_MOTION_LOCATIOND 0x200
+#define B2L_MOTION_NEEDED 0x7           /* accelerometer, gyroscope and magnetometer: the type promises all three */
+
+struct motion_answer {
+	uint64_t token, at;             /* unslid addresses: the dispatch_once token, the 32 bits it guards */
+	uint32_t value;
+};
+struct motion_image {
+	const char *name;
+	uint64_t base;                  /* unslid address of the header */
+	uint8_t uuid[16];
+	unsigned answers;
+	struct motion_answer answer[2]; /* in the order they are written */
+};
+
+static const struct motion_image motion_images[] = {
+	{ "CoreMotion", 0x1a8404000, { 0xf6, 0xdf, 0xd6, 0xeb, 0xc2, 0x3c, 0x36, 0xcf, 0xaf, 0xa3, 0x11, 0xe0, 0xbc, 0xa0, 0x8e, 0x16 },
+	    1, { { 0x1ee1caef0, 0x1ee1caed4, B2L_MOTION_TYPE } } },
+	{ "CoreLocation", 0x1a7b82000, { 0xb3, 0xfb, 0x74, 0x82, 0x6f, 0xa8, 0x3c, 0x0b, 0x9a, 0x02, 0x59, 0x1b, 0xaa, 0xdb, 0x87, 0xaa },
+	    1, { { 0x1edf2a018, 0x1edf2a000, B2L_MOTION_TYPE } } },
+	{ "locationd", 0x100000000, { 0x41, 0xb9, 0x46, 0xf0, 0xa9, 0x84, 0x3d, 0x21, 0xbc, 0x0e, 0xc9, 0x43, 0xa4, 0x04, 0x6f, 0xf7 },
+	    2, { { 0x1025c0f60, 0x1025c0f68, 0 }, { 0x1025c1118, 0x1025c1110, B2L_MOTION_TYPE } } },
+};
+#define MOTION_IMAGES (sizeof(motion_images) / sizeof(motion_images[0]))
+
+static unsigned motion_told, motion_refused;    /* bits by motion_images[] */
+
+/* does the image write to all of [at, at + bytes) itself? */
+static int
+motion_writable(const struct mach_header_64 *h, uint64_t at, uint64_t bytes)
+{
+	const uint8_t *c = (const uint8_t *)(h + 1), *end = c + h->sizeofcmds;
+
+	for (uint32_t i = 0; i < h->ncmds && c + sizeof(struct load_command) <= end; i++) {
+		const struct load_command *l = (const struct load_command *)(const void *)c;
+
+		if (l->cmdsize < sizeof(*l) || l->cmdsize > (uint64_t)(end - c)) {
+			return 0;
+		}
+		if (l->cmd == LC_SEGMENT_64 && l->cmdsize >= sizeof(struct segment_command_64)) {
+			const struct segment_command_64 *s = (const struct segment_command_64 *)(const void *)c;
+
+			if (at >= s->vmaddr && at - s->vmaddr < s->vmsize && bytes <= s->vmsize - (at - s->vmaddr)) {
+				/* 2: VM_PROT_WRITE; 0x10: SG_READ_ONLY, closed again once its pointers are set */
+				return (s->initprot & 2) != 0 && (s->flags & 0x10) == 0;
+			}
+		}
+		c += l->cmdsize;
+	}
+	return 0;
+}
+
+static int
+motion_uuid(const struct mach_header_64 *h, const uint8_t uuid[16])
+{
+	const uint8_t *c = (const uint8_t *)(h + 1), *end = c + h->sizeofcmds;
+
+	for (uint32_t i = 0; i < h->ncmds && c + sizeof(struct load_command) <= end; i++) {
+		const struct load_command *l = (const struct load_command *)(const void *)c;
+
+		if (l->cmdsize < sizeof(*l) || l->cmdsize > (uint64_t)(end - c)) {
+			return 0;
+		}
+		if (l->cmd == LC_UUID && l->cmdsize >= sizeof(struct uuid_command)) {
+			return memcmp(((const struct uuid_command *)(const void *)c)->uuid, uuid, 16) == 0;
+		}
+		c += l->cmdsize;
+	}
+	return 0;
+}
+
+/* One image: 1 told, 0 none of ours, -1 it is, and something is not as it was read. */
+static int
+motion_image_tell(const struct motion_image *image, const struct mach_header_64 *h, intptr_t slide)
+{
+	if ((uint64_t)(uintptr_t)h - (uint64_t)slide != image->base || !motion_uuid(h, image->uuid)) {
+		return 0;
+	}
+	for (unsigned i = 0; i < image->answers; i++) {
+		const struct motion_answer *a = &image->answer[i];
+
+		if (!motion_writable(h, a->token, 8) || !motion_writable(h, a->at, 4) ||
+		    *(const volatile uint64_t *)(uintptr_t)(a->token + (uint64_t)slide) != 0 ||
+		    *(const volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) != 0) {
+			return -1;
+		}
+	}
+	for (unsigned i = 0; i < image->answers; i++) {
+		const struct motion_answer *a = &image->answer[i];
+
+		*(volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) = a->value;
+		/* ~0: done, for whoever asks from now on, on any processor */
+		__atomic_store_n((uint64_t *)(uintptr_t)(a->token + (uint64_t)slide), ~0ull, __ATOMIC_RELEASE);
+	}
+	return 1;
+}
+
+/* dyld, at every image: those there are at once, the later ones when they are loaded, before their own initialisers.
+ * Only memory is looked at: the Objective-C runtime may be locked here. */
+static void
+motion_image_loaded(const struct mach_header *h, intptr_t slide)
+{
+	for (unsigned i = 0; i < MOTION_IMAGES; i++) {
+		if ((uint64_t)(uintptr_t)h - (uint64_t)slide == motion_images[i].base) {
+			const int answer = motion_image_tell(&motion_images[i], (const struct mach_header_64 *)(const void *)h, slide);
+
+			if (answer != 0) {
+				__atomic_fetch_or(answer > 0 ? &motion_told : &motion_refused, 1u << i, __ATOMIC_RELAXED);
+			}
+		}
+	}
+}
+
+/* is this program to be told? `sensors` is kern.b2l_sensors */
+static int
+motion_wanted(const char *program, int sensors)
+{
+	if ((sensors & B2L_MOTION_NEEDED) != B2L_MOTION_NEEDED || !strcmp(program, "SpringBoard")) {
+		return 0;
+	}
+	return (sensors & (!strcmp(program, "locationd") ? B2L_MOTION_LOCATIOND : B2L_MOTION_APPS)) != 0;
+}
+#endif

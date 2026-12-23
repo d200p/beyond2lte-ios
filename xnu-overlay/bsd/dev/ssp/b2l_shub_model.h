@@ -17,7 +17,8 @@
 
 /* the sensors iOS is given, in the order of iokit/Kernel/arm/hid/B2LHIDSensors.h's table */
 enum { B2L_SENSOR_ACCEL, B2L_SENSOR_GYRO, B2L_SENSOR_COMPASS, B2L_SENSOR_PRESSURE, B2L_SENSOR_LIGHT, B2L_SENSOR_PROXIMITY, B2L_SENSORS };
-#define B2L_SENSORS_DEFAULT     0x0fu           /* b2l_shub_hid=: light and proximity are not given to iOS by themselves */
+#define B2L_SENSORS_DEFAULT     0x2fu           /* b2l_shub_hid=: all but the light sensor (docs/sensors-bringup.md says why) */
+#define B2L_SENSORS_MOTION      0x0fu           /* accelerometer, gyroscope, magnetometer, barometer */
 
 static const uint8_t b2l_sensor_ssp[B2L_SENSORS] = { SSP_ACCEL, SSP_GYRO, SSP_MAG, SSP_PRESSURE, SSP_LIGHT, SSP_PROXIMITY };
 
@@ -33,6 +34,7 @@ static const uint16_t b2l_sensor_least_ms[B2L_SENSORS] = { 10, 10, 20, 200, 200,
 /*
  * The period in ms a sensor is to run at; 0: off. `interval_us` is what iOS last asked for (0: nobody listens), `given`
  * the sensors iOS has, `dark` the screen off, `probe` the light sensor's readings for the log not finished yet.
+ * The proximity sensor is a lamp under the panel: it runs only while iOS wants it active (a call), the screen dark or not.
  */
 static inline uint32_t
 b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark, bool probe)
@@ -61,7 +63,7 @@ b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark
 		/* CoreBrightness reads it without asking for an interval */
 		return dark ? 0 : (given & (1u << sensor)) ? B2L_SHUB_DARK_MS : probe ? B2L_SHUB_PROBE_MS : 0;
 	case B2L_SENSOR_PROXIMITY:
-		return (given & (1u << sensor)) ? B2L_SHUB_DARK_MS : 0;
+		return ms != 0 ? B2L_SHUB_DARK_MS : 0;
 	default:
 		return dark ? 0 : ms;
 	}
@@ -135,6 +137,39 @@ b2l_shub_event(unsigned sensor, const uint8_t *data, int32_t range_g, int32_t v[
 	default:
 		return false;
 	}
+}
+
+/*
+ * When a sample was taken, in our clock's ns. The hub puts its own time on each, and its clock is set from ours at the
+ * start and once a minute; the thread reads a sample up to a look later, and several in one go after a busy moment. A
+ * filter that turns degrees a second into an angle wants the first time and not the second. It is believed when it is
+ * of the last half second and after the sample before; else the time is that of the reading, as until round 143. So no
+ * time goes back and none is of the future, whatever the hub's clock does when it is set.
+ */
+#define B2L_SHUB_TAKEN_NS       500000000ull
+
+static inline uint64_t
+b2l_shub_taken(uint64_t now_ns, uint64_t hub_ns, uint64_t last_ns)
+{
+	return hub_ns > last_ns && hub_ns <= now_ns && now_ns - hub_ns <= B2L_SHUB_TAKEN_NS ? hub_ns : now_ns;
+}
+
+/* the strength of a field in uT, from its axes in 16.16 uT: the earth's is 25 to 65, about 46 in Italy */
+static inline uint32_t
+b2l_shub_strength(const int32_t v[3])
+{
+	uint64_t sum = 0;
+	uint32_t root = 0;
+
+	for (int i = 0; i < 3; i++) {
+		const int64_t tenth = (int64_t)v[i] * 10 / 65536;      /* 0.1 uT */
+
+		sum += (uint64_t)(tenth * tenth);
+	}
+	while (root < 100000 && (uint64_t)(root + 1) * (root + 1) <= sum) {
+		root++;
+	}
+	return (root + 5) / 10;
 }
 
 /*

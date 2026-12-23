@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""Round 144, beside tests/test_shub.py: the sensor hub's supply on a made-up PMIC (bsd/dev/ssp/b2l_hub_supply.h), a
+sample's time and a field's strength (b2l_shub_model.h), and the sensors' HID services on a made-up IOKit
+(B2LHIDSensors.h whole): the proximity sensor's lamp follows backboardd's DetectionMode and nothing else, and the service
+goes when backboardd ends because of it. Each rule is then broken once: the test has to notice."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import subprocess, sys, tempfile
+ROOT = Path(__file__).resolve().parents[1]
+SUPPLY = (ROOT / "xnu-overlay/bsd/dev/ssp/b2l_hub_supply.h").read_text(encoding="utf-8")
+MODEL = (ROOT / "xnu-overlay/bsd/dev/ssp/b2l_shub_model.h").read_text(encoding="utf-8")
+HID = (ROOT / "xnu-overlay/iokit/Kernel/arm/hid/B2LHIDSensors.h").read_text(encoding="utf-8")
+RULES = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include "supply.h"
+#include "model.h"
+static struct { uint8_t reg[256]; int writes, dead_from, calls, stuck; uint8_t enabled_at; } pmic;
+static int call(void *ctx, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read)
+{
+	assert(ctx == &pmic && reg == 0x5a && (mask == 0) == (read != NULL));
+	if (++pmic.calls >= pmic.dead_from) return -1;
+	if (mask == 0) { *read = pmic.reg[reg]; return 0; }
+	pmic.writes++;
+	if (pmic.stuck) return 0;
+	const uint8_t was = pmic.reg[reg];
+	pmic.reg[reg] = (uint8_t)((was & ~mask) | (value & mask));
+	if ((was & 0xc0) == 0 && (pmic.reg[reg] & 0xc0) != 0) pmic.enabled_at = pmic.reg[reg] & 0x3f;
+	return 0;
+}
+static uint8_t was, is;
+static int supply(uint8_t now, int apply, int dead_from)
+{
+	memset(&pmic, 0, sizeof(pmic)); memset(pmic.reg, 0x77, sizeof(pmic.reg));
+	pmic.reg[0x5a] = now; pmic.dead_from = dead_from;
+	return b2l_hub_supply_check(call, &pmic, apply, &was, &is);
+}
+int main(void)
+{
+	for (int v = 0; v < 256; v++) {
+		const int answer = supply((uint8_t)v, 1, 1000);
+		assert(was == v);
+		if (v & 0xc0) assert(answer == B2L_HUB_SUPPLY_ON && pmic.writes == 0 && is == v);                    /* on, at any level: not ours to change */
+		else assert(answer == B2L_HUB_SUPPLY_SWITCHED && pmic.reg[0x5a] == 0xec && is == 0xec && pmic.enabled_at == 44 && pmic.writes == (v == 44 ? 1 : 2));
+		for (int i = 0; i < 256; i++) assert(i == 0x5a || pmic.reg[i] == 0x77);
+		assert(supply((uint8_t)v, 0, 1000) == (v & 0xc0 ? B2L_HUB_SUPPLY_ON : B2L_HUB_SUPPLY_OFF) && pmic.writes == 0);
+	}
+	for (int dead = 1; dead < 6; dead++) assert(supply(0x10, 1, dead) == B2L_HUB_SUPPLY_FAILED);    /* the PMIC gone at any moment */
+	assert(supply(0x10, 1, 2) == B2L_HUB_SUPPLY_FAILED && pmic.writes == 0 && was == 0x10);
+	memset(&pmic, 0, sizeof(pmic)); pmic.dead_from = 1000; pmic.stuck = 1;                                 /* it says yes and does nothing: not switched on */
+	pmic.reg[0x5a] = 0x10;
+	assert(b2l_hub_supply_check(call, &pmic, 1, &was, &is) == B2L_HUB_SUPPLY_FAILED && pmic.writes == 1);
+	pmic.reg[0x5a] = 44; pmic.writes = 0;
+	assert(b2l_hub_supply_check(call, &pmic, 1, &was, &is) == B2L_HUB_SUPPLY_FAILED && pmic.writes == 1 && is == 44);
+	assert(700 + 25 * B2L_HUB_LDO_1V8 == 1800);
+
+	const uint64_t s = 1000000000ull;
+	assert(b2l_shub_taken(10 * s, 10 * s - 4000000, 9 * s) == 10 * s - 4000000);                    /* the hub's */
+	assert(b2l_shub_taken(10 * s, 10 * s, 9 * s) == 10 * s);
+	assert(b2l_shub_taken(10 * s, 10 * s + 1, 9 * s) == 10 * s);                                    /* of the future */
+	assert(b2l_shub_taken(10 * s, 9 * s, 8 * s) == 10 * s && b2l_shub_taken(10 * s, 0, 0) == 10 * s);       /* too old, none */
+	assert(b2l_shub_taken(10 * s, 10 * s - 4000000, 10 * s - 4000000) == 10 * s);                   /* not after the one before */
+	const int32_t a[3] = { 3 * 65536, -4 * 65536, 0 }, b[3] = { 25 * 65536, -20 * 65536, -33 * 65536 }, c[3] = { 0, 0, 0 },
+	    most[3] = { 2147483647, (-2147483647 - 1), 2147483647 };
+	assert(b2l_shub_strength(a) == 5 && b2l_shub_strength(b) == 46 && b2l_shub_strength(c) == 0 && b2l_shub_strength(most) <= 57000);
+	/* the lamp: only for who asked, at its own pace, lit or dark; the light sensor never in the dark */
+	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 0, 0x3f, false, true) == 0 && b2l_shub_period(B2L_SENSOR_PROXIMITY, 0, 0x3f, true, true) == 0);
+	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 200000, 0x3f, true, false) == 200 && b2l_shub_period(B2L_SENSOR_PROXIMITY, 1, 0x3f, false, false) == 200);
+	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 200000, 0x1f, false, false) == 0);
+	assert(b2l_shub_period(B2L_SENSOR_LIGHT, 0, 0x3f, true, true) == 0 && b2l_shub_period(B2L_SENSOR_LIGHT, 0, B2L_SENSORS_DEFAULT, false, false) == 0);
+	assert(B2L_SENSORS_DEFAULT == 0x2f && B2L_SENSORS_MOTION == 0xf);
+	return 0;
+}
+"""
+SERVICE = r"""
+#include <cassert>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+typedef uint32_t UInt32; typedef int32_t SInt32, IOFixed; typedef int IOReturn; typedef unsigned IOOptionBits, IOHIDEventType, IOHIDProximityDetectionMask;
+#define APPLE_KEXT_OVERRIDE override
+#undef __unused
+#define __unused __attribute__((unused))
+#define NSEC_PER_SEC 1000000000ull
+enum { kIOReturnSuccess, kIOReturnBadArgument };
+#define kIOHIDReportIntervalKey "ReportInterval"
+struct OSObject { int refs = 1; static void *operator new(size_t n) { return calloc(1, n); } static void operator delete(void *p) { ::free(p); } virtual ~OSObject() {} void retain() { refs++; } void release() { if (--refs == 0) { free(); } } virtual bool init() { return true; } virtual void free() { delete this; } };
+struct OSNumber : OSObject { uint32_t v = 0; uint32_t unsigned32BitValue() { return v; } };
+struct OSArray : OSObject { unsigned getCount() { return 1; } };
+struct OSDictionary : OSObject { const char *key[2] = { "", "" }; OSNumber n[2]; OSObject *getObject(const char *k) { return !strcmp(k, key[0]) ? &n[0] : !strcmp(k, key[1]) ? &n[1] : nullptr; } };
+#define OSDynamicCast(type, x) dynamic_cast<type *>((OSObject *)(x))
+#define OSSafeReleaseNULL(x) do { if (x) (x)->release(); (x) = nullptr; } while (0)
+#define OSDeclareDefaultStructors(c) public: c() = default
+#define OSDefineMetaClassAndStructors(c, base)
+#define OSTypeAlloc(c) new c()          /* zeroed, as the kernel's */
+struct IOLock {}; static IOLock *IOLockAlloc() { static IOLock l; return &l; } static void IOLockFree(IOLock *) {} static void IOLockLock(IOLock *) {} static void IOLockUnlock(IOLock *) {}
+static char said[8192];
+static void IOLog(const char *f, ...) { va_list a; va_start(a, f); const size_t n = strlen(said); vsnprintf(said + n, sizeof(said) - n, f, a); va_end(a); }
+static uint64_t now = 1000 * NSEC_PER_SEC;
+static uint64_t mach_absolute_time() { return now; }
+static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *b) { *b = a; }
+struct IOHIDEvent;
+struct IOService : OSObject { int attached = 0; static IOService *getResourceService() { static IOService s; return &s; } bool attach(IOService *) { attached = 1; return true; } void detach(IOService *) { attached = 0; } virtual bool start(IOService *) { return true; }
+	void setProperty(const char *, uint64_t, unsigned) {} void setProperty(const char *, OSObject *) {} void registerService() {} int ended = 0; void terminate() { ended++; } virtual IOReturn setProperties(OSObject *) { return 0; } };
+static int sent[16]; static int32_t last[16];
+struct IOHIDEventService : IOService { OSArray *_clients = nullptr; void dispatchEvent(IOHIDEvent *); virtual UInt32 getPrimaryUsagePage() = 0; virtual UInt32 getPrimaryUsage() = 0; virtual UInt32 getProductID() = 0; virtual UInt32 getReportInterval() = 0;
+	virtual IOHIDEvent *copyEvent(IOHIDEventType, IOHIDEvent *, IOOptionBits) = 0; };
+enum { kIOHIDEventTypeAccelerometer = 1, kIOHIDEventTypeGyro, kIOHIDEventTypeCompass, kIOHIDEventTypeAtmosphericPressure, kIOHIDEventTypeAmbientLightSensor, kIOHIDEventTypeProximity };
+enum { kIOHIDEventFieldAmbientLightSensorIlluminance, kIOHIDEventFieldAmbientLightSensorColorTemperature };
+struct IOHIDEvent : OSObject { int type; int32_t v; static IOHIDEvent *of(int t, int32_t v) { IOHIDEvent *e = new IOHIDEvent; e->type = t; e->v = v; return e; }
+	static IOHIDEvent *accelerometerEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(1, x); } static IOHIDEvent *gyroEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(2, x); }
+	static IOHIDEvent *compassEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(3, x); } static IOHIDEvent *atmosphericPressureEvent(uint64_t, IOFixed x, uint32_t) { return of(4, x); }
+	static IOHIDEvent *ambientLightSensorEvent(uint64_t, UInt32 x) { return of(5, (int32_t)x); } static IOHIDEvent *proximityEvent(uint64_t, unsigned x, int) { return of(6, (int32_t)x); }
+	void setIntegerValue(int, SInt32) {} };
+void IOHIDEventService::dispatchEvent(IOHIDEvent *e) { sent[e->type]++; last[e->type] = e->v; }
+#include "sensors.h"
+static uint32_t asked[6]; static int asks;
+extern "C" void b2l_shub_interval(int sensor, uint32_t us) { asked[sensor] = us; asks++; }
+static void set(int sensor, const char *key, uint32_t v, const char *other = "", uint32_t w = 0)
+{ OSDictionary d; d.key[0] = key; d.n[0].v = v; d.key[1] = other; d.n[1].v = w; assert(gB2LSensors[sensor]->setProperties(&d) == kIOReturnSuccess); }
+static void anew() { for (auto &s : gB2LSensors) s = nullptr; memset(asked, 0, sizeof(asked)); gB2LProximityGiven = gB2LProximityLit = 0; asks = 0; said[0] = 0; }
+int main()
+{
+	const int32_t near[3] = { 0x40, 0, 0 };
+	b2l_hid_sensors_backboardd_ended();                     /* before there is any service */
+	b2l_hid_sensor(5, 1, near);
+	assert(asks == 0 && sent[6] == 0);
+	b2l_hid_sensors_publish(0x2f);
+	assert(gB2LSensors[0] && gB2LSensors[3] && !gB2LSensors[4] && gB2LSensors[5]);
+	/* an interval is not a wish for the lamp; the motion sensors' is */
+	set(5, "ReportInterval", 100000); assert(asked[5] == 0);
+	set(0, "ReportInterval", 10000); assert(asked[0] == 10000);
+	set(0, "DetectionMode", 2); assert(asked[0] == 10000);
+	const uint32_t others[] = { 1, 3, 4, 5, 0, 9 };
+	for (uint32_t mode : others) { set(5, "DetectionMode", mode); assert(asked[5] == 0); }
+	set(5, "ScreenUnlocked", 1, "DetectionMode", 2); assert(asked[5] == 200000);
+	const int then = asks; set(5, "DetectionMode", 2); set(5, "ScreenUnlocked", 0); assert(asks == then && asked[5] == 200000);
+	b2l_hid_sensor(5, 1, near); assert(sent[6] == 1 && last[6] == 0x40);
+	set(5, "DetectionMode", 4); assert(asked[5] == 0);
+	/* backboardd ends for a reason of its own, in the middle of a call: the lamp goes out, the service stays, the next one can ask */
+	set(5, "DetectionMode", 2);
+	now += 500 * NSEC_PER_SEC;
+	b2l_hid_sensors_backboardd_ended();
+	assert(asked[5] == 0 && gB2LSensors[5] != nullptr && !strstr(said, "withdrawn"));
+	set(5, "DetectionMode", 2); assert(asked[5] == 200000);
+	/* right after the lamp was asked for: the service goes, the other sensors stay */
+	now += 5 * NSEC_PER_SEC;
+	B2LHIDSensor *gone = gB2LSensors[5];
+	b2l_hid_sensors_backboardd_ended();
+	assert(asked[5] == 0 && gB2LSensors[5] == nullptr && gone->ended == 1 && gone->refs >= 1 && strstr(said, "withdrawn") && gB2LSensors[0] && gB2LSensors[0]->ended == 0);
+	b2l_hid_sensor(5, 1, near); assert(sent[6] == 1);
+	b2l_hid_sensors_backboardd_ended(); assert(gone->ended == 1);
+	/* soon after it was given */
+	anew(); b2l_hid_sensors_publish(0x20); now += 60 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[5] == nullptr);
+	anew(); b2l_hid_sensors_publish(0x20); now += 121 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[5] != nullptr);
+	/* without the service nothing of this happens */
+	anew(); b2l_hid_sensors_publish(0x0f); b2l_hid_sensors_backboardd_ended(); assert(asks == 0 && gB2LSensors[0] && said[0]);
+	return 0;
+}
+"""
+BROKEN = [      # which text, what, with what
+    ("supply", "if ((v & B2L_HUB_LDO_MODE) != 0) {", "if ((v & B2L_HUB_LDO_MODE) == B2L_HUB_LDO_MODE) {"),
+    ("supply", "|| v != B2L_HUB_LDO_1V8) {", ") {"),
+    ("supply", "B2L_HUB_LDO_1V8, B2L_HUB_LDO_LEVEL, NULL", "0xec, 0xff, NULL"),
+    ("supply", "if (!apply) {", "if (apply == 7) {"),
+    ("supply", "#define B2L_HUB_LDO_1V8         44u", "#define B2L_HUB_LDO_1V8         45u"),
+    ("model", "hub_ns > last_ns && ", ""),
+    ("model", "hub_ns <= now_ns && now_ns - hub_ns <= B2L_SHUB_TAKEN_NS", "true"),
+    ("model", "return ms != 0 ? B2L_SHUB_DARK_MS : 0;", "return B2L_SHUB_DARK_MS;"),
+    ("sensors", "if (fKind != B2L_HID_PROXIMITY) {", "if (true) {"),
+    ("sensors", "mode == B2L_HID_DETECT_ACTIVE ? b2l_hid", "mode != 0 ? b2l_hid"),
+    ("sensors", "\t\tsensor->detect(0);", "\t\tb2l_shub_interval(5, 0);"),
+    ("sensors", "(lit == 0 || since_lit >= 10 * NSEC_PER_SEC)", "true"),
+    ("sensors", "since_given >= 120 * NSEC_PER_SEC && ", ""),
+]
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    def tried(number):
+        texts = {"supply": SUPPLY, "model": MODEL, "sensors": HID.replace('#include "IOHIDEventTypes.h"\n', "")}
+        if number >= 0:
+            which, old, new = BROKEN[number]
+            assert texts[which].count(old) == 1, (old, texts[which].count(old))
+            texts[which] = texts[which].replace(old, new)
+        folder = d / f"v{number}"
+        folder.mkdir()
+        for name, text in texts.items():
+            (folder / f"{name}.h").write_text(text, encoding="utf-8")
+        (folder / "rules.c").write_text(RULES, encoding="utf-8")
+        (folder / "service.cpp").write_text(SERVICE, encoding="utf-8")
+        good = []
+        for cc, std, source in (("clang", "gnu11", "rules.c"), ("clang++", "gnu++17", "service.cpp")):
+            exe = folder / (source + ".exe")
+            subprocess.run([cc, f"-std={std}", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused", "-Wno-unused-parameter", "-Wno-format", "-I", str(folder),
+                            "-I", str(ROOT / "xnu-overlay/bsd/dev/ssp"), str(folder / source), "-o", str(exe)], check=True)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, errors="replace")
+            good.append(r.returncode == 0)
+            if number < 0 and r.returncode:
+                sys.exit(f"{source}: {r.stdout}{r.stderr}")
+        return all(good)
+    assert tried(-1)
+    with ThreadPoolExecutor(4) as pool:
+        missed = [BROKEN[i][1] for i, ok in enumerate(pool.map(tried, range(len(BROKEN)))) if ok]
+    assert not missed, missed
+print(f"sensors: the hub's supply, the samples' times, the proximity's lamp and its service, {len(BROKEN)} variants broken on purpose caught: PASS")

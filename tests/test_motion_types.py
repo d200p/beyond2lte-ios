@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""Round 144: telling iOS which motion sensors the phone has (userspace/b2l-motion.h), on images made in memory.
+
+Written only into the image the addresses were read in, only where the image itself writes, only while nobody asked yet;
+the value before the token; locationd's position providers first. Then broken on purpose, one rule at a time."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import re, subprocess, sys, tempfile
+ROOT = Path(__file__).resolve().parents[1]
+HEADER = (ROOT / "userspace/b2l-motion.h").read_text(encoding="utf-8")
+TEST = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+struct mach_header { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags; };
+struct mach_header_64 { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved; };
+struct load_command { uint32_t cmd, cmdsize; };
+struct segment_command_64 { uint32_t cmd, cmdsize; char segname[16]; uint64_t vmaddr, vmsize, fileoff, filesize; int maxprot, initprot; uint32_t nsects, flags; };
+struct uuid_command { uint32_t cmd, cmdsize; uint8_t uuid[16]; };
+#define LC_SEGMENT_64 0x19
+#define LC_UUID 0x1b
+#define B2L_MOTION_HOST 1
+#include "motion.h"
+#define BYTES 0x2700000ull              /* as far as locationd's variables */
+static uint8_t *memory;
+static struct { uint64_t data, bytes; int prot; uint32_t flags; int with_uuid; uint32_t size0; } how;
+static struct mach_header_64 *image(const struct motion_image *of)
+{
+	struct mach_header_64 *h = (struct mach_header_64 *)memory;
+	memset(memory, 0, 0x1000); memset(memory + 0x2500000, 0, BYTES - 0x2500000);
+	uint8_t *c = (uint8_t *)(h + 1);
+	struct load_command other = { 0x2a, how.size0 ? how.size0 : 24 };
+	h->magic = 0xfeedfacf;
+	memcpy(c, &other, sizeof(other)); c += 24; h->ncmds = 1;
+	struct segment_command_64 text = { LC_SEGMENT_64, sizeof(text), "__TEXT", of->base, how.data - of->base, 0, 0, 5, 5, 0, 0 };
+	memcpy(c, &text, sizeof(text)); c += sizeof(text); h->ncmds++;
+	if (how.with_uuid) { struct uuid_command u = { LC_UUID, sizeof(u), { 0 } }; memcpy(u.uuid, of->uuid, 16); memcpy(c, &u, sizeof(u)); c += sizeof(u); h->ncmds++; }
+	struct segment_command_64 data = { LC_SEGMENT_64, sizeof(data), "__DATA", how.data, how.bytes, 0, 0, how.prot, how.prot, 0, how.flags };
+	memcpy(c, &data, sizeof(data)); c += sizeof(data); h->ncmds++;
+	h->sizeofcmds = (uint32_t)(c - (uint8_t *)(h + 1));
+	return h;
+}
+static const struct motion_image *loc;
+static uint64_t token(int i) { uint64_t v; memcpy(&v, memory + (loc->answer[i].token - loc->base), 8); return v; }
+static uint32_t value(int i) { uint32_t v; memcpy(&v, memory + (loc->answer[i].at - loc->base), 4); return v; }
+static void put(uint64_t at, uint64_t v, int n) { memcpy(memory + (at - loc->base), &v, (size_t)n); }
+static void plain(void) { how.data = 0x1024c4000; how.bytes = 0x110000; how.prot = 3; how.flags = 0; how.with_uuid = 1; how.size0 = 0; motion_told = motion_refused = 0; }
+static int untouched(void) { return token(0) == 0 && token(1) == 0 && value(0) == 0 && value(1) == 0; }
+int main(void)
+{
+	assert(MOTION_IMAGES == 3);
+	for (unsigned i = 0; i < MOTION_IMAGES; i++) {
+		const struct motion_image *m = &motion_images[i];
+		if (!strcmp(m->name, "locationd")) loc = m;
+		assert(m->answers >= 1 && m->answers <= 2 && m->answer[m->answers - 1].value == 0x20 && (m->base & 0xfff) == 0);
+		for (unsigned k = 0; k < m->answers; k++) assert((m->answer[k].token & 7) == 0 && (m->answer[k].at & 3) == 0 && m->answer[k].token - m->base < 0x50000000 &&
+		    (m->answer[k].at + 4 <= m->answer[k].token || m->answer[k].at >= m->answer[k].token + 8));
+	}
+	assert(loc && loc->answers == 2 && loc->answer[0].value == 0);          /* the providers: none, and first */
+	memory = calloc(1, BYTES);
+	assert(memory && ((uintptr_t)memory & 7) == 0);
+	const intptr_t slide = (intptr_t)((uintptr_t)memory - loc->base);
+	#define LOADED() motion_image_loaded((const struct mach_header *)image(loc), slide)
+
+	plain(); LOADED();
+	assert(token(0) == ~0ull && value(0) == 0 && token(1) == ~0ull && value(1) == 0x20 && motion_told == 4 && motion_refused == 0);
+	{       /* nothing else of the image is written */
+		uint64_t others = 0;
+		for (uint64_t at = 0x25c0000; at < 0x25c2000; at++) others += memory[at];
+		assert(others == 16 * 255 + 0x20);
+	}
+	/* dyld may say it twice: then the answers are there, and stay */
+	motion_image_loaded((const struct mach_header *)memory, slide);
+	assert(value(1) == 0x20 && motion_told == 4 && motion_refused == 4);
+	/* another program at the same address: every main program has it */
+	plain(); image(loc); { uint8_t *u = memory + 32 + 24 + sizeof(struct segment_command_64) + 8; assert(!memcmp(u, loc->uuid, 16)); u[15] ^= 1; }
+	motion_image_loaded((const struct mach_header *)memory, slide);
+	assert(untouched() && !motion_told && !motion_refused);
+	plain(); how.with_uuid = 0; LOADED(); assert(untouched() && !motion_told && !motion_refused);
+	/* the same image somewhere it should not be */
+	plain(); motion_image_loaded((const struct mach_header *)image(loc), slide + 0x4000); assert(untouched() && !motion_told && !motion_refused);
+	/* its variables where it may not write, or where nothing is */
+	plain(); how.prot = 1; LOADED(); assert(untouched() && motion_refused == 4);
+	plain(); how.flags = 0x10; LOADED(); assert(untouched() && motion_refused == 4);
+	plain(); how.bytes = 0x1025c1110 - how.data; LOADED(); assert(untouched() && motion_refused == 4);
+	plain(); how.bytes = 0x1025c1118 + 7 - how.data; LOADED(); assert(untouched() && motion_refused == 4);          /* half a token */
+	plain(); how.bytes = 0x1025c1118 + 8 - how.data; LOADED(); assert(value(1) == 0x20 && motion_told == 4);
+	/* a list of commands that lies */
+	plain(); how.size0 = 0x10000; LOADED(); assert(untouched() && !motion_told);
+	plain(); how.size0 = 4; LOADED(); assert(untouched() && !motion_told);
+	plain(); image(loc)->sizeofcmds = 24 + sizeof(struct segment_command_64) + 16;          /* it ends in the middle of the UUID */
+	motion_image_loaded((const struct mach_header *)memory, slide); assert(untouched() && !motion_told && !motion_refused);
+	/* somebody asked already: all of it stays, the first pair too */
+	for (int i = 0; i < 2; i++) for (int what = 0; what < 2; what++) {
+		plain(); image(loc);
+		const uint64_t at = what ? loc->answer[i].token : loc->answer[i].at;
+		put(at, what ? ~0ull : 0x1f, what ? 8 : 4);
+		motion_image_loaded((const struct mach_header *)memory, slide);
+		assert(motion_told == 0 && motion_refused == 4);
+		assert(token(0) == (i == 0 && what ? ~0ull : 0) && token(1) == (i == 1 && what ? ~0ull : 0) && value(0) == (i == 0 && !what ? 0x1fu : 0) && value(1) == (i == 1 && !what ? 0x1fu : 0));
+	}
+	/* who is told, by kern.b2l_sensors */
+	assert(motion_wanted("Maps", 0x30f) && motion_wanted("Maps", 0x10f) && motion_wanted("Maps", 0x107) && !motion_wanted("Maps", 0x20f));
+	assert(motion_wanted("locationd", 0x30f) && motion_wanted("locationd", 0x20f) && !motion_wanted("locationd", 0x10f));
+	assert(!motion_wanted("SpringBoard", 0x30f) && !motion_wanted("Maps", 0) && !motion_wanted("locationd", 0) && !motion_wanted("Maps", 0x0f));
+	assert(!motion_wanted("Maps", 0x30b) && !motion_wanted("Maps", 0x308) && !motion_wanted("locationd", 0x30b));   /* a phone whose magnetometer was not found */
+	free(memory);
+	return 0;
+}
+"""
+BROKEN = [
+    ("!= image->base || !motion_uuid(h, image->uuid)", "!= image->base"),
+    ("(s->initprot & 2) != 0 && ", ""),
+    (" && (s->flags & 0x10) == 0", ""),
+    ("bytes <= s->vmsize - (at - s->vmaddr)", "bytes"),
+    ("l->cmdsize < sizeof(*l) || l->cmdsize > (uint64_t)(end - c)", "l->cmdsize == 1"),
+    ("*(const volatile uint64_t *)(uintptr_t)(a->token + (uint64_t)slide) != 0 ||", "false_ ||"),
+    ("*(const volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) != 0)", "false_)"),
+    ("0x1025c0f60, 0x1025c0f68, 0 }", "0x1025c0f60, 0x1025c0f68, B2L_MOTION_TYPE }"),
+    ("|| !strcmp(program, \"SpringBoard\")", ""),
+    ("(sensors & B2L_MOTION_NEEDED) != B2L_MOTION_NEEDED", "(sensors & B2L_MOTION_NEEDED) == 0"),
+]
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    def tried(number):
+        text = HEADER
+        if number >= 0:
+            old, new = BROKEN[number]
+            assert text.count(old) >= 1, old
+            text = text.replace(old, new).replace("false_", "0")
+        folder = d / f"v{number}"
+        folder.mkdir()
+        (folder / "motion.h").write_text(text, encoding="utf-8")
+        (folder / "t.c").write_text(TEST, encoding="utf-8")
+        exe = folder / "t.exe"
+        subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", *([] if number < 0 else ["-Wno-error"]), "-I", str(folder), str(folder / "t.c"), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True, errors="replace")
+        if number < 0 and r.returncode:
+            sys.exit(r.stdout + r.stderr)
+        return r.returncode == 0
+    assert tried(-1)
+    with ThreadPoolExecutor(4) as pool:
+        missed = [BROKEN[i][0] for i, ok in enumerate(pool.map(tried, range(len(BROKEN)))) if ok]
+    assert not missed, missed
+# the numbers the kernel and the library share
+kernel = (ROOT / "xnu-overlay/bsd/dev/b2l_shub.c").read_text(encoding="utf-8")
+assert "sensors | (motion & 3) << 8" in kernel and "(sensors_told & 0x200) != 0" in kernel and "_kern, OID_AUTO, b2l_sensors," in kernel
+assert "#define B2L_MOTION_APPS 0x100 " in HEADER and "#define B2L_MOTION_LOCATIOND 0x200\n" in HEADER
+library = (ROOT / "userspace/b2l-kbd.c").read_text(encoding="utf-8")
+start = library[library.index("\nb2l_kbd_start(void)"):]
+assert start.index("motion_start();") < start.index('"locationd") == 0) {\n\t\treturn;') < start.index("gamut_install();"), "locationd gets more than the motion part"
+assert re.search(r"\n/\* dyld, at every image.*?\nmotion_image_loaded\(.*?\n}\n", HEADER, re.S) and "objc_" not in HEADER
+print(f"motion types: told once, to the right image, in its own memory, and {len(BROKEN)} variants broken on purpose caught: PASS")

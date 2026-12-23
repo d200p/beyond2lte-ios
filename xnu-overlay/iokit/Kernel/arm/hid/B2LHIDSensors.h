@@ -11,8 +11,13 @@
  * iOS reads the motion sensors from built-in services of Apple's vendor page: 3 the accelerometer (g), 9 the gyroscope
  * (rad/s), 0x0A the magnetometer (uT); the barometer from the sensor page, 0x20/0x31 (kPa). Nothing is sent before a
  * client sets "ReportInterval" (microseconds; 0 stops it), and the hub does not run the sensor either. Light
- * (0xFF00/4, lux) and proximity (0xFF00/8) are read without asking, as on an iPhone; the driver does not make them by
- * itself.
+ * (0xFF00/4, lux) is read without asking, as on an iPhone; the driver does not make it by itself.
+ *
+ * Proximity (0xFF00/8; round 144) is asked for otherwise: backboardd writes "DetectionMode" (read in iOS 27.2.1's own:
+ * 0 off, 1 passive, 2 active, 3 pocket, 4 monitoring, 5 passive pocket; 2 is what a call and an app that watches the
+ * sensor come to). This sensor is a lamp and has one way of working: it is lit at 2 and dark at every other. Should
+ * backboardd end soon after it was given the service, or right after it asked for the lamp, the service goes until the next
+ * boot, as the brightness does (B2LBacklight.h): without backboardd there is no interface.
  *
  * SPDX-License-Identifier: MIT-0
  */
@@ -46,6 +51,7 @@ public:
 	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
 	void value(uint64_t time, const int32_t v[3]);
+	void detect(uint32_t mode);
 	int fKind;                      /* set before start() */
 protected:
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return b2l_hid_sensor_kinds[fKind].page; }
@@ -55,11 +61,14 @@ protected:
 private:
 	IOLock *fLastLock;
 	IOHIDEvent *fLast;              /* the last event sent, for a client that asks rather than listens */
-	uint32_t fInterval, fSent, fLogged;
+	uint32_t fInterval, fSent, fLogged, fMode;
 };
 OSDefineMetaClassAndStructors(B2LHIDSensor, IOHIDEventService);
 
 static B2LHIDSensor *gB2LSensors[B2L_HID_SENSORS];
+#define B2L_HID_PROXIMITY       5
+#define B2L_HID_DETECT_ACTIVE   2
+static uint64_t gB2LProximityGiven, gB2LProximityLit;   /* when, for b2l_hid_sensors_backboardd_ended(); 0: never */
 
 bool
 B2LHIDSensor::start(IOService *provider)
@@ -87,6 +96,24 @@ B2LHIDSensor::free(void)
 	IOHIDEventService::free();
 }
 
+/* backboardd's wish for the proximity sensor */
+void
+B2LHIDSensor::detect(uint32_t mode)
+{
+	if (mode == fMode) {
+		return;
+	}
+	if (fLogged++ < 24) {
+		IOLog("B2L HID: proximity: mode %u asked (%u before): %s; %u events so far\n", mode, fMode, mode == B2L_HID_DETECT_ACTIVE ? "lit" : "dark",
+		    fSent);
+	}
+	fMode = mode;
+	if (mode == B2L_HID_DETECT_ACTIVE) {
+		__atomic_store_n(&gB2LProximityLit, mach_absolute_time(), __ATOMIC_RELAXED);
+	}
+	b2l_shub_interval(fKind, mode == B2L_HID_DETECT_ACTIVE ? b2l_hid_sensor_kinds[fKind].interval_us : 0);
+}
+
 /* what the event system sets: the interval is the hub's business, everything else is taken and has no effect */
 IOReturn
 B2LHIDSensor::setProperties(OSObject *properties)
@@ -106,7 +133,15 @@ B2LHIDSensor::setProperties(OSObject *properties)
 		}
 		fInterval = us;
 		setProperty(kIOHIDReportIntervalKey, interval);
-		b2l_shub_interval(fKind, us);
+		if (fKind != B2L_HID_PROXIMITY) {
+			b2l_shub_interval(fKind, us);
+		}
+	}
+	if (fKind == B2L_HID_PROXIMITY) {
+		OSNumber *mode = OSDynamicCast(OSNumber, dict->getObject("DetectionMode"));
+		if (mode != NULL) {
+			detect(mode->unsigned32BitValue());
+		}
 	}
 	return kIOReturnSuccess;
 }
@@ -201,19 +236,53 @@ b2l_hid_sensors_publish(uint32_t mask)
 			sensor->release();
 			continue;
 		}
+		if (i == B2L_HID_PROXIMITY) {
+			__atomic_store_n(&gB2LProximityGiven, mach_absolute_time(), __ATOMIC_RELAXED);
+		}
 		if (!sensor->start(provider)) {
 			sensor->detach(provider);
 			sensor->release();
 			continue;
 		}
-		gB2LSensors[i] = sensor;        /* for as long as the phone runs */
+		__atomic_store_n(&gB2LSensors[i], sensor, __ATOMIC_RELEASE);    /* for as long as the phone runs */
+	}
+}
+
+/* bsd/kern/b2l_sandbox.c: backboardd ended. Its own thread, before launchd hears of it. */
+extern "C" void b2l_hid_sensors_backboardd_ended(void);
+extern "C" void
+b2l_hid_sensors_backboardd_ended(void)
+{
+	const uint64_t now = mach_absolute_time(), given = __atomic_load_n(&gB2LProximityGiven, __ATOMIC_RELAXED),
+	    lit = __atomic_load_n(&gB2LProximityLit, __ATOMIC_RELAXED);
+	uint64_t since_given = 0, since_lit = 0;
+	B2LHIDSensor *sensor;
+
+	if (given == 0) {
+		return;
+	}
+	absolutetime_to_nanoseconds(now - given, &since_given);
+	absolutetime_to_nanoseconds(now - lit, &since_lit);
+	sensor = __atomic_load_n(&gB2LSensors[B2L_HID_PROXIMITY], __ATOMIC_ACQUIRE);
+	if (sensor != NULL) {
+		sensor->detect(0);                      /* whoever asked is gone; the next one asks anew */
+	}
+	if (since_given >= 120 * NSEC_PER_SEC && (lit == 0 || since_lit >= 10 * NSEC_PER_SEC)) {
+		return;
+	}
+	sensor = __atomic_exchange_n(&gB2LSensors[B2L_HID_PROXIMITY], (B2LHIDSensor *)NULL, __ATOMIC_ACQ_REL);
+	if (sensor != NULL) {
+		IOLog("B2L HID: backboardd ended %llu s after it was given the proximity sensor: withdrawn for this boot\n", since_given / NSEC_PER_SEC);
+		sensor->terminate();                    /* not released: the hub's thread may be in the middle of an event */
 	}
 }
 
 extern "C" void
 b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3])
 {
-	if (sensor >= 0 && sensor < B2L_HID_SENSORS && gB2LSensors[sensor] != NULL) {
-		gB2LSensors[sensor]->value(time, v);
+	B2LHIDSensor *service = sensor >= 0 && sensor < B2L_HID_SENSORS ? __atomic_load_n(&gB2LSensors[sensor], __ATOMIC_ACQUIRE) : NULL;
+
+	if (service != NULL) {
+		service->value(time, v);
 	}
 }

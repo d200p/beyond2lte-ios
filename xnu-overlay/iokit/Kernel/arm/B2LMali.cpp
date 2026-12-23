@@ -44,6 +44,7 @@
 #include "b2l_mali_draw.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_acpm.h"
+#include "../../../bsd/dev/ssp/b2l_hub_supply.h"
 #include "B2LSurface.h"
 
 extern "C" void b2l_task_dump(const char *name);
@@ -398,6 +399,7 @@ class B2LMali : public IOService {
 	uint32_t gpuBaseKHz, gpuBoostKHz, gpuRateKHz, temperatureReads;         /* gpuRateKHz 0: not known */
 	struct b2l_ask clockAsk, sensorAsk;     /* round 144: when to ask again after a lost reply */
 	bool gpuBlind;                          /* the last look at the GPU's sensor got no answer */
+	uint32_t pmicUsers;                     /* one at a time on the PMIC's channel */
 	uint64_t lastTemperatureNS;
 	static uint32_t acpmRead(void *ctx, uint32_t offset);
 	static void acpmWrite(void *ctx, uint32_t offset, uint32_t value);
@@ -412,6 +414,7 @@ class B2LMali : public IOService {
 public:
 	void displayMemory(bool on);
 	void pmicPowerOffPrepare();
+	int hubSupply(int apply, uint8_t *was, uint8_t *is);
 	int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read);
 private:
 	void clusterBoost();
@@ -3555,6 +3558,10 @@ void
 B2LMali::pmicPowerOffPrepare()
 {
 	uint8_t before = 0, after = 0, capsel = 0;
+	/* the sensor hub's supply being looked at this very moment: a few calls, then the channel is free. Never waited for longer */
+	for (unsigned tries = 0; tries < 200 && __atomic_exchange_n(&pmicUsers, 1u, __ATOMIC_ACQUIRE) != 0; tries++) {
+		IODelay(50);
+	}
 	int r0 = pmicCall(B2L_PMIC_FUNC_READ, B2L_PMIC_TYPE_RTC, B2L_PMIC_RTC_WTSR_SMPL, 0, 0, &before);
 	int r1 = pmicCall(B2L_PMIC_FUNC_UPDATE, B2L_PMIC_TYPE_RTC, B2L_PMIC_RTC_WTSR_SMPL, 0, B2L_PMIC_WTSR_SMPL_EN, NULL);
 	int r2 = pmicCall(B2L_PMIC_FUNC_UPDATE, B2L_PMIC_TYPE_RTC, B2L_PMIC_RTC_CAPSEL, 0, B2L_PMIC_SUB_SMPL_EN, NULL);
@@ -3562,6 +3569,37 @@ B2LMali::pmicPowerOffPrepare()
 	int r4 = pmicCall(B2L_PMIC_FUNC_READ, B2L_PMIC_TYPE_RTC, B2L_PMIC_RTC_CAPSEL, 0, 0, &capsel);
 	b2l_diag_record("B2L POWER: PMIC WTSR/SMPL 0x%02x -> 0x%02x, CAPSEL 0x%02x (replies %d %d %d %d %d)\n",
 	    before, after, capsel, r0, r1, r2, r3, r4);
+}
+
+/*
+ * Round 144: the sensor hub's supply (b2l_hub_supply.h), for bsd/dev/b2l_shub.c, from its own thread, 40 s and more
+ * after the start. Once the phone goes off the channel stays taken, and nothing more is asked of the PMIC here.
+ */
+static int
+b2lPmicMainRegister(void *ctx, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read)
+{
+	return ((B2LMali *)ctx)->pmicCall(mask != 0 ? B2L_PMIC_FUNC_UPDATE : B2L_PMIC_FUNC_READ, B2L_PMIC_TYPE_MAIN, reg, value, mask, read);
+}
+
+int
+B2LMali::hubSupply(int apply, uint8_t *was, uint8_t *is)
+{
+	if (__atomic_exchange_n(&pmicUsers, 1u, __ATOMIC_ACQUIRE) != 0) {
+		return B2L_HUB_SUPPLY_FAILED;
+	}
+	const int answer = b2l_hub_supply_check(&b2lPmicMainRegister, this, apply, was, is);
+	__atomic_store_n(&pmicUsers, 0u, __ATOMIC_RELEASE);
+	return answer;
+}
+
+extern "C" int b2l_hub_supply(int apply, uint8_t *was, uint8_t *is);
+extern "C" int
+b2l_hub_supply(int apply, uint8_t *was, uint8_t *is)
+{
+	B2LMali *mali = gB2LMaliPresent;
+
+	*was = *is = 0;
+	return mali != NULL ? mali->hubSupply(apply, was, is) : B2L_HUB_SUPPLY_FAILED;
 }
 
 extern "C" void

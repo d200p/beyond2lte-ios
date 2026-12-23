@@ -22,7 +22,9 @@
  * Round 122: the same library also keeps the status bar clear of the S10's
  * camera hole (hole_install, below) and finds the images iOS has for a
  * wide-color display only (gamut_install). Round 139: in SpringBoard it also
- * raises the frame rates the Home Screen asks for (rate_install).
+ * raises the frame rates the Home Screen asks for (rate_install). Round 144: the
+ * apps are told which motion sensors the phone has (b2l-motion.h), and so is
+ * locationd, which gets the library for that and nothing else of it.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -36,6 +38,8 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include "b2l-motion.h"
 
 #define B2L_KBD_INTERVAL_NS 2000000000ull
 
@@ -426,10 +430,32 @@ rate_install(const char *args)
 	dispatch_resume(timer);
 }
 
+/* the motion sensors: before CoreMotion's own code, or CoreLocation's, first asks what the phone has */
+static void
+motion_start(void)
+{
+	int sensors = 0;
+	size_t size = sizeof(sensors);
+
+	if (sysctlbyname("kern.b2l_sensors", &sensors, &size, NULL, 0) != 0 || size != sizeof(sensors) ||
+	    !motion_wanted(getprogname(), sensors)) {
+		return;
+	}
+	_dyld_register_func_for_add_image(motion_image_loaded);
+	if (motion_told != 0 || motion_refused != 0) {
+		os_log(log_handle, "motion sensors: told to images %{public}#x, refused by %{public}#x (1 CoreMotion, 2 CoreLocation, 4 locationd)",
+		    motion_told, motion_refused);
+	}
+}
+
 __attribute__((constructor)) static void
 b2l_kbd_start(void)
 {
 	log_handle = os_log_create("dev.b2l.kbd", "keyboard");
+	motion_start();
+	if (strcmp(getprogname(), "locationd") == 0) {
+		return;                 /* a program without a keyboard */
+	}
 #ifdef B2L_KBD_BOOT_ARGS        /* tests/test_kbd_library.py, on a Mac */
 	const char *args = B2L_KBD_BOOT_ARGS;
 	{
