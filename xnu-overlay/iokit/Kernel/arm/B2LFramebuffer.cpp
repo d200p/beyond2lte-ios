@@ -261,6 +261,7 @@ public:
 	 * while the panel still has the boot loader's. */
 	IOLock       *fPanelLock;
 	uint32_t      fAorWanted;
+	bool          fPanelLimit;      /* the panel's current limit is on: sent again after a wake too */
 	IOLock       *fBrightLock;
 	uint32_t      fBrightNits, fBrightAsked;
 	bool          fBrightLive;
@@ -270,6 +271,7 @@ public:
 	static void brightnessMain(void *owner, wait_result_t result);
 	uint32_t aorRead(void);
 	bool aorPackets(uint32_t aor);
+	bool currentLimit(bool look);
 	int aorWrite(uint32_t aor, bool verify);
 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 	/* S10: stripes from the second wake on (boots 33-36). DSIM 0x000-0x0fc and
@@ -1618,7 +1620,9 @@ AppleCLCD::applyBlank(void)
 		fPanelAsleep = false;
 		if (fAorWanted != 0) {
 			const bool level = aorPackets(fAorWanted);      /* frames are still held */
-			b2l_diag_record("B2L BACKLIGHT: AOR %04x sent again after the wake%s\n", fAorWanted, level ? "" : ": FAILED");
+			const bool limit = !fPanelLimit || currentLimit(false);
+			b2l_diag_record("B2L BACKLIGHT: AOR %04x sent again after the wake%s%s\n", fAorWanted, level ? "" : ": FAILED",
+			    limit ? "" : ", the current limit FAILED");
 		}
 		panelRead("lit", false);
 		bool held = holdFrames(false);

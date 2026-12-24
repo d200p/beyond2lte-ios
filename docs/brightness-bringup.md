@@ -49,10 +49,37 @@ Read in 24B156, who asks and what the answer changes:
 
 backboardd itself does not ask. `supports-burnin-mitigation` is said too, since
 an iPhone17,2 says it (MobileGestalt's `SupportsBurninMitigation`). None of iOS's
-libraries asks for it; its programs were not looked through. It is a statement
-and guards nothing: on an iPhone the count of each pixel's use and what evens it
-out are below iOS, in the display's own hardware and firmware, and this port has
-nothing in their place yet.
+libraries asks for it. It is a statement and guards nothing.
+
+### Who looks after the panel
+
+On an iPhone, two programs, not libraries (read in 24B156):
+
+| Program | What it does | Here |
+| --- | --- | --- |
+| `/usr/libexec/IOMFB_bics_daemon` | BICS, the burn-in compensation: keeps each pixel's history of use in `/var/hardware`, works out how much each has faded and gives the display a map that evens it out; every two days, on the charger | never started: launchd starts it only where the device tree has `hilo`, `display-hilo` or `twodbl` |
+| `/usr/bin/IOMFB_FDR_Loader` | gives the display the factory's calibration of that very panel | starts, finds neither `IOMFBLaunchFDR` nor `NormalModeEnable`, ends at once with status 1; harmless |
+
+The counting and the correcting themselves are done by Apple's display
+processor (DCP), which the first one only serves. An S10 has none, so naming
+those nodes would start a program that finds nothing to talk to: they stay out
+of the device tree. Its place would be taken by a counter of this port's own (a
+coarse sum of what each spot of the screen has shown) and by moving still
+pictures by a pixel or two; neither is written.
+
+The S10's panel has guards of its own, in its driver chip (facts from Samsung's
+driver for it):
+
+- the automatic current limit (ACL): up to 15 % off when more than half of all
+  the light is asked for. Samsung keeps it on. **On here since round 148**
+  (`B2L BACKLIGHT: the panel's current limit`; `b2l_panel_acl=0` leaves it out);
+- voltage by the panel's temperature, which the phone has to tell it: not told
+  here, the panel stays at the value it starts with;
+- the clock of the always-on display moved about by the chip itself: this port
+  has no always-on display.
+
+Nothing in that driver counts the wear of single pixels: what evens it out is
+not in the chip.
 
 An iPhone also says where its buttons are (`side-button-location`,
 `volume-up-button-location`, `volume-down-button-location`: five u32, the

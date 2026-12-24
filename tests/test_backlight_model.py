@@ -10,6 +10,7 @@ MODEL = ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_backlight_model.h'
 
 TEST = r'''
 #include <assert.h>
+#include <string.h>
 int main(void)
 {
 	uint32_t last = b2l_aor_for_nits(0);
@@ -42,6 +43,17 @@ int main(void)
 	for (uint32_t p = 1; p < B2L_BL_TABLE_STEPS; p++) {
 		assert(b2l_bl_slider_nits(p) > b2l_bl_slider_nits(p - 1));
 	}
+
+	/* the current limit: read back whole or not at all */
+	uint8_t said[B2L_ACL_BYTES];
+	memcpy(said, b2l_acl_control + 1, sizeof(said));
+	assert(b2l_acl_control[0] == 0xb4 && b2l_acl_reads_back(said, B2L_ACL_BYTES));
+	assert(!b2l_acl_reads_back(said, B2L_ACL_BYTES - 1) && !b2l_acl_reads_back(said, 0));
+	for (unsigned i = 0; i < B2L_ACL_BYTES; i++) {
+		said[i] ^= 1;
+		assert(!b2l_acl_reads_back(said, B2L_ACL_BYTES));
+		said[i] ^= 1;
+	}
 	return 0;
 }
 '''
@@ -53,4 +65,11 @@ with tempfile.TemporaryDirectory() as temporary:
     subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                     str(source), '-o', str(work / 'backlight')], check=True)
     subprocess.run([str(work / 'backlight')], check=True)
-print('brightness to AOR, fades and the slider table: PASS')
+
+# the current limit: only on a panel at a normal level, looked at once, sent again after a wake, and its argument
+code = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LBacklight.h').read_text(encoding='utf-8')
+frame = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp').read_text(encoding='utf-8')
+assert 'fPanelLimit = limit != 0 && b2l_aor_allowed(start) && currentLimit(true);' in code
+assert 'PE_parse_boot_argn("b2l_panel_acl", &limit' in code
+assert 'const bool limit = !fPanelLimit || currentLimit(false);' in frame
+print('brightness to AOR, fades, the slider table and the current limit: PASS')

@@ -22,8 +22,12 @@
  * normal range, and the latch. Each fade's last value is read back; the first
  * one that does not match stops all writing for the boot.
  *
+ * Round 148: the panel's own guard is on too, Samsung's automatic current limit
+ * (ACL): b2l_backlight_model.h, currentLimit() below. Two packets more.
+ *
  * Boot arguments: b2l_backlight=0 no service and no command; b2l_backlight=1
- * the service and the log, no command; 2 (default) everything.
+ * the service and the log, no command; 2 (default) everything. b2l_panel_acl=0
+ * leaves the current limit as the boot loader left it.
  */
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSDictionary.h>
@@ -226,6 +230,38 @@ AppleCLCD::aorPackets(uint32_t aor)
 	return sent == 4;
 }
 
+/*
+ * The panel's current limit switched on, frames held: key, control, on, latch,
+ * key. Once a boot (look) what was there is read first and what is there after;
+ * a control that does not read back is switched off again and not sent any more.
+ */
+bool
+AppleCLCD::currentLimit(bool look)
+{
+	static const uint8_t on[] = { 0x55, B2L_ACL_ON }, off[] = { 0x55, B2L_ACL_OFF }, latch[] = { 0xf7, 0x03 };
+	uint8_t before[B2L_ACL_BYTES] = { 0 }, after[B2L_ACL_BYTES] = { 0 };
+	unsigned had = 0, got = 0;
+	uint32_t intsrc = 0, report = 0;
+
+	unsigned sent = dcsWrite(kPanelKey2On, sizeof(kPanelKey2On));
+	if (look) {
+		(void)dsimRead(b2l_acl_control[0], before, sizeof(before), &had, &intsrc, &report);
+	}
+	sent += dcsWrite(b2l_acl_control, sizeof(b2l_acl_control)) + dcsWrite(on, sizeof(on)) + dcsWrite(latch, sizeof(latch));
+	bool good = sent == 4;
+	if (look) {
+		(void)dsimRead(b2l_acl_control[0], after, sizeof(after), &got, &intsrc, &report);
+		good = good && b2l_acl_reads_back(after, got);
+		if (!good) {
+			(void)(dcsWrite(off, sizeof(off)) + dcsWrite(latch, sizeof(latch)));
+		}
+		b2l_diag_record("B2L BACKLIGHT: the panel's current limit: %02x%02x%02x%02x%02x%02x (%u) before, "
+		    "%02x%02x%02x%02x%02x%02x (%u) after: %s\n", before[0], before[1], before[2], before[3], before[4], before[5], had,
+		    after[0], after[1], after[2], after[3], after[4], after[5], got, good ? "on, 15 % at most" : "NOT taken, switched off");
+	}
+	return (dcsWrite(kPanelKey2Off, sizeof(kPanelKey2Off)) == 1) && good;
+}
+
 void
 AppleCLCD::brightnessMain(void *owner, wait_result_t result __unused)
 {
@@ -245,6 +281,9 @@ AppleCLCD::brightnessRun(void)
 		dcsWrite(kPanelKey2On, sizeof(kPanelKey2On));
 		start = aorRead();
 		dcsWrite(kPanelKey2Off, sizeof(kPanelKey2Off));
+		int limit = 1;
+		PE_parse_boot_argn("b2l_panel_acl", &limit, sizeof(limit));
+		fPanelLimit = limit != 0 && b2l_aor_allowed(start) && currentLimit(true);
 		holdFrames(false);
 	}
 	IOLockUnlock(fPanelLock);

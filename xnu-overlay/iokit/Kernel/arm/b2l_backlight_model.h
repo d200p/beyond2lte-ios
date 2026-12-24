@@ -13,6 +13,7 @@
  */
 #ifndef _B2L_BACKLIGHT_MODEL_H
 #define _B2L_BACKLIGHT_MODEL_H
+#include <stdbool.h>
 #include <stdint.h>
 
 #define B2L_AOR_BRIGHTEST       0x0014u
@@ -23,6 +24,37 @@ static inline int
 b2l_aor_allowed(uint32_t aor)
 {
 	return aor >= B2L_AOR_BRIGHTEST && aor <= B2L_AOR_DARKEST;
+}
+
+/*
+ * The panel's own guard (round 148): ACL, the automatic current limit. When more
+ * than half of the light the whole panel could give is asked for, over the mean
+ * of the last 32 pictures, the panel takes up to 15 % off. Less current, heat and
+ * wear on white pages; nothing changes on dark ones. Samsung's driver has it on
+ * for every brightness below its high range with these very values (facts from
+ * LineageOS's beyond1lte kernel, adaptive_control 5, which this phone's recovery
+ * shows too); this port sent neither.
+ */
+#define B2L_ACL_BYTES   6
+#define B2L_ACL_ON      0x02
+#define B2L_ACL_OFF     0x00
+static const uint8_t b2l_acl_control[1 + B2L_ACL_BYTES] = {
+	0xb4, 0x00,
+	0x55,                   /* the mean of 32 pictures */
+	0x40, 0xff,             /* from half on */
+	0x50, 0x00,             /* 15 % at most */
+};
+
+/* what the panel says of it, after: the same six bytes */
+static inline bool
+b2l_acl_reads_back(const uint8_t *bytes, unsigned count)
+{
+	for (unsigned i = 0; i < B2L_ACL_BYTES; i++) {
+		if (count != B2L_ACL_BYTES || bytes[i] != b2l_acl_control[1 + i]) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /* Nits (16.16) and the AOR for them: 1 to 1060 nits, what iOS asks for, on a log
