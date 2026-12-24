@@ -316,6 +316,7 @@ b2l_bo_va_page(uint64_t va)
 #define B2L_CPU_STANDBY_QUIET  12              /* 3 s at the slower look */
 #define B2L_CPU_STANDBY_UP     30              /* display off: percent of all CPUs to lift the rates */
 #define B2L_CPU_STANDBY_DOWN   15
+#define B2L_CPU_DRAWN_QUIET    30              /* display off: looks (100 ms) without a drawing before the phone is idle */
 #define B2L_CPU_TEMP_NS        2000000000ull   /* between two temperature readings */
 #define B2L_CPU_REPORT_READS   8               /* readings per log line */
 #define B2L_GPU_TEMP_EVERY_NS  2000000000ull
@@ -426,7 +427,11 @@ class B2LMali : public IOService {
 	bool setRate(uint32_t domain, uint32_t khz);
 	bool setCluster(unsigned cluster, uint32_t khz);
 	void memoryClock();
-	uint32_t mifKHz;                /* the last memory clock asked for, 0 unknown */
+	volatile uint32_t mifKHz;       /* the last memory clock asked for, 0 unknown */
+	volatile bool panelSleeps;      /* round 147: the memory's clock may change; written under runtimeLock */
+	uint32_t memoryFullKHz;         /* what it goes back up to */
+	struct b2l_ask memoryAsk;
+	void sleepMemory(bool busy);
 public:
 	void displayMemory(bool on);
 	void pmicPowerOffPrepare();
@@ -1572,7 +1577,8 @@ B2LMali::clusterBoost()
 	 * display off the lift to boot rates takes a load of its own. */
 	struct b2l_acpm_load standbyLoad = { 0, 0 };
 	struct b2l_acpm_load one[B2L_CPU_CLUSTERS] = {};
-	unsigned bigStep = 0;
+	struct b2l_acpm_drawing drawing = {};
+	unsigned bigStep = 0, told = 0;
 	int holding = 0;
 	bool measured = false, wasStandby = false, touched = false, blind = false;
 	unsigned dumped = 0, changes = 0, reads = 0, percent = 0, touches = 0;
@@ -1610,6 +1616,7 @@ B2LMali::clusterBoost()
 		for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
 			up[i] += rates[i] > b2l_cpu_clusters[i].boot_khz ? pass - passed : 0;
 		}
+		const uint64_t looked = passed;
 		passed = pass;
 		if (dumped < sizeof(dumps) / sizeof(dumps[0]) && nowNS() >= dumps[dumped] * 1000000000ull) {
 			busyDump(dumps[dumped++]);
@@ -1673,15 +1680,21 @@ B2LMali::clusterBoost()
 			}
 		}
 		bool raised = false;
-		/* Display off: standby rates, and boot rates at most under load. */
-		bool standby = enabled && b2l_fb_display_is_off();
+		/* Display off: standby rates, and boot rates at most under load. Round 147: not while the phone draws for another
+		 * display, which would get 520 MHz to draw and encode with: then as with its own display on. */
+		const bool dark = b2l_fb_display_is_off(), drew = drawing.on;
+		b2l_acpm_drawing_step(&drawing, dark, gB2LChainEndNS >= looked, B2L_CPU_DRAWN_QUIET);
+		bool standby = enabled && dark && !drawing.on;
 		if (standby != wasStandby) {
-			b2l_diag_record("B2L ACPM: display %s, CPUs %s\n", standby ? "off" : "on",
-			    standby ? "at standby clocks, no boost" : "back to load-driven clocks");
+			if (drawing.on == drew || told++ < 40) {
+				b2l_diag_record("B2L ACPM: display %s%s, CPUs %s\n", dark ? "off" : "on",
+				    drawing.on ? " and drawing for another one" : dark && drew ? ", nothing drawn any more" : "",
+				    standby ? "at standby clocks, no boost" : "back to load-driven clocks");
+			}
 			wasStandby = standby;
-			/* The memory clock follows the panel itself: displayMemory, called by
-			 * the framebuffer while the panel sleeps. */
 		}
+		/* Before the clusters: whoever draws or works waits for the memory too. displayMemory follows the panel. */
+		sleepMemory(drawing.on || standbyLoad.boosted);
 		for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
 			uint32_t want = b2l_cpu_clusters[i].boot_khz;
 			if (standby) {
@@ -3619,9 +3632,6 @@ B2LMali::presentScaled(uint32_t source_id, uint32_t panel_id, uint32_t width, ui
  * and nothing lowered it (boot 31 standby: 410-620 mA); 546 MHz is an entry of
  * the MIF FVMAP table boot 32 logged (421..2093).
  */
-/* osfmk/arm64/b2l_wifi_diag.c: 1 once the Wi-Fi chip has been given memory (firmware download onward) */
-extern "C" volatile int b2l_wifi_dma_live;
-
 void
 B2LMali::displayMemory(bool on)
 {
@@ -3636,26 +3646,17 @@ B2LMali::displayMemory(bool on)
 		return;
 	}
 	/*
-	 * Round 113: boot 112 stopped at a panel wake, right after the memory clock went from 421 to 2093 MHz while the
-	 * Wi-Fi chip was writing into memory over PCIe (the end of a join: keys and allmulti answered); boot 111, with
-	 * no such change while the link worked, did not. While the radio is up the memory stays at its rate (more power
-	 * while the panel sleeps); b2l_mif_wifi=1 lowers it as before.
+	 * Round 113 kept the clock up while the Wi-Fi chip had memory, suspected of boot 112's stop. Boot 113 stopped all
+	 * the same with the clock left alone: it was SHA-1 through a NULL table (round 114, docs/wifi-bringup.md). The rule
+	 * outlived its reason until round 147: boot 155 drew 430 mA with the display off and nothing running.
 	 */
-	int mifWifi = 0;
-	PE_parse_boot_argn("b2l_mif_wifi", &mifWifi, sizeof(mifWifi));
-	if (!on && b2l_wifi_dma_live && !mifWifi) {
-		static unsigned said;
-		if (said++ < 4) {
-			b2l_diag_record("B2L ACPM: memory kept at %u kHz while the panel sleeps: the Wi-Fi chip writes into memory\n",
-			    mifKHz);
-		}
-		return;
-	}
 	uint32_t want = on ? (uint32_t)mif : B2L_MIF_STANDBY_KHZ;
 	if (runtimeLock == NULL) {
 		return;         /* before start() finished: ACPM is not up either */
 	}
 	lockRuntime();
+	memoryFullKHz = (uint32_t)mif;
+	panelSleeps = !on;
 	bool ready = acpmReady && want != mifKHz;
 	/* Once a display change, so asked twice rather than after a pause. Without a reply the clock is not known. */
 	int answered = ready && (b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want) ||
@@ -3668,6 +3669,32 @@ B2LMali::displayMemory(bool on)
 		b2l_diag_record("B2L ACPM: memory %u kHz, %s, reply=%d\n", want,
 		    on ? "before the panel wakes" : "panel asleep", answered);
 	}
+}
+
+/*
+ * Round 147, from the clusters' thread at every look: with the panel asleep the memory is slow only while nothing needs it.
+ * What needs it is the same that lifts the CPUs then: a load, or a picture drawn for another display. Never while the panel
+ * is awake or waking (boots 33 to 35: a change under a running panel left stripes): displayMemory(true) ends it first.
+ */
+void
+B2LMali::sleepMemory(bool busy)
+{
+	static unsigned said;
+	/* Looked at without the lock, which asks the GPU's runner for its turn: nearly every look ends here. */
+	if (!panelSleeps || mifKHz == (busy ? memoryFullKHz : B2L_MIF_STANDBY_KHZ)) {
+		return;
+	}
+	lockRuntime();
+	const uint32_t want = busy ? memoryFullKHz : B2L_MIF_STANDBY_KHZ;
+	if (panelSleeps && acpmReady && want != mifKHz && b2l_ask_due(&memoryAsk, nowNS())) {
+		const bool answered = b2l_ask_heard(&memoryAsk, b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want), nowNS());
+		mifKHz = answered ? want : 0;
+		if (said++ < 40 || !answered) {
+			b2l_diag_record("B2L ACPM: memory %u kHz, panel asleep and %s, reply=%d\n", want,
+			    busy ? "work to do" : "nothing to do", answered);
+		}
+	}
+	IOLockUnlock(runtimeLock);
 }
 
 extern "C" void

@@ -29,6 +29,8 @@
 #include <arm64/b2l_diag.h>
 #include "b2l_battery_model.h"
 #include "b2l_thermistor.h"
+#include "b2l_domains.h"
+#include "b2l_soc.h"
 
 #define B2L_BAT_HSI2C        0x15D60000ull
 #define B2L_BAT_GPIO         0x15C30000ull   /* pinctrl@15C30000 (CMGP) */
@@ -289,6 +291,9 @@ class B2LBattery : public IOService {
 	int thermLast, thermSaidCenti;
 	/* Round 136: what the phone draws in each stretch of display on or off. */
 	struct b2l_power_period period;
+	volatile uint8_t *pmu;                  /* round 147: which blocks have power, only read */
+	uint32_t poweredSaid[2];                /* with the display on, off: what was said last, and 1 << 31 */
+	unsigned poweredLines;
 	uint64_t periodBusy, periodIdle;
 	unsigned periodLines;
 public:
@@ -594,6 +599,7 @@ B2LBattery::thermistor(struct b2l_battery_state *s)
 }
 
 extern "C" int b2l_fb_display_is_off(void);
+extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
 
 /* The last plausible battery temperature, for B2LTorch's heat guard. */
@@ -681,6 +687,22 @@ B2LBattery::sample()
 			    done.off ? "off" : "on", seconds, b2l_power_period_mean(&done), done.lowest, done.highest,
 			    done.external ? "a charger was attached" : "no charger", ticks != 0 ? (unsigned)(((busy - periodBusy) * 100) / ticks) : 0,
 			    t / 100, (t < 0 ? -t : t) % 100, thermWatch.trusted ? "" : " by the gauge's old register");
+		}
+		/* Round 147: a minute into a stretch, when what follows the change of display is over, and only when it is news. */
+		if (period.samples == 4 && poweredLines < 40) {
+			if (pmu == NULL) {
+				pmu = (volatile uint8_t *)ml_io_map(B2L_SOC_PMU_PA, B2L_DOMAINS_BYTES);
+			}
+			const uint32_t on = pmu != NULL ? b2l_domains_read(pmu) : 0;
+			if (pmu != NULL && poweredSaid[period.off] != (on | 1u << 31)) {
+				char have[128], lack[128];
+				poweredSaid[period.off] = on | 1u << 31;
+				poweredLines++;
+				b2l_domains_names(on, have, sizeof(have));
+				b2l_domains_names(~on, lack, sizeof(lack));
+				b2l_diag_record("B2L BATTERY: with the display %s, %d mA on average: blocks with power:%s; without:%s\n",
+				    period.off ? "off" : "on", s.avg_milliamps, have, lack);
+			}
 		}
 		if (period.samples == 1) {
 			periodBusy = busy;

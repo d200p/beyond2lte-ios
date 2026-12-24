@@ -5536,10 +5536,9 @@ out:
 
 /* S10 port, modes 11 and 12: the same sequence later, in its own kernel thread. */
 static uint32_t wifi_deferred_mode;
-/* Round 113: 1 from the firmware download on (the chip writes into memory over PCIe): the memory clock is then left
- * alone while the panel sleeps (iokit/Kernel/arm/B2LMali.cpp, displayMemory; boot 112 stopped at such a change). */
+/* Round 113: 1 from the firmware download on (the chip writes into memory over PCIe); B2LBluetooth.cpp waits for it. The
+ * memory's clock no longer depends on it (round 147, iokit/Kernel/arm/B2LMali.cpp, displayMemory). */
 volatile int b2l_wifi_dma_live;
-extern void b2l_mif_for_display(int on);   /* iokit/Kernel/arm/B2LMali.cpp: the memory clock at its display rate */
 /* Round 103: b2l_wifi_defer=S moves the deferred run (30 to 3600 s; the
  * user asked for 60, a minute after start). Without it: WIFI_DEFER_S. */
 static uint32_t wifi_defer_s = WIFI_DEFER_S;
@@ -5550,8 +5549,6 @@ wifi_deferred(void *argument, wait_result_t result)
     (void)argument;
     (void)result;
     delay_for_interval(wifi_defer_s, NSEC_PER_SEC);
-    /* the memory at its rate before the chip is given any (the panel may be asleep, the rate then lowered) */
-    b2l_mif_for_display(1);
     b2l_wifi_dma_live = 1;
     wlog("mode %u: deferred run begins, %u ms after the kernel started\n", wifi_deferred_mode, wifi_ms());
     wifi_diag_run(wifi_deferred_mode);

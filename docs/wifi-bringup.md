@@ -1833,7 +1833,8 @@ No name or passphrase appears in the log.
   `b2l_panic_recovery=0` keeps it halted.
 - Round 113's fixed memory clock stays for this round, so that one thing
   changes at a time. It costs standby power; it is to be undone
-  (`b2l_mif_wifi=1`) once the link holds.
+  (`b2l_mif_wifi=1`) once the link holds. (Undone in round 147, and the
+  argument is gone: `docs/power.md`.)
 - Scan results carry the channel flags the scan asked with, from
   malthiscode/ios-b1lte 71ec7719 (12 December, iOS 27). CoreWiFi's
   auto-join drops a result whose channel is not exactly one it asked for,

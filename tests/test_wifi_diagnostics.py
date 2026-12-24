@@ -137,7 +137,6 @@ unsigned b2l_net_waiting(void) { assert(0); return 0; }
 int b2l_fb_display_is_off(void) { assert(0); return 0; }
 void b2l_net_report(void) { assert(0); }
 /* round 111: iOS's Wi-Fi (bsd/net/b2l_wifi_sta.c), never reached here */
-void b2l_mif_for_display(int on) { (void)on; }
 int b2l_net_attach_wireless(const uint8_t address[6]) { (void)address; assert(0); return -1; }
 int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass,
     unsigned pass_len) { (void)address; (void)ssid; (void)ssid_len; (void)pass; (void)pass_len; assert(0); return -1; }

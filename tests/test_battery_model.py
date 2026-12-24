@@ -25,6 +25,8 @@ PROGRAM = r'''
 #include <assert.h>
 #include <stdio.h>
 #include "b2l_battery_model.h"
+#include "b2l_domains.h"
+#include <string.h>
 static struct b2l_battery_state run(struct b2l_battery_raw r){struct b2l_battery_state s;b2l_battery_decode(&r,&s);return s;}
 int main(void){
 ''' + cases + r'''
@@ -116,7 +118,19 @@ int main(void){
   assert(lines==2&&done.samples==90&&secs==1800&&!done.off&&b2l_power_period_mean(&done)<=-1000&&b2l_power_period_mean(&done)>=-1002);
   struct b2l_power_period none={0};assert(b2l_power_period_mean(&none)==0);
  }
- puts("Battery model: UEFI fast-mode timing, MAX77705 units/rounding, charger states, fallback and plausibility charger watchdog keep-alive, empty as the stock phone has it, the drain of each stretch PASS");
+ /* Round 147: the blocks with power, from a PMU of the test's own. */
+ {
+  static _Alignas(8) uint8_t page[B2L_DOMAINS_BYTES];char text[128];uint32_t word=0xfffffff1u;
+  assert(b2l_domains_read(page)==0&&b2l_domains_names(0,text,sizeof(text))==0&&!strcmp(text,""));
+  memcpy(page+0x1900,&word,4);memcpy(page+0x1e00,&word,4);assert(b2l_domains_read(page)==0);      /* the settings are not the state */
+  memcpy(page+0x1904,&word,4);memcpy(page+0x2104,&word,4);memcpy(page+0x2b04,&word,4);
+  assert(b2l_domains_read(page)==0x8041u&&b2l_domains_names(b2l_domains_read(page),text,sizeof(text))==3&&!strcmp(text," audio g3d vra2"));
+  word=0xfffffffeu;memcpy(page+0x1904,&word,4);assert(b2l_domains_read(page)==0x8040u);
+  assert(b2l_domains_names(~0u,text,sizeof(text))==16&&strlen(text)<sizeof(text));
+  char small[8];assert(b2l_domains_names(0x3u,small,sizeof(small))==1&&!strcmp(small," audio"));
+  for(unsigned i=0;i<B2L_DOMAINS_COUNT;i++)assert(b2l_domains[i].at+4<B2L_DOMAINS_BYTES&&(i==0||b2l_domains[i].at>b2l_domains[i-1].at));
+ }
+ puts("Battery model: UEFI fast-mode timing, MAX77705 units/rounding, charger states, fallback and plausibility charger watchdog keep-alive, empty as the stock phone has it, the drain of each stretch, the blocks with power PASS");
  return 0;
 }
 '''

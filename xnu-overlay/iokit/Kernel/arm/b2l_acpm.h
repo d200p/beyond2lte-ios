@@ -231,6 +231,36 @@ b2l_acpm_load_step(struct b2l_acpm_load *load, uint32_t percent, uint32_t up, ui
 	}
 }
 
+/*
+ * Round 147: the phone draws with its own display off: CarPlay's picture, which a locked phone goes on making for the car.
+ * Two looks in a row that each saw the GPU end something begin it (a single one is a program that refreshes a widget), and
+ * a run of looks without any ends it.
+ */
+struct b2l_acpm_drawing {
+	uint32_t with, without;
+	int on;
+};
+
+static inline int
+b2l_acpm_drawing_step(struct b2l_acpm_drawing *d, int dark, int worked, uint32_t quiet_limit)
+{
+	if (!dark) {
+		d->with = d->without = 0;
+		d->on = 0;
+	} else if (worked) {
+		d->without = 0;
+		d->with += d->with < 2;
+		d->on = d->on || d->with >= 2;
+	} else {
+		d->with = 0;
+		if (d->on && ++d->without >= quiet_limit) {
+			d->without = 0;
+			d->on = 0;
+		}
+	}
+	return d->on;
+}
+
 /* The load of the busiest of the CPUs in mask between two samples, in percent. */
 static inline uint32_t
 b2l_acpm_busiest(const uint64_t *busy0, const uint64_t *idle0, const uint64_t *busy1, const uint64_t *idle1,

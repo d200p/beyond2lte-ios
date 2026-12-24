@@ -10,7 +10,7 @@ import re, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LMali.cpp').read_text(encoding='utf-8')
 # the marks as the driver has them
-MARKS = {n: re.search(r'(?m)^#define B2L_CPU_%s +(\d+)\b' % n, DRIVER)[1] for n in ('LOAD_UP', 'LOAD_DOWN', 'QUIET_POLLS', 'ONE_UP', 'ONE_DOWN', 'ONE_QUIET', 'POLL_MS')}
+MARKS = {n: re.search(r'(?m)^#define B2L_CPU_%s +(\d+)\b' % n, DRIVER)[1] for n in ('LOAD_UP', 'LOAD_DOWN', 'QUIET_POLLS', 'ONE_UP', 'ONE_DOWN', 'ONE_QUIET', 'POLL_MS', 'DRAWN_QUIET')}
 TEST = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -121,6 +121,21 @@ int main(void) {
    for (int n = 0; n < 10; n++) { b2l_acpm_load_step(&all, 1, LOAD_UP, LOAD_DOWN, QUIET_POLLS); b2l_acpm_load_step(&cpu, 5, ONE_UP, ONE_DOWN, ONE_QUIET); }
    assert(!all.boosted && !cpu.boosted);
   }
+ }
+ /* Round 147: a picture for the car while the phone's own display is off. One job by itself is not it, two looks in a row
+  * are; a picture that stands still for a moment does not end it, three seconds do, and so does the phone's own display. */
+ {
+  struct b2l_acpm_drawing d = { 0, 0, 0 };
+  assert(DRAWN_QUIET * POLL_MS == 3000);
+  for (int n = 0; n < 50; n++) assert(!b2l_acpm_drawing_step(&d, 1, n % 2, DRAWN_QUIET));
+  assert(b2l_acpm_drawing_step(&d, 1, 1, DRAWN_QUIET) && b2l_acpm_drawing_step(&d, 1, 1, DRAWN_QUIET));
+  for (int n = 0; n < 3; n++) {
+   for (int q = 0; q < DRAWN_QUIET - 1; q++) assert(b2l_acpm_drawing_step(&d, 1, 0, DRAWN_QUIET));
+   assert(b2l_acpm_drawing_step(&d, 1, 1, DRAWN_QUIET));
+  }
+  for (int q = 0; q < DRAWN_QUIET; q++) assert(b2l_acpm_drawing_step(&d, 1, 0, DRAWN_QUIET) == (q < DRAWN_QUIET - 1));
+  assert(!b2l_acpm_drawing_step(&d, 1, 1, DRAWN_QUIET) && b2l_acpm_drawing_step(&d, 1, 1, DRAWN_QUIET));
+  assert(!b2l_acpm_drawing_step(&d, 0, 1, DRAWN_QUIET) && !b2l_acpm_drawing_step(&d, 0, 1, DRAWN_QUIET) && !b2l_acpm_drawing_step(&d, 1, 1, DRAWN_QUIET));
  }
  /* Round 124: the busiest CPU of a cluster; one with no ticks counts for nothing. */
  uint64_t b0[8] = { 0 }, i0[8] = { 0 }, b1[8] = { 1, 2, 3, 0, 5, 1, 9, 0 }, i1[8] = { 9, 8, 7, 0, 5, 9, 1, 10 };

@@ -1200,8 +1200,6 @@ void b2l_net_report(void) { assert(net_attached); net_reports++; }
  * served until the network lets go; then the end. */
 /* Round 112: en0 is made before launchd (before any chip access), then asked for again with the radio: the same en0. */
 static unsigned net_wireless_calls, net_wireless_early;
-static unsigned mif_raised;
-void b2l_mif_for_display(int on) { assert(on && !maps); mif_raised++; }   /* round 113: before the chip has memory */
 int b2l_net_attach_wireless(const uint8_t address[6]) {
     assert(mode >= 26 && net_wireless_calls++ < 2);
     if (net_attached) {
@@ -2016,7 +2014,7 @@ static void reset(unsigned which, unsigned failure) {
     told144 = sent144 = failed144 = heard144 = 0; memset(asked144, 0, sizeof(asked144));
     gone144 = step144 = reads144 = writes144 = moves144 = tx_db144 = pair144 = keys144 = quick144 = mark144 = 0;
     air_steps = air_done_n = air_begun_n = air_cut_said = air_called_off = air_final = air_joined_ms = air_ending_n = 0;
-    net_wireless_calls = net_wireless_early = mif_raised = 0;
+    net_wireless_calls = net_wireless_early = 0;
     memset(host_cpu, 0, sizeof(host_cpu)); memset(host_dram, 0, sizeof(host_dram)); memset(host_dev, 0, sizeof(host_dev));
     wifi_host = NULL; wifi_host_pa = 0; wifi_master = 0;
     memset(tcm11, 0, sizeof(tcm11)); vector0 = 0; r4_io = 0x21; r4_reset = 0;
@@ -3090,7 +3088,7 @@ int main(void) {
     assert(strstr(logs, "mode 18: escan finished after about ") && strstr(logs, "mode 18: channels heard:"));
     assert(strstr(logs, "mode 22: the firmware took "));
     assert(sta_started == 1 && sta_step == 7 && net_wireless == 1 && net_attached == 1 && !net_up);
-    assert(net_wireless_calls == 2 && net_wireless_early && mif_raised == 1);
+    assert(net_wireless_calls == 2 && net_wireless_early);
     assert(strstr(logs, "mode 26: en0 made before launchd (link down), so that configd gives it a network service\n"));
     /* two of the three joins are of the network heard there: one pass of one channel each, in place of the pass of
      * every channel when it is still there, before it when it is gone (and that pass brings no result) */
