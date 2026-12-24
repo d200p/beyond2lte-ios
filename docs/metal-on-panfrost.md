@@ -2207,3 +2207,22 @@ the module takes 3. Now the operands are read once into a list of uses for each 
 (A small module has nothing to save: 6 microseconds each.) `tests/test_air_uses.py` asks both ways of 60,000 modules made at
 random. What the phone gains is to be read in its log: `compute VTMTSComputeFunction1x1: AIR ... ms`, 1045 ms alone and 3600 to
 5400 with six posters in boots 153 and 154, and `module of an earlier library with the same bytes`.
+
+## Round 148: a minute of the first start with a new compiler
+
+Boot 156 was the first with a compiler the phone had not had: what it had
+compiled was of no use, and Core Animation's generic fragment shader
+(`fixed_frag_lph_cpf`, 28,500 NIR instructions) took Panfrost 37 s, its second
+variant 24 s. backboardd makes both before it answers anybody. The screen stood
+still for a minute, and four programs that asked which displays there are gave up
+and ended (callservicesd, chronod, contextstored, replicatord).
+
+The time goes with the square of a shader's size, and it is register allocation:
+for every instruction all values were looked at, and for every value that had to
+go to memory everything was worked out again. `patch_bi_ra.py` keeps what is known
+from one such value to the next. What it decides is unchanged, so the code is
+Mesa's to the bit and the disk cache's name stays: `b2l-pass-check registers`, on
+the build machine, compiles shaders both ways and compares after every round.
+`B2L_RA_OLD=1` is Mesa's way. `patch_bi_steps.py` times the parts of a
+compilation: for a shader of 300 ms or more the log says `N compiled: nir ..,
+instructions .., optimise .., order .., registers .., clauses .., code .. ms`.

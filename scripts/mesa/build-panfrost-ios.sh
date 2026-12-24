@@ -125,6 +125,10 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_trim.py" "$src/src/gallium/drivers
 python3 "$repo/scripts/mesa/b2l-drm/patch_bi_unhandled.py" "$src/src/panfrost/compiler/bifrost_compile.c"
 # Metal's discard_fragment did nothing (boot 154): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_bi_demote.py" "$src/src/panfrost/compiler/bifrost_compile.c"
+# A large shader's registers in a fraction of the time, the same ones (boot 156: 37 s for Core Animation's generic
+# shader), and which part of the compiler takes the time: see the scripts.
+python3 "$repo/scripts/mesa/b2l-drm/patch_bi_ra.py" "$src/src/panfrost/compiler/bi_ra.c"
+python3 "$repo/scripts/mesa/b2l-drm/patch_bi_steps.py" "$src/src/panfrost/compiler/bifrost_compile.c"
 # M4 (boot 83): Panfrost's disk shader cache (shader-cache=enabled above), the
 # driver named by a SHA-1 instead of an ELF build-id: see the script. Round 144:
 # of what decides how a NIR is compiled, the Mesa release, its options and our
@@ -134,9 +138,10 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_bi_demote.py" "$src/src/panfrost/compi
 sum_of() { while IFS= read -r f; do shasum -a 1 "$f"; done | shasum -a 1 | cut -c1-40; }
 layer_id=$(cd "$repo" && find scripts/mesa -type f ! -name '*.pyc' | LC_ALL=C sort | sum_of)
 # patch_bi_unhandled.py is left out: it changes nothing for a NIR the compiler has all the code for, and the others
-# (a load_constant) no longer reach it, so what the phone has compiled stays good.
-patches_id=$(cd "$repo" && find scripts/mesa/b2l-drm -type f -name 'patch_*.py' ! -name patch_bi_unhandled.py |
-  LC_ALL=C sort | sum_of)
+# (a load_constant) no longer reach it, so what the phone has compiled stays good. So are patch_bi_ra.py, whose code is
+# Mesa's to the bit (b2l-pass-check registers, below, stops the build if it is not), and patch_bi_steps.py, a clock.
+patches_id=$(cd "$repo" && find scripts/mesa/b2l-drm -type f -name 'patch_*.py' ! -name patch_bi_unhandled.py \
+  ! -name patch_bi_ra.py ! -name patch_bi_steps.py | LC_ALL=C sort | sum_of)
 cache_id=$(printf '%s\n' "$(basename "$src")" "${args[@]}" "$patches_id" | shasum -a 1 | cut -c1-40)
 echo "disk shader cache id: $cache_id, layer $layer_id" | tee "$build/cache-id.txt"
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_disk_cache.py" "$src/src/gallium/drivers/panfrost/pan_disk_cache.c" \
@@ -209,6 +214,11 @@ EOF
   fi
   echo "pass-check: without Mesa's table of types it crashes, as boot 141 did"
   "$build/host/$check" 2>&1 | tee "$build/pass-check.log" | tail -200
+  # patch_bi_ra.py: both ways, after every round and then the code; with the whole register file, and with a small one.
+  for small in "" spill; do
+    BIFROST_MESA_DEBUG=$small "$build/host/$check" registers 2>&1 | tee -a "$build/pass-check.log" | tail -60
+  done
+  NIR_DEBUG=novalidate "$build/host/$check" registers-large 2>&1 | tee -a "$build/pass-check.log" | tail -60
   # Round 146: small shaders of our own through the AIR frontend, run by NIR's constant folding (air2nir --eval).
   # Said and not judged: this clang's bitcode is not the Metal compiler's, and the reader was made for that one.
   air=src/compiler/air/air2nir

@@ -485,6 +485,7 @@ hold_types(void)
 
 /* patch_bi_unhandled.py: Panfrost's compiler met an operation it has no code for (it reads as 0). */
 extern void (*b2l_compiler_says)(const char *name);
+unsigned b2l_compile_steps(char *text, size_t size);       /* patch_bi_steps.py */
 
 static void
 compiler_says(const char *name)
@@ -5761,6 +5762,15 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 		    "same", function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "-", vs_ms,
 		    fs_ms, fs_keyed ? fs_key[0] : 0, fs_keyed ? fs_key[1] : 0, fs_keyed ? fs_key[2] : 0,
 		    fs_keyed ? fs_key[3] : 0, pkeyed ? "yes" : "no");
+	}
+	/* Round 148: and where the time went (patch_bi_steps.py); nothing is said of a shader the disk cache had. */
+	if (fs_ms >= 300 || vs_ms >= 300) {
+		char steps[256];
+		const unsigned compiled = b2l_compile_steps(steps, sizeof(steps));
+		if (compiled != 0) {
+			b2l_drm_note("mtl M4: pipeline %s + %s: %u compiled: %s", function_name(desc->vertex),
+			    desc->fragment != NULL ? function_name(desc->fragment) : "-", compiled, steps);
+		}
 	}
 	const struct stage_bindings *bv = &p->bind[B2L_MTL_VERTEX], *bf = &p->bind[B2L_MTL_FRAGMENT];
 	char text[64];

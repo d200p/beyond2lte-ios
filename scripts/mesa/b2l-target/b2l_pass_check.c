@@ -19,7 +19,11 @@
  * then the same read left to the compiler, which has no code for it (boot 153:
  * the Pride wallpaper's extension ended there): it must say so and go on.
  *
- * b2l-pass-check             all of it
+ * Round 148: the registers of large shaders (patch_bi_ra.py): Mesa's way and ours, what is known after every value that went
+ * to memory and the code that comes out, to the bit; and how long both take.
+ *
+ * b2l-pass-check             all of it but the registers
+ * b2l-pass-check registers   those, many small ones; registers-large: as large as Core Animation's generic shader
  * b2l-pass-check no-types    without hold_types(): must crash, as the phone did
  */
 #undef NDEBUG
@@ -607,11 +611,184 @@ check_discard(void)
 	return 0;
 }
 
+/* ---- the registers of large shaders (patch_bi_ra.py) ---- */
+
+extern int b2l_ra_mode;
+unsigned b2l_compile_steps(char *text, size_t size);
+
+/* `width` values alive all along, changed at random `steps` times: in branches, in a loop, by texture reads. */
+static nir_shader *
+make_crowd(uint32_t seed, unsigned steps, unsigned width)
+{
+	nir_def *in, *v[256], *kept[256];
+	nir_variable *out;
+	state = seed * 2654435761u + 7;
+	nir_builder b = begin(&in, &out, 0);
+	assert(width <= 256);
+	for (unsigned i = 0; i < width; i++) {
+		v[i] = nir_iadd(&b, nir_imul_imm(&b, nir_channel(&b, in, i % WORDS), 2 * i + 3), nir_imm_int(&b, (int)rnd(1u << 20)));
+	}
+	for (unsigned n = 0; n < steps;) {
+		const unsigned kind = rnd(12), inside = 8 + rnd(120);
+		nir_loop *loop = NULL;
+		nir_variable *turns = NULL, *carried[4];
+		unsigned which[4];
+		nir_if *branch = NULL;
+		if (kind < 3) {
+			branch = nir_push_if(&b, nir_ult(&b, v[rnd(width)], v[rnd(width)]));
+			memcpy(kept, v, sizeof(kept));
+		} else if (kind == 3) {
+			turns = nir_local_variable_create(b.impl, glsl_uint_type(), "turns");
+			nir_store_var(&b, turns, nir_iand_imm(&b, v[rnd(width)], 15), 1);
+			for (unsigned i = 0; i < 4; i++) {
+				which[i] = rnd(width);
+				carried[i] = nir_local_variable_create(b.impl, glsl_uint_type(), "carried");
+				nir_store_var(&b, carried[i], v[which[i]], 1);
+			}
+			loop = nir_push_loop(&b);
+			nir_def *left = nir_load_var(&b, turns);
+			nir_push_if(&b, nir_ieq_imm(&b, left, 0));
+			nir_jump(&b, nir_jump_break);
+			nir_pop_if(&b, NULL);
+			nir_store_var(&b, turns, nir_iadd_imm(&b, left, -1), 1);
+			memcpy(kept, v, sizeof(kept));
+		}
+		for (unsigned i = 0; i < inside; i++, n++) {
+			const unsigned to = rnd(width);
+			nir_def *x = v[rnd(width)], *y = v[rnd(width)], *z = v[to];
+			switch (rnd(7)) {
+			case 0: v[to] = nir_iadd(&b, nir_ixor(&b, x, z), y); break;
+			case 1: v[to] = nir_ixor(&b, nir_imul(&b, x, y), z); break;
+			case 2: v[to] = nir_fadd(&b, nir_fmul(&b, nir_u2f32(&b, x), nir_u2f32(&b, y)), z); break;
+			case 3: v[to] = nir_iadd(&b, nir_bcsel(&b, nir_ult(&b, x, y), x, z), nir_ushr_imm(&b, y, 1 + rnd(8))); break;
+			case 4: v[to] = nir_ior(&b, nir_iand(&b, x, z), nir_ishl_imm(&b, y, 1 + rnd(8))); break;
+			case 5: v[to] = nir_isub(&b, nir_umax(&b, x, y), z); break;
+			default: {
+				/* a level that is not a constant: two registers in, four out, the same ones (a tied instruction) */
+				if (rnd(4) != 0) {
+					v[to] = nir_ixor(&b, z, nir_iadd(&b, x, y));
+					break;
+				}
+				nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+				tex->op = nir_texop_txl;
+				tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+				tex->dest_type = nir_type_float32;
+				tex->coord_components = 2;
+				tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, nir_u2f32(&b, x), nir_u2f32(&b, y)));
+				tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(&b, nir_iand_imm(&b, z, 7)));
+				nir_def_init(&tex->instr, &tex->def, 4, 32);
+				nir_builder_instr_insert(&b, &tex->instr);
+				for (unsigned c = 0; c < 4; c++) {
+					v[(to + c) % width] = nir_iadd(&b, nir_channel(&b, &tex->def, c), v[(to + c) % width]);
+				}
+				break;
+			}
+			}
+		}
+		if (branch != NULL) {
+			nir_push_else(&b, branch);
+			nir_def *other[256];
+			memcpy(other, kept, sizeof(other));
+			for (unsigned i = 0; i < 12; i++) {
+				const unsigned to = rnd(width);
+				other[to] = nir_iadd(&b, nir_imul(&b, other[rnd(width)], other[rnd(width)]), other[to]);
+			}
+			nir_pop_if(&b, branch);
+			for (unsigned i = 0; i < width; i++) {
+				if (v[i] != other[i]) {
+					v[i] = nir_if_phi(&b, v[i], other[i]);
+				}
+			}
+		} else if (loop != NULL) {
+			/* what the turn made goes to the next one in four places; the rest is as before the loop */
+			for (unsigned i = 0; i < 4; i++) {
+				nir_store_var(&b, carried[i], nir_ixor(&b, v[which[i]], nir_load_var(&b, carried[i])), 1);
+			}
+			nir_pop_loop(&b, loop);
+			memcpy(v, kept, sizeof(v));
+			for (unsigned i = 0; i < 4; i++) {
+				v[which[i]] = nir_load_var(&b, carried[i]);
+			}
+		}
+	}
+	nir_def *acc = v[0];
+	for (unsigned i = 1; i < width; i++) {
+		acc = nir_iadd(&b, nir_imul_imm(&b, acc, 33), v[i]);
+	}
+	finish(&b, out, acc);
+	b.shader->info.num_textures = 1;
+	return b.shader;
+}
+
+struct code {
+	struct util_dynarray binary;
+	struct pan_shader_info info;
+	char steps[256];
+};
+
+static struct code
+code_of(const nir_shader *made, int mode)
+{
+	struct code c = { 0 };
+	nir_shader *nir = nir_shader_clone(NULL, made);
+	nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, MESA_SHADER_FRAGMENT);
+	nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, MESA_SHADER_FRAGMENT);
+	bifrost_preprocess_nir(nir, GPU_ID);
+	struct panfrost_compile_inputs inputs = { .gpu_id = GPU_ID };
+	util_dynarray_init(&c.binary, NULL);
+	b2l_ra_mode = mode;
+	(void)b2l_compile_steps(c.steps, sizeof(c.steps));
+	pan_shader_compile_v7(nir, &inputs, &c.binary, &c.info);
+	(void)b2l_compile_steps(c.steps, sizeof(c.steps));
+	ralloc_free(nir);
+	return c;
+}
+
+static int
+check_registers(bool large)
+{
+	unsigned spilled = 0, most = 0, bytes = 0;
+	const unsigned shaders = large ? 2 : 60;
+	for (uint32_t seed = 0; seed < shaders; seed++) {
+		const unsigned steps = large ? 12000 : 200 + seed * 40, width = large ? 70 + 20 * seed : 10 + seed * 7 % 90;
+		nir_shader *made = make_crowd(seed + (large ? 1000 : 0), steps, width);
+		struct code mesa = code_of(made, 1), ours = code_of(made, 0);
+		if (!large) {
+			struct code both = code_of(made, 2);            /* ends the process at the first difference */
+			util_dynarray_fini(&both.binary);
+		} else {
+			printf("pass-check: registers, large %u: Mesa's way: %s\n", seed, mesa.steps);
+			printf("pass-check: registers, large %u: kept:       %s\n", seed, ours.steps);
+			fflush(stdout);
+		}
+		if (mesa.binary.size == 0 || mesa.binary.size != ours.binary.size ||
+		    memcmp(mesa.binary.data, ours.binary.data, mesa.binary.size) != 0 ||
+		    mesa.info.tls_size != ours.info.tls_size || mesa.info.work_reg_count != ours.info.work_reg_count) {
+			fprintf(stderr, "registers, seed %u: %u bytes and %u of memory, not %u and %u\n", seed, ours.binary.size,
+			    ours.info.tls_size, mesa.binary.size, mesa.info.tls_size);
+			return 1;
+		}
+		spilled += ours.info.tls_size != 0;
+		most = MAX2(most, ours.info.tls_size);
+		bytes += ours.binary.size;
+		util_dynarray_fini(&mesa.binary);
+		util_dynarray_fini(&ours.binary);
+		ralloc_free(made);
+	}
+	assert(spilled > 0);
+	printf("pass-check: registers: %u shaders, %u of them with values in memory (at most %u bytes), %u bytes of code, "
+	       "Mesa's to the bit PASS\n", shaders, spilled, most, bytes);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
 	if (argc < 2 || strcmp(argv[1], "no-types") != 0) {
 		hold_types();
+	}
+	if (argc > 1 && strncmp(argv[1], "registers", 9) == 0) {
+		return check_registers(strcmp(argv[1], "registers-large") == 0);
 	}
 	unsigned shaders = 0, gone = 0, spilled = 0, most = 0;
 	for (uint32_t seed = 0; seed < 400; seed++) {
