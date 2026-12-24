@@ -294,6 +294,7 @@ struct b2l_mtl_device {
 		IOSurfaceRef surface;                   /* retained: its ID is not reused while the entry lives */
 		struct pipe_resource *res;              /* held; NULL: a free entry */
 		bool written;                           /* drawn into: newer than the surface */
+		bool give_back;                         /* round 149: by the command buffer that runs (shadows_give_back) */
 		/* Round 126: a two-plane YCbCr texture (b2l_ycc.h, texture_ycc): the
 		 * shadow is RGBA8 and offset and stride are the luma plane's. */
 		struct b2l_ycc ycc;                     /* bits 0: not one */
@@ -2035,7 +2036,8 @@ texture_from_buffer(struct b2l_mtl_buffer *b, const struct b2l_mtl_texture_desc 
  * that surface shares it, so what one draws into it the next one samples. A
  * shadow nothing has drawn into is filled again from the surface when the
  * next texture of it is made (another process may have drawn it with the
- * CPU). The surface is not written back.
+ * CPU). Round 149: one that a command buffer drew into goes back into its
+ * surface when that is done (shadows_give_back).
  *
  * Round 124 (boot 123): the planes of a surface too. Photos' pictures and video
  * frames come as two planes (Y, CbCr) of 368-byte rows, and both were refused,
@@ -2353,7 +2355,69 @@ shadow_drawn(struct b2l_mtl_device *dev, const struct pipe_resource *res)
 	for (unsigned i = 0; i < ARRAY_SIZE(dev->shadows); i++) {
 		if (dev->shadows[i].res == res) {
 			dev->shadows[i].written = true;
+			dev->shadows[i].give_back = true;
 			return;
+		}
+	}
+}
+
+/*
+ * Round 149. For Metal a texture over a surface is the surface: who draws into it (a wallpaper's small picture, 295 x 639
+ * with rows of 1184 bytes; what VideoToolbox scales) has a surface with the picture in it when the command buffer is done,
+ * for the CPU and for other processes. The shadow kept it for itself. Now, with the GPU done, the rows go back into the
+ * surface, and the two are one again: the shadow is filled anew when somebody else writes there.
+ * Not for the two-plane YCbCr formats (the colours would have to become codes): said the first times, the shadow stays the
+ * newer one as before. Under dev->lock.
+ */
+static bool
+shadows_to_give(const struct b2l_mtl_device *dev)
+{
+	for (unsigned i = 0; dev->shadow_made != 0 && i < ARRAY_SIZE(dev->shadows); i++) {
+		if (dev->shadows[i].give_back && dev->shadows[i].ycc.bits == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+shadows_give_back(struct b2l_mtl_device *dev)
+{
+	static unsigned given, kept;
+	static uint64_t spent;
+	for (unsigned i = 0; dev->shadow_made != 0 && i < ARRAY_SIZE(dev->shadows); i++) {
+		struct surface_shadow *s = &dev->shadows[i];
+		if (!s->give_back) {
+			continue;
+		}
+		s->give_back = false;
+		const uint64_t t0 = now_us();
+		const char *problem = s->res == NULL ? "gone" : s->ycc.bits != 0 ? "a YCbCr format, only read here" :
+		    IOSurfaceLock(s->surface, 0, NULL) != 0 ? "its surface could not be locked" : NULL;
+		if (problem != NULL) {
+			if (++kept <= 8 || kept % 500 == 0) {
+				b2l_drm_note("mtl: IOSurface %u plane %u %ux%u was drawn into and is NOT written back: %s (%u so far)",
+				    s->sid, s->plane, s->width, s->height, problem, kept);
+			}
+			continue;
+		}
+		struct b2l_mtl_texture t;
+		memset(&t, 0, sizeof(t));
+		t.dev = dev;
+		t.res = s->res;
+		t.format = s->format;
+		struct pipe_box box;
+		u_box_2d(0, 0, (int)s->width, (int)s->height, &box);
+		texture_read_locked(&t, &box, 0, b2l_surface_start(s->surface) + s->offset, s->stride, 0);
+		IOSurfaceUnlock(s->surface, 0, NULL);
+		s->seed = IOSurfaceGetSeed(s->surface);
+		s->written = false;
+		s->used_us = now_us();
+		spent += s->used_us - t0;
+		if (++given <= 8 || given % 500 == 0) {
+			b2l_drm_note("mtl: IOSurface %u plane %u %ux%u, rows of %zu bytes: what the GPU drew is back in it, %llu us "
+			    "(%u so far, %llu ms)", s->sid, s->plane, s->width, s->height, s->stride,
+			    (unsigned long long)(s->used_us - t0), given, (unsigned long long)(spent / 1000));
 		}
 	}
 }
@@ -7483,6 +7547,12 @@ exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct
 	u_upload_unmap(pipe->stream_uploader);
 	pipe->launch_grid(pipe, &grid);
 	pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
+	/* round 149: a texture that a kernel writes was drawn into, as much as a pass's */
+	u_foreach_bit(i, p->bind.image_written) {
+		if (st->textures[B2L_MTL_COMPUTE][i] != NULL) {
+			shadow_drawn(dev, st->textures[B2L_MTL_COMPUTE][i]->res);
+		}
+	}
 	st->draws++;
 	dev->pending = true;
 }
@@ -8917,7 +8987,7 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 	}
 	turned_write(cb, st, first[0] == 0 ? first : NULL, sizeof(first));
 	const uint64_t t_wait = now_us();
-	bool writes_linear = false;
+	bool writes_linear = shadows_to_give(dev);
 	for (unsigned i = 0; i < linears; i++) {
 		writes_linear |= linear_written[i];
 	}
@@ -8936,6 +9006,7 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			linear_sync(linear[i], true);   /* the GPU is done: back into the buffer */
 		}
 	}
+	shadows_give_back(dev);
 	if (st->draws != 0) {
 		unbind_all(dev);
 	}

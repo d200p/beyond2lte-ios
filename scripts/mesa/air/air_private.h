@@ -162,6 +162,10 @@ struct air_ctx {
    const struct air_to_nir_options *options;
    struct air_shader_info *info;
 
+   /* S10 port (round 149): the constructors' stores and the way through each, made
+    * when the interface first asks for a number they compute (init_of_module) */
+   struct air_init *init;
+
    /* translated values, keyed on const struct air_value * */
    struct hash_table *values;
    /* air_block * -> nir_block * */

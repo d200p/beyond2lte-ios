@@ -2260,7 +2260,7 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
 
    int li = md_key(node, "air.location_index");
    uint64_t set_index = 0, span = 1, as = 0;
-   if (li < 0 || !md_int(node, li + 1, &set_index))
+   if (li < 0 || !md_attr_int(c, node, li + 1, &set_index) || set_index >= 31)
       return air_error(c, "interface: an argument buffer (%s) with no air.location_index",
                        name ? name : "unnamed");
    if (md_int(node, li + 2, &span) && span != 1)
@@ -2671,6 +2671,45 @@ location_count(const struct air_md *node)
    return (unsigned)MIN2(n, 128);
 }
 
+/* S10 port (round 149): the place Metal gives an argument, `[[texture(n)]]`.
+ *
+ * n may be an expression of the function constants, and then the module names a
+ * variable and not a number: `!"air.location_index", ptr @__metal_implicit_attr_int_expr_73`.
+ * VideoToolbox's scaler numbers its 23 textures so, one after the other and only
+ * those the pipeline has. The key was read as a number, said nothing, and every one
+ * of them was texture 0, the source and the picture to be written alike: the scaled
+ * picture was left as it had been made, all zeros, which in YCbCr is green (boot
+ * 157's two photographs, and what VideoToolbox scales for the wallpapers).
+ *
+ * An argument whose predicate is false has no place: its expression counts the ones
+ * before it, so it says the number of another. LEFT_OUT: no resource, and a pointer
+ * for the body that is not reached to hold on to. Only for a computed place: one
+ * written as a number is declared as before, whatever its predicate. */
+enum air_place { PLACE_REFUSED, PLACE_FOUND, PLACE_LEFT_OUT };
+
+static enum air_place
+location_index(struct air_ctx *c, const struct air_md *node, unsigned most, uint64_t *index)
+{
+   const int i = md_key(node, "air.location_index");
+   *index = 0;
+   if (i < 0 || md_int(node, (unsigned)i + 1, index))
+      return PLACE_FOUND;
+   if (md_gated_off(c, node))
+      return PLACE_LEFT_OUT;
+   const char *name = md_key_str(node, "air.arg_name");
+   if (!md_attr_int(c, node, (unsigned)i + 1, index)) {
+      air_error(c, "interface: argument %s has a computed place that could not be computed",
+                name ? name : "(unnamed)");
+      return PLACE_REFUSED;
+   }
+   if (*index >= most) {
+      air_error(c, "interface: argument %s at place %u, of %u", name ? name : "(unnamed)",
+                (unsigned)MIN2(*index, UINT32_MAX), most);
+      return PLACE_REFUSED;
+   }
+   return PLACE_FOUND;
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -2692,7 +2731,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        */
       if (!md_key_int(node, "air.address_space", &as) && t->kind == AIR_TYPE_POINTER)
          as = t->addrspace;
-      md_key_int(node, "air.location_index", &index);
+      const enum air_place place = location_index(c, node, 31, &index);
+      if (place == PLACE_REFUSED)
+         return false;
       md_key_int(node, "air.buffer_size", &size);
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
@@ -2721,7 +2762,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       default:
          return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
       }
-      add_resource(c, rk, index, size, read, write, param, node);
+      if (place == PLACE_FOUND)
+         add_resource(c, rk, index, size, read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -2738,7 +2780,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
 
    if (md_key(node, "air.texture") >= 0) {
       uint64_t index = 0;
-      md_key_int(node, "air.location_index", &index);
+      const enum air_place place = location_index(c, node, 32, &index);
+      if (place == PLACE_REFUSED)
+         return false;
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
@@ -2752,7 +2796,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          .handles = location_count(node),
       };
       /* every texture of an array of them is one the pipeline binds */
-      for (unsigned i = 0; i < p.handles; i++)
+      for (unsigned i = 0; place == PLACE_FOUND && i < p.handles; i++)
          add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + i, 0,
                       sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
@@ -2761,10 +2805,12 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
 
    if (md_key(node, "air.sampler") >= 0) {
       uint64_t index = 0;
-      md_key_int(node, "air.location_index", &index);
+      const enum air_place place = location_index(c, node, 16, &index);
+      if (place == PLACE_REFUSED)
+         return false;
       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index,
                            .handles = location_count(node) };
-      for (unsigned i = 0; i < p.handles; i++)
+      for (unsigned i = 0; place == PLACE_FOUND && i < p.handles; i++)
          add_resource(c, AIR_RESOURCE_SAMPLER, index + i, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
@@ -6610,7 +6656,14 @@ function_constant_index(struct air_ctx *c, const struct air_global *g)
  * attribute (measured over iOS 26's and iOS 27's RenderBox: loads of function
  * constants, extractelement, and, lshr, trunc, zext, icmp, xor, add, select and
  * the predicate's normalisation). It answers nothing for what it does not know: a
- * constructor with branches, a second store, another operation. */
+ * second store, a loop, another operation.
+ *
+ * Round 149: a constructor may have branches. VideoToolbox's start with a switch over
+ * the pictures' formats, and all that is stored after it was unknown. The way through
+ * is followed first, from the constants (init_walk); a store counts when its block is
+ * on it, and a phi is what comes from the block before. And the variables' stores are
+ * looked for once a module, not once a variable: 24 textures and their predicates ask
+ * for some hundred of them, in modules of 40 000 instructions. */
 static bool
 init_scalar(const struct air_type *t, unsigned *bits)
 {
@@ -6623,6 +6676,119 @@ init_scalar(const struct air_type *t, unsigned *bits)
 static bool
 init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned depth,
            uint64_t *out);
+
+/* The variable an operand names, or NULL. Round 149: with typed pointers, which the
+ * metallib of VideoToolbox still has, a call that takes any pointer is given the
+ * variable through a bitcast: `i8 addrspace(2)* bitcast (i32 addrspace(2)* @g to ...)`. */
+static const struct air_global *
+init_named(const struct air_value *v)
+{
+   const struct air_constant *k;
+   while ((k = air_value_as_constant(v)) && k->ckind == AIR_CONST_EXPR &&
+          k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_BITCAST && k->num_operands == 1)
+      v = k->operands[0];
+   return v && v->kind == AIR_VALUE_GLOBAL ? (const struct air_global *)v : NULL;
+}
+
+struct air_init {
+   unsigned num_fns;
+   struct air_init_fn {
+      const struct air_function *f;
+      bool walked;
+      /* by a block's index: the one that execution came from, itself for the first, NULL
+       * for one that is not reached (or not yet, or not known to be) */
+      const struct air_block **came;
+   } *fns;
+   struct air_init_store {
+      const struct air_inst *store;
+      bool other;                       /* a second one, or one outside a constructor */
+   } *stores;                           /* by the variable's value number */
+   unsigned steps;                      /* of the question being answered */
+};
+
+#define INIT_STEPS 200000               /* the largest expression of iOS 27.2.1 takes under 100 */
+
+static struct air_init *
+init_of_module(struct air_ctx *c)
+{
+   if (c->init)
+      return c->init;
+   const struct air_module *m = c->m;
+   struct air_init *n = rzalloc(c->mem_ctx, struct air_init);
+   n->fns = rzalloc_array(c->mem_ctx, struct air_init_fn, m->num_functions + 1);
+   n->stores = rzalloc_array(c->mem_ctx, struct air_init_store, m->num_module_values + 1);
+   for (unsigned i = 0; i < m->num_functions; i++) {
+      const struct air_function *f = m->functions[i];
+      if (f->is_declaration)
+         continue;
+      const bool init = f->section && !strcmp(f->section, "air.static_init") && f->num_blocks;
+      if (init) {
+         n->fns[n->num_fns].f = f;
+         n->fns[n->num_fns++].came = rzalloc_array(c->mem_ctx, const struct air_block *, f->num_blocks);
+      }
+      for (unsigned b = 0; b < f->num_blocks; b++) {
+         for (unsigned k = 0; k < f->blocks[b].num_insts; k++) {
+            const struct air_inst *in = f->blocks[b].insts[k];
+            const struct air_global *g = in->op == AIR_OP_STORE ? init_named(in->operands[1]) : NULL;
+            if (!g || g->base.id >= m->num_module_values)
+               continue;
+            struct air_init_store *s = &n->stores[g->base.id];
+            s->other |= !init || s->store != NULL;
+            s->store = in;
+         }
+      }
+   }
+   return c->init = n;
+}
+
+static struct air_init_fn *
+init_fn_of(struct air_init *n, const struct air_block *b)
+{
+   for (unsigned i = 0; i < n->num_fns; i++) {
+      const struct air_function *f = n->fns[i].f;
+      if (b >= f->blocks && b < f->blocks + f->num_blocks)
+         return &n->fns[i];
+   }
+   return NULL;
+}
+
+/* The blocks a constructor runs through, as far as the constants say. */
+static void
+init_walk(struct air_ctx *c, struct air_init_fn *w, unsigned depth)
+{
+   const struct air_block *at = &w->f->blocks[0], *from = at;
+   w->walked = true;                    /* (what it asks itself is answered by what is behind it) */
+   while (at) {
+      const unsigned index = (unsigned)(at - w->f->blocks);
+      if (w->came[index]) {
+         memset(w->came, 0, w->f->num_blocks * sizeof(*w->came));       /* a loop: nothing is known */
+         return;
+      }
+      w->came[index] = from;
+      from = at;
+      const struct air_inst *in = at->num_insts ? at->insts[at->num_insts - 1] : NULL;
+      at = NULL;
+      uint64_t v, k;
+      if (in && in->op == AIR_OP_BR && in->num_targets == 1) {
+         at = in->targets[0];
+      } else if (in && in->op == AIR_OP_BR && in->num_targets == 2 &&
+                 init_value(c, in->operands[0], 0, depth + 1, &v)) {
+         at = in->targets[v ? 0 : 1];
+      } else if (in && in->op == AIR_OP_SWITCH && init_value(c, in->operands[0], 0, depth + 1, &v)) {
+         at = in->targets[0];
+         for (unsigned i = 1; i < in->num_targets; i++) {
+            if (!init_value(c, in->operands[i], 0, depth + 1, &k)) {
+               at = NULL;
+               break;
+            }
+            if (k == v) {
+               at = in->targets[i];
+               break;
+            }
+         }
+      }
+   }
+}
 
 /* component `comp` of what a constructor leaves in the variable */
 static bool
@@ -6650,25 +6816,18 @@ init_global(struct air_ctx *c, const struct air_global *g, unsigned comp, unsign
       return false;
    }
 
-   const struct air_inst *store = NULL;
-   for (unsigned i = 0; i < c->m->num_functions; i++) {
-      const struct air_function *f = c->m->functions[i];
-      if (f->is_declaration)
-         continue;
-      const bool init = f->section && !strcmp(f->section, "air.static_init") &&
-                        f->num_blocks == 1;
-      for (unsigned b = 0; b < f->num_blocks; b++) {
-         for (unsigned k = 0; k < f->blocks[b].num_insts; k++) {
-            const struct air_inst *in = f->blocks[b].insts[k];
-            if (in->op != AIR_OP_STORE || in->operands[1] != &g->base)
-               continue;
-            if (!init || store)
-               return false;
-            store = in;
-         }
-      }
-   }
-   return store && store->operands[0]->type == t &&
+   struct air_init *n = init_of_module(c);
+   if (g->base.id >= c->m->num_module_values || n->stores[g->base.id].other)
+      return false;
+   const struct air_inst *store = n->stores[g->base.id].store;
+   struct air_init_fn *w = store ? init_fn_of(n, store->parent) : NULL;
+   if (!w)
+      return false;
+   if (!w->walked)
+      init_walk(c, w, depth);
+   if (!w->came[store->parent - w->f->blocks])
+      return false;
+   return store->operands[0]->type == t &&
           init_value(c, store->operands[0], comp, depth + 1, out);
 }
 
@@ -6677,7 +6836,7 @@ init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned
            uint64_t *out)
 {
    /* deeper than any expression in an attribute, shallower than the stack */
-   if (!v || depth > 32)
+   if (!v || depth > 64 || (c->init && ++c->init->steps > INIT_STEPS))
       return false;
    unsigned bits;
    if (!init_scalar(air_type_scalar(v->type), &bits))
@@ -6696,10 +6855,8 @@ init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned
    unsigned from;
    switch (in->op) {
    case AIR_OP_LOAD: {
-      if (in->operands[0]->kind != AIR_VALUE_GLOBAL)
-         return false;
-      const struct air_global *g = (const struct air_global *)in->operands[0];
-      return g->value_type == v->type && init_global(c, g, comp, depth + 1, out);
+      const struct air_global *g = init_named(in->operands[0]);
+      return g && g->value_type == v->type && init_global(c, g, comp, depth + 1, out);
    }
    case AIR_OP_EXTRACTELT:
       return init_value(c, in->operands[1], 0, depth + 1, &a) && a < 16 &&
@@ -6748,6 +6905,14 @@ init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned
    case AIR_OP_SELECT:
       return init_value(c, in->operands[0], 0, depth + 1, &a) &&
              init_value(c, in->operands[a ? 1 : 2], 0, depth + 1, out);
+   case AIR_OP_PHI: {
+      const struct air_init_fn *w = c->init && in->parent ? init_fn_of(c->init, in->parent) : NULL;
+      const struct air_block *from = w ? w->came[in->parent - w->f->blocks] : NULL;
+      for (unsigned i = 0; from && i < in->num_targets; i++)
+         if (in->targets[i] == from)
+            return init_value(c, in->operands[i], 0, depth + 1, out);
+      return false;
+   }
    case AIR_OP_CALL: {
       static const char normalize[] = "air.normalize_function_constant_predicate.";
       const struct air_value *callee = in->operands[0];
@@ -6760,9 +6925,8 @@ init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned
        * and with no answer here the pipeline was refused ("an air.render_target
        * input without a target") and Freeform drew no stroke. */
       if (!strcmp(callee->name, "air.is_function_constant_defined")) {
-         if (in->operands[1]->kind != AIR_VALUE_GLOBAL)
-            return false;
-         int idx = function_constant_index(c, (const struct air_global *)in->operands[1]);
+         const struct air_global *g = init_named(in->operands[1]);
+         int idx = g ? function_constant_index(c, g) : -1;
          if (idx < 0)
             return false;
          *out = 0;
@@ -6788,6 +6952,8 @@ init_value(struct air_ctx *c, const struct air_value *v, unsigned comp, unsigned
 static bool
 static_init_value(struct air_ctx *c, const struct air_global *g, uint64_t *out)
 {
+   if (c->init)
+      c->init->steps = 0;
    return init_global(c, g, 0, 0, out);
 }
 
