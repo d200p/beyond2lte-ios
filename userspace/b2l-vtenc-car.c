@@ -1,0 +1,325 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/*
+ * S10 port, rounds 146 and 147: the encoder of CarPlay's picture.
+ *
+ * Boot 153, the first CarPlay session that stayed up: the car showed one picture for each time CarPlay was entered and
+ * nothing after it. iOS's log: every frame after the first came back from the encoder marked as thrown away, 30 a second.
+ * AirPlay's virtual display (MediaToolbox) asks for the codec 'ftvc', which is not a format but a choice of encoder:
+ * VideoProcessing's for FaceTime, made for Apple's hardware encoder, which it opens itself. Here it finds only the software
+ * one, which refuses a dozen of the things it asks for (long-term references, its own table of frames, maps of the
+ * quality), and then lets nothing through. What it sends when it works is plain H.264.
+ *
+ * VideoToolbox takes the encoder with the highest rating among those of a codec. So in airplayd one more is registered for
+ * 'ftvc', with a higher one: it makes, through VideoToolbox's own function, the encoder iOS has for plain H.264
+ * (H264SW.videocodec), without FaceTime's in between, and tells it the average rate, which CarPlay does not give.
+ * FaceTime's stays registered behind it and is taken if this one cannot be made.
+ *
+ * Round 147, boot 155: with that alone the car showed nothing at all. The virtual display does not bring its own pictures:
+ * it takes them from the compression session's pool, gives each to backboardd to draw in, and gets it back to encode. For
+ * that a picture must be an IOSurface, memory two programs can share. What the pool makes follows from two lists put
+ * together, the client's (here only the pixel format) and the encoder's. FaceTime's encoder asks for IOSurfaces; the plain
+ * one asks for a format, a size and a border and says nothing of them, so its pictures were plain memory. MediaToolbox
+ * looks for the IOSurface in each, finds none and answers backboardd with an error: 1241 times in boot 155, "submitted 0
+ * frames" at the end of every session.
+ *
+ * So what VideoToolbox is given is an object of this file's in front of the plain encoder: every call goes on to it
+ * unchanged, and when a session starts, the same list the plain encoder has just given is given again with IOSurfaces
+ * asked for. The last list given counts (VideoToolbox makes the pool again when it changes).
+ *
+ * There is no hardware encoder on this phone yet: the block that decodes (userspace/mfc27) can encode too, and would take
+ * the plain one's place here.
+ */
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CMTime.h>
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "b2l_vtenc_car.h"
+
+struct b2l_car_state b2l_car_state = { -1, -1, -1 };
+
+static struct b2l_car_calls car;
+
+/* the object's own part: the plain encoder behind it, and that one's functions */
+struct front {
+	void *plain;
+	const struct b2l_car_base *base;
+	const struct b2l_car_class *own;
+};
+
+static inline struct front *
+front(void *encoder)
+{
+	return car.storage(encoder);
+}
+
+/* an address out of a table iOS made: where they are signed the signature is left off, as every call of this library is a
+ * plain one */
+static inline uintptr_t
+bare(const void *address)
+{
+#ifdef __arm64__
+	return (uintptr_t)address & 0x00007fffffffffffull;
+#else
+	return (uintptr_t)address;
+#endif
+}
+
+/* The list of the plain encoder (H264SW.videocodec, iOS 27.2.1) and IOSurfaces. NULL: no memory for it. */
+struct dimensions { int32_t width, height; };
+static CFDictionaryRef
+attributes(struct dimensions size)
+{
+	static const int32_t formats[3] = { 0x34323076, 0x34323066, 0x79757632 };      /* '420v', '420f', 'yuv2' */
+	const int32_t sizes[4] = { size.width, size.height, -size.width & 15, -size.height & 15 };
+	CFNumberRef format[3] = { NULL, NULL, NULL };
+	CFArrayRef list = NULL;
+	CFDictionaryRef none = NULL, all = NULL;
+	const void *values[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+	const void *keys[6] = { CFSTR("PixelFormatType"), CFSTR("IOSurfaceProperties"), CFSTR("Width"), CFSTR("Height"),
+	    CFSTR("ExtendedPixelsRight"), CFSTR("ExtendedPixelsBottom") };
+	int whole = 1;
+
+	for (int i = 0; i < 3; i++) {
+		format[i] = CFNumberCreate(NULL, kCFNumberSInt32Type, &formats[i]);
+		whole = whole && format[i] != NULL;
+	}
+	if (whole) {
+		list = CFArrayCreate(NULL, (const void **)format, 3, &kCFTypeArrayCallBacks);
+	}
+	none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	values[0] = list;
+	values[1] = none;
+	for (int i = 0; i < 4; i++) {
+		values[2 + i] = CFNumberCreate(NULL, kCFNumberSInt32Type, &sizes[i]);
+	}
+	for (int i = 0; i < 6; i++) {
+		whole = whole && values[i] != NULL;
+	}
+	if (whole) {
+		all = CFDictionaryCreate(NULL, keys, values, 6, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	for (int i = 0; i < 6; i++) {
+		if (values[i] != NULL) {
+			CFRelease(values[i]);
+		}
+	}
+	for (int i = 0; i < 3; i++) {
+		if (format[i] != NULL) {
+			CFRelease(format[i]);
+		}
+	}
+	return all;
+}
+
+/* ---- the encoder's own functions ---- */
+
+static int
+start(void *encoder, void *session, struct dimensions size, const void *options)
+{
+	struct front *f = front(encoder);
+	int status = ((int (*)(void *, void *, struct dimensions, const void *))bare(f->own->slot[B2L_CAR_START]))
+	    (f->plain, session, size, options);
+	int shared = -1;
+	char line[200];
+
+	if (status == 0) {
+		CFDictionaryRef list = attributes(size);
+		if (list != NULL) {
+			shared = car.set_attributes(session, list);
+			CFRelease(list);
+		}
+	}
+	b2l_car_state.shared = shared;
+	snprintf(line, sizeof(line), "the car's encoder starts, %d x %d: %d; its pictures asked for as IOSurfaces: %d (0 is done)",
+	    (int)size.width, (int)size.height, status, shared);
+	b2l_car_say(line);
+	return status;
+}
+
+/* the two with a time in them, which not every processor passes in registers */
+static int
+frame(void *encoder, void *session, void *which, void *picture, CMTime time, CMTime duration, const void *options, uint32_t *flags)
+{
+	struct front *f = front(encoder);
+	return ((int (*)(void *, void *, void *, void *, CMTime, CMTime, const void *, uint32_t *))
+	    bare(f->own->slot[B2L_CAR_FRAME]))(f->plain, session, which, picture, time, duration, options, flags);
+}
+
+static int
+end(void *encoder, CMTime until)
+{
+	struct front *f = front(encoder);
+	return ((int (*)(void *, CMTime))bare(f->own->slot[B2L_CAR_END]))(f->plain, until);
+}
+
+/* the others as they come: eight registers of whole numbers and addresses (none has more, none has a fraction) */
+#define WORDS uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t g, uintptr_t h, uintptr_t i
+typedef uintptr_t (*any_fn)(void *, WORDS);
+#define PASS(n) \
+	static uintptr_t \
+	pass##n(void *encoder, WORDS) \
+	{ \
+		struct front *f = front(encoder); \
+		return ((any_fn)bare(f->own->slot[n]))(f->plain, b, c, d, e, g, h, i); \
+	}
+PASS(3) PASS(4) PASS(5) PASS(6) PASS(7) PASS(8) PASS(9) PASS(10) PASS(11) PASS(12) PASS(13) PASS(14) PASS(15) PASS(16)
+PASS(17) PASS(18) PASS(19)
+static void *const passes[B2L_CAR_SLOTS] = {
+	(void *)start, (void *)frame, (void *)end, (void *)pass3, (void *)pass4, (void *)pass5, (void *)pass6, (void *)pass7,
+	(void *)pass8, (void *)pass9, (void *)pass10, (void *)pass11, (void *)pass12, (void *)pass13, (void *)pass14,
+	(void *)pass15, (void *)pass16, (void *)pass17, (void *)pass18, (void *)pass19,
+};
+
+/* ---- and those every object of CoreMedia's has ---- */
+
+static int
+invalidate(void *encoder)
+{
+	struct front *f = front(encoder);
+	return f->plain == NULL ? 0 : ((int (*)(void *))bare(f->base->invalidate))(f->plain);
+}
+
+static void
+finalize(void *encoder)
+{
+	struct front *f = front(encoder);
+	if (f->plain != NULL) {
+		CFRelease(f->plain);
+		f->plain = NULL;
+	}
+}
+
+static CFStringRef
+copy_description(void *encoder)
+{
+	(void)encoder;
+	return CFRetain(CFSTR(B2L_CAR_NAME));
+}
+
+static int
+copy_property(void *encoder, const void *key, const void *allocator, void *value)
+{
+	struct front *f = front(encoder);
+	return ((int (*)(void *, const void *, const void *, void *))bare(f->base->copy_property))(f->plain, key, allocator, value);
+}
+
+static int
+set_property(void *encoder, const void *key, const void *value)
+{
+	struct front *f = front(encoder);
+	return ((int (*)(void *, const void *, const void *))bare(f->base->set_property))(f->plain, key, value);
+}
+
+/* The object's vtable is made from the plain encoder's: a function that one does not have is not offered, or VideoToolbox
+ * would not do without it as it does today. One process makes one kind of encoder, so writing it again changes nothing. */
+static struct b2l_car_base base_class;
+static struct b2l_car_class encoder_class;
+static const struct b2l_car_vtable vtable = { NULL, &base_class, &encoder_class };
+
+static int
+offer(const struct b2l_car_vtable *its, struct front *behind)
+{
+	if (its == NULL) {
+		return -1;
+	}
+	const struct b2l_car_base *base = (const void *)bare(its->base);
+	const struct b2l_car_class *own = (const void *)bare(its->encoder);
+	if (base == NULL || own == NULL || own->slot[B2L_CAR_START] == NULL || own->slot[B2L_CAR_FRAME] == NULL ||
+	    own->slot[B2L_CAR_END] == NULL) {
+		return -1;
+	}
+	behind->base = base;
+	behind->own = own;
+	base_class = (struct b2l_car_base){
+		.version = 1, .storage = sizeof(struct front),
+		.invalidate = base->invalidate != NULL ? (void *)invalidate : NULL,
+		.finalize = (void *)finalize, .copy_description = (void *)copy_description,
+		.copy_property = base->copy_property != NULL ? (void *)copy_property : NULL,
+		.set_property = base->set_property != NULL ? (void *)set_property : NULL,
+	};
+	encoder_class.version = own->version;
+	for (int i = 0; i < B2L_CAR_SLOTS; i++) {
+		encoder_class.slot[i] = own->slot[i] != NULL ? passes[i] : NULL;
+	}
+	return 0;
+}
+
+/* VideoToolbox's kind of function that makes an encoder. An error sends it on to the next one, FaceTime's. */
+static int
+make(uint32_t codec, const void *allocator, void **out)
+{
+	void *plain = NULL, *object = NULL;
+	char line[200];
+	(void)codec;
+	int status = car.select(B2L_CAR_AVC1, allocator, NULL, &plain), average = -1;
+
+	if (status == 0 && plain == NULL) {
+		status = -1;
+	}
+	if (status == 0) {
+		struct front behind = { .plain = plain };
+		status = offer(car.vtable(plain), &behind);
+		if (status == 0) {
+			status = car.create(allocator, &vtable, car.class_id(), &object);
+		}
+		if (status == 0 && object != NULL) {
+			*front(object) = behind;
+			if (car.base_object != NULL && car.set_int != NULL) {
+				average = car.set_int(car.base_object(plain), CFSTR("AverageBitRate"), B2L_CAR_AVERAGE);
+			}
+			*out = object;
+		} else {
+			CFRelease(plain);
+			status = status != 0 ? status : -1;
+		}
+	}
+	b2l_car_state = (struct b2l_car_state){ .made = status, .average = average, .shared = -1 };
+	snprintf(line, sizeof(line), "the car's picture goes to iOS's plain H.264 encoder: made %d, average rate set %d (0 is done)",
+	    status, average);
+	b2l_car_say(line);
+	return status;
+}
+
+int
+b2l_car_register(uint32_t codec, const char **why)
+{
+	void *vt = dlopen(B2L_CAR_TOOLBOX, RTLD_NOW | RTLD_GLOBAL);
+	void *media = dlopen(B2L_CAR_MEDIA, RTLD_NOW | RTLD_GLOBAL);
+
+	car = (struct b2l_car_calls){ .toolbox_loaded = vt != NULL, .media_loaded = media != NULL };
+	if (vt != NULL) {
+		car.register_encoder = (int (*)(uint32_t, const void *, void *))dlsym(vt, "VTRegisterVideoEncoderWithInfo");
+		car.select = (int (*)(uint32_t, const void *, const void *, void **))dlsym(vt, "VTSelectAndCreateVideoEncoderInstance");
+		car.rating_key = (const void **)dlsym(vt, "kVTVideoEncoder_Rating");
+		car.set_attributes = (int (*)(void *, const void *))dlsym(vt, "VTEncoderSessionSetPixelBufferAttributes");
+		car.class_id = (uintptr_t (*)(void))dlsym(vt, "VTVideoEncoderGetClassID");
+		car.base_object = (void *(*)(void *))dlsym(vt, "VTVideoEncoderGetCMBaseObject");
+	}
+	if (media != NULL) {
+		car.create = (int (*)(const void *, const void *, uintptr_t, void **))dlsym(media, "CMDerivedObjectCreate");
+		car.storage = (void *(*)(void *))dlsym(media, "CMBaseObjectGetDerivedStorage");
+		car.vtable = (const struct b2l_car_vtable *(*)(void *))dlsym(media, "CMBaseObjectGetVTable");
+		car.set_int = (int (*)(void *, const void *, int32_t))dlsym(media, "CMBaseObjectSetSInt32Property");
+	}
+	*why = b2l_car_missing(&car);
+	if (*why != NULL) {
+		return -1;
+	}
+	const int rating_value = B2L_CAR_RATING;
+	CFNumberRef rating = CFNumberCreate(NULL, kCFNumberIntType, &rating_value);
+	/* the identifier's key by its value, as VideoProcessing's own registrations have it */
+	const void *keys[] = { *car.rating_key, CFSTR("CMClassImplementationID"), CFSTR("VTEncoderName") };
+	const void *values[] = { rating, CFSTR(B2L_CAR_ID), CFSTR(B2L_CAR_NAME) };
+	CFDictionaryRef info = rating == NULL ? NULL : CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	int status = info == NULL ? -1 : car.register_encoder(codec, info, (void *)(uintptr_t)make);
+	if (info != NULL) {
+		CFRelease(info);
+	}
+	if (rating != NULL) {
+		CFRelease(rating);
+	}
+	return status;
+}

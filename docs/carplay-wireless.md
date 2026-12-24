@@ -847,3 +847,35 @@ are "b2l-vtenc: CarPlay's picture, <settings>: GOOD" or "NOT GOOD: ...", in iOS'
 (`tests/test_h264_check.py`). In the longer run the right encoder is the Exynos chip's own.
 
 `b2l_vtenc=0` in the loader's arguments leaves both programs as iOS has them.
+
+## Round 147: no picture at all (boot 155, build 140)
+
+The car showed CarPlay's button and, pressed, its own background; not even black. Everything up to the picture was right: the
+screen was given to iOS, the stream was connected to the car's port, the encoder was made. No picture was ever drawn for it.
+**Round 146 had taken away more than FaceTime's encoder.**
+
+The pictures come from a pool that VideoToolbox makes for the session, with what the encoder asks for and what the client asks
+for put together. AirPlay's virtual display gives those pictures to backboardd, another program, which draws CarPlay in them:
+each has to be an IOSurface. The virtual display's own list says only the pixel format. It was FaceTime's encoder that asked for
+IOSurfaces; iOS's plain one, made for programs that bring their own pictures, does not. So every request for a picture was
+refused: 1241 times "fvfbsrc_handleAcquireSurface: 3009: false condition" in boot 155, none in boot 153, and "submitted 0
+frames" at each session's end.
+
+The self-test said GOOD before the car was tried, and could not have said anything else: it asked for IOSurfaces itself.
+
+- **`userspace/b2l-vtenc-car.c`: an object of ours in front of the plain encoder.** It passes on every call as it was made. Only
+  after the plain one's own start, which gives VideoToolbox its list (formats 420v, 420f, yuv2; the size; the border up to a
+  multiple of 16), it gives the same list again with IOSurfaceProperties in it. The last list counts, and the pool is made again.
+  An encoder function that the plain one lacks is not offered either.
+- **The self-test does what the car does** (`userspace/b2l-h264-check.c`): it asks for the pixel format alone, through the same
+  code, as an encoder of kind 'b2lc' in videocodecd, and a picture that cannot be shared between programs is NOT GOOD. A second
+  case, the plain encoder by itself, shows boot 155's defect if it is there.
+- The same check runs on GitHub's Macs, which have the same software encoder, before an image is made (`tests/test_h264_check.py`:
+  a picture that is not an IOSurface stops the build). `tests/test_vtenc_car.py` has a VideoToolbox of its own and goes through
+  every call and every failure.
+
+What to look for: "the car's picture: made 0, average rate set 0" and "as IOSurfaces: 0" in airplayd, then no
+"handleAcquireSurface" line. Not tried in the car yet.
+
+**With the phone locked**, CarPlay was going to be drawn and encoded at 442 to 520 MHz, the clocks of a phone with its display off:
+`docs/power.md`.

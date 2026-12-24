@@ -33,26 +33,8 @@
  * the next boot, and b2l_vtenc=0 leaves it out. It adds nothing else to the
  * process: no call is replaced.
  *
- * Round 146, airplayd: the encoder of CarPlay's picture. Boot 153, the first
- * CarPlay session that stayed up: the car showed one picture for each time
- * CarPlay was entered and nothing after it. iOS's log: every frame after the
- * first came back from the encoder marked as thrown away, 30 a second. The
- * virtual display (MediaToolbox) asks for the codec 'ftvc', which is not a
- * format but a choice of encoder: VideoProcessing's for FaceTime, made for
- * Apple's hardware encoder, which it opens itself. Here it finds only the
- * software one, which refuses a dozen of the things it asks for (long-term
- * references, its own table of frames, maps of the quality), and then lets
- * nothing through. What it sends when it works is plain H.264.
- * VideoToolbox takes the encoder with the highest rating among those of a
- * codec. So in airplayd one more is registered for 'ftvc', with a higher one:
- * it makes, through VideoToolbox's own function, the encoder iOS has for plain
- * H.264 (H264SW.videocodec), without FaceTime's in between. The virtual display
- * handles both codecs the same way. The encoder is told the average rate, which
- * CarPlay does not give. FaceTime's stays registered behind it: it is taken if
- * the plain one cannot be made.
- * There is no hardware encoder on this phone yet: the block that decodes
- * (userspace/mfc27) can encode too, and would take its place here.
- * videocodecd, which starts at every boot, tries both on a few pictures
+ * Rounds 146 and 147, airplayd: the encoder of CarPlay's picture, which b2l-vtenc-car.c makes and explains.
+ * videocodecd, which starts at every boot, registers the same one for a codec of nobody's and tries it on a few pictures
  * (b2l-h264-check.c), so that what CarPlay would show is known without a car.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -64,6 +46,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "b2l_vtenc.h"
+#include "b2l_vtenc_car.h"
 
 /* tests/test_vtenc.py runs this very function on a computer, in a process of
  * its own making: there it is called by the test, under the name it gives. */
@@ -90,59 +73,23 @@ b2l_vtenc_say(const char *format, ...)
 	os_log(OS_LOG_DEFAULT, "%{public}s", line);
 }
 
-static struct b2l_vtenc_car car;
-
-/* VideoToolbox's kind of function that makes an encoder. An error sends it on to the next one, FaceTime's. */
-static int
-b2l_vtenc_make_plain(uint32_t codec, const void *allocator, void **out)
+void
+b2l_car_say(const char *line)
 {
-	(void)codec;
-	int status = car.select(B2L_VTENC_AVC1, allocator, NULL, out), average = -1;
-	if (status == 0 && *out != NULL && car.base_object != NULL && car.set_int != NULL) {
-		average = car.set_int(car.base_object(*out), CFSTR("AverageBitRate"), B2L_VTENC_CAR_AVERAGE);
-	}
-	b2l_vtenc_say("b2l-vtenc: in airplayd: the car's picture goes to iOS's plain H.264 encoder: made %d, average rate"
-	    " set %d (0 is done)", status, average);
-	return status;
+	b2l_vtenc_say("b2l-vtenc: in %s: %s", getprogname(), line);
 }
 
 static void
-b2l_vtenc_carplay(void)
+b2l_vtenc_carplay(uint32_t codec, const char *what)
 {
-	void *vt = dlopen(B2L_VTENC_TOOLBOX, RTLD_NOW | RTLD_GLOBAL);
-	void *media = dlopen(B2L_VTENC_MEDIA, RTLD_NOW | RTLD_GLOBAL);
-	car.toolbox_loaded = vt != NULL;
-	car.media_loaded = media != NULL;
-	if (vt != NULL) {
-		car.register_encoder = (int (*)(uint32_t, const void *, void *))dlsym(vt, "VTRegisterVideoEncoderWithInfo");
-		car.select = (int (*)(uint32_t, const void *, const void *, void **))dlsym(vt, "VTSelectAndCreateVideoEncoderInstance");
-		car.rating_key = (const void **)dlsym(vt, "kVTVideoEncoder_Rating");
-		car.base_object = (void *(*)(void *))dlsym(vt, "VTVideoEncoderGetCMBaseObject");
-	}
-	if (media != NULL) {
-		car.set_int = (int (*)(void *, const void *, int32_t))dlsym(media, "CMBaseObjectSetSInt32Property");
-	}
-	const char *missing = b2l_vtenc_car_missing(&car);
+	const char *missing = NULL;
+	int status = b2l_car_register(codec, &missing);
+
 	if (missing != NULL) {
-		b2l_vtenc_say("b2l-vtenc: in airplayd: the car's picture stays with FaceTime's encoder: %s", missing);
+		b2l_vtenc_say("b2l-vtenc: in %s: %s stays with FaceTime's encoder: %s", getprogname(), what, missing);
 		return;
 	}
-	const int rating_value = B2L_VTENC_CAR_RATING;
-	CFNumberRef rating = CFNumberCreate(NULL, kCFNumberIntType, &rating_value);
-	/* the identifier's key by its value, as VideoProcessing's own registrations have it */
-	const void *keys[] = { *car.rating_key, CFSTR("CMClassImplementationID"), CFSTR("VTEncoderName") };
-	const void *values[] = { rating, CFSTR(B2L_VTENC_CAR_ID), CFSTR(B2L_VTENC_CAR_NAME) };
-	CFDictionaryRef info = rating == NULL ? NULL : CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	int status = info == NULL ? -1 : car.register_encoder(B2L_VTENC_FTVC, info, (void *)(uintptr_t)b2l_vtenc_make_plain);
-	if (info != NULL) {
-		CFRelease(info);
-	}
-	if (rating != NULL) {
-		CFRelease(rating);
-	}
-	b2l_vtenc_say("b2l-vtenc: in airplayd: iOS's plain H.264 encoder registered for the car's picture, status %d (0 is"
-	    " done)", status);
+	b2l_vtenc_say("b2l-vtenc: in %s: iOS's plain H.264 encoder registered for %s, status %d (0 is done)", getprogname(), what, status);
 }
 
 B2L_VTENC_ENTRY
@@ -152,12 +99,13 @@ b2l_vtenc_init(void)
 	int status = 0;
 
 	if (!strcmp(getprogname(), "airplayd")) {
-		b2l_vtenc_carplay();
+		b2l_vtenc_carplay(B2L_CAR_FTVC, "the car's picture");
 		return;
 	}
 	if (strcmp(getprogname(), "videocodecd")) {
 		return;
 	}
+	b2l_vtenc_carplay(B2L_CAR_TRY, "the try-out of the car's picture");
 	b2l_h264_check_later();
 	memset(&host, 0, sizeof(host));
 	void *codec = dlopen(B2L_VTENC_CODEC, RTLD_NOW | RTLD_LOCAL);

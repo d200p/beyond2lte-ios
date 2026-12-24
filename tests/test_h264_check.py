@@ -7,8 +7,9 @@ a picture that is all there measures 100 % and no error, one whose lowest quarte
 in boot 153) shows it in that quarter alone; the pieces of a frame are counted and the last one's first macroblock is
 read; data that does not add up is refused; and only a run with every picture there is called good.
 
-On a Mac the program itself is built and run with the Mac's own encoder: what it prints goes to the log of the build, to be
-read before the phone gets it. Its result does not stop the build: it is another system's encoder.
+On a Mac the program itself is built and run, with the car's encoder of this tree (userspace/b2l-vtenc-car.c) in front of the
+Mac's own: what it prints goes to the log of the build, to be read before the phone gets it. A Mac's encoder that is not good
+does not stop the build, it is another system's. Pictures that two programs cannot share do: those are ours to ask for.
 """
 from pathlib import Path
 import subprocess, sys, tempfile
@@ -26,7 +27,7 @@ static uint64_t gap(int a, int b) { return (uint64_t)(a > b ? a - b : b - a); }
 static struct b2l_h264_result measure(unsigned t) {
  struct b2l_h264_result r; memset(&r, 0, sizeof(r));
  for (unsigned i = 0; i < 4; i++) b2l_h264_compare(picture, ROW, W, H / 4 * i, H / 4 * (i + 1), t, &r.error[i], &r.detail[i]);
- r.given = r.out = 15; r.decoded = 15; r.last = 14; return r;
+ r.given = r.shared = r.out = 15; r.decoded = 15; r.last = 14; return r;
 }
 int main(void) {
  picture = malloc(ROW * H); assert(picture); memset(picture, 9, ROW * H);
@@ -54,6 +55,8 @@ int main(void) {
  draw(14);
  r = measure(14); r.dropped = 1; assert(!b2l_h264_good(&r));
  r = measure(14); r.out = 1; assert(!b2l_h264_good(&r));
+ r = measure(14); r.shared = 0; assert(!b2l_h264_good(&r));                       /* boot 155 */
+ r = measure(14); r.shared = 14; assert(!b2l_h264_good(&r));
  r = measure(14); r.failed = 1; assert(!b2l_h264_good(&r));
  r = measure(14); r.last = 0; assert(!b2l_h264_good(&r));
  r = measure(14); r.decoded = 0; assert(!b2l_h264_good(&r));
@@ -89,13 +92,15 @@ with tempfile.TemporaryDirectory() as tmp:
     if sys.platform == "darwin":
         program = tmp / "check"
         subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-four-char-constants", "-DB2L_H264_CHECK_MAIN",
-                        "-I", str(ROOT / "userspace"), str(ROOT / "userspace/b2l-h264-check.c"), "-framework", "CoreFoundation",
-                        "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox", "-o", str(program)], check=True)
+                        "-I", str(ROOT / "userspace"), str(ROOT / "userspace/b2l-h264-check.c"), str(ROOT / "userspace/b2l-vtenc-car.c"),
+                        "-framework", "CoreFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox", "-o", str(program)], check=True)
         try:
             ran = subprocess.run([str(program)], capture_output=True, text=True, timeout=120)
             print(f"on this Mac (exit {ran.returncode}):\n{ran.stdout}{ran.stderr}")
+            assert ran.returncode != 2, "the car's encoder gives pictures two programs cannot share"
         except subprocess.TimeoutExpired as late:
             print(f"on this Mac: not finished in 120 s\n{(late.stdout or b'').decode(errors='replace')}")
 source = (ROOT / "userspace/b2l-h264-check.c").read_text(encoding="utf-8")
 assert "kVTEncodeInfo_FrameDropped" in source and "kCFBooleanFalse };\n" in source
+assert "IOSurfacePropertiesKey" not in source and "IOSurfaceProperties" not in source      # the virtual display does not ask for them
 print("test_h264_check: sources ok")

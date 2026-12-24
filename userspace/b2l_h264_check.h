@@ -81,6 +81,7 @@ b2l_h264_slices(const uint8_t *data, size_t bytes, unsigned *last_first)
 
 struct b2l_h264_result {
 	unsigned given, out, dropped, failed;       /* pictures given, encoded, thrown away by the encoder, refused */
+	unsigned shared;                            /* of those given, how many two programs can share (IOSurfaces) */
 	unsigned first_bytes, later_bytes;          /* the first frame, all the others together */
 	int slices;
 	unsigned last_first;
@@ -89,11 +90,12 @@ struct b2l_h264_result {
 	unsigned average_us, worst_us;              /* time of one encode call */
 };
 
-/* Good enough for the car: nothing thrown away, and every quarter of the last picture there with its detail. */
+/* Good enough for the car: every picture one that backboardd can draw in, nothing thrown away, and every quarter of the last
+ * picture there with its detail. */
 static inline int
 b2l_h264_good(const struct b2l_h264_result *r)
 {
-	if (r->given == 0 || r->out != r->given || r->dropped != 0 || r->failed != 0 || r->decoded == 0 || r->last + 1 != r->given) {
+	if (r->given == 0 || r->shared != r->given || r->out != r->given || r->dropped != 0 || r->failed != 0 || r->decoded == 0 || r->last + 1 != r->given) {
 		return 0;
 	}
 	for (int i = 0; i < 4; i++) {

@@ -6,7 +6,12 @@
  * and the lowest quarter of it had no detail (docs/carplay-wireless.md). Both come from the encoder, and both can be
  * seen on the phone alone: this encodes a few moving pictures of the car's size exactly as iOS's virtual display does
  * (the same call, options and limits, read in its log), decodes them again and says for each encoder how many it threw
- * away and what is left of each quarter of the last picture. It is run once after the boot, in videocodecd, some
+ * away and what is left of each quarter of the last picture.
+ *
+ * Round 147: it said GOOD in boot 155 and the car showed nothing. It had asked the session for pictures two programs can
+ * share (IOSurfaces), which the virtual display does not ask for and needs all the same. So it asks for nothing of its
+ * own any more, takes the car's encoder itself (b2l-vtenc-car.c, registered here for a codec of nobody's) and counts the
+ * pictures that can be shared; the plain encoder alone is there to compare with. It is run once after the boot, in videocodecd, some
  * seconds after its start and only in the first quarter of an hour of the phone; b2l_vtenc=0 leaves it out with the
  * rest of the library. It changes nothing and keeps nothing: its result is in the log ("b2l-vtenc").
  *
@@ -28,6 +33,7 @@
 #include <os/log.h>
 #endif
 #include "b2l_h264_check.h"
+#include "b2l_vtenc_car.h"
 
 #define WIDTH  1920u
 #define HEIGHT 640u
@@ -40,14 +46,11 @@ typedef OSStatus (*create_with_options_fn)(CFAllocatorRef, int32_t, int32_t, CMV
 struct one {
 	const char *name;
 	CMVideoCodecType codec;
-	int average, slices, cores;     /* 0: not set */
+	int average;                    /* 0: not set here (the car's encoder has one from its making) */
 };
 static const struct one all[] = {
-	{ "CarPlay's own (ftvc)", 'ftvc', 0, 0, 0 },
-	{ "the plain one", 'avc1', 0, 0, 0 },
-	{ "the plain one, 5 Mbit/s", 'avc1', 5000000, 0, 0 },
-	{ "the plain one, 5 Mbit/s, 1 slice", 'avc1', 5000000, 1, 0 },
-	{ "the plain one, 5 Mbit/s, 4 cores", 'avc1', 5000000, 0, 4 },
+	{ "as the car gets it", B2L_CAR_TRY, 0 },
+	{ "the plain encoder alone", 'avc1', B2L_CAR_AVERAGE },
 };
 
 struct run {
@@ -198,7 +201,7 @@ microseconds(void)
 }
 
 static int
-try_one(const struct one *one)
+try_one(const struct one *one, struct b2l_h264_result *result)
 {
 	struct run run;
 	VTCompressionSessionRef session = NULL;
@@ -206,9 +209,9 @@ try_one(const struct one *one)
 	memset(&run, 0, sizeof(run));
 
 	CFNumberRef format = number('420f');
-	CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	const void *image_keys[] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey }, *image_values[] = { format, none };
-	CFDictionaryRef image = CFDictionaryCreate(NULL, image_keys, image_values, 2, &kCFTypeDictionaryKeyCallBacks,
+	/* the format and nothing else, as the virtual display */
+	const void *image_keys[] = { kCVPixelBufferPixelFormatTypeKey }, *image_values[] = { format };
+	CFDictionaryRef image = CFDictionaryCreate(NULL, image_keys, image_values, 1, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
 	const void *option_keys[] = { CFSTR("AllowClientProcessEncode") }, *option_values[] = { kCFBooleanTrue };
 	CFDictionaryRef options = CFDictionaryCreate(NULL, option_keys, option_values, 1, &kCFTypeDictionaryKeyCallBacks,
@@ -219,7 +222,6 @@ try_one(const struct one *one)
 	    VTCompressionSessionCreate(NULL, WIDTH, HEIGHT, one->codec, NULL, image, NULL, encoded, &run, &session);
 	CFRelease(options);
 	CFRelease(image);
-	CFRelease(none);
 	CFRelease(format);
 	if (status != noErr || session == NULL) {
 		say("b2l-vtenc: CarPlay's picture, %s: no session, %d", one->name, (int)status);
@@ -237,12 +239,6 @@ try_one(const struct one *one)
 	if (one->average != 0) {
 		refused = set_int(session, kVTCompressionPropertyKey_AverageBitRate, one->average);
 	}
-	if (one->slices != 0 && refused == noErr) {
-		refused = set_int(session, CFSTR("NumberOfSlices"), one->slices);
-	}
-	if (one->cores != 0 && refused == noErr) {
-		refused = set_int(session, CFSTR("NumberOfParallelCores"), one->cores);
-	}
 	CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
 	uint64_t total = 0;
 	for (unsigned t = 0; t < COUNT; t++) {
@@ -251,6 +247,7 @@ try_one(const struct one *one)
 			CVPixelBufferRelease(buffer);
 			break;
 		}
+		run.r.shared += CVPixelBufferGetIOSurface(buffer) != NULL;
 		uint64_t before = microseconds();
 		status = VTCompressionSessionEncodeFrame(session, buffer, CMTimeMake(t, 30), kCMTimeInvalid, NULL, (void *)(uintptr_t)t, NULL);
 		uint64_t took = microseconds() - before;
@@ -277,26 +274,36 @@ try_one(const struct one *one)
 	struct b2l_h264_result *r = &run.r;
 	r->average_us = r->given ? (unsigned)(total / r->given) : 0;
 	int good = b2l_h264_good(r);
-	say("b2l-vtenc: CarPlay's picture, %s: %s: %u given, %u out, %u thrown away, %u failed; first %u bytes, the others %u each; "
+	say("b2l-vtenc: CarPlay's picture, %s: %s: %u given, %u of them to be shared, %u out, %u thrown away, %u failed; first %u bytes, the others %u each; "
 	    "%d slices, the last from macroblock %u of %u; %u.%u ms each, %u at worst; decoded %u, of the last one (%u) by quarters detail "
 	    "%u%% %u%% %u%% %u%%, error x10 %u %u %u %u; usage %d, limits %d, own settings %d",
-	    one->name, good ? "GOOD" : "NOT GOOD", r->given, r->out, r->dropped, r->failed, r->first_bytes,
+	    one->name, good ? "GOOD" : "NOT GOOD", r->given, r->shared, r->out, r->dropped, r->failed, r->first_bytes,
 	    r->out > 1 ? r->later_bytes / (r->out - 1) : 0, r->slices, r->last_first, WIDTH / 16 * (HEIGHT / 16), r->average_us / 1000,
 	    r->average_us / 100 % 10, r->worst_us / 1000, r->decoded, r->last, r->detail[0], r->detail[1], r->detail[2], r->detail[3],
 	    r->error[0], r->error[1], r->error[2], r->error[3], (int)usage, (int)limits, (int)refused);
+	*result = *r;
 	return good;
 }
 
 #ifdef B2L_H264_CHECK_MAIN
+void
+b2l_car_say(const char *line)
+{
+	say("%s", line);
+}
+
+/* 0: the car's encoder is good here; 1: it is not, for a reason of this system's encoder; 2: its pictures cannot be shared,
+ * which is ours to answer for; 3: it could not be tried */
 int
 main(void)
 {
-	int good = 0;
-	for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
-		good += try_one(&all[i]) << i;
-	}
-	printf("good: %#x\n", good);
-	return 0;
+	struct b2l_h264_result r[2] = { { 0 } };
+	const char *why = NULL;
+	int status = b2l_car_register(B2L_CAR_TRY, &why), good;
+	say("registered: %d%s%s", status, why != NULL ? ", " : "", why != NULL ? why : "");
+	good = try_one(&all[0], &r[0]);
+	(void)try_one(&all[1], &r[1]);
+	return good ? 0 : status != 0 || r[0].given == 0 ? 3 : r[0].shared != r[0].given ? 2 : 1;
 }
 #else
 void b2l_h264_check_later(void) __attribute__((visibility("hidden")));
@@ -304,9 +311,10 @@ void b2l_h264_check_later(void) __attribute__((visibility("hidden")));
 static void
 check(void *unused)
 {
+	struct b2l_h264_result result;
 	(void)unused;
 	for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
-		(void)try_one(&all[i]);
+		(void)try_one(&all[i], &result);
 	}
 }
 
