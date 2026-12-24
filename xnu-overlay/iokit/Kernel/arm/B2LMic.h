@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * The microphones, for iOS: the kernel's side of /dev/hakios-mic (bsd/kern/b2l_mic_dev.h). Part of B2LSound.cpp, after
+ * The microphones, for iOS: the kernel's side of /dev/hakios-mic2 (bsd/kern/b2l_mic_dev.h). Part of B2LSound.cpp, after
  * B2LAudio.h, whose helpers it uses. docs/audio-bringup.md, "The microphones", has the whole story.
  *
  * From malthiscode/ios-b1lte (branch ios-27, commit 8063f4d, drivers/audio/B2LMic.h, BSD-2-Clause), the same phone,
@@ -9,18 +9,24 @@
  *
  * THE PATH. The S10 has two microphones of its own, both digital, both on the Cirrus CS47L93 codec and fed by its
  * MICBIAS1 (1.8 V): the main one at the bottom (IN3L, switch 1A) and a second one at the top (IN4L, switch 1B). The
- * codec (SPI on gpp0-4..7, reset on gpg1-0, its core on LDO18M of the PMIC) sends the one chosen on both slots of its
- * AIF1, an I2S slave. ABOX, the sound block of the SoC, is the master: UAIF0 clocks the codec with 2 x 16 bits at 48 kHz,
- * and UAIF0 -> NSRC0 -> SIFM0 -> WDMA1 writes the two slots into a ring in memory. iOS gets the left one, mono.
+ * codec (SPI on gpp0-4..7, reset on gpg1-0, its core on LDO18M of the PMIC) sends the main one on the left slot of its
+ * AIF1, an I2S slave, and the top one on the right slot, as Samsung's own recorder has them. ABOX, the sound block of the
+ * SoC, is the master: UAIF0 clocks the codec with 2 x 16 bits at 48 kHz, and UAIF0 -> NSRC0 -> SIFM0 -> WDMA1 writes the
+ * two slots into a ring in memory. A reader gets both, side by side.
+ *
+ * ONE THAT IS SILENT. A digital microphone is never still: its own noise moves the last bits. One whose sample has been the
+ * same for B2L_MIC_STUCK frames gives nothing, and the reader gets the other one in its place; so does iOS when the codec
+ * switches only one of the two on. Which one, and how loud each was, is said when iOS stops listening.
  *
  * WHAT WAS SEEN ON A PHONE, AND WHERE
  *   - this model, ios-b1lte's boots 0496 and 0515: LDO18M on, the codec answers (ID 6371), FLL1 locks on MCLK1, the
  *     main microphone's supply and IN3L go on, AIF1 is ready.
  *   - the Galaxy S9 (Scion-Project/scion-kernel, docs/ios27/MICROPHONES.md): the same codec and the same steps, and
  *     sound from UAIF0 -> NSRC0 -> SIFM0 -> WDMA1 on the ABOX before this one; iOS 27 records with the same plug-in.
- *   - nobody has reported sound from WDMA1 on this phone. Its registers' places are Samsung's (abox_soc.h, ABOX 2.0.1:
- *     public, read for facts); that CTRL's format and burst fields lie where RDMA0's do is taken from the S9.
- *   - the top microphone: the device tree's word only.
+ *   - this phone, boot 156 (24 December 2026): the main microphone through WDMA1, no gap; whoever listened to it found it
+ *     good. WDMA1's registers' places are Samsung's (abox_soc.h, ABOX 2.0.1: public, read for facts), its format and
+ *     burst fields where RDMA0's are.
+ *   - the top microphone: the device tree's word and Samsung's settings only, until round 148 is on a phone.
  *
  * THE FIRST TIME. While the mark on the disk does not say that this build has done it before, the first start is a whole
  * round made for nobody: on, more than a turn of the ring, off; then on again for iOS. So the switching-off, which could
@@ -39,7 +45,7 @@
  * ring, no mark on the disk) nothing is touched, nothing is counted, and it asks again while iOS listens. Three starts
  * that did touch the hardware and came to nothing are the last of the boot.
  *
- * Boot arguments: b2l_mic=0 no microphone (no device either), 1 the main one (default), 2 the top one, to try it;
+ * Boot arguments: b2l_mic=0 no microphone (no device either), 1 the main one on both slots, 2 the top one, 3 both (default);
  * b2l_mic_vol= the digital volume, 0x80 is 0 dB, 0.5 dB a step, 0x90 (+8 dB) by itself, 0x9a (+13 dB) at most: more is
  * refused. Log lines start with "B2L MIC:".
  */
@@ -105,6 +111,7 @@ extern "C" int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *
 #define B2L_MIC_QUIESCE_MS      1500u       /* longer than a first start, or a stop with its wait, can take */
 #define B2L_MIC_VOL             0x90u
 #define B2L_MIC_VOL_MOST        0x9au
+#define B2L_MIC_STUCK           2400u       /* 50 ms of one and the same sample: not a microphone's */
 
 /* one codec register: the bits of mask, read back; then ms of wait */
 struct b2l_mic_reg { uint16_t reg, mask, value; uint8_t ms; };
@@ -144,13 +151,18 @@ static const struct b2l_mic_reg b2l_mic_bias[] = {
 /* a microphone's place on the codec (the top one's: Scion's hakios.cs47l93_mic.h, MIT-0, and this phone's device tree) */
 struct b2l_mic_place { const char *name; uint16_t sw, control, clock, volume, enable, source; };
 static const struct b2l_mic_place b2l_mic_places[2] = {
-    { "the main microphone (bottom, IN3L)", 0x0003, 0x0320, 0x0322, 0x0321, 0x0020, 0x14 },
-    { "the top microphone (IN4L)", 0x0030, 0x0328, 0x032a, 0x0329, 0x0080, 0x16 },
+    { "bottom", 0x0003, 0x0320, 0x0322, 0x0321, 0x0020, 0x14 },     /* the main one, IN3L */
+    { "top", 0x0030, 0x0328, 0x032a, 0x0329, 0x0080, 0x16 },        /* IN4L */
+};
+/* What both have in common, as Samsung's recorder sets it: the high-pass filter's corner at 20 Hz instead of 10 (a hand's and
+ * the wind's rumble), and a volume that rises 6 dB in 4 ms instead of 1 (no click where a recording begins). */
+static const struct b2l_mic_reg b2l_mic_filter[] = {
+    { 0x030c, 0x0007, 0x0003, 0 }, { 0x0309, 0x0007, 0x0004, 0 },
 };
 
 struct b2l_mic {
     IOLock *lock;               /* what the reader, open(), close() and the thread share; never held over hardware's waits */
-    const struct b2l_mic_place *place;
+    uint32_t which, slot[2];    /* bit 0 the main one, bit 1 the top one; and whose samples the left and the right slot are */
     uint32_t vol;
     volatile uint8_t *pmu, *top, *cmu0, *p0, *cmu, *x, *pins;
     void *mem;                  /* the ring, kept once made: a WDMA that would not stop could still write it */
@@ -163,7 +175,10 @@ struct b2l_mic {
     uint32_t fails, waits, still, wlast, gaps, late;
     const char *missing;        /* the last thing said to be missing */
     uint64_t wtotal, rtotal, wseen, start, given, now_ms, left_ms, up_ms, again_ms;      /* frames since the capture began */
-    struct b2l_mic_level level;
+    struct b2l_mic_level level[2];      /* by slot */
+    uint64_t apart;                     /* the two slots' squared difference: 0, and it is one signal twice */
+    int16_t last[2];
+    uint32_t stuck[2];                  /* for so many frames the slot has given one and the same sample */
     char (*mark_read)(void);            /* bsd/kern/b2l_mic_dev.h: the letter this kernel left on the disk, or 0 */
     int (*mark_write)(char state);      /* 1: it is on the disk */
     char mark, before;                  /* that letter, '?' until it was read; and what it was before this try */
@@ -363,23 +378,43 @@ static bool b2l_mic_codec_up(struct b2l_mic *c)
         !b2l_mic_steps(c, "aif1", b2l_mic_aif1, sizeof(b2l_mic_aif1) / sizeof(b2l_mic_aif1[0])) ||
         !b2l_mic_steps(c, "micbias1", b2l_mic_bias, sizeof(b2l_mic_bias) / sizeof(b2l_mic_bias[0]))) return false;
 
-    const struct b2l_mic_place *m = c->place;
-    b2l_mic_write(c, m->volume, (uint16_t)(0x0200u | c->vol));                              /* IN_VU: taken now; it reads back 0 */
-    const struct b2l_mic_reg input[] = {
-        { 0x021c, m->sw, m->sw, 5 },                /* MICBIAS1's switch to it, discharged when off; the bias settles */
-        { m->control, 0x9800, 0x8800, 0 },          /* the high-pass filter, its clock at MICBIAS1's level */
-        { m->clock, 0x0700, 0x0500, 0 },            /* 3.072 MHz */
-        { m->volume, 0x01ff, (uint16_t)c->vol, 0 }, /* not muted */
-        { 0x0700, 0x00ff, m->source, 0 }, { 0x0708, 0x00ff, m->source, 0 },
-        { 0x0300, m->enable, m->enable, 0 },
-        { 0x0519, 0x0003, 0x0003, 0 },              /* AIF1's two slots on */
-    };
-    if (!b2l_mic_steps(c, "input", input, sizeof(input) / sizeof(input[0]))) return false;
+    uint16_t sw = 0, enable = 0;
+    if (!b2l_mic_steps(c, "filter", b2l_mic_filter, sizeof(b2l_mic_filter) / sizeof(b2l_mic_filter[0]))) return false;
+    for (unsigned k = 0; k < 2; ++k) if (c->which & (1u << k)) { sw |= b2l_mic_places[k].sw; enable |= b2l_mic_places[k].enable; }
+    /* MICBIAS1's switches to them, discharged when off; the bias settles */
+    const struct b2l_mic_reg supply = { 0x021c, sw, sw, 5 };
+    if (!b2l_mic_steps(c, "supply", &supply, 1)) return false;
+    for (unsigned k = 0; k < 2; ++k) {
+        const struct b2l_mic_place *m = &b2l_mic_places[k];
+        if (!(c->which & (1u << k))) continue;
+        b2l_mic_write(c, m->volume, (uint16_t)(0x0200u | c->vol));                          /* IN_VU: taken now; it reads back 0 */
+        const struct b2l_mic_reg one[] = {
+            { m->control, 0x9800, 0x8800, 0 },          /* the high-pass filter, its clock at MICBIAS1's level */
+            { m->clock, 0x0700, 0x0500, 0 },            /* 3.072 MHz */
+            { m->volume, 0x01ff, (uint16_t)c->vol, 0 }, /* not muted */
+        };
+        if (!b2l_mic_steps(c, m->name, one, sizeof(one) / sizeof(one[0]))) return false;
+    }
+    const struct b2l_mic_reg on[] = { { 0x0300, enable, enable, 0 }, { 0x0519, 0x0003, 0x0003, 0 } };   /* and AIF1's two slots */
+    if (!b2l_mic_steps(c, "on", on, sizeof(on) / sizeof(on[0]))) return false;
     uint16_t st = 0;
-    for (unsigned i = 0; i < 20 && !(st & m->enable); ++i) { IOSleep(1); st = b2l_mic_read(c, 0x0301); }
-    if (st & m->enable) return true;
-    b2l_diag_record("B2L MIC: the codec's input does not go on (INPUT_ENABLES_STATUS %04x)\n", st);
-    return false;
+    for (unsigned i = 0; i < 20 && (st & enable) != enable; ++i) { IOSleep(1); st = b2l_mic_read(c, 0x0301); }
+    if (!(st & enable)) {
+        b2l_diag_record("B2L MIC: the codec's inputs do not go on (INPUT_ENABLES_STATUS %04x)\n", st);
+        return false;
+    }
+    /* the main one left, the top one right; one that is not wanted, or did not go on, is the other one */
+    for (unsigned k = 0; k < 2; ++k) {
+        c->slot[k] = st & enable & b2l_mic_places[k].enable ? k : 1 - k;
+        if ((enable & b2l_mic_places[k].enable) && c->slot[k] != k) {
+            b2l_diag_record("B2L MIC: the %s microphone does not go on (INPUT_ENABLES_STATUS %04x): the %s one twice\n", b2l_mic_places[k].name,
+                st, b2l_mic_places[1 - k].name);
+        }
+    }
+    const struct b2l_mic_reg slots[] = {
+        { 0x0700, 0x00ff, b2l_mic_places[c->slot[0]].source, 0 }, { 0x0708, 0x00ff, b2l_mic_places[c->slot[1]].source, 0 },
+    };
+    return b2l_mic_steps(c, "slots", slots, sizeof(slots) / sizeof(slots[0]));
 }
 
 /* ---- ABOX's side: UAIF0 the master, and WDMA1 into the ring ---- */
@@ -494,7 +529,7 @@ static void b2l_mic_down(struct b2l_mic *c)
     }
     if (stage & B2L_MIC_S_CODEC) {          /* the input, then its supplies; the reset takes the rest */
         b2l_mic_write(c, 0x0300, 0);
-        b2l_mic_write(c, 0x021c, (uint16_t)(b2l_mic_read(c, 0x021c) & ~(c->place->sw & 0x0011u)));
+        b2l_mic_write(c, 0x021c, (uint16_t)(b2l_mic_read(c, 0x021c) & ~((c->which & 1u ? 0x0001u : 0u) | (c->which & 2u ? 0x0010u : 0u))));
         b2l_mic_write(c, 0x0218, (uint16_t)(b2l_mic_read(c, 0x0218) & ~1u));
         b2l_mic_write(c, 0x0200, (uint16_t)(b2l_mic_read(c, 0x0200) & ~1u));
     }
@@ -576,7 +611,8 @@ static void b2l_mic_listen(struct b2l_mic *c)
     c->primed = false;
     c->gaps = c->late = 0;
     c->given = 0;
-    memset(&c->level, 0, sizeof(c->level));
+    memset(c->level, 0, sizeof(c->level));
+    c->apart = 0;
 }
 
 /*
@@ -609,7 +645,7 @@ extern "C" uint32_t b2l_mic_ready(uint32_t want)
     return want;
 }
 
-/* the frames b2l_mic_ready() promised, in pieces: the left slot */
+/* the frames b2l_mic_ready() promised, in pieces, two samples each: left the main microphone, right the top one */
 extern "C" uint32_t b2l_mic_take(int16_t *out, uint32_t n)
 {
     struct b2l_mic *c = &b2l_mic;
@@ -626,8 +662,17 @@ extern "C" uint32_t b2l_mic_take(int16_t *out, uint32_t n)
             b2l_aud_dma_clean((int32_t *)(void *)(c->ring + 2 * at), run * 4);      /* no processor writes the ring: this only
                                                                                      * drops what the cache holds of it */
             for (uint32_t i = 0; i < run; ++i) {
-                out[got + i] = from[2 * i];
-                b2l_mic_level_add(&c->level, from[2 * i]);
+                int16_t *const to = out + 2 * (got + i);
+                for (unsigned k = 0; k < 2; ++k) {
+                    to[k] = from[2 * i + k];
+                    b2l_mic_level_add(&c->level[k], to[k]);
+                    c->stuck[k] = to[k] != c->last[k] ? 0 : c->stuck[k] < B2L_MIC_STUCK ? c->stuck[k] + 1 : B2L_MIC_STUCK;
+                    c->last[k] = to[k];
+                }
+                const int32_t d = (int32_t)to[0] - to[1];
+                c->apart += (uint64_t)((int64_t)d * d);
+                if (c->stuck[0] >= B2L_MIC_STUCK) to[0] = to[1];
+                else if (c->stuck[1] >= B2L_MIC_STUCK) to[1] = to[0];
             }
             got += run;
             c->rtotal += run;
@@ -650,14 +695,21 @@ static void b2l_mic_failed(struct b2l_mic *c, uint64_t now)
 }
 static void b2l_mic_report(const struct b2l_mic *c)
 {
-    const struct b2l_mic_level *l = &c->level;
-    const uint32_t rms = b2l_mic_rms10(l);
     b2l_diag_record("B2L MIC: iOS stops listening: %llu.%02llu s given of %llu.%02llu s recorded, %u gaps, %u frames left out as late\n",
         (unsigned long long)(c->given / 48000), (unsigned long long)(c->given % 48000 * 100 / 48000),
         (unsigned long long)((c->wtotal - c->start) / 48000), (unsigned long long)((c->wtotal - c->start) % 48000 * 100 / 48000),
         c->gaps, c->late);
-    b2l_diag_record("B2L MIC: level: RMS %u.%u, peak %u of 32768, zeroes %u of 1000 (noise of this RMS has %u): %s\n", rms / 10, rms % 10,
-        l->peak, b2l_mic_zeroes(l), b2l_mic_noise_zeroes(rms), b2l_mic_verdict(l));
+    for (unsigned k = 0; k < 2 && (k == 0 || c->slot[0] != c->slot[1]); ++k) {
+        const struct b2l_mic_level *l = &c->level[k];
+        const uint32_t rms = b2l_mic_rms10(l);
+        b2l_diag_record("B2L MIC: %s: RMS %u.%u, peak %u of 32768, zeroes %u of 1000 (noise of this RMS has %u): %s%s\n",
+            b2l_mic_places[c->slot[k]].name, rms / 10, rms % 10, l->peak, b2l_mic_zeroes(l), b2l_mic_noise_zeroes(rms), b2l_mic_verdict(l),
+            c->stuck[k] >= B2L_MIC_STUCK ? "; it STANDS STILL: iOS gets the other one" : "");
+    }
+    if (c->slot[0] != c->slot[1] && c->given) {
+        const uint32_t apart = b2l_mic_isqrt(c->apart * 100 / c->given);
+        b2l_diag_record("B2L MIC: the two apart: RMS %u.%u%s\n", apart / 10, apart % 10, apart ? "" : ": one signal twice, NOT two microphones");
+    }
 }
 
 /* The mark on the disk, as the sensor hub's (b2l_shub.c): S, or T the second time, before the first register that this kernel
@@ -749,8 +801,8 @@ static uint32_t b2l_mic_step(struct b2l_mic *c)
     const uint64_t then = b2l_mic_clock();
     if (ok) {
         c->said = true;
-        b2l_diag_record("B2L MIC: listening after %llu ms: %s at %s%u.%u dB\n", (unsigned long long)(then - now), c->place->name,
-            c->vol < 0x80 ? "-" : "+", (c->vol < 0x80 ? 0x80 - c->vol : c->vol - 0x80) / 2, (c->vol & 1u) * 5);
+        b2l_diag_record("B2L MIC: listening after %llu ms: left the %s microphone, right the %s one, at %s%u.%u dB\n",
+            (unsigned long long)(then - now), b2l_mic_places[c->slot[0]].name, b2l_mic_places[c->slot[1]].name, c->vol < 0x80 ? "-" : "+", (c->vol < 0x80 ? 0x80 - c->vol : c->vol - 0x80) / 2, (c->vol & 1u) * 5);
     }
     IOLockLock(c->lock);
     c->missing = no;
@@ -819,7 +871,7 @@ static bool b2l_mic_thread_start(void)
 extern "C" int b2l_mic_prepare(char (*mark_read)(void), int (*mark_write)(char state))
 {
     struct b2l_mic *c = &b2l_mic;
-    uint32_t which = 1, vol = B2L_MIC_VOL;
+    uint32_t which = 3, vol = B2L_MIC_VOL;
     PE_parse_boot_argn("b2l_mic", &which, sizeof(which));
     PE_parse_boot_argn("b2l_mic_vol", &vol, sizeof(vol));
     if (!which) { b2l_diag_record("B2L MIC: none (b2l_mic=0)\n"); return 0; }
@@ -827,7 +879,7 @@ extern "C" int b2l_mic_prepare(char (*mark_read)(void), int (*mark_write)(char s
         b2l_diag_record("B2L MIC: b2l_mic_vol=0x%x is more than 0x%x: refused, 0x%x\n", vol, B2L_MIC_VOL_MOST, B2L_MIC_VOL);
         vol = B2L_MIC_VOL;
     }
-    c->place = &b2l_mic_places[which == 2 ? 1 : 0];
+    c->which = which > 3 ? 3 : which;
     c->vol = vol;
     c->mark_read = mark_read;
     c->mark_write = mark_write;
@@ -850,7 +902,7 @@ extern "C" int b2l_mic_open(void)
         c->want = true;
         if (c->waits) { c->waits = 0; c->again_ms = 0; c->missing = nullptr; }  /* nothing was touched: look at once, and say it anew */
         if (c->on) b2l_mic_listen(c);       /* it is still up from the last one */
-        else { c->given = c->wtotal = c->start = 0; c->gaps = c->late = 0; memset(&c->level, 0, sizeof(c->level)); }
+        else { c->given = c->wtotal = c->start = 0; c->gaps = c->late = 0; c->apart = 0; memset(c->level, 0, sizeof(c->level)); }
         IOLockWakeup(c->lock, &b2l_mic.want, false);
     }
     IOLockUnlock(c->lock);

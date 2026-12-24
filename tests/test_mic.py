@@ -181,7 +181,7 @@ static uint32_t &at(int b, uint32_t o) { assert(o < 0x4000 && !(o & 3)); return 
 static unsigned touches, writes, pmic_calls, pmic_fail_from = ~0u, threads, ons; static uint8_t l18;
 static char letter; static bool first_time;                                   /* the mark, and whether the disk said "done" at the start */
 static struct {
- bool codec_gone, no_lock, stuck_reg, no_input, wdma_never, wdma_freezes, wdma_goes_on, wdma_runs_over, address_no;
+ bool codec_gone, no_lock, stuck_reg, no_input, no_main, no_top, main_still, top_still, one_signal, wdma_never, wdma_freezes, wdma_goes_on, wdma_runs_over, address_no;
  uint64_t freeze_us;
 } wrong;
 extern "C" vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t);
@@ -213,7 +213,7 @@ static uint16_t codec_get(uint32_t r) {
  if (r == 0) return 0x6371;
  if (r == 0x1880) return now_us - reset_off_us > 8000 ? 0x80 : 0;
  if (r == 0x1881) return fll_locked() ? 0x100 : 0;
- if (r == 0x301) return input_on() ? codec[0x300] : 0;
+ if (r == 0x301) return input_on() ? codec[0x300] & ~(wrong.no_main ? 0x20 : 0) & ~(wrong.no_top ? 0x80 : 0) : 0;
  return codec[r];
 }
 static void codec_put(uint32_t r, uint16_t v) {
@@ -227,7 +227,7 @@ static void codec_put(uint32_t r, uint16_t v) {
  codec[r] = v;
 }
 static void codec_reset() {
- memset(codec, 0, sizeof codec); codec[0x171] = 0x0002; codec[0x321] = 0x0280 & 0x1ff; codec[0x1708] = 0x2001; codec[0x504] = 0; codec[0x21c] = 0x2222;
+ memset(codec, 0, sizeof codec); codec[0x171] = 0x0002; codec[0x321] = 0x0280 & 0x1ff; codec[0x1708] = 0x2001; codec[0x504] = 0; codec[0x21c] = 0x2222; codec[0x30c] = 2; codec[0x309] = 0x22;
 }
 static void codec_power() {
  const bool power = (l18 & 0xc0) == 0xc0, reset_off = pins_read(regs, 0xa0) & 1, now = power && reset_off;
@@ -279,13 +279,21 @@ static void b2l_aud_dma_clean(int32_t *va, size_t len) {
 }
 static uint64_t made, begun, wdma_us; static uint32_t wdma_at; static bool wdma_runs; static int quiet;
 static int16_t sample(uint64_t k) { return quiet ? 0 : (int16_t)(uint16_t)(k * 3 + 1); }
-static bool codec_plays() {                                                    /* the whole chain, link by link */
- const uint16_t vol = codec[0x321], v2 = codec[0x329];
- const bool main_mic = codec[0x700] == 0x14 && codec[0x708] == 0x14 && (codec[0x300] & 0x20) && (codec[0x21c] & 3) == 3 &&
-     (codec[0x320] & 0x9800) == 0x8800 && (codec[0x322] & 0x700) == 0x500 && !(vol & 0x100);
- const bool top_mic = codec[0x700] == 0x16 && codec[0x708] == 0x16 && (codec[0x300] & 0x80) && (codec[0x21c] & 0x30) == 0x30 &&
-     (codec[0x328] & 0x9800) == 0x8800 && (codec[0x32a] & 0x700) == 0x500 && !(v2 & 0x100);
- return awake && input_on() && (main_mic || top_mic) && (codec[0x519] & 3) == 3 && (codec[0x102] & 0x1f) == 3 &&
+static int16_t sample_top(uint64_t k) { return quiet ? 0 : (int16_t)(uint16_t)(k * 5 + 7); }
+/* what the top one gave when the main one gave this */
+static int16_t top_beside(int16_t main) { return sample_top((uint16_t)((uint16_t)(main - 1) * 0xaaabu)); }
+static bool mic_plays(bool top) {                                              /* the whole chain, link by link */
+ const unsigned at = top ? 8 : 0;
+ return !(top ? wrong.no_top : wrong.no_main) && (codec[0x300] & (top ? 0x80 : 0x20)) && (codec[0x21c] & (top ? 0x30 : 3)) == (top ? 0x30 : 3) &&
+     (codec[0x320 + at] & 0x9800) == 0x8800 && (codec[0x322 + at] & 0x700) == 0x500 && !(codec[0x321 + at] & 0x100);
+}
+static int16_t slot(uint16_t source, uint64_t k) {
+ if (source == 0x14) return mic_plays(false) ? wrong.main_still ? -3 : sample(k) : 0;
+ if (source == 0x16) return mic_plays(true) ? wrong.top_still ? 0 : wrong.one_signal ? sample(k) : sample_top(k) : 0;
+ return 0;
+}
+static bool codec_plays() {
+ return awake && input_on() && (mic_plays(false) || mic_plays(true)) && codec[0x30c] == 3 && codec[0x309] == 0x24 && (codec[0x519] & 3) == 3 && (codec[0x102] & 0x1f) == 3 &&
      (codec[0x101] & 0x870f) == 0x0404 && !(codec[0x500] & 0x20) && codec[0x504] == 2 && codec[0x506] == 32 && codec[0x507] == 0x1010 &&
      codec[0x508] == 0x1010 && (codec[0x1708] & 0x63ff) == 0x6000 && (codec[0x170a] & 0x63ff) == 0x6000 && (codec[0x170c] & 0x63ff) == 0x6000 &&
      (codec[0x170e] & 0x63ff) == 0x6000 && (codec[0x213] & 0x7e0) == 0x480 && (codec[0x218] & 0x81eb) == 0x8061;
@@ -303,8 +311,8 @@ static void moved() {
  const uint64_t n = (now_us - wdma_us) * 48 / 1000;                            /* 48000 frames a second */
  wdma_us += n * 1000 / 48;
  for (uint64_t i = 0; i < n; i++, made++) {
-  const int16_t v = sample(made);
-  memcpy(dram + wdma_at, &v, 2); memcpy(dram + wdma_at + 2, &v, 2); wdma_at = (wdma_at + 4) % RING;
+  const int16_t v = slot(codec[0x700], made), v2 = slot(codec[0x708], made);
+  memcpy(dram + wdma_at, &v, 2); memcpy(dram + wdma_at + 2, &v2, 2); wdma_at = (wdma_at + 4) % RING;
  }
  if (wrong.wdma_runs_over) dram[RING] = 1;
 }
@@ -396,13 +404,14 @@ static void pass(uint64_t us) {
   if (now_us < until) { now_us += 250; moved(); }
  }
 }
-static int16_t heard[4096]; static uint64_t frames_heard, reads_empty; static bool has_last; static uint16_t last_value;
+static int16_t pair[2 * 4096], heard[4096], heard2[4096]; static uint64_t frames_heard, reads_empty; static bool has_last; static uint16_t last_value;
 static uint32_t jumps;
 static bool hear(uint32_t n) {
  const uint32_t ready = b2l_mic_ready(n);
  assert(ready == 0 || ready == n);
  uint32_t got = 0;
- while (got < ready) { const uint32_t k = b2l_mic_take(heard + got, ready - got < 256 ? ready - got : 256); assert(k); got += k; }
+ while (got < ready) { const uint32_t k = b2l_mic_take(pair + 2 * got, ready - got < 256 ? ready - got : 256); assert(k); got += k; }
+ for (uint32_t i = 0; i < got; i++) { heard[i] = pair[2 * i]; heard2[i] = pair[2 * i + 1]; }
  if (!ready) { reads_empty++; return false; }
  for (uint32_t i = 0; i < n && !quiet; i++) {
   if (has_last && (uint16_t)heard[i] != (uint16_t)(last_value + 3)) jumps++;
@@ -476,7 +485,7 @@ int main(void) {
 
  /* ---- a boot: nothing is touched, whatever is asked, until iOS opens it ---- */
  boot();
- assert(b2l_mic_open() == ENXIO && b2l_mic_ready(512) == 0 && b2l_mic_take(some, 8) == 0); b2l_mic_close();
+ assert(b2l_mic_open() == ENXIO && b2l_mic_ready(512) == 0 && b2l_mic_take(some, 4) == 0); b2l_mic_close();
  assert(b2l_mic_prepare(mark_read, mark_write) == 1);
  pass(5000000);
  assert(touches == 0 && pmic_calls == 0 && threads == 0 && written == 0 && !given_out);
@@ -489,10 +498,11 @@ int main(void) {
  while (!hear(512)) { pass(10667); assert(now_us - opened < 800000 && b2l_mic.wtotal < 48000); }
  assert(ons == 2 && made >= 48000 * 4 / 10 && said("off again without harm") == 1 && !deaf);
  const unsigned first_ms = (unsigned)((now_us - opened) / 1000);
- assert(!strcmp(letters, "S") && l18 == 0xe8 && codec[0x321] == 0x90 && !(codec[0x300] & 0x80));
+ assert(!strcmp(letters, "S") && l18 == 0xe8 && codec[0x321] == 0x90 && codec[0x329] == 0x90 && codec[0x300] == 0xa0);
+ assert(codec[0x700] == 0x14 && codec[0x708] == 0x16 && codec[0x21c] == 0x2233);
  assert(at(X, 0x38) == 12 && at(X, 0x44) == 0x0f08);                          /* the neighbours' bits stay */
  uint64_t turn = now_us * 3;                                                   /* iOS's thread, on time: every 512 / 48000 s */
- for (int i = 0; i < 940; i++) { turn += 32000; pass(turn / 3 - now_us); assert(hear(512)); }
+ for (int i = 0; i < 940; i++) { turn += 32000; pass(turn / 3 - now_us); assert(hear(512)); for (int k = 0; k < 512; k++) assert(heard2[k] == top_beside(heard[k])); }
  assert(jumps == 0 && b2l_mic.gaps == 0 && b2l_mic.late == 0 && !strcmp(letters, "SD") && threads == 1);
  /* what is heard is 21 to 43 ms old: the reader's reserve, and one read of iOS's */
  { const uint64_t old = made - begun - b2l_mic.rtotal; assert(old >= 960 && old < 2048); }
@@ -514,7 +524,8 @@ int main(void) {
 
  /* ---- iOS stops: said at once, off half a second later, everything as found ---- */
  b2l_mic_close();
- assert(said("iOS stops listening") == 1 && said("sound") >= 1);
+ assert(said("iOS stops listening") == 1 && said("MIC: bottom: RMS ") == 1 && said("MIC: top: RMS ") == 1 && said(": sound") == 2);
+ assert(said("the two apart: RMS ") == 1 && !said("one signal twice") && !said("STANDS STILL"));
  pass(400000); assert(b2l_mic.up && l18 == 0xe8);
  pass(300000); assert(!b2l_mic.up && l18 == 0x28 && whole(found) == 0 && !awake && said("nobody listens") == 1);
  assert(!hear(512) && freed == 0);
@@ -538,7 +549,26 @@ int main(void) {
  /* ---- the top microphone, and the volume's limit ---- */
  boot(); arg_mic = 2; arg_vol = 0xa0; listens(); assert(said("refused") == 1);
  pass(800000); assert(hear(512) && codec[0x700] == 0x16 && codec[0x329] == 0x90 && codec[0x300] == 0x80);
+ assert(codec[0x708] == 0x16 && codec[0x21c] == 0x2232 && !memcmp(heard, heard2, 1024) && said("left the top microphone, right the top one"));
  b2l_mic_close(); pass(700000); assert(whole(found) == 0 && !strcmp(letters, "SD"));       /* a short one: "done" when it is off */
+ assert(said("MIC: top: RMS ") == 1 && !said("MIC: bottom: RMS ") && !said("the two apart"));
+ boot_as('D'); arg_mic = 1; listens(); pass(300000); assert(hear(512) && codec[0x700] == 0x14 && codec[0x708] == 0x14 && codec[0x300] == 0x20);
+ assert(codec[0x21c] == 0x2223 && !memcmp(heard, heard2, 1024) && !jumps); b2l_mic_close(); assert(!said("MIC: top: RMS "));
+
+ /* ---- one of the two that does not go on, gives nothing, or is the other one's signal ---- */
+ boot_as('D'); wrong.no_top = true; listens(); pass(300000); assert(hear(512) && codec[0x700] == 0x14 && codec[0x708] == 0x14);
+ assert(!memcmp(heard, heard2, 1024) && !jumps && said("the top microphone does not go on") == 1 && said("the bottom one twice") == 1);
+ b2l_mic_close(); pass(700000); assert(whole(found) == 0);
+ boot_as('D'); wrong.no_main = true; listens(); pass(300000); assert(hear(512) && codec[0x700] == 0x16 && codec[0x708] == 0x16);
+ assert(!memcmp(heard, heard2, 1024) && heard[1] == (int16_t)(heard[0] + 5) && said("the bottom microphone does not go on") == 1); b2l_mic_close();
+ for (int still = 0; still < 2; still++) {                                    /* a constant, whatever it is: the other one instead, 50 ms later */
+  boot_as('D'); (still ? wrong.main_still : wrong.top_still) = true; listens(); pass(300000);
+  for (int i = 0; i < 6; i++) { assert(hear(512)); pass(10667); }
+  assert(!memcmp(heard, heard2, 1024) && (uint16_t)(heard[1] - heard[0]) == (still ? 5 : 3));
+  b2l_mic_close(); assert(said("it STANDS STILL") == 1 && said("ZEROES only") == !still && said("the two apart") == 1);
+  pass(100000); assert(b2l_mic_open() == 0); pass(50000); assert(hear(512) && !memcmp(heard, heard2, 1024));   /* known by now: at once */
+ }
+ boot_as('D'); wrong.one_signal = true; listens(); pass(300000); assert(hear(512)); b2l_mic_close(); assert(said("one signal twice, NOT two microphones") == 1);
  boot_as('D'); arg_vol = 0x80; listens(); pass(300000); assert(hear(512) && codec[0x321] == 0x80 && said("+0.0 dB") == 1); b2l_mic_close();
  boot(); arg_mic = 0; assert(b2l_mic_prepare(mark_read, mark_write) == 0 && b2l_mic_open() == ENXIO);
 
@@ -574,7 +604,7 @@ int main(void) {
  FAILS(wrong.codec_gone = true, "does not answer");
  FAILS(wrong.no_lock = true, "FLL1 has not locked");
  FAILS(wrong.stuck_reg = true, "codec register 0708 did not take");
- FAILS(wrong.no_input = true, "input does not go on");
+ FAILS(wrong.no_input = true, "inputs do not go on");
  FAILS(wrong.wdma_never = true, "NOT MOVING");
  FAILS(wrong.address_no = true, "did not take the ring's address");
  FAILS((at(CMU, 0x1800) = 0x1ff, at(CMU, 0x120) = 0xa0010110, found = regs), "gives no 1.536 MHz");
@@ -633,7 +663,7 @@ int main(void) {
 
  /* ---- the word for what was heard ---- */
  boot_as('D'); quiet = 1; listens(); pass(300000); assert(hear(512)); b2l_mic_close();
- assert(said("ZEROES only") == 1);
+ assert(said("ZEROES only") == 2 && said("STANDS STILL") == 0);
  { struct b2l_mic_level l; memset(&l, 0, sizeof l); assert(!strncmp(b2l_mic_verdict(&l), "NOTHING", 7));
    uint32_t s = 1;                                                            /* a silent room: twelve small throws make a bell */
    for (int i = 0; i < 48000; i++) { int v = 0; for (int k = 0; k < 12; k++) { s = s * 1103515245u + 12345u; v += (int)(s >> 16 & 1023); }

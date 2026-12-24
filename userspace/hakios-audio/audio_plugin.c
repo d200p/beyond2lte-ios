@@ -26,10 +26,10 @@
  *   "Actuator"  one output of one channel: the iPhone's Taptic Engine, on which Darwin plays its
  *               haptics as waveforms (through the chain 'd22_actuator_general'); its samples go to
  *               the kernel's motor driver, /dev/hakios-haptic (see actuator_write())
- *   "Codec"     one input of one channel: on an iPhone, the audio codec that the built-in
+ *   "Codec"     one input: on an iPhone, the audio codec that the built-in
  *               microphones are on, of which the virtual audio device makes the built-in microphone
- *               port; its samples come from the kernel, /dev/hakios-mic (the phone's main
- *               microphone, boot-arg mic=4), which listens only while this input runs (see codec_read())
+ *               port; its samples come from the kernel, /dev/hakios-mic2 (B2L: the phone's two
+ *               microphones), which listens only while this input runs (see codec_read())
  *
  * CoreAudio's own null device ("Null_Device", described in the framework's Info.plist, playing
  * into nowhere) stays as it is: it is the only device the virtual audio device takes while it
@@ -219,8 +219,9 @@ struct device {
  * 'imic', 'smic', 'fmic', 'lmic', from its transducer database, not from us), whose chains take four channels
  * (Library/Audio/Tunings/N104/VAD: busChannelCounts 4, an AUChannelSelector). A route with more microphones than the
  * codec says it has input channels is refused ("could not get input device"), and the codec says so only through the
- * custom property 'MCCs' (MaxInputChannelCount; 2 when not said). So here the codec has four input channels, each the
- * same samples of the phone's one microphone, declares 'MCCs' with 4, and its data source control has the four and
+ * custom property 'MCCs' (MaxInputChannelCount; 2 when not said). So here the codec has four input channels (B2L: the
+ * S10's bottom microphone for the two at the iPhone's bottom, its top one for the back and the front one, each through
+ * b2l_mic_eq.h), declares 'MCCs' with 4, and its data source control has the four and
  * takes any of them as the current ones (VirtualAudio sets all four at once: 16 bytes).
  */
 #ifdef HAKIOS_IOS27
@@ -972,33 +973,98 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 }
 
 /*
- * The microphone (the device "Codec"): /dev/hakios-mic is open while the input runs, and the kernel
+ * The microphones (the device "Codec"): /dev/hakios-mic2 is open while the input runs, and the kernel
  * listens only while it is open. A read gives what has come and never waits; what it does not
  * give is silence. Said when it starts and stops, with how much came.
+ * B2L, round 148: two microphones side by side, and a filter for each of iOS's channels (b2l_mic_eq.h).
  */
+#include "b2l_mic_eq.h"
+_Static_assert(CODEC_CHANNELS == B2L_MIC_EQ_CHANNELS, "the codec's channels are the filters'");
 static int mic = -1;
 static UInt64 mic_frames, mic_heard, mic_short;
 static UInt64 mic_first;                /* the frames asked for before the first samples came (said at the stop) */
-static int mic_peak;
+static int mic_peak[B2L_MIC_EQ_MICS];
+static struct b2l_mic_eq mic_eq;
+
+/* B2L: iOS's own filters for the four microphones, one each, whose contrary the S10's get. Read once in this program's life. */
+#define MIC_FILTERS             "/Library/Audio/Tunings/AID8017/AU/aufx-firf-appl.plist"
+static CFTypeRef
+mic_filter_in(CFTypeRef table, CFStringRef name, CFTypeID wanted)
+{
+	CFTypeRef found = table != NULL && CFGetTypeID(table) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(table, name) : NULL;
+
+	return found != NULL && CFGetTypeID(found) == wanted ? found : NULL;
+}
+
+static void
+mic_filters_read(void)
+{
+	static const CFStringRef channel[B2L_MIC_EQ_CHANNELS] = { CFSTR("0"), CFSTR("1"), CFSTR("2"), CFSTR("3") };
+	static bool done, told;
+	static UInt8 bytes[16384];
+	unsigned made = 0;
+
+	if (done) {
+		return;
+	}
+	b2l_mic_eq_flat(&mic_eq);
+	int fd = open(MIC_FILTERS, O_RDONLY);
+	ssize_t size = fd < 0 ? -1 : read(fd, bytes, sizeof(bytes));
+	int why = size < 0 ? errno : 0;
+	if (fd >= 0) {
+		close(fd);
+	}
+	CFDataRef data = size > 0 ? CFDataCreate(NULL, bytes, (CFIndex)size) : NULL;
+	CFPropertyListRef all = data != NULL ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+	CFTypeRef rate = mic_filter_in(all, CFSTR("48000"), CFDictionaryGetTypeID());
+	for (unsigned c = 0; c < B2L_MIC_EQ_CHANNELS; c++) {
+		CFDataRef one = mic_filter_in(rate, channel[c], CFDataGetTypeID());
+		float h[B2L_MIC_EQ_READ_MOST];
+		size_t n = one != NULL ? (size_t)CFDataGetLength(one) / 4 : 0;
+
+		for (size_t i = 0; i < n && i < B2L_MIC_EQ_READ_MOST; i++) {     /* most significant byte first */
+			const UInt8 *p = CFDataGetBytePtr(one) + 4 * i;
+			const UInt32 v = (UInt32)p[0] << 24 | (UInt32)p[1] << 16 | (UInt32)p[2] << 8 | p[3];
+
+			memcpy(&h[i], &v, 4);
+		}
+		made += b2l_mic_eq_contrary(h, n, mic_eq.taps[c]);
+	}
+	if (all != NULL) {
+		CFRelease(all);
+	}
+	if (data != NULL) {
+		CFRelease(data);
+	}
+	done = made == B2L_MIC_EQ_CHANNELS;
+	if (done || !told) {
+		say("hakios: audio: the microphones' filters: %u of %u of iOS's taken back (%zd bytes read%s%s)\n", made, B2L_MIC_EQ_CHANNELS, size,
+		    why ? ", " : "", why ? strerror(why) : "");
+	}
+	told = true;
+}
 
 static void
 codec_open(void)
 {
-	mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
+	mic = open("/dev/hakios-mic2", O_RDONLY | O_NONBLOCK);
+	int e = errno;
 	mic_frames = mic_heard = mic_short = mic_first = 0;
-	mic_peak = 0;
-	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", mic < 0 ? strerror(errno) : "open");
+	mic_peak[0] = mic_peak[1] = 0;
+	mic_filters_read();
+	b2l_mic_eq_begin(&mic_eq);
+	say("hakios: audio: the microphone is listened to (/dev/hakios-mic2: %s)\n", mic < 0 ? strerror(e) : "open");
 }
 
 static void
 codec_close(void)
 {
-	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
+	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d and %d of 32768), "
 	    "%llu reads short\n", mic_frames / HAKIOS_AUDIO_RATE, mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
-	    mic_heard / HAKIOS_AUDIO_RATE, mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_peak, mic_short);
+	    mic_heard / HAKIOS_AUDIO_RATE, mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_peak[0], mic_peak[1], mic_short);
 	if (mic_heard > 0) {
-		say("hakios: audio: the microphone's first samples were %llu.%02llu s after the input started\n",
-		    mic_first / HAKIOS_AUDIO_RATE, mic_first % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE);
+		say("hakios: audio: the microphone's first samples were %llu.%02llu s after the input started; %llu too loud after the filter\n",
+		    mic_first / HAKIOS_AUDIO_RATE, mic_first % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_eq.clipped);
 	}
 	if (mic >= 0) {
 		close(mic);
@@ -1006,50 +1072,48 @@ codec_close(void)
 	mic = -1;
 }
 
+/* frames of the two microphones, side by side */
 static void
-codec_read_mono(int16_t *samples, UInt32 frames)
+codec_read_pair(int16_t *samples, UInt32 frames)
 {
-	ssize_t got = mic >= 0 ? read(mic, samples, (size_t)frames * 2) : -1;
-	UInt32 have = got > 0 ? (UInt32)got / 2 : 0;
+	ssize_t got = mic >= 0 ? read(mic, samples, (size_t)frames * 4) : -1;
+	UInt32 have = got > 0 ? (UInt32)got / 4 : 0;
 
 	/* (said when the input stops: this is the I/O thread, which must not wait on the log) */
 	if (have > 0 && mic_heard == 0) {
 		mic_first = mic_frames;
 	}
-	for (UInt32 i = 0; i < have; i++) {
+	for (UInt32 i = 0; i < 2 * have; i++) {
 		int v = samples[i] < 0 ? -samples[i] : samples[i];
 
-		mic_peak = v > mic_peak ? v : mic_peak;
+		mic_peak[i & 1] = v > mic_peak[i & 1] ? v : mic_peak[i & 1];
 	}
 	if (have < frames) {
-		memset(samples + have, 0, (size_t)(frames - have) * 2);
+		memset(samples + 2 * have, 0, (size_t)(frames - have) * 4);
 		mic_short += mic_heard > 0;
 	}
 	mic_frames += frames;
 	mic_heard += have;
 }
 
-/* the codec's input: the microphone's samples in each of its CODEC_CHANNELS channels */
+/* the codec's input: for each of its channels the microphone that stands for it, through its filter. The kernel gives a
+ * read whole or not at all, so it is asked for all of a turn at once, not for the filter's pieces. */
 static void
 codec_read(int16_t *samples, UInt32 frames)
 {
-#if CODEC_CHANNELS > 1
-	static int16_t mono[4096];
+	static int16_t pair[2 * 4096];
 
-	for (UInt32 done = 0; done < frames;) {
-		UInt32 n = frames - done < 4096 ? frames - done : 4096;
+	while (frames > 0) {
+		UInt32 n = frames < 4096 ? frames : 4096;
 
-		codec_read_mono(mono, n);
-		for (UInt32 i = 0; i < n; i++) {
-			for (UInt32 c = 0; c < CODEC_CHANNELS; c++) {
-				samples[(done + i) * CODEC_CHANNELS + c] = mono[i];
-			}
+		codec_read_pair(pair, n);
+		for (UInt32 done = 0; done < n; done += B2L_MIC_EQ_FRAMES) {
+			b2l_mic_eq_run(&mic_eq, pair + 2 * done, samples + CODEC_CHANNELS * done,
+			    n - done < B2L_MIC_EQ_FRAMES ? n - done : B2L_MIC_EQ_FRAMES);
 		}
-		done += n;
+		samples += CODEC_CHANNELS * n;
+		frames -= n;
 	}
-#else
-	codec_read_mono(samples, frames);
-#endif
 }
 
 static void haptic_open(void);

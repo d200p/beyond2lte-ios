@@ -16,7 +16,7 @@
  * - /dev/hakios-camera's frames are the sensors' (bsd/dev/b2l_camera.c, round
  *   144); the test pattern when the image has no register tables or with
  *   b2l_camera=0;
- * - /dev/hakios-mic is b2l_mic_dev.h's (round 144), /dev/hakios-haptic
+ * - /dev/hakios-mic2 is b2l_mic_dev.h's (round 144), /dev/hakios-haptic
  *   bsd/dev/b2l_haptic.c's (round 136).
  *
  * 1. /dev/hakios-audio, 0666: write() takes whole frames, s16 stereo 48 kHz,
@@ -254,7 +254,7 @@ b2l_hakios_seed(vfs_context_t ctx)
 		return;
 	}
 	b2l_haptic_init();      /* /dev/hakios-haptic: before audiomxd, whose plug-in opens it once; the motor is not touched before iOS plays on it */
-	b2l_mic_dev_init();     /* /dev/hakios-mic: the same; the microphones stay without power until iOS listens */
+	b2l_mic_dev_init();     /* /dev/hakios-mic2: the same; the microphones stay without power until iOS listens */
 	int major = cdevsw_add(-1, &b2l_haud_cdevsw);
 	void *node = major < 0 ? NULL : devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-audio");
 	int e = ENOENT;

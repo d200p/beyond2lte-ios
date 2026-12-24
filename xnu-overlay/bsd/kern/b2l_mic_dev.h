@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* /dev/hakios-mic: the microphone, as the audio plug-in (userspace/hakios-audio) reads it. Included after
+/* /dev/hakios-mic2: the microphones, as the audio plug-in (userspace/hakios-audio) reads them. Included after
  * b2l_hakios_dev.h, whose b2l_hakios_seed() makes the device; the hardware is iokit/Kernel/arm/B2LMic.h's.
  *
- * The name and what read() gives are HakiOS's: whole frames, s16 mono 48 kHz, as many as were asked for, or none and
- * no error when they have not come yet (the plug-in puts silence there and counts it). read() never waits. Opening it
+ * What read() gives are HakiOS's whole frames, s16 at 48 kHz, as many as were asked for, or none and no error when they
+ * have not come yet (the plug-in puts silence there and counts it); but two samples each, the main microphone and the top
+ * one, so the name is another than its /dev/hakios-mic (mono): a plug-in of an earlier kernel hears nothing, not noise. read() never waits. Opening it
  * switches the microphone on, the last close switches it off.
  *
  * WHO MAY LISTEN. iOS asks the owner before an app may use the microphone, and it asks in audiomxd: what reads this
@@ -34,7 +35,7 @@ b2l_hmic_open(__unused dev_t dev, int flags, __unused int devtype, __unused stru
 	who[0] = 0;
 	proc_selfname(who, sizeof(who));
 	if (strncmp(who, "audiomxd", sizeof(who)) != 0 && !kauth_cred_issuser(kauth_cred_get())) {
-		if (refused++ < 16) printf("B2L MIC: %s may not listen: only iOS's sound server opens /dev/hakios-mic\n", who);
+		if (refused++ < 16) printf("B2L MIC: %s may not listen: only iOS's sound server opens /dev/hakios-mic2\n", who);
 		return EPERM;
 	}
 	if (flags & FWRITE) return EPERM;
@@ -51,13 +52,13 @@ b2l_hmic_close(__unused dev_t dev, __unused int flags, __unused int devtype, __u
 static int
 b2l_hmic_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	int16_t buf[256];
-	const user_ssize_t room = uio_resid(uio) / 2;
+	int16_t buf[2 * 128];
+	const user_ssize_t room = uio_resid(uio) / 4;
 	uint32_t left = b2l_mic_ready(room > (user_ssize_t)B2L_HMIC_MOST ? B2L_HMIC_MOST : (uint32_t)room);
 	while (left > 0) {
-		const uint32_t got = b2l_mic_take(buf, left < 256 ? left : 256);
+		const uint32_t got = b2l_mic_take(buf, left < 128 ? left : 128);
 		if (got == 0) break;    /* it was switched off meanwhile */
-		int e = uiomove((caddr_t)buf, (int)(got * 2), uio);
+		int e = uiomove((caddr_t)buf, (int)(got * 4), uio);
 		if (e) return e;
 		left -= got;
 	}
@@ -137,7 +138,7 @@ b2l_mic_dev_init(void)
 {
 	if (!b2l_mic_prepare(b2l_mic_mark_read, b2l_mic_mark_write)) return;
 	int major = cdevsw_add(-1, &b2l_hmic_cdevsw);
-	void *node = major < 0 ? NULL : devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic");
-	printf("B2L MIC: /dev/hakios-mic major=%d node=%d: off until iOS listens\n", major, node != NULL);
+	void *node = major < 0 ? NULL : devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic2");
+	printf("B2L MIC: /dev/hakios-mic2 major=%d node=%d: off until iOS listens\n", major, node != NULL);
 }
 #endif

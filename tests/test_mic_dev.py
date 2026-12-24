@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Round 144: /dev/hakios-mic, from the kernel's side and from iOS's.
+"""Round 144: /dev/hakios-mic2 (two microphones since round 148), from the kernel's side and from iOS's.
 
 b2l_mic_dev.h as it is against a made-up kernel, read by the audio plug-in's
 own functions as they are: who may open the device, whole reads or silence,
@@ -22,7 +22,7 @@ hakios = (KERN / "b2l_hakios_dev.h").read_text(encoding="utf-8")
 assert seed.index('#include "b2l_hakios_dev.h"') < seed.index('#include "b2l_mic_dev.h"')
 # made before the audio device, so before audiomxd could look for either
 assert hakios.index("\tb2l_mic_dev_init();") < hakios.index("cdevsw_add(-1, &b2l_haud_cdevsw)")
-assert 'open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK)' in plugin
+assert 'open("/dev/hakios-mic2", O_RDONLY | O_NONBLOCK)' in plugin
 
 
 def cut(text, first, last):
@@ -30,10 +30,10 @@ def cut(text, first, last):
     return text[a:text.index(last, a)]
 
 
-MIC = cut(plugin, "static int mic = -1;", "/* the codec's input: the microphone's samples in each")
+MIC = cut(plugin, "static int mic = -1;", "static struct b2l_mic_eq mic_eq;") + cut(plugin, "static void\ncodec_open(void)", "static void haptic_open(void);")
 REFUSED = cut(plugin, "static bool\nrefusal_said(void)", "static OSStatus\nset_property_data(")
 ASKED = cut(plugin, "\tif (address->mSelector == kAudioDevicePropertyNominalSampleRate) {\n\t\tif (size == sizeof(Float64)",
-            "\n}\n\n/*\n * The microphone (the device")
+            "\n}\n\n/*\n * The microphones (the device")
 SOURCE = cut(camera, "#define ERROR_NO_SUCH_THING", "static int\nno_stabilization(")
 
 TEST = r'''
@@ -89,7 +89,7 @@ struct k_uio { char *at; k_user_ssize_t resid; int fail; };
 static k_user_ssize_t uio_resid(struct k_uio *u) { return u->resid; }
 static int uiomove(k_caddr_t p, int n, struct k_uio *u) {
  if (u->fail) return EFAULT;
- assert(n > 0 && n <= u->resid && n <= 512); memcpy(u->at, p, (size_t)n); u->at += n; u->resid -= n; return 0;
+ assert(n > 0 && n % 4 == 0 && n <= u->resid && n <= 512); memcpy(u->at, p, (size_t)n); u->at += n; u->resid -= n; return 0;
 }
 struct k_cdevsw {
  int (*d_open)(k_dev_t, int, int, struct k_proc *), (*d_close)(k_dev_t, int, int, struct k_proc *);
@@ -163,7 +163,7 @@ void b2l_mic_close(void) { listening = 0; }
 uint32_t b2l_mic_ready(uint32_t want) { asked_for = want; return have >= want ? want : 0; }
 uint32_t b2l_mic_take(int16_t *out, uint32_t n) {
  if (!listening) return 0;
- assert(n && n <= 256 && n <= have); for (uint32_t i = 0; i < n; i++) out[i] = next_sample++; have -= n; return n;
+ assert(n && n <= 128 && n <= have); for (uint32_t i = 0; i < n; i++) { out[2 * i] = next_sample; out[2 * i + 1] = (int16_t)-next_sample++; } have -= n; return n;
 }
 #include "b2l_mic_dev.h"
 #undef printf
@@ -187,7 +187,7 @@ __attribute__((__format__(__printf__, 1, 2))) static void say(const char *f, ...
  snprintf(told, sizeof told, "%s", l); tellings++;
 }
 static int k_open(const char *path, int flags) {
- assert(!strcmp(path, "/dev/hakios-mic") && flags == (O_RDONLY | O_NONBLOCK));
+ assert(!strcmp(path, "/dev/hakios-mic2") && flags == (O_RDONLY | O_NONBLOCK));
  int e = device->d_open(0, FREAD, 0, NULL); if (e) { errno = e; return -1; } return 7;
 }
 static long k_read(int fd, void *p, size_t n) {
@@ -195,6 +195,11 @@ static long k_read(int fd, void *p, size_t n) {
  int e = device->d_read(0, &u, O_NONBLOCK); return e ? -1 : (long)((k_user_ssize_t)n - u.resid);
 }
 static void k_close(int fd) { assert(fd == 7); device->d_close(0, 0, 0, NULL); }
+#include "b2l_mic_eq.h"
+#define CODEC_CHANNELS 4
+static unsigned filters_read;
+static struct b2l_mic_eq mic_eq;
+static void mic_filters_read(void) { if (!filters_read++) b2l_mic_eq_flat(&mic_eq); }
 #define open k_open
 #define read k_read
 #define close k_close
@@ -224,10 +229,10 @@ static struct error source_error; static BOOL source_starts;
 static BOOL source(id self, SEL s, id *e) { (void)self; (void)s; if (!source_starts && e) *e = source_error.code ? &source_error : nil; return source_starts; }
 
 int main(void) {
- int16_t pcm[5000]; char letter;
+ static int16_t pcm[4 * 5000]; char letter;
  /* no microphone wanted: no device, and the plug-in gives silence */
  prepared = 0; b2l_mic_dev_init(); assert(!device);
- prepared = 1; b2l_mic_dev_init(); assert(device && node_mode == 0666 && !strcmp(node_name, "hakios-mic") && lines == 1 && !listening);
+ prepared = 1; b2l_mic_dev_init(); assert(device && node_mode == 0666 && !strcmp(node_name, "hakios-mic2") && lines == 1 && !listening);
  assert(device->d_write(0, NULL, 0) == 19);
 
  /* who may listen */
@@ -240,19 +245,24 @@ int main(void) {
  who_runs = "audiomxd"; assert(device->d_open(0, FREAD | FWRITE, 0, NULL) == EPERM && !listening);
 
  /* the plug-in listens: silence until there is a whole read, then everything in order */
- codec_open(); assert(listening && strstr(told, "(/dev/hakios-mic: open)") && device->d_open(0, FREAD, 0, NULL) == EBUSY);
+ codec_open(); assert(listening && filters_read == 1 && strstr(told, "(/dev/hakios-mic2: open)") && device->d_open(0, FREAD, 0, NULL) == EBUSY);
+#define SILENT(n) (!pcm[0] && !pcm[4 * (n) - 1])
+/* the bottom one for iOS's first and last channel, the top one for the two between, without a filter just as they came */
+#define FRAME(i, v) (pcm[4 * (i)] == (v) && pcm[4 * (i) + 1] == -(v) && pcm[4 * (i) + 2] == -(v) && pcm[4 * (i) + 3] == (v))
  have = 511; next_sample = 1000; memset(pcm, 9, sizeof pcm);
- codec_read_mono(pcm, 512); assert(asked_for == 512 && !pcm[0] && !pcm[511] && pcm[512] && mic_short == 0);
- have = 512 + 4096; codec_read_mono(pcm, 512); assert(pcm[0] == 1000 && pcm[511] == 1511 && have == 4096 && mic_first == 512);
- codec_read_mono(pcm, 4096); assert(pcm[0] == 1512 && pcm[4095] == 5607 && have == 0);
- codec_read_mono(pcm, 512); assert(!pcm[0] && mic_short == 1);
+ codec_read(pcm, 512); assert(asked_for == 512 && SILENT(512) && pcm[2048] && mic_short == 0);
+ have = 512 + 4096; codec_read(pcm, 512); assert(FRAME(0, 1000) && FRAME(511, 1511) && have == 4096 && mic_first == 512);
+ codec_read(pcm, 4096); assert(FRAME(0, 1512) && FRAME(511, 2023) && FRAME(512, 2024) && FRAME(4095, 5607) && have == 0 && asked_for == 4096);
+ codec_read(pcm, 512); assert(SILENT(512) && mic_short == 1);
+ have = 5000; codec_read(pcm, 4196); assert(FRAME(4095, 5608 + 4095) && FRAME(4195, 5608 + 4195) && asked_for == 100);      /* more than one read */
+ assert(mic_peak[0] == 5608 + 4195 && mic_peak[1] == mic_peak[0]);
  codec_close(); assert(!listening && mic == -1);
- driver_error = ENXIO; codec_open(); assert(mic == -1 && strstr(told, "not configured")); codec_read_mono(pcm, 512); codec_close(); driver_error = 0;
+ driver_error = ENXIO; codec_open(); assert(mic == -1 && strstr(told, "not configured") && !mic_peak[0]); codec_read(pcm, 512); assert(SILENT(512)); codec_close(); driver_error = 0;
  /* a read larger than the largest, an odd one, none, one that faults */
- listening = 1; have = 1u << 20;
- { struct k_uio u = { (char *)pcm, 10000, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 4096 && u.resid == 10000 - 8192); }
- { struct k_uio u = { (char *)pcm, 7, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 3 && u.resid == 1); }
- { struct k_uio u = { (char *)pcm, 0, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 0); }
+ listening = 1; have = 1u << 20; next_sample = 0;
+ { struct k_uio u = { (char *)pcm, 20000, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 4096 && u.resid == 20000 - 16384 && pcm[8191] == -4095); }
+ { struct k_uio u = { (char *)pcm, 15, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 3 && u.resid == 3); }
+ { struct k_uio u = { (char *)pcm, 3, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 0 && u.resid == 3); }
  { struct k_uio u = { (char *)pcm, 512, 1 }; assert(device->d_read(0, &u, 0) == EFAULT); }
  listening = 0; { struct k_uio u = { (char *)pcm, 512, 0 }; assert(!device->d_read(0, &u, 0) && u.resid == 512); }     /* switched off between */
 
@@ -302,7 +312,7 @@ with tempfile.TemporaryDirectory() as tmp:
     src, exe = Path(tmp) / "micdev.c", Path(tmp) / "micdev"
     src.write_text(TEST, encoding="utf-8")
     subprocess.run(["clang", "-std=gnu11", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-four-char-constants", "-Wno-multichar",
-                    "-fsanitize=address,undefined", "-I", str(KERN), str(src), "-o", str(exe)], check=True)
+                    "-fsanitize=address,undefined", "-I", str(KERN), "-I", str(ROOT / "userspace/hakios-audio"), str(src), "-o", str(exe)], check=True)
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0 and run.stdout.strip() == "PASS", run.stdout + run.stderr[-2000:]
 print("test_mic_dev: ok")

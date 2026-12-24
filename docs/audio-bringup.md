@@ -142,15 +142,20 @@ performance controller this phone does not have. Test:
 
 ## Round 144: the microphones
 
-Written and tested on the computer; **not run on this phone yet**.
+It records on this phone since boot 156 (build 141): the bottom microphone alone,
+RMS 78.8 and peak 2610 while the user spoke, no gap, the first samples 80 to
+100 ms after the opening (1.26 s once, the round for nobody of a new build).
+Round 148, both microphones at once and the contrary filter below, is written
+and tested on the computer; **not run on this phone yet**.
 
 | Part | Where |
 | --- | --- |
 | The codec, the capture, their life | `xnu-overlay/iokit/Kernel/arm/B2LMic.h`, part of `B2LSound.cpp` |
 | What the samples say of the microphone | `b2l_mic_level.h` beside it |
-| `/dev/hakios-mic` and the mark on the disk | `xnu-overlay/bsd/kern/b2l_mic_dev.h` |
+| `/dev/hakios-mic2` (two samples a frame) and the mark on the disk | `xnu-overlay/bsd/kern/b2l_mic_dev.h` |
+| Which microphone each of iOS's four channels gets, and the contrary filter | `userspace/hakios-audio/b2l_mic_eq.h` |
 | The codec's supply (LDO18M) | `b2l_pmic_rw` in `B2LMali.cpp`, which owns the PMIC's channel |
-| Tests | `tests/test_mic.py` (the driver on a made-up phone), `tests/test_mic_dev.py` (the device, the plug-in, the camera) |
+| Tests | `tests/test_mic.py` (the driver on a made-up phone), `tests/test_mic_dev.py` (the device, the plug-in, the camera), `tests/test_mic_eq.py` (the filter) |
 
 ### What the phone has
 
@@ -158,8 +163,8 @@ Two microphones of its own, both digital, both on the Cirrus CS47L93:
 
 | | Place | Data | Supply switch | Used by |
 | --- | --- | --- | --- | --- |
-| DMIC1 | bottom, the main one | IN3L | MICBIAS1A | the default (`b2l_mic=1`) |
-| DMIC2 | top | IN4L | MICBIAS1B | `b2l_mic=2`, to try it |
+| DMIC1 | bottom, the main one | IN3L | MICBIAS1A | the left slot |
+| DMIC2 | top | IN4L | MICBIAS1B | the right slot |
 | a headset's | the 3.5 mm jack | IN1BL, analog | MICBIAS2A | nobody: there is no jack detection here |
 
 The codec is on `spi@10470000` (gpp0-4 to 7, spoken to by hand, as ios-b1lte
@@ -168,11 +173,42 @@ value the driver can write), its I/O on LDO17M, always on. It takes the 26 MHz
 of the SoC's CLKOUT0 and makes 49.152 MHz with its own FLL1. It is an I2S slave:
 ABOX is the master.
 
-    microphone -> CS47L93 IN3L -> AIF1 (both slots) -> gpb0-1..4 -> UAIF0
-      -> NSRC0 -> SIFM0 -> WDMA1 -> a ring in memory -> /dev/hakios-mic
-      -> the audio plug-in's device "Codec" (four channels, all the same) -> iOS
+    bottom -> CS47L93 IN3L -> AIF1 left  \
+    top    -> CS47L93 IN4L -> AIF1 right  -> gpb0-1..4 -> UAIF0
+      -> NSRC0 -> SIFM0 -> WDMA1 -> a ring in memory -> /dev/hakios-mic2
+      -> the audio plug-in's device "Codec" (four channels) -> iOS
 
 48 kHz, 16 bits. The ring holds 16 periods of 20 ms.
+
+### Two microphones for four channels, and the contrary filter
+
+iOS's record chain for this model takes four channels and calls them imic
+(bottom), smic (back), fmic (front) and lmic (bottom, the second). Its first
+step, `built_in_mic_hardware`, puts a short filter on each: 15 taps at 48 kHz,
+the four of `/Library/Audio/Tunings/AID8017/AU/aufx-firf-appl.plist`, made for
+the holes and the case of the iPhone. Then it picks two channels for its beam
+former, or one.
+
+On the S10 that filter has nothing to correct and takes the voice's edge away:
+on the bottom channel -3.6 dB at 4 kHz, -8.6 at 6, -15.4 at 8, -18 at 10.
+Recordings sounded muffled. The plug-in cannot switch the filter off, but it can
+undo it beforehand: when iOS first opens the microphone it reads iOS's own file
+on the phone, makes for each channel the filter that does the contrary (32
+taps, Levinson's recursion on the filter's autocorrelation, so never unstable),
+and passes the samples through it. The two one after the other are flat within
+0.3 dB over the band. Nothing of Apple's file is in this repository, and without
+the file the samples go on as they are. The voice-recognition chain has no such
+filter; it hears the treble raised by the same amount.
+
+| iOS's channel | gets |
+| --- | --- |
+| imic, lmic | the bottom microphone |
+| smic, fmic | the top one |
+
+The codec's own high-pass at 20 Hz takes out rumble and DC, and its volume ramp
+(4 ms for 6 dB) the click at the start. If only one of the two inputs goes on,
+it is sent on both sides and the log names it; a side that stands still for 50 ms
+gets the other's samples until it moves again.
 
 ### When it runs
 
@@ -244,9 +280,7 @@ program could open would go round the question.
   input go on.
 - **On a Galaxy S9**, by Scion: the same codec, the same steps, and sound
   recorded with iOS 27 through this plug-in. Its ABOX is the version before.
-- **Nowhere yet**: sound through WDMA1 on this phone's ABOX (2.0.1). The
-  registers' places are Samsung's; that the format and burst fields of WDMA1's
-  control lie where the playback's do is inferred from the S9.
+- **On this phone** (boot 156): sound of DMIC1 through WDMA1, in Voice Memos.
 - **Tried by nobody**: DMIC2. That it is the one at the top is what Android's
   mixer calls it.
 
@@ -283,8 +317,8 @@ program could open would go round the question.
 ### Not done
 
 - The headset's microphone and the jack.
-- Four channels that differ: iOS gets the same microphone in each, so its beam
-  forming has nothing to work with.
+- Four microphones: the S10 has two, so iOS's channels are alike in pairs. Its beam
+  former is told the iPhone's distances between them, not the S10's.
 - The input's delay (about 21 ms in the ring) is not told to iOS: the plug-in
   says 0, as on the two phones that record.
 - iOS's sound programs convert host time with a 24 MHz clock built in, and
@@ -299,9 +333,12 @@ program could open would go round the question.
 Lines start with `B2L MIC:`. The first start of a boot lists every register it
 changes; later ones take one line.
 
-    B2L MIC: listening after 80 ms: the main microphone (bottom, IN3L) at +8.0 dB
+    B2L MIC: listening after 80 ms: left the bottom microphone, right the top one, at +8.0 dB
     B2L MIC: iOS stops listening: 5.90 s given of 6.00 s recorded, 0 gaps, ...
-    B2L MIC: level: RMS 2.3, peak 9 of 32768, zeroes 172 of 1000 (...): floor: a live microphone in a silent room
+    B2L MIC: bottom: RMS 78.8, peak 2610 of 32768, zeroes 5 of 1000 (...): sound
+    B2L MIC: top: RMS 41.0, peak 1300 of 32768, zeroes 9 of 1000 (...): sound
+    B2L MIC: the two apart: RMS 60.2
+    hakios: audio: the microphones' filters: 4 of 4 of iOS's taken back
 
 Other lines worth knowing:
 
@@ -313,6 +350,9 @@ Other lines worth knowing:
 | `failed 3 times: no microphone until the next boot` | the line before it says where |
 | `TWO TRIES NEVER ENDED` | this build hung twice here and leaves the microphones alone |
 | `off after N ms: ...` | why: nobody listens, WDMA1 stands still, the phone goes off |
+| `the bottom microphone does not go on ...: the top one twice` (or the other way) | one input failed; iOS gets the good one on every channel |
+| `it STANDS STILL: iOS gets the other one` | the input is on and gives always the same number |
+| `the two apart: ...: one signal twice, NOT two microphones` | both sides are equal to the bit: one microphone is not really heard |
 | `the codec's supply did not go off` | the PMIC refused; it stays on until the next use |
 | `the session's audio source did not start (error N): ...` | the camera's sound (`SCIONCAM:`), first ten |
 
@@ -322,7 +362,7 @@ much gain. `NOT MOVING` after `wdma1` means the codec's clocks did not reach
 the capture, or a field of WDMA1's is elsewhere. No sample is ever logged.
 
 Boot arguments: `b2l_mic=0` none (no device: the plug-in records silence, as
-before), `1` the main one, `2` the top one; `b2l_mic_vol=` the digital volume,
+before), `1` the bottom one on both sides, `2` the top one, `3` both (the default); `b2l_mic_vol=` the digital volume,
 0x80 is 0 dB, half a dB a step, 0x90 by itself, 0x9a at most.
 
 ## Round 127 (boot 127): it plays, and it sounds bad
