@@ -49,12 +49,14 @@ int hakios_sta_ask_scan(const struct hakios_sta_scan *what) { scanned = *what; r
 '''
 POST = r'''
 static struct apple80211_scan_request ask;
+static unsigned scan_type = 1;
 static unsigned scan(unsigned n, unsigned channel, unsigned flags)
 {
     static char said[256];
     struct apple80211req request = { .req_type = 10, .req_len = sizeof(ask), .req_data = (user_addr_t)(uintptr_t)&ask };
     memset(&ask, 0, sizeof(ask));
     ask.channel_count = n;
+    ask.scan_type = scan_type;
     for (unsigned i = 0; i < n && i < 400; i++)
         ask.channels[i] = (struct apple80211_channel){ 1, i == 0 ? channel : 1 + i % 11, i == 0 ? flags : CHANNEL_2GHZ | 0x4 };
     result_next = 7;
@@ -127,6 +129,10 @@ int main(void)
     assert(scan(64, 36, CHANNEL_5GHZ | 0x400) == 64 && heard(5180).flags == (CHANNEL_5GHZ | 0x400));
     assert(scan(65, 36, CHANNEL_5GHZ | 0x400) == 0 && asked_channel_count == 0 && heard(5180).flags == own_5);
     assert(scan(0xffffffffu, 36, CHANNEL_5GHZ | 0x400) == 0 && asked_channel_count == 0 && heard(5180).flags == own_5);
+    /* round 149: type 3 is a request what is known already will do for; 2 only listens; 1 is neither */
+    scan_type = 3; scan(2, 5, 0x400); assert(scanned.known && !scanned.passive);
+    scan_type = 2; scan(2, 5, 0x400); assert(!scanned.known && scanned.passive);
+    scan_type = 1; scan(2, 5, 0x400); assert(!scanned.known && !scanned.passive);
     puts("Wi-Fi scan results: the channel flags the scan asked with, the radio's own otherwise; the moment heard in a tail "
         "of zeroes: passed");
     return 0;
@@ -148,6 +154,7 @@ def main():
         path, binary = Path(temporary) / 'test.c', Path(temporary) / 'test'
         path.write_text((NET / 'b2l_hakios_sta.h').read_text(encoding='utf-8') +
                         (NET / 'b2l_scan_result_time.h').read_text(encoding='utf-8') +
+                        (NET / 'b2l_wifi_scan_plan.h').read_text(encoding='utf-8') +
                         (NET / 'b2l_wifi_signal.h').read_text(encoding='utf-8') + PRE + source + POST, encoding='utf-8')
         subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
                        '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unused-const-variable',

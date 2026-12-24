@@ -36,6 +36,9 @@
 #include <sys/errno.h>
 /* (B1L-0152: hakios.input.h not needed here) */
 #include "b2l_hakios_sta.h"
+#include "b2l_wifi_scan_plan.h"
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <sys/systm.h>
 #define hakios_wifi_tell(...) printf(__VA_ARGS__)   /* B1L-0152: HakiOS logs through hakios.wifi.c */
 
@@ -75,9 +78,24 @@ static unsigned heard_count;
 static struct hakios_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
 
+/* Round 149 (b2l_wifi_scan_plan.h): only the thread's. */
+static uint64_t scan_ended_ns;                  /* the last scan that came to its end; 0: none since the radio came on */
+static unsigned known_given;                    /* requests what was heard before has answered */
+static const struct hakios_sta_scan *only_these;       /* heard_one keeps the networks on its channels; NULL: all */
+
 static void
 heard_one(const struct hakios_sta_bss *bss, __unused void *context)
 {
+	if (only_these != NULL && only_these->frequency_count != 0) {
+		unsigned i = 0;
+
+		while (i < only_these->frequency_count && only_these->frequencies[i] != bss->frequency) {
+			i++;
+		}
+		if (i == only_these->frequency_count) {
+			return;
+		}
+	}
 	/* (only the thread writes the list, and it reads the count without the lock) */
 	if (heard_count < HEARD_MOST) {
 		lck_mtx_lock(&sta_lock);
@@ -137,6 +155,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				kfree_data(state, sizeof(*state));
 			}
 			error = ops->power(power_on);
+			scan_ended_ns = 0;
 			if (!power_on && was_joined) {
 				hakios_apple80211_event(HAKIOS_STA_LINK, 0);
 			}
@@ -168,11 +187,26 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			bzero(&fallback, sizeof(fallback));
 			lck_mtx_unlock(&sta_lock);
 		} else if (do_scan) {
-			error = ops->scan(&scan);
+			uint64_t now = 0;
+
+			absolutetime_to_nanoseconds(mach_continuous_time(), &now);
+			const bool known = b2l_wifi_scan_known(scan.known, scan.frequency_count, channel_count, now, scan_ended_ns);
+			if (!known) {
+				error = ops->scan(&scan);
+				if (error == 0) {
+					absolutetime_to_nanoseconds(mach_continuous_time(), &scan_ended_ns);
+				}
+			}
 			lck_mtx_lock(&sta_lock);
 			heard_count = 0;
 			lck_mtx_unlock(&sta_lock);
+			only_these = known ? &scan : NULL;
 			ops->heard(heard_one, NULL);
+			only_these = NULL;
+			if (known && (++known_given <= 3 || known_given % 100 == 0)) {
+				hakios_wifi_tell("B2L WIFI STA: iOS asked for what is known already: %u networks, without the radio "
+				    "(%u times so far)\n", heard_count, known_given);
+			}
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
 		}
 

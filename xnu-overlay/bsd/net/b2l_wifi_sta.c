@@ -350,6 +350,12 @@ op_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *co
 	for (unsigned i = 0; i < count; i++) {
 		lck_mtx_lock(&b2l_sta_lock);
 		one = heard[i];
+		if (phase == HAKIOS_STA_JOINED && !ending && !memcmp(one.bssid, joined.bssid, 6)) {
+			/* (round 149: the network joined is heard all the time, whatever the last scan was: now, and as loud
+			 * as the link says) */
+			one.heard_ns = 0;
+			one.rssi = joined.rssi;
+		}
 		lck_mtx_unlock(&b2l_sta_lock);
 		each(&one, context);
 	}
@@ -609,7 +615,7 @@ b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks)
 		plan_refusals++;
 		again = chanspecs != 0;
 	} else {
-		again = b2l_wifi_scan_plan_again(chanspecs, networks, plan_believed);
+		again = b2l_wifi_scan_plan_again(chanspecs, networks, plan_believed, plans_again);
 		if (chanspecs != 0 && networks != 0) {
 			plan_believed = 1;
 		}

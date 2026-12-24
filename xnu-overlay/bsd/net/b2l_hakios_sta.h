@@ -49,6 +49,7 @@ struct hakios_sta_scan {
 	uint8_t ssid[32], ssid_length;          /* ask for this network by name (a hidden one answers only then) */
 	uint16_t frequencies[64], frequency_count;      /* only these channels */
 	bool passive;                           /* only listen */
+	bool known;                             /* B2L, round 149: what was heard before will do (b2l_wifi_scan_plan.h) */
 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
 };
 

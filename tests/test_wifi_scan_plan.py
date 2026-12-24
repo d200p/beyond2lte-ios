@@ -16,8 +16,13 @@ when a scan with a list is done once more on every channel.
 And the thread that asks the radio, xnu-overlay/bsd/net/b2l_hakios_sta.c itself, one turn of its loop at a time:
 a join the station side asks for again by itself lets a scan that waits go first, twice in a row at most; any
 other join goes first as before (iOS's own, the standing one when the radio is turned on, the fallback); and
-what "somebody waits" means to a join under way. The last case is boot 134's order of events with the round's
+what "somebody waits" means to a join under way. Then boot 134's order of events with the round's
 rules: the scan asked while our join is under way is the next thing the radio does.
+
+Round 149 (boot 157): a request that what is known already answers (type 3, each step of an auto-join) is answered
+from the last scan's networks on the channels it names, without the radio: 295 times in 3 h 48 min it was a scan of
+2.6 s. Not when nothing has been scanned since the radio came on, nor when a list of every channel is asked for more
+than 20 s after the last scan. And a list of channels that hears nobody is done once more three times in a boot.
 """
 import os
 import pathlib
@@ -27,7 +32,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NET = ROOT / 'xnu-overlay/bsd/net'
-STUBS = ['kern/kalloc.h', 'kern/locks.h', 'kern/sched_prim.h', 'kern/thread.h', 'libkern/libkern.h', 'mach/mach_types.h',
+STUBS = ['kern/clock.h', 'mach/mach_time.h', 'kern/kalloc.h', 'kern/locks.h', 'kern/sched_prim.h', 'kern/thread.h', 'libkern/libkern.h', 'mach/mach_types.h',
          'sys/errno.h', 'sys/systm.h']
 
 PLAN = r'''
@@ -86,8 +91,20 @@ int main(void) {
     assert(b2l_wifi_scan_plan_bytes(0) == 0 && b2l_wifi_scan_plan_bytes(1) == 4 && b2l_wifi_scan_plan_bytes(2) == 4);
     assert(b2l_wifi_scan_plan_bytes(3) == 8 && b2l_wifi_scan_plan_bytes(32) == 64);
     /* once more on every channel: a list that heard nothing while no list has been seen to work */
-    assert(b2l_wifi_scan_plan_again(1, 0, 0) == 1 && b2l_wifi_scan_plan_again(1, 0, 1) == 0);
-    assert(b2l_wifi_scan_plan_again(1, 3, 0) == 0 && b2l_wifi_scan_plan_again(0, 0, 0) == 0);
+    assert(b2l_wifi_scan_plan_again(1, 0, 0, 0) == 1 && b2l_wifi_scan_plan_again(1, 0, 1, 0) == 0);
+    assert(b2l_wifi_scan_plan_again(1, 3, 0, 0) == 0 && b2l_wifi_scan_plan_again(0, 0, 0, 0) == 0);
+    /* ... three times in a boot (round 149), not for ever where there is nobody to hear */
+    assert(b2l_wifi_scan_plan_again(24, 0, 0, 2) == 1 && b2l_wifi_scan_plan_again(24, 0, 0, 3) == 0);
+    /* round 149: what was heard before answers a step of an auto-join, however old (iOS drops what is too old) */
+    const uint64_t s = 1000000000ull;
+    assert(b2l_wifi_scan_known(1, 24, 37, 100 * s, 99 * s) && b2l_wifi_scan_known(1, 24, 37, 9000 * s, 10 * s));
+    assert(b2l_wifi_scan_known(1, 1, 37, 100 * s, 99 * s));
+    /* ... never a request that wants a scan, nor with nothing scanned yet */
+    assert(!b2l_wifi_scan_known(0, 24, 37, 100 * s, 99 * s) && !b2l_wifi_scan_known(0, 0, 37, 100 * s, 99 * s));
+    assert(!b2l_wifi_scan_known(1, 24, 37, 100 * s, 0) && !b2l_wifi_scan_known(1, 0, 37, 100 * s, 0));
+    /* ... and every channel (named one by one, or none named) only for 20 s */
+    assert(b2l_wifi_scan_known(1, 37, 37, 100 * s, 80 * s) && !b2l_wifi_scan_known(1, 37, 37, 100 * s + 1, 80 * s));
+    assert(b2l_wifi_scan_known(1, 0, 37, 100 * s, 80 * s) && !b2l_wifi_scan_known(1, 0, 37, 101 * s, 80 * s));
     puts("ok");
     return 0;
 }
@@ -157,6 +174,9 @@ static wait_result_t lck_mtx_sleep(lck_mtx_t *m, int a, event_t e, int i) {
     m->held = 1;
     return 0;
 }
+static uint64_t clock_ns = 1000000000000ull;
+static uint64_t mach_continuous_time(void) { return clock_ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 #define KERNEL 1
 #include "b2l_hakios_sta.c"
 void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; assert(!strcmp(name, "wifi-station")); }
@@ -181,7 +201,18 @@ static int op_scan(const struct hakios_sta_scan *what) {
     if (scans_asked_in_scan) { scans_asked_in_scan--; assert(!hakios_sta_ask_scan(&anything)); }
     return 0;
 }
-static void op_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context) { (void)each; (void)context; }
+static const uint16_t on_air[] = { 2412, 5180, 5745 };
+static void op_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context) {
+    static struct hakios_sta_bss one;
+    for (unsigned i = 0; i < 3; i++) { one.frequency = on_air[i]; each(&one, context); }
+}
+static struct hakios_sta_scan step_of_join, whole_list;        /* round 149: what is known already will do */
+static unsigned in_list(void) {
+    static struct hakios_sta_bss one;
+    unsigned n = 0;
+    while (hakios_sta_heard(n, &one)) n++;
+    return n;
+}
 static int op_join(const struct hakios_sta_join *what) {
     note(what->ssid[0] == 'h' ? 'j' : 'J');
     if (scan_asked_in_join) { scan_asked_in_join--; assert(!hakios_sta_ask_scan(&anything)); }
@@ -196,7 +227,9 @@ static int op_join(const struct hakios_sta_join *what) {
 }
 static int op_leave(void) { note('L'); return 0; }
 static void op_state(struct hakios_sta_state *state) { memset(state, 0, sizeof(*state)); state->phase = HAKIOS_STA_IDLE; }
-static unsigned op_channels(struct hakios_sta_channel *channels, unsigned most) { (void)channels; (void)most; return 0; }
+static unsigned op_channels(struct hakios_sta_channel *channels, unsigned most) {
+    assert(most >= 37); memset(channels, 0, 37 * sizeof(*channels)); return 37;
+}
 static const struct hakios_sta_ops ops = { .power = op_power, .scan = op_scan, .heard = op_heard, .join = op_join,
                                            .leave = op_leave, .state = op_state, .channels = op_channels };
 
@@ -327,6 +360,38 @@ static void step(void) {
         assert(!joins_fail && !rejoin_asks);
         /* (every scan and every join above was told to iOS as done) */
         assert(events[HAKIOS_STA_SCAN_DONE] == 18 && events[HAKIOS_STA_JOIN_DONE] == 21);
+        assert(in_list() == 3);
+        /* round 149: half a minute later, a step of an auto-join asks what is known on two channels: told at once,
+         * those two networks, and the radio does nothing */
+        clock_ns += 30 * 1000000000ull;
+        assert(!hakios_sta_ask_scan(&step_of_join));
+        return;
+    case 20:
+        expect("");
+        assert(events[HAKIOS_STA_SCAN_DONE] == 19 && in_list() == 2);
+        /* every channel, for a list to show: too long ago, a scan */
+        assert(!hakios_sta_ask_scan(&whole_list));
+        return;
+    case 21:
+        expect("S");
+        assert(events[HAKIOS_STA_SCAN_DONE] == 20 && in_list() == 3);
+        /* ... and once more 19 s later: that scan's */
+        clock_ns += 19 * 1000000000ull;
+        assert(!hakios_sta_ask_scan(&whole_list));
+        return;
+    case 22:
+        expect("");
+        assert(events[HAKIOS_STA_SCAN_DONE] == 21 && in_list() == 3);
+        /* the radio has been off: nothing is known, the first ask is a scan and the next is not */
+        assert(!hakios_sta_ask_power(true) && !hakios_sta_ask_scan(&step_of_join));
+        return;
+    case 23:
+        expect("PjS");
+        assert(!hakios_sta_ask_scan(&step_of_join));
+        return;
+    case 24:
+        expect("");
+        assert(in_list() == 2);
         /* the station side goes away: nothing waits any more */
         assert(!hakios_sta_ask_join_again(&home) && !hakios_sta_ask_scan(&anything) && hakios_sta_waiting());
         hakios_sta_attach(NULL);
@@ -341,6 +406,10 @@ static void step(void) {
 int main(void) {
     memcpy(home.ssid, "home", 4); home.ssid_length = 4;
     memcpy(car.ssid, "car", 3); car.ssid_length = 3;
+    step_of_join.known = whole_list.known = true;
+    step_of_join.frequency_count = 2; step_of_join.frequencies[0] = 5745; step_of_join.frequencies[1] = 5180;
+    whole_list.frequency_count = 37;
+    for (unsigned i = 0; i < 37; i++) whole_list.frequencies[i] = (uint16_t)(i < 13 ? 2412 + 5 * i : i == 13 ? 5180 : 5745);
     /* nobody to ask yet */
     assert(!hakios_sta_waiting() && hakios_sta_ask_join_again(&home) == ENXIO && !hakios_sta_waiting());
     hakios_sta_attach(&ops);

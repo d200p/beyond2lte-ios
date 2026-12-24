@@ -2066,3 +2066,15 @@ Its requests are counted in the minute's line ("the whole chip asked N times to 
 Round 115 had turned the saving off because links ended with the display off, among six causes put right together: which one it was is
 not known. So a link that ends while the radio may sleep, or within five seconds of it, is counted; after two it listens until the
 phone starts again. `b2l_wifi_doze=0`: always.
+
+### Round 149: "what is known already" costs no radio time
+
+Before each step of joining by itself, iOS asks for a scan of type 3, which means "cached results will do" (apple80211_var.h). This
+driver made a real scan of 24 channels for each, 2.6 s: 295 of 295 in boot 157, 11 of 11 in the car. A round of joining away from
+home took about 7 s, 5.2 of them these. Now they are answered from the list the firmware's last scan left, with only the channels
+asked for, when a scan has ended since the radio came on and either fewer channels were named than the radio has or that scan ended
+at most 20 s ago (`b2l_wifi_scan_known`). The network joined counts as heard now. And a scan that hears nobody is repeated on every
+channel at most three times a boot, not for the first 24 scans.
+
+To read: "iOS asked for what is known already: N networks, without the radio". Tests: `tests/test_wifi_scan_plan.py`,
+`tests/test_wifi_scan_results.py`.

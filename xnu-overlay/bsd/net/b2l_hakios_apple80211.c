@@ -55,6 +55,7 @@
 #include "b2l_assoc_done.h"
 #include "b2l_hakios_sta.h"
 #include "b2l_scan_result_time.h"
+#include "b2l_wifi_scan_plan.h"
 #include "b2l_wifi_signal.h"
 errno_t hakios_apple80211_ioctl(u_long command, void *data);
 extern char b2l_wifi_country[3];        /* b2l_wifi_sta.c */
@@ -150,7 +151,7 @@ struct apple80211_scan_request {
 	uint8_t bssid[6], unused_0[2];
 	uint32_t ssid_length;
 	uint8_t ssid[32];
-	uint32_t scan_type;                     /* 1: asking, 2: listening only */
+	uint32_t scan_type;                     /* 1: asking, 2: listening only, 3: what is known already will do */
 	uint32_t phy_mode;
 	uint16_t dwell_ms, unused_1;
 	uint32_t rest_ms;
@@ -586,6 +587,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	}
 	what->passive = asked->scan_type == 2;
+	what->known = asked->scan_type == B2L_SCAN_TYPE_KNOWN;
 	what->dwell_ms = asked->dwell_ms;
 	/* (more channels than there is room to name: every channel) */
 	for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
