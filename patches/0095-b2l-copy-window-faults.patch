@@ -1,0 +1,75 @@
+--- a/osfmk/arm64/loose_ends.c
++++ b/osfmk/arm64/loose_ends.c
+@@ -70,6 +70,60 @@
+ #define BCOPY_PHYS_DST_IS_USER(flags) (((flags) & (cppvPsnk | cppvKmap)) == 0)
+ 
+ static kern_return_t
++bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags);
++
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * B2L (round 148). A page this CPU may not write through the physical map, or
++ * one that is not cached as the rest, is copied through a window of the CPU's
++ * own, with preemption off. No fault is served then: copyin() and copyout()
++ * fail with EFAULT if the program's side of the copy is not resident, and
++ * write(2) and read(2) of a good buffer fail with it (boot 154: locationd,
++ * which copies a file it has mapped, ended there). Apple's own machines are
++ * coherent and go through the physical map. The program's side is copied by
++ * way of the stack instead, where it can fault; only a buffer that is not
++ * there at all fails still.
++ */
++#define B2L_COPY_STACK 512
++static uint32_t b2l_copy_faults;
++
++__attribute__((noinline))
++static kern_return_t
++b2l_copy_by_the_stack(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
++{
++	uint8_t         part[B2L_COPY_STACK];
++	kern_return_t   res = KERN_SUCCESS;
++	const addr64_t  page = BCOPY_PHYS_SRC_IS_USER(flags) ? dst : src;
++	uint32_t        times;
++
++	while (bytes > 0 && res == KERN_SUCCESS) {
++		const vm_size_t count = bytes < sizeof(part) ? bytes : sizeof(part);
++
++		if (BCOPY_PHYS_SRC_IS_USER(flags)) {
++			res = copyin((user_addr_t)src, part, count);
++			if (res == KERN_SUCCESS) {
++				res = bcopy_phys_internal((addr64_t)(uintptr_t)part, dst, count, flags | cppvKmap);
++			}
++		} else {
++			res = bcopy_phys_internal(src, (addr64_t)(uintptr_t)part, count, flags | cppvKmap);
++			if (res == KERN_SUCCESS) {
++				res = copyout(part, (user_addr_t)dst, count);
++			}
++		}
++		src += count;
++		dst += count;
++		bytes -= count;
++	}
++	times = os_atomic_inc(&b2l_copy_faults, relaxed);
++	if (times <= 4 || (times & (times - 1)) == 0) {
++		printf("B2L COPY: %s a page with attributes 0x%x, the program's side not resident: by way of the stack, result %d (%u times)\n",
++		    BCOPY_PHYS_SRC_IS_USER(flags) ? "into" : "out of", pmap_cache_attributes((ppnum_t)(page >> PAGE_SHIFT)), res, times);
++	}
++	return res;
++}
++#endif /* ARM64_BOARD_CONFIG_B2L */
++
++static kern_return_t
+ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ {
+ 	unsigned int    src_index;
+@@ -243,6 +297,11 @@
+ 		}
+ 		if (use_copy_window_src || use_copy_window_dst) {
+ 			mp_enable_preemption();
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			if (res != KERN_SUCCESS && (BCOPY_PHYS_SRC_IS_USER(flags) || BCOPY_PHYS_DST_IS_USER(flags))) {
++				res = b2l_copy_by_the_stack(src, dst, count, flags);
++			}
++#endif
+ 		}
+ 
+ 		src += count;

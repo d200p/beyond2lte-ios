@@ -43,3 +43,19 @@ such a branch.
 How much this gives is not known yet: `B2L ANSWER` in the log
 (`metal-on-panfrost.md`, round 141) says what the main thread did, in the app and in
 the kernel, in every hole of a tenth of a second or more after a touch.
+
+## Round 148 (boot 154): a good buffer refused with EFAULT
+
+`locationd` ended in the first start of build 140 with an exception of `NSFileHandle`: "write failure 14 Bad address". It was
+copying a file it had mapped into another, and the crash report's only word from the kernel is "Fault entered with non-zero
+preemption level".
+
+`cluster_write()` copies the program's bytes into the pages of the file with `uiomove()` → `copypv()` → `bcopy_phys_internal()`.
+Where the machine's I/O is not coherent (`__ARM_COHERENT_IO__` is not defined for this board, and is for every arm64 machine of
+Apple's), a page whose attributes are not the usual ones, or that the physical map has read only, is copied through one of the
+CPU's own windows, and preemption is off meanwhile. `vm_fault()` serves nothing then, so `copyin()` of a page that is not
+resident fails, and the program gets EFAULT for a buffer that is good. `read()` has the same path with `copyout()`.
+
+Patch 0095: when that copy fails and one side is a program's, it is made again by way of 512 bytes of the stack, where the fault
+is served with preemption on; only a buffer that is not there at all is refused still. `B2L COPY: ...` says how often, and the
+attributes of the page, which is not known yet. `tests/test_copy_window.py` runs the function itself over a model of memory.
