@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 12     /* 11: what argument buffers hold; 12: buffer_on_release */
+#define B2L_MTL_API_VERSION 13     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -411,6 +411,13 @@ struct b2l_mtl_api {
 	 * the buffer's memory any more: neither the buffer, nor a texture on it,
 	 * nor a command buffer that uses either. Called with no lock held. */
 	void (*buffer_on_release)(struct b2l_mtl_buffer *buffer, void (*over)(void *context), void *context);
+
+	/* Version 13 (round 148, b2l_ahead.h). cmdbuf_execute, but the GPU may
+	 * still be at it when it returns: then *left is not 0, and work_wait
+	 * returns when it is finished. That is for a thread of its own: it takes
+	 * no lock of the device. */
+	int (*cmdbuf_submit)(struct b2l_mtl_cmdbuf *cmdbuf, uint64_t *gpu_us, uint64_t *left, char *why, size_t why_size);
+	void (*work_wait)(uint64_t left);
 };
 
 /* The table, or NULL if this library does not have that version. */

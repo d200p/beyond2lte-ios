@@ -25,6 +25,7 @@
 #include "b2l_pace.h"
 #include "b2l_answer.h"
 #include "b2l_behind.h"
+#include "b2l_ahead.h"
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* S10 port: B2LMali draws the scaled frame onto the panel (see runCopy). */
@@ -33,6 +34,9 @@ extern "C" void b2l_shub_panel(uint32_t aor);           /* the panel's level, fo
 extern "C" void b2l_shub_screen(int on);                /* bsd/dev/b2l_shub.c: the sensors slower, or off, in the dark */
 extern "C" int b2l_mali_present_scaled(uint32_t source_id, uint32_t panel_id, uint32_t width, uint32_t height,
     uint64_t *gpu_ns);
+extern "C" uint64_t b2l_mali_drawn_chain(void);         /* round 148 (b2l_ahead.h): B2LMali.cpp */
+extern "C" bool b2l_mali_chain_done(uint64_t seq, uint64_t milliseconds);
+extern "C" void b2l_mali_picture_due(uint64_t seq, bool due);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" void b2l_try_end(const char *path);
 
@@ -51,6 +55,9 @@ extern "C" void b2l_try_end(const char *path);
 #include <kern/thread_call.h>
 #include <sys/proc.h>
 #include <arm64/b2l_early.h>
+
+/* A picture's drawing (b2l_pace.h), taken at SwapEnd: where it began, 0 when no chain was queued for it, and its chains. */
+struct b2l_fb_picture { uint64_t from, chains; };
 
 static IOSimpleLock *b2l_fb_answer_lock;        /* b2l_fb_answer_finger, below; made by start() */
 
@@ -171,7 +178,8 @@ public:
 	uint64_t      fPerfPixels, fPerfTicks, fPerfMaxTicks, fPerfWritten, fPerfWaitTicks;
 	/* One queued presentation (guarded by fLock) and the copy worker. */
 	struct Layer { B2LSurface *s; int32_t sx, sy, dx, dy, w, h; };
-	struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; };
+	/* Round 148: the picture's last chain when the GPU was still at it (0: done), and when its drawing began. */
+	struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; uint64_t chain; b2l_fb_picture begun; };
 	Job           fJob;
 	bool          fBusy;            /* a job is queued or being copied */
 	thread_call_t fCopyCall;
@@ -184,6 +192,12 @@ public:
 	void waitSwap(uint32_t id);
 	static void behindMain(void *owner, wait_result_t result);
 	static void behindTrial(void *owner, wait_result_t result);
+	/* Round 148 (b2l_ahead.h): pictures handed over before the GPU had drawn them, and what was waited for that; the
+	 * last three since the last line. Whoever has fBusy. */
+	uint32_t      fAheadRuns, fAheadLate;
+	uint64_t      fAheadLast, fAheadTicks, fAheadMaxTicks;
+	void aheadWait(const Job *job);
+	void aheadTry(void);
 	uint8_t      *fShadow;          /* cached copy of what the panel shows */
 	bool          fShadowValid;     /* set once a copy covered the whole panel */
 	/* S10 port: rendering below panel resolution (boot argument
@@ -732,20 +746,30 @@ b2l_fb_pace_snapshot(uint64_t out[6])
 static int b2l_fb_pace_pid;
 static uint64_t b2l_fb_drawing_asked, b2l_fb_drawing_from, b2l_fb_drawing_gpu, b2l_fb_drawing_chains;  /* since the last swap */
 static uint64_t b2l_fb_late[2 * B2L_PACE_CAUSES], b2l_fb_drawn[3], b2l_fb_late_worst;
-extern "C" void
+/* Round 148: a picture is on its way with SwapEnd over; the process that shows the pictures may go on meanwhile. */
+static bool b2l_fb_drawing_still, b2l_fb_ahead_on;
+extern "C" bool
 b2l_fb_pace_queued(int pid, uint64_t now_ns)
 {
 	uint64_t none = 0;
-	if (pid != 0 && pid == __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED)) {
-		(void)__atomic_compare_exchange_n(&b2l_fb_drawing_from, &none, now_ns, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&b2l_fb_drawing_chains, 1, __ATOMIC_RELAXED);
+	if (pid == 0 || pid != __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED)) {
+		return false;
 	}
+	(void)__atomic_compare_exchange_n(&b2l_fb_drawing_from, &none, now_ns, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&b2l_fb_drawing_chains, 1, __ATOMIC_RELAXED);
+	return true;
+}
+extern "C" bool
+b2l_fb_ahead(int pid)
+{
+	return pid != 0 && __atomic_load_n(&b2l_fb_ahead_on, __ATOMIC_RELAXED) && pid == __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED);
 }
 extern "C" void
 b2l_fb_pace_ran(int pid, uint64_t ran_ns)
 {
 	/* another process's chain, while a picture is being drawn, is time that picture waited for the GPU too */
-	if (pid == __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED) || __atomic_load_n(&b2l_fb_drawing_from, __ATOMIC_RELAXED) != 0) {
+	if (pid == __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED) || __atomic_load_n(&b2l_fb_drawing_from, __ATOMIC_RELAXED) != 0 ||
+	    __atomic_load_n(&b2l_fb_drawing_still, __ATOMIC_RELAXED)) {
 		__atomic_fetch_add(&b2l_fb_drawing_gpu, ran_ns, __ATOMIC_RELAXED);
 	}
 }
@@ -758,13 +782,23 @@ b2l_fb_pace_asked(int pid, uint64_t now_ns)
 		(void)__atomic_compare_exchange_n(&b2l_fb_drawing_asked, &none, now_ns, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 	}
 }
-static void
-b2l_fb_pace_drawn(uint64_t now_ns, uint64_t gap_ns, unsigned pace)
+/* At SwapEnd: what is counted from here on is of the next picture. */
+static b2l_fb_picture
+b2l_fb_pace_taken(bool still)
 {
 	const uint64_t asked = __atomic_exchange_n(&b2l_fb_drawing_asked, 0, __ATOMIC_RELAXED);
-	const uint64_t from = b2l_pace_began(asked, __atomic_exchange_n(&b2l_fb_drawing_from, 0, __ATOMIC_RELAXED));
+	const b2l_fb_picture p = { b2l_pace_began(asked, __atomic_exchange_n(&b2l_fb_drawing_from, 0, __ATOMIC_RELAXED)),
+		__atomic_exchange_n(&b2l_fb_drawing_chains, 0, __ATOMIC_RELAXED) };
+	__atomic_store_n(&b2l_fb_drawing_still, still, __ATOMIC_RELAXED);
+	return p;
+}
+/* The picture's drawing is over: at SwapEnd, or when the GPU has come to its end (round 148). */
+static void
+b2l_fb_pace_drawn(uint64_t now_ns, uint64_t gap_ns, unsigned pace, const b2l_fb_picture *p)
+{
+	const uint64_t from = p->from, chains = p->chains;
 	const uint64_t gpu = __atomic_exchange_n(&b2l_fb_drawing_gpu, 0, __ATOMIC_RELAXED);
-	const uint64_t chains = __atomic_exchange_n(&b2l_fb_drawing_chains, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&b2l_fb_drawing_still, false, __ATOMIC_RELAXED);
 	const uint64_t drawing = from != 0 && now_ns > from ? now_ns - from : 0;
 	if (pace >= B2L_PACE_CLASSES) {
 		return;
@@ -923,7 +957,7 @@ b2l_fb_answer_tell(struct b2l_answer *told)
 }
 
 static void
-b2l_fb_swap_note(void)
+b2l_fb_swap_note(const b2l_fb_picture *picture)
 {
 	b2l_fb_answer_picture();
 	uint64_t now = mach_absolute_time(), last = __atomic_exchange_n(&b2l_fb_swap_last_abs, now, __ATOMIC_RELAXED);
@@ -936,7 +970,7 @@ b2l_fb_swap_note(void)
 		uint64_t gap_ns = 0;
 		absolutetime_to_nanoseconds(gap, &gap_ns);
 		const unsigned pace = b2l_pace_class(gap_ns);
-		b2l_fb_pace_drawn(b2l_fb_now_ns(), gap_ns, pace);
+		b2l_fb_pace_drawn(b2l_fb_now_ns(), gap_ns, pace, picture);
 		if (pace < B2L_PACE_CLASSES) {
 			__atomic_fetch_add(&b2l_fb_pace[pace], 1, __ATOMIC_RELAXED);
 			__atomic_fetch_add(&b2l_fb_pace_moving_ns, gap_ns, __ATOMIC_RELAXED);
@@ -1049,8 +1083,9 @@ AppleCLCD::behindRun(void)
 	fBehindJob = false;
 	IOLockUnlock(fLock);
 	const uint64_t start = mach_absolute_time();
+	fAheadLast = 0;
 	runCopy();
-	const uint64_t ticks = mach_absolute_time() - start;
+	const uint64_t ticks = mach_absolute_time() - start - fAheadLast;       /* round 148: the GPU's own drawing is not of it */
 	IOLockLock(fLock);
 	fBehindTicks += ticks;
 	if (ticks > fBehindMaxTicks) fBehindMaxTicks = ticks;
@@ -1104,8 +1139,66 @@ AppleCLCD::behindTrial(void *owner, wait_result_t result __unused)
 			IOSleep(1000);
 		}
 		b2l_try_end(B2L_BEHIND_MARK_PATH);
+		self->aheadTry();
 	}
 	thread_terminate(current_thread());
+}
+
+/* Round 148 (b2l_ahead.h): the picture handed over with its chains still queued. Until its last one is done, no lock
+ * held; then it counts as drawn. */
+void
+AppleCLCD::aheadWait(const Job *job)
+{
+	const uint64_t start = mach_absolute_time();
+	const bool done = b2l_mali_chain_done(job->chain, B2L_AHEAD_WAIT_MS);
+	fAheadLast = mach_absolute_time() - start;
+	b2l_fb_swap_note(&job->begun);
+	fAheadTicks += fAheadLast;
+	if (fAheadLast > fAheadMaxTicks) fAheadMaxTicks = fAheadLast;
+	if (!done && fAheadLate++ < 8) {
+		b2l_diag_record("B2L FB AHEAD: chain %llu not done after %u ms: the picture is shown as it is\n", job->chain, B2L_AHEAD_WAIT_MS);
+	}
+	if (__atomic_add_fetch(&fAheadRuns, 1, __ATOMIC_RELAXED) % 1000 == 0) {
+		uint64_t each = 0, most = 0;
+		absolutetime_to_nanoseconds(fAheadTicks / 1000, &each);
+		absolutetime_to_nanoseconds(fAheadMaxTicks, &most);
+		b2l_diag_record("B2L FB AHEAD: %u pictures handed over while the GPU drew them; the last 1000 needed it for %llu us more "
+		    "each, %llu at most, and the processor was free meanwhile; %u not done in time\n", fAheadRuns, each / 1000, most / 1000,
+		    fAheadLate);
+		fAheadTicks = fAheadMaxTicks = 0;
+	}
+}
+
+/* Not before pictures are drawn behind SwapEnd, and not when a kernel began twice and never got through. When the
+ * process that draws goes away in the middle of the try, the mark stays as if the kernel had fallen, and this one
+ * stops. b2l_gpu_ahead=0: commit waits for the GPU as it did. */
+void
+AppleCLCD::aheadTry(void)
+{
+	int wanted = 1;
+	const int pid = __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED);
+
+	PE_parse_boot_argn("b2l_gpu_ahead", &wanted, sizeof(wanted));
+	if (!wanted) {
+		b2l_diag_record("B2L FB AHEAD: off (b2l_gpu_ahead=0): each picture is waited for before the next is begun\n");
+		return;
+	}
+	if (!b2l_try_begin(B2L_AHEAD_MARK_PATH)) {
+		b2l_diag_record("B2L FB AHEAD: off: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_AHEAD_MARK_PATH);
+		return;
+	}
+	b2l_diag_record("B2L FB AHEAD: from now on the next picture is encoded while the GPU draws this one\n");
+	__atomic_store_n(&b2l_fb_ahead_on, true, __ATOMIC_RELAXED);
+	for (unsigned tries = 0; __atomic_load_n(&fAheadRuns, __ATOMIC_RELAXED) < B2L_AHEAD_TRIAL && tries < 600; tries++) {
+		IOSleep(1000);
+		if (__atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED) != pid) {
+			__atomic_store_n(&b2l_fb_ahead_on, false, __ATOMIC_RELAXED);
+			b2l_diag_record("B2L FB AHEAD: off: THE PROCESS THAT DRAWS (%d) WENT AWAY in the try, after %u pictures\n", pid, fAheadRuns);
+			return;
+		}
+	}
+	b2l_try_end(B2L_AHEAD_MARK_PATH);
+	b2l_diag_record("B2L FB AHEAD: the trial is over, %u pictures\n", fAheadRuns);
 }
 
 /* SwapWait: until swap `id` has been drawn; 0, or while SwapEnd still draws by itself: until nothing is. */
@@ -2419,7 +2512,11 @@ AppleCLCD::runCopy(void)
 	bool blanked = fBlanked;
 	IOLockUnlock(fLock);
 
+	if (job.chain != 0) {
+		aheadWait(&job);
+	}
 	if (blanked) {
+		if (job.chain != 0) b2l_mali_picture_due(job.chain, false);     /* the GPU has nothing more to do for it */
 		/* S10 port, display off: keep the shadow current, leave the panel black. */
 		const uint64_t shadowBytes = (uint64_t)fShadowStride * fHeight;
 		bool full = false;
@@ -2475,7 +2572,9 @@ AppleCLCD::runCopy(void)
 			unsigned buffer = 0;
 			B2LSurface *panel = ringTarget(&buffer);
 			uint64_t gpuStart = mach_absolute_time(), gpuNS = 0;
-			if (b2l_mali_present_scaled(s->id, panel->id, fOutWidth, fOutHeight, &gpuNS)) {
+			const bool there = b2l_mali_present_scaled(s->id, panel->id, fOutWidth, fOutHeight, &gpuNS);
+			if (job.chain != 0) b2l_mali_picture_due(job.chain, false);
+			if (there) {
 				if (fFlip.on) ringShow(buffer);
 				uint64_t ticks = mach_absolute_time() - gpuStart;
 				b2l_fb_copy_note(ticks);
@@ -2511,6 +2610,7 @@ AppleCLCD::runCopy(void)
 			shadowValid = false;    /* GPU frames left the shadow behind */
 		}
 	}
+	if (job.chain != 0) b2l_mali_picture_due(job.chain, false);
 	if (fScaled) {
 		uint64_t scaledStart = mach_absolute_time(), scaledWritten = 0, scaledPixels = 0;
 		uint32_t scaledCopies = 0, scaledFull = 0;
@@ -2652,10 +2752,10 @@ AppleCLCD::swap(const uint8_t *rec)
 	 * SwapBegin. Reading it silently discarded every native CPU frame. */
 	uint32_t mask = get32(rec, 0x14c);
 	uint32_t disabled = get32(rec, 0x150);
-	b2l_fb_swap_note();
-
 	Job job;
 	job.count = 0;
+	job.chain = b2l_mali_drawn_chain();
+	job.begun = b2l_fb_pace_taken(job.chain != 0);
 	for (uint32_t layer = 0; layer < B2L_FB_LAYERS; layer++) {
 		uint32_t id = get32(rec, 0x9c + 4 * layer);
 		const uint8_t *a = rec + 0xac + 16 * layer;
@@ -2682,6 +2782,10 @@ AppleCLCD::swap(const uint8_t *rec)
 		Layer *l = &job.layer[job.count++];
 		l->s = s;     /* reference released by runCopy */
 		l->sx = sx; l->sy = sy; l->dx = dx; l->dy = dy; l->w = w; l->h = h;
+	}
+
+	if (job.chain == 0 || job.count == 0) {
+		b2l_fb_swap_note(&job.begun);           /* else when the GPU has drawn it: aheadWait */
 	}
 
 	/* Round 136: frames the GPU's way does not take: more than one layer, or one that is not BGRA (the first, then
@@ -2716,6 +2820,7 @@ AppleCLCD::swap(const uint8_t *rec)
 	fJobSwap = get32(rec, 0x98);
 	const bool behind = b2l_behind_may(fBehindOn, fBlanked, job.count, fGpuFrames, fLastGpuFrame);
 	if (behind) {
+		if (job.chain != 0) b2l_mali_picture_due(job.chain, true);
 		fBehindJob = true;
 		IOLockWakeup(fLock, &fBehindJob, true);
 	}

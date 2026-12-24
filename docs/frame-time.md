@@ -143,3 +143,56 @@ the layers' animation) the kernel does not see, nor whether a picture that fits
 in a refresh was begun a moment after the panel's tick because of the one before
 it. The first line, `while something moved`, has all of that in it and is the
 one to hold against 60; these two say where to look.
+
+## The next picture is encoded while the GPU draws this one
+
+`b2l_ahead.h`, `B2LMali.cpp`, `B2LFramebuffer.cpp`, `scripts/mesa/b2l-drm`,
+`b2l_mtl.c` (`cmdbuf_submit`, `work_wait`), `userspace/b2l-metal.c`
+(`cmdbuf_leave`); `tests/test_ahead.py`, `test_behind.py`, `test_metal_left.py`,
+`test_metal_wait.py`, `test_mali_chain.py`, `test_pace.py`,
+`test_drm_mapping.py`.
+
+Boot 155, while something moved: 51.2 pictures a second; of 266 late ones 222
+waited for the GPU. A picture took 13.4 ms, 9.5 of them on the GPU at its highest
+clock. `-[MTLCommandBuffer commit]` came back with the GPU's work done, so the
+processor and the GPU took turns: a picture had to fit into one refresh with both
+of them. On an iPhone it does not. Core Animation calls `commit` and SwapEnd
+without waiting (QuartzCore of 24B156: only `finish()` waits for the end), the
+display waits for the drawing, and the next picture is encoded meanwhile.
+
+Now, in the process that shows the pictures:
+
+1. `commit` queues its chains and comes back. The number of the last one is what
+   the rest waits for, on a thread of its own (`b2l-mtl-left`): the status, the
+   events, the completed handlers, always in the order of the commits. No
+   Gallium fence: to make one, Panfrost waits for the chains. A command buffer
+   whose result the processor must look at (it writes a buffer, or a texture on
+   one; it is timed; it had an error) is waited for as before.
+2. SwapEnd asks for the process's last chain. The thread that puts pictures onto
+   the panel (above) waits for it first, then draws the picture there. One
+   picture at a time, as before: SwapEnd of the next one waits for this.
+3. The picture's way onto the panel is no chain of the queue, and by then the next
+   picture's chains are in it. They wait until it is there, 30 ms at the most.
+4. An object closed while chains are queued goes when the last chain queued
+   before that is done, not when none is queued: that moment no longer comes.
+
+A shared buffer's copy is brought in step without waiting, although the GPU may
+be reading it: what differs is what the program has written since, and Metal does
+not let it write what the GPU still needs.
+
+Only backboardd gets this, by the kernel's answer to each wait
+(`B2L_MALI_AHEAD`); the applications' own command buffers go on as they did. It
+begins after the 3000 pictures of the thread above have gone well, behind a mark
+of its own (`/usr/local/lib/.b2l-gpu-ahead`): two starts that never got through
+leave it off until another build. When backboardd ends during the try the kernel
+stops it at once. `b2l_gpu_ahead=0` leaves it off.
+
+In `tests/test_ahead.py`, the kernel's queue on a made-up clock, pictures of 4 ms
+before their first chain and 13 ms of GPU come 30 times a second in turns and 60
+ahead. The phone is not that model: a picture of more than a refresh of GPU is
+late as before, and a finger's answer comes no sooner.
+
+On the phone: `B2L FB AHEAD` every 1000 pictures (how much longer the GPU needed
+after SwapEnd), `mtl M4: ... left to the GPU` every 600 command buffers with the
+reasons of those waited for, and `B2L FRAMES: while something moved` to hold
+against 51.2.

@@ -166,7 +166,7 @@ int main(void)
 }
 '''
 mtl = (ROOT / "scripts/mesa/b2l-target/b2l_mtl.c").read_text()
-execute = mtl[mtl.index("\ncmdbuf_execute(struct b2l_mtl_cmdbuf *cb"):mtl.index("\ncmdbuf_release(struct b2l_mtl_cmdbuf *cb")]
+execute = mtl[mtl.index("\ncmdbuf_submit(struct b2l_mtl_cmdbuf *cb"):mtl.index("\ncmdbuf_release(struct b2l_mtl_cmdbuf *cb")]
 assert '#include "b2l_pass_clock.h"' in mtl
 assert "timing.on = b2l_pass_clock_pick(&pass_clock, now_us());" in execute
 # the wait before a pass comes before its clears, the pass's own wait after its resolves
@@ -181,7 +181,7 @@ assert execute.index("exec_draw(dev, st, &op->u.draw, first, sizeof(first));") <
 assert "execute_summary(dev, t_wait - t0 - timing.waited_us, now_us() - t_wait + timing.waited_us," in execute
 assert "pass_timing_done(&timing, t_wait - t0 - timing.waited_us);" in execute
 # an untimed command buffer waits nowhere new: every wait made here is behind the clock's choice
-glue = mtl[mtl.index("static struct b2l_pass_clock pass_clock;"):mtl.index("\ncmdbuf_execute(struct b2l_mtl_cmdbuf *cb")]
+glue = mtl[mtl.index("static struct b2l_pass_clock pass_clock;"):mtl.index("\ncmdbuf_submit(struct b2l_mtl_cmdbuf *cb")]
 assert glue.count("settle(dev);") == 1 and glue.count("pass_timing_wait(dev, t)") == 2
 assert "if (t->on && dev->pending) {" in glue and "if (!t->open) {" in glue
 assert '"$repo/scripts/mesa/b2l-target/b2l_pass_clock.h"' in (ROOT / "scripts/mesa/build-panfrost-ios.sh").read_text()

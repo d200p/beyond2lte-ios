@@ -62,6 +62,8 @@ typedef int64_t off_t_;
 #define off_t off_t_
 /* the kernel: addresses far apart, some in the same list of the hash */
 static int kernel_maps, kernel_unmaps, kernel_frees; static uint32_t freed[8192];
+static uint64_t kernel_done(void);
+static void (*unlocked)(void);          /* another thread, while the kernel is asked without the lock */
 static int IOConnectMapMemory64(int c, uint32_t type, int task, mach_vm_address_t *a, mach_vm_size_t *n, uint32_t o)
 { (void)c; (void)task; (void)o; kernel_maps++;
   *a = 0x100000000ull + (uint64_t)(type - 0x10000u) * 0x1000000ull * 4 + ((type & 3) << 14); *n = 1u << 20; return 0; }
@@ -69,15 +71,28 @@ static int IOConnectUnmapMemory64(int c, uint32_t type, int task, mach_vm_addres
 { (void)c; (void)type; (void)task; (void)a; kernel_unmaps++; return 0; }
 static int IOConnectCallMethod(int c, int sel, const uint64_t *in, uint32_t ni, const void *s, size_t sn, uint64_t *out,
     uint32_t *no, void *o, size_t *on)
-{ (void)c; (void)ni; (void)s; (void)sn; (void)out; (void)no; (void)o; (void)on;
-  assert(sel == kB2LMaliBoFree); freed[kernel_frees++] = (uint32_t)in[0]; return 0; }
+{ (void)c; (void)s; (void)sn; (void)out; (void)no; (void)o; (void)on;
+  assert(sel == kB2LMaliBoFree && ni == 2 && in[1] <= kernel_done()); freed[kernel_frees++] = (uint32_t)in[0];
+  if (!locked && unlocked != 0) unlocked(); return 0; }
 @BO@
 static struct { pthread_mutex_t lock; int connection; struct bo bos[B2L_MALI_MAX_BOS + 1]; uint32_t mapped[MAPPED_LISTS];
     uint32_t later[CLOSE_LATER], later_count, top; bool async; uint64_t last_seq, done_seq; } drm;
+static uint64_t may_wait;               /* the kernel waits for this one, as at the end of a command buffer */
+static uint64_t kernel_done(void) { return may_wait > drm.done_seq ? may_wait : drm.done_seq; }
 @FUNCTIONS@
 static void *map(uint32_t h) { return b2l_drm_mmap(NULL, 4096, 3, 1, 7, (int64_t)((uint64_t)h << 32)); }
 static void make(uint32_t h) { memset(&drm.bos[h], 0, sizeof(drm.bos[h])); drm.bos[h].live = 1; drm.bos[h].size = 1u << 20;
     if (h > drm.top) drm.top = h; }
+/* another thread: a new object under the number just freed, and one of its own closed behind a later chain */
+static uint32_t meanwhiles;
+static void meanwhile(void)
+{
+    const uint32_t again = freed[kernel_frees - 1], mine = 4050 + meanwhiles++;
+    assert(drm.bos[again].size == 0 && !drm.bos[again].live);
+    make(again);
+    make(mine);
+    pthread_mutex_lock(&drm.lock); assert(bo_close(mine) == 0); pthread_mutex_unlock(&drm.lock);
+}
 int main(void)
 {
     drm.connection = 5;
@@ -110,18 +125,40 @@ int main(void)
     drm.last_seq = 11;
     for (uint32_t h = 200; h < 200 + CLOSE_LATER; h++) assert(bo_close(h) == 0);
     assert(kernel_frees == 11 && drm.later_count == CLOSE_LATER);
+    may_wait = 11;
     assert(bo_close(1000) == 0 && drm.later_count == 0 && kernel_frees == 12 + (int)CLOSE_LATER);
+    may_wait = 0;
     /* the number used again by the kernel is a new object with a new mapping */
     make(200); assert(map(200) == at[200] && kernel_maps == 3001 && mapped_at(at[200]) == &drm.bos[200]);
+    /* round 148: a queue that is never empty. Each is freed once the chain that was the last when it was closed is done,
+     * without the lock, while another thread closes one more; the number is the kernel's again with the call. */
+    kernel_frees = kernel_unmaps = 0;
+    for (uint32_t h = 4001; h <= 4030; h++) { make(h); if (h % 3) { map(h); } }
+    drm.done_seq = 20;
+    for (uint32_t h = 4001; h <= 4030; h++) { drm.last_seq = 20 + (h - 4000); assert(bo_close(h) == 0); }
+    assert(drm.later_count == 30 && kernel_frees == 0);
+    pthread_mutex_lock(&drm.lock); close_those_done(); pthread_mutex_unlock(&drm.lock);
+    assert(kernel_frees == 0);
+    drm.done_seq = 30;
+    unlocked = meanwhile;
+    pthread_mutex_lock(&drm.lock); close_those_done(); pthread_mutex_unlock(&drm.lock);
+    unlocked = 0;
+    assert(meanwhiles == 10 && drm.later_count == 30 && kernel_frees == 10);
+    for (int i = 0; i < 10; i++) assert(freed[i] >= 4001 && freed[i] <= 4010 && drm.bos[freed[i]].live && drm.bos[freed[i]].cpu == NULL);
+    drm.done_seq = drm.last_seq;
+    pthread_mutex_lock(&drm.lock); close_those_done(); pthread_mutex_unlock(&drm.lock);
+    assert(kernel_frees == 40 && drm.later_count == 0 && !locked);
+    drm.last_seq = drm.done_seq = 50;
+    for (uint32_t h = 4001; h <= 4010; h++) assert(bo_close(h) == 0);
+    kernel_frees = 13 + (int)CLOSE_LATER - 1; kernel_unmaps = 12 + (int)CLOSE_LATER;
     /* everything closed: every list empty, each freed once */
-    drm.done_seq = 11;
     for (uint32_t h = 1; h <= 3000; h++) if (drm.bos[h].live) assert(bo_close(h) == 0);
     for (unsigned i = 0; i < MAPPED_LISTS; i++) assert(drm.mapped[i] == 0);
     assert(kernel_frees == 3001 && kernel_unmaps == 3001 && !locked);
     return 0;
 }
 '''
-functions = '\n'.join(function(n) for n in ('bo_get', 'mapped_at', 'mapped_forget', 'bo_close_now', 'close_the_later_ones',
+functions = '\n'.join(function(n) for n in ('bo_get', 'mapped_at', 'mapped_forget', 'bo_free', 'bo_close_now', 'close_the_later_ones', 'close_those_done',
                                             'bo_close', 'b2l_drm_mmap', 'b2l_drm_munmap'))
 with tempfile.TemporaryDirectory(prefix='b2l-drm-') as td:
     p = pathlib.Path(td)

@@ -29,7 +29,7 @@ def fn(name):
     return cut("static " + re.search(r"static ([^\n]*)\n" + name + r"\([^;{]*\)\n\{", m)[1] + "\n" + name + "(")
 
 
-run = fn("cmdbuf_execute")
+run = fn("cmdbuf_submit")
 refresh = run.index("buffer_refresh(sop->u.copy_buffer.to)")
 copy = run.index("buffer_wrote(op->u.copy_buffer.to, op->u.copy_buffer.to_offset,")
 fill = run.index("buffer_wrote(op->u.fill.buffer, op->u.fill.offset, op->u.fill.offset + op->u.fill.length)")

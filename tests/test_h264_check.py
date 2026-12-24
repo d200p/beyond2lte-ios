@@ -10,6 +10,8 @@ read; data that does not add up is refused; and only a run with every picture th
 On a Mac the program itself is built and run, with the car's encoder of this tree (userspace/b2l-vtenc-car.c) in front of the
 Mac's own: what it prints goes to the log of the build, to be read before the phone gets it. A Mac's encoder that is not good
 does not stop the build, it is another system's. Pictures that two programs cannot share do: those are ours to ask for.
+Round 148: on the Mac of build 141 it did not come to an end, before the car's encoder had said a word. Where it stands then
+goes to the log too (sample).
 """
 from pathlib import Path
 import subprocess, sys, tempfile
@@ -94,12 +96,22 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-four-char-constants", "-DB2L_H264_CHECK_MAIN",
                         "-I", str(ROOT / "userspace"), str(ROOT / "userspace/b2l-h264-check.c"), str(ROOT / "userspace/b2l-vtenc-car.c"),
                         "-framework", "CoreFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox", "-o", str(program)], check=True)
-        try:
-            ran = subprocess.run([str(program)], capture_output=True, text=True, timeout=120)
-            print(f"on this Mac (exit {ran.returncode}):\n{ran.stdout}{ran.stderr}")
-            assert ran.returncode != 2, "the car's encoder gives pictures two programs cannot share"
-        except subprocess.TimeoutExpired as late:
-            print(f"on this Mac: not finished in 120 s\n{(late.stdout or b'').decode(errors='replace')}")
+        said = tmp / "said"
+        with said.open("w") as out:
+            ran = subprocess.Popen([str(program)], stdout=out, stderr=subprocess.STDOUT)
+            try:
+                ran.wait(timeout=60)
+                how = f"exit {ran.returncode}"
+            except subprocess.TimeoutExpired:
+                how = "not finished in 60 s"
+                at = subprocess.run(["sample", str(ran.pid), "1", "-mayDie"], capture_output=True, text=True, errors="replace").stdout
+                lines = at.splitlines()
+                first = next((i for i, l in enumerate(lines) if l.startswith("Call graph")), 0)
+                how += "; it stands at:\n" + "\n".join(lines[first:first + 45])
+                ran.kill()
+                ran.wait()
+        print(f"on this Mac ({how}):\n{said.read_text(errors='replace')}")
+        assert ran.returncode != 2, "the car's encoder gives pictures two programs cannot share"
 source = (ROOT / "userspace/b2l-h264-check.c").read_text(encoding="utf-8")
 assert "kVTEncodeInfo_FrameDropped" in source and "kCFBooleanFalse };\n" in source
 assert "IOSurfacePropertiesKey" not in source and "IOSurfaceProperties" not in source      # the virtual display does not ask for them

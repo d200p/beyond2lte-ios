@@ -221,6 +221,7 @@ struct b2l_mtl_device {
 	struct pipe_context *pipe;
 	const nir_shader_compiler_options *nir_options;
 	bool pending;                   /* GPU work since the last settle() */
+	unsigned left, kept[4];         /* round 148: left to the GPU (work_leave); waited for as before, by the reason */
 	/* Round 126: when the last command buffer ran, for trim_main. */
 	pthread_mutex_t trim_lock;
 	pthread_cond_t trim_wake;
@@ -1260,7 +1261,11 @@ buffer_ready(struct b2l_mtl_buffer *b)
 }
 
 /* Before the GPU reads a shared buffer: its copy brought in step (whole, when
- * it differs). Under dev->lock, the GPU idle on this buffer (settle). */
+ * it differs). Under dev->lock. Since round 148 the GPU may still be reading
+ * the copy for the command buffer before this one: what differs is what the
+ * caller has written since, and Metal lets nobody write what the GPU still
+ * needs; the rest is written over with itself. (A copy the GPU writes is never
+ * in use here: work_leave.) */
 static unsigned shared_refreshes, shared_unchanged;
 static void
 buffer_refresh(struct b2l_mtl_buffer *b)
@@ -8154,6 +8159,11 @@ glyph_look(const struct encoder_state *st, const struct b2l_mtl_draw *draw)
 
 /* M4: where a command buffer's time goes, encoding it (CPU) or waiting for
  * the GPU at its end; every 600 command buffers, under the device lock. */
+/* Round 148: why a command buffer is waited for although the kernel allows to go on; and what those left to the GPU took
+ * after their commit had returned (work_wait), since the last summary. */
+enum { KEPT_BUFFER, KEPT_LINEAR, KEPT_TIMED, KEPT_ERROR };
+static uint64_t left_us, left_most_us;
+
 static void
 execute_summary(struct b2l_mtl_device *dev, uint64_t encode_us, uint64_t wait_us, unsigned draws, unsigned ops)
 {
@@ -8186,6 +8196,15 @@ execute_summary(struct b2l_mtl_device *dev, uint64_t encode_us, uint64_t wait_us
 	const uint64_t chains = b2l_drm_chains();
 	b2l_drm_note("mtl M4: ... %u passes, %u of them a target taken up again; %llu job chains", passes_run, passes_again,
 	    (unsigned long long)(chains - chains_said));
+	if (dev->left != 0) {
+		b2l_drm_note("mtl M4: ... %u left to the GPU, which needed %llu ms more for them (at most %llu); waited for: %u that "
+		    "write a buffer, %u a texture on one, %u timed, %u with an error",
+		    dev->left, (unsigned long long)(__atomic_exchange_n(&left_us, 0, __ATOMIC_RELAXED) / 1000),
+		    (unsigned long long)(__atomic_exchange_n(&left_most_us, 0, __ATOMIC_RELAXED) / 1000), dev->kept[KEPT_BUFFER],
+		    dev->kept[KEPT_LINEAR], dev->kept[KEPT_TIMED], dev->kept[KEPT_ERROR]);
+		dev->left = 0;
+		memset(dev->kept, 0, sizeof(dev->kept));
+	}
 	chains_said = chains;
 	passes_run = passes_again = 0;
 	char alive[160];
@@ -8645,9 +8664,48 @@ ycc_by_gpu(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, struct surface_s
 	return true;
 }
 
-static int
-cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t why_size)
+/*
+ * Round 148 (b2l_ahead.h): the end of a command buffer whose commit need not
+ * wait for the GPU. What it has recorded is submitted, and the number of its
+ * last chain is what work_wait waits for: 0 when it must be waited for here,
+ * because the processor has something to do with what the GPU writes. (Not
+ * with Gallium's fence: to make one, Panfrost waits for the chains.) Under
+ * dev->lock.
+ */
+static uint64_t
+work_leave(struct b2l_mtl_device *dev, bool writes_linear, bool timed, bool failed)
 {
+	if (!b2l_drm_ahead()) {
+		return 0;
+	}
+	const int why = dev->wrote != NULL || dev->gpu_wrote_since ? KEPT_BUFFER : writes_linear ? KEPT_LINEAR :
+	    timed ? KEPT_TIMED : failed ? KEPT_ERROR : -1;
+	if (why >= 0) {
+		dev->kept[why]++;
+		return 0;
+	}
+	dev->pipe->flush(dev->pipe, NULL, 0);           /* (still pending: a timed one after it waits first) */
+	dev->left++;
+	return b2l_drm_last_chain();
+}
+
+/* Version 13: until chain `left` is done. Any thread, no lock. */
+static void
+work_wait(uint64_t left)
+{
+	const uint64_t t0 = now_us();
+	b2l_drm_wait_chain(left);
+	const uint64_t took = now_us() - t0;
+	__atomic_fetch_add(&left_us, took, __ATOMIC_RELAXED);
+	if (took > __atomic_load_n(&left_most_us, __ATOMIC_RELAXED)) {
+		__atomic_store_n(&left_most_us, took, __ATOMIC_RELAXED);
+	}
+}
+
+static int
+cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char *why, size_t why_size)
+{
+	*left = 0;
 	if (cb == NULL || cb->executed) {
 		say(why, why_size, "%s", cb == NULL ? "no command buffer" : "already executed");
 		return -1;
@@ -8849,7 +8907,14 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 	}
 	turned_write(cb, st, first[0] == 0 ? first : NULL, sizeof(first));
 	const uint64_t t_wait = now_us();
-	settle(dev);
+	bool writes_linear = false;
+	for (unsigned i = 0; i < linears; i++) {
+		writes_linear |= linear_written[i];
+	}
+	*left = work_leave(dev, writes_linear, timing.on, first[0] != 0);
+	if (*left == 0) {
+		settle(dev);
+	}
 	/* round 131: a timed command buffer's waits at its passes are waits, not encoding */
 	execute_summary(dev, t_wait - t0 - timing.waited_us, now_us() - t_wait + timing.waited_us, st->draws,
 	    util_dynarray_num_elements(&cb->ops, struct op));
@@ -8886,6 +8951,17 @@ cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t wh
 		return 1;
 	}
 	return 0;
+}
+
+static int
+cmdbuf_execute(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, char *why, size_t why_size)
+{
+	uint64_t left;
+	const int result = cmdbuf_submit(cb, gpu_us, &left, why, why_size);
+	if (left != 0) {
+		work_wait(left);
+	}
+	return result;
 }
 
 static void
@@ -8969,6 +9045,8 @@ static const struct b2l_mtl_api api = {
 	.sampler_handle = sampler_handle,
 	.function_argument_buffer = function_argument_buffer,
 	.buffer_on_release = buffer_on_release,
+	.cmdbuf_submit = cmdbuf_submit,
+	.work_wait = work_wait,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
@@ -8976,5 +9054,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 and 12 add to the end */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 13 add to the end */
 }

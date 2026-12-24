@@ -8,6 +8,7 @@
 #ifndef B2L_DRM_H
 #define B2L_DRM_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -32,6 +33,14 @@ int b2l_drm_surface_fd_read(uint32_t surface_id, uint64_t bytes);
 void b2l_drm_surface_fd_close(int fd);
 /* Round 144: job chains this process has submitted. */
 uint64_t b2l_drm_chains(void);
+/*
+ * Round 148 (b2l_ahead.h): may this process go on while the GPU draws what it submitted? The kernel says so to the one
+ * that shows the pictures. The last chain submitted (0: they are run inside each submit), and the wait for one, for a
+ * thread that has nothing else to do; what was closed meanwhile goes there too.
+ */
+bool b2l_drm_ahead(void);
+uint64_t b2l_drm_last_chain(void);
+void b2l_drm_wait_chain(uint64_t seq);
 
 #ifdef __cplusplus
 }

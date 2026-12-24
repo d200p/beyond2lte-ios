@@ -147,7 +147,7 @@ with tempfile.TemporaryDirectory() as td:
 
 # the Metal layer's side
 mtl = (ROOT / 'scripts/mesa/b2l-target/b2l_mtl.c').read_text(encoding='utf-8')
-run = mtl[mtl.index('\ncmdbuf_execute('):]
+run = mtl[mtl.index('\ncmdbuf_submit('):]
 assert run.index('turned_write(cb, st') < run.index('settle(dev);'), 'the surface is written after the wait for the GPU'
 assert run.index('OP_GENERATE_MIPMAPS') < run.index('turned_write(cb, st'), 'the picture is taken before the commands have run'
 drawn = mtl[mtl.index('\nshadow_drawn('):mtl.index('\n}\n', mtl.index('\nshadow_drawn('))]

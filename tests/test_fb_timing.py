@@ -23,6 +23,8 @@ pre = r'''
 constexpr uint64_t NSEC_PER_SEC = 1000000000, NSEC_PER_MSEC = 1000000;
 #include "b2l_pace.h"
 #include "b2l_answer.h"
+struct b2l_fb_picture { uint64_t from, chains; };
+static const b2l_fb_picture nothing = {};       /* no chain: tests/test_pace.py */
 static uint64_t now;
 static uint64_t mach_absolute_time() { return now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *ticks) { *ticks = ns; }
@@ -52,8 +54,8 @@ __attribute__((format(printf, 1, 2))) static void b2l_diag_record(const char *f,
 post = r'''
 int main() {
     uint64_t out[7];
-    now = 10; b2l_fb_swap_note(); b2l_fb_copy_note(40);
-    now += 3000000000; b2l_fb_swap_note();
+    now = 10; b2l_fb_swap_note(&nothing); b2l_fb_copy_note(40);
+    now += 3000000000; b2l_fb_swap_note(&nothing);
     b2l_fb_swap_snapshot(out);
     assert(out[0] == 2 && out[1] == 3000000000 && out[2] == 1 && out[3] == now);
     assert(out[4] == 1 && out[5] == 40 && out[6] == 40);
@@ -68,14 +70,14 @@ int main() {
     assert(out[0] == 2 && out[4] == 4001 && out[5] == 68040 && out[6] == 17);
     /* round 141: nothing without a lock, nothing before a finger */
     struct b2l_answer told;
-    b2l_fb_answer_finger(0); b2l_fb_swap_note();
+    b2l_fb_answer_finger(0); b2l_fb_swap_note(&nothing);
     assert(!snapshots && !b2l_fb_answer_tell(&told) && !watched && !b2l_fb_answer_still());
     b2l_fb_answer_lock = &answers;
-    now = 100000000000; b2l_fb_swap_note(); assert(!snapshots);
+    now = 100000000000; b2l_fb_swap_note(&nothing); assert(!snapshots);
     b2l_fb_answer_finger(1); assert(!snapshots && !watched && !b2l_fb_answer_still());
     b2l_fb_answer_finger(0); assert(snapshots == 1 && watched == 1 && b2l_fb_answer_still() == 1);
-    now += 20000000; b2l_fb_swap_note(); now += 16000000; b2l_fb_swap_note(); assert(snapshots == 3 && !recorded);
-    now += 60000000; assert(b2l_fb_answer_still() == 60000000); now += 250000000; b2l_fb_swap_note();
+    now += 20000000; b2l_fb_swap_note(&nothing); now += 16000000; b2l_fb_swap_note(&nothing); assert(snapshots == 3 && !recorded);
+    now += 60000000; assert(b2l_fb_answer_still() == 60000000); now += 250000000; b2l_fb_swap_note(&nothing);
     assert(snapshots == 4 && recorded == 2);
     assert(!strcmp(record[0], "B2L ANSWER: 310 ms without a picture, 36 ms after the finger left: SpringBoard's main thread 217 ms in the app "
         "and 62 in the kernel (fast cores 248, the others 31), 310 faults, 930 Mach calls, 620 others\n"));
@@ -83,9 +85,9 @@ int main() {
     assert(!b2l_fb_answer_tell(&told));         /* its second is not over */
     now += 700000000; assert(!b2l_fb_answer_still());
     assert(b2l_fb_answer_tell(&told) && told.looked == 1 && told.classes[B2L_ANSWER_STUCK] == 1 && told.first_worst == 20000000);
-    b2l_fb_swap_note(); assert(snapshots == 4 && !b2l_fb_answer_tell(&told));
+    b2l_fb_swap_note(&nothing); assert(snapshots == 4 && !b2l_fb_answer_tell(&told));
     /* no more than so many lines a boot; the counts go on */
-    for (unsigned i = 0; i < 500; i++) { b2l_fb_answer_finger(0); now += 150000000; b2l_fb_swap_note(); }
+    for (unsigned i = 0; i < 500; i++) { b2l_fb_answer_finger(0); now += 150000000; b2l_fb_swap_note(&nothing); }
     assert(recorded == 2 * B2L_ANSWER_LINES);
     b2l_fb_answer_finger(1); assert(b2l_fb_answer_tell(&told) && told.looked == 500 && told.classes[B2L_ANSWER_LONG] == 500);
     puts("Framebuffer timing: frame gaps and copy elapsed time stay separate, interval maxima reset, concurrent totals retained");

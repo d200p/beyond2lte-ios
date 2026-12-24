@@ -107,6 +107,8 @@ static struct {
 	bool async;                     /* boot 97: the kernel queues chains */
 	uint64_t last_seq, done_seq;    /* the last chain submitted; the last known done */
 	uint64_t waits, wait_us;        /* kernel waits made, and how long they slept */
+	uint64_t aside, aside_us;       /* round 148: those of b2l_drm_wait_chain, which keep no drawing waiting */
+	bool ahead;                     /* the kernel's last answer (B2L_MALI_AHEAD), without the lock */
 } drm = { .lock = PTHREAD_MUTEX_INITIALIZER, .anchor = -1 };
 
 /* One line in the kernel log, "B2L GPU UI: ..." (B2LMali log selector). */
@@ -461,19 +463,26 @@ mapped_forget(struct bo *bo)
 	}
 }
 
+/* The object leaves this process and the GPU; `last` is the last chain queued before it was closed. */
+static kern_return_t
+bo_free(uint32_t handle, const uint8_t *cpu, uint64_t last)
+{
+	if (cpu != NULL) {
+		IOConnectUnmapMemory64(drm.connection, B2L_MALI_BO_MEMORY(handle), mach_task_self(), (mach_vm_address_t)cpu);
+	}
+	uint64_t in[2] = { handle, last };
+	uint32_t none = 0;
+	return IOConnectCallMethod(drm.connection, kB2LMaliBoFree, in, 2, NULL, 0, NULL, &none, NULL, NULL);
+}
+
 static int
 bo_close_now(uint32_t handle)
 {
 	struct bo *bo = &drm.bos[handle];
 	if (bo->cpu != NULL) {
 		mapped_forget(bo);
-		IOConnectUnmapMemory64(drm.connection, B2L_MALI_BO_MEMORY(handle), mach_task_self(),
-		    (mach_vm_address_t)bo->cpu);
 	}
-	uint64_t in[1] = { handle };
-	uint32_t none = 0;
-	kern_return_t kr = IOConnectCallMethod(drm.connection, kB2LMaliBoFree, in, 1, NULL, 0, NULL, &none, NULL,
-	    NULL);
+	kern_return_t kr = bo_free(handle, bo->cpu, drm.last_seq);
 	memset(bo, 0, sizeof(*bo));
 	return kr == KERN_SUCCESS ? 0 : fail(EINVAL);
 }
@@ -483,6 +492,33 @@ close_the_later_ones(void)
 {
 	while (drm.later_count != 0) {
 		bo_close_now(drm.later[--drm.later_count]);
+	}
+}
+
+/*
+ * Round 148: with the next picture's chains queued before this one's are done there is no moment without any. Those
+ * closed before a chain that is done go here, on the thread that waits for the pictures: the kernel comes to a free between two
+ * chains, and neither that nor the lock is to keep the drawing thread. The handle is the kernel's again with the call.
+ */
+static void
+close_those_done(void)
+{
+	for (uint32_t i = 0; i < drm.later_count;) {
+		const uint32_t handle = drm.later[i];
+		struct bo gone = drm.bos[handle];
+		if (gone.last_seq > drm.done_seq) {
+			i++;
+			continue;
+		}
+		drm.later[i] = drm.later[--drm.later_count];
+		if (gone.cpu != NULL) {
+			mapped_forget(&drm.bos[handle]);
+		}
+		memset(&drm.bos[handle], 0, sizeof(gone));
+		pthread_mutex_unlock(&drm.lock);
+		bo_free(handle, gone.cpu, gone.last_seq);
+		pthread_mutex_lock(&drm.lock);
+		i = 0;                  /* the list may be another one */
 	}
 }
 
@@ -501,6 +537,7 @@ bo_close(uint32_t handle)
 	}
 	if (drm.async && drm.done_seq < drm.last_seq && drm.later_count < CLOSE_LATER) {
 		bo->live = 0;
+		bo->last_seq = drm.last_seq;    /* no chain after this one can name it */
 		drm.later[drm.later_count++] = handle;
 		return 0;
 	}
@@ -656,6 +693,7 @@ job_wait(uint64_t seq, uint64_t timeout_us)
 	    count != 3) {
 		return 0;
 	}
+	__atomic_store_n(&drm.ahead, (out[2] & B2L_MALI_AHEAD) != 0, __ATOMIC_RELAXED);
 	return out[0];
 }
 
@@ -676,7 +714,7 @@ sync_done(uint32_t h)
 /* With the lock, which it drops while the kernel waits: chain `target` done by
  * the absolute monotonic deadline (or now, when it has passed)? */
 static bool
-chain_wait(uint64_t target, int64_t deadline)
+chain_wait_as(uint64_t target, int64_t deadline, uint64_t *waits, uint64_t *wait_us)
 {
 	for (;;) {
 		if (target <= drm.done_seq) {
@@ -692,8 +730,8 @@ chain_wait(uint64_t target, int64_t deadline)
 		uint64_t done = job_wait(target, us);
 		int64_t slept = monotonic_ns() - began;
 		pthread_mutex_lock(&drm.lock);
-		drm.waits++;
-		drm.wait_us += (uint64_t)(slept / 1000);
+		++*waits;
+		*wait_us += (uint64_t)(slept / 1000);
 		if (done > drm.done_seq) {
 			drm.done_seq = done;
 		}
@@ -707,6 +745,36 @@ chain_wait(uint64_t target, int64_t deadline)
 			return false;
 		}
 	}
+}
+
+static bool
+chain_wait(uint64_t target, int64_t deadline)
+{
+	return chain_wait_as(target, deadline, &drm.waits, &drm.wait_us);
+}
+
+bool
+b2l_drm_ahead(void)
+{
+	return drm.async && __atomic_load_n(&drm.ahead, __ATOMIC_RELAXED);
+}
+
+uint64_t
+b2l_drm_last_chain(void)
+{
+	pthread_mutex_lock(&drm.lock);
+	const uint64_t seq = drm.async ? drm.last_seq : 0;
+	pthread_mutex_unlock(&drm.lock);
+	return seq;
+}
+
+void
+b2l_drm_wait_chain(uint64_t seq)
+{
+	pthread_mutex_lock(&drm.lock);
+	chain_wait_as(seq, INT64_MAX, &drm.aside, &drm.aside_us);
+	close_those_done();
+	pthread_mutex_unlock(&drm.lock);
 }
 
 /* Called with the lock held; drops it while waiting for another thread's submit. */
@@ -1227,8 +1295,10 @@ submit(struct drm_panfrost_submit *args)
 			drm.sync_seq[args->out_sync] = out[0];
 		}
 		if (drm.jobs % 20000 == 0) {
-			b2l_drm_note("libdrm: %llu chains queued; %llu waits for them slept %llu ms", (unsigned long long)drm.jobs,
-			    (unsigned long long)drm.waits, (unsigned long long)(drm.wait_us / 1000));
+			b2l_drm_note("libdrm: %llu chains queued; %llu waits for them slept %llu ms, %llu more on a thread of their "
+			    "own %llu ms", (unsigned long long)drm.jobs, (unsigned long long)drm.waits,
+			    (unsigned long long)(drm.wait_us / 1000), (unsigned long long)drm.aside,
+			    (unsigned long long)(drm.aside_us / 1000));
 		}
 		return 0;
 	}

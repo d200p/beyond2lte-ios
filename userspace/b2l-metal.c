@@ -52,6 +52,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -3382,7 +3383,9 @@ struct cmdbuf_state {
 	id queue;                       /* retained */
 	struct growing completed, scheduled;    /* handler_t, copied blocks */
 	bool handled;                   /* the completed ones have all been called (handlers_lock) */
-	bool over;                      /* commit is done with it (handlers_lock) */
+	bool sent;                      /* round 148: the GPU has all of it (handlers_lock) */
+	bool over;                      /* and is done with it, and so are we (handlers_lock) */
+	bool told;                      /* the scheduled ones have been called, before the rest (cmdbuf_leave) */
 	unsigned long status;
 	id error;                       /* retained NSError */
 	bool committed;
@@ -3583,7 +3586,7 @@ cmdbuf_handlers(void *context)
 	if (s != NULL && s->num_present != 0) {
 		cmdbuf_show(self, s);
 	}
-	for (unsigned i = 0; s != NULL && i < s->scheduled.count; i++) {
+	for (unsigned i = 0; s != NULL && !s->told && i < s->scheduled.count; i++) {
 		((handler_t *)s->scheduled.at)[i](self);
 	}
 	handler_t handler;
@@ -3633,26 +3636,12 @@ probe_pixels(id cmdbuf, id texture, unsigned long n, unsigned target)
 	    n, label, target, w, h, format, px[0], px[1], px[2], px[3], px[4]);
 }
 
+/* A committed command buffer that the GPU is done with. On the thread that committed it, or left_main. */
 static void
-cmdbuf_commit(id self, SEL _cmd)
+cmdbuf_finish(id self, struct cmdbuf_state *s, int result, uint64_t gpu_us, const char *why)
 {
-	(void)_cmd;
-	struct cmdbuf_state *s = state_of(self);
-	if (s == NULL || s->committed) {
-		return;
-	}
-	s->committed = true;
-	s->status = CB_SCHEDULED;
-	watch_dump(s, "at commit");
-	uint64_t gpu_us = 0;
-	char why[192] = "";
-	/* Round 144: the host's clock (CACurrentMediaTime), which Metal's times are in, not the calendar's */
-	const double start = (double)now_us() / 1e6;
-	int result = mtl->cmdbuf_execute(s->mc, &gpu_us, why, sizeof(why));
-	s->gpu_start = start;
-	s->gpu_end = start + (double)gpu_us / 1e6;
-	unsigned long n = __atomic_add_fetch(&committed_count, 1, __ATOMIC_RELAXED);
-	s->number = n;
+	const unsigned long n = s->number;
+	s->gpu_end = s->gpu_start + (double)gpu_us / 1e6;
 	/* M3: backboardd draws every frame; errors after the first 32 and the
 	 * rest are counted, with one line every 600 command buffers. */
 	static unsigned long error_count;
@@ -3698,11 +3687,166 @@ cmdbuf_commit(id self, SEL _cmd)
 		event_signal(signals[i].event, signals[i].value);
 	}
 	pthread_mutex_lock(&handlers_lock);
-	s->over = true;
+	s->sent = s->over = true;
 	pthread_mutex_unlock(&handlers_lock);
 	cmdbuf_tell();
 	pthread_once(&handler_once, handler_queue_make);
 	dispatch_async_f(handler_queue, objc_retain(self), cmdbuf_handlers);
+}
+
+/*
+ * Round 148 (xnu-overlay/iokit/Kernel/arm/b2l_ahead.h): in the process that
+ * shows the pictures a commit comes back with the GPU still at work, as on an
+ * iPhone, and what comes after the GPU is done here, by a thread that waits
+ * for one command buffer after the other. While any is on the list the next
+ * ones go there too, finished or not: Core Animation counts the pictures that
+ * are done in their completed handlers, and the count must not go back. A
+ * commit with LEFT_MOST before it waits for the first of them.
+ */
+#define LEFT_MOST 8
+struct left_work {
+	struct left_work *next;
+	id cmdbuf;                      /* retained */
+	uint64_t left, from_us, gpu_us; /* left 0: the GPU was done when commit put it here */
+	int result;
+	char why[192];
+};
+static pthread_mutex_t left_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t left_more = PTHREAD_COND_INITIALIZER, left_room = PTHREAD_COND_INITIALIZER;
+static struct left_work *left_first, *left_last;
+static unsigned left_count;             /* on the list, the one in hand included */
+
+static void
+left_one(struct left_work *w)
+{
+	if (w->left != 0) {
+		mtl->work_wait(w->left);
+		w->gpu_us = now_us() - w->from_us;
+	}
+	void *pool = objc_autoreleasePoolPush();
+	cmdbuf_finish(w->cmdbuf, state_of(w->cmdbuf), w->result, w->gpu_us, w->why);
+	objc_autoreleasePoolPop(pool);
+	pthread_mutex_lock(&left_lock);
+	left_first = w->next;
+	left_last = left_first == NULL ? NULL : left_last;
+	left_count--;
+	pthread_cond_broadcast(&left_room);
+	pthread_mutex_unlock(&left_lock);
+	objc_release(w->cmdbuf);
+	free(w);
+}
+
+static void *
+left_main(void *unused)
+{
+	(void)unused;
+	pthread_setname_np("b2l-mtl-left");
+	for (;;) {
+		pthread_mutex_lock(&left_lock);
+		while (left_first == NULL) {
+			pthread_cond_wait(&left_more, &left_lock);
+		}
+		struct left_work *w = left_first;
+		pthread_mutex_unlock(&left_lock);
+		left_one(w);
+	}
+	return NULL;
+}
+
+/* Under left_lock. */
+static bool
+left_thread(void)
+{
+	static bool made;
+	pthread_attr_t attributes;
+	pthread_t thread;
+	if (!made && pthread_attr_init(&attributes) == 0) {
+		pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+		pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
+		made = pthread_create(&thread, &attributes, left_main, NULL) == 0;
+		pthread_attr_destroy(&attributes);
+		say("commit: from now on a command buffer is left to the GPU%s", made ? ", a thread waits for it" :
+		    "; no thread to wait for it: each is waited for");
+	}
+	return made;
+}
+
+static void
+cmdbuf_told_scheduled(void *context)
+{
+	id self = context;
+	struct cmdbuf_state *s = state_of(self);
+	void *pool = objc_autoreleasePoolPush();
+	for (unsigned i = 0; s != NULL && i < s->scheduled.count; i++) {
+		((handler_t *)s->scheduled.at)[i](self);
+	}
+	objc_autoreleasePoolPop(pool);
+	objc_release(self);
+}
+
+/* The rest of a commit to left_main: false when there is none to leave, and the GPU is done with it. */
+static bool
+cmdbuf_leave(id self, struct cmdbuf_state *s, uint64_t left, uint64_t from_us, int result, uint64_t gpu_us, const char *why)
+{
+	pthread_mutex_lock(&left_lock);
+	struct left_work *w = (left != 0 || left_count != 0) && left_thread() ? calloc(1, sizeof(*w)) : NULL;
+	while (w != NULL && left_count >= LEFT_MOST) {
+		pthread_cond_wait(&left_room, &left_lock);
+	}
+	pthread_mutex_unlock(&left_lock);
+	if (w == NULL) {
+		if (left != 0) {
+			mtl->work_wait(left);
+		}
+		return false;
+	}
+	*w = (struct left_work){ .cmdbuf = objc_retain(self), .left = left, .from_us = from_us, .gpu_us = gpu_us, .result = result };
+	snprintf(w->why, sizeof(w->why), "%s", why);
+	/* scheduled: said now, before anything can say completed */
+	s->status = CB_SCHEDULED;
+	pthread_mutex_lock(&handlers_lock);
+	s->sent = true;
+	pthread_mutex_unlock(&handlers_lock);
+	cmdbuf_tell();
+	s->told = true;
+	if (s->scheduled.count != 0) {
+		pthread_once(&handler_once, handler_queue_make);
+		dispatch_async_f(handler_queue, objc_retain(self), cmdbuf_told_scheduled);
+	}
+	pthread_mutex_lock(&left_lock);
+	if (left_last != NULL) {
+		left_last->next = w;
+	} else {
+		left_first = w;
+	}
+	left_last = w;
+	left_count++;
+	pthread_cond_signal(&left_more);
+	pthread_mutex_unlock(&left_lock);
+	return true;
+}
+
+static void
+cmdbuf_commit(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct cmdbuf_state *s = state_of(self);
+	if (s == NULL || s->committed) {
+		return;
+	}
+	s->committed = true;
+	s->status = CB_COMMITTED;
+	watch_dump(s, "at commit");
+	uint64_t gpu_us = 0, left = 0;
+	char why[192] = "";
+	/* Round 144: the host's clock (CACurrentMediaTime), which Metal's times are in, not the calendar's */
+	const uint64_t from_us = now_us();
+	const int result = mtl->cmdbuf_submit(s->mc, &gpu_us, &left, why, sizeof(why));
+	s->gpu_start = (double)from_us / 1e6;
+	s->number = __atomic_add_fetch(&committed_count, 1, __ATOMIC_RELAXED);
+	if (!cmdbuf_leave(self, s, left, from_us, result, left != 0 ? 0 : gpu_us, why)) {
+		cmdbuf_finish(self, s, result, left != 0 ? now_us() - from_us : gpu_us, why);
+	}
 }
 
 static void
@@ -3742,7 +3886,8 @@ cmdbuf_encode_wait(id self, SEL _cmd, id event, uint64_t value)
 {
 	(void)self;
 	if (event != nil && state_of(event) != NULL && (object_getClass(event) == gEventClass ||
-	    object_getClass(event) == gSharedEventClass) && event_value(event, _cmd) < value && first_time(_cmd)) {
+	    object_getClass(event) == gSharedEventClass) && event_value(event, _cmd) < value &&
+	    __atomic_load_n(&left_count, __ATOMIC_RELAXED) == 0 /* round 148: else one before it may signal it */ && first_time(_cmd)) {
 		say("-%s: value %llu not signalled yet, not waited for", sel_getName(_cmd), (unsigned long long)value);
 	}
 }
@@ -3973,9 +4118,10 @@ cmdbuf_wait_for(const bool *flag, uint64_t us)
 }
 
 /*
- * -waitUntilScheduled, -waitUntilCompleted. The GPU's work is done when commit
- * returns, so the thread that committed has nothing to wait for but the
- * handlers. Round 144: another thread has: it went on, and read the result,
+ * -waitUntilScheduled, -waitUntilCompleted. Where the GPU's work is done when
+ * commit returns (everywhere but in the process that shows the pictures, round
+ * 148) the thread that committed has nothing to wait for but the handlers.
+ * Round 144: another thread has: it went on, and read the result,
  * with the commit still in progress on the first one. And Metal comes back
  * from -waitUntilCompleted after the completed handlers, which often keep what
  * the waiting thread takes next.
@@ -3986,7 +4132,7 @@ cmdbuf_wait_for(const bool *flag, uint64_t us)
  * once is not tried again in this process.
  */
 static bool
-cmdbuf_wait_over(id self)
+cmdbuf_wait_until(id self, bool scheduled)
 {
 	struct cmdbuf_state *s = state_of(self);
 	if (s == NULL || !s->committed) {
@@ -3996,13 +4142,13 @@ cmdbuf_wait_over(id self)
 		return false;
 	}
 	const uint64_t t0 = now_us();
-	if (!cmdbuf_wait_for(&s->over, 10000000)) {
+	if (!cmdbuf_wait_for(scheduled ? &s->sent : &s->over, 10000000)) {
 		say("a command buffer waited for, not over after 10 s");
 		return false;
 	}
 	const uint64_t us = now_us() - t0;
 	if (us >= 1000 && first_time(S("waitUntilCompleted on another thread"))) {
-		say("waitUntilCompleted: %llu us for another thread's commit (not waited for before round 144)",
+		say("waitUntilCompleted: %llu us, for the GPU or another thread's commit",
 		    (unsigned long long)us);
 	}
 	return true;
@@ -4012,7 +4158,7 @@ static void
 cmdbuf_wait_scheduled(id self, SEL _cmd)
 {
 	(void)_cmd;
-	cmdbuf_wait_over(self);
+	cmdbuf_wait_until(self, true);
 }
 
 static void
@@ -4020,7 +4166,7 @@ cmdbuf_wait(id self, SEL _cmd)
 {
 	(void)_cmd;
 	static bool never;
-	if (!cmdbuf_wait_over(self) || __atomic_load_n(&never, __ATOMIC_RELAXED) ||
+	if (!cmdbuf_wait_until(self, false) || __atomic_load_n(&never, __ATOMIC_RELAXED) ||
 	    dispatch_get_specific(&handler_queue) != NULL) {
 		return;
 	}

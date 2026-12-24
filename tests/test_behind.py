@@ -9,6 +9,10 @@ returns before the picture is on the panel; a page is never drawn into while the
 picture gets there, in order, whole; asking for an older swap does not wait for the one in hand, asking for that one
 does; the processor's way, a display that is off and a GPU that fails are never left to the thread twice; and not
 before the 3000th picture, nor with the switch at 0, nor after two tries that never ended.
+
+Round 148 (b2l_ahead.h): all of it once more with SwapEnd coming while the GPU still draws the picture. It is shown only
+after that; what was queued after it is let go exactly once, whatever becomes of the picture; it counts as drawn when it is;
+and the try behind its own mark stops when the process that draws goes away.
 """
 from pathlib import Path
 import subprocess, tempfile
@@ -28,6 +32,8 @@ SRC = r'''
 #include "B2LBlit.h"
 #include "b2l_flip.h"
 #include "b2l_behind.h"
+#include "b2l_ahead.h"
+struct b2l_fb_picture { uint64_t from, chains; };
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -73,7 +79,37 @@ static void IOLockLock(void *) { assert(locks == 0); ++locks; }
 static void IOLockUnlock(void *) { assert(locks == 1); --locks; }
 static void b2l_early_gui_present() {}
 static void IOLog(const char *, ...) {}
-static void b2l_fb_swap_note() {}
+/* the pictures' figures, and the GPU's queue as swap() and runCopy() see it */
+static int b2l_fb_pace_pid = 66;
+static bool b2l_fb_ahead_on, still_drawing, gpu_ends = true;
+static uint64_t chain_queued, chain_done, chain_due;
+static unsigned noted, taken_still, waited_for, let_go;
+static b2l_fb_picture b2l_fb_pace_taken(bool still) { taken_still += still; return { ++now, 45 }; }
+static void b2l_fb_swap_note(const b2l_fb_picture *p) { assert(p->chains == 45); ++noted; }
+static uint64_t b2l_mali_drawn_chain()
+{
+	if (!still_drawing) return 0;
+	return chain_queued += 45;
+}
+static bool b2l_mali_chain_done(uint64_t seq, uint64_t ms)
+{
+	assert(ms == B2L_AHEAD_WAIT_MS && seq > chain_done);
+	now += 9000000;
+	++waited_for;
+	if (!gpu_ends) return false;
+	chain_done = seq;
+	return true;
+}
+static void b2l_mali_picture_due(uint64_t seq, bool due)
+{
+	if (due) {
+		assert(chain_due == 0 && seq == chain_queued);
+		chain_due = seq;
+	} else if (chain_due == seq) {
+		chain_due = 0;
+		++let_go;
+	}
+}
 static void b2l_fb_copy_note(uint64_t) {}
 static uint32_t b2l_fb_odd_frames, b2l_fb_swaps_logged = 16;
 static bool thread_call_enter(thread_call_t) { abort(); return false; }
@@ -82,10 +118,15 @@ static void run_thread();
 static unsigned sleeps;
 static void IOLockSleep(void *, void *, int) { assert(locks == 1 && !in_thread); ++sleeps; --locks; run_thread(); ++locks; }
 static void IOLockWakeup(void *, void *, bool) { assert(locks == 1); }
-static int wanted_arg = 1;
+static int wanted_arg = 1, ahead_arg = 0;
 static void PE_parse_boot_argn(const char *name, void *value, unsigned size)
 {
-	assert(strcmp(name, "b2l_fb_behind") == 0 && size == sizeof(int));
+	assert(size == sizeof(int));
+	if (strcmp(name, "b2l_gpu_ahead") == 0) {
+		memcpy(value, &ahead_arg, size);
+		return;
+	}
+	assert(strcmp(name, "b2l_fb_behind") == 0);
 	memcpy(value, &wanted_arg, size);
 }
 class AppleCLCD {
@@ -98,13 +139,17 @@ public:
 	uint32_t fPerfSwaps = 0, fPerfCopies = 0, fPerfFull = 0, fPerfWaits = 0, fCopyLogs = 64;
 	uint64_t fPerfPixels = 0, fPerfTicks = 0, fPerfMaxTicks = 0, fPerfWritten = 0, fPerfWaitTicks = 0;
 	struct Layer { B2LSurface *s; int32_t sx, sy, dx, dy, w, h; };
-	struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; };
+	struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; uint64_t chain; b2l_fb_picture begun; };
 	Job fJob{};
 	bool fBusy = false;
 	thread_call_t fCopyCall = nullptr;
 	bool fBehindOn = false, fBehindJob = false;
 	uint32_t fJobSwap = 0, fBehindRuns = 0, fBehindWaits = 0;
 	uint64_t fBehindTicks = 0, fBehindMaxTicks = 0, fBehindWaitTicks = 0;
+	uint32_t fAheadRuns = 0, fAheadLate = 0;
+	uint64_t fAheadLast = 0, fAheadTicks = 0, fAheadMaxTicks = 0;
+	void aheadWait(const Job *job);
+	void aheadTry(void);
 	uint8_t *fShadow = nullptr;
 	bool fShadowValid = false;
 	b2l_flip fFlip{};
@@ -137,6 +182,8 @@ static void server_step();
 static void draw(B2LSurface *s)
 {
 	assert(locks == 0 && being_drawn == nullptr);
+	/* the GPU has drawn it; the picture after it may be queued by now, and held */
+	assert(!still_drawing || !gpu_ends || (chain_due != 0 ? chain_done == chain_due : chain_done + 45 >= chain_queued));
 	being_drawn = s;
 	const unsigned holds = s->holds;
 	if (server_may_run && in_thread) server_step();         /* meanwhile */
@@ -155,11 +202,18 @@ bool AppleCLCD::copyScaled(B2LSurface *s, const Layer *, bool, uint64_t *, uint6
 
 /* bsd/dev/b2l_try.c, the clock and the threads, as the trial needs them */
 static bool try_allowed = true;
-static unsigned begun, ended, started, slept_for;
-static bool b2l_try_begin(const char *path) { assert(strcmp(path, "/usr/local/lib/.b2l-behind") == 0); ++begun; return try_allowed; }
-static void b2l_try_end(const char *) { ++ended; }
+static unsigned begun, ended, started, slept_for, ahead_begun, ahead_ended;
+static bool b2l_try_begin(const char *path)
+{
+	if (strcmp(path, B2L_AHEAD_MARK_PATH) == 0) { ++ahead_begun; return try_allowed; }
+	assert(strcmp(path, "/usr/local/lib/.b2l-behind") == 0);
+	++begun;
+	return try_allowed;
+}
+static void b2l_try_end(const char *path) { ++(strcmp(path, B2L_AHEAD_MARK_PATH) == 0 ? ahead_ended : ended); }
+static unsigned ahead_a_sleep, goes_away_at;
 static unsigned pictures_a_sleep;
-static void IOSleep(unsigned ms) { slept_for += ms; fb.fGpuFrames += pictures_a_sleep; if (started) fb.fBehindRuns += pictures_a_sleep; }
+static void IOSleep(unsigned ms) { slept_for += ms; fb.fAheadRuns += ahead_a_sleep; if (goes_away_at != 0 && fb.fAheadRuns >= goes_away_at) b2l_fb_pace_pid = 67; fb.fGpuFrames += pictures_a_sleep; if (started) fb.fBehindRuns += pictures_a_sleep; }
 static int kernel_thread_start(void (*f)(void *, wait_result_t), void *owner, thread_t *) { assert(f == &AppleCLCD::behindMain && owner == &fb); ++started; return KERN_SUCCESS; }
 static void thread_deallocate(thread_t) {}
 static int current_thread() { return 0; }
@@ -292,9 +346,78 @@ int main()
 	assert(fb.fBusy);
 	fb.waitSwap(0);
 	assert(drawn_by_thread == by_thread + 2 && last_drawn == pictures);
+	assert(noted == pictures && taken_still == 0 && waited_for == 0 && let_go == 0 && fb.fAheadRuns == 0);
+
+	/* ---- round 148: the try. Not wanted; two that never ended; the process that draws goes away; one that goes */
+	ahead_arg = 0;
+	fb.aheadTry();
+	assert(ahead_begun == 0 && !b2l_fb_ahead_on && strstr(said[(lines - 1) % 8], "b2l_gpu_ahead=0") != nullptr);
+	ahead_arg = 1;
+	try_allowed = false;
+	fb.aheadTry();
+	assert(ahead_begun == 1 && !b2l_fb_ahead_on && strstr(said[(lines - 1) % 8], "TWO TRIES") != nullptr);
+	try_allowed = true;
+	ahead_a_sleep = 50;
+	pictures_a_sleep = 0;
+	goes_away_at = 1000;
+	fb.aheadTry();
+	assert(ahead_begun == 2 && ahead_ended == 0 && !b2l_fb_ahead_on && strstr(said[(lines - 1) % 8], "WENT AWAY") != nullptr);
+	goes_away_at = 0;
+	fb.fAheadRuns = 0;
+	fb.aheadTry();                                  /* the process there is now */
+	assert(ahead_begun == 3 && ahead_ended == 1 && b2l_fb_ahead_on && fb.fAheadRuns == B2L_AHEAD_TRIAL);
+	fb.fAheadRuns = 0;
+
+	/* the same window server, the GPU 9 ms behind it */
+	still_drawing = true;
+	const unsigned noted_before = noted, drawn_before = drawn_by_thread;
+	fb.fBehindRuns = 0; fb.fBehindTicks = 0;
+	for (unsigned i = 0; i < 4000; i++) {
+		picture(page = page % 3 + 1);
+		assert(chain_due == (fb.fBusy ? chain_queued : 0));     /* what comes after it waits, until it is there */
+		if (roll(3) != 0) run_thread();
+	}
+	run_thread();
+	assert(drawn_by_thread - drawn_before == 4000 && last_drawn == pictures && !fb.fBusy && chain_due == 0);
+	assert(noted - noted_before == 4000 && waited_for == 4000 && let_go == 4000 && fb.fAheadRuns == 4000 && fb.fAheadLate == 0);
+	unsigned behind_line = 0, ahead_line = 0;
+	for (unsigned i = 0; i < 8; i++) {
+		ahead_line += strstr(said[i], "B2L FB AHEAD: 4000 pictures") != nullptr && strstr(said[i], "for 9000 us more each, 9000 at most") != nullptr;
+		behind_line += strstr(said[i], "B2L FB BEHIND: 4000 pictures") != nullptr;
+	}
+	assert(ahead_line == 1 && behind_line == 1);
+	assert(fb.fBehindTicks < 9000000);              /* the thread's own work, without the GPU's drawing */
+
+	/* a display that is off, a GPU that cannot put it onto the panel, a chain that never ends: what waits is let go */
+	fb.fBlanked = true;
+	picture(page = page % 3 + 1);
+	assert(!fb.fBusy && chain_due == 0 && waited_for == 4001);
+	fb.fBlanked = false;
+	picture(page = page % 3 + 1);
+	fb.waitSwap(0);
+	gpu_works = false;
+	const unsigned processor = by_processor;
+	picture(page = page % 3 + 1);
+	fb.waitSwap(0);
+	assert(by_processor == processor + 1 && chain_due == 0 && !fb.fBusy);
+	gpu_works = true;
+	for (unsigned i = 0; i < 3; i++) picture(page = page % 3 + 1);
+	fb.waitSwap(0);
+	gpu_ends = false;
+	picture(page = page % 3 + 1);
+	fb.waitSwap(0);
+	assert(fb.fAheadLate == 1 && chain_due == 0 && last_drawn == pictures && strstr(said[(lines - 1) % 8], "not done after 1000 ms") != nullptr);
+	/* a swap with no page in it counts there and then */
+	const unsigned noted_now = noted, waits_now = waited_for;
+	memset(client, 0, sizeof(client));
+	put(0x98, ++fb.fSwapID);
+	fb.swap(client + 0x18);
+	fb.waitSwap(0);
+	assert(noted == noted_now + 1 && waited_for <= waits_now + 1 && chain_due == 0 && !fb.fBusy);
+
 	OSSafeReleaseNULL(fb.fLastSource);
 	for (unsigned i = 1; i <= 5; i++) assert(pages[i].refs == 0);
-	puts("the picture behind SwapEnd: 4000 pictures in order and whole, the waits, the way back PASS");
+	puts("the picture behind SwapEnd: 4000 pictures in order and whole, the waits, the way back; and 4000 ahead of the GPU PASS");
 	return 0;
 }
 '''

@@ -41,6 +41,7 @@ SRC = r'''
 #include "b2l_mali_core.h"
 #include "b2l_mali_irq.h"
 #include "b2l_mali_uapi.h"
+#include "b2l_ahead.h"
 
 /* ---- the kernel, as far as these files see it; the clock is in ns */
 typedef int IOInterruptState, wait_result_t;
@@ -91,7 +92,7 @@ public:
 	IOLock *queueLock;
 	struct queuedJob { uint64_t jc, requirements, seq; int pid; uint32_t flush; uint64_t queuedNS; };
 	struct jobQueueMemory { struct queuedJob ring[B2L_JOB_QUEUE]; } *jobs;
-	uint64_t queueHead, queueTail;
+	uint64_t queueHead, queueTail, presentDue;      /* the last: round 148, tests/test_ahead.py */
 	unsigned cleaned;
 	void boSurfacesClean(bool before) { assert(before); cleaned++; advance(2000); }
 	static void chainStage(void *owner);
@@ -243,6 +244,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 		const B2LMali::queuedJob job = gpu.jobs->ring[gpu.queueHead++ % B2L_JOB_QUEUE];
 		if (!kept) {
 			assert(!held && running < 0);
+			if (gpu.presentDue != 0 && job.seq > gpu.presentDue) { gpu.presentDue = 0; }  /* the picture is there */
 			if (asked) {            /* the other thread's turn: the GPU is its own, and nothing began since it asked */
 				assert(started == started_when_asked && gB2LChains.run == gB2LChains.ended);
 				advance(30000);
@@ -253,7 +255,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 			gB2LChainGroup = 0;
 		}
 		gB2LChainGroup++;
-		assert(held && job.jc == VA(i));
+		assert(held && job.jc == VA(i) && !b2l_ahead_holds(gpu.presentDue, job.seq));
 		struct b2l_mali_chain_job record;
 		const uint32_t status = b2l_chain_run(&gpu.io, script[i].slot, job.jc, 1, job.flush, 50000, chain ? B2LMali::chainStage :
 		    [](void *) {}, &gpu, &record);
@@ -308,6 +310,12 @@ int main(void)
 	printf("sixty chains of 58 us: %llu us, the GPU still for %llu; before %llu us, still for %llu\n",
 	    (unsigned long long)after / 1000, (unsigned long long)still_ns / 1000, (unsigned long long)before / 1000,
 	    (unsigned long long)before_still / 1000);
+
+	/* round 148: the picture that ends with chain 30 goes onto the panel first: no interrupt starts the one after it */
+	fresh();
+	gpu.presentDue = 30;
+	run(60, 0, 1, &followed);
+	assert(followed == 58 && gpu.presentDue == 0);
 
 	/* one at a time (each is queued after the one before it ended): as ever, none is started by another's end */
 	fresh();

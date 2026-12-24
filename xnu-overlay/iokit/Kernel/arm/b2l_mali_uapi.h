@@ -21,15 +21,17 @@ enum {
 	/* S10 port, Mesa Panfrost (any client type): */
 	kB2LMaliProps         = 6,      /* struct out: struct b2l_mali_props */
 	kB2LMaliBoCreate      = 7,      /* in: bytes, B2L_MALI_BO_*; out: handle, GPU VA */
-	kB2LMaliBoFree        = 8,      /* in: handle */
+	kB2LMaliBoFree        = 8,      /* in: handle; round 148: and the last chain that may use it (none: all) */
 	kB2LMaliJobSubmit     = 9,      /* in: job chain VA, B2L_MALI_REQ_*; out: status, ns */
 	kB2LMaliBoImport      = 10,     /* in: IOSurface id, with B2L_MALI_IMPORT_READ or not; out: handle, GPU VA,
 	                                 * bytes, bytes per row, width, height, pixel format, offset */
 	/* Boot 97, when the kernel queues chains (b2l_gpu_async): */
 	kB2LMaliJobQueue      = 11,     /* in: job chain VA, B2L_MALI_REQ_*; out: sequence number */
 	kB2LMaliJobWait       = 12,     /* in: sequence number, timeout in us (0: just ask);
-	                                 * out: last done, its status if known, queueing on */
+	                                 * out: last done, its status if known, B2L_MALI_QUEUES and _AHEAD */
 };
+#define B2L_MALI_QUEUES         1u      /* the kernel queues chains */
+#define B2L_MALI_AHEAD          2u      /* round 148 (b2l_ahead.h): this process need not wait for its pictures */
 
 #define B2L_MALI_CLIENT_DRAW    0u      /* IOServiceOpen types */
 #define B2L_MALI_CLIENT_BO      1u

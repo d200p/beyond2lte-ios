@@ -258,7 +258,7 @@ assert gpu.index("IOSurfaceGetSeed") < gpu.index("exec_pass_begin"), "a frame wr
 assert gpu.index("exec_pass_begin") < gpu.index("s->written = false"), "a shadow of a video taken for one drawn into"
 assert ".bytes = (const uint8_t *)&s->uniform" in gpu, "bytes that do not outlive the command buffer (dev->bound)"
 assert gpu.index("memset(st, 0, sizeof(*st))") < gpu.index("st->draws = after"), "unbind_all is skipped without draws"
-run = body("cmdbuf_execute(")
+run = body("cmdbuf_submit(")
 assert run.index("shadows_refresh(dev, cb, st)") < run.index("OP_PASS_BEGIN"), "colours after the passes that show them"
 gone = body("shadows_let_go(struct b2l_mtl_device *dev, uint64_t now)\n{")
 assert "s->written ||" in gone and "reference.count) > 1" in gone, "a shadow in use, or drawn into, is let go"

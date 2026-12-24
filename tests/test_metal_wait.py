@@ -5,6 +5,8 @@
 They did nothing: the thread that commits comes back with the GPU's work done. Another thread's wait came back in the
 middle of that commit, and nobody's waited for the completed handlers, which Metal calls before it. Here the other
 threads are what happens while the lock of the wait is let go, and the clock goes on only there.
+
+Round 148: where a commit leaves its work to the GPU, "scheduled" is before "completed" (tests/test_metal_left.py).
 """
 from pathlib import Path
 import re
@@ -25,12 +27,12 @@ def fn(name):
 
 
 assert 'S("waitUntilCompleted"), (IMP)cmdbuf_wait,' in m and 'S("waitUntilScheduled"), (IMP)cmdbuf_wait_scheduled,' in m
-commit = fn("cmdbuf_commit")
+commit, finish = fn("cmdbuf_commit"), fn("cmdbuf_finish")
 # over once everything a waiting thread may look at is there; nothing of the buffer is touched once it is given away
-assert commit.index("s->status = CB_COMPLETED") < commit.index("event_signal(") < commit.index("s->over = true") < \
-    commit.index("dispatch_async_f(") and commit.rstrip().endswith("cmdbuf_handlers);\n}")
+assert finish.index("s->status = CB_COMPLETED") < finish.index("event_signal(") < finish.index("s->sent = s->over = true") < \
+    finish.index("dispatch_async_f(") and finish.rstrip().endswith("cmdbuf_handlers);\n}")
 # Metal's times are in the host's clock (CACurrentMediaTime), not the calendar's
-assert "CFAbsoluteTimeGetCurrent" not in m and "const double start = (double)now_us() / 1e6;" in commit
+assert "CFAbsoluteTimeGetCurrent" not in m and "const uint64_t from_us = now_us();" in commit and "s->gpu_start = (double)from_us / 1e6;" in commit
 handlers = fn("cmdbuf_handlers")
 assert handlers.index("cmdbuf_next_completed(s, i)") < handlers.index("cmdbuf_tell();") < handlers.index("objc_release(self)")
 assert "dispatch_queue_set_specific(handler_queue, &handler_queue, &handler_queue, NULL)" in fn("handler_queue_make")
@@ -46,7 +48,7 @@ struct time_left { time_t tv_sec; long tv_nsec; };
 #define timespec time_left
 #define pthread_cond_timedwait_relative_np wait_relative       /* macOS has the real one */
 struct growing { void *at; unsigned count, room; };
-struct cmdbuf_state { bool committed, over, handled; struct growing completed; };
+struct cmdbuf_state { bool committed, sent, over, handled; struct growing completed; };
 typedef struct cmdbuf_state *id;
 typedef const char *SEL;
 #define S(x) (x)
@@ -82,12 +84,14 @@ pthread_cond_timedwait_relative_np(int *c, pthread_mutex_t *lock, const struct t
 	pthread_mutex_lock(lock);
 	return 0;
 }
-""" + fn("cmdbuf_wait_for") + fn("cmdbuf_wait_over") + fn("cmdbuf_wait_scheduled") + fn("cmdbuf_wait") + r"""
+""" + fn("cmdbuf_wait_for") + fn("cmdbuf_wait_until") + fn("cmdbuf_wait_scheduled") + fn("cmdbuf_wait") + r"""
 static struct cmdbuf_state s;
 static unsigned step;
 static void other(void)         /* the thread in commit, then the completion queue */
 {
-	if (++step == 3) {
+	if (++step == 2) {
+		s.sent = true;
+	} else if (step == 3) {
 		s.over = true;
 	} else if (step == 5) {
 		s.handled = true;
@@ -95,7 +99,7 @@ static void other(void)         /* the thread in commit, then the completion que
 }
 static void again(bool committed, bool over, bool handled, unsigned handlers)
 {
-	s = (struct cmdbuf_state){ .committed = committed, .over = over, .handled = handled, .completed = { NULL, handlers, 0 } };
+	s = (struct cmdbuf_state){ .committed = committed, .sent = over, .over = over, .handled = handled, .completed = { NULL, handlers, 0 } };
 	step = sleeps = said = 0;
 }
 int main(void)
@@ -108,9 +112,9 @@ int main(void)
 	again(true, false, false, 1);           /* another thread is committing it */
 	cmdbuf_wait(&s, "x");
 	assert(s.over && s.handled && step == 5 && said == 1 && strstr(line, "another thread") != NULL);
-	again(true, false, false, 1);           /* scheduled: not the handlers */
+	again(true, false, false, 1);           /* scheduled: not the GPU, not the handlers */
 	cmdbuf_wait_scheduled(&s, "x");
-	assert(s.over && !s.handled && step == 3);
+	assert(s.sent && !s.over && !s.handled && step == 2);
 	again(true, true, false, 0);            /* no handler to wait for: at once */
 	cmdbuf_wait(&s, "x");
 	assert(sleeps == 0);

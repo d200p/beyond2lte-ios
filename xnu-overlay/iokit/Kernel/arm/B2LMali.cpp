@@ -43,6 +43,7 @@
 #include "b2l_mali_ask.h"
 #include "b2l_mali_draw.h"
 #include "b2l_mali_uapi.h"
+#include "b2l_ahead.h"
 #include "b2l_acpm.h"
 #include "b2l_rtc.h"
 #include "../../../bsd/dev/ssp/b2l_hub_supply.h"
@@ -553,17 +554,25 @@ private:
 	uint64_t queueHead, queueTail;          /* chains taken and put, counted */
 	uint64_t queuedSeq, doneSeq;            /* the last chain queued, the last one done */
 	uint64_t queueMax, queueFullWaits, queueDrains;
+	/* Round 148 (b2l_ahead.h), under queueLock: the last chain of the process that shows the pictures; the last chain of
+	 * the picture that is to go onto the panel next, and since when a chain waits for that. */
+	uint64_t drawnSeq, presentDue, presentHeldNS, presentsLate;
+	bool queueHeld(uint64_t seq, uint64_t *deadline);
 	bool asyncJobs;
 	static void queueMain(void *owner, wait_result_t result);
 	static void chainStage(void *owner);
 	static void chainTrial(void *owner, wait_result_t result);
 	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
 	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out);
-	void jobDrain();
+	void jobDrain(uint64_t upTo);
 	IOReturn clientBegin(bool draw);
 	void clientEnd(bool draw, void *owner);
 public:
 	bool queueIdle(uint64_t milliseconds, uint64_t *waitedNS);
+	uint64_t drawnChain(void);
+	void presentIsDue(uint64_t seq);
+	void presentIsOver(uint64_t seq);
+	bool chainDone(uint64_t seq, uint64_t milliseconds);
 	int presentScaled(uint32_t source_id, uint32_t panel_id, uint32_t width, uint32_t height, uint64_t *gpu_ns);
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 };
@@ -734,7 +743,8 @@ B2LMali::ioDelay(void *ctx __unused, uint32_t us)
 extern "C" kern_return_t b2l_spi_attach(unsigned intid, int (*handler)(void *context, unsigned intid), void *context);
 extern "C" uint64_t b2l_spi_count(unsigned intid, bool *off);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
-extern "C" void b2l_fb_pace_queued(int pid, uint64_t now_ns);   /* B2LFramebuffer.cpp, b2l_pace.h */
+extern "C" bool b2l_fb_pace_queued(int pid, uint64_t now_ns);   /* B2LFramebuffer.cpp, b2l_pace.h */
+extern "C" bool b2l_fb_ahead(int pid);                          /* there, b2l_ahead.h */
 extern "C" void b2l_fb_pace_ran(int pid, uint64_t ran_ns);
 extern "C" void b2l_try_end(const char *path);
 static struct b2l_mali_irq gB2LGpuIrq;
@@ -3266,7 +3276,7 @@ B2LMali::chainStage(void *owner)
 	for (uint64_t at = self->queueHead + ahead; at < self->queueTail && ahead + found + 1 < B2L_MALI_CHAIN_DEPTH &&
 	    gB2LChainGroup + ahead + found < B2L_CHAIN_GROUP; at++) {
 		const struct queuedJob *job = &self->jobs->ring[at % B2L_JOB_QUEUE];
-		if (job->requirements & B2L_MALI_REQ_FLUSH) {
+		if ((job->requirements & B2L_MALI_REQ_FLUSH) || b2l_ahead_holds(self->presentDue, job->seq)) {
 			break;
 		}
 		next[found++] = *job;
@@ -3327,8 +3337,14 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 	bool kept = false;                      /* round 144: the GPU is at the next chain already, runtimeLock stays */
 	for (;;) {
 		IOLockLock(self->queueLock);
-		while (self->queueHead == self->queueTail) {
-			IOLockSleep(self->queueLock, &self->queueTail, THREAD_UNINT);
+		for (uint64_t deadline;;) {
+			if (self->queueHead == self->queueTail) {
+				IOLockSleep(self->queueLock, &self->queueTail, THREAD_UNINT);
+			} else if (!kept && self->queueHeld(self->jobs->ring[self->queueHead % B2L_JOB_QUEUE].seq, &deadline)) {
+				IOLockSleepDeadline(self->queueLock, &self->queueTail, deadline, THREAD_UNINT);
+			} else {
+				break;
+			}
 		}
 		struct queuedJob job = self->jobs->ring[self->queueHead % B2L_JOB_QUEUE];
 		self->queueHead++;
@@ -3379,6 +3395,73 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 	}
 }
 
+/* Round 148 (b2l_ahead.h): is chain `seq` to wait for the picture before it, and until when at most? Under queueLock,
+ * from the queue's thread, which comes to `seq` only when every chain of that picture is done. */
+bool
+B2LMali::queueHeld(uint64_t seq, uint64_t *deadline)
+{
+	if (!b2l_ahead_holds(presentDue, seq)) {
+		return false;
+	}
+	const uint64_t now = nowNS();
+	if (presentHeldNS == 0) {
+		presentHeldNS = now;
+	}
+	if (now - presentHeldNS >= B2L_AHEAD_HOLD_NS) {
+		presentDue = presentHeldNS = 0;
+		if (presentsLate++ < 8) {
+			b2l_diag_record("B2L GPU QUEUE: chain %llu waited %llu ms for the picture before it and goes first\n", seq,
+			    B2L_AHEAD_HOLD_NS / 1000000);
+		}
+		return false;
+	}
+	clock_interval_to_deadline((uint32_t)((B2L_AHEAD_HOLD_NS - (now - presentHeldNS)) / 1000 + 1), kMicrosecondScale, deadline);
+	return true;
+}
+
+/* The last chain queued by the process that shows the pictures; 0 when it is done: nothing to wait for. */
+uint64_t
+B2LMali::drawnChain(void)
+{
+	if (!asyncJobs) {
+		return 0;
+	}
+	IOLockLock(queueLock);
+	const uint64_t seq = drawnSeq > doneSeq ? drawnSeq : 0;
+	IOLockUnlock(queueLock);
+	return seq;
+}
+
+/* The picture whose last chain is `seq` is the next to go onto the panel: what was queued after it waits. */
+void
+B2LMali::presentIsDue(uint64_t seq)
+{
+	IOLockLock(queueLock);
+	presentDue = seq;
+	presentHeldNS = 0;
+	IOLockUnlock(queueLock);
+}
+
+/* It is there, or will not get there. */
+void
+B2LMali::presentIsOver(uint64_t seq)
+{
+	IOLockLock(queueLock);
+	if (presentDue == seq) {
+		presentDue = presentHeldNS = 0;
+		IOLockWakeup(queueLock, &queueTail, true);
+	}
+	IOLockUnlock(queueLock);
+}
+
+bool
+B2LMali::chainDone(uint64_t seq, uint64_t milliseconds)
+{
+	uint64_t out[3] = { 0, 0, 0 };
+	jobWait(seq, milliseconds * 1000, out);
+	return out[0] >= seq;
+}
+
 IOReturn
 B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 {
@@ -3399,8 +3482,10 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 	 * on, it flushes after those writes. Nothing to compare with while the cores are off: 0, as Linux has it. */
 	job->flush = gB2LFlushReduce != 0 && coresOn ? b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) : 0;
 	job->queuedNS = nowNS();
-	b2l_fb_pace_queued(job->pid, job->queuedNS);
 	job->seq = ++queuedSeq;
+	if (b2l_fb_pace_queued(job->pid, job->queuedNS)) {
+		drawnSeq = job->seq;
+	}
 	*seq = job->seq;
 	queueTail++;
 	if (queueTail - queueHead > queueMax) {
@@ -3413,7 +3498,8 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 
 /* Until chain `seq` is done or timeoutUS has passed (0: just ask): out[0] the last
  * chain done, out[1] that chain's status when it is known, out[2] whether chains
- * are queued at all (libdrm asks with seq 0 when it opens). */
+ * are queued at all (libdrm asks with seq 0 when it opens), and whether the
+ * asking process may go on while its picture is being drawn (b2l_ahead.h). */
 void
 B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out)
 {
@@ -3435,19 +3521,21 @@ B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out)
 	}
 	out[0] = doneSeq;
 	out[1] = seq != 0 && doneSeq >= seq && doneSeq - seq < B2L_JOB_QUEUE ? jobs->status[seq % B2L_JOB_QUEUE] : 0;
-	out[2] = asyncJobs;
+	out[2] = !asyncJobs ? 0 : B2L_MALI_QUEUES | (b2l_fb_ahead(proc_selfpid()) ? B2L_MALI_AHEAD : 0);
 	IOLockUnlock(queueLock);
 }
 
-/* Every chain queued until now done: before memory a chain may use goes away. */
+/* Every chain queued until now done, or until `upTo` when the client says which is the last one to use it: before
+ * memory a chain may use goes away. (A client that is wrong has its own chain end with a fault: the object leaves the
+ * GPU's tables between two chains, before its pages are free.) */
 void
-B2LMali::jobDrain()
+B2LMali::jobDrain(uint64_t upTo)
 {
 	if (!asyncJobs) {
 		return;
 	}
 	IOLockLock(queueLock);
-	const uint64_t last = queuedSeq;
+	const uint64_t last = upTo < queuedSeq ? upTo : queuedSeq;
 	const bool busy = doneSeq < last;
 	if (busy) {
 		queueDrains++;
@@ -3536,7 +3624,7 @@ IOReturn
 B2LMaliUserClient::clientClose(void)
 {
 	if (opened) {
-		owner->jobDrain();
+		owner->jobDrain(UINT64_MAX);
 	}
 	owner->lockRuntime();
 	/* Round 137: closed for good. A call of another thread still on its way opened the client again, and nobody
@@ -3881,6 +3969,32 @@ b2l_mali_queue_idle(uint64_t milliseconds, uint64_t *waitedNS)
 	return mali == NULL || mali->queueIdle(milliseconds, waitedNS);
 }
 
+/* Round 148 (b2l_ahead.h): for the framebuffer. */
+extern "C" uint64_t
+b2l_mali_drawn_chain(void)
+{
+	B2LMali *mali = gB2LMaliPresent;
+	return mali != NULL ? mali->drawnChain() : 0;
+}
+
+extern "C" bool
+b2l_mali_chain_done(uint64_t seq, uint64_t milliseconds)
+{
+	B2LMali *mali = gB2LMaliPresent;
+	return mali == NULL || mali->chainDone(seq, milliseconds);
+}
+
+extern "C" void
+b2l_mali_picture_due(uint64_t seq, bool due)
+{
+	B2LMali *mali = gB2LMaliPresent;
+	if (mali != NULL && due) {
+		mali->presentIsDue(seq);
+	} else if (mali != NULL) {
+		mali->presentIsOver(seq);
+	}
+}
+
 extern "C" int
 b2l_mali_present_scaled(uint32_t source_id, uint32_t panel_id, uint32_t width, uint32_t height, uint64_t *gpu_ns)
 {
@@ -3948,7 +4062,7 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		return owner->jobQueue(args->scalarInput[0], args->scalarInput[1], &args->scalarOutput[0]);
 	}
 	if (selector == kB2LMaliBoFree) {
-		owner->jobDrain();
+		owner->jobDrain(args->scalarInputCount == 2 ? args->scalarInput[1] : UINT64_MAX);
 	}
 	IOBufferMemoryDescriptor *made = NULL;
 	if (selector == kB2LMaliBoCreate && args->scalarInputCount == 2 && clientType == B2L_MALI_CLIENT_BO) {
@@ -4047,7 +4161,8 @@ B2LMaliUserClient::externalMethodLocked(uint32_t selector, IOExternalMethodArgum
 		}
 		break;
 	case kB2LMaliBoFree:
-		ret = args->scalarInputCount == 1 ? owner->boFree(this, args->scalarInput[0]) : kIOReturnBadArgument;
+		ret = args->scalarInputCount == 1 || args->scalarInputCount == 2 ? owner->boFree(this, args->scalarInput[0]) :
+		    kIOReturnBadArgument;
 		break;
 	case kB2LMaliBoImport:
 		if (args->scalarInputCount == 1 && args->scalarOutputCount == 8) {

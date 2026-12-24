@@ -38,20 +38,25 @@ tests() {
       load[least] += cost
       if (least == p[1]) print line
     }' <<'TESTS'
-python3 tests/test_camera_driver.py #90
-python3 tests/test_mfc_session.py #80
-python3 tests/test_wifi_gen1.py #80
-python3 tests/test_ufs_queue.py 1 #60
-python3 tests/test_ufs_queue.py 2 #60
-python3 tests/test_ufs_queue.py 3 #60
-python3 tests/test_mfc_driver.py #50
-python3 tests/test_apfs_volume.py #45
-python3 tests/test_apfs_rw.py #45
-python3 tests/test_shub.py #40
-python3 tests/test_gnss_pipe.py #40
+python3 tests/test_ufs_queue.py 1 #290
+python3 tests/test_ufs_queue.py 2 #290
+python3 tests/test_ufs_queue.py 3 #290
+python3 tests/test_camera_driver.py #255
+python3 tests/test_wifi_gen1.py #190
+python3 tests/test_mfc_session.py #140
+python3 tests/test_apfs_rw.py #140
+python3 tests/test_mfc_driver.py #135
+python3 tests/test_apfs_volume.py #133
+python3 tests/test_shub.py #112
+python3 tests/test_gnss_pipe.py #111
+python3 tests/test_h264_check.py #62
+python3 tests/test_haptic.py #32
 bash scripts/test-native-cache.sh #20
-python3 tests/test_camera_transfer.py #20
-python3 tests/test_haptic.py #10
+python3 tests/test_kbd_library.py #18
+python3 tests/test_camera_transfer.py #15
+python3 tests/test-input-poll.py #13
+python3 tests/test_turn.py #11
+python3 tests/test_fb_timing.py #10
 python3 tests/test_wifi_diagnostics.py
 python3 tests/test-native-cache-workers.py
 python3 tests/test_native_cache_interactive.py
@@ -83,7 +88,6 @@ python3 tests/test_usb_gadget.py
 python3 tests/test_wifi_erom.py
 python3 tests/test_wifi_crypto.py
 python3 tests/test_boot_payload.py
-python3 tests/test_fb_timing.py
 python3 tests/test_platform_uuid.py
 python3 tests/test_battery_model.py
 python3 tests/test_thermistor.py
@@ -91,7 +95,6 @@ python3 tests/test_gpu_bench.py
 python3 tests/test_haptics_announce.py
 python3 tests/test_torch_model.py
 python3 tests/test_power.py
-python3 tests/test-input-poll.py
 python3 tests/test-input-transfer.py
 python3 tests/test_exec_gpu_ui.py
 python3 tests/test_exec_devices.py
@@ -101,9 +104,7 @@ python3 tests/test_bt_site.py
 python3 tests/test_bt_h4.py
 python3 tests/test_vtenc.py
 python3 tests/test_vtenc_car.py
-python3 tests/test_h264_check.py
 python3 tests/test_hid_report.py
-python3 tests/test_kbd_library.py
 python3 tests/test_swift_clock.py
 python3 tests/test_acpm.py
 python3 tests/test-input-init.py
@@ -126,7 +127,6 @@ python3 tests/test_miss.py
 python3 tests/test_ycc.py
 python3 tests/test_pass_clock.py
 python3 tests/test_written.py
-python3 tests/test_turn.py
 python3 tests/test_surface_at.py
 python3 tests/test_const_table.py
 python3 tests/test_air_uses.py
@@ -190,6 +190,7 @@ python3 tests/test_camera_af.py
 python3 tests/test_camera_ae.py
 python3 tests/test_metal_objects.py
 python3 tests/test_metal_wait.py
+python3 tests/test_metal_left.py
 python3 tests/test_shared_buffer.py
 python3 tests/test_air_lod.py
 python3 tests/test_mic.py
@@ -198,6 +199,7 @@ bash scripts/test-ufs-transport.sh
 python3 tests/test_mali_chain.py
 python3 tests/test_pass_again.py
 python3 tests/test_behind.py
+python3 tests/test_ahead.py
 TESTS
 }
 case "${TEST_PART:-}" in

@@ -28,6 +28,8 @@ static void span_check(uintptr_t row,size_t a,size_t b,size_t n){
 #include "b2l_flip.h"
 #include "b2l_answer.h"
 #include "b2l_behind.h"
+#include "b2l_ahead.h"
+struct b2l_fb_picture{uint64_t from,chains;};
 /* no lock: how the screen answers a finger is not looked at here (tests/test_fb_timing.py does) */
 struct IOSimpleLock;
 static IOSimpleLock *b2l_fb_answer_lock;
@@ -87,10 +89,11 @@ class AppleCLCD {
  uint32_t fPerfSwaps=0,fPerfCopies=0,fPerfFull=0,fPerfReports=0,fPerfWaits=0,fCopyLogs=0;
  uint64_t fPerfPixels=0,fPerfTicks=0,fPerfMaxTicks=0,fPerfWritten=0,fPerfWaitTicks=0;
  struct Layer { B2LSurface *s; int32_t sx, sy, dx, dy, w, h; };
- struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; };
+ struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; uint64_t chain; b2l_fb_picture begun; };
  Job fJob{};bool fBusy=false;thread_call_t fCopyCall=nullptr;uint8_t *fShadow=nullptr;bool fShadowValid=false;
  void swap(const uint8_t*);void waitIdle(void);void runCopy(void);
  /* Nor does a thread draw behind it: tests/test_behind.py. */
+ void aheadWait(const Job*){__builtin_trap();}     /* the GPU is never still at it: tests/test_behind.py */
  bool fBehindOn=false,fBehindJob=false;uint32_t fJobSwap=0,fBehindWaits=0;uint64_t fBehindWaitTicks=0;
  static void copyWorker(thread_call_param_t owner, thread_call_param_t unused);
  /* Scanout is off in this harness: every frame takes the copy path under test. */
@@ -106,6 +109,8 @@ class AppleCLCD {
 static void b2l_surface_cpu_access(B2LSurface*){}
 static uint32_t b2l_surface_current_seed(B2LSurface*){return 0;}
 static bool b2l_mali_present_scaled(uint32_t,uint32_t,uint32_t,uint32_t,uint64_t*){return false;}
+static uint64_t b2l_mali_drawn_chain(){return 0;}
+static void b2l_mali_picture_due(uint64_t,bool){__builtin_trap();}
 static AppleCLCD *the_fb;
 static void run_worker(){if(pending_owner){pending_owner=nullptr;AppleCLCD::copyWorker(the_fb,nullptr);}}
 ''' + get.replace('__asm__ volatile("dsb sy":::"memory");','/* host: no ARM barrier */') + r'''
