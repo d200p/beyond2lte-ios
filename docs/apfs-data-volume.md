@@ -105,3 +105,26 @@ changed through `mmap` are promised no room.
 
 `tests/test_apfs_rw.py` also runs programs at random, on a volume that is often full, with the power cut at any write;
 after each cut the volume is mounted again, read, and every block accounted for.
+
+## Round 149: every page written again, for ever
+
+Boot 157 wrote 400 GB to the flash in 3.6 hours, at 28 MB a second and never less, with the display off too. The boots before the
+move (HFS+) had written about 1 GB each; every one since then between 6 and 60, by its length. Each commit, one in five to ten
+seconds, wrote the same 230 to 290 MB, a little more as the day went on: all that had been written since the start and was still in
+memory.
+
+A commit first asks every file for its modified pages (`rw_push_cb`, `ubc_msync`). XNU finds a page's "modified" mark, takes it off,
+and has the page written; a mark that is there again when the write is over is a change made meanwhile, and the page is written once
+more (`vm_object_upl_request`; the end of the write leaves the mark alone, on purpose). And a page that the kernel maps for itself
+*writable* gets the mark at once, because no fault would tell of a later change (`pmap_construct_pte`). `b2l_strategy_now` has no DMA to
+the pages themselves: it maps them, and copies. It mapped them all with `buf_map_range`, which is writable. So the act of writing a
+page out marked it as one to be written.
+
+Pages on their way out are now mapped to be read (`buf_map_range_with_prot`); what comes in still needs to be written. An iPhone's driver
+never maps the pages at all, so nothing in XNU says that it matters.
+
+On HFS+ it did less harm, because nothing asks every file every few seconds, but a page that had been written once was written again
+when its memory was wanted.
+
+`tests/test_ufs_shared_pages.py` keeps the mark in its model of the pages and must find the old code out. On the phone: the `MB` written in
+`B2L UFS PERF`, which should stand almost still in the dark.

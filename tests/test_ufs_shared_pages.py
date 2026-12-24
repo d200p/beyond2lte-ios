@@ -7,6 +7,10 @@ list: it can be mapped once at a time, a second mapping is refused, a range is m
 and the pages of a transaction are given back as soon as its last request is over. Pages given back while they are
 mapped stop the kernel (boot 144, pmap_assert_free).
 
+And a page's "modified" mark: taken off before the page is written, set by any mapping that may write.  One that is
+there when the write is over makes the page one to be written again, at every turn of the file system's (boot 157:
+400 GB).
+
 Who waits here sleeps.  Until round 143 it asked again and again for the processor (sched_yield), and beside a
 compilation on a machine with few of them each of those turns was somebody else's: 4 seconds became 28, then more than
 the minute it was given.
@@ -45,6 +49,10 @@ typedef char *memory_t;
 #define caddr_t memory_t
 #define B_READ 1
 #define B_ASYNC 2
+#undef VM_PROT_READ
+#undef VM_PROT_WRITE
+#define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
 #define PAGE 16384u
 #define PAGES 64u
 #define BLOCK 4096u
@@ -57,7 +65,7 @@ struct pages {                          /* the list of pages many requests share
 	struct buf *owner;              /* the request whose thread has the mapping to itself */
 	uint32_t from, bytes;           /* what is mapped */
 	uint8_t *data;
-	uint8_t gone[PAGES];
+	uint8_t gone[PAGES], modified[PAGES];
 };
 struct transaction { struct pages *pages; uint32_t from, bytes; int left; };
 struct buf {
@@ -115,9 +123,10 @@ buf_unmap(struct buf *b)
 }
 
 __unused static int
-buf_map_range(struct buf *b, caddr_t *out)
+buf_map_range_with_prot(struct buf *b, caddr_t *out, int prot)
 {
 	struct pages *p = b->pages;
+	assert((prot & VM_PROT_READ) && ((prot & VM_PROT_WRITE) || !(b->flags & B_READ)));
 	pthread_mutex_lock(&p->lock);
 	while (p->owner) {
 		assert(p->owner != b);
@@ -129,6 +138,9 @@ buf_map_range(struct buf *b, caddr_t *out)
 	const int error = enter(p, b->offset, b->count);
 	if (error) {
 		p->owner = NULL;
+	}
+	for (uint32_t i = p->from / PAGE; !error && (prot & VM_PROT_WRITE) && i < (p->from + p->bytes) / PAGE; i++) {
+		p->modified[i] = 1;
 	}
 	pthread_mutex_unlock(&p->lock);
 	*out = error ? NULL : (caddr_t)(p->data + b->offset);
@@ -271,6 +283,7 @@ one_list(int write, uint64_t disk)
 	}
 	for (unsigned i = 0; i < PAGES; i++) {
 		assert(p.gone[i]);
+		assert(!write || !p.modified[i]);       /* (what went out is not one to be written again) */
 	}
 	assert(!p.mapped && !p.owner);
 	free(p.data);
@@ -344,10 +357,18 @@ def main():
         assert good.returncode == 0, good.returncode
         # The code of boot 144, which maps the whole list: this model must see what the phone saw.
         old = program()
-        for new, was in (("buf_map_range(bp, &data)", "buf_map(bp, &data)"), ("buf_unmap_range(bp)", "buf_unmap(bp)")):
+        for new, was in (("buf_map_range_with_prot(bp, &data,\n\t\t    write ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE)",
+                          "buf_map(bp, &data)"),
+                          ("buf_unmap_range(bp)", "buf_unmap(bp)")):
             assert old.count(new) == 1, new
             old = old.replace(new, was)
         assert build_and_run(old, folder, "whole").returncode != 0, "the mapping of the whole list was not noticed"
+        # The code until round 149, which maps every page writable.
+        old = program()
+        assert old.count("write ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE") == 1
+        old = old.replace("write ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE", "VM_PROT_READ | VM_PROT_WRITE")
+        bad = build_and_run(old, folder, "marked")
+        assert bad.returncode != 0 and "modified" in bad.stdout + bad.stderr, "pages marked while they are written were not noticed"
 
 
 if __name__ == "__main__":

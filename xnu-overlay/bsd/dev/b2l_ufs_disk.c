@@ -156,9 +156,11 @@ b2l_strategy_now(struct buf *bp)
 	} else {
 		const uint32_t sector = v->sector_size;
 		uint64_t block = (uint64_t)buf_blkno(bp);
+		const int write = !(buf_flags(bp) & B_READ);
 		if (block > UINT64_MAX / sector) {
 			error = EINVAL;
-		} else if ((error = buf_map_range(bp, &data)) == 0) {
+		} else if ((error = buf_map_range_with_prot(bp, &data,
+		    write ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE)) == 0) {
 			/*
 			 * The range, not buf_map: the pieces of one long request share their list of pages (the UPL), and
 			 * XNU maps such a list once at a time. buf_map takes the whole list: with two threads on two of its
@@ -166,8 +168,15 @@ b2l_strategy_now(struct buf *bp)
 			 * while the first thread still has them mapped (boot 144: a panic in pmap_assert_free as launchd
 			 * started). buf_map_range maps this piece's pages alone, and a second thread waits for its turn. The
 			 * same thread must undo it, before buf_biodone gives the pages back.
+			 *
+			 * Round 149: pages on their way out are mapped to be read, no more. XNU takes a page's "modified"
+			 * mark off before it is written (vm_object_upl_request) and leaves what it finds afterwards, which is
+			 * how it knows of a change made meanwhile; and a page the kernel maps writable is marked modified there
+			 * and then (pmap_construct_pte: nothing would tell it later). So every page written was one to be
+			 * written, again, for as long as it was in memory: 28 MB a second for hours, 400 GB in boot 157
+			 * (docs/apfs-data-volume.md).
 			 */
-			error = b2l_view_io(v, block * sector, count, !(buf_flags(bp) & B_READ), data, &done);
+			error = b2l_view_io(v, block * sector, count, write, data, &done);
 			(void)buf_unmap_range(bp);
 		}
 	}

@@ -59,6 +59,10 @@ def main():
 #define minor(x) ((unsigned)(x) & 0xffffU)
 #define makedev(m,n) ((dev_t)(((unsigned)(m)<<16)|(n)))
 #define B_READ 1
+#undef VM_PROT_READ
+#undef VM_PROT_WRITE
+#define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
 #define B_ASYNC 2
 #define DKIOCGETBLOCKSIZE 1
 #define DKIOCGETPHYSICALBLOCKSIZE 2
@@ -128,7 +132,8 @@ static int buf_flags(struct buf*b){return b->flags;}
 static int64_t buf_blkno(struct buf*b){return b->blkno;}
 static void buf_seterror(struct buf*b,int e){b->error=e;}
 static void buf_biodone(struct buf*b){assert(!b->completed);b->completed=1;}
-static int buf_map_range(struct buf*b,caddr_t*out){map_calls++;if(map_error)return map_error;b->mapped=1;*out=(void*)b->data;return 0;}
+/* (to be read when they go out: a page mapped writable is a modified one) */
+static int buf_map_range_with_prot(struct buf*b,caddr_t*out,int prot){map_calls++;assert(prot==(b->flags&B_READ?3:1));if(map_error)return map_error;b->mapped=1;*out=(void*)b->data;return 0;}
 static int buf_unmap_range(struct buf*b){assert(b->mapped&&!b->completed);b->mapped=0;return 0;}
 static int uio_rw(struct uio*u){return u->rw;}
 static int64_t uio_resid(struct uio*u){return u->resid;}
