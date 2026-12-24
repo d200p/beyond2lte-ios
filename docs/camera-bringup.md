@@ -321,3 +321,23 @@ To be seen on the phone: whether the two sensors start, which way up they are
 
 Tests: `test_camera_lenses.py`, `test_camera_app.py`, `test_camera_driver.py` (four
 cameras, one after another), `test_kbd_library.py` (the app's part, on a Mac).
+
+## Round 148: what the pictures look like
+
+There is no colour tuning of the S10's four sensors to be had, and until now that
+meant none: a sensor's red, green and blue overlap, so everything looked washed
+out, and the corners stayed as dark as the lens leaves them.
+
+- **Colours and corners** (`isp_general()`): the matrix that is typical of a phone's
+  sensor of these years, half of it in the dark, and corners raised 1.4 times, about
+  half of what such a lens loses. In the viewfinder too.
+- **Tones** (`isp_tone()`): where the exposure is held back for something bright, the
+  darks are raised by as much as that took from them; a little more contrast.
+- **Photographs** (`camera_still.h`): green along the edges and not across them, the
+  other two as differences from it, noise lessened by how much of it there should be,
+  broken sites put right, sharpened, scaled by a cubic. Beside a made-up scene that
+  is known at every point (`tests/test_camera_still.py`), the error in brightness is
+  half of what it was and in the colours a tenth.
+
+A photograph is still made of 2016x1512 sites: the sensors are read two by two.
+Their whole 12 megapixels need another mode, which has not been tried.

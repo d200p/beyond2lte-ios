@@ -78,7 +78,9 @@ struct isp {
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
 	struct isp_lsc  lsc;
-	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
+	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve (isp_tone()'s) */
+	float           srgb[4096];     /* that curve alone, 0 to 255 */
+	float           lift, toned;    /* how much the darks are raised, and in the table as it is (0: isp_init()'s) */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
 	uint32_t        unseen;         /* frames since then that did not have it */
@@ -98,6 +100,10 @@ struct isp {
 };
 
 void isp_init(struct isp *isp);
+/* the tone curve for the exposure as isp_ae() has it: each frame, after it */
+void isp_tone(struct isp *isp);
+/* a colour matrix and a lens shading for a sensor without a tuning of its own; gain: the frame's over the least */
+void isp_general(struct isp *isp, float gain);
 /*
  * How sharp the picture is in a part of the frame (fractions of it, x0 < x1, y0 < y1): the squares of
  * green's steps between neighbouring blocks of 4x4 cells, over green's level squared -- higher is sharper,
@@ -127,19 +133,13 @@ void isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f,
 void isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out, size_t stride,
     uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row);
 /*
- * Every pixel at the sensor's own size (f->width x f->height): the two colours a site does not have
- * from the same colour's sites around it (bilinear); rows from first_row to end_row (even), NV12.
- */
-/*
  * A photograph, width x height: every pixel of the sensor's part the picture shows (the zoom's, turned as the
- * moving pictures are) demosaiced as isp_render_full_nv12() does, and scaled to the picture between the
- * two nearest lines and pixels; rows from first_row to end_row (even), NV12.
+ * moving pictures are), its noise lessened, sharpened, and scaled to the picture (camera_still.h); rows from first_row to
+ * end_row (even), NV12.
  */
 void isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y,
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range);
-void isp_render_full_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
-    uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
 /*
  * Lens shading measured from a frame of a flat field (a white sheet held over the lens, evenly lit):
  * each colour's level at each grid point (a block's mean) over the brightest of its own; false if

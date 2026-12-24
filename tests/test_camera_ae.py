@@ -116,7 +116,7 @@ def main():
             (Path(d) / name).write_text(text, encoding="utf-8")
         source, exe = Path(d) / "t.c", Path(d) / "t"
         source.write_text(TEST, encoding="utf-8")
-        subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined", "-I", d,
+        subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined", "-I", d,
                         "-I", str(ROOT / "userspace/camera27"), str(source), "-o", str(exe)], check=True)
         print(subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip())
 

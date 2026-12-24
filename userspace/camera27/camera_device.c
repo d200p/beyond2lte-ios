@@ -1228,6 +1228,10 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 
 	uint32_t drawn = draw == pb ? pf : PF_420F;
 	struct render_job job = { isp, f, raw, draw, drawn, width, height, 32, strcmp(out->name, "StillImage") == 0 && drawn != PF_BGRA };
+
+	if (job.still) {
+		job.pieces = 12;        /* (each makes some of the sensor around its piece too: camera_still.h) */
+	}
 	uint64_t began = mach_absolute_time();
 
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
@@ -1388,9 +1392,8 @@ load_tuning(struct isp *isp, uint32_t sensor)
 		say("the %s's colour tuning from %s: %u colour matrices' lights, %u lens shadings'", names[sensor], path,
 		    isp->tuning->ccm.lights, isp->tuning->lsc.lights);
 	} else {
-		say("no colour tuning for the %s (%s): no colour matrix, no lens shading", names[sensor], path);
-		isp_set_ccm(isp, (const float[9]){ 1, 0, 0, 0, 1, 0, 0, 0, 1 });
-		isp->lsc.on = false;
+		say("no colour tuning for sensor %u: what is typical of a phone's instead", sensor);
+		isp->lsc.on = false;    /* (isp_general() at the next frame) */
 	}
 }
 
@@ -1706,6 +1709,9 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
+		if (isp.tuning == NULL) {
+			isp_general(&isp, f->gain_unity ? (float)f->gain / f->gain_unity : 1);
+		}
 		isp.zoom = s->zoom;
 		isp.lens_zoom = 0;
 		if (on_tele) {
@@ -1720,6 +1726,7 @@ worker(void *context)
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
+		isp_tone(&isp);
 		if (s->af_now) {
 			s->af_now = false;
 			af_command = s->af_command;

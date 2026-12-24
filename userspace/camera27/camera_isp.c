@@ -1,10 +1,10 @@
 /*
  * The cameras' frames made into pictures by the processor (see camera_isp.h): one pixel per 2x2
- * cell, the nearest cell for each pixel of the picture (previews), or every pixel by bilinear
- * demosaic (stills); per pixel, in this order: the black level off, lens shading (a grid of gains per
- * colour, when there is one), the white balance's and AE's gains, the colour matrix (identity until
- * one is set), sRGB's curve. Grey-world white balance; no noise reduction yet. The colour matrix and
- * the lens shading can come from the camera's own tuning (isp_load_tuning(), isp_tune()).
+ * cell, the nearest cell for each pixel of the picture (previews), or every pixel of the sensor
+ * (stills: camera_still.h); per pixel, in this order: the black level off, lens shading (a grid of gains per
+ * colour, when there is one), the white balance's and AE's gains, the colour matrix, the tone curve
+ * (isp_tone()). Grey-world white balance. The colour matrix and the lens shading come from the camera's own
+ * tuning (isp_load_tuning(), isp_tune()), or are what is typical of a phone's (isp_general()).
  */
 #include <fcntl.h>
 #include <math.h>
@@ -31,8 +31,76 @@ isp_init(struct isp *isp)
 		double v = i >= LUT_WHITE ? 1 : (double)i / LUT_WHITE;
 
 		v = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055;
+		isp->srgb[i] = (float)(v * 255);
 		isp->gamma[i] = (uint8_t)(v * 255 + 0.5);
 	}
+	isp->lift = 1;
+}
+
+/*
+ * The tone curve: sRGB's, with two things a plain one has not.
+ *
+ * Where something bright is in the picture the exposure is held back so that it does not turn white (isp_ae()), and all the rest
+ * comes out dark: the darks and the middle are raised by as much as was held back, the lights drawn together, white stays white
+ * (v L / (1 + (L - 1) v)). And a little more contrast around the middle, as a print has: a straight curve looks flat.
+ * A little of the way at a time, so that it is not seen to happen.
+ */
+#define TONE_CONTRAST   0.2f
+void
+isp_tone(struct isp *isp)
+{
+	float want = isp->held > 0 ? (float)(1 / isp->held) : 1, lift;
+
+	want = want < 1 ? 1 : want > 1.8f ? 1.8f : want;
+	isp->lift += (want - isp->lift) * (isp->toned > 0 ? 0.1f : 1);
+	lift = isp->lift;
+	if (isp->toned > 0 && lift - isp->toned < 0.01f && isp->toned - lift < 0.01f) {
+		return;
+	}
+	isp->toned = lift;
+	for (int i = 0; i < 4096; i++) {
+		const float v = i >= LUT_WHITE ? 1 : (float)i / LUT_WHITE, at = v * lift / (1 + (lift - 1) * v) * LUT_WHITE;
+		const int n = at >= LUT_WHITE ? LUT_WHITE - 1 : (int)at;
+		const float t = (isp->srgb[n] + (isp->srgb[n + 1] - isp->srgb[n]) * (at - n)) / 255;
+
+		isp->gamma[i] = (uint8_t)((t + TONE_CONTRAST * (t * t * (3 - 2 * t) - t)) * 255 + 0.5f);
+	}
+}
+
+/*
+ * For a sensor whose own tuning there is none of (round 148: all four of the S10's). Until now that meant none at all: colours
+ * as the sensor sees them, whose red, green and blue overlap -- everything looked washed out -- and corners as dark as
+ * the lens leaves them.
+ *
+ * The matrix is the one that turns the colours of a phone's sensor of these years, in daylight, into sRGB's; between two such
+ * sensors it differs by less than either does from none. It makes the noise larger, so in the dark there is less of it. The
+ * corners get 1.4 times the middle, about half of what such a lens loses there: too little rather than too much, which would
+ * show as a bright frame. Greys stay grey in both.
+ */
+void
+isp_general(struct isp *isp, float gain)
+{
+	static const float typical[9] = { 1.45f, -0.27f, -0.18f, -0.20f, 1.44f, -0.24f, -0.01f, -0.45f, 1.46f };
+	const float some = gain <= 4 ? 1 : gain >= 16 ? 0.5f : 1 - 0.5f * (gain - 4) / 12;
+
+	for (int i = 0; i < 9; i++) {
+		isp->ccm[i / 3][i % 3] = (i % 4 == 0 ? 1 - some : 0) + some * typical[i];
+	}
+	if (isp->lsc.on) {
+		return;
+	}
+	for (int y = 0; y < LSC_H; y++) {
+		for (int x = 0; x < LSC_W; x++) {
+			const float dx = (x - (LSC_W - 1) / 2.0f) / ((LSC_W - 1) / 2.0f), dy = (y - (LSC_H - 1) / 2.0f) / ((LSC_H - 1) / 2.0f);
+			/* the corner is 1 from the middle; the sensor is 4 by 3 */
+			const float r2 = dx * dx * 0.64f + dy * dy * 0.36f;
+
+			for (int c = 0; c < 3; c++) {
+				isp->lsc.gain[c][y][x] = 1 + 0.4f * r2;
+			}
+		}
+	}
+	isp->lsc.on = true;
 }
 
 /* where red and blue are in a cell (0 top left, 1 top right, 2 bottom left, 3 bottom right) */
@@ -1038,7 +1106,7 @@ isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f, cons
 	}
 }
 
-/* ---- every pixel: bilinear demosaic -------------------------------------------------------------------- */
+/* ---- every pixel: photographs --------------------------------------------------------------------------- */
 
 /* the colour of each site of a 2x2 cell (0 R, 1 G, 2 B), position y * 2 + x */
 static void
@@ -1069,181 +1137,7 @@ unpack_line(const struct hakios_camera_frame *f, const uint8_t *raw, int y, int 
 	}
 }
 
-/* one line (y) at full size as 8-bit R, G, B, from the lines y - 1, y, y + 1 (l[0..2]) */
-static void
-full_line(const struct isp *isp, const struct hakios_camera_frame *f, const int *const l[3], uint32_t y, const int colour[4],
-    const struct pipe *p, uint8_t *rgb)
-{
-	int w = (int)f->width;
-	float v_pos = f->height > 1 ? (float)y / (f->height - 1) : 0, gains[3] = { 1, 1, 1 };
-
-	for (int x = 0; x < w; x++) {
-		float sum[3] = { 0, 0, 0 };
-		int n[3] = { 0, 0, 0 };
-
-		/* each colour: its own value where the site has it, else the mean of its sites in the 3x3 around */
-		for (int dy = -1; dy <= 1; dy++) {
-			const int *line = l[dy + 1];
-			int yy = (int)y + dy;
-
-			yy = yy < 0 ? 0 : yy >= (int)f->height ? (int)f->height - 1 : yy;
-			for (int dx = -1; dx <= 1; dx++) {
-				int xx = x + dx < 0 ? 0 : x + dx >= w ? w - 1 : x + dx;
-				int c = colour[(yy & 1) * 2 + (xx & 1)];
-
-				if (dx == 0 && dy == 0) {
-					sum[c] = (float)line[xx] * 64;          /* (its own value wins over the neighbours') */
-					n[c] = 64;
-				} else if (n[c] < 64) {
-					sum[c] += (float)line[xx];
-					n[c]++;
-				}
-			}
-		}
-		if (isp->lsc.on) {
-			lsc_at(isp, w > 1 ? (float)x / (w - 1) : 0, v_pos, gains);
-		}
-		pixel(isp, p, sum[0] / (n[0] ? n[0] : 1) * gains[0], sum[1] / (n[1] ? n[1] : 1) * gains[1],
-		    sum[2] / (n[2] ? n[2] : 1) * gains[2], rgb + 3 * x);
-	}
-}
-
-void
-isp_render_full_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
-    uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range)
-{
-	uint32_t width = f->width;
-	int colour[4];
-	struct pipe p;
-	static __thread int *lines[4];
-	static __thread uint8_t *rgb[2];
-	static __thread uint32_t have;
-
-	if (width > have) {
-		for (int i = 0; i < 4; i++) {
-			free(lines[i]);
-			lines[i] = malloc(sizeof(int) * width);
-		}
-		for (int i = 0; i < 2; i++) {
-			free(rgb[i]);
-			rgb[i] = malloc(3 * (size_t)width);
-		}
-		have = width;
-	}
-	cfa(f->bayer, colour);
-	pipe_init(isp, &p);
-	for (uint32_t row = first_row & ~1u; row < end_row && row < f->height; row += 2) {
-		for (int i = 0; i < 4; i++) {
-			unpack_line(f, raw, (int)row - 1 + i, lines[i]);
-		}
-		const int *const above[3] = { lines[0], lines[1], lines[2] }, *const below[3] = { lines[1], lines[2], lines[3] };
-
-		bool second = row + 1 < f->height;
-
-		full_line(isp, f, above, row, colour, &p, rgb[0]);
-		full_line(isp, f, below, second ? row + 1 : row, colour, &p, rgb[1]);
-		nv12_pair(rgb[0], rgb[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
-	}
-}
-
-/* one line (y) of the sensor demosaiced, as 8-bit R, G, B (the unpacked lines around it in this thread's l) */
-static void
-demosaic_row(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint32_t row, const int colour[4],
-    const struct pipe *p, int *const l[3], uint8_t *rgb)
-{
-	for (int i = 0; i < 3; i++) {
-		unpack_line(f, raw, (int)row - 1 + i, l[i]);
-	}
-	full_line(isp, f, (const int *const *)l, row, colour, p, rgb);
-}
-
-void
-isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
-    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
-{
-	uint32_t x0, y0, cw, ch, fw = f->width;
-	int colour[4];
-	struct pipe p;
-	static __thread int *lines[3];
-	static __thread uint8_t *rows[2], *out[2];
-	static __thread uint32_t have_fw, have_width;
-	int32_t cached[2] = { -1, -1 };
-
-	if (fw > have_fw) {
-		for (int i = 0; i < 3; i++) {
-			free(lines[i]);
-			lines[i] = malloc(sizeof(int) * fw);
-		}
-		for (int i = 0; i < 2; i++) {
-			free(rows[i]);
-			rows[i] = malloc(3 * (size_t)fw);
-		}
-		have_fw = fw;
-	}
-	if (width > have_width) {
-		for (int i = 0; i < 2; i++) {
-			free(out[i]);
-			out[i] = malloc(3 * (size_t)width);
-		}
-		have_width = width;
-	}
-	if (lines[2] == NULL || rows[1] == NULL || out[1] == NULL) {
-		return;
-	}
-	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
-	cfa(f->bayer, colour);
-	pipe_init(isp, &p);
-	float sx_step = 2.0f * cw / width, sy_step = 2.0f * ch / height;
-
-	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
-		for (int k = 0; k < 2; k++) {
-			uint32_t r = row + k < height ? row + k : row, at = isp->turned ? height - 1 - r : r;
-			float sy = 2.0f * y0 + (at + 0.5f) * sy_step - 0.5f, ty;
-			uint32_t sy0 = sy < 0 ? 0 : (uint32_t)sy, sy1, slot[2];
-
-			sy0 = sy0 > f->height - 1 ? f->height - 1 : sy0;
-			sy1 = sy0 + 1 > f->height - 1 ? f->height - 1 : sy0 + 1;
-			ty = sy < (float)sy0 ? 0 : sy - sy0;
-			/* the two lines of the sensor it is between, demosaiced (kept from the line before where they are the same) */
-			for (int n = 0; n < 2; n++) {
-				uint32_t want = n ? sy1 : sy0;
-
-				if (cached[0] == (int32_t)want || cached[1] == (int32_t)want) {
-					slot[n] = cached[0] == (int32_t)want ? 0 : 1;
-					continue;
-				}
-				/* (into the slot the other line does not need: sy0's for sy1, and sy1's kept for sy0) */
-				slot[n] = n == 1 ? slot[0] ^ 1 : cached[0] == (int32_t)sy1 ? 1 : 0;
-				demosaic_row(isp, f, raw, want, colour, &p, lines, rows[slot[n]]);
-				cached[slot[n]] = (int32_t)want;
-			}
-			const uint8_t *a = rows[slot[0]], *b = rows[slot[1]];
-			uint8_t *o = out[k];
-
-			for (uint32_t x = 0; x < width; x++) {
-				float sx = 2.0f * x0 + (x + 0.5f) * sx_step - 0.5f, tx;
-				uint32_t sx0 = sx < 0 ? 0 : (uint32_t)sx, sx1;
-
-				sx0 = sx0 > fw - 1 ? fw - 1 : sx0;
-				sx1 = sx0 + 1 > fw - 1 ? fw - 1 : sx0 + 1;
-				tx = sx < (float)sx0 ? 0 : sx - sx0;
-				uint8_t *px = o + 3 * (isp->turned ? width - 1 - x : x);
-
-				for (int c = 0; c < 3; c++) {
-					float top = a[3 * sx0 + c] + tx * (a[3 * sx1 + c] - a[3 * sx0 + c]);
-					float bottom = b[3 * sx0 + c] + tx * (b[3 * sx1 + c] - b[3 * sx0 + c]);
-
-					px[c] = (uint8_t)(top + ty * (bottom - top) + 0.5f);
-				}
-			}
-		}
-		bool second = row + 1 < height;
-
-		nv12_pair(out[0], out[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
-	}
-}
+#include "camera_still.h"
 
 /* ---- lens shading from a flat field --------------------------------------------------------------------- */
 

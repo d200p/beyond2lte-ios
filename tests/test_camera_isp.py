@@ -193,6 +193,6 @@ if __name__ == "__main__":
             (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
             (tmp / "fake" / name).write_text(text)
         (tmp / "t.c").write_text(TEST)
-        subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
+        subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
                         "-I", str(ROOT / "userspace/camera27"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
         subprocess.run([str(tmp / "t")], check=True)
