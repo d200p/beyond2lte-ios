@@ -59,6 +59,7 @@
 #include "camera/b2l_cam_slot.h"
 #include "mfc/b2l_mfc.h"
 #include "mfc/b2l_mfc_mark.h"
+#include "b2l_try.h"
 #include "mfc/b2l_sysmmu.h"
 #undef bits                      /* kern/bits.h's, should a header bring it: this file has its own */
 
@@ -220,13 +221,72 @@ static struct b2l_cam_exposure last_exposure[B2L_CAM_COUNT];    /* where a strea
 static bool broken;                             /* the DMA did not stop: its memory is kept, and no camera until the next boot */
 static volatile bool halting;                   /* the phone goes off: no sleeping, no waiting for others */
 
+/*
+ * Round 149: the processor's own I2C controllers of the wide, the ultra-wide and the front camera (HSI2C, n 0 to 2). By hand the
+ * wide one's registers took 874 ms (boot 157), the greater part of what opening the camera takes, with a processor at it all
+ * along. Fed from the 26 MHz crystal, which always runs: at 1 MHz's settings that gives 867 kHz, and no other clock is touched.
+ * The registers are Samsung's i2c-exynos5.c, the clocks its cal-if tables; facts, no line of theirs.
+ */
+#define HARD_BUSES              3u
+#define CMU_PERIC1_PA           0x10800000ull
+#define HARD_PA(n)              (0x10860000ull + 0x10000ull * (n))
+#define HARD_USER(n)            (0x0120 + 0x20 * (n))   /* bit 4: CMU_TOP's clock rather than the crystal's; bit 7: busy */
+#define HARD_DIV(n)             (0x1800 + 4 * (n))      /* [3:0] less one; bit 16: busy */
+#define HARD_RESET_GATE(n)      (0x2008 + 4 * (n))
+#define HARD_BIT_GATE(n)        (0x2034 + 8 * (n))
+#define HARD_BUS_GATE(n)        (0x2038 + 8 * (n))
+#define HARD_QCH(n)             (0x3014 + 4 * (n))
+#define HARD_MARK_PATH          "/usr/local/lib/.b2l-camera-bus"
+#define I2C_CTL                 0x00
+#define  I2C_MASTER             (1u << 3)
+#define  I2C_RECEIVES           (1u << 6)
+#define  I2C_SENDS              (1u << 7)
+#define  I2C_RESET              (1u << 31)
+#define I2C_FIFO_CTL            0x04
+#define I2C_TRAILING            0x08
+#define I2C_INT_ENABLE          0x20    /* (the line to the processor is not taken: these only show in the status) */
+#define I2C_INT_STATUS          0x24
+#define  I2C_DONE               (1u << 7)
+#define  I2C_WRONG              (0xfu << 8)     /* nobody answered, the bus lost, a time gone by */
+#define I2C_FIFO_STATUS         0x30
+#define  I2C_IN_EMPTY           (1u << 24)
+#define  I2C_OUT_EMPTY          (1u << 8)
+#define  I2C_OUT_FULL           (1u << 7)
+#define I2C_OUT                 0x34
+#define I2C_IN                  0x38
+#define I2C_CONF                0x40
+#define  I2C_AUTO               (1u << 31)
+#define I2C_AUTO_CONF           0x44
+#define  I2C_READ               (1u << 16)
+#define  I2C_STOP               (1u << 17)
+#define  I2C_RUN                (1u << 31)
+#define I2C_TIMEOUT             0x48
+#define I2C_STATE               0x50
+#define  I2C_BUSY               (1u << 17)
+#define I2C_FS1                 0x60
+#define I2C_FS2                 0x64
+#define I2C_FS3                 0x68
+#define I2C_ADDRESS             0x70
+#define I2C_USI                 0xc4
+#define HARD_FS_DIV             1u              /* 26 MHz / (1 MHz * 15): a bit is 15 * (1 + 1) clocks */
+#define HARD_FS_HIGH            0xe0u           /* 4 * 26 / (2 * 10) = 5 zeros from the right */
+#define HARD_FS_START           0xf0u           /* one less */
+#define HARD_MOST               62u             /* bytes of a message: they fit in the controller whole, whatever takes the processor away */
+#define HARD_BYTE_NS            11000u
+#define HARD_SLACK_NS           2000000u        /* a sensor may hold the clock */
+
 /* two lines of a bus, driven by their pins: an input is high, by the board's resistor; an output is low */
 struct wires {
 	vm_offset_t block;
 	uint8_t bank[2], pin[2];                /* 0 the clock, 1 the data */
 	uint16_t ns;                            /* a rest: a third of a clock */
 	bool stuck;
+	vm_offset_t hard;                       /* round 149: the controller that drives them instead; 0: by hand */
 };
+
+static vm_offset_t cmu_peric1, hard_blocks[HARD_BUSES];
+static bool hard_looked, hard_there, hard_never_rests;
+static bool hard_bad[HARD_BUSES];               /* it did not do what the pins by hand then did: by hand for the rest of the boot */
 
 static struct {
 	const struct b2l_cam_sensor *s;         /* NULL: nothing is on */
@@ -239,6 +299,8 @@ static struct {
 	uint8_t buck_volts_was;
 	bool sensor_clock;
 	uint32_t sensor_clock_was[4];
+	bool hard_on;
+	uint32_t hard_was[6];
 	uint32_t top_gate_was, top_mux_was, top_div_was, user_was, qch_was[4], input_was, dma_top_was[4];
 	/* the stream */
 	struct b2l_cam_exposures exposures;
@@ -492,12 +554,86 @@ bus_end(struct wires *w, bool ok)
 	return w->stuck ? BUS_HELD : ok ? BUS_OK : BUS_NO_ANSWER;
 }
 
+/* the controller from its reset, as the stock driver sets it */
+static void
+hard_begin(vm_offset_t h)
+{
+	bits(h, I2C_CTL, I2C_RESET, I2C_RESET);
+	bits(h, I2C_CTL, I2C_RESET, 0);
+	bits(h, I2C_FS3, 0xffu << 16, HARD_FS_DIV << 16);
+	bits(h, I2C_FS2, 0xffu, HARD_FS_HIGH);
+	bits(h, I2C_FS1, 0xffu << 16, HARD_FS_START << 16);
+	wr(h, I2C_CTL, I2C_MASTER);
+	wr(h, I2C_TRAILING, 0xffffff);
+	bits(h, I2C_CONF, I2C_AUTO, I2C_AUTO);
+	bits(h, I2C_TIMEOUT, 1u << 31, 0);
+	wr(h, I2C_FIFO_CTL, 3u | 8u << 4 | 8u << 16);
+	wr(h, I2C_INT_ENABLE, I2C_DONE | I2C_WRONG);
+}
+
+/* one way of a message, at most HARD_MOST bytes */
+static int
+hard_way(vm_offset_t h, uint8_t address, const uint8_t *out, uint8_t *in, unsigned bytes, bool last)
+{
+	const uint64_t most = (uint64_t)(bytes + 1) * HARD_BYTE_NS + HARD_SLACK_NS;
+	uint64_t until = now_ns() + most;
+	const uint32_t what = bytes | (in != NULL ? I2C_READ : 0) | (last ? I2C_STOP : 0);
+	unsigned at = 0;
+
+	wr(h, I2C_INT_STATUS, rd(h, I2C_INT_STATUS));
+	wr(h, I2C_ADDRESS, 7u << 24 | (uint32_t)address << 10);
+	wr(h, I2C_CTL, I2C_MASTER | (in != NULL ? I2C_RECEIVES : I2C_SENDS));
+	wr(h, I2C_AUTO_CONF, what);
+	wr(h, I2C_AUTO_CONF, what | I2C_RUN);
+	for (;;) {
+		/* (looked at before the state: a thread that slept meanwhile finds it done, not late) */
+		const bool late = now_ns() > until;
+		const uint32_t status = rd(h, I2C_INT_STATUS);
+		uint32_t fifo = rd(h, I2C_FIFO_STATUS);
+		const unsigned before = at;
+
+		while (at < bytes && (fifo & (in != NULL ? I2C_IN_EMPTY : I2C_OUT_FULL)) == 0) {
+			if (in != NULL) {
+				in[at++] = (uint8_t)rd(h, I2C_IN);
+			} else {
+				wr(h, I2C_OUT, out[at++]);
+			}
+			fifo = rd(h, I2C_FIFO_STATUS);
+		}
+		if ((status & I2C_WRONG) != 0) {
+			hard_begin(h);
+			return BUS_NO_ANSWER;
+		}
+		if (at == bytes && (status & I2C_DONE) != 0 && (in != NULL || (fifo & I2C_OUT_EMPTY) != 0)) {
+			break;
+		}
+		if (at != before) {
+			until = now_ns() + most;
+		} else if (late) {
+			hard_begin(h);
+			return BUS_HELD;
+		}
+		rest_ns(1000);
+	}
+	/* the stop condition itself; a controller whose bit says something else is waited for once */
+	for (unsigned i = 0; last && !hard_never_rests && (rd(h, I2C_STATE) & I2C_BUSY) != 0; i++) {
+		hard_never_rests = i == 100;
+		rest_ns(1000);
+	}
+	return BUS_OK;
+}
+
 /* one message: `out` written, then `in` read */
 static int
 bus_message(struct wires *w, uint8_t address, const uint8_t *out, unsigned outs, uint8_t *in, unsigned ins)
 {
 	bool ok;
 
+	if (w->hard != 0) {
+		const int answer = hard_way(w->hard, address, out, NULL, outs, ins == 0);
+
+		return answer != BUS_OK || ins == 0 ? answer : hard_way(w->hard, address, NULL, in, ins, true);
+	}
 	if (!bus_begin(w)) {
 		return BUS_HELD;
 	}
@@ -551,6 +687,47 @@ sensor_list(const struct b2l_cam_write list[B2L_CAM_WRITES_MOST])
 		}
 	}
 	return true;
+}
+
+/* many words to one place, or from it on. The controller is given as many at a time as it holds */
+static bool
+sensor_burst(const struct b2l_cam_op *op)
+{
+	struct wires *w = &cam.bus;
+	uint32_t i = 0;
+
+	if (w->hard != 0) {
+		uint8_t out[HARD_MOST];
+		bool ok = true;
+
+		while (ok && i < op->count && !halting) {
+			/* (0x6f12 is a window that moves by itself) */
+			const uint16_t reg = op->reg == 0x6f12 ? op->reg : (uint16_t)(op->reg + 2 * i);
+			unsigned bytes = 2;
+
+			out[0] = (uint8_t)(reg >> 8);
+			out[1] = (uint8_t)reg;
+			for (; i < op->count && bytes < HARD_MOST; i++, bytes += 2) {
+				const uint32_t word = op->data[3 * i + 1];
+
+				out[bytes] = (uint8_t)(word >> 8);
+				out[bytes + 1] = (uint8_t)word;
+			}
+			ok = bus_message(w, cam.s->address, out, bytes, NULL, 0) == BUS_OK;
+		}
+		return ok && i == op->count;
+	}
+	if (!bus_begin(w)) {
+		return false;
+	}
+	bool ok = bus_start(w) && bus_out(w, (uint8_t)(cam.s->address << 1)) && bus_out(w, (uint8_t)(op->reg >> 8)) && bus_out(w, (uint8_t)op->reg);
+
+	for (; ok && i < op->count; i++) {
+		const uint32_t word = op->data[3 * i + 1];
+
+		ok = !halting && bus_out(w, (uint8_t)(word >> 8)) && bus_out(w, (uint8_t)word);
+	}
+	return bus_end(w, ok) == BUS_OK;
 }
 
 /* the frames a sensor has sent since its stream began; 0xff: it sends none */
@@ -768,6 +945,111 @@ sensor_clock(bool on)
 		cam.sensor_clock = false;
 		pin_out(1, B2L_CAM_GPC1, pin, false);
 	}
+}
+
+/* ---- the processor's own I2C ---------------------------------------------------------------------------------------------------- */
+
+static uint32_t
+hard_clock_at(unsigned n, unsigned i)
+{
+	const uint32_t at[6] = { HARD_USER(n), HARD_DIV(n), HARD_RESET_GATE(n), HARD_BIT_GATE(n), HARD_BUS_GATE(n), HARD_QCH(n) };
+
+	return at[i];
+}
+
+static bool
+hard_clocks(unsigned n, uint32_t was[6])
+{
+	for (unsigned i = 0; i < 6; i++) {
+		was[i] = rd(cmu_peric1, hard_clock_at(n, i));
+	}
+	bits(cmu_peric1, HARD_USER(n), 1u << 4, 0);
+	bits(cmu_peric1, HARD_DIV(n), 0xf, 0);
+	bits(cmu_peric1, HARD_QCH(n), QCH_REQ, QCH_REQ);
+	bits(cmu_peric1, HARD_RESET_GATE(n), GATE_ON, GATE_ON);
+	bits(cmu_peric1, HARD_BIT_GATE(n), GATE_ON, GATE_ON);
+	bits(cmu_peric1, HARD_BUS_GATE(n), GATE_ON, GATE_ON);
+	return wait_bits(cmu_peric1, HARD_USER(n), 1u << 7, 0, 1000) && wait_bits(cmu_peric1, HARD_DIV(n), 1u << 16, 0, 1000);
+}
+
+static void
+hard_clocks_back(unsigned n, const uint32_t was[6])
+{
+	for (unsigned i = 6; i-- > 0;) {
+		wr(cmu_peric1, hard_clock_at(n, i), was[i]);
+	}
+}
+
+/*
+ * Once in a boot, before any camera's own mark: are they there, and do they take what they are told? Their registers have never
+ * been read on this phone, and a block without its clock stops it: a mark of their own, so that the cameras go on by hand then.
+ */
+static void
+hard_look(void)
+{
+	int wanted = 1;
+	uint32_t conf[HARD_BUSES] = { 0, 0, 0 };
+
+	if (hard_looked) {
+		return;
+	}
+	hard_looked = true;
+	PE_parse_boot_argn("b2l_camera_bus", &wanted, sizeof(wanted));
+	if (!wanted) {
+		return;
+	}
+	if (!b2l_try_begin(HARD_MARK_PATH)) {
+		say("TWO LOOKS AT THE BUS CONTROLLERS NEVER ENDED (%s): the buses are driven by hand\n", HARD_MARK_PATH);
+		return;
+	}
+	cmu_peric1 = ml_io_map(CMU_PERIC1_PA, 0x4000);
+	hard_there = cmu_peric1 != 0;
+	for (unsigned n = 0; n < HARD_BUSES; n++) {
+		uint32_t was[6];
+
+		hard_blocks[n] = ml_io_map(HARD_PA(n), 0x1000);
+		if (!hard_there || hard_blocks[n] == 0) {
+			hard_there = false;
+			break;
+		}
+		hard_bad[n] = !hard_clocks(n, was);
+		if (!hard_bad[n]) {
+			wr(hard_blocks[n], I2C_USI, 0);
+			hard_begin(hard_blocks[n]);
+			conf[n] = rd(hard_blocks[n], I2C_CONF);
+			hard_bad[n] = (conf[n] & I2C_AUTO) == 0 || (rd(hard_blocks[n], I2C_FS3) >> 16 & 0xff) != HARD_FS_DIV;
+		}
+		say("bus controller %u: clocks as found %08x %08x %08x %08x %08x %08x, set up as %08x: %s\n", n, was[0], was[1], was[2], was[3], was[4],
+		    was[5], conf[n], hard_bad[n] ? "NOT USED" : "used");
+		hard_clocks_back(n, was);
+	}
+	b2l_try_end(HARD_MARK_PATH);
+}
+
+/* the sensor's two lines to its controller, or back to where the hand finds them */
+static bool
+hard_bus(bool on)
+{
+	const struct b2l_cam_sensor *s = cam.s;
+	const unsigned n = s->scl / 2;
+
+	if (on && !cam.hard_on && hard_there && s->bus_block == 1 && s->bus_bank == B2L_CAM_GPC0 && n < HARD_BUSES && !hard_bad[n]) {
+		cam.hard_on = true;
+		if (hard_clocks(n, cam.hard_was)) {
+			wr(hard_blocks[n], I2C_USI, 0);
+			hard_begin(hard_blocks[n]);
+			b2l_pins_rmw((volatile uint32_t *)(pins[1] + s->bus_bank + PIN_CON), 0xffu << (4 * s->scl), 0x22u << (4 * s->scl));
+			cam.bus.hard = hard_blocks[n];
+			return true;
+		}
+	}
+	if (cam.hard_on) {
+		cam.bus.hard = 0;
+		b2l_pins_rmw((volatile uint32_t *)(pins[1] + s->bus_bank + PIN_CON), 0xffu << (4 * s->scl), 0);
+		hard_clocks_back(n, cam.hard_was);
+		cam.hard_on = false;
+	}
+	return false;
 }
 
 static bool
@@ -1105,6 +1387,7 @@ stop(const char *why)
 	ring_memory = NULL;
 	ring = NULL;
 	lens_down();
+	(void)hard_bus(false);
 	if (cam.powered) {
 		for (unsigned i = 0; i < s->off_steps; i++) {
 			clean = power_step(&s->off[i], false) && clean;
@@ -1171,15 +1454,8 @@ sensor_table(uint32_t kind, bool needed)
 			ok = pause_us(op.value);
 		} else if (op.kind == B2L_CAM_OP_WRITE) {
 			ok = sensor_put(op.reg, (uint16_t)op.value, op.bytes);
-		} else if (op.kind == B2L_CAM_OP_BURST && bus_begin(&cam.bus)) {
-			ok = bus_start(&cam.bus) && bus_out(&cam.bus, (uint8_t)(cam.s->address << 1)) && bus_out(&cam.bus, (uint8_t)(op.reg >> 8)) &&
-			    bus_out(&cam.bus, (uint8_t)op.reg);
-			for (uint32_t i = 0; ok && i < op.count; i++) {
-				const uint32_t word = op.data[3 * i + 1];
-
-				ok = !halting && bus_out(&cam.bus, (uint8_t)(word >> 8)) && bus_out(&cam.bus, (uint8_t)word);
-			}
-			ok = bus_end(&cam.bus, ok) == BUS_OK;
+		} else if (op.kind == B2L_CAM_OP_BURST) {
+			ok = sensor_burst(&op);
 		}
 		if (!ok) {
 			say("%s: table %u stopped at entry %u of %u\n", cam.s->name, kind, entries, words / 3);
@@ -1204,9 +1480,17 @@ sensor_up(void)
 		}
 	}
 	cam.bus = (struct wires){ pins[s->bus_block], { s->bus_bank, s->bus_bank }, { s->scl, s->sda }, SENSOR_BUS_NS, false };
+	(void)hard_bus(true);
 	answer = sensor_get(0x0000, id, 2);
 	if (answer != BUS_OK && pause_us(20000)) {
+		const bool hard = cam.bus.hard != 0;
+
+		(void)hard_bus(false);
 		answer = sensor_get(0x0000, id, 2);
+		if (hard && answer == BUS_OK) {
+			hard_bad[s->scl / 2] = true;
+			say("%s: answers by hand and not its bus controller, which is left alone from here on\n", s->name);
+		}
 	}
 	if (answer != BUS_OK || (id[0] << 8 | id[1]) != s->id) {
 		say("%s: %s at %#x, identity %02x%02x, want %04x\n", s->name, bus_said(answer), s->address, id[0], id[1], s->id);
@@ -1214,6 +1498,9 @@ sensor_up(void)
 	}
 	if (!sensor_table(B2L_CAM_TABLE_PATCH, false) || !sensor_table(B2L_CAM_TABLE_GLOBAL, true) || !sensor_list(s->before_mode) ||
 	    !sensor_table(B2L_CAM_TABLE_MODE, true) || !sensor_list(s->after_mode)) {
+		if (cam.bus.hard != 0 && !halting) {
+			hard_bad[s->scl / 2] = true;    /* (the next try is by hand) */
+		}
 		return false;
 	}
 	cam.gain_most = s->gain_most;
@@ -1642,6 +1929,7 @@ start(uint32_t given_as)
 		say("camera %u: the S2MPB02 does not answer (B2LTorch.cpp; b2l_torch=0?): nothing is switched on\n", which);
 		return failed(which);
 	}
+	hard_look();
 	if (!mark_begin(which)) {
 		failures[which] = FAILURES_MOST;
 		say("TWO STARTS OR STOPS OF CAMERA %u NEVER ENDED (%s%u): this kernel leaves it alone; another build tries again\n", which,
@@ -1659,10 +1947,10 @@ start(uint32_t given_as)
 	cam.given_as = given_as;
 	if (memory_up() && sensor_up() && (told = now_ns()) != 0 && !halting && domain_up() && link_up() && stream_up()) {
 		cam.started_at = cam.read_at = cam.ended_at = now_ns();
-		say("%s on%s: %ux%u, %u Mb/s a lane on link %u, black %u; exposure %u lines of %u, gain %u/32 of %u; lens %s; %llu ms to tell it, %llu in all\n",
+		say("%s on%s: %ux%u, %u Mb/s a lane on link %u, black %u; exposure %u lines of %u, gain %u/32 of %u; lens %s; %llu ms to tell it%s, %llu in all\n",
 		    cam.s->name, cam.s->seen ? "" : " (NOT SEEN BEFORE)", cam.s->width, cam.s->height, cam.s->mbps, cam.s->link, black,
 		    cam.exposures.q[0].lines, cam.exposures.q[0].frame, cam.exposures.q[0].gain, cam.gain_most, cam.lens ? "found" : "none",
-		    (told - from) / NSEC_PER_MSEC, (cam.started_at - from) / NSEC_PER_MSEC);
+		    (told - from) / NSEC_PER_MSEC, cam.bus.hard != 0 ? " by its bus controller" : "", (cam.started_at - from) / NSEC_PER_MSEC);
 		unread_later();
 		return 0;
 	}

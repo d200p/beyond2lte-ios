@@ -122,6 +122,7 @@ static bool out_high(uint64_t bank, unsigned pin) { return con_of(bank, pin) == 
 struct sensor {
 	const struct b2l_cam_sensor *s;
 	uint8_t reg[65536]; uint16_t at;
+	uint32_t burst, window;                 /* words of a burst that is under way, however many messages it takes; a hash of all of them */
 	uint32_t told, told_first; bool held;   /* a hash of every register written since it was reset, in order; the same before its first exposure */
 	bool streams; uint64_t began;           /* frame n begins at `began', plus the lengths of those before */
 	struct { uint32_t lines, gain, frame; } next, exposing, reading;
@@ -129,7 +130,7 @@ struct sensor {
 };
 static struct sensor sensors[B2L_CAM_COUNT];
 static uint8_t lens_regs[3][256];
-static unsigned lens_moves, lens_jumps;
+static unsigned lens_moves, lens_jumps, hard_messages;
 struct device {
 	uint8_t address; int kind, n;           /* kind 0: a sensor, 1: a lens motor (0 wide, 1 front, 2 telephoto), 2: the S2MPB03 */
 };
@@ -171,6 +172,7 @@ static bool device_there(const struct device *d)
 static uint64_t period(const struct sensor *x, uint32_t frame) { return (uint64_t)frame * x->s->line_ns / 1000 * (SCENE("fast-beat") ? 995 : 1000); }
 static void sensor_written(struct sensor *x, uint16_t reg, uint16_t value, unsigned bytes)
 {
+	if (x->burst) { x->told = (x->told ^ x->burst) * 16777619u; x->burst = 0; }
 	if (reg == 0x0104 && value == 1 && !x->held) { x->held = true; x->told_first = x->told; }
 	x->told = (x->told ^ (uint32_t)(reg << 4 | bytes)) * 16777619u; x->told = (x->told ^ value) * 16777619u;
 	if (reg == 0x0100) {
@@ -202,7 +204,7 @@ static void device_writes(struct bus *b, uint8_t byte)
 	if (d->kind == 0) {
 		struct sensor *x = &sensors[d->n];
 		if (n == 1) x->at = (uint16_t)(b->first[0] << 8 | byte);
-		if (n >= 2) { x->reg[x->at] = byte; if (x->at != 0x6f13) x->at++; else x->at = 0x6f12; }
+		if (n >= 2) { if (x->at == 0x6f12 || x->at == 0x6f13) x->window = (x->window ^ byte) * 16777619u; x->reg[x->at] = byte; if (x->at != 0x6f13) x->at++; else x->at = 0x6f12; }
 	} else if (d->kind == 1 && n == 1) {
 		if (b->first[0] == 0) { const int step = (int)byte - lens_regs[d->n][0]; lens_moves++; if (step > 13 || step < -13) lens_jumps++; }
 		lens_regs[d->n][b->first[0]] = byte;
@@ -239,7 +241,7 @@ static void message_ends(struct bus *b)
 		const unsigned bytes = b->nth - 2;
 		if (bytes == 1) sensor_written(x, reg, x->reg[reg], 1);
 		else if (bytes == 2) sensor_written(x, reg, (uint16_t)(x->reg[reg] << 8 | x->reg[(uint16_t)(reg + 1)]), 2);
-		else { CHECK(reg == 0x6f12 && bytes % 2 == 0, "a burst of %u to %x", bytes, reg); x->told = (x->told ^ bytes) * 16777619u; }
+		else { CHECK(reg == 0x6f12 && bytes % 2 == 0, "a burst of %u to %x", bytes, reg); x->burst += bytes; }
 	}
 	b->active = b->pulls = false; b->to = NULL;
 }
@@ -295,7 +297,7 @@ static void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value)
 	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) {
 		struct sensor *x = &sensors[i]; const struct b2l_cam_sensor *s = x->s;
 		if (b->at == (s->reset_block ? PERIC1 : PERIC0) + s->reset_bank && !out_high(b->at, s->reset_pin)) {
-			memset(x->reg, 0, sizeof(x->reg)); x->told = 2166136261u; x->held = x->streams = false;
+			memset(x->reg, 0, sizeof(x->reg)); x->told = x->window = 2166136261u; x->burst = 0; x->held = x->streams = false; hard_messages = 0;
 			x->reg[0x86] = i == B2L_CAM_FRONT ? 7 : 2; x->reg[0x87] = i == B2L_CAM_FRONT ? 0xc0 : 0;
 		}
 	}
@@ -364,8 +366,76 @@ uint64_t host_monitor(uint64_t f, uint64_t a, uint64_t b, uint64_t c)
 	mark_there("the monitor");
 	return SCENE("monitor-refuses") || SCENE("refused-stuck") || (SCENE("domain-stays") && a == 0) ? ~0ull : 0;
 }
+/* ---- the processor's own I2C controllers, a byte at a time, as fast as their clock and what they are told make them ---- */
+static uint32_t hw_peric1[0x1000], peric1_0[0x1000]; static unsigned hard_touched, hard_tries; static bool hard_marked, hard_ended;
+static struct hard { uint32_t r[64]; uint8_t out[64], in[64]; unsigned nout, nin, left; bool runs, reads, first, stops; uint64_t next; } hards[3];
+static bool hard_clocked(unsigned n)
+{
+	return (hw_peric1[(0x2008 + 4 * n) / 4] & 0x300000) == 0x300000 && (hw_peric1[(0x2034 + 8 * n) / 4] & 0x300000) == 0x300000 &&
+	    (hw_peric1[(0x2038 + 8 * n) / 4] & 0x300000) == 0x300000 && (hw_peric1[(0x3014 + 4 * n) / 4] & 2);
+}
+static void hard_goes_on(unsigned n)
+{
+	struct hard *h = &hards[n]; struct bus *b = &buses[1 + n];
+	/* the crystal, undivided, and the settings for it: a bit is 30 clocks of 26 MHz */
+	const uint64_t bit = 15u * ((h->r[0x68 / 4] >> 16 & 0xff) + 1) * 1000 / 26;
+	const bool ours = con_of(b->scl_bank, b->scl) == 2 && con_of(b->sda_bank, b->sda) == 2;
+	while (h->runs && now >= h->next) {
+		if (h->first) {
+			const uint8_t address = h->r[0x70 / 4] >> 10 & 0x7f; h->first = false; b->to = NULL; b->read = h->reads; b->messages++; if (!h->reads) b->nth = 0; hard_messages++;
+			CHECK((hw_peric1[(0x120 + 0x20 * n) / 4] & 0x10) == 0 && (hw_peric1[(0x1800 + 4 * n) / 4] & 15) == 0 && bit >= 1000 && bit < 1300 && (h->r[0x64 / 4] & 255) == 0xe0 && (h->r[0x60 / 4] >> 16 & 255) == 0xf0, "the controller's bit is %llu ns", (unsigned long long)bit);
+			CHECK((h->r[0x40 / 4] >> 31) && (h->r[0] & 8) && (h->r[0] & (h->reads ? 0x40 : 0x80)) && (h->r[1] & 3) == 3, "a message of a controller that is not set up");
+			for (unsigned i = 0; i < b->devices; i++) if (b->d[i].address == address && device_there(&b->d[i]) && ours && !SCENE("hard-mute") && !(SCENE("held") && n == 0)) b->to = &b->d[i];
+			if (SCENE("hard-breaks") && hard_messages > 5) { h->next = now + 1000 * NSEC_PER_SEC; return; }     /* it just stops */
+			if (b->to == NULL) { h->r[0x24 / 4] |= 1u << 10; h->runs = false; h->nout = 0; return; }
+			h->next += 9 * bit;
+		} else if (h->left != 0 && h->reads) {
+			if (h->nin == 64) { h->next = now + 1000; return; }
+			h->in[h->nin++] = device_reads(b); h->left--; h->next += 9 * bit;
+		} else if (h->left != 0) {
+			if (h->nout == 0) { h->next = now + 1000; return; }     /* (the clock is held until there is one) */
+			device_writes(b, h->out[0]); memmove(h->out, h->out + 1, 63); h->nout--; h->left--; h->next += 9 * bit;
+		} else {
+			h->runs = false; h->r[0x24 / 4] |= 1u << 7; if (h->stops) message_ends(b);
+		}
+	}
+}
+static uint32_t *hard_at(uint64_t at)
+{
+	const unsigned n = (unsigned)((at - 0x10860000ull) >> 16);
+	CHECK(hard_clocked(n), "controller %u touched without its clock: the phone hangs", n); CHECK(hard_marked, "controller %u touched with no mark on the disk", n); hard_touched++;
+	hard_goes_on(n); return &hards[n].r[(at & 0xff) / 4];
+}
+static uint32_t hard_get(uint64_t at)
+{
+	struct hard *h = &hards[(at - 0x10860000ull) >> 16]; const uint32_t v = *hard_at(at);
+	switch (at & 0xffff) {
+	case 0x30: return (h->nin ? 0 : 1u << 24) | h->nin << 16 | (h->nout ? 0 : 1u << 8) | (h->nout == 64 ? 1u << 7 : 0) | h->nout % 64;
+	case 0x38: { const uint8_t b = h->in[0]; CHECK(h->nin, "a byte that has not come"); if (h->nin) { memmove(h->in, h->in + 1, 63); h->nin--; } return b; }
+	case 0x50: return h->runs || SCENE("hard-breaks") ? 1u << 17 : 0;
+	}
+	return v;
+}
+static void hard_put(uint64_t at, uint32_t v)
+{
+	struct hard *h = &hards[(at - 0x10860000ull) >> 16]; uint32_t *r = hard_at(at);
+	if (SCENE("hard-gone")) return;
+	switch (at & 0xffff) {
+	case 0x00: if (v >> 31) { memset(h, 0, sizeof *h); h->r[0x68 / 4] = 0x00ff0000; } break;
+	case 0x24: *r &= ~v; return;
+	case 0x34: CHECK(h->nout < 64 && h->runs, "a byte too many, or before the message"); if (h->nout < 64) h->out[h->nout++] = (uint8_t)v; return;
+	case 0x44: if (v >> 31) { CHECK(!h->runs && (v & 0xffff) != 0 && (v & 0xffff) <= 62, "a message of %u", v & 0xffff); h->runs = h->first = true; h->left = v & 0xffff; h->reads = v >> 16 & 1; h->stops = v >> 17 & 1; h->next = now + 1000; h->nin = 0; } break;
+	}
+	*r = v;
+}
+/* the mark of the look at them (b2l_try.c), beside the cameras' own */
+static bool b2l_try_begin(const char *path) { CHECK(!strcmp(path, "/usr/local/lib/.b2l-camera-bus") && hard_touched == 0, "the bus's mark"); hard_tries++; hard_marked = !SCENE("hard-tried"); return hard_marked; }
+static void b2l_try_end(const char *path) { (void)path; CHECK(hard_marked && !hard_ended, "the mark's end"); hard_ended = true; }
+
 static uint32_t *reg_at(uint64_t at, bool write)
 {
+	if (at >= 0x10800000ull && at < 0x10804000ull) return &hw_peric1[(at - 0x10800000ull) / 4];
+	if (at >= 0x10860000ull && at < 0x10890000ull) return hard_at(at);
 	if (at >= 0x15860000ull && at < 0x15863000ull) return &hw_pmu[(at - 0x15860000ull) / 4];
 	if (at >= 0x1a240000ull && at < 0x1a244000ull) return &hw_cmu_top[(at - 0x1a240000ull) / 4];
 	static uint32_t phy[0x1000];
@@ -406,10 +476,12 @@ static uint32_t host_reg_get(uint64_t at)
 		}
 		return v;
 	}
+	if (at >= 0x10860000ull && at < 0x10890000ull) return hard_get(at);
 	return *reg_at(at, false);
 }
 static void host_reg_put(uint64_t at, uint32_t v)
 {
+	if (at >= 0x10860000ull && at < 0x10890000ull) { passes(100); hard_put(at, v); return; }
 	uint32_t *r; const uint32_t was = *(r = reg_at(at, true));
 	CHECK(bank_at(at & ~0x1full) == NULL, "a pin bank written without the lock");
 	passes(100);
@@ -532,7 +604,7 @@ static int vn_getpath(vnode_t vp, char *to, int *bytes) { (void)vp; if (no_path)
 static struct b2l_cam_slot *slot = (struct b2l_cam_slot *)(uintptr_t)&b2l_cam_slot_image;
 static uint32_t *put_at;
 static void three(uint32_t a, uint32_t b, uint32_t c) { *put_at++ = a; *put_at++ = b; *put_at++ = c; }
-static uint32_t expect_told[B2L_CAM_COUNT];
+static uint32_t expect_told[B2L_CAM_COUNT], expect_window[B2L_CAM_COUNT];
 static uint32_t told(uint32_t h, uint32_t reg, uint32_t value, uint32_t bytes) { h = (h ^ (reg << 4 | bytes)) * 16777619u; return (h ^ value) * 16777619u; }
 static void fill_slot(void)
 {
@@ -560,6 +632,13 @@ static void fill_slot(void)
 		}
 		for (unsigned j = 0; j < B2L_CAM_WRITES_MOST && s->after_mode[j].reg; j++) h = told(h, s->after_mode[j].reg, s->after_mode[j].value, s->after_mode[j].bytes);
 		expect_told[i] = h;
+		h = 2166136261u;
+		for (unsigned kind = i == B2L_CAM_WIDE ? 0 : 1; kind < 2; kind++) for (uint32_t j = 0; j < 40; j++) { const uint32_t w = (j * 2654435761u) >> 16; h = (h ^ (w >> 8)) * 16777619u; h = (h ^ (w & 255)) * 16777619u; }
+		for (unsigned k = 0; k < 2; k++) for (unsigned j = 0; j < B2L_CAM_WRITES_MOST && (k ? s->after_mode : s->before_mode)[j].reg; j++) {
+			const struct b2l_cam_write *w = &(k ? s->after_mode : s->before_mode)[j];
+			if (w->reg == 0x6f12) { h = (h ^ (w->value >> 8)) * 16777619u; h = (h ^ (w->value & 255)) * 16777619u; }
+		}
+		expect_window[i] = h;
 	}
 }
 
@@ -569,7 +648,7 @@ static uint32_t top0[0x1000], cmu0[0x1000], pmu0[0xc00], sys0[0x400], dtop0[8]; 
 static void remember(void)
 {
 	found_on = domain_on();
-	memcpy(top0, hw_cmu_top, sizeof top0); memcpy(cmu0, hw_cmu, sizeof cmu0); memcpy(pmu0, hw_pmu, sizeof pmu0); memcpy(sys0, hw_sysreg, sizeof sys0); memcpy(dtop0, hw_dma_top, sizeof dtop0);
+	memcpy(peric1_0, hw_peric1, sizeof peric1_0); memcpy(top0, hw_cmu_top, sizeof top0); memcpy(cmu0, hw_cmu, sizeof cmu0); memcpy(pmu0, hw_pmu, sizeof pmu0); memcpy(sys0, hw_sysreg, sizeof sys0); memcpy(dtop0, hw_dma_top, sizeof dtop0);
 	memcpy(pb03_0, pb03, sizeof pb03); memcpy(pb02_0, pb02, sizeof pb02);
 	for (unsigned i = 0; i < BANKS; i++) { banks[i].con0 = banks[i].con; banks[i].dat0 = banks[i].dat; }
 }
@@ -584,6 +663,8 @@ static void as_before(const char *when)
 	bases_stay();
 	if (SCENE("domain-stays") || SCENE("domain-stuck")) pmu0[0x2500 / 4] = pmu0[0x2504 / 4] = 1;  /* found off, and it will not go off again */
 	CHECK(!memcmp(top0, hw_cmu_top, sizeof top0), "%s: CMU_TOP is not as it was found", when);
+	CHECK(!memcmp(peric1_0, hw_peric1, sizeof peric1_0), "%s: the bus controllers' clocks are not as they were found", when);
+	CHECK(hard_tries <= 1 && (!hard_marked || hard_ended), "%s: the bus controllers looked at %u times", when, hard_tries);
 	CHECK(!memcmp(pmu0, hw_pmu, sizeof pmu0), "%s: the PMU: the domain is %s, as found %s", when, hw_pmu[0x2504 / 4] & 1 ? "on" : "off", pmu0[0x2504 / 4] & 1 ? "on" : "off");
 	if (domain_on() && found_on) {
 		sys0[0x500 / 4] = hw_sysreg[0x500 / 4];
@@ -594,7 +675,7 @@ static void as_before(const char *when)
 	CHECK(!memcmp(pb03_0, pb03, sizeof pb03) && !memcmp(pb02_0, pb02, sizeof pb02), "%s: a supply is not as it was", when);
 	CHECK(!dma_running && live <= 1 && !held, "%s: the DMA runs, or %u pieces of memory are left", when, live);
 	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) CHECK(!sensor_alive(&sensors[i]) && !(out_high((sensors[i].s->reset_block ? PERIC1 : PERIC0) + sensors[i].s->reset_bank, sensors[i].s->reset_pin)), "%s: camera %u is on", when, i);
-	for (unsigned i = 0; i < BUSES; i++) CHECK(con_of(buses[i].scl_bank, buses[i].scl) != 1 && con_of(buses[i].sda_bank, buses[i].sda) != 1, "%s: bus %u is held", when, i);
+	for (unsigned i = 0; i < BUSES; i++) { const unsigned c = con_of(buses[i].scl_bank, buses[i].scl), d = con_of(buses[i].sda_bank, buses[i].sda); CHECK(c != 1 && d != 1 && ((c == 0 && d == 0) || i < 1 || i > 3), "%s: bus %u is held, or its controller's", when, i); }
 	/* the pins that are not the cameras' */
 	static const struct { uint64_t at; uint32_t mine; } own[] = { { PERIC0 + 0x80, 1u << 3 }, { PERIC0 + 0xc0, 3u << 5 }, { PERIC0 + 0xe0, 1u << 3 }, { PERIC1 + 0x80, 0xf0 }, { PERIC1 + 0xc0, 1 }, { PERIC1 + 0x00, 0xc0 }, { PERIC1 + 0x20, 0x0c }, { PERIC1 + 0x60, 0xff } };
 	for (unsigned i = 0; i < sizeof own / sizeof own[0]; i++) {
@@ -642,7 +723,7 @@ static void whole_frame(uint32_t sensor, uint32_t given_as)
 static void sensor_right(uint32_t sensor)
 {
 	const struct sensor *x = &sensors[sensor];
-	CHECK(x->held && x->told_first == expect_told[sensor], "camera %u was not told its tables whole and in order", sensor);
+	CHECK(x->held && x->told_first == expect_told[sensor] && x->window == expect_window[sensor], "camera %u was not told its tables whole and in order", sensor);
 	CHECK(x->streams && sensor_alive(x), "camera %u does not run", sensor);
 }
 /* the phone hangs here, if anywhere: does the disk say that this sensor is being switched on or off, or that it was seen through? */
@@ -668,6 +749,7 @@ int main(int argc, char **argv)
 	if (SCENE("base-other")) { pb02[0x0b] = 0xd8; pb02[0x10] = 0x71; }
 	hw_pmu[0x1e04 / 4] = !SCENE("panel-off");
 	hw_pmu[0x2504 / 4] = hw_pmu[0x2500 / 4] = !SCENE("domain-off") && !SCENE("domain-dead") && !SCENE("monitor-refuses") && !SCENE("domain-stays") && !SCENE("domain-stuck") && !SCENE("refused-stuck");
+	for (unsigned i = 0; i < 3; i++) { hw_peric1[(0x120 + 0x20 * i) / 4] = 0x10; hw_peric1[(0x1800 + 4 * i) / 4] = 1 + i; hw_peric1[(0x2008 + 4 * i) / 4] = 0x100000; hw_peric1[(0x2034 + 8 * i) / 4] = 0x8000; hw_peric1[(0x3014 + 4 * i) / 4] = 4; }
 	hw_cmu_top[0x1094 / 4] = 3; hw_cmu_top[0x1884 / 4] = 15; hw_cmu_top[0x20a0 / 4] = 0x100000; hw_cmu_top[0x1010 / 4] = 1; hw_cmu_top[0x180c / 4] = 7; hw_cmu_top[0x3008 / 4] = 4; hw_cmu_top[0x2028 / 4] = 0x8000;
 	hw_cmu[0x100 / 4] = 0x10; hw_cmu[0x304c / 4] = 1; hw_cmu[0x3054 / 4] = 1; hw_sysreg[0x40c / 4] = 2; hw_sysreg[0x414 / 4] = 2; hw_dma_top[0] = 0xf5; hw_dma_top[2] = 1; hw_dma_top[3] = 0xf1230123; hw_dma_top[4] = 0x1f; hw_sysmmu[0x34 / 4] = 0x70600000; hw_cmu[0x1804 / 4] = 1;
 	if (!domain_on()) domain_changes(false);
@@ -678,6 +760,7 @@ int main(int argc, char **argv)
 	if (SCENE("damaged")) slot->data[slot->length / 2] ^= 1;
 	if (SCENE("off")) arg("b2l_camera", 0);
 	if (SCENE("ultra")) { arg("b2l_camera_rear", B2L_CAM_ULTRA); }
+	if (SCENE("by-hand")) { arg("b2l_camera_bus", 0); }
 	if (SCENE("tried-once") || SCENE("tried-twice")) {
 		uint8_t d[32]; b2l_sha256(version, strlen(version), d); b2l_mfc_mark_make(files[1], SCENE("tried-once") ? 'S' : 'T', d); file_there[1] = true;
 	}
@@ -714,10 +797,15 @@ int main(int argc, char **argv)
 	CHECK(nblocks == 0 && nhistory == 0 && behind_the_domain == 0, "something was touched while iOS starts");
 	CHECK(look(100) == EINVAL, "a buffer smaller than the header");
 
-	if (SCENE("whole") || SCENE("domain-off") || SCENE("domain-stays") || SCENE("domain-stuck") || SCENE("left-on") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("other-slot") || SCENE("no-lens") || SCENE("slack") || SCENE("base-on")) {
+	if (SCENE("whole") || SCENE("domain-off") || SCENE("domain-stays") || SCENE("domain-stuck") || SCENE("left-on") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("other-slot") || SCENE("no-lens") || SCENE("slack") || SCENE("base-on") ||
+	    SCENE("by-hand") || SCENE("hard-tried") || SCENE("hard-gone") || SCENE("hard-mute")) {
 		CHECK(look(120) == 0 && head.width == 2016 && head.lenses == 0x1e, "the first header (lenses %x)", head.lenses);
 		CHECK(sysctl_b2l_camera_lenses() == 0x1e, "the lenses told: %x", sysctl_b2l_camera_lenses());
 		sensor_right(B2L_CAM_WIDE);
+		/* round 149: its bus controller's work, or by hand where there is none, and it is said which */
+		CHECK((cam.bus.hard != 0) == (said("by its bus controller")) && (cam.bus.hard == 0) == (SCENE("by-hand") || SCENE("hard-tried") || SCENE("hard-gone") || SCENE("hard-mute")), "which bus");
+		CHECK(!(SCENE("by-hand") || SCENE("hard-tried")) || (hard_touched == 0 && said("NEVER ENDED (/usr/local/lib/.b2l-camera-bus)") == SCENE("hard-tried")), "a controller touched");
+		CHECK(!SCENE("hard-gone") || said("NOT USED"), "a controller that does not take what it is told"); CHECK(!SCENE("hard-mute") || said("answers by hand and not its bus controller"), "a controller that does not reach the sensor");
 		frame_seen = 0;
 		for (unsigned i = 0; i < 12; i++) whole_frame(B2L_CAM_WIDE, B2L_CAM_WIDE);
 		CHECK(head.focus == (SCENE("no-lens") ? 0xffffffffu : 240), "the lens at %u", head.focus);
@@ -791,6 +879,11 @@ int main(int argc, char **argv)
 		    said("did not start: reset pin 1, reads 1; clock pin 2, mux 00000000 divider 00000000 gate 00308000 00000007; the bus reads 1 1; the lens motor: answered\n")), "a sensor that does not answer, and nothing said of what it lives on");
 		b2l_camera_close(); as_before("closed");
 		if (SCENE("absent")) { CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == 0 && head.lenses == 0x1c, "the front camera pays for the wide one (%x)", head.lenses); b2l_camera_close(); as_before("the front one closed"); }
+	} else if (SCENE("hard-breaks")) {
+		/* it stops in the middle of a table: that start fails, and the next one is by hand */
+		CHECK(look(120) == EAGAIN && cam.s == NULL, "a start with half its registers"); as_before("after the controller stopped");
+		CHECK(look(120) == 0 && cam.bus.hard == 0, "by hand then"); sensor_right(B2L_CAM_WIDE); frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		b2l_camera_close(); as_before("closed");
 	} else if (SCENE("panel-off") || SCENE("no-chip")) {
 		if (SCENE("no-chip")) { const unsigned moved = pins_touched; idle(130000); CHECK(pins_touched == moved && !said("supplies as this boot"), "pins whose clock nobody opened are touched"); }
 		{ const uint64_t from = now; for (unsigned i = 0; i < 6; i++) CHECK(look(120) == (SCENE("panel-off") || i < 2 ? EAGAIN : EIO), "a frame"); CHECK(SCENE("no-chip") || now - from > 500 * NSEC_PER_MSEC, "the reader does not rest"); }

@@ -372,3 +372,15 @@ looked at what was nearly grey with the gains it had. By daylight it never got t
   brightness (`detail_row()`, `fine_row()`): lines two pixels wide have a quarter more contrast. About 5 ms more of one core of the PC a frame.
 
 Not yet: the lens shading of these lenses (the same gentle one for all), the sensor's full 12 MP mode, several frames merged into one.
+
+## Round 149: the processor's own bus controllers
+
+In boot 157 the wide camera took 874 ms to be told its registers, the greater part of what opening it takes, with a processor
+kept at it. The wide, ultra-wide and front camera now use the controllers the stock phone uses (HSI2C at 0x10860000, 0x10870000 and
+0x10880000, as in Samsung's `i2c-exynos5.c`), fed from the 26 MHz crystal: 867 kHz, and bursts of up to 60 bytes a message. The
+telephoto's is another block's, on another clock, and stays by hand, as the lens motors and the S2MPB03.
+
+Those registers had never been read on this phone: the first opening of a boot looks at them behind a mark
+(`/usr/local/lib/.b2l-camera-bus`), before any camera's own. A controller that does not take its settings, does not reach a sensor
+that answers by hand, or stops in the middle of a table is left alone for the rest of the boot, and the pins are driven by hand as
+before. `b2l_camera_bus=0` never touches them. Lines: `bus controller 0: ... used`, `... ms to tell it by its bus controller`.

@@ -30,10 +30,19 @@ SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-sta
           "buck-other", "no-lens", "other-slot", "tried-once", "other-kernel", "tried-twice", "empty", "damaged", "off", "absent", "wrong-id", "held",
           "rail-other", "rail-fails", "sysmmu-refuses", "no-frames", "domain-dead", "monitor-refuses", "no-memory", "panel-off", "no-chip", "tele-dies",
           "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting", "slack", "fast-beat",
-          "round", "base-on", "base-other", "base-fails"]
+          "round", "base-on", "base-other", "base-fails", "by-hand", "hard-tried", "hard-gone", "hard-mute", "hard-breaks"]
 MUTANTS = [
-    ("a bus faster than its chips", "whole", "\twhile (now_ns() < until) {\n", "\twhile (now_ns() < until && ns > 1000) {\n"),
-    ("a sleep for every rest of a bus", "whole", "\tconst uint64_t until = now_ns() + ns;\n", "\tconst uint64_t until = 0;\n\n\tdelay((int)(ns / 1000 + 1));\n"),
+    ("a bus faster than its chips", "by-hand", "\twhile (now_ns() < until) {\n", "\twhile (now_ns() < until && ns > 1000) {\n"),
+    ("a sleep for every rest of a bus", "by-hand", "\tconst uint64_t until = now_ns() + ns;\n", "\tconst uint64_t until = 0;\n\n\tdelay((int)(ns / 1000 + 1));\n"),
+    ("a controller's clocks left on", "whole", "\t\thard_clocks_back(n, cam.hard_was);\n", ""),
+    ("a controller read before its clock", "whole", "\tbits(cmu_peric1, HARD_BUS_GATE(n), GATE_ON, GATE_ON);\n", ""),
+    ("no mark before the controllers", "hard-tried", "\tif (!b2l_try_begin(HARD_MARK_PATH)) {", "\tif (false) {"),
+    ("a controller from another clock", "whole", "\tbits(cmu_peric1, HARD_USER(n), 1u << 4, 0);\n", ""),
+    ("a controller that keeps the bus", "whole", "\t(void)hard_bus(false);\n\tif (cam.powered) {", "\tif (cam.powered) {"),
+    ("a burst as one message", "whole", "i < op->count && bytes < HARD_MOST; i++", "i < op->count && bytes < sizeof(out) - 1 + 0 * HARD_MOST && i < 9; i += 2"),
+    ("a controller that reaches nobody kept", "hard-mute", "\t\t(void)hard_bus(false);\n\t\tanswer = sensor_get", "\t\tanswer = sensor_get"),
+    ("one that stopped used again", "hard-breaks", "\t\t\thard_bad[s->scl / 2] = true;    /* (the next try is by hand) */\n", ""),
+    ("one that does not take its settings used", "hard-gone", "hard_bad[n] = (conf[n] & I2C_AUTO) == 0 || (rd(hard_blocks[n], I2C_FS3) >> 16 & 0xff) != HARD_FS_DIV;", "hard_bad[n] = false;"),
     ("sensors while iOS starts", "whole", "if (now_ns() - made_at < START_AFTER_MS * NSEC_PER_MSEC) {", "if (now_ns() - made_at < 0 * START_AFTER_MS) {"),
     ("a frame not taken out of the caches", "whole", "\tb2l_mfc_out(frame, B2L_CAM_FRAME(s));", "\t//"),
     ("a new exposure said too early", "whole", "h.exposure_lines = e.lines;", "h.exposure_lines = cam.exposures.q[cam.exposures.count - 1].lines + 0 * e.lines;"),
@@ -102,7 +111,7 @@ def build(folder, text, *more):
     folder.mkdir()
     (folder / "driver.h").write_text(text, encoding="utf-8", newline="\n")
     exe = folder / "camera_test"
-    subprocess.run(["cc", *FLAGS, *more, *(x for i in (folder, DEV / "camera", DEV / "mfc", KERNEL, ROOT / "tests/mfc") for x in ("-I", str(i))),
+    subprocess.run(["cc", *FLAGS, *more, *(x for i in (folder, DEV, DEV / "camera", DEV / "mfc", KERNEL, ROOT / "tests/mfc") for x in ("-I", str(i))),
                     str(ROOT / "tests/camera/phone_test.c"), "-o", str(exe)], check=True)
     return exe
 
