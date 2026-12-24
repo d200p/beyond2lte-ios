@@ -2169,3 +2169,14 @@ the libraries at hand only VFX has such shaders, its ray tracing kernels and `co
   surface's first byte. The surface AirPlay's encoder reads says 512 for its plane 0, so the brightness was written 512 bytes
   before the place it is read from, and the car showed the colours 512 pixels to the side of what they belong to. Every plane
   begins where the surface says now, for the GPU and for the processor: `b2l_surface_at.h`, `tests/test_surface_at.py`.
+
+## Round 147 (boot 154): discard_fragment did nothing
+
+The line added in round 146 paid at once: "THE COMPILER HAS NO CODE FOR demote", eleven times in the first minutes of boot 154.
+Metal's `discard_fragment()` is NIR's `demote`; Panfrost's Bifrost compiler knows `terminate` alone, the word GL uses, and let
+the other pass without a word. So since the first shader of ours every pixel an effect throws away was drawn: 38 of the shaders
+of Core Animation at hand discard (the Liquid Glass background among them), 21 of VectorKit's (Maps), 50 of VFX's.
+
+The hardware's DISCARD is a demote already: the lane goes on, for its neighbours' derivatives, until a clause has the bit that
+ends discarded threads. `patch_bi_demote.py` gives both words the same code; the phone's compiled shaders are renewed for it.
+`tests/test_const_table.py`, and with Mesa itself `b2l_pass_check.c` (check_discard).

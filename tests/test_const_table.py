@@ -143,11 +143,26 @@ for broken in (text.replace("Unhandled intrinsic", "x"), text.replace("bi_emit_i
     except SystemExit:
         continue
     raise AssertionError("a text that is not Mesa's was changed")
+# round 147: demote (Metal's discard_fragment) has terminate's code, and the phone's compiled shaders are renewed for it
+import patch_bi_demote as d
+if not given:
+    text = "".join(f"{old}      break;\n\n" for old, _ in d.CASES)
+done = d.patch(text)
+assert d.patch(done) == done and done.count("nir_intrinsic_demote_if:") == 1 and p.MARK not in d.patch(text)
+for word in ("terminate", "terminate_if"):
+    assert f"case nir_intrinsic_{word.replace('terminate', 'demote')}:" in done.split(f"   case nir_intrinsic_{word}:")[0].rsplit("break;", 1)[-1]
+for broken in (text.replace("bi_discard_b32", "x"), text + "   case nir_intrinsic_demote:\n"):
+    try:
+        d.patch(broken)
+    except SystemExit:
+        continue
+    raise AssertionError("a compiler that has its own code for demote was changed")
 mtl = (ROOT / "scripts/mesa/b2l-target/b2l_mtl.c").read_text(encoding="utf-8")
 build = (ROOT / "scripts/mesa/build-panfrost-ios.sh").read_text(encoding="utf-8")
 translate = mtl[mtl.index("f->nir = air_to_nir("):]
 assert translate.index("b2l_const_tables(f->nir)") < translate.index("tidy(f->nir)") < translate.index("function_to_disk(")
 assert "b2l_compiler_says = compiler_says;" in mtl and "patch_bi_unhandled.py" in build and "b2l_const_table.h" in build
+assert "patch_bi_demote.py" in build and build.index("patch_bi_demote.py") < build.index("cache_id=$(")
 assert "! -name patch_bi_unhandled.py" in build        # the shaders the phone has compiled stay good
 # Round 146, the frontend's part (tests/air/*.ll run in the Mesa workflow): the size that says "no buffer" is given to that
 # binding alone, and it lies inside the zeros

@@ -123,6 +123,8 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_trim.py" "$src/src/gallium/drivers
 # An operation the compiler does not know is said and reads as 0 (boot 153: the
 # Pride wallpaper's extension ended in the compiler): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_bi_unhandled.py" "$src/src/panfrost/compiler/bifrost_compile.c"
+# Metal's discard_fragment did nothing (boot 154): see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_bi_demote.py" "$src/src/panfrost/compiler/bifrost_compile.c"
 # M4 (boot 83): Panfrost's disk shader cache (shader-cache=enabled above), the
 # driver named by a SHA-1 instead of an ELF build-id: see the script. Round 144:
 # of what decides how a NIR is compiled, the Mesa release, its options and our

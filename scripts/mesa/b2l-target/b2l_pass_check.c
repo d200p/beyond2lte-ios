@@ -555,6 +555,58 @@ check_tables(void)
 	return 0;
 }
 
+/* ---- a discarded pixel (patch_bi_demote.py) ---- */
+
+static bool seen_demote;
+
+static void
+count_demote(const char *name)
+{
+	(void)name;
+	seen_demote = true;
+}
+
+/* A demote has code, under a condition and in a branch, as a terminate has. */
+static int
+check_discard(void)
+{
+	unsigned bytes[2][3] = { { 0 } };
+	b2l_compiler_says = count_demote;
+	for (unsigned word = 0; word < 2; word++) {
+		for (unsigned how = 0; how < 3; how++) {        /* never; if an input says so; in a branch */
+			nir_def *in;
+			nir_variable *out;
+			nir_builder b = begin(&in, &out, 0);
+			nir_def *yes = nir_ult(&b, nir_channel(&b, in, 1), nir_imm_int(&b, 100));
+			if (how == 1 && word == 0) {
+				nir_demote_if(&b, yes);
+			} else if (how == 1) {
+				nir_terminate_if(&b, yes);
+			} else if (how == 2) {
+				nir_if *branch = nir_push_if(&b, yes);
+				if (word == 0) {
+					nir_demote(&b);
+				} else {
+					nir_terminate(&b);
+				}
+				nir_pop_if(&b, branch);
+			}
+			b.shader->info.fs.uses_discard = how != 0;
+			finish(&b, out, nir_channel(&b, in, 0));
+			unsigned registers = 0, memory = 0;
+			bytes[word][how] = compile(b.shader, &registers, &memory);
+			ralloc_free(b.shader);
+		}
+	}
+	b2l_compiler_says = NULL;
+	printf("pass-check: a discarded pixel: %u bytes of code with a demote_if, %u with a terminate_if; %u and %u in a branch; "
+	       "%u without\n", bytes[0][1], bytes[1][1], bytes[0][2], bytes[1][2], bytes[0][0]);
+	assert(!seen_demote);
+	assert(bytes[0][1] > bytes[0][0] && bytes[0][2] > bytes[0][0]);
+	puts("pass-check: a discarded pixel: demote discards as terminate does PASS");
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -593,5 +645,5 @@ main(int argc, char **argv)
 	}
 	printf("pass-check: %u shaders, %u with nothing left in scratch and the right answer, all compiled for the Mali-G76 "
 	       "(at most %u registers, %u spilled) PASS\n", shaders, gone, most, spilled);
-	return check_colours() || check_tables();
+	return check_colours() || check_tables() || check_discard();
 }
