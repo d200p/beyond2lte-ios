@@ -150,6 +150,68 @@ static void compare(const struct isp *isp, const struct hakios_camera_frame *f, 
  free(cell_rgb); free(y); free(c); free(y2); free(c2);
 }
 
+/* ---- what single pixels show: a grey sheet with fine lines on it, `period` pixels of the sensor each, down or across ---- */
+static uint8_t *lines_on_grey(struct hakios_camera_frame *f, uint32_t w, uint32_t h, uint32_t bayer, uint32_t gain, int period, bool across, int swing, int noisy) {
+ uint8_t *raw = scene(f, w, h, bayer, gain, 0); int r, b; cell_places(bayer, &r, &b); memset(raw, 0, (size_t)f->stride * h);
+ for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) {
+  int site = (int)((y & 1) * 2 + (x & 1)), at = (int)((across ? y : x) % (uint32_t)period), v = 400 + (at * 2 < period ? swing : -swing);
+  v = v * (site == r ? 10 : site == b ? 12 : 19) / 19 + 64 + (noisy ? noise(noisy) : 0);
+  uint8_t *g = raw + (size_t)y * f->stride + x / 4 * 5; g[x % 4] = (uint8_t)(v >> 2); g[4] = (uint8_t)(g[4] | (v & 3) << (2 * (x % 4)));
+ }
+ return raw;
+}
+/* the mean difference between a pixel and the one half a period of the lines away, in steps of Y */
+static double contrast(const uint8_t *y, size_t ys, uint32_t w, uint32_t h, int away, bool across) {
+ double s = 0; int n = 0;
+ for (uint32_t j = 20; j + 20 < h; j++) for (uint32_t i = 20; i + 20 < w; i++) { int d = y[j * ys + i] - (across ? y[(j + (uint32_t)away) * ys + i] : y[j * ys + i + (uint32_t)away]); s += d < 0 ? -d : d; n++; }
+ return s / n;
+}
+static void detail_checks(void) {
+ enum { PW = 400, PH = 300, YS = 416 };
+ static uint8_t y[YS * PH], u[YS * PH / 2], y2[YS * PH], u2[YS * PH / 2], y3[YS * PH];
+ struct hakios_camera_frame f; struct isp isp;
+ for (uint32_t bayer = 0; bayer < 4; bayer++) for (int across = 0; across < 2; across++) {
+  uint8_t *raw = lines_on_grey(&f, 512, 384, bayer, 32, 4, across, 60, 0);
+  isp_init(&isp); isp.wb[0] = 1.9f; isp.wb[2] = 1.6f; assert(isp.detail > 1);
+  isp_render_nv12(&isp, &f, raw, y, YS, u, YS, PW, PH, 0, PH, false);
+  isp.detail = 0; isp_render_nv12(&isp, &f, raw, y2, YS, u2, YS, PW, PH, 0, PH, false);
+  double with = contrast(y, YS, PW, PH, 2, across), without = contrast(y2, YS, PW, PH, 2, across), sum = 0, sum2 = 0;
+  for (int i = 0; i < YS * PH; i++) { sum += y[i]; sum2 += y2[i]; }
+  if (!bayer) printf("lines of two pixels %s: %d.%d steps of Y between light and dark, %d.%d without the detail\n", across ? "across" : "down", (int)with, (int)(with * 10) % 10, (int)without, (int)(without * 10) % 10);
+  assert(with > 1.25 * without && !memcmp(u, u2, sizeof u));      /* seen better, and no colour comes of it */
+  assert(sum / sum2 > 0.98 && sum / sum2 < 1.02);                  /* nor light */
+  /* finer: every other pixel. The cells have none of it (each is a light and a dark one) */
+  free(raw); raw = lines_on_grey(&f, 512, 384, bayer, 32, 2, across, 60, 0);
+  isp.detail = 0; isp_render_nv12(&isp, &f, raw, y2, YS, u2, YS, PW, PH, 0, PH, false); assert(contrast(y2, YS, PW, PH, 1, across) < 1);
+  free(raw);
+ }
+ /* nothing to see: nothing added, also with the noise of a dim room; and the more gain the less, none at the top */
+ for (int k = 0; k < 3; k++) {
+  static const struct { uint32_t gain; int noisy, most; } dim[3] = { { 32, 0, 0 }, { 64, 3, 2 }, { 512, 30, 0 } };
+  uint8_t *raw = lines_on_grey(&f, 512, 384, 1, dim[k].gain, 4, false, 0, dim[k].noisy); int most = 0;
+  isp_init(&isp); isp.wb[0] = 1.9f; isp.wb[2] = 1.6f; isp_render_nv12(&isp, &f, raw, y, YS, u, YS, PW, PH, 0, PH, false);
+  isp.detail = 0; isp_render_nv12(&isp, &f, raw, y2, YS, u2, YS, PW, PH, 0, PH, false);
+  for (int i = 0; i < YS * PH; i++) { int d = y[i] - y2[i]; d = d < 0 ? -d : d; most = d > most ? d : most; }
+  assert(most <= dim[k].most); free(raw);
+ }
+ /* a scene, in pieces and turned, zoomed to its edges and in the middle, in both ranges: the same bytes, inside the range */
+ for (int k = 0; k < 6; k++) {
+  uint8_t *raw = scene(&f, 512, 384, (uint32_t)k & 3, 32, 2); const bool video = k & 1; const uint32_t piece = 12;
+  isp_init(&isp); isp.wb[0] = 1.9f; isp.wb[2] = 1.6f; isp.zoom = k < 2 ? 1 : k < 4 ? 1.7f : 9; isp.turned = false;
+  memset(y, 0xEE, sizeof y); memset(y2, 0xEE, sizeof y2);
+  isp_render_nv12(&isp, &f, raw, y, YS, u, YS, PW, PH, 0, PH, video);
+  for (uint32_t at = 0; at < PH; at += piece) isp_render_nv12(&isp, &f, raw, y2, YS, u2, YS, PW, PH, at, at + piece, video);
+  assert(!memcmp(y, y2, sizeof y));
+  isp.turned = true; isp_render_nv12(&isp, &f, raw, y3, YS, u2, YS, PW, PH, 0, PH, video);
+  for (int j = 0; j < PH; j++) for (int i = 0; i < YS; i++) {
+   if (i >= PW) { assert(y[j * YS + i] == 0xEE); continue; }
+   int d = y[j * YS + i] - y3[(PH - 1 - j) * YS + PW - 1 - i]; assert(d >= -2 && d <= 2);
+   assert(!video || (y[j * YS + i] >= 16 && y[j * YS + i] <= 235));
+  }
+  free(raw);
+ }
+}
+
 int main(void) {
  struct isp isp; struct hakios_camera_frame f; uint8_t *raw;
  static const struct { uint32_t w, h, bayer, gain; int noisy; uint32_t pw, ph; float zoom; bool turned, video, lsc, ccm; } cases[] = {
@@ -164,6 +226,7 @@ int main(void) {
   isp_init(&isp);
   isp.wb[0] = 1.9f; isp.wb[2] = 1.6f; isp.digital = i & 1 ? 1.2f : 1;
   isp.zoom = cases[i].zoom; isp.turned = cases[i].turned; isp.lsc.on = cases[i].lsc;
+  isp.detail = 0;                                                 /* (the cells alone; the detail has its own checks, below) */
   for (int c = 0; c < 3; c++) for (int gy = 0; gy < LSC_H; gy++) for (int gx = 0; gx < LSC_W; gx++) {
    float dx = (gx - 8) / 8.0f, dy = (gy - 6) / 6.0f;
    isp.lsc.gain[c][gy][gx] = 1 + (0.5f + 0.1f * (float)c) * (dx * dx + dy * dy);
@@ -176,6 +239,7 @@ int main(void) {
   assert(worst_y <= 1 && worst_c <= 3);
   free(raw);
  }
+ detail_checks();
  /* a picture no larger than its cells is not this way's, and a frame's own black level is the one taken off */
  isp_init(&isp); raw = scene(&f, 512, 384, 1, 32, 0);
  uint8_t *y = malloc(200 * 150), *c = malloc(200 * 75); assert(y && c);

@@ -66,6 +66,13 @@ front sensor's identity and most gain are facts from Intel's Linux driver for th
 same chip (GPL-2.0). The register tables themselves are Samsung's: not here, taken
 by `scripts/attach-camera-tables.py` from the owner's own kernel.
 
+Round 149, the cameras' colours: the numbers in `userspace/camera27/camera_sensors.h`
+(how the four sensors see colour, under daylight and a filament lamp) are those
+of `ExynosCameraSizeTable2L4_WQHD.h`, `3J1.h`, `3P9.h` and `3M3.h` in Samsung's
+`android_hardware_samsung_slsi-linaro_camera`, Copyright 2017 The Android Open
+Source Project, Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0);
+changed: only the numbers were taken, into one table. That file keeps the licence.
+
 Registers, pins, clocks and the sensors' settings of this phone were read as
 facts in Samsung's kernel for it (GPL, nothing copied) and in the phone's own
 device tree. The firmware of the video block and of the sensor hub is

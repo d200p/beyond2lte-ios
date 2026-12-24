@@ -355,3 +355,20 @@ cameracaptured `MRCDecoderCreateWithOptions` now gives 2.0 to whoever asks for
 3.0 or more (`camera_transfer.c`). To be seen on the phone: the log's
 `B2L codes: a reader of codes, algorithm 3.0 asked for, 2.0 given`, no more
 `MRCErrorDomain`, and the yellow frame with the link when a code is shown.
+
+## Round 149: the colours, and a sharper viewfinder
+
+Until now all four sensors had one colour matrix, "typical of a phone's", and a white balance that started from no gains and only
+looked at what was nearly grey with the gains it had. By daylight it never got there: a colour chart came out up to 168 steps of
+255 off in its greys (`tests/test_camera_colours.py`, which has the old way beside the new).
+
+- `camera_sensors.h`: what Samsung publishes of each sensor, under daylight and a filament lamp. `isp_own_tuning()` makes from it
+  the line of the lights people use (2300 to 10000 K) as this sensor sees them, and the matrix to sRGB, between the two by the
+  light's temperature. A check from the phone: 1.19 and 2.16 measured under the lamp at home, 1.16 to 1.27 and 2.14 to 2.33 made here.
+- The white balance looks for a heap, not for a mean: which light would make the most of the picture grey, the bluer of two heaps
+  nearly alike (wood and skin are warmer than white), no lamps where there is as much light as outdoors. The first frame at once; a
+  change of camera keeps the light. The chart: the light within 1 %, the patches 1 to 7 steps off.
+- The preview was one point for four of the sensor's pixels, 1008x756, blown up. The green pixels' own detail is added to its
+  brightness (`detail_row()`, `fine_row()`): lines two pixels wide have a quarter more contrast. About 5 ms more of one core of the PC a frame.
+
+Not yet: the lens shading of these lenses (the same gentle one for all), the sensor's full 12 MP mode, several frames merged into one.

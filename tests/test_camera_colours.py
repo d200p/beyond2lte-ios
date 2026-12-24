@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""The colours of the S10's four sensors (userspace/camera27: camera_sensors.h, isp_own_tuning(), isp_awb()).
+
+A colour chart (24 patches: skin, sky, leaves, the primaries, six greys) as each sensor would see it under lamps and daylight, by
+the numbers Samsung publishes of it, made into a frame and developed as the Camera app's are: the white balance has to find
+the light by itself, in the first frame, and the patches have to come out as they are. What was there before round 149, one
+matrix "typical of a phone's" for every sensor, is measured beside it.
+"""
+from pathlib import Path
+import importlib.util
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("test_camera_isp", ROOT / "tests/test_camera_isp.py")
+isp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(isp)
+
+TEST = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static char *test_getenv(const char *name) { (void)name; return NULL; }
+#define getenv test_getenv
+#define __thread
+#include "camera_isp.c"
+
+/* the chart in sRGB, as it is commonly given */
+static const uint8_t chart[24][3] = {
+ { 115, 82, 68 }, { 194, 150, 130 }, { 98, 122, 157 }, { 87, 108, 67 }, { 133, 128, 177 }, { 103, 189, 170 },
+ { 214, 126, 44 }, { 80, 91, 166 }, { 193, 90, 99 }, { 94, 60, 108 }, { 157, 188, 64 }, { 224, 163, 46 },
+ { 56, 61, 150 }, { 70, 148, 73 }, { 175, 54, 60 }, { 231, 199, 31 }, { 187, 86, 149 }, { 8, 133, 161 },
+ { 243, 243, 242 }, { 200, 200, 200 }, { 160, 160, 160 }, { 122, 122, 121 }, { 85, 85, 85 }, { 52, 52, 52 },
+};
+static double linear(double v) { v /= 255; return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); }
+static void by(const double m[9], const double v[3], double o[3]) { for (int i = 0; i < 3; i++) o[i] = m[3 * i] * v[0] + m[3 * i + 1] * v[1] + m[3 * i + 2] * v[2]; }
+
+/* a colour of sRGB as this sensor gives it under this light, green of white 1 (the eye's own white moved to the light's: Bradford) */
+static void seen(const struct sensor_colour *s, double cct, double x, double y, const double rgb[3], double o[3]) {
+ static const double srgb[9] = { 0.4124564, 0.3575761, 0.1804375, 0.2126729, 0.7151522, 0.0721750, 0.0193339, 0.1191920, 0.9503041 };
+ static const double cone[9] = { 0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296 };
+ static const double back[9] = { 0.9869929, -0.1470543, 0.1599627, 0.4323053, 0.5183603, 0.0492912, -0.0085287, 0.0400428, 0.9684867 };
+ const double d65[3] = { 0.95047, 1, 1.08883 }, here[3] = { x / y, 1, (1 - x - y) / y };
+ const double lamp = cct <= 0 ? 0 : (1 / cct - 1.0 / 6504) / (1.0 / 2856 - 1.0 / 6504), a = lamp < 0 ? 0 : lamp > 1 ? 1 : lamp;
+ double xyz[3], c[3], w0[3], w1[3], m[9], white[3];
+ by(srgb, rgb, xyz); by(cone, xyz, c); by(cone, d65, w0); by(cone, here, w1);
+ for (int i = 0; i < 3; i++) c[i] *= w1[i] / w0[i];
+ by(back, c, xyz);
+ for (int i = 0; i < 9; i++) m[i] = ((1 - a) * s->from_xyz[0][i] + a * s->from_xyz[1][i]) / 1024;
+ by(m, xyz, o); by(m, here, white);
+ for (int i = 0; i < 3; i++) o[i] /= white[1];
+}
+
+#define T(x) (int)(x), (int)((x) * 10) % 10             /* (a number with one decimal, for a small printf too) */
+enum { W = 480, H = 320 };
+static uint8_t raw[W / 4 * 5 * H];
+/* what each patch of the 6 x 4 sheet gives, at an exposure where white is at `level` of 959 */
+static void frame(struct hakios_camera_frame *f, uint32_t sensor, double cam[24][3], double level) {
+ int r, b;
+ memset(f, 0, sizeof *f); memcpy(f->magic, HAKIOS_CAMERA_MAGIC, 8);
+ f->header_bytes = sizeof *f; f->width = W; f->height = H; f->stride = W / 4 * 5; f->format = 1; f->bayer = 1; f->black = 64; f->sensor = sensor;
+ f->gain = 32; f->gain_unity = 32; f->gain_max = 512; f->sequence = 1;
+ memset(raw, 0, sizeof raw); cell_places(1, &r, &b);
+ for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
+  const double *c = cam[y / (H / 4) * 6 + x / (W / 6)]; int site = (int)((y & 1) * 2 + (x & 1));
+  int v = (int)(64 + level * (site == r ? c[0] : site == b ? c[2] : c[1]) + 0.5); uint8_t *g = raw + (size_t)y * f->stride + x / 4 * 5;
+  v = v < 0 ? 0 : v > 1023 ? 1023 : v; g[x % 4] = (uint8_t)(v >> 2); g[4] = (uint8_t)(g[4] | (v & 3) << (2 * (x % 4)));
+ }
+}
+/* how far the developed patches are from the chart: the mean of the largest of the three, in 8-bit steps of sRGB */
+static double off(struct isp *isp, const struct hakios_camera_frame *f, double level, double *worst_grey) {
+ double sum = 0; struct pipe p; pipe_init(isp, &p); *worst_grey = 0;
+ for (int i = 0; i < 24; i++) {
+  int v[4], r, b; double most = 0, out[3]; cell_places(1, &r, &b);
+  cell(raw + (size_t)(i / 6 * (H / 4) + H / 8) / 2 * 2 * f->stride, f, (uint32_t)(i % 6 * (W / 6) + W / 12) / 2, v);
+  float in[3] = { (float)v[r] * p.wb[0], (v[0] + v[1] + v[2] + v[3] - v[r] - v[b]) * 0.5f * p.wb[1], (float)v[b] * p.wb[2] };
+  for (int c = 0; c < 3; c++) {
+   double l = (p.m[c][0] * in[0] + p.m[c][1] * in[1] + p.m[c][2] * in[2]) / (level / WHITE);      /* (white at white: no exposure's error) */
+   out[c] = isp->srgb[l < 0 ? 0 : l > LUT_WHITE ? LUT_WHITE : (int)(l + 0.5)];
+   double d = out[c] - chart[i][c]; d = d < 0 ? -d : d; most = d > most ? d : most;
+  }
+  if (i >= 18) for (int c = 0; c < 3; c += 2) { double d = out[c] - out[1]; d = d < 0 ? -d : d; *worst_grey = d > *worst_grey ? d : *worst_grey; }
+  sum += most;
+ }
+ return sum / 24;
+}
+
+int main(void) {
+ static const struct { double cct, x, y; float daylight; const char *name; } lights[] = {
+  { 2700, 0.4599, 0.4106, 0, "a warm lamp" }, { 4000, 0.3805, 0.3767, 0, "a cool lamp" }, { 6504, 0.3127, 0.3291, 1, "daylight" }, { 7500, 0.2990, 0.3149, 0.3f, "shade" } };
+ struct hakios_camera_frame f; struct isp_stats st; double cam[24][3], grey, most_own = 0, least_typical = 1e9;
+ for (size_t s = 0; s < 4; s++) for (int l = 0; l < 4; l++) {
+  struct isp isp, old;
+  for (int i = 0; i < 24; i++) {
+   double rgb[3] = { linear(chart[i][0]), linear(chart[i][1]), linear(chart[i][2]) };
+   seen(&sensor_colours[s], lights[l].cct, lights[l].x, lights[l].y, rgb, cam[i]);
+  }
+  frame(&f, sensor_colours[s].sensor, cam, 420);
+  /* the first frame: the light found, and the sensor's matrix for it */
+  isp_init(&isp); assert(isp_own_tuning(&isp, sensor_colours[s].sensor) && isp.tuning->own); isp.daylight = lights[l].daylight;
+  isp_measure(&isp, &f, raw, &st); isp_awb(&isp, &st); isp.lsc.on = false; isp_general(&isp, 1);
+  const float found = isp_cct(&isp), miss = found > lights[l].cct ? found / (float)lights[l].cct : (float)lights[l].cct / found;
+  double own = off(&isp, &f, 420, &grey);
+  /* the frames after it change nothing much: it does not wander */
+  for (int n = 0; n < 60; n++) { isp.lsc.on = false; isp_measure(&isp, &f, raw, &st); isp_awb(&isp, &st); }
+  const float later = isp_cct(&isp) / found;
+  /* as it was: grey world from no gains at all, a second of it, the typical matrix */
+  isp_init(&old);
+  for (int n = 0; n < 60; n++) { old.lsc.on = false; isp_measure(&old, &f, raw, &st); isp_awb(&old, &st); }
+  old.lsc.on = false; isp_general(&old, 1);
+  double oldgrey, typical = off(&old, &f, 420, &oldgrey);
+  printf("sensor %u, %s: light found %d K; patches %d.%d off, greys %d.%d (before: %d.%d and %d.%d)\n", sensor_colours[s].sensor, lights[l].name,
+      (int)found, T(own), T(grey), T(typical), T(oldgrey));
+  assert(miss < 1.12f && later > 0.95f && later < 1.05f && own < 12 && grey < 12);
+  assert(own < typical);
+  most_own = own > most_own ? own : most_own; least_typical = typical < least_typical ? typical : least_typical;
+  for (int c = 0; c < 3; c++) { float sum = isp.ccm[c][0] + isp.ccm[c][1] + isp.ccm[c][2]; assert(sum > 0.999f && sum < 1.001f); }
+  /* another camera: at the same light at once, whatever the picture is of */
+  assert(isp_own_tuning(&isp, sensor_colours[(s + 1) % 4].sensor)); assert(isp_cct(&isp) / (found * later) > 0.97f && isp_cct(&isp) / (found * later) < 1.03f);
+  assert(!isp_own_tuning(&isp, 0) && isp.tuning == NULL && isp_cct(&isp) == 0);       /* and one nobody has the colours of: the typical one's */
+  isp.lsc.on = false; isp_general(&isp, 1); assert(isp.ccm[0][0] > 1.44f && isp.ccm[0][0] < 1.46f);
+ }
+ /* a picture full of wood, of leaves, of a red wall, by daylight: never taken for lamplight or for a green light */
+ static const uint8_t full[3][3] = { { 168, 118, 72 }, { 70, 120, 50 }, { 170, 50, 45 } };
+ for (int k = 0; k < 3; k++) {
+  struct isp isp; double rgb[3] = { linear(full[k][0]), linear(full[k][1]), linear(full[k][2]) };
+  for (int i = 0; i < 24; i++) seen(&sensor_colours[0], 5500, 0.3325, 0.3476, rgb, cam[i]);
+  frame(&f, 1, cam, 800);
+  isp_init(&isp); assert(isp_own_tuning(&isp, 1)); isp.daylight = 1;
+  for (int n = 0; n < 60; n++) { isp_measure(&isp, &f, raw, &st); isp_awb(&isp, &st); }
+  printf("a picture full of colour %d by daylight: %d K, gains %d.%d %d.%d\n", k, (int)isp_cct(&isp), T(isp.wb[0]), T(isp.wb[2]));
+  assert(isp_cct(&isp) > 5000 && isp_cct(&isp) < 7000);
+ }
+ /* a black frame says nothing: the first one that shows something is still taken whole */
+ struct isp isp; for (int i = 0; i < 24; i++) cam[i][0] = cam[i][1] = cam[i][2] = 0;
+ frame(&f, 1, cam, 420); isp_init(&isp); assert(isp_own_tuning(&isp, 1)); isp_measure(&isp, &f, raw, &st); isp_awb(&isp, &st); assert(!isp.white && isp.wb[0] == 1);
+ printf("the four sensors' colours: at worst %d.%d steps off, where the typical matrix was at best %d.%d\n", T(most_own), T(least_typical));
+ return 0;
+}
+'''
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        for name, text in isp.FAKES.items():
+            (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / "fake" / name).write_text(text)
+        (tmp / "t.c").write_text(TEST)
+        subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
+                        "-I", str(ROOT / "userspace/camera27"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+        subprocess.run([str(tmp / "t")], check=True)

@@ -26,6 +26,12 @@ struct isp_stats {
 	 */
 	double          grey[2], neutral[2];
 	uint32_t        grey_cells, neutral_cells;
+	/*
+	 * With the sensor's own colours known (isp_own_tuning()), the nearly grey ones are those that would be grey under some
+	 * light, and here by which: their weight (a bright one's up to four times a dark one's), and red's and blue's over green.
+	 */
+#define GREY_PLACES     34              /* three to a step of the reference lights */
+	float           at[GREY_PLACES], at_grey[GREY_PLACES][2];
 	double          spot;           /* green's mean in AE's window (isp->ae_window), when it is a small one */
 	uint32_t        spot_cells;     /* (0: it is not) */
 };
@@ -68,6 +74,14 @@ struct isp_tuning {
 	uint32_t        refs;
 	float           ref[16][3];
 	void            *file;
+	/*
+	 * Or made here, from how the sensor sees colour (isp_own_tuning(), S10 port, round 149): no tables then, but the matrix to
+	 * linear sRGB under daylight and under a filament lamp; and for each step of 1/32 of red over green and of blue over
+	 * green, where on the line of the lights such a cell would be a grey (GREY_PLACES: nowhere near it).
+	 */
+	bool            own;
+	float           to_srgb[2][9];
+	uint8_t         place[64][64];
 };
 
 struct isp {
@@ -80,6 +94,7 @@ struct isp {
 	struct isp_lsc  lsc;
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve (isp_tone()'s) */
 	float           srgb[4096];     /* that curve alone, 0 to 255 */
+	float           detail;         /* how much of what only single pixels show the preview gets (isp_init(): 1.2; 0: none) */
 	float           lift, toned;    /* how much the darks are raised, and in the table as it is (0: isp_init()'s) */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
@@ -96,13 +111,18 @@ struct isp {
 	float           bias_had;       /* the bias in what was asked for last */
 	double          asked_total;    /* that exposure, all of its gains with it */
 	double          held;           /* held back so much for what is bright in the picture, at no bias */
-	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
+	struct isp_tuning *tuning;              /* isp_load_tuning()'s or isp_own_tuning()'s, or none */
+	bool            white;          /* the white balance has been set by a frame (until then: the first one's whole) */
+	float           daylight;       /* 0 to 1: how sure it is, by the light there is, that it is daylight (the white balance's) */
 };
 
 void isp_init(struct isp *isp);
 /* the tone curve for the exposure as isp_ae() has it: each frame, after it */
 void isp_tone(struct isp *isp);
-/* a colour matrix and a lens shading for a sensor without a tuning of its own; gain: the frame's over the least */
+/*
+ * A colour matrix and a lens shading for a sensor without tables of its own: the matrix is the sensor's (isp_own_tuning()) for the
+ * light the white balance is at, or what is typical of a phone's; gain: the frame's over the least.
+ */
 void isp_general(struct isp *isp, float gain);
 /*
  * How sharp the picture is in a part of the frame (fractions of it, x0 < x1, y0 < y1): the squares of
@@ -149,7 +169,12 @@ bool isp_lsc_from_flat(struct isp *isp, const struct hakios_camera_frame *f, con
 void isp_set_ccm(struct isp *isp, const float m[9]);
 /* the tuning in PATH (tools/camtuning.py's) in place of the one there was: false, and none, if it is not one */
 bool isp_load_tuning(struct isp *isp, const char *path);
-/* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning */
+/*
+ * The tuning made from what the sensor's maker publishes of its colours (camera_sensors.h), in place of the one there was: false,
+ * and none, for a sensor that is not there. The white balance is brought to the new sensor's at the light it was at.
+ */
+bool isp_own_tuning(struct isp *isp, uint32_t sensor);
+/* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning's tables */
 void isp_tune(struct isp *isp, float lux_index, float cct);
 /* the colour temperature the white balance is at, by the tuning's reference lights (0: there are none) */
 float isp_cct(const struct isp *isp);

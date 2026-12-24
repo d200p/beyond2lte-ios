@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "camera_isp.h"
+#include "camera_sensors.h"
 
 #define WHITE           959             /* 1023 less the black level of 64 */
 #define LUT_WHITE       3836            /* WHITE in the gamma table's steps */
@@ -35,6 +36,7 @@ isp_init(struct isp *isp)
 		isp->gamma[i] = (uint8_t)(v * 255 + 0.5);
 	}
 	isp->lift = 1;
+	isp->detail = 1.2f;
 }
 
 /*
@@ -73,18 +75,25 @@ isp_tone(struct isp *isp)
  * the lens leaves them.
  *
  * The matrix is the one that turns the colours of a phone's sensor of these years, in daylight, into sRGB's; between two such
- * sensors it differs by less than either does from none. It makes the noise larger, so in the dark there is less of it. The
+ * sensors it differs by less than either does from none. (Round 149: the S10's four have their own, isp_own_tuning(): the
+ * wide one's red wants 0.9 of green taken off it where the typical one takes 0.27, and everything still looked washed out.)
+ * It makes the noise larger, so in the dark there is less of it. The
  * corners get 1.4 times the middle, about half of what such a lens loses there: too little rather than too much, which would
  * show as a bright frame. Greys stay grey in both.
  */
+static float lamplight(float cct);
 void
 isp_general(struct isp *isp, float gain)
 {
 	static const float typical[9] = { 1.45f, -0.27f, -0.18f, -0.20f, 1.44f, -0.24f, -0.01f, -0.45f, 1.46f };
 	const float some = gain <= 4 ? 1 : gain >= 16 ? 0.5f : 1 - 0.5f * (gain - 4) / 12;
+	const bool own = isp->tuning != NULL && isp->tuning->own;
+	const float lamp = own ? lamplight(isp_cct(isp)) : 0;
 
 	for (int i = 0; i < 9; i++) {
-		isp->ccm[i / 3][i % 3] = (i % 4 == 0 ? 1 - some : 0) + some * typical[i];
+		const float m = own ? (1 - lamp) * isp->tuning->to_srgb[0][i] + lamp * isp->tuning->to_srgb[1][i] : typical[i];
+
+		isp->ccm[i / 3][i % 3] = (i % 4 == 0 ? 1 - some : 0) + some * m;
 	}
 	if (isp->lsc.on) {
 		return;
@@ -276,8 +285,24 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 				 */
 				if (isp != NULL) {
 					float wr = cr * isp->wb[0] / cg, wb = cb * isp->wb[2] / cg;
+					bool near = wr > 0.75f && wr < 1.33f && wb > 0.75f && wb < 1.33f;
 
-					if (wr > 0.75f && wr < 1.33f && wb > 0.75f && wb < 1.33f) {
+					/*
+					 * With the sensor's own colours known: what can be a grey under some light, whatever the white
+					 * balance is at now. Grass, a blue door, a red jumper are not, and no longer pull it to them.
+					 */
+					if (isp->tuning != NULL && isp->tuning->own) {
+						const float qr = cr / cg, qb = cb / cg, weight = 1 + (g > 600 ? 600 : g) * 0.005f;
+						const int at = qr < 63.0f / 32 && qb < 63.0f / 32 ? isp->tuning->place[(int)(qr * 32)][(int)(qb * 32)] : GREY_PLACES;
+
+						near = at < GREY_PLACES;
+						if (near) {
+							s->at[at] += weight;
+							s->at_grey[at][0] += weight * qr;
+							s->at_grey[at][1] += weight * qb;
+						}
+					}
+					if (near) {
 						neutral[0] += cr / cg;
 						neutral[1] += cb / cg;
 						s->neutral_cells++;
@@ -455,6 +480,22 @@ on_reference_line(const struct isp_tuning *t, float rg, float bg, uint32_t *segm
 	}
 }
 
+/* what a grey is on that line at a colour temperature, no further than its ends */
+static void
+reference_at(const struct isp_tuning *t, float cct, float *rg, float *bg)
+{
+	uint32_t i = 0;
+	float u;
+
+	while (i + 2 < t->refs && cct < t->ref[i + 1][2]) {
+		i++;
+	}
+	u = (t->ref[i][2] - cct) / (t->ref[i][2] - t->ref[i + 1][2]);
+	u = u < 0 ? 0 : u > 1 ? 1 : u;
+	*rg = expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
+	*bg = expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+}
+
 float
 isp_cct(const struct isp *isp)
 {
@@ -469,16 +510,85 @@ isp_cct(const struct isp *isp)
 	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
 }
 
+/*
+ * With the sensor's own colours known (S10 port, round 149): the light by which the most of the picture would be grey.
+ *
+ * Not the mean of what may be grey: skin, wood, brick lie on the line of the lights too, and the mean of a white wall and a wooden
+ * table is a light that neither has seen (the chart of tests/test_camera_colours.py by daylight: 4800 K for 6500). A white or grey
+ * thing under one light is a heap at one place of the line. And most of what is neither white nor grey is warmer than it, so of
+ * two heaps nearly alike the bluer one is the grey. Outdoors a lamp is not likely, nor indoors the blue of the shade.
+ */
+static bool
+awb_heap(const struct isp *isp, const struct isp_stats *s, float *rg, float *bg)
+{
+	const struct isp_tuning *t = isp->tuning;
+	const float day = isp->daylight < 0 ? 0 : isp->daylight > 1 ? 1 : isp->daylight;
+	float score[GREY_PLACES], best = 0, weight = 0, sum[2] = { 0, 0 };
+	int now = -10, at = -1;
+
+	if (s->neutral_cells * 64 < s->cells) {
+		return false;
+	}
+	if (isp->white) {
+		uint32_t i;
+		float u;
+
+		on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u);
+		now = (int)((i + u) * 3);
+	}
+	for (int i = 0; i < GREY_PLACES; i++) {
+		const uint32_t step = i / 3 + 1 < (int)t->refs ? (uint32_t)i / 3 : t->refs - 2;
+		const float cct = t->ref[step][2] + (i % 3 + 0.5f) / 3 * (t->ref[step + 1][2] - t->ref[step][2]);
+		const float outside = cct >= 4800 ? 1 : cct <= 4000 ? 0.1f : 0.1f + 0.9f * (cct - 4000) / 800, inside = cct > 7000 ? 0.6f : 1;
+
+		score[i] = (s->at[i] + (i > 0 ? s->at[i - 1] : 0) + (i + 1 < GREY_PLACES ? s->at[i + 1] : 0)) *
+		    (day * outside + (1 - day) * inside) * (i - now <= 1 && now - i <= 1 ? 1.2f : 1);
+		best = score[i] > best ? score[i] : best;
+	}
+	for (int i = 0; i < GREY_PLACES && at < 0; i++) {
+		if (score[i] > 0 && score[i] >= 0.6f * best && (i == 0 || score[i] >= score[i - 1]) &&
+		    (i + 1 == GREY_PLACES || score[i] >= score[i + 1])) {
+			at = i;
+		}
+	}
+	for (int i = at - 1; at >= 0 && i <= at + 1; i++) {
+		if (i >= 0 && i < GREY_PLACES) {
+			weight += s->at[i];
+			sum[0] += s->at_grey[i][0];
+			sum[1] += s->at_grey[i][1];
+		}
+	}
+	if (weight <= 0) {
+		return false;
+	}
+	*rg = sum[0] / weight;
+	*bg = sum[1] / weight;
+	return true;
+}
+
 void
 isp_awb(struct isp *isp, const struct isp_stats *s)
 {
+	const bool own = isp->tuning != NULL && isp->tuning->own;
+	float rg, bg;
 	/*
 	 * The nearly grey cells, when there are enough of them (1 in 32); else every cell neither near
 	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
 	 */
 	float r, b;
 
-	if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
+	if (own && awb_heap(isp, s, &rg, &bg)) {
+		r = 1 / rg;
+		b = 1 / bg;
+	} else if (own && s->grey_cells * 16 >= s->cells) {
+		/* colours only (leaves, a red wall close to): they say nothing of the light. As it was, or what there is most of */
+		if (!isp->white) {
+			reference_at(isp->tuning, isp->daylight > 0.3f ? 5500 : 4000, &rg, &bg);
+			isp->wb[0] = 1 / rg;
+			isp->wb[2] = 1 / bg;
+		}
+		return;
+	} else if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
 		r = (float)(1 / s->neutral[0]);
 		b = (float)(1 / s->neutral[1]);
 	} else if (s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01) {
@@ -507,10 +617,27 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 		r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
 		b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
 	}
+	/*
+	 * Where there is as much light as only the sky gives, it is not a lamp's: a wall of brick, a wooden table or a face that
+	 * fills the picture lies on that line too, and would have been taken for a white one by lamplight.
+	 */
+	if (own && isp->daylight > 0) {
+		const float least = 2300 + (isp->daylight > 1 ? 1 : isp->daylight) * 2900;
+
+		reference_at(isp->tuning, least, &rg, &bg);
+		if (1 / r > rg) {
+			r = 1 / rg;
+			b = 1 / bg;
+		}
+	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
-	isp->wb[0] = isp->wb[0] * 0.9f + r * 0.1f;
-	isp->wb[2] = isp->wb[2] * 0.9f + b * 0.1f;
+	/* (the first frame with something to see: at once, or the viewfinder opened green and took a second to come round) */
+	const float share = isp->white || !own ? 0.1f : 1;
+
+	isp->white = true;
+	isp->wb[0] += (r - isp->wb[0]) * share;
+	isp->wb[2] += (b - isp->wb[2]) * share;
 }
 
 /* the part of the sensor's cells the picture shows: its middle, in the picture's proportions, 1/zoom of it each way */
@@ -856,7 +983,85 @@ unpack_cells(const struct hakios_camera_frame *f, const uint8_t *raw, uint32_t c
  *     blending R, G and B, within a step's rounding. Cb and Cr are the mean of their four pixels, as they were;
  *   - a picture's row is first the blend of two rows of cells, then of its columns.
  * tests/test_camera_isp.py has it beside the plain sums.
+ *
+ * And (round 149) what the cells cannot show. A cell is one point of the picture and four of the sensor, so the preview was
+ * 1008x756 points blown up to 1572x1178: soft, whatever the lens. Half of the sensor's pixels are green, though, and the
+ * brightness is mostly green: detail_row() makes what each pixel of the sensor is above or below the cells' smooth green
+ * around it, and the picture's Y gets it, as steep as the tone curve is there. Less of it as the gain rises, none at 12x (it
+ * would be noise); what is smaller than the noise is left out at any gain.
  */
+static inline int16_t
+less_noise(int16_t d, int16_t noise)
+{
+	const int16_t over = (int16_t)(d - noise), under = (int16_t)(d + noise);
+
+	return over > 0 ? over : under < 0 ? under : 0;
+}
+
+/*
+ * A row of the sensor, 2 * n pixels from a cell's first: own, and the rows above and below it (the same colours in both), each with
+ * the pixel before and after; green_first: its even pixels are green ones. near, far: twice the greens of this row of cells and of
+ * the one on this row's side, each with a cell before and after. room: for n + 2. `edges`: 1 the first pixel, 2 the last one, has
+ * no neighbour. (Everything in 16 bits, eight at a time: twice a green is at most 2 * 1023, and 16 of those are added.)
+ */
+static void
+detail_row(const int16_t *restrict above, const int16_t *restrict own, const int16_t *restrict below, bool green_first,
+    const int16_t *restrict near, const int16_t *restrict far, uint32_t n, int16_t noise, int edges, int16_t *restrict room,
+    int16_t *restrict out)
+{
+	const int16_t *restrict greens = own + (green_first ? 0 : 1), *restrict before = own + (green_first ? 0 : -1);
+	const int16_t *restrict up = above + (green_first ? 1 : 0), *restrict down = below + (green_first ? 1 : 0);
+	int16_t *restrict og = out + (green_first ? 0 : 1), *restrict oo = out + (green_first ? 1 : 0);
+	const int left = green_first ? -1 : 1;          /* the green's cell neighbour is on its side, the other pixel's on the other */
+
+	for (uint32_t i = 0; i < n + 2; i++) {
+		room[i] = (int16_t)(3 * near[(int)i - 1] + far[(int)i - 1]);
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		const int16_t here = (int16_t)(3 * room[i + 1]);
+
+		og[2 * i] = less_noise((int16_t)(greens[2 * i] - ((here + room[(int)i + 1 + left] + 16) >> 5)), noise);
+	}
+	/* red's or blue's pixel: the green between its neighbours, along the way in which they are more alike (an edge stays one) */
+	for (uint32_t i = 0; i < n; i++) {
+		const int16_t a = before[2 * i], b = before[2 * i + 2], u = up[2 * i], d = down[2 * i];
+		const int16_t across = (int16_t)(a > b ? a - b : b - a), along = (int16_t)(u > d ? u - d : d - u);
+		const int16_t two = (int16_t)(across < along ? a + b : across > along ? u + d : (a + b + u + d + 1) >> 1);
+		const int16_t here = (int16_t)(3 * room[i + 1]);
+
+		oo[2 * i] = less_noise((int16_t)((two >> 1) - ((here + room[(int)i + 1 - left] + 16) >> 5)), noise);
+	}
+	if (edges & 1) {
+		out[0] = 0;
+	}
+	if (edges & 2) {
+		out[2 * n - 1] = 0;
+	}
+}
+
+/*
+ * A row of the picture's Y at the sensor's own width, in 1/64ths: that of the cells (m, in 1/256ths, a cell before and after),
+ * three quarters of the nearer and one of the other, and the detail of the two rows of the sensor it lies between.
+ */
+static void
+fine_row(const uint16_t *restrict m, const int16_t *restrict fa, const int16_t *restrict fz, int32_t wz, const uint16_t *restrict steep,
+    uint32_t n, int16_t low, int16_t high, int16_t *restrict out)
+{
+	const int32_t wa = 256 - wz;
+
+	for (int side = 0; side < 2; side++) {
+		const uint16_t *restrict other = m + (side ? 1 : -1);
+
+		for (uint32_t i = 0; i < n; i++) {
+			const int32_t base = ((int32_t)3 * m[i] + other[i] + 8) >> 4;
+			const int32_t d = (fa[2 * i + (uint32_t)side] * wa + fz[2 * i + (uint32_t)side] * wz) >> 4;
+			const int32_t v = base + ((d * steep[i] + 32) >> 6);
+
+			out[2 * i + (uint32_t)side] = (int16_t)(v < low ? low : v > high ? high : v);
+		}
+	}
+}
+
 static bool
 render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y,
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
@@ -884,15 +1089,25 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	const float sx = (float)cw / width, sy = (float)ch / height;
 	const uint32_t top = isp->turned ? height - end_row : first_row, bottom = isp->turned ? height - 1 - first_row : end_row - 1;
 	const uint32_t lo = between(x0 + 0.5f * sx - 0.5f, cells_w, &weight), hi = between(x0 + (width - 0.5f) * sx - 0.5f, cells_w, &weight) + 1;
-	const uint32_t ylo = between(y0 + (top + 0.5f) * sy - 0.5f, cells_h, &weight);
-	const uint32_t yhi = between(y0 + (bottom + 0.5f) * sy - 0.5f, cells_h, &weight) + 1;
+	const float gain = f->gain_unity ? (float)f->gain / f->gain_unity : 1;
+	const float smooth = gain <= 2 ? 0 : gain >= 16 ? 0.5f : 0.5f * (gain - 2) / 14;
+	const float detail = isp->detail * (gain <= 4 ? 1 : gain >= 12 ? 0 : (12 - gain) / 8);
+	uint32_t ylo = between(y0 + (top + 0.5f) * sy - 0.5f, cells_h, &weight);
+	uint32_t yhi = between(y0 + (bottom + 0.5f) * sy - 0.5f, cells_h, &weight) + 1;
+
+	if (detail > 0) {               /* (a row of the sensor's pixels takes from the cells on both sides of its own) */
+		ylo -= ylo > 0 ? 1 : 0;
+		yhi += yhi + 1 < cells_h ? 1 : 0;
+	}
 	const uint32_t gx0 = lo > 0 ? lo - 1 : 0, gx1 = hi + 1 < cells_w ? hi + 1 : cells_w - 1;
 	const uint32_t gy0 = ylo > 0 ? ylo - 1 : 0, gy1 = yhi + 1 < cells_h ? yhi + 1 : cells_h - 1;
 	const uint32_t ncols = hi - lo + 1, nrows = yhi - ylo + 1, gw = gx1 - gx0 + 1, gh = gy1 - gy0 + 1;
 	/* a plane's row has a zero before and after: what the sums find beyond the sensor's edge */
 	const size_t wide = gw + 2, plane = wide * gh;
-	uint8_t *at = scratch((3 * plane + 3 * wide + 5 * (size_t)ncols) * sizeof(float) + (6 * (size_t)ncols + width + half) * sizeof(uint32_t) +
-	    2 * ((size_t)gw * 2 + 8) * sizeof(int16_t) + (3 * (size_t)ncols + 1 + width + 3 * (size_t)half) * sizeof(uint16_t) + 3 * (size_t)ncols * nrows);
+	const size_t line = (size_t)gw * 2 + 8, fine = 2 * (size_t)ncols;       /* a row of the sensor as it is read, and of its detail */
+	uint8_t *at = scratch((3 * plane + 3 * wide + 5 * (size_t)ncols) * sizeof(float) + (6 * (size_t)ncols + 2 * (size_t)width + half) * sizeof(uint32_t) +
+	    (2 * gh * line + 2 * nrows * fine + fine + gh * wide + ncols + 2) * sizeof(int16_t) +
+	    (3 * (size_t)ncols + 1 + ncols + 2 + 2 * (size_t)width + 3 * (size_t)half + (size_t)ncols * nrows) * sizeof(uint16_t) + 3 * (size_t)ncols * nrows);
 
 	if (at == NULL) {
 		return false;
@@ -901,12 +1116,11 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	float *restrict lin = TAKE(float, 3 * plane), *restrict sums = TAKE(float, 3 * wide), *restrict share = TAKE(float, ncols);
 	float *restrict lens = TAKE(float, 3 * (size_t)ncols), *restrict lens_t = TAKE(float, ncols);
 	int32_t *restrict steps = TAKE(int32_t, 3 * (size_t)ncols), *restrict lens_x = TAKE(int32_t, 3 * (size_t)ncols);
-	uint32_t *col = TAKE(uint32_t, width), *col_c = TAKE(uint32_t, half);
-	int16_t *lines[2];
-
-	lines[0] = TAKE(int16_t, (size_t)gw * 2 + 8);
-	lines[1] = TAKE(int16_t, (size_t)gw * 2 + 8);
+	uint32_t *col = TAKE(uint32_t, width), *col_c = TAKE(uint32_t, half), *col_f = TAKE(uint32_t, width);
+	int16_t *lines[2], *sensor = TAKE(int16_t, 2 * gh * line), *fines = TAKE(int16_t, 2 * nrows * fine), *restrict fine_mixed = TAKE(int16_t, fine);
+	int16_t *greens = TAKE(int16_t, gh * wide), *room = TAKE(int16_t, ncols + 2);
 	uint16_t *restrict mixed = TAKE(uint16_t, 3 * (size_t)ncols + 1), *col_w = TAKE(uint16_t, width), *col_cw = TAKE(uint16_t, 3 * (size_t)half);
+	uint16_t *col_fw = TAKE(uint16_t, width), *steep = TAKE(uint16_t, (size_t)ncols * nrows), *padded = TAKE(uint16_t, ncols + 2);
 	uint8_t *cells = TAKE(uint8_t, 3 * (size_t)ncols * nrows);
 #undef TAKE
 
@@ -918,6 +1132,13 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 
 		col[x] = between(x0 + (src + 0.5f) * sx - 0.5f, cells_w, &weight) - lo;
 		col_w[x] = (uint16_t)weight;
+		/* (the same place among the sensor's pixels: a cell's middle is between its two) */
+		col_f[x] = between(2 * (x0 + (src + 0.5f) * sx) - 0.5f, 2 * cells_w, &weight) - 2 * lo;
+		col_fw[x] = (uint16_t)weight;
+		if (col_f[x] > fine - 2) {              /* (before the first cell's middle, or past the last one's) */
+			col_fw[x] = col_f[x] > fine ? 0 : 256;
+			col_f[x] = col_f[x] > fine ? 0 : (uint32_t)fine - 2;
+		}
 	}
 	for (uint32_t i = 0; i < half; i++) {
 		const uint32_t x1 = 2 * i + 1 < width ? 2 * i + 1 : 2 * i, src0 = isp->turned ? width - 1 - 2 * i : 2 * i;
@@ -941,11 +1162,40 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	for (uint32_t cy = gy0; cy <= gy1; cy++) {
 		float *o = lin + (cy - gy0) * wide + 1;
 
+		lines[0] = sensor + 2 * (size_t)(cy - gy0) * line;
+		lines[1] = lines[0] + line;
 		unpack_cells(f, raw, cy, gx0, gw, r, b, lines, o, o + plane, o + 2 * plane);
 	}
 
-	const float gain = f->gain_unity ? (float)f->gain / f->gain_unity : 1;
-	const float smooth = gain <= 2 ? 0 : gain >= 16 ? 0.5f : 0.5f * (gain - 2) / 14;
+	const int first_green = r == 0 || b == 0 ? 1 : 0;       /* the even row's green is its second pixel, or its first */
+	const int16_t noise = (int16_t)(2 + 1.5f * gain);
+
+	for (uint32_t cy = gy0; detail > 0 && cy <= gy1; cy++) {
+		const int16_t *restrict g0 = sensor + 2 * (size_t)(cy - gy0) * line + (gx0 & 1) * 2 + first_green;
+		const int16_t *restrict g1 = sensor + (2 * (size_t)(cy - gy0) + 1) * line + (gx0 & 1) * 2 + 1 - first_green;
+		int16_t *restrict o = greens + (size_t)(cy - gy0) * wide + 1;
+
+		for (uint32_t i = 0; i < gw; i++) {
+			o[i] = (int16_t)(g0[2 * i] + g1[2 * i]);
+		}
+		o[-1] = o[0];
+		o[gw] = o[gw - 1];
+	}
+	for (uint32_t cy = ylo; detail > 0 && cy <= yhi; cy++) {
+		const int16_t *near = greens + (size_t)(cy - gy0) * wide + 1 + lo - gx0;
+
+		for (int k = 0; k < 2; k++) {
+			const int16_t *own = sensor + (2 * (size_t)(cy - gy0) + (size_t)k) * line + (gx0 & 1) * 2 + 2 * (size_t)(lo - gx0);
+			int16_t *out = fines + (2 * (size_t)(cy - ylo) + (size_t)k) * fine;
+
+			if (k ? cy == cells_h - 1 : cy == 0) {
+				memset(out, 0, fine * sizeof(*out));    /* (the sensor's first row and its last have none beyond them) */
+				continue;
+			}
+			detail_row(own - line, own, own + line, k ? first_green != 0 : first_green == 0, near, k ? near + wide : near - wide, ncols,
+			    noise, (lo == 0 ? 1 : 0) | (hi == cells_w - 1 ? 2 : 0), room, out);
+		}
+	}
 
 	for (uint32_t cy = ylo; cy <= yhi; cy++) {
 		const uint32_t ya = cy > gy0 ? cy - 1 : cy, yb = cy < gy1 ? cy + 1 : cy, edge = lo - gx0 + 1;
@@ -1018,7 +1268,21 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 			oB[i] = (uint8_t)(cb < 0 ? 0 : cb > 255 ? 255 : cb);
 			oR[i] = (uint8_t)(cr < 0 ? 0 : cr > 255 ? 255 : cr);
 		}
+		if (detail > 0) {
+			/* how many steps of Y (in 1/256ths) one of the sensor's makes here: the tone curve's slope, and all the gains */
+			uint16_t *restrict st = steep + (size_t)(cy - ylo) * ncols;
+			const float per = detail * q.wb[1] * (video_range ? 219.0f / 255 : 1) * 256 / 128;
+
+			for (uint32_t i = 0; i < ncols; i++) {
+				const int32_t v = ig[i] > ir[i] ? ig[i] : ir[i];        /* (towards white in any colour it is flat) */
+				const float s = (float)(isp->gamma[v > 4095 - 64 ? 4095 : v + 64] - isp->gamma[v < 64 ? 0 : v - 64]) * per * lg[i];
+
+				st[i] = (uint16_t)(s > 1024 ? 1024 : s);
+			}
+		}
 	}
+	const int16_t low = video_range ? 16 * 64 : 0, high = video_range ? 235 * 64 : 255 * 64;
+
 	/* the picture's rows, two at a time: the brightness of each, then the colours of both */
 	for (uint32_t row = first_row; row < end_row; row += 2) {
 		const uint32_t second = row + 1 < height ? 1 : 0;
@@ -1029,6 +1293,34 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 			const uint8_t *restrict a = cells + (size_t)(c0 - ylo) * 3 * ncols, *restrict z = a + 3 * (size_t)ncols;
 			uint8_t *restrict o = y + (size_t)(row + l) * y_stride;
 
+			if (detail > 0) {
+				/* the same row among the sensor's, and the steepness of the nearer row of cells */
+				uint32_t fw, f0 = between(2 * (y0 + ((l ? src1 : src0) + 0.5f) * sy) - 0.5f, 2 * cells_h, &fw) - 2 * ylo;
+
+				/*
+				 * Of those two rows each is three quarters its own cells and one of the next ones on its side, as
+				 * the columns are in fine_row(): two rows of cells for a pair in different cells, three for one's own.
+				 */
+				const uint32_t c = f0 / 2, odd = f0 & 1, up = c > 0 ? c - 1 : 0, down = c + 1 < nrows ? c + 1 : c;
+				const uint32_t wup = odd ? 0 : (256 - fw) / 4, wdown = odd ? 64 + fw / 2 : fw / 4, wown = 256 - wup - wdown;
+				const uint8_t *restrict cu = cells + (size_t)up * 3 * ncols, *restrict cd = cells + (size_t)down * 3 * ncols;
+				const uint8_t *restrict co = cells + (size_t)c * 3 * ncols;
+
+				for (uint32_t i = 0; i < ncols; i++) {
+					padded[i + 1] = (uint16_t)(cu[i] * wup + co[i] * wown + cd[i] * wdown);
+				}
+				padded[0] = padded[1];
+				padded[ncols + 1] = padded[ncols];
+				fine_row(padded + 1, fines + (size_t)f0 * fine, fines + (size_t)(f0 + 1) * fine, (int32_t)fw,
+				    steep + (size_t)(c0 - ylo + (weight >= 128 ? 1 : 0)) * ncols, ncols, low, high, fine_mixed);
+				for (uint32_t x = 0; x < width; x++) {
+					const int16_t *m = fine_mixed + col_f[x];
+					const uint32_t w = col_fw[x];
+
+					o[x] = (uint8_t)(((uint32_t)m[0] * (256 - w) + (uint32_t)m[1] * w + 8192) >> 14);
+				}
+				continue;
+			}
 			for (uint32_t i = 0; i < ncols; i++) {
 				mixed[i] = (uint16_t)(a[i] * other + z[i] * weight);
 			}
@@ -1293,6 +1585,94 @@ isp_load_tuning(struct isp *isp, const char *path)
  * Where x falls among ascending ranges [from[i], to[i]]: in one (a = b), or between two (a, b and how
  * far from a's end to b's start, 0 to 1); before the first, the first; after the last, the last.
  */
+/* how much of the filament lamp's matrix a light of this colour temperature takes: by its reciprocal, as DNG does */
+static float
+lamplight(float cct)
+{
+	const float share = cct > 0 ? (1 / cct - 1.0f / 6504) / (1.0f / 2856 - 1.0f / 6504) : 0;
+
+	return share < 0 ? 0 : share > 1 ? 1 : share;
+}
+
+bool
+isp_own_tuning(struct isp *isp, uint32_t sensor)
+{
+	/* the lights people use: CIE's daylight down to 5000 K, a black body from 4000 K on, between them some of each (x, y) */
+	static const float light[12][3] = {
+		{ 10000, 0.2788f, 0.2920f }, { 8000, 0.2938f, 0.3092f }, { 6504, 0.3127f, 0.3291f }, { 5500, 0.3325f, 0.3476f },
+		{ 5000, 0.3457f, 0.3587f }, { 4500, 0.3614f, 0.3672f }, { 4000, 0.3805f, 0.3767f }, { 3500, 0.4053f, 0.3909f },
+		{ 3200, 0.4232f, 0.3991f }, { 2856, 0.4471f, 0.4075f }, { 2600, 0.4677f, 0.4123f }, { 2300, 0.4953f, 0.4152f },
+	};
+	/* CIE XYZ under D50 to linear sRGB */
+	static const float srgb[9] = { 3.1338561f, -1.6168667f, -0.4906146f, -0.9787684f, 1.9161415f, 0.0334540f, 0.0719453f,
+		-0.2289914f, 1.4052427f };
+	const struct sensor_colour *s = NULL;
+	struct isp_tuning *t;
+	const float was = isp->white ? isp_cct(isp) : 0;
+
+	for (size_t i = 0; i < sizeof(sensor_colours) / sizeof(sensor_colours[0]); i++) {
+		s = sensor_colours[i].sensor == sensor ? &sensor_colours[i] : s;
+	}
+	t = s != NULL ? calloc(1, sizeof(*t)) : NULL;
+	if (isp->tuning != NULL) {
+		free(isp->tuning->file);
+		free(isp->tuning);
+	}
+	isp->tuning = t;
+	if (t == NULL) {
+		return false;
+	}
+	t->own = true;
+	t->refs = sizeof(light) / sizeof(light[0]);
+	for (uint32_t i = 0; i < t->refs; i++) {
+		const float lamp = lamplight(light[i][0]), xyz[3] = { light[i][1] / light[i][2], 1, (1 - light[i][1] - light[i][2]) / light[i][2] };
+		float c[3] = { 0, 0, 0 };
+
+		for (int j = 0; j < 9; j++) {
+			c[j / 3] += ((1 - lamp) * s->from_xyz[0][j] + lamp * s->from_xyz[1][j]) * xyz[j % 3];
+		}
+		t->ref[i][0] = c[0] / c[1];
+		t->ref[i][1] = c[2] / c[1];
+		t->ref[i][2] = light[i][0];
+	}
+	for (int k = 0; k < 2; k++) {
+		for (int c = 0; c < 3; c++) {
+			float *m = &t->to_srgb[k][3 * c], sum = 0;
+
+			for (int j = 0; j < 3; j++) {
+				for (int x = 0; x < 3; x++) {
+					m[j] += srgb[3 * c + x] * s->to_xyz[k][3 * x + j] / 1024;
+				}
+				sum += m[j];
+			}
+			for (int j = 0; j < 3; j++) {
+				m[j] /= sum;            /* (white is white to the last digit) */
+			}
+		}
+	}
+	/* a sixth off that line, either way, is still a grey: the lights that are not on it, and one sensor's difference from the next */
+	for (int i = 0; i < 64; i++) {
+		for (int j = 0; j < 64; j++) {
+			const float rg = (i + 0.5f) / 32, bg = (j + 0.5f) / 32;
+			uint32_t at;
+			float u, dr, db;
+
+			on_reference_line(t, rg, bg, &at, &u);
+			dr = logf(rg / t->ref[at][0]) - u * logf(t->ref[at + 1][0] / t->ref[at][0]);
+			db = logf(bg / t->ref[at][1]) - u * logf(t->ref[at + 1][1] / t->ref[at][1]);
+			t->place[i][j] = dr * dr + db * db < 0.15f * 0.15f ? (uint8_t)((at + u) * 3) : GREY_PLACES;
+		}
+	}
+	if (was > 0) {
+		float rg, bg;
+
+		reference_at(t, was, &rg, &bg);
+		isp->wb[0] = 1 / rg;
+		isp->wb[2] = 1 / bg;
+	}
+	return true;
+}
+
 static void
 pick(const float *from, const float *to, uint32_t n, float x, uint32_t *a, uint32_t *b, float *t)
 {
@@ -1344,8 +1724,8 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	float m[9], g[4 * LSC_H * LSC_W];
 	const int grid = LSC_H * LSC_W;
 
-	if (t == NULL) {
-		return;
+	if (t == NULL || t->own) {
+		return;                 /* (isp_general()) */
 	}
 	tune_blend(&t->ccm, lux_index, cct, 9, m);
 	isp_set_ccm(isp, m);

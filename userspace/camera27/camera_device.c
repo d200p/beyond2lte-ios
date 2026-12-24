@@ -1392,7 +1392,11 @@ load_tuning(struct isp *isp, uint32_t sensor)
 		say("the %s's colour tuning from %s: %u colour matrices' lights, %u lens shadings'", names[sensor], path,
 		    isp->tuning->ccm.lights, isp->tuning->lsc.lights);
 	} else {
-		say("no colour tuning for sensor %u: what is typical of a phone's instead", sensor);
+		if (isp_own_tuning(isp, sensor)) {
+			say("sensor %u: its own colours, as Samsung publishes them", sensor);
+		} else {
+			say("no colour tuning for sensor %u: what is typical of a phone's instead", sensor);
+		}
 		isp->lsc.on = false;    /* (isp_general() at the next frame) */
 	}
 }
@@ -1696,12 +1700,14 @@ worker(void *context)
 		isp.ae_locked = s->ae_locked;
 		isp.bias = (float)s->ae_bias / 256;
 		window_turned(s->ae_window, turned, isp.ae_window);
-		isp_measure(&isp, f, raw, &st);
-		isp_awb(&isp, &st);
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
-			load_tuning(&isp, f->sensor);
+			load_tuning(&isp, f->sensor);   /* (before the white balance: it is the sensor's) */
 		}
+		isp_measure(&isp, f, raw, &st);
+		/* (1300 lux, and four times that: a lit room has a few hundred) */
+		isp.daylight = (105 - (lux < 0 ? lux_index(&isp, f) : lux)) / 92;
+		isp_awb(&isp, &st);
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
 		 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.
@@ -1709,7 +1715,7 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		if (isp.tuning == NULL) {
+		if (isp.tuning == NULL || isp.tuning->own) {
 			isp_general(&isp, f->gain_unity ? (float)f->gain / f->gain_unity : 1);
 		}
 		isp.zoom = s->zoom;
