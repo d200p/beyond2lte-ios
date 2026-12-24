@@ -2229,3 +2229,12 @@ runs that on the host).
 `B2L_RA_OLD=1` is Mesa's way. `patch_bi_steps.py` times the parts of a
 compilation: for a shader of 300 ms or more the log says `N compiled: nir ..,
 instructions .., optimise .., order .., registers .., clauses .., code .. ms`.
+
+### Round 149: textures whose place is computed, and what is drawn into a shadow
+
+Boot 157's green photographs: iOS scales a picture with kernels whose argument buffer says a texture's place by an expression of the
+function constants (a sum, a choice), not by a number. `air_to_nir.c` took what it could not read for "no texture": the kernel ran,
+wrote nothing, and the picture stayed as its surface was made, green in YCbCr. The expressions are followed now, through the
+constructors that compute them (their `switch` and their typed pointers), and `tests/test_air_places.py` holds them against the
+metadata. A compute kernel's writes count as drawing too, and a surface the Mali cannot use in place, which has a shadow, gets back what
+the GPU wrote into the shadow when the command buffer is done (`b2l_mtl.c`).
