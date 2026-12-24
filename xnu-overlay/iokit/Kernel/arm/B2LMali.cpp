@@ -42,6 +42,7 @@
 #include "b2l_mali_irq.h"
 #include "b2l_mali_ask.h"
 #include "b2l_mali_draw.h"
+#include "b2l_pixel_shift.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_ahead.h"
 #include "b2l_acpm.h"
@@ -3714,16 +3715,24 @@ B2LMali::presentScaled(uint32_t source_id, uint32_t panel_id, uint32_t width, ui
 		struct b2l_mali_pass pass;
 		b2l_mali_pass_begin(&pass, (uint8_t *)buffers[kernelPass]->getBytesNoCopy(), kernelPassVA, &rt);
 		b2l_mali_pass_bounds(&pass, 0, 0, width, height);
-		float zero = 0.0f, one = 1.0f;
+		/* Round 148: the picture a point or two beside its place, against burnt-in ones (b2l_pixel_shift.h). */
+		static int shifting = -1;
+		if (shifting < 0) {
+			int on = 1;
+			(void)PE_parse_boot_argn("b2l_pixel_shift", &on, sizeof(on));
+			shifting = on != 0;
+		}
+		struct b2l_shift away = { 0, 0 };
+		if (shifting) {
+			away = b2l_pixel_shift(nowNS());
+		}
 		struct b2l_mali_quad q = {
-			b2l_int_float(0), b2l_int_float(0), b2l_int_float(width), b2l_int_float(height), 0, 0, 0, 0,
+			b2l_int_float(0), b2l_int_float(0), b2l_int_float(width), b2l_int_float(height),
+			b2l_ratio_float(away.x, width), b2l_ratio_float(away.y, height),
+			b2l_ratio_float((int)width + away.x, width), b2l_ratio_float((int)height + away.y, height),
 			{ 0, 0, 0, 0 }, kernelCodeVA, src[0], (uint32_t)src[2], (uint32_t)src[3], (uint32_t)src[1],
 			B2L_FORMAT_BGRA8_UNORM, B2L_EQ_COPY, 0, 1, 1, 0,
 		};
-		memcpy(&q.u0, &zero, 4);
-		memcpy(&q.v0, &zero, 4);
-		memcpy(&q.u1, &one, 4);
-		memcpy(&q.v1, &one, 4);
 		b2l_mali_pass_add(&pass, &q);
 		struct b2l_mali_submit request = { kernelPassVA + B2L_MALI_PASS_DRAWS, kernelPassVA + B2L_MALI_PASS_FRAGMENT,
 			(uint32_t)kernelPass, (uint32_t)B2L_MALI_PASS_BYTES(pass.draws), 0, 1, { source_id } };

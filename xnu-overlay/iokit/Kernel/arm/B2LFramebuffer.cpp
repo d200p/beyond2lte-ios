@@ -1290,10 +1290,18 @@ AppleCLCD::blankWorker(thread_call_param_t owner, thread_call_param_t unused __u
 	IOLockUnlock(fb->fPanelLock);
 }
 
-/* Round 115: backboardd also sets IOMFBBrightnessLevel on the display itself. */
+/* Round 115: backboardd also sets IOMFBBrightnessLevel (nits, 16.16) on the display itself. Round 148: it stays there, for
+ * the one that reads it: thermalmonitord, which counts the display's share of the heat, asked every five seconds. */
 IOReturn
-AppleCLCD::setProperties(OSObject *properties __unused)
+AppleCLCD::setProperties(OSObject *properties)
 {
+	static const char key[] = "IOMFBBrightnessLevel";
+	OSDictionary *set = OSDynamicCast(OSDictionary, properties);
+	OSNumber *level = set != NULL ? OSDynamicCast(OSNumber, set->getObject(key)) : NULL;
+
+	if (level != NULL) {
+		setProperty(key, level);
+	}
 	return kIOReturnSuccess;
 }
 

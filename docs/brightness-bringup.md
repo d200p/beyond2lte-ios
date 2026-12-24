@@ -63,9 +63,13 @@ On an iPhone, two programs, not libraries (read in 24B156):
 The counting and the correcting themselves are done by Apple's display
 processor (DCP), which the first one only serves. An S10 has none, so naming
 those nodes would start a program that finds nothing to talk to: they stay out
-of the device tree. Its place would be taken by a counter of this port's own (a
-coarse sum of what each spot of the screen has shown) and by moving still
-pictures by a pixel or two; neither is written.
+of the device tree. Half of its place is taken since round 148: the whole
+picture stands up to two of the panel's points beside its place, one further
+every three minutes, so that the clock, the battery and the bar at the bottom do
+not always wear the same ones (`b2l_pixel_shift.h`; the GPU's last copy to the
+panel reads so many points beside, nothing more is drawn; `b2l_pixel_shift=0`
+leaves it in place). The other half, a counter of this port's own (a coarse sum
+of what each spot has shown) and a picture evened out by it, is not written.
 
 The S10's panel has guards of its own, in its driver chip (facts from Samsung's
 driver for it):
@@ -74,7 +78,8 @@ driver for it):
   the light is asked for. Samsung keeps it on. **On here since round 148**
   (`B2L BACKLIGHT: the panel's current limit`; `b2l_panel_acl=0` leaves it out);
 - voltage by the panel's temperature, which the phone has to tell it: not told
-  here, the panel stays at the value it starts with;
+  here. The panel starts with 25 degrees, and Samsung tells it another value only
+  in the cold (0 and -15 are the ones its driver is tried with);
 - the clock of the always-on display moved about by the chip itself: this port
   has no always-on display.
 
