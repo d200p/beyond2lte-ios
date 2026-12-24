@@ -24,6 +24,11 @@ int main(void) {
 		assert(!b2l_respawn_started(&r, other, 400 + 10 * i, &span) && !b2l_respawn_started(&r, other + 1, 401 + 10 * i, &span));
 	}
 	assert(lines == 4);
+	/* round 149: which one stays when it ends: that job's, that program, from the fifth start in a row on */
+	assert(b2l_respawn_in_a_row(&r, "/usr/libexec/seputil") == 40 && !b2l_respawn_in_a_row(&r, "/usr/libexec/none"));
+	assert(b2l_respawn_stays("/usr/libexec/seputil", "com.apple.prngseedd", 5) && !b2l_respawn_stays("/usr/libexec/seputil", "com.apple.prngseedd", 4));
+	assert(!b2l_respawn_stays("/usr/libexec/seputil", NULL, 9) && !b2l_respawn_stays("/usr/libexec/seputil", "com.apple.seputil", 9));
+	assert(!b2l_respawn_stays("/usr/sbin/bluetoothd", "com.apple.prngseedd", 9));
 	/* a pause of more than thirty seconds begins again */
 	for (unsigned i = 0; i < 9; i++) assert(!b2l_respawn_started(&r, "/bin/a", 2000 + 31 * i, &span));
 	assert(!b2l_respawn_started(&r, "/usr/libexec/seputil", 5000, &span));
@@ -52,6 +57,13 @@ int main(void) {
 	return 0;
 }
 """
+# exit() (patch 0098): asleep before anything of the process is taken down, an hour at most, and a signal wakes it
+patch = (ROOT / "patches/0098-b2l-kept-program.patch").read_text(encoding="utf-8")
+added = [l[1:] for l in patch.splitlines() if l.startswith("+") and not l.startswith("+++")]
+assert not [l for l in patch.splitlines() if l.startswith("-") and not l.startswith("---")]
+body = "\n".join(added)
+assert "tsleep(&b2l_respawn_kept_pid, PWAIT | PCATCH, \"b2l_respawn\", 3600 * hz)" in body
+assert body.index("proc_getpid(p) ==") < body.index("tsleep(") and "p->p_xhighbits" in patch[patch.index("tsleep("):]
 with tempfile.TemporaryDirectory() as td:
     d = Path(td)
     (d / "t.c").write_text(SRC)

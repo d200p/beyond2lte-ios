@@ -153,3 +153,9 @@ Metal layer:
 
 Kept: crashes and exits, `B2L FRAMES`, `B2L CPUTOP`, `B2L KTHREADS`, `B2L UFS PERF`, and what this round's own changes need.
 New: `js=` in `B2L LIVE`, the number of JavaScript conversions (FJCVTZS) made by trap: the only instruction still emulated.
+
+### Two more that woke the phone in the dark
+
+- `seputil --daemonize-reseed` (com.apple.prngseedd) ended at once and was started again every ten seconds, 46 ms of a processor
+  each time. It stays now, asleep in its last call, as the daemon it is on an iPhone (`b2l_respawn.h`, patch 0098).
+- Without a network `locationd` asked `timed` for the time once a second, and `timed` never had one: docs/rtc-bringup.md, round 149.

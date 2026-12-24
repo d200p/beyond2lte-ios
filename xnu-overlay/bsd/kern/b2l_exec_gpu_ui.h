@@ -25,6 +25,8 @@ b2l_gpu_ui_enabled(void)
 	PE_parse_boot_argn("b2l_gpu_ui", &enabled, sizeof(enabled));
 	return enabled == 1 && b2l_gpu_ui_is_ready();
 }
+extern int b2l_respawn_kept_pid;       /* round 149, for exit() (patch 0098): the one that stays, 0 none */
+int b2l_respawn_kept_pid;
 /* Round 148 (b2l_respawn.h). One start at a time: one that finds another here is not counted. */
 static void
 b2l_exec_respawn(struct image_params *imgp, const char *path)
@@ -36,7 +38,13 @@ b2l_exec_respawn(struct image_params *imgp, const char *path)
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	const uint32_t count = b2l_respawn_started(&starts, path, (uint32_t)(ns / NSEC_PER_SEC), &span);
+	const uint32_t row = strcmp(path, B2L_RESPAWN_KEPT) == 0 ? b2l_respawn_in_a_row(&starts, path) : 0;
 	__atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+	/* xpcproxy becomes the job's program: the process that calls is the one that will end */
+	if (row != 0 && (imgp->ip_flags & IMGPF_EXEC) != 0 &&
+	    b2l_respawn_stays(path, b2l_respawn_value(imgp->ip_endargv, imgp->ip_strendp, "XPC_SERVICE_NAME="), row)) {
+		__atomic_store_n(&b2l_respawn_kept_pid, proc_selfpid(), __ATOMIC_RELEASE);
+	}
 	if (count == 0 || strcmp(path, "/usr/libexec/xpcproxy") == 0) return;   /* launchd's own step before each */
 	char arguments[80];
 	const char *label = b2l_respawn_value(imgp->ip_endargv, imgp->ip_strendp, "XPC_SERVICE_NAME=");

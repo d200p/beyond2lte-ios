@@ -74,7 +74,8 @@ assert sorted(p.name for p in (ROOT / "patches").glob("*.patch") if p.name > NAM
     "0086-b2l-vibration-motor.patch", "0087-b2l-sensor-hub.patch",
     "0088-b2l-work-interval-turns.patch", "0089-b2l-static-branch-cache.patch", "0090-b2l-apfs-data-volume.patch",
     "0091-b2l-memory-and-names.patch", "0092-b2l-cameras.patch", "0093-b2l-ios27-network-statistics.patch",
-    "0094-b2l-platform-validation-category.patch", "0095-b2l-copy-window-faults.patch", "0096-b2l-connect-before-address.patch", "0097-b2l-processors-down.patch", "0100-b2l-try-mark.patch"]
+    "0094-b2l-platform-validation-category.patch", "0095-b2l-copy-window-faults.patch", "0096-b2l-connect-before-address.patch", "0097-b2l-processors-down.patch",
+    "0098-b2l-kept-program.patch", "0100-b2l-try-mark.patch"]
 assert sorted(p.name for p in (ROOT / "patches").glob("*.patch") if "bsd/net/necp.c" in p.read_text()) == [
     "0082-b2l-necp-platform-binaries.patch", NAME]
 assert "python3 tests/test_necp_signing.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()

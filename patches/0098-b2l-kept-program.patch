@@ -1,0 +1,22 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1609,6 +1609,19 @@
+ void
+ exit(proc_t p, struct exit_args *uap, int *retval)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* The program that launchd starts again for ever stays instead (bsd/kern/b2l_respawn.h); a signal ends it. */
++	extern int b2l_respawn_kept_pid;
++	static uint32_t b2l_kept;
++
++	if (proc_getpid(p) == __atomic_load_n(&b2l_respawn_kept_pid, __ATOMIC_ACQUIRE)) {
++		if (__atomic_fetch_add(&b2l_kept, 1, __ATOMIC_RELAXED) < 4) {
++			printf("B2L RESPAWN: pid %d ended with %d and stays, so that launchd does not start it again\n",
++			    proc_getpid(p), uap->rval);
++		}
++		(void)tsleep(&b2l_respawn_kept_pid, PWAIT | PCATCH, "b2l_respawn", 3600 * hz);
++	}
++#endif
+ 	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
+ 	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
+ 

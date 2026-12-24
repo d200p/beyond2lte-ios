@@ -6,16 +6,25 @@
  *   B2L RESPAWN: PATH: started N times in S s; label L; arguments ...
  * told at the fifth start and at each doubling, when they come thirty seconds apart or less. Pure: the clock and the
  * strings are given.
+ *
+ * Round 149: it is com.apple.prngseedd, `seputil --daemonize-reseed`: it brings the Secure Enclave's random numbers to
+ * the kernel now and then, and this phone has no Secure Enclave (the kernel's own come from the processor's timing). It
+ * ends at once and launchd starts it again each ten seconds, 46 ms of a processor each time, all night. On an iPhone it
+ * stays: so from the fifth start in a row it stays here too, asleep in its last call (patch 0098), an hour at a time.
+ * Nothing is told to it, and a signal ends it as it would have ended.
  */
 #ifndef B2L_RESPAWN_H
 #define B2L_RESPAWN_H
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 #define B2L_RESPAWN_PROGRAMS    64u
 #define B2L_RESPAWN_FIRST       5u
 #define B2L_RESPAWN_EACH_S      30u
 #define B2L_RESPAWN_TOLD        24u
+#define B2L_RESPAWN_KEPT        "/usr/libexec/seputil"
+#define B2L_RESPAWN_KEPT_LABEL  "com.apple.prngseedd"
 
 struct b2l_respawn {
 	struct { uint32_t name, since, last, count, tell; } of[B2L_RESPAWN_PROGRAMS];
@@ -61,6 +70,27 @@ b2l_respawn_started(struct b2l_respawn *r, const char *path, uint32_t now, uint3
 	r->told++;
 	*span = now - r->of[at].since;
 	return r->of[at].count;
+}
+
+/* How many times in a row the program at PATH has started, thirty seconds apart or less. */
+static uint32_t
+b2l_respawn_in_a_row(const struct b2l_respawn *r, const char *path)
+{
+	const uint32_t name = b2l_respawn_name(path);
+	for (unsigned i = 0; i < B2L_RESPAWN_PROGRAMS; i++) {
+		if (r->of[i].name == name) {
+			return r->of[i].count;
+		}
+	}
+	return 0;
+}
+
+/* Does the program at PATH, started by the job LABEL (NULL: none) for the ROW-th time in a row, stay when it ends? */
+static bool
+b2l_respawn_stays(const char *path, const char *label, uint32_t row)
+{
+	return row >= B2L_RESPAWN_FIRST && label != NULL && strcmp(path, B2L_RESPAWN_KEPT) == 0 &&
+	       strcmp(label, B2L_RESPAWN_KEPT_LABEL) == 0;
 }
 
 /* The value of KEY ("NAME=") among the strings of [FROM, END), each with its 0; NULL without it. */

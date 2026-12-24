@@ -60,3 +60,19 @@ hours; without a network it stayed there.
 - `kern.monotoniclock_offset_usecs`, where `timed` keeps the date's
   distance from `kern.monotonicclock_usecs`, is there now, from 0 at each
   start.
+
+## Round 149: iOS's own clock goes on through a restart
+
+`kern.monotonicclock_usecs` counted from the start of the phone, so what `timed` kept on the disk (its clock next to a date it
+was sure of) meant nothing at the next start, and round 145 emptied that file each time. With a network nobody notices. Without
+one iOS has a date and no time it is sure of: in boot 157, away from home, `locationd` asked `timed` once a second for 3 h 48 min
+with the display off (26265 times); together about 2 % of a processor, and a phone that never rests for more than a second.
+
+- The clock counts from the PMIC's now, as an iPhone's does from its power chip's (`b2l_monotonic_usecs`).
+- timed's file is kept when its pair is of that count (`b2l_timed_pair.h` reads `TMLastRtcTime` from it), and emptied when not:
+  a pair of an older build, or the PMIC's clock set since. That is told from one start to the next by a mark,
+  `/usr/local/lib/.b2l-clock-moved`, on the disk before the chip is written; without the mark the chip is not written.
+- So the chip is set at 5 s off, not 2.
+- The log: `B2L DATA: timed goes on from its pair of the last start, N s ago`. The first start with this build says
+  `emptied ...; it is of another count`.
+- `b2l_clock_kept=0`: as before.

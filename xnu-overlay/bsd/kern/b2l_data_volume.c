@@ -24,6 +24,7 @@
 #include <vm/vm_protos.h>
 #include "../dev/b2l_ufs_disk.h"
 #include "b2l_data_volume.h"
+#include "b2l_timed_pair.h"
 
 #define B2L_DATA_MOUNT_AT "/private/var"
 #define B2L_DATA_DEVICE   "/dev/disk1s2,rw"
@@ -76,34 +77,89 @@ thread_runnable_and_run_self(uint64_t *runnable, uint64_t *run)
  * "Cache is empty." and leaves the time alone, as after an erase; it writes the file again at its first good date.
  *
  * Only when the PMIC had a date: without one the file's is the better of the two. No program has started yet.
+ *
+ * Round 149: and only when the pair is not of the count this start goes on with (b2l_timed_pair.h).
  */
 #define B2L_TIMED_CACHE   B2L_DATA_MOUNT_AT "/db/timed/com.apple.timed.plist"
+#define B2L_CLOCK_MOVED   "/usr/local/lib/.b2l-clock-moved"      /* one byte: the PMIC's clock was set after this start's reading */
 extern bool b2l_clock_date_known(void);         /* B2LPlatformExpert.cpp */
+extern bool b2l_clock_kept(void);
+extern uint64_t b2l_monotonic_usecs(uint64_t continuous);
 
-static void
-b2l_timed_cache_forget(vfs_context_t ctx)
+/* The first bytes of a file, read or written; how many, or -1 (no such file, for a read). */
+static int
+b2l_clock_file(const char *path, void *bytes, int n, bool write, vfs_context_t ctx)
+{
+	const int mode = write ? FREAD | FWRITE : FREAD;
+	vnode_t vp = NULLVP;
+	int resid = 0, done = -1;
+
+	if (vnode_open(path, write ? mode | O_CREAT : mode, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
+		return -1;
+	}
+	if (vnode_isreg(vp) && vn_rdwr(write ? UIO_WRITE : UIO_READ, vp, bytes, n, 0, UIO_SYSSPACE, write ? IO_SYNC : 0,
+	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 && (!write || VNOP_IOCTL(vp, F_FULLFSYNC, NULL, 0, ctx) == 0)) {
+		done = n - resid;
+	}
+	return vnode_close(vp, mode, ctx) == 0 ? done : -1;
+}
+
+/* B2LPlatformExpert.cpp, from settimeofday's caller: the PMIC's clock is about to be set. false: this cannot be kept. */
+bool b2l_clock_moves(void);
+bool
+b2l_clock_moves(void)
+{
+	char one = '1';
+
+	return b2l_clock_file(B2L_CLOCK_MOVED, &one, 1, true, vfs_context_kernel()) == 1;
+}
+
+/* An emptied file: 0, or an error. O_TRUNC is open(2)'s work, not vnode_open's: the size is set here. */
+static int
+b2l_clock_file_empty(const char *path, vfs_context_t ctx)
 {
 	struct vnode_attr va;
 	vnode_t vp = NULLVP;
+	int error = vnode_open(path, FWRITE, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx), closed;
+
+	if (error) {
+		return error;
+	}
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_data_size, 0);
+	error = vnode_isreg(vp) ? vnode_setattr(vp, &va, ctx) : EINVAL;
+	closed = vnode_close(vp, FWRITE, ctx);
+	return error ? error : closed;
+}
+
+static void
+b2l_timed_cache_look(vfs_context_t ctx)
+{
+	static uint8_t bytes[B2L_TIMED_FILE_MOST];
+	char mark = 0;
+	uint64_t then = 0, now = 0;
 	int error;
 
 	if (!b2l_clock_date_known()) {
 		printf("B2L DATA: the PMIC has no date: timed keeps the one of its file\n");
 		return;
 	}
-	/* O_TRUNC is open(2)'s work, not vnode_open's: the size is set here. */
-	error = vnode_open(B2L_TIMED_CACHE, FWRITE, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
-	if (!error) {
-		int closed;
-
-		VATTR_INIT(&va);
-		VATTR_SET(&va, va_data_size, 0);
-		error = vnode_isreg(vp) ? vnode_setattr(vp, &va, ctx) : EINVAL;
-		closed = vnode_close(vp, FWRITE, ctx);
-		error = error ? error : closed;
+	const bool moved = b2l_clock_file(B2L_CLOCK_MOVED, &mark, 1, false, ctx) == 1;
+	if (b2l_clock_kept() && !moved) {
+		const int n = b2l_clock_file(B2L_TIMED_CACHE, bytes, (int)sizeof(bytes), false, ctx);
+		then = n > 0 && n < (int)sizeof(bytes) ? b2l_timed_pair_seconds(bytes, (size_t)n) : 0;
+		now = b2l_monotonic_usecs(mach_continuous_time()) / USEC_PER_SEC;
+		if (b2l_timed_pair_good(then, now)) {
+			printf("B2L DATA: timed goes on from its pair of the last start, %llu s ago\n", now - then);
+			return;
+		}
 	}
-	printf("B2L DATA: timed's pair of the last start %s (error=%d)\n", error ? "not emptied" : "emptied: the PMIC's date stands",
-	    error);
+	error = b2l_clock_file_empty(B2L_TIMED_CACHE, ctx);
+	if (moved && (error == 0 || error == ENOENT)) {
+		(void)b2l_clock_file_empty(B2L_CLOCK_MOVED, ctx);       /* the pairs from now on are of this start's count */
+	}
+	printf("B2L DATA: timed's pair of the last start %s%s (error=%d)\n", error ? "not emptied" : "emptied: the PMIC's date stands",
+	    moved ? "; its clock was set since" : !b2l_clock_kept() || then == 0 ? "" : "; it is of another count", error);
 }
 
 void
@@ -144,7 +200,7 @@ b2l_data_volume_mount(void)
 		return;
 	}
 	strlcpy(swapfilename, B2L_DATA_SWAP, sizeof(swapfilename));
-	b2l_timed_cache_forget(ctx);
+	b2l_timed_cache_look(ctx);
 	printf("B2L DATA: APFS volume of %llu MiB on /private/var in %llu ms; free %llu MiB\n", bytes >> 20, ns / 1000000,
 	    (vfs_statfs(b2l_data_mount)->f_bavail * vfs_statfs(b2l_data_mount)->f_bsize) >> 20);
 }

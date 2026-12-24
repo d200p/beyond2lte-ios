@@ -24,7 +24,7 @@ TEST = r'''
 #define CAST_USER_ADDR_T(a) ((const char *)(a))
 struct image_params {
  char *ip_strings, *ip_startargv, *ip_endargv, *ip_strendp;
- int ip_argspace, ip_strspace, ip_envc;
+ int ip_argspace, ip_strspace, ip_envc, ip_flags;
 };
 static int boot_arg = -1, ready, add_error, added;
 static int PE_parse_boot_argn(const char *name, void *value, int size) {
@@ -32,6 +32,9 @@ static int PE_parse_boot_argn(const char *name, void *value, int size) {
  if (boot_arg < 0) return 0;
  *(int *)value = boot_arg; return 1;
 }
+#define IMGPF_EXEC 0x100
+static int pid = 1;
+static int proc_selfpid(void) { return pid; }
 static char said[256];
 static void b2l_early_trace(const char *format, ...) {
  if (strncmp(format, "B2L RESPAWN", 11)) return;
@@ -59,7 +62,7 @@ void b2l_launch_starts(const char *path) { strcpy(launched, path); }
 #include "b2l_kbd_guard.h"
 static char area[4096];
 static struct image_params setup(const char *path, const char *env) {
- struct image_params i; memset(area, 0, sizeof area); added = 0;
+ struct image_params i; i.ip_flags = 0; memset(area, 0, sizeof area); added = 0;
  int n = snprintf(area, sizeof area, "%s%s", EXECUTABLE_KEY, path);
  i.ip_strings = area; i.ip_startargv = i.ip_endargv = area + n + 1; i.ip_strendp = i.ip_endargv;
  if (env) { strcpy(i.ip_endargv, env); i.ip_strendp += strlen(env) + 1; }
@@ -76,6 +79,17 @@ int main(void) {
   i = setup("/usr/libexec/seputil", "XPC_SERVICE_NAME=com.example.job"); assert(!said[0] && !b2l_exec_gpu_ui(&i, 8));
  }
  assert(!strcmp(said, "B2L RESPAWN: /usr/libexec/seputil: started 5 times in 40 s; label com.example.job; arguments\n"));
+ /* Round 149: prngseedd's seputil stays from its fifth start in a row on, by the process that xpcproxy was; another job's
+  * seputil never does, nor one that launchd starts without that step. */
+ assert(!b2l_respawn_kept_pid);
+ for (unsigned k = 1; k <= 7; k++) {
+  now_ns += (k == 1 ? 100 : 10) * NSEC_PER_SEC; pid = 500 + (int)k;
+  i = setup("/usr/libexec/seputil", "XPC_SERVICE_NAME=com.apple.prngseedd"); i.ip_flags = k == 6 ? 0 : IMGPF_EXEC;
+  assert(!b2l_exec_gpu_ui(&i, 8) && b2l_respawn_kept_pid == (k < 5 ? 0 : k == 6 ? 505 : pid));
+ }
+ i = setup("/usr/libexec/seputil", "XPC_SERVICE_NAME=com.example.job"); i.ip_flags = IMGPF_EXEC; pid = 900;
+ assert(!b2l_exec_gpu_ui(&i, 8) && b2l_respawn_kept_pid == 507);
+ i = setup("/usr/libexec/seputil", NULL); i.ip_flags = IMGPF_EXEC; assert(!b2l_exec_gpu_ui(&i, 8) && b2l_respawn_kept_pid == 507);
  ready = 1;
  i = setup(bbd, "HOME=/"); assert(!b2l_exec_gpu_ui(&i, 8) && added == 1 && i.ip_envc == 2);
  assert(i.ip_argspace == 2048 - (int)sizeof(b2l_gpu_ui_setting) - 8);
