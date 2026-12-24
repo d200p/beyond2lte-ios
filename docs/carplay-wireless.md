@@ -915,7 +915,9 @@ priority and nothing else; it has no MaxFrameDelayCount.
   that ends a stream. That one hands out what is in the queue and leaves the encoder ready for the next picture; VideoToolbox lets
   a program call it in the middle of a stream too.
 - **The self-test counts what is inside before each new picture.** It gave fifteen in a row and then asked for all of them, which
-  the car never does. As many as the display allows is NOT GOOD now, on the phone and on GitHub's Mac, where it stops the build.
+  the car never does. As many as the display allows is NOT GOOD now. On GitHub's Intel Mac the car's encoder does not start
+  (-12902), so only the plain one is measured there: 2 kept back, 1 whole picture of 15, which is what the car met. Whether the
+  car's encoder cures it with Apple's own code is for the phone to say ("as the car gets it").
   It also says how many frames are whole ones: if all of them were, the picture would come but cost more than it should.
 
 What to look for in airplayd: no "at the limit (2)"; "Encodes" that grows with "Submits". In the self-test: "at most 0 kept back" or 1.
