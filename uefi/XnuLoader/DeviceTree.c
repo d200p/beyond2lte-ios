@@ -165,11 +165,21 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     text_prop(&w, &product, "graphics-featureset-fallbacks", "GLES2,0");
     /* S10 port: MobileGestalt's DeviceCornerRadius, in points, is this
      * 8-byte CFData, numerator/denominator (u32 each); absent or under 1 it
-     * falls back to a fixed 39 points (the iPhone X radius). The S10 panel's
-     * corners are about 140 physical pixels, so with 393 points across 1440
-     * pixels about 38 points. (Radius 1, boot 24, did not reduce draw kind 52:
-     * that kind is not the display corner mask.) */
-    b2l_u32 corner_radius[2] = { 38, 1 };
+     * falls back to a fixed 39 points (the iPhone X radius). Every window that
+     * moves is cut with it: SpringBoard's switcher, the home gesture, opening
+     * and closing an app and the cover sheet all ask UIKit's
+     * traitCollection.displayCornerRadius, which is this number.
+     * It said 38 until round 148, from a guess of 140 physical pixels: too
+     * round, the user saw black between the moving window and the glass. A
+     * public outline of the S10's screen (fastlane's frameit-frames, 1440x3040
+     * at 1:1) has corners of about 110 pixels, and iOS's own continuous curve
+     * comes nearest to them at 30 points (393 points across 1440 pixels, 852
+     * down 3040): within 2 pixels from the tenth row on. UIKit's table of
+     * known screens has no phone with 30 as it had none with 38, so the type
+     * of screen it finds (none) does not change.
+     * (Radius 1, boot 24, did not reduce draw kind 52: that kind is not the
+     * display corner mask.) */
+    b2l_u32 corner_radius[2] = { 30, 1 };
     prop(&w, &product, "display-corner-radius", corner_radius, sizeof(corner_radius));
     /* Round 128: MobileGestalt's bluetooth-le is whether /product has this
      * property (read in 24B156), and bluetoothd asks for it before it takes
