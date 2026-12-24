@@ -197,6 +197,49 @@ after SwapEnd), `mtl M4: ... left to the GPU` every 600 command buffers with the
 reasons of those waited for, and `B2L FRAMES: while something moved` to hold
 against 51.2.
 
+## The GPU's interrupt was turned off half way (boot 156)
+
+`b2l_mali_runner.h` (`b2l_chain_look`, `b2l_irq_again`), `b2l_gic_spi.h`
+(`b2l_spi_again`); `tests/test_mali_chain.py`, `test_mali_irq.py`,
+`test_gic_spi.py`.
+
+| Boot 156, while something moved | up to chain 86 000 | after, to 352 000 |
+| --- | --- | --- |
+| chains started by the interrupt of the one before | 81 % | 0 |
+| the end of a chain is found | 20 us after the interrupt | after a sleep of 100 us on average |
+| pictures a second | 58.1 | 51.3; 31.7 in the worst half minute, of 76 chains a picture |
+
+(What was on the screen was not the same before and after.)
+
+The end of a chain leaves its bit in the raw status until the next one starts.
+When the queue's thread saw the last end before the interrupt did, it left the
+masks for its next step. In between, the handler took the word that says who
+waits, found nothing running and touched nothing, since the GPU may be off then;
+the level was still up and came again at once. If the thread sat on the boot
+processor, which takes these interrupts, it could not go on to take the masks
+down. After a thousand unasked interrupts the line was turned off at the GIC.
+The driver tried again eight times, the GIC's side never, and the ends of all
+later chains were looked for.
+
+- The masks now go in the same step that sees the last end, under the lock, and
+  before the word that says who waits. The test holds the line to being down
+  whenever the handler returns; the old code fails it.
+- A chain that the thread's look starts has its interrupt from that step. It is
+  often on the other slot, and until now its end was seen when the thread next
+  went to sleep.
+- When the interrupt is tried again, a line turned off is turned on again. The
+  log says `the jobs' line was turned off and is on again`.
+
+On the phone: `B2L GPU CHAINS` should stay near 80 % for the whole boot, and
+`NOT in use now` never show.
+
+## Codes looked for in the viewfinder (boot 156)
+
+`userspace/camera27/camera_transfer.c`, `w_codes`. With the camera open one
+compute job of 35 to 41 ms ran 3 to 5 times a second, and everything on the
+screen waited three refreshes for it: iOS cutting out the picture it looks for
+QR codes and text in. The processor cuts it now.
+
 ## Core Animation's triple buffering: not for this kernel (24 December 2026)
 
 UniXNU's NativeMetal turns on `CA_FORCE_TRIPLE_BUFFERED_LATENCY` for

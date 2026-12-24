@@ -41,13 +41,61 @@ b2l_chain_arm(const struct b2l_mali_io *io)
 	b2l_mali_w(io, B2L_MALI_JOB_IRQ_MASK, b2l_mali_chain_bits(&gB2LChains));
 }
 
+/* The masks first: a line that is up with nobody armed is taken down by nobody. */
 static void
 b2l_chain_disarm(const struct b2l_mali_io *io)
 {
-	__atomic_store_n(&gB2LGpuIrqArmed, 0, __ATOMIC_RELEASE);
 	b2l_mali_w(io, B2L_MALI_JOB_IRQ_MASK, 0);
 	b2l_mali_w(io, B2L_MALI_MMU_IRQ_MASK, 0);
 	(void)b2l_mali_r(io, B2L_MALI_JOB_IRQ_MASK);
+	__atomic_store_n(&gB2LGpuIrqArmed, 0, __ATOMIC_RELEASE);
+}
+
+/*
+ * Round 148: the thread's look, under the lock with the GPU on, and with it
+ * what the interrupt needs afterwards. The end of the last chain leaves its
+ * bit up in the raw status until another chain starts, so the masks go in the
+ * same step.
+ *
+ * They did not until boot 156: the thread saw the end first and left them for
+ * its next step. The handler then took the armed word, found nothing running
+ * and touched nothing (the GPU might be off), and the level came again at
+ * once, a thousand times. The thread that would have taken it down sat on the
+ * same processor. The line was turned off at the GIC, for good: from the
+ * 86 000th chain of 352 000 on every end was found by looking, some 100 us
+ * late, in pictures of 30 to 76 chains.
+ *
+ * A chain started here gets its interrupt here too: it may be on the other
+ * slot, and the thread has the last one's figures to see to before it sleeps.
+ */
+static int
+b2l_chain_look(const struct b2l_mali_io *io)
+{
+	const uint64_t run = gB2LChains.run, ended = gB2LChains.ended;
+	const int state = b2l_mali_chain_look(&gB2LChains, io, b2l_chain_now());
+
+	if (state == B2L_MALI_CHAIN_IDLE && gB2LChains.ended != ended) {
+		b2l_chain_disarm(io);
+	} else if (state == B2L_MALI_CHAIN_RUNNING && gB2LChains.run != run && gB2LGpuIrq.live && gB2LGpuPollSleep) {
+		b2l_chain_arm(io);
+	}
+	return state;
+}
+
+/*
+ * The interrupt has rested and is tried again: also at the GIC, which turns a
+ * line off that came unasked. Until boot 156 only this side tried again, and a
+ * line turned off once stayed so until the next boot.
+ */
+static void
+b2l_irq_again(const struct b2l_mali_io *io)
+{
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
+	b2l_chain_disarm(io);
+	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
+	const bool jobs = b2l_spi_again(B2L_GPU_IRQ_JOB), faults = b2l_spi_again(B2L_GPU_IRQ_MMU);
+	b2l_diag_record("B2L GPU IRQ: the interrupt is tried again (time %u)%s%s\n", gB2LGpuIrq.recovers,
+	    jobs ? "; the jobs' line was turned off and is on again" : "", faults ? "; the faults' line too" : "");
 }
 
 /*
@@ -102,7 +150,7 @@ b2l_chain_sleep(const struct b2l_mali_io *io, uint64_t n)
 	uint64_t deadline = 0;
 
 	if (!gB2LGpuIrq.live && b2l_mali_irq_should_recover(&gB2LGpuIrq, b2l_chain_now())) {
-		b2l_diag_record("B2L GPU IRQ: the interrupt is tried again (time %u)\n", gB2LGpuIrq.recovers);
+		b2l_irq_again(io);
 	}
 	if (!gB2LGpuIrq.live || !gB2LGpuPollSleep) {
 		io->delay_us(io->ctx, 10);
@@ -113,8 +161,7 @@ b2l_chain_sleep(const struct b2l_mali_io *io, uint64_t n)
 	assert_wait_deadline((event_t)&gB2LGpuIrqEvent, THREAD_UNINT, deadline);
 	/* The wait is there: an end from here on wakes it. One that came before it is seen now, and there is no sleep. */
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
-	const bool over = b2l_mali_chain_look(&gB2LChains, io, b2l_chain_now()) == B2L_MALI_CHAIN_TROUBLE ||
-	    gB2LChains.ended >= n;
+	const bool over = b2l_chain_look(io) == B2L_MALI_CHAIN_TROUBLE || gB2LChains.ended >= n;
 	if (gB2LChains.run != gB2LChains.ended && !over) {
 		b2l_chain_arm(io);
 	}
@@ -154,7 +201,7 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 	const uint64_t from = io->now_us(io->ctx);
 	for (;;) {
 		s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
-		const int state = b2l_mali_chain_look(&gB2LChains, io, b2l_chain_now());
+		const int state = b2l_chain_look(io);
 		if (gB2LChains.ended >= n) {
 			if (gB2LChains.run == n) {
 				b2l_chain_disarm(io);           /* nothing follows: the lock goes, and the GPU's power may */

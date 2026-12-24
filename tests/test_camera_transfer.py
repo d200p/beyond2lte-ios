@@ -136,6 +136,11 @@ def main():
     assert transfer.count("both_unlocked(src, dst, kCVPixelBufferLock_ReadOnly)") == 1
     # the phone counts at 26 MHz: the rate is asked, never written down
     assert "mach_timebase_info(&tb)" in transfer and not re.search(r"24000000|1\s*/\s*24|125\s*/\s*3", transfer)
+    # the pictures for the search of codes: told once a node, before the node's own work, and not with cam_transfer=0
+    codes = transfer[transfer.index("\nw_codes(id self"):transfer.index("\ncodes_attach(void)")]
+    assert codes.index('CFSTR("EnableGPUAcceleratedTransfer"), kCFBooleanFalse') < codes.index("objc_setAssociatedObject") < \
+        codes.index("o_codes(self, _cmd, sample, input);")
+    assert "if (asked != 0) {\n\t\t\tcodes_attach();" in transfer
     # the scaler's limits: 0 x 0 without a scaler, what the core does taken instead, any other answer passed on
     assert '"FigM2MController", "maxUpscale", false, 2, \'{\'' in shim and '"FigM2MController", "maxDownscale", false, 2, \'{\'' in shim
     most = int(re.search(r"#define SCALE_MOST\s+(\d+)", shim)[1])

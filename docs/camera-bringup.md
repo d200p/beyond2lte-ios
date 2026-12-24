@@ -162,7 +162,7 @@ The step goes after the sensor hub's and before the image is padded.
 | `b2l_camera_bayer=` | the order of the colours: 0 RGGB, 1 GRBG (by itself), 2 GBRG, 3 BGGR |
 | `b2l_camera_black=` | the black level, 64 by itself |
 | `b2l_cam_ios=0` | as before: neither camera nor flashlight for iOS |
-| `cam_transfer=` | the viewfinder's transfers: 2 made by the processor (by itself), 1 iOS's first and looked at, 0 left to iOS |
+| `cam_transfer=` | the viewfinder's transfers: 2 made by the processor (by itself), 1 iOS's first and looked at, 0 left to iOS; the cut-outs for the search of codes stay off the GPU with 1 and 2 |
 | `b2l_metal_apps=-cameracaptured` | cameracaptured without the Metal device, as before: no viewfinder |
 | `cam_early=1` | the library reads the camera as soon as cameracaptured starts, as before this round |
 

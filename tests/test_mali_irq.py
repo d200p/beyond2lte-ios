@@ -10,8 +10,13 @@ mali = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LMali.cpp").read_text()
 wait = mali[mali.index("B2LMali::ioJobWait(void *ctx, uint32_t finished)"):mali.index("B2LMali::interruptAttach()")]
 # the wait is asserted before the masks are set, the status is read before they go
 order = [wait.index(x) for x in ("assert_wait_deadline(", "&gB2LGpuIrqArmed, 1", "B2L_MALI_JOB_IRQ_MASK, finished)", "thread_block(",
-                                 "const bool pending", "&gB2LGpuIrqArmed, 0", "B2L_MALI_JOB_IRQ_MASK, 0)")]
+                                 "const bool pending", "b2l_chain_disarm(regsIO)")]
 assert order == sorted(order)
+# and the masks go before the armed word: a line that is up with nobody armed is taken down by nobody (boot 156)
+runner = (ROOT / "xnu-overlay/iokit/Kernel/arm/b2l_mali_runner.h").read_text(encoding="utf-8")
+disarm = runner[runner.index("\nb2l_chain_disarm(const"):runner.index("\nb2l_chain_look(const")]
+assert disarm.index("B2L_MALI_JOB_IRQ_MASK, 0)") < disarm.index("(void)b2l_mali_r(") < disarm.index("&gB2LGpuIrqArmed, 0")
+assert mali.count("&gB2LGpuIrqArmed, 0") == 1 and runner.count("&gB2LGpuIrqArmed, 0") == 1        # the handler's own exchange, and there
 handler = mali[mali.index("B2LMali::gpuInterrupt(void *ctx"):mali.index("B2LMali::ioJobWait(void *ctx, uint32_t finished)")]
 assert handler.index("return 0;") < handler.index("r[B2L_MALI_JOB_IRQ_MASK / 4] = 0;"), "no register of the GPU's when nobody waits"
 assert "b2l_gpu_irq" in mali and "self->interruptAttach();" in mali

@@ -15,6 +15,12 @@
  * it was not the picture that was asked for: on this phone it was not, for both cameras (boots 153 and 154: not turned), and
  * the first one of a boot took two seconds, its programs being made, with the viewfinder black. cam_transfer=1 on the boot
  * line has that again, cam_transfer=0 leaves everything to iOS.
+ *
+ * Round 148, the search for codes: a few times a second BWMetadataDetectorGatingNode cuts the picture (1180 x 1574) out of the
+ * viewfinder's and hands it to those who look for QR codes, App Clips and text. A plain transfer, no scaling. VideoToolbox
+ * did it with its Metal program for everything: 35 to 41 ms of the GPU in one piece (boot 156), and the viewfinder, the zoom
+ * wheel and every swipe stood still for three refreshes each time. The session is told not to use the GPU, the way
+ * VideoToolbox itself tells it for its software decoders; the processor copies the lines.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
@@ -286,6 +292,48 @@ w_transfer(id self, SEL _cmd, void *session, CVPixelBufferRef src, CGRect sr, CV
 	return status;
 }
 
+typedef void (*render_fn)(id, SEL, void *, id);
+static render_fn o_codes;
+static ptrdiff_t codes_session;                 /* where the node keeps its VTPixelTransferSession */
+
+static void
+w_codes(id self, SEL _cmd, void *sample, id input)
+{
+	static char told;
+	void *session = *(void **)((char *)self + codes_session);
+
+	/* once a node: it makes its session once, before its first picture or with it, and keeps it */
+	if (session != NULL && objc_getAssociatedObject(self, &told) == nil) {
+		int (*set)(void *, CFStringRef, CFTypeRef) = (int (*)(void *, CFStringRef, CFTypeRef))dlsym(RTLD_DEFAULT,
+		    "VTSessionSetProperty");
+		int r = set != NULL ? set(session, CFSTR("EnableGPUAcceleratedTransfer"), kCFBooleanFalse) : -1;
+
+		objc_setAssociatedObject(self, &told, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+		say("B2L transfer: the pictures for the search of codes are cut out without the GPU (%d)", r);
+	}
+	o_codes(self, _cmd, sample, input);
+}
+
+static void
+codes_attach(void)
+{
+	Class c = objc_getClass("BWMetadataDetectorGatingNode");
+	Ivar v = c != Nil ? class_getInstanceVariable(c, "_transferSession") : NULL;
+	Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName("renderSampleBuffer:forInput:")) : NULL;
+	const char *t = v != NULL ? ivar_getTypeEncoding(v) : NULL;
+
+	if (m == NULL || method_getNumberOfArguments(m) != 4 || t == NULL || t[0] != '^' || ivar_getOffset(v) < 8) {
+		say("B2L transfer: BWMetadataDetectorGatingNode is not as on 24B156: left alone");
+		return;
+	}
+	codes_session = ivar_getOffset(v);
+	o_codes = (render_fn)method_getImplementation(m);
+	/* its own, or its class's above it: added, so that no other node gets it */
+	if (!class_addMethod(c, sel_registerName("renderSampleBuffer:forInput:"), (IMP)w_codes, method_getTypeEncoding(m))) {
+		method_setImplementation(m, (IMP)w_codes);
+	}
+}
+
 /* cameracaptured, always, once CMCapture is there (idempotent) */
 void
 scioncam_transfer(void)
@@ -314,6 +362,9 @@ scioncam_transfer(void)
 			o_transfer = (rotate_fn)method_getImplementation(m);
 			method_setImplementation(m, (IMP)w_transfer);
 			say("B2L transfer: the viewfinder's transfers are looked at%s", asked == 2 ? ", all made by the processor" : "");
+		}
+		if (asked != 0) {
+			codes_attach();
 		}
 	}
 	pthread_mutex_unlock(&lock);

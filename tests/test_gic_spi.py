@@ -80,6 +80,14 @@ int main(void)
 	/* a line stuck high: off, and said */
 	b2l_spi_handle(320);
 	assert(!on(320) && b2l_spi_count(320, &off) == 2 * B2L_SPI_STRAYS + 1 && off);
+	/* tried again: on, with a clean count; one that is on is left alone; one still stuck goes off once more */
+	assert(b2l_spi_again(320) && on(320) && !b2l_spi_again(320) && !b2l_spi_again(299) && !on(299));
+	b2l_spi_count(320, &off);
+	assert(!off && dist[(0x280 + 4 * (320 / 32)) / 4] == 1u << (320 % 32));
+	for (unsigned i = 0; i < B2L_SPI_STRAYS - 1; i++) b2l_spi_handle(320);
+	assert(on(320));
+	b2l_spi_handle(320);
+	assert(!on(320) && b2l_spi_again(320) && on(320));
 	/* a line of nobody: turned off the first time, no panic */
 	enabled[299 / 32] |= 1u << (299 % 32);
 	assert(b2l_spi_handle(299) && !on(299) && b2l_spi_unknown == 1 && b2l_spi_count(299, &off) == 0 && !off);

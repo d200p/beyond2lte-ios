@@ -744,7 +744,8 @@ B2LMali::ioDelay(void *ctx __unused, uint32_t us)
  * sleep lasts B2L_GPU_IRQ_SLEEP_US at most, so a lost interrupt costs that
  * once; sixteen lost in a row and the waits are the old ones again for a
  * while (b2l_mali_irq.h, from Scion). A line that stays up with nobody
- * waiting is turned off at the GIC (pexpert/arm/b2l_gic_spi.h).
+ * waiting is turned off at the GIC (pexpert/arm/b2l_gic_spi.h), and on again
+ * when the interrupt is tried again (round 148, b2l_irq_again).
  *
  * b2l_gpu_irq=0 never attaches it. Everything here but the handler runs under
  * runtimeLock, one wait at a time.
@@ -754,6 +755,7 @@ B2LMali::ioDelay(void *ctx __unused, uint32_t us)
 #define B2L_GPU_IRQ_SLEEP_US    2000
 extern "C" kern_return_t b2l_spi_attach(unsigned intid, int (*handler)(void *context, unsigned intid), void *context);
 extern "C" uint64_t b2l_spi_count(unsigned intid, bool *off);
+extern "C" bool b2l_spi_again(unsigned intid);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" bool b2l_fb_pace_queued(int pid, uint64_t now_ns);   /* B2LFramebuffer.cpp, b2l_pace.h */
 extern "C" bool b2l_fb_ahead(int pid);                          /* there, b2l_ahead.h */
@@ -799,7 +801,7 @@ B2LMali::ioJobWait(void *ctx, uint32_t finished)
 	uint64_t deadline = 0;
 
 	if (!gB2LGpuIrq.live && b2l_mali_irq_should_recover(&gB2LGpuIrq, nowNS())) {
-		b2l_diag_record("B2L GPU IRQ: the interrupt is tried again (time %u)\n", gB2LGpuIrq.recovers);
+		b2l_irq_again(regsIO);
 	}
 	if (!gB2LGpuIrq.live || !gB2LGpuPollSleep || !ml_get_interrupts_enabled() || get_preemption_level() != 0) {
 		ioDelay(ctx, 10);
@@ -816,10 +818,7 @@ B2LMali::ioJobWait(void *ctx, uint32_t finished)
 	/* What the GPU says, before the masks go: a job done with no interrupt taken for it is a lost one. */
 	const bool pending = (b2l_mali_r(regsIO, B2L_MALI_JOB_IRQ_RAWSTAT) & finished) ||
 	    (b2l_mali_r(regsIO, B2L_MALI_MMU_IRQ_RAWSTAT) & B2L_MALI_MMU_AS0_FAULT);
-	__atomic_store_n(&gB2LGpuIrqArmed, 0, __ATOMIC_RELEASE);
-	b2l_mali_w(regsIO, B2L_MALI_JOB_IRQ_MASK, 0);
-	b2l_mali_w(regsIO, B2L_MALI_MMU_IRQ_MASK, 0);
-	(void)b2l_mali_r(regsIO, B2L_MALI_JOB_IRQ_MASK);
+	b2l_chain_disarm(regsIO);       /* the masks, then the armed word: round 148 */
 	const uint64_t after = __atomic_load_n(&gB2LGpuIrqCount, __ATOMIC_ACQUIRE);
 	b2l_irq_waited(b2l_mali_irq_on_wait(&gB2LGpuIrq, woke == THREAD_AWAKENED, after != before, pending, nowNS()),
 	    __atomic_load_n(&gB2LGpuIrqAt, __ATOMIC_RELAXED));

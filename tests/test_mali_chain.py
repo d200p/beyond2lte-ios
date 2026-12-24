@@ -76,6 +76,10 @@ static wait_result_t thread_block(void *);
 
 /* ---- what the runner uses of B2LMali.cpp */
 #define B2L_GPU_IRQ_SLEEP_US    2000
+#define B2L_GPU_IRQ_JOB         320u
+#define B2L_GPU_IRQ_MMU         319u
+static int line_off;                            /* the jobs' line, turned off at the GIC */
+static bool b2l_spi_again(unsigned intid) { const bool was = intid == B2L_GPU_IRQ_JOB && line_off; if (was) { line_off = 0; } return was; }
 static int gB2LGpuPollSleep = 1, gB2LGpuIrqEvent;
 static struct b2l_mali_irq gB2LGpuIrq;
 static uint32_t gB2LGpuIrqArmed, gB2LFlushReduce = 1;
@@ -161,7 +165,7 @@ static void job_event(void)
 static int line(void)
 {
 	return ((reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] & reg[B2L_MALI_JOB_IRQ_MASK / 4]) ||
-	    (reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] & reg[B2L_MALI_MMU_IRQ_MASK / 4])) && !lose_irq;
+	    (reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] & reg[B2L_MALI_MMU_IRQ_MASK / 4])) && !lose_irq && !line_off;
 }
 static uint64_t asks_at;                        /* somebody else will want runtimeLock */
 static int asked, started_when_asked;
@@ -185,6 +189,9 @@ static void advance(uint64_t by)
 			if (base_words[B2L_MALI_JOB_IRQ_MASK / 4] == 0) {
 				reg[B2L_MALI_JOB_IRQ_MASK / 4] = reg[B2L_MALI_MMU_IRQ_MASK / 4] = 0;
 			}
+			/* Boot 156: a level nobody takes down comes again at once, and if the queue's thread sits on the processor
+			 * that takes it, that thread never runs again; after a thousand the line was turned off for good. */
+			assert(!line());
 			line_since = now;
 			continue;
 		}
@@ -262,7 +269,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 		assert(status == expected(i) && record.va == VA(i) && record.ended >= record.began);
 		if (status == 1) {
 			assert(record.ended - record.began >= script[i].us * 1000ull);
-			if (script[i].how == GOOD && chain && gB2LGpuIrq.live) { assert(record.ended - record.began < script[i].us * 1000ull + 110000); }
+			if (script[i].how == GOOD && chain && gB2LGpuIrq.live && !line_off) { assert(record.ended - record.began < script[i].us * 1000ull + 110000); }
 		} else {                        /* the thread's reset; nothing began in between */
 			assert(running < 0 && started == i + 1 && !b2l_mali_chain_ahead(&gB2LChains));
 			broken = 0;
@@ -328,6 +335,16 @@ int main(void)
 	run(60, 0, 1, &followed);
 	assert(!gB2LGpuIrq.live && gB2LIrqMissed >= 16 && gB2LIrqRanOut < 60);
 
+	/* boot 156: the line turned off at the GIC. The ends are looked for, and after the pause it is on again and in use */
+	for (int i = 0; i < 60; i++) { script[i] = { GOOD, 58, i % 2 ? 0 : 1 }; }
+	fresh();
+	line_off = 1;
+	run(60, 0, 1, &followed);
+	assert(!gB2LGpuIrq.live && line_off);
+	now += B2L_MALI_IRQ_RECOVER_BASE_NS;
+	run(60, 0, 1, &followed);
+	assert(gB2LGpuIrq.live && !line_off && strstr(said, "the jobs' line was turned off and is on again") && followed >= 58);
+
 	/* everything at once, many times over */
 	unsigned long asks = 0, bad = 0;
 	for (unsigned seed = 1; seed <= 300; seed++) {
@@ -349,6 +366,7 @@ int main(void)
 		assert(gB2LChainWanted == 0 && followed > 0);
 	}
 	assert(asks > 200 && bad > 500);
+	assert(gB2LGpuIrq.live);
 	printf("300 rounds: %lu asked for the lock, %lu chains ended badly: ok\n", asks, bad);
 	return 0;
 }

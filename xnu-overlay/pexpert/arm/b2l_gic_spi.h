@@ -132,6 +132,27 @@ b2l_spi_handle(unsigned intid)
 	return true;
 }
 
+/*
+ * Thread context, the device quiet: a line that was turned off for coming
+ * unasked is on again, with a clean count. True: it was off. A line that still
+ * comes unasked is turned off once more.
+ */
+bool
+b2l_spi_again(unsigned intid)
+{
+	struct b2l_spi_slot *slot = b2l_spi_find(intid);
+
+	if (slot == NULL || !slot->off) {
+		return false;
+	}
+	slot->strays = slot->off = 0;
+	b2l_gic_write(b2l_gicd, 0x280 + 4 * (intid / 32), 1U << (intid % 32));          /* GICD_ICPENDR */
+	__builtin_arm_dsb(DSB_SY);
+	b2l_gic_write(b2l_gicd, 0x100 + 4 * (intid / 32), 1U << (intid % 32));          /* GICD_ISENABLER */
+	__builtin_arm_dsb(DSB_SY);
+	return true;
+}
+
 /* For a log line: how many came, and whether the line was turned off for coming unasked. */
 uint64_t
 b2l_spi_count(unsigned intid, bool *off)
