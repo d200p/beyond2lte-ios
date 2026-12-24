@@ -157,7 +157,7 @@ The step goes after the sensor hub's and before the image is padded.
 | --- | --- |
 | `b2l_camera=0` | the test pattern, no camera powered |
 | `b2l_camera_lenses=` | the sensors offered, a bit for each: 2 wide, 4 front, 8 ultra-wide, 0x10 telephoto. 0x1e by itself, 6 for the two of before |
-| `b2l_camera_app=N` | the Camera app: 1 told of the cameras there are (by itself), 3 Video too, 0 Apple's own answers |
+| `b2l_camera_app=N` | the Camera app: 3 told of the cameras there are, Video too (by itself since round 149), 1 without Video, 0 Apple's own answers |
 | `cam_turned=MASK` | the sensors mounted turned by half, a bit for each. 4 by itself: the front one |
 | `b2l_camera_rear=N` | the back camera's frames from sensor N (3: ultra-wide, 4: telephoto), to look at one in the Camera app |
 | `b2l_camera_focus=0` | the lens motors are left alone |
@@ -196,9 +196,13 @@ is colour from RAW.
 
 ## What fails, and how
 
-- **Video.** There is no video encoder service of the kind iOS asks for, so a
-  recording ends with iOS's own error. A frame kept by the driver for a photo
-  (command 2) is refused with ENOTSUP. Photographs: see round 148 below.
+- **Video.** Offered in the Camera app since round 149, never seen to work: a
+  1920x1080 format at 30 a second cut and scaled from the photo stream's frames
+  (`b2l_cut_profile`), the presets High and 1920x1080 on it, and iOS's software
+  encoders. To read after a try: what cameracaptured says from the press of the
+  button on (`FigCaptureMovieFileSink`, `VTCompressionSession`). A frame kept by
+  the driver for a photo (command 2) is refused with ENOTSUP. Photographs: see
+  round 148 below.
 - **Lenses.** The ultra-wide and the telephoto are cameras of their own since
   round 148 (below). With `b2l_camera_lenses=6` iOS 27 is offered one back camera,
   as before; with 0x16 the telephoto comes in by itself from 2x on.

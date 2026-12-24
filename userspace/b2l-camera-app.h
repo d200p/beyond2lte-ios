@@ -17,9 +17,10 @@
  * (+[CAMZoomControlUtilities shouldEmulateTripleCameraZoomForMode:...]). Its zoom control is shown where a camera of more
  * lenses is, and so -zoomControlSupported answers yes here too.
  *
- * Flash, HDR, Live Photo, bursts, Portrait and the rest stay "no": they need what is not made. So does Video (mode 1),
- * which CameraUI offers wherever there is a camera: nothing encodes it yet, and its button would start a recording that is
- * never kept. b2l_camera_app: 1 as here, 3 with Video too, 0 nothing of this.
+ * Flash, HDR, Live Photo, bursts, Portrait and the rest stay "no": they need what is not made. Video (mode 1) is offered
+ * since round 149: 1920x1080 at 30 a second (camera27.c), encoded by iOS's own software encoders (H264SW, and VCPHEVC,
+ * which camera27.c registers). Whether a recording is kept nobody has seen yet. b2l_camera_app: 3 as here, 1 without Video,
+ * 0 nothing of this.
  *
  * Should the app end within 15 s of its start three times in a row, it is given Apple's own answers for the rest of that boot.
  */
@@ -195,7 +196,7 @@ static void
 camera_app_install(const char *args)
 {
 	const Class c = objc_lookUpClass("CAMCaptureCapabilities");
-	const long wanted = boot_number(args, "b2l_camera_app", 1);
+	const long wanted = boot_number(args, "b2l_camera_app", 3);
 	int lenses = 0;
 	size_t size = sizeof(lenses);
 

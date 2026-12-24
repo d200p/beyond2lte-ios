@@ -602,7 +602,7 @@ b2l_cut_profile(CFURLRef original)
 			b2l_set_num(photo, CFSTR("SensorHeight"), cams[c].h);
 			b2l_set_num(photo, CFSTR("MaxFrameRate"), 30);
 			CFDictionarySetValue(sf, CFSTR("Photo"), photo);
-			CFMutableDictionaryRef common = b2l_dict(), mp = b2l_dict(), hd = b2l_dict();
+			CFMutableDictionaryRef common = b2l_dict(), mp = b2l_dict(), hd = b2l_dict(), full = b2l_dict();
 			CFDictionarySetValue(df, CFSTR("Common"), common);
 			b2l_set_num(mp, CFSTR("Width"), 4032);
 			b2l_set_num(mp, CFSTR("Height"), 3024);
@@ -614,6 +614,13 @@ b2l_cut_profile(CFURLRef original)
 			CFDictionarySetValue(hd, CFSTR("CaptureStreamFormat"), CFSTR("Photo"));
 			b2l_set_num(hd, CFSTR("MaxFrameRateOverride"), 30);
 			CFDictionarySetValue(df, CFSTR("720p30"), hd);
+			/* round 149: 1920x1080, for the Camera app's Video mode. Cut and scaled from the same frames as 720p; the
+			 * original's own goes through the sensor's scaler, which ends cameracaptured (camera_formats.c) */
+			b2l_set_num(full, CFSTR("Width"), 1920);
+			b2l_set_num(full, CFSTR("Height"), 1080);
+			CFDictionarySetValue(full, CFSTR("CaptureStreamFormat"), CFSTR("Photo"));
+			b2l_set_num(full, CFSTR("MaxFrameRateOverride"), 30);
+			CFDictionarySetValue(df, CFSTR("1080p30"), full);
 			/* the presets the original has (the back camera's; the front one has none: the back camera's names) */
 			CFDictionaryRef oms = CFDictionaryGetValue(dev, CFSTR("MultiStream"));
 			CFDictionaryRef opre = oms ? CFDictionaryGetValue(oms, CFSTR("AVCaptureSessionPresets")) : NULL;
@@ -623,8 +630,8 @@ b2l_cut_profile(CFURLRef original)
 			(void)opre;
 			for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
 				CFMutableDictionaryRef e = b2l_dict();
-				bool ph = k == 0;
-				CFDictionarySetValue(e, CFSTR("DeviceFormat"), ph ? CFSTR("12MP") : CFSTR("720p30"));
+				const bool most = k == 1 || k == 7;             /* High, 1920x1080 */
+				CFDictionarySetValue(e, CFSTR("DeviceFormat"), k == 0 ? CFSTR("12MP") : most ? CFSTR("1080p30") : CFSTR("720p30"));
 				b2l_set_num(e, CFSTR("MinFrameRate"), 15);
 				b2l_set_num(e, CFSTR("MaxFrameRate"), 30);
 				CFStringRef pk = CFStringCreateWithCString(NULL, names[k], kCFStringEncodingUTF8);
@@ -648,7 +655,7 @@ b2l_cut_profile(CFURLRef original)
 			CFDictionaryRemoveValue(dev, CFSTR("SensorThermalLevelsByTemperature"));        /* (no such temperatures) */
 			CFArrayAppendValue(keep, dev);
 			CFRelease(sf); CFRelease(photo); CFRelease(df); CFRelease(pre); CFRelease(ms);
-			CFRelease(common); CFRelease(mp); CFRelease(hd);
+			CFRelease(common); CFRelease(mp); CFRelease(hd); CFRelease(full);
 		}
 	}
 	CFDictionarySetValue(p, CFSTR("AVCaptureDevices"), keep);
