@@ -54,6 +54,7 @@ python3 tests/test_haptic.py #32
 bash scripts/test-native-cache.sh #20
 python3 tests/test_kbd_library.py #18
 python3 tests/test_camera_transfer.py #15
+python3 tests/test_camera_scale.py #10
 python3 tests/test-input-poll.py #13
 python3 tests/test_turn.py #11
 python3 tests/test_fb_timing.py #10

@@ -47,6 +47,7 @@ void scioncam_colour_info(void);
 /* cameracaptured, always (not the trace): the viewfinder's transfers looked at, and made by the processor where iOS's own
    way does not make them (S10 port, camera_transfer.c) */
 void scioncam_transfer(void);
+void scioncam_scale(void);              /* camera_scale.c */
 
 /* SpringBoard, with the trace: wrap FBSDisplayLayoutPublisher's element, backlight, suppression and flush methods
    (camera_sbtrace.c) */

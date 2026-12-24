@@ -388,6 +388,7 @@ image_added(const struct mach_header *header, intptr_t slide)
 	scioncam_no_thumbnails();
 	scioncam_colour_info();
 	scioncam_transfer();            /* camera_transfer.c */
+	scioncam_scale();               /* camera_scale.c */
 	if (trace_level > 0) {
 		scioncam_trace_vendor();
 		scioncam_trace_state();

@@ -159,8 +159,8 @@ def main():
     cam_dir = ROOT / 'userspace/camera27'
     cam_out = a.output.parent / 'b2l-cam.dylib'
     cam_sources = sorted(str(p) for p in cam_dir.glob('*.c'))
-    if len(cam_sources) != 24:
-        raise SystemExit(f'camera library: {len(cam_sources)} sources, 24 expected')
+    if len(cam_sources) != 25:
+        raise SystemExit(f'camera library: {len(cam_sources)} sources, 25 expected')
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
                     '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-deprecated-declarations',
                     '-dynamiclib', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics',

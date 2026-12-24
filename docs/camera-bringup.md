@@ -163,6 +163,7 @@ The step goes after the sensor hub's and before the image is padded.
 | `b2l_camera_black=` | the black level, 64 by itself |
 | `b2l_cam_ios=0` | as before: neither camera nor flashlight for iOS |
 | `cam_transfer=` | the viewfinder's transfers: 2 made by the processor (by itself), 1 iOS's first and looked at, 0 left to iOS; the cut-outs for the search of codes stay off the GPU with 1 and 2 |
+| `cam_scale=0` | a photograph's cutting and scaling left to VideoToolbox, which cannot do it: no photographs |
 | `b2l_metal_apps=-cameracaptured` | cameracaptured without the Metal device, as before: no viewfinder |
 | `cam_early=1` | the library reads the camera as soon as cameracaptured starts, as before this round |
 
@@ -192,10 +193,9 @@ is colour from RAW.
 
 ## What fails, and how
 
-- **Photos and video.** There is no JPEG, scaler or video encoder service of the
-  kind iOS asks for, so the shutter and recording end with iOS's own error. That
-  is outside this driver, and nothing here answers in their place. A frame kept by
-  the driver for a photo (command 2) is refused with ENOTSUP.
+- **Video.** There is no video encoder service of the kind iOS asks for, so a
+  recording ends with iOS's own error. A frame kept by the driver for a photo
+  (command 2) is refused with ENOTSUP. Photographs: see round 148 below.
 - **Lenses.** iOS 27 is offered one back camera. From 2x on the library asks for
   the telephoto; the picture stands still for about a second while one sensor goes
   off and the other comes on. If the telephoto does not start, the wide camera
@@ -270,3 +270,27 @@ Tests: `tests/test_camera_driver.py` (the faster bus, against the sensors' minim
 - A worker of the library that ended by itself, after a fault, left its stream
   marked as running: iOS's next start made no worker, was told that all was well,
   and no frame came until cameracaptured was started again. Corrected.
+
+## Round 148: the shutter
+
+Every photograph of boots 151 to 156 was lost after it had been taken. The
+sensor's picture (4032x3024, 420f) reached cameracaptured whole; 45 ms later
+`BWStillImageScalerNode` cut it to what the viewfinder shows and gave it to a
+`VTPixelTransferSession`, which found nobody to scale it: `BuildChain: Failed`,
+-12902, and -11800 in the app. An iPhone has a scaler chip for this; VideoToolbox's
+code for the processor only copies between pictures of one size.
+
+`userspace/camera27/camera_scale.c` stands at the entry of
+`VTPixelTransferSessionTransferImage`, in cameracaptured only. iOS goes first.
+When it cannot, the processor does it (`camera_scale.h`, over the same
+`m2m_core.h` as the viewfinder's): the session's source and destination
+rectangles, 4:2:0 to 4:2:0 or to the BGRA of the preview, a file's small picture
+(25 times smaller) by a step of 8. What it cannot do ends with iOS's own error, as
+before. The function's first four instructions are compared with 24B156's; any
+others and nothing is touched.
+
+The rest of the way is iOS's: it asks for a JPEG, and CMPhoto has its own encoder
+for the processor (`__encodeSW`), which it takes when there is no
+`AppleJPEGDriver`. **Not seen on the phone yet:** how long that takes for 12
+megapixels, and whether Photos then keeps the file. In the log: `B2L scale 1: ...
+iOS could not (-12902), the processor did (0), NN ms`.
