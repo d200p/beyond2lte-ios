@@ -90,6 +90,15 @@ int main()
 	assert(b2l_surface_layout(&s, &d) == 0); inside(); assert(s.usedBytes == 4096 * 256 && s.bytesPerRow * s.height > s.allocSize);
 	/* room asked beyond the pixels is not cleaned */
 	size(16, 16); d.put("IOSurfaceAllocSize", 1 << 20); assert(b2l_surface_layout(&s, &d) == 0); assert(s.usedBytes == 1024 && s.allocSize == 1 << 20);
+	/* one long row of numbers, as CoreML's tables are (boot 157: 21504 bytes refused); as long as a surface may be large, no longer */
+	size(21504, 1); d.put("IOSurfaceBytesPerElement", 1); assert(b2l_surface_layout(&s, &d) == 0); inside(); assert(s.usedBytes >= 21504 && s.width == 21504);
+	size(64u << 20, 1); d.put("IOSurfaceBytesPerElement", 4); assert(b2l_surface_layout(&s, &d) == 0); inside(); assert(s.usedBytes == 256u << 20);
+	size((64u << 20) + 1, 1); d.put("IOSurfaceBytesPerElement", 4); assert(b2l_surface_layout(&s, &d) != 0);
+	size(0xffffffffu, 1); d.put("IOSurfaceBytesPerElement", 64); assert(b2l_surface_layout(&s, &d) != 0);
+	/* a picture's sides stay as they were, and so does one row of a picture in planes or in blocks */
+	size(16385, 2); assert(b2l_surface_layout(&s, &d) != 0); size(1, 16385); assert(b2l_surface_layout(&s, &d) != 0); size(16384, 2); assert(b2l_surface_layout(&s, &d) == 0);
+	size(21504, 1); d.put("IOSurfacePlaneInfo", &two); assert(b2l_surface_layout(&s, &d) != 0);
+	size(21504, 1); d.put("IOSurfaceElementWidth", 4); assert(b2l_surface_layout(&s, &d) != 0);
 	/* no pixels: a surface of plain memory */
 	size(0, 0); d.put("IOSurfaceAllocSize", 131072); assert(b2l_surface_layout(&s, &d) == 0); assert(s.usedBytes == 0 && s.allocSize == 131072);
 

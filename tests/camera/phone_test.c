@@ -953,6 +953,14 @@ int main(int argc, char **argv)
 		}
 		CHECK(files[1][0] == 'D', "'%c' on the disk", files[1][0]); b2l_camera_close(); as_before("closed");
 		lost = true; for (unsigned i = 0; i < 5; i++) CHECK(look(120) == (i < 2 ? EAGAIN : EIO), "try %u", i);
+	} else if (SCENE("tele-hiccup")) {
+		/* a telephoto that has given frames is there: one start that fails (a bus kept waiting, boot 157) does not cost it the day */
+		CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(120) == 0, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(B2L_CAM_TELE, B2L_CAM_TELE);
+		b2l_camera_close(); as_before("closed");
+		lost = true; for (unsigned i = 0; i < 2; i++) CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(120) == EAGAIN && sysctl_b2l_camera_lenses() == 0x1e, "try %u: gone after one fault", i); lost = false;
+		CHECK(look(120) == 0 && head.sensor == B2L_CAM_TELE, "it does not come back"); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(B2L_CAM_TELE, B2L_CAM_TELE); b2l_camera_close(); as_before("closed again");
+		lost = true; for (unsigned i = 0; i < 4; i++) CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(120) == (i < 2 ? EAGAIN : EIO), "try %u of a dead one", i);
+		CHECK(sysctl_b2l_camera_lenses() == 0x0e, "a dead one still offered");
 	} else if (SCENE("fails-then-hangs")) {
 		/* the first start ends early and well, the next one reaches the hardware: were the phone to hang there the disk would say so (mark_there) */
 		absent = true; CHECK(look(120) == EAGAIN, "a sensor that does not answer"); absent = false; CHECK(files[1][0] == 'N', "'%c'", files[1][0]);

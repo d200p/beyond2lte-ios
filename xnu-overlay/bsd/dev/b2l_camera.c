@@ -213,6 +213,7 @@ static uint8_t packed[STRIDE_MOST * ROWS_AT_ONCE];
 
 static uint32_t wanted = B2L_CAM_WIDE;          /* the sensor asked for last */
 static uint32_t failures[B2L_CAM_COUNT];
+static bool gave[B2L_CAM_COUNT];         /* frames, in this boot: it is there, and works */
 static bool marked[B2L_CAM_COUNT];              /* this kernel has seen it through: no mark any more */
 static char mark_before[B2L_CAM_COUNT];         /* the letter on the disk before the one under way */
 static bool swept;                              /* the supplies have been looked at in this boot */
@@ -1859,8 +1860,8 @@ lenses_now(void)
 	uint32_t can = lenses;
 
 	for (uint32_t i = 1; i < B2L_CAM_COUNT; i++) {
-		if (failures[i] >= (i == B2L_CAM_WIDE || i == B2L_CAM_FRONT ? FAILURES_MOST : 1)) {
-			can &= ~(1u << i);      /* (a lens of the back camera's others stand in for: one failure is enough) */
+		if (failures[i] >= (i == B2L_CAM_WIDE || i == B2L_CAM_FRONT || gave[i] ? FAILURES_MOST : 1)) {
+			can &= ~(1u << i);      /* (a lens of the back camera's others stand in for: one failure is enough, if it never worked) */
 		}
 	}
 	return broken ? 0 : can;
@@ -2202,6 +2203,7 @@ b2l_camera_read(struct uio *uio)
 				/* the start did no harm; the mark is there again while it is switched off for the first time */
 				cam.proven = true;
 				failures[cam.which] = 0;
+				gave[cam.which] = true;
 				mark_end(cam.which, false);
 			}
 		}

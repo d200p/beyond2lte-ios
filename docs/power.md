@@ -128,3 +128,12 @@ within the trial counts, and after two the measure is left out until another bui
 
 Left: the suspend; the small cores' own switching off; the storage's hibern8; the Wi-Fi link's; the blocks isppre, mfc, vts, aud and the
 display's in the dark. `seputil --daemonize-reseed` (com.apple.prngseedd) is still started every ten seconds.
+
+### Who launchd and the busy kernel thread were
+
+Boot 157's sampler caught launchd in one system call for 254 of 255 looks at work: number 36, `sync()`, which it calls by itself. And
+the kernel thread that took one to three seconds in thirty came in steps of about 965 ms, which fits the data volume's own commits
+(every five to ten seconds). That thread has no name in the log, so this is reckoned, not seen. Both wrote the same 230 to 290 MB again
+each time, for the reason corrected in this round (pages the kernel maps writable were found changed after every write). launchd was
+4.5 % of a processor over the whole boot and the kernel 7.8 %, of 38 % for everything. In boot 159 both should nearly be gone from
+`B2L CPUTOP`; if they are not, the reason above was not the only one.

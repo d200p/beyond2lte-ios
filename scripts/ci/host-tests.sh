@@ -55,6 +55,7 @@ bash scripts/test-native-cache.sh #20
 python3 tests/test_kbd_library.py #26
 python3 tests/test_camera_transfer.py #15
 python3 tests/test_camera_scale.py #10
+python3 tests/test_camera_merge.py #7
 python3 tests/test_camera_still.py #6
 python3 tests/test_camera_lenses.py #4
 python3 tests/test_camera_app.py #3
@@ -189,6 +190,7 @@ python3 tests/test_surface_races.py
 python3 tests/test_mali_recover.py
 python3 tests/test_mali_ask.py
 python3 tests/test_torch_heat.py
+python3 tests/test_slow_bus.py
 python3 tests/test_ram_lookup.py
 python3 tests/test_sensor_service.py
 python3 tests/test_motion_types.py

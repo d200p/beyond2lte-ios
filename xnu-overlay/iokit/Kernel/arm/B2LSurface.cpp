@@ -612,7 +612,13 @@ b2l_surface_layout(B2LSurface *s, OSDictionary *props)
 	s->pixelFormat = b2l_dict_u32(props, "IOSurfacePixelFormat", 0);
 	s->cacheMode = b2l_dict_u32(props, "IOSurfaceCacheMode", 0);
 	s->offset = b2l_dict_u32(props, "IOSurfaceOffset", 0);
-	if (s->width > B2L_SURFACE_MAX_DIM || s->height > B2L_SURFACE_MAX_DIM ||
+	/*
+	 * One row of numbers is no picture: CoreML puts its models' tables in such (assistant_cdmd, boot 157: 21504 bytes, refused
+	 * eighteen times). It may be as long as a surface may be large; the GPU's textures have their own limit where they are made.
+	 */
+	const bool row = s->height == 1 && s->elementWidth == 1 && s->elementHeight == 1 && props->getObject("IOSurfacePlaneInfo") == NULL &&
+	    (uint64_t)s->width * s->bytesPerElement <= B2L_SURFACE_MAX_ALLOC;
+	if ((s->width > B2L_SURFACE_MAX_DIM && !row) || s->height > B2L_SURFACE_MAX_DIM ||
 	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
 		return kIOReturnBadArgument;
 	}

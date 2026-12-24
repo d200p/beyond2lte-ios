@@ -28,7 +28,7 @@ for line in ("void b2l_mfc_out(const void *memory, uint32_t bytes);", "void *b2l
 driver = driver.replace('#include "b2l_mfc.h"\n', "")
 SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-stays", "domain-stuck", "refused-stuck", "left-on", "left-on-idle", "rail-late", "buck-half",
           "buck-other", "no-lens", "other-slot", "tried-once", "other-kernel", "tried-twice", "empty", "damaged", "off", "absent", "wrong-id", "held",
-          "rail-other", "rail-fails", "sysmmu-refuses", "no-frames", "domain-dead", "monitor-refuses", "no-memory", "panel-off", "no-chip", "tele-dies",
+          "rail-other", "rail-fails", "sysmmu-refuses", "no-frames", "domain-dead", "monitor-refuses", "no-memory", "panel-off", "no-chip", "tele-dies", "tele-hiccup",
           "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting", "slack", "fast-beat",
           "round", "base-on", "base-other", "base-fails", "by-hand", "hard-tried", "hard-gone", "hard-mute", "hard-breaks"]
 MUTANTS = [
@@ -87,7 +87,8 @@ MUTANTS = [
     ("the slots counted from 0 whatever is seen", "other-slot", "fresh = alone ? all & ~cam.written : 0;", "fresh = 0 & all;"),
     ("the lens thrown to its rest", "whole", "\twhile (cam.lens_at > 0 && lens_go(", "\twhile (false && lens_go("),
     ("two cameras at once", "switch", "\t\tstop(\"another camera is asked for\");\n", "\t\tbzero(&cam, sizeof(cam));\n"),
-    ("a telephoto that failed is offered again", "tele-dies", "(i == B2L_CAM_WIDE || i == B2L_CAM_FRONT ? FAILURES_MOST : 1)", "(i == B2L_CAM_WIDE || i == B2L_CAM_FRONT ? FAILURES_MOST : 9)"),
+    ("a telephoto that failed is offered again", "tele-dies", "|| gave[i] ? FAILURES_MOST : 1)", "|| gave[i] ? FAILURES_MOST : 9)"),
+    ("a telephoto that worked lost with one fault", "tele-hiccup", "|| gave[i] ? FAILURES_MOST : 1)", "? FAILURES_MOST : 1)"),
     ("asleep as the phone goes off", "goes-off", "if (us >= 200 && !halting) {", "if (us >= 200) {"),
     ("switched on again as the phone goes off", "goes-off", "\tif (!halting) {\n\t\terror = cam.s", "\tif (true) {\n\t\terror = cam.s"),
     ("a start cut short counted as a failure", "goes-off-starting", "\tif (halting) {\n\t\tstop(\"the phone goes off\");\n\t\treturn EIO;\n\t}\n", ""),

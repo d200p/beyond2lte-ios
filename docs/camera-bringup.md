@@ -398,3 +398,10 @@ Lines: `6 of 6 frames made one in N ms, like number K: the noise's square is P% 
 moved M sites`. X is worth reading: it says how far `STILL_GRAINS` and `STILL_READ`, which are reckoned, are from this sensor.
 
 Still missing: each lens's own shading, the sensor's true 12 megapixel mode, and frames of different exposures for bright skies.
+
+### One start that failed, and a lens gone for the day
+
+Boot 157, after two hours: the telephoto "did not start" and was refused until the next boot. The S2MPB02 had taken the write and the
+I2C controller had said so (`int=0x80`, both FIFOs empty); the thread that waited had been kept away for more than its 20 ms and looked
+at the clock before it looked at the bus. `B2LTorch.cpp` and `B2LBattery.cpp` look once more when the time is up (as `B2LInput.cpp`
+does since long), and a lens that has given frames in this boot may fail three times, like the wide camera, instead of once.

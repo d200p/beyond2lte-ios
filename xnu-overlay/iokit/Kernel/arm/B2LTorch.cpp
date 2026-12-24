@@ -126,7 +126,9 @@ B2LTorch::message(uint8_t *buf, unsigned n, bool read)
 	w(0x24, r(0x24)); w(0x20, 0x80);
 	w(0x44, (r(0x44) & ~0x8003ffffu) | 0x80020000u | (read ? 0x10000u : 0) | n);
 	unsigned at = 0;
-	while (uptimeUS() - begin < budgetUS) {
+	/* (looked at once more when the time is up: this thread may have been kept waiting itself, boot 157, and the bus long done) */
+	for (bool last = false; !last;) {
+		last = uptimeUS() - begin >= budgetUS;
 		while (at < n) {
 			uint32_t fifo = r(0x30);
 			if (read) {
