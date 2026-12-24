@@ -65,7 +65,7 @@ def merged_driver():
     driver = once(driver, '#include "ssp/b2l_shub_gnss.h"\n', (DEV / "ssp/b2l_shub_gnss.h").read_text(encoding="utf-8"))
     driver = re.sub(r"^#include <.*>\n", "", driver, flags=re.M).replace('#include "mfc/', '#include "').replace('#include "ssp/', '#include "')
     driver = re.sub(r"^extern (vm_offset_t ml_io_map|void delay|void IOSleep|void b2l_sha256|void b2l_hid_sensors_publish|void b2l_hid_sensor|int b2l_hub_supply|int b2l_locationd_end)\(.*\);\n", "", driver, flags=re.M)
-    for name in ("b2l_pins_rmw", "b2l_shub_init", "b2l_shub_screen", "b2l_shub_panel", "b2l_shub_interval", "b2l_shub_quiesce"):
+    for name in ("b2l_pins_rmw", "b2l_shub_init", "b2l_shub_screen", "b2l_shub_interval", "b2l_shub_quiesce"):
         driver = re.sub(rf"^void {name}\(", f"static void {name}(", driver, flags=re.M)
         driver = re.sub(rf"^void\n{name}\(", f"static void\n{name}(", driver, flags=re.M)
     driver = once(driver, "\treturn *(volatile uint32_t *)(base + off);\n", "\treturn host_reg_get((uint64_t)base + off);\n")

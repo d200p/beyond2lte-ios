@@ -17,7 +17,7 @@
 
 /* the sensors iOS is given, in the order of iokit/Kernel/arm/hid/B2LHIDSensors.h's table */
 enum { B2L_SENSOR_ACCEL, B2L_SENSOR_GYRO, B2L_SENSOR_COMPASS, B2L_SENSOR_PRESSURE, B2L_SENSOR_LIGHT, B2L_SENSOR_PROXIMITY, B2L_SENSORS };
-#define B2L_SENSORS_DEFAULT     0x2fu           /* b2l_shub_hid=: all but the light sensor (docs/sensors-bringup.md says why) */
+#define B2L_SENSORS_DEFAULT     0x3fu           /* b2l_shub_hid=: all; the light sensor too since round 149 */
 #define B2L_SENSORS_MOTION      0x0fu           /* accelerometer, gyroscope, magnetometer, barometer */
 
 static const uint8_t b2l_sensor_ssp[B2L_SENSORS] = { SSP_ACCEL, SSP_GYRO, SSP_MAG, SSP_PRESSURE, SSP_LIGHT, SSP_PROXIMITY };
@@ -27,17 +27,16 @@ static const uint16_t b2l_sensor_least_ms[B2L_SENSORS] = { 10, 10, 20, 200, 200,
 
 #define B2L_SHUB_TURN_MS        60u             /* the accelerometer, for the orientation alone */
 #define B2L_SHUB_DARK_MS        200u            /* the accelerometer with the screen dark, if iOS listens to it */
-#define B2L_SHUB_PROBE_MS       1000u           /* the light sensor, read for the log alone */
 #define B2L_SHUB_MOST_MS        1000u
 #define B2L_SHUB_IDLE_MS        250u            /* between two looks at a hub with every sensor off */
 
 /*
  * The period in ms a sensor is to run at; 0: off. `interval_us` is what iOS last asked for (0: nobody listens), `given`
- * the sensors iOS has, `dark` the screen off, `probe` the light sensor's readings for the log not finished yet.
+ * the sensors iOS has, `dark` the screen off.
  * The proximity sensor is a lamp under the panel: it runs only while iOS wants it active (a call), the screen dark or not.
  */
 static inline uint32_t
-b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark, bool probe)
+b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark)
 {
 	uint32_t ms = interval_us / 1000u;
 
@@ -61,12 +60,49 @@ b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark
 		return ms != 0 && ms < B2L_SHUB_TURN_MS ? ms : B2L_SHUB_TURN_MS;
 	case B2L_SENSOR_LIGHT:
 		/* CoreBrightness reads it without asking for an interval */
-		return dark ? 0 : (given & (1u << sensor)) ? B2L_SHUB_DARK_MS : probe ? B2L_SHUB_PROBE_MS : 0;
+		return dark || !(given & (1u << sensor)) ? 0 : B2L_SHUB_DARK_MS;
 	case B2L_SENSOR_PROXIMITY:
 		return ms != 0 ? B2L_SHUB_DARK_MS : 0;
 	default:
 		return dark ? 0 : ms;
 	}
+}
+
+/*
+ * Round 149: the light sensor lies under the panel, and the panel's own light only adds to what comes from outside: by up
+ * to 8 lux, moving with the picture. In a dim room that is the greater part, and a brightness that followed it would
+ * breathe with every page turned. So below B2L_LUX_DIM the lowest of the last eight readings (1.6 s) counts: the
+ * moment with least of the panel in it. Above, the last one: boot 157 read up to 711 lux by day, where 8 are nothing.
+ */
+#define B2L_LUX_KEPT            8u
+#define B2L_LUX_DIM             60u
+#define B2L_LUX_APART_MS        1000u           /* readings further apart than this: the screen was dark between them */
+struct b2l_lux {
+	uint32_t of[B2L_LUX_KEPT];
+	uint32_t have, at;
+	uint64_t last_ms;
+};
+
+static inline uint32_t
+b2l_lux_outside(struct b2l_lux *l, uint32_t lux, uint64_t now_ms)
+{
+	uint32_t least = lux;
+
+	if (now_ms - l->last_ms > B2L_LUX_APART_MS) {
+		l->have = l->at = 0;
+	}
+	l->last_ms = now_ms;
+	l->of[l->at] = lux;
+	l->at = (l->at + 1) % B2L_LUX_KEPT;
+	if (l->have < B2L_LUX_KEPT) {
+		l->have++;
+	}
+	for (uint32_t i = 0; i < l->have; i++) {
+		if (l->of[i] < least) {
+			least = l->of[i];
+		}
+	}
+	return least < B2L_LUX_DIM ? least : lux;
 }
 
 /* how long the hub's thread sleeps between two looks at the hub's line, in ms: a quarter of the fastest sensor's period */

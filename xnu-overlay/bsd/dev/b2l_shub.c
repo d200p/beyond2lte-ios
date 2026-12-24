@@ -28,9 +28,8 @@
  * Wi-Fi chip's power on GPG0): every change of a shared bank goes through b2l_pins_rmw() here.
  *
  * Boot arguments: b2l_shub=0 leaves the hub alone; b2l_shub_ldo=0 only looks at its supply; b2l_shub_hid= the sensors iOS
- * is given (1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity; 0x2f by itself: what
- * the light sensor reads under the panel is only logged for now; the proximity sensor's lamp is lit only while iOS wants
- * it active); b2l_shub_turn=1 swaps the two landscapes, =2 leaves the orientation out. Log lines start with "B2L SHUB:".
+ * is given (1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity; all by
+ * itself; the light sensor runs while the screen is lit, the proximity sensor's lamp only while iOS wants it active); b2l_shub_turn=1 swaps the two landscapes, =2 leaves the orientation out. Log lines start with "B2L SHUB:".
  * b2l_motion= who is told that iOS's motion frameworks have sensors here (1 the apps, 2 locationd, 3 by itself): the
  * library in the apps (userspace/b2l-motion.h) reads the sysctl kern.b2l_sensors, the sensors in bits 0 to 3 and this
  * argument in bits 8 and 9; it is 0 until the hub has started and its sensors are known, and again when it is given up.
@@ -83,7 +82,6 @@ extern int b2l_locationd_end(void);
 void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
 void b2l_shub_init(void);
 void b2l_shub_screen(int on);
-void b2l_shub_panel(uint32_t aor);
 void b2l_shub_interval(int sensor, uint32_t interval_us);
 void b2l_shub_quiesce(void);
 int b2l_shub_tells_locationd(void);
@@ -185,8 +183,6 @@ static const uint8_t mag_matrix[27] = {
 #define TELL_LASTS_MS           120000          /* the phone has lived this long with it: the mark becomes "done" */
 #define TRY_LASTS_MS            5000            /* the mark on the disk becomes "done" after this much running */
 #define TEXTS_SAID              24
-#define LIGHTS_SAID             60
-#define LIGHTS_READ             3600            /* one a second with the screen lit: an hour, a window or a street among it */
 #define TURNS_SAID              24
 #define FIELDS_SAID             12
 
@@ -204,7 +200,6 @@ static bool supply_ours;                                /* LDO21 was off and thi
 static volatile uint32_t interval_us[B2L_SENSORS];      /* what iOS last asked of each */
 static volatile bool stopped;                           /* the phone is being turned off */
 static volatile uint64_t dark_since_ms;                 /* 0: the screen is lit */
-static volatile uint32_t panel_aor = 0xffff;            /* not told yet */
 static uint8_t kernel_digest[32];
 
 static LCK_GRP_DECLARE(shub_grp, "b2l_shub");
@@ -880,8 +875,7 @@ static uint32_t period[B2L_SENSORS];            /* what the hub was told, in ms;
 static struct shub_hid_als als;
 static struct shub_hid_prox prox;
 static struct b2l_turn turn;
-static uint32_t lights_said, light_last;
-static uint32_t light_aor;
+static struct b2l_lux lux;
 static uint64_t accel_at_ms;
 static uint32_t samples[B2L_SENSORS];
 static uint64_t taken_ns[B2L_SENSORS];           /* the time given to each sensor's last sample */
@@ -900,25 +894,6 @@ on_turn(int now)
 	turn_now = now;
 	wakeup(&turn_now);
 	lck_mtx_unlock(&turn_lock);
-}
-
-static void
-on_light(const uint8_t *data)
-{
-	const uint32_t aor = panel_aor;
-	int32_t v[3];
-
-	if (!b2l_shub_event(B2L_SENSOR_LIGHT, data, 0, v) || lights_said >= LIGHTS_SAID) {
-		return;
-	}
-	/* for whoever sets auto-brightness up one day: what the sensor reads at each level of the panel above it */
-	if (lights_said == 0 || aor != light_aor || (uint32_t)v[0] > light_last + light_last / 4 + 3 || (uint32_t)v[0] + (uint32_t)v[0] / 4 + 3 < light_last) {
-		lights_said++;
-		light_last = (uint32_t)v[0];
-		light_aor = aor;
-		say("light: %d lux, %d K; r %u g %u b %u w %u, the panel at AOR %04x\n", v[0], v[1], shub_le16(data + 8), shub_le16(data + 10),
-		    shub_le16(data + 12), shub_le16(data + 14), aor);
-	}
 }
 
 /* the magnetometer's axes and strength, now and then: the earth's field is the one ruler this phone has for it */
@@ -982,9 +957,6 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 		return;
 	}
 	samples[sensor]++;
-	if (sensor == B2L_SENSOR_LIGHT) {
-		on_light(s->data);
-	}
 	if (sensor == B2L_SENSOR_ACCEL) {
 		accel_at_ms = ms;
 	}
@@ -999,6 +971,7 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 	}
 	switch (sensor) {
 	case B2L_SENSOR_LIGHT:
+		v[0] = (int32_t)b2l_lux_outside(&lux, (uint32_t)v[0], ms);
 		due = shub_hid_als_due(&als, (uint32_t)v[0], ms * 1000);
 		if (due) {
 			shub_hid_als_sent(&als, (uint32_t)v[0], ms * 1000);
@@ -1314,7 +1287,7 @@ set_rates(bool dark)
 	for (unsigned i = 0; i < B2L_SENSORS; i++) {
 		const uint8_t id = b2l_sensor_ssp[i];
 		const uint32_t ms = (ssp.found & (1ull << id)) == 0 ? 0 :
-		    b2l_shub_period(i, interval_us[i], given, dark, lights_said < LIGHTS_SAID && samples[B2L_SENSOR_LIGHT] < LIGHTS_READ);
+		    b2l_shub_period(i, interval_us[i], given, dark);
 		uint8_t b[10] = { id };
 		bool ok;
 
@@ -1601,13 +1574,6 @@ b2l_shub_screen(int on)
 	const uint64_t ms = on ? 0 : now_ms();
 
 	dark_since_ms = on || ms != 0 ? ms : 1;
-}
-
-/* iokit/Kernel/arm/B2LBacklight.h: the panel's level, for the light sensor's lines */
-void
-b2l_shub_panel(uint32_t aor)
-{
-	panel_aor = aor;
 }
 
 /* iokit/Kernel/arm/hid/B2LHIDSensors.h: the shortest interval any client of a service wants, in microseconds; 0: none */

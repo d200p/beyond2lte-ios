@@ -178,19 +178,28 @@ withdrawn until the next boot.
 Not tried on the phone. The distance at which "near" is said is the hub
 program's own; Android's driver has commands to change it, not used here.
 
-## Light: still not given to iOS
+## Light: the brightness follows it (round 149)
 
-The readings kept up to boot 150 (about 230 lines) do not allow a correction. All are
-from dim rooms, 0 to 35 lux. Between the panel's darkest and brightest level the
-reading moves by 8 lux at most, and the sign of the slope changes from boot to
-boot; the blue channel follows the picture on the screen and the lux value hardly
-does. So the panel's share seems small, but nothing shows how the sensor reads in
-daylight, and a wrong sensor sets the panel's brightness for the whole phone.
+Until round 148 the readings (about 230 lines, all from dim rooms, 0 to 35 lux)
+did not show how the sensor under the panel reads by day. Boot 157 was outdoors
+in the afternoon: 107 lines from 0 to 711 lux, in step with where the phone was.
+The panel's own share stays under about 8 lux and shows only in the dark (0 lux
+with the panel at its brightest, blue 83).
 
-Missing: readings beside a window and outdoors (now logged for an hour of lit
-screen, 60 lines), and the hub's command 0x91, with which Android tells it the
-panel's brightness and duty so that it takes the share out itself. The scale of
-that brightness is not known here. `b2l_shub_hid=0x3f` gives the service as it is.
+So iOS gets the service (0xFF00/4). CoreBrightness of 27.2.1 asks for nothing
+more: `ALSSensorType`, `Placement`, `Orientation`, `Calibrated` and the
+integration times are read if they are there. Two precautions:
+
+- Below 60 lux the lowest of the last eight readings (1.6 s) is what iOS hears,
+  so the brightness does not breathe with the picture (`b2l_lux_outside`).
+- backboardd reads it. If backboardd ends within two minutes of getting it, or
+  twice within a minute, the service goes until the next boot.
+
+The sensor runs five times a second while the screen is lit, not in the dark.
+Settings > Accessibility > Display & Text Size has iOS's own switch for it.
+`b2l_shub_hid=0x2f` leaves it out. Still not used: the hub's command 0x91, with
+which Android tells the hub the panel's brightness so that it takes the panel's
+share out itself; the scale of that brightness is not known here.
 
 ## The interface turned with the phone
 
@@ -229,7 +238,7 @@ the first 24 changes (`B2L SHUB: the phone is ...`). Test:
 | --- | --- |
 | `b2l_shub=0` | the hub is left alone, no sensors |
 | `b2l_shub_ldo=0` | the hub's supply is looked at and never switched; if it is off there is no start |
-| `b2l_shub_hid=N` | the sensors iOS is given: 1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity (default 0x2f; 0xf as until round 143). Without all of the first four no program is told of motion sensors |
+| `b2l_shub_hid=N` | the sensors iOS is given: 1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity (default 0x3f; 0x2f until round 148). Without all of the first four no program is told of motion sensors |
 | `b2l_motion=N` | who is told of the motion sensors: 1 the apps, 2 locationd, 3 both (default), 0 nobody |
 | `b2l_shub_turn=N` | 1 swaps the two landscapes, 2 leaves the orientation out |
 

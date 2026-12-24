@@ -74,11 +74,22 @@ int main(void)
 	    most[3] = { 2147483647, (-2147483647 - 1), 2147483647 };
 	assert(b2l_shub_strength(a) == 5 && b2l_shub_strength(b) == 46 && b2l_shub_strength(c) == 0 && b2l_shub_strength(most) <= 57000);
 	/* the lamp: only for who asked, at its own pace, lit or dark; the light sensor never in the dark */
-	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 0, 0x3f, false, true) == 0 && b2l_shub_period(B2L_SENSOR_PROXIMITY, 0, 0x3f, true, true) == 0);
-	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 200000, 0x3f, true, false) == 200 && b2l_shub_period(B2L_SENSOR_PROXIMITY, 1, 0x3f, false, false) == 200);
-	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 200000, 0x1f, false, false) == 0);
-	assert(b2l_shub_period(B2L_SENSOR_LIGHT, 0, 0x3f, true, true) == 0 && b2l_shub_period(B2L_SENSOR_LIGHT, 0, B2L_SENSORS_DEFAULT, false, false) == 0);
-	assert(B2L_SENSORS_DEFAULT == 0x2f && B2L_SENSORS_MOTION == 0xf);
+	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 0, 0x3f, false) == 0 && b2l_shub_period(B2L_SENSOR_PROXIMITY, 0, 0x3f, true) == 0);
+	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 200000, 0x3f, true) == 200 && b2l_shub_period(B2L_SENSOR_PROXIMITY, 1, 0x3f, false) == 200);
+	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 200000, 0x1f, false) == 0);
+	assert(b2l_shub_period(B2L_SENSOR_LIGHT, 0, 0x3f, true) == 0 && b2l_shub_period(B2L_SENSOR_LIGHT, 0, B2L_SENSORS_DEFAULT, false) == 200);
+	assert(b2l_shub_period(B2L_SENSOR_LIGHT, 0, 0x2f, false) == 0);
+	assert(B2L_SENSORS_DEFAULT == 0x3f && B2L_SENSORS_MOTION == 0xf);
+	/* round 149, the panel's own light: in a dim room the lowest of 1.6 s; by day the last; dark at once, bright after it */
+	struct b2l_lux l = { { 0 }, 0, 0, 0 };
+	uint64_t ms = 5000;
+	const uint32_t dim[] = { 9, 4, 11, 5, 12, 10 }, still[] = { 9, 4, 4, 4, 4, 4 };
+	for (unsigned i = 0; i < 6; i++) assert(b2l_lux_outside(&l, dim[i], ms += 200) == still[i]);
+	for (unsigned i = 0; i < 6; i++) assert(b2l_lux_outside(&l, 300, ms += 200) == (i < 3 ? 4 : i < 5 ? 5 : 10));
+	for (unsigned i = 0; i < 2; i++) (void)b2l_lux_outside(&l, 300 + i, ms += 200);
+	assert(b2l_lux_outside(&l, 290, ms += 200) == 290 && b2l_lux_outside(&l, 711, ms += 200) == 711);
+	assert(b2l_lux_outside(&l, 3, ms += 200) == 3 && b2l_lux_outside(&l, 700, ms += 200) == 3);
+	assert(b2l_lux_outside(&l, 250, ms += 60000) == 250 && b2l_lux_outside(&l, 0, ms += 60000) == 0);      /* the screen was dark between */
 	return 0;
 }
 """
@@ -131,7 +142,7 @@ static bool last_word;
 extern "C" void b2l_shub_interval(int sensor, uint32_t us) { asked[sensor] = us; asks++; const int32_t none[3] = { 0, 0, 0 }; if (last_word && us == 0) b2l_hid_sensor(sensor, 1, none); }
 static void set(int sensor, const char *key, uint32_t v, const char *other = "", uint32_t w = 0)
 { OSDictionary d; d.key[0] = key; d.n[0].v = v; d.key[1] = other; d.n[1].v = w; assert(gB2LSensors[sensor]->setProperties(&d) == kIOReturnSuccess); }
-static void anew() { for (auto &s : gB2LSensors) s = nullptr; memset(asked, 0, sizeof(asked)); gB2LProximityGiven = gB2LProximityLit = gB2LProximitySent = 0; asks = 0; said[0] = 0; }
+static void anew() { for (auto &s : gB2LSensors) s = nullptr; memset(asked, 0, sizeof(asked)); gB2LProximityGiven = gB2LProximityLit = gB2LProximitySent = gB2LLightGiven = gB2LBackboarddEnded = 0; asks = 0; said[0] = 0; }
 int main()
 {
 	const int32_t near[3] = { 0x40, 0, 0 };
@@ -177,6 +188,13 @@ int main()
 	/* soon after it was given */
 	anew(); b2l_hid_sensors_publish(0x20); now += 60 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[5] == nullptr);
 	anew(); b2l_hid_sensors_publish(0x20); now += 121 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[5] != nullptr);
+	/* round 149, the light sensor: soon after it was given, or twice within a minute; the others stay */
+	anew(); b2l_hid_sensors_publish(0x3f); now += 119 * NSEC_PER_SEC; gone = gB2LSensors[4]; b2l_hid_sensors_backboardd_ended();
+	assert(gB2LSensors[4] == nullptr && gone->ended == 1 && gB2LSensors[0] && strstr(said, "light sensor")); b2l_hid_sensor(4, 1, near); assert(sent[5] == 0);
+	anew(); b2l_hid_sensors_publish(0x3f); b2l_hid_sensor(4, 1, near); assert(sent[5] == 1 && last[5] == 0x40);
+	now += 121 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[4] != nullptr);
+	now += 61 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[4] != nullptr);
+	now += 59 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[4] == nullptr && gB2LSensors[5] != nullptr);
 	/* without the service nothing of this happens */
 	anew(); b2l_hid_sensors_publish(0x0f); b2l_hid_sensors_backboardd_ended(); assert(asks == 0 && gB2LSensors[0] && said[0]);
 	return 0;

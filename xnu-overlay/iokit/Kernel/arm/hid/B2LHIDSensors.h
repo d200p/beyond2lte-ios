@@ -11,7 +11,9 @@
  * iOS reads the motion sensors from built-in services of Apple's vendor page: 3 the accelerometer (g), 9 the gyroscope
  * (rad/s), 0x0A the magnetometer (uT); the barometer from the sensor page, 0x20/0x31 (kPa). Nothing is sent before a
  * client sets "ReportInterval" (microseconds; 0 stops it), and the hub does not run the sensor either. Light
- * (0xFF00/4, lux) is read without asking, as on an iPhone; the driver does not make it by itself.
+ * (0xFF00/4, lux) is read without asking, as on an iPhone. Since round 149 it is given (the readings of boot 157, by day,
+ * were what was missing): the brightness follows it. backboardd is who reads it, so it goes until the next boot when
+ * backboardd ends within two minutes of getting it, or twice within one.
  *
  * Proximity (0xFF00/8; round 144) is asked for otherwise: backboardd writes "DetectionMode" (read in iOS 27.2.1's own:
  * 0 off, 1 passive, 2 active, 3 pocket, 4 monitoring, 5 passive pocket; 2 is what a call and an app that watches the
@@ -66,10 +68,12 @@ private:
 OSDefineMetaClassAndStructors(B2LHIDSensor, IOHIDEventService);
 
 static B2LHIDSensor *gB2LSensors[B2L_HID_SENSORS];
+#define B2L_HID_LIGHT           4
 #define B2L_HID_PROXIMITY       5
 #define B2L_HID_DETECT_ACTIVE   2
 /* when the service was given, the lamp last asked for and an event last sent, for b2l_hid_sensors_backboardd_ended(); 0: never */
 static uint64_t gB2LProximityGiven, gB2LProximityLit, gB2LProximitySent;
+static uint64_t gB2LLightGiven, gB2LBackboarddEnded;    /* round 149: and the light sensor's; backboardd's last end */
 
 bool
 B2LHIDSensor::start(IOService *provider)
@@ -243,6 +247,9 @@ b2l_hid_sensors_publish(uint32_t mask)
 		if (i == B2L_HID_PROXIMITY) {
 			__atomic_store_n(&gB2LProximityGiven, mach_absolute_time(), __ATOMIC_RELAXED);
 		}
+		if (i == B2L_HID_LIGHT) {
+			__atomic_store_n(&gB2LLightGiven, mach_absolute_time(), __ATOMIC_RELAXED);
+		}
 		if (!sensor->start(provider)) {
 			sensor->detach(provider);
 			sensor->release();
@@ -276,8 +283,17 @@ b2l_hid_sensors_backboardd_ended(void)
 	/* read before the lamp goes out below: the hub's thread then sends a last event, which this backboardd never saw */
 	const bool fresh = b2lProximityJust(given, now, 120), lit = b2lProximityJust(__atomic_load_n(&gB2LProximityLit, __ATOMIC_RELAXED), now, 10),
 	    told = b2lProximityJust(__atomic_load_n(&gB2LProximitySent, __ATOMIC_RELAXED), now, 10);
+	/* round 149: the light sensor speaks every second, so "just heard of it" says nothing; two ends in a minute do */
+	const uint64_t light = __atomic_load_n(&gB2LLightGiven, __ATOMIC_RELAXED), before = __atomic_exchange_n(&gB2LBackboarddEnded, now, __ATOMIC_RELAXED);
 	B2LHIDSensor *sensor;
 
+	if (light != 0 && (b2lProximityJust(light, now, 120) || b2lProximityJust(before, now, 60))) {
+		sensor = __atomic_exchange_n(&gB2LSensors[B2L_HID_LIGHT], (B2LHIDSensor *)NULL, __ATOMIC_ACQ_REL);
+		if (sensor != NULL) {
+			IOLog("B2L HID: backboardd ended soon after it was given the light sensor, or twice in a minute: withdrawn for this boot, the brightness is the slider's alone\n");
+			sensor->terminate();
+		}
+	}
 	if (given == 0) {
 		return;
 	}

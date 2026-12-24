@@ -30,7 +30,6 @@ extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_ro
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* S10 port: B2LMali draws the scaled frame onto the panel (see runCopy). */
 extern "C" void b2l_mif_for_display(int on);
-extern "C" void b2l_shub_panel(uint32_t aor);           /* the panel's level, for the light sensor's log lines */
 extern "C" void b2l_shub_screen(int on);                /* bsd/dev/b2l_shub.c: the sensors slower, or off, in the dark */
 extern "C" int b2l_mali_present_scaled(uint32_t source_id, uint32_t panel_id, uint32_t width, uint32_t height,
     uint64_t *gpu_ns);

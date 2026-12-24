@@ -14,7 +14,7 @@ assert "SPDX-License-Identifier: APSL-2.0" in driver[:60]
 driver = re.sub(r"^#include <.*>\n", "", driver, flags=re.M).replace('#include "mfc/', '#include "').replace('#include "ssp/', '#include "')
 driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void IOSleep|void b2l_sha256|void b2l_hid_sensors_publish|void b2l_hid_sensor|int b2l_hub_supply|int b2l_locationd_end|uint64_t b2l_home_screen_seconds)\(.*\);\n", "", driver, flags=re.M)
 assert n == 9, n
-for name in ("b2l_pins_rmw", "b2l_shub_init", "b2l_shub_screen", "b2l_shub_panel", "b2l_shub_interval", "b2l_shub_quiesce"):
+for name in ("b2l_pins_rmw", "b2l_shub_init", "b2l_shub_screen", "b2l_shub_interval", "b2l_shub_quiesce"):
     driver, n = re.subn(rf"^void {name}\(", f"static void {name}(", driver, flags=re.M)
     driver, m = re.subn(rf"^void\n{name}\(", f"static void\n{name}(", driver, flags=re.M)
     assert n + m == 2, name

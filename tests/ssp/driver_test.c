@@ -656,9 +656,9 @@ static void steps(void)
 		CHECK(NOW_MS >= 39000 && !hub.on && bus_uses == 0 && maps == 0, "the hub before its time");
 		AFTER(20000);
 	case 1:                                                 /* ready, nobody listens: the accelerometer alone, for the orientation */
-		CHECK(hub.app && publishes == 1 && published == (SCENE("no-mag") ? 0x2bu : 0x2fu) && *sysctl_b2l_sensors == (SCENE("no-mag") ? 0x30b : SCENE("swap") ? 0x10f : 0x30f) &&
+		CHECK(hub.app && publishes == 1 && published == (SCENE("no-mag") ? 0x3bu : 0x3fu) && *sysctl_b2l_sensors == (SCENE("no-mag") ? 0x30b : SCENE("swap") ? 0x10f : 0x30f) &&
 		    !b2l_shub_tells_locationd() && !locationd_ends, "published %x (%u times)", published, publishes);
-		CHECK(PERIOD(SSP_ACCEL) == 60 && !PERIOD(SSP_GYRO) && !PERIOD(SSP_MAG) && !PERIOD(SSP_PRESSURE) && !PERIOD(SSP_PROXIMITY) && PERIOD(SSP_LIGHT) == 1000,
+		CHECK(PERIOD(SSP_ACCEL) == 60 && !PERIOD(SSP_GYRO) && !PERIOD(SSP_MAG) && !PERIOD(SSP_PRESSURE) && !PERIOD(SSP_PROXIMITY) && PERIOD(SSP_LIGHT) == 200,
 		    "rates %u %u %u %u %u %u", PERIOD(SSP_ACCEL), PERIOD(SSP_GYRO), PERIOD(SSP_MAG), PERIOD(SSP_PRESSURE), PERIOD(SSP_PROXIMITY), PERIOD(SSP_LIGHT));
 		CHECK(!ev[0].n && !ev[1].n && !ev[2].n && !ev[3].n, "events nobody asked for");
 		CHECK(turned() == 1 && turned() == 0, "upright is not told once");
@@ -693,7 +693,7 @@ static void steps(void)
 		CHECK(SCENE("no-mag") ? ev[2].n == 0 : ev[2].n > 150 && NEAR_(ev[2].v[0], 983040, 3000), "the magnetometer: %u events, %d", ev[2].n, ev[2].v[0]);
 		CHECK(ev[3].n >= 2 && ev[3].n <= 5 && NEAR_(ev[3].v[0], 6638797, 700), "the barometer: %u events, %d", ev[3].n, ev[3].v[0]);
 		CHECK(ev[0].gap < 40000000, "%llu us between two events", (unsigned long long)ev[0].gap / 1000);
-		CHECK(ev[4].n == 0 && ev[5].n == 0 && !PERIOD(SSP_PROXIMITY), "light given to iOS, or the proximity's lamp lit unasked");
+		CHECK(ev[4].n > 10 && ev[5].n == 0 && !PERIOD(SSP_PROXIMITY), "no light for iOS, or the proximity's lamp lit unasked");
 		CHECK(strstr(lines, "us before ours") != NULL && (SCENE("no-mag") || strstr(lines, "field: ") != NULL), "the times' and the field's lines");
 		b2l_shub_interval(B2L_SENSOR_GYRO, 0); b2l_shub_interval(B2L_SENSOR_COMPASS, 0);
 		b2l_shub_screen(0);
@@ -712,7 +712,6 @@ static void steps(void)
 		for (int i = 0; i < 4; i++) CHECK(seen[i] == ev[i].n, "events in the dark");
 		CHECK(bus_uses - uses_then < 3000, "the bus used %llu times in half a minute of dark", (unsigned long long)(bus_uses - uses_then));
 		CHECK(hub.starts == 1, "started again for the silence of the dark");
-		b2l_shub_panel(0x123);
 		b2l_shub_screen(1);
 		AFTER(3000);
 	case 15:
@@ -876,7 +875,6 @@ int main(int argc, char **argv)
 		CHECK(bus_uses == uses_then || bus_uses - uses_then < 60, "the bus used %llu times after the phone went off", (unsigned long long)(bus_uses - uses_then));
 		CHECK(reliable_seen > made_records && dropped_acks > 5 && reliable_twice > 2 && partial > 2, "the hub's bad moments: %u %u %u %u", reliable_seen, dropped_acks, reliable_twice, partial);
 		CHECK(got_records == made_records, "%u writes of %u", got_records, made_records);
-		CHECK(strstr(lines, "light: 120 lux, 4000 K") && strstr(lines, "at AOR 0123"), "the light's lines");
 		CHECK(strstr(lines, "is not understood from byte") != NULL, "the record nobody knows is not said");
 	} else if (SCENE("light")) {
 		CHECK(published == 0x3f && ev[4].n > 10 && ev[4].v[1] == 4000 && ev[5].n == 0, "light given, proximity not asked: %x, %u %u events", published, ev[4].n, ev[5].n);
