@@ -518,6 +518,14 @@ struct stream {
 	CFDictionaryRef metadata;       /* the last frame's (frame_metadata()), for a buffer that has none of its own */
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
+	/*
+	 * The frames before the one at hand, the newest first (S10, round 149): a photograph is made of them all (camera_merge.h).
+	 * Nothing is copied for it: the next frame is read into the oldest one's place. The worker's alone.
+	 */
+	struct past {
+		uint8_t         *frame[ISP_MERGE_MOST - 1];
+		unsigned        frames;
+	} past;
 	int             format_index;
 	double          min_fps, max_fps;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
@@ -1025,6 +1033,75 @@ struct render_job {
 };
 
 static void
+past_drop(struct past *p)
+{
+	while (p->frames != 0) {
+		free(p->frame[--p->frames]);
+	}
+}
+
+static uint64_t camera_now_us(void);
+
+/* `frame' becomes the newest of the past; what is given back is for the next one */
+static uint8_t *
+past_next(struct past *p, uint8_t *frame, size_t bytes)
+{
+	const unsigned most = sizeof(p->frame) / sizeof(p->frame[0]);
+	uint8_t *place = p->frames < most ? malloc(bytes) : NULL;
+
+	if (place == NULL) {
+		if (p->frames == 0) {
+			return frame;
+		}
+		place = p->frame[--p->frames];
+	}
+	memmove(p->frame + 1, p->frame, sizeof(p->frame[0]) * p->frames);
+	p->frame[0] = frame;
+	p->frames++;
+	return place;
+}
+
+static void
+at_once(size_t n, void *context, void (*work)(void *context, size_t i))
+{
+	dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), context, work);
+}
+
+/*
+ * The photograph's frames: the one at hand and those before it, made one, and which of them it looks like (*f, *raw). NULL: one
+ * frame's photograph. cam_merge=N: at most so many (1: as before round 149).
+ */
+static struct isp_merged *
+merged_frames(const struct past *past, const struct hakios_camera_frame **f, const uint8_t **raw)
+{
+	const struct hakios_camera_frame *header[ISP_MERGE_MOST] = { *f };
+	const uint8_t *bytes[ISP_MERGE_MOST] = { *raw };
+	const long asked = scion_boot_arg_number("cam_merge", ISP_MERGE_MOST);
+	/* in good light there is little noise to take off, and less for a moving hand to blur */
+	const unsigned most = (*f)->gain < 2 * (*f)->gain_unity ? 4 : ISP_MERGE_MOST;
+	const uint64_t from = camera_now_us();
+	unsigned n = 1, first = 0;
+
+	for (; n < most && (long)n < asked && n <= past->frames; n++) {
+		header[n] = (const void *)past->frame[n - 1];
+		bytes[n] = past->frame[n - 1] + sizeof(**f);
+	}
+
+	struct isp_merged *merged = n < 2 ? NULL : isp_merge(header, bytes, n, at_once, &first);
+
+	if (merged == NULL) {
+		say("the photograph is of one frame (%u at hand)", n);
+		return NULL;
+	}
+	say("%u of %u frames made one in %.0f ms, like number %u: the noise's square is %.0f%% of one frame's, measured %.2f times what "
+	    "was reckoned; moved %d sites", merged->frames, n, (double)(camera_now_us() - from) / 1000, first, merged->mean * 100, merged->noise,
+	    merged->moved);
+	*f = header[first];
+	*raw = bytes[first];
+	return merged;
+}
+
+static void
 render_piece(void *context, size_t i)
 {
 	struct render_job *j = context;
@@ -1199,7 +1276,6 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	CVPixelBufferRef pb = output_buffer(out);
 	uint32_t pf, width, height;
 
-	(void)s;
 	if (pb == NULL) {
 		return false;
 	}
@@ -1229,12 +1305,22 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	uint32_t drawn = draw == pb ? pf : PF_420F;
 	struct render_job job = { isp, f, raw, draw, drawn, width, height, 32, strcmp(out->name, "StillImage") == 0 && drawn != PF_BGRA };
 
+	struct isp made;
+	struct isp_merged *merged = NULL;
+
 	if (job.still) {
 		job.pieces = 12;        /* (each makes some of the sensor around its piece too: camera_still.h) */
+		merged = merged_frames(&s->past, &job.f, &job.raw);
+		if (merged != NULL) {
+			made = *isp;
+			made.merged = merged;
+			job.isp = &made;
+		}
 	}
 	uint64_t began = mach_absolute_time();
 
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+	isp_merged_free(merged);
 	if (job.still) {
 		static mach_timebase_info_data_t tb;
 
@@ -1576,6 +1662,7 @@ worker(void *context)
 		tele = tele_now(lenses, tele_failed); /* refresh after a telephoto probe or stream failure */
 
 		if (buffer == NULL) {
+			past_drop(&s->past);    /* (another sensor's, or another size's) */
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
@@ -1767,6 +1854,7 @@ worker(void *context)
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
 		bool picture = true;            /* (cam_pace: this frame's moving pictures given) */
+		bool photographs = false;       /* there is somebody who may ask for one */
 
 		if (pacing) {
 			uint64_t now_ms = camera_now_ms();
@@ -1796,6 +1884,7 @@ worker(void *context)
 			 */
 			bool still = strcmp(out->name, "StillImage") == 0;
 
+			photographs = photographs || (still && out->config != NULL && out->handler != NULL);
 			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0)) {
 				continue;
 			}
@@ -1851,8 +1940,14 @@ worker(void *context)
 			us_read = us_stats = us_pictures = us_frames = 0;
 			pace.skipped = 0;
 		}
+		if (photographs) {
+			buffer = past_next(&s->past, buffer, bytes);
+		} else {
+			past_drop(&s->past);
+		}
 	}
 	free(buffer);
+	past_drop(&s->past);
 	worker_ends(s);         /* before the close, which may take the kernel a while: a start meanwhile waits for this worker */
 	close(device);
 	say("the frames stopped (%llu)", s->frames);

@@ -28,8 +28,6 @@
 #define CAMERA_STILL_H
 
 #define STILL_PAD       24              /* sensor lines and columns around what is made: all that the steps reach */
-#define STILL_GRAINS    8.0f            /* electrons in one 10-bit step at the least gain: a binned 1.4 um pixel, about */
-#define STILL_READ      1.3f            /* the reading's noise, in steps at the least gain */
 
 /* beyond the sensor's edge the picture goes on as in a mirror; an odd site stays odd, so its colour is the same */
 static inline int
@@ -48,6 +46,7 @@ struct still {
 	int width, height;              /* the sensor's */
 	int wide, first, lines;         /* the planes': columns with the pads, the first line's number (even), how many */
 	float gain;                     /* the sensor's, over its least */
+	float rough;                    /* that, as far as the noise left goes: several frames made one are as if of a lower one */
 	float *mosaic, *green, *smooth, *diff[2], *tmp[2], *luma, *sharp, *chroma[2];
 };
 
@@ -61,6 +60,25 @@ still_noise(float v, float times, float gain)
 	return times * times * (steps * gain / STILL_GRAINS + reading * reading);
 }
 
+/* the noise's square left at each column of a line of the planes, over one frame's: 1 but where several were made one */
+static void
+still_less(const struct still *s, int j, float *restrict o)
+{
+	const struct isp_merged *m = s->isp->merged;
+
+	if (m == NULL) {
+		for (int x = 0; x < s->wide; x++) {
+			o[x] = 1;
+		}
+		return;
+	}
+	const float *row = m->less + (size_t)((still_mirror(s->first + j, s->height) + 4) / 8) * m->tiles_w;
+
+	for (int x = 0; x < s->wide; x++) {
+		o[x] = row[(still_mirror(x - STILL_PAD, s->width) + 4) / 8];
+	}
+}
+
 /* 1: the lines as the sensor has them, levels in the tone curve's steps, every colour as bright as a grey makes it */
 static void
 still_levels(struct still *s, int *line)
@@ -72,7 +90,11 @@ still_levels(struct still *s, int *line)
 		float *restrict o = s->mosaic + (size_t)j * s->wide;
 		float node[2][LSC_W];
 
-		unpack_line(s->f, s->raw, y, line);
+		const float *merged = s->isp->merged != NULL ? s->isp->merged->mosaic + (size_t)y * s->width : NULL;
+
+		if (merged == NULL) {
+			unpack_line(s->f, s->raw, y, line);
+		}
 		if (s->isp->lsc.on) {
 			const float gy = (float)(y / 2) / cells_h * (LSC_H - 1);
 			int row = (int)gy;
@@ -90,7 +112,7 @@ still_levels(struct still *s, int *line)
 			const float times = s->p.wb[s->colour[(y & 1) * 2 + k]], clip = s->p.clip;
 
 			for (int x = k; x < s->width; x += 2) {
-				float v = line[x] * times;
+				float v = (merged != NULL ? merged[x] : line[x]) * times;
 
 				if (s->isp->lsc.on) {
 					const float gx = (float)(x / 2) / cells_w * (LSC_W - 1);
@@ -179,7 +201,7 @@ still_colours(struct still *s, int step, int from, int to)
 {
 	const int W = s->wide / 2;
 	const int r = s->colour[0] == 0 || s->colour[1] == 0 ? 0 : 1;   /* the line of a cell that has red */
-	float *restrict total = s->tmp[0] + (size_t)(s->lines / 2) * W, *restrict red = total + W, *restrict blue = red + W, *restrict limit = blue + W;
+	float *restrict total = s->tmp[0] + (size_t)(s->lines / 2) * W, *restrict red = total + W, *restrict blue = red + W, *restrict limit = blue + W, *restrict less = limit + W;
 	const int column = s->colour[r * 2] == 0 ? 0 : 1;
 
 	for (int j = from; j < to; j++) {
@@ -187,6 +209,7 @@ still_colours(struct still *s, int step, int from, int to)
 		const float *restrict g = s->green + (size_t)(2 * j + r) * s->wide;
 		float *restrict or = s->tmp[0] + (size_t)j * W, *restrict ob = s->tmp[1] + (size_t)j * W;
 
+		still_less(s, 2 * j, less);
 		for (int i = 0; i < W; i++) {
 			const float v = g[2 * i + column], green = still_noise(v, s->p.wb[1], s->gain);
 			const float n = still_noise(v + dr[i], s->p.wb[0], s->gain) + still_noise(v + db[i], s->p.wb[2], s->gain) + 1.5f * green;
@@ -194,7 +217,7 @@ still_colours(struct still *s, int step, int from, int to)
 			total[i] = 1;
 			red[i] = dr[i];
 			blue[i] = db[i];
-			limit[i] = 1 / (9 * n + 1);
+			limit[i] = 1 / (9 * n * less[2 * i] + 1);
 		}
 		for (int v = -2; v <= 2; v++) {
 			for (int h = -2; h <= 2; h++) {
@@ -227,9 +250,9 @@ still_colours(struct still *s, int step, int from, int to)
 
 /* 4: green, `most` of the way towards the mean of the eight around that are like it */
 static void
-still_calm(struct still *s, int from, int to, float *restrict total, float *restrict sum, float *restrict limit)
+still_calm(struct still *s, int from, int to, float *restrict total, float *restrict sum, float *restrict limit, float *restrict less)
 {
-	const float most = s->gain <= 1 ? 0.35f : s->gain >= 16 ? 0.85f : 0.35f + 0.5f * (s->gain - 1) / 15;
+	const float most = s->rough <= 1 ? 0.35f * s->rough : s->rough >= 16 ? 0.85f : 0.35f + 0.5f * (s->rough - 1) / 15;
 	const int W = s->wide;
 
 	for (int j = from; j < to; j++) {
@@ -238,13 +261,14 @@ still_calm(struct still *s, int from, int to, float *restrict total, float *rest
 
 		const float *const around[8] = { u - 1, u, u + 1, g - 1, g + 1, d - 1, d, d + 1 };
 
+		still_less(s, j, less);
 		for (int x = 1; x < W - 1; x++) {
 			total[x] = 1;
 			sum[x] = 0;
 			/* (by the level around it: a site the noise has made dark would be taken for one with little noise) */
 			const float level = (4 * g[x] + g[x - 1] + g[x + 1] + u[x] + d[x]) * 0.125f;
 
-			limit[x] = 1 / (9 * still_noise(level > g[x] ? level : g[x], s->p.wb[1], s->gain) + 1);
+			limit[x] = 1 / (9 * still_noise(level > g[x] ? level : g[x], s->p.wb[1], s->gain) * less[x] + 1);
 		}
 		for (int i = 0; i < 8; i++) {
 			const float *n = around[i];
@@ -317,7 +341,7 @@ static void
 still_sharpen(struct still *s, int from, int to)
 {
 	const int W = s->wide;
-	const float more = s->gain <= 2 ? 0.9f : s->gain >= 16 ? 0.2f : 0.9f - 0.7f * (s->gain - 2) / 14, core = 1 + 0.5f * s->gain;
+	const float more = s->rough <= 2 ? 0.9f : s->rough >= 16 ? 0.2f : 0.9f - 0.7f * (s->rough - 2) / 14, core = 1 + 0.5f * s->rough;
 
 	for (int j = from; j < to; j++) {
 		const float *restrict m = s->luma + (size_t)j * W, *restrict u = m - W, *restrict d = m + W;
@@ -366,6 +390,10 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 	pipe_init(isp, &s.p);
 	s.gain = f->gain_unity ? (float)f->gain / f->gain_unity : 1;
 	s.gain = s.gain < 1 ? 1 : s.gain;
+	if (isp->merged != NULL && (isp->merged->width != s.width || isp->merged->height != s.height)) {
+		return;
+	}
+	s.rough = isp->merged != NULL ? s.gain * __builtin_sqrtf(isp->merged->mean) : s.gain;
 
 	/* where a row or column of the picture is on the sensor; its rows go up when it is turned */
 	const float sx = 2.0f * cw / width, sy = 2.0f * ch / height;
@@ -380,7 +408,7 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 	}
 
 	const size_t plane = (size_t)s.wide * s.lines, cells = plane / 4;
-	float *memory = malloc(sizeof(float) * (7 * plane + 4 * cells + 8 * (size_t)s.wide + 5 * (size_t)width) + sizeof(int) * (s.f->width + 8 + width));
+	float *memory = malloc(sizeof(float) * (7 * plane + 4 * cells + 10 * (size_t)s.wide + 5 * (size_t)width) + sizeof(int) * (s.f->width + 8 + width));
 
 	if (memory == NULL) {
 		return;
@@ -395,19 +423,19 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 	s.diff[0] = s.chroma[1] + plane;
 	s.diff[1] = s.diff[0] + cells;
 	s.tmp[1] = s.diff[1] + cells;
-	s.tmp[0] = s.tmp[1] + cells;                    /* (with four rows of cells after it, still_colours()'s) */
-	float *row = s.tmp[0] + cells + 2 * (size_t)s.wide, *red = row + 2 * (size_t)s.wide, *blue = red + 2 * (size_t)s.wide;
-	float *weights = blue + 2 * (size_t)s.wide;
+	s.tmp[0] = s.tmp[1] + cells;                    /* (with four rows of cells and one of sites after it, still_colours()'s) */
+	float *row = s.tmp[0] + cells + 3 * (size_t)s.wide, *red = row + 2 * (size_t)s.wide, *blue = red + 2 * (size_t)s.wide;
+	float *less = blue + 2 * (size_t)s.wide, *weights = less + (size_t)s.wide;
 	int *line = (int *)(void *)(weights + 5 * (size_t)width), *column = line + s.f->width + 8;
 
 	still_levels(&s, line);
 	memset(s.diff[0], 0, sizeof(float) * cells * 2);
 	still_green(&s);
 	still_colours(&s, 1, 3, s.lines / 2 - 3);
-	if (s.gain > 4) {
+	if (s.rough > 4) {
 		still_colours(&s, 2, 7, s.lines / 2 - 7);       /* in the dark the blotches are larger */
 	}
-	still_calm(&s, 15, s.lines - 15, row, red, blue);
+	still_calm(&s, 15, s.lines - 15, row, red, blue, less);
 	still_curve(&s, 16, s.lines - 16, red, blue);
 	still_sharpen(&s, 17, s.lines - 17);
 

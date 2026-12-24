@@ -384,3 +384,17 @@ Those registers had never been read on this phone: the first opening of a boot l
 (`/usr/local/lib/.b2l-camera-bus`), before any camera's own. A controller that does not take its settings, does not reach a sensor
 that answers by hand, or stops in the middle of a table is left alone for the rest of the boot, and the pins are driven by hand as
 before. `b2l_camera_bus=0` never touches them. Lines: `bus controller 0: ... used`, `... ms to tell it by its bus controller`.
+
+## Round 149: a photograph out of several frames
+
+The worker keeps the last five frames before the one at hand (nothing is copied: the next one is read into the oldest's place). At
+the shutter up to six, four in good light, are laid over each other and made one (`userspace/camera27/camera_merge.h`, from the
+published method of Hasinoff and others, 2016): tile by tile, each colour apart, averaged where they differ by noise only and left
+as the first one has it where something moved. `camera_still.h` goes on from there and takes off only the noise that is left.
+Against the made-up scene of the tests, one frame's error being 100: in a field without edges 43 in a room and 56 in the dark;
+nobody who walks through leaves a ghost. Not seen on the phone yet. `cam_merge=1` goes back to one frame.
+
+Lines: `6 of 6 frames made one in N ms, like number K: the noise's square is P% of one frame's, measured X times what was reckoned;
+moved M sites`. X is worth reading: it says how far `STILL_GRAINS` and `STILL_READ`, which are reckoned, are from this sensor.
+
+Still missing: each lens's own shading, the sensor's true 12 megapixel mode, and frames of different exposures for bright skies.

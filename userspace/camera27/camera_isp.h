@@ -84,7 +84,21 @@ struct isp_tuning {
 	uint8_t         place[64][64];
 };
 
+/*
+ * Several frames made one (isp_merge(), camera_merge.h): the sites' levels above black, and for every 8 of them each way the square
+ * of the noise that is left, over what one frame is reckoned to have.
+ */
+#define ISP_MERGE_MOST  6
+struct isp_merged {
+	int             width, height, tiles_w, tiles_h;
+	float           *mosaic, *less;
+	float           mean, noise;    /* less's mean; the noise measured, over the reckoned (its square) */
+	unsigned        frames;
+	int             moved;          /* sites, the furthest of the picture's middle */
+};
+
 struct isp {
+	const struct isp_merged *merged;        /* the photograph is made of this and not of the frame's own bytes (NULL: it is) */
 	float           wb[3];          /* the white balance's gains, green 1 */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
@@ -160,6 +174,15 @@ void isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f,
 void isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y,
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range);
+/*
+ * Frames of one sensor, the newest first, made one: NULL when there are not two that go together, or no memory. `*first' is
+ * which of them it looks like: that one's header goes to isp_render_still_nv12() with it. `run' does work(context, i) for all i
+ * below n, in any order, at once if it can. isp_merged_free() when the photograph is made.
+ */
+typedef void isp_apply(size_t n, void *context, void (*work)(void *context, size_t i));
+struct isp_merged *isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw, unsigned frames, isp_apply *run,
+    unsigned *first);
+void isp_merged_free(struct isp_merged *merged);
 /*
  * Lens shading measured from a frame of a flat field (a white sheet held over the lens, evenly lit):
  * each colour's level at each grid point (a block's mean) over the brightest of its own; false if

@@ -1429,6 +1429,9 @@ unpack_line(const struct hakios_camera_frame *f, const uint8_t *raw, int y, int 
 	}
 }
 
+#define STILL_GRAINS    8.0f            /* electrons in one 10-bit step at the least gain: a binned 1.4 um pixel, about */
+#define STILL_READ      1.3f            /* the reading's noise, in steps at the least gain */
+#include "camera_merge.h"
 #include "camera_still.h"
 
 /* ---- lens shading from a flat field --------------------------------------------------------------------- */
