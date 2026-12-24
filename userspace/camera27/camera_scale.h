@@ -101,6 +101,30 @@ cs_colour_run(void *context, size_t part)
 	}
 }
 
+/* VideoToolbox's two scaling modes that keep the picture's proportions: the whole of SR in the middle of DR, */
+static void
+cs_letterbox(const double sr[4], double dr[4])
+{
+	const double by = sr[2] * dr[3] < sr[3] * dr[2] ? dr[3] / sr[3] : dr[2] / sr[2], w = sr[2] * by, h = sr[3] * by;
+
+	dr[0] += (dr[2] - w) / 2;
+	dr[1] += (dr[3] - h) / 2;
+	dr[2] = w;
+	dr[3] = h;
+}
+
+/* or the middle of SR over the whole of DR */
+static void
+cs_trim(double sr[4], const double dr[4])
+{
+	const double by = sr[2] * dr[3] < sr[3] * dr[2] ? sr[2] / dr[2] : sr[3] / dr[3], w = dr[2] * by, h = dr[3] * by;
+
+	sr[0] += (sr[2] - w) / 2;
+	sr[1] += (sr[3] - h) / 2;
+	sr[2] = w;
+	sr[3] = h;
+}
+
 /*
  * SR of SRC (its edges may lie between pixels) into DR of DST; BLACK: what lies outside DR is made black, otherwise left.
  * 0, or the reason nothing was written.

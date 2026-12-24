@@ -3,8 +3,10 @@
 
 A made-up scene of the camera's own size is cut and scaled as the Camera app's photograph, its preview (BGRA) and a file's
 small picture are: the right part of the scene in the right place, the whole range kept, nothing outside the rectangle
-touched (or black, when asked), and what cannot be done refused with nothing written. Then the way into VideoToolbox: iOS
-goes first, its four first instructions are given back as they were, and any other VideoToolbox is left alone.
+touched (or black, when asked), and what cannot be done refused with nothing written. Then the way into VideoToolbox: its
+four first instructions are known both as the file has them and as the kernel leaves them in memory (round 149: they were
+not, and nothing of this ran on the phone), given back as they were, and any other VideoToolbox is left alone; the processor
+goes first, because iOS's answer that it did it is not a picture.
 """
 from pathlib import Path
 import re
@@ -19,6 +21,7 @@ TEST = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "camera_scale.h"
+#include "camera_entry.h"
 
 static void backwards(size_t parts, void *context, void (*part)(void *, size_t)) { while (parts-- > 0) part(context, parts); }
 
@@ -107,6 +110,16 @@ int main(void) {
  assert(cs_transfer(&src, whole, &dst, all, false, CS_709, backwards) == M2M_EPLANE);
  for (uint64_t i = 0; i < dst.plane[0].size; i++) assert(dst.plane[0].base[i] == 0x5C);
  gone(&dst); gone(&src);
+ /* the two scaling modes that keep the proportions: all of it in the middle, or the middle of it over everything */
+ { double s4[4] = { 100, 50, 400, 300 }, d4[4] = { 0, 0, 1000, 300 }; cs_letterbox(s4, d4); assert(d4[0] == 300 && d4[1] == 0 && d4[2] == 400 && d4[3] == 300);
+   double e4[4] = { 0, 0, 200, 600 }; cs_letterbox(s4, e4); assert(e4[0] == 0 && e4[1] == 225 && e4[2] == 200 && e4[3] == 150);
+   cs_trim(s4, (const double[4]){ 0, 0, 100, 100 }); assert(s4[0] == 150 && s4[1] == 50 && s4[2] == 300 && s4[3] == 300);
+   double t4[4] = { 0, 0, 300, 400 }; cs_trim(t4, (const double[4]){ 5, 5, 300, 100 }); assert(t4[0] == 0 && t4[1] == 150 && t4[2] == 300 && t4[3] == 100); }
+
+ /* a function's first words: pacibsp in the file is a nop in the phone's memory (boot 157), and nothing else may differ */
+ { const uint32_t file[4] = { CE_PACIBSP, 0xd10543ff, 0xa90f6ffc, 0xa91067fa }; uint32_t phone[4]; memcpy(phone, file, sizeof phone); phone[0] = CE_NOP;
+   assert(camera_entry_is(file, file) && camera_entry_is(phone, file) && camera_entry_is(file, phone));
+   for (int i = 0; i < 4; i++) { uint32_t other[4]; memcpy(other, phone, sizeof other); other[i] ^= 0x400; assert(!camera_entry_is(other, file)); } }
  puts("the photograph's scaling: whole size, 2x, preview, small pictures: right place, right colours; refusals write nothing");
  return 0;
 }
@@ -127,12 +140,20 @@ def main():
     assert words == ["0xd503237f", "0xd10543ff", "0xa90f6ffc", "0xa91067fa"]
     assert r'" pacibsp\n sub sp, sp, #0x150\n stp x28, x27, [sp, #0xf0]\n stp x26, x25, [sp, #0x100]\n"' in scale
     assert "b2l_vt_transfer_resume = at + sizeof(jump);" in scale
-    assert scale.index("memcmp((const void *)at, entry_words") < scale.index("VM_PROT_WRITE") < scale.index("memcpy((void *)at, &jump")
+    assert scale.index("camera_entry_is((const uint32_t *)at, entry_words)") < scale.index("VM_PROT_WRITE") < scale.index("memcpy((void *)at, &jump")
     assert scale.index("b2l_vt_transfer_resume = at") < scale.index("memcpy((void *)at, &jump")
-    # iOS first, and its answer when nothing was made
+    # the processor first; what it leaves alone, or cannot do, is iOS's with iOS's own answer
     hook = scale[scale.index("\ntransfer_image(void"):scale.index("\nscioncam_scale(void)")]
-    assert hook.index("status = vt_transfer(session, src, dst)") < hook.index("if (status == 0 ||") < hook.index("own_scale(")
-    assert "return why == M2M_OK ? 0 : status;" in hook
+    assert hook.index("why = own_scale(session, src, dst, sr);") < hook.index("status = vt_transfer(session, src, dst);")
+    assert "if (why != M2M_OK) {" in hook and "\treturn status;\n" in hook
+    own = scale[scale.index("\nown_scale(void"):scale.index("\ntransfer_image(void")]
+    assert own.index("if (session_converts(session, src)) {") < own.index("CVPixelBufferLockBaseAddress(dst")   # another colour: not here
+    # nobody compares a function's first words with the file's alone again (boot 157: neither hook was ever in place)
+    for f in sorted(CAMERA.glob("*.c")):
+        text = f.read_text(encoding="utf-8")
+        assert not re.search(r"memcmp\([^;]*_words", text), f.name
+        if "0xd503237f" in text and "_words[4]" in text:
+            assert '#include "camera_entry.h"' in text and text.count("camera_entry_is(") == text.count("_words[4] ="), f.name
     assert scale.count("CVPixelBufferLockBaseAddress(") == scale.count("CVPixelBufferUnlockBaseAddress(") == 2
     # the phone counts at 26 MHz: the rate is asked
     assert "mach_timebase_info(&tb)" in scale and not re.search(r"24000000|125\s*/\s*3", scale)

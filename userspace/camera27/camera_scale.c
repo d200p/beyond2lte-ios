@@ -9,9 +9,14 @@
  * iPhone has a scaler for this, and its own code for the processor only copies pictures of one size. The app got
  * AVFoundationErrorDomain -11800 and saved nothing. The preview and the file's small pictures go the same way.
  *
- * Here: VTPixelTransferSessionTransferImage, for the whole of cameracaptured. iOS goes first; what it cannot do and
- * camera_scale.h can, the processor does. What VideoToolbox does already stays as it is, so the search for codes and the
- * viewfinder do not change. The JPEG after it is iOS's own: CMPhoto codes on the processor when AppleJPEGDriver is not there.
+ * Here: VTPixelTransferSessionTransferImage, for the whole of cameracaptured. The JPEG after it is iOS's own: CMPhoto codes on
+ * the processor when AppleJPEGDriver is not there.
+ *
+ * Round 149: the processor goes first. In round 148 iOS did, and this was for what it refused; but boot 157 had two ways to
+ * lose a photograph. The first was refused as before. The next two VideoToolbox made with its Metal program, said 0, and gave
+ * a picture nothing was ever written to: Y, Cb and Cr all 0, which is a green sheet (the program's textures were all taken for
+ * number 0, air_to_nir.c). An answer of 0 is not a picture. What camera_scale.h can do, and whose colours stay as they are, it
+ * does; the rest is iOS's, and what iOS refuses is lost as before. (In boot 157 none of this ran at all: camera_entry.h.)
  *
  * The function's first four instructions are the ones of 24B156 or nothing is touched. cam_scale=0 on the boot line leaves
  * VideoToolbox alone.
@@ -30,6 +35,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "camera_entry.h"
 #include "camera_scale.h"
 #include "scion_bootline.h"
 
@@ -123,6 +129,34 @@ parts_at_once(size_t parts, void *context, void (*part)(void *, size_t))
 	dispatch_apply_f(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), context, part);
 }
 
+/*
+ * Is the session to change the colours, or the picture's way up? Its destination's names are there only when somebody set
+ * them; one that is the source's own already changes nothing.
+ */
+static bool
+session_converts(void *session, CVPixelBufferRef src)
+{
+	const struct { CFStringRef property, attachment; } names[] = {
+		{ CFSTR("DestinationColorPrimaries"), kCVImageBufferColorPrimariesKey },
+		{ CFSTR("DestinationTransferFunction"), kCVImageBufferTransferFunctionKey },
+		{ CFSTR("DestinationYCbCrMatrix"), kCVImageBufferYCbCrMatrixKey },
+		{ CFSTR("DestinationICCProfile"), kCVImageBufferICCProfileKey },
+	};
+	bool converts = false;
+
+	for (size_t i = 0; !converts && i < sizeof(names) / sizeof(names[0]); i++) {
+		CFTypeRef has = CVBufferCopyAttachment(src, names[i].attachment, NULL);
+
+		converts = !session_says(session, names[i].property, has != NULL ? has : (CFTypeRef)kCFNull, true);
+		if (has != NULL) {
+			CFRelease(has);
+		}
+	}
+	return converts || !session_says(session, CFSTR("Rotation"), CFSTR("Rotation0"), true) ||
+	    !session_says(session, CFSTR("FlipHorizontalOrientation"), kCFBooleanFalse, true) ||
+	    !session_says(session, CFSTR("FlipVerticalOrientation"), kCFBooleanFalse, true);
+}
+
 /* the processor's: 0, or the reason it was not made (nothing is written then) */
 static int
 own_scale(void *session, CVPixelBufferRef src, CVPixelBufferRef dst, double sr[4])
@@ -137,11 +171,18 @@ own_scale(void *session, CVPixelBufferRef src, CVPixelBufferRef dst, double sr[4
 	sr[0] = sr[1] = 0;
 	sr[2] = (double)CVPixelBufferGetWidth(src);
 	sr[3] = (double)CVPixelBufferGetHeight(src);
-	if (!session_says(session, CFSTR("ScalingMode"), CFSTR("Normal"), true)) {
-		return M2M_ETRANSFORM;          /* letterboxed, trimmed: nobody has asked for one yet */
+	if (session_converts(session, src)) {
+		return M2M_ETRANSFORM;
 	}
 	(void)session_rect(session, CFSTR("SourceCropRectangle"), sr);
 	(void)session_rect(session, CFSTR("DestinationRectangle"), dr);
+	if (session_says(session, CFSTR("ScalingMode"), CFSTR("Letterbox"), false)) {
+		cs_letterbox(sr, dr);
+	} else if (session_says(session, CFSTR("ScalingMode"), CFSTR("Trim"), false)) {
+		cs_trim(sr, dr);
+	} else if (!session_says(session, CFSTR("ScalingMode"), CFSTR("Normal"), true)) {
+		return M2M_ETRANSFORM;          /* the clean aperture: nobody has asked for it yet */
+	}
 	m = CVBufferCopyAttachment(src, kCVImageBufferYCbCrMatrixKey, NULL);
 	if (m != NULL) {
 		matrix = CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_601_4) ? CS_601 :
@@ -174,33 +215,37 @@ own_scale(void *session, CVPixelBufferRef src, CVPixelBufferRef dst, double sr[4
 static int
 transfer_image(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
 {
-	static atomic_uint made, refused;
+	static atomic_uint made, left;
 	static mach_timebase_info_data_t tb;
 	double sr[4] = { 0 };
 	uint64_t began;
 	unsigned n;
-	int status = vt_transfer(session, src, dst), why;
+	int status = 0, why;
 
-	if (status == 0 || session == NULL || src == NULL || dst == NULL || CFGetTypeID(src) != CVPixelBufferGetTypeID() ||
+	if (session == NULL || src == NULL || dst == NULL || CFGetTypeID(src) != CVPixelBufferGetTypeID() ||
 	    CFGetTypeID(dst) != CVPixelBufferGetTypeID()) {
-		return status;
+		return vt_transfer(session, src, dst);
 	}
 	began = mach_absolute_time();
 	why = own_scale(session, src, dst, sr);
-	n = atomic_fetch_add(why == M2M_OK ? &made : &refused, 1) + 1;
+	if (why != M2M_OK) {
+		status = vt_transfer(session, src, dst);
+	}
+	n = atomic_fetch_add(why == M2M_OK ? &made : &left, 1) + 1;
 	if (n <= 20 || n % 200 == 0) {
 		const uint32_t f = CVPixelBufferGetPixelFormatType(src), g = CVPixelBufferGetPixelFormatType(dst);
 
 		if (tb.denom == 0) {
 			(void)mach_timebase_info(&tb);
 		}
-		say("B2L scale %u: %zux%zu '%c%c%c%c' %g,%g %gx%g -> %zux%zu '%c%c%c%c': iOS could not (%d), the processor %s (%d), "
-		    "%llu ms", n, CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src), f >> 24, f >> 16 & 255, f >> 8 & 255, f & 255,
-		    sr[0], sr[1], sr[2], sr[3], CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst), g >> 24, g >> 16 & 255,
-		    g >> 8 & 255, g & 255, status, why == M2M_OK ? "did" : "neither", why,
+		say("B2L scale %u: %zux%zu '%c%c%c%c' %g,%g %gx%g -> %zux%zu '%c%c%c%c': %s (%d), %llu ms", n,
+		    CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src), f >> 24, f >> 16 & 255, f >> 8 & 255, f & 255, sr[0],
+		    sr[1], sr[2], sr[3], CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst), g >> 24, g >> 16 & 255,
+		    g >> 8 & 255, g & 255, why == M2M_OK ? "by the processor" : status == 0 ? "left to iOS, which says it did" :
+		    "left to iOS, which could NOT", why == M2M_OK ? 0 : status != 0 ? status : why,
 		    (unsigned long long)((mach_absolute_time() - began) * tb.numer / (tb.denom ? tb.denom : 1) / 1000000));
 	}
-	return why == M2M_OK ? 0 : status;
+	return status;
 }
 
 /* cameracaptured, always, once VideoToolbox is there (idempotent; camera_transfer.c calls it) */
@@ -221,8 +266,7 @@ scioncam_scale(void)
 		page = at & ~(vm_address_t)(vm_page_size - 1);
 		if (scion_boot_arg_number("cam_scale", 1) == 0) {
 			say("B2L scale: left to iOS (cam_scale=0): no photographs");
-		} else if (memcmp((const void *)at, entry_words, sizeof(entry_words)) != 0 ||
-		    at + sizeof(jump) > page + vm_page_size) {
+		} else if (at + sizeof(jump) > page + vm_page_size || !camera_entry_is((const uint32_t *)at, entry_words)) {
 			say("B2L scale: VideoToolbox is not 24B156's (%08x %08x): left alone, no photographs",
 			    ((const uint32_t *)at)[0], ((const uint32_t *)at)[1]);
 		} else if ((kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
@@ -233,7 +277,7 @@ scioncam_scale(void)
 			memcpy((void *)at, &jump, sizeof(jump));
 			(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
 			sys_icache_invalidate((void *)at, sizeof(jump));
-			say("B2L scale: what VideoToolbox cannot scale the processor does");
+			say("B2L scale: the processor cuts and scales the photographs, VideoToolbox what it cannot");
 		}
 	}
 	pthread_mutex_unlock(&lock);

@@ -42,6 +42,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "camera_entry.h"
 #include "camera_trace.h"
 #include "camera_transfer_check.h"
 #include "scion_bootline.h"
@@ -382,8 +383,7 @@ reader_attach(void)
 
 	if (scion_boot_arg_number("cam_codes", 1) == 0) {
 		say("B2L codes: left to iOS (cam_codes=0)");
-	} else if (at == 0 || memcmp((const void *)at, reader_words, sizeof(reader_words)) != 0 ||
-	    at + sizeof(jump) > page + vm_page_size) {
+	} else if (at == 0 || at + sizeof(jump) > page + vm_page_size || !camera_entry_is((const uint32_t *)at, reader_words)) {
 		say("B2L codes: Quagga is not 24B156's: left alone");
 	} else if ((kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
 	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) != KERN_SUCCESS) {
@@ -393,6 +393,7 @@ reader_attach(void)
 		memcpy((void *)at, &jump, sizeof(jump));
 		(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
 		sys_icache_invalidate((void *)at, sizeof(jump));
+		say("B2L codes: Quagga's readers are made here first (no neural network)");
 	}
 }
 

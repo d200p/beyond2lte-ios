@@ -146,7 +146,7 @@ def main():
     assert words == ["0xd503237f", "0xd10183ff", "0xa9025ff8", "0xa90357f6"]
     assert r'" pacibsp\n sub sp, sp, #0x60\n stp x24, x23, [sp, #0x20]\n stp x22, x21, [sp, #0x30]\n"' in transfer
     attach = transfer[transfer.index("\nreader_attach(void)"):transfer.index("\ncodes_attach(void)")]
-    assert attach.index("memcmp((const void *)at, reader_words") < attach.index("VM_PROT_WRITE") < \
+    assert attach.index("camera_entry_is((const uint32_t *)at, reader_words)") < attach.index("VM_PROT_WRITE") < \
         attach.index("b2l_reader_resume = at + sizeof(jump);") < attach.index("memcpy((void *)at, &jump")
     reader = transfer[transfer.index("\nw_make_reader(CFDictionaryRef"):transfer.index("\nreader_attach(void)")]
     assert "two = 0x20000;" in reader and "if (was == NULL || asked_for >= 0x30000) {" in reader
