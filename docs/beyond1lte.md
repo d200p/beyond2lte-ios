@@ -173,29 +173,27 @@ number; the driver kept one. All ten are passed to iOS now, each with its
 own identity, and all are lifted when the display goes off or the
 controller stops answering: pinch and two-finger gestures need it.
 
-## What is still missing (22 December 2026, round 136)
+## What is still missing (24 December 2026, round 148)
 
-From what iOS looked for and did not find in boot 139, and from what the
-followed projects now have. In the order in which it would be felt.
+In the order in which it would be felt. "Seen" is on the phone, up to boot 156
+(build 141); the rest of round 148 has not run yet.
 
 | What | State here | What it needs |
 | --- | --- | --- |
-| Wireless CarPlay | pairs, the car goes away (docs/carplay-wireless.md) | the eighth test with the iAP2 and link log |
-| Video above 144p | the MFC block decodes H.264 and HEVC, written in this round and not run (docs/video-decoder.md) | the phone's first boot with it |
-| Fluid animation | about 12 ms for each full-screen layer; the job interrupt is in this round | the bench of this round decides what comes next |
-| Haptics | the MAX77705's motor, written in this round and not run (docs/audio-bringup.md) | the phone's first boot with it |
-| Microphones | the two on the CS47L93 codec, on only while iOS records, written in round 144 and not run (docs/audio-bringup.md) | the phone's first recording with it |
-| Cameras | the torch only | sensors, the image processor: far |
-| Motion, compass, barometer | the BCM47752 sensor hub: readings since boot 140, no program told of them until round 144 (docs/sensors-bringup.md) | the phone's first boot with round 144 |
-| Proximity | written in round 144, not run (docs/sensors-bringup.md) | a call with it |
+| Wireless CarPlay | opens and shows the car's screen (seen, boot 153); the picture's faults of that boot are put right in rounds 146 to 148 (docs/carplay-wireless.md) | the next try in the car, with build 142 |
+| Photographs | viewfinder of the back and the front camera seen; shutter, quality, ultra-wide and telephoto in round 148 (docs/camera-bringup.md) | the phone's first boot with it |
+| Video recording | none; iOS's software encoders are there | formats of 1080p from the camera, then the way of the film, which has never run |
+| Fluid animation | 51 to 60 pictures a second while something moves; the GPU works ahead in round 148 | `B2L FRAMES` of the next boot |
+| Standby | 383 mA (seen, boot 156); unused blocks off, the radio's sleep in round 148 (docs/power.md) | the processors' deep idle, the Wi-Fi chip's own sleep |
+| Microphones | one seen working; both, and the filter, in round 148 (docs/audio-bringup.md) | the phone's first recording with it |
 | Automatic brightness | read for the log only | the panel's own light taken out of the light sensor's reading |
-| Position | from Wi-Fi networks, written and not run; satellites off, `b2l_gnss=1` for trials (docs/location.md) | the phone's first boot with it; for satellites a position engine: Broadcom's is closed, and the one in the chip has given nobody a position |
+| Position | from Wi-Fi networks; satellites off, `b2l_gnss=1` for trials (docs/location.md) | for satellites a position engine: Broadcom's is closed, and the one in the chip has given nobody a position |
+| Burnt-in pictures | the panel's own current limit and a picture that moves, round 148 (docs/brightness-bringup.md) | a count of what each point has shown |
 | Cellular | none | the Shannon modem's link; far |
 | NFC, ultra wideband | none | not planned (no such radio for iOS's stack) |
-| Wi-Fi power saving | the radio's, between beacons with the display off: round 148, not seen on the phone | the whole chip's: the deep-sleep handshake, and the chip woken before each look (docs/wifi-bringup.md) |
 | System sleep | none | everything above it first |
 | Speaker protection | none: keep the volume at 60 to 70 % | the amplifiers' protection firmware |
-| Daemons that restart for ever | seputil, lskdd and others | a write on iOS's own partition, with the owner's word |
+| Daemons that restart for ever | seputil, lskdd and others; round 148 names their jobs in the log | a write on iOS's own data, with the owner's word |
 | Display selectors 50 and 55 | not answered | brightness correction and a data block not understood: not made up |
 | fileindexerd | ends twice a boot | it cannot subscribe to file events (ENODEV) |
 
