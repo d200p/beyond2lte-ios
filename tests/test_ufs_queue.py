@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -268,7 +269,7 @@ static uint64_t written[BLOCKS], safe[BLOCKS];
 static uint32_t fail_op = NONE, stick_op = NONE;        /* the next command with this opcode fails, or never ends */
 static uint32_t dice = 12345;
 static uint32_t roll(void) { dice = dice * 1103515245u + 12345u; return dice >> 8; }
-static uint32_t stop_controller, controller_stopped, slow;
+static uint32_t stop_controller, controller_stopped, slow, stuck;
 static uint32_t skip_ops, mixes;                           /* several reads at once: one gets what another asked for */
 
 static void answer(unsigned bell, struct b2l_ufs_utrd *tr, struct b2l_ufs_ucd *ucd, uint32_t ocs)
@@ -331,7 +332,8 @@ static void *controller(void *unused)
     while (!__atomic_load_n(&stop_controller, __ATOMIC_SEQ_CST)) {
         int raise = 0;
         pthread_mutex_lock(&model);
-        __atomic_store_n(&ticks, ticks + 5000, __ATOMIC_SEQ_CST);               /* 5 us */
+        /* 5 us; 200 while nothing is left but the command that never ends, whose five seconds were a million turns. */
+        __atomic_store_n(&ticks, ticks + (stuck && !rung ? 200000 : 5000), __ATOMIC_SEQ_CST);
         if (rung && !fatal_now) {
             unsigned bell = roll() % 32;
             while (!(rung >> bell & 1)) bell = (bell + 1) % 32;                 /* in no order */
@@ -340,7 +342,7 @@ static void *controller(void *unused)
             const uint64_t takes = slow ? slow : op == 0x35 ? 900000 : 150000 + roll() % 300000;
             if (ticks - rang_at[bell] >= takes) {
                 rung &= ~(1u << bell);
-                if (op == stick_op) stick_op = NONE;     /* its bell stays up for ever */
+                if (op == stick_op) { stick_op = NONE; stuck = 1; }      /* its bell stays up for ever */
                 else run(bell);
             }
         }
@@ -437,7 +439,7 @@ static void begin(int wanted)
     memset(cpu, 0x5a, sizeof(cpu)); memset(ram, 0x5a, sizeof(ram)); memset(agreed, 0x5a, sizeof(agreed));
     doorbell = rung = enabled = list_runs = nexus = 0; gathering = 0x80000000u; status_bits = 1u << 2;    /* an old, harmless one */
     handler = NULL; fatal_now = 0; fail_op = stick_op = NONE; in_flight_max = commands = flushes_seen = 0; takeovers = 0;
-    host_in_use = host_panicked = 0; said[0] = 0; stop_controller = 0; written_so_far = 0; slow = 0;
+    host_in_use = host_panicked = 0; said[0] = 0; stop_controller = 0; written_so_far = 0; slow = stuck = 0;
     for (uint32_t b = 0; b < BLOCKS; b++) { version[b] = 1; fill(disk[b], b, 1); memcpy(flash[b], disk[b], 4096); written[b] = safe[b] = 0; }
     queue_wanted = wanted;
     skip_ops = fails_in_check ? 8 + 5 : 0;      /* the eight one by one go well, the sixth of those together does not */
@@ -476,9 +478,14 @@ static void *one_request(void *p)
 
 MAIN = r'''
 static uint8_t big[2][128 * 4096];
-int main(void)
+/* All of it, or one of three parts (each about a third of the time): each begins with a new disk. */
+#define PART(n) if (part == 0 || part == (n))
+int main(int argc, char **argv)
 {
+    const int part = argc > 1 ? argv[1][0] - '0' : 0;
     me = 0;
+    for (unsigned b = 0; b < 128; b++) fill(big[0] + b * 4096, 600 + b, 77);
+    PART(1) {
     /* Eight threads for a while, with the interrupt. */
     begin(1);
     assert(strstr(said, "8 commands at once, 128 KB each; interrupt 281 attached") && takeovers == 1 && !gathering);
@@ -529,7 +536,9 @@ int main(void)
     assert(b2l_ufs_transport_sync() == EIO && queue.kept < queue.wrote);        /* not taken for done */
     assert(!b2l_ufs_transport_sync() && queue.kept == queue.wrote && the_same());
     end();
+    }
 
+    PART(2) {
     /* The interrupt was attached and never comes: found out after eight, and nothing is lost meanwhile. */
     no_interrupts = 1;
     begin(1);
@@ -558,7 +567,9 @@ int main(void)
         end();
         mixes = fails_in_check = 0;
     }
+    }
 
+    PART(3) {
     /* A command that never ends: its request is told after five seconds, the disk refuses from then on, nobody hangs,
      * and the slot is never used again. */
     begin(1);
@@ -646,8 +657,12 @@ int main(void)
         assert(commands == last && !doorbell);
         assert(b2l_ufs_transport_panic_write(BLOCKS, 1, big[0]) == EINVAL);
     }
-    puts("UFS queue: threads, order, caches, flushes, a lost interrupt, failures, one that never ends, a panic: passed");
-    exit(0);                                    /* (the threads the panic stopped never return) */
+    }
+    printf("UFS queue%s%s: %s%s%spassed\n", part ? ", part " : "", part ? argv[1] : "",
+        part == 0 || part == 1 ? "threads, order, caches, flushes, a failure; " : "",
+        part == 0 || part == 2 ? "a lost interrupt, none, a check that fails; " : "",
+        part == 0 || part == 3 ? "one that never ends, writers and readers, one at a time, a panic; " : "");
+    exit(0);                                    /* (and says it; the threads the panic stopped never return) */
 }
 '''
 
@@ -676,8 +691,8 @@ def main():
         subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
                        '-Wno-unused-function', '-Wno-unused-variable', '-fsanitize=address,undefined', '-pthread', str(path), '-o', str(binary)], check=True)
         # Only against one that hangs: fourteen threads take turns here, and beside a compilation on GitHub's Macs the
-        # same test took 198 s, 228 s, 413 s and more than 600 s.
-        subprocess.run([str(binary)], check=True, timeout=2400)
+        # same test took 198 s to 1040 s. It has a Mac without one now, and a third of it can be run alone.
+        subprocess.run([str(binary), *sys.argv[1:2]], check=True, timeout=2400)
 
 
 if __name__ == '__main__':

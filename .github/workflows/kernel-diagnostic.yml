@@ -49,6 +49,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Round 147: the host tests, on Macs of their own (scripts/ci/host-tests.sh, TEST_PART). Beside the compilation they
+  # took two and three times as long as the kernel. One that fails fails the run, and nothing is packaged.
+  tests:
+    if: inputs.component == 'all' || inputs.component == 'kernel'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ['1/3', '2/3', '3/3']
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Host tests
+        shell: bash
+        env:
+          TEST_PART: ${{ matrix.part }}
+          TEST_JOBS: '3'
+        run: bash scripts/ci/host-tests.sh
   kernel:
     if: inputs.component == 'all' || inputs.component == 'kernel'
     # xcode-27 is an arm64 Mac, the one used up to round 110. On 14 Dec 2026 none was given ("capacity constraints"),
@@ -145,7 +165,8 @@ jobs:
           "$tool" --version > "$dir/version.txt"
           head -1 "$dir/version.txt"
           dirname "$tool" >> "$GITHUB_PATH"
-      # The tests run beside the compilation (scripts/ci/host-tests.sh); one that fails stops it.
+      # The tests that read the prepared sources run beside the compilation (scripts/ci/host-tests.sh); one that fails
+      # stops it. The others are in the job above.
       - name: Validate storage boundaries and build XNU
         shell: bash
         run: |
@@ -153,7 +174,7 @@ jobs:
           export BUILD_JOBS="$(sysctl -n hw.logicalcpu)"
           if [ '${{ inputs.analyze }}' = true ]; then export B2L_ANALYZE="$PWD/out/ci-logs/analyze"; fi
           echo "cores: $BUILD_JOBS, memory: $(($(sysctl -n hw.memsize) / 1073741824)) GB"
-          bash scripts/ci/host-tests.sh & tests=$!
+          TEST_PART=kernel bash scripts/ci/host-tests.sh & tests=$!
           { bash scripts/ci/kernel.sh build 2>&1 | tee -a out/ci-logs/kernel.log; } & build=$!
           if ! wait "$tests"; then
             echo '##[error]The build is stopped: a test failed (above).'
@@ -218,8 +239,8 @@ jobs:
           retention-days: 7
 
   package:
-    if: always() && ((inputs.component == 'all' && needs.kernel.result == 'success' && needs.firmware.result == 'success') || inputs.component == 'package')
-    needs: [kernel, firmware]
+    if: always() && ((inputs.component == 'all' && needs.kernel.result == 'success' && needs.firmware.result == 'success' && needs.tests.result == 'success') || inputs.component == 'package')
+    needs: [tests, kernel, firmware]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

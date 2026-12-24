@@ -6,8 +6,9 @@ mfc_session_test.c), run here with rows of 16 bytes as theirs and of 64 as this 
 broken on purpose, one rule at a time: each broken one has to fail. Scion's own script breaks it in 60 ways; here are
 the ones this port changed or leans on most.
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import subprocess, sys, tempfile
+import os, subprocess, sys, tempfile
 ROOT = Path(__file__).resolve().parents[1]
 HEADERS = ROOT / "xnu-overlay/bsd/dev/mfc"
 TESTS = ROOT / "tests/mfc"
@@ -30,10 +31,10 @@ MUTANTS = [
 ]
 
 
-def run(headers, tmp, quiet):
+def run(headers, tmp, quiet, *more):
     exe = tmp / "mfc_session_test"
     subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                    "-I", str(headers), "-I", str(TESTS), str(TESTS / "mfc_session_test.c"), str(TESTS / "mfc-session/model.c"),
+                    *more, "-I", str(headers), "-I", str(TESTS), str(TESTS / "mfc_session_test.c"), str(TESTS / "mfc-session/model.c"),
                     str(TESTS / "mfc-session/frames.c"), "-o", str(exe)], check=True)
     return subprocess.run([str(exe)], capture_output=quiet).returncode
 
@@ -42,12 +43,20 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     if run(HEADERS, tmp, False) != 0:
         sys.exit("the session's test failed")
-    broken = tmp / "broken"
-    broken.mkdir()
-    for name in ("hakios.mfc_stream.h", "hakios.mfc_check.h"):
-        (broken / name).write_bytes((HEADERS / name).read_bytes())
-    for what, old, new in MUTANTS:
+
+    def missed(number):
+        what, old, new = MUTANTS[number]
         assert session.count(old) == 1, (what, session.count(old))
+        broken = tmp / f"b{number}"
+        broken.mkdir()
+        for name in ("hakios.mfc_stream.h", "hakios.mfc_check.h"):
+            (broken / name).write_bytes((HEADERS / name).read_bytes())
         (broken / "hakios.mfc_session.h").write_text(session.replace(old, new), encoding="utf-8", newline="\n")
-        assert run(broken, tmp, True) != 0, f"not caught: {what}"
+        return what if run(broken, broken, True, "-DTEST_STOP_AT_FIRST") == 0 else None
+
+    # Side by side, and each only as far as its first failure: one after the other and whole, they took 767 s of
+    # round 145's build.
+    with ThreadPoolExecutor(max(2, min(4, os.cpu_count() or 2))) as pool:
+        left = [what for what in pool.map(missed, range(len(MUTANTS))) if what]
+    assert not left, f"not caught: {left}"
 print(f"video session: rows of 16 and of 64, and {len(MUTANTS)} variants broken on purpose caught: PASS")

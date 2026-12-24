@@ -16,7 +16,13 @@
 
 extern unsigned long checks, failed;
 extern const char *current;
-#define CHECK(cond, ...) do { checks++; if (!(cond)) { failed++; if (failed < 40) { printf("FAIL %s:%d [%s]: %s: ", __FILE__, __LINE__, current, #cond); printf(__VA_ARGS__); printf("\n"); } } } while (0)
+/* S10 port: a header broken on purpose is caught by its first failure; the rest of the run says nothing more. */
+#ifdef TEST_STOP_AT_FIRST
+#define TEST_FAILED_ONE() exit(1)
+#else
+#define TEST_FAILED_ONE() ((void)0)
+#endif
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { failed++; if (failed < 40) { printf("FAIL %s:%d [%s]: %s: ", __FILE__, __LINE__, current, #cond); printf(__VA_ARGS__); printf("\n"); } TEST_FAILED_ONE(); } } while (0)
 
 uint32_t rnd(uint32_t n);
 

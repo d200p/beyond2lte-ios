@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
-# The kernel's host tests (no phone, no kernel needed), two at a time. The workflow runs them beside the compilation:
-# one after the other they took four to five minutes before it could start. Each test's output is printed whole when it
-# ends; one that fails fails the build.
+# The kernel's host tests (no phone, no kernel needed), two at a time. Each test's output is printed whole when it ends;
+# one that fails fails the build.
+#
+# TEST_PART (round 147): beside the compilation, all on one Mac, they took 15 to 28 minutes, and the kernel ten.
+#   (nothing)   all of them
+#   kernel      those that read the prepared kernel sources (their line has " xnu"): the workflow runs them beside the
+#               compilation
+#   2/3         the second of three parts of the others, each on a Mac of its own. A number after "#" is about how many
+#               seconds a test takes there; without one it counts as 3. Each goes to the part with the least so far.
+# host-tests.sh --list says which and runs nothing.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 logs=out/ci-logs/tests
@@ -16,13 +23,36 @@ run_one() {
   fi
 }
 export -f run_one
-# The longest ones first.
-xargs -P "${TEST_JOBS:-2}" -I{} bash -c 'run_one "$0" "$1"' "$logs" {} <<'TESTS'
-python3 tests/test_mfc_session.py
-python3 tests/test_ufs_queue.py
-python3 tests/test_wifi_gen1.py
+tests() {
+  awk -v part="${TEST_PART:-}" '
+    {
+      line = $0; cost = 3
+      if (match(line, / *#[0-9]+$/)) { cost = substr(line, RSTART); sub(/^ *#/, "", cost); line = substr(line, 1, RSTART - 1) }
+      kernel = line ~ / xnu( |$)/
+      if (part == "") { print line; next }
+      if (part == "kernel") { if (kernel) print line; next }
+      if (kernel) next
+      split(part, p, "/")
+      least = 1
+      for (i = 2; i <= p[2]; i++) if (load[i] + 0 < load[least] + 0) least = i
+      load[least] += cost
+      if (least == p[1]) print line
+    }' <<'TESTS'
+python3 tests/test_camera_driver.py #90
+python3 tests/test_mfc_session.py #80
+python3 tests/test_wifi_gen1.py #80
+python3 tests/test_ufs_queue.py 1 #60
+python3 tests/test_ufs_queue.py 2 #60
+python3 tests/test_ufs_queue.py 3 #60
+python3 tests/test_mfc_driver.py #50
+python3 tests/test_apfs_volume.py #45
+python3 tests/test_apfs_rw.py #45
+python3 tests/test_shub.py #40
+python3 tests/test_gnss_pipe.py #40
+bash scripts/test-native-cache.sh #20
+python3 tests/test_camera_transfer.py #20
+python3 tests/test_haptic.py #10
 python3 tests/test_wifi_diagnostics.py
-bash scripts/test-native-cache.sh
 python3 tests/test-native-cache-workers.py
 python3 tests/test_native_cache_interactive.py
 python3 tests/test_ufs_disk.py xnu --overlay
@@ -97,15 +127,13 @@ python3 tests/test_written.py
 python3 tests/test_turn.py
 python3 tests/test_surface_at.py
 python3 tests/test_const_table.py
-python3 tests/test_shub.py
+python3 tests/test_host_tests.py
 python3 tests/test_shub_slot.py
 python3 tests/test_narrow_varyings.py
 python3 tests/test_gic_spi.py
 python3 tests/test_mali_irq.py
 python3 tests/test_mali_core.py
-python3 tests/test_mfc_driver.py
 python3 tests/test_mfc_slot.py
-python3 tests/test_haptic.py
 python3 tests/test_linear_fill.py
 python3 tests/test_scratch_stores.py
 python3 tests/test_mg_refresh.py
@@ -122,7 +150,6 @@ python3 tests/test_touch_inset.py
 python3 tests/test_touch_still.py
 python3 tests/test_touch_pace.py
 python3 tests/test_ufs_shared_pages.py
-python3 tests/test_apfs_volume.py
 python3 tests/test_unpack.py
 python3 tests/test_two_samples.py
 python3 tests/test_native_metallib.py
@@ -151,26 +178,30 @@ python3 tests/test_sensor_service.py
 python3 tests/test_motion_types.py
 python3 tests/test_product_id.py
 python3 tests/test_wifi_air.py
-python3 tests/test_gnss_pipe.py
 python3 tests/test_gnss_slot.py
 python3 tests/test_gnss_service.py
 python3 tests/test_camera_model.py
 python3 tests/test_camera_slot.py
-python3 tests/test_camera_driver.py
 python3 tests/test_camera_isp.py
-python3 tests/test_camera_transfer.py
 python3 tests/test_metal_objects.py
 python3 tests/test_metal_wait.py
 python3 tests/test_shared_buffer.py
 python3 tests/test_air_lod.py
 python3 tests/test_mic.py
 python3 tests/test_mic_dev.py
-python3 tests/test_apfs_rw.py
 bash scripts/test-ufs-transport.sh
 python3 tests/test_mali_chain.py
 python3 tests/test_pass_again.py
 python3 tests/test_behind.py
 TESTS
+}
+case "${TEST_PART:-}" in
+  '' | kernel | 1/[1-9] | 2/[2-9] | 3/[3-9] | 4/[4-9]) ;;
+  *) echo "##[error]host tests: no part ${TEST_PART}"; exit 1 ;;
+esac
+if [[ "${1:-}" == --list ]]; then tests; exit; fi
+[[ -n "$(tests)" ]] || { echo "##[error]host tests: part ${TEST_PART:-all} is empty"; exit 1; }
+tests | xargs -P "${TEST_JOBS:-2}" -I{} bash -c 'run_one "$0" "$1"' "$logs" {}
 status=$?
-[[ $status == 0 ]] && echo "host tests: all passed in $SECONDS s" || echo "##[error]host tests failed"
+[[ $status == 0 ]] && echo "host tests${TEST_PART:+ ($TEST_PART)}: all passed in $SECONDS s" || echo "##[error]host tests failed"
 exit $status
