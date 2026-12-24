@@ -5,6 +5,36 @@
 #define B2L_H264_CHECK_H
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define B2L_CHECK_MARKER "/private/var/tmp/b2l-h264-check.boot"
+
+/* 1 the first time this is asked in the boot of that name, 0 after: the file keeps the name of the last one. With no name
+ * or no file to write there is nothing to go by, and it is 1. The file is written before the try, which may not come back. */
+static inline int
+b2l_h264_first_time(const char *path, const char *boot)
+{
+	char was[80];
+	FILE *f;
+	size_t n;
+	if (boot == NULL || boot[0] == '\0') {
+		return 1;
+	}
+	if ((f = fopen(path, "rb")) != NULL) {
+		n = fread(was, 1, sizeof(was) - 1, f);
+		fclose(f);
+		was[n] = '\0';
+		if (!strcmp(was, boot)) {
+			return 0;
+		}
+	}
+	if ((f = fopen(path, "wb")) != NULL) {
+		fputs(boot, f);
+		fclose(f);
+	}
+	return 1;
+}
 
 /* Brightness of the picture number t at (x, y): a slow slope with "letters" (cells of 16 x 16 with fine stripes) spread
  * evenly over the whole height, all of it moving 4 pixels to the left from one picture to the next, as a page does. */

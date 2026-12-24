@@ -15,6 +15,10 @@
  * seconds after its start and only in the first quarter of an hour of the phone; b2l_vtenc=0 leaves it out with the
  * rest of the library. It changes nothing and keeps nothing: its result is in the log ("b2l-vtenc").
  *
+ * Round 148, boot 156: the car's encoder ended videocodecd at the first picture (b2l-vtenc-car.c), and since every new
+ * videocodecd tried it again, three of them. It is tried once in a boot now, whatever becomes of it: B2L_CHECK_MARKER holds
+ * the boot's name, and a videocodecd that finds it there leaves the try out and says so.
+ *
  * With B2L_H264_CHECK_MAIN it is a program of its own for a Mac: the same encoder is there (tests/test_h264_check.py).
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -31,6 +35,7 @@
 #include <string.h>
 #ifndef B2L_H264_CHECK_MAIN
 #include <os/log.h>
+#include <sys/sysctl.h>
 #endif
 #include "b2l_h264_check.h"
 #include "b2l_vtenc_car.h"
@@ -312,7 +317,16 @@ static void
 check(void *unused)
 {
 	struct b2l_h264_result result;
+	char boot[64] = "";
+	size_t bytes = sizeof(boot) - 1;
 	(void)unused;
+	if (sysctlbyname("kern.bootsessionuuid", boot, &bytes, NULL, 0) != 0) {
+		boot[0] = '\0';
+	}
+	if (!b2l_h264_first_time(B2L_CHECK_MARKER, boot)) {
+		say("b2l-vtenc: CarPlay's picture has been tried in this boot already; no line of it above: the try ended videocodecd");
+		return;
+	}
 	for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
 		(void)try_one(&all[i], &result);
 	}

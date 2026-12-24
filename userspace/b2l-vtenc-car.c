@@ -26,6 +26,11 @@
  * unchanged, and when a session starts, the same list the plain encoder has just given is given again with IOSurfaces
  * asked for. The last list given counts (VideoToolbox makes the pool again when it changes).
  *
+ * Round 148, boot 156: the first picture given to it ended the process, three times in videocodecd, where it is tried. The
+ * function that takes a picture was written here with the session as its second argument, as the one that starts has it. It
+ * has none: VideoToolbox calls it with (encoder, frame, picture, time, duration, options, flags), and so does the plain
+ * encoder read it (both read in iOS 27.2.1). One place further on, the options, none, were read as the duration.
+ *
  * There is no hardware encoder on this phone yet: the block that decodes (userspace/mfc27) can encode too, and would take
  * the plain one's place here.
  */
@@ -140,11 +145,11 @@ start(void *encoder, void *session, struct dimensions size, const void *options)
 
 /* the two with a time in them, which not every processor passes in registers */
 static int
-frame(void *encoder, void *session, void *which, void *picture, CMTime time, CMTime duration, const void *options, uint32_t *flags)
+frame(void *encoder, void *which, void *picture, CMTime time, CMTime duration, const void *options, uint32_t *flags)
 {
 	struct front *f = front(encoder);
-	return ((int (*)(void *, void *, void *, void *, CMTime, CMTime, const void *, uint32_t *))
-	    bare(f->own->slot[B2L_CAR_FRAME]))(f->plain, session, which, picture, time, duration, options, flags);
+	return ((int (*)(void *, void *, void *, CMTime, CMTime, const void *, uint32_t *))
+	    bare(f->own->slot[B2L_CAR_FRAME]))(f->plain, which, picture, time, duration, options, flags);
 }
 
 static int

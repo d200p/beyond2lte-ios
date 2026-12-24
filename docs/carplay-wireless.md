@@ -879,3 +879,23 @@ What to look for: "the car's picture: made 0, average rate set 0" and "as IOSurf
 
 **With the phone locked**, CarPlay was going to be drawn and encoded at 442 to 520 MHz, the clocks of a phone with its display off:
 `docs/power.md`.
+
+## Round 148: the encoder of build 141 ends the program at the first picture (boot 156)
+
+`videocodecd` ended three times in boot 156, about 20 s after each start: where it tries the car's picture. The address is in our
+own library, in the function that hands a picture on to iOS's encoder, reading 24 bytes at address 0.
+
+**The function had an argument too many.** VideoToolbox calls it with (encoder, frame, picture, time, duration, options, flags) and
+the plain encoder reads exactly those (`_vtCompressionSessionCompressionWork`, and the second function of H264SW.videocodec's
+table, iOS 27.2.1). It had been written here with the session as the second one, which only the function that starts has. The first
+three went through unnoticed, one place off; the options, none for most pictures, were read as the duration. In airplayd the same
+code would end CarPlay at its first picture: **build 141 cannot show CarPlay.**
+
+The test on a computer had the same argument too many, written by the same hand, so it agreed. The check on GitHub's Mac, which
+goes through the real VideoToolbox, had not come to its end there and was let go: that was the warning. Now:
+
+- the arguments are those iOS uses, and the test's encoder has them as read in iOS's code; build 141's file fails it as the phone did;
+- on the Mac a program that falls stops the build;
+- the try is made once in a boot (`/private/var/tmp/b2l-h264-check.boot`): whatever becomes of it, video and pictures go on.
+
+The other calls were read again in the same way (start, the end of a session, the preparation, the properties): they were right.

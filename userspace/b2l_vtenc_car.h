@@ -23,7 +23,7 @@
  * table is this long at the most (version 2, iOS 27.2.1: 16 functions and room behind them). */
 #define B2L_CAR_SLOTS 20
 #define B2L_CAR_START 0     /* (encoder, session, width and height, options) */
-#define B2L_CAR_FRAME 1     /* (encoder, session, frame, picture, time, duration, options, flags) */
+#define B2L_CAR_FRAME 1     /* (encoder, frame, picture, time, duration, options, flags): no session */
 #define B2L_CAR_END   2     /* (encoder, time) */
 struct b2l_car_base {
 	uint64_t version;

@@ -9,7 +9,8 @@ read; data that does not add up is refused; and only a run with every picture th
 
 On a Mac the program itself is built and run, with the car's encoder of this tree (userspace/b2l-vtenc-car.c) in front of the
 Mac's own: what it prints goes to the log of the build, to be read before the phone gets it. A Mac's encoder that is not good
-does not stop the build, it is another system's. Pictures that two programs cannot share do: those are ours to ask for.
+does not stop the build, it is another system's. Pictures that two programs cannot share do: those are ours to ask for. So
+does a program that falls (boot 156: the car's encoder read an argument that is not there).
 Round 148: on the Mac of build 141 it did not come to an end, before the car's encoder had said a word. Where it stands then
 goes to the log too (sample).
 """
@@ -31,8 +32,8 @@ static struct b2l_h264_result measure(unsigned t) {
  for (unsigned i = 0; i < 4; i++) b2l_h264_compare(picture, ROW, W, H / 4 * i, H / 4 * (i + 1), t, &r.error[i], &r.detail[i]);
  r.given = r.shared = r.out = 15; r.decoded = 15; r.last = 14; return r;
 }
-int main(void) {
- picture = malloc(ROW * H); assert(picture); memset(picture, 9, ROW * H);
+int main(int argc, char **argv) {
+ (void)argc; picture = malloc(ROW * H); assert(picture); memset(picture, 9, ROW * H);
  /* all there: 100 %, no error, in every quarter; and there is detail to lose in each, much the same */
  draw(14); struct b2l_h264_result r = measure(14);
  for (int i = 0; i < 4; i++) assert(r.detail[i] == 100 && r.error[i] == 0);
@@ -81,6 +82,14 @@ int main(void) {
    int got = b2l_h264_slices(d, n, &first); assert(got >= -1 && got < 8); free(d);
   }
  }
+ { /* once in a boot, also when the first did not come back; without a name or a file, each time */
+  char path[600]; snprintf(path, sizeof(path), "%s.boot", argv[0]); remove(path);
+  assert(b2l_h264_first_time(path, "A-1") == 1 && b2l_h264_first_time(path, "A-1") == 0 && b2l_h264_first_time(path, "A-1") == 0);
+  assert(b2l_h264_first_time(path, "A-12") == 1 && b2l_h264_first_time(path, "A-1") == 1 && b2l_h264_first_time(path, "A-1") == 0);
+  assert(b2l_h264_first_time(path, "") == 1 && b2l_h264_first_time(path, NULL) == 1 && b2l_h264_first_time(path, "A-1") == 0);
+  char far[640]; snprintf(far, sizeof(far), "%s/none/x", path);
+  assert(b2l_h264_first_time(far, "A-1") == 1 && b2l_h264_first_time(far, "A-1") == 1); remove(path);
+ }
  free(picture); puts("test_h264_check: ok"); return 0;
 }
 """
@@ -99,9 +108,11 @@ with tempfile.TemporaryDirectory() as tmp:
         said = tmp / "said"
         with said.open("w") as out:
             ran = subprocess.Popen([str(program)], stdout=out, stderr=subprocess.STDOUT)
+            fell = False
             try:
                 ran.wait(timeout=60)
                 how = f"exit {ran.returncode}"
+                fell = ran.returncode < 0
             except subprocess.TimeoutExpired:
                 how = "not finished in 60 s"
                 at = subprocess.run(["sample", str(ran.pid), "1", "-mayDie"], capture_output=True, text=True, errors="replace").stdout
@@ -112,6 +123,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 ran.wait()
         print(f"on this Mac ({how}):\n{said.read_text(errors='replace')}")
         assert ran.returncode != 2, "the car's encoder gives pictures two programs cannot share"
+        assert not fell, "the car's encoder ends the program it is in"
 source = (ROOT / "userspace/b2l-h264-check.c").read_text(encoding="utf-8")
 assert "kVTEncodeInfo_FrameDropped" in source and "kCFBooleanFalse };\n" in source
 assert "IOSurfacePropertiesKey" not in source and "IOSurfaceProperties" not in source      # the virtual display does not ask for them

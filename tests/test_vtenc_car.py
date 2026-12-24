@@ -136,8 +136,12 @@ static int plain_start(void *e, void *s, struct dimensions size, const void *opt
  for (int i = 0; i < 3; i++) CFRelease(n[i]);
  return 0;
 }
-static int plain_frame(void *e, void *s, void *f, void *b, CMTime t, CMTime d, const void *o, uint32_t *flags) {
- check_plain(e); assert(s == &session && f == (void *)5 && b == (void *)6 && t.value == 7 && t.timescale == 30 && t.epoch == 9 && d.value == 8 && o == (void *)10);
+/* as VideoToolbox calls it and iOS's encoder reads it (iOS 27.2.1, _vtCompressionSessionCompressionWork and the second
+ * function of H264SW.videocodec's table); boot 156 had a session here too, in the encoder and in this test alike */
+typedef int (*frame_fn)(void *, void *, void *, CMTime, CMTime, const void *, uint32_t *);
+static const void *options_given = (void *)10;
+static int plain_frame(void *e, void *f, void *b, CMTime t, CMTime d, const void *o, uint32_t *flags) {
+ check_plain(e); assert(f == (void *)5 && b == (void *)6 && t.value == 7 && t.timescale == 30 && t.epoch == 9 && d.value == 8 && o == options_given);
  *flags = 11; seen |= 1; return answer;
 }
 static int plain_end(void *e, CMTime t) { check_plain(e); assert(t.value == 12 && t.epoch == 13); seen |= 2; return answer + 1; }
@@ -240,8 +244,10 @@ int main(void) {
   /* every call on to the plain one, as it was made; what it has not is not there */
   const struct b2l_car_class *c = TABLE(e)->encoder; uint32_t flags = 0; int value = 0; assert(c->version == 2);
   for (int i = 0; i < B2L_CAR_SLOTS; i++) assert((c->slot[i] == NULL) == (plain_class.slot[i] == NULL));
-  assert(((int (*)(void *, void *, void *, void *, CMTime, CMTime, const void *, uint32_t *))c->slot[1])(e, &session, (void *)5, (void *)6,
-      (CMTime){ 7, 30, 1, 9 }, (CMTime){ 8, 30, 1, 0 }, (void *)10, &flags) == 40 && flags == 11);
+  for (int o = 0; o < 2; o++) {                                /* most pictures come with no options */
+   options_given = o ? (void *)10 : NULL; flags = 0;
+   assert(((frame_fn)c->slot[1])(e, (void *)5, (void *)6, (CMTime){ 7, 30, 1, 9 }, (CMTime){ 8, 30, 1, 0 }, options_given, &flags) == 40 && flags == 11);
+  }
   assert(((int (*)(void *, CMTime))c->slot[2])(e, (CMTime){ 12, 1, 1, 13 }) == 41);
   for (int i = 3; i < 15; i++) if (c->slot[i]) { seen &= ~4; assert((int)((any_fn)c->slot[i])(e, 1, 2, 3, 4, 5, 6, (uintptr_t)&session) == -12900 && (seen & 4)); }
   assert(((any_fn)c->slot[15])(e, 1, 2, 3, 4, 5, 6, 7) == 21);
