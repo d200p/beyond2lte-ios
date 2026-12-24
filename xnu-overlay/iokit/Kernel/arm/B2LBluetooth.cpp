@@ -10,6 +10,8 @@
  *     (b2l_iap2_trace.h: numbers and lengths, never a value); boot-arg b2l_bt_iap2=0 turns the second off.
  *   - round 144: what bluetoothd's socket has no room for is kept and given again, never dropped in the middle of
  *     the stream; a bluetoothd that comes back does not get the tail of a packet that began before it.
+ *   - round 149: iOS's Low Energy scans are translated for this chip (b2l_bt_lescan.h), and the line goes at 921600
+ *     baud once the chip runs its firmware (fasterLine), back at 115200 if the chip does not follow.
  *   - round 128: the H4 worker counts what passes (b2l_bt_traffic.h) and says the sums, and a refusal's line
  *     says the subcode the chip gives back and iOS's first parameter.
  * Everything else is as it was written there, log lines included.
@@ -70,6 +72,7 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 #define b2l_wifi_fw_state b2l_wifi_dma_live
 #include "b2l_bt_slot.h"
 #include "b2l_bt_traffic.h"   /* S10 port, round 128 */
+#include "b2l_bt_lescan.h"    /* S10 port, round 149 */
 #include "b2l_bt_links.h"     /* S10 port, round 136 */
 #include "b2l_iap2_trace.h"   /* S10 port, round 136 */
 
@@ -212,6 +215,10 @@ class B2LBluetooth : public IOService {
 	unsigned otherEvents;
 	bool sendCmd(uint16_t op, const uint8_t *p, uint8_t n);
 	bool setAddress(void);
+	void lineRate(uint32_t baud);
+	int fasterLine(void);
+	uint32_t clockHz;        /* the UART's clock, for lineRate() */
+	bool lineLost;           /* round 149: the chip did not follow a faster line: once more, at 115200 */
 	bool publishEntry(const uint8_t address[6], bool ready);
 	void h4Serve(void);
 	int readEvent(uint8_t *buf, int max, unsigned ms);
@@ -219,7 +226,7 @@ class B2LBluetooth : public IOService {
 	int64_t logVersion(const char *when);
 	void logName(const char *when);
 	bool patchram(void);
-	bool hciTest(uint32_t rate);
+	bool hciTest(uint32_t rate, bool faster);
 	static void btThread(void *arg, wait_result_t);
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -495,6 +502,8 @@ static uint32_t bt_tx_head, bt_tx_tail;   /* bytes in = head - tail, under bt_lo
 static volatile uint32_t bt_unit;         /* the client that last wrote: bluetoothd */
 static volatile uint32_t bt_tx_drop, bt_rx_drop;
 static volatile uint32_t bt_session;
+#define BT_LINE_SLOW 115200u
+static uint32_t bt_line = BT_LINE_SLOW;   /* round 149: the rate in force: bluetoothd's own request is held to it */
 static int bt_vsc_answer = 1;             /* boot-arg b2l_bt_vsc */      /* bumped per client: the worker logs each bluetoothd's first commands */
 
 static errno_t
@@ -540,12 +549,12 @@ bt_ctl_send(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
 {
 	errno_t e = 0;
 	/* B1L-0277, as Jesvi-iOS (redwood_exynos_bt.c, working A2DP on an S20's BCM4375): bluetoothd's Broadcom
-	 * Update_UART_Baud_Rate (0xfc18, rate LE at bytes 6..9) would move the chip off the UART's fixed 115200. */
+	 * Update_UART_Baud_Rate (0xfc18, rate LE at bytes 6..9) would move the chip off the UART's rate (bt_line). */
 	uint8_t *h = (uint8_t *)mbuf_data(m);
 	if (mbuf_len(m) >= 10 && h[0] == 0x01 && h[1] == 0x18 && h[2] == 0xfc && h[3] >= 6) {
 		uint32_t want = h[6] | (h[7] << 8) | (h[8] << 16) | ((uint32_t)h[9] << 24);
-		h[6] = 0x00; h[7] = 0xc2; h[8] = 0x01; h[9] = 0x00;
-		b2l_diag_record("B2L BLUETOOTH H4: bluetoothd asks for UART speed %u: kept at 115200\n", want);
+		h[6] = (uint8_t)bt_line; h[7] = (uint8_t)(bt_line >> 8); h[8] = (uint8_t)(bt_line >> 16); h[9] = (uint8_t)(bt_line >> 24);
+		b2l_diag_record("B2L BLUETOOTH H4: bluetoothd asks for UART speed %u: kept at %u\n", want, bt_line);
 	}
 	size_t total = 0;
 	for (mbuf_t n = m; n; n = mbuf_next(n)) {
@@ -656,6 +665,66 @@ B2LBluetooth::setAddress(void)
 	return st == 0;
 }
 
+/*
+ * S10 port, round 149: 115200 baud are 11 KB a second, enough for HCI, HID and CarPlay's iAP2; music for headphones
+ * takes 30 to 40 (A2DP). The chip changes its side with Broadcom's Update_UART_Baud_Rate (0xfc18: two bytes 0, the rate
+ * in four), answering at the old one; then the UART's, and the chip must answer three times at the new rate. 921600 from
+ * 26 MHz is 28 sixteenths, 0.8 % off, a third of what an 8N1 line bears. Returns 1: at the new rate; 0: still at 115200,
+ * the chip refused; -1: the chip is silent (hciTest() switches it off, and begins again without this).
+ */
+void
+B2LBluetooth::lineRate(uint32_t baud)
+{
+	for (unsigned t = 0; t < 200 && !(rd(uart, U_TRSTAT) & UTRSTAT_TXE); t++) {
+		IODelay(100);
+	}
+	const uint32_t div = bt_div(clockHz, baud);
+	wrl("ubrdiv", uart, U_BRDIV, div / 16 - 1);
+	wrl("ufrac", uart, U_FRACVAL, div % 16);
+	wrl("ufcon", uart, U_FCON, 0x7);        /* both FIFOs emptied: what came meanwhile was at another rate */
+	bt_line = baud;
+}
+
+int
+B2LBluetooth::fasterLine(void)
+{
+	uint32_t want = 921600;
+	PE_parse_boot_argn("b2l_bt_speed", &want, sizeof(want));
+	const uint32_t div = want ? bt_div(clockHz, want) : 0, have = div >= 16 ? clockHz / div : 0;
+	if (want <= BT_LINE_SLOW || div < 16 || have > want + want / 66 || have < want - want / 66) {
+		b2l_diag_record("B2L BLUETOOTH: the line stays at 115200 baud (b2l_bt_speed %u)\n", want);
+		return 0;
+	}
+	const uint8_t p[6] = { 0, 0, (uint8_t)want, (uint8_t)(want >> 8), (uint8_t)(want >> 16), (uint8_t)(want >> 24) };
+	uint8_t ev[3 + 255];
+	int n = 0;
+	const int st = cmd(0xfc18, p, sizeof(p), 1000, ev, &n);
+	if (st > 0) {
+		b2l_diag_record("B2L BLUETOOTH: %u baud refused by the chip (%#x): the line stays at 115200\n", want, st);
+		return 0;
+	}
+	/* (no answer at all: it may have come at the new rate, so the new rate is tried all the same) */
+	IOSleep(5);
+	lineRate(want);
+	unsigned good = 0;
+	for (unsigned i = 0; i < 5 && good < 3; i++) {
+		good += cmd(0x1009, nullptr, 0, 200, ev, &n) == 0 && n == 13;
+	}
+	b2l_diag_record("B2L BLUETOOTH: the line at %u baud (the UART at %u): %s, %u good answers, uerstat %#x\n", want, have,
+	    good >= 3 ? "THE CHIP FOLLOWS" : "the chip is silent", good, rd(uart, U_ERSTAT));
+	if (good >= 3) {
+		return 1;
+	}
+	lineRate(BT_LINE_SLOW);
+	for (unsigned i = 0; i < 3; i++) {
+		if (cmd(0x1009, nullptr, 0, 200, ev, &n) == 0) {
+			b2l_diag_record("B2L BLUETOOTH: it still answers at 115200: the line stays there\n");
+			return 0;
+		}
+	}
+	return -1;
+}
+
 /* The registry entry "bluetooth": who the controller is, for bluetoothd and for MobileBluetooth's attach. Made once;
  * called again it only gives the entry its address and says whether the chip is up. */
 bool
@@ -728,6 +797,47 @@ bt_names_away(uint32_t said)
 	return bt_names >= 2 || (bt_names == 1 && said >= BT_NAMES_TRIES && !b2l_net_car_spoken());
 }
 
+/*
+ * S10 port, round 149: iOS's Low Energy scans go to the chip in its own language (b2l_bt_lescan.h). A command that is
+ * to be rewritten must be whole in the ring first; the others go byte by byte as they always did. Called with bt_lock
+ * held at a packet's first byte; false: not yet. Boot-arg b2l_bt_lescan=0: as before, answered here and never made.
+ */
+static int bt_lescan_on = 1;
+static struct b2l_bt_lescan bt_lescan;
+static bool
+bt_tx_ready(void)
+{
+	static unsigned waited;
+	const uint32_t have = bt_tx_head - bt_tx_tail;
+	if (!bt_lescan_on || bt_tx[bt_tx_tail % BT_TX_RING] != 1) {
+		return true;
+	}
+	uint8_t whole[4 + 255];
+	unsigned len = 4;
+	bool all = have >= len;
+	for (unsigned i = 0; all && i < len; i++) {
+		whole[i] = bt_tx[(bt_tx_tail + i) % BT_TX_RING];
+		if (i == 3) {
+			if (!b2l_bt_lescan_mine(whole[1] | (unsigned)whole[2] << 8)) {
+				waited = 0;
+				return true;
+			}
+			len += whole[3];
+			all = have >= len;
+		}
+	}
+	if (!all) {
+		return ++waited > 100;          /* bluetoothd writes whole packets; one cut for ever is not held for ever */
+	}
+	waited = 0;
+	const unsigned now = b2l_bt_lescan_out(&bt_lescan, whole, len);
+	bt_tx_tail += len - now;                /* never longer than it was: it is put where the old one ends */
+	for (unsigned i = 0; i < now; i++) {
+		bt_tx[(bt_tx_tail + i) % BT_TX_RING] = whole[i];
+	}
+	return true;
+}
+
 void
 B2LBluetooth::h4Serve(void)
 {
@@ -787,6 +897,7 @@ B2LBluetooth::h4Serve(void)
 	unsigned quiet = 0;      /* milliseconds since a byte passed */
 	/* S10 port, round 136 */
 	PE_parse_boot_argn("b2l_bt_iap2", &bt_iap2_on, sizeof(bt_iap2_on));
+	PE_parse_boot_argn("b2l_bt_lescan", &bt_lescan_on, sizeof(bt_lescan_on));
 	PE_parse_boot_argn("b2l_bt_names", &bt_names, sizeof(bt_names));
 	b2l_iap2_begin(&bt_iap2, bt_iap2_say, NULL);
 	uint32_t iap2_said = 0;
@@ -812,6 +923,10 @@ B2LBluetooth::h4Serve(void)
 				    traffic.scanning ? "on" : "off", traffic.reports, traffic.inquiries, traffic.inquiry_results,
 				    traffic.connects, traffic.connected, traffic.failed, traffic.disconnected, traffic.advertises,
 				    traffic.advertising ? "on" : "off");
+				if (bt_lescan.refused) {        /* S10 port, round 149 */
+					b2l_diag_record("B2L BLUETOOTH LE: scans asked %u, begun %u; refusals %u (last %#x)\n",
+					    bt_lescan.asked, bt_lescan.done, bt_lescan.refused, bt_lescan.why);
+				}
 				said = traffic;
 			}
 			/* S10 port, round 136: and iAP2's sums, when a link packet passed since they were last said */
@@ -901,6 +1016,11 @@ B2LBluetooth::h4Serve(void)
 					    " then %#x; iOS's first parameter %#x\n", op, st, c[1] == 0x0e ? "complete" : "status", got - start,
 					    c[1] == 0x0e && c[2] >= 5 ? c[7] : 0xfff, op == vsc_op ? vsc_p0 : 0xfff);
 				}
+				/* S10 port, round 149: the answer to a translated command takes the name iOS asked with */
+				if ((op == (int)B2L_LESCAN_PARAMETERS || op == (int)B2L_LESCAN_ENABLE) &&
+				    start + B2L_LESCAN_ANSWER + (avail - k - 1) <= sizeof(buf)) {
+					got = start + b2l_bt_lescan_in(&bt_lescan, buf + start, got - start, B2L_LESCAN_ANSWER);
+				}
 			}
 		}
 		/* B1L-0279: an event still arriving stays here for the next poll (a 7-byte refusal takes 0.6 ms, the poll is 1 ms),
@@ -927,6 +1047,9 @@ B2LBluetooth::h4Serve(void)
 		/* TX: as much as the FIFO takes now; RTS/CTS by hardware (UMCON AFC). */
 		IOLockLock(bt_lock);
 		while (bt_tx_head != bt_tx_tail && !(rd(uart, U_FSTAT) & UFSTAT_TXFULL)) {
+			if (tx.used == 0 && !bt_tx_ready()) {
+				break;
+			}
 			uint8_t b = bt_tx[bt_tx_tail++ % BT_TX_RING];
 			quiet = 0;
 			if (bt_iap2_on) {       /* S10 port, round 136; round 144: before the byte goes, it may be another */
@@ -961,8 +1084,11 @@ B2LBluetooth::h4Serve(void)
 }
 
 bool
-B2LBluetooth::hciTest(uint32_t rate)
+B2LBluetooth::hciTest(uint32_t rate, bool faster)
 {
+	clockHz = rate;
+	bt_line = BT_LINE_SLOW;
+	lineLost = false;
 	if (muxBoot & (1u << 4)) {
 		wrl("cmu uart_bt mux", cmu, BT_CMU_MUX, muxBoot & ~(1u << 4));
 		for (unsigned i = 0; i < 100 && (rd(cmu, BT_CMU_MUX) & (1u << 7)); i++) {   /* BUSY */
@@ -994,7 +1120,9 @@ B2LBluetooth::hciTest(uint32_t rate)
 	wrl("ucon", uart, U_CON, 0x305);        /* TX/RX level, TX/RX polling mode */
 	wrl("ufcon", uart, U_FCON, 0x7);        /* FIFO on, both reset */
 	IODelay(10);
-	wrl("umcon", uart, U_MCON, 1u << 4);    /* AFC: RTS/CTS by hardware */
+	/* AFC: RTS/CTS by hardware. Round 149: RTS stops the chip at three quarters of the FIFO (bits 5-7 = 2), not when it is
+	 * full: at 921600 baud a pass of 8 ms finds it there, and a byte or two still come after RTS. */
+	wrl("umcon", uart, U_MCON, 1u << 4 | 2u << 5);
 
 	/* Power on as bcm43xx_bt_rfkill_set_power: BT_WAKE high, BT_EN high, 100 ms. */
 	setPinOut("bt_wake", peri0, BT_GPG2, 0, true);
@@ -1028,7 +1156,10 @@ B2LBluetooth::hciTest(uint32_t rate)
 			if (ok && now >= 0 && now != rom) {
 				b2l_diag_record("B2L BLUETOOTH FW: THE FIRMWARE RUNS (subver/rev %#llx -> %#llx)\n", rom, now);
 				if (level >= 4 && setAddress()) {
-					return true;   /* chip stays on, mux stays on OSCCLK: h4Serve() takes over */
+					lineLost = faster && fasterLine() < 0;      /* S10 port, round 149 */
+					if (!lineLost) {
+						return true;   /* chip stays on, mux stays on OSCCLK: h4Serve() takes over */
+					}
 				}
 			} else {
 				b2l_diag_record("B2L BLUETOOTH FW: firmware not confirmed (ok %d, subver/rev %#llx -> %#llx)\n", ok, rom, now);
@@ -1095,7 +1226,12 @@ B2LBluetooth::btThread(void *arg, wait_result_t)
 		b2l_diag_record("B2L BLUETOOTH: start after wifi seed %d (%u ms) + 30 s, bt.hcd state %d (%zu bytes)\n",
 		    b2l_wifi_fw_state, waited, b2l_bt_fw_state, b2l_bt_hcd_len);
 		self->uart = (volatile uint8_t *)ml_io_map(BT_UART_PHYS, 0x1000);
-		running = self->uart && self->hciTest(rate);
+		running = self->uart && self->hciTest(rate, true);
+		if (!running && self->uart && self->lineLost) {         /* S10 port, round 149 */
+			b2l_diag_record("B2L BLUETOOTH: the chip did not follow a faster line: begun again at 115200\n");
+			IOSleep(100);
+			running = self->hciTest(rate, false);
+		}
 	}
 	if (b2l_bt_hcd) {
 		IOFreeData(b2l_bt_hcd, BT_HCD_CAP);

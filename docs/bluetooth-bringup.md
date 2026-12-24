@@ -220,8 +220,58 @@ loses bytes in the middle stays lost.
 Tests: `tests/test_bt_serve.py` compiles the worker itself between a
 pretended UART and a pretended bluetoothd.
 
-Known limit, unchanged: the UART stays at 115200 baud (about 11 KB/s), which
-carries HCI, HID and CarPlay's iAP2 but not music (A2DP needs 30 to 40 KB/s).
-Moving the chip (command 0xfc18) and the port to 921600 needs the phone:
-26 MHz / 28 = 928571, 0.8 % off; and a way back when the chip does not
-follow.
+Known limit until round 149: the UART stayed at 115200 baud (about 11 KB/s),
+which carries HCI, HID and CarPlay's iAP2 but not music (A2DP needs 30 to 40
+KB/s).
+
+## Round 149: no Low Energy scan had ever been made
+
+Boot 157's log of iOS says 317 times that a scan started and 316 times that
+it ended with 0 devices; the worker's own sums say "LE scan asked 0 times,
+devices heard 0", as in every boot since 129. Both are right. An iPhone's
+chip has several receivers, and bluetoothd starts a scan with two commands of
+the maker's, 0xfe37 (one receiver's parameters) and 0xfe29 (which receivers).
+This chip does not know them, and round 128 had the worker answer unknown
+vendor commands with "done", because an empty answer ends bluetoothd. So
+watches, sensors, tags and headphones that show up by themselves could not be
+found; the car uses classic Bluetooth and was not affected.
+
+`b2l_bt_lescan.h` says the two in the standard's words, one for one, so the
+chip's command credits stay right:
+
+| iOS | chip |
+| --- | --- |
+| 0xfe37: address type, policy, PHYs, own flags, receiver, type, interval, window, one more | 0x2041 LE Set Extended Scan Parameters |
+| 0xfe29: on, PHYs, duplicates, own flag, receivers, two more | 0x2042 LE Set Extended Scan Enable |
+
+The answer is the chip's own, under the name iOS asked with: a refusal stays a
+refusal. The S10 has one receiver: of the parameters given since the last scan
+the ones that listen for the greatest part of the time are kept.
+
+The LE event mask (0x2001) gets one more bit. Apple's leaves out the extended
+advertising report, because an iPhone's chip gives it in a form of its own
+(0xfd23 asks for it, this chip refuses); without the bit the chip would hear
+and say nothing. bluetoothd reads the standard report field by field as the
+specification has it.
+
+The filters of the 0xfce9 family stay refused, as before: bluetoothd filters
+the reports itself. Boot-arg `b2l_bt_lescan=0` goes back to the old answers.
+
+To read at the next boot: "LE scan asked N times (now on), devices heard N",
+and "B2L BLUETOOTH LE" only if the chip refused a scan.
+Tests: `tests/test_bt_lescan.py`, and `tests/test_bt_serve.py` for the ring.
+
+### The line at 921600 baud
+
+Once the chip runs its firmware and has its address, the driver asks it for
+921600 baud (Broadcom's 0xfc18), moves the UART (26 MHz / 28 = 928571, 0.8 %
+off) and wants three good answers at the new rate. If the chip refuses, or
+stays where it was, the line goes on at 115200. If it answers at neither, it
+is switched off and begun again without this step. RTS now stops the chip at
+three quarters of the FIFO instead of when it is full: at this rate a pass of
+8 ms finds it there, and a byte or two still come after RTS. bluetoothd's own
+request for a rate is held to the one in force. `b2l_bt_speed=115200` leaves
+the line as it was.
+
+To read: "the line at 921600 baud ...: THE CHIP FOLLOWS". To try: music on
+Bluetooth headphones, never heard until now. Test: `tests/test_bt_speed.py`.

@@ -130,6 +130,8 @@ python3 tests/test_speaker_sound.py
 python3 tests/test_audio_two_speakers.py
 python3 tests/test_ubo_compact.py
 python3 tests/test_bt_traffic.py
+python3 tests/test_bt_lescan.py
+python3 tests/test_bt_speed.py
 python3 tests/test_bt_links.py
 python3 tests/test_iap2_trace.py
 python3 tests/test_miss.py

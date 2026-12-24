@@ -8,6 +8,10 @@ where the 1 ms polls cut them. Checked: every byte arrives once and in order; wh
 the kernel no mbuf, nothing is lost and the UART is not read until the bytes are taken (RTS holds the chip); a
 bluetoothd that ends and comes back while a data packet is arriving gets its first byte at the start of a packet, and
 an event cut in two comes to it whole.
+
+Round 149: and the other way. iOS's commands go to the chip a byte at a time; its Low Energy scans are rewritten in the
+ring (b2l_bt_lescan.h) also across the ring's end and when a command comes in two writes, the others pass untouched,
+and the chip's answers come back under iOS's names between other events.
 """
 import os
 import pathlib
@@ -19,7 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CORE = ROOT / 'xnu-overlay/iokit/Kernel/arm'
 driver = (CORE / 'B2LBluetooth.cpp').read_text(encoding='utf-8')
 parser = driver[driver.index('struct bt_h4 {'):driver.index('/* Broadcom Write_BD_ADDR (0xfc01')]
-worker = driver[driver.index("/* S10 port, round 136: the links' lives"):driver.index('bool\nB2LBluetooth::hciTest(uint32_t rate)')]
+worker = driver[driver.index("/* S10 port, round 136: the links' lives"):driver.index('bool\nB2LBluetooth::hciTest(uint32_t rate, bool faster)')]
 
 BEFORE = r'''
 #include <cassert>
@@ -31,6 +35,7 @@ BEFORE = r'''
 #include <cstring>
 #include "b2l_bt_traffic.h"
 #include "b2l_bt_links.h"
+#include "b2l_bt_lescan.h"
 #include "b2l_iap2_trace.h"
 #undef ENOBUFS
 #undef ENOMEM
@@ -98,7 +103,13 @@ static uint32_t rd(volatile uint8_t *, unsigned off)
 	assert(off == U_RXH && fifo_at < wire_at);
 	return wire[fifo_at++];
 }
-static void wr(volatile uint8_t *, unsigned, uint32_t) { assert(!"nothing is sent here"); }
+static uint8_t sent_[4096];
+static unsigned sent_len, scan_mode;
+static void wr(volatile uint8_t *, unsigned off, uint32_t b)
+{
+	assert(scan_mode && off == U_TXH && b < 256 && sent_len < sizeof(sent_));
+	sent_[sent_len++] = (uint8_t)b;
+}
 
 /* bluetoothd, twice */
 static uint8_t got_[3][1 << 16];
@@ -155,8 +166,39 @@ static void done(void)
 	printf("%u bytes, %u refusals, the second bluetoothd from byte %u: ", wire_len, refusals, from);
 }
 static unsigned waited, before;
+/* round 149: what iOS writes, what the chip must get and answer, what iOS must hear */
+static void write_(const uint8_t *q, unsigned n) { for (unsigned i = 0; i < n; i++) bt_tx[bt_tx_head++ % BT_TX_RING] = q[i]; }
+static const uint8_t mask_[] = { 1, 1, 0x20, 8, 0xff, 0xaf, 1, 0xfe, 0xc7, 0xff, 0xff, 0xff }, other[] = { 1, 3, 0x0c, 0 },
+	set_[] = { 1, 0x37, 0xfe, 12, 1, 0, 1, 1, 1, 1, 64, 0, 48, 0, 0x1e, 0 }, on_[] = { 1, 0x29, 0xfe, 9, 1, 1, 1, 0, 1, 0, 0, 0, 0 };
+static const uint8_t chip_gets[] = { 1, 1, 0x20, 8, 0xff, 0xbf, 1, 0xfe, 0xc7, 0xff, 0xff, 0xff, 1, 3, 0x0c, 0,
+	1, 0x41, 0x20, 8, 1, 0, 1, 1, 64, 0, 48, 0, 1, 0x42, 0x20, 6, 1, 1, 0, 0, 0, 0 };
+static const uint8_t chip_says[] = { 4, 0x0e, 4, 1, 1, 0x20, 0, 4, 0x0e, 4, 1, 3, 0x0c, 0, 4, 0x0e, 4, 1, 0x41, 0x20, 0,
+	4, 0x3e, 3, 0x0d, 1, 9, 4, 0x0e, 4, 1, 0x42, 0x20, 0, 4, 0x3e, 3, 0x0d, 1, 7 };
+static const uint8_t ios_hears[] = { 4, 0x0e, 4, 1, 1, 0x20, 0, 4, 0x0e, 4, 1, 3, 0x0c, 0,
+	4, 0x0e, 13, 1, 0x37, 0xfe, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0x3e, 3, 0x0d, 1, 9,
+	4, 0x0e, 13, 1, 0x29, 0xfe, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0x3e, 3, 0x0d, 1, 7 };
+static void scan_pass(void)
+{
+	wire_at = wire_len;
+	if (pass_ == 3) { write_(mask_, sizeof(mask_)); write_(other, sizeof(other)); write_(set_, 2); }
+	if (pass_ == 9) { assert(sent_len == 16); write_(set_ + 2, sizeof(set_) - 2); write_(on_, 7); }  /* the rest of it */
+	if (pass_ == 15) { assert(sent_len == 28); write_(on_ + 7, sizeof(on_) - 7); }
+	if (pass_ == 20) {
+		assert(sent_len == sizeof(chip_gets) && !memcmp(sent_, chip_gets, sent_len));
+		memcpy(wire, chip_says, sizeof(chip_says));
+		wire_len = sizeof(chip_says);
+	}
+	if (pass_ == 30) {
+		assert(got_len[1] == sizeof(ios_hears) && !memcmp(got_[1], ios_hears, got_len[1]));
+		assert(bt_lescan.asked == 1 && bt_lescan.done == 1 && !bt_lescan.refused);
+		write_(set_, 9);                /* a command never finished: held, and at last let go */
+	}
+	if (pass_ == 100) assert(sent_len == sizeof(chip_gets));
+	if (pass_ == 160) { assert(sent_len == sizeof(chip_gets) + 9); puts("ok"); exit(0); }
+}
 static void IOSleep(unsigned ms)
 {
+	if (scan_mode) { now_ns += ms * 1000000ull; pass_++; scan_pass(); return; }
 	now_ns += ms * 1000000ull;
 	pass_++;
 	/* RTS: the FIFO takes what it has room for */
@@ -189,6 +231,14 @@ static void IOSleep(unsigned ms)
 int main(int argc, char **)
 {
 	cut_event = argc > 1;
+	if (argc > 2) {         /* round 149: the ring's end falls inside a command */
+		scan_mode = 1;
+		bt_tx_head = bt_tx_tail = BT_TX_RING - 19;
+		bt_unit = 1;
+		static uint8_t there[1];
+		B2LBluetooth c = { there };
+		c.h4Serve();
+	}
 	for (unsigned i = 0; i < 60; i++) {
 		packet(2, 339 + i);             /* data of many polls' length */
 		packet(4, 20 + 3 * i);          /* an event, often cut by a poll */
@@ -210,7 +260,7 @@ with tempfile.TemporaryDirectory(prefix='b2l-bt-serve-') as temporary:
     subprocess.run(shlex.split(os.environ.get('CXX', 'clang++')) +
                    ['-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
                     '-I', str(CORE), '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
-    for arguments, what in (([], 'a data packet'), (['event'], 'an event')):
+    for arguments, what in (([], 'a data packet'), (['event'], 'an event'), (['scan', '1'], 'iOS scans and nothing else')):
         run = subprocess.run([str(binary)] + arguments, capture_output=True, text=True)
         assert run.returncode == 0 and run.stdout.rstrip().endswith('ok'), run.stdout + run.stderr
         print('Bluetooth worker, bluetoothd back while', what, 'arrives:', run.stdout.rstrip())
