@@ -170,12 +170,12 @@ int main(void) {
 		assert(c->_telephotoDisplayZoomFactor == 1 && c->_backTelephotoFocalLengthDisplayValue == 0);
 		assert(c->__backTripleCameraPhotoModeMaximumZoomFactor == 1 && c->__backWideDualPhotoModeMaximumZoomFactor == 7);
 		assert(c->_backCameraSupported == TOLD && c->_frontCameraSupported == TOLD && c->_backSuperWideSupported == TOLD);
-		assert(c->_zoomPlatterSupported == TOLD && c->_longPressVideoCaptureFromPhotoModeSupported == !TOLD);
+		assert(c->_zoomPlatterSupported == TOLD && c->_longPressVideoCaptureFromPhotoModeSupported);   /* Video is there (round 149): left as Apple has it */
 		assert(c->_superWideDisplayZoomFactor == (TOLD ? 0.5 : 0) && c->_wideDisplayZoomFactor == (TOLD ? 1 : 0));
 		assert(c->__backWideDualCameraSwitchOverZoomFactor == (TOLD ? 2 : 0) && c->__backPhotoModeMaximumZoomFactor == (TOLD ? 5 : 1));
 		assert(c->_backWideFocalLengthDisplayValue == (TOLD ? 26 : 0) && [c zoomControlSupported] == (TOLD ? YES : NO));
 		assert([c isSupportedMode:0 withDevice:2] == (TOLD ? YES : NO) && ![c isSupportedMode:0 withDevice:3]);
-		assert(![c isSupportedMode:1 withDevice:2] && [c isSupportedMode:4 withDevice:2] == (TOLD ? YES : NO));
+		assert([c isSupportedMode:1 withDevice:2] == (TOLD ? YES : NO) && [c isSupportedMode:4 withDevice:2] == (TOLD ? YES : NO));
 		puts("camera ok");
 	}
 	return 0;
