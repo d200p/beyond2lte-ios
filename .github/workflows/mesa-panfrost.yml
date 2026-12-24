@@ -36,7 +36,7 @@ jobs:
         part: [library, check]
     name: ${{ matrix.part }}
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    timeout-minutes: 60
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Fetch Mesa

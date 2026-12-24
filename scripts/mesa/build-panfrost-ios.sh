@@ -216,9 +216,9 @@ EOF
   "$build/host/$check" 2>&1 | tee "$build/pass-check.log" | tail -200
   # patch_bi_ra.py: both ways, after every round and then the code; with the whole register file, and with a small one.
   for small in "" spill; do
-    BIFROST_MESA_DEBUG=$small "$build/host/$check" registers 2>&1 | tee -a "$build/pass-check.log" | tail -60
+    BIFROST_MESA_DEBUG=$small "$build/host/$check" registers 2>&1 | tee -a "$build/pass-check.log"
   done
-  NIR_DEBUG=novalidate "$build/host/$check" registers-large 2>&1 | tee -a "$build/pass-check.log" | tail -60
+  NIR_DEBUG=novalidate "$build/host/$check" registers-large 2>&1 | tee -a "$build/pass-check.log"
   # Round 146: small shaders of our own through the AIR frontend, run by NIR's constant folding (air2nir --eval).
   # Said and not judged: this clang's bitcode is not the Metal compiler's, and the reader was made for that one.
   air=src/compiler/air/air2nir

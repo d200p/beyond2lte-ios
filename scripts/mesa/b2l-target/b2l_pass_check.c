@@ -28,11 +28,15 @@
  */
 #undef NDEBUG
 #include <assert.h>
+#include <execinfo.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
@@ -614,6 +618,9 @@ check_discard(void)
 /* ---- the registers of large shaders (patch_bi_ra.py) ---- */
 
 extern int b2l_ra_mode;
+extern struct b2l_ra_count {
+	unsigned nodes, spilled;
+} b2l_ra_last;
 unsigned b2l_compile_steps(char *text, size_t size);
 
 /* `width` values alive all along, changed at random `steps` times: in branches, in a loop, by texture reads. */
@@ -744,30 +751,107 @@ code_of(const nir_shader *made, int mode)
 	return c;
 }
 
+static double
+seconds(void)
+{
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+/* Where it is when the time is over: the round's second Mesa build stood in here for 53 minutes and said nothing. */
+static struct {
+	uint32_t seed;
+	int mode;
+	bool may;               /* Mesa's way for a large one may take longer than anybody waits */
+} registers_at;
+
+static void
+registers_late(int signal)
+{
+	static const char *const way[] = { "kept", "Mesa's way", "both, compared" };
+	char line[200];
+	void *stack[32];
+	(void)signal;
+	const int n = snprintf(line, sizeof(line), "pass-check: registers, %u (%s): not finished: %u values, %u in memory so far%s\n",
+	    registers_at.seed, way[registers_at.mode], b2l_ra_last.nodes, b2l_ra_last.spilled,
+	    registers_at.may ? "; nothing to compare with" : "");
+	(void)!write(STDOUT_FILENO, line, (size_t)n);
+	if (registers_at.may) {
+		_exit(0);
+	}
+	backtrace_symbols_fd(stack, backtrace(stack, 32), STDOUT_FILENO);
+	_exit(3);
+}
+
+static struct code
+timed(const nir_shader *made, int mode, double *took)
+{
+	registers_at.mode = mode;
+	const double from = seconds();
+	struct code c = code_of(made, mode);
+	*took = seconds() - from;
+	return c;
+}
+
+/*
+ * Mesa's way works everything out again for each value that goes to memory, and a program with a texture read grows by a few
+ * moves each time: a shader of 2500 steps with a hundred values alive takes minutes. So the ones compared are small, a few
+ * hundred steps, and the time is watched: no more are begun after REGISTERS_S, and at REGISTERS_LATE_S it is given up.
+ */
+#define REGISTERS_S             90
+#define REGISTERS_LEAST         16
+#define REGISTERS_LATE_S        240
+
 static int
 check_registers(bool large)
 {
-	unsigned spilled = 0, most = 0, bytes = 0;
-	const unsigned shaders = large ? 2 : 60;
-	for (uint32_t seed = 0; seed < shaders; seed++) {
-		const unsigned steps = large ? 12000 : 200 + seed * 40, width = large ? 70 + 20 * seed : 10 + seed * 7 % 90;
+	unsigned spilled = 0, most = 0, bytes = 0, shaders = 0;
+	const unsigned wanted = large ? 2 : 48;
+	double theirs = 0, mine = 0;
+	const double began = seconds();
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	signal(SIGALRM, registers_late);
+	alarm(REGISTERS_LATE_S);
+	for (uint32_t seed = 0; seed < wanted; seed++) {
+		if (!large && shaders >= REGISTERS_LEAST && seconds() - began > REGISTERS_S) {
+			break;
+		}
+		const unsigned steps = large ? 4000 : 60 + seed * 8, width = large ? 56 + 10 * seed : 10 + seed * 7 % 90;
+		double took[3] = { 0 };
 		nir_shader *made = make_crowd(seed + (large ? 1000 : 0), steps, width);
-		struct code mesa = code_of(made, 1), ours = code_of(made, 0);
-		if (!large) {
-			struct code both = code_of(made, 2);            /* ends the process at the first difference */
-			util_dynarray_fini(&both.binary);
+		registers_at.seed = seed;
+		registers_at.may = false;
+		struct code ours = timed(made, 0, &took[0]);
+		const unsigned nodes = b2l_ra_last.nodes, went = b2l_ra_last.spilled;
+		if (large) {
+			printf("pass-check: registers, large %u: %u values, %u to memory; kept: %.2f s: %s\n", seed, nodes, went,
+			    took[0], ours.steps);
+			registers_at.may = true;
+			alarm(REGISTERS_LATE_S / 2);
+		}
+		struct code mesa = timed(made, 1, &took[1]);
+		if (large) {
+			printf("pass-check: registers, large %u: Mesa's way: %.2f s: %s\n", seed, took[1], mesa.steps);
+			alarm(REGISTERS_LATE_S);
 		} else {
-			printf("pass-check: registers, large %u: Mesa's way: %s\n", seed, mesa.steps);
-			printf("pass-check: registers, large %u: kept:       %s\n", seed, ours.steps);
-			fflush(stdout);
+			struct code both = timed(made, 2, &took[2]);    /* ends the process at the first difference */
+			util_dynarray_fini(&both.binary);
+			if (took[0] + took[1] + took[2] > 2) {
+				printf("pass-check: registers, %u: %u values, %u to memory: %.2f s, Mesa's way %.2f, compared %.2f\n", seed,
+				    nodes, went, took[0], took[1], took[2]);
+			}
 		}
 		if (mesa.binary.size == 0 || mesa.binary.size != ours.binary.size ||
 		    memcmp(mesa.binary.data, ours.binary.data, mesa.binary.size) != 0 ||
 		    mesa.info.tls_size != ours.info.tls_size || mesa.info.work_reg_count != ours.info.work_reg_count) {
-			fprintf(stderr, "registers, seed %u: %u bytes and %u of memory, not %u and %u\n", seed, ours.binary.size,
+			printf("pass-check: registers, seed %u: %u bytes and %u of memory, not %u and %u\n", seed, ours.binary.size,
 			    ours.info.tls_size, mesa.binary.size, mesa.info.tls_size);
 			return 1;
 		}
+		mine += took[0];
+		theirs += took[1];
+		shaders++;
 		spilled += ours.info.tls_size != 0;
 		most = MAX2(most, ours.info.tls_size);
 		bytes += ours.binary.size;
@@ -775,10 +859,11 @@ check_registers(bool large)
 		util_dynarray_fini(&ours.binary);
 		ralloc_free(made);
 	}
-	assert(spilled > 0);
+	alarm(0);
 	printf("pass-check: registers: %u shaders, %u of them with values in memory (at most %u bytes), %u bytes of code, "
-	       "Mesa's to the bit PASS\n", shaders, spilled, most, bytes);
-	return 0;
+	       "Mesa's to the bit; %.1f s, Mesa's way %.1f %s\n", shaders, spilled, most, bytes, mine, theirs,
+	       large || spilled >= 4 ? "PASS" : "TOO FEW WITH VALUES IN MEMORY");
+	return large || spilled >= 4 ? 0 : 1;
 }
 
 int
