@@ -57,6 +57,7 @@
 #include "b2l_scan_result_time.h"
 #include "b2l_wifi_signal.h"
 errno_t hakios_apple80211_ioctl(u_long command, void *data);
+extern char b2l_wifi_country[3];        /* b2l_wifi_sta.c */
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
@@ -438,6 +439,8 @@ get(struct apple80211req *request)
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
+	case 51:                                /* round 148: the country the radio runs with, two letters and a zero */
+		return b2l_wifi_country[0] == 0 ? ENXIO : give(request, b2l_wifi_country, sizeof(b2l_wifi_country));
 	case 106: {                             /* B1L-0162 (ios-pipa 0132): the range a signal is put in, dBm */
 		struct {
 			uint32_t version;
@@ -696,6 +699,24 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 51: {                              /* round 148: the country iOS found out it is in (boot 156: refused, and
+		                                 * wifid came back with it every few seconds for all the time the phone was on) */
+		struct {
+			uint32_t version;
+			char country[4];
+		} asked;
+		int error;
+
+		if (request->req_len < sizeof(asked) || (error = copyin(request->req_data, &asked, sizeof(asked))) != 0) {
+			return request->req_len < sizeof(asked) ? EINVAL : error;
+		}
+		/* The radio has one country, set with its regulatory table when it starts. That one asked for is done; any
+		 * other is refused as before: nothing here changes the firmware's rules while it serves a network. */
+		const bool same = b2l_wifi_country[0] != 0 && asked.country[0] == b2l_wifi_country[0] &&
+		    asked.country[1] == b2l_wifi_country[1];
+		snprintf(said, said_size, " (country: %s)", same ? "the radio's" : "another one than the radio's");
+		return same ? 0 : EOPNOTSUPP;
+	}
 	case 564:                               /* B1L-0209: APPLE80211_IOC_FILTER_MONITOR_EVENTS. Refused, wifid's */
 		return 0;                       /* WiFiDeviceScheduleWithQueue stops before its configd store: no IPv4 seen, "not routable" */
 	default:

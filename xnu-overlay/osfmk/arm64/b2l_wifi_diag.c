@@ -219,6 +219,7 @@ extern int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_
     unsigned *pass_len, unsigned *flags);
 extern int b2l_wifi_sta_pending(void);
 extern void b2l_wifi_sta_done(int error);
+extern void b2l_wifi_sta_country(const char country[2]);
 extern void b2l_wifi_sta_heard_reset(void);
 extern void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel,
     int rssi, unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len);
@@ -1732,6 +1733,7 @@ wifi_host_clm(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
     wlog("mode 19: country now (status %d, %u bytes): %s\n", status, bytes,
         status || bytes < 12 ? "not given" : null_country ? "still #n" : italy ? "IT" :
         "a country of the CLM's (the NVRAM's ccode)");
+    if (italy) b2l_wifi_sta_country("IT");
     /*
      * Boot 82: with the CLM the firmware took the NVRAM's ccode=GB (rev 0),
      * Samsung's default for the European board; Android sets the country of
@@ -1774,6 +1776,7 @@ wifi_host_clm(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
             }
             abbrev[4] = ccode[4] = 0;
             wlog("mode 19: country after the setting: %s rev %d, ccode %s\n", abbrev, (int)wifi_le32(answer + 4), ccode);
+            b2l_wifi_sta_country(abbrev);
         } else {
             wlog("mode 19: country after the setting (status %d, %u bytes): not given\n", status, bytes);
         }

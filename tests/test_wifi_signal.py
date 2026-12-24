@@ -115,3 +115,14 @@ quality = net[net.index('\nb2l_net_quality('):]
 quality = quality[:quality.index('\n}\n')]
 assert 'ifnet_set_link_quality(' in quality and 'lck_mtx' not in quality and 'THRESH_ABORT' not in quality and 'THRESH_BAD' not in quality
 print('the signal: from the radio by the station side to iOS, no lock held PASS')
+
+# round 148: the country. What the firmware answered is told to iOS, never what was asked of it; iOS setting the same one is
+# done, another one is refused as before
+assert radio.count('b2l_wifi_sta_country(') == 3 and 'if (italy) b2l_wifi_sta_country("IT");' in radio
+after = radio[radio.index('country after the setting: %s rev'):]
+assert after.index('b2l_wifi_sta_country(abbrev);') < after.index('} else {')
+asked = listener[listener.index('\nset(const struct apple80211req'):]
+asked = asked[:asked.index('\n}\n')]
+assert 'return same ? 0 : EOPNOTSUPP;' in asked and 'b2l_wifi_country[0] != 0 &&' in asked
+assert 'b2l_wifi_country[0] == 0 ? ENXIO : give(request, b2l_wifi_country, sizeof(b2l_wifi_country))' in listener
+print('the country: the radio\'s own PASS')

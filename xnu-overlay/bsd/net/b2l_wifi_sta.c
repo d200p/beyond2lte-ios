@@ -41,6 +41,8 @@ void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigne
 void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi);
 void b2l_wifi_sta_left(int error);
 void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames);
+void b2l_wifi_sta_country(const char country[2]);
+extern char b2l_wifi_country[3];
 /* round 134: a scan's channels and time, what came of them, and a join of ours that lets iOS go first */
 unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms);
 int b2l_wifi_sta_scan_planned(unsigned chanspecs, int refused, unsigned networks);
@@ -912,6 +914,18 @@ b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned 
 		quality = b2l_wifi_signal_quality(rssi, quality);
 		b2l_net_quality(quality);
 		hakios_apple80211_signal(&now);
+	}
+}
+
+/* Round 148: the country the radio's firmware says it runs with, for iOS (b2l_hakios_apple80211.c). */
+char b2l_wifi_country[3];
+
+void
+b2l_wifi_sta_country(const char country[2])
+{
+	if (country[0] >= 'A' && country[0] <= 'Z' && country[1] >= 'A' && country[1] <= 'Z') {
+		b2l_wifi_country[0] = country[0];
+		b2l_wifi_country[1] = country[1];
 	}
 }
 

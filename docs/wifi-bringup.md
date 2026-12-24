@@ -2041,3 +2041,12 @@ background may use the network, counted the Wi-Fi as no network: in boot 147 one
 under 20 is never given: XNU takes it as the order to close the interface's connections. `b2l_wifi_lqm=0`: never told.
 In the log: "B2L NET: en0's quality for iOS's scheduler".
 Not seen on the phone yet. If iOS drops a good network now and did not before, this is the first thing to turn off.
+
+### Round 148: the country, told
+
+wifid found out by the position that the phone is in Italy and set the radio to
+it (`COUNTRY_CODE`, 51); refused, it tried again nine times every two minutes for
+as long as the phone was on (boot 156). Our radio is set to `IT` when it starts.
+Now what its firmware answered is what iOS reads, and setting that same country
+is done. Another country is refused as before: changing the firmware's rules
+while it serves a network has not been tried.
