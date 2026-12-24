@@ -141,6 +141,16 @@ def main():
     assert codes.index('CFSTR("EnableGPUAcceleratedTransfer"), kCFBooleanFalse') < codes.index("objc_setAssociatedObject") < \
         codes.index("o_codes(self, _cmd, sample, input);")
     assert "if (asked != 0) {\n\t\t\tcodes_attach();" in transfer
+    # the reader of codes: its entry is known word for word, given back as it was, and gone on after; 3 becomes 2, a lower one stays
+    words = re.search(r"reader_words\[4\] = \{ (.*?) \}", transfer)[1].split(", ")
+    assert words == ["0xd503237f", "0xd10183ff", "0xa9025ff8", "0xa90357f6"]
+    assert r'" pacibsp\n sub sp, sp, #0x60\n stp x24, x23, [sp, #0x20]\n stp x22, x21, [sp, #0x30]\n"' in transfer
+    attach = transfer[transfer.index("\nreader_attach(void)"):transfer.index("\ncodes_attach(void)")]
+    assert attach.index("memcmp((const void *)at, reader_words") < attach.index("VM_PROT_WRITE") < \
+        attach.index("b2l_reader_resume = at + sizeof(jump);") < attach.index("memcpy((void *)at, &jump")
+    reader = transfer[transfer.index("\nw_make_reader(CFDictionaryRef"):transfer.index("\nreader_attach(void)")]
+    assert "two = 0x20000;" in reader and "if (was == NULL || asked_for >= 0x30000) {" in reader
+    assert reader.count("CFRelease(") == 2 and "CFDictionaryCreateMutableCopy(" in reader
     # the scaler's limits: 0 x 0 without a scaler, what the core does taken instead, any other answer passed on
     assert '"FigM2MController", "maxUpscale", false, 2, \'{\'' in shim and '"FigM2MController", "maxDownscale", false, 2, \'{\'' in shim
     most = int(re.search(r"#define SCALE_MOST\s+(\d+)", shim)[1])

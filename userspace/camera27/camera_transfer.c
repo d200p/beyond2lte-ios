@@ -21,12 +21,19 @@
  * did it with its Metal program for everything: 35 to 41 ms of the GPU in one piece (boot 156), and the viewfinder, the zoom
  * wheel and every swipe stood still for three refreshes each time. The session is told not to use the GPU, the way
  * VideoToolbox itself tells it for its software decoders; the processor copies the lines.
+ *
+ * And no code was ever found in them: 244 pictures looked at in boot 156, 244 errors ("None allowed compute device types").
+ * The Camera asks Quagga, iOS's reader of codes, for its algorithm 3, which looks for the codes with a neural network and by
+ * default on the neural engine or the GPU only. Algorithm 2 (iOS's of some years ago, still whole in the library) finds and
+ * reads them without any network, on the processor. In this process whoever asks for 3 gets 2: cam_codes=0 leaves it alone.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
 #include <CoreVideo/CoreVideo.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -314,6 +321,81 @@ w_codes(id self, SEL _cmd, void *sample, id input)
 	o_codes(self, _cmd, sample, input);
 }
 
+/* MRCDecoderCreateWithOptions: pacibsp; sub sp, sp, #0x60; stp x24, x23, [sp, #0x20]; stp x22, x21, [sp, #0x30] */
+static const uint32_t reader_words[4] = { 0xd503237f, 0xd10183ff, 0xa9025ff8, 0xa90357f6 };
+uint64_t b2l_reader_resume;
+
+__attribute__((naked)) static void *
+make_reader(CFDictionaryRef options __attribute__((unused)))
+{
+	__asm__(" pacibsp\n sub sp, sp, #0x60\n stp x24, x23, [sp, #0x20]\n stp x22, x21, [sp, #0x30]\n"
+	    " adrp x16, _b2l_reader_resume@PAGE\n ldr x16, [x16, _b2l_reader_resume@PAGEOFF]\n br x16\n");
+}
+
+#define ALGORITHM       CFSTR("MRCDecoderOptionAlgorithmVersion")
+
+static void *
+w_make_reader(CFDictionaryRef options)
+{
+	static const int64_t two = 0x20000;     /* major << 16 | minor */
+	static atomic_uint times;
+	CFMutableDictionaryRef mine = options != NULL ? CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, options) :
+	    CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &two), was;
+	int64_t asked_for = 0;
+	void *reader;
+
+	if (mine == NULL || number == NULL) {
+		reader = make_reader(options);
+	} else {
+		was = CFDictionaryGetValue(mine, ALGORITHM);
+		if (was != NULL && CFGetTypeID(was) == CFNumberGetTypeID()) {
+			(void)CFNumberGetValue(was, kCFNumberSInt64Type, &asked_for);
+		}
+		if (was == NULL || asked_for >= 0x30000) {
+			CFDictionarySetValue(mine, ALGORITHM, number);
+		}
+		reader = make_reader(mine);
+	}
+	if (atomic_fetch_add(&times, 1) < 6) {
+		say("B2L codes: a reader of codes, algorithm %d.%d asked for, %s (%s)", (int)(asked_for >> 16), (int)(asked_for & 0xffff),
+		    asked_for >= 0x30000 || asked_for == 0 ? "2.0 given: no neural network" : "given", reader != NULL ? "made" : "NOT made");
+	}
+	if (number != NULL) {
+		CFRelease(number);
+	}
+	if (mine != NULL) {
+		CFRelease(mine);
+	}
+	return reader;
+}
+
+static void
+reader_attach(void)
+{
+	struct { uint32_t ldr, br; uint64_t to; } jump = { 0x58000050, 0xd61f0200, (uint64_t)w_make_reader };
+	void *quagga = dlopen("/System/Library/PrivateFrameworks/Quagga.framework/Quagga", RTLD_LAZY);
+	const vm_address_t at = quagga == NULL ? 0 :
+	    (vm_address_t)dlsym(quagga, "MRCDecoderCreateWithOptions") & 0x0000007fffffffffULL;
+	const vm_address_t page = at & ~(vm_address_t)(vm_page_size - 1);
+	kern_return_t kr;
+
+	if (scion_boot_arg_number("cam_codes", 1) == 0) {
+		say("B2L codes: left to iOS (cam_codes=0)");
+	} else if (at == 0 || memcmp((const void *)at, reader_words, sizeof(reader_words)) != 0 ||
+	    at + sizeof(jump) > page + vm_page_size) {
+		say("B2L codes: Quagga is not 24B156's: left alone");
+	} else if ((kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) != KERN_SUCCESS) {
+		say("B2L codes: Quagga cannot be written (%d)", kr);
+	} else {
+		b2l_reader_resume = at + sizeof(jump);
+		memcpy((void *)at, &jump, sizeof(jump));
+		(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+		sys_icache_invalidate((void *)at, sizeof(jump));
+	}
+}
+
 static void
 codes_attach(void)
 {
@@ -365,6 +447,7 @@ scioncam_transfer(void)
 		}
 		if (asked != 0) {
 			codes_attach();
+			reader_attach();
 		}
 	}
 	pthread_mutex_unlock(&lock);

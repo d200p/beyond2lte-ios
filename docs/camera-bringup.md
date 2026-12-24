@@ -165,6 +165,7 @@ The step goes after the sensor hub's and before the image is padded.
 | `b2l_camera_black=` | the black level, 64 by itself |
 | `b2l_cam_ios=0` | as before: neither camera nor flashlight for iOS |
 | `cam_transfer=` | the viewfinder's transfers: 2 made by the processor (by itself), 1 iOS's first and looked at, 0 left to iOS; the cut-outs for the search of codes stay off the GPU with 1 and 2 |
+| `cam_codes=` | the reader of QR codes: 1 its algorithm 2, on the processor (by itself), 0 iOS's choice, a neural network |
 | `cam_scale=0` | a photograph's cutting and scaling left to VideoToolbox, which cannot do it: no photographs |
 | `b2l_metal_apps=-cameracaptured` | cameracaptured without the Metal device, as before: no viewfinder |
 | `cam_early=1` | the library reads the camera as soon as cameracaptured starts, as before this round |
@@ -341,3 +342,16 @@ out, and the corners stayed as dark as the lens leaves them.
 
 A photograph is still made of 2016x1512 sites: the sensors are read two by two.
 Their whole 12 megapixels need another mode, which has not been tried.
+
+## Round 148: QR codes
+
+The Camera looked for codes all the time and never found one: in boot 156, 244
+pictures and 244 times `None allowed compute device types`. The Camera's
+`BarcodeScanner` asks Quagga, iOS's reader of codes, for its algorithm 3.0. That
+one finds the codes with a neural network and by itself allows only the neural
+engine and the GPU; here cameracaptured has neither for it. Below 3.0 the same
+library uses no network at all and does everything on the processor. In
+cameracaptured `MRCDecoderCreateWithOptions` now gives 2.0 to whoever asks for
+3.0 or more (`camera_transfer.c`). To be seen on the phone: the log's
+`B2L codes: a reader of codes, algorithm 3.0 asked for, 2.0 given`, no more
+`MRCErrorDomain`, and the yellow frame with the link when a code is shown.
