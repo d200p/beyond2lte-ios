@@ -99,6 +99,7 @@ python3 tests/test_bt_slot.py
 python3 tests/test_bt_site.py
 python3 tests/test_bt_h4.py
 python3 tests/test_vtenc.py
+python3 tests/test_vtenc_car.py
 python3 tests/test_h264_check.py
 python3 tests/test_hid_report.py
 python3 tests/test_kbd_library.py
@@ -183,6 +184,8 @@ python3 tests/test_gnss_service.py
 python3 tests/test_camera_model.py
 python3 tests/test_camera_slot.py
 python3 tests/test_camera_isp.py
+python3 tests/test_camera_af.py
+python3 tests/test_camera_ae.py
 python3 tests/test_metal_objects.py
 python3 tests/test_metal_wait.py
 python3 tests/test_shared_buffer.py
