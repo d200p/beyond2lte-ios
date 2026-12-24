@@ -32,6 +32,8 @@ SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-sta
           "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting", "slack", "fast-beat",
           "round", "base-on", "base-other", "base-fails"]
 MUTANTS = [
+    ("a bus faster than its chips", "whole", "\twhile (now_ns() < until) {\n", "\twhile (now_ns() < until && ns > 1000) {\n"),
+    ("a sleep for every rest of a bus", "whole", "\tconst uint64_t until = now_ns() + ns;\n", "\tconst uint64_t until = 0;\n\n\tdelay((int)(ns / 1000 + 1));\n"),
     ("sensors while iOS starts", "whole", "if (now_ns() - made_at < START_AFTER_MS * NSEC_PER_MSEC) {", "if (now_ns() - made_at < 0 * START_AFTER_MS) {"),
     ("a frame not taken out of the caches", "whole", "\tb2l_mfc_out(frame, B2L_CAM_FRAME(s));", "\t//"),
     ("a new exposure said too early", "whole", "h.exposure_lines = e.lines;", "h.exposure_lines = cam.exposures.q[cam.exposures.count - 1].lines + 0 * e.lines;"),

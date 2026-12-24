@@ -31,7 +31,8 @@ static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *at) { *at = now + (uint64_t)n * scale; }
 static bool phone_going_off;
 static uint64_t off_at; static void (*goes_off)(void);  /* another processor begins to switch the phone off then */
-static void delay(int us) { CHECK(us >= 0 && us <= 1000, "awake for %d us at a time", us); passes((uint64_t)us * 1000); }
+/* XNU's puts the thread to sleep where the processor's idle latency is not known: a microsecond was eighteen on the phone */
+static void delay(int us) { CHECK(us >= 0 && us <= 1000, "awake for %d us at a time", us); passes((uint64_t)us * 1000 + 17000); }
 static uint64_t nap;
 /* iOS lets a sleeper lie for an eighth longer, a millisecond at most, to wake several at once */
 static int assert_wait_timeout(event_t e, int how, uint32_t n, uint32_t scale)
@@ -133,7 +134,7 @@ struct bus {
 	struct device d[2]; unsigned devices;
 	/* the slaves' side */
 	bool last_scl, last_sda, active, read, pulls, addressed; int bit; uint8_t byte; const struct device *to; unsigned nth; uint8_t first[2];
-	unsigned messages;
+	unsigned messages; uint64_t clock_moved, began;
 };
 static struct bus buses[] = {
 	{ .scl_bank = CMGP + 0xc0, .sda_bank = CMGP + 0xe0, .scl = 0, .sda = 0, .pullup = -1, .d = { { 0x56, 2, 0 } }, .devices = 1 },
@@ -244,10 +245,16 @@ static void bus_moves(struct bus *b)
 	for (;;) {
 		const bool scl = line(b, 0, false), sda = line(b, 1, b->pulls);
 		if (scl == b->last_scl && sda == b->last_sda) return;
+		if (scl != b->last_scl) {        /* I2C's fast mode: 1.3 us low, 0.6 high, 400 kHz */
+			if (b->active) CHECK(now - b->clock_moved >= (scl ? 1300u : 600u), "the clock %s for %llu ns", scl ? "low" : "high", (unsigned long long)(now - b->clock_moved));
+			b->clock_moved = now;
+		}
 		if (scl && b->last_scl && !sda && b->last_sda) {                 /* start */
 			if (b->active && b->to && b->nth > 2) CHECK(false, "a start in the middle");
-			b->active = true; b->addressed = false; b->bit = 0; b->byte = 0; b->pulls = false; b->read = false; b->messages++;
+			b->active = true; b->addressed = false; b->bit = 0; b->byte = 0; b->pulls = false; b->read = false; b->messages++; b->began = now;
 		} else if (scl && b->last_scl && sda && !b->last_sda) {          /* stop */
+			/* thousands of registers go this way before a first picture: 200 kHz at the least (the lens's and the supplies' few bytes slower) */
+			if (b->to && b->to->kind == 0 && !b->read) CHECK(now - b->began <= (b->nth + 1) * 9 * 5000ull + 20000, "%u bytes to a sensor took %llu us", b->nth, (unsigned long long)(now - b->began) / 1000);
 			message_ends(b);
 		} else if (b->active && scl && !b->last_scl) {                  /* the clock up: a bit is taken */
 			if (b->bit < 8 && !(b->read && b->addressed)) b->byte = (uint8_t)(b->byte << 1 | sda);

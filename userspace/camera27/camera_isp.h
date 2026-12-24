@@ -26,6 +26,8 @@ struct isp_stats {
 	 */
 	double          grey[2], neutral[2];
 	uint32_t        grey_cells, neutral_cells;
+	double          spot;           /* green's mean in AE's window (isp->ae_window), when it is a small one */
+	uint32_t        spot_cells;     /* (0: it is not) */
 };
 
 /*
@@ -81,6 +83,17 @@ struct isp {
 	bool            asked;
 	uint32_t        unseen;         /* frames since then that did not have it */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
+	/* what the camera app wants of AE */
+	float           bias;           /* the pictures so many times as bright as AE would have them (0: as 1) */
+	float           ae_window[4];   /* what is to be well lit, in fractions of the frame (x0, y0, x1, y1; all 0: all of it) */
+	bool            ae_locked;      /* the exposure stays; only the bias still changes it */
+	/* what is told of it */
+	bool            ae_stable;      /* the last frame is as bright as it should be, or as it can be */
+	bool            ae_at_limit;    /* it should be brighter or darker than the sensor can */
+	/* AE's own */
+	float           bias_had;       /* the bias in what was asked for last */
+	double          asked_total;    /* that exposure, all of its gains with it */
+	double          held;           /* held back so much for what is bright in the picture, at no bias */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };
 
@@ -93,7 +106,11 @@ void isp_init(struct isp *isp);
 float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level);
 /* the levels, from every 4th cell of every 4th pair of lines (with the processor's lens shading and white balance, if isp) */
 void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
-/* the exposure for the frames to come: true, and the command filled in, when it should change */
+/*
+ * The exposure for the frames to come: true, and the command filled in, when it should change. By the mean of the picture,
+ * held back where something in it is bright; by a small window's more than by the rest (a tap), and then not held back. A
+ * change of the bias goes in at once and whole, also with AE locked: how much more light it is, is known without looking.
+ */
 bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c);
 /*
  * The white balance: grey world -- of the nearly grey, when enough is -- kept to the line of the

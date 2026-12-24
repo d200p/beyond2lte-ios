@@ -186,12 +186,13 @@ int main(void) {
  return 0;
 }
 '''
-with tempfile.TemporaryDirectory() as tmp:
-    tmp = Path(tmp)
-    for name, text in FAKES.items():
-        (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
-        (tmp / "fake" / name).write_text(text)
-    (tmp / "t.c").write_text(TEST)
-    subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
-                    "-I", str(ROOT / "userspace/camera27"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
-    subprocess.run([str(tmp / "t")], check=True)
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        for name, text in FAKES.items():
+            (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / "fake" / name).write_text(text)
+        (tmp / "t.c").write_text(TEST)
+        subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
+                        "-I", str(ROOT / "userspace/camera27"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+        subprocess.run([str(tmp / "t")], check=True)

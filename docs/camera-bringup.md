@@ -162,7 +162,7 @@ The step goes after the sensor hub's and before the image is padded.
 | `b2l_camera_bayer=` | the order of the colours: 0 RGGB, 1 GRBG (by itself), 2 GBRG, 3 BGGR |
 | `b2l_camera_black=` | the black level, 64 by itself |
 | `b2l_cam_ios=0` | as before: neither camera nor flashlight for iOS |
-| `cam_transfer=` | the viewfinder's transfers: 1 looked at (by itself), 0 left to iOS, 2 all made by the processor |
+| `cam_transfer=` | the viewfinder's transfers: 2 made by the processor (by itself), 1 iOS's first and looked at, 0 left to iOS |
 | `b2l_metal_apps=-cameracaptured` | cameracaptured without the Metal device, as before: no viewfinder |
 | `cam_early=1` | the library reads the camera as soon as cameracaptured starts, as before this round |
 
@@ -235,6 +235,26 @@ supply's register as it reads then, and the link's, the PHY's and the DMA's
 registers (eight times in a boot at most). `TWO STARTS OR STOPS OF CAMERA N NEVER
 ENDED` means that the phone hung twice with that sensor, `A SUPPLY MAY BE LEFT ON`
 that a power chip did not take the last word.
+
+## Round 147: slow, late, dark and upside down (boot 154)
+
+Both cameras were seen by the user in iOS's viewfinder. What was said of them, and what was behind it:
+
+- **Opening and changing were slow**: 3.3 to 3.7 s for the wide camera, 1.5 s for the front one, nearly all of it spent telling
+  the sensor its registers. Every bit of the bus was followed by `delay(1)`, and here `delay()` sleeps: a microsecond asked for
+  is eighteen. The bus now waits by looking at the clock (`rest_ns()`: 0.7 us a half bit for the sensors, 2 us for the lens,
+  5 us for the power chips). Expected 0.2 to 0.3 s and 0.1 s; not measured on the phone yet.
+- **The first pictures came late**: iOS tried its own transfer into the viewfinder first, 1.9 s, before ours. Ours is now made
+  from the first (`cam_transfer=1` for iOS's first).
+- **Focus was slow**: 13 to 20 moves of the lens, and a second and a half of waiting before each search. `camera_af.h` measures
+  while the lens walks, and goes to the top of the curve through the three sharpest places: 22 to 34 frames in the tests, where
+  it took 39 to 67. Before a wall it looks once, and again only when there is more to see.
+- **The slider of the brightness did nothing**: iOS sends it as ExposureBias, in 256ths of a factor, and nobody read it. Now the
+  exposure follows it, from the next frames, and also the place tapped (AEWindowParams) and the lock (LockAENow). What the
+  frames say of the exposure and the focus is what they are.
+- **The front camera stood upside down**: its sensor is mounted turned by half, and only the back one's table said so.
+
+Tests: `tests/test_camera_driver.py` (the faster bus, against the sensors' minimum times), `test_camera_af.py`, `test_camera_ae.py`.
 
 ## Found on the way
 

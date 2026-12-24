@@ -10,11 +10,11 @@
  * processor, and the last only when the size stays the same. Nobody looks at the error, so a transfer that is not made is a
  * black viewfinder and nothing in the log.
  *
- * Here: iOS's own way first. Its answer is looked at, and on the first pictures with something in them also what it wrote
- * (camera_transfer_check.h). Where that is an error or not the picture that was asked for, the processor makes the
- * transfer from there on: m2m_core.h, Scion's and ios-b1lte's, which on ios-b1lte's phone is how the viewfinder came to
- * life. Four threads share it. A picture the core cannot read (a compressed one) stays iOS's.
- * cam_transfer=0 on the boot line leaves everything to iOS, cam_transfer=2 to the processor. NOT YET RUN ON A PHONE.
+ * Here: the processor makes it, m2m_core.h, Scion's and ios-b1lte's, four threads at it. A picture the core cannot read (a
+ * compressed one) stays iOS's. Until round 147 iOS's own way went first, looked at (camera_transfer_check.h) and left where
+ * it was not the picture that was asked for: on this phone it was not, for both cameras (boots 153 and 154: not turned), and
+ * the first one of a boot took two seconds, its programs being made, with the viewfinder black. cam_transfer=1 on the boot
+ * line has that again, cam_transfer=0 leaves everything to iOS.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
@@ -50,7 +50,7 @@ struct way {
 #define WAYS    4
 static struct way ways[WAYS];
 static pthread_mutex_t ways_lock = PTHREAD_MUTEX_INITIALIZER;
-static int asked = 1;
+static int asked = 2;
 
 static struct way *
 way_of(CVPixelBufferRef src, CVPixelBufferRef dst)
@@ -301,7 +301,7 @@ scioncam_transfer(void)
 		char t[8] = "";
 
 		done = true;
-		asked = (int)scion_boot_arg_number("cam_transfer", 1);
+		asked = (int)scion_boot_arg_number("cam_transfer", 2);
 		if (m != NULL) {
 			method_getReturnType(m, t, sizeof(t));
 		}

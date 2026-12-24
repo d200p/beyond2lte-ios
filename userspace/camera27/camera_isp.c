@@ -144,9 +144,17 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 };
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
+	uint32_t from_x = 0, from_y = 0, to_x = 0, to_y = 0;    /* AE's window in cells, when it is a small one */
+	double spot = 0;
 
 	memset(s, 0, sizeof(*s));
 	cell_places(f->bayer, &r, &b);
+	if (isp != NULL && (isp->ae_window[2] - isp->ae_window[0]) * (isp->ae_window[3] - isp->ae_window[1]) < 0.6f) {
+		from_x = (uint32_t)(isp->ae_window[0] * (float)cells_w);
+		from_y = (uint32_t)(isp->ae_window[1] * (float)cells_h);
+		to_x = (uint32_t)(isp->ae_window[2] * (float)cells_w);
+		to_y = (uint32_t)(isp->ae_window[3] * (float)cells_h);
+	}
 	for (uint32_t cy = 0; cy < cells_h; cy += 4) {
 		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 		float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0;
@@ -163,6 +171,10 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 			sum[0] += v[r];
 			sum[1] += g;
 			sum[2] += v[b];
+			if (cx >= from_x && cx < to_x && cy >= from_y && cy < to_y) {
+				spot += g;
+				s->spot_cells++;
+			}
 			/*
 			 * The white balance leaves out a cell with a colour near white -- a lamp, a screen:
 			 * green, the most sensitive, stops there first and the cell would count as magenta --
@@ -211,6 +223,7 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	for (int c = 0; c < 3; c++) {
 		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
 	}
+	s->spot = s->spot_cells ? spot / s->spot_cells : 0;
 	for (int c = 0; c < 2; c++) {
 		s->grey[c] = s->grey_cells ? grey[c] / s->grey_cells : 0;
 		s->neutral[c] = s->neutral_cells ? neutral[c] / s->neutral_cells : 0;
@@ -225,36 +238,18 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 }
 
 /*
- * Green's mean towards 15 % of white, unless that would put 1 % of the picture into white. The
- * exposure, longest first: the frame's lines at the shortest frame, then gain to 16x, then frames up
- * to max_frame_lines, then gain to the most; beyond that, digital gain (up to 4x).
+ * So much exposure (lines times gains) for the frames to come, true when there is something to tell the sensor. Longest
+ * first: the frame's lines at the shortest frame, then gain to 16x, then frames up to max_frame_lines, then gain to the
+ * most; beyond that, digital gain (up to 4x).
  */
-bool
-isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
+static bool
+ae_set(struct isp *isp, const struct hakios_camera_frame *f, double want, struct hakios_camera_command *c)
 {
-	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	double target = 0.15 * WHITE, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
-	double bright = s->bright * isp->digital;
 	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : f->frame_lines_min;  /* 30 fps kept: the dark costs gain, not smoothness (owner, 0529: 15 fps felt slow) */
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
+	bool same;
 
-	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain) && ++isp->unseen < 10) {
-		return false;                   /* (the last change not in the frames yet) */
-	}
-	/* (never in them: the kernel held it to what the sensor can do, or it was lost. From what the frames have, then:
-	 * waited for without an end, the exposure would stop for good) */
-	isp->unseen = 0;
-	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
-	ratio = target / mean;
-	if (bright * ratio > 0.9 * WHITE && bright > 0) {
-		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
-	}
-	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
-	if (ratio > 0.94 && ratio < 1.06) {
-		return false;
-	}
-	want = now * pow(ratio, 0.7);
 	if (want <= fast) {
 		lines = want < 4 ? 4 : (uint32_t)want;
 		gain = f->gain_unity;
@@ -279,17 +274,91 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		}
 		gain = (uint32_t)(g * f->gain_unity);
 	}
+	same = lines == f->exposure_lines && gain == f->gain && (float)digital == isp->digital;
 	isp->digital = (float)digital;
 	isp->asked_lines = lines;
 	isp->asked_gain = gain;
 	isp->asked_frame_lines = frame_lines;
 	isp->asked = true;
+	isp->asked_total = (double)lines * gain / f->gain_unity * digital;
+	isp->ae_at_limit = want > isp->asked_total * 1.1 || want < isp->asked_total * 0.9;
+	if (!isp->ae_at_limit) {
+		isp->asked_total = want;        /* (not the whole lines and gains it became: a slider drawn along would lose a little at each) */
+	}
+	isp->unseen = 0;
+	if (same) {
+		isp->ae_stable = true;          /* (as bright, or as dark, as it can be) */
+		return false;
+	}
+	isp->ae_stable = false;
 	memset(c, 0, sizeof(*c));
 	c->command = HAKIOS_CAMERA_EXPOSURE;
 	c->a = lines;
 	c->b = gain;
 	c->c = frame_lines;
 	return true;
+}
+
+/* green's mean towards 15 % of white, unless that would put 1 % of the picture into white (camera_isp.h) */
+bool
+isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
+{
+	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, wanted;
+	double target = 0.15 * WHITE, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
+	double bright = s->bright * isp->digital;
+	double bias = isp->bias > 0 ? isp->bias : 1, had = isp->bias_had > 0 ? isp->bias_had : 1, step = bias / had;
+	bool changed = step > 1.003 || step < 0.997;
+
+	isp->held = isp->held > 0 ? isp->held : 1;
+	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain) && ++isp->unseen < 10) {
+		/* (the last change not in the frames yet) */
+		if (!changed) {
+			return false;
+		}
+		isp->bias_had = (float)bias;
+		return ae_set(isp, f, isp->asked_total * step, c);
+	}
+	/* (never in them: the kernel held it to what the sensor can do, or it was lost. From what the frames have, then:
+	 * waited for without an end, the exposure would stop for good) */
+	isp->unseen = 0;
+	isp->bias_had = (float)bias;
+	if (isp->ae_locked) {
+		if (!changed) {
+			isp->ae_stable = true;
+			return false;
+		}
+		return ae_set(isp, f, now * step, c);
+	}
+	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
+	if (s->spot_cells >= 16) {
+		mean = 0.75 * s->spot * isp->digital + 0.25 * mean;
+		mean = mean > 0.5 ? mean : 0.5;
+		isp->held = 1;
+	} else if (had <= 1 || s->bright < 0.93 * WHITE) {
+		/*
+		 * (with more light asked for, what is bright is white, and no longer says how bright it is: held back as it was
+		 * before, or the picture would go on getting brighter by itself)
+		 */
+		isp->held = bright * target / mean > 0.9 * WHITE ? 0.9 * WHITE * mean / (bright * target) : 1;
+		isp->held = isp->held < 0.5 ? 0.5 : isp->held;
+	}
+	wanted = target * isp->held * bias;
+	/* (as bright as a picture can be with something left in it) */
+	wanted = bias > 1 && wanted > 0.65 * WHITE ? 0.65 * WHITE : wanted;
+	ratio = wanted / mean / step;
+	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
+	if (ratio > 0.94 && ratio < 1.06) {
+		if (!changed) {
+			isp->ae_stable = true;
+			isp->ae_at_limit = false;
+			return false;
+		}
+		ratio = 1;
+	}
+	bool kept = isp->ae_stable && !changed && ratio > 0.87 && ratio < 1.15, set = ae_set(isp, f, now * pow(ratio, 0.7) * step, c);
+
+	isp->ae_stable = isp->ae_stable || kept;        /* (a little out: put right without a word) */
+	return set;
 }
 
 /*

@@ -158,7 +158,10 @@ void b2l_camera_quiesce(void);
 #define FRAME_LOOK_US           500u
 #define FRAME_EARLY_US          3000u           /* looked for from so long before its end is due: a sleep may last a millisecond longer than asked */
 #define FAILED_REST_MS          300u            /* after a start that failed: what the supplies fed is to be empty before the next */
-#define SENSOR_BUS_US           1u              /* half a clock: under 400 kHz with the pins' own time; Samsung runs these at 400 kHz and 1 MHz */
+/* a rest on a bus, of which a clock is three (two low, one high): under 400 kHz with the pins' own time. Samsung runs these at 400 kHz and 1 MHz */
+#define SENSOR_BUS_NS           700u
+#define LENS_BUS_NS             2000u
+#define PB03_BUS_NS             5000u
 #define STREAM_ON_MS            300u            /* and a frame: a sensor counts whole ones */
 #define UNREAD_MS               5000u           /* nobody reads: off */
 #define TRY_LASTS_NS            (2 * NSEC_PER_SEC)      /* a stream that lasts this long was a good start */
@@ -219,7 +222,7 @@ static volatile bool halting;                   /* the phone goes off: no sleepi
 struct wires {
 	vm_offset_t block;
 	uint8_t bank[2], pin[2];                /* 0 the clock, 1 the data */
-	uint8_t us;                             /* half a clock */
+	uint16_t ns;                            /* a rest: a third of a clock */
 	bool stuck;
 };
 
@@ -337,6 +340,20 @@ monitor(uint64_t function, uint64_t first, uint64_t second, uint64_t third)
 
 enum { BUS_OK, BUS_NO_ANSWER, BUS_HELD };
 
+/*
+ * A rest shorter than a sleep, looked for on the clock. Not delay(): where the processor's idle latency is not known, and here
+ * it is not, XNU's puts the thread to sleep however little is asked, and a microsecond was eighteen (boot 154: 3.7 seconds
+ * to tell the wide camera its registers, 1.5 the front one, which is what opening and changing the camera took).
+ */
+static void
+rest_ns(uint32_t ns)
+{
+	const uint64_t until = now_ns() + ns;
+
+	while (now_ns() < until) {
+	}
+}
+
 static void
 wire(struct wires *w, unsigned line, bool low)
 {
@@ -355,10 +372,14 @@ clock_up(struct wires *w)
 {
 	wire(w, 0, false);
 	for (unsigned i = 0; i < 1000 && !wire_high(w, 0); i++) {
-		delay(1);
+		if (i < 50) {
+			rest_ns(1000);
+		} else {
+			delay(20);
+		}
 	}
 	w->stuck = w->stuck || !wire_high(w, 0);
-	delay(w->us);
+	rest_ns(w->ns);
 	return !w->stuck;
 }
 
@@ -366,7 +387,7 @@ static void
 clock_down(struct wires *w)
 {
 	wire(w, 0, true);
-	delay(w->us);
+	rest_ns(w->ns);
 }
 
 static bool
@@ -382,7 +403,7 @@ bus_begin(struct wires *w)
 	}
 	wire(w, 1, false);
 	wire(w, 0, false);
-	delay(w->us);
+	rest_ns(w->ns);
 	w->stuck = !wire_high(w, 0) || !wire_high(w, 1);
 	return !w->stuck;
 }
@@ -391,13 +412,13 @@ static bool
 bus_start(struct wires *w)
 {
 	wire(w, 1, false);
-	delay(w->us);
+	rest_ns(w->ns);
 	if (!clock_up(w) || !wire_high(w, 1)) {
 		w->stuck = true;
 		return false;
 	}
 	wire(w, 1, true);
-	delay(w->us);
+	rest_ns(w->ns);
 	if (!wire_high(w, 0)) {         /* no start was seen, and what follows would be data */
 		w->stuck = true;
 		return false;
@@ -413,7 +434,7 @@ bus_out(struct wires *w, uint8_t byte)
 		const bool one = ((byte >> i) & 1) != 0;
 
 		wire(w, 1, !one);
-		delay(w->us);
+		rest_ns(w->ns);
 		if (!clock_up(w) || (one && !wire_high(w, 1))) {
 			w->stuck = true;
 			return false;
@@ -421,7 +442,7 @@ bus_out(struct wires *w, uint8_t byte)
 		clock_down(w);
 	}
 	wire(w, 1, false);
-	delay(w->us);
+	rest_ns(w->ns);
 	if (!clock_up(w)) {
 		return false;
 	}
@@ -437,8 +458,8 @@ bus_in(struct wires *w, bool more)
 	uint8_t byte = 0;
 
 	wire(w, 1, false);
-	delay(w->us);
 	for (unsigned i = 0; i < 8; i++) {
+		rest_ns(w->ns);
 		if (!clock_up(w)) {
 			return 0;
 		}
@@ -446,7 +467,7 @@ bus_in(struct wires *w, bool more)
 		clock_down(w);
 	}
 	wire(w, 1, more);
-	delay(w->us);
+	rest_ns(w->ns);
 	if (clock_up(w)) {
 		clock_down(w);
 	}
@@ -458,10 +479,10 @@ bus_end(struct wires *w, bool ok)
 {
 	if (!w->stuck) {
 		wire(w, 1, true);
-		delay(w->us);
+		rest_ns(w->ns);
 		(void)clock_up(w);
 		wire(w, 1, false);
-		delay(w->us);
+		rest_ns(w->ns);
 		w->stuck = w->stuck || !wire_high(w, 1);
 	}
 	wire(w, 1, false);
@@ -545,7 +566,7 @@ sensor_count(void)
 static bool
 chip_get(unsigned chip, uint8_t reg, uint8_t *value)
 {
-	struct wires w = { cmgp, { PB03_SCL_BANK, PB03_SDA_BANK }, { 0, 0 }, 5, false };
+	struct wires w = { cmgp, { PB03_SCL_BANK, PB03_SDA_BANK }, { 0, 0 }, PB03_BUS_NS, false };
 
 	return chip != 0 ? b2l_s2mpb02_read(reg, value) == 0 : bus_message(&w, PB03_ADDRESS, &reg, 1, value, 1) == BUS_OK;
 }
@@ -553,7 +574,7 @@ chip_get(unsigned chip, uint8_t reg, uint8_t *value)
 static bool
 chip_put(unsigned chip, uint8_t reg, uint8_t value)
 {
-	struct wires w = { cmgp, { PB03_SCL_BANK, PB03_SDA_BANK }, { 0, 0 }, 5, false };
+	struct wires w = { cmgp, { PB03_SCL_BANK, PB03_SDA_BANK }, { 0, 0 }, PB03_BUS_NS, false };
 	const uint8_t out[2] = { reg, value };
 	uint8_t back = 0;
 
@@ -776,7 +797,7 @@ explain_power(const char *when)
 	const struct b2l_cam_sensor *s = cam.s;
 	const unsigned n = s->clock, pin = 4 + n;
 	const uint8_t reg = B2L_CAM_LENS_PRODUCT;
-	struct wires lens = { pins[1], { s->lens_bank, s->lens_bank }, { s->lens_scl, s->lens_sda }, 2, false };
+	struct wires lens = { pins[1], { s->lens_bank, s->lens_bank }, { s->lens_scl, s->lens_sda }, LENS_BUS_NS, false };
 	uint8_t status[2] = { 0xee, 0xee }, base[4] = { 0xee, 0xee, 0xee, 0xee }, product = 0;
 	char list[B2L_CAM_STEPS_MOST * 12 + 1];
 	size_t at = 0;
@@ -844,7 +865,7 @@ lens_up(void)
 	if (cam.s->lens_address == 0 || !focus_wanted) {
 		return;
 	}
-	cam.lens_bus = (struct wires){ pins[1], { cam.s->lens_bank, cam.s->lens_bank }, { cam.s->lens_scl, cam.s->lens_sda }, 2, false };
+	cam.lens_bus = (struct wires){ pins[1], { cam.s->lens_bank, cam.s->lens_bank }, { cam.s->lens_scl, cam.s->lens_sda }, LENS_BUS_NS, false };
 	answer = bus_message(&cam.lens_bus, cam.s->lens_address, &reg, 1, &product, 1);
 	if (answer != BUS_OK || product != B2L_CAM_LENS_AK7374) {
 		say("%s: no lens motor at %#x (%s, product %02x): the picture is not focused\n", cam.s->name, cam.s->lens_address, bus_said(answer), product);
@@ -1180,7 +1201,7 @@ sensor_up(void)
 			return false;
 		}
 	}
-	cam.bus = (struct wires){ pins[s->bus_block], { s->bus_bank, s->bus_bank }, { s->scl, s->sda }, SENSOR_BUS_US, false };
+	cam.bus = (struct wires){ pins[s->bus_block], { s->bus_bank, s->bus_bank }, { s->scl, s->sda }, SENSOR_BUS_NS, false };
 	answer = sensor_get(0x0000, id, 2);
 	if (answer != BUS_OK && pause_us(20000)) {
 		answer = sensor_get(0x0000, id, 2);
