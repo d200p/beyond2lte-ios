@@ -55,6 +55,16 @@ int main(void){
  r.details01=0x02;r.repsoc=100u<<8;s=run(r);assert(s.percent==100&&s.full&&!s.charging);
  r.int_ok=0;r.details01=0x01;r.repsoc=0x3200;s=run(r);assert(!s.external&&!s.charging&&!s.full&&s.minutes_to_empty==60);
 
+ /* Round 149: what is looked at twice a second says all that iOS is told of the charger: with the rest of the three bytes
+    left out the state is the same, whatever they are, so a cable that comes or goes is never waited for. */
+ {struct b2l_battery_raw q=r;q.avgcurrent=-100;q.charger_ok=true;q.repsoc=0x3200;q.vcell=49280;
+  for(unsigned c0=0;c0<256;c0+=1)for(unsigned c1=0;c1<256;c1+=3)for(unsigned c2=0;c2<256;c2+=5){
+   const uint8_t c[3]={(uint8_t)c0,(uint8_t)c1,(uint8_t)c2};const uint32_t seen=b2l_chg_seen(c);
+   q.int_ok=(uint8_t)c0;q.details00=(uint8_t)c1;q.details01=(uint8_t)c2;const struct b2l_battery_state x=run(q);
+   q.int_ok=(uint8_t)seen;q.details00=(uint8_t)(seen>>8);q.details01=(uint8_t)(seen>>16);const struct b2l_battery_state y=run(q);
+   assert(x.external==y.external&&x.charging==y.charging&&x.full==y.full);}
+  const uint8_t none[3]={0x9f,0x80,0x78},in[3]={0xdf,0xe0,0x71};assert(b2l_chg_seen(none)!=b2l_chg_seen(in));  /* boot 157's bytes without a cable; with one */
+ }
  /* Clamps and plausibility. */
  r.repsoc=0x64FF;s=run(r);assert(s.percent==100&&s.valid);
  r.repsoc=0x6600;s=run(r);assert(!s.valid);

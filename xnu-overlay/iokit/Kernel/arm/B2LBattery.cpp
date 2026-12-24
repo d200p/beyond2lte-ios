@@ -298,6 +298,9 @@ class B2LBattery : public IOService {
 	struct b2l_power_period period;
 	volatile uint8_t *pmu;                  /* round 147: which blocks have power, only read here */
 	bool blocksAsked;                       /* round 148: blocksOffMain was started */
+	uint32_t chargerSeen;                   /* round 149: b2l_chg_seen() of the last whole reading */
+	uint64_t sampledUS;                     /* when that was; 0: none yet */
+	unsigned chargerLines;
 	uint32_t poweredSaid[2];                /* with the display on, off: what was said last, and 1 << 31 */
 	unsigned poweredLines;
 	uint64_t periodBusy, periodIdle;
@@ -698,6 +701,7 @@ B2LBattery::sample()
 		if (readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3)) {
 			raw.charger_ok = true;
 			raw.int_ok = c[0]; raw.details00 = c[1]; raw.details01 = c[2];
+			chargerSeen = b2l_chg_seen(c);
 			if (keepAlive) chargerKeepAlive(c[0], c[2]);
 		}
 	}
@@ -809,11 +813,26 @@ B2LBattery::sample()
 void
 B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 {
-	if (((B2LBattery *)owner)->halting) {
+	B2LBattery *const s = (B2LBattery *)owner;
+	if (s->halting) {
 		return;                 /* powered off on a charger: B2LPower kicks the charger */
 	}
-	((B2LBattery *)owner)->sample();
-	sender->setTimeoutMS(B2L_BAT_POLL_MS);
+	/* Round 149 (b2l_chg_seen): everything every 20 s as before, and at once when the charger's own bytes changed. */
+	const uint64_t now = uptimeUS(), since = now - s->sampledUS;
+	bool whole = s->sampledUS == 0 || since >= B2L_BAT_POLL_MS * 1000ull;
+	uint8_t c[3];
+	if (!whole && s->readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3) && b2l_chg_seen(c) != s->chargerSeen) {
+		whole = true;
+		if (s->chargerLines++ < 60) {
+			b2l_diag_record("B2L BATTERY: the charger's state changed (0x%x, now 0x%x): iOS is told now, not %u s later\n",
+			    s->chargerSeen, b2l_chg_seen(c), (unsigned)((B2L_BAT_POLL_MS * 1000ull - since) / 1000000));
+		}
+	}
+	if (whole) {
+		s->sampledUS = now;
+		s->sample();
+	}
+	sender->setTimeoutMS(b2l_fb_display_is_off() ? B2L_CHG_LOOK_DARK_MS : B2L_CHG_LOOK_MS);
 }
 
 /*

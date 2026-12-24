@@ -77,6 +77,22 @@ b2l_chg_charge_mode_value(uint8_t cnfg00)
     return (uint8_t)((cnfg00 & ~B2L_CHG_CNFG_00_MODE) | B2L_CHG_MODE_BUCK_CHG_ON);
 }
 
+/*
+ * Round 149 (24/12/2026, the user: "when I plug the charger in or take it out iOS takes a while to notice"). The state was
+ * read every 20 seconds, all of it, and that was how late iOS could be told. The three bytes that say whether power comes
+ * in and whether the battery takes it are now looked at twice a second (once with the display off), and everything is read
+ * when one of them is another than at the last reading: the cable, and a moment after it the charging that begins.
+ * What of the three counts: CHGIN_OK and WCIN_OK, the two inputs' details, and what the charger is doing.
+ */
+#define B2L_CHG_LOOK_MS          500u
+#define B2L_CHG_LOOK_DARK_MS     1000u
+
+static inline uint32_t
+b2l_chg_seen(const uint8_t c[3])
+{
+    return (c[0] & 0x60u) | (uint32_t)(c[1] & 0x78u) << 8 | (uint32_t)(c[2] & 0x0Fu) << 16;
+}
+
 struct b2l_battery_raw {
     uint16_t repcap, repsoc, vcell, fullcaprep, designcap, cycles, tte, ttf;
     int16_t current, avgcurrent, temp;
@@ -170,7 +186,7 @@ b2l_battery_decode(const struct b2l_battery_raw *r, struct b2l_battery_state *s)
  *   - In the cold Samsung's driver also watches the cell itself: under 3200 mV while discharging is empty, and
  *     stays so until 3480 mV. The battery's temperature is not known to this port (the gauge's register is only
  *     ever written by Android), so the rule is kept at every temperature, as the lower guard: two readings in a
- *     row (the poll is 20 s), because a worn cell dips under it for a moment when the screen comes on.
+ *     row (20 s apart, or a change of the charger between them), because a worn cell dips under it for a moment when the screen comes on.
  * Nothing is empty while something powers the phone, and a reading that is not plausible changes nothing.
  */
 #define B2L_BATT_EMPTY_REPSOC       0x0100u     /* under 1.0%, in the gauge's 1/256 % */
