@@ -793,14 +793,8 @@ issue 182 the car invites within 23 ms in some runs and never in others, and in 
 port 7000 itself and the session went as far as video; in 0312birdzhang/harbour-sailplay pull request 3 the phone always
 calls. The port refuses for about 10 s after the credentials were given.
 
-**What changes.** `bsd/net/b2l_net_car.h`, in what comes in on en0 and only for a device that says it is a car (bit 32):
-
-- bit 37 is taken out of the `features` of its `_airplay._tcp` text record, one digit and the checksum, so iOS calls;
-- a refusal from port 7000 before any connection is held back, up to 90 on a link, so that iOS's TCP asks again after a second
-  instead of failing at the first try.
-
-`b2l_net_car=0` leaves all as it comes. The log of the first frames still shows what the car sent, and says once that iOS was
-told otherwise; a link's report counts both. `tests/test_net_car.py`.
+**What was tried** (until round 150, which took it out: see there): bit 37 was taken out of what iOS read of the car's
+`_airplay._tcp` record, so that iOS called; refusals from port 7000 were held back. In four boots there was never a refusal.
 
 **The half of 0x4E0E that was missing.** This message tells the car two names of the phone, so that it knows it again on the
 other road: its Bluetooth address and its serial number on USB. accessoryd reads the second from a service of class
@@ -814,15 +808,9 @@ sends) it withdrew its AirPlay service 2 to 4 s later and did not invite; in the
 Here too each withdrawal followed a 0x4E0E. A real iPhone sends both names, and what this family does with a whole message is
 not in any public log.
 
-**So both forms are tried in one drive.** The first two times a car hears 0x4E0E it hears it whole. If no connection has been
-made with a car by then, either way, the message is taken away from the third time on: it cannot be cut out of a link packet
-that iOS has numbered, so it goes out as number 0x4EFE, which nobody has, with the packet's check byte put right
-(`b2l_iap2_trace.h`, `tests/test_iap2_names.py`). `b2l_bt_names=0`: never taken away; `2`: always.
-
-What the next try should show, in this order: 0x4E0E of 57 bytes; "a car's AirPlay says that the car calls the phone"; a
-connection, from the car to our control port (the invitation) or from us to its port 7000; in iOS's own log an endpoint with
-CarPlayControlSupported N. iAP2's lines and en0's link have the time since the start now, so the two can be laid side by side.
-The phone should have been on for two minutes before (the name on USB comes 100 s after the start).
+With the whole message (57 bytes) this car invites: boots 153, 155 and 158. A second experiment, the message taken away from the
+third time on, went out in round 150 too. The phone should have been on for two minutes before (the name on USB comes 100 s
+after the start).
 
 ## Round 146: the first picture in the car (boot 153)
 
@@ -940,3 +928,43 @@ The same log, 60 s before the session that came up:
 AirPlay leaves a call that fails at once to its timer. So **airplayd's `connect()` waits for the address** (patch 0096,
 `xnu-overlay/bsd/net/b2l_connect_wait.h`): ENETUNREACH or EADDRNOTAVAIL, IPv4, a stream, that program only; every 50 ms, 5 s at the
 most. The log says "B2L NET: CarPlay called the car before the phone had an address".
+
+## Round 150: a session the car had not asked for (boot 159, build 143)
+
+For the first time the car connected by itself: Bluetooth at 1079.4 s, its network at 1080.6, AirPlay up at 1082.2, 2.6 s in
+all. The encoder's self-test said GOOD, 107 pictures went to the car in 20 s and none was kept back. Nothing came on the
+screen, and CarPlay could not be opened by hand either.
+
+**Who opened the session.** Every time CarPlay really opened, the car had invited the phone first ("HandleControlServerEvent
+command 'connect'" in airplayd):
+
+| boot | invited at | session up at | the car's first messages |
+|---|---|---|---|
+| 153 | 768.64 | 769.27 | 770.94 |
+| 155 | 218.50 | 218.99 | 220.56 |
+| 155 | 260.64 | 261.08 | 262.78 |
+| 158 | 264.42 | 264.90 | 266.45 |
+| 159 | never | 1082.20 | none |
+
+About 1.6 s after a session it asked for, the car sends some eighteen messages (iAP2 inside CarPlay), and then its screen is
+ours. In boot 159 the phone called 0.1 s after it had seen the car. The car's AirPlay took the call, its CarPlay application did
+not know of it: no message, no tile, Bluetooth closed after 20 s. And since iOS held a session for good, it opened no other when
+the person tried by hand.
+
+It had always called too early, since round 144; but until round 149 that call was made without an IPv4 address and failed, and
+the car's invitation came during it or after it. Round 149 made the call succeed.
+
+**So iOS waits for the invitation, as on an iPhone.** `b2l_net_car.h` is gone, and the car's record reaches iOS as it is, with
+CarPlayControl. Then AirPlaySender does not connect to a car by itself; on the invitation it turns "AutoconnectEnabled" on for
+that endpoint and the routing manager calls. This is the way that worked at 218.50 and at 264.42, where the first call had failed
+already and iOS was at rest. An invitation that comes before the car's record is kept, and used when the record is there.
+That this car invites is what the whole 0x4E0E gave (round 144): it did in every boot since. The wait for an address (round 149)
+stays: the invitation may come first.
+
+Not proven until the next drive: that the invitation also comes at the first connection of a drive (in boot 158 it came at the
+second), and that the car shows our pictures. In airplayd: "CarPlayControlSupported: Y", then "HandleControlServerEvent command
+'connect'", then "Activated endpoint", then messages from the car.
+
+**Also out: the encoder's self-test** (`b2l-h264-check.c`, rounds 146 to 149). It was there to say without a car whether the car's
+encoder gives whole pictures at once, and in boot 159 it said so: "as the car gets it: GOOD: 15 given, 15 out, at most 0 kept back".
+In airplayd the same is read from "Encodes" and "Submits".

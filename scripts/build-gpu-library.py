@@ -181,9 +181,7 @@ def main():
     # (userspace/b2l-vtenc.c). What it registers with is looked up when it starts.
     # Round 136: and Scion's hardware decoder for this phone's video codec block, in the same library: it registers
     # nothing when the kernel has no /dev/hakios-mfc (userspace/mfc27/mfc27.c). Its warnings do not stop the build.
-    # Rounds 146, 147: and in airplayd the encoder of CarPlay's picture (b2l-vtenc-car.c); b2l-h264-check.c tries it at the
-    # boot, without a car.
-    # That file calls VideoToolbox by name: every program this library is given to has it loaded anyway.
+    # Rounds 146, 147: and in airplayd the encoder of CarPlay's picture (b2l-vtenc-car.c).
     vtenc_out = a.output.parent / 'b2l-vtenc.dylib'
     mfc_object = a.output.parent / 'mfc27.o'
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
@@ -198,7 +196,7 @@ def main():
                     '-framework', 'VideoToolbox',
                     '-install_name', '/usr/local/lib/b2l-vtenc.dylib',
                     str(ROOT / 'userspace/b2l-vtenc.c'), str(ROOT / 'userspace/b2l-vtenc-car.c'),
-                    str(ROOT / 'userspace/b2l-h264-check.c'), str(mfc_object),
+                    str(mfc_object),
                     '-o', str(vtenc_out)], check=True)
     plain_calls.convert_and_sign(vtenc_out)
     vtenc = vtenc_out.read_bytes()

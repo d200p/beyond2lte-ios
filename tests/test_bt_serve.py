@@ -58,7 +58,6 @@ BEFORE = r'''
 #define CTL_FLAG_REG_SOCK_STREAM 4
 #define PE_parse_boot_argn(name, value, size) ((void)(value), 0)
 #define bzero(p, n) memset((p), 0, (n))
-extern "C" int b2l_net_car_spoken(void) { return 0; }   /* bsd/dev/b2l_net.c: no car in this test */
 typedef int kern_errno;
 #define errno_t kern_errno
 typedef void *kern_ctl_ref;

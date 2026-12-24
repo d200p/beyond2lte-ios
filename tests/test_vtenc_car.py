@@ -233,7 +233,6 @@ int main(void) {
  /* registered for the codec asked, above FaceTime's 1000, and nothing left over */
  fresh(); assert(b2l_car_register(B2L_CAR_FTVC, &why) == 0 && !why && registered == 1 && registered_for == 0x66747663u && rating > 1000);
  assert(!strcmp(registered_id, "com.b2l.videotoolbox.videoencoder.h264.carplay") && !alive);
- fresh(); assert(b2l_car_register(B2L_CAR_TRY, &why) == 0 && registered_for == 0x62326c63u);
  fresh(); register_status = -7; assert(b2l_car_register(B2L_CAR_FTVC, &why) == -7 && !why && !alive);
 
  /* boot 155: the plain encoder alone */

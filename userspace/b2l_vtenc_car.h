@@ -9,7 +9,6 @@
 #define B2L_CAR_TOOLBOX "/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox"
 #define B2L_CAR_MEDIA   "/System/Library/Frameworks/CoreMedia.framework/CoreMedia"
 #define B2L_CAR_FTVC    0x66747663u  /* 'ftvc', what the virtual display asks for */
-#define B2L_CAR_TRY     0x62326c63u  /* 'b2lc', nobody's: the same encoder for b2l-h264-check.c */
 #define B2L_CAR_AVC1    0x61766331u  /* 'avc1', plain H.264 */
 #define B2L_CAR_ID      "com.b2l.videotoolbox.videoencoder.h264.carplay"
 #define B2L_CAR_NAME    "H.264 (iOS's software encoder)"
@@ -25,15 +24,9 @@
 #define B2L_CAR_START 0     /* (encoder, session, width and height, options) */
 #define B2L_CAR_FRAME 1     /* (encoder, frame, picture, time, duration, options, flags): no session */
 #define B2L_CAR_END   2     /* (encoder, time) */
-#if defined(B2L_H264_CHECK_MAIN) && defined(__x86_64__)
-/* The Mac this is tried on before the phone gets it (tests/test_h264_check.py): there these tables are packed to 4 bytes.
- * Read as ours, one asked for 103 GB of zeros and stood there. */
-#pragma pack(push, 4)
-typedef uint32_t b2l_car_version;
-#define B2L_CAR_PACKED 1
-#else
+/* (An Intel Mac packs these tables to 4 bytes: whoever tries this there must say so. Read as ours, one asked for 103 GB of
+ * zeros and stood there.) */
 typedef uint64_t b2l_car_version;
-#endif
 struct b2l_car_base {
 	b2l_car_version version;
 	size_t storage;
@@ -43,12 +36,7 @@ struct b2l_car_class {
 	b2l_car_version version;
 	void *slot[B2L_CAR_SLOTS];
 };
-#ifdef B2L_CAR_PACKED
-#pragma pack(pop)
-_Static_assert(offsetof(struct b2l_car_base, storage) == 4 && offsetof(struct b2l_car_base, equal) == 12, "a Mac's");
-#else
 _Static_assert(offsetof(struct b2l_car_base, storage) == 8 && offsetof(struct b2l_car_class, slot) == 8, "iOS's");
-#endif
 struct b2l_car_vtable {
 	const void *zero;
 	const struct b2l_car_base *base;

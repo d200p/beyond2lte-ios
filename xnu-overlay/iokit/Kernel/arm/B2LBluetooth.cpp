@@ -788,21 +788,6 @@ bt_iap2_say(void *, const char *line)
 }
 
 /*
- * S10 port, round 144: the phone's names (0x4E0E, b2l_iap2_trace.h) and the car that never invites. The first two times
- * a car hears them whole, as from an iPhone (the USB one is new: B2LPlatformExpert.cpp). If by then no connection was
- * made with any car (b2l_net.c), they are taken away from the third time on, the form that worked with another car of
- * the same maker: one drive tries both. Boot-arg b2l_bt_names=0: never taken away; 2: always.
- */
-#define BT_NAMES_TRIES 2
-extern "C" int b2l_net_car_spoken(void);
-static int bt_names = 1;
-static bool
-bt_names_away(uint32_t said)
-{
-	return bt_names >= 2 || (bt_names == 1 && said >= BT_NAMES_TRIES && !b2l_net_car_spoken());
-}
-
-/*
  * S10 port, round 149: iOS's Low Energy scans go to the chip in its own language (b2l_bt_lescan.h). A command that is
  * to be rewritten must be whole in the ring first; the others go byte by byte as they always did. Called with bt_lock
  * held at a packet's first byte; false: not yet. Boot-arg b2l_bt_lescan=0: as before, answered here and never made.
@@ -903,7 +888,6 @@ B2LBluetooth::h4Serve(void)
 	/* S10 port, round 136 */
 	PE_parse_boot_argn("b2l_bt_iap2", &bt_iap2_on, sizeof(bt_iap2_on));
 	PE_parse_boot_argn("b2l_bt_lescan", &bt_lescan_on, sizeof(bt_lescan_on));
-	PE_parse_boot_argn("b2l_bt_names", &bt_names, sizeof(bt_names));
 	b2l_iap2_begin(&bt_iap2, bt_iap2_say, NULL);
 	uint32_t iap2_said = 0;
 	char words[256];
@@ -911,10 +895,6 @@ B2LBluetooth::h4Serve(void)
 		if (session != bt_session) {
 			session = bt_session;
 			cmds = 0;
-		}
-		/* S10 port, round 144: asked here, without bt_lock (it takes en0's lock); a packet under way keeps its answer */
-		if (tx.used == 0) {
-			bt_iap2.away = bt_names_away(bt_iap2.names);
 		}
 		const unsigned pause = quiet >= 250 ? 8 : 1;
 		if ((passes += pause) >= 30000) {
@@ -1057,11 +1037,8 @@ B2LBluetooth::h4Serve(void)
 			}
 			uint8_t b = bt_tx[bt_tx_tail++ % BT_TX_RING];
 			quiet = 0;
-			if (bt_iap2_on) {       /* S10 port, round 136; round 144: before the byte goes, it may be another */
+			if (bt_iap2_on) {       /* S10 port, round 136 */
 				b2l_iap2_h4(&bt_iap2, B2L_IAP2_OUT, tx.used ? tx.cap[0] : b, tx.used, b);
-				if (bt_iap2.swap) {
-					b = bt_iap2.with;
-				}
 			}
 			wr(uart, U_TXH, b);
 			const bool sent = bt_h4_push(&tx, b);

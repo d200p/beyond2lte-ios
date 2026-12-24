@@ -49,7 +49,6 @@ python3 tests/test_mfc_driver.py #135
 python3 tests/test_apfs_volume.py #133
 python3 tests/test_shub.py #112
 python3 tests/test_gnss_pipe.py #111
-python3 tests/test_h264_check.py #62
 python3 tests/test_haptic.py #32
 bash scripts/test-native-cache.sh #20
 python3 tests/test_kbd_library.py #26
@@ -176,8 +175,6 @@ python3 tests/test_air_sincos.py
 python3 tests/test_module_once.py
 python3 tests/test_graphics_limit.py
 python3 tests/test_disk_cache_names.py
-python3 tests/test_net_car.py
-python3 tests/test_iap2_names.py
 python3 tests/test_wifi_signal.py
 python3 tests/test_wifi_doze.py
 python3 tests/test_respawn.py

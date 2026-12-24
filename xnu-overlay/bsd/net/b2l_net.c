@@ -47,7 +47,6 @@
 
 #include "b2l_net_kinds.h"
 #include "b2l_net_trace.h"
-#include "b2l_net_car.h"
 
 extern void B2LNetRegistryStart(const char *name, const uint8_t *address, int wireless);
 extern errno_t hakios_apple80211_ioctl(u_long command, void *data);
@@ -102,11 +101,6 @@ static struct b2l_net_counts {
  * report made at a link's end is that link's own. */
 static struct b2l_net_kinds b2l_net_kinds_out, b2l_net_kinds_in;
 static unsigned b2l_net_links;
-
-/* Round 144: a car's AirPlay on this link (b2l_net_car.h; under b2l_net_lock). b2l_net_car=0: left as it comes. */
-static struct b2l_net_car b2l_net_car;
-static int b2l_net_car_on = 1;
-static int b2l_net_car_connected;       /* a connection was made on a car's link, either way, some time in this boot */
 
 /*
  * Round 135, after boot 138 (b2l_net_trace.h): the first frames of each link, each as a few words, a handful to a
@@ -337,22 +331,9 @@ b2l_net_input(const uint8_t *frame, unsigned length)
 	b2l_net_kind(&b2l_net_kinds_in, frame, length);
 	lck_mtx_lock(&b2l_net_lock);
 	const int say = b2l_net_up && b2l_net_trace_note(frame, length, 0);
-	/* (what is written down above is what the car sent; what iOS gets may differ from here on) */
-	const int car = b2l_net_car_on ? b2l_net_car_frame(&b2l_net_car, mbuf_data(packet), length) : B2L_NET_CAR_NOTHING;
-	const unsigned car_changed = b2l_net_car.changed, car_held = b2l_net_car.held;
 	lck_mtx_unlock(&b2l_net_lock);
 	if (say) {
 		b2l_net_trace_say();
-	}
-	if (car == B2L_NET_CAR_CHANGED && car_changed == 1) {
-		printf("B2L NET: a car's AirPlay says that the car calls the phone (CarPlayControl): iOS is told that it does not, "
-		    "and calls the car\n");
-	} else if (car == B2L_NET_CAR_DROP) {
-		if (car_held == 1) {
-			printf("B2L NET: the car's AirPlay port refuses iOS for now: iOS is left to ask again\n");
-		}
-		mbuf_freem(packet);
-		return;
 	}
 	/* As Ethernet drivers do before ifnet_input: note the header, then step over it. */
 	header = mbuf_data(packet);
@@ -478,26 +459,6 @@ b2l_net_link_event(ifnet_t ifp, uint32_t code)
 	ifnet_event(ifp, header);
 }
 
-/* Round 144: whether a connection was ever made with a car (B2LBluetooth.cpp asks). Under b2l_net_lock. */
-static void
-b2l_net_car_note(void)
-{
-	if (b2l_net_car.cars != 0 && (b2l_net_kinds_in.tcp_accepted != 0 || b2l_net_kinds_out.tcp_accepted != 0)) {
-		b2l_net_car_connected = 1;
-	}
-}
-
-int b2l_net_car_spoken(void);
-int
-b2l_net_car_spoken(void)
-{
-	lck_mtx_lock(&b2l_net_lock);
-	b2l_net_car_note();
-	const int spoken = b2l_net_car_connected;
-	lck_mtx_unlock(&b2l_net_lock);
-	return spoken;
-}
-
 void
 b2l_net_link(int up)
 {
@@ -512,7 +473,6 @@ b2l_net_link(int up)
 		b2l_net_drop_down += b2l_net_count;
 		b2l_net_head = b2l_net_count = 0;
 	} else {
-		b2l_net_car_note();
 		/* round 135: this link's own counts by kind */
 		bzero(&b2l_net_kinds_out, sizeof(b2l_net_kinds_out));
 		bzero(&b2l_net_kinds_in, sizeof(b2l_net_kinds_in));
@@ -521,8 +481,6 @@ b2l_net_link(int up)
 		PE_parse_boot_argn("b2l_net_trace", &b2l_net_trace_on, sizeof(b2l_net_trace_on));
 		b2l_net_trace_first[0] = b2l_net_trace_first[1] = b2l_net_trace_later = 0;
 		clock_get_uptime(&b2l_net_trace_since);
-		PE_parse_boot_argn("b2l_net_car", &b2l_net_car_on, sizeof(b2l_net_car_on));
-		bzero(&b2l_net_car, sizeof(b2l_net_car));
 	}
 	lck_mtx_unlock(&b2l_net_lock);
 	uint64_t now, ns;
@@ -671,7 +629,6 @@ b2l_net_report(void)
 	static struct b2l_net_kinds kinds[2];   /* (only the radio's thread reports) */
 	static char opened[2][96], udp[2][96];
 	static unsigned told_link, told;
-	struct b2l_net_car car;
 	unsigned links;
 	int up;
 
@@ -690,7 +647,6 @@ b2l_net_report(void)
 	drop_full = b2l_net_drop_full;
 	drop_other = b2l_net_drop_other;
 	deepest = b2l_net_deepest;
-	car = b2l_net_car;
 	lck_mtx_unlock(&b2l_net_lock);
 	/* Round 135: the link's own frames by kind, what came first. "Opened": a connection asked for (TCP SYN);
 	 * "accepted": the yes to one (SYN with ACK); "refused": a reset. So a car that asks for the phone's CarPlay
@@ -710,10 +666,6 @@ b2l_net_report(void)
 		    "TCP %u (opened %u, to ports%s; accepted %u, refused %u); ICMP %u, IGMP %u, later pieces %u\n", links,
 		    d ? "out" : "in", k->alone, k->everyone, k->groups, k->udp, k->mdns, udp[d], k->tcp, k->tcp_opened,
 		    opened[d], k->tcp_accepted, k->tcp_refused, k->icmp, k->igmp, k->pieces);
-	}
-	if (car.cars != 0) {            /* round 144 */
-		b2l_diag_record("B2L NET: link %u: a car's AirPlay announced %u times, %u of them with CarPlayControl taken out for iOS; "
-		    "its port's refusals held back %u\n", links, car.cars, car.changed, car.held);
 	}
 	b2l_diag_record("B2L NET: en0 link %s; out %llu frames (%llu bytes, %llu dropped: ARP %u, IPv4 %u, IPv6 %u, other %u; "
 	    "DHCP %u, DNS %u, TCP opened %u); in %llu frames (%llu bytes, %llu dropped: ARP %u, IPv4 %u, IPv6 %u, "

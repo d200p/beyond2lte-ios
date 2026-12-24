@@ -423,3 +423,11 @@ VideoToolbox for `504*4032,0 3024*4032x3024*3024` of a picture of 4032x3024: a c
 
 To read: `B2L scale N: 4032x3024 '420f' 0,0 4032x3024 -> ...: by the processor`, and no `is asked of a picture of`.
 
+
+**The film was lost for the same reason.** The recording ran for seven seconds and left a `.MOV` of 5 KB: "primary video: inf--inf". CMCapture's
+pixel transfer node multiplies `FinalCropRect` by the picture's size as well, saw a source thousands of times too wide for 1920x1080,
+and since a scaler goes down 16 times at most it wanted a picture in between of 30720x17280, for every frame. The kernel refused each
+one ("B2L SURF FORMAT: '420v' 30720x17280 ... NOT MADE"). With the crop in parts of the picture there is nothing in between. What is not
+known is whether the software HEVC encoder keeps up with 1080p.
+
+The one photograph that was saved in that boot is a corner of the scene, a few dozen pixels, enlarged to 4032x3024: the same mistake.

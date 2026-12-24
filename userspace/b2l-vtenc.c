@@ -34,8 +34,6 @@
  * process: no call is replaced.
  *
  * Rounds 146 and 147, airplayd: the encoder of CarPlay's picture, which b2l-vtenc-car.c makes and explains.
- * videocodecd, which starts at every boot, registers the same one for a codec of nobody's and tries it on a few pictures
- * (b2l-h264-check.c), so that what CarPlay would show is known without a car.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
@@ -57,8 +55,6 @@ const char *b2l_vtenc_test_progname(void);
 #else
 #define B2L_VTENC_ENTRY __attribute__((constructor)) static void
 #endif
-
-void b2l_h264_check_later(void) __attribute__((visibility("hidden")));    /* b2l-h264-check.c */
 
 /* iOS keeps a log line as its format's place in the program and its values; this library is in no list of formats the
  * computer has, so its lines came out as a number (boot 153). The whole text is one value now. */
@@ -105,8 +101,6 @@ b2l_vtenc_init(void)
 	if (strcmp(getprogname(), "videocodecd")) {
 		return;
 	}
-	b2l_vtenc_carplay(B2L_CAR_TRY, "the try-out of the car's picture");
-	b2l_h264_check_later();
 	memset(&host, 0, sizeof(host));
 	void *codec = dlopen(B2L_VTENC_CODEC, RTLD_NOW | RTLD_LOCAL);
 	void *vt = dlopen(B2L_VTENC_TOOLBOX, RTLD_NOW | RTLD_GLOBAL);

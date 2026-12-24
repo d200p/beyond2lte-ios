@@ -9,7 +9,7 @@ looked up at all. Whatever is missing (the codec, its function, VideoToolbox, it
 that holds nothing) nothing is registered and the log says what. A registration that fails is reported.
 
 Rounds 146 and 147: airplayd registers the encoder of CarPlay's picture for 'ftvc' and does nothing else, videocodecd registers
-the same one for a codec of nobody's and asks for its try-out, no other program does either; what is missing is said. The
+nothing of the kind, no other program does either; what is missing is said. The
 encoder itself is tests/test_vtenc_car.py's.
 """
 from pathlib import Path
@@ -62,8 +62,6 @@ const CFBooleanRef kCFBooleanFalse = &false_object, kCFBooleanTrue = &true_objec
 static const char *program = "videocodecd";
 const char *b2l_vtenc_test_progname(void) { return program; }
 static int codec_handle, toolbox_handle;         /* their addresses are the handles */
-static int checks;                                             /* the try-out of b2l-h264-check.c asked for */
-void b2l_h264_check_later(void) { checks++; }
 /* b2l-vtenc-car.c's side */
 static int cars, car_status;
 static uint32_t car_codec;
@@ -75,7 +73,7 @@ static uint32_t codec_type;
 static const void *info_given, *create_given;
 static const void *dict_keys[3], *dict_values[3];
 static const void *dict_key_calls, *dict_value_calls;
-static char last_log[400], log_before[400];
+static char last_log[400];
 static const char *key_id = "EncoderID", *key_name = "EncoderName", *key_hardware = "IsHardwareAccelerated", *key_empty;
 static int dictionary;                                         /* its address is the dictionary */
 static void codec_create(void) {}
@@ -118,18 +116,17 @@ void test_log(const char *format, ...) {
   if (!strncmp(c, "%{public}s", 10)) { plain[n++] = '%'; plain[n++] = 's'; c += 9; } else plain[n++] = *c;
  }
  plain[n] = 0;
- snprintf(log_before, sizeof(log_before), "%s", last_log);
  vsnprintf(last_log, sizeof(last_log), plain, arguments); va_end(arguments);
 }
 static void fresh(void) {
  program = "videocodecd"; codec_loads = toolbox_loads = has_create = has_register = 1; key_holds = has_keys = 7;
  opens = lookups = registered = status_to_give = made = released = logs = 0; codec_type = 0;
- info_given = create_given = NULL; last_log[0] = log_before[0] = 0;
- cars = car_status = checks = 0; car_codec = 0; car_why = NULL;
+ info_given = create_given = NULL; last_log[0] = 0;
+ cars = car_status = 0; car_codec = 0; car_why = NULL;
 }
 static void refused(const char *why) {
  b2l_vtenc_init();
- assert(!registered && !made && !released && logs == 2);
+ assert(!registered && !made && !released && logs == 1);
  assert(strstr(last_log, "no software HEVC encoder registered") && strstr(last_log, why));
 }
 int main(void) {
@@ -139,7 +136,7 @@ int main(void) {
  fresh(); program = "cameracaptured"; b2l_vtenc_init(); assert(!opens && !registered && !logs);
  /* videocodecd with everything there: once, for 'hvc1', under its own identifier, as software */
  fresh(); b2l_vtenc_init();
- assert(opens == 2 && registered == 1 && made == 1 && released == 1 && logs == 2);
+ assert(opens == 2 && registered == 1 && made == 1 && released == 1 && logs == 1);
  assert(codec_type == 0x68766331u && codec_type == (('h' << 24) | ('v' << 16) | ('c' << 8) | '1'));
  assert(info_given == &dictionary && create_given == (const void *)(uintptr_t)codec_create);
  assert(dict_key_calls == &kCFTypeDictionaryKeyCallBacks && dict_value_calls == &kCFTypeDictionaryValueCallBacks);
@@ -149,7 +146,7 @@ int main(void) {
  assert(strstr(last_log, "registered for 'hvc1', status 0 ") && strstr(last_log, "software"));
  /* a registration VideoToolbox refuses is said, with its number, and the dictionary still goes back */
  fresh(); status_to_give = -12910; b2l_vtenc_init();
- assert(registered == 1 && released == 1 && logs == 2 && strstr(last_log, "status -12910 "));
+ assert(registered == 1 && released == 1 && logs == 1 && strstr(last_log, "status -12910 "));
  /* whatever is missing: nothing registered, and the line says what */
  fresh(); codec_loads = 0; refused("VCPHEVC.videocodec does not load");
  fresh(); has_create = 0; refused("no function that makes an encoder");
@@ -161,13 +158,12 @@ int main(void) {
  }
  /* the first thing missing is the one named */
  fresh(); codec_loads = 0; toolbox_loads = 0; refused("VCPHEVC.videocodec does not load");
- /* videocodecd, and it alone, tries CarPlay's picture, with the car's encoder under a codec of nobody's */
- fresh(); b2l_vtenc_init(); assert(checks == 1 && cars == 1 && car_codec == (('b' << 24) | ('2' << 16) | ('l' << 8) | 'c'));
- assert(strstr(log_before, "in videocodecd: iOS's plain H.264 encoder registered for the try-out") && strstr(log_before, "status 0 "));
- fresh(); program = "cameracaptured"; b2l_vtenc_init(); assert(!checks && !cars);
+ /* the car's encoder is airplayd's alone */
+ fresh(); b2l_vtenc_init(); assert(!cars);
+ fresh(); program = "cameracaptured"; b2l_vtenc_init(); assert(!cars);
  /* airplayd: the car's encoder for 'ftvc', and nothing of videocodecd's */
  fresh(); program = "airplayd"; b2l_vtenc_init();
- assert(!opens && !lookups && !registered && !made && !checks && cars == 1 && logs == 1);
+ assert(!opens && !lookups && !registered && !made && cars == 1 && logs == 1);
  assert(car_codec == (('f' << 24) | ('t' << 16) | ('v' << 8) | 'c') && strstr(last_log, "registered for the car's picture, status 0 "));
  fresh(); program = "airplayd"; car_status = -5; b2l_vtenc_init(); assert(logs == 1 && strstr(last_log, "status -5 "));
  fresh(); program = "airplayd"; car_why = "a reason"; b2l_vtenc_init();
@@ -207,5 +203,4 @@ assert 'PE_parse_boot_argn("b2l_vtenc"' in seed and "B2L_VTENC_LIBRARY" in seed
 paths = (ROOT / "xnu-overlay/bsd/kern/b2l_device_paths.h").read_text(encoding="utf-8")
 assert '"/usr/libexec/videocodecd")) return B2L_DEVICE_VIDEOCODEC;' in paths
 assert '"/usr/libexec/airplayd")) return B2L_DEVICE_AIRPLAY;' in paths
-assert "userspace/b2l-h264-check.c" in build and "'-framework', 'VideoToolbox'" in build
 print("test_vtenc: sources ok")
