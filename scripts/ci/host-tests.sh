@@ -131,6 +131,7 @@ python3 tests/test_iap2_trace.py
 python3 tests/test_miss.py
 python3 tests/test_ycc.py
 python3 tests/test_pass_clock.py
+python3 tests/test_ra_forget.py
 python3 tests/test_written.py
 python3 tests/test_surface_at.py
 python3 tests/test_const_table.py

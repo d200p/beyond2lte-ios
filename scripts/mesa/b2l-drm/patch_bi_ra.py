@@ -290,6 +290,43 @@ b2l_ra_begin(bi_context *ctx, struct b2l_ra *r)
       b2l_ra_mark(ctx, r, block);
 }
 
+/* Node j met `spilled`, which is out of the program now. */
+static void
+b2l_ra_part(struct lcra_state *l, unsigned j, unsigned spilled)
+{
+   nodearray *other = &l->linear[j];
+   nodearray_sparse *there;
+
+   if (!nodearray_is_sparse(other)) {
+      other->dense[spilled] = 0;
+      return;
+   }
+   nodearray_sparse_search(other, spilled, &there);
+   if (nodearray_sparse_key(there) == spilled)
+      *there = nodearray_encode(spilled, 0);
+}
+
+/* `spilled` meets nobody. A neighbour that went before it has left a zero here and has an empty row, which cannot be
+ * searched: it is passed over. */
+static void
+b2l_ra_forget(struct lcra_state *l, unsigned spilled)
+{
+   nodearray *row = &l->linear[spilled];
+
+   if (nodearray_is_sparse(row)) {
+      nodearray_sparse_foreach(row, elem) {
+         if (nodearray_sparse_value(elem))
+            b2l_ra_part(l, nodearray_sparse_key(elem), spilled);
+      }
+   } else {
+      for (unsigned j = 0; j < l->node_count; ++j) {
+         if (row->dense[j])
+            b2l_ra_part(l, j, spilled);
+      }
+   }
+   nodearray_reset(row);
+}
+
 /*
  * `spilled` went to memory. What replaced it are new nodes, each written and read next to one instruction, so between blocks
  * nothing else changed; they are in blocks that are gone through again, as are those with a tied instruction, which
@@ -300,7 +337,6 @@ b2l_ra_spilled(bi_context *ctx, struct b2l_ra *r, unsigned spilled)
 {
    struct lcra_state *l = r->l;
    const unsigned first = l->node_count;
-   nodearray *row = &l->linear[spilled];
 
    bi_foreach_instr_global(ctx, ins) {
       bool named = false;
@@ -316,44 +352,17 @@ b2l_ra_spilled(bi_context *ctx, struct b2l_ra *r, unsigned spilled)
       }
    }
 
-   if (nodearray_is_sparse(row)) {
-      nodearray_sparse_foreach(row, elem) {
-         nodearray *other = &l->linear[nodearray_sparse_key(elem)];
-
-         if (nodearray_is_sparse(other)) {
-            nodearray_sparse *there;
-
-            nodearray_sparse_search(other, spilled, &there);
-            if (nodearray_sparse_key(there) == spilled)
-               *there = nodearray_encode(spilled, 0);
-         } else {
-            other->dense[spilled] = 0;
-         }
-      }
-   } else {
-      for (unsigned j = 0; j < l->node_count; ++j) {
-         nodearray *other = &l->linear[j];
-
-         if (!row->dense[j])
-            continue;
-         if (nodearray_is_sparse(other)) {
-            nodearray_sparse *there;
-
-            nodearray_sparse_search(other, spilled, &there);
-            if (nodearray_sparse_key(there) == spilled)
-               *there = nodearray_encode(spilled, 0);
-         } else {
-            other->dense[spilled] = 0;
-         }
-      }
-   }
-   nodearray_reset(row);
+   b2l_ra_forget(l, spilled);
    r->half[spilled] = r->full[spilled] = 0;
 
    b2l_ra_room(r, ctx->ssa_alloc);
    l->node_count = ctx->ssa_alloc;
-   for (unsigned node = first; node < ctx->ssa_alloc; ++node)
-      b2l_ra_allowed(ctx, r, node);
+   bi_foreach_instr_global(ctx, ins) {
+      bi_foreach_dest(ins, d) {
+         if (ins->dest[d].value >= first)
+            b2l_ra_allowed(ctx, r, ins->dest[d].value);
+      }
+   }
 
    bi_foreach_block_rev(ctx, block) {
       bool changed = false;
