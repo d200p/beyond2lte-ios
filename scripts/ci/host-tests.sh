@@ -172,6 +172,7 @@ python3 tests/test_net_car.py
 python3 tests/test_iap2_names.py
 python3 tests/test_wifi_signal.py
 python3 tests/test_wifi_doze.py
+python3 tests/test_respawn.py
 bash tests/test-persistent-log.sh
 python3 tests/test_jetsam_graphics_limit.py
 python3 tests/test_exception_classes.py

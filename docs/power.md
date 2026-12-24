@@ -71,3 +71,6 @@ stock switches it off through the monitor after 2 to 3.5 ms), and the Wi-Fi chip
 
 Not done: a memory clock that follows the load with the display on, as stock has (a change under a running panel left stripes in
 boots 33 to 35); the processors' deep idle; the whole Wi-Fi chip's sleep; the flash's (hibern8).
+
+What starts the same program for ever is named too: `B2L RESPAWN` (`b2l_respawn.h`) has the job's label and arguments at the fifth
+start and at each doubling. With the label a job can be told to stay off by launchd's own list.

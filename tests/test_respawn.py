@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Round 148: the job that starts the same program for ever (xnu-overlay/bsd/kern/b2l_respawn.h)."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = r"""
+#include <assert.h>
+#include <stdio.h>
+#include "b2l_respawn.h"
+static struct b2l_respawn r;
+int main(void) {
+	uint32_t span = 0;
+	/* seputil's way: every ten seconds; told at 5, 10, 20, 40 */
+	unsigned lines = 0;
+	for (unsigned i = 1; i <= 40; i++) {
+		const uint32_t n = b2l_respawn_started(&r, "/usr/libexec/seputil", 400 + 10 * i, &span);
+		assert(n == (i == 5 || i == 10 || i == 20 || i == 40 ? i : 0));
+		if (n) { lines++; assert(span == 10 * (i - 1)); }
+		/* others between, none of them often: more than the table holds */
+		char other[32];
+		snprintf(other, sizeof(other), "/usr/libexec/o%u", i * 7);
+		assert(!b2l_respawn_started(&r, other, 400 + 10 * i, &span) && !b2l_respawn_started(&r, other + 1, 401 + 10 * i, &span));
+	}
+	assert(lines == 4);
+	/* a pause of more than thirty seconds begins again */
+	for (unsigned i = 0; i < 9; i++) assert(!b2l_respawn_started(&r, "/bin/a", 2000 + 31 * i, &span));
+	assert(!b2l_respawn_started(&r, "/usr/libexec/seputil", 5000, &span));
+	/* so many lines and no more */
+	for (unsigned i = 0; i < 400; i++) (void)b2l_respawn_started(&r, i & 1 ? "/bin/x" : "/bin/y", 6000 + i, &span);
+	for (unsigned k = 0; k < 40; k++) {
+		char other[32];
+		snprintf(other, sizeof(other), "/bin/z%u", k);
+		for (unsigned i = 0; i < 5; i++) if (b2l_respawn_started(&r, other, 7000 + 10 * k, &span)) lines++;
+	}
+	assert(r.told == B2L_RESPAWN_TOLD);
+
+	static const char strings[] = "seputil\0--art\0recover\0PATH=/usr/bin\0XPC_SERVICE_NAME=com.example.job\0LAST=1";
+	const char *env = strings + 22, *end = strings + sizeof(strings);
+	char out[80];
+	assert(!strcmp(b2l_respawn_value(env, end, "XPC_SERVICE_NAME="), "com.example.job"));
+	assert(!b2l_respawn_value(env, end, "NONE=") && !strcmp(b2l_respawn_value(env, end, "LAST="), "1"));
+	assert(!b2l_respawn_value(env, end - 1, "LAST="));              /* a string without its end is not read */
+	b2l_respawn_arguments(strings, env, out, sizeof(out));
+	assert(!strcmp(out, " --art recover"));
+	b2l_respawn_arguments(strings, env, out, 7);
+	assert(!strcmp(out, " --art"));
+	b2l_respawn_arguments(strings, strings + 8, out, sizeof(out));
+	assert(!out[0]);
+	puts("the job that starts the same program for ever: found, named, told a few times PASS");
+	return 0;
+}
+"""
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td)
+    (d / "t.c").write_text(SRC)
+    subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                    "-I" + str(ROOT / "xnu-overlay/bsd/kern"), str(d / "t.c"), "-o", str(d / "t")], check=True)
+    subprocess.run([str(d / "t")], check=True)

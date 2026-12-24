@@ -7,6 +7,7 @@
 #define B2L_EXEC_GPU_UI_H
 #define B2L_GPU_UI_EXECUTABLE "/usr/libexec/backboardd"
 #include "b2l_kbd_paths.h"
+#include "b2l_respawn.h"
 extern int b2l_gpu_ui_is_ready(void);
 extern const char b2l_gpu_ui_setting[];
 /* S10 port: the keyboard relief library goes into every app (b2l_kbd_paths.h,
@@ -24,6 +25,25 @@ b2l_gpu_ui_enabled(void)
 	PE_parse_boot_argn("b2l_gpu_ui", &enabled, sizeof(enabled));
 	return enabled == 1 && b2l_gpu_ui_is_ready();
 }
+/* Round 148 (b2l_respawn.h). One start at a time: one that finds another here is not counted. */
+static void
+b2l_exec_respawn(struct image_params *imgp, const char *path)
+{
+	static struct b2l_respawn starts;
+	static uint32_t busy;
+	uint32_t free = 0, span = 0;
+	if (!__atomic_compare_exchange_n(&busy, &free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	const uint32_t count = b2l_respawn_started(&starts, path, (uint32_t)(ns / NSEC_PER_SEC), &span);
+	__atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+	if (count == 0 || strcmp(path, "/usr/libexec/xpcproxy") == 0) return;   /* launchd's own step before each */
+	char arguments[80];
+	const char *label = b2l_respawn_value(imgp->ip_endargv, imgp->ip_strendp, "XPC_SERVICE_NAME=");
+	b2l_respawn_arguments(imgp->ip_startargv, imgp->ip_endargv, arguments, sizeof(arguments));
+	b2l_early_trace("B2L RESPAWN: %.60s: started %u times in %u s; label %.60s; arguments%s\n", path, count, span,
+	    label != NULL ? label : "(none)", arguments);
+}
 static int
 b2l_exec_gpu_ui(struct image_params *imgp, int pointer_size)
 {
@@ -31,6 +51,7 @@ b2l_exec_gpu_ui(struct image_params *imgp, int pointer_size)
 	if (pointer_size != 8) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 	if (b2l_kbd_app_path(path)) b2l_launch_starts(path);
+	b2l_exec_respawn(imgp, path);
 	if (!b2l_gpu_ui_enabled()) return 0;
 	const char *setting = b2l_gpu_ui_setting;
 	if (!strcmp(path, B2L_GPU_UI_EXECUTABLE)) {

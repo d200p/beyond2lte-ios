@@ -12,6 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 TEST = r'''
 #include <assert.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #define EXECUTABLE_KEY "executable_path="
@@ -20,7 +23,7 @@ TEST = r'''
 #undef CAST_USER_ADDR_T
 #define CAST_USER_ADDR_T(a) ((const char *)(a))
 struct image_params {
- char *ip_strings, *ip_endargv, *ip_strendp;
+ char *ip_strings, *ip_startargv, *ip_endargv, *ip_strendp;
  int ip_argspace, ip_strspace, ip_envc;
 };
 static int boot_arg = -1, ready, add_error, added;
@@ -29,7 +32,15 @@ static int PE_parse_boot_argn(const char *name, void *value, int size) {
  if (boot_arg < 0) return 0;
  *(int *)value = boot_arg; return 1;
 }
-static void b2l_early_trace(const char *format, ...) { (void)format; }
+static char said[256];
+static void b2l_early_trace(const char *format, ...) {
+ if (strncmp(format, "B2L RESPAWN", 11)) return;
+ va_list a; va_start(a, format); vsnprintf(said, sizeof said, format, a); va_end(a);
+}
+#define NSEC_PER_SEC 1000000000ull
+static uint64_t now_ns;         /* round 148: b2l_respawn.h */
+static uint64_t mach_absolute_time(void) { return now_ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static int exec_add_user_string(struct image_params *i, const char *s, int seg, int nul) {
  (void)seg; (void)nul; if (add_error) return add_error;
  size_t n = strlen(s) + 1; memcpy(i->ip_strendp, s, n); i->ip_strendp += n;
@@ -50,7 +61,7 @@ static char area[4096];
 static struct image_params setup(const char *path, const char *env) {
  struct image_params i; memset(area, 0, sizeof area); added = 0;
  int n = snprintf(area, sizeof area, "%s%s", EXECUTABLE_KEY, path);
- i.ip_strings = area; i.ip_endargv = area + n + 1; i.ip_strendp = i.ip_endargv;
+ i.ip_strings = area; i.ip_startargv = i.ip_endargv = area + n + 1; i.ip_strendp = i.ip_endargv;
  if (env) { strcpy(i.ip_endargv, env); i.ip_strendp += strlen(env) + 1; }
  i.ip_argspace = 2048; i.ip_strspace = 2048; i.ip_envc = env ? 1 : 0;
  return i;
@@ -58,6 +69,13 @@ static struct image_params setup(const char *path, const char *env) {
 int main(void) {
  const char *bbd = "/usr/libexec/backboardd";
  struct image_params i;
+ /* Round 148: the job behind a program that starts again and again; launchd's step before each is not one. */
+ for (unsigned k = 0; k < 5; k++) {
+  now_ns += 10 * NSEC_PER_SEC;
+  i = setup("/usr/libexec/xpcproxy", "XPC_SERVICE_NAME=com.example.job"); assert(!b2l_exec_gpu_ui(&i, 8) && !said[0]);
+  i = setup("/usr/libexec/seputil", "XPC_SERVICE_NAME=com.example.job"); assert(!said[0] && !b2l_exec_gpu_ui(&i, 8));
+ }
+ assert(!strcmp(said, "B2L RESPAWN: /usr/libexec/seputil: started 5 times in 40 s; label com.example.job; arguments\n"));
  ready = 1;
  i = setup(bbd, "HOME=/"); assert(!b2l_exec_gpu_ui(&i, 8) && added == 1 && i.ip_envc == 2);
  assert(i.ip_argspace == 2048 - (int)sizeof(b2l_gpu_ui_setting) - 8);
