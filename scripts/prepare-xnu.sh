@@ -108,6 +108,7 @@ python3 "$repo_root/scripts/apply-board-patches.py" "$xnu_path" \
   "$repo_root/patches/0093-b2l-ios27-network-statistics.patch" \
   "$repo_root/patches/0094-b2l-platform-validation-category.patch" \
   "$repo_root/patches/0095-b2l-copy-window-faults.patch" \
+  "$repo_root/patches/0096-b2l-connect-before-address.patch" \
   "$repo_root/patches/0100-b2l-try-mark.patch"
 # New files have separate provenance and are kept as an overlay.
 while IFS= read -r -d '' source_file; do

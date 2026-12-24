@@ -10,7 +10,8 @@ read; data that does not add up is refused; and only a run with every picture th
 On a Mac the program itself is built and run, with the car's encoder of this tree (userspace/b2l-vtenc-car.c) in front of the
 Mac's own: what it prints goes to the log of the build, to be read before the phone gets it. A Mac's encoder that is not good
 does not stop the build, it is another system's. Pictures that two programs cannot share do: those are ours to ask for. So
-does a program that falls (boot 156: the car's encoder read an argument that is not there).
+does a program that falls (boot 156: the car's encoder read an argument that is not there), and an encoder that keeps back as
+many pictures as CarPlay lets be inside it (boot 158: each waited for the other).
 Round 148: on the Mac of build 141 it did not come to an end, before the car's encoder had said a word. Where it stands then
 goes to the log too (sample).
 """
@@ -30,7 +31,7 @@ static uint64_t gap(int a, int b) { return (uint64_t)(a > b ? a - b : b - a); }
 static struct b2l_h264_result measure(unsigned t) {
  struct b2l_h264_result r; memset(&r, 0, sizeof(r));
  for (unsigned i = 0; i < 4; i++) b2l_h264_compare(picture, ROW, W, H / 4 * i, H / 4 * (i + 1), t, &r.error[i], &r.detail[i]);
- r.given = r.shared = r.out = 15; r.decoded = 15; r.last = 14; return r;
+ r.given = r.shared = r.out = 15; r.held = 1; r.decoded = 15; r.last = 14; return r;
 }
 int main(int argc, char **argv) {
  (void)argc; picture = malloc(ROW * H); assert(picture); memset(picture, 9, ROW * H);
@@ -60,6 +61,7 @@ int main(int argc, char **argv) {
  r = measure(14); r.out = 1; assert(!b2l_h264_good(&r));
  r = measure(14); r.shared = 0; assert(!b2l_h264_good(&r));                       /* boot 155 */
  r = measure(14); r.shared = 14; assert(!b2l_h264_good(&r));
+ r = measure(14); r.held = 2; assert(!b2l_h264_good(&r));                         /* boot 158 */
  r = measure(14); r.failed = 1; assert(!b2l_h264_good(&r));
  r = measure(14); r.last = 0; assert(!b2l_h264_good(&r));
  r = measure(14); r.decoded = 0; assert(!b2l_h264_good(&r));
@@ -71,6 +73,7 @@ int main(int argc, char **argv) {
  const uint8_t two[] = { 0,0,0,2, 0x41,0x9a, 0,0,0,5, 0x41,0x00,0x1c,0x22,0x80 };
  assert(b2l_h264_slices(two, sizeof(two), &first) == 2 && first == 3600);
  assert(b2l_h264_slices(two, sizeof(two) - 1, &first) == -1);                     /* cut */
+ assert(b2l_h264_whole(one, sizeof(one)) == 1 && !b2l_h264_whole(two, sizeof(two)) && !b2l_h264_whole(one, 11) && !b2l_h264_whole(one, 0));
  const uint8_t zero[] = { 0,0,0,0 }, tail[] = { 0,0,0,2, 0x41,0x9a, 0,0 }, blank[] = { 0,0,0,4, 0x41,0,0,0 };
  assert(b2l_h264_slices(zero, sizeof(zero), &first) == -1 && b2l_h264_slices(tail, sizeof(tail), &first) == -1);
  assert(b2l_h264_slices(blank, sizeof(blank), &first) == -1 && b2l_h264_slices(one, 0, &first) == 0);
@@ -79,7 +82,8 @@ int main(int argc, char **argv) {
   for (int k = 0; k < 20000; k++) {
    size_t n = (seed = seed * 1103515245u + 12345u) >> 16 & 31; uint8_t *d = malloc(n + !n);
    for (size_t i = 0; i < n; i++) { seed = seed * 1103515245u + 12345u; d[i] = i % 4 < 3 && (seed >> 20 & 3) ? 0 : (uint8_t)(seed >> 16) & 15; }
-   int got = b2l_h264_slices(d, n, &first); assert(got >= -1 && got < 8); free(d);
+   int got = b2l_h264_slices(d, n, &first); assert(got >= -1 && got < 8);
+   got = b2l_h264_whole(d, n); assert(got == 0 || got == 1); free(d);
   }
  }
  { /* once in a boot, also when the first did not come back; without a name or a file, each time */
@@ -123,6 +127,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 ran.wait()
         print(f"on this Mac ({how}):\n{said.read_text(errors='replace')}")
         assert ran.returncode != 2, "the car's encoder gives pictures two programs cannot share"
+        assert ran.returncode != 4, "the car's encoder keeps pictures back: the virtual display would wait for them for ever"
         assert not fell, "the car's encoder ends the program it is in"
 source = (ROOT / "userspace/b2l-h264-check.c").read_text(encoding="utf-8")
 assert "kVTEncodeInfo_FrameDropped" in source and "kCFBooleanFalse };\n" in source

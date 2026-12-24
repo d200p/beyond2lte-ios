@@ -19,6 +19,10 @@
  * videocodecd tried it again, three of them. It is tried once in a boot now, whatever becomes of it: B2L_CHECK_MARKER holds
  * the boot's name, and a videocodecd that finds it there leaves the try out and says so.
  *
+ * Round 149, boot 158: GOOD again, and nothing in the car. It gave its fifteen pictures one after the other and then asked for
+ * all of them; the virtual display does not give a third while two have not come back, and the encoder was waiting for it. So
+ * the pictures inside the encoder are counted before each new one, and as many as the display allows is NOT GOOD.
+ *
  * With B2L_H264_CHECK_MAIN it is a program of its own for a Mac: the same encoder is there (tests/test_h264_check.py).
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -33,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #ifndef B2L_H264_CHECK_MAIN
 #include <os/log.h>
 #include <sys/sysctl.h>
@@ -61,13 +66,14 @@ static const struct one all[] = {
 struct run {
 	struct b2l_h264_result r;
 	VTDecompressionSessionRef decoder;
+	unsigned back;                  /* pictures the encoder has answered for, well or not */
 };
 
 static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void
 say(const char *format, ...)
 {
-	char line[420];
+	char line[640];
 	va_list ap;
 	va_start(ap, format);
 	vsnprintf(line, sizeof(line), format, ap);
@@ -137,6 +143,7 @@ encoded(void *context, void *frame, OSStatus status, VTEncodeInfoFlags flags, CM
 	struct run *run = context;
 	if (flags & kVTEncodeInfo_FrameDropped) {
 		run->r.dropped++;
+		__atomic_add_fetch(&run->back, 1, __ATOMIC_RELEASE);
 		return;
 	}
 	CMBlockBufferRef block = status == noErr && sample != NULL ? CMSampleBufferGetDataBuffer(sample) : NULL;
@@ -145,8 +152,10 @@ encoded(void *context, void *frame, OSStatus status, VTEncodeInfoFlags flags, CM
 	if (copy == NULL || CMBlockBufferCopyDataBytes(block, 0, bytes, copy) != kCMBlockBufferNoErr) {
 		run->r.failed++;
 		free(copy);
+		__atomic_add_fetch(&run->back, 1, __ATOMIC_RELEASE);
 		return;
 	}
+	run->r.whole += (unsigned)b2l_h264_whole(copy, bytes);
 	if (run->r.out++ == 0) {
 		run->r.first_bytes = (unsigned)bytes;
 	} else {
@@ -171,6 +180,20 @@ encoded(void *context, void *frame, OSStatus status, VTEncodeInfoFlags flags, CM
 	if (run->decoder != NULL) {
 		VTDecompressionSessionDecodeFrame(run->decoder, sample, 0, frame, NULL);
 	}
+	__atomic_add_fetch(&run->back, 1, __ATOMIC_RELEASE);
+}
+
+/* The pictures still inside the encoder. As many as the display allows: a tenth of a second for one to come back, as the
+ * encoder may answer from another thread. */
+static unsigned
+inside(const struct run *run)
+{
+	unsigned n = run->r.given - __atomic_load_n(&run->back, __ATOMIC_ACQUIRE);
+	for (int i = 0; i < 100 && n >= B2L_CHECK_INSIDE; i++) {
+		usleep(1000);
+		n = run->r.given - __atomic_load_n(&run->back, __ATOMIC_ACQUIRE);
+	}
+	return n;
 }
 
 static bool
@@ -260,6 +283,11 @@ try_one(const struct one *one, struct b2l_h264_result *result)
 		run.r.given++;
 		if (status != noErr) {
 			run.r.failed++;
+			__atomic_add_fetch(&run.back, 1, __ATOMIC_RELEASE);      /* it does not come back */
+		}
+		if (run.r.held < B2L_CHECK_INSIDE) {
+			unsigned held = inside(&run);
+			run.r.held = held > run.r.held ? held : run.r.held;
 		}
 		total += took;
 		if (took > run.r.worst_us) {
@@ -279,10 +307,10 @@ try_one(const struct one *one, struct b2l_h264_result *result)
 	struct b2l_h264_result *r = &run.r;
 	r->average_us = r->given ? (unsigned)(total / r->given) : 0;
 	int good = b2l_h264_good(r);
-	say("b2l-vtenc: CarPlay's picture, %s: %s: %u given, %u of them to be shared, %u out, %u thrown away, %u failed; first %u bytes, the others %u each; "
+	say("b2l-vtenc: CarPlay's picture, %s: %s: %u given, %u of them to be shared, %u out (%u whole), at most %u kept back, %u thrown away, %u failed; first %u bytes, the others %u each; "
 	    "%d slices, the last from macroblock %u of %u; %u.%u ms each, %u at worst; decoded %u, of the last one (%u) by quarters detail "
 	    "%u%% %u%% %u%% %u%%, error x10 %u %u %u %u; usage %d, limits %d, own settings %d",
-	    one->name, good ? "GOOD" : "NOT GOOD", r->given, r->shared, r->out, r->dropped, r->failed, r->first_bytes,
+	    one->name, good ? "GOOD" : "NOT GOOD", r->given, r->shared, r->out, r->whole, r->held, r->dropped, r->failed, r->first_bytes,
 	    r->out > 1 ? r->later_bytes / (r->out - 1) : 0, r->slices, r->last_first, WIDTH / 16 * (HEIGHT / 16), r->average_us / 1000,
 	    r->average_us / 100 % 10, r->worst_us / 1000, r->decoded, r->last, r->detail[0], r->detail[1], r->detail[2], r->detail[3],
 	    r->error[0], r->error[1], r->error[2], r->error[3], (int)usage, (int)limits, (int)refused);
@@ -297,8 +325,8 @@ b2l_car_say(const char *line)
 	say("%s", line);
 }
 
-/* 0: the car's encoder is good here; 1: it is not, for a reason of this system's encoder; 2: its pictures cannot be shared,
- * which is ours to answer for; 3: it could not be tried */
+/* 0: the car's encoder is good here; 1: it is not, for a reason of this system's encoder; 2: its pictures cannot be shared, or
+ * 4: it keeps them back, which are ours to answer for; 3: it could not be tried */
 int
 main(void)
 {
@@ -308,7 +336,7 @@ main(void)
 	say("registered: %d%s%s", status, why != NULL ? ", " : "", why != NULL ? why : "");
 	good = try_one(&all[0], &r[0]);
 	(void)try_one(&all[1], &r[1]);
-	return good ? 0 : status != 0 || r[0].given == 0 ? 3 : r[0].shared != r[0].given ? 2 : 1;
+	return good ? 0 : status != 0 || r[0].given == 0 ? 3 : r[0].shared != r[0].given ? 2 : r[0].held >= B2L_CHECK_INSIDE ? 4 : 1;
 }
 #else
 void b2l_h264_check_later(void) __attribute__((visibility("hidden")));

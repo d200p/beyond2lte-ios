@@ -899,3 +899,23 @@ goes through the real VideoToolbox, had not come to its end there and was let go
 - the try is made once in a boot (`/private/var/tmp/b2l-h264-check.boot`): whatever becomes of it, video and pictures go on.
 
 The other calls were read again in the same way (start, the end of a session, the preparation, the properties): they were right.
+
+## Round 149: two pictures in, none out (boot 158, build 142)
+
+The self-test said GOOD, the session came up, the encoder started at 1920 x 640 and the first picture reached it, all in half a
+second. Then, thirty times a second until the end: "number of encoder pending frames (2) is at the limit (2), dropping frame".
+Both sessions of the drive encoded two pictures and sent none.
+
+**The plain encoder looks ahead.** It puts each picture in a queue and gives the first one back when it has seen some of the next
+ones (read in H264SW.videocodec, iOS 27.2.1). The virtual display allows two inside the encoder. Each waited for the other. A
+hardware encoder answers one picture with one frame, so an iPhone never comes to this. RealTime changes the encoder's threads'
+priority and nothing else; it has no MaxFrameDelayCount.
+
+- **After every picture the car's encoder asks for it back** (`userspace/b2l-vtenc-car.c`), with the plain encoder's own function
+  that ends a stream. That one hands out what is in the queue and leaves the encoder ready for the next picture; VideoToolbox lets
+  a program call it in the middle of a stream too.
+- **The self-test counts what is inside before each new picture.** It gave fifteen in a row and then asked for all of them, which
+  the car never does. As many as the display allows is NOT GOOD now, on the phone and on GitHub's Mac, where it stops the build.
+  It also says how many frames are whole ones: if all of them were, the picture would come but cost more than it should.
+
+What to look for in airplayd: no "at the limit (2)"; "Encodes" that grows with "Submits". In the self-test: "at most 0 kept back" or 1.

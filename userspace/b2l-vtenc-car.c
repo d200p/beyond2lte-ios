@@ -31,6 +31,13 @@
  * has none: VideoToolbox calls it with (encoder, frame, picture, time, duration, options, flags), and so does the plain
  * encoder read it (both read in iOS 27.2.1). One place further on, the options, none, were read as the duration.
  *
+ * Round 149, boot 158: every call right, every picture one that can be shared, and the car still showed nothing. The plain
+ * encoder looks ahead: it gives the first picture back when it has seen some of the next ones. The virtual display lets two
+ * pictures be inside the encoder and throws the third away ("number of encoder pending frames (2) is at the limit (2)"), so
+ * each waited for the other: 2 encoded, 0 sent, in both sessions. None of the encoder's properties takes the looking ahead
+ * away (RealTime is only its threads' priority), but its own function that ends a stream gives back all it holds and goes on
+ * with the next picture as before. It is called after every picture: one goes in, one comes out.
+ *
  * There is no hardware encoder on this phone yet: the block that decodes (userspace/mfc27) can encode too, and would take
  * the plain one's place here.
  */
@@ -42,7 +49,7 @@
 #include <string.h>
 #include "b2l_vtenc_car.h"
 
-struct b2l_car_state b2l_car_state = { -1, -1, -1 };
+struct b2l_car_state b2l_car_state = { -1, -1, -1, 0 };
 
 static struct b2l_car_calls car;
 
@@ -148,8 +155,20 @@ static int
 frame(void *encoder, void *which, void *picture, CMTime time, CMTime duration, const void *options, uint32_t *flags)
 {
 	struct front *f = front(encoder);
-	return ((int (*)(void *, void *, void *, CMTime, CMTime, const void *, uint32_t *))
+	int status = ((int (*)(void *, void *, void *, CMTime, CMTime, const void *, uint32_t *))
 	    bare(f->own->slot[B2L_CAR_FRAME]))(f->plain, which, picture, time, duration, options, flags);
+
+	if (status == 0) {
+		/* and out again at once; when that fails the picture is still in there, as it was before this */
+		int kept = ((int (*)(void *, CMTime))bare(f->own->slot[B2L_CAR_END]))(f->plain, time);
+		if (kept != 0 && b2l_car_state.kept == 0) {
+			char line[120];
+			b2l_car_state.kept = kept;
+			snprintf(line, sizeof(line), "the car's encoder does not give a picture back at once: %d", kept);
+			b2l_car_say(line);
+		}
+	}
+	return status;
 }
 
 static int

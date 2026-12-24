@@ -99,8 +99,9 @@ b2l_car_missing(const struct b2l_car_calls *c)
 
 /* Registers it for `codec` in this process. 0: done; *why says what is missing when it is not VideoToolbox that refused. */
 int b2l_car_register(uint32_t codec, const char **why) __attribute__((visibility("hidden")));
-/* What the last encoder made said: its status, the average rate's, and the pictures' (each 0 when done; -1: not come to it). */
-struct b2l_car_state { int made, average, shared; };
+/* What the last encoder made said: its status, the average rate's, and the pictures' (each 0 when done; -1: not come to it);
+ * and the first error of giving a picture back at once (0: none). */
+struct b2l_car_state { int made, average, shared, kept; };
 extern struct b2l_car_state b2l_car_state __attribute__((visibility("hidden")));
 /* A line for the log: the program this is in writes it. */
 void b2l_car_say(const char *line) __attribute__((visibility("hidden")));

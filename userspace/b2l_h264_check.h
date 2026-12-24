@@ -109,8 +109,32 @@ b2l_h264_slices(const uint8_t *data, size_t bytes, unsigned *last_first)
 	return at == bytes ? slices : -1;
 }
 
+/* 1 when a frame can be shown without the ones before it (a piece of kind 5) */
+static inline int
+b2l_h264_whole(const uint8_t *data, size_t bytes)
+{
+	size_t at = 0;
+	while (at + 4 < bytes) {
+		size_t length = (size_t)data[at] << 24 | (size_t)data[at + 1] << 16 | (size_t)data[at + 2] << 8 | data[at + 3];
+		at += 4;
+		if (length == 0 || length > bytes - at) {
+			return 0;
+		}
+		if ((data[at] & 31) == 5) {
+			return 1;
+		}
+		at += length;
+	}
+	return 0;
+}
+
+/* The pictures the virtual display lets be inside the encoder: with this many there it throws the next one away. */
+#define B2L_CHECK_INSIDE 2u
+
 struct b2l_h264_result {
 	unsigned given, out, dropped, failed;       /* pictures given, encoded, thrown away by the encoder, refused */
+	unsigned held;                              /* the most that were inside the encoder when the next one came */
+	unsigned whole;                             /* encoded frames that need none before them */
 	unsigned shared;                            /* of those given, how many two programs can share (IOSurfaces) */
 	unsigned first_bytes, later_bytes;          /* the first frame, all the others together */
 	int slices;
@@ -120,12 +144,16 @@ struct b2l_h264_result {
 	unsigned average_us, worst_us;              /* time of one encode call */
 };
 
-/* Good enough for the car: every picture one that backboardd can draw in, nothing thrown away, and every quarter of the last
+/* Good enough for the car: every picture one that backboardd can draw in, each back before the display's limit is reached
+ * (boot 158: never), nothing thrown away, and every quarter of the last
  * picture there with its detail. */
 static inline int
 b2l_h264_good(const struct b2l_h264_result *r)
 {
 	if (r->given == 0 || r->shared != r->given || r->out != r->given || r->dropped != 0 || r->failed != 0 || r->decoded == 0 || r->last + 1 != r->given) {
+		return 0;
+	}
+	if (r->held >= B2L_CHECK_INSIDE) {
 		return 0;
 	}
 	for (int i = 0; i < 4; i++) {

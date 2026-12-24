@@ -8,7 +8,8 @@ last list an encoder gives counts, and a pool's pictures are IOSurfaces only whe
 them. So: with the plain encoder alone they are not (boot 155 as it was), with the car's encoder they are, of the size, the
 formats and the border the plain one asked for. Every other call reaches the plain encoder as it was made, the functions it
 does not have are not offered, what it answers comes back; it is told the average rate; it is let go of with the object in
-front of it, once; whatever is missing, nothing is registered; and nothing made on the way stays behind.
+front of it, once; every picture the plain one takes is asked back at once (boot 158: it looks ahead, and CarPlay gives no third
+picture while two are inside), and one it refuses is not; whatever is missing, nothing is registered; and nothing made on the way stays behind.
 """
 from pathlib import Path
 import subprocess, sys, tempfile
@@ -117,7 +118,7 @@ static void encoder_gone(const void *o) {
 
 /* ---- the plain encoder, as iOS's: its list says nothing of IOSurfaces ---- */
 static struct session { const struct object *list; int seed; } session;
-static int plain_finalized, plain_invalidated, plain_status, seen, answer = 40, select_status, gives_nothing, attributes_status;
+static int plain_finalized, plain_invalidated, plain_status, seen, answer = 40, frame_status, end_status, inside, ends, select_status, gives_nothing, attributes_status;
 static void *plain;
 static void check_plain(void *e) { assert(e == plain); }
 static int the_attributes(void *s, const void *list) {
@@ -142,9 +143,15 @@ typedef int (*frame_fn)(void *, void *, void *, CMTime, CMTime, const void *, ui
 static const void *options_given = (void *)10;
 static int plain_frame(void *e, void *f, void *b, CMTime t, CMTime d, const void *o, uint32_t *flags) {
  check_plain(e); assert(f == (void *)5 && b == (void *)6 && t.value == 7 && t.timescale == 30 && t.epoch == 9 && d.value == 8 && o == options_given);
- *flags = 11; seen |= 1; return answer;
+ *flags = 11; seen |= 1; if (frame_status) return frame_status;
+ inside++; return 0;
 }
-static int plain_end(void *e, CMTime t) { check_plain(e); assert(t.value == 12 && t.epoch == 13); seen |= 2; return answer + 1; }
+/* looks ahead, as iOS's: what is inside comes out here and nowhere else */
+static int plain_end(void *e, CMTime t) {
+ check_plain(e); assert((t.value == 12 && t.epoch == 13) || (t.value == 7 && t.timescale == 30 && t.epoch == 9)); ends++;
+ if (end_status) return end_status;
+ inside = 0; seen |= 2; return 0;
+}
 static uintptr_t plain_other(void *e, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t g, uintptr_t h, uintptr_t i, uintptr_t j) {
  check_plain(e); assert(b == 1 && c == 2 && d == 3 && g == 4 && h == 5 && i == 6 && j == (uintptr_t)&session); seen |= 4; return (uintptr_t)-12900;
 }
@@ -204,7 +211,7 @@ static void fresh(void) {
  if (session.list) CFRelease(session.list);
  session = (struct session){ 0 }; rating_text = CFSTR("VTRating"); lacking = ""; creations = refuse_at = 0;
  registered = register_status = average = set_status = plain_finalized = plain_invalidated = plain_status = seen = select_status = 0;
- gives_nothing = attributes_status = create_status = no_table = lines = 0; maker = NULL; plain = NULL;
+ gives_nothing = attributes_status = frame_status = end_status = inside = ends = create_status = no_table = lines = 0; maker = NULL; plain = NULL;
  assert(!alive && !encoders);
 }
 static void *made(void) {
@@ -213,6 +220,7 @@ static void *made(void) {
 }
 #define TABLE(e) (((struct encoder *)(e))->table)
 #define START(e, w, h) ((int (*)(void *, void *, struct dimensions, const void *))TABLE(e)->encoder->slot[0])(e, &session, (struct dimensions){ w, h }, &answer)
+#define FRAME(e) ((frame_fn)TABLE(e)->encoder->slot[1])(e, (void *)5, (void *)6, (CMTime){ 7, 30, 1, 9 }, (CMTime){ 8, 30, 1, 0 }, options_given, &flags)
 static void lacks(const char *what, const char *said) {
  const char *why = NULL; fresh(); lacking = what; assert(b2l_car_register(B2L_CAR_FTVC, &why) != 0 && !registered && why && strstr(why, said)); assert(!alive);
 }
@@ -246,9 +254,13 @@ int main(void) {
   for (int i = 0; i < B2L_CAR_SLOTS; i++) assert((c->slot[i] == NULL) == (plain_class.slot[i] == NULL));
   for (int o = 0; o < 2; o++) {                                /* most pictures come with no options */
    options_given = o ? (void *)10 : NULL; flags = 0;
-   assert(((frame_fn)c->slot[1])(e, (void *)5, (void *)6, (CMTime){ 7, 30, 1, 9 }, (CMTime){ 8, 30, 1, 0 }, options_given, &flags) == 40 && flags == 11);
+   assert(((frame_fn)c->slot[1])(e, (void *)5, (void *)6, (CMTime){ 7, 30, 1, 9 }, (CMTime){ 8, 30, 1, 0 }, options_given, &flags) == 0 && flags == 11 && !inside && ends == o + 1);
   }
-  assert(((int (*)(void *, CMTime))c->slot[2])(e, (CMTime){ 12, 1, 1, 13 }) == 41);
+  frame_status = -12633; assert(FRAME(e) == -12633 && ends == 2); frame_status = 0;       /* not taken: nothing to ask back */
+  end_status = -7; int said = lines; assert(FRAME(e) == 0 && inside == 1 && b2l_car_state.kept == -7 && lines == said + 1 && strstr(last, "at once: -7"));
+  assert(FRAME(e) == 0 && inside == 2 && lines == said + 1);                                 /* said once */
+  assert(((int (*)(void *, CMTime))c->slot[2])(e, (CMTime){ 12, 1, 1, 13 }) == -7); end_status = 0;
+  assert(((int (*)(void *, CMTime))c->slot[2])(e, (CMTime){ 12, 1, 1, 13 }) == 0 && !inside);
   for (int i = 3; i < 15; i++) if (c->slot[i]) { seen &= ~4; assert((int)((any_fn)c->slot[i])(e, 1, 2, 3, 4, 5, 6, (uintptr_t)&session) == -12900 && (seen & 4)); }
   assert(((any_fn)c->slot[15])(e, 1, 2, 3, 4, 5, 6, 7) == 21);
   const struct b2l_car_base *b = TABLE(e)->base;
