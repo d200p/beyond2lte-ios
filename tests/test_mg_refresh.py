@@ -16,7 +16,7 @@ LOADER = {
     'product': 'product-name model board-config product-description artwork-device-idiom artwork-device-subtype '
                'artwork-scale-factor artwork-display-gamut graphics-featureset-class graphics-featureset-fallbacks '
                'display-corner-radius bluetooth-le car-integration iap2-protocol-supported assistant display-mirroring '
-               'ui-pip ui-reachability location-reminders oled-display',
+               'ui-pip ui-reachability location-reminders oled-display supports-burnin-mitigation',
     'camera': 'flash',
     'maps': 'navigation 3d-maps 3d-imagery',
     'device-supports-gf2': '',

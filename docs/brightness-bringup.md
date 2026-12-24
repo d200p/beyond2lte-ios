@@ -43,12 +43,16 @@ Read in 24B156, who asks and what the answer changes:
 | --- | --- |
 | QuartzCore | the kind of panel given to HDR, one bit of the display's limits. Its frame rates ask first whether this is a phone: unchanged |
 | CoreBrightness | the name of its power report |
-| libEDR | a general HDR model, only for a board it does not know |
+| libEDR | a general HDR model, only for a board it does not know. This is also where iOS itself guards an OLED: a still HDR picture is dimmed step by step (`MitigateBurnIn`, its "SBIM") |
 | SpringBoard | the edge of the screen that swells beside a button being pressed, if iOS's own switch for it (Meatballs) is on |
 | Photos, Safari's reader, the icons, the battery's account | their darkest shades, the kind of panel written down |
 
-backboardd itself does not ask, and nobody in iOS's libraries asks for
-`supports-burnin-mitigation`, so that is not said.
+backboardd itself does not ask. `supports-burnin-mitigation` is said too, since
+an iPhone17,2 says it (MobileGestalt's `SupportsBurninMitigation`). None of iOS's
+libraries asks for it; its programs were not looked through. It is a statement
+and guards nothing: on an iPhone the count of each pixel's use and what evens it
+out are below iOS, in the display's own hardware and firmware, and this port has
+nothing in their place yet.
 
 An iPhone also says where its buttons are (`side-button-location`,
 `volume-up-button-location`, `volume-down-button-location`: five u32, the

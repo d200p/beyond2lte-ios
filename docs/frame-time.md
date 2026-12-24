@@ -196,3 +196,14 @@ On the phone: `B2L FB AHEAD` every 1000 pictures (how much longer the GPU needed
 after SwapEnd), `mtl M4: ... left to the GPU` every 600 command buffers with the
 reasons of those waited for, and `B2L FRAMES: while something moved` to hold
 against 51.2.
+
+## Core Animation's triple buffering: not for this kernel (24 December 2026)
+
+UniXNU's NativeMetal turns on `CA_FORCE_TRIPLE_BUFFERED_LATENCY` for
+compositors, and iOS turns the same on by itself on newer displays (24B156,
+`can_update_` and `finish_update` of IOMFBDisplay). Read there: it adds one
+refresh to the time at which iOS asks for a picture to be shown and to the
+deadline of its threads, so that a picture may take two refreshes. The pages
+are three with or without it, and how many are free is counted the same way.
+This kernel does not look at the time asked for: a picture goes to the panel
+when it is ready. Nothing to gain until it does.

@@ -209,8 +209,11 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * how many of these units make a millimetre) are not said its own are
      * taken: 3/10 of the way down for power and volume up, 4/10 for volume
      * down. backboardd itself does not ask.
-     * Not here: supports-burnin-mitigation, which no library of iOS asks. */
+     * supports-burnin-mitigation stands beside it on the iPhone, for
+     * MobileGestalt's SupportsBurninMitigation. No library of iOS asks that
+     * one (its programs were not looked through): it promises nothing here. */
     prop(&w, &product, "oled-display", &one, sizeof(one));
+    prop(&w, &product, "supports-burnin-mitigation", &one, sizeof(one));
     /* Round 127: MobileGestalt's camera-flash is whether /product/camera has a
      * "flash" property at all; without it Control Centre offers no Flashlight.
      * (Same node as ios-b1lte's and Scion's hackios-xnu-kernel.) */

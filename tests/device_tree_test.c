@@ -86,11 +86,10 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             assert(depth==2 && node_name && !strcmp(node_name,"maps") && !strcmp(parent_path,"/product"));
             assert(len==4 && read32(buf+off)==1);
         }
-        if (!strcmp(name,"oled-display")) {     /* round 148: what the panel is */
+        if (!strcmp(name,"oled-display") || !strcmp(name,"supports-burnin-mitigation")) {     /* round 148: what the panel is */
             ++software_properties;
             assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
         }
-        assert(strcmp(name,"supports-burnin-mitigation"));      /* nobody asks for it */
         assert(strcmp(name,"carplay-2") && strcmp(name,"wlan.lowlatency"));  /* not claimed */
         if (!strcmp(name,"flash")) {
             ++camera_flash_properties;
@@ -178,7 +177,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++memory_map_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product")) {
-        ++product_nodes; assert(nprops==21 && children==3);
+        ++product_nodes; assert(nprops==22 && children==3);
     }
     if(!strcmp(path,"/product/maps")) {
         ++maps_nodes; assert(nprops==4 && children==0);
@@ -222,7 +221,7 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
-    assert(maps_nodes==1 && software_properties==7);
+    assert(maps_nodes==1 && software_properties==8);
     /* Firmware staging must remain inside the owned kernel arena. */
     c.wifi_firmware_base=c.memory_base+256*1024*1024;c.wifi_firmware_size=B2L_WIFI_FIRMWARE_BYTES;
     assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
