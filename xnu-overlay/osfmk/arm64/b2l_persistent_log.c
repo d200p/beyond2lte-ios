@@ -71,19 +71,15 @@ extern char *proc_name_address(struct proc *p);
 #define B2L_CPUTOP_SHOW  8u
 struct b2l_cputop_entry { int pid; uint64_t total; };
 /*
- * Round 148: who works in the dark, and at what. Boot 156 lay there with its display off and launchd took 2 s of
- * each 30, the kernel 3: more than all the others together, and nothing said why.
+ * Round 148: which of the kernel's threads work in the dark. Boot 156 lay there with its display off and the kernel took
+ * 3 s of each 30. (launchd's 2 s were its sync() of every volume: the sampler that said so went in round 149.)
  *   B2L KTHREADS: name=ms ...   the kernel's own threads since the last such line, when they took half a second or
  *                               more; one without a name by its continuation (address, slid: anchor)
- *   B2L DARK: name(pid): N samples in T ms, R at work, then its stacks as B2L STACK: only threads at work are looked at
- * A program is followed once in a start, for twelve seconds, eight of them in all.
  */
 #define B2L_DARK_BUSY_NS        500000000ull
-#define B2L_DARK_PROGRAMS       8u
-#define B2L_DARK_MS             12000u
 #define B2L_KTHREADS            512u
 #define B2L_KTHREADS_LINES      40u
-static bool b2l_dark_look(const char *name, int pid, uint64_t ns);
+extern int b2l_fb_display_is_off(void);         /* B2LFramebuffer.cpp */
 static void b2l_kernel_threads_report(void);
 static struct b2l_cputop_entry b2l_cputop_prev[B2L_CPUTOP_SLOTS], b2l_cputop_next[B2L_CPUTOP_SLOTS];
 static unsigned b2l_cputop_prev_count;
@@ -142,12 +138,10 @@ static void b2l_cputop_report(void)
         used += snprintf(line + used, sizeof(line) - (size_t)used, " %s(%d)=%llu", top[i].name, top[i].pid, ns / 1000000);
     }
     b2l_early_trace("%s\n", line);
-    bool dark = false;
     for (unsigned i = 0; i < shown; i++) {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(top[i].delta, &ns);
         if (top[i].pid == 0 && ns >= B2L_DARK_BUSY_NS) b2l_kernel_threads_report();
-        if (!dark && b2l_dark_look(top[i].name, top[i].pid, ns)) dark = true;
     }
 }
 /*
@@ -419,23 +413,13 @@ static bool b2l_stack_name_has(const char *name, const char *part)
     return false;
 }
 
-static bool b2l_stack_busy_only;                 /* round 148: a thread that runs, or none */
 
 static unsigned b2l_stack_sample(task_t task, uint64_t *f)
 {
     thread_t thread = THREAD_NULL;
     bool matched = false;
     task_lock(task);
-    if (b2l_stack_busy_only) {
-        thread_t th;
-        queue_iterate(&task->threads, th, thread_t, task_threads) {
-            if ((th->state & (TH_RUN | TH_WAIT | TH_TERMINATE)) == TH_RUN) {
-                thread = th;
-                thread_reference(thread);
-                break;
-            }
-        }
-    } else if (!queue_empty(&task->threads)) {
+if (!queue_empty(&task->threads)) {
         thread = (thread_t)queue_first(&task->threads);
         if (b2l_stack_want[0]) {
             thread_t th;
@@ -568,25 +552,10 @@ static bool b2l_stack_count(const uint64_t *f, unsigned depth, uint32_t ms)
 #define B2L_LAUNCH_MS   3000u
 #define B2L_LAUNCH_STEP 10u
 #define B2L_LAUNCH_NOW_STEP 4u                  /* three seconds of these fit the table of stacks */
-/*
- * Round 142: the same sampler by itself, for the half second to the page of the
- * widgets. When the last finger has left and the picture has stood still for 50 ms,
- * where SpringBoard's main thread is, every 4 ms until the next picture; a smooth
- * answer costs nothing. Told after the second is over if the stop was 130 ms or more,
- * sixteen times in a boot. w= of a stack: how many of its samples were waiting there.
- *   B2L ANSWER STACKS: N samples while the picture stood still, W waiting
- */
-#define B2L_ANSWER_STILL_NS     50000000ull
-#define B2L_ANSWER_STACKS_MIN   20u
-#define B2L_ANSWER_STACKS_TOLD  16u
-#define B2L_ANSWER_STACKS_SHOW  12u
-extern uint64_t b2l_fb_answer_still(void);      /* B2LFramebuffer.cpp: ns since the last picture, 0 when nobody waits for one */
-static uint32_t b2l_answer_asked, b2l_answer_told;
 static bool b2l_launch_on;
 static uint32_t b2l_launch_made;
 static uint32_t b2l_launch_busy;                /* 1: a name is there to follow */
 static bool b2l_launch_now;                     /* it runs already */
-static bool b2l_launch_dark;                    /* round 148: and only its threads at work, for longer (b2l_dark_look) */
 static char b2l_launch_wanted[32];              /* the program's file name, cut as proc_name_address has it */
 static char b2l_launch_name[32];                /* the one being followed: the thread's own */
 
@@ -613,66 +582,23 @@ static uint64_t b2l_launch_since(uint64_t from)
     return ns / NSEC_PER_MSEC;
 }
 
-static void b2l_answer_profile(void)
-{
-    const uint64_t began = mach_absolute_time();
-    uint64_t still, ms;
-    uint32_t samples = 0, waits = 0, lost = 0, misses = 0;
-    task_t task = TASK_NULL;
-    b2l_stack_used = 0;
-    strlcpy(b2l_launch_name, "SpringBoard", sizeof(b2l_launch_name));
-    while ((ms = b2l_launch_since(began)) < 1000 && (still = b2l_fb_answer_still()) != 0 &&
-        __atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) == 0) {
-        if (still >= B2L_ANSWER_STILL_NS) {
-            if (task == TASK_NULL && (task = b2l_launch_find()) == TASK_NULL) return;
-            uint64_t f[B2L_STK_DEPTH];
-            const unsigned depth = b2l_stack_sample(task, f);
-            if (depth == 0) {
-                misses++;
-            } else {
-                samples++;
-                waits += b2l_stack_waited;
-                if (!b2l_stack_count(f, depth, (uint32_t)ms)) lost++;
-            }
-        }
-        delay_for_interval(B2L_LAUNCH_NOW_STEP, NSEC_PER_MSEC);
-    }
-    if (samples >= B2L_ANSWER_STACKS_MIN) {
-        b2l_answer_told++;
-        b2l_early_trace("B2L ANSWER STACKS: %u samples while the picture stood still, %u waiting\n", samples, waits);
-        b2l_stack_times = true;
-        b2l_stack_report(task, "SpringBoard", samples, lost, misses, B2L_ANSWER_STACKS_SHOW);
-    }
-    if (task != TASK_NULL) task_deallocate(task);
-}
-
-static bool b2l_launch_work(void)
-{
-    return __atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&b2l_answer_asked, __ATOMIC_ACQUIRE) != 0;
-}
-
 static void b2l_launch_thread(void *arg __unused, wait_result_t result __unused)
 {
     for (;;) {
-        if (!b2l_launch_work()) {
+        if (__atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) == 0) {
             assert_wait((event_t)&b2l_launch_busy, THREAD_UNINT);
-            if (b2l_launch_work()) clear_wait(current_thread(), THREAD_AWAKENED);
+            if (__atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) != 0) clear_wait(current_thread(), THREAD_AWAKENED);
             else (void)thread_block(THREAD_CONTINUE_NULL);
             continue;
         }
-        if (__atomic_exchange_n(&b2l_answer_asked, 0, __ATOMIC_ACQ_REL) != 0 && __atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) == 0)
-            b2l_answer_profile();
-        if (__atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) == 0) continue;
         strlcpy(b2l_launch_name, b2l_launch_wanted, sizeof(b2l_launch_name));
         const uint64_t began = mach_absolute_time();
         uint64_t before[21], after[21], ms = 0;
         uint32_t samples = 0, waits = 0, lost = 0, misses = 0;
         task_t task = TASK_NULL;
-        const bool dark = b2l_launch_dark;
         b2l_ufs_disk_perf(before);
         b2l_stack_used = 0;
-        b2l_stack_busy_only = dark;
-        while ((ms = b2l_launch_since(began)) < (dark ? B2L_DARK_MS : B2L_LAUNCH_MS)) {
+        while ((ms = b2l_launch_since(began)) < B2L_LAUNCH_MS) {
             if (task == TASK_NULL) task = b2l_launch_find();
             if (task != TASK_NULL) {
                 uint64_t f[B2L_STK_DEPTH];
@@ -685,19 +611,15 @@ static void b2l_launch_thread(void *arg __unused, wait_result_t result __unused)
                     if (!b2l_stack_count(f, depth, (uint32_t)ms)) lost++;
                 }
             }
-            delay_for_interval(b2l_launch_now && !dark ? B2L_LAUNCH_NOW_STEP : B2L_LAUNCH_STEP, NSEC_PER_MSEC);
+            delay_for_interval(b2l_launch_now ? B2L_LAUNCH_NOW_STEP : B2L_LAUNCH_STEP, NSEC_PER_MSEC);
         }
-        b2l_stack_busy_only = false;
         b2l_ufs_disk_perf(after);
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(after[2] - before[2], &ns);
-        if (dark)
-            b2l_early_trace("B2L DARK: %s: %u samples in %llu ms, %u at work\n", b2l_launch_name, samples + misses, ms, samples);
-        else
-            b2l_early_trace("B2L LAUNCH: %s: %u samples in %llu ms, %u waiting; disk: %llu reads, %llu KB, %llu ms\n",
-                b2l_launch_name, samples, ms, waits, after[0] - before[0], (after[1] - before[1]) >> 10, ns / NSEC_PER_MSEC);
+        b2l_early_trace("B2L LAUNCH: %s: %u samples in %llu ms, %u waiting; disk: %llu reads, %llu KB, %llu ms\n",
+            b2l_launch_name, samples, ms, waits, after[0] - before[0], (after[1] - before[1]) >> 10, ns / NSEC_PER_MSEC);
         b2l_stack_times = true;
-        b2l_stack_report(task, b2l_launch_name, samples, lost, misses, dark ? B2L_ANSWER_STACKS_SHOW : B2L_STK_SHOW);
+        b2l_stack_report(task, b2l_launch_name, samples, lost, misses, B2L_STK_SHOW);
         if (task != TASK_NULL) task_deallocate(task);
         __atomic_store_n(&b2l_launch_busy, 0, __ATOMIC_RELEASE);
     }
@@ -712,7 +634,7 @@ void b2l_launch_starts(const char *path)
     for (const char *c = path; *c; c++)
         if (*c == '/') name = c + 1;
     strlcpy(b2l_launch_wanted, name, sizeof(b2l_launch_wanted));
-    b2l_launch_now = b2l_launch_dark = false;
+    b2l_launch_now = false;
     __atomic_store_n(&b2l_launch_busy, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&b2l_launch_busy);
 }
@@ -734,14 +656,6 @@ static bool b2l_launch_make(void)
     thread_deallocate(thread);
     return true;
 }
-/* B2LFramebuffer.cpp: the last finger has left. */
-void b2l_answer_watch(void);
-void b2l_answer_watch(void)
-{
-    if (__atomic_load_n(&b2l_answer_told, __ATOMIC_RELAXED) >= B2L_ANSWER_STACKS_TOLD || !b2l_launch_make()) return;
-    __atomic_store_n(&b2l_answer_asked, 1, __ATOMIC_RELEASE);
-    thread_wakeup((event_t)&b2l_launch_busy);
-}
 int b2l_launch_set(int on);
 int b2l_launch_set(int on)
 {
@@ -749,37 +663,15 @@ int b2l_launch_set(int on)
     return b2l_launch_on;
 }
 /* The program of this name, from now on; false while another one is followed. */
-static int b2l_launch_follow_as(const char *name, bool dark)
+int b2l_launch_follow(const char *name);
+int b2l_launch_follow(const char *name)
 {
     if (!b2l_launch_make() || __atomic_load_n(&b2l_launch_busy, __ATOMIC_ACQUIRE) != 0) return 0;
     strlcpy(b2l_launch_wanted, name, sizeof(b2l_launch_wanted));
     b2l_launch_now = true;
-    b2l_launch_dark = dark;
     __atomic_store_n(&b2l_launch_busy, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&b2l_launch_busy);
     return 1;
-}
-int b2l_launch_follow(const char *name);
-int b2l_launch_follow(const char *name) { return b2l_launch_follow_as(name, false); }
-
-/* Of the busiest of a window, busiest first: true when this one is followed now. The display has to have been off for
- * the whole window, or what is seen is the work of a phone that was in use. */
-extern int b2l_fb_display_is_off(void);
-static bool b2l_dark_look(const char *name, int pid, uint64_t ns)
-{
-    static char seen[B2L_DARK_PROGRAMS][20];
-    static unsigned count, windows;
-    static uint64_t window;
-    if (window != b2l_cputop_last_abs) {        /* once a window */
-        window = b2l_cputop_last_abs;
-        windows = b2l_fb_display_is_off() ? windows + 1 : 0;
-    }
-    if (windows < 3 || pid <= 0 || ns < B2L_DARK_BUSY_NS || count == B2L_DARK_PROGRAMS) return false;
-    for (unsigned i = 0; i < count; i++)
-        if (strncmp(seen[i], name, sizeof(seen[i])) == 0) return false;
-    if (!b2l_launch_follow_as(name, true)) return false;
-    strlcpy(seen[count++], name, sizeof(seen[0]));
-    return true;
 }
 
 static void b2l_kernel_threads_report(void)
@@ -951,8 +843,8 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             b2l_diag_progress();
             uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
             unsigned cpu=0;uint64_t mhz=b2l_cpu_mhz_sample(&cpu);
-            b2l_early_trace("B2L LIVE: traps=%llu done=%llu pid=%llu pc=0x%llx flush_errors=%llu last_error=%d sec=%llu pacga=%s cpu=%u mhz=%llu\n",
-                v[0],v[1],v[2],v[3],__atomic_load_n(&flush_failures,__ATOMIC_RELAXED),__atomic_load_n(&last_error,__ATOMIC_RELAXED),ns/1000000000,b2l_arm64e_pacga_name(),cpu,mhz);
+            b2l_early_trace("B2L LIVE: traps=%llu done=%llu pid=%llu pc=0x%llx flush_errors=%llu last_error=%d sec=%llu pacga=%s cpu=%u mhz=%llu js=%llu\n",
+                v[0],v[1],v[2],v[3],__atomic_load_n(&flush_failures,__ATOMIC_RELAXED),__atomic_load_n(&last_error,__ATOMIC_RELAXED),ns/1000000000,b2l_arm64e_pacga_name(),cpu,mhz,b2l_arm64e_fjcvtzs_count());
             uint64_t swaps[7];b2l_fb_swap_snapshot(swaps);uint64_t gap_ns=0,copy_total_ns=0,copy_max_ns=0;
             absolutetime_to_nanoseconds(swaps[1],&gap_ns);
             absolutetime_to_nanoseconds(swaps[5],&copy_total_ns);

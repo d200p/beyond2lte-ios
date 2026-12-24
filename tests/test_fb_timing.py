@@ -42,9 +42,6 @@ extern "C" void b2l_use_snapshot(struct b2l_use *u) {
     *u = {}; u->main_user = now / 10 * 7; u->main_system = now / 10 * 2; u->main_kind[0] = now / 10 * 8; u->main_kind[1] = now / 10;
     u->ui = now; u->server = now / 10; u->all = now * 2; u->faults = now / 1000000; u->mach = 3 * u->faults; u->bsd = 2 * u->faults;
 }
-static unsigned watched;
-extern "C" void b2l_answer_watch(void) { assert(!answers.held); watched++; }
-extern "C" uint64_t b2l_fb_answer_still(void);
 __attribute__((format(printf, 1, 2))) static void b2l_diag_record(const char *f, ...) {
     va_list a; va_start(a, f); assert(!answers.held);
     const int n = vsnprintf(record[recorded++ % 4], sizeof(record[0]), f, a); va_end(a);
@@ -71,19 +68,19 @@ int main() {
     /* round 141: nothing without a lock, nothing before a finger */
     struct b2l_answer told;
     b2l_fb_answer_finger(0); b2l_fb_swap_note(&nothing);
-    assert(!snapshots && !b2l_fb_answer_tell(&told) && !watched && !b2l_fb_answer_still());
+    assert(!snapshots && !b2l_fb_answer_tell(&told));
     b2l_fb_answer_lock = &answers;
     now = 100000000000; b2l_fb_swap_note(&nothing); assert(!snapshots);
-    b2l_fb_answer_finger(1); assert(!snapshots && !watched && !b2l_fb_answer_still());
-    b2l_fb_answer_finger(0); assert(snapshots == 1 && watched == 1 && b2l_fb_answer_still() == 1);
+    b2l_fb_answer_finger(1); assert(!snapshots);
+    b2l_fb_answer_finger(0); assert(snapshots == 1);
     now += 20000000; b2l_fb_swap_note(&nothing); now += 16000000; b2l_fb_swap_note(&nothing); assert(snapshots == 3 && !recorded);
-    now += 60000000; assert(b2l_fb_answer_still() == 60000000); now += 250000000; b2l_fb_swap_note(&nothing);
+    now += 310000000; b2l_fb_swap_note(&nothing);
     assert(snapshots == 4 && recorded == 2);
     assert(!strcmp(record[0], "B2L ANSWER: 310 ms without a picture, 36 ms after the finger left: SpringBoard's main thread 217 ms in the app "
         "and 62 in the kernel (fast cores 248, the others 31), 310 faults, 930 Mach calls, 620 others\n"));
     assert(!strcmp(record[1], "B2L ANSWER: meanwhile all of SpringBoard 310 ms, backboardd 31, everything 620\n"));
     assert(!b2l_fb_answer_tell(&told));         /* its second is not over */
-    now += 700000000; assert(!b2l_fb_answer_still());
+    now += 700000000;
     assert(b2l_fb_answer_tell(&told) && told.looked == 1 && told.classes[B2L_ANSWER_STUCK] == 1 && told.first_worst == 20000000);
     b2l_fb_swap_note(&nothing); assert(snapshots == 4 && !b2l_fb_answer_tell(&told));
     /* no more than so many lines a boot; the counts go on */

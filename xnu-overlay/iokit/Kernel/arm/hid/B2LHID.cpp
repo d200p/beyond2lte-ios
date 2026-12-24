@@ -551,7 +551,6 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 		cmask |= mask;
 		any |= d;
 	}
-	bool edge = fEdge[finger];
 	fDown[finger] = down;
 	if (down) {
 		fX[finger] = nx;
@@ -567,11 +566,6 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
 	IOLockUnlock(fLock);
 
-	if (was != down) {
-		uint64_t ns=0;absolutetime_to_nanoseconds(now,&ns);
-		IOLog("B2L HID: touch %d %s at %d,%d%s t_us=%llu\n", finger, down ? "down" : "up", x, y,
-		    edge ? " from edge" : "", ns/1000);
-	}
 	dispatchEvent(collection);
 	uint64_t dispatchNS=0;
 	absolutetime_to_nanoseconds(mach_absolute_time()-now,&dispatchNS);

@@ -31,8 +31,8 @@ b2l_iokit_busy_report(void)
 	IOService *root = IOService::getServiceRoot();
 	if (!root) return;
 	uint32_t busy = root->getBusyState();
-	b2l_early_trace("B2L IOKIT: root busy=%u\n", busy);
 	if (!busy) return;
+	b2l_early_trace("B2L IOKIT: root busy=%u\n", busy);
 	IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
 	if (!it) return;
 	unsigned listed = 0;

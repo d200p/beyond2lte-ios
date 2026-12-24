@@ -865,7 +865,6 @@ b2l_fb_copy_note(uint64_t elapsed)
  * did is read outside the lock, at the finger and at each picture of that second.
  */
 extern "C" void b2l_use_snapshot(struct b2l_use *out);  /* osfmk/arm64/b2l_persistent_log.c */
-extern "C" void b2l_answer_watch(void);                 /* there: where SpringBoard is while nothing is shown */
 static struct b2l_answer b2l_fb_answer;
 static struct b2l_use b2l_fb_answer_use;
 static uint32_t b2l_fb_answer_lines;
@@ -894,23 +893,6 @@ b2l_fb_answer_finger(int down)
 	b2l_answer_finger(&b2l_fb_answer, down, now);
 	b2l_fb_answer_use = use;
 	IOSimpleLockUnlock(b2l_fb_answer_lock);
-	if (!down) {
-		b2l_answer_watch();
-	}
-}
-
-/* How long the picture has stood still while a finger that left waits for an answer; 0 when none does. */
-extern "C" uint64_t
-b2l_fb_answer_still(void)
-{
-	if (b2l_fb_answer_lock == NULL) {
-		return 0;
-	}
-	const uint64_t now = b2l_fb_now_ns();
-	IOSimpleLockLock(b2l_fb_answer_lock);
-	const uint64_t still = b2l_answer_still(&b2l_fb_answer, now);
-	IOSimpleLockUnlock(b2l_fb_answer_lock);
-	return still;
 }
 
 static void

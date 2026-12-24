@@ -98,16 +98,6 @@ b2l_answer_picture(struct b2l_answer *a, uint64_t now, uint64_t *at)
 	return gap >= B2L_ANSWER_HOLE_NS ? gap : 0;
 }
 
-/* How long the picture stands still already, 1 ns at least; 0 when nothing is looked at any more. */
-static inline uint64_t
-b2l_answer_still(const struct b2l_answer *a, uint64_t now)
-{
-	if (a->from == 0 || (now > a->from && now - a->from > B2L_ANSWER_WINDOW_NS)) {
-		return 0;
-	}
-	return now > a->last ? now - a->last : 1;
-}
-
 /* What was counted since the last time, in *told; the second being looked at stays. */
 static inline void
 b2l_answer_tell(struct b2l_answer *a, struct b2l_answer *told)

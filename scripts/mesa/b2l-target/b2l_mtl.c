@@ -1333,11 +1333,6 @@ struct b2l_mtl_texture {
 	bool linear_filled;             /* round 137: the storage holds the pixels that linear_copy says */
 	uint64_t own_bytes;             /* M4 (boot 91): counted in alive_texture_bytes */
 	bool cpu_tiled;                 /* made without AFBC, for the CPU's writes */
-	/* Round 131 (b2l_written.h): for a few small one- and two-channel textures, what replaceRegion wrote, as
-	 * packed rows of the whole texture, and how often; a look at a glyph's draw compares the texture with it.
-	 * Under dev->lock. */
-	uint8_t *written;
-	uint32_t replaces, replace_parts;
 	/* Round 124 (boot 123): MTLPixelFormatStencil8 as an attachment, kept as
 	 * Z24S8 with the stencil in the top byte (stencil8_rows). */
 	bool stencil8;
@@ -1394,19 +1389,6 @@ census_texture(struct b2l_mtl_texture *t, bool add)
 	pthread_mutex_unlock(&census_lock);
 }
 
-static unsigned written_kept;           /* round 131: textures with a kept copy (b2l_written.h) */
-
-/* Round 131: the kept copy of a texture is of no use any more (it goes, or something else than the CPU wrote it). */
-static void
-written_forget(struct b2l_mtl_texture *t)
-{
-	if (t->written != NULL) {
-		free(t->written);
-		t->written = NULL;
-		__atomic_sub_fetch(&written_kept, 1, __ATOMIC_RELAXED);
-	}
-}
-
 /* Round 136: a turned texture's picture goes. Under dev->lock. */
 static void
 turned_forget(struct b2l_mtl_texture *t)
@@ -1446,7 +1428,6 @@ texture_gone_last(void *self)
 	obj_unref(t->turn_into);
 	obj_unref(t->turn_root);
 	free(t->linear_copy);
-	written_forget(t);
 	free(t);
 }
 
@@ -1547,7 +1528,6 @@ budget_has(const struct pipe_resource *templat)
  * kernel; this one's memory is Panfrost's, from its cache of what was freed, and held what it held: the parts an
  * app never writes (the gutters of an atlas of glyphs, a texture filled a piece at a time) drew that. The small
  * ones are written with zeroes here (b2l_written.h), a layer of a level at a time, the way replaceRegion writes.
- * A few of one or two channels keep the zeroes as the start of a copy of what the CPU writes (glyph_look_written).
  * Under dev->lock.
  */
 static void
@@ -1582,15 +1562,6 @@ texture_born_locked(struct b2l_mtl_texture *t)
 	if (n <= 4 || n % 500 == 0) {
 		b2l_drm_note("mtl M4: a new %s %ux%u written with zeroes, as an iPhone's reads (%u so far, %llu ms in all)",
 		    util_format_short_name(t->format), r->width0, r->height0, n, (unsigned long long)(all_us / 1000));
-	}
-	const bool keep = r->target == PIPE_TEXTURE_2D && r->array_size <= 1 &&
-	    b2l_written_wanted(t->desc.pixel_format, r->width0, r->height0, r->last_level + 1u, pixel);
-	if (keep && __atomic_add_fetch(&written_kept, 1, __ATOMIC_RELAXED) <= B2L_WRITTEN_MOST) {
-		t->written = zeroes;            /* the start of the copy of what the CPU writes */
-		return;
-	}
-	if (keep) {
-		__atomic_sub_fetch(&written_kept, 1, __ATOMIC_RELAXED);
 	}
 	free(zeroes);
 }
@@ -2750,7 +2721,6 @@ texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t typ
 	t->desc.swizzle = b2l_mtl_swizzle_over(base->desc.swizzle, swizzle);
 	pthread_mutex_lock(&base->dev->lock);
 	pipe_resource_reference(&t->res, base->res);
-	written_forget(base);           /* round 131: what is written through the view its copy would not have */
 	pthread_mutex_unlock(&base->dev->lock);
 	if (base->surface != NULL) {
 		t->surface = (IOSurfaceRef)CFRetain(base->surface);
@@ -2833,12 +2803,6 @@ texture_replace(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, 
 	} else {
 		t->dev->pipe->texture_subdata(t->dev->pipe, t->res, texture_level(t, level), PIPE_MAP_WRITE, &box, bytes,
 		    (unsigned)bytes_per_row, (uintptr_t)image);
-	}
-	if (t->written != NULL && level == 0 && slice == 0) {           /* round 131: the same rows, kept */
-		t->replaces++;
-		t->replace_parts += (uint32_t)box.width != t->res->width0 || (uint32_t)box.height != t->res->height0;
-		b2l_written_put(t->written, t->res->width0, t->res->height0, util_format_get_blocksize(t->format),
-		    (uint32_t)box.x, (uint32_t)box.y, (uint32_t)box.width, (uint32_t)box.height, bytes, bytes_per_row);
 	}
 	pthread_mutex_unlock(&t->dev->lock);
 	__atomic_add_fetch(&upload_count, 1, __ATOMIC_RELAXED);
@@ -7887,32 +7851,6 @@ exec_pass_end(struct b2l_mtl_device *dev, const struct b2l_mtl_pass_desc *pass)
 	exec_resolve(dev, &pass->stencil, PIPE_MASK_S);
 }
 
-/*
- * Round 131: a copy between textures, into one with a kept copy of what the CPU wrote (b2l_written.h). The kept
- * copy takes the same pixels from the source's own, when it has one of the same kind (an atlas grown into a new
- * texture); if not, what the texture holds now is nobody's to say, and the copy goes. Under dev->lock.
- */
-static void
-written_copied(struct b2l_mtl_texture *to, const struct b2l_mtl_texture *from, const struct pipe_box *box, uint32_t to_x,
-    uint32_t to_y)
-{
-	if (to->written == NULL) {
-		return;
-	}
-	const unsigned pixel = util_format_get_blocksize(to->format);
-	const uint32_t fw = from->res->width0, fh = from->res->height0;
-	if (from->written == NULL || util_format_get_blocksize(from->format) != pixel || box->x < 0 || box->y < 0 ||
-	    box->width <= 0 || box->height <= 0 || (uint32_t)box->x >= fw || (uint32_t)box->y >= fh ||
-	    (uint32_t)box->width > fw - (uint32_t)box->x || (uint32_t)box->height > fh - (uint32_t)box->y ||
-	    !b2l_written_put(to->written, to->res->width0, to->res->height0, pixel, to_x, to_y, (uint32_t)box->width,
-	    (uint32_t)box->height, from->written + ((size_t)box->y * fw + (size_t)box->x) * pixel, (uint64_t)fw * pixel)) {
-		written_forget(to);
-		return;
-	}
-	to->replaces++;
-	to->replace_parts += (uint32_t)box->width != to->res->width0 || (uint32_t)box->height != to->res->height0;
-}
-
 static void
 exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 {
@@ -7954,12 +7892,6 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 	} else if (op->kind == OP_BUFFER_TO_TEXTURE) {
 		cb->dev->pipe->texture_subdata(cb->dev->pipe, t->res, level, PIPE_MAP_WRITE, &box, bytes, (unsigned)row,
 		    (uintptr_t)image);
-		if (t->written != NULL && level == 0 && box.z == 0) {           /* round 131: the same rows, kept */
-			t->replaces++;
-			t->replace_parts += (uint32_t)box.width != t->res->width0 || (uint32_t)box.height != t->res->height0;
-			b2l_written_put(t->written, t->res->width0, t->res->height0, util_format_get_blocksize(t->format),
-			    (uint32_t)box.x, (uint32_t)box.y, (uint32_t)box.width, (uint32_t)box.height, bytes, row);
-		}
 	} else {
 		texture_read_locked(t, &box, level, bytes, row, image);
 		if (b->source != NULL && b->map != NULL) {      /* round 144: and in the GPU's copy, for what comes next */
@@ -8054,187 +7986,6 @@ slow_draw(const struct encoder_state *st, uint64_t us)
 	b2l_drm_note("mtl M4: a draw with %s + %s took %llu ms on the CPU (a shader variant made at the draw?)",
 	    function_name(st->pipeline->vertex), st->pipeline->fragment != NULL ? function_name(st->pipeline->fragment) :
 	    "-", (unsigned long long)(us / 1000));
-}
-
-/*
- * Round 130 (boot 130): Maps draws its map, but of its labels some letters
- * are missing and some are a filled rectangle of the halo's colour. A glyph
- * is drawn twice by one fragment function, a constant telling the halo's pass
- * from the letter's, and the halo's covers its whole quad when one of the
- * things it reads is not what Maps set: a number at the start of a small
- * fragment buffer, the halo's size (a varying), the second channel of the
- * atlas. What the first draws of such a function are given, a line a stage:
- * the constants their pipeline supplied, the start of every buffer the stage
- * has, its textures.
- */
-/*
- * Round 131: a texture of the look that has a kept copy of what the CPU wrote (b2l_written.h): read back and
- * compared, a line. Under dev->lock, as every draw of a command buffer is.
- */
-static void
-glyph_look_written(struct b2l_mtl_texture *t, unsigned nth, unsigned index)
-{
-	const uint32_t width = t->res->width0, height = t->res->height0;
-	const unsigned pixel = util_format_get_blocksize(t->format);
-	uint8_t *now = calloc((size_t)width * height, pixel);
-	if (now == NULL) {
-		return;
-	}
-	struct pipe_box box;
-	u_box_3d(0, 0, 0, (int)width, (int)height, 1, &box);
-	texture_read_locked(t, &box, 0, now, (uint64_t)width * pixel, 0);
-	struct b2l_written_diff diff;
-	char line[B2L_WRITTEN_LINE];
-	b2l_written_compare(t->written, now, width, height, pixel, &diff);
-	b2l_written_line(line, sizeof(line), &diff, width, height, t->replaces, t->replace_parts);
-	b2l_drm_note("mtl M2: glyph draw %u texture %u: %s", nth, index, line);
-	free(now);
-}
-
-/*
- * Round 131: the vertex the draw reads first: its start, or what its first index names. -1: not to be read here.
- */
-static int64_t
-glyph_first_vertex(const struct b2l_mtl_draw *draw)
-{
-	const struct b2l_mtl_buffer *ib = draw->index_buffer;
-	if (ib == NULL) {
-		return draw->start;
-	}
-	const unsigned size = draw->index_type == 1 ? 4 : 2;
-	const uint8_t *base = buffer_cpu(ib);
-	if (base == NULL || draw->index_offset > ib->length || ib->length - draw->index_offset < size) {
-		return -1;
-	}
-	uint32_t index = 0;
-	memcpy(&index, base + draw->index_offset, size);
-	return (int64_t)index + draw->base_vertex;
-}
-
-/*
- * Round 131: how the pipeline reads its vertex buffers (boot 131's lines had their bytes and not how to read
- * them: where a glyph's place in the atlas is among them could not be told). Each attribute as its index, its
- * MTLVertexFormat, its offset and its buffer; each buffer's stride, step function and rate.
- */
-static void
-glyph_look_layout(const struct b2l_mtl_render_pipeline *p, const struct b2l_mtl_draw *draw, unsigned nth)
-{
-	char line[200];
-	int at = snprintf(line, sizeof(line), "%s, first vertex %lld; attributes (index:format@offset/buffer):",
-	    draw->index_buffer != NULL ? "indexed" : "not indexed", (long long)glyph_first_vertex(draw));
-	for (unsigned i = 0; i < B2L_MTL_MAX_ATTRIBUTES; i++) {
-		if (p->desc.attribute[i].format == 0) {
-			continue;
-		}
-		if (at > (int)sizeof(line) - 40) {
-			b2l_drm_note("mtl M2: glyph draw %u %s", nth, line);
-			at = snprintf(line, sizeof(line), "attributes, more:");
-		}
-		at += snprintf(line + at, sizeof(line) - (size_t)at, " %u:%u@%u/%u", i, p->desc.attribute[i].format,
-		    p->desc.attribute[i].offset, p->desc.attribute[i].buffer);
-	}
-	b2l_drm_note("mtl M2: glyph draw %u %s", nth, line);
-	/* what becomes of the colour the fragment function gives: the letters and their halo differ in nothing else */
-	const struct b2l_mtl_color_desc *c = &p->desc.color[0];
-	b2l_drm_note("mtl M2: glyph draw %u target format %u, %u samples%s, write mask 0x%x, blending %s: colour op %u of "
-	    "factors %u and %u, alpha op %u of factors %u and %u", nth, c->pixel_format, p->desc.sample_count,
-	    p->desc.alpha_to_coverage ? ", alpha to coverage" : "", c->write_mask, c->blend ? "on" : "off", c->rgb_op,
-	    c->src_rgb, c->dst_rgb, c->alpha_op, c->src_alpha, c->dst_alpha);
-	at = snprintf(line, sizeof(line), "vertex buffers (buffer:stride/step/rate):");
-	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
-		if (p->desc.layout[i].stride == 0 || at > (int)sizeof(line) - 40) {
-			continue;
-		}
-		at += snprintf(line + at, sizeof(line) - (size_t)at, " %u:%u/%u/%u", i, p->desc.layout[i].stride,
-		    p->desc.layout[i].step_function, p->desc.layout[i].step_rate);
-	}
-	b2l_drm_note("mtl M2: glyph draw %u %s", nth, line);
-}
-
-static void
-glyph_look_stage(const struct encoder_state *st, unsigned s, struct b2l_mtl_function *f, const struct b2l_mtl_draw *draw,
-    unsigned nth)
-{
-	char line[230];
-	int at = snprintf(line, sizeof(line), "%s %s:", s == B2L_MTL_VERTEX ? "vertex" : "fragment", function_name(f));
-	for (unsigned i = 0; i < f->num_constants && at < (int)sizeof(line) - 24; i++) {
-		if (f->constants[i].supplied) {
-			at += snprintf(line + at, sizeof(line) - (size_t)at, " #%u=%llx", f->constants[i].index,
-			    (unsigned long long)f->constants[i].bits);
-		}
-	}
-	b2l_drm_note("mtl M2: glyph draw %u (%u vertices, %u instances) %s", nth, draw->count, draw->instances, line);
-	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
-		const struct bound *b = &st->buffers[s][i];
-		const uint8_t *bytes = b->bytes;
-		uint64_t size = b->length;
-		if (bytes == NULL && b->buffer != NULL && b->offset < b->buffer->length) {
-			const uint8_t *base = b->buffer->source != NULL ? b->buffer->source : b->buffer->map;
-			bytes = base != NULL ? base + b->offset : NULL;
-			size = b->buffer->length - b->offset;
-		}
-		if (b->bytes == NULL && b->buffer == NULL) {
-			continue;
-		}
-		/* Round 131: a buffer read a vertex at a time (MTLVertexStepFunctionPerVertex, 1) is shown from the
-		 * draw's first vertex, and for longer: two of the glyphs' vertices. */
-		const uint32_t stride = s == B2L_MTL_VERTEX && st->pipeline != NULL &&
-		    st->pipeline->desc.layout[i].step_function == 1 ? st->pipeline->desc.layout[i].stride : 0;
-		const int64_t first = stride != 0 ? glyph_first_vertex(draw) : 0;
-		const uint64_t skip = first > 0 ? (uint64_t)first * stride : 0;
-		char from[40] = "";
-		if (bytes != NULL && skip != 0 && skip < size) {
-			bytes += skip;
-			size -= skip;
-			snprintf(from, sizeof(from), ", vertex %lld of %u bytes", (long long)first, stride);
-		}
-		const unsigned words = stride != 0 ? 16 : 12;
-		at = snprintf(line, sizeof(line), "buffer %u, %llu bytes from +%llu%s%s:", i, (unsigned long long)size,
-		    (unsigned long long)(b->bytes != NULL ? 0 : b->offset), b->bytes != NULL ? " (setBytes)" : bytes == NULL ?
-		    " (not readable here)" : "", from);
-		for (unsigned w = 0; bytes != NULL && w < words && 4 * (uint64_t)w + 4 <= size && at < (int)sizeof(line) - 10; w++) {
-			uint32_t word;
-			memcpy(&word, bytes + 4 * w, 4);
-			at += snprintf(line + at, sizeof(line) - (size_t)at, " %08x", word);
-		}
-		b2l_drm_note("mtl M2: glyph draw %u %s %s", nth, s == B2L_MTL_VERTEX ? "vertex" : "fragment", line);
-	}
-	for (unsigned i = 0; i < B2L_MTL_MAX_TEXTURES; i++) {
-		struct b2l_mtl_texture *t = st->textures[s][i];
-		if (t != NULL) {
-			b2l_drm_note("mtl M2: glyph draw %u %s texture %u: format %u, %ux%u, %u levels, swizzle %08x, usage 0x%x, "
-			    "storage %u%s%s%s", nth, s == B2L_MTL_VERTEX ? "vertex" : "fragment", i, t->desc.pixel_format,
-			    t->desc.width, t->desc.height, t->desc.mip_levels, b2l_mtl_swizzle_over(0, t->desc.swizzle),
-			    t->desc.usage, t->desc.storage_mode, t->cpu_tiled ? " (the CPU's, in tiles)" : "",
-			    t->linear_buffer != NULL ? ", on a buffer" : "", st->samplers[s][i] != NULL ? "" : ", no sampler at its index");
-			if (t->written != NULL && s == B2L_MTL_FRAGMENT) {
-				glyph_look_written(t, nth, i);
-			}
-		}
-	}
-}
-
-static void
-glyph_look(const struct encoder_state *st, const struct b2l_mtl_draw *draw)
-{
-	static unsigned looked;
-	if (__atomic_load_n(&looked, __ATOMIC_RELAXED) >= 12) {        /* (every draw comes by here) */
-		return;
-	}
-	const struct b2l_mtl_render_pipeline *p = st->pipeline;
-	const char *name = p != NULL && p->fragment != NULL ? function_name(p->fragment) : NULL;
-	if (name == NULL || strstr(name, "lyph") == NULL) {
-		return;
-	}
-	const unsigned nth = __atomic_fetch_add(&looked, 1, __ATOMIC_RELAXED);
-	if (nth >= 12) {
-		return;
-	}
-	glyph_look_stage(st, B2L_MTL_FRAGMENT, p->fragment, draw, nth);
-	if (p->vertex != NULL) {
-		glyph_look_layout(p, draw, nth);
-		glyph_look_stage(st, B2L_MTL_VERTEX, p->vertex, draw, nth);
-	}
 }
 
 /* M4: where a command buffer's time goes, encoding it (CPU) or waiting for
@@ -8896,7 +8647,6 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			break;
 		case OP_DRAW: {
 			const uint64_t d0 = now_us();
-			glyph_look(st, &op->u.draw);
 			exec_draw(dev, st, &op->u.draw, first, sizeof(first));
 			pass_timing_draw(&timing, st);
 			if (st->pipeline != NULL && (st->pipeline->bind[B2L_MTL_VERTEX].ssbo_written |
@@ -8963,7 +8713,6 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			    op->u.copy_texture.to_x, op->u.copy_texture.to_y, z, from->res,
 			    texture_level(from, op->u.copy_texture.from_level), &box);
 			shadow_drawn(dev, to->res);
-			written_copied(to, from, &box, op->u.copy_texture.to_x, op->u.copy_texture.to_y);
 			break;
 		}
 		case OP_BUFFER_TO_TEXTURE:

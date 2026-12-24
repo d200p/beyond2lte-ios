@@ -37,16 +37,9 @@ int main(void)
 	assert(b2l_answer_picture(&a, t + 10 * MS, &at) == 0 && b2l_answer_picture(&a, t + 26 * MS, &at) == 0);
 	assert(b2l_answer_picture(&a, t + 338 * MS, &at) == 312 * MS && at == 26 * MS);
 	assert(b2l_answer_picture(&a, t + 355 * MS, &at) == 0);
-	/* how long it has stood still, for whoever looks at SpringBoard meanwhile; never 0 while the second lasts */
-	assert(b2l_answer_still(&a, t + 455 * MS) == 100 * MS && b2l_answer_still(&a, t + 355 * MS) == 1 && b2l_answer_still(&a, t) == 1);
-	assert(b2l_answer_still(&a, t + 1000 * MS) == 645 * MS && b2l_answer_still(&a, t + 1001 * MS) == 0);
-	/* one that comes after the second is over ends it, and is no hole */
-	assert(b2l_answer_picture(&a, t + 1700 * MS, &at) == 0 && a.from == 0 && a.looked == 2 && a.classes[B2L_ANSWER_STUCK] == 1);
-	assert(b2l_answer_picture(&a, t + 1800 * MS, &at) == 0 && a.pictures == 4);
-	/* a tap that changed nothing does not count; a finger back at once ends the look */
 	b2l_answer_finger(&a, 0, 9000 * MS);
 	b2l_answer_finger(&a, 1, 9100 * MS);
-	assert(a.looked == 2 && b2l_answer_still(&a, 9150 * MS) == 0);
+	assert(a.looked == 2);
 	b2l_answer_finger(&a, 0, 9200 * MS);
 	assert(b2l_answer_picture(&a, 9260 * MS, &at) == 0);
 	b2l_answer_finger(&a, 1, 9300 * MS);
@@ -79,15 +72,12 @@ fb = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp").read_text()
 body = fb[fb.index("b2l_fb_answer_picture(void)"):fb.index("b2l_fb_answer_tell(struct")]
 assert body.index("b2l_fb_answer.from") < body.index("b2l_use_snapshot(&use)") < body.index("IOSimpleLockLock")
 assert body.index("IOSimpleLockUnlock") < body.index("b2l_diag_record")
-# the sampler of round 142: woken and never polling, asked only when the last finger leaves, and sixteen times at most
+# round 149: what is no longer asked is no longer looked at; the sampler that is left waits for a name, and never polls
 log = (ROOT / "xnu-overlay/osfmk/arm64/b2l_persistent_log.c").read_text()
 thread = log[log.index("static void b2l_launch_thread("):log.index("void b2l_launch_starts(const char *path)\n{")]
-assert thread.index("assert_wait(") < thread.index("clear_wait(") < thread.index("thread_block(") < thread.index("b2l_answer_profile();")
-assert log.count("thread_wakeup((event_t)&b2l_launch_busy);") == 3
-watch = log[log.index("void b2l_answer_watch(void)\n{"):]
-assert watch.index("B2L_ANSWER_STACKS_TOLD") < watch.index("&b2l_answer_asked, 1") < watch.index("thread_wakeup")
-finger = fb[fb.index("b2l_fb_answer_finger(int down)\n{"):fb.index("b2l_fb_answer_still(void)")]
-assert finger.index("IOSimpleLockUnlock") < finger.index("if (!down) {\n\t\tb2l_answer_watch();")
+assert thread.index("assert_wait(") < thread.index("clear_wait(") < thread.index("thread_block(") < thread.index("b2l_launch_find()")
+assert log.count("thread_wakeup((event_t)&b2l_launch_busy);") == 2
+assert "b2l_answer_watch" not in fb + log and "B2L DARK: " not in log
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     (tmp / "t.c").write_text(SRC)

@@ -63,7 +63,7 @@ struct b2l_compat_measurement { bool sample; uint64_t vm_ticks, hash_ticks, trap
  * atomics keep each slot exact. Snapshots sum the slots. */
 #define B2L_COMPAT_SLOTS 16u
 struct b2l_compat_slot {
-    uint64_t traps, done, paired, pair_fallback, elided, lookups;
+    uint64_t traps, done, paired, pair_fallback, elided, lookups, fjcvtzs;
 } __attribute__((aligned(128)));
 static struct b2l_compat_slot b2l_compat_slots[B2L_COMPAT_SLOTS];
 /* Last observed pid/pc, refreshed every 64th trap per CPU for diagnostics. */
@@ -90,6 +90,13 @@ void b2l_arm64e_compat_snapshot(uint64_t values[4])
     values[1]=b2l_compat_sum(offsetof(struct b2l_compat_slot,done));
     values[2]=__atomic_load_n(&b2l_compat_last[0],__ATOMIC_RELAXED);
     values[3]=__atomic_load_n(&b2l_compat_last[1],__ATOMIC_RELAXED);
+}
+
+/* Round 149: FJCVTZS, JavaScript's own conversion, is the one instruction still made here: how many times? */
+uint64_t
+b2l_arm64e_fjcvtzs_count(void)
+{
+    return b2l_compat_sum(offsetof(struct b2l_compat_slot, fjcvtzs));
 }
 
 void
@@ -380,6 +387,7 @@ b2l_arm64e_compat_emulate(arm_saved_state_t *state, uint32_t instruction)
 #ifndef B2L_COMPAT_HOST_TEST
     if ((instruction & B2L_FJCVTZS_MASK) == B2L_FJCVTZS_VALUE) {
         b2l_compat_fjcvtzs(state, instruction);
+        __atomic_fetch_add(&b2l_compat_slot()->fjcvtzs, 1, __ATOMIC_RELAXED);
         return true;
     }
 #endif

@@ -137,3 +137,19 @@ the kernel thread that took one to three seconds in thirty came in steps of abou
 each time, for the reason corrected in this round (pages the kernel maps writable were found changed after every write). launchd was
 4.5 % of a processor over the whole boot and the kernel 7.8 %, of 38 % for everything. In boot 159 both should nearly be gone from
 `B2L CPUTOP`; if they are not, the reason above was not the only one.
+
+## Round 149: the questions that are answered are no longer asked
+
+A diagnosis that has given its answer costs time, battery and room in the log for nothing. Gone from the kernel and from the
+Metal layer:
+
+- the sampler of SpringBoard's main thread, every 4 ms while the picture stood still after a finger (round 142), and the one
+  of the programs at work with the display off (round 148): the answers were SpringBoard's own work, and launchd's sync();
+- the GPU's figures of each job by kind, of each call, of each wait (rounds 121 to 130): a read of the job's memory and
+  several of the clock for each chain. What is left of the GPU's lines comes every 5000 jobs, not every 500;
+- the look at the letters of Maps (rounds 130, 131), with a second copy of the small textures that every write went into too;
+- the line of each finger, with its place on the screen: it also told which keys of the keyboard were pressed;
+- a clock in SpringBoard that woke each minute to count frame rates; IOKit's "busy=0" and each change of the memory's clock.
+
+Kept: crashes and exits, `B2L FRAMES`, `B2L CPUTOP`, `B2L KTHREADS`, `B2L UFS PERF`, and what this round's own changes need.
+New: `js=` in `B2L LIVE`, the number of JavaScript conversions (FJCVTZS) made by trap: the only instruction still emulated.

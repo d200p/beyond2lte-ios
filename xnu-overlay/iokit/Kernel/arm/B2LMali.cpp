@@ -108,9 +108,8 @@ static const uint32_t b2l_big_steps[] = { 2080000, 1820000, 1560000, 1378000 };
 #define B2L_BIG_STEPS (sizeof(b2l_big_steps) / sizeof(b2l_big_steps[0]))
 
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
-extern "C" uint64_t gDramBase, gDramSize;      /* osfmk/arm/arm_init.c, from /chosen dram-base/size */
 #define B2L_BO_CPU_PAGE        16384ull        /* user processes' page size: BOs come in whole ones */
-#define B2L_CALL_KINDS         12              /* selectors timed by externalMethod */
+#define B2L_JOBS_TOLD          5000            /* a line on the jobs, the interrupt and the chains each so many */
 #define B2L_ACPM_CHANNEL_PMIC  2               /* DT s2mps19mfd acpm-ipc-channel */
 #define B2L_PMIC_TYPE_RTC      2               /* s2mps19_core.c I2C_ADDR_RTC */
 #define B2L_PMIC_TYPE_PM       1               /* the supplies' registers */
@@ -528,14 +527,6 @@ private:
 	unsigned boFirstFree;                   /* round 121: no handle below it is free */
 	void boRefused(void *owner, uint64_t bytes, uint64_t flags, const char *why);
 	uint64_t boRunNS, boCleanBeforeNS, boCleanAfterNS, boCleanBytes, boCleanSkips, powerUps, powerUpNS;
-	/* round 130: the jobs' time by what they are (b2l_mali_pass_kind), since the last line */
-	uint64_t passCount[B2L_MALI_PASS_KINDS], passNS[B2L_MALI_PASS_KINDS], passMaxNS[B2L_MALI_PASS_KINDS];
-	/* round 130: jobs whose end was seen before any sleep, and the sleep the others' end was found after (ioDelay) */
-	uint64_t waitNone, waitLastNS, waitLastMaxNS;
-	uint64_t boPagesTotal, boPagesDevice;   /* BO pages created; those outside the DRAM span */
-	/* Per selector (B2LMaliUserClient::externalMethod): calls, time under the lock, the
-	 * longest; and the time spent waiting for runtimeLock. Logged every 500 jobs. */
-	uint64_t callCount[B2L_CALL_KINDS], callNS[B2L_CALL_KINDS], callMaxNS[B2L_CALL_KINDS], lockWaitNS, lockWaitMaxNS;
 	unsigned clients;
 	bool drawOpen;
 	void readProps();
@@ -711,41 +702,21 @@ B2LMali::ioWrite(void *ctx, uint32_t offset, uint32_t value)
 #define B2L_GPU_POLL_US 25
 static int gB2LGpuPollSleep = 1;
 /*
- * Round 130 (boot 130: "very jerky"; a job takes 1.6 ms on average, eight
- * times round 124's figure). A job's end is only ever found after one of
- * these sleeps, so a sleep that takes much longer than the 25 us asked (the
- * timer, or no core free for the thread that wakes) is time every job pays
- * and the GPU does not use. Nothing measured them: how many, how long, the
- * longest, and the last one (jobSubmit takes it as the one its job's end was
- * found after). Written by whoever holds the GPU; figures for a log line.
- */
-static uint64_t gB2LPollSleeps, gB2LPollSleptNS, gB2LPollLongestNS, gB2LPollLastNS;
-/*
  * Round 136: flush reduction for the queued chains (b2l_mali_core.h; b2l_gpu_flushred=0 turns it off). The count
  * read when a chain is queued goes with it to the job; under runtimeLock from the queue's thread to the job.
- * gB2LFlushSkips counts the jobs whose count had moved on when they began: the GPU began those without a flush.
  */
 static uint32_t gB2LFlushReduce, gB2LJobFlush;
 static bool gB2LJobFlushValid;
 static uint64_t gB2LJobQueuedNS;                /* and when it was queued */
-static uint64_t gB2LFlushSkips;
 
 void
 B2LMali::ioDelay(void *ctx __unused, uint32_t us)
 {
 	if (gB2LGpuPollSleep && ml_get_interrupts_enabled() && get_preemption_level() == 0) {
-		uint64_t deadline = 0, took = 0;
-		const uint64_t before = mach_absolute_time();
+		uint64_t deadline = 0;
 		clock_interval_to_deadline(us > B2L_GPU_POLL_US ? us : B2L_GPU_POLL_US, NSEC_PER_USEC, &deadline);
 		assert_wait_deadline((event_t)&gB2LGpuPollSleep, THREAD_UNINT, deadline);
 		thread_block(THREAD_CONTINUE_NULL);
-		absolutetime_to_nanoseconds(mach_absolute_time() - before, &took);
-		gB2LPollSleeps++;
-		gB2LPollSleptNS += took;
-		gB2LPollLastNS = took;
-		if (took > gB2LPollLongestNS) {
-			gB2LPollLongestNS = took;
-		}
 		return;
 	}
 	IODelay(us);
@@ -2515,20 +2486,13 @@ B2LMali::boPagesMake(uint64_t bytes, uint64_t flags)
 		OSSafeReleaseNULL(memory);
 		return NULL;
 	}
-	uint64_t pages = 0, device = 0;
 	for (uint64_t off = 0; off < resident; off += 4096) {
 		IOByteCount length = 0;
 		addr64_t pa = memory->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
 		if (pa) {
 			flush_dcache64(pa, 4096, TRUE);
-			/* Diagnostics: XNU maps a write-combined page outside /chosen's
-			 * dram span as Device GRE (slow stores, no unaligned access). */
-			pages++;
-			device += pa < gDramBase || pa >= gDramBase + gDramSize;
 		}
 	}
-	__atomic_fetch_add(&boPagesTotal, pages, __ATOMIC_RELAXED);
-	__atomic_fetch_add(&boPagesDevice, device, __ATOMIC_RELAXED);
 	return memory;
 }
 
@@ -3094,12 +3058,8 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	if (!begun) {
 		boSurfacesClean(true);          /* the CPU's writes reach memory */
 	}
-	const uint64_t sleepsBefore = gB2LPollSleeps, irqBefore = gB2LIrqWoken + gB2LIrqRanOut + gB2LIrqMissed;
 	const bool queued = gB2LJobFlushValid, reduce = gB2LFlushReduce != 0 && queued;
 	gB2LJobFlushValid = false;
-	if (reduce && !chained && b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) != gB2LJobFlush) {
-		gB2LFlushSkips++;
-	}
 	uint64_t begin = nowNS(), ran, ended = 0;
 	uint32_t status;
 	if (chained) {
@@ -3107,7 +3067,6 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 		status = b2l_chain_run(&io, slot, jc, reduce ? 1 : 0, gB2LJobFlush, B2L_RT_JOB_TIMEOUT_US, chainStage, this, &record);
 		begin = record.began;
 		ran = record.ended - record.began;      /* the GPU's own time: without the thread's wake-up */
-		gB2LFlushSkips += record.flushed;
 		gB2LChainFollowed += record.followed;
 	} else {
 		status = b2l_mali_run_job_from(&io, slot, jc, B2L_RT_JOB_TIMEOUT_US, reduce ? 1 : 0, gB2LJobFlush);
@@ -3120,65 +3079,17 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	if (queued) {   /* the interrupt says when the GPU was done; `ran` also has the thread's wake-up when not chained */
 		b2l_chain_still(gB2LJobQueuedNS, begin, ended > begin && ended < begin + ran ? ended : begin + ran);
 	}
-	if (gB2LPollSleeps == sleepsBefore) {
-		waitNone += gB2LIrqWoken + gB2LIrqRanOut + gB2LIrqMissed == irqBefore;
-	} else {
-		waitLastNS += gB2LPollLastNS;
-		if (gB2LPollLastNS > waitLastMaxNS) {
-			waitLastMaxNS = gB2LPollLastNS;
-		}
-	}
 	boSurfacesClean(false);         /* CPU readers will drop stale lines first */
 	out[0] = status;
 	out[1] = ran;
 	boRunNS += ran;
 	boJobs++;
-	{
-		const unsigned kind = b2l_mali_pass_kind(gpuRead, this, jc, slot == B2L_MALI_SLOT_FRAGMENT);
-		passCount[kind]++;
-		passNS[kind] += ran;
-		if (ran > passMaxNS[kind]) {
-			passMaxNS[kind] = ran;
-		}
-	}
-	if (boJobs % 500 == 0) {
-		b2l_diag_record("B2L GPU BO: %llu jobs: last 500 ran %llu ms, surface cleaning %llu ms before + %llu ms after"
+	if (boJobs % B2L_JOBS_TOLD == 0) {
+		b2l_diag_record("B2L GPU BO: %llu jobs: last 5000 ran %llu ms, surface cleaning %llu ms before + %llu ms after"
 		    " (%llu MB, %llu skipped unchanged), %u surfaces imported, %llu power-ups (%llu ms); %llu MB resident"
 		    " (peak %llu MB, %llu creates refused)\n", boJobs,
 		    boRunNS / 1000000, boCleanBeforeNS / 1000000, boCleanAfterNS / 1000000, boCleanBytes >> 20, boCleanSkips,
 		    boSurfaces, powerUps, powerUpNS / 1000000, boBytes >> 20, boPeak >> 20, boRefusals);
-		/* Calls since the last line: count/total ms/longest us, per kind. */
-		b2l_diag_record("B2L GPU CALLS: create %llu/%llu/%llu free %llu/%llu/%llu import %llu/%llu/%llu"
-		    " submit %llu/%llu/%llu other %llu/%llu; lock wait %llu ms (longest %llu us)\n",
-		    callCount[kB2LMaliBoCreate], callNS[kB2LMaliBoCreate] / 1000000, callMaxNS[kB2LMaliBoCreate] / 1000,
-		    callCount[kB2LMaliBoFree], callNS[kB2LMaliBoFree] / 1000000, callMaxNS[kB2LMaliBoFree] / 1000,
-		    callCount[kB2LMaliBoImport], callNS[kB2LMaliBoImport] / 1000000, callMaxNS[kB2LMaliBoImport] / 1000,
-		    callCount[kB2LMaliJobSubmit], callNS[kB2LMaliJobSubmit] / 1000000, callMaxNS[kB2LMaliJobSubmit] / 1000,
-		    callCount[kB2LMaliInfo] + callCount[kB2LMaliProps], (callNS[kB2LMaliInfo] + callNS[kB2LMaliProps]) / 1000000,
-		    lockWaitNS / 1000000, lockWaitMaxNS / 1000);
-		bzero(callCount, sizeof(callCount));
-		bzero(callNS, sizeof(callNS));
-		bzero(callMaxNS, sizeof(callMaxNS));
-		lockWaitNS = lockWaitMaxNS = 0;
-		/* Round 130: where the 500 jobs' time went: count/total ms/longest us of each kind. */
-		b2l_diag_record("B2L GPU PASSES: vertex and tiler %llu/%llu/%llu; fragment on under 0.5 Mpx %llu/%llu/%llu, up to"
-		    " 3 Mpx %llu/%llu/%llu, the whole panel %llu/%llu/%llu, size not read %llu/%llu/%llu\n",
-		    passCount[B2L_MALI_PASS_TILER], passNS[B2L_MALI_PASS_TILER] / 1000000, passMaxNS[B2L_MALI_PASS_TILER] / 1000,
-		    passCount[B2L_MALI_PASS_SMALL], passNS[B2L_MALI_PASS_SMALL] / 1000000, passMaxNS[B2L_MALI_PASS_SMALL] / 1000,
-		    passCount[B2L_MALI_PASS_MEDIUM], passNS[B2L_MALI_PASS_MEDIUM] / 1000000, passMaxNS[B2L_MALI_PASS_MEDIUM] / 1000,
-		    passCount[B2L_MALI_PASS_FULL], passNS[B2L_MALI_PASS_FULL] / 1000000, passMaxNS[B2L_MALI_PASS_FULL] / 1000,
-		    passCount[B2L_MALI_PASS_UNKNOWN], passNS[B2L_MALI_PASS_UNKNOWN] / 1000000,
-		    passMaxNS[B2L_MALI_PASS_UNKNOWN] / 1000);
-		bzero(passCount, sizeof(passCount));
-		bzero(passNS, sizeof(passNS));
-		bzero(passMaxNS, sizeof(passMaxNS));
-		/* Round 130: what the waiting itself took (all sleeps since the last line, other waits' included). */
-		b2l_diag_record("B2L GPU WAIT: %llu sleeps of %u us asked took %llu us each on average (longest %llu us), %llu ms"
-		    " in all; of the 500 jobs %llu ended before any sleep, the others' end was found after a sleep of %llu us on"
-		    " average (longest %llu us); %llu began without the cache flush%s\n", gB2LPollSleeps, B2L_GPU_POLL_US,
-		    gB2LPollSleeps ? gB2LPollSleptNS / gB2LPollSleeps / 1000 : 0, gB2LPollLongestNS / 1000,
-		    gB2LPollSleptNS / 1000000, waitNone, waitNone < 500 ? waitLastNS / (500 - waitNone) / 1000 : 0,
-		    waitLastMaxNS / 1000, gB2LFlushSkips, gB2LFlushReduce ? "" : " (flush reduction is off)");
 		if (gB2LGpuIrq.attached) {
 			bool off = false;
 			const uint64_t taken = b2l_spi_count(B2L_GPU_IRQ_JOB, &off);
@@ -3189,19 +3100,12 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			    gB2LGpuIrq.live ? "" : "; NOT in use now", off ? "; the line was turned off, it came unasked" : "");
 		}
 		/* Round 144: what the interrupt's start is worth: how long the GPU did nothing with a chain waiting. */
-		b2l_diag_record("B2L GPU CHAINS: %llu of 500 chains started by the interrupt of the one before (%s); with a chain"
+		b2l_diag_record("B2L GPU CHAINS: %llu of 5000 chains started by the interrupt of the one before (%s); with a chain"
 		    " waiting the GPU stood still %llu us in all, %llu at most; %llu handed over and taken back\n", gB2LChainFollowed,
 		    gB2LChainOn ? "on" : "off", gB2LStillNS / 1000, gB2LStillMaxNS / 1000, gB2LChainBack);
 		gB2LChainFollowedEver += gB2LChainFollowed;
 		gB2LChainFollowed = gB2LChainBack = gB2LStillNS = gB2LStillMaxNS = 0;
 		gB2LIrqWoken = gB2LIrqLagNS = gB2LIrqLagMaxNS = gB2LIrqRanOut = gB2LIrqMissed = 0;
-		gB2LFlushSkips = 0;
-		gB2LPollSleeps = gB2LPollSleptNS = gB2LPollLongestNS = 0;
-		waitNone = waitLastNS = waitLastMaxNS = 0;
-		if (boJobs % 5000 == 0) {
-			b2l_diag_record("B2L GPU BO: pages outside the DRAM span (Device GRE when write-combined) %llu of %llu,"
-			    " dram 0x%llx + 0x%llx\n", boPagesDevice, boPagesTotal, gDramBase, gDramSize);
-		}
 		boRunNS = boCleanBeforeNS = boCleanAfterNS = boCleanBytes = boCleanSkips = powerUps = powerUpNS = 0;
 		if (boFaults != boFaultsSaid) {
 			char text[224];
@@ -3854,7 +3758,8 @@ B2LMali::displayMemory(bool on)
 		mifKHz = answered ? want : 0;
 	}
 	IOLockUnlock(runtimeLock);
-	if (ready) {
+	static unsigned said;
+	if (ready && (said++ < 8 || !answered)) {
 		b2l_diag_record("B2L ACPM: memory %u kHz, interconnect %u, display %u, %s, reply=%d %d %d\n", want,
 		    restKHz[restInterconnect], restKHz[restDisplay], on ? "before the panel wakes" : "panel asleep", answered, rest, screen);
 	}
@@ -4182,13 +4087,7 @@ IOReturn
 B2LMaliUserClient::externalMethodLocked(uint32_t selector, IOExternalMethodArguments *args, IOBufferMemoryDescriptor **made)
 {
 	IOReturn ret = kIOReturnUnsupported;
-	uint64_t asked = B2LMali::nowNS();
 	owner->lockRuntime();
-	uint64_t locked = B2LMali::nowNS();
-	owner->lockWaitNS += locked - asked;
-	if (locked - asked > owner->lockWaitMaxNS) {
-		owner->lockWaitMaxNS = locked - asked;
-	}
 	bool draw = clientType == B2L_MALI_CLIENT_DRAW;
 	if (closed) {
 		IOLockUnlock(owner->runtimeLock);
@@ -4294,14 +4193,6 @@ B2LMaliUserClient::externalMethodLocked(uint32_t selector, IOExternalMethodArgum
 		break;
 	default:
 		break;
-	}
-	if (selector < B2L_CALL_KINDS) {
-		uint64_t spent = B2LMali::nowNS() - locked;
-		owner->callCount[selector]++;
-		owner->callNS[selector] += spent;
-		if (spent > owner->callMaxNS[selector]) {
-			owner->callMaxNS[selector] = spent;
-		}
 	}
 	IOLockUnlock(owner->runtimeLock);
 	return ret;

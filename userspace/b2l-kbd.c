@@ -296,16 +296,13 @@ hole_start(const char *args)
 struct rate_range {
 	float minimum, maximum, preferred;      /* CAFrameRateRange */
 };
-static unsigned rate_seen, rate_changed;
 
 static struct rate_range
 rate_raised(struct rate_range r)
 {
 	const int ends = r.maximum > 0 && r.maximum < PANEL_HZ;
 
-	__atomic_fetch_add(&rate_seen, 1, __ATOMIC_RELAXED);
 	if (ends || (r.preferred > 0 && r.preferred < PANEL_HZ)) {
-		__atomic_fetch_add(&rate_changed, 1, __ATOMIC_RELAXED);
 		r.preferred = PANEL_HZ;
 		r.maximum = ends ? PANEL_HZ : r.maximum;
 	}
@@ -346,9 +343,7 @@ settings_range(id self, SEL cmd, struct rate_range r, unsigned reason)
 static void
 link_fps(id self, SEL cmd, long fps)
 {
-	__atomic_fetch_add(&rate_seen, 1, __ATOMIC_RELAXED);
 	if (fps > 0 && fps < (long)PANEL_HZ) {
-		__atomic_fetch_add(&rate_changed, 1, __ATOMIC_RELAXED);
 		fps = (long)PANEL_HZ;
 	}
 	link_fps_original(self, cmd, fps);
@@ -411,25 +406,6 @@ rate_install(const char *args)
 	snprintf(line, sizeof(line), "B2L SB FPS: the Home Screen asks for 60 pictures a second at least (b2l_sb_fps): methods 0x%x of 0x%x\n",
 	    raised, (1u << RATE_METHODS) - 1);
 	console_line(line);
-
-	static dispatch_source_t timer;
-	static unsigned said;
-	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-	if (timer == NULL) {
-		return;
-	}
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 60 * (int64_t)NSEC_PER_SEC), 60 * NSEC_PER_SEC, NSEC_PER_SEC);
-	dispatch_source_set_event_handler(timer, ^{
-		const unsigned changed = __atomic_load_n(&rate_changed, __ATOMIC_RELAXED);
-		if (changed != said) {
-			char text[96];
-			snprintf(text, sizeof(text), "B2L SB FPS: %u of %u requests raised so far\n", changed,
-			    __atomic_load_n(&rate_seen, __ATOMIC_RELAXED));
-			console_line(text);
-			said = changed;
-		}
-	});
-	dispatch_resume(timer);
 }
 
 #include "b2l-camera-app.h"
