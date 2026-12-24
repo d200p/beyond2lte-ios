@@ -2223,6 +2223,9 @@ go to memory everything was worked out again. `patch_bi_ra.py` keeps what is kno
 from one such value to the next. What it decides is unchanged, so the code is
 Mesa's to the bit and the disk cache's name stays: `b2l-pass-check registers`, on
 the build machine, compiles shaders both ways and compares after every round.
+It stopped the first build of it: of two values that met, the second to go to
+memory looked for itself in the first one's empty row (`tests/test_ra_forget.py`
+runs that on the host).
 `B2L_RA_OLD=1` is Mesa's way. `patch_bi_steps.py` times the parts of a
 compilation: for a shader of 300 ms or more the log says `N compiled: nir ..,
 instructions .., optimise .., order .., registers .., clauses .., code .. ms`.
