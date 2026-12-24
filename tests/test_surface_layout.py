@@ -23,7 +23,7 @@ HARNESS = r"""
 #include <cassert>
 #include <cstdint>
 #include <cstring>
-static void bzero(void *p, size_t n) { memset(p, 0, n); }
+#define bzero(p, n) memset(p, 0, n)
 %s
 #define B2L_SURFACE_MAX_PLANES 20
 typedef int IOReturn;

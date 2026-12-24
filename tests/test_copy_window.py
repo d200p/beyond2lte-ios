@@ -48,7 +48,8 @@ typedef uint32_t ppnum_t;
 typedef int kern_return_t, boolean_t;
 enum { cppvPsnk = 1, cppvPsrc = 2, cppvKmap = 32, cppvDisableTagCheck = 256, cppvDenoteAccessMayFault = 512, cppvFixupPhysmapTag = 1024, cppvCopyTags = 2048 };
 enum { PAGES = 6 };
-static _Alignas(16384) unsigned char ram[PAGES][16384], window[2][16384], user[PAGES][16384];
+/* (4096: a Mac's linker keeps no more, and the compiler believes what is written here: a sum became an "or") */
+static _Alignas(4096) unsigned char ram[PAGES][16384], window[2][16384], user[PAGES][16384];
 static unsigned wimg[PAGES] = { 2, 1, 2, 1, 2, 2 }, windows[2];
 static bool readonly[PAGES] = { [4] = true }, resident[PAGES], never[PAGES];
 static int level, faults, said, refused;

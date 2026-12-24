@@ -235,6 +235,20 @@ offer(const struct b2l_car_vtable *its, struct front *behind)
 	    own->slot[B2L_CAR_END] == NULL) {
 		return -1;
 	}
+#ifdef B2L_H264_CHECK_MAIN
+	{
+		/* a Mac, where this is tried before the phone gets it: the object made from our table does not come to be there
+		 * (it stands in CMDerivedObjectCreate). How its own table begins, for the log of the build. */
+		uint64_t w[8];
+		char line[240];
+		memcpy(w, base, sizeof(w));
+		snprintf(line, sizeof(line), "a Mac's class: %llx %llx %llx %llx %llx %llx %llx %llx, id %llx; ours: %llx %llx",
+		    (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3],
+		    (unsigned long long)w[4], (unsigned long long)w[5], (unsigned long long)w[6], (unsigned long long)w[7],
+		    (unsigned long long)car.class_id(), 1ull, (unsigned long long)sizeof(struct front));
+		b2l_car_say(line);
+	}
+#endif
 	behind->base = base;
 	behind->own = own;
 	base_class = (struct b2l_car_base){

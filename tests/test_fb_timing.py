@@ -98,7 +98,7 @@ with tempfile.TemporaryDirectory(prefix='b2l-fb-timing-') as temporary:
     c, exe = root / 'test.cpp', root / 'test'
     c.write_text(pre + body + post)
     subprocess.run(shlex.split(os.environ.get('CXX', 'clang++')) +
-                   ['-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror',
+                   ['-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-I', str(repo / 'xnu-overlay/iokit/Kernel/arm'),
                     '-pthread', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

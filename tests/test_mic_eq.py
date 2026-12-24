@@ -158,7 +158,7 @@ int main(void) {
 with tempfile.TemporaryDirectory() as tmp:
     src, exe = Path(tmp) / "miceq.c", Path(tmp) / "miceq"
     src.write_text(TEST, encoding="utf-8")
-    subprocess.run(["clang", "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
+    subprocess.run(["clang", "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-pass-failed", "-fsanitize=address,undefined",
                     "-I", str(AUDIO), str(src), "-o", str(exe), "-lm"], check=True)
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0 and run.stdout.strip().endswith("PASS"), run.stdout + run.stderr[-2000:]
