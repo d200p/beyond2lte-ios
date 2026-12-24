@@ -130,6 +130,57 @@ int main(void) {
 	return 0;
 }
 '''
+# The Camera app (round 148): the class as CameraUI has it, less what is not touched; a phone without the telephoto. One
+# variable has another type here than on the phone, and is to be left alone.
+CAMERA = r'''
+#import <Foundation/Foundation.h>
+#undef assert
+#define assert(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+@interface CAMCaptureCapabilities : NSObject {
+@public
+	bool _backCameraSupported, _frontCameraSupported, _backSuperWideSupported, _backTelephotoSupported, _zoomPlatterSupported;
+	bool _longPressVideoCaptureFromPhotoModeSupported, _backFlashSupported;
+	double _superWideDisplayZoomFactor, _wideDisplayZoomFactor, _telephotoDisplayZoomFactor, __backPhotoModeMaximumZoomFactor;
+	double __backWideDualCameraSwitchOverZoomFactor, __backTripleCameraPhotoModeMaximumZoomFactor;
+	int __backWideDualPhotoModeMaximumZoomFactor;
+	long long _backWideFocalLengthDisplayValue, _backTelephotoFocalLengthDisplayValue;
+	long made_for;
+}
+- (instancetype)initWithHostProcess:(NSInteger)host;
+- (BOOL)isSupportedMode:(NSInteger)mode withDevice:(NSInteger)device;
+- (BOOL)zoomControlSupported;
+@end
+@implementation CAMCaptureCapabilities
+- (instancetype)initWithHostProcess:(NSInteger)host {
+	if (host < 0) return nil;
+	if ((self = [super init])) {
+		_telephotoDisplayZoomFactor = 1; __backPhotoModeMaximumZoomFactor = 1; __backTripleCameraPhotoModeMaximumZoomFactor = 1;
+		_longPressVideoCaptureFromPhotoModeSupported = true; __backWideDualPhotoModeMaximumZoomFactor = 7; made_for = host;
+	}
+	return self;
+}
+- (BOOL)isSupportedMode:(NSInteger)mode withDevice:(NSInteger)device { return mode < 5 && (device == 2 ? _backCameraSupported : _backTelephotoSupported); }
+- (BOOL)zoomControlSupported { return NO; }
+@end
+int main(void) {
+	@autoreleasepool {
+		CAMCaptureCapabilities *c = [[CAMCaptureCapabilities alloc] initWithHostProcess:3];
+		assert([[CAMCaptureCapabilities alloc] initWithHostProcess:-1] == nil);
+		assert(c != nil && c->made_for == 3 && !c->_backTelephotoSupported && !c->_backFlashSupported);
+		assert(c->_telephotoDisplayZoomFactor == 1 && c->_backTelephotoFocalLengthDisplayValue == 0);
+		assert(c->__backTripleCameraPhotoModeMaximumZoomFactor == 1 && c->__backWideDualPhotoModeMaximumZoomFactor == 7);
+		assert(c->_backCameraSupported == TOLD && c->_frontCameraSupported == TOLD && c->_backSuperWideSupported == TOLD);
+		assert(c->_zoomPlatterSupported == TOLD && c->_longPressVideoCaptureFromPhotoModeSupported == !TOLD);
+		assert(c->_superWideDisplayZoomFactor == (TOLD ? 0.5 : 0) && c->_wideDisplayZoomFactor == (TOLD ? 1 : 0));
+		assert(c->__backWideDualCameraSwitchOverZoomFactor == (TOLD ? 2 : 0) && c->__backPhotoModeMaximumZoomFactor == (TOLD ? 5 : 1));
+		assert(c->_backWideFocalLengthDisplayValue == (TOLD ? 26 : 0) && [c zoomControlSupported] == (TOLD ? YES : NO));
+		assert([c isSupportedMode:0 withDevice:2] == (TOLD ? YES : NO) && ![c isSupportedMode:0 withDevice:3]);
+		assert(![c isSupportedMode:1 withDevice:2] && [c isSupportedMode:4 withDevice:2] == (TOLD ? YES : NO));
+		puts("camera ok");
+	}
+	return 0;
+}
+'''
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     library = tmp / 'b2l-kbd.dylib'
@@ -167,4 +218,23 @@ with tempfile.TemporaryDirectory() as tmp:
                               env={**os.environ, 'DYLD_INSERT_LIBRARIES': str(insert)})
         assert seen.returncode == 0 and seen.stdout.strip() == 'rates ok', \
             f'rates, {name}: {seen.returncode} {seen.stdout} {seen.stderr[-600:]}'
-print('keyboard library: inserted into a plain program and into one with every class; frame rates raised in SpringBoard alone PASS')
+    # the cameras: told to the Camera app, not to SpringBoard, not with b2l_camera_app=0, and not after three early ends
+    for name, arg, told in (('Camera', 'b2l_kbd=1', 1), ('SpringBoard', 'b2l_kbd=1', 0), ('asked/Camera', 'b2l_camera_app=0', 0)):
+        out = tmp / 'camera' / name
+        out.parent.mkdir(parents=True, exist_ok=True)
+        camera_library = out.with_suffix('.dylib')
+        subprocess.run(['clang', *warn, '-dynamiclib', '-fblocks', '-framework', 'CoreFoundation', '-lobjc',
+                        f'-DB2L_KBD_BOOT_ARGS="{arg}"', '-DB2L_CAMERA_APP_LENSES=0xe', '-install_name', str(camera_library),
+                        str(ROOT / 'userspace/b2l-kbd.c'), '-o', str(camera_library)], check=True)
+        (tmp / 'camera.m').write_text(CAMERA)
+        subprocess.run(['clang', '-Wall', '-fobjc-arc', '-Wno-objc-ivar-visibility', f'-DTOLD={told}', '-framework', 'Foundation',
+                        str(tmp / 'camera.m'), '-o', str(out)], check=True)
+        # it lives a moment only, so each start leaves its mark: the first three are told, the fourth is not
+        for start in range(4 if name == 'Camera' else 1):
+            seen = subprocess.run([str(out)], capture_output=True, text=True, timeout=60,
+                                  env={**os.environ, 'DYLD_INSERT_LIBRARIES': str(camera_library)})
+            good = seen.returncode == 0 and seen.stdout.strip() == 'camera ok'
+            assert good if start < 3 else seen.returncode == 1 and '== TOLD' in seen.stdout, \
+                f'camera, {name}, start {start}: {seen.returncode} {seen.stdout} {seen.stderr[-600:]}'
+    subprocess.run('rm -f "$(getconf DARWIN_USER_TEMP_DIR)/b2l-camera"', shell=True, check=True)
+print('keyboard library: inserted into a plain program and into one with every class; frame rates raised in SpringBoard alone; the cameras told to the Camera app alone PASS')

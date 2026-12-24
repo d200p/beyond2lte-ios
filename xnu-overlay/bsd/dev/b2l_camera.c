@@ -28,8 +28,8 @@
  * it, are looked at before any register behind them: an access to a block without power hangs this chip.
  *
  * Boot arguments: b2l_camera=0 leaves the test pattern (as an empty slot does); b2l_camera_lenses= the sensors offered, a
- * bit for each number (2 wide, 4 front, 8 ultra-wide, 0x10 telephoto; 0x16 by itself: no part of iOS here asks for the
- * ultra-wide); b2l_camera_rear=N the back camera's frames from sensor N instead, to look at one in the Camera app;
+ * bit for each number (2 wide, 4 front, 8 ultra-wide, 0x10 telephoto; 0x1e by itself; 6: the two of the builds before the
+ * 142nd), which kern.b2l_camera_lenses tells the library in cameracaptured; b2l_camera_rear=N the back camera's frames from sensor N instead, to look at one in the Camera app;
  * b2l_camera_focus=0 leaves the lens motors alone; b2l_camera_bayer= the order of the colours told to iOS (0 RGGB, 1 GRBG,
  * 2 GBRG, 3 BGGR; 1 by itself) and b2l_camera_black= the black level (64), should the picture's colours be wrong. Log lines
  * start with "B2L CAMERA:". docs/camera-bringup.md.
@@ -49,6 +49,7 @@
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -59,6 +60,7 @@
 #include "mfc/b2l_mfc.h"
 #include "mfc/b2l_mfc_mark.h"
 #include "mfc/b2l_sysmmu.h"
+#undef bits                      /* kern/bits.h's, should a header bring it: this file has its own */
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void delay(int usec);
@@ -170,7 +172,7 @@ void b2l_camera_quiesce(void);
 #define FAILURES_MOST           3u              /* starts of one sensor that fail, in one boot */
 #define EXPLAIN_MOST            8u              /* the registers written to the log, in one boot */
 #define FILL                    0xa5a5a5a5a5a5a5a5ull
-#define LENSES_USUAL            ((1u << B2L_CAM_WIDE) | (1u << B2L_CAM_FRONT) | (1u << B2L_CAM_TELE))
+#define LENSES_USUAL            ((1u << B2L_CAM_WIDE) | (1u << B2L_CAM_FRONT) | (1u << B2L_CAM_TELE) | (1u << B2L_CAM_ULTRA))
 #define STRIDE_MOST             2880u           /* the ultra-wide's */
 #define ROWS_AT_ONCE            4u
 
@@ -1576,6 +1578,19 @@ lenses_now(void)
 	}
 	return broken ? 0 : can;
 }
+
+/* kern.b2l_camera_lenses: the sensors that can be asked for, a bit each; 0: no camera here (userspace/camera27/camera_lenses.c) */
+static int
+sysctl_lenses SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const int can = offered ? (int)lenses_now() : 0;
+
+	return SYSCTL_OUT(req, &can, sizeof(can));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, b2l_camera_lenses, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_lenses, "I",
+    "the camera sensors there are");
 
 static void
 unread_later(void)

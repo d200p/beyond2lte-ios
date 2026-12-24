@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: BSD-2-Clause
+/*
+ * S10, round 148: the Camera app is told which cameras this phone has. Part of userspace/b2l-kbd.c, which is in every
+ * app; it does something only in a program that has CameraUI from its start, and not in SpringBoard.
+ *
+ * CameraUI does not look for the cameras: -[CAMCaptureCapabilities initWithHostProcess:] asks AVGestalt some hundred
+ * questions about the model, once a process, and keeps the answers in 448 instance variables. This phone tells MobileGestalt
+ * no model (/product has no unique-model), so all were "no": no back camera, no front one, zoom 1 to 1. The viewfinder
+ * worked, because nobody asks before starting the camera, but every change of mode was "with an unsupported device" (300 to
+ * 600 times a boot, boots 150 to 156) and there was no zoom control at all.
+ *
+ * What is written here after Apple's own code is what the kernel offers (kern.b2l_camera_lenses, a bit a sensor) and
+ * nothing else: which of the four cameras there are, the zoom at which the app goes from one to the next (the lenses are
+ * 13, 26 and 52 mm: 0.5, 1 and 2), and how far it goes on with the last one. The lenses stay cameras of their own: there is
+ * no "triple camera" that glides from one to another by itself, which would need the frames of two at a time. That is a case
+ * CameraUI has ready, for an iPhone with a broken lens: it makes the same row of buttons and changes the camera itself
+ * (+[CAMZoomControlUtilities shouldEmulateTripleCameraZoomForMode:...]). Its zoom control is shown where a camera of more
+ * lenses is, and so -zoomControlSupported answers yes here too.
+ *
+ * Flash, HDR, Live Photo, bursts, Portrait and the rest stay "no": they need what is not made. So does Video (mode 1),
+ * which CameraUI offers wherever there is a camera: nothing encodes it yet, and its button would start a recording that is
+ * never kept. b2l_camera_app: 1 as here, 3 with Video too, 0 nothing of this.
+ *
+ * Should the app end within 15 s of its start three times in a row, it is given Apple's own answers for the rest of that boot.
+ */
+#ifndef B2L_CAMERA_APP_H
+#define B2L_CAMERA_APP_H
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define CAMERA_WIDE  (1u << 1)          /* the kernel's sensors (userspace/camera27/hakios.camera.h) */
+#define CAMERA_FRONT (1u << 2)
+#define CAMERA_ULTRA (1u << 3)
+#define CAMERA_TELE  (1u << 4)
+#define CAMERA_STILLS (1u << 8)         /* not a sensor: photographs only, no recording */
+#define CAMERA_APP_TRIES 3u
+#define CAMERA_APP_SECONDS 15
+#define CAMERA_DIGITAL 5.0              /* how much of a lens's picture the app may cut: the middle fifth */
+
+static const struct camera_app_field {
+	const char *name;
+	char type;                      /* the variable's own: B, d or q; anything else and it is left alone */
+	unsigned needs;                 /* all of these cameras */
+	double value;
+} camera_app_fields[] = {
+	{ "_backCameraSupported", 'B', CAMERA_WIDE, 1 },
+	{ "_frontCameraSupported", 'B', CAMERA_FRONT, 1 },
+	{ "_backSuperWideSupported", 'B', CAMERA_WIDE | CAMERA_ULTRA, 1 },
+	{ "_backTelephotoSupported", 'B', CAMERA_WIDE | CAMERA_TELE, 1 },
+	{ "_zoomPlatterSupported", 'B', CAMERA_WIDE | CAMERA_ULTRA, 1 },        /* the row of buttons, all in sight */
+	/* what the buttons say, and the zoom of the shorter lens at which the longer one takes over */
+	{ "_superWideDisplayZoomFactor", 'd', CAMERA_WIDE | CAMERA_ULTRA, 0.5 },
+	{ "__backWideDualCameraSwitchOverZoomFactor", 'd', CAMERA_WIDE | CAMERA_ULTRA, 2 },
+	{ "_wideDisplayZoomFactor", 'd', CAMERA_WIDE, 1 },
+	{ "_telephotoDisplayZoomFactor", 'd', CAMERA_WIDE | CAMERA_TELE, 2 },
+	{ "__backDualCameraSwitchOverZoomFactor", 'd', CAMERA_WIDE | CAMERA_TELE, 2 },
+	/* the most: for one lens alone, then for the row, counted from its shortest lens */
+	{ "__backPhotoModeMaximumZoomFactor", 'd', CAMERA_WIDE, CAMERA_DIGITAL },
+	{ "__backVideoModeMaximumZoomFactor", 'd', CAMERA_WIDE, CAMERA_DIGITAL },
+	{ "__backWideDualPhotoModeMaximumZoomFactor", 'd', CAMERA_WIDE | CAMERA_ULTRA, 2 * CAMERA_DIGITAL },
+	{ "__backWideDualVideoModeMaximumZoomFactor", 'd', CAMERA_WIDE | CAMERA_ULTRA, 2 * CAMERA_DIGITAL },
+	{ "__backDualPhotoModeMaximumZoomFactor", 'd', CAMERA_WIDE | CAMERA_TELE, 2 * CAMERA_DIGITAL },
+	{ "__backDualVideoModeMaximumZoomFactor", 'd', CAMERA_WIDE | CAMERA_TELE, 2 * CAMERA_DIGITAL },
+	{ "__backTripleCameraPhotoModeMaximumZoomFactor", 'd', CAMERA_WIDE | CAMERA_ULTRA | CAMERA_TELE, 4 * CAMERA_DIGITAL },
+	{ "__backTripleCameraVideoModeMaximumZoomFactor", 'd', CAMERA_WIDE | CAMERA_ULTRA | CAMERA_TELE, 4 * CAMERA_DIGITAL },
+	/* the shutter held down starts a recording, from Photo too */
+	{ "_longPressVideoCaptureFromPhotoModeSupported", 'B', CAMERA_STILLS, 0 },
+	/* millimetres, in the label under the buttons */
+	{ "_backSuperWideFocalLengthDisplayValue", 'q', CAMERA_WIDE | CAMERA_ULTRA, 13 },
+	{ "_backWideFocalLengthDisplayValue", 'q', CAMERA_WIDE, 26 },
+	{ "_backTelephotoFocalLengthDisplayValue", 'q', CAMERA_WIDE | CAMERA_TELE, 52 },
+};
+#define CAMERA_APP_FIELDS (sizeof(camera_app_fields) / sizeof(camera_app_fields[0]))
+
+/* One variable, `at` its place. Whether it was written. */
+static int
+camera_app_write(const struct camera_app_field *f, unsigned lenses, const char *type, void *at)
+{
+	if ((lenses & f->needs) != f->needs || type == NULL || type[0] != f->type || type[1] != 0) {
+		return 0;
+	}
+	switch (f->type) {
+	case 'B':
+		*(volatile unsigned char *)at = f->value != 0;
+		return 1;
+	case 'd':
+		*(volatile double *)at = f->value;
+		return 1;
+	case 'q':
+		*(volatile int64_t *)at = (int64_t)f->value;
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* The mark in the app's own folder: this boot, a space, how many starts have not lived long enough (a digit). */
+static unsigned
+camera_app_tries(const char *text, const char *boot)
+{
+	const size_t n = strlen(boot);
+
+	return n != 0 && strncmp(text, boot, n) == 0 && text[n] == ' ' && text[n + 1] >= '0' && text[n + 1] <= '9' ?
+	    (unsigned)(text[n + 1] - '0') : 0;
+}
+
+#ifndef B2L_CAMERA_APP_HOST
+typedef id (*camera_init_fn)(id self, SEL cmd, long host);
+typedef signed char (*camera_mode_fn)(id self, SEL cmd, long mode, long device);
+typedef signed char (*camera_flag_fn)(id self, SEL cmd);
+static camera_init_fn camera_init_original;
+static camera_mode_fn camera_mode_original;
+static camera_flag_fn camera_zoom_original;
+static unsigned camera_app_lenses;
+
+static id
+camera_init(id self, SEL cmd, long host)
+{
+	const id made = camera_init_original(self, cmd, host);
+	unsigned written = 0;
+
+	if (made == NULL) {
+		return made;
+	}
+	for (unsigned i = 0; i < CAMERA_APP_FIELDS; i++) {
+		const Ivar v = class_getInstanceVariable(object_getClass(made), camera_app_fields[i].name);
+
+		if (v != NULL && camera_app_write(&camera_app_fields[i], camera_app_lenses, ivar_getTypeEncoding(v),
+		    (char *)made + ivar_getOffset(v))) {
+			written |= 1u << i;
+		}
+	}
+	char line[128];
+	snprintf(line, sizeof(line), "B2L CAMERA APP: cameras 0x%x, answers written 0x%x of 0x%x\n", camera_app_lenses, written,
+	    (1u << CAMERA_APP_FIELDS) - 1);
+	console_line(line);
+	return made;
+}
+
+static signed char
+camera_zoom(id self, SEL cmd)
+{
+	return (camera_app_lenses & (CAMERA_ULTRA | CAMERA_TELE)) != 0 ? 1 : camera_zoom_original(self, cmd);
+}
+
+static signed char
+camera_mode(id self, SEL cmd, long mode, long device)
+{
+	return mode == 1 ? 0 : camera_mode_original(self, cmd, mode, device);
+}
+
+static char camera_mark_path[1088];
+
+static void
+camera_mark_away(void *context)
+{
+	(void)context;
+	unlink(camera_mark_path);
+}
+
+/* Has it ended early too many times? Counts this start. */
+static int
+camera_app_falls(void)
+{
+	char boot[64] = "", text[80] = "";
+	size_t n = sizeof(boot) - 1;
+	const size_t m = confstr(_CS_DARWIN_USER_TEMP_DIR, camera_mark_path, sizeof(camera_mark_path) - 16);
+
+	if (sysctlbyname("kern.bootsessionuuid", boot, &n, NULL, 0) != 0 || boot[0] == 0 || m == 0 || m > sizeof(camera_mark_path) - 16) {
+		return 0;               /* nowhere to count: it is not counted */
+	}
+	strlcat(camera_mark_path, "/b2l-camera", sizeof(camera_mark_path));
+	int fd = open(camera_mark_path, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		(void)!read(fd, text, sizeof(text) - 1);
+		close(fd);
+	}
+	const unsigned tries = camera_app_tries(text, boot);
+	if (tries >= CAMERA_APP_TRIES) {
+		return 1;
+	}
+	fd = open(camera_mark_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd >= 0) {
+		const int l = snprintf(text, sizeof(text), "%s %u\n", boot, tries + 1);
+		(void)!write(fd, text, (size_t)l);
+		close(fd);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, CAMERA_APP_SECONDS * (int64_t)NSEC_PER_SEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, camera_mark_away);
+	}
+	return 0;
+}
+
+static void
+camera_app_install(const char *args)
+{
+	const Class c = objc_lookUpClass("CAMCaptureCapabilities");
+	const long wanted = boot_number(args, "b2l_camera_app", 1);
+	int lenses = 0;
+	size_t size = sizeof(lenses);
+
+	if (c == Nil || (wanted & 1) == 0 || strcmp(getprogname(), "SpringBoard") == 0) {
+		return;
+	}
+#ifdef B2L_CAMERA_APP_LENSES            /* tests/test_kbd_library.py, on a Mac */
+	lenses = B2L_CAMERA_APP_LENSES;
+	(void)size;
+#else
+	if (sysctlbyname("kern.b2l_camera_lenses", &lenses, &size, NULL, 0) != 0 || size != sizeof(lenses)) {
+		return;
+	}
+#endif
+	const Method init = class_getInstanceMethod(c, sel_registerName("initWithHostProcess:"));
+	const Method mode = class_getInstanceMethod(c, sel_registerName("isSupportedMode:withDevice:"));
+	const Method zoom = class_getInstanceMethod(c, sel_registerName("zoomControlSupported"));
+	/* self and the selector count */
+	if (lenses <= 0 || init == NULL || mode == NULL || zoom == NULL || method_getNumberOfArguments(init) != 3 ||
+	    method_getNumberOfArguments(mode) != 4 || method_getNumberOfArguments(zoom) != 2) {
+		return;
+	}
+	if (camera_app_falls()) {
+		console_line("B2L CAMERA APP: ended early three times in this boot: Apple's own answers\n");
+		return;
+	}
+	camera_app_lenses = (unsigned)lenses | ((wanted & 2) == 0 ? CAMERA_STILLS : 0);
+	/* the originals first: another thread may call a method from the moment it is changed */
+	camera_init_original = (camera_init_fn)method_getImplementation(init);
+	camera_mode_original = (camera_mode_fn)method_getImplementation(mode);
+	camera_zoom_original = (camera_flag_fn)method_getImplementation(zoom);
+	if ((wanted & 2) == 0) {
+		method_setImplementation(mode, (IMP)camera_mode);
+	}
+	method_setImplementation(zoom, (IMP)camera_zoom);
+	method_setImplementation(init, (IMP)camera_init);
+}
+#endif
+#endif

@@ -24,7 +24,8 @@
  * wide-color display only (gamut_install). Round 139: in SpringBoard it also
  * raises the frame rates the Home Screen asks for (rate_install). Round 144: the
  * apps are told which motion sensors the phone has (b2l-motion.h), and so is
- * locationd, which gets the library for that and nothing else of it.
+ * locationd, which gets the library for that and nothing else of it. Round 148: the
+ * Camera app is told which cameras there are (b2l-camera-app.h).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -431,6 +432,8 @@ rate_install(const char *args)
 	dispatch_resume(timer);
 }
 
+#include "b2l-camera-app.h"
+
 /* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
 static int
 motion_model_told(void)
@@ -517,6 +520,7 @@ b2l_kbd_start(void)
 		}
 		hole_start(args);
 		rate_install(args);
+		camera_app_install(args);
 	}
 	/* UIKit is up once the main queue runs (UIApplicationMain). */
 	dispatch_async(dispatch_get_main_queue(), ^{

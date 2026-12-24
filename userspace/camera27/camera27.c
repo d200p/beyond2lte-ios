@@ -73,8 +73,10 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include "camera_lenses.h"
 #include "camera_oslog.h"
 #include "camera_trace.h"
+#include "hakios.camera.h"
 
 static void b2l_res_watch(void);
 static void b2l_profile_hook(void);
@@ -580,13 +582,17 @@ b2l_cut_profile(CFURLRef original)
 		pthread_mutex_unlock(&lock);
 		return NULL;
 	}
-	static const struct { const char *name; int w, h; } cams[] = { { "Back Camera", 4224, 3024 }, { "Front Camera", 4032, 3024 } };
+	/* (lens: only where iOS is given that lens as a camera of its own, camera_lenses.c; 0: always) */
+	static const struct { const char *name; int w, h; uint32_t lens; } cams[] = { { "Back Camera", 4224, 3024, 0 },
+	    { "Front Camera", 4032, 3024, 0 }, { "Back Ultra Wide Camera", 4224, 3024, HAKIOS_CAMERA_SENSOR_ULTRA },
+	    { "Back Telephoto Camera", 4224, 3024, HAKIOS_CAMERA_SENSOR_TELE } };
 	CFArrayRef devs = CFDictionaryGetValue(p, CFSTR("AVCaptureDevices"));
 	CFMutableArrayRef keep = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
 	for (CFIndex i = 0; devs != NULL && i < CFArrayGetCount(devs); i++) {
 		CFMutableDictionaryRef dev = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(devs, i);
 		CFStringRef un = CFDictionaryGetValue(dev, CFSTR("uniqueName"));
-		for (size_t c = 0; un != NULL && c < 2; c++) {
+		for (size_t c = 0; un != NULL && c < sizeof(cams) / sizeof(cams[0]); c++) {
+			if (cams[c].lens != 0 && !hakios_camera_lens(cams[c].lens)) continue;
 			CFStringRef want = CFStringCreateWithCString(NULL, cams[c].name, kCFStringEncodingUTF8);
 			bool same = CFEqual(un, want);
 			CFRelease(want);
@@ -633,6 +639,13 @@ b2l_cut_profile(CFURLRef original)
 			CFDictionarySetValue(dev, CFSTR("MultiStream"), ms);
 			CFDictionaryRemoveValue(dev, CFSTR("deviceInfoBase"));   /* the front camera's base would add its formats back */
 			b2l_set_num(dev, CFSTR("stillImageNoiseReductionAndFusionScheme"), 0);
+			if (cams[c].lens == HAKIOS_CAMERA_SENSOR_ULTRA) {
+				/* no lens motor, which the back camera's entry it is based on has; and nobody here straightens its edges */
+				CFDictionarySetValue(dev, CFSTR("hasAutoFocus"), kCFBooleanFalse);
+				CFDictionarySetValue(dev, CFSTR("smoothAutoFocusSupported"), kCFBooleanFalse);
+				CFDictionarySetValue(dev, CFSTR("geometricDistortionCorrection"), kCFBooleanFalse);
+			}
+			CFDictionaryRemoveValue(dev, CFSTR("SensorThermalLevelsByTemperature"));        /* (no such temperatures) */
 			CFArrayAppendValue(keep, dev);
 			CFRelease(sf); CFRelease(photo); CFRelease(df); CFRelease(pre); CFRelease(ms);
 			CFRelease(common); CFRelease(mp); CFRelease(hd);

@@ -156,7 +156,9 @@ The step goes after the sensor hub's and before the image is padded.
 | Argument | |
 | --- | --- |
 | `b2l_camera=0` | the test pattern, no camera powered |
-| `b2l_camera_lenses=` | the sensors offered, a bit for each: 2 wide, 4 front, 8 ultra-wide, 0x10 telephoto. 0x16 by itself |
+| `b2l_camera_lenses=` | the sensors offered, a bit for each: 2 wide, 4 front, 8 ultra-wide, 0x10 telephoto. 0x1e by itself, 6 for the two of before |
+| `b2l_camera_app=N` | the Camera app: 1 told of the cameras there are (by itself), 3 Video too, 0 Apple's own answers |
+| `cam_turned=MASK` | the sensors mounted turned by half, a bit for each. 4 by itself: the front one |
 | `b2l_camera_rear=N` | the back camera's frames from sensor N (3: ultra-wide, 4: telephoto), to look at one in the Camera app |
 | `b2l_camera_focus=0` | the lens motors are left alone |
 | `b2l_camera_bayer=` | the order of the colours: 0 RGGB, 1 GRBG (by itself), 2 GBRG, 3 BGGR |
@@ -196,11 +198,9 @@ is colour from RAW.
 - **Video.** There is no video encoder service of the kind iOS asks for, so a
   recording ends with iOS's own error. A frame kept by the driver for a photo
   (command 2) is refused with ENOTSUP. Photographs: see round 148 below.
-- **Lenses.** iOS 27 is offered one back camera. From 2x on the library asks for
-  the telephoto; the picture stands still for about a second while one sensor goes
-  off and the other comes on. If the telephoto does not start, the wide camera
-  comes back, magnified, and it is not asked again in that boot. The ultra-wide
-  has no button (0.5x): `b2l_camera_rear=3` shows it in the wide one's place.
+- **Lenses.** The ultra-wide and the telephoto are cameras of their own since
+  round 148 (below). With `b2l_camera_lenses=6` iOS 27 is offered one back camera,
+  as before; with 0x16 the telephoto comes in by itself from 2x on.
 - **Two cameras at once**: not possible with one ring; the last one asked for is
   the one that is on.
 - **Optical stabilisation**: not driven. A small processor of its own does it
@@ -294,3 +294,30 @@ for the processor (`__encodeSW`), which it takes when there is no
 `AppleJPEGDriver`. **Not seen on the phone yet:** how long that takes for 12
 megapixels, and whether Photos then keeps the file. In the log: `B2L scale 1: ...
 iOS could not (-12902), the processor did (0), NN ms`.
+
+## Round 148: the four cameras in iOS
+
+What was said before of a "2x button" was wrong: there were no zoom buttons at all.
+The Camera app asks AVGestalt what the model can do, this phone names no model,
+and every answer was no, the back camera included (300 to 600 lines a boot,
+"change to mode Photo with an unsupported device").
+
+- **The kernel** offers all four sensors and says so in `kern.b2l_camera_lenses`.
+- **cameracaptured** (`camera_lenses.c`, `camera_device.c`) makes a camera of each:
+  back 26 mm, front, telephoto 52 mm, ultra-wide 13 mm. Neither of the last two has
+  ever given a frame in this port. A lens that does not start gives the wide
+  camera's frames in its place, cut to the same view; one that brings
+  cameracaptured down twice is not offered again under that kernel (a mark in its
+  temporary folder, taken away after 30 good frames).
+- **The Camera app** (`userspace/b2l-camera-app.h`, in the library every app has)
+  is told which cameras there are and where one takes over from another. There is no
+  "triple camera": the app has a case for lenses that are cameras of their own, and
+  then changes camera itself when the zoom passes 0.5, 1 and 2.
+- Video is taken out of the list of modes until something records it.
+
+To be seen on the phone: whether the two sensors start, which way up they are
+(`cam_turned`), and whether the buttons change them. In the log: `B2L lenses:`,
+`B2L CAMERA APP:`.
+
+Tests: `test_camera_lenses.py`, `test_camera_app.py`, `test_camera_driver.py` (four
+cameras, one after another), `test_kbd_library.py` (the app's part, on a Mac).

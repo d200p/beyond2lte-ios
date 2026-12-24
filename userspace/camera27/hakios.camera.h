@@ -48,6 +48,7 @@ struct hakios_camera_frame {
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
+#define HAKIOS_CAMERA_SENSOR_ULTRA 3u   /* the ultra-wide's (S10 port) */
 #define HAKIOS_CAMERA_SENSOR_TELE 4u    /* the telephoto camera's number in `sensor' and HAKIOS_CAMERA_SENSOR */
 
 enum {

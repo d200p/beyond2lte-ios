@@ -46,7 +46,7 @@ void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1,
 extern int hakios_camera_trace;                                                         /* camera_say.c */
 
 static const struct n104_format {
-	uint32_t        sensor;                 /* the kernel's: 1 the back camera, 2 the front one */
+	uint32_t        sensor;                 /* the kernel's: 1 the back camera, 2 the front one, 3 the ultra-wide, 4 the telephoto */
 	const char      *name;                  /* N104's FigCaptureStreamFormats name, for the trace */
 	int             width, height, fps;     /* SensorWidth, SensorHeight, VideoMaxFrameRate */
 	bool            sifr;                   /* SIFREnabled */
@@ -64,6 +64,9 @@ static const struct n104_format {
 	/* the one format of camera27.c's cut D94 profile (b2l_cut_profile): the sensor's size, 30 a second, no SIFR */
 	{ 1, "Photo (cut profile)", 4224, 3024, 30, false, 0, 0, 0 },
 	{ 2, "Photo (cut profile)", 4032, 3024, 30, false, 0, 0, 0 },
+	/* the same for the ultra-wide and the telephoto, whose cut entries name the back camera's size (round 148) */
+	{ 3, "Photo (cut profile)", 4224, 3024, 30, false, 0, 0, 0 },
+	{ 4, "Photo (cut profile)", 4224, 3024, 30, false, 0, 0, 0 },
 };
 
 static void
