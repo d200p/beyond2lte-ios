@@ -1,25 +1,28 @@
 --- a/bsd/kern/uipc_syscalls.c
 +++ b/bsd/kern/uipc_syscalls.c
-@@ -760,6 +760,36 @@
+@@ -760,6 +760,39 @@
  	           retval);
  }
  
 +#if defined(ARM64_BOARD_CONFIG_B2L)
 +#include <net/b2l_connect_wait.h>
 +/* The call AirPlay makes to the car before the phone has an address: see the header. */
++static int b2l_connect_channel;
++_Static_assert(B2L_CONNECT_WAIT_NAME == MAXCOMLEN + 1, "a program's name");
++
 +static int
 +b2l_connect_again(struct socket *so, sockaddr_ref_t sa, int error)
 +{
 +	const int       first = error;
 +	unsigned int    times = 0;
-+	char            name[MAXCOMLEN + 1];
++	char            name[B2L_CONNECT_WAIT_NAME] = { 0 };
 +
 +	if (sa == NULL || (error != ENETUNREACH && error != EADDRNOTAVAIL)) {
 +		return error;
 +	}
 +	proc_selfname(name, sizeof(name));
 +	while (b2l_connect_waits(name, sa->sa_family, so->so_type, error, times)) {
-+		if (tsleep(&b2l_connect_again, PSOCK | PCATCH, "b2l_connect", (B2L_CONNECT_WAIT_MS * hz) / 1000) != EWOULDBLOCK ||
++		if (tsleep(&b2l_connect_channel, PSOCK | PCATCH, "b2l_connect", (B2L_CONNECT_WAIT_MS * hz) / 1000) != EWOULDBLOCK ||
 +		    (so->so_state & SS_DRAINING)) {
 +			break;
 +		}
@@ -27,8 +30,8 @@
 +		error = connectit(so, sa);
 +	}
 +	if (times != 0) {
-+		printf("B2L NET: %s called an address before the phone had one (error %d): called again for %u ms, now %d (36: on its way)\n",
-+		    name, first, times * B2L_CONNECT_WAIT_MS, error);
++		printf("B2L NET: CarPlay called the car before the phone had an address (error %d): called again for %u ms, now %d (36: on its way)\n",
++		    first, times * B2L_CONNECT_WAIT_MS, error);
 +	}
 +	return error;
 +}
@@ -37,7 +40,7 @@
  int
  connect_nocancel(proc_t p, struct connect_nocancel_args *uap, int32_ref_t retval)
  {
-@@ -801,6 +831,9 @@
+@@ -801,6 +834,9 @@
  	}
  
  	error = connectit(so, sa);

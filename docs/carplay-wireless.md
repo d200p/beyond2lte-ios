@@ -919,3 +919,22 @@ priority and nothing else; it has no MaxFrameDelayCount.
   It also says how many frames are whole ones: if all of them were, the picture would come but cost more than it should.
 
 What to look for in airplayd: no "at the limit (2)"; "Encodes" that grows with "Submits". In the self-test: "at most 0 kept back" or 1.
+
+### The car connects by itself, and CarPlay had to be started by hand
+
+The same log, 60 s before the session that came up:
+
+| time | what happened |
+|---|---|
+| 200.8 | the car calls the phone over Bluetooth, no one touching it; iAP2 up at 202.0, authenticated at 202.6 |
+| 203.0 | the car gives its Wi-Fi's credentials; joined by itself at 204.7 |
+| 205.00 | the car's AirPlay found, over IPv6 |
+| 205.13 | called on its IPv4 address: ENETUNREACH, the phone has no IPv4 address yet |
+| 205.71 | the phone's address. The car had answered DHCP in 20 ms; on a network without a lease iOS collects offers for a second |
+| 228.4 | the car calls the phone back ("connect"): not listened to, a session is being started |
+| 235.1 | AirPlay gives the call of 205.13 up: 30 s |
+| 264.4 | the car calls again, after the person had gone through its menus: CarPlay starts in 0.05 s |
+
+AirPlay leaves a call that fails at once to its timer. So **airplayd's `connect()` waits for the address** (patch 0096,
+`xnu-overlay/bsd/net/b2l_connect_wait.h`): ENETUNREACH or EADDRNOTAVAIL, IPv4, a stream, that program only; every 50 ms, 5 s at the
+most. The log says "B2L NET: CarPlay called the car before the phone had an address".

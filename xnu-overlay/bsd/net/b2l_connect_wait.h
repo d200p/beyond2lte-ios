@@ -10,19 +10,21 @@
  *
  * So that one program's call waits for the address, which came 0.6 s later, and is made again then. It is on a queue of its
  * own, and AirPlay's 30 seconds go on counting. Plain C: tests/test_connect_wait.py runs it on a computer.
+ * The file it is used in is compiled with -fbounds-safety: a name is an array of a known size here, never a bare pointer.
  */
 #ifndef B2L_CONNECT_WAIT_H
 #define B2L_CONNECT_WAIT_H
 
+#define B2L_CONNECT_WAIT_NAME 17        /* MAXCOMLEN + 1 */
 #define B2L_CONNECT_WAIT_MS   50
 #define B2L_CONNECT_WAIT_MOST 100       /* times: 5 s, as long as a DHCP server that is there takes */
 
 /* 1: wait B2L_CONNECT_WAIT_MS and call again. `error` is what connect() answered, `times` how often it has been called again. */
 static inline int
-b2l_connect_waits(const char *program, int family, int type, int error, unsigned int times)
+b2l_connect_waits(const char program[B2L_CONNECT_WAIT_NAME], int family, int type, int error, unsigned int times)
 {
 	static const char who[] = "airplayd";
-	unsigned int i = 0;
+	unsigned int i;
 
 	if (family != 2 /* AF_INET */ || type != 1 /* SOCK_STREAM */ || times >= B2L_CONNECT_WAIT_MOST) {
 		return 0;
@@ -30,9 +32,11 @@ b2l_connect_waits(const char *program, int family, int type, int error, unsigned
 	if (error != 51 /* ENETUNREACH */ && error != 49 /* EADDRNOTAVAIL */) {
 		return 0;
 	}
-	while (who[i] != '\0' && program[i] == who[i]) {
-		i++;
+	for (i = 0; i < sizeof(who); i++) {     /* with the zero at its end */
+		if (program[i] != who[i]) {
+			return 0;
+		}
 	}
-	return who[i] == '\0' && program[i] == '\0';
+	return 1;
 }
 #endif

@@ -15,8 +15,9 @@ prepare = (ROOT / 'scripts/prepare-xnu.sh').read_text(encoding='utf-8')
 assert prepare.index('patches/0095-') < prepare.index('patches/0096-b2l-connect-before-address.patch') < prepare.index('patches/0100-')
 assert not [l for l in patch.splitlines() if l.startswith('-') and not l.startswith('---')]
 added = [l[1:] for l in patch.splitlines() if l.startswith('+') and not l.startswith('+++')]
-code = added[added.index('static int'):]
+code = added[added.index('static int b2l_connect_channel;'):]
 code = '\n'.join(code[:code.index('}') + 1])
+assert '_Static_assert(B2L_CONNECT_WAIT_NAME == MAXCOMLEN + 1' in patch
 assert patch.count('error = b2l_connect_again(so, sa, error);') == 1
 PROGRAM = r"""
 #include <assert.h>
@@ -53,8 +54,9 @@ static int tsleep(const void *ch, int pri, const char *w, int ticks) {
 #define printf(...) (lines++, snprintf(said, sizeof(said), __VA_ARGS__))
 """ + code + r"""
 #undef printf
+static char names[17];
 static int run(const char *who, int family, int type, int first, unsigned at, int then) {
- struct sockaddr a = { 16, (unsigned char)family }; program = who; before = first; address_at = at; after = then;
+ struct sockaddr a = { 16, (unsigned char)family }; snprintf(names, sizeof(names), "%s", who); program = names; before = first; address_at = at; after = then;
  now = calls = sleeps = lines = 0; s = (struct socket){ type, 0 }; return b2l_connect_again(&s, &a, answer());
 }
 int main(void) {
