@@ -2363,7 +2363,9 @@ shadows_give_back(struct b2l_mtl_device *dev)
 		}
 		s->give_back = false;
 		const uint64_t t0 = now_us();
+		uint8_t *first = s->res == NULL ? NULL : (uint8_t *)(uintptr_t)b2l_surface_start(s->surface);     /* written below, under its lock */
 		const char *problem = s->res == NULL ? "gone" : s->ycc.bits != 0 ? "a YCbCr format, only read here" :
+		    first == NULL ? "no pixels a processor can write" :
 		    IOSurfaceLock(s->surface, 0, NULL) != 0 ? "its surface could not be locked" : NULL;
 		if (problem != NULL) {
 			if (++kept <= 8 || kept % 500 == 0) {
@@ -2379,7 +2381,7 @@ shadows_give_back(struct b2l_mtl_device *dev)
 		t.format = s->format;
 		struct pipe_box box;
 		u_box_2d(0, 0, (int)s->width, (int)s->height, &box);
-		texture_read_locked(&t, &box, 0, b2l_surface_start(s->surface) + s->offset, s->stride, 0);
+		texture_read_locked(&t, &box, 0, first + s->offset, s->stride, 0);
 		IOSurfaceUnlock(s->surface, 0, NULL);
 		s->seed = IOSurfaceGetSeed(s->surface);
 		s->written = false;
