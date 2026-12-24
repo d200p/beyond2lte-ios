@@ -176,7 +176,18 @@ own_scale(void *session, CVPixelBufferRef src, CVPixelBufferRef dst, double sr[4
 	}
 	(void)session_rect(session, CFSTR("SourceCropRectangle"), sr);
 	(void)session_rect(session, CFSTR("DestinationRectangle"), dr);
-	if (session_says(session, CFSTR("ScalingMode"), CFSTR("Letterbox"), false)) {
+	if (!cs_inside(sr, (double)CVPixelBufferGetWidth(src), (double)CVPixelBufferGetHeight(src))) {
+		static atomic_uint outside;
+
+		if (atomic_fetch_add(&outside, 1) < 8) {
+			say("B2L scale: %g,%g %gx%g is asked of a picture of %zux%zu: the middle of it is given instead", sr[0], sr[1],
+			    sr[2], sr[3], CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src));
+		}
+		sr[0] = sr[1] = 0;
+		sr[2] = (double)CVPixelBufferGetWidth(src);
+		sr[3] = (double)CVPixelBufferGetHeight(src);
+		cs_trim(sr, dr);
+	} else if (session_says(session, CFSTR("ScalingMode"), CFSTR("Letterbox"), false)) {
 		cs_letterbox(sr, dr);
 	} else if (session_says(session, CFSTR("ScalingMode"), CFSTR("Trim"), false)) {
 		cs_trim(sr, dr);

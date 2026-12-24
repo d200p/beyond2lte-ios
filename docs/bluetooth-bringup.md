@@ -275,3 +275,18 @@ the line as it was.
 
 To read: "the line at 921600 baud ...: THE CHIP FOLLOWS". To try: music on
 Bluetooth headphones, never heard until now. Test: `tests/test_bt_speed.py`.
+
+## Round 150: the faster line, and bluetoothd started once
+
+- Boot 159: at 921600 baud the chip was silent, and it was begun again at 115200. From 26 MHz that rate has a divider of 0, and this
+  UART then leaves the fraction out: the line was at 1625000. It is 750000 now (divider 1, fraction 3, 0.95 % off), 73 KB a second.
+- The firmware goes over the faster line too, as on Android: about 3 s instead of 17. A chip lost on the way is begun again at 115200.
+- bluetoothd was started nine to eleven times a boot: it found no address, ended after 60 ms and came back 10 s later until the chip
+  was up. It waits for the chip in its first start now (`userspace/b2l-bluetool.c`; `b2l_bt_hold=0` as before).
+- Low Energy scans reach the chip since round 149: 437 answers heard in the first four minutes of boot 159, never one before.
+
+AirDrop, with an iPhone or a Galaxy, needs Apple's own direct Wi-Fi link (AWDL): iOS says "AWDL is not supported", because this driver
+offers no such interface, and the S10's Wi-Fi firmware (18.41.117) has no command of that name. A piece of work of its own, uncertain.
+
+To read: `the line at 750000 baud ...: THE CHIP FOLLOWS` twice, `waited N ms for the chip, once`, no `RESPAWN: /usr/sbin/bluetoothd`.
+

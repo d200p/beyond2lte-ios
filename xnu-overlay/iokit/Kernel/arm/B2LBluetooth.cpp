@@ -256,7 +256,7 @@ B2LBluetooth::start(IOService *provider)
 	 * asked for failed. With the entry there the attach is taken, and MobileBluetooth tries it again by itself (10 s
 	 * apart at most) until bluetoothd answers. Until the chip is up the entry's address is six zeros: bluetoothd
 	 * reads that as "no address" and ends, as it did when it found no entry, and launchd starts it again every
-	 * 10 s, as before. Nothing about when the chip is powered changes. b2l_bt_early=0: the entry only when the chip
+	 * 10 s, as before (since round 150 it waits for the chip instead: userspace/b2l-bluetool.c, plat_init). Nothing about when the chip is powered changes. b2l_bt_early=0: the entry only when the chip
 	 * is up, as before. */
 	int early = 1;
 	static const uint8_t none[6] = { 0 };
@@ -668,9 +668,14 @@ B2LBluetooth::setAddress(void)
 /*
  * S10 port, round 149: 115200 baud are 11 KB a second, enough for HCI, HID and CarPlay's iAP2; music for headphones
  * takes 30 to 40 (A2DP). The chip changes its side with Broadcom's Update_UART_Baud_Rate (0xfc18: two bytes 0, the rate
- * in four), answering at the old one; then the UART's, and the chip must answer three times at the new rate. 921600 from
- * 26 MHz is 28 sixteenths, 0.8 % off, a third of what an 8N1 line bears. Returns 1: at the new rate; 0: still at 115200,
- * the chip refused; -1: the chip is silent (hciTest() switches it off, and begins again without this).
+ * in four), answering at the old one; then the UART's, and the chip must answer three times at the new rate. Returns 1: at
+ * the new rate; 0: still at 115200, the chip refused; -1: the chip is silent (hciTest() switches it off, and begins again
+ * without this).
+ *
+ * Round 150 (boot 159): at 921600 the chip was silent. From 26 MHz that is 28 sixteenths, a divider of 0 and a fraction of
+ * 12, and this UART does not count the fraction when the divider is 0 (Samsung's Exynos manuals say so of UFRACVAL): the line
+ * was at 1625000. The fastest that has a divider is 812500; 750000 is one the chip makes exactly from its 24 MHz, 35
+ * sixteenths here (0.95 % off, a third of what an 8N1 line bears), and 73 KB a second.
  */
 void
 B2LBluetooth::lineRate(uint32_t baud)
@@ -688,10 +693,10 @@ B2LBluetooth::lineRate(uint32_t baud)
 int
 B2LBluetooth::fasterLine(void)
 {
-	uint32_t want = 921600;
+	uint32_t want = 750000;
 	PE_parse_boot_argn("b2l_bt_speed", &want, sizeof(want));
-	const uint32_t div = want ? bt_div(clockHz, want) : 0, have = div >= 16 ? clockHz / div : 0;
-	if (want <= BT_LINE_SLOW || div < 16 || have > want + want / 66 || have < want - want / 66) {
+	const uint32_t div = want ? bt_div(clockHz, want) : 0, have = div >= 32 ? clockHz / div : 0;
+	if (want <= BT_LINE_SLOW || div < 32 || have > want + want / 66 || have < want - want / 66) {
 		b2l_diag_record("B2L BLUETOOTH: the line stays at 115200 baud (b2l_bt_speed %u)\n", want);
 		return 0;
 	}
@@ -1145,7 +1150,13 @@ B2LBluetooth::hciTest(uint32_t rate, bool faster)
 		int64_t rom = logVersion("rom");
 		logName("rom");
 		if (level >= 3 && b2l_bt_fw_state == 1) {
-			bool ok = patchram();
+			/* Round 150: the firmware too goes over the faster line, as on Android (17 s of 176 KB at 115200): the chip
+			 * starts it at 115200 again. A chip lost on the way is begun again without any of this (btThread). */
+			const int fast = faster ? fasterLine() : 0;
+			bool ok = fast >= 0 && patchram();
+			if (fast > 0) {
+				lineRate(BT_LINE_SLOW);
+			}
 			int left = readEvent(junk, sizeof(junk), 20);   /* anything the restart printed */
 			st = cmd(0x0c03, nullptr, 0, 1000, ev, &n);
 			b2l_diag_record("B2L BLUETOOTH FW: HCI_Reset after launch status %d (%d leftover byte(s))\n", st, left);
@@ -1163,6 +1174,7 @@ B2LBluetooth::hciTest(uint32_t rate, bool faster)
 				}
 			} else {
 				b2l_diag_record("B2L BLUETOOTH FW: firmware not confirmed (ok %d, subver/rev %#llx -> %#llx)\n", ok, rom, now);
+				lineLost = fast != 0;
 			}
 		} else {
 			b2l_diag_record("B2L BLUETOOTH FW: no download (level %d, fetch state %d)\n", level, b2l_bt_fw_state);

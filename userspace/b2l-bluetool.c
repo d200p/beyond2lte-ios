@@ -246,6 +246,15 @@ __attribute__((constructor)) static void plat_init(void)
 {
 	if (strcmp(getprogname(), "bluetoothd")) return;
 	plat_want = (uint32_t)bootarg("b2l_bt_platform", 0x16);
+	/* Round 150: bluetoothd starts long before the chip is up (30 s after the Wi-Fi's, then its firmware), finds no
+	 * address in the registry and ends after 60 ms; launchd started it again every 10 s, nine to eleven times a boot. It
+	 * had not taken its services from launchd by then, so whoever calls it waits for the last of them either way. The
+	 * first one waits here now, once. b2l_bt_hold=0: as before. */
+	if (bootarg("b2l_bt_hold", 1) != 0) {
+		const long waited = wait_ready();
+		if (waited < 0) os_log(OS_LOG_DEFAULT, "b2l-bluetool: no Bluetooth chip after %d ms", BT_READY_WAIT_MS);
+		else if (waited > 0) tool_log("bluetoothd (pid %d) waited %ld ms for the chip, once", getpid(), waited);
+	}
 	os_log(OS_LOG_DEFAULT, "b2l-bluetool v4: in bluetoothd, platform %#x", plat_want);
 	tool_log("v4 in bluetoothd (pid %d), platform %#x", getpid(), plat_want);
 	h4_init();

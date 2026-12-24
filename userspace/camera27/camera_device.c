@@ -1350,6 +1350,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		/*
 		 * The picture's whole rect as its crop and valid rect: without them the preview stitcher took a 0x0
 		 * source rect at the picture's centre (VTPixelRotationSession drew nothing: black viewfinder).
+		 *
+		 * Round 150: the two are not measured alike. ValidBufferRect is in pixels (CMCapture takes the buffer's
+		 * width and height when it is missing), FinalCropRect in parts of the picture (it takes 0,0 1x1 when it
+		 * is missing, FigCaptureMetadataUtilitiesGetFinalCropRect). In pixels like the other one, the still image
+		 * scaler multiplied it by the size again: in boot 159 it asked for 504*4032,0 3024*4032x3024*3024 of a
+		 * picture of 4032x3024, nobody could, and no photograph was saved; the viewfinder's scale came out as
+		 * 1/1178. cam_crop_pixels=1: as before.
 		 */
 		static CFStringRef *final_crop, *valid_rect;
 		static bool looked;
@@ -1361,8 +1368,17 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		CFDictionaryRef whole = CGRectCreateDictionaryRepresentation(CGRectMake(0, 0, CVPixelBufferGetWidth(pb),
 		    CVPixelBufferGetHeight(pb)));
 		if (whole != NULL) {
-			if (final_crop != NULL && *final_crop != NULL) {
-				CFDictionarySetValue(m, *final_crop, whole);
+			static long in_pixels = -1;
+			CFDictionaryRef all = CGRectCreateDictionaryRepresentation(CGRectMake(0, 0, 1, 1));
+
+			if (in_pixels < 0) {
+				in_pixels = scion_boot_arg_number("cam_crop_pixels", 0);
+			}
+			if (final_crop != NULL && *final_crop != NULL && all != NULL) {
+				CFDictionarySetValue(m, *final_crop, in_pixels > 0 ? whole : all);
+			}
+			if (all != NULL) {
+				CFRelease(all);
 			}
 			if (valid_rect != NULL && *valid_rect != NULL) {
 				CFDictionarySetValue(m, *valid_rect, whole);

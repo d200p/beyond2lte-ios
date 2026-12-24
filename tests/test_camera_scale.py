@@ -78,6 +78,14 @@ int main(void) {
 
  photograph(&src, 4032, 3024, (const double[4]){ 100.5, 76.25, 3830, 2872.5 }, NULL);            /* the shutter's own case: what the viewfinder shows, at the whole size */
  photograph(&src, 4032, 3024, (const double[4]){ 1008, 756, 2016, 1512 }, NULL);                 /* the zoom at 2x */
+
+ /* round 150: a crop that is not of this picture; boot 159's, in pixels twice over, and what is given for it */
+ assert(cs_inside(whole, 4032, 3024) && cs_inside((const double[4]){ 100.5, 76.25, 3830, 2872.5 }, 4032, 3024));
+ assert(cs_inside((const double[4]){ -1, 0, 4033.5, 3025 }, 4032, 3024));                        /* rounded over the edge */
+ assert(!cs_inside((const double[4]){ 504. * 4032, 0, 3024. * 4032, 3024. * 3024 }, 4032, 3024));
+ assert(!cs_inside((const double[4]){ 0, 0, 0, 3024 }, 4032, 3024) && !cs_inside((const double[4]){ 4032, 0, 4032, 3024 }, 4032, 3024));
+ { double middle[4] = { 0, 0, 4032, 3024 }; cs_trim(middle, (const double[4]){ 0, 0, 1920, 1080 }); photograph(&src, 1920, 1080, middle, NULL);
+   assert(middle[0] == 0 && middle[1] == 378 && middle[2] == 4032 && middle[3] == 2268); }
  photograph(&src, 1572, 1178, whole, NULL);
  photograph(&src, 640, 640, (const double[4]){ 504, 0, 3024, 3024 }, (const double[4]){ 80, 80, 480, 480 });
  photograph(&src, 160, 120, whole, NULL);                                                        /* 25 times smaller: by a step of 8 */
@@ -148,6 +156,12 @@ def main():
     assert "if (why != M2M_OK) {" in hook and "\treturn status;\n" in hook
     own = scale[scale.index("\nown_scale(void"):scale.index("\ntransfer_image(void")]
     assert own.index("if (session_converts(session, src)) {") < own.index("CVPixelBufferLockBaseAddress(dst")   # another colour: not here
+    # a crop from outside the picture: its middle, whatever the mode, before anything is measured with it
+    assert own.index('CFSTR("DestinationRectangle")') < own.index("if (!cs_inside(sr,") < own.index("cs_trim(sr, dr);") < own.index('CFSTR("Letterbox")')
+    # what iOS is told of a frame: the crop in parts of the picture, the valid rect in pixels (CMCapture's own defaults)
+    device = (CAMERA / "camera_device.c").read_text(encoding="utf-8")
+    assert "all = CGRectCreateDictionaryRepresentation(CGRectMake(0, 0, 1, 1));" in device
+    assert "CFDictionarySetValue(m, *final_crop, in_pixels > 0 ? whole : all);" in device and "CFDictionarySetValue(m, *valid_rect, whole);" in device
     # nobody compares a function's first words with the file's alone again (boot 157: neither hook was ever in place)
     for f in sorted(CAMERA.glob("*.c")):
         text = f.read_text(encoding="utf-8")

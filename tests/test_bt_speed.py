@@ -3,7 +3,7 @@
 """The line between the S10 and its Bluetooth chip (B2LBluetooth.cpp, lineRate and fasterLine), round 149.
 
 The two functions are taken from the driver and compiled between a pretended UART and four pretended chips: one that
-follows to 921600 baud, one that refuses, one that says yes and stays where it was, one that is lost. In no case may
+follows to the new rate, one that refuses, one that says yes and stays where it was, one that is lost. In no case may
 the driver go on with a chip it cannot hear.
 """
 import os
@@ -43,7 +43,7 @@ struct B2LBluetooth {
 	static void wrl(const char *, volatile uint8_t *, unsigned o, uint32_t v) { if (o == U_BRDIV) brdiv = v; else if (o == U_FRACVAL) frac = v; else assert(o == U_FCON && v == 7); }
 	int cmd(uint16_t op, const uint8_t *p, uint8_t n, unsigned, uint8_t *ev, int *len)
 	{
-		const uint32_t mine = clockHz / ((brdiv + 1) * 16 + frac);
+		const uint32_t mine = clockHz / ((brdiv + 1) * 16 + (brdiv ? frac : 0));       /* boot 159: no fraction without a divider */
 		const bool heard = chip_baud && mine > chip_baud - chip_baud / 50 && mine < chip_baud + chip_baud / 50;
 		if (!heard) return -1;
 		if (op == 0xfc18) {
@@ -78,8 +78,10 @@ static int with(int what, uint32_t asked)
 }
 int main()
 {
-	assert(with(FOLLOWS, 0) == 1 && bt_line == 921600 && brdiv == 0 && frac == 12 && chip_baud == 921600);
-	assert(with(FOLLOWS, 1300000) == 1 && bt_line == 1300000 && brdiv == 0 && frac == 4);
+	assert(with(FOLLOWS, 0) == 1 && bt_line == 750000 && brdiv == 1 && frac == 3 && chip_baud == 750000);
+	assert(with(FOLLOWS, 812500) == 1 && bt_line == 812500 && brdiv == 1 && frac == 0);
+	assert(with(FOLLOWS, 460800) == 1 && bt_line == 460800 && brdiv == 2 && frac == 8);
+	assert(with(FOLLOWS, 921600) == 0 && chip_baud == 115200 && bt_line == 115200);     /* boot 159's: not to be made */
 	assert(with(REFUSES, 0) == 0 && bt_line == 115200 && brdiv == 13 && frac == 2);
 	assert(with(STAYS, 0) == 0 && bt_line == 115200 && brdiv == 13 && frac == 2);
 	assert(with(LOST, 0) == -1);
@@ -100,7 +102,10 @@ with tempfile.TemporaryDirectory(prefix='b2l-bt-speed-') as temporary:
     run = subprocess.run([str(binary)], capture_output=True, text=True)
     assert run.returncode == 0 and run.stdout.strip() == 'ok', run.stdout + run.stderr
 
+# the firmware goes over the faster line, and what it starts is listened to at 115200
+assert driver.index('const int fast = faster ? fasterLine() : 0;') < driver.index('bool ok = fast >= 0 && patchram();') < \
+    driver.index('				lineRate(BT_LINE_SLOW);\n			}\n			int left = readEvent(') < driver.index('logVersion("patched")') < driver.index('lineLost = fast != 0;')
 # a chip that is lost is switched off and begun again without the faster line; it is the last step of the bring-up
 assert 'lineLost = faster && fasterLine() < 0;' in driver and 'running = self->hciTest(rate, false);' in driver
 assert driver.index('level >= 4 && setAddress()') < driver.index('lineLost = faster && fasterLine() < 0;')
-print('Bluetooth line: 921600 baud when the chip follows, 115200 when it does not')
+print('Bluetooth line: 750000 baud when the chip follows, 115200 when it does not')

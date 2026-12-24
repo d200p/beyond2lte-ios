@@ -409,3 +409,17 @@ Boot 157, after two hours: the telephoto "did not start" and was refused until t
 I2C controller had said so (`int=0x80`, both FIFOs empty); the thread that waited had been kept away for more than its 20 ms and looked
 at the clock before it looked at the bus. `B2LTorch.cpp` and `B2LBattery.cpp` look once more when the time is up (as `B2LInput.cpp`
 does since long), and a lens that has given frames in this boot may fail three times, like the wide camera, instead of once.
+
+## Round 150: why no photograph was saved (boot 159)
+
+With build 143 the shutter worked, six frames became one in 0.3 s, and nothing reached the album. The still image scaler asked
+VideoToolbox for `504*4032,0 3024*4032x3024*3024` of a picture of 4032x3024: a crop multiplied by the size twice.
+
+- iOS measures the two rects of a frame's metadata differently. `ValidBufferRect` is in pixels, `FinalCropRect` in parts of the
+  picture (0,0 1x1 is all of it). Both were given in pixels since round 126. Now the second is 0,0 1x1; `cam_crop_pixels=1` as before.
+- The viewfinder had the same mistake: its scale came out as 1/1178 (`B2L stitch: scaleFactorApplied`). It should say 1 now.
+- It is very likely why build 142's photographs were green too: a place outside the picture reads as 0, which is green.
+- Whatever crop is asked, one from outside the picture gives its middle instead of losing the photograph (`cs_inside`), and says so.
+
+To read: `B2L scale N: 4032x3024 '420f' 0,0 4032x3024 -> ...: by the processor`, and no `is asked of a picture of`.
+

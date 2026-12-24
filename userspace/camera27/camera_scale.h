@@ -126,6 +126,16 @@ cs_trim(double sr[4], const double dr[4])
 }
 
 /*
+ * Round 150: is SR a part of a picture of W x H? A little over its edge is (iOS rounds); the whole of it somewhere else, or
+ * four thousand times as large, is a mistake of whoever asked, and must not cost the photograph.
+ */
+static bool
+cs_inside(const double sr[4], double w, double h)
+{
+	return sr[0] >= -2 && sr[1] >= -2 && sr[2] > 0 && sr[3] > 0 && sr[0] + sr[2] <= w + 2 && sr[1] + sr[3] <= h + 2;
+}
+
+/*
  * SR of SRC (its edges may lie between pixels) into DR of DST; BLACK: what lies outside DR is made black, otherwise left.
  * 0, or the reason nothing was written.
  */
