@@ -281,6 +281,9 @@ struct b2l_mtl_device {
 		struct b2l_mtl_function *function;     /* held */
 	} translated[128];
 	unsigned translated_next, translated_hits, translated_saved_ms;
+	/* round 148: the big modules read last, held (shared_module); the first is the last one asked for */
+	pthread_mutex_t modules_lock;
+	struct shared_module *modules[2];
 	/* M4: IOSurfaces whose rows the Mali cannot use (texture_shadow). */
 	struct surface_shadow {
 		uint32_t sid, plane, width, height;
@@ -522,6 +525,7 @@ device_open(char *why, size_t why_size)
 	}
 	pthread_mutex_init(&dev->lock, NULL);
 	pthread_mutex_init(&dev->functions_lock, NULL);
+	pthread_mutex_init(&dev->modules_lock, NULL);
 	pthread_mutex_init(&dev->trim_lock, NULL);
 	pthread_cond_init(&dev->trim_wake, NULL);
 	dev->screen = screen;
@@ -570,6 +574,7 @@ device_worked(struct b2l_mtl_device *dev)
 
 static void shadows_let_go(struct b2l_mtl_device *dev, uint64_t now);
 static void gone_take(struct b2l_mtl_device *dev);
+static void shared_modules_let_go(struct b2l_mtl_device *dev);
 
 static void *
 trim_main(void *arg)
@@ -597,6 +602,7 @@ trim_main(void *arg)
 		shadows_let_go(dev, now_us());          /* round 139: those of a video that has ended */
 		pthread_mutex_unlock(&dev->lock);
 		gone_take(dev);
+		shared_modules_let_go(dev);
 		pthread_mutex_lock(&dev->trim_lock);
 		if (os_time_get_nano() - dev->worked_ns >= TRIM_IDLE_NS) {
 			dev->trim_armed = false;        /* nothing since: until the next command buffer */
@@ -3027,20 +3033,20 @@ struct b2l_mtl_library {
 	/* Boot 94: each function's module, read when a function of it is first
 	 * made and kept until the library goes (air_module_open). Core Animation
 	 * made about twenty specialisations of one fragment function on the first
-	 * swipe, and each read the same bytes four times. modules_mem is a
-	 * context of its own, so that nothing else allocating in mem races with
-	 * it; modules_lock guards all three. */
+	 * swipe, and each read the same bytes four times. modules_lock guards the
+	 * array; what it holds can be another library's too (shared_module). */
 	pthread_mutex_t modules_lock;
-	void *modules_mem;
-	struct air_module **modules;
-	bool *module_failed;            /* read once and not understood: never read again (round 139) */
+	struct shared_module **modules;
 };
 
 static void
 library_destroy(void *self)
 {
 	struct b2l_mtl_library *l = self;
-	ralloc_free(l->modules_mem);
+	for (uint32_t i = 0; l->modules != NULL && i < l->lib.num_functions; i++) {
+		obj_unref(l->modules[i]);
+	}
+	free(l->modules);
 	pthread_mutex_destroy(&l->modules_lock);
 	ralloc_free(l->mem);
 	if (l->map != NULL) {
@@ -3223,54 +3229,166 @@ library_release(struct b2l_mtl_library *l)
 	obj_unref(l);
 }
 
+/*
+ * A module as read, for every library that holds the same bytes.
+ *
+ * Boot 154: a wallpaper's picture is decoded in tiles, and for each of them
+ * VideoToolbox makes a transfer session of its own, with a library of its own
+ * from the same file. Each poster read the same two modules 50 to 100 times,
+ * 60 to 150 ms a time with six posters at it, and freed them again; iOS closes
+ * a poster that takes 10 s. The last big ones read stay in the device for the
+ * next library that brings the same bytes, compared as bytes: until two others
+ * have come, or until the process has done nothing for three seconds
+ * (trim_main). Small modules cost less than the comparison is worth.
+ *
+ * bitcode is a copy of its own, so that a module outlives the library whose
+ * file it came from. ready is held while it is being read: a second library
+ * waits for that instead of reading the same bytes beside it.
+ */
+struct shared_module {
+	struct obj base;
+	pthread_mutex_t ready;
+	void *mem;
+	uint8_t *bitcode;
+	size_t size;
+	struct air_module *module;      /* NULL: read once and not understood, never read again (round 139) */
+	char reason[96];
+};
+
+#define MODULE_SHARED_FROM 32768u
+
+static void
+shared_module_destroy(void *self)
+{
+	struct shared_module *s = self;
+	ralloc_free(s->mem);
+	pthread_mutex_destroy(&s->ready);
+	free(s->bitcode);
+	free(s);
+}
+
+/* The module of these bytes, held for the caller; NULL without memory. *us:
+ * the time it took to read, 0 when it was there. */
+static struct shared_module *
+shared_module_get(struct b2l_mtl_device *dev, const void *bitcode, size_t size, uint64_t *us)
+{
+	const bool share = size >= MODULE_SHARED_FROM;
+	struct shared_module *s = NULL, *out = NULL;
+	*us = 0;
+	if (share) {
+		pthread_mutex_lock(&dev->modules_lock);
+		for (unsigned i = 0; i < ARRAY_SIZE(dev->modules); i++) {
+			struct shared_module *k = dev->modules[i];
+			if (k != NULL && k->size == size && memcmp(k->bitcode, bitcode, size) == 0) {
+				s = obj_ref(k);
+				/* the one asked for last is the last to go */
+				memmove(&dev->modules[1], &dev->modules[0], i * sizeof(dev->modules[0]));
+				dev->modules[0] = k;
+				break;
+			}
+		}
+		if (s != NULL) {
+			pthread_mutex_unlock(&dev->modules_lock);
+			pthread_mutex_lock(&s->ready);          /* until it has been read */
+			pthread_mutex_unlock(&s->ready);
+			return s;
+		}
+	}
+	s = calloc(1, sizeof(*s));
+	if (s != NULL && (s->bitcode = malloc(size != 0 ? size : 1)) == NULL) {
+		free(s);
+		s = NULL;
+	}
+	if (s == NULL) {
+		if (share) {
+			pthread_mutex_unlock(&dev->modules_lock);
+		}
+		return NULL;
+	}
+	obj_init(&s->base, shared_module_destroy);
+	pthread_mutex_init(&s->ready, NULL);
+	memcpy(s->bitcode, bitcode, size);
+	s->size = size;
+	pthread_mutex_lock(&s->ready);
+	if (share) {
+		const unsigned last = ARRAY_SIZE(dev->modules) - 1;
+		out = dev->modules[last];
+		memmove(&dev->modules[1], &dev->modules[0], last * sizeof(dev->modules[0]));
+		dev->modules[0] = obj_ref(s);
+		pthread_mutex_unlock(&dev->modules_lock);
+		obj_unref(out);
+	}
+	const uint64_t t0 = now_us();
+	const char *error = NULL;
+	s->mem = ralloc_context(NULL);
+	s->module = air_module_open(s->mem, s->bitcode, s->size, &error);
+	if (s->module == NULL) {
+		snprintf(s->reason, sizeof(s->reason), "%s", error != NULL ? error : "no reason");
+	}
+	*us = MAX2(now_us() - t0, 1);
+	pthread_mutex_unlock(&s->ready);
+	return s;
+}
+
+/* The process has gone quiet: what only the device still holds goes. */
+static void
+shared_modules_let_go(struct b2l_mtl_device *dev)
+{
+	struct shared_module *out[ARRAY_SIZE(dev->modules)];
+	pthread_mutex_lock(&dev->modules_lock);
+	memcpy(out, dev->modules, sizeof(out));
+	memset(dev->modules, 0, sizeof(dev->modules));
+	pthread_mutex_unlock(&dev->modules_lock);
+	for (unsigned i = 0; i < ARRAY_SIZE(out); i++) {
+		obj_unref(out[i]);
+	}
+}
+
 /* Boot 94: the module of function index, read once (see modules above);
  * NULL when it cannot be read, and then a translation reads the bytes as
  * before and fails the way it always did. */
 static const struct air_module *
 library_module(struct b2l_mtl_library *l, uint32_t index)
 {
-	static unsigned reads, reuses;
-	const struct air_module *m = NULL;
-	bool read = false;
+	static unsigned reads, reuses, shared;
+	const struct shared_module *m = NULL;
+	bool new_here = false;
 	uint64_t us = 0;
-	char reason[96] = "";
 	pthread_mutex_lock(&l->modules_lock);
-	if (l->modules_mem == NULL && l->lib.num_functions != 0) {
-		l->modules_mem = ralloc_context(NULL);
-		l->modules = rzalloc_array(l->modules_mem, struct air_module *, l->lib.num_functions);
-		l->module_failed = rzalloc_array(l->modules_mem, bool, l->lib.num_functions);
+	if (l->modules == NULL && l->lib.num_functions != 0) {
+		l->modules = calloc(l->lib.num_functions, sizeof(*l->modules));
 	}
-	if (l->modules != NULL && l->module_failed != NULL && index < l->lib.num_functions) {
-		if (l->modules[index] == NULL && !l->module_failed[index]) {
+	if (l->modules != NULL && index < l->lib.num_functions) {
+		if (l->modules[index] == NULL) {
 			const struct air_metallib_function *mf = &l->lib.functions[index];
-			const char *error = NULL;
-			const uint64_t t0 = now_us();
-			l->modules[index] = air_module_open(l->modules_mem, mf->bitcode, mf->bitcode_size, &error);
-			l->module_failed[index] = l->modules[index] == NULL;
-			if (l->modules[index] == NULL) {
-				snprintf(reason, sizeof(reason), ", unreadable: %s", error != NULL ? error : "no reason");
-			}
-			us = now_us() - t0;
-			read = true;
+			l->modules[index] = shared_module_get(l->dev, mf->bitcode, mf->bitcode_size, &us);
+			new_here = l->modules[index] != NULL;
 		}
 		m = l->modules[index];
 	}
 	pthread_mutex_unlock(&l->modules_lock);
-	if (read) {
+	if (new_here && us != 0) {
 		const unsigned n = __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
-		if (n <= 12 || n % 50 == 0 || m == NULL) {
-			b2l_drm_note("mtl M4: %s: module read once in %llu ms (%u bytes of bitcode)%s; %u read so far",
+		if (n <= 12 || n % 50 == 0 || m->module == NULL) {
+			b2l_drm_note("mtl M4: %s: module read once in %llu ms (%u bytes of bitcode)%s%s; %u read so far",
 			    l->lib.functions[index].name, (unsigned long long)(us / 1000),
-			    (unsigned)l->lib.functions[index].bitcode_size, m != NULL ? ", kept with its library" : reason, n);
+			    (unsigned)l->lib.functions[index].bitcode_size,
+			    m->module != NULL ? ", kept with its library" : ", unreadable: ", m->reason, n);
 		}
-	} else if (m != NULL) {
+	} else if (new_here) {
+		const unsigned n = __atomic_add_fetch(&shared, 1, __ATOMIC_RELAXED);
+		if (n <= 2 || n % 50 == 0) {
+			b2l_drm_note("mtl M4: %s: module of an earlier library with the same bytes (%u times so far, %u modules read)",
+			    l->lib.functions[index].name, n, __atomic_load_n(&reads, __ATOMIC_RELAXED));
+		}
+	} else if (m != NULL && m->module != NULL) {
 		const unsigned n = __atomic_add_fetch(&reuses, 1, __ATOMIC_RELAXED);
 		if (n == 1 || n == 10 || n % 100 == 0) {
 			b2l_drm_note("mtl M4: a module read before used again (%u times so far, %u modules read)", n,
 			    __atomic_load_n(&reads, __ATOMIC_RELAXED));
 		}
 	}
-	return m;
+	return m != NULL ? m->module : NULL;
 }
 
 /* Whether library_module() has read function index and did not understand it. */
@@ -3278,7 +3396,8 @@ static bool
 library_module_unreadable(struct b2l_mtl_library *l, uint32_t index)
 {
 	pthread_mutex_lock(&l->modules_lock);
-	const bool unreadable = l->module_failed != NULL && index < l->lib.num_functions && l->module_failed[index];
+	const bool unreadable = l->modules != NULL && index < l->lib.num_functions && l->modules[index] != NULL &&
+	    l->modules[index]->module == NULL;
 	pthread_mutex_unlock(&l->modules_lock);
 	return unreadable;
 }

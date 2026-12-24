@@ -6863,27 +6863,78 @@ air_decode_sampler_state(uint64_t w)
    return s;
 }
 
-/* Does this value, or any constant built out of it, name that global?
+/*
+ * WHO USES A PROGRAM-SCOPE VARIABLE, read once for the whole module.
  *
- * A constant expression is where a global's address escapes without any
+ * Boot 154: VideoToolbox's scaler (VTMTSComputeFunction1x1) has 622 of them,
+ * 32 000 instructions and 75 000 operands, and the two questions below --
+ * "is this scalar only ever loaded and stored whole?" and "who can reach this
+ * struct?" -- each went through every instruction again for every variable.
+ * They were 92 ms of a translation where reading the module was 3, on a PC;
+ * on the phone, with six wallpapers starting together, 4 to 5 s. iOS gives a
+ * wallpaper 10 s to appear and closed it twelve times in a row. Now the
+ * operands are read once into a list of uses for each value, and a question
+ * follows the list of its own variable only.
+ *
+ * A value is a NODE by its number: the module's own first, then each
+ * function's, one function after the other (the numbers of a function start
+ * over at num_module_values, air_module.c).
+ *
+ * A constant expression is where a variable's address escapes without any
  * instruction mentioning it: `getelementptr (%struct, ptr @g, 0, 3)` is a
  * CONSTANT in the bitcode, and the instruction that uses it names the
- * expression and not @g. A scan that only compared instruction operands would
- * therefore have called @_ZL25fc_fragment_shader_config -- whose every field
- * is reached through exactly that shape -- a global nothing but whole loads
- * touch, and folded a byte of it over the struct the shader actually reads.
+ * expression and not @g. A list of the operands alone would therefore have
+ * called @_ZL25fc_fragment_shader_config -- whose every field is reached
+ * through exactly that shape -- a variable nothing but whole loads touch, and
+ * folded a byte of it over the struct the shader actually reads. So such an
+ * operand is a use of every variable named inside it, and says that it is
+ * (`inside`).
  */
-static bool
-const_mentions(const struct air_value *v, const struct air_value *target,
-               unsigned depth)
+struct air_use {
+   const struct air_inst *in;
+   unsigned node;                  /* the instruction's own value */
+   unsigned op;                    /* which operand */
+   bool inside;                    /* named by a constant, not the operand itself */
+   bool init, first_block;         /* in an air.static_init function; in its first block */
+};
+
+struct air_uses {
+   const struct air_module *m;
+   unsigned num_nodes;
+   unsigned *global;               /* node: the variable's index + 1, 0 for anything else */
+   unsigned *first;                /* node: its first use; first[node + 1] ends them */
+   struct air_use *use;
+   bool *in_initializer;           /* variable: another one's initialiser names it */
+   /* what one question has found so far: the variable's index + 1 */
+   unsigned *reached, *chosen, *queue;
+};
+
+/* The index of the variable a value is, ~0u for anything else. */
+static unsigned
+uses_global(const struct air_uses *u, const struct air_value *v)
+{
+   if (v->kind != AIR_VALUE_GLOBAL || v->id >= u->m->num_module_values || !u->global[v->id])
+      return ~0u;
+   const unsigned g = u->global[v->id] - 1;
+   return &u->m->globals[g]->base == v ? g : ~0u;
+}
+
+typedef void (*air_named_fn)(struct air_uses *u, unsigned global, void *data);
+
+/* Every variable this value, or a constant built out of it, names. */
+static void
+const_names(struct air_uses *u, const struct air_value *v, unsigned depth, air_named_fn named, void *data)
 {
    if (!v || depth == 0)
-      return false;
-   if (v == target)
-      return true;
+      return;
+   const unsigned g = uses_global(u, v);
+   if (g != ~0u) {
+      named(u, g, data);
+      return;
+   }
    const struct air_constant *k = air_value_as_constant(v);
    if (!k)
-      return false;
+      return;
    /* ON THE KIND, and not on whichever count happens to be non-zero.
     * air_constant shares `num_elems` between an AGGREGATE, whose members are
     * in `elems`, and DATA, whose numbers are in `data` and whose `elems` is
@@ -6896,18 +6947,142 @@ const_mentions(const struct air_value *v, const struct air_value *target,
    switch (k->ckind) {
    case AIR_CONST_AGGREGATE:
       for (unsigned i = 0; i < k->num_elems; i++)
-         if (const_mentions(k->elems[i], target, depth - 1))
-            return true;
-      return false;
+         const_names(u, k->elems[i], depth - 1, named, data);
+      break;
    case AIR_CONST_EXPR:
       for (unsigned i = 0; i < k->num_operands; i++)
-         if (const_mentions(k->operands[i], target, depth - 1))
-            return true;
-      return false;
+         const_names(u, k->operands[i], depth - 1, named, data);
+      break;
    default:
       /* INT, FLOAT, NULL, UNDEF, POISON, DATA: numbers, and no value in them */
-      return false;
+      break;
    }
+}
+
+static void
+initializer_names(struct air_uses *u, unsigned global, void *data)
+{
+   if (global != *(const unsigned *)data)
+      u->in_initializer[global] = true;
+}
+
+/* An operand names a variable, or is an instruction's value: counted the
+ * first time round, written down the second. */
+struct air_operand {
+   struct air_use use;
+   bool write;
+};
+
+static void
+operand_names(struct air_uses *u, unsigned node, void *data)
+{
+   struct air_operand *o = data;
+   if (o->write)
+      u->use[u->first[node]] = o->use;
+   u->first[node]++;
+}
+
+static void
+operand_names_global(struct air_uses *u, unsigned global, void *data)
+{
+   operand_names(u, u->m->globals[global]->base.id, data);
+}
+
+static void
+uses_read(struct air_uses *u, bool write)
+{
+   const struct air_module *m = u->m;
+   unsigned base = m->num_module_values;
+   for (unsigned fi = 0; fi < m->num_functions; fi++) {
+      const struct air_function *f = m->functions[fi];
+      const bool init = f->section && !strcmp(f->section, "air.static_init");
+      for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+         const struct air_block *blk = &f->blocks[bi];
+         for (unsigned ii = 0; ii < blk->num_insts; ii++) {
+            const struct air_inst *in = blk->insts[ii];
+            struct air_operand o = {
+               .use = { .in = in, .init = init, .first_block = bi == 0,
+                        .node = in->base.id - m->num_module_values + base },
+               .write = write,
+            };
+            for (unsigned oi = 0; oi < in->num_operands; oi++) {
+               const struct air_value *v = in->operands[oi];
+               if (!v)
+                  continue;
+               o.use.op = oi;
+               o.use.inside = v->kind == AIR_VALUE_CONSTANT;
+               if (v->kind == AIR_VALUE_INSTRUCTION)
+                  operand_names(u, v->id - m->num_module_values + base, &o);
+               else
+                  const_names(u, v, 8, operand_names_global, &o);
+            }
+         }
+      }
+      base += f->num_values;
+   }
+}
+
+/* Whether an instruction's number is one of its own function's. */
+static bool
+uses_numbered(const struct air_module *m, const struct air_function *f, const struct air_value *v)
+{
+   return v->id >= m->num_module_values && v->id - m->num_module_values < f->num_values;
+}
+
+/* NULL when a value's number is not what the list relies on: then nothing is
+ * folded, which costs time in the shader and is never wrong. */
+static struct air_uses *
+uses_of_module(void *mem_ctx, const struct air_module *m)
+{
+   struct air_uses *u = rzalloc(mem_ctx, struct air_uses);
+   u->m = m;
+   u->num_nodes = m->num_module_values;
+   for (unsigned fi = 0; fi < m->num_functions; fi++) {
+      const struct air_function *f = m->functions[fi];
+      for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+         for (unsigned ii = 0; ii < f->blocks[bi].num_insts; ii++) {
+            const struct air_inst *in = f->blocks[bi].insts[ii];
+            if ((in->op == AIR_OP_GEP || in->op == AIR_OP_CAST || in->op == AIR_OP_SELECT ||
+                 in->op == AIR_OP_PHI) && !uses_numbered(m, f, &in->base))
+               return NULL;
+            for (unsigned oi = 0; oi < in->num_operands; oi++) {
+               const struct air_value *v = in->operands[oi];
+               if (v && v->kind == AIR_VALUE_INSTRUCTION && !uses_numbered(m, f, v))
+                  return NULL;
+            }
+         }
+      }
+      u->num_nodes += f->num_values;
+   }
+   u->global = rzalloc_array(u, unsigned, m->num_module_values + 1);
+   u->in_initializer = rzalloc_array(u, bool, m->num_globals + 1);
+   for (unsigned i = 0; i < m->num_globals; i++) {
+      const unsigned id = m->globals[i]->base.id;
+      if (id >= m->num_module_values || u->global[id])
+         return NULL;
+      u->global[id] = i + 1;
+   }
+   for (unsigned i = 0; i < m->num_globals; i++)
+      const_names(u, m->globals[i]->init, 8, initializer_names, &i);
+
+   /* first[] holds each node's count, then where its uses begin, then -- as
+    * they are written -- where they end, which is where the next one's begin */
+   u->first = rzalloc_array(u, unsigned, u->num_nodes + 2);
+   u->first++;
+   uses_read(u, false);
+   unsigned total = 0;
+   for (unsigned n = 0; n < u->num_nodes; n++) {
+      const unsigned count = u->first[n];
+      u->first[n] = total;
+      total += count;
+   }
+   u->use = ralloc_array(u, struct air_use, total + 1);
+   uses_read(u, true);
+   u->first--;   /* the end of node n - 1 is the beginning of node n */
+   u->reached = rzalloc_array(u, unsigned, u->num_nodes + 1);
+   u->chosen = rzalloc_array(u, unsigned, u->num_nodes + 1);
+   u->queue = ralloc_array(u, unsigned, 2 * u->num_nodes + 1);   /* a node: once reached, once chosen */
+   return u;
 }
 
 /* THE RESERVED SLOT A NULL TEXTURE LIVES IN -- road B of docs/air.md section 3,
@@ -7049,9 +7224,9 @@ air_null_texture_slot(struct air_ctx *c)
  * do from here: the decision belongs with whoever fills `supplied` in.
  */
 static void
-plan_global_folding(struct air_ctx *c)
+plan_global_folding(struct air_ctx *c, const struct air_uses *u)
 {
-   for (unsigned i = 0; i < c->m->num_globals; i++) {
+   for (unsigned i = 0; u && i < c->m->num_globals; i++) {
       struct air_global_plan *pl = &c->global_plan[i];
       const struct air_global *g = c->m->globals[i];
       if (pl->skip || pl->class != AIR_PTR_SCRATCH)
@@ -7062,40 +7237,18 @@ plan_global_folding(struct air_ctx *c)
           (t->bits != 8 && t->bits != 16 && t->bits != 32 && t->bits != 64))
          continue;
 
-      bool ok = true;
+      bool ok = !u->in_initializer[i];
       unsigned stores = 0;
-
-      for (unsigned k = 0; ok && k < c->m->num_globals; k++) {
-         if (k != i && const_mentions(c->m->globals[k]->init, &g->base, 8))
+      const unsigned node = g->base.id;
+      for (unsigned k = u->first[node]; ok && k < u->first[node + 1]; k++) {
+         const struct air_use *use = &u->use[k];
+         if (use->inside)
             ok = false;
-      }
-
-      for (unsigned fi = 0; ok && fi < c->m->num_functions; fi++) {
-         const struct air_function *f = c->m->functions[fi];
-         bool is_init = f->section && !strcmp(f->section, "air.static_init");
-         for (unsigned bi = 0; ok && bi < f->num_blocks; bi++) {
-            const struct air_block *blk = &f->blocks[bi];
-            for (unsigned ii = 0; ok && ii < blk->num_insts; ii++) {
-               const struct air_inst *in = blk->insts[ii];
-               for (unsigned oi = 0; ok && oi < in->num_operands; oi++) {
-                  const struct air_value *v = in->operands[oi];
-                  if (v == &g->base) {
-                     if (in->op == AIR_OP_LOAD && oi == 0 &&
-                         in->base.type == t) {
-                        continue;
-                     }
-                     if (in->op == AIR_OP_STORE && oi == 1 &&
-                         in->operands[0]->type == t && is_init) {
-                        stores++;
-                        continue;
-                     }
-                     ok = false;
-                  } else if (const_mentions(v, &g->base, 8)) {
-                     ok = false;
-                  }
-               }
-            }
-         }
+         else if (use->in->op == AIR_OP_STORE && use->op == 1 && use->in->operands[0]->type == t &&
+                  use->init)
+            stores++;
+         else
+            ok = use->in->op == AIR_OP_LOAD && use->op == 0 && use->in->base.type == t;
       }
 
       if (ok && stores == 1)
@@ -7143,115 +7296,71 @@ foldable_global_plan(struct air_ctx *c, const struct air_value *v)
  * that reads only such bytes (air_load_ptr); the stores still happen.
  */
 static bool
-field_related(const struct air_value *v, const struct air_value *g, struct set *derived)
+field_fold_scan(struct air_uses *u, unsigned global)
 {
-   return v && (v == g || _mesa_set_search(derived, v) || const_mentions(v, g, 8));
-}
-
-static bool
-field_fold_scan(struct air_ctx *c, const struct air_global *g)
-{
-   for (unsigned k = 0; k < c->m->num_globals; k++) {
-      if (c->m->globals[k] != g && const_mentions(c->m->globals[k]->init, &g->base, 8))
-         return false;
-   }
-   /* derived: pointers made from it in the function being scanned; chosen:
-    * the subset made through a select or a phi somewhere on the way */
-   struct set *derived = _mesa_pointer_set_create(NULL);
-   struct set *chosen = _mesa_pointer_set_create(NULL);
-   bool ok = true;
-   for (unsigned fi = 0; ok && fi < c->m->num_functions; fi++) {
-      const struct air_function *f = c->m->functions[fi];
-      if (f->is_declaration)
-         continue;
-      const bool is_init = f->section && !strcmp(f->section, "air.static_init");
-      _mesa_set_clear(derived, NULL);
-      _mesa_set_clear(chosen, NULL);
-      for (bool grew = true; ok && grew;) {
-         grew = false;
-         for (unsigned bi = 0; ok && bi < f->num_blocks; bi++) {
-            const struct air_block *blk = &f->blocks[bi];
-            for (unsigned ii = 0; ok && ii < blk->num_insts; ii++) {
-               const struct air_inst *in = blk->insts[ii];
-               if (in->op != AIR_OP_GEP && in->op != AIR_OP_CAST && in->op != AIR_OP_SELECT &&
-                   in->op != AIR_OP_PHI)
-                  continue;
-               bool related = false, through_choice = in->op == AIR_OP_SELECT || in->op == AIR_OP_PHI;
-               for (unsigned oi = 0; oi < in->num_operands; oi++) {
-                  if (field_related(in->operands[oi], &g->base, derived)) {
-                     related = true;
-                     if (_mesa_set_search(chosen, in->operands[oi]))
-                        through_choice = true;
-                  }
-               }
-               if (!related)
-                  continue;
-               /* a number made of its address, or an index that is not a constant */
-               if (!in->base.type || in->base.type->kind != AIR_TYPE_POINTER) {
-                  ok = false;
-                  break;
-               }
-               if (in->op == AIR_OP_GEP) {
-                  for (unsigned oi = 1; oi < in->num_operands; oi++) {
-                     if (!air_value_as_constant(in->operands[oi]))
-                        ok = false;
-                  }
-               }
-               if (!_mesa_set_search(derived, &in->base)) {
-                  _mesa_set_add(derived, &in->base);
-                  grew = true;
-               }
-               if (through_choice && !_mesa_set_search(chosen, &in->base)) {
-                  _mesa_set_add(chosen, &in->base);
-                  grew = true;
-               }
+   if (u->in_initializer[global])
+      return false;
+   /* reached: the variable and the pointers made from it; chosen: those of
+    * them made through a select or a phi somewhere on the way. A pointer is
+    * looked at when it is reached, and once more if it is chosen after that. */
+   const unsigned mark = global + 1;
+   unsigned head = 0, tail = 0;
+   u->queue[tail++] = u->m->globals[global]->base.id;
+   while (head < tail) {
+      const unsigned node = u->queue[head++];
+      for (unsigned k = u->first[node]; k < u->first[node + 1]; k++) {
+         const struct air_use *use = &u->use[k];
+         const struct air_inst *in = use->in;
+         switch (in->op) {
+         case AIR_OP_LOAD:
+            if (use->op != 0)
+               return false;
+            break;
+         case AIR_OP_STORE:
+            if (use->op != 1 || !use->init || !use->first_block || u->chosen[node] == mark)
+               return false;
+            break;
+         case AIR_OP_CMP:
+            break;
+         case AIR_OP_GEP:
+         case AIR_OP_CAST:
+         case AIR_OP_SELECT:
+         case AIR_OP_PHI: {
+            /* a number made of its address, or an index that is not a constant */
+            if (!in->base.type || in->base.type->kind != AIR_TYPE_POINTER)
+               return false;
+            for (unsigned oi = 1; in->op == AIR_OP_GEP && oi < in->num_operands; oi++) {
+               if (!air_value_as_constant(in->operands[oi]))
+                  return false;
             }
+            const bool through_choice = in->op == AIR_OP_SELECT || in->op == AIR_OP_PHI ||
+                                        u->chosen[node] == mark;
+            const bool again = through_choice && u->chosen[use->node] != mark;
+            if (u->reached[use->node] != mark || again)
+               u->queue[tail++] = use->node;
+            u->reached[use->node] = mark;
+            if (again)
+               u->chosen[use->node] = mark;
+            break;
          }
-      }
-      for (unsigned bi = 0; ok && bi < f->num_blocks; bi++) {
-         const struct air_block *blk = &f->blocks[bi];
-         for (unsigned ii = 0; ok && ii < blk->num_insts; ii++) {
-            const struct air_inst *in = blk->insts[ii];
-            for (unsigned oi = 0; ok && oi < in->num_operands; oi++) {
-               const struct air_value *v = in->operands[oi];
-               if (!field_related(v, &g->base, derived))
-                  continue;
-               switch (in->op) {
-               case AIR_OP_LOAD:
-                  ok = oi == 0;
-                  break;
-               case AIR_OP_STORE:
-                  ok = oi == 1 && is_init && bi == 0 && !_mesa_set_search(chosen, v);
-                  break;
-               case AIR_OP_GEP:
-               case AIR_OP_CAST:
-               case AIR_OP_SELECT:
-               case AIR_OP_PHI:
-               case AIR_OP_CMP:
-                  break;
-               default:
-                  ok = false;   /* a call, an insertvalue, an atomic: it escapes */
-                  break;
-               }
-            }
+         default:
+            return false;   /* a call, an insertvalue, an atomic: it escapes */
          }
       }
    }
-   _mesa_set_destroy(derived, NULL);
-   _mesa_set_destroy(chosen, NULL);
-   return ok;
+   return true;
 }
 
 static void
-plan_field_folding(struct air_ctx *c)
+plan_field_folding(struct air_ctx *c, struct air_uses *u)
 {
-   for (unsigned i = 0; i < c->m->num_globals; i++) {
+   for (unsigned i = 0; u && i < c->m->num_globals; i++) {
       struct air_global_plan *pl = &c->global_plan[i];
       const struct air_global *g = c->m->globals[i];
       if (pl->skip || pl->fold || pl->class != AIR_PTR_SCRATCH || !pl->has_offset || !g->value_type)
          continue;
       const uint64_t size = air_type_alloc_size(c->m, g->value_type);
-      if (size == 0 || size > 4096 || !field_fold_scan(c, g))
+      if (size == 0 || size > 4096 || !field_fold_scan(u, i))
          continue;
       pl->field_fold = true;
       pl->size = (unsigned)size;
@@ -7460,8 +7569,10 @@ plan_globals(struct air_ctx *c)
    }
 
    /* after the loop, because it reads the class every global ended up with */
-   plan_global_folding(c);
-   plan_field_folding(c);   /* S10 port: after it, it takes what it left */
+   struct air_uses *u = uses_of_module(c->mem_ctx, c->m);
+   plan_global_folding(c, u);
+   plan_field_folding(c, u);   /* S10 port: after it, it takes what it left */
+   ralloc_free(u);
 }
 
 /* Build the globals as values of the function being translated now. Called for

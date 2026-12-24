@@ -128,6 +128,7 @@ python3 tests/test_written.py
 python3 tests/test_turn.py
 python3 tests/test_surface_at.py
 python3 tests/test_const_table.py
+python3 tests/test_air_uses.py
 python3 tests/test_host_tests.py
 python3 tests/test_shub_slot.py
 python3 tests/test_narrow_varyings.py

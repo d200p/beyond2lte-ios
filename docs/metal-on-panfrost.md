@@ -2180,3 +2180,30 @@ of Core Animation at hand discard (the Liquid Glass background among them), 21 o
 The hardware's DISCARD is a demote already: the lane goes on, for its neighbours' derivatives, until a clause has the bit that
 ends discarded threads. `patch_bi_demote.py` gives both words the same code; the phone's compiled shaders are renewed for it.
 `tests/test_const_table.py`, and with Mesa itself `b2l_pass_check.c` (check_discard).
+
+## Round 148 (boots 153 and 154): the wallpapers iOS closed, and where a translation's time went
+
+The first time a build ran, the lock screen's wallpapers stayed black for two minutes. iOS's own reports say why: the poster was
+closed because its scene took more than 10 s ("scene-create watchdog"), twelve times in a row, each time with its main thread
+waiting for VideoToolbox to give it a picture's tile. Two things took the time.
+
+**The same module, read for every tile.** VideoToolbox makes a transfer session for each tile, and with it a library from the
+same `default.metallib`. A poster read the same two modules 50 to 100 times, 60 to 150 ms each with six posters at it, and
+freed 12 to 17 MB of them again. A module is now read once for all the libraries that bring the same bytes: the device holds
+the last two big ones until the process has been quiet for three seconds (`shared_module` in `b2l_mtl.c`,
+`tests/test_module_once.py`). A viewfinder does the same at every start.
+
+**The same instructions, read for every variable.** Which program-scope variables of a shader are values and not memory is
+asked for each of them; `VTMTSComputeFunction1x1` has 622, 32,000 instructions and 75,000 operands, and each question went
+through all of them. Measured on a PC with the phone's own shaders: 27 ms for the scalars and 65 for the structs, where reading
+the module takes 3. Now the operands are read once into a list of uses for each value (`air_uses` in `air_to_nir.c`):
+
+| | before | now | answers that differ |
+|---|---|---|---|
+| VideoToolbox, 12 modules | 667 ms | 5.4 ms | 0 |
+| MetalPerformanceShaders' images, 1837 modules | 3.6 ms | 10.7 ms | 0 |
+| RenderBox, 109 modules | 1.7 ms | 1.8 ms | 0 |
+
+(A small module has nothing to save: 6 microseconds each.) `tests/test_air_uses.py` asks both ways of 60,000 modules made at
+random. What the phone gains is to be read in its log: `compute VTMTSComputeFunction1x1: AIR ... ms`, 1045 ms alone and 3600 to
+5400 with six posters in boots 153 and 154, and `module of an earlier library with the same bytes`.
