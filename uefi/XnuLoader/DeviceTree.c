@@ -197,6 +197,20 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     prop(&w, &product, "ui-pip", &one, sizeof(one));
     prop(&w, &product, "ui-reachability", &one, sizeof(one));
     prop(&w, &product, "location-reminders", &one, sizeof(one));
+    /* Round 148: the panel (S6E3HA9) is an OLED, and an iPhone17,2 says so
+     * here; without it iOS took this one for an LCD. Read in 24B156, who asks
+     * and what changes: QuartzCore, the panel's kind given to HDR and one bit
+     * of its limits (its frame rates ask first whether this is a phone);
+     * CoreBrightness, the name of its power report; Photos, Safari's reader,
+     * the icons and the battery's account, their darkest shades; SpringBoard,
+     * the screen's edge that swells beside a button being pressed, where the
+     * places of the buttons (side-button-location and its kin: the picture's
+     * width and height, the button's distance from its top, its length and
+     * how many of these units make a millimetre) are not said its own are
+     * taken: 3/10 of the way down for power and volume up, 4/10 for volume
+     * down. backboardd itself does not ask.
+     * Not here: supports-burnin-mitigation, which no library of iOS asks. */
+    prop(&w, &product, "oled-display", &one, sizeof(one));
     /* Round 127: MobileGestalt's camera-flash is whether /product/camera has a
      * "flash" property at all; without it Control Centre offers no Flashlight.
      * (Same node as ios-b1lte's and Scion's hackios-xnu-kernel.) */
@@ -226,8 +240,8 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * screen pulled down for one hand; location-reminders, a reminder at a
      * place.
      * Not here, because the phone has not got it or nobody has tried what it
-     * switches on: oled-display (other paths in backboardd), Face ID, NFC,
-     * the coprocessor's crash detection, dictation. */
+     * switches on: Face ID, NFC, the coprocessor's crash detection,
+     * dictation. */
     {
         struct node maps = begin(&w, &product, "maps");
         prop(&w, &maps, "navigation", &one, sizeof(one));

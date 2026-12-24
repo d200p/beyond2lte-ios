@@ -32,3 +32,27 @@ boot, so that a crash cannot become a loop of restarts. Later it stays (round
 every sleep (boot 120).
 
 `b2l_backlight=0` nothing, `1` the service without commands, `2` all (default).
+
+## An OLED (round 148)
+
+iOS took this panel for an LCD: it asks MobileGestalt for `OLEDDisplay`, which
+is whether `/product` in the device tree has `oled-display`, and it did not.
+Read in 24B156, who asks and what the answer changes:
+
+| Who | What |
+| --- | --- |
+| QuartzCore | the kind of panel given to HDR, one bit of the display's limits. Its frame rates ask first whether this is a phone: unchanged |
+| CoreBrightness | the name of its power report |
+| libEDR | a general HDR model, only for a board it does not know |
+| SpringBoard | the edge of the screen that swells beside a button being pressed, if iOS's own switch for it (Meatballs) is on |
+| Photos, Safari's reader, the icons, the battery's account | their darkest shades, the kind of panel written down |
+
+backboardd itself does not ask, and nobody in iOS's libraries asks for
+`supports-burnin-mitigation`, so that is not said.
+
+An iPhone also says where its buttons are (`side-button-location`,
+`volume-up-button-location`, `volume-down-button-location`: five u32, the
+picture's width and height, the button's distance from the top of the picture,
+its length, and how many of these units a millimetre has). Without them
+SpringBoard takes 3/10 of the height for power and volume up and 4/10 for
+volume down. The S10's own have to be measured with a ruler.

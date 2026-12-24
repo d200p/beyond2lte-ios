@@ -42,3 +42,23 @@ of `tests/test_mfc_session.py` checks them the same way.
 
 Sites also choose VP9 or AV1 when they are offered them, which this block's
 port does not take.
+
+## Round 148: pictures with a side that is no multiple of a block
+
+Boots 153 and 154, thirty times each, from the wallpapers' program:
+"Pixel buffer needs to be at least 240x320, but got 240x312", then "OOB
+destination for 240x320 tile - offset 0x0 into 240x312 with 0/0 edge", and the
+thumbnail stayed empty. HEVC is coded in whole blocks: 312 rows are decoded as
+320. Who makes the buffer keeps room for the rest and says so in each plane's
+description (`IOSurfacePlaneExtendedPixelsOnRight`, `OnBottom`, `OnLeft`,
+`OnTop`); the decoder, another process, reads it back from the plane's record,
+four u32 at +0x88 in that order. `B2LSurface.cpp` dropped the numbers.
+
+Now they are passed on when the whole extended plane lies in its rows and in
+the surface's memory, else the plane has none, as before: the numbers are the
+maker's, and a process with more rights writes by them. The end of the pixels
+that a cache clean covers grows with them. `tests/test_surface_layout.py`.
+
+Found in Scion's kernel (24 December 2026, MIT-0), where every HEIC was black.
+Of the three faults mended there this port had only this one: use counts are
+kept since boot 101, attachments taken away again since round 122.

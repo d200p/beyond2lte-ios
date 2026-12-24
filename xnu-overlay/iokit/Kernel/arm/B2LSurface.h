@@ -24,6 +24,7 @@ struct b2l_surface_plane {
 	uint32_t width, height, bytesPerRow, offset, size;
 	uint16_t bytesPerElement;
 	uint8_t  elementWidth, elementHeight;
+	uint32_t extended[4];   /* round 148: pixels to the right, below, to the left and above that may be written, never shown */
 };
 
 class B2LSurface : public OSObject {

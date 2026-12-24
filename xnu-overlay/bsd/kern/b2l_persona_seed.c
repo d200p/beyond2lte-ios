@@ -247,11 +247,12 @@ static void b2l_accessibility_before_init(vfs_context_t ctx)
  * .b2l-before-model-v6 for round 139: the root's first name is D94AP
  * (HWModelStr), not Samsung's (B2LPlatformExpert.cpp),
  * .b2l-before-software-v7 for round 144: /product/maps, picture in picture,
- * reachability (uefi/XnuLoader/DeviceTree.c). Whoever adds a fact to
+ * reachability (uefi/XnuLoader/DeviceTree.c),
+ * .b2l-before-oled-v8 for round 148: oled-display. Whoever adds a fact to
  * the device tree gives this a new name (tests/test_mg_refresh.py). Once the
  * backup exists nothing more happens. Returns 0 renamed, EEXIST already done. */
 static const char mg_cache_path[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
-static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-software-v7.plist";
+static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-oled-v8.plist";
 static int b2l_mg_cache_refresh(vfs_context_t ctx)
 {
     vnode_t saved=NULLVP;

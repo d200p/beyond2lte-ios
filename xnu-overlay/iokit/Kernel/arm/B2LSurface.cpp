@@ -561,6 +561,43 @@ b2l_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
 	return (uint32_t)((row + B2L_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(B2L_SURFACE_ROW_ALIGN - 1));
 }
 
+/*
+ * Round 148: a plane's extended pixels, the room round a picture that a decoder writes and nobody shows. Pictures are
+ * coded in whole blocks, so a 240x312 thumbnail is decoded as 240x320; who makes the buffer says so with four numbers in
+ * the plane's description, and another process reads them back from the plane's record. They were dropped here, so
+ * videocodecd's decoder found "0/0 edge" and refused (boots 153 and 154, thirty times each: "Pixel buffer needs to be at
+ * least 240x320, but got 240x312"), and every HEIC with a side that is no multiple of its block stayed empty: the
+ * wallpapers' thumbnails, a photo cut to size.
+ *
+ * The numbers are the maker's and a process with more rights writes by them: they are passed on only when the whole
+ * extended plane lies in its rows and in the surface's memory, else the plane has none, as before. All in 64 bits from
+ * numbers of 32. Returns where the extended plane ends, counted from the start of the memory, or 0.
+ * (Found in Scion's kernel, 24 December 2026, MIT-0; where the numbers lie read from iOS 27.2.1's own library.)
+ */
+static uint64_t
+b2l_surface_extend(struct b2l_surface_plane *p, OSDictionary *from, uint64_t alloc)
+{
+	const uint64_t right = b2l_dict_u32(from, "IOSurfacePlaneExtendedPixelsOnRight", 0);
+	const uint64_t below = b2l_dict_u32(from, "IOSurfacePlaneExtendedPixelsOnBottom", 0);
+	const uint64_t left = b2l_dict_u32(from, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
+	const uint64_t above = b2l_dict_u32(from, "IOSurfacePlaneExtendedPixelsOnTop", 0);
+	const uint64_t ew = p->elementWidth, eh = p->elementHeight, row = p->bytesPerRow;
+	const uint64_t before = (left + ew - 1) / ew * p->bytesPerElement;
+	const uint64_t after = (p->width + right + ew - 1) / ew * p->bytesPerElement;
+	const uint64_t rowsAbove = (above + eh - 1) / eh, rows = (p->height + below + eh - 1) / eh;
+
+	bzero(p->extended, sizeof(p->extended));
+	if ((right | below | left | above) == 0 || row == 0 || rows == 0 || before + after > row ||
+	    rowsAbove * row + before > p->offset || p->offset + (rows - 1) * row + after > alloc) {
+		return 0;
+	}
+	p->extended[0] = (uint32_t)right;
+	p->extended[1] = (uint32_t)below;
+	p->extended[2] = (uint32_t)left;
+	p->extended[3] = (uint32_t)above;
+	return p->offset + (rows - 1) * row + after;
+}
+
 /* Geometry from the creation properties (IOSurface.h keys). */
 static IOReturn
 b2l_surface_layout(B2LSurface *s, OSDictionary *props)
@@ -630,6 +667,12 @@ b2l_surface_layout(B2LSurface *s, OSDictionary *props)
 		return kIOReturnNoMemory;
 	}
 	s->allocSize = (uint32_t)alloc;
+	for (uint32_t i = 0; i < s->planeCount; i++) {
+		uint64_t extended = b2l_surface_extend(&s->planes[i], (OSDictionary *)planes->getObject(i), alloc);
+		if (extended > end) {
+			end = extended;         /* a decoder writes there too */
+		}
+	}
 	s->usedBytes = (uint32_t)end;   /* alloc is not smaller */
 	return kIOReturnSuccess;
 }
@@ -1078,7 +1121,9 @@ put64(uint8_t *p, uint32_t off, uint64_t v)
  * plane from +0x88, as iOS 26's IOSurfaceGet*OfPlane read them (client +
  * 0xc8 and client + 0xf8 + plane * 0x98): +0x00 width, +0x08 height, +0x18
  * offset of the plane in the pixels, +0x20 bytes per row, +0x28 size (u64);
- * +0x30 bytes per element (u16), +0x32 element width, +0x33 element height.
+ * +0x30 bytes per element (u16), +0x32 element width, +0x33 element height;
+ * round 148: +0x88 the extended pixels to the right, below, to the left and
+ * above (u32 each, IOSurfaceClientGetExtendedPixelsOfPlane).
  * The other fields describe compression and tiling and stay 0 (linear).
  */
 static void
@@ -1106,6 +1151,7 @@ b2l_surface_fill_result(B2LSurface *s, B2LSurfaceRef *ref, uint8_t *out)
         memcpy(out + at + 0x30, &p->bytesPerElement, 2);
         out[at + 0x32] = p->elementWidth;
         out[at + 0x33] = p->elementHeight;
+        memcpy(out + at + 0x88, p->extended, sizeof(p->extended));
     }
 }
 
