@@ -35,7 +35,7 @@ publish = driver[driver.index("B2LBluetooth::publishEntry(const uint8_t address[
 assert publish.index("if (btEntry) {") < publish.index("new IOService")
 assert publish.count('setName("bluetooth")') == 1 and publish.count("registerService()") == 1
 assert publish.count('setProperty("local-mac-address", d)') == 2 and "btEntry = entry;" in publish
-serve = driver[driver.index("B2LBluetooth::h4Serve(void)\n{"):driver.index("B2LBluetooth::hciTest(uint32_t rate)")]
+serve = driver[driver.index("B2LBluetooth::h4Serve(void)\n{"):driver.index("B2LBluetooth::hciTest(uint32_t rate, bool faster)")]
 assert "const bool published = !e && publishEntry(bt_addr, true);" in serve and "new IOService" not in serve
 assert driver.count("new IOService") == 1 and driver.count('setName("bluetooth")') == 1
 

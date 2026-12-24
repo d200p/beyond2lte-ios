@@ -17,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CORE = ROOT / 'xnu-overlay/iokit/Kernel/arm'
 driver = (CORE / 'B2LBluetooth.cpp').read_text(encoding='utf-8')
 
-serve = driver[driver.index('B2LBluetooth::h4Serve(void)\n{'):driver.index('B2LBluetooth::hciTest(uint32_t rate)')]
+serve = driver[driver.index('B2LBluetooth::h4Serve(void)\n{'):driver.index('B2LBluetooth::hciTest(uint32_t rate, bool faster)')]
 assert 'uint8_t cap[12];' in driver and 'if (p->used < sizeof(p->cap))' in driver
 assert 'static struct b2l_bt_links bt_links;' in driver and 'static struct b2l_iap2 bt_iap2;' in driver
 assert 'struct b2l_iap2 ' not in serve, 'about 5 KB: not on the stack of the worker'

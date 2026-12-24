@@ -128,6 +128,7 @@ static void gnss_steps(void)
 	case 7: CHECK(take() == EAGAIN && call(0x1E, "\3\0abc", 5) == 0, "a message to the chip"); AFTER_(700);
 	case 8:
 		CHECK(take() == EAGAIN && find('R', 0x1F) && find('R', 0x1F)->n == 5 && heard.chip == 1, "the chip's answer");
+		texts_said = 0;         /* the kernel has lines left for the hub's text: a position among them would be seen */
 		CHECK(call(0x401, "\x0b\0gnss_start\0", 14) == 0, "the search");
 		AFTER_(700);
 	case 9:
