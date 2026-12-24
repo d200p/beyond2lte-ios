@@ -247,6 +247,21 @@ phy_on(void)
 	return 0;
 }
 
+/*
+ * Round 149: phy_exynos_usb_v3p1_disable's order, then the isolation. From here to phy_on() no register of the DWC3 may be
+ * touched: its clock is the PHY's.
+ */
+static void
+phy_off(void)
+{
+	reg_wr(usbcon, UTMI, reg_rd(usbcon, UTMI) | UTMI_FORCE_SUSPEND | UTMI_FORCE_SLEEP);
+	reg_wr(usbcon, HSP_TEST, reg_rd(usbcon, HSP_TEST) | HSP_TEST_SIDDQ);
+	reg_wr(usbcon, LINK_CTRL, (reg_rd(usbcon, LINK_CTRL) & ~LINKCTRL_FORCE_QACT) | LINKCTRL_DIS_QACT_ID0 |
+	    LINKCTRL_DIS_QACT_VBUS_VALID | LINKCTRL_DIS_QACT_BVALID | LINKCTRL_DIS_QACT_LINKGATE);
+	delay(10);
+	reg_wr(pmu, PMU_USBDRD_PHY_CTRL, reg_rd(pmu, PMU_USBDRD_PHY_CTRL) & ~PMU_PHY_ENABLE);
+}
+
 /* ---- the DWC3's registers (drivers/usb/dwc3/core.h of the BSP, line by line) ---- */
 #define GSBUSCFG0               0xc100u         /* :83 */
 #define  GSBUSCFG0_INCRBRSTEN   (1u << 0)       /* :161 */
@@ -404,6 +419,21 @@ static bool started, connected, high_speed;
 #define SLOW_SAID               3       /* slow retries that say so; then one in SLOW_SAID_EVERY */
 #define SLOW_SAID_EVERY         30
 #define ASLEEP_SECONDS          2       /* no frame from the PC for this long: polled less */
+/*
+ * Round 149: the charger's chip does tell a cable from none (B2LBattery.cpp reads it every second or so). In boot 157 the
+ * link was restarted 425 times with nothing in the socket, its analogue part on for all of three and a half hours; the stock
+ * phone has it off. Now it goes off five seconds after the socket lost its voltage, and nothing polls but for the cable.
+ * When the charger is not heard it is as before. Allowed by the dark's measures (b2l_dark.h), b2l_usb_rest=0 leaves it out.
+ */
+#define REST_AFTER_MS           5000
+#define REST_LOOK_MS            1000
+#define REST_SAID               6       /* times it says so; then one in twenty */
+extern int b2l_battery_cable(void);     /* 1: the socket has a voltage, 0: none, -1: not known */
+void b2l_usb_rest_allow(void);
+static volatile bool rest_allowed;
+static bool resting;
+static uint64_t no_cable_since;         /* 0: there is one, or nobody knows */
+static uint32_t n_rests;
 static bool watch_storms = true;        /* the console's usb watch */
 static bool want_restart;               /* the console's usb restart */
 static uint32_t want_drop_ms;           /* the console's usb drop */
@@ -1368,11 +1398,14 @@ link_restart(const char *why)
 
 	n_restarts++;
 	hush = restart_unsaid;
-	say_link(why);
-	for (int p = 0; p < NPEPS; p++) {
-		end_xfer(p);
+	if (!resting) {         /* (at rest the controller has no clock) */
+		say_link(why);
+		for (int p = 0; p < NPEPS; p++) {
+			end_xfer(p);
+		}
+		(void)stop_controller();
 	}
-	(void)stop_controller();
+	resting = false;
 	connected = false;
 	usbacm_reset(&acm);
 	memset(&cline, 0, sizeof(cline));
@@ -1396,6 +1429,62 @@ link_restart(const char *why)
 	restart_after = mach_absolute_time() + wait;
 	last_heard = mach_absolute_time();
 	restart_wait = restart_wait * 2 > RESTART_WAIT_MOST ? RESTART_WAIT_MOST : restart_wait * 2;
+}
+
+void
+b2l_usb_rest_allow(void)
+{
+	rest_allowed = true;
+}
+
+/* Round 149: true while there is nothing in the socket and all is off: no other part of the tick may run then. */
+static bool
+cable_watch(void)
+{
+	const uint64_t now = mach_absolute_time();
+	const int cable = rest_allowed ? b2l_battery_cable() : -1;
+	const bool said = n_rests <= REST_SAID || n_rests % 20 == 0;
+
+	if (resting) {
+		if (cable == 0) {
+			return true;
+		}
+		quiet_restarts = slow_restarts = 0;
+		restart_wait = RESTART_WAIT_FIRST;
+		restart_unsaid = !said;
+		link_restart("a cable is there");
+		return false;
+	}
+	/* a PC that talks is a cable, whatever the charger says */
+	if (cable != 0 || (last_heard != 0 && connected && ms_since(last_heard) < ASLEEP_SECONDS * 1000)) {
+		no_cable_since = 0;
+		return false;
+	}
+	if (no_cable_since == 0) {
+		no_cable_since = now;
+	}
+	if (ms_since(no_cable_since) < REST_AFTER_MS) {
+		return false;
+	}
+	for (int p = 0; p < NPEPS; p++) {
+		end_xfer(p);
+	}
+	(void)stop_controller();
+	connected = false;
+	usbacm_reset(&acm);
+	memset(&cline, 0, sizeof(cline));
+	slow_drop_until = 0;
+	want_drop_ms = 0;
+	want_restart = false;
+	phy_off();
+	resting = true;
+	no_cable_since = 0;
+	usb_state = "no cable";
+	n_rests++;
+	if (n_rests <= REST_SAID || n_rests % 20 == 0) {
+		say("nothing in the socket: the link is off (%u)\n", n_rests);
+	}
+	return true;
 }
 
 /* what the link says should happen now */
@@ -1471,6 +1560,11 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		if (!bring_up()) {
 			return;         /* as far as it got; nothing polls */
 		}
+	}
+	if (cable_watch()) {
+		clock_interval_to_deadline(REST_LOOK_MS, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(call, deadline);
+		return;
 	}
 	link_watch();
 	events();

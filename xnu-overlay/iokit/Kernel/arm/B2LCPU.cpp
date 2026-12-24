@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Exynos 9820 eight-CPU A55/A75/M4 trial through the stock SMC conduit.
- * Firmware targets0..5 and0x100/0x101. No CPU_OFF, suspend or DVFS policy.
+ * Firmware targets0..5 and0x100/0x101. No suspend or DVFS policy. Round 149: the four
+ * larger ones go off and come back while the phone runs (b2l_cores.h).
  */
 #include <pexpert/arm64/board_config.h>
 #if defined(B2L)
@@ -18,6 +19,7 @@ extern "C" int get_preemption_level(void);
 #include <pexpert/device_tree.h>
 #include "b2l_secondary.h"
 #include "b2l_cpu_topology.h"
+#include "b2l_cores.h"
 #include <arm64/b2l_cpu_affinity.h>
 
 extern "C" void b2l_secondary_entry(void);
@@ -30,6 +32,8 @@ extern "C" uint64_t b2l_cpu_irq_count(unsigned cpu, boolean_t timer);
 extern "C" bool b2l_prepare_cpu_start(unsigned cpu);
 extern "C" bool b2l_smp_rejected(void);
 extern "C" processor_t b2l_bind_cpu(processor_t processor);
+extern "C" void b2l_cpu_sleep_path(void);
+extern "C" void b2l_diag_record(const char *, ...);
 
 static_assert(MAX_CPUS == 8, "eight-CPU A55/A75/M4 experiment");
 class B2LCPU;
@@ -88,6 +92,135 @@ static int32_t b2l_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
         "x14", "x15", "x16", "x17", "cc", "memory");
     return (int32_t)x0;
 }
+
+/*
+ * Round 149. A processor is put down by XNU's own way (sched_perfcontrol_update_powered_cores: threads and timers moved, the
+ * wait for it, the start like at boot); quiesceCPU, startCPU and initCPU are the chip's part of it.
+ */
+static vm_offset_t cores_pmu, cores_groups;     /* mapped by the trial, before any of them ever goes */
+static uint32_t cores_lock;                     /* the shared words; held for a few writes with interrupts off */
+static uint32_t cores_gone;                     /* a bit for each that is down */
+static uint32_t cores_kept_power;               /* a bit for each that was found with its power on when it was wanted back */
+static uint64_t cores_wanted = B2L_CORES_ALL, cores_since, cores_slowest;
+static unsigned cores_times;
+static bool cores_allowed;                      /* the trial went well */
+static IOLock *cores_want_lock;
+
+static uint32_t coresRead(void *, uint32_t at)
+{
+    return *(volatile uint32_t *)((at >= B2L_CORES_GROUPS ? cores_groups - B2L_CORES_GROUPS : cores_pmu - B2L_CORES_PMU) + at);
+}
+static void coresWrite(void *, uint32_t at, uint32_t value)
+{
+    *(volatile uint32_t *)((at >= B2L_CORES_GROUPS ? cores_groups - B2L_CORES_GROUPS : cores_pmu - B2L_CORES_PMU) + at) = value;
+    __asm__ volatile("dsb sy":::"memory");
+}
+static const struct b2l_cores_io cores_io = { nullptr, coresRead, coresWrite };
+
+/* Interrupts are off at both callers: on a processor that goes, and on one that is not taking any yet. */
+static void coresTell(unsigned id, bool going)
+{
+    while (__atomic_exchange_n(&cores_lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+    if (going) b2l_core_going(&cores_io, id); else b2l_core_back(&cores_io, id);
+    __atomic_store_n(&cores_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* The monitor's CPU_OFF; the number is the stock device tree's (/psci), the argument what the stock kernel gives. */
+static int32_t b2l_cpu_off(void)
+{
+    register uint64_t x0 __asm__("x0") = 0x84000002ULL;
+    register uint64_t x1 __asm__("x1") = 0x10000ULL;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
+        "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+        "x14", "x15", "x16", "x17", "cc", "memory");
+    return (int32_t)x0;
+}
+
+/* Fewer or all of them, from now on. May wait for a lock; returns before the processors have gone or come. */
+extern "C" void b2l_cores_want(bool less)
+{
+    if (!__atomic_load_n(&cores_allowed, __ATOMIC_ACQUIRE)) return;
+    const uint64_t mask = less ? B2L_CORES_DARK : B2L_CORES_ALL;
+    if (__atomic_load_n(&cores_wanted, __ATOMIC_ACQUIRE) == mask) return;       /* nearly every look ends here */
+    IOLockLock(cores_want_lock);
+    if (mask != cores_wanted) {
+        __atomic_store_n(&cores_wanted, mask, __ATOMIC_RELEASE);
+        const uint64_t now = mach_absolute_time();
+        if (!less) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(now - cores_since, &ns);
+            if (cores_times <= 6 || cores_times % 50 == 0)
+                b2l_diag_record("B2L CORES: the four larger processors were down for %llu ms (%u times so far; power still on when "
+                    "wanted back: 0x%x)\n", ns / NSEC_PER_MSEC, cores_times, __atomic_load_n(&cores_kept_power, __ATOMIC_RELAXED));
+        } else {
+            cores_times++;
+        }
+        cores_since = now;
+        sched_perfcontrol_update_powered_cores(mask, REASON_CLPC_SYSTEM, 0);
+    }
+    IOLockUnlock(cores_want_lock);
+}
+
+static bool coresAre(uint32_t gone, unsigned ms)
+{
+    uint64_t deadline;
+    nanoseconds_to_deadline((uint64_t)ms * NSEC_PER_MSEC, &deadline);
+    while (__atomic_load_n(&cores_gone, __ATOMIC_ACQUIRE) != gone) {
+        if (mach_absolute_time() > deadline) return false;
+        IOSleep(1);
+    }
+    return true;
+}
+
+/*
+ * Three times down and up again, a mark on the disk around it (the caller's). True: b2l_cores_want() works from now on.
+ * What is not as it was at boot is found out before the first one goes: one that does not come back stops the phone.
+ */
+extern "C" bool b2l_cores_trial(void)
+{
+    const vm_offset_t entry = ml_static_vtop((vm_offset_t)&b2l_secondary_entry);
+    if (__atomic_load_n(&registered_cpus, __ATOMIC_ACQUIRE) != MAX_CPUS || !secondary_page || !b2l_secondary_template(secondary_page) ||
+        secondary_page[B2L_SECONDARY_TARGET_WORD] != entry) {
+        b2l_diag_record("B2L CORES: the way a processor starts is not as it was at boot: all eight stay\n");
+        return false;
+    }
+    cores_pmu = ml_io_map(B2L_CORES_PMU, 0x4000);
+    cores_groups = ml_io_map(B2L_CORES_GROUPS, 0x4000);
+    if (cores_want_lock == nullptr) cores_want_lock = IOLockAlloc();
+    if (!cores_pmu || !cores_groups || !cores_want_lock) return false;
+    uint32_t power = 0, after = 0;
+    for (unsigned i = 0; i < MAX_CPUS; ++i) power |= (uint32_t)b2l_core_has_power(&cores_io, i) << i;
+    b2l_diag_record("B2L CORES: processors with power: 0x%x (all eight run); the four larger ones go down for a second, three times\n", power);
+    if (power != B2L_CORES_ALL) return false;       /* not the words this thinks they are */
+    __atomic_store_n(&cores_allowed, true, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 3; ++i) {
+        b2l_cores_want(true);
+        const bool down = coresAre(B2L_CORES_ALL & ~B2L_CORES_DARK, 2000);
+        IOSleep(1000);
+        power = 0;
+        for (unsigned c = 0; c < MAX_CPUS; ++c) power |= (uint32_t)b2l_core_has_power(&cores_io, c) << c;
+        after |= power;
+        const uint64_t before = mach_absolute_time();
+        b2l_cores_want(false);
+        const bool up = coresAre(0, 3000);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - before, &ns);
+        cores_slowest = ns > cores_slowest ? ns : cores_slowest;
+        if (!down || !up) {
+            __atomic_store_n(&cores_allowed, false, __ATOMIC_RELEASE);
+            b2l_diag_record("B2L CORES: they did not %s (down now: 0x%x): all eight stay\n", down ? "come back" : "go",
+                __atomic_load_n(&cores_gone, __ATOMIC_RELAXED));
+            return false;
+        }
+        IOSleep(500);
+    }
+    b2l_diag_record("B2L CORES: gone and back three times, back in %llu us at most; power while they were down: 0x%x%s\n",
+        cores_slowest / 1000, after, (after & ~B2L_CORES_DARK) != 0 ? " (NOT TAKEN AWAY: they only wait)" : "");
+    return true;
+}
+
 static void xcall_proof(void *arg)
 {
     /* XNU uses a non-NULL parameter as the xcall publication sentinel. */
@@ -104,6 +237,8 @@ class B2LCPU : public IOCPU {
     OSDeclareDefaultStructors(B2LCPU);
     const OSSymbol *cpuName = nullptr;
     unsigned cpuInitialized = 0;
+    bool startedBefore = false;
+    kern_return_t startAgain(unsigned, vm_offset_t);
 public:
     bool start(IOService *) APPLE_KEXT_OVERRIDE;
     void registerProcessor(void);
@@ -190,11 +325,21 @@ void B2LCPU::registerProcessor(void)
 void B2LCPU::initCPU(bool boot)
 {
     unsigned id = getCPUNumber();
-    if (!boot || id >= MAX_CPUS || (unsigned)cpu_number() != id)
+    if (id >= MAX_CPUS || (unsigned)cpu_number() != id || boot == startedBefore)
         panic("B2L CPU: unsupported resume or wrong startup CPU");
     uint64_t raw=__builtin_arm_rsr64("MPIDR_EL1"),midr=__builtin_arm_rsr64("MIDR_EL1");
     if(b2l_cpu_from_identity(raw,midr)!=(int)id || !b2l_cpu_midr_matches(id,midr))
         panic("B2L CPU: identity mismatch CPU%u MPIDR=0x%llx MIDR=0x%llx",id,raw,midr);
+    if (!boot) {
+        coresTell(id, false);
+        ml_broadcast_cpu_event(CPU_BOOTED, id);
+        b2l_send_self_ipi();
+        setCPUState(kIOCPUStateRunning);
+        __atomic_store_n(&cpuInitialized, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&cores_gone, ~(1u << id), __ATOMIC_ACQ_REL);
+        return;
+    }
+    startedBefore = true;
     startupContext("initCPU-enter", id, false);
     ml_broadcast_cpu_event(CPU_BOOTED, id);
     /* Secondary init runs at splsched with IRQs masked. Queue self-SGI
@@ -217,6 +362,7 @@ kern_return_t B2LCPU::startCPU(vm_offset_t start, vm_offset_t arg)
     /* Secondaries start with caches off. Publish every reset input explicitly to
      * PoC rather than relying on a coherent-IO flush wrapper being active. */
     unsigned target = getCPUNumber();
+    if (startedBefore) return startAgain(target, entry);
     if (!b2l_prepare_cpu_start(target))
         panic("B2L CPU: secondary reset data incomplete");
     if (!secondary_page || !b2l_secondary_template(secondary_page) ||
@@ -237,6 +383,33 @@ kern_return_t B2LCPU::startCPU(vm_offset_t start, vm_offset_t arg)
         result,secondary_page[B2L_SECONDARY_STAGE_WORD],b2l_smp_progress(target));
     /* XNU discards the startCPU return. Fail explicitly on real EL3 errors. */
     if (result != 0) panic("B2L CPU: CPU%u CPU_ON failed (%d)", target, result);
+    return KERN_SUCCESS;
+}
+
+/* One that XNU put down: the low entry stays as the first start left it, and nothing is said (this runs in the dark, often).
+ * XNU counts it gone a moment before the monitor has it: waited for, a little. One whose power does not go only waits inside
+ * the monitor, and comes back all the same. */
+kern_return_t B2LCPU::startAgain(unsigned target, vm_offset_t entry)
+{
+    uint64_t deadline;
+    nanoseconds_to_deadline(2 * NSEC_PER_MSEC, &deadline);
+    while (b2l_core_has_power(&cores_io, target)) {
+        if (mach_absolute_time() > deadline) {
+            __atomic_fetch_or(&cores_kept_power, 1u << target, __ATOMIC_RELAXED);
+            break;
+        }
+        IODelay(10);
+    }
+    if (secondary_page[B2L_SECONDARY_TARGET_WORD] != entry || !b2l_prepare_cpu_start(target))
+        panic("B2L CPU: CPU%u cannot start again", target);
+    int32_t result;
+    nanoseconds_to_deadline(100 * NSEC_PER_MSEC, &deadline);
+    /* -4 and -5: the monitor still has it on, or on its way */
+    while ((result = b2l_cpu_on((uint64_t)b2l_cpu_firmware_id(target), secondary_pa, 0)) == -4 || result == -5) {
+        if (mach_absolute_time() > deadline) break;
+        IODelay(100);
+    }
+    if (result != 0) panic("B2L CPU: CPU%u does not start again (%d)", target, result);
     return KERN_SUCCESS;
 }
 
@@ -355,7 +528,23 @@ void B2LCPU::finishStartup(void *, wait_result_t)
 }
 
 void B2LCPU::free(void) { OSSafeReleaseNULL(cpuName); IOCPU::free(); }
-void B2LCPU::quiesceCPU(void) { panic("B2L CPU: suspend is not implemented"); }
+/* On the processor that goes, on its interrupt stack with interrupts off, the scheduler done with it: no log, no lock that
+ * another one could hold. The monitor writes this processor's caches out itself. */
+void B2LCPU::quiesceCPU(void)
+{
+    const unsigned id = getCPUNumber();
+    if (id < B2L_CORES_FIRST || id >= MAX_CPUS || (unsigned)cpu_number() != id || !cores_pmu || !cores_groups)
+        panic("B2L CPU: suspend is not implemented");
+    __asm__ volatile("msr CNTV_CTL_EL0, xzr\n\tisb");
+    ml_broadcast_cpu_event(CPU_DOWN, id);
+    setCPUState(kIOCPUStateUninitalized);
+    __atomic_store_n(&cpuInitialized, 0, __ATOMIC_RELEASE);
+    coresTell(id, true);
+    __atomic_fetch_or(&cores_gone, 1u << id, __ATOMIC_ACQ_REL);
+    b2l_cpu_sleep_path();                       /* whoever waits for this one to be gone goes on */
+    const int32_t result = b2l_cpu_off();
+    panic("B2L CPU: the monitor does not take CPU%u's power (%d)", id, result);
+}
 void B2LCPU::haltCPU(void) { panic("B2L CPU: halt is not implemented"); }
 const OSSymbol *B2LCPU::getCPUName(void) { return cpuName; }
 #endif

@@ -46,12 +46,15 @@
 #include "b2l_mali_uapi.h"
 #include "b2l_ahead.h"
 #include "b2l_acpm.h"
+#include "b2l_cores.h"
 #include "b2l_rtc.h"
 #include "../../../bsd/dev/ssp/b2l_hub_supply.h"
 #include "B2LSurface.h"
 
 extern "C" void b2l_task_dump(const char *name);
 extern "C" void b2l_cpu_clock_measure(void);
+extern "C" void b2l_cores_want(bool less);            /* B2LCPU.cpp; nothing before its trial */
+extern "C" void b2l_bus_rests(void);
 extern "C" unsigned b2l_cpu_load_each(uint64_t *busy, uint64_t *idle, unsigned slots);
 
 /*
@@ -305,6 +308,9 @@ b2l_bo_va_page(uint64_t va)
  * at work, and nothing here knows when they are: 400. 0 leaves a clock where it is.
  */
 #define B2L_INT_STANDBY_KHZ    400000
+/* Round 149: and to 200 as stock, once the dark's measures come to it (b2l_dark.h). The storage's 400 was asked for at a time
+ * when it wrote all the time (docs/apfs-data-volume.md); what it still does then works at any of the table's rates. */
+#define B2L_INT_REST_KHZ       200000
 #define B2L_DISP_KHZ           640000
 #define B2L_DISP_STANDBY_KHZ   134000
 #define B2L_MIF_STANDBY_KHZ    421000          /* display off: the MIF table's lowest (421..2093 MHz; was 546) */
@@ -461,9 +467,11 @@ class B2LMali : public IOService {
 	enum { restInterconnect, restDisplay, restCount };
 	uint32_t restKHz[restCount];    /* round 148: the two clocks that rest with the display; the last asked for, 0 unknown */
 	bool restAsked[restCount];
+	volatile bool busLow;           /* round 149: the interconnect may go to its lower rate */
 	bool restClock(unsigned which, bool full);
 public:
 	void displayMemory(bool on);
+	void busRests();
 	void pmicPowerOffPrepare();
 	int hubSupply(int what, uint8_t *was, uint8_t *is);
 	int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read);
@@ -1616,6 +1624,7 @@ B2LMali::clusterBoost()
 	struct b2l_acpm_load standbyLoad = { 0, 0 };
 	struct b2l_acpm_load one[B2L_CPU_CLUSTERS] = {};
 	struct b2l_acpm_drawing drawing = {};
+	struct b2l_cores_rule cores = {};
 	unsigned bigStep = 0, told = 0;
 	int holding = 0;
 	bool measured = false, wasStandby = false, touched = false, blind = false;
@@ -1736,6 +1745,8 @@ B2LMali::clusterBoost()
 		}
 		/* Before the clusters: whoever draws or works waits for the memory too. displayMemory follows the panel. */
 		sleepMemory(drawing.on || standbyLoad.boosted);
+		/* Round 149 (b2l_cores.h): the four larger ones without power while there is nothing for them; back before the rates. */
+		b2l_cores_want(b2l_cores_step(&cores, standby && panelSleeps && !standbyLoad.boosted));
 		for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
 			uint32_t want = b2l_cpu_clusters[i].boot_khz;
 			if (standby) {
@@ -3768,6 +3779,7 @@ B2LMali::restClock(unsigned which, bool full)
 	uint32_t up = clocks[which].full, down = clocks[which].rest;
 	PE_parse_boot_argn(clocks[which].full_arg, &up, sizeof(up));
 	PE_parse_boot_argn(clocks[which].rest_arg, &down, sizeof(down));
+	down = which == restInterconnect && busLow && down > B2L_INT_REST_KHZ ? B2L_INT_REST_KHZ : down;
 	const uint32_t want = full ? up : down;
 	if (!acpmReady || up == 0 || down == 0 || want == restKHz[which] || (full && restKHz[which] == 0 && !restAsked[which])) {
 		return true;            /* (the last: never brought down, so where the start left it) */
@@ -3777,6 +3789,26 @@ B2LMali::restClock(unsigned which, bool full)
 	    b2l_acpm_set_rate(&acpm, &acpmDvfs, clocks[which].domain, want);
 	restKHz[which] = answered ? want : 0;
 	return answered;
+}
+
+/* Round 149: from the dark's measures; at once when the interconnect is at its first resting rate, else from the next rest. */
+void
+B2LMali::busRests()
+{
+	busLow = true;
+	lockRuntime();
+	const bool now = panelSleeps && restKHz[restInterconnect] == B2L_INT_STANDBY_KHZ, answered = now && restClock(restInterconnect, false);
+	IOLockUnlock(runtimeLock);
+	b2l_diag_record("B2L ACPM: the interconnect rests at %u kHz from now on%s\n", B2L_INT_REST_KHZ, !now ? "" : answered ? ", now too" : ", no answer now");
+}
+
+extern "C" void
+b2l_bus_rests(void)
+{
+	B2LMali *mali = gB2LMaliPresent;
+	if (mali != NULL) {
+		mali->busRests();
+	}
 }
 
 /*
@@ -3806,6 +3838,9 @@ B2LMali::displayMemory(bool on)
 	uint32_t want = on ? (uint32_t)mif : B2L_MIF_STANDBY_KHZ;
 	if (runtimeLock == NULL) {
 		return;         /* before start() finished: ACPM is not up either */
+	}
+	if (on) {
+		b2l_cores_want(false);          /* round 149: they are back by the time the panel is on */
 	}
 	lockRuntime();
 	memoryFullKHz = (uint32_t)mif;

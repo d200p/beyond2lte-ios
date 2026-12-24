@@ -63,7 +63,7 @@ int main(void){
    q.int_ok=(uint8_t)c0;q.details00=(uint8_t)c1;q.details01=(uint8_t)c2;const struct b2l_battery_state x=run(q);
    q.int_ok=(uint8_t)seen;q.details00=(uint8_t)(seen>>8);q.details01=(uint8_t)(seen>>16);const struct b2l_battery_state y=run(q);
    assert(x.external==y.external&&x.charging==y.charging&&x.full==y.full);}
-  const uint8_t none[3]={0x9f,0x80,0x78},in[3]={0xdf,0xe0,0x71};assert(b2l_chg_seen(none)!=b2l_chg_seen(in));  /* boot 157's bytes without a cable; with one */
+  const uint8_t none[3]={0x9f,0x80,0x78},in[3]={0xdf,0xe0,0x71};assert(b2l_chg_seen(none)!=b2l_chg_seen(in));assert(!b2l_chg_socket(none)&&b2l_chg_socket(in));  /* boot 157's bytes without a cable; with one */
  }
  /* Clamps and plausibility. */
  r.repsoc=0x64FF;s=run(r);assert(s.percent==100&&s.valid);

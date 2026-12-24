@@ -74,3 +74,57 @@ boots 33 to 35); the processors' deep idle; the whole Wi-Fi chip's sleep; the fl
 
 What starts the same program for ever is named too: `B2L RESPAWN` (`b2l_respawn.h`) has the job's label and arguments at the fifth
 start and at each doubling. With the label a job can be told to stay off by launchd's own list.
+
+## Boot 157: three and a half hours, nearly all in the dark
+
+Build 142, no charger, display off, stretches of 520 to 1801 s: 318, 319, 335, 338, 339, 340, 347, 349 and **383 mA** (boot 156: 383).
+The processors were busy 3 to 5 %. With the display on: 814 to 1389 mA. A full battery is 2070 to 2090 mAh by its gauge, of the 3273
+it had when new, so 340 mA empties it in about six hours. Switching nine blocks off and resting two clocks gave some 40 mA; the floor
+is somewhere else. Three things were found:
+
+1. The storage was written without end: 230 to 290 MB every five to ten seconds, some 400 GB in that boot. Solved in round 149
+   (docs/apfs-data-volume.md). It kept the storage, the interconnect and one processor from resting.
+2. The USB link was started again 425 times with nothing in the socket.
+3. The rest is what neither kernel below leaves on.
+
+## How the stock kernel rests, and how Apple's does (read before round 149's changes)
+
+| | the stock phone's kernel | Apple's kernel on an iPhone | this port until round 149 |
+|---|---|---|---|
+| a core with nothing to do | waits; after 2 to 3.5 ms it is switched off through the monitor | waits; the core switches itself off | waits, power on |
+| clusters | the big one off when both of its cores idle for 10 ms | the performance controller takes cores and clusters out of use | all on |
+| all idle, display off | after 10 ms: the memory at rest, most blocks without power ("SICD") | the same by its power controller | - |
+| nothing to do for longer | suspend: memory refreshes itself, everything else off; woken by the clock, keys, modem, Wi-Fi | "system idle sleep": the whole system suspends; short dark wakes for alarms and the network | forbidden (`sleep-disabled`): always awake |
+| clocks nobody uses | about 110 registers written at start let each unit stop its own clock | by the hardware | as the boot chain left them |
+| USB without a cable | its analogue part off | off | on, started again twice a minute |
+| storage | link asleep (hibern8) | the same | link up |
+| interconnect | 200 MHz | - | 400 MHz |
+
+The large one is the suspend: every driver here would have to put its device away and bring it back. It is a piece of work of its own
+and not in this round. The other rows are.
+
+## Round 149: four measures, one after the other
+
+They do not all come at once: `b2l_dark.h` waits until the display has been off without a charger for 80 s, takes six readings of the
+current (two minutes), and then puts the next measure in, from four minutes after the start. So one boot of twenty minutes in the dark
+says what each is worth:
+
+    B2L REST: in the dark, 1 of 4 measures in (the last: the USB at rest without a cable): 312 mA on average over 120 s (...); the stretch before 338
+
+Each stays in force from then on, with the display on too where it applies.
+
+- **The USB at rest without a cable** (`b2l_usb_gadget.c`, the charger's chip says when there is one, `b2l_battery_cable`): the
+  controller stopped, its analogue part asleep and isolated; a cable brings it back within a second. `b2l_usb_rest=0`.
+- **The clocks that stop by themselves** (`b2l_clock_gates.h`): what the stock kernel writes at start for the blocks this port uses.
+  Audio, the storage's own gate and the droop protection are left as they are. `b2l_gates=0`.
+- **The interconnect at 200 MHz** in the dark (`B2L_INT_REST_KHZ`), back up with the memory for work. `b2l_bus_rest=0`.
+- **The four larger processors down** (`b2l_cores.h`, `B2LCPU.cpp`, patch 0097): by the way Apple's kernel has for it
+  (`sched_perfcontrol_update_powered_cores`: threads and timers move off, the processor says good-bye, and starts again like at boot),
+  with the stock kernel's words to the power controller and the monitor's CPU_OFF. After five seconds with nothing to do (longer when
+  they were hardly gone), back at once for work and before the panel wakes. A trial of three times comes first. `b2l_cores=0`.
+
+The first, second and fourth have a mark on the disk (`/usr/local/lib/.b2l-usb-rest`, `-clock-gates`, `-cores-down`): a start that stops
+within the trial counts, and after two the measure is left out until another build.
+
+Left: the suspend; the small cores' own switching off; the storage's hibern8; the Wi-Fi link's; the blocks isppre, mfc, vts, aud and the
+display's in the dark. `seputil --daemonize-reseed` (com.apple.prngseedd) is still started every ten seconds.

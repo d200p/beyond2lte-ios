@@ -32,6 +32,8 @@
 #include "b2l_thermistor.h"
 #include "b2l_domains.h"
 #include "b2l_blocks_off.h"
+#include "b2l_clock_gates.h"
+#include "b2l_dark.h"
 #include "b2l_soc.h"
 
 #define B2L_BAT_HSI2C        0x15D60000ull
@@ -48,6 +50,13 @@
 #define B2L_BLOCKS_AFTER_US  150000000ull       /* round 148: after the start, whose own marks are done by then */
 #define B2L_BLOCKS_TRIAL_MS  60000
 #define B2L_BLOCKS_MARK_PATH "/usr/local/lib/.b2l-blocks-off"
+/* Round 149, what is less in the dark (b2l_dark.h): from here on, when the blocks above are off and their trial is over */
+#define B2L_DARK_AFTER_US    240000000ull
+#define B2L_DARK_TRIAL_MS    30000
+#define B2L_USB_REST_MARK_PATH "/usr/local/lib/.b2l-usb-rest"
+#define B2L_GATES_MARK_PATH  "/usr/local/lib/.b2l-clock-gates"
+#define B2L_CORES_MARK_PATH  "/usr/local/lib/.b2l-cores-down"
+#define B2L_CABLE_FRESH_US   15000000ull        /* what the charger said longer ago than this is not known any more */
 
 /* The power source powerd matches by class name (IOServiceMatching). */
 class AppleSmartBattery : public IOPMPowerSource {
@@ -301,6 +310,14 @@ class B2LBattery : public IOService {
 	uint32_t chargerSeen;                   /* round 149: b2l_chg_seen() of the last whole reading */
 	uint64_t sampledUS;                     /* when that was; 0: none yet */
 	unsigned chargerLines;
+	struct b2l_dark dark;                   /* round 149: one measure after the other */
+	int32_t darkBefore;                     /* the mean of the stretch before, 0: none */
+	volatile bool darkDone;                 /* darkMain put the next one in force, or found that it is not to be */
+	volatile unsigned darkRefused;          /* a bit for each that is not */
+	unsigned darkNext;
+	void darkStep(const struct b2l_battery_state *s);
+	static void darkMain(void *owner, wait_result_t result);
+	void seeCharger(const uint8_t c[3]);
 	uint32_t poweredSaid[2];                /* with the display on, off: what was said last, and 1 << 31 */
 	unsigned poweredLines;
 	uint64_t periodBusy, periodIdle;
@@ -612,6 +629,10 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" void b2l_try_end(const char *path);
+extern "C" int b2l_dark_drew_lately(void);              /* B2LMali.cpp */
+extern "C" void b2l_bus_rests(void);
+extern "C" bool b2l_cores_trial(void);                  /* B2LCPU.cpp */
+extern "C" void b2l_usb_rest_allow(void);               /* bsd/dev/b2l_usb_gadget.c */
 
 /* Round 148 (b2l_blocks_off.h): the blocks that nothing here uses, off for the rest of the boot. */
 static uint32_t
@@ -679,6 +700,145 @@ blocksOffMain(void *pmu, wait_result_t result __unused)
 	thread_terminate(current_thread());
 }
 
+/*
+ * Round 149: whether something is in the USB socket, for the USB's own rest (bsd/dev/b2l_usb_gadget.c), from the charger's
+ * bytes: its input has a voltage, whatever it thinks of it. 1, 0, or -1 while the charger has not been heard for a while.
+ */
+static volatile uint64_t gB2LChargerAtUS;
+static volatile bool gB2LSocketHasVolts;
+
+void
+B2LBattery::seeCharger(const uint8_t c[3])
+{
+	gB2LSocketHasVolts = b2l_chg_socket(c);
+	__atomic_store_n(&gB2LChargerAtUS, uptimeUS(), __ATOMIC_RELEASE);
+}
+
+extern "C" int b2l_battery_cable(void);
+extern "C" int
+b2l_battery_cable(void)
+{
+	uint64_t ns = 0;
+	const uint64_t at = __atomic_load_n(&gB2LChargerAtUS, __ATOMIC_ACQUIRE);
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return at == 0 || ns / 1000 - at > B2L_CABLE_FRESH_US ? -1 : gB2LSocketHasVolts;
+}
+
+/* The registers of b2l_clock_gates.h, each page mapped the first time it is met and kept. */
+static uint32_t *
+gatePlace(uint32_t at)
+{
+	static struct { uint32_t page; vm_offset_t va; } maps[80];
+	const uint32_t page = at & ~0x3fffu;
+	unsigned i = 0;
+
+	while (i < sizeof(maps) / sizeof(maps[0]) && maps[i].va != 0 && maps[i].page != page) {
+		i++;
+	}
+	if (i == sizeof(maps) / sizeof(maps[0])) {
+		panic("B2L REST: more pages than thought");
+	}
+	if (maps[i].va == 0) {
+		maps[i].page = page;
+		maps[i].va = ml_io_map(page, 0x4000);
+	}
+	return (uint32_t *)(maps[i].va + (at - page));
+}
+
+static uint32_t
+gateRead(void *ctx __unused, uint32_t at)
+{
+	return *(volatile uint32_t *)gatePlace(at);
+}
+
+static void
+gateWrite(void *ctx __unused, uint32_t at, uint32_t value)
+{
+	*(volatile uint32_t *)gatePlace(at) = value;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static const char *const darkNames[B2L_DARK_MEASURES] = { "the USB at rest without a cable", "the clocks that stop by themselves",
+	"the interconnect at 200 MHz", "the four larger processors down" };
+
+/* On a thread of its own: the marks are written to the disk, and the processors take their time. */
+void
+B2LBattery::darkMain(void *owner, wait_result_t result __unused)
+{
+	static const struct { const char *arg, *mark; } of[B2L_DARK_MEASURES] = {
+		{ "b2l_usb_rest", B2L_USB_REST_MARK_PATH }, { "b2l_gates", B2L_GATES_MARK_PATH }, { "b2l_bus_rest", NULL },
+		{ "b2l_cores", B2L_CORES_MARK_PATH } };
+	B2LBattery *const self = (B2LBattery *)owner;
+	const unsigned m = self->darkNext;
+	int wanted = 1;
+	bool done = false;
+
+	PE_parse_boot_argn(of[m].arg, &wanted, sizeof(wanted));
+	if (!wanted) {
+		b2l_diag_record("B2L REST: %s: left out (%s=0)\n", darkNames[m], of[m].arg);
+	} else if (m == B2L_DARK_USB && b2l_try_begin(B2L_USB_REST_MARK_PATH)) {
+		b2l_usb_rest_allow();
+		IOSleep(B2L_DARK_TRIAL_MS);
+		b2l_try_end(B2L_USB_REST_MARK_PATH);
+		done = true;
+	} else if (m == B2L_DARK_GATES && b2l_try_begin(B2L_GATES_MARK_PATH)) {
+		const struct b2l_gates_io io = { NULL, gateRead, gateWrite };
+		const uint32_t on = b2l_domains_read((const volatile uint8_t *)self->pmu);
+		char awake[128];
+		const unsigned units = b2l_clock_units_awake(&io, on, awake, sizeof(awake));
+		b2l_diag_record("B2L REST: %u clock units do not stop by themselves:%s\n", units, awake);
+		const struct b2l_gates_end end = b2l_gates_apply(&io, on);
+		b2l_diag_record("B2L REST: of %u gates %u were as wanted, %u are now, %u did not take it (the first at 0x%x), %u in blocks "
+		    "without power\n", B2L_GATES_COUNT, end.had, end.set, end.refused, end.first_refused, end.dark);
+		IOSleep(B2L_DARK_TRIAL_MS);
+		b2l_try_end(B2L_GATES_MARK_PATH);
+		done = true;
+	} else if (m == B2L_DARK_BUS) {
+		b2l_bus_rests();
+		done = true;
+	} else if (m == B2L_DARK_CORES && b2l_try_begin(B2L_CORES_MARK_PATH)) {
+		done = b2l_cores_trial();
+		b2l_try_end(B2L_CORES_MARK_PATH);
+	} else {
+		b2l_diag_record("B2L REST: %s: left out: TWO TRIES NEVER ENDED (%s); another build tries again\n", darkNames[m], of[m].mark);
+	}
+	if (!done) {
+		self->darkRefused |= 1u << m;
+	}
+	__atomic_store_n(&self->darkDone, true, __ATOMIC_RELEASE);
+	thread_terminate(current_thread());
+}
+
+/* A reading of the battery, every 20 s. */
+void
+B2LBattery::darkStep(const struct b2l_battery_state *s)
+{
+	struct b2l_dark_said said;
+
+	if (__atomic_load_n(&darkDone, __ATOMIC_ACQUIRE)) {
+		darkDone = false;
+		b2l_dark_done(&dark);
+	}
+	if (pmu == NULL || uptimeUS() < B2L_DARK_AFTER_US ||
+	    !b2l_dark_feed(&dark, b2l_fb_display_is_off() && !b2l_dark_drew_lately() && !s->external, s->avg_milliamps, &said)) {
+		return;
+	}
+	const char *const last = said.in_force == 0 ? "nothing yet" : darkNames[said.in_force - 1];
+	const bool refused = said.in_force != 0 && (darkRefused >> (said.in_force - 1) & 1u) != 0;
+	b2l_diag_record("B2L REST: in the dark, %u of %u measures in (the last: %s%s): %d mA on average over %u s (%d to %d); the "
+	    "stretch before %d\n", said.in_force, B2L_DARK_MEASURES, last, refused ? ", LEFT OUT" : "", said.mean, B2L_DARK_READINGS * 20,
+	    said.lowest, said.highest, darkBefore);
+	darkBefore = said.mean;
+	if (said.next) {
+		thread_t thread;
+		darkNext = said.in_force;
+		if (kernel_thread_start(darkMain, this, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+	}
+}
+
 /* The last plausible battery temperature, for B2LTorch's heat guard. */
 static volatile int gB2LBatteryTempCenti;
 static volatile bool gB2LBatteryTempValid;
@@ -702,6 +862,7 @@ B2LBattery::sample()
 			raw.charger_ok = true;
 			raw.int_ok = c[0]; raw.details00 = c[1]; raw.details01 = c[2];
 			chargerSeen = b2l_chg_seen(c);
+			seeCharger(c);
 			if (keepAlive) chargerKeepAlive(c[0], c[2]);
 		}
 	}
@@ -789,6 +950,7 @@ B2LBattery::sample()
 				    period.off ? "off" : "on", s.avg_milliamps, have, lack);
 			}
 		}
+		darkStep(&s);
 		if (period.samples == 1) {
 			periodBusy = busy;
 			periodIdle = idle;
@@ -821,7 +983,11 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 	const uint64_t now = uptimeUS(), since = now - s->sampledUS;
 	bool whole = s->sampledUS == 0 || since >= B2L_BAT_POLL_MS * 1000ull;
 	uint8_t c[3];
-	if (!whole && s->readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3) && b2l_chg_seen(c) != s->chargerSeen) {
+	const bool heard = !whole && s->readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3);
+	if (heard) {
+		s->seeCharger(c);
+	}
+	if (heard && b2l_chg_seen(c) != s->chargerSeen) {
 		whole = true;
 		if (s->chargerLines++ < 60) {
 			b2l_diag_record("B2L BATTERY: the charger's state changed (0x%x, now 0x%x): iOS is told now, not %u s later\n",

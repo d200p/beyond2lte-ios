@@ -1,0 +1,48 @@
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -954,6 +954,13 @@
+ 
+ #endif /* USE_APPLEARMSMP */
+ 
++#if defined(B2L)
++	/* Round 149: the four larger ones go down in the dark (iokit/Kernel/arm/b2l_cores.h). Nothing asks for it before their trial. */
++	if (cpu_id >= 4 && cpu_id < 8) {
++		return true;
++	}
++#endif
++
+ 	return false;
+ }
+ 
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -338,7 +338,11 @@
+ 	kptimer_stop_curcpu();
+ #endif /* KPERF */
+ 
++#if !defined(B2L)
++	/* (Round 149: the monitor writes this processor's caches out before it takes the power, as its interface asks of it.
++	 * Not by set and way from here: the caches are not of the shape Apple's loop is built for.) */
+ 	CleanPoC_Dcache();
++#endif
+ 
+ #if USE_APPLEARMSMP
+ 	if (ml_is_quiescing()) {
+@@ -361,6 +365,17 @@
+ #endif
+ 	/*NOTREACHED*/
+ }
++
++#if defined(B2L)
++/* Round 149, from B2LCPU::quiesceCPU: cpu_exit_wait() on another processor goes on from here. Nothing of this processor's may
++ * be needed any more but the call to the monitor that follows. */
++void
++b2l_cpu_sleep_path(void)
++{
++	getCpuDatap()->cpu_sleep_token = ARM_CPU_ON_SLEEP_PATH;
++	__builtin_arm_dsb(DSB_ISH);
++}
++#endif
+ 
+ /*
+  *	Routine:	cpu_interrupt_is_pending

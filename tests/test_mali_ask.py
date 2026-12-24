@@ -30,7 +30,7 @@ SRC = r'''
 #include <cstring>
 #include "b2l_mali_ask.h"
 ''' + "".join(define(n) for n in ("B2L_GPU_UNGUARDED_KHZ", "B2L_GPU_HOT_C", "B2L_GPU_COOL_C", "B2L_GPU_TEMP_EVERY_NS", "B2L_GPU_STATS_EVERY", "B2L_MIF_KHZ", "B2L_INT_KHZ",
-    "B2L_INT_STANDBY_KHZ", "B2L_DISP_KHZ", "B2L_DISP_STANDBY_KHZ", "B2L_MIF_STANDBY_KHZ", "B2L_MIF_STANDBY_DEFAULT")) + r'''
+    "B2L_INT_STANDBY_KHZ", "B2L_INT_REST_KHZ", "B2L_DISP_KHZ", "B2L_DISP_STANDBY_KHZ", "B2L_MIF_STANDBY_KHZ", "B2L_MIF_STANDBY_DEFAULT")) + r'''
 enum { B2L_TMU_BIG, B2L_TMU_MID, B2L_TMU_LITTLE, B2L_TMU_G3D, B2L_TMU_ISP, B2L_TMU_COUNT };
 enum { B2L_DVFS_MIF = 0, B2L_DVFS_INT = 1, B2L_DVFS_DISP = 6, B2L_DVFS_G3D = 10 };
 typedef int *IOLock;
@@ -42,17 +42,18 @@ static uint64_t t = 1000 * SECOND; static bool answers = true, sensors = true; s
 static int b2l_acpm_set_rate(const int *, int *, uint32_t domain, uint32_t khz) { asked++; if (answers) { rate = domains[domain] = khz; order[ordered++ % 64] = domain; } else { t += SECOND / 20; } return answers; }
 static int b2l_acpm_read_temp(const int *, int *, uint32_t) { looked++; if (!sensors) { t += SECOND / 20; return -1; } return heat; }
 static void b2l_diag_record(const char *, ...) {}
+static unsigned coresBack; static void b2l_cores_want(bool less) { assert(!less); coresBack++; }
 struct B2LMali {
 	bool acpmReady = true, tmuReady = true, thermalHold = false, gpuBlind = false; int acpm = 0, acpmDvfs = 0, acpmTmu = 0;
 	struct b2l_ask clockAsk = {}, sensorAsk = {}; uint32_t gpuBaseKHz = 260000, gpuBoostKHz = 572000, gpuRateKHz = 260000, temperatureReads = 0;
 	uint64_t lastTemperatureNS = 0, cleanNS = 0;
 	static uint64_t nowNS() { return t; }
 	volatile uint32_t mifKHz = 2093000; volatile bool panelSleeps = false; uint32_t memoryFullKHz = 0; struct b2l_ask memoryAsk = {}; int lock = 0; IOLock runtimeLock = &lock; void lockRuntime() {}
-	enum { restInterconnect, restDisplay, restCount }; uint32_t restKHz[restCount] = {}; bool restAsked[restCount] = {};
-	bool restClock(unsigned which, bool full); void displayMemory(bool on); void sleepMemory(bool busy);
+	enum { restInterconnect, restDisplay, restCount }; uint32_t restKHz[restCount] = {}; bool restAsked[restCount] = {}; volatile bool busLow = false;
+	bool restClock(unsigned which, bool full); void displayMemory(bool on); void sleepMemory(bool busy); void busRests();
 	bool setRate(uint32_t domain, uint32_t khz); void gpuClock(bool busy); void checkTemperature(); void readTemperatures(int *temperatures);
 };
-''' + function("setRate", "bool") + function("gpuClock", "void") + function("checkTemperature", "void") + function("readTemperatures", "void") + function("restClock", "bool") + memory + function("sleepMemory", "void") + r'''
+''' + function("setRate", "bool") + function("gpuClock", "void") + function("checkTemperature", "void") + function("readTemperatures", "void") + function("restClock", "bool") + memory + function("busRests", "void") + function("sleepMemory", "void") + r'''
 /* round 148: the three clocks that rest with the display */
 static void rests()
 {
@@ -75,6 +76,12 @@ static void rests()
 	/* one of them left alone, by argument */
 	arg_int_standby = 0; m.displayMemory(false); assert(domains[1] == 534000 && domains[6] == 134000 && domains[0] == 421000);
 	m.displayMemory(true); arg_int_standby = -1; m.acpmReady = false; ordered = 0; m.displayMemory(false); assert(ordered == 0);
+	/* round 149: 200 MHz once the dark's measures come to it: at once in the dark, and never with the panel on */
+	B2LMali n; domains[1] = 534000; domains[0] = 2093000; ordered = 0; coresBack = 0;
+	n.busRests(); assert(ordered == 0 && domains[1] == 534000);
+	n.displayMemory(false); assert(domains[1] == 200000); n.displayMemory(true); assert(domains[1] == 534000 && coresBack == 1);
+	n.busLow = false; n.displayMemory(false); assert(domains[1] == 400000); n.busRests(); assert(domains[1] == 200000);
+	n.sleepMemory(true); assert(domains[1] == 534000 && domains[0] == 2093000); n.sleepMemory(false); assert(domains[1] == 200000);
 	asked = 0; rate = 0;
 }
 ''' + r'''

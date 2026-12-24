@@ -130,7 +130,10 @@ int kernel_sysctlbyname(const char *n, void *o, size_t *ol, void *w, size_t wl)
 
 /* the hardware: the blocks' registers, and what writing some of them does */
 static uint32_t pmu_r[0x3000 / 4], cmu_r[0x4000 / 4], con_r[0x1000 / 4], dwc_r[0x10000 / 4];
-static bool allow_dwc, allow_con, stuck_reset;
+static bool allow_dwc, allow_con, stuck_reset, phy_first;
+static int socket = -1;                 /* what the charger's chip says of it: b2l_battery_cable() */
+int b2l_battery_cable(void);
+int b2l_battery_cable(void) { return socket; }
 static unsigned touched_dwc, writes;
 static uint8_t *dma_mem;
 static struct { bool on; uint64_t trb; } ep[6];
@@ -162,6 +165,8 @@ vm_offset_t ml_io_map_unmappable(vm_offset_t pa, vm_size_t size, unsigned flags)
 
 static void check_block(vm_offset_t b)
 {
+	/* round 149: the controller's clock is the PHY's: with the PHY off the phone would stop here */
+	if (b == (vm_offset_t)dwc_r && phy_first) { assert((pmu_r[0x72c / 4] & 1) && !(con_r[0x5c / 4] >> 24 & 1) && !(con_r[0x50 / 4] & 3)); }
 	if (b == (vm_offset_t)dwc_r) { assert(allow_dwc); touched_dwc++; }
 	if (b == (vm_offset_t)con_r) assert(allow_con);
 }
@@ -569,6 +574,49 @@ int main(void)
 	type("uptime\r");
 	take_all();
 	assert(!strstr(taken, "aaaa") && strstr(taken, "> uptime"));
+
+	/* round 149: nothing in the socket */
+	socket = 0;
+	restart_everything(5);
+	pass(20 * 1000);
+	assert(!resting && n_rests == 0 && phy_first == false);         /* not before it is allowed */
+	b2l_usb_rest_allow();
+	phy_first = true;
+	pass(REST_AFTER_MS + 200);
+	assert(resting && n_rests == 1 && !(dwc_r[0xc704 / 4] >> 31) && !(pmu_r[0x72c / 4] & 1) && (con_r[0x5c / 4] >> 24 & 1) && said("nothing in the socket"));
+	const uint64_t still = n_restarts, lines_before = text_end;
+	const unsigned wrote = writes, touched = touched_dwc;
+	pass(3600 * 1000);
+	assert(n_restarts == still && writes == wrote && touched_dwc == touched && text_end == lines_before);   /* an hour: nothing */
+	socket = 1;                             /* the cable: up within a second, and a PC finds it */
+	pass(REST_LOOK_MS + 200);
+	assert(!resting && n_restarts == still + 1 && (dwc_r[0xc704 / 4] >> 31) && said("a cable is there"));
+	pc_ev = 0;
+	enumerate();
+	lines(1);
+	taken_n = 0;
+	type("uptime\r");
+	take_all();
+	assert(strstr(taken, "B2L USB: up "));
+	/* a PC that talks while the charger says there is nothing (a port with little voltage): left alone */
+	frames = true; socket = 0;
+	pass(60 * 1000);
+	assert(!resting && n_restarts == still + 1);
+	/* out for a moment only: not off */
+	frames = false;
+	pass(REST_AFTER_MS - 1500); socket = 1; pass(2000); socket = 0; pass(REST_AFTER_MS - 1500);
+	assert(!resting);
+	pass(3000);
+	assert(resting && n_rests == 2);
+	/* the charger not heard any more: as before round 149, on and looking for a PC */
+	socket = -1;
+	pass(REST_LOOK_MS + 200);
+	assert(!resting && (dwc_r[0xc704 / 4] >> 31));
+	/* a reset that does not end does not leave it neither here nor there */
+	socket = 0; pass(REST_AFTER_MS + 200); assert(resting);
+	stuck_reset = true; socket = 1; pass(3000); assert(!resting && !(dwc_r[0xc704 / 4] >> 31));
+	stuck_reset = false; pass(40 * 1000); assert(dwc_r[0xc704 / 4] >> 31);
+	phy_first = false;
 	puts("usb gadget: ok");
 	return 0;
 }

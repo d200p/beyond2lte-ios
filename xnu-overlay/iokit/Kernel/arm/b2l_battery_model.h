@@ -93,6 +93,14 @@ b2l_chg_seen(const uint8_t c[3])
     return (c[0] & 0x60u) | (uint32_t)(c[1] & 0x78u) << 8 | (uint32_t)(c[2] & 0x0Fu) << 16;
 }
 
+/* Round 149, of the same bytes: the socket has a voltage, whether the charger likes it (INT_OK bit 6) or not (DETAILS_00
+ * bits 6:5, 0: none at all). A wireless pad does not count: nothing is in the socket then. */
+static inline bool
+b2l_chg_socket(const uint8_t c[3])
+{
+    return (c[0] & 0x40u) != 0 || (c[1] & 0x60u) != 0;
+}
+
 struct b2l_battery_raw {
     uint16_t repcap, repsoc, vcell, fullcaprep, designcap, cycles, tte, ttf;
     int16_t current, avgcurrent, temp;
