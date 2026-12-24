@@ -23,6 +23,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 #include <libkern/OSAtomic.h>
@@ -30,6 +31,7 @@
 #include "b2l_battery_model.h"
 #include "b2l_thermistor.h"
 #include "b2l_domains.h"
+#include "b2l_blocks_off.h"
 #include "b2l_soc.h"
 
 #define B2L_BAT_HSI2C        0x15D60000ull
@@ -43,6 +45,9 @@
 #define B2L_BAT_POLL_MS      20000
 #define B2L_BAT_THERM_AFTER_US  90000000ull     /* round 136: the converter is first read a minute and a half in */
 #define B2L_BAT_THERM_LINES  150
+#define B2L_BLOCKS_AFTER_US  150000000ull       /* round 148: after the start, whose own marks are done by then */
+#define B2L_BLOCKS_TRIAL_MS  60000
+#define B2L_BLOCKS_MARK_PATH "/usr/local/lib/.b2l-blocks-off"
 
 /* The power source powerd matches by class name (IOServiceMatching). */
 class AppleSmartBattery : public IOPMPowerSource {
@@ -291,7 +296,8 @@ class B2LBattery : public IOService {
 	int thermLast, thermSaidCenti;
 	/* Round 136: what the phone draws in each stretch of display on or off. */
 	struct b2l_power_period period;
-	volatile uint8_t *pmu;                  /* round 147: which blocks have power, only read */
+	volatile uint8_t *pmu;                  /* round 147: which blocks have power, only read here */
+	bool blocksAsked;                       /* round 148: blocksOffMain was started */
 	uint32_t poweredSaid[2];                /* with the display on, off: what was said last, and 1 << 31 */
 	unsigned poweredLines;
 	uint64_t periodBusy, periodIdle;
@@ -601,6 +607,74 @@ B2LBattery::thermistor(struct b2l_battery_state *s)
 extern "C" int b2l_fb_display_is_off(void);
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
+extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
+extern "C" void b2l_try_end(const char *path);
+
+/* Round 148 (b2l_blocks_off.h): the blocks that nothing here uses, off for the rest of the boot. */
+static uint32_t
+blocksRead(void *pmu, uint32_t offset)
+{
+	return *(volatile uint32_t *)((uintptr_t)pmu + offset);
+}
+
+static void
+blocksWrite(void *pmu, uint32_t offset, uint32_t value)
+{
+	*(volatile uint32_t *)((uintptr_t)pmu + offset) = value;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* The secure monitor's call, as b2l_camera.c's. Said before it: should the phone stop, the last line names the block. */
+static uint32_t
+blocksMonitor(void *ctx __unused, bool on, const struct b2l_block *block)
+{
+	register uint64_t x0 __asm__("x0") = 0x82000410u;
+	register uint64_t x1 __asm__("x1") = on;
+	register uint64_t x2 __asm__("x2") = block->monitor;
+	register uint64_t x3 __asm__("x3") = 2;
+
+	for (unsigned i = 0; i < B2L_DOMAINS_COUNT; i++) {
+		if (b2l_domains[i].at == block->at) {
+			b2l_diag_record("B2L BLOCKS: %s %s\n", b2l_domains[i].name, on ? "on again" : "off");
+		}
+	}
+	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+	    "x13", "x14", "x15", "x16", "x17", "memory");
+	return (uint32_t)x0;
+}
+
+static void
+blocksDelay(void *ctx __unused, uint32_t us)
+{
+	IODelay(us);
+}
+
+static void
+blocksOffMain(void *pmu, wait_result_t result __unused)
+{
+	static const char *const ends[] = { "all went", "all were off", "the monitor said no to the last one", "the last one did not go off and is on again",
+		"THE LAST ONE IS NEITHER ON NOR OFF" };
+	const struct b2l_blocks_io io = { pmu, blocksRead, blocksWrite, blocksMonitor, blocksDelay };
+	int wanted = 1;
+
+	PE_parse_boot_argn("b2l_blocks_off", &wanted, sizeof(wanted));
+	if (!wanted) {
+		b2l_diag_record("B2L BLOCKS: left as found (b2l_blocks_off=0)\n");
+	} else if (!b2l_try_begin(B2L_BLOCKS_MARK_PATH)) {
+		b2l_diag_record("B2L BLOCKS: left as found: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_BLOCKS_MARK_PATH);
+	} else {
+		enum b2l_block_end last;
+		unsigned left = 0;
+		char names[128];
+		b2l_domains_names(b2l_blocks_off_all(&io, &last, &left), names, sizeof(names));
+		b2l_diag_record("B2L BLOCKS: without power now:%s; %s, %u not tried\n", names, ends[last], left);
+		IOSleep(B2L_BLOCKS_TRIAL_MS);
+		b2l_try_end(B2L_BLOCKS_MARK_PATH);
+		b2l_domains_names(~b2l_domains_read((const volatile uint8_t *)pmu), names, sizeof(names));
+		b2l_diag_record("B2L BLOCKS: a minute later without power:%s\n", names);
+	}
+	thread_terminate(current_thread());
+}
 
 /* The last plausible battery temperature, for B2LTorch's heat guard. */
 static volatile int gB2LBatteryTempCenti;
@@ -688,11 +762,18 @@ B2LBattery::sample()
 			    done.external ? "a charger was attached" : "no charger", ticks != 0 ? (unsigned)(((busy - periodBusy) * 100) / ticks) : 0,
 			    t / 100, (t < 0 ? -t : t) % 100, thermWatch.trusted ? "" : " by the gauge's old register");
 		}
+		if (pmu == NULL) {
+			pmu = (volatile uint8_t *)ml_io_map(B2L_SOC_PMU_PA, B2L_DOMAINS_BYTES);
+		}
+		if (pmu != NULL && !blocksAsked && uptimeUS() >= B2L_BLOCKS_AFTER_US) {
+			thread_t thread;
+			blocksAsked = true;             /* (a thread of its own: the mark is written to the disk) */
+			if (kernel_thread_start(blocksOffMain, (void *)(uintptr_t)pmu, &thread) == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			}
+		}
 		/* Round 147: a minute into a stretch, when what follows the change of display is over, and only when it is news. */
 		if (period.samples == 4 && poweredLines < 40) {
-			if (pmu == NULL) {
-				pmu = (volatile uint8_t *)ml_io_map(B2L_SOC_PMU_PA, B2L_DOMAINS_BYTES);
-			}
 			const uint32_t on = pmu != NULL ? b2l_domains_read(pmu) : 0;
 			if (pmu != NULL && poweredSaid[period.off] != (on | 1u << 31)) {
 				char have[128], lack[128];

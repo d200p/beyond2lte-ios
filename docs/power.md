@@ -32,5 +32,34 @@ phone. The last line is the one that is wrong.
 Lines: `B2L ACPM: memory 421000 kHz, panel asleep`, `display off and drawing for another one`. `b2l_mif_standby=0` keeps the memory
 up as before.
 
+## Boot 156: five percent in seventeen minutes with the display off
+
+Build 141, no charger, 1040 s with the display off: **383 mA on average** (359 to 435), about 111 mAh, the processors busy 3 % of
+the time, the memory at 421 MHz, the battery at 30 C. 111 mAh is 5 % of the 2201 mAh this gauge gives a full battery. The floor is
+the same when the chip is cool, so it is not work: it is what is on. All sixteen blocks of the chip had power, the nine that
+nothing here uses among them.
+
+(A stretch of the same boot said +269 mA. That is current going *into* the battery, with the charger attached: no measure of a
+drain, as the line itself says.)
+
+## Round 148
+
+- **The nine blocks without a user are switched off**, two and a half minutes into the boot, for the rest of it: npu0, npu1, dspm,
+  dsps, isphq, isplp, vra2, iva, g2d (`b2l_blocks_off.h`: the order and the monitor's call are the stock phone's). One that does not
+  go off comes on again and ends it. `B2L BLOCKS: without power now: ...`; two starts that stop within a minute of it leave them on
+  until another build (`/usr/local/lib/.b2l-blocks-off`); `b2l_blocks_off=0` leaves them as found.
+- **Two more clocks rest with the display**: the interconnect's (534 to 400 MHz) and the display block's own (640 to 134), up again
+  before the panel wakes, and the interconnect also with the memory for work done in the dark. Stock lets the interconnect go to
+  200 while neither storage nor USB is at work; nothing here says when that is, so it stays at what storage asks for.
+  `b2l_int_standby_khz=`, `b2l_disp_standby_khz=`, 0 leaves a clock alone.
+
+What each gives is not known before the next boot's lines (`the display was off for ...`) are beside boot 156's 383 mA.
+
+The GPU was looked at and is not one of them: its cores and its cache lose their power a moment after the last job.
+
+What is left, likely larger and harder: the processors' own deep idle (a core that has nothing to do only waits, with its power on:
+stock switches it off through the monitor after 2 to 3.5 ms) and the Wi-Fi radio, which never sleeps here
+(`docs/wifi-bringup.md`, round 115).
+
 Not done: a memory clock that follows the load with the display on, as stock has (a change under a running panel left stripes in
-boots 33 to 35); Wi-Fi's own power saving; switching blocks off.
+boots 33 to 35); Wi-Fi's own power saving; the processors' deep idle.

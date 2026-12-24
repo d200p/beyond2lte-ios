@@ -27,13 +27,19 @@ SRC = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include "b2l_mali_ask.h"
-''' + "".join(define(n) for n in ("B2L_GPU_UNGUARDED_KHZ", "B2L_GPU_HOT_C", "B2L_GPU_COOL_C", "B2L_GPU_TEMP_EVERY_NS", "B2L_GPU_STATS_EVERY")) + r'''
+''' + "".join(define(n) for n in ("B2L_GPU_UNGUARDED_KHZ", "B2L_GPU_HOT_C", "B2L_GPU_COOL_C", "B2L_GPU_TEMP_EVERY_NS", "B2L_GPU_STATS_EVERY", "B2L_MIF_KHZ", "B2L_INT_KHZ",
+    "B2L_INT_STANDBY_KHZ", "B2L_DISP_KHZ", "B2L_DISP_STANDBY_KHZ", "B2L_MIF_STANDBY_KHZ", "B2L_MIF_STANDBY_DEFAULT")) + r'''
 enum { B2L_TMU_BIG, B2L_TMU_MID, B2L_TMU_LITTLE, B2L_TMU_G3D, B2L_TMU_ISP, B2L_TMU_COUNT };
-enum { B2L_DVFS_G3D = 10 };
+enum { B2L_DVFS_MIF = 0, B2L_DVFS_INT = 1, B2L_DVFS_DISP = 6, B2L_DVFS_G3D = 10 };
+typedef int *IOLock;
+static uint32_t domains[11], order[64]; static unsigned ordered; static int arg_int_standby = -1;
+static int PE_parse_boot_argn(const char *name, void *to, int) { if (!strcmp(name, "b2l_int_standby_khz") && arg_int_standby >= 0) { *(int *)to = arg_int_standby; return 1; } return 0; }
+static void IOLockUnlock(IOLock) {}
 #define SECOND 1000000000ull
 static uint64_t t = 1000 * SECOND; static bool answers = true, sensors = true; static unsigned asked, looked; static uint32_t rate; static int heat = 40;
-static int b2l_acpm_set_rate(const int *, int *, uint32_t, uint32_t khz) { asked++; if (answers) { rate = khz; } else { t += SECOND / 20; } return answers; }
+static int b2l_acpm_set_rate(const int *, int *, uint32_t domain, uint32_t khz) { asked++; if (answers) { rate = domains[domain] = khz; order[ordered++ % 64] = domain; } else { t += SECOND / 20; } return answers; }
 static int b2l_acpm_read_temp(const int *, int *, uint32_t) { looked++; if (!sensors) { t += SECOND / 20; return -1; } return heat; }
 static void b2l_diag_record(const char *, ...) {}
 struct B2LMali {
@@ -41,11 +47,40 @@ struct B2LMali {
 	struct b2l_ask clockAsk = {}, sensorAsk = {}; uint32_t gpuBaseKHz = 260000, gpuBoostKHz = 572000, gpuRateKHz = 260000, temperatureReads = 0;
 	uint64_t lastTemperatureNS = 0, cleanNS = 0;
 	static uint64_t nowNS() { return t; }
+	volatile uint32_t mifKHz = 2093000; volatile bool panelSleeps = false; uint32_t memoryFullKHz = 0; struct b2l_ask memoryAsk = {}; int lock = 0; IOLock runtimeLock = &lock; void lockRuntime() {}
+	enum { restInterconnect, restDisplay, restCount }; uint32_t restKHz[restCount] = {}; bool restAsked[restCount] = {};
+	bool restClock(unsigned which, bool full); void displayMemory(bool on); void sleepMemory(bool busy);
 	bool setRate(uint32_t domain, uint32_t khz); void gpuClock(bool busy); void checkTemperature(); void readTemperatures(int *temperatures);
 };
-''' + function("setRate", "bool") + function("gpuClock", "void") + function("checkTemperature", "void") + function("readTemperatures", "void") + r'''
+''' + function("setRate", "bool") + function("gpuClock", "void") + function("checkTemperature", "void") + function("readTemperatures", "void") + function("restClock", "bool") + memory + function("sleepMemory", "void") + r'''
+/* round 148: the three clocks that rest with the display */
+static void rests()
+{
+	B2LMali m; ordered = 0; domains[1] = 534000; domains[6] = 0; domains[0] = 2093000;
+	m.displayMemory(true); assert(ordered == 0);            /* never brought down: nothing is asked for */
+	m.displayMemory(false); assert(domains[0] == 421000 && domains[1] == 400000 && domains[6] == 134000 && ordered == 3);
+	m.displayMemory(false); assert(ordered == 3);
+	/* work with the panel asleep: the interconnect with the memory, the display's stays */
+	m.sleepMemory(true); assert(domains[0] == 2093000 && domains[1] == 534000 && domains[6] == 134000 && ordered == 5);
+	m.sleepMemory(true); assert(ordered == 5);
+	m.sleepMemory(false); assert(domains[0] == 421000 && domains[1] == 400000 && ordered == 7);
+	/* the panel wakes: the display's first, the memory last, all up when it returns */
+	m.displayMemory(true); assert(domains[0] == 2093000 && domains[1] == 534000 && domains[6] == 640000 && ordered == 10);
+	assert(order[7] == B2L_DVFS_DISP && order[8] == B2L_DVFS_INT && order[9] == B2L_DVFS_MIF);
+	m.sleepMemory(false); assert(ordered == 10);             /* never under a panel that is awake */
+	/* nobody answers as it goes off, all do as it wakes: up again, whatever they were */
+	answers = false; m.displayMemory(false); assert(m.restKHz[0] == 0 && m.restKHz[1] == 0 && m.mifKHz == 0);
+	domains[1] = 400000; domains[6] = 134000; answers = true; m.displayMemory(true);
+	assert(domains[1] == 534000 && domains[6] == 640000 && domains[0] == 2093000);
+	/* one of them left alone, by argument */
+	arg_int_standby = 0; m.displayMemory(false); assert(domains[1] == 534000 && domains[6] == 134000 && domains[0] == 421000);
+	m.displayMemory(true); arg_int_standby = -1; m.acpmReady = false; ordered = 0; m.displayMemory(false); assert(ordered == 0);
+	asked = 0; rate = 0;
+}
+''' + r'''
 int main()
 {
+	rests();
 	B2LMali m;
 	m.gpuClock(true); assert(rate == 572000 && m.gpuRateKHz == 572000 && asked == 1);
 	m.gpuClock(true); assert(asked == 1);

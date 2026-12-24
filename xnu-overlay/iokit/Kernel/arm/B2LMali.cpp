@@ -282,6 +282,14 @@ b2l_bo_va_page(uint64_t va)
  * highest (the others: 100, 200, 267, 400); 0 leaves what the boot chain left.
  */
 #define B2L_INT_KHZ            534000
+/*
+ * Round 148: with the display off this one comes down too, and the display's own, which nobody ever asked for either:
+ * Android has them at 200 and 134 MHz then, up again for whoever works. Its storage and its USB ask for 400 while they are
+ * at work, and nothing here knows when they are: 400. 0 leaves a clock where it is.
+ */
+#define B2L_INT_STANDBY_KHZ    400000
+#define B2L_DISP_KHZ           640000
+#define B2L_DISP_STANDBY_KHZ   134000
 #define B2L_MIF_STANDBY_KHZ    421000          /* display off: the MIF table's lowest (421..2093 MHz; was 546) */
 /* S10: on again (build 41). Builds 36-40 kept the memory clock up while the
  * panel slept and the stripes stayed: they were S-Boot's self mask losing its
@@ -433,6 +441,10 @@ class B2LMali : public IOService {
 	uint32_t memoryFullKHz;         /* what it goes back up to */
 	struct b2l_ask memoryAsk;
 	void sleepMemory(bool busy);
+	enum { restInterconnect, restDisplay, restCount };
+	uint32_t restKHz[restCount];    /* round 148: the two clocks that rest with the display; the last asked for, 0 unknown */
+	bool restAsked[restCount];
+	bool restClock(unsigned which, bool full);
 public:
 	void displayMemory(bool on);
 	void pmicPowerOffPrepare();
@@ -3714,6 +3726,32 @@ B2LMali::presentScaled(uint32_t source_id, uint32_t panel_id, uint32_t width, ui
 	return done;
 }
 
+/* Round 148: one of the two clocks beside the memory's, up or at rest; asked twice, as the memory's. Under runtimeLock.
+ * False when nobody answered: then it is not known, and asked for again at the next change. */
+bool
+B2LMali::restClock(unsigned which, bool full)
+{
+	static const struct {
+		uint32_t domain, full, rest;
+		const char *full_arg, *rest_arg;
+	} clocks[restCount] = {
+		{ B2L_DVFS_INT, B2L_INT_KHZ, B2L_INT_STANDBY_KHZ, "b2l_int_khz", "b2l_int_standby_khz" },
+		{ B2L_DVFS_DISP, B2L_DISP_KHZ, B2L_DISP_STANDBY_KHZ, "b2l_disp_khz", "b2l_disp_standby_khz" },
+	};
+	uint32_t up = clocks[which].full, down = clocks[which].rest;
+	PE_parse_boot_argn(clocks[which].full_arg, &up, sizeof(up));
+	PE_parse_boot_argn(clocks[which].rest_arg, &down, sizeof(down));
+	const uint32_t want = full ? up : down;
+	if (!acpmReady || up == 0 || down == 0 || want == restKHz[which] || (full && restKHz[which] == 0 && !restAsked[which])) {
+		return true;            /* (the last: never brought down, so where the start left it) */
+	}
+	restAsked[which] = true;
+	const bool answered = b2l_acpm_set_rate(&acpm, &acpmDvfs, clocks[which].domain, want) ||
+	    b2l_acpm_set_rate(&acpm, &acpmDvfs, clocks[which].domain, want);
+	restKHz[which] = answered ? want : 0;
+	return answered;
+}
+
 /*
  * S10: the memory clock for the display state, from the framebuffer while the
  * panel sleeps (see AppleCLCD::applyBlank): S-Boot leaves it at its top rate
@@ -3745,6 +3783,7 @@ B2LMali::displayMemory(bool on)
 	lockRuntime();
 	memoryFullKHz = (uint32_t)mif;
 	panelSleeps = !on;
+	const bool screen = restClock(restDisplay, on), rest = restClock(restInterconnect, on);
 	bool ready = acpmReady && want != mifKHz;
 	/* Once a display change, so asked twice rather than after a pause. Without a reply the clock is not known. */
 	int answered = ready && (b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want) ||
@@ -3754,8 +3793,8 @@ B2LMali::displayMemory(bool on)
 	}
 	IOLockUnlock(runtimeLock);
 	if (ready) {
-		b2l_diag_record("B2L ACPM: memory %u kHz, %s, reply=%d\n", want,
-		    on ? "before the panel wakes" : "panel asleep", answered);
+		b2l_diag_record("B2L ACPM: memory %u kHz, interconnect %u, display %u, %s, reply=%d %d %d\n", want,
+		    restKHz[restInterconnect], restKHz[restDisplay], on ? "before the panel wakes" : "panel asleep", answered, rest, screen);
 	}
 }
 
@@ -3777,6 +3816,7 @@ B2LMali::sleepMemory(bool busy)
 	if (panelSleeps && acpmReady && want != mifKHz && b2l_ask_due(&memoryAsk, nowNS())) {
 		const bool answered = b2l_ask_heard(&memoryAsk, b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want), nowNS());
 		mifKHz = answered ? want : 0;
+		(void)restClock(restInterconnect, busy);
 		if (said++ < 40 || !answered) {
 			b2l_diag_record("B2L ACPM: memory %u kHz, panel asleep and %s, reply=%d\n", want,
 			    busy ? "work to do" : "nothing to do", answered);
