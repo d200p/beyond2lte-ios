@@ -108,6 +108,7 @@ def test_kernel():
 #include "b2l_wifi_crypto.h"
 #include "b2l_wifi_chanspec.h"
 #include "b2l_wifi_signal_pace.h"
+#include "b2l_wifi_doze.h"
 #include "b2l_wifi_air.h"
 #include "b2l_wifi_phy_data.h"
 #include "wifi_firmware_fixture.h"
@@ -135,6 +136,8 @@ void b2l_net_input(const uint8_t *frame, unsigned length) { (void)frame; (void)l
 unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) { (void)frame; (void)room; assert(0); return 0; }
 unsigned b2l_net_waiting(void) { assert(0); return 0; }
 int b2l_fb_display_is_off(void) { assert(0); return 0; }
+int b2l_dark_drew_lately(void) { assert(0); return 0; }
+void b2l_wifi_sta_country(const char country[2]) { (void)country; assert(0); }
 void b2l_net_report(void) { assert(0); }
 /* round 111: iOS's Wi-Fi (bsd/net/b2l_wifi_sta.c), never reached here */
 int b2l_net_attach_wireless(const uint8_t address[6]) { (void)address; assert(0); return -1; }
@@ -240,6 +243,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     if (!strcmp(name, "b2l_wifi_defer") && size == 4) return 0;
     if ((!strcmp(name, "b2l_wifi_home") || !strcmp(name, "b2l_wifi_slow")) && size == 4) return 0;  /* round 135: not given */
     if (!strcmp(name, "b2l_wifi_dark_ms") && size == 4) return 0;  /* round 136: the default */
+    if (!strcmp(name, "b2l_wifi_doze") && size == 4) return 0;     /* round 148: likewise */
     if (!strcmp(name, "b2l_wifi_light") && size == 4) return 0;    /* round 144: likewise */
     if (!strcmp(name, "b2l_wifi_signal") && size == 4) return 0;
     assert(!strcmp(name, "b2l_wifi_diag") && size == 4);

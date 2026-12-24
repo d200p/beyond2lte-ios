@@ -1980,7 +1980,7 @@ every 50 ms (`b2l_wifi_dark_ms`: 0 to 10 leaves it as it was, 200 at most);
 the first frame in either direction brings the 2 ms back. A frame that
 arrives in the dark waits 50 ms at most.
 
-The radio's own power saving stays off (`WLC_SET_PM` 0, since round 115).
+The radio's own power saving stays off (`WLC_SET_PM` 0, since round 115; until round 148, at the end of this page).
 With it on the firmware asks the host, through the device-to-host mailbox,
 to let the bus go to deep sleep and waits for the host's answer; this
 driver polls the rings and does not read that mailbox, which fits the drops
@@ -2050,3 +2050,19 @@ as long as the phone was on (boot 156). Our radio is set to `IT` when it starts.
 Now what its firmware answered is what iOS reads, and setting that same country
 is done. Another country is refused as before: changing the firmware's rules
 while it serves a network has not been tried.
+
+### Round 148: the radio sleeps between beacons, in the dark
+
+There are two sleeps. The **radio's** (`WLC_SET_PM` 2, what Android uses): the receiver goes off between two beacons, the network
+keeps what comes meanwhile, and the first frame wakes it for a moment. The **chip's**: the firmware asks the host to agree
+(a message of the control completion ring, type 0x24 with data 2; this firmware does not use the mailbox in memory), and after the
+host's 0x23 its memory cannot be looked at any more without waking it.
+
+Only the first is used, and only where a tenth of a second more does no harm: the display off, no car's screen drawn in the last five
+minutes, 20 frames a second at most for ten seconds. The display, 100 frames a second, a scan or the end of the link by iOS's wish
+make it listen again. The second is never agreed to: this driver looks at the chip's memory twenty times a second even in the dark.
+Its requests are counted in the minute's line ("the whole chip asked N times to sleep deeper").
+
+Round 115 had turned the saving off because links ended with the display off, among six causes put right together: which one it was is
+not known. So a link that ends while the radio may sleep, or within five seconds of it, is counted; after two it listens until the
+phone starts again. `b2l_wifi_doze=0`: always.

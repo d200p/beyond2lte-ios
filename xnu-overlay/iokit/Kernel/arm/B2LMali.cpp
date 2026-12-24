@@ -82,6 +82,22 @@ static const struct {
 	{ "cl2", B2L_DVFS_CPUCL2, 1378000, 2080000, 520000, 0xc0, true },
 };
 extern "C" int b2l_fb_display_is_off(void);
+/* Round 148, for the Wi-Fi radio's sleep (b2l_wifi_doze.h): something was drawn for another display, a car's, in the last
+ * five minutes. A still picture there draws nothing, and its next touch must not wait for the network's beacon. */
+extern "C" int b2l_dark_drew_lately(void);
+static uint64_t gB2LDarkDrewAt;
+int
+b2l_dark_drew_lately(void)
+{
+	const uint64_t at = __atomic_load_n(&gB2LDarkDrewAt, __ATOMIC_RELAXED);
+	uint64_t ns = 0;
+
+	if (at == 0) {
+		return 0;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
+	return ns < 300ull * NSEC_PER_SEC;
+}
 #define B2L_CPU_CLUSTERS (sizeof(b2l_cpu_clusters) / sizeof(b2l_cpu_clusters[0]))
 /* The big cluster under load, fastest first; the last is its boot rate. */
 static const uint32_t b2l_big_steps[] = { 2080000, 1820000, 1560000, 1378000 };
@@ -1705,6 +1721,9 @@ B2LMali::clusterBoost()
 		 * display, which would get 520 MHz to draw and encode with: then as with its own display on. */
 		const bool dark = b2l_fb_display_is_off(), drew = drawing.on;
 		b2l_acpm_drawing_step(&drawing, dark, gB2LChainEndNS >= looked, B2L_CPU_DRAWN_QUIET);
+		if (drawing.on) {
+			__atomic_store_n(&gB2LDarkDrewAt, mach_absolute_time(), __ATOMIC_RELAXED);
+		}
 		bool standby = enabled && dark && !drawing.on;
 		if (standby != wasStandby) {
 			if (drawing.on == drew || told++ < 40) {

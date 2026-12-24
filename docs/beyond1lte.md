@@ -192,7 +192,7 @@ followed projects now have. In the order in which it would be felt.
 | Position | from Wi-Fi networks, written and not run; satellites off, `b2l_gnss=1` for trials (docs/location.md) | the phone's first boot with it; for satellites a position engine: Broadcom's is closed, and the one in the chip has given nobody a position |
 | Cellular | none | the Shannon modem's link; far |
 | NFC, ultra wideband | none | not planned (no such radio for iOS's stack) |
-| Wi-Fi power saving | off | the mailbox's deep-sleep handshake (docs/wifi-bringup.md) |
+| Wi-Fi power saving | the radio's, between beacons with the display off: round 148, not seen on the phone | the whole chip's: the deep-sleep handshake, and the chip woken before each look (docs/wifi-bringup.md) |
 | System sleep | none | everything above it first |
 | Speaker protection | none: keep the volume at 60 to 70 % | the amplifiers' protection firmware |
 | Daemons that restart for ever | seputil, lskdd and others | a write on iOS's own partition, with the owner's word |

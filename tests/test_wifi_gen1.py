@@ -36,6 +36,7 @@ pre = r'''
 #include "b2l_wifi_crypto.h"
 #include "b2l_wifi_chanspec.h"
 #include "b2l_wifi_signal_pace.h"
+#include "b2l_wifi_doze.h"
 #include "b2l_wifi_air.h"
 #include "b2l_wifi_phy_data.h"
 #include "wifi_firmware_fixture.h"
@@ -108,6 +109,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
         *(uint32_t *)value = 0; return 1;
     }
     if (!strcmp(name, "b2l_wifi_dark_ms")) return 0;   /* round 136: the default, 50 ms (the display is lit here) */
+    if (!strcmp(name, "b2l_wifi_doze")) { assert(size == 4); return 0; }     /* round 148: not given */
     if (!strcmp(name, "b2l_wifi_light")) {      /* round 144: not given, or 0 (as before it) */
         if (!heavy144) return 0;
         *(uint32_t *)value = 0; return 1;
@@ -140,6 +142,7 @@ static unsigned thread_starts, thread_fail, threads_released, deferred_s;
 static unsigned r144, step144, reads144, writes144, moves144, tx_db144, pair144, keys144, quick144, mark144, rx_posts144;
 static uint64_t since144;
 static int rssi144;
+static unsigned lit148, pm148, pm148_n;  /* round 148: the display on again; what the radio was told last, how often */
 static unsigned asked144[3], told144, sent144, failed144, heard144;
 static void delay_for_interval(unsigned n, unsigned unit) {
     if (unit == NSEC_PER_SEC) {
@@ -658,7 +661,16 @@ static void iovar15(uint32_t value) {
         memset(whole, 0, sizeof(whole)); memcpy(whole, &said, 4); data = whole;
     } else if (cmd == 86) {                          /* round 115: WLC_SET_PM 0 */
         uint32_t v; memcpy(&v, input, 4);
-        assert(mode >= 26 && length == 4 && !v && j23_keys == 2); j26_pm++;
+        assert(mode >= 26 && length == 4 && j23_keys == 2);
+        if (v || pm148) {                            /* round 148: asleep in the dark after ten quiet seconds, awake at once */
+            const unsigned dark_ms = (unsigned)((now_us - since144) / 1000);
+            assert(r144 == 3 && net_up && v == (pm148 ? 0 : 2) && !lit148 == !!v && (!v || (dark_ms >= 10000 && dark_ms < 12000)));
+            pm148 = v; pm148_n++;
+            /* the whole chip asks to sleep deeper, twice, and says once that it is back: no answer, nothing else */
+            for (unsigned i = 0; v && i < 3; i++) d2h13((const uint32_t[6]){ 0x24u, 0, 0, i < 2 ? 2 : 4, 0, 0 });
+        } else {
+            j26_pm++;
+        }
     } else if (cmd == 26) {                          /* mode 23: WLC_SET_SSID, the join */
         uint32_t n, count; memcpy(&n, input, 4); memcpy(&count, input + 44, 4);
         assert(mode >= 23 && length == 52 && n == 8 && !memcmp(input + 4, "ModelNet", 8) && !j23_link);
@@ -1094,8 +1106,11 @@ static void pass144(void) {
             quick144 = 61; since144 = now_us - 61000000; frame144(0); mark144 = pass;
         }
         if (s == 62 && quick144 == 61) {        /* after it a hundred quick looks, as with the display lit */
-            assert(net_inputs == 61 && pass - mark144 >= 100 && pass - mark144 < 130);
-            quick144 = 62;
+            assert(net_inputs == 61 && pass - mark144 >= 100 && pass - mark144 < 130 && pm148 == 2);
+            quick144 = 62; lit148 = 1; mark144 = pass;
+        }
+        if (quick144 == 62 && pass == mark144 + 3) {
+            assert(!pm148 && pm148_n == 2);
             ev23(6, 0, 3, 0);
         }
     } else if (r144 == 7) {
@@ -1151,7 +1166,10 @@ unsigned b2l_net_waiting(void) {
     return j26_burst && net_dequeues != j26_burst;
 }
 /* round 136: the display, for the slower look at an idle link (lit but in round 144's case 3) */
-int b2l_fb_display_is_off(void) { return r144 == 3; }
+int b2l_fb_display_is_off(void) { return r144 == 3 && !lit148; }
+int b2l_dark_drew_lately(void) { return 0; }
+static char country148[3];               /* round 148: what iOS is told the radio runs with */
+void b2l_wifi_sta_country(const char country[2]) { assert(mode >= 19); country148[0] = country[0]; country148[1] = country[1]; }
 static unsigned air_dequeue(uint8_t *frame);
 unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) {
     assert(net_up && room >= 1514 && net_dequeues < 100000);
@@ -2012,6 +2030,7 @@ static void reset(unsigned which, unsigned failure) {
     plan134_told = plan134_refused_told = plan134_again = plan134_networks = plan134_now_silent = 0;
     gives134 = gives134_asked = deaf134 = 0; plan134_believed = 0;
     told144 = sent144 = failed144 = heard144 = 0; memset(asked144, 0, sizeof(asked144));
+    lit148 = pm148 = pm148_n = 0;
     gone144 = step144 = reads144 = writes144 = moves144 = tx_db144 = pair144 = keys144 = quick144 = mark144 = 0;
     air_steps = air_done_n = air_begun_n = air_cut_said = air_called_off = air_final = air_joined_ms = air_ending_n = 0;
     net_wireless_calls = net_wireless_early = 0;
@@ -3258,11 +3277,18 @@ int main(void) {
         b2l_wifi_diag_start();
         verify_quiet();
         assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase"));
-        assert(sta_joined == (r144 != 5) && sta_left_n == (r144 != 5) && gone144 == 1);
+        assert(sta_joined == (r144 != 5) && sta_left_n == (r144 != 5) && gone144 == 1 && !strcmp(country148, "IT"));
         if (r144 == 6)
             assert(sta_left_err[0] == 5 && sta_step == 1 && strstr(logs, ": a ring access failed\n"));
         if (r144 == 3)
-            assert(strstr(logs, " of those passes came 50 ms after the one before, the display off; ") && quick144 == 62);
+            assert(strstr(logs, " of those passes came 50 ms after the one before, the display off; ") && quick144 == 62 &&
+                strstr(logs, "mode 26: the display is off and next to nothing passes: the radio may sleep between beacons") &&
+                strstr(logs, " s on this link; the whole chip asked 2 times to sleep deeper") &&
+                strstr(logs, "mode 26: the chip's mailbox says 0x4\n") &&
+                strstr(logs, "mode 26: the radio listens all the time again (5") &&
+                strstr(logs, "mode 26: the link ended while the radio could sleep (1 of them)\n"));
+        else
+            assert(!strstr(logs, "could sleep") && !pm148_n);
         if (r144 == 4)
             assert(strstr(logs, "mode 25: pairwise key renewed by the network (1 so far): status 0\n") && step144 == 75 &&
                 strstr(logs, "mode 25: a pairwise key message did not check (MIC, nonce or replay counter): ignored\n"));

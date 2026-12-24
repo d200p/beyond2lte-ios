@@ -53,13 +53,21 @@ drain, as the line itself says.)
   200 while neither storage nor USB is at work; nothing here says when that is, so it stays at what storage asks for.
   `b2l_int_standby_khz=`, `b2l_disp_standby_khz=`, 0 leaves a clock alone.
 
+- **The Wi-Fi radio may sleep between beacons in the dark** (`b2l_wifi_doze.h`, docs/wifi-bringup.md): after ten quiet seconds, and
+  never while a car's screen is drawn. `b2l_wifi_doze=0` leaves it listening.
+
 What each gives is not known before the next boot's lines (`the display was off for ...`) are beside boot 156's 383 mA.
 
 The GPU was looked at and is not one of them: its cores and its cache lose their power a moment after the last job.
 
+In that boot's 1040 dark seconds the processors were at work about 3 % of the time, at their lowest clocks: what counts is what stays
+powered, not what runs. Of that work the kernel (1.4 to 3.3 s in 30) and launchd (0.6 to 2 s) were the most and nothing said why.
+Now the kernel's log does: `B2L KTHREADS` has the kernel's threads that worked, `B2L DARK` with `B2L STACK` what the busiest programs
+were at (threads at work only; a program once, eight at most). The rest is known: `seputil` started again every ten seconds,
+`airplayd` and wifid asking each other for a peer-to-peer interface every two, wifid asking for an iCloud account every five.
+
 What is left, likely larger and harder: the processors' own deep idle (a core that has nothing to do only waits, with its power on:
-stock switches it off through the monitor after 2 to 3.5 ms) and the Wi-Fi radio, which never sleeps here
-(`docs/wifi-bringup.md`, round 115).
+stock switches it off through the monitor after 2 to 3.5 ms), and the Wi-Fi chip's own deep sleep beyond the radio's.
 
 Not done: a memory clock that follows the load with the display on, as stock has (a change under a running panel left stripes in
-boots 33 to 35); Wi-Fi's own power saving; the processors' deep idle.
+boots 33 to 35); the processors' deep idle; the whole Wi-Fi chip's sleep; the flash's (hibern8).
