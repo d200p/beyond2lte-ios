@@ -72,11 +72,14 @@ const char *apfs_wvol_name(struct apfs_wvol *v);
 #define APFS_SET_PCLASS   0x100
 #define APFS_SET_GENCOUNT 0x200
 #define APFS_SET_DOCID    0x400
+#define APFS_SET_PACKED   0x800         /* S10 port: kept compressed, or no more (apfs_unpack.h) */
 
 struct apfs_fs_attr {
 	uint16_t mode;          /* making: the whole mode (S_IFMT and the permissions); changing: the permission bits */
 	uint32_t owner, group, bsd_flags, pclass, gencount, docid;
 	uint64_t mtime, atime, ctime, btime;    /* nanoseconds since 1970 */
+	bool     packed;
+	uint64_t unpacked;      /* PACKED: the length of what it gives */
 };
 
 /* What an inode says */
@@ -212,6 +215,15 @@ int apfs_fs_setxattr(struct apfs_wvol *v, uint64_t id, const char *name, const v
 int apfs_fs_removexattr(struct apfs_wvol *v, uint64_t id, const char *name);
 /* NAME's value into BUF (room ROOM; BUF NULL: only its length); *LEN its length; ENOATTR, ERANGE */
 int apfs_fs_getxattr(struct apfs_wvol *v, uint64_t id, const char *name, void *buf, uint32_t room, uint32_t *len);
+/*
+ * S10 port: a part of NAME's value, as the resource fork's is asked for and given: LEN bytes at OFF into BUF (*GOT of them
+ * there are), *SIZE its whole length; or written, the value as long as it has to be for that and never made shorter,
+ * what is between its end and OFF zeroes.
+ */
+int apfs_fs_xattr_read(struct apfs_wvol *v, uint64_t id, const char *name, uint64_t off, void *buf, uint64_t len, uint64_t *got,
+    uint64_t *size);
+int apfs_fs_xattr_write(struct apfs_wvol *v, uint64_t id, const char *name, uint64_t off, const void *buf, uint32_t len,
+    int xflags);
 /* Every attribute's name to CB, the file system's own (a link's target) left out */
 int apfs_fs_listxattr(struct apfs_wvol *v, uint64_t id, int (*cb)(void *ctx, const char *name, size_t len), void *ctx);
 /* DST given copies of SRC's attributes (its ACL too with WITH_ACL); one that cannot be read: as with the bytes above */

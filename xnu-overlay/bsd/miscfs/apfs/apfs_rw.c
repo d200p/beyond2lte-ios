@@ -70,6 +70,7 @@
 #include <sys/fcntl.h>
 #include <sys/fsctl.h>
 #include <sys/kauth.h>
+#include <sys/mman.h>
 #include <sys/mount_internal.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
@@ -85,6 +86,7 @@
 #include <vfs/vfs_support.h>
 #include <miscfs/apfs/apfs_fsw.h>
 #include <miscfs/apfs/apfs_rw.h>
+#include <miscfs/apfs/apfs_unpack.h>
 #include <pexpert/pexpert.h>    /* S10 port: boot-arg b2l_apfs_commit_ms */
 
 #define APFS_RW_HASH            4096u           /* chains of the node table, a power of two */
@@ -149,6 +151,8 @@ struct apfs_rwmount {
 	uint64_t             rm_t_make, rm_n_make, rm_t_vcreate, rm_n_vcreate, rm_t_remove, rm_n_remove;
 	uint64_t             rm_t_map, rm_n_map, rm_t_wmeta, rm_n_wmeta, rm_t_cwrite, rm_t_push, rm_n_push, rm_t_purge;
 	uint64_t             rm_t_lock, rm_n_lock, rm_t_strategy, rm_n_strategy, rm_t_slock, rm_n_slock;
+	uint64_t             rm_t_unpack, rm_n_unpack;  /* pieces of compressed files unpacked (S10 port) */
+	uint32_t             rm_n_bad_pieces;
 	/* how long the lock is held, by where it was taken (under the lock) */
 #define HOLD_SITES 24
 	struct {
@@ -195,6 +199,7 @@ struct apfs_rwnode {
 	lck_rw_t             n_size;            /* the file's length (S10 port: see the top) */
 	/* blocks promised to write(2) and not known to be on the device yet; of them, those of the writes going on now */
 	uint64_t             n_promised, n_writing;
+	struct rw_packed    *n_packed;          /* kept compressed (S10 port: below); looked into under the mount's lock */
 };
 #define N_CREATING      0x1
 #define N_WANTED        0x2
@@ -805,9 +810,315 @@ vtype_of(uint16_t mode)
 	return IFTOVT((mode_t)mode);
 }
 
+/* ---- files kept compressed (S10 port, round 153) ---- */
+
+/*
+ * iOS writes the files of what it downloads (Siri's voices, its models) compressed: a head in com.apple.decmpfs, the
+ * pieces after it or in the resource fork, and then UF_COMPRESSED with chflags(2). The flag was dropped here and the call
+ * said to be done: the file was read as empty, and every such download thrown away and begun again. What a compressed
+ * file is to a program is as decmpfs has it on HFS+: its length and bytes are the unpacked ones, the two attributes are
+ * hidden from who does not ask for them (XATTR_SHOWCOMPRESSION), and whoever changes it changes a plain file, which it
+ * is made first (rw_unpack).
+ *
+ * The page cache holds the unpacked bytes. VNOP_BLOCKMAP says of such a file that byte N is at a place of its own kind
+ * (RW_PACKED_BLK), and VNOP_STRATEGY unpacks what is asked for there: reading, reading ahead and paging in are the
+ * cluster layer's, as for any file.
+ */
+struct rw_packed {
+	uint64_t  size;                 /* unpacked */
+	uint64_t  count;                /* the resource fork's pieces; 0: all of it is in the attribute, */
+	uint32_t  length;               /* which is so long */
+	uint32_t  kind;
+	uint32_t *at;                   /* where each piece begins, and its length */
+};
+#define RW_PACKED_BLK   (1ll << 60)
+#define RW_PACKED_MOST  (1ull << 20)    /* a file whole in the attribute is no longer than this */
+
+static void
+packed_free(struct rw_packed *pk)
+{
+	if (pk != NULL) {
+		if (pk->at != NULL) {
+			kfree_data(pk->at, (size_t)pk->count * 8);
+		}
+		kfree_type(struct rw_packed, pk);
+	}
+}
+
+/* How inode ID is kept, from its attributes (the lock held, shared is enough): ENOATTR when nothing says that */
+static int
+packed_get(struct apfs_rwmount *rm, uint64_t id, struct rw_packed **out)
+{
+	struct apfs_decmpfs_disk_header h;
+	struct rw_packed *pk;
+	uint64_t got, length;
+	int error = apfs_fs_xattr_read(&rm->rm_v, id, APFS_DECMPFS_XATTR_NAME, 0, &h, sizeof(h), &got, &length);
+
+	if (error != 0) {
+		return error;
+	}
+	if (got != sizeof(h) || h.compression_magic != APFS_DECMPFS_MAGIC) {
+		return EINVAL;
+	}
+	if (!apfs_unpack_knows(h.compression_type) || h.uncompressed_size > APFS_FS_SIZE_MAX || length > APFS_RW_MAX_XATTR) {
+		return ENOTSUP;
+	}
+	pk = kalloc_type(struct rw_packed, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	pk->kind = h.compression_type;
+	pk->size = h.uncompressed_size;
+	pk->length = (uint32_t)length;
+	if ((pk->kind & 1) != 0) {
+		if (pk->size > RW_PACKED_MOST || (pk->size != 0 && length <= sizeof(h))) {
+			error = EINVAL;
+		}
+	} else if (pk->size != 0) {
+		const uint64_t count = (pk->size + APFS_PIECE - 1) / APFS_PIECE;
+		size_t room;
+		uint8_t *head = NULL;
+
+		/* (where a piece is, is said in 32 bits; and it takes a byte at the least) */
+		if (count > UINT32_MAX / 8) {
+			packed_free(pk);
+			return EINVAL;
+		}
+		room = apfs_unpack_table(count);
+		pk->count = count;
+		if ((pk->at = kalloc_data((size_t)count * 8, Z_WAITOK)) == NULL || (head = kalloc_data(room, Z_WAITOK)) == NULL) {
+			error = ENOMEM;
+		} else if ((error = apfs_fs_xattr_read(&rm->rm_v, id, APFS_RSRC_FORK_XATTR_NAME, 0, head, room, &got, &length)) == 0) {
+			error = apfs_unpack_places(pk->kind, head, (size_t)got, length, count, pk->at);
+		}
+		if (head != NULL) {
+			kfree_data(head, room);
+		}
+	}
+	if (error != 0) {
+		packed_free(pk);
+		return error == ENOATTR ? EINVAL : error;       /* (the head is there: what it speaks of is not) */
+	}
+	*out = pk;
+	return 0;
+}
+
+/* LEN bytes at AT of NODE, unpacked, into DST; past the end, zeroes. No lock held. */
+static int
+rw_unpacked(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t at, uint8_t *dst, size_t len)
+{
+	const uint64_t t0 = mach_absolute_time();
+	int error = 0;
+
+	while (len != 0 && error == 0) {
+		uint8_t *src = NULL, *piece = NULL;
+		size_t n = 0, gives = 0, in, take;
+		uint64_t whole, got = 0, size;
+		struct rw_packed *pk;
+		uint32_t kind;
+
+		rw_lock_shared(rm);
+		if ((pk = node->n_packed) == NULL) {
+			/* (made a plain file meanwhile: the same bytes, now its own) */
+			error = node->n_gone ? ENOENT : apfs_fs_read(&rm->rm_v, node->n_id, at, dst, len, &got);
+			rw_unlock_shared(rm);
+			break;
+		}
+		kind = pk->kind;
+		if (at >= pk->size) {
+			rw_unlock_shared(rm);
+			bzero(dst, len);
+			break;
+		}
+		whole = (kind & 1) != 0 ? pk->size : APFS_PIECE;
+		in = (size_t)(at % whole);
+		gives = (size_t)MIN(whole, pk->size - (at - in));
+		n = (kind & 1) != 0 ? pk->length - sizeof(struct apfs_decmpfs_disk_header) : pk->at[2 * (at / whole) + 1];
+		if ((src = kalloc_data(n, Z_WAITOK)) == NULL) {
+			error = ENOMEM;
+		} else {
+			error = (kind & 1) != 0 ? apfs_fs_xattr_read(&rm->rm_v, node->n_id, APFS_DECMPFS_XATTR_NAME,
+			    sizeof(struct apfs_decmpfs_disk_header), src, n, &got, &size) :
+			    apfs_fs_xattr_read(&rm->rm_v, node->n_id, APFS_RSRC_FORK_XATTR_NAME, pk->at[2 * (at / whole)], src, n, &got, &size);
+			if (error == 0 && got != n) {
+				error = EIO;
+			}
+		}
+		rw_unlock_shared(rm);
+		take = MIN(len, gives - in);
+		if (error == 0 && take != gives && (piece = kalloc_data(gives, Z_WAITOK)) == NULL) {
+			error = ENOMEM;
+		}
+		if (error == 0) {
+			error = apfs_unpack(kind, src, n, piece != NULL ? piece : dst, gives);
+			if (error == EIO && os_atomic_inc(&rm->rm_n_bad_pieces, relaxed) <= 8) {
+				printf("apfs-rw: inode %llu: a piece of kind %u at %llu does not unpack\n", (unsigned long long)node->n_id,
+				    kind, (unsigned long long)(at - in));
+			}
+		}
+		if (error == 0 && piece != NULL) {
+			memcpy(dst, piece + in, take);
+		}
+		if (piece != NULL) {
+			kfree_data(piece, gives);
+		}
+		if (src != NULL) {
+			kfree_data(src, n);
+		}
+		at += take;
+		dst += take;
+		len -= take;
+		os_atomic_inc(&rm->rm_n_unpack, relaxed);
+	}
+	os_atomic_add(&rm->rm_t_unpack, rw_us(t0), relaxed);
+	return error;
+}
+
+/*
+ * NODE, kept compressed, made a plain file again: its bytes its own, or (not KEEP: it is about to be cut to nothing)
+ * none. The bytes are written first and the flag goes last, with the attributes: whatever stops this before, the file
+ * is as it was. n_size held, exclusive; the mount's lock not.
+ */
+static int
+rw_unpack(struct apfs_rwnode *node, bool keep)
+{
+	struct apfs_rwmount *rm = node->n_mount;
+	struct rw_packed *old = NULL;
+	struct apfs_fs_inode st;
+	struct apfs_fs_attr a;
+	uint8_t *piece = NULL;
+	uint64_t size;
+	int error = 0;
+
+	rw_lock_shared(rm);
+	size = node->n_packed != NULL ? node->n_packed->size : 0;
+	error = node->n_packed == NULL ? 0 : node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+	rw_unlock_shared(rm);
+	if (node->n_packed == NULL || error != 0) {
+		return error;
+	}
+	if (keep && size != 0 && (piece = kalloc_data(APFS_PIECE, Z_WAITOK)) == NULL) {
+		return ENOMEM;
+	}
+	for (uint64_t at = 0; keep && at < size && error == 0; at += APFS_PIECE) {
+		const size_t n = (size_t)MIN((uint64_t)APFS_PIECE, size - at);
+
+		if ((error = rw_unpacked(rm, node, at, piece, n)) != 0) {
+			break;
+		}
+		rw_lock(rm);
+		if ((error = rw_may_change(rm, APFS_PIECE / 4096)) == 0) {
+			rw_begin(rm);
+			error = rw_changed(rm, apfs_fs_write(&rm->rm_v, node->n_id, at, piece, n), "unpacking a file");
+		}
+		rw_unlock(rm);
+	}
+	if (piece != NULL) {
+		kfree_data(piece, APFS_PIECE);
+	}
+	rw_lock(rm);
+	if (error != 0) {
+		/* (what was written is nobody's: the file is still the compressed one) */
+		if (rw_cut(rm, node->n_id, 0) == 0 && rw_may_change_with(rm, APFS_RW_RESERVE_FREE, 0) == 0) {
+			rw_begin(rm);
+			(void)rw_changed(rm, apfs_fs_truncate(&rm->rm_v, node->n_id, 0), "unpacking a file");
+		}
+	} else if ((error = rw_may_change_with(rm, APFS_RW_RESERVE_FREE, 0)) == 0) {
+		bzero(&a, sizeof(a));
+		a.bsd_flags = st.bsd_flags & ~(uint32_t)UF_COMPRESSED;
+		a.mtime = st.mtime;
+		rw_begin(rm);
+		error = rw_changed(rm, apfs_fs_setattr(&rm->rm_v, node->n_id, APFS_SET_FLAGS | APFS_SET_PACKED | APFS_SET_MTIME, &a),
+		    "unpacking a file");
+		if (error == 0) {
+			static const char *const names[] = { APFS_DECMPFS_XATTR_NAME, APFS_RSRC_FORK_XATTR_NAME };
+
+			old = node->n_packed;
+			node->n_packed = NULL;
+			for (uint32_t i = 0; i < 2 && !rm->rm_broken; i++) {
+				rw_begin(rm);
+				(void)rw_changed(rm, apfs_fs_removexattr(&rm->rm_v, node->n_id, names[i]), "unpacking a file");
+			}
+		}
+	}
+	map_drop(rm, node);
+	rw_unlock(rm);
+	packed_free(old);
+	return error;
+}
+
+/*
+ * UF_COMPRESSED asked for: VP is what its attributes say from now on, and what it held goes. Without the attribute the
+ * flag is not taken and nobody is told, as decmpfs has it; one this driver cannot unpack is refused. n_size held, exclusive.
+ */
+static int
+rw_pack(vnode_t vp)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct rw_packed *pk = NULL;
+	struct apfs_fs_inode st;
+	struct apfs_fs_attr a;
+	int error;
+
+	rw_lock(rm);
+	if ((error = rw_may_change_with(rm, APFS_RW_RESERVE_FREE, 0)) != 0 ||
+	    (error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st)) != 0 ||
+	    (error = packed_get(rm, node->n_id, &pk)) != 0) {
+		rw_unlock(rm);
+		return error == ENOATTR ? 0 : error;
+	}
+	bzero(&a, sizeof(a));
+	a.bsd_flags = st.bsd_flags | UF_COMPRESSED;
+	a.packed = true;
+	a.unpacked = pk->size;
+	rw_begin(rm);
+	error = rw_changed(rm, apfs_fs_setattr(&rm->rm_v, node->n_id, APFS_SET_FLAGS | APFS_SET_PACKED, &a), "compressing a file");
+	rw_unlock(rm);
+	if (error != 0) {
+		packed_free(pk);
+		return error;
+	}
+	/* (its pages, if it had any, are of the bytes that go) */
+	(void)ubc_setsize(vp, 0);
+	rw_lock(rm);
+	if (rw_cut(rm, node->n_id, 0) == 0 && rw_may_change_with(rm, APFS_RW_RESERVE_FREE, 0) == 0) {
+		rw_begin(rm);
+		(void)rw_changed(rm, apfs_fs_truncate(&rm->rm_v, node->n_id, 0), "compressing a file");
+	}
+	rw_unpromise(rm, node, node->n_promised);
+	map_drop(rm, node);
+	node->n_packed = pk;
+	rw_unlock(rm);
+	(void)ubc_setsize(vp, (off_t)a.unpacked);
+	return 0;
+}
+
+/* A plain file of VP before somebody changes it (no lock held) */
+static int
+rw_plain(vnode_t vp)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	int error;
+
+	if (node->n_packed == NULL) {
+		return 0;
+	}
+	lck_rw_lock_exclusive(&node->n_size);
+	error = rw_unpack(node, true);
+	lck_rw_unlock_exclusive(&node->n_size);
+	return error;
+}
+
+/* Is NAME one of the two attributes a compressed file is kept in, and not to be seen? */
+static bool
+packed_hides(struct apfs_rwnode *node, const char *name, int options)
+{
+	return node->n_packed != NULL && !(options & XATTR_SHOWCOMPRESSION) &&
+	       (strcmp(name, APFS_DECMPFS_XATTR_NAME) == 0 || strcmp(name, APFS_RSRC_FORK_XATTR_NAME) == 0);
+}
+
 static void
 node_free(struct apfs_rwnode *node)
 {
+	packed_free(node->n_packed);
 	lck_rw_destroy(&node->n_size, &apfs_rw_grp);
 	if (node->n_fixed != NULL) {
 		kfree_data_addr(node->n_fixed);
@@ -883,6 +1194,16 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 		break;
 	}
 
+	if (node->n_type == VREG && (st.bsd_flags & UF_COMPRESSED)) {
+		rw_lock_shared(rm);
+		error = packed_get(rm, id, &node->n_packed);
+		rw_unlock_shared(rm);
+		if (error == 0) {
+			st.size = node->n_packed->size;
+		} else if (os_atomic_inc(&rm->rm_n_bad_pieces, relaxed) <= 8) {
+			printf("apfs-rw: inode %llu says it is compressed, and how cannot be read (%d)\n", (unsigned long long)id, error);
+		}
+	}
 	bzero(&param, sizeof(param));
 	param.vnfs_mp = rm->rm_mp;
 	param.vnfs_vtype = node->n_type;
@@ -1151,6 +1472,8 @@ rw_still(struct apfs_rwmount *rm, struct apfs_rwnode *dir, struct componentname 
 	return (node != NULL ? error == 0 && id == node->n_id : error == ENOENT) ? 0 : moved;
 }
 
+static int rw_remove_directory(struct apfs_rwnode *dir, struct apfs_rwnode *node, struct componentname *cnp);
+
 static int
 apfs_rw_remove(struct vnop_remove_args *ap)
 {
@@ -1159,8 +1482,13 @@ apfs_rw_remove(struct vnop_remove_args *ap)
 	bool orphaned = false;
 	int error;
 
+	/*
+	 * unlinkat(AT_REMOVEDIR | AT_SYSTEM_DISCARDED) comes here and not to VNOP_RMDIR(), which has no flags (rmdirat_internal()): how
+	 * iOS throws away directories that nobody needs any more. Refused, those of /private/var/dirs_cleaner stayed for ever, and
+	 * deleted_helper went through them every day (boot 163: 3811 refusals in ten seconds).
+	 */
 	if (node->n_type == VDIR) {
-		return EPERM;
+		return (ap->a_flags & VNODE_REMOVE_SYSTEM_DISCARDED) != 0 ? rw_remove_directory(dir, node, ap->a_cnp) : EPERM;
 	}
 	if ((ap->a_flags & VNODE_REMOVE_NODELETEBUSY) && vnode_isinuse(ap->a_vp, 0)) {
 		return EBUSY;
@@ -1186,22 +1514,16 @@ apfs_rw_remove(struct vnop_remove_args *ap)
 }
 
 static int
-apfs_rw_rmdir(struct vnop_rmdir_args *ap)
+rw_remove_directory(struct apfs_rwnode *dir, struct apfs_rwnode *node, struct componentname *cnp)
 {
-	struct apfs_rwnode *dir = NODE(ap->a_dvp), *node = NODE(ap->a_vp);
 	struct apfs_rwmount *rm = dir->n_mount;
 	bool orphaned = false;
 	int error;
 
-	if (node->n_type != VDIR) {
-		return ENOTDIR;
-	}
 	rw_lock(rm);
-	if ((error = rw_may_change_with(rm, APFS_RW_RESERVE_FREE, 0)) == 0 &&
-	    (error = rw_still(rm, dir, ap->a_cnp, node, ENOENT)) == 0) {
+	if ((error = rw_may_change_with(rm, APFS_RW_RESERVE_FREE, 0)) == 0 && (error = rw_still(rm, dir, cnp, node, ENOENT)) == 0) {
 		rw_begin(rm);
-		error = apfs_fs_remove(&rm->rm_v, dir->n_id, ap->a_cnp->cn_nameptr, (size_t)ap->a_cnp->cn_namelen, false,
-		    &orphaned);
+		error = apfs_fs_remove(&rm->rm_v, dir->n_id, cnp->cn_nameptr, (size_t)cnp->cn_namelen, false, &orphaned);
 		error = rw_changed(rm, error, "removing a directory");
 		if (error == 0) {
 			node->n_gone = true;
@@ -1209,6 +1531,14 @@ apfs_rw_rmdir(struct vnop_rmdir_args *ap)
 	}
 	rw_unlock(rm);
 	return error;
+}
+
+static int
+apfs_rw_rmdir(struct vnop_rmdir_args *ap)
+{
+	struct apfs_rwnode *node = NODE(ap->a_vp);
+
+	return node->n_type != VDIR ? ENOTDIR : rw_remove_directory(NODE(ap->a_dvp), node, ap->a_cnp);
 }
 
 static int
@@ -1352,9 +1682,13 @@ rw_clone_file(struct apfs_rwmount *rm, uint64_t src, struct apfs_rwnode *dir, st
 		error = rw_changed(rm, apfs_fs_copy_xattrs(&rm->rm_v, src, *id, with_acl), "cloning");
 	}
 	if (error == 0 && (error = rw_may_change(rm, 0)) == 0) {
-		/* (the times again: the bytes that came moved them) */
+		struct apfs_fs_attr last = *a;
+
+		/* (the times again: the bytes that came moved them; and that it is compressed, now that it can be read) */
+		last.bsd_flags |= a->packed ? UF_COMPRESSED : 0;
 		rw_begin(rm);
-		error = rw_changed(rm, apfs_fs_setattr(&rm->rm_v, *id, mask & (APFS_SET_MTIME | APFS_SET_ATIME), a), "cloning");
+		error = rw_changed(rm, apfs_fs_setattr(&rm->rm_v, *id, (mask & (APFS_SET_MTIME | APFS_SET_ATIME)) |
+		    (a->packed ? APFS_SET_FLAGS | APFS_SET_PACKED : 0), &last), "cloning");
 	}
 	if (error == 0) {
 		rw_begin(rm);
@@ -1420,6 +1754,8 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 	if ((flags & VNODE_CLONEFILE_NOOWNERCOPY) && src->n_type == VREG) {
 		a.mode &= (uint16_t)~(S_ISUID | S_ISGID);
 	}
+	a.packed = src->n_packed != NULL;       /* (S10 port: a compressed file's clone is one: its attributes come with it) */
+	a.unpacked = a.packed ? src->n_packed->size : 0;
 	if (src->n_type == VREG) {
 		/* (the name first: a gigabyte is not copied to hear that it is taken) */
 		uint64_t there;
@@ -1677,6 +2013,17 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 		/* (the page cache's size: ahead of the inode's for the length of a write) */
 		size = MAX(st.size, (uint64_t)ubc_getsize(vp));
 		alloc = st.alloced - st.sparse;
+		if (node->n_packed != NULL) {
+			uint64_t blocks = 0;
+
+			/* (S10 port: a compressed file's bytes are its attributes') */
+			size = (uint64_t)ubc_getsize(vp);
+			rw_lock_shared(rm);
+			if (apfs_fs_xattr_blocks(&rm->rm_v, node->n_id, &blocks) == 0) {
+				alloc += blocks * 4096;
+			}
+			rw_unlock_shared(rm);
+		}
 	} else {
 		size = st.size;
 		alloc = st.alloced;
@@ -1822,6 +2169,10 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		 * asked, and a truncation refused (a full volume) had lost what they held and nothing else had it.
 		 */
 		lck_rw_lock_exclusive(&node->n_size);
+		if ((error = rw_unpack(node, size != 0)) != 0) {
+			lck_rw_unlock_exclusive(&node->n_size);
+			return error;
+		}
 		old = (uint64_t)ubc_getsize(vp);
 		reserve = size <= old ? APFS_RW_RESERVE_FREE : APFS_RW_RESERVE;
 		rw_lock(rm);
@@ -1885,7 +2236,16 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		VATTR_SET_SUPPORTED(vap, va_gid);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_flags)) {
-		/* (UF_COMPRESSED is not kept: a file here is never compressed, and the flag would make it read as empty) */
+		const bool packed = (vap->va_flags & UF_COMPRESSED) != 0;
+
+		if (node->n_type == VREG && packed != (node->n_packed != NULL)) {
+			lck_rw_lock_exclusive(&node->n_size);
+			error = !packed ? rw_unpack(node, true) : node->n_packed == NULL ? rw_pack(vp) : 0;
+			lck_rw_unlock_exclusive(&node->n_size);
+			if (error != 0) {
+				return error;
+			}
+		}
 		a.bsd_flags = vap->va_flags & ~(uint32_t)UF_COMPRESSED;
 		mask |= APFS_SET_FLAGS;
 		VATTR_SET_SUPPORTED(vap, va_flags);
@@ -1921,6 +2281,9 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 	rw_lock(rm);
 	if ((error = rw_may_change_with(rm, APFS_RW_RESERVE_DATA, 0)) == 0 && (error = (node->n_gone ? ENOENT : 0)) == 0) {
 		rw_begin(rm);
+		if (node->n_packed != NULL) {
+			a.bsd_flags |= UF_COMPRESSED;   /* (S10 port: only with what makes it one) */
+		}
 		if ((mask & APFS_SET_FLAGS) && (a.bsd_flags & UF_TRACKED)) {
 			struct apfs_fs_inode st;
 
@@ -2053,6 +2416,10 @@ apfs_rw_write(struct vnop_write_args *ap)
 		return 0;
 	}
 	resid = (uint64_t)uio_resid(uio);
+again:
+	if ((error = rw_plain(vp)) != 0) {
+		return error;
+	}
 	/*
 	 * S10 port: one at a time when the length moves, together otherwise. Two appends, or two threads writing a new
 	 * file's pieces, had read the same length: one's bytes were zeroed, or written over, by the other's.
@@ -2067,6 +2434,15 @@ apfs_rw_write(struct vnop_write_args *ap)
 	}
 	if (alone) {
 		lck_rw_lock_exclusive(&node->n_size);
+	}
+	if (node->n_packed != NULL) {
+		/* (compressed by another thread since it was looked at) */
+		if (alone) {
+			lck_rw_unlock_exclusive(&node->n_size);
+		} else {
+			lck_rw_unlock_shared(&node->n_size);
+		}
+		goto again;
 	}
 	size = ubc_getsize(vp);
 	if (ap->a_ioflag & IO_APPEND) {
@@ -2241,6 +2617,16 @@ apfs_rw_blockmap(struct vnop_blockmap_args *ap)
 	if (ap->a_foffset < 0) {
 		return EINVAL;
 	}
+	if (node->n_packed != NULL) {
+		if (ap->a_flags & VNODE_WRITE) {
+			return EIO;             /* (who writes has made it a plain file: rw_plain) */
+		}
+		*ap->a_bpn = (daddr64_t)(RW_PACKED_BLK | (int64_t)((uint64_t)ap->a_foffset / rm->rm_devblock));
+		if (ap->a_run != NULL) {
+			*ap->a_run = ap->a_size;
+		}
+		return 0;
+	}
 	want = (in + ap->a_size + bs - 1) / bs;
 	if (want == 0) {
 		want = 1;
@@ -2264,6 +2650,23 @@ apfs_rw_strategy(struct vnop_strategy_args *ap)
 	uint64_t t0 = mach_absolute_time();
 	int error;
 
+	if (buf_blkno(ap->a_bp) != -1 && (buf_blkno(ap->a_bp) & RW_PACKED_BLK)) {
+		caddr_t to = NULL;
+
+		/* (S10 port: bytes of a compressed file, unpacked into the pages) */
+		error = !(buf_flags(ap->a_bp) & B_READ) ? EIO : buf_map(ap->a_bp, &to);
+		if (error == 0) {
+			error = rw_unpacked(node->n_mount, node, (uint64_t)(buf_blkno(ap->a_bp) & ~RW_PACKED_BLK) * node->n_mount->rm_devblock,
+			    (uint8_t *)to, buf_count(ap->a_bp));
+			(void)buf_unmap(ap->a_bp);
+		}
+		if (error != 0) {
+			buf_seterror(ap->a_bp, error);
+		}
+		buf_setresid(ap->a_bp, error != 0 ? buf_count(ap->a_bp) : 0);
+		buf_biodone(ap->a_bp);
+		return 0;
+	}
 	if (!(buf_flags(ap->a_bp) & B_READ)) {
 		node->n_written = true;
 	}
@@ -2363,9 +2766,10 @@ apfs_rw_fsync(struct vnop_fsync_args *ap)
 }
 
 static int
-apfs_rw_mmap(__unused struct vnop_mmap_args *ap)
+apfs_rw_mmap(struct vnop_mmap_args *ap)
 {
-	return 0;
+	/* (S10 port: pages that may be written through the mapping are a plain file's) */
+	return vnode_isreg(ap->a_vp) && (ap->a_fflags & PROT_WRITE) ? rw_plain(ap->a_vp) : 0;
 }
 
 static int
@@ -2710,6 +3114,83 @@ apfs_rw_pathconf(struct vnop_pathconf_args *ap)
 
 /* ---- extended attributes ---- */
 
+/*
+ * S10 port: the resource fork is a file of its own to who asks for it with a position (getxattr(2), setxattr(2)): so many
+ * bytes from there on, as many as there are; or put there, the rest left as it is. Every write was taken for the whole
+ * of it, and of a fork written in parts only the last was kept.
+ */
+static int
+rw_fork_get(struct apfs_rwmount *rm, struct apfs_rwnode *node, struct uio *uio)
+{
+	const size_t room = (size_t)MIN((uint64_t)uio_resid(uio), 256u << 10);
+	uint8_t *part;
+	uint64_t got, size;
+	int error = 0;
+
+	if (uio_offset(uio) < 0) {
+		return EINVAL;
+	}
+	if (room == 0) {
+		return 0;
+	}
+	if ((part = kalloc_data(room, Z_WAITOK)) == NULL) {
+		return ENOMEM;
+	}
+	while (error == 0 && uio_resid(uio) > 0) {
+		rw_lock_shared(rm);
+		error = apfs_fs_xattr_read(&rm->rm_v, node->n_id, APFS_RSRC_FORK_XATTR_NAME, (uint64_t)uio_offset(uio), part,
+		    MIN((uint64_t)uio_resid(uio), room), &got, &size);
+		rw_unlock_shared(rm);
+		if (error != 0 || got == 0) {
+			break;
+		}
+		error = uiomove((caddr_t)part, (int)got, uio);
+	}
+	kfree_data(part, room);
+	return error;
+}
+
+static int
+rw_fork_put(struct apfs_rwmount *rm, struct apfs_rwnode *node, struct uio *uio, int xflags)
+{
+	const size_t room = (size_t)MIN((uint64_t)uio_resid(uio), 256u << 10);
+	uint8_t *part;
+	uint64_t got, size;
+	int error = 0;
+
+	if (uio_offset(uio) < 0) {
+		return EINVAL;
+	}
+	if ((part = kalloc_data(MAX(room, (size_t)1), Z_WAITOK)) == NULL) {
+		return ENOMEM;
+	}
+	do {
+		const uint64_t off = (uint64_t)uio_offset(uio);
+		const uint32_t n = (uint32_t)MIN((uint64_t)uio_resid(uio), room);
+
+		if (n != 0 && (error = uiomove((caddr_t)part, (int)n, uio)) != 0) {
+			break;
+		}
+		rw_lock(rm);
+		size = 0;
+		error = node->n_gone ? ENOENT : apfs_fs_xattr_read(&rm->rm_v, node->n_id, APFS_RSRC_FORK_XATTR_NAME, 0, part, 0, &got, &size);
+		if (error == 0 || error == ENOATTR) {
+			/* (what is between its end and the position is written too, as zeroes) */
+			error = off > size && off - size > APFS_RW_MAX_XATTR ? EFBIG :
+			    rw_may_change(rm, (MAX(off + n, size) - size) / 4096 + 2);
+		}
+		if (error == 0) {
+			rw_begin(rm);
+			error = rw_changed(rm, apfs_fs_xattr_write(&rm->rm_v, node->n_id, APFS_RSRC_FORK_XATTR_NAME, off, part, n, xflags),
+			    "writing a resource fork");
+		}
+		rw_unlock(rm);
+		xflags = 0;
+	} while (error == 0 && uio_resid(uio) > 0);
+	kfree_data(part, MAX(room, (size_t)1));
+	return error;
+}
+
 static int
 apfs_rw_getxattr(struct vnop_getxattr_args *ap)
 {
@@ -2719,8 +3200,11 @@ apfs_rw_getxattr(struct vnop_getxattr_args *ap)
 	void *copy = NULL;
 	int error;
 
-	if (strcmp(ap->a_name, APFS_SYMLINK_EA_NAME) == 0) {
+	if (strcmp(ap->a_name, APFS_SYMLINK_EA_NAME) == 0 || packed_hides(node, ap->a_name, ap->a_options)) {
 		return ENOATTR;
+	}
+	if (ap->a_uio != NULL && strcmp(ap->a_name, APFS_RSRC_FORK_XATTR_NAME) == 0) {
+		return rw_fork_get(rm, node, ap->a_uio);
 	}
 	rw_lock_shared(rm);
 	error = apfs_fs_getxattr(&rm->rm_v, node->n_id, ap->a_name, NULL, 0, &len);
@@ -2760,6 +3244,18 @@ apfs_rw_setxattr(struct vnop_setxattr_args *ap)
 	void *data = NULL;
 	int error, xflags = 0;
 
+	if (ap->a_options & XATTR_CREATE) {
+		xflags |= APFS_XATTR_CREATE;
+	}
+	if (ap->a_options & XATTR_REPLACE) {
+		xflags |= APFS_XATTR_REPLACE;
+	}
+	if (packed_hides(node, ap->a_name, 0) && (error = rw_plain(ap->a_vp)) != 0) {
+		return error;
+	}
+	if (strcmp(ap->a_name, APFS_RSRC_FORK_XATTR_NAME) == 0) {
+		return rw_fork_put(rm, node, ap->a_uio, xflags);
+	}
 	if (size > APFS_RW_MAX_XATTR || strlen(ap->a_name) > XATTR_MAXNAMELEN) {
 		return E2BIG;
 	}
@@ -2774,12 +3270,6 @@ apfs_rw_setxattr(struct vnop_setxattr_args *ap)
 			kfree_data(data, size);
 			return error;
 		}
-	}
-	if (ap->a_options & XATTR_CREATE) {
-		xflags |= APFS_XATTR_CREATE;
-	}
-	if (ap->a_options & XATTR_REPLACE) {
-		xflags |= APFS_XATTR_REPLACE;
 	}
 	rw_lock(rm);
 	if ((error = rw_may_change(rm, size / 4096 + 1)) == 0 && (error = node->n_gone ? ENOENT : 0) == 0) {
@@ -2801,8 +3291,12 @@ apfs_rw_removexattr(struct vnop_removexattr_args *ap)
 	struct apfs_rwmount *rm = node->n_mount;
 	int error;
 
-	if (strcmp(ap->a_name, APFS_SYMLINK_EA_NAME) == 0) {
+	if (strcmp(ap->a_name, APFS_SYMLINK_EA_NAME) == 0 || packed_hides(node, ap->a_name, ap->a_options)) {
 		return ENOATTR;
+	}
+	if (packed_hides(node, ap->a_name, 0)) {
+		/* (S10 port: a compressed file without it would be nothing: the plain one has neither) */
+		return rw_plain(ap->a_vp);
 	}
 	rw_lock(rm);
 	if ((error = rw_may_change_with(rm, APFS_RW_RESERVE_FREE, 0)) == 0) {
@@ -2816,6 +3310,8 @@ apfs_rw_removexattr(struct vnop_removexattr_args *ap)
 struct lx_ctx {
 	char   *buf;
 	size_t  used, room;
+	struct apfs_rwnode *node;
+	int     options;
 };
 
 static int
@@ -2823,6 +3319,9 @@ lx_cb(void *ctx, const char *name, size_t len)
 {
 	struct lx_ctx *lx = ctx;
 
+	if (packed_hides(lx->node, name, lx->options)) {
+		return 0;
+	}
 	if (lx->buf != NULL && lx->used + len + 1 <= lx->room) {
 		memcpy(lx->buf + lx->used, name, len);
 		lx->buf[lx->used + len] = 0;
@@ -2836,7 +3335,7 @@ apfs_rw_listxattr(struct vnop_listxattr_args *ap)
 {
 	struct apfs_rwnode *node = NODE(ap->a_vp);
 	struct apfs_rwmount *rm = node->n_mount;
-	struct lx_ctx lx = { NULL, 0, 0 };
+	struct lx_ctx lx = { NULL, 0, 0, node, ap->a_options };
 	int error;
 
 	for (int tries = 0; tries < 4; tries++) {
@@ -3305,11 +3804,13 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		used += (size_t)snprintf(buf + used, 8192 - used,
 		    "  us/count: device reads %llu/%llu, writes %llu/%llu, flushes %llu/%llu; make %llu/%llu, vnode_create %llu/%llu, "
 		    "remove %llu/%llu, purge %llu, blockmap %llu/%llu, a write's metadata %llu/%llu, cluster_write %llu, "
-		    "push at close %llu/%llu, the lock waited %llu/%llu (shared %llu/%llu), strategy %llu/%llu\n",
+		    "push at close %llu/%llu, the lock waited %llu/%llu (shared %llu/%llu), strategy %llu/%llu, unpacking %llu/%llu "
+		    "(%u refused)\n",
 		    rm->rm_t_dread, rm->rm_n_dread, rm->rm_t_dwrite, rm->rm_n_dwrite, rm->rm_t_flush, rm->rm_n_flush, rm->rm_t_make,
 		    rm->rm_n_make, rm->rm_t_vcreate, rm->rm_n_vcreate, rm->rm_t_remove, rm->rm_n_remove, rm->rm_t_purge, rm->rm_t_map,
 		    rm->rm_n_map, rm->rm_t_wmeta, rm->rm_n_wmeta, rm->rm_t_cwrite, rm->rm_t_push, rm->rm_n_push, rm->rm_t_lock,
-		    rm->rm_n_lock, rm->rm_t_slock, rm->rm_n_slock, rm->rm_t_strategy, rm->rm_n_strategy);
+		    rm->rm_n_lock, rm->rm_t_slock, rm->rm_n_slock, rm->rm_t_strategy, rm->rm_n_strategy, rm->rm_t_unpack,
+		    rm->rm_n_unpack, rm->rm_n_bad_pieces);
 		used += (size_t)snprintf(buf + used, 8192 - used, "  the lock held (us: count, all, longest):");
 		for (int i = 0; i < HOLD_SITES && rm->rm_hold[i].name != NULL && used < 7800; i++) {
 			used += (size_t)snprintf(buf + used, 8192 - used, " %s %llu/%llu/%llu;", rm->rm_hold[i].name,

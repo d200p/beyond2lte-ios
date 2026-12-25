@@ -355,7 +355,9 @@ enum {
 #define VATTR_RETURN(v, a, x) ((v)->a = (x), VATTR_SET_SUPPORTED(v, a))
 #define PROTECTION_CLASS_C 3
 #define PROTECTION_CLASS_D 4
+#define UF_NODUMP 0x01
 #define UF_COMPRESSED 0x20
+#define PROT_WRITE 0x02
 #define UF_TRACKED 0x40
 #define UF_DATAVAULT 0x80
 #define SF_RESTRICTED 0x80000
@@ -441,6 +443,12 @@ ARGS(strategy, buf_t a_bp;);
 #define buf_biowait(b) ((b)->error)
 #define buf_vnode(b) ((b)->file)
 #define buf_flags(b) ((b)->write ? B_WRITE : B_READ)
+#define buf_blkno(b) ((daddr64_t)(b)->blkno)
+#define buf_map(b, p) (*(p) = (caddr_t)(b)->data, 0)
+#define buf_unmap(b) 0
+#define buf_seterror(b, e) ((b)->error = (e))
+#define buf_setresid(b, n) ((void)(n))
+#define buf_biodone(b) ((void)0)
 #define buf_strategy(vp, ap) ((void)(vp), VNOP_STRATEGY((ap)->a_bp))
 #define VNOP_STRATEGY(b) ((b)->error = disk_io((b)->write, (b)->blkno * DB, (b)->data, (b)->count), 0)
 #define DKIOCGETBLOCKSIZE 1
@@ -863,11 +871,13 @@ struct dirent { uint64_t d_fileno, d_seekoff; uint16_t d_reclen, d_namlen; uint8
 #define VNODE_READDIR_EXTENDED 1
 #define VNODE_READDIR_REQSEEKOFF 2
 #define VNODE_REMOVE_NODELETEBUSY 1
+#define VNODE_REMOVE_SYSTEM_DISCARDED 0x10
 #define VNODE_CLONEFILE_NOOWNERCOPY 2
 #define VFS_RENAME_SWAP 2
 #define VFS_RENAME_EXCL 4
 #define XATTR_CREATE 2
 #define XATTR_REPLACE 4
+#define XATTR_SHOWCOMPRESSION 0x20
 #define XATTR_MAXNAMELEN 127
 #undef _IOR
 #undef _IOW

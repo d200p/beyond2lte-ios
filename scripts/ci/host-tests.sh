@@ -177,6 +177,7 @@ python3 tests/test_touch_still.py
 python3 tests/test_touch_pace.py
 python3 tests/test_ufs_shared_pages.py
 python3 tests/test_unpack.py
+python3 tests/test_apfs_unpack.py
 python3 tests/test_two_samples.py
 python3 tests/test_native_metallib.py
 python3 tests/test_reflection.py

@@ -7,7 +7,7 @@ af2c289, fs/apfs); how it is entered among the file systems follows its
 
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -238,6 +238,19 @@
+@@ -238,6 +238,20 @@
  bsd/dev/b2l_mfc_dec.c optional b2l
  bsd/dev/b2l_haptic.c optional b2l
  bsd/dev/b2l_shub.c optional b2l
@@ -23,6 +23,7 @@ af2c289, fs/apfs); how it is entered among the file systems follows its
 +bsd/miscfs/apfs/apfs_w.c optional b2l
 +bsd/miscfs/apfs/apfs_bt.c optional b2l
 +bsd/miscfs/apfs/apfs_fsw.c optional b2l
++bsd/miscfs/apfs/apfs_unpack.c optional b2l
 +bsd/miscfs/apfs/apfs_rw.c optional b2l
  bsd/net/flowadv.c			optional networking bound-checks
  bsd/net/content_filter.c		optional content_filter bound-checks

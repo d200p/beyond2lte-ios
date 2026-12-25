@@ -12,6 +12,7 @@
 #include "apfs_kernel_model.h"
 #define printf model_printf
 #include "apfs_fsw.h"
+#include "apfs_unpack.h"
 #include "apfs_rw_body.h"               /* (apfs_rw.c less its #includes and what only a real kernel can use) */
 #undef printf
 
@@ -588,6 +589,366 @@ case_lengths(void)
 	CHECK(put_bytes(vp, 0, "end", 3, IO_APPEND) == 0 && get_bytes(vp, 0, b, 40) == 12 && memcmp(b + 8, "zend", 4) == 0);
 	CHECK(put_bytes(vp, 0, "S", 1, IO_SYNC) == 0 && !VOLUME->rm_dirty && dirty_pages() == 0);
 	vnode_put(vp);
+	ALIVE();
+}
+
+/* unlinkat(AT_REMOVEDIR | AT_SYSTEM_DISCARDED): a directory that comes as a file does (rmdirat_internal()); without the flag it is none */
+static void
+case_discarded(void)
+{
+	vnode_t dir = opened(root, "discarded", VDIR), in = opened(dir, "in", VREG), vp;
+	struct componentname c = cn("discarded", 2);
+	struct vnop_remove_args a = { .a_dvp = root, .a_vp = dir, .a_cnp = &c };
+
+	vnode_put(in);
+	CHECK(apfs_rw_remove(&a) == EPERM);
+	a.a_flags = VNODE_REMOVE_SYSTEM_DISCARDED;
+	CHECK(apfs_rw_remove(&a) == ENOTEMPTY && lookup(root, "discarded", 0, &vp) == 0);
+	vnode_put(vp);
+	CHECK(unlink_name(dir, "in") == 0 && apfs_rw_remove(&a) == 0);
+	CHECK(lookup(root, "discarded", 0, &vp) == ENOENT && apfs_rw_remove(&a) != 0);
+	vnode_put(dir);
+	unmount_it();
+	CHECK(mount_it() == 0 && lookup(root, "discarded", 0, &vp) == ENOENT);
+	ALIVE();
+}
+
+/* ---- files kept compressed (round 153) ---- */
+
+#define FORK "com.apple.ResourceFork"
+#define HEAD "com.apple.decmpfs"
+
+static int
+fork_io(vnode_t vp, uint64_t at, void *p, uint64_t n, int options, bool write, uint64_t *moved)
+{
+	struct uio u = { .p = p, .off = (int64_t)at, .resid = (int64_t)n, .write = write };
+	struct vnop_setxattr_args s = { .a_vp = vp, .a_name = FORK, .a_uio = &u, .a_options = options };
+	struct vnop_getxattr_args g = { .a_vp = vp, .a_name = FORK, .a_uio = &u, .a_options = options };
+	int error = write ? apfs_rw_setxattr(&s) : apfs_rw_getxattr(&g);
+
+	if (moved != NULL) {
+		*moved = n - (uint64_t)u.resid;
+	}
+	return error;
+}
+
+static int
+attr_size(vnode_t vp, const char *name, int options, size_t *size)
+{
+	struct vnop_getxattr_args g = { .a_vp = vp, .a_name = name, .a_size = size, .a_options = options };
+
+	return apfs_rw_getxattr(&g);
+}
+
+static size_t
+names_size(vnode_t vp, int options)
+{
+	size_t size = 0;
+	struct vnop_listxattr_args a = { .a_vp = vp, .a_size = &size, .a_options = options };
+
+	CHECK(apfs_rw_listxattr(&a) == 0);
+	return size;
+}
+
+static uint32_t
+flags_of(vnode_t vp)
+{
+	struct vnode_attr va;
+	struct vnop_getattr_args a = { .a_vp = vp, .a_vap = &va };
+
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_flags);
+	CHECK(apfs_rw_getattr(&a) == 0);
+	return va.va_flags;
+}
+
+static int
+chflags_it(vnode_t vp, uint32_t flags)
+{
+	struct vnode_attr va;
+	struct vnop_setattr_args a = { .a_vp = vp, .a_vap = &va };
+
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_flags, flags);
+	return apfs_rw_setattr(&a);
+}
+
+static uint8_t plain_bytes[300000];
+
+static void
+head_put(vnode_t vp, uint32_t kind, uint64_t size, const void *more, uint32_t n)
+{
+	uint8_t head[4000] = "fpmc";
+
+	memcpy(head + 4, &kind, 4);
+	memcpy(head + 8, &size, 8);
+	memcpy(head + 16, more, n);
+	CHECK(set_attribute(vp, HEAD, head, 16 + n) == 0);
+}
+
+/* The fork of the first SIZE bytes, every piece as it is behind a byte that says so; given in PARTS bytes at a time, the last first */
+static uint32_t
+fork_put(vnode_t vp, uint32_t kind, uint32_t size, uint32_t parts)
+{
+	const uint32_t count = (size + 65535) / 65536;
+	uint8_t *fork = calloc(1, 400000);
+	uint32_t at = kind == 4 ? 4 + 8 * count : 4 * (count + 1), base = kind == 4 ? 260 : 0;
+
+	if (kind == 4) {
+		fork[2] = 1;
+		memcpy(fork + base, &count, 4);
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		const uint32_t n = MIN(65536u, size - i * 65536), n1 = n + 1, end = at + n1;
+
+		if (kind == 4) {
+			memcpy(fork + base + 4 + 8 * i, &at, 4);
+			memcpy(fork + base + 8 + 8 * i, &n1, 4);
+		} else {
+			memcpy(fork + 4 * i, &at, 4);
+			memcpy(fork + 4 * i + 4, &end, 4);
+		}
+		fork[base + at] = kind == 8 ? 6 : 0xff;
+		memcpy(fork + base + at + 1, plain_bytes + i * 65536, n);
+		at = end;
+	}
+	at += base;
+	for (uint32_t i = (at + parts - 1) / parts; i-- > 0;) {
+		CHECK(fork_io(vp, i * parts, fork + i * parts, MIN(parts, at - i * parts), 0, true, NULL) == 0);
+	}
+	{
+		uint8_t *back = malloc(400000);
+		uint64_t got;
+		size_t whole;
+
+		CHECK(attr_size(vp, FORK, 0, &whole) == 0 && whole == at);
+		CHECK(fork_io(vp, 0, back, 400000, 0, false, &got) == 0 && got == at && memcmp(back, fork, at) == 0);
+		CHECK(at < 5077 || (fork_io(vp, 5000, back, 77, 0, false, &got) == 0 && got == 77 && memcmp(back, fork + 5000, 77) == 0));
+		CHECK(fork_io(vp, at, back, 77, 0, false, &got) == 0 && got == 0);
+		free(back);
+	}
+	free(fork);
+	return at;
+}
+
+static void
+is_plain_bytes(vnode_t vp, uint64_t size)
+{
+	uint8_t *b = malloc(sizeof(plain_bytes) + 1);
+
+	CHECK(attribute(vp, 0) == size);
+	CHECK(get_bytes(vp, 0, b, sizeof(plain_bytes)) == (int64_t)size && memcmp(b, plain_bytes, size) == 0);
+	for (int i = 0; i < 20 && size != 0; i++) {
+		const uint64_t at = rnd((uint32_t)size), n = 1 + rnd(40000);
+
+		CHECK(get_bytes(vp, at, b, n) == (int64_t)MIN(n, size - at) && memcmp(b, plain_bytes + at, MIN(n, size - at)) == 0);
+	}
+	free(b);
+}
+
+static vnode_t
+packed_file(const char *name, uint32_t kind, uint32_t size)
+{
+	vnode_t vp = opened(root, name, VREG);
+	uint8_t inside[3000];
+
+	if (kind & 1) {
+		inside[0] = kind == 7 ? 6 : kind == 9 ? 0xcc : 0xff;
+		memcpy(inside + 1, plain_bytes, size);
+		head_put(vp, kind, size, inside, size + 1);
+	} else {
+		(void)fork_put(vp, kind, size, 50000);
+		head_put(vp, kind, size, "", 0);
+	}
+	CHECK(flags_of(vp) == 0 && chflags_it(vp, UF_COMPRESSED | UF_NODUMP) == 0);
+	return vp;
+}
+
+static void
+case_packed(void)
+{
+	static const struct { uint32_t kind, size; } all[] = { { 3, 2500 }, { 7, 2500 }, { 9, 2500 }, { 11, 1 }, { 13, 2500 },
+		{ 4, 200000 }, { 8, 200000 }, { 10, 65536 }, { 12, 300000 }, { 14, 65537 }, { 12, 0 }, { 9, 0 } };
+	vnode_t vp, dst;
+	size_t n;
+
+	for (size_t i = 0; i < sizeof(plain_bytes); i++) {
+		plain_bytes[i] = (uint8_t)(rnd(256));
+	}
+	for (int i = 0; i < 12; i++) {
+		char name[16], other[16];
+		uint64_t when;
+
+		(void)snprintf(name, sizeof(name), "p%d", i);
+		(void)snprintf(other, sizeof(other), "c%d", i);
+		vp = packed_file(name, all[i].kind, all[i].size);
+		for (int round = 0; round < 2; round++) {
+			CHECK(flags_of(vp) == (UF_COMPRESSED | UF_NODUMP));
+			is_plain_bytes(vp, all[i].size);
+			CHECK(attr_size(vp, HEAD, 0, &n) == ENOATTR && attr_size(vp, FORK, 0, &n) == ENOATTR && names_size(vp, 0) == 0);
+			CHECK(fork_io(vp, 0, plain_bytes, 0, 0, false, NULL) == ENOATTR);
+			CHECK(attr_size(vp, HEAD, XATTR_SHOWCOMPRESSION, &n) == 0 && n >= 16);
+			CHECK(names_size(vp, XATTR_SHOWCOMPRESSION) == sizeof(HEAD) + (all[i].kind & 1 || all[i].size == 0 && i != 10 ? 0 : sizeof(FORK)));
+			CHECK(!(all[i].kind & 1) || attribute(vp, 2) == 0);
+			CHECK((all[i].kind & 1) || all[i].size == 0 || attribute(vp, 2) >= all[i].size / DB);
+			vnode_put(vp);
+			if (round == 0) {
+				if (i % 2) {
+					unmount_it();
+				} else {
+					CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+					crash();
+				}
+				CHECK(mount_it() == 0);
+				vp = opened(root, name, VREG);
+			}
+		}
+		/* a clone is compressed too, and each of the two goes its own way */
+		vp = opened(root, name, VREG);
+		when = attribute(vp, 1);
+		CHECK(clone_name(vp, root, other, &dst) == 0 && flags_of(dst) == UF_COMPRESSED && attribute(dst, 1) == when);
+		is_plain_bytes(dst, all[i].size);
+		CHECK(chflags_it(dst, UF_NODUMP) == 0 && flags_of(dst) == UF_NODUMP && names_size(dst, XATTR_SHOWCOMPRESSION) == 0);
+		CHECK(attribute(dst, 1) == when && attribute(dst, 2) == (all[i].size + DB - 1) / DB);
+		is_plain_bytes(dst, all[i].size);
+		vnode_put(dst);
+		is_plain_bytes(vp, all[i].size);
+		vnode_put(vp);
+	}
+	unmount_it();
+	CHECK(mount_it() == 0);
+	vp = opened(root, "c8", VREG);
+	is_plain_bytes(vp, 300000);
+	vnode_put(vp);
+	ALIVE();
+}
+
+/* Whoever changes a compressed file changes a plain one; and what cannot be unpacked is not taken for one that can */
+static void
+case_unpacked(void)
+{
+	uint8_t b[100], *all = malloc(400000);
+	vnode_t vp, other;
+	size_t n;
+
+	for (size_t i = 0; i < sizeof(plain_bytes); i++) {
+		plain_bytes[i] = (uint8_t)(rnd(256));
+	}
+	/* written to in the middle */
+	vp = packed_file("w", 12, 200000);
+	CHECK(put_bytes(vp, 70000, "changed", 7, 0) == 0 && flags_of(vp) == UF_NODUMP && names_size(vp, XATTR_SHOWCOMPRESSION) == 0);
+	CHECK(attribute(vp, 0) == 200000 && get_bytes(vp, 0, all, 400000) == 200000 && memcmp(all + 70000, "changed", 7) == 0);
+	memcpy(all + 70000, plain_bytes + 70000, 7);
+	CHECK(memcmp(all, plain_bytes, 200000) == 0);
+	vnode_put(vp);
+	/* added to */
+	vp = packed_file("a", 9, 2500);
+	CHECK(put_bytes(vp, 0, "more", 4, IO_APPEND) == 0 && attribute(vp, 0) == 2504 && flags_of(vp) == UF_NODUMP);
+	CHECK(get_bytes(vp, 2490, b, 100) == 14 && memcmp(b, plain_bytes + 2490, 10) == 0 && memcmp(b + 10, "more", 4) == 0);
+	vnode_put(vp);
+	/* cut, made longer, cut to nothing */
+	vp = packed_file("t", 4, 200000);
+	CHECK(set_size(vp, 100000) == 0 && flags_of(vp) == UF_NODUMP);
+	is_plain_bytes(vp, 100000);
+	CHECK(set_size(vp, 0) == 0 && attribute(vp, 0) == 0);
+	vnode_put(vp);
+	vp = packed_file("t0", 12, 300000);
+	CHECK(set_size(vp, 0) == 0 && attribute(vp, 0) == 0 && attribute(vp, 2) == 0 && names_size(vp, XATTR_SHOWCOMPRESSION) == 0);
+	CHECK(put_bytes(vp, 0, "new", 3, 0) == 0 && get_bytes(vp, 0, b, 100) == 3);
+	vnode_put(vp);
+	vp = packed_file("t+", 14, 65537);
+	CHECK(set_size(vp, 65600) == 0 && get_bytes(vp, 65530, b, 100) == 70 && memcmp(b, plain_bytes + 65530, 7) == 0 && b[7] == 0);
+	vnode_put(vp);
+	/* mapped to be written, or not */
+	vp = packed_file("m", 12, 200000);
+	{
+		struct vnop_mmap_args m = { .a_vp = vp, .a_fflags = 1 };
+
+		CHECK(apfs_rw_mmap(&m) == 0 && flags_of(vp) == (UF_COMPRESSED | UF_NODUMP));
+		m.a_fflags = PROT_WRITE | 1;
+		CHECK(apfs_rw_mmap(&m) == 0 && flags_of(vp) == UF_NODUMP);
+	}
+	is_plain_bytes(vp, 200000);
+	vnode_put(vp);
+	/* its attributes given or taken away */
+	vp = packed_file("x", 12, 200000);
+	{
+		struct vnop_removexattr_args r = { .a_vp = vp, .a_name = FORK };
+
+		CHECK(apfs_rw_removexattr(&r) == ENOATTR && flags_of(vp) == (UF_COMPRESSED | UF_NODUMP));
+		r.a_options = XATTR_SHOWCOMPRESSION;
+		CHECK(apfs_rw_removexattr(&r) == 0 && flags_of(vp) == UF_NODUMP);
+	}
+	is_plain_bytes(vp, 200000);
+	vnode_put(vp);
+	vp = packed_file("y", 12, 200000);
+	CHECK(set_attribute(vp, FORK, "mine", 4) == 0 && flags_of(vp) == UF_NODUMP && attr_size(vp, FORK, 0, &n) == 0 && n == 4);
+	is_plain_bytes(vp, 200000);
+	/* the flag again: nothing says how, so it is not taken, and the file is what it was */
+	CHECK(chflags_it(vp, UF_COMPRESSED) == 0 && flags_of(vp) == 0);
+	is_plain_bytes(vp, 200000);
+	head_put(vp, 5, 200000, "", 0);
+	CHECK(chflags_it(vp, UF_COMPRESSED) == ENOTSUP && flags_of(vp) == 0);
+	head_put(vp, 12, 200000, "", 0);                        /* (a fork of four bytes) */
+	CHECK(chflags_it(vp, UF_COMPRESSED) == EIO && flags_of(vp) == 0);
+	is_plain_bytes(vp, 200000);
+	/* a plain file becomes a compressed one: what it held goes, whatever it was */
+	(void)fork_put(vp, 12, 200000, 65536);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && dirty_pages() == 0 && put_bytes(vp, 0, "old", 3, 0) == 0);
+	CHECK(chflags_it(vp, UF_COMPRESSED) == 0);
+	CHECK(dirty_pages() == 0);
+	is_plain_bytes(vp, 200000);
+	vnode_put(vp);
+	/* a hole before the first bytes of a fork, and one that is asked to be too far */
+	vp = opened(root, "h", VREG);
+	CHECK(fork_io(vp, 10000, "end", 3, 0, true, NULL) == 0 && attr_size(vp, FORK, 0, &n) == 0 && n == 10003);
+	CHECK(fork_io(vp, 0, all, 400000, 0, false, NULL) == 0 && all[0] == 0 && memcmp(all, all + 1, 9999) == 0 && memcmp(all + 10000, "end", 3) == 0);
+	CHECK(fork_io(vp, 1ull << 30, "end", 3, 0, true, NULL) == EFBIG);
+	CHECK(fork_io(vp, 0, "x", 1, XATTR_CREATE, true, NULL) == EEXIST);
+	vnode_put(vp);
+	vp = opened(root, "h2", VREG);
+	CHECK(fork_io(vp, 0, "x", 1, XATTR_REPLACE, true, NULL) == ENOATTR);
+	CHECK(fork_io(vp, 3, "abc", 3, 0, true, NULL) == 0 && fork_io(vp, 0, "12", 2, 0, true, NULL) == 0);
+	CHECK(fork_io(vp, 0, all, 100, 0, false, NULL) == 0 && memcmp(all, "12\0abc", 6) == 0);
+	vnode_put(vp);
+	ALIVE();
+	/* the power gone, or no room, while one is unpacked: it is the compressed one still, or the plain one, and the bytes the same */
+	for (int i = 0; i < 40; i++) {
+		char name[16];
+
+		(void)snprintf(name, sizeof(name), "k%d", i);
+		vp = packed_file(name, 12, 300000);
+		CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+		fail_writes = 1 + i * 3;
+		{
+			const int error = chflags_it(vp, 0);
+
+			fail_writes = -1;
+			CHECK(error == 0 || error == EIO);
+			if (!VOLUME->rm_broken) {
+				CHECK((flags_of(vp) & UF_COMPRESSED) == (error == 0 ? 0 : UF_COMPRESSED));
+				is_plain_bytes(vp, 300000);
+			}
+		}
+		crash();
+		CHECK(mount_it() == 0);
+		CHECK(lookup(root, name, 0, &vp) == 0);
+		is_plain_bytes(vp, 300000);
+		vnode_put(vp);
+		CHECK(unlink_name(root, name) == 0);
+	}
+	vp = packed_file("full", 12, 300000);
+	fill("big", 560);
+	CHECK(chflags_it(vp, 0) == ENOSPC && flags_of(vp) == (UF_COMPRESSED | UF_NODUMP));
+	is_plain_bytes(vp, 300000);
+	CHECK(unlink_name(root, "big") == 0 && chflags_it(vp, 0) == 0);
+	is_plain_bytes(vp, 300000);
+	/* another's bytes are not touched by any of this */
+	other = opened(root, "a", VREG);
+	CHECK(get_bytes(other, 2490, b, 100) == 14 && memcmp(b + 10, "more", 4) == 0);
+	vnode_put(other);
+	vnode_put(vp);
+	free(all);
 	ALIVE();
 }
 
@@ -1319,7 +1680,8 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } cases[] = {
-		{ "cycle", case_cycle }, { "names", case_names }, { "full", case_full }, { "late", case_late }, { "lengths", case_lengths },
+		{ "cycle", case_cycle }, { "names", case_names }, { "full", case_full }, { "late", case_late }, { "lengths", case_lengths }, { "discarded", case_discarded },
+		{ "packed", case_packed }, { "unpacked", case_unpacked },
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "refused", case_refused }, { "emptied", case_emptied },

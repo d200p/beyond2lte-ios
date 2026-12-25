@@ -26,7 +26,7 @@ spec = importlib.util.spec_from_file_location('b2l_data_volume', TOOLS / 'data-v
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
-CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone',
+CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone',
          'refused', 'emptied', 'classes', 'swap')
 
 
@@ -61,7 +61,7 @@ def build(folder):
     flags = ['-std=gnu11', '-O2', '-g', '-w', '-I', str(shim), '-I', str(DRIVER), '-I', str(ROOT / 'tests')]
     sanitize = ['-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-fno-omit-frame-pointer']
     jobs, objects = [], []
-    for name in ('node', 'w', 'bt', 'fsw', 'lib', 'zbitmap', 'deflate'):
+    for name in ('node', 'w', 'bt', 'fsw', 'lib', 'zbitmap', 'deflate', 'unpack'):
         objects.append(os.path.join(folder, name + '.o'))
         jobs.append(subprocess.Popen(cc + flags + (['-DAPFS_HOST_UNICODE'] if name == 'lib' else []) +
                                      (sanitize if name != 'deflate' else []) +

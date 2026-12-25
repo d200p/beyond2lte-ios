@@ -523,6 +523,14 @@ apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struct ap
 	if (mask & APFS_SET_FLAGS) {
 		IV(&i)->bsd_flags = a->bsd_flags;
 	}
+	if (mask & APFS_SET_PACKED) {
+		IV(&i)->uncompressed_size = a->packed ? a->unpacked : 0;
+		if (a->packed) {
+			IV(&i)->internal_flags |= APFS_INODE_HAS_UNCOMPRESSED_SIZE;
+		} else {
+			IV(&i)->internal_flags &= ~(uint64_t)APFS_INODE_HAS_UNCOMPRESSED_SIZE;
+		}
+	}
 	if (mask & APFS_SET_PCLASS) {
 		IV(&i)->default_protection_class = a->pclass;
 		IV(&i)->internal_flags |= APFS_INODE_PROT_CLASS_EXPLICIT;
@@ -1855,6 +1863,148 @@ apfs_fs_getxattr(struct apfs_wvol *v, uint64_t id, const char *name, void *buf, 
 	return err == ENOENT ? ENOATTR_APFS : err;
 }
 
+int
+apfs_fs_xattr_read(struct apfs_wvol *v, uint64_t id, const char *name, uint64_t off, void *buf, uint64_t len, uint64_t *got,
+    uint64_t *size)
+{
+	uint8_t key[XATTR_KEY_MAX];
+	uint32_t klen = xattr_key(id, name, key);
+	struct xrec *x;
+	int err;
+
+	*got = 0;
+	if (klen == 0) {
+		return ENAMETOOLONG;
+	}
+	if ((x = apfs_alloc(sizeof(*x))) == NULL) {
+		return ENOMEM;
+	}
+	if ((err = xrec_get(v, key, klen, x)) == 0) {
+		const bool stream = (x->flags & APFS_XATTR_DATA_STREAM) != 0;
+
+		*size = stream ? x->xs.dstream.size : x->len;
+		*got = off < *size ? MIN(len, *size - off) : 0;
+		if (*got != 0 && stream) {
+			err = stream_read(v, x->xs.xattr_obj_id, off, buf, *got);
+		} else if (*got != 0) {
+			memcpy(buf, x->data + off, *got);
+		}
+	}
+	apfs_free(x, sizeof(*x));
+	return err == ENOENT ? ENOATTR_APFS : err;
+}
+
+/* The value of KEY, OLD's (or none), as a stream long enough for LEN bytes at OFF, and those in it */
+static int
+xstream_write(struct apfs_wvol *v, const uint8_t *key, uint32_t klen, struct xrec *old, bool exists, uint64_t off, const void *buf,
+    uint32_t len)
+{
+	const bool stream = exists && (old->flags & APFS_XATTR_DATA_STREAM) != 0;
+	const uint64_t was = !exists ? 0 : stream ? old->xs.dstream.size : old->len, end = MAX(was, off + len);
+	const uint32_t bs = v->w->bs, room = 65536;
+	struct apfs_j_xattr_dstream xd;
+	struct stream s = { 0, &xd.dstream, NULL, false };
+	uint8_t val[4 + sizeof(xd)];
+	const uint16_t f = (uint16_t)((exists ? old->flags & ~APFS_XATTR_DATA_EMBEDDED : 0) | APFS_XATTR_DATA_STREAM), l = (uint16_t)sizeof(xd);
+	int err;
+
+	if (stream) {
+		xd = old->xs;
+	} else {
+		memset(&xd, 0, sizeof(xd));
+		xd.xattr_obj_id = VSB(v)->apfs_next_obj_id++;
+	}
+	s.id = xd.xattr_obj_id;
+	if ((end + bs - 1) / bs > xd.dstream.alloced_size / bs &&
+	    (err = stream_append(v, &s, (end + bs - 1) / bs - xd.dstream.alloced_size / bs)) != 0) {
+		return err;
+	}
+	if (!stream && was != 0 && (err = stream_put_bytes(v, s.id, 0, old->data, was)) != 0) {
+		return err;
+	}
+	if (off > was) {
+		uint8_t *zero = apfs_alloc(room);
+
+		if (zero == NULL) {
+			return ENOMEM;
+		}
+		err = 0;
+		for (uint64_t at = was; at < off && err == 0; at += room) {
+			err = stream_put_bytes(v, s.id, at, zero, MIN(off - at, (uint64_t)room));
+		}
+		apfs_free(zero, room);
+		if (err != 0) {
+			return err;
+		}
+	}
+	if ((err = stream_put_bytes(v, s.id, off, buf, len)) != 0) {
+		return err;
+	}
+	xd.dstream.size = end;
+	xd.dstream.total_bytes_written += len;
+	memcpy(val, &f, 2);
+	memcpy(val + 2, &l, 2);
+	memcpy(val + 4, &xd, sizeof(xd));
+	return apfs_bt_put(&v->fs, key, klen, val, (uint32_t)sizeof(val));
+}
+
+int
+apfs_fs_xattr_write(struct apfs_wvol *v, uint64_t id, const char *name, uint64_t off, const void *buf, uint32_t len, int xflags)
+{
+	uint8_t key[XATTR_KEY_MAX];
+	uint32_t klen = xattr_key(id, name, key);
+	struct xrec *old;
+	struct ino i;
+	bool exists;
+	int err;
+
+	if (klen == 0) {
+		return ENAMETOOLONG;
+	}
+	if (off > UINT32_MAX || len > UINT32_MAX - off) {
+		return EFBIG;                   /* (what a resource fork's own numbers can say) */
+	}
+	if ((old = apfs_alloc(sizeof(*old))) == NULL) {
+		return ENOMEM;
+	}
+	if ((err = xrec_get(v, key, klen, old)) != 0 && err != ENOENT) {
+		goto out;
+	}
+	exists = err == 0;
+	if ((xflags & APFS_XATTR_CREATE) && exists) {
+		err = EEXIST;
+		goto out;
+	}
+	if ((xflags & APFS_XATTR_REPLACE) && !exists) {
+		err = ENOATTR_APFS;
+		goto out;
+	}
+	op_begin(v);
+	if ((err = ino_load(v, id, &i)) == 0) {
+		if ((!exists || (old->flags & APFS_XATTR_DATA_STREAM) == 0) && off + len <= APFS_XATTR_MAX_EMBEDDED_SIZE) {
+			/* (it stays in the record: OLD's bytes, zeroes after them, and these) */
+			const uint32_t was = exists ? old->len : 0;
+
+			memset(old->data + was, 0, sizeof(old->data) - was);
+			memcpy(old->data + off, buf, len);
+			err = xattr_set(v, id, name, old->data, MAX(was, (uint32_t)off + len), 0);
+		} else {
+			err = xstream_write(v, key, klen, old, exists, off, buf, len);
+		}
+		if (err == 0) {
+			touch(v, &i, false);
+			if ((err = xattr_flags_sync(v, &i)) == 0) {
+				err = ino_store(v, &i);
+			}
+		}
+		ino_free(v, &i);
+	}
+	err = op_end(v, err);
+out:
+	apfs_free(old, sizeof(*old));
+	return err;
+}
+
 struct xl_ctx {
 	uint64_t id;
 	int    (*cb)(void *, const char *, size_t);
@@ -2017,8 +2167,25 @@ apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_a
 			break;
 		}
 		if (len > room) {
-			err = E2BIG;
-			break;
+			/* (S10 port: a long one, a compressed file's fork, a part at a time) */
+			uint64_t off = 0, got = 0, all = len;
+
+			if ((buf = apfs_alloc(1u << 20)) == NULL) {
+				err = ENOMEM;
+				break;
+			}
+			while (off < all && err == 0) {
+				if ((err = apfs_fs_xattr_read(v, src, name, off, buf, 1u << 20, &got, &all)) == 0 && got == 0) {
+					err = EIO;
+				}
+				if (err == 0) {
+					whole = (err = apfs_fs_xattr_write(v, dst, name, off, buf, (uint32_t)got, 0)) == 0;
+					off += got;
+				}
+			}
+			apfs_free(buf, 1u << 20);
+			buf = NULL;
+			continue;
 		}
 		if ((buf = apfs_alloc(len ? len : 1)) == NULL) {
 			err = ENOMEM;
