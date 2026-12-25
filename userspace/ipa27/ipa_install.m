@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <os/log.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -40,7 +41,7 @@
 #define WORK            @"/private/var/mobile/Library/Caches/dev.b2l.ipa"
 #endif
 #define ASKED           @"/private/var/mobile/Library/Caches/dev.b2l.ipa-asked.plist"
-#define AT_WORK         "/private/var/mobile/Library/Caches/dev.b2l.ipa-at-work"
+#define STARTS         "/private/var/mobile/Library/Caches/dev.b2l.ipa-starts"
 #define NO_TEAM         @"B2LINSTALL"           /* ten characters, as a team's */
 #define MOST_UNPACKED   (8ull << 30)
 
@@ -105,6 +106,17 @@ send0(id object, const char *name)
 	return object != nil && [object respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(object, s) : nil;
 }
 
+/* on the main thread */
+static id shown;                                /* the window that is there now, held here alone */
+
+static void
+away(id window)
+{
+	if (window != nil) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(window, sel_registerName("setHidden:"), YES);
+	}
+}
+
 static bool
 locked(void)
 {
@@ -114,7 +126,46 @@ locked(void)
 	return manager != nil && [manager respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(manager, s);
 }
 
-/* A question (go: its button) or a word to say (go NULL), in a window of its own above the rest; done(yes) on the work's queue. */
+/* An alert in a window of its own above the rest, on the main thread; the window, nil when there is no scene. A tap on one of
+ * the buttons (go may be NULL) takes the window away and calls answered. */
+static id
+alert_window(NSString *title, NSString *text, NSString *stay, NSString *go, void (^answered)(bool yes))
+{
+	/* (the phone's own screen: a car's has a scene here as well) */
+	const id scene = send0(send0(send0(objc_getClass("UIApplication"), "sharedApplication"), "windowSceneManager"), "embeddedDisplayWindowScene");
+
+	if (scene == nil) {
+		say("ipa: no scene to show anything in");
+		return nil;
+	}
+	const id window = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("UIWindow") alloc], sel_registerName("initWithWindowScene:"), scene);
+	const id root = [[objc_getClass("UIViewController") alloc] init];
+	const id alert = ((id (*)(id, SEL, id, id, long))objc_msgSend)(objc_getClass("UIAlertController"),
+	    sel_registerName("alertControllerWithTitle:message:preferredStyle:"), title, text, 1);
+	const __weak id its = window;           /* (the window holds the alert, and the alert its buttons) */
+	void (^add)(NSString *, long, bool) = ^(NSString *name, long style, bool yes) {
+		void (^tapped)(id) = ^(id action) {
+			(void)action;
+			away(its);
+			answered(yes);
+		};
+		const id action = ((id (*)(id, SEL, id, long, id))objc_msgSend)(objc_getClass("UIAlertAction"),
+		    sel_registerName("actionWithTitle:style:handler:"), name, style, tapped);
+
+		((void (*)(id, SEL, id))objc_msgSend)(alert, sel_registerName("addAction:"), action);
+	};
+	add(stay, go != nil ? 1 : 0, false);
+	if (go != nil) {
+		add(go, 0, true);
+	}
+	((void (*)(id, SEL, double))objc_msgSend)(window, sel_registerName("setWindowLevel:"), 2000);
+	((void (*)(id, SEL, id))objc_msgSend)(window, sel_registerName("setRootViewController:"), root);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(window, sel_registerName("setHidden:"), NO);
+	((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(root, sel_registerName("presentViewController:animated:completion:"), alert, YES, nil);
+	return window;
+}
+
+/* A question (go: its button) or a word to say (go NULL); done(yes) on the work's queue. */
 static void
 show(NSString *title, NSString *text, NSString *go, void (^done)(bool yes))
 {
@@ -126,41 +177,28 @@ show(NSString *title, NSString *text, NSString *go, void (^done)(bool yes))
 			});
 			return;
 		}
-		/* (the phone's own screen: a car's has a scene here as well) */
-		const id scene = send0(send0(send0(objc_getClass("UIApplication"), "sharedApplication"), "windowSceneManager"), "embeddedDisplayWindowScene");
-
-		if (scene == nil) {
-			say("ipa: no scene to show anything in");
-			dispatch_async(work_queue, ^{ done(false); });
-			return;
-		}
-		__block id window = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("UIWindow") alloc], sel_registerName("initWithWindowScene:"), scene);
-		const id root = [[objc_getClass("UIViewController") alloc] init];
-		const id alert = ((id (*)(id, SEL, id, id, long))objc_msgSend)(objc_getClass("UIAlertController"),
-		    sel_registerName("alertControllerWithTitle:message:preferredStyle:"), title, text, 1);
-		void (^answer)(bool) = ^(bool yes) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(window, sel_registerName("setHidden:"), YES);
-			window = nil;
+		away(shown);
+		shown = alert_window(title, text, go != nil ? @"Annulla" : @"OK", go, ^(bool yes) {
+			shown = nil;
 			dispatch_async(work_queue, ^{ done(yes); });
-		};
-		void (^add)(NSString *, long, bool) = ^(NSString *name, long style, bool yes) {
-			void (^tapped)(id) = ^(id action) {
-				(void)action;
-				answer(yes);
-			};
-			const id action = ((id (*)(id, SEL, id, long, id))objc_msgSend)(objc_getClass("UIAlertAction"),
-			    sel_registerName("actionWithTitle:style:handler:"), name, style, tapped);
-
-			((void (*)(id, SEL, id))objc_msgSend)(alert, sel_registerName("addAction:"), action);
-		};
-		add(go != nil ? @"Annulla" : @"OK", go != nil ? 1 : 0, false);
-		if (go != nil) {
-			add(go, 0, true);
+		});
+		if (shown == nil) {
+			dispatch_async(work_queue, ^{ done(false); });
 		}
-		((void (*)(id, SEL, double))objc_msgSend)(window, sel_registerName("setWindowLevel:"), 2000);
-		((void (*)(id, SEL, id))objc_msgSend)(window, sel_registerName("setRootViewController:"), root);
-		((void (*)(id, SEL, BOOL))objc_msgSend)(window, sel_registerName("setHidden:"), NO);
-		((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(root, sel_registerName("presentViewController:animated:completion:"), alert, YES, nil);
+	});
+}
+
+/* While the app is being prepared, until the next word; "Nascondi" takes it away and the work goes on. */
+static void
+show_work(NSString *name)
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+		away(shown);
+		shown = alert_window([NSString stringWithFormat:@"Installo «%@»…", name], @"Un'app grande può richiedere qualche minuto.", @"Nascondi", nil,
+		    ^(bool yes) {
+			(void)yes;
+			shown = nil;
+		});
 	});
 }
 
@@ -347,7 +385,28 @@ why_not(enum ipa_verdict v, NSString *name)
 	}
 }
 
-/* one program of the bundle, signed where it is */
+/* Where ipa_sign() writes: a new file, mapped, so that a program of hundreds of megabytes is the disk's and not SpringBoard's
+ * memory (iOS allows it 550 MB). On work_queue alone. */
+static NSString *room_file;
+static size_t room_size;
+
+void *
+ipa_room(size_t size)
+{
+	const int fd = open(room_file.fileSystemRepresentation, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
+	void *at = MAP_FAILED;
+
+	if (fd >= 0) {
+		if (ftruncate(fd, (off_t)size) == 0) {
+			at = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		}
+		close(fd);
+	}
+	room_size = size;
+	return at != MAP_FAILED ? at : NULL;
+}
+
+/* one program of the bundle, signed; a new file in the old one's place: the kernel keeps what it knows of a file by the file */
 static NSString *
 sign_program(NSString *path, NSString *identifier, NSData *info, NSData *resources, NSDictionary *entitlements)
 {
@@ -356,7 +415,6 @@ sign_program(NSString *path, NSString *identifier, NSData *info, NSData *resourc
 	enum ipa_verdict v = m.at != NULL ? ipa_look(m.at, m.size, &p) : IPA_NOT_A_PROGRAM;
 	uint8_t *out = NULL;
 	size_t size = 0;
-	bool written = false;
 
 	if (v == IPA_OK) {
 		NSData *xml = entitlements == nil ? nil : [NSPropertyListSerialization dataWithPropertyList:entitlements format:NSPropertyListXMLFormat_v1_0
@@ -365,17 +423,20 @@ sign_program(NSString *path, NSString *identifier, NSData *info, NSData *resourc
 		const struct ipa_facts f = { .identifier = identifier.UTF8String, .info = info.bytes, .info_size = info.length, .resources = resources.bytes,
 		    .resources_size = resources.length, .entitlements = xml.bytes, .entitlements_size = xml.length, .der = der.bytes, .der_size = der.length };
 
+		room_file = [path stringByAppendingString:@".b2l"];
 		out = ipa_sign(&p, &f, &size, &v);
 	}
 	unmap(m);
 	if (out != NULL) {
-		/* (a new file in the old one's place: the kernel keeps what it knows of a file by the file) */
-		NSData *d = [NSData dataWithBytesNoCopy:out length:size freeWhenDone:YES];
+		const bool kept = msync(out, room_size, MS_SYNC) == 0;
 
-		written = [d writeToFile:path options:NSDataWritingAtomic error:NULL] && chmod(path.fileSystemRepresentation, 0755) == 0;
-		if (!written) {
+		munmap(out, room_size);
+		if (!kept || rename(room_file.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
 			return @"Lo spazio sul telefono non basta.";
 		}
+	}
+	if (v == IPA_NO_MEMORY) {
+		return @"Lo spazio sul telefono non basta.";
 	}
 	return v == IPA_OK ? nil : why_not(v, path.lastPathComponent);
 }
@@ -386,6 +447,7 @@ is_bundle(NSString *name)
 	return [@[@"framework", @"appex", @"app", @"xpc"] containsObject:name.pathExtension.lowercaseString];
 }
 
+/* a program to sign: not one of another system that the app carries as a file among its files */
 static bool
 is_program(NSString *path)
 {
@@ -396,7 +458,15 @@ is_program(NSString *path)
 	if (fd >= 0) {
 		close(fd);
 	}
-	return n == (ssize_t)sizeof(head) && ipa_is_macho(head, sizeof(head));
+	if (n != (ssize_t)sizeof(head) || !ipa_is_macho(head, sizeof(head))) {
+		return false;
+	}
+	const struct mapped m = map_file(path.fileSystemRepresentation);
+	struct ipa_program p;
+	const enum ipa_verdict v = m.at != NULL ? ipa_look(m.at, m.size, &p) : IPA_NOT_A_PROGRAM;
+
+	unmap(m);
+	return v == IPA_OK || v == IPA_ENCRYPTED;
 }
 
 /* _CodeSignature/CodeResources: every file of the bundle but its program, as codesign lists them for an iPhone's app */
@@ -473,6 +543,10 @@ sign_bundle(NSString *bundle, int depth)
 	NSString *program = [facts isKindOfClass:NSDictionary.class] ? facts[@"CFBundleExecutable"] : nil;
 	NSString *identifier = [facts isKindOfClass:NSDictionary.class] ? facts[@"CFBundleIdentifier"] : nil;
 
+	if (depth > 0 && (![program isKindOfClass:NSString.class] || ![identifier isKindOfClass:NSString.class] ||
+	    ![fm fileExistsAtPath:[bundle stringByAppendingPathComponent:program]])) {
+		return nil;                             /* (a folder of pictures that is called a framework: nothing to sign) */
+	}
 	if (depth > 6 || ![program isKindOfClass:NSString.class] || ![identifier isKindOfClass:NSString.class] || [program containsString:@"/"]) {
 		return [NSString stringWithFormat:@"«%@» non è completo.", bundle.lastPathComponent];
 	}
@@ -480,24 +554,30 @@ sign_bundle(NSString *bundle, int depth)
 		[fm removeItemAtPath:[bundle stringByAppendingPathComponent:name] error:NULL];
 	}
 	NSDirectoryEnumerator *walk = [fm enumeratorAtPath:bundle];
+	NSMutableArray *bundles = [NSMutableArray array], *programs = [NSMutableArray array];
 
-	for (NSString *name in walk) {
-		@autoreleasepool {
-			NSString *path = [bundle stringByAppendingPathComponent:name];
-			struct stat s;
+	for (NSString *name in walk) {          /* (looked at first, changed after: a folder is not walked while files are replaced in it) */
+		NSString *path = [bundle stringByAppendingPathComponent:name];
+		struct stat s;
 
-			if (lstat(path.fileSystemRepresentation, &s) != 0) {
-				return @"Il file è danneggiato.";
-			}
-			if (S_ISDIR(s.st_mode) && is_bundle(name)) {
-				[walk skipDescendants];
-				if ([fm fileExistsAtPath:[path stringByAppendingPathComponent:@"Info.plist"]] && (why = sign_bundle(path, depth + 1)) != nil) {
-					return why;
-				}
-			} else if (S_ISREG(s.st_mode) && ![name isEqual:program] && is_program(path) &&
-			    (why = sign_program(path, name.lastPathComponent.stringByDeletingPathExtension, nil, nil, nil)) != nil) {
-				return why;
-			}
+		if (lstat(path.fileSystemRepresentation, &s) != 0) {
+			return @"Il file è danneggiato.";
+		}
+		if (S_ISDIR(s.st_mode) && is_bundle(name) && [fm fileExistsAtPath:[path stringByAppendingPathComponent:@"Info.plist"]]) {
+			[walk skipDescendants];
+			[bundles addObject:path];
+		} else if (S_ISREG(s.st_mode) && ![name isEqual:program] && is_program(path)) {
+			[programs addObject:path];
+		}
+	}
+	for (NSString *path in bundles) {
+		if ((why = sign_bundle(path, depth + 1)) != nil) {
+			return why;
+		}
+	}
+	for (NSString *path in programs) {
+		if ((why = sign_program(path, path.lastPathComponent.stringByDeletingPathExtension, nil, nil, nil)) != nil) {
+			return why;
 		}
 	}
 	NSString *path = [bundle stringByAppendingPathComponent:program];
@@ -747,7 +827,6 @@ static void
 next_file(void)
 {
 	looking = false;
-	(void)unlink(AT_WORK);
 	look_around();
 }
 
@@ -806,6 +885,7 @@ offer(NSString *path)
 			next_file();
 			return;
 		}
+		show_work(name);
 		NSString *into = [WORK stringByAppendingPathComponent:NSUUID.UUID.UUIDString], *app = nil, *why = nil;
 		const struct mapped again = map_file(path.fileSystemRepresentation);
 
@@ -855,7 +935,9 @@ look_around(void)
 			if ([asked containsObject:key]) {
 				continue;
 			}
-			if (s.st_size == 0 || time(NULL) - s.st_mtimespec.tv_sec < 2) {
+			const long age = (long)(time(NULL) - s.st_mtimespec.tv_sec);    /* (less than 0: the clock was put back) */
+
+			if (s.st_size == 0 || (age >= 0 && age < 2)) {
 				grows = true;
 				continue;
 			}
@@ -863,9 +945,12 @@ look_around(void)
 			if (asked.count > 200) {
 				[asked removeObjectAtIndex:0];
 			}
-			(void)[asked writeToURL:[NSURL fileURLWithPath:ASKED] error:NULL];
+			/* (kept before anything is done with it: whatever happens, SpringBoard does not meet it again when it starts) */
+			if (![asked writeToURL:[NSURL fileURLWithPath:ASKED] error:NULL]) {
+				say("ipa: what was asked about cannot be kept: nothing is");
+				return;
+			}
 			looking = true;
-			close(open(AT_WORK, O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
 			say("ipa: a file to look at, %lld bytes", (long long)s.st_size);
 			offer(path);
 			return;
@@ -902,12 +987,12 @@ static void
 find_folder(void)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
-	const int mark = open(AT_WORK, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	const int mark = open(STARTS, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 
 	if (mark < 0 && errno == EEXIST) {
-		/* SpringBoard ended while this was at work: once without it, so that it cannot end again and again */
-		(void)unlink(AT_WORK);
-		say("ipa: SpringBoard ended during the last installation: nothing until it starts again");
+		/* SpringBoard ended in here the last time: once without it, so that it cannot end again and again */
+		(void)unlink(STARTS);
+		say("ipa: SpringBoard ended here at its last start: nothing until it starts again");
 		return;
 	}
 	if (mark >= 0) {
@@ -930,7 +1015,7 @@ find_folder(void)
 	[asked addObjectsFromArray:strings_only([NSArray arrayWithContentsOfURL:[NSURL fileURLWithPath:ASKED] error:NULL])];
 	/* what an installation cut short left behind */
 	(void)[fm removeItemAtPath:WORK error:NULL];
-	(void)unlink(AT_WORK);
+	(void)unlink(STARTS);
 	look_around();
 }
 
@@ -960,7 +1045,7 @@ start(void)
 	if (strcmp(getprogname(), "SpringBoard") != 0) {
 		return;
 	}
-	work_queue = dispatch_queue_create("dev.b2l.ipa", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+	work_queue = dispatch_queue_create("dev.b2l.ipa", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
 	asked = [NSMutableArray array];
 	watched = [NSMutableArray array];
 	/* (after the Home screen's first minute: the start is not made longer, and Files' folder is there by then) */

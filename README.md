@@ -21,9 +21,9 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-23**, kernel build 137 on the phone; build 138 is the next one.
-What is said to work was seen by the owner on this S10, the last time with build
-144. What build 145 brings is tested on a computer only, and is listed on its own below.
+**State on 2026-12-25**, kernel build 146 on the phone; build 147 is the next one.
+What is said to work was seen by the owner on this S10. What build 147 brings is
+tested on a computer only, and is listed on its own below.
 
 | | State | Limits |
 | --- | --- | --- |
@@ -40,7 +40,16 @@ What is said to work was seen by the owner on this S10, the last time with build
 | Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Up to build 146 a photograph has a quarter of the sensor's pixels, and Photos opens it green; every pixel comes with build 147, not tried yet. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 145, not run on the phone yet:**
+**In build 147, not run on the phone yet:**
+
+| | What is new |
+| --- | --- |
+| Apps | An installer on the phone: an `.ipa` in Files is asked about and installed, unless it is encrypted or a stripped copy from the App Store. See [the installer](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ipa-installer.md). |
+| Cameras | Every pixel of the sensors for photographs; no green pictures in Photos; one white balance for all the lenses. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
+| Battery | Its health in Settings. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
+| APFS | iOS's compressed files, discarded folders, reading ahead. See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
+
+**In builds 145 and 146, on the phone, not all of it tried by its owner yet:**
 
 | | What is new |
 | --- | --- |

@@ -38,6 +38,7 @@ void ipa_sha256(const void *data, size_t length, uint8_t out[32]) {
  }
  for (int i = 0; i < 8; i++) ipa_be_put32(out + 4 * i, h[i]);
 }
+void *ipa_room(size_t size) { return calloc(1, size); }
 @DATA@
 int main(void) {
  for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {

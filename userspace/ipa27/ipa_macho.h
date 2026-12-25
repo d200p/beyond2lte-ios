@@ -10,7 +10,8 @@
  * A program whose pages are encrypted (LC_ENCRYPTION_INFO_64 with a cryptid) is FairPlay's: its keys are Apple's to give, and it
  * is refused, not opened.
  *
- * Pure C and one buffer at a time, for tests/test_ipa_sign.py. Whoever includes it gives ipa_sha256(data, length, out[32]).
+ * Pure C and one buffer at a time, for tests/test_ipa_sign.py. Whoever includes it gives ipa_sha256(data, length, out[32])
+ * and ipa_room(size), where a signed program is written.
  */
 #ifndef IPA_MACHO_H
 #define IPA_MACHO_H
@@ -22,6 +23,7 @@
 #include <string.h>
 
 void ipa_sha256(const void *data, size_t length, uint8_t out[32]);
+void *ipa_room(size_t size);                    /* zeroes; NULL: there is none */
 
 enum ipa_verdict {
 	IPA_OK = 0,
@@ -212,7 +214,7 @@ struct ipa_facts {
 static inline size_t ipa_up(size_t n, size_t to) { return (n + to - 1) / to * to; }
 
 /*
- * The slice with a signature made of `facts' in place of the one it had: malloc()ed, NULL and why not in *verdict. Everything the
+ * The slice with a signature made of `facts' in place of the one it had: in ipa_room(), NULL and why not in *verdict. Everything the
  * program had after its old signature's beginning goes: nothing else is ever there.
  */
 static inline uint8_t *
@@ -240,7 +242,7 @@ ipa_sign(const struct ipa_program *p, const struct ipa_facts *facts, size_t *out
 		*verdict = IPA_NO_ROOM;
 		return NULL;
 	}
-	if ((out = calloc(1, total)) == NULL) {
+	if ((out = ipa_room(total)) == NULL) {
 		*verdict = IPA_NO_MEMORY;
 		return NULL;
 	}

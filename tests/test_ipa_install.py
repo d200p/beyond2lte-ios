@@ -84,6 +84,12 @@ with tempfile.TemporaryDirectory(prefix='b2l-ipa-') as d:
                        'dati/altri/\u00e8 un nome.txt': b'nome' * 9000, 'embedded.mobileprovision': b'profile', 'Frameworks/Aiuto.framework/it.lproj/c': b'c'}.items():
         (app / name).write_bytes(data)
     (app / 'dati/legame').symlink_to('altri')
+    subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', str(d / 'main.c'), '-o', str(app / 'dati/per-mac')], check=True)
+    # frameworks that are only called so: pictures with a list and no program, and a folder without a list with a program in it
+    for one in ('Frameworks/Figure.framework', 'Frameworks/Sfusa.framework'):
+        (app / one).mkdir()
+    (app / 'Frameworks/Figure.framework/Info.plist').write_bytes(facts('Figure', 'org.example.figure'))
+    shutil.copy(app / 'Frameworks/libsola.dylib', app / 'Frameworks/Sfusa.framework/libsola.dylib')
     # its maker's signature: what is the app's own stays, what only Apple gives goes
     (d / 'had.plist').write_bytes(plistlib.dumps({'application-identifier': 'ABCDE12345.org.example.prova', 'com.apple.developer.team-identifier': 'ABCDE12345',
         'keychain-access-groups': ['ABCDE12345.org.example.prova', 'ABCDE12345.insieme', 'com.apple.token', 'apple'], 'get-task-allow': True,
@@ -119,7 +125,8 @@ with tempfile.TemporaryDirectory(prefix='b2l-ipa-') as d:
     said = install(pack('buona.ipa'))
     assert said.startswith('signed '), said
     got = Path(said[7:])
-    for one in (got, got / 'Frameworks/Aiuto.framework', got / 'PlugIns/Dentro.appex', got / 'Frameworks/libsola.dylib'):
+    for one in (got, got / 'Frameworks/Aiuto.framework', got / 'PlugIns/Dentro.appex', got / 'Frameworks/libsola.dylib',
+                got / 'Frameworks/Sfusa.framework/libsola.dylib'):
         r = subprocess.run(['codesign', '--verify', '--deep', '--strict', '--verbose=4', str(one)], capture_output=True, text=True)
         assert r.returncode == 0, (one, r.stderr)
     assert not (got / 'Watch').exists() and not (got / 'embedded.mobileprovision').exists()
