@@ -21,7 +21,7 @@ struct gnss_sink {
 };
 
 enum gnss_have {
-	GNSS_NONE,              /* no device: b2l_gnss=1 is not given, or the hub does not run */
+	GNSS_NONE,              /* no device: b2l_gnss=0, or the hub does not run */
 	GNSS_BARE,              /* the device, but no ESW in the image */
 	GNSS_WHOLE,
 };

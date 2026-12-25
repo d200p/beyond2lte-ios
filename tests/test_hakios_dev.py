@@ -138,7 +138,10 @@ uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count, uint32_t whole) {
 static uint32_t vol_below = 99, vol_muted = 99;
 void b2l_audio_volume_set(uint32_t below, uint32_t muted);
 void b2l_audio_volume_set(uint32_t below, uint32_t muted) { vol_below = below; vol_muted = muted; }
+uint32_t b2l_audio_guarded(void);
+uint32_t b2l_audio_guarded(void) { return 2; }
 static int video_inits; void b2l_mfc_init(void); void b2l_mfc_init(void) { video_inits++; }
+static int nfc_inits; void b2l_nfc_init(void); void b2l_nfc_init(void) { nfc_inits++; }
 static int sensor_inits; void b2l_shub_init(void); void b2l_shub_init(void) { sensor_inits++; }
 static int motor_inits; void b2l_haptic_init(void); void b2l_haptic_init(void) { motor_inits++; }
 /* the cameras' driver (bsd/dev/b2l_camera.c): none (ENODEV) at first */

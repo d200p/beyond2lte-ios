@@ -2078,3 +2078,9 @@ channel at most three times a boot, not for the first 24 scans.
 
 To read: "iOS asked for what is known already: N networks, without the radio". Tests: `tests/test_wifi_scan_plan.py`,
 `tests/test_wifi_scan_results.py`.
+
+### Round 151: the signal's channel
+
+Since round 144 iOS is told of the signal while the phone is joined (event 39: 17 times in boot 160), and the bars follow it. The
+channel and its band were missing, so iOS wrote "Channel: 0, Unknown" beside a good figure. They are filled in from the joined
+network's own channel (`b2l_wifi_signal.h`, +0x244 and +0x248; `tests/test_wifi_signal.py`).

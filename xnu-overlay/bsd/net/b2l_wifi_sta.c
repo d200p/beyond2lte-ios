@@ -907,13 +907,14 @@ b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_l
 void
 b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames)
 {
-	const struct b2l_wifi_signal now = { .rssi = rssi, .noise = noise, .rate = rate, .sent = sent, .failed = failed,
-		                             .heard = heard_frames };
+	struct b2l_wifi_signal now = { .rssi = rssi, .noise = noise, .rate = rate, .sent = sent, .failed = failed,
+		                       .heard = heard_frames };
 
 	lck_mtx_lock(&b2l_sta_lock);
 	const int served = phase == HAKIOS_STA_JOINED;
 	if (served) {
 		joined.rssi = (int16_t)rssi;
+		now.channel = joined.frequency;         /* (the listener makes the channel's number and flags of it) */
 	}
 	lck_mtx_unlock(&b2l_sta_lock);
 	if (served) {

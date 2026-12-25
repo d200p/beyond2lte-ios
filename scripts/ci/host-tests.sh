@@ -132,6 +132,12 @@ python3 tests/test_pan_push_ubo.py
 python3 tests/test_pan_sampler_count.py
 python3 tests/test_speaker_sound.py
 python3 tests/test_audio_two_speakers.py
+python3 tests/test_amp_plan.py
+python3 tests/test_jack.py
+python3 tests/test_jack_plugin.py
+python3 tests/test_film_sound.py
+python3 tests/test_camera_turn.py
+python3 tests/test_nfc.py
 python3 tests/test_ubo_compact.py
 python3 tests/test_bt_traffic.py
 python3 tests/test_bt_lescan.py

@@ -8,7 +8,7 @@
  * find it, ends, and is started again every minute or so for as long as the phone is on. This one takes the program's
  * place before its main() and serves com.apple.gpsd the way locationd's older client speaks (gpsd_wire.h; that client is
  * chosen by the setting UseLegacyLibXpc of com.apple.locationd, which userspace/b2l-gpu.c sets):
- *   - without the receiver (no b2l_gnss=1, or no software for it in the image) it says so, "not initialized", and does
+ *   - without the receiver (b2l_gnss=0, or no software for it in the image) it says so, "not initialized", and does
  *     nothing at all: locationd works with Wi-Fi;
  *   - with it, the receiver runs from locationd's START to its STOP, and a position is sent when the receiver has one.
  * There is no other source of a position here: nothing made up, nothing from a file, no test mode.
@@ -317,7 +317,7 @@ take_over(void)
 	have = what == GNSS_WHOLE;
 	bare = what == GNSS_BARE;
 	say(have ? "in the place of gpsd: the receiver can be started" : bare ? "in the place of gpsd: the receiver's software is not in the image" :
-	    "in the place of gpsd: no satellite receiver (b2l_gnss=1 is not given)");
+	    "in the place of gpsd: no satellite receiver (b2l_gnss=0, or the sensors' hub does not run)");
 	q = dispatch_queue_create("b2l.gnss", DISPATCH_QUEUE_SERIAL);
 	change = dispatch_semaphore_create(0);
 	if (pthread_create(&t, NULL, receiver_thread, NULL) != 0) have = bare = false;

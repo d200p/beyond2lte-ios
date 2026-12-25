@@ -23,6 +23,15 @@ int main(void){
  n=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NOT_FOUND);zero_reply(&r);
  n=UINT64_MAX;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NOT_FOUND);
  n=0;c.selector=7;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.scalars[0]==4);
+ /* Round 151: the user's bag is as open as the system's; an assertion on a bag that never locks holds by itself. */
+ n=UINT64_MAX;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.scalar_count==1&&r.scalars[0]==4);n=0;
+ {
+   uint64_t in[3]={UINT64_MAX,9,60};
+   c=(struct b2l_aks_call){26,in,3,0,0,0,0};assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS);zero_reply(&r);
+   c.scalar_input_count=2;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);
+   c.selector=27;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS);zero_reply(&r);
+   c.structure_output_capacity=8;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
+ }
  for(unsigned sel=17;sel<=35;sel+=18){
    c=(struct b2l_aks_call){sel,&n,1,0,0,0,4096};n=0;
    assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.scalar_count==0&&r.structure_size==12);
@@ -65,12 +74,13 @@ int main(void){
  }
  c=(struct b2l_aks_call){0};
  c.selector=6;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_UNSUPPORTED);zero_reply(&r);
- /* Exhaust actual shapes; zero structure capacity: only the three original shapes may succeed. */
+ /* Exhaust actual shapes; zero structure capacity: only the shapes without one may succeed. */
  for(unsigned sel=0;sel<256;sel++)for(unsigned in=0;in<6;in++)for(unsigned out=0;out<6;out++)for(unsigned st=0;st<3;st++){
    uint64_t a[6]={0};uint8_t bytes[2]={0};struct b2l_aks_client q={1,0};
    struct b2l_aks_call x={sel,a,in,bytes,st,out,0};memset(&r,0xa5,sizeof r);
    enum b2l_aks_result z=b2l_aks_dispatch(&q,&x,&r);
-   int expected=(sel==0&&in==0&&out==0&&st==0)||(sel==14&&in<=1&&out==1&&st==0)||(sel==7&&in==1&&out==1&&st==0);
+   int expected=(sel==0&&in==0&&out==0&&st==0)||(sel==14&&in<=1&&out==1&&st==0)||(sel==7&&in==1&&out==1&&st==0)||
+    (sel==26&&in==3&&out==0&&st==0)||(sel==27&&in==2&&out==0&&st==0);
    assert((z==B2L_AKS_SUCCESS)==expected);if(!expected)zero_reply(&r);
  }
  b2l_aks_client_close(&s);c=(struct b2l_aks_call){0};assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NOT_OPEN);

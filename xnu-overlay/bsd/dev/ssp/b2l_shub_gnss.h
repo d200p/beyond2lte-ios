@@ -7,9 +7,9 @@
  * only the calls the receiver's start needs, checked to the byte (b2l_gnss_model.h), none that writes the hub's memory;
  * the baseband's software out of the image's slot; a read that waits a tenth of a second at most; and what follows.
  *
- * The sensors come first. Nothing of this exists without the boot argument b2l_gnss=1: not the device, not a call, not
- * a line. With it, nothing is sent to the chip until the program asks, and not before the hub has run for three
- * minutes. If the hub falls, or its accelerometer stops, once the receiver was asked anything, the receiver is left
+ * The sensors come first. With the boot argument b2l_gnss=0 nothing of this exists: not the device, not a call, not
+ * a line. Without it (round 151; until then b2l_gnss=1 was needed), nothing is sent to the chip until the program asks, and
+ * not before the hub has run for three minutes. If the hub falls, or its accelerometer stops, once the receiver was asked anything, the receiver is left
  * alone until the next boot, and that restart is not one of the sensors' three. When the program goes, however it goes,
  * the hub's thread ends the search and the stream.
  *
@@ -373,7 +373,7 @@ static const struct cdevsw gnss_cdevsw = {
 static void
 gnss_init(void)
 {
-	int on = 0, major;
+	int on = 1, major;
 
 	PE_parse_boot_argn("b2l_gnss", &on, sizeof(on));
 	if (on != 1) {
@@ -384,7 +384,7 @@ gnss_init(void)
 		say("/dev/hakios-gnss could not be made: no satellites\n");
 		return;
 	}
-	say("the satellites: b2l_gnss=1, /dev/hakios-gnss made; the baseband's software is %s\n",
+	say("the satellites: /dev/hakios-gnss made; the baseband's software is %s\n",
 	    b2l_gnss_slot_image.count != 0 ? "in the image" : "NOT in the image (scripts/attach-gnss-esw.py)");
 }
 #endif /* B2L_SHUB_GNSS_H */

@@ -22,8 +22,8 @@ history the fork started from: where the two differ, this section is the
 current one.
 
 **State on 2026-12-23**, kernel build 137 on the phone; build 138 is the next one.
-What is said to work was seen by the owner on this S10. What build 138 brings is
-tested on a computer only, and is listed on its own below.
+What is said to work was seen by the owner on this S10, the last time with build
+144. What build 145 brings is tested on a computer only, and is listed on its own below.
 
 | | State | Limits |
 | --- | --- | --- |
@@ -31,25 +31,27 @@ tested on a computer only, and is listed on its own below.
 | Graphics | iOS draws with Metal on the Mali-G76: this project's Metal layer over Mesa's Panfrost, with Apple's AIR shaders translated to NIR. Lock screen, Home, apps, widgets and the map in Maps are drawn. See [Metal on Panfrost](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/metal-on-panfrost.md) and [Mesa](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/mesa-panfrost.md). | Not smooth everywhere: about 55 pictures a second while something moves; 60 is the goal. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
 | Wi-Fi | BCM4375 over PCIe with the vendor's firmware: iOS scans, joins a WPA2 network with its passphrase and has Internet. See [Wi-Fi](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/wifi-bringup.md). | No power saving. Some of iOS's requests to the driver are still refused. |
 | Bluetooth | BCM4375 over the UART with the vendor's firmware: it is in Settings and other devices pair. See [Bluetooth](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/bluetooth-bringup.md). | No audio profile tried. |
-| Audio, vibration | Sound plays from both speakers (CS35L41 amplifiers), and the phone vibrates. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). | Quieter than the phone can be: the amplifiers' protection firmware is not loaded. |
+| Audio, vibration | Sound plays from both speakers (CS35L41 amplifiers), and the phone vibrates. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). | The amplifiers' protection firmware is not loaded before build 145. |
 | Video | The Exynos's own decoder plays H.264 and HEVC; YouTube in Safari plays above 144p. See [the video block](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/video-decoder.md). | VP9 and AV1 are left to software. |
 | Sensors | The hub answers: accelerometer, gyroscope, magnetometer, barometer, and the battery's real temperature; the interface turns with the phone. See [sensors](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sensors-bringup.md). | No automatic brightness, no steps, no altimeter. |
 | Touch, buttons, brightness, torch | Work, two-finger zoom included. See [brightness](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/brightness-bringup.md) and [torch](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/torch-bringup.md). | |
 | USB | A serial console over USB gives the kernel's log live while iOS runs. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). | None of iOS's own USB functions (no Finder, no Xcode). |
-| CarPlay, wireless | iOS says the phone is CarPlay capable, the car pairs and gives its Wi-Fi network. See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | Eight tries with a car, none has worked: the car never opens its connection. |
-| Not there | Cellular, NFC, fingerprint, system sleep; taking photos and recording video; the App Store and whatever needs FairPlay or activation. | |
+| CarPlay, wireless | Works and is fluid with the car it was tried in (build 144). See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | Tried with one car; that it connects by itself is not confirmed. |
+| Cameras, microphones | The wide camera and the front one take photographs; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Films came out green and without sound in build 144; colours are not Samsung's yet. |
+| Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 138, not run on the phone yet:**
+**In build 145, not run on the phone yet:**
 
-| | What is new | What is known of it |
-| --- | --- | --- |
-| Cameras | The way from the sensors to iOS's viewfinder. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | The wide camera's was seen working on this model by ios-b1lte; nobody has had a picture from the other three outside Samsung's kernel. The sensors' tables are the vendor's and are added on the owner's computer. |
-| Microphones | The codec's recording side, given to iOS. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). | Never run. |
-| Position | Apps are told where the phone is from the Wi-Fi networks around it; a scan with a network joined is a real one. A way to the satellite receiver exists, off by default. See [location](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/location.md). | Nobody has a position from the satellites without the vendor's closed program. |
-| Motion for apps, proximity | Core Motion is told of the sensors; the screen can go off at the ear. See [sensors](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sensors-bringup.md). | Never run. |
-| Graphics | The interrupt that ends a job chain starts the next one; a pass taken up again is not a new one; defects in the Metal layer. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). | Measured on the host only. |
-| CarPlay | Three things that kept the car's connection from coming, by a reading of the last try and of others' logs. See [CarPlay](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | To be tried with the car. |
-| What iOS asks of a phone | It is told how good the Wi-Fi is, without which it put off nearly every download in the background; the date survives a restart, in the power chip's clock ([clock](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/rtc-bringup.md)); directions and the tilted map in Maps, picture in picture and Reachability are offered. | Never run. |
+| | What is new |
+| --- | --- |
+| Films | Pictures that are not green, and their sound; two channels once one has worked. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
+| Sound | The amplifiers' own protection program, from the owner's copy; headphones and headsets in the jack. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). |
+| Consumption, heat | Measured supply by supply and told to iOS; the flash's link, the radio's, the memory and the processors rest between two uses. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
+| Video block | It encodes H.264 too: films and CarPlay's picture. See [the video block](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/video-decoder.md). |
+| Fluidity | The first minutes of a start, labels, the viewfinder. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
+| Satellites | The receiver is asked by default. See [location](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/location.md). |
+| NFC | The chip is off when nobody uses it, and is asked who it is. See [NFC](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/nfc.md). |
+| USB | The PC sees the phone without the cable being pulled out and put back. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). |
 
 Builds run on GitHub Actions: `mesa-panfrost.yml` builds Mesa for iOS, and
 `kernel-diagnostic.yml` runs the host tests, builds the kernel and packages the

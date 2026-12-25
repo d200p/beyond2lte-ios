@@ -80,7 +80,7 @@ def made_up_hub():
     hub = once(hub, '} else CHECK(false, "RPC %x in the %s", id,', '} else if (!hub.app || !gnss_rpc_in(id, d, n)) CHECK(false, "RPC %x in the %s", id,')
     hub = once(hub, "static void hub_packet(void)\n", '#include "gnss_scenes_hub.h"\nstatic void hub_packet(void)\n')
     hub = once(hub, "now >= next_step && !lock_held)", "now >= next_step && !lock_held && !mutex_held)")
-    hub = once(hub, 'strcmp(name, "b2l_motion") == 0 ? arg_motion : -1;', 'strcmp(name, "b2l_motion") == 0 ? arg_motion : strcmp(name, "b2l_gnss") == 0 ? arg_gnss : -1;')
+    hub = once(hub, 'strcmp(name, "b2l_gnss") == 0 ? 0 : -1;', 'strcmp(name, "b2l_gnss") == 0 ? arg_gnss : -1;')
     hub = once(hub, "{ (void)major; device = t; return 9; }", "{ (void)major; if (device) { gnss_device = t; return 10; } device = t; return 9; }")
     hub = once(hub, "CHECK(dev == makedev(9, 0) &&", "CHECK(dev == makedev(gnss_device ? 10 : 9, 0) &&")
     hub = once(hub, '\tsnprintf(node, sizeof(node), "%s", fmt);\n', '\tif (gnss_device) { CHECK(strcmp(fmt, "hakios-gnss") == 0, "the second device"); return node; }\n\tsnprintf(node, sizeof(node), "%s", fmt);\n')
@@ -92,9 +92,8 @@ def made_up_hub():
                "static uint64_t uses_then;\nstatic void steps(void)\n{\n\tif (thread_body == NULL) return;\n\tif (gnss_scene()) { gnss_steps(); return; }\n")
     hub = once(hub, "\tthread_body(NULL, 0);\n\tCHECK(thread_ended", "\tif (gnss_scene()) next_step = 39000000000ull;\n\tthread_body(NULL, 0);\n\tCHECK(thread_ended")
     hub = once(hub, "\tnext_step = 39000000000ull;\n\tb2l_shub_init();\n", r'''	next_step = 39000000000ull;
-	if (gnss_scene() && !SCENE("gnss-none")) {
+	if (gnss_scene() && !SCENE("gnss-none")) {       /* round 151: with no boot argument at all */
 		struct b2l_gnss_slot *g = (struct b2l_gnss_slot *)(uintptr_t)&b2l_gnss_slot_image;
-		arg_gnss = 1;
 		if (!SCENE("gnss-empty")) {
 			g->count = 2; g->length = 1516;
 			g->piece[0].address = 0x5fdf0; g->piece[0].length = 16;
@@ -103,7 +102,7 @@ def made_up_hub():
 			b2l_sha256(g->data, 1516, g->sha256);
 			if (SCENE("gnss-damaged")) g->data[900] ^= 4;
 		}
-	}
+	} else arg_gnss = 0;
 	b2l_shub_init();
 ''')
     hub = once(hub, '\t} else CHECK(false, "no such scene: %s", scene);\n', '\t} else if (gnss_scene()) gnss_checks();\n\telse CHECK(false, "no such scene: %s", scene);\n')
@@ -124,7 +123,7 @@ MUTANTS = [
     ("the sensors pay for the receiver", "gnss-falls", "\t\t\t\tcontinue;       /* the satellite receiver", "\t\t\t\t;       /* the satellite receiver"),
     ("asked again after it brought the hub down", "gnss-falls", "\tgnss_over = gnss_used;\n", ""),
     ("a damaged slot given", "gnss-damaged", "whole = whole && have[i] == b2l_gnss_slot_image.sha256[i];", "(void)have;"),
-    ("on without its boot argument", "gnss-none", "\tint on = 0, major;\n", "\tint on = 1, major;\n"),
+    ("on although its boot argument is 0", "gnss-none", "\tPE_parse_boot_argn(\"b2l_gnss\", &on, sizeof(on));\n", ""),
     ("waits for a call the hub's thread never hears of", "gnss", "\t\tgnss_turn();\n", ""),
 ]
 

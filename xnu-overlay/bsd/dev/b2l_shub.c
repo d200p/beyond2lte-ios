@@ -33,7 +33,7 @@
  * b2l_motion= who is told that iOS's motion frameworks have sensors here (1 the apps, 2 locationd, 3 by itself): the
  * library in the apps (userspace/b2l-motion.h) reads the sysctl kern.b2l_sensors, the sensors in bits 0 to 3 and this
  * argument in bits 8 and 9; it is 0 until the hub has started and its sensors are known, and again when it is given up.
- * b2l_gnss=1 lets the satellite receiver be asked for (docs/location.md).
+ * b2l_gnss=0 leaves the satellite receiver alone (docs/location.md).
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>

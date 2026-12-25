@@ -187,10 +187,11 @@ In the order in which it would be felt. "Seen" is on the phone, up to boot 156
 | Standby | 383 mA (seen, boot 156); unused blocks off, the radio's sleep in round 148 (docs/power.md) | the processors' deep idle, the Wi-Fi chip's own sleep |
 | Microphones | one seen working; both, and the filter, in round 148 (docs/audio-bringup.md) | the phone's first recording with it |
 | Automatic brightness | on since round 149: the lowest of eight readings in the dark, against the panel's own light (docs/sensors-bringup.md) | the phone's first evening with it |
-| Position | from Wi-Fi networks; satellites off, `b2l_gnss=1` for trials (docs/location.md) | for satellites a position engine: Broadcom's is closed, and the one in the chip has given nobody a position |
+| Position | from Wi-Fi networks; the satellites are asked too since round 151, `b2l_gnss=0` leaves them alone (docs/location.md) | for satellites a position engine: Broadcom's is closed, and the one in the chip has given nobody a position |
 | Burnt-in pictures | the panel's own current limit and a picture that moves, round 148 (docs/brightness-bringup.md) | a count of what each point has shown |
-| Cellular | none | the Shannon modem's link; far |
-| NFC, ultra wideband | none | not planned (no such radio for iOS's stack) |
+| Cellular | none: only whether the modem has power is read | the Shannon modem's link; far (`what-remains.md`) |
+| NFC | `b2l_nfc.c`: off, and asked its version once | iOS's side does not exist yet (`nfc.md`) |
+| Ultra wideband | none | the phone has no such radio |
 | System sleep | none | everything above it first |
 | Speaker protection | none: keep the volume at 60 to 70 % | the amplifiers' protection firmware |
 | Daemons that restart for ever | seputil stays since round 149; lskdd is FairPlay's and not looked at | - |

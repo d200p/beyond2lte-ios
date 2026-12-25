@@ -22,7 +22,8 @@
  * 1. /dev/hakios-audio, 0666: write() takes whole frames, s16 stereo 48 kHz,
  *    never blocks, and hands them to b2l_audio_sink() (B2LAudio.h, stage A6),
  *    which keeps what fits; ioctl 'r' 1 the volume iOS sets, 'r' 2 a log line
- *    of the plug-in (audiomxd has no console), 'r' 3 the current bundle.
+ *    of the plug-in (audiomxd has no console), 'r' 3 the current bundle, 'r' 4
+ *    the speakers whose amplifier runs the protection program (round 151).
  * 2. /dev/hakios-torch, 0666: a 32-bit level in thousandths, 0 dark.
  * 3. /dev/hakios-camera, 0666: Scion's protocol (userspace/camera27/
  *    hakios.camera.h). Without the sensors a grey ramp with a moving white band,
@@ -42,10 +43,12 @@
 
 extern uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count, uint32_t whole);   /* iokit/Kernel/arm/B2LAudio.h */
 extern void b2l_audio_volume_set(uint32_t below, uint32_t muted);
+extern uint32_t b2l_audio_guarded(void);                                 /* the speakers the protection program looks after */
 extern int b2l_torch_set(uint32_t permille);                             /* iokit/Kernel/arm/B2LTorch.cpp */
 extern void IOSleep(unsigned milliseconds);
 extern void b2l_mfc_init(void);                                          /* bsd/dev/b2l_mfc.c */
 extern void b2l_haptic_init(void);                                       /* bsd/dev/b2l_haptic.c */
+extern void b2l_nfc_init(void);                                          /* bsd/dev/b2l_nfc.c */
 extern void b2l_shub_init(void);                                         /* bsd/dev/b2l_shub.c */
 extern void b2l_camera_init(void);                                       /* bsd/dev/b2l_camera.c */
 extern int b2l_camera_read(struct uio *uio);                             /* ENODEV: the test pattern is to be given */
@@ -58,6 +61,7 @@ struct b2l_haud_volume { uint32_t below, muted; };
 #define B2L_HAUD_SET_VOLUME _IOW('r', 1, struct b2l_haud_volume)
 #define B2L_HAUD_LOG        _IOW('r', 2, char[200])
 #define B2L_HAUD_CURRENT    _IOR('r', 3, char[64])
+#define B2L_HAUD_GUARDED    _IOR('r', 4, uint32_t)
 static unsigned b2l_haud_log_lines;
 
 static int
@@ -108,6 +112,10 @@ b2l_haud_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, 
 #else
 		data[0] = 0;
 #endif
+		return 0;
+	}
+	if (cmd == B2L_HAUD_GUARDED) {
+		*(uint32_t *)(void *)data = b2l_audio_guarded();
 		return 0;
 	}
 	return ENOTTY;
@@ -246,6 +254,7 @@ b2l_hakios_seed(vfs_context_t ctx)
 		    tmaj, tnode != NULL, cmaj, cnode != NULL);
 	}
 	b2l_mfc_init();         /* /dev/hakios-mfc (bsd/dev/b2l_mfc.c): the block itself is not touched before a program opens it */
+	b2l_nfc_init();         /* the NFC controller: switched off, and asked who it is once by each build (bsd/dev/b2l_nfc.c) */
 	b2l_shub_init();        /* /dev/hakios-orientation, and the sensor hub's thread, which starts the hub 40 s later */
 	int on = 1;
 	PE_parse_boot_argn("b2l_audio_ios", &on, sizeof(on));

@@ -81,6 +81,20 @@ b2l_power_init(void)
 	b2l_power_gpio = (volatile uint8_t *)ml_io_map(B2L_POWER_GPIO, 4096);
 }
 
+/* Round 151: the telephone modem has a power switch of its own in the PMU: [0] what it is set to (bit 0 on), [1] what it is
+ * (bit 0 on), [2] what it says (bit 4: it runs). Nobody starts it here, S-Boot neither as far as is known: only read. */
+extern "C" bool
+b2l_modem_state(uint32_t state[3])
+{
+	if (b2l_power_pmu == NULL) {
+		return false;
+	}
+	state[0] = pmu_read(NULL, 0x3000);
+	state[1] = pmu_read(NULL, 0x3004);
+	state[2] = pmu_read(NULL, 0x3024);
+	return true;
+}
+
 /* True if handled; only the two orderly requests are. */
 extern "C" bool
 b2l_power_halt_restart(unsigned int type)

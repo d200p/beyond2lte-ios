@@ -563,7 +563,7 @@ static int arg_shub = -1, arg_hid = -1, arg_turn = -1, arg_ldo = -1, arg_motion 
 int PE_parse_boot_argn(const char *name, void *value, int size)
 {
 	const int v = strcmp(name, "b2l_shub") == 0 ? arg_shub : strcmp(name, "b2l_shub_hid") == 0 ? arg_hid : strcmp(name, "b2l_shub_turn") == 0 ? arg_turn :
-	    strcmp(name, "b2l_shub_ldo") == 0 ? arg_ldo : strcmp(name, "b2l_motion") == 0 ? arg_motion : -1;
+	    strcmp(name, "b2l_shub_ldo") == 0 ? arg_ldo : strcmp(name, "b2l_motion") == 0 ? arg_motion : strcmp(name, "b2l_gnss") == 0 ? 0 : -1;
 	CHECK(size == 4, "an argument of %d bytes", size);
 	if (v >= 0) memcpy(value, &v, 4);
 	return v >= 0;

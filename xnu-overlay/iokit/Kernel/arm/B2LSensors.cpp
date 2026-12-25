@@ -40,6 +40,7 @@ extern "C" int b2l_pmic_meter(void *ctx, uint8_t speedy, uint8_t reg, uint8_t va
 extern "C" void b2l_hid_heat_publish(void);                                     /* hid/B2LHIDHeat.h */
 extern "C" void b2l_hid_heat(unsigned which, bool known, int centi);
 extern "C" void b2l_reports_start(void);                                        /* B2LReports.cpp */
+extern "C" bool b2l_modem_state(uint32_t state[3]);                             /* B2LPower.cpp */
 
 #define B2L_SENSORS_EVERY_MS    5000
 #define B2L_SENSORS_DARK_MS     20000
@@ -406,6 +407,11 @@ B2LSensors::run()
 		meters = b2l_meter_start(B2L_METER_MAIN, b2l_pmic_meter, NULL) && b2l_meter_start(B2L_METER_SUB, b2l_pmic_meter, NULL);
 		startedAt = nowMS();
 		b2l_diag_record("B2L POWER: the two PMICs' meters %s\n", meters ? "are measuring" : "could not be started: left alone");
+		uint32_t modem[3];
+		if (b2l_modem_state(modem)) {
+			b2l_diag_record("B2L POWER: the telephone modem is %s (set %x, is %x, says %x)\n",
+			    (modem[1] & 1) != 0 ? "ON, and nobody uses it" : "off", modem[0], modem[1], modem[2]);
+		}
 	}
 	for (;;) {
 		const bool dark = b2l_fb_display_is_off() != 0;

@@ -88,3 +88,9 @@ HakiOS's list of what can go wrong when a processor gives its power away (`osfmk
 read before `b2l_idle_down.h` was written; no code of it is here. The video block's encoding registers and order, the disk link's and
 the radio link's way to rest, the power meters' registers and the processors' timers are facts from Samsung's published kernel for
 this phone (GPL, nothing copied).
+
+Also in round 151: `scripts/mesa/b2l-target/b2l_same.h` makes its number the way XXH3 of xxHash does (Yann Collet, BSD-2-Clause):
+the idea and the order of the steps, written anew. The NFC controller's address, pins, times and clock are facts from the phone's
+device tree and Samsung's published kernel (GPL, nothing copied); the order of its first words is that of Samsung's public HAL
+(`android_hardware_samsung_nfc`, Apache-2.0, nothing copied). The headphone jack's and the amplifiers' protection's registers
+are facts from the same kernel; the protection program itself is the vendor's and is not here.

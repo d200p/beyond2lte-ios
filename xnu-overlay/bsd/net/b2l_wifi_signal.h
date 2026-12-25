@@ -29,6 +29,8 @@ struct b2l_wifi_signal {
 	int32_t noise;                  /* dBm; 0: not known */
 	uint32_t rate;                  /* the speed of what is sent, kbit/s; 0: not known */
 	uint32_t sent, failed, heard;   /* frames since iOS was last told */
+	uint32_t channel;               /* the network's; 0: not known */
+	uint32_t channel_flags;         /* as in every other channel iOS is told of (b2l_hakios_apple80211.c) */
 };
 
 /* A signal a receiver can have. The chip says 0 for "no signal". */
@@ -68,6 +70,10 @@ b2l_wifi_signal_fill(uint8_t *out, size_t room, const struct b2l_wifi_signal *s)
 	b2l_wifi_signal_put(out + 0x6c, s->sent, 4);
 	b2l_wifi_signal_put(out + 0x74, s->heard, 4);
 	b2l_wifi_signal_put(out + 0x90, s->rate, 4);
+	if (s->channel != 0) {          /* round 151: without it wifid keeps its measurements under "Channel:0 Band:Unknown" */
+		b2l_wifi_signal_put(out + 0x244, s->channel, 4);
+		b2l_wifi_signal_put(out + 0x248, s->channel_flags, 4);
+	}
 	return B2L_WIFI_SIGNAL_SIZE;
 }
 

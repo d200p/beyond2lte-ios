@@ -116,7 +116,7 @@ The switch of Location Services is the owner's and is not touched.
 | Raw measurements for a solver of our own | the chip's messages with measurements are not understood by anybody in public, and a solver also needs each satellite's orbit, from the same unread messages | no solver was written: there is nothing to feed it |
 | The vendor's own program on the host | on Android the ordinary navigation is made there: the S10's `gpsd` holds the position engine and the reading of the satellites' orbits, and uses the chip's own engine beside it, for when the phone rests. Scion's S20 has real positions, with Samsung's unmodified `gpsd` in a virtual machine | works, closed; not for this port |
 
-So the first way is here, behind `b2l_gnss=1`, and off. What it gives today is
+So the first way is here, on since round 151 (`b2l_gnss=0` turns it off). What it gives today is
 the log of how far the receiver comes: searching, satellites found, measured,
 used.
 
@@ -139,7 +139,7 @@ Samsung's build for the S10 family and its chip a "47752 B0".
 ### The kernel's part
 
 `/dev/hakios-gnss` (`bsd/dev/ssp/b2l_shub_gnss.h`, after Scion's
-`hakios.ssp_gnss.c`) exists only with `b2l_gnss=1`. The hub it goes through
+`hakios.ssp_gnss.c`) does not exist with `b2l_gnss=0`. The hub it goes through
 gives the phone its rotation, compass and barometer, so:
 
 - one program may open it, `gpsd`, once at a time;
@@ -164,7 +164,7 @@ CRC; the engine to IDLE and ON; the search. About 20 s. Three starts that fail
 one after the other are the last ones. The radio table the S9 needs cut short is
 left as it is: this phone's program has another one, at another place.
 
-Without the software in the image but with `b2l_gnss=1`, the engine is only
+Without the software in the image the engine is only
 asked for its state, once, when locationd looks for a receiver and the hub has
 run long enough; the answer is a line in the log.
 
@@ -175,7 +175,7 @@ run long enough; the answer is a line in the log.
 | `b2l_product_id` | who is told the product's number: 3 audiomxd and locationd (default), 1 audiomxd, 2 locationd, 0 nobody |
 | `b2l_wifi_air` | 0: a scan with a network joined is answered from the old list, as before |
 | `b2l_gnss_ios` | 0: Apple's gpsd is left as it is, and locationd's setting is taken away |
-| `b2l_gnss` | 1: the satellite receiver may be used; default 0 |
+| `b2l_gnss` | 0: the satellite receiver is left alone; default 1 since round 151 |
 
 ## What to look at
 
@@ -188,7 +188,7 @@ In the kernel's log:
 - `B2L WIFI STA: a scan asked while a network is joined:` and
   `mode 26: scan N with the network joined: done after X ms`; a link lost
   after them is said too;
-- with `b2l_gnss=1`, the lines of `B2L SHUB: the satellites:`.
+- the lines of `B2L SHUB: the satellites:`.
 
 In iOS's log:
 

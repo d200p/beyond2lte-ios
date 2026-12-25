@@ -821,11 +821,21 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 
 /* Round 144: how the network joined is heard now (b2l_wifi_sta.c, on the radio's thread). */
 void
-hakios_apple80211_signal(const struct b2l_wifi_signal *now)
+hakios_apple80211_signal(const struct b2l_wifi_signal *heard)
 {
 	static unsigned said;
 	uint8_t *data;
 	size_t size = 0;
+	struct b2l_wifi_signal mine = *heard;
+	const struct b2l_wifi_signal *now = &mine;
+
+	if (heard->channel != 0) {              /* (it comes as a frequency) */
+		struct apple80211_channel channel;
+
+		channel_fill(&channel, heard->channel, 0);
+		mine.channel = channel.channel;
+		mine.channel_flags = channel.flags;
+	}
 
 	lck_mtx_lock(&apple80211_lock);
 	signal_now = *now;

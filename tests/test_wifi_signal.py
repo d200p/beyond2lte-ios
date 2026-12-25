@@ -42,6 +42,9 @@ int main(void)
 	}
 	assert(set == 1 + 4 + 1 + 1 + 1 + 2 + 1 + 1 + 1 + 3);
 
+	/* the channel, when it is told: its number and its flags, together */
+	s.channel = 56, s.channel_flags = 0x112;
+	assert(b2l_wifi_signal_fill(d, sizeof(d), &s) == 592 && word(d, 0x244, 4) == 56 && word(d, 0x248, 4) == 0x112 && word(d, 0x24c, 4) == 0);
 	s.noise = 0;                            /* the noise is not known, or cannot be */
 	assert(b2l_wifi_signal_fill(d, sizeof(d), &s) == 592 && d[0x0b] == 0 && d[0x0e] == 0 && word(d, 0x0c, 2) == 0);
 	s.noise = -40;

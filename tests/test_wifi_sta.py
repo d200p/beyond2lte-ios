@@ -156,7 +156,7 @@ static void radio_join_pass(void) {
     b2l_wifi_sta_joined(ap1, r_ssid, r_ssid_len, 36, -52);
     assert(quality_told == 100);
     b2l_wifi_sta_signal(-61, -90, 433000, 1, 0, 2);
-    assert(joined.rssi == -61 && signals_n == 1 && signal_heard.rssi == -61 && signal_heard.heard == 2);
+    assert(joined.rssi == -61 && signals_n == 1 && signal_heard.rssi == -61 && signal_heard.heard == 2 && signal_heard.channel == joined.frequency && joined.frequency);
     signals_n = 0;
     joined.rssi = -52;
     assert(!b2l_wifi_sta_pending());

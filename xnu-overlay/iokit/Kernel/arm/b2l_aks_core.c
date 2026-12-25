@@ -105,11 +105,18 @@ enum b2l_aks_result b2l_aks_dispatch(struct b2l_aks_client *s,
     case 7: /* aks_get_lock_state: 1 handle -> 1 state scalar, no structures. */
         if(c->scalar_input_count!=1||c->scalar_output_capacity!=1||
            c->structure_input_size||c->structure_output_capacity)return B2L_AKS_BAD_ARGUMENT;
-        if(!system_handle(c->scalar_input[0]))return B2L_AKS_NOT_FOUND;
-        /* locked bits clear, unlocked-since-boot bit set (no passcode). */
+        /* Round 151: any bag, as selectors 17 and 35 (the user's was refused 7 times in boots 160 and 161).
+         * locked bits clear, unlocked-since-boot bit set (no passcode). */
         r->scalars[0]=4;r->scalar_count=1;return B2L_AKS_SUCCESS;
     case 10:return b2l_aks_wrap(c,r);   /* {handle, class}, key -> wrapped key */
     case 11:return b2l_aks_unwrap(c,r); /* wrapped key -> key */
+    case 26: /* aks_assert_hold: {handle, kind, for how long}; nothing comes back. */
+    case 27: /* aks_assert_drop: {handle, kind} */
+        /* Round 151. Who holds one asks that the bag not lock meanwhile. Without a passcode it never locks: held by itself,
+         * and there is nothing to count. */
+        if(c->scalar_input_count!=(c->selector==26?3u:2u)||c->scalar_output_capacity||
+           c->structure_input_size||c->structure_output_capacity)return B2L_AKS_BAD_ARGUMENT;
+        return B2L_AKS_SUCCESS;
     default:
         /* Includes create/load/save and unproved state selectors. */
         return B2L_AKS_UNSUPPORTED;
