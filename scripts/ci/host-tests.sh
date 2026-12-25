@@ -220,6 +220,8 @@ python3 tests/test_camera_ae.py
 python3 tests/test_camera_bracket.py
 python3 tests/test_camera_stage.py
 python3 tests/test_camera_whole.py
+python3 tests/test_ipa_sign.py
+python3 tests/test_ipa_zip.py
 python3 tests/test_metal_objects.py
 python3 tests/test_metal_wait.py
 python3 tests/test_metal_left.py
