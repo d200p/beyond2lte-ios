@@ -496,3 +496,30 @@ after N moves, M frames`, `and a darker one for the lights`, `the photograph's w
 stream how many frames were late.
 
 Still missing: 12 megapixels in one frame (the telephoto shows it most), the stabilizer, a measured shading.
+
+## Round 153: every pixel, one light for all the lenses, and what iOS wants of each frame (boot 163)
+
+Nothing of this has run on the phone yet.
+
+- **Every pixel.** The viewfinder's frames are one pixel for four, and a photograph was made of them and blown up: 3 of the wide
+  camera's 12 million, 3 of the ultra-wide's 16, 4 of the telephoto's 12, 2.5 of the front one's 10. A photograph is now made of four
+  to six frames of the sensor's whole mode and a darker one. The kernel takes the sensor there and back while it streams, with the
+  sensor's own registers only (`b2l_cam_slot.h`, `mode_to()`), into a ring of its own; the viewfinder stands still for about a
+  quarter of a second and the picture is made on another thread. A mode that does not work costs one restart and is not
+  tried again in that boot. Out: `b2l_camera_whole=0` (the kernel offers none), `cam_whole=0` (none asked for).
+- **One light.** Each lens is a stream with a white balance of its own, and took the first frame it saw whole: the same street was 3770 K, then
+  9986 K and 2856 K as the lens changed, and a photograph taken at once had a yellow or a cyan sky. A lens now starts under the light another
+  one on the same side saw in the last half minute, and goes from there with time (`isp_light()`, `light_from()`). Fewer than 16
+  levels above black say less, 4 say nothing: one level of error in the black is a tenth of them.
+- **Two facts of each frame.** iOS wants `ISPMotionData` in every frame's metadata; without it it wrote five errors a frame (some 10,300 of the 52,800 of
+  that boot) and left the frame without its lens's matrix. It is given with no samples in it, which is the truth. The lens's place too.
+- **The iris** obeyed and did not move: its force is the 3.3 V of the lens motor, on only while a stream runs. The test waits for one.
+- **Green in Photos** although the thumbnails were right: [Metal](metal-on-panfrost.md), Round 153. Not the new storage's doing.
+
+To read: `every pixel: N frames of WxH`, `a photograph of ... made of a sensor's ...`, `the photograph is given, of every pixel`,
+`camera N does not give every pixel`, `the light another lens has just seen`.
+
+What of iOS's own processing can come: Deep Fusion, night mode and the portraits are programs for Apple's Neural Engine (`.hwx`),
+machine code for a processor this phone does not have; Samsung's own takes only what Samsung's closed tools made. What
+is in RawCamera with its weights in the clear (a U-Net for the sensor's mosaic, 20 MB) could run on the GPU: about 2,400
+billion multiplications for 12 megapixels, 400 in its quarter version, so seconds for each photograph. Not tried.

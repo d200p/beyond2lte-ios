@@ -164,3 +164,19 @@ back with it; the data are the same for both.
 **Memory put on the disk.** The swap files are on this volume. The kernel frees memory by writing there, so writing must not
 need memory or wait for a transaction: at its creation a swap file gets all of its blocks, their places are kept in one table,
 and page-outs of the kernel go straight to them, without the volume's lock.
+
+## Round 153: what iOS asks beside reading and writing (boot 163, the first from the APFS root)
+
+The system starts from APFS (25 December 2026, boot 163). Its log had four things this driver refused or did wrong:
+
+- **Compressed files.** iOS writes what it downloads compressed (decmpfs, kinds 7 to 14) and reads it back at once; this driver gave it
+  as an empty file, and Siri's voices were thrown away and downloaded again at each start. They are read as they are now
+  (`apfs_unpack.c`: zlib, LZVN, LZFSE, LZBitmap, plain). A look at every record of the volume found no such file left behind.
+- **Folders given up.** `deleted_helper` removes a folder of `dirs_cleaner` with one call, `AT_SYSTEM_DISCARDED`; it was refused
+  3,811 times and the folders stayed. It takes all that is in it now, a piece at a time.
+- **Pages asked for in advance.** `F_RDADVISE` and `F_SPECULATIVE_READ` come to the file system as ioctls; refused, RunningBoard
+  could not read an app's pages before it starts, as it had done on HFS+. They start a read now.
+- **Room.** The levels at which iOS is told that the room runs out (`HFSIOC_GET_LOW_DISK` and its kin, for Camera and `deleted`) are
+  kept, and crossing one is announced after the commit.
+
+What a file system is asked and does not know is counted (`B2L MISS: fsctl`). Not here: snapshots (`fs_snapshot_list`).

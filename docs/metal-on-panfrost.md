@@ -2253,3 +2253,10 @@ names in it. This device answered nothing, 2300 times a second, and the particle
 service makes the reflection; here it is read from the library itself, where the compiler had already written the same table
 for every function (`userspace/b2l_reflection.h`, `tests/test_reflection.py`), and what a function constant leaves out of
 the pipeline is taken away (`nir_air.h`: the translator says which arguments remain).
+
+## Round 153 (boot 163): what is written into a picture's two planes
+
+A photograph or a film in YCbCr is two planes in one IOSurface. Read as one RGB texture it goes through a copy of ours, and a shader that
+WROTE into that texture (VideoToolbox's scaler does, for Photos) wrote into the copy alone: the surface stayed empty, and empty is
+green. It is written back now as the two planes, 8 or 10 bit, video or full range; and what is drawn into a plane by itself makes the
+copies of the RGB view anew. Not proven on the phone yet: the photographs that opened green are the test.

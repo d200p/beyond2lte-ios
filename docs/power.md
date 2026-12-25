@@ -205,3 +205,12 @@ and 1.4 to 1.8 A for CarPlay's picture. `b2l_mfc_enc=0`.
 Still not here: the suspend of the whole phone (every driver would have to put its device away and bring it back), the power of a
 whole cluster and of the chip's core when all processors wait (stock's "cpd" and "sicd": only once the seventh measure has held on
 the phone), and the Wi-Fi chip's own deep sleep beyond its radio's and its link's.
+
+## Round 153: the battery's health in Settings
+
+Settings shows it only for a battery that has proved to be Apple's. On an iPhone a chip in the battery is asked by `AppleBatteryAuth`, and
+`AppleAuthCPRelay` below it says `isTrustedForUI`: powerd wants that one with the pack's `ID` above it, and Settings
+(BatteryUsageUI) the relay below an `AppleBatteryAuth` of the pack's `PackIndex`, or it drops the pack. This battery has no such chip.
+That it is said to be trusted is the decision of the phone's owner; the capacity (2299 of 3273 mAh, 70 %) and the cycles are the
+fuel gauge's own, and `TrustedBatteryEnabled` is no, so nobody asks for the figures an iPhone's battery signs. `b2l_batt_trust=0` leaves it out.
+Not seen on the phone yet.
