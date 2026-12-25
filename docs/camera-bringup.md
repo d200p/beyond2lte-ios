@@ -548,3 +548,23 @@ On scenes made of the owner's photographs, the error against the truth goes from
 1066 (the telephoto in the dark), 861 to 473 (by day); the noise alone from 392 to 134 by the lamp. Fine detail kept in the dark: 54 to 64 %, for 10 to 35.
 
 To read: `the viewfinder's pieces: 7 threads of ours, at 47`, and at the end of a stream how many frames were late.
+
+## Round 155: a zigzag over the picture, and three photographs of four lost (boot 165)
+
+What boot 165 showed. Nothing of what follows has run on the phone yet.
+
+- **The zigzag.** The table of the wide sensor's whole mode (S5K2L4) turns on an exposure of their own for part of the pixels
+  (register `0x021e`, 0x0100; the viewfinder's table has 0), and a photograph came out with every other step of the pattern nearly
+  black. The log had said it: `a cell's means 65 100 / 124 133` with the black at 64. Samsung's driver puts that register to 0
+  at each exposure unless its own wide-range mode is on; ours never wrote it. It does now (`struct b2l_cam_whole`, `alike`). The other
+  three sensors do not turn it on in the tables of the phone.
+- **Lost photographs.** Three of four were asked for just before another lens was chosen. iOS's graph waits one second for what is in
+  flight (`-[BWStillImageCoordinatorNode willStopGraph:]`), calls the request off, and only then stops the stream; a photograph of every
+  pixel took 3.6 to 8.5 seconds. `stream_stop()` had waited for them, for nothing: whoever wanted them had gone. `camera27.c` stands before
+  that method now and waits until the photograph has left the graph's queue (`hakios_camera_graph_stops()`), up to 12 seconds;
+  meanwhile the viewfinder, which nobody sees, is not drawn.
+- **Quicker.** Joining the frames works on eight levels at a time and divides by the processor's own estimate: on a PC 84 million cycles
+  for 141, with the same results to the last digit in all seven of the bench's cases.
+
+To read: `B2L stills: the graph's stop waits for a photograph`, `the graph's stop waited N s for a photograph, and it has taken it`,
+and the four means of a cell of the wide sensor, which have to be near each other on something grey.

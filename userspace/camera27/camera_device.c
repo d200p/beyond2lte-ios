@@ -395,6 +395,7 @@ struct output {
 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
 	unsigned        held_next;
 	bool            said_pool;
+	const void *volatile on_its_way;        /* the photograph given last, until the graph takes it out of its queue */
 };
 
 static void let_go(struct output *out);
@@ -555,6 +556,7 @@ struct stream {
 	pthread_t       worker;
 	volatile bool   running;
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
+	volatile bool   ending;         /* it is about to stop, and waits for a photograph (hakios_camera_graph_stops()) */
 	bool            worker_started;
 	bool            recording;      /* VideoRecordingInProgress: the frames are a film's, and are not to stand still for a photograph */
 	struct photos   photos;         /* photographs of every pixel, being made */
@@ -1489,6 +1491,9 @@ picture_give(struct output *out, const struct made *m, uint64_t time)
 	CVPixelBufferRef pb = m->pb;
 	const uint32_t pf = CVPixelBufferGetPixelFormatType(pb);
 
+	if (strcmp(out->name, "StillImage") == 0) {
+		out->on_its_way = pb;
+	}
 	((pixel_buffer_handler)out->handler)(pb, CMClockMakeHostTimeFromSystemUnits(time));
 	/*
 	 * The moving picture's buffers are kept for HELD frames after they are given. The preview's pool
@@ -2364,6 +2369,7 @@ worker(void *context)
 			picture = pace.every == 1 || s->frames % (uint64_t)pace.every == 0;
 			pace.skipped += !picture && s->graph_running;
 		}
+		picture = picture && !s->ending;        /* (nobody sees them any more: all the processors for the photograph) */
 		/* (the frame before this one: its pictures are done) */
 		stage_wait(&stage);
 		us_waited += camera_now_us() - t_pictures;
@@ -2405,10 +2411,10 @@ worker(void *context)
 				p->isp.zoom = still_zoom(isp.zoom, s->zoom);
 				p->metadata = frame_metadata(&isp, first, &st, s, &af, af_command);
 				p->asked_us = from;
+				photos_give(&s->photos, p);     /* (first: there is no moment in which nothing says that one is due) */
 				pthread_mutex_lock(&s->lock);
 				s->stills_wanted -= s->stills_wanted != 0;
 				pthread_mutex_unlock(&s->lock);
-				photos_give(&s->photos, p);
 				stage_wait(&stage);
 				past_drop(&s->past);            /* (from before that: too long ago to be of the next one) */
 			} else {
@@ -2493,6 +2499,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	pthread_mutex_lock(&s->lock);
 	if (graph) {
 		s->graph_running = true;
+		s->out[output_index(CFSTR("StillImage"))].on_its_way = NULL;
 	}
 	running = s->running;
 	pthread_mutex_unlock(&s->lock);
@@ -2538,17 +2545,71 @@ stream_start(CMBaseObjectRef o)
 	return stream_begin(o, true);
 }
 
+/*
+ * The graph is about to stop: another lens was chosen, or Camera is left. A photograph asked for before that is waited for here.
+ *
+ * iOS waits for one as well, for a second (-[BWStillImageCoordinatorNode willStopGraph:]): an iPhone's comes in a fraction of that.
+ * Then it calls the request off, and only after that it stops the stream. A photograph of every pixel takes three to eight seconds
+ * here; three of the four of boot 165 came to a graph that wanted them no more, although stream_stop() waited for them. So camera27.c
+ * calls this before that method: the graph runs still, and the photograph goes the way of any other.
+ *
+ * Given is not taken: a picture is put into a queue of the graph's, and another thread takes it out. When that has asked for its
+ * attachments (stream_add_attachments()) it is on its way; a twentieth of a second more for the request to be closed.
+ */
+#define STOP_PHOTOGRAPH_MS      12000
+#define STOP_WANTED_MS          2000    /* one that was asked for and whose frames have not been read yet */
+#define STOP_TAKEN_MS           1000
+
+static void
+stop_waits(struct stream *s)
+{
+	const struct output *still = &s->out[output_index(CFSTR("StillImage"))];
+	const uint64_t from = camera_now_ms(), given = s->stills_given;
+
+	s->ending = true;
+	while (s->running && s->graph_running && camera_now_ms() - from < STOP_PHOTOGRAPH_MS && (photos_left(&s->photos) != 0 ||
+	    (camera_now_ms() - from < STOP_WANTED_MS && __atomic_load_n(&s->stills_wanted, __ATOMIC_RELAXED) != 0))) {
+		usleep(10000);
+	}
+
+	const uint64_t made = camera_now_ms();
+
+	while (s->running && s->graph_running && still->on_its_way != NULL && camera_now_ms() - made < STOP_TAKEN_MS) {
+		usleep(5000);
+	}
+	if (s->stills_given != given) {
+		say("stream: the graph's stop waited %.1f s for a photograph, and it has %s", (double)(camera_now_ms() - from) / 1000,
+		    still->on_its_way == NULL ? "taken it" : "NOT TAKEN IT");
+		usleep(50000);
+	}
+	s->ending = false;
+}
+
+void
+hakios_camera_graph_stops(void)
+{
+	for (unsigned i = 0; i < CAMERAS; i++) {
+		CMBaseObjectRef o = NULL;
+
+		/* (kept, not locked: a stream that starts meanwhile takes the lock) */
+		pthread_mutex_lock(&all_streams_lock);
+		if (all_streams[i] != NULL && stream_of(all_streams[i])->graph_running) {
+			o = (CMBaseObjectRef)CFRetain(all_streams[i]);
+		}
+		pthread_mutex_unlock(&all_streams_lock);
+		if (o != NULL) {
+			stop_waits(stream_of(o));
+			CFRelease(o);
+		}
+	}
+}
+
 static OSStatus
 stream_stop(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
 
 	hakios_camera_trace_callers("stream: Stop", s->camera->name);
-	/* a photograph that was taken is given before the graph is told that there are no more pictures; not for ever */
-	for (int i = 0; i < 400 && s->running && s->graph_running && (photos_left(&s->photos) != 0 || (i < 60 &&
-	    __atomic_load_n(&s->stills_wanted, __ATOMIC_RELAXED) != 0)); i++) {
-		usleep(10000);
-	}
 	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
 	    (unsigned long long)s->out[0].delivered);
 	pthread_mutex_lock(&s->lock);
@@ -2588,6 +2649,11 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
 	CFTypeRef ours = image != NULL && md_attachment != NULL ? CVBufferGetAttachment(image, md_attachment, NULL) : NULL, theirs;
 	CFMutableDictionaryRef m;
 
+	for (int i = 0; i < OUTPUTS; i++) {
+		if (image != NULL && s->out[i].on_its_way == image) {
+			s->out[i].on_its_way = NULL;    /* (the photograph: out of the graph's queue) */
+		}
+	}
 	if (!said) {
 		said = true;
 		say("stream: AddAttachmentsToSampleBuffer (options %s): the frames' metadata %s", options ? "given" : "none",

@@ -119,7 +119,17 @@ static void lights(void) {
  f[0].exposure_lines = 1000; st.bright = 500; isp.held = 1; assert(!isp_dark(&isp, &f[0], &st, &c)); isp.held = 0.7f; assert(isp_dark(&isp, &f[0], &st, &c)); isp.held = 0;
  for (unsigned i = 0; i < 6; i++) free(raw[i]); free(rawd);
 }
+/* sixteen sites at once, as one by one */
+static void unpacked(void) {
+ uint8_t g[25]; uint32_t n = 77;
+ for (int round = 0; round < 400; round++) for (int third = 0; third < 2; third++) {
+  for (int i = 0; i < 25; i++) { n = n * 1103515245u + 12345u; g[i] = (uint8_t)(n >> 16); }
+  const merge_sites v = merge_unpack(g, third != 0);
+  for (int k = 0; k < 16; k++) { const int at = k + 2 * third; const uint8_t *p = g + at / 4 * 5; assert(v[k] == (p[at % 4] << 2 | (p[4] >> 2 * (at % 4) & 3))); }
+ }
+}
 int main(void) {
+ unpacked();
  /* (hundredths of a frame's own error that may be left, in brightness, in the colours, and where there are no edges) */
  static const struct { const char *what; uint32_t gain; struct hand per; double light, grains; int walks; int y, c, field; } cases[] = {
   { "still, light", 1, { 0, 0, 0 }, 1, STILL_GRAINS, 0, LIMIT_0 },
@@ -193,15 +203,17 @@ LIMITS = [(99, 100, 56), (106, 124, 20), (94, 100, 52), (91, 118, 29), (98, 128,
 # what the measure above has to notice: the header broken on purpose
 BROKEN = [
     ("not laid over each other", "\tif (which == 0) {\n\t\treturn;\n\t}\n", "\tif (m->frames != 0) {\n\t\tmemset(places, 0, sizeof(*places) * (size_t)m->tiles_w * m->tiles_h);\n\t\treturn;\n\t}\n"),
-    ("averaged whatever moves", "const float share = room / (apart[j][i] * apart[j][i] + room);", "const float share = room > 0 ? 0.95f : 1;"),
+    ("averaged whatever moves", "share = room * merge_one_over(far * far + room);", "share = far * 0 + (room > 0 ? 0.95f : 1);"),
     ("the noise as reckoned", "\tm.grain = merge_measured(&m);\n", "\t(void)merge_measured;\n\tm.grain = m.frame[0].grain;\n"),
-    ("what is left not held against the noise", "real = i + j == 0 ? 1 : merge_real(over[j][i], (float)(i + j) / 14);", "real = 1;"),
-    ("the colours held against it one by one", "over[j][i] += 0.25f * whole[j][i]", "over[j][i] = whole[j][i]"),
+    ("what is left not held against the noise", "merge_line real = merge_real(merge_load(over[j]), (across + (float)j) / 14);", "merge_line real = across * 0 + 1;"),
+    ("the colours held against it one by one", "sum = merge_load(over[j]) + 0.25f * now * now", "sum = now * now"),
     ("the darkest group alone measured", "for (int g = 0; g < GROUPS; g++) {", "for (int g = 0; g < 1; g++) {"),
     ("frames of three times the light merged", "times > MERGE_LIGHT || times * MERGE_LIGHT < 1", "false"),
     ("the newest, however blurred", "best = i;", "(void)i;"),
     ("what the others saw well taken from the darker one", "full = v < 0 ? 0 : v > 1 ? 1 : v;", "full = v < 9 ? 1 : 0;"),
     ("who is before the light in the darker one", "const float here = lit[j][i];", "const float here = 1;"),
+    ("the sites from a group's third on taken for others", "2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 23,", "2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 22,"),
+    ("their lower bits another's", "= { 4, 6, 0, 2, 4, 6,", "= { 0, 2, 4, 6, 4, 6,"),
     ("the darker one not laid", "merge_take(a, x + 2 * p.x, y + 2 * p.y, other);", "(void)p; merge_take(a, x, y, other);"),
 ]
 

@@ -92,6 +92,7 @@ static IMP b2l_sid_port, b2l_sid_stream;
 #define CAMERA_NODE     "/dev/hakios-camera"
 
 typedef int (*device_create_fn)(const void *allocator, const void *options, void **out);
+extern void hakios_camera_graph_stops(void);    /* camera_device.c */
 extern int hakios_camera_device_create(const void *allocator, const void *options, void **out);   /* camera_device.c */
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));    /* camera_say.c */
@@ -1071,6 +1072,21 @@ b2l_stitch_trace(void)
 	done = true;
 }
 
+/*
+ * Round 155: iOS waits a second for a photograph when a graph stops, and then calls it off; ours take longer (camera_device.c,
+ * hakios_camera_graph_stops()). `at_once': iOS does not wait either (somebody else needs the camera).
+ */
+static IMP b2l_stop_orig;
+
+static void
+b2l_will_stop_graph(id self, SEL s, signed char at_once)
+{
+	if (!at_once) {
+		hakios_camera_graph_stops();
+	}
+	((void (*)(id, SEL, signed char))b2l_stop_orig)(self, s, at_once);
+}
+
 static void
 b2l_cp_hook(const struct mach_header *mh, intptr_t slide)
 {
@@ -1103,6 +1119,15 @@ b2l_cp_hook(const struct mach_header *mh, intptr_t slide)
 		if (m != NULL) b2l_sid_port = method_setImplementation(m, (IMP)b2l_sid_for_port);
 		m = c && b2l_sid_stream == NULL ? class_getInstanceMethod(c, sel_registerName("sensorIDDictionaryForStream:")) : NULL;
 		if (m != NULL) b2l_sid_stream = method_setImplementation(m, (IMP)b2l_sid_for_stream);
+	}
+	if (b2l_stop_orig == NULL) {
+		Class c = objc_getClass("BWStillImageCoordinatorNode");
+		Method m = c ? class_getInstanceMethod(c, sel_registerName("willStopGraph:")) : NULL;
+		if (m != NULL) {
+			b2l_stop_orig = method_getImplementation(m);    /* (there before anybody can come through) */
+			method_setImplementation(m, (IMP)b2l_will_stop_graph);
+			say("B2L stills: the graph's stop waits for a photograph that was asked for");
+		}
 	}
 	(void)mh; (void)slide;
 	if (b2l_cp_init != NULL) return;

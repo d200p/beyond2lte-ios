@@ -1,7 +1,8 @@
 # Installing an .ipa on the phone
 
 Round 153, `userspace/ipa27`. In build 147 on the phone (boot 164); no app was installed with it yet: touching an `.ipa` in Files froze
-Files, which was the data volume's driver (round 154), and the question never came because Files' folder did not exist yet.
+Files, which was the data volume's driver (round 154). The question never came in builds 147 and 148: Files' folder was looked for by its
+group's name, which is in a file that only root may read, and SpringBoard is not root (round 155: found by what is in it).
 
 ## For who uses it
 
@@ -24,7 +25,7 @@ reason is said:
 
 | Step | Where | What |
 | --- | --- | --- |
-| Waiting | SpringBoard | Two `dispatch` sources on the folders of Files: nothing runs while no file changes. It starts a minute after the Home Screen; while Files has no folder of its own, which it gets when it is first opened, the place where it will be is watched instead (round 154) |
+| Waiting | SpringBoard | Two `dispatch` sources on the folders of Files: nothing runs while no file changes. It starts a minute after the Home Screen. Files' folders are the `File Provider Storage` of iOS's groups and its `Downloads`; while there is none, which Files makes when it is first opened, they are looked for again every half minute |
 | Looking | `ipa_zip.h`, `ipa_macho.h` | The archive is read where it lies (`mmap`). A name or a link that leaves the app's folder, a wrong sum, an entry with a password: refused |
 | Asking | `ipa_install.m` | A window of its own on the phone's screen, never the car's, and not over the lock screen |
 | Signing | `ipa_macho.h` | Every program inside first, then the app: an ad hoc CodeDirectory (0x20400, SHA-256), `CodeResources`, entitlements in XML and DER. A fat program keeps its arm64 part |
@@ -48,7 +49,8 @@ platform program; a program in `/var/mobile`, elsewhere in `/var/containers` or 
 - A file is written down before anything is done with it, so SpringBoard never meets the same one twice; if it ends while the
   installer itself starts, the next start is without it.
 - `installd` starting again and again loses the library until the next boot, as the other daemons do.
-- `ipa:` in the unified log (`dev.b2l.ipa`) says what it did.
+- `ipa:` in the unified log (`dev.b2l.ipa`) and on the console says what it did, without the names of files or apps: `ipa: 122 groups, 4 folders of Files
+  watched`, `ipa: a file to look at`, `ipa: refused: ...`, `ipa: iOS's installation: ...`.
 
 ## Not known yet
 

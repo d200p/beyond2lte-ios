@@ -1437,7 +1437,9 @@ static bool
 expose(uint32_t lines, uint32_t gain, uint32_t frame)
 {
 	struct b2l_cam_exposure e = b2l_cam_exposure_fit(cam.s, cam.gain_most, lines, gain, frame);
-	bool ok = sensor_put(0x0104, 1, 1) && sensor_put(0x0340, (uint16_t)e.frame, 2) && sensor_put(0x0202, (uint16_t)e.lines, 2) &&
+	const struct b2l_cam_write alike = cam.whole ? b2l_cam_wholes[cam.which].alike : (struct b2l_cam_write){ 0, 0, 0 };
+	bool ok = sensor_put(0x0104, 1, 1) && sensor_put(0x0340, (uint16_t)e.frame, 2) &&
+	    (alike.reg == 0 || sensor_put(alike.reg, alike.value, alike.bytes)) && sensor_put(0x0202, (uint16_t)e.lines, 2) &&
 	    sensor_put(0x0204, (uint16_t)e.gain, 2);
 
 	/* the group let go whatever happened: held, the sensor would take nothing more */

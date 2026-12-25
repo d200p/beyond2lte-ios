@@ -123,6 +123,7 @@ MUTANTS = [
     ("the other mode's lines for this one's", "all", "expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0)", "expose(e.lines, e.gain, was == 0)"),
     ("the photograph's exposure left to the viewfinder", "all", "expose(cam.back_to.lines, cam.back_to.gain, cam.back_to.frame)", "expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0)"),
     ("a whole mode's lines left for the next stream", "all", "\t\tif (!cam.whole) {\n\t\t\tlast_exposure", "\t\tif (true) {\n\t\t\tlast_exposure"),
+    ("some of the pixels left with an exposure of their own", "all", "(alike.reg == 0 || sensor_put(alike.reg, alike.value, alike.bytes))", "alike.reg != 1"),
     ("the lines still read twice in the viewfinder", "all", "ok && !whole && i < 2 && w->back[i].reg != 0", "false && w->back[i].reg != 0"),
     ("the slots not filled again", "all-other-slot", "\t\t*(uint64_t *)(void *)last = FILL;\n", "\t\t*(uint64_t *)(void *)last = cam.whole || cam.sequence == 0 ? FILL : 0;\n"),
     ("a mode that does not work asked for at every photograph", "all-fails", "\t\t\texplain(whole ? \"every pixel asked for\" : \"back to the viewfinder\");\n\t\t\twhole_bad[which] = true;\n", ""),

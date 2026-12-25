@@ -26,7 +26,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <os/log.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -36,7 +38,7 @@
 #include "ipa_zip.h"
 
 #define GROUPS          @"/private/var/mobile/Containers/Shared/AppGroup"
-#define FILES_GROUP     @"group.com.apple.FileProvider.LocalStorage"
+#define STORAGE         @"File Provider Storage"        /* in a group: what Files shows of it */
 #ifndef WORK                                    /* (tests/test_ipa_install.py has its own) */
 #define WORK            @"/private/var/mobile/Library/Caches/dev.b2l.ipa"
 #endif
@@ -47,12 +49,36 @@
 
 static os_log_t log_handle;
 static dispatch_queue_t work_queue;
-static NSString *folder;                        /* Files' own */
+static NSMutableArray *places;                  /* the folders of Files that are watched */
 static NSMutableArray *asked;                   /* of files: this one, of this name, size and time, has been asked about (renamed, it is again) */
-static NSMutableArray *watched;
-static bool looking;
+static dispatch_source_t groups;                /* where they are made */
+static NSMutableArray *sources;                 /* what watches them */
+static bool looking, sought;
 
-#define say(...) os_log(log_handle, __VA_ARGS__)
+/*
+ * iOS's log, and the console, which the kernel keeps in its own and sends over USB (round 155: the first two builds with an installer
+ * that asked nothing could not say so before the phone was read from TWRP). No names of files or apps.
+ */
+static void __attribute__((format(printf, 1, 2)))
+say(const char *format, ...)
+{
+	char line[300];
+	va_list ap;
+
+	va_start(ap, format);
+	int n = vsnprintf(line, sizeof(line) - 1, format, ap);
+	va_end(ap);
+	os_log(log_handle, "%{public}s", line);
+	n = n < 0 ? 0 : n > (int)sizeof(line) - 2 ? (int)sizeof(line) - 2 : n;
+	line[n++] = '\n';
+
+	const int console = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+
+	if (console >= 0) {
+		(void)write(console, line, (size_t)n);
+		close(console);
+	}
+}
 
 void
 ipa_sha256(const void *data, size_t length, uint8_t out[32])
@@ -799,12 +825,18 @@ hand_over(NSString *app, NSString *name, NSString *into, void (^done)(bool yes))
 	}
 	const id options = [[options_class alloc] initWithLegacyOptionsDictionary:@{ @"IsUserInitiated": @YES, @"SkipWatchAppInstall": @YES }];
 	void (^completion)(NSString *, NSError *) = ^(NSString *identifier, NSError *error) {
-		say("ipa: iOS's installation: %{public}@ %{public}@", identifier, error);
+		(void)identifier;
 		dispatch_async(work_queue, ^{
 			NSError *inside = error;
 
+			/* (codes alone: the words of an error have the app's name in them) */
+			say("ipa: iOS's installation: %s", error == nil ? "done" : "refused");
 			for (int i = 0; i < 8 && [inside.userInfo[NSUnderlyingErrorKey] isKindOfClass:NSError.class]; i++) {
+				say("ipa: ... %s %ld, because of", inside.domain.UTF8String, (long)inside.code);
 				inside = inside.userInfo[NSUnderlyingErrorKey];
+			}
+			if (inside != nil) {
+				say("ipa: ... %s %ld", inside.domain.UTF8String, (long)inside.code);
 			}
 			(void)[NSFileManager.defaultManager removeItemAtPath:into error:NULL];
 			show(error == nil ? @"App installata" : @"Installazione non riuscita", error == nil ?
@@ -839,7 +871,7 @@ next_file(void)
 static void
 refuse(NSString *file, NSString *why)
 {
-	say("ipa: refused: %{public}@", why);
+	say("ipa: refused: %s", why.UTF8String);
 	show([NSString stringWithFormat:@"«%@» non si può installare", file], why, nil, ^(bool yes) {
 		(void)yes;
 		next_file();
@@ -923,12 +955,12 @@ offer(NSString *path)
 static void
 look_around(void)
 {
-	if (looking || folder == nil) {
+	if (looking) {
 		return;
 	}
 	bool grows = false;
 
-	for (NSString *place in @[folder, [folder stringByAppendingPathComponent:@"Downloads"]]) {
+	for (NSString *place in places) {
 		for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:place error:NULL]) {
 			NSString *path = [place stringByAppendingPathComponent:name];
 			struct stat s;
@@ -967,85 +999,72 @@ look_around(void)
 	}
 }
 
-static void
-watch(NSString *place)
+/* what changes in it is told to `changed', on the work's queue; nil: it cannot be watched */
+static dispatch_source_t
+watch(NSString *place, void (^changed)(void))
 {
 	const int fd = open(place.fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
 
 	if (fd < 0) {
-		return;
+		say("ipa: a folder cannot be watched: %s", strerror(errno));
+		return nil;
 	}
 	const dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, DISPATCH_VNODE_WRITE, work_queue);
 
-	dispatch_source_set_event_handler(source, ^{
-		/* (Downloads may be made later than this library starts) */
-		if (watched.count < 2) {
-			watch([folder stringByAppendingPathComponent:@"Downloads"]);
-		}
-		look_around();
-	});
+	dispatch_source_set_event_handler(source, changed);
 	dispatch_source_set_cancel_handler(source, ^{ close(fd); });
-	[watched addObject:source];
 	dispatch_resume(source);
+	return source;
 }
 
-static dispatch_source_t waits;                  /* for Files' folder to be made; nil when it is there */
-
 /*
- * Files' folder is made when Files is opened for the first time, perhaps long after SpringBoard started: until then the
- * place where it will be is watched, first the groups' and then its own container. (Round 154: it was looked for once, a
- * minute after the start, and a phone whose Files had never been opened was never asked anything.)
+ * Files' folders: "On My iPhone" is the "File Provider Storage" of a group of iOS's own, and it has a Downloads. (Round 155: that
+ * group was looked for by its name, which a file of iOS's in each group says, and SpringBoard never found it: in builds 147 and 148
+ * nobody was asked anything. Every group with such a folder is watched now; there are three.) None yet: Files makes it when it is
+ * opened for the first time.
  */
 static void
-seek_folder(void)
+seek_folders(void)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
-	NSString *place = GROUPS, *there = nil;
-	BOOL is_folder = NO;
+	NSError *error = nil;
+	NSArray *all = [fm contentsOfDirectoryAtPath:GROUPS error:&error];
+	const NSUInteger had = places.count;
 
-	if (folder != nil) {
-		return;
-	}
-	for (NSString *one in [fm contentsOfDirectoryAtPath:GROUPS error:NULL]) {
-		NSString *path = [GROUPS stringByAppendingPathComponent:one];
-		NSDictionary *d = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:
-		    [path stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]] error:NULL];
+	for (NSString *one in all) {
+		NSString *storage = [[GROUPS stringByAppendingPathComponent:one] stringByAppendingPathComponent:STORAGE];
 
-		if ([d[@"MCMMetadataIdentifier"] isEqual:FILES_GROUP]) {
-			place = path;
-			there = [path stringByAppendingPathComponent:@"File Provider Storage"];
-			break;
+		for (NSString *place in @[storage, [storage stringByAppendingPathComponent:@"Downloads"]]) {
+			BOOL is_folder = NO;
+
+			if (places.count < 24 && ![places containsObject:place] && [fm fileExistsAtPath:place isDirectory:&is_folder] && is_folder) {
+				const dispatch_source_t source = watch(place, ^{
+					seek_folders();         /* (Downloads may be made later) */
+					look_around();
+				});
+
+				if (source != nil) {
+					[places addObject:place];
+					[sources addObject:source];
+				}
+			}
 		}
 	}
-	if (there != nil && [fm fileExistsAtPath:there isDirectory:&is_folder] && is_folder) {
-		folder = there;
-		watch(folder);
-		watch([folder stringByAppendingPathComponent:@"Downloads"]);
-		say("ipa: %{public}s", watched.count == 0 ? "Files' folder cannot be watched" : "waits for files");
-		look_around();
-		return;
+	if (places.count != had || !sought) {
+		say("ipa: %lu groups, %lu folders of Files watched; the groups' folder: error %ld", (unsigned long)all.count, (unsigned long)places.count,
+		    (long)error.code);
 	}
-	const int fd = open(place.fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
-
-	if (fd < 0) {
-		say("ipa: Files has no folder, and where it will be cannot be watched");
-		return;
+	sought = true;
+	if (groups == nil) {
+		/* (who makes a group goes on writing in it for a moment) */
+		groups = watch(GROUPS, ^{
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), work_queue, ^{ seek_folders(); look_around(); });
+		});
 	}
-	say("ipa: Files has no folder of its own yet: waits for it");
-	const dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, DISPATCH_VNODE_WRITE, work_queue);
-
-	dispatch_source_set_event_handler(source, ^{
-		if (waits == nil) {
-			return;
-		}
-		dispatch_source_cancel(waits);
-		waits = nil;
-		/* (what makes the container goes on writing in it for a moment) */
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), work_queue, ^{ seek_folder(); });
-	});
-	dispatch_source_set_cancel_handler(source, ^{ close(fd); });
-	waits = source;
-	dispatch_resume(source);
+	if (places.count == 0) {
+		/* (its folder is made in a group that is there: nothing above it says so) */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), work_queue, ^{ seek_folders(); look_around(); });
+	}
 }
 
 static void
@@ -1068,7 +1087,8 @@ begin(void)
 	/* what an installation cut short left behind */
 	(void)[fm removeItemAtPath:WORK error:NULL];
 	(void)unlink(STARTS);
-	seek_folder();
+	seek_folders();
+	look_around();
 }
 
 /* ---- installd -------------------------------------------------------------------------------------------------------------- */
@@ -1091,7 +1111,7 @@ start(void)
 		if (m != NULL) {
 			method_setImplementation(m, (IMP)enforcement_is_off);
 		}
-		say("ipa: installd %{public}s that signatures are not enforced here", m != NULL ? "knows" : "CANNOT BE TOLD");
+		say("ipa: installd %s that signatures are not enforced here", m != NULL ? "knows" : "CANNOT BE TOLD");
 		return;
 	}
 	if (strcmp(getprogname(), "SpringBoard") != 0) {
@@ -1099,7 +1119,8 @@ start(void)
 	}
 	work_queue = dispatch_queue_create("dev.b2l.ipa", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL, QOS_CLASS_USER_INITIATED, 0));
 	asked = [NSMutableArray array];
-	watched = [NSMutableArray array];
+	places = [NSMutableArray array];
+	sources = [NSMutableArray array];
 	/* (after the Home screen's first minute: the start is not made longer, and Files' folder is there by then) */
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), work_queue, ^{ begin(); });
 }

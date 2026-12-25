@@ -257,12 +257,18 @@ struct b2l_cam_whole {
 	uint16_t quiet_from;
 	struct b2l_cam_write quiet[B2L_CAM_QUIET_MOST];
 	struct b2l_cam_write back[2];           /* what the other mode's table takes for granted */
+	/*
+	 * Round 155: the wide sensor's table for this mode turns on its two exposures at once, some of the pixels with a short one in a
+	 * zigzag, for a picture with bright lights (0x021e; the other mode's table turns it off). They are never told a time of their own
+	 * here. Samsung's driver writes 0 with every exposure when it does not want them, and so does expose().
+	 */
+	struct b2l_cam_write alike;
 };
 static const struct b2l_cam_whole b2l_cam_wholes[B2L_CAM_COUNT] = {
 	[B2L_CAM_WIDE] = { "wide S5K2L4, every pixel", 2054, 10, 4032, 3024, 4032, 756, 0x3160, 2636, .quiet_from = 0xa002,
 		.quiet = { { 0x0104, 0x0101, 2 }, { 0x6028, 0x2000, 2 }, { 0x602a, 0xff22, 2 }, { 0x6f12, 1, 2 }, { 0x3012, 0x0201, 2 },
 		    { 0x0a7a, 0, 2 }, { 0x0a7c, 0x00d0, 2 }, { 0x0104, 1, 2 } },
-		.back = { { 0x3012, 0x0101, 2 } } },
+		.back = { { 0x3012, 0x0101, 2 } }, .alike = { 0x021e, 0, 2 } },
 	[B2L_CAM_FRONT] = { "front S5K3J1, every pixel", 1807, 9, 3648, 2736, 0, 0, 0x0b45, 11554 },
 	[B2L_CAM_ULTRA] = { "ultra-wide S5K3P9, every pixel", 2054, 10, 4608, 3456, 0, 0, 0x0e52, 9092 },
 	[B2L_CAM_TELE] = { "telephoto S5K3M3, every pixel", 1196, 59, 4032, 3024, 128, 736, 0x0d48, 9796 },

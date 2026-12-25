@@ -52,6 +52,15 @@ assert order == sorted(order), 'nothing is unpacked before the question, and it 
 hand = SOURCE[SOURCE.index('\nhand_over('):SOURCE.index('\nsound_identifier(')]
 assert 'next_file' not in hand and hand.count('nil, done)') == 2 and 'done(' not in hand.replace('(^done)(', ''), hand
 
+# Files' folders are found by what is in them: the file that names a group is root's alone, and SpringBoard cannot read it (round 155);
+# and the installer can be heard over USB, without the names of files or apps
+assert 'mobile_container_manager' not in re.sub(r'/\*.*?\*/', '', SOURCE, flags=re.S), 'a file SpringBoard may not read'
+seek = SOURCE[SOURCE.index('\nseek_folders('):SOURCE.index('\nbegin(void)')]
+assert seek.index('contentsOfDirectoryAtPath:GROUPS') < seek.index('STORAGE') < seek.index('@"Downloads"') < seek.index('watch(place') < seek.index('30 * NSEC_PER_SEC')
+assert '"/dev/console"' in SOURCE
+for said in re.findall(r'\bsay\(([^;]*)\);', re.sub(r'"(?:[^"\\]|\\.)*"', '""', SOURCE)):
+    assert not re.search(r'path|file|name|identifier|description', said, re.I), 'a name in the log: ' + said
+
 if sys.platform != 'darwin' or not shutil.which('xcrun'):
     print('ipa install: the rules of the source hold (the rest needs a Mac)')
     raise SystemExit

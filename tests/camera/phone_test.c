@@ -188,6 +188,8 @@ static void sensor_written(struct sensor *x, uint16_t reg, uint16_t value, unsig
 		const bool on = x->reg[0x0100] == 1 && !(SCENE("all-fails") && x->s->width == whole_of[x - sensors].width);
 		if (on && !x->streams) { x->exposing = x->reading = x->next; x->began = now + 5000000 + (uint64_t)x->next.frame * x->s->line_ns; x->frames = 0; }
 		x->streams = on;
+		/* (round 155: the wide one's table of every pixel turns on a second exposure for some of them) */
+		CHECK(!on || (x->reg[0x021e] | x->reg[0x021f]) == 0, "some of camera %d's pixels have an exposure of their own", (int)(x - sensors));
 	}
 	if (reg == 0x0104 && value == 0) {
 		x->next.frame = (uint32_t)(x->reg[0x340] << 8 | x->reg[0x341]);
@@ -656,7 +658,7 @@ static void fill_slot(void)
 			three(0x6028, 0x2000 + i, 2); three(0x602a, 0x1000 * (kind + 1), 2); three(0xf0000001, 0x6f12, 0);
 			for (unsigned j = 0; j < 40; j++) three(0xf0000002, (j * 2654435761u) >> 16, 0);
 			three(0x0136, 0x1a00, 2); three(0xf0000003, i == B2L_CAM_WIDE ? 90000 : 5000, 0); three(0x0b04, 1, 1);
-		} else { three(0x034c, s->width, 2); three(0x034e, s->height, 2); three(0x0340, i == B2L_CAM_ULTRA && kind == 2 ? s->frame_lines / 2 : s->frame_lines, 2); three(0x0114, 3, 1); }
+		} else { three(0x034c, s->width, 2); three(0x034e, s->height, 2); three(0x0340, i == B2L_CAM_ULTRA && kind == 2 ? s->frame_lines / 2 : s->frame_lines, 2); three(0x0114, 3, 1); if (i == B2L_CAM_WIDE) three(0x021e, kind == 3 ? 0x0100 : 0, 2); }
 		dir[n++] = (struct b2l_cam_table){ i, kind, (uint32_t)((uint8_t *)from - (uint8_t *)data), (uint32_t)(put_at - from) };
 		if (SCENE("no-tele-table") && i == B2L_CAM_TELE) n--;
 	}
@@ -668,7 +670,7 @@ static void fill_slot(void)
 			const struct b2l_cam_write *w = kind == 2 ? s->before_mode : NULL;
 			for (unsigned j = 0; w && j < B2L_CAM_WRITES_MOST && w[j].reg; j++) h = told(h, w[j].reg, w[j].value, w[j].bytes);
 			if (kind < 2) { h = told(h, 0x6028, 0x2000 + i, 2); h = told(h, 0x602a, 0x1000 * (kind + 1), 2); h = (h ^ 80) * 16777619u; h = told(h, 0x0136, 0x1a00, 2); h = told(h, 0x0b04, 1, 1); }
-			else { h = told(h, 0x034c, s->width, 2); h = told(h, 0x034e, s->height, 2); h = told(h, 0x0340, i == B2L_CAM_ULTRA ? s->frame_lines / 2 : s->frame_lines, 2); h = told(h, 0x0114, 3, 1); }
+			else { h = told(h, 0x034c, s->width, 2); h = told(h, 0x034e, s->height, 2); h = told(h, 0x0340, i == B2L_CAM_ULTRA ? s->frame_lines / 2 : s->frame_lines, 2); h = told(h, 0x0114, 3, 1); if (i == B2L_CAM_WIDE) h = told(h, 0x021e, 0, 2); }
 		}
 		for (unsigned j = 0; j < B2L_CAM_WRITES_MOST && s->after_mode[j].reg; j++) h = told(h, s->after_mode[j].reg, s->after_mode[j].value, s->after_mode[j].bytes);
 		expect_told[i] = h;

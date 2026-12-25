@@ -25,6 +25,10 @@
 #ifndef CAMERA_MERGE_H
 #define CAMERA_MERGE_H
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #define MERGE_LEVELS    4               /* cells, and halves of them each way */
 #define MERGE_SIDE      16              /* a tile of them that is laid over */
 #define MERGE_STEP      8               /* sites between the tiles that are merged */
@@ -269,6 +273,79 @@ merge_mirror(int at, int size)
 	return at >= size ? 2 * (size - 1) - at : at;
 }
 
+/*
+ * Eight numbers added or multiplied at once. (Round 155: what was still done one by one -- the sites taken out of their bytes, the
+ * tiles put together, a tile's mean, how much of it is lit -- was two thirds of a photograph's time.)
+ */
+typedef float merge_line __attribute__((ext_vector_type(8)));
+typedef int32_t merge_whole __attribute__((ext_vector_type(8)));
+typedef int16_t merge_eight __attribute__((ext_vector_type(8)));
+typedef int16_t merge_sites __attribute__((ext_vector_type(16)));
+typedef uint8_t merge_bytes __attribute__((ext_vector_type(16)));
+
+static inline merge_line
+merge_load(const float from[8])
+{
+	merge_line a;
+
+	memcpy(&a, from, sizeof(a));
+	return a;
+}
+
+/* the greater of each two */
+static inline merge_line
+merge_more(merge_line a, merge_line b)
+{
+	const merge_whole more = a > b;
+
+	return (merge_line)(((merge_whole)a & more) | ((merge_whole)b & ~more));
+}
+
+static inline float
+merge_sum(merge_line a)
+{
+	return ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]));
+}
+
+/* one over it, to a ten thousandth or better: these processors divide four numbers in ten steps or more, and there are three hundred such in a tile */
+static inline merge_line
+merge_one_over(merge_line a)
+{
+#if defined(__aarch64__)
+	const float32x4_t lo = (float32x4_t)a.lo, hi = (float32x4_t)a.hi;
+	const float32x4_t l = vrecpeq_f32(lo), h = vrecpeq_f32(hi);
+	merge_line one;
+
+	one.lo = (__typeof__(one.lo))vmulq_f32(l, vrecpsq_f32(lo, l));
+	one.hi = (__typeof__(one.hi))vmulq_f32(h, vrecpsq_f32(hi, h));
+	return one;
+#else
+	return 1 / a;
+#endif
+}
+
+/* 16 sites of a line, from the first of a group of four (five bytes: four sites' upper eight bits, then the lower two of each) or from its third on */
+static inline merge_sites
+merge_unpack(const uint8_t *g, bool third)
+{
+	merge_bytes a, b, upper, lower;
+
+	memcpy(&a, g, 16);
+	memcpy(&b, g + (third ? 9 : 4), 16);
+	if (third) {
+		const merge_bytes by = { 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2 };
+
+		upper = __builtin_shufflevector(a, b, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 23, 24, 25, 27, 28);
+		lower = __builtin_shufflevector(a, b, 4, 4, 9, 9, 9, 9, 14, 14, 14, 14, 26, 26, 26, 26, 31, 31) >> by;
+	} else {
+		const merge_bytes by = { 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6 };
+
+		upper = __builtin_shufflevector(a, b, 0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 28, 29, 30);
+		lower = __builtin_shufflevector(a, b, 4, 4, 4, 4, 9, 9, 9, 9, 14, 14, 14, 14, 31, 31, 31, 31) >> by;
+	}
+	return __builtin_convertvector(upper, merge_sites) << 2 | __builtin_convertvector(lower & 3, merge_sites);
+}
+
 /* 16x16 sites from an even place on, sorted by where in the cell they are, above black */
 static void
 merge_take(const struct merge_frame *a, int x, int y, float out[4][8][8])
@@ -276,35 +353,30 @@ merge_take(const struct merge_frame *a, int x, int y, float out[4][8][8])
 	const struct hakios_camera_frame *f = a->f;
 	const int w = (int)f->width, h = (int)f->height, black = (int)f->black;
 	const bool inside = x >= 0 && y >= 0 && x + 16 <= w && y + 16 <= h;
-	int line[20];
+	int line[16];
 
 	for (int l = 0; l < 16; l++) {
 		const uint8_t *from = a->raw + (size_t)(inside ? y + l : merge_mirror(y + l, h)) * f->stride;
 		float *restrict even = out[(l & 1) * 2][l >> 1], *restrict odd = out[(l & 1) * 2 + 1][l >> 1];
-		const int *p = line;
 
 		if (inside) {
-			const uint8_t *g = from + (x >> 2) * 5;
-			const int groups = (x & 2) ? 5 : 4;
+			const merge_sites v = merge_unpack(from + (x >> 2) * 5, (x & 2) != 0) - (int16_t)black;
+			const merge_eight e = __builtin_shufflevector(v, v, 0, 2, 4, 6, 8, 10, 12, 14), o = __builtin_shufflevector(v, v, 1, 3, 5, 7, 9, 11, 13, 15);
+			const merge_line these = __builtin_convertvector(e, merge_line) * a->times, those = __builtin_convertvector(o, merge_line) * a->times;
 
-			for (int k = 0; k < groups; k++, g += 5) {
-				line[4 * k] = (g[0] << 2 | (g[4] & 3)) - black;
-				line[4 * k + 1] = (g[1] << 2 | (g[4] >> 2 & 3)) - black;
-				line[4 * k + 2] = (g[2] << 2 | (g[4] >> 4 & 3)) - black;
-				line[4 * k + 3] = (g[3] << 2 | (g[4] >> 6)) - black;
-			}
-			p += x & 2;
-		} else {
-			for (int k = 0; k < 16; k++) {
-				const int at = merge_mirror(x + k, w);
-				const uint8_t *g = from + (at >> 2) * 5;
+			memcpy(even, &these, sizeof(these));
+			memcpy(odd, &those, sizeof(those));
+			continue;
+		}
+		for (int k = 0; k < 16; k++) {
+			const int at = merge_mirror(x + k, w);
+			const uint8_t *g = from + (at >> 2) * 5;
 
-				line[k] = (g[at & 3] << 2 | (g[4] >> (2 * (at & 3)) & 3)) - black;
-			}
+			line[k] = (g[at & 3] << 2 | (g[4] >> (2 * (at & 3)) & 3)) - black;
 		}
 		for (int k = 0; k < 8; k++) {
-			even[k] = (float)p[2 * k] * a->times;
-			odd[k] = (float)p[2 * k + 1] * a->times;
+			even[k] = (float)line[2 * k] * a->times;
+			odd[k] = (float)line[2 * k + 1] * a->times;
 		}
 	}
 }
@@ -315,8 +387,6 @@ merge_take(const struct merge_frame *a, int x, int y, float out[4][8][8])
  * photograph's time). A cosine and its mirror are made together: of eight places the sums and the differences of each pair.
  * The sums of cosines come out on their side, [across][down], and merge_back() takes them so.
  */
-typedef float merge_line __attribute__((ext_vector_type(8)));
-
 static inline void
 merge_turn(merge_line a[8])
 {
@@ -406,14 +476,12 @@ merge_where(const struct merge *m, const struct merge_frame *a, int x, int y)
 static float
 merge_mean(const float t[8][8])
 {
-	float sum = 0;
+	merge_line sum = merge_load(t[0]);
 
-	for (int y = 0; y < 8; y++) {
-		for (int x = 0; x < 8; x++) {
-			sum += t[y][x];
-		}
+	for (int y = 1; y < 8; y++) {
+		sum += merge_load(t[y]);
 	}
-	return sum / 64;
+	return merge_sum(sum) / 64;
 }
 
 /*
@@ -421,12 +489,12 @@ merge_mean(const float t[8][8])
  * colours': an edge or a grain of a wall is in all of them, and four say it more surely than one. With noise alone it is 1, give or
  * take; the quicker a cosine goes up and down, the less of it is ever a picture's.
  */
-static inline float
-merge_real(float over, float quick)
+static inline merge_line
+merge_real(merge_line over, merge_line quick)
 {
-	const float room = MERGE_CALM * (1 + MERGE_QUICK * quick);
+	const merge_line room = MERGE_CALM * (1 + MERGE_QUICK * quick);
 
-	return over * over / (over * over + room * room);
+	return over * over * merge_one_over(over * over + room * room);
 }
 
 /*
@@ -436,7 +504,9 @@ merge_real(float over, float quick)
 static float
 merge_tile(const struct merge *m, int x, int y, float tile[4][8][8])
 {
-	float other[4][8][8], off[4][8][8] = { 0 }, share_sum[4][8][8] = { 0 }, share_squares[4][8][8] = { 0 }, noise[4], over[8][8] = { 0 }, left = 0;
+	float other[4][8][8], off[4][8][8] = { 0 }, share_sum[4][8][8] = { 0 }, share_squares[4][8][8] = { 0 }, noise[4], over[8][8] = { 0 };
+	const merge_line across = { 0, 1, 2, 3, 4, 5, 6, 7 };
+	merge_line left = across * 0;
 	const float part = 1 / (float)m->frames;
 
 	merge_take(&m->frame[0], x, y, tile);
@@ -459,13 +529,13 @@ merge_tile(const struct merge *m, int x, int y, float tile[4][8][8])
 			}
 			merge_apply(in, apart);
 			for (int j = 0; j < 8; j++) {
-				for (int i = 0; i < 8; i++) {
-					const float share = room / (apart[j][i] * apart[j][i] + room);
+				const merge_line far = merge_load(apart[j]), share = room * merge_one_over(far * far + room);
+				const merge_line a = merge_load(off[c][j]) + share * far, b = merge_load(share_sum[c][j]) + share;
+				const merge_line d = merge_load(share_squares[c][j]) + share * share * times;
 
-					off[c][j][i] += share * apart[j][i];
-					share_sum[c][j][i] += share;
-					share_squares[c][j][i] += share * share * times;
-				}
+				memcpy(off[c][j], &a, sizeof(a));
+				memcpy(share_sum[c][j], &b, sizeof(b));
+				memcpy(share_squares[c][j], &d, sizeof(d));
 			}
 		}
 	}
@@ -475,30 +545,32 @@ merge_tile(const struct merge *m, int x, int y, float tile[4][8][8])
 
 		merge_apply(tile[c], whole);
 		for (int j = 0; j < 8; j++) {
-			for (int i = 0; i < 8; i++) {
-				const float kept = 1 - share_sum[c][j][i] * part, still = kept * kept + share_squares[c][j][i] * part * part;
+			const merge_line kept = 1 - merge_load(share_sum[c][j]) * part, still = kept * kept + merge_load(share_squares[c][j]) * part * part;
+			const merge_line now = merge_load(whole[j]) - merge_load(off[c][j]) * part;
+			const merge_line sum = merge_load(over[j]) + 0.25f * now * now * merge_one_over(still * noise[c] + 1e-3f);
 
-				whole[j][i] -= off[c][j][i] * part;
-				over[j][i] += 0.25f * whole[j][i] * whole[j][i] / (still * noise[c] + 1e-3f);
-				off[c][j][i] = whole[j][i];
-				share_squares[c][j][i] = still;
-			}
+			memcpy(over[j], &sum, sizeof(sum));
+			memcpy(off[c][j], &now, sizeof(now));
+			memcpy(share_squares[c][j], &still, sizeof(still));
 		}
 	}
 	for (int j = 0; j < 8; j++) {
-		for (int i = 0; i < 8; i++) {
-			const float real = i + j == 0 ? 1 : merge_real(over[j][i], (float)(i + j) / 14);
+		merge_line real = merge_real(merge_load(over[j]), (across + (float)j) / 14);
 
-			for (int c = 0; c < 4; c++) {
-				off[c][j][i] *= real;
-				left += real * real * share_squares[c][j][i];
-			}
+		if (j == 0) {
+			real[0] = 1;            /* (the tile's mean) */
+		}
+		for (int c = 0; c < 4; c++) {
+			const merge_line stays = merge_load(off[c][j]) * real;
+
+			memcpy(off[c][j], &stays, sizeof(stays));
+			left += real * real * merge_load(share_squares[c][j]);
 		}
 	}
 	for (int c = 0; c < 4; c++) {
 		merge_back(off[c], tile[c]);
 	}
-	return left / 256;
+	return merge_sum(left) / 256;
 }
 
 /* a cell's brightest site, and how surely it is one of the lights rather than what is before them */
@@ -534,18 +606,25 @@ merge_lights(const struct merge *m, int x, int y, float tile[4][8][8])
 	const struct merge_frame *a = &m->frame[m->frames];
 	const struct merge_place p = merge_where(m, a, x, y);
 	const float white = a->times * WHITE;
-	float other[4][8][8], share[8][8], lit[8][8], most = 0;
+	float other[4][8][8], share[8][8], lit[8][8];
+	merge_line top = merge_load(tile[0][0]);
 
+	/* (most tiles have nothing white in them) */
+	for (int c = 0; c < 4; c++) {
+		for (int j = 0; j < 8; j++) {
+			top = merge_more(top, merge_load(tile[c][j]));
+		}
+	}
+	top = merge_more(top, __builtin_shufflevector(top, top, 4, 5, 6, 7, 0, 1, 2, 3));
+	if (top[0] <= 0.8f * WHITE && top[1] <= 0.8f * WHITE && top[2] <= 0.8f * WHITE && top[3] <= 0.8f * WHITE) {
+		return;
+	}
 	for (int j = 0; j < 8; j++) {
 		for (int i = 0; i < 8; i++) {
 			const float v = (merge_top(tile, j, i) / WHITE - 0.8f) / 0.14f;
 
 			share[j][i] = v < 0 ? 0 : v > 1 ? 1 : v;
-			most = v > most ? v : most;
 		}
-	}
-	if (most <= 0) {
-		return;
 	}
 	merge_take(a, x + 2 * p.x, y + 2 * p.y, other);
 	for (int j = 0; j < 8; j++) {
@@ -610,6 +689,15 @@ merge_piece(void *context, size_t piece)
 				float *line = o->mosaic + (size_t)(y + l) * o->width;
 				const float down = merge_share[l >> 1];
 
+				if (x >= 0 && x + 16 <= o->width) {
+					const merge_line part = merge_load(merge_share) * down;
+					const merge_line a = part * merge_load(tile[(l & 1) * 2][l >> 1]), b = part * merge_load(tile[(l & 1) * 2 + 1][l >> 1]);
+					const merge_line sum[2] = { merge_load(line + x) + __builtin_shufflevector(a, b, 0, 8, 1, 9, 2, 10, 3, 11),
+						merge_load(line + x + 8) + __builtin_shufflevector(a, b, 4, 12, 5, 13, 6, 14, 7, 15) };
+
+					memcpy(line + x, sum, sizeof(sum));
+					continue;
+				}
 				for (int k = x < 0 ? -x : 0; k < 16 && x + k < o->width; k++) {
 					line[x + k] += down * merge_share[k >> 1] * tile[(l & 1) * 2 + (k & 1)][l >> 1][k >> 1];
 				}
