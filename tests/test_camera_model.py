@@ -111,8 +111,21 @@ static void ways(void)
 		const uint64_t frame = B2L_CAM_FRAME_NS(s, s->frame_lines);
 		assert(frame > 33000000 && frame < 34000000);
 		assert((uint64_t)s->width * s->height * 10 * 30 < (uint64_t)s->mbps * 4 * 1000000 / 2);
-		assert(s->width % 32 == 0 && s->height % 2 == 0 && B2L_CAM_FRAME(s) < B2L_CAM_DMA_PLACE && s->link < B2L_CAM_LINKS);
+		assert(s->width % 32 == 0 && s->height % 2 == 0 && B2L_CAM_FRAME(s) < B2L_CAM_DMA_PLACE(false) && s->link < B2L_CAM_LINKS);
 		assert(s->seen == (c == B2L_CAM_WIDE));
+		/* every pixel: twice as many each way, thirty times a second too, and the rest as it is */
+		struct b2l_cam_sensor w, back; assert(b2l_cam_whole_of(&w, c));
+		assert(w.width == 2 * s->width && w.height == 2 * s->height && B2L_CAM_FRAME(&w) < B2L_CAM_DMA_PLACE(true) && w.width % 32 == 0 && B2L_CAM_STRIDE(&w) <= 5760);
+		assert(B2L_CAM_FRAME_NS(&w, w.frame_lines) > 33000000 && B2L_CAM_FRAME_NS(&w, w.frame_lines) < 34000000 && w.mbps >= s->mbps);
+		assert(((uint64_t)w.width * w.height + (uint64_t)w.vc1_width * w.vc1_height) * 10 * 30 < (uint64_t)w.mbps * 4 * 1000000);
+		assert(w.mbps == s->mbps ? w.settle == s->settle : w.mbps == b2l_cam_sensors[B2L_CAM_ULTRA].mbps && w.settle == b2l_cam_sensors[B2L_CAM_ULTRA].settle);
+		back = w; back.name = s->name; back.mbps = s->mbps; back.settle = s->settle; back.width = s->width; back.height = s->height; back.vc1_width = s->vc1_width;
+		back.vc1_height = s->vc1_height; back.frame_lines = s->frame_lines; back.line_ns = s->line_ns;
+		assert(back.id == s->id && back.address == s->address && back.link == s->link && back.on_steps == s->on_steps && !memcmp(back.on, s->on, sizeof(s->on)) && !memcmp(back.off, s->off, sizeof(s->off)) && back.margin == s->margin && back.gain_most == s->gain_most && back.lens_rom == s->lens_rom);
+		for (uint32_t lines = s->lines_least; lines < 60000; lines = lines * 5 / 4 + 1) {
+			const int64_t apart = (int64_t)B2L_CAM_FRAME_NS(&w, b2l_cam_lines_as(lines, s, &w)) - (int64_t)B2L_CAM_FRAME_NS(s, lines);
+			assert(apart <= w.line_ns && -apart <= w.line_ns);
+		}
 		for (unsigned k = 0; k < 4; k++) {
 			const struct b2l_cam_write *w = k == 0 ? s->before_mode : k == 1 ? s->after_mode : k == 2 ? s->stream_on : s->stream_off; unsigned n = 0; bool streams = false;
 			while (n < B2L_CAM_WRITES_MOST && (w[n].reg != 0)) { assert(w[n].bytes <= 2 && (w[n].bytes != 1 || w[n].value < 256)); if (w[n].reg == 0x0100) streams = true; n++; }
@@ -194,19 +207,25 @@ static void memory(void)
 	}
 	static uint32_t map[B2L_CAM_TABLE_BYTES / 4]; uint64_t base = 0x880004000ull; (void)pages;
 	const uint32_t frame = B2L_CAM_FRAME(&b2l_cam_sensors[B2L_CAM_WIDE]), slot = (frame + 4095) & ~4095u;
-	assert(b2l_cam_dma_map(map, frame, table_at, ring_at, &base));
-	for (uint32_t page = 0; page < 1u << 20; page++) {
-		const uint32_t l1 = map[page >> 8]; const uint32_t at = (page << 12) - B2L_CAM_DMA_AT, n = at / B2L_CAM_DMA_PLACE;
-		const bool ours = (page << 12) >= B2L_CAM_DMA_AT && n < B2L_CAM_SLOTS;
-		uint32_t l2 = 0;
-		if (l1 != 0) { assert((l1 & 0x3f) == 1); l2 = map[(((uint64_t)(l1 & ~3u) << 4) - base) / 4 + (page & 255)]; }
-		if (ours && at % B2L_CAM_DMA_PLACE < slot) assert((l2 & 0xff) == 2 && (uint64_t)(l2 & ~3u) << 4 == ring_at(NULL, n * slot + at % B2L_CAM_DMA_PLACE));
-		else assert(l2 == 0);
+	struct b2l_cam_sensor every; assert(b2l_cam_whole_of(&every, B2L_CAM_ULTRA));
+	const uint32_t larger = B2L_CAM_FRAME(&every), larger_slot = (larger + 4095) & ~4095u;
+	/* alone, then with the other ring's beside it, then alone again: the first one's making empties them all */
+	for (unsigned round = 0; round < 3; round++) {
+		assert(round == 1 ? b2l_cam_dma_map(map, true, larger, table_at, ring_at, &base) : b2l_cam_dma_map(map, false, frame, table_at, ring_at, &base));
+		for (uint32_t page = 0; page < 1u << 20; page++) {
+			const bool other = round == 1 && (page << 12) >= B2L_CAM_DMA_AT(true);
+			const uint32_t l1 = map[page >> 8], place = B2L_CAM_DMA_PLACE(other), at = (page << 12) - B2L_CAM_DMA_AT(other), n = at / place;
+			const bool ours = (page << 12) >= B2L_CAM_DMA_AT(other) && n < B2L_CAM_SLOTS;
+			uint32_t l2 = 0;
+			if (l1 != 0) { assert((l1 & 0x3f) == 1); l2 = map[(((uint64_t)(l1 & ~3u) << 4) - base) / 4 + (page & 255)]; }
+			if (ours && at % place < (other ? larger_slot : slot)) assert((l2 & 0xff) == 2 && (uint64_t)(l2 & ~3u) << 4 == ring_at(NULL, n * (other ? larger_slot : slot) + at % place));
+			else assert(l2 == 0);
+		}
 	}
-	bad_at = 1; assert(!b2l_cam_dma_map(map, frame, table_at, ring_at, &base));
-	bad_at = 2; assert(!b2l_cam_dma_map(map, frame, table_at, ring_at, &base)); bad_at = 0;
-	assert(!b2l_cam_dma_map(map, B2L_CAM_DMA_PLACE, table_at, ring_at, &base) && !b2l_cam_dma_map(map, 0, table_at, ring_at, &base));
-	base += 4096; assert(!b2l_cam_dma_map(map, frame, table_at, ring_at, &base)); base = 0; assert(!b2l_cam_dma_map(map, frame, table_at, ring_at, &base));
+	bad_at = 1; assert(!b2l_cam_dma_map(map, false, frame, table_at, ring_at, &base));
+	bad_at = 2; assert(!b2l_cam_dma_map(map, false, frame, table_at, ring_at, &base) && !b2l_cam_dma_map(map, true, larger, table_at, ring_at, &base)); bad_at = 0;
+	for (unsigned w = 0; w < 2; w++) assert(!b2l_cam_dma_map(map, w, B2L_CAM_DMA_PLACE(w), table_at, ring_at, &base) && !b2l_cam_dma_map(map, w, 0, table_at, ring_at, &base));
+	base += 4096; assert(!b2l_cam_dma_map(map, false, frame, table_at, ring_at, &base)); base = 0; assert(!b2l_cam_dma_map(map, false, frame, table_at, ring_at, &base));
 	/* the slot: whatever the pointer counts from, right from the first frame on */
 	for (uint32_t from = 0; from < 4; from++) {
 		uint32_t offset = 0;

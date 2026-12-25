@@ -48,7 +48,8 @@ struct hakios_camera_frame {
 	                                 * aperture; HAKIOS_CAMERA_APERTURE_MOVES: neither, or not yet the exposure that goes with it */
 	uint32_t        focus_far;      /* S10 port, round 152: where the lens stands for what is far, and for the nearest it can be */
 	uint32_t        focus_near;     /* focused on, by its maker's measurement (both 0: not known) */
-	uint32_t        reserved[1];
+	uint32_t        whole;          /* S10 port, round 153: 2: this frame has every pixel of the sensor, where the others have one for four;
+	                                 * 1: such frames can be asked for (HAKIOS_CAMERA_SENSOR, b 1); 0: they cannot */
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
@@ -60,7 +61,8 @@ enum {
 	HAKIOS_CAMERA_EXPOSURE = 1,    /* a: lines, b: gain, c: frame lines (0: the shortest that holds the exposure) */
 	HAKIOS_CAMERA_KEEP = 2,        /* a picture for the host: a width, b height, c stride, d format (1 the frame's RAW10, 2 NV12,
 	                                 * 3 BGRA); bytes follow */
-	HAKIOS_CAMERA_SENSOR = 3,      /* another sensor: a which (as in the frames' header), b its mode (~0: the usual one);
+	HAKIOS_CAMERA_SENSOR = 3,      /* another sensor: a which (as in the frames' header), b its mode (~0: the usual one; S10 port,
+	                                 * round 153: 1 every pixel -- of the sensor that is on already, that is a tenth of a second);
 	                                 * the frames stop, everything goes down, and the next read starts the other one */
 	HAKIOS_CAMERA_FOCUS = 4,       /* the lens to a: 0 (the furthest) to 1023, from the next frame or so. The Galaxy S9's
 	                                 * front camera (boot-arg cam_af=4, hakios.ak737x.c) also takes a =

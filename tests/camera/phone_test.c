@@ -130,6 +130,7 @@ struct sensor {
 	uint32_t frames;
 };
 static struct sensor sensors[B2L_CAM_COUNT];
+static struct b2l_cam_sensor whole_of[B2L_CAM_COUNT];   /* each as it is with every pixel read: which of the two it is, its registers say */
 static uint8_t lens_regs[3][256];
 static unsigned lens_moves, lens_jumps, hard_messages, rom_reads, rom_bytes[2];
 struct device {
@@ -182,8 +183,9 @@ static void sensor_written(struct sensor *x, uint16_t reg, uint16_t value, unsig
 	if (x->burst) { x->told = (x->told ^ x->burst) * 16777619u; x->burst = 0; }
 	if (reg == 0x0104 && value == 1 && !x->held) { x->held = true; x->told_first = x->told; }
 	x->told = (x->told ^ (uint32_t)(reg << 4 | bytes)) * 16777619u; x->told = (x->told ^ value) * 16777619u;
+	if (reg == 0x034c) { const ptrdiff_t i = x - sensors; CHECK(!x->streams, "a mode told to camera %d while it streams", (int)i); x->s = value == whole_of[i].width ? &whole_of[i] : &b2l_cam_sensors[i]; }
 	if (reg == 0x0100) {
-		const bool on = x->reg[0x0100] == 1;
+		const bool on = x->reg[0x0100] == 1 && !(SCENE("all-fails") && x->s->width == whole_of[x - sensors].width);
 		if (on && !x->streams) { x->exposing = x->reading = x->next; x->began = now + 5000000 + (uint64_t)x->next.frame * x->s->line_ns; x->frames = 0; }
 		x->streams = on;
 	}
@@ -327,36 +329,40 @@ static void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value)
 		struct sensor *x = &sensors[i]; const struct b2l_cam_sensor *s = x->s;
 		if (b->at == (s->reset_block ? PERIC1 : PERIC0) + s->reset_bank && !out_high(b->at, s->reset_pin)) {
 			memset(x->reg, 0, sizeof(x->reg)); x->told = x->window = 2166136261u; x->burst = 0; x->held = x->streams = false; hard_messages = 0;
+			if (i == B2L_CAM_WIDE) { x->reg[2] = SCENE("all-old") ? 0xa0 : 0xa1; x->reg[3] = 1; x->reg[0x3012] = x->reg[0x3013] = 1; }
+			x->s = &b2l_cam_sensors[i];
 			x->reg[0x86] = i == B2L_CAM_FRONT ? 7 : 2; x->reg[0x87] = i == B2L_CAM_FRONT ? 0xc0 : 0;
 		}
 	}
 }
 
 /* ---- memory: the processor's view, and what is behind its caches ---- */
-struct block { uint8_t *host, *behind; uint32_t bytes; uint64_t pa; bool used; struct { uint32_t frame, offset; } *page; };
+struct block { uint8_t *host, *behind; uint32_t bytes, *whose; uint64_t pa; bool used; struct { uint32_t frame, offset; bool clean; } *page; };
 static struct block blocks[64]; static unsigned nblocks, live;
+/* pages of 16 KB in an order of their own: not one piece */
+static uint32_t page_of(const struct block *m, uint32_t i) { const uint32_t pages = m->bytes / 16384; return pages % 7 ? (i * 7 + 3) % pages : i; }
 static void *b2l_mfc_memory(uint32_t bytes, uint8_t **memory)
 {
 	struct block *m = &blocks[nblocks];
-	if (SCENE("no-memory") && bytes > 1000000) return NULL;
+	if ((SCENE("no-memory") && bytes > 1000000) || (SCENE("all-no-memory") && bytes > 40000000)) return NULL;
 	CHECK(nblocks < 63, "memory taken again and again"); if (nblocks < 63) nblocks++;
 	m->bytes = (bytes + 16383) & ~16383u; m->host = calloc(1, m->bytes); m->behind = calloc(1, m->bytes);
 	m->page = calloc(m->bytes / 4096, sizeof(*m->page)); m->pa = 0x880000000ull + nblocks * 0x10000000ull; m->used = true; live++;
+	m->whose = calloc(m->bytes / 16384 + 1, sizeof(uint32_t));     /* the other way round: of each page of the addresses, which of the memory's it is */
+	for (uint32_t i = 0; i < m->bytes / 16384; i++) m->whose[page_of(m, i)] = i;
 	*memory = m->host; return m;
 }
 static void b2l_mfc_memory_free(void *d) { struct block *m = d; CHECK(m->used, "freed twice"); m->used = false; live--; memset(m->host, 0xDD, m->bytes); }
-/* pages of 16 KB in an order of their own: not one piece */
 static uint64_t b2l_mfc_memory_pa(void *d, uint32_t at)
 {
-	const struct block *m = d; const uint32_t pages = m->bytes / 16384;
-	return m->pa + (uint64_t)((at / 16384 * 7 + 3) % (pages % 7 ? pages : pages + 1)) * 16384 + at % 16384;
+	const struct block *m = d;
+	return m->pa + (uint64_t)page_of(m, at / 16384) * 16384 + at % 16384;
 }
 static uint8_t *behind_pa(uint64_t pa, struct block **block, uint32_t *offset)
 {
-	for (unsigned i = 0; i < nblocks; i++) for (uint32_t at = 0; at < blocks[i].bytes; at += 16384)
-		if (blocks[i].used && pa >= b2l_mfc_memory_pa(&blocks[i], at) && pa < b2l_mfc_memory_pa(&blocks[i], at) + 16384) {
-			*block = &blocks[i]; *offset = at + (uint32_t)(pa - b2l_mfc_memory_pa(&blocks[i], at)); return blocks[i].behind + *offset;
-		}
+	for (unsigned i = 0; i < nblocks; i++) if (blocks[i].used && pa >= blocks[i].pa && pa < blocks[i].pa + blocks[i].bytes) {
+		*block = &blocks[i]; *offset = blocks[i].whose[(pa - blocks[i].pa) / 16384] * 16384 + (uint32_t)(pa % 16384); return blocks[i].behind + *offset;
+	}
 	return NULL;
 }
 static uint16_t value_of(uint32_t frame, uint32_t pixel) { return (uint16_t)((pixel * 37 + (pixel >> 10) + frame * 101) & 0x3ff); }
@@ -369,7 +375,11 @@ static void b2l_mfc_out(const void *memory, uint32_t bytes)
 		CHECK(m->used && p + bytes <= m->host + m->bytes, "caches: outside the memory");
 		const uint32_t from = (uint32_t)(p - m->host) & ~63u, to = ((uint32_t)(p - m->host) + bytes + 63) & ~63u;
 		for (uint32_t at = from; at < to; at += 64) {
+			/* what the driver itself has written over a frame (its mark of a slot that is empty) goes to memory, as DC CIVAC has it; once */
+			const bool marked_empty = at + 64 == to && ((uint64_t *)(void *)(m->host + at))[(p + bytes - m->host - at) / 8 - 1] == 0xa5a5a5a5a5a5a5a5ull;
+			if (marked_empty && !m->page[at / 4096].clean) { m->page[at / 4096].frame = 0; m->page[at / 4096].clean = true; memcpy(m->behind + at, m->host + at, 64); continue; }
 			if (m->page[at / 4096].frame == 0) { memcpy(m->behind + at, m->host + at, 64); continue; }
+			m->page[at / 4096].clean = false;
 			for (uint32_t j = 0; j < 32; j++) ((uint16_t *)(void *)(m->host + at))[j] = value_of(m->page[at / 4096].frame, (m->page[at / 4096].offset + at % 4096) / 2 + j);
 		}
 		return;
@@ -379,6 +389,7 @@ static void b2l_mfc_out(const void *memory, uint32_t bytes)
 void host_zero(void *at, size_t bytes) { memset(at, 0, bytes); }
 
 /* ---- the domain ---- */
+#define OTHER_SLOT      (SCENE("other-slot") || SCENE("all-other-slot"))        /* the pointer counts from one further on */
 static unsigned behind_the_domain, monitor_calls; static bool dma_running; static uint32_t pointer, dma_frames;
 static bool domain_on(void) { return (hw_pmu[0x1e04 / 4] & 1) && (hw_pmu[0x2504 / 4] & 1); }
 static void mark_there(const char *when);
@@ -529,7 +540,7 @@ static void host_reg_put(uint64_t at, uint32_t v)
 		if (r == &hw_links[i][5] || r == &hw_links[i][7] || r == &hw_dmas[i][0x408 / 4]) *r = was & ~v;
 		if (r == &hw_dmas[i][0] ) {
 			const bool on = (v & 3) == 3;
-			if (on && !dma_running) { CHECK(hw_sysmmu[0] == 5, "the DMA begins before the SysMMU translates"); pointer = SCENE("other-slot") ? 1 : 0; dma_frames = 0; }
+			if (on && !dma_running) { CHECK(hw_sysmmu[0] == 5, "the DMA begins before the SysMMU translates"); pointer = OTHER_SLOT ? 1 : 0; dma_frames = 0; }
 			dma_running = on;
 			hw_dmas[i][0x90 / 4] = on || SCENE("dma-stuck") ? (hw_dmas[i][0x90 / 4] | 1) : 0;
 		}
@@ -557,7 +568,7 @@ static void frame_edges(void)
 			}
 			if (end[i] != 0 && now >= end[i]) {
 				if (dma_running && (hw_links[l][1] & 1) && domain_on() && !SCENE("no-frames") && !lost) {
-					const uint32_t n = ++dma_frames, address = dma[(0x10 + 4 * (SCENE("other-slot") ? (pointer + 3) % 4 : pointer)) / 4], bytes = x->s->width * 2u * x->s->height;
+					const uint32_t n = ++dma_frames, address = dma[(0x10 + 4 * (OTHER_SLOT ? (pointer + 3) % 4 : pointer)) / 4], bytes = x->s->width * 2u * x->s->height;
 					struct block *m = NULL; uint32_t at = 0;
 					CHECK((dma[0xa4 / 4] & 0x3fff) == x->s->width && (hw_links[l][0x44 / 4] == ((uint32_t)x->s->height << 16 | x->s->width)) && (hw_links[l][0x40 / 4] & 0x3fff) == (1u << 12 | 0x2b << 2),
 					    "the picture's size told to the link and the DMA");
@@ -604,11 +615,11 @@ static void arg(const char *name, uint32_t value) { args[nargs] = name; arg_valu
 char version[] = "Darwin Kernel Version made up";
 static void b2l_sha256(const void *p, size_t n, uint8_t out[32]) { uint32_t h = 2166136261u; for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)p)[i]) * 16777619u; for (int i = 0; i < 32; i++) out[i] = (uint8_t)(h >> (i % 4 * 8)); }
 struct k_vnode { int x; }; static struct k_vnode file_vnode, app_vnode;
-static char files[B2L_CAM_COUNT][B2L_MFC_MARK_BYTES], history[64]; static unsigned nhistory, open_file; static bool file_there[B2L_CAM_COUNT];
+static char files[10][B2L_MFC_MARK_BYTES], history[64]; static unsigned nhistory, open_file; static bool file_there[10];
 vfs_context_t vfs_context_kernel(void) { return &file_vnode; }
 int vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx)
 {
-	(void)cmode; (void)ctx; CHECK(flags == VNODE_LOOKUP_NOFOLLOW && !strncmp(path, "/usr/local/lib/.b2l-camera-", 27) && path[27] >= '1' && path[27] <= '4' && !path[28] && !open_file, "the file %s", path);
+	(void)cmode; (void)ctx; CHECK(flags == VNODE_LOOKUP_NOFOLLOW && !strncmp(path, "/usr/local/lib/.b2l-camera-", 27) && path[27] >= '1' && path[27] <= '9' && path[27] != '5' && !path[28] && !open_file, "the file %s", path);
 	open_file = (unsigned)(path[27] - '0');
 	if (!file_there[open_file] && !(fmode & O_CREAT)) { open_file = 0; return 2; }
 	file_there[open_file] = true; *vpp = &file_vnode; return 0;
@@ -638,14 +649,14 @@ static uint32_t told(uint32_t h, uint32_t reg, uint32_t value, uint32_t bytes) {
 static void fill_slot(void)
 {
 	static uint32_t data[8192]; struct b2l_cam_table *dir = (struct b2l_cam_table *)(void *)data; unsigned n = 0;
-	put_at = data + 4 * 9;
-	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) for (unsigned kind = i == B2L_CAM_WIDE ? 0 : 1; kind < 3; kind++) {
-		const struct b2l_cam_sensor *s = &b2l_cam_sensors[i]; uint32_t *from = put_at;
+	put_at = data + 4 * 13;
+	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) for (unsigned kind = i == B2L_CAM_WIDE ? 0 : 1; kind < (SCENE("all-none") ? 3 : 4); kind++) {
+		const struct b2l_cam_sensor *s = kind == 3 ? &whole_of[i] : &b2l_cam_sensors[i]; uint32_t *from = put_at;
 		if (kind < 2) {
 			three(0x6028, 0x2000 + i, 2); three(0x602a, 0x1000 * (kind + 1), 2); three(0xf0000001, 0x6f12, 0);
 			for (unsigned j = 0; j < 40; j++) three(0xf0000002, (j * 2654435761u) >> 16, 0);
 			three(0x0136, 0x1a00, 2); three(0xf0000003, i == B2L_CAM_WIDE ? 90000 : 5000, 0); three(0x0b04, 1, 1);
-		} else { three(0x034c, s->width, 2); three(0x034e, s->height, 2); three(0x0340, i == B2L_CAM_ULTRA ? s->frame_lines / 2 : s->frame_lines, 2); three(0x0114, 3, 1); }
+		} else { three(0x034c, s->width, 2); three(0x034e, s->height, 2); three(0x0340, i == B2L_CAM_ULTRA && kind == 2 ? s->frame_lines / 2 : s->frame_lines, 2); three(0x0114, 3, 1); }
 		dir[n++] = (struct b2l_cam_table){ i, kind, (uint32_t)((uint8_t *)from - (uint8_t *)data), (uint32_t)(put_at - from) };
 		if (SCENE("no-tele-table") && i == B2L_CAM_TELE) n--;
 	}
@@ -714,7 +725,7 @@ static void as_before(const char *when)
 }
 
 /* ---- the reader ---- */
-static uint8_t picture[120 + 2880 * 1728]; static struct frame_header head; static uint32_t frame_seen, said_late; static bool steady;
+static uint8_t picture[120 + 5760 * 3456]; static struct frame_header head; static uint32_t frame_seen, said_late; static bool steady;
 static uint64_t time_seen;
 static int look(size_t bytes)
 {
@@ -726,15 +737,17 @@ static int look(size_t bytes)
 	return e;
 }
 static uint32_t px(uint32_t x, uint32_t y) { const uint8_t *g = picture + 120 + (size_t)y * head.stride + x / 4 * 5; return (uint32_t)g[x % 4] << 2 | (g[4] >> (2 * (x % 4)) & 3); }
+static bool all_can = true;     /* the header says so of the viewfinder's frames */
 /* a whole frame, and the frame is the newest there is, and it says the exposure it had */
+static bool all;                /* every pixel asked for */
 static void whole_frame(uint32_t sensor, uint32_t given_as)
 {
-	const struct b2l_cam_sensor *s = &b2l_cam_sensors[sensor]; const size_t bytes = 120 + (size_t)s->width / 4 * 5 * s->height;
+	const struct b2l_cam_sensor *s = all ? &whole_of[sensor] : &b2l_cam_sensors[sensor]; const size_t bytes = 120 + (size_t)s->width / 4 * 5 * s->height;
 	const uint32_t before = last_whole;
 	const int e = look(bytes); uint32_t n = 0;
 	CHECK(e == 0, "a frame: error %d", e); if (e) return;
 	CHECK(!memcmp(head.magic, "RWFRAME1", 8) && head.header_bytes == 120 && head.width == s->width && head.height == s->height && head.stride == s->width / 4u * 5 && head.format == 1 &&
-	    head.bayer == 1 && head.black == (SCENE("black") ? 80 : 64) && head.frame_lines_max == b2l_cam_frame_most(s) && head.sensor == given_as && head.line_ns == s->line_ns && head.margin == s->margin && head.frame_lines_min == s->frame_lines, "the frame's header");
+	    head.bayer == 1 && head.black == (SCENE("black") ? 80 : 64) && head.frame_lines_max == b2l_cam_frame_most(s) && head.sensor == given_as && head.line_ns == s->line_ns && head.margin == s->margin && head.frame_lines_min == s->frame_lines && head.whole == (all ? 2 : all_can ? 1 : 0), "the frame's header (every pixel: %u)", head.whole);
 	for (uint32_t k = before > 8 ? before - 8 : 1; k <= last_whole + 1 && !n; k++) if (px(0, 0) == value_of(k, 0) && px(1, 3) == value_of(k, 3 * s->width + 1)) n = k;
 	CHECK(n != 0 && n + 1 >= last_whole && n > frame_seen, "the frame given is %u, the newest %u, the one before %u", n, last_whole, frame_seen);
 	for (uint32_t y = 0; y < s->height; y += 97) for (uint32_t x = y % 13; x < s->width; x += 41) if (px(x, y) != value_of(n, y * s->width + x)) { CHECK(false, "frame %u at %u,%u", n, x, y); y = s->height; break; }
@@ -759,7 +772,7 @@ static void sensor_right(uint32_t sensor)
 static void mark_there(const char *when)
 {
 	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) if (sensor_alive(&sensors[i]) && !halting)
-		CHECK(file_there[i] && (files[i][0] == 'S' || files[i][0] == 'T' || files[i][0] == 'D'), "%s of camera %u with '%c' on the disk", when, i, file_there[i] ? files[i][0] : '-');
+		CHECK((file_there[i] && (files[i][0] == 'S' || files[i][0] == 'T' || files[i][0] == 'D')) || (file_there[i + 5] && files[i + 5][0] != 'N'), "%s of camera %u with '%c' on the disk", when, i, file_there[i] ? files[i][0] : '-');
 }
 /* what b2l_camera_quiesce() does first; it goes on once the lock is free */
 static void another_processor(void) { halting = true; }
@@ -768,7 +781,9 @@ static bool all_off(void) { bool on = dma_running; for (unsigned i = 0; i <= B2L
 int main(int argc, char **argv)
 {
 	scene = argc > 1 ? argv[1] : "whole";
-	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) { sensors[i].s = &b2l_cam_sensors[i]; }
+	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) { sensors[i].s = &b2l_cam_sensors[i]; if (!b2l_cam_whole_of(&whole_of[i], i)) return 2; }
+	all_can = !SCENE("all-none") && !SCENE("all-off");
+	if (SCENE("all-off")) arg("b2l_camera_whole", 0);
 	for (unsigned i = 0; i < 3; i++) { lens_regs[i][0xf3] = 0x0e; lens_regs[i][0] = 60; }
 	memcpy(pb03, (const uint8_t[16]){ 0x11, 0, 0, 0x1c, 0x20, 0x2c, 0x1a, 0x18, 0x28, 0x28 }, 16);
 	for (unsigned r = 0x20; r <= 0x2d; r++) pb02[r] = b2l_pb02_ldo_value((uint8_t)r) & 0x7f;
@@ -1001,6 +1016,51 @@ int main(int argc, char **argv)
 		CHECK(look(120) == 0, "a frame"); frame_seen = 0;
 		for (unsigned i = 0; i < 120; i++) { passes(31500000 + i % 40 * 25000); whole_frame(1, 1); }
 		CHECK(cam.late > 5, "%u late: nothing was tried", cam.late); b2l_camera_close(); as_before("closed");
+	} else if (SCENE("all") || SCENE("all-other-slot")) {
+		/* round 153: for a photograph the sensor gives every pixel, and then the viewfinder's frames again, each of the four */
+		for (uint32_t s = 1; s < B2L_CAM_COUNT; s++) {
+			const struct b2l_cam_sensor *one = &b2l_cam_sensors[s], *w = &whole_of[s];
+			CHECK(b2l_camera_command(3, s, ~0u, 0) == 0 && look(120) == 0 && head.width == one->width && head.whole == 1, "camera %u", s); frame_seen = 0;
+			for (unsigned i = 0; i < 70; i++) whole_frame(s, s);
+			CHECK(b2l_camera_command(1, one->frame_lines / 3, 64, 0) == 0, "the exposure"); for (unsigned i = 0; i < 6; i++) whole_frame(s, s);
+			for (unsigned round = 0; round < 3; round++) {
+				const uint32_t lines = head.exposure_lines, long_one = head.frame_lines, resets = sensors[s].told_first; const uint64_t from = now; const unsigned was = live, rails = pb03[5];
+				CHECK(b2l_camera_command(3, s, 1, 0) == 0 && look(120) == 0, "every pixel asked for");
+				CHECK(now - from < 330 * NSEC_PER_MSEC, "camera %u, time %u: %llu ms until the first", s, round, (unsigned long long)((now - from) / 1000000));
+				CHECK(head.width == w->width && head.height == w->height && head.sensor == s && head.whole == 2 && head.focus_far == (one->lens_rom ? head.focus_far : 0), "camera %u gives %ux%u", s, head.width, head.height);
+				all = true; frame_seen = 0; said_late = 0; last_whole = 0; for (unsigned i = 0; i < 4; i++) whole_frame(s, s);
+				CHECK(head.gain == 64 && head.exposure_lines * (uint64_t)w->line_ns + w->line_ns > lines * (uint64_t)one->line_ns && head.exposure_lines * (uint64_t)w->line_ns < lines * (uint64_t)one->line_ns + w->line_ns, "%u lines for %u of the other mode's", head.exposure_lines, lines);
+				CHECK(sensors[s].reg[0x3012] == (s == 1 ? 2 : sensors[s].reg[0x3012]), "its lines are not read twice");
+				CHECK(b2l_camera_command(1, head.exposure_lines / 4, 32, 0) == 0, "a darker one"); for (unsigned i = 0; i < 4; i++) whole_frame(s, s); CHECK(head.gain == 32, "it does not come");
+				CHECK(b2l_camera_command(3, s, ~0u, 0) == 0 && look(120) == 0 && head.width == one->width && head.whole == 1 && head.exposure_lines == lines && head.gain == 64 && head.frame_lines == long_one, "back: %u lines of %u, gain %u", head.exposure_lines, head.frame_lines, head.gain);
+				all = false; frame_seen = 0; said_late = 0; last_whole = 0; for (unsigned i = 0; i < 5; i++) whole_frame(s, s);
+				CHECK(sensors[s].reg[0x3012] == (s == 1), "its lines are still read twice"); CHECK(files[s + 5][0] == 'D' && sensors[s].told_first == resets && live == was + (round == 0) && pb03[5] == rails, "the mark '%c', %u pieces of memory", files[s + 5][0], live);
+			}
+			CHECK(last_exposure[s].lines == one->frame_lines / 3, "the exposure left for the next stream is %u", last_exposure[s].lines);
+		}
+		b2l_camera_close(); as_before("closed");
+		/* asked for with nothing on, and closed in the middle of it */
+		CHECK(b2l_camera_command(3, B2L_CAM_WIDE, 1, 0) == 0 && look(120) == 0 && head.whole == 2, "every pixel from the start");
+		/* (what it is given then is in the lines of that mode: none of the viewfinder's business) */
+		{ const uint32_t had = last_exposure[1].lines; CHECK(b2l_camera_command(1, 777, 48, 0) == 0 && last_exposure[1].lines == had, "%u lines left for the next stream", last_exposure[1].lines); }
+		b2l_camera_close(); as_before("closed in the middle");
+		CHECK(look(120) == 0 && head.whole == 1, "the next one begins with every pixel"); b2l_camera_close(); as_before("closed again");
+	} else if (SCENE("all-old") || SCENE("all-none") || SCENE("all-off") || SCENE("all-no-memory")) {
+		CHECK(look(120) == 0 && head.whole == all_can, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		CHECK(b2l_camera_command(3, 1, 1, 0) == 0 && look(120) == 0 && head.whole == (SCENE("all-old") ? 2 : all_can), "asked for");
+		if (SCENE("all-old")) { CHECK(sensors[1].reg[0x3012] == 1 && said("read once"), "an old one told to read twice"); all = true; last_whole = 0; }
+		frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1); b2l_camera_close(); as_before("closed");
+	} else if (SCENE("all-fails") || SCENE("all-lost")) {
+		/* what does not work costs one restart, and is not tried again */
+		CHECK(look(120) == 0, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(1, 1);
+		CHECK(b2l_camera_command(3, 1, 1, 0) == 0, "asked for"); if (SCENE("all-lost")) { CHECK(look(120) == 0 && head.whole == 2, "there"); lost = true; }
+		CHECK(look(120) == EAGAIN, "no frames, and it is not said"); as_before("after it"); lost = false; CHECK(files[6][0] == 'N', "'%c' on the disk", files[6][0]);
+		all_can = false; CHECK(look(120) == 0 && head.whole == 0 && head.width == 2016 && failures[1] == 0, "the viewfinder does not come back"); frame_seen = 0; last_whole = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		CHECK(b2l_camera_command(3, 1, 1, 0) == 0 && look(120) == 0 && head.whole == 0, "tried again"); b2l_camera_close(); as_before("closed");
+	} else if (SCENE("all-goes-off")) {
+		CHECK(look(120) == 0 && b2l_camera_command(3, 1, 1, 0) == 0, "a frame"); off_at = now + 60 * NSEC_PER_MSEC; int e = 0; while (off_at != 0 && e == 0) e = look(120);
+		b2l_camera_quiesce(); CHECK(all_off() && !held && !said("not known to be off"), "a camera on in a phone that goes off");
+		for (unsigned i = 0; i < nblocks; i++) if (blocks[i].used && blocks[i].bytes > 1000000) { blocks[i].used = false; live--; } as_before("going off");
 	} else if (SCENE("black")) {
 		CHECK(look(120) == 0, "a frame"); frame_seen = 0; whole_frame(1, 1); CHECK(said("black 80; exposure"), "the log says another black level than the frames"); b2l_camera_close();
 	} else if (SCENE("slow-copy")) {

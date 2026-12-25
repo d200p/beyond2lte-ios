@@ -31,6 +31,7 @@ SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-sta
           "rail-other", "rail-fails", "sysmmu-refuses", "no-frames", "domain-dead", "monitor-refuses", "no-memory", "panel-off", "no-chip", "tele-dies", "tele-hiccup",
           "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting", "slack", "fast-beat",
           "round", "base-on", "base-other", "base-fails", "by-hand", "hard-tried", "hard-gone", "hard-mute", "hard-breaks",
+          "all", "all-other-slot", "all-old", "all-none", "all-off", "all-no-memory", "all-fails", "all-lost", "all-goes-off",
           "iris-gone", "iris-off", "iris-stuck", "iris-test", "iris-still", "iris-mute", "iris-dead"]
 MUTANTS = [
     ("a bus faster than its chips", "by-hand", "\twhile (now_ns() < until) {\n", "\twhile (now_ns() < until && ns > 1000) {\n"),
@@ -58,7 +59,7 @@ MUTANTS = [
     ("the wrong camera taken for the right one", "wrong-id", "answer != BUS_OK || (id[0] << 8 | id[1]) != s->id", "answer != BUS_OK"),
     ("the DMA started though the SysMMU did not take its table", "sysmmu-refuses", "if (rd(sysmmu, B2L_SYSMMU_CTRL) != B2L_SYSMMU_ON || rd(sysmmu, B2L_SYSMMU_BASE) != base) {", "if (rd(sysmmu, B2L_SYSMMU_BASE) != base) {"),
     ("the tables left in the caches", "whole", "\tb2l_mfc_out(tables, B2L_CAM_TABLE_BYTES);\n\treturn true;", "\treturn true;"),
-    ("memory given back under the DMA", "dma-stuck", "if (ring_memory != NULL && idle && !halting) {", "if (ring_memory != NULL && !halting) {"),
+    ("memory given back under the DMA", "dma-stuck", "if (rings[i].memory != NULL && idle && !halting) {", "if (rings[i].memory != NULL && !halting) {"),
     ("a DMA that did not stop started again", "dma-stuck", "return broken ? 0 : can;", "return can;"),
     ("the domain touched with the panel's off", "panel-off", "if ((rd(pmu, PMU_PANEL_STATUS) & 1) == 0) {\n\t\tif (!dark_told) {", "if (false) {\n\t\tif (!dark_told) {"),
     ("the domain's own power not looked at", "domain-off", "if ((rd(pmu, PMU_DOMAIN_STATUS) & 1) == 0) {", "if (false) {"),
@@ -117,6 +118,16 @@ MUTANTS = [
     ("the iris tried without the lens motor's supply", "iris-test", "\tif (rail_on(B2L_CAM_RAIL_WIDE_LENS) && rail_on(", "\tif (rail_on("),
     ("the iris forgotten between two streams", "whole", "\tiris_last = tenths;\n", ""),
     ("an app given the camera", "whole", "\t\treturn EPERM;\n", ""),
+    ("every pixel into the viewfinder's memory", "all", "wr(dma, DMA_ADDRESS(i), B2L_CAM_DMA_AT(cam.whole) + i * B2L_CAM_DMA_PLACE(cam.whole));", "wr(dma, DMA_ADDRESS(i), B2L_CAM_DMA_AT(false) + i * B2L_CAM_DMA_PLACE(false));"),
+    ("the other mode's lines for this one's", "all", "expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0)", "expose(e.lines, e.gain, was == 0)"),
+    ("the photograph's exposure left to the viewfinder", "all", "expose(cam.back_to.lines, cam.back_to.gain, cam.back_to.frame)", "expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0)"),
+    ("a whole mode's lines left for the next stream", "all", "\t\tif (!cam.whole) {\n\t\t\tlast_exposure", "\t\tif (true) {\n\t\t\tlast_exposure"),
+    ("the lines still read twice in the viewfinder", "all", "ok && !whole && i < 2 && w->back[i].reg != 0", "false && w->back[i].reg != 0"),
+    ("the slots not filled again", "all-other-slot", "\t\t*(uint64_t *)(void *)last = FILL;\n", "\t\t*(uint64_t *)(void *)last = cam.whole || cam.sequence == 0 ? FILL : 0;\n"),
+    ("a mode that does not work asked for at every photograph", "all-fails", "\t\t\texplain(whole ? \"every pixel asked for\" : \"back to the viewfinder\");\n\t\t\twhole_bad[which] = true;\n", ""),
+    ("frames that stop held against the sensor", "all-lost", "\t\t\tif (whole) {\n\t\t\t\twhole_bad", "\t\t\tif (false) {\n\t\t\t\twhole_bad"),
+    ("the larger memory kept", "all", "\tfor (unsigned i = 0; i < 2; i++) {\n\t\tif (rings[i].memory", "\tfor (unsigned i = 0; i < 1; i++) {\n\t\tif (rings[i].memory"),
+    ("no mark before the other mode", "all", "\t\tif (!mark_begin(mark)) {", "\t\tif (false) {"),
 ]
 
 

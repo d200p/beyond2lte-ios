@@ -37,7 +37,7 @@ MAGIC = b"B2L-CAM-TAB-SLT1"
 CAP = 64 * 1024
 HEADER = 16 + 4 + 4 + 32
 BURST_AT, BURST_DATA, PAUSE = 0xF0000001, 0xF0000002, 0xF0000003
-PATCH, GLOBAL, MODE = 0, 1, 2
+PATCH, GLOBAL, MODE, WHOLE = 0, 1, 2, 3       # WHOLE: the mode with every pixel (round 153)
 WIDE, FRONT, ULTRA_WIDE, TELE = 1, 2, 3, 4      # hakios.camera.h's numbers
 SHORTEST_RUN = 40                               # entries; the shortest table wanted has 53
 
@@ -50,23 +50,33 @@ TABLES = (
      "674f7129a0ae109a49a4616e72bcfee63f7951dc327857c1e656247ce3ea933e"),
     (WIDE, "S5K2L4", MODE, 642, (0xFCFC, 0x6000, 0x6214, 0x6218),
      "81ef31900a7a7f68571aa4320542e18f9afab008f20694e98f2b272091b93836"),
+    (WIDE, "S5K2L4", WHOLE, 882, (0xFCFC, 0x6000, 0x6214, 0x6218),
+     "145989b2b0d5f7e5e03721e0136484fbcc2fc6a25796ed4a2798c817e0eb49eb"),
     (TELE, "S5K3M3", GLOBAL, 1368, (0xFCFC, 0x6010, PAUSE, 0xFCFC),
      "99d4cd900d94ad62b4bbd21c958f5abfc266050e9dcef4985ac31f96e94ad29e"),
     (TELE, "S5K3M3", MODE, 165, (0xFCFC, 0x6214, 0x6218, 0x0136),
      "5a159476d364ff6d3c1e821dafed33808d314d5a6f4d599de321c0973921baff"),
+    (TELE, "S5K3M3", WHOLE, 165, (0xFCFC, 0x6214, 0x6218, 0x0136),
+     "13fe34bbb0224e672d68e9adebc2757bdb63f906185b3f098dd38168fe2474dd"),
     (ULTRA_WIDE, "S5K3P9", GLOBAL, 984, (0xFCFC, 0x6000, 0x6018, 0x7004),
      "b6dd70e68f1417cc27aa3c7794bf66b4fd88b8ca1b8967748026134a6ab91741"),
     (ULTRA_WIDE, "S5K3P9", MODE, 159, (0xFCFC, 0x6000, 0x0110, 0x0114),
      "e187cefe7e123b35d6f0fe468eb9e6e0487de6ff363b03845f801747e1dfc98c"),
+    (ULTRA_WIDE, "S5K3P9", WHOLE, 159, (0xFCFC, 0x6000, 0x0110, 0x0114),
+     "345d0e9be7a1c89558777ed47dd5eb7e244b9f344b075a600eba2c8468bbe31d"),
     (FRONT, "S5K3J1", GLOBAL, 684, (0x0100, 0x6010, PAUSE, 0xFCFC),
      "af2e95189ab9261cc397d83f71f051df827ed307c8b02c6a34c2b683e496fa3e"),
     (FRONT, "S5K3J1", MODE, 1068, (0x602A, 0x6F12, 0xF462, 0xF464),
      "bebbeae95b851d576403b2f7271191cd277c48abdf154f51da9707011b8b0d65"),
+    (FRONT, "S5K3J1", WHOLE, 1077, (0x602A, 0x6F12, 0xF462, 0xF464),
+     "304024c82162251c632f2007d879fc8c8982ba893cab1f25bd2786d06266b556"),
 )
-KINDS = ("patch", "global", "mode")
+KINDS = ("patch", "global", "mode", "whole")
 # what a mode's table must say: width, height, frame length, line length (b2l_cam_model.h has the same numbers)
-MODES = {WIDE: (2016, 1512, 0x62C0, 0x0590), TELE: (2016, 1512, 0x0667, 0x2628),
-         ULTRA_WIDE: (2304, 1728, 0x0728, 0x13E0), FRONT: (1824, 1368, 0x05A3, 0x4940)}
+MODES = {(WIDE, MODE): (2016, 1512, 0x62C0, 0x0590), (TELE, MODE): (2016, 1512, 0x0667, 0x2628),
+         (ULTRA_WIDE, MODE): (2304, 1728, 0x0728, 0x13E0), (FRONT, MODE): (1824, 1368, 0x05A3, 0x4940),
+         (WIDE, WHOLE): (4032, 3024, 0x3160, 0x0B20), (TELE, WHOLE): (4032, 3024, 0x0D48, 0x1268),
+         (ULTRA_WIDE, WHOLE): (4608, 3456, 0x0E52, 0x13E0), (FRONT, WHOLE): (3648, 2736, 0x0B45, 0x24A8)}
 
 
 def kernel_of(raw):
@@ -132,10 +142,12 @@ def shape(table):
     return {"entries": len(table) // 3, "writes": plain, "bursts": bursts, "burst words": data, "pauses": pauses}
 
 
-def mode_ok(sensor, table):
+def mode_ok(sensor, kind, table):
     """Does a mode's table say the size and timing the kernel's driver counts on?"""
     said = {table[i]: table[i + 1] for i in range(0, len(table), 3)}
-    want = dict(zip((0x034C, 0x034E, 0x0340, 0x0342), MODES[sensor]))
+    want = dict(zip((0x034C, 0x034E, 0x0340, 0x0342), MODES[sensor, kind]))
+    if 0x0342 not in said:      # (the wide camera's with every pixel leaves its line's length to the sensor's own memory)
+        want.pop(0x0342)
     if any(said.get(register) != value for register, value in want.items()):
         return False
     return 0x0114 not in said or said[0x0114] >> 8 == 3     # four lanes
@@ -157,7 +169,7 @@ def find_tables(kernel, tables=TABLES):
                 if words[at] != first[0] or any(words[at + 3 * i] != first[i] for i in range(1, len(first))):
                     continue
                 table = words[at:at + length]
-                if kind == MODE and not mode_ok(sensor, table):
+                if kind >= MODE and not mode_ok(sensor, kind, table):
                     continue
                 near += 1
                 raw = struct.pack(f"<{length}I", *table)

@@ -1885,6 +1885,24 @@ unpack_line(const struct hakios_camera_frame *f, const uint8_t *raw, int y, int 
 
 #define STILL_GRAINS    8.0f            /* electrons in one 10-bit step at the least gain: a binned 1.4 um pixel, about */
 #define STILL_READ      1.3f            /* the reading's noise, in steps at the least gain */
+
+/*
+ * The noise of a site: its square is `per' for each step of the level, and `reading' whatever the level. A frame of every pixel
+ * (round 153) has a quarter of the electrons at each site for the same level, and four times the square of the reading's noise: the
+ * four sites a binned one is the mean of.
+ */
+struct still_grain {
+	float per, reading;
+};
+
+static struct still_grain
+still_grain(const struct hakios_camera_frame *f)
+{
+	const float gain = f->gain_unity && f->gain > f->gain_unity ? (float)f->gain / f->gain_unity : 1, each = f->whole == 2 ? 4 : 1;
+	const float reading = STILL_READ * (0.5f + 0.5f * gain);
+
+	return (struct still_grain){ each * gain / STILL_GRAINS, each * reading * reading };
+}
 #include "camera_merge.h"
 #include "camera_still.h"
 

@@ -45,19 +45,18 @@ struct still {
 	int colour[4];
 	int width, height;              /* the sensor's */
 	int wide, first, lines;         /* the planes': columns with the pads, the first line's number (even), how many */
-	float gain;                     /* the sensor's, over its least */
-	float rough;                    /* that, as far as the noise left goes: several frames made one are as if of a lower one */
+	struct still_grain grain;       /* one frame's noise */
+	float rough;                    /* the sensor's gain, as far as the noise left goes: several frames made one are as if of a lower one */
 	float *mosaic, *green, *smooth, *diff[2], *tmp[2], *luma, *sharp, *chroma[2];
 };
 
 /* the expected square of the noise of a level `v` that has been multiplied by `times` */
 static inline float
-still_noise(float v, float times, float gain)
+still_noise(float v, float times, struct still_grain grain)
 {
 	const float steps = v > 0 ? v / times : 0;
-	const float reading = STILL_READ * (0.5f + 0.5f * gain);
 
-	return times * times * (steps * gain / STILL_GRAINS + reading * reading);
+	return times * times * (steps * grain.per + grain.reading);
 }
 
 /* the noise's square left at each column of a line of the planes, over one frame's: 1 but where several were made one */
@@ -154,7 +153,7 @@ still_levels(struct still *s, int *line)
 				most = d > most ? d : most;
 				least = u < least ? u : least;
 				least = d < least ? d : least;
-				const float room = slack[c] + 4 * __builtin_sqrtf(still_noise(most, times, s->gain));
+				const float room = slack[c] + 4 * __builtin_sqrtf(still_noise(most, times, s->grain));
 
 				o[x] = m[x] > most + room ? most : m[x] < least - room ? least : m[x];
 			}
@@ -216,8 +215,8 @@ still_colours(struct still *s, int step, int from, int to)
 
 		still_less(s, 2 * j, less);
 		for (int i = 0; i < W; i++) {
-			const float v = g[2 * i + column], green = still_noise(v, s->p.wb[1], s->gain);
-			const float n = still_noise(v + dr[i], s->p.wb[0], s->gain) + still_noise(v + db[i], s->p.wb[2], s->gain) + 1.5f * green;
+			const float v = g[2 * i + column], green = still_noise(v, s->p.wb[1], s->grain);
+			const float n = still_noise(v + dr[i], s->p.wb[0], s->grain) + still_noise(v + db[i], s->p.wb[2], s->grain) + 1.5f * green;
 
 			total[i] = 1;
 			red[i] = dr[i];
@@ -273,7 +272,7 @@ still_calm(struct still *s, int from, int to, float *restrict total, float *rest
 			/* (by the level around it: a site the noise has made dark would be taken for one with little noise) */
 			const float level = (4 * g[x] + g[x - 1] + g[x + 1] + u[x] + d[x]) * 0.125f;
 
-			limit[x] = 1 / (9 * still_noise(level > g[x] ? level : g[x], s->p.wb[1], s->gain) * less[x] + 1);
+			limit[x] = 1 / (9 * still_noise(level > g[x] ? level : g[x], s->p.wb[1], s->grain) * less[x] + 1);
 		}
 		for (int i = 0; i < 8; i++) {
 			const float *n = around[i];
@@ -396,12 +395,14 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
 	cfa(f->bayer, s.colour);
 	pipe_init(isp, &s.p);
-	s.gain = f->gain_unity ? (float)f->gain / f->gain_unity : 1;
-	s.gain = s.gain < 1 ? 1 : s.gain;
+	const float gain = f->gain_unity && f->gain > f->gain_unity ? (float)f->gain / f->gain_unity : 1;
+
+	s.grain = still_grain(f);
 	if (isp->merged != NULL && (isp->merged->width != s.width || isp->merged->height != s.height)) {
 		return;
 	}
-	s.rough = isp->merged != NULL ? s.gain * __builtin_sqrtf(isp->merged->mean) : s.gain;
+	/* (a site of a frame of every pixel is twice as noisy as one of the others at the same gain) */
+	s.rough = (f->whole == 2 ? 2 : 1) * (isp->merged != NULL ? gain * __builtin_sqrtf(isp->merged->mean) : gain);
 
 	/* where a row or column of the picture is on the sensor; its rows go up when it is turned */
 	const float sx = 2.0f * cw / width, sy = 2.0f * ch / height;

@@ -34,11 +34,11 @@ struct b2l_cam_slot {
 };
 _Static_assert(sizeof(struct b2l_cam_slot) == 56 + B2L_CAM_SLOT_CAP, "the slot's layout is the script's too");
 
-enum { B2L_CAM_TABLE_PATCH, B2L_CAM_TABLE_GLOBAL, B2L_CAM_TABLE_MODE, B2L_CAM_TABLE_KINDS };
+enum { B2L_CAM_TABLE_PATCH, B2L_CAM_TABLE_GLOBAL, B2L_CAM_TABLE_MODE, B2L_CAM_TABLE_WHOLE /* the mode with every pixel */, B2L_CAM_TABLE_KINDS };
 
 struct b2l_cam_table {
 	uint32_t sensor;        /* B2L_CAM_WIDE ... */
-	uint32_t kind;          /* the order they are written in: B2L_CAM_TABLE_PATCH, _GLOBAL, _MODE */
+	uint32_t kind;          /* the order they are written in: B2L_CAM_TABLE_PATCH, _GLOBAL, and _MODE or _WHOLE */
 	uint32_t at;            /* bytes from the start of data; a multiple of 4 */
 	uint32_t words;         /* a multiple of 3 */
 };

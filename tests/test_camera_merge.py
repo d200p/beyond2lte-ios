@@ -18,13 +18,14 @@ TEST = still['TEST'][:still['TEST'].index('int main(void) {')] + r"""
 static void one_by_one(size_t n, void *context, void (*work)(void *, size_t)) { for (size_t i = n; i-- > 0;) work(context, i); }
 
 struct hand { double x, y, turn; };
+static bool every;             /* round 153: every pixel of the sensor, each with a quarter of the light */
 static int walker_w = 40, walker = -1000;      /* a dark post, 40 wide: where it stands in this frame */
 /* a frame of the scene as the hand holds the phone; light: the exposure's times */
 static uint8_t *shot(struct hakios_camera_frame *f, uint32_t gain, double light, struct hand at, double grains) {
  uint8_t *raw; int r, b;
  memset(f, 0, sizeof *f); memcpy(f->magic, HAKIOS_CAMERA_MAGIC, 8);
  f->header_bytes = sizeof *f; f->width = W; f->height = H; f->stride = W / 4 * 5; f->format = 1; f->bayer = 1; f->black = 64;
- f->gain = gain * 32; f->gain_unity = 32; f->gain_max = 512; f->sequence = 1; f->sensor = 1; f->exposure_lines = (uint32_t)(1000 * light + 0.5);
+ f->gain = gain * 32; f->gain_unity = 32; f->gain_max = 512; f->sequence = 1; f->sensor = 1; f->exposure_lines = (uint32_t)(1000 * light + 0.5); f->whole = every ? 2 : 0;
  raw = calloc(1, (size_t)f->stride * H); assert(raw != NULL);
  cell_places(1, &r, &b);
  for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
@@ -32,7 +33,7 @@ static uint8_t *shot(struct hakios_camera_frame *f, uint32_t gain, double light,
   const double u = x + at.x - at.turn * (y - H / 2.0), w = y + at.y + at.turn * (x - W / 2.0);
   scene_at(u, w, c); if (u > walker && u < walker + walker_w) c[0] = c[1] = c[2] = 0.03;
   v = c[k] / gains[k] * WHITE * light;
-  { double n = v * gain / grains + STILL_READ * STILL_READ * (0.5 + 0.5 * gain) * (0.5 + 0.5 * gain); v += bell() / t_exp(-0.5 * t_log(n)); }
+  { double n = v * gain / grains + STILL_READ * STILL_READ * (0.5 + 0.5 * gain) * (0.5 + 0.5 * gain); n *= every ? 4 : 1; v += bell() / t_exp(-0.5 * t_log(n)); }
   int q = (int)(v + 64.5); q = q < 0 ? 0 : q > 1023 ? 1023 : q;
   uint8_t *g = raw + (size_t)y * f->stride + x / 4 * 5;
   g[x % 4] = (uint8_t)(q >> 2); g[4] = (uint8_t)(g[4] | (q & 3) << (2 * (x % 4)));
@@ -157,6 +158,13 @@ int main(void) {
   }
   isp_merged_free(m);
   for (unsigned i = 0; i < 6; i++) free(raw[i]);
+ }
+ /* a frame of every pixel is as noisy as it is taken to be, and its photograph calmer than one frame's */
+ for (unsigned gain = 1; gain < 9; gain *= 4) {
+  every = true; walker = -1000; for (unsigned i = 0; i < 6; i++) raw[i] = shot(&f[i], gain, 1, (struct hand){ 1.2 * i, -0.7 * i, 0 }, STILL_GRAINS); every = false;
+  photograph(0, NULL); places(where); struct isp_merged *m = merge_of(6, &first); assert(m != NULL && m->frames == 6); photograph(first, m); places(what);
+  printf("every pixel, %ux: measured %d%% of the reckoned, left of it %d%%; a field %d, was %d\n", gain, (int)(100 * m->noise), (int)(100 * m->mean), (int)(100 * what[0]), (int)(100 * where[0]));
+  assert(m->noise > 0.8f && m->noise < 1.25f && (first != 0 || what[0] < 0.75 * where[0])); isp_merged_free(m); for (unsigned i = 0; i < 6; i++) free(raw[i]);
  }
  /* what does not go together, or is alone: one frame's photograph */
  walker = -1000;

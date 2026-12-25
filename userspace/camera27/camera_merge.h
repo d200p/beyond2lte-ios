@@ -28,7 +28,7 @@
 #define MERGE_STEP      8               /* sites between the tiles that are merged */
 #define MERGE_TRUST     8.0f            /* a difference of so many times one frame's noise counts half */
 #define MERGE_LIGHT     1.6f            /* frames whose exposures are further apart are not merged */
-#define MERGE_PIECES    12
+#define MERGE_PIECES    12              /* so many, or a piece for each 16 rows of tiles: the last ones are not to be waited for on one slow core */
 
 /* the cosines of 8 places, each of length 1 */
 static const float merge_cosine[8][8] = {
@@ -55,7 +55,7 @@ struct merge_frame {
 	const struct hakios_camera_frame *f;
 	const uint8_t *raw;
 	float times;                    /* what makes it as bright as the first */
-	float gain;
+	struct still_grain grain;       /* its sites' noise */
 	struct merge_level level[MERGE_LEVELS];
 	struct merge_place *place;      /* where the first's tiles of the finest level are on it */
 	uint32_t sharp;
@@ -64,6 +64,7 @@ struct merge {
 	struct merge_frame frame[ISP_MERGE_MOST + 1];   /* the darker one after the others */
 	bool dark;
 	unsigned frames, levels;
+	int pieces;
 	int tiles_w, tiles_h;           /* of the finest level */
 	float sigma;                    /* the noise of a cell's four sites together, at the picture's mean */
 	float noise;                    /* the measured noise's square over the reckoned one's */
@@ -73,11 +74,9 @@ struct merge {
 
 /* the expected square of a site's noise, a level `v` above black */
 static inline float
-merge_noise(float v, float gain)
+merge_noise(float v, struct still_grain grain)
 {
-	const float reading = STILL_READ * (0.5f + 0.5f * gain);
-
-	return (v > 0 ? v : 0) * gain / STILL_GRAINS + reading * reading;
+	return (v > 0 ? v : 0) * grain.per + grain.reading;
 }
 
 /* ---- laid over each other --------------------------------------------------------------------------------- */
@@ -305,60 +304,88 @@ merge_take(const struct merge_frame *a, int x, int y, float out[4][8][8])
 	}
 }
 
-/* into sums of cosines */
-static void
-merge_apply(const float in[8][8], float out[8][8])
+/*
+ * Into sums of cosines, and back. A line of eight floats is added and multiplied at once, eight columns side by side, and the 8x8 turned
+ * on its side in between (round 153: with a sum along the line the processor did one number at a time, and that was most of a
+ * photograph's time). A cosine and its mirror are made together: of eight places the sums and the differences of each pair.
+ * The sums of cosines come out on their side, [across][down], and merge_back() takes them so.
+ */
+typedef float merge_line __attribute__((ext_vector_type(8)));
+
+static inline void
+merge_turn(merge_line a[8])
 {
-	float half[8][8];
+	merge_line b[8], c[8];
 
-	for (int k = 0; k < 8; k++) {
-		float sum[8] = { 0 };
-
-		for (int n = 0; n < 8; n++) {
-			for (int x = 0; x < 8; x++) {
-				sum[x] += merge_cosine[k][n] * in[n][x];
-			}
-		}
-		memcpy(half[k], sum, sizeof(sum));
+	for (int i = 0; i < 4; i++) {
+		b[2 * i] = __builtin_shufflevector(a[i], a[i + 4], 0, 8, 1, 9, 2, 10, 3, 11);
+		b[2 * i + 1] = __builtin_shufflevector(a[i], a[i + 4], 4, 12, 5, 13, 6, 14, 7, 15);
 	}
-	for (int y = 0; y < 8; y++) {
-		for (int k = 0; k < 8; k++) {
-			float sum = 0;
-
-			for (int n = 0; n < 8; n++) {
-				sum += half[y][n] * merge_cosine[k][n];
-			}
-			out[y][k] = sum;
-		}
+	for (int i = 0; i < 4; i++) {
+		c[2 * i] = __builtin_shufflevector(b[i], b[i + 4], 0, 8, 1, 9, 2, 10, 3, 11);
+		c[2 * i + 1] = __builtin_shufflevector(b[i], b[i + 4], 4, 12, 5, 13, 6, 14, 7, 15);
+	}
+	for (int i = 0; i < 4; i++) {
+		a[2 * i] = __builtin_shufflevector(c[i], c[i + 4], 0, 8, 1, 9, 2, 10, 3, 11);
+		a[2 * i + 1] = __builtin_shufflevector(c[i], c[i + 4], 4, 12, 5, 13, 6, 14, 7, 15);
 	}
 }
 
-/* and back */
-static void
+static inline void
+merge_down(merge_line a[8])
+{
+	const merge_line s0 = a[0] + a[7], s1 = a[1] + a[6], s2 = a[2] + a[5], s3 = a[3] + a[4];
+	const merge_line d0 = a[0] - a[7], d1 = a[1] - a[6], d2 = a[2] - a[5], d3 = a[3] - a[4];
+	const merge_line e0 = s0 + s3, e1 = s1 + s2, e2 = s0 - s3, e3 = s1 - s2;
+
+	a[0] = merge_cosine[0][0] * (e0 + e1);
+	a[4] = merge_cosine[4][0] * (e0 - e1);
+	a[2] = merge_cosine[2][0] * e2 + merge_cosine[2][1] * e3;
+	a[6] = merge_cosine[6][0] * e2 + merge_cosine[6][1] * e3;
+	for (int k = 1; k < 8; k += 2) {
+		a[k] = merge_cosine[k][0] * d0 + merge_cosine[k][1] * d1 + merge_cosine[k][2] * d2 + merge_cosine[k][3] * d3;
+	}
+}
+
+static inline void
+merge_up(merge_line a[8])
+{
+	const merge_line e0 = merge_cosine[0][0] * (a[0] + a[4]), e1 = merge_cosine[0][0] * (a[0] - a[4]);
+	const merge_line e2 = merge_cosine[2][0] * a[2] + merge_cosine[6][0] * a[6], e3 = merge_cosine[2][1] * a[2] + merge_cosine[6][1] * a[6];
+	const merge_line s[4] = { e0 + e2, e1 + e3, e1 - e3, e0 - e2 };
+	merge_line d[4];
+
+	for (int n = 0; n < 4; n++) {
+		d[n] = merge_cosine[1][n] * a[1] + merge_cosine[3][n] * a[3] + merge_cosine[5][n] * a[5] + merge_cosine[7][n] * a[7];
+	}
+	for (int n = 0; n < 4; n++) {
+		a[n] = s[n] + d[n];
+		a[7 - n] = s[n] - d[n];
+	}
+}
+
+static inline void
+merge_apply(const float in[8][8], float out[8][8])
+{
+	merge_line a[8];
+
+	memcpy(a, in, sizeof(a));
+	merge_down(a);
+	merge_turn(a);
+	merge_down(a);
+	memcpy(out, a, sizeof(a));
+}
+
+static inline void
 merge_back(const float in[8][8], float out[8][8])
 {
-	float half[8][8];
+	merge_line a[8];
 
-	for (int y = 0; y < 8; y++) {
-		float sum[8] = { 0 };
-
-		for (int k = 0; k < 8; k++) {
-			for (int x = 0; x < 8; x++) {
-				sum[x] += in[y][k] * merge_cosine[k][x];
-			}
-		}
-		memcpy(half[y], sum, sizeof(sum));
-	}
-	for (int n = 0; n < 8; n++) {
-		float sum[8] = { 0 };
-
-		for (int k = 0; k < 8; k++) {
-			for (int x = 0; x < 8; x++) {
-				sum[x] += merge_cosine[k][n] * half[k][x];
-			}
-		}
-		memcpy(out[n], sum, sizeof(sum));
-	}
+	memcpy(a, in, sizeof(a));
+	merge_up(a);
+	merge_turn(a);
+	merge_up(a);
+	memcpy(out, a, sizeof(a));
 }
 
 static inline struct merge_place
@@ -392,7 +419,7 @@ merge_tile(const struct merge *m, int x, int y, float tile[4][8][8])
 
 	merge_take(&m->frame[0], x, y, tile);
 	for (int c = 0; c < 4; c++) {
-		noise[c] = m->noise * merge_noise(merge_mean(tile[c]), m->frame[0].gain);
+		noise[c] = m->noise * merge_noise(merge_mean(tile[c]), m->frame[0].grain);
 	}
 	for (unsigned z = 1; z < m->frames; z++) {
 		const struct merge_place p = merge_where(m, &m->frame[z], x, y);
@@ -518,7 +545,7 @@ merge_piece(void *context, size_t piece)
 {
 	struct merge *m = context;
 	struct isp_merged *o = m->out;
-	const int rows = (o->tiles_h - 1 + MERGE_PIECES - 1) / MERGE_PIECES, from = (int)piece * rows;
+	const int rows = (o->tiles_h - 1 + m->pieces - 1) / m->pieces, from = (int)piece * rows;
 	const int to = from + rows < o->tiles_h - 1 ? from + rows : o->tiles_h - 1;
 	const int a = from * MERGE_STEP, b = to * MERGE_STEP < o->height ? to * MERGE_STEP : o->height;
 	float tile[4][8][8];
@@ -585,7 +612,7 @@ merge_measured(const struct merge *m)
 			const float level = merge_mean(one[1]);
 
 			if (level < 850) {
-				const float part = sum / 15 / (merge_noise(level, a->gain) * (1 + b->times));
+				const float part = sum / 15 / (merge_noise(level, a->grain) * (1 + b->times));
 				int at = n++;
 
 				for (; at > 0 && found[at - 1] > part; at--) {
@@ -637,8 +664,7 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 			continue;
 		}
 		index[m.frames] = i;
-		m.frame[m.frames++] = (struct merge_frame){ .f = f[i], .raw = raw[i], .times = times,
-		    .gain = f[i]->gain_unity && f[i]->gain > f[i]->gain_unity ? (float)f[i]->gain / f[i]->gain_unity : 1 };
+		m.frame[m.frames++] = (struct merge_frame){ .f = f[i], .raw = raw[i], .times = times, .grain = still_grain(f[i]) };
 	}
 	if (m.frames < 2) {
 		return NULL;
@@ -648,7 +674,7 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 		const float times = merge_light(n) / merge_light(dark);
 
 		m.dark = times > MERGE_LIGHT && times <= 16;
-		m.frame[m.frames] = (struct merge_frame){ .f = dark, .raw = dark_raw, .times = times, .gain = 1 };
+		m.frame[m.frames] = (struct merge_frame){ .f = dark, .raw = dark_raw, .times = times };
 	}
 	const unsigned count = m.frames + m.dark;
 
@@ -709,10 +735,11 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	for (int i = 0; i < top->w * top->h; i++) {
 		level += top->p[i];
 	}
-	m.sigma = 2 * __builtin_sqrtf(merge_noise((float)(level / (uint64_t)(top->w * top->h)) / 4 - n->black, m.frame[0].gain));
+	m.sigma = 2 * __builtin_sqrtf(merge_noise((float)(level / (uint64_t)(top->w * top->h)) / 4 - n->black, m.frame[0].grain));
 	run(count, &m, merge_lay);
 	m.noise = merge_measured(&m);
-	run(MERGE_PIECES, &m, merge_piece);
+	m.pieces = out_h / 16 > MERGE_PIECES ? out_h / 16 : MERGE_PIECES;
+	run((size_t)m.pieces, &m, merge_piece);
 
 	double sum = 0;
 

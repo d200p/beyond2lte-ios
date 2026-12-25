@@ -139,6 +139,7 @@ struct b2l_cam_write {
 	uint8_t bytes;
 };
 #define B2L_CAM_WRITES_MOST     6
+#define B2L_CAM_QUIET_MOST      8
 
 struct b2l_cam_sensor {
 	const char *name;
@@ -241,6 +242,60 @@ static const struct b2l_cam_sensor b2l_cam_sensors[B2L_CAM_COUNT] = {
 };
 
 #define B2L_CAM_FRAME_NS(s, lines)      ((uint64_t)(lines) * (s)->line_ns)
+
+/*
+ * Every pixel (round 153). The modes above make one pixel of four, thirty times a second, which is what the viewfinder needs;
+ * a photograph is read with all of them, for as long as it takes. Size, rate and timing are Samsung's for these modes at 30
+ * frames a second (its driver's tables of clocks, the device tree's list of modes); the settle count of a rate is the one the
+ * other mode at that rate has. All else about a sensor is as above.
+ */
+struct b2l_cam_whole {
+	const char *name;
+	uint16_t mbps, settle, width, height, vc1_width, vc1_height, frame_lines;
+	uint32_t line_ns;
+	/* from this revision of the sensor on (register 0x0002), each line read twice for less noise, as Samsung has it in this mode */
+	uint16_t quiet_from;
+	struct b2l_cam_write quiet[B2L_CAM_QUIET_MOST];
+	struct b2l_cam_write back[2];           /* what the other mode's table takes for granted */
+};
+static const struct b2l_cam_whole b2l_cam_wholes[B2L_CAM_COUNT] = {
+	[B2L_CAM_WIDE] = { "wide S5K2L4, every pixel", 2054, 10, 4032, 3024, 4032, 756, 0x3160, 2636, .quiet_from = 0xa002,
+		.quiet = { { 0x0104, 0x0101, 2 }, { 0x6028, 0x2000, 2 }, { 0x602a, 0xff22, 2 }, { 0x6f12, 1, 2 }, { 0x3012, 0x0201, 2 },
+		    { 0x0a7a, 0, 2 }, { 0x0a7c, 0x00d0, 2 }, { 0x0104, 1, 2 } },
+		.back = { { 0x3012, 0x0101, 2 } } },
+	[B2L_CAM_FRONT] = { "front S5K3J1, every pixel", 1807, 9, 3648, 2736, 0, 0, 0x0b45, 11554 },
+	[B2L_CAM_ULTRA] = { "ultra-wide S5K3P9, every pixel", 2054, 10, 4608, 3456, 0, 0, 0x0e52, 9092 },
+	[B2L_CAM_TELE] = { "telephoto S5K3M3, every pixel", 1196, 59, 4032, 3024, 128, 736, 0x0d48, 9796 },
+};
+
+/* the sensor as it is with every pixel read; false: it has no such mode here */
+static inline bool
+b2l_cam_whole_of(struct b2l_cam_sensor *to, uint32_t which)
+{
+	const struct b2l_cam_whole *w = &b2l_cam_wholes[which < B2L_CAM_COUNT ? which : 0];
+
+	if (w->width == 0) {
+		return false;
+	}
+	*to = b2l_cam_sensors[which];
+	to->name = w->name;
+	to->mbps = w->mbps;
+	to->settle = w->settle;
+	to->width = w->width;
+	to->height = w->height;
+	to->vc1_width = w->vc1_width;
+	to->vc1_height = w->vc1_height;
+	to->frame_lines = w->frame_lines;
+	to->line_ns = w->line_ns;
+	return true;
+}
+
+/* so many lines of one mode in the other's, the same time */
+static inline uint32_t
+b2l_cam_lines_as(uint32_t lines, const struct b2l_cam_sensor *from, const struct b2l_cam_sensor *to)
+{
+	return (uint32_t)(((uint64_t)lines * from->line_ns + to->line_ns / 2) / to->line_ns);
+}
 
 /* ---- the links: a CSIS block, its D-PHY --------------------------------------------------------------------------- */
 
@@ -480,6 +535,7 @@ b2l_cam_exposure_of(struct b2l_cam_exposures *x, const struct b2l_cam_sensor *s,
 #define B2L_CAM_SLOTS           4u
 #define B2L_CAM_LINE(s)         ((uint32_t)(s)->width * 2)      /* the DMA writes a pixel in 16 bits, the value in [9:0] */
 #define B2L_CAM_FRAME(s)        (B2L_CAM_LINE(s) * (s)->height)
+#define B2L_CAM_SLOT(s)         ((B2L_CAM_FRAME(s) + 4095) & ~4095u)
 #define B2L_CAM_STRIDE(s)       ((uint32_t)(s)->width / 4 * 5)  /* a line for user space: MIPI RAW10 */
 #define B2L_CAM_BLACK           64u             /* assumed: usual of these sensors at 10 bits, in no source that was read */
 #define B2L_CAM_BAYER_GRBG      1u
@@ -506,25 +562,29 @@ b2l_cam_pack(const uint16_t *from, uint8_t *to, uint32_t pixels)
 
 /* ---- the DMA's addresses: the domain's SysMMU, tables as the video block's (mfc/b2l_sysmmu.h) ----------------------------- */
 
-#define B2L_CAM_DMA_AT          0x10000000u
-#define B2L_CAM_DMA_PLACE       0x00900000u     /* a slot's place, 9 MB: the largest frame is 7.6, so between two is nothing */
-#define B2L_CAM_DMA_MB          (B2L_CAM_SLOTS * B2L_CAM_DMA_PLACE / 0x100000u)
+/* two rings, each where the other's addresses never come: the viewfinder's frames, and those of every pixel */
+#define B2L_CAM_DMA_AT(whole)   ((whole) ? 0x20000000u : 0x10000000u)
+/* a slot's place, 9 MB and 32 MB: the largest frames are 7.6 and 30.4, so between two is nothing */
+#define B2L_CAM_DMA_PLACE(whole) ((whole) ? 0x02000000u : 0x00900000u)
+#define B2L_CAM_DMA_MB(whole)   (B2L_CAM_SLOTS * B2L_CAM_DMA_PLACE(whole) / 0x100000u)
 #define B2L_CAM_L1_BYTES        16384u
 #define B2L_CAM_L2_BYTES        1024u
-#define B2L_CAM_TABLE_BYTES     (B2L_CAM_L1_BYTES + B2L_CAM_DMA_MB * B2L_CAM_L2_BYTES)
+#define B2L_CAM_L2_AT(whole)    (B2L_CAM_L1_BYTES + ((whole) ? B2L_CAM_DMA_MB(false) * B2L_CAM_L2_BYTES : 0))
+#define B2L_CAM_TABLE_BYTES     (B2L_CAM_L1_BYTES + (B2L_CAM_DMA_MB(false) + B2L_CAM_DMA_MB(true)) * B2L_CAM_L2_BYTES)
 
 /*
- * The whole of them, once: `table_pa` gives the tables' own pages, `ring_pa` the ring's, which holds the slots one after
- * another, each `frame` bytes rounded up to pages. False: an address that will not do, and nothing is to be started.
+ * The viewfinder's ring, and with it the whole of the tables made anew; or the other's, added to them. `table_pa` gives the
+ * tables' own pages, `ring_pa` the ring's, which holds the slots one after another, each `frame` bytes rounded up to pages.
+ * False: an address that will not do, and nothing is to be started.
  */
 static inline bool
-b2l_cam_dma_map(uint32_t *tables, uint32_t frame, uint64_t (*table_pa)(void *ctx, uint32_t at), uint64_t (*ring_pa)(void *ctx, uint32_t at),
-    void *ctx)
+b2l_cam_dma_map(uint32_t *tables, bool whole, uint32_t frame, uint64_t (*table_pa)(void *ctx, uint32_t at),
+    uint64_t (*ring_pa)(void *ctx, uint32_t at), void *ctx)
 {
 	const uint64_t base = table_pa(ctx, 0);
 	const uint32_t slot = (frame + 4095) & ~4095u;
 
-	if (base == 0 || base >> 36 != 0 || (base & (B2L_CAM_L1_BYTES - 1)) != 0 || slot == 0 || slot >= B2L_CAM_DMA_PLACE) {
+	if (base == 0 || base >> 36 != 0 || (base & (B2L_CAM_L1_BYTES - 1)) != 0 || slot == 0 || slot >= B2L_CAM_DMA_PLACE(whole)) {
 		return false;
 	}
 	for (uint32_t at = 4096; at < B2L_CAM_L1_BYTES; at += 4096) {
@@ -532,16 +592,16 @@ b2l_cam_dma_map(uint32_t *tables, uint32_t frame, uint64_t (*table_pa)(void *ctx
 			return false;
 		}
 	}
-	for (uint32_t i = 0; i < B2L_CAM_TABLE_BYTES / 4; i++) {
+	for (uint32_t i = 0; !whole && i < B2L_CAM_TABLE_BYTES / 4; i++) {
 		tables[i] = 0;
 	}
-	for (uint32_t mb = 0; mb < B2L_CAM_DMA_MB; mb++) {
-		const uint64_t pa = table_pa(ctx, B2L_CAM_L1_BYTES + mb * B2L_CAM_L2_BYTES);
+	for (uint32_t mb = 0; mb < B2L_CAM_DMA_MB(whole); mb++) {
+		const uint64_t pa = table_pa(ctx, B2L_CAM_L2_AT(whole) + mb * B2L_CAM_L2_BYTES);
 
 		if (pa == 0 || pa >> 36 != 0 || (pa & (B2L_CAM_L2_BYTES - 1)) != 0) {
 			return false;
 		}
-		tables[(B2L_CAM_DMA_AT >> 20) + mb] = (uint32_t)(pa >> 4) | 1;
+		tables[(B2L_CAM_DMA_AT(whole) >> 20) + mb] = (uint32_t)(pa >> 4) | 1;
 	}
 	for (uint32_t n = 0; n < B2L_CAM_SLOTS; n++) {
 		for (uint32_t at = 0; at < slot; at += 4096) {
@@ -550,7 +610,7 @@ b2l_cam_dma_map(uint32_t *tables, uint32_t frame, uint64_t (*table_pa)(void *ctx
 			if (pa == 0 || pa >> 36 != 0 || (pa & 4095) != 0) {
 				return false;
 			}
-			tables[B2L_CAM_L1_BYTES / 4 + (n * B2L_CAM_DMA_PLACE + at) / 4096] = (uint32_t)(pa >> 4) | 2;
+			tables[B2L_CAM_L2_AT(whole) / 4 + (n * B2L_CAM_DMA_PLACE(whole) + at) / 4096] = (uint32_t)(pa >> 4) | 2;
 		}
 	}
 	return true;

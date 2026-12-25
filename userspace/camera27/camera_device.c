@@ -41,6 +41,8 @@
  * brought cameracaptured down before (camera_lenses.c). A lens whose frames do not come has the wide one's stand in. The
  * silent change to the telephoto at 2x is then left out: the Camera app has a button for it.
  *
+ * S10 port, round 153: a photograph is made of every pixel the sensor has (camera_whole.h), not of the viewfinder's frames.
+ *
  * Everything asked of the device and the streams that is not answered here is said in mediaserverd's
  * log ("hakios: camera: ..."), once per property.
  */
@@ -76,6 +78,7 @@
 #define say_once hakios_camera_say_once
 #include "camera_af.h"          /* the focus, by contrast; it uses say() */
 #include "camera_stage.h"       /* a frame's pictures on a thread of their own */
+#include "camera_whole.h"       /* photographs of every pixel */
 
 /* ---- CoreMedia's derived objects, as Darwin userland 16.5 lays them out ---------------------------------------- */
 
@@ -550,6 +553,8 @@ struct stream {
 	volatile bool   running;
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	bool            worker_started;
+	bool            recording;      /* VideoRecordingInProgress: the frames are a film's, and are not to stand still for a photograph */
+	struct photos   photos;         /* photographs of every pixel, being made */
 	int             torch;
 	float           torch_level;    /* TorchLevel as last taken by the kernel (0 to 1) */
 	uint64_t        frames, stills_given;
@@ -979,6 +984,11 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		s->ae_bias = (int)bias;
 		return 0;
 	}
+	if (key_is(key, "VideoRecordingInProgress")) {
+		s->recording = value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID() ? CFBooleanGetValue(value) : false;
+		say("stream: a film %s", s->recording ? "begins" : "has ended");
+		return 0;
+	}
 	if (key_is(key, "LockAENow") || key_is(key, "UnlockAENow")) {
 		say_once("stream: set", key, value);
 		s->ae_locked = key_is(key, "LockAENow");
@@ -1071,28 +1081,43 @@ at_once(size_t n, void *context, void (*work)(void *context, size_t i))
 	dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), context, work);
 }
 
+/* (a photograph beside the viewfinder: whose pictures go first) */
+static void
+in_time(size_t n, void *context, void (*work)(void *context, size_t i))
+{
+	dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), context, work);
+}
+
+/* how many frames for a photograph: in good light there is little noise to take off, and less for a moving hand to blur. cam_merge=N: at most */
+static unsigned
+frames_for(const struct hakios_camera_frame *f)
+{
+	const long asked = scion_boot_arg_number("cam_merge", ISP_MERGE_MOST);
+	const unsigned most = f->gain < 2 * f->gain_unity ? 4 : ISP_MERGE_MOST;
+
+	return asked < 1 ? 1 : asked < (long)most ? (unsigned)asked : most;
+}
+
 /*
- * The photograph's frames: the one at hand and those before it, made one, and which of them it looks like (*f, *raw). NULL: one
- * frame's photograph. cam_merge=N: at most so many (1: as before round 149).
+ * The photograph's frames, each with its bytes after it, made one, and which of them it looks like (*f, *raw: until then the first).
+ * NULL: one frame's photograph.
  */
 static struct isp_merged *
-merged_frames(const struct past *past, const struct hakios_camera_frame **f, const uint8_t **raw)
+merged_frames(uint8_t *const *frame, unsigned n, const uint8_t *dark, isp_apply *run, const struct hakios_camera_frame **f, const uint8_t **raw)
 {
-	const struct hakios_camera_frame *header[ISP_MERGE_MOST] = { *f };
-	const uint8_t *bytes[ISP_MERGE_MOST] = { *raw };
-	const long asked = scion_boot_arg_number("cam_merge", ISP_MERGE_MOST);
-	/* in good light there is little noise to take off, and less for a moving hand to blur */
-	const unsigned most = (*f)->gain < 2 * (*f)->gain_unity ? 4 : ISP_MERGE_MOST;
+	const struct hakios_camera_frame *header[ISP_MERGE_MOST];
+	const uint8_t *bytes[ISP_MERGE_MOST];
 	const uint64_t from = camera_now_us();
-	unsigned n = 1, first = 0;
+	unsigned first = 0;
 
-	for (; n < most && (long)n < asked && n <= past->frames; n++) {
-		header[n] = (const void *)past->frame[n - 1];
-		bytes[n] = past->frame[n - 1] + sizeof(**f);
+	for (unsigned i = 0; i < n; i++) {
+		header[i] = (const void *)frame[i];
+		bytes[i] = frame[i] + sizeof(**f);
 	}
+	*f = header[0];
+	*raw = bytes[0];
 
-	struct isp_merged *merged = n < 2 ? NULL : isp_merge(header, bytes, n, (const void *)past->dark,
-	    past->dark != NULL ? past->dark + sizeof(**f) : NULL, at_once, &first);
+	struct isp_merged *merged = n < 2 ? NULL : isp_merge(header, bytes, n, (const void *)dark, dark != NULL ? dark + sizeof(**f) : NULL, run, &first);
 
 	if (merged == NULL) {
 		say("the photograph is of one frame (%u at hand)", n);
@@ -1273,7 +1298,6 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	return m;
 }
 
-/* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
 /* what is left of a picture's zoom without the one that was asked for */
 static float
 still_zoom(float made_with, float asked)
@@ -1283,9 +1307,14 @@ still_zoom(float made_with, float asked)
 	return left > 1.01f ? left : 1;
 }
 
+/* a picture for an output: its buffer, and what it is drawn into */
+struct made {
+	CVPixelBufferRef pb, draw;
+	uint32_t        format, width, height;          /* of what is drawn */
+};
+
 static bool
-deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata)
+picture_begin(struct output *out, struct made *m)
 {
 	CVPixelBufferRef pb = output_buffer(out);
 	uint32_t pf, width, height;
@@ -1315,56 +1344,56 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 	CVPixelBufferLockBaseAddress(pb, 0);
 	CVPixelBufferLockBaseAddress(draw, 0);
+	*m = (struct made){ pb, draw, draw == pb ? pf : PF_420F, width, height };
+	return true;
+}
 
-	uint32_t drawn = draw == pb ? pf : PF_420F;
-	/* (16 pieces: each works out some rows around its own as well, and with 32 of them that was a quarter of the work) */
-	struct render_job job = { isp, f, raw, draw, drawn, width, height, 16, strcmp(out->name, "StillImage") == 0 && drawn != PF_BGRA };
+/*
+ * A photograph into `m', of `n' frames and one with less light (or NULL), as `isp' has them.
+ *
+ * It is given whole: iOS takes it that no zoom was applied to the StillImage output, and cuts the middle out itself (-[...
+ * _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:] in 24B156: the metadata's zoom is for the moving pictures
+ * alone). With the zoom done here too it was done twice: 10x on the screen was 50x in the photograph (boot 162). What stands in
+ * for a lens with a longer one's picture stays: isp->zoom is still_zoom()'s.
+ */
+static void
+picture_photograph(const struct made *m, struct isp *isp, uint8_t *const *frame, unsigned n, const uint8_t *dark, isp_apply *run)
+{
+	struct render_job job = { .isp = isp, .pb = m->draw, .format = m->format, .width = m->width, .height = m->height, .still = m->format != PF_BGRA };
+	struct isp_merged *merged = merged_frames(frame, job.still ? n : 1, dark, run, &job.f, &job.raw);
+	const uint64_t from = camera_now_us();
 
-	struct isp made;
-	struct isp_merged *merged = NULL;
+	if (merged != NULL) {
+		/* (what is brighter than the sensor's white in it is drawn into the picture's: isp_tone_range()) */
+		const float range = isp_range(isp, merged);
 
-	if (job.still) {
-		/*
-		 * A photograph is given whole: iOS takes it that no zoom was applied to the StillImage output, and cuts the middle out
-		 * itself (-[... _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:] in 24B156: the metadata's
-		 * zoom is for the moving pictures alone). With the zoom done here too it was done twice: 10x on the screen was 50x in
-		 * the photograph (boot 162). What stands in for a lens with a longer one's picture stays.
-		 */
-		made = *isp;
-		made.zoom = still_zoom(isp->zoom, s->zoom);
-		job.isp = &made;
-		job.pieces = 12;        /* (each makes some of the sensor around its piece too: camera_still.h) */
-		merged = merged_frames(&s->past, &job.f, &job.raw);
-		if (merged != NULL) {
-			made.merged = merged;
-			/* (what is brighter than the sensor's white in it is drawn into the picture's: isp_tone_range()) */
-			const float range = isp_range(&made, merged);
-
-			if (range > 1) {
-				isp_tone_range(&made, range);
-				say("the photograph's white is %.1f times the sensor's", range);
-			}
+		isp->merged = merged;
+		if (range > 1) {
+			isp_tone_range(isp, range);
+			say("the photograph's white is %.1f times the sensor's", range);
 		}
 	}
-	uint64_t began = mach_absolute_time();
-
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+	/* (each makes some of the sensor around its piece too, and needs the memory for both: camera_still.h) */
+	job.pieces = job.f->height > 2000 ? 32 : 12;
+	run(job.pieces, &job, render_piece);
+	isp->merged = NULL;
 	isp_merged_free(merged);
-	if (job.still) {
-		static mach_timebase_info_data_t tb;
+	say("a photograph of %ux%u made of a sensor's %ux%u in %.0f ms", m->width, m->height, job.f->width, job.f->height,
+	    (double)(camera_now_us() - from) / 1000);
+}
 
-		if (tb.denom == 0) {
-			mach_timebase_info(&tb);
-		}
-		say("%s: %ux%u made of every pixel in %.0f ms", out->name, width, height,
-		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
-	}
+/* drawn: the buffer is let go of, and says what it is */
+static void
+picture_end(const struct made *m, CFDictionaryRef metadata)
+{
+	CVPixelBufferRef pb = m->pb;
+
 #ifdef HAKIOS_CAMERA_N104
-	if (draw != pb) {
-		scioncam_tenbit_widen(draw, pb);
+	if (m->draw != pb) {
+		scioncam_tenbit_widen(m->draw, pb);
 	}
 #endif
-	CVPixelBufferUnlockBaseAddress(draw, 0);
+	CVPixelBufferUnlockBaseAddress(m->draw, 0);
 	CVPixelBufferUnlockBaseAddress(pb, 0);
 	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
@@ -1419,9 +1448,16 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		CFRelease(m);
 	}
 
-	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+}
 
-	((pixel_buffer_handler)out->handler)(pb, pts);
+/* and is the graph's */
+static void
+picture_give(struct output *out, const struct made *m, uint64_t time)
+{
+	CVPixelBufferRef pb = m->pb;
+	const uint32_t pf = CVPixelBufferGetPixelFormatType(pb);
+
+	((pixel_buffer_handler)out->handler)(pb, CMClockMakeHostTimeFromSystemUnits(time));
 	/*
 	 * The moving picture's buffers are kept for HELD frames after they are given. The preview's pool
 	 * would otherwise hand a buffer straight back -- the graph lets go of it as soon as it has passed
@@ -1439,10 +1475,122 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		CVPixelBufferRelease(pb);
 	}
 	if (out->delivered++ == 0) {
-		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
+		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, m->width, m->height, pf >> 24, pf >> 16 & 255,
 		    pf >> 8 & 255, pf & 255);
 	}
+}
+
+/* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
+static bool
+deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+    CFDictionaryRef metadata)
+{
+	struct made m;
+
+	if (!picture_begin(out, &m)) {
+		return false;
+	}
+	if (strcmp(out->name, "StillImage") == 0) {
+		/* the frame at hand and those before it */
+		uint8_t *frame[ISP_MERGE_MOST] = { (uint8_t *)(uintptr_t)(const void *)f };
+		const unsigned most = frames_for(f);
+		struct isp made = *isp;
+		unsigned n = 1;
+
+		for (; n < most && n <= s->past.frames; n++) {
+			frame[n] = s->past.frame[n - 1];
+		}
+		made.zoom = still_zoom(isp->zoom, s->zoom);
+		picture_photograph(&m, &made, frame, n, s->past.dark, at_once);
+	} else {
+		/* (16 pieces: each works out some rows around its own as well, and with 32 of them that was a quarter of the work) */
+		struct render_job job = { isp, f, raw, m.draw, m.format, m.width, m.height, 16, false };
+
+		at_once(job.pieces, &job, render_piece);
+	}
+	picture_end(&m, metadata);
+	picture_give(out, &m, f->time);
 	return true;
+}
+
+/*
+ * A photograph of every pixel (camera_whole.h), on the photographs' own thread: only its beginning and its end keep the viewfinder
+ * waiting. A graph that has gone meanwhile gets nothing; one without a buffer to spare is asked again for a while, and then it is
+ * as if nothing had been taken for it: the photograph is wanted still.
+ */
+static void
+photo_make(void *context, struct photo *p)
+{
+	struct stream *s = context;
+	struct output *out = &s->out[output_index(CFSTR("StillImage"))];
+	const struct hakios_camera_frame *f = (const void *)p->whole.frame[0];
+	struct made m;
+	bool begun = false, gone = false;
+
+	for (int tries = 0; tries < 100 && !begun && !gone; tries++) {
+		if (tries != 0) {
+			usleep(20000);
+		}
+		pthread_mutex_lock(&s->lock);
+		gone = !s->graph_running || out->handler == NULL || out->config == NULL;
+		begun = !gone && picture_begin(out, &m);
+		pthread_mutex_unlock(&s->lock);
+	}
+	if (begun) {
+		picture_photograph(&m, &p->isp, p->whole.frame, p->whole.frames, p->whole.dark, in_time);
+		picture_end(&m, p->metadata);
+	}
+	pthread_mutex_lock(&s->lock);
+	if (begun && s->graph_running && out->handler != NULL) {
+		picture_give(out, &m, f->time);
+		say("the photograph is given, of every pixel, %.0f ms after it was asked for (%llu so far)", (double)(camera_now_us() - p->asked_us) / 1000,
+		    (unsigned long long)++s->stills_given);
+	} else {
+		if (begun) {
+			CVPixelBufferRelease(m.pb);
+		}
+		s->stills_wanted += !gone && !begun;
+		say("the photograph is not given: %s", begun || gone ? "the graph has stopped" : "no buffer for it");
+	}
+	pthread_mutex_unlock(&s->lock);
+	if (p->metadata != NULL) {
+		CFRelease(p->metadata);
+	}
+}
+
+/* the width of the photographs the graph has room for (0: none) */
+static uint32_t
+still_wide(struct stream *s)
+{
+	struct output *out = &s->out[output_index(CFSTR("StillImage"))];
+	int64_t width = 0;
+
+	pthread_mutex_lock(&s->lock);
+	CFTypeRef pool = out->config != NULL && out->handler != NULL ? CFDictionaryGetValue(out->config, CFSTR("BufferPool")) : NULL;
+
+	if (pool != NULL && CFGetTypeID(pool) == CVPixelBufferPoolGetTypeID()) {
+		CFDictionaryRef of = CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool);
+		CFTypeRef w = of != NULL ? CFDictionaryGetValue(of, kCVPixelBufferWidthKey) : NULL;
+
+		if (w != NULL && CFGetTypeID(w) == CFNumberGetTypeID()) {
+			CFNumberGetValue(w, kCFNumberSInt64Type, &width);
+		}
+	}
+	pthread_mutex_unlock(&s->lock);
+	return width > 0 && width < 65536 ? (uint32_t)width : 0;
+}
+
+/*
+ * Is the photograph that is wanted to be made of every pixel? `failed': the sensors that did not give them. cam_whole=0: never (as
+ * before round 153); 2: also when there is hardly any light.
+ */
+static bool
+whole_now(struct stream *s, const struct hakios_camera_frame *f, uint32_t failed)
+{
+	const long asked = scion_boot_arg_number("cam_whole", 1);
+
+	return asked != 0 && f->whole == 1 && !s->recording && (failed >> (f->sensor & 31) & 1) == 0 &&
+	    (asked == 2 || f->gain <= WHOLE_GAIN * f->gain_unity) && still_wide(s) > f->width + f->width / 4;
 }
 
 /*
@@ -1833,6 +1981,7 @@ worker(void *context)
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u, want = s->camera->sensor, tele = 0, lenses = 0;
 	unsigned iris_frames = 0;
+	uint32_t whole_failed = 0;                      /* the sensors that were asked for every pixel, and it was not right */
 	bool switched = false, on_tele = false, tele_failed = false, own_failed = false, turned;
 
 	float lux = -1, cct = -1;
@@ -2123,16 +2272,51 @@ worker(void *context)
 		const bool photographs = w->photographs;
 
 		const bool wanted = __atomic_load_n(&s->stills_wanted, __ATOMIC_RELAXED) > 0;
-		const bool waits = bracket_goes(&bracket, &s->past, device, &isp, f, &st, s->graph_running && wanted && s->past.frames > 0);
+		const bool every = wanted && s->graph_running && !holds && whole_now(s, f, whole_failed);
+		const bool waits = !every && bracket_goes(&bracket, &s->past, device, &isp, f, &st, s->graph_running && wanted && s->past.frames > 0);
 
 		w->isp = isp;
 		w->f = f;
 		w->metadata = metadata;
 		w->picture = picture;
-		w->still = wanted && !waits;
+		w->still = wanted && !waits && !every;
+		if (w->still) {
+			photos_wait(&s->photos, 0);     /* (iOS knows them by their order) */
+		}
 		stage_give(&stage);
 		if (w->still) {
 			stage_wait(&stage);     /* (it is made of the frames before, too: nothing may change them) */
+		}
+		if (every) {
+			const uint64_t from = camera_now_us();
+			struct photo *p = calloc(1, sizeof(*p));
+
+			photos_wait(&s->photos, WHOLE_WAITING);
+			if (p != NULL && whole_take(device, f, raw, scion_boot_arg_number("cam_hdr", 1) != 0 && isp_dark(&isp, f, &st, &c) ? &c : NULL,
+			    frames_for(f), &p->whole)) {
+				const struct hakios_camera_frame *first = (const void *)p->whole.frame[0];
+
+				say("every pixel: %u frames of %ux%u%s in %.0f ms; the viewfinder's levels are %.2f times theirs, %.0f%% apart", p->whole.frames,
+				    first->width, first->height, p->whole.dark != NULL ? " and a darker one" : "", (double)(camera_now_us() - from) / 1000,
+				    p->whole.level, p->whole.apart * 100);
+				p->isp = isp;
+				p->isp.tuning = NULL;           /* (this thread's, which another sensor's takes the place of) */
+				p->isp.digital *= p->whole.level > 1 ? p->whole.level : 1;
+				p->isp.zoom = still_zoom(isp.zoom, s->zoom);
+				p->metadata = frame_metadata(&isp, first, &st, s, &af, af_command);
+				p->asked_us = from;
+				pthread_mutex_lock(&s->lock);
+				s->stills_wanted -= s->stills_wanted != 0;
+				pthread_mutex_unlock(&s->lock);
+				photos_give(&s->photos, p);
+				stage_wait(&stage);
+				past_drop(&s->past);            /* (from before that: too long ago to be of the next one) */
+			} else {
+				say("camera %u does not give every pixel (%s; the levels %.2f, %.0f%% apart): photographs of the viewfinder's frames", f->sensor,
+				    p == NULL ? "no memory" : p->whole.why, p != NULL ? p->whole.level : 0, p != NULL ? p->whole.apart * 100 : 0);
+				whole_failed |= 1u << (f->sensor & 31);
+				free(p);
+			}
 		}
 		us_frames++;
 		if (s->frames == 1 || s->frames % 300 == 0) {
@@ -2172,6 +2356,7 @@ worker(void *context)
 		}
 	}
 	stage_end(&stage);
+	photos_end(&s->photos);
 	free(w);
 	free(other);
 	free(buffer);
@@ -2259,6 +2444,11 @@ stream_stop(CMBaseObjectRef o)
 	struct stream *s = stream_of(o);
 
 	hakios_camera_trace_callers("stream: Stop", s->camera->name);
+	/* a photograph that was taken is given before the graph is told that there are no more pictures; not for ever */
+	for (int i = 0; i < 400 && s->running && s->graph_running && (photos_left(&s->photos) != 0 || (i < 60 &&
+	    __atomic_load_n(&s->stills_wanted, __ATOMIC_RELAXED) != 0)); i++) {
+		usleep(10000);
+	}
 	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
 	    (unsigned long long)s->out[0].delivered);
 	pthread_mutex_lock(&s->lock);
@@ -2411,6 +2601,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	memset(s, 0, sizeof(*s));
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->metadata_lock, NULL);
+	photos_begin(&s->photos, photo_make, s);
 	s->torch = -1;
 	s->min_fps = 2;
 	s->zoom = 1;
