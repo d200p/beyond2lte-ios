@@ -40,11 +40,11 @@ tested on a computer only, and is listed on its own below.
 | Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147. In build 148 the wide camera's had a zigzag over them, and one asked for just before another lens was chosen was lost: build 149 is about both. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 150, on the phone, not tried by its owner yet:**
+**In build 150, on the phone, not all of it tried by its owner yet:**
 
 | | What is new |
 | --- | --- |
-| Sound | It stays: since build 146 the speakers went silent a minute after the start. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). |
+| Sound | It stays, as its owner heard: since build 146 the speakers went silent a minute after the start. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). |
 | Speed | The headphone jack no longer looks at itself fifteen times a second, screen dark or not: since build 145 that took a third of a processor, ahead of every app. |
 
 **In build 149, on the phone, not all of it tried by its owner yet:**
