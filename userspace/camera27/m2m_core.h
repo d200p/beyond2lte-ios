@@ -2,7 +2,7 @@
 /* B2L: from Scion hackios-xnu-kernel drivers/media/m2m/hakios.m2m_core.h (MIT-0). */
 /* S10 port: this copy from malthiscode/ios-b1lte (branch ios-27 at 8063f4d, drivers/media/b2l_m2m_core.h), where it is a
  * kernel service's; here camera_transfer.c calls it in cameracaptured. Changed: part and parts (a transfer done by more
- * than one thread, the same bytes). */
+ * than one thread, the same bytes), and m2m_quick.h for the commonest transfer (the same bytes too). */
 /*
  * The S9's memory-to-memory scaler and colour-space converter, the part that touches pixels: plain C over two images in
  * memory, no kernel (a codec: tools/arch-layers.conf). The kernel service that iOS's IOSurfaceAccelerator opens
@@ -490,6 +490,11 @@ m2m_run_plane_box(const struct m2m_job *j, int chroma, const struct m2m_geom *g,
 	return 1;
 }
 
+#ifndef M2M_PLAIN
+#define M2M_PLAIN 0             /* the test: 1 for the plain sums */
+#endif
+#include "m2m_quick.h"          /* S10 port, round 151 */
+
 /*
  * One plane. chroma: the plane's samples are at half the luma rate both ways, sited at luma (2j + 0.5, 2k + 1); the
  * plane index of a luma position (x, y) is ((x - 0.5) / 2, (y - 1) / 2); for luma it is (x - 0.5, y - 0.5).
@@ -543,6 +548,9 @@ m2m_run_plane(const struct m2m_job *j, int chroma, const struct m2m_range *sr, c
 
 	unsigned n = g.nx * g.ny;
 	if (n == 1 && !(j->options & M2M_OPT_NEAREST)) {
+		if (identity && sr->bits == 8 && !M2M_PLAIN && m2m_run_plane_quick(j, chroma, &g, i0, i1, k0, k1)) {
+			return;         /* S10 port, round 151: the same bytes, sooner */
+		}
 		m2m_run_plane_bilinear(j, chroma, &g, sr, dr, identity, i0, i1, k0, k1);
 		return;
 	}

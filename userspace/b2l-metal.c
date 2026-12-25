@@ -199,6 +199,9 @@ trace_wanted(void)
 	return wanted > 0;
 }
 
+/* Round 151: what went well is among those traces too; what is refused or fails is always said. */
+#define trace(...) do { if (trace_wanted()) { say(__VA_ARGS__); } } while (0)
+
 static int
 metal_level(void)
 {
@@ -828,66 +831,6 @@ dealloc_with(id self, void (*release)(void *))
 static const struct b2l_mtl_api *mtl;
 static struct b2l_mtl_device *mdev;
 
-/*
- * Boot 100: the status bar's clock still glitched. The kernel kept no use
- * counts (IOSurfaceIncrementUseCount did nothing), so every surface looked
- * free to the process drawing it, and Core Animation may draw into a buffer
- * backboardd still shows. The kernel counts them now; this probe says how
- * iOS's library answers "in use" (its first instructions, and its answers
- * around one increment), once in each process that opens the device.
- */
-static void
-surface_use_probe(void)
-{
-	static const char *const names[] = { "IOSurfaceIsInUse", "IOSurfaceGetUseCount", "IOSurfaceIncrementUseCount" };
-	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-		const void *f = dlsym(RTLD_DEFAULT, names[i]);
-		if (f == NULL) {
-			say("surface probe: %s not found", names[i]);
-			continue;
-		}
-#if __has_feature(ptrauth_calls)
-		f = __builtin_ptrauth_strip(f, 0);
-#endif
-		const uint32_t *code = f;
-		char line[24 * 9 + 1];
-		size_t at = 0;
-		for (unsigned k = 0; k < 24; k++) {
-			at += (size_t)snprintf(line + at, sizeof(line) - at, "%08x ", code[k]);
-		}
-		say("surface probe: %s at %p: %s", names[i], f, line);
-	}
-	int width = 16, height = 16, bpe = 4, format = 0x42475241;      /* 'BGRA' */
-	CFNumberRef w = CFNumberCreate(NULL, kCFNumberSInt32Type, &width);
-	CFNumberRef h = CFNumberCreate(NULL, kCFNumberSInt32Type, &height);
-	CFNumberRef b = CFNumberCreate(NULL, kCFNumberSInt32Type, &bpe);
-	CFNumberRef f = CFNumberCreate(NULL, kCFNumberSInt32Type, &format);
-	const void *keys[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat };
-	const void *values[] = { w, h, b, f };
-	CFDictionaryRef d = CFDictionaryCreate(NULL, keys, values, 4, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	IOSurfaceRef surface = d != NULL ? IOSurfaceCreate(d) : NULL;
-	if (surface != NULL) {
-		const int in0 = IOSurfaceIsInUse(surface), n0 = IOSurfaceGetUseCount(surface);
-		IOSurfaceIncrementUseCount(surface);
-		const int in1 = IOSurfaceIsInUse(surface), n1 = IOSurfaceGetUseCount(surface);
-		IOSurfaceDecrementUseCount(surface);
-		const int in2 = IOSurfaceIsInUse(surface), n2 = IOSurfaceGetUseCount(surface);
-		say("surface probe: surface %u: in use %d (count %d); after +1: %d (%d); after -1: %d (%d)",
-		    IOSurfaceGetID(surface), in0, n0, in1, n1, in2, n2);
-		CFRelease(surface);
-	} else {
-		say("surface probe: no test surface");
-	}
-	if (d != NULL) {
-		CFRelease(d);
-	}
-	CFRelease(w);
-	CFRelease(h);
-	CFRelease(b);
-	CFRelease(f);
-}
-
 /* Round 104: one word of the boot arguments, "name=value" (name with '='). */
 static bool
 boot_arg_word(const char *name, char *out, size_t size)
@@ -945,9 +888,10 @@ mesa_open(void)
 	}
 	char why[160] = "";
 	mdev = mtl->device_open(why, sizeof(why));
-	say("libb2l-mesa %s in %llu ms", mdev != NULL ? "opened, Panfrost device ready" : why,
-	    (unsigned long long)((now_us() - t0) / 1000));
-	surface_use_probe();
+	const uint64_t took = (now_us() - t0) / 1000;
+	if (mdev == NULL || took >= 1000 || trace_wanted()) {
+		say("libb2l-mesa %s in %llu ms", mdev != NULL ? "opened, Panfrost device ready" : why, (unsigned long long)took);
+	}
 #else
 	say("built without the Mesa library: the device has no GPU objects");
 #endif
@@ -1082,7 +1026,7 @@ device_new_buffer_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, u
 		return nil;
 	}
 	const bool shared = mtl->version >= 5, lazy = mtl->version >= 6 && bytes != NULL;
-	if (first_time(_cmd)) {
+	if (trace_wanted() && first_time(_cmd)) {
 		say("newBufferWithBytesNoCopy: %s", lazy ? "the caller's memory is the contents; a GPU copy only when the "
 		    "GPU uses it as a buffer" : shared ? "the caller's memory is the contents; the GPU copy follows it "
 		    "at each command buffer" : "copied, not shared (libb2l-mesa older than API version 5)");
@@ -2084,7 +2028,7 @@ library_wrap(struct b2l_mtl_library *ml, const char *where, uint64_t t0)
 		return nil;
 	}
 	s->ml = ml;
-	say("library %s: %u functions in %llu ms", where, mtl->library_count(ml),
+	trace("library %s: %u functions in %llu ms", where, mtl->library_count(ml),
 	    (unsigned long long)((now_us() - t0) / 1000));
 	return make_object(gLibraryClass, s);
 }
@@ -2375,7 +2319,7 @@ library_function(id self, id name, id values, id *error)
 			say("function %s constants %u-%u:%s", text, first, count - 1, list);
 		}
 	} else if (strstr(why, "not this function") != NULL) {
-		say("function %s (%u constants given): %s", text, count, why);
+		trace("function %s (%u constants given): %s", text, count, why);
 	}
 	free(names);
 	struct function_state *f = mf != NULL ? calloc(1, sizeof(*f)) : NULL;
@@ -2623,7 +2567,7 @@ device_new_render_pipeline_options(id self, SEL _cmd, id d, unsigned long option
 	for (unsigned i = 1; i < B2L_MTL_MAX_COLORS; i++) {
 		more_colours += desc.color[i].pixel_format != 0;
 	}
-	if (more_colours != 0 && __atomic_fetch_add(&described_more, 1, __ATOMIC_RELAXED) < 8) {
+	if (more_colours != 0 && trace_wanted() && __atomic_fetch_add(&described_more, 1, __ATOMIC_RELAXED) < 8) {
 		for (unsigned i = 1; i < B2L_MTL_MAX_COLORS; i++) {
 			const struct b2l_mtl_color_desc *c = &desc.color[i];
 			if (c->pixel_format != 0) {
@@ -2636,7 +2580,7 @@ device_new_render_pipeline_options(id self, SEL _cmd, id d, unsigned long option
 	/* S10 port: what each pipeline writes (boot 71: Core Animation's left
 	 * the target zero); the first 24 of a process. */
 	static unsigned described;
-	if (__atomic_fetch_add(&described, 1, __ATOMIC_RELAXED) < 8) {
+	if (trace_wanted() && __atomic_fetch_add(&described, 1, __ATOMIC_RELAXED) < 8) {
 		const struct b2l_mtl_color_desc *c0 = &desc.color[0];
 		say("pipeline %s: colour 0 format %u blend %d (rgb %u: %u,%u; alpha %u: %u,%u) write mask 0x%x; "
 		    "depth %u stencil %u samples %u", s->names, c0->pixel_format, c0->blend, c0->rgb_op, c0->src_rgb,
@@ -3659,13 +3603,15 @@ cmdbuf_finish(id self, struct cmdbuf_state *s, int result, uint64_t gpu_us, cons
 		/* S10 port: labelled buffers too (the test labels markers around
 		 * CARenderer's frame; Core Animation may label its own). */
 		static unsigned labelled_logs;
-		id label = n > 8 ? msg(self, "label") : nil;
-		if (n <= 8) {
-			say("command buffer %lu: done in %llu us", n, (unsigned long long)gpu_us);
-		} else if (label != nil && __atomic_fetch_add(&labelled_logs, 1, __ATOMIC_RELAXED) < 32) {
-			char text[64] = "";
-			CFStringGetCString((CFStringRef)label, text, sizeof(text), kCFStringEncodingUTF8);
-			say("command buffer %lu \"%s\": done in %llu us", n, text, (unsigned long long)gpu_us);
+		if (trace_wanted()) {
+			id label = n > 8 ? msg(self, "label") : nil;
+			if (n <= 8) {
+				say("command buffer %lu: done in %llu us", n, (unsigned long long)gpu_us);
+			} else if (label != nil && __atomic_fetch_add(&labelled_logs, 1, __ATOMIC_RELAXED) < 32) {
+				char text[64] = "";
+				CFStringGetCString((CFStringRef)label, text, sizeof(text), kCFStringEncodingUTF8);
+				say("command buffer %lu \"%s\": done in %llu us", n, text, (unsigned long long)gpu_us);
+			}
 		}
 	}
 	if (n % 600 == 0) {
@@ -5985,7 +5931,9 @@ device_init(id self, SEL _cmd, unsigned port)
 	self = ((super0_t)objc_msgSendSuper)(&sup, S("init"));
 	gPort = port;
 	gDevice = self;
-	say("device for accelerator port %u: %s", port, self != nil ? "made" : "_MTLDevice's init gave nil");
+	if (self == nil || trace_wanted()) {
+		say("device for accelerator port %u: %s", port, self != nil ? "made" : "_MTLDevice's init gave nil");
+	}
 	if (self != nil) {
 		mesa_open();
 		plain_layer_formats();
@@ -6115,7 +6063,7 @@ device_supports_family(id self, SEL _cmd, long family)
 	static _Atomic unsigned told;
 	if (!yes && told < 8) {
 		told++;
-		say("supportsFamily:%ld: no", family);
+		trace("supportsFamily:%ld: no", family);
 	}
 	return yes;
 }
@@ -6188,7 +6136,9 @@ device_new_queue(id self, SEL _cmd)
 		return nil;
 	}
 	id queue = ((send0_t)objc_msgSend)(((send0_t)objc_msgSend)((id)gQueueClass, S("alloc")), S("init"));
-	say("newCommandQueue: %s", queue != nil ? "made" : "_MTLCommandQueue's init gave nil");
+	if (queue == nil || trace_wanted()) {
+		say("newCommandQueue: %s", queue != nil ? "made" : "_MTLCommandQueue's init gave nil");
+	}
 	return queue;
 }
 
@@ -6888,7 +6838,7 @@ b2l_metal_load(void)
 {
 	int level = metal_level();
 	if (!shown_to_this_process(level)) {
-		say("not shown the device (b2l_metal=%d: 1 the B2L_MTL_TEST process, 2 also backboardd, 3 everyone)", level);
+		trace("not shown the device (b2l_metal=%d: 1 the B2L_MTL_TEST process, 2 also backboardd, 3 everyone)", level);
 		return;
 	}
 	gDeviceBase = objc_getClass("_MTLDevice");
@@ -6928,5 +6878,5 @@ b2l_metal_load(void)
 	register_object_classes(cls);
 	objc_registerClassPair(cls);
 	register_queue_class();
-	say("B2LMetalDevice registered on _MTLDevice (b2l_metal=%d), %u protocols", level, gProtocolCount);
+	trace("B2LMetalDevice registered on _MTLDevice (b2l_metal=%d), %u protocols", level, gProtocolCount);
 }

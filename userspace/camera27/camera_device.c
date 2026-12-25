@@ -1303,7 +1303,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	CVPixelBufferLockBaseAddress(draw, 0);
 
 	uint32_t drawn = draw == pb ? pf : PF_420F;
-	struct render_job job = { isp, f, raw, draw, drawn, width, height, 32, strcmp(out->name, "StillImage") == 0 && drawn != PF_BGRA };
+	/* (16 pieces: each works out some rows around its own as well, and with 32 of them that was a quarter of the work) */
+	struct render_job job = { isp, f, raw, draw, drawn, width, height, 16, strcmp(out->name, "StillImage") == 0 && drawn != PF_BGRA };
 
 	struct isp made;
 	struct isp_merged *merged = NULL;

@@ -107,6 +107,8 @@ static double plain_at(double fx, double fy, int W, int H, int c) {
 }
 
 static int worst_y, worst_c;
+static uint32_t all_bytes = 2166136261u;                         /* what every picture was, for one way beside the other */
+static void sum_up(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; i++) all_bytes = (all_bytes ^ p[i]) * 16777619u; }
 static void compare(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint32_t w, uint32_t h, bool video) {
  const size_t ys = w + 13, cs = w + 1 + 9; const uint32_t ch = (h + 1) / 2;
  uint8_t *y = malloc(ys * h + 32), *c = malloc(cs * ch + 32), *y2 = malloc(ys * h + 32), *c2 = malloc(cs * ch + 32);
@@ -116,6 +118,7 @@ static void compare(const struct isp *isp, const struct hakios_camera_frame *f, 
  crop(isp, f, w, h, &x0, &y0, &cw, &chh);
  assert(cw < w && chh < h);                                       /* what this is about: a picture larger than its cells */
  isp_render_nv12(isp, f, raw, y, ys, c, cs, w, h, 0, h, video);
+ sum_up(y, ys * h); sum_up(c, cs * ch);
  /* in 32 pieces, as camera_device.c cuts it: the same bytes */
  piece = ((h / 32) + 2) & ~1u;
  for (uint32_t at = 0; at < h; at += piece) isp_render_nv12(isp, f, raw, y2, ys, c2, cs, w, h, at, at + piece, video);
@@ -200,6 +203,7 @@ static void detail_checks(void) {
   isp_init(&isp); isp.wb[0] = 1.9f; isp.wb[2] = 1.6f; isp.zoom = k < 2 ? 1 : k < 4 ? 1.7f : 9; isp.turned = false;
   memset(y, 0xEE, sizeof y); memset(y2, 0xEE, sizeof y2);
   isp_render_nv12(&isp, &f, raw, y, YS, u, YS, PW, PH, 0, PH, video);
+  sum_up(y, sizeof y);
   for (uint32_t at = 0; at < PH; at += piece) isp_render_nv12(&isp, &f, raw, y2, YS, u2, YS, PW, PH, at, at + piece, video);
   assert(!memcmp(y, y2, sizeof y));
   isp.turned = true; isp_render_nv12(&isp, &f, raw, y3, YS, u2, YS, PW, PH, 0, PH, video);
@@ -246,17 +250,54 @@ int main(void) {
  assert(!render_nv12_magnified(&isp, &f, raw, y, 200, c, 200, 200, 150, 0, 150, false));
  int v[4], w[4]; cell(raw, &f, 5, v); f.black = 60; cell(raw, &f, 5, w); assert(w[0] == v[0] + 4 && w[3] == v[3] + 4);
  free(raw); free(y); free(c);
+ printf("all the bytes: %08x\n", (unsigned)all_bytes);
  puts("camera picture tests passed");
  return 0;
 }
 '''
+# The phone's processor picks bytes by a list and sums eight products in one step; these are the few steps of it that the picture
+# uses, one number at a time, so that the way the phone goes is tried on a computer that has none of them.
+NEON = r"""#pragma once
+#include <stdint.h>
+typedef struct { uint8_t v[16]; } uint8x16_t; typedef struct { uint8_t v[8]; } uint8x8_t;
+typedef struct { uint16_t v[8]; } uint16x8_t; typedef struct { uint16_t v[4]; } uint16x4_t; typedef struct { uint32_t v[4]; } uint32x4_t;
+typedef struct { uint8x16_t val[2]; } uint8x16x2_t; typedef struct { uint8x8_t val[2]; } uint8x8x2_t;
+#define EACH(n) for (int i = 0; i < (n); i++)
+static inline uint8x16_t vld1q_u8(const uint8_t *p) { uint8x16_t r; EACH(16) r.v[i] = p[i]; return r; }
+static inline uint16x8_t vld1q_u16(const uint16_t *p) { uint16x8_t r; EACH(8) r.v[i] = p[i]; return r; }
+static inline void vst1_u8(uint8_t *p, uint8x8_t a) { EACH(8) p[i] = a.v[i]; }
+static inline void vst2_u8(uint8_t *p, uint8x8x2_t a) { EACH(8) { p[2 * i] = a.val[0].v[i]; p[2 * i + 1] = a.val[1].v[i]; } }
+static inline uint8x16_t vqtbl2q_u8(uint8x16x2_t t, uint8x16_t at) { uint8x16_t r; EACH(16) r.v[i] = at.v[i] < 32 ? t.val[at.v[i] >> 4].v[at.v[i] & 15] : 0; return r; }
+static inline uint16x8_t vreinterpretq_u16_u8(uint8x16_t a) { uint16x8_t r; EACH(8) r.v[i] = (uint16_t)(a.v[2 * i] | a.v[2 * i + 1] << 8); return r; }
+static inline uint16x8_t vdupq_n_u16(uint16_t a) { uint16x8_t r; EACH(8) r.v[i] = a; return r; }
+static inline uint32x4_t vdupq_n_u32(uint32_t a) { uint32x4_t r; EACH(4) r.v[i] = a; return r; }
+static inline uint16x8_t vsubq_u16(uint16x8_t a, uint16x8_t b) { EACH(8) a.v[i] = (uint16_t)(a.v[i] - b.v[i]); return a; }
+static inline uint16x4_t vget_low_u16(uint16x8_t a) { uint16x4_t r; EACH(4) r.v[i] = a.v[i]; return r; }
+static inline uint16x4_t vget_high_u16(uint16x8_t a) { uint16x4_t r; EACH(4) r.v[i] = a.v[4 + i]; return r; }
+static inline uint32x4_t vmull_u16(uint16x4_t a, uint16x4_t b) { uint32x4_t r; EACH(4) r.v[i] = (uint32_t)a.v[i] * b.v[i]; return r; }
+static inline uint32x4_t vmlal_u16(uint32x4_t s, uint16x4_t a, uint16x4_t b) { EACH(4) s.v[i] += (uint32_t)a.v[i] * b.v[i]; return s; }
+static inline uint16x4_t vrshrn_n_u32(uint32x4_t a, int n) { uint16x4_t r; EACH(4) r.v[i] = (uint16_t)(((uint64_t)a.v[i] + (1u << (n - 1))) >> n); return r; }
+static inline uint32x4_t vrshrq_n_u32(uint32x4_t a, int n) { EACH(4) a.v[i] = (uint32_t)(((uint64_t)a.v[i] + (1u << (n - 1))) >> n); return a; }
+static inline uint16x4_t vmovn_u32(uint32x4_t a) { uint16x4_t r; EACH(4) r.v[i] = (uint16_t)a.v[i]; return r; }
+static inline uint8x8_t vmovn_u16(uint16x8_t a) { uint8x8_t r; EACH(8) r.v[i] = (uint8_t)a.v[i]; return r; }
+static inline uint16x8_t vcombine_u16(uint16x4_t a, uint16x4_t b) { uint16x8_t r; EACH(4) { r.v[i] = a.v[i]; r.v[4 + i] = b.v[i]; } return r; }
+#undef EACH
+"""
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         for name, text in FAKES.items():
             (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
             (tmp / "fake" / name).write_text(text)
+        (tmp / "neon").mkdir()
+        (tmp / "neon/arm_neon.h").write_text(NEON)
         (tmp / "t.c").write_text(TEST)
-        subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
-                        "-I", str(ROOT / "userspace/camera27"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
-        subprocess.run([str(tmp / "t")], check=True)
+        out = []
+        for more in ([], ["-D__ARM_NEON=1", "-I", str(tmp / "neon")]):
+            subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-macro-redefined",
+                            *more, "-I", str(tmp / "fake"), "-I", str(ROOT / "userspace/camera27"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+            out.append(subprocess.run([str(tmp / "t")], check=True, capture_output=True, text=True).stdout)
+        print(out[0], end="")
+        assert out[0] == out[1], out[1]
+        print("the same with the phone's own steps")

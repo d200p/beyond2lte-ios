@@ -12,6 +12,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include "camera_isp.h"
 #include "camera_sensors.h"
 
@@ -212,17 +215,17 @@ isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0,
 	return mean > 0 ? (float)(steps / n / (mean * mean)) : 0;
 }
 
-static inline void lsc_at(const struct isp *isp, float u, float v, float g[3]);
-
 void
 isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s)
 {
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 };
-	float gains[3] = { 1, 1, 1 };
+	const bool lens = isp != NULL && isp->lsc.on;
+	float shade[3][LSC_W + 1];
 	int r, b;
 	uint32_t from_x = 0, from_y = 0, to_x = 0, to_y = 0;    /* AE's window in cells, when it is a small one */
 	double spot = 0;
+	const float per_cell = cells_w > 1 ? (float)(LSC_W - 1) / (float)(cells_w - 1) : 0;
 
 	memset(s, 0, sizeof(*s));
 	cell_places(f->bayer, &r, &b);
@@ -234,8 +237,18 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	}
 	for (uint32_t cy = 0; cy < cells_h; cy += 4) {
 		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
-		float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0;
 
+		if (lens) {             /* the lens's gains at this row, for each of its columns (lsc_at()'s sums, half of them done here) */
+			const float gy = (cells_h > 1 ? (float)cy / (cells_h - 1) : 0) * (LSC_H - 1);
+			const int y0 = gy >= LSC_H - 1 ? LSC_H - 2 : (int)gy;
+
+			for (int c = 0; c < 3; c++) {
+				for (int i = 0; i < LSC_W; i++) {
+					shade[c][i] = isp->lsc.gain[c][y0][i] + (isp->lsc.gain[c][y0 + 1][i] - isp->lsc.gain[c][y0][i]) * (gy - (float)y0);
+				}
+				shade[c][LSC_W] = shade[c][LSC_W - 1];
+			}
+		}
 		for (uint32_t cx = 0; cx < cells_w; cx += 4) {
 			int v[4], g = 0, top_v = 0;
 
@@ -264,11 +277,14 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 				 * As the picture will have it: the lens shading raises the corners several times, and
 				 * the light there counts for that much more than in the frame as it comes.
 				 */
-				if (isp != NULL && isp->lsc.on) {
-					lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
-					cr *= gains[0];
-					cg *= gains[1];
-					cb *= gains[2];
+				if (lens) {
+					const float gx = (float)cx * per_cell;
+					const int x0 = (int)gx;
+					const float fx = gx - (float)x0;
+
+					cr *= shade[0][x0] + (shade[0][x0 + 1] - shade[0][x0]) * fx;
+					cg *= shade[1][x0] + (shade[1][x0 + 1] - shade[1][x0]) * fx;
+					cb *= shade[2][x0] + (shade[2][x0 + 1] - shade[2][x0]) * fx;
 				}
 				/*
 				 * Each cell's colour, not its light: summed, a lamp or a screen in the picture -- tens of
@@ -935,20 +951,59 @@ between_two(float at0, float at1, uint32_t cells, uint16_t weight[3])
 	return c0;
 }
 
-/* n cells of the row cy, from the cell cx: red, the greens' mean and blue, above black. l: room for two lines of n * 2 + 8 */
+typedef uint8_t isp_bytes __attribute__((vector_size(16)));
+typedef uint16_t isp_halves __attribute__((vector_size(16)));
+
+/* two of the sensor's groups of five bytes (four pixels each: their high eight bits, then all the low twos) as eight numbers */
+static inline void
+unpack_eight(const uint8_t *p, uint16_t black, int16_t *o)
+{
+	const isp_halves places = { 0, 2, 4, 6, 0, 2, 4, 6 };
+	const isp_bytes none = { 0 };
+	isp_bytes x;
+
+	memcpy(&x, p, sizeof(x));
+	const isp_halves high = (isp_halves)__builtin_shufflevector(x, none, 0, 16, 1, 16, 2, 16, 3, 16, 5, 16, 6, 16, 7, 16, 8, 16);
+	const isp_halves low = (isp_halves)__builtin_shufflevector(x, none, 4, 16, 4, 16, 4, 16, 4, 16, 9, 16, 9, 16, 9, 16, 9, 16);
+	const isp_halves v = (high << 2 | (low >> places & 3)) - black;
+
+	memcpy(o, &v, sizeof(v));
+}
+
+/* a row of cells as planes: red, blue, the green of its upper row and of its lower one, and the two together. PLACE is red's in the
+ * cell, blue's is across from it (a constant: one loop for each) */
+static inline __attribute__((always_inline)) void
+unpack_planes(const int16_t *restrict top, const int16_t *restrict under, int place, uint32_t n, int16_t *restrict red, int16_t *restrict green,
+    int16_t *restrict blue, int16_t *restrict upper, int16_t *restrict lower)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		const int16_t a = top[2 * i], b = top[2 * i + 1], c = under[2 * i], d = under[2 * i + 1];
+
+		red[i] = place == 0 ? a : place == 1 ? b : place == 2 ? c : d;
+		blue[i] = place == 0 ? d : place == 1 ? c : place == 2 ? b : a;
+		upper[i] = place == 0 || place == 3 ? b : a;
+		lower[i] = place == 0 || place == 3 ? c : d;
+		green[i] = (int16_t)(upper[i] + lower[i]);
+	}
+}
+
+/* n cells of the row cy, from the cell cx: red, twice the greens' mean and blue, above black. l: room for two lines of n * 2 + 8 */
 static void
 unpack_cells(const struct hakios_camera_frame *f, const uint8_t *raw, uint32_t cy, uint32_t cx, uint32_t n, int r, int b, int16_t *l[2],
-    float *red, float *green, float *blue)
+    int16_t *red, int16_t *green, int16_t *blue, int16_t *upper, int16_t *lower)
 {
 	const uint32_t first = cx / 2, groups = (cx + n + 1) / 2 - first;
 	const int16_t black = (int16_t)f->black;
-	const int g0 = r == 0 || b == 0 ? 1 : 0, g1 = 3 - g0;           /* the greens are the other diagonal */
 
 	for (int k = 0; k < 2; k++) {
 		const uint8_t *p = raw + ((size_t)cy * 2 + (size_t)k) * f->stride + (size_t)first * 5;
 		int16_t *o = l[k];
+		uint32_t i = 0;
 
-		for (uint32_t i = 0; i < groups; i++, p += 5, o += 4) {
+		for (; groups - i >= 4; i += 2, p += 10, o += 8) {      /* (sixteen bytes are read for ten) */
+			unpack_eight(p, (uint16_t)black, o);
+		}
+		for (; i < groups; i++, p += 5, o += 4) {
 			const int low = p[4];
 
 			o[0] = (int16_t)((p[0] << 2 | (low & 3)) - black);
@@ -958,13 +1013,86 @@ unpack_cells(const struct hakios_camera_frame *f, const uint8_t *raw, uint32_t c
 		}
 	}
 	const uint32_t off = (cx & 1) * 2;
-	const int16_t *pr = l[r >> 1] + off + (r & 1), *pb = l[b >> 1] + off + (b & 1), *pg = l[g0 >> 1] + off + (g0 & 1),
-	    *ph = l[g1 >> 1] + off + (g1 & 1);
+	const int16_t *top = l[0] + off, *under = l[1] + off;
 
-	for (uint32_t i = 0; i < n; i++) {
-		red[i] = pr[2 * i];
-		green[i] = (float)(pg[2 * i] + ph[2 * i]) * 0.5f;
-		blue[i] = pb[2 * i];
+	(void)b;                /* (3 - r in all four of the sensors' orders) */
+	switch (r) {
+	case 0: unpack_planes(top, under, 0, n, red, green, blue, upper, lower); break;
+	case 1: unpack_planes(top, under, 1, n, red, green, blue, upper, lower); break;
+	case 2: unpack_planes(top, under, 2, n, red, green, blue, upper, lower); break;
+	default: unpack_planes(top, under, 3, n, red, green, blue, upper, lower); break;
+	}
+}
+
+/*
+ * Round 151: a row of the picture out of a row of cells or of sensor's pixels, whose columns lie between two of them. Which two
+ * is the same for every row, so it is worked out once: for eight of the picture's columns the first number they need, the
+ * places of theirs after it, and the weights. The processor picks sixteen bytes out of thirty-two by such a list in one step;
+ * looked up one by one this was half of a row's time.
+ */
+struct gather {
+	uint32_t first;                 /* of the sixteen numbers these eight are among; ~0u: they lie wider apart, one by one */
+	uint8_t  place[2][16];
+	uint16_t weight[8];
+};
+
+#define GATHER_ROOM     16u             /* numbers read past the last one that is needed */
+
+static void
+gather_make(const uint32_t *col, const uint16_t *weight, uint32_t width, struct gather *g)
+{
+	for (uint32_t x = 0; x + 8 <= width; x += 8, g++) {
+		uint32_t least = col[x], most = col[x];
+
+		for (uint32_t i = 1; i < 8; i++) {
+			least = col[x + i] < least ? col[x + i] : least;
+			most = col[x + i] > most ? col[x + i] : most;
+		}
+		g->first = most + 1 - least < 16 ? least : ~0u;
+		for (uint32_t i = 0; i < 8; i++) {
+			const uint8_t at = (uint8_t)(2 * (col[x + i] - least));
+
+			g->place[0][2 * i] = at;
+			g->place[0][2 * i + 1] = (uint8_t)(at + 1);
+			g->place[1][2 * i] = (uint8_t)(at + 2);
+			g->place[1][2 * i + 1] = (uint8_t)(at + 3);
+			g->weight[i] = weight[x + i];
+		}
+	}
+}
+
+/* from: the row, in 1/256ths of a step */
+static void
+gather_row(const uint16_t *from, const struct gather *g, const uint32_t *col, const uint16_t *weight, uint32_t width, uint8_t *restrict out)
+{
+	uint32_t x = 0;
+
+#if defined(__ARM_NEON)
+	for (; x + 8 <= width; x += 8, g++) {
+		if (g->first == ~0u) {
+			for (uint32_t i = x; i < x + 8; i++) {
+				const uint16_t *m = from + col[i];
+
+				out[i] = (uint8_t)((m[0] * (256u - weight[i]) + m[1] * (uint32_t)weight[i] + 32768) >> 16);
+			}
+			continue;
+		}
+		const uint8x16x2_t all = { { vld1q_u8((const uint8_t *)(from + g->first)), vld1q_u8((const uint8_t *)(from + g->first + 8)) } };
+		const uint16x8_t one = vreinterpretq_u16_u8(vqtbl2q_u8(all, vld1q_u8(g->place[0])));
+		const uint16x8_t two = vreinterpretq_u16_u8(vqtbl2q_u8(all, vld1q_u8(g->place[1])));
+		const uint16x8_t b = vld1q_u16(g->weight), a = vsubq_u16(vdupq_n_u16(256), b);
+		const uint32x4_t low = vmlal_u16(vmull_u16(vget_low_u16(one), vget_low_u16(a)), vget_low_u16(two), vget_low_u16(b));
+		const uint32x4_t high = vmlal_u16(vmull_u16(vget_high_u16(one), vget_high_u16(a)), vget_high_u16(two), vget_high_u16(b));
+
+		vst1_u8(out + x, vmovn_u16(vcombine_u16(vrshrn_n_u32(low, 16), vrshrn_n_u32(high, 16))));
+	}
+#else
+	(void)g;
+#endif
+	for (; x < width; x++) {
+		const uint16_t *m = from + col[x];
+
+		out[x] = (uint8_t)((m[0] * (256u - weight[x]) + m[1] * (uint32_t)weight[x] + 32768) >> 16);
 	}
 }
 
@@ -999,37 +1127,44 @@ less_noise(int16_t d, int16_t noise)
 }
 
 /*
- * A row of the sensor, 2 * n pixels from a cell's first: own, and the rows above and below it (the same colours in both), each with
- * the pixel before and after; green_first: its even pixels are green ones. near, far: twice the greens of this row of cells and of
- * the one on this row's side, each with a cell before and after. room: for n + 2. `edges`: 1 the first pixel, 2 the last one, has
- * no neighbour. (Everything in 16 bits, eight at a time: twice a green is at most 2 * 1023, and 16 of those are added.)
+ * A row of the sensor, 2 * n pixels from a cell's first, by its green ones: own, and those of the rows above and below it, which
+ * are where this row has none. Each with one before and one after. green_first: its even pixels are the green ones. near, far:
+ * twice the greens of this row of cells and of the one on this row's side, each with a cell before and after. room: for n + 2.
+ * `edges`: 1 the first pixel, 2 the last one, has no neighbour. (Everything in 16 bits, eight at a time: twice a green is at most
+ * 2 * 1023, and 16 of those are added.)
  */
-static void
-detail_row(const int16_t *restrict above, const int16_t *restrict own, const int16_t *restrict below, bool green_first,
-    const int16_t *restrict near, const int16_t *restrict far, uint32_t n, int16_t noise, int edges, int16_t *restrict room,
-    int16_t *restrict out)
+static inline __attribute__((always_inline)) void
+detail_pairs(const int16_t *restrict above, const int16_t *restrict own, const int16_t *restrict below, const bool green_first,
+    const int16_t *restrict room, uint32_t n, int16_t noise, int16_t *restrict out)
 {
-	const int16_t *restrict greens = own + (green_first ? 0 : 1), *restrict before = own + (green_first ? 0 : -1);
-	const int16_t *restrict up = above + (green_first ? 1 : 0), *restrict down = below + (green_first ? 1 : 0);
-	int16_t *restrict og = out + (green_first ? 0 : 1), *restrict oo = out + (green_first ? 1 : 0);
 	const int left = green_first ? -1 : 1;          /* the green's cell neighbour is on its side, the other pixel's on the other */
+	const int16_t *restrict before = green_first ? own : own - 1, *restrict after = before + 1;
 
+	for (uint32_t i = 0; i < n; i++) {
+		const int16_t here = (int16_t)(3 * room[i + 1]), a = before[i], b = after[i], u = above[i], d = below[i];
+		const int16_t across = (int16_t)(a > b ? a - b : b - a), along = (int16_t)(u > d ? u - d : d - u);
+		/* red's or blue's pixel: the green between its neighbours, along the way in which they are more alike (an edge stays one) */
+		const int16_t beside = (int16_t)(a + b), over = (int16_t)(u + d), all = (int16_t)((int16_t)(beside + over + 1) >> 1);
+		const int16_t two = across < along ? beside : across > along ? over : all;
+		const int16_t green = less_noise((int16_t)(own[i] - (int16_t)((int16_t)(here + room[(int)i + 1 + left] + 16) >> 5)), noise);
+		const int16_t other = less_noise((int16_t)((int16_t)(two >> 1) - (int16_t)((int16_t)(here + room[(int)i + 1 - left] + 16) >> 5)), noise);
+
+		out[2 * i] = green_first ? green : other;
+		out[2 * i + 1] = green_first ? other : green;
+	}
+}
+
+static void
+detail_row(const int16_t *above, const int16_t *own, const int16_t *below, bool green_first, const int16_t *restrict near,
+    const int16_t *restrict far, uint32_t n, int16_t noise, int edges, int16_t *restrict room, int16_t *restrict out)
+{
 	for (uint32_t i = 0; i < n + 2; i++) {
 		room[i] = (int16_t)(3 * near[(int)i - 1] + far[(int)i - 1]);
 	}
-	for (uint32_t i = 0; i < n; i++) {
-		const int16_t here = (int16_t)(3 * room[i + 1]);
-
-		og[2 * i] = less_noise((int16_t)(greens[2 * i] - ((here + room[(int)i + 1 + left] + 16) >> 5)), noise);
-	}
-	/* red's or blue's pixel: the green between its neighbours, along the way in which they are more alike (an edge stays one) */
-	for (uint32_t i = 0; i < n; i++) {
-		const int16_t a = before[2 * i], b = before[2 * i + 2], u = up[2 * i], d = down[2 * i];
-		const int16_t across = (int16_t)(a > b ? a - b : b - a), along = (int16_t)(u > d ? u - d : d - u);
-		const int16_t two = (int16_t)(across < along ? a + b : across > along ? u + d : (a + b + u + d + 1) >> 1);
-		const int16_t here = (int16_t)(3 * room[i + 1]);
-
-		oo[2 * i] = less_noise((int16_t)((two >> 1) - ((here + room[(int)i + 1 - left] + 16) >> 5)), noise);
+	if (green_first) {
+		detail_pairs(above, own, below, true, room, n, noise, out);
+	} else {
+		detail_pairs(above, own, below, false, room, n, noise, out);
 	}
 	if (edges & 1) {
 		out[0] = 0;
@@ -1040,25 +1175,118 @@ detail_row(const int16_t *restrict above, const int16_t *restrict own, const int
 }
 
 /*
- * A row of the picture's Y at the sensor's own width, in 1/64ths: that of the cells (m, in 1/256ths, a cell before and after),
- * three quarters of the nearer and one of the other, and the detail of the two rows of the sensor it lies between.
+ * A row of the sensor as the picture's Y, in 1/16ths of a step: its brightness from the cells, three quarters its own row's and one
+ * the next's on its side, across as well as down, and the detail on top, as steep as the tone curve is there. (Round 151: once a
+ * row of the sensor, eight pixels at a time in 16 bits. It was once a row of the picture, out of the two rows of the sensor it
+ * lies between.) own, next: a cell before and after. The detail goes in a quarter of a step at a time.
  */
-static void
-fine_row(const uint16_t *restrict m, const int16_t *restrict fa, const int16_t *restrict fz, int32_t wz, const uint16_t *restrict steep,
-    uint32_t n, int16_t low, int16_t high, int16_t *restrict out)
+static inline int16_t
+fine_pixel(int16_t base, int16_t detail, uint16_t steep, int16_t low, int16_t high)
 {
-	const int32_t wa = 256 - wz;
+	/* (a detail is 1023 at the most, a steepness 1023: 32 times either is a number of 16 bits) */
+	int16_t d = (int16_t)(((int32_t)(int16_t)(detail * 32) * (int16_t)(steep * 32)) >> 16);
 
-	for (int side = 0; side < 2; side++) {
-		const uint16_t *restrict other = m + (side ? 1 : -1);
+	d = d < -1023 ? -1023 : d > 1023 ? 1023 : d;
+	d = (int16_t)(base + 4 * d);
+	return d < low ? low : d > high ? high : d;
+}
 
-		for (uint32_t i = 0; i < n; i++) {
-			const int32_t base = ((int32_t)3 * m[i] + other[i] + 8) >> 4;
-			const int32_t d = (fa[2 * i + (uint32_t)side] * wa + fz[2 * i + (uint32_t)side] * wz) >> 4;
-			const int32_t v = base + ((d * steep[i] + 32) >> 6);
+static void
+fine_row(const uint8_t *restrict own, const uint8_t *restrict next, const int16_t *restrict detail, const uint16_t *restrict steep, uint32_t n,
+    int16_t low, int16_t high, int16_t *restrict line, int16_t *restrict out)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		line[i + 1] = (int16_t)(3 * own[i] + next[i]);
+	}
+	line[0] = line[1];
+	line[n + 1] = line[n];
+	for (uint32_t i = 0; i < n; i++) {
+		const int16_t base = (int16_t)(3 * line[i + 1]);
 
-			out[2 * i + (uint32_t)side] = (int16_t)(v < low ? low : v > high ? high : v);
+		out[2 * i] = fine_pixel((int16_t)(base + line[i]), detail[2 * i], steep[i], low, high);
+		out[2 * i + 1] = fine_pixel((int16_t)(base + line[i + 2]), detail[2 * i + 1], steep[i], low, high);
+	}
+}
+
+/* two such rows as one, in 1/256ths */
+static void
+fine_blend(const int16_t *restrict one, const int16_t *restrict two, uint32_t weight, uint32_t n, uint16_t *restrict out)
+{
+	const uint16_t b = (uint16_t)weight, a = (uint16_t)(256 - weight);
+
+	for (uint32_t i = 0; i < n; i++) {
+		out[i] = (uint16_t)(((uint32_t)(uint16_t)one[i] * a + (uint32_t)(uint16_t)two[i] * b + 8) >> 4);
+	}
+}
+
+/* the colours' row: Cb and Cr out of theirs, each from three cells by weights in 1/512ths that are the same for both */
+struct gather_three {
+	uint32_t first;                 /* as above */
+	uint8_t  place[3][16];
+	uint16_t weight[3][8];
+};
+
+static void
+gather_three_make(const uint32_t *col, const uint16_t *weight, uint32_t half, struct gather_three *g)
+{
+	for (uint32_t x = 0; x + 8 <= half; x += 8, g++) {
+		uint32_t least = col[x], most = col[x];
+
+		for (uint32_t i = 1; i < 8; i++) {
+			least = col[x + i] < least ? col[x + i] : least;
+			most = col[x + i] > most ? col[x + i] : most;
 		}
+		g->first = most + 2 - least < 16 ? least : ~0u;
+		for (uint32_t i = 0; i < 8; i++) {
+			for (uint32_t k = 0; k < 3; k++) {
+				const uint8_t at = (uint8_t)(2 * (col[x + i] - least + k));
+
+				g->place[k][2 * i] = at;
+				g->place[k][2 * i + 1] = (uint8_t)(at + 1);
+				g->weight[k][i] = weight[3 * (x + i) + k];
+			}
+		}
+	}
+}
+
+#if defined(__ARM_NEON)
+static inline uint8x8_t
+gather_three_of(const uint16_t *from, const struct gather_three *g)
+{
+	const uint8x16x2_t all = { { vld1q_u8((const uint8_t *)(from + g->first)), vld1q_u8((const uint8_t *)(from + g->first + 8)) } };
+	uint32x4_t low = vdupq_n_u32(0), high = vdupq_n_u32(0);
+
+	for (int k = 0; k < 3; k++) {
+		const uint16x8_t v = vreinterpretq_u16_u8(vqtbl2q_u8(all, vld1q_u8(g->place[k]))), w = vld1q_u16(g->weight[k]);
+
+		low = vmlal_u16(low, vget_low_u16(v), vget_low_u16(w));
+		high = vmlal_u16(high, vget_high_u16(v), vget_high_u16(w));
+	}
+	/* (65536 and seventeen places down: the rounding is this instruction's own) */
+	return vmovn_u16(vcombine_u16(vmovn_u32(vrshrq_n_u32(low, 17)), vmovn_u32(vrshrq_n_u32(high, 17))));
+}
+#endif
+
+static void
+gather_colours(const uint16_t *cb, const uint16_t *cr, const struct gather_three *g, const uint32_t *col, const uint16_t *weight, uint32_t half,
+    uint8_t *restrict out)
+{
+	uint32_t x = 0;
+
+#if defined(__ARM_NEON)
+	for (; x + 8 <= half && g->first != ~0u; x += 8, g++) {
+		const uint8x8x2_t both = { { gather_three_of(cb, g), gather_three_of(cr, g) } };
+
+		vst2_u8(out + 2 * x, both);
+	}
+#else
+	(void)g;
+#endif
+	for (; x < half; x++) {
+		const uint16_t *m = cb + col[x], *n = cr + col[x], *w = weight + 3 * (size_t)x;
+
+		out[2 * x] = (uint8_t)(((uint32_t)m[0] * w[0] + (uint32_t)m[1] * w[1] + (uint32_t)m[2] * w[2] + 65536) >> 17);
+		out[2 * x + 1] = (uint8_t)(((uint32_t)n[0] * w[0] + (uint32_t)n[1] * w[1] + (uint32_t)n[2] * w[2] + 65536) >> 17);
 	}
 }
 
@@ -1105,23 +1333,33 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	/* a plane's row has a zero before and after: what the sums find beyond the sensor's edge */
 	const size_t wide = gw + 2, plane = wide * gh;
 	const size_t line = (size_t)gw * 2 + 8, fine = 2 * (size_t)ncols;       /* a row of the sensor as it is read, and of its detail */
-	uint8_t *at = scratch((3 * plane + 3 * wide + 5 * (size_t)ncols) * sizeof(float) + (6 * (size_t)ncols + 2 * (size_t)width + half) * sizeof(uint32_t) +
-	    (2 * gh * line + 2 * nrows * fine + fine + gh * wide + ncols + 2) * sizeof(int16_t) +
-	    (3 * (size_t)ncols + 1 + ncols + 2 + 2 * (size_t)width + 3 * (size_t)half + (size_t)ncols * nrows) * sizeof(uint16_t) + 3 * (size_t)ncols * nrows);
+	const size_t gathers = width / 8 + 1;
+	uint8_t *at = scratch((5 * (size_t)ncols) * sizeof(float) + gathers * (2 * sizeof(struct gather) + sizeof(struct gather_three)) + ((size_t)ncols + 2 * (size_t)width + half) *
+	    sizeof(uint32_t) + (3 * plane + 3 * wide + 2 * line + 2 * gh * wide + 2 * nrows * fine + 2 * fine + gh * wide + 2 * ((size_t)ncols + 2)) * sizeof(int16_t) +
+	    (6 * (size_t)ncols + GATHER_ROOM + fine + GATHER_ROOM + 2 * (size_t)width + 3 * (size_t)half + (size_t)ncols * nrows) * sizeof(uint16_t) +
+	    3 * (size_t)ncols * nrows + sizeof(isp->gamma) * sizeof(uint16_t));
 
 	if (at == NULL) {
 		return false;
 	}
 #define TAKE(type, n) ((type *)(void *)(at += (n) * sizeof(type)) - (n))
-	float *restrict lin = TAKE(float, 3 * plane), *restrict sums = TAKE(float, 3 * wide), *restrict share = TAKE(float, ncols);
+	struct gather *by_cell = TAKE(struct gather, gathers), *by_pixel = TAKE(struct gather, gathers);
+	struct gather_three *by_colour = TAKE(struct gather_three, gathers);
+	float *restrict share = TAKE(float, ncols);
 	float *restrict lens = TAKE(float, 3 * (size_t)ncols), *restrict lens_t = TAKE(float, ncols);
-	int32_t *restrict steps = TAKE(int32_t, 3 * (size_t)ncols), *restrict lens_x = TAKE(int32_t, 3 * (size_t)ncols);
+	int32_t *restrict lens_x = TAKE(int32_t, ncols);
 	uint32_t *col = TAKE(uint32_t, width), *col_c = TAKE(uint32_t, half), *col_f = TAKE(uint32_t, width);
-	int16_t *lines[2], *sensor = TAKE(int16_t, 2 * gh * line), *fines = TAKE(int16_t, 2 * nrows * fine), *restrict fine_mixed = TAKE(int16_t, fine);
-	int16_t *greens = TAKE(int16_t, gh * wide), *room = TAKE(int16_t, ncols + 2);
-	uint16_t *restrict mixed = TAKE(uint16_t, 3 * (size_t)ncols + 1), *col_w = TAKE(uint16_t, width), *col_cw = TAKE(uint16_t, 3 * (size_t)half);
-	uint16_t *col_fw = TAKE(uint16_t, width), *steep = TAKE(uint16_t, (size_t)ncols * nrows), *padded = TAKE(uint16_t, ncols + 2);
+	int16_t *lines[2], *unpacked = TAKE(int16_t, 2 * line), *sensor = TAKE(int16_t, 2 * gh * wide), *fines = TAKE(int16_t, 2 * nrows * fine), *fine_room = TAKE(int16_t, 2 * fine);
+	int16_t *greens = TAKE(int16_t, gh * wide), *room = TAKE(int16_t, ncols + 2), *fine_line = TAKE(int16_t, ncols + 2);
+	int16_t *restrict lin = TAKE(int16_t, 3 * plane), *restrict sums = TAKE(int16_t, 3 * wide);
+	uint16_t *restrict mixed = TAKE(uint16_t, 3 * (size_t)ncols + GATHER_ROOM), *col_w = TAKE(uint16_t, width), *col_cw = TAKE(uint16_t, 3 * (size_t)half);
+	uint16_t *col_fw = TAKE(uint16_t, width), *steep = TAKE(uint16_t, (size_t)ncols * nrows), *restrict fine_mixed = TAKE(uint16_t, fine + GATHER_ROOM);
+	uint16_t *restrict steps = TAKE(uint16_t, 3 * (size_t)ncols);
+	uint16_t *restrict tone = TAKE(uint16_t, sizeof(isp->gamma));
 	uint8_t *cells = TAKE(uint8_t, 3 * (size_t)ncols * nrows);
+
+	int16_t *const fine_made[2] = { fine_room, fine_room + fine };  /* the last two rows of the sensor made ready, which they are */
+	uint32_t fine_of[2] = { ~0u, ~0u };
 #undef TAKE
 
 	cell_places(f->bayer, &r, &b);
@@ -1158,26 +1396,35 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 		lens_t[i] = gx - x;
 		lens[i] = lens[ncols + i] = lens[2 * ncols + i] = 1;
 	}
-	memset(lin, 0, 3 * plane * sizeof(float));
-	for (uint32_t cy = gy0; cy <= gy1; cy++) {
-		float *o = lin + (cy - gy0) * wide + 1;
+	gather_make(col, col_w, width, by_cell);
+	gather_three_make(col_c, col_cw, half, by_colour);
+	if (detail > 0) {
+		gather_make(col_f, col_fw, width, by_pixel);
+	}
+	for (int v = 0; v < 4096; v++) {        /* the tone curve, and over it how much it rises over 128 of its steps around each */
+		const int rise = isp->gamma[v > 4095 - 64 ? 4095 : v + 64] - isp->gamma[v < 64 ? 0 : v - 64];
 
-		lines[0] = sensor + 2 * (size_t)(cy - gy0) * line;
-		lines[1] = lines[0] + line;
-		unpack_cells(f, raw, cy, gx0, gw, r, b, lines, o, o + plane, o + 2 * plane);
+		tone[v] = (uint16_t)(isp->gamma[v] | rise << 8);
+	}
+	memset(mixed, 0, (3 * (size_t)ncols + GATHER_ROOM) * sizeof(*mixed));
+	memset(lin, 0, 3 * plane * sizeof(*lin));
+	memset(sensor, 0, 2 * plane * sizeof(*sensor));
+	for (uint32_t cy = gy0; cy <= gy1; cy++) {
+		int16_t *o = lin + (cy - gy0) * wide + 1;
+
+		lines[0] = unpacked;
+		lines[1] = unpacked + line;
+		unpack_cells(f, raw, cy, gx0, gw, r, b, lines, o, o + plane, o + 2 * plane, sensor + 2 * (size_t)(cy - gy0) * wide + 1,
+		    sensor + (2 * (size_t)(cy - gy0) + 1) * wide + 1);
 	}
 
-	const int first_green = r == 0 || b == 0 ? 1 : 0;       /* the even row's green is its second pixel, or its first */
+	const bool even_green = r != 0 && b != 0;               /* the sensor's even rows begin with a green pixel */
 	const int16_t noise = (int16_t)(2 + 1.5f * gain);
 
 	for (uint32_t cy = gy0; detail > 0 && cy <= gy1; cy++) {
-		const int16_t *restrict g0 = sensor + 2 * (size_t)(cy - gy0) * line + (gx0 & 1) * 2 + first_green;
-		const int16_t *restrict g1 = sensor + (2 * (size_t)(cy - gy0) + 1) * line + (gx0 & 1) * 2 + 1 - first_green;
 		int16_t *restrict o = greens + (size_t)(cy - gy0) * wide + 1;
 
-		for (uint32_t i = 0; i < gw; i++) {
-			o[i] = (int16_t)(g0[2 * i] + g1[2 * i]);
-		}
+		memcpy(o, lin + plane + (cy - gy0) * wide + 1, gw * sizeof(*o));
 		o[-1] = o[0];
 		o[gw] = o[gw - 1];
 	}
@@ -1185,14 +1432,14 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 		const int16_t *near = greens + (size_t)(cy - gy0) * wide + 1 + lo - gx0;
 
 		for (int k = 0; k < 2; k++) {
-			const int16_t *own = sensor + (2 * (size_t)(cy - gy0) + (size_t)k) * line + (gx0 & 1) * 2 + 2 * (size_t)(lo - gx0);
+			const int16_t *own = sensor + (2 * (size_t)(cy - gy0) + (size_t)k) * wide + 1 + (lo - gx0);
 			int16_t *out = fines + (2 * (size_t)(cy - ylo) + (size_t)k) * fine;
 
 			if (k ? cy == cells_h - 1 : cy == 0) {
 				memset(out, 0, fine * sizeof(*out));    /* (the sensor's first row and its last have none beyond them) */
 				continue;
 			}
-			detail_row(own - line, own, own + line, k ? first_green != 0 : first_green == 0, near, k ? near + wide : near - wide, ncols,
+			detail_row(own - wide, own, own + wide, k ? !even_green : even_green, near, k ? near + wide : near - wide, ncols,
 			    noise, (lo == 0 ? 1 : 0) | (hi == cells_w - 1 ? 2 : 0), room, out);
 		}
 	}
@@ -1202,17 +1449,17 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 		const float rows = 1.0f / (yb - ya + 1);
 
 		for (int c = 0; c < 3; c++) {
-			const float *a = lin + c * plane + (ya - gy0) * wide, *m = lin + c * plane + (cy - gy0) * wide;
-			const float *z = lin + c * plane + (yb - gy0) * wide;
-			float *restrict sum = sums + c * wide;
+			const int16_t *a = lin + c * plane + (ya - gy0) * wide, *m = lin + c * plane + (cy - gy0) * wide;
+			const int16_t *z = lin + c * plane + (yb - gy0) * wide;
+			int16_t *restrict sum = sums + c * wide;
 
 			if (yb - ya == 2) {
 				for (size_t i = 0; i < wide; i++) {
-					sum[i] = a[i] + m[i] + z[i];
+					sum[i] = (int16_t)(a[i] + m[i] + z[i]);
 				}
 			} else {
 				for (size_t i = 0; i < wide; i++) {
-					sum[i] = a[i] + z[i];
+					sum[i] = (int16_t)(a[i] + z[i]);
 				}
 			}
 		}
@@ -1234,18 +1481,19 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 				}
 			}
 		}
-		const float *restrict sr = sums + edge, *restrict sg = sr + wide, *restrict sb = sg + wide;
-		const float *restrict own = lin + plane + (cy - gy0) * wide + edge;
+		const int16_t *restrict sr = sums + edge, *restrict sg = sr + wide, *restrict sb = sg + wide;
+		const int16_t *restrict own = lin + plane + (cy - gy0) * wide + edge;
 		const float *restrict lr = lens, *restrict lg = lens + ncols, *restrict lb = lens + 2 * (size_t)ncols;
-		int32_t *restrict ir = steps, *restrict ig = steps + ncols, *restrict ib = steps + 2 * (size_t)ncols;
+		uint16_t *restrict ir = steps, *restrict ig = steps + ncols, *restrict ib = steps + 2 * (size_t)ncols;
 		const struct pipe q = p;
 
 		for (uint32_t i = 0; i < ncols; i++) {
-			const float n = share[i] * rows, mg = (sg[(int)i - 1] + sg[i] + sg[i + 1]) * n;
-			const float G = own[i] + smooth * (mg - own[i]);
-			float red = (G + (sr[(int)i - 1] + sr[i] + sr[i + 1]) * n - mg) * lr[i] * q.wb[0];
+			/* (the greens are twice their mean, and nine of those still 16 bits) */
+			const float n = share[i] * rows, mg = (int16_t)(sg[(int)i - 1] + sg[i] + sg[i + 1]) * (n * 0.5f), here = own[i] * 0.5f;
+			const float G = here + smooth * (mg - here);
+			float red = (G + (int16_t)(sr[(int)i - 1] + sr[i] + sr[i + 1]) * n - mg) * lr[i] * q.wb[0];
 			float green = G * lg[i] * q.wb[1];
-			float blue = (G + (sb[(int)i - 1] + sb[i] + sb[i + 1]) * n - mg) * lb[i] * q.wb[2];
+			float blue = (G + (int16_t)(sb[(int)i - 1] + sb[i] + sb[i + 1]) * n - mg) * lb[i] * q.wb[2];
 
 			red = red > q.clip ? q.clip : red;
 			green = green > q.clip ? q.clip : green;
@@ -1254,14 +1502,18 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 			float g = q.m[1][0] * red + q.m[1][1] * green + q.m[1][2] * blue + 0.5f;
 			float B = q.m[2][0] * red + q.m[2][1] * green + q.m[2][2] * blue + 0.5f;
 
-			ir[i] = (int32_t)(R < 0 ? 0 : R > 4095 ? 4095 : R);
-			ig[i] = (int32_t)(g < 0 ? 0 : g > 4095 ? 4095 : g);
-			ib[i] = (int32_t)(B < 0 ? 0 : B > 4095 ? 4095 : B);
+			ir[i] = (uint16_t)(int32_t)(R < 0 ? 0 : R > 4095 ? 4095 : R);
+			ig[i] = (uint16_t)(int32_t)(g < 0 ? 0 : g > 4095 ? 4095 : g);
+			ib[i] = (uint16_t)(int32_t)(B < 0 ? 0 : B > 4095 ? 4095 : B);
 		}
 		uint8_t *restrict oY = cells + (size_t)(cy - ylo) * 3 * ncols, *restrict oB = oY + ncols, *restrict oR = oB + ncols;
 
+		/* (the table by itself: a processor looks up one number at a time, and does the sums after it eight at a time) */
+		for (uint32_t i = 0; i < 3 * ncols; i++) {
+			steps[i] = tone[steps[i]];
+		}
 		for (uint32_t i = 0; i < ncols; i++) {
-			const int32_t R = isp->gamma[ir[i]], G = isp->gamma[ig[i]], B = isp->gamma[ib[i]];
+			const int32_t R = ir[i] & 255, G = ig[i] & 255, B = ib[i] & 255;
 			const int32_t cb = (k[3] * R + k[4] * G + k[5] * B + oc) >> 16, cr = (k[6] * R + k[7] * G + k[8] * B + oc) >> 16;
 
 			oY[i] = (uint8_t)((k[0] * R + k[1] * G + k[2] * B + oy) >> 16);
@@ -1274,14 +1526,15 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 			const float per = detail * q.wb[1] * (video_range ? 219.0f / 255 : 1) * 256 / 128;
 
 			for (uint32_t i = 0; i < ncols; i++) {
-				const int32_t v = ig[i] > ir[i] ? ig[i] : ir[i];        /* (towards white in any colour it is flat) */
-				const float s = (float)(isp->gamma[v > 4095 - 64 ? 4095 : v + 64] - isp->gamma[v < 64 ? 0 : v - 64]) * per * lg[i];
+				/* (where the brighter of red and green is: towards white in any colour it is flat) */
+				const uint16_t v = (ig[i] & 255) > (ir[i] & 255) ? ig[i] : ir[i];
+				const float s = (float)(v >> 8) * per * lg[i];
 
-				st[i] = (uint16_t)(s > 1024 ? 1024 : s);
+				st[i] = (uint16_t)(s > 1023 ? 1023 : s);
 			}
 		}
 	}
-	const int16_t low = video_range ? 16 * 64 : 0, high = video_range ? 235 * 64 : 255 * 64;
+	const int16_t low = video_range ? 16 * 16 : 0, high = video_range ? 235 * 16 : 255 * 16;
 
 	/* the picture's rows, two at a time: the brightness of each, then the colours of both */
 	for (uint32_t row = first_row; row < end_row; row += 2) {
@@ -1294,42 +1547,27 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 			uint8_t *restrict o = y + (size_t)(row + l) * y_stride;
 
 			if (detail > 0) {
-				/* the same row among the sensor's, and the steepness of the nearer row of cells */
-				uint32_t fw, f0 = between(2 * (y0 + ((l ? src1 : src0) + 0.5f) * sy) - 0.5f, 2 * cells_h, &fw) - 2 * ylo;
+				/* the same row among the sensor's: the two it lies between, each made once */
+				uint32_t fw;
+				const uint32_t f0 = between(2 * (y0 + ((l ? src1 : src0) + 0.5f) * sy) - 0.5f, 2 * cells_h, &fw) - 2 * ylo;
 
-				/*
-				 * Of those two rows each is three quarters its own cells and one of the next ones on its side, as
-				 * the columns are in fine_row(): two rows of cells for a pair in different cells, three for one's own.
-				 */
-				const uint32_t c = f0 / 2, odd = f0 & 1, up = c > 0 ? c - 1 : 0, down = c + 1 < nrows ? c + 1 : c;
-				const uint32_t wup = odd ? 0 : (256 - fw) / 4, wdown = odd ? 64 + fw / 2 : fw / 4, wown = 256 - wup - wdown;
-				const uint8_t *restrict cu = cells + (size_t)up * 3 * ncols, *restrict cd = cells + (size_t)down * 3 * ncols;
-				const uint8_t *restrict co = cells + (size_t)c * 3 * ncols;
+				for (uint32_t k = f0; k < f0 + 2; k++) {
+					const uint32_t c = k / 2, last = nrows - 1, next = k & 1 ? (c < last ? c + 1 : c) : c > 0 ? c - 1 : c;
 
-				for (uint32_t i = 0; i < ncols; i++) {
-					padded[i + 1] = (uint16_t)(cu[i] * wup + co[i] * wown + cd[i] * wdown);
+					if (fine_of[k & 1] != k) {
+						fine_of[k & 1] = k;
+						fine_row(cells + (size_t)c * 3 * ncols, cells + (size_t)next * 3 * ncols, fines + (size_t)k * fine,
+						    steep + (size_t)c * ncols, ncols, low, high, fine_line, fine_made[k & 1]);
+					}
 				}
-				padded[0] = padded[1];
-				padded[ncols + 1] = padded[ncols];
-				fine_row(padded + 1, fines + (size_t)f0 * fine, fines + (size_t)(f0 + 1) * fine, (int32_t)fw,
-				    steep + (size_t)(c0 - ylo + (weight >= 128 ? 1 : 0)) * ncols, ncols, low, high, fine_mixed);
-				for (uint32_t x = 0; x < width; x++) {
-					const int16_t *m = fine_mixed + col_f[x];
-					const uint32_t w = col_fw[x];
-
-					o[x] = (uint8_t)(((uint32_t)m[0] * (256 - w) + (uint32_t)m[1] * w + 8192) >> 14);
-				}
+				fine_blend(fine_made[f0 & 1], fine_made[~f0 & 1], fw, (uint32_t)fine, fine_mixed);
+				gather_row(fine_mixed, by_pixel, col_f, col_fw, width, o);
 				continue;
 			}
 			for (uint32_t i = 0; i < ncols; i++) {
 				mixed[i] = (uint16_t)(a[i] * other + z[i] * weight);
 			}
-			for (uint32_t x = 0; x < width; x++) {
-				const uint16_t *m = mixed + col[x];
-				const uint32_t w = col_w[x];
-
-				o[x] = (uint8_t)((m[0] * (256 - w) + m[1] * w + 32768) >> 16);
-			}
+			gather_row(mixed, by_cell, col, col_w, width, o);
 		}
 
 		uint16_t rows[3];
@@ -1343,12 +1581,7 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 			mixed[i] = (uint16_t)((a[i] * ra + z[i] * rz + third[i] * rt + 1) >> 1);
 		}
 		mixed[2 * (size_t)ncols] = 0;           /* (what a pair at the end finds after it, with a weight of 0) */
-		for (uint32_t i = 0; i < half; i++) {
-			const uint16_t *m = mixed + col_c[i], *n = m + ncols, *w = col_cw + 3 * (size_t)i;
-
-			o[2 * i] = (uint8_t)(((uint32_t)m[0] * w[0] + (uint32_t)m[1] * w[1] + (uint32_t)m[2] * w[2] + 65536) >> 17);
-			o[2 * i + 1] = (uint8_t)(((uint32_t)n[0] * w[0] + (uint32_t)n[1] * w[1] + (uint32_t)n[2] * w[2] + 65536) >> 17);
-		}
+		gather_colours(mixed, mixed + ncols, by_colour, col_c, col_cw, half, o);
 	}
 	return true;
 }

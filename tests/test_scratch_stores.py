@@ -85,6 +85,7 @@ static bool nir_lower_scratch_to_var(nir_shader *s) {
 static void nir_remove_dead_variables(nir_shader *s, int m, void *o) { (void)s; assert(m == nir_var_function_temp && o == NULL); }
 static char said[512];
 #define b2l_drm_note(...) snprintf(said, sizeof(said), __VA_ARGS__)
+#define b2l_drm_detail b2l_drm_note
 """
 TEST = r"""
 static unsigned left(nir_shader *s, nir_intrinsic_op op) { return count_intrinsics(s, op); }

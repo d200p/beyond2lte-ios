@@ -26,6 +26,7 @@
 #include "b2l_answer.h"
 #include "b2l_behind.h"
 #include "b2l_ahead.h"
+#include "b2l_early.h"
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* S10 port: B2LMali draws the scaled frame onto the panel (see runCopy). */
@@ -38,6 +39,7 @@ extern "C" bool b2l_mali_chain_done(uint64_t seq, uint64_t milliseconds);
 extern "C" void b2l_mali_picture_due(uint64_t seq, bool due);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" void b2l_try_end(const char *path);
+extern "C" bool b2l_try_done(const char *path);
 
 #if defined(B2L)
 #include <IOKit/IOService.h>
@@ -196,7 +198,7 @@ public:
 	uint32_t      fAheadRuns, fAheadLate;
 	uint64_t      fAheadLast, fAheadTicks, fAheadMaxTicks;
 	void aheadWait(const Job *job);
-	void aheadTry(void);
+	void aheadTry(bool early);
 	uint8_t      *fShadow;          /* cached copy of what the panel shows */
 	bool          fShadowValid;     /* set once a copy covered the whole panel */
 	/* S10 port: rendering below panel resolution (boot argument
@@ -338,6 +340,8 @@ public:
 	thread_call_t fRingCall;        /* asks for the queued picture once the one before it is taken */
 	B2LSurface   *fRing[B2L_FLIP_BUFFERS];
 	uint32_t      fRingBase[B2L_FLIP_BUFFERS];
+	struct b2l_pace_panel fSeen;    /* under fRingLock */
+	uint32_t      fSeenFrame;      /* the panel's refreshes when it was last asked to show another picture */
 	uint64_t      fFlipAsked;       /* since when the controller has a request to take (mach_absolute_time) */
 	uint64_t      fRefreshSeen;     /* a refresh, when a look before it and one after it told its time; 0: not known */
 	uint64_t      fRingLooked;      /* when ringPump() last knew of a request not taken yet */
@@ -1108,8 +1112,34 @@ AppleCLCD::behindMain(void *owner, wait_result_t result __unused)
 	}
 }
 
-/* Not while iOS starts, not without the flipped buffers, and not when a kernel began twice and never got through
- * (bsd/dev/b2l_try.c). b2l_fb_behind=0: SwapEnd draws as it did. */
+/* Round 151 (b2l_early.h): may what draws faster begin with the first pictures? The first who asks looks it up on the
+ * disk, from a thread of its own and with no lock held; whoever comes meanwhile waits for the answer. */
+static uint32_t gB2LEarly;
+
+extern "C" bool
+b2l_early(void)
+{
+	uint32_t asked = B2L_EARLY_UNKNOWN;
+
+	if (__atomic_compare_exchange_n(&gB2LEarly, &asked, (uint32_t)B2L_EARLY_ASKING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		int wanted = 1;
+		PE_parse_boot_argn("b2l_early", &wanted, sizeof(wanted));
+		const bool proven = b2l_try_done(B2L_CHAIN_MARK_PATH) && b2l_try_done(B2L_BEHIND_MARK_PATH) &&
+		    b2l_try_done(B2L_AHEAD_MARK_PATH);
+		const bool yes = wanted && proven && b2l_try_begin(B2L_EARLY_MARK_PATH);
+		b2l_diag_record("B2L EARLY: %s\n", yes ? "this build got through its trials before: chains, SwapEnd and the picture ahead "
+		    "begin now" : !wanted ? "off (b2l_early=0)" : !proven ? "this build's trials come first; from its next start on they are left out" :
+		    "off: TWO TRIES NEVER ENDED (" B2L_EARLY_MARK_PATH "), or no mark can be written; the trials come first");
+		__atomic_store_n(&gB2LEarly, (uint32_t)(yes ? B2L_EARLY_YES : B2L_EARLY_NO), __ATOMIC_RELEASE);
+	}
+	while (__atomic_load_n(&gB2LEarly, __ATOMIC_ACQUIRE) == B2L_EARLY_ASKING) {
+		IOSleep(20);
+	}
+	return __atomic_load_n(&gB2LEarly, __ATOMIC_ACQUIRE) == B2L_EARLY_YES;
+}
+
+/* Not while iOS starts (but see above), not without the flipped buffers, and not when a kernel began twice and never got
+ * through (bsd/dev/b2l_try.c). b2l_fb_behind=0: SwapEnd draws as it did. */
 void
 AppleCLCD::behindTrial(void *owner, wait_result_t result __unused)
 {
@@ -1118,23 +1148,30 @@ AppleCLCD::behindTrial(void *owner, wait_result_t result __unused)
 	thread_t thread;
 
 	PE_parse_boot_argn("b2l_fb_behind", &wanted, sizeof(wanted));
-	while (wanted && self->fGpuFrames < B2L_BEHIND_AFTER) {
+	while (wanted && self->fGpuFrames < B2L_EARLY_PICTURES) {
+		IOSleep(250);
+	}
+	const bool early = wanted && b2l_early();
+	while (wanted && !early && self->fGpuFrames < B2L_BEHIND_AFTER) {
 		IOSleep(2000);
 	}
 	if (!wanted || !self->fFlip.on) {
 		b2l_diag_record("B2L FB BEHIND: off (%s): SwapEnd draws the picture itself\n", wanted ? "one buffer" : "b2l_fb_behind=0");
-	} else if (!b2l_try_begin(B2L_BEHIND_MARK_PATH)) {
+	} else if (!early && !b2l_try_begin(B2L_BEHIND_MARK_PATH)) {
 		b2l_diag_record("B2L FB BEHIND: off: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_BEHIND_MARK_PATH);
 	} else if (kernel_thread_start(&AppleCLCD::behindMain, self, &thread) != KERN_SUCCESS) {
 		b2l_diag_record("B2L FB BEHIND: off: no thread\n");
 	} else {
 		thread_deallocate(thread);
 		b2l_diag_record("B2L FB BEHIND: from now on SwapEnd returns and a thread draws the picture\n");
-		for (unsigned tries = 0; __atomic_load_n(&self->fBehindRuns, __ATOMIC_RELAXED) < B2L_BEHIND_TRIAL && tries < 600; tries++) {
-			IOSleep(1000);
+		const unsigned enough = early ? B2L_EARLY_PICTURES : B2L_BEHIND_TRIAL;
+		for (unsigned tries = 0; __atomic_load_n(&self->fBehindRuns, __ATOMIC_RELAXED) < enough && tries < 600; tries++) {
+			IOSleep(early ? 250 : 1000);
 		}
-		b2l_try_end(B2L_BEHIND_MARK_PATH);
-		self->aheadTry();
+		if (!early) {
+			b2l_try_end(B2L_BEHIND_MARK_PATH);
+		}
+		self->aheadTry(early);
 	}
 	thread_terminate(current_thread());
 }
@@ -1166,25 +1203,26 @@ AppleCLCD::aheadWait(const Job *job)
 
 /* Not before pictures are drawn behind SwapEnd, and not when a kernel began twice and never got through. When the
  * process that draws goes away in the middle of the try, the mark stays as if the kernel had fallen, and this one
- * stops. b2l_gpu_ahead=0: commit waits for the GPU as it did. */
+ * stops. b2l_gpu_ahead=0: commit waits for the GPU as it did. `early`: the mark is the one of all three. */
 void
-AppleCLCD::aheadTry(void)
+AppleCLCD::aheadTry(bool early)
 {
 	int wanted = 1;
 	const int pid = __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED);
+	const unsigned enough = early ? B2L_EARLY_TRIAL : B2L_AHEAD_TRIAL;
 
 	PE_parse_boot_argn("b2l_gpu_ahead", &wanted, sizeof(wanted));
 	if (!wanted) {
 		b2l_diag_record("B2L FB AHEAD: off (b2l_gpu_ahead=0): each picture is waited for before the next is begun\n");
 		return;
 	}
-	if (!b2l_try_begin(B2L_AHEAD_MARK_PATH)) {
+	if (!early && !b2l_try_begin(B2L_AHEAD_MARK_PATH)) {
 		b2l_diag_record("B2L FB AHEAD: off: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_AHEAD_MARK_PATH);
 		return;
 	}
 	b2l_diag_record("B2L FB AHEAD: from now on the next picture is encoded while the GPU draws this one\n");
 	__atomic_store_n(&b2l_fb_ahead_on, true, __ATOMIC_RELAXED);
-	for (unsigned tries = 0; __atomic_load_n(&fAheadRuns, __ATOMIC_RELAXED) < B2L_AHEAD_TRIAL && tries < 600; tries++) {
+	for (unsigned tries = 0; __atomic_load_n(&fAheadRuns, __ATOMIC_RELAXED) < enough && tries < 600; tries++) {
 		IOSleep(1000);
 		if (__atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED) != pid) {
 			__atomic_store_n(&b2l_fb_ahead_on, false, __ATOMIC_RELAXED);
@@ -1192,7 +1230,7 @@ AppleCLCD::aheadTry(void)
 			return;
 		}
 	}
-	b2l_try_end(B2L_AHEAD_MARK_PATH);
+	b2l_try_end(early ? B2L_EARLY_MARK_PATH : B2L_AHEAD_MARK_PATH);
 	b2l_diag_record("B2L FB AHEAD: the trial is over, %u pictures\n", fAheadRuns);
 }
 
@@ -2408,7 +2446,14 @@ void
 AppleCLCD::ringAsk(unsigned buffer)
 {
 	if (ringTaken()) {
+		const uint64_t before = fFlipAsked;
 		fFlipAsked = mach_absolute_time();      /* else: since the first of those that still wait */
+		/* round 151 (b2l_pace.h): how many refreshes showed the picture before this one */
+		const uint32_t frames = fDecon[B2L_DECON_FRAMES / 4];
+		uint64_t since = 0;
+		absolutetime_to_nanoseconds(fFlipAsked - before, &since);
+		b2l_pace_shown(&fSeen, frames - fSeenFrame, since);
+		fSeenFrame = frames;
 	}
 	fDma[B2L_DMA0_BASE / 4] = fRingBase[buffer];
 	__asm__ volatile("dsb sy":::"memory");
@@ -2544,18 +2589,23 @@ AppleCLCD::ringWorker(thread_call_param_t owner, thread_call_param_t unused __un
 }
 
 /* Rounds 139 and 140 (b2l_flip.h): pictures ready, those never seen because newer ones took their place, those that
- * queued behind another, and the panel's refreshes, all since the last line; false when the panel has one buffer. */
+ * queued behind another, the panel's refreshes, and (round 151) while something moved the pictures it was asked to show, the
+ * refreshes that showed one again and the tenths of a picture a second that makes, all since the last line; false when the panel has one buffer. */
 extern "C" bool
-b2l_fb_flip_snapshot(uint64_t out[4])
+b2l_fb_flip_snapshot(uint64_t out[7])
 {
-	static uint64_t before[4];
+	static uint64_t before[6];
 	AppleCLCD *fb = gB2LCLCD;
 	if (fb == NULL || !fb->fFlip.on || fb->fDecon == NULL) {
 		return false;
 	}
-	const uint64_t now[4] = { __atomic_load_n(&fb->fFlip.shows, __ATOMIC_RELAXED),
+	const uint64_t now[6] = { __atomic_load_n(&fb->fFlip.shows, __ATOMIC_RELAXED),
 		__atomic_load_n(&fb->fFlip.unseen, __ATOMIC_RELAXED), __atomic_load_n(&fb->fFlip.queued, __ATOMIC_RELAXED),
-		fb->fDecon[B2L_DECON_FRAMES / 4] };
+		fb->fDecon[B2L_DECON_FRAMES / 4], __atomic_load_n(&fb->fSeen.fresh, __ATOMIC_RELAXED),
+		__atomic_load_n(&fb->fSeen.again, __ATOMIC_RELAXED) };
+	out[4] = now[4] - before[4];
+	out[5] = now[5] - before[5];
+	out[6] = b2l_pace_seen10(out[4], out[5]);
 	for (unsigned i = 0; i < 3; i++) {
 		out[i] = now[i] >= before[i] ? now[i] - before[i] : now[i];     /* `flip` starts them from nothing */
 	}

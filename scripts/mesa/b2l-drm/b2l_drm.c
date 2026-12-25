@@ -35,6 +35,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 #include <mach/mach.h>
@@ -126,6 +127,23 @@ b2l_drm_note(const char *format, ...)
 	}
 }
 
+bool
+b2l_drm_talks(void)
+{
+	static int talks = -1;
+	if (talks < 0) {
+		char args[2048];
+		size_t size = sizeof(args) - 1;
+		const char *word = NULL;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+			args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
+			word = strstr(args, "b2l_mtl_trace=1");
+		}
+		talks = word != NULL && (word == args || word[-1] == ' ');
+	}
+	return talks > 0;
+}
+
 static int
 fail(int error)
 {
@@ -194,7 +212,7 @@ b2l_drm_open(void)
 		drm.anchor = p[0];
 		drm.dev = st.st_dev;
 		drm.ino = st.st_ino;
-		b2l_drm_note("libdrm: panfrost device open in pid %d, gpu 0x%x; job chains %s", getpid(), drm.props.gpu_id,
+		b2l_drm_detail("libdrm: panfrost device open in pid %d, gpu 0x%x; job chains %s", getpid(), drm.props.gpu_id,
 		    drm.async ? "queued by the kernel (asynchronous)" : "run inside each submit");
 	}
 	fd = fcntl(drm.anchor, F_DUPFD_CLOEXEC, 0);
@@ -1111,7 +1129,7 @@ drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 	static unsigned imported;         /* (a line more or less when two threads meet here) */
 	if (imported < 4) {
 		imported++;
-		b2l_drm_note("libdrm: surface %u (%llux%llu, %llu bytes a row, format %c%c%c%c) is handle %llu at 0x%llx",
+		b2l_drm_detail("libdrm: surface %u (%llux%llu, %llu bytes a row, format %c%c%c%c) is handle %llu at 0x%llx",
 		    id, (unsigned long long)out[4], (unsigned long long)out[5], (unsigned long long)out[3],
 		    (char)(out[6] >> 24), (char)(out[6] >> 16), (char)(out[6] >> 8), (char)out[6],
 		    (unsigned long long)out[0], (unsigned long long)out[1]);

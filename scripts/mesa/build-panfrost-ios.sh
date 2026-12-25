@@ -169,7 +169,7 @@ cp "$repo/scripts/mesa/b2l-target/meson.build" "$repo/scripts/mesa/b2l-target/b2
   "$repo/scripts/mesa/b2l-target/b2l_mtl.h" "$repo/scripts/mesa/b2l-target/b2l_ycc.h" \
   "$repo/scripts/mesa/b2l-target/b2l_ycc_nir.h" \
   "$repo/scripts/mesa/b2l-target/b2l_pass_clock.h" \
-  "$repo/scripts/mesa/b2l-target/b2l_written.h" "$repo/scripts/mesa/b2l-target/b2l_turn.h" \
+  "$repo/scripts/mesa/b2l-target/b2l_written.h" "$repo/scripts/mesa/b2l-target/b2l_turn.h" "$repo/scripts/mesa/b2l-target/b2l_same.h" \
   "$repo/scripts/mesa/b2l-target/b2l_surface_at.h" \
   "$repo/scripts/mesa/b2l-target/b2l_const_table.h" \
   "$repo/scripts/mesa/b2l-target/b2l_argbuf.h" \

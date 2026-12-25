@@ -10,7 +10,7 @@
  * processor, and the last only when the size stays the same. Nobody looks at the error, so a transfer that is not made is a
  * black viewfinder and nothing in the log.
  *
- * Here: the processor makes it, m2m_core.h, Scion's and ios-b1lte's, four threads at it. A picture the core cannot read (a
+ * Here: the processor makes it, m2m_core.h, Scion's and ios-b1lte's, two threads at it (m2m_quick.h: 1.2 ms on the PC, 9 before round 151). A picture the core cannot read (a
  * compressed one) stays iOS's. Until round 147 iOS's own way went first, looked at (camera_transfer_check.h) and left where
  * it was not the picture that was asked for: on this phone it was not, for both cameras (boots 153 and 154: not turned), and
  * the first one of a boot took two seconds, its programs being made, with the viewfinder black. cam_transfer=1 on the boot
@@ -50,7 +50,7 @@
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));    /* camera_say.c */
 #define say hakios_camera_say
 
-#define PARTS   4
+#define PARTS   2               /* round 151: m2m_quick.h makes the viewfinder's in a few milliseconds */
 
 typedef int (*rotate_fn)(id, SEL, void *, CVPixelBufferRef, CGRect, CVPixelBufferRef, CGRect, BOOL);
 static rotate_fn o_transfer;

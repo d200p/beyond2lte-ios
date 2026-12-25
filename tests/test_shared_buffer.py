@@ -75,6 +75,7 @@ static void pipe_buffer_unmap(void *pipe, void *t) { (void)pipe; (void)t; }
 static void pipe_resource_reference(struct pipe_resource **a, struct pipe_resource *b) { assert(b == NULL); *a = NULL; }
 static uint64_t align64(uint64_t a, uint64_t b) { return (a + b - 1) & ~(b - 1); }
 #define b2l_drm_note(...) ((void)0)
+#define b2l_drm_detail b2l_drm_note
 static struct pipe_resource gpu;
 static uint8_t copies[4][16384];
 static unsigned made;

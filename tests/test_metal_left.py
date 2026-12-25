@@ -105,6 +105,7 @@ static bool CFStringGetCString(CFStringRef s, char *to, long n, int e) { (void)s
 static unsigned said;
 static char line[300];
 #define say(...) (said++, (void)snprintf(line, sizeof(line), __VA_ARGS__))
+static bool trace_wanted(void) { return true; }
 static void probe_pixels(id o, id t, unsigned long n, unsigned i) { (void)o; (void)t; (void)n; (void)i; abort(); }
 static void watch_dump(struct cmdbuf_state *s, const char *when) { assert(s->status == CB_COMMITTED && when); }
 static void cmdbuf_show(id o, const struct cmdbuf_state *s) { (void)o; (void)s; abort(); }

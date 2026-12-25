@@ -22,6 +22,7 @@ CODE = r'''
 #include <cstdlib>
 #include <cstring>
 #include "b2l_flip.h"
+#include "b2l_pace.h"
 #define NSEC_PER_MSEC 1000000ull
 #define NSEC_PER_USEC 1000ull
 ''' + DEFINES + r'''
@@ -59,6 +60,7 @@ struct IOLock { bool held; };
 static void IOLockLock(IOLock *l) { assert(!l->held); l->held = true; }
 static void IOLockUnlock(IOLock *l) { assert(l->held); l->held = false; }
 static uint64_t mach_absolute_time() { return now_us * 1000; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static void clock_interval_to_absolutetime_interval(uint32_t n, uint64_t scale, uint64_t *out) { *out = n * scale; }
 static void IODelay(unsigned us) { run_to(now_us + us); }
 static unsigned lines, gave_up, taken_lines, changes;
@@ -70,6 +72,7 @@ struct B2LSurface { uint32_t id; };
 struct AppleCLCD {
 	uint32_t *fDecon = decon, *fDma = dma_regs;
 	b2l_flip fFlip{}; B2LSurface *fRing[B2L_FLIP_BUFFERS]; uint32_t fRingBase[B2L_FLIP_BUFFERS]; uint64_t fFlipAsked = 0;
+	b2l_pace_panel fSeen = { 0, 0 }; uint32_t fSeenFrame = 0;
 	IOLock lock{}, *fRingLock = &lock; thread_call_t fRingCall = nullptr; uint64_t fRefreshSeen = 0, fRingLooked = 0;
 	bool fPanelAsleep = false, fFlipped = false, fShadowValid = false;
 	uint64_t fPhys = 0; uint32_t fRowBytes = 0, fOutWidth = 0, fOutHeight = 0, fTopInset = 0, fPerfFallbacks = 0;
@@ -132,6 +135,7 @@ static struct { unsigned repeats, skips, worst; } seen;
 static void run(unsigned count, uint64_t period, uint64_t (*late)(unsigned)) {
 	const uint64_t from = now_us; const uint32_t first = n;
 	uint32_t shown = 0; seen = {};
+	b2l_pace_panel said = {};
 	for (unsigned i = 0; i < count; ) {
 		const uint64_t due = from + i * period + late(i), at = due > now_us ? due : now_us;
 		/* the panel, refresh by refresh, up to the next picture */
@@ -149,9 +153,15 @@ static void run(unsigned count, uint64_t period, uint64_t (*late)(unsigned)) {
 		/* drawn before and only made ready here: the refreshes above are then all looked at */
 		unsigned b; fb.ringTarget(&b); if (fb.fFlip.on) assert(on_panel() != b);
 		picture[b] = ++n; if (fb.fFlip.on) fb.ringShow(b);
-		i++;
+		if (++i == 9) said = fb.fSeen;
 	}
 	(void)first;
+	/* round 151: what the driver says the panel showed, from its asking alone, is what was on it */
+	if (fb.fFlip.on && count > 100) {
+		const unsigned again = (unsigned)(fb.fSeen.again - said.again);
+		assert(again <= seen.repeats + 2 && seen.repeats <= again + 2);
+		assert(fb.fSeen.fresh - said.fresh + 2 + seen.skips + fb.fFlip.unseen >= count - 9 && fb.fSeen.fresh - said.fresh <= count);
+	}
 	for (unsigned i = 0; i < 4; i++) go(now_us + 16700);
 	assert(picture[on_panel()] == n);       /* the last one always gets there */
 }

@@ -71,6 +71,7 @@ static Class objc_getClass(const char *n) { (void)n; return NULL; }
 static void objc_msgSendSuper(struct objc_super *s, SEL x) { (void)x; free(s->receiver); }
 static bool first_time(SEL s) { (void)s; return true; }
 #define say(...) ((void)0)
+static bool trace_wanted(void) { return true; }
 struct b2l_mtl_buffer { void (*over)(void *); void *context; const void *bytes; };
 struct b2l_mtl_texture { unsigned long size; };
 static unsigned released;

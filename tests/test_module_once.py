@@ -55,6 +55,8 @@ static void *ralloc_context(const void *c) { (void)c; return calloc(1, 16); }
 #define rzalloc_array(c, t, n) ((void)(c), (t *)calloc((n), sizeof(t)))
 static char noted[256];
 static void b2l_drm_note(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(noted, sizeof(noted), f, a); va_end(a); }
+static bool b2l_drm_talks(void) { return true; }
+#define b2l_drm_detail b2l_drm_note
 static void say(char *why, size_t n, const char *f, ...) { va_list a; va_start(a, f); if (why) vsnprintf(why, n, f, a); va_end(a); }
 static void function_destroy(void *f) { (void)f; }
 #ifndef __APPLE__

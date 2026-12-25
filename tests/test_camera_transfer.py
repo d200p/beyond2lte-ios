@@ -18,6 +18,8 @@ TEST = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+static int plain;                                               /* the core's sums, one sample at a time */
+#define M2M_PLAIN plain
 #include "camera_transfer_check.h"
 
 static void image(struct m2m_image *im, uint32_t format, uint32_t w, uint32_t h, int fill) {
@@ -48,6 +50,7 @@ static void scene(struct m2m_image *im, int shift) {
  for (uint32_t y = 0; y < h / 2; y++) for (uint32_t x = 0; x < w / 2; x++) { put(im, 1, x, y, 0, 100 + (int)(x * 80 / w)); put(im, 1, x, y, 1, 150 - (int)(y * 90 / h)); }
 }
 
+static unsigned tried;
 static void one(uint32_t sf, uint32_t df, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, const uint32_t to[4], uint32_t t) {
  struct m2m_job j = { .transform = t, .options = M2M_OPT_ZERO_FILL };
  struct m2m_image alone; struct ct_cells a, b; uint32_t s[4], d[4], found; int off[2]; enum ct_verdict v;
@@ -56,7 +59,7 @@ static void one(uint32_t sf, uint32_t df, uint32_t sw, uint32_t sh, uint32_t dw,
  assert(ct_source(-0.25, 10.5, sw + 1, sh - 20.75, &j));
  j.dx = to[0]; j.dy = to[1]; j.dw = to[2]; j.dh = to[3];
  assert(m2m_check(&j) == M2M_OK);
- struct m2m_job whole = j; whole.dst = alone; m2m_run(&whole);
+ struct m2m_job whole = j; whole.dst = alone; plain = 1; m2m_run(&whole); plain = 0;
  for (uint32_t part = 4; part-- > 0;) { struct m2m_job k = j; k.parts = 4; k.part = part; m2m_run(&k); }
  for (int p = 0; p < 2; p++) for (uint32_t y = 0; y < j.dst.plane[p].height; y++)
   assert(!memcmp(j.dst.plane[p].base + y * j.dst.plane[p].bytes_per_row, alone.plane[p].base + y * j.dst.plane[p].bytes_per_row, (size_t)j.dst.plane[p].width * (p ? 2 : 1) * (ct_ten_bit(df) ? 2 : 1)));
@@ -77,6 +80,24 @@ static void one(uint32_t sf, uint32_t df, uint32_t sw, uint32_t sh, uint32_t dw,
  for (uint32_t y = 0; y < dh; y++) if (y * 16 / dh & 1) memset(j.dst.plane[0].base + (size_t)y * j.dst.plane[0].bytes_per_row, 250, j.dst.plane[0].bytes_per_row);
  assert(ct_cells(&j.dst, d, &b) && ct_compare(&a, &b, t, &found, off) == CT_WRONG);
  gone(&j.src); gone(&j.dst); gone(&alone);
+}
+
+/* m2m_quick.h beside the plain sums: any place, size and way of lying, the source filled up to its last byte and the
+ * destination's margins looked at (the memory is no larger than the pictures, and the sanitizer watches it) */
+static uint32_t seed = 7;
+static uint32_t any(uint32_t from, uint32_t to) { seed = seed * 1103515245u + 12345u; return from + (seed >> 8) % (to - from + 1); }
+static void quick(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, const uint32_t to[4], uint32_t t, uint64_t sx, uint64_t sy, uint64_t w, uint64_t h, uint32_t parts) {
+ struct m2m_job j = { .transform = t }, k; struct m2m_image two;
+ image(&j.src, M2M_FMT_420F, sw, sh, 0); image(&j.dst, M2M_FMT_420F, dw, dh, 0xAB); image(&two, M2M_FMT_420F, dw, dh, 0xAB);
+ for (int p = 0; p < 2; p++) for (uint64_t i = 0; i < j.src.plane[p].size; i++) j.src.plane[p].base[i] = (uint8_t)(any(0, 3) == 0 ? 255 * any(0, 1) : any(0, 255));
+ j.dx = to[0]; j.dy = to[1]; j.dw = to[2]; j.dh = to[3]; j.sx = sx; j.sy = sy; j.sw = w; j.sh = h;
+ if (m2m_check(&j) == M2M_OK) {
+  k = j; k.dst = two; plain = 1; m2m_run(&k); plain = 0;
+  for (uint32_t part = 0; part < parts; part++) { k = j; k.parts = parts; k.part = part; m2m_run(&k); }
+  for (int p = 0; p < 2; p++) assert(!memcmp(j.dst.plane[p].base, two.plane[p].base, two.plane[p].size));
+  tried++;
+ }
+ gone(&j.src); gone(&j.dst); gone(&two);
 }
 
 int main(void) {
@@ -114,6 +135,20 @@ int main(void) {
  memset(&c, 0, sizeof c); for (int i = 0; i < 1000; i++) { ct_chosen(&c, i % 3 == 2 ? 0 : -12905, false, CT_FLAT); assert(!c.own && !c.settled); }
  memset(&c, 0, sizeof c); for (int i = 0; i < 3; i++) ct_chosen(&c, -12905, false, CT_FLAT); assert(c.own);
  { unsigned looks = 0; memset(&c, 0, sizeof c); for (unsigned long long n = 1; n <= 54000; n++) looks += ct_look_due(&c, n); assert(looks < 220 && ct_look_due(&c, 1)); }   /* half an hour in the dark */
+ /* the viewfinder's own sizes, a film's, the cut for the search of codes; then six hundred others */
+ for (uint32_t t = 0; t < 8; t++) {
+  quick(1572, 1178, 1180, 2556, (const uint32_t[4]){ 0, 350, 1180, 1580 }, t, 0, 0, 0, 0, 4);
+  quick(1572, 1178, 1180, 2556, (const uint32_t[4]){ 0, 350, 1180, 1580 }, t, 1 << 16, 0, 1570 << 16, 1178 << 16, 2);
+  quick(1920, 1080, 1180, 2556, (const uint32_t[4]){ 0, 164, 1180, 2102 }, t, 0, 0, 0, 0, 1);
+ }
+ quick(1180, 2556, 1180, 1574, (const uint32_t[4]){ 0, 0, 1180, 1574 }, 0, 0, 353 << 16, 1180 << 16, 1575 << 16, 4);
+ assert(tried == 25);
+ for (int i = 0; i < 600; i++) {
+  const uint32_t sw = any(2, 90), sh = any(2, 90), dw = any(2, 90), dh = any(2, 90), x = any(0, dw / 2) & ~1u, y = any(0, dh / 2) & ~1u;
+  const uint64_t sx = any(0, (sw - 1) << 15), sy = any(0, (sh - 1) << 15), w = any(2 << 16, sw << 16), h = any(2 << 16, sh << 16);
+  quick(sw, sh, dw, dh, (const uint32_t[4]){ x, y, any(1, dw - x), any(1, dh - y) }, any(0, 7), sx, sy, w, h, any(1, 4));
+ }
+ assert(tried > 200);
  puts("the viewfinder's transfer: 24 pictures, four threads as one, 8 ways of lying told apart, black, stale and torn ones seen");
  return 0;
 }
@@ -123,10 +158,15 @@ int main(void) {
 def main():
     with tempfile.TemporaryDirectory() as d:
         source, exe = Path(d) / "t.c", Path(d) / "t"
-        source.write_text(TEST, encoding="utf-8")
+        source.write_text(TEST, encoding="utf-8", newline="\n")
         subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(CAMERA),
                         str(source), "-o", str(exe)], check=True)
         print(subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip())
+
+    # the plain sums are the test's: the library has the quick way, for what is of eight bits and keeps its range
+    assert "M2M_PLAIN" not in (CAMERA / "camera_transfer.c").read_text(encoding="utf-8")
+    assert "if (identity && sr->bits == 8 && !M2M_PLAIN && m2m_run_plane_quick(j, chroma, &g, i0, i1, k0, k1)) {" in \
+        (CAMERA / "m2m_core.h").read_text(encoding="utf-8")
 
     transfer = (CAMERA / "camera_transfer.c").read_text(encoding="utf-8")
     shim = (CAMERA / "camera27.c").read_text(encoding="utf-8")

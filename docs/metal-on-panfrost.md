@@ -2238,3 +2238,10 @@ wrote nothing, and the picture stayed as its surface was made, green in YCbCr. T
 constructors that compute them (their `switch` and their typed pointers), and `tests/test_air_places.py` holds them against the
 metadata. A compute kernel's writes count as drawing too, and a surface the Mali cannot use in place, which has a shadow, gets back what
 the GPU wrote into the shadow when the command buffer is done (`b2l_mtl.c`).
+
+### Round 151: textures on a buffer's memory
+
+`linear_sync` brings the pixels of a texture that shares its memory with a buffer into our own storage before each command buffer that
+uses it. To know that they are the same as last time it kept a copy, and read both. Now it keeps a number of 128 bits
+(`b2l_same.h`, made as xxHash's XXH3 makes its own), and what the caller may still be writing is read once: the storage and its
+number come from the same bytes.

@@ -69,6 +69,8 @@ enum op_kind { OP_PASS_BEGIN, OP_PASS_END, OP_SET_TEXTURE, OP_GENERATE_MIPMAPS, 
 struct op { enum op_kind kind; union { struct b2l_mtl_pass_desc pass; struct { struct b2l_mtl_texture *texture; } resource, buffer_texture;
 	struct { struct b2l_mtl_texture *from, *to; } copy_texture; struct b2l_mtl_render_pipeline *pipeline; } u; };
 struct b2l_mtl_device { struct pipe_context *pipe; uint64_t serial; bool pending; };
+static bool ahead;
+static bool b2l_drm_ahead(void) { return ahead; }
 struct b2l_mtl_cmdbuf { struct b2l_mtl_device *dev; struct util_dynarray ops, surfaces; int once; bool executed; };
 struct encoder_state { unsigned width; };
 static unsigned texture_level(const struct b2l_mtl_texture *t, uint32_t level) { (void)t; return level; }
@@ -280,6 +282,11 @@ int main(int argc, char **argv)
 	const unsigned started = passes_again;
 	device.serial = 1200;
 	assert(run(scene, 7, got) == 14 && passes_again == started);
+	/* (round 151: but from the first on when the kernel says that this build has got through its trials) */
+	device.serial = 3;
+	ahead = true;
+	assert(run(scene, 7, got) == (off ? 14u : 8u) && (off || passes_again > started));
+	ahead = false;
 	device.serial = 1201;
 	unsigned long before = 0, now = 0;
 	for (unsigned round = 0; round < 3000; round++) {

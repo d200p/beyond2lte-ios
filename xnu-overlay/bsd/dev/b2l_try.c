@@ -82,4 +82,10 @@ b2l_try_end(const char *path)
 {
 	(void)mark_write(path, B2L_TRY_DONE);
 }
+
+bool
+b2l_try_done(const char *path)
+{
+	return mark_read(path) == B2L_TRY_DONE;
+}
 #endif /* ARM64_BOARD_CONFIG_B2L */

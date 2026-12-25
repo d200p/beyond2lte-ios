@@ -45,6 +45,7 @@
 #include "b2l_pixel_shift.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_ahead.h"
+#include "b2l_early.h"
 #include "b2l_acpm.h"
 #include "b2l_power_meter.h"
 #include "b2l_cores.h"
@@ -798,6 +799,7 @@ extern "C" bool b2l_fb_pace_queued(int pid, uint64_t now_ns);   /* B2LFramebuffe
 extern "C" bool b2l_fb_ahead(int pid);                          /* there, b2l_ahead.h */
 extern "C" void b2l_fb_pace_ran(int pid, uint64_t ran_ns);
 extern "C" void b2l_try_end(const char *path);
+extern "C" bool b2l_early(void);                         /* B2LFramebuffer.cpp, b2l_early.h */
 static struct b2l_mali_irq gB2LGpuIrq;
 static uint32_t gB2LGpuIrqArmed;                /* a wait set the masks and wants the interrupt */
 static uint64_t gB2LGpuIrqCount, gB2LGpuIrqAt;  /* interrupts a wait had asked for; the last one's time */
@@ -3288,7 +3290,6 @@ B2LMali::clientBegin(bool draw)
 #define B2L_CHAIN_GROUP         128u
 #define B2L_CHAIN_AFTER_JOBS    10000u          /* some 1400 pictures: a minute or more after the home screen */
 #define B2L_CHAIN_TRIAL         5000u           /* chains started by the interrupt, and the mark goes */
-#define B2L_CHAIN_MARK_PATH     "/usr/local/lib/.b2l-gpu-chain"
 static unsigned gB2LChainGroup;
 
 void
@@ -3329,6 +3330,8 @@ B2LMali::chainStage(void *owner)
 /*
  * Round 144: chains are not handed over while iOS starts, and a kernel that
  * hung or fell twice in the first ones leaves it alone (bsd/dev/b2l_try.c).
+ * Round 151: from the first chains on when this build has got through all its
+ * trials in a start before (b2l_early.h).
  * b2l_gpu_chain=0: never.
  */
 void
@@ -3338,13 +3341,17 @@ B2LMali::chainTrial(void *owner, wait_result_t result __unused)
 	int wanted = 1;
 
 	PE_parse_boot_argn("b2l_gpu_chain", &wanted, sizeof(wanted));
-	while (wanted && self->boJobs < B2L_CHAIN_AFTER_JOBS) {
+	while (wanted && self->boJobs < B2L_EARLY_CHAINS) {
+		IOSleep(250);
+	}
+	const bool early = wanted && b2l_early();
+	while (wanted && !early && self->boJobs < B2L_CHAIN_AFTER_JOBS) {
 		IOSleep(2000);
 	}
 	if (!wanted || !gB2LGpuIrq.live) {
 		b2l_diag_record("B2L GPU CHAINS: off (%s): each chain is started by the queue's thread\n",
 		    wanted ? "no interrupt" : "b2l_gpu_chain=0");
-	} else if (!b2l_try_begin(B2L_CHAIN_MARK_PATH)) {
+	} else if (!early && !b2l_try_begin(B2L_CHAIN_MARK_PATH)) {
 		b2l_diag_record("B2L GPU CHAINS: off: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_CHAIN_MARK_PATH);
 	} else {
 		b2l_diag_record("B2L GPU CHAINS: from now on a chain's interrupt starts the next one\n");
@@ -3352,7 +3359,9 @@ B2LMali::chainTrial(void *owner, wait_result_t result __unused)
 		for (unsigned tries = 0; gB2LChainFollowedEver < B2L_CHAIN_TRIAL && tries < 600; tries++) {
 			IOSleep(1000);
 		}
-		b2l_try_end(B2L_CHAIN_MARK_PATH);
+		if (!early) {
+			b2l_try_end(B2L_CHAIN_MARK_PATH);
+		}
 		b2l_diag_record("B2L GPU CHAINS: the trial is over, %llu started by the interrupt\n", gB2LChainFollowedEver);
 	}
 	self->release();

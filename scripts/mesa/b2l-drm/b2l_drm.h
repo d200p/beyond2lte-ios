@@ -20,6 +20,14 @@ int b2l_drm_open(void);
 void *b2l_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset);
 int b2l_drm_munmap(void *addr, size_t length);
 void b2l_drm_note(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+/*
+ * Round 151: what went well, said only with b2l_mtl_trace=1 among the boot arguments (userspace/b2l-metal.c's word for
+ * its traces). Two lines in five of boot 161's kernel log were of this library: every shader translated, every pipeline
+ * with what it binds, each with a call into the kernel. What fails, and the figures of 600 command buffers, are still said.
+ */
+bool b2l_drm_talks(void);
+#define b2l_drm_detail(...) do { if (b2l_drm_talks()) { b2l_drm_note(__VA_ARGS__); } } while (0)
 /*
  * An IOSurface as a dma-buf for Mesa (resource_from_handle with
  * WINSYS_HANDLE_TYPE_FD): an fd whose size (lseek to the end) is bytes, which

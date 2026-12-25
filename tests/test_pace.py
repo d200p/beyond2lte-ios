@@ -22,6 +22,15 @@ int main(void)
 		assert(b2l_pace_class(n * REFRESH - REFRESH / 3) == want[n] && b2l_pace_class(n * REFRESH + REFRESH / 3) == want[n]);
 	}
 	assert(b2l_pace_class(0) == B2L_PACE_ON_TIME);
+	/* what the panel itself showed: a picture each refresh, one that stayed for two, a stop; and a picture that took the
+	 * place of another within a refresh is no refresh more */
+	struct b2l_pace_panel panel = { 0, 0 };
+	for (int i = 0; i < 99; i++) b2l_pace_shown(&panel, 1, REFRESH);
+	assert(panel.fresh == 99 && panel.again == 0 && b2l_pace_seen10(panel.fresh, panel.again) == 600);
+	b2l_pace_shown(&panel, 2, 2 * REFRESH);
+	b2l_pace_shown(&panel, 0, REFRESH / 9);
+	b2l_pace_shown(&panel, 3, B2L_PACE_STILL_NS + 1);
+	assert(panel.fresh == 100 && panel.again == 1 && b2l_pace_seen10(panel.fresh, panel.again) == 594 && b2l_pace_seen10(0, 0) == 0);
 	assert(b2l_pace_class(B2L_PACE_STILL_NS) == B2L_PACE_STUCK && b2l_pace_class(B2L_PACE_STILL_NS + 1) == B2L_PACE_STILL);
 	assert(b2l_pace_class(~0ull) == B2L_PACE_STILL && B2L_PACE_STILL == B2L_PACE_CLASSES);
 	assert(b2l_pace_rate10(0, 0) == 0 && b2l_pace_rate10(60, 1000000000ull) == 600 && b2l_pace_rate10(1608, 30000000000ull) == 536);

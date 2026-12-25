@@ -54,7 +54,7 @@ static struct b2l_log_ring console_ring;
 extern void b2l_fb_swap_snapshot(uint64_t out[7]);
 extern void b2l_fb_pace_snapshot(uint64_t out[6]); /* B2LFramebuffer.cpp, b2l_pace.h */
 extern void b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[11]);
-extern bool b2l_fb_flip_snapshot(uint64_t out[4]); /* the same, b2l_flip.h */
+extern bool b2l_fb_flip_snapshot(uint64_t out[7]); /* the same, b2l_flip.h */
 extern void b2l_fb_still_snapshot(uint64_t out[2]); /* the same: the frames that stand still */
 extern bool b2l_idle_snapshot(unsigned cpu,uint64_t out[4]); /* B2LCPU.cpp, b2l_idle_down.h */
 extern void b2l_ufs_disk_perf(uint64_t out[21]); /* bsd/dev/b2l_ufs_disk.h */
@@ -869,9 +869,12 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             struct b2l_answer answer;
             if(b2l_fb_answer_tell(&answer))b2l_early_trace("B2L ANSWER: the second after a finger left, %u times: the first picture after %llu ms, at worst %llu; the longest time without one under 42 ms %u times, under 100 %u, under 250 %u, more %u (at worst %llu ms)\n",
                 answer.looked,answer.first_sum/answer.looked/NSEC_PER_MSEC,answer.first_worst/NSEC_PER_MSEC,answer.classes[0],answer.classes[1],answer.classes[2],answer.classes[3],answer.hole_worst/NSEC_PER_MSEC);
-            uint64_t flips[4];
-            if(b2l_fb_flip_snapshot(flips)&&flips[0])b2l_early_trace("B2L FRAMES: %llu pictures shown whole, %llu never seen (the next one was ready first), %llu queued for a refresh; %llu refreshes of the panel\n",
+            uint64_t flips[7];
+            const bool flipping=b2l_fb_flip_snapshot(flips);
+            if(flipping&&flips[0])b2l_early_trace("B2L FRAMES: %llu pictures shown whole, %llu never seen (the next one was ready first), %llu queued for a refresh; %llu refreshes of the panel\n",
                 flips[0]-(flips[1]<flips[0]?flips[1]:flips[0]),flips[1],flips[2],flips[3]);
+            if(flipping&&flips[4]+flips[5]>=30)b2l_early_trace("B2L FRAMES: on the panel, while something moved: %llu.%llu new pictures a second; %llu of %llu refreshes showed the last one again\n",
+                flips[6]/10,flips[6]%10,flips[5],flips[4]+flips[5]);
             uint64_t still[2];b2l_fb_still_snapshot(still);
             if(still[1])b2l_early_trace("B2L FRAMES: nothing changed %llu times, and for %llu ms in all nothing was fetched for the panel\n",still[0],still[1]);
             {

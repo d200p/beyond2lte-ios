@@ -36,6 +36,33 @@ b2l_pace_rate10(uint64_t pictures, uint64_t moving_ns)
 }
 
 /*
+ * What the panel itself showed (round 151). A picture that comes a refresh late may find the one before it still queued
+ * (b2l_flip.h), and nobody sees that it was late; the classes above count it all the same. Here the panel's own refreshes
+ * are counted between two pictures it was asked to show: one, and every refresh had a picture of its own; each one more
+ * showed the last picture again. As above, a longer stop than B2L_PACE_STILL_NS is the screen at rest.
+ */
+struct b2l_pace_panel {
+	uint64_t fresh, again;
+};
+
+/* since_ns: from one asking to the next. (The panel's refreshes are not counted while it is let show the same: b2l_still.h.) */
+static inline void
+b2l_pace_shown(struct b2l_pace_panel *p, uint32_t refreshes, uint64_t since_ns)
+{
+	if (refreshes != 0 && since_ns <= B2L_PACE_STILL_NS) {
+		p->fresh++;
+		p->again += refreshes - 1;
+	}
+}
+
+/* Tenths of a new picture a second, on a panel that refreshes 60 times. */
+static inline uint64_t
+b2l_pace_seen10(uint64_t fresh, uint64_t again)
+{
+	return fresh + again == 0 ? 0 : (600 * fresh + (fresh + again) / 2) / (fresh + again);
+}
+
+/*
  * What a late picture was late for (round 144). The classes above count every gap under 250 ms as movement: a clock's
  * hand that moves twenty times a second, a finger that rests a moment, an animation whose app is slow to say what
  * comes next, all pull the figure down and no work on the drawing can mend them. The time from where the process that

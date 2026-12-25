@@ -29,7 +29,8 @@ assert runner.index("if (!kept) {\n\t\t\tself->lockRuntime();") < runner.index("
     runner.index("kept = b2l_mali_chain_ahead(&gB2LChains) != 0;") < runner.index("IOLockUnlock(self->runtimeLock);")
 assert "if (!begun) {\n\t\tcheckTemperature();" in submit and "if (!begun) {\n\t\tboSurfacesClean(true);" in submit
 # not while iOS starts, not with b2l_gpu_chain=0, and behind the mark of a try
-order = [trial.index(x) for x in ('"b2l_gpu_chain"', "boJobs < B2L_CHAIN_AFTER_JOBS", "b2l_try_begin(", "&gB2LChainOn, 1", "b2l_try_end(")]
+order = [trial.index(x) for x in ('"b2l_gpu_chain"', "boJobs < B2L_EARLY_CHAINS", "wanted && b2l_early()", "!early && self->boJobs < B2L_CHAIN_AFTER_JOBS",
+                                  "!early && !b2l_try_begin(", "&gB2LChainOn, 1", "if (!early) {", "b2l_try_end(")]
 assert order == sorted(order) and mali.count("&gB2LChainOn, 1") == 1
 SRC = r'''
 #include <cassert>

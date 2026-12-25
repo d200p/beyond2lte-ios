@@ -50,6 +50,7 @@ void pan_shader_compile_v7(nir_shader *nir, struct panfrost_compile_inputs *inpu
 
 static char said[512];
 #define b2l_drm_note(...) snprintf(said, sizeof(said), __VA_ARGS__)
+#define b2l_drm_detail b2l_drm_note
 
 #include "b2l_passes.inc"
 #include "b2l_ycc_nir.h"

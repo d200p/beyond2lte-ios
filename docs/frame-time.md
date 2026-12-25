@@ -250,3 +250,18 @@ deadline of its threads, so that a picture may take two refreshes. The pages
 are three with or without it, and how many are free is counted the same way.
 This kernel does not look at the time asked for: a picture goes to the panel
 when it is ready. Nothing to gain until it does.
+
+## Round 151: the first minute, and what a picture still cost
+
+Boots 157 to 161 on the phone; what is new here has only run on the computer.
+
+| Seen | Now |
+| --- | --- |
+| The first minutes went at 33 to 42 pictures a second, the rest at 57 to 60: the three ways of drawing faster begin late, each behind its mark | a build that got through all three trials starts with them on, from its second start (`b2l_early.h`; `b2l_early=0`: late as before; `tests/test_behind.py`, `test_mali_chain.py`) |
+| Every label on a buffer's memory was compared byte by byte before each command buffer: 0.4 ms a picture, up to 2.2 | a number of 128 bits stands for the pixels seen last (`scripts/mesa/b2l-target/b2l_same.h`; `tests/test_linear_fill.py`) |
+| The viewfinder's picture turned and scaled one pixel at a time: 17 to 27 ms on four processors, thirty times a second | the same bytes in about a seventh of it (`userspace/camera27/m2m_quick.h`; `tests/test_camera_transfer.py`) |
+| Two lines in five of the kernel's log were the graphics library's, one call into the kernel each | what went well is said only with `b2l_mtl_trace=1` |
+
+A late picture is not always one that is seen late: with three pages the one before may still be queued. `B2L FRAMES: on the
+panel` now says what the panel itself showed while something moved: new pictures, refreshes that showed one again, and what that
+makes a second. The old line stays, to hold against the boots before.

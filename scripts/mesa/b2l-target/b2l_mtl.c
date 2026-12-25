@@ -78,6 +78,7 @@
 #include "b2l_surface_at.h"
 #include "b2l_const_table.h"
 #include "b2l_turn.h"
+#include "b2l_same.h"
 
 #define B2L_EXPORT __attribute__((visibility("default")))
 
@@ -353,6 +354,8 @@ struct b2l_mtl_device {
 	unsigned long state_set, state_skipped;         /* for execute_summary */
 	uint64_t draw_us, draw_vbo_us, linear_us;       /* M4 (boot 86): where encoding goes */
 	unsigned linear_uploads, linear_unchanged, linear_writebacks;
+	uint8_t *linear_room;           /* round 151: linear_room() */
+	size_t linear_room_bytes;
 	unsigned linear_most;           /* boot 96: the most textures on buffers one command buffer used */
 	/* M4: pipelines kept by their functions and descriptor (render_pipeline_new). */
 	struct kept_pipeline {
@@ -457,7 +460,7 @@ no_fragment(struct b2l_mtl_device *dev)
 		state.type = PIPE_SHADER_IR_NIR;
 		state.ir.nir = b.shader;        /* the driver's from here */
 		dev->no_fs = dev->pipe->create_fs_state(dev->pipe, &state);
-		b2l_drm_note("mtl: a draw with no fragment function: a fragment shader that does nothing %s",
+		b2l_drm_detail("mtl: a draw with no fragment function: a fragment shader that does nothing %s",
 		    dev->no_fs != NULL ? "made for it" : "could NOT be made, such draws are left out");
 	}
 	return dev->no_fs;
@@ -545,7 +548,7 @@ device_open(char *why, size_t why_size)
 	if (pthread_create(&trimmer, NULL, trim_main, dev) == 0) {
 		pthread_detach(trimmer);
 	}
-	b2l_drm_note("mtl M2: device on %s, a context of its own", screen->get_name(screen));
+	b2l_drm_detail("mtl M2: device on %s, a context of its own", screen->get_name(screen));
 	return dev;
 }
 
@@ -1027,7 +1030,7 @@ gone_put(struct b2l_mtl_device *dev, struct obj *o, void (*locked)(void *), void
 		static unsigned left;
 		const unsigned n = __atomic_add_fetch(&left, 1, __ATOMIC_RELAXED);
 		if (n == 1 || n == 100 || n % 5000 == 0) {
-			b2l_drm_note("mtl: %u textures and buffers let go of with the device busy, left for later (each waited for "
+			b2l_drm_detail("mtl: %u textures and buffers let go of with the device busy, left for later (each waited for "
 			    "the GPU before round 144)", n);
 		}
 	}
@@ -1256,7 +1259,7 @@ buffer_ready(struct b2l_mtl_buffer *b)
 		b->lazy = false;
 	}
 	if (++lazy_made <= 8) {
-		b2l_drm_note("mtl: a shared buffer of %llu bytes used by the GPU as a buffer: its copy made (%u so far)",
+		b2l_drm_detail("mtl: a shared buffer of %llu bytes used by the GPU as a buffer: its copy made (%u so far)",
 		    (unsigned long long)b->length, lazy_made);
 	}
 	return true;
@@ -1325,12 +1328,13 @@ struct b2l_mtl_texture {
 	 * buffer that uses it and written back after one that draws into it. */
 	struct b2l_mtl_buffer *linear_buffer;
 	uint64_t linear_offset, linear_row;
-	/* M4 (boot 86): the pixels last copied in or out, packed rows; a command
-	 * buffer copies the buffer in only when they differ (832 x 466 BGRA8 is
-	 * 1.5 MB at every command buffer otherwise). */
-	uint8_t *linear_copy;
+	/* M4 (boot 86): the pixels last copied in or out, as a number (b2l_same.h; a
+	 * copy of them until round 151); a command buffer copies the buffer in only
+	 * when it is another one (832 x 466 BGRA8 is 1.5 MB at every command buffer
+	 * otherwise). */
+	struct b2l_same linear_same;
 	size_t linear_packed_row;
-	bool linear_filled;             /* round 137: the storage holds the pixels that linear_copy says */
+	bool linear_filled;             /* round 137: the storage holds the pixels that linear_same says */
 	uint64_t own_bytes;             /* M4 (boot 91): counted in alive_texture_bytes */
 	bool cpu_tiled;                 /* made without AFBC, for the CPU's writes */
 	/* Round 124 (boot 123): MTLPixelFormatStencil8 as an attachment, kept as
@@ -1427,7 +1431,6 @@ texture_gone_last(void *self)
 	obj_unref(t->linear_buffer);    /* after the lock: a buffer takes it to go */
 	obj_unref(t->turn_into);
 	obj_unref(t->turn_root);
-	free(t->linear_copy);
 	free(t);
 }
 
@@ -1560,7 +1563,7 @@ texture_born_locked(struct b2l_mtl_texture *t)
 	const uint64_t all_us = __atomic_add_fetch(&blanked_us, now_us() - z0, __ATOMIC_RELAXED);
 	const unsigned n = __atomic_add_fetch(&blanked, 1, __ATOMIC_RELAXED);
 	if (n <= 4 || n % 500 == 0) {
-		b2l_drm_note("mtl M4: a new %s %ux%u written with zeroes, as an iPhone's reads (%u so far, %llu ms in all)",
+		b2l_drm_detail("mtl M4: a new %s %ux%u written with zeroes, as an iPhone's reads (%u so far, %llu ms in all)",
 		    util_format_short_name(t->format), r->width0, r->height0, n, (unsigned long long)(all_us / 1000));
 	}
 	free(zeroes);
@@ -1868,6 +1871,18 @@ texture_new(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc,
 static void texture_read_locked(struct b2l_mtl_texture *t, const struct pipe_box *box, uint32_t level, uint8_t *out,
     uint64_t bytes_per_row, uint64_t bytes_per_image);
 
+/* Room for one texture's pixels on their way in, kept from one to the next. Under dev->lock. */
+static uint8_t *
+linear_room(struct b2l_mtl_device *dev, size_t bytes)
+{
+	if (bytes > dev->linear_room_bytes) {
+		free(dev->linear_room);
+		dev->linear_room = malloc(bytes);
+		dev->linear_room_bytes = dev->linear_room != NULL ? bytes : 0;
+	}
+	return dev->linear_room;
+}
+
 /* M4: the texture's pixels from its buffer, or back into it. Under dev->lock. */
 static void
 linear_sync(struct b2l_mtl_texture *t, bool to_buffer)
@@ -1886,39 +1901,39 @@ linear_sync(struct b2l_mtl_texture *t, bool to_buffer)
 	if (to_buffer) {
 		texture_read_locked(t, &box, 0, buffer_cpu(b) + t->linear_offset, t->linear_row, 0);
 		dev->linear_writebacks++;
-		for (unsigned y = 0; t->linear_copy != NULL && y < height; y++) {
-			memcpy(t->linear_copy + y * row, src + y * t->linear_row, row);
-		}
+		t->linear_same = b2l_same_of(src, (size_t)t->linear_row, row, height);
 	} else {
-		/* Round 137 (boot 140): never before the first fill. linear_copy comes from malloc with what it held, and
-		 * a label made again ("Foto", the battery's figures) often got the block its twin had just freed, with
-		 * these very pixels in it: "the same", nothing copied, and the new storage was drawn with what
-		 * Panfrost's cache had left there, the compressed rows of an older target. */
-		bool same = t->linear_copy != NULL && t->linear_filled;
-		for (unsigned y = 0; same && y < height; y++) {
-			same = memcmp(t->linear_copy + y * row, src + y * t->linear_row, row) == 0;
+		/* Round 137 (boot 140): never before the first fill. What was kept to compare with came from malloc with
+		 * what it held, and a label made again ("Foto", the battery's figures) often got the block its twin had
+		 * just freed, with these very pixels in it: "the same", nothing copied, and the new storage was drawn with
+		 * what Panfrost's cache had left there, the compressed rows of an older target. */
+		if (t->linear_filled) {
+			const struct b2l_same now = b2l_same_of(src, (size_t)t->linear_row, row, height);
+			if (now.is[0] == t->linear_same.is[0] && now.is[1] == t->linear_same.is[1]) {
+				dev->linear_unchanged++;
+				dev->linear_us += now_us() - t0;
+				return;
+			}
 		}
-		if (same) {
-			dev->linear_unchanged++;
-			dev->linear_us += now_us() - t0;
-			return;
-		}
-		/* What the caller may still be writing is read once, into the copy, and the storage filled from the copy:
-		 * the two never differ. The map is texture_subdata's, which says nothing when it is refused: then the
-		 * storage is not filled, and the next command buffer tries again. */
+		/* What the caller may still be writing is read once, into the device's room for it, and the storage filled
+		 * from there: the storage and its number never differ. No room: copied straight, and again next time. The
+		 * map is texture_subdata's, which says nothing when it is refused: then the storage is not filled, and the
+		 * next command buffer tries again. */
 		const uint8_t *from = src;
 		size_t from_row = (size_t)t->linear_row;
-		if (t->linear_copy != NULL) {
+		uint8_t *room = linear_room(dev, row * height);
+		if (room != NULL) {
 			for (unsigned y = 0; y < height; y++) {
-				memcpy(t->linear_copy + y * row, src + y * t->linear_row, row);
+				memcpy(room + y * row, src + y * t->linear_row, row);
 			}
-			from = t->linear_copy;
+			t->linear_same = b2l_same_of(room, row, row, height);
+			from = room;
 			from_row = row;
 		}
 		struct pipe_transfer *transfer = NULL;
 		uint8_t *to = pipe_texture_map_3d(dev->pipe, t->res, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, 0, 0, 0,
 		    (int)t->res->width0, (int)height, 1, &transfer);
-		t->linear_filled = to != NULL;
+		t->linear_filled = to != NULL && room != NULL;
 		if (to != NULL) {
 			for (unsigned y = 0; y < height; y++) {
 				memcpy(to + (size_t)y * transfer->stride, from + y * from_row, row);
@@ -1984,14 +1999,13 @@ texture_from_buffer(struct b2l_mtl_buffer *b, const struct b2l_mtl_texture_desc 
 	t->linear_offset = offset;
 	t->linear_row = bytes_per_row;
 	t->linear_packed_row = (size_t)row;
-	t->linear_copy = malloc((size_t)row * d.height);   /* NULL: every command buffer copies */
 	pthread_mutex_lock(&b->dev->lock);
 	linear_sync(t, false);
 	b->dev->pending = true;
 	pthread_mutex_unlock(&b->dev->lock);
 	static unsigned noted;
 	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 16) {
-		b2l_drm_note("mtl M4: a linear texture on a buffer: %ux%u %s, rows of %llu bytes at %llu (storage of its own, "
+		b2l_drm_detail("mtl M4: a linear texture on a buffer: %ux%u %s, rows of %llu bytes at %llu (storage of its own, "
 		    "synchronised at each command buffer)", d.width, d.height, util_format_short_name(format),
 		    (unsigned long long)bytes_per_row, (unsigned long long)offset);
 	}
@@ -2476,7 +2490,7 @@ texture_ycc(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *desc,
 	}
 	static unsigned said;
 	if (p_atomic_inc_return(&said) <= 8) {
-		b2l_drm_note("mtl M4: pid %d pixel format %u over surface %u '%c%c%c%c' %ux%u: %u bits, %s range, matrix %s",
+		b2l_drm_detail("mtl M4: pid %d pixel format %u over surface %u '%c%c%c%c' %ux%u: %u bits, %s range, matrix %s",
 		    (int)getpid(), desc->pixel_format, IOSurfaceGetID(surface), (int)(type >> 24 & 0xff),
 		    (int)(type >> 16 & 0xff), (int)(type >> 8 & 0xff), (int)(type & 0xff), w, h, ycc.bits,
 		    held.video ? "video" : "full", matrix);
@@ -2552,7 +2566,7 @@ texture_turned(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *de
 	}
 	static unsigned said;
 	if (p_atomic_inc_return(&said) <= 12) {
-		b2l_drm_note("mtl: a turned texture: %ux%u %s, rotation %u, over surface %u (%zux%zu, rows of %zu bytes)",
+		b2l_drm_detail("mtl: a turned texture: %ux%u %s, rotation %u, over surface %u (%zux%zu, rows of %zu bytes)",
 		    desc->width, desc->height, util_format_short_name(t->format), desc->rotation, IOSurfaceGetID(surface), sw, sh,
 		    stride);
 	}
@@ -3405,7 +3419,7 @@ library_module(struct b2l_mtl_library *l, uint32_t index)
 	pthread_mutex_unlock(&l->modules_lock);
 	if (new_here && us != 0) {
 		const unsigned n = __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
-		if (n <= 12 || n % 50 == 0 || m->module == NULL) {
+		if (m->module == NULL || ((n <= 12 || n % 50 == 0) && b2l_drm_talks())) {
 			b2l_drm_note("mtl M4: %s: module read once in %llu ms (%u bytes of bitcode)%s%s; %u read so far",
 			    l->lib.functions[index].name, (unsigned long long)(us / 1000),
 			    (unsigned)l->lib.functions[index].bitcode_size,
@@ -3414,13 +3428,13 @@ library_module(struct b2l_mtl_library *l, uint32_t index)
 	} else if (new_here) {
 		const unsigned n = __atomic_add_fetch(&shared, 1, __ATOMIC_RELAXED);
 		if (n <= 2 || n % 50 == 0) {
-			b2l_drm_note("mtl M4: %s: module of an earlier library with the same bytes (%u times so far, %u modules read)",
+			b2l_drm_detail("mtl M4: %s: module of an earlier library with the same bytes (%u times so far, %u modules read)",
 			    l->lib.functions[index].name, n, __atomic_load_n(&reads, __ATOMIC_RELAXED));
 		}
 	} else if (m != NULL && m->module != NULL) {
 		const unsigned n = __atomic_add_fetch(&reuses, 1, __ATOMIC_RELAXED);
 		if (n == 1 || n == 10 || n % 100 == 0) {
-			b2l_drm_note("mtl M4: a module read before used again (%u times so far, %u modules read)", n,
+			b2l_drm_detail("mtl M4: a module read before used again (%u times so far, %u modules read)", n,
 			    __atomic_load_n(&reads, __ATOMIC_RELAXED));
 		}
 	}
@@ -3707,7 +3721,7 @@ function_share(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const uns
 	f->instructions = twin->instructions;
 	f->translate_ms = 0;
 	if (hits <= 40 || hits % 100 == 0) {
-		b2l_drm_note("mtl M4: %s: translated before with the same constants, shared (%u ms saved; %u shared, "
+		b2l_drm_detail("mtl M4: %s: translated before with the same constants, shared (%u ms saved; %u shared, "
 		    "%u ms in all)", twin->library->lib.functions[twin->index].name, twin->translate_ms, hits, saved);
 	}
 	return true;
@@ -4012,7 +4026,7 @@ function_translate(struct b2l_mtl_device *dev, struct b2l_mtl_function *f)
 			static unsigned from_disk;
 			const unsigned n = __atomic_add_fetch(&from_disk, 1, __ATOMIC_RELAXED);
 			if (n <= 24 || n % 100 == 0) {
-				b2l_drm_note("mtl M4: %s: translation read from the disk cache in %u ms (%u so far)",
+				b2l_drm_detail("mtl M4: %s: translation read from the disk cache in %u ms (%u so far)",
 				    f->library->lib.functions[f->index].name, f->translate_ms, n);
 			}
 			function_keep(dev, f, key);
@@ -4038,7 +4052,7 @@ function_translate(struct b2l_mtl_device *dev, struct b2l_mtl_function *f)
 			static unsigned noted;
 			const struct b2l_const_tables t = b2l_const_tables(f->nir);
 			if ((t.reads != 0 || t.left != 0) && (t.left != 0 || __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24)) {
-				b2l_drm_note("mtl M2: %s: %u reads of a table of constants made choices, of %u places at most%s",
+				b2l_drm_detail("mtl M2: %s: %u reads of a table of constants made choices, of %u places at most%s",
 				    mf->name, t.reads, t.places, t.left != 0 ? "; SOME LEFT, they read 0" : "");
 			}
 			tidy(f->nir);
@@ -4289,7 +4303,7 @@ link_varyings(nir_shader *fs, const struct air_shader_info *vi, const struct air
 			 * reads zeros there) */
 			static unsigned said;
 			if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 24) {
-				b2l_drm_note("mtl M2: fragment input %s (%s, %u components) is no output of the vertex function "
+				b2l_drm_detail("mtl M2: fragment input %s (%s, %u components) is no output of the vertex function "
 				    "(%u outputs): it reads zeros", in->link != NULL ? in->link : "?", in->name != NULL ? in->name : "?",
 				    in->components, vi->num_varyings);
 			}
@@ -4339,7 +4353,7 @@ prepare_for_gallium(nir_shader *nir)
 	nir_shader_intrinsics_pass(nir, widen_image_store, nir_metadata_control_flow, &stores);
 	static unsigned noted;
 	if (stores != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24) {
-		b2l_drm_note("mtl M2: %u writes of a texture narrower than 32 bits made 32-bit (a %s function)", stores,
+		b2l_drm_detail("mtl M2: %u writes of a texture narrower than 32 bits made 32-bit (a %s function)", stores,
 		    nir->info.stage == MESA_SHADER_COMPUTE ? "compute" : nir->info.stage == MESA_SHADER_FRAGMENT ? "fragment" :
 		    "vertex");
 	}
@@ -4503,7 +4517,7 @@ stage_bindings_of(const struct air_shader_info *info, nir_shader *nir, const cha
 	b->ubos_read = read;
 	static unsigned noted;
 	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24) {
-		b2l_drm_note("mtl M2: %s: %u constant buffers by number, %d read (0x%x): numbered again from 0%s", name, before, n,
+		b2l_drm_detail("mtl M2: %s: %u constant buffers by number, %d read (0x%x): numbered again from 0%s", name, before, n,
 		    read, n >= COMPACT_UBOS_FROM ? "; STILL 16 or more" : "");
 	}
 }
@@ -4740,7 +4754,7 @@ note_fragment(struct b2l_mtl_function *f, nir_shader *fs)
 		}
 	}
 	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
-		b2l_drm_note("mtl M2: fragment %s: %u of %u constants supplied (%u nonzero, digest %08x); writes 0x%llx, "
+		b2l_drm_detail("mtl M2: fragment %s: %u of %u constants supplied (%u nonzero, digest %08x); writes 0x%llx, "
 		    "%u output stores, %u framebuffer fetches%s, %u UBO loads, %u discards, scratch %u loads %u stores",
 		    function_name(f), supplied, f->num_constants, nonzero, digest,
 		    (unsigned long long)fs->info.outputs_written, stores, fetches,
@@ -4835,7 +4849,7 @@ fix_outputs(nir_shader *nir, bool no_psiz, const char *name)
 	_mesa_set_destroy(removed, NULL);
 	if (dangling != 0 || extra != 0) {
 		nir_opt_dce(nir);
-		b2l_drm_note("mtl M2: %s: %u stores to undeclared outputs dropped, %u point-size outputs removed "
+		b2l_drm_detail("mtl M2: %s: %u stores to undeclared outputs dropped, %u point-size outputs removed "
 		    "(%u stores)%s", name, dangling, extra, psiz_stores, no_psiz ? ", no-psiz" : "");
 	}
 }
@@ -5390,7 +5404,7 @@ fold_scratch(nir_shader *nir, const char *name, const char *label)
 	forward_scratch(nir, &r);
 	drop_unused_fetch(nir, &r);
 	if ((r.loads != 0 || r.stores_dropped != 0 || r.fbfetch_before != r.fbfetch_after) && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 60) {
-		b2l_drm_note("mtl M2: %s: scratch %u of %u loads forwarded, %u kept in registers, %u stores dropped, %u -> %u bytes%s",
+		b2l_drm_detail("mtl M2: %s: scratch %u of %u loads forwarded, %u kept in registers, %u stores dropped, %u -> %u bytes%s",
 		    name, r.forwarded, r.loads, r.in_registers, r.stores_dropped, r.bytes_before, r.bytes_after,
 		    r.fbfetch_before && !r.fbfetch_after ? ", framebuffer fetch no longer needed" : "");
 	}
@@ -5523,7 +5537,7 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 		struct b2l_mtl_render_pipeline *kept = pipeline_kept(dev, pkey, &hits);
 		if (kept != NULL) {
 			if (hits <= 24 || hits % 200 == 0) {
-				b2l_drm_note("mtl M4: pipeline %s + %s: the same as one made before, given again (%u so far)",
+				b2l_drm_detail("mtl M4: pipeline %s + %s: the same as one made before, given again (%u so far)",
 				    function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "-", hits);
 			}
 			return kept;
@@ -5557,7 +5571,7 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 		static unsigned noted;
 		const uint32_t dropped = drop_missing_targets(fs, desc);
 		if (dropped != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
-			b2l_drm_note("mtl M2: %s: colour outputs 0x%x have no attachment; their stores dropped",
+			b2l_drm_detail("mtl M2: %s: colour outputs 0x%x have no attachment; their stores dropped",
 			    function_name(desc->fragment), dropped);
 		}
 	}
@@ -5565,7 +5579,7 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 		static unsigned noted;
 		const unsigned widened = widen_varyings(vs, fs);
 		if (widened != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
-			b2l_drm_note("mtl M2: %s + %s: %u varyings narrower than 32 bits made 32-bit in both stages",
+			b2l_drm_detail("mtl M2: %s + %s: %u varyings narrower than 32 bits made 32-bit in both stages",
 			    function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "no fragment function",
 			    widened);
 		}
@@ -5601,7 +5615,7 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 			after++;
 		}
 		if (after != before && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 40) {
-			b2l_drm_note("mtl M2: %s: %u of %u vertex inputs not read, removed; the other %u numbered from 0",
+			b2l_drm_detail("mtl M2: %s: %u of %u vertex inputs not read, removed; the other %u numbered from 0",
 			    function_name(desc->vertex), before - after, before, after);
 		}
 	}
@@ -5776,13 +5790,13 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 	const bool note_pipeline = pipeline_n <= 40 || pipeline_n % 100 == 0 || report->translate_ms >= 500 ||
 	    report->compile_ms >= 500;
 	if (note_pipeline)
-	b2l_drm_note("mtl M2: pipeline %s + %s: AIR %u ms, Panfrost %u ms; %u + %u NIR instructions, "
+	b2l_drm_detail("mtl M2: pipeline %s + %s: AIR %u ms, Panfrost %u ms; %u + %u NIR instructions, "
 	    "varyings %u linked %u unmatched, %u vertex elements",
 	    function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "-",
 	    report->translate_ms, report->compile_ms, report->vs_instructions, report->fs_instructions,
 	    report->varyings_linked, report->varyings_unmatched, report->attributes);
 	if ((vs_hit || fs_hit) && (shader_hits <= 40 || shader_hits % 100 == 0)) {
-		b2l_drm_note("mtl M4: pipeline %s + %s: %s%s%s made before for the same NIR, shared (%u shared, %u ms "
+		b2l_drm_detail("mtl M4: pipeline %s + %s: %s%s%s made before for the same NIR, shared (%u shared, %u ms "
 		    "saved in all)", function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "-",
 		    vs_hit ? "vertex shader" : "", vs_hit && fs_hit ? " and " : "", fs_hit ? "fragment shader" : "",
 		    shader_hits, shader_saved);
@@ -5805,7 +5819,7 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 	const struct stage_bindings *bv = &p->bind[B2L_MTL_VERTEX], *bf = &p->bind[B2L_MTL_FRAGMENT];
 	char text[64];
 	if (note_pipeline)
-	b2l_drm_note("mtl M2: pipeline %s binds: UBOs %u + %u, SSBOs 0x%x + 0x%x, textures 0x%x + 0x%x (null 0x%x), "
+	b2l_drm_detail("mtl M2: pipeline %s binds: UBOs %u + %u, SSBOs 0x%x + 0x%x, textures 0x%x + 0x%x (null 0x%x), "
 	    "images 0x%x + 0x%x, samplers 0x%x + 0x%x (%u inline), vertex buffers 0x%x (zero slot %d)%s",
 	    function_name(desc->vertex), bv->ubos, bf->ubos, bv->ssbo_mask, bf->ssbo_mask, bv->texture_mask,
 	    bf->texture_mask, bv->null_texture_mask | bf->null_texture_mask, bv->image_mask, bf->image_mask,
@@ -5938,7 +5952,7 @@ compute_pipeline_new(struct b2l_mtl_device *dev, struct b2l_mtl_function *functi
 	}
 	p->max_threads = report->max_threads;
 	char text[64];
-	b2l_drm_note("mtl M2: compute %s: AIR %u ms, Panfrost %u ms; %u NIR instructions, %u threads at most, "
+	b2l_drm_detail("mtl M2: compute %s: AIR %u ms, Panfrost %u ms; %u NIR instructions, %u threads at most, "
 	    "SIMD %u, %u threadgroup bytes; UBOs %u, SSBOs 0x%x, textures 0x%x, images 0x%x, samplers 0x%x%s",
 	    function_name(function), report->translate_ms, report->compile_ms, report->instructions,
 	    report->max_threads, report->simd_width, report->threadgroup_bytes, p->bind.ubos, p->bind.ssbo_mask,
@@ -6788,7 +6802,7 @@ constant_unaligned(struct b2l_mtl_device *dev, const struct b2l_mtl_buffer *b, u
 	}
 	static unsigned noted;
 	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 2) {
-		b2l_drm_note("mtl: a constant buffer begins at byte %llu, not a multiple of 16: copied (%u bytes read)",
+		b2l_drm_detail("mtl: a constant buffer begins at byte %llu, not a multiple of 16: copied (%u bytes read)",
 		    (unsigned long long)offset, fixed);
 	}
 	struct pipe_resource *res = NULL;
@@ -7542,7 +7556,9 @@ exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct
  * what the passes before it left, one that goes on with their batch would find
  * what was there before them. Not for the first command buffers of a process:
  * iOS starts as it did, and the first two summaries have the figures without
- * this.
+ * this. (Round 151: unless the kernel lets this process go on while the GPU
+ * draws. It says so from the first pictures on when this very build has got
+ * through all its trials before, b2l_early.h.)
  * b2l_gpu_again=0 turns it off.
  */
 #define PASS_AGAIN_AFTER        1200u   /* command buffers: two of execute_summary's periods */
@@ -7659,7 +7675,7 @@ pass_keeps(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *pass)
 	if (off < 0) {
 		off = switched_off("b2l_gpu_again=0");
 	}
-	if (off || cb->dev->serial <= PASS_AGAIN_AFTER || util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) == 0) {
+	if (off || (cb->dev->serial <= PASS_AGAIN_AFTER && !b2l_drm_ahead()) || util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) == 0) {
 		return false;
 	}
 	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
@@ -7838,7 +7854,7 @@ exec_resolve(struct b2l_mtl_device *dev, const struct b2l_mtl_attachment *a, uns
 	dev->pending = true;
 	static unsigned noted;
 	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 4) {
-		b2l_drm_note("mtl: %s %ux%u, %u samples, resolved into %s", util_format_short_name(from->format), w, h,
+		b2l_drm_detail("mtl: %s %ux%u, %u samples, resolved into %s", util_format_short_name(from->format), w, h,
 		    from->res->nr_samples, util_format_short_name(to->format));
 	}
 }
@@ -8092,7 +8108,7 @@ exec_mipmaps(struct b2l_mtl_device *dev, struct b2l_mtl_texture *t, char *first,
 	dev->pending = true;
 	static unsigned noted;
 	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 16) {
-		b2l_drm_note("mtl M4: generateMipmapsForTexture: %s %ux%u, levels %u-%u made", util_format_short_name(t->format),
+		b2l_drm_detail("mtl M4: generateMipmapsForTexture: %s %ux%u, levels %u-%u made", util_format_short_name(t->format),
 		    t->res->width0, t->res->height0, base + 1, last);
 	}
 }
@@ -8347,7 +8363,7 @@ turned_write(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, char *why, siz
 		exec_draw(dev, st, &draw, why, why_size);
 		st->in_pass = false;
 		if (dev->turned_written++ == 0) {
-			b2l_drm_note("mtl: the first turned picture is on its surface's way (%ux%u, rotation %u)",
+			b2l_drm_detail("mtl: the first turned picture is on its surface's way (%ux%u, rotation %u)",
 			    picture->res->width0, picture->res->height0, picture->desc.rotation);
 		}
 	}

@@ -33,6 +33,7 @@ SRC = r'''
 #include "b2l_flip.h"
 #include "b2l_behind.h"
 #include "b2l_ahead.h"
+#include "b2l_early.h"
 struct b2l_fb_picture { uint64_t from, chains; };
 #ifndef __unused
 #define __unused __attribute__((unused))
@@ -126,7 +127,7 @@ static void PE_parse_boot_argn(const char *name, void *value, unsigned size)
 		memcpy(value, &ahead_arg, size);
 		return;
 	}
-	assert(strcmp(name, "b2l_fb_behind") == 0);
+	assert(strcmp(name, "b2l_fb_behind") == 0 || strcmp(name, "b2l_early") == 0);
 	memcpy(value, &wanted_arg, size);
 }
 class AppleCLCD {
@@ -149,7 +150,7 @@ public:
 	uint32_t fAheadRuns = 0, fAheadLate = 0;
 	uint64_t fAheadLast = 0, fAheadTicks = 0, fAheadMaxTicks = 0;
 	void aheadWait(const Job *job);
-	void aheadTry(void);
+	void aheadTry(bool early);
 	uint8_t *fShadow = nullptr;
 	bool fShadowValid = false;
 	b2l_flip fFlip{};
@@ -203,14 +204,25 @@ bool AppleCLCD::copyScaled(B2LSurface *s, const Layer *, bool, uint64_t *, uint6
 /* bsd/dev/b2l_try.c, the clock and the threads, as the trial needs them */
 static bool try_allowed = true;
 static unsigned begun, ended, started, slept_for, ahead_begun, ahead_ended;
+/* the marks on the disk: what a start before this one left (b2l_early.h) */
+static bool chain_proven, behind_proven, ahead_proven, early_allowed = true;
+static unsigned early_begun, early_ended, looked_up;
+static bool b2l_try_done(const char *path)
+{
+	assert(locks == 0);
+	looked_up++;
+	return strcmp(path, B2L_CHAIN_MARK_PATH) == 0 ? chain_proven : strcmp(path, B2L_BEHIND_MARK_PATH) == 0 ? behind_proven :
+	    strcmp(path, B2L_AHEAD_MARK_PATH) == 0 ? ahead_proven : (assert(!"another mark"), false);
+}
 static bool b2l_try_begin(const char *path)
 {
+	if (strcmp(path, B2L_EARLY_MARK_PATH) == 0) { ++early_begun; return early_allowed; }
 	if (strcmp(path, B2L_AHEAD_MARK_PATH) == 0) { ++ahead_begun; return try_allowed; }
 	assert(strcmp(path, "/usr/local/lib/.b2l-behind") == 0);
 	++begun;
 	return try_allowed;
 }
-static void b2l_try_end(const char *path) { ++(strcmp(path, B2L_AHEAD_MARK_PATH) == 0 ? ahead_ended : ended); }
+static void b2l_try_end(const char *path) { if (strcmp(path, B2L_EARLY_MARK_PATH) == 0) { ++early_ended; return; } ++(strcmp(path, B2L_AHEAD_MARK_PATH) == 0 ? ahead_ended : ended); }
 static unsigned ahead_a_sleep, goes_away_at;
 static unsigned pictures_a_sleep;
 static void IOSleep(unsigned ms) { slept_for += ms; fb.fAheadRuns += ahead_a_sleep; if (goes_away_at != 0 && fb.fAheadRuns >= goes_away_at) b2l_fb_pace_pid = 67; fb.fGpuFrames += pictures_a_sleep; if (started) fb.fBehindRuns += pictures_a_sleep; }
@@ -296,6 +308,36 @@ int main()
 	fb.fBehindRuns = 0;
 	fb.fLastGpuFrame = fb.fGpuFrames;
 
+	/* Round 151: this build got through all three in a start before: they begin with the first pictures, behind one mark. */
+	const unsigned begun_before = begun, ended_before = ended, ahead_before = ahead_begun;
+	const auto again = [&](unsigned from) { gB2LEarly = B2L_EARLY_UNKNOWN; fb.fLastGpuFrame = fb.fGpuFrames = from; fb.fBehindRuns = 0; fb.fAheadRuns = 0;
+		b2l_fb_ahead_on = false; b2l_fb_pace_pid = 66; goes_away_at = 0; pictures_a_sleep = 15; ahead_a_sleep = 60; };
+	chain_proven = behind_proven = ahead_proven = true;
+	ahead_arg = 1;
+	again(0);
+	AppleCLCD::behindTrial(&fb, 0);
+	assert(started == 2 && b2l_fb_ahead_on && early_begun == 1 && early_ended == 1 && fb.fAheadRuns >= 1500 && fb.fGpuFrames < 1000);
+	assert(begun == begun_before && ended == ended_before && ahead_begun == ahead_before);     /* their own marks stay as they are */
+	const unsigned asked = looked_up;
+	assert(b2l_early() && b2l_early() && looked_up == asked);                                   /* once in a start: for the chains too */
+	/* the window server goes away in the middle of it: off, and the mark stays */
+	again(0); goes_away_at = 600;
+	AppleCLCD::behindTrial(&fb, 0);
+	assert(!b2l_fb_ahead_on && early_begun == 2 && early_ended == 1);
+	/* any one of the three not got through, two starts that never ended it, b2l_early=0 ... : late, each behind its own mark */
+	for (unsigned k = 0; k < 4; k++) {
+		chain_proven = k != 0; behind_proven = k != 1; ahead_proven = k != 2; early_allowed = k != 3;
+		again(0); pictures_a_sleep = 100; ahead_a_sleep = 100;
+		const unsigned b = begun, e = ended, a = ahead_begun, y = early_ended;
+		AppleCLCD::behindTrial(&fb, 0);
+		assert(fb.fGpuFrames >= 3000 && begun == b + 1 && ended == e + 1 && ahead_begun == a + 1 && early_ended == y && !b2l_early());
+	}
+	assert(early_begun == 3);
+	ahead_arg = 0;
+	begun = 2; ended = 1; started = 1; ahead_begun = ahead_ended = 0; ahead_a_sleep = 0; goes_away_at = 0; b2l_fb_ahead_on = false;
+	fb.fBehindRuns = 0; fb.fAheadRuns = 0;
+	fb.fLastGpuFrame = fb.fGpuFrames;
+
 	/* The thread draws, whenever it gets to it. */
 	fb.fBehindOn = true;
 	server_may_run = true;
@@ -350,21 +392,21 @@ int main()
 
 	/* ---- round 148: the try. Not wanted; two that never ended; the process that draws goes away; one that goes */
 	ahead_arg = 0;
-	fb.aheadTry();
+	fb.aheadTry(false);
 	assert(ahead_begun == 0 && !b2l_fb_ahead_on && strstr(said[(lines - 1) % 8], "b2l_gpu_ahead=0") != nullptr);
 	ahead_arg = 1;
 	try_allowed = false;
-	fb.aheadTry();
+	fb.aheadTry(false);
 	assert(ahead_begun == 1 && !b2l_fb_ahead_on && strstr(said[(lines - 1) % 8], "TWO TRIES") != nullptr);
 	try_allowed = true;
 	ahead_a_sleep = 50;
 	pictures_a_sleep = 0;
 	goes_away_at = 1000;
-	fb.aheadTry();
+	fb.aheadTry(false);
 	assert(ahead_begun == 2 && ahead_ended == 0 && !b2l_fb_ahead_on && strstr(said[(lines - 1) % 8], "WENT AWAY") != nullptr);
 	goes_away_at = 0;
 	fb.fAheadRuns = 0;
-	fb.aheadTry();                                  /* the process there is now */
+	fb.aheadTry(false);                                  /* the process there is now */
 	assert(ahead_begun == 3 && ahead_ended == 1 && b2l_fb_ahead_on && fb.fAheadRuns == B2L_AHEAD_TRIAL);
 	fb.fAheadRuns = 0;
 
