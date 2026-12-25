@@ -150,7 +150,8 @@ WebCore a jump to 23 words of ARMv8.0 with the same result and the same flags,
 in zeros at the end of the same mappings. FCVTZS to 64 bits is right modulo
 2^32 for everything under 2^63; what is larger goes to the kernel as before.
 62 places in other libraries stay as they are. It is written into the cache on
-the phone, in the system volume, and can be undone; the kernel does not change.
+the phone, in the system volume, and can be undone; the kernel does not change. On
+the phone since 25 December 2026; iOS starts with it (boot 168).
 
 `tests/test_fix_jcvt.py`: the words against the assembler, 60 112 numbers
 against the definition, a made-up cache, each word left out once.
