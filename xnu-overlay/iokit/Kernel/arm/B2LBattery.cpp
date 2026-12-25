@@ -107,7 +107,17 @@ OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService);
  * "isTrustedForUI". Without a yes it works out no battery health at all, and Settings has no row for it. This phone's battery has
  * no such chip. The yes is the phone's owner's decision (25/12/2026): the capacity and the cycles shown are the fuel gauge's own.
  * Boot-arg b2l_batt_trust=0 leaves it out.
+ *
+ * Settings asks by itself too (BatteryUsageUI): it takes the relay below an AppleBatteryAuth whose "PackIndex" is the pack's, and
+ * drops the pack without one. That one is the chip's own driver on an iPhone, and what the chip keeps signed (cycles, first use)
+ * is there only with "TrustedBatteryEnabled": here it says no, so nobody asks for a signature this battery cannot give. It is
+ * not registered: it stands there to be looked up from the relay, and powerd does not start asking the chip every day.
  */
+class AppleBatteryAuth : public IOService {
+	OSDeclareDefaultStructors(AppleBatteryAuth);
+};
+OSDefineMetaClassAndStructors(AppleBatteryAuth, IOService);
+
 class AppleAuthCPRelay : public IOService {
 	OSDeclareDefaultStructors(AppleAuthCPRelay);
 };
@@ -1267,10 +1277,19 @@ B2LBattery::start(IOService *provider)
 	int trust = 1;
 	PE_parse_boot_argn("b2l_batt_trust", &trust, sizeof(trust));
 	if (pack != NULL && trust != 0) {
+		AppleBatteryAuth *auth = OSTypeAlloc(AppleBatteryAuth);
 		relay = OSTypeAlloc(AppleAuthCPRelay);
-		if (relay != NULL && (!relay->init() || !relay->attach(pack) || !relay->start(pack))) {
+		if (auth != NULL && (!auth->init() || !auth->attach(pack) || !auth->start(pack))) {
+			OSSafeReleaseNULL(auth);
+		}
+		if (auth != NULL) {
+			auth->setProperty("PackIndex", 0ull, 32);
+			auth->setProperty("TrustedBatteryEnabled", kOSBooleanFalse);
+		}
+		if (relay != NULL && (auth == NULL || !relay->init() || !relay->attach(auth) || !relay->start(auth))) {
 			OSSafeReleaseNULL(relay);
 		}
+		OSSafeReleaseNULL(auth);        /* the pack keeps it */
 		if (relay != NULL) {
 			relay->setProperty("isTrustedForUI", kOSBooleanTrue);
 		}

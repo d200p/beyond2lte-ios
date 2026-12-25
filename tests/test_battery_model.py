@@ -156,3 +156,13 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                     '-I' + str(HEADER_DIR), str(d / 't.c'), '-o', str(d / 't')], check=True)
     subprocess.run([str(d / 't')], check=True)
+
+# round 153: Settings (BatteryUsageUI, 24B156) wants the relay below an AppleBatteryAuth of the pack's index, powerd the "ID" of
+# the pack above it; a battery with no Apple chip must not say that it signs its data
+whole = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LBattery.cpp').read_text(encoding='utf-8')
+start = whole[whole.index('\nB2LBattery::start(IOService *provider)\n'):]
+for said in ('pack->setProperty("ID", 0ull, 32);', 'auth->attach(pack)', 'auth->setProperty("PackIndex", 0ull, 32);',
+             'auth->setProperty("TrustedBatteryEnabled", kOSBooleanFalse);', 'relay->attach(auth)',
+             'relay->setProperty("isTrustedForUI", kOSBooleanTrue);', '"b2l_batt_trust"'):
+    assert start.count(said) == 1, said
+print('battery: the answer about its origin hangs where powerd and Settings look PASS')
