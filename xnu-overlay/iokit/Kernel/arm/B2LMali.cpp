@@ -117,6 +117,8 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #define B2L_PMIC_TYPE_PM       1               /* the supplies' registers */
 #define B2L_PMIC_L18CTRL       0x57            /* LDO18M: enable [7:6], 0.7 V + 12.5 mV a step [5:0] */
 #define B2L_PMIC_L18_1V2       40
+#define B2L_PMIC_L22CTRL       0x5b            /* LDO22M: enable [7:6], 0.7 V + 25 mV a step [5:0] */
+#define B2L_PMIC_L22_1V8       44
 #define B2L_PMIC_FUNC_READ     0               /* acpm_mfd.h FUNC_* */
 #define B2L_PMIC_FUNC_WRITE    1
 #define B2L_PMIC_FUNC_UPDATE   2
@@ -4056,17 +4058,22 @@ b2l_gpu_numbers(struct b2l_gpu_numbers *to)
 
 /*
  * Round 144, for the microphones (B2LMic.h): one register of the PMIC's supplies (type 1), read (func 0) or written
- * (func 1). The only one that may be written is LDO18M's, "vdd_codec_1p2", the audio codec's core, and never above the
- * 1.2 V the device tree gives it: a wrong number here must not reach another supply. 0: done; -1: refused, no answer, or
+ * (func 1). The only ones that may be written are LDO18M's, "vdd_codec_1p2", the audio codec's core, never above the
+ * 1.2 V the device tree gives it, and (round 151, bsd/dev/b2l_nfc.c) LDO22M's, "VDD_NFC_1P8", at 1.8 V exactly, on or
+ * off: a wrong number here must not reach another supply. 0: done; -1: refused, no answer, or
  * the channel is somebody else's for longer than a call can take.
  */
+static bool
+b2l_pmic_may_write(uint32_t reg, uint8_t v)
+{
+	return (reg == B2L_PMIC_L18CTRL && (v & 0x3f) <= B2L_PMIC_L18_1V2) || (reg == B2L_PMIC_L22CTRL && (v & 0x3f) == B2L_PMIC_L22_1V8);
+}
 extern "C" int
 b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
 {
 	B2LMali *mali = gB2LMaliPresent;
 	if (mali == NULL || v == NULL || type != B2L_PMIC_TYPE_PM || reg > 0xff ||
-	    (func != B2L_PMIC_FUNC_READ && (func != B2L_PMIC_FUNC_WRITE || reg != B2L_PMIC_L18CTRL ||
-	    (*v & 0x3f) > B2L_PMIC_L18_1V2))) {
+	    (func != B2L_PMIC_FUNC_READ && (func != B2L_PMIC_FUNC_WRITE || !b2l_pmic_may_write(reg, *v)))) {
 		return -1;
 	}
 	if (!b2l_pmic_take()) {

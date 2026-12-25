@@ -178,7 +178,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++memory_map_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product")) {
-        ++product_nodes; assert(nprops==22 && children==3);
+        ++product_nodes; assert(nprops==23 && children==3);
     }
     if(!strcmp(path,"/product/maps")) {
         ++maps_nodes; assert(nprops==4 && children==0);

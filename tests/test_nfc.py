@@ -72,9 +72,12 @@ static void chip_hears(const uint8_t *d, unsigned n)
 	if (SCENE("init refused")) { chip_says((const uint8_t[]){ 0x40, 1, 1, 6 }, 4); return; }
 	chip_says((const uint8_t[]){ 0x40, 1, 24, 0, 0x1a, 0x7e, 0x06, 0x01, 1, 0xff, 1, 0xff, 0xff, 1, 0xff, 0, 5, 0, 0, 1, 0, 2, 0, 3, 0, 0x90, 0 }, 27);
 }
+/* what the kernel's own lets be written (B2LMali.cpp) */
+MAYWRITE
 static int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
 {
-	assert(type == 1 && reg == 0x5b);
+	assert(type == 1 && reg == 0x5b && (func == 0 || b2l_pmic_may_write(reg, *v)));
+	assert(!b2l_pmic_may_write(0x5b, 0xed) && !b2l_pmic_may_write(0x5b, 0xeb) && !b2l_pmic_may_write(0x5c, 0xec) && !b2l_pmic_may_write(0x57, 0xe9));
 	if (pmic_dead) return -1;
 	if (func == 0) *v = l22; else { assert((*v & 0x3f) == 0x2c); l22 = *v; }
 	return 0;
@@ -175,9 +178,10 @@ int main(int n, char **v)
 	if (SCENE("fell twice")) mark_no = true;
 	if (SCENE("left on")) { gpp6[0] = 0x1122; l22 = 0xec; }
 	us = 1000000; on_ = SCENE("left on");
-	const uint8_t l22_first = l22;
-
 	b2l_nfc_init();
+	const uint8_t l22_first = l22;
+	/* its supply on, as the stock leaves it, but not at another voltage, and not when nobody may touch it */
+	assert(l22 == (SCENE("wrong volts") ? 0x20 : SCENE("no pmic") || SCENE("not asked for") ? 0x2c : 0xec));
 	if (SCENE("not asked for")) { assert(thread_ == NULL && begun_pins == 0 && lines == 0); goto end; }
 	assert(!on_ && gpp6[0] == 0x1122 && gpp6[1] == 1u << 2 && logged("switched off (its pins were gpp6 CON"));      /* held off, whatever comes next */
 	if (SCENE("done")) { assert(thread_ == NULL && orders == 0); goto end; }
@@ -208,6 +212,8 @@ end:
 '''
 SCENES = ('nci2', 'nci1', 'sleeps first', 'notice first', 'silent', 'half', 'refuses', 'init refused', 'nonsense', 'absent', 'no pmic', 'wrong volts',
           'not asked for', 'done', 'done, again', 'fell twice', 'left on')
+mali = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LMali.cpp').read_text()
+MAY = ''.join(re.findall(r'^#define B2L_PMIC_L(?:18|22)\w+ .*\n', mali, re.M)) + mali[mali.index('static bool\nb2l_pmic_may_write('):mali.index('extern "C" int\nb2l_pmic_rw(')]
 driver, header = (DEV / 'b2l_nfc.c').read_text(), (DEV / 'b2l_nfc.h').read_text()
 
 def once(text, a, b):
@@ -225,7 +231,7 @@ def body(source):
 def build(tmp, name, source, head):
     d = tmp / name; d.mkdir()
     (d / 'b2l_nfc.h').write_text(head)
-    (d / 'check.c').write_text('#define ARM64_BOARD_CONFIG_B2L 1\n' + HOST + body(source) + MAIN)
+    (d / 'check.c').write_text('#define ARM64_BOARD_CONFIG_B2L 1\n' + HOST.replace('MAYWRITE', MAY) + body(source) + MAIN)
     subprocess.run(['clang', '-std=c11', '-g', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-variable', '-fsanitize=address,undefined', '-I', str(d),
                     str(d / 'check.c'), '-o', str(d / 'check')], check=True)
     return d / 'check'
@@ -235,9 +241,9 @@ def ok(program, scene):
     return r.returncode == 0 and r.stdout.strip() == 'ok', r.stdout + r.stderr
 
 BROKEN = (
-    ('it is not switched off at the start', 'c', '	enable(NULL, false);\n	wake(NULL, false);\n	printf', '	printf', 'left on'),
+    ('it is not switched off at the start', 'c', '	enable(NULL, false);\n	wake(NULL, false);\n	const bool known', '	const bool known', 'left on'),
     ('left on after the look', 'h', '	w->wake(w->ctx, false);\n	w->enable(w->ctx, false);\n	(void)w->power', '	(void)w->power', 'nci2'),
-    ('its supply left on', 'c', '			(void)b2l_pmic_rw(PMIC_TYPE, L22CTRL, 1, &l22_was);\n', '', 'nci2'),
+    ('its supply left off under a pin that is high', 'c', '		(void)b2l_pmic_rw(PMIC_TYPE, L22CTRL, 1, &supply);\n', '', 'done'),
     ('its clock left on', 'c', '			wr(pmu, CLKOUT1, clkout_was);\n', '', 'nci2'),
     ('the clock never comes on', 'c', '	wr(pmu, CLKOUT1, clkout_was & ~CLKOUT1_BITS);\n', '	wr(pmu, CLKOUT1, clkout_was | 1u);\n', 'nci2'),
     ('no second try', 'h', '		if (!w->send(w->ctx, order, n)) {\n			return B2L_NFC_NOT_SENT;\n		}\n', '		return B2L_NFC_NOT_SENT;\n', 'sleeps first'),

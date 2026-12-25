@@ -3,7 +3,8 @@
  * Round 151: the S10's NFC controller (b2l_nfc.h has what it is and what is said to it): its wires.
  *
  * At every start it is switched off, as the stock kernel's driver does first of all: S-Boot leaves the pin that holds it off
- * alone, and a chip nobody speaks to must not listen for a card the whole day. Once in the life of a build, a minute and a
+ * alone, and a chip nobody speaks to must not listen for a card the whole day. Its line of 1.8 V stays on, as there: the pin that
+ * holds it off is high, and would otherwise feed a chip without a supply. Once in the life of a build, a minute and a
  * half after the start, it is switched on, asked its name and its version, and switched off again: what is needed to know
  * before anything of iOS's can be put on top (docs/nfc.md). Nothing is ever written that the chip keeps: no program, no
  * radio setting.
@@ -299,6 +300,7 @@ void
 b2l_nfc_init(void)
 {
 	thread_t thread;
+	uint8_t supply = 0;
 	int on = 1;
 
 	PE_parse_boot_argn("b2l_nfc", &on, sizeof(on));
@@ -310,7 +312,13 @@ b2l_nfc_init(void)
 
 	enable(NULL, false);
 	wake(NULL, false);
-	printf("B2L NFC: switched off (its pins were gpp6 CON %x DAT %x)\n", con >> 8 & 0xff, dat >> 2 & 3);
+	const bool known = b2l_pmic_rw(PMIC_TYPE, L22CTRL, 0, &supply) == 0;
+	printf("B2L NFC: switched off (its pins were gpp6 CON %x DAT %x, its supply %s%02x)\n", con >> 8 & 0xff, dat >> 2 & 3,
+	    known ? "" : "not read, ", supply);
+	if (known && (supply & L22_ON) == 0 && L22_MV(supply) == 1800) {
+		supply |= L22_ON;
+		(void)b2l_pmic_rw(PMIC_TYPE, L22CTRL, 1, &supply);
+	}
 	/* asked once by each build: b2l_try_done reads the disk, there by now (as everything b2l_hakios_dev.h makes) */
 	if (on != 2 && b2l_try_done(MARK_PATH)) {
 		return;

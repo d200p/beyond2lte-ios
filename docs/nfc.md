@@ -7,7 +7,7 @@ The S10 has a Samsung S3NRN82, at 0x27 on the bus of USI08. Round 151 is the fir
 `bsd/dev/b2l_nfc.c` (the wires), `b2l_nfc.h` (what is said), `tests/test_nfc.py` (a made-up chip on a made-up bus).
 
 - **At every start** the pin that holds the chip off is driven. The stock kernel does the same before anything else; until now it stayed as
-  S-Boot leaves it, and it is not known whether the chip was listening for a card the whole day.
+  S-Boot leaves it, and it is not known whether the chip was listening for a card the whole day. Its 1.8 V stays on, as in the stock kernel.
 - **Once in the life of a build**, 90 seconds after the start: supply (LDO22M, only if it is set to 1.8 V), clock (the PMU's CLKOUT1), 20 ms, on;
   `CORE_RESET`, `CORE_INIT`; the log says which NCI it speaks, who made it, its program and how many kinds of tags it can talk to; off again,
   with every register as it was found.
