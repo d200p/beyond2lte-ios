@@ -47,7 +47,7 @@ platform program; a program in `/var/mobile`, elsewhere in `/var/containers` or 
 - A file is written down before anything is done with it, so SpringBoard never meets the same one twice; if it ends while the
   installer itself starts, the next start is without it.
 - `installd` starting again and again loses the library until the next boot, as the other daemons do.
-- `ipa:` in the unified log (`dev.b2l.ipa`) says what it did; no file name is written there.
+- `ipa:` in the unified log (`dev.b2l.ipa`) says what it did.
 
 ## Not known yet
 
