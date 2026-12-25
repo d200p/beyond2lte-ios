@@ -150,7 +150,7 @@ static CFStringRef port_ultra;          /* kFigCapturePortType_BackFacingSuperWi
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
 	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_FNUMBER,
-	MD_AF_STABLE, MD_FOCUS_PEAKS, MD_FOCUS_COMMAND, MD_AE_LIMITS, MD_BIAS, MD_BIAS_COMMAND, MD_KEYS
+	MD_AF_STABLE, MD_FOCUS_PEAKS, MD_FOCUS_COMMAND, MD_AE_LIMITS, MD_BIAS, MD_BIAS_COMMAND, MD_MOTION, MD_LENS, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
@@ -162,6 +162,7 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_ZoomFactor", "kFigCaptureStreamMetadata_TargetFNumber",
 	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray", "kFigCaptureStreamMetadata_FocusNowCommandID",
 	"kFigCaptureStreamMetadata_AELimitsReached", "kFigCaptureStreamMetadata_ExposureBias", "kFigCaptureStreamMetadata_ExposureBiasCommandID",
+	"kFigCaptureStreamMetadata_ISPMotionData", "kFigCaptureStreamMetadata_CurrentFocusPosition",
 };
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
@@ -1290,6 +1291,16 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 */
 	md_put(m, MD_ZOOM, number_f(isp->zoom * (isp->lens_zoom > 0 ? isp->lens_zoom : 1)));
 	md_put(m, MD_FNUMBER, number_f(f->aperture == 15 || f->aperture == 24 ? f->aperture / 10.0 : s->camera->f_number));
+	/*
+	 * What the ISP measured with its gyroscope while the frame was taken (an int32 0, how many samples, 40 bytes each): none,
+	 * which is an answer. Without it every frame of a lens that moves went without its matrix, five lines of errors each
+	 * (boot 163). The matrix wants the lens's place too, 0 to 255.
+	 */
+	static const uint8_t no_motion[8];
+	const uint32_t place = af->at == 0 ? 0 : af->at < 1023 ? af->at : 1023;
+
+	md_put(m, MD_MOTION, CFDataCreate(NULL, no_motion, sizeof(no_motion)));
+	md_put(m, MD_LENS, number_i(place * 255 / 1023));
 	static int told_zoom;
 	if (told_zoom++ < 3) {
 		say("B2L stitch: frame metadata ZoomFactor %g (isp zoom %g, lens zoom %g)",
