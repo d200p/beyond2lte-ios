@@ -158,6 +158,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         if (!strcmp(name,"graphics-featureset-class") || !strcmp(name,"graphics-featureset-fallbacks")) assert(len==sizeof("GLES2,0") && !memcmp(buf+off,"GLES2,0",len));
         if (!strcmp(name,"target-type")) { ++target_type_properties; assert(depth==0 && len==sizeof("D94") && !memcmp(buf+off,"D94",len)); }
         if (!strcmp(name,"model")) assert(len==sizeof("iPhone17,2") && !memcmp(buf+off,"iPhone17,2",len));
+        if (!strcmp(name,"region-info")) { assert(depth==0 && len==32 && !strcmp((const char *)(buf+off),"QL/A")); ++software_properties; }   /* round 153: where it was sold */
         if (!strcmp(name,"compatible") && depth==0) assert(len==sizeof("samsung,beyond2lte") && !memcmp(buf+off,"samsung,beyond2lte",len));
         if (!strcmp(name,"home-button-type")) assert(depth==1 && node_name && !strcmp(node_name,"buttons") && len==4 && read32(buf+off)==2);
         if (!strcmp(name,"device_type")) assert(len && buf[off+len-1]==0);
@@ -232,7 +233,7 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
-    assert(maps_nodes==1 && software_properties==11);
+    assert(maps_nodes==1 && software_properties==12);
     /* Firmware staging must remain inside the owned kernel arena. */
     c.wifi_firmware_base=c.memory_base+256*1024*1024;c.wifi_firmware_size=B2L_WIFI_FIRMWARE_BYTES;
     assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
