@@ -33,9 +33,14 @@
  *    its own then, which puts the three in that order (its swizzle 3); boot
  *    146's Maps asked for one over every tile it had decoded, more than 256
  *    times, and none was handled.
- * Not done here: the packed 10-bit formats (508-510, 528-530, 546-548), and
- * writing a texture drawn into back to its planes; each is refused by name as
- * before. The result is 8 bits a channel: a 10-bit frame loses its last two.
+ * Not done here: the packed 10-bit formats (508-510, 528-530, 546-548),
+ * refused by name as before. The result is 8 bits a channel: a 10-bit frame
+ * loses its last two.
+ *
+ * Round 153 (boot 163): the way back, b2l_ycc_store. VideoToolbox draws into
+ * such a texture what it scales, and nothing of it reached the planes: Photos
+ * showed every opened photograph as zeros, which is green. A chroma pair is
+ * the mean of the texels it stands for, as a target of these formats gives it.
  *
  * Tested on the host against the same arithmetic in floating point by
  * tests/test_ycc.py.
@@ -221,6 +226,86 @@ b2l_ycc_convert(const struct b2l_ycc *y, uint8_t *out, size_t out_stride, uint32
 				b2l_ycc_texel(&c, o + 4 * (x + 1), b2l_ycc_code(l, x + 1, wide), cb + blend[2 * after] - mid,
 				    cr + blend[2 * after + 1] - mid);
 			}
+		}
+	}
+}
+
+/* An 8-bit or 10-bit code where a plane keeps it. */
+static inline void
+b2l_ycc_put(uint8_t *p, size_t i, int32_t code, bool wide)
+{
+	if (wide) {
+		const uint32_t v = (uint32_t)code << 6;         /* in the word's high bits */
+		p[2 * i] = (uint8_t)v;
+		p[2 * i + 1] = (uint8_t)(v >> 8);
+	} else {
+		p[i] = (uint8_t)code;
+	}
+}
+
+static inline int32_t
+b2l_ycc_within(int32_t v, int32_t least, int32_t most)
+{
+	return v < least ? least : v > most ? most : v;
+}
+
+/*
+ * Round 153: w x h texels of RGBA8 (rows of in_stride bytes) into the two planes, the inverse of the above: the texel's
+ * luma code, and for each chroma pair the mean of the one, two or four texels it stands for. Alpha is not kept anywhere.
+ */
+static inline void
+b2l_ycc_store(const struct b2l_ycc *y, const uint8_t *in, size_t in_stride, uint32_t w, uint32_t h, uint8_t *luma,
+    size_t luma_stride, uint8_t *chroma, size_t chroma_stride)
+{
+	static const double k[3][2] = { { 0.299, 0.114 }, { 0.2126, 0.0722 }, { 0.2627, 0.0593 } };     /* red's, blue's */
+	const double kr = k[y->matrix % 3][0], kb = k[y->matrix % 3][1], kg = 1.0 - kr - kb;
+	const bool wide = y->bits > 8;
+	const unsigned up = wide ? y->bits - 8u : 0;
+	const int32_t top = (int32_t)((1u << (8 + up)) - 1);
+	const double ys = (y->video ? (double)(219u << up) : (double)top) / 255.0 * 65536.0;
+	const double cs = (y->video ? (double)(224u << up) : (double)top) / 255.0 * 65536.0;
+	/* 65536 times what a step of red, green and blue is worth in each code */
+	const int32_t code = b2l_ycc_round((double)top / 255.0 * 65536.0);
+	const int32_t yr = y->codes ? 0 : b2l_ycc_round(kr * ys), yb = y->codes ? 0 : b2l_ycc_round(kb * ys);
+	const int32_t yg = y->codes ? code : b2l_ycc_round(ys) - yr - yb;
+	const int32_t br = b2l_ycc_round(-kr / (2.0 * (1.0 - kb)) * cs), bg = b2l_ycc_round(-kg / (2.0 * (1.0 - kb)) * cs);
+	const int32_t rg = b2l_ycc_round(-kg / (2.0 * (1.0 - kr)) * cs), rb = b2l_ycc_round(-kb / (2.0 * (1.0 - kr)) * cs);
+	const int32_t y_off = y->codes || !y->video ? 0 : (int32_t)(16u << up), mid = (int32_t)(128u << up);
+	const uint32_t cw = b2l_ycc_pairs(y, w), ch = b2l_ycc_rows(y, h);
+	for (uint32_t row = 0; row < h; row++) {
+		const uint8_t *p = in + (size_t)row * in_stride;
+		uint8_t *l = luma + (size_t)row * luma_stride;
+		if (wide) {
+			for (uint32_t x = 0; x < w; x++) {
+				b2l_ycc_put(l, x, b2l_ycc_within(((yr * p[4 * x] + yg * p[4 * x + 1] + yb * p[4 * x + 2] +
+				    32768) >> 16) + y_off, 0, top), true);
+			}
+		} else {
+			for (uint32_t x = 0; x < w; x++) {
+				l[x] = (uint8_t)(((yr * p[4 * x] + yg * p[4 * x + 1] + yb * p[4 * x + 2] + 32768) >> 16) + y_off);
+			}
+		}
+	}
+	for (uint32_t row = 0; row < ch; row++) {
+		const uint32_t first = y->sy ? 2 * row : row, second = y->sy && first + 1 < h ? first + 1 : first;
+		const uint8_t *a = in + (size_t)first * in_stride, *b = in + (size_t)second * in_stride;
+		uint8_t *c = chroma + (size_t)row * chroma_stride;
+		for (uint32_t pair = 0; pair < cw; pair++) {
+			const uint32_t x0 = y->sx ? 2 * pair : pair, x1 = y->sx && x0 + 1 < w ? x0 + 1 : x0;
+			int32_t s[3];                   /* four times the mean */
+			for (unsigned e = 0; e < 3; e++) {
+				s[e] = a[4 * x0 + e] + a[4 * x1 + e] + b[4 * x0 + e] + b[4 * x1 + e];
+			}
+			int32_t cb, cr;
+			if (y->codes) {
+				cr = (int32_t)(((int64_t)code * s[0] + 131072) >> 18);
+				cb = (int32_t)(((int64_t)code * s[2] + 131072) >> 18);
+			} else {        /* a grey has none: blue's and red's own weights are what the others take away */
+				cb = (int32_t)(((int64_t)br * (s[0] - s[2]) + (int64_t)bg * (s[1] - s[2]) + 131072) >> 18) + mid;
+				cr = (int32_t)(((int64_t)rg * (s[1] - s[0]) + (int64_t)rb * (s[2] - s[0]) + 131072) >> 18) + mid;
+			}
+			b2l_ycc_put(c, 2 * (size_t)pair, b2l_ycc_within(cb, 0, top), wide);
+			b2l_ycc_put(c, 2 * (size_t)pair + 1, b2l_ycc_within(cr, 0, top), wide);
 		}
 	}
 }

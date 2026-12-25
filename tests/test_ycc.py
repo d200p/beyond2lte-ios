@@ -100,6 +100,53 @@ static void colour(const char *type, unsigned matrix, int yy, int cb, int cr, in
 		}
 	}
 }
+/* round 153: colours into the planes, against the same rule in floating point: luma of each texel, chroma of the mean of a pair's texels */
+static unsigned stored;
+static void store(uint32_t mtl, const char *type, unsigned matrix, uint32_t w, uint32_t h, int flat)
+{
+	static const double k[3][2] = { { 0.299, 0.114 }, { 0.2126, 0.0722 }, { 0.2627, 0.0593 } };
+	struct b2l_ycc y;
+	memset(&y, 0, sizeof(y));
+	assert(b2l_ycc_format(mtl, &y) && b2l_ycc_surface((uint32_t)type[0] << 24 | (uint32_t)type[1] << 16 | (uint32_t)type[2] << 8 | (uint32_t)type[3], &y));
+	y.matrix = (uint8_t)matrix;
+	const int wide = y.bits > 8, up = y.bits - 8;
+	const double kr = k[matrix][0], kb = k[matrix][1], kg = 1 - kr - kb, top = (double)((1 << y.bits) - 1);
+	const uint32_t cw = b2l_ycc_pairs(&y, w), ch = b2l_ycc_rows(&y, h);
+	const size_t lb = b2l_ycc_bytes(&y, w), cb = b2l_ycc_bytes(&y, 2 * cw), ls = lb + 5, cs = cb + 3, is = 4 * (size_t)w + 8;
+	uint8_t *in = malloc(is * (h - 1) + 4 * (size_t)w), *luma = malloc(ls * (h - 1) + lb), *chroma = malloc(cs * (ch - 1) + cb);
+	for (size_t i = 0; i < is * (h - 1) + 4 * (size_t)w; i++) in[i] = (uint8_t)rnd();
+	if (flat) for (uint32_t row = 0; row < h; row++) for (uint32_t x = 0; x < w; x++) for (int e = 0; e < 3; e++) in[row * is + 4 * x + (size_t)e] = (uint8_t)(40 * e + 90);
+	memset(luma, 0xa5, ls * (h - 1) + lb); memset(chroma, 0xa5, cs * (ch - 1) + cb);
+	b2l_ycc_store(&y, in, is, w, h, luma, ls, chroma, cs);
+	for (uint32_t row = 0; row < h; row++) for (uint32_t x = 0; x < w; x++) {
+		const uint8_t *p = in + row * is + 4 * x;
+		const double l = y.codes ? p[1] * top / 255 : (kr * p[0] + kg * p[1] + kb * p[2]) / 255 * (y.video ? 219 << up : top) + (y.video ? 16 << up : 0);
+		if (gap(l, code_at(luma + row * ls, x, wide)) > 0.6) { printf("stored %u '%s' matrix %u %ux%u at %u,%u: luma %g, expected %.3f\n", mtl, type, matrix, w, h, x, row, code_at(luma + row * ls, x, wide), l); exit(1); }
+		if (wide) assert((luma[row * ls + 2 * x] & 63) == 0);
+		stored++;
+	}
+	for (uint32_t row = 0; row < ch; row++) for (uint32_t x = 0; x < cw; x++) {
+		double m[3] = { 0, 0, 0 };
+		for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) for (int e = 0; e < 3; e++)
+			m[e] += in[cl(y.sy ? 2 * (long)row + j : row, h) * is + 4 * (size_t)cl(y.sx ? 2 * (long)x + i : x, w) + (size_t)e] / 4.0;
+		const double l = kr * m[0] + kg * m[1] + kb * m[2], span = y.video ? 224 << up : top;
+		double want[2] = { (m[2] - l) / (2 * (1 - kb)) / 255 * span + (128 << up), (m[0] - l) / (2 * (1 - kr)) / 255 * span + (128 << up) };
+		if (y.codes) { want[0] = m[2] / 255 * top; want[1] = m[0] / 255 * top; }
+		for (size_t e = 0; e < 2; e++) {
+			const double w0 = want[e] < 0 ? 0 : want[e] > top ? top : want[e];
+			if (gap(w0, code_at(chroma + row * cs, 2 * x + e, wide)) > 0.6) { printf("stored %u '%s' matrix %u %ux%u pair %u,%u %zu: %g, expected %.3f\n", mtl, type, matrix, w, h, x, row, e, code_at(chroma + row * cs, 2 * x + e, wide), w0); exit(1); }
+		}
+	}
+	for (uint32_t row = 0; row + 1 < h; row++) for (size_t i = lb; i < ls; i++) assert(luma[row * ls + i] == 0xa5);          /* between the rows: not its own */
+	for (uint32_t row = 0; row + 1 < ch; row++) for (size_t i = cb; i < cs; i++) assert(chroma[row * cs + i] == 0xa5);
+	if (flat) {             /* a sheet of one colour reads as that colour again */
+		uint8_t *out = malloc(is * h); int32_t *blend = malloc(sizeof(int32_t) * 2 * cw);
+		b2l_ycc_convert(&y, out, is, w, h, luma, ls, chroma, cs, blend);
+		for (uint32_t row = 0; row < h; row++) for (uint32_t x = 0; x < w; x++) for (int e = 0; e < 3; e++) assert(gap(out[row * is + 4 * x + (size_t)e], 40 * e + 90) <= 2);
+		free(out); free(blend);
+	}
+	free(in); free(luma); free(chroma);
+}
 int main(void)
 {
 	static const struct { uint32_t mtl; const char *video, *full; } formats[] = {
@@ -115,6 +162,10 @@ int main(void)
 			for (unsigned s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
 				run(formats[f].mtl, formats[f].video, m, sizes[s][0], sizes[s][1]);
 				run(formats[f].mtl, formats[f].full, m, sizes[s][0], sizes[s][1]);
+				for (int flat = 0; flat < 2; flat++) {
+					store(formats[f].mtl, formats[f].video, m, sizes[s][0], sizes[s][1], flat);
+					store(formats[f].mtl, formats[f].full, m, sizes[s][0], sizes[s][1], flat);
+				}
 			}
 	/* what the formats and the pixel types are, and what is not one */
 	struct b2l_ycc y; memset(&y, 0, sizeof(y));
@@ -138,7 +189,7 @@ int main(void)
 	colour("420v", 0, 81, 90, 240, 255, 0, 0);
 	colour("420v", 0, 41, 240, 110, 0, 0, 255);
 	colour("420v", 1, 0, 128, 128, 0, 0, 0);                 /* below black stays black */
-	printf("ycbcr planes to colours: %u texels as the floating-point rule, known colours, formats PASS\n", compared);
+	printf("ycbcr planes to colours: %u texels as the floating-point rule, known colours, formats; back into the planes: %u PASS\n", compared, stored);
 	return 0;
 }
 '''
@@ -255,7 +306,7 @@ def body(head):
 
 gpu = body("ycc_by_gpu(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, struct surface_shadow *s)\n{")
 assert gpu.index("IOSurfaceGetSeed") < gpu.index("exec_pass_begin"), "a frame written meanwhile would be missed"
-assert gpu.index("exec_pass_begin") < gpu.index("s->written = false"), "a shadow of a video taken for one drawn into"
+assert gpu.index("exec_pass_begin") < gpu.index("s->written = s->give_back = false"), "a shadow of a video taken for one drawn into"
 assert ".bytes = (const uint8_t *)&s->uniform" in gpu, "bytes that do not outlive the command buffer (dev->bound)"
 assert gpu.index("memset(st, 0, sizeof(*st))") < gpu.index("st->draws = after"), "unbind_all is skipped without draws"
 run = body("cmdbuf_submit(")
