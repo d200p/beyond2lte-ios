@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* The encoder of CarPlay's picture: b2l-vtenc-car.c. Plain C, so that tests/test_vtenc_car.py runs it on a computer
+/* The encoder of CarPlay's picture, and since round 151 of films: b2l-vtenc-car.c. Plain C, so that tests/test_vtenc_car.py runs it on a computer
  * with a VideoToolbox of its own making. */
 #ifndef B2L_VTENC_CAR_H
 #define B2L_VTENC_CAR_H
@@ -11,9 +11,11 @@
 #define B2L_CAR_FTVC    0x66747663u  /* 'ftvc', what the virtual display asks for */
 #define B2L_CAR_AVC1    0x61766331u  /* 'avc1', plain H.264 */
 #define B2L_CAR_ID      "com.b2l.videotoolbox.videoencoder.h264.carplay"
-#define B2L_CAR_NAME    "H.264 (iOS's software encoder)"
-/* VideoToolbox takes the highest rating first; the one of VideoProcessing's 'ftvc' is 1000. */
+#define B2L_FILM_ID     "com.b2l.videotoolbox.videoencoder.h264"
+#define B2L_CAR_NAME    "H.264 (the phone's video block, or iOS's software encoder)"
+/* VideoToolbox takes the highest rating first; the one of VideoProcessing's 'ftvc' is 1000, the plain 'avc1' has none. */
 #define B2L_CAR_RATING  2000
+#define B2L_CAR_NONE    (-12908)     /* VideoToolbox's "no such encoder" */
 /* CarPlay gives limits (6 Mbit/s in any second) and no average: without one the encoder aims at 12 Mbit/s for the
  * car's 1920 x 640, twice what it may send. */
 #define B2L_CAR_AVERAGE 5000000
@@ -88,8 +90,9 @@ b2l_car_missing(const struct b2l_car_calls *c)
 /* Registers it for `codec` in this process. 0: done; *why says what is missing when it is not VideoToolbox that refused. */
 int b2l_car_register(uint32_t codec, const char **why) __attribute__((visibility("hidden")));
 /* What the last encoder made said: its status, the average rate's, and the pictures' (each 0 when done; -1: not come to it);
- * and the first error of giving a picture back at once (0: none). */
-struct b2l_car_state { int made, average, shared, kept; };
+ * the first error of giving a picture back at once (0: none); and the block: 1 it takes the pictures, 0 it does not (any
+ * more), -1 not come to it. */
+struct b2l_car_state { int made, average, shared, kept, block; };
 extern struct b2l_car_state b2l_car_state __attribute__((visibility("hidden")));
 /* A line for the log: the program this is in writes it. */
 void b2l_car_say(const char *line) __attribute__((visibility("hidden")));

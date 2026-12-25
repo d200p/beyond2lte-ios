@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""The video codec block's driver, both files whole, against a made-up phone (tests/mfc/driver_test.c says what is made up).
+"""The video codec block's driver, its three files whole, against a made-up phone (tests/mfc/driver_test.c says what is made
+up, tests/mfc/encoder_test.h what of it encodes).
 
-The two files are compiled as they are, but for the kernel's headers (tests/mfc/fakekernel.h in their place) and the five
+The files are compiled as they are, but for the kernel's headers (tests/mfc/fakekernel.h in their place) and the five
 places where they speak to the hardware: reading and writing a register (twice), writing a cache line back, the monitor's
 call. Then the driver is broken on purpose, one line at a time: each broken one has to fail.
 """
 from pathlib import Path
-import re, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+import re, shutil, subprocess, sys, tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DEV = ROOT / "xnu-overlay/bsd/dev"
 TESTS = ROOT / "tests/mfc"
@@ -53,10 +55,14 @@ void test_reset_decoder(void)
 {
 	memset(&B, 0, sizeof(B)); memset(&S, 0, sizeof(S)); block_state = BLOCK_OFF; codec_state[0] = codec_state[1] = CODEC_UNTESTED;
 	codec_rows[0] = codec_rows[1] = 0; dead = opened = hevc_off = false; memset(slot_frame, 0, sizeof(slot_frame)); slot_has = 0; regions = 0;
-	elsewhere = sessions_said = frames_total = 0;
+	elsewhere = sessions_said = frames_total = users = 0;
 }
 """
-BLOCK, DECODER = "block", "decoder"
+encoder = (DEV / "b2l_mfc_enc.c").read_text(encoding="utf-8") + """
+void test_reset_encoder(void);
+void test_reset_encoder(void) { memset(places, 0, sizeof(places)); tested = UNTESTED; testing = false; sessions_said = 0; }
+"""
+BLOCK, DECODER, ENCODER = "block", "decoder", "encoder"
 MUTANTS = [
     ("the tables' changes left in the CPU's cache", BLOCK, "\t\t\tb2l_mfc_out((const void *)((uintptr_t)word", "\t\t\tif (0) b2l_mfc_out((const void *)((uintptr_t)word"),
     ("the SysMMUs not told of changes", BLOCK, "\t\twr(mmu[i], B2L_SYSMMU_FLUSH_ALL, 1);\n", ""),
@@ -70,6 +76,24 @@ MUTANTS = [
     ("the stream left in the CPU's cache", DECODER, "\tb2l_mfc_out(stream_at(), bytes + MFC_STREAM_PAD);\n", ""),
     ("no mark before the first touch", DECODER, "\t\tint e = mark_write(B2L_MFC_MARK_TRYING);\n", "\t\tint e = 0;\n"),
     ("frames of a dead block given back", DECODER, "if ((slot_has & (1u << i)) && !dead) {", "if (slot_has & (1u << i)) {"),
+    ("the clocks stopped under the other client", DECODER, "if (--users == 0 && !dead) {", "if (--users >= 0 && !dead) {".replace(">= 0", "+ 1 != 0")),
+    ("the page after a picture left there", BLOCK, "\tif (!there) {\n\t\ttake(at, B2L_SYSMMU_PAGE);\n", "\tif (!there) {\n"),
+    ("no page after a picture", ENCODER, "\t(void)b2l_mfc_tail((uint32_t)region, f.bytes, true);\n", ""),
+    ("a picture left in the CPU's cache", ENCODER, "\tb2l_mfc_out(f.memory, f.bytes);", "\t//"),
+    ("the stream read from the CPU's cache", ENCODER, "\tb2l_mfc_out(stream, r.bytes);           /* the block", "\t/* the block"),
+    ("the firmware's notes not cleared in RAM", ENCODER, "\tb2l_mfc_out(*seen, bytes);", "\t//"),
+    ("no mark around the first try", ENCODER, "if (test && !b2l_try_begin(MARK)) {", "if (0) {"),
+    ("tested at every open", ENCODER, "test = testing = tested == UNTESTED;", "test = testing = true;"),
+    ("a wrong picture let through", ENCODER, "right += wrong <= TEST_ERROR_MAX;", "right++;"),
+    ("a key picture that did not come let through", ENCODER, "if (kind != (key ? 5u : 1u) || ", "if ("),
+    ("a surface kept after its picture", ENCODER, "\tb2l_mfc_frame_done(f.hold);\n\tif (e != 0) {", "\tif (e != 0) {"),
+    ("a surface left where the block reads", ENCODER, "\t\tb2l_mfc_region_take((uint32_t)region, f.bytes);\n", ""),
+    ("a dead block's memory given back", ENCODER, "\tif (!b2l_mfc_is_dead()) {\n\t\tif (p->codec != NULL) {", "\tif (1) {\n\t\tif (p->codec != NULL) {"),
+    ("planes a row short", ENCODER, "f->y_room < (uint64_t)f->y_stride * (height - 1) + width ||", ""),
+    ("rows of the other plane read as luma", ENCODER, "f->y_room >= (uint64_t)f->y_stride * rows && ", ""),
+    ("no last row under a copy", ENCODER, "memcpy(to, to - to_stride, MFC_ROUND_UP(width, 16));", ";"),
+    ("a copy left in the CPU's cache", ENCODER, "\tb2l_mfc_out(p->copy_at, ", "\t(void)("),
+    ("a copy never given back", ENCODER, "\t\tif (p->copy != NULL) {\n\t\t\tb2l_mfc_region_take", "\t\tif (0) {\n\t\t\tb2l_mfc_region_take"),
 ]
 FLAGS = ["-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-builtin-macro-redefined", "-fsanitize=address,undefined",
          "-fno-sanitize-recover=all", "-DARM64_BOARD_CONFIG_B2L=1"]
@@ -77,11 +101,11 @@ FLAGS = ["-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-builtin
 
 def run(tmp, texts, quiet):
     for name, text in texts.items():
-        text = re.sub(r"^#include <.*>\n", "", text, flags=re.M).replace('#include "mfc/', '#include "')
+        text = re.sub(r"^#include <.*>\n", "", text, flags=re.M).replace('#include "mfc/', '#include "').replace('#include "b2l_try.h"', '#include "../b2l_try.h"')
         (tmp / f"{name}.c").write_text('#include "fakekernel.h"\n' + text, encoding="utf-8", newline="\n")
     exe = tmp / "driver_test"
     subprocess.run(["cc", *FLAGS, "-I", str(tmp), "-I", str(TESTS), "-I", str(DEV / "mfc"), str(TESTS / "driver_test.c"), str(tmp / "block.c"),
-                    str(tmp / "decoder.c"), "-o", str(exe)], check=True)
+                    str(tmp / "decoder.c"), str(tmp / "encoder.c"), "-o", str(exe)], check=True)
     return subprocess.run([str(exe)], capture_output=quiet).returncode
 
 
@@ -90,10 +114,17 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / "sys").mkdir()
     (tmp / "sys/ioccom.h").write_text("#undef _IO\n#undef _IOWR\n#define _IO(g, n) (0x20000000u | (uint32_t)(g) << 8 | (n))\n"
                                       "#define _IOWR(g, n, t) (0xc0000000u | (uint32_t)sizeof(t) << 16 | (uint32_t)(g) << 8 | (n))\n")
-    if run(tmp, {"block": block, "decoder": decoder}, False) != 0:
+    if run(tmp, {"block": block, "decoder": decoder, "encoder": encoder}, False) != 0:
         sys.exit("the video driver's test failed")
-    for what, where, old, new in MUTANTS:
-        texts = {"block": block, "decoder": decoder}
+
+    def broken(n):
+        what, where, old, new = MUTANTS[n]
+        texts = {"block": block, "decoder": decoder, "encoder": encoder}
         texts[where] = swap(texts[where], [(old, new)])
-        assert run(tmp, texts, True) != 0, f"not caught: {what}"
+        place = tmp / f"m{n}"
+        shutil.copytree(tmp / "sys", place / "sys")
+        return None if run(place, texts, True) != 0 else what
+    with ThreadPoolExecutor(max_workers=4) as pool:         # each in a folder of its own: they do not depend on each other
+        missed = [what for what in pool.map(broken, range(len(MUTANTS))) if what is not None]
+    assert not missed, f"not caught: {missed}"
 print(f"video driver: whole against a made-up phone, and {len(MUTANTS)} variants broken on purpose caught: PASS")

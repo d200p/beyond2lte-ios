@@ -41,12 +41,12 @@ tests() {
 python3 tests/test_ufs_queue.py 1 #290
 python3 tests/test_ufs_queue.py 2 #290
 python3 tests/test_ufs_queue.py 3 #290
-python3 tests/test_ufs_queue.py 4 #290
+python3 tests/test_ufs_queue.py 4 #40
 python3 tests/test_camera_driver.py #255
 python3 tests/test_wifi_gen1.py #190
 python3 tests/test_mfc_session.py #140
 python3 tests/test_apfs_rw.py #140
-python3 tests/test_mfc_driver.py #135
+python3 tests/test_mfc_driver.py #110
 python3 tests/test_apfs_volume.py #133
 python3 tests/test_shub.py #112
 python3 tests/test_gnss_pipe.py #111
@@ -116,6 +116,7 @@ python3 tests/test_bt_site.py
 python3 tests/test_bt_h4.py
 python3 tests/test_vtenc.py
 python3 tests/test_vtenc_car.py
+python3 tests/test_vtenc_hw.py
 python3 tests/test_hid_report.py
 python3 tests/test_swift_clock.py
 python3 tests/test_acpm.py

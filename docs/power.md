@@ -69,8 +69,9 @@ were at (threads at work only; a program once, eight at most). The rest is known
 What is left, likely larger and harder: the processors' own deep idle (a core that has nothing to do only waits, with its power on:
 stock switches it off through the monitor after 2 to 3.5 ms), and the Wi-Fi chip's own deep sleep beyond the radio's.
 
-Not done: a memory clock that follows the load with the display on, as stock has (a change under a running panel left stripes in
-boots 33 to 35); the processors' deep idle; the whole Wi-Fi chip's sleep; the flash's (hibern8).
+Not done in that round: a memory clock that follows the load with the display on, as stock has; the processors' deep idle; the
+whole Wi-Fi chip's sleep; the flash's (hibern8). Round 151 has the first two and the last one, below. (Boots 33 to 35 blamed the
+memory's clock for the stripes after a wake; it was not that: the panel had lost the memory of S-Boot's mask in its sleep.)
 
 What starts the same program for ever is named too: `B2L RESPAWN` (`b2l_respawn.h`) has the job's label and arguments at the fifth
 start and at each doubling. With the label a job can be told to stay off by launchd's own list.
@@ -126,7 +127,8 @@ Each stays in force from then on, with the display on too where it applies.
 The first, second and fourth have a mark on the disk (`/usr/local/lib/.b2l-usb-rest`, `-clock-gates`, `-cores-down`): a start that stops
 within the trial counts, and after two the measure is left out until another build.
 
-Left: the suspend; the small cores' own switching off; the storage's hibern8; the Wi-Fi link's; the blocks isppre, mfc, vts, aud and the
+Left (the three in the middle are round 151's): the suspend; the small cores' own switching off; the storage's hibern8; the Wi-Fi
+link's; the blocks isppre, mfc, vts, aud and the
 display's in the dark. `seputil --daemonize-reseed` (com.apple.prngseedd) is still started every ten seconds.
 
 ### Who launchd and the busy kernel thread were
@@ -159,3 +161,47 @@ New: `js=` in `B2L LIVE`, the number of JavaScript conversions (FJCVTZS) made by
 - `seputil --daemonize-reseed` (com.apple.prngseedd) ended at once and was started again every ten seconds, 46 ms of a processor
   each time. It stays now, asleep in its last call, as the daemon it is on an iPhone (`b2l_respawn.h`, patch 0098).
 - Without a network `locationd` asked `timed` for the time once a second, and `timed` never had one: docs/rtc-bringup.md, round 149.
+
+## Round 151: what is measured, and what rests now
+
+Written and tested on the computer; the phone has not run it yet.
+
+**Measured.** Both PMICs have a power meter that iOS and this port never asked (`b2l_power_meter.h`): eight supplies of the main
+one, three of the second. Which supply feeds what was found on this phone by loading one part at a time. `B2L POWER` says at the end
+of each stretch with the display on or off what each drew, in milliwatts; the GPU's goes to iOS too, on the accelerator and as an
+energy channel of IOReport (`B2LReports.cpp`). `b2l_meters=0`, `b2l_ioreport=0`.
+
+**Heat.** iOS thought the phone cool whatever happened: on this model it reads the level from AppleSMCSensorDispatcher, which was not
+there. It is, with the level made from the battery's thermistor and the chip's own sensors (`b2l_heat.h`), and the eight temperatures
+are HID sensors as on an iPhone. All its trips are above what was seen in three weeks of use, so nothing is slowed that was not
+before. `b2l_heat=0`.
+
+**The battery.** Its nominal capacity was taken for what the gauge can give at the load of the moment (2070 to 2200 mAh). The gauge
+keeps the cell's own capacity too, 2254 mAh, of 3300 when new: 68 %, the same as Samsung's kernel says. So the short days are half the
+cell's: at 340 mA it lasts six and a half hours where a new one lasts nearly ten.
+
+**The panel's frames stand still with its picture** (`B2LFramebuffer.cpp`). The display controller fetched the whole picture from
+memory sixty times a second whether it changed or not. The panel keeps what it was sent last and shows it by itself, so 100 ms after
+the last new picture the trigger of the frames is shut, and the next picture opens it. `b2l_still=0`.
+
+**The memory's clock follows** (`B2LMali.cpp`): 676 MHz instead of 2093 once the picture has stood still for 400 ms, no core is
+loaded, nobody touches and the GPU is off; back before the GPU's first job. `b2l_mif_still=0`.
+
+**Three more measures of the dark**, after round 149's four, 200 s apart, each with a trial of its own, a mark on the disk and a boot
+argument. All seven take about half an hour in the dark to be measured (`B2L REST`).
+
+| | what rests | mark | leave out |
+|---|---|---|---|
+| 5 | the disk's link (hibern8), 200 ms after the last request (`b2l_ufs_link.h`) | `.b2l-disk-rest` | `b2l_ufs_rest=0` |
+| 6 | the radio's PCIe link (L1.2) between two looks at the chip (`b2l_wifi_link_rest.h`) | `.b2l-wifi-rest` | `b2l_wifi_rest=0` |
+| 7 | a processor that waits for long enough goes without power (`b2l_idle_down.h`), all but the first | `.b2l-idle-down` | `b2l_idle_down=0` |
+
+And no wait writes the first level of a processor's cache out any more: Apple's kernel does that before every wait on a chip that is
+not Apple's, for processors whose caches do not see each other. Here they do.
+
+**Video is encoded by the block made for it** (docs/video-decoder.md): the processor took two and a half to three cores, 84 degrees
+and 1.4 to 1.8 A for CarPlay's picture. `b2l_mfc_enc=0`.
+
+Still not here: the suspend of the whole phone (every driver would have to put its device away and bring it back), the power of a
+whole cluster and of the chip's core when all processors wait (stock's "cpd" and "sicd": only once the seventh measure has held on
+the phone), and the Wi-Fi chip's own deep sleep beyond its radio's and its link's.

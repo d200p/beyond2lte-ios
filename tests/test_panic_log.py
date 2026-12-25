@@ -55,6 +55,8 @@ static void run_command(void);
 #define __builtin_arm_dsb(x) ((void)0)
 static int queued;
 int b2l_ufs_transport_queued(void) { return queued; }
+static unsigned wakes;                          /* round 151: the disk's link may be asleep (tests/test_ufs_queue.py) */
+static void rest_panic(void) { wakes++; }
 static int queue_flush(void) { return EIO; }
 static int queue_transfer(uint64_t lba, uint32_t blocks, uint8_t *out, const uint8_t *in)
 { (void)lba; (void)blocks; (void)out; (void)in; return EIO; }
@@ -151,7 +153,7 @@ int main(void)
     say("B2L FIRST PANIC: MPIDR=0x0\nB2L FAULT: pc=0x1234 lr=0x5678\n");
     const unsigned synced = syncs;
     assert(!b2l_log_panic_flush() && syncs == synced + 1);
-    assert(delays == 5 && host_panicked && writes == before + 1 && !cache_dirty && !locks);
+    assert(delays == 5 && host_panicked && writes == before + 1 && !cache_dirty && !locks && wakes);
     host_in_use = 1;                                /* a thread stopped with the mutex: never ends */
     for (unsigned i = 0; i < 300; i++) say("B2L PANIC MESSAGE: Kernel data abort\n");
     say("the end\n");

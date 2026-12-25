@@ -3853,7 +3853,7 @@ B2LMali::displayMemory(bool on)
 /*
  * Round 147, from the clusters' thread at every look: with the panel asleep the memory is slow only while nothing needs it.
  * What needs it is the same that lifts the CPUs then: a load, or a picture drawn for another display. Never while the panel
- * is awake or waking (boots 33 to 35: a change under a running panel left stripes): displayMemory(true) ends it first.
+ * is awake or waking, where its own rule holds (still pictures, stillMemory()): displayMemory(true) ends it first.
  */
 void
 B2LMali::sleepMemory(bool busy)

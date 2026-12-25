@@ -13,7 +13,7 @@ whole = [re.sub(r" *#\d+$", "", line) for line in text[text.index("<<'TESTS'\n")
 assert len(whole) == len(set(whole)) > 150
 for line in whole:
     assert (ROOT / line.split()[1]).is_file(), line
-assert sum("tests/test_ufs_queue.py" in line for line in whole) == 3
+assert sum("tests/test_ufs_queue.py" in line for line in whole) == 4
 parts = re.search(r"part: \[(.*)\]", workflow)[1].replace("'", "").split(", ")
 assert parts == [f"{i}/{len(parts)}" for i in range(1, len(parts) + 1)]
 assert "TEST_PART=kernel bash scripts/ci/host-tests.sh" in workflow and "needs.tests.result == 'success'" in workflow

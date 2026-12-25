@@ -34,6 +34,7 @@
  * process: no call is replaced.
  *
  * Rounds 146 and 147, airplayd: the encoder of CarPlay's picture, which b2l-vtenc-car.c makes and explains.
+ * Round 151: with the phone's video block behind it (b2l-vtenc-hw.c), and the same in videocodecd for 'avc1'.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
@@ -76,16 +77,17 @@ b2l_car_say(const char *line)
 }
 
 static void
-b2l_vtenc_carplay(uint32_t codec, const char *what)
+b2l_vtenc_block(uint32_t codec, const char *what)
 {
 	const char *missing = NULL;
 	int status = b2l_car_register(codec, &missing);
 
 	if (missing != NULL) {
-		b2l_vtenc_say("b2l-vtenc: in %s: %s stays with FaceTime's encoder: %s", getprogname(), what, missing);
+		b2l_vtenc_say("b2l-vtenc: in %s: %s stays with iOS's own choice of encoder: %s", getprogname(), what, missing);
 		return;
 	}
-	b2l_vtenc_say("b2l-vtenc: in %s: iOS's plain H.264 encoder registered for %s, status %d (0 is done)", getprogname(), what, status);
+	b2l_vtenc_say("b2l-vtenc: in %s: the encoder with the phone's video block registered for %s, status %d (0 is done)", getprogname(), what,
+	    status);
 }
 
 B2L_VTENC_ENTRY
@@ -95,12 +97,13 @@ b2l_vtenc_init(void)
 	int status = 0;
 
 	if (!strcmp(getprogname(), "airplayd")) {
-		b2l_vtenc_carplay(B2L_CAR_FTVC, "the car's picture");
+		b2l_vtenc_block(B2L_CAR_FTVC, "the car's picture");
 		return;
 	}
 	if (strcmp(getprogname(), "videocodecd")) {
 		return;
 	}
+	b2l_vtenc_block(B2L_CAR_AVC1, "'avc1'");
 	memset(&host, 0, sizeof(host));
 	void *codec = dlopen(B2L_VTENC_CODEC, RTLD_NOW | RTLD_LOCAL);
 	void *vt = dlopen(B2L_VTENC_TOOLBOX, RTLD_NOW | RTLD_GLOBAL);

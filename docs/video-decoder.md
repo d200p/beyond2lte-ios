@@ -1,8 +1,8 @@
 # Video: the Exynos 9820's codec block
 
-Round 136. Written and tested on the host only: **the block has not been
-switched on on an S10 yet.** Until now H.264 and HEVC were decoded by iOS's
-software decoders alone. The driver and the decoder library are Scion's for
+Round 136 (decoding; it runs on the phone since boot 139) and round 151
+(encoding, below; not on the phone yet). Before, H.264 and HEVC were decoded
+by iOS's software decoders alone. The driver and the decoder library are Scion's for
 the Galaxy S9 ([third-party](third-party.md)); on that phone H.264 has run
 under iOS 27, HEVC has not.
 
@@ -62,3 +62,54 @@ that a cache clean covers grows with them. `tests/test_surface_layout.py`.
 Found in Scion's kernel (24 December 2026, MIT-0), where every HEIC was black.
 Of the three faults mended there this port had only this one: use counts are
 kept since boot 101, attachments taken away again since round 122.
+
+## Round 151: the block encodes too
+
+CarPlay's picture and the camera's films were encoded by the processor: iOS's
+software encoder, two and a half to three cores for 1920x640, and 14 pictures
+a second of a film's 30.
+
+| Piece | File |
+| --- | --- |
+| One encoding session with the firmware, as plain C | `xnu-overlay/bsd/dev/mfc/b2l_mfc_enc.h` |
+| `/dev/b2l-mfc-enc0` and `1`, the self-test | `xnu-overlay/bsd/dev/b2l_mfc_enc.c`, `mfc/b2l_mfc_enc_dev.h` |
+| Pictures from VideoToolbox to the device and back | `userspace/b2l-vtenc-hw.c`, `b2l_vtenc_hw.h` |
+| The object in front of iOS's encoder | `userspace/b2l-vtenc-car.c` |
+| Tests | `tests/test_mfc_driver.py` (`tests/mfc/encoder_*.h`), `test_vtenc_hw.py`, `test_vtenc_car.py` |
+
+Nobody's port for iOS encodes with this block (December 2026: Scion's has a
+software HEVC encoder). The registers, the order of the commands and the sizes
+of the buffers are facts from Samsung's kernel for the phone (GPL, nothing
+copied), the first values of the settings from its own device tree.
+
+**H.264 only**, for three clients: airplayd ('ftvc', CarPlay's picture),
+cameracaptured ('avc1', films) and videocodecd ('avc1', apps). In each the same
+object stands in front of iOS's encoder with a higher rating. At the first
+picture it reads what the client set from that encoder (rate, limits, profile,
+colours, how often a key picture), opens the device, and gives each picture
+back in the call it came in. iOS's encoder is made and started all the same:
+at the first refusal it takes the pictures over, with a key one first.
+
+**The block proves itself first.** Before the first session of a boot it
+encodes eight small pictures drawn by the driver, its own decoder decodes them,
+and each has to be the one that was drawn within 30 dB, with the two key
+pictures where they were asked for. Else the device refuses until the next
+boot and everything is as before. `/usr/local/lib/.b2l-mfc-enc` marks the try.
+
+**Its memory.** Two places of 64 MB in the block's address space, one for each
+session, with memory in them only while the session lives. A picture is read
+where it is when its rows suit the block; it reads whole blocks of 16 rows, so
+a 1080-row surface with nothing after its rows is copied first, its last row
+going on. The page after a picture is there while it is read: a read ahead
+finds something.
+
+Key pictures are the client's business: the firmware's own interval is as long
+as it goes (2^30 pictures). One slice a picture, no B pictures, CABAC and 8x8
+transforms in high profile, the rate kept by the time that really passes.
+
+`b2l_mfc_enc=0`: no encoder. Log lines: `B2L MFC: encoder`; in the programs
+`b2l-vtenc: in airplayd: the car's picture, 1920 x 640, goes to the phone's
+video block: ...` or `stays with iOS's encoder: <why>`.
+
+Left: HEVC (HEIC photographs stay with iOS's software encoder), and other
+clock rates: the block runs at what the boot chain left.

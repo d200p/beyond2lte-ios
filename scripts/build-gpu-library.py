@@ -161,16 +161,19 @@ def main():
     cam_sources = sorted(str(p) for p in cam_dir.glob('*.c'))
     if len(cam_sources) != 26:
         raise SystemExit(f'camera library: {len(cam_sources)} sources, 26 expected')
+    # Round 151: films by the phone's video codec block, as CarPlay's picture below.
+    block_sources = [str(ROOT / 'userspace/b2l-vtenc-car.c'), str(ROOT / 'userspace/b2l-vtenc-hw.c')]
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
                     '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-deprecated-declarations',
                     '-dynamiclib', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics',
                     '-fblocks', '-DHAKIOS_CAMERA_N104', '-DHAKIOS_CAMERA_CONSOLE',
                     '-DHAKIOS_CAMERA_FW="/private/var/hakios/camera"', '-I', str(cam_dir),
+                    '-I', str(ROOT / 'userspace'), '-I', str(ROOT / 'xnu-overlay/bsd/dev/mfc'),
                     '-framework', 'CoreFoundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
                     '-framework', 'CoreGraphics', '-framework', 'IOSurface', '-lobjc',
                     '-Wl,-U,_FigCapturePreloadShaders',
                     '-install_name', '/usr/local/lib/b2l-cam.dylib',
-                    *cam_sources, '-o', str(cam_out)], check=True)
+                    *cam_sources, *block_sources, '-o', str(cam_out)], check=True)
     plain_calls.convert_and_sign(cam_out)
     cam = cam_out.read_bytes()
     if len(cam) > LIMIT:
@@ -191,11 +194,12 @@ def main():
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
                     '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', '-fno-ptrauth-returns',
                     '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-fblocks',
-                    '-I', str(ROOT / 'userspace'), '-framework', 'CoreFoundation',
+                    '-I', str(ROOT / 'userspace'), '-I', str(ROOT / 'xnu-overlay/bsd/dev/mfc'),
+                    '-framework', 'CoreFoundation',
                     '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'IOSurface',
                     '-framework', 'VideoToolbox',
                     '-install_name', '/usr/local/lib/b2l-vtenc.dylib',
-                    str(ROOT / 'userspace/b2l-vtenc.c'), str(ROOT / 'userspace/b2l-vtenc-car.c'),
+                    str(ROOT / 'userspace/b2l-vtenc.c'), *block_sources,
                     str(mfc_object),
                     '-o', str(vtenc_out)], check=True)
     plain_calls.convert_and_sign(vtenc_out)

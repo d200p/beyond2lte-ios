@@ -28,6 +28,8 @@
 #define bzero(p, n) host_zero((p), (n))
 #undef makedev
 #define makedev(a, b) (((a) << 8) | (b))
+#undef minor
+#define minor(d) ((d) & 255)
 #undef __unused
 #define __unused __attribute__((unused))
 #undef round_page
@@ -60,6 +62,7 @@ void kfree_data(void *p, size_t bytes);
 void lck_mtx_lock(int *lock);
 void lck_mtx_unlock(int *lock);
 int copyin(user_addr_t from, void *to, size_t bytes);
+int copyout(const void *from, user_addr_t to, size_t bytes);
 uint32_t k_crc32(uint32_t crc, const void *p, size_t bytes);
 
 /* devices */

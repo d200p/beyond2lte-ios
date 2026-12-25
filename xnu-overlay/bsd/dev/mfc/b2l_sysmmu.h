@@ -16,7 +16,9 @@
  *
  * The block's address space here:
  *   B2L_MFC_WINDOW_AT   the driver's own memory (firmware, sessions), 32 MB;
- *   B2L_MFC_FRAME_AT    B2L_MFC_REGIONS places of 16 MB, each for one frame.
+ *   B2L_MFC_FRAME_AT    B2L_MFC_REGIONS places of 16 MB, each for one frame;
+ *   B2L_MFC_ENC_AT      B2L_MFC_ENC_PLACES places of 64 MB, each for what an
+ *                       encoding session has besides its pictures (round 151).
  * Every second-level table those need is made at the start and named once, so
  * giving and taking a frame writes second-level words only. The walk does not
  * look into the CPU's caches: whoever changes words writes them back to memory
@@ -45,10 +47,14 @@
 #define B2L_MFC_FRAME_AT        0x40000000u
 #define B2L_MFC_FRAME_BYTES     0x01000000u     /* 16 MB a place: a 4096 x 2304 frame is 14.2 MB */
 #define B2L_MFC_REGIONS         36u             /* the block holds at most 32 frames; the self-test two more */
+#define B2L_MFC_ENC_AT          0x20000000u
+#define B2L_MFC_ENC_BYTES       0x04000000u     /* 64 MB: a 4096 x 2304 picture's three copies are 45 MB */
+#define B2L_MFC_ENC_PLACES      2u
 
 #define B2L_MFC_WINDOW_MB       (B2L_MFC_WINDOW_BYTES / B2L_SYSMMU_MB)
 #define B2L_MFC_FRAME_MB        (B2L_MFC_FRAME_BYTES / B2L_SYSMMU_MB)
-#define B2L_MFC_L2_TABLES       (B2L_MFC_WINDOW_MB + B2L_MFC_REGIONS * B2L_MFC_FRAME_MB)
+#define B2L_MFC_ENC_MB          (B2L_MFC_ENC_BYTES / B2L_SYSMMU_MB)
+#define B2L_MFC_L2_TABLES       (B2L_MFC_WINDOW_MB + B2L_MFC_REGIONS * B2L_MFC_FRAME_MB + B2L_MFC_ENC_PLACES * B2L_MFC_ENC_MB)
 #define B2L_MFC_TABLE_BYTES     (B2L_SYSMMU_L1_BYTES + B2L_MFC_L2_TABLES * B2L_SYSMMU_L2_BYTES)
 
 /* where a frame's place begins in the block's addresses */
@@ -67,6 +73,9 @@ b2l_sysmmu_l2_index(uint32_t at)
 	}
 	if (at >= B2L_MFC_FRAME_AT && (at - B2L_MFC_FRAME_AT) / B2L_MFC_FRAME_BYTES < B2L_MFC_REGIONS) {
 		return (int)(B2L_MFC_WINDOW_MB + (at - B2L_MFC_FRAME_AT) / B2L_SYSMMU_MB);
+	}
+	if (at >= B2L_MFC_ENC_AT && (at - B2L_MFC_ENC_AT) / B2L_MFC_ENC_BYTES < B2L_MFC_ENC_PLACES) {
+		return (int)(B2L_MFC_WINDOW_MB + B2L_MFC_REGIONS * B2L_MFC_FRAME_MB + (at - B2L_MFC_ENC_AT) / B2L_SYSMMU_MB);
 	}
 	return -1;
 }

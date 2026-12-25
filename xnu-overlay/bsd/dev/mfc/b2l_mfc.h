@@ -2,6 +2,7 @@
  * S10 port, round 136: the Exynos 9820's video codec block, between its parts:
  *   bsd/dev/b2l_mfc.c               the block switched on, its address tables, its firmware
  *   bsd/dev/b2l_mfc_dec.c           /dev/hakios-mfc: sessions, frames, the self-test
+ *   bsd/dev/b2l_mfc_enc.c           /dev/b2l-mfc-enc0 and 1: pictures into H.264 (round 151)
  *   iokit/Kernel/arm/B2LSurface.cpp a client's IOSurface as a frame; wired memory
  *   bsd/kern/b2l_hakios_dev.h       calls b2l_mfc_init() at boot
  */
@@ -34,10 +35,32 @@ void b2l_mfc_out(const void *memory, uint32_t bytes);
 /* wired memory (b2l_mfc_memory's or a frame's `memory`) at a frame's place for the block; 0, or what is wrong. The block is idle. */
 int b2l_mfc_give(uint32_t region, void *descriptor, uint32_t bytes);
 void b2l_mfc_take(uint32_t region, uint32_t bytes);
+/* round 151: the encoder's places (B2L_MFC_ENC_*), and a page after a frame that is only read; the same rules */
+int b2l_mfc_place(uint32_t place, uint32_t at, void *descriptor, uint32_t bytes);
+void b2l_mfc_unplace(uint32_t place, uint32_t at, uint32_t bytes);
+bool b2l_mfc_tail(uint32_t region, uint32_t bytes, bool there);
 /* a fault of the SysMMUs, said; true when there was one */
 bool b2l_mfc_faults(const char *when);
 /* nothing the block asks for reaches memory from here on */
 void b2l_mfc_shut(void);
+
+/* ---- b2l_mfc_dec.c, for the encoder (b2l_mfc_enc.c): one block, one lock, one count of who uses it ---- */
+
+struct mfc_io;
+void b2l_mfc_lock(void);
+void b2l_mfc_unlock(void);
+/* all of these under the lock */
+int b2l_mfc_enter(void);                /* one more user: 0, the block runs and its H.264 is right; or ENXIO */
+void b2l_mfc_leave(void);
+bool b2l_mfc_is_dead(void);
+void b2l_mfc_dead(const char *when);
+const struct mfc_io *b2l_mfc_io(void);
+int b2l_mfc_region_give(void *descriptor, uint32_t bytes);
+void b2l_mfc_region_take(uint32_t region, uint32_t bytes);
+uint32_t b2l_mfc_rows(uint32_t codec);  /* the decoder's rows are a multiple of this */
+
+/* ---- b2l_mfc_enc.c ---- */
+void b2l_mfc_encoder_init(void);
 
 /* ---- B2LSurface.cpp ---- */
 

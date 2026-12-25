@@ -25,6 +25,9 @@
  * A stream the reader does not take gets a verdict and stays in iOS's software decoder. A block that answers what the
  * protocol does not have, or nothing, is stopped and not used again this boot; the frames it had are kept for good.
  *
+ * Round 151: the block encodes too (b2l_mfc_enc.c). Its sessions and this one's are the firmware's own instances, side by
+ * side; one lock lets one command at a time to the block, and its clocks run while either has a client.
+ *
  * b2l_mfc: 0 no device; 1 both codecs; 2 H.264 only. Log lines start with "B2L MFC:".
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
@@ -93,6 +96,7 @@ static struct held slot_frame[MFC_SESSION_MAX_DPB];
 static uint32_t slot_has;                       /* slots whose slot_frame is held */
 static uint64_t regions;                        /* bit i: that place in the block's addresses is a frame's */
 static uint32_t elsewhere, sessions_said, frames_total;
+static uint32_t users;                          /* clients that have the block: the decoder's one and the encoder's */
 
 /* ---- the mark on the disk ---- */
 
@@ -492,6 +496,44 @@ block_ready(void)
 	return block_state == BLOCK_READY && !dead ? 0 : ENXIO;
 }
 
+/* ---- who uses the block, and what the encoder (b2l_mfc_enc.c) is given of it ---- */
+
+void b2l_mfc_lock(void) { lck_mtx_lock(&mfc_lock); }
+void b2l_mfc_unlock(void) { lck_mtx_unlock(&mfc_lock); }
+bool b2l_mfc_is_dead(void) { return dead; }
+void b2l_mfc_dead(const char *when) { block_dead(when); }
+const struct mfc_io *b2l_mfc_io(void) { return &io; }
+int b2l_mfc_region_give(void *descriptor, uint32_t bytes) { return region_give(descriptor, bytes); }
+void b2l_mfc_region_take(uint32_t region, uint32_t bytes) { region_take(region, bytes); }
+uint32_t b2l_mfc_rows(uint32_t codec) { return codec_rows[codec]; }
+
+int
+b2l_mfc_enter(void)
+{
+	int e;
+
+	if (dead) {
+		return ENXIO;
+	}
+	if (users == 0) {
+		b2l_mfc_clocks(true);           /* nothing before the block was ever on */
+	}
+	if ((e = block_ready()) == 0) {         /* the first user switches the block on, starts its firmware and tests it */
+		users++;
+	} else if (!dead && users == 0) {
+		b2l_mfc_clocks(false);
+	}
+	return e;
+}
+
+void
+b2l_mfc_leave(void)
+{
+	if (--users == 0 && !dead) {
+		b2l_mfc_clocks(false);
+	}
+}
+
 /* ---- the device ---- */
 
 static void
@@ -754,12 +796,8 @@ dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, struct pr
 	} else if (opened) {
 		e = EBUSY;
 	} else {
-		b2l_mfc_clocks(true);           /* nothing before the block was ever on */
-		if ((e = block_ready()) == 0) { /* the first open switches the block on, starts its firmware and tests it */
-			opened = true;
-		} else if (!dead) {
-			b2l_mfc_clocks(false);
-		}
+		e = b2l_mfc_enter();
+		opened = e == 0;
 	}
 	lck_mtx_unlock(&mfc_lock);
 	return e;
@@ -776,8 +814,8 @@ dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct p
 	session_end("device (close)");
 	if (!dead) {
 		(void)b2l_mfc_faults("device (close)");
-		b2l_mfc_clocks(false);
 	}
+	b2l_mfc_leave();
 	opened = false;
 	lck_mtx_unlock(&mfc_lock);
 	return 0;
@@ -845,5 +883,6 @@ b2l_mfc_decoder_init(void)
 		return;
 	}
 	say("/dev/hakios-mfc is there%s; the block is switched on, started and tested when it is first opened\n", hevc_off ? " (H.264 only)" : "");
+	b2l_mfc_encoder_init();
 }
 #endif /* ARM64_BOARD_CONFIG_B2L */

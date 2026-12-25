@@ -63,10 +63,10 @@ static const char *program = "videocodecd";
 const char *b2l_vtenc_test_progname(void) { return program; }
 static int codec_handle, toolbox_handle;         /* their addresses are the handles */
 /* b2l-vtenc-car.c's side */
-static int cars, car_status;
+static int cars, films, film_logs, car_status;
 static uint32_t car_codec;
 static const char *car_why;
-int b2l_car_register(uint32_t codec, const char **why) { cars++; car_codec = codec; *why = car_why; return car_why != NULL ? -1 : car_status; }
+int b2l_car_register(uint32_t codec, const char **why) { if (codec == 0x61766331u) { films++; *why = NULL; return 0; } cars++; car_codec = codec; *why = car_why; return car_why != NULL ? -1 : car_status; }
 static int codec_loads = 1, toolbox_loads = 1, has_create = 1, has_register = 1, key_holds = 7, has_keys = 7;
 static int opens, lookups, registered, status_to_give, made, released, logs;
 static uint32_t codec_type;
@@ -109,7 +109,7 @@ void CFRelease(CFTypeRef object) {
  assert(object == &dictionary); released++;
 }
 void test_log(const char *format, ...) {
- va_list arguments; va_start(arguments, format); logs++;
+ va_list arguments; va_start(arguments, format);
  /* the log's own public-string conversion is not C's: the test prints it as a plain string */
  char plain[300]; size_t n = 0;
  for (const char *c = format; *c && n < sizeof(plain) - 2; c++) {
@@ -117,12 +117,13 @@ void test_log(const char *format, ...) {
  }
  plain[n] = 0;
  vsnprintf(last_log, sizeof(last_log), plain, arguments); va_end(arguments);
+ if (strstr(last_log, "registered for 'avc1', status 0 ")) film_logs++; else logs++;
 }
 static void fresh(void) {
  program = "videocodecd"; codec_loads = toolbox_loads = has_create = has_register = 1; key_holds = has_keys = 7;
  opens = lookups = registered = status_to_give = made = released = logs = 0; codec_type = 0;
  info_given = create_given = NULL; last_log[0] = 0;
- cars = car_status = 0; car_codec = 0; car_why = NULL;
+ cars = films = film_logs = car_status = 0; car_codec = 0; car_why = NULL;
 }
 static void refused(const char *why) {
  b2l_vtenc_init();
@@ -158,16 +159,17 @@ int main(void) {
  }
  /* the first thing missing is the one named */
  fresh(); codec_loads = 0; toolbox_loads = 0; refused("VCPHEVC.videocodec does not load");
- /* the car's encoder is airplayd's alone */
- fresh(); b2l_vtenc_init(); assert(!cars);
- fresh(); program = "cameracaptured"; b2l_vtenc_init(); assert(!cars);
+ /* the car's encoder is airplayd's alone; videocodecd has the same for 'avc1', whatever becomes of 'hvc1' */
+ fresh(); b2l_vtenc_init(); assert(!cars && films == 1 && film_logs == 1);
+ fresh(); codec_loads = 0; b2l_vtenc_init(); assert(films == 1);
+ fresh(); program = "cameracaptured"; b2l_vtenc_init(); assert(!cars && !films);
  /* airplayd: the car's encoder for 'ftvc', and nothing of videocodecd's */
  fresh(); program = "airplayd"; b2l_vtenc_init();
  assert(!opens && !lookups && !registered && !made && cars == 1 && logs == 1);
  assert(car_codec == (('f' << 24) | ('t' << 16) | ('v' << 8) | 'c') && strstr(last_log, "registered for the car's picture, status 0 "));
  fresh(); program = "airplayd"; car_status = -5; b2l_vtenc_init(); assert(logs == 1 && strstr(last_log, "status -5 "));
  fresh(); program = "airplayd"; car_why = "a reason"; b2l_vtenc_init();
- assert(logs == 1 && strstr(last_log, "stays with FaceTime's encoder: a reason"));
+ assert(logs == 1 && strstr(last_log, "stays with iOS's own choice of encoder: a reason"));
  fresh(); program = "airplayd2"; b2l_vtenc_init(); assert(!opens && !registered && !logs && !cars);
  fresh(); b2l_car_say("a line"); assert(logs == 1 && !strcmp(last_log, "b2l-vtenc: in videocodecd: a line"));
  /* b2l_vtenc_missing by itself */
@@ -197,7 +199,7 @@ assert "#define B2L_VTENC_ENTRY __attribute__((constructor)) static void" in sou
 entry = source[source.index("B2L_VTENC_ENTRY\nb2l_vtenc_init(void)"):]
 assert entry.index('strcmp(getprogname(), "airplayd")') < entry.index('strcmp(getprogname(), "videocodecd")') < entry.index("dlopen(")  # nothing before the name
 build = (ROOT / "scripts/build-gpu-library.py").read_text(encoding="utf-8")
-assert "userspace/b2l-vtenc.c" in build and "userspace/b2l-vtenc-car.c" in build and "B2L_HAS_VTENC_PAYLOAD" in build and "b2l_vtenc_library" in build
+assert "userspace/b2l-vtenc.c" in build and "userspace/b2l-vtenc-car.c" in build and "userspace/b2l-vtenc-hw.c" in build and "B2L_HAS_VTENC_PAYLOAD" in build and "b2l_vtenc_library" in build
 seed = (ROOT / "xnu-overlay/bsd/kern/b2l_userspace_seed.h").read_text(encoding="utf-8")
 assert 'PE_parse_boot_argn("b2l_vtenc"' in seed and "B2L_VTENC_LIBRARY" in seed
 paths = (ROOT / "xnu-overlay/bsd/kern/b2l_device_paths.h").read_text(encoding="utf-8")

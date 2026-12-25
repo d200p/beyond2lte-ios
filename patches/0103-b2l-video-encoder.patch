@@ -1,0 +1,11 @@
+S10 port, round 151: the video codec block as an encoder (bsd/dev/b2l_mfc_enc.c), beside the decoder's file.
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -236,6 +236,7 @@
+ bsd/dev/b2l_usb_gadget.c optional b2l
+ bsd/dev/b2l_mfc.c optional b2l
+ bsd/dev/b2l_mfc_dec.c optional b2l
++bsd/dev/b2l_mfc_enc.c optional b2l
+ bsd/dev/b2l_haptic.c optional b2l
+ bsd/dev/b2l_shub.c optional b2l
+ bsd/dev/b2l_camera.c optional b2l

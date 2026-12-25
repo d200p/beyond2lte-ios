@@ -19,6 +19,8 @@
  * is stopped if it ran, the SysMMUs let nothing through any more, and video stays in iOS's software decoders until the
  * next boot. Once on the domain stays on; its clocks are asked for only while a client has the device.
  *
+ * Round 151: the same block encodes (b2l_mfc_enc.c, over the decoder's lock and this file's tables).
+ *
  * Not here: other clock rates (the block runs at what the boot chain left; a rate brings a voltage with it), the
  * multimedia cache in front of the block (off: everything passes it), the interrupt (answers are polled).
  * b2l_mfc=0 leaves all of it out, b2l_mfc=2 leaves HEVC out. Log lines start with "B2L MFC:".
@@ -182,8 +184,9 @@ mmu_rd(void *ctx, uint32_t reg)
 static void
 tables_changed(uint32_t at, uint32_t bytes)
 {
-	for (uint32_t done = 0; done < bytes; done += B2L_SYSMMU_MB) {
-		const uint32_t *word = b2l_sysmmu_words(tables, at + done);
+	/* every MB that [at, at + bytes) touches: an encoder's buffers begin anywhere in one */
+	for (uint32_t mb = at / B2L_SYSMMU_MB; mb <= (at + bytes - 1) / B2L_SYSMMU_MB; mb++) {
+		const uint32_t *word = b2l_sysmmu_words(tables, mb * B2L_SYSMMU_MB);
 
 		if (word != NULL) {
 			b2l_mfc_out((const void *)((uintptr_t)word & ~(uintptr_t)(B2L_SYSMMU_L2_BYTES - 1)), B2L_SYSMMU_L2_BYTES);
@@ -222,16 +225,68 @@ b2l_mfc_give(uint32_t region, void *descriptor, uint32_t bytes)
 	return give(b2l_mfc_region_at(region), descriptor, bytes);
 }
 
+static void
+take(uint32_t at, uint32_t bytes)
+{
+	for (uint32_t done = 0; done < bytes; done += B2L_SYSMMU_PAGE) {
+		b2l_sysmmu_unmap(tables, at + done);
+	}
+	tables_changed(at, bytes);
+}
+
 void
 b2l_mfc_take(uint32_t region, uint32_t bytes)
 {
 	if (region >= B2L_MFC_REGIONS || bytes > B2L_MFC_FRAME_BYTES || tables == NULL) {
 		return;
 	}
-	for (uint32_t done = 0; done < bytes; done += B2L_SYSMMU_PAGE) {
-		b2l_sysmmu_unmap(tables, b2l_mfc_region_at(region) + done);
+	take(b2l_mfc_region_at(region), bytes);
+}
+
+/* Round 151, for the encoder: memory at [at, at + bytes) of its place `place`, whole pages; and away again. */
+static bool
+place_holds(uint32_t place, uint32_t at, uint32_t bytes)
+{
+	return place < B2L_MFC_ENC_PLACES && (at & (B2L_SYSMMU_PAGE - 1)) == 0 && bytes != 0 && bytes <= B2L_MFC_ENC_BYTES &&
+	    at <= B2L_MFC_ENC_BYTES - bytes && tables != NULL;
+}
+
+int
+b2l_mfc_place(uint32_t place, uint32_t at, void *descriptor, uint32_t bytes)
+{
+	return place_holds(place, at, bytes) ? give(B2L_MFC_ENC_AT + place * B2L_MFC_ENC_BYTES + at, descriptor, bytes) : EINVAL;
+}
+
+void
+b2l_mfc_unplace(uint32_t place, uint32_t at, uint32_t bytes)
+{
+	if (place_holds(place, at, bytes)) {
+		take(B2L_MFC_ENC_AT + place * B2L_MFC_ENC_BYTES + at, bytes);
 	}
-	tables_changed(b2l_mfc_region_at(region), bytes);
+}
+
+/*
+ * Round 151: a picture is read in whole blocks and a little ahead, and a surface may end with its last page. The page after a
+ * frame's `bytes` is the window's last one while the encoder reads the frame: a read ahead finds something there, whatever it
+ * is (it is thrown away), and is no fault. Nothing is written to it: this is for pictures that are only read.
+ */
+bool
+b2l_mfc_tail(uint32_t region, uint32_t bytes, bool there)
+{
+	const uint32_t at = b2l_mfc_region_at(region) + (bytes + B2L_SYSMMU_PAGE - 1) / B2L_SYSMMU_PAGE * B2L_SYSMMU_PAGE;
+
+	if (region >= B2L_MFC_REGIONS || bytes == 0 || bytes > B2L_MFC_FRAME_BYTES - B2L_SYSMMU_PAGE || tables == NULL) {
+		return false;
+	}
+	if (!there) {
+		take(at, B2L_SYSMMU_PAGE);
+		return true;
+	}
+	if (!b2l_sysmmu_map(tables, at, b2l_mfc_memory_pa(window_memory, B2L_MFC_WINDOW_BYTES - B2L_SYSMMU_PAGE))) {
+		return false;
+	}
+	tables_changed(at, B2L_SYSMMU_PAGE);
+	return true;
 }
 
 bool

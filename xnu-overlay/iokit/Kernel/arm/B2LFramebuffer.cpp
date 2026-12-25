@@ -1704,11 +1704,11 @@ AppleCLCD::applyBlank(void)
 	 * until iOS's next frame, so the frame from before off never shows.
 	 * Without DSIM this is plain blanking, as before.
 	 *
-	 * The memory clock changes only while the panel sleeps (no TE, so DECON
-	 * reads nothing): raised here before anything reaches the panel again,
-	 * lowered once it has gone to sleep. Changed under a running panel it
-	 * left striped bars until reboot: boots 33, 34 and 35 each got them on the
-	 * wake where the panel came back before the memory clock rose.
+	 * The memory clock changes only while the panel sleeps or its picture
+	 * stands still (round 151): raised here before anything reaches the panel
+	 * again, lowered once it has gone to sleep. (Boots 33 to 35 blamed a change
+	 * under a running panel for the striped bars after a wake; they were
+	 * S-Boot's self mask losing its memory in the panel's sleep.)
 	 */
 	panelWatch(off ? "before off" : "before on");
 	if (!off) b2l_mif_for_display(1);

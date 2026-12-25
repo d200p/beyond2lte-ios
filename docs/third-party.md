@@ -82,3 +82,9 @@ image run on the owner's computer.
 Not taken from ios-b1lte: its Wi-Fi driver and its display code (other
 licences), its scaler driver (but the arithmetic beside it, `b2l_m2m_core.h`,
 MIT-0, is `userspace/camera27/m2m_core.h`), and any of its prebuilt payloads.
+
+Round 151: `xnu-overlay/iokit/Kernel/arm/B2LReports.cpp` (IOReportHub) follows HakiOS's MiniIOReport, APSL 2.0, notice in the file.
+HakiOS's list of what can go wrong when a processor gives its power away (`osfmk/arm64/sweet_c2.c`, never run on a phone by then) was
+read before `b2l_idle_down.h` was written; no code of it is here. The video block's encoding registers and order, the disk link's and
+the radio link's way to rest, the power meters' registers and the processors' timers are facts from Samsung's published kernel for
+this phone (GPL, nothing copied).

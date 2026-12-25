@@ -968,3 +968,10 @@ second), and that the car shows our pictures. In airplayd: "CarPlayControlSuppor
 **Also out: the encoder's self-test** (`b2l-h264-check.c`, rounds 146 to 149). It was there to say without a car whether the car's
 encoder gives whole pictures at once, and in boot 159 it said so: "as the car gets it: GOOD: 15 given, 15 out, at most 0 kept back".
 In airplayd the same is read from "Encodes" and "Submits".
+
+## Round 151: the picture encoded by the phone's video block
+
+CarPlay runs since boot 160 (the car invites, the phone calls, each picture is given back at once). It cost two and a half to three
+of the processor's cores. The object in front of iOS's encoder now gives the pictures to the video codec block
+(docs/video-decoder.md, "the block encodes too"), and to iOS's encoder as before if the block refuses. Nothing else of the way
+changed: 'ftvc', the average rate of 5 Mbit/s under the car's limit of 6, one picture in, one out. `b2l_mfc_enc=0` is round 150's way.

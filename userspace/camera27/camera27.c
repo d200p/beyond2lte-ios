@@ -73,6 +73,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include "b2l_vtenc_car.h"
 #include "camera_lenses.h"
 #include "camera_oslog.h"
 #include "camera_trace.h"
@@ -253,6 +254,13 @@ emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 	}
 	scioncam_flow_emit(self, sample_buffer);
 	((void (*)(id, SEL, void *))original_emit_sample_buffer)(self, selector, sample_buffer);
+}
+
+/* b2l-vtenc-car.c's lines */
+void
+b2l_car_say(const char *line)
+{
+	say("%s", line);
 }
 
 static void
@@ -458,56 +466,6 @@ scion_camera_init(void)
 		return;
 	}
 	say("in %s: the kernel has a camera (" CAMERA_NODE "): the capture stack gets the S9's camera device", name);
-	{
-		/* B2L: cameracaptured found no D94/AVCaptureSession.plist ("Failed to create plist url"): what model name the
-		 * capture stack makes its folder name from (Celestial strips AP/DEV from hw.model) */
-		char model[64] = "";
-		size_t n = sizeof(model);
-		int r = sysctlbyname("hw.model", model, &n, NULL, 0);
-		CFStringRef (*get)(void) = (CFStringRef (*)(void))dlsym(RTLD_DEFAULT, "CelestialGetModelSpecificName");
-		CFStringRef m = get != NULL ? get() : NULL;
-		char folder[64] = "?";
-		if (m != NULL) {
-			CFStringGetCString(m, folder, sizeof(folder), kCFStringEncodingUTF8);
-		}
-		say("B2L model: hw.model %s (sysctl %d); the capture stack's folder: %s%s", model, r, folder,
-		    get == NULL ? " (CelestialGetModelSpecificName not found)" : "");
-		/* and the lookup FigCaptureModelSpecificSupport.m makes (CMCapture's bundle, the model's folder), later and off the
-		 * loader's lock */
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_global_queue(0, 0), ^{
-			b2l_model_name_fix();
-		});
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
-			char url[256] = "none", bid[128] = "none";
-			CFBundleRef bundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.cmcapture"));
-			if (bundle == NULL) {
-				CFURLRef fw = CFURLCreateWithFileSystemPath(NULL,
-				    CFSTR("/System/Library/PrivateFrameworks/CMCapture.framework"), kCFURLPOSIXPathStyle, true);
-				bundle = fw != NULL ? CFBundleCreate(NULL, fw) : NULL;
-			}
-			if (bundle != NULL) {
-				CFStringRef id = CFBundleGetIdentifier(bundle);
-				if (id != NULL) {
-					CFStringGetCString(id, bid, sizeof(bid), kCFStringEncodingUTF8);
-				}
-				CFURLRef u = CFBundleCopyResourceURL(bundle, CFSTR("AVCaptureSession"), CFSTR("plist"), CFSTR("D94"));
-				if (u != NULL) {
-					CFURLGetFileSystemRepresentation(u, true, (UInt8 *)url, sizeof(url));
-					CFRelease(u);
-				}
-			}
-			{
-				Class cpc = objc_getClass("FigCaptureCameraParameters");
-				IMP si = cpc ? method_getImplementation(class_getClassMethod(cpc, sel_registerName("sharedInstance"))) : NULL;
-				uintptr_t sl = si ? (uintptr_t)ptrauth_strip((void *)si, ptrauth_key_asia) - 0x1b0653868 : 0;
-				void *f = dlsym(RTLD_DEFAULT, "FigMotionGetCameraCharacterizationData");
-				say("B2L motion: FigMotionGetCameraCharacterizationData at %#lx unslid",
-				    f && si ? (unsigned long)((uintptr_t)ptrauth_strip(f, ptrauth_key_asia) - sl) : 0UL);
-			}
-			say("B2L model: CMCapture bundle %s; D94/AVCaptureSession.plist through it: %s; on disk: %d", bid, url,
-			    access("/System/Library/PrivateFrameworks/CMCapture.framework/D94/AVCaptureSession.plist", R_OK));
-		});
-	}
 	if ((trace_level = scioncam_trace_level()) > 0) {
 		hakios_camera_trace = 1;
 		trace_start(name);
@@ -515,30 +473,20 @@ scion_camera_init(void)
 	b2l_res_watch();
 	b2l_profile_hook();
 	register_hevc_encoder();
+	{
+		/* round 151: films to the phone's video block, iOS's software encoder behind it (b2l-vtenc-car.c) */
+		const char *missing = NULL;
+		const int status = b2l_car_register(B2L_CAR_AVC1, &missing);
+
+		say("the encoder with the phone's video block for films ('avc1'): %d (0 is done)%s%s", status, missing != NULL ? ": " : "",
+		    missing != NULL ? missing : "");
+	}
 	scioncam_metal_client();                /* camera_metal.c: cam_metal=1 only */
 	_dyld_register_func_for_add_image(image_added);
 }
 
-/*
- * B2L: cameracaptured finds no model-specific AVCaptureSession.plist ("Failed to create plist url"): NSBundle's
- * resource lookups that fail are logged with their name, type and folder, the first 40.
- */
+/* NSBundle's own, behind the lookups below: CMCapture asks for its model's lists with no folder here, they are in D94/ */
 static IMP b2l_url_for_resource, b2l_path_for_resource;
-static int b2l_res_told;
-
-static void
-b2l_res_say(const char *how, id self, id name, id type, id dir)
-{
-	CFStringRef s[3] = { (CFStringRef)name, (CFStringRef)type, (CFStringRef)dir };
-	char t[3][128] = { "-", "-", "-" }, b[160] = "-";
-	for (int i = 0; i < 3; i++) {
-		if (s[i] != NULL) CFStringGetCString(s[i], t[i], sizeof(t[i]), kCFStringEncodingUTF8);
-	}
-	id bp = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("bundlePath"));
-	if (bp != NULL) CFStringGetCString((CFStringRef)bp, b, sizeof(b), kCFStringEncodingUTF8);
-	b2l_res_told++;
-	say("B2L resource not found (%s): %s.%s in folder %s of %s", how, t[0], t[1], t[2], b);
-}
 
 /*
  * B2L: D94's capture profile cut down to what our cameras make (the method of tiann/iDroid's fwprep, written anew): only
@@ -787,13 +735,11 @@ b2l_url_for(id self, SEL sel, id name, id ext, id dir)
 	if (r == NULL && dir == NULL && name != NULL) {
 		/* CMCapture asks for its model-specific plists with no folder on this phone: they are in D94/ */
 		r = ((id (*)(id, SEL, id, id, id))b2l_url_for_resource)(self, sel, name, ext, (id)CFSTR("D94"));
-		if (r != NULL && b2l_res_told < 40) b2l_res_say("URL, found in D94", self, name, ext, (id)CFSTR("D94"));
 	}
 	if (r != NULL && name != NULL && CFEqual((CFStringRef)name, CFSTR("AVCaptureSession"))) {
 		CFURLRef cut = b2l_cut_profile((CFURLRef)r);
 		if (cut != NULL) return (id)cut;
 	}
-	if (r == NULL && b2l_res_told < 40) b2l_res_say("URL", self, name, ext, dir);
 	return r;
 }
 
@@ -804,10 +750,7 @@ b2l_path_for(id self, SEL sel, id name, id ext, id dir)
 	if (r == NULL && dir == NULL && name != NULL) {
 		r = ((id (*)(id, SEL, id, id, id))b2l_path_for_resource)(self, sel, name, ext, (id)CFSTR("D94"));
 	}
-	if (r != NULL && b2l_res_told < 40 && name != NULL && CFEqual((CFStringRef)name, CFSTR("AVCaptureSession")))
-		b2l_res_say("path, AVCaptureSession asked for", self, name, ext, dir);
 	if (r != NULL) r = b2l_profile_path(r);
-	if (r == NULL && b2l_res_told < 40) b2l_res_say("path", self, name, ext, dir);
 	return r;
 }
 
@@ -818,11 +761,6 @@ b2l_url_for2(id self, SEL sel, id name, id ext)
 {
 	id r = ((id (*)(id, SEL, id, id))b2l_url2)(self, sel, name, ext);
 	r = b2l_profile_url(r);
-	if (b2l_res_told < 40) {
-		char n[96] = "-";
-		if (name != NULL) CFStringGetCString((CFStringRef)name, n, sizeof(n), kCFStringEncodingUTF8);
-		if (strchr(n, '9') != NULL || strstr(n, "AVCapture") != NULL || r == NULL) b2l_res_say(r ? "URL2 found" : "URL2", self, name, ext, NULL);
-	}
 	return r;
 }
 
@@ -831,11 +769,6 @@ b2l_path_for2(id self, SEL sel, id name, id ext)
 {
 	id r = ((id (*)(id, SEL, id, id))b2l_path2)(self, sel, name, ext);
 	r = b2l_profile_path(r);
-	if (b2l_res_told < 40) {
-		char n[96] = "-";
-		if (name != NULL) CFStringGetCString((CFStringRef)name, n, sizeof(n), kCFStringEncodingUTF8);
-		if (strchr(n, '9') != NULL || strstr(n, "AVCapture") != NULL || r == NULL) b2l_res_say(r ? "path2 found" : "path2", self, name, ext, NULL);
-	}
 	return r;
 }
 
@@ -889,12 +822,6 @@ b2l_model_name_fix(void)
 	    ((code[1] >> 10) & 0xfff) != 592 / 8) {
 		say("B2L model name: not 24B119's CMCapture (%08x %08x), left alone", code[0], code[1]);
 		return;
-	}
-	{
-		void *f = dlsym(RTLD_DEFAULT, "FigMotionGetCameraCharacterizationData");
-		say("B2L motion: FigMotionGetCameraCharacterizationData at %#lx unslid; port fn %s, stream fn %s",
-		    f ? (unsigned long)((uintptr_t)ptrauth_strip(f, ptrauth_key_asia) - slide) : 0UL,
-		    b2l_sid_port ? "hooked" : "not hooked", b2l_sid_stream ? "hooked" : "not hooked");
 	}
 	CFStringRef *name = (CFStringRef *)(0x1ee76f250 + slide);
 	long *once = (long *)(0x1ee76f258 + slide);

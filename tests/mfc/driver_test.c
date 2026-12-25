@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * S10 port, round 136: bsd/dev/b2l_mfc.c and b2l_mfc_dec.c, whole, against a made-up phone (tests/test_mfc_driver.py).
+ * S10 port, round 136: bsd/dev/b2l_mfc.c and b2l_mfc_dec.c, whole, against a made-up phone (tests/test_mfc_driver.py);
+ * round 151: and b2l_mfc_enc.c (tests/mfc/encoder_test.h).
  *
  * The phone: the power domain, the secure monitor, the clocks, the two SysMMUs and the block's processor, each strict about
  * the order of things: a register of the domain touched before the monitor's call, or an address no table has, fails the test.
@@ -18,12 +19,14 @@
 #include "hakios.mfc_dev.h"
 #include "hakios.mfc_selftest.h"
 #include "hakios.mfc_fw.h"
+#include "b2l_mfc_enc.h"
+#include "b2l_mfc_enc_dev.h"
 
 static const char *scene = "";
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d [%s]: %s\n%s", __FILE__, __LINE__, scene, #c, talk); exit(1); } } while (0)
 
 extern volatile struct b2l_mfc_slot b2l_mfc_slot_image;
-extern void test_reset_block(void), test_reset_decoder(void);
+extern void test_reset_block(void), test_reset_decoder(void), test_reset_encoder(void);
 char version[] = "Darwin Kernel Version of the test";
 
 /* ---- what was said, and the order of what was done ---- */
@@ -44,11 +47,17 @@ b2l_diag_record(const char *fmt, ...)
 }
 #define SAID(text) (strstr(talk, text) != NULL)
 
-static int arg_mfc;                             /* -1: not given */
+static int arg_mfc, arg_enc;                    /* -1: not given */
 int
 PE_parse_boot_argn(const char *name, void *value, int size)
 {
-	CHECK(!strcmp(name, "b2l_mfc") && size == (int)sizeof(int));
+	CHECK(size == (int)sizeof(int));
+	if (!strcmp(name, "b2l_mfc_enc")) {
+		if (arg_enc < 0) return 0;
+		*(int *)value = arg_enc;
+		return 1;
+	}
+	CHECK(!strcmp(name, "b2l_mfc"));
 	if (arg_mfc < 0) return 0;
 	*(int *)value = arg_mfc;
 	return 1;
@@ -65,6 +74,7 @@ void kfree_data(void *p, size_t bytes) { (void)bytes; allocations--; free(p); }
 void lck_mtx_lock(int *l) { (void)l; CHECK(!locked); locked = 1; }
 void lck_mtx_unlock(int *l) { (void)l; CHECK(locked); locked = 0; }
 int copyin(user_addr_t from, void *to, size_t bytes) { if (from == 0) return EFAULT; memcpy(to, (const void *)(uintptr_t)from, bytes); return 0; }
+int copyout(const void *from, user_addr_t to, size_t bytes) { if (to == 0) return EFAULT; memcpy((void *)(uintptr_t)to, from, bytes); return 0; }
 void b2l_sha256(const void *p, size_t bytes, uint8_t out[32]);
 void
 b2l_sha256(const void *p, size_t bytes, uint8_t out[32])
@@ -189,11 +199,12 @@ vn_rdwr(enum uio_rw rw, vnode_t vp, caddr_t base, int len, long long offset, int
 int VNOP_IOCTL(vnode_t vp, u_long c, caddr_t data, int fflag, vfs_context_t ctx) { (void)ctx; CHECK(vp == &the_file && c == F_FULLFSYNC && !data && !fflag); return 0; }
 
 /* ---- the device's node ---- */
-static const struct cdevsw *device; static int node_made;
+static const struct cdevsw *device, *encoder; static int node_made, nodes_made;
 static char caller[32];
-int cdevsw_add(int major, const struct cdevsw *t) { CHECK(major == -1); device = t; return 40; }
+int cdevsw_add(int major, const struct cdevsw *t) { CHECK(major == -1); if (device == NULL) { device = t; return 40; } CHECK(encoder == NULL); encoder = t; return 41; }
 void *devfs_make_node(dev_t d, int type, int uid, int gid, int mode, const char *fmt, ...)
-{ CHECK(d == 40 << 8 && type == DEVFS_CHAR && !uid && !gid && mode == 0666 && !strcmp(fmt, "hakios-mfc")); node_made++; return &node_made; }
+{ if (d >> 8 == 41) { CHECK(minor(d) == nodes_made && type == DEVFS_CHAR && mode == 0666 && !strcmp(fmt, "b2l-mfc-enc%u")); return &nodes_made + 0 * nodes_made++; }
+  CHECK(d == 40 << 8 && type == DEVFS_CHAR && !uid && !gid && mode == 0666 && !strcmp(fmt, "hakios-mfc")); node_made++; return &node_made; }
 void proc_selfname(char *name, int bytes) { snprintf(name, (size_t)bytes, "%s", caller); }
 
 /* ---- the hardware ---- */
@@ -323,12 +334,15 @@ shows(uint32_t s, uint32_t status)
 	R(MFC, MFC_R_D_DISPLAY_STATUS) = status;
 	R(MFC, MFC_R_D_DISPLAY_FIRST) = F.slot[s].y; R(MFC, MFC_R_D_DISPLAY_SECOND) = F.slot[s].uv; R(MFC, MFC_R_D_RET_TAG_TOP) = F.slot[s].tag;
 }
+static void encoder_command(uint32_t c);         /* the instances of the encoder's driver: tests/mfc/encoder_test.h */
+static bool encoders_own(uint32_t c);
 static uint32_t used(void) { return F.ref ? 1u << (F.ref - 1) : 0; }    /* as the phone's: a picture that only waits to be shown is not in it */
 static void
 command(uint32_t c)
 {
 	F.commands++;
 	CHECK(F.runs && R(MFC, 0) == 1);
+	if (c != 1 && encoders_own(c)) { encoder_command(c); return; }
 	switch (c) {
 	case 1:                         /* SYS_INIT */
 		CHECK(R(MFC, 0xF014) == B2L_MFC_WINDOW_AT + (1u << 20) && R(MFC, 0xF018) == 0x8000);
@@ -476,6 +490,8 @@ b2l_mfc_frame(uint32_t id, struct b2l_mfc_frame *f)
 void b2l_mfc_frame_written(void *h) { CHECK(((struct surface *)h)->holds); ((struct surface *)h)->seed++; }
 void b2l_mfc_frame_done(void *h) { CHECK(((struct surface *)h)->holds); ((struct surface *)h)->holds--; }
 
+#include "encoder_test.h"
+
 /* ---- the scenes ---- */
 static void
 fill_slot(void)
@@ -491,7 +507,7 @@ static void
 phone(const char *name)                 /* a new boot of a new phone; the file of the last one stays */
 {
 	scene = name;
-	test_reset_block(); test_reset_decoder();
+	test_reset_block(); test_reset_decoder(); test_reset_encoder(); encoder_fresh();
 	for (uint32_t i = 0; i < memory_count; i++) { free(memories[i].all); free(memories[i].ram); free(memories[i].base); free(memories[i].zeroed); }
 	memset(memories, 0, sizeof(memories)); memset(page_owner, 0, sizeof(page_owner)); memset(surfaces, 0, sizeof(surfaces));
 	memory_count = page_next = memory_refuse = 0;
@@ -499,7 +515,7 @@ phone(const char *name)                 /* a new boot of a new phone; the file o
 	for (uint32_t i = 0; i < 4096; i++) { free(tlb2[i]); tlb2[i] = NULL; tlb[i] = 0; }
 	monitor_called = false; monitor_says = 0; mmu_refuses = -1;
 	for (uint32_t q = 0x300C; q <= 0x305C; q += 4) R(CMU, q) = 0x5004;       /* as the domain comes on: the clock not asked for */
-	device = NULL; node_made = 0; talked = 0; talk[0] = 0; order[0] = 0; arg_mfc = -1; file_refuses = 0; allocations = 0;
+	device = encoder = NULL; node_made = nodes_made = 0; talked = 0; talk[0] = 0; order[0] = 0; arg_mfc = arg_enc = -1; file_refuses = 0; allocations = 0;
 	snprintf(caller, sizeof(caller), "videocodecd");
 	fill_slot();
 }
@@ -729,6 +745,8 @@ test_tables(void)
 	free(t);
 }
 
+#include "encoder_scenes.h"
+
 int
 main(void)
 {
@@ -737,6 +755,8 @@ main(void)
 	test_whole();
 	test_wrong();
 	test_mark();
+	test_encoder();
+	test_encoder_wrong();
 	printf("the video block's driver against a made-up phone: all right\n");
 	return 0;
 }
