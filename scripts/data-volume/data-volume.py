@@ -312,7 +312,8 @@ class Item:
                  'attrs', 'target')
 
 
-def scan(volume, folder):
+def scan(volume, folder, left=lambda path, kind: left_out(path) if kind == 2 else None):
+    """Every name below folder ('' is the whole volume) but those left(path, 1 for a folder or 2) gives a reason for."""
     entries = volume.entries()
 
     def child(parent, want):
@@ -326,7 +327,9 @@ def scan(volume, folder):
         if kind == 1 and name_of(raw).endswith('HFS+ Private Data'):
             private = {name_of(r): x for r, k, x in entries.get(struct.unpack_from('>I', rec, 8)[0], ()) if k == 2}
     at, rec = 2, None
-    for part in folder.strip('/').split('/'):
+    if not folder.strip('/'):                   # (the first folder, under the volume's own name)
+        rec = entries[1][0][2]
+    for part in filter(None, folder.strip('/').split('/')):
         kind, rec = child(at, part)
         at = struct.unpack_from('>I', rec, 8)[0]
     items, dropped, seen = [], {}, set()
@@ -358,9 +361,9 @@ def scan(volume, folder):
             it.name = name_of(raw)
             it.path = base + it.name
             it.parent = parent
-            why = left_out(it.path) if kind == 2 else None
+            why = left(it.path, kind)
             if why:
-                size = struct.unpack_from('>Q', rec, 88)[0]
+                size = struct.unpack_from('>Q', rec, 88)[0] if kind == 2 else 0
                 n, b = dropped.get(why, (0, 0))
                 dropped[why] = (n + 1, b + size)
                 continue
@@ -408,15 +411,8 @@ def apfs_reader():
     return beside('apfs')
 
 
-def collect(dev, volume, folder, work):
-    if not volume.clean:
-        raise SystemExit('the root was not put down cleanly: start iOS and switch it off, or go to TWRP with the volume keys')
-    items, dropped = scan(volume, folder)
-    wanted = []
-    for it in items:
-        wanted += it.pieces
-        for _name, _inline, _size, pieces in it.attrs:
-            wanted += pieces or []
+def fetch(dev, wanted, content):
+    """The bytes at the places wanted, whole blocks, into the file content: how many, and what finds a place in it."""
     ranges = []                                 # whole blocks, near ones joined: fewer, longer reads
     for off, n in sorted(wanted):
         lo, hi = off // BS * BS, (off + n + BS - 1) // BS * BS
@@ -428,8 +424,7 @@ def collect(dev, volume, folder, work):
     for lo, hi in ranges:
         places.append(at)
         at += hi - lo
-    print('%d names, %d bytes to read in %d pieces' % (len(items), at, len(ranges)))
-    content = os.path.join(work, 'content.bin')
+    print('%d bytes to read in %d pieces' % (at, len(ranges)))
     with open(content, 'wb') as out:
         dev.copy([(lo, hi - lo) for lo, hi in ranges], out)
 
@@ -440,8 +435,22 @@ def collect(dev, volume, folder, work):
             out.append((places[i] + off - starts[i], n))
         return out
 
+    return at, moved
+
+
+def collect(dev, volume, folder, work):
+    if not volume.clean:
+        raise SystemExit('the root was not put down cleanly: start iOS and switch it off, or go to TWRP with the volume keys')
+    items, dropped = scan(volume, folder)
+    print('%d names' % len(items))
+    wanted = []
+    for it in items:
+        wanted += it.pieces
+        for _name, _inline, _size, pieces in it.attrs:
+            wanted += pieces or []
+    content = os.path.join(work, 'content.bin')
+    _end, moved = fetch(dev, wanted, content)
     plain = open(content, 'r+b')
-    end_ = at
 
     def bytes_at(pieces, size):
         out = []
@@ -474,6 +483,16 @@ def collect(dev, volume, folder, work):
             it.flags &= ~0x20
             unpacked += 1
     plain.close()
+    write_list(items, os.path.join(work, 'tree.bin'))
+    with open(os.path.join(work, 'tree.json'), 'w', encoding='utf-8') as f:
+        json.dump([[it.kind, it.path, it.id, it.mode, it.uid, it.gid, it.flags, it.rdev, it.times, it.size, it.pieces,
+                    it.target.hex() if it.target is not None else None,
+                    [[n, i.hex() if i is not None else None, s, p] for n, i, s, p in it.attrs]] for it in items], f)
+    count(items, dropped, '; %d files unpacked%s' % (unpacked, ''.join(' (kind %d: %d)' % k for k in sorted(kinds.items()))))
+
+
+def write_list(items, path):
+    """The list b2l-data-image reads."""
     out = bytearray(b'B2LTREE1' + struct.pack('<QQQ', max(i.id for i in items) + 1, int(time.time()) * 1000000000, 0))
 
     def text(b):
@@ -504,16 +523,14 @@ def collect(dev, volume, folder, work):
             else:
                 out.extend(inline)
     out.extend(b'E')
-    with open(os.path.join(work, 'tree.bin'), 'wb') as f:
+    with open(path, 'wb') as f:
         f.write(out)
-    with open(os.path.join(work, 'tree.json'), 'w', encoding='utf-8') as f:
-        json.dump([[it.kind, it.path, it.id, it.mode, it.uid, it.gid, it.flags, it.rdev, it.times, it.size, it.pieces,
-                    it.target.hex() if it.target is not None else None,
-                    [[n, i.hex() if i is not None else None, s, p] for n, i, s, p in it.attrs]] for it in items], f)
-    print('%d folders, %d files, %d links, %d further names, %d others; %d attributes; %d files unpacked%s; %d bytes of files'
+
+
+def count(items, dropped, more=''):
+    print('%d folders, %d files, %d links, %d further names, %d others; %d attributes%s; %d bytes of files'
           % (sum(i.kind in 'DR' for i in items), sum(i.kind == 'F' for i in items), sum(i.kind == 'L' for i in items),
-             sum(i.kind == 'H' for i in items), sum(i.kind == 'O' for i in items), sum(len(i.attrs) for i in items), unpacked,
-             ''.join(' (kind %d: %d)' % k for k in sorted(kinds.items())),
+             sum(i.kind == 'H' for i in items), sum(i.kind == 'O' for i in items), sum(len(i.attrs) for i in items), more,
              sum(i.size for i in items if i.kind == 'F')))
     for why, (n, b) in dropped.items():
         print('left out: %d files, %d bytes: %s' % (n, b, why))
@@ -592,13 +609,13 @@ class Capture:
         self.at += len(data)
 
 
-def empty(blocks, work):
+def empty(blocks, work, name='Data'):
     spec = importlib.util.spec_from_file_location('b2l_mkapfs', os.path.join(HERE, 'mkapfs.py'))
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     top = m.Node('', 0o40755)
-    volume = m.Volume(0, 'Data', top, False, int(time.time()) * 1000000000, None, [])
-    c = m.Container([volume], 0, 'b2l-data-%d' % time.time_ns())
+    volume = m.Volume(0, name, top, False, int(time.time()) * 1000000000, None, [])
+    c = m.Container([volume], 0, 'b2l-%s-%d' % (name.lower(), time.time_ns()))
     volume.collect()
     if c._layout(blocks) + 65536 > blocks:
         raise SystemExit('too small')
@@ -873,6 +890,12 @@ def push(phone, work):
     print('DATA-VOLUME-WRITTEN: %d s' % (time.time() - begun))
 
 
+def in_place(phone, at, n):
+    """May n blocks from block at be written? Never the selector, the second root, or past the end."""
+    end_ = (at + n) * BS
+    return end_ <= SELECTOR or (at * BS == DATA_AT and n == 1) or (at * BS >= ROOT2_END and end_ <= phone.size)
+
+
 def give_up(phone, pieces):
     """Tell the flash that nothing of the old contents is wanted. Only for speed and wear: every block the volume has is
     written anyway, so a recovery without the command (TWRP has none; B2L_BLKDISCARD names one to send) does not stop it."""
@@ -893,7 +916,7 @@ def give_up(phone, pieces):
     return 'the old contents given up'
 
 
-def write_part(phone, work, pack, part):
+def write_part(phone, work, pack, part, may=in_place):
     path = os.path.join(work, 'part.bin')
     h = hashlib.sha256()
     with open(path, 'wb') as f:
@@ -904,23 +927,22 @@ def write_part(phone, work, pack, part):
                 d = pack.f.read(n * BS)
             h.update(d)
             f.write(d)
-    send(phone, path, [(a, n) for a, n, _ in part], h.hexdigest())
+    send(phone, path, [(a, n) for a, n, _ in part], h.hexdigest(), may)
     os.unlink(path)
 
 
-def write(phone, work, blocks):
+def write(phone, work, blocks, may=in_place):
     path = os.path.join(work, 'part.bin')
     with open(path, 'wb') as f:
         for _at, d in blocks:
             f.write(d)
-    send(phone, path, [(a, len(d) // BS) for a, d in blocks], hashlib.sha256(b''.join(d for _, d in blocks)).hexdigest())
+    send(phone, path, [(a, len(d) // BS) for a, d in blocks], hashlib.sha256(b''.join(d for _, d in blocks)).hexdigest(), may)
     os.unlink(path)
 
 
-def send(phone, path, places, digest):
-    for at, n in places:                        # never the selector, the second root, or past the end
-        end_ = (at + n) * BS
-        if not (end_ <= SELECTOR or (at * BS == DATA_AT and n == 1) or (at * BS >= ROOT2_END and end_ <= phone.size)):
+def send(phone, path, places, digest, may=in_place):
+    for at, n in places:
+        if not may(phone, at, n):
             raise SystemExit('a block out of its place: nothing written')
     phone.run('push', path, '/tmp/b2l-part.bin')
     if phone.sh('sha256sum /tmp/b2l-part.bin').split()[0] != digest:

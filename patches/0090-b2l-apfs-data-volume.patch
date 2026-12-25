@@ -43,7 +43,7 @@ af2c289, fs/apfs); how it is entered among the file systems follows its
  
 --- a/bsd/vfs/vfs_conf.c
 +++ b/bsd/vfs/vfs_conf.c
-@@ -103,12 +103,21 @@
+@@ -103,12 +103,22 @@
  extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
  #endif /* MOCKFS */
  
@@ -51,6 +51,7 @@ af2c289, fs/apfs); how it is entered among the file systems follows its
 +extern struct vfsops apfs_vfsops;
 +extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
 +extern const struct vnodeopv_desc apfs_rw_vnodeop_opv_desc;
++extern  int apfs_mountroot(mount_t, vnode_t, vfs_context_t);
 +#endif
 +
  enum fs_type_num {
@@ -65,20 +66,20 @@ af2c289, fs/apfs); how it is entered among the file systems follows its
  	FT_MOCKFS  = 0x6D6F636B
  };
  
-@@ -192,6 +201,25 @@
+@@ -192,6 +202,25 @@
  		.vfc_sysctl = NULL
  	},
  #endif /* BINDFS */
 +
 +#if defined(B2L)
-+	/* The data volume (bsd/kern/b2l_data_volume.c); never the root. */
++	/* The data volume (bsd/kern/b2l_data_volume.c) and, of round 152, the system volume (apfs_mountroot). */
 +	{
 +		.vfc_vfsops = &apfs_vfsops,
 +		.vfc_name = "apfs",
 +		.vfc_typenum = FT_APFS,
 +		.vfc_refcount = 0,
 +		.vfc_flags = MNT_LOCAL,
-+		.vfc_mountroot = NULL,
++		.vfc_mountroot = apfs_mountroot,
 +		.vfc_next = NULL,
 +		.vfc_reserved1 = 0,
 +		.vfc_reserved2 = 0,
@@ -91,7 +92,7 @@ af2c289, fs/apfs); how it is entered among the file systems follows its
  
  #if MOCKFS
  	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
-@@ -323,6 +351,10 @@
+@@ -323,6 +352,10 @@
  #if BINDFS
  	&bindfs_vnodeop_opv_desc,
  #endif /* BINDFS */

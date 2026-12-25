@@ -224,8 +224,8 @@ static void b2l_gpu_ui_publish(vfs_context_t ctx)
     int enabled=1;PE_parse_boot_argn("b2l_gpu_ui",&enabled,sizeof(enabled));
     if(enabled!=1||b2l_gpu_ui_ready)return;
     if(!b2l_amfi_active()||!rootvnode||vfs_isrdonly(vnode_mount(rootvnode))||
-       strcmp(vfs_statfs(vnode_mount(rootvnode))->f_fstypename,"hfs")){
-        printf("B2L GPU UI: library not published, root not a writable HFS volume\n");
+       !b2l_root_fs(vnode_mount(rootvnode))){
+        printf("B2L GPU UI: library not published, root not a writable volume of ours\n");
         return;
     }
     int error=b2l_apps_directory("/usr/local",ctx);
@@ -311,7 +311,7 @@ static void b2l_userspace_before_init(void)
     b2l_mesa_publish(vfs_context_current());
 #endif
     int requested=0;PE_parse_boot_argn("b2l_userspace_bootstrap",&requested,sizeof(requested));
-    if(requested!=1||!b2l_amfi_active()||!rootvnode||vfs_isrdonly(vnode_mount(rootvnode))||strcmp(vfs_statfs(vnode_mount(rootvnode))->f_fstypename,"hfs"))return;
+    if(requested!=1||!b2l_amfi_active()||!rootvnode||vfs_isrdonly(vnode_mount(rootvnode))||!b2l_root_fs(vnode_mount(rootvnode)))return;
     vfs_context_t ctx=vfs_context_current();int error=b2l_profile_cache_refresh(ctx);
     printf("B2L PROFILE: MobileGestalt refresh error=%d\n",error);
     error=0;

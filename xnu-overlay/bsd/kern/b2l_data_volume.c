@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * iOS's data on APFS (round 142).
  *
- * The root is HFS and stays so; /private/var may be a volume of its own, in
- * the parts of USERDATA described by b2l_data_volume.h, kept by hakios' APFS
+ * /private/var may be a volume of its own, whatever the root is on, in the
+ * parts of USERDATA described by b2l_data_volume.h, kept by hakios' APFS
  * (bsd/miscfs/apfs). It is mounted here, after the root and /dev and before
  * anything is written to /private/var: launchd and all of iOS find it there.
  *
@@ -24,14 +24,16 @@
 #include <vm/vm_protos.h>
 #include "../dev/b2l_ufs_disk.h"
 #include "b2l_data_volume.h"
+#include "../dev/b2l_data_volume.h"
 #include "b2l_timed_pair.h"
 
 #define B2L_DATA_MOUNT_AT "/private/var"
 #define B2L_DATA_DEVICE   "/dev/disk1s2,rw"
 /*
- * What the kernel puts out of memory stays on the root, whose file system does it
- * since the first day: writing memory out must not wait for memory, and the data
- * volume's trees may need some.
+ * What the kernel puts out of memory stays on the root: writing memory out must
+ * not wait for memory, and the data volume's trees may need some. HFS+ does it
+ * since the first day; a root on APFS (round 152) keeps in memory where all of
+ * the file's blocks are (rw_fix, apfs_rw.c).
  */
 #define B2L_DATA_SWAP     "/private/b2l-swapfile"
 
@@ -162,6 +164,43 @@ b2l_timed_cache_look(vfs_context_t ctx)
 	    moved ? "; its clock was set since" : !b2l_clock_kept() || then == 0 ? "" : "; it is of another count", error);
 }
 
+/*
+ * Round 152: the system volume lies inside the data volume, which keeps its blocks as those of a file nobody opens
+ * (B2L_SYSTEM_FILE). Is it there, and are they exactly the ones the root was started from? If not, some day the data
+ * volume would give them to something else.
+ */
+static int
+b2l_system_kept(vfs_context_t ctx)
+{
+	static char path[] = B2L_DATA_MOUNT_AT "/" B2L_SYSTEM_FILE;
+	uint64_t at, bytes, done = 0;
+	vnode_t vp = NULLVP;
+	int error = 0;
+
+	if (!b2l_ufs_system_in_data(0, &at, &bytes)) {
+		return 0;                       /* the root is the HFS+ one, or its place is not the data volume's */
+	}
+	if ((error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) != 0) {
+		return error;
+	}
+	for (unsigned n = 0; !error && b2l_ufs_system_in_data(n, &at, &bytes); n++) {
+		for (uint64_t k = 0; !error && k < bytes;) {
+			const uint64_t want = MIN(bytes - k, 1ULL << 30);
+			daddr64_t block = -1;
+			size_t run = 0;
+
+			error = VNOP_BLOCKMAP(vp, (off_t)(done + k), (size_t)want, &block, &run, NULL, VNODE_READ, ctx);
+			if (!error && (block < 0 || run == 0 || (uint64_t)block * vfs_devblocksize(vnode_mount(vp)) != at + k)) {
+				error = ESTALE;
+			}
+			k += run;
+		}
+		done += bytes;
+	}
+	vnode_put(vp);
+	return error;
+}
+
 void
 b2l_data_volume_mount(void)
 {
@@ -198,6 +237,9 @@ b2l_data_volume_mount(void)
 	if (error) {
 		printf("B2L DATA: data volume of %llu MiB not mounted (error=%d): /private/var is the root's\n", bytes >> 20, error);
 		return;
+	}
+	if ((error = b2l_system_kept(ctx)) != 0) {
+		panic("B2L DATA: the data volume does not keep the system volume's place (error=%d)", error);
 	}
 	strlcpy(swapfilename, B2L_DATA_SWAP, sizeof(swapfilename));
 	b2l_timed_cache_look(ctx);

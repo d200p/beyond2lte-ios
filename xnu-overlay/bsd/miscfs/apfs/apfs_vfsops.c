@@ -7,6 +7,7 @@
 #include <libkern/libkern.h>
 #include <miscfs/apfs/apfs.h>
 #include <miscfs/apfs/apfs_rw.h>
+#include "../../dev/b2l_ufs_disk.h"    /* S10 port: the system volume's disk */
 #include <sys/attr.h>
 #include <sys/buf.h>
 #include <sys/disk.h>
@@ -1203,19 +1204,29 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 }
 
 /*
- * As the root filesystem: EINVAL lets vfs_mountroot() try the next quietly.  Boot-args
- * apfs_root_c=N and apfs_root_v=M say which container of the device and which volume of it
- * (default: the first container, its first volume with a root directory).
+ * As the root filesystem: EINVAL lets vfs_mountroot() try the next quietly.
+ *
+ * S10 port (round 152): the root is the first volume of the system volume's disk (bsd/dev/b2l_data_volume.h), written
+ * like the data volume -- the kernel puts its own files there before launchd and its swap file after -- and nothing else
+ * is taken for one. When it does not mount the disk is refused, and XNU's next try finds the HFS+ root.
  */
 int
 apfs_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx)
 {
-	uint32_t c = 0;
-	int v = -1;
+	int error;
 
-	(void)PE_parse_boot_argn("apfs_root_c", &c, sizeof(c));
-	(void)PE_parse_boot_argn("apfs_root_v", &v, sizeof(v));
-	return apfs_mount_common(mp, devvp, ctx, c, v);
+	if (!b2l_ufs_is_system(vnode_specrdev(devvp))) {
+		return EINVAL;
+	}
+	vfs_clearflags(mp, MNT_RDONLY);
+	/* (apfs_rw_mount keeps an iocount of its own on the device, or drops it: VFS wants the one it came with back) */
+	if ((error = vnode_get(devvp)) == 0) {
+		error = apfs_rw_mount(mp, devvp, "/dev/disk1s1", 0, ctx);
+	}
+	if (error != 0) {
+		b2l_ufs_system_refused(error);
+	}
+	return error;
 }
 
 /*
@@ -1234,6 +1245,14 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 	int volume = -1;
 	int error;
 
+	if (vfs_isupdate(mp) && apfs_rw_owns(mp)) {
+		/*
+		 * S10 port: what is written stays so. iOS mounts the root again as it starts, with the flags its file of
+		 * mounts (there is none) would give it; read only, the kernel's swap file would have no place.
+		 */
+		vfs_clearflags(mp, MNT_RDONLY);
+		return 0;
+	}
 	if (vfs_isupdate(mp)) {
 		/* nothing about a mounted volume can change, least of all to read-write */
 		return vfs_iswriteupgrade(mp) ? EROFS : 0;

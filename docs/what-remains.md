@@ -33,14 +33,11 @@ has the cable reads the disk. And a fault in it shuts the owner out until the re
 
 The fingerprint sensor is ultrasonic and belongs to TrustZone: its lines are not reachable from this kernel.
 
-## The system in APFS
+## The old root's place
 
-The data are in APFS since 23 December 2026, and with them everything an app sees: where apps are installed and what they write. The system's own
-volume is still HFS+. To move it: the driver as the root (it can find one, `apfs_mountroot`, but has only been one in tests), what this kernel
-adds to the root at every start (`/usr/local/lib`, the plug-ins) written through it, the checks that ask for "HFS, unsealed" widened, and iOS's
-own start, which does more when its root is APFS (`apfs_boot_util`, snapshots, a sealed system it would look for). The volume would have to be made
-inside the container that holds the user's data, or in the place of the old root, which is the way back. Little to gain today, and the
-one step after which the old build does not start either: only with the owner's word for that write.
+Since round 152 the system is in APFS too (`apfs-data-volume.md`), in 26 GiB kept inside the data volume. The HFS+ root it came from is untouched and
+is the way back; its 48 GiB can be given to the data once the new one has proved itself. That needs the data container grown by a piece in the
+middle of the partition, and a kernel that no longer looks for a root there: a write of its own, with the owner's word.
 
 ## The 24 MHz clock
 

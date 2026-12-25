@@ -58,6 +58,7 @@ rnd(uint32_t n)
 #define Z_NOFAIL 4
 #define kalloc_data(n, f)     calloc(1, (n))
 #define kfree_data(p, n)      ((void)(n), free(p))
+#define kfree_data_addr(p)    free(p)
 #define KALLOC_PICK(a, b, c, d, ...) d
 #define KALLOC_ONE(t, f)      ((t *)calloc(1, sizeof(t)))
 #define KALLOC_MANY(t, n, f)  ((t *)calloc((n), sizeof(t)))
@@ -254,7 +255,7 @@ struct vnode {
 	mount_t       mp;
 	uint32_t      vid;
 	int           io, use;
-	bool          recycle, leaving;
+	bool          recycle, leaving, swap;
 	uint64_t      size;
 	struct page  *pages[PAGE_CHAINS];
 };
@@ -270,6 +271,7 @@ typedef int errno_t;
 #define NULLVP ((vnode_t)NULL)
 #define vfs_context_kernel() NULL
 #define vfs_context_issuser(c) 1
+#define vfs_context_pid(c) ((c) == NULL ? 0 : 1)        /* (the kernel's own context, or a program's) */
 #define vfs_fsprivate(mp) ((mp)->fs)
 #define vfs_setfsprivate(mp, p) ((mp)->fs = (p))
 #define vfs_setlocklocal(mp) ((void)0)
@@ -284,6 +286,7 @@ typedef int errno_t;
 #define vnode_vtype(vp) ((vp)->type)
 #define vnode_isreg(vp) ((vp)->type == VREG)
 #define vnode_isdir(vp) ((vp)->type == VDIR)
+#define vnode_isswap(vp) ((vp)->swap)
 #define vnode_isinuse(vp, n) ((vp)->use > (n))
 #define vnode_isrecycled(vp) ((vp)->leaving)
 #define vnode_recycle(vp) ((vp)->recycle = true)
@@ -332,6 +335,7 @@ struct componentname {
 struct vnode_attr {
 	uint64_t active, supported;
 	uint64_t va_data_size, va_total_size, va_total_alloc, va_data_alloc, va_fileid, va_linkid, va_parentid, va_nlink, va_filerev;
+	int va_vaflags;
 	uint32_t va_mode, va_uid, va_gid, va_flags, va_dataprotect_class, va_document_id, va_write_gencount, va_rdev, va_iosize,
 	    va_fsid, va_gen;
 	enum vtype va_type;
@@ -473,6 +477,7 @@ VNOP_IOCTL(vnode_t vp, int cmd, caddr_t data, int flags, vfs_context_t ctx)
 #define IO_HEADZEROFILL 0x80
 #define IO_TAILZEROFILL 0x100
 #define IO_NOZEROVALID 0x400
+#define IO_NOZEROFILL 0x20
 #define IO_NOZERODIRTY 0x800
 #define ubc_upl_abort_range(u, o, n, f) ((void)(u))
 
@@ -874,6 +879,9 @@ struct dirent { uint64_t d_fileno, d_seekoff; uint16_t d_reclen, d_namlen; uint8
 #undef F_BARRIERFSYNC
 #define F_FULLFSYNC 51
 #define F_BARRIERFSYNC 85
+#define F_SETSTATICCONTENT 68      /* fcntl_private.h */
+#define F_SET_GREEDY_MODE 81
+#define F_SETIOTYPE 82
 #define SPOTLIGHT_IOC_GET_MOUNT_TIME 0x40047802u
 #define SPOTLIGHT_IOC_GET_LAST_MTIME 0x40047803u
 #define PE_parse_boot_argn(n, p, s) ((void)(p), 0)

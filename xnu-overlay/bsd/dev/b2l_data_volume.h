@@ -17,6 +17,15 @@
  * Anything else in its place, a piece that touches the gap between the roots
  * or a volume that is still there, and the disk is not made: /private/var is
  * then the root's own folder, as it was before.
+ *
+ * Round 152: the 4 KiB after these, at 32 GiB + 8 KiB, may describe iOS's own
+ * system on APFS in the same way, "B2L-ROOT-APFS=1\n" for its first 16 bytes:
+ * the disk /dev/disk1s1, whose volume is the root instead of the slot's HFS+.
+ * Its place is inside the data volume's, which keeps it as a file nobody opens
+ * (B2L_SYSTEM_FILE): so each piece lies in one piece of the data volume, or,
+ * where there is no data volume, where one could be. The HFS+ root is only
+ * read from then on, and starts again as soon as this description is not
+ * there, does not hold, or its volume does not mount.
  */
 #ifndef B2L_DATA_VOLUME_H
 #define B2L_DATA_VOLUME_H
@@ -28,6 +37,9 @@
 #define B2L_DATA_PREFIX  "B2L-DATA-APFS="
 #define B2L_DATA_PIECES  4u
 #define B2L_DATA_BLOCK   4096u
+#define B2L_SYSTEM_AT     (B2L_ROOT_SLOT_SELECTOR + 8192)
+#define B2L_SYSTEM_PREFIX "B2L-ROOT-APFS="
+#define B2L_SYSTEM_FILE   ".b2l-system-volume"  /* in the data volume's first folder */
 
 struct b2l_data_piece {
 	uint64_t offset, bytes;         /* from the partition's start */
@@ -71,18 +83,18 @@ b2l_data_touch(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
 
 /*
  * What the 4 KiB d say, for a partition of size bytes booted from slot. first
- * and second are the volume headers of the two roots. NULL when *out is a disk
- * that may be used, else why not ("" when nothing is described at all).
+ * and second are the volume headers of the two roots; prefix is the 14 letters
+ * of the kind of disk. NULL when *out is a disk that may be used, else why not
+ * ("" when nothing is described at all).
  */
 static inline const char *
-b2l_data_volume_read(const unsigned char d[B2L_DATA_LEN], const unsigned char *first,
+b2l_disk_read(const unsigned char d[B2L_DATA_LEN], const char prefix[14], const unsigned char *first,
     const unsigned char *second, int slot, uint64_t size, struct b2l_data_volume *out)
 {
-	static const char prefix[] = B2L_DATA_PREFIX;
 	const uint64_t root[2] = { b2l_root_slot_hfs_bytes(first), b2l_root_slot_hfs_bytes(second) };
 	uint64_t sum = 0;
 
-	for (unsigned i = 0; i < sizeof(prefix) - 1; i++) {
+	for (unsigned i = 0; i < 14; i++) {
 		if (d[i] != (unsigned char)prefix[i]) return "";
 	}
 	if ((d[14] != '0' && d[14] != '1') || d[15] != '\n') return "";
@@ -110,6 +122,34 @@ b2l_data_volume_read(const unsigned char d[B2L_DATA_LEN], const unsigned char *f
 		sum += p->bytes;
 	}
 	return sum == out->bytes ? NULL : "the pieces do not make its size";
+}
+
+static inline const char *
+b2l_data_volume_read(const unsigned char d[B2L_DATA_LEN], const unsigned char *first,
+    const unsigned char *second, int slot, uint64_t size, struct b2l_data_volume *out)
+{
+	return b2l_disk_read(d, B2L_DATA_PREFIX, first, second, slot, size, out);
+}
+
+/* The same for the system's disk; data is the data volume of the same partition (no pieces: there is none). */
+static inline const char *
+b2l_system_volume_read(const unsigned char d[B2L_DATA_LEN], const unsigned char *first,
+    const unsigned char *second, int slot, uint64_t size, const struct b2l_data_volume *data,
+    struct b2l_data_volume *out)
+{
+	const char *why = b2l_disk_read(d, B2L_SYSTEM_PREFIX, first, second, slot, size, out);
+
+	for (unsigned i = 0; !why && data->pieces && i < out->pieces; i++) {
+		const struct b2l_data_piece *p = &out->piece[i];
+		unsigned in = 0;
+
+		for (unsigned j = 0; j < data->pieces; j++) {
+			const struct b2l_data_piece *q = &data->piece[j];
+			in += p->offset >= q->offset && p->bytes <= q->bytes && p->offset - q->offset <= q->bytes - p->bytes;
+		}
+		if (!in) why = "a piece is not inside the data volume's";
+	}
+	return why;
 }
 
 /* The piece the disk's byte at falls in, *within it, and how many bytes on it goes; -1 after the end. */

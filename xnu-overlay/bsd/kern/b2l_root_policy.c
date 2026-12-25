@@ -4,6 +4,7 @@
 #include <sys/vnode.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
+#include "b2l_root_fs.h"
 
 extern int b2l_ufs_root_device(dev_t *);
 
@@ -18,5 +19,5 @@ b2l_hfs_root_unsealed(dev_t root, vnode_t vnode)
 		return 0;
 	}
 	mount_t mount = vnode_mount(vnode);
-	return mount && !strcmp(vfs_statfs(mount)->f_fstypename, "hfs");
+	return mount && b2l_root_fs(mount);
 }

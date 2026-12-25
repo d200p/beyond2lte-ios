@@ -770,6 +770,86 @@ pieces(const char *name, uint64_t count)
 	vnode_put(vp), vnode_put(gap);
 }
 
+/*
+ * The kernel's swap file (round 152, the system's volume): its blocks are there from the first moment, and its pages go
+ * out and come back whoever has the volume's lock
+ */
+static int
+set_aside(vnode_t vp, uint64_t size, int flags, void *who)
+{
+	struct vnode_attr va;
+	struct vnop_setattr_args a = { .a_vp = vp, .a_vap = &va, .a_context = who };
+
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_data_size, size);
+	va.va_vaflags = flags;
+	return apfs_rw_setattr(&a);
+}
+
+static void
+case_swap(void)
+{
+	const uint64_t size = 64ull << 20, before = SPACE();
+	vnode_t vp;
+	uint64_t seen = 0;
+
+	(void)pieces("a", 1000);                                /* (free blocks one by one, so that it is in many pieces) */
+	CHECK(unlink_name(root, "gap") == 0);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	vp = opened(root, "swapfile0", VREG);
+	CHECK(set_aside(vp, size, 0, NULL) == 0 && NODE(vp)->n_fixed == NULL && attribute(vp, 2) == 0);
+	CHECK(set_size(vp, 0) == 0);
+	CHECK(set_aside(vp, size, IO_NOZEROFILL, &vp) == 0 && NODE(vp)->n_fixed == NULL && attribute(vp, 2) == 0);
+	CHECK(set_size(vp, 0) == 0);
+	privileged = true;                                      /* (the thread that makes it is one of the compressor's) */
+	CHECK(set_aside(vp, size, IO_NOZEROFILL, NULL) == 0);
+	CHECK(NODE(vp)->n_fixed != NULL && attribute(vp, 0) == size && attribute(vp, 2) == size / DB);
+	vp->swap = true;
+	lock_busy = true;
+	for (int write = 0; write < 2; write++) {
+		for (uint64_t at = 0; at < size;) {
+			daddr64_t block = -1;
+			size_t run = 0;
+			struct vnop_blockmap_args a = { .a_vp = vp, .a_foffset = (int64_t)at, .a_size = 256 << 10, .a_bpn = &block,
+				.a_run = &run, .a_flags = write ? VNODE_WRITE : 0 };
+			uint64_t p = 0, r = 0;
+
+			CHECK(apfs_rw_blockmap(&a) == 0 && block > 0 && run != 0 && run % DB == 0);
+			lock_busy = false;
+			CHECK(apfs_fs_map(&VOLUME->rm_v, NODE(vp)->n_id, at / DB, 1, false, &p, &r) == 0);
+			lock_busy = true;
+			CHECK(p != 0 && (uint64_t)block * VOLUME->rm_devblock == p * DB);
+			seen += p;
+			at += run;
+		}
+	}
+	CHECK(seen != 0);
+	{
+		struct vnop_pageout_args a = { .a_vp = vp, .a_pl = vp, .a_f_offset = 40 * PAGE_SIZE, .a_size = PAGE_SIZE };
+		struct page *pg;
+
+		CHECK(page_get(vp, 40, size, true, &pg) == 0);
+		memset(pg->data, 0x5a, PAGE_SIZE);
+		pg->dirty = true;
+		CHECK(apfs_rw_pageout(&a) == 0 && !pg->dirty);  /* (another file's page would be told EAGAIN) */
+	}
+	privileged = lock_busy = false;
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	/* a shorter one, and none: nothing is remembered of the old places */
+	CHECK(set_size(vp, 1 << 20) == 0 && NODE(vp)->n_fixed == NULL);
+	CHECK(set_aside(vp, size, IO_NOZEROFILL, NULL) == 0 && NODE(vp)->n_fixed != NULL);
+	vnode_put(vp);
+	CHECK(unlink_name(root, "swapfile0") == 0 && unlink_name(root, "a") == 0);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(SPACE() + 64 > before);
+	/* one there is no room for is refused, and leaves nothing broken */
+	vp = opened(root, "swapfile1", VREG);
+	CHECK(set_aside(vp, disk_blocks * DB, IO_NOZEROFILL, NULL) == ENOSPC && NODE(vp)->n_fixed == NULL);
+	vnode_put(vp);
+	CHECK(unlink_name(root, "swapfile1") == 0);
+	ALIVE();
+}
+
 /* A file of more pieces than one transaction's free queue has records: deleted, truncated, found an orphan at a mount */
 static void
 case_pieces(void)
@@ -1243,7 +1323,7 @@ main(int argc, char **argv)
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "refused", case_refused }, { "emptied", case_emptied },
-		{ "classes", case_classes },
+		{ "classes", case_classes }, { "swap", case_swap },
 	};
 	const uint32_t absent = 0xffffffffu, zeroes = 0xfffffffeu;
 	uint32_t *map, held = 0;

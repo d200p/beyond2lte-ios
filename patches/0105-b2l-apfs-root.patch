@@ -1,0 +1,35 @@
+S10 port, round 152: the root may be the system volume on APFS (bsd/dev/b2l_data_volume.h).
+
+Its disk has a name of its own, /dev/disk1s1, which b2l_ufs_disk.c gives.
+
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -67,6 +67,7 @@
+ extern dev_t mdevlookup(int devid);
+ #if defined(ARM64_BOARD_CONFIG_B2L)
+ extern "C" int b2l_ufs_root_device(dev_t *);
++extern "C" void b2l_ufs_root_name(dev_t, char *, unsigned long);
+ #endif
+ extern void mdevremoveall(void);
+ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+@@ -807,9 +808,9 @@
+ 	    !strncmp(rdBootVar, "b2lufs0p", sizeof("b2lufs0p") - 1)) {
+ 		dev_t nativeRoot;
+ 		int error = b2l_ufs_root_device(&nativeRoot);
+-		if (error) panic("B2L UFS: requested HFS root unavailable: %d", error);
++		if (error) panic("B2L UFS: requested root unavailable: %d", error);
+ 		char nativeName[32];
+-		snprintf(nativeName, sizeof(nativeName), "b2lufs0p%u", minor(nativeRoot));
++		b2l_ufs_root_name(nativeRoot, nativeName, sizeof(nativeName));
+ 		if (strcmp(rdBootVar, "b2l-system") && strcmp(rdBootVar, "b2l-userdata") &&
+ 		    strcmp(rdBootVar, nativeName)) {
+ 			panic("B2L UFS: rd names a device other than the selected validated root");
+@@ -818,7 +819,7 @@
+ 		strlcpy(rootName, nativeName, rootNameSize);
+ 		*root = nativeRoot;
+ 		*oflags = 0;
+-		IOLog("BSD root: %s, major %d, minor %d (native HFS root)\n",
++		IOLog("BSD root: %s, major %d, minor %d (native root)\n",
+ 		    rootName, major(*root), minor(*root));
+ 		goto iofrootx;
+ 	}

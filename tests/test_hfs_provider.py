@@ -90,7 +90,7 @@ static int sysctlbyname(const char*name,void*value,size_t*n,void*in,size_t size)
 '''
     body = function(hfs.read_text(), 'b2l_hfs_mount')
     body += function(hfs.read_text(), 'b2l_hfs_register')
-    body += function(policy.read_text(), 'b2l_hfs_root_unsealed')
+    body += policy.with_name('b2l_root_fs.h').read_text() + function(policy.read_text(), 'b2l_hfs_root_unsealed')
     post = r'''
 int main(void){
  b2l_hfs_register();assert(sequence==3&&panic_on_assert&&_hfs_max_origins==32&&_hfs_max_file_origins==32);
@@ -99,7 +99,7 @@ int main(void){
  assert(b2l_hfs_root_unsealed(25,&vp));
  for(int v=-1;v<=2;v++){unsealed_flag=v;assert(b2l_hfs_root_unsealed(25,&vp)==(v==1));}
  unsealed_flag=1;assert(!b2l_hfs_root_unsealed(24,&vp)&&!b2l_hfs_root_unsealed(25,NULL));
- strcpy(mp.stat.f_fstypename,"apfs");assert(!b2l_hfs_root_unsealed(25,&vp));strcpy(mp.stat.f_fstypename,"hfs");
+ strcpy(mp.stat.f_fstypename,"apfs");assert(b2l_hfs_root_unsealed(25,&vp));strcpy(mp.stat.f_fstypename,"nfs");assert(!b2l_hfs_root_unsealed(25,&vp));strcpy(mp.stat.f_fstypename,"hfs");
  helper_error=ENXIO;assert(!b2l_hfs_root_unsealed(25,&vp));mp.flags=MNT_ROOTFS|MNT_RDONLY;b2l_hfs_mount(&mp,&vp,0,NULL);assert(mp.flags&MNT_RDONLY);helper_error=0;
  for(int v=-1;v<=2;v++){mp.flags=MNT_ROOTFS|MNT_RDONLY;rw_flag=v;b2l_hfs_mount(&mp,&vp,0,NULL);assert(!!(mp.flags&MNT_RDONLY)==(v!=1));}
  rw_flag=1;mp.flags=MNT_ROOTFS|MNT_RDONLY;vp.dev=24;b2l_hfs_mount(&mp,&vp,0,NULL);assert(mp.flags&MNT_RDONLY);vp.dev=25;

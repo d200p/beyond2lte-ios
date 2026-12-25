@@ -160,6 +160,11 @@ struct apfs_rwmount {
 	struct apfs_rwmount *rm_next;
 };
 
+/* Blocks of a file that lie together */
+struct apfs_rwrun {
+	uint64_t lblk, pblk, len;
+};
+
 struct apfs_rwnode {
 	struct apfs_rwnode  *n_next;            /* the hash chain */
 	struct apfs_rwmount *n_mount;
@@ -182,6 +187,11 @@ struct apfs_rwnode {
 		uint64_t lblk, pblk, len;
 	}                    n_map[N_MAPS];
 	uint32_t             n_nmap, n_map_next;
+	/*
+	 * S10 port: all of its runs, under rm_map_spin, for the kernel's swap file and nothing else (rw_fix); NULL: not known.
+	 */
+	struct apfs_rwrun   *n_fixed;
+	uint32_t             n_nfixed;
 	lck_rw_t             n_size;            /* the file's length (S10 port: see the top) */
 	/* blocks promised to write(2) and not known to be on the device yet; of them, those of the writes going on now */
 	uint64_t             n_promised, n_writing;
@@ -620,7 +630,8 @@ rw_unpromise(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t blocks)
 static int
 rw_push_cb(vnode_t vp, __unused void *arg)
 {
-	if (vnode_isreg(vp) && ubc_getsize(vp) != 0) {
+	/* (S10 port: the swap file has no pages of its own: what is in it goes there straight from the compressor) */
+	if (vnode_isreg(vp) && ubc_getsize(vp) != 0 && !vnode_isswap(vp)) {
 		struct apfs_rwnode *node = NODE(vp);
 		struct apfs_rwmount *rm = node->n_mount;
 		const bool wrote = node->n_written;
@@ -709,6 +720,26 @@ map_find(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint6
 	int found = 0;
 
 	lck_spin_lock(&rm->rm_map_spin);
+	if (node->n_fixed != NULL) {
+		uint32_t lo = 0, hi = node->n_nfixed;
+
+		/* (the last run that begins at LBLK or before it) */
+		while (hi - lo > 1) {
+			const uint32_t mid = lo + (hi - lo) / 2;
+
+			if (node->n_fixed[mid].lblk <= lblk) {
+				lo = mid;
+			} else {
+				hi = mid;
+			}
+		}
+		if (lblk - node->n_fixed[lo].lblk < node->n_fixed[lo].len) {
+			*pblk = node->n_fixed[lo].pblk + (lblk - node->n_fixed[lo].lblk);
+			*left = node->n_fixed[lo].lblk + node->n_fixed[lo].len - lblk;
+			lck_spin_unlock(&rm->rm_map_spin);
+			return 1;
+		}
+	}
 	for (uint32_t i = 0; i < node->n_nmap; i++) {
 		if (lblk >= node->n_map[i].lblk && lblk < node->n_map[i].lblk + node->n_map[i].len) {
 			*pblk = node->n_map[i].pblk == 0 ? 0 : node->n_map[i].pblk + (lblk - node->n_map[i].lblk);
@@ -741,12 +772,31 @@ map_put(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64
 	lck_spin_unlock(&rm->rm_map_spin);
 }
 
+/* RUNS (COUNT of them, given away; NULL: none) are all of NODE's from now on */
+static void
+map_fix(struct apfs_rwmount *rm, struct apfs_rwnode *node, struct apfs_rwrun *runs, uint32_t count)
+{
+	struct apfs_rwrun *old;
+
+	lck_spin_lock(&rm->rm_map_spin);
+	old = node->n_fixed;
+	node->n_fixed = runs;
+	node->n_nfixed = count;
+	lck_spin_unlock(&rm->rm_map_spin);
+	if (old != NULL) {
+		kfree_data_addr(old);
+	}
+}
+
 static void
 map_drop(struct apfs_rwmount *rm, struct apfs_rwnode *node)
 {
 	lck_spin_lock(&rm->rm_map_spin);
 	node->n_nmap = 0;
 	lck_spin_unlock(&rm->rm_map_spin);
+	if (node->n_fixed != NULL) {
+		map_fix(rm, node, NULL, 0);
+	}
 }
 
 static enum vtype
@@ -759,6 +809,9 @@ static void
 node_free(struct apfs_rwnode *node)
 {
 	lck_rw_destroy(&node->n_size, &apfs_rw_grp);
+	if (node->n_fixed != NULL) {
+		kfree_data_addr(node->n_fixed);
+	}
 	kfree_type(struct apfs_rwnode, node);
 }
 
@@ -1677,6 +1730,71 @@ ns_of(struct timespec ts)
 	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static int rw_give(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64_t want, uint64_t *p,
+    uint64_t *run);
+
+/*
+ * S10 port (round 152, the system's volume): NODE's first BLOCKS blocks given to it now, and where they all are kept in
+ * memory. For the kernel's swap file (vm_swapfile_preallocate): its pages go out when memory is short, from threads that
+ * must not wait for this volume's lock -- its holder may be waiting for memory -- and that lose the page's turn when
+ * they are told to come back. With this neither the page-out nor the page-in asks the trees anything. What the blocks
+ * held before is still in them, which is why only the kernel gets it. No lock held; the file's length is (n_size).
+ */
+static int
+rw_fix(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t blocks)
+{
+	struct apfs_rwrun *runs = NULL;
+	uint32_t count = 0, room = 0;
+	int error = 0;
+
+	rw_lock(rm);
+	for (uint64_t b = 0, tries = 0; b < blocks && error == 0;) {
+		uint64_t p = 0, got = 0;
+
+		if (count == room) {
+			struct apfs_rwrun *more = kalloc_data((room + 64) * sizeof(*runs), Z_WAITOK);
+
+			if (more == NULL) {
+				error = ENOMEM;
+				break;
+			}
+			if (runs != NULL) {
+				memcpy(more, runs, count * sizeof(*runs));
+				kfree_data_addr(runs);
+			}
+			runs = more;
+			room += 64;
+		}
+		error = rw_give(rm, node, b, blocks - b, &p, &got);
+		if (error == EAGAIN && tries++ < 4) {
+			/* (a transaction to commit first, which this thread's kind is not made to wait for: here it can) */
+			rw_unlock(rm);
+			error = rw_commit(rm, false);
+			rw_lock(rm);
+			continue;
+		}
+		if (error == 0 && (p == 0 || got == 0)) {
+			error = EIO;
+		}
+		if (error == 0) {
+			if (count != 0 && runs[count - 1].pblk + runs[count - 1].len == p) {
+				runs[count - 1].len += got;
+			} else {
+				runs[count++] = (struct apfs_rwrun){ b, p, got };
+			}
+			b += got;
+		}
+	}
+	rw_unlock(rm);
+	if (error == 0) {
+		map_fix(rm, node, runs, count);
+		printf("apfs-rw: %llu MiB set aside in %u pieces for the kernel's memory\n", blocks >> 8, count);
+	} else if (runs != NULL) {
+		kfree_data_addr(runs);
+	}
+	return error;
+}
+
 static int
 apfs_rw_setattr(struct vnop_setattr_args *ap)
 {
@@ -1741,6 +1859,9 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		rw_unlock(rm);
 		if (error == 0 ? size > old : cut) {
 			(void)ubc_setsize(vp, (off_t)size);
+		}
+		if (error == 0 && size != 0 && (vap->va_vaflags & IO_NOZEROFILL) && vfs_context_pid(ap->a_context) == 0) {
+			error = rw_fix(rm, node, (size + 4095) / 4096);
 		}
 		lck_rw_unlock_exclusive(&node->n_size);
 		if (error) {
@@ -2187,7 +2308,7 @@ apfs_rw_pageout(struct vnop_pageout_args *ap)
 	 * them), and lets it go before the I/O; if the lock is held the pages stay dirty for another round. Anybody
 	 * else just goes on: VNOP_BLOCKMAP takes the lock as it needs it -- never across the I/O.
 	 */
-	if (hakios_vm_privileged()) {
+	if (node->n_fixed == NULL && hakios_vm_privileged()) {  /* (S10 port: the swap file needs nothing of the lock) */
 		const uint64_t bs = 4096;
 		uint64_t first = (uint64_t)ap->a_f_offset / bs, end;
 		int error = 0;
@@ -2391,6 +2512,9 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
  * SPOTLIGHT_IOC_GET_MOUNT_TIME / _GET_LAST_MTIME: fseventsd's. RAMFSIOC_GET/SET_DOCID and _GENCOUNT: a file's
  * document ID and write generation, read and put back by var_store (the memory filesystem's numbers, kept: what
  * moves the data volume from its archive into this volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
+ * F_SETSTATICCONTENT, F_SET_GREEDY_MODE and F_SETIOTYPE (round 152: what unpacks an update asks the first for
+ * every file, 733 refusals in boot 162): what the next writes will be, for a flash that has a place for each kind.
+ * This one has none, and the hint is no promise.
  */
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
 /*
@@ -2423,6 +2547,9 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	case RW_APFSIOC_GET_PURGEABLE:
 	case RW_APFSIOC_PURGE_AFTER:
 	case RW_APFSIOC_COUNT_DIR:
+	case F_SETSTATICCONTENT:
+	case F_SET_GREEDY_MODE:
+	case F_SETIOTYPE:
 		return 0;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;

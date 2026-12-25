@@ -160,6 +160,7 @@ static int proc_ppid(proc_t p) { return p->ppid; }
 static const char *proc_best_name(proc_t p) { return p->name; }
 static void psignal(proc_t p, int s) { assert(s == SIGKILL); p->killed++; }
 static struct proc list[6]; static int processes;
+#undef __DECONST
 #define __DECONST(t, v) ((t)(__UINTPTR_TYPE__)(v))
 static int waited_for;                  /* processes proc_find() was asked for, and may have waited for */
 static void proc_iterate(int flags, int (*each)(proc_t, void *), void *arg, int (*filter)(proc_t, void *), void *filterarg)

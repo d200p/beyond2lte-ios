@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT
  * Minimal native BSD view over the inherited Samsung UFS transport.
  * Only the selected, validated HFS root view is writable, and since round 142 the data
- * volume's disk (b2l_data_volume.h); whole-LU and other views remain read-only even when
- * they overlap the authorized physical range.
+ * volume's disk and since round 152 the system volume's (b2l_data_volume.h), in place of
+ * the HFS root's; whole-LU and other views remain read-only even when they overlap the
+ * authorized physical range.
  */
 #include <sys/param.h>
 #include <sys/buf.h>
@@ -49,12 +50,14 @@ static uint64_t b2l_io_edges, b2l_io_later, b2l_io_full;
 static struct b2l_ufs_reader b2l_reader;
 static unsigned char b2l_read_scratch[B2L_UFS_MAX_BLOCK_SIZE];
 static struct b2l_gpt b2l_partitions;
-/* The whole disk, the partitions by their index, then the data volume's disk. */
+/* The whole disk, the partitions by their index, then the data volume's disk and the system volume's. */
 #define B2L_DATA_VIEW (B2L_GPT_MAX_ENTRIES + 1)
-static struct b2l_ufs_view b2l_views[B2L_GPT_MAX_ENTRIES + 2];
+#define B2L_SYSTEM_VIEW (B2L_GPT_MAX_ENTRIES + 2)
+static struct b2l_ufs_view b2l_views[B2L_GPT_MAX_ENTRIES + 3];
 /* One reader a piece, each allowed to write that piece and nothing else. */
-static struct b2l_data_volume b2l_data;
-static struct b2l_ufs_reader b2l_data_reader[B2L_DATA_PIECES];
+static struct b2l_data_volume b2l_data, b2l_system;
+static struct b2l_ufs_reader b2l_data_reader[B2L_DATA_PIECES], b2l_system_reader[B2L_DATA_PIECES];
+static int b2l_system_no;       /* its volume did not mount: the HFS root starts */
 static int b2l_block_major = -1, b2l_char_major = -1;
 static unsigned b2l_root_index, b2l_aux_cache_index;
 static uint64_t b2l_aux_cache_size;
@@ -66,7 +69,7 @@ static struct b2l_ufs_view *
 b2l_view(dev_t dev)
 {
 	unsigned n = (unsigned)minor(dev);
-	return n <= B2L_DATA_VIEW && b2l_views[n].ready ? &b2l_views[n] : NULL;
+	return n <= B2L_SYSTEM_VIEW && b2l_views[n].ready ? &b2l_views[n] : NULL;
 }
 
 /* All reads and writes of a view once the disk is in use. */
@@ -94,13 +97,22 @@ b2l_io(struct b2l_ufs_reader *r, uint64_t base, uint64_t size, uint64_t offset, 
 	return error;
 }
 
-/* The same for a view: the data volume's is made of pieces, and a request may run over from one to the next. */
+/* A view made of pieces (b2l_data_volume.h) */
+static int
+b2l_view_pieces(const struct b2l_ufs_view *v)
+{
+	return v == &b2l_views[B2L_DATA_VIEW] || v == &b2l_views[B2L_SYSTEM_VIEW];
+}
+
+/* The same for a view: the two volumes' are made of pieces, and a request may run over from one to the next. */
 static int
 b2l_view_io(const struct b2l_ufs_view *v, uint64_t offset, size_t count, int write, void *data, size_t *done)
 {
+	const int system = v == &b2l_views[B2L_SYSTEM_VIEW];
+	struct b2l_ufs_reader *const reader = system ? b2l_system_reader : b2l_data_reader;
 	int error = 0;
 
-	if (v != &b2l_views[B2L_DATA_VIEW]) {
+	if (!b2l_view_pieces(v)) {
 		return b2l_io(&b2l_reader, v->base, v->size, offset, count, write, data, done);
 	}
 	*done = 0;
@@ -112,12 +124,12 @@ b2l_view_io(const struct b2l_ufs_view *v, uint64_t offset, size_t count, int wri
 	while (*done < count && !error) {
 		uint64_t within = 0, run = 0;
 		size_t did = 0, n = count - *done;
-		const int i = b2l_data_volume_piece(&b2l_data, offset + *done, &within, &run);
+		const int i = b2l_data_volume_piece(system ? &b2l_system : &b2l_data, offset + *done, &within, &run);
 
 		if (i < 0) return EIO;
 		if (n > run) n = (size_t)run;
-		error = b2l_io(&b2l_data_reader[i], b2l_data_reader[i].writable_base, b2l_data_reader[i].writable_size, within,
-		    n, write, (unsigned char *)data + *done, &did);
+		error = b2l_io(&reader[i], reader[i].writable_base, reader[i].writable_size, within, n, write,
+		    (unsigned char *)data + *done, &did);
 		*done += did;
 		if (!error && did != n) error = EIO;
 	}
@@ -300,7 +312,7 @@ b2l_write(dev_t dev, struct uio *uio, __unused int flags)
 	if (!uio || uio_rw(uio) != UIO_WRITE || uio_offset(uio) < 0 ||
 	    uio_resid(uio) < 0) return EINVAL;
 	int error = 0;
-	if (v != &b2l_views[B2L_DATA_VIEW]) {
+	if (!b2l_view_pieces(v)) {
 		error = b2l_ufs_write_bounds(&b2l_reader, v->base, v->size,
 		    (uint64_t)uio_offset(uio), (size_t)uio_resid(uio));
 	} else if ((uint64_t)uio_offset(uio) > v->size || (uint64_t)uio_resid(uio) > v->size - (uint64_t)uio_offset(uio)) {
@@ -431,14 +443,16 @@ b2l_publish(unsigned index, uint64_t base, uint64_t size)
 		size = b2l_reader.writable_size;
 	}
 	v->base = base; v->size = size; v->sector_size = 512;
-	v->writable = index && (index == b2l_root_index || index == B2L_DATA_VIEW);
-	if (index == B2L_DATA_VIEW) {
-		/* A name iOS's programs can read a disk and a volume from. Its blocks are the container's. */
+	/* (the HFS root with a system volume beside it is only read: b2l_ufs_system_refused) */
+	v->writable = index && ((index == b2l_root_index && !b2l_system.pieces) || b2l_view_pieces(v));
+	if (b2l_view_pieces(v)) {
+		/* Names iOS's programs can read a disk and a volume from. Their blocks are the containers'. */
+		const int volume = index == B2L_SYSTEM_VIEW ? 1 : 2;
 		v->sector_size = B2L_DATA_BLOCK;
 		v->block_node = devfs_make_node(makedev(b2l_block_major, index), DEVFS_BLOCK,
-		    UID_ROOT, GID_OPERATOR, 0600, "disk1s2");
+		    UID_ROOT, GID_OPERATOR, 0600, "disk1s%d", volume);
 		v->char_node = devfs_make_node(makedev(b2l_char_major, index), DEVFS_CHAR,
-		    UID_ROOT, GID_OPERATOR, 0600, "rdisk1s2");
+		    UID_ROOT, GID_OPERATOR, 0600, "rdisk1s%d", volume);
 	} else if (!index) {
 		v->block_node = devfs_make_node(makedev(b2l_block_major, index), DEVFS_BLOCK,
 		    UID_ROOT, GID_OPERATOR, 0400, "b2lufs0");
@@ -496,6 +510,43 @@ b2l_probe_data(uint64_t partition, uint64_t size, int slot, const unsigned char 
 	    b2l_data.pieces, b2l_data.piece[0].offset >> 20);
 }
 
+/*
+ * The system volume's disk, when one is described (round 152), wanted (boot-arg b2l_root_apfs=0 asks for the HFS root)
+ * and there: a container's first block says so.
+ */
+static void
+b2l_probe_system(uint64_t partition, uint64_t size, int slot, const unsigned char *first, const unsigned char *second)
+{
+	static unsigned char block[B2L_DATA_LEN];
+	size_t done = 0;
+	int wanted = 1;
+
+	(void)PE_parse_boot_argn("b2l_root_apfs", &wanted, sizeof(wanted));
+	if (b2l_ufs_read_view(&b2l_reader, partition, size, B2L_SYSTEM_AT, sizeof(block), 0, block, &done) ||
+	    done != sizeof(block)) {
+		printf("B2L UFS: system volume's description unreadable\n");
+		return;
+	}
+	const char *why = b2l_system_volume_read(block, first, second, slot, size, &b2l_data, &b2l_system);
+	if (!why && !wanted) why = "b2l_root_apfs=0";
+	if (!why && !b2l_reader.write) why = "nothing is written by this kernel";
+	if (!why && b2l_reader.block_size > B2L_DATA_BLOCK) why = "the disk's blocks are larger than its own";
+	if (!why && (b2l_ufs_read_view(&b2l_reader, partition, size, b2l_system.piece[0].offset, sizeof(block), 0, block, &done) ||
+	    done != sizeof(block) || memcmp(block + 32, "NXSB", 4) != 0)) why = "no container in its place";
+	if (why) {
+		if (*why) printf("B2L UFS: system volume not used, the HFS root starts: %s\n", why);
+		memset(&b2l_system, 0, sizeof(b2l_system));
+		return;
+	}
+	for (unsigned i = 0; i < b2l_system.pieces; i++) {
+		b2l_system_reader[i] = b2l_reader;
+		b2l_system_reader[i].writable_base = partition + b2l_system.piece[i].offset;
+		b2l_system_reader[i].writable_size = b2l_system.piece[i].bytes;
+	}
+	printf("B2L UFS: system volume: %llu MiB in %u pieces, from %llu MiB of USERDATA; the HFS root is only read\n",
+	    b2l_system.bytes >> 20, b2l_system.pieces, b2l_system.piece[0].offset >> 20);
+}
+
 /* Narrows USERDATA to one of its two roots (b2l_root_slot.h); unreadable or
  * absent selectors leave the whole partition. */
 static void
@@ -520,7 +571,10 @@ b2l_select_root_slot(uint64_t *base, uint64_t *size)
 	printf("B2L UFS: two roots in USERDATA: slot %d asked, slot %d used (offset=%llu GiB)%s\n",
 	    wanted, slot, offset >> 30, slot < 0 ? ": the first volume reaches the selector" :
 	    slot != wanted ? ": no HFS volume in the second slot" : "");
-	if (slot >= 0) b2l_probe_data(*base, *size, slot, first, second, &bytes);
+	if (slot >= 0) {
+		b2l_probe_data(*base, *size, slot, first, second, &bytes);
+		b2l_probe_system(*base, *size, slot, first, second);
+	}
 	*base += offset;
 	*size = bytes;
 }
@@ -534,6 +588,7 @@ b2l_probe_selected(void)
 	b2l_root_index = 0;
 	b2l_reader.writable_base = b2l_reader.writable_size = 0;
 	memset(&b2l_data, 0, sizeof(b2l_data));
+	memset(&b2l_system, 0, sizeof(b2l_system));
 	char root_arg[64] = { 0 };
 	(void)PE_parse_boot_argn("rd", root_arg, sizeof(root_arg));
 	root_arg[sizeof(root_arg) - 1] = '\0';
@@ -606,13 +661,61 @@ b2l_ufs_root_device(dev_t *dev)
 	if (!dev) return EINVAL;
 	int error = ENXIO;
 	lck_rw_lock_shared(&b2l_ufs_disk_lock);
-	if (b2l_block_major >= 0 && b2l_root_index &&
+	if (b2l_block_major >= 0 && b2l_views[B2L_SYSTEM_VIEW].ready && !b2l_system_no) {
+		*dev = makedev(b2l_block_major, B2L_SYSTEM_VIEW);
+		error = 0;
+	} else if (b2l_block_major >= 0 && b2l_root_index &&
 	    b2l_views[b2l_root_index].ready && b2l_views[b2l_root_index].writable) {
 		*dev = makedev(b2l_block_major, b2l_root_index);
 		error = 0;
 	}
 	lck_rw_unlock_shared(&b2l_ufs_disk_lock);
 	return error;
+}
+
+int
+b2l_ufs_is_system(dev_t dev)
+{
+	return b2l_views[B2L_SYSTEM_VIEW].ready && !b2l_system_no && major(dev) == b2l_block_major &&
+	       (unsigned)minor(dev) == B2L_SYSTEM_VIEW;
+}
+
+/* From apfs_mountroot: XNU asks for the root's disk again after a mount that failed, and finds the HFS one. */
+void
+b2l_ufs_system_refused(int error)
+{
+	lck_rw_lock_exclusive(&b2l_ufs_disk_lock);
+	b2l_system_no = 1;
+	b2l_views[B2L_SYSTEM_VIEW].writable = 0;
+	if (b2l_root_index && b2l_views[b2l_root_index].ready) b2l_views[b2l_root_index].writable = 1;
+	lck_rw_unlock_exclusive(&b2l_ufs_disk_lock);
+	printf("B2L UFS: the system volume does not mount (error=%d): the HFS root starts instead\n", error);
+}
+
+void
+b2l_ufs_root_name(dev_t dev, char *name, unsigned long size)
+{
+	if ((unsigned)minor(dev) == B2L_SYSTEM_VIEW) snprintf(name, size, "disk1s1");
+	else snprintf(name, size, "b2lufs0p%u", (unsigned)minor(dev));
+}
+
+int
+b2l_ufs_system_in_data(unsigned n, uint64_t *at, uint64_t *bytes)
+{
+	uint64_t before = 0;
+
+	if (!b2l_views[B2L_SYSTEM_VIEW].ready || b2l_system_no || n >= b2l_system.pieces) return 0;
+	const struct b2l_data_piece *p = &b2l_system.piece[n];
+	for (unsigned i = 0; i < b2l_data.pieces; i++) {
+		const struct b2l_data_piece *q = &b2l_data.piece[i];
+		if (p->offset >= q->offset && p->offset - q->offset < q->bytes) {
+			*at = before + (p->offset - q->offset);
+			*bytes = p->bytes;
+			return 1;
+		}
+		before += q->bytes;
+	}
+	return 0;
 }
 
 /* Whether there is a disk for iOS's data (/dev/disk1s2), and how large. */
@@ -775,5 +878,9 @@ b2l_ufs_disk_init(void)
 	if (b2l_root_index && b2l_data.pieces && (error = b2l_publish(B2L_DATA_VIEW, 0, b2l_data.bytes))) {
 		printf("B2L UFS: data volume node failed error=%d\n", error);
 	}
-	printf("B2L UFS: native BSD devices ready; only the selected validated HFS partition can be a writable root\n");
+	if (b2l_root_index && b2l_system.pieces && (error = b2l_publish(B2L_SYSTEM_VIEW, 0, b2l_system.bytes))) {
+		printf("B2L UFS: system volume node failed error=%d\n", error);
+		b2l_ufs_system_refused(error);
+	}
+	printf("B2L UFS: native BSD devices ready; only the selected validated root can be written\n");
 }

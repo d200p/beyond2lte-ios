@@ -1,13 +1,18 @@
 /* SPDX-License-Identifier: MIT
- * iOS's data as an APFS volume, made on the computer (round 142).
+ * iOS's data as an APFS volume, made on the computer (round 142), and its system (round 152).
  *
- *   b2l-data-image TREE CONTENT PACK MAP BLOCKS
+ *   b2l-data-image [-c COPIES] TREE CONTENT PACK MAP BLOCKS
  *
  * TREE is the list of what the volume is to hold, as data-volume.py writes it from the HFS root; CONTENT is the file
  * the bytes of its files are in, at the places TREE names. PACK and MAP are the container: PACK its blocks one after
  * another in the order they were first written, MAP for each of its BLOCKS blocks a little-endian 32-bit number: the
  * block's place in PACK, 0xffffffff never written, 0xfffffffe written with zeroes. They hold an empty container when
  * this begins (data-volume.py's, by mkapfs.py) and the full one when it ends well.
+ *
+ * With -c the bytes of the files stay where they are, on the phone: TREE names their places there, the files get their
+ * blocks here, and COPIES says what goes where: for each run three little-endian 64-bit numbers, the place it comes from,
+ * its place in the container, its length in bytes (whole blocks, but for a file's last run). CONTENT has the rest: the
+ * links' targets and the attributes.
  *
  * The volume is written by the same code that writes it on the phone (xnu-overlay/bsd/miscfs/apfs, hakios').
  */
@@ -28,7 +33,8 @@
 #define ATTRIBUTES (APFS_SET_MODE | APFS_SET_OWNER | APFS_SET_GROUP | APFS_SET_FLAGS | \
 	                 APFS_SET_MTIME | APFS_SET_ATIME | APFS_SET_CTIME | APFS_SET_BTIME)
 
-static int pack, content;
+static int pack, content, copies = -1;
+static uint64_t copied;
 static uint32_t *map, held;
 static uint64_t blocks;
 
@@ -219,6 +225,58 @@ static struct apfs_w w;
 static struct apfs_wvol v;
 static uint64_t now, transactions;
 
+/* One run of a file's bytes, for the phone to copy */
+static void
+copy_run(uint64_t from, uint64_t to, uint64_t bytes)
+{
+	static uint8_t buf[24 * 4096];
+	static size_t have;
+	const uint64_t n[3] = { from, to, bytes };
+
+	for (unsigned i = 0; bytes != 0 && i < 24; i++) {
+		buf[have++] = (uint8_t)(n[i / 8] >> (8 * (i % 8)));
+	}
+	if (have == sizeof(buf) || bytes == 0) {
+		if (pwrite(copies, buf, have, (off_t)copied) != (ssize_t)have) {
+			fail("the copies", EIO, NULL);
+		}
+		copied += have;
+		have = 0;
+	}
+}
+
+/* File ID of SIZE bytes: its blocks, and what goes into them (the pieces the list names next) */
+static void
+places_of(uint64_t id, uint64_t size)
+{
+	const uint32_t pieces = (uint32_t)number(4);
+	uint64_t block = 0, left = size;
+	int error = size != 0 ? apfs_fs_truncate(&v, id, size) : 0;
+
+	for (uint32_t i = 0; i < pieces && error == 0; i++) {
+		uint64_t from = number(8), n = number(8);
+
+		if (from % BS != 0 || n > left || (n % BS != 0 && n != left)) {
+			fail("a file's piece", EINVAL, "not of whole blocks");
+		}
+		left -= n;
+		while (n != 0 && error == 0) {
+			uint64_t to = 0, run = 0, part;
+
+			if ((error = apfs_fs_map(&v, id, block, (n + BS - 1) / BS, true, &to, &run)) == 0) {
+				part = run * BS < n ? run * BS : n;
+				copy_run(from, to * BS, part);
+				from += part;
+				n -= part;
+				block += run;
+			}
+		}
+	}
+	if (error != 0 || left != 0) {
+		fail("a file's blocks", error, w.why);
+	}
+}
+
 static void
 begin(void)
 {
@@ -258,8 +316,15 @@ main(int argc, char **argv)
 	int f, error;
 	off_t size = 0;
 
+	if (argc == 8 && strcmp(argv[1], "-c") == 0) {
+		if ((copies = open(argv[2], O_RDWR | O_CREAT | O_TRUNC, 0600)) < 0) {
+			fail(argv[2], errno, NULL);
+		}
+		argv += 2;
+		argc -= 2;
+	}
 	if (argc != 6) {
-		fprintf(stderr, "usage: b2l-data-image TREE CONTENT PACK MAP BLOCKS\n");
+		fprintf(stderr, "usage: b2l-data-image [-c COPIES] TREE CONTENT PACK MAP BLOCKS\n");
 		return 2;
 	}
 	blocks = strtoull(argv[5], NULL, 10);
@@ -365,10 +430,13 @@ main(int argc, char **argv)
 			struct writing to = { &v, id };
 
 			bytes = number(8);
-			if (bytes_of(bytes, into_file, &to) != bytes) {
+			written += bytes;
+			if (copies >= 0) {
+				places_of(id, bytes);
+				bytes = 0;              /* (nothing of them is in the transaction) */
+			} else if (bytes_of(bytes, into_file, &to) != bytes) {
 				fail(name, EINVAL, "its bytes are not all there");
 			}
-			written += bytes;
 		}
 		attrs = (uint32_t)number(2);
 		attributes += attrs;
@@ -430,6 +498,10 @@ next:
 	}
 	finish();
 	apfs_w_close(&w);
+	if (copies >= 0) {
+		copy_run(0, 0, 0);
+		close(copies);
+	}
 	for (uint64_t b = 0; b < blocks; b += COPY / 4) {
 		const size_t n = (size_t)(blocks - b > COPY / 4 ? COPY / 4 : blocks - b) * 4;
 

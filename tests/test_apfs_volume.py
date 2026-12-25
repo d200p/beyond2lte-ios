@@ -31,12 +31,16 @@ BLOCKS = 16238592                       # the phone's: 0 to 32 GiB, and what fol
 spec = importlib.util.spec_from_file_location('b2l_data_volume', TOOLS / 'data-volume.py')
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
+spec = importlib.util.spec_from_file_location('b2l_system_volume', TOOLS / 'system-volume.py')
+system = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(system)
+sd = system.d                           # (its own copy of data-volume.py)
 
 
 def build(folder):
-    """The two programs; the driver's plain C once."""
+    """The three programs; the driver's plain C once."""
     if os.environ.get('B2L_APFS_PROGRAMS'):         # (built beforehand, where cc is not a whole compiler)
-        return [os.path.join(os.environ['B2L_APFS_PROGRAMS'], n) for n in ('dataimage.exe', 'voltest.exe')]
+        return [os.path.join(os.environ['B2L_APFS_PROGRAMS'], n) for n in ('dataimage.exe', 'voltest.exe', 'datakeep.exe')]
     cc = shlex.split(os.environ.get('CC', 'cc'))
     # What the driver includes outside a kernel and a Mac does not have by that name; libdeflate's code for this processor
     # is not in the tree (the phone has another), it does without.
@@ -56,7 +60,7 @@ def build(folder):
                                      ['-c', str(DRIVER / ('apfs_%s.c' % name)), '-o', objects[-1]]))
     if any([j.wait() for j in jobs]):
         raise SystemExit('the driver does not compile here')
-    for source in (TOOLS / 'b2l-data-image.c', ROOT / 'tests/apfs_volume_test.c'):
+    for source in (TOOLS / 'b2l-data-image.c', ROOT / 'tests/apfs_volume_test.c', TOOLS / 'b2l-data-keep.c'):
         out.append(os.path.join(folder, source.stem))
         jobs.append(subprocess.Popen(cc + ours + sanitize + [str(source)] + objects + ['-lz', '-o', out[-1]]))
     if any([j.wait() for j in jobs]):
@@ -277,6 +281,112 @@ def moved(builder, folder):
     return work
 
 
+def small_root(path):
+    """A small root like iOS's on HFS+: what comes along, and what does not. {path: bytes} of what does."""
+    s, files = Small(), {}
+    s.id = 1
+    assert s.item(1, 'B2LROOT', 0o40755, uid=0, gid=0) == 2
+    s.id = 100
+    s.item(2, '.journal', 0o100644, noise('journal', 9000))
+    s.item(2, '.HFS+ Private Directory Data\r', 0o40755)
+    hidden = s.item(2, '\0\0\0\0HFS+ Private Data', 0o40755)
+    private = s.item(2, 'private', 0o40755, uid=0, gid=0)
+    var = s.item(private, 'var', 0o40755, uid=0, gid=0)
+    s.item(var, 'of the data', 0o100644, noise('not to come', 9000))
+    s.item(private, 'b2l-swapfile0', 0o100600, noise('swap', 9000))
+    s.item(2, 'etc', 0o120755, b'private/etc', uid=0)
+    lib = s.item(s.item(2, 'usr', 0o40755, uid=0), 'lib', 0o40755, uid=0)
+    for name, n, pieces in (('dyld', 4096 * 700 + 1234, 13), ('whole', 8192, 1), ('one', 1, 1), ('none', 0, 1), ('page', 4096, 1)):
+        files['usr/lib/' + name] = noise(name, n)
+        s.item(lib, name, 0o100755, files['usr/lib/' + name], pieces=pieces, uid=0, gid=0, flags=0x80000 if name == 'dyld' else 0,
+               attrs=[('com.apple.rootless', b'', 'inline')] if name == 'dyld' else ())
+    s.item(hidden, 'iNode77', 0o100755, noise('linked', 20000), attrs=[('both', b'names', 'inline')])
+    for name in ('link 1', 'link 2'):
+        files['usr/lib/' + name] = noise('linked', 20000)
+        s.item(lib, name, 0o100600, special=77, finder=b'hlnkhfs+')
+    many = s.item(2, 'many', 0o40755)
+    for i in range(1500):
+        files['many/f%04d' % i] = noise(str(i), i * 11)
+        s.item(many, 'f%04d' % i, 0o100644, files['many/f%04d' % i])
+    s.finish(path)
+    return files
+
+
+def the_system(builder, keeper, folder, data):
+    """The root as a volume of its own, the files' bytes left where they are; and its place kept in the data volume."""
+    image, work, blocks = os.path.join(folder, 'root.img'), os.path.join(folder, 'root'), 26 << 18
+    os.mkdir(work)
+    files = small_root(image)
+    dev, base = sd.ImageFile(image), 33 << 30
+    volume = sd.Hfs(dev)
+    items, dropped = sd.scan(volume, '', system.left)
+    assert sorted(it.path for it in items if it.path.startswith('private')) == ['private', 'private/var']
+    assert sum(n for n, _ in dropped.values()) >= 4 and not any('HFS+' in it.path or 'journal' in it.path for it in items)
+    system.gather(dev, items, dropped, dev.read(1024, 512), work, base)
+    system.make(work, builder, blocks)
+    assert system.verify(work)
+    # The phone's part, done here: each run to its place, the last block filled up with zeroes.
+    pack, wide = sd.Pack(work), 0
+    there = system.Layered(pack)
+    for a, b, n in system.copies_of(work):
+        assert not (a - base) % 4096 and not b % 4096 and base <= a
+        there.write(b, dev.read(a - base, n).ljust(-(-n // 4096) * 4096, b'\0'))
+        wide += n
+    _m, c, v = sd.open_volume(there)
+    for name, want in files.items():
+        assert v.inode(v.lookup(name)[0]).contents() == want, name
+    assert wide == sum(len(x) for name, x in files.items() if name != 'usr/lib/link 2')
+    assert v.volname == 'System' and v.lookup('private/var') and not v.lookup('private/var/of the data')
+    assert v.lookup('usr/lib/link 1')[0] == v.lookup('usr/lib/link 2')[0] and v.inode(v.lookup('etc')[0]).contents() == b'private/etc'
+    pack.close()
+    dev.f.close()
+    copies = Path(work, 'copies.bin')
+    right = copies.read_bytes()
+    for at, change in ((0, 4096), (8, 4096), (16, 1)):      # another source, another place, another length: each is seen
+        n = struct.unpack_from('<Q', right, 24 * 40 + at)[0] + change
+        copies.write_bytes(right[:24 * 40 + at] + struct.pack('<Q', n) + right[24 * 40 + at + 8:])
+        assert not system.verify(work)
+    copies.write_bytes(right)
+
+    # The place, in the data volume moved before: one transaction, the superblock last, nothing else changed.
+    below = sd.Pack(data)
+    phases, runs, free, after = system.try_keep(below, keeper, blocks, 32 << 18)
+    assert len(runs) <= system.PIECES and sum(n for _, n in runs) == blocks and blocks <= free - after < blocks + 100
+    assert all(at >= 32 << 18 for at, _ in runs)
+    assert not any(at == 0 for at, _ in phases[0]) and any(at == 0 for at, _ in phases[1])
+    pieces = d.pieces_of(29083648 * 4096)
+    place = system.in_partition(runs, pieces)
+    assert all(81 << 30 <= at and at + n <= 29083648 * 4096 for at, n in place)
+    text = system.described(place)
+    assert text[:16] == b'B2L-ROOT-APFS=1\n' and struct.unpack_from('<IIQ', text, 16) == (1, len(place), blocks * 4096)
+    assert system.pieces_said(text) == place and system.pieces_said(text[:-1] + b'\1') is None
+    # What was written up to the superblock leaves the volume as it was.
+    half = system.Layered(below)
+    for at, x in phases[0]:
+        half.write(at, x)
+    _m, c, v = sd.open_volume(half)
+    assert not sd.blocks_of(c)[0] and v.lookup(system.SYSTEM_FILE) is None and v.lookup('pieces')
+    # A second place is refused, and nothing outside of one may be written.
+    whole = system.Layered(below)
+    for phase in phases:
+        for at, x in phase:
+            whole.write(at, x)
+    try:
+        system.try_keep(whole, keeper, 32768, 32 << 18)
+    except SystemExit as e:
+        assert 'kept already' in str(e)
+    else:
+        raise AssertionError('two places')
+    below.close()
+    may = system.only(place)
+    first, size = place[0]
+    assert may(None, first // 4096, size // 4096) and may(None, system.SYSTEM_AT // 4096, 1)
+    for at, n in ((first // 4096 - 1, 2), (sum(place[-1]) // 4096 - 1, 2), (system.SYSTEM_AT // 4096, 2), (0, 1), (33 << 18, 1),
+                  (d.DATA_AT // 4096, 1)):
+        assert not may(None, at, n), (at, n)
+    print("the system's volume: names, links, its files' places; the place kept in the data volume: passed")
+
+
 def places():
     """Where push would write: the two pieces, their description, and nothing else."""
     size = 29083648 * 4096
@@ -397,10 +507,10 @@ def apple(builder, folder):
 
 def main():
     with tempfile.TemporaryDirectory() as folder:
-        builder, stress = build(folder)
+        builder, stress, keeper = build(folder)
         for deferred in (0, 1):
             large(stress, folder, deferred)
-        moved(builder, folder)
+        the_system(builder, keeper, folder, moved(builder, folder))
         places()
         if shutil.which('hdiutil') and shutil.which('fsck_apfs'):
             apple(builder, folder)

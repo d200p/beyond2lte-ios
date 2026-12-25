@@ -19,6 +19,7 @@
 #include <sys/proc.h>
 #include "b2l_amfi.h"
 #include "b2l_data_volume.h"
+#include "b2l_root_fs.h"
 extern vnode_t rootvnode;
 #endif
 static const char manifest_path[]="/private/var/keybags/persona.kb";
@@ -302,6 +303,16 @@ static void b2l_keyboard_cache_before_init(vfs_context_t ctx)
     if(!error)error=ax_directory(images,501,501,0755,ctx);
     printf("B2L KEYBOARD: key image cache directory error=%d\n",error);
 }
+/*
+ * Round 152: vmd opens ~mobile/Library/Voicemail/voicemail.db, creating the
+ * file but not the directory. Without it it answers "no messages, no error"
+ * and MobilePhone stops (twice in boot 162: neither a result nor an error).
+ */
+static void b2l_voicemail_before_init(vfs_context_t ctx)
+{
+    int error=ax_directory("/private/var/mobile/Library/Voicemail",501,501,0755,ctx);
+    printf("B2L PHONE: voicemail directory error=%d\n",error);
+}
 #endif
 #ifndef B2L_PERSONA_HOST_TEST
 extern void b2l_acpm_dvfs_start(void);
@@ -316,14 +327,15 @@ void b2l_persona_before_init(void)
     b2l_wifi_diag_start();
     b2l_power_schedule_recovery();
     if(rootvnode&&!vfs_isrdonly(vnode_mount(rootvnode))&&
-       !strcmp(vfs_statfs(vnode_mount(rootvnode))->f_fstypename,"hfs")){
+       b2l_root_fs(vnode_mount(rootvnode))){
         b2l_accessibility_before_init(vfs_context_current());
         b2l_mg_before_init(vfs_context_current());
         b2l_keyboard_cache_before_init(vfs_context_current());
+        b2l_voicemail_before_init(vfs_context_current());
     }
 #endif
     if(!b2l_amfi_active()||!rootvnode||vfs_isrdonly(vnode_mount(rootvnode))||
-       strcmp(vfs_statfs(vnode_mount(rootvnode))->f_fstypename,"hfs"))return;
+       !b2l_root_fs(vnode_mount(rootvnode)))return;
     vfs_context_t ctx=vfs_context_current();vnode_t vp=NULL;
     int error=vnode_lookup(manifest_path,VNODE_LOOKUP_NOFOLLOW_ANY,&vp,ctx);
     if(!error){

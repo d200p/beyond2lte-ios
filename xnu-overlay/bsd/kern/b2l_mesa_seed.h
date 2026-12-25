@@ -173,8 +173,8 @@ b2l_mesa_publish(vfs_context_t ctx)
         return;
     }
     if (!b2l_amfi_active() || !rootvnode || vfs_isrdonly(vnode_mount(rootvnode)) ||
-        strcmp(vfs_statfs(vnode_mount(rootvnode))->f_fstypename, "hfs")) {
-        printf("B2L MESA: library not published, root not a writable HFS volume\n");
+        !b2l_root_fs(vnode_mount(rootvnode))) {
+        printf("B2L MESA: library not published, root not a writable volume of ours\n");
         return;
     }
     unsigned char *data = NULL;

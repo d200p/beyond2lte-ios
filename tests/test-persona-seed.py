@@ -82,7 +82,7 @@ int main(void){
 }
 """
 # Constants must precede harness functions that refer to their sizes.
-headers=pre[:pre.index('enum vtype')];pre=pre[pre.index('enum vtype'):]
+headers=pre[:pre.index('enum vtype')]+(root/'xnu-overlay/bsd/kern/b2l_root_fs.h').read_text();pre=pre[pre.index('enum vtype'):]
 with tempfile.TemporaryDirectory() as td:
  p=Path(td);(p/'test.c').write_text(headers+constants+pre+actual+post)
  subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(p/'test.c'),'-o',str(p/'test')],check=True)
