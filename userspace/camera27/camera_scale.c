@@ -18,8 +18,15 @@
  * number 0, air_to_nir.c). An answer of 0 is not a picture. What camera_scale.h can do, and whose colours stay as they are, it
  * does; the rest is iOS's, and what iOS refuses is lost as before. (In boot 157 none of this ran at all: camera_entry.h.)
  *
- * The function's first four instructions are the ones of 24B156 or nothing is touched. cam_scale=0 on the boot line leaves
- * VideoToolbox alone.
+ * Round 151: a film goes in by two other doors, VTPixelRotationSessionRotateImage and ...RotateSubImage (BWPixelTransferNode has
+ * a session for turning even when it turns by nothing). They led to the same Metal program: boot 161's film had its six
+ * seconds, its 87 frames and not one picture, all green. Both come here now, turned and flipped by the processor too. And a session
+ * that is to change the colours' names is no longer iOS's: the picture is made and keeps the names it came with, which is what
+ * the file then says, instead of being lost. What is still iOS's: a quarter of a turn together with a flip (which comes first
+ * is not known here) and the clean aperture.
+ *
+ * Each function's first four instructions are the ones of 24B156 or it is not touched. cam_scale=0 on the boot line leaves
+ * VideoToolbox alone, cam_scale=2 the two of round 151.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
@@ -45,6 +52,12 @@ void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1,
 /* pacibsp; sub sp, sp, #0x150; stp x28, x27, [sp, #0xf0]; stp x26, x25, [sp, #0x100] */
 static const uint32_t entry_words[4] = { 0xd503237f, 0xd10543ff, 0xa90f6ffc, 0xa91067fa };
 uint64_t b2l_vt_transfer_resume;
+/* pacibsp; sub sp, sp, #0xf0; stp d15, d14, [sp, #0x50]; stp d13, d12, [sp, #0x60] */
+static const uint32_t rotate_words[4] = { 0xd503237f, 0xd103c3ff, 0x6d053bef, 0x6d0633ed };
+uint64_t b2l_vt_rotate_resume;
+/* pacibsp; sub sp, sp, #0x190; stp d15, d14, [sp, #0xf0]; stp d13, d12, [sp, #0x100] */
+static const uint32_t rotate_part_words[4] = { 0xd503237f, 0xd10643ff, 0x6d0f3bef, 0x6d1033ed };
+uint64_t b2l_vt_rotate_part_resume;
 
 /* the four instructions that the branch to transfer_image() took the place of, then the rest of VideoToolbox's function */
 __attribute__((naked)) static int
@@ -55,17 +68,36 @@ vt_transfer(void *session __attribute__((unused)), CVPixelBufferRef from __attri
 	    " adrp x16, _b2l_vt_transfer_resume@PAGE\n ldr x16, [x16, _b2l_vt_transfer_resume@PAGEOFF]\n br x16\n");
 }
 
-static int (*copy_property)(void *, CFStringRef, CFAllocatorRef, void *);
+__attribute__((naked)) static int
+vt_rotate(void *session __attribute__((unused)), CVPixelBufferRef from __attribute__((unused)),
+    CVPixelBufferRef to __attribute__((unused)))
+{
+	__asm__(" pacibsp\n sub sp, sp, #0xf0\n stp d15, d14, [sp, #0x50]\n stp d13, d12, [sp, #0x60]\n"
+	    " adrp x16, _b2l_vt_rotate_resume@PAGE\n ldr x16, [x16, _b2l_vt_rotate_resume@PAGEOFF]\n br x16\n");
+}
+
+__attribute__((naked)) static int
+vt_rotate_part(void *session __attribute__((unused)), CVPixelBufferRef from __attribute__((unused)),
+    CVPixelBufferRef to __attribute__((unused)), CGRect part __attribute__((unused)), CGRect where __attribute__((unused)))
+{
+	__asm__(" pacibsp\n sub sp, sp, #0x190\n stp d15, d14, [sp, #0xf0]\n stp d13, d12, [sp, #0x100]\n"
+	    " adrp x16, _b2l_vt_rotate_part_resume@PAGE\n ldr x16, [x16, _b2l_vt_rotate_part_resume@PAGEOFF]\n br x16\n");
+}
+
+/* a session and the function that reads its properties; its two rectangles when the caller said them, not the session */
+typedef int (*copy_fn)(void *, CFStringRef, CFAllocatorRef, void *);
+struct asked { void *session; copy_fn copy; const CGRect *part, *where; };
+static copy_fn copy_property, copy_rotation_property;
 
 /* a rectangle the session was given; false when it was given none */
 static bool
-session_rect(void *session, CFStringRef name, double out[4])
+session_rect(const struct asked *a, CFStringRef name, double out[4])
 {
 	CFTypeRef v = NULL;
 	CGRect r;
 	bool ok;
 
-	if (copy_property == NULL || copy_property(session, name, kCFAllocatorDefault, &v) != 0 || v == NULL) {
+	if (a->copy == NULL || a->copy(a->session, name, kCFAllocatorDefault, &v) != 0 || v == NULL) {
 		return false;
 	}
 	ok = CFGetTypeID(v) == CFDictionaryGetTypeID() && CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)v, &r) &&
@@ -82,12 +114,12 @@ session_rect(void *session, CFStringRef name, double out[4])
 
 /* does the session's property say WANTED? ABSENT when it has none */
 static bool
-session_says(void *session, CFStringRef name, CFTypeRef wanted, bool absent)
+session_says(const struct asked *a, CFStringRef name, CFTypeRef wanted, bool absent)
 {
 	CFTypeRef v = NULL;
 	bool yes = absent;
 
-	if (copy_property != NULL && copy_property(session, name, kCFAllocatorDefault, &v) == 0 && v != NULL) {
+	if (a->copy != NULL && a->copy(a->session, name, kCFAllocatorDefault, &v) == 0 && v != NULL) {
 		yes = CFEqual(v, wanted);
 		CFRelease(v);
 	}
@@ -130,11 +162,11 @@ parts_at_once(size_t parts, void *context, void (*part)(void *, size_t))
 }
 
 /*
- * Is the session to change the colours, or the picture's way up? Its destination's names are there only when somebody set
- * them; one that is the source's own already changes nothing.
+ * Which of the colours' names is the session to change (a bit each, as below)? Its destination's names are there only when
+ * somebody set them; one that is the source's own already changes nothing.
  */
-static bool
-session_converts(void *session, CVPixelBufferRef src)
+static unsigned
+session_colours(const struct asked *a, CVPixelBufferRef src)
 {
 	const struct { CFStringRef property, attachment; } names[] = {
 		{ CFSTR("DestinationColorPrimaries"), kCVImageBufferColorPrimariesKey },
@@ -142,40 +174,81 @@ session_converts(void *session, CVPixelBufferRef src)
 		{ CFSTR("DestinationYCbCrMatrix"), kCVImageBufferYCbCrMatrixKey },
 		{ CFSTR("DestinationICCProfile"), kCVImageBufferICCProfileKey },
 	};
-	bool converts = false;
+	unsigned change = 0;
 
-	for (size_t i = 0; !converts && i < sizeof(names) / sizeof(names[0]); i++) {
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		CFTypeRef has = CVBufferCopyAttachment(src, names[i].attachment, NULL);
 
-		converts = !session_says(session, names[i].property, has != NULL ? has : (CFTypeRef)kCFNull, true);
+		change |= session_says(a, names[i].property, has != NULL ? has : (CFTypeRef)kCFNull, true) ? 0 : 1u << i;
 		if (has != NULL) {
 			CFRelease(has);
 		}
 	}
-	return converts || !session_says(session, CFSTR("Rotation"), CFSTR("Rotation0"), true) ||
-	    !session_says(session, CFSTR("FlipHorizontalOrientation"), kCFBooleanFalse, true) ||
-	    !session_says(session, CFSTR("FlipVerticalOrientation"), kCFBooleanFalse, true);
+	return change;
+}
+
+/* the picture's way up, as the core's bits; false when it is not known how */
+static bool
+session_turn(const struct asked *a, uint32_t *turn)
+{
+	uint32_t flips = 0;
+
+	flips |= session_says(a, CFSTR("FlipHorizontalOrientation"), kCFBooleanFalse, true) ? 0 : M2M_XF_FLIP_H;
+	flips |= session_says(a, CFSTR("FlipVerticalOrientation"), kCFBooleanFalse, true) ? 0 : M2M_XF_FLIP_V;
+	if (session_says(a, CFSTR("Rotation"), CFSTR("Rotation0"), true)) {
+		*turn = flips;
+		return true;
+	}
+	if (session_says(a, CFSTR("Rotation"), CFSTR("Rotation180"), false)) {
+		*turn = flips ^ (M2M_XF_FLIP_H | M2M_XF_FLIP_V);
+		return true;
+	}
+	*turn = session_says(a, CFSTR("Rotation"), CFSTR("RotationCW90"), false) ? M2M_XF_ROTATE_90 :
+	    M2M_XF_ROTATE_90 | M2M_XF_FLIP_H | M2M_XF_FLIP_V;
+	return flips == 0 && (*turn == M2M_XF_ROTATE_90 || session_says(a, CFSTR("Rotation"), CFSTR("RotationCCW90"), false));
 }
 
 /* the processor's: 0, or the reason it was not made (nothing is written then) */
 static int
-own_scale(void *session, CVPixelBufferRef src, CVPixelBufferRef dst, double sr[4])
+own_scale(const struct asked *a, CVPixelBufferRef src, CVPixelBufferRef dst, double sr[4])
 {
 	const double whole[4] = { 0, 0, (double)CVPixelBufferGetWidth(dst), (double)CVPixelBufferGetHeight(dst) };
 	double dr[4] = { whole[0], whole[1], whole[2], whole[3] };
 	enum cs_matrix matrix = CS_709;
 	struct m2m_image from, to;
+	uint32_t turn = 0;
+	unsigned colours;
 	CFTypeRef m;
 	int r = M2M_EPLANE;
 
 	sr[0] = sr[1] = 0;
 	sr[2] = (double)CVPixelBufferGetWidth(src);
 	sr[3] = (double)CVPixelBufferGetHeight(src);
-	if (session_converts(session, src)) {
+	if (!session_turn(a, &turn)) {
 		return M2M_ETRANSFORM;
 	}
-	(void)session_rect(session, CFSTR("SourceCropRectangle"), sr);
-	(void)session_rect(session, CFSTR("DestinationRectangle"), dr);
+	colours = session_colours(a, src);
+	if (colours != 0) {
+		static atomic_uint kept;
+
+		if (atomic_fetch_add(&kept, 1) < 4) {
+			say("B2L scale: the session names other colours (%#x: 1 primaries, 2 curve, 4 matrix, 8 profile): the picture keeps "
+			    "its own", colours);
+		}
+	}
+	if (a->part != NULL && a->where != NULL) {
+		sr[0] = a->part->origin.x;
+		sr[1] = a->part->origin.y;
+		sr[2] = a->part->size.width;
+		sr[3] = a->part->size.height;
+		dr[0] = a->where->origin.x;
+		dr[1] = a->where->origin.y;
+		dr[2] = a->where->size.width;
+		dr[3] = a->where->size.height;
+	} else {
+		(void)session_rect(a, CFSTR("SourceCropRectangle"), sr);
+		(void)session_rect(a, CFSTR("DestinationRectangle"), dr);
+	}
 	if (!cs_inside(sr, (double)CVPixelBufferGetWidth(src), (double)CVPixelBufferGetHeight(src))) {
 		static atomic_uint outside;
 
@@ -187,11 +260,13 @@ own_scale(void *session, CVPixelBufferRef src, CVPixelBufferRef dst, double sr[4
 		sr[2] = (double)CVPixelBufferGetWidth(src);
 		sr[3] = (double)CVPixelBufferGetHeight(src);
 		cs_trim(sr, dr);
-	} else if (session_says(session, CFSTR("ScalingMode"), CFSTR("Letterbox"), false)) {
+	} else if (turn & M2M_XF_ROTATE_90) {
+		;                               /* the whole of one into the whole of the other */
+	} else if (session_says(a, CFSTR("ScalingMode"), CFSTR("Letterbox"), false)) {
 		cs_letterbox(sr, dr);
-	} else if (session_says(session, CFSTR("ScalingMode"), CFSTR("Trim"), false)) {
+	} else if (session_says(a, CFSTR("ScalingMode"), CFSTR("Trim"), false)) {
 		cs_trim(sr, dr);
-	} else if (!session_says(session, CFSTR("ScalingMode"), CFSTR("Normal"), true)) {
+	} else if (!session_says(a, CFSTR("ScalingMode"), CFSTR("Normal"), true)) {
 		return M2M_ETRANSFORM;          /* the clean aperture: nobody has asked for it yet */
 	}
 	m = CVBufferCopyAttachment(src, kCVImageBufferYCbCrMatrixKey, NULL);
@@ -205,8 +280,8 @@ own_scale(void *session, CVPixelBufferRef src, CVPixelBufferRef dst, double sr[4
 	}
 	if (CVPixelBufferLockBaseAddress(dst, 0) == 0) {
 		if (planes_of(src, &from) && planes_of(dst, &to)) {
-			r = cs_transfer(&from, sr, &to, dr, session_says(session, CFSTR("WriteBlackPixelsOutsideDestRect"),
-			    kCFBooleanTrue, false), matrix, parts_at_once);
+			r = cs_transfer(&from, sr, &to, dr, session_says(a, CFSTR("WriteBlackPixelsOutsideDestRect"),
+			    kCFBooleanTrue, false), matrix, turn, parts_at_once);
 		}
 		CVPixelBufferUnlockBaseAddress(dst, 0);
 	}
@@ -223,33 +298,44 @@ own_scale(void *session, CVPixelBufferRef src, CVPixelBufferRef dst, double sr[4
 	return r;
 }
 
+/* which of VideoToolbox's three functions was called */
+enum door { DOOR_TRANSFER, DOOR_ROTATE, DOOR_ROTATE_PART, DOORS };
+
 static int
-transfer_image(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
+theirs(enum door door, const struct asked *a, CVPixelBufferRef src, CVPixelBufferRef dst)
 {
-	static atomic_uint made, left;
+	return door == DOOR_TRANSFER ? vt_transfer(a->session, src, dst) :
+	       door == DOOR_ROTATE ? vt_rotate(a->session, src, dst) : vt_rotate_part(a->session, src, dst, *a->part, *a->where);
+}
+
+static int
+carry(enum door door, const struct asked *a, CVPixelBufferRef src, CVPixelBufferRef dst)
+{
+	static const char *const names[DOORS] = { "scale", "turn", "film" };
+	static atomic_uint made[DOORS], left[DOORS];
 	static mach_timebase_info_data_t tb;
 	double sr[4] = { 0 };
 	uint64_t began;
 	unsigned n;
 	int status = 0, why;
 
-	if (session == NULL || src == NULL || dst == NULL || CFGetTypeID(src) != CVPixelBufferGetTypeID() ||
+	if (a->session == NULL || src == NULL || dst == NULL || CFGetTypeID(src) != CVPixelBufferGetTypeID() ||
 	    CFGetTypeID(dst) != CVPixelBufferGetTypeID()) {
-		return vt_transfer(session, src, dst);
+		return theirs(door, a, src, dst);
 	}
 	began = mach_absolute_time();
-	why = own_scale(session, src, dst, sr);
+	why = own_scale(a, src, dst, sr);
 	if (why != M2M_OK) {
-		status = vt_transfer(session, src, dst);
+		status = theirs(door, a, src, dst);
 	}
-	n = atomic_fetch_add(why == M2M_OK ? &made : &left, 1) + 1;
-	if (n <= 20 || n % 200 == 0) {
+	n = atomic_fetch_add(why == M2M_OK ? &made[door] : &left[door], 1) + 1;
+	if (n <= (door == DOOR_TRANSFER ? 20 : 4) || n % 200 == 0) {
 		const uint32_t f = CVPixelBufferGetPixelFormatType(src), g = CVPixelBufferGetPixelFormatType(dst);
 
 		if (tb.denom == 0) {
 			(void)mach_timebase_info(&tb);
 		}
-		say("B2L scale %u: %zux%zu '%c%c%c%c' %g,%g %gx%g -> %zux%zu '%c%c%c%c': %s (%d), %llu ms", n,
+		say("B2L %s %u: %zux%zu '%c%c%c%c' %g,%g %gx%g -> %zux%zu '%c%c%c%c': %s (%d), %llu ms", names[door], n,
 		    CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src), f >> 24, f >> 16 & 255, f >> 8 & 255, f & 255, sr[0],
 		    sr[1], sr[2], sr[3], CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst), g >> 24, g >> 16 & 255,
 		    g >> 8 & 255, g & 255, why == M2M_OK ? "by the processor" : status == 0 ? "left to iOS, which says it did" :
@@ -259,36 +345,80 @@ transfer_image(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
 	return status;
 }
 
+static int
+transfer_image(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
+{
+	return carry(DOOR_TRANSFER, &(struct asked){ session, copy_property, NULL, NULL }, src, dst);
+}
+
+static int
+rotate_image(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
+{
+	return carry(DOOR_ROTATE, &(struct asked){ session, copy_rotation_property, NULL, NULL }, src, dst);
+}
+
+static int
+rotate_part(void *session, CVPixelBufferRef src, CVPixelBufferRef dst, CGRect part, CGRect where)
+{
+	return carry(DOOR_ROTATE_PART, &(struct asked){ session, copy_rotation_property, &part, &where }, src, dst);
+}
+
+/* a function of VideoToolbox led to TO, when it is the one known here */
+static bool
+lead(const char *name, const uint32_t words[4], uint64_t to, uint64_t *resume)
+{
+	struct { uint32_t ldr, br; uint64_t to; } jump = { 0x58000050, 0xd61f0200, to };
+	const vm_address_t at = (vm_address_t)dlsym(RTLD_DEFAULT, name) & 0x0000007fffffffffULL;
+	const vm_address_t page = at & ~(vm_address_t)(vm_page_size - 1);
+	kern_return_t kr;
+
+	if (at == 0) {
+		say("B2L scale: VideoToolbox has no %s: left alone", name);
+		return false;
+	}
+	if (at + sizeof(jump) > page + vm_page_size || !camera_entry_is((const uint32_t *)at, words)) {
+		say("B2L scale: %s is not 24B156's (%08x %08x): left alone", name, ((const uint32_t *)at)[0], ((const uint32_t *)at)[1]);
+		return false;
+	}
+	kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		say("B2L scale: %s cannot be written (%d): left alone", name, kr);
+		return false;
+	}
+	*resume = at + sizeof(jump);
+	memcpy((void *)at, &jump, sizeof(jump));
+	(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)at, sizeof(jump));
+	return true;
+}
+
 /* cameracaptured, always, once VideoToolbox is there (idempotent; camera_transfer.c calls it) */
 void
 scioncam_scale(void)
 {
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	static bool done;
-	struct { uint32_t ldr, br; uint64_t to; } jump = { 0x58000050, 0xd61f0200, (uint64_t)transfer_image };
-	vm_address_t at, page;
-	kern_return_t kr;
+	const long wanted = scion_boot_arg_number("cam_scale", 1);
 
 	pthread_mutex_lock(&lock);
-	at = done ? 0 : (vm_address_t)dlsym(RTLD_DEFAULT, "VTPixelTransferSessionTransferImage") & 0x0000007fffffffffULL;
-	if (at != 0) {
+	if (!done && dlsym(RTLD_DEFAULT, "VTPixelTransferSessionTransferImage") != NULL) {
 		done = true;
-		copy_property = (int (*)(void *, CFStringRef, CFAllocatorRef, void *))dlsym(RTLD_DEFAULT, "VTSessionCopyProperty");
-		page = at & ~(vm_address_t)(vm_page_size - 1);
-		if (scion_boot_arg_number("cam_scale", 1) == 0) {
+		copy_property = (copy_fn)dlsym(RTLD_DEFAULT, "VTSessionCopyProperty");
+		copy_rotation_property = (copy_fn)dlsym(RTLD_DEFAULT, "VTPixelRotationSessionCopyProperty");
+		if (wanted == 0) {
 			say("B2L scale: left to iOS (cam_scale=0): no photographs");
-		} else if (at + sizeof(jump) > page + vm_page_size || !camera_entry_is((const uint32_t *)at, entry_words)) {
-			say("B2L scale: VideoToolbox is not 24B156's (%08x %08x): left alone, no photographs",
-			    ((const uint32_t *)at)[0], ((const uint32_t *)at)[1]);
-		} else if ((kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
-		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) != KERN_SUCCESS) {
-			say("B2L scale: VideoToolbox cannot be written (%d): no photographs", kr);
 		} else {
-			b2l_vt_transfer_resume = at + sizeof(jump);
-			memcpy((void *)at, &jump, sizeof(jump));
-			(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-			sys_icache_invalidate((void *)at, sizeof(jump));
-			say("B2L scale: the processor cuts and scales the photographs, VideoToolbox what it cannot");
+			if (lead("VTPixelTransferSessionTransferImage", entry_words, (uint64_t)transfer_image, &b2l_vt_transfer_resume)) {
+				say("B2L scale: the processor cuts and scales the photographs, VideoToolbox what it cannot");
+			}
+			if (wanted != 2 && copy_rotation_property != NULL) {
+				const bool whole = lead("VTPixelRotationSessionRotateImage", rotate_words, (uint64_t)rotate_image,
+				    &b2l_vt_rotate_resume);
+				const bool part = lead("VTPixelRotationSessionRotateSubImage", rotate_part_words, (uint64_t)rotate_part,
+				    &b2l_vt_rotate_part_resume);
+
+				say("B2L film: the pictures of a film are the processor's too (%d %d)", whole, part);
+			}
 		}
 	}
 	pthread_mutex_unlock(&lock);

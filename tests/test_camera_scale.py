@@ -47,7 +47,7 @@ static int near(int a, int b, int by) { return (a > b ? a - b : b - a) <= by; }
 static void photograph(const struct m2m_image *src, uint32_t w, uint32_t h, const double sr[4], const double to[4]) {
  struct m2m_image dst; const double all[4] = { 0, 0, w, h }, *dr = to ? to : all;
  image(&dst, M2M_FMT_420F, w, h, 0xAB);
- assert(cs_transfer(src, sr, &dst, dr, false, CS_709, backwards) == M2M_OK);
+ assert(cs_transfer(src, sr, &dst, dr, false, CS_709, 0, backwards) == M2M_OK);
  for (uint32_t y = 0; y < h; y += 7) for (uint32_t x = 0; x < w; x += 5) {
   int l = dst.plane[0].base[(size_t)y * dst.plane[0].bytes_per_row + x], c = dst.plane[1].base[(size_t)(y / 2) * dst.plane[1].bytes_per_row + (x & ~1u)];
   if (x < dr[0] || x >= dr[0] + dr[2] || y < dr[1] || y >= dr[1] + dr[3]) { assert(l == 0xAB && c == 0xAB); continue; }
@@ -60,7 +60,7 @@ static void photograph(const struct m2m_image *src, uint32_t w, uint32_t h, cons
 static void preview(const struct m2m_image *src, uint32_t w, uint32_t h, const double sr[4], const double to[4], bool black) {
  struct m2m_image dst; const double all[4] = { 0, 0, w, h }, *dr = to ? to : all;
  image(&dst, CS_FMT_BGRA, w, h, 0xAB);
- assert(cs_transfer(src, sr, &dst, dr, black, CS_709, backwards) == M2M_OK);
+ assert(cs_transfer(src, sr, &dst, dr, black, CS_709, 0, backwards) == M2M_OK);
  for (uint32_t y = 0; y < h; y += 3) for (uint32_t x = 0; x < w; x += 3) {
   const uint8_t *p = dst.plane[0].base + (size_t)y * dst.plane[0].bytes_per_row + x * 4;
   if (x < dr[0] || x >= dr[0] + dr[2] || y < dr[1] || y >= dr[1] + dr[3]) { const uint8_t k = black ? 0 : 0xAB; assert(p[0] == k && p[1] == k && p[2] == k && p[3] == (black ? 255 : 0xAB)); continue; }
@@ -98,24 +98,24 @@ int main(void) {
  /* white is white, black is black, grey has no colour, whatever the matrix */
  for (int m = 0; m < 3; m++) for (int v = 0; v < 256; v += 51) {
   struct m2m_image a, b; image(&a, M2M_FMT_420F, 64, 64, 128); memset(a.plane[0].base, v, a.plane[0].size); image(&b, CS_FMT_BGRA, 32, 32, 1);
-  assert(cs_transfer(&a, (const double[4]){ 0, 0, 64, 64 }, &b, (const double[4]){ 0, 0, 32, 32 }, false, (enum cs_matrix)m, backwards) == M2M_OK);
+  assert(cs_transfer(&a, (const double[4]){ 0, 0, 64, 64 }, &b, (const double[4]){ 0, 0, 32, 32 }, false, (enum cs_matrix)m, 0, backwards) == M2M_OK);
   assert(b.plane[0].base[0] == v && b.plane[0].base[1] == v && b.plane[0].base[2] == v && b.plane[0].base[3] == 255); gone(&a); gone(&b);
  }
 
  /* refused, and not a byte written: a format it does not know, no rectangle, a row too short, a line for a picture */
  image(&dst, M2M_FMT_420F, 320, 240, 0x5C); dst.format = M2M_FOURCC('&', '8', 'f', '0');
  const double all[4] = { 0, 0, 320, 240 };
- assert(cs_transfer(&src, whole, &dst, all, false, CS_709, backwards) == M2M_EFORMAT); dst.format = M2M_FMT_420F;
- assert(cs_transfer(&src, (const double[4]){ 5000, 0, 10, 10 }, &dst, all, false, CS_709, backwards) == M2M_ERECT);
- assert(cs_transfer(&src, whole, &dst, (const double[4]){ 400, 0, 10, 10 }, false, CS_709, backwards) == M2M_ERECT);
- assert(cs_transfer(&src, whole, &dst, (const double[4]){ 0, 0, 320, 40 }, false, CS_709, backwards) == M2M_OK);
+ assert(cs_transfer(&src, whole, &dst, all, false, CS_709, 0, backwards) == M2M_EFORMAT); dst.format = M2M_FMT_420F;
+ assert(cs_transfer(&src, (const double[4]){ 5000, 0, 10, 10 }, &dst, all, false, CS_709, 0, backwards) == M2M_ERECT);
+ assert(cs_transfer(&src, whole, &dst, (const double[4]){ 400, 0, 10, 10 }, false, CS_709, 0, backwards) == M2M_ERECT);
+ assert(cs_transfer(&src, whole, &dst, (const double[4]){ 0, 0, 320, 40 }, false, CS_709, 0, backwards) == M2M_OK);
  memset(dst.plane[0].base, 0x5C, dst.plane[0].size); memset(dst.plane[1].base, 0x5C, dst.plane[1].size);
- assert(cs_transfer(&src, (const double[4]){ 0, 0, 16, 3024 }, &dst, all, false, CS_709, backwards) == M2M_ESCALE);
- assert(cs_transfer(&src, (const double[4]){ 0, 0, 4032, 100 }, &dst, (const double[4]){ 0, 0, 20, 200 }, false, CS_709, backwards) == M2M_ESCALE);
- dst.plane[1].size -= 64; assert(cs_transfer(&src, whole, &dst, all, false, CS_709, backwards) == M2M_EPLANE); dst.plane[1].size += 64;
+ assert(cs_transfer(&src, (const double[4]){ 0, 0, 16, 3024 }, &dst, all, false, CS_709, 0, backwards) == M2M_ESCALE);
+ assert(cs_transfer(&src, (const double[4]){ 0, 0, 4032, 100 }, &dst, (const double[4]){ 0, 0, 20, 200 }, false, CS_709, 0, backwards) == M2M_ESCALE);
+ dst.plane[1].size -= 64; assert(cs_transfer(&src, whole, &dst, all, false, CS_709, 0, backwards) == M2M_EPLANE); dst.plane[1].size += 64;
  for (int p = 0; p < 2; p++) for (uint64_t i = 0; i < dst.plane[p].size; i++) assert(dst.plane[p].base[i] == 0x5C);
  gone(&dst); image(&dst, CS_FMT_BGRA, 320, 240, 0x5C); dst.plane[0].bytes_per_row = 1000;
- assert(cs_transfer(&src, whole, &dst, all, false, CS_709, backwards) == M2M_EPLANE);
+ assert(cs_transfer(&src, whole, &dst, all, false, CS_709, 0, backwards) == M2M_EPLANE);
  for (uint64_t i = 0; i < dst.plane[0].size; i++) assert(dst.plane[0].base[i] == 0x5C);
  gone(&dst); gone(&src);
  /* the two scaling modes that keep the proportions: all of it in the middle, or the middle of it over everything */
@@ -123,6 +123,39 @@ int main(void) {
    double e4[4] = { 0, 0, 200, 600 }; cs_letterbox(s4, e4); assert(e4[0] == 0 && e4[1] == 225 && e4[2] == 200 && e4[3] == 150);
    cs_trim(s4, (const double[4]){ 0, 0, 100, 100 }); assert(s4[0] == 150 && s4[1] == 50 && s4[2] == 300 && s4[3] == 300);
    double t4[4] = { 0, 0, 300, 400 }; cs_trim(t4, (const double[4]){ 5, 5, 300, 100 }); assert(t4[0] == 0 && t4[1] == 150 && t4[2] == 300 && t4[3] == 100); }
+
+ /* round 151: a film's picture keeps its size. Every number of either range, a cut on even pixels, next to what the core says;
+    the numbers of the two ends are the ends, and nothing is written beside the rectangle */
+ for (int way = 0; way < 4; way++) {
+  const uint32_t F = way & 1 ? M2M_FMT_420F : M2M_FMT_420V, T = way & 2 ? M2M_FMT_420F : M2M_FMT_420V;
+  struct m2m_image a, b, k; image(&a, F, 320, 64, 0); image(&b, T, 300, 70, 0x5C); image(&k, T, 300, 70, 0x5C);
+  for (int p = 0; p < 2; p++) for (uint64_t i = 0; i < a.plane[p].size; i++) a.plane[p].base[i] = (uint8_t)(i * 7 + i / 320);
+  const double s4[4] = { 6, 2, 258, 60 }, d4[4] = { 4, 8, 258, 60 };
+  assert(cs_transfer(&a, s4, &b, d4, false, CS_709, 0, backwards) == M2M_OK);
+  struct m2m_job j = { .src = a, .dst = k, .sx = 6 << 16, .sy = 2 << 16, .sw = 258 << 16, .sh = 60 << 16, .dx = 4, .dy = 8, .dw = 258, .dh = 60 };
+  assert(m2m_check(&j) == M2M_OK); m2m_run(&j);
+  int apart = 0;
+  for (int p = 0; p < 2; p++) for (uint64_t i = 0; i < b.plane[p].size; i++) { int e = b.plane[p].base[i] - k.plane[p].base[i]; e = e < 0 ? -e : e; if (e > 1) { printf("way %d plane %d at %d: %d for %d\n", way, p, (int)i, b.plane[p].base[i], k.plane[p].base[i]); abort(); } apart += e; }
+  assert(F != T || apart == 0);
+  if (F != T) { const uint8_t in[4] = { F == M2M_FMT_420V ? 16 : 0, F == M2M_FMT_420V ? 235 : 255, 128, 128 }, out[4] = { T == M2M_FMT_420V ? 16 : 0, T == M2M_FMT_420V ? 235 : 255, 128, 128 };
+   for (int v = 0; v < 2; v++) { memset(a.plane[0].base, in[v], a.plane[0].size); memset(a.plane[1].base, 128, a.plane[1].size);
+    assert(cs_transfer(&a, s4, &b, d4, false, CS_709, 0, backwards) == M2M_OK);
+    assert(b.plane[0].base[(size_t)8 * b.plane[0].bytes_per_row + 4] == out[v] && b.plane[1].base[(size_t)4 * b.plane[1].bytes_per_row + 4] == 128); } }
+  gone(&a); gone(&b); gone(&k);
+ }
+ /* turned: where each corner goes, for a turn by nothing, by half and by a quarter either way, at the size asked */
+ { struct m2m_image a; image(&a, M2M_FMT_420F, 320, 240, 128);
+   for (uint32_t y = 0; y < 240; y++) for (uint32_t x = 0; x < 320; x++) a.plane[0].base[(size_t)y * a.plane[0].bytes_per_row + x] = (uint8_t)((y < 120 ? 0 : 100) + (x < 160 ? 20 : 60));
+   const uint32_t half = M2M_XF_FLIP_H | M2M_XF_FLIP_V; const struct { uint32_t turn; uint8_t at[4]; } want[] = { { 0, { 20, 60, 120, 160 } },
+    { half, { 160, 120, 60, 20 } }, { M2M_XF_FLIP_H, { 60, 20, 160, 120 } }, { M2M_XF_ROTATE_90, { 120, 20, 160, 60 } }, { M2M_XF_ROTATE_90 | half, { 60, 160, 20, 120 } } };
+   for (unsigned i = 0; i < 5; i++) for (int small = 0; small < 3; small++) {
+    const bool q = want[i].turn & M2M_XF_ROTATE_90; const uint32_t by = small == 0 ? 1 : small == 1 ? 2 : 4, w = (q ? 240 : 320) / by, h = (q ? 320 : 240) / by;
+    struct m2m_image b; image(&b, small == 1 ? CS_FMT_BGRA : M2M_FMT_420F, w, h, 0);
+    assert(cs_transfer(&a, (const double[4]){ 0, 0, 320, 240 }, &b, (const double[4]){ 0, 0, w, h }, false, CS_709, want[i].turn, backwards) == M2M_OK);
+    for (int c = 0; c < 4; c++) { const uint32_t x = c & 1 ? w - 5 : 4, y = c & 2 ? h - 5 : 4; const int v = b.plane[0].base[(size_t)y * b.plane[0].bytes_per_row + x * (small == 1 ? 4 : 1)];
+     if (!near(v, want[i].at[c], 1)) { printf("turn %u corner %d: %d for %d\n", want[i].turn, c, v, want[i].at[c]); abort(); } }
+    gone(&b); }
+   gone(&a); }
 
  /* a function's first words: pacibsp in the file is a nop in the phone's memory (boot 157), and nothing else may differ */
  { const uint32_t file[4] = { CE_PACIBSP, 0xd10543ff, 0xa90f6ffc, 0xa91067fa }; uint32_t phone[4]; memcpy(phone, file, sizeof phone); phone[0] = CE_NOP;
@@ -143,19 +176,27 @@ def main():
         print(subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip())
 
     scale = (CAMERA / "camera_scale.c").read_text(encoding="utf-8")
-    # what the entry is checked for is what the way back does, and the way back goes on after it
-    words = re.search(r"entry_words\[4\] = \{ (.*?) \}", scale)[1].split(", ")
-    assert words == ["0xd503237f", "0xd10543ff", "0xa90f6ffc", "0xa91067fa"]
-    assert r'" pacibsp\n sub sp, sp, #0x150\n stp x28, x27, [sp, #0xf0]\n stp x26, x25, [sp, #0x100]\n"' in scale
-    assert "b2l_vt_transfer_resume = at + sizeof(jump);" in scale
-    assert scale.index("camera_entry_is((const uint32_t *)at, entry_words)") < scale.index("VM_PROT_WRITE") < scale.index("memcpy((void *)at, &jump")
-    assert scale.index("b2l_vt_transfer_resume = at") < scale.index("memcpy((void *)at, &jump")
-    # the processor first; what it leaves alone, or cannot do, is iOS's with iOS's own answer
-    hook = scale[scale.index("\ntransfer_image(void"):scale.index("\nscioncam_scale(void)")]
-    assert hook.index("why = own_scale(session, src, dst, sr);") < hook.index("status = vt_transfer(session, src, dst);")
-    assert "if (why != M2M_OK) {" in hook and "\treturn status;\n" in hook
-    own = scale[scale.index("\nown_scale(void"):scale.index("\ntransfer_image(void")]
-    assert own.index("if (session_converts(session, src)) {") < own.index("CVPixelBufferLockBaseAddress(dst")   # another colour: not here
+    # what each entry is checked for is what its way back does, and the way back goes on after it
+    doors = {"entry": ("transfer", "0xd503237f 0xd10543ff 0xa90f6ffc 0xa91067fa",
+                       r"pacibsp\n sub sp, sp, #0x150\n stp x28, x27, [sp, #0xf0]\n stp x26, x25, [sp, #0x100]\n"),
+             "rotate": ("rotate", "0xd503237f 0xd103c3ff 0x6d053bef 0x6d0633ed",
+                        r"pacibsp\n sub sp, sp, #0xf0\n stp d15, d14, [sp, #0x50]\n stp d13, d12, [sp, #0x60]\n"),
+             "rotate_part": ("rotate_part", "0xd503237f 0xd10643ff 0x6d0f3bef 0x6d1033ed",
+                             r"pacibsp\n sub sp, sp, #0x190\n stp d15, d14, [sp, #0xf0]\n stp d13, d12, [sp, #0x100]\n")}
+    for name, (door, words, back) in doors.items():
+        assert re.search(r"\b" + name + r"_words\[4\] = \{ (.*?) \}", scale)[1].replace(",", "") == words, name
+        way = scale[scale.index("\nvt_" + door + "(void *session"):]
+        assert back in way[:way.index("\n}\n")] and "b2l_vt_" + door + "_resume@PAGEOFF" in way[:way.index("\n}\n")], name
+        assert len(re.findall(name + r"_words,\s*\(uint64_t\)" + {"entry": "transfer_image", "rotate": "rotate_image",
+                   "rotate_part": "rotate_part"}[name] + r",\s*&b2l_vt_" + door + "_resume", scale)) == 1, name
+    lead = scale[scale.index("\nlead(const char *name"):scale.index("\nscioncam_scale(void)")]
+    assert lead.index("camera_entry_is((const uint32_t *)at, words)") < lead.index("VM_PROT_WRITE") < lead.index("*resume = at + sizeof(jump);") < lead.index("memcpy((void *)at, &jump")
+    # the processor first; what it leaves alone, or cannot do, is iOS's with iOS's own answer, by the door it came in by
+    hook = scale[scale.index("\ncarry(enum door door"):scale.index("\ntransfer_image(void")]
+    assert hook.index("why = own_scale(a, src, dst, sr);") < hook.index("if (why != M2M_OK) {") < hook.index("status = theirs(door, a, src, dst);")
+    assert "\treturn status;\n" in hook and "vt_rotate_part(a->session, src, dst, *a->part, *a->where)" in scale
+    own = scale[scale.index("\nown_scale(const"):scale.index("\ncarry(enum door door")]
+    assert own.index("if (!session_turn(a, &turn)) {") < own.index("CVPixelBufferLockBaseAddress(dst")
     # a crop from outside the picture: its middle, whatever the mode, before anything is measured with it
     assert own.index('CFSTR("DestinationRectangle")') < own.index("if (!cs_inside(sr,") < own.index("cs_trim(sr, dr);") < own.index('CFSTR("Letterbox")')
     # what iOS is told of a frame: the crop in parts of the picture, the valid rect in pixels (CMCapture's own defaults)
@@ -167,7 +208,8 @@ def main():
         text = f.read_text(encoding="utf-8")
         assert not re.search(r"memcmp\([^;]*_words", text), f.name
         if "0xd503237f" in text and "_words[4]" in text:
-            assert '#include "camera_entry.h"' in text and text.count("camera_entry_is(") == text.count("_words[4] ="), f.name
+            hooks = text.count("camera_entry_is(") if f.name != "camera_scale.c" else text.count("lead(\"")
+            assert '#include "camera_entry.h"' in text and hooks == text.count("_words[4] ="), f.name
     assert scale.count("CVPixelBufferLockBaseAddress(") == scale.count("CVPixelBufferUnlockBaseAddress(") == 2
     # the phone counts at 26 MHz: the rate is asked
     assert "mach_timebase_info(&tb)" in scale and not re.search(r"24000000|125\s*/\s*3", scale)

@@ -77,6 +77,7 @@
 #include "camera_oslog.h"
 #include "camera_trace.h"
 #include "hakios.camera.h"
+#include "scion_bootline.h"
 
 static void b2l_res_watch(void);
 static void b2l_profile_hook(void);
@@ -658,6 +659,24 @@ b2l_cut_profile(CFURLRef original)
 			CFRelease(common); CFRelease(mp); CFRelease(hd); CFRelease(full);
 		}
 	}
+	/*
+	 * Round 151: and the microphone, which this list has as a device of its own ("Microphone", 'soun'). It was left out with
+	 * the lenses this phone has not, so AVFoundation had no audio device to give ("Creating an AVCaptureDeviceInput for the
+	 * audio device () failed", boot 161) and a film had no sound. Without what needs the iPhone's four microphones and its sound
+	 * processor: stereo, spatial sound, the wind taken out. cam_mic=0 on the boot line leaves it out as before.
+	 */
+	for (CFIndex i = 0; devs != NULL && scion_boot_arg_number("cam_mic", 1) != 0 && i < CFArrayGetCount(devs); i++) {
+		CFMutableDictionaryRef dev = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(devs, i);
+		CFStringRef kind = CFDictionaryGetValue(dev, CFSTR("mediaType"));
+
+		if (kind != NULL && CFEqual(kind, CFSTR("soun"))) {
+			CFDictionarySetValue(dev, CFSTR("stereoAudioCaptureSupported"), kCFBooleanFalse);
+			CFDictionarySetValue(dev, CFSTR("cinematicAudioCaptureSupported"), kCFBooleanFalse);
+			CFDictionarySetValue(dev, CFSTR("windNoiseRemovalSupported"), kCFBooleanFalse);
+			CFArrayAppendValue(keep, dev);
+			say("B2L profile: the microphone is kept");
+		}
+	}
 	CFDictionarySetValue(p, CFSTR("AVCaptureDevices"), keep);
 	CFMutableDictionaryRef cs = (CFMutableDictionaryRef)CFDictionaryGetValue(p, CFSTR("AVCaptureDeviceCommonSettings"));
 	if (cs != NULL) {
@@ -690,7 +709,7 @@ b2l_cut_profile(CFURLRef original)
 	bool ok = fd >= 0 && write(fd, CFDataGetBytePtr(data), (size_t)CFDataGetLength(data)) == CFDataGetLength(data);
 	if (fd >= 0) close(fd);
 	if (data != NULL) CFRelease(data);
-	say("B2L profile: D94's cut to %ld cameras with one 30-a-second format each: %s (%s)", (long)CFArrayGetCount(keep), path,
+	say("B2L profile: D94's cut to %ld devices with one 30-a-second format each: %s (%s)", (long)CFArrayGetCount(keep), path,
 	    ok ? "written" : "NOT written, the original is used");
 	CFRelease(keep);
 	CFRelease(p);

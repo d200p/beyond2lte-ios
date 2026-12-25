@@ -181,6 +181,17 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * display corner mask.) */
     b2l_u32 corner_radius[2] = { 30, 1 };
     prop(&w, &product, "display-corner-radius", corner_radius, sizeof(corner_radius));
+    /* Round 151: where the front camera is, from the middle of the screen: up,
+     * right, forward and the divisor (1000: the three are thousandths of a
+     * millimetre), as MobileGestalt's FrontCameraOffsetFromDisplayCenter reads
+     * it. Without it iOS takes 0, that is the middle of the screen, and the
+     * Camera app put a film's timer there, which it keeps below the camera
+     * (boot 161). The millimetres are iOS's own: it takes the screen for 1179 x
+     * 2556 pixels of 427 to the inch, so what comes back as pixels is right.
+     * The hole is 58 x 42.6 dp at the top right corner in Samsung's own words
+     * (560 dpi: 203 x 149 pixels of 1440 x 3040); this is its middle. */
+    b2l_u32 front_camera[5] = { 72300, 30120, 0, 1000, 0 };
+    prop(&w, &product, "front-cam-offset-from-center", front_camera, sizeof(front_camera));
     /* Round 128: MobileGestalt's bluetooth-le is whether /product has this
      * property (read in 24B156), and bluetoothd asks for it before it takes
      * the low energy roles ("LE not supported"). Without it Bluetooth was in

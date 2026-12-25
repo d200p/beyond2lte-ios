@@ -431,3 +431,27 @@ one ("B2L SURF FORMAT: '420v' 30720x17280 ... NOT MADE"). With the crop in parts
 known is whether the software HEVC encoder keeps up with 1080p.
 
 The one photograph that was saved in that boot is a corner of the scene, a few dozen pixels, enlarged to 4032x3024: the same mistake.
+
+## Round 151: a film with its pictures and its sound
+
+Boot 161 (build 144): the photographs are saved, from the main, the wide, the tele and the front camera, six frames made one in 0.35 to
+0.43 s with the noise's square at 4 to 5 % of one frame's. A film of six seconds was saved too, 1920x1080, 87 frames, all green and
+without a sound, and the time stood in the middle of the screen while it was taken. Three causes:
+
+- **Green.** The film's pictures go through `BWPixelTransferNode`, whose session is one for turning (`VTPixelRotationSession`) even when
+  it turns by nothing. Round 149 had led only `VTPixelTransferSessionTransferImage` to the processor; this one still went to
+  VideoToolbox's Metal program, which says it did it and writes nothing (55 ms a picture on top: 14 a second instead of 30). Both of its
+  doors, `...RotateImage` and `...RotateSubImage`, come to `camera_scale.c` now, turns and flips included. A picture that keeps its size,
+  as a film's does, has loops of its own (`cs_same_run`). A session that names other colours is no longer left to iOS: the picture keeps
+  its own names. `cam_scale=2` is round 149's again.
+- **No sound.** The list of devices is cut to this phone's lenses (`b2l_cut_profile`), and the microphone is a device of that list. It is
+  kept now, without stereo, spatial sound and wind removal. `cam_mic=0` leaves it out.
+- **The time in the middle.** The Camera app puts it below the front camera, whose place it asks MobileGestalt for:
+  `front-cam-offset-from-center` in the device tree, which was not there, and no answer is the middle of the screen. It is there now,
+  from the hole's place in Samsung's own words (`uefi/XnuLoader/DeviceTree.c`).
+
+Not tried on the phone. To read: "B2L film 1: 1920x1080 ... by the processor", "B2L profile: the microphone is kept"; then the .MOV itself:
+sizes of its frames that change with the scene (boot 161: 218 bytes each), and a 'soun' track.
+
+What the photographs still lack: the sensors are read at 2016x1512 and doubled, so there is no more detail than that in 4032x3024;
+1/30 s is long for a hand; the wide camera's corners are dark (no shading table for each lens); no ISO nor focal length in the file.
