@@ -8,7 +8,8 @@
  * tests/test_gic_spi.py runs it against a model of the distributor.
  *
  * As Linux's GICv2 driver leaves a shared interrupt on this phone: level
- * triggered, sent to the boot processor. It has the timer's priority. The
+ * triggered, sent to the boot processor (round 151: a processor's own timer
+ * outside of it, to that one). It has the timer's priority. The
  * handler runs in interrupt context, between the acknowledge and the end of
  * the interrupt: it quiets its device (a level stays up until then) and wakes
  * a thread, no more. The idea of serving a few of them from a small table is
@@ -25,7 +26,7 @@
 
 #define B2L_SPI_FIRST   32u
 #define B2L_SPI_LIMIT   1020u
-#define B2L_SPI_SLOTS   8u
+#define B2L_SPI_SLOTS   24u             /* round 151: with the seven processors' own timers (iokit/Kernel/arm/b2l_idle_down.h) */
 #define B2L_SPI_STRAYS  1000u
 
 /* Nonzero: the device was waiting for it. 0: nobody had asked. */
@@ -65,9 +66,9 @@ b2l_spi_find(unsigned intid)
  * KERN_FAILURE when the enable bit does not read back (the secure world's line).
  */
 kern_return_t
-b2l_spi_attach(unsigned intid, b2l_spi_handler_t handler, void *context)
+b2l_spi_attach_to(unsigned intid, b2l_spi_handler_t handler, void *context, unsigned cpu)
 {
-	const unsigned target = __atomic_load_n(&b2l_gic_targets[0], __ATOMIC_ACQUIRE);
+	const unsigned target = cpu < MAX_CPUS ? __atomic_load_n(&b2l_gic_targets[cpu], __ATOMIC_ACQUIRE) : 0;
 	const unsigned bit = 1U << (intid % 32), word = 4 * (intid / 32), shift = (intid % 16) * 2;
 	struct b2l_spi_slot *slot = NULL;
 
@@ -102,6 +103,12 @@ b2l_spi_attach(unsigned intid, b2l_spi_handler_t handler, void *context)
 	__builtin_arm_dsb(DSB_SY);
 	/* (the slot stays taken: nothing comes on a line that could not be enabled) */
 	return (b2l_gic_read(b2l_gicd, 0x100 + word) & bit) ? KERN_SUCCESS : KERN_FAILURE;
+}
+
+kern_return_t
+b2l_spi_attach(unsigned intid, b2l_spi_handler_t handler, void *context)
+{
+	return b2l_spi_attach_to(intid, handler, context, 0);
 }
 
 /*

@@ -56,6 +56,7 @@ extern void b2l_fb_pace_snapshot(uint64_t out[6]); /* B2LFramebuffer.cpp, b2l_pa
 extern void b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[11]);
 extern bool b2l_fb_flip_snapshot(uint64_t out[4]); /* the same, b2l_flip.h */
 extern void b2l_fb_still_snapshot(uint64_t out[2]); /* the same: the frames that stand still */
+extern bool b2l_idle_snapshot(unsigned cpu,uint64_t out[4]); /* B2LCPU.cpp, b2l_idle_down.h */
 extern void b2l_ufs_disk_perf(uint64_t out[21]); /* bsd/dev/b2l_ufs_disk.h */
 extern void b2l_ufs_transport_rested(uint64_t out[4]); /* bsd/dev/b2l_ufs_transport.h */
 extern void b2l_acpm_dvfs_snapshot(int32_t temps[4], uint32_t sent_khz[3]);
@@ -873,6 +874,14 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
                 flips[0]-(flips[1]<flips[0]?flips[1]:flips[0]),flips[1],flips[2],flips[3]);
             uint64_t still[2];b2l_fb_still_snapshot(still);
             if(still[1])b2l_early_trace("B2L FRAMES: nothing changed %llu times, and for %llu ms in all nothing was fetched for the panel\n",still[0],still[1]);
+            {
+                char text[200];size_t used=0;uint64_t idle[4],latest=0;
+                for(unsigned cpu=1;cpu<8&&used<sizeof(text)-48;cpu++)if(b2l_idle_snapshot(cpu,idle)){
+                    used+=(size_t)snprintf(text+used,sizeof(text)-used," %u: %llu (%llu, %llu)",cpu,idle[0],idle[1],idle[2]);
+                    if(idle[3]>latest)latest=idle[3];
+                }
+                if(used)b2l_early_trace("B2L IDLE: ms without power (times, of them too short):%s; a timer late by %llu us at most\n",text,latest);
+            }
             b2l_ufs_report();
             b2l_iokit_busy_report();
             b2l_cputop_report();

@@ -25,6 +25,7 @@ enum { KERN_SUCCESS = 0, KERN_INVALID_ARGUMENT = 4, KERN_FAILURE = 5, KERN_RESOU
 #define __builtin_arm_dsb(x) ((void)(x))
 static uint32_t dist[0x1000 / 4], enabled[32], secure[32];
 static vm_offset_t b2l_gicd;
+#define MAX_CPUS 8
 static unsigned b2l_gic_targets[8];
 static uint32_t b2l_gic_read(vm_offset_t base, unsigned offset)
 {

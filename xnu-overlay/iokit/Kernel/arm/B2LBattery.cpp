@@ -59,6 +59,7 @@
 #define B2L_CORES_MARK_PATH  "/usr/local/lib/.b2l-cores-down"
 #define B2L_DISK_MARK_PATH   "/usr/local/lib/.b2l-disk-rest"
 #define B2L_WIFI_MARK_PATH   "/usr/local/lib/.b2l-wifi-rest"
+#define B2L_IDLE_MARK_PATH   "/usr/local/lib/.b2l-idle-down"
 #define B2L_CABLE_FRESH_US   15000000ull        /* what the charger said longer ago than this is not known any more */
 
 /* The power source powerd matches by class name (IOServiceMatching). */
@@ -644,6 +645,7 @@ extern "C" void b2l_try_end(const char *path);
 extern "C" int b2l_dark_drew_lately(void);              /* B2LMali.cpp */
 extern "C" void b2l_bus_rests(void);
 extern "C" bool b2l_cores_trial(void);                  /* B2LCPU.cpp */
+extern "C" bool b2l_idle_trial(void);
 extern "C" int b2l_ufs_transport_rest(void);            /* bsd/dev/b2l_ufs_queue.h */
 extern "C" volatile uint32_t b2l_wifi_link_rest_asked, b2l_wifi_link_rest_answer;      /* osfmk/arm64/b2l_wifi_diag.c */
 extern "C" void b2l_usb_rest_allow(void);               /* bsd/dev/b2l_usb_gadget.c */
@@ -775,7 +777,8 @@ gateWrite(void *ctx __unused, uint32_t at, uint32_t value)
 
 static const char *const darkNames[B2L_DARK_MEASURES] = { "the USB at rest without a cable", "the clocks that stop by themselves",
 	"the interconnect at 200 MHz", "the four larger processors down",
-	"the disk's link asleep when nothing is asked of it", "the radio's link asleep between two looks at it" };
+	"the disk's link asleep when nothing is asked of it", "the radio's link asleep between two looks at it",
+	"the processors without power while they wait" };
 
 /* On a thread of its own: the marks are written to the disk, and the processors take their time. */
 void
@@ -784,7 +787,7 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 	static const struct { const char *arg, *mark; } of[B2L_DARK_MEASURES] = {
 		{ "b2l_usb_rest", B2L_USB_REST_MARK_PATH }, { "b2l_gates", B2L_GATES_MARK_PATH }, { "b2l_bus_rest", NULL },
 		{ "b2l_cores", B2L_CORES_MARK_PATH }, { "b2l_ufs_rest", B2L_DISK_MARK_PATH },
-		{ "b2l_wifi_rest", B2L_WIFI_MARK_PATH } };
+		{ "b2l_wifi_rest", B2L_WIFI_MARK_PATH }, { "b2l_idle_down", B2L_IDLE_MARK_PATH } };
 	B2LBattery *const self = (B2LBattery *)owner;
 	const unsigned m = self->darkNext;
 	int wanted = 1;
@@ -836,6 +839,12 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 		if (b2l_wifi_link_rest_answer != 3) {           /* 3: the link was lost over it; twice, and it is not tried again */
 			b2l_try_end(B2L_WIFI_MARK_PATH);
 		}
+	} else if (m == B2L_DARK_IDLE && b2l_try_begin(B2L_IDLE_MARK_PATH)) {
+		done = b2l_idle_trial();
+		if (done) {
+			IOSleep(B2L_DARK_TRIAL_MS);
+		}
+		b2l_try_end(B2L_IDLE_MARK_PATH);
 	} else {
 		b2l_diag_record("B2L REST: %s: left out: TWO TRIES NEVER ENDED (%s); another build tries again\n", darkNames[m], of[m].mark);
 	}

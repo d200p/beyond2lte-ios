@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Exynos 9820 eight-CPU A55/A75/M4 trial through the stock SMC conduit.
  * Firmware targets0..5 and0x100/0x101. No suspend or DVFS policy. Round 149: the four
- * larger ones go off and come back while the phone runs (b2l_cores.h).
+ * larger ones go off and come back while the phone runs (b2l_cores.h). Round 151: all but the first go without power whenever
+ * they wait for long enough (b2l_idle_down.h).
  */
 #include <pexpert/arm64/board_config.h>
 #if defined(B2L)
@@ -20,6 +21,7 @@ extern "C" int get_preemption_level(void);
 #include "b2l_secondary.h"
 #include "b2l_cpu_topology.h"
 #include "b2l_cores.h"
+#include "b2l_idle_down.h"
 #include <arm64/b2l_cpu_affinity.h>
 
 extern "C" void b2l_secondary_entry(void);
@@ -32,6 +34,7 @@ extern "C" uint64_t b2l_cpu_irq_count(unsigned cpu, boolean_t timer);
 extern "C" bool b2l_prepare_cpu_start(unsigned cpu);
 extern "C" bool b2l_smp_rejected(void);
 extern "C" processor_t b2l_bind_cpu(processor_t processor);
+extern "C" processor_t cpu_to_processor(int cpu);
 extern "C" void b2l_cpu_sleep_path(void);
 extern "C" void b2l_diag_record(const char *, ...);
 
@@ -104,6 +107,7 @@ static uint32_t cores_kept_power;               /* a bit for each that was found
 static uint64_t cores_wanted = B2L_CORES_ALL, cores_since, cores_slowest;
 static unsigned cores_times;
 static bool cores_allowed;                      /* the trial went well */
+static bool cores_held;                         /* all of them, whatever is wanted: b2l_idle_trial */
 static IOLock *cores_want_lock;
 
 static uint32_t coresRead(void *, uint32_t at)
@@ -142,9 +146,14 @@ static int32_t b2l_cpu_off(void)
 extern "C" void b2l_cores_want(bool less)
 {
     if (!__atomic_load_n(&cores_allowed, __ATOMIC_ACQUIRE)) return;
+    if (less && __atomic_load_n(&cores_held, __ATOMIC_ACQUIRE)) return;
     const uint64_t mask = less ? B2L_CORES_DARK : B2L_CORES_ALL;
     if (__atomic_load_n(&cores_wanted, __ATOMIC_ACQUIRE) == mask) return;       /* nearly every look ends here */
     IOLockLock(cores_want_lock);
+    if (less && cores_held) {
+        IOLockUnlock(cores_want_lock);
+        return;
+    }
     if (mask != cores_wanted) {
         __atomic_store_n(&cores_wanted, mask, __ATOMIC_RELEASE);
         const uint64_t now = mach_absolute_time();
@@ -174,6 +183,15 @@ static bool coresAre(uint32_t gone, unsigned ms)
     return true;
 }
 
+/* From the battery's thread alone. */
+static bool coresMap(void)
+{
+    if (cores_pmu == 0) cores_pmu = ml_io_map(B2L_CORES_PMU, 0x4000);
+    if (cores_groups == 0) cores_groups = ml_io_map(B2L_CORES_GROUPS, 0x4000);
+    if (cores_want_lock == nullptr) cores_want_lock = IOLockAlloc();
+    return cores_pmu != 0 && cores_groups != 0 && cores_want_lock != nullptr;
+}
+
 /*
  * Three times down and up again, a mark on the disk around it (the caller's). True: b2l_cores_want() works from now on.
  * What is not as it was at boot is found out before the first one goes: one that does not come back stops the phone.
@@ -186,10 +204,7 @@ extern "C" bool b2l_cores_trial(void)
         b2l_diag_record("B2L CORES: the way a processor starts is not as it was at boot: all eight stay\n");
         return false;
     }
-    cores_pmu = ml_io_map(B2L_CORES_PMU, 0x4000);
-    cores_groups = ml_io_map(B2L_CORES_GROUPS, 0x4000);
-    if (cores_want_lock == nullptr) cores_want_lock = IOLockAlloc();
-    if (!cores_pmu || !cores_groups || !cores_want_lock) return false;
+    if (!coresMap()) return false;
     uint32_t power = 0, after = 0;
     for (unsigned i = 0; i < MAX_CPUS; ++i) power |= (uint32_t)b2l_core_has_power(&cores_io, i) << i;
     b2l_diag_record("B2L CORES: processors with power: 0x%x (all eight run); the four larger ones go down for a second, three times\n", power);
@@ -218,6 +233,210 @@ extern "C" bool b2l_cores_trial(void)
     }
     b2l_diag_record("B2L CORES: gone and back three times, back in %llu us at most; power while they were down: 0x%x%s\n",
         cores_slowest / 1000, after, (after & ~B2L_CORES_DARK) != 0 ? " (NOT TAKEN AWAY: they only wait)" : "");
+    return true;
+}
+
+/*
+ * Round 151: without power whenever they wait for long enough (b2l_idle_down.h). What touches the chip, for the plain C there.
+ */
+extern "C" bool b2l_idle_ready(unsigned cpu);           /* osfmk/arm64/cpu.c: its way back leads through the kernel's own */
+extern "C" void b2l_idle_clean(void);                   /* the same: this processor's words, out to the memory */
+extern "C" bool b2l_gic_back(void);                     /* pexpert/arm/pe_fiq.c: true, it had lost this processor's part */
+extern "C" kern_return_t b2l_spi_attach_to(unsigned intid, int (*handler)(void *, unsigned), void *context, unsigned cpu);
+static struct b2l_idle_cpu idle_cpus[B2L_IDLE_CPUS];
+static vm_offset_t idle_mct;
+static uint64_t idle_ticked[B2L_IDLE_CPUS];             /* when its timer's interrupt was last taken */
+static_assert(B2L_IDLE_CPUS == MAX_CPUS && B2L_IDLE_HZ == B2L_COUNTER_HZ, "b2l_idle_down.h");
+
+static uint64_t idleNow(void)
+{
+    __asm__ volatile("isb");
+    return __builtin_arm_rsr64("CNTVCT_EL0");
+}
+static uint64_t idleAlarm(void)
+{
+    return (__builtin_arm_rsr64("CNTV_CTL_EL0") & 3) == 1 ? __builtin_arm_rsr64("CNTV_CVAL_EL0") : UINT64_MAX;
+}
+static void idleSetAlarm(uint64_t at)
+{
+    if (at != UINT64_MAX) __builtin_arm_wsr64("CNTV_CVAL_EL0", at);
+    __asm__ volatile("isb");
+}
+static void idleWait(void) { __asm__ volatile("dsb sy\n\twfi":::"memory"); }
+static bool idlePending(void) { __asm__ volatile("isb"); return (__builtin_arm_rsr64("ISR_EL1") & 0x1c0) != 0; }
+static uint32_t idleMctRead(uint32_t at) { return *(volatile uint32_t *)(idle_mct + at); }
+static void idleMctWrite(uint32_t at, uint32_t value)
+{
+    *(volatile uint32_t *)(idle_mct + at) = value;
+    __asm__ volatile("dsb sy":::"memory");
+}
+/* The monitor's CPU_SUSPEND: number, state and the third argument are the stock tree's and what the stock kernel gives. The way
+ * back is the one of a processor that starts: the low page, b2l_secondary_entry, and there resume_idle_cpu for this one. */
+static int32_t idleAway(void)
+{
+    b2l_idle_clean();
+    register uint64_t x0 __asm__("x0") = 0xc4000001ULL;
+    register uint64_t x1 __asm__("x1") = 0x10000ULL;
+    register uint64_t x2 __asm__("x2") = secondary_pa;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("dsb sy\n\tsmc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
+        "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+        "x14", "x15", "x16", "x17", "cc", "memory");
+    return (int32_t)x0;
+}
+static const struct b2l_idle_ops idle_ops = { idleNow, idleAlarm, idleSetAlarm, idleWait, idlePending, idleMctRead, idleMctWrite,
+    coresTell, idleAway };
+
+/* From cpu_idle(), in place of its wait. */
+extern "C" void b2l_idle_wait(void)
+{
+    const unsigned id = (unsigned)cpu_number();
+    if (id >= MAX_CPUS || !idle_cpus[id].allowed) idleWait();
+    else b2l_idle_run(&idle_ops, &idle_cpus[id], id);
+}
+
+/* From arm_init_idle_cpu(): it has its power back. */
+extern "C" void b2l_idle_back(void)
+{
+    const unsigned id = (unsigned)cpu_number();
+    const bool lost = b2l_gic_back();
+    b2l_idle_resumed(&idle_ops, &idle_cpus[id], id, lost);
+}
+
+/* The timer's interrupt itself, on its own processor: one that was not asleep any more when it came. */
+static int idleTick(void *, unsigned intid)
+{
+    const unsigned id = intid - B2L_MCT_INTID;
+    if (id >= MAX_CPUS) return 0;
+    __atomic_store_n(&idle_ticked[id], idleNow(), __ATOMIC_RELEASE);
+    (void)b2l_mct_quiet(&idle_ops, id);
+    return 1;
+}
+
+/* What is asked of one processor before the first time, by a thread that runs on it: ten short sleeps. */
+static struct {
+    volatile unsigned id, done;         /* `done' is the number of the processor that ended its sleeps */
+    uint64_t longest;                   /* ns, of a sleep of 20 ms */
+    uint32_t unify;                     /* so many levels of its cache Apple's wait used to write out every time */
+} idle_try;
+
+static void idleSleeper(void *, wait_result_t)
+{
+    const unsigned id = idle_try.id;
+    processor_t previous = b2l_bind_cpu(cpu_to_processor((int)id));
+    thread_block(THREAD_CONTINUE_NULL);
+    idle_try.unify = (uint32_t)(__builtin_arm_rsr64("CLIDR_EL1") >> 21) & 7;
+    uint64_t longest = 0;
+    for (unsigned i = 0; i < 10; ++i) {
+        const uint64_t from = mach_absolute_time();
+        IOSleep(20);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
+        longest = ns > longest ? ns : longest;
+    }
+    b2l_bind_cpu(previous);
+    idle_try.longest = longest;
+    __atomic_store_n(&idle_try.done, id, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+
+/* One processor's timer, while it runs: one interrupt, on that processor, when it was asked for. */
+static bool idleTimerWorks(unsigned id)
+{
+    const kern_return_t kr = b2l_spi_attach_to(B2L_MCT_INTID + id, idleTick, nullptr, id);
+    if (kr != KERN_SUCCESS && kr != KERN_NAME_EXISTS) return false;
+    __atomic_store_n(&idle_ticked[id], 0, __ATOMIC_RELEASE);
+    const boolean_t were = ml_set_interrupts_enabled(FALSE);
+    const uint64_t from = idleNow();
+    const bool set = b2l_mct_begin(&idle_ops, id) && b2l_mct_set(&idle_ops, id, 5 * (B2L_IDLE_HZ / 1000));
+    ml_set_interrupts_enabled(were);
+    IOSleep(30);
+    const uint64_t came = __atomic_load_n(&idle_ticked[id], __ATOMIC_ACQUIRE), us = came > from ? (came - from) / (B2L_IDLE_HZ / 1000000) : 0;
+    if (!set || us < 4900 || us > 8000) {
+        b2l_diag_record("B2L IDLE: processor %u's timer outside of it: %s, 5000 us came after %llu\n", id,
+            set ? "set" : "does not take what it is told", us);
+        (void)b2l_mct_quiet(&idle_ops, id);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * One processor after the other, a mark on the disk around it (the caller's): its timer while it runs, then ten sleeps of a
+ * thread that is bound to it, each of which ends by that timer. True: at least one of them goes without power from now on.
+ * One that does not come back would stop the phone sooner or later wherever it is waited for: that is said, at once.
+ */
+extern "C" bool b2l_idle_trial(void)
+{
+    const vm_offset_t entry = ml_static_vtop((vm_offset_t)&b2l_secondary_entry);
+    if (__atomic_load_n(&registered_cpus, __ATOMIC_ACQUIRE) != MAX_CPUS || !secondary_page || !b2l_secondary_template(secondary_page) ||
+        secondary_page[B2L_SECONDARY_TARGET_WORD] != entry || !coresMap()) {
+        b2l_diag_record("B2L IDLE: the way a processor starts is not as it was at boot: they only wait\n");
+        return false;
+    }
+    if (idle_mct == 0) idle_mct = ml_io_map(B2L_MCT_PA, 0x4000);
+    if (idle_mct == 0) return false;
+    /* The four larger ones may be down for the dark: up, and kept so for as long as this lasts. */
+    __atomic_store_n(&cores_held, true, __ATOMIC_RELEASE);
+    b2l_cores_want(false);
+    unsigned good = 0;
+    if (!coresAre(0, 3000)) goto over;
+    for (unsigned i = 1; i < MAX_CPUS; ++i) {
+        static const uint8_t order[MAX_CPUS] = { 0, 3, 2, 1, 5, 4, 7, 6 };
+        const unsigned id = order[i];
+        struct b2l_idle_cpu *c = &idle_cpus[id];
+        const uint32_t hint = coresRead(nullptr, B2L_CORES_PMU + B2L_CORE_HINT + 4 * id);
+        if (!b2l_idle_ready(id) || !b2l_core_has_power(&cores_io, id) || hint != B2L_CORE_HINT_RUNS || !idleTimerWorks(id)) {
+            b2l_diag_record("B2L IDLE: processor %u is not as this thinks (power %u, hint %u): it only waits\n", id,
+                b2l_core_has_power(&cores_io, id), hint);
+            continue;
+        }
+        b2l_diag_record("B2L IDLE: processor %u goes without power for the first time\n", id);
+        IOSleep(200);                   /* that line is on the disk before */
+        thread_t sleeper;
+        idle_try.id = id;
+        idle_try.done = 0;
+        c->allowed = 1;
+        if (kernel_thread_start(&idleSleeper, nullptr, &sleeper) != KERN_SUCCESS) {
+            c->allowed = 0;
+            break;
+        }
+        thread_deallocate(sleeper);
+        for (unsigned ms = 0; __atomic_load_n(&idle_try.done, __ATOMIC_ACQUIRE) != id; ms += 10) {
+            if (ms == 3000) b2l_send_ipi(id);
+            if (ms >= 5000)
+                panic("B2L IDLE: processor %u does not come back from a wait without power (down %u, power %u, times %u, back %u, "
+                    "stayed %u, refused %u with %d)", id, c->down, b2l_core_has_power(&cores_io, id), c->times, c->by_reset,
+                    c->stayed, c->failed, c->error);
+            IOSleep(10);
+        }
+        const bool gone = c->by_reset != 0;
+        b2l_diag_record("B2L IDLE: processor %u: %u times, back through the start %u, power kept %u, refused %u (%d); a sleep of "
+            "20 ms took %llu us at most; its interrupts' part was lost %u times; %u levels of its cache were written out at every wait until now\n",
+            id, c->times, c->by_reset, c->stayed, c->failed, c->error, idle_try.longest / 1000, c->controller_lost, idle_try.unify);
+        if (!gone || !c->allowed) {     /* nothing gained by it */
+            c->allowed = 0;
+            continue;
+        }
+        good++;
+    }
+over:
+    __atomic_store_n(&cores_held, false, __ATOMIC_RELEASE);
+    return good != 0;
+}
+
+/* Since the last time, for one processor: ms without power, how often, and of those how many too short to pay. False: it only waits. */
+extern "C" bool b2l_idle_snapshot(unsigned id, uint64_t out[4])
+{
+    static uint64_t before[MAX_CPUS][3];
+    if (id >= MAX_CPUS || idle_cpus[id].times == 0) return false;
+    const struct b2l_idle_cpu *c = &idle_cpus[id];
+    const uint64_t now[3] = { c->away / (B2L_IDLE_HZ / 1000), c->by_reset, c->early };
+    for (unsigned i = 0; i < 3; ++i) {
+        out[i] = now[i] - before[id][i];
+        before[id][i] = now[i];
+    }
+    out[3] = c->latest / (B2L_IDLE_HZ / 1000000);
     return true;
 }
 

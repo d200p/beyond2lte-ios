@@ -16,7 +16,7 @@ def part(first, last):
 
 
 CODE = {
-    "state": part("/*\n * Round 149. A processor is put down by XNU's own way", "static void xcall_proof(void *arg)"),
+    "state": part("/*\n * Round 149. A processor is put down by XNU's own way", "/*\n * Round 151: without power whenever they wait"),
     "init": part("void B2LCPU::initCPU(bool boot)", "\nkern_return_t B2LCPU::startCPU("),
     "start": part("kern_return_t B2LCPU::startCPU(", "\n/* One that XNU put down"),
     "again": part("kern_return_t B2LCPU::startAgain(", "\nvoid B2LCPU::signalCPU("),
