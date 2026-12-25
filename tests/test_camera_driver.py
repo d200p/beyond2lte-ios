@@ -32,7 +32,7 @@ SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-sta
           "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting", "slack", "fast-beat",
           "round", "base-on", "base-other", "base-fails", "by-hand", "hard-tried", "hard-gone", "hard-mute", "hard-breaks",
           "all", "all-other-slot", "all-old", "all-none", "all-off", "all-no-memory", "all-fails", "all-lost", "all-goes-off",
-          "iris-gone", "iris-off", "iris-stuck", "iris-test", "iris-still", "iris-mute", "iris-dead"]
+          "iris-gone", "iris-off", "iris-stuck", "iris-test", "iris-low", "iris-still", "iris-mute", "iris-dead"]
 MUTANTS = [
     ("a bus faster than its chips", "by-hand", "\twhile (now_ns() < until) {\n", "\twhile (now_ns() < until && ns > 1000) {\n"),
     ("a sleep for every rest of a bus", "by-hand", "\tconst uint64_t until = now_ns() + ns;\n", "\tconst uint64_t until = 0;\n\n\tdelay((int)(ns / 1000 + 1));\n"),
@@ -113,6 +113,7 @@ MUTANTS = [
     ("the iris's supplies left on", "whole", "\tiris_down();\n\t(void)hard_bus(false);\n", "\t(void)hard_bus(false);\n"),
     ("frames of a moving iris said to stand", "whole", "h.aperture = b2l_cam_iris_of(&cam.iris, s, &e, cam.sure || cam.ended_at < one ? cam.ended_at : cam.ended_at - one);", "h.aperture = cam.iris.now;"),
     ("the exposure changed though the iris did not move", "iris-stuck", "a != cam.iris.now && !iris_go(a, b != 0) ? EIO :", "a != cam.iris.now && !iris_go(a, b != 0) && b == 0 ? EIO :"),
+    ("the iris's sensor at 0 taken for one that does not say", "iris-low", "at[0] >= 0 && at[1] >= 0 && at[2] >= 0", "at[0] > 0 && at[1] > 0 && at[2] > 0"),
     ("an iris that does not move used", "iris-still", "\tiris_wanted = moves == 3 && !still;\n", ""),
     ("the iris's test leaves its bus's supply on", "iris-test", "\t(void)rail_off(B2L_CAM_RAIL_IO);\n\tiris_seen", "\tiris_seen"),
     ("the iris tried without the lens motor's supply", "iris-test", "\tif (rail_on(B2L_CAM_RAIL_WIDE_LENS) && rail_on(", "\tif (rail_on("),

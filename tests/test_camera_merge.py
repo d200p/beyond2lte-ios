@@ -109,8 +109,10 @@ static void lights(void) {
  fd.aperture = 24; m = lit_merge(); assert(m->times == 1); isp_merged_free(m); fd.aperture = 0; fd.sensor = 2; m = lit_merge(); assert(m->times == 1); isp_merged_free(m);
  fd.sensor = 1; fd.exposure_lines = 5000; m = lit_merge(); assert(m->times == 1); isp_merged_free(m);
  /* the exposure asked for it */
- memset(&st, 0, sizeof st); f[0].line_ns = 10000; f[0].exposure_lines = 1000; f[0].gain = 32 * 6; st.bright = 900;
- assert(isp_dark(&isp, &f[0], &st, &c) && c.command == HAKIOS_CAMERA_EXPOSURE && c.a == 1000 && c.b == 48);
+ memset(&st, 0, sizeof st); f[0].line_ns = 10000; f[0].exposure_lines = 1000; f[0].gain = 32 * 16; st.bright = 900;
+ assert(isp_dark(&isp, &f[0], &st, &c) && c.command == HAKIOS_CAMERA_EXPOSURE && c.a == 1000 && c.b == 64);       /* (a room at night: an eighth) */
+ f[0].gain = 32 * 6; assert(isp_dark(&isp, &f[0], &st, &c) && c.a == 1000 && c.b == 32);
+ f[0].gain = 32 * 3; assert(isp_dark(&isp, &f[0], &st, &c) && c.a == 1000 && c.b == 32);
  f[0].gain = 32 * 2; assert(isp_dark(&isp, &f[0], &st, &c) && c.a == 1000 && c.b == 32);          /* (a lamp's beat kept: half the light) */
  f[0].gain = 32; assert(isp_dark(&isp, &f[0], &st, &c) && c.a == 250 && c.b == 32);
  f[0].exposure_lines = 100; assert(isp_dark(&isp, &f[0], &st, &c) && c.a == 25); f[0].exposure_lines = 20; assert(!isp_dark(&isp, &f[0], &st, &c));
@@ -118,8 +120,8 @@ static void lights(void) {
  for (unsigned i = 0; i < 6; i++) free(raw[i]); free(rawd);
 }
 int main(void) {
- /* (hundredths of a frame's own error that may be left) */
- static const struct { const char *what; uint32_t gain; struct hand per; double light, grains; int walks; int y, c; } cases[] = {
+ /* (hundredths of a frame's own error that may be left, in brightness, in the colours, and where there are no edges) */
+ static const struct { const char *what; uint32_t gain; struct hand per; double light, grains; int walks; int y, c, field; } cases[] = {
   { "still, light", 1, { 0, 0, 0 }, 1, STILL_GRAINS, 0, LIMIT_0 },
   { "still, dark", 16, { 0, 0, 0 }, 1, STILL_GRAINS, 0, LIMIT_1 },
   { "a hand, light", 1, { 1.7, -0.9, 0.0008 }, 1, STILL_GRAINS, 0, LIMIT_2 },
@@ -149,7 +151,7 @@ int main(void) {
   printf("%s: brightness's error %d, one frame's %d (%d%%); the colours' %d, %d (%d%%); left of the noise %d%%, measured %d%% of the reckoned, moved %d; a field %d, was %d; stripes %d, was %d\n", cases[k].what, (int)(100 * all[0]), (int)(100 * one[0]), py,
       (int)(100 * all[1]), (int)(100 * one[1]), pc, (int)(100 * m->mean), (int)(100 * m->noise), m->moved, (int)(100 * what[0]), (int)(100 * where[0]), (int)(100 * what[1]), (int)(100 * where[1]));
   if (py > cases[k].y || pc > cases[k].c) { printf("  MORE THAN %d%% and %d%%\n", cases[k].y, cases[k].c); bad++; }
-  if (!cases[k].walks && what[0] > 0.75 * where[0]) { puts("  A FIELD AS NOISY AS ONE FRAME'S"); bad++; }
+  if (100 * what[0] > cases[k].field * where[0]) { printf("  A FIELD WITH MORE THAN %d%% OF ONE FRAME'S NOISE\n", cases[k].field); bad++; }
   /* nobody left a ghost: beside the post, where it was in the others and is not in this one */
   if (cases[k].walks) {
    double worst = 0;
@@ -164,7 +166,7 @@ int main(void) {
   every = true; walker = -1000; for (unsigned i = 0; i < 6; i++) raw[i] = shot(&f[i], gain, 1, (struct hand){ 1.2 * i, -0.7 * i, 0 }, STILL_GRAINS); every = false;
   photograph(0, NULL); places(where); struct isp_merged *m = merge_of(6, &first); assert(m != NULL && m->frames == 6); photograph(first, m); places(what);
   printf("every pixel, %ux: measured %d%% of the reckoned, left of it %d%%; a field %d, was %d\n", gain, (int)(100 * m->noise), (int)(100 * m->mean), (int)(100 * what[0]), (int)(100 * where[0]));
-  assert(m->noise > 0.8f && m->noise < 1.25f && (first != 0 || what[0] < 0.75 * where[0])); isp_merged_free(m); for (unsigned i = 0; i < 6; i++) free(raw[i]);
+  assert(m->noise > 0.85f && m->noise < 1.15f && (first != 0 || what[0] < 0.4 * where[0])); isp_merged_free(m); for (unsigned i = 0; i < 6; i++) free(raw[i]);
  }
  /* what does not go together, or is alone: one frame's photograph */
  walker = -1000;
@@ -187,12 +189,15 @@ int main(void) {
  return 0;
 }
 """
-LIMITS = [(95, 112), (90, 65), (93, 108), (83, 85), (87, 66), (87, 68), (100, 100), (83, 86), (55, 46)]
+LIMITS = [(99, 100, 56), (106, 124, 20), (94, 100, 52), (91, 118, 29), (98, 128, 19), (95, 131, 18), (101, 102, 66), (91, 118, 29), (73, 121, 10)]
 # what the measure above has to notice: the header broken on purpose
 BROKEN = [
     ("not laid over each other", "\tif (which == 0) {\n\t\treturn;\n\t}\n", "\tif (m->frames != 0) {\n\t\tmemset(places, 0, sizeof(*places) * (size_t)m->tiles_w * m->tiles_h);\n\t\treturn;\n\t}\n"),
     ("averaged whatever moves", "const float share = room / (apart[j][i] * apart[j][i] + room);", "const float share = room > 0 ? 0.95f : 1;"),
-    ("the noise as reckoned", "\tm.noise = merge_measured(&m);\n", "\t(void)merge_measured;\n"),
+    ("the noise as reckoned", "\tm.grain = merge_measured(&m);\n", "\t(void)merge_measured;\n\tm.grain = m.frame[0].grain;\n"),
+    ("what is left not held against the noise", "real = i + j == 0 ? 1 : merge_real(over[j][i], (float)(i + j) / 14);", "real = 1;"),
+    ("the colours held against it one by one", "over[j][i] += 0.25f * whole[j][i]", "over[j][i] = whole[j][i]"),
+    ("the darkest group alone measured", "for (int g = 0; g < GROUPS; g++) {", "for (int g = 0; g < 1; g++) {"),
     ("frames of three times the light merged", "times > MERGE_LIGHT || times * MERGE_LIGHT < 1", "false"),
     ("the newest, however blurred", "best = i;", "(void)i;"),
     ("what the others saw well taken from the darker one", "full = v < 0 ? 0 : v > 1 ? 1 : v;", "full = v < 9 ? 1 : 0;"),
@@ -206,8 +211,8 @@ if __name__ == "__main__":
         for name, text in still['FAKES'].items():
             (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
             (tmp / "fake" / name).write_text(text)
-        for i, (y, c) in enumerate(LIMITS):
-            TEST = TEST.replace(f"LIMIT_{i}", f"{y}, {c}")
+        for i, (y, c, field) in enumerate(LIMITS):
+            TEST = TEST.replace(f"LIMIT_{i}", f"{y}, {c}, {field}")
         (tmp / "t.c").write_text(TEST)
         flags = ["-std=gnu11", "-O2", "-fno-math-errno", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-I", str(tmp / "fake")]
         CAMERA = ROOT / "userspace/camera27"

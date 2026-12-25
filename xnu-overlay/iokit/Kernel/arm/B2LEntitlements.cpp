@@ -22,6 +22,7 @@ public:
     void *der;
     size_t der_len;
     bool platform;
+    uint8_t fence;          /* b2l_fence_rules.h: which fence its program is in */
     uint8_t cdhash[20],cdhash_type;
     char *identity;
     size_t identity_len;
@@ -31,7 +32,7 @@ public:
 OSDefineMetaClassAndStructors(B2LMetadataEntitlements, OSObject);
 bool B2LMetadataEntitlements::init(void)
 {
-    dict=nullptr;xml=nullptr;xml_len=0;der=nullptr;der_len=0;platform=false;identity=nullptr;identity_len=0;
+    dict=nullptr;xml=nullptr;xml_len=0;der=nullptr;der_len=0;platform=false;fence=0;identity=nullptr;identity_len=0;
     memset(cdhash,0,sizeof(cdhash));cdhash_type=0;
     return OSObject::init();
 }
@@ -178,6 +179,12 @@ bool b2l_ent_copy_der(const void*p,void**out,size_t*length)
 void b2l_ent_retain(void*p){if(p)((OSObject*)p)->retain();}
 void b2l_ent_release(void*p){if(p)((OSObject*)p)->release();}
 bool b2l_ent_platform(const void*p){auto e=ent(p);return e&&e->platform;}
+/* Set once, while the label is still unpublished; read for every file any program opens. */
+void b2l_ent_set_fence(void*p,uint8_t fence){auto e=ent(p);if(e)e->fence=fence;}
+uint8_t b2l_ent_fence(const void*p){auto e=ent(p);return e?e->fence:0;}
+/* A driver's client by its class' name, which lives as long as the kernel. */
+const char*b2l_object_class(const void*p)
+{auto o=(const OSObject*)p;auto m=o?o->getMetaClass():nullptr;auto n=m?m->getClassName():nullptr;return n?n:"?";}
 bool b2l_ent_bool(const void*p,const char*n){auto e=ent(p);return e&&n&&e->dict->getObject(n)==kOSBooleanTrue;}
 bool b2l_ent_string(const void*p,const char*n,const char*v)
 {

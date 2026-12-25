@@ -310,9 +310,29 @@ const char b2l_ipa_setting[]="";
 #else
 #define B2L_HAS_MESA_PAYLOAD 0
 #endif
+/* Round 154: before launchd, and so before any key, numbers from the chip's own generator (b2l_random_seed.h). */
+static uint64_t b2l_trng_call(uint64_t what,uint32_t halves[2])
+{
+    register uint64_t x0 __asm__("x0")=0x82001012;
+    register uint64_t x1 __asm__("x1")=what;
+    register uint64_t x2 __asm__("x2")=0;
+    register uint64_t x3 __asm__("x3")=0;
+    __asm__ volatile("smc #0":"+r"(x0),"+r"(x1),"+r"(x2),"+r"(x3)::
+        "x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","memory");
+    halves[0]=(uint32_t)x2;halves[1]=(uint32_t)x3;
+    /* its answer has 32 bits: "no such call" is -1 in either width */
+    return (uint32_t)x0;
+}
+#define B2L_TRNG_CALL(what,halves) b2l_trng_call(what,halves)
+#define B2L_TRNG_REST(us) delay(us)
+#define B2L_TRNG_COUNTER() mach_absolute_time()
+#include "b2l_random_seed.h"
+static bool b2l_trng_wanted(void)
+{uint32_t asked=1;PE_parse_boot_argn("b2l_trng",&asked,sizeof(asked));return asked!=0;}
 #if !B2L_SEED_APPS
 static void b2l_userspace_before_init(void)
 {
+    b2l_random_seed(b2l_trng_wanted());
 #if B2L_HAS_GPU_UI_PAYLOAD
     b2l_gpu_ui_publish(vfs_context_current());
 #endif
@@ -325,6 +345,7 @@ static void b2l_userspace_before_init(void)
 #include "b2l_profile_cache.h"
 static void b2l_userspace_before_init(void)
 {
+    b2l_random_seed(b2l_trng_wanted());
 #if B2L_HAS_GPU_UI_PAYLOAD
     b2l_gpu_ui_publish(vfs_context_current());
 #endif

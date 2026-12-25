@@ -234,7 +234,7 @@ static void device_writes(struct bus *b, uint8_t byte)
 		CHECK(b->first[0] == 0 && (b->first[1] == 0x63 ? byte == 1 || byte == 2 : b->first[1] == 0x61 && (byte == 1 || byte == 0x10)), "the iris's register %02x%02x gets %x", b->first[0], b->first[1], byte);
 		CHECK(now >= iris.busy_until, "the iris told while it moves"); CHECK(now - iris.since >= 26000000, "the iris told before it is ready");
 		if (b->first[1] == 0x63) iris.where = byte;
-		else if (byte == 0x10) { iris.looks++; iris.busy_until = now + 8000000; iris.hall = SCENE("iris-mute") ? 0 : !rail_is(B2L_CAM_RAIL_WIDE_LENS) ? 16 - iris.looks : (SCENE("iris-still") || iris.at != 1 ? 0x0a10u : 0x0522u) + iris.looks; }
+		else if (byte == 0x10) { iris.looks++; iris.busy_until = now + 8000000; iris.hall = SCENE("iris-mute") ? 0 : SCENE("iris-low") ? (iris.looks == 1 ? 82 : iris.at == 1 ? 978 : 0) : !rail_is(B2L_CAM_RAIL_WIDE_LENS) ? 16 - iris.looks : (SCENE("iris-still") || iris.at != 1 ? 0x0a10u : 0x0522u) + iris.looks; }
 		else { if (rail_is(B2L_CAM_RAIL_WIDE_LENS)) iris.at = iris.where; iris.moves++; iris.busy_until = now + 15000000; }
 	} else if (d->kind == 2 && n == 1) {
 		const uint8_t reg = b->first[0];
@@ -820,7 +820,7 @@ int main(int argc, char **argv)
 	if (SCENE("buck-half")) { pb02[0x0d] = 0x55; }          /* off in the end: 0x15 */
 	if (SCENE("buck-other")) { pb02[0x0d] = 0xd5; remember(); }
 	if (SCENE("black")) arg("b2l_camera_black", 80);
-	if (SCENE("iris-off")) arg("b2l_camera_iris", 0); else if (!SCENE("iris-test") && !SCENE("iris-still") && !SCENE("iris-mute") && !SCENE("iris-dead")) arg("b2l_camera_iris", 2);
+	if (SCENE("iris-off")) arg("b2l_camera_iris", 0); else if (!SCENE("iris-test") && !SCENE("iris-low") && !SCENE("iris-still") && !SCENE("iris-mute") && !SCENE("iris-dead")) arg("b2l_camera_iris", 2);
 
 	b2l_camera_init();
 	CHECK(nblocks == 0 && behind_the_domain == 0, "hardware or memory at the start");
@@ -979,12 +979,13 @@ int main(int argc, char **argv)
 		/* the monitor does not open the domain, and it does not go off: it is on, and nobody may read in it */
 		for (unsigned i = 0; i < 3; i++) CHECK(look(120) == EIO, "a camera behind a domain nobody opened");
 		CHECK(behind_the_domain == 0 && monitor_calls == 1 && all_off() && said("neither works nor goes off"), "the closed domain touched");
-	} else if (SCENE("iris-test") || SCENE("iris-still") || SCENE("iris-mute") || SCENE("iris-dead")) {
+	} else if (SCENE("iris-test") || SCENE("iris-low") || SCENE("iris-still") || SCENE("iris-mute") || SCENE("iris-dead")) {
 		/* round 152: 50 seconds after the start the iris opens, closes and opens, each time to be seen; nothing of it stays on, and no sensor was */
 		const uint64_t from = now; idle(5000); bases_stay();
 		CHECK(iris.moves == (SCENE("iris-dead") ? 0u : 3u) && iris.at == (SCENE("iris-dead") ? 0 : 2) && now - from >= 5000000000ull, "%u moves", iris.moves); as_before("after the iris's test");
 		CHECK(nhistory == 0 && behind_the_domain == 0, "more than the iris was touched");
-		CHECK(said("its sensor says 2577 as found, 2578 at f/1.5, 1317 at f/2.4, 2580 at f/1.5 again: it opens and closes\n") == SCENE("iris-test") && said("IT DOES NOT MOVE, and is not used\n") == SCENE("iris-still") &&
+		CHECK(said("its sensor says 2577 as found, 2578 at f/1.5, 1317 at f/2.4, 2580 at f/1.5 again: it opens and closes\n") == SCENE("iris-test") &&
+		    said("its sensor says 82 as found, 0 at f/1.5, 978 at f/2.4, 0 at f/1.5 again: it opens and closes\n") == SCENE("iris-low") && said("IT DOES NOT MOVE, and is not used\n") == SCENE("iris-still") &&
 		    said("told to move, not seen\n") == SCENE("iris-mute") && said("no answer (status 00), 0 moves of 3") == SCENE("iris-dead"), "what the test says");
 		idle(20000); CHECK(iris.moves == (SCENE("iris-dead") ? 0u : 3u), "tested again");
 		CHECK(look(120) == 0, "the camera after it"); frame_seen = 0; for (unsigned i = 0; i < 6; i++) whole_frame(1, 1);

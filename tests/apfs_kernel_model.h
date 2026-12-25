@@ -276,7 +276,8 @@ typedef int errno_t;
 #define vfs_setfsprivate(mp, p) ((mp)->fs = (p))
 #define vfs_setlocklocal(mp) ((void)0)
 #define vfs_setextendedsecurity(mp) ((void)0)
-#define vfs_getnewfsid(mp) ((void)0)
+#define vnode_specrdev(vp) ((void)(vp), 0x0e000002)
+#define vfs_typenum(mp) ((void)(mp), 0x61706673)
 #define vfs_statfs(mp) (&(mp)->st)
 #define vfs_init_io_attributes(d, mp) 0
 #define vnode_fsnode(vp) ((vp)->node)
@@ -939,6 +940,8 @@ typedef struct {
 	unsigned fsr_flags, reserved;
 	int64_t fsr_offset, fsr_length;
 } fspecread_t;
+struct fsioc_cas_bsdflags { uint32_t expected_flags, new_flags, actual_flags; };
+#define FSIOC_CAS_BSDFLAGS _IOWR('A', 20, struct fsioc_cas_bsdflags)
 #define SPOTLIGHT_IOC_GET_MOUNT_TIME 0x40047802u
 #define SPOTLIGHT_IOC_GET_LAST_MTIME 0x40047803u
 #define PE_parse_boot_argn(n, p, s) ((void)(p), 0)

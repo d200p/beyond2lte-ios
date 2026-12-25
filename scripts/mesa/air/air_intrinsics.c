@@ -912,6 +912,46 @@ fc_defined_op(struct air_ctx *c, const struct air_inst *in)
 
 /* -- a result through a pointer ------------------------------------------ */
 
+/* S10 port, round 154: air.pack.unorm.rgb10a2.v4f{16,32} and air.unpack.unorm.rgb10a2 the other way, four numbers from 0 to 1 in one
+ * word: ten bits each and two for the last, component 0 lowest. The layout is AGXCompilerCore's row {10, 10, 10, 2}, {0, 10, 20, 30},
+ * and the steps are the 565 one's (math_op, above): widened to 32 bits first, held between 0 and 1, rounded to the nearest even.
+ * VideoToolbox's scaler (VTMTSComputeFunction and its kin) has them for the pictures of ten bits a colour in one word; the
+ * function was refused whole when such a picture was one of its two.
+ */
+static bool
+rgb10a2_op(struct air_ctx *c, const struct air_inst *in, bool pack)
+{
+   static const unsigned width[4] = { 10, 10, 10, 2 }, shift[4] = { 0, 10, 20, 30 };
+   nir_def *v = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
+   if (!v || v->num_components != (pack ? 4 : 1))
+      return air_error(c, "intrinsic: rgb10a2 of %u components", v ? v->num_components : 0);
+   const bool was_exact = c->b.exact;
+   c->b.exact = true;
+   nir_def *r;
+   if (pack) {
+      r = nir_imm_int(&c->b, 0);
+      for (unsigned k = 0; k < 4; k++) {
+         nir_def *x = nir_channel(&c->b, v, k);
+         if (x->bit_size != 32)
+            x = nir_f2f32(&c->b, x);
+         x = nir_fmul_imm(&c->b, nir_fsat(&c->b, x), (double)((1u << width[k]) - 1));
+         r = nir_ior(&c->b, r, nir_ishl_imm(&c->b, nir_f2u32(&c->b, nir_fround_even(&c->b, x)), shift[k]));
+      }
+   } else {
+      nir_def *part[4];
+      for (unsigned k = 0; k < 4; k++) {
+         nir_def *x = nir_iand_imm(&c->b, nir_ushr_imm(&c->b, v, shift[k]), (1u << width[k]) - 1);
+         part[k] = nir_fdiv(&c->b, nir_u2f32(&c->b, x), nir_imm_float(&c->b, (float)((1u << width[k]) - 1)));
+      }
+      r = nir_vec(&c->b, part, 4);
+      if (air_nir_bit_size(c, in->base.type) == 16)
+         r = nir_f2f16(&c->b, r);
+   }
+   c->b.exact = was_exact;
+   air_set(c, &in->base, air_val_ssa(c, r));
+   return true;
+}
+
 /* S10 port (round 142): air.sincos.<type>(x, ptr) and air.fast_sincos: Metal's
  * sincos(x, cosval), the sine returned and the cosine written where the second
  * argument points. Before math_op for the reason fc_defined_op is: one argument
@@ -2784,9 +2824,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
     *
     * air.pack.unorm.rgb565 is translated above, off AGXCompilerCore's lowering.
     * The same reading gave the whole of that binary's `formats` table, so the
-    * field layout of air.pack.{s,u}norm.rgb10a2, air.pack.unorm.rgb10 and the
+    * field layout of air.pack.snorm.rgb10a2, air.pack.unorm.rgb10 and the
     * 4444/1555/5551 rows the driver's own blit shaders use is known too -- but
-    * no module of either corpus calls one. The rest take a different path in
+    * no module of either corpus calls one (unorm.rgb10a2: rgb10a2_op). The rest take a different path in
     * that binary and it has not been read: the {s,u}norm NxM family that
     * initializePackUnpackMap builds out of its own component-count and width
     * tables (air.pack.unorm4x8.v4f32 and its relatives) goes to buildPackNorm,
@@ -2802,6 +2842,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
     * half vector is widened first, exactly). VideoToolbox's scaler
     * (VTMTSComputeFunction, the live wallpaper's) writes its pixels so.
     */
+   if ((!strcmp(op, "pack") || !strcmp(op, "unpack")) && n.num >= 3 && !strcmp(n.part[1], "unorm") &&
+       !strcmp(n.part[2], "rgb10a2"))
+      return rgb10a2_op(c, in, op[0] == 'p');
    if ((!strcmp(op, "pack") || !strcmp(op, "unpack")) && n.num >= 2) {
       const char *f = n.part[1];
       const bool un = !strcmp(f, "unorm4x8") || !strcmp(f, "unorm2x16");
@@ -2833,8 +2876,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    }
 
    if (!strcmp(op, "pack"))
-      return air_error(c, "intrinsic: %s -- of Apple's pack family only "
-                          "unorm.rgb565 is translated, because only it occurs; "
+      return air_error(c, "intrinsic: %s -- of Apple's pack family the norms of 8 and 16 "
+                          "bits, unorm.rgb565 and unorm.rgb10a2 are translated; "
                           "the rest are unread lowerings, not undecided ones", name);
 
    return air_error(c, "intrinsic: %s", name);

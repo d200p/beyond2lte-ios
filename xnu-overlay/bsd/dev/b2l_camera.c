@@ -1324,21 +1324,21 @@ iris_wait(uint8_t *status, int *answer)
 	return *answer == BUS_OK;
 }
 
-/* where the blades are, by the sensor beside them; 0: it does not say */
-static uint32_t
+/* where the blades are, by the sensor beside them, 0 to 1023; -1: it does not say. (Open it says 0 on the phone, boot 164.) */
+static int32_t
 iris_hall(void)
 {
 	uint8_t busy = 1, low = 0, high = 0;
 
 	if (!iris_put(B2L_CAM_IRIS_GO, B2L_CAM_IRIS_LOOK)) {
-		return 0;
+		return -1;
 	}
 	for (unsigned tries = 0; tries < 8 && busy != 0; tries++) {
 		if (!pause_us(5000) || iris_get(B2L_CAM_IRIS_GO, &busy) != BUS_OK) {
-			return 0;
+			return -1;
 		}
 	}
-	return busy == 0 && iris_get(B2L_CAM_IRIS_HALL, &low) == BUS_OK && iris_get(B2L_CAM_IRIS_HALL + 1, &high) == BUS_OK ? (uint32_t)(high << 8 | low) : 0;
+	return busy == 0 && iris_get(B2L_CAM_IRIS_HALL, &low) == BUS_OK && iris_get(B2L_CAM_IRIS_HALL + 1, &high) == BUS_OK ? high << 8 | low : -1;
 }
 
 /*
@@ -1351,7 +1351,7 @@ iris_test(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 {
 	static const uint32_t to[3] = { B2L_CAM_F15, B2L_CAM_F24, B2L_CAM_F15 };
 	static uint32_t tries;
-	uint32_t found = 0, at[3] = { 0, 0, 0 };
+	int32_t found = -1, at[3] = { -1, -1, -1 };
 	uint8_t supply = 0, status = 0;
 	int answer = BUS_HELD;
 	unsigned moves = 0;
@@ -1392,9 +1392,9 @@ iris_test(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 			at[moves++] = iris_hall();
 		}
 	}
-	const uint32_t open = at[0] > at[2] ? at[0] - at[2] : at[2] - at[0], apart = at[0] > at[1] ? at[0] - at[1] : at[1] - at[0];
-	const bool told = moves == 3 && at[0] != 0 && at[1] != 0 && at[2] != 0;
-	const bool still = told && (apart < B2L_CAM_IRIS_HALL_LEAST || open >= apart);
+	const int32_t open = at[0] > at[2] ? at[0] - at[2] : at[2] - at[0], apart = at[0] > at[1] ? at[0] - at[1] : at[1] - at[0];
+	const bool told = moves == 3 && at[0] >= 0 && at[1] >= 0 && at[2] >= 0 && (found > 0 || (at[0] | at[1] | at[2]) != 0);    /* (all 0: it is mute) */
+	const bool still = told && (apart < (int32_t)B2L_CAM_IRIS_HALL_LEAST || open >= apart);
 
 	iris_down();
 	(void)rail_off(B2L_CAM_RAIL_WIDE_LENS);
@@ -1402,7 +1402,7 @@ iris_test(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 	iris_seen = moves == 3;
 	iris_wanted = moves == 3 && !still;
 	iris_last = B2L_CAM_F15;
-	say("the iris's test: its processor %s (status %02x), %u moves of 3; its sensor says %u as found, %u at f/1.5, %u at f/2.4, %u at f/1.5 again: %s%s\n",
+	say("the iris's test: its processor %s (status %02x), %u moves of 3; its sensor says %d as found, %d at f/1.5, %d at f/2.4, %d at f/1.5 again: %s%s\n",
 	    bus_said(answer), status, moves, found, at[0], at[1], at[2], moves < 3 ? "IT CANNOT BE USED" : still ? "IT DOES NOT MOVE, and is not used" :
 	    told ? "it opens and closes" : "told to move, not seen", cam.rails_mine == 0 ? "" : "; A SUPPLY MAY BE LEFT ON");
 	bzero(&cam, sizeof(cam));

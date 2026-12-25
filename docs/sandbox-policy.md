@@ -31,6 +31,35 @@ No MAC privilege-check hook is installed. An existing restricting policy still w
 
 The op 0x43 pointer pair is snapshotted before output writes, including overlapping input/output locations. Copyout follows ordinary partial-write semantics: a later output fault may occur after the first zero has been written. No process names, IDs or output data are logged. Atomic first-use logging is bounded to 129 operation lines and 65 privilege lines per boot, plus initialization status.
 
+## The fence (round 154)
+
+Until build 147 an app the phone's owner installed could read everything the user `mobile` can: photographs, messages, contacts,
+Safari's history and cookies, the other apps' folders; and open the camera's and the microphones' devices, which are 0666 because
+the services that use them are not root. `b2l_fence_rules.h` (the rules, no kernel call) and `b2l_sandbox_fence.h` (the hooks)
+close that. Boot-arg `b2l_fence`: 0 off, 1 everything is only written in the log, 2, without it, the fence.
+
+- **Who is inside.** A program of `/private/var/containers/Bundle/Application`, where installd puts them, and any program under a folder
+  apps write in. `b2l_amfi.c` marks its credential at the exec, so a thread or a child of it has the mark too.
+- **Its own folder** is the one launchd was told for it (`SandboxContainer`, from RunningBoard), else its `HOME`, read before its own
+  code runs, and only if it is a container's. It reads and writes there, except the label containermanagerd knows it by.
+- **The rest of `/private/var`**: nothing is written. What iOS reads inside every app is read (global preferences, fonts, time zones,
+  MobileGestalt's cache, our compiled shaders); the rest of `/private/var/mobile`, the keychain's folder, the logs, others' temporary files are not.
+  A place that is on neither list is let through and written in the log.
+- **What the system hands to it** by a sandbox extension (a picture picked, its group's folder, a document) opens, for reading only when
+  the extension's class says read. It hands on to others only what it may touch itself.
+- **Devices**: null, random, the terminal. Not the camera, the microphones, the satellites, the disks.
+- **Programs**: it starts none, signals none but itself, reads no other one's memory or arguments.
+- **Services that ask** (`sandbox_check`, also launchd for a service's name) hear the same about files, and that it may not change
+  another program's settings; "is it sandboxed" is answered yes.
+
+What it does not do yet, in the log for now (`B2L FENCE: an app, calls ...`, `opens ...`): the services an app calls and the drivers it
+opens are not chosen; each service still decides by itself whom it answers. The network is not looked at. iOS's own programs
+are outside; WebKit's pages (`com.apple.WebKit.WebContent`) are watched, to learn what a fence round them must let through. And the
+storage is not encrypted: all this holds while iOS runs, not for who reads the disk by a cable.
+
+`tests/test_fence.py` tries the rules and every hook against a pretended kernel: both ends of a move, hard links and clones, `..`,
+a file without a name, a rewritten `HOME`, extensions, a full table, no memory, and that the log names nothing personal.
+
 ## Verification
 
 ```sh

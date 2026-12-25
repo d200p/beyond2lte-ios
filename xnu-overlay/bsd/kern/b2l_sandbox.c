@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Built-in development policy for the explicitly unsigned B2L port.
  * This registers the name queried by libsystem_sandbox; it does not implement
- * production profile enforcement. Container paths are reported, not enforced
+ * production profile enforcement. Round 154: the apps the owner installs are
+ * kept from the owner's files (b2l_sandbox_fence.h). Container paths are reported, not enforced
  * (b2l_sandbox_container.h, b2l_sandbox_identity.h). Private development
  * extension capabilities have separate bounded lifetime bookkeeping. */
 #if defined(ARM64_BOARD_CONFIG_B2L) && CONFIG_MACF
+struct componentname; struct vnode_attr;    /* mac_policy.h only names them, inside its prototypes */
 #include <sys/types.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -28,7 +30,12 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/vnode.h>
+#include <sys/fcntl.h>
+#include <sys/file.h>
+#include <sys/namei.h>
+#include <mach/mach_types.h>
 #include "b2l_amfi.h"
+#include "b2l_fence_rules.h"
 
 void b2l_sandbox_register(void);
 
@@ -45,6 +52,8 @@ b2l_sandbox_development_enabled(void)
     return b2l_arm64e_compat_enabled() && !cs_process_global_enforcement();
 }
 
+static bool b2l_fence_may_hand_on(proc_t process, const char *path, bool write);
+#define B2L_EXT_MAY_ISSUE(process, path, write) b2l_fence_may_hand_on(process, path, write)
 #include "b2l_sandbox_extensions.h"
 static LCK_GRP_DECLARE(b2l_sandbox_container_group, "b2l_sandbox_container");
 static LCK_SPIN_DECLARE(b2l_sandbox_container_lock, &b2l_sandbox_container_group);
@@ -60,6 +69,7 @@ static _Atomic uint32_t b2l_sandbox_container_traces;
 #define B2L_PROC_ARGSLEN(p) ((size_t)(p)->p_argslen)
 #define B2L_PROC_USER_STACK(p) ((p)->user_stack)
 #include "b2l_sandbox_identity.h"
+#include "b2l_sandbox_fence.h"
 #include "b2l_sandbox_priv.h"
 #include "b2l_mach_filter.h"
 
@@ -164,6 +174,7 @@ b2l_sandbox_launch(proc_t process, pid_t parent __unused, pid_t responsible __un
 {
     if (!b2l_sandbox_development_enabled() || process == NULL) return 0;
     b2l_sandbox_container_record(proc_uniqueid(process), attr, length);
+    b2l_fence_launched(process, attr != NULL);
     if (attr != NULL) {
         const char *path;
         size_t len = b2l_sandbox_spawn_container(attr, length, &path);
@@ -243,6 +254,7 @@ static void
 b2l_sandbox_process_exit(proc_t process)
 {
     b2l_sandbox_container_forget(proc_uniqueid(process));
+    b2l_fence_forget(proc_uniqueid(process));
     /* launchd's own one: the Metal tests start children of the same name (userspace/b2l-gpu.c) */
     if (proc_ppid(process) == 1 && strncmp(proc_best_name(process), "backboardd", sizeof("backboardd")) == 0) {
         b2l_backlight_backboardd_ended(b2l_sandbox_seconds_lived(process));
@@ -256,6 +268,37 @@ static const struct mac_policy_ops b2l_sandbox_ops = {
     .mpo_priv_grant = b2l_sandbox_priv_grant,
     .mpo_proc_notify_exit = b2l_sandbox_process_exit,
     .mpo_proc_check_launch_constraints = b2l_sandbox_launch,
+    /* the fence */
+    .mpo_vnode_check_open = b2l_fence_open,
+    .mpo_vnode_check_access = b2l_fence_access,
+    .mpo_vnode_check_create = b2l_fence_create,
+    .mpo_vnode_check_unlink = b2l_fence_unlink,
+    .mpo_vnode_check_rename = b2l_fence_rename,
+    .mpo_vnode_check_link = b2l_fence_link,
+    .mpo_vnode_check_clone = b2l_fence_clone,
+    .mpo_vnode_check_exchangedata = b2l_fence_exchange,
+    .mpo_vnode_check_truncate = b2l_fence_truncate,
+    .mpo_vnode_check_setattrlist = b2l_fence_setattrlist,
+    .mpo_vnode_check_setmode = b2l_fence_setmode,
+    .mpo_vnode_check_setflags = b2l_fence_setflags,
+    .mpo_vnode_check_setowner = b2l_fence_setowner,
+    .mpo_vnode_check_setutimes = b2l_fence_setutimes,
+    .mpo_vnode_check_setacl = b2l_fence_setacl,
+    .mpo_vnode_check_setextattr = b2l_fence_setextattr,
+    .mpo_vnode_check_deleteextattr = b2l_fence_deleteextattr,
+    .mpo_vnode_check_getextattr = b2l_fence_getextattr,
+    .mpo_vnode_check_fsgetpath = b2l_fence_fsgetpath,
+    .mpo_vnode_check_searchfs = b2l_fence_searchfs,
+    .mpo_vnode_check_uipc_bind = b2l_fence_bind,
+    .mpo_vnode_check_uipc_connect = b2l_fence_connect,
+    .mpo_vnode_check_exec = b2l_fence_exec,
+    .mpo_proc_check_fork = b2l_fence_fork,
+    .mpo_proc_check_signal = b2l_fence_signal,
+    .mpo_proc_check_get_task_with_flavor = b2l_fence_task,
+    .mpo_proc_check_debug = b2l_fence_debug,
+    .mpo_proc_check_proc_info = b2l_fence_proc_info,
+    .mpo_system_check_sysctlbyname = b2l_fence_sysctl,
+    .mpo_iokit_check_open = b2l_fence_driver,
 };
 
 static struct mac_policy_conf b2l_sandbox_conf = {

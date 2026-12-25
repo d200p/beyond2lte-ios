@@ -164,6 +164,7 @@ The step goes after the sensor hub's and before the image is padded.
 | `b2l_camera_iris=` | the wide lens's two apertures: 1 used, and tried 50 s after the start (by itself), 2 without that test, 0 left alone |
 | `cam_hdr=0` | no darker frame for what is white in a photograph |
 | `cam_stage=0` | a frame's pictures drawn by the thread that reads the next one, as before round 152 |
+| `cam_pool=N` | the threads that draw the viewfinder's pieces: 7 by itself, 0 dispatch's, as before round 154 |
 | `b2l_camera_bayer=` | the order of the colours: 0 RGGB, 1 GRBG (by itself), 2 GBRG, 3 BGGR |
 | `b2l_camera_black=` | the black level, 64 by itself |
 | `b2l_cam_ios=0` | as before: neither camera nor flashlight for iOS |
@@ -523,3 +524,27 @@ What of iOS's own processing can come: Deep Fusion, night mode and the portraits
 machine code for a processor this phone does not have; Samsung's own takes only what Samsung's closed tools made. What
 is in RawCamera with its weights in the clear (a U-Net for the sensor's mosaic, 20 MB) could run on the GPU: about 2,400
 billion multiplications for 12 megapixels, 400 in its quarter version, so seconds for each photograph. Not tried.
+
+## Round 154: the first minute, and the noise as it is (boot 164)
+
+Boot 164 was the first with photographs of every pixel. The owner's words: much noise, burnt lights, no details, and a viewfinder that
+goes by jerks for the first minute. Nothing of this has run on the phone yet.
+
+- **The first minute.** 718 of the first 917 frames were late, 35 ms each where later they took 15. The threads that read and draw
+  were born at priority 31, the pieces they hand out were held at 37 by iOS, which lets no daemon higher, and the interface runs at 47: with
+  all eight cores busy after the start, they waited. They ask for 47 by itself now, as CoreMedia's own capture threads do, and the pieces go to seven
+  threads of ours (`camera_pool.h`). Photographs stay at 37. `cam_pool=0`: the pieces to dispatch, as before.
+- **What a frame costs.** The 15 ms in the log are of the clock, on eight cores: about 108 ms of processor, 75 to draw, 16 to turn, 5 to read, 5
+  for the statistics, or 3.3 cores at 30 frames. (An iPhone has a block for it.) The step of the colours works in whole numbers now, eight cells
+  at a time, 32 instructions a cell for 61: a quarter off the picture. Drawing it on the GPU would take most of the rest away; not begun.
+- **The noise was thought four times too large.** One number was measured for all levels, never below a quarter of what was reckoned, and all
+  four photographs were at that quarter: what was calmed as noise was the picture. It is measured level by level now (`merge_measured()`), in
+  the quickest cosines of the tiles where nothing moved.
+- **Every pixel in the dark too.** Above twelve times the gain a photograph was of one pixel for four. Now it never is.
+- **Around lights.** Colours were made of sums of levels, and beside a lamp those are all the lamp's: pink and green dots. They are made of the
+  levels' roots. In a room at night, where what is white is a lamp, the darker frame has an eighth of the light, not a quarter.
+
+On scenes made of the owner's photographs, the error against the truth goes from 905 to 646 (a lamp in the dark), 1561 to 787 (a dark room), 2465 to
+1066 (the telephoto in the dark), 861 to 473 (by day); the noise alone from 392 to 134 by the lamp. Fine detail kept in the dark: 54 to 64 %, for 10 to 35.
+
+To read: `the viewfinder's pieces: 7 threads of ours, at 47`, and at the end of a stream how many frames were late.

@@ -23,8 +23,14 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "camera_pool.h"
 
-#define WHOLE_GAIN      12              /* with more gain than this there is no light for smaller pixels: the old way */
+/*
+ * With more gain than this: the old way. (Round 154: it was 12, and every photograph of a room at night was of one pixel for four, with
+ * at most a third of the fine detail. Six frames of all the pixels have the same light in them; what their noise hides is less than
+ * what the larger pixels never see. The sensors go to 16.)
+ */
+#define WHOLE_GAIN      64
 #define WHOLE_ACROSS    16
 #define WHOLE_DOWN      12
 #define WHOLE_WAITING   2               /* photographs whose frames are kept, besides the one being made */
@@ -237,6 +243,7 @@ photos_thread(void *photos)
 	struct photos *q = photos;
 
 	pthread_setname_np("hakios-camera-photographs");
+	camera_thread_place(CAMERA_PHOTOGRAPH_PLACE);
 	pthread_mutex_lock(&q->lock);
 	for (;;) {
 		struct photo *p;

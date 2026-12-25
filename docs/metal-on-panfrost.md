@@ -2260,3 +2260,18 @@ A photograph or a film in YCbCr is two planes in one IOSurface. Read as one RGB 
 WROTE into that texture (VideoToolbox's scaler does, for Photos) wrote into the copy alone: the surface stayed empty, and empty is
 green. It is written back now as the two planes, 8 or 10 bit, video or full range; and what is drawn into a plane by itself makes the
 copies of the RGB view anew. Not proven on the phone yet: the photographs that opened green are the test.
+
+## Round 154 (boot 164): a function's constants, all of them
+
+In boot 164 Photos still showed green pictures. The cause is not where rounds 149 and 153 looked: VideoToolbox gives one function
+of its scaler 242 or 243 function constants at once, and `constants_of()` (`userspace/b2l-metal.c`) kept the first 96. Constant 105,
+`dstNeedsFloatToFixed`, was among those left out. The shader then wrote a colour between 0 and 1 where the surface holds whole
+numbers: everything below 1 becomes 0, which is green in YCbCr and black in RGB. The same scaler is behind the films that were green, and
+very likely behind wallpapers that stayed black.
+
+All of them are taken now, up to the 65,536 of each kind Metal allows; when there is no memory for them the function is refused, not
+made with some. `tests/test_function_constants.py` gives a function more than it had room for.
+
+Read name by name, the scaler's programs use two intrinsics the translator refused: `air.pack.unorm.rgb10a2` and its inverse, a pixel of ten
+bits a colour in one word. A scaling with such a picture on either side made no pipeline. They are there now (`rgb10a2_op()`,
+`tests/test_air_rgb10a2.py`), with the layout of Apple's own table. Nothing of this has been seen on the phone yet.

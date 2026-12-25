@@ -17,6 +17,7 @@
 #include <sys/uio.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
+#include <sys/random.h>
 #include "b2l_amfi.h"
 #include "b2l_data_volume.h"
 #include "b2l_root_fs.h"

@@ -281,7 +281,9 @@ b2l_ext_issue(proc_t process, user_addr_t argument)
         b2l_ext_issue_trace(process, class_name, a.type, a.flags, EINVAL);
         return EINVAL;
     }
-    bool writable = class_id != 1;
+    /* "...read-write", a container's, a group's; not "...read" nor "...readonly" */
+    const bool reads = strnstr(class_name, "read", sizeof(class_name)) != NULL;
+    bool writable = !reads || strnstr(class_name, "write", sizeof(class_name)) != NULL;
     path[0] = 0;
     if (a.type != B2L_EXT_GENERIC) error = copyinstr(a.resource, path, sizeof(path), &n);
     if (!error && a.type == B2L_EXT_FILE) {
@@ -290,6 +292,8 @@ b2l_ext_issue(proc_t process, user_addr_t argument)
          * resource limited to those classes. */
         if (!b2l_ext_canonical(path) &&
             !(b2l_ext_root_class(class_id) && !strcmp(path, "/"))) error = EINVAL;
+        /* Round 154: an app hands on only what it may touch itself (b2l_sandbox_fence.h). */
+        if (!error && !B2L_EXT_MAY_ISSUE(process, path, writable)) error = EPERM;
     } else if (!error && a.type != B2L_EXT_GENERIC && !b2l_ext_name(path)) error = EINVAL;
     if (error) {
         b2l_ext_issue_trace(process, class_name, a.type, a.flags, error);
@@ -458,6 +462,23 @@ b2l_ext_release(proc_t process, int operation, user_addr_t argument)
     }
     lck_spin_unlock(&b2l_ext_lock);
     return error;
+}
+
+/* Round 154: does OWNER hold an extension for PATH, or for a folder it lies in? One for "/" says a TCC answer, not a file. */
+static bool
+b2l_ext_reaches(uint64_t owner, const char *path, bool write)
+{
+    bool reaches = false;
+    lck_spin_lock(&b2l_ext_lock);
+    for (unsigned i = 0; i < B2L_EXT_HANDLES && !reaches; i++) {
+        const struct b2l_ext_handle_entry *h = &B2L_EXT_HANDLE_AT(i);
+        if (!h->used || !h->ready || h->owner != owner) continue;
+        const struct b2l_ext_token_entry *t = &B2L_EXT_TOKEN_AT(h->token_index);
+        reaches = t->used && t->serial == h->serial && t->type == B2L_EXT_FILE && (t->writable || !write) &&
+            b2l_fence_given(path, t->path);
+    }
+    lck_spin_unlock(&b2l_ext_lock);
+    return reaches;
 }
 
 static int

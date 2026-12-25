@@ -2183,38 +2183,68 @@ constant_bytes(id value)
 	return NULL;
 }
 
-#define MAX_CONSTANTS 96
+/* The room for one constant's name, with its zero. */
+#define CONSTANT_NAME 128
 
-/* The values of an MTLFunctionConstantValues, through Metal's own
+/*
+ * The values of an MTLFunctionConstantValues, through Metal's own
  * newIndexedConstantArray / newNamedConstantArray (the class has no public
- * getter; both are in the 23G90 cache). Names are copied into `names`. */
-static unsigned
-constants_of(id values, struct b2l_mtl_constant *out, char (*names)[64])
+ * getter; both are in the 23G90 cache), all of them, in memory the caller
+ * frees; the names, copied, are in the same piece after the values. False when
+ * there is no memory for them: the caller refuses the function then, because
+ * one made without some of its constants is another function.
+ *
+ * Round 154 (boot 164, the green pictures in Photos; boot 161, the green film):
+ * there was room for 96, and what was past them was left out without a word.
+ * VideoToolbox gives its scaler about 240, by index and in order. The first 96
+ * say that the destination is written as whole numbers; the 105th says that the
+ * colour, between 0 and 1, is to be multiplied for that first
+ * (dstNeedsFloatToFixed). Without it every colour became the whole number 0:
+ * Y, Cb and Cr zero, which is that green, and black in a BGRA surface.
+ */
+static bool
+constants_of(id values, struct b2l_mtl_constant **out, unsigned *out_count)
 {
+	*out = NULL;
+	*out_count = 0;
 	if (values == nil) {
-		return 0;
+		return true;
 	}
-	unsigned n = 0;
-	static const char *const arrays[] = { "newIndexedConstantArray", "newNamedConstantArray" };
+	static const char *const getters[] = { "newIndexedConstantArray", "newNamedConstantArray" };
+	id arrays[2] = { nil, nil };
+	unsigned long counts[2] = { 0, 0 };
 	for (unsigned a = 0; a < 2; a++) {
-		if (!responds(values, arrays[a])) {
-			if (first_time(S(arrays[a]))) {
+		if (!responds(values, getters[a])) {
+			if (first_time(S(getters[a]))) {
 				say("MTLFunctionConstantValues (%s) has no -%s: its constants are not read",
-				    class_getName(object_getClass(values)), arrays[a]);
+				    class_getName(object_getClass(values)), getters[a]);
 			}
 			continue;
 		}
-		id array = msg(values, arrays[a]);
-		unsigned long count = msg_u(array, "count");
+		arrays[a] = msg(values, getters[a]);
+		counts[a] = arrays[a] != nil ? msg_u(arrays[a], "count") : 0;
 		/* S10 port: boot 72's Core Animation shaders came out as with no
 		 * constants at all; say what each array held. */
 		static unsigned array_logs;
 		if (trace_wanted() && __atomic_fetch_add(&array_logs, 1, __ATOMIC_RELAXED) < 16) {
-			say("constant values %s: -%s gave %s with %lu", class_getName(object_getClass(values)), arrays[a],
-			    array != nil ? class_getName(object_getClass(array)) : "nil", count);
+			say("constant values %s: -%s gave %s with %lu", class_getName(object_getClass(values)), getters[a],
+			    arrays[a] != nil ? class_getName(object_getClass(arrays[a])) : "nil", counts[a]);
 		}
-		for (unsigned long i = 0; i < count && n < MAX_CONSTANTS; i++) {
-			id v = msg_at(array, i);
+	}
+	const unsigned long most = counts[0] + counts[1];
+	struct b2l_mtl_constant *constants = NULL;
+	char (*names)[CONSTANT_NAME] = NULL;
+	unsigned n = 0;
+	bool all = true;
+	if (most != 0) {
+		/* (Metal numbers constants with 16 bits: more than both arrays of that is no count) */
+		constants = most <= 2 * 65536ul ? calloc(1, most * sizeof(*constants) + counts[1] * sizeof(*names)) : NULL;
+		all = constants != NULL;
+		names = all ? (char (*)[CONSTANT_NAME])(void *)(constants + most) : NULL;
+	}
+	for (unsigned a = 0; a < 2; a++) {
+		for (unsigned long i = 0; all && i < counts[a]; i++) {
+			id v = msg_at(arrays[a], i);
 			unsigned long type = msg_u(v, "dataType");
 			unsigned long size = data_type_size(type);
 			const void *bytes = constant_bytes(v);
@@ -2224,8 +2254,7 @@ constants_of(id values, struct b2l_mtl_constant *out, char (*names)[64])
 				}
 				continue;
 			}
-			struct b2l_mtl_constant *c = &out[n];
-			memset(c, 0, sizeof(*c));
+			struct b2l_mtl_constant *c = &constants[n];
 			c->data_type = (uint32_t)type;
 			c->size = (uint32_t)(size < sizeof(c->bytes) ? size : sizeof(c->bytes));
 			memcpy(c->bytes, bytes, c->size);
@@ -2233,16 +2262,18 @@ constants_of(id values, struct b2l_mtl_constant *out, char (*names)[64])
 				c->index = (int32_t)msg_u(v, "index");
 			} else {
 				c->index = -1;
-				cstring(msg(v, "name"), names[n], sizeof(names[n]));
-				c->name = names[n];
+				cstring(msg(v, "name"), names[i], sizeof(names[i]));
+				c->name = names[i];
 			}
 			n++;
 		}
-		if (array != nil) {
-			objc_release(array);
+		if (arrays[a] != nil) {
+			objc_release(arrays[a]);
 		}
 	}
-	return n;
+	*out = constants;
+	*out_count = n;
+	return all;
 }
 
 static void
@@ -2278,9 +2309,13 @@ library_function(id self, id name, id values, id *error)
 		set_error(error, 5, "no such function");
 		return nil;
 	}
-	struct b2l_mtl_constant constants[MAX_CONSTANTS];
-	char (*names)[64] = calloc(MAX_CONSTANTS, 64);
-	unsigned count = names != NULL ? constants_of(values, constants, names) : 0;
+	struct b2l_mtl_constant *constants = NULL;
+	unsigned count = 0;
+	if (!constants_of(values, &constants, &count)) {
+		say("function %s: no memory for its constants", text);
+		set_error(error, 5, "no memory for the function's constants");
+		return nil;
+	}
 	char why[160] = "";
 	struct b2l_mtl_function *mf = mtl->function_new(s->ml, (uint32_t)index, constants, count, why, sizeof(why));
 	/* S10 port: every function made, with the constants it was given (the
@@ -2322,7 +2357,7 @@ library_function(id self, id name, id values, id *error)
 	} else if (strstr(why, "not this function") != NULL) {
 		trace("function %s (%u constants given): %s", text, count, why);
 	}
-	free(names);
+	free(constants);
 	struct function_state *f = mf != NULL ? calloc(1, sizeof(*f)) : NULL;
 	if (f == NULL) {
 		if (mf != NULL) {

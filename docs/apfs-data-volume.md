@@ -180,3 +180,15 @@ The system starts from APFS (25 December 2026, boot 163). Its log had four thing
   kept, and crossing one is announced after the commit.
 
 What a file system is asked and does not know is counted (`B2L MISS: fsctl`). Not here: snapshots (`fs_snapshot_list`).
+
+## Round 154: Files stood still on a tap (boot 164)
+
+Touching an `.ipa` in Files froze it. FileProvider's helper, ResolverService, ended each time Files asked it for the document, and Files asked again
+for ever. Two causes, both of this driver:
+
+- **The volume's device number was negative.** `vfs_getnewfsid()` puts the filesystem's type number in the top byte, and with ours `st_dev` came out
+  below nought, which the helper takes for a disk that cannot be. `f_fsid` is now the volume's own device number, as APFS and HFS have it.
+- **Three requests were refused**: `FSIOC_CAS_BSDFLAGS`, a file's flags changed only if they are still what the program read (FileProvider and
+  PosterBoard use it), and the two about counting what a directory holds, for which iOS's own "nobody counts here" is now the answer.
+
+`tests/test_apfs_rw.py marks`. What iOS still asks in vain is in the kernel's log as `B2L MISS: fsctl apfs`.

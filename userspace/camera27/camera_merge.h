@@ -13,12 +13,14 @@
  *   2. each colour's 8x8 sites (16x16 of the sensor, each tile half over the next) are compared with the others' as sums of
  *      cosines. Where a difference is no more than noise makes, the frames are averaged; where it is more, because something moved
  *      or was not laid right, the first frame's own is kept. That is decided for each cosine: a passer-by leaves no ghost;
+ *      What is left of each cosine is then held against the noise that is left in it, all four colours' together, and kept by as
+ *      much as it is more (round 154);
  *   3. how much noise is left is written down for each tile, and camera_still.h takes only that much off.
  *
  *   4. (round 152) where all of them are white, a frame taken for it with a quarter of the light, laid over them in the same way,
  *      says what is there: the sky over a street, a lamp in a room. The picture's white is then that much further up.
  *
- * How much noise there is, is reckoned (still_noise()) and then measured: by the quickest cosines of what two frames differ in.
+ * How much noise there is, is reckoned (still_grain()) and then measured, level by level: merge_measured().
  */
 #ifndef CAMERA_MERGE_H
 #define CAMERA_MERGE_H
@@ -26,7 +28,9 @@
 #define MERGE_LEVELS    4               /* cells, and halves of them each way */
 #define MERGE_SIDE      16              /* a tile of them that is laid over */
 #define MERGE_STEP      8               /* sites between the tiles that are merged */
-#define MERGE_TRUST     8.0f            /* a difference of so many times one frame's noise counts half */
+#define MERGE_TRUST     24.0f           /* a difference of so many times one frame's noise counts half */
+#define MERGE_CALM      2.0f            /* what is left and is so many times as much as noise alone would make is half kept ... */
+#define MERGE_QUICK     1.0f            /* ... and for the quickest cosines so much more */
 #define MERGE_LIGHT     1.6f            /* frames whose exposures are further apart are not merged */
 #define MERGE_PIECES    12              /* so many, or a piece for each 16 rows of tiles: the last ones are not to be waited for on one slow core */
 
@@ -67,7 +71,8 @@ struct merge {
 	int pieces;
 	int tiles_w, tiles_h;           /* of the finest level */
 	float sigma;                    /* the noise of a cell's four sites together, at the picture's mean */
-	float noise;                    /* the measured noise's square over the reckoned one's */
+	struct still_grain grain;       /* one frame's noise, as it was measured */
+	float noise;                    /* its square over the reckoned one's, at a middling level */
 	struct isp_merged *out;
 	uint16_t *memory;
 };
@@ -411,23 +416,40 @@ merge_mean(const float t[8][8])
 	return sum / 64;
 }
 
-/* one tile, `x`, `y` its first site: the first frame's, less what the others say was noise; the noise's square left over one's */
+/*
+ * How much of a cosine is the picture's and not the noise's, `over' being its square over what noise alone makes, the mean of the four
+ * colours': an edge or a grain of a wall is in all of them, and four say it more surely than one. With noise alone it is 1, give or
+ * take; the quicker a cosine goes up and down, the less of it is ever a picture's.
+ */
+static inline float
+merge_real(float over, float quick)
+{
+	const float room = MERGE_CALM * (1 + MERGE_QUICK * quick);
+
+	return over * over / (over * over + room * room);
+}
+
+/*
+ * One tile, `x`, `y` its first site: the first frame's, less what the others say was noise, and less what of the rest is no more than
+ * the noise that is still left. The noise's square left over one's.
+ */
 static float
 merge_tile(const struct merge *m, int x, int y, float tile[4][8][8])
 {
-	float other[4][8][8], off[4][8][8] = { 0 }, noise[4], kept = 1, left = 0;
+	float other[4][8][8], off[4][8][8] = { 0 }, share_sum[4][8][8] = { 0 }, share_squares[4][8][8] = { 0 }, noise[4], over[8][8] = { 0 }, left = 0;
+	const float part = 1 / (float)m->frames;
 
 	merge_take(&m->frame[0], x, y, tile);
 	for (int c = 0; c < 4; c++) {
-		noise[c] = m->noise * merge_noise(merge_mean(tile[c]), m->frame[0].grain);
+		noise[c] = merge_noise(merge_mean(tile[c]), m->grain);
 	}
 	for (unsigned z = 1; z < m->frames; z++) {
 		const struct merge_place p = merge_where(m, &m->frame[z], x, y);
-		float own = 0;
+		const float times = m->frame[z].times;
 
 		merge_take(&m->frame[z], x + 2 * p.x, y + 2 * p.y, other);
 		for (int c = 0; c < 4; c++) {
-			const float room = MERGE_TRUST * noise[c] * (0.5f + 0.5f * m->frame[z].times);
+			const float room = MERGE_TRUST * noise[c] * (0.5f + 0.5f * times);
 			float apart[8][8], in[8][8];
 
 			for (int j = 0; j < 8; j++) {
@@ -441,25 +463,42 @@ merge_tile(const struct merge *m, int x, int y, float tile[4][8][8])
 					const float share = room / (apart[j][i] * apart[j][i] + room);
 
 					off[c][j][i] += share * apart[j][i];
-					own += share;
+					share_sum[c][j][i] += share;
+					share_squares[c][j][i] += share * share * times;
 				}
 			}
 		}
-		own /= 256;
-		kept -= own / (float)m->frames;
-		left += own * own * m->frame[z].times;
 	}
+	/* what is left of the noise in each cosine is known; now what is left of the cosines over that */
 	for (int c = 0; c < 4; c++) {
-		float less[8][8];
+		float whole[8][8];
 
-		merge_back(off[c], less);
+		merge_apply(tile[c], whole);
 		for (int j = 0; j < 8; j++) {
 			for (int i = 0; i < 8; i++) {
-				tile[c][j][i] -= less[j][i] / (float)m->frames;
+				const float kept = 1 - share_sum[c][j][i] * part, still = kept * kept + share_squares[c][j][i] * part * part;
+
+				whole[j][i] -= off[c][j][i] * part;
+				over[j][i] += 0.25f * whole[j][i] * whole[j][i] / (still * noise[c] + 1e-3f);
+				off[c][j][i] = whole[j][i];
+				share_squares[c][j][i] = still;
 			}
 		}
 	}
-	return kept * kept + left / (float)(m->frames * m->frames);
+	for (int j = 0; j < 8; j++) {
+		for (int i = 0; i < 8; i++) {
+			const float real = i + j == 0 ? 1 : merge_real(over[j][i], (float)(i + j) / 14);
+
+			for (int c = 0; c < 4; c++) {
+				off[c][j][i] *= real;
+				left += real * real * share_squares[c][j][i];
+			}
+		}
+	}
+	for (int c = 0; c < 4; c++) {
+		merge_back(off[c], tile[c]);
+	}
+	return left / 256;
 }
 
 /* a cell's brightest site, and how surely it is one of the lights rather than what is before them */
@@ -565,7 +604,7 @@ merge_piece(void *context, size_t piece)
 
 			/* (a row of tiles that two pieces need is made by both) */
 			if (j < to || to == o->tiles_h - 1) {
-				o->less[j * o->tiles_w + i] = left * m->noise;
+				o->less[j * o->tiles_w + i] = left;
 			}
 			for (int l = y < a ? a - y : 0; l < 16 && y + l < b; l++) {
 				float *line = o->mosaic + (size_t)(y + l) * o->width;
@@ -580,55 +619,109 @@ merge_piece(void *context, size_t piece)
 }
 
 /*
- * The noise as it is: what the first and the next frame differ in, tile by tile, in the cosines that go up and down quickest,
- * which few things in a picture do. Of many tiles the ones with little: where nothing moved.
+ * The noise as it is (round 154): what the first and the next frame differ in, tile by tile, in the cosines that go up and down
+ * quickest, which few things in a picture do. The tiles are put in order by how bright they are, in groups; of each group the ones
+ * with little: where nothing moved. Through the groups goes the line that says how the noise's square rises with the level.
+ * (Until then one number was measured for all levels, and never less than a quarter of what was reckoned: in boot 164 all four
+ * photographs were at that quarter, and what was calmed for noise four times too large was the picture.)
  */
-static float
+struct merge_look {
+	float level, noise;
+};
+
+static void
+merge_sort(struct merge_look *a, int n, bool by_level)
+{
+	for (int gap = n / 2; gap > 0; gap /= 2) {
+		for (int i = gap; i < n; i++) {
+			const struct merge_look one = a[i];
+			int at = i;
+
+			for (; at >= gap && (by_level ? a[at - gap].level > one.level : a[at - gap].noise > one.noise); at -= gap) {
+				a[at] = a[at - gap];
+			}
+			a[at] = one;
+		}
+	}
+}
+
+static struct still_grain
 merge_measured(const struct merge *m)
 {
-	enum { ACROSS = 24, DOWN = 18 };
+	enum { ACROSS = 40, DOWN = 30, GROUPS = 10 };
 	const struct merge_frame *a = &m->frame[0], *b = &m->frame[1];
 	const int w = (int)a->f->width, h = (int)a->f->height;
-	float found[ACROSS * DOWN];
+	const struct still_grain said = a->grain;
+	struct merge_look look[ACROSS * DOWN * 2];
+	double s = 0, sv = 0, svv = 0, sn = 0, svn = 0;
 	int n = 0;
 
 	for (int j = 0; j < DOWN; j++) {
 		for (int i = 0; i < ACROSS; i++) {
 			const int x = (int)((int64_t)(w - 16) * (2 * i + 1) / (2 * ACROSS)) & ~1, y = (int)((int64_t)(h - 16) * (2 * j + 1) / (2 * DOWN)) & ~1;
 			const struct merge_place p = merge_where(m, b, x, y);
-			float one[4][8][8], two[4][8][8], in[8][8], apart[8][8], sum = 0;
+			float one[4][8][8], two[4][8][8];
 
 			merge_take(a, x, y, one);
 			merge_take(b, x + 2 * p.x, y + 2 * p.y, two);
-			for (int k = 0; k < 64; k++) {
-				in[k / 8][k % 8] = one[1][k / 8][k % 8] - two[1][k / 8][k % 8];
-			}
-			merge_apply(in, apart);
-			for (int v = 3; v < 8; v++) {
-				for (int u = 10 - v; u < 8; u++) {
-					sum += apart[v][u] * apart[v][u];
-				}
-			}
-			const float level = merge_mean(one[1]);
+			/* (two of the four: a green and what is beside it, so that there are dark ones and bright ones) */
+			for (int c = 0; c < 2; c++) {
+				const float level = merge_mean(one[c]);
+				float in[8][8], apart[8][8], sum = 0;
 
-			if (level < 850) {
-				const float part = sum / 15 / (merge_noise(level, a->grain) * (1 + b->times));
-				int at = n++;
-
-				for (; at > 0 && found[at - 1] > part; at--) {
-					found[at] = found[at - 1];
+				if (level > 800) {
+					continue;
 				}
-				found[at] = part;
+				for (int k = 0; k < 64; k++) {
+					in[k / 8][k % 8] = one[c][k / 8][k % 8] - two[c][k / 8][k % 8];
+				}
+				merge_apply(in, apart);
+				for (int v = 3; v < 8; v++) {
+					for (int u = 10 - v; u < 8; u++) {
+						sum += apart[v][u] * apart[v][u];
+					}
+				}
+				look[n++] = (struct merge_look){ level > 0 ? level : 0, sum / 15 / (1 + b->times) };
 			}
 		}
 	}
-	if (n < 40) {
-		return 1;
+	if (n < 20 * GROUPS) {
+		return said;
 	}
-	/* (three tenths of the way up, such a sum of fifteen squares is at 0.8 of its mean) */
-	const float noise = found[n * 3 / 10] / 0.8f;
+	merge_sort(look, n, true);
+	for (int g = 0; g < GROUPS; g++) {
+		struct merge_look *these = look + n * g / GROUPS;
+		const int count = n * (g + 1) / GROUPS - n * g / GROUPS;
+		float level = 0;
 
-	return noise < 0.25f ? 0.25f : noise > 4 ? 4 : noise;
+		for (int i = 0; i < count; i++) {
+			level += these[i].level / (float)count;
+		}
+		merge_sort(these, count, false);
+		/* (three twentieths of the way up, such a sum of fifteen squares is at 0.64 of its mean) */
+		const double noise = these[count * 3 / 20].noise / 0.64f, sure = 1 / (noise * noise + 1e-6);
+
+		s += sure;
+		sv += sure * level;
+		svv += sure * level * level;
+		sn += sure * noise;
+		svn += sure * level * noise;
+	}
+	/* a line by least squares, each group by how surely it is known; neither end of it below nought */
+	const double under = s * svv - sv * sv;
+	double per = under > 1e-9 * s * svv ? (s * svn - sv * sn) / under : 0, reading = (sn - per * sv) / s;
+
+	if (reading < 0.05) {
+		reading = 0.05;
+		per = (svn - reading * sv) / (svv > 0 ? svv : 1);
+	} else if (per < 0.1 * said.per) {      /* (all of one level: what is reckoned says how it goes on from there) */
+		per = 0.1 * said.per;
+		reading = (sn - per * sv) / s;
+		reading = reading < 0.05 ? 0.05 : reading;
+	}
+	per = per > 6 * said.per ? 6 * said.per : per < 0.02 * said.per ? 0.02 * said.per : per;
+	reading = reading > 20 * said.reading + 4 ? 20 * said.reading + 4 : reading;
+	return (struct still_grain){ (float)per, (float)reading };
 }
 
 static float
@@ -647,7 +740,7 @@ struct isp_merged *
 isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw, unsigned frames, const struct hakios_camera_frame *dark,
     const uint8_t *dark_raw, isp_apply *run, unsigned *first)
 {
-	struct merge m = { .noise = 1 };
+	struct merge m = { 0 };
 	const struct hakios_camera_frame *n = f[0];
 	unsigned index[ISP_MERGE_MOST];
 	size_t cells = 0, tiles;
@@ -737,7 +830,8 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	}
 	m.sigma = 2 * __builtin_sqrtf(merge_noise((float)(level / (uint64_t)(top->w * top->h)) / 4 - n->black, m.frame[0].grain));
 	run(count, &m, merge_lay);
-	m.noise = merge_measured(&m);
+	m.grain = merge_measured(&m);
+	m.noise = merge_noise(100, m.grain) / merge_noise(100, m.frame[0].grain);
 	m.pieces = out_h / 16 > MERGE_PIECES ? out_h / 16 : MERGE_PIECES;
 	run((size_t)m.pieces, &m, merge_piece);
 
@@ -748,6 +842,8 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	}
 	m.out->mean = (float)(sum / (out_w * out_h));
 	m.out->noise = m.noise;
+	m.out->per = m.grain.per;
+	m.out->reading = m.grain.reading;
 	m.out->frames = m.frames;
 	for (unsigned i = 1; i < m.frames; i++) {
 		const struct merge_place p = m.frame[i].place[(m.tiles_h / 2) * m.tiles_w + m.tiles_w / 2];

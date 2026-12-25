@@ -21,8 +21,8 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-25**, kernel build 146 on the phone; build 147 is the next one.
-What is said to work was seen by the owner on this S10. What build 147 brings is
+**State on 2026-12-25**, kernel build 147 on the phone; build 148 is the next one.
+What is said to work was seen by the owner on this S10. What build 148 brings is
 tested on a computer only, and is listed on its own below.
 
 | | State | Limits |
@@ -37,16 +37,25 @@ tested on a computer only, and is listed on its own below.
 | Touch, buttons, brightness, torch | Work, two-finger zoom included. See [brightness](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/brightness-bringup.md) and [torch](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/torch-bringup.md). | |
 | USB | A serial console over USB gives the kernel's log live while iOS runs. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). | None of iOS's own USB functions (no Finder, no Xcode). |
 | CarPlay, wireless | Works and is fluid with the car it was tried in (build 144). See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | Tried with one car; that it connects by itself is not confirmed. |
-| Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Up to build 146 a photograph has a quarter of the sensor's pixels, and Photos opens it green; every pixel comes with build 147, not tried yet. |
+| Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147, with too much noise and burnt lights; Photos still opens them green, and the viewfinder goes by jerks for the first minute. Build 148 is about all of these. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 147, not run on the phone yet:**
+**In build 148, not run on the phone yet:**
+
+| | What is new |
+| --- | --- |
+| Pictures | Photos and films that are not green: a function takes all its Metal constants. See [Metal on Panfrost](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/metal-on-panfrost.md). |
+| Cameras | Less noise and more detail, lights that are not burnt, a viewfinder that does not wait for a processor. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
+| Files | Touching a file no longer freezes Files. See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
+| Battery | Its health in Settings, which build 147 did not show yet. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
+| Safety | An installed app is kept to its own folder and to what iOS hands to it; random numbers start from the chip's own generator. See [the fence](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sandbox-policy.md) and [packaging](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/packaging.md). |
+
+**In build 147, on the phone, not all of it tried by its owner yet:**
 
 | | What is new |
 | --- | --- |
 | Apps | An installer on the phone: an `.ipa` in Files is asked about and installed, unless it is encrypted or a stripped copy from the App Store. See [the installer](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ipa-installer.md). |
-| Cameras | Every pixel of the sensors for photographs; no green pictures in Photos; one white balance for all the lenses. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
-| Battery | Its health in Settings. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
+| Cameras | Every pixel of the sensors for photographs; one white balance for all the lenses. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
 | APFS | iOS's compressed files, discarded folders, reading ahead. See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
 
 **In builds 145 and 146, on the phone, not all of it tried by its owner yet:**

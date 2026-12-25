@@ -2953,6 +2953,8 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
  * F_RDADVISE and F_SPECULATIVE_READ (round 153): a piece of a file read into memory before it is wanted. runningboardd asks it
  * for the pages an app was seen to need at its start; HFS did it, and this driver said no.
  * HFSIOC_GET/SET_..._DISK, APFSIOC_GET/SET_NEAR_LOW_DISK: how many free blocks are little room (rw_say_room()).
+ * FSIOC_CAS_BSDFLAGS and the two of a directory's statistics (round 154): what FileProvider asks to tell one document from
+ * another. Refused, its helper (ResolverService) fell, and Files asked it again for ever: it stood still on a tap.
  */
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
 /*
@@ -2964,6 +2966,8 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 #define RW_APFSIOC_GET_PURGEABLE        0x40304a6du     /* out 48: is it purgeable, until when */
 #define RW_APFSIOC_PURGE_AFTER          0xc0304a6fu     /* mark purgeable, with a date */
 #define RW_APFSIOC_COUNT_DIR            0xc1104a71u     /* count this directory */
+#define RW_APFSIOC_KEEP_DIR_STATS       0x80084a02u     /* in 8: keep count of what is in this directory */
+#define RW_APFSIOC_DIR_STATS            0xc0284a20u     /* 40: how much is in it; ENOTSUP is iOS's "nobody counts here" */
 #define RW_HFSIOC_SET_VERY_LOW_DISK     _IOW('h', 20, uint32_t)
 #define RW_HFSIOC_SET_LOW_DISK          _IOW('h', 21, uint32_t)
 #define RW_HFSIOC_SET_DESIRED_DISK      _IOW('h', 22, uint32_t)
@@ -2992,6 +2996,60 @@ rw_read_ahead(vnode_t vp, int64_t offset, int64_t count)
 	}
 	count = MIN(count, size - offset);
 	return count == 0 ? 0 : advisory_read(vp, size, offset, (int)MIN(count, 1 << 30));
+}
+
+/*
+ * S10 port (round 154): a file's flags, changed only if they are still what the program read; what they were in any case.
+ * FileProvider marks a document tracked this way before Files opens it, PosterBoard its wallpapers, and what compresses a
+ * file its UF_COMPRESSED. VFS has asked whether the caller may (chflags0).
+ */
+static int
+rw_cas_flags(vnode_t vp, struct fsioc_cas_bsdflags *cas)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	const bool file = node->n_type == VREG, packed = (cas->new_flags & UF_COMPRESSED) != 0;
+	struct apfs_fs_inode st;
+	struct apfs_fs_attr a;
+	uint32_t mask = APFS_SET_FLAGS;
+	int error;
+
+	if (file) {
+		lck_rw_lock_exclusive(&node->n_size);   /* (whether it is a compressed one stays so) */
+	}
+	rw_lock(rm);
+	if ((error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st)) != 0) {
+		goto out;
+	}
+	cas->actual_flags = st.bsd_flags;
+	if (st.bsd_flags != cas->expected_flags) {
+		goto out;
+	}
+	if (file && packed != (node->n_packed != NULL)) {
+		rw_unlock(rm);
+		error = packed ? rw_pack(vp) : rw_unpack(node, true);
+		rw_lock(rm);
+		if (error != 0 || (error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st)) != 0) {
+			goto out;
+		}
+	}
+	if ((error = rw_may_change_with(rm, APFS_RW_RESERVE_DATA, 0)) != 0) {
+		goto out;
+	}
+	bzero(&a, sizeof(a));
+	a.bsd_flags = (cas->new_flags & ~(uint32_t)UF_COMPRESSED) | (node->n_packed != NULL ? UF_COMPRESSED : 0);
+	if ((a.bsd_flags & UF_TRACKED) && st.docid == 0) {
+		a.docid = rw_new_docid(rm);     /* (as chflags() gives it one) */
+		mask |= APFS_SET_DOCID;
+	}
+	rw_begin(rm);
+	error = rw_changed(rm, apfs_fs_setattr(&rm->rm_v, node->n_id, mask, &a), "changing flags");
+out:
+	rw_unlock(rm);
+	if (file) {
+		lck_rw_unlock_exclusive(&node->n_size);
+	}
+	return error;
 }
 
 /* One of the levels, set: they stay in their order */
@@ -3038,6 +3096,12 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 
 		return rw_read_ahead(ap->a_vp, fs->fsr_offset, fs->fsr_length);
 	}
+	case RW_APFSIOC_KEEP_DIR_STATS:
+		return vnode_isdir(ap->a_vp) ? 0 : EINVAL;      /* (what iOS expects of a file; FileProvider goes on with it) */
+	case RW_APFSIOC_DIR_STATS:
+		return ENOTSUP;
+	case FSIOC_CAS_BSDFLAGS:
+		return rw_cas_flags(ap->a_vp, (struct fsioc_cas_bsdflags *)(void *)ap->a_data);
 	case RW_HFSIOC_GET_VERY_LOW_DISK:
 		*value = rm->rm_room[0];
 		return 0;
@@ -3679,8 +3743,13 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	vfs_setfsprivate(mp, rm);
 	vfs_setlocklocal(mp);
 	vfs_setextendedsecurity(mp);
-	vfs_getnewfsid(mp);
 	sp = vfs_statfs(mp);
+	/*
+	 * S10 port (round 154): the volume's device, as APFS and HFS have it. vfs_getnewfsid() puts the filesystem's type number
+	 * in the top byte, and ours made st_dev negative: FileProvider's helper takes that for a disk that cannot be, and stops.
+	 */
+	sp->f_fsid.val[0] = (int32_t)vnode_specrdev(devvp);
+	sp->f_fsid.val[1] = vfs_typenum(mp);
 	sp->f_bsize = 4096;
 	sp->f_iosize = 131072;
 	sp->f_blocks = rm->rm_w.block_count;

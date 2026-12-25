@@ -64,10 +64,35 @@ b2l_sandbox_home(const char *area, size_t n, const char **value)
     return 0;
 }
 
+/* SELF's HOME, from the area its launcher filled: 0 and the path (B2L_SANDBOX_PATH_MAX bytes), or an error. */
+static int
+b2l_sandbox_home_copy(proc_t self, char *path)
+{
+    const size_t n = B2L_PROC_ARGSLEN(self);
+    const user_addr_t top = B2L_PROC_USER_STACK(self);
+    if (!n || n > B2L_SANDBOX_ARGS_MAX || top < n) return ENOENT;
+    char *area = kalloc_data(n, Z_WAITOK);
+    if (!area) return ENOMEM;
+    const char *home = NULL;
+    size_t len = 0;
+    if (!copyin(top - n, area, n)) len = b2l_sandbox_home(area, n, &home);
+    if (len) {
+        memcpy(path, home, len);
+        path[len] = 0;
+    }
+    kfree_data(area, n);
+    return len ? 0 : ENOENT;
+}
+
+/* Is TARGET an app inside the fence, and is what is asked about it refused? (b2l_sandbox_fence.h) */
+static bool b2l_fence_holds(proc_t target);
+static bool b2l_fence_refuses(proc_t target, const struct b2l_sandbox_check_args *args);
+
 static bool
 b2l_sandbox_entitled(proc_t process)
 {
     char path[B2L_SANDBOX_PATH_MAX];
+    if (b2l_fence_holds(process)) return true;
     if (b2l_sandbox_container_lookup(B2L_PROC_UNIQUEID(process), path)) return true;
     void *e = NULL;
     if (b2l_amfi_proc_copy_ent(process, &e) || !e) return false;
@@ -86,10 +111,10 @@ static int
 b2l_sandbox_check_query(proc_t self, user_addr_t argument)
 {
     struct b2l_sandbox_check_args args;
-    /* Permission queries and unreadable input keep the unconfined answer. */
-    if (copyin(argument, &args, sizeof(args)) || args.operation || !args.result) return 0;
+    /* Unreadable input keeps the unconfined answer, and so does a permission query about all but an app (round 154). */
+    if (copyin(argument, &args, sizeof(args)) || !args.result) return 0;
     proc_t target = (args.pid == 0 || args.pid == proc_pid(self)) ? self : proc_find((int)args.pid);
-    bool sandboxed = target != NULL && b2l_sandbox_entitled(target);
+    bool sandboxed = target != NULL && (args.operation ? b2l_fence_refuses(target, &args) : b2l_sandbox_entitled(target));
     if (target != NULL && target != self) proc_rele(target);
     if (!sandboxed) return 0;
     uint64_t one = 1;
@@ -110,21 +135,10 @@ b2l_sandbox_container_path(proc_t self, user_addr_t argument)
         return len + 1 > args.size ? ERANGE : copyout(path, args.buffer, len + 1);
     }
     if (!b2l_sandbox_entitled(self)) return ENOENT;
-    size_t n = B2L_PROC_ARGSLEN(self);
-    user_addr_t top = B2L_PROC_USER_STACK(self);
-    if (!n || n > B2L_SANDBOX_ARGS_MAX || top < n) return ENOENT;
-    char *area = kalloc_data(n, Z_WAITOK);
-    if (!area) return ENOMEM;
-    const char *home = NULL;
-    error = copyin(top - n, area, n) ? ENOENT : 0;
-    if (!error) len = b2l_sandbox_home(area, n, &home);
-    if (!error && (!len || len + 1 > args.size)) error = len ? ERANGE : ENOENT;
-    if (!error) {
-        memcpy(path, home, len);
-        path[len] = 0;
-    }
-    kfree_data(area, n);
+    error = b2l_sandbox_home_copy(self, path);
     if (error) return error;
+    len = strlen(path);
+    if (len + 1 > args.size) return ERANGE;
     vnode_t vp = NULLVP;
     if (vnode_lookup(path, 0, &vp, vfs_context_current()) || vp == NULLVP) return ENOENT;
     bool directory = vnode_isdir(vp);

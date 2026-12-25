@@ -14,6 +14,9 @@ DHD processes it (scripts/package-boot.py process_nvram), right after the
 firmware; the descriptor becomes B2LFW002 and b2l_wifi_diag=11 boots the
 firmware with it. The NVRAM is not pinned by hash: the kernel checks its layout.
 
+The random seed (trailer + 32, 256 bytes) is made anew: the CI's is in a public
+artifact. No other number of the boot image is this phone's alone.
+
 The result holds a personal address and vendor firmware: write it outside the
 repository, never upload it. No phone I/O is done here.
 
@@ -24,6 +27,7 @@ repository, never upload it. No phone I/O is done here.
 import argparse
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import struct
 import sys
@@ -59,7 +63,9 @@ def attach(boot, firmware, mac, nvram=None, clm=None, join=None):
     if join and not clm:
         raise ValueError("the join record needs the CLM blob before it")
     field = package_boot.wifi_metadata(mac, len(blob), len(board), len(regulatory), len(record))
-    return data[:trailer + 288] + field + data[trailer + 320:end] + blob + board + regulatory + record
+    # Round 154: the random seed of the CI's image is in a file others can read; the private image gets one of its own.
+    seed = os.urandom(package_boot.SEED_SIZE)
+    return data[:trailer + 288 - len(seed)] + seed + field + data[trailer + 320:end] + blob + board + regulatory + record
 
 
 def main():

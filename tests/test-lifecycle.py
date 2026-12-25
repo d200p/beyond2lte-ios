@@ -25,8 +25,10 @@ typedef long long off_t;
 #include <sys/types.h>
 #endif
 #define strnstr(s,n,l) strstr(s,n)
+#include "FENCE_RULES"
 #ifndef __unused
 #define __unused __attribute__((unused))
+#define ucred cred
 #endif
 #define CS_PLATFORM_BINARY 4u
 #define MNT_ROOTFS 1
@@ -45,8 +47,11 @@ static bool b2l_amfi_registered,enabled=true,enforced=false;
 static unsigned ent_live,register_calls,earlylogs,tcc_logs;
 static int diag_requested;static const char*fixture_id="example.fixture";
 static int PE_parse_boot_argn(const char*n,void*p,int len){assert(!strcmp(n,"b2l_diag")&&len==sizeof(int));memcpy(p,&diag_requested,len);return 1;}
-struct ent {unsigned refs;bool platform;};
-static void*b2l_ent_create(bool platform){struct ent*e=calloc(1,sizeof(*e));assert(e);e->refs=1;e->platform=platform;++ent_live;return e;}
+struct ent {unsigned refs;bool platform;uint8_t fence;};
+static void*ent_new(bool platform){struct ent*e=calloc(1,sizeof(*e));assert(e);e->refs=1;e->platform=platform;++ent_live;return e;}
+static bool no_memory;static void*b2l_ent_create(const void*x,size_t n,bool platform){assert(!x&&!n);return no_memory?NULL:ent_new(platform);}
+static void b2l_ent_set_fence(void*p,uint8_t fence){if(p)((struct ent*)p)->fence=fence;}
+static uint8_t b2l_ent_fence(const void*p){return p?((const struct ent*)p)->fence:0;}
 static void b2l_ent_retain(void*p){if(p)++((struct ent*)p)->refs;}
 static void b2l_ent_release(void*p){if(p){struct ent*e=p;assert(e->refs);if(!--e->refs){--ent_live;free(e);}}}
 static bool b2l_ent_platform(const void*p){return p&&((const struct ent*)p)->platform;}
@@ -89,7 +94,8 @@ static int b2l_ent_copy_cdhash(const void*e,uint8_t h[20],uint8_t*t){(void)e;(vo
 static void kfree_data(void*p,size_t n){assert(n);free(p);}
 static void*b2l_ent_copy_dict(const void*e){if(e)b2l_ent_retain((void*)e);return (void*)e;}
 '''
-names=['b2l_amfi_requested','b2l_amfi_active','b2l_amfi_whose_is','b2l_amfi_vnode_is_platform','label_ent','label_replace','label_init','label_destroy','label_associate','proc_copy_ent','b2l_amfi_is_platform','b2l_amfi_proc_copy_xml','b2l_amfi_proc_copy_der','b2l_amfi_proc_copy_identity','b2l_amfi_proc_copy_dict','b2l_amfi_proc_copy_ent','label_exec','register_interface']
+header=header.replace('"FENCE_RULES"','"'+(root/'xnu-overlay/bsd/kern/b2l_fence_rules.h').as_posix()+'"')
+names=['b2l_amfi_requested','b2l_amfi_active','b2l_amfi_whose_is','b2l_amfi_vnode_is_platform','label_ent','b2l_amfi_cred_fence','b2l_amfi_fence_for','label_replace','label_init','label_destroy','label_associate','proc_copy_ent','b2l_amfi_is_platform','b2l_amfi_proc_copy_xml','b2l_amfi_proc_copy_der','b2l_amfi_proc_copy_identity','b2l_amfi_proc_copy_dict','b2l_amfi_proc_copy_ent','label_exec','register_interface']
 main=r'''
 int main(void){
  amfi=&other_amfi;register_interface();assert(!register_calls&&!b2l_amfi_registered);
@@ -108,7 +114,7 @@ int main(void){
   for(unsigned i=0;i<sizeof(where)/sizeof(where[0]);i++){exe_path=where[i].path;assert(b2l_amfi_whose_is(&v)==where[i].whose&&b2l_amfi_vnode_is_platform(&v)==(where[i].whose==B2L_AMFI_SYSTEMS));}
   m.flags=MNT_ROOTFS;assert(b2l_amfi_vnode_is_platform(&v));exe_path="/private/var/staged_system_apps/Files.app/Files";}
  data_mount=NULL;m.flags=MNT_ROOTFS;
- struct cred*a=cred_new(b2l_ent_create(true)),*b=cred_new(NULL);label_init(&b->label);label_associate(a,b);assert(((struct ent*)a->label.value)->refs==2);cred_drop(a);assert(((struct ent*)b->label.value)->refs==1);
+ struct cred*a=cred_new(ent_new(true)),*b=cred_new(NULL);label_init(&b->label);label_associate(a,b);assert(((struct ent*)a->label.value)->refs==2);cred_drop(a);assert(((struct ent*)b->label.value)->refs==1);
  struct proc p={b,CS_PLATFORM_BINARY};void*copied_dict=NULL;assert(!b2l_amfi_proc_copy_dict(&p,&copied_dict)&&copied_dict==b->label.value);b2l_ent_release(copied_dict);
  /* The entitlement object itself (for b2l_ent_* queries), retained once. */
  {void*copied_ent=NULL;unsigned before=((struct ent*)b->label.value)->refs;assert(!b2l_amfi_proc_copy_ent(&p,&copied_ent)&&copied_ent==b->label.value&&((struct ent*)copied_ent)->refs==before+1);b2l_ent_release(copied_ent);assert(((struct ent*)b->label.value)->refs==before&&b2l_amfi_proc_copy_ent(&p,NULL)==EINVAL);}
@@ -118,24 +124,36 @@ int main(void){
  /* No DER metadata: success with an empty blob (native zero header), never ENOENT. */
  {struct proc bare={cred_new(NULL),0};out=(void*)1;n=9;assert(!b2l_amfi_proc_copy_der(&bare,&out,&n)&&out==NULL&&n==0);cred_drop(bare.cred);}
  out=(void*)1;n=9;assert(!b2l_amfi_proc_copy_identity(&p,&out,&n)&&n==sizeof("example.fixture"));free(out);
- struct cred*replacement=cred_new(b2l_ent_create(false));swap_cred=replacement;void*held=proc_copy_ent(&p);assert(b2l_ent_platform(held)&&p.cred==replacement&&((struct ent*)held)->refs==1);b2l_ent_release(held);assert(!b2l_amfi_is_platform(&p));
- struct cred*c=cred_new(NULL);label_associate(p.cred,c);next_ent=b2l_ent_create(true);unsigned flags=0x100;int disjoint=1;
+ struct cred*replacement=cred_new(ent_new(false));swap_cred=replacement;void*held=proc_copy_ent(&p);assert(b2l_ent_platform(held)&&p.cred==replacement&&((struct ent*)held)->refs==1);b2l_ent_release(held);assert(!b2l_amfi_is_platform(&p));
+ struct cred*c=cred_new(NULL);label_associate(p.cred,c);next_ent=ent_new(true);unsigned flags=0x100;int disjoint=1;
  assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint));assert(disjoint==1&&flags==(0x100|CS_PLATFORM_BINARY));
  /* Failed outer exec releases only its new model; old published cred survives. */
  cred_drop(c);assert(!b2l_ent_platform(p.cred->label.value));
  c=cred_new(NULL);label_associate(p.cred,c);flags=0x100|CS_PLATFORM_BINARY;next_ent=NULL;assert(label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)==ENOMEM);assert(flags==0x100&&!c->label.value&&disjoint==1);cred_drop(c);
  c=cred_new(NULL);label_associate(p.cred,c);m.flags=0;next_ent=NULL;flags=CS_PLATFORM_BINARY;assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint));assert(!flags&&!c->label.value);cred_drop(c);m.flags=MNT_ROOTFS;
  /* A fresh rootfs exec can classify again after CLEARPLATFORM. */
- c=cred_new(NULL);next_ent=b2l_ent_create(true);flags=0;assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint));cred_drop(p.cred);p.cred=c;p.flags=flags;assert(b2l_amfi_is_platform(&p));
+ c=cred_new(NULL);next_ent=ent_new(true);flags=0;assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint));cred_drop(p.cred);p.cred=c;p.flags=flags;assert(b2l_amfi_is_platform(&p));
  /* TCC metadata observation is gated and does not change exec flags/labels. */
- fixture_id="com.apple.assetsd";c=cred_new(NULL);next_ent=b2l_ent_create(true);flags=0;
+ fixture_id="com.apple.assetsd";c=cred_new(NULL);next_ent=ent_new(true);flags=0;
  assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&!tcc_logs);cred_drop(c);
- diag_requested=1;c=cred_new(NULL);next_ent=b2l_ent_create(true);flags=0;
+ diag_requested=1;c=cred_new(NULL);next_ent=ent_new(true);flags=0;
  assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&tcc_logs==1&&flags==CS_PLATFORM_BINARY&&disjoint==1);cred_drop(c);
- fixture_id="com.apple.tccd";c=cred_new(NULL);next_ent=b2l_ent_create(true);
+ fixture_id="com.apple.tccd";c=cred_new(NULL);next_ent=ent_new(true);
  assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&tcc_logs==2);cred_drop(c);
- fixture_id="com.apple.tccd.other";c=cred_new(NULL);next_ent=b2l_ent_create(true);
+ fixture_id="com.apple.tccd.other";c=cred_new(NULL);next_ent=ent_new(true);
  assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&tcc_logs==2);cred_drop(c);
+ /* Round 154: who is inside the fence. What the owner installed, with its entitlements; what an app wrote itself, though it has none;
+  * a child of either. WebKit's pages are watched, whoever says so among the owner's apps is inside all the same. */
+ {static const struct{const char*path,*id;bool ent;unsigned fence;}who[]={
+   {"/private/var/containers/Bundle/Application/1/A.app/A","dev.a",true,B2L_FENCE_APP},{"/private/var/containers/Bundle/Application/1/A.app/A","com.apple.WebKit.WebContent",true,B2L_FENCE_APP},
+   {"/private/var/mobile/Containers/Data/Application/1/Documents/x","x",false,B2L_FENCE_APP},{"/private/var/staged_system_apps/Books.app/Books","com.apple.iBooks",true,B2L_FENCE_NONE},
+   {"/private/var/staged_system_apps/x","com.apple.WebKit.WebContent.CaptivePortal",true,B2L_FENCE_WATCHED},{"/private/var/staged_system_apps/x","com.apple.WebKit.GPU",true,B2L_FENCE_NONE}};
+  m.flags=0;data_mount=&m;
+  for(unsigned i=0;i<sizeof(who)/sizeof(who[0]);i++){exe_path=who[i].path;fixture_id=who[i].id;c=cred_new(NULL);next_ent=who[i].ent?ent_new(who[i].fence!=B2L_FENCE_APP):NULL;
+   assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&b2l_amfi_cred_fence(c)==who[i].fence);
+   struct cred*child=cred_new(NULL);label_associate(c,child);assert(b2l_amfi_cred_fence(child)==who[i].fence);cred_drop(child);cred_drop(c);}
+  exe_path=who[2].path;c=cred_new(NULL);next_ent=NULL;no_memory=true;assert(label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)==ENOMEM);no_memory=false;cred_drop(c);
+  assert(!b2l_amfi_cred_fence(NULL));m.flags=MNT_ROOTFS;data_mount=NULL;}
  enforced=true;assert(!b2l_amfi_is_platform(&p));enforced=false;cred_drop(p.cred);assert(ent_live==0);
  puts("Actual C metadata policy: registration gating, cred refs/fork/exec/exit, replacement, clear/reexec, OOM and disjoint PASS");return 0;}
 '''

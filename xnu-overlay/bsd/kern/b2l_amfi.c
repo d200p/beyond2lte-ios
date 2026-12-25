@@ -25,6 +25,7 @@
 #include "b2l_amfi.h"
 #include "b2l_amfi_metadata.h"
 #include "b2l_data_volume.h"
+#include "b2l_fence_rules.h"
 static int b2l_amfi_slot=-1;
 static bool b2l_amfi_registered;
 static bool b2l_amfi_requested(void)
@@ -114,6 +115,23 @@ bool b2l_amfi_cred_bool(struct ucred *cred,const char *name)
 {
     if(!cred||!name||!b2l_amfi_active()||b2l_amfi_slot<0)return false;
     return b2l_ent_bool(label_ent(mac_cred_label(cred)),name);
+}
+/* Round 154: the fence of the program that has this credential (b2l_sandbox_fence.h), or 0. */
+uint8_t b2l_amfi_cred_fence(struct ucred *cred)
+{
+    if(!cred||!b2l_amfi_active()||b2l_amfi_slot<0)return 0;
+    return b2l_ent_fence(label_ent(mac_cred_label(cred)));
+}
+/* What the owner installed is inside, and so is a program an app wrote itself. WebKit's pages are only watched. */
+static uint8_t b2l_amfi_fence_for(struct vnode *vp,const void *e)
+{
+    if(b2l_amfi_whose_is(vp)!=B2L_AMFI_SYSTEMS)return B2L_FENCE_APP;
+    void *identity=NULL;size_t length=0;uint8_t fence=B2L_FENCE_NONE;
+    if(b2l_ent_copy_identity(e,&identity,&length)||!identity)return fence;
+    static const char web[]="com.apple.WebKit.WebContent";
+    if(length>=sizeof(web)-1&&!memcmp(identity,web,sizeof(web)-1))fence=B2L_FENCE_WATCHED;
+    kfree_data(identity,length);
+    return fence;
 }
 int b2l_amfi_proc_copy_cdhash(proc_t process,uint8_t out[20],uint8_t*type)
 {
@@ -234,6 +252,12 @@ static int label_exec(kauth_cred_t old __unused,kauth_cred_t new,
      * executables and scripts. Do not trust metadata from the script itself. */
     bool platform=b2l_amfi_vnode_is_platform(vp);
     void*e=vnode_copy_ent(vp,offset);
+    if(b2l_amfi_active()){
+        const uint8_t fence=b2l_amfi_fence_for(vp,e);
+        if(fence==B2L_FENCE_APP&&!e)e=b2l_ent_create(NULL,0,false);    /* (a program that is nobody's) */
+        if(fence==B2L_FENCE_APP&&!e)return ENOMEM;                     /* never outside for want of memory */
+        b2l_ent_set_fence(e,fence);
+    }
     if(e){
         void*identity=NULL;size_t identity_len=0;
         if(!b2l_ent_copy_identity(e,&identity,&identity_len)){

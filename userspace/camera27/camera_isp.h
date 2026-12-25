@@ -99,6 +99,7 @@ struct isp_merged {
 	int             width, height, tiles_w, tiles_h;
 	float           *mosaic, *less;
 	float           mean, noise;    /* less's mean; the noise measured, over the reckoned (its square) */
+	float           per, reading;   /* one frame's, measured: its square for each step of the level, and what is there at none */
 	unsigned        frames;
 	float           times;          /* how many times the sensor's white it goes up to (1: no darker frame is in it) */
 	int             moved;          /* sites, the furthest of the picture's middle */

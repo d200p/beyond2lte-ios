@@ -60,6 +60,10 @@ static void vnode_put(vnode_t v) { (void)v; assert(refs); refs--; }
 static vfs_context_t vfs_context_current(void) { return 0; }
 #include "b2l_sandbox_container.h"
 #include "b2l_sandbox_identity.h"
+/* the fence (tests/test_fence.py): here only that it is asked, about whom, and that its word is passed on */
+static struct proc *fenced; static unsigned fence_asked;
+static bool b2l_fence_holds(proc_t p) { return p == fenced; }
+static bool b2l_fence_refuses(proc_t p, const struct b2l_sandbox_check_args *a) { assert(a->operation); fence_asked++; return p == fenced && a->operation == 0x4000; }
 
 static uint64_t check(int64_t pid, uint64_t operation) {
     struct b2l_sandbox_check_args a = {0x1000, pid, operation, 0, 0, 0};
@@ -87,6 +91,10 @@ int main(void) {
     for (int kind = 0; kind <= 4; kind++) { self.ent = kind; assert(check(0, 0) == (kind >= 1 && kind <= 3)); assert(check(100, 0) == (kind >= 1 && kind <= 3)); }
     self.ent = 1;
     assert(check(100, 0x4000) == 0);           /* permission query: still allowed */
+    /* round 154: about an app inside the fence, what the fence says; and it is sandboxed whatever its entitlements */
+    fenced = &other; other.ent = 0;
+    assert(check(200, 0x4000) == 1 && check(200, 0x4008) == 0 && check(100, 0x4000) == 0 && check(200, 0) == 1 && fence_asked == 4);
+    fenced = NULL; other.ent = 1;
     assert(check(200, 0) == 1);                /* other entitled process, ref released */
     other.ent = 0; assert(check(200, 0) == 0); other.ent = 1;
     assert(check(999, 0) == 0);                /* unknown pid */

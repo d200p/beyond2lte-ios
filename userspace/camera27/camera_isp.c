@@ -1567,18 +1567,208 @@ gather_colours(const uint16_t *cb, const uint16_t *cr, const struct gather_three
 	}
 }
 
+/*
+ * A row of cells made into the tone curve's steps, in whole numbers, eight cells at a time (round 154). In floats, four at a time, this
+ * was half of what the viewfinder's picture costs, and the picture took more than two of the phone's eight cores (boot 164).
+ *
+ * A level is sixteen times the sensor's (a green is the sum of its two, so eight times that); a colour with its gains is `unit' times a
+ * step of the curve, four where white leaves the room for it; the gains are 64 * unit times theirs, and the matrix 8192 / unit.
+ */
+struct colouring {
+	int16_t smooth, clip, m[3][3];
+	int32_t unit;
+};
+#define MEAN_OF(cells)  ((int32_t)((262144 + (cells) / 2) / (cells)))   /* of a sum: eight times the mean, in 1/32768ths */
+
+static void
+colouring_init(const struct pipe *p, float smooth, struct colouring *k)
+{
+	const float unit = p->clip * 4 <= 32767 ? 4 : p->clip * 2 <= 32767 ? 2 : 1, clip = p->clip * unit;
+
+	k->unit = (int32_t)unit;
+	k->smooth = (int16_t)(smooth * 32768 + 0.5f);
+	k->clip = (int16_t)(clip > 32767 ? 32767 : clip + 0.5f);
+	for (int c = 0; c < 3; c++) {
+		for (int j = 0; j < 3; j++) {
+			const float m = p->m[c][j] * 8192 / unit;
+
+			k->m[c][j] = (int16_t)(m > 32767 ? 32767 : m < -32767 ? -32767 : m < 0 ? m - 0.5f : m + 0.5f);
+		}
+	}
+}
+
+/* one colour's gains along a row, from the shading's nodes: `at' is where each node's cells begin */
+static void
+colour_gains(const float node[LSC_W], const uint32_t at[LSC_W], const float *restrict t, int16_t *restrict out)
+{
+	for (int i = 0; i + 1 < LSC_W; i++) {
+		const float a = (node[i] > 32767 ? 32767 : node[i]) + 0.5f, d = (node[i + 1] > 32767 ? 32767 : node[i + 1]) + 0.5f - a;
+
+		for (uint32_t x = at[i]; x < at[i + 1]; x++) {
+			out[x] = (int16_t)(int32_t)(a + d * t[x]);
+		}
+	}
+}
+
+static inline int32_t
+in_sixteen(int32_t v)
+{
+	return v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+}
+
+static inline void
+colour_cell(const struct colouring *k, int32_t red, int32_t green, int32_t blue, int32_t own, int32_t mean, const int16_t *gain, uint32_t n,
+    uint16_t *out)
+{
+	const int32_t mg = (green * mean + 16384) >> 15, here = 8 * own;
+	const int32_t G = in_sixteen(here + ((in_sixteen(mg - here) * k->smooth + 16384) >> 15));
+	const int32_t from[3] = { in_sixteen(G + in_sixteen(((2 * red * mean + 16384) >> 15) - mg)), G,
+		in_sixteen(G + in_sixteen(((2 * blue * mean + 16384) >> 15) - mg)) };
+	int32_t v[3];
+
+	for (int c = 0; c < 3; c++) {
+		v[c] = in_sixteen((from[c] * gain[c * (size_t)n] + 512) >> 10);
+		v[c] = v[c] > k->clip ? k->clip : v[c];
+	}
+	for (int c = 0; c < 3; c++) {
+		const int32_t s = (k->m[c][0] * v[0] + k->m[c][1] * v[1] + k->m[c][2] * v[2] + 4096) >> 13;
+
+		out[c * (size_t)n] = (uint16_t)(s < 0 ? 0 : s > 4095 ? 4095 : s);
+	}
+}
+
+#if defined(__ARM_NEON)
+static inline int16x8_t
+colour_gained(int16x8_t v, const int16_t *gain, int16x8_t clip)
+{
+	const int16x8_t g = vld1q_s16(gain);
+
+	return vminq_s16(vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(v), vget_low_s16(g)), 10),
+	    vqrshrn_n_s32(vmull_s16(vget_high_s16(v), vget_high_s16(g)), 10)), clip);
+}
+
+static inline uint16x8_t
+colour_mixed(int16x8_t r, int16x8_t g, int16x8_t b, const int16_t m[3])
+{
+	const int32x4_t low = vmlal_n_s16(vmlal_n_s16(vmull_n_s16(vget_low_s16(r), m[0]), vget_low_s16(g), m[1]), vget_low_s16(b), m[2]);
+	const int32x4_t high = vmlal_n_s16(vmlal_n_s16(vmull_n_s16(vget_high_s16(r), m[0]), vget_high_s16(g), m[1]), vget_high_s16(b), m[2]);
+
+	return vminq_u16(vcombine_u16(vqrshrun_n_s32(low, 13), vqrshrun_n_s32(high, 13)), vdupq_n_u16(4095));
+}
+
+static inline int16x8_t
+three_of(const int16_t *at)
+{
+	return vaddq_s16(vaddq_s16(vld1q_s16(at - 1), vld1q_s16(at)), vld1q_s16(at + 1));
+}
+#endif
+
+/* `rows' of the sensor's are in the sums, three or, at its first and its last, two; `edges': 1 the first cell has none before it, 2 nor the last after it */
+static void
+colour_row(const struct colouring *k, const int16_t *sr, const int16_t *sg, const int16_t *sb, const int16_t *own, const int16_t *gain,
+    uint32_t n, uint32_t rows, int edges, uint16_t *out)
+{
+	uint32_t i = 0;
+
+#define CELL(i, across) colour_cell(k, sr[(int)(i) - 1] + sr[i] + sr[(i) + 1], sg[(int)(i) - 1] + sg[i] + sg[(i) + 1], \
+	    sb[(int)(i) - 1] + sb[i] + sb[(i) + 1], own[i], MEAN_OF(rows * (across)), gain + (i), n, out + (i))
+	if (edges & 1) {
+		CELL(0, 2);
+		i = 1;
+	}
+#if defined(__ARM_NEON)
+	const int16x8_t clip = vdupq_n_s16(k->clip);
+
+	for (; rows == 3 && i + 9 <= n; i += 8) {
+		const int16_t ninth = (int16_t)MEAN_OF(9);
+		const int16x8_t mg = vqrdmulhq_n_s16(three_of(sg + i), ninth), here = vshlq_n_s16(vld1q_s16(own + i), 3);
+		const int16x8_t G = vqaddq_s16(here, vqrdmulhq_n_s16(vqsubq_s16(mg, here), k->smooth));
+		const int16x8_t R = vqaddq_s16(G, vqsubq_s16(vqrdmulhq_n_s16(vshlq_n_s16(three_of(sr + i), 1), ninth), mg));
+		const int16x8_t B = vqaddq_s16(G, vqsubq_s16(vqrdmulhq_n_s16(vshlq_n_s16(three_of(sb + i), 1), ninth), mg));
+		const int16x8_t r = colour_gained(R, gain + i, clip), g = colour_gained(G, gain + n + i, clip);
+		const int16x8_t b = colour_gained(B, gain + 2 * (size_t)n + i, clip);
+
+		vst1q_u16(out + i, colour_mixed(r, g, b, k->m[0]));
+		vst1q_u16(out + n + i, colour_mixed(r, g, b, k->m[1]));
+		vst1q_u16(out + 2 * (size_t)n + i, colour_mixed(r, g, b, k->m[2]));
+	}
+#endif
+	for (; i < n; i++) {
+		CELL(i, i + 1 == n && (edges & 2) ? 2 : 3);
+	}
+#undef CELL
+}
+
+/* the steps looked up (a colour's byte, and over it how steep the curve is there) made into brightness and colours: BT.601 in 1/256ths */
+static void
+colour_bytes(const uint16_t *restrict r, const uint16_t *restrict g, const uint16_t *restrict b, uint32_t n, bool video_range,
+    uint8_t *restrict y, uint8_t *restrict cb, uint8_t *restrict cr)
+{
+	static const uint8_t ranges[2][8] = { { 77, 150, 29, 43, 85, 128, 107, 21 }, { 66, 129, 25, 38, 74, 112, 94, 18 } };
+	const uint8_t *k = ranges[video_range];
+	const uint16_t oy = (uint16_t)((video_range ? 16 << 8 : 0) + 128), oc = (128 << 8) + 127;
+	uint32_t i = 0;
+
+#if defined(__ARM_NEON)
+	const uint8x8_t k0 = vdup_n_u8(k[0]), k1 = vdup_n_u8(k[1]), k2 = vdup_n_u8(k[2]), k3 = vdup_n_u8(k[3]), k4 = vdup_n_u8(k[4]);
+	const uint8x8_t k5 = vdup_n_u8(k[5]), k6 = vdup_n_u8(k[6]), k7 = vdup_n_u8(k[7]);
+	const uint16x8_t y0 = vdupq_n_u16(oy), c0 = vdupq_n_u16(oc);
+
+	for (; i + 8 <= n; i += 8) {
+		const uint8x8_t R = vmovn_u16(vld1q_u16(r + i)), G = vmovn_u16(vld1q_u16(g + i)), B = vmovn_u16(vld1q_u16(b + i));
+
+		vst1_u8(y + i, vshrn_n_u16(vmlal_u8(vmlal_u8(vmlal_u8(y0, R, k0), G, k1), B, k2), 8));
+		vst1_u8(cb + i, vshrn_n_u16(vmlsl_u8(vmlsl_u8(vmlal_u8(c0, B, k5), R, k3), G, k4), 8));
+		vst1_u8(cr + i, vshrn_n_u16(vmlsl_u8(vmlsl_u8(vmlal_u8(c0, R, k5), G, k6), B, k7), 8));
+	}
+#endif
+	for (; i < n; i++) {
+		const uint32_t R = r[i] & 255, G = g[i] & 255, B = b[i] & 255;
+
+		y[i] = (uint8_t)((oy + k[0] * R + k[1] * G + k[2] * B) >> 8);
+		cb[i] = (uint8_t)((oc + k[5] * B - k[3] * R - k[4] * G) >> 8);
+		cr[i] = (uint8_t)((oc + k[5] * R - k[6] * G - k[7] * B) >> 8);
+	}
+}
+
+/*
+ * How many steps of the brightness, in 1/256ths, one of the sensor's makes: the curve's slope where the brighter of red and green is
+ * (towards white in any colour it is flat), and the green's gain; `per' in 1/4096ths.
+ */
+static void
+colour_steep(const uint16_t *restrict r, const uint16_t *restrict g, const int16_t *restrict gain, uint32_t n, uint16_t per, uint16_t *restrict out)
+{
+	uint32_t i = 0;
+
+#if defined(__ARM_NEON)
+	for (; i + 8 <= n; i += 8) {
+		const uint16x8_t R = vld1q_u16(r + i), G = vld1q_u16(g + i), by = vreinterpretq_u16_s16(vld1q_s16(gain + i));
+		const uint16x8_t rise = vmovl_u8(vbsl_u8(vcgt_u8(vmovn_u16(G), vmovn_u16(R)), vshrn_n_u16(G, 8), vshrn_n_u16(R, 8)));
+		const uint16x4_t low = vrshrn_n_u32(vmull_u16(vget_low_u16(rise), vget_low_u16(by)), 8);
+		const uint16x4_t high = vrshrn_n_u32(vmull_u16(vget_high_u16(rise), vget_high_u16(by)), 8);
+
+		vst1q_u16(out + i, vminq_u16(vcombine_u16(vqrshrn_n_u32(vmull_n_u16(low, per), 12), vqrshrn_n_u32(vmull_n_u16(high, per), 12)),
+		    vdupq_n_u16(1023)));
+	}
+#endif
+	for (; i < n; i++) {
+		const uint32_t rise = (g[i] & 255) > (r[i] & 255) ? g[i] >> 8 : r[i] >> 8;
+		const uint32_t s = ((rise * (uint16_t)gain[i] + 128) >> 8) * per;
+
+		out[i] = (uint16_t)(s >= 1023u << 12 ? 1023 : (s + 2048) >> 12);
+	}
+}
+
 static bool
 render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y,
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range)
 {
-	static const int32_t full[9] = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
-	static const int32_t video[9] = { 16829, 33039, 6416, -9714, -19070, 28784, 28784, -24103, -4681 };     /* (nv12_pair()'s) */
-	const int32_t *k = video_range ? video : full, oy = (video_range ? 16 << 16 : 0) + (1 << 15), oc = (128 << 16) + (1 << 15) - 1;
 	uint32_t x0, y0, cw, ch, weight;
 	const uint32_t cells_w = f->width / 2, cells_h = f->height / 2, half = (width + 1) / 2;
 	int r, b;
 	struct pipe p;
+	struct colouring colours;
 
 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
 	if (!(cw < width && ch < height) || cells_w < 2 || cells_h < 2) {
@@ -1611,8 +1801,8 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	const size_t wide = gw + 2, plane = wide * gh;
 	const size_t line = (size_t)gw * 2 + 8, fine = 2 * (size_t)ncols;       /* a row of the sensor as it is read, and of its detail */
 	const size_t gathers = width / 8 + 1;
-	uint8_t *at = scratch((5 * (size_t)ncols) * sizeof(float) + gathers * (2 * sizeof(struct gather) + sizeof(struct gather_three)) + ((size_t)ncols + 2 * (size_t)width + half) *
-	    sizeof(uint32_t) + (3 * plane + 3 * wide + 2 * line + 2 * gh * wide + 2 * nrows * fine + 2 * fine + gh * wide + 2 * ((size_t)ncols + 2)) * sizeof(int16_t) +
+	uint8_t *at = scratch(((size_t)ncols) * sizeof(float) + gathers * (2 * sizeof(struct gather) + sizeof(struct gather_three)) + (2 * (size_t)width + half) *
+	    sizeof(uint32_t) + (3 * plane + 3 * wide + 2 * line + 2 * gh * wide + 2 * nrows * fine + 2 * fine + gh * wide + 2 * ((size_t)ncols + 2) + 3 * (size_t)ncols) * sizeof(int16_t) +
 	    (6 * (size_t)ncols + GATHER_ROOM + fine + GATHER_ROOM + 2 * (size_t)width + 3 * (size_t)half + (size_t)ncols * nrows) * sizeof(uint16_t) +
 	    3 * (size_t)ncols * nrows + sizeof(isp->gamma) * sizeof(uint16_t));
 
@@ -1622,12 +1812,12 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 #define TAKE(type, n) ((type *)(void *)(at += (n) * sizeof(type)) - (n))
 	struct gather *by_cell = TAKE(struct gather, gathers), *by_pixel = TAKE(struct gather, gathers);
 	struct gather_three *by_colour = TAKE(struct gather_three, gathers);
-	float *restrict share = TAKE(float, ncols);
-	float *restrict lens = TAKE(float, 3 * (size_t)ncols), *restrict lens_t = TAKE(float, ncols);
-	int32_t *restrict lens_x = TAKE(int32_t, ncols);
+	float *restrict lens_t = TAKE(float, ncols);
+	uint32_t lens_at[LSC_W];
 	uint32_t *col = TAKE(uint32_t, width), *col_c = TAKE(uint32_t, half), *col_f = TAKE(uint32_t, width);
 	int16_t *lines[2], *unpacked = TAKE(int16_t, 2 * line), *sensor = TAKE(int16_t, 2 * gh * wide), *fines = TAKE(int16_t, 2 * nrows * fine), *fine_room = TAKE(int16_t, 2 * fine);
 	int16_t *greens = TAKE(int16_t, gh * wide), *room = TAKE(int16_t, ncols + 2), *fine_line = TAKE(int16_t, ncols + 2);
+	int16_t *restrict gains = TAKE(int16_t, 3 * (size_t)ncols);
 	int16_t *restrict lin = TAKE(int16_t, 3 * plane), *restrict sums = TAKE(int16_t, 3 * wide);
 	uint16_t *restrict mixed = TAKE(uint16_t, 3 * (size_t)ncols + GATHER_ROOM), *col_w = TAKE(uint16_t, width), *col_cw = TAKE(uint16_t, 3 * (size_t)half);
 	uint16_t *col_fw = TAKE(uint16_t, width), *steep = TAKE(uint16_t, (size_t)ncols * nrows), *restrict fine_mixed = TAKE(uint16_t, fine + GATHER_ROOM);
@@ -1661,17 +1851,17 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 
 		col_c[i] = between_two(x0 + (src0 + 0.5f) * sx - 0.5f, x0 + (src1 + 0.5f) * sx - 0.5f, cells_w, col_cw + 3 * i) - lo;
 	}
-	/* across a row: how many cells a 3x3 has (fewer at the sensor's edge), and where the lens shading's grid is */
-	for (uint32_t i = 0; i < ncols; i++) {
-		const uint32_t cx = lo + i, n = 1 + (cx > 0) + (cx + 1 < cells_w);
-		const float gx = (float)cx / (cells_w - 1) * (LSC_W - 1);
-		int32_t x = (int32_t)gx;
+	/* across a row: where the lens shading's grid is, and which cells begin at each of its nodes */
+	for (uint32_t i = 0, x = 0; x < LSC_W; x++) {
+		lens_at[x] = i;
+		for (; x < LSC_W - 1 && i < ncols; i++) {
+			const float gx = (float)(lo + i) / (cells_w - 1) * (LSC_W - 1);
 
-		x = x > LSC_W - 2 ? LSC_W - 2 : x;
-		share[i] = 1.0f / n;
-		lens_x[i] = x;
-		lens_t[i] = gx - x;
-		lens[i] = lens[ncols + i] = lens[2 * ncols + i] = 1;
+			if (x < LSC_W - 2 && gx >= x + 1) {
+				break;
+			}
+			lens_t[i] = gx - x;
+		}
 	}
 	gather_make(col, col_w, width, by_cell);
 	gather_three_make(col_c, col_cw, half, by_colour);
@@ -1694,6 +1884,18 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 		unpack_cells(f, raw, cy, gx0, gw, r, b, lines, o, o + plane, o + 2 * plane, sensor + 2 * (size_t)(cy - gy0) * wide + 1,
 		    sensor + (2 * (size_t)(cy - gy0) + 1) * wide + 1);
 	}
+
+	/* the gains, as colour_row() takes them; with a shading they are each row's own */
+	colouring_init(&p, smooth, &colours);
+	for (int c = 0; c < 3 && !isp->lsc.on; c++) {
+		const float g = p.wb[c] * 64 * colours.unit + 0.5f;
+
+		for (uint32_t i = 0; i < ncols; i++) {
+			gains[c * (size_t)ncols + i] = (int16_t)(g > 32767 ? 32767 : g);
+		}
+	}
+	const float per = detail * (video_range ? 219.0f / 255 : 1) * 8 / colours.unit * 4096;
+	const uint16_t steepness = (uint16_t)(per > 65535 ? 65535 : per + 0.5f);
 
 	const bool even_green = r != 0 && b != 0;               /* the sensor's even rows begin with a green pixel */
 	const int16_t noise = (int16_t)(2 + 1.5f * gain);
@@ -1723,7 +1925,6 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 
 	for (uint32_t cy = ylo; cy <= yhi; cy++) {
 		const uint32_t ya = cy > gy0 ? cy - 1 : cy, yb = cy < gy1 ? cy + 1 : cy, edge = lo - gx0 + 1;
-		const float rows = 1.0f / (yb - ya + 1);
 
 		for (int c = 0; c < 3; c++) {
 			const int16_t *a = lin + c * plane + (ya - gy0) * wide, *m = lin + c * plane + (cy - gy0) * wide;
@@ -1748,68 +1949,28 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 			const float t = gy - row;
 
 			for (int c = 0; c < 3; c++) {
-				float node[LSC_W], *restrict g = lens + c * ncols;
+				const float by = p.wb[c] * 64 * colours.unit;
+				float node[LSC_W];
 
 				for (int i = 0; i < LSC_W; i++) {
-					node[i] = isp->lsc.gain[c][row][i] * isp->local[row][i] * (1 - t) +
-					    isp->lsc.gain[c][row + 1][i] * isp->local[row + 1][i] * t;
+					node[i] = by * (isp->lsc.gain[c][row][i] * isp->local[row][i] * (1 - t) +
+					    isp->lsc.gain[c][row + 1][i] * isp->local[row + 1][i] * t);
 				}
-				for (uint32_t i = 0; i < ncols; i++) {
-					g[i] = node[lens_x[i]] + (node[lens_x[i] + 1] - node[lens_x[i]]) * lens_t[i];
-				}
+				colour_gains(node, lens_at, lens_t, gains + c * (size_t)ncols);
 			}
 		}
-		const int16_t *restrict sr = sums + edge, *restrict sg = sr + wide, *restrict sb = sg + wide;
-		const int16_t *restrict own = lin + plane + (cy - gy0) * wide + edge;
-		const float *restrict lr = lens, *restrict lg = lens + ncols, *restrict lb = lens + 2 * (size_t)ncols;
-		uint16_t *restrict ir = steps, *restrict ig = steps + ncols, *restrict ib = steps + 2 * (size_t)ncols;
-		const struct pipe q = p;
-
-		for (uint32_t i = 0; i < ncols; i++) {
-			/* (the greens are twice their mean, and nine of those still 16 bits) */
-			const float n = share[i] * rows, mg = (int16_t)(sg[(int)i - 1] + sg[i] + sg[i + 1]) * (n * 0.5f), here = own[i] * 0.5f;
-			const float G = here + smooth * (mg - here);
-			float red = (G + (int16_t)(sr[(int)i - 1] + sr[i] + sr[i + 1]) * n - mg) * lr[i] * q.wb[0];
-			float green = G * lg[i] * q.wb[1];
-			float blue = (G + (int16_t)(sb[(int)i - 1] + sb[i] + sb[i + 1]) * n - mg) * lb[i] * q.wb[2];
-
-			red = red > q.clip ? q.clip : red;
-			green = green > q.clip ? q.clip : green;
-			blue = blue > q.clip ? q.clip : blue;
-			float R = q.m[0][0] * red + q.m[0][1] * green + q.m[0][2] * blue + 0.5f;
-			float g = q.m[1][0] * red + q.m[1][1] * green + q.m[1][2] * blue + 0.5f;
-			float B = q.m[2][0] * red + q.m[2][1] * green + q.m[2][2] * blue + 0.5f;
-
-			ir[i] = (uint16_t)(int32_t)(R < 0 ? 0 : R > 4095 ? 4095 : R);
-			ig[i] = (uint16_t)(int32_t)(g < 0 ? 0 : g > 4095 ? 4095 : g);
-			ib[i] = (uint16_t)(int32_t)(B < 0 ? 0 : B > 4095 ? 4095 : B);
-		}
-		uint8_t *restrict oY = cells + (size_t)(cy - ylo) * 3 * ncols, *restrict oB = oY + ncols, *restrict oR = oB + ncols;
-
+		colour_row(&colours, sums + edge, sums + wide + edge, sums + 2 * wide + edge, lin + plane + (cy - gy0) * wide + edge, gains,
+		    ncols, yb - ya + 1, (lo == 0 ? 1 : 0) | (hi == cells_w - 1 ? 2 : 0), steps);
 		/* (the table by itself: a processor looks up one number at a time, and does the sums after it eight at a time) */
 		for (uint32_t i = 0; i < 3 * ncols; i++) {
 			steps[i] = tone[steps[i]];
 		}
-		for (uint32_t i = 0; i < ncols; i++) {
-			const int32_t R = ir[i] & 255, G = ig[i] & 255, B = ib[i] & 255;
-			const int32_t cb = (k[3] * R + k[4] * G + k[5] * B + oc) >> 16, cr = (k[6] * R + k[7] * G + k[8] * B + oc) >> 16;
 
-			oY[i] = (uint8_t)((k[0] * R + k[1] * G + k[2] * B + oy) >> 16);
-			oB[i] = (uint8_t)(cb < 0 ? 0 : cb > 255 ? 255 : cb);
-			oR[i] = (uint8_t)(cr < 0 ? 0 : cr > 255 ? 255 : cr);
-		}
+		uint8_t *restrict oY = cells + (size_t)(cy - ylo) * 3 * ncols;
+
+		colour_bytes(steps, steps + ncols, steps + 2 * (size_t)ncols, ncols, video_range, oY, oY + ncols, oY + 2 * (size_t)ncols);
 		if (detail > 0) {
-			/* how many steps of Y (in 1/256ths) one of the sensor's makes here: the tone curve's slope, and all the gains */
-			uint16_t *restrict st = steep + (size_t)(cy - ylo) * ncols;
-			const float per = detail * q.wb[1] * (video_range ? 219.0f / 255 : 1) * 256 / 128;
-
-			for (uint32_t i = 0; i < ncols; i++) {
-				/* (where the brighter of red and green is: towards white in any colour it is flat) */
-				const uint16_t v = (ig[i] & 255) > (ir[i] & 255) ? ig[i] : ir[i];
-				const float s = (float)(v >> 8) * per * lg[i];
-
-				st[i] = (uint16_t)(s > 1023 ? 1023 : s);
-			}
+			colour_steep(steps, steps + ncols, gains + ncols, ncols, steepness, steep + (size_t)(cy - ylo) * ncols);
 		}
 	}
 	const int16_t low = video_range ? 16 * 16 : 0, high = video_range ? 235 * 16 : 255 * 16;
@@ -1940,8 +2101,13 @@ unpack_line(const struct hakios_camera_frame *f, const uint8_t *raw, int y, int 
 	}
 }
 
-#define STILL_GRAINS    8.0f            /* electrons in one 10-bit step at the least gain: a binned 1.4 um pixel, about */
-#define STILL_READ      1.3f            /* the reading's noise, in steps at the least gain */
+/*
+ * Electrons in one 10-bit step of a binned site, the mean of four, at the least gain; the reading's noise, in steps, there. (Round 154:
+ * they were 8 and 1.3, of one site and of an old sensor's. A 1.4 um site holds some 9000 electrons for 959 steps, and boot 164's four
+ * photographs were measured at a quarter of that noise or less.)
+ */
+#define STILL_GRAINS    32.0f
+#define STILL_READ      0.25f
 
 /*
  * The noise of a site: its square is `per' for each step of the level, and `reading' whatever the level. A frame of every pixel
@@ -2003,21 +2169,23 @@ isp_range(const struct isp *isp, const struct isp_merged *m)
 }
 
 /*
- * A darker frame: a quarter of the light, where something is white or AE has held the picture back for it. The gain goes first;
+ * A darker frame: a quarter of the light, where something is white or AE has held the picture back for it; in a room at night, where
+ * what is white is a lamp and many times brighter than all the rest, an eighth (round 154). The gain goes first;
  * then the time, but under a lamp, which flickers a hundred times a second, not below one of its beats.
  */
 #define DARK_TIMES      4
+#define DARK_LAMP       8               /* with four times the least gain and more */
 bool
 isp_dark(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
 {
 	const double gain = (double)f->gain / f->gain_unity, beat = 10e6 / (f->line_ns ? f->line_ns : 1);
-	const double less = gain < DARK_TIMES ? gain : DARK_TIMES;
-	double lines = f->exposure_lines / (DARK_TIMES / less);
+	const double times = gain >= 4 ? DARK_LAMP : DARK_TIMES, less = gain < times ? gain : times;
+	double lines = f->exposure_lines / (times / less);
 
 	if (s->bright < 0.85 * WHITE && !(isp->held < 0.97 && isp->held > 0)) {
 		return false;
 	}
-	if (f->exposure_lines >= beat && lines < beat && beat * DARK_TIMES / less > 1.8 * lines) {
+	if (f->exposure_lines >= beat && lines < beat) {
 		lines = less * f->exposure_lines / beat >= 1.8 ? beat : lines;
 	}
 	if (lines < 8) {

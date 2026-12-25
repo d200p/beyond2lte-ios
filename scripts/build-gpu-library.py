@@ -48,6 +48,8 @@ def main():
                     str(ROOT / 'userspace/b2l-gpu.c'), str(ROOT / 'userspace/b2l-mtltest.c'),
                     # S10 port, round 136: the phone's orientation, from the sensor hub
                     str(ROOT / 'userspace/b2l-orientation.c'),
+                    # S10 port, round 154: "not slowed down because of the battery's age", for Settings' battery health
+                    str(ROOT / 'userspace/b2l-aging.c'),
                     '-o', str(a.output)], check=True)
     plain_calls.convert_and_sign(a.output)
     data = a.output.read_bytes()

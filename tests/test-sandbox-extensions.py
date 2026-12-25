@@ -51,7 +51,10 @@ static bool allocation_fail;
 #define Z_ZERO 2
 static void *kalloc_data(size_t n,int flags){assert(!lock_depth&&flags==3);return allocation_fail?NULL:calloc(1,n);}
 static void kfree_data(void*p,size_t n){assert(!lock_depth&&n);free(p);}
-'''+f'\n#include "{header}"\n'+r'''
+/* round 154, b2l_sandbox_fence.h: which process may not hand on what it names */
+static proc_t fenced;static bool may_issue(proc_t p,const char*path,bool write){return p!=fenced||(!write&&strncmp(path,"/private/var/own",16)==0);}
+#define B2L_EXT_MAY_ISSUE(p,path,write) may_issue(p,path,write)
+'''+f'\n#include "{header.parent}/b2l_fence_rules.h"\n#include "{header}"\n'+r'''
 static struct b2l_ext_issue_args issueargs;
 static void putargs(const void*a,size_t n){memcpy(memory+0x1000,a,n);}
 static void setup(void){memset(memory,0,sizeof(memory));fail_write=false;strcpy((char*)memory+0x2000,"com.apple.app-sandbox.read-write");strcpy((char*)memory+0x3000,"/private/var/mobile/Library/Test");issueargs=(struct b2l_ext_issue_args){0x2000,0,0x3000,0,0x4000,0,0};}
@@ -98,6 +101,25 @@ static void test_spent_tokens(void){
  reset_registry();setup();while(token_count()<B2L_EXT_TOKENS-1)assert(!issue(&processes[0]));
  assert(!issue(&processes[0])&&!consume(&processes[1],&h2)&&!release(&processes[1],h2)&&b2l_ext_spent==1);
  allocation_fail=true;setup();assert(!issue(&processes[0])&&!b2l_ext_spent&&!consume(&processes[1],&h2));assert(issue(&processes[0])!=0);allocation_fail=false;
+}
+/* Round 154: what an extension reaches for the fence, and that an app hands on only its own. */
+static void test_reaches(void){
+ uint64_t h;reset_registry();setup();strcpy((char*)memory+0x3000,"/var/mobile/Media/DCIM/");
+ assert(!issue(&processes[0])&&!b2l_ext_reaches(processes[1].unique,"/private/var/mobile/Media/DCIM/a",false));   /* issued, not held */
+ assert(!consume(&processes[1],&h));
+ assert(b2l_ext_reaches(processes[1].unique,"/private/var/mobile/Media/DCIM/a",true)&&b2l_ext_reaches(processes[1].unique,"/private/var/mobile/Media/DCIM",false));
+ assert(!b2l_ext_reaches(processes[2].unique,"/private/var/mobile/Media/DCIM/a",false)&&!b2l_ext_reaches(processes[1].unique,"/private/var/mobile/Media/DCIMx",false));
+ assert(!release(&processes[1],h)&&!b2l_ext_reaches(processes[1].unique,"/private/var/mobile/Media/DCIM/a",false));
+ /* one that says read lets read; one for a service, or for "/", opens no file */
+ const char*readers[]={"com.apple.app-sandbox.read","com.apple.quicklook.readonly","com.apple.assets.read"};
+ for(unsigned i=0;i<3;i++){reset_registry();setup();strcpy((char*)memory+0x2000,readers[i]);strcpy((char*)memory+0x3000,"/private/var/x");
+  assert(!issue(&processes[0])&&!consume(&processes[1],&h)&&b2l_ext_reaches(processes[1].unique,"/private/var/x/y",false)&&!b2l_ext_reaches(processes[1].unique,"/private/var/x/y",true));}
+ reset_registry();setup();strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServicePhotos");strcpy((char*)memory+0x3000,"/");
+ assert(!issue(&processes[0])&&!consume(&processes[1],&h)&&!b2l_ext_reaches(processes[1].unique,"/private/var/mobile/Media/a",false));
+ reset_registry();setup();fenced=&processes[4];strcpy((char*)memory+0x3000,"/private/var/mobile/Media");assert(issue(fenced)==EPERM&&!token_count());
+ setup();strcpy((char*)memory+0x3000,"/private/var/own/a");assert(issue(fenced)==EPERM);
+ setup();strcpy((char*)memory+0x2000,"com.apple.app-sandbox.read");strcpy((char*)memory+0x3000,"/private/var/own/a");assert(!issue(fenced));
+ fenced=NULL;reset_registry();
 }
 static void test_native_container_classes(void){
  const char*names[]={"com.apple.sandbox.container","com.apple.sandbox.application-group","com.apple.sandbox.system-container","com.apple.sandbox.system-group"};
@@ -225,7 +247,7 @@ static void test_capacity_and_path_release(void){
 }
 static void *worker(void*arg){unsigned i=(unsigned)(uintptr_t)arg;for(unsigned n=0;n<300;n++){setup();struct b2l_ext_issue_args a=issueargs;putargs(&a,sizeof(a));assert(!b2l_extension_syscall(&processes[i],5,0x1000));uint64_t h;assert(!consume(&processes[i],&h));assert(!release(&processes[i],h));}return NULL;}
 static void test_concurrency(void){reset_registry();pthread_t ts[8];for(unsigned i=0;i<8;i++)assert(!pthread_create(&ts[i],NULL,worker,(void*)(uintptr_t)i));for(unsigned i=0;i<8;i++)assert(!pthread_join(ts[i],NULL));assert(!token_count()&&!handle_count());}
-int main(void){for(unsigned i=0;i<12;i++)processes[i]=(struct proc){10000+i,100+(int)i,20+i,true};test_issue_trace_budgets();test_native_container_classes();test_tcc_native_file_class();test_resource_kinds();test_basic();test_spent_tokens();test_copy_rollback();test_bindings_and_exit();test_publication_races();test_validation();test_capacity_and_path_release();test_concurrency();assert(!strstr(diag_output,"b2l-dev-"));assert(diag_used<16384);puts("B2L extension actual registry: native container and TCC file classes, service, driver and generic kinds, bounded per-class diagnostics, malformed-name rejection, ABI, transfer/owner/refcount, copies/rollback, forged/stale/bound tokens, malformed input, tokens good after a release and an exit, their limit, growth beyond old limits, Photos after 1024 issues, ENOMEM rollback, exit cleanup and 8-thread concurrency passed");}
+int main(void){for(unsigned i=0;i<12;i++)processes[i]=(struct proc){10000+i,100+(int)i,20+i,true};test_issue_trace_budgets();test_native_container_classes();test_tcc_native_file_class();test_resource_kinds();test_reaches();test_basic();test_spent_tokens();test_copy_rollback();test_bindings_and_exit();test_publication_races();test_validation();test_capacity_and_path_release();test_concurrency();assert(!strstr(diag_output,"b2l-dev-"));assert(diag_used<16384);puts("B2L extension actual registry: native container and TCC file classes, service, driver and generic kinds, bounded per-class diagnostics, malformed-name rejection, ABI, transfer/owner/refcount, copies/rollback, forged/stale/bound tokens, malformed input, tokens good after a release and an exit, their limit, growth beyond old limits, Photos after 1024 issues, ENOMEM rollback, exit cleanup and 8-thread concurrency passed");}
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-ext-test-') as td:
     d=pathlib.Path(td);(d/'test.c').write_text(body)

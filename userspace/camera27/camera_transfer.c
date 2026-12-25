@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "camera_entry.h"
+#include "camera_pool.h"
 #include "camera_trace.h"
 #include "camera_transfer_check.h"
 #include "scion_bootline.h"
@@ -164,11 +165,20 @@ both_unlocked(CVPixelBufferRef src, CVPixelBufferRef dst, CVPixelBufferLockFlags
 	CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
 }
 
+static void
+transfer_part(void *job, size_t part)
+{
+	struct m2m_job j = *(const struct m2m_job *)job;
+
+	j.part = (uint32_t)part;
+	m2m_run(&j);
+}
+
 /* the processor's transfer: 0, or the core's reason not to make it (nothing is written then) */
 static int
 own_transfer(void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, bool black)
 {
-	__block struct m2m_job job = { .options = black ? M2M_OPT_ZERO_FILL : 0 };
+	struct m2m_job job = { .options = black ? M2M_OPT_ZERO_FILL : 0 };
 	uint32_t to[4];
 	int r = M2M_EPLANE;
 
@@ -190,12 +200,7 @@ own_transfer(void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef ds
 	}
 	if (r == M2M_OK) {
 		job.parts = PARTS;
-		dispatch_apply(PARTS, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t part) {
-			struct m2m_job j = job;
-
-			j.part = (uint32_t)part;
-			m2m_run(&j);
-		});
+		hakios_camera_at_once(PARTS, &job, transfer_part);
 	}
 	both_unlocked(src, dst, 0);
 	if (r == M2M_OK) {

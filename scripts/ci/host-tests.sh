@@ -110,6 +110,11 @@ python3 tests/test_power.py
 python3 tests/test-input-transfer.py
 python3 tests/test_exec_gpu_ui.py
 python3 tests/test_exec_devices.py
+python3 tests/test_fence.py
+python3 tests/test-lifecycle.py
+python3 tests/test_random_seed.py
+python3 tests/test_sandbox_identity.py
+python3 tests/test-sandbox-extensions.py
 python3 tests/test_hakios_dev.py
 python3 tests/test_bt_slot.py
 python3 tests/test_bt_site.py
@@ -165,6 +170,7 @@ python3 tests/test_scratch_stores.py
 python3 tests/test_mg_refresh.py
 python3 tests/test_work_interval_turns.py
 python3 tests/test_orientation_start.py
+python3 tests/test_battery_age.py
 python3 tests/test_surface_layout.py
 python3 tests/test_surface_event.py
 python3 tests/test_pace.py
@@ -185,6 +191,7 @@ python3 tests/test_texture_memory.py
 python3 tests/test_texture_source.py
 python3 tests/test_metal_shown.py
 python3 tests/test_air_sincos.py
+python3 tests/test_air_rgb10a2.py
 python3 tests/test_module_once.py
 python3 tests/test_graphics_limit.py
 python3 tests/test_disk_cache_names.py
@@ -224,6 +231,7 @@ python3 tests/test_ipa_sign.py
 python3 tests/test_ipa_zip.py
 python3 tests/test_ipa_install.py
 python3 tests/test_metal_objects.py
+python3 tests/test_function_constants.py
 python3 tests/test_metal_wait.py
 python3 tests/test_metal_left.py
 python3 tests/test_shared_buffer.py

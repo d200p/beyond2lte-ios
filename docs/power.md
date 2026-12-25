@@ -213,4 +213,16 @@ Settings shows it only for a battery that has proved to be Apple's. On an iPhone
 (BatteryUsageUI) the relay below an `AppleBatteryAuth` of the pack's `PackIndex`, or it drops the pack. This battery has no such chip.
 That it is said to be trusted is the decision of the phone's owner; the capacity (2299 of 3273 mAh, 70 %) and the cycles are the
 fuel gauge's own, and `TrustedBatteryEnabled` is no, so nobody asks for the figures an iPhone's battery signs. `b2l_batt_trust=0` leaves it out.
-Not seen on the phone yet.
+In boot 164 powerd took the battery for a trusted one, and Settings showed a wheel all the same: see below.
+
+## Round 154 (boot 164): and why it still did not show
+
+Settings read the battery without one complaint: capacity, cycles, state. Then it asked whether the phone is slowed down because of an old
+battery (`getManagementState`), heard 0, "Unknown current state", and took that for "no data yet". Three places can answer: the peak power manager
+of the iPhone 16 Pro Max (`ApplePPM`, a chip this phone does not have), the notification
+`com.apple.thermalmonitor.ageAwareMitigationState`, and what PerfPowerServices last kept of it (0, read on the phone). On iPhones without that
+manager thermalmonitord publishes the notification's state; for this model it does not.
+
+backboardd's library says it now (`userspace/b2l-aging.c`): 2, "not slowed down", which is so, because nothing here lowers a frequency for the battery's
+age. To read: `battery's age: the phone is not slowed down because of it: said to iOS`. Settings should then say 70 % and, below 80, that the
+battery wants service. Not seen on the phone yet.

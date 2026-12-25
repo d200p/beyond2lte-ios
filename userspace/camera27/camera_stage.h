@@ -12,6 +12,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include "camera_pool.h"
 
 struct stage {
 	pthread_t       thread;
@@ -28,6 +29,7 @@ stage_thread(void *stage)
 	struct stage *g = stage;
 
 	pthread_setname_np("hakios-camera-pictures");
+	camera_thread_place(CAMERA_THREAD_PLACE);
 	pthread_mutex_lock(&g->lock);
 	for (;;) {
 		while (!g->busy && !g->ends) {

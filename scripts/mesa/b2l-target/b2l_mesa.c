@@ -109,6 +109,8 @@ fscreen_get_param(struct pipe_frontend_screen *fscreen, enum st_manager_param pa
  * of these the process can make and write: the mobile user's caches (Core
  * Animation's processes run as uid 501), /private/var/db, then
  * /private/var/tmp (one boot only).
+ * Round 154: an app the owner installed writes in none of them (the kernel's
+ * b2l_sandbox_fence.h): it keeps its shaders in its own folder's caches.
  */
 static const char *
 shader_cache_dir(void)
@@ -120,6 +122,13 @@ shader_cache_dir(void)
 		if ((mkdir(dirs[i], 0755) == 0 || errno == EEXIST) && access(dirs[i], W_OK) == 0) {
 			return dirs[i];
 		}
+	}
+	static char own[1024];
+	const char *home = getenv("HOME");
+	if (home != NULL && strstr(home, "/Containers/Data/") != NULL &&
+	    snprintf(own, sizeof(own), "%s/Library/Caches/b2l-mesa-cache", home) < (int)sizeof(own) &&
+	    (mkdir(own, 0755) == 0 || errno == EEXIST) && access(own, W_OK) == 0) {
+		return own;
 	}
 	return NULL;
 }

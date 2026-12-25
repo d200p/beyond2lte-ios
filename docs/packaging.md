@@ -71,9 +71,13 @@ XNU requires all 256 seed bytes. Packaging obtains those bytes directly from
 legacy `B2LXNU01` trailers, which supplied only 64 bytes, with a repackage error.
 
 The host seed changes when the image is packaged, **not on every reboot**.
-The loader prefers the firmware RNG. The static seed fallback is only for
-initial bring-up and is not sufficient for a production system's fresh boot
-entropy requirement.
+The loader prefers the firmware RNG, which this phone's firmware does not have.
+So the static seed is what XNU starts with, and two things make up for it since
+round 154: `scripts/attach-wifi-firmware.py` gives the private image a seed of
+its own (the CI's is in an artifact others can download; build 147's image on
+the phone still had the same), and before launchd starts the kernel stirs in 64
+bytes of the chip's own generator, asked of the secure world as Samsung's kernel
+does (`bsd/kern/b2l_random_seed.h`, the log's `B2L RANDOM`).
 
 ## Build the firmware profile
 

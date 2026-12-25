@@ -1705,6 +1705,72 @@ step(void)
 	vnodes_reuse(1);
 }
 
+static int
+cas_flags(vnode_t vp, uint32_t was, uint32_t now, uint32_t *is)
+{
+	struct fsioc_cas_bsdflags c = { was, now, 0xdeadbeef };
+	const int error = ioctl_it(vp, 0xc00c4114u, &c);
+
+	*is = c.actual_flags;
+	return error;
+}
+
+/* What FileProvider asks of a document and of a folder before Files opens it (round 154) */
+static void
+case_marks(void)
+{
+	vnode_t vp = opened(root, "document", VREG), dir = opened(root, "folder", VDIR), other = opened(root, "second", VREG);
+	uint32_t is, id = 7, id2 = 7;
+	uint64_t stats[5] = { 1 }, none = 0;
+
+	/* st_dev is the volume's device: FileProvider stops at one that is not more than nothing */
+	{
+		struct vnode_attr va;
+		struct vnop_getattr_args g = { .a_vp = vp, .a_vap = &va };
+
+		VATTR_INIT(&va);
+		VATTR_WANTED(&va, va_fsid);
+		CHECK(apfs_rw_getattr(&g) == 0 && va.va_fsid == 0x0e000002);
+	}
+	/* a mark: the number that tells this document from the others comes with it, and stays */
+	CHECK(put_bytes(vp, 0, "what it holds", 13, 0) == 0);
+	CHECK(ioctl_it(vp, RAMFSIOC_GET_DOCID, &id) == 0 && id == 0);
+	CHECK(cas_flags(vp, 0, UF_TRACKED, &is) == 0 && is == 0 && flags_of(vp) == UF_TRACKED);
+	CHECK(ioctl_it(vp, RAMFSIOC_GET_DOCID, &id) == 0 && id >= 3);
+	/* not what the program read: nothing changes, and it is told what they are */
+	CHECK(cas_flags(vp, 0, UF_TRACKED | UF_NODUMP, &is) == 0 && is == UF_TRACKED && flags_of(vp) == UF_TRACKED);
+	CHECK(cas_flags(vp, UF_TRACKED, UF_TRACKED | UF_NODUMP, &is) == 0 && is == UF_TRACKED && flags_of(vp) == (UF_TRACKED | UF_NODUMP));
+	CHECK(ioctl_it(vp, RAMFSIOC_GET_DOCID, &id2) == 0 && id2 == id);
+	CHECK(cas_flags(other, 0, UF_TRACKED, &is) == 0 && ioctl_it(other, RAMFSIOC_GET_DOCID, &id2) == 0 && id2 > id);
+	CHECK(cas_flags(dir, 0, UF_TRACKED, &is) == 0 && ioctl_it(dir, RAMFSIOC_GET_DOCID, &id2) == 0 && id2 > id && flags_of(dir) == UF_TRACKED);
+	/* the statistics of a folder: "nobody counts here" is an answer, and a file has none to keep */
+	CHECK(ioctl_it(dir, 0xc0284a20u, stats) == ENOTSUP && ioctl_it(vp, 0xc0284a20u, stats) == ENOTSUP);
+	CHECK(ioctl_it(dir, 0x80084a02u, &none) == 0 && ioctl_it(vp, 0x80084a02u, &none) == EINVAL);
+	vnode_put(other);
+	vnode_put(dir);
+	vnode_put(vp);
+	/* the flag that makes a file a compressed one, and a plain one again, both ways the same as chflags() */
+	vp = packed_file("squeezed", 12, 200000);
+	CHECK(flags_of(vp) == (UF_COMPRESSED | UF_NODUMP));
+	CHECK(cas_flags(vp, UF_NODUMP, 0, &is) == 0 && is == (UF_COMPRESSED | UF_NODUMP) && flags_of(vp) == is);
+	is_plain_bytes(vp, 200000);
+	CHECK(cas_flags(vp, UF_COMPRESSED | UF_NODUMP, UF_NODUMP | UF_TRACKED, &is) == 0 && flags_of(vp) == (UF_NODUMP | UF_TRACKED));
+	is_plain_bytes(vp, 200000);
+	CHECK(cas_flags(vp, UF_NODUMP | UF_TRACKED, UF_COMPRESSED | UF_NODUMP | UF_TRACKED, &is) == 0 && flags_of(vp) == (UF_NODUMP | UF_TRACKED));
+	(void)fork_put(vp, 12, 200000, 65536);                  /* (nothing said how: not taken, until something does) */
+	head_put(vp, 12, 200000, "", 0);
+	CHECK(cas_flags(vp, UF_NODUMP | UF_TRACKED, UF_COMPRESSED | UF_TRACKED, &is) == 0 && flags_of(vp) == (UF_COMPRESSED | UF_TRACKED));
+	is_plain_bytes(vp, 200000);
+	vnode_put(vp);
+	unmount_it();
+	CHECK(mount_it() == 0);
+	vp = opened(root, "document", VREG);
+	CHECK(flags_of(vp) == (UF_TRACKED | UF_NODUMP) && ioctl_it(vp, RAMFSIOC_GET_DOCID, &id2) == 0 && id2 == id);
+	CHECK(unlink_name(root, "document") == 0 && cas_flags(vp, UF_TRACKED | UF_NODUMP, 0, &is) == 0);
+	vnode_put(vp);
+	ALIVE();
+}
+
 static void
 case_random(int rounds)
 {
@@ -1782,7 +1848,7 @@ main(int argc, char **argv)
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "refused", case_refused }, { "emptied", case_emptied },
-		{ "classes", case_classes }, { "swap", case_swap },
+		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
 	};
 	const uint32_t absent = 0xffffffffu, zeroes = 0xfffffffeu;
 	uint32_t *map, held = 0;

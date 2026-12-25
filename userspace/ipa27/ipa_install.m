@@ -882,8 +882,8 @@ offer(NSString *path)
 		refuse(file, @"Lo spazio sul telefono non basta.");
 		return;
 	}
-	NSString *text = [NSString stringWithFormat:@"Versione %@\n%@\n%.0f MB\n\nNon viene dall'App Store. Su questo telefono le app non sono isolate tra loro: "
-	    "potrà leggere anche i dati delle altre. Installala solo se ti fidi di chi l'ha fatta.",
+	NSString *text = [NSString stringWithFormat:@"Versione %@\n%@\n%.0f MB\n\nNon viene dall'App Store. Non potrà aprire i file delle altre app, "
+	    "le foto e i messaggi, ma installala solo se ti fidi di chi l'ha fatta.",
 	    [version isKindOfClass:NSString.class] ? version : @"—", identifier, (double)f.unpacked / 1e6];
 
 	show([NSString stringWithFormat:@"Vuoi installare «%@»?", name], text, @"Installa", ^(bool yes) {
@@ -989,8 +989,67 @@ watch(NSString *place)
 	dispatch_resume(source);
 }
 
+static dispatch_source_t waits;                  /* for Files' folder to be made; nil when it is there */
+
+/*
+ * Files' folder is made when Files is opened for the first time, perhaps long after SpringBoard started: until then the
+ * place where it will be is watched, first the groups' and then its own container. (Round 154: it was looked for once, a
+ * minute after the start, and a phone whose Files had never been opened was never asked anything.)
+ */
 static void
-find_folder(void)
+seek_folder(void)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSString *place = GROUPS, *there = nil;
+	BOOL is_folder = NO;
+
+	if (folder != nil) {
+		return;
+	}
+	for (NSString *one in [fm contentsOfDirectoryAtPath:GROUPS error:NULL]) {
+		NSString *path = [GROUPS stringByAppendingPathComponent:one];
+		NSDictionary *d = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:
+		    [path stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]] error:NULL];
+
+		if ([d[@"MCMMetadataIdentifier"] isEqual:FILES_GROUP]) {
+			place = path;
+			there = [path stringByAppendingPathComponent:@"File Provider Storage"];
+			break;
+		}
+	}
+	if (there != nil && [fm fileExistsAtPath:there isDirectory:&is_folder] && is_folder) {
+		folder = there;
+		watch(folder);
+		watch([folder stringByAppendingPathComponent:@"Downloads"]);
+		say("ipa: %{public}s", watched.count == 0 ? "Files' folder cannot be watched" : "waits for files");
+		look_around();
+		return;
+	}
+	const int fd = open(place.fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
+
+	if (fd < 0) {
+		say("ipa: Files has no folder, and where it will be cannot be watched");
+		return;
+	}
+	say("ipa: Files has no folder of its own yet: waits for it");
+	const dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, DISPATCH_VNODE_WRITE, work_queue);
+
+	dispatch_source_set_event_handler(source, ^{
+		if (waits == nil) {
+			return;
+		}
+		dispatch_source_cancel(waits);
+		waits = nil;
+		/* (what makes the container goes on writing in it for a moment) */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), work_queue, ^{ seek_folder(); });
+	});
+	dispatch_source_set_cancel_handler(source, ^{ close(fd); });
+	waits = source;
+	dispatch_resume(source);
+}
+
+static void
+begin(void)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
 	const int mark = open(STARTS, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -1005,24 +1064,11 @@ find_folder(void)
 		close(mark);
 	}
 
-	for (NSString *one in [fm contentsOfDirectoryAtPath:GROUPS error:NULL]) {
-		NSString *path = [GROUPS stringByAppendingPathComponent:one];
-		NSDictionary *d = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:
-		    [path stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]] error:NULL];
-
-		if ([d[@"MCMMetadataIdentifier"] isEqual:FILES_GROUP]) {
-			folder = [path stringByAppendingPathComponent:@"File Provider Storage"];
-			watch(folder);
-			watch([folder stringByAppendingPathComponent:@"Downloads"]);
-			break;
-		}
-	}
-	say("ipa: %{public}s", folder == nil ? "Files has no folder of its own yet" : watched.count == 0 ? "Files' folder cannot be watched" : "waits for files");
 	[asked addObjectsFromArray:strings_only([NSArray arrayWithContentsOfURL:[NSURL fileURLWithPath:ASKED] error:NULL])];
 	/* what an installation cut short left behind */
 	(void)[fm removeItemAtPath:WORK error:NULL];
 	(void)unlink(STARTS);
-	look_around();
+	seek_folder();
 }
 
 /* ---- installd -------------------------------------------------------------------------------------------------------------- */
@@ -1055,5 +1101,5 @@ start(void)
 	asked = [NSMutableArray array];
 	watched = [NSMutableArray array];
 	/* (after the Home screen's first minute: the start is not made longer, and Files' folder is there by then) */
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), work_queue, ^{ find_folder(); });
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), work_queue, ^{ begin(); });
 }

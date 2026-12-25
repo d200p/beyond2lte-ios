@@ -1,11 +1,12 @@
 # Installing an .ipa on the phone
 
-Round 153, `userspace/ipa27`. Written and tested on a computer; not run on the phone yet.
+Round 153, `userspace/ipa27`. In build 147 on the phone (boot 164); no app was installed with it yet: touching an `.ipa` in Files froze
+Files, which was the data volume's driver (round 154), and the question never came because Files' folder did not exist yet.
 
 ## For who uses it
 
 1. Get the `.ipa` into **Files**: download it in Safari, or move it to *On My iPhone* or its *Downloads*.
-2. SpringBoard asks **«Vuoi installare …?»** with the app's version, identifier and size. *Annulla* leaves the file alone; it is
+2. Nothing has to be touched: within a few seconds SpringBoard asks **«Vuoi installare …?»** with the app's version, identifier and size. *Annulla* leaves the file alone; it is
    not asked about again until it is renamed or replaced.
 3. After **Installa** it says how it went. The app is on the Home Screen or in the App Library and is deleted as any other.
 
@@ -16,14 +17,14 @@ reason is said:
 - **the App Store's with that protection taken away** (`SC_Info`, `iTunesMetadata.plist`, or the App Store's certificate in the
   signature): the installer does not take copies of that kind.
 
-**The question also says that apps are not kept apart here.** This kernel enforces no sandbox
-([policy](sandbox-policy.md)): an installed app can read the others' data. Install what you trust.
+**What such an app can reach.** Since round 154 the kernel keeps it to its own folder and to what iOS hands to it
+([the fence](sandbox-policy.md#the-fence-round-154)). It is not Apple's sandbox, and the question still says so: install what you trust.
 
 ## How it works
 
 | Step | Where | What |
 | --- | --- | --- |
-| Waiting | SpringBoard | Two `dispatch` sources on the folders of Files: nothing runs while no file changes. It starts a minute after the Home Screen |
+| Waiting | SpringBoard | Two `dispatch` sources on the folders of Files: nothing runs while no file changes. It starts a minute after the Home Screen; while Files has no folder of its own, which it gets when it is first opened, the place where it will be is watched instead (round 154) |
 | Looking | `ipa_zip.h`, `ipa_macho.h` | The archive is read where it lies (`mmap`). A name or a link that leaves the app's folder, a wrong sum, an entry with a password: refused |
 | Asking | `ipa_install.m` | A window of its own on the phone's screen, never the car's, and not over the lock screen |
 | Signing | `ipa_macho.h` | Every program inside first, then the app: an ad hoc CodeDirectory (0x20400, SHA-256), `CodeResources`, entitlements in XML and DER. A fat program keeps its arm64 part |

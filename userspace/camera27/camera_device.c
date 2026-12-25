@@ -77,6 +77,8 @@
 #define say_value hakios_camera_say_value
 #define say_once hakios_camera_say_once
 #include "camera_af.h"          /* the focus, by contrast; it uses say() */
+#define CAMERA_POOL_BODY
+#include "camera_pool.h"        /* the pieces of a picture on every processor */
 #include "camera_stage.h"       /* a frame's pictures on a thread of their own */
 #include "camera_whole.h"       /* photographs of every pixel */
 
@@ -1076,10 +1078,29 @@ past_next(struct past *p, uint8_t *frame, size_t bytes)
 	return place;
 }
 
+/* what the viewfinder waits for (camera_pool.h; cam_pool=N on the boot line: so many threads beside the one that asks, 0 dispatch's) */
+static struct pool pool;
+
 static void
-at_once(size_t n, void *context, void (*work)(void *context, size_t i))
+pool_once(void)
 {
-	dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), context, work);
+	const long helpers = scion_boot_arg_number("cam_pool", 7);
+
+	pool_begin(&pool, helpers < 0 ? 0 : (unsigned)helpers);
+	say("the viewfinder's pieces: %u threads of ours, at %d", pool.helpers, CAMERA_THREAD_PLACE);
+}
+
+void
+hakios_camera_at_once(size_t n, void *context, void (*work)(void *context, size_t i))
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+	pthread_once(&once, pool_once);
+	if (pool.helpers == 0) {
+		dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), context, work);
+	} else {
+		pool_apply(&pool, n, context, work);
+	}
 }
 
 /* (a photograph beside the viewfinder: whose pictures go first) */
@@ -1512,12 +1533,12 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			frame[n] = s->past.frame[n - 1];
 		}
 		made.zoom = still_zoom(isp->zoom, s->zoom);
-		picture_photograph(&m, &made, frame, n, s->past.dark, at_once);
+		picture_photograph(&m, &made, frame, n, s->past.dark, hakios_camera_at_once);
 	} else {
 		/* (16 pieces: each works out some rows around its own as well, and with 32 of them that was a quarter of the work) */
 		struct render_job job = { isp, f, raw, m.draw, m.format, m.width, m.height, 16, false };
 
-		at_once(job.pieces, &job, render_piece);
+		hakios_camera_at_once(job.pieces, &job, render_piece);
 	}
 	picture_end(&m, metadata);
 	picture_give(out, &m, f->time);
@@ -2070,6 +2091,7 @@ worker(void *context)
 	uint8_t *other = NULL;                          /* the buffer the pictures are being made from, when nobody keeps it */
 
 	pthread_setname_np("hakios-camera");
+	camera_thread_place(CAMERA_THREAD_PLACE);
 	if (device < 0 || w == NULL) {
 		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(errno));
 		free(w);

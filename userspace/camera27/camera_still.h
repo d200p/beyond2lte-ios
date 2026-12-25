@@ -46,7 +46,7 @@ struct still {
 	int width, height;              /* the sensor's */
 	int wide, first, lines;         /* the planes': columns with the pads, the first line's number (even), how many */
 	struct still_grain grain;       /* one frame's noise */
-	float rough;                    /* the sensor's gain, as far as the noise left goes: several frames made one are as if of a lower one */
+	float rough;                    /* the noise's square that is left, over a binned site's at the least gain */
 	float *mosaic, *green, *smooth, *diff[2], *tmp[2], *luma, *sharp, *chroma[2];
 };
 
@@ -57,6 +57,28 @@ still_noise(float v, float times, struct still_grain grain)
 	const float steps = v > 0 ? v / times : 0;
 
 	return times * times * (steps * grain.per + grain.reading);
+}
+
+/*
+ * Steps 2 to 4 go by the root of the levels (round 154). Beside a lamp that is ten times white a sum or a difference of levels is all the
+ * lamp's: the colours made out of them were pink and green dots around every light. Of the roots, one step is about as much to the
+ * eye, and about as much noise, wherever it is.
+ */
+#define STILL_UNDER     64.0f           /* what is let in below black, or the noise there would be cut off on one side */
+
+static inline float
+still_root(float v)
+{
+	return __builtin_sqrtf(v > -STILL_UNDER ? v + STILL_UNDER : 0);
+}
+
+/* still_noise() of a root */
+static inline float
+still_root_noise(float u, float times, struct still_grain grain)
+{
+	const float v = u * u > 1 ? u * u : 1;
+
+	return still_noise(v - STILL_UNDER, times, grain) / (4 * v);
 }
 
 /* the noise's square left at each column of a line of the planes, over one frame's: 1 but where several were made one */
@@ -160,7 +182,12 @@ still_levels(struct still *s, int *line)
 		}
 	}
 	for (int j = 2; j < s->lines - 2; j++) {
-		memcpy(s->mosaic + (size_t)j * s->wide, s->smooth + (size_t)j * s->wide, sizeof(float) * (size_t)s->wide);
+		float *restrict o = s->mosaic + (size_t)j * s->wide;
+		const float *restrict m = s->smooth + (size_t)j * s->wide;
+
+		for (int x = 0; x < s->wide; x++) {
+			o[x] = still_root(m[x]);
+		}
 	}
 }
 
@@ -169,6 +196,7 @@ static void
 still_green(struct still *s)
 {
 	const int W = s->wide;
+	const float white = still_root(s->p.clip);
 
 	for (int j = 2; j < s->lines - 2; j++) {
 		const float *restrict m = s->mosaic + (size_t)j * W;
@@ -182,14 +210,18 @@ still_green(struct still *s)
 			const int x = 2 * i + k;
 			const float l = m[x - 1], r = m[x + 1], u = m[x - W], d = m[x + W], own = m[x];
 			const float across = 2 * own - m[x - 2] - m[x + 2], down = 2 * own - m[x - 2 * W] - m[x + 2 * W];
+			const float least = l < r ? l : r, most = l < r ? r : l, low = u < d ? u : d, high = u < d ? d : u;
 			float ax = (l > r ? l - r : r - l) + (across < 0 ? -across : across);
 			float ay = (u > d ? u - d : d - u) + (down < 0 ? -down : down);
 
-			ax = ax * ax + 1;
-			ay = ay * ay + 1;
+			ax = ax * ax + 0.02f;
+			ay = ay * ay + 0.02f;
 			float v = (((l + r) * 0.5f + across * 0.25f) * ay + ((u + d) * 0.5f + down * 0.25f) * ax) / (ax + ay);
+			/* (beyond what is on both sides of it by half their difference at most, or a thin line would be lost) */
+			const float bottom = least < low ? least : low, top = most > high ? most : high, room = (top - bottom) * 0.5f;
 
-			v = v > s->p.clip ? s->p.clip : v;
+			v = v > top + room ? top + room : v < bottom - room ? bottom - room : v;
+			v = v > white ? white : v < 0 ? 0 : v;
 			g[x] = v;
 			diff[i] = own - v;
 		}
@@ -198,7 +230,7 @@ still_green(struct still *s)
 
 /*
  * 3: the differences averaged with those of the 5x5 cells around, `step` cells apart, that could be the same colour. A
- * neighbour counts in full when it is the same, and not at all three times the expected noise away.
+ * neighbour counts in full when it is the same, and not at all a little over twice the expected noise away.
  */
 static void
 still_colours(struct still *s, int step, int from, int to)
@@ -215,13 +247,13 @@ still_colours(struct still *s, int step, int from, int to)
 
 		still_less(s, 2 * j, less);
 		for (int i = 0; i < W; i++) {
-			const float v = g[2 * i + column], green = still_noise(v, s->p.wb[1], s->grain);
-			const float n = still_noise(v + dr[i], s->p.wb[0], s->grain) + still_noise(v + db[i], s->p.wb[2], s->grain) + 1.5f * green;
+			const float v = g[2 * i + column], green = still_root_noise(v, s->p.wb[1], s->grain);
+			const float n = still_root_noise(v + dr[i], s->p.wb[0], s->grain) + still_root_noise(v + db[i], s->p.wb[2], s->grain) + 1.5f * green;
 
 			total[i] = 1;
 			red[i] = dr[i];
 			blue[i] = db[i];
-			limit[i] = 1 / (9 * n * less[2 * i] + 1);
+			limit[i] = 1 / (5 * n * less[2 * i] + 0.01f);
 		}
 		for (int v = -2; v <= 2; v++) {
 			for (int h = -2; h <= 2; h++) {
@@ -256,7 +288,7 @@ still_colours(struct still *s, int step, int from, int to)
 static void
 still_calm(struct still *s, int from, int to, float *restrict total, float *restrict sum, float *restrict limit, float *restrict less)
 {
-	const float most = s->rough <= 1 ? 0.35f * s->rough : s->rough >= 16 ? 0.85f : 0.35f + 0.5f * (s->rough - 1) / 15;
+	const float most = s->rough <= 1 ? 0.25f * s->rough : s->rough >= 16 ? 0.7f : 0.25f + 0.45f * (s->rough - 1) / 15;
 	const int W = s->wide;
 
 	for (int j = from; j < to; j++) {
@@ -272,7 +304,7 @@ still_calm(struct still *s, int from, int to, float *restrict total, float *rest
 			/* (by the level around it: a site the noise has made dark would be taken for one with little noise) */
 			const float level = (4 * g[x] + g[x - 1] + g[x + 1] + u[x] + d[x]) * 0.125f;
 
-			limit[x] = 1 / (9 * still_noise(level > g[x] ? level : g[x], s->p.wb[1], s->grain) * less[x] + 1);
+			limit[x] = 1 / (9 * still_root_noise(level > g[x] ? level : g[x], s->p.wb[1], s->grain) * less[x] + 0.01f);
 		}
 		for (int i = 0; i < 8; i++) {
 			const float *n = around[i];
@@ -326,6 +358,7 @@ still_curve(struct still *s, int from, int to, float *red, float *blue)
 			float t[3];
 
 			for (int c = 0; c < 3; c++) {
+				v[c] = v[c] > 0 ? v[c] * v[c] - STILL_UNDER : -STILL_UNDER;
 				v[c] = v[c] > q.clip ? q.clip : v[c];
 			}
 			for (int c = 0; c < 3; c++) {
@@ -348,7 +381,7 @@ static void
 still_sharpen(struct still *s, int from, int to)
 {
 	const int W = s->wide;
-	const float more = s->rough <= 2 ? 0.9f : s->rough >= 16 ? 0.2f : 0.9f - 0.7f * (s->rough - 2) / 14, core = 1 + 0.5f * s->rough;
+	const float more = s->rough <= 2 ? 0.5f : s->rough >= 16 ? 0.2f : 0.5f - 0.3f * (s->rough - 2) / 14, core = 1.5f + 0.5f * s->rough;
 
 	for (int j = from; j < to; j++) {
 		const float *restrict m = s->luma + (size_t)j * W, *restrict u = m - W, *restrict d = m + W;
@@ -395,14 +428,13 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
 	cfa(f->bayer, s.colour);
 	pipe_init(isp, &s.p);
-	const float gain = f->gain_unity && f->gain > f->gain_unity ? (float)f->gain / f->gain_unity : 1;
 
-	s.grain = still_grain(f);
+	s.grain = isp->merged != NULL ? (struct still_grain){ isp->merged->per, isp->merged->reading } : still_grain(f);
 	if (isp->merged != NULL && (isp->merged->width != s.width || isp->merged->height != s.height)) {
 		return;
 	}
-	/* (a site of a frame of every pixel is twice as noisy as one of the others at the same gain) */
-	s.rough = (f->whole == 2 ? 2 : 1) * (isp->merged != NULL ? gain * __builtin_sqrtf(isp->merged->mean) : gain);
+	/* how rough: the noise's square that is left at a middling level, over a binned site's at the least gain */
+	s.rough = still_noise(100, 1, s.grain) * (isp->merged != NULL ? isp->merged->mean : 1) / (100 / STILL_GRAINS);
 
 	/* where a row or column of the picture is on the sensor; its rows go up when it is turned */
 	const float sx = 2.0f * cw / width, sy = 2.0f * ch / height;
