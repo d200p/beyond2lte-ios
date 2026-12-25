@@ -97,7 +97,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             const unsigned top=read32(buf+off+8), length=read32(buf+off+12);
             assert(top>200 && length>150 && top+length<900 && read32(buf+off+16)==22);
             if (!strcmp(name,"volume-up-button-location")) up_ends=top+length;
-            else if (!strcmp(name,"volume-down-button-location")) assert(top==up_ends);
+            else if (!strcmp(name,"volume-down-button-location")) assert(top>=up_ends && top<up_ends+60);
             else assert(!strcmp(name,"side-button-location"));
         }
         assert(strcmp(name,"carplay-2") && strcmp(name,"wlan.lowlatency"));  /* not claimed */

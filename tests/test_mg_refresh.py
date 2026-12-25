@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 seed = (ROOT / 'xnu-overlay/bsd/kern/b2l_persona_seed.c').read_text(encoding='utf-8')
 sound = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LSound.cpp').read_text(encoding='utf-8')
 
-NAME = 'buttons-v10'
+NAME = 'buttons-v11'
 # what the loader says of the product (uefi/XnuLoader/DeviceTree.c), node by node
 LOADER = {
     'product': 'product-name model board-config product-description artwork-device-idiom artwork-device-subtype '

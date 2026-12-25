@@ -238,9 +238,10 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * for power and volume up, 4/10 for volume down. Measured with a ruler and
      * against the panel's own picture, from the phone's top edge, which is 3.9 mm
      * above the picture: volume 19 to 38 mm, one key for both, and power 27.5 to
-     * 37.5; right to 2 mm. The key below volume (46 to 56) has no name in iOS. */
+     * 37.5; right to 2 mm. Volume down is 2 mm lower than its half of that key: so
+     * the phone's owner, looking at it. The key below volume (46 to 56) has no name in iOS. */
     {
-        b2l_u32 up[5] = { 1440, 3040, 327, 206, 22 }, down[5] = { 1440, 3040, 533, 206, 22 }, side[5] = { 1440, 3040, 512, 217, 22 };
+        b2l_u32 up[5] = { 1440, 3040, 327, 206, 22 }, down[5] = { 1440, 3040, 576, 206, 22 }, side[5] = { 1440, 3040, 512, 217, 22 };
         prop(&w, &product, "volume-up-button-location", up, sizeof(up));
         prop(&w, &product, "volume-down-button-location", down, sizeof(down));
         prop(&w, &product, "side-button-location", side, sizeof(side));

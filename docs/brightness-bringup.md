@@ -94,4 +94,5 @@ SpringBoard takes 3/10 of the height for power and volume up and 4/10 for
 volume down. Since round 152 the S10's own are there
 (`uefi/XnuLoader/DeviceTree.c`), measured with a ruler on two photographs and
 against a picture on the panel: volume 19 to 38 mm from the phone's top edge,
-power 27.5 to 37.5, right to about 2 mm.
+power 27.5 to 37.5, right to about 2 mm; volume down then put 2 mm lower, as
+its owner saw it.
