@@ -619,6 +619,15 @@ copied(struct place *p, const struct b2l_mfc_frame *f)
 	return (int)p->copy_region;
 }
 
+/* four bytes of what the block says of its stream, as they are read; 0 past its end */
+static uint32_t
+header_word(const struct b2l_mfc_enc_open *o, uint32_t word)
+{
+	const uint8_t *b = o->header + 4 * word;
+
+	return 4 * word + 4 > o->header_bytes ? 0 : (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+}
+
 static int
 session_open(struct place *p, struct b2l_mfc_enc_open *o)
 {
@@ -658,6 +667,9 @@ session_open(struct place *p, struct b2l_mfc_enc_open *o)
 	if (sessions_said < SESSIONS_SAID) {
 		say(" %u: %s: %ux%u in rows of %u, %u kbit/s (%s), %u a second, profile %u, level %u\n", (uint32_t)(p - places), p->who, set.width,
 		    set.height, set.y_stride, set.bitrate / 1000, set.constant ? "a limit" : "an average", set.fps, set.profile, set.level);
+		/* (how the picture's levels are to be read is in it: a car that shows it too bright, or not) */
+		say(" %u: levels %s, colours %u %u %u; its header %08x %08x %08x %08x %08x\n", (uint32_t)(p - places), set.full_range ? "0 to 255" : "16 to 235",
+		    set.primaries, set.transfer, set.matrix, header_word(o, 0), header_word(o, 1), header_word(o, 2), header_word(o, 3), header_word(o, 4));
 	}
 	return 0;
 }

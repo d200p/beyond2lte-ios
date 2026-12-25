@@ -975,3 +975,12 @@ CarPlay runs since boot 160 (the car invites, the phone calls, each picture is g
 of the processor's cores. The object in front of iOS's encoder now gives the pictures to the video codec block
 (docs/video-decoder.md, "the block encodes too"), and to iOS's encoder as before if the block refuses. Nothing else of the way
 changed: 'ftvc', the average rate of 5 Mbit/s under the car's limit of 6, one picture in, one out. `b2l_mfc_enc=0` is round 150's way.
+
+## Light and dark (boots 159 to 162)
+
+The car says nothing about day and night: its `/info` has no `nightMode` (`Initial nightMode: disabled`, error -12782 for whoever
+asks), and among some 930 commands of a drive there is no `setNightMode`. iOS then goes by the sun ("night-fallback"): dark after
+sunset at the place where the telephone is. It learns the place anew with each session, and without a receiver of satellites only
+from Wi-Fi networks, of which one at a time is heard beside the car's: 58 and 55 seconds. Until then the theme is the light one. The
+choice in CarPlay's own settings is obeyed at once (always dark: every scene within 0.1 s, boot 162). Nothing to put right in the
+kernel; satellites would make the minute shorter.
