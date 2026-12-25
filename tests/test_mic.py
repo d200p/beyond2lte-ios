@@ -107,6 +107,8 @@ int main() {
  assert(b2l_pmic_rw(1, 0x57, 1, &v) == 0 && calls == 1 && last[0] == 0x157 && last[1] == 0xe801 && v == 0xe8 && !waited);
  assert(b2l_pmic_rw(1, 0x57, 0, &v) == 0 && calls == 2 && last[1] == 0 && v == 0xab);
  for (unsigned reg = 0; reg < 0x200; reg++) { v = 0x28; const unsigned was = calls; assert((b2l_pmic_rw(1, reg, 1, &v) == 0) == (reg == 0x57)); assert(calls == was + (reg == 0x57)); }
+ /* round 151: and the NFC controller's, on or off, at 1.8 V and nothing else */
+ for (unsigned x = 0; x < 256; x++) { v = (uint8_t)x; assert((b2l_pmic_rw(1, 0x5b, 1, &v) == 0) == ((x & 63) == 44)); }
  for (unsigned x = 0; x < 256; x++) { v = (uint8_t)x; assert((b2l_pmic_rw(1, 0x57, 1, &v) == 0) == ((x & 63) <= 40)); }
  v = 0; const unsigned was = calls;
  for (unsigned type = 0; type < 16; type++) if (type != 1) assert(b2l_pmic_rw(type, 0x57, 0, &v) == -1 && b2l_pmic_rw(type, 0x57, 1, &v) == -1);
@@ -138,7 +140,7 @@ int main() {
     "@@SUPPLY@@", (ROOT / "xnu-overlay/bsd/dev/ssp/b2l_hub_supply.h").read_text(encoding="utf-8")).replace(
     "@@CLOCK@@", cut(clock, "#define B2L_RTC_CHANNEL", "/* One MFD request") + cut(clock, "/* The registers' bytes", "#endif /* _B2L_RTC_H")).replace(
     "@@CALL@@", cut(mali, "int\nB2LMali::pmicCall(", 'extern "C" void\nb2l_pmic_power_off_prepare(')).replace(
-    "@@RW@@", cut(mali, 'extern "C" int\nb2l_pmic_rw(', "bool\nb2l_mali_queue_idle("))
+    "@@RW@@", cut(mali, "static bool\nb2l_pmic_may_write(", "bool\nb2l_mali_queue_idle("))
 
 TEST = HARNESS + r'''
 int main(void) {

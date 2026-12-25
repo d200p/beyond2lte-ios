@@ -28,7 +28,11 @@ PRE = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <sched.h>
-#define yield() sched_yield()
+/* Who waits here waits by yield(). The made-up clock goes on when somebody has looked at it since: a machine that takes the
+ * processor away from the test's own thread for a millisecond (GitHub's, round 151) must not let half a second go by between
+ * two of its lines. With nobody looking it still goes, two hundred times slower. */
+static unsigned looks;
+#define yield() (__atomic_fetch_add(&looks, 1, __ATOMIC_SEQ_CST), (void)sched_yield())
 #define B2L_DIAGNOSTIC_READ_ONLY 0
 typedef uintptr_t vm_offset_t;
 typedef uint64_t ppnum_t, addr64_t;
@@ -412,11 +416,16 @@ static void run(unsigned bell)
 static void *controller(void *unused)
 {
     (void)unused;
+    unsigned seen = 0, alone = 0;
     while (!__atomic_load_n(&stop_controller, __ATOMIC_SEQ_CST)) {
         int raise = 0;
         pthread_mutex_lock(&model);
         /* 5 us; 200 while nothing is left but the command that never ends, whose five seconds were a million turns. */
-        __atomic_store_n(&ticks, ticks + (stuck && !rung ? 200000 : 5000), __ATOMIC_SEQ_CST);
+        const unsigned looked = __atomic_load_n(&looks, __ATOMIC_SEQ_CST);
+        if (looked != seen || ++alone == 200) {
+            __atomic_store_n(&ticks, ticks + (stuck && !rung ? 200000 : 5000), __ATOMIC_SEQ_CST);
+            seen = looked, alone = 0;
+        }
         if (rung && !fatal_now) {
             unsigned bell = roll() % 32;
             while (!(rung >> bell & 1)) bell = (bell + 1) % 32;                 /* in no order */
@@ -433,7 +442,7 @@ static void *controller(void *unused)
         raise = (status_bits & enabled) && handler && !no_interrupts;
         pthread_mutex_unlock(&model);
         if (raise) handler(NULL, 281);
-        yield();
+        sched_yield();
     }
     __atomic_store_n(&controller_stopped, 1, __ATOMIC_SEQ_CST);
     return NULL;
@@ -448,7 +457,7 @@ static void *caller(void *unused)
             calls[i].function(NULL, NULL);
             __atomic_fetch_add(&calls[i].runs, 1, __ATOMIC_SEQ_CST);
         }
-        yield();
+        sched_yield();
     }
     return NULL;
 }
@@ -761,6 +770,7 @@ int main(int argc, char **argv)
     assert(l.sleeps == B2L_UFS_REST_TRIES + 1 && l.asleep && !calls[1].set);
     b2l_ufs_transport_rested(r);
     assert(r[B2L_UFS_REST_TIMES] == 1 && r[B2L_UFS_REST_TICKS] > 1600000000u && !r[B2L_UFS_REST_WAKE_TICKS]);
+    wait_for(5000000);
     assert(!b2l_ufs_transport_read(3, 1, big[1]) && is(big[1], 3, 1) && link_up());
     b2l_ufs_transport_rested(r);
     assert(!r[B2L_UFS_REST_TIMES] && r[B2L_UFS_REST_TICKS] && r[B2L_UFS_REST_TICKS] < 100000000u && r[B2L_UFS_REST_WAKE_MOST] == r[B2L_UFS_REST_WAKE_TICKS] && r[B2L_UFS_REST_WAKE_MOST]);
