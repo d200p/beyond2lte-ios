@@ -477,7 +477,8 @@ phone yet**.
   with 10 ms at the least gain and opens it again beyond 30 ms, with three seconds between two moves. `b2l_camera_iris=0` leaves it out.
 - **Its test.** 50 seconds after every start, if no camera has been open: open, closed, open, slowly enough to be seen in the lens,
   and each time where the sensor beside its blades finds it. One that answers and does not move is not used in that boot: every
-  exposure would be wrong by 2.6 times. `b2l_camera_iris=2`: without the test.
+  exposure would be wrong by 2.6 times. `b2l_camera_iris=2`: without the test. In boot 163 it failed for want of the lens motor's 3.3 V,
+  which moves the blades and which only a stream had on: the processor obeyed, the sensor said 16 each time. It is switched on now.
 - **Two exposures in one photograph.** Where something is white in the picture, one more frame is taken with a quarter of the light
   (half, under a lamp that flickers), a tenth of a second before the photograph is made. `camera_merge.h` puts it where the
   others are full, and the picture's white goes up to eight times the sensor's, drawn into what is there from a third of white on.

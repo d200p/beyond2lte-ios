@@ -232,8 +232,8 @@ static void device_writes(struct bus *b, uint8_t byte)
 		CHECK(b->first[0] == 0 && (b->first[1] == 0x63 ? byte == 1 || byte == 2 : b->first[1] == 0x61 && (byte == 1 || byte == 0x10)), "the iris's register %02x%02x gets %x", b->first[0], b->first[1], byte);
 		CHECK(now >= iris.busy_until, "the iris told while it moves"); CHECK(now - iris.since >= 26000000, "the iris told before it is ready");
 		if (b->first[1] == 0x63) iris.where = byte;
-		else if (byte == 0x10) { iris.looks++; iris.busy_until = now + 8000000; iris.hall = SCENE("iris-mute") ? 0 : (SCENE("iris-still") || iris.at != 1 ? 0x0a10u : 0x0522u) + iris.looks; }
-		else { iris.at = iris.where; iris.moves++; iris.busy_until = now + 15000000; }
+		else if (byte == 0x10) { iris.looks++; iris.busy_until = now + 8000000; iris.hall = SCENE("iris-mute") ? 0 : !rail_is(B2L_CAM_RAIL_WIDE_LENS) ? 16 - iris.looks : (SCENE("iris-still") || iris.at != 1 ? 0x0a10u : 0x0522u) + iris.looks; }
+		else { if (rail_is(B2L_CAM_RAIL_WIDE_LENS)) iris.at = iris.where; iris.moves++; iris.busy_until = now + 15000000; }
 	} else if (d->kind == 2 && n == 1) {
 		const uint8_t reg = b->first[0];
 		CHECK(reg >= 3 && reg <= 9, "the S2MPB03's register %x written", reg);

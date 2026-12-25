@@ -1365,8 +1365,12 @@ iris_test(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 	bzero(&cam, sizeof(cam));
 	cam.s = &b2l_cam_sensors[B2L_CAM_WIDE];
 	cam.which = B2L_CAM_WIDE;
-	/* (its bus's resistors may hang on the sensor's 1.8 V, which Samsung's kernel has on alone to read the calibration) */
-	if (rail_on(B2L_CAM_RAIL_IO)) {
+	/*
+	 * Its bus's resistors may hang on the sensor's 1.8 V, which Samsung's kernel has on alone to read the calibration. And the
+	 * blades have their force from the lens motor's 3.3 V, which a stream has on and Samsung's own test too: without it the
+	 * processor answered to everything, nothing moved, and the sensor beside them said 16 every time (boot 163).
+	 */
+	if (rail_on(B2L_CAM_RAIL_WIDE_LENS) && rail_on(B2L_CAM_RAIL_IO) && pause_us(1000)) {
 		iris_up();
 	}
 	if (cam.iris_up_at != 0 && iris_wait(&status, &answer)) {
@@ -1380,6 +1384,7 @@ iris_test(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 	const bool still = told && (apart < B2L_CAM_IRIS_HALL_LEAST || open >= apart);
 
 	iris_down();
+	(void)rail_off(B2L_CAM_RAIL_WIDE_LENS);
 	(void)rail_off(B2L_CAM_RAIL_IO);
 	iris_seen = moves == 3;
 	iris_wanted = moves == 3 && !still;

@@ -114,6 +114,7 @@ MUTANTS = [
     ("the exposure changed though the iris did not move", "iris-stuck", "a != cam.iris.now && !iris_go(a, b != 0) ? EIO :", "a != cam.iris.now && !iris_go(a, b != 0) && b == 0 ? EIO :"),
     ("an iris that does not move used", "iris-still", "\tiris_wanted = moves == 3 && !still;\n", ""),
     ("the iris's test leaves its bus's supply on", "iris-test", "\t(void)rail_off(B2L_CAM_RAIL_IO);\n\tiris_seen", "\tiris_seen"),
+    ("the iris tried without the lens motor's supply", "iris-test", "\tif (rail_on(B2L_CAM_RAIL_WIDE_LENS) && rail_on(", "\tif (rail_on("),
     ("the iris forgotten between two streams", "whole", "\tiris_last = tenths;\n", ""),
     ("an app given the camera", "whole", "\t\treturn EPERM;\n", ""),
 ]
