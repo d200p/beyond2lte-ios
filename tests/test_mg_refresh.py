@@ -10,13 +10,14 @@ ROOT = Path(__file__).resolve().parents[1]
 seed = (ROOT / 'xnu-overlay/bsd/kern/b2l_persona_seed.c').read_text(encoding='utf-8')
 sound = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LSound.cpp').read_text(encoding='utf-8')
 
-NAME = 'front-camera-v9'
+NAME = 'buttons-v10'
 # what the loader says of the product (uefi/XnuLoader/DeviceTree.c), node by node
 LOADER = {
     'product': 'product-name model board-config product-description artwork-device-idiom artwork-device-subtype '
                'artwork-scale-factor artwork-display-gamut graphics-featureset-class graphics-featureset-fallbacks '
                'display-corner-radius front-cam-offset-from-center bluetooth-le car-integration iap2-protocol-supported assistant display-mirroring '
-               'ui-pip ui-reachability location-reminders oled-display supports-burnin-mitigation',
+               'ui-pip ui-reachability location-reminders oled-display supports-burnin-mitigation '
+               'volume-up-button-location volume-down-button-location side-button-location',
     'camera': 'flash',
     'maps': 'navigation 3d-maps 3d-imagery',
     'device-supports-gf2': '',

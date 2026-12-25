@@ -224,17 +224,27 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * of its limits (its frame rates ask first whether this is a phone);
      * CoreBrightness, the name of its power report; Photos, Safari's reader,
      * the icons and the battery's account, their darkest shades; SpringBoard,
-     * the screen's edge that swells beside a button being pressed, where the
-     * places of the buttons (side-button-location and its kin: the picture's
-     * width and height, the button's distance from its top, its length and
-     * how many of these units make a millimetre) are not said its own are
-     * taken: 3/10 of the way down for power and volume up, 4/10 for volume
-     * down. backboardd itself does not ask.
+     * the screen's edge that swells beside a button being pressed (its place:
+     * below). backboardd itself does not ask.
      * supports-burnin-mitigation stands beside it on the iPhone, for
      * MobileGestalt's SupportsBurninMitigation. No library of iOS asks that
      * one (its programs were not looked through): it promises nothing here. */
     prop(&w, &product, "oled-display", &one, sizeof(one));
     prop(&w, &product, "supports-burnin-mitigation", &one, sizeof(one));
+    /* Round 152: where the buttons are, for the edge that swells beside them:
+     * the picture's width and height, the button's distance from the picture's
+     * top, its length, and how many of these units make a millimetre (here the
+     * panel's pixels, 21.7). Without them SpringBoard takes 3/10 of the way down
+     * for power and volume up, 4/10 for volume down. Measured with a ruler and
+     * against the panel's own picture, from the phone's top edge, which is 3.9 mm
+     * above the picture: volume 19 to 38 mm, one key for both, and power 27.5 to
+     * 37.5; right to 2 mm. The key below volume (46 to 56) has no name in iOS. */
+    {
+        b2l_u32 up[5] = { 1440, 3040, 327, 206, 22 }, down[5] = { 1440, 3040, 533, 206, 22 }, side[5] = { 1440, 3040, 512, 217, 22 };
+        prop(&w, &product, "volume-up-button-location", up, sizeof(up));
+        prop(&w, &product, "volume-down-button-location", down, sizeof(down));
+        prop(&w, &product, "side-button-location", side, sizeof(side));
+    }
     /* Round 127: MobileGestalt's camera-flash is whether /product/camera has a
      * "flash" property at all; without it Control Centre offers no Flashlight.
      * (Same node as ios-b1lte's and Scion's hackios-xnu-kernel.) */

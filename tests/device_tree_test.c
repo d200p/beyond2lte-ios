@@ -90,6 +90,16 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             ++software_properties;
             assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
         }
+        if (strstr(name,"-button-location")) {      /* round 152: inside the picture, volume's two one below the other */
+            static unsigned up_ends;
+            ++software_properties;
+            assert(depth==1 && node_name && !strcmp(node_name,"product") && len==20 && read32(buf+off)==1440 && read32(buf+off+4)==3040);
+            const unsigned top=read32(buf+off+8), length=read32(buf+off+12);
+            assert(top>200 && length>150 && top+length<900 && read32(buf+off+16)==22);
+            if (!strcmp(name,"volume-up-button-location")) up_ends=top+length;
+            else if (!strcmp(name,"volume-down-button-location")) assert(top==up_ends);
+            else assert(!strcmp(name,"side-button-location"));
+        }
         assert(strcmp(name,"carplay-2") && strcmp(name,"wlan.lowlatency"));  /* not claimed */
         if (!strcmp(name,"flash")) {
             ++camera_flash_properties;
@@ -178,7 +188,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++memory_map_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product")) {
-        ++product_nodes; assert(nprops==23 && children==3);
+        ++product_nodes; assert(nprops==26 && children==3);
     }
     if(!strcmp(path,"/product/maps")) {
         ++maps_nodes; assert(nprops==4 && children==0);
@@ -222,7 +232,7 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
-    assert(maps_nodes==1 && software_properties==8);
+    assert(maps_nodes==1 && software_properties==11);
     /* Firmware staging must remain inside the owned kernel arena. */
     c.wifi_firmware_base=c.memory_base+256*1024*1024;c.wifi_firmware_size=B2L_WIFI_FIRMWARE_BYTES;
     assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
