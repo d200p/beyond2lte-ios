@@ -56,6 +56,7 @@ extern void b2l_fb_pace_snapshot(uint64_t out[6]); /* B2LFramebuffer.cpp, b2l_pa
 extern void b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[11]);
 extern bool b2l_fb_flip_snapshot(uint64_t out[4]); /* the same, b2l_flip.h */
 extern void b2l_ufs_disk_perf(uint64_t out[21]); /* bsd/dev/b2l_ufs_disk.h */
+extern void b2l_ufs_transport_rested(uint64_t out[4]); /* bsd/dev/b2l_ufs_transport.h */
 extern void b2l_acpm_dvfs_snapshot(int32_t temps[4], uint32_t sent_khz[3]);
 extern void b2l_iokit_busy_report(void);
 struct proc;
@@ -808,6 +809,9 @@ static void b2l_ufs_report(void)
         p[6],p[6]?b2l_ufs_us(p[7])/p[6]:0,b2l_ufs_us(p[16]),p[8]);
     b2l_early_trace("B2L UFS PERF: %llu commands at once at most; %llu waits for a slot (%llu ms); %llu requests handed to a thread (%llu found the list full), %llu began or ended inside a block; %llu interrupts, %llu ends without one, %llu errors\n",
         p[17],p[9],b2l_ufs_us(p[10])/1000,p[18],p[19],p[20],p[11],p[12],p[13]);
+    uint64_t r[4];b2l_ufs_transport_rested(r);
+    if(r[0]||r[1])b2l_early_trace("B2L UFS REST: since the last such line the link slept %llu times, %llu ms in all; awake again in %llu us, %llu at most\n",
+        r[0],b2l_ufs_us(r[1])/1000,r[0]?b2l_ufs_us(r[2])/r[0]:0,b2l_ufs_us(r[3]));
 }
 static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
 {

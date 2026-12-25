@@ -55,6 +55,149 @@ static struct {
 	uint64_t perf[B2L_UFS_PERF_COUNT];
 } queue;
 
+#include "b2l_ufs_link.h"
+
+/*
+ * Round 151: the link asleep (b2l_ufs_link.h) when nothing was asked of the disk for B2L_UFS_REST_AFTER_MS, in force once
+ * b2l_ufs_transport_rest() has tried it. Everything here is under the mutex: a thread that takes a slot finds the link
+ * awake, or wakes it, and it is put to sleep only with no slot taken and no flush to come.
+ */
+#define B2L_UFS_REST_AFTER_MS   200u
+#define B2L_UFS_REST_TRIES      8u
+enum { B2L_REST_AWAKE, B2L_REST_ASLEEP, B2L_REST_BETWEEN };
+
+static struct {
+	uint32_t may;                   /* in force */
+	uint32_t state;
+	uint32_t set;                   /* the look at it is on its way */
+	uint64_t last;                  /* the end of the last command */
+	uint64_t since;                 /* asleep since */
+	uint64_t after;                 /* in ticks */
+	thread_call_t look;
+	uint64_t count[B2L_UFS_REST_COUNT];
+} rest;
+
+static uint32_t rest_hci_read(void *c, uint32_t at) { (void)c; return native_read(NULL, at); }
+static void rest_hci_write(void *c, uint32_t at, uint32_t v) { (void)c; native_write(NULL, at, v); }
+static uint32_t rest_vendor_read(void *c, uint32_t at) { (void)c; return vs_read(at); }
+static void rest_vendor_write(void *c, uint32_t at, uint32_t v) { (void)c; vs_write(at, v); }
+static uint32_t rest_analogue_read(void *c, uint32_t at) { (void)c; return phy_read(at); }
+static void rest_analogue_write(void *c, uint32_t at, uint32_t v) { (void)c; phy_write(at, v); }
+static void rest_wait(void *c, uint32_t us) { (void)c; delay((int)us); }
+static const struct b2l_link_io rest_io = { NULL, rest_hci_read, rest_hci_write, rest_vendor_read, rest_vendor_write,
+	rest_analogue_read, rest_analogue_write, rest_wait };
+
+static void
+rest_state(uint32_t state)
+{
+	__atomic_store_n(&rest.state, state, __ATOMIC_SEQ_CST);
+}
+
+/* Awake again, under the mutex. Without the disk there is no iOS: a link that does not come back is a panic, and the
+ * bootloader starts it from nothing. */
+static void
+rest_wake(void)
+{
+	const uint64_t began = mach_absolute_time();
+	uint64_t took;
+	enum b2l_link_end e;
+
+	if (rest.state == B2L_REST_AWAKE) {
+		return;
+	}
+	rest_state(B2L_REST_BETWEEN);
+	e = b2l_link_wake(&rest_io);
+	if (e != B2L_LINK_OK) {
+		panic("B2L UFS: the disk's link does not wake (%d), HCS 0x%x", (int)e, native_read(NULL, B2L_LINK_HCS));
+	}
+	rest_state(B2L_REST_AWAKE);
+	took = mach_absolute_time() - began;
+	rest.count[B2L_UFS_REST_TICKS] += began - rest.since;
+	rest.count[B2L_UFS_REST_WAKE_TICKS] += took;
+	if (took > rest.count[B2L_UFS_REST_WAKE_MOST]) {
+		rest.count[B2L_UFS_REST_WAKE_MOST] = took;
+	}
+}
+
+/* Asleep, under the mutex and with no command on its way. 0, or it is awake. */
+static int
+rest_sleep(void)
+{
+	bool due;
+	enum b2l_link_end e;
+
+	rest_state(B2L_REST_BETWEEN);
+	rest.since = mach_absolute_time();
+	e = b2l_link_sleep(&rest_io, &due);
+	if (e == B2L_LINK_OK) {
+		rest_state(B2L_REST_ASLEEP);
+		rest.count[B2L_UFS_REST_TIMES]++;
+		return 0;
+	}
+	if (due) {
+		rest_wake();
+	} else {
+		rest_state(B2L_REST_AWAKE);
+	}
+	rest.may = 0;
+	printf("B2L UFS REST: the link did not go to sleep (%d), HCS 0x%x: it stays awake from now on\n", (int)e,
+	    native_read(NULL, B2L_LINK_HCS));
+	return EIO;
+}
+
+static void
+rest_look_at(uint64_t when)
+{
+	if (rest.may && !rest.set) {
+		rest.set = 1;
+		thread_call_enter_delayed(rest.look, when);
+	}
+}
+
+/* The last command under way has ended: under the mutex. */
+static void
+rest_quiet(void)
+{
+	if (rest.may) {
+		rest.last = mach_absolute_time();
+		rest_look_at(rest.last + rest.after);
+	}
+}
+
+static void
+rest_look(thread_call_param_t a, thread_call_param_t b)
+{
+	uint64_t now;
+
+	(void)a; (void)b;
+	lck_mtx_lock(&b2l_ufs_mutex);
+	now = mach_absolute_time();
+	rest.set = 0;
+	if (rest.may && rest.state == B2L_REST_AWAKE && !queue.busy && !host.poisoned) {
+		if (queue.armed || queue.flushing) {
+			rest_look_at(now + rest.after);         /* the later flush first: it would only wake the link again */
+		} else if (now - rest.last < rest.after) {
+			rest_look_at(rest.last + rest.after);
+		} else {
+			(void)rest_sleep();
+		}
+	}
+	lck_mtx_unlock(&b2l_ufs_mutex);
+}
+
+/* From a panic, without the mutex: whoever was putting the link to sleep, or waking it, has a tenth of a second. */
+static void
+rest_panic(void)
+{
+	for (unsigned ms = 0; ms < 100 && __atomic_load_n(&rest.state, __ATOMIC_SEQ_CST) == B2L_REST_BETWEEN; ms++) {
+		delay(1000);
+	}
+	if (__atomic_load_n(&rest.state, __ATOMIC_SEQ_CST) != B2L_REST_AWAKE) {
+		(void)b2l_link_wake(&rest_io);
+		rest_state(B2L_REST_AWAKE);
+	}
+}
+
 static void
 queue_count(unsigned what, uint64_t n)
 {
@@ -162,6 +305,7 @@ queue_take(int write, int wait)
 				queue.writing |= 1U << got;
 			}
 			queue_most(B2L_UFS_PERF_DEPTH_MAX, queue_ones(queue.busy));
+			rest_wake();
 			break;
 		}
 		if (!wait) {
@@ -192,6 +336,9 @@ queue_give_back(int i, int ended)
 	if (ended) {
 		queue.busy &= ~(1U << i);
 		queue.writing &= ~(1U << i);
+		if (!queue.busy) {
+			rest_quiet();
+		}
 	} else {
 		host.poisoned = 1;
 	}
@@ -575,6 +722,98 @@ queue_start(void)
 	printf("B2L UFS: %u commands at once, %u KB each; interrupt %u %s (%d); written data flushed when asked, or after %u ms\n",
 	    queue.count, B2L_UFS_SLOT_BYTES / 1024, B2L_UFS_INTID, queue.irq ? "attached" : "NOT attached, looked for", attached,
 	    B2L_UFS_FLUSH_MS);
+}
+
+/* The first bytes of the disk by the old path, with the queue empty and the mutex held. */
+static int
+rest_look_at_data(uint64_t *sum)
+{
+	const uint32_t size = host.geometry.block_size, n = B2L_UFS_SLOT_BYTES / size;
+	uint8_t cdb[16];
+	int error = b2l_ufs_rw_cdb(cdb, 0, n, 0);
+
+	if (!error) {
+		error = command(cdb, n * size, NULL);
+	}
+	*sum = error ? 0 : queue_sum(queue_data(0), n * size);
+	return to_errno(error);
+}
+
+/* The dark's measure (B2LBattery.cpp), from a thread of its own with a mark on the disk around it. The link asleep and awake
+ * B2L_UFS_REST_TRIES times, a little longer each, and the same data read after each: then it is in force. */
+int
+b2l_ufs_transport_rest(void)
+{
+	uint64_t want, got, us = 0, most = 0;
+	uint32_t lanes = 0, mode = 0, times = 0;
+	int error = 0;
+	enum b2l_link_end known;
+
+	if (!b2l_ufs_transport_queued() || !host.phy) {
+		return ENOTSUP;
+	}
+	if (!rest.look) {
+		rest.look = thread_call_allocate_with_options(rest_look, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+	}
+	nanoseconds_to_absolutetime((uint64_t)B2L_UFS_REST_AFTER_MS * NSEC_PER_MSEC, &rest.after);
+	lck_mtx_lock(&b2l_ufs_mutex);
+	for (unsigned looks = 0; queue.busy && looks < 5000; looks++) {
+		lck_mtx_unlock(&b2l_ufs_mutex);
+		delay(1000);
+		lck_mtx_lock(&b2l_ufs_mutex);
+	}
+	if (!rest.look || rest.may || queue.busy || host.poisoned) {
+		error = rest.may ? 0 : EBUSY;
+		goto done;
+	}
+	known = b2l_link_known(&rest_io, &lanes, &mode);
+	if (known != B2L_LINK_OK) {
+		printf("B2L UFS REST: not a link this is known for (%d): %u lanes, power mode 0x%x\n", (int)known, lanes, mode);
+		error = ENOTSUP;
+		goto done;
+	}
+	error = rest_look_at_data(&want);
+	for (; !error && times < B2L_UFS_REST_TRIES; times++) {
+		error = rest_sleep();
+		if (error) {
+			break;
+		}
+		delay(100 << times);
+		rest_wake();
+		error = rest_look_at_data(&got);
+		if (!error && got != want) {
+			error = EIO;
+		}
+	}
+	absolutetime_to_nanoseconds(rest.count[B2L_UFS_REST_WAKE_TICKS] / (times ? times : 1), &us);
+	absolutetime_to_nanoseconds(rest.count[B2L_UFS_REST_WAKE_MOST], &most);
+	printf("B2L UFS REST: the link (%u lanes, power mode 0x%x) slept and woke %u times of %u%s: awake again in %llu us, %llu at most\n",
+	    lanes, mode, times, B2L_UFS_REST_TRIES, error ? ", THEN NOT THE SAME DATA OR NONE" : ", the same data after each", us / 1000,
+	    most / 1000);
+	bzero(rest.count, sizeof(rest.count));
+	if (!error) {
+		rest.may = 1;
+		rest_quiet();
+	}
+done:
+	lck_mtx_unlock(&b2l_ufs_mutex);
+	return error;
+}
+
+/* Since the last time they were read; a sleep under way counts up to now. */
+void
+b2l_ufs_transport_rested(uint64_t out[B2L_UFS_REST_COUNT])
+{
+	const uint64_t now = mach_absolute_time();
+
+	lck_mtx_lock(&b2l_ufs_mutex);
+	if (rest.state == B2L_REST_ASLEEP) {
+		rest.count[B2L_UFS_REST_TICKS] += now - rest.since;
+		rest.since = now;
+	}
+	memcpy(out, rest.count, sizeof(rest.count));
+	bzero(rest.count, sizeof(rest.count));
+	lck_mtx_unlock(&b2l_ufs_mutex);
 }
 
 /* Counts since the start; the four longest and the depth since the last time they were read. */

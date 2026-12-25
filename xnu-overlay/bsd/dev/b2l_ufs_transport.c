@@ -28,7 +28,7 @@ extern kern_return_t b2l_spi_attach(unsigned intid,int (*handler)(void *context,
 static LCK_GRP_DECLARE(b2l_ufs_group,"b2l_ufs_transport");
 static LCK_MTX_DECLARE(b2l_ufs_mutex,&b2l_ufs_group);
 static struct {
-    vm_offset_t hci,vs,dma;
+    vm_offset_t hci,vs,dma,phy;
     uint64_t dma_pa;
     struct b2l_ufs_io io;
     struct b2l_ufs_geometry geometry;
@@ -62,6 +62,10 @@ static uint32_t vs_read(uint32_t offset)
 { return *(volatile uint32_t *)(host.vs+offset); }
 static void vs_write(uint32_t offset,uint32_t value)
 { *(volatile uint32_t *)(host.vs+offset)=value; __builtin_arm_dsb(0xf); }
+static uint32_t phy_read(uint32_t offset)
+{ return *(volatile uint32_t *)(host.phy+offset); }
+static void phy_write(uint32_t offset,uint32_t value)
+{ *(volatile uint32_t *)(host.phy+offset)=value; __builtin_arm_dsb(0xf); }
 static uint64_t native_clock(void *unused)
 { (void)unused;return mach_absolute_time(); }
 static void native_pause(void *unused)
@@ -213,6 +217,7 @@ int b2l_ufs_transport_init(struct b2l_ufs_geometry *out)
     host.geometry.lun=*lun;
     host.hci=ml_io_map(0x13d60000,4096);host.vs=ml_io_map(0x13d61000,4096);
     if(!host.hci || !host.vs) { error=ENOMEM;goto done; }
+    host.phy=ml_io_map(0x13d64000,4096); /* the link's analogue part: b2l_ufs_link.h */
     host.vs+=0x100; /* Exact public vendor register window starts at0x13d61100. */
     if(kmem_alloc_contig(kernel_map,&host.dma,B2L_UFS_DMA_SIZE,PAGE_MASK,0,0,
         KMA_DATA|KMA_ZERO|KMA_PERMANENT,VM_KERN_MEMORY_IOKIT)!=KERN_SUCCESS) {
@@ -358,6 +363,7 @@ int b2l_ufs_transport_panic_write(uint64_t lba,uint32_t blocks,const void *in)
         for(unsigned ms=0;ms<1000 && native_read(NULL,0x58)!=0;ms++)delay(1000);
     }
     if(native_read(NULL,0x58)!=0)return EBUSY;
+    rest_panic();
     if(!blocks || b2l_ufs_transfer_bounds(&host.geometry,lba,blocks,in))return EINVAL;
     error=to_errno(b2l_ufs_rw_cdb(cdb,lba,blocks,1));if(error)return error;
     return to_errno(command(cdb,blocks*host.geometry.block_size,in));

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Round 140: the disk's commands side by side. The whole of b2l_ufs_transport.c and b2l_ufs_queue.h, with threads,
 against a controller that has its own view of memory: it sees what was cleaned and nothing else, the processor sees what
-was invalidated and nothing else, commands end out of order, and the device's cache is lost unless it was flushed."""
+was invalidated and nothing else, commands end out of order, and the device's cache is lost unless it was flushed.
+Round 151: the link asleep between requests (b2l_ufs_link.h), against one that notices every step out of order, and a bell
+rung while it sleeps; then the driver broken in each way that matters."""
 import os
 from pathlib import Path
 import re
@@ -19,6 +21,7 @@ PRE = r'''
 #include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -119,14 +122,16 @@ static void lck_mtx_sleep(pthread_mutex_t *m, int action, event_t e, int how)
     thread_block(0);
     pthread_mutex_lock(m);
 }
-/* One thread call: a thread of its own runs it when its time has come. */
+/* Two thread calls (the later flush, the look at the link): a thread of its own runs each when its time has come. */
 typedef struct call { void (*function)(void *, void *); uint64_t at; uint32_t set, runs; } *thread_call_t;
 #define THREAD_CALL_PRIORITY_KERNEL 1
 #define THREAD_CALL_OPTIONS_ONCE 1
-static struct call the_call;
+static struct call calls[2];
+#define the_call calls[0]
+static unsigned calls_made;
 static int no_calls;
 static thread_call_t thread_call_allocate_with_options(void (*f)(void *, void *), void *p, int priority, int options)
-{ (void)p; (void)priority; (void)options; the_call.function = f; return no_calls ? NULL : &the_call; }
+{ (void)p; (void)priority; (void)options; if (no_calls) return NULL; assert(calls_made < 2); calls[calls_made].function = f; return &calls[calls_made++]; }
 static void thread_call_enter_delayed(thread_call_t c, uint64_t at)
 { assert(!__atomic_load_n(&c->set, __ATOMIC_SEQ_CST)); c->at = at; __atomic_store_n(&c->set, 1, __ATOMIC_SEQ_CST); }
 
@@ -191,6 +196,16 @@ static int b2l_owned_ram; static unsigned b2l_owned_ram_count = 1;
 static int b2l_ram_contains_range(int r, unsigned n, uint64_t at, uint64_t size)
 { (void)r; (void)n; return at == RAM_AT && size == B2L_UFS_DMA_SIZE; }
 
+/* The link: what of it is awake. Every step out of its order stops the test. */
+static struct {
+    int asleep, stopped, put_away, may_stop, uic_ready, enter_fails, exit_fails, lane_deaf, lanes, mode;
+    uint32_t pma[2][0x400], argument[3], sleeps, wakes, kicks, upmcrs;
+    uint64_t ready_at;
+    uint32_t pending;
+} l;
+#define PMA(lane, at) l.pma[lane][(at) / 4]
+static int link_up(void) { return !l.asleep && !l.stopped && !l.put_away; }
+static void panic(const char *format, ...) { puts(format); exit(9); }
 /* The registers. */
 static uint32_t doorbell, status_bits, enabled, list_low, list_high, task_low, task_high, list_runs, nexus, gathering = 0x80000000u;
 static int (*handler)(void *, unsigned);
@@ -207,11 +222,13 @@ static uint32_t reg_read(uint32_t offset)
 {
     uint32_t v = 0;
     pthread_mutex_lock(&model);
+    if (l.pending && ticks >= l.ready_at) { status_bits |= l.pending | 1u << 10; l.pending = 0; l.uic_ready = 1; }
     switch (offset) {
     case 0: v = 1u << 24 | 31; break;
     case 0x20: v = status_bits; break;
     case 0x24: v = enabled; break;
-    case 0x30: v = 0xf; break;
+    case 0x30: v = 7u | (l.uic_ready ? 8u : 0) | l.upmcrs << 8; break;
+    case 0x94: case 0x98: case 0x9c: v = l.argument[(offset - 0x94) / 4]; break;
     case 0x34: v = 1; break;
     case 0x50: v = list_low; break;
     case 0x54: v = list_high; break;
@@ -235,6 +252,7 @@ static void reg_write(uint32_t offset, uint32_t value)
     case 0x50: list_low = value; break;
     case 0x54: list_high = value; break;
     case 0x58:
+        assert(link_up() && !l.pending);
         assert(ones(value) == 1 && !(doorbell & value) && nexus == 0xffffffffu && list_runs);
         for (unsigned i = 0; i < 32; i++) if (value >> i & 1) {
             /* Nothing the controller is about to write may lie dirty in a cache. */
@@ -252,12 +270,77 @@ static void reg_write(uint32_t offset, uint32_t value)
     case 0x70: task_low = value; break;
     case 0x74: task_high = value; break;
     case 0x80: takeovers++; break;
+    case 0x94: case 0x98: case 0x9c: l.argument[(offset - 0x94) / 4] = value; break;
+    case 0x90:
+        assert(l.uic_ready && !l.pending && !doorbell && !l.stopped);
+        l.uic_ready = 0; l.ready_at = ticks + 60000; l.upmcrs = 1;
+        if (value == 1) {
+            assert(link_up() && !l.argument[1] && !l.argument[2]);
+            l.argument[2] = l.argument[0] == 0x15800000u ? (uint32_t)l.lanes : l.argument[0] == 0x15710000u ? (uint32_t)l.mode : 0;
+            assert(l.argument[2]);
+            l.pending = 1u << 10;
+        } else if (value == 0x17) {
+            assert(link_up());
+            if (l.enter_fails) { l.enter_fails--; l.upmcrs = 5; } else { l.asleep = 1; l.sleeps++; }
+            l.pending = 1u << 6;
+        } else if (value == 0x18) {
+            assert(!l.put_away && (PMA(0, 0x7b8) & PMA(1, 0x7b8) & 8));
+            if (l.exit_fails) { l.exit_fails--; l.upmcrs = 4; } else { l.asleep = 0; l.wakes++; }
+            l.pending = 1u << 5;
+        } else assert(!"a command nobody gives");
+        break;
     default: assert(!"a register nobody writes");
     }
     pthread_mutex_unlock(&model);
 }
-static uint32_t vendor_read(uint32_t offset) { return offset == 0x60 ? 0xa : 12; }
-static void vendor_write(uint32_t offset, uint32_t value) { assert(offset == 0x40); __atomic_store_n(&nexus, value, __ATOMIC_SEQ_CST); }
+static uint32_t clock_stop = 0x100, clock_may = 0x400;
+static uint32_t vendor_read(uint32_t offset) { return offset == 0x60 ? 0xa : offset == 0xb0 ? clock_stop : offset == 0xb4 ? clock_may : 12; }
+static void vendor_write(uint32_t offset, uint32_t value)
+{
+    if (offset == 0xb0) {
+        pthread_mutex_lock(&model);
+        assert((value & ~0x17u) == 0x100);
+        if (value & 0x17) { assert((value & 0x17) == 0x17 && l.asleep && l.put_away && (clock_may & 0x8e0) == 0x8e0 && !doorbell); }
+        clock_stop = value; l.stopped = (value & 0x17) != 0;
+        pthread_mutex_unlock(&model);
+        return;
+    }
+    if (offset == 0xb4) { assert(value == (0x400 | 0x8e0)); clock_may = value; return; }
+    assert(offset == 0x40 && link_up()); __atomic_store_n(&nexus, value, __ATOMIC_SEQ_CST);
+}
+/* The analogue part: put away only asleep and before the clocks stop, taken back only with them. A lane's receiver has its
+ * clock again a while after its last register, or, when it is deaf, after two kicks. */
+static uint32_t analogue_read(uint32_t offset)
+{
+    uint32_t v;
+    pthread_mutex_lock(&model);
+    assert(!l.stopped && (offset & 0x3ff) == 0x3b8 && offset < 0x1000);
+    v = l.pma[offset >= 0xb00][0x7b8 / 4];
+    pthread_mutex_unlock(&model);
+    return v;
+}
+static void analogue_write(uint32_t offset, uint32_t value)
+{
+    static const uint16_t common[] = { 0x00, 0x04, 0x18 }, lane[] = { 0x558, 0x568, 0x460, 0x4e8 };
+    static const uint8_t away[] = { 0x86, 0x08, 0x60, 0x10, 0x0a, 0x08, 0x01 }, back[] = { 0xc6, 0x0c, 0xe0, 0, 0, 0x18, 0x03 };
+    unsigned which = 99, side = 0, gone = 0, here = 0;
+    pthread_mutex_lock(&model);
+    assert(!l.stopped);
+    for (unsigned i = 0; i < 3; i++) if (offset == common[i]) which = i;
+    for (unsigned i = 0; i < 4; i++) for (unsigned s = 0; s < 2; s++) if (offset == lane[i] + s * 0x400) { which = 3 + i; side = s; }
+    assert(which < 7 && (value == away[which] || value == back[which] || (which == 5 && value == 0x10)));
+    if (value == away[which]) assert(l.asleep);
+    if (which == 5 && value == 0x10) l.kicks++;
+    PMA(side, which < 3 ? common[which] : lane[which - 3]) = value;
+    for (unsigned i = 0; i < 7; i++) for (unsigned s = 0; s < (i < 3 ? 1u : 2u); s++) {
+        gone += PMA(s, i < 3 ? common[i] : lane[i - 3]) == away[i];
+        here += PMA(s, i < 3 ? common[i] : lane[i - 3]) == back[i];
+    }
+    l.put_away = gone == 11 || (l.put_away && here != 11);
+    if (gone) assert(l.asleep);
+    for (unsigned s = 0; s < 2; s++) PMA(s, 0x7b8) = here == 11 && (!(l.lane_deaf >> s & 1) || l.kicks >= 2) ? 8 : 0;
+    pthread_mutex_unlock(&model);
+}
 '''
 
 CONTROLLER = r'''
@@ -360,10 +443,10 @@ static void *caller(void *unused)
     (void)unused;
     me = SLEEPERS - 1;
     while (!__atomic_load_n(&stop_controller, __ATOMIC_SEQ_CST)) {
-        if (__atomic_load_n(&the_call.set, __ATOMIC_SEQ_CST) && mach_absolute_time() >= the_call.at) {
-            __atomic_store_n(&the_call.set, 0, __ATOMIC_SEQ_CST);
-            the_call.function(NULL, NULL);
-            __atomic_fetch_add(&the_call.runs, 1, __ATOMIC_SEQ_CST);
+        for (unsigned i = 0; i < 2; i++) if (__atomic_load_n(&calls[i].set, __ATOMIC_SEQ_CST) && mach_absolute_time() >= calls[i].at) {
+            __atomic_store_n(&calls[i].set, 0, __ATOMIC_SEQ_CST);
+            calls[i].function(NULL, NULL);
+            __atomic_fetch_add(&calls[i].runs, 1, __ATOMIC_SEQ_CST);
         }
         yield();
     }
@@ -434,7 +517,8 @@ static uint32_t fails_in_check;
 static void begin(int wanted)
 {
     struct b2l_ufs_geometry g = { 0, 0, 0 };
-    memset(&host, 0, sizeof(host)); memset(&queue, 0, sizeof(queue)); memset(&the_call, 0, sizeof(the_call));
+    memset(&host, 0, sizeof(host)); memset(&queue, 0, sizeof(queue)); memset(calls, 0, sizeof(calls));
+    memset(&rest, 0, sizeof(rest)); memset(&l, 0, sizeof(l)); calls_made = 0; l.uic_ready = 1; l.lanes = 2; l.mode = 0x11; clock_stop = 0x100; clock_may = 0x400;
     memset(sleeper, 0, sizeof(sleeper));
     memset(cpu, 0x5a, sizeof(cpu)); memset(ram, 0x5a, sizeof(ram)); memset(agreed, 0x5a, sizeof(agreed));
     doorbell = rung = enabled = list_runs = nexus = 0; gathering = 0x80000000u; status_bits = 1u << 2;    /* an old, harmless one */
@@ -658,33 +742,144 @@ int main(int argc, char **argv)
         assert(b2l_ufs_transport_panic_write(BLOCKS, 1, big[0]) == EINVAL);
     }
     }
-    printf("UFS queue%s%s: %s%s%spassed\n", part ? ", part " : "", part ? argv[1] : "",
+    PART(4) {
+    uint64_t r[B2L_UFS_REST_COUNT];
+    /* Not in force until it was tried; tried, it says so, and the disk reads as it did. */
+    begin(1);
+    all_users(40);
+    wait_for(900000000);
+    assert(!l.sleeps && !trouble);
+    l.lane_deaf = 2;
+    assert(!b2l_ufs_transport_rest() && l.sleeps == B2L_UFS_REST_TRIES && l.wakes == l.sleeps && link_up() && l.kicks >= 2 && rest.may);
+    assert(strstr(said, "the link (2 lanes, power mode 0x11) slept and woke 8 times of 8, the same data after each; awake again in ") ||
+        strstr(said, "slept and woke 8 times of 8, the same data after each: awake again in "));
+    l.lane_deaf = 0;
+    /* Left alone it sleeps once and stays so. Asked, it wakes: one request, and it is gone again. */
+    wait_for(400000000);
+    assert(l.sleeps == B2L_UFS_REST_TRIES + 1 && l.asleep && l.stopped && l.put_away && rest.state == B2L_REST_ASLEEP);
+    wait_for(1500000000);
+    assert(l.sleeps == B2L_UFS_REST_TRIES + 1 && l.asleep && !calls[1].set);
+    b2l_ufs_transport_rested(r);
+    assert(r[B2L_UFS_REST_TIMES] == 1 && r[B2L_UFS_REST_TICKS] > 1600000000u && !r[B2L_UFS_REST_WAKE_TICKS]);
+    assert(!b2l_ufs_transport_read(3, 1, big[1]) && is(big[1], 3, 1) && link_up());
+    b2l_ufs_transport_rested(r);
+    assert(!r[B2L_UFS_REST_TIMES] && r[B2L_UFS_REST_TICKS] && r[B2L_UFS_REST_TICKS] < 100000000u && r[B2L_UFS_REST_WAKE_MOST] == r[B2L_UFS_REST_WAKE_TICKS] && r[B2L_UFS_REST_WAKE_MOST]);
+    wait_for(120000000);
+    assert(link_up());                                  /* not before its time */
+    assert(!b2l_ufs_transport_read(3, 1, big[1]));
+    wait_for(150000000);
+    assert(link_up());                                  /* counted from the last request, not from the first */
+    wait_for(300000000);
+    assert(l.asleep);
+    /* A command that takes longer than the quiet time: the look at the link comes while it is on its way. */
+    slow = 500000000;
+    assert(!b2l_ufs_transport_read(3, 1, big[1]) && link_up());
+    slow = 0;
+    assert(!b2l_ufs_transport_read(4, 1, big[1]));
+    slow = 500000000;
+    assert(!b2l_ufs_transport_read(5, 1, big[1]) && is(big[1], 5, 1) && link_up());
+    slow = 0;
+    wait_for(300000000);
+    assert(l.asleep);
+    /* A write: its flush comes first, half a second later, and then it sleeps: one time, not two. */
+    const uint32_t sleeps = l.sleeps;
+    assert(!b2l_ufs_transport_write(600, 128, big[0]) && !the_same());
+    for (unsigned b = 0; b < 128; b++) version[600 + b] = 77;
+    wait_for(1200000000);
+    assert(the_same() && l.sleeps == sleeps + 1 && l.asleep && is(flash[727], 727, 77));
+    /* Eight threads, with pauses now and then in which it goes to sleep under them. */
+    for (unsigned i = 0; i < 12; i++) { all_users(25); assert(!trouble && !host.poisoned); wait_for(690000000 + i * 15000000); }
+    wait_for(1200000000);
+    assert(the_same() && l.sleeps > sleeps + 5 && l.asleep && l.sleeps == l.wakes + 1);
+    assert(!b2l_ufs_transport_rest() && l.asleep);      /* asked for twice: it is in force */
+    /* It does not go to sleep: awake, and never tried again. */
+    assert(!b2l_ufs_transport_read(3, 1, big[1]));
+    l.enter_fails = 1;
+    wait_for(500000000);
+    assert(link_up() && !rest.may && strstr(said, "the link did not go to sleep (3)") && rest.state == B2L_REST_AWAKE);
+    all_users(25);
+    wait_for(1500000000);
+    assert(!trouble && link_up() && !calls[1].set);
+    end();
+    /* The first time it wakes it takes two attempts: no harm. */
+    begin(1);
+    l.exit_fails = 2;
+    assert(!b2l_ufs_transport_rest() && !l.exit_fails);
+    end();
+    /* Another link than the one the values are for, the queue off, no thread call: left alone. */
+    begin(1);
+    l.mode = 0x55;
+    assert(b2l_ufs_transport_rest() == ENOTSUP && !l.sleeps && strstr(said, "2 lanes, power mode 0x55") && !rest.may);
+    l.mode = 0x11; l.lanes = 1;
+    assert(b2l_ufs_transport_rest() == ENOTSUP && !l.sleeps && !rest.may);
+    end();
+    begin(0);
+    assert(b2l_ufs_transport_rest() == ENOTSUP && !l.sleeps);
+    end();
+    /* A panic finds it asleep: awake, and the log is written. */
+    begin(1);
+    assert(!b2l_ufs_transport_rest());
+    wait_for(400000000);
+    assert(l.asleep);
+    fill(big[0], 3000, 99);
+    assert(!b2l_ufs_transport_panic_write(5, 1, big[0]) && !b2l_ufs_transport_panic_sync() && link_up() && !memcmp(flash[5], big[0], 4096));
+    end();
+    }
+    printf("UFS queue%s%s: %s%s%s%spassed\n", part ? ", part " : "", part ? argv[1] : "",
         part == 0 || part == 1 ? "threads, order, caches, flushes, a failure; " : "",
         part == 0 || part == 2 ? "a lost interrupt, none, a check that fails; " : "",
-        part == 0 || part == 3 ? "one that never ends, writers and readers, one at a time, a panic; " : "");
+        part == 0 || part == 3 ? "one that never ends, writers and readers, one at a time, a panic; " : "",
+        part == 0 || part == 4 ? "the link asleep and awake; " : "");
     exit(0);                                    /* (and says it; the threads the panic stopped never return) */
 }
 '''
 
 
-def main():
-    text = (DEV / 'b2l_ufs_transport.c').read_text(encoding='utf-8')
+BROKEN = [
+    ('a command to a link that sleeps', 'b2l_ufs_queue.h', '\t\t\trest_wake();\n\t\t\tbreak;', '\t\t\tbreak;'),
+    ('asleep with a command on its way', 'b2l_ufs_queue.h', 'rest.state == B2L_REST_AWAKE && !queue.busy &&', 'rest.state == B2L_REST_AWAKE &&'),
+    ('asleep and the flush still to come', 'b2l_ufs_queue.h', 'if (queue.armed || queue.flushing) {', 'if (queue.flushing) {'),
+    ('asleep too early', 'b2l_ufs_queue.h', '} else if (now - rest.last < rest.after) {\n\t\t\trest_look_at(rest.last + rest.after);', '} else if (0) {'),
+    ('a panic that does not wake it', 'b2l_ufs_transport.c', '    rest_panic();\n', ''),
+    ('put away in the wrong order', 'b2l_ufs_link.h', 'e = b2l_link_command(io, B2L_LINK_DME_EXIT, 0, B2L_LINK_ENDED_EXIT, 0);', 'e = B2L_LINK_OK;'),
+    ('the clocks stopped before the rest', 'b2l_ufs_link.h', '\tb2l_link_analogue(io, b2l_link_away, sizeof(b2l_link_away) / sizeof(b2l_link_away[0]));\n', ''),
+    ('a value of one lane only', 'b2l_ufs_link.h', '{ 0x568, 0x00, 1 }', '{ 0x568, 0x00, 0 }'),
+    ('any link', 'b2l_ufs_link.h', '*lanes == 2 && *mode == B2L_LINK_FAST ?', '*lanes == 2 ?'),
+    ('a sleep that failed taken for one', 'b2l_ufs_link.h', '\tif (e == B2L_LINK_OK && b2l_link_change(io) != B2L_LINK_LOCAL) {\n\t\te = B2L_LINK_REFUSED;\n\t}\n\tif (e != B2L_LINK_OK) {', '\tif (e != B2L_LINK_OK) {'),
+]
+
+
+def source_of(changed=None):
+    def read(name):
+        text = (DEV / name).read_text(encoding='utf-8')
+        if changed and changed[1] == name:
+            assert text.count(changed[2]) == 1, changed[0]
+            text = text.replace(changed[2], changed[3])
+        return text
+    text = read('b2l_ufs_transport.c')
     body = text[text.index('static LCK_GRP_DECLARE('):text.rindex('#endif')]
     for old, new in (
             (r'\{ \(void\)unused; return \*\(volatile uint32_t \*\)\(host\.hci\+offset\); \}', '{ (void)unused; return reg_read(offset); }'),
             (r'\{ \(void\)unused; \*\(volatile uint32_t \*\)\(host\.hci\+offset\)=value; __builtin_arm_dsb\(0xf\); \}',
              '{ (void)unused; reg_write(offset,value); }'),
             (r'\{ return \*\(volatile uint32_t \*\)\(host\.vs\+offset\); \}', '{ return vendor_read(offset); }'),
-            (r'\{ \*\(volatile uint32_t \*\)\(host\.vs\+offset\)=value; __builtin_arm_dsb\(0xf\); \}', '{ vendor_write(offset,value); }')):
+            (r'\{ \*\(volatile uint32_t \*\)\(host\.vs\+offset\)=value; __builtin_arm_dsb\(0xf\); \}', '{ vendor_write(offset,value); }'),
+            (r'\{ return \*\(volatile uint32_t \*\)\(host\.phy\+offset\); \}', '{ return analogue_read(offset); }'),
+            (r'\{ \*\(volatile uint32_t \*\)\(host\.phy\+offset\)=value; __builtin_arm_dsb\(0xf\); \}', '{ analogue_write(offset,value); }')):
         body, n = re.subn(old, new, body)
         assert n == 1, old
     assert body.count('#include "b2l_ufs_queue.h"') == 1 and '(volatile' not in body
-    body = body.replace('#include "b2l_ufs_queue.h"', (DEV / 'b2l_ufs_queue.h').read_text(encoding='utf-8'))
+    body = body.replace('#include "b2l_ufs_queue.h"', read('b2l_ufs_queue.h'))
+    assert body.count('#include "b2l_ufs_link.h"') == 1
+    body = body.replace('#include "b2l_ufs_link.h"', read('b2l_ufs_link.h'))
     protocol = (DEV / 'b2l_ufs_protocol.h').read_text(encoding='utf-8').replace(
         '#include "b2l_ufs_transport.h"', (DEV / 'b2l_ufs_transport.h').read_text(encoding='utf-8'))
     source = PRE.replace('#define MEMORY', protocol + '\n#define MEMORY', 1) + '#define printf host_printf\n' + body + \
         '#undef printf\n' + CONTROLLER + MAIN
-    source = source.replace('ROUNDS', os.environ.get('B2L_UFS_ROUNDS', '1200'))
+    return source.replace('ROUNDS', os.environ.get('B2L_UFS_ROUNDS', '1200'))
+
+
+def build_and_run(source, part, quiet=False):
     with tempfile.TemporaryDirectory(prefix='b2l-ufs-queue-') as temporary:
         path, binary = Path(temporary) / 'test.c', Path(temporary) / 'test'
         path.write_text(source, encoding='utf-8')
@@ -692,7 +887,21 @@ def main():
                        '-Wno-unused-function', '-Wno-unused-variable', '-fsanitize=address,undefined', '-pthread', str(path), '-o', str(binary)], check=True)
         # Only against one that hangs: fourteen threads take turns here, and beside a compilation on GitHub's Macs the
         # same test took 198 s to 1040 s. It has a Mac without one now, and a third of it can be run alone.
-        subprocess.run([str(binary), *sys.argv[1:2]], check=True, timeout=2400)
+        said = {'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL} if quiet else {}
+        try:
+            return subprocess.run([str(binary), *part], timeout=300 if quiet else 2400, **said).returncode
+        except subprocess.TimeoutExpired:
+            return -1
+
+
+def main():
+    part = sys.argv[1:2] or os.environ.get('B2L_UFS_PART', '').split()
+    code = build_and_run(source_of(), part)
+    assert code == 0, code
+    if not part or part == ['4']:
+        for changed in BROKEN:
+            assert build_and_run(source_of(changed), ['4'], True) != 0, 'not noticed: ' + changed[0]
+        print(f'UFS queue: {len(BROKEN)} drivers broken on purpose, all noticed')
 
 
 if __name__ == '__main__':

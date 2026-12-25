@@ -17,6 +17,8 @@ enum b2l_dark_measure {
 	B2L_DARK_GATES,         /* the clocks that stop by themselves (b2l_clock_gates.h) */
 	B2L_DARK_BUS,           /* the interconnect at 200 MHz, not 400 */
 	B2L_DARK_CORES,         /* the four larger processors without power (b2l_cores.h) */
+	B2L_DARK_DISK,          /* the disk's link asleep between two requests (bsd/dev/b2l_ufs_link.h) */
+	B2L_DARK_WIFI,          /* the radio's link asleep between two looks at the chip (osfmk/arm64/b2l_wifi_link_rest.h) */
 	B2L_DARK_MEASURES
 };
 

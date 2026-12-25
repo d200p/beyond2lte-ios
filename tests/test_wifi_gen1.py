@@ -37,6 +37,7 @@ pre = r'''
 #include "b2l_wifi_chanspec.h"
 #include "b2l_wifi_signal_pace.h"
 #include "b2l_wifi_doze.h"
+#include "b2l_wifi_link_rest.h"
 #include "b2l_wifi_air.h"
 #include "b2l_wifi_phy_data.h"
 #include "wifi_firmware_fixture.h"
@@ -142,6 +143,11 @@ static unsigned thread_starts, thread_fail, threads_released, deferred_s;
 static unsigned r144, step144, reads144, writes144, moves144, tx_db144, pair144, keys144, quick144, mark144, rx_posts144;
 static uint64_t since144;
 static int rssi144;
+static unsigned rest151, rest_maps;       /* round 151: the PCIe link may rest between two looks */
+static uint64_t bus_us;
+static uint32_t sq151[0x1000];
+extern volatile uint32_t b2l_wifi_link_rest_asked, b2l_wifi_link_rest_answer;
+static int allowed151(void);
 static unsigned lit148, pm148, pm148_n;  /* round 148: the display on again; what the radio was told last, how often */
 static unsigned asked144[3], told144, sent144, failed144, heard144;
 static void delay_for_interval(unsigned n, unsigned unit) {
@@ -1107,10 +1113,11 @@ static void pass144(void) {
         }
         if (s == 62 && quick144 == 61) {        /* after it a hundred quick looks, as with the display lit */
             assert(net_inputs == 61 && pass - mark144 >= 100 && pass - mark144 < 130 && pm148 == 2);
+            assert(!rest151 || (b2l_wifi_link_rest_answer == 1 && rest_maps == 1 && allowed151()));
             quick144 = 62; lit148 = 1; mark144 = pass;
         }
         if (quick144 == 62 && pass == mark144 + 3) {
-            assert(!pm148 && pm148_n == 2);
+            assert(!pm148 && pm148_n == 2 && (!rest151 || !allowed151()));
             ev23(6, 0, 3, 0);
         }
     } else if (r144 == 7) {
@@ -1570,6 +1577,7 @@ static void pcie13_write(unsigned off, uint32_t value) {
     mailbox13 = 0x100;
 }
 static uintptr_t ml_io_map_unmappable(uintptr_t pa, unsigned long size, unsigned flags) {
+    if (pa == 0x13ec0000) { assert(rest151 && maps == 11 && !rest_maps++ && size == 0x4000 && flags == VM_WIMG_IO); return (uintptr_t)sq151; }
     assert(maps < (mode >= 6 ? 11u : mode + 5) && pa == physical[maps] && size == 0x4000 && flags == VM_WIMG_IO);
     unsigned index = maps++;
     return maps == fail_map ? 0 : (uintptr_t)memory[index];
@@ -1615,8 +1623,35 @@ static int boot11_window(uint32_t window) {
         (window == 0 || window == 0x18102000 || (window >= 0x170000 && window < 0x300000) ||
          (mode >= 13 && window == 0x18003000));
 }
+/* Round 151: the registers the link's rest is made with, and nothing else of them; only in the case that asks for it, with
+ * the display off. Between two accesses to the chip it goes to sleep after 50 us when both ends may. 1: it was one of them. */
+static int allowed151(void) { return (memory[8][0x80/4] & 3) == 2 && (memory[9][0x20bc/4] & 3) == 2; }
+static int rest_register(uintptr_t address, unsigned off, uint32_t *value, int write) {
+    if (!rest151) return 0;
+    if (address == (uintptr_t)sq151) { assert(off < 0x160 && r4_running); if (write) sq151[off/4] = *value; else *value = sq151[off/4]; return 1; }
+    const unsigned i = address == (uintptr_t)memory[4] ? 4 : address == (uintptr_t)memory[8] ? 8 : address == (uintptr_t)memory[9] ? 9 : 0;
+    if (i == 4 && off == 0x74 && !write) {
+        if (!allowed151() || now_us - bus_us < 50) return 0;
+        *value = 0x40084414;
+        return 1;
+    }
+    if (i == 4 && off == 0x20 && !write) { *value = allowed151() && now_us - bus_us >= 50 ? 1u << 23 : 0; return 1; }
+    const int here = (i == 4 && (off == 0x34 || off == 0x2f0)) || (i == 8 && (off == 0x70 || off == 0x98 || off == 0x150 || off == 0x158 ||
+        off == 0x15c || off == 0xb44)) || (i == 9 && (off == 0x20ac || off == 0x20bc || off == 0x20d4 || off == 0x21b4 || off == 0x2240 ||
+        off == 0x2248 || off == 0x224c)) || (i == 8 && off == 0x80 && write && r4_running) ||
+        (i == 9 && off == 0x2000 && !write && r4_running);
+    if (i == 9 || address == (uintptr_t)memory[10]) bus_us = now_us;
+    if (!here) return 0;
+    assert(r4_running && (write || off != 0x34));
+    if (!write) { *value = memory[i][off/4]; return 1; }
+    assert(!(i == 9 && off == 0x20bc && (*value & 3)) || !lit148);
+    memory[i][off/4] = (i == 8 && off == 0x80) || (i == 9 && off == 0x20bc) ? (memory[i][off/4] & 0xffff0000u) | (*value & 0xffff) : *value;
+    return 1;
+}
 static uint32_t host_read(uintptr_t address, unsigned off) {
+    uint32_t resting;
     reads144++;
+    if (rest_register(address, off, &resting, 0)) return resting;
     unsigned i = region_index(address); assert(!(off & 3) && off < 0x4000); powered(i);
     int allowed = (i == 0 && off == 0x71c) ||
         (i == 1 && (off == 0x80 || off == 0x84)) ||
@@ -1807,6 +1842,7 @@ static uint32_t host_read(uintptr_t address, unsigned off) {
 }
 static void host_write(uintptr_t address, unsigned off, uint32_t value) {
     writes144++; moves144 += address == (uintptr_t)memory[9] && off == 0x2080;
+    if (rest_register(address, off, &value, 1)) return;
     unsigned i = region_index(address); assert(!(off & 3) && off < 0x4000); powered(i);
     uint32_t before = memory[i][off/4], mask = 0;
     if (i == 10) {
@@ -3267,13 +3303,19 @@ int main(void) {
     }
     r134 = 0; home135 = 0;
     /* Round 144: a link that is served, one thing at a time; then the radio restarted three times */
-    for (unsigned c144 = 1; c144 <= 10; c144++) {
-        heavy144 = c144 == 7 || c144 == 8; r144 = heavy144 ? c144 - 6 : c144 > 8 ? 7 : c144;    /* 7, 8: 1 and 2 with b2l_wifi_light=0 */
-        signal144 = c144 > 8 ? c144 - 8 : 0;
+    for (unsigned c144 = 1; c144 <= 11; c144++) {
+        heavy144 = c144 == 7 || c144 == 8; r144 = heavy144 ? c144 - 6 : c144 == 11 ? 3 : c144 > 8 ? 7 : c144;    /* 7, 8: 1 and 2 with b2l_wifi_light=0 */
+        signal144 = c144 > 8 && c144 < 11 ? c144 - 8 : 0;
+        rest151 = c144 == 11;           /* 3 again, with the link's rest asked for */
         reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
         firmware_fixture_clm();
         firmware_fixture_join("ModelNet", "model passphrase");
         host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0; sta_only_join = r144 != 5;
+        b2l_wifi_link_rest_asked = rest151; b2l_wifi_link_rest_answer = 0; bus_us = 0;
+        if (rest151) {
+            memory[9][0x20ac/4] = 0x00020010; memory[9][0x20bc/4] = 0x10110008; memory[9][0x2240/4] = 0x0001001e;
+            memory[8][0x70/4] = 0x00420010; memory[8][0x150/4] = 0x0001001e;
+        }
         b2l_wifi_diag_start();
         verify_quiet();
         assert(!strstr(logs, "ModelNet") && !strstr(logs, "model passphrase"));
@@ -3283,12 +3325,16 @@ int main(void) {
         if (r144 == 3)
             assert(strstr(logs, " of those passes came 50 ms after the one before, the display off; ") && quick144 == 62 &&
                 strstr(logs, "mode 26: the display is off and next to nothing passes: the radio may sleep between beacons") &&
-                strstr(logs, " s on this link; the whole chip asked 2 times to sleep deeper") &&
+                strstr(logs, rest151 ? " s on this link; the whole chip asked 4 times to sleep deeper" :
+                    " s on this link; the whole chip asked 2 times to sleep deeper") &&
                 strstr(logs, "mode 26: the chip's mailbox says 0x4\n") &&
                 strstr(logs, "mode 26: the radio listens all the time again (5") &&
-                strstr(logs, "mode 26: the link ended while the radio could sleep (1 of them)\n"));
+                strstr(logs, rest151 ? "mode 26: the link ended while the radio could sleep (2 of them): it listens" :
+                    "mode 26: the link ended while the radio could sleep (1 of them)\n"));
         else
             assert(!strstr(logs, "could sleep") && !pm148_n);
+        assert(rest151 ? strstr(logs, "mode 26: the PCIe link may rest between two looks: of 40 looks 40 found it in L1.2 and 0 in L1\n") &&
+            strstr(logs, "mode 26: the PCIe link was given leave to rest ") : !strstr(logs, "PCIe link may rest"));
         if (r144 == 4)
             assert(strstr(logs, "mode 25: pairwise key renewed by the network (1 so far): status 0\n") && step144 == 75 &&
                 strstr(logs, "mode 25: a pairwise key message did not check (MIC, nonce or replay counter): ignored\n"));
@@ -3307,10 +3353,10 @@ int main(void) {
                 assert(asked144[0] == 1 && !told144 && !asked144[1] && strstr(logs, "it is not asked again on this link\n"));
             assert(mark144);
         }
-        printf("Firmware join, mode 26, round 144: %s%s%s: passed\n", what144[r144 - 1], heavy144 ? " (b2l_wifi_light=0)" : "",
+        printf("Firmware join, mode 26, round 144: %s%s%s: passed\n", what144[r144 - 1], heavy144 ? " (b2l_wifi_light=0)" : rest151 ? " (and the link asleep between two looks)" : "",
             signal144 == 2 ? " (a chip that does not answer)" : "");
     }
-    r144 = heavy144 = signal144 = 0; sta_only_join = 0;
+    r144 = heavy144 = signal144 = rest151 = 0; sta_only_join = 0;
     /* A scan asked for while the network is joined (b2l_wifi_air.h) */
     static const char *const whatair[] = { "", "too soon, every channel, too soon again, a list", "refused by the firmware",
         "called off by who asked", "one that never ends", "the network lets go while it runs", "frames passing",

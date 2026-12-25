@@ -34,6 +34,11 @@ enum {
     B2L_UFS_PERF_COUNT
 };
 void b2l_ufs_transport_perf(uint64_t out[B2L_UFS_PERF_COUNT]);
+/* Round 151: the disk's link asleep when nothing was asked of it for a while (b2l_ufs_link.h). b2l_ufs_transport_rest tries
+ * it, and puts it in force for the rest of the boot when the disk reads the same after every try; else an errno. */
+enum { B2L_UFS_REST_TIMES, B2L_UFS_REST_TICKS, B2L_UFS_REST_WAKE_TICKS, B2L_UFS_REST_WAKE_MOST, B2L_UFS_REST_COUNT };
+int b2l_ufs_transport_rest(void);
+void b2l_ufs_transport_rested(uint64_t out[B2L_UFS_REST_COUNT]);
 /* From a panic only: no lock, no print, polled. The first call closes the transport to every other thread for good.
  * The caller enforces the log region's bounds. A write is durable only after b2l_ufs_transport_panic_sync. */
 int b2l_ufs_transport_panic_write(uint64_t lba, uint32_t blocks, const void *in);

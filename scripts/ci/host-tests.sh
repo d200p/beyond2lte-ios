@@ -41,6 +41,7 @@ tests() {
 python3 tests/test_ufs_queue.py 1 #290
 python3 tests/test_ufs_queue.py 2 #290
 python3 tests/test_ufs_queue.py 3 #290
+python3 tests/test_ufs_queue.py 4 #290
 python3 tests/test_camera_driver.py #255
 python3 tests/test_wifi_gen1.py #190
 python3 tests/test_mfc_session.py #140
@@ -178,6 +179,7 @@ python3 tests/test_module_once.py
 python3 tests/test_graphics_limit.py
 python3 tests/test_disk_cache_names.py
 python3 tests/test_wifi_signal.py
+python3 tests/test_wifi_link_rest.py
 python3 tests/test_wifi_doze.py
 python3 tests/test_respawn.py
 python3 tests/test_pixel_shift.py
