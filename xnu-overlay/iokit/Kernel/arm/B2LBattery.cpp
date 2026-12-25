@@ -101,6 +101,18 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService);
 
+/*
+ * Round 153. An iPhone's battery has a chip that proves it is Apple's, and the driver that asks it leaves the answer here, below
+ * the pack: powerd (24B156) takes a service of this class with a power source above it, the "ID" of the pack above it, and
+ * "isTrustedForUI". Without a yes it works out no battery health at all, and Settings has no row for it. This phone's battery has
+ * no such chip. The yes is the phone's owner's decision (25/12/2026): the capacity and the cycles shown are the fuel gauge's own.
+ * Boot-arg b2l_batt_trust=0 leaves it out.
+ */
+class AppleAuthCPRelay : public IOService {
+	OSDeclareDefaultStructors(AppleAuthCPRelay);
+};
+OSDefineMetaClassAndStructors(AppleAuthCPRelay, IOService);
+
 void
 AppleSmartBatteryPack::apply(const struct b2l_battery_state *s)
 {
@@ -295,6 +307,7 @@ class B2LBattery : public IOService {
 	IOTimerEventSource *timer;
 	AppleSmartBattery *battery;
 	AppleSmartBatteryPack *pack;    /* may be missing: iOS 27 only */
+	AppleAuthCPRelay *relay;        /* the same */
 	unsigned failures, logs, transferLogs, keepAliveLogs;
 	struct b2l_battery_state last;
 	struct b2l_battery_empty_watch emptyWatch;      /* round 135: empty as the stock phone has it */
@@ -1016,6 +1029,7 @@ B2LBattery::sample()
 		    "reckons %u\n", s.nominal_mah, s.design_mah, s.design_mah != 0 ? s.nominal_mah * 100 / s.design_mah : 0,
 		    s.nominal_known ? "the gauge's own nominal capacity" : "THE LOAD'S OWN, the nominal one is not to be believed", s.full_mah);
 		if (pack != NULL) pack->registerService();
+		if (relay != NULL) relay->registerService();
 		battery->registerService();
 		b2l_diag_record("B2L BATTERY: AppleSmartBattery published\n");
 	}
@@ -1249,6 +1263,17 @@ B2LBattery::start(IOService *provider)
 	if (pack != NULL) {
 		pack->setProperty("ID", 0ull, 32);
 		pack->setProperty("BankCount", 0ull, 32);
+	}
+	int trust = 1;
+	PE_parse_boot_argn("b2l_batt_trust", &trust, sizeof(trust));
+	if (pack != NULL && trust != 0) {
+		relay = OSTypeAlloc(AppleAuthCPRelay);
+		if (relay != NULL && (!relay->init() || !relay->attach(pack) || !relay->start(pack))) {
+			OSSafeReleaseNULL(relay);
+		}
+		if (relay != NULL) {
+			relay->setProperty("isTrustedForUI", kOSBooleanTrue);
+		}
 	}
 	int wires = 1;                  /* round 151 */
 	PE_parse_boot_argn("b2l_usb_path", &wires, sizeof(wires));
