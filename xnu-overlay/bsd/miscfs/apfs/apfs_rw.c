@@ -88,6 +88,9 @@
 #include <miscfs/apfs/apfs_rw.h>
 #include <miscfs/apfs/apfs_unpack.h>
 #include <pexpert/pexpert.h>    /* S10 port: boot-arg b2l_apfs_commit_ms */
+#ifdef KERNEL
+#include <arm64/b2l_diag.h>     /* b2l_miss(): what is asked for and not done here */
+#endif
 
 #define APFS_RW_HASH            4096u           /* chains of the node table, a power of two */
 /*
@@ -141,6 +144,9 @@ struct apfs_rwmount {
 	uint64_t             rm_promised;       /* blocks write(2) has taken bytes for (the nodes' n_promised, S10 port) */
 	uint64_t             rm_full_at;        /* when the log last said there is no room */
 	bool                 rm_written;        /* files' bytes are at the device that it has not been told to keep */
+	/* how many free blocks are little room (round 153): very little, little, soon little, and enough again; what was said of it */
+	uint32_t             rm_room[4];
+	uint32_t             rm_room_said;
 	bool                 rm_stopping;
 	bool                 rm_committer_on;
 	struct apfs_rwnode **rm_hash;
@@ -661,6 +667,30 @@ rw_push_cb(vnode_t vp, __unused void *arg)
 	return VNODE_RETURNED;
 }
 
+/*
+ * Round 153: programs told when there is little room on the volume (iOS clears its caches then), as Apple's file systems do:
+ * once for every step down, and that it is over only when there is enough again.
+ */
+static void
+rw_say_room(struct apfs_rwmount *rm)
+{
+	const uint64_t left = apfs_w_space(&rm->rm_w);
+	const uint32_t step[3] = { VQ_VERYLOWDISK | VQ_LOWDISK | VQ_NEARLOWDISK, VQ_LOWDISK | VQ_NEARLOWDISK, VQ_NEARLOWDISK };
+	uint32_t now = left >= rm->rm_room[3] ? 0 : rm->rm_room_said;
+
+	for (int i = 0; i < 3; i++) {
+		if (left < rm->rm_room[i]) {
+			now = i == 0 ? step[0] : step[i] | (rm->rm_room_said & ~(uint32_t)VQ_VERYLOWDISK);
+			break;
+		}
+	}
+	if (now != rm->rm_room_said) {
+		rm->rm_room_said = now;
+		printf("apfs-rw: volume %d: %llu blocks left (0x%x)\n", rm->rm_volume, left, now);
+		vfs_event_signal(&vfs_statfs(rm->rm_mp)->f_fsid, now != 0 ? now : VQ_UPDATE | VQ_DESIRED_DISK, 0);
+	}
+}
+
 static void
 rw_committer(void *arg, __unused wait_result_t wr)
 {
@@ -678,6 +708,7 @@ rw_committer(void *arg, __unused wait_result_t wr)
 				rm->rm_commit_now = false;
 				lck_mtx_unlock(&rm->rm_wake);
 				(void)rw_commit(rm, true);
+				rw_say_room(rm);
 				lck_mtx_lock(&rm->rm_wake);
 				continue;
 			}
@@ -2919,6 +2950,9 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
  * F_SETSTATICCONTENT, F_SET_GREEDY_MODE and F_SETIOTYPE (round 152: what unpacks an update asks the first for
  * every file, 733 refusals in boot 162): what the next writes will be, for a flash that has a place for each kind.
  * This one has none, and the hint is no promise.
+ * F_RDADVISE and F_SPECULATIVE_READ (round 153): a piece of a file read into memory before it is wanted. runningboardd asks it
+ * for the pages an app was seen to need at its start; HFS did it, and this driver said no.
+ * HFSIOC_GET/SET_..._DISK, APFSIOC_GET/SET_NEAR_LOW_DISK: how many free blocks are little room (rw_say_room()).
  */
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
 /*
@@ -2930,10 +2964,49 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 #define RW_APFSIOC_GET_PURGEABLE        0x40304a6du     /* out 48: is it purgeable, until when */
 #define RW_APFSIOC_PURGE_AFTER          0xc0304a6fu     /* mark purgeable, with a date */
 #define RW_APFSIOC_COUNT_DIR            0xc1104a71u     /* count this directory */
+#define RW_HFSIOC_SET_VERY_LOW_DISK     _IOW('h', 20, uint32_t)
+#define RW_HFSIOC_SET_LOW_DISK          _IOW('h', 21, uint32_t)
+#define RW_HFSIOC_SET_DESIRED_DISK      _IOW('h', 22, uint32_t)
+#define RW_HFSIOC_VOLUME_STATUS         _IOR('h', 24, uint32_t)
+#define RW_HFSIOC_GET_VERY_LOW_DISK     _IOR('h', 27, uint32_t)
+#define RW_HFSIOC_GET_LOW_DISK          _IOR('h', 28, uint32_t)
+#define RW_HFSIOC_GET_DESIRED_DISK      _IOR('h', 29, uint32_t)
+#define RW_APFSIOC_SET_NEAR_LOW_DISK    _IOW('J', 17, uint32_t)
+#define RW_APFSIOC_GET_NEAR_LOW_DISK    _IOR('J', 18, uint32_t)
 #define RAMFSIOC_GET_DOCID              _IOR('r', 1, uint32_t)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
 #define RAMFSIOC_SET_GENCOUNT           _IOW('r', 4, uint32_t)
+
+/* A piece of VP into memory, for a read to come: what is past its end is nobody's, and a piece that begins there no request */
+static int
+rw_read_ahead(vnode_t vp, int64_t offset, int64_t count)
+{
+	const int64_t size = vnode_isreg(vp) ? ubc_getsize(vp) : 0;
+
+	if (!vnode_isreg(vp)) {
+		return EINVAL;
+	}
+	if (offset < 0 || count < 0 || offset >= size) {
+		return offset < 0 || count < 0 ? EINVAL : EFBIG;
+	}
+	count = MIN(count, size - offset);
+	return count == 0 ? 0 : advisory_read(vp, size, offset, (int)MIN(count, 1 << 30));
+}
+
+/* One of the levels, set: they stay in their order */
+static int
+rw_set_room(struct apfs_rwmount *rm, int which, uint32_t blocks, vfs_context_t ctx)
+{
+	if (!vfs_context_issuser(ctx)) {
+		return EPERM;
+	}
+	if ((which > 0 && blocks <= rm->rm_room[which - 1]) || (which < 3 && blocks >= rm->rm_room[which + 1])) {
+		return EINVAL;
+	}
+	rm->rm_room[which] = blocks;
+	return 0;
+}
 
 static int
 apfs_rw_ioctl(struct vnop_ioctl_args *ap)
@@ -2954,6 +3027,39 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	case F_SETSTATICCONTENT:
 	case F_SET_GREEDY_MODE:
 	case F_SETIOTYPE:
+		return 0;
+	case F_RDADVISE: {
+		const struct radvisory *ra = (const struct radvisory *)(void *)ap->a_data;
+
+		return rw_read_ahead(ap->a_vp, ra->ra_offset, ra->ra_count);
+	}
+	case F_SPECULATIVE_READ: {
+		const fspecread_t *fs = (const fspecread_t *)(void *)ap->a_data;
+
+		return rw_read_ahead(ap->a_vp, fs->fsr_offset, fs->fsr_length);
+	}
+	case RW_HFSIOC_GET_VERY_LOW_DISK:
+		*value = rm->rm_room[0];
+		return 0;
+	case RW_HFSIOC_GET_LOW_DISK:
+		*value = rm->rm_room[1];
+		return 0;
+	case RW_APFSIOC_GET_NEAR_LOW_DISK:
+		*value = rm->rm_room[2];
+		return 0;
+	case RW_HFSIOC_GET_DESIRED_DISK:
+		*value = rm->rm_room[3];
+		return 0;
+	case RW_HFSIOC_SET_VERY_LOW_DISK:
+		return rw_set_room(rm, 0, *value, ap->a_context);
+	case RW_HFSIOC_SET_LOW_DISK:
+		return rw_set_room(rm, 1, *value, ap->a_context);
+	case RW_APFSIOC_SET_NEAR_LOW_DISK:
+		return rw_set_room(rm, 2, *value, ap->a_context);
+	case RW_HFSIOC_SET_DESIRED_DISK:
+		return rw_set_room(rm, 3, *value, ap->a_context);
+	case RW_HFSIOC_VOLUME_STATUS:
+		*value = rm->rm_room_said;
 		return 0;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;
@@ -2999,6 +3105,9 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		rw_unlock(rm);
 		return error;
 	}
+#ifdef KERNEL
+	b2l_miss("fsctl", "apfs", NULL, ap->a_command, vnode_vtype(ap->a_vp));
+#endif
 	return ENOTTY;
 }
 
@@ -3579,6 +3688,11 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	sp->f_bused = sp->f_blocks - sp->f_bfree;
 	sp->f_files = sp->f_blocks;
 	sp->f_ffree = sp->f_bfree;
+	/* (a data volume's levels as HFS sets them: 150 MB, 500 MB, 1 GB and 1.2 GB, or 1, 2, 10 and 12 % of a smaller one) */
+	rm->rm_room[0] = (uint32_t)MIN(sp->f_blocks / 100, 38400);
+	rm->rm_room[1] = (uint32_t)MIN(sp->f_blocks / 50, 128000);
+	rm->rm_room[2] = (uint32_t)MIN(sp->f_blocks / 10, 262144);
+	rm->rm_room[3] = (uint32_t)MIN(sp->f_blocks * 12 / 100, 313344);
 	/* S10 port: the device's name alone, which iOS's programs take apart (disk1, its volume 2) */
 	strlcpy(sp->f_mntfromname, path, MAXPATHLEN);
 

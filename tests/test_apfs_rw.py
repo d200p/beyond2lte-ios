@@ -26,7 +26,7 @@ spec = importlib.util.spec_from_file_location('b2l_data_volume', TOOLS / 'data-v
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
-CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone',
+CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'ahead', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone',
          'refused', 'emptied', 'classes', 'swap')
 
 

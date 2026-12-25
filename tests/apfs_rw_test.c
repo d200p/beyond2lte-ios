@@ -613,6 +613,102 @@ case_discarded(void)
 	ALIVE();
 }
 
+static int
+ioctl_it(vnode_t vp, uint32_t command, void *data)
+{
+	struct vnop_ioctl_args a = { .a_vp = vp, .a_command = command, .a_data = data };
+
+	return apfs_rw_ioctl(&a);
+}
+
+static unsigned
+pages_of(vnode_t vp)
+{
+	unsigned n = 0;
+
+	for (int c = 0; c < PAGE_CHAINS; c++) {
+		for (struct page *p = vp->pages[c]; p != NULL; p = p->next) {
+			n++;
+		}
+	}
+	return n;
+}
+
+/* A file read ahead of its reader (what runningboardd asks for an app's pages), and how much room is little (round 153) */
+static void
+case_ahead(void)
+{
+	static uint8_t bytes[10 * PAGE_SIZE + 77], back[sizeof(bytes)];
+	vnode_t vp = opened(root, "ahead", VREG);
+	struct radvisory ra = { 0, (int)sizeof(bytes) };
+	fspecread_t fs = { 0, 0, 3 * PAGE_SIZE, 2 * PAGE_SIZE };
+	struct apfs_rwmount *rm = NODE(vp)->n_mount;
+	uint32_t blocks[4], level;
+	const uint32_t get[4] = { RW_HFSIOC_GET_VERY_LOW_DISK, RW_HFSIOC_GET_LOW_DISK, RW_APFSIOC_GET_NEAR_LOW_DISK, RW_HFSIOC_GET_DESIRED_DISK };
+
+	for (size_t i = 0; i < sizeof(bytes); i++) {
+		bytes[i] = (uint8_t)rnd(256);
+	}
+	CHECK(ioctl_it(vp, F_RDADVISE, &ra) == EFBIG);          /* (nothing in it yet) */
+	CHECK(put_bytes(vp, 0, bytes, sizeof(bytes), 0) == 0);
+	vnode_put(vp);
+	unmount_it();
+	CHECK(mount_it() == 0 && lookup(root, "ahead", 0, &vp) == 0 && pages_of(vp) == 0);
+	CHECK(ioctl_it(vp, F_SPECULATIVE_READ, &fs) == 0 && pages_of(vp) == 2);
+	CHECK(ioctl_it(vp, F_RDADVISE, &ra) == 0 && pages_of(vp) == 11);
+	ra.ra_offset = 10 * PAGE_SIZE;          /* (more than there is: up to the end; from the end on: none) */
+	CHECK(ioctl_it(vp, F_RDADVISE, &ra) == 0);
+	ra.ra_offset = sizeof(bytes);
+	CHECK(ioctl_it(vp, F_RDADVISE, &ra) == EFBIG && pages_of(vp) == 11);
+	ra.ra_offset = -1;
+	CHECK(ioctl_it(vp, F_RDADVISE, &ra) == EINVAL && ioctl_it(root, F_RDADVISE, &ra) == EINVAL);
+	CHECK(get_bytes(vp, 0, back, sizeof(back)) == (int64_t)sizeof(back) && memcmp(back, bytes, sizeof(back)) == 0);
+	CHECK(ioctl_it(vp, 0x12345678, &ra) == ENOTTY);
+
+	rm = NODE(vp)->n_mount;
+	for (int i = 0; i < 4; i++) {
+		CHECK(ioctl_it(root, get[i], &blocks[i]) == 0 && (i == 0 || blocks[i] > blocks[i - 1]));
+	}
+	const uint32_t left = (uint32_t)apfs_w_space(&rm->rm_w);
+
+	/* down a step at a time, each said once; up again, only when there is enough */
+	rm->rm_room[0] = 1, rm->rm_room[1] = 2, rm->rm_room[2] = 3, rm->rm_room[3] = 4;
+	room_count = 0;
+	rw_say_room(rm);
+	CHECK(room_count == 0);
+	level = left + 20;
+	CHECK(ioctl_it(root, RW_HFSIOC_SET_DESIRED_DISK, &level) == 0);
+	rw_say_room(rm);
+	CHECK(room_count == 0);
+	level = left + 10;
+	CHECK(ioctl_it(root, RW_APFSIOC_SET_NEAR_LOW_DISK, &level) == 0);
+	rw_say_room(rm);
+	rw_say_room(rm);
+	CHECK(room_count == 1 && room_events[0] == VQ_NEARLOWDISK);
+	level = left + 5;
+	CHECK(ioctl_it(root, RW_HFSIOC_SET_LOW_DISK, &level) == 0);
+	rw_say_room(rm);
+	CHECK(room_count == 2 && room_events[1] == (VQ_NEARLOWDISK | VQ_LOWDISK));
+	level = left + 5;
+	CHECK(ioctl_it(root, RW_HFSIOC_SET_VERY_LOW_DISK, &level) == EINVAL);
+	level = left + 1;
+	CHECK(ioctl_it(root, RW_HFSIOC_SET_VERY_LOW_DISK, &level) == 0);
+	rw_say_room(rm);
+	CHECK(room_count == 3 && room_events[2] == (VQ_NEARLOWDISK | VQ_LOWDISK | VQ_VERYLOWDISK));
+	CHECK(ioctl_it(root, RW_HFSIOC_VOLUME_STATUS, &level) == 0 && level == room_events[2]);
+	rm->rm_room[0] = 1;
+	rw_say_room(rm);
+	CHECK(room_count == 4 && room_events[3] == (VQ_NEARLOWDISK | VQ_LOWDISK));
+	rm->rm_room[1] = 2, rm->rm_room[2] = 3;
+	rw_say_room(rm);
+	CHECK(room_count == 4);
+	rm->rm_room[3] = 4;
+	rw_say_room(rm);
+	CHECK(room_count == 5 && room_events[4] == (VQ_UPDATE | VQ_DESIRED_DISK));
+	vnode_put(vp);
+	ALIVE();
+}
+
 /* ---- files kept compressed (round 153) ---- */
 
 #define FORK "com.apple.ResourceFork"
@@ -1681,6 +1777,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } cases[] = {
 		{ "cycle", case_cycle }, { "names", case_names }, { "full", case_full }, { "late", case_late }, { "lengths", case_lengths }, { "discarded", case_discarded },
+		{ "ahead", case_ahead },
 		{ "packed", case_packed }, { "unpacked", case_unpacked },
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },

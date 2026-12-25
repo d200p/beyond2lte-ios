@@ -673,6 +673,39 @@ cluster_read(vnode_t vp, struct uio *u, int64_t eoff, int flags)
 	return 0;
 }
 
+/* A piece of a file into memory before it is asked for: only the pages that are not there */
+static int
+advisory_read(vnode_t vp, int64_t eoff, int64_t off, int resid)
+{
+	int error = 0;
+
+	CHECK(off >= 0 && resid > 0 && off + resid <= eoff);
+	for (uint64_t i = (uint64_t)off / PAGE_SIZE; error == 0 && i * PAGE_SIZE < (uint64_t)(off + resid); i++) {
+		struct page *pg;
+
+		error = page_get(vp, i, (uint64_t)eoff, false, &pg);
+	}
+	return error;
+}
+
+/* What programs are told of a volume's room */
+static uint32_t room_events[16];
+static unsigned room_count;
+
+static void
+vfs_event_signal(const void *fsid, uint32_t event, intptr_t data)
+{
+	(void)fsid;
+	(void)data;
+	CHECK(room_count < 16);
+	room_events[room_count++] = event;
+}
+#define VQ_LOWDISK 0x4
+#define VQ_UPDATE 0x100
+#define VQ_VERYLOWDISK 0x200
+#define VQ_NEARLOWDISK 0x2000
+#define VQ_DESIRED_DISK 0x4000
+
 /* [FROM, TO) of VP: zeroes, or (U) what it brings */
 static int
 pages_fill(vnode_t vp, uint64_t from, uint64_t to, uint64_t old, struct uio *u)
@@ -892,6 +925,20 @@ struct dirent { uint64_t d_fileno, d_seekoff; uint16_t d_reclen, d_namlen; uint8
 #define F_SETSTATICCONTENT 68      /* fcntl_private.h */
 #define F_SET_GREEDY_MODE 81
 #define F_SETIOTYPE 82
+#undef F_RDADVISE
+#undef F_SPECULATIVE_READ
+#define F_RDADVISE 44
+#define F_SPECULATIVE_READ 101
+#define radvisory model_radvisory
+#define fspecread_t model_fspecread_t
+struct radvisory {
+	int64_t ra_offset;
+	int ra_count;
+};
+typedef struct {
+	unsigned fsr_flags, reserved;
+	int64_t fsr_offset, fsr_length;
+} fspecread_t;
 #define SPOTLIGHT_IOC_GET_MOUNT_TIME 0x40047802u
 #define SPOTLIGHT_IOC_GET_LAST_MTIME 0x40047803u
 #define PE_parse_boot_argn(n, p, s) ((void)(p), 0)
