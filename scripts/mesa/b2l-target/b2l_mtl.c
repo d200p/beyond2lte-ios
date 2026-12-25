@@ -3080,6 +3080,8 @@ struct b2l_mtl_library {
 	size_t map_size;
 	uint8_t *copy;                  /* ... the bytes given, copied */
 	struct air_metallib lib;
+	const uint8_t *thin;            /* in the file or the copy: the library itself */
+	size_t thin_size;
 	/* Boot 94: each function's module, read when a function of it is first
 	 * made and kept until the library goes (air_module_open). Core Animation
 	 * made about twenty specialisations of one fragment function on the first
@@ -3198,6 +3200,8 @@ library_parse(struct b2l_mtl_library *l, const uint8_t *data, size_t size, char 
 		obj_unref(l);
 		return NULL;
 	}
+	l->thin = thin;
+	l->thin_size = thin_size;
 	return l;
 }
 
@@ -3580,6 +3584,36 @@ function_name(struct b2l_mtl_function *f)
 /*
  * Round 143: the argument buffer a function takes, for Metal's -newArgumentEncoderWithBufferIndex: (VectorKit's way).
  */
+/* b2l_mtl.h, version 14 */
+static const void *
+function_library(struct b2l_mtl_function *f, size_t *size)
+{
+	*size = f != NULL ? f->library->thin_size : 0;
+	return f != NULL ? f->library->thin : NULL;
+}
+
+static bool
+function_arguments_off(struct b2l_mtl_function *f, uint32_t off[B2L_MTL_MOST_ARGUMENTS / 32], uint32_t *count)
+{
+	_Static_assert(B2L_MTL_MOST_ARGUMENTS == AIR_MOST_ARGS, "as many as the translator tells");
+	if (f == NULL) {
+		return false;
+	}
+	void *mem = ralloc_context(NULL);
+	const struct air_metallib_function *mf = &f->library->lib.functions[f->index];
+	const struct air_to_nir_options options = {
+		.constants = f->constants, .num_constants = f->num_constants, .interface_only = true,
+		.module = library_module(f->library, f->index),
+	};
+	struct air_shader_info info;
+	const char *error = NULL;
+	(void)air_to_nir(mem, mf->bitcode, mf->bitcode_size, NULL, &options, f->library->dev->nir_options, &info, &error);
+	*count = info.num_args;
+	memcpy(off, info.args_off, sizeof(info.args_off));
+	ralloc_free(mem);
+	return info.num_args != 0;
+}
+
 static int32_t
 function_argument_buffer(struct b2l_mtl_function *f, uint32_t buffer, const uint32_t *path, uint32_t steps,
     struct b2l_mtl_argument_member *members, uint32_t max, uint32_t *size, char *why, size_t why_size)
@@ -8895,6 +8929,8 @@ static const struct b2l_mtl_api api = {
 	.buffer_on_release = buffer_on_release,
 	.cmdbuf_submit = cmdbuf_submit,
 	.work_wait = work_wait,
+	.function_library = function_library,
+	.function_arguments_off = function_arguments_off,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
@@ -8902,5 +8938,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 13 add to the end */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 14 add to the end */
 }

@@ -23,11 +23,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 13     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit */
+#define B2L_MTL_API_VERSION 14     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
 #define B2L_MTL_MAX_BUFFERS    31
+#define B2L_MTL_MOST_ARGUMENTS 256
 #define B2L_MTL_MAX_TEXTURES   32
 #define B2L_MTL_MAX_SAMPLERS   16
 
@@ -418,6 +419,13 @@ struct b2l_mtl_api {
 	 * no lock of the device. */
 	int (*cmdbuf_submit)(struct b2l_mtl_cmdbuf *cmdbuf, uint64_t *gpu_us, uint64_t *left, char *why, size_t why_size);
 	void (*work_wait)(uint64_t left);
+
+	/* Version 14 (round 152, b2l_reflection.h). The library a function is of, thin, as long as the function lives;
+	 * and which of its arguments (in the order of its metadata) the constants it was made with leave out: false
+	 * when that cannot be said. */
+	const void *(*function_library)(struct b2l_mtl_function *function, size_t *size);
+	bool (*function_arguments_off)(struct b2l_mtl_function *function, uint32_t off[B2L_MTL_MOST_ARGUMENTS / 32],
+	    uint32_t *count);
 };
 
 /* The table, or NULL if this library does not have that version. */

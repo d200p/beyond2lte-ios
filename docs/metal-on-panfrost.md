@@ -2245,3 +2245,11 @@ the GPU wrote into the shadow when the command buffer is done (`b2l_mtl.c`).
 uses it. To know that they are the same as last time it kept a copy, and read both. Now it keeps a number of 128 bits
 (`b2l_same.h`, made as xxHash's XXH3 makes its own), and what the caller may still be writing is read once: the storage and its
 number come from the same bytes.
+
+## Round 152 (boot 162): the names of a pipeline's arguments
+
+Weather's rain and snow are drawn by VFX, which asks each pipeline for its `reflection` and binds buffers and textures by the
+names in it. This device answered nothing, 2300 times a second, and the particles were drawn with nothing bound. Apple's compiler
+service makes the reflection; here it is read from the library itself, where the compiler had already written the same table
+for every function (`userspace/b2l_reflection.h`, `tests/test_reflection.py`), and what a function constant leaves out of
+the pipeline is taken away (`nir_air.h`: the translator says which arguments remain).

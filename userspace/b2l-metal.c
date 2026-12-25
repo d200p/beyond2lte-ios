@@ -69,6 +69,7 @@
 #include "b2l_mali_uapi.h"
 #include "b2l_mtl.h"
 #include "b2l_arg_layout.h"
+#include "b2l_reflection.h"
 #include "b2l_say_limit.h"
 #include "b2l_texture_source.h"
 
@@ -2454,11 +2455,113 @@ mesa_function(id function)
 	    ((struct function_state *)state_of(function))->mf : NULL;
 }
 
+/* ---- what a pipeline says of its functions' arguments (b2l_reflection.h) ---- */
+
+struct reflected {
+	id functions[2];                /* held: the vertex function and the fragment's, or a kernel */
+	id made;                        /* when it was asked for the first time */
+	bool asked;
+};
+
+static void
+reflected_free(struct reflected *r)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		if (r->functions[i] != nil) {
+			objc_release(r->functions[i]);
+		}
+	}
+	if (r->made != nil) {
+		objc_release(r->made);
+	}
+}
+
+/* one function's table, for this pipeline's constants; NULL: none. *left_out counts what they leave out */
+static dispatch_data_t
+reflected_data(id function, unsigned *left_out)
+{
+	struct b2l_mtl_function *mf = mesa_function(function);
+	size_t size = 0;
+	const void *library = mf != NULL ? mtl->function_library(mf, &size) : NULL;
+	struct b2l_reflection r = library != NULL ? b2l_reflection_find(library, size, mtl->function_name(mf)) :
+	    (struct b2l_reflection){ NULL, 0 };
+	uint8_t *block = r.bytes != NULL ? malloc(B2L_REFLECTION_HEAD + r.length) : NULL;
+	uint32_t off[B2L_MTL_MOST_ARGUMENTS / 32] = { 0 }, count = 0;
+
+	if (block == NULL) {
+		return NULL;
+	}
+	uint8_t *const copy = block + B2L_REFLECTION_HEAD;
+	b2l_reflection_head(block, r.length);
+	memcpy(copy, r.bytes, r.length);
+	if (mtl->function_arguments_off(mf, off, &count) && b2l_reflection_without(copy, r.length, off, count)) {
+		for (unsigned i = 0; i < B2L_MTL_MOST_ARGUMENTS / 32; i++) {
+			*left_out += (unsigned)__builtin_popcount(off[i]);
+		}
+	}
+	return dispatch_data_create(block, B2L_REFLECTION_HEAD + r.length, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+}
+
+static id
+reflected_ask(struct reflected *r, bool render, id device, const char *names)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static unsigned told;
+	unsigned left_out = 0;
+	const uint64_t from = now_us();
+
+	pthread_mutex_lock(&lock);
+	if (!r->asked) {
+		Class c = objc_getClass(render ? "MTLRenderPipelineReflectionInternal" : "MTLComputePipelineReflectionInternal");
+		SEL with = render ? S("initWithVertexData:vertexDynamicLibraries:fragmentData:fragmentDynamicLibraries:"
+		    "serializedVertexDescriptor:device:options:flags:") :
+		    S("initWithSerializedData:serializedStageInputDescriptor:device:options:flags:");
+		dispatch_data_t one = c != Nil && class_getInstanceMethod(c, with) != NULL ?
+		    reflected_data(r->functions[0], &left_out) : NULL;
+		dispatch_data_t two = one != NULL && r->functions[1] != nil ? reflected_data(r->functions[1], &left_out) : NULL;
+
+		/* (3: the arguments, and what the buffers hold) */
+		if (one != NULL && render) {
+			r->made = ((id (*)(id, SEL, dispatch_data_t, id, dispatch_data_t, id, id, id, unsigned long, unsigned long))
+			    objc_msgSend)(msg((id)c, "alloc"), with, one, nil, two, nil, nil, device, 3, 0);
+		} else if (one != NULL) {
+			r->made = ((id (*)(id, SEL, dispatch_data_t, id, id, unsigned long, unsigned long))
+			    objc_msgSend)(msg((id)c, "alloc"), with, one, nil, device, 3, 0);
+		}
+		if (one != NULL) {
+			dispatch_release(one);
+		}
+		if (two != NULL) {
+			dispatch_release(two);
+		}
+		r->asked = true;
+		if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 6) {
+			say("reflection of %s: %s in %llu us, %u arguments left out by its constants", names,
+			    r->made != nil ? "read" : "NONE", (unsigned long long)(now_us() - from), left_out);
+		}
+	}
+	id made = r->made;
+	pthread_mutex_unlock(&lock);
+	return made;
+}
+
+/* the last argument of -newRenderPipelineState... and -newComputePipelineState...: autoreleased, as Metal's */
+static void
+reflected_give(id pipeline, id *to)
+{
+	if (to != NULL && pipeline != nil) {
+		id made = msg(pipeline, "reflection");
+		*to = made != nil ? objc_autorelease(objc_retain(made)) : nil;
+	}
+}
+
 /* ---- render pipelines ---- */
 
 struct pipeline_state {
 	struct base b;
 	struct b2l_mtl_render_pipeline *mp;
+	struct reflected reflected;
+	id device;                      /* not held: it is there as long as the process */
 	char names[96];                 /* S10 port: "vertex + fragment", for the trace */
 };
 
@@ -2469,6 +2572,15 @@ pipeline_free(void *p)
 	if (s->mp != NULL) {
 		mtl->render_pipeline_release(s->mp);
 	}
+	reflected_free(&s->reflected);
+}
+
+static id
+pipeline_reflection(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct pipeline_state *s = state_of(self);
+	return s != NULL ? reflected_ask(&s->reflected, true, s->device, s->names) : nil;
 }
 
 static void
@@ -2481,7 +2593,6 @@ pipeline_dealloc(id self, SEL _cmd)
 static id
 device_new_render_pipeline_options(id self, SEL _cmd, id d, unsigned long options, id *reflection, id *error)
 {
-	(void)self;
 	(void)_cmd;
 	(void)options;
 	if (reflection != NULL) {
@@ -2557,6 +2668,11 @@ device_new_render_pipeline_options(id self, SEL _cmd, id d, unsigned long option
 		return nil;
 	}
 	s->mp = mp;
+	s->device = self;
+	id functions[2] = { msg(d, "vertexFunction"), msg(d, "fragmentFunction") };
+	for (unsigned i = 0; i < 2; i++) {
+		s->reflected.functions[i] = functions[i] != nil ? objc_retain(functions[i]) : nil;
+	}
 	snprintf(s->names, sizeof(s->names), "%s + %s", vname, fname);
 	/* Round 129: the colour attachments after the first, for the first 8
 	 * pipelines of a process that have any. RenderBox's uber pipeline writes
@@ -2596,7 +2712,9 @@ device_new_render_pipeline_options(id self, SEL _cmd, id d, unsigned long option
 			}
 		}
 	}
-	return make_object(gRenderPipelineClass, s);
+	id made = make_object(gRenderPipelineClass, s);
+	reflected_give(made, reflection);
+	return made;
 }
 
 static id
@@ -3144,6 +3262,8 @@ struct compute_state {
 	struct base b;
 	struct b2l_mtl_compute_pipeline *mp;
 	struct b2l_mtl_compute_report report;
+	struct reflected reflected;
+	id device;                      /* not held */
 };
 
 static void
@@ -3153,6 +3273,16 @@ compute_free(void *p)
 	if (s->mp != NULL) {
 		mtl->compute_pipeline_release(s->mp);
 	}
+	reflected_free(&s->reflected);
+}
+
+static id
+compute_reflection(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct compute_state *s = state_of(self);
+	return s != NULL ? reflected_ask(&s->reflected, false, s->device,
+	    mtl->function_name(mesa_function(s->reflected.functions[0]))) : nil;
 }
 
 static void
@@ -3163,7 +3293,7 @@ compute_dealloc(id self, SEL _cmd)
 }
 
 static id
-compute_make(id function, id *error)
+compute_make(id device, id function, id *reflection, id *error)
 {
 	if (!gpu_ready("newComputePipelineStateWithFunction:error:")) {
 		set_error(error, 1, "no Panfrost device");
@@ -3185,53 +3315,52 @@ compute_make(id function, id *error)
 		free(s);
 		return nil;
 	}
+	s->device = device;
+	s->reflected.functions[0] = objc_retain(function);
 	id o = make_object(gComputePipelineClass, s);
 	if (o == nil) {
 		compute_free(s);
 		free(s);
 	}
+	reflected_give(o, reflection);
 	return o;
 }
 
 static id
 device_new_compute(id self, SEL _cmd, id function, id *error)
 {
-	(void)self;
 	(void)_cmd;
-	return compute_make(function, error);
+	return compute_make(self, function, NULL, error);
 }
 
 static id
 device_new_compute_options(id self, SEL _cmd, id function, unsigned long options, id *reflection, id *error)
 {
-	(void)self;
 	(void)_cmd;
 	(void)options;
 	if (reflection != NULL) {
 		*reflection = nil;
 	}
-	return compute_make(function, error);
+	return compute_make(self, function, reflection, error);
 }
 
 static id
 device_new_compute_descriptor(id self, SEL _cmd, id descriptor, id *error)
 {
-	(void)self;
 	(void)_cmd;
-	return compute_make(msg(descriptor, "computeFunction"), error);
+	return compute_make(self, msg(descriptor, "computeFunction"), NULL, error);
 }
 
 static id
 device_new_compute_descriptor_options(id self, SEL _cmd, id descriptor, unsigned long options, id *reflection,
     id *error)
 {
-	(void)self;
 	(void)_cmd;
 	(void)options;
 	if (reflection != NULL) {
 		*reflection = nil;
 	}
-	return compute_make(msg(descriptor, "computeFunction"), error);
+	return compute_make(self, msg(descriptor, "computeFunction"), reflection, error);
 }
 
 /* The completion-handler forms: made at once, the handler called before
@@ -3239,10 +3368,9 @@ device_new_compute_descriptor_options(id self, SEL _cmd, id descriptor, unsigned
 static void
 device_new_compute_async(id self, SEL _cmd, id function, void (^handler)(id, id))
 {
-	(void)self;
 	(void)_cmd;
 	id error = nil;
-	id p = compute_make(function, &error);
+	id p = compute_make(self, function, NULL, &error);
 	if (handler != NULL) {
 		handler(p, error);
 	}
@@ -3268,10 +3396,10 @@ static void
 device_new_render_options_async(id self, SEL _cmd, id descriptor, unsigned long options,
     void (^handler)(id, id, id))
 {
-	id error = nil;
-	id p = device_new_render_pipeline_options(self, _cmd, descriptor, options, NULL, &error);
+	id error = nil, reflection = nil;
+	id p = device_new_render_pipeline_options(self, _cmd, descriptor, options, options != 0 ? &reflection : NULL, &error);
 	if (handler != NULL) {
-		handler(p, nil, error);
+		handler(p, reflection, error);
 	}
 	if (p != nil) {
 		objc_release(p);
@@ -6518,6 +6646,7 @@ register_object_classes(Class device)
 	}
 	if ((c = object_class("B2LMetalRenderPipelineState", pipeline)) != Nil) {
 		class_addMethod(c, S("dealloc"), (IMP)pipeline_dealloc, "v@:");
+		class_addMethod(c, S("reflection"), (IMP)pipeline_reflection, "@@:");
 		class_addMethod(c, S("supportIndirectCommandBuffers"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("threadgroupSizeMatchesTileSize"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("imageblockSampleLength"), (IMP)object_zero, "Q@:");
@@ -6663,6 +6792,7 @@ register_object_classes(Class device)
 	}
 	if ((c = object_class("B2LMetalComputePipelineState", compute_pipeline)) != Nil) {
 		class_addMethod(c, S("dealloc"), (IMP)compute_dealloc, "v@:");
+		class_addMethod(c, S("reflection"), (IMP)compute_reflection, "@@:");
 		class_addMethod(c, S("maxTotalThreadsPerThreadgroup"), (IMP)compute_max_threads, "Q@:");
 		class_addMethod(c, S("threadExecutionWidth"), (IMP)compute_simd_width, "Q@:");
 		class_addMethod(c, S("staticThreadgroupMemoryLength"), (IMP)compute_threadgroup_bytes, "Q@:");

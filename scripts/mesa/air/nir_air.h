@@ -420,6 +420,13 @@ struct air_shader_info {
     */
    bool has_threadgroup_arg;
    unsigned threadgroup_arg_base;
+
+   /* S10 port (round 152): the entry point's arguments as its metadata lists them, and one bit for each that
+    * the function constants given leave out (`[[function_constant(p)]]`, p false). Only what air_to_nir itself
+    * was just asked: a kept translation (the disk cache) does not carry it. More than AIR_MOST_ARGS: num_args 0. */
+#define AIR_MOST_ARGS 256u
+   unsigned num_args;
+   uint32_t args_off[AIR_MOST_ARGS / 32];
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call

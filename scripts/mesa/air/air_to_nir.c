@@ -8127,6 +8127,11 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
 
    /* the inputs */
    const struct air_md *in_node = (!wrap && entry->num_ops > 2) ? entry->ops[2] : NULL;
+   if (in_node && in_node->num_ops <= AIR_MOST_ARGS) {
+      c.info->num_args = in_node->num_ops;
+      for (unsigned i = 0; i < in_node->num_ops; i++)
+         c.info->args_off[i / 32] |= (uint32_t)md_gated_off(&c, in_node->ops[i]) << (i % 32);
+   }
    for (unsigned i = 0; i < (in_node ? in_node->num_ops : 0) && !c.error[0]; i++)
       translate_input(&c, in_node->ops[i], &next_in_varying);
 

@@ -179,6 +179,7 @@ python3 tests/test_ufs_shared_pages.py
 python3 tests/test_unpack.py
 python3 tests/test_two_samples.py
 python3 tests/test_native_metallib.py
+python3 tests/test_reflection.py
 python3 tests/test_texture_memory.py
 python3 tests/test_texture_source.py
 python3 tests/test_metal_shown.py
