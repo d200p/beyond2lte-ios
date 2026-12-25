@@ -54,6 +54,7 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     b2l_u64 mem_regs[2];
     unsigned cpu_id;
     static const char *const cpu_names[] = {"cpu0","cpu1","cpu2","cpu3","cpu4","cpu5","cpu6","cpu7"};
+    static const char region[32] = "QL/A";
     if (!buffer || !c || !used || !c->counter_frequency || capacity < 8 ||
         (c->has_boot_ufs_lun && c->boot_ufs_lun > 7) ||
         (c->has_wifi_mac && !b2l_wifi_mac_valid(c->wifi_mac))) return -1;
@@ -77,6 +78,12 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * Samsung driver-compatible property and physical hardware stay separate. */
     text_prop(&w, &root, "target-type", "D94");
     text_prop(&w, &root, "compatible", "samsung,beyond2lte");
+    /* Round 153: where the phone was sold, 32 bytes as Apple's own root has
+     * it. MobileGestalt splits it at the bar for the region code; without it
+     * twenty programs asked again at every question (boot 163, 700 lines).
+     * arm-io's soc-generation, asked for as often, stays out on purpose: any
+     * answer would be an Apple chip's, and turn on what this one lacks. */
+    prop(&w, &root, "region-info", region, sizeof(region));
     prop(&w, &root, "#address-cells", &two, 4);
     prop(&w, &root, "#size-cells", &two, 4);
     chosen = begin(&w, &root, "chosen");

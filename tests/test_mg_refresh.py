@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 seed = (ROOT / 'xnu-overlay/bsd/kern/b2l_persona_seed.c').read_text(encoding='utf-8')
 sound = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LSound.cpp').read_text(encoding='utf-8')
 
-NAME = 'buttons-v11'
+NAME = 'region-v12'
 # what the loader says of the product (uefi/XnuLoader/DeviceTree.c), node by node
 LOADER = {
     'product': 'product-name model board-config product-description artwork-device-idiom artwork-device-subtype '
@@ -41,6 +41,10 @@ said = {n: [] for n in nodes.values()}
 for node, name in re.findall(r'\bprop\(\s*&w\s*,\s*&(\w+)\s*,\s*"([^"]+)"', tree.replace('text_prop(', ' prop(')):
     said[nodes[node]].append(name)
 assert said == {n: v.split() for n, v in LOADER.items()}, said
+# the root's own fact of the kind: the region, 32 bytes, code and country with a bar between them
+whole = (ROOT / 'uefi/XnuLoader/DeviceTree.c').read_text(encoding='utf-8')
+region = re.search(r'char region\[32\] = "([A-Z]{1,3}/[A-Z])";', whole)
+assert region and region[1] == 'QL/A' and 'prop(&w, &root, "region-info", region, sizeof(region));' in whole
 # moved aside before launchd starts, by default in the image the workflow builds
 loader = (ROOT / 'uefi/XnuLoader/XnuLoader.c').read_text(encoding='utf-8')
 assert 'b2l_mg_refresh=1' in loader
