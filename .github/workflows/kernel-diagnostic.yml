@@ -109,9 +109,12 @@ jobs:
         run: |
           set -uo pipefail
           # The newest Mesa run of the branch has to be a finished and good one: a phone's image never carries the
-          # library of the run before without a word (it did in round 136). The kernel alone only says it.
+          # library of the run before without a word (it did in round 136). The kernel alone only says it. A good run
+          # of the same commit counts for it: the same one started twice, and one of the two cancelled (round 151).
           last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow mesa-panfrost.yml --branch "$GITHUB_REF_NAME" \
-              --limit 1 --json databaseId,status,conclusion -q '.[]|"\(.databaseId) \(.status) \(.conclusion)"')
+              --limit 10 --json databaseId,status,conclusion,headSha -q '.[0].headSha as $h
+              | (map(select(.headSha == $h and .status == "completed" and .conclusion == "success"))[0] // .[0])
+              | select(. != null) | "\(.databaseId) \(.status) \(.conclusion)"')
           case "$last" in
             ''|*' completed success') ;;
             *) echo "the newest Mesa run is not a good one: $last"
