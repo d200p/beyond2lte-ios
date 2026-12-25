@@ -90,6 +90,7 @@ python3 tests/test_aks_core.py
 python3 tests/test_backlight_model.py
 python3 tests/test_backlight_withdraw.py
 python3 tests/test_usb_gadget.py
+python3 tests/test_socket_path.py
 python3 tests/test_wifi_erom.py
 python3 tests/test_wifi_crypto.py
 python3 tests/test_boot_payload.py

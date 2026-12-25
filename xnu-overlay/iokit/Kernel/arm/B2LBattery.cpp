@@ -28,6 +28,7 @@
 #include <sys/proc.h>
 #include <libkern/OSAtomic.h>
 #include <arm64/b2l_diag.h>
+#include "b2l_socket_path.h"
 #include "b2l_battery_model.h"
 #include "b2l_thermistor.h"
 #include "b2l_domains.h"
@@ -315,6 +316,11 @@ class B2LBattery : public IOService {
 	volatile bool darkDone;                 /* darkMain put the next one in force, or found that it is not to be */
 	volatile unsigned darkRefused;          /* a bit for each that is not */
 	unsigned darkNext;
+	struct b2l_path path;                   /* round 151: the switch on the socket's data wires */
+	unsigned pathLines;
+	static bool pathRead(void *ctx, uint8_t reg, uint8_t *to, unsigned n);
+	static bool pathWrite(void *ctx, const uint8_t *bytes, unsigned n);
+	static void pathSay(void *ctx, const char *what, uint8_t a, uint8_t b);
 	void darkStep(const struct b2l_battery_state *s);
 	static void darkMain(void *owner, wait_result_t result);
 	void seeCharger(const uint8_t c[3]);
@@ -974,6 +980,35 @@ B2LBattery::sample()
 	}
 }
 
+/*
+ * Round 151: the chip's switch on D+ and D- (b2l_socket_path.h). Everything is on this timer's work loop, like every other
+ * transfer on this bus. Boot-arg b2l_usb_path: 1 closes it for a cable on which no PC is heard, 2 only says how it is, 0 neither.
+ */
+extern "C" int b2l_usb_has_pc(void);    /* bsd/dev/b2l_usb_gadget.c */
+
+bool
+B2LBattery::pathRead(void *ctx, uint8_t reg, uint8_t *to, unsigned n)
+{
+	return ((B2LBattery *)ctx)->readRegs(B2L_PATH_ADDR, reg, to, n);
+}
+
+bool
+B2LBattery::pathWrite(void *ctx, const uint8_t *bytes, unsigned n)
+{
+	uint8_t b[8];
+	if (n > sizeof(b)) return false;
+	memcpy(b, bytes, n);
+	return ((B2LBattery *)ctx)->message(B2L_PATH_ADDR, b, n, false);
+}
+
+void
+B2LBattery::pathSay(void *ctx, const char *what, uint8_t a, uint8_t b)
+{
+	if (((B2LBattery *)ctx)->pathLines++ < 60) {
+		b2l_diag_record("B2L USB PATH: %s (0x%02x, 0x%02x)\n", what, a, b);
+	}
+}
+
 void
 B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 {
@@ -1000,7 +1035,13 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 		s->sampledUS = now;
 		s->sample();
 	}
-	sender->setTimeoutMS(b2l_fb_display_is_off() ? B2L_CHG_LOOK_DARK_MS : B2L_CHG_LOOK_MS);
+	unsigned next = b2l_fb_display_is_off() ? B2L_CHG_LOOK_DARK_MS : B2L_CHG_LOOK_MS;
+	const int cable = s->path.read != NULL ? b2l_battery_cable() : -1;
+	if (cable >= 0) {
+		const unsigned soon = b2l_path_step(&s->path, uptimeUS() / 1000, cable != 0, b2l_usb_has_pc() != 0);
+		next = soon != 0 && soon < next ? soon : next;
+	}
+	sender->setTimeoutMS(next);
 }
 
 /*
@@ -1127,6 +1168,15 @@ B2LBattery::start(IOService *provider)
 	if (pack != NULL) {
 		pack->setProperty("ID", 0ull, 32);
 		pack->setProperty("BankCount", 0ull, 32);
+	}
+	int wires = 1;                  /* round 151 */
+	PE_parse_boot_argn("b2l_usb_path", &wires, sizeof(wires));
+	if (wires != 0) {
+		path.read = &B2LBattery::pathRead;
+		path.write = &B2LBattery::pathWrite;
+		path.say = &B2LBattery::pathSay;
+		path.ctx = this;
+		path.only_look = wires == 2;
 	}
 	loop = IOWorkLoop::workLoop();
 	timer = IOTimerEventSource::timerEventSource(this, &B2LBattery::poll);

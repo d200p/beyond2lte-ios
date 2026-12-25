@@ -1437,6 +1437,14 @@ b2l_usb_rest_allow(void)
 	rest_allowed = true;
 }
 
+/* Round 151: whether a PC is heard on the cable, for the switch on its data wires (B2LBattery.cpp, b2l_socket_path.h). */
+int b2l_usb_has_pc(void);
+int
+b2l_usb_has_pc(void)
+{
+	return connected && last_heard != 0 && ms_since(last_heard) < ASLEEP_SECONDS * 1000;
+}
+
 /* Round 149: true while there is nothing in the socket and all is off: no other part of the tick may run then. */
 static bool
 cable_watch(void)

@@ -113,3 +113,23 @@ VBUS is forced valid, so the driver cannot see a cable arrive. Now, after the
 five, the pull-up is taken off for a second and the link restarted about
 every 31 s for as long as no PC talks. The first three of these are written
 to the log, then one in thirty; a restart that fails is always written.
+
+## Round 151: the PC sees the phone without touching the cable
+
+After each restart from TWRP the cable had to be pulled and put back. The logs of 25 boots say the same: the controller offers
+itself from the first second, restarts the link every few seconds, and counts "0 resets"; no PC spoke before 45 s, that is, before a
+person was there. In boot 160 the charger lost its voltage at 120 s, had it back at 121, and the first bus reset came then.
+
+**The data wires were open.** D+ and D- go through the MAX77705, which has a switch on them (open, USB, UART). The stock kernel that
+runs under TWRP opens it when it goes down, and then resets the chip's USB block. The chip closes it by itself for a cable that
+comes; for one that is there already nobody did.
+
+**What changes** (`iokit/Kernel/arm/b2l_socket_path.h`, from the battery driver's timer, which owns that bus). With a voltage in the
+socket and no PC heard for 1.5 s the switch is read, and closed to USB if it is not. If it was closed and still nobody speaks, the
+chip is asked to look at the cable again; the third time its USB block is reset, as the stock kernel does. Three times for a cable, none
+once a PC was heard on it. When the cable goes the switch gets back what it had, the state from which the chip does it alone. A wall
+charger's cable is left alone. `b2l_usb_path=0`: as before; `2`: only says how the switch is. `tests/test_socket_path.py` runs it against
+a made-up chip, with the cable pulled at every moment.
+
+Not tried on the phone yet. To read, some two seconds after the start: "B2L USB PATH: the switch was not on USB: closed now (0x3f, 0x09)",
+"the data wires go to USB", and "bus reset 1" with no hand on the cable. If the first line says 0x09 already, the switch was not the cause.
