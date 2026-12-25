@@ -21,8 +21,8 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-25**, kernel build 148 on the phone.
-What is said to work was seen by the owner on this S10. What build 148 brings is
+**State on 2026-12-25**, kernel build 149 on the phone.
+What is said to work was seen by the owner on this S10. What build 149 brings is
 tested on a computer only, and is listed on its own below.
 
 | | State | Limits |
@@ -37,16 +37,23 @@ tested on a computer only, and is listed on its own below.
 | Touch, buttons, brightness, torch | Work, two-finger zoom included. See [brightness](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/brightness-bringup.md) and [torch](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/torch-bringup.md). | |
 | USB | A serial console over USB gives the kernel's log live while iOS runs. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). | None of iOS's own USB functions (no Finder, no Xcode). |
 | CarPlay, wireless | Works and is fluid with the car it was tried in (build 144). See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | Tried with one car; that it connects by itself is not confirmed. |
-| Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147, with too much noise and burnt lights; Photos still opens them green, and the viewfinder goes by jerks for the first minute. Build 148 is about all of these. |
+| Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147. In build 148 the wide camera's had a zigzag over them, and one asked for just before another lens was chosen was lost: build 149 is about both. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 148, on the phone, not tried by its owner yet:**
+**In build 149, on the phone, not tried by its owner yet:**
+
+| | What is new |
+| --- | --- |
+| Cameras | No zigzag over the wide camera's photographs; one that was asked for is kept when another lens is chosen or Camera is left; joining its frames takes 40 % less. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
+| Apps | The installer finds Files' folders, and asks: in builds 147 and 148 it never did. See [the installer](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ipa-installer.md). |
+
+**In build 148, on the phone, not all of it tried by its owner yet:**
 
 | | What is new |
 | --- | --- |
 | Pictures | Photos and films that are not green: a function takes all its Metal constants. See [Metal on Panfrost](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/metal-on-panfrost.md). |
 | Cameras | Less noise and more detail, lights that are not burnt, a viewfinder that does not wait for a processor. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
-| Files | Touching a file no longer freezes Files. See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
+| Files | Touching a file no longer freezes Files (seen in boot 165). See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
 | Battery | Its health in Settings, which build 147 did not show yet. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
 | Safety | An installed app is kept to its own folder and to what iOS hands to it; random numbers start from the chip's own generator. See [the fence](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sandbox-policy.md) and [packaging](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/packaging.md). |
 
