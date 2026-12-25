@@ -135,3 +135,22 @@ sites on disk; PACGA, LDRA and unknown instructions still trap.
 First device evidence should distinguish architecture admission, actual EL0
 execution and subsequent failures. A successful build alone proves none of
 those runtime stages.
+
+## Round 157: JavaScript's conversion without a trap
+
+FJCVTZS turns a double into an integer as JavaScript wants it. It is of
+ARMv8.3, these cores do not have it, and since build 0143 the kernel makes it,
+at an exception each. `js=` in `B2L LIVE` counts them: 905 000 a second for
+half a minute of one page in boot 167, whose process used 33 s of processor in
+those 30 s. WebKit has no JIT here (`b2l_wk_jit`), so every page's scripts are
+interpreted and meet it often.
+
+`scripts/fix-jcvt.py` gives each of the 1130 places in JavaScriptCore and
+WebCore a jump to 23 words of ARMv8.0 with the same result and the same flags,
+in zeros at the end of the same mappings. FCVTZS to 64 bits is right modulo
+2^32 for everything under 2^63; what is larger goes to the kernel as before.
+62 places in other libraries stay as they are. It is written into the cache on
+the phone, in the system volume, and can be undone; the kernel does not change.
+
+`tests/test_fix_jcvt.py`: the words against the assembler, 60 112 numbers
+against the definition, a made-up cache, each word left out once.

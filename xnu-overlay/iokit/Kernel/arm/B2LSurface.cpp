@@ -125,8 +125,13 @@ static uint64_t      b2l_surface_wired;       /* bytes of buffer surfaces */
  * with pieces missing) and SpringBoard's screenshot surface was refused, which
  * SpringBoard does not survive (a null pointer in its screenshot path). The
  * phone has 8 GB; 1 GB now, and a census when it runs short.
+ * Round 157 (boot 167): a few pages open in Safari filled that one too, 78
+ * refusals in seven minutes. A page refused a surface draws into ordinary
+ * memory instead, so nothing is saved and the GPU is not used. What iOS marks
+ * as volatile is not given back here, as an iPhone would: the census says how
+ * much that is.
  */
-#define B2L_SURFACE_WIRED_MAX         (1024ull << 20)
+#define B2L_SURFACE_WIRED_MAX         (1536ull << 20)
 
 OSDefineMetaClassAndStructors(B2LSurface, OSObject);
 
@@ -248,7 +253,7 @@ b2l_surface_census(const char *why)
 		return;
 	}
 	unsigned groups = 0, surfaces = 0, used = 0, imported = 0;
-	uint64_t held = 0, other = 0;
+	uint64_t held = 0, other = 0, loose = 0;
 	const uint64_t now = mach_absolute_time();
 	IOLockLock(b2l_surface_lock);
 	for (uint32_t id = 1; id < B2L_SURFACE_MAX_ID; id++) {
@@ -260,6 +265,9 @@ b2l_surface_census(const char *why)
 		held += s->allocSize;
 		used += s->useCount > 0;
 		imported += s->gpuImports > 0;
+		if (__atomic_load_n(&s->purgeState, __ATOMIC_RELAXED) != kB2LSurfacePurgeNonVolatile) {
+			loose += s->allocSize;
+		}
 		unsigned g = 0;
 		while (g < groups && !(b2l_census[g].width == s->width && b2l_census[g].height == s->height &&
 		    b2l_census[g].format == s->pixelFormat && strncmp(b2l_census[g].creator, s->creator, 16) == 0)) {
@@ -289,8 +297,9 @@ b2l_surface_census(const char *why)
 	IOLockUnlock(b2l_surface_lock);
 	const uint64_t wired = (uint64_t)b2l_surface_wired;
 	IOLog("B2L SURF CENSUS (%s): %llu MB of %llu MB; %u surfaces some process holds, %llu MB (%u in use, %u imported "
-	    "by the GPU, %llu MB past %u groups); %llu MB in surfaces no process holds\n", why, wired >> 20,
+	    "by the GPU, %llu MB past %u groups, %llu MB iOS could do without); %llu MB in surfaces no process holds\n", why, wired >> 20,
 	    B2L_SURFACE_WIRED_MAX >> 20, surfaces, held >> 20, used, imported, other >> 20, (unsigned)B2L_CENSUS_GROUPS,
+	    loose >> 20,
 	    wired > held ? (wired - held) >> 20 : 0);
 	for (unsigned shown = 0; shown < 10 && shown < groups; shown++) {
 		unsigned best = shown;
