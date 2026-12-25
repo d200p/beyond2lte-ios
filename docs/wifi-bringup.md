@@ -1823,8 +1823,9 @@ No name or passphrase appears in the log.
   receives through BPF, so without them there was no IPv4 address to get.
 - Received frames are copied into one mbuf with a cluster, so the
   Ethernet header and its payload are always in one piece.
-- WebKit's processes get no JIT (patch 0073, `b2l_wk_jit=1` gives it
-  back). The arm64e layer refuses the code it writes, as boot 110 showed.
+- WebKit's processes got no JIT (patch 0073): the code it writes did not
+  run, as boot 110 showed. Since round 157 it has one again, and
+  `b2l_wk_jit=0` takes it away (docs/arm64e-runtime.md, "WebKit's JIT").
 - The clock starts no earlier than the build's commit. The PMIC's says
   2019, and in 1970 every TLS certificate looks not yet valid.
 - **A panic saves its own log.** The panicking CPU writes the rest of the

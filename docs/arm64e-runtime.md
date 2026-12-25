@@ -142,8 +142,8 @@ FJCVTZS turns a double into an integer as JavaScript wants it. It is of
 ARMv8.3, these cores do not have it, and since build 0143 the kernel makes it,
 at an exception each. `js=` in `B2L LIVE` counts them: 905 000 a second for
 half a minute of one page in boot 167, whose process used 33 s of processor in
-those 30 s. WebKit has no JIT here (`b2l_wk_jit`), so every page's scripts are
-interpreted and meet it often.
+those 30 s. WebKit had no JIT then, so every page's scripts were interpreted and
+met it often.
 
 `scripts/fix-jcvt.py` gives each of the 1130 places in JavaScriptCore and
 WebCore a jump to 23 words of ARMv8.0 with the same result and the same flags,
@@ -155,3 +155,60 @@ the phone since 25 December 2026; iOS starts with it (boot 168).
 
 `tests/test_fix_jcvt.py`: the words against the assembler, 60 112 numbers
 against the definition, a made-up cache, each word left out once.
+
+## Round 157: WebKit's JIT
+
+Written and tested on the computer only; it has not run on the phone yet.
+
+**Why it did not work.** In boot 110, the last one with a JIT, 27 of 28 web
+processes fell on an ordinary ARMv8.0 instruction, right in memory and fetched
+as what was there before. After writing code iOS only invalidates the
+instruction cache: Apple's cores see their own data cache from the instruction
+side. These do not, so the data cache has to be cleaned first, and nothing in
+iOS does it. The 28th fell on an authenticated branch to address 0, probably for
+the same reason; that is not proven.
+
+**What the kernel does** (`osfmk/arm64/b2l_jit.c`, patch 0106). No file of iOS
+changes. With `SCTLR_EL1.UCI` clear on every processor, the cache instructions
+of EL0 trap. For `ic ivau` the kernel:
+
+1. in the JIT memory of an arm64e process, replaces ARMv8.3 instructions with
+   what these cores have, by the rules of the offline precompiler;
+2. cleans the data cache, waits, invalidates the instruction cache, waits.
+
+iOS has one such loop. It is recognised by its instructions and served whole, up
+to 256 KB at a time; any other code gets one line per trap. `dc cvau`, `cvac`,
+`cvap` and `civac` of EL0, which the graphics tests use, are made as written.
+
+Words are changed through the kernel's own mapping, with the page's object held
+and one compare-and-swap each, and only in a mapping made with `MAP_JIT` whose
+page belongs to nobody else. Elsewhere the code is made ready and not changed,
+and what these cores lack traps as before.
+
+**FJCVTZS in JIT code** becomes a branch to the 23 words of `fix-jcvt.py`. They
+are in 1 MB which the kernel adds before WebKit's pool: readable and executable,
+never writable from EL0. There is place for 10 752 conversions in a process, never
+used twice, as a thread may still be in one. With no place left, or too far for
+a branch, the instruction stays and the kernel makes it, as for numbers of 2^63
+and more.
+
+**Memory.** The pool is 512 MB of addresses; only pages with code in them cost
+memory, and they count towards the process's limit as any other.
+
+**Limits.** Code which nobody declares ready is not seen, as on any ARM. PACGA
+and the authenticated loads the precompiler leaves stay with the kernel. Data
+inside the pool equal to an ARMv8.3 instruction would be changed too; none is
+known.
+
+**Boot arguments.** `b2l_wk_jit=0`: WebKit without a JIT, as from round 114 to
+156. `b2l_jit` adds 1 for the caches, 2 for the plain instructions, 4 for the
+conversions; without it, 7. `b2l_jit=0`: the processors as they were, and no JIT
+unless `b2l_wk_jit=1` asks for it.
+
+**In the log.** `B2L JIT`, beside `B2L LIVE` and only when something changed.
+"times old code" are instructions run again because a core had fetched old ones:
+with this at work they should stay where they are.
+
+`tests/test_webkit_jit.py`: the service whole on a made-up kernel whose cores
+see only what was made ready, with the loop itself running; 41 versions broken on
+purpose; the conversion's words against `fix-jcvt.py`; the two assembler routines.

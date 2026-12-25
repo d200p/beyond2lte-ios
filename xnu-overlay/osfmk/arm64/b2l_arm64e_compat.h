@@ -22,6 +22,8 @@ void b2l_arm64e_force_pacga_mask(void);
 void b2l_arm64e_compat_snapshot(uint64_t values[4]);
 /* JavaScript's conversions (FJCVTZS) made by trap since the start */
 uint64_t b2l_arm64e_fjcvtzs_count(void);
+/* undefined instructions which were only old ones, cleaned and run again */
+uint64_t b2l_arm64e_stale_count(void);
 /* samples, successful wrapper/VM/hash nanoseconds, paired extras, fallbacks */
 void b2l_arm64e_perf_snapshot(uint64_t values[6]);
 bool b2l_arm64e_current_task(void);

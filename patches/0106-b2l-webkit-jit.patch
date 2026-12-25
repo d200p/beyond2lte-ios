@@ -1,0 +1,223 @@
+S10 port, round 157: WebKit's JIT (osfmk/arm64/b2l_jit.c; docs/arm64e-runtime.md, "WebKit's JIT").
+
+The cache instructions of EL0 come to the kernel (sleh.c, each processor's start in arm_init.c, two routines beside
+copyin's), and mmap no longer refuses WebKit's JIT memory: it asks for a little more and keeps the first part.
+
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -137,6 +137,10 @@
+ #include <os/overflow.h>
+ #if defined(ARM64_BOARD_CONFIG_B2L)
+ #include <pexpert/pexpert.h>
++/* osfmk/arm64/b2l_jit.h */
++extern bool b2l_jit_webkit(void);
++extern uint64_t b2l_jit_room(uint64_t size);
++extern void b2l_jit_room_made(uint64_t start, uint64_t size);
+ #endif
+ 
+ /*
+@@ -480,17 +484,19 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_B2L)
+ 	/*
+-	 * S10 port, round 114: WebKit writes arm64e code, which the arm64e compatibility layer refuses (boot 110:
+-	 * "B2L COMPAT: rejected" in WebContent, one after the other). Its processes are answered as one without the JIT
+-	 * entitlement is, so JavaScript runs interpreted (the idea is malthiscode/ios-b1lte's, B1L-0283, BSD-2-Clause).
+-	 * b2l_wk_jit=1 gives the JIT back.
+-	 */
+-	if (flags & MAP_JIT) {
+-		int webkit_jit = 0;
+-		(void)PE_parse_boot_argn("b2l_wk_jit", &webkit_jit, sizeof(webkit_jit));
+-		if (!webkit_jit && strncmp(proc_best_name(p), "com.apple.WebKit", 16) == 0) {
++	 * S10 port, rounds 114 and 157: the code WebKit writes is made ready by osfmk/arm64/b2l_jit.c. Without it, or with
++	 * b2l_wk_jit=0, its processes are answered as one without the JIT entitlement is, and JavaScript runs interpreted
++	 * (the idea is malthiscode/ios-b1lte's, B1L-0283, BSD-2-Clause).
++	 */
++	vm_map_size_t b2l_room = 0;
++	if ((flags & MAP_JIT) && strncmp(proc_best_name(p), "com.apple.WebKit", 16) == 0) {
++		if (!b2l_jit_webkit()) {
+ 			printf("[%d] B2L: no JIT for WebKit, JavaScript runs interpreted\n", proc_pid(p));
+ 			return EPERM;
++		}
++		if (!(flags & MAP_FIXED)) {
++			b2l_room = b2l_jit_room(user_size);
++			user_size += b2l_room;
+ 		}
+ 	}
+ #endif
+@@ -837,6 +843,15 @@
+ 			user_addr = vm_map_page_size(user_map);
+ 			goto map_anon_retry;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (b2l_room && result == KERN_SUCCESS) {
++			/* the first part is the kernel's: nobody writes it from EL0, now or later */
++			if (mach_vm_protect(user_map, user_addr, b2l_room, TRUE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS) {
++				b2l_jit_room_made(user_addr, b2l_room);
++			}
++			user_addr += b2l_room;
++		}
++#endif
+ 	} else {
+ 		if (vnode_isswap(vp)) {
+ 			/*
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -38,6 +38,7 @@
+ #if defined(ARM64_BOARD_CONFIG_B2L)
+ #include <arm64/b2l_arm64e_compat.h>
+ #include <arm64/b2l_early.h>
++#include <arm64/b2l_jit.h>
+ #endif
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
+@@ -2883,6 +2884,23 @@
+ 		panic("MSR/MRS trap (ESR 0x%llx) from kernel", esr);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	uint64_t cache_fault = 0;
++	switch (b2l_jit_cache_trap(state, esr, &cache_fault)) {
++	case B2L_JIT_SERVED:
++		return;
++	case B2L_JIT_FAULT:
++		/* as the instruction itself would have ended */
++		saved_state64(state)->far = cache_fault;
++		codes[0] = KERN_INVALID_ADDRESS;
++		codes[1] = cache_fault;
++		exception_triage(EXC_BAD_ACCESS, codes, numcodes);
++		__builtin_unreachable();
++	case B2L_JIT_NOT_MINE:
++		break;
++	}
++#endif
++
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+ 	codes[1] = instr;
+ 
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -78,6 +78,7 @@
+ 
+ #include <console/serial_protos.h>
+ #include <arm64/b2l_early.h>
++#include <arm64/b2l_jit.h>
+ 
+ #if CONFIG_TELEMETRY
+ #include <kern/telemetry.h>
+@@ -557,6 +558,9 @@
+ 
+ 	PE_parse_boot_argn("immediate_NMI", &force_immediate_debug_halt, sizeof(force_immediate_debug_halt));
+ 
++#if defined(B2L)
++	b2l_jit_cpu_init();
++#endif
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif  /* __ARM_PAN_AVAILABLE__ */
+@@ -744,6 +748,7 @@
+ #if defined(B2L)
+     extern void b2l_smp_checkpoint(unsigned, uintptr_t);
+     b2l_smp_checkpoint(9, (uintptr_t)cpu_data_ptr);
++    b2l_jit_cpu_init();
+ #endif
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+@@ -942,6 +947,7 @@
+ #if defined(B2L)
+ 	extern void b2l_idle_back(void);
+ 	b2l_idle_back();
++	b2l_jit_cpu_init();
+ #endif
+ 
+ 	cpu_idle_exit(TRUE);
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -742,6 +742,68 @@
+ 	ARM64_STACK_EPILOG EXT(dtrace_nofault_copy64)
+ 
+ #endif /* CONFIG_DTRACE */
++
++#if defined(B2L)
++/*
++ * S10 port, round 157 (osfmk/arm64/b2l_jit.c): cache instructions on memory of the user, which come back like copyin
++ * if it cannot be reached.
++ *
++ * int b2l_user_code_sync(user_addr_t start, user_addr_t end, uint64_t data_line, uint64_t code_line)
++ * What was written in [start, end) is what every core fetches there next.
++ */
++	.text
++	.align 2
++	.globl EXT(b2l_user_code_sync)
++LEXT(b2l_user_code_sync)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	COPYIO_RECOVER_RANGE 3f
++	mov		x8, x0
++1:
++	dc		cvau, x8
++	add		x8, x8, x2
++	cmp		x8, x1
++	b.lo	1b
++	dsb		ish
++	mov		x8, x0
++2:
++	ic		ivau, x8
++	add		x8, x8, x3
++	cmp		x8, x1
++	b.lo	2b
++3:
++	dsb		ish
++	isb		sy
++	mov		x0, #0
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(b2l_user_code_sync)
++
++/*
++ * int b2l_user_data_line(user_addr_t at, unsigned what)
++ * One line, as EL0 asked: 2 cvau, 3 cvac, 4 civac (enum b2l_cache_op). The barrier is EL0's own affair.
++ */
++	.text
++	.align 2
++	.globl EXT(b2l_user_data_line)
++LEXT(b2l_user_data_line)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	COPYIO_RECOVER_RANGE 3f
++	cmp		w1, #3
++	b.lo	1f
++	b.eq	2f
++	dc		civac, x0
++	b		3f
++1:
++	dc		cvau, x0
++	b		3f
++2:
++	dc		cvac, x0
++3:
++	mov		x0, #0
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(b2l_user_data_line)
++#endif /* defined(B2L) */
+ 
+ /*
+  * int _copyin_atomic32(const user_addr_t src, uint32_t *dst)
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -412,5 +412,6 @@
+ osfmk/arm64/b2l_arm64e_compat.c optional b2l
+ osfmk/arm64/b2l_compat.c optional b2l
+ osfmk/arm64/b2l_compat_fast.s optional b2l
++osfmk/arm64/b2l_jit.c optional b2l
+ osfmk/arm64/b2l_pacga_qarma5.c optional b2l
+ osfmk/arm64/b2l_pacga_qarma5_arm64.s optional b2l
+--- a/osfmk/conf/Makefile.template
++++ b/osfmk/conf/Makefile.template
+@@ -521,6 +521,7 @@
+ # These helpers run in the kernel exception path: no FP/SIMD register use.
+ $(foreach o,b2l_arm64e_compat.o b2l_compat.o b2l_pacga_qarma5.o,$(eval $(o)_CFLAGS_ADD += -mgeneral-regs-only))
+ b2l_arm64e_compat.o_CFLAGS_ADD += -DVM_UNSAFE_TYPES
++b2l_jit.o_CFLAGS_ADD += -mgeneral-regs-only -DVM_UNSAFE_TYPES
+ b2l_compat.o_CFLAGS_ADD += -DB2L_COMPAT_USE_ASM
+ 
+ b2l_log_core.o_CFLAGS_ADD += -mgeneral-regs-only

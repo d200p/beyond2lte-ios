@@ -99,6 +99,17 @@ b2l_arm64e_fjcvtzs_count(void)
     return b2l_compat_sum(offsetof(struct b2l_compat_slot, fjcvtzs));
 }
 
+#ifndef B2L_COMPAT_HOST_TEST
+/* Code run again because a core had fetched what was there before: none, since b2l_jit.c makes it ready. */
+static uint64_t b2l_compat_stale;
+
+uint64_t
+b2l_arm64e_stale_count(void)
+{
+    return __atomic_load_n(&b2l_compat_stale, __ATOMIC_RELAXED);
+}
+#endif
+
 void
 b2l_arm64e_perf_snapshot(uint64_t values[6])
 {
@@ -340,10 +351,11 @@ b2l_compat_fjcvtzs(arm_saved_state_t *state, uint32_t instruction)
 
 /*
  * iOS's sys_icache_invalidate is only ic ivau: Apple's cores see their own data
- * cache from the instruction side, and these do not. So JIT code can reach the
- * fetch unit as the bytes that were there before, which traps as undefined while
- * memory holds a valid instruction. Clean the page and run it again, once per
- * thread and address, so a truly undefined instruction still raises its signal.
+ * cache from the instruction side, and these do not. b2l_jit.c finishes it; with
+ * b2l_jit=0, or for code nobody made ready, the fetch unit can still have the
+ * bytes that were there before, which traps as undefined while memory holds a
+ * valid instruction. Clean the page and run it again, once per thread and
+ * address, so a truly undefined instruction still raises its signal.
  */
 static bool
 b2l_compat_stale_code(arm_saved_state_t *state, uint32_t instruction)
@@ -367,6 +379,7 @@ b2l_compat_stale_code(arm_saved_state_t *state, uint32_t instruction)
         __asm__ volatile ("dc cvau, %0" : : "r"(line));
     }
     __asm__ volatile ("dsb ish\n ic ialluis\n dsb ish\n isb");
+    __atomic_fetch_add(&b2l_compat_stale, 1, __ATOMIC_RELAXED);
     if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 16) {
         b2l_early_trace("B2L COMPAT: stale code retried pc=0x%llx insn=0x%x\n", pc, instruction);
     }

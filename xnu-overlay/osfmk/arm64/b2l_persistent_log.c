@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 #include "b2l_persistent_log.h"
 #include <arm64/b2l_arm64e_compat.h>
+#include <arm64/b2l_jit.h>
 #include <arm64/b2l_early.h>
 #include <arm64/b2l_diag.h>
 #include <kern/thread.h>
@@ -851,6 +852,14 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             unsigned cpu=0;uint64_t mhz=b2l_cpu_mhz_sample(&cpu);
             b2l_early_trace("B2L LIVE: traps=%llu done=%llu pid=%llu pc=0x%llx flush_errors=%llu last_error=%d sec=%llu pacga=%s cpu=%u mhz=%llu js=%llu\n",
                 v[0],v[1],v[2],v[3],__atomic_load_n(&flush_failures,__ATOMIC_RELAXED),__atomic_load_n(&last_error,__ATOMIC_RELAXED),ns/1000000000,b2l_arm64e_pacga_name(),cpu,mhz,b2l_arm64e_fjcvtzs_count());
+            /* Round 157: WebKit's JIT, only while it writes code. "left" are ARMv8.3 words not in JIT memory, "old code" what a
+             * core had fetched before it was ready. */
+            static uint64_t jit_calls;struct b2l_jit_numbers jit;b2l_jit_snapshot(&jit);
+            if(jit.calls+jit.data+jit.faults!=jit_calls){
+                jit_calls=jit.calls+jit.data+jit.faults;
+                b2l_early_trace("B2L JIT: %llu processes, code made ready %llu times (%llu KB), %llu words made plain, %llu of them conversions, %llu left; %llu faults, %llu data lines, %llu times old code\n",
+                    jit.pools,jit.calls,jit.lines/16,jit.plain,jit.conversions,jit.left,jit.faults,jit.data,b2l_arm64e_stale_count());
+            }
             uint64_t swaps[7];b2l_fb_swap_snapshot(swaps);uint64_t gap_ns=0,copy_total_ns=0,copy_max_ns=0;
             absolutetime_to_nanoseconds(swaps[1],&gap_ns);
             absolutetime_to_nanoseconds(swaps[5],&copy_total_ns);
