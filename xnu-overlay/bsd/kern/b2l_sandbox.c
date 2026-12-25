@@ -190,6 +190,14 @@ b2l_sandbox_seconds_lived(proc_t process)
     return ns / NSEC_PER_SEC;
 }
 
+/* Which processes proc_iterate() below looks at. Chosen here, with the list locked, no other one is waited for: proc_find()
+ * waits for a process in the middle of its exec, sixteen seconds of the start's rush in boots 161 and 162. */
+static int
+b2l_launchd_named(proc_t process, void *name)
+{
+    return proc_ppid(process) == 1 && strcmp(proc_best_name(process), name) == 0;
+}
+
 /* Round 144, bsd/dev/b2l_shub.c: how long launchd's SpringBoard has lived, in seconds; 0 when there is none. */
 static int
 b2l_home_screen_one(proc_t process, void *seconds)
@@ -206,7 +214,7 @@ uint64_t
 b2l_home_screen_seconds(void)
 {
     uint64_t seconds = 0;
-    proc_iterate(PROC_ALLPROCLIST, b2l_home_screen_one, &seconds, NULL, NULL);
+    proc_iterate(PROC_ALLPROCLIST, b2l_home_screen_one, &seconds, b2l_launchd_named, __DECONST(void *, "SpringBoard"));
     return seconds;
 }
 
@@ -227,7 +235,7 @@ int
 b2l_locationd_end(void)
 {
     int count = 0;
-    proc_iterate(PROC_ALLPROCLIST, b2l_locationd_end_one, &count, NULL, NULL);
+    proc_iterate(PROC_ALLPROCLIST, b2l_locationd_end_one, &count, b2l_launchd_named, __DECONST(void *, "locationd"));
     return count;
 }
 

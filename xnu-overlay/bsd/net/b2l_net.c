@@ -362,6 +362,13 @@ b2l_net_end_geod(proc_t p, __unused void *arg)
 	return PROC_RETURNED;
 }
 
+/* (chosen with the list locked: no other process is waited for, b2l_sandbox.c's b2l_launchd_named) */
+static int
+b2l_net_is_geod(proc_t p, __unused void *arg)
+{
+	return strncmp(proc_best_name(p), "geod", sizeof("geod")) == 0;
+}
+
 static void
 b2l_net_first_address(void)
 {
@@ -374,7 +381,7 @@ b2l_net_first_address(void)
 	PE_parse_boot_argn("b2l_geod_restart", &on, sizeof(on));
 	printf("B2L NET: en0 has its first IPv4 address\n");   /* that it has one, never which */
 	if (on) {
-		proc_iterate(PROC_ALLPROCLIST, b2l_net_end_geod, NULL, NULL, NULL);
+		proc_iterate(PROC_ALLPROCLIST, b2l_net_end_geod, NULL, b2l_net_is_geod, NULL);
 	}
 }
 

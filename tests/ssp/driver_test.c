@@ -538,6 +538,8 @@ int b2l_shub_tells_locationd(void);
 /* SpringBoard: there from the 25th second; or, a slow start, from the 200th, and again from the 310th */
 static uint64_t b2l_home_screen_seconds(void)
 {
+	static bool held;
+	if (SCENE("home-late") && !held && now >= 100 * NSEC_PER_SEC) { held = true; now += 16 * NSEC_PER_SEC; }      /* boot 162: kept waiting */
 	const uint64_t s = now / NSEC_PER_SEC, from = !SCENE("home-late") ? 25 : s < 300 ? 200 : 310;
 	return s > from ? s - from : 0;
 }
@@ -581,6 +583,7 @@ static unsigned wakeups;
 static void wakeup(void *e) { (void)e; wakeups++; }
 static int msleep(void *e, int *l, int pri, const char *what, void *ts) { (void)e; (void)l; (void)what; (void)ts; CHECK(pri & PCATCH, "a wait no signal ends"); return EINTR; }
 static long long uio_resid(struct uio *u) { return u->left; }
+static void uio_setresid(struct uio *u, long long n) { u->left = n; }
 static int uiomove(k_caddr_t from, int n, struct uio *u) { CHECK(!mutex_held, "user memory under the lock"); memcpy(u->to, from, (size_t)n); u->left -= n; return 0; }
 static const struct cdevsw *device;
 int cdevsw_add(int major, const struct cdevsw *t) { (void)major; device = t; return 9; }

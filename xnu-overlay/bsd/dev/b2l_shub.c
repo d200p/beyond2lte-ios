@@ -1431,6 +1431,8 @@ run(bool *marked)
 		look_ms = gnss_look(look_ms);
 		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, gnss_wants);
 		gnss_turn();
+		const uint64_t away = now_ms();
+
 		if (!*marked && now - from >= TRY_LASTS_MS) {
 			*marked = true;
 			mark_write(B2L_SHUB_MARK_PATH, B2L_SHUB_MARK_DONE);
@@ -1441,6 +1443,9 @@ run(bool *marked)
 			tell_locationd(now);
 		}
 		tell_lasted();
+		/* Round 152: what this thread did not listen to is no silence of the hub's. In boots 161 and 162 the look for the Home
+		 * Screen above held it for sixteen seconds of the start's rush, and a hub that was well was started again for it. */
+		accel_at_ms += now_ms() - away;
 		if (now - timed >= 60000) {
 			timed = now;
 			send_time();

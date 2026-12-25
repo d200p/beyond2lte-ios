@@ -49,6 +49,7 @@ MUTANTS = [
     ("the hub left on when it does not work", "mute", "\t\thub_off();\n\t\tconst bool again", "\t\tconst bool again"),
     ("services for sensors the hub has not", "no-mag", "\t\t\t\tgiven &= have;\n", ""),
     ("services made at every start", "silence", "\t\t\t\tpublished = true;\n", ""),
+    ("the hub's silence, when nobody listened", "home-late", "\t\taccel_at_ms += now_ms() - away;\n", "\t\t(void)away;\n"),
     ("a silent hub not noticed", "silence", "now_ms() - accel_at_ms > SILENT_MS", "now_ms() - accel_at_ms > 1000000"),
     ("the hub's exception not heard", "exception", "hub_fell = hub_fell || id == SHUB_RPC_EXCEPTION;", ""),
     ("events nobody asked for", "whole", "\t\tdue = interval_us[sensor] != 0;", "\t\tdue = true;"),
@@ -159,8 +160,10 @@ static int proc_ppid(proc_t p) { return p->ppid; }
 static const char *proc_best_name(proc_t p) { return p->name; }
 static void psignal(proc_t p, int s) { assert(s == SIGKILL); p->killed++; }
 static struct proc list[6]; static int processes;
-static void proc_iterate(int flags, int (*each)(proc_t, void *), void *arg, void *filter, void *filterarg)
-{ assert(flags == PROC_ALLPROCLIST && !filter && !filterarg); for (int i = 0; i < processes; i++) if (each(&list[i], arg) == PROC_RETURNED_DONE) return; }
+#define __DECONST(t, v) ((t)(__UINTPTR_TYPE__)(v))
+static int waited_for;                  /* processes proc_find() was asked for, and may have waited for */
+static void proc_iterate(int flags, int (*each)(proc_t, void *), void *arg, int (*filter)(proc_t, void *), void *filterarg)
+{ assert(flags == PROC_ALLPROCLIST && filter && filterarg); for (int i = 0; i < processes; i++) if (filter(&list[i], filterarg)) { waited_for++; if (each(&list[i], arg) == PROC_RETURNED_DONE) return; } }
 #include "part.h"
 int main(void)
 {
@@ -169,7 +172,7 @@ int main(void)
 	assert(b2l_home_screen_seconds() == 0 && b2l_locationd_end() == 0);     /* nobody */
 	list[0] = (struct proc){ 1, "SpringBoardX", &early, 0 }; list[1] = (struct proc){ 7, "SpringBoard", &early, 0 };
 	list[2] = (struct proc){ 7, "locationd", &early, 0 }; list[3] = (struct proc){ 1, "locationdX", &early, 0 }; processes = 4;
-	assert(b2l_home_screen_seconds() == 0 && b2l_locationd_end() == 0);     /* the same names, not launchd's; other names */
+	assert(b2l_home_screen_seconds() == 0 && b2l_locationd_end() == 0 && !waited_for);      /* the same names, not launchd's; other names */
 	list[4] = (struct proc){ 1, "SpringBoard", &late, 0 }; list[5] = (struct proc){ 1, "locationd", &early, 0 }; processes = 6;
 	assert(b2l_home_screen_seconds() == 100 && b2l_locationd_end() == 1 && list[5].killed == 1 && !list[2].killed && !list[3].killed && !list[4].killed);
 	list[4].p_stats = 0;
