@@ -171,6 +171,60 @@ int main(void) {
  return 0;
 }
 '''
+# Round 153: who takes whose word for the light, with camera_device.c's own light_from() and light_for()
+HANDED = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <pthread.h>
+#include "camera_isp.h"
+static uint64_t now = 1000000000ull;
+static uint64_t camera_now_us(void) { return now; }
+#define say(...) ((void)printf(__VA_ARGS__), (void)printf("\n"))
+static float seen_cct, handed_cct, handed_room; static unsigned handed;
+float isp_cct(const struct isp *isp) { (void)isp; return seen_cct; }
+void isp_light(struct isp *isp, float cct, float room) { isp->white = true; handed_cct = cct; handed_room = room; handed++; }
+@LIGHT@
+static void sees(uint32_t sensor, float cct, unsigned frames, uint32_t level) {
+ struct isp isp = { .white = true }; struct isp_stats st = { .mean = { level, level, level } };
+ seen_cct = cct; for (unsigned i = 1; i <= frames; i++) light_for(&isp, sensor, &st, i);
+}
+static float starts(uint32_t sensor, bool zoomed) {
+ struct isp isp = { .white = zoomed }; handed = 0; handed_cct = 0; light_from(&isp, sensor, zoomed);
+ assert(handed <= 1 && (handed == 0 || isp.white)); return handed_cct;
+}
+int main(void) {
+ enum { WIDE = 1, FRONT, ULTRA, TELE };
+ assert(starts(TELE, false) == 0);                                              /* nobody has seen anything */
+ sees(WIDE, 3770, 9, 200); assert(starts(TELE, false) == 0);                    /* too few frames of it ... */
+ sees(WIDE, 3770, 20, 9); assert(starts(TELE, false) == 0);                     /* ... or too dark ones */
+ sees(WIDE, 3770, 20, 200); assert(starts(TELE, false) == 3770 && handed_room == 15);
+ assert(starts(TELE, true) == 3770 && starts(ULTRA, false) == 3770 && handed_room == 30 && starts(WIDE, false) == 3770 && handed_room == 40);
+ assert(starts(FRONT, false) == 0);                                             /* it looks the other way */
+ { struct isp own = { .white = true }; handed = 0; light_from(&own, TELE, false); assert(handed == 0); }       /* a lens at work keeps its own */
+ { struct isp own = { .guessed = true }; light_from(&own, TELE, false); assert(handed == 0); }
+ sees(TELE, 9986, 20, 200); assert(starts(WIDE, true) == 3770 && starts(TELE, false) == 3770);  /* the telephoto's word is not taken over a wider one's */
+ now += LIGHT_KEEPS_US + 1; assert(starts(TELE, false) == 0);                   /* half a minute: old */
+ sees(TELE, 9986, 20, 200); assert(starts(TELE, false) == 9986 && starts(WIDE, true) == 0 && starts(ULTRA, false) == 0);      /* its own, for itself */
+ sees(ULTRA, 5000, 20, 200); assert(starts(TELE, false) == 5000 && starts(WIDE, false) == 5000);
+ sees(FRONT, 2856, 20, 200); assert(starts(WIDE, false) == 0 && starts(FRONT, false) == 2856);
+ printf("the light goes from one lens to the next\n");
+ return 0;
+}
+'''
+
+
+def handed(tmp):
+    source = (ROOT / "userspace/camera27/camera_device.c").read_text(encoding="utf-8")
+    start = source.index("#define LIGHT_KEEPS_US")
+    end = source.index("\n}\n", source.index("\nlight_for(", start)) + 3
+    (tmp / "h.c").write_text(HANDED.replace("@LIGHT@", source[start:end]), encoding="utf-8")
+    subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
+                    "-I", str(ROOT / "userspace/camera27"), str(tmp / "h.c"), "-o", str(tmp / "h"), "-lpthread"], check=True)
+    subprocess.run([str(tmp / "h")], check=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -181,3 +235,4 @@ if __name__ == "__main__":
         subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
                         "-I", str(ROOT / "userspace/camera27"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
         subprocess.run([str(tmp / "t")], check=True)
+        handed(tmp)

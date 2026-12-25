@@ -78,6 +78,7 @@ static unsigned texture_layer(const struct b2l_mtl_texture *t, uint32_t slice, u
 static bool util_format_is_pure_sint(enum pipe_format f) { (void)f; return false; }
 static bool util_format_is_pure_uint(enum pipe_format f) { (void)f; return false; }
 static void shadow_drawn(struct b2l_mtl_device *dev, struct pipe_resource *r) { (void)dev; (void)r; }
+static void plane_drawn(struct b2l_mtl_device *dev, const struct b2l_mtl_texture *t) { (void)dev; assert(t != NULL); }
 static void encoder_reset(struct encoder_state *st, unsigned w, unsigned h, unsigned s) { (void)h; (void)s; st->width = w; }
 static void say(char *why, size_t size, const char *format, ...) { (void)why; (void)size; (void)format; abort(); }
 static const char *boot_args = "";
