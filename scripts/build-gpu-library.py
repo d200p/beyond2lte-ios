@@ -109,7 +109,7 @@ def main():
     # newer compiler in code that is not this tree's must not stop the kernel's build.
     bt_out = a.output.parent / 'b2l-bluetool.dylib'
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
-                    '-O2', '-Wall', '-Wextra', '-dynamiclib', '-fno-ptrauth-returns',
+                    '-O2', '-Wall', '-Werror=unused-function', '-Wextra', '-dynamiclib', '-fno-ptrauth-returns',
                     '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-fblocks',
                     '-lMobileGestalt',
                     '-install_name', '/usr/local/lib/b2l-bluetool.dylib',
@@ -129,7 +129,7 @@ def main():
     haud_dir = ROOT / 'userspace/hakios-audio'
     haud_out = a.output.parent / 'HakiosAudio'
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
-                    '-O1', '-Wall', '-bundle', '-fno-ptrauth-returns', '-fno-ptrauth-calls',
+                    '-O1', '-Wall', '-Werror=unused-function', '-bundle', '-fno-ptrauth-returns', '-fno-ptrauth-calls',
                     '-fno-ptrauth-intrinsics', '-fblocks', '-DHAKIOS_IOS27', '-I', str(haud_dir),
                     '-framework', 'CoreFoundation',
                     str(haud_dir / 'audio_plugin.c'), '-o', str(haud_out)], check=True)
@@ -164,7 +164,7 @@ def main():
     # Round 151: films by the phone's video codec block, as CarPlay's picture below.
     block_sources = [str(ROOT / 'userspace/b2l-vtenc-car.c'), str(ROOT / 'userspace/b2l-vtenc-hw.c')]
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
-                    '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-deprecated-declarations',
+                    '-O2', '-Wall', '-Werror=unused-function', '-Wextra', '-Wno-unused-parameter', '-Wno-deprecated-declarations',
                     '-dynamiclib', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics',
                     '-fblocks', '-DHAKIOS_CAMERA_N104', '-DHAKIOS_CAMERA_CONSOLE',
                     '-DHAKIOS_CAMERA_FW="/private/var/hakios/camera"', '-I', str(cam_dir),
@@ -188,7 +188,7 @@ def main():
     vtenc_out = a.output.parent / 'b2l-vtenc.dylib'
     mfc_object = a.output.parent / 'mfc27.o'
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
-                    '-O2', '-Wall', '-Wextra', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics',
+                    '-O2', '-Wall', '-Werror=unused-function', '-Wextra', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics',
                     '-I', str(ROOT / 'xnu-overlay/bsd/dev/mfc'),
                     '-c', str(ROOT / 'userspace/mfc27/mfc27.c'), '-o', str(mfc_object)], check=True)
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
@@ -214,7 +214,7 @@ def main():
     gnss_out = a.output.parent / 'b2l-gnss.dylib'
     gnss_sources = [str(gnss_dir / n) for n in ('b2l-gnss.c', 'gnss_receiver.c', 'gnss_chip.c', 'gpsd_wire.c', 'nmea_fix.c')]
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
-                    '-O2', '-Wall', '-Wextra', '-dynamiclib', '-fno-ptrauth-returns', '-fno-ptrauth-calls',
+                    '-O2', '-Wall', '-Werror=unused-function', '-Wextra', '-dynamiclib', '-fno-ptrauth-returns', '-fno-ptrauth-calls',
                     '-fno-ptrauth-intrinsics', '-fblocks', '-I', str(gnss_dir),
                     '-install_name', '/usr/local/lib/b2l-gnss.dylib',
                     *gnss_sources, '-o', str(gnss_out)], check=True)

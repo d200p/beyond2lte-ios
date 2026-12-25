@@ -469,6 +469,11 @@ scion_camera_init(void)
 		return;
 	}
 	say("in %s: the kernel has a camera (" CAMERA_NODE "): the capture stack gets the S9's camera device", name);
+	/* B2L: the capture stack's name for this model, before it makes it itself, and off the loader's lock. In every start read,
+	 * boots 127 to 161, it was this that set it: without it cameracaptured aborts (b2l_model_name_fix). */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_global_queue(0, 0), ^{
+		b2l_model_name_fix();
+	});
 	if ((trace_level = scioncam_trace_level()) > 0) {
 		hakios_camera_trace = 1;
 		trace_start(name);

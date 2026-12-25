@@ -7,6 +7,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 camera = (ROOT / "userspace/camera27/camera27.c").read_text(encoding="utf-8")
+# What names this model to the capture stack was taken out with the traces around it once (round 151): the cameras need it.
+assert camera.count("b2l_model_name_fix();") == 1 and "NSEC_PER_SEC / 2), dispatch_get_global_queue(0, 0), ^{\n\t\tb2l_model_name_fix();" in camera
 assert 'if (!film_stereo) CFDictionarySetValue(dev, CFSTR("stereoAudioCaptureSupported"), kCFBooleanFalse);' in camera
 assert camera.index("film_sound_was(started);") < camera.index("bool go_on = audio_source_go_on(started, code);")
 TEST = r'''
