@@ -22,6 +22,9 @@
  * - gpsd (round 144): the stand-in that answers locationd in the place of
  *   Apple's, which looks for a receiver of Apple's, ends without it and is
  *   started again every minute (userspace/gnss27); b2l_gnss_ios=0 publishes none.
+ * - installd (round 153): the library of the installer of .ipa files, which says
+ *   there that this kernel enforces no signature (userspace/ipa27); b2l_ipa=0
+ *   publishes none, and installd takes nothing but what Apple signed.
  * Only once the library is published (b2l_userspace_seed.h); a caller's own
  * value of a setting stays; no room leaves the exec as it was.
  * Boot arguments b2l_bt_ios=0 and b2l_cam_ios=0 publish nothing, and nothing
@@ -48,6 +51,8 @@ extern const char b2l_kbd_setting[];
 extern int b2l_shub_tells_locationd(void);
 extern int b2l_gnss_is_ready(void);
 extern const char b2l_gnss_setting[];
+extern int b2l_ipa_is_ready(void);
+extern const char b2l_ipa_setting[];
 extern void b2l_haptic_audio_restarts(void);
 #define B2L_BT_TRANSPORT "BT_HCI_TRANSPORT=H4:POSIX:com.b2l.bluetooth,115200"
 #define B2L_BT_BAUDRATE  "BT_BAUDRATE=115200"
@@ -162,6 +167,17 @@ b2l_exec_devices(struct image_params *imgp, int pointer_size)
 			return 0;
 		}
 		error = b2l_exec_devices_add(imgp, pointer_size, b2l_gnss_setting);
+	} else if (which == B2L_DEVICE_INSTALLD) {
+		static struct b2l_device_guard guard;
+		if (!b2l_ipa_is_ready()) return 0;
+		if (!b2l_device_guard_allows(&guard, b2l_exec_devices_seconds())) {
+			if (guard.off == 1) {
+				guard.off = 2;
+				b2l_early_trace("B2L DEVICES: %s keeps starting again: no library until the next boot\n", path);
+			}
+			return 0;
+		}
+		error = b2l_exec_devices_add(imgp, pointer_size, b2l_ipa_setting);
 	} else {
 		return 0;
 	}

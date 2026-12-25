@@ -95,13 +95,14 @@ extern int b2l_cam_is_ready(void);
 extern int b2l_vtenc_is_ready(void);
 extern int b2l_shub_tells_locationd(void);
 extern int b2l_gnss_is_ready(void);
+extern int b2l_ipa_is_ready(void);     /* round 153: installd (userspace/ipa27), the insertion alone */
 static int
 b2l_amfi_device_which(struct proc *process)
 {
     char path[64];
     int length = sizeof(path);
     if (!b2l_bt_tool_is_ready() && !b2l_cam_is_ready() && !b2l_vtenc_is_ready() &&
-        !b2l_shub_tells_locationd() && !b2l_gnss_is_ready()) return B2L_DEVICE_NONE;
+        !b2l_shub_tells_locationd() && !b2l_gnss_is_ready() && !b2l_ipa_is_ready()) return B2L_DEVICE_NONE;
     vnode_t vnode = proc_getexecutablevnode(process);
     if (vnode == NULLVP) return B2L_DEVICE_NONE;
     int error = vn_getpath(vnode, path, &length);
@@ -110,7 +111,7 @@ b2l_amfi_device_which(struct proc *process)
     int which = b2l_device_path(path);
     int ready = which == B2L_DEVICE_CAMERA ? b2l_cam_is_ready() : which == B2L_DEVICE_VIDEOCODEC || which == B2L_DEVICE_AIRPLAY ? b2l_vtenc_is_ready() :
         which == B2L_DEVICE_LOCATION ? b2l_kbd_is_ready() && b2l_shub_tells_locationd() :
-        which == B2L_DEVICE_GPSD ? b2l_gnss_is_ready() : which != B2L_DEVICE_NONE && b2l_bt_tool_is_ready();
+        which == B2L_DEVICE_GPSD ? b2l_gnss_is_ready() : which == B2L_DEVICE_INSTALLD ? b2l_ipa_is_ready() : which != B2L_DEVICE_NONE && b2l_bt_tool_is_ready();
     return ready ? which : B2L_DEVICE_NONE;
 }
 
@@ -128,7 +129,8 @@ b2l_amfi_dyld_policy(struct proc *process, user_addr_t argument)
         int which = b2l_amfi_device_which(process);
         if (which != B2L_DEVICE_NONE) {
             flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS | B2L_AMFI_DYLD_OUTPUT_ALLOW_FAILED_INSERTION;
-            if (which != B2L_DEVICE_VIDEOCODEC && which != B2L_DEVICE_AIRPLAY && which != B2L_DEVICE_LOCATION && which != B2L_DEVICE_GPSD)
+            if (which != B2L_DEVICE_VIDEOCODEC && which != B2L_DEVICE_AIRPLAY && which != B2L_DEVICE_LOCATION && which != B2L_DEVICE_GPSD &&
+                which != B2L_DEVICE_INSTALLD)
                 flags |= B2L_AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
         }
     }

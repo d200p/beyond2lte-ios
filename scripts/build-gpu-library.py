@@ -55,6 +55,21 @@ def main():
         raise SystemExit('library exceeds the publication limit')
     tag = hashlib.sha256(data).hexdigest()[:12]
     rows = [','.join('0x%02x' % b for b in data[i:i + 20]) for i in range(0, len(data), 20)]
+    # S10 port, round 153: the installer of .ipa files for SpringBoard and installd (userspace/ipa27). SpringBoard's is
+    # loaded by the library of the apps, below, which is told its name.
+    ipa_out = a.output.parent / 'b2l-ipa.dylib'
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
+                    '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', '-fno-ptrauth-returns',
+                    '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-fblocks', '-fobjc-arc',
+                    '-I', str(ROOT / 'userspace/ipa27'), '-framework', 'Foundation', '-lobjc', '-lz',
+                    '-install_name', '/usr/local/lib/b2l-ipa.dylib',
+                    str(ROOT / 'userspace/ipa27/ipa_install.m'), '-o', str(ipa_out)], check=True)
+    plain_calls.convert_and_sign(ipa_out)
+    ipa = ipa_out.read_bytes()
+    if len(ipa) > LIMIT:
+        raise SystemExit('installer library exceeds the publication limit')
+    ipa_tag = hashlib.sha256(ipa).hexdigest()[:12]
+    ipa_rows = [','.join('0x%02x' % b for b in ipa[i:i + 20]) for i in range(0, len(ipa), 20)]
     # S10 port: the keyboard relief library for every app (userspace/b2l-kbd.c),
     # in /usr/lib, which app sandboxes may read and map.
     kbd_out = a.output.parent / 'b2l-kbd.dylib'
@@ -62,6 +77,7 @@ def main():
                     '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', '-fno-ptrauth-returns',
                     '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics', '-fblocks',
                     '-framework', 'CoreFoundation', '-lobjc',
+                    f'-DB2L_IPA_LIBRARY="/usr/local/lib/b2l-ipa-{ipa_tag}.dylib"',
                     '-install_name', '/usr/lib/b2l-kbd.dylib',
                     str(ROOT / 'userspace/b2l-kbd.c'), '-o', str(kbd_out)], check=True)
     plain_calls.convert_and_sign(kbd_out)
@@ -257,6 +273,10 @@ def main():
         f'#define B2L_VTENC_LIBRARY "/usr/local/lib/b2l-vtenc-{vtenc_tag}.dylib"\n'
         f'#define B2L_VTENC_STAGING "/usr/local/lib/.b2l-vtenc-{vtenc_tag}"\n'
         'static const unsigned char b2l_vtenc_library[] = {\n' + ',\n'.join(vtenc_rows) + '\n};\n'
+        '#define B2L_HAS_IPA_PAYLOAD 1\n'
+        f'#define B2L_IPA_LIBRARY "/usr/local/lib/b2l-ipa-{ipa_tag}.dylib"\n'
+        f'#define B2L_IPA_STAGING "/usr/local/lib/.b2l-ipa-{ipa_tag}"\n'
+        'static const unsigned char b2l_ipa_library[] = {\n' + ',\n'.join(ipa_rows) + '\n};\n'
         '#define B2L_HAS_GNSS_PAYLOAD 1\n'
         f'#define B2L_GNSS_LIBRARY "/usr/local/lib/b2l-gnss-{gnss_tag}.dylib"\n'
         f'#define B2L_GNSS_STAGING "/usr/local/lib/.b2l-gnss-{gnss_tag}"\n'

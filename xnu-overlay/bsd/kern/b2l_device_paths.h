@@ -13,6 +13,7 @@ enum {
 	B2L_DEVICE_LOCATION,     /* round 144: locationd, told of the motion sensors (userspace/b2l-motion.h) */
 	B2L_DEVICE_AIRPLAY,      /* round 146: airplayd, given an encoder for CarPlay's picture (userspace/b2l-vtenc.c) */
 	B2L_DEVICE_GPSD,         /* round 144: locationd's satellite service: our stand-in in its place (userspace/gnss27) */
+	B2L_DEVICE_INSTALLD,     /* round 153: installd, told that signatures are not enforced here (userspace/ipa27) */
 };
 static inline int
 b2l_device_path(const char *path)
@@ -24,6 +25,7 @@ b2l_device_path(const char *path)
 	if (!strcmp(path, "/usr/libexec/airplayd")) return B2L_DEVICE_AIRPLAY;
 	if (!strcmp(path, "/usr/libexec/locationd")) return B2L_DEVICE_LOCATION;
 	if (!strcmp(path, "/usr/libexec/gpsd")) return B2L_DEVICE_GPSD;
+	if (!strcmp(path, "/usr/libexec/installd")) return B2L_DEVICE_INSTALLD;
 	return B2L_DEVICE_NONE;
 }
 

@@ -31,7 +31,7 @@ struct image_params {
  char *ip_strings, *ip_endargv, *ip_strendp;
  int ip_argspace, ip_strspace, ip_envc;
 };
-static int bt, cam, vt, gn, add_error, added, traced;
+static int bt, cam, vt, gn, ipa, add_error, added, traced;
 static void b2l_early_trace(const char *format, ...) { (void)format; traced++; }
 static int exec_add_user_string(struct image_params *i, const char *s, int seg, int nul) {
  (void)seg; (void)nul; if (add_error) return add_error;
@@ -46,12 +46,14 @@ int b2l_kbd_is_ready(void) { return kbd; }
 int b2l_shub_tells_locationd(void) { return tells; }
 const char b2l_kbd_setting[] = "DYLD_INSERT_LIBRARIES=/usr/lib/b2l-kbd-test.dylib";
 int b2l_gnss_is_ready(void) { return gn; }
+int b2l_ipa_is_ready(void) { return ipa; }
 static int audio_restarts;
 void b2l_haptic_audio_restarts(void) { audio_restarts++; }
 const char b2l_bt_tool_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-bluetool-test.dylib";
 const char b2l_cam_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-cam-test.dylib";
 const char b2l_vtenc_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-vtenc-test.dylib";
 const char b2l_gnss_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-gnss-test.dylib";
+const char b2l_ipa_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-ipa-test.dylib";
 #include "b2l_exec_devices.h"
 static char area[4096];
 static struct image_params setup(const char *path, const char *env) {
@@ -164,6 +166,15 @@ int main(void) {
  traced = 0;
  for (int k = 0; k < 3; k++) { now_s += 11; i = setup(gps, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
  for (int k = 0; k < 20; k++) { now_s += 11; i = setup(gps, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
+ assert(traced == 1);
+ /* installd (round 153): the same */
+ const char *inst = "/usr/libexec/installd";
+ i = setup(inst, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ ipa = 1;
+ for (int k = 0; k < 6; k++) { now_s += 60; i = setup(inst, "A=1"); assert(!b2l_exec_devices(&i, 8) && added == 1 && has(&i, b2l_ipa_setting) && !has(&i, b2l_gnss_setting)); }
+ traced = 0;
+ for (int k = 0; k < 3; k++) { now_s += 11; i = setup(inst, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ for (int k = 0; k < 20; k++) { now_s += 11; i = setup(inst, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
  assert(traced == 1);
  /* audiomxd (round 136): nothing added, ever; far apart its starts say nothing, the fourth quick one in a row does, once */
  const char *audio = "/usr/libexec/audiomxd";

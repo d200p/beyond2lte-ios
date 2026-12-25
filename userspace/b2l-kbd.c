@@ -497,6 +497,16 @@ b2l_kbd_start(void)
 		hole_start(args);
 		rate_install(args);
 		camera_app_install(args);
+#ifdef B2L_IPA_LIBRARY
+		/* Round 153: the installer of .ipa files (userspace/ipa27), a library of its own, in SpringBoard alone. */
+		if (strcmp(getprogname(), "SpringBoard") == 0 && boot_number(args, "b2l_ipa", 1) == 1) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				if (dlopen(B2L_IPA_LIBRARY, RTLD_NOW | RTLD_LOCAL) == NULL) {
+					os_log(log_handle, "the installer of .ipa files is not there: %{public}s", dlerror());
+				}
+			});
+		}
+#endif
 	}
 	/* UIKit is up once the main queue runs (UIApplicationMain). */
 	dispatch_async(dispatch_get_main_queue(), ^{

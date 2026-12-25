@@ -23,6 +23,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <os/log.h>
 #include <sys/mman.h>
@@ -37,6 +38,7 @@
 #define FILES_GROUP     @"group.com.apple.FileProvider.LocalStorage"
 #define WORK            @"/private/var/mobile/Library/Caches/dev.b2l.ipa"
 #define ASKED           @"/private/var/mobile/Library/Caches/dev.b2l.ipa-asked.plist"
+#define AT_WORK         "/private/var/mobile/Library/Caches/dev.b2l.ipa-at-work"
 #define NO_TEAM         @"B2LINSTALL"           /* ten characters, as a team's */
 #define MOST_UNPACKED   (8ull << 30)
 
@@ -749,6 +751,7 @@ static void
 next_file(void)
 {
 	looking = false;
+	(void)unlink(AT_WORK);
 	look_around();
 }
 
@@ -866,6 +869,7 @@ look_around(void)
 			}
 			(void)[asked writeToURL:[NSURL fileURLWithPath:ASKED] error:NULL];
 			looking = true;
+			close(open(AT_WORK, O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
 			say("ipa: a file to look at, %lld bytes", (long long)s.st_size);
 			offer(path);
 			return;
@@ -902,6 +906,17 @@ static void
 find_folder(void)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
+	const int mark = open(AT_WORK, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+	if (mark < 0 && errno == EEXIST) {
+		/* SpringBoard ended while this was at work: once without it, so that it cannot end again and again */
+		(void)unlink(AT_WORK);
+		say("ipa: SpringBoard ended during the last installation: nothing until it starts again");
+		return;
+	}
+	if (mark >= 0) {
+		close(mark);
+	}
 
 	for (NSString *one in [fm contentsOfDirectoryAtPath:GROUPS error:NULL]) {
 		NSString *path = [GROUPS stringByAppendingPathComponent:one];
@@ -919,6 +934,7 @@ find_folder(void)
 	[asked addObjectsFromArray:strings_only([NSArray arrayWithContentsOfURL:[NSURL fileURLWithPath:ASKED] error:NULL])];
 	/* what an installation cut short left behind */
 	(void)[fm removeItemAtPath:WORK error:NULL];
+	(void)unlink(AT_WORK);
 	look_around();
 }
 

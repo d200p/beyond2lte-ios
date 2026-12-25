@@ -31,6 +31,19 @@ static bool b2l_amfi_requested(void)
 {return b2l_arm64e_compat_enabled()&&!cs_process_global_enforcement();}
 bool b2l_amfi_active(void)
 {return b2l_amfi_registered&&b2l_amfi_requested();}
+/* Round 153: an app that its owner installed (userspace/ipa27). It keeps its own identifier and entitlements, as every
+ * program here, but it is not one of the system's. Only on the data volume, so the root's programs cost no path. */
+static bool b2l_amfi_vnode_is_installed(struct vnode *vp)
+{
+    static const char where[]="/private/var/containers/Bundle/Application/";
+    if(!vp||vnode_vtype(vp)!=VREG||!vnode_mount(vp)||(vfs_flags(vnode_mount(vp))&MNT_ROOTFS)||!b2l_on_system_volumes(vp))return false;
+    char *path=kalloc_data(MAXPATHLEN,Z_WAITOK|Z_ZERO);int length=MAXPATHLEN;
+    if(!path)return true;       /* (not known: then not the system's) */
+    const bool installed=vn_getpath(vp,path,&length)!=0||!strncmp(path,where,sizeof(where)-1)||
+        !strncmp(path,where+8,sizeof(where)-9);
+    kfree_data(path,MAXPATHLEN);
+    return installed;
+}
 /* The rootfs development platform policy is independent of XML availability.
  * Round 142: iOS's own apps of /private/var (staged_system_apps) are the same
  * programs on the data volume they were in the root's folder. */
@@ -38,7 +51,8 @@ bool b2l_amfi_vnode_is_platform(struct vnode *vp)
 {
     mount_t mp;
     return b2l_amfi_active()&&vp&&vnode_vtype(vp)==VREG&&
-           (mp=vnode_mount(vp))&&((vfs_flags(mp)&MNT_ROOTFS)||b2l_on_system_volumes(vp));
+           (mp=vnode_mount(vp))&&((vfs_flags(mp)&MNT_ROOTFS)||b2l_on_system_volumes(vp))&&
+           !b2l_amfi_vnode_is_installed(vp);
 }
 static void *label_ent(struct label *label)
 {return label&&b2l_amfi_slot>=0?(void*)mac_label_get(label,b2l_amfi_slot):NULL;}
@@ -145,9 +159,10 @@ static int vnode_read_metadata(void*opaque,uint64_t at,void*out,size_t length)
 }
 static void *vnode_copy_ent(struct vnode*vp,off_t offset)
 {
-    if(!b2l_amfi_vnode_is_platform(vp)||offset<0)return NULL;
+    const bool platform=b2l_amfi_vnode_is_platform(vp);
+    if((!platform&&!(b2l_amfi_active()&&b2l_amfi_vnode_is_installed(vp)))||offset<0)return NULL;
     off_t bytes=0;
-    if(vnode_size(vp,&bytes,vfs_context_current())||bytes<0)return b2l_ent_create(NULL,0,true);
+    if(vnode_size(vp,&bytes,vfs_context_current())||bytes<0)return b2l_ent_create(NULL,0,platform);
     /* One scratch buffer serves the XML read and then the DER read. */
     _Static_assert(B2L_AMFI_DER_MAX<=B2L_AMFI_XML_MAX,"scratch buffer must hold the DER slot");
     void*xml=kalloc_data(B2L_AMFI_XML_MAX,Z_WAITOK);
@@ -162,12 +177,12 @@ static void *vnode_copy_ent(struct vnode*vp,off_t offset)
     const void*id=id_result==B2L_AMFI_XML_PRESENT?identifier:NULL;
     if(!id)identifier_len=0;
     void*e=b2l_ent_create_metadata(result==B2L_AMFI_XML_PRESENT?xml:NULL,
-        result==B2L_AMFI_XML_PRESENT?length:0,true,id,identifier_len);
+        result==B2L_AMFI_XML_PRESENT?length:0,platform,id,identifier_len);
     /* Malformed XML must not discard a separately well-formed identifier. */
-    if(!e&&id)e=b2l_ent_create_metadata(NULL,0,true,id,identifier_len);
+    if(!e&&id)e=b2l_ent_create_metadata(NULL,0,platform,id,identifier_len);
     /* Read the original DER slot while this credential object is unpublished.
      * The opaque bytes are copied, never converted into a fabricated CE context. */
-    if(!e)e=b2l_ent_create(NULL,0,true);
+    if(!e)e=b2l_ent_create(NULL,0,platform);
     size_t der_length=0;
     if(e&&b2l_amfi_read_der(&reader,(uint64_t)offset,xml,B2L_AMFI_XML_MAX,&der_length)==B2L_AMFI_XML_PRESENT&&
        !b2l_ent_attach_der(e,xml,der_length)){
@@ -179,7 +194,7 @@ static void *vnode_copy_ent(struct vnode*vp,off_t offset)
     kfree_data(xml,B2L_AMFI_XML_MAX);
     /* Malformed/absent/DER-only XML grants no entitlements. Rootfs platform
      * classification is the separate, explicitly enabled development policy. */
-    return e?e:b2l_ent_create(NULL,0,true);
+    return e?e:b2l_ent_create(NULL,0,platform);
 }
 int b2l_amfi_vnode_copy_dict(struct vnode *vp,off_t offset,void **out)
 {
@@ -189,7 +204,7 @@ int b2l_amfi_vnode_copy_dict(struct vnode *vp,off_t offset,void **out)
 }
 bool b2l_amfi_vnode_has_cdhash(struct vnode *vp,off_t offset)
 {
-    if(!vp||offset<0||!b2l_amfi_vnode_is_platform(vp))return false;
+    if(!vp||offset<0)return false;
     void*e=vnode_copy_ent(vp,offset);uint8_t hash[20],type=0;
     bool present=e&&b2l_ent_copy_cdhash(e,hash,&type)==0;
     b2l_ent_release(e);return present;
