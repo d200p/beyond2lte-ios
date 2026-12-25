@@ -21,7 +21,7 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-25**, kernel build 147 on the phone; build 148 is the next one.
+**State on 2026-12-25**, kernel build 148 on the phone.
 What is said to work was seen by the owner on this S10. What build 148 brings is
 tested on a computer only, and is listed on its own below.
 
@@ -40,7 +40,7 @@ tested on a computer only, and is listed on its own below.
 | Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147, with too much noise and burnt lights; Photos still opens them green, and the viewfinder goes by jerks for the first minute. Build 148 is about all of these. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 148, not run on the phone yet:**
+**In build 148, on the phone, not tried by its owner yet:**
 
 | | What is new |
 | --- | --- |
