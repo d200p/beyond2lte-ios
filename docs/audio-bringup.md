@@ -234,10 +234,10 @@ passes through UAIF0.
 
 The codec's reset shares its pin bank (gpg1) with the vibration motor's boost.
 The motor's driver changed that bank without a lock, which was right while it
-was alone; both now go through `b2l_pins_rmw`. That helper leaves out a write that
-changes nothing, and what it reads of an input is the wire, not the level the
-pin will have as an output: so both drivers write the level before the pin is
-turned round and once more after.
+was alone; both now go through `b2l_pins_rmw`. What a bank's data register reads of an
+input is the wire, not the level the pin will have as an output, and whoever
+changes one pin writes back all eight as they read: so both drivers write the
+level before the pin is turned round and once more after.
 
 **When something is missing** (the loudspeaker's path not up yet, no memory for
 the ring, a gate shut, a disk that does not take the mark), nothing is touched
@@ -411,6 +411,41 @@ and one over it; this phone's clock has 26 000 000. `userspace/hakios-audio/b2l_
 and `cameracaptured`, in those six libraries, and nowhere else. MediaExperience has none. In the apps' own processes the constants stay as they
 are, but for AVFAudio's, corrected on the disk: `what-remains.md`, "The 24 MHz clock".
 
+## Round 156: silence after a minute, and a third of a processor
+
+Boot 166 was silent from its first minute on; its logs and those of boots 162
+to 165 told two faults of this port's own.
+
+**The amplifiers' bus.** Their two wires are pins 6 and 7 of `gph0`; pins 4
+and 5 are the bus of the wide camera's iris (round 152), whose test runs a
+minute after the boot. A bank has one data register for its eight pins. Of a
+pin that is an input it reads the wire, and what is written there is the level
+the pin takes as an output. The iris's driver changed its own two bits and
+wrote the rest back as read: "high" for two wires that were let go. The
+amplifiers' driver had told its pins "low" once, at the start, and pulled a
+wire down by turning the pin round; from then on that drove the wire up. The
+protection program of the top speaker, being loaded just then, failed in the
+middle; every start of the amplifiers after it failed at its first register;
+after three the speakers were left alone until the next boot. Now a wire is
+pulled down by `b2l_pins_low()`: its level and its direction in one hold of
+the banks' lock, every time. And a fault of the wires alone, with no amplifier
+saying anything of itself, is tried again every thirty seconds without end;
+what an amplifier says of itself still counts to three.
+
+**The jack.** The codec's line does not get here on this phone, so the jack is
+asked every two seconds while the display is on. But the line, or the clamp's
+state read just after the codec's core has come on, said something at every
+look because of the look, and that asked for the next one 60 ms later: some
+fifteen looks a second from the first minute on, in the dark too, 9 to 17
+seconds of processor out of every 30, at a kernel thread's priority, above
+whatever draws. Now the state is read until it says the same twice, the line
+is not listened to during a look, eight looks in vain are enough for a minute,
+and the thread runs below the apps' own.
+
+Tests: both were made to happen first (`tests/test_audio_two_speakers.py`, a
+stranger on the bank; `tests/test_jack.py`, a line that lies, 1434 looks a
+minute), as was the iris's side (`tests/camera/phone_test.c`).
+
 ## Round 127 (boot 127): it plays, and it sounds bad
 
 The log of 90 minutes: no amplifier error, music at peaks of 0.95 of full
@@ -494,8 +529,8 @@ what they are given. What is left to stand guard: the amplifiers' error bits,
 read ten times a second (an error of the top one puts the top one out until
 the next boot; an error of a boost converter leaves the converters off, and
 the sound goes on from the battery's voltage; three errors of the bottom one
-silence it until the next boot; a wire of their bus held low is one of those
-errors, and they are muted as soon as it is let go), and the plug-in's filters. Loud for long is
+silence it until the next boot; a wire of their bus held low is not one of
+those since round 156, and they are muted as soon as it is let go), and the plug-in's filters. Loud for long is
 the case nothing here covers. Loading that firmware (the files are on the
 phone's vendor partition, private like the Wi-Fi's) is the next step of the
 audio, and the only one that makes these levels as safe as on Android. (Written in

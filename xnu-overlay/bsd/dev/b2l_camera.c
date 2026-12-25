@@ -67,6 +67,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void delay(int usec);
 extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 extern void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);        /* b2l_shub.c */
+extern void b2l_pins_low(volatile uint32_t *bank, unsigned pin);
 extern int b2l_s2mpb02_read(uint8_t reg, uint8_t *value);                               /* iokit/Kernel/arm/B2LTorch.cpp */
 extern int b2l_s2mpb02_write(uint8_t reg, uint8_t value);
 
@@ -445,7 +446,11 @@ rest_ns(uint32_t ns)
 static void
 wire(struct wires *w, unsigned line, bool low)
 {
-	b2l_pins_rmw((volatile uint32_t *)(w->block + w->bank[line] + PIN_CON), 0xfu << (4 * w->pin[line]), low ? 1u << (4 * w->pin[line]) : 0);
+	if (low) {
+		b2l_pins_low((volatile uint32_t *)(w->block + w->bank[line]), w->pin[line]);
+	} else {
+		b2l_pins_rmw((volatile uint32_t *)(w->block + w->bank[line] + PIN_CON), 0xfu << (4 * w->pin[line]), 0);
+	}
 }
 
 static bool
@@ -481,14 +486,7 @@ clock_down(struct wires *w)
 static bool
 bus_begin(struct wires *w)
 {
-	const uint32_t clock = 1u << w->pin[0], data = 1u << w->pin[1];
-
 	w->stuck = false;
-	/* what the pins say as outputs: low. One write where both are in a bank, whose data register reads the lines' levels */
-	b2l_pins_rmw((volatile uint32_t *)(w->block + w->bank[0] + PIN_DAT), w->bank[0] == w->bank[1] ? clock | data : clock, 0);
-	if (w->bank[0] != w->bank[1]) {
-		b2l_pins_rmw((volatile uint32_t *)(w->block + w->bank[1] + PIN_DAT), data, 0);
-	}
 	wire(w, 1, false);
 	wire(w, 0, false);
 	rest_ns(w->ns);

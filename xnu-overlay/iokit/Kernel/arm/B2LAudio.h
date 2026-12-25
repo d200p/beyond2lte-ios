@@ -268,8 +268,16 @@ static void b2l_aud_bits(volatile uint8_t *p1, uint32_t off, uint32_t mask, uint
 {
     b2l_aud_wr(p1, off, (b2l_aud_rd(p1, off) & ~mask) | value);
 }
+static void b2l_aud_pull(volatile uint8_t *p1, uint32_t bank, unsigned pin)
+{
+    b2l_aud_bits(p1, bank + 4, 1u << pin, 0);
+    b2l_aud_bits(p1, bank, 0xfu << (pin * 4), 1u << (pin * 4));
+}
 #else
 extern "C" void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
+extern "C" void b2l_pins_low(volatile uint32_t *bank, unsigned pin);
+/* S10 port, round 156: a wire pulled down, its level told every time: the bank's other users write what this pin reads */
+static inline void b2l_aud_pull(volatile uint8_t *p1, uint32_t bank, unsigned pin) { b2l_pins_low((volatile uint32_t *)(p1 + bank), pin); }
 static inline void b2l_aud_bits(volatile uint8_t *p1, uint32_t off, uint32_t mask, uint32_t value)
 {
     b2l_pins_rmw((volatile uint32_t *)(p1 + off), mask, value);
@@ -284,7 +292,7 @@ static void b2l_aud_pin_dat(volatile uint8_t *p1, uint32_t bank, unsigned pin, u
     b2l_aud_bits(p1, bank + 4, 1u << pin, v ? 1u << pin : 0);
 }
 static inline unsigned b2l_aud_pin_get(volatile uint8_t *p1, unsigned pin) { return (b2l_aud_rd(p1, B2L_AUD_GPH0 + 4) >> pin) & 1u; }
-static inline void b2l_aud_low(struct b2l_aud_bus *b, unsigned pin) { b2l_aud_pin_mode(b->p1, B2L_AUD_GPH0, pin, 1); b2l_aud_part(b); }
+static inline void b2l_aud_low(struct b2l_aud_bus *b, unsigned pin) { b2l_aud_pull(b->p1, B2L_AUD_GPH0, pin); b2l_aud_part(b); }
 static inline void b2l_aud_sda_rel(struct b2l_aud_bus *b) { b2l_aud_pin_mode(b->p1, B2L_AUD_GPH0, B2L_AUD_SDA, 0); b2l_aud_part(b); }
 /* Release SCL and wait for it (a slave may stretch the clock), at most 1 ms. */
 static void b2l_aud_scl_rel(struct b2l_aud_bus *b)
@@ -760,7 +768,7 @@ struct b2l_aud_svc {
     struct b2l_aud_bus bus;
     volatile uint8_t *x;
     int32_t *ring;
-    uint32_t wpos, zpos, below, muted, max_below, faults, cool, vol_seen;
+    uint32_t wpos, zpos, below, muted, max_below, faults, hurt, cool, vol_seen;     /* hurt: the faults an amplifier told of */
     volatile uint32_t tick, sound_tick, vol_gen;
     uint64_t in, lost, resyncs, played;
     uint32_t peak;     /* iOS 27 diagnostic: the largest sample (32 bit) of the bottom speaker since the amplifier went on */
@@ -999,13 +1007,17 @@ static void b2l_aud_amp_down(struct b2l_aud_svc *s)
     if (top) b2l_aud_amp_down1(s, 1);
     s->top_on = top && s->bus.stuck;
 }
-static void b2l_aud_fault(struct b2l_aud_svc *s, const char *what, uint32_t v, bool boost)
+/* S10 port, round 156: `wires`: the bus did not carry it, and no amplifier said anything was wrong.  That is tried again
+ * every thirty seconds for as long as something plays: three times and it was silence until the next boot. */
+static void b2l_aud_fault(struct b2l_aud_svc *s, const char *what, uint32_t v, bool boost, bool wires)
 {
     b2l_aud_bus_free(&s->bus);   /* or they would go on playing */
     b2l_aud_amp_down(s);
     s->amp_on = false;
     s->cool = s->tick + 3000;
-    s->dead = ++s->faults >= 3;
+    ++s->faults;
+    if (!wires) ++s->hurt;
+    s->dead = s->hurt >= 3;
     b2l_diag_record("B2L AUDIO: ios-fault %s value=%08x faults=%u | %s%s\n", what, v, s->faults,
         s->dead ? "speaker-off-until-reboot" : "speaker-off-30s", b2l_aud_boost_drop(s, boost));
 }
@@ -1126,7 +1138,7 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
     if (sound && !s->amp_on && t >= s->cool) {
         s->vol_seen = s->vol_gen;
         const unsigned e = b2l_aud_amp_up(s, 0);
-        if (e) { b2l_aud_fault(s, "amp-up", e, e == 4 || e == 5); return; }
+        if (e) { b2l_aud_fault(s, "amp-up", e, e == 4 || e == 5, e != 4 && e != 5); return; }
         s->amp_on = true;
         b2l_diag_record("B2L AUDIO: ios-play amp=on amps=%u boost=%u vol=%03x below=%u muted=%u in=%llu lost=%llu resyncs=%llu rpos=%u\n",
             s->amps, s->boost, b2l_aud_vol_code(s), s->below, s->muted, (unsigned long long)in, (unsigned long long)lost,
@@ -1158,7 +1170,7 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
             const bool io = b2l_aud_read32(&s->bus, (uint8_t)(0x40 + a), B2L_CS_IRQ1_STATUS1, &v) != 0;
             const uint32_t err = io ? 0 : v & B2L_CS_ERR_BITS;
             if (!io && !err) continue;
-            if (a == 0) b2l_aud_fault(s, io ? "i2c" : "amp-error", err, (err & B2L_CS_ERR_BOOST) != 0);
+            if (a == 0) b2l_aud_fault(s, io ? "i2c" : "amp-error", err, (err & B2L_CS_ERR_BOOST) != 0, io);
             else b2l_aud_top_off(s, io ? "i2c" : "amp-error", err, (err & B2L_CS_ERR_BOOST) != 0);
         }
         for (unsigned a = 0; t % 100 == 55 && a < 2 && s->amp_on; ++a)   /* S10 port, round 151 */

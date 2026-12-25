@@ -243,7 +243,7 @@ motor_setup(void)
 		return false;
 	}
 	/* still and at 50 % before its pin is the PWM's; the boost low before its pin is an output, and once more after it:
-	 * b2l_pins_rmw() leaves out a write that changes nothing, and an input reads as its wire, not as its next level */
+	 * another driver of the bank may write back in between what this pin, still an input, reads: its wire */
 	pwm_duty(0);
 	tcon = (reg_get(pwm, PWM_TCON) & ~(TCON1_START | TCON1_RELOAD)) | TCON1_UPDATE | TCON1_INVERT;
 	reg_put(pwm, PWM_TCON, tcon);

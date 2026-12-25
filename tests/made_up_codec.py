@@ -15,7 +15,7 @@ typedef uintptr_t vm_offset_t; typedef size_t vm_size_t;
 
 /* ---- time, locks, the log ---- */
 static uint64_t now_us = 40000000;
-static void moved();
+static void moved(); static void line_seen();
 static void clock_get_uptime(uint64_t *t) { *t = now_us; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t * 1000; }
 /* three locks, in the order they are made: the codec's, the microphones', the jack's. The first is held over waits; the
@@ -33,7 +33,7 @@ static unsigned woken, jack_woken;
 static void IOLockWakeup(struct IOLock *l, void *, bool) { assert(l->held); ++*(l == &mic_lock ? &woken : &jack_woken); }
 static bool phone_off, thread_lives; static void look(void);
 static void IODelay(unsigned us) { now_us += us; moved(); if (phone_off && thread_lives && us == 10000) { thread_lives = false; look(); thread_lives = true; } }
-static void IOSleep(unsigned ms) { assert(!mic_lock.held && !jack_lock.held && (!phone_off || thread_lives)); now_us += ms * 1000; moved(); }      /* never with the lock */
+static void IOSleep(unsigned ms) { assert(!mic_lock.held && !jack_lock.held && (!phone_off || thread_lives)); now_us += ms * 1000; moved(); line_seen(); }      /* never with the lock */
 typedef int IOSimpleLock; static IOSimpleLock spin;
 static IOSimpleLock *IOSimpleLockAlloc(void) { return &spin; }
 static void IOSimpleLockLock(IOSimpleLock *) {}
@@ -81,8 +81,9 @@ static void jack_moved() {
  const bool now = clamp_open(); if (now != clamp_was) codec[0x1806] |= now ? 0x10 : 0x20;
  clamp_was = now;
 }
-static bool line_stuck;
-static bool line_low() { return line_stuck || (!no_line && ((codec[0x1800] & 0x80 & ~codec[0x1840]) || (codec[0x1806] & 0x3f & ~codec[0x1846]))); }
+static bool line_stuck, line_wakes;                                             /* the line is down whenever the core is on, and says nothing (boots 162 to 166) */
+static uint64_t raw_late;                                                      /* so long after the core comes on the clamp is said to be shut */
+static bool line_low() { return line_stuck || (line_wakes && awake) || (!no_line && ((codec[0x1800] & 0x80 & ~codec[0x1840]) || (codec[0x1806] & 0x3f & ~codec[0x1846]))); }
 static bool bias2() { return !no_bias && (codec[0x213] & 0x7e0) == 0x480 && (codec[0x200] & 1) && (codec[0x219] & 0x81eb) == 0x81a9 && (codec[0x21e] & 3) == 3 && !(codec[0x2c6] & 16) && (codec[0x100] & 0x43) == 0x42; }
 static uint32_t shifted_hi, clocks; static uint64_t shifted; static uint32_t miso; static uint16_t answer; static bool selected;
 static unsigned codec_writes, deaf;
@@ -108,7 +109,7 @@ static uint16_t codec_get(uint32_t r) {
  if (r == 0) return 0x6371;
  if (now_us - reset_off_us > 8000 && !said_started) { said_started = true; codec[0x1800] |= 0x80; }
  if (r == 0x1880) return said_started ? 0x80 : 0;
- if (r == 0x1886) { assert(jack_allowed); return clamp_open() ? 0x10 : 0; }
+ if (r == 0x1886) { assert(jack_allowed); return clamp_open() && now_us - reset_off_us >= raw_late ? 0x10 : 0; }
  if (r == 0x1805) { if ((codec[0x2a3] & 1) && bias2() && fll_locked() && now_us - det_on_us > 25000) codec[r] |= 0x100; return codec[r]; }
  if (r == 0x2ab) return (codec[0x2a3] & 1) || !(codec[0x1805] & 0x100) ? 0 : !(codec[0x2a2] & 0x8000) || (codec[0x2a2] & 0x77) != 1 ? 0 : plug == 2 ? 0x40 : 0x03;
  if (r == 0x2a5) return (codec[0x2a3] & 1) && bias2() && fll_locked() && !(codec[0x2a2] & 0x8000) ? 2 | (plug ? 1 : 0) | (button >= 0 ? 4u << button : 0x400) : 0;
@@ -293,7 +294,6 @@ static uint32_t b2l_aud_rd(volatile uint8_t *b, uint32_t off) {
 static void b2l_aud_wr(volatile uint8_t *b, uint32_t off, uint32_t v) {
  const uint32_t reads = b2l_aud_rd(b, off == 0x3130 || off == 0x1130 ? 0 : off);               /* the same clocks, the same rules */
  const int k = (int)((uintptr_t)b >> 24);
- if (k == P0 && v == reads) return;                                           /* b2l_pins_rmw() leaves out a write that changes nothing */
  const uint32_t was = at(k, off), changed = was ^ v, wired = pins_read(regs, 0);
  writes++;
  switch (k) {
@@ -378,6 +378,7 @@ static void look(void) {                                                       /
  IOLockUnlock(&mic_lock);
  asleep = ms == 0; next_look = now_us + ms * 1000u; woken = 0;
 }
+static void line_seen() { if (line_wakes && jack_threads && jack_allowed) b2l_jack_line(line_low()); }    /* B2LInput.cpp's look, during a wait of the driver's */
 static void pass(uint64_t us) {
  const uint64_t until = now_us + us;
  while (now_us < until) {
@@ -419,7 +420,7 @@ static uint32_t whole(const struct blocks &a) {                               /*
 static void boot_as(char left) {                                              /* the letter the last boot left on the disk */
  memset(&regs, 0, sizeof regs); memset(&wrong, 0, sizeof wrong); memset((void *)&b2l_mic, 0, sizeof b2l_mic); memset(locks, 0, sizeof locks); locks_made = 0;
  { static const struct b2l_jack fresh = { .key = -1, .key_seen = -1 }; memcpy((void *)&b2l_jack, (const void *)&fresh, sizeof fresh); }
- plug = 0; button = -1; jack_allowed = line_stuck = no_line = no_bias = deaf_watch = rdma_never = rdma_goes_on = rdma_runs = given_out1 = false; jack_asleep = true; jack_woken = jack_threads = 0; out_n = 0; kind = 0;
+ plug = 0; button = -1; raw_late = 0; jack_allowed = line_stuck = line_wakes = no_line = no_bias = deaf_watch = rdma_never = rdma_goes_on = rdma_runs = given_out1 = false; jack_asleep = true; jack_woken = jack_threads = 0; out_n = 0; kind = 0;
  tries[0] = keys[0] = 0; tries_refused[0] = tries_refused[1] = false; display_off = 0; arg_jack = -1; fixes32 = 0; memset((void *)&b2l_aud_svc, 0, sizeof b2l_aud_svc);
  at(PMU, 0x1904) = 1; at(PMU, 0x1920) = 0x800; at(PMU, 0xa00) = 0x1; at(TOP, 0x201c) = 0; at(TOP, 0x20bc) = 0;
  at(CMU0, 0x2018) = 1u << 21; at(CMU0, 0x3008) = 1;

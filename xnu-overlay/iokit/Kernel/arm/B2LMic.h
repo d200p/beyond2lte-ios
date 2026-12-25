@@ -239,8 +239,8 @@ static uint64_t b2l_mic_clock(void)
 /* the wait of what runs when the phone goes off too: there nobody may sleep */
 static void b2l_mic_rest(const struct b2l_mic *c, unsigned ms) { if (c->gone) IODelay(ms * 1000); else IOSleep(ms); }
 
-/* Pins made outputs at a level. It is written before the pin turns round and again after it: b2l_pins_rmw() leaves out a
- * write that changes nothing, and what a pin still an input reads is its wire, not the level it is going to have. */
+/* Pins made outputs at a level. It is written before the pin turns round and again after it: in between another driver may
+ * have changed a pin of its own in the bank, and written back what these read while they were inputs: their wires. */
 static void b2l_mic_out(volatile uint8_t *p0, uint32_t bank, uint32_t cons, uint32_t con, uint32_t dats, uint32_t dat)
 {
     b2l_aud_bits(p0, bank + 4, dats, dat);

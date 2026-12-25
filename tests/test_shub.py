@@ -31,7 +31,7 @@ MUTANTS = [
     ("a start after the rest without its mark", "mute", "if (again && !stopped) {", "if (false) {"),
     ("the bus's clocks not opened", "whole", "reg_put(cmu, gates[i], reg_get(cmu, gates[i]) | CMU_GATE_ON);", "(void)0;"),
     ("a shut gate not noticed", "gate-shut", "if ((reg_get(cmu, gates[i]) & CMU_GATE_ON) != CMU_GATE_ON) {", "if (false) {"),
-    ("another driver's pins written over", "whole", "want = (was & ~mask) | (value & mask);", "want = value & mask;"),
+    ("another driver's pins written over", "whole", "(reg_get((vm_offset_t)reg, 0) & ~mask) | (value & mask));", "value & mask);"),
     ("a pin without the lock", "whole", "held = lck_spin_try_lock(&pins_lock);", "held = 2; lock_held = 0;"),
     ("the lock waited for without end", "stuck-lock", "tries < LOCK_TRIES && !held", "!held && (tries < 9000u || (exit(1), true))"),
     ("standby an output before it is low", "whole", "\tpin_set(bank, pin, high);\n\tpin_field(bank, PIN_CON, pin, 1);", "\tpin_field(bank, PIN_CON, pin, 1);\n\tpin_set(bank, pin, true);\n\tpin_set(bank, pin, high);"),

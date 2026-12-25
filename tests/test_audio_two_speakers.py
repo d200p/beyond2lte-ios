@@ -170,14 +170,17 @@ static void amp_write(struct amp *a, uint32_t r, uint32_t v) {
  if (r == 0x02034) a->released |= v;
  *at = v;
 }
-static uint8_t pins[0x200];             /* PERIC1's pin bank: only gph0's CON is kept */
+static uint8_t pins[0x200];             /* PERIC1's pin bank: gph0's CON, and what its data register was last told (its latch) */
 static bool scl = true, sda_master = true, slave_low;
 static int state, bits, index_, chosen = -1; static bool reading, acked; static uint32_t shift, reg_at, data, tx;
 static unsigned clock_held, data_held;  /* a clock that reads low so many times, data held low for so many clocks */
 static unsigned refuse_at;              /* so many bytes from now one is not acknowledged */
 enum { IDLE, ADDRESS, WRITING, READING };
 static void bus_edges(uint32_t con) {
- const bool new_scl = ((con >> 24) & 0xf) != 1 && !clock_held, new_sda = ((con >> 28) & 0xf) != 1;
+ uint32_t latch; memcpy(&latch, pins + 0x0e4, 4);
+ const bool drives_scl = ((con >> 24) & 0xf) == 1, drives_sda = ((con >> 28) & 0xf) == 1;
+ assert(!(drives_scl && (latch >> 6 & 1)) && !(drives_sda && (latch >> 7 & 1)));     /* nobody ever drives a wire of this bus high */
+ const bool new_scl = !drives_scl && !clock_held, new_sda = !drives_sda;
  const bool was_scl = scl, was_sda = sda_master;
  if (new_scl && !was_scl && data_held) data_held--;
  scl = new_scl; sda_master = new_sda;
@@ -235,9 +238,14 @@ static uint32_t b2l_aud_rd(volatile uint8_t *b, uint32_t off) {
  }
  memcpy(&v, (const uint8_t *)b + off, 4); return v;
 }
+static bool stranger;                   /* the iris's bus is two other pins of this bank (the camera's driver, round 152) */
 static void b2l_aud_wr(volatile uint8_t *b, uint32_t off, uint32_t v) {
  memcpy((uint8_t *)b + off, &v, 4);
- if (b == pins && off == 0x0e0) bus_edges(v);
+ if (b == pins && off == 0x0e0) {
+  bus_edges(v);
+  /* and it changes its own two in the data register: what it reads of these goes back as what they are to be */
+  if (stranger) { const uint32_t now = b2l_aud_rd(b, 0x0e4); memcpy(pins + 0x0e4, &now, 4); }
+ }
 }
 static bool have_plan; static unsigned plans;
 static const uint8_t *b2l_aud_plan(uint32_t *length) {
@@ -419,17 +427,31 @@ int main(void) {
   data_held = 0;
   assert(b2l_aud_bus_free(&bus) && !b2l_aud_write32(&bus, 0x40, 0x12345, held) && amp_get(0, 0x12345) == held);
  }
- /* held for ever: three faults, and the speakers are left alone until the next boot, as before */
+ /* held for ever: tried again every thirty seconds, and the day it is let go there is sound (round 156: it was three times, then
+  * silence until the next boot, and nobody had heard an amplifier complain) */
  boot();
  play(1000, 1000, 64); steps(2);
  clock_held = ~0u;
  for (unsigned i = 0; i < 7000; i++) { s->sound_tick = s->tick; clock_held = ~0u; steps(1); }
- assert(s->dead && s->faults == 3 && !s->amp_on && s->bus.stuck && is_up(0) && is_up(1));
+ assert(!s->dead && s->faults == 3 && !s->hurt && !s->amp_on && s->bus.stuck && is_up(0) && is_up(1));
  assert(!b2l_aud_idle(s));
  s->clean = B2L_AUD_RING_FRAMES; s->wvalid = false; s->sound_tick = 0;
  assert(!b2l_aud_idle(s));                                  /* the thread does not rest while they are up */
  clock_held = 1; steps(100);                                /* and they are put down when they can be */
- assert(s->dead && !is_up(0) && !is_up(1) && volume(0) == 0x4cf && volume(1) == 0x4cf);
+ assert(!s->dead && !is_up(0) && !is_up(1) && volume(0) == 0x4cf && volume(1) == 0x4cf);
+ steps(3000); play(1000, 1000, 64); steps(2);
+ assert(s->amp_on && s->top_on && is_up(0) && is_up(1) && s->faults == 3 && volume(0) == 0 && volume(1) == 0);
+ /* what an amplifier says of itself is another thing: three times, and it is left alone until the next boot, as before */
+ boot(); arg_top = 0; boot(); arg_top = ~0u;
+ for (unsigned i = 0; i < 3; i++) {
+  play(1000, 1000, 64); steps(2);
+  assert(s->amp_on && is_up(0) && !s->dead);
+  s->sound_tick = s->tick; *amp_reg(&amps[0], 0x10010) |= 0x80000000u; steps(10);
+  assert(!s->amp_on && s->faults == i + 1 && s->hurt == i + 1 && s->dead == (i == 2));
+  steps(3000);
+ }
+ play(1000, 1000, 64); steps(4);
+ assert(!s->amp_on && !is_up(0) && strstr(logged, "speaker-off-until-reboot"));
 
  /* ---- nothing to do until the next write ---- */
  boot();
@@ -670,6 +692,19 @@ int main(void) {
  steps(3000);
  play(1000, 1000, 64); steps(2);
  assert(is_up(0) && is_up(1) && b2l_audio_guarded() == 3 && amp_get(0, 0x04c00) == 0x32 && amp_get(0, 0x13004) == 0);
+ /* ---- round 156: the iris is told to move by a bus on two other pins of the bank, at any moment: while a program is loaded,
+  * between two sounds, while one plays. A pin that is let go reads as its wire, high, and that is what it is to drive from
+  * then on: without being told low each time it no longer pulls the wire down, and no amplifier hears anything (boots 163 to 166) ---- */
+ boot(); stranger = true;
+ while (b2l_aud_guard_pending(s)) steps(1);
+ assert(b2l_audio_guarded() == 3 && dsps[0].on && dsps[1].on && !bus.stuck);
+ for (unsigned i = 0; i < 3; i++) {
+  play(1000, -1000, 64); steps(2);
+  assert(is_up(0) && is_up(1) && !s->faults && !s->top_faults);
+  steps(400);
+  assert(!is_up(0) && !is_up(1));
+ }
+ stranger = false;
  puts("PASS");
  return 0;
 }

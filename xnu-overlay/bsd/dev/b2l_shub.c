@@ -80,6 +80,7 @@ extern uint64_t b2l_home_screen_seconds(void);
 extern int b2l_locationd_end(void);
 
 void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
+void b2l_pins_low(volatile uint32_t *bank, unsigned pin);
 void b2l_shub_init(void);
 void b2l_shub_screen(int on);
 void b2l_shub_interval(int sensor, uint32_t interval_us);
@@ -245,21 +246,43 @@ deadline(uint32_t n, uint32_t scale)
  * is asked for a bounded number of times: nobody holds it for longer than a read and a write, so a lock that cannot be
  * had is held by a processor that was stopped (a restart stops the others where they are), and waiting would hang that.
  */
-void
-b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value)
+static boolean_t
+pins_hold(void)
 {
 	boolean_t held = FALSE;
 
 	for (uint32_t tries = 0; tries < LOCK_TRIES && !held; tries++) {
 		held = lck_spin_try_lock(&pins_lock);
 	}
-	{
-		const uint32_t was = reg_get((vm_offset_t)reg, 0), want = (was & ~mask) | (value & mask);
+	return held;
+}
 
-		if (want != was) {
-			reg_put((vm_offset_t)reg, 0, want);
-		}
+/* (written even when nothing seems to change: of a pin that is an input the data register reads the wire, not the level it
+ * is going to have as an output) */
+void
+b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value)
+{
+	const boolean_t held = pins_hold();
+
+	reg_put((vm_offset_t)reg, 0, (reg_get((vm_offset_t)reg, 0) & ~mask) | (value & mask));
+	if (held) {
+		lck_spin_unlock(&pins_lock);
 	}
+}
+
+/*
+ * A wire of a bus moved by hand, pulled down: the pin's level first, then the pin an output, in one hold of the lock. The
+ * level is told every time. A bank has one data register for its eight pins: whoever changes a pin of it writes all of
+ * them as they read, and a wire that is let go reads high. Told low once, as it was, such a pin drove its wire up after
+ * that: the iris's bus, on two pins of GPH0, silenced the loudspeakers' on two others (round 156, boots 163 to 166).
+ */
+void
+b2l_pins_low(volatile uint32_t *bank, unsigned pin)
+{
+	const boolean_t held = pins_hold();
+
+	reg_put((vm_offset_t)bank, PIN_DAT, reg_get((vm_offset_t)bank, PIN_DAT) & ~(1u << pin));
+	reg_put((vm_offset_t)bank, PIN_CON, (reg_get((vm_offset_t)bank, PIN_CON) & ~(0xfu << (4 * pin))) | 1u << (4 * pin));
 	if (held) {
 		lck_spin_unlock(&pins_lock);
 	}

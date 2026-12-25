@@ -72,7 +72,7 @@ extern "C" void b2l_hid_key(int key, int down);         /* hid/B2LHID.cpp: 1 vol
 #define B2L_JACK_SETTLE_MS      60u         /* a plug going in scrapes along the contacts: three looks alike, so far apart */
 #define B2L_JACK_ASK_MS         2000u       /* the line has never spoken yet: asked instead, while the display is on */
 #define B2L_JACK_DOWN_MS        300u        /* the line down for so long, and nobody has looked: a look */
-#define B2L_JACK_VAIN_MOST      8u
+#define B2L_JACK_VAIN_MOST      8u          /* so many looks for its sake that found nothing new, and it is not believed for a minute */
 #define B2L_JACK_CHECK_MS       60000u      /* it has: a look now and then all the same */
 #define B2L_JACK_IN_MS          3000u       /* in, and nothing plays */
 #define B2L_JACK_LINGER_MS      3000u       /* the output stays on after the last player went */
@@ -86,13 +86,14 @@ struct b2l_jack {
     int mode;
     bool thread, start, armed, dead, no_sound;
     volatile bool rang;                 /* the line has fallen since the last look */
+    volatile bool looking;              /* a look has the codec's core on: what the line does meanwhile is its doing */
     volatile uint8_t *pins;
     bool line_low, line_known, line_works, line_said;
     bool in, has_mic, seen_in;          /* what iOS is told; and what the last look saw */
     unsigned alike;
     uint32_t gen;                       /* of what iOS is told */
-    uint32_t rings, looks, fails, in_vain;
-    uint64_t rang_ms;
+    uint32_t rings, looks, fails, in_vain, vain, vain_said;
+    uint64_t rang_ms, woke_ms;
     bool want, up;                      /* somebody plays; the output is on */
     uint64_t left_ms, looked_ms, in_ms;
     unsigned turn;
@@ -147,10 +148,23 @@ static bool b2l_jack_is_in(struct b2l_mic *c)
     b2l_mic_write(c, B2L_JACK_EVENT, 0x003f);
     return (b2l_mic_read(c, B2L_JACK_RAW) & 0x0010u) == 0;
 }
+/* The same, once it says the same twice: the core has only just come on. */
+static bool b2l_jack_settled(struct b2l_mic *c)
+{
+    bool in = b2l_jack_is_in(c);
+    for (unsigned i = 0; i < 6; ++i) {
+        b2l_mic_rest(c, 4);
+        const bool again = b2l_jack_is_in(c);
+        if (again == in) break;
+        in = again;
+    }
+    return in;
+}
 static void b2l_jack_wake(struct b2l_jack *j)
 {
     IOLockLock(j->lock);
     j->rang = true;
+    j->woke_ms = b2l_mic_clock();
     IOLockWakeup(j->lock, (void *)(uintptr_t)&j->rang, false);
     IOLockUnlock(j->lock);
 }
@@ -471,7 +485,7 @@ extern "C" uint32_t b2l_jack_state(uint32_t *gen)
 extern "C" void b2l_jack_line(int low)
 {
     struct b2l_jack *j = &b2l_jack;
-    if (!j->armed || j->mode == 2) return;
+    if (!j->armed || j->mode == 2 || j->looking) return;
     const bool fell = low && j->line_known && !j->line_low;
     j->line_low = low != 0;
     j->line_known = true;
@@ -494,10 +508,12 @@ extern "C" void b2l_jack_line(int low)
 static bool b2l_jack_look(struct b2l_jack *j, struct b2l_mic *c, bool *in)
 {
     const bool entered = b2l_mic_enter(c);
+    j->looking = true;
     const bool alone = !c->users, ok = b2l_codec_wake(c, B2L_CODEC_LOOK) && c->jack;
     if (ok && !j->armed && alone && j->mode != 2) j->line_works = b2l_jack_line_try(j, c);
-    if (ok) { *in = b2l_jack_is_in(c); j->seen_in = *in; j->looks++; }
+    if (ok) { *in = b2l_jack_settled(c); j->seen_in = *in; j->looks++; }
     b2l_codec_off(c, B2L_CODEC_LOOK);
+    j->looking = false;
     b2l_mic_leave(c, entered);
     return ok;
 }
@@ -650,6 +666,11 @@ static uint32_t b2l_jack_step(struct b2l_jack *j, struct b2l_mic *c)
         return B2L_JACK_STEP_MS;
     }
     /* nothing plays: a look because the line fell, because the last look saw something new, or because it is time */
+    /* Round 156: not for a line that was believed in vain time after time.  On this phone it says something at every look,
+     * because of the look: each asked for the next one, 60 ms later, in the dark too, and that was between a third and a half
+     * of a processor from the first minute on (boots 162 to 166).  Then the jack is asked, as if there were no line. */
+    if (j->vain && now - j->woke_ms >= B2L_JACK_CHECK_MS) j->vain = 0;
+    if (j->vain >= B2L_JACK_VAIN_MOST) j->rang = false;
     const bool line = j->rang;
     if (!line && !j->alike && !j->fails && now - j->looked_ms < b2l_jack_rest_ms(j)) return (uint32_t)(b2l_jack_rest_ms(j) - (now - j->looked_ms));
     if (!line && !j->alike && !j->fails && !j->in && b2l_fb_display_is_off()) { j->looked_ms = now; return b2l_jack_rest_ms(j); }
@@ -673,7 +694,17 @@ static uint32_t b2l_jack_step(struct b2l_jack *j, struct b2l_mic *c)
         return 0;
     }
     j->fails = 0;
-    if (in == j->in) { j->alike = 0; j->line_said = false; return b2l_jack_rest_ms(j); }
+    if (in == j->in) {
+        j->alike = 0;
+        j->line_said = false;
+        if (line && j->vain < B2L_JACK_VAIN_MOST && ++j->vain == B2L_JACK_VAIN_MOST) {
+            j->line_works = false;
+            if (j->vain_said++ < 2) b2l_diag_record("B2L JACK: %u looks because of the line found nothing new: it is asked instead\n", j->vain);
+        }
+        if (j->vain >= B2L_JACK_VAIN_MOST) j->rang = false;
+        return b2l_jack_rest_ms(j);
+    }
+    j->vain = 0;
     if (line && !j->line_works && j->rings && j->in_vain < B2L_JACK_VAIN_MOST) j->line_works = true;       /* the line fell, and there was something: it gets here after all */
     if (++j->alike < 3) return B2L_JACK_SETTLE_MS;
     j->alike = 0;
@@ -719,10 +750,16 @@ static void b2l_jack_thread(void *, wait_result_t)
         }
     }
 }
+/* Round 156: under whatever draws (an app's own thread is at 47).  A kernel's thread starts at 81, and a look keeps its
+ * processor for some 15 ms, the codec's wires being moved by hand: a picture of the screen's sixty was late for each. */
+#define B2L_JACK_PRIORITY       37
+extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
+extern "C" void thread_set_thread_name(thread_t, const char *);
 static bool b2l_jack_thread_start(void)
 {
     thread_t th;
-    if (kernel_thread_start(b2l_jack_thread, nullptr, &th) != KERN_SUCCESS) return false;
+    if (kernel_thread_start_priority(b2l_jack_thread, nullptr, B2L_JACK_PRIORITY, &th) != KERN_SUCCESS) return false;
+    thread_set_thread_name(th, "b2l jack");
     thread_deallocate(th);
     return true;
 }

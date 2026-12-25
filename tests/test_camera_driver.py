@@ -12,8 +12,8 @@ FLAGS = ["-std=gnu11", "-DARM64_BOARD_CONFIG_B2L=1", "-O1", "-g", "-Wall", "-Wex
 driver = (DEV / "b2l_camera.c").read_text(encoding="utf-8")
 assert "SPDX-License-Identifier: APSL-2.0" in driver[:60]
 driver = re.sub(r"^#include <.*>\n", "", driver, flags=re.M).replace('#include "mfc/', '#include "').replace('#include "camera/', '#include "')
-driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void b2l_sha256|void b2l_pins_rmw|int b2l_s2mpb02_\w+)\(.*\);.*\n", "", driver, flags=re.M)
-assert n == 6, n
+driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void b2l_sha256|void b2l_pins_rmw|void b2l_pins_low|int b2l_s2mpb02_\w+)\(.*\);.*\n", "", driver, flags=re.M)
+assert n == 7, n
 for real, made in (("\treturn *(volatile uint32_t *)(base + off);\n", "\treturn host_reg_get((uint64_t)base + off);\n"),
                    ("\t__builtin_arm_dsb(15);\n\t*(volatile uint32_t *)(base + off) = value;\n\t__builtin_arm_dsb(15);\n", "\thost_reg_put((uint64_t)base + off, value);\n")):
     assert driver.count(real) == 1, real
@@ -108,6 +108,8 @@ MUTANTS = [
     ("a frame reckoned by a pointer that has been round", "round", "const bool lately = now < cam.ended_at + 3 * frame,", "const bool lately = true,"),
     ("one time for two frames", "fast-beat", "cam.ended_at = b2l_cam_beat(cam.ended_at, now, frame);", "cam.ended_at += now > cam.ended_at ? (now - cam.ended_at) / frame * frame : 0;"),
     ("nothing said of what a dead sensor lives on", "absent", "\t\texplain_power(\"did not start\");\n", ""),
+    ("a wire's level told once and for all", "whole", "\t\tb2l_pins_low((volatile uint32_t *)(w->block + w->bank[line]), w->pin[line]);\n",
+     "\t\tb2l_pins_rmw((volatile uint32_t *)(w->block + w->bank[line] + PIN_CON), 0xfu << (4 * w->pin[line]), 1u << (4 * w->pin[line]));\n"),
     ("the iris's processor let go into its loader", "whole", "\tb2l_pins_rmw((volatile uint32_t *)(boot + PIN_CON), 0xf, 1);\n", ""),
     ("the iris told before it is ready", "iris-test", "tries < 10 && *status != 1 && !halting", "tries < 1 && *status != 1 && !halting"),
     ("the iris's supplies left on", "whole", "\tiris_down();\n\t(void)hard_bus(false);\n", "\t(void)hard_bus(false);\n"),

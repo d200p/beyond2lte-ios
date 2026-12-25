@@ -315,18 +315,44 @@ static void bus_moves(struct bus *b)
 	}
 }
 static unsigned pins_touched;
+/* what a bank's data register reads: of an output its level, of an input its wire */
+static uint32_t reads_as(const struct bank *b)
+{
+	uint32_t v = b->dat;
+	for (unsigned i = 0; i < BUSES; i++) for (unsigned which = 0; which < 2; which++) {
+		const struct bus *u = &buses[i]; const unsigned pin = which ? u->sda : u->scl;
+		if ((which ? u->sda_bank : u->scl_bank) == b->at && (b->con >> (4 * pin) & 15) != 1) v = (v & ~(1u << pin)) | (uint32_t)line(u, which, which && u->pulls) << pin;
+	}
+	return v;
+}
+static void pins_changed(struct bank *b);
 static void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value)
 {
 	pins_touched++;
 	const uint64_t at = (uint64_t)(uintptr_t)reg; struct bank *b = bank_at(at & ~0x1full);
 	CHECK(b != NULL && ((at & 0x1f) == 0 || (at & 0x1f) == 4) && (value & ~mask) == 0, "pins %llx: %x of %x", (unsigned long long)at, value, mask);
 	if (!b) return;
-	if ((at & 0x1f) == 0) b->con = (b->con & ~mask) | value; else b->dat = (b->dat & ~mask) | value;
+	if ((at & 0x1f) == 0) b->con = (b->con & ~mask) | value; else b->dat = (reads_as(b) & ~mask) | value;
+	pins_changed(b);
+}
+static void b2l_pins_low(volatile uint32_t *bank, unsigned pin)
+{
+	pins_touched++;
+	struct bank *b = bank_at((uint64_t)(uintptr_t)bank);
+	CHECK(b != NULL && pin < 8, "pin %u of %llx pulled down", pin, (unsigned long long)(uintptr_t)bank);
+	if (!b) return;
+	b->dat = reads_as(b) & ~(1u << pin); b->con = (b->con & ~(15u << (4 * pin))) | 1u << (4 * pin);
+	pins_changed(b);
+}
+static void pins_changed(struct bank *b)
+{
 	passes(100); supplies_first();
 	{ const bool out = out_high(PERIC0 + 0x80, 6), fed = rail_is(B2L_CAM_RAIL_IRIS_MOTOR) && rail_is(B2L_CAM_RAIL_IRIS_CORE);
 	  if (out && !iris.out) { CHECK(fed && con_of(CMGP + 0x3a0, 0) == 1 && !(bank_at(CMGP + 0x3a0)->dat & 1), "the iris's processor let go without its supplies, or into its loader"); iris.since = now; iris.busy_until = 0; }
 	  iris.out = out && fed; }
 	for (unsigned i = 0; i < BUSES; i++) if (buses[i].scl_bank == b->at || buses[i].sda_bank == b->at) bus_moves(&buses[i]);
+	/* round 156: the amplifiers' driver, on two other pins of the iris's bank, at any moment: it writes back what these read */
+	if (b->at == PERIC1 + 0xe0) b->dat = reads_as(b);
 	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) {
 		struct sensor *x = &sensors[i]; const struct b2l_cam_sensor *s = x->s;
 		if (b->at == (s->reset_block ? PERIC1 : PERIC0) + s->reset_bank && !out_high(b->at, s->reset_pin)) {

@@ -137,6 +137,19 @@ int main(void) {
  boot_as('D'); arg_jack = 2; jack_allowed = true; prepared(); assert(b2l_jack_prepare() && !b2l_jack_open()); pass(500000); change(1); pass(3500000); assert(state() == 1 && !said("tried:"));
  boot_as('D'); arg_jack = 0; prepared(); assert(!b2l_jack_prepare() && b2l_jack_open() == ENXIO && b2l_phones_open() == ENXIO && state() == 0);
 
+ /* ---- round 156: a codec whose line is down whenever its core is on, for any look at it; or that says something else at first
+  * than when it is let sleep. Each look asked for the next, 60 ms later, in the dark too: a third of a processor, all day
+  * (boots 162 to 166). Now a few, and then it is asked now and then, and what is plugged in is found all the same ---- */
+ for (int how = 0; how < 5; how++) {
+  jack_boot(0); no_line = how < 2; line_wakes = how == 0 || how == 4; raw_late = how == 1 ? 40000 : how == 2 ? 9500 : how == 3 ? 16000 : how == 4 ? 12000 : 0;
+  pass(500000); assert(state() == 0);
+  { const unsigned l = b2l_jack.looks; pass(60000000); printf("%s%u", how ? ", " : "; looks in a minute with a line that lies: ", b2l_jack.looks - l); assert(b2l_jack.looks - l <= 31 + 10); }
+  display_off = 1; pass(3000000); { const unsigned l = b2l_jack.looks; pass(300000000); printf(" (%u in five dark ones)", b2l_jack.looks - l); assert(b2l_jack.looks - l <= 6); } display_off = 0;
+  assert(state() == 0 && !b2l_jack.dead);
+  change(1); pass(3500000); assert(state() == 1); change(0); pass(4500000); assert(state() == 0);
+ }
+ raw_late = 0; line_wakes = no_line = false;
+
  /* ---- the microphone's supply does not come: headphones, and they play ---- */
  jack_boot(0); pass(300000); no_bias = true; change(2); pass(2500000); assert(state() == 1); assert(!b2l_phones_open()); written_f = 0; pass(400000); plays(30); pass(100000); assert(heard_out(0) > 25 * 512);
 
