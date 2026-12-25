@@ -353,6 +353,11 @@ gnss_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 	if (error == 0) {
 		error = gnss_request((uint16_t)n, &given);
 	}
+	if (error != 0) {
+		/* Nothing was taken: said so, or write() turns the "not yet" (EAGAIN) into success, because the bytes were read
+		 * (bsd/kern/sys_generic.c). In boot 162 the program then waited for an outcome that nobody was to give. */
+		uio_setresid(uio, n);
+	}
 	if (!given) {
 		lck_mtx_lock(&gnss_lock);
 		gnss_busy = false;

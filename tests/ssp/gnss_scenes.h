@@ -38,8 +38,10 @@ static int put(const void *p, unsigned n)
 {
 	struct uio u = { (char *)(uintptr_t)p, n };
 	uio_out = true;
-	const int e = ((rw_fn *)gnss_device->d_write)(0, &u, 0);
+	const long long had = u.left;
+	int e = ((rw_fn *)gnss_device->d_write)(0, &u, 0);
 	uio_out = false;
+	if (e == EWOULDBLOCK && u.left != had) e = 0;   /* as XNU's write() does: bytes went, so it is success */
 	return e;
 }
 static int call(uint16_t id, const void *d, unsigned n)

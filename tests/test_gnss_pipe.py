@@ -86,7 +86,7 @@ def made_up_hub():
     hub = once(hub, '\tsnprintf(node, sizeof(node), "%s", fmt);\n', '\tif (gnss_device) { CHECK(strcmp(fmt, "hakios-gnss") == 0, "the second device"); return node; }\n\tsnprintf(node, sizeof(node), "%s", fmt);\n')
     hub = once(hub, '(void)what; (void)ts; CHECK(', '(void)what; if (ts) { CHECK(((struct timespec *)ts)->tv_nsec == 100000000, "the wait"); return EWOULDBLOCK; } CHECK(')
     hub = once(hub, "memcpy(u->to, from, (size_t)n); u->left -= n; return 0; }", "if (uio_out) memcpy((void *)(uintptr_t)from, u->to, (size_t)n); else memcpy(u->to, from, (size_t)n); u->to += n; u->left -= n; return 0; }")
-    hub = once(hub, "static long long uio_resid(", "static bool uio_out;\nstatic long long uio_resid(")
+    hub = once(hub, "static long long uio_resid(", "static bool uio_out;\nstatic void uio_setresid(struct uio *u, long long n) { u->left = n; }\nstatic long long uio_resid(")
     hub = once(hub, "static uint64_t uses_then;\nstatic void steps(void)\n{\n\tif (thread_body == NULL) return;\n",
                '#define AFTER_(ms) do { next_step = now + (uint64_t)(ms) * 1000000; return; } while (0)\n#include "gnss_scenes_program.h"\n'
                "static uint64_t uses_then;\nstatic void steps(void)\n{\n\tif (thread_body == NULL) return;\n\tif (gnss_scene()) { gnss_steps(); return; }\n")
@@ -114,6 +114,7 @@ def made_up_hub():
 SCENES = ["gnss", "gnss-falls", "gnss-empty", "gnss-damaged", "gnss-none", "whole", "exception"]
 MUTANTS = [
     ("any program opens it", "gnss", "\tif (strcmp(name, GNSS_PROGRAM) != 0) {\n", "\tif (false) {\n"),
+    ("a \"not yet\" that looks like success", "gnss", "\t\tuio_setresid(uio, n);\n", ""),
     ("two openers", "gnss", "\t} else if (gnss_is_open) {\n", "\t} else if (false) {\n"),
     ("asked before the hub has settled", "gnss", "gnss_live_at == 0 || now < gnss_live_at + B2L_GNSS_SETTLE_MS", "gnss_live_at == 0"),
     ("a call the hub falls over", "gnss", "\t\tdefault:\n\t\t\tsay(\"the satellites: a call", "\t\tdefault:\n\t\t\tbreak;\n\t\t\tsay(\"the satellites: a call"),
