@@ -44,10 +44,15 @@ struct hakios_camera_frame {
 	uint32_t        focus;          /* the lens's position as last set, 0 (the furthest) to 1023: HAKIOS_CAMERA_NO_FOCUS where it
 	                                 * has no motor (or it does not answer) */
 	uint32_t        lenses;         /* S10 port, round 144: the sensors that can be asked for now, bit n for sensor n; 0: not said */
-	uint32_t        reserved[4];
+	uint32_t        aperture;       /* S10 port, round 152: the iris it was taken with, in tenths (15: f/1.5; 24: f/2.4); 0: there is one
+	                                 * aperture; HAKIOS_CAMERA_APERTURE_MOVES: neither, or not yet the exposure that goes with it */
+	uint32_t        focus_far;      /* S10 port, round 152: where the lens stands for what is far, and for the nearest it can be */
+	uint32_t        focus_near;     /* focused on, by its maker's measurement (both 0: not known) */
+	uint32_t        reserved[1];
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
+#define HAKIOS_CAMERA_APERTURE_MOVES 0xffffu
 #define HAKIOS_CAMERA_SENSOR_ULTRA 3u   /* the ultra-wide's (S10 port) */
 #define HAKIOS_CAMERA_SENSOR_TELE 4u    /* the telephoto camera's number in `sensor' and HAKIOS_CAMERA_SENSOR */
 
@@ -62,6 +67,7 @@ enum {
 	                                 * HAKIOS_CAMERA_NO_FOCUS: the kernel's own search by contrast, at once, on a window:
 	                                 * with b not 0 its middle is c across and d down, in 1024ths of the picture as read
 	                                 * (a tap); with b 0, the picture's middle */
+	HAKIOS_CAMERA_APERTURE = 5,    /* S10 port: the iris to a (15, 24), and the exposure that goes with it: b lines, c gain (0: as it is) */
 };
 
 struct hakios_camera_command {

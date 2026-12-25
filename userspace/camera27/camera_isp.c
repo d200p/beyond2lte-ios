@@ -37,39 +37,162 @@ isp_init(struct isp *isp)
 		v = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055;
 		isp->srgb[i] = (float)(v * 255);
 		isp->gamma[i] = (uint8_t)(v * 255 + 0.5);
+		isp->curve[i] = (float)(v * 255);
 	}
-	isp->lift = 1;
+	isp->curve[4096] = 255;
+	for (int i = 0; i < 1024; i++) {        /* (a level's logarithm; what is black is not without an end) */
+		isp->logs[i] = logf((i >= WHITE ? 1 : (float)i / WHITE) + 0.002f);
+	}
+	for (int y = 0; y < LSC_H; y++) {
+		for (int x = 0; x < LSC_W; x++) {
+			isp->local[y][x] = 1;
+		}
+	}
+	isp->corner[0] = 0.4f;
 	isp->detail = 1.2f;
 }
 
 /*
- * The tone curve: sRGB's, with two things a plain one has not.
+ * The tone: what makes a picture out of the sensor's levels.
  *
- * Where something bright is in the picture the exposure is held back so that it does not turn white (isp_ae()), and all the rest
- * comes out dark: the darks and the middle are raised by as much as was held back, the lights drawn together, white stays white
- * (v L / (1 + (L - 1) v)). And a little more contrast around the middle, as a print has: a straight curve looks flat.
- * A little of the way at a time, so that it is not seen to happen.
+ * Out of doors the sky is many times as bright as the ground, and the exposure is held back so that it does not turn white
+ * (isp_ae()). With sRGB's curve alone all the rest is then dark: the photographs of boot 162 had 40 to 80 of 255 in the
+ * mean, and raising the darks by as much as AE had held back, as it was done until then, was not nearly enough. So the scene
+ * itself says how much:
+ *
+ *  - its key is the mean of its levels' logarithms, the middle counting for more; a picture looks well lit with a key of about a
+ *    seventh of white. What is brighter than a middle grey counts as one: a sky over half of the picture does not make the
+ *    ground under it any brighter. The levels are raised to the power that brings the key there: the darks by a lot, the lights drawn together,
+ *    white stays white. No level by more than `most', less in the dark, where it would be the noise that is raised;
+ *  - some of it is the place's own (local): where it is dark around, up to two and a half times as much, so that the sky keeps its clouds and the
+ *    ground is not flat. It is laid over the lens shading's grid, coarse and smooth: no edge is seen;
+ *  - what hardly anything is darker than is black: haze and the lens's own stray light would be raised too;
+ *  - more contrast around the middle, as a print has, and the more the levels were drawn together. The colours, which that
+ *    makes paler, are made up for in the colour matrix (isp_general()).
+ *
+ * At night a picture is to look like night: the key is lower. The slider's more or less light is in the levels already, and the
+ * key wanted goes with it. Locked with the exposure. A little of the way at a time, so that it is not seen to happen.
  */
-#define TONE_CONTRAST   0.2f
-void
-isp_tone(struct isp *isp)
+#define TONE_KEY        0.145f
+#define TONE_KEY_NIGHT  0.09f
+#define TONE_LOCAL      0.4f
+#define TONE_POWER      0.5f
+#define TONE_BLACK      0.012f
+/*
+ * The table, for a white of `range' times the sensor's. Up to TONE_BEND of white the picture is what it is with a range of 1; from
+ * there on everything up to `range' is drawn into what is left, evenly at first and by less and less.
+ */
+#define TONE_BEND       0.35f
+static void
+tone_curve(struct isp *isp, const struct isp_toned *now, float range)
 {
-	float want = isp->held > 0 ? (float)(1 / isp->held) : 1, lift;
+	const float least = 1 / (now->most * now->most * now->most), bend = 3 * (1 - now->power), one = cbrtf(least + 1);
+	const float contrast = 0.2f + 0.36f * (1 - now->power), white = range * one / cbrtf(least + powf(range, bend));
+	const float slope = (white - TONE_BEND) / (1 - TONE_BEND);
 
-	want = want < 1 ? 1 : want > 1.8f ? 1.8f : want;
-	isp->lift += (want - isp->lift) * (isp->toned > 0 ? 0.1f : 1);
-	lift = isp->lift;
-	if (isp->toned > 0 && lift - isp->toned < 0.01f && isp->toned - lift < 0.01f) {
-		return;
-	}
-	isp->toned = lift;
-	for (int i = 0; i < 4096; i++) {
-		const float v = i >= LUT_WHITE ? 1 : (float)i / LUT_WHITE, at = v * lift / (1 + (lift - 1) * v) * LUT_WHITE;
+	for (int i = 0; i <= 4096; i++) {
+		const float of = i >= LUT_WHITE ? range : (float)i / LUT_WHITE * range, v = of > now->black ? (of - now->black) * range / (range - now->black) : 0;
+		float at = v * one / cbrtf(least + powf(v > 1e-6f ? v : 1e-6f, bend));
+
+		if (range > 1 && at > TONE_BEND) {
+			const float t = (at - TONE_BEND) / (white - TONE_BEND);
+
+			at = TONE_BEND + (1 - TONE_BEND) * t * slope / (1 + (slope - 1) * t);
+		}
+		at *= LUT_WHITE;
 		const int n = at >= LUT_WHITE ? LUT_WHITE - 1 : (int)at;
 		const float t = (isp->srgb[n] + (isp->srgb[n + 1] - isp->srgb[n]) * (at - n)) / 255;
 
-		isp->gamma[i] = (uint8_t)((t + TONE_CONTRAST * (t * t * (3 - 2 * t) - t)) * 255 + 0.5f);
+		isp->curve[i] = (t + contrast * (t * t * (3 - 2 * t) - t)) * 255;
+		isp->curve[i] = isp->curve[i] > 255 ? 255 : isp->curve[i];
+		if (i < 4096) {
+			isp->gamma[i] = (uint8_t)(isp->curve[i] + 0.5f);
+		}
 	}
+}
+
+void
+isp_tone(struct isp *isp, const struct isp_stats *s, float gain, float lux)
+{
+	const bool first = !(isp->toned.power > 0);
+	const float share = first ? 1 : 0.12f, night = lux <= 300 ? 0 : lux >= 420 ? 1 : (lux - 300) / 120;
+	const float bias = isp->bias > 0 ? isp->bias : 1;
+	struct isp_toned want;
+	float place[LSC_H][LSC_W], sorted[LSC_H * LSC_W], all = 0, weights = 0, high, key, target;
+
+	want.most = gain <= 2 ? 4.2f : gain >= 16 ? 2.2f : 4.2f - 2 * log2f(gain / 2) / 3;
+	want.black = s->low * 0.8f > TONE_BLACK ? TONE_BLACK : s->low * 0.8f;
+	/* the places: smoothed with their neighbours, and against the brightest tenth of them */
+	for (int y = 0; y < LSC_H; y++) {
+		for (int x = 0; x < LSC_W; x++) {
+			float sum = 0, n = 0;
+
+			for (int v = -1; v <= 1; v++) {
+				for (int h = -1; h <= 1; h++) {
+					if (y + v >= 0 && y + v < LSC_H && x + h >= 0 && x + h < LSC_W) {
+						const float w = (v == 0 ? 2.0f : 1) * (h == 0 ? 2 : 1);
+
+						sum += w * s->around[y + v][x + h];
+						n += w;
+					}
+				}
+			}
+			place[y][x] = sum / n;
+			int at = y * LSC_W + x;
+
+			for (; at > 0 && sorted[at - 1] > place[y][x]; at--) {
+				sorted[at] = sorted[at - 1];
+			}
+			sorted[at] = place[y][x];
+		}
+	}
+	high = sorted[LSC_H * LSC_W * 9 / 10];
+	const float room = logf(1 + (want.most - 1) / 2.133f);
+
+	for (int y = 0; y < LSC_H; y++) {
+		for (int x = 0; x < LSC_W; x++) {
+			const float dx = (x - (LSC_W - 1) / 2.0f) / ((LSC_W - 1) / 2.0f), dy = (y - (LSC_H - 1) / 2.0f) / ((LSC_H - 1) / 2.0f);
+			const float w = 1 / (1 + 1.5f * (dx * dx * 0.64f + dy * dy * 0.36f));
+			float more = (high - place[y][x]) * TONE_LOCAL;
+
+			more = more < 0 ? 0 : more > room ? room : more;
+			all += w * more;
+			weights += w;
+			isp->local[y][x] += (expf(more) - isp->local[y][x]) * (first ? 1 : 0.08f);
+		}
+	}
+	key = s->key + all / weights;
+	if (s->spot_cells >= 16) {
+		key = 0.25f * key + 0.75f * s->spot_key;        /* (what was tapped is what is to look right) */
+	}
+	key = (expf(key) - want.black) / (1 - want.black);
+	target = (TONE_KEY + (TONE_KEY_NIGHT - TONE_KEY) * night) * bias;
+	target = target > 0.45f ? 0.45f : target;
+	want.power = key > 0.0005f ? (key < target ? logf(target) / logf(key) : 1) : TONE_POWER;
+	want.power = want.power < TONE_POWER ? TONE_POWER : want.power;
+	if (first || !isp->ae_locked) {
+		isp->tone.power += (want.power - isp->tone.power) * share;
+		isp->tone.most += (want.most - isp->tone.most) * share;
+		isp->tone.black += (want.black - isp->tone.black) * share;
+	}
+	const struct isp_toned now = isp->tone;
+
+	if (!first && fabsf(now.power - isp->toned.power) < 0.004f && fabsf(now.most - isp->toned.most) < 0.05f &&
+	    fabsf(now.black - isp->toned.black) < 0.0003f) {
+		return;
+	}
+	isp->toned = now;
+	tone_curve(isp, &now, 1);
+}
+
+/* a photograph's: with more above the sensor's white, its own frames' tone and the rest rolled off */
+void
+isp_tone_range(struct isp *isp, float range)
+{
+	const struct isp_toned plain = { 1, 1, 0 };     /* (before the first isp_tone()) */
+
+	isp->range = range;
+	tone_curve(isp, isp->tone.power > 0 ? &isp->tone : &plain, range);
 }
 
 /*
@@ -80,9 +203,11 @@ isp_tone(struct isp *isp)
  * The matrix is the one that turns the colours of a phone's sensor of these years, in daylight, into sRGB's; between two such
  * sensors it differs by less than either does from none. (Round 149: the S10's four have their own, isp_own_tuning(): the
  * wide one's red wants 0.9 of green taken off it where the typical one takes 0.27, and everything still looked washed out.)
- * It makes the noise larger, so in the dark there is less of it. The
- * corners get 1.4 times the middle, about half of what such a lens loses there: too little rather than too much, which would
- * show as a bright frame. Greys stay grey in both.
+ * It makes the noise larger, so in the dark there is less of it. Where the tone draws the levels together (isp_tone()) the
+ * colours go with them, and are made as much stronger here. Greys stay grey in all of it.
+ *
+ * The corners get what the lens loses there (isp->corner, isp_own_tuning()), or 1.4 times the middle where that is not known:
+ * too little rather than too much, which would show as a bright frame.
  */
 static float lamplight(float cct);
 void
@@ -92,11 +217,24 @@ isp_general(struct isp *isp, float gain)
 	const float some = gain <= 4 ? 1 : gain >= 16 ? 0.5f : 1 - 0.5f * (gain - 4) / 12;
 	const bool own = isp->tuning != NULL && isp->tuning->own;
 	const float lamp = own ? lamplight(isp_cct(isp)) : 0;
+	/* (a smaller aperture is less cut off by the lens's own rim: by how much is not measured yet) */
+	const float closed = isp->iris && isp->aperture == 24 ? 0.7f : 1;
 
 	for (int i = 0; i < 9; i++) {
 		const float m = own ? (1 - lamp) * isp->tuning->to_srgb[0][i] + lamp * isp->tuning->to_srgb[1][i] : typical[i];
 
 		isp->ccm[i / 3][i % 3] = (i % 4 == 0 ? 1 - some : 0) + some * m;
+	}
+	const float strong = isp->tone.power > 0 ? 1 + 0.4f * (1 / isp->tone.power - 1) * some : 1;
+
+	if (strong > 1.001f) {
+		for (int j = 0; j < 3; j++) {
+			const float bright = 0.2126f * isp->ccm[0][j] + 0.7152f * isp->ccm[1][j] + 0.0722f * isp->ccm[2][j];
+
+			for (int c = 0; c < 3; c++) {
+				isp->ccm[c][j] = bright + strong * (isp->ccm[c][j] - bright);
+			}
+		}
 	}
 	if (isp->lsc.on) {
 		return;
@@ -108,7 +246,7 @@ isp_general(struct isp *isp, float gain)
 			const float r2 = dx * dx * 0.64f + dy * dy * 0.36f;
 
 			for (int c = 0; c < 3; c++) {
-				isp->lsc.gain[c][y][x] = 1 + 0.4f * r2;
+				isp->lsc.gain[c][y][x] = 1 + closed * (isp->corner[0] * r2 + isp->corner[1] * r2 * r2);
 			}
 		}
 	}
@@ -157,9 +295,10 @@ cell_clamped(const uint8_t *top, const struct hakios_camera_frame *f, uint32_t c
 }
 
 float
-isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
+isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, uint32_t block, float *level)
 {
-	enum { BLOCK = 4, MAX_BLOCKS = 512 };
+	enum { MAX_BLOCKS = 512 };
+	const uint32_t BLOCK = block;
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	uint32_t cx0 = (uint32_t)(x0 * cells_w), cx1 = (uint32_t)(x1 * cells_w), cy0 = (uint32_t)(y0 * cells_h),
 	    cy1 = (uint32_t)(y1 * cells_h);
@@ -174,7 +313,7 @@ isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0,
 	blocks_w = cx1 > cx0 ? (cx1 - cx0) / BLOCK : 0;
 	blocks_w = blocks_w > MAX_BLOCKS ? MAX_BLOCKS : blocks_w;
 	/*
-	 * Green's mean over blocks of 4x4 cells, and the squares of the steps between neighbouring
+	 * Green's mean over blocks of 2x2 cells, in the dark of 4x4, and the squares of the steps between neighbouring
 	 * blocks: a cell's own noise is a quarter of itself in a block's mean, and the picture's edges are
 	 * not -- in the dark, at 32x and more, the steps from cell to cell were the noise's alone and the
 	 * focus went wherever it liked.
@@ -224,7 +363,11 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	float shade[3][LSC_W + 1];
 	int r, b;
 	uint32_t from_x = 0, from_y = 0, to_x = 0, to_y = 0;    /* AE's window in cells, when it is a small one */
-	double spot = 0;
+	double spot = 0, key = 0, weights = 0, spot_key = 0;
+	const float bright = isp != NULL ? isp->logs[WHITE / 5] : 0;    /* (the middle grey: see isp_tone()) */
+	const float near_x = isp != NULL && isp->zoom > 1 ? 1 / isp->zoom : 1;
+	uint32_t shown = 0;
+	uint32_t dark[17] = { 0 }, places[LSC_H][LSC_W] = { { 0 } };
 	const float per_cell = cells_w > 1 ? (float)(LSC_W - 1) / (float)(cells_w - 1) : 0;
 
 	memset(s, 0, sizeof(*s));
@@ -237,6 +380,8 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	}
 	for (uint32_t cy = 0; cy < cells_h; cy += 4) {
 		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+		const float down = (cells_h > 1 ? (float)cy / (float)(cells_h - 1) : 0) * (LSC_H - 1), dy = down * (2.0f / (LSC_H - 1)) - 1;
+		const float dy2 = dy * dy * 0.36f;
 
 		if (lens) {             /* the lens's gains at this row, for each of its columns (lsc_at()'s sums, half of them done here) */
 			const float gy = (cells_h > 1 ? (float)cy / (cells_h - 1) : 0) * (LSC_H - 1);
@@ -258,9 +403,16 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 				top_v = v[i] > top_v ? v[i] : top_v;
 			}
 			g /= 2;
-			sum[0] += v[r];
-			sum[1] += g;
-			sum[2] += v[b];
+			/* zoomed, the light is measured where the picture is (the white balance has the whole frame: the same light) */
+			const float across = (float)cx * per_cell * (2.0f / (LSC_W - 1)) - 1;
+			const bool in = near_x >= 1 || (across > -near_x && across < near_x && dy > -near_x && dy < near_x);
+
+			if (in) {
+				sum[0] += v[r];
+				sum[1] += g;
+				sum[2] += v[b];
+				shown++;
+			}
 			if (cx >= from_x && cx < to_x && cy >= from_y && cy < to_y) {
 				spot += g;
 				s->spot_cells++;
@@ -325,21 +477,50 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 					}
 				}
 			}
-			s->hist[g < 0 ? 0 : g >> 4 > 63 ? 63 : g >> 4]++;
+			s->hist[g < 0 ? 0 : g >> 4 > 63 ? 63 : g >> 4] += in;
 			s->cells++;
+			if (isp != NULL) {
+				/* for the tone: green's level as the picture will have it, by its logarithm */
+				const float gx = (float)cx * per_cell, dx = gx * (2.0f / (LSC_W - 1)) - 1;
+				const int x0 = (int)gx;
+				const float seen = (float)(g < 0 ? 0 : g) * (lens ? shade[1][x0] + (shade[1][x0 + 1] - shade[1][x0]) * (gx - (float)x0) : 1);
+				const int level = seen >= WHITE ? WHITE : (int)(seen + 0.5f), px = (int)(gx + 0.5f), py = (int)(down + 0.5f);
+				const float l = isp->logs[level], w = 1 / (1 + 1.5f * (dx * dx * 0.64f + dy2));
+
+				key += in ? w * (l < bright ? l : bright) : 0;
+				weights += in ? w : 0;
+				dark[level < 16 ? level : 16] += in;
+				s->around[py][px] += l;
+				places[py][px]++;
+				spot_key += cx >= from_x && cx < to_x && cy >= from_y && cy < to_y ? l : 0;
+			}
 		}
 	}
 	for (int c = 0; c < 3; c++) {
-		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
+		s->mean[c] = shown ? sum[c] / shown : 0;
 	}
 	s->spot = s->spot_cells ? spot / s->spot_cells : 0;
+	s->key = weights > 0 ? (float)(key / weights) : 0;
+	s->spot_key = s->spot_cells ? (float)(spot_key / s->spot_cells) : 0;
+	for (int y = 0; y < LSC_H; y++) {
+		for (int x = 0; x < LSC_W; x++) {
+			s->around[y][x] = places[y][x] ? s->around[y][x] / (float)places[y][x] : s->key;
+		}
+	}
+	for (uint32_t i = 0, below = 0; i < 17; i++) {
+		below += dark[i];
+		s->low = (float)i / WHITE;
+		if (below * 150 >= shown) {
+			break;
+		}
+	}
 	for (int c = 0; c < 2; c++) {
 		s->grey[c] = s->grey_cells ? grey[c] / s->grey_cells : 0;
 		s->neutral[c] = s->neutral_cells ? neutral[c] / s->neutral_cells : 0;
 	}
 	for (int i = 63, above = 0; i >= 0; i--) {
 		above += s->hist[i];
-		if (above * 100 >= (int)s->cells) {
+		if (above * 100 >= (int)shown) {
 			s->bright = i * 16 + 8;
 			break;
 		}
@@ -468,6 +649,42 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 
 	isp->ae_stable = isp->ae_stable || kept;        /* (a little out: put right without a word) */
 	return set;
+}
+
+/*
+ * f/2.4 where there is light enough for it: the corners lose less, more of the depth is sharp, and the lens draws finer. f/1.5
+ * lets in 2.56 times the light. Closed when at f/2.4 the least gain would still do with a hundredth of a second, which a hand
+ * holds still; open again when that would have become a thirtieth. Between the two is more than the step itself, and seconds lie
+ * between two moves: for a tenth of one the pictures stand still. Not while the exposure is locked, nor while it is on its way.
+ */
+#define IRIS_STEP       2.56
+#define IRIS_CLOSE_NS   10e6
+#define IRIS_OPEN_NS    30e6
+#define IRIS_REST       90
+bool
+isp_iris(struct isp *isp, const struct hakios_camera_frame *f, struct hakios_camera_command *c)
+{
+	const double light = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ns = light * f->line_ns;
+	uint32_t to = 0;
+
+	isp->iris_rest = isp->iris_rest > 0 ? isp->iris_rest - 1 : 0;
+	if (!isp->ae_stable || isp->ae_locked || isp->iris_rest > 0) {
+		return false;
+	}
+	if (f->aperture == 15 && ns * IRIS_STEP <= IRIS_CLOSE_NS) {
+		to = 24;
+	} else if (f->aperture == 24 && ns >= IRIS_OPEN_NS) {
+		to = 15;
+	}
+	if (to == 0 || !ae_set(isp, f, to == 24 ? light * IRIS_STEP : light / IRIS_STEP, c)) {
+		return false;
+	}
+	c->c = c->b;
+	c->b = c->a;
+	c->a = to;
+	c->command = HAKIOS_CAMERA_APERTURE;
+	isp->iris_rest = IRIS_REST;
+	return true;
 }
 
 /*
@@ -708,7 +925,7 @@ pipe_init(const struct isp *isp, struct pipe *p)
 	 */
 	p->identity = true;
 	for (int j = 0; j < 3; j++) {
-		p->wb[j] = isp->wb[j] * isp->digital * (LUT_WHITE / (float)WHITE);
+		p->wb[j] = isp->wb[j] * isp->digital * (LUT_WHITE / (float)WHITE) / (isp->range > 1 ? isp->range : 1);
 		least = isp->wb[j] < least ? isp->wb[j] : least;
 	}
 	p->clip = WHITE * least * isp->digital * (LUT_WHITE / (float)WHITE);
@@ -762,7 +979,10 @@ lsc_at(const struct isp *isp, float u, float v, float g[3])
 	for (int c = 0; c < 3; c++) {
 		const float (*t)[LSC_W] = isp->lsc.gain[c];
 
-		g[c] = (t[y][x] * (1 - fx) + t[y][x + 1] * fx) * (1 - fy) + (t[y + 1][x] * (1 - fx) + t[y + 1][x + 1] * fx) * fy;
+		const float (*o)[LSC_W] = isp->local;
+
+		g[c] = (t[y][x] * o[y][x] * (1 - fx) + t[y][x + 1] * o[y][x + 1] * fx) * (1 - fy) +
+		    (t[y + 1][x] * o[y + 1][x] * (1 - fx) + t[y + 1][x + 1] * o[y + 1][x + 1] * fx) * fy;
 	}
 }
 
@@ -1474,7 +1694,8 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 				float node[LSC_W], *restrict g = lens + c * ncols;
 
 				for (int i = 0; i < LSC_W; i++) {
-					node[i] = isp->lsc.gain[c][row][i] * (1 - t) + isp->lsc.gain[c][row + 1][i] * t;
+					node[i] = isp->lsc.gain[c][row][i] * isp->local[row][i] * (1 - t) +
+					    isp->lsc.gain[c][row + 1][i] * isp->local[row + 1][i] * t;
 				}
 				for (uint32_t i = 0; i < ncols; i++) {
 					g[i] = node[lens_x[i]] + (node[lens_x[i] + 1] - node[lens_x[i]]) * lens_t[i];
@@ -1667,6 +1888,74 @@ unpack_line(const struct hakios_camera_frame *f, const uint8_t *raw, int y, int 
 #include "camera_merge.h"
 #include "camera_still.h"
 
+/*
+ * What a photograph's white has to be: the sites as the picture will have them, the lens's shading and the place's own gain in; the
+ * level that one in 200 is above. In the corners a frame well below the sensor's white is above it once the shading is put
+ * right, and with a darker frame in it the sky is.
+ */
+float
+isp_range(const struct isp *isp, const struct isp_merged *m)
+{
+	enum { STEP = 32, BINS = 256 };
+	const float least = isp->wb[0] < isp->wb[2] ? (isp->wb[0] < 1 ? isp->wb[0] : 1) : isp->wb[2] < 1 ? isp->wb[2] : 1;
+	uint32_t bins[BINS] = { 0 }, all = 0, above = 0;
+
+	for (int y = STEP / 2; y + 1 < m->height; y += STEP) {
+		for (int x = STEP / 2; x + 1 < m->width; x += STEP) {
+			const float *up = m->mosaic + (size_t)y * m->width + x, *down = up + m->width;
+			float gains[3] = { 1, 1, 1 }, v = up[0] > up[1] ? up[0] : up[1];
+
+			v = down[0] > v ? down[0] : v;
+			v = down[1] > v ? down[1] : v;
+			if (isp->lsc.on) {
+				lsc_at(isp, (float)x / m->width, (float)y / m->height, gains);
+			}
+			/* (green's: the brightest of the four in nearly every light, and white is where the least-gained colour is) */
+			v = v * gains[1] / (WHITE * least) * (BINS / 8);
+			bins[v < 0 ? 0 : v >= BINS ? BINS - 1 : (int)v]++;
+			all++;
+		}
+	}
+	for (int i = BINS; i-- > 0;) {
+		above += bins[i];
+		if (above * 200 > all) {
+			const float range = (float)(i + 1) / (BINS / 8);
+
+			return range < 1.05f ? 1 : range;
+		}
+	}
+	return 1;
+}
+
+/*
+ * A darker frame: a quarter of the light, where something is white or AE has held the picture back for it. The gain goes first;
+ * then the time, but under a lamp, which flickers a hundred times a second, not below one of its beats.
+ */
+#define DARK_TIMES      4
+bool
+isp_dark(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
+{
+	const double gain = (double)f->gain / f->gain_unity, beat = 10e6 / (f->line_ns ? f->line_ns : 1);
+	const double less = gain < DARK_TIMES ? gain : DARK_TIMES;
+	double lines = f->exposure_lines / (DARK_TIMES / less);
+
+	if (s->bright < 0.85 * WHITE && !(isp->held < 0.97 && isp->held > 0)) {
+		return false;
+	}
+	if (f->exposure_lines >= beat && lines < beat && beat * DARK_TIMES / less > 1.8 * lines) {
+		lines = less * f->exposure_lines / beat >= 1.8 ? beat : lines;
+	}
+	if (lines < 8) {
+		return false;
+	}
+	memset(c, 0, sizeof(*c));
+	c->command = HAKIOS_CAMERA_EXPOSURE;
+	c->a = (uint32_t)lines;
+	c->b = (uint32_t)(f->gain / less);
+	c->b = c->b < f->gain_unity ? f->gain_unity : c->b;
+	return true;
+}
+
 /* ---- lens shading from a flat field --------------------------------------------------------------------- */
 
 bool
@@ -1845,6 +2134,18 @@ isp_own_tuning(struct isp *isp, uint32_t sensor)
 	const struct sensor_colour *s = NULL;
 	struct isp_tuning *t;
 	const float was = isp->white ? isp_cct(isp) : 0;
+	/*
+	 * What each lens loses towards its corners, by the photographs of boots 161 and 162 (round 152): the picture's own changes from
+	 * the middle outwards are as often up as down, and what is left over is the lens's. Taken with the aperture wide open; of the
+	 * eight of the wide camera each left out in turn, the corner's gain came out between 3.0 and 4.3; the ultra-wide's between
+	 * 5.2 and 5.7. A sixth less than that is made up for. The telephoto's and the front one's are from one photograph each and from
+	 * what such lenses do.
+	 */
+	static const float corners[5][2] = { { 0.4f, 0 }, { 1.4f, 0.9f }, { 0.8f, 0.6f }, { 2.8f, 1.0f }, { 0.2f, 0.8f } };
+
+	isp->corner[0] = corners[sensor < 5 ? sensor : 0][0];
+	isp->corner[1] = corners[sensor < 5 ? sensor : 0][1];
+	isp->iris = sensor == 1;
 
 	for (size_t i = 0; i < sizeof(sensor_colours) / sizeof(sensor_colours[0]); i++) {
 		s = sensor_colours[i].sensor == sensor ? &sensor_colours[i] : s;

@@ -23,7 +23,7 @@ static char *test_getenv(const char *name) { (void)name; return NULL; }
 /* a room, a lamp in it, a dark corner: green above black for one line at gain 1 */
 enum { LINES = 1443, UNITY = 32, MOST = 512, LATE = 2 };
 struct room { double wall, lamp, corner; int lamp_cells, corner_cells; };
-struct phone { struct isp isp; struct room room; uint32_t lines[LATE + 1], gain[LATE + 1]; unsigned told; double mean, spot; bool lost; };
+struct phone { unsigned iris, moves, still; struct isp isp; struct room room; uint32_t lines[LATE + 1], gain[LATE + 1]; unsigned told; double mean, spot; bool lost; };
 
 static double level(double light, double exposure) { double v = light * exposure; return v > WHITE ? WHITE : v; }
 static void frame(struct phone *p) {
@@ -32,7 +32,8 @@ static void frame(struct phone *p) {
 	memset(&f, 0, sizeof f); memset(&s, 0, sizeof s);
 	f.exposure_lines = p->lines[0]; f.gain = p->gain[0]; f.gain_unity = UNITY; f.gain_max = MOST; f.frame_lines_min = LINES; f.margin = 4;
 	for (int i = 0; i < LATE; i++) { p->lines[i] = p->lines[i + 1]; p->gain[i] = p->gain[i + 1]; }
-	e = (double)f.exposure_lines * f.gain / UNITY; rest = cells - p->room.lamp_cells - p->room.corner_cells;
+	f.line_ns = 23000; f.aperture = p->iris; if (p->still) { p->still--; return; }   /* (what the device does with frames of a moving iris) */
+	e = (double)f.exposure_lines * f.gain / UNITY / (p->iris == 24 ? 2.56 : 1); rest = cells - p->room.lamp_cells - p->room.corner_cells;
 	s.cells = (uint32_t)cells;
 	s.mean[1] = (level(p->room.wall, e) * rest + level(p->room.lamp, e) * p->room.lamp_cells + level(p->room.corner, e) * p->room.corner_cells) / cells;
 	s.bright = ((int)level(p->room.lamp_cells * 100 >= cells ? p->room.lamp : p->room.wall, e) >> 4) * 16 + 8;
@@ -44,6 +45,19 @@ static void frame(struct phone *p) {
 		assert(c.command == HAKIOS_CAMERA_EXPOSURE && c.a >= 4 && c.a <= LINES - 4 && c.b >= UNITY && c.b <= MOST);
 		p->told++;
 		if (!p->lost) { p->lines[LATE] = c.a; p->gain[LATE] = c.b; }
+	}
+}
+static void frames(struct phone *p, int n);
+static void iris(struct phone *p, int n) {
+	while (n-- > 0) {
+		struct hakios_camera_frame f; struct hakios_camera_command c; const uint32_t lines = p->lines[0], gain = p->gain[0], held = p->still;
+		frame(p); if (held) continue;
+		memset(&f, 0, sizeof f); f.exposure_lines = lines; f.gain = gain; f.gain_unity = UNITY; f.gain_max = MOST; f.frame_lines_min = LINES; f.margin = 4; f.line_ns = 23000; f.aperture = p->iris;
+		if (isp_iris(&p->isp, &f, &c)) {
+			assert(c.command == HAKIOS_CAMERA_APERTURE && c.a != p->iris && (c.a == 15 || c.a == 24) && c.b >= 4 && c.c >= UNITY && c.c <= MOST);
+			const double before = (double)lines * gain, after = (double)c.b * c.c; assert(c.a == 24 ? after > 2.4 * before && after < 2.7 * before : before > 2.4 * after && before < 2.7 * after);
+			p->iris = c.a; p->moves++; p->still = 3; for (int i = 0; i <= LATE; i++) { p->lines[i] = c.b; p->gain[i] = c.c; }
+		}
 	}
 }
 static void frames(struct phone *p, int n) { while (n-- > 0) frame(p); }
@@ -100,6 +114,14 @@ int main(void) {
 	p.room = plain; frames(&p, 60); assert(near(p.mean, target, 0.07) && !p.isp.ae_at_limit);
 	begin(&p, noon); assert(p.isp.ae_at_limit && p.isp.ae_stable && p.lines[0] == 4); told = p.told; frames(&p, 100); assert(p.told == told);
 	p.isp.bias = 0.5; frames(&p, 50); p.isp.bias = 1; p.room = plain; frames(&p, 80); assert(near(p.mean, target, 0.07));
+
+	/* the iris: closed out of doors, open in a room, as bright before as after; never to and fro, whatever the light between */
+	{ const struct room outdoors = { 5, 5, 5, 0, 0 }; begin(&p, outdoors); p.iris = 15; iris(&p, 40); assert(p.iris == 24 && p.moves == 1 && near(p.mean, target, 0.07));
+	  iris(&p, 300); assert(p.moves == 1); p.room = plain; iris(&p, 200); assert(p.iris == 15 && p.moves == 2 && near(p.mean, target, 0.07)); iris(&p, 300); assert(p.moves == 2);
+	  for (double light = 5; light > 0.05; light *= 0.93) { const unsigned moves = p.moves; const struct room r = { light, light, light, 0, 0 }; p.room = r; iris(&p, 400); assert(p.moves <= moves + 1); }
+	  assert(p.iris == 15 && p.moves == 4);
+	  /* locked, or with one aperture, or none known: left alone */
+	  begin(&p, outdoors); p.iris = 15; p.isp.ae_locked = true; iris(&p, 200); assert(p.moves == 0); p.isp.ae_locked = false; p.iris = 0; iris(&p, 200); assert(p.moves == 0); }
 
 	/* a command that is lost is not waited for without an end */
 	begin(&p, plain); p.lost = true; p.isp.bias = 2; frames(&p, 6); assert(p.told); p.lost = false; frames(&p, 60); assert(near(p.mean, 2 * target, 0.07));

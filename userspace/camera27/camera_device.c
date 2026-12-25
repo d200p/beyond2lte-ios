@@ -75,6 +75,7 @@
 #define say_value hakios_camera_say_value
 #define say_once hakios_camera_say_once
 #include "camera_af.h"          /* the focus, by contrast; it uses say() */
+#include "camera_stage.h"       /* a frame's pictures on a thread of their own */
 
 /* ---- CoreMedia's derived objects, as Darwin userland 16.5 lays them out ---------------------------------------- */
 
@@ -525,6 +526,7 @@ struct stream {
 	struct past {
 		uint8_t         *frame[ISP_MERGE_MOST - 1];
 		unsigned        frames;
+		uint8_t         *dark;  /* and one with less light, taken for the photograph asked for (struct bracket) */
 	} past;
 	int             format_index;
 	double          min_fps, max_fps;
@@ -1038,6 +1040,8 @@ past_drop(struct past *p)
 	while (p->frames != 0) {
 		free(p->frame[--p->frames]);
 	}
+	free(p->dark);
+	p->dark = NULL;
 }
 
 static uint64_t camera_now_us(void);
@@ -1087,15 +1091,16 @@ merged_frames(const struct past *past, const struct hakios_camera_frame **f, con
 		bytes[n] = past->frame[n - 1] + sizeof(**f);
 	}
 
-	struct isp_merged *merged = n < 2 ? NULL : isp_merge(header, bytes, n, at_once, &first);
+	struct isp_merged *merged = n < 2 ? NULL : isp_merge(header, bytes, n, (const void *)past->dark,
+	    past->dark != NULL ? past->dark + sizeof(**f) : NULL, at_once, &first);
 
 	if (merged == NULL) {
 		say("the photograph is of one frame (%u at hand)", n);
 		return NULL;
 	}
 	say("%u of %u frames made one in %.0f ms, like number %u: the noise's square is %.0f%% of one frame's, measured %.2f times what "
-	    "was reckoned; moved %d sites", merged->frames, n, (double)(camera_now_us() - from) / 1000, first, merged->mean * 100, merged->noise,
-	    merged->moved);
+	    "was reckoned; moved %d sites; %s", merged->frames, n, (double)(camera_now_us() - from) / 1000, first, merged->mean * 100, merged->noise,
+	    merged->moved, merged->times > 1 ? "and a darker one for the lights" : "no darker one");
 	*f = header[first];
 	*raw = bytes[first];
 	return merged;
@@ -1208,7 +1213,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
 	double total = analog * isp->digital, fps = f->frame_lines && f->line_ns ? 1e9 / ((double)f->frame_lines * f->line_ns) : 30;
 	/* (green's level for a second at 1x, a quarter of it: a room's 70 or so, daylight's tens of thousands) */
-	double lux = exposure > 0 && total > 0 ? st->mean[1] / (exposure * total) / 4 : 0;
+	double lux = exposure > 0 && total > 0 ? st->mean[1] / (exposure * total) / 4 * (f->aperture == 24 ? 2.56 : 1) : 0;
 
 	if (md_attachment == NULL) {
 		return NULL;
@@ -1259,7 +1264,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 * and would make up the rest of what was asked for itself; without it, a zoomed preview stood still.
 	 */
 	md_put(m, MD_ZOOM, number_f(isp->zoom * (isp->lens_zoom > 0 ? isp->lens_zoom : 1)));
-	md_put(m, MD_FNUMBER, number_f(s->camera->f_number));
+	md_put(m, MD_FNUMBER, number_f(f->aperture == 15 || f->aperture == 24 ? f->aperture / 10.0 : s->camera->f_number));
 	static int told_zoom;
 	if (told_zoom++ < 3) {
 		say("B2L stitch: frame metadata ZoomFactor %g (isp zoom %g, lens zoom %g)",
@@ -1269,6 +1274,15 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 }
 
 /* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
+/* what is left of a picture's zoom without the one that was asked for */
+static float
+still_zoom(float made_with, float asked)
+{
+	const float left = made_with / (asked > 1 ? asked : 1);
+
+	return left > 1.01f ? left : 1;
+}
+
 static bool
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
     CFDictionaryRef metadata)
@@ -1310,12 +1324,26 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	struct isp_merged *merged = NULL;
 
 	if (job.still) {
+		/*
+		 * A photograph is given whole: iOS takes it that no zoom was applied to the StillImage output, and cuts the middle out
+		 * itself (-[... _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:] in 24B156: the metadata's
+		 * zoom is for the moving pictures alone). With the zoom done here too it was done twice: 10x on the screen was 50x in
+		 * the photograph (boot 162). What stands in for a lens with a longer one's picture stays.
+		 */
+		made = *isp;
+		made.zoom = still_zoom(isp->zoom, s->zoom);
+		job.isp = &made;
 		job.pieces = 12;        /* (each makes some of the sensor around its piece too: camera_still.h) */
 		merged = merged_frames(&s->past, &job.f, &job.raw);
 		if (merged != NULL) {
-			made = *isp;
 			made.merged = merged;
-			job.isp = &made;
+			/* (what is brighter than the sensor's white in it is drawn into the picture's: isp_tone_range()) */
+			const float range = isp_range(&made, merged);
+
+			if (range > 1) {
+				isp_tone_range(&made, range);
+				say("the photograph's white is %.1f times the sensor's", range);
+			}
 		}
 	}
 	uint64_t began = mach_absolute_time();
@@ -1428,6 +1456,7 @@ lux_index(const struct isp *isp, const struct hakios_camera_frame *f)
 {
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9 * f->gain / f->gain_unity * isp->digital;
 
+	exposure = f->aperture == 24 ? exposure / 2.56 : exposure;      /* (the same scene at f/2.4 takes that much more) */
 	return (float)(197 + 46 * log2(exposure > 1e-6 ? exposure / 0.0333 : 1e-6 / 0.0333));
 }
 
@@ -1636,6 +1665,162 @@ window_turned(const float w[4], bool turned, float out[4])
 	}
 }
 
+/*
+ * A frame with less light for the photograph that was asked for (isp_dark(), round 152). Asked for as frame N is here; as N + 1 is,
+ * the exposure that was is asked for again, or a second dark one would come; the dark one is N + 2, and the photograph is made with
+ * N + 3: a tenth of a second later, of the frames up to then. Meanwhile neither the exposure nor the lens is touched. The dark
+ * frame is shown to nobody.
+ */
+struct bracket {
+	enum { BRACKET_NONE, BRACKET_ASKED, BRACKET_WAITS, BRACKET_DONE } step;
+	unsigned waited;
+	struct hakios_camera_command dark, before;
+};
+
+/*
+ * The frame is the dark one: kept, and `buffer' another one for the next (NULL: no memory, and the loop begins anew). When none
+ * came between -- this thread was busy, and the kernel gives the newest -- the exposure that was is still to be asked for.
+ */
+static bool
+bracket_took(struct bracket *b, struct past *p, int device, uint8_t **buffer, size_t bytes)
+{
+	const struct hakios_camera_frame *f = (const void *)*buffer;
+
+	if (b->step == BRACKET_NONE || f->exposure_lines != b->dark.a || f->gain != b->dark.b) {
+		return false;
+	}
+	free(p->dark);
+	p->dark = *buffer;
+	*buffer = malloc(bytes);
+	if (b->step == BRACKET_ASKED) {
+		(void)write(device, &b->before, sizeof(b->before));
+	}
+	b->step = BRACKET_DONE;
+	return true;
+}
+
+/* with each other frame; true: the photograph waits */
+static bool
+bracket_goes(struct bracket *b, struct past *p, int device, const struct isp *isp, const struct hakios_camera_frame *f,
+    const struct isp_stats *st, bool wanted)
+{
+	switch (b->step) {
+	case BRACKET_NONE:
+		if (!wanted || scion_boot_arg_number("cam_hdr", 1) == 0 || !isp_dark(isp, f, st, &b->dark)) {
+			return false;
+		}
+		/* (what is on its way to the sensor, if there is something) */
+		b->before = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = isp->asked ? isp->asked_lines : f->exposure_lines,
+			.b = isp->asked ? isp->asked_gain : f->gain, .c = isp->asked ? isp->asked_frame_lines : 0 };
+		if (b->before.a == b->dark.a && b->before.b == b->dark.b) {
+			return false;
+		}
+		(void)write(device, &b->dark, sizeof(b->dark));
+		b->step = BRACKET_ASKED;
+		b->waited = 0;
+		return true;
+	case BRACKET_ASKED:
+		(void)write(device, &b->before, sizeof(b->before));
+		b->step = BRACKET_WAITS;
+		return true;
+	case BRACKET_WAITS:
+		if (++b->waited < 5) {
+			return true;
+		}
+		say("no darker frame came: the photograph is made without");
+		b->step = BRACKET_DONE;
+		return false;
+	case BRACKET_DONE:
+		if (!wanted) {
+			free(p->dark);
+			p->dark = NULL;
+			b->step = BRACKET_NONE;
+		}
+		return false;
+	}
+	return false;
+}
+
+/*
+ * What is done with a frame that has been read and measured: its pictures, for whoever wants some. On a thread of its own
+ * (camera_stage.h); worker() fills this in, and touches neither it nor the frame until it is done.
+ */
+struct pictures {
+	struct stream   *s;
+	struct isp      isp;            /* as this frame found it */
+	const struct hakios_camera_frame *f;
+	CFDictionaryRef metadata;       /* (let go of here) */
+	bool            picture;        /* the moving pictures too (cam_pace) */
+	bool            still;          /* a photograph may be made with it */
+	bool            photographs;    /* told: there is somebody who may ask for one */
+	long            idle_stop_ms;   /* 0: never (today's worker) */
+	uint64_t        idle_since;     /* when the graph was last seen not running this stream; 0: it is */
+	uint64_t        given_before;
+	uint64_t        us;             /* told: how long it took */
+};
+
+static void
+pictures_of(void *context)
+{
+	struct pictures *w = context;
+	struct stream *s = w->s;
+	const uint64_t from = camera_now_us();
+
+	w->photographs = false;
+	pthread_mutex_lock(&s->lock);
+	for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
+		struct output *out = &s->out[i];
+
+		/*
+		 * The scalers' outputs are the moving picture and are given every frame. The still image
+		 * output is the whole sensor (4032x3024) and is the photograph: a frame goes to it only
+		 * when the graph has asked for one, which is not something to make thirty times a second.
+		 */
+		bool still = strcmp(out->name, "StillImage") == 0;
+
+		w->photographs = w->photographs || (still && out->config != NULL && out->handler != NULL);
+		if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0)) {
+			continue;
+		}
+		if (still && (!w->still || s->stills_wanted == 0)) {
+			continue;
+		}
+		if (!still && !w->picture) {
+			continue;       /* (cam_pace: thinned out while hot; the photograph never is) */
+		}
+		/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
+		if (!deliver(s, out, &w->isp, w->f, (const uint8_t *)w->f + sizeof(*w->f), w->metadata)) {
+			still = false;
+		}
+		if (still) {
+			s->stills_wanted--;
+			say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
+		}
+	}
+	/*
+	 * cam_idle_stop: decided under the lock stream_begin() sets graph_running under, so a start of the graph either comes
+	 * first (and the worker goes on) or finds `running' false and makes a new worker.
+	 */
+	if (w->idle_stop_ms > 0 && s->graph_running) {
+		w->idle_since = 0;
+	} else if (w->idle_stop_ms > 0 && w->idle_since == 0) {
+		w->idle_since = camera_now_ms();
+	} else if (w->idle_stop_ms > 0 && camera_now_ms() - w->idle_since >= (uint64_t)w->idle_stop_ms) {
+		say("the frames stop: the graph has not run the %s's stream for %ld ms (cam_idle_stop)", s->camera->name,
+		    w->idle_stop_ms);
+		s->running = false;
+	}
+	pthread_mutex_unlock(&s->lock);
+	if (w->metadata != NULL) {
+		CFRelease(w->metadata);
+		w->metadata = NULL;
+	}
+	if (s->out[0].delivered - w->given_before == LENS_GOOD) {
+		hakios_camera_lens_try(s->camera->sensor, false);
+	}
+	w->us = camera_now_us() - from;
+}
+
 static void *
 worker(void *context)
 {
@@ -1647,29 +1832,39 @@ worker(void *context)
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u, want = s->camera->sensor, tele = 0, lenses = 0;
+	unsigned iris_frames = 0;
 	bool switched = false, on_tele = false, tele_failed = false, own_failed = false, turned;
 
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
+	struct bracket bracket = { 0 };
 	int64_t af_command = -1;                        /* the CommandID of the focus being looked for, or found last */
 	float window[4];
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
-	long idle_stop_ms = camera_idle_stop_ms();      /* 0: never (today's worker) */
 	bool pacing = camera_pace_on();
 	struct pace pace = { .every = 1 };
-	const uint64_t given_before = s->out[0].delivered;
-	uint64_t idle_since = 0;                        /* when the graph was last seen not running this stream; 0: it is */
 	/* where a frame's time goes, microseconds summed since the last "frame N" line: read() (this thread's CPU time in it: the
 	 * copy out of the kernel's ring, not the wait for the frame), the statistics (exposure, white balance, focus, metadata;
 	 * CPU time), the pictures given (the ISP's render on eight threads at once: wall time) */
-	uint64_t us_read = 0, us_stats = 0, us_pictures = 0, us_frames = 0, t_read = 0;
+	uint64_t us_read = 0, us_stats = 0, us_pictures = 0, us_waited = 0, us_frames = 0, t_read = 0;
+	struct pictures *w = calloc(1, sizeof(*w));
+	struct stage stage;
+	uint8_t *other = NULL;                          /* the buffer the pictures are being made from, when nobody keeps it */
 
 	pthread_setname_np("hakios-camera");
-	if (device < 0) {
+	if (device < 0 || w == NULL) {
 		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(errno));
+		free(w);
+		if (device >= 0) {
+			close(device);
+		}
 		worker_ends(s);
 		return NULL;
 	}
+	w->s = s;
+	w->idle_stop_ms = camera_idle_stop_ms();
+	w->given_before = s->out[0].delivered;
+	stage_begin(&stage, pictures_of, w, scion_boot_arg_number("cam_stage", 1) != 0);
 	isp_init(&isp);
 	s->ae_locked = s->af_locked = false;            /* (what a camera left was locked for is not in front of this one) */
 	ask_sensor(device, want);
@@ -1679,7 +1874,11 @@ worker(void *context)
 		tele = tele_now(lenses, tele_failed); /* refresh after a telephoto probe or stream failure */
 
 		if (buffer == NULL) {
+			stage_wait(&stage);
 			past_drop(&s->past);    /* (another sensor's, or another size's) */
+			free(other);
+			other = NULL;
+			bracket.step = BRACKET_NONE;
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
@@ -1808,6 +2007,23 @@ worker(void *context)
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);   /* (before the white balance: it is the sensor's) */
 		}
+		/*
+		 * (the iris moves, or the exposure that goes with it is not in the frames yet: too bright or too dark by 2.6 times, and
+		 * nothing to measure or to show. A tenth of a second; never without an end)
+		 */
+		if (f->aperture == HAKIOS_CAMERA_APERTURE_MOVES && iris_frames++ < 12) {
+			continue;
+		}
+		iris_frames = 0;
+		if (bracket_took(&bracket, &s->past, device, &buffer, bytes)) {
+			continue;
+		}
+		if (f->aperture != isp.aperture && f->aperture != HAKIOS_CAMERA_APERTURE_MOVES) {
+			isp.aperture = f->aperture;
+			isp.lsc.on = false;     /* (isp_general() makes it anew) */
+			stage_wait(&stage);
+			past_drop(&s->past);
+		}
 		isp_measure(&isp, f, raw, &st);
 		/* (1300 lux, and four times that: a lit room has a few hundred) */
 		isp.daylight = (105 - (lux < 0 ? lux_index(&isp, f) : lux)) / 92;
@@ -1831,12 +2047,20 @@ worker(void *context)
 		} else if (want != s->camera->sensor) {
 			/* (the stand-in's frames: the same part of the scene as the telephoto's would be) */
 			isp.zoom = s->zoom * s->camera->fallback_zoom > MAX_ZOOM ? MAX_ZOOM : s->zoom * s->camera->fallback_zoom;
+			isp.lens_zoom = 1 / s->camera->fallback_zoom;   /* (what iOS is told: the zoom it asked for) */
 		}
 		isp.turned = turned;
-		if (isp_ae(&isp, f, &st, &c)) {
+		const bool holds = bracket.step == BRACKET_ASKED || bracket.step == BRACKET_WAITS;
+
+		if (!holds && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
-		isp_tone(&isp);
+		if (!holds && isp_iris(&isp, f, &c)) {
+			say("the iris to f/%.1f (%.1f ms at %.1fx until now)", c.a / 10.0, f->exposure_lines * (double)f->line_ns / 1e6,
+			    f->gain_unity ? (double)f->gain / f->gain_unity : 1);
+			(void)write(device, &c, sizeof(c));
+		}
+		isp_tone(&isp, &st, f->gain_unity ? (float)f->gain / f->gain_unity : 1, lux);
 		if (s->af_now) {
 			s->af_now = false;
 			af_command = s->af_command;
@@ -1847,7 +2071,9 @@ worker(void *context)
 			af.asked = af.asked && af_searching(&af);
 		}
 		window_turned(s->af_window, turned, window);
-		af_frame(device, &af, f, raw, window, s->af_locked);
+		if (!holds) {
+			af_frame(device, &af, f, raw, window, s->af_locked);
+		}
 		s->frames++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s, &af, af_command);
@@ -1871,7 +2097,6 @@ worker(void *context)
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
 		bool picture = true;            /* (cam_pace: this frame's moving pictures given) */
-		bool photographs = false;       /* there is somebody who may ask for one */
 
 		if (pacing) {
 			uint64_t now_ms = camera_now_ms();
@@ -1890,57 +2115,25 @@ worker(void *context)
 			picture = pace.every == 1 || s->frames % (uint64_t)pace.every == 0;
 			pace.skipped += !picture && s->graph_running;
 		}
-		pthread_mutex_lock(&s->lock);
-		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
-			struct output *out = &s->out[i];
+		/* (the frame before this one: its pictures are done) */
+		stage_wait(&stage);
+		us_waited += camera_now_us() - t_pictures;
+		us_pictures += w->us;
+		/* (there was somebody who may ask for one, as of that frame: then this one is kept) */
+		const bool photographs = w->photographs;
 
-			/*
-			 * The scalers' outputs are the moving picture and are given every frame. The still image
-			 * output is the whole sensor (4032x3024) and is the photograph: a frame goes to it only
-			 * when the graph has asked for one, which is not something to make thirty times a second.
-			 */
-			bool still = strcmp(out->name, "StillImage") == 0;
+		const bool wanted = __atomic_load_n(&s->stills_wanted, __ATOMIC_RELAXED) > 0;
+		const bool waits = bracket_goes(&bracket, &s->past, device, &isp, f, &st, s->graph_running && wanted && s->past.frames > 0);
 
-			photographs = photographs || (still && out->config != NULL && out->handler != NULL);
-			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0)) {
-				continue;
-			}
-			if (still && s->stills_wanted == 0) {
-				continue;
-			}
-			if (!still && !picture) {
-				continue;       /* (cam_pace: thinned out while hot; the photograph never is) */
-			}
-			/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
-			if (!deliver(s, out, &isp, f, raw, metadata)) {
-				still = false;
-			}
-			if (still) {
-				s->stills_wanted--;
-				say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
-			}
+		w->isp = isp;
+		w->f = f;
+		w->metadata = metadata;
+		w->picture = picture;
+		w->still = wanted && !waits;
+		stage_give(&stage);
+		if (w->still) {
+			stage_wait(&stage);     /* (it is made of the frames before, too: nothing may change them) */
 		}
-		/*
-		 * cam_idle_stop: decided under the lock stream_begin() sets graph_running under, so a start of the graph either comes
-		 * first (and the worker goes on) or finds `running' false and makes a new worker.
-		 */
-		if (idle_stop_ms > 0 && s->graph_running) {
-			idle_since = 0;
-		} else if (idle_stop_ms > 0 && idle_since == 0) {
-			idle_since = camera_now_ms();
-		} else if (idle_stop_ms > 0 && camera_now_ms() - idle_since >= (uint64_t)idle_stop_ms) {
-			say("the frames stop: the graph has not run the %s's stream for %ld ms (cam_idle_stop)", s->camera->name,
-			    idle_stop_ms);
-			s->running = false;
-		}
-		pthread_mutex_unlock(&s->lock);
-		if (metadata != NULL) {
-			CFRelease(metadata);
-		}
-		if (s->out[0].delivered - given_before == LENS_GOOD) {
-			hakios_camera_lens_try(s->camera->sensor, false);
-		}
-		us_pictures += camera_now_us() - t_pictures;
 		us_frames++;
 		if (s->frames == 1 || s->frames % 300 == 0) {
 			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
@@ -1951,18 +2144,36 @@ worker(void *context)
 			if (pacing) {
 				snprintf(paced, sizeof(paced), "; pictures skipped by cam_pace: %llu", (unsigned long long)pace.skipped);
 			}
-			say("frame %llu: per frame over %llu frames: read() %.1f ms CPU, statistics %.1f ms CPU, pictures %.1f ms (graph %s%s)",
+			say("frame %llu: per frame over %llu frames: read() %.1f ms CPU, statistics %.1f ms CPU, pictures %.1f ms%s, waited for %.1f (graph %s%s)",
 			    f->sequence, (unsigned long long)us_frames, us_read / 1000.0 / us_frames, us_stats / 1000.0 / us_frames,
-			    us_pictures / 1000.0 / us_frames, s->graph_running ? "running" : "not running", paced);
-			us_read = us_stats = us_pictures = us_frames = 0;
+			    us_pictures / 1000.0 / us_frames, stage.there ? " beside them" : "", us_waited / 1000.0 / us_frames, s->graph_running ? "running" : "not running", paced);
+			us_read = us_stats = us_pictures = us_waited = us_frames = 0;
 			pace.skipped = 0;
 		}
+		/* the frame stays as it is until its pictures are done: with those before it, or by itself */
 		if (photographs) {
-			buffer = past_next(&s->past, buffer, bytes);
+			uint8_t *next = past_next(&s->past, buffer, bytes);
+
+			if (next == buffer) {
+				stage_wait(&stage);     /* (no memory for another) */
+			}
+			buffer = next;
 		} else {
-			past_drop(&s->past);
+			uint8_t *next = other != NULL ? other : malloc(bytes);
+
+			if (s->past.frames != 0 || next == NULL) {
+				stage_wait(&stage);
+				past_drop(&s->past);
+			}
+			if (next != NULL) {
+				other = buffer;
+				buffer = next;
+			}
 		}
 	}
+	stage_end(&stage);
+	free(w);
+	free(other);
 	free(buffer);
 	past_drop(&s->past);
 	worker_ends(s);         /* before the close, which may take the kernel a while: a start meanwhile waits for this worker */

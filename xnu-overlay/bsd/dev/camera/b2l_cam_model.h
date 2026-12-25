@@ -34,7 +34,7 @@ enum {
 	B2L_CAM_RAIL_CORE, B2L_CAM_RAIL_LINK, B2L_CAM_RAIL_IO, B2L_CAM_RAIL_KEEP, B2L_CAM_RAIL_ANALOG24, B2L_CAM_RAIL_ANALOG28,
 	B2L_CAM_RAIL_TELE_CORE, B2L_CAM_RAIL_ULTRA_CORE, B2L_CAM_RAIL_FRONT_CORE, B2L_CAM_RAIL_FRONT_IO, B2L_CAM_RAIL_TELE_IO,
 	B2L_CAM_RAIL_ULTRA_IO, B2L_CAM_RAIL_TELE_ANALOG, B2L_CAM_RAIL_TELE_LENS, B2L_CAM_RAIL_FRONT_ANALOG, B2L_CAM_RAIL_WIDE_LENS,
-	B2L_CAM_RAIL_ULTRA_ANALOG, B2L_CAM_RAIL_FRONT_LENS, B2L_CAM_RAILS,
+	B2L_CAM_RAIL_ULTRA_ANALOG, B2L_CAM_RAIL_FRONT_LENS, B2L_CAM_RAIL_IRIS_MOTOR, B2L_CAM_RAIL_IRIS_CORE, B2L_CAM_RAILS,
 	B2L_CAM_RAIL_BUCK = B2L_CAM_RAILS       /* BUCK2, what the S2MPB02's 1.05 V LDOs are made from */
 };
 struct b2l_cam_rail {
@@ -60,6 +60,8 @@ static const struct b2l_cam_rail b2l_cam_rails[B2L_CAM_RAILS] = {
 	[B2L_CAM_RAIL_WIDE_LENS]    = { 1, 0x2b, 0xec },        /* LDO14 3.3 V */
 	[B2L_CAM_RAIL_ULTRA_ANALOG] = { 1, 0x2c, 0xd8 },        /* LDO15 2.8 V */
 	[B2L_CAM_RAIL_FRONT_LENS]   = { 1, 0x2d, 0xd8 },        /* LDO16 2.8 V */
+	[B2L_CAM_RAIL_IRIS_MOTOR]   = { 0, 0x09, 0xa8 },        /* LDO7  2.8 V */
+	[B2L_CAM_RAIL_IRIS_CORE]    = { 1, 0x27, 0xb0 },        /* LDO10 1.8 V */
 };
 #define B2L_CAM_RAIL_ON         0x80u
 #define B2L_CAM_RAIL_VOLTS(chip) ((chip) != 0 ? 0x7fu : 0x3fu)
@@ -157,6 +159,7 @@ struct b2l_cam_sensor {
 	uint16_t gain_most;             /* analog, 0x20 is 1x; 0: the sensor says (register 0x0086) */
 	uint8_t lens_address;           /* AK7374; 0: none */
 	uint8_t lens_bank, lens_scl, lens_sda;  /* on PERIC1's pins */
+	uint16_t lens_rom;              /* where its maker's measurement is in the module's memory, beside the motor on its bus; 0: none */
 	bool seen;                      /* frames of it were seen on this phone's model */
 	struct b2l_cam_step on[B2L_CAM_STEPS_MOST], off[B2L_CAM_STEPS_MOST];
 	uint8_t on_steps, off_steps;
@@ -181,7 +184,7 @@ static const struct b2l_cam_sensor b2l_cam_sensors[B2L_CAM_COUNT] = {
 		.reset_block = 0, .reset_bank = B2L_CAM_GPG2, .reset_pin = 6, .clock = 0, .link = 0, .mbps = 1352, .settle = 67,
 		.width = 2016, .height = 1512, .vc1_width = 2016, .vc1_height = 378, .vc1_pixels = 2,
 		.frame_lines = 0x62c0, .margin = 0x30, .lines_least = 0x10, .line_ns = 1318, .gain_most = 0x200,
-		.lens_address = 0x0c, .lens_bank = B2L_CAM_GPC0, .lens_scl = 6, .lens_sda = 7, .seen = true,
+		.lens_address = 0x0c, .lens_bank = B2L_CAM_GPC0, .lens_scl = 6, .lens_sda = 7, .lens_rom = 0x7424, .seen = true,
 		.on = { B2L_CAM_S_RESET(0, 0), B2L_CAM_S_RAIL(KEEP, 1), B2L_CAM_S_RAIL(ANALOG28, 0), B2L_CAM_S_RAIL(ANALOG24, 1),
 		    B2L_CAM_S_RAIL(CORE, 1), B2L_CAM_S_RAIL(WIDE_LENS, 1), B2L_CAM_S_RAIL(IO, 1), B2L_CAM_S_RAIL(LINK, 1000),
 		    B2L_CAM_S_CLOCK(1, 1500), B2L_CAM_S_RESET(1, 23000) }, .on_steps = 10,     /* (3 ms, and Samsung's 20 for the stabilizer beside it) */
@@ -224,7 +227,7 @@ static const struct b2l_cam_sensor b2l_cam_sensors[B2L_CAM_COUNT] = {
 		.reset_block = 1, .reset_bank = B2L_CAM_GPG3, .reset_pin = 0, .clock = 0, .link = 2, .mbps = 1196, .settle = 59,
 		.width = 2016, .height = 1512, .vc1_width = 128, .vc1_height = 736, .vc1_pixels = 1,
 		.frame_lines = 0x0667, .margin = 0x1c, .lines_least = 7, .line_ns = 20308, .gain_most = 0,
-		.lens_address = 0x0f, .lens_bank = B2L_CAM_GPC0, .lens_scl = 6, .lens_sda = 7, .seen = false,
+		.lens_address = 0x0f, .lens_bank = B2L_CAM_GPC0, .lens_scl = 6, .lens_sda = 7, .lens_rom = 0xae34, .seen = false,
 		.on = { B2L_CAM_S_RESET(0, 0), B2L_CAM_S_RAIL(BUCK, 0), B2L_CAM_S_SELECT(1, 2000), B2L_CAM_S_RAIL(TELE_ANALOG, 0),
 		    B2L_CAM_S_RAIL(TELE_CORE, 0), B2L_CAM_S_RAIL(TELE_LENS, 2000), B2L_CAM_S_RAIL(IO, 100), B2L_CAM_S_RAIL(TELE_IO, 100),
 		    B2L_CAM_S_CLOCK(1, 10), B2L_CAM_S_RESET(1, 8000) }, .on_steps = 10,
@@ -629,8 +632,89 @@ b2l_cam_next_began(bool began, uint32_t pointer, uint32_t last, bool lately)
 #define B2L_CAM_LENS_ACTIVE     0x00u
 #define B2L_CAM_LENS_FIRST      120u
 #define B2L_CAM_LENS_MOST       511u
+#define B2L_CAM_LENS_BELOW      25u             /* under its maker's place for far things they were sharpest (boot 162) */
+/*
+ * The maker's measurement of a lens (the device tree's rom_af_cal_*): 32 bits each, the lowest byte first: its place for what is
+ * far, 4 further for half a metre, 12 further for the nearest, which the telephoto's has not: then it is half a metre's way from
+ * the far place, taken twice (a quarter of a metre).
+ */
+#define B2L_CAM_ROM_ADDRESS     0x50u
+#define B2L_CAM_ROM_BYTES       16u
+struct b2l_cam_lens_places { uint16_t far, near; };             /* both 0: not known */
+
+static inline struct b2l_cam_lens_places
+b2l_cam_lens_measured(const uint8_t rom[B2L_CAM_ROM_BYTES], bool nearest)
+{
+	uint32_t at[4];
+
+	for (unsigned i = 0; i < 4; i++) {
+		at[i] = (uint32_t)rom[4 * i] | (uint32_t)rom[4 * i + 1] << 8 | (uint32_t)rom[4 * i + 2] << 16 | (uint32_t)rom[4 * i + 3] << 24;
+	}
+	if (at[0] < 60 || at[0] > 400 || at[1] <= at[0] || at[1] - at[0] > 120 || (nearest && (at[3] <= at[1] || at[3] > B2L_CAM_LENS_MOST))) {
+		return (struct b2l_cam_lens_places){ 0, 0 };
+	}
+	const uint32_t near = nearest ? at[3] : 2 * at[1] - at[0];
+
+	return (struct b2l_cam_lens_places){ (uint16_t)at[0], (uint16_t)(near > B2L_CAM_LENS_MOST ? B2L_CAM_LENS_MOST : near) };
+}
+
 #define B2L_CAM_LENS_STEP       24u             /* the walk to rest: thrown there it knocks */
 #define B2L_CAM_NO_FOCUS        0xffffffffu
+
+/* ---- the wide camera's iris (round 152) ----------------------------------------------------------------------------------- */
+
+/*
+ * The S10's main lens has two apertures, f/1.5 and f/2.4. A small processor beside it moves the blades (and the lens against the
+ * hand's shaking, which is left off here): on two pins of a bus of its own, registers of 16 bits of address and one byte.
+ * Told a position and to go, it is there within 15 ms by the phone's own device tree. The numbers are facts of the hardware, as
+ * Samsung's kernel for this phone and its device tree have them; nobody else had moved it under iOS (not seen).
+ */
+#define B2L_CAM_IRIS_ADDRESS    0x51u
+#define B2L_CAM_IRIS_BANK       0xe0u           /* gph0, PERIC1's: shared with the hub's bus and the amplifiers' */
+#define B2L_CAM_IRIS_SCL        4u
+#define B2L_CAM_IRIS_SDA        5u
+#define B2L_CAM_IRIS_RESET_PIN  6u              /* of gpg0 */
+#define B2L_CAM_IRIS_BOOT_BANK  0x3a0u          /* gpm29, pin 0: low, or it waits for a new program instead of running its own */
+#define B2L_CAM_IRIS_STATUS     0x0001u         /* 1: ready */
+#define B2L_CAM_IRIS_GO         0x0061u         /* 1: go; 0 again once there */
+#define B2L_CAM_IRIS_WHERE      0x0063u
+#define B2L_CAM_IRIS_LOOK       0x10u           /* told to B2L_CAM_IRIS_GO: measure where the blades are, */
+#define B2L_CAM_IRIS_HALL       0x002cu         /* then here, the lower byte first */
+#define B2L_CAM_IRIS_HALL_LEAST 24u             /* two places that differ by less are one: what that sensor gives is not known */
+#define B2L_CAM_IRIS_BOOT_US    20000u
+#define B2L_CAM_IRIS_MOVE_US    20000u
+#define B2L_CAM_F15             15u             /* tenths */
+#define B2L_CAM_F24             24u
+#define B2L_CAM_IRIS_MOVES      0xffffu         /* a frame that is of neither */
+static inline uint8_t
+b2l_cam_iris_place(uint32_t tenths)
+{
+	return tenths == B2L_CAM_F15 ? 2 : tenths == B2L_CAM_F24 ? 1 : 0;
+}
+
+struct b2l_cam_iris {
+	uint32_t before, now;           /* tenths; 0: no iris */
+	uint64_t moved;                 /* when it was told to go */
+	bool exposed;                   /* and a new exposure with it */
+};
+/*
+ * The aperture the frame that ended at `ended' was taken with. Its first line began to be exposed as long before that as the
+ * read-out and the exposure take; from the first line on the blades must have stood still, and where an exposure was told with
+ * the move the frame must have that one: one of the two alone is 2.6 times too bright or too dark.
+ */
+static inline uint32_t
+b2l_cam_iris_of(const struct b2l_cam_iris *i, const struct b2l_cam_sensor *s, const struct b2l_cam_exposure *e, uint64_t ended)
+{
+	const uint64_t taken = ((uint64_t)s->frame_lines + e->lines) * s->line_ns;
+
+	if (i->now == 0 || i->moved == 0) {
+		return i->now;
+	}
+	if (ended <= i->moved) {
+		return i->before != 0 ? i->before : B2L_CAM_IRIS_MOVES;
+	}
+	return ended < i->moved + B2L_CAM_IRIS_MOVE_US * 1000ull + taken || (i->exposed && e->at < i->moved) ? B2L_CAM_IRIS_MOVES : i->now;
+}
 
 /*
  * ---- the mark on the disk: it is there while a sensor this kernel has not seen through is switched on or off --------------------

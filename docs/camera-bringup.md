@@ -161,6 +161,9 @@ The step goes after the sensor hub's and before the image is padded.
 | `cam_turned=MASK` | the sensors mounted turned by half, a bit for each. 4 by itself: the front one |
 | `b2l_camera_rear=N` | the back camera's frames from sensor N (3: ultra-wide, 4: telephoto), to look at one in the Camera app |
 | `b2l_camera_focus=0` | the lens motors are left alone |
+| `b2l_camera_iris=` | the wide lens's two apertures: 1 used, and tried 50 s after the start (by itself), 2 without that test, 0 left alone |
+| `cam_hdr=0` | no darker frame for what is white in a photograph |
+| `cam_stage=0` | a frame's pictures drawn by the thread that reads the next one, as before round 152 |
 | `b2l_camera_bayer=` | the order of the colours: 0 RGGB, 1 GRBG (by itself), 2 GBRG, 3 BGGR |
 | `b2l_camera_black=` | the black level, 64 by itself |
 | `b2l_cam_ios=0` | as before: neither camera nor flashlight for iOS |
@@ -455,3 +458,40 @@ sizes of its frames that change with the scene (boot 161: 218 bytes each), and a
 
 What the photographs still lack: the sensors are read at 2016x1512 and doubled, so there is no more detail than that in 4032x3024;
 1/30 s is long for a hand; the wide camera's corners are dark (no shading table for each lens); no ISO nor focal length in the file.
+
+## Round 152: daylight, the iris, the lights, and a quicker focus (boot 162)
+
+Boot 162 (build 145): eleven photographs, most of them out of doors. Too dark, the ultra-wide's corners black, the focus slow, the
+viewfinder jerky, and a photograph at 10x showed what 50x would. What was found, and what is done now; **none of it has been on the
+phone yet**.
+
+- **Dark.** The brightness was a fixed curve on a mean that a white sky pulls down. `isp_tone()` lays the curve by the picture itself:
+  the level of what is not sky (`key`), a gain for each part of the picture (up to 2.5), and only as much of it as the noise allows.
+  The user's own photographs, turned back into a sensor's levels and made anew: means of 74, 46, 71 become 114, 86, 110.
+- **Corners.** A shading for each lens (`isp_own_tuning()`): 1.4 and 0.9 (wide), 2.8 and 1.0 (ultra-wide). Fitted by eye to those
+  photographs, not measured on a grey field.
+- **Zoomed twice.** iOS cuts the photograph's middle out itself; the camera did it too (`still_zoom()`).
+- **The iris.** The wide lens has two apertures, f/1.5 and f/2.4, moved by a small processor (I2C 0x51 on gph0-4 and 5, beside the
+  stabilizer it also drives, which is left alone). The kernel switches its two supplies, waits for it and tells it where to go
+  (command 5); frames that were exposed while it moved say 0xffff and are shown to nobody. `isp_iris()` closes it when f/2.4 would do
+  with 10 ms at the least gain and opens it again beyond 30 ms, with three seconds between two moves. `b2l_camera_iris=0` leaves it out.
+- **Its test.** 50 seconds after every start, if no camera has been open: open, closed, open, slowly enough to be seen in the lens,
+  and each time where the sensor beside its blades finds it. One that answers and does not move is not used in that boot: every
+  exposure would be wrong by 2.6 times. `b2l_camera_iris=2`: without the test.
+- **Two exposures in one photograph.** Where something is white in the picture, one more frame is taken with a quarter of the light
+  (half, under a lamp that flickers), a tenth of a second before the photograph is made. `camera_merge.h` puts it where the
+  others are full, and the picture's white goes up to eight times the sensor's, drawn into what is there from a third of white on.
+  In the made-up scene, two thirds of it over the sensor's white, the levels there are off by 2 %, by 12 without it. `cam_hdr=0`.
+- **The focus.** Three things. The lens was sought from one stop to the other: now between the places its maker wrote into the
+  module's memory (I2C 0x50, on the motor's own bus; 194, 229 and 391 of 511 for far, half a metre and the nearest; the telephoto's
+  280 and 343), with 50 to spare on the far side: out of doors it was sharpest 25 to 30 below its maker's place. The details it is judged by
+  were four cells wide, and one step off the focus lost a sixth: two cells now lose two fifths, in good light. And a search that has
+  seen the sharpness fall on both sides goes straight there: 15 frames on average for 22, 26 at most for 31.
+- **Jerky.** Read, measured and drawn one after the other took up to 40 ms: 1185 of 2757 frames came to nobody. The drawing has a
+  thread of its own (`camera_stage.h`), one frame behind. `cam_stage=0` as before.
+
+To read: `the iris's test: ... it opens and closes`, `the iris to f/2.4`, `its lens, as its maker measured it`, `focus: the lens at ...
+after N moves, M frames`, `and a darker one for the lights`, `the photograph's white is X times the sensor's`, and at the end of a
+stream how many frames were late.
+
+Still missing: 12 megapixels in one frame (the telephoto shows it most), the stabilizer, a measured shading.

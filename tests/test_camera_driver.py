@@ -27,10 +27,11 @@ for line in ("void b2l_mfc_out(const void *memory, uint32_t bytes);", "void *b2l
     assert header.count(line) == 1, line
 driver = driver.replace('#include "b2l_mfc.h"\n', "")
 SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-stays", "domain-stuck", "refused-stuck", "left-on", "left-on-idle", "rail-late", "buck-half",
-          "buck-other", "no-lens", "other-slot", "tried-once", "other-kernel", "tried-twice", "empty", "damaged", "off", "absent", "wrong-id", "held",
+          "buck-other", "no-lens", "no-rom", "bad-rom", "other-slot", "tried-once", "other-kernel", "tried-twice", "empty", "damaged", "off", "absent", "wrong-id", "held",
           "rail-other", "rail-fails", "sysmmu-refuses", "no-frames", "domain-dead", "monitor-refuses", "no-memory", "panel-off", "no-chip", "tele-dies", "tele-hiccup",
           "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting", "slack", "fast-beat",
-          "round", "base-on", "base-other", "base-fails", "by-hand", "hard-tried", "hard-gone", "hard-mute", "hard-breaks"]
+          "round", "base-on", "base-other", "base-fails", "by-hand", "hard-tried", "hard-gone", "hard-mute", "hard-breaks",
+          "iris-gone", "iris-off", "iris-stuck", "iris-test", "iris-still", "iris-mute", "iris-dead"]
 MUTANTS = [
     ("a bus faster than its chips", "by-hand", "\twhile (now_ns() < until) {\n", "\twhile (now_ns() < until && ns > 1000) {\n"),
     ("a sleep for every rest of a bus", "by-hand", "\tconst uint64_t until = now_ns() + ns;\n", "\tconst uint64_t until = 0;\n\n\tdelay((int)(ns / 1000 + 1));\n"),
@@ -50,7 +51,7 @@ MUTANTS = [
     ("the clocks not put back", "whole", "\t\tclocks_back();\n", ""),
     ("a supply left on", "whole", "if ((cam.rails_mine & (1u << rail)) == 0) {", "if ((cam.rails_mine & (1u << rail)) == 0 || rail == B2L_CAM_RAIL_LINK) {"),
     ("a supply found on left on", "rail-late", "\t\tif (found == B2L_CAM_FOUND_ON) {\n", "\t\tif (found == B2L_CAM_FOUND_ON) {\n\t\t\tcam.rails_mine &= ~(1u << rail);\n"),
-    ("the supplies a restart left on not looked for", "left-on", "\tif (!swept) {\n", "\tif (false) {\n"),
+    ("the supplies a restart left on not looked for", "left-on", "\t\treturn EIO;\n\t}\n\tif (!swept) {\n", "\t\treturn EIO;\n\t}\n\tif (false) {\n"),
     ("nor when no camera is opened", "left-on-idle", "\t\tthread_call_enter_delayed(sweep_call, at);\n", ""),
     ("BUCK2 told its voltage while half on", "buck-half", "\t\tif (!chip_put(r.chip, r.reg, was & (uint8_t)~on)) {\n\t\t\treturn false;\n\t\t}\n", ""),
     ("a supply's voltage changed under somebody", "rail-other", "if (found == B2L_CAM_FOUND_OTHER) {", "if (false) {"),
@@ -86,6 +87,8 @@ MUTANTS = [
     ("on with nobody there", "whole", "if (now_ns() - cam.read_at > UNREAD_MS * NSEC_PER_MSEC) {", "if (false) {"),
     ("the slots counted from 0 whatever is seen", "other-slot", "fresh = alone ? all & ~cam.written : 0;", "fresh = 0 & all;"),
     ("the lens thrown to its rest", "whole", "\twhile (cam.lens_at > 0 && lens_go(", "\twhile (false && lens_go("),
+    ("a memory of nothing taken for the lens's places", "bad-rom", "\t\tif (answer == BUS_OK) {\n\t\t\tknown[cam.which] = b2l_cam_lens_measured(rom, cam.which == B2L_CAM_WIDE);\n", "\t\tif (answer == BUS_OK) {\n\t\t\tknown[cam.which] = (struct b2l_cam_lens_places){ 194, 391 };\n"),
+    ("the lens's places read with every stream", "whole", "known[cam.which].far == 0 && tries[cam.which] < 3", "true"),
     ("two cameras at once", "switch", "\t\tstop(\"another camera is asked for\");\n", "\t\tbzero(&cam, sizeof(cam));\n"),
     ("a telephoto that failed is offered again", "tele-dies", "|| gave[i] ? FAILURES_MOST : 1)", "|| gave[i] ? FAILURES_MOST : 9)"),
     ("a telephoto that worked lost with one fault", "tele-hiccup", "|| gave[i] ? FAILURES_MOST : 1)", "? FAILURES_MOST : 1)"),
@@ -95,7 +98,7 @@ MUTANTS = [
     ("a start that goes on as the phone goes off", "goes-off-starting", "\tif (halting && us > AWAKE_MOST_US) {", "\tif (us > AWAKE_MOST_US && false) {"),
     ("a phone that waits for its camera", "goes-off-busy", "for (unsigned ms = 0; ms < LOCK_WAIT_MS; ms++) {", "for (unsigned ms = 0; ms < 5 * LOCK_WAIT_MS; ms++) {"),
     ("a damaged table sent", "damaged", "if (digest[i] != b2l_cam_slot_image.sha256[i]) {", "if (digest[0] != digest[0] + 0 * i) {"),
-    ("what the phone keeps on not switched on", "whole", "\tbases_up();\n", ""),
+    ("what the phone keeps on not switched on", "whole", "\tbases_up();\n\tbzero(&cam, sizeof(cam));\n\tcam.s = &b2l_cam_sensors[which];\n", "\tbzero(&cam, sizeof(cam));\n\tcam.s = &b2l_cam_sensors[which];\n"),
     ("BUCK1 on before its voltage", "whole", "\t\tif (!told) {\n\t\t\tok = chip_put(1, b->volts, b->want);\n\t\t}\n", ""),
     ("the buck-boost on at any voltage", "base-other", "ok = (told ? volts : b->want) <= b->most && chip_put(", "ok = chip_put("),
     ("a sleeper woken at the frame's end", "slack", "#define FRAME_EARLY_US          3000u", "#define FRAME_EARLY_US          1000u"),
@@ -104,6 +107,14 @@ MUTANTS = [
     ("a frame reckoned by a pointer that has been round", "round", "const bool lately = now < cam.ended_at + 3 * frame,", "const bool lately = true,"),
     ("one time for two frames", "fast-beat", "cam.ended_at = b2l_cam_beat(cam.ended_at, now, frame);", "cam.ended_at += now > cam.ended_at ? (now - cam.ended_at) / frame * frame : 0;"),
     ("nothing said of what a dead sensor lives on", "absent", "\t\texplain_power(\"did not start\");\n", ""),
+    ("the iris's processor let go into its loader", "whole", "\tb2l_pins_rmw((volatile uint32_t *)(boot + PIN_CON), 0xf, 1);\n", ""),
+    ("the iris told before it is ready", "iris-test", "tries < 10 && *status != 1 && !halting", "tries < 1 && *status != 1 && !halting"),
+    ("the iris's supplies left on", "whole", "\tiris_down();\n\t(void)hard_bus(false);\n", "\t(void)hard_bus(false);\n"),
+    ("frames of a moving iris said to stand", "whole", "h.aperture = b2l_cam_iris_of(&cam.iris, s, &e, cam.sure || cam.ended_at < one ? cam.ended_at : cam.ended_at - one);", "h.aperture = cam.iris.now;"),
+    ("the exposure changed though the iris did not move", "iris-stuck", "a != cam.iris.now && !iris_go(a, b != 0) ? EIO :", "a != cam.iris.now && !iris_go(a, b != 0) && b == 0 ? EIO :"),
+    ("an iris that does not move used", "iris-still", "\tiris_wanted = moves == 3 && !still;\n", ""),
+    ("the iris's test leaves its bus's supply on", "iris-test", "\t(void)rail_off(B2L_CAM_RAIL_IO);\n\tiris_seen", "\tiris_seen"),
+    ("the iris forgotten between two streams", "whole", "\tiris_last = tenths;\n", ""),
     ("an app given the camera", "whole", "\t\treturn EPERM;\n", ""),
 ]
 

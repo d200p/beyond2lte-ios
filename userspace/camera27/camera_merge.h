@@ -15,6 +15,9 @@
  *      or was not laid right, the first frame's own is kept. That is decided for each cosine: a passer-by leaves no ghost;
  *   3. how much noise is left is written down for each tile, and camera_still.h takes only that much off.
  *
+ *   4. (round 152) where all of them are white, a frame taken for it with a quarter of the light, laid over them in the same way,
+ *      says what is there: the sky over a street, a lamp in a room. The picture's white is then that much further up.
+ *
  * How much noise there is, is reckoned (still_noise()) and then measured: by the quickest cosines of what two frames differ in.
  */
 #ifndef CAMERA_MERGE_H
@@ -58,7 +61,8 @@ struct merge_frame {
 	uint32_t sharp;
 };
 struct merge {
-	struct merge_frame frame[ISP_MERGE_MOST];
+	struct merge_frame frame[ISP_MERGE_MOST + 1];   /* the darker one after the others */
+	bool dark;
 	unsigned frames, levels;
 	int tiles_w, tiles_h;           /* of the finest level */
 	float sigma;                    /* the noise of a cell's four sites together, at the picture's mean */
@@ -98,11 +102,31 @@ merge_levels(void *context, size_t which)
 			o[x] = (uint16_t)l;
 			o[x + 1] = (uint16_t)r;
 		}
-		if (a->times != 1) {
+		if (m->dark && which == m->frames) {
+			/* (each site no brighter than the first's can be: a darker frame has more there, and would be laid elsewhere for it) */
+			const int cut = (int)f->black + (int)(WHITE / a->times);
+
+			u = a->raw + (size_t)(2 * y) * f->stride;
+			d = u + f->stride;
+			for (int x = 0; x < a->level[0].w; x++) {
+				const int k = 2 * (x & 1);
+				const uint8_t *restrict p = u + (x >> 1) * 5, *restrict q = d + (x >> 1) * 5;
+				const int s[4] = { p[k] << 2 | (p[4] >> 2 * k & 3), p[k + 1] << 2 | (p[4] >> (2 * k + 2) & 3),
+					q[k] << 2 | (q[4] >> 2 * k & 3), q[k + 1] << 2 | (q[4] >> (2 * k + 2) & 3) };
+				int l = 0;
+
+				for (int i = 0; i < 4; i++) {
+					l += s[i] < cut ? s[i] : cut;
+				}
+				const float v = (float)(l - black) * a->times + (float)black;
+
+				o[x] = (uint16_t)(v < 0 ? 0 : v + 0.5f);
+			}
+		} else if (a->times != 1) {
 			for (int x = 0; x < a->level[0].w; x++) {
 				const float v = (float)(o[x] - black) * a->times + (float)black;
 
-				o[x] = (uint16_t)(v < 0 ? 0 : v > 65000 ? 65000 : v + 0.5f);
+				o[x] = (uint16_t)(v < 0 ? 0 : v + 0.5f);
 			}
 		}
 	}
@@ -411,6 +435,84 @@ merge_tile(const struct merge *m, int x, int y, float tile[4][8][8])
 	return kept * kept + left / (float)(m->frames * m->frames);
 }
 
+/* a cell's brightest site, and how surely it is one of the lights rather than what is before them */
+static float
+merge_top(float tile[4][8][8], int j, int i)
+{
+	float top = tile[0][j][i];
+
+	for (int c = 1; c < 4; c++) {
+		top = tile[c][j][i] > top ? tile[c][j][i] : top;
+	}
+	return top;
+}
+
+static float
+merge_lit(float top)
+{
+	const float v = (top / WHITE - 0.55f) / 0.2f;
+
+	return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+/*
+ * Where the others are near white it is the darker frame's, as bright as they are. The sites of such a cell that are far from
+ * white were seen well by the others, and stay: at an edge that one, laid by whole cells, may be a site off. Where it has a cell
+ * much darker, that is such an edge, and the brightest cell beside it is taken; or something was there that has moved: nobody
+ * knows what is behind it, and all four of its sites are as white as white gets (left as it is, or one by one, it would be pink
+ * or green beside what is brighter).
+ */
+static void
+merge_lights(const struct merge *m, int x, int y, float tile[4][8][8])
+{
+	const struct merge_frame *a = &m->frame[m->frames];
+	const struct merge_place p = merge_where(m, a, x, y);
+	const float white = a->times * WHITE;
+	float other[4][8][8], share[8][8], lit[8][8], most = 0;
+
+	for (int j = 0; j < 8; j++) {
+		for (int i = 0; i < 8; i++) {
+			const float v = (merge_top(tile, j, i) / WHITE - 0.8f) / 0.14f;
+
+			share[j][i] = v < 0 ? 0 : v > 1 ? 1 : v;
+			most = v > most ? v : most;
+		}
+	}
+	if (most <= 0) {
+		return;
+	}
+	merge_take(a, x + 2 * p.x, y + 2 * p.y, other);
+	for (int j = 0; j < 8; j++) {
+		for (int i = 0; i < 8; i++) {
+			lit[j][i] = merge_lit(merge_top(other, j, i));
+		}
+	}
+	for (int j = 0; j < 8; j++) {
+		for (int i = 0; i < 8; i++) {
+			const float here = lit[j][i];
+			int bj = j, bi = i;
+
+			if (share[j][i] <= 0) {
+				continue;
+			}
+			for (int v = j > 0 ? j - 1 : 0; here < 1 && v <= j + 1 && v < 8; v++) {
+				for (int h = i > 0 ? i - 1 : 0; h <= i + 1 && h < 8; h++) {
+					if (lit[v][h] > lit[bj][bi]) {
+						bj = v;
+						bi = h;
+					}
+				}
+			}
+			for (int c = 0; c < 4; c++) {
+				const float had = tile[c][j][i], v = (had / WHITE - 0.4f) / 0.4f, full = v < 0 ? 0 : v > 1 ? 1 : v;
+				const float beside = (1 - here) * lit[bj][bi], unknown = 1 - here - beside;
+
+				tile[c][j][i] += share[j][i] * (full * here * (other[c][j][i] - had) + full * beside * (other[c][bj][bi] - had) + unknown * (white - had));
+			}
+		}
+	}
+}
+
 static void
 merge_piece(void *context, size_t piece)
 {
@@ -429,6 +531,10 @@ merge_piece(void *context, size_t piece)
 		for (int i = 0; i < o->tiles_w; i++) {
 			const int x = (i - 1) * MERGE_STEP, y = (j - 1) * MERGE_STEP;
 			const float left = merge_tile(m, x, y, tile);
+
+			if (m->dark) {
+				merge_lights(m, x, y, tile);
+			}
 
 			/* (a row of tiles that two pieces need is made by both) */
 			if (j < to || to == o->tiles_h - 1) {
@@ -511,7 +617,8 @@ isp_merged_free(struct isp_merged *merged)
 }
 
 struct isp_merged *
-isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw, unsigned frames, isp_apply *run, unsigned *first)
+isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw, unsigned frames, const struct hakios_camera_frame *dark,
+    const uint8_t *dark_raw, isp_apply *run, unsigned *first)
 {
 	struct merge m = { .noise = 1 };
 	const struct hakios_camera_frame *n = f[0];
@@ -525,7 +632,7 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	for (unsigned i = 0; i < frames && m.frames < ISP_MERGE_MOST; i++) {
 		const float times = merge_light(f[i]) > 0 ? merge_light(n) / merge_light(f[i]) : 0;
 
-		if (f[i]->width != n->width || f[i]->height != n->height || f[i]->stride != n->stride || f[i]->sensor != n->sensor ||
+		if (f[i]->width != n->width || f[i]->height != n->height || f[i]->stride != n->stride || f[i]->sensor != n->sensor || f[i]->aperture != n->aperture ||
 		    f[i]->bayer != n->bayer || f[i]->black != n->black || times > MERGE_LIGHT || times * MERGE_LIGHT < 1) {
 			continue;
 		}
@@ -536,6 +643,15 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	if (m.frames < 2) {
 		return NULL;
 	}
+	if (dark != NULL && dark_raw != NULL && merge_light(dark) > 0 && dark->width == n->width && dark->height == n->height && dark->stride == n->stride &&
+	    dark->sensor == n->sensor && dark->bayer == n->bayer && dark->black == n->black && dark->aperture == n->aperture) {
+		const float times = merge_light(n) / merge_light(dark);
+
+		m.dark = times > MERGE_LIGHT && times <= 16;
+		m.frame[m.frames] = (struct merge_frame){ .f = dark, .raw = dark_raw, .times = times, .gain = 1 };
+	}
+	const unsigned count = m.frames + m.dark;
+
 	for (int w = (int)n->width / 2, h = (int)n->height / 2; m.levels < MERGE_LEVELS && w >= 2 * MERGE_SIDE && h >= 2 * MERGE_SIDE; w /= 2, h /= 2) {
 		cells += (size_t)w * h;
 		m.levels++;
@@ -546,7 +662,7 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	m.tiles_w = merge_tiles((int)n->width / 2);
 	m.tiles_h = merge_tiles((int)n->height / 2);
 	tiles = (size_t)m.tiles_w * m.tiles_h;
-	m.memory = malloc(m.frames * (cells * sizeof(uint16_t) + 2 * tiles * sizeof(struct merge_place)));
+	m.memory = malloc(count * (cells * sizeof(uint16_t) + 2 * tiles * sizeof(struct merge_place)));
 
 	const int out_w = ((int)n->width + MERGE_STEP - 1) / MERGE_STEP + 1, out_h = ((int)n->height + MERGE_STEP - 1) / MERGE_STEP + 1;
 
@@ -556,13 +672,14 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 		free(m.out);
 		return NULL;
 	}
-	*m.out = (struct isp_merged){ .width = (int)n->width, .height = (int)n->height, .tiles_w = out_w, .tiles_h = out_h };
+	*m.out = (struct isp_merged){ .width = (int)n->width, .height = (int)n->height, .tiles_w = out_w, .tiles_h = out_h,
+	    .times = m.dark ? m.frame[m.frames].times : 1 };
 	m.out->mosaic = (float *)(void *)(m.out + 1);
 	m.out->less = m.out->mosaic + (size_t)n->width * n->height;
-	for (unsigned i = 0; i < m.frames; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		struct merge_frame *a = &m.frame[i];
 		struct merge_place *places = (struct merge_place *)(void *)m.memory;
-		uint16_t *p = (uint16_t *)(void *)(places + 2 * tiles * m.frames) + cells * i;
+		uint16_t *p = (uint16_t *)(void *)(places + 2 * tiles * count) + cells * i;
 
 		a->place = places + 2 * tiles * i;
 		for (unsigned l = 0; l < m.levels; l++) {
@@ -570,7 +687,7 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 			p += (size_t)a->level[l].w * a->level[l].h;
 		}
 	}
-	run(m.frames, &m, merge_levels);
+	run(count, &m, merge_levels);
 
 	/* the sharpest of the newest three (of the same exposure as the newest, whose tone curve it gets), if it is so by a little */
 	unsigned best = 0;
@@ -593,7 +710,7 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 		level += top->p[i];
 	}
 	m.sigma = 2 * __builtin_sqrtf(merge_noise((float)(level / (uint64_t)(top->w * top->h)) / 4 - n->black, m.frame[0].gain));
-	run(m.frames, &m, merge_lay);
+	run(count, &m, merge_lay);
 	m.noise = merge_measured(&m);
 	run(MERGE_PIECES, &m, merge_piece);
 

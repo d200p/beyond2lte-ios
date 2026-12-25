@@ -14,6 +14,17 @@
 #include <stdint.h>
 #include "hakios.camera.h"
 
+/*
+ * Lens shading: a gain for each colour at each point of a grid laid over the sensor (corners on its
+ * corners), between the points bilinear. Off until it is given one (isp_lsc_from_flat(), isp_tune()).
+ */
+#define LSC_W           17
+#define LSC_H           13
+struct isp_lsc {
+	bool            on;
+	float           gain[3][LSC_H][LSC_W];
+};
+
 struct isp_stats {
 	double          mean[3];        /* R, G, B above black, in 10-bit steps */
 	double          bright;         /* the level of green that 1 % of the cells are above */
@@ -34,17 +45,12 @@ struct isp_stats {
 	float           at[GREY_PLACES], at_grey[GREY_PLACES][2];
 	double          spot;           /* green's mean in AE's window (isp->ae_window), when it is a small one */
 	uint32_t        spot_cells;     /* (0: it is not) */
-};
-
-/*
- * Lens shading: a gain for each colour at each point of a grid laid over the sensor (corners on its
- * corners), between the points bilinear. Off until it is given one (isp_lsc_from_flat(), isp_tune()).
- */
-#define LSC_W           17
-#define LSC_H           13
-struct isp_lsc {
-	bool            on;
-	float           gain[3][LSC_H][LSC_W];
+	/*
+	 * For the tone (isp_tone(), round 152), green as the picture has it, the lens's shading put right, 1 being white: the mean of
+	 * its logarithm, the middle counting for more; that of AE's window; around each point of the shading's grid; and the
+	 * level that one cell in 150 is darker than.
+	 */
+	float           key, spot_key, around[LSC_H][LSC_W], low;
 };
 
 /*
@@ -94,12 +100,14 @@ struct isp_merged {
 	float           *mosaic, *less;
 	float           mean, noise;    /* less's mean; the noise measured, over the reckoned (its square) */
 	unsigned        frames;
+	float           times;          /* how many times the sensor's white it goes up to (1: no darker frame is in it) */
 	int             moved;          /* sites, the furthest of the picture's middle */
 };
 
 struct isp {
 	const struct isp_merged *merged;        /* the photograph is made of this and not of the frame's own bytes (NULL: it is) */
 	float           wb[3];          /* the white balance's gains, green 1 */
+	float           range;          /* a photograph: its white is so many times the sensor's (0 as 1): isp_range() */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	float           lens_zoom;      /* the lens's own over the camera's (the telephoto for the back camera: 2; 0 as 1) */
@@ -109,7 +117,18 @@ struct isp {
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve (isp_tone()'s) */
 	float           srgb[4096];     /* that curve alone, 0 to 255 */
 	float           detail;         /* how much of what only single pixels show the preview gets (isp_init(): 1.2; 0: none) */
-	float           lift, toned;    /* how much the darks are raised, and in the table as it is (0: isp_init()'s) */
+	/* the tone (isp_tone()): the curve, 0 to 255 with what is after the point; what it was made of; the darker places' own gain */
+	float           curve[4097], logs[1024];
+	struct isp_toned {
+		float           power;          /* the levels to this power: 1 none, 0.5 the most */
+		float           most;           /* and no level by more than this */
+		float           black;          /* what is black */
+	} tone, toned;                          /* now, and in the table as it is (power 0: isp_init()'s) */
+	float           local[LSC_H][LSC_W];
+	float           corner[2];      /* the lens's shading: 1 + [0] r^2 + [1] r^4, r 1 in the corner */
+	bool            iris;           /* it is the lens with two apertures ... */
+	uint32_t        aperture;       /* ... and this one is in force, in tenths (0: not known) */
+	uint32_t        iris_rest;      /* frames until it may be moved again */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
 	uint32_t        unseen;         /* frames since then that did not have it */
@@ -131,8 +150,8 @@ struct isp {
 };
 
 void isp_init(struct isp *isp);
-/* the tone curve for the exposure as isp_ae() has it: each frame, after it */
-void isp_tone(struct isp *isp);
+/* the tone for the frame's levels, its gain over the least and its lux index (higher: darker): each frame, after isp_ae() */
+void isp_tone(struct isp *isp, const struct isp_stats *s, float gain, float lux);
 /*
  * A colour matrix and a lens shading for a sensor without tables of its own: the matrix is the sensor's (isp_own_tuning()) for the
  * light the white balance is at, or what is typical of a phone's; gain: the frame's over the least.
@@ -143,7 +162,7 @@ void isp_general(struct isp *isp, float gain);
  * green's steps between neighbouring blocks of 4x4 cells, over green's level squared -- higher is sharper,
  * the same scene at any exposure the same; and green's mean level there (level, may be NULL).
  */
-float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level);
+float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, uint32_t block, float *level);
 /* the levels, from every 4th cell of every 4th pair of lines (with the processor's lens shading and white balance, if isp) */
 void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
 /*
@@ -152,6 +171,11 @@ void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, con
  * change of the bias goes in at once and whole, also with AE locked: how much more light it is, is known without looking.
  */
 bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c);
+/*
+ * The iris (S10 port, round 152), after isp_ae(): true when it is to be moved, `c' the command for it and the exposure that keeps the
+ * picture as bright.
+ */
+bool isp_iris(struct isp *isp, const struct hakios_camera_frame *f, struct hakios_camera_command *c);
 /*
  * The white balance: grey world -- of the nearly grey, when enough is -- kept to the line of the
  * tuning's reference lights when there is one, a little of the way at a time.
@@ -178,10 +202,17 @@ void isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_fra
  * Frames of one sensor, the newest first, made one: NULL when there are not two that go together, or no memory. `*first' is
  * which of them it looks like: that one's header goes to isp_render_still_nv12() with it. `run' does work(context, i) for all i
  * below n, in any order, at once if it can. isp_merged_free() when the photograph is made.
+ *
+ * `dark', `dark_raw' (or NULL): one more frame of the same scene with a shorter exposure, for what is white in the others.
  */
 typedef void isp_apply(size_t n, void *context, void (*work)(void *context, size_t i));
-struct isp_merged *isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw, unsigned frames, isp_apply *run,
-    unsigned *first);
+struct isp_merged *isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw, unsigned frames,
+    const struct hakios_camera_frame *dark, const uint8_t *dark_raw, isp_apply *run, unsigned *first);
+/* how many times the sensor's white a photograph of `merged' needs, 1 to 8; and the tone curve for that many (isp->range too) */
+float isp_range(const struct isp *isp, const struct isp_merged *merged);
+void isp_tone_range(struct isp *isp, float range);
+/* is a darker frame worth taking for a photograph now, after a frame like this one: `c' the exposure for it */
+bool isp_dark(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c);
 void isp_merged_free(struct isp_merged *merged);
 /*
  * Lens shading measured from a frame of a flat field (a white sheet held over the lens, evenly lit):

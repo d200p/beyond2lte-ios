@@ -17,7 +17,7 @@ static uint32_t volts(const struct b2l_cam_rail *r)
 {
 	if (r->chip == 0) {
 		const uint32_t n = r->value & 0x3f, ldo = r->reg - 2u;
-		return ldo == 5 || ldo == 6 ? 1800000 + 25000 * n : ldo == 3 ? 700000 + 25000 * n : 700000 + 12500 * n;
+		return ldo >= 5 && ldo <= 7 ? 1800000 + 25000 * n : ldo == 3 ? 700000 + 25000 * n : 700000 + 12500 * n;
 	}
 	const uint32_t n = r->value & 0x7f, ldo = r->reg - 0x1du;
 	return ldo >= 3 && ldo <= 5 ? 600000 + 12500 * n : 600000 + 25000 * n;
@@ -29,6 +29,7 @@ static const uint32_t wanted[B2L_CAM_RAILS] = {
 	[B2L_CAM_RAIL_TELE_IO] = 1800000, [B2L_CAM_RAIL_ULTRA_IO] = 1800000, [B2L_CAM_RAIL_TELE_ANALOG] = 2800000,
 	[B2L_CAM_RAIL_TELE_LENS] = 2800000, [B2L_CAM_RAIL_FRONT_ANALOG] = 2950000, [B2L_CAM_RAIL_WIDE_LENS] = 3300000,
 	[B2L_CAM_RAIL_ULTRA_ANALOG] = 2800000, [B2L_CAM_RAIL_FRONT_LENS] = 2800000,
+	[B2L_CAM_RAIL_IRIS_MOTOR] = 2800000, [B2L_CAM_RAIL_IRIS_CORE] = 1800000,
 };
 static void supplies(void)
 {
@@ -37,11 +38,11 @@ static void supplies(void)
 		const struct b2l_cam_rail *r = &b2l_cam_rails[i];
 		assert(volts(r) == wanted[i] && (r->value & B2L_CAM_RAIL_ON) != 0);
 		for (unsigned j = 0; j < i; j++) assert(b2l_cam_rails[j].chip != r->chip || b2l_cam_rails[j].reg != r->reg);
-		if (r->chip == 0) { assert(r->reg >= 3 && r->reg <= 8); continue; }
+		if (r->chip == 0) { assert(r->reg >= 3 && r->reg <= 9); continue; }
 		assert(b2l_pb02_ldo_value(r->reg) == r->value);
 		allowed++;
 	}
-	assert(allowed == 12);
+	assert(allowed == 13);
 	/* the guard lets nothing else through: every register, every value, whatever the register's converter holds */
 	static const uint8_t held[] = { 0, 0x40, 0x70, 0x71, 0x8f, 0x90, 0x91, 0xff };
 	for (unsigned ctrl = 0; ctrl < 256; ctrl += 1) for (unsigned h = 0; h < sizeof(held); h++) for (unsigned reg = 0; reg < 256; reg++) for (unsigned value = 0; value < 256; value++) {

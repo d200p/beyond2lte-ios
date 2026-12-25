@@ -107,6 +107,20 @@ static void errors(const struct isp *isp, const uint8_t *rgb, double e[2]) {
  e[0] /= (PW - 16.0) * (PH - 16); e[1] /= (PW - 16.0) * (PH - 16);
 }
 
+/* the levels isp_tone() goes by: above and below the middle, and what hardly anything is darker than */
+static void levels(struct isp_stats *s, double above, double below, float low) {
+ memset(s, 0, sizeof *s); s->low = low; s->key = (float)((log(above) + log(below)) / 2);
+ for (int y = 0; y < LSC_H; y++) for (int x = 0; x < LSC_W; x++) s->around[y][x] = (float)log(y < LSC_H / 2 ? above : below);
+}
+/* a sky over a ground, both grey under daylight, through a lens that loses light towards its corners as the ultra-wide does */
+static uint8_t *outdoors(struct hakios_camera_frame *f, int sky, int ground) {
+ uint8_t *raw = frame(f, 1, 1, false, 0); int r, b; cell_places(1, &r, &b);
+ for (uint32_t y = 0; y < f->height; y++) for (uint32_t x = 0; x < f->width; x++) {
+  const int s = (int)((y & 1) * 2 + (x & 1)); const double dx = 2.0 * x / f->width - 1, dy = 2.0 * y / f->height - 1, r2 = 0.64 * dx * dx + 0.36 * dy * dy;
+  const double v = (y < f->height / 2 ? sky : ground) / (1 + 2.8 * r2 + r2 * r2) * (s == r ? 0.5 : s == b ? 0.6 : 1); const int q = (int)(v + 64.5);
+  uint8_t *g = raw + (size_t)y * f->stride + x / 4 * 5; g[x % 4] = (uint8_t)(q >> 2); g[4] = (uint8_t)((g[4] & ~(3 << (2 * (x % 4)))) | (q & 3) << (2 * (x % 4))); }
+ return raw;
+}
 int main(void) {
  static struct isp isp; struct hakios_camera_frame f; uint8_t *raw; double was[2], is[2];
  static const struct { uint32_t bayer, gain; bool noisy; unsigned broken; double y, c; } cases[] = {
@@ -167,14 +181,51 @@ int main(void) {
  /* the typical colours: white is white at any gain, a red field is redder than the sensor saw it */
  for (float g = 1; g < 40; g *= 2) { isp_general(&isp, g); for (int i = 0; i < 3; i++) { float s = isp.ccm[i][0] + isp.ccm[i][1] + isp.ccm[i][2]; assert(s > 0.999f && s < 1.001f && isp.ccm[i][i] > 1); } }
  /* the tone curve: rising, black black, white white; held-back exposure raises the darks, not the lights; goes there bit by bit */
- isp_init(&isp); isp.held = 1; isp_tone(&isp);
- uint8_t plain[4096]; memcpy(plain, isp.gamma, 4096);
+ struct isp_stats st; uint8_t plain[4096];
+ isp_init(&isp); levels(&st, 0.2, 0.2, 0); isp_tone(&isp, &st, 1, 100); memcpy(plain, isp.gamma, 4096);
+ assert(isp.tone.power == 1 && isp.local[3][3] == 1);             /* well lit already: as it is */
  assert(plain[0] == 0 && plain[LUT_WHITE] == 255 && plain[4095] == 255 && plain[821] >= 125 && plain[821] <= 130);
- isp.held = 0.6; for (int i = 0; i < 100; i++) isp_tone(&isp);
- for (int i = 0; i < 4096; i++) assert(isp.gamma[i] >= plain[i] && (i == 0 || isp.gamma[i] >= isp.gamma[i - 1]));
- assert(isp.gamma[0] == 0 && isp.gamma[LUT_WHITE] == 255 && isp.gamma[300] >= plain[300] + 15 && isp.gamma[3700] <= plain[3700] + 4);
- isp.held = 1; memcpy(plain, isp.gamma, 4096); isp_tone(&isp);
- for (int i = 0; i < 4096; i++) assert(isp.gamma[i] >= plain[i] - 4 && isp.gamma[i] <= plain[i]);
+ /* a dark ground: raised, in one go for the first picture; what is bright a little, white not at all, always rising */
+ isp_init(&isp); levels(&st, 0.03, 0.03, 0); isp_tone(&isp, &st, 1, 100);
+ for (int i = 0; i < 4096; i++) assert(isp.gamma[i] >= plain[i] && (i == 0 || isp.gamma[i] >= isp.gamma[i - 1]) && isp.curve[i + 1] >= isp.curve[i] && isp.curve[i] - isp.gamma[i] <= 0.51 && isp.gamma[i] - isp.curve[i] <= 0.51);
+ printf("a dark ground: %d, plain %d; the lights %d, plain %d\n", isp.gamma[115], plain[115], isp.gamma[3700], plain[3700]);
+ assert(isp.gamma[0] == 0 && isp.gamma[LUT_WHITE] == 255 && isp.curve[4096] == 255 && isp.gamma[115] >= plain[115] + 38 && isp.gamma[3700] <= plain[3700] + 8);
+ assert(isp.gamma[115] >= 85 && isp.gamma[115] <= 125);                                                     /* (the ground itself: near the middle) */
+ /* nothing by more than so much: near black there is only noise to raise; and less of it at a high gain */
+ { float least = isp.curve[8]; assert(isp.tone.most > 4 && least < 5 * plain[8] + 5); isp_init(&isp); isp_tone(&isp, &st, 16, 100); assert(isp.tone.most < 2.3f && isp.curve[8] < least); }
+ /* at night it stays night, and with twice the light asked for (the levels have it already) the picture is brighter for it */
+ isp_init(&isp); isp_tone(&isp, &st, 1, 100); { float day = isp.curve[115]; isp_init(&isp); isp_tone(&isp, &st, 8, 430); printf("by day %d, at night %d\n", (int)day, (int)isp.curve[115]); assert(isp.curve[115] < day - 10);
+  isp_init(&isp); isp.bias = 2; levels(&st, 0.06, 0.06, 0); isp_tone(&isp, &st, 1, 100); printf("a stop more: %d\n", (int)isp.curve[230]); assert(isp.curve[230] > day + 25 && isp.curve[230] < 200); }
+ /* the sky over the ground: the ground gets more than the sky, by no more than two and a half times; the sky nothing */
+ isp_init(&isp); levels(&st, 0.7, 0.01, 0); isp_tone(&isp, &st, 1, 100);
+ assert(isp.local[0][8] < 1.02f && isp.local[LSC_H - 1][8] > 2 && isp.local[LSC_H - 1][8] <= 2.51f && isp.tone.power < 1);
+ for (int y = 1; y < LSC_H; y++) assert(isp.local[y][8] >= isp.local[y - 1][8] && isp.local[y][8] < isp.local[y - 1][8] * 1.75f);
+ /* haze: what hardly anything is darker than is black, up to a limit */
+ isp_init(&isp); levels(&st, 0.1, 0.1, 0.2f); isp_tone(&isp, &st, 1, 100); assert(isp.tone.black == TONE_BLACK && isp.gamma[40] == 0 && isp.gamma[200] > 30);
+ /* what is tapped is what is to look right: a bright thing tapped, and the dark around it is not raised */
+ isp_init(&isp); levels(&st, 0.03, 0.03, 0); st.spot_cells = 100; st.spot_key = logf(0.15f); isp_tone(&isp, &st, 1, 100); { float tapped = isp.tone.power; isp_init(&isp); st.spot_cells = 0; isp_tone(&isp, &st, 1, 100); assert(tapped > isp.tone.power + 0.15f); }
+ /* bit by bit, and there after a second or two; not at all while the exposure is locked */
+ isp_init(&isp); levels(&st, 0.2, 0.2, 0); isp_tone(&isp, &st, 1, 100); levels(&st, 0.03, 0.03, 0);
+ for (int i = 0, was; i < 60; i++) { was = isp.gamma[115]; isp_tone(&isp, &st, 1, 100); assert(isp.gamma[115] >= was && isp.gamma[115] <= was + 12); }
+ assert(isp.gamma[115] >= 85);
+ isp.ae_locked = true; memcpy(plain, isp.gamma, 4096); levels(&st, 0.2, 0.2, 0); for (int i = 0; i < 60; i++) isp_tone(&isp, &st, 1, 100); assert(!memcmp(plain, isp.gamma, 4096));
+ /* the colours: as much stronger as the levels are drawn together, greys grey */
+ isp_init(&isp); assert(isp_own_tuning(&isp, 1)); isp_general(&isp, 1); { float red = isp.ccm[0][0]; isp.tone.power = 0.6f; isp_general(&isp, 1); assert(isp.ccm[0][0] > red + 0.2f);
+  for (int i = 0; i < 3; i++) { float s = isp.ccm[i][0] + isp.ccm[i][1] + isp.ccm[i][2]; assert(s > 0.999f && s < 1.001f); } }
+ /* each lens's corners; a sensor that is not known has the least */
+ { const float want[5] = { 1.4f, 3.3f, 2.4f, 4.8f, 2.0f }; for (uint32_t i = 0; i < 5; i++) { isp_init(&isp); isp_own_tuning(&isp, i); isp_general(&isp, 1); assert(fabsf(isp.lsc.gain[1][0][0] - want[i]) < 0.01f && isp.lsc.gain[1][LSC_H / 2][LSC_W / 2] == 1); } }
+ /* against the light: a bright sky, a ground forty times darker (plain, its level would be 38 of 255), a lens that loses its corners. From the frame itself */
+ /* the wide lens at f/2.4 loses less; the others have no iris */
+ for (uint32_t i = 1; i < 3; i++) { isp_init(&isp); isp_own_tuning(&isp, i); isp.aperture = 24; isp_general(&isp, 1); assert(fabsf(isp.lsc.gain[1][0][0] - (i == 1 ? 2.61f : 2.4f)) < 0.01f); }
+ isp_init(&isp); assert(isp_own_tuning(&isp, 3)); isp_general(&isp, 1); raw = outdoors(&f, 700, 18);
+ isp_measure(&isp, &f, raw, &st); assert(st.key > logf(0.01f) && st.key < logf(0.2f) && st.around[1][8] > st.around[LSC_H - 2][8] + 2.5f && fabsf(st.around[1][8] - st.around[1][0]) < 0.35f);
+ for (int i = 0; i < 60; i++) { isp_measure(&isp, &f, raw, &st); isp_awb(&isp, &st); }
+ isp_tone(&isp, &st, 1, 60); isp_general(&isp, 1); printf("power %d of 1000, local %d and %d of 100, wb %d %d\n", (int)(isp.tone.power * 1000), (int)(isp.local[1][8] * 100), (int)(isp.local[LSC_H - 2][8] * 100), (int)(isp.wb[0] * 100), (int)(isp.wb[2] * 100)); isp_render_still_nv12(&isp, &f, raw, Y, PW + 11, C, PW + 6, PW, PH, 0, PH, false);
+ { int ground = Y[PH * 5 / 6 * (PW + 11) + PW / 2], corner = Y[(PH - 9) * (PW + 11) + 9], sky = Y[PH / 6 * (PW + 11) + PW / 2];
+   printf("out of doors: the sky %d, the ground %d, its corner %d\n", sky, ground, corner); assert(ground >= 55 && ground <= 130 && corner > ground - 18 && corner < ground + 18 && sky >= 225 && sky < 255); }
+ /* zoomed, the light is measured where the picture is */
+ { struct isp_stats all = st; isp.zoom = 4; isp_measure(&isp, &f, raw, &st); assert(st.cells == all.cells && st.neutral_cells == all.neutral_cells && fabsf((float)(st.mean[1] - all.mean[1])) > 5); isp.zoom = 1; }
+ free(raw);
  puts("camera photograph tests passed");
  return 0;
 }

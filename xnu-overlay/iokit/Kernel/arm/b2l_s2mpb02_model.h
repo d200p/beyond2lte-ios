@@ -36,7 +36,7 @@ b2l_pb02_ldo_value(uint8_t reg)
 	switch (reg) {
 	case 0x20: case 0x21: case 0x22:        /* LDO3, 4, 5: 1.05 V */
 		return 0xA4;
-	case 0x23: case 0x24: case 0x25:        /* LDO6, 7, 8: 1.8 V */
+	case 0x23: case 0x24: case 0x25: case 0x27: /* LDO6, 7, 8, 10: 1.8 V */
 		return 0xB0;
 	case 0x28: case 0x29: case 0x2C: case 0x2D: /* LDO11, 12, 15, 16: 2.8 V */
 		return 0xD8;

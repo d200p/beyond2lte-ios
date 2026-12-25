@@ -30,7 +30,7 @@
  * Boot arguments: b2l_camera=0 leaves the test pattern (as an empty slot does); b2l_camera_lenses= the sensors offered, a
  * bit for each number (2 wide, 4 front, 8 ultra-wide, 0x10 telephoto; 0x1e by itself; 6: the two of the builds before the
  * 142nd), which kern.b2l_camera_lenses tells the library in cameracaptured; b2l_camera_rear=N the back camera's frames from sensor N instead, to look at one in the Camera app;
- * b2l_camera_focus=0 leaves the lens motors alone; b2l_camera_bayer= the order of the colours told to iOS (0 RGGB, 1 GRBG,
+ * b2l_camera_focus=0 leaves the lens motors alone, b2l_camera_iris=0 the wide camera's aperture (2: only without its test after the start); b2l_camera_bayer= the order of the colours told to iOS (0 RGGB, 1 GRBG,
  * 2 GBRG, 3 BGGR; 1 by itself) and b2l_camera_black= the black level (64), should the picture's colours be wrong. Log lines
  * start with "B2L CAMERA:". docs/camera-bringup.md.
  */
@@ -164,6 +164,9 @@ void b2l_camera_quiesce(void);
 /* a rest on a bus, of which a clock is three (two low, one high): under 400 kHz with the pins' own time. Samsung runs these at 400 kHz and 1 MHz */
 #define SENSOR_BUS_NS           700u
 #define LENS_BUS_NS             2000u
+#define IRIS_BUS_NS             1000u
+#define IRIS_TEST_AFTER_MS      50000u          /* of the boot */
+#define IRIS_TEST_REST_MS       400u            /* between two moves, for who looks at the lens */
 #define PB03_BUS_NS             5000u
 #define STREAM_ON_MS            300u            /* and a frame: a sensor counts whole ones */
 #define UNREAD_MS               5000u           /* nobody reads: off */
@@ -178,7 +181,7 @@ void b2l_camera_quiesce(void);
 #define ROWS_AT_ONCE            4u
 
 /* the commands of userspace/camera27/hakios.camera.h, and its frame */
-enum { COMMAND_EXPOSURE = 1, COMMAND_KEEP, COMMAND_SENSOR, COMMAND_FOCUS };
+enum { COMMAND_EXPOSURE = 1, COMMAND_KEEP, COMMAND_SENSOR, COMMAND_FOCUS, COMMAND_APERTURE };
 struct frame_header {
 	char magic[8];
 	uint32_t header_bytes, width, height, stride, format, bayer, black;
@@ -186,7 +189,9 @@ struct frame_header {
 	uint32_t exposure_lines, line_ns, gain, gain_unity, gain_max, frame_lines, frame_lines_min, frame_lines_max, margin;
 	uint32_t sensor, focus;
 	uint32_t lenses;                /* the sensors that can be asked for, a bit each (reserved[0]: 0 from another kernel) */
-	uint32_t reserved[4];
+	uint32_t aperture;              /* tenths: 15, 24; 0xffff while it moves (reserved[1]: 0 from another kernel, and where there is one alone) */
+	uint32_t focus_far, focus_near; /* the lens's places for what is far and what is nearest (0: not known) */
+	uint32_t reserved[1];
 };
 _Static_assert(sizeof(struct frame_header) == 120, "hakios.camera.h's frame");
 
@@ -199,11 +204,12 @@ static LCK_MTX_DECLARE(camera_lock, &camera_grp);       /* all of what follows, 
 
 static bool offered;                            /* the slot holds tables, and no boot argument says no */
 static uint32_t lenses, rear;
-static bool focus_wanted = true;
+static bool focus_wanted = true, iris_wanted = true, iris_seen;     /* (seen: it has moved in this boot, by its test or in a stream) */
+static uint32_t iris_last = B2L_CAM_F15;        /* where the last stream left it */
 static uint32_t bayer = B2L_CAM_BAYER_GRBG, black = B2L_CAM_BLACK;
 static uint64_t made_at;
 static uint8_t kernel_digest[32];
-static thread_call_t unread_call, sweep_call;
+static thread_call_t unread_call, sweep_call, iris_call;
 
 static vm_offset_t pins[2], cmgp, pmu, cmu_top, cmu, sysreg, dma_top, sysmmu, phy, links[B2L_CAM_LINKS], dmas[B2L_CAM_LINKS];
 static uint32_t *tables;
@@ -308,6 +314,10 @@ static struct {
 	uint32_t gain_most;
 	bool lens;
 	uint32_t lens_at;
+	struct b2l_cam_lens_places places;
+	struct wires iris_bus;
+	struct b2l_cam_iris iris;
+	uint64_t iris_up_at;            /* 0: it is not switched on */
 	uint32_t slot_bytes, slot_offset, written;
 	uint64_t sequence, started_at, read_at, ended_at;       /* nanoseconds */
 	uint32_t last;                  /* where the DMA's pointer was for the frame handled last; B2L_CAM_SLOTS: there was none */
@@ -1140,6 +1150,31 @@ lens_go(uint32_t position)
 	return true;
 }
 
+/* what its maker wrote down of this lens, read once in a boot: only read, and only these bytes */
+static void
+lens_measured(void)
+{
+	static struct b2l_cam_lens_places known[B2L_CAM_COUNT];
+	static uint8_t tries[B2L_CAM_COUNT];
+	const uint16_t from = cam.s->lens_rom;
+	const uint8_t out[2] = { (uint8_t)(from >> 8), (uint8_t)from };
+	uint8_t rom[B2L_CAM_ROM_BYTES];
+
+	if (from != 0 && known[cam.which].far == 0 && tries[cam.which] < 3) {
+		tries[cam.which]++;
+		bzero(rom, sizeof(rom));
+
+		const int answer = bus_message(&cam.lens_bus, B2L_CAM_ROM_ADDRESS, out, 2, rom, sizeof(rom));
+
+		if (answer == BUS_OK) {
+			known[cam.which] = b2l_cam_lens_measured(rom, cam.which == B2L_CAM_WIDE);
+		}
+		say("%s: its lens, as its maker measured it: %s; %u for what is far, %u for the nearest%s\n", cam.s->name, bus_said(answer),
+		    known[cam.which].far, known[cam.which].near, known[cam.which].far == 0 ? " (not known: its whole travel is searched)" : "");
+	}
+	cam.places = known[cam.which];
+}
+
 static void
 lens_up(void)
 {
@@ -1156,8 +1191,15 @@ lens_up(void)
 		say("%s: no lens motor at %#x (%s, product %02x): the picture is not focused\n", cam.s->name, cam.s->lens_address, bus_said(answer), product);
 		return;
 	}
+	lens_measured();
 	cam.lens = lens_put(B2L_CAM_LENS_MODE, B2L_CAM_LENS_SLEEP) && lens_go(B2L_CAM_LENS_FIRST);
 	cam.lens = pause_us(2000) && cam.lens && lens_put(B2L_CAM_LENS_MODE, B2L_CAM_LENS_ACTIVE);
+	/* (what is far is sharp from the first frame on, or nearly: iOS's side takes it from there; a step at a time) */
+	while (cam.lens && cam.lens_at + B2L_CAM_LENS_BELOW < cam.places.far && pause_us(2000)) {
+		const uint32_t to = cam.places.far - B2L_CAM_LENS_BELOW;
+
+		cam.lens = lens_go(to - cam.lens_at > B2L_CAM_LENS_STEP ? cam.lens_at + B2L_CAM_LENS_STEP : to);
+	}
 }
 
 /* before its supply goes: walked to where it rests, then asleep */
@@ -1172,6 +1214,203 @@ lens_down(void)
 	}
 	(void)lens_put(B2L_CAM_LENS_MODE, B2L_CAM_LENS_SLEEP);
 	cam.lens = false;
+}
+
+static bool map_all(void);
+
+/* ---- the wide camera's iris (round 152: b2l_cam_model.h) --------------------------------------------------------------------------------- */
+
+static int
+iris_get(uint16_t reg, uint8_t *value)
+{
+	const uint8_t out[2] = { (uint8_t)(reg >> 8), (uint8_t)reg };
+
+	return bus_message(&cam.iris_bus, B2L_CAM_IRIS_ADDRESS, out, 2, value, 1);
+}
+
+static bool
+iris_put(uint16_t reg, uint8_t value)
+{
+	const uint8_t out[3] = { (uint8_t)(reg >> 8), (uint8_t)reg, value };
+
+	return bus_message(&cam.iris_bus, B2L_CAM_IRIS_ADDRESS, out, 3, NULL, 0) == BUS_OK;
+}
+
+static void
+iris_down(void)
+{
+	if (cam.iris_up_at == 0) {
+		return;
+	}
+	pin_out(0, B2L_CAM_GPG0, B2L_CAM_IRIS_RESET_PIN, false);
+	(void)rail_off(B2L_CAM_RAIL_IRIS_CORE);
+	(void)rail_off(B2L_CAM_RAIL_IRIS_MOTOR);
+	cam.iris_up_at = 0;
+	bzero(&cam.iris, sizeof(cam.iris));
+}
+
+/* its supplies and its reset, in Samsung's order. It is ready 20 ms later: the sensor's registers take longer than that */
+static void
+iris_up(void)
+{
+	const vm_offset_t boot = cmgp + B2L_CAM_IRIS_BOOT_BANK;
+
+	if (cam.which != B2L_CAM_WIDE || !iris_wanted) {
+		return;
+	}
+	cam.iris_up_at = now_ns();
+	cam.iris_bus = (struct wires){ pins[1], { B2L_CAM_IRIS_BANK, B2L_CAM_IRIS_BANK }, { B2L_CAM_IRIS_SCL, B2L_CAM_IRIS_SDA }, IRIS_BUS_NS, false };
+	pin_out(0, B2L_CAM_GPG0, B2L_CAM_IRIS_RESET_PIN, false);
+	b2l_pins_rmw((volatile uint32_t *)(boot + PIN_DAT), 1, 0);
+	b2l_pins_rmw((volatile uint32_t *)(boot + PIN_CON), 0xf, 1);
+	if (!rail_on(B2L_CAM_RAIL_IRIS_MOTOR) || !rail_on(B2L_CAM_RAIL_IRIS_CORE) || !pause_us(1000)) {
+		say("the iris cannot be switched on: it stays where it is\n");
+		iris_down();
+		return;
+	}
+	pin_out(0, B2L_CAM_GPG0, B2L_CAM_IRIS_RESET_PIN, true);
+	cam.iris_up_at = now_ns();
+}
+
+/* the blades sent there: this does not wait for them, the frames say when they stand */
+static bool
+iris_go(uint32_t tenths, bool exposed)
+{
+	uint8_t busy = 1;
+
+	for (unsigned tries = 0; tries < 6 && busy != 0; tries++) {
+		if ((tries != 0 && !pause_us(1000)) || iris_get(B2L_CAM_IRIS_GO, &busy) != BUS_OK) {
+			return false;
+		}
+	}
+	if (busy != 0 || !iris_put(B2L_CAM_IRIS_WHERE, b2l_cam_iris_place(tenths)) || !iris_put(B2L_CAM_IRIS_GO, 1)) {
+		return false;
+	}
+	cam.iris = (struct b2l_cam_iris){ cam.iris.now, tenths, now_ns(), exposed };
+	iris_last = tenths;
+	return true;
+}
+
+/* it is ready: true; *answer says how it was with the bus, *status what it said last */
+static bool
+iris_wait(uint8_t *status, int *answer)
+{
+	const uint64_t since = now_ns() - cam.iris_up_at;
+
+	*status = 0;
+	*answer = BUS_HELD;
+	if (since < B2L_CAM_IRIS_BOOT_US * NSEC_PER_USEC) {
+		(void)pause_us((uint32_t)(B2L_CAM_IRIS_BOOT_US - since / NSEC_PER_USEC));
+	}
+	for (unsigned tries = 0; tries < 10 && *status != 1 && !halting; tries++) {
+		if (tries != 0) {
+			(void)pause_us(3000);
+		}
+		*answer = iris_get(B2L_CAM_IRIS_STATUS, status);
+	}
+	return *answer == BUS_OK;
+}
+
+/* where the blades are, by the sensor beside them; 0: it does not say */
+static uint32_t
+iris_hall(void)
+{
+	uint8_t busy = 1, low = 0, high = 0;
+
+	if (!iris_put(B2L_CAM_IRIS_GO, B2L_CAM_IRIS_LOOK)) {
+		return 0;
+	}
+	for (unsigned tries = 0; tries < 8 && busy != 0; tries++) {
+		if (!pause_us(5000) || iris_get(B2L_CAM_IRIS_GO, &busy) != BUS_OK) {
+			return 0;
+		}
+	}
+	return busy == 0 && iris_get(B2L_CAM_IRIS_HALL, &low) == BUS_OK && iris_get(B2L_CAM_IRIS_HALL + 1, &high) == BUS_OK ? (uint32_t)(high << 8 | low) : 0;
+}
+
+/*
+ * Once in a boot, as the phone's owner asked for: the iris open, closed and open again, slowly enough to be seen in the lens, and
+ * each time where its sensor finds it. One that answers and does not move would have every picture's exposure wrong by 2.6 times:
+ * it is not used then. With the camera open there is no test: the stream has moved it already.
+ */
+static void
+iris_test(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	static const uint32_t to[3] = { B2L_CAM_F15, B2L_CAM_F24, B2L_CAM_F15 };
+	static uint32_t tries;
+	uint32_t found = 0, at[3] = { 0, 0, 0 };
+	uint8_t supply = 0, status = 0;
+	int answer = BUS_HELD;
+	unsigned moves = 0;
+
+	lck_mtx_lock(&camera_lock);
+	if (halting || broken || cam.s != NULL || iris_seen || !iris_wanted) {
+		lck_mtx_unlock(&camera_lock);
+		return;
+	}
+	if (!map_all() || b2l_s2mpb02_read(B2L_CAM_BUCK_CTRL, &supply) != 0) {
+		uint64_t later = 0;
+
+		lck_mtx_unlock(&camera_lock);
+		if (++tries < 4) {
+			clock_interval_to_deadline(5, NSEC_PER_SEC, &later);
+			thread_call_enter_delayed(iris_call, later);
+		}
+		return;
+	}
+	if (!swept) {
+		supplies_rest();
+	}
+	bases_up();
+	bzero(&cam, sizeof(cam));
+	cam.s = &b2l_cam_sensors[B2L_CAM_WIDE];
+	cam.which = B2L_CAM_WIDE;
+	/* (its bus's resistors may hang on the sensor's 1.8 V, which Samsung's kernel has on alone to read the calibration) */
+	if (rail_on(B2L_CAM_RAIL_IO)) {
+		iris_up();
+	}
+	if (cam.iris_up_at != 0 && iris_wait(&status, &answer)) {
+		found = iris_hall();
+		while (moves < 3 && !halting && iris_go(to[moves], false) && pause_us(IRIS_TEST_REST_MS * 1000)) {
+			at[moves++] = iris_hall();
+		}
+	}
+	const uint32_t open = at[0] > at[2] ? at[0] - at[2] : at[2] - at[0], apart = at[0] > at[1] ? at[0] - at[1] : at[1] - at[0];
+	const bool told = moves == 3 && at[0] != 0 && at[1] != 0 && at[2] != 0;
+	const bool still = told && (apart < B2L_CAM_IRIS_HALL_LEAST || open >= apart);
+
+	iris_down();
+	(void)rail_off(B2L_CAM_RAIL_IO);
+	iris_seen = moves == 3;
+	iris_wanted = moves == 3 && !still;
+	iris_last = B2L_CAM_F15;
+	say("the iris's test: its processor %s (status %02x), %u moves of 3; its sensor says %u as found, %u at f/1.5, %u at f/2.4, %u at f/1.5 again: %s%s\n",
+	    bus_said(answer), status, moves, found, at[0], at[1], at[2], moves < 3 ? "IT CANNOT BE USED" : still ? "IT DOES NOT MOVE, and is not used" :
+	    told ? "it opens and closes" : "told to move, not seen", cam.rails_mine == 0 ? "" : "; A SUPPLY MAY BE LEFT ON");
+	bzero(&cam, sizeof(cam));
+	lck_mtx_unlock(&camera_lock);
+}
+
+/* before the stream: does it answer, and to where the last stream had it. Without it there is a camera as there was before */
+static void
+iris_begin(void)
+{
+	static uint32_t told;
+	uint8_t status = 0;
+	int answer = BUS_HELD;
+
+	if (cam.iris_up_at == 0) {
+		return;
+	}
+	if (!iris_wait(&status, &answer) || !iris_go(iris_last, false)) {
+		say("the iris's processor at %#x: %s, status %02x: the aperture stays as it is\n", B2L_CAM_IRIS_ADDRESS, bus_said(answer), status);
+		iris_down();
+		return;
+	}
+	iris_seen = true;
+	if (told++ < 4) {
+		say("the iris's processor answers (status %02x): f/%u.%u\n", status, iris_last / 10, iris_last % 10);
+	}
 }
 
 /* ---- the exposure ------------------------------------------------------------------------------------------------------------------ */
@@ -1388,6 +1627,7 @@ stop(const char *why)
 	ring_memory = NULL;
 	ring = NULL;
 	lens_down();
+	iris_down();
 	(void)hard_bus(false);
 	if (cam.powered) {
 		for (unsigned i = 0; i < s->off_steps; i++) {
@@ -1480,6 +1720,7 @@ sensor_up(void)
 			return false;
 		}
 	}
+	iris_up();
 	cam.bus = (struct wires){ pins[s->bus_block], { s->bus_bank, s->bus_bank }, { s->scl, s->sda }, SENSOR_BUS_NS, false };
 	(void)hard_bus(true);
 	answer = sensor_get(0x0000, id, 2);
@@ -1516,6 +1757,7 @@ sensor_up(void)
 		return false;
 	}
 	cam.exposures.q[0].at = 0;
+	iris_begin();
 	lens_up();
 	return true;
 }
@@ -2117,7 +2359,10 @@ frame_give(struct uio *uio, uint32_t slot)
 	h.margin = s->margin;
 	h.sensor = cam.given_as;
 	h.focus = cam.lens ? cam.lens_at * 2 : B2L_CAM_NO_FOCUS;
+	h.focus_far = cam.lens ? cam.places.far * 2u : 0;
+	h.focus_near = cam.lens ? cam.places.near * 2u : 0;
 	h.lenses = lenses_now();
+	h.aperture = b2l_cam_iris_of(&cam.iris, s, &e, cam.sure || cam.ended_at < one ? cam.ended_at : cam.ended_at - one);
 	error = uiomove((const char *)&h, (int)sizeof(h), uio);
 	if (error != 0 || uio_resid(uio) <= 0) {
 		return error;           /* a buffer the size of the header asks what the frames are */
@@ -2235,6 +2480,11 @@ b2l_camera_command(uint32_t command, uint32_t a, uint32_t b, uint32_t c)
 		break;
 	case COMMAND_FOCUS:
 		error = cam.s == NULL || !cam.lens ? ENXIO : a > 1023 ? EINVAL : lens_go(a >> 1) ? 0 : EIO;
+		break;
+	case COMMAND_APERTURE:
+		/* a: tenths; b, c: the lines and the gain that go with it, 0: as they are */
+		error = cam.s == NULL || cam.iris.now == 0 ? ENXIO : b2l_cam_iris_place(a) == 0 ? EINVAL : a != cam.iris.now && !iris_go(a, b != 0) ? EIO :
+		    b != 0 && !expose(b, c, 0) ? EIO : 0;
 		break;
 	default:
 		error = ENOTSUP;        /* (COMMAND_KEEP is a debugging tool's) */
@@ -2354,7 +2604,7 @@ void
 b2l_camera_init(void)
 {
 	const uint32_t length = b2l_cam_slot_image.length;
-	uint32_t on = 1, focus = 1;
+	uint32_t on = 1, focus = 1, iris = 1;
 	uint64_t at = 0;
 	uint8_t digest[32];
 
@@ -2371,6 +2621,8 @@ b2l_camera_init(void)
 	PE_parse_boot_argn("b2l_camera_black", &black, sizeof(black));
 	black = black > 256 ? B2L_CAM_BLACK : black;
 	focus_wanted = focus != 0;
+	PE_parse_boot_argn("b2l_camera_iris", &iris, sizeof(iris));
+	iris_wanted = iris != 0;
 	made_at = now_ns();
 	if (on == 0 || length == 0) {
 		say("%s: /dev/hakios-camera gives the test pattern\n", on == 0 ? "b2l_camera=0" :
@@ -2394,6 +2646,10 @@ b2l_camera_init(void)
 	offered = unread_call != NULL && sweep_call != NULL;
 	say("%u register tables, %u bytes; sensors offered %#x, the back camera's is %u; nothing is powered before a program reads the device\n",
 	    b2l_cam_slot_image.tables, length, lenses, rear);
+	if (offered && iris == 1 && (lenses & 1u << B2L_CAM_WIDE) != 0 && (iris_call = thread_call_allocate(iris_test, NULL)) != NULL) {
+		clock_interval_to_deadline(IRIS_TEST_AFTER_MS, NSEC_PER_MSEC, &at);
+		thread_call_enter_delayed(iris_call, at);
+	}
 	if (offered) {
 		clock_interval_to_deadline(SWEEP_AFTER_MS, NSEC_PER_MSEC, &at);
 		thread_call_enter_delayed(sweep_call, at);

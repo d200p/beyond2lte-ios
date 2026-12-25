@@ -27,6 +27,7 @@ enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
 #define AF_NEAR         16u             /* (off the stop at 0) */
 #define AF_FAR          768u            /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
 #define AF_STEP         48u             /* from one place measured to the next */
+#define AF_ROOM         100u            /* below the place for far things */
 #define AF_WALK         96u             /* the most in one frame, where nothing is measured on the way */
 #define AF_FINE         24u             /* between the places around the sharpest */
 #define AF_LAG          12              /* what a sweep's places are ahead of the frames that show them */
@@ -38,6 +39,7 @@ enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
 
 struct af {
 	int             state;
+	uint32_t        low, high;      /* the places it may be sent to (af_range()) */
 	uint32_t        at, target;     /* where the lens was told to go; where it is going a step at a time */
 	uint32_t        before;         /* where it was told to be before that: what a frame of a sweep shows */
 	unsigned        wait;           /* frames before the next measurement */
@@ -62,6 +64,8 @@ struct af {
 	bool            swept_flat;     /* a sweep found all alike: no other one by itself until something is sharp */
 	bool            again;          /* the settled picture was less sharp than the sharpest measured: gone back there, once */
 	float           sum_sharpness, sum_level;
+	uint32_t        block;          /* how fine the details looked at are: 2 cells, in the dark 4 */
+	bool            other;          /* ... changed just now: what the settled picture measured is to be measured anew */
 	float           last_measured;  /* the last frame measured (what the frames' FocusPeakSumArray says) */
 	unsigned        measured, frames;       /* frames: since the search began */
 };
@@ -99,7 +103,7 @@ af_command(int device, struct af *af, uint32_t to)
 static void
 af_go(int device, struct af *af, uint32_t target)
 {
-	af->target = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
+	af->target = target < af->low ? af->low : target > af->high ? af->high : target;
 	af_command(device, af, af->at < af->target ? (af->target - af->at > AF_WALK ? af->at + AF_WALK : af->target) :
 	    (af->at - af->target > AF_WALK ? af->at - AF_WALK : af->target));
 	/*
@@ -173,6 +177,23 @@ af_flat(const struct af *af, float least_of_best)
 	return least > af->best_sharpness * least_of_best;
 }
 
+/* the places on both sides of the sharpest are there, near it, and less sharp by more than the noise */
+static bool
+af_clear(const struct af *af)
+{
+	bool below = false, above = false;
+
+	for (unsigned i = 0; i < af->places; i++) {
+		const int by = (int)af->place[i].at - (int)af->best;
+
+		if (af->place[i].sharpness < af->best_sharpness * 0.97f && by != 0 && by <= (int)AF_STEP + 8 && by >= -(int)AF_STEP - 8) {
+			below = below || by < 0;
+			above = above || by > 0;
+		}
+	}
+	return below && above;
+}
+
 static void
 af_begin(struct af *af, int state, float sharpness)
 {
@@ -197,7 +218,7 @@ af_settle(int device, struct af *af, uint32_t at)
 static void
 af_fine(int device, struct af *af, uint32_t at)
 {
-	at = at < AF_NEAR + AF_FINE ? AF_NEAR + AF_FINE : at > AF_FAR - AF_FINE ? AF_FAR - AF_FINE : at;
+	at = at < af->low + AF_FINE ? af->low + AF_FINE : at > af->high - AF_FINE ? af->high - AF_FINE : at;
 	af->state = AF_FINE_SEARCH;
 	af->way = af->at <= at ? 1 : -1;
 	af->fine[0] = (uint32_t)((int)at + af->way * (int)AF_FINE);
@@ -219,6 +240,11 @@ af_sweep_ends(int device, struct af *af, bool quick)
 		return;
 	}
 	af->swept_flat = false;
+	if (quick && af_clear(af)) {
+		/* the curve's top is told by the places themselves: there, and one look whether it is so (AF_SETTLE) */
+		af_settle(device, af, (uint32_t)((int)af_peak(af) + af->way * AF_LAG));
+		return;
+	}
 	af_fine(device, af, quick ? (uint32_t)((int)af_peak(af) + af->way * AF_LAG) : af_peak(af));
 }
 
@@ -226,7 +252,7 @@ af_sweep_ends(int device, struct af *af, bool quick)
 static void
 af_sweep_frame(int device, struct af *af, float sharpness, bool quick)
 {
-	uint32_t shown = quick ? af->before : af->at, end = af->way > 0 ? AF_FAR : AF_NEAR;
+	uint32_t shown = quick ? af->before : af->at, end = af->way > 0 ? af->high : af->low;
 	int next = (int)af->at + af->way * (int)AF_STEP;
 
 	af->before = af->at;
@@ -258,10 +284,10 @@ af_sweep_frame(int device, struct af *af, float sharpness, bool quick)
 		af->way = -af->way;
 		next = (int)af->at + af->way * (int)AF_STEP;
 	}
-	if (af->at == end && af->way == (end == AF_FAR ? 1 : -1)) {
+	if (af->at == end && af->way == (end == af->high ? 1 : -1)) {
 		return;                         /* (told to be at the end: the next frame shows it) */
 	}
-	next = next < (int)AF_NEAR ? (int)AF_NEAR : next > (int)AF_FAR ? (int)AF_FAR : next;
+	next = next < (int)af->low ? (int)af->low : next > (int)af->high ? (int)af->high : next;
 	af->target = (uint32_t)next;
 	af_command(device, af, (uint32_t)next);
 	af->wait = quick ? 0 : 1;
@@ -275,11 +301,11 @@ af_search(int device, struct af *af, float sharpness, bool sweep, bool quick)
 	af->frames = 0;
 	af_begin(af, sweep ? AF_SWEEP : AF_CLIMB, sharpness);
 	if (sweep) {
-		af->way = af->at - AF_NEAR < AF_FAR - af->at ? -1 : 1;  /* the nearer end first: then never far back */
+		af->way = af->at - af->low < af->high - af->at ? -1 : 1;  /* the nearer end first: then never far back */
 		af_sweep_frame(device, af, sharpness, quick);
 		return;
 	}
-	af->way = af->at + AF_STEP > AF_FAR ? -1 : 1;
+	af->way = af->at + AF_STEP > af->high ? -1 : 1;
 	af_go(device, af, (uint32_t)((int)af->at + af->way * (int)AF_STEP));
 }
 
@@ -292,12 +318,12 @@ af_climb_frame(int device, struct af *af, float sharpness, bool quick)
 	af_note(af, af->at, sharpness);
 	/* the whole travel showed nothing before, and two steps this way show nothing now: no walking up and down before a wall */
 	nothing = af->swept_flat && af->places >= (af->turned ? 5u : 3u) && af_flat(af, 0.93f);
-	if (!nothing && af->worse < 2 && !(first && sharpness < af->best_sharpness * 0.93f) && next >= (int)AF_NEAR && next <= (int)AF_FAR) {
+	if (!nothing && af->worse < 2 && !(first && sharpness < af->best_sharpness * 0.93f) && next >= (int)af->low && next <= (int)af->high) {
 		af_go(device, af, (uint32_t)next);
 		return;
 	}
 	next = (int)af->start - af->way * (int)AF_STEP;
-	if (!af->turned && (nothing || af->best == af->start) && next >= (int)AF_NEAR && next <= (int)AF_FAR) {
+	if (!af->turned && (nothing || af->best == af->start) && next >= (int)af->low && next <= (int)af->high) {
 		/* not sharper that way at all: the other way, from where it started */
 		af->turned = true;
 		af->way = -af->way;
@@ -308,12 +334,28 @@ af_climb_frame(int device, struct af *af, float sharpness, bool quick)
 	if (af_flat(af, 0.93f) && !af->swept_flat) {
 		/* all alike: far from the focus, or nothing to see. The whole travel, once */
 		af_begin(af, AF_SWEEP, sharpness);
-		af->way = af->at - AF_NEAR < AF_FAR - af->at ? -1 : 1;
+		af->way = af->at - af->low < af->high - af->at ? -1 : 1;
 		af_sweep_frame(device, af, sharpness, quick);
 		return;
 	}
 	af->swept_flat = af->swept_flat && af_flat(af, 0.93f);
 	af_settle(device, af, af->swept_flat ? af->start : af_peak(af));
+}
+
+/*
+ * Where there is anything to be found: from what the maker found out about this very lens (its memory: how it stands for what is
+ * far, and for the nearest there is), with room for its warmth and for how the phone is held: far things were sharpest 40 to 60 below the
+ * place written there for them (boot 162). Without it, the whole travel.
+ */
+static void
+af_range(struct af *af, const struct hakios_camera_frame *f)
+{
+	af->low = AF_NEAR;
+	af->high = AF_FAR;
+	if (f->focus_far > AF_NEAR + AF_ROOM && f->focus_near > f->focus_far + 2 * AF_STEP && f->focus_far < AF_FAR - 2 * AF_STEP) {
+		af->low = f->focus_far - AF_ROOM;
+		af->high = f->focus_near + AF_STEP < AF_FAR ? f->focus_near + AF_STEP : AF_FAR;
+	}
 }
 
 static void
@@ -327,6 +369,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af->now = af->sweep = false;
 		return;
 	}
+	af_range(af, f);
 	if (af->at == 0 && af->target == 0) {
 		af->at = af->target = f->focus;         /* (where the kernel put it) */
 	}
@@ -343,7 +386,19 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		}
 		return;
 	}
-	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+	if (af->at < af->low || af->at > af->high) {
+		af_go(device, af, af->at);              /* (from where nothing is ever sharp, first to where something may be) */
+		return;
+	}
+	/*
+	 * One step of the lens from the focus, details of 4 cells are less sharp by a sixth, and of 2 by two fifths (boot 162's
+	 * photographs, blurred by so much): the fine ones say much better where it is, and are the noise's alone in the dark.
+	 */
+	if (af->block == 0 || (af->state <= AF_STEADY && f->gain > (af->block == 2 ? 10 : 6) * f->gain_unity != (af->block == 4))) {
+		af->other = af->block != 0;
+		af->block = f->gain > (af->block == 2 ? 10 : 6) * f->gain_unity ? 4 : 2;
+	}
+	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], af->block, &level);
 	af->last_measured = sharpness;
 	af->sum_sharpness += sharpness;
 	af->sum_level += level;
@@ -356,6 +411,10 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	af->measured = 0;
 	switch (af->state) {
 	case AF_WATCH:
+		if (af->other && af->sharpness > 0) {
+			af->sharpness = sharpness;
+		}
+		af->other = false;
 		/* (after a wall, anything with more to see in it is another scene, however it is lit) */
 		more = af->swept_flat && af->sharpness > 0 && sharpness > af->sharpness * 1.5f;
 		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && !more && level > af->level * 0.7f &&
@@ -400,8 +459,8 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af_go(device, af, af->fine[--af->fine_left]);
 			return;
 		}
-		if (af->places < 6 && af->best == af->at && (int)af->at + af->way * (int)AF_FINE >= (int)AF_NEAR &&
-		    af->at + AF_FINE <= AF_FAR) {
+		if (af->places < 6 && af->best == af->at && (int)af->at + af->way * (int)AF_FINE >= (int)af->low &&
+		    af->at + AF_FINE <= af->high) {
 			af_go(device, af, (uint32_t)((int)af->at + af->way * (int)AF_FINE));    /* (sharper still beyond) */
 			return;
 		}

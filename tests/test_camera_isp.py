@@ -36,6 +36,11 @@ static inline double t_exp(double x) {
 #define pow(a, b) t_exp((b) * t_log(a))
 #define logf(a) ((float)t_log(a))
 #define expf(a) ((float)t_exp(a))
+#define log(a) t_log(a)
+#define log2f(a) ((float)(t_log(a) / 0.69314718055994531))
+#define powf(a, b) ((float)t_exp((b) * t_log(a)))
+#define cbrtf(a) ((float)t_exp(t_log(a) / 3))
+#define fabsf(a) __builtin_fabsf(a)
 #define INFINITY __builtin_inff()
 """,
 }

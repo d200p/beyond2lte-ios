@@ -101,19 +101,24 @@ still_levels(struct still *s, int *line)
 
 			row = row > LSC_H - 2 ? LSC_H - 2 : row;
 			for (int k = 0; k < 2; k++) {
-				const float (*g)[LSC_W] = s->isp->lsc.gain[s->colour[(y & 1) * 2 + k]];
+				const float (*g)[LSC_W] = s->isp->lsc.gain[s->colour[(y & 1) * 2 + k]], (*o)[LSC_W] = s->isp->local;
 
 				for (int i = 0; i < LSC_W; i++) {
-					node[k][i] = g[row][i] + (g[row + 1][i] - g[row][i]) * (gy - row);
+					const float up = g[row][i] * o[row][i];
+
+					node[k][i] = up + (g[row + 1][i] * o[row + 1][i] - up) * (gy - row);
 				}
 			}
 		}
 		for (int k = 0; k < 2; k++) {
 			const float times = s->p.wb[s->colour[(y & 1) * 2 + k]], clip = s->p.clip;
+			/* (with a range: what the sensor could not tell from white is white before the shading, or it would be pink) */
+			const float most = s->isp->range > 1 ? clip * (merged != NULL ? s->isp->merged->times : 1) / s->isp->range : clip * 1000;
 
 			for (int x = k; x < s->width; x += 2) {
 				float v = (merged != NULL ? merged[x] : line[x]) * times;
 
+				v = v > most ? most : v;
 				if (s->isp->lsc.on) {
 					const float gx = (float)(x / 2) / cells_w * (LSC_W - 1);
 					const int n = (int)gx > LSC_W - 2 ? LSC_W - 2 : (int)gx;
@@ -295,7 +300,7 @@ static void
 still_curve(struct still *s, int from, int to, float *red, float *blue)
 {
 	const int W = s->wide, H = W / 2, rl = s->colour[0] == 0 || s->colour[1] == 0 ? 0 : 1, rc = s->colour[rl * 2] == 0 ? 0 : 1;
-	const uint8_t *restrict gamma = s->isp->gamma;
+	const float *restrict curve = s->isp->curve;    /* (between its steps too: the darks are raised, and a step of it is several of 255) */
 	const struct pipe q = s->p;
 
 	for (int j = from; j < to; j++) {
@@ -319,15 +324,18 @@ still_curve(struct still *s, int from, int to, float *red, float *blue)
 		}
 		for (int x = 2; x < W - 2; x++) {
 			float v[3] = { g[x] + red[x], g[x], g[x] + blue[x] };
-			int t[3];
+			float t[3];
 
 			for (int c = 0; c < 3; c++) {
 				v[c] = v[c] > q.clip ? q.clip : v[c];
 			}
 			for (int c = 0; c < 3; c++) {
-				const float m = q.m[c][0] * v[0] + q.m[c][1] * v[1] + q.m[c][2] * v[2] + 0.5f;
+				const float m = q.m[c][0] * v[0] + q.m[c][1] * v[1] + q.m[c][2] * v[2];
 
-				t[c] = gamma[m < 0 ? 0 : m > 4095 ? 4095 : (int)m];
+				const float at = m < 0 ? 0 : m > 4095 ? 4095 : m;
+				const int n = (int)at;
+
+				t[c] = curve[n] + (curve[n + 1] - curve[n]) * (at - n);
 			}
 			oy[x] = 0.299f * t[0] + 0.587f * t[1] + 0.114f * t[2];
 			cb[x] = -0.168736f * t[0] - 0.331264f * t[1] + 0.5f * t[2];

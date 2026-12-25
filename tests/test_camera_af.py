@@ -27,14 +27,15 @@ static float t_abs(float x) { return x < 0 ? -x : x; }
 #define logf(x) ((float)t_ln(x))
 #define fabsf t_abs
 
-static struct { double focus, width, floor, height, level, noise, lag; uint32_t now, before, most, least, furthest; } lens;
+static struct { double focus, width, floor, height, level, noise, lag, scale; uint32_t now, before, most, least, furthest; } lens;
 #define TENTHS(x) (int)(x), (int)((x) * 10) % 10
 static uint32_t rnd = 1;
 static double noise(void) { rnd = rnd * 1103515245u + 12345u; return ((int)(rnd >> 16 & 0x7fff) - 16384) / 16384.0; }
 static double curve(uint32_t at) { double d = ((double)at - lens.focus) / lens.width; return lens.floor + lens.height / (1 + d * d); }
-static float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float a, float b, float c, float d, float *level) {
+static float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float a, float b, float c, float d, uint32_t block, float *level) {
  (void)f; (void)raw; (void)a; (void)b; (void)c; (void)d;
  *level = (float)(lens.level * (1 + 0.01 * noise()));
+ assert(block == (f->gain > 10 * f->gain_unity ? 4u : f->gain <= 6 * f->gain_unity ? 2u : block)); if (block == 4 && lens.scale) return (float)(lens.scale * curve(lens.now));
  return (float)((curve(lens.before) * lens.lag + curve(lens.now) * (1 - lens.lag)) * (1 + lens.noise * noise()));
 }
 static long t_write(int fd, const void *p, size_t n) {
@@ -58,10 +59,12 @@ int main(void)
 {
  unsigned n = 0, worst = 0, far = 0, all = 0; double sum = 0, off = 0, off_worst = 0;
  f.gain_unity = 32;
- for (int dark = 0; dark < 2; dark++) {
+ for (int known = 0; known < 2; known++) for (int dark = 0; dark < 2; dark++) {
+  f.focus_far = known ? 388 : 0; f.focus_near = known ? 782 : 0;
   n = worst = far = 0; sum = off = off_worst = 0;
   for (int lag = 0; lag < 3; lag++) for (int width = 0; width < 3; width++) for (uint32_t from = 16; from <= 768; from += 94)
   for (int to = 40; to <= 740; to += 50) {
+   if (known && to < 290) continue;
    struct af af; unsigned t; double d;
    memset(&af, 0, sizeof af); memset(&lens, 0, sizeof lens);
    lens.focus = to; lens.width = 50 + 45 * width; lens.floor = .02; lens.height = .5; lens.level = 100; lens.noise = dark ? .05 : .02;
@@ -75,11 +78,12 @@ int main(void)
    /* in focus: left alone */
    { uint32_t at = lens.now; for (int i = 0; i < 300; i++) frame(&af); all += at != lens.now; }
   }
-  printf("camera-af: asked for%s: %u searches, %d.%d frames on average (%u at most), off by %d on average (%d at most), %u not found; %u searched again for nothing\n",
-         dark ? ", in the dark" : "", n, TENTHS(sum / n), worst, (int)(off / n), (int)off_worst, far, all);
+  printf("camera-af: asked for%s%s: %u searches, %d.%d frames on average (%u at most), off by %d on average (%d at most), %u not found; %u searched again for nothing\n",
+         known ? ", the lens known" : "", dark ? ", in the dark" : "", n, TENTHS(sum / n), worst, (int)(off / n), (int)off_worst, far, all);
   if (LIMITS) { assert(far * 100 <= n * (dark ? 4 : 1) && sum / n < (dark ? 62 : 27) && worst <= (dark ? 100 : 45) && all * 50 <= n); }
   all = 0;
  }
+ f.focus_far = f.focus_near = 0;
  /* by itself: the scene changes, to one near and to one far */
  n = worst = far = 0; sum = off = 0;
  for (int near = 0; near < 2; near++) for (uint32_t from = 64; from <= 720; from += 41) for (int by = -1; by <= 1; by += 2) {
@@ -122,6 +126,12 @@ int main(void)
   lens.focus = 200; for (int i = 0; i < 30; i++) frame(&af);
   assert(lens.now == at); lens.focus = 500; for (int i = 0; i < 100; i++) frame(&af);
   assert(lens.now == at);
+  /* it gets dark: other details are looked at, half or twice as sharp, and that alone is no other scene */
+  for (int k = 0; k < 2; k++) {
+   lens.focus = lens.now; lens.scale = k ? 2 : .4; for (int i = 0; i < 40; i++) frame(&af); f.gain = 32 * 16; at = lens.now; for (int i = 0; i < 40; i++) frame(&af);
+   assert(lens.now == at && af.block == 4); f.gain = 32 * 8; for (int i = 0; i < 40; i++) frame(&af); assert(lens.now == at && af.block == 4);
+   f.gain = 64; for (int i = 0; i < 40; i++) frame(&af); assert(lens.now == at && af.block == 2);
+  }
   /* no motor: nothing written, and nothing waited for */
   memset(&af, 0, sizeof af); f.focus = HAKIOS_CAMERA_NO_FOCUS; af_ask(&af); frame(&af); assert(!af_searching(&af) && lens.now == at);
  }
