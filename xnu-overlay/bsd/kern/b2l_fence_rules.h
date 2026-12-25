@@ -18,14 +18,14 @@ enum b2l_fence_verdict {
 #define B2L_FENCE_ROOM 128u     /* "/private/var/mobile/Containers/Data/PluginKitPlugin/" and 36 more */
 
 /* The kernel's own names of files begin with /private/var; programs say /var. */
-static const char *
+static inline const char *
 b2l_fence_plain(const char *path)
 {
     return strncmp(path, "/private/", 9) == 0 ? path + 8 : path;
 }
 
 /* PATH is DIR or lies in it. DIR has no slash at its end. */
-static bool
+static inline bool
 b2l_fence_in(const char *path, const char *dir)
 {
     const size_t n = strlen(dir);
@@ -33,7 +33,7 @@ b2l_fence_in(const char *path, const char *dir)
 }
 
 /* "WHERE/" and a UUID: the length of it all in PATH, 0 if it is something else. */
-static size_t
+static inline size_t
 b2l_fence_uuid_dir(const char *path, const char *where)
 {
     const size_t n = strlen(where);
@@ -47,7 +47,7 @@ b2l_fence_uuid_dir(const char *path, const char *where)
 }
 
 /* The app's own folder in PATH, which launchd or its launcher names: copied to HOME, or false. */
-static bool
+static inline bool
 b2l_fence_home_of(const char *path, char home[B2L_FENCE_ROOM])
 {
     static const char *const where[] = {
@@ -65,7 +65,7 @@ b2l_fence_home_of(const char *path, char home[B2L_FENCE_ROOM])
 }
 
 /* The folder installd put it in, from the path of its program (or of an extension's inside it). */
-static bool
+static inline bool
 b2l_fence_bundle_of(const char *path, char bundle[B2L_FENCE_ROOM])
 {
     path = b2l_fence_plain(path);
@@ -112,7 +112,7 @@ static const struct { const char *where; enum b2l_fence_verdict read; } b2l_fenc
 
 /* The devices every program may have. Not the cameras', the microphones', the satellites': those are for iOS's services,
  * which ask the owner first, and the kernel makes them readable by all (0666) because the services are not root. */
-static bool
+static inline bool
 b2l_fence_device(const char *name)
 {
     static const char *const all[] = {
@@ -128,7 +128,7 @@ b2l_fence_device(const char *name)
  * May an app touch PATH, the kernel's whole name of a file, to WRITE (make, change, move, delete) or only to read it?
  * HOME and BUNDLE: its own folders, without /private; HOME is empty when nobody has told which it is.
  */
-static enum b2l_fence_verdict
+static inline enum b2l_fence_verdict
 b2l_fence_rule(const char *path, bool write, const char *home, const char *bundle)
 {
     path = b2l_fence_plain(path);
@@ -151,7 +151,7 @@ b2l_fence_rule(const char *path, bool write, const char *home, const char *bundl
 }
 
 /* One path is what a sandbox extension names, or lies in it. */
-static bool
+static inline bool
 b2l_fence_given(const char *path, const char *given)
 {
     given = b2l_fence_plain(given);
@@ -159,7 +159,7 @@ b2l_fence_given(const char *path, const char *given)
 }
 
 /* PATH as the log may say it: the folder, no file of the owner's, no identifier. */
-static void
+static inline void
 b2l_fence_said(const char *path, char *out, size_t room)
 {
     unsigned depth = 0, most = 3;
@@ -188,7 +188,7 @@ b2l_fence_said(const char *path, char *out, size_t room)
 }
 
 /* What a service asks the kernel about an app (sandbox_check): the operation's name, as far as files go. */
-static bool
+static inline bool
 b2l_fence_file_question(const char *operation, bool *write)
 {
     if (strncmp(operation, "file-read", 9) == 0) {
@@ -201,7 +201,7 @@ b2l_fence_file_question(const char *operation, bool *write)
 }
 
 /* May an app change the settings DOMAIN? Its own, its extensions' and its groups'. */
-static bool
+static inline bool
 b2l_fence_own_domain(const char *domain, const char *identifier)
 {
     const size_t n = strlen(identifier);

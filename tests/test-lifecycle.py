@@ -28,8 +28,8 @@ typedef long long off_t;
 #include "FENCE_RULES"
 #ifndef __unused
 #define __unused __attribute__((unused))
-#define ucred cred
 #endif
+#define ucred cred
 #define CS_PLATFORM_BINARY 4u
 #define MNT_ROOTFS 1
 #define VREG 1
