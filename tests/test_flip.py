@@ -3,7 +3,7 @@
 """The panel's buffers (xnu-overlay/iokit/Kernel/arm/b2l_flip.h, and the driver's own ring functions and pointAtPanel)
 against a model of the display controller: nothing is ever drawn into the buffer it reads, a picture is shown whole or
 not at all, a picture that comes early is shown after the one before it, and a controller that takes nothing ends the
-flipping."""
+flipping. Round 151: the controller sends nothing while the picture does not change, and misses none when it does."""
 from pathlib import Path
 import re, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,7 +14,7 @@ def function(name):
     at = FB.rindex('\n', 0, at) + 1
     return FB[at:FB.index('\n}\n', at) + 3]
 
-DEFINES = '\n'.join(re.findall(r'^#define B2L_D(?:ECON|MA0)_\w+ .*$', FB, re.M))
+DEFINES = '\n'.join(re.findall(r'^#define B2L_(?:DECON|DMA0|STILL)_\w+ .*$', FB, re.M))
 CODE = r'''
 #include <cassert>
 #include <cstdint>
@@ -52,6 +52,9 @@ static unsigned pumps;
 static bool thread_call_enter_delayed_with_leeway(thread_call_t, thread_call_param_t, uint64_t deadline, uint64_t, unsigned) {
 	pump_at = deadline / 1000; if (pump_at <= now_us) pump_at = now_us + 1; return false;
 }
+static uint64_t still_at;
+static bool thread_call_enter_delayed(thread_call_t, uint64_t deadline) { assert(still_at == 0); still_at = deadline / 1000; if (still_at <= now_us) still_at = now_us + 1; return false; }
+#define __atomic_store_n(p, v, how) (*(p) = (v))
 struct IOLock { bool held; };
 static void IOLockLock(IOLock *l) { assert(!l->held); l->held = true; }
 static void IOLockUnlock(IOLock *l) { assert(l->held); l->held = false; }
@@ -73,10 +76,13 @@ struct AppleCLCD {
 	void programChannel(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { assert(!"the other way of flipping"); }
 	bool ringTaken(); B2LSurface *ringTarget(unsigned *buffer); void ringShow(unsigned buffer); void pointAtPanel();
 	void ringAsk(unsigned buffer); void ringPump(); void ringPumpLater();
+	bool fHoldFrames = true, fHeldForPanel = false, fStillWanted = true, fStill = false, fStillSet = false;
+	uint64_t fStillSince = 0, fStillBegan = 0, fStillTicks = 0; uint32_t fStillTimes = 0; thread_call_t fStillCall = nullptr;
+	bool holdFrames(bool hold); void triggerApply(); void stillTouch(); void stillLook();
 };
 static unsigned gB2LFlipWanted = B2L_FLIP_QUEUE;
 ''' + FB[FB.index('static const char *\nb2l_flip_name('):FB.index('\n}\n', FB.index('b2l_flip_name(')) + 3] + ''.join(
-    function(f) for f in ('ringTaken', 'ringAsk', 'ringTarget', 'ringShow', 'ringPumpLater', 'ringPump', 'pointAtPanel')).replace(
+    function(f) for f in ('ringTaken', 'ringAsk', 'ringTarget', 'ringShow', 'ringPumpLater', 'ringPump', 'pointAtPanel', 'holdFrames', 'triggerApply', 'stillTouch', 'stillLook')).replace(
     '__asm__ volatile("dsb sy":::"memory");', '') + r'''
 static B2LSurface surfaces[B2L_FLIP_BUFFERS] = { { 1 }, { 2 }, { 3 }, { 4 } };
 static AppleCLCD fb;
@@ -86,16 +92,25 @@ static unsigned on_panel() { for (unsigned b = 0; b < B2L_FLIP_BUFFERS; b++) if 
 /* Time goes on, and the thread call runs `slow` after it was due. */
 static unsigned slow = 60;
 static void go(uint64_t us) {
-	while (pump_at != 0 && pump_at + slow <= us) {
-		run_to(pump_at + slow > now_us ? pump_at + slow : now_us);
-		pump_at = 0; pumps++; fb.ringPump();
+	for (;;) {
+		const bool pump = pump_at != 0 && pump_at + slow <= us, still = still_at != 0 && still_at + slow <= us;
+		if (!pump && !still) break;
+		if (pump && (!still || pump_at <= still_at)) {
+			run_to(pump_at + slow > now_us ? pump_at + slow : now_us);
+			pump_at = 0; pumps++; fb.ringPump();
+		} else {
+			run_to(still_at + slow > now_us ? still_at + slow : now_us);
+			still_at = 0; fb.stillLook();
+			assert(!fb.fStill || (picture[on_panel()] != 0 && decon[B2L_DECON_UPDATE / 4] == 0 && fb.fFlip.next < 0));
+		}
 	}
 	run_to(us);
 }
 static void start(unsigned buffers, unsigned mode) {
-	memset(decon, 0, sizeof(decon)); decon[B2L_DECON_TRIG_CONTROL / 4] = 0x1001;
+	memset(decon, 0, sizeof(decon)); decon[B2L_DECON_TRIG_CONTROL / 4] = 0x1001; decon[0] = B2L_DECON_GLOBAL_IDLE;
 	for (unsigned b = 0; b < B2L_FLIP_BUFFERS; b++) { fb.fRing[b] = &surfaces[b]; fb.fRingBase[b] = base(b); picture[b] = 1; }
 	dma_regs[B2L_DMA0_BASE / 4] = reads = base(0); fb.fPanelAsleep = dead = false; fb.fFlipAsked = 0;
+	fb.fHeldForPanel = fb.fStill = fb.fStillSet = false; still_at = 0; fb.fStillSince = 0;
 	gB2LFlipWanted = mode; pump_at = 0; fb.fRefreshSeen = fb.fRingLooked = 0;
 	b2l_flip_start(&fb.fFlip, buffers, mode);
 }
@@ -201,11 +216,44 @@ int main(void) {
 
 	/* frames held while the panel sleeps: a request waits as long as that takes and is not a fault; the newest picture
 	 * is the one that comes up, and nobody keeps looking */
-	fb.fPanelAsleep = true; decon[B2L_DECON_TRIG_CONTROL / 4] |= B2L_DECON_TRIG_MASK;
+	assert(fb.holdFrames(true)); fb.fPanelAsleep = true;
 	for (unsigned i = 0; i < 40; i++) { present(++n, 1700); go(now_us + 60000); assert(reads == base(0) && pump_at == 0 && fb.fFlip.next < 0); }
-	fb.fPanelAsleep = false; decon[B2L_DECON_TRIG_CONTROL / 4] &= ~B2L_DECON_TRIG_MASK;
+	fb.fPanelAsleep = false; assert(fb.holdFrames(false));
 	go(now_us + 17000); assert(picture[on_panel()] == n && fb.fFlip.on && !gave_up);
 	for (unsigned i = 0; i < 40; i++) { present(++n, 1700); go(now_us + 17000); assert(picture[on_panel()] == n); }
+
+	/* Round 151: a picture is sent some six times and then no more; the next one is there at the refresh after it, as fast as
+	 * with the frames running, and so is what the CPU draws and what follows the panel's commands */
+	const uint32_t &sent = decon[B2L_DECON_FRAMES / 4], &trigger = decon[B2L_DECON_TRIG_CONTROL / 4];
+	for (unsigned i = 0; i < 400; i++) {
+		present(++n, 1700);
+		const uint32_t at = sent; const uint64_t asked = now_us;
+		go(now_us + 16667);
+		assert(picture[on_panel()] == n && sent == at + 1);
+		const unsigned wait = 20000 + rand() % 500 * 1000;
+		go(asked + wait);
+		assert(wait < 120000 || (fb.fStill && sent - at >= 5 && sent - at <= 7 && still_at == 0 && (trigger & B2L_DECON_TRIG_MASK)));
+		assert(trigger == (0x1001 | (fb.fStill ? B2L_DECON_TRIG_MASK : 0)));
+		if (i % 7 == 3) {                       /* the CPU's way: the boot loader's buffer, there already or not */
+			fb.pointAtPanel(); picture[0] = ++n;
+			const uint32_t from = sent;
+			go(now_us + 34000); assert(reads == base(0) && sent - from >= 2 && sent - from <= 3 && !fb.fStill);
+			go(now_us + 120000); assert(fb.fStill);
+			fb.pointAtPanel(); assert(!fb.fStill && !(trigger & B2L_DECON_TRIG_MASK));
+		} else if (i % 7 == 5) {                /* the brightness: held, sent, let go, and still again afterwards */
+			assert(fb.holdFrames(true) && (trigger & B2L_DECON_TRIG_MASK));
+			go(now_us + 250000); assert(trigger & B2L_DECON_TRIG_MASK);
+			assert(fb.holdFrames(false) && !(trigger & B2L_DECON_TRIG_MASK));
+			go(now_us + 250000); assert(fb.fStill && picture[on_panel()] == n);
+		}
+	}
+	printf("  still %u times, %u ms in all\n", fb.fStillTimes, (unsigned)(fb.fStillTicks / 1000000));
+	assert(fb.fStillTimes > 250 && fb.fStillTicks > 30000000000ull);
+	/* the controller takes nothing for a fifth of a second: the frames go on until it did */
+	present(++n, 1700); dead = true; go(now_us + 200000); assert(!fb.fStill && !(trigger & B2L_DECON_TRIG_MASK));
+	dead = false; go(now_us + 17000); assert(picture[on_panel()] == n); go(now_us + 250000); assert(fb.fStill && fb.fFlip.on && !gave_up);
+	fb.fStillWanted = false; present(++n, 1700); go(now_us + 1000000); assert(!fb.fStill && !(trigger & B2L_DECON_TRIG_MASK));
+	fb.fStillWanted = true;
 
 	/* the console's `flip` at any moment: every picture whole, in order, and each way in force within a few pictures */
 	changes = 0;

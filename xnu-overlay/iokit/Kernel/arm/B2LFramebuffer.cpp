@@ -285,6 +285,18 @@ public:
 	/* S10: no frame transfer while the panel gets commands (b2l_fb_hold). */
 	bool          fHoldFrames;
 	bool holdFrames(bool hold);
+	/* Round 151: no frames either while the picture does not change (stillLook). Under fRingLock. */
+	bool          fHeldForPanel;    /* holdFrames(true) */
+	bool          fStillWanted;     /* b2l_still */
+	bool          fStill, fStillSet;        /* the frames stand still; the next look is on its way */
+	uint64_t      fStillSince;      /* the last picture, or anything else the panel has to see */
+	uint64_t      fStillBegan, fStillTicks;
+	uint32_t      fStillTimes;
+	thread_call_t fStillCall;
+	void triggerApply(void);
+	void stillTouch(void);
+	void stillLook(void);
+	static void stillWorker(thread_call_param_t owner, thread_call_param_t unused);
 	/* S10, build 40: the stripes after a wake, located. The panel's own state
 	 * read over DSI (power mode, signal mode, DSI error count, error flags),
 	 * and the scanout compared with the frame the GPU last put there. */
@@ -1547,12 +1559,17 @@ AppleCLCD::holdFrames(bool hold)
 	if (!fHoldFrames) {
 		return false;
 	}
-	uint32_t trig = fDecon[B2L_DECON_TRIG_CONTROL / 4];
+	IOLockLock(fRingLock);
+	fHeldForPanel = hold;
+	if (hold) {
+		triggerApply();
+	} else {
+		stillTouch();
+	}
+	IOLockUnlock(fRingLock);
 	if (!hold) {
-		fDecon[B2L_DECON_TRIG_CONTROL / 4] = trig & ~B2L_DECON_TRIG_MASK;
 		return true;
 	}
-	fDecon[B2L_DECON_TRIG_CONTROL / 4] = trig | B2L_DECON_TRIG_MASK;
 	for (unsigned i = 0; i < 100; i++) {
 		if (fDecon[0] & B2L_DECON_GLOBAL_IDLE) {
 			return true;
@@ -1560,6 +1577,119 @@ AppleCLCD::holdFrames(bool hold)
 		IODelay(500);
 	}
 	return false;
+}
+
+/*
+ * Round 151. The controller fetched the whole picture from the memory at every one of the panel's refreshes, sixty times a
+ * second, 1 GB of it, changed or not: "1321 pictures shown, 1800 refreshes" is a line of a phone in use, and one that lies
+ * there with a page to read has none of the first. The panel has a memory of its own and shows what it was sent last by
+ * itself; Samsung's driver lets the controller send one frame for each picture and shuts the trigger behind it
+ * (decon_reg_wait_update_done_and_mask). Here: when nothing new was asked for in B2L_STILL_AFTER_MS, by which time the last
+ * picture was sent several times, the trigger is shut; the next request opens it again, and the refresh after it takes the
+ * picture as before. Whatever else has to reach the panel goes through pointAtPanel() or holdFrames(), which open it too.
+ * b2l_still=0: as before.
+ */
+#define B2L_STILL_AFTER_MS            100
+
+/* The trigger as the two who may shut it want it. fRingLock is held. */
+void
+AppleCLCD::triggerApply(void)
+{
+	const uint32_t is = fDecon[B2L_DECON_TRIG_CONTROL / 4];
+	const uint32_t want = fHeldForPanel || fStill ? is | B2L_DECON_TRIG_MASK : is & ~B2L_DECON_TRIG_MASK;
+
+	if (want != is) {
+		fDecon[B2L_DECON_TRIG_CONTROL / 4] = want;
+		__asm__ volatile("dsb sy":::"memory");
+	}
+}
+
+/* Something for the panel to see: the frames go, and stop again a while after the last. fRingLock is held. */
+void
+AppleCLCD::stillTouch(void)
+{
+	const uint64_t now = mach_absolute_time();
+	uint64_t after = 0;
+
+	if (fStill) {
+		__atomic_store_n(&fStill, false, __ATOMIC_RELAXED);
+		fStillTicks += now - fStillBegan;
+	}
+	triggerApply();
+	fStillSince = now;
+	if (fStillWanted && fFlip.on && !fStillSet) {
+		fStillSet = true;
+		clock_interval_to_absolutetime_interval(B2L_STILL_AFTER_MS, NSEC_PER_MSEC, &after);
+		thread_call_enter_delayed(fStillCall, now + after);
+	}
+}
+
+void
+AppleCLCD::stillLook(void)
+{
+	uint64_t after = 0;
+
+	clock_interval_to_absolutetime_interval(B2L_STILL_AFTER_MS, NSEC_PER_MSEC, &after);
+	IOLockLock(fRingLock);
+	const uint64_t now = mach_absolute_time();
+	fStillSet = false;
+	/* (held for the panel's commands, or asleep: the frames' release looks again) */
+	if (fStillWanted && fFlip.on && !fStill && !fHeldForPanel && !fPanelAsleep) {
+		const uint64_t due = fStillSince + after;
+		if (now < due || !ringTaken() || fFlip.next >= 0) {
+			fStillSet = true;
+			thread_call_enter_delayed(fStillCall, now < due ? due : now + after);
+		} else {
+			fStillBegan = now;
+			fStillTimes++;
+			__atomic_store_n(&fStill, true, __ATOMIC_RELAXED);
+			triggerApply();
+		}
+	}
+	IOLockUnlock(fRingLock);
+}
+
+void
+AppleCLCD::stillWorker(thread_call_param_t owner, thread_call_param_t unused __unused)
+{
+	((AppleCLCD *)owner)->stillLook();
+}
+
+/* For the memory's clock (B2LMali.cpp): for how many ms nothing was sent to the panel; 0 while something is. */
+extern "C" uint32_t
+b2l_fb_still_ms(void)
+{
+	AppleCLCD *fb = gB2LCLCD;
+	uint64_t ns = 0;
+
+	if (fb == NULL || !__atomic_load_n(&fb->fStill, __ATOMIC_RELAXED)) {
+		return 0;
+	}
+	const uint64_t began = __atomic_load_n(&fb->fStillBegan, __ATOMIC_RELAXED), now = mach_absolute_time();
+	absolutetime_to_nanoseconds(now > began ? now - began : 0, &ns);
+	return (uint32_t)(ns / NSEC_PER_MSEC) + 1;
+}
+
+/* Since the last time: how often the frames stood still, and for how many ms in all. */
+extern "C" void
+b2l_fb_still_snapshot(uint64_t out[2])
+{
+	static uint64_t times, ticks;
+	AppleCLCD *fb = gB2LCLCD;
+	uint64_t ns = 0;
+
+	out[0] = out[1] = 0;
+	if (fb == NULL || fb->fRingLock == NULL) {
+		return;
+	}
+	IOLockLock(fb->fRingLock);
+	const uint64_t all = fb->fStillTicks + (fb->fStill ? mach_absolute_time() - fb->fStillBegan : 0);
+	out[0] = fb->fStillTimes - times;
+	absolutetime_to_nanoseconds(all - ticks, &ns);
+	times = fb->fStillTimes;
+	ticks = all;
+	IOLockUnlock(fb->fRingLock);
+	out[1] = ns / NSEC_PER_MSEC;
 }
 
 void
@@ -2181,6 +2311,8 @@ AppleCLCD::pointAtPanel(void)
 	IOLockLock(fRingLock);
 	if (fFlip.on && !b2l_flip_shows(&fFlip, 0)) {
 		ringAsk((unsigned)b2l_flip_now(&fFlip, 0, ringTaken()));
+	} else {
+		stillTouch();           /* what the CPU is about to draw there has to be seen */
 	}
 	IOLockUnlock(fRingLock);
 	if (!fFlipped) {
@@ -2219,6 +2351,10 @@ AppleCLCD::ringStart(void)
 	fRingCall = thread_call_allocate_with_priority(&AppleCLCD::ringWorker, this, THREAD_CALL_PRIORITY_KERNEL_HIGH);
 	fRing[0] = fSurface;
 	fRingBase[0] = (uint32_t)fPhys;
+	int still = 1;
+	PE_parse_boot_argn("b2l_still", &still, sizeof(still));
+	fStillCall = thread_call_allocate(&AppleCLCD::stillWorker, this);
+	fStillWanted = still == 1 && fHoldFrames && fStillCall != NULL;
 	PE_parse_boot_argn("b2l_fb_flip", &want, sizeof(want));
 	if (want >= B2L_FLIP_MODES) {
 		want = B2L_FLIP_QUEUE;
@@ -2278,6 +2414,7 @@ AppleCLCD::ringAsk(unsigned buffer)
 	__asm__ volatile("dsb sy":::"memory");
 	fDecon[B2L_DECON_UPDATE / 4] = B2L_DECON_UPDATE_ALL;
 	__asm__ volatile("dsb sy":::"memory");
+	stillTouch();           /* after the request: the first refresh let through finds it */
 }
 
 /* Where the next picture goes. The frames of a panel that is asleep or gets commands are held: a request then waits
@@ -2451,6 +2588,9 @@ b2l_fb_panic_show(void)
 		fb->fDma[B2L_DMA0_BASE / 4] = fb->fRingBase[0];
 		__asm__ volatile("dsb sy":::"memory");
 		fb->fDecon[B2L_DECON_UPDATE / 4] = B2L_DECON_UPDATE_ALL;
+		if (fb->fStill) {
+			fb->fDecon[B2L_DECON_TRIG_CONTROL / 4] &= ~B2L_DECON_TRIG_MASK;
+		}
 	}
 }
 

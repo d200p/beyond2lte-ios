@@ -319,6 +319,14 @@ b2l_bo_va_page(uint64_t va)
  * SRAM in panel sleep (see B2LFramebuffer.cpp), not this switch. The clock
  * changes only while the panel sleeps; b2l_mif_standby=0 keeps it up. */
 #define B2L_MIF_STANDBY_DEFAULT 1
+/*
+ * Round 151: and with the display on, while the picture on it does not change and nobody works. The controller fetches
+ * nothing then (B2LFramebuffer.cpp, stillLook), so the clock changes with nobody reading; it is back before the GPU's first
+ * job (coresUp), and with a finger or a load, which the clusters' thread sees. 676 MHz: the first step of stock's table for
+ * a memory at work. b2l_mif_still is in kHz; 0 leaves it up.
+ */
+#define B2L_MIF_STILL_KHZ      676000
+#define B2L_MIF_STILL_AFTER_MS 400
 #define B2L_MIF_TEST_BYTES     (8u << 20)
 #define B2L_CPU_ALL_HOT_C      88              /* any sensor: every cluster goes to its boot rate */
 #define B2L_CPU_ALL_COOL_C     78
@@ -464,6 +472,9 @@ class B2LMali : public IOService {
 	uint32_t memoryFullKHz;         /* what it goes back up to */
 	struct b2l_ask memoryAsk;
 	void sleepMemory(bool busy);
+	volatile bool memoryLow;        /* round 151: at the still picture's rate; written under runtimeLock */
+	void stillMemory(bool rest);
+	void stillChange(bool rest);
 	enum { restInterconnect, restDisplay, restCount };
 	uint32_t restKHz[restCount];    /* round 148: the two clocks that rest with the display; the last asked for, 0 unknown */
 	bool restAsked[restCount];
@@ -1559,7 +1570,7 @@ B2LMali::memoryClock()
 	lockRuntime();
 	int answered = acpmReady && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, (uint32_t)khz);
 	if (answered) {
-		mifKHz = (uint32_t)khz;
+		mifKHz = memoryFullKHz = (uint32_t)khz;
 	}
 	IOLockUnlock(runtimeLock);
 	uint64_t after = b2l_copy_bandwidth(from, to);
@@ -1580,6 +1591,7 @@ B2LMali::memoryClock()
 
 /* Round 124: until when a touch keeps the CPUs up. Called from the touch driver's
  * thread at every event; only the first one of a run wakes the clusters' thread. */
+extern "C" uint32_t b2l_fb_still_ms(void);      /* B2LFramebuffer.cpp */
 static IOLock *gB2LBoostLock;
 static uint64_t gB2LTouchedUntil;               /* ns of mach_absolute_time, as nowNS */
 extern "C" void
@@ -1746,6 +1758,8 @@ B2LMali::clusterBoost()
 		}
 		/* Before the clusters: whoever draws or works waits for the memory too. displayMemory follows the panel. */
 		sleepMemory(drawing.on || standbyLoad.boosted);
+		stillMemory(enabled && !dark && !touched && !load.boosted && !one[0].boosted && !one[1].boosted && !one[2].boosted &&
+		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS);
 		/* Round 149 (b2l_cores.h): the four larger ones without power while there is nothing for them; back before the rates. */
 		b2l_cores_want(b2l_cores_step(&cores, standby && panelSleeps && !standbyLoad.boosted));
 		for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
@@ -1966,6 +1980,9 @@ B2LMali::gpuNumbers(struct b2l_gpu_numbers *to)
 bool
 B2LMali::coresUp()
 {
+	if (memoryLow) {
+		stillChange(false);
+	}
 	if (coresOn) {
 		return true;
 	}
@@ -3824,6 +3841,7 @@ B2LMali::displayMemory(bool on)
 	if (ready) {
 		mifKHz = answered ? want : 0;
 	}
+	memoryLow = false;
 	IOLockUnlock(runtimeLock);
 	static unsigned said;
 	if (ready && (said++ < 8 || !answered)) {
@@ -3855,6 +3873,43 @@ B2LMali::sleepMemory(bool busy)
 			b2l_diag_record("B2L ACPM: memory %u kHz, panel asleep and %s, reply=%d\n", want,
 			    busy ? "work to do" : "nothing to do", answered);
 		}
+	}
+	IOLockUnlock(runtimeLock);
+}
+
+/* The still picture's clock, down or back up. Under runtimeLock, with the display on. Up is asked for twice, and again at
+ * the next occasion as long as nobody answers. */
+void
+B2LMali::stillChange(bool rest)
+{
+	static unsigned said;
+	int still = B2L_MIF_STILL_KHZ;
+
+	PE_parse_boot_argn("b2l_mif_still", &still, sizeof(still));
+	if (panelSleeps || !acpmReady || memoryFullKHz == 0 || memoryLow == rest || still <= 0 || (uint32_t)still >= memoryFullKHz) {
+		return;
+	}
+	const uint32_t want = rest ? (uint32_t)still : memoryFullKHz;
+	const bool answered = b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want) ||
+	    (!rest && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want));
+	mifKHz = answered ? want : 0;
+	memoryLow = rest || !answered;  /* (one that was not answered may have been done: up again before any work) */
+	if (said++ < 12 || !answered) {
+		b2l_diag_record("B2L ACPM: memory %u kHz, the display on and %s, reply=%d\n", want,
+		    rest ? "its picture still" : "work to do", answered);
+	}
+}
+
+/* From the clusters' thread at every look. The GPU's cores off: no picture is being made. */
+void
+B2LMali::stillMemory(bool rest)
+{
+	if (panelSleeps || memoryLow == rest || (rest && coresOn)) {
+		return;
+	}
+	lockRuntime();
+	if (!rest || (!coresOn && b2l_fb_still_ms() != 0)) {
+		stillChange(rest);
 	}
 	IOLockUnlock(runtimeLock);
 }

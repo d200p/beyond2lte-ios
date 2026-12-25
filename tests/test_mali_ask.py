@@ -30,7 +30,7 @@ SRC = r'''
 #include <cstring>
 #include "b2l_mali_ask.h"
 ''' + "".join(define(n) for n in ("B2L_GPU_UNGUARDED_KHZ", "B2L_GPU_HOT_C", "B2L_GPU_COOL_C", "B2L_GPU_TEMP_EVERY_NS", "B2L_GPU_STATS_EVERY", "B2L_MIF_KHZ", "B2L_INT_KHZ",
-    "B2L_INT_STANDBY_KHZ", "B2L_INT_REST_KHZ", "B2L_DISP_KHZ", "B2L_DISP_STANDBY_KHZ", "B2L_MIF_STANDBY_KHZ", "B2L_MIF_STANDBY_DEFAULT")) + r'''
+    "B2L_INT_STANDBY_KHZ", "B2L_INT_REST_KHZ", "B2L_DISP_KHZ", "B2L_DISP_STANDBY_KHZ", "B2L_MIF_STANDBY_KHZ", "B2L_MIF_STANDBY_DEFAULT", "B2L_MIF_STILL_KHZ")) + r'''
 enum { B2L_TMU_BIG, B2L_TMU_MID, B2L_TMU_LITTLE, B2L_TMU_G3D, B2L_TMU_ISP, B2L_TMU_COUNT };
 enum { B2L_DVFS_MIF = 0, B2L_DVFS_INT = 1, B2L_DVFS_DISP = 6, B2L_DVFS_G3D = 10 };
 typedef int *IOLock;
@@ -42,6 +42,8 @@ static uint64_t t = 1000 * SECOND; static bool answers = true, sensors = true; s
 static int b2l_acpm_set_rate(const int *, int *, uint32_t domain, uint32_t khz) { asked++; if (answers) { rate = domains[domain] = khz; order[ordered++ % 64] = domain; } else { t += SECOND / 20; } return answers; }
 static int b2l_acpm_read_temp(const int *, int *, uint32_t) { looked++; if (!sensors) { t += SECOND / 20; return -1; } return heat; }
 static void b2l_diag_record(const char *, ...) {}
+static int gB2LChipTemperatures[B2L_TMU_COUNT]; static uint64_t gB2LChipTemperaturesAt;
+static uint32_t still_ms; static uint32_t b2l_fb_still_ms() { return still_ms; }
 static unsigned coresBack; static void b2l_cores_want(bool less) { assert(!less); coresBack++; }
 struct B2LMali {
 	bool acpmReady = true, tmuReady = true, thermalHold = false, gpuBlind = false; int acpm = 0, acpmDvfs = 0, acpmTmu = 0;
@@ -51,9 +53,10 @@ struct B2LMali {
 	volatile uint32_t mifKHz = 2093000; volatile bool panelSleeps = false; uint32_t memoryFullKHz = 0; struct b2l_ask memoryAsk = {}; int lock = 0; IOLock runtimeLock = &lock; void lockRuntime() {}
 	enum { restInterconnect, restDisplay, restCount }; uint32_t restKHz[restCount] = {}; bool restAsked[restCount] = {}; volatile bool busLow = false;
 	bool restClock(unsigned which, bool full); void displayMemory(bool on); void sleepMemory(bool busy); void busRests();
+	volatile bool memoryLow = false; bool coresOn = false; void stillMemory(bool rest); void stillChange(bool rest);
 	bool setRate(uint32_t domain, uint32_t khz); void gpuClock(bool busy); void checkTemperature(); void readTemperatures(int *temperatures);
 };
-''' + function("setRate", "bool") + function("gpuClock", "void") + function("checkTemperature", "void") + function("readTemperatures", "void") + function("restClock", "bool") + memory + function("busRests", "void") + function("sleepMemory", "void") + r'''
+''' + function("setRate", "bool") + function("gpuClock", "void") + function("checkTemperature", "void") + function("readTemperatures", "void") + function("restClock", "bool") + memory + function("busRests", "void") + function("sleepMemory", "void") + function("stillChange", "void") + function("stillMemory", "void") + r'''
 /* round 148: the three clocks that rest with the display */
 static void rests()
 {
@@ -82,6 +85,25 @@ static void rests()
 	n.displayMemory(false); assert(domains[1] == 200000); n.displayMemory(true); assert(domains[1] == 534000 && coresBack == 1);
 	n.busLow = false; n.displayMemory(false); assert(domains[1] == 400000); n.busRests(); assert(domains[1] == 200000);
 	n.sleepMemory(true); assert(domains[1] == 534000 && domains[0] == 2093000); n.sleepMemory(false); assert(domains[1] == 200000);
+	/* round 151: the display on and its picture still: down with nobody reading, up before any work, and never the other way */
+	B2LMali s; ordered = 0; domains[0] = 2093000; still_ms = 500;
+	s.stillMemory(true); assert(ordered == 0);              /* where it goes back to is not known yet */
+	s.memoryFullKHz = 2093000;
+	s.coresOn = true; s.stillMemory(true); assert(ordered == 0);
+	s.coresOn = false; still_ms = 0; s.stillMemory(true); assert(ordered == 0);
+	still_ms = 500; s.stillMemory(true); assert(ordered == 1 && domains[0] == 676000 && s.memoryLow && s.mifKHz == 676000);
+	s.stillMemory(true); s.sleepMemory(false); s.sleepMemory(true); assert(ordered == 1);
+	s.stillChange(false); assert(ordered == 2 && domains[0] == 2093000 && !s.memoryLow);
+	s.stillChange(false); s.stillMemory(false); assert(ordered == 2);
+	/* the display goes off meanwhile, and comes back: its own clocks, and the still one's is forgotten */
+	s.stillMemory(true); s.displayMemory(false); assert(domains[0] == 421000 && !s.memoryLow && s.panelSleeps);
+	s.stillMemory(true); s.stillChange(false); assert(domains[0] == 421000);
+	s.displayMemory(true); assert(domains[0] == 2093000 && !s.memoryLow);
+	/* nobody answers on the way up: asked twice, and again before the next work; on the way down the same */
+	s.stillMemory(true); answers = false; asked = 0; s.stillChange(false); assert(asked == 2 && s.memoryLow && s.mifKHz == 0);
+	answers = true; s.stillChange(false); assert(domains[0] == 2093000 && !s.memoryLow);
+	answers = false; asked = 0; s.stillMemory(true); assert(asked == 1 && s.memoryLow); answers = true; domains[0] = 676000;
+	s.stillMemory(false); assert(domains[0] == 2093000 && !s.memoryLow && s.mifKHz == 2093000);
 	asked = 0; rate = 0;
 }
 ''' + r'''
@@ -106,6 +128,7 @@ int main()
 	sensors = true; t += 3 * SECOND; m.checkTemperature(); assert(!m.gpuBlind && rate == 572000 && m.tmuReady);
 	/* the five of them: the first that is silent ends the look, all are "not known", and the next look waits */
 	int c[B2L_TMU_COUNT]; m.readTemperatures(c); for (int v : c) { assert(v == 60); }
+	for (int v : gB2LChipTemperatures) { assert(v == 60); } assert(gB2LChipTemperaturesAt == t);    /* what iOS's sensors read */
 	sensors = false; before = looked; m.readTemperatures(c); assert(looked == before + 1); for (int v : c) { assert(v == -1); }
 	sensors = true; m.readTemperatures(c); assert(looked == before + 1 && c[4] == -1);
 	t += SECOND; m.readTemperatures(c); assert(c[0] == 60 && c[4] == 60);

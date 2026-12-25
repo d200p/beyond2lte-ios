@@ -71,6 +71,7 @@ struct B2LMali {
 	static uint64_t nowNS() { return clock_us * 1000; }
 	void gpuClock(bool) {}
 	void measureClock() {}
+	bool memoryLow = false; unsigned memoryUps = 0; void stillChange(bool rest) { assert(!rest); memoryLow = false; memoryUps++; }
 	bool coresUp();
 	void coresOff();
 	void recover();
@@ -81,7 +82,9 @@ int main()
 {
 	B2LMali m;
 	reg[B2L_MALI_L2_PRESENT / 4] = 1; reg[B2L_MALI_TILER_PRESENT / 4] = 1; reg[B2L_MALI_SHADER_PRESENT / 4] = 0xfff;
-	assert(m.coresUp() && m.coresOn && resets == 0);
+	m.memoryLow = true;                                     /* round 151: the memory is up before the first job, and before one that finds the cores on */
+	assert(m.coresUp() && m.coresOn && resets == 0 && m.memoryUps == 1);
+	m.memoryLow = true; assert(m.coresUp() && m.memoryUps == 2);
 	/* a fault, a reset that works: ready for the next job */
 	m.recover(); assert(m.coresOn && resets == 1 && reg[B2L_MALI_SHADER_READY / 4] == 0xfff);
 	assert(m.coresUp() && resets == 1);
