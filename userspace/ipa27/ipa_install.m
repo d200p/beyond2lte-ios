@@ -36,7 +36,9 @@
 
 #define GROUPS          @"/private/var/mobile/Containers/Shared/AppGroup"
 #define FILES_GROUP     @"group.com.apple.FileProvider.LocalStorage"
+#ifndef WORK                                    /* (tests/test_ipa_install.py has its own) */
 #define WORK            @"/private/var/mobile/Library/Caches/dev.b2l.ipa"
+#endif
 #define ASKED           @"/private/var/mobile/Library/Caches/dev.b2l.ipa-asked.plist"
 #define AT_WORK         "/private/var/mobile/Library/Caches/dev.b2l.ipa-at-work"
 #define NO_TEAM         @"B2LINSTALL"           /* ten characters, as a team's */
@@ -124,14 +126,9 @@ show(NSString *title, NSString *text, NSString *go, void (^done)(bool yes))
 			});
 			return;
 		}
-		id scene = nil;
+		/* (the phone's own screen: a car's has a scene here as well) */
+		const id scene = send0(send0(send0(objc_getClass("UIApplication"), "sharedApplication"), "windowSceneManager"), "embeddedDisplayWindowScene");
 
-		for (id one in (NSSet *)send0(send0(objc_getClass("UIApplication"), "sharedApplication"), "connectedScenes")) {
-			if ([one isKindOfClass:objc_getClass("UIWindowScene")]) {
-				scene = one;
-				break;
-			}
-		}
 		if (scene == nil) {
 			say("ipa: no scene to show anything in");
 			dispatch_async(work_queue, ^{ done(false); });
@@ -479,7 +476,7 @@ sign_bundle(NSString *bundle, int depth)
 	if (depth > 6 || ![program isKindOfClass:NSString.class] || ![identifier isKindOfClass:NSString.class] || [program containsString:@"/"]) {
 		return [NSString stringWithFormat:@"«%@» non è completo.", bundle.lastPathComponent];
 	}
-	for (NSString *name in @[@"_CodeSignature", @"SC_Info", @"embedded.mobileprovision", @"Watch", @"com.apple.WatchPlaceholder"]) {
+	for (NSString *name in @[@"_CodeSignature", @"SC_Info", @"embedded.mobileprovision", @"Watch", @"com.apple.WatchPlaceholder", @"AppClips"]) {
 		[fm removeItemAtPath:[bundle stringByAppendingPathComponent:name] error:NULL];
 	}
 	NSDirectoryEnumerator *walk = [fm enumeratorAtPath:bundle];
@@ -706,7 +703,7 @@ hand_over(NSString *app, NSString *name, void (^done)(void))
 	(void)dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
 
 	const Class coordinator = objc_getClass("IXAppInstallCoordinator"), options_class = objc_getClass("MIInstallOptions");
-	const SEL install = sel_registerName("installApplication:consumeSource:options:legacyProgressBlock:completion:");
+	const SEL install = sel_registerName("installApplication:consumeSource:options:completion:");
 	const SEL with = sel_registerName("initWithLegacyOptionsDictionary:");
 
 	if (coordinator == Nil || ![coordinator respondsToSelector:install] || ![options_class instancesRespondToSelector:with]) {
@@ -731,8 +728,7 @@ hand_over(NSString *app, NSString *name, void (^done)(void))
 		});
 	};
 
-	((void (*)(id, SEL, id, BOOL, id, id, id))objc_msgSend)(coordinator, install, [NSURL fileURLWithPath:app isDirectory:YES], YES, options, nil,
-	    completion);
+	((void (*)(id, SEL, id, BOOL, id, id))objc_msgSend)(coordinator, install, [NSURL fileURLWithPath:app isDirectory:YES], YES, options, completion);
 }
 
 static bool

@@ -31,18 +31,29 @@ static bool b2l_amfi_requested(void)
 {return b2l_arm64e_compat_enabled()&&!cs_process_global_enforcement();}
 bool b2l_amfi_active(void)
 {return b2l_amfi_registered&&b2l_amfi_requested();}
-/* Round 153: an app that its owner installed (userspace/ipa27). It keeps its own identifier and entitlements, as every
- * program here, but it is not one of the system's. Only on the data volume, so the root's programs cost no path. */
-static bool b2l_amfi_vnode_is_installed(struct vnode *vp)
+/* Round 153: whose a program of the data volume is. The phone's owner installs apps (userspace/ipa27): installd puts them
+ * where no app can write, and they keep their own identifier and entitlements, as every program here, but are not the
+ * system's. What lies where apps do write is nobody's: neither the system's nor with entitlements, or any app could write
+ * itself a program that has all of them. Only on the data volume, so the root's programs cost no path. */
+enum b2l_amfi_whose {B2L_AMFI_SYSTEMS,B2L_AMFI_OWNERS,B2L_AMFI_NOBODYS};
+static enum b2l_amfi_whose b2l_amfi_whose_is(struct vnode *vp)
 {
-    static const char where[]="/private/var/containers/Bundle/Application/";
-    if(!vp||vnode_vtype(vp)!=VREG||!vnode_mount(vp)||(vfs_flags(vnode_mount(vp))&MNT_ROOTFS)||!b2l_on_system_volumes(vp))return false;
+    static const struct{const char *where;enum b2l_amfi_whose whose;}places[]={
+        {"/var/containers/Bundle/Application/",B2L_AMFI_OWNERS},{"/var/containers/",B2L_AMFI_NOBODYS},
+        {"/var/mobile/",B2L_AMFI_NOBODYS},{"/var/tmp/",B2L_AMFI_NOBODYS}};
+    if(!vp||vnode_vtype(vp)!=VREG||!vnode_mount(vp)||(vfs_flags(vnode_mount(vp))&MNT_ROOTFS)||!b2l_on_system_volumes(vp))
+        return B2L_AMFI_SYSTEMS;
     char *path=kalloc_data(MAXPATHLEN,Z_WAITOK|Z_ZERO);int length=MAXPATHLEN;
-    if(!path)return true;       /* (not known: then not the system's) */
-    const bool installed=vn_getpath(vp,path,&length)!=0||!strncmp(path,where,sizeof(where)-1)||
-        !strncmp(path,where+8,sizeof(where)-9);
+    if(!path)return B2L_AMFI_NOBODYS;       /* (not known) */
+    enum b2l_amfi_whose whose=B2L_AMFI_NOBODYS;
+    if(!vn_getpath(vp,path,&length)){
+        const char *at=!strncmp(path,"/private/",9)?path+8:path;
+        whose=B2L_AMFI_SYSTEMS;
+        for(unsigned i=0;i<sizeof(places)/sizeof(places[0]);i++)
+            if(!strncmp(at,places[i].where,strlen(places[i].where))){whose=places[i].whose;break;}
+    }
     kfree_data(path,MAXPATHLEN);
-    return installed;
+    return whose;
 }
 /* The rootfs development platform policy is independent of XML availability.
  * Round 142: iOS's own apps of /private/var (staged_system_apps) are the same
@@ -52,7 +63,7 @@ bool b2l_amfi_vnode_is_platform(struct vnode *vp)
     mount_t mp;
     return b2l_amfi_active()&&vp&&vnode_vtype(vp)==VREG&&
            (mp=vnode_mount(vp))&&((vfs_flags(mp)&MNT_ROOTFS)||b2l_on_system_volumes(vp))&&
-           !b2l_amfi_vnode_is_installed(vp);
+           b2l_amfi_whose_is(vp)==B2L_AMFI_SYSTEMS;
 }
 static void *label_ent(struct label *label)
 {return label&&b2l_amfi_slot>=0?(void*)mac_label_get(label,b2l_amfi_slot):NULL;}
@@ -160,7 +171,7 @@ static int vnode_read_metadata(void*opaque,uint64_t at,void*out,size_t length)
 static void *vnode_copy_ent(struct vnode*vp,off_t offset)
 {
     const bool platform=b2l_amfi_vnode_is_platform(vp);
-    if((!platform&&!(b2l_amfi_active()&&b2l_amfi_vnode_is_installed(vp)))||offset<0)return NULL;
+    if((!platform&&!(b2l_amfi_active()&&b2l_amfi_whose_is(vp)==B2L_AMFI_OWNERS))||offset<0)return NULL;
     off_t bytes=0;
     if(vnode_size(vp,&bytes,vfs_context_current())||bytes<0)return b2l_ent_create(NULL,0,platform);
     /* One scratch buffer serves the XML read and then the DER read. */

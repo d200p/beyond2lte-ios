@@ -89,7 +89,7 @@ static int b2l_ent_copy_cdhash(const void*e,uint8_t h[20],uint8_t*t){(void)e;(vo
 static void kfree_data(void*p,size_t n){assert(n);free(p);}
 static void*b2l_ent_copy_dict(const void*e){if(e)b2l_ent_retain((void*)e);return (void*)e;}
 '''
-names=['b2l_amfi_requested','b2l_amfi_active','b2l_amfi_vnode_is_installed','b2l_amfi_vnode_is_platform','label_ent','label_replace','label_init','label_destroy','label_associate','proc_copy_ent','b2l_amfi_is_platform','b2l_amfi_proc_copy_xml','b2l_amfi_proc_copy_der','b2l_amfi_proc_copy_identity','b2l_amfi_proc_copy_dict','b2l_amfi_proc_copy_ent','label_exec','register_interface']
+names=['b2l_amfi_requested','b2l_amfi_active','b2l_amfi_whose_is','b2l_amfi_vnode_is_platform','label_ent','label_replace','label_init','label_destroy','label_associate','proc_copy_ent','b2l_amfi_is_platform','b2l_amfi_proc_copy_xml','b2l_amfi_proc_copy_der','b2l_amfi_proc_copy_identity','b2l_amfi_proc_copy_dict','b2l_amfi_proc_copy_ent','label_exec','register_interface']
 main=r'''
 int main(void){
  amfi=&other_amfi;register_interface();assert(!register_calls&&!b2l_amfi_registered);
@@ -98,11 +98,15 @@ int main(void){
  enforced=false;register_interface();assert(register_calls==1&&earlylogs==1&&amfi==&b2l_amfi&&b2l_amfi_active());
  struct mount m={MNT_ROOTFS};struct vnode v={VREG,&m};
  assert(b2l_amfi_vnode_is_platform(&v));v.kind=2;assert(!b2l_amfi_vnode_is_platform(&v));v.kind=VREG;m.flags=0;assert(!b2l_amfi_vnode_is_platform(&v));data_mount=&m;assert(b2l_amfi_vnode_is_platform(&v));
- /* Round 153: what the owner installed is not the system's; Apple's own on the same volume is; on the root's volume no path is asked. */
- {static const struct{const char*path;bool platform;}where[]={{"/private/var/containers/Bundle/Application/1/A.app/A",false},{"/var/containers/Bundle/Application/1/A.app/A",false},
-   {"/private/var/containers/Bundle/Application/1/A.app/PlugIns/B.appex/B",false},{"/private/var/staged_system_apps/Books.app/Books",true},{"/private/var/containers/Bundle/Applications/A",true},{NULL,false}};
-  for(unsigned i=0;i<sizeof(where)/sizeof(where[0]);i++){exe_path=where[i].path;assert(b2l_amfi_vnode_is_platform(&v)==where[i].platform&&b2l_amfi_vnode_is_installed(&v)!=where[i].platform);}
-  m.flags=MNT_ROOTFS;assert(b2l_amfi_vnode_is_platform(&v)&&!b2l_amfi_vnode_is_installed(&v));exe_path="/private/var/staged_system_apps/Files.app/Files";}
+ /* Round 153: what the owner installed is not the system's; what lies where apps write is nobody's; Apple's own on the same
+  * volume is the system's; on the root's volume no path is asked. */
+ {static const struct{const char*path;enum b2l_amfi_whose whose;}where[]={{"/private/var/containers/Bundle/Application/1/A.app/A",B2L_AMFI_OWNERS},
+   {"/var/containers/Bundle/Application/1/A.app/A",B2L_AMFI_OWNERS},{"/private/var/containers/Bundle/Application/1/A.app/PlugIns/B.appex/B",B2L_AMFI_OWNERS},
+   {"/private/var/containers/Bundle/Applications/A",B2L_AMFI_NOBODYS},{"/private/var/mobile/Containers/Data/Application/1/Documents/x",B2L_AMFI_NOBODYS},
+   {"/private/var/tmp/x",B2L_AMFI_NOBODYS},{"/private/var/staged_system_apps/Books.app/Books",B2L_AMFI_SYSTEMS},{"/private/var/mobilex/x",B2L_AMFI_SYSTEMS},
+   {"/private/var/MobileAsset/x",B2L_AMFI_SYSTEMS},{NULL,B2L_AMFI_NOBODYS}};
+  for(unsigned i=0;i<sizeof(where)/sizeof(where[0]);i++){exe_path=where[i].path;assert(b2l_amfi_whose_is(&v)==where[i].whose&&b2l_amfi_vnode_is_platform(&v)==(where[i].whose==B2L_AMFI_SYSTEMS));}
+  m.flags=MNT_ROOTFS;assert(b2l_amfi_vnode_is_platform(&v));exe_path="/private/var/staged_system_apps/Files.app/Files";}
  data_mount=NULL;m.flags=MNT_ROOTFS;
  struct cred*a=cred_new(b2l_ent_create(true)),*b=cred_new(NULL);label_init(&b->label);label_associate(a,b);assert(((struct ent*)a->label.value)->refs==2);cred_drop(a);assert(((struct ent*)b->label.value)->refs==1);
  struct proc p={b,CS_PLATFORM_BINARY};void*copied_dict=NULL;assert(!b2l_amfi_proc_copy_dict(&p,&copied_dict)&&copied_dict==b->label.value);b2l_ent_release(copied_dict);
@@ -136,6 +140,6 @@ int main(void){
  puts("Actual C metadata policy: registration gating, cred refs/fork/exec/exit, replacement, clear/reexec, OOM and disjoint PASS");return 0;}
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-amfi-') as d:
- d=Path(d);(d/'test.c').write_text(header+'\n'.join(function(n) for n in names)+main)
+ d=Path(d);(d/'test.c').write_text(header+s[s.index('enum b2l_amfi_whose {'):s.index(';',s.index('enum b2l_amfi_whose {'))+1]+'\n'+'\n'.join(function(n) for n in names)+main)
  subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(d/'test.c'),'-o',str(d/'test')],check=True)
  subprocess.run([str(d/'test')],check=True)
