@@ -21,8 +21,8 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-25**, kernel build 149 on the phone.
-What is said to work was seen by the owner on this S10. What build 149 brings is
+**State on 2026-12-25**, kernel build 150 on the phone.
+What is said to work was seen by the owner on this S10. What build 150 brings is
 tested on a computer only, and is listed on its own below.
 
 | | State | Limits |
@@ -40,12 +40,19 @@ tested on a computer only, and is listed on its own below.
 | Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147. In build 148 the wide camera's had a zigzag over them, and one asked for just before another lens was chosen was lost: build 149 is about both. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 149, on the phone, not tried by its owner yet:**
+**In build 150, on the phone, not tried by its owner yet:**
+
+| | What is new |
+| --- | --- |
+| Sound | It stays: since build 146 the speakers went silent a minute after the start. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). |
+| Speed | The headphone jack no longer looks at itself fifteen times a second, screen dark or not: since build 145 that took a third of a processor, ahead of every app. |
+
+**In build 149, on the phone, not all of it tried by its owner yet:**
 
 | | What is new |
 | --- | --- |
 | Cameras | No zigzag over the wide camera's photographs; one that was asked for is kept when another lens is chosen or Camera is left; joining its frames takes 40 % less. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
-| Apps | The installer finds Files' folders, and asks: in builds 147 and 148 it never did. See [the installer](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ipa-installer.md). |
+| Apps | The installer finds Files' folders, and asks: in builds 147 and 148 it never did. The first app installed by its owner works. See [the installer](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ipa-installer.md). |
 
 **In build 148, on the phone, not all of it tried by its owner yet:**
 
