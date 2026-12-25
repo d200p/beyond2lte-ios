@@ -48,6 +48,9 @@ assert kept == {'application-identifier', 'com.apple.developer.team-identifier',
 offer = SOURCE[SOURCE.index('\noffer(NSString *path)'):]
 order = [offer.index(x) for x in ('f.verdict != IPA_OK', 'if (f.store)', '!sound_identifier(', 'statfs(', '@"Installa"', 'unpack_app(', 'hand_over(')]
 assert order == sorted(order), 'nothing is unpacked before the question, and it is asked after every refusal'
+# the next file waits until the last word about this one was read: the window is one, and a question it covers is never answered
+hand = SOURCE[SOURCE.index('\nhand_over('):SOURCE.index('\nsound_identifier(')]
+assert 'next_file' not in hand and hand.count('nil, done)') == 2 and 'done(' not in hand.replace('(^done)(', ''), hand
 
 if sys.platform != 'darwin' or not shutil.which('xcrun'):
     print('ipa install: the rules of the source hold (the rest needs a Mac)')

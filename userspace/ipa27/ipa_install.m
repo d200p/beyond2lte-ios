@@ -96,6 +96,12 @@ ipa_inflate(const uint8_t *in, size_t in_size, uint8_t *out, size_t out_size)
 	return error == Z_STREAM_END && made == out_size;
 }
 
+/* (said, not made: so that the compiler counts what an init takes and gives) */
+@interface NSObject (IpaInits)
+- (instancetype)initWithWindowScene:(id)scene;
+- (instancetype)initWithLegacyOptionsDictionary:(NSDictionary *)options;
+@end
+
 /* ---- the window ------------------------------------------------------------------------------------------------------------ */
 
 static id
@@ -138,7 +144,7 @@ alert_window(NSString *title, NSString *text, NSString *stay, NSString *go, void
 		say("ipa: no scene to show anything in");
 		return nil;
 	}
-	const id window = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("UIWindow") alloc], sel_registerName("initWithWindowScene:"), scene);
+	const id window = [[objc_getClass("UIWindow") alloc] initWithWindowScene:scene];
 	const id root = [[objc_getClass("UIViewController") alloc] init];
 	const id alert = ((id (*)(id, SEL, id, id, long))objc_msgSend)(objc_getClass("UIAlertController"),
 	    sel_registerName("alertControllerWithTitle:message:preferredStyle:"), title, text, 1);
@@ -776,22 +782,22 @@ unpack_app(const struct mapped m, NSString *into, NSString **app)
 
 /* ---- iOS's own installation ------------------------------------------------------------------------------------------------ */
 
+/* the app, in the folder `into', which goes afterwards; done once its owner has read how it went */
 static void
-hand_over(NSString *app, NSString *name, void (^done)(void))
+hand_over(NSString *app, NSString *name, NSString *into, void (^done)(bool yes))
 {
 	(void)dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_NOW);
 	(void)dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
 
 	const Class coordinator = objc_getClass("IXAppInstallCoordinator"), options_class = objc_getClass("MIInstallOptions");
 	const SEL install = sel_registerName("installApplication:consumeSource:options:completion:");
-	const SEL with = sel_registerName("initWithLegacyOptionsDictionary:");
 
-	if (coordinator == Nil || ![coordinator respondsToSelector:install] || ![options_class instancesRespondToSelector:with]) {
-		done();
-		show(@"Installazione non riuscita", @"Il servizio di installazione di iOS non risponde.", nil, ^(bool yes) { (void)yes; });
+	if (coordinator == Nil || ![coordinator respondsToSelector:install] || ![options_class instancesRespondToSelector:@selector(initWithLegacyOptionsDictionary:)]) {
+		(void)[NSFileManager.defaultManager removeItemAtPath:into error:NULL];
+		show(@"Installazione non riuscita", @"Il servizio di installazione di iOS non risponde.", nil, done);
 		return;
 	}
-	const id options = ((id (*)(id, SEL, id))objc_msgSend)([options_class alloc], with, @{ @"IsUserInitiated": @YES, @"SkipWatchAppInstall": @YES });
+	const id options = [[options_class alloc] initWithLegacyOptionsDictionary:@{ @"IsUserInitiated": @YES, @"SkipWatchAppInstall": @YES }];
 	void (^completion)(NSString *, NSError *) = ^(NSString *identifier, NSError *error) {
 		say("ipa: iOS's installation: %{public}@ %{public}@", identifier, error);
 		dispatch_async(work_queue, ^{
@@ -800,11 +806,11 @@ hand_over(NSString *app, NSString *name, void (^done)(void))
 			for (int i = 0; i < 8 && [inside.userInfo[NSUnderlyingErrorKey] isKindOfClass:NSError.class]; i++) {
 				inside = inside.userInfo[NSUnderlyingErrorKey];
 			}
-			done();
+			(void)[NSFileManager.defaultManager removeItemAtPath:into error:NULL];
 			show(error == nil ? @"App installata" : @"Installazione non riuscita", error == nil ?
 			    [NSString stringWithFormat:@"«%@» è nella schermata Home o nella Libreria app. Per toglierla, tieni premuta l'icona.", name] :
 			    [NSString stringWithFormat:@"iOS ha rifiutato «%@».\n%@ (%@ %ld)", name, inside.localizedDescription, inside.domain, (long)inside.code],
-			    nil, ^(bool yes) { (void)yes; });
+			    nil, done);
 		});
 	};
 
@@ -895,7 +901,7 @@ offer(NSString *path)
 			struct found now;
 
 			/* (the file may have changed while the question stood there) */
-			why = look_at(again, &now) == nil || now.unpacked != f.unpacked ? @"Il file è cambiato: riprova." : unpack_app(again, into, &app);
+			why = look_at(again, &now) == nil || now.unpacked != f.unpacked || now.store ? @"Il file è cambiato: riprova." : unpack_app(again, into, &app);
 		}
 		unmap(again);
 		why = why ?: sign_bundle(app, 0);
@@ -904,8 +910,8 @@ offer(NSString *path)
 			refuse(file, why);
 			return;
 		}
-		hand_over(app, name, ^{
-			(void)[NSFileManager.defaultManager removeItemAtPath:into error:NULL];
+		hand_over(app, name, into, ^(bool ok) {
+			(void)ok;
 			next_file();
 		});
 	});
@@ -927,7 +933,7 @@ look_around(void)
 			NSString *path = [place stringByAppendingPathComponent:name];
 			struct stat s;
 
-			if (![name.pathExtension.lowercaseString isEqual:@"ipa"] || lstat(path.fileSystemRepresentation, &s) != 0 || !S_ISREG(s.st_mode)) {
+			if (![name.pathExtension.lowercaseString isEqual:@"ipa"] || [name hasPrefix:@"."] || lstat(path.fileSystemRepresentation, &s) != 0 || !S_ISREG(s.st_mode)) {
 				continue;
 			}
 			NSString *key = [NSString stringWithFormat:@"%llu %lld %ld %@", (unsigned long long)s.st_ino, (long long)s.st_size, (long)s.st_mtimespec.tv_sec, name];
@@ -1045,7 +1051,7 @@ start(void)
 	if (strcmp(getprogname(), "SpringBoard") != 0) {
 		return;
 	}
-	work_queue = dispatch_queue_create("dev.b2l.ipa", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+	work_queue = dispatch_queue_create("dev.b2l.ipa", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL, QOS_CLASS_USER_INITIATED, 0));
 	asked = [NSMutableArray array];
 	watched = [NSMutableArray array];
 	/* (after the Home screen's first minute: the start is not made longer, and Files' folder is there by then) */
