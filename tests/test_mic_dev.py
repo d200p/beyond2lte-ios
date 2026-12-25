@@ -5,7 +5,7 @@ b2l_mic_dev.h as it is against a made-up kernel, read by the audio plug-in's
 own functions as they are: who may open the device, whole reads or silence,
 the mark's file (missing, another kernel's, cut short, a disk that takes no
 write), no device when the
-driver says so. And two things iOS's programs do with it: a rate or a format
+driver says so; and the jack's three nodes beside it (round 151). And two things iOS's programs do with it: a rate or a format
 the plug-in has not is refused and named, a few times only; the camera goes on
 without sound when its audio source does not find its format.
 """
@@ -72,7 +72,11 @@ TEST = r'''
 #define cdevsw k_cdevsw
 #define printf k_printf
 #undef makedev
+#undef minor
 #define makedev(a, b) (((a) << 8) | (b))
+#define minor(d) ((d) & 255)
+#undef _IOWR
+#define _IOWR(g, n, t) ((k_u_long)((g) << 8 | (n) | sizeof(t) << 16))
 #undef __unused
 #define __unused __attribute__((unused))
 #define DEVFS_CHAR 1
@@ -83,23 +87,31 @@ TEST = r'''
 #define FWRITE 2
 #undef O_CREAT
 #define O_CREAT 0x200
-typedef int k_dev_t; typedef char *k_caddr_t; typedef long long k_user_ssize_t;
+typedef int k_dev_t; typedef char *k_caddr_t; typedef unsigned long k_u_long;
+#define u_long k_u_long
+#ifndef ENOTTY
+#define ENOTTY 25
+#endif
+#ifndef ENODEV
+#define ENODEV 19
+#endif
+typedef long long k_user_ssize_t;
 struct k_proc;
-struct k_uio { char *at; k_user_ssize_t resid; int fail; };
+struct k_uio { char *at; k_user_ssize_t resid; int fail, in; };
 static k_user_ssize_t uio_resid(struct k_uio *u) { return u->resid; }
 static int uiomove(k_caddr_t p, int n, struct k_uio *u) {
  if (u->fail) return EFAULT;
- assert(n > 0 && n % 4 == 0 && n <= u->resid && n <= 512); memcpy(u->at, p, (size_t)n); u->at += n; u->resid -= n; return 0;
+ assert(n > 0 && n <= u->resid && n <= 1024); if (u->in) memcpy(p, u->at, (size_t)n); else memcpy(u->at, p, (size_t)n); u->at += n; u->resid -= n; return 0;
 }
 struct k_cdevsw {
  int (*d_open)(k_dev_t, int, int, struct k_proc *), (*d_close)(k_dev_t, int, int, struct k_proc *);
  int (*d_read)(k_dev_t, struct k_uio *, int), (*d_write)(k_dev_t, struct k_uio *, int);
- int (*d_ioctl)(void), (*d_stop)(void), (*d_reset)(void); void *d_ttys;
+ int (*d_ioctl)(k_dev_t, k_u_long, k_caddr_t, int, struct k_proc *), (*d_stop)(void), (*d_reset)(void); void *d_ttys;
  int (*d_select)(void), (*d_mmap)(void), (*d_strategy)(void), (*d_reserved_1)(void), (*d_reserved_2)(void); int d_type;
 };
 static int eno_rdwrt(k_dev_t d, struct k_uio *u, int f) { (void)d; (void)u; (void)f; return 19; }
 static int eno_no(void) { return 19; }
-#define eno_ioctl eno_no
+static int eno_ioctl(k_dev_t d, k_u_long c, k_caddr_t a, int f, struct k_proc *p) { (void)d; (void)c; (void)a; (void)f; (void)p; return 19; }
 #define eno_stop eno_no
 #define eno_reset eno_no
 #define eno_select eno_no
@@ -107,10 +119,12 @@ static int eno_no(void) { return 19; }
 #define eno_strat eno_no
 #define eno_getc eno_no
 #define eno_putc eno_no
-static const struct k_cdevsw *device; static unsigned node_mode; static char node_name[24];
-static int cdevsw_add(int index, const struct k_cdevsw *t) { assert(index == -1 && !device); device = t; return 24; }
+static const struct k_cdevsw *device, *jack_device; static unsigned node_mode; static char node_name[24], jack_nodes[4][24];
+static int cdevsw_add(int index, const struct k_cdevsw *t) { assert(index == -1 && !jack_device); if (device) { jack_device = t; return 25; } device = t; return 24; }
 static void *devfs_make_node(int dev, int type, int uid, int gid, unsigned mode, const char *name) {
- assert(dev == 24 << 8 && type == DEVFS_CHAR && !uid && !gid); node_mode = mode; snprintf(node_name, 24, "%s", name); return node_name;
+ assert(type == DEVFS_CHAR && !uid && !gid && mode == 0666);
+ if (dev != 24 << 8) { static int n; assert(dev == (25 << 8) + n || (n == 2 && dev == (24 << 8) + 1)); snprintf(jack_nodes[n], 24, "%s", name); return jack_nodes[n++]; }
+ node_mode = mode; snprintf(node_name, 24, "%s", name); return node_name;
 }
 static unsigned lines; static char line_[512];
 __attribute__((__format__(__printf__, 1, 2))) static void k_printf(const char *f, ...) {
@@ -154,15 +168,26 @@ static char version[32] = "Darwin one";
 void b2l_sha256(const void *p, size_t n, uint8_t out[32]);
 void b2l_sha256(const void *p, size_t n, uint8_t out[32]) { memset(out, 0, 32); for (size_t i = 0; i < n; i++) out[i % 8] = (uint8_t)(out[i % 8] * 31 + ((const char *)p)[i]); }
 /* the driver */
-static char (*mark_read_)(void); static int (*mark_write_)(char); static int prepared = 1, driver_error, listening; static uint32_t have, asked_for; static int16_t next_sample;
+static char (*mark_read_)(void); static int (*mark_write_)(char); static int prepared = 1, driver_error, listening; static uint32_t have, asked_for, kind_now; static int16_t next_sample;
 int b2l_mic_prepare(char (*r)(void), int (*w)(char));
 int b2l_mic_prepare(char (*r)(void), int (*w)(char)) { mark_read_ = r; mark_write_ = w; return prepared; }
-int b2l_mic_open(void); void b2l_mic_close(void); uint32_t b2l_mic_ready(uint32_t want); uint32_t b2l_mic_take(int16_t *out, uint32_t n);
-int b2l_mic_open(void) { if (driver_error) return driver_error; if (listening) return EBUSY; listening = 1; return 0; }
-void b2l_mic_close(void) { listening = 0; }
-uint32_t b2l_mic_ready(uint32_t want) { asked_for = want; return have >= want ? want : 0; }
-uint32_t b2l_mic_take(int16_t *out, uint32_t n) {
- if (!listening) return 0;
+int b2l_mic_open(uint32_t kind); void b2l_mic_close(uint32_t kind); uint32_t b2l_mic_ready(uint32_t want, uint32_t kind); uint32_t b2l_mic_take(int16_t *out, uint32_t n, uint32_t kind);
+int b2l_mic_open(uint32_t kind) { if (driver_error) return driver_error; if (listening) return EBUSY; listening = 1; kind_now = kind; return 0; }
+void b2l_mic_close(uint32_t kind) { assert(!listening || kind == kind_now); listening = 0; }
+uint32_t b2l_mic_ready(uint32_t want, uint32_t kind) { asked_for = want; return kind == kind_now && have >= want ? want : 0; }
+/* the jack's driver */
+static int jack_prepared, jack_opened, phones_opened, wait_error; static uint32_t jack_gen = 3, jack_state = 3, waited_gen, waited_ms, sunk; static int16_t last_sunk;
+int b2l_jack_prepare(void); int b2l_jack_open(void); uint32_t b2l_jack_state(uint32_t *gen); int b2l_jack_wait(uint32_t gen, uint32_t ms);
+int b2l_phones_open(void); void b2l_phones_close(void); uint32_t b2l_phones_sink(const int16_t *lr, uint32_t n);
+int b2l_jack_prepare(void) { return jack_prepared; }
+int b2l_jack_open(void) { jack_opened++; return 0; }
+uint32_t b2l_jack_state(uint32_t *gen) { *gen = jack_gen; return jack_state; }
+int b2l_jack_wait(uint32_t gen, uint32_t ms) { waited_gen = gen; waited_ms = ms; return wait_error; }
+int b2l_phones_open(void) { if (phones_opened) return EBUSY; phones_opened = 1; return 0; }
+void b2l_phones_close(void) { phones_opened = 0; }
+uint32_t b2l_phones_sink(const int16_t *lr, uint32_t n) { assert(n && n <= 256); sunk += n; last_sunk = lr[2 * n - 1]; return n; }
+uint32_t b2l_mic_take(int16_t *out, uint32_t n, uint32_t kind) {
+ if (!listening || kind != kind_now) return 0;
  assert(n && n <= 128 && n <= have); for (uint32_t i = 0; i < n; i++) { out[2 * i] = next_sample; out[2 * i + 1] = (int16_t)-next_sample++; } have -= n; return n;
 }
 #include "b2l_mic_dev.h"
@@ -191,7 +216,7 @@ static int k_open(const char *path, int flags) {
  int e = device->d_open(0, FREAD, 0, NULL); if (e) { errno = e; return -1; } return 7;
 }
 static long k_read(int fd, void *p, size_t n) {
- struct k_uio u = { (char *)p, (k_user_ssize_t)n, 0 }; assert(fd == 7);
+ struct k_uio u = { (char *)p, (k_user_ssize_t)n, 0, 0 }; assert(fd == 7);
  int e = device->d_read(0, &u, O_NONBLOCK); return e ? -1 : (long)((k_user_ssize_t)n - u.resid);
 }
 static void k_close(int fd) { assert(fd == 7); device->d_close(0, 0, 0, NULL); }
@@ -225,6 +250,7 @@ static long k_code(id e, SEL s) { assert(!strcmp(s, "code")); return e->code; }
 #define objc_msgSend k_code
 #define sel_registerName(n) n
 @@SOURCE@@
+static void film_sound_was(bool started) { (void)started; }                      /* (test_film_sound.py's) */
 static struct error source_error; static BOOL source_starts;
 static BOOL source(id self, SEL s, id *e) { (void)self; (void)s; if (!source_starts && e) *e = source_error.code ? &source_error : nil; return source_starts; }
 
@@ -232,7 +258,8 @@ int main(void) {
  static int16_t pcm[4 * 5000]; char letter;
  /* no microphone wanted: no device, and the plug-in gives silence */
  prepared = 0; b2l_mic_dev_init(); assert(!device);
- prepared = 1; b2l_mic_dev_init(); assert(device && node_mode == 0666 && !strcmp(node_name, "hakios-mic2") && lines == 1 && !listening);
+ prepared = 1; jack_prepared = 1; b2l_mic_dev_init(); lines--; assert(jack_device && !strcmp(jack_nodes[0], "hakios-jack") && !strcmp(jack_nodes[1], "hakios-phones") && !strcmp(jack_nodes[2], "hakios-headset"));
+ assert(device && node_mode == 0666 && !strcmp(node_name, "hakios-mic2") && lines == 1 && !listening);
  assert(device->d_write(0, NULL, 0) == 19);
 
  /* who may listen */
@@ -243,6 +270,19 @@ int main(void) {
  assert(lines == 17);                                                          /* said sixteen times */
  who_runs = "sh"; root_runs = true; assert(device->d_open(0, FREAD, 0, NULL) == 0 && listening); device->d_close(0, 0, 0, NULL); root_runs = false;
  who_runs = "audiomxd"; assert(device->d_open(0, FREAD | FWRITE, 0, NULL) == EPERM && !listening);
+
+ /* the headset's microphone is the second node: its own kind, and nothing of the other's */
+ assert(device->d_open(1, FREAD, 0, NULL) == 0 && kind_now == 1); have = 200; next_sample = 5;
+ { struct k_uio u = { (char *)pcm, 512, 0, 0 }; assert(!device->d_read(0, &u, 0) && u.resid == 512 && !device->d_read(1, &u, 0) && u.resid == 0 && pcm[0] == 5); } device->d_close(1, 0, 0, NULL); kind_now = 0;
+ /* the jack: who may ask, the question and its answer, the samples in pieces */
+ who_runs = "SomeApp"; assert(jack_device->d_open(0, FREAD, 0, NULL) == EPERM && jack_device->d_open(1, FWRITE, 0, NULL) == EPERM && !jack_opened && !phones_opened); who_runs = "audiomxd";
+ assert(!jack_device->d_open(0, FREAD, 0, NULL) && jack_opened == 1 && !jack_device->d_open(1, FWRITE, 0, NULL) && phones_opened && jack_device->d_open(1, FWRITE, 0, NULL) == EBUSY);
+ { struct b2l_jack_answer a = { 2, 0xffffffffu, 9 }; assert(!jack_device->d_ioctl(0, B2L_JACK_WAIT, (k_caddr_t)&a, 0, NULL) && waited_gen == 2 && waited_ms == 600000 && a.gen == 3 && a.state == 3);
+   wait_error = 4; a.state = 9; assert(jack_device->d_ioctl(0, B2L_JACK_WAIT, (k_caddr_t)&a, 0, NULL) == 4 && a.state == 9);
+   assert(jack_device->d_ioctl(1, B2L_JACK_WAIT, (k_caddr_t)&a, 0, NULL) == ENOTTY && jack_device->d_ioctl(0, 7, (k_caddr_t)&a, 0, NULL) == ENOTTY); }
+ { for (int i = 0; i < 1200; i++) pcm[i] = (int16_t)i; struct k_uio u = { (char *)pcm, 2400, 0, 1 }; assert(jack_device->d_write(0, &u, 0) == ENODEV && !jack_device->d_write(1, &u, 0) && !u.resid && sunk == 600 && last_sunk == 1199); }
+ { struct k_uio u = { (char *)pcm, 2400, 1, 1 }; assert(jack_device->d_write(1, &u, 0) == EFAULT && sunk == 600); }
+ jack_device->d_close(0, 0, 0, NULL); assert(phones_opened); jack_device->d_close(1, 0, 0, NULL); assert(!phones_opened);
 
  /* the plug-in listens: silence until there is a whole read, then everything in order */
  codec_open(); assert(listening && filters_read == 1 && strstr(told, "(/dev/hakios-mic2: open)") && device->d_open(0, FREAD, 0, NULL) == EBUSY);
@@ -260,11 +300,11 @@ int main(void) {
  driver_error = ENXIO; codec_open(); assert(mic == -1 && strstr(told, "not configured") && !mic_peak[0]); codec_read(pcm, 512); assert(SILENT(512)); codec_close(); driver_error = 0;
  /* a read larger than the largest, an odd one, none, one that faults */
  listening = 1; have = 1u << 20; next_sample = 0;
- { struct k_uio u = { (char *)pcm, 20000, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 4096 && u.resid == 20000 - 16384 && pcm[8191] == -4095); }
- { struct k_uio u = { (char *)pcm, 15, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 3 && u.resid == 3); }
- { struct k_uio u = { (char *)pcm, 3, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 0 && u.resid == 3); }
- { struct k_uio u = { (char *)pcm, 512, 1 }; assert(device->d_read(0, &u, 0) == EFAULT); }
- listening = 0; { struct k_uio u = { (char *)pcm, 512, 0 }; assert(!device->d_read(0, &u, 0) && u.resid == 512); }     /* switched off between */
+ { struct k_uio u = { (char *)pcm, 20000, 0, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 4096 && u.resid == 20000 - 16384 && pcm[8191] == -4095); }
+ { struct k_uio u = { (char *)pcm, 15, 0, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 3 && u.resid == 3); }
+ { struct k_uio u = { (char *)pcm, 3, 0, 0 }; assert(!device->d_read(0, &u, 0) && asked_for == 0 && u.resid == 3); }
+ { struct k_uio u = { (char *)pcm, 512, 1, 0 }; assert(device->d_read(0, &u, 0) == EFAULT); }
+ listening = 0; { struct k_uio u = { (char *)pcm, 512, 0, 0 }; assert(!device->d_read(0, &u, 0) && u.resid == 512); }     /* switched off between */
 
  /* the mark: this kernel's letter and nobody else's */
  assert(mark_read_() == 0 && file_bytes == -1);

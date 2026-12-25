@@ -19,9 +19,24 @@ code. What is looked at:
   until a write, and what is written then is played whole;
 - the board's settings (class H, noise gate, battery limiter) are the ones of
   the device tree and of Android's mixer, and the gain is Android's 17.
+
+Round 151, the protection program (b2l_amp_guard.h), with a made-up program
+and tunings (tests/made_up_amp.py) and a made-up processor in each amplifier,
+which takes orders only once it has every byte, its memories are open, it is on
+and the amplifier too:
+
+- it is loaded a piece a step while nothing plays, and a sound in the middle is
+  played at once, straight, and the rest loaded after it;
+- from then on the sound goes through it: told to go on once the amplifier is
+  up, to pause before it goes down; iOS's volume is in the samples;
+- no answer, a wrong state, a program that stops, a bus that fails: that
+  amplifier plays straight again until the next boot, the other as before;
+- without a program, or with b2l_audio_dsp=0, all is as it was.
 """
 from pathlib import Path
+import importlib.util
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +46,12 @@ assert "#define B2L_AUD_GAIN            17u" in kernel
 assert 'PE_parse_boot_argn("b2l_audio_top"' in kernel and 'PE_parse_boot_argn("b2l_audio_boost"' in kernel
 # round 131: the top speaker's amplifier plays only when its own trims were applied, as the bottom one's always had to be
 assert "s->amps = top && b2l_aud_top_trimmed ? 3u : 1u;" in kernel and "b2l_aud_top_trimmed = otp[1];" in kernel
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "tests"))
+import made_up_amp as made
+import test_amp_plan as slot        # its own checks run too: what is loaded here is what they pass
+PLAN = slot.attach_amp.plan((made.wmfw(1),) * 2, (made.tuning(1), made.tuning(9)))
+MEMORY = [slot.expected(made.wmfw(1), made.tuning(1)), slot.expected(made.wmfw(1), made.tuning(9))]
 # the check at boot stays silent and from the battery: its own table, not the service's
 assert kernel.count("{ 0x02018, 0x31, 0x01 } };") == 1
 
@@ -56,11 +77,11 @@ extern "C" void b2l_diag_record(const char *f, ...) {
  if (n > sizeof(logged) - 700) n = 0;
  int k = vsnprintf(logged + n, sizeof(logged) - n, f, a); va_end(a); assert(k > 0 && k < 640);
 }
-static uint32_t arg_max = ~0u, arg_top = ~0u, arg_boost = ~0u, arg_gain = ~0u, arg_rest = ~0u;
+static uint32_t arg_max = ~0u, arg_top = ~0u, arg_boost = ~0u, arg_gain = ~0u, arg_rest = ~0u, arg_dsp = ~0u;
 static bool PE_parse_boot_argn(const char *n, void *v, int size) {
  const uint32_t *from = !strcmp(n, "b2l_audio_max") ? &arg_max : !strcmp(n, "b2l_audio_top") ? &arg_top :
      !strcmp(n, "b2l_audio_boost") ? &arg_boost : !strcmp(n, "b2l_audio_gain") ? &arg_gain :
-     !strcmp(n, "b2l_audio_rest") ? &arg_rest : NULL;
+     !strcmp(n, "b2l_audio_rest") ? &arg_rest : !strcmp(n, "b2l_audio_dsp") ? &arg_dsp : NULL;
  if (from == NULL || *from == ~0u) return false;
  assert(size == 4); memcpy(v, from, 4); return true;
 }
@@ -70,7 +91,7 @@ static void b2l_aud_dma_free(void *) {}
 static void b2l_aud_dma_clean(int32_t *, size_t) {}
 
 /* ---- two amplifiers on two wires ---- */
-#define REGS 64
+#define REGS 160
 struct amp { uint32_t reg[REGS], value[REGS]; unsigned used, writes; bool gone; uint32_t released; };
 static struct amp amps[2];
 static uint32_t *amp_reg(struct amp *a, uint32_t r) {
@@ -78,10 +99,69 @@ static uint32_t *amp_reg(struct amp *a, uint32_t r) {
  assert(a->used < REGS); a->reg[a->used] = r; a->value[a->used] = 0; return &a->value[a->used++];
 }
 static uint32_t amp_get(unsigned n, uint32_t r) { return *amp_reg(&amps[n], r); }
+/* the processor of each: its memories as they lie packed (X, Y, P one after the other), and what it has been through */
+#include "plan.h"
+static struct dsp {
+ uint8_t memory[0x3000 + 0x1800 + 0x5000]; bool on, open, mute, lost; unsigned key, factory; uint32_t stop_at;
+ unsigned went, paused, refused, transfers, longest;
+} dsps[2];
+static uint32_t *amp_reg(struct amp *a, uint32_t r);
+static uint8_t *dsp_at(struct dsp *d, uint32_t r) {
+ if (r >= 0x02000000 && r < 0x02003000) return d->memory + (r - 0x02000000);
+ if (r >= 0x02c00000 && r < 0x02c01800) return d->memory + 0x3000 + (r - 0x02c00000);
+ if (r >= 0x03800000 && r < 0x03805000) return d->memory + 0x4800 + (r - 0x03800000);
+ return NULL;
+}
+/* a word of 24 bits through the other view: bit by bit, from the packed three registers */
+static bool dsp_word(struct dsp *d, uint32_t r, uint32_t *v, bool write) {
+ const bool x = r >= 0x02800000 && r < 0x02804000, y = r >= 0x03400000 && r < 0x03402000;
+ if (!x && !y) return false;
+ const uint32_t word = (r & 0x3fff) / 4;
+ uint8_t *g = d->memory + (y ? 0x3000 : 0) + word / 4 * 12;
+ if (!write) *v = 0;
+ for (unsigned bit = 0; bit < 24; bit++) {
+  const unsigned at = word % 4 * 24 + bit; uint8_t *b = &g[at / 32 * 4 + 3 - at % 32 / 8]; const uint8_t m = (uint8_t)(1u << at % 8);
+  if (write) *b = (uint8_t)((*b & ~m) | ((*v >> bit & 1) ? m : 0)); else if (*b & m) *v |= 1u << bit;
+ }
+ return true;
+}
+static uint32_t amp_read(unsigned n, uint32_t r) {
+ struct dsp *d = &dsps[n];
+ uint32_t v = 0;
+ if (dsp_word(d, r, &v, false)) return d->lost ? 0 : v;
+ const uint8_t *at = dsp_at(d, r);
+ if (at) return (uint32_t)at[0] << 24 | at[1] << 16 | at[2] << 8 | at[3];
+ return *amp_reg(&amps[n], r);
+}
+/* true: the register was the processor's */
+static bool dsp_write(unsigned n, uint32_t r, uint32_t v) {
+ struct dsp *d = &dsps[n]; struct amp *a = &amps[n];
+ if (dsp_word(d, r, &v, true)) { if (r >= 0x02800224 && r <= 0x02800230) { assert(d->on); d->factory++; } return true; }
+ uint8_t *at = dsp_at(d, r);
+ if (at) { assert(!d->on && !(*amp_reg(a, 0x02014) & 1)); at[0] = (uint8_t)(v >> 24); at[1] = (uint8_t)(v >> 16); at[2] = (uint8_t)(v >> 8); at[3] = (uint8_t)v; return true; }
+ if (r == 0x02bc3140) { d->key = v == 0x5555 ? 1 : v == 0xaaaa && d->key == 1 ? 2 : 0; }
+ if (r >= 0x02bc3000 && r < 0x02bc3060) assert(d->key == 2);                  /* the memory protection's own lock */
+ if (r == 0x02bc1000 && (v & 1) && !d->on) {
+  d->on = true;
+  assert(!memcmp(d->memory, wanted[n], sizeof(d->memory)));                   /* every byte of the files */
+  d->open = *amp_reg(a, 0x02bc3000) == 0xff && *amp_reg(a, 0x02bc3004) == 0xf && *amp_reg(a, 0x02bc3008) == ~0u && *amp_reg(a, 0x02bc305c) == ~0u &&
+      *amp_reg(a, 0x02bc3048) == ~0u && d->key == 0;
+  *amp_reg(a, 0x13004) = 1;                                                    /* it waits */
+ }
+ if (r == 0x13020) {                                                           /* an order */
+  const bool hears = !(*amp_reg(a, 0x10914) & (1u << 20));
+  if (!d->on || !d->open || !hears || d->mute || !(*amp_reg(a, 0x02014) & 1) || d->factory < 4 ||
+      *amp_reg(a, 0x04c40) != 8 || *amp_reg(a, 0x04c44) != 8 || *amp_reg(a, 0x04c50) != 0x28) { d->refused++; return true; }
+  if (v == 2) { *amp_reg(a, 0x13004) = d->stop_at == 1 ? 2 : 0; d->went++; } else if (v == 1) { *amp_reg(a, 0x13004) = 1; d->paused++; }
+  *amp_reg(a, 0x10014) |= 1u << 21;                                            /* and it was taken */
+ }
+ return false;
+}
 static void amp_write(struct amp *a, uint32_t r, uint32_t v) {
- uint32_t *at = amp_reg(a, r);
  a->writes++;
- if (r == 0x10010) { *at &= ~v; return; }                 /* IRQ1_STATUS1: a one written clears */
+ if (dsp_write((unsigned)(a - amps), r, v)) return;
+ uint32_t *at = amp_reg(a, r);
+ if (r == 0x10010 || r == 0x10014 || r == 0x10814) { *at &= ~v; return; }     /* IRQ1_STATUS1, 2, IRQ2_STATUS2: a one written clears */
  if (r == 0x02014) {                                       /* PWR_CTRL1: GLOBAL_EN */
   uint32_t *irq = amp_reg(a, 0x10010);
   if ((v & 1) && !(*at & 1)) *irq |= 1u << 24;             /* PUP_DONE */
@@ -94,6 +174,7 @@ static uint8_t pins[0x200];             /* PERIC1's pin bank: only gph0's CON is
 static bool scl = true, sda_master = true, slave_low;
 static int state, bits, index_, chosen = -1; static bool reading, acked; static uint32_t shift, reg_at, data, tx;
 static unsigned clock_held, data_held;  /* a clock that reads low so many times, data held low for so many clocks */
+static unsigned refuse_at;              /* so many bytes from now one is not acknowledged */
 enum { IDLE, ADDRESS, WRITING, READING };
 static void bus_edges(uint32_t con) {
  const bool new_scl = ((con >> 24) & 0xf) != 1 && !clock_held, new_sda = ((con >> 28) & 0xf) != 1;
@@ -129,15 +210,19 @@ static void bus_edges(uint32_t con) {
   } else if (state == WRITING) {
    ack = true;
    if (index_ < 4) reg_at = (index_ ? reg_at << 8 : 0) | byte; else data = (index_ > 4 ? data << 8 : 0) | byte;
-   if (++index_ == 8) amp_write(&amps[chosen], reg_at, data);
+   if (++index_ == 8) {                                    /* and the next register follows */
+    amp_write(&amps[chosen], reg_at, data); reg_at += 4; index_ = 4;
+    struct dsp *d = &dsps[chosen]; d->transfers++;
+   }
   }
+  if (refuse_at && !--refuse_at) ack = false;
   slave_low = ack;
   if (!ack) state = IDLE;
  } else if (bits == 9) {                                    /* falling after the acknowledge */
   slave_low = false; bits = 0; shift = 0;
   if (state == ADDRESS) {
    state = reading ? READING : WRITING;
-   if (reading) { data = *amp_reg(&amps[chosen], reg_at); index_ = 0; tx = data >> 24; slave_low = !((tx >> 7) & 1); }
+   if (reading) { data = amp_read((unsigned)chosen, reg_at); index_ = 0; tx = data >> 24; slave_low = !((tx >> 7) & 1); }
   }
  }
 }
@@ -154,6 +239,10 @@ static void b2l_aud_wr(volatile uint8_t *b, uint32_t off, uint32_t v) {
  memcpy((uint8_t *)b + off, &v, 4);
  if (b == pins && off == 0x0e0) bus_edges(v);
 }
+static bool have_plan; static unsigned plans;
+static const uint8_t *b2l_aud_plan(uint32_t *length) {
+ plans++; *length = have_plan ? sizeof(plan) : 0; return have_plan ? plan : NULL;
+}
 #include "B2LAudio.h"
 
 static unsigned woken;
@@ -167,6 +256,7 @@ static void rdma_at(uint32_t frame) {                       /* where the ABOX sa
 }
 static struct b2l_aud_bus bus;
 static bool top_trimmed = true;         /* what amp-otp said of rcv@41 */
+static bool named = true;               /* both say at the higher speed who they are */
 static void boot(void) {
  memset(&b2l_aud_svc, 0, sizeof(b2l_aud_svc)); memset(amps, 0, sizeof(amps)); memset(ring, 0, sizeof(ring));
  memset(pins, 0, sizeof(pins)); scl = sda_master = true; slave_low = false; state = IDLE; logged[0] = 0;
@@ -174,10 +264,22 @@ static void boot(void) {
  for (unsigned a = 0; a < 2; a++) {      /* as A3 leaves them: muted, output stage and boost off, the chip's own gain */
   *amp_reg(&amps[a], 0x06000) = 0x4cfu << 3; *amp_reg(&amps[a], 0x02018) = 0; *amp_reg(&amps[a], 0x06c04) = 19u << 5 | 0x13;
   *amp_reg(&amps[a], 0x02024) = 0x10; *amp_reg(&amps[a], 0x03804) = 1;
+  *amp_reg(&amps[a], 0) = named ? 0x35a40 : 0;
+  *amp_reg(&amps[a], 0x025e0010) = 0x4000; *amp_reg(&amps[a], 0x025e0038) = 0x800;      /* 8 banks of X, 4 of Y */
+  *amp_reg(&amps[a], 0x025e0018) = 0x2000; *amp_reg(&amps[a], 0x025e003c) = 0x800;
+  *amp_reg(&amps[a], 0x10914) = ~0u;
  }
+ memset(dsps, 0, sizeof(dsps));
+ for (unsigned a = 0; a < 2; a++) {
+  struct dsp *d = &dsps[a];
+  d->on = d->open = d->mute = d->lost = false; d->key = d->factory = d->stop_at = d->went = d->paused = d->refused = d->transfers = d->longest = 0;
+ }
+ refuse_at = 0;
  rdma_at(100);
  b2l_aud_top_trimmed = top_trimmed;
  assert(b2l_aud_svc_start(&bus, abox, ring));
+ assert(b2l_aud_svc.bus.quick == named && !b2l_aud_svc.bus.stuck);
+ for (unsigned a = 0; a < 2; a++) amps[a].writes = 0;
 }
 static void play(int16_t bottom, int16_t top, unsigned frames) {
  static int16_t lr[2 * 512];
@@ -426,6 +528,148 @@ int main(void) {
  assert(strstr(logged, "starts at 19.5 dB, now 17.5 dB"));
  amps[1].gone = true;
  assert(b2l_audio_amp_board(&bus, 1) == 2);
+
+ /* ---- round 151: no program in the image, or one not wanted: nothing of the above is different ---- */
+ assert(plans > 0 && !b2l_audio_guarded() && !strstr(logged, "guard: "));
+ named = false; boot(); play(1000, 1000, 64); steps(2);     /* and a bus that is not as good as Android's stays slow */
+ assert(is_up(0) && is_up(1)); named = true;
+ have_plan = true; arg_dsp = 0; plans = 0;
+ boot(); steps(5);
+ assert(!plans && !b2l_aud_guard_pending(s) && amps[0].writes == 0);
+ arg_dsp = ~0u;
+
+ /* the volume as a factor: 10 ^ (-below / 160), never up when it should be down */
+ for (unsigned n = 0; n < 1000; n++) {
+  const uint32_t g = b2l_aud_gain_of(n), w = n < 816 ? gains[n] : 0;
+  assert(g + 2 >= w && g <= w + 2 && (n == 0 || g <= b2l_aud_gain_of(n - 1)));
+ }
+ assert(b2l_aud_gain_of(0) == 1u << 23);
+
+ /* ---- the program is loaded while nothing plays, a piece a step ---- */
+ boot();
+ assert(plans == 1 && b2l_aud_guard_pending(s) && !b2l_aud_idle(s) && !b2l_audio_guarded() && !s->soft);
+ unsigned n = 0, before = 0;
+ while (b2l_aud_guard_pending(s)) {
+  const unsigned t0 = dsps[0].transfers + dsps[1].transfers;
+  steps(1); n++;
+  before = dsps[0].transfers + dsps[1].transfers - t0;
+  assert(before <= B2L_GUARD_PIECE / 4 + 100);              /* no step keeps the bus for long */
+  assert(n < 400);
+ }
+ assert(n > 40 && s->soft && b2l_audio_guarded() == 3 && dsps[0].on && dsps[1].on && dsps[0].open && dsps[1].open);
+ assert(amp_read(0, 0x02800224) == 8580 && amp_read(1, 0x02800228) == 23 && amp_read(0, 0x0280022c) == 1 && amp_read(1, 0x02800230) == 8581);
+ assert((amp_get(0, 0x12004) & 0x10f07) == 0x10206 && (amp_get(1, 0x12008) & 0x10f07) == 0x10206);
+ assert(strstr(logged, "guard: bot@40: program 51234, algorithm 77,") && strstr(logged, "guard: rcv@41: program 51234") &&
+     strstr(logged, "protection is on: bottom yes, top yes"));
+ assert(!is_up(0) && !is_up(1) && amp_get(0, 0x04c00) != 0x32);
+ at = 100;
+ TURN(40); assert(b2l_aud_idle(s));                        /* and then the thread rests as before */
+ /* a sound: through the program, told to go on once the amplifier is up */
+ play(1000, -2000, 256); steps(2);
+ for (unsigned a = 0; a < 2; a++) {
+  assert(is_up(a) && amp_get(a, 0x04c00) == 0x32 && (amp_get(a, 0x02018) & 0x3731) == 0x3721);
+  assert(amp_get(a, 0x13004) == 0 && dsps[a].went == 1 && !dsps[a].refused && volume(a) == 0 && (amp_get(a, 0x10914) & 1u << 20));
+ }
+ /* iOS's volume: in the samples, step by step, and the amplifiers stay where they are */
+ b2l_audio_volume_set(160, 0);                              /* a tenth */
+ assert(volume(0) == 0);
+ { uint32_t last = 1000 * 65536, w = s->wpos; bool there = false;
+   for (unsigned k = 0; k < 8; k++) {
+    play(1000, -1000, 512);
+    for (unsigned i = 0; i < 512; i++, w = (w + 1) % B2L_AUD_RING_FRAMES) {
+     const int32_t m = ring[4 * w + 1], h = ring[4 * w];
+     assert(m > 0 && (uint32_t)m <= last && last - (uint32_t)m <= 65536 * 1000 / 256 + 1000 && (h == -m || h == -m - 1));
+     last = (uint32_t)m; there = there || (m >= 6553590 && m <= 6553610);
+    }
+    rdma_at((w + B2L_AUD_RING_FRAMES - 2048) % B2L_AUD_RING_FRAMES); steps(1);
+   }
+   assert(there && last >= 6553590 && last <= 6553610); }
+ assert(volume(0) == 0 && volume(1) == 0);
+ b2l_audio_volume_set(160, 1); steps(1);                    /* muted is the amplifiers' own, at once */
+ assert(volume(0) == 0x4cf && volume(1) == 0x4cf);
+ b2l_audio_volume_set(0, 0); steps(1);
+ assert(volume(0) == 0 && volume(1) == 0);
+ /* silence: what the program saw is said and cleared, it pauses, and the amplifiers go down */
+ { uint32_t v1 = 45u << 14 | 1u << 13, v2 = 3u << 17, v3 = 2; dsp_word(&dsps[0], 0x02800434, &v1, true); dsp_word(&dsps[0], 0x02800438, &v2, true);
+   dsp_word(&dsps[0], 0x0280043c, &v3, true); }
+ for (unsigned a = 0; a < 2; a++) for (uint32_t r = a ? 0x02800434 : 0x02800440; r <= 0x02800444; r += 4) { uint32_t z = 0; dsp_word(&dsps[a], r, &z, true); }
+ s->guard.said = 0; s->sound_tick = s->tick; steps(120);
+ assert(strstr(logged, "guard: bot@40 plays through its program") && strstr(logged, "guard: rcv@41 plays through its program"));
+ steps(320);
+ assert(!s->amp_on && !is_up(0) && !is_up(1) && dsps[0].paused == 1 && dsps[1].paused == 1 && amp_get(0, 0x13004) == 1);
+ assert(strstr(logged, "guard: bot@40: coil at most 45.5 C (over its limit 2 times), membrane at most 0.750 (over 0 times), muted 0 times"));
+ assert(strstr(logged, "guard: rcv@41: coil at most 0.0 C") && amp_read(0, 0x02800434) == 0 && amp_read(0, 0x0280043c) == 0 && !s->guard.late);
+ /* and again: nothing is loaded twice */
+ const unsigned after = dsps[0].transfers;
+ play(500, 500, 64); steps(3);
+ assert(is_up(0) && dsps[0].went == 2 && amp_get(0, 0x04c00) == 0x32 && dsps[0].transfers < after + 60 && volume(0) == 0);
+
+ /* the program stops while it plays: that amplifier straight, muted for the change, the other goes on */
+ *amp_reg(&amps[1], 0x13004) = 2;
+ for (unsigned i = 0; i < 110; i++) { s->sound_tick = s->tick; steps(1); }
+ assert(b2l_audio_guarded() == 1 && s->guard.state[1] == B2L_GUARD_OUT && amp_get(1, 0x04c00) == 0x08 && volume(1) == 0 && is_up(1));
+ assert(amp_get(0, 0x04c00) == 0x32 && amp_get(0, 0x13004) == 0 && s->amp_on && s->top_on && !s->faults && !s->top_faults);
+ assert(strstr(logged, "guard: rcv@41: running failed (step 0, value 00000002)"));
+ steps(320);
+ play(500, 500, 64); steps(3);
+ assert(is_up(1) && amp_get(1, 0x04c00) == 0x08 && dsps[1].went == 2 && amp_get(0, 0x04c00) == 0x32);
+
+ /* it does not answer when it is told to go on, or is in another state: straight, at the same volume, nothing at fault */
+ for (unsigned how = 0; how < 2; how++) {
+  boot();
+  while (b2l_aud_guard_pending(s)) steps(1);
+  dsps[0].mute = how == 0; dsps[0].stop_at = how;
+  play(1000, 1000, 64); steps(2);
+  assert(b2l_audio_guarded() == 2 && is_up(0) && is_up(1) && amp_get(0, 0x04c00) == 0x08 && amp_get(1, 0x04c00) == 0x32);
+  assert(volume(0) == 0 && s->soft && !s->faults && strstr(logged, how ? "going on failed (step 3, value 00000002)" : "going on failed (step 2, value 00000001)"));
+ }
+ /* a sound in the middle of the loading: played at once, straight; the rest is loaded after it */
+ boot();
+ steps(20);
+ b2l_audio_volume_set(80, 0);
+ play(1000, 1000, 64); steps(2);
+ const unsigned held = dsps[0].transfers;
+ assert(is_up(0) && is_up(1) && amp_get(0, 0x04c00) == 0x08 && volume(0) == 0x7b0 && !s->soft && s->guard.amp == 0);
+ steps(200);
+ assert(dsps[0].transfers < held + 100 && b2l_aud_guard_pending(s));
+ steps(500);
+ assert(!s->amp_on && !b2l_aud_guard_pending(s) && s->soft && b2l_audio_guarded() == 3);
+ play(1000, 1000, 64);                                      /* and the volume that was set is the samples' now */
+ { const int32_t m = ring[4 * ((s->wpos + B2L_AUD_RING_FRAMES - 1) % B2L_AUD_RING_FRAMES) + 1]; assert(m > 20720000 && m < 20730000); }
+ steps(2);
+ assert(volume(0) == 0 && volume(1) == 0 && amp_get(0, 0x04c00) == 0x32);
+ b2l_audio_volume_set(0, 0);
+
+ /* a byte not acknowledged: that piece again; three times over: that amplifier plays without */
+ boot();
+ for (unsigned k = 0; k < 30; k++) { refuse_at = 100; steps(1); refuse_at = 0; steps(1); }
+ while (b2l_aud_guard_pending(s)) steps(1);
+ assert(b2l_audio_guarded() == 3 && !s->bus.stuck);
+ boot();
+ steps(10); amps[0].gone = true; steps(3); amps[0].gone = false;
+ assert(s->guard.state[0] == B2L_GUARD_OUT && strstr(logged, "guard: bot@40: loading failed"));
+ while (b2l_aud_guard_pending(s)) steps(1);
+ assert(b2l_audio_guarded() == 2 && strstr(logged, "bottom no, top yes"));
+ play(1000, 1000, 64); steps(2);
+ assert(is_up(0) && is_up(1) && amp_get(0, 0x04c00) == 0x08 && amp_get(1, 0x04c00) == 0x32 && !s->faults);
+ /* what was written is not there: it is not started, and with neither the volume stays the amplifiers' */
+ boot();
+ dsps[0].lost = dsps[1].lost = true;
+ while (b2l_aud_guard_pending(s)) steps(1);
+ assert(!b2l_audio_guarded() && !s->soft && !dsps[0].on && strstr(logged, "guard: bot@40: starting failed (step 3, value 00000000)"));
+ /* one speaker only: its amplifier only */
+ arg_top = 0; boot(); arg_top = ~0u;
+ while (b2l_aud_guard_pending(s)) steps(1);
+ assert(b2l_audio_guarded() == 1 && !amps[1].writes);
+ /* a clock held low while it plays: a fault as before, and the program again thirty seconds later */
+ boot();
+ while (b2l_aud_guard_pending(s)) steps(1);
+ play(1000, 1000, 64); steps(2);
+ s->sound_tick = s->tick; clock_held = 1200; steps(10);
+ assert(s->faults == 1 && !s->amp_on && !is_up(0) && !is_up(1));
+ steps(3000);
+ play(1000, 1000, 64); steps(2);
+ assert(is_up(0) && is_up(1) && b2l_audio_guarded() == 3 && amp_get(0, 0x04c00) == 0x32 && amp_get(0, 0x13004) == 0);
  puts("PASS");
  return 0;
 }
@@ -433,8 +677,12 @@ int main(void) {
 with tempfile.TemporaryDirectory() as tmp:
     src, exe = Path(tmp) / "speakers.cpp", Path(tmp) / "speakers"
     src.write_text(TEST)
+    (Path(tmp) / "plan.h").write_text(
+        "static const uint8_t plan[] = {" + ",".join(map(str, PLAN)) + "};\nstatic const uint8_t wanted[2][0x9800] = {" +
+        ",".join("{" + ",".join(map(str, m)) + "}" for m in MEMORY) + "};\nstatic const uint32_t gains[816] = {" +
+        ",".join(f"{round(2 ** 23 * 10 ** (-n / 160))}u" for n in range(816)) + "};\n")
     subprocess.run(["clang++", "-std=c++17", "-g", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-parameter",
-                    "-fsanitize=address,undefined", "-I", str(ARM), str(src), "-o", str(exe)], check=True)
+                    "-fsanitize=address,undefined", "-I", str(ARM), "-I", tmp, str(src), "-o", str(exe)], check=True)
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
     assert run.returncode == 0 and run.stdout.strip() == "PASS", run.stdout + run.stderr[-1500:]
 print("test_audio_two_speakers: ok")

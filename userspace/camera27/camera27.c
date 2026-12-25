@@ -180,12 +180,15 @@ audio_source_go_on(BOOL started, long code)
 	       (code == ERROR_FORMAT && __atomic_fetch_add(&in_a_row, 1, __ATOMIC_RELAXED) >= FORMAT_TRIES);
 }
 
+static void film_sound_was(bool started);
+
 static BOOL
 audio_source_start(id self, SEL selector, id *error)
 {
 	BOOL started = ((BOOL (*)(id, SEL, id *))original_audio_source_start)(self, selector, error);
 	id made = error != NULL ? *error : nil;
 	long code = started || made == nil ? 0 : ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code"));
+	film_sound_was(started);
 	bool go_on = audio_source_go_on(started, code);
 	static unsigned said;
 
@@ -509,6 +512,44 @@ b2l_dict(void)
 	return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 }
 
+/* round 151: stereo in films, by steps (film_sound.h) */
+#include "film_sound.h"
+static bool film_stereo;                /* it was offered in this life of cameracaptured */
+
+static const char *
+film_sound_path(void)
+{
+	static char path[1024];
+
+	if (path[0] == 0) {
+		size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof(path));
+		if (n == 0 || n > sizeof(path) - 24) strcpy(path, "/tmp/");
+		strlcat(path, "b2l-film-sound-151", sizeof(path));
+	}
+	return path;
+}
+
+/* the sound's libraries in cameracaptured count the iPhone's clock too */
+#include "../hakios-audio/b2l_clock26.h"
+static void
+film_clock_said(const char *library, int corrected, double hertz)
+{
+	say("B2L film sound: %s: %d constants of a 24 MHz clock %s (%ld Hz)", library, corrected < 0 ? 0 : corrected,
+	    corrected < 0 ? "could NOT be written" : "put right", (long)hertz);
+}
+
+static void
+film_sound_was(bool started)
+{
+	const char now = film_sound_letter(film_sound_path()), next = film_sound_after(now, film_stereo, started);
+
+	if (next != 0) {
+		film_sound_write(film_sound_path(), next);
+		say("B2L film sound: %s", next == 'M' ? "one channel works: stereo from cameracaptured's next start" : next == 'S' ?
+		    "stereo works" : "the sound did not start with stereo offered: one channel from the next start on");
+	}
+}
+
 static CFURLRef
 b2l_cut_profile(CFURLRef original)
 {
@@ -611,18 +652,23 @@ b2l_cut_profile(CFURLRef original)
 	 * Round 151: and the microphone, which this list has as a device of its own ("Microphone", 'soun'). It was left out with
 	 * the lenses this phone has not, so AVFoundation had no audio device to give ("Creating an AVCaptureDeviceInput for the
 	 * audio device () failed", boot 161) and a film had no sound. Without what needs the iPhone's four microphones and its sound
-	 * processor: stereo, spatial sound, the wind taken out. cam_mic=0 on the boot line leaves it out as before.
+	 * processor: spatial sound, the wind taken out. Stereo by steps (film_sound.h). cam_mic=0 on the boot line leaves it out as
+	 * before.
 	 */
-	for (CFIndex i = 0; devs != NULL && scion_boot_arg_number("cam_mic", 1) != 0 && i < CFArrayGetCount(devs); i++) {
+	const uint64_t mic_mode = scion_boot_arg_number("cam_mic", 1);
+	for (CFIndex i = 0; devs != NULL && mic_mode != 0 && i < CFArrayGetCount(devs); i++) {
 		CFMutableDictionaryRef dev = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(devs, i);
 		CFStringRef kind = CFDictionaryGetValue(dev, CFSTR("mediaType"));
 
 		if (kind != NULL && CFEqual(kind, CFSTR("soun"))) {
-			CFDictionarySetValue(dev, CFSTR("stereoAudioCaptureSupported"), kCFBooleanFalse);
+			static const char *const sound[] = { "/CoreAudio", "/AudioToolbox", "/AudioToolboxCore", "/caulk", "/AVFAudio" };
+			b2l_clock_correct(sound, sizeof(sound) / sizeof(sound[0]), film_clock_said);
+			film_stereo = film_sound_offered(mic_mode, film_sound_letter(film_sound_path()));
+			if (!film_stereo) CFDictionarySetValue(dev, CFSTR("stereoAudioCaptureSupported"), kCFBooleanFalse);
 			CFDictionarySetValue(dev, CFSTR("cinematicAudioCaptureSupported"), kCFBooleanFalse);
 			CFDictionarySetValue(dev, CFSTR("windNoiseRemovalSupported"), kCFBooleanFalse);
 			CFArrayAppendValue(keep, dev);
-			say("B2L profile: the microphone is kept");
+			say("B2L profile: the microphone is kept, %s", film_stereo ? "stereo offered" : "one channel");
 		}
 	}
 	CFDictionarySetValue(p, CFSTR("AVCaptureDevices"), keep);

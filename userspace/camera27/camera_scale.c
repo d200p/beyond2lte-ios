@@ -22,8 +22,8 @@
  * a session for turning even when it turns by nothing). They led to the same Metal program: boot 161's film had its six
  * seconds, its 87 frames and not one picture, all green. Both come here now, turned and flipped by the processor too. And a session
  * that is to change the colours' names is no longer iOS's: the picture is made and keeps the names it came with, which is what
- * the file then says, instead of being lost. What is still iOS's: a quarter of a turn together with a flip (which comes first
- * is not known here) and the clean aperture.
+ * the file then says, instead of being lost. A quarter of a turn together with a flip: the turn comes first and the flip is made
+ * in what it gives, which is the order VideoToolbox puts its own two steps in. What is still iOS's: the clean aperture.
  *
  * Each function's first four instructions are the ones of 24B156 or it is not touched. cam_scale=0 on the boot line leaves
  * VideoToolbox alone, cam_scale=2 the two of round 151.
@@ -203,9 +203,12 @@ session_turn(const struct asked *a, uint32_t *turn)
 		*turn = flips ^ (M2M_XF_FLIP_H | M2M_XF_FLIP_V);
 		return true;
 	}
-	*turn = session_says(a, CFSTR("Rotation"), CFSTR("RotationCW90"), false) ? M2M_XF_ROTATE_90 :
-	    M2M_XF_ROTATE_90 | M2M_XF_FLIP_H | M2M_XF_FLIP_V;
-	return flips == 0 && (*turn == M2M_XF_ROTATE_90 || session_says(a, CFSTR("Rotation"), CFSTR("RotationCCW90"), false));
+	if (session_says(a, CFSTR("Rotation"), CFSTR("RotationCW90"), false)) {
+		*turn = flips ^ M2M_XF_ROTATE_90;
+		return true;
+	}
+	*turn = flips ^ (M2M_XF_ROTATE_90 | M2M_XF_FLIP_H | M2M_XF_FLIP_V);
+	return session_says(a, CFSTR("Rotation"), CFSTR("RotationCCW90"), false);
 }
 
 /* the processor's: 0, or the reason it was not made (nothing is written then) */

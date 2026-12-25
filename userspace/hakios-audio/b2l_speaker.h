@@ -44,6 +44,11 @@
  * The limiter stays, each speaker its own: without the 3 dB it only catches
  * what the filter's own ringing puts above full scale.
  *
+ * Round 151: a speaker whose amplifier runs the vendor's protection program
+ * (b2l_amp_guard.h, the kernel) gets its channel as iOS made it. That program
+ * knows the speaker: which lows it can play and how loud, and it takes away
+ * what it cannot; to take them away here first would only be a worse sound.
+ *
  * What came is measured too, since nothing in a log said it: the squares of
  * either channel, of their half sum and of their half difference, to be read
  * and reset by whoever reports them (b2l_speaker_report() below). Two channels
@@ -66,6 +71,7 @@ struct b2l_speaker_way {
 
 struct b2l_speaker {
 	struct b2l_speaker_way bottom, top;
+	uint32_t guarded;   /* bit 0 the bottom one, bit 1 the top one: left as it came, its amplifier looks after it */
 	/* since the last report: frames, and the squares of the bottom's channel, the top's, their half sum and
 	 * their half difference (a sample squared is under 2^30: years of full scale fit) */
 	uint64_t frames, bottom2, top2, sum2, difference2;
@@ -94,6 +100,16 @@ b2l_speaker_tenths_under(uint64_t squares, uint64_t frames)
 /* A second-order high-pass, Butterworth, at 48 kHz: b0, b1, b2, a1, a2. */
 static const float b2l_speaker_180hz[5] = { 0.98347718f, -1.96695436f, 0.98347718f, -1.96668136f, 0.96722742f };
 static const float b2l_speaker_300hz[5] = { 0.97261390f, -1.94522780f, 0.97261390f, -1.94447766f, 0.94597794f };
+
+/* `frames` samples of one speaker as they are. */
+static inline void
+b2l_speaker_way_plain(struct b2l_speaker_way *w, const int16_t *from, int16_t *to, uint32_t frames)
+{
+	for (uint32_t i = 0; i < frames; i++) {
+		to[2 * i] = from[2 * i];
+	}
+	w->z1 = w->z2 = w->gain = 0;
+}
 
 /* `frames` samples of one speaker, every second one of `from` into every second one of `to`. */
 static inline void
@@ -143,7 +159,15 @@ b2l_speaker_process(struct b2l_speaker *s, const int16_t *from, int16_t *to, uin
 	s->top2 += top2;
 	s->sum2 += sum2;
 	s->difference2 += difference2;
-	b2l_speaker_way_process(&s->bottom, b2l_speaker_180hz, from, to, frames);
-	b2l_speaker_way_process(&s->top, b2l_speaker_300hz, from + 1, to + 1, frames);
+	if ((s->guarded & 1) != 0) {
+		b2l_speaker_way_plain(&s->bottom, from, to, frames);
+	} else {
+		b2l_speaker_way_process(&s->bottom, b2l_speaker_180hz, from, to, frames);
+	}
+	if ((s->guarded & 2) != 0) {
+		b2l_speaker_way_plain(&s->top, from + 1, to + 1, frames);
+	} else {
+		b2l_speaker_way_process(&s->top, b2l_speaker_300hz, from + 1, to + 1, frames);
+	}
 }
 #endif

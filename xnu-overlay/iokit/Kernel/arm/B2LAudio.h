@@ -103,7 +103,8 @@
  * Boot-arg b2l_audio_max: the speakers' ceiling, eighths of a dB under 0 dB (S10 port, round 130: default 0, as
  * Android has it; it was 48 and never under 24).  S10 port, round 130 also: b2l_audio_top=0 leaves the earpiece's
  * amplifier off (one speaker, as before), b2l_audio_boost=0 leaves the boost converters off (battery voltage only).
- * b2l_audio_rest=0: the service thread never rests (see b2l_aud_idle).
+ * b2l_audio_rest=0: the service thread never rests (see b2l_aud_idle).  Round 151: b2l_audio_dsp=0: the protection
+ * program is not loaded (b2l_amp_guard.h).
  * Log lines go through b2l_diag_record (one reserved range per line, never mixed
  * with another CPU's output, unlike b2l_early_trace's byte-by-byte writes).
  */
@@ -204,6 +205,32 @@ static void *b2l_aud_dma_alloc(size_t len, int32_t **va, uint64_t *pa)
 }
 static void b2l_aud_dma_free(void *m) { ((IOBufferMemoryDescriptor *)m)->release(); }
 static void b2l_aud_dma_clean(int32_t *va, size_t len) { FlushPoC_DcacheRegion((vm_offset_t)va, len); }
+/* S10 port, round 151: the protection program's place in the image (b2l_amp_plan.h), and a copy of what the script put
+ * there, checked.  Volatile: the compiler must not take the bytes it sees here for the ones that will be there. */
+#include "b2l_amp_plan.h"
+extern "C" void b2l_sha256(const void *, size_t, uint8_t[32]);
+__attribute__((used, section("__DATA,__b2l_ampdsp")))
+volatile struct b2l_amp_slot b2l_amp_slot_image = { B2L_AMP_SLOT_MAGIC_INIT, 0, 0, { 0 }, { 0 } };
+static const uint8_t *b2l_aud_plan(uint32_t *length)
+{
+    const volatile struct b2l_amp_slot *slot = &b2l_amp_slot_image;
+    const uint32_t n = slot->length;
+    uint8_t want[32], have[32];
+    const char *why = "";
+    *length = 0;
+    uint8_t *plan = n && n <= B2L_AMP_SLOT_CAP ? (uint8_t *)IOMallocData(n) : nullptr;
+    if (plan) {
+        for (uint32_t i = 0; i < n; ++i) plan[i] = slot->data[i];
+        for (unsigned i = 0; i < 32; ++i) want[i] = slot->sha256[i];
+        b2l_sha256(plan, n, have);
+        if (memcmp(want, have, sizeof(have)) != 0) why = "its sum is wrong";
+        else if (!b2l_amp_plan_good(plan, n)) why = "it is no plan";
+        if (*why) { IOFreeData(plan, n); plan = nullptr; }
+    } else why = !n ? "empty: a public image, scripts/attach-amp-firmware.py fills it" : n > B2L_AMP_SLOT_CAP ? "too long" : "no memory";
+    if (plan) *length = n;
+    b2l_diag_record("B2L AUDIO: guard: the protection program in the image: %u bytes%s%s%s\n", n, *why ? " (" : "", why, *why ? ")" : "");
+    return plan;
+}
 #endif
 
 #ifndef B2L_AUDIO_HOST_TEST   /* the host test supplies both with a simulated I2C bus */
@@ -229,7 +256,10 @@ static void b2l_aud_bank(volatile uint8_t *pin, uint32_t off, const char *name, 
 }
 
 /* ---- A1: bit-banged I2C on gph0 (open drain: input = released, output 0 = low) ---- */
-struct b2l_aud_bus { volatile uint8_t *p1; bool stuck; };
+/* S10 port, round 151: `quick`: 1 us for each part of a bit instead of 5, near the 400 kHz of this bus on Android
+ * (device tree, clock-frequency); see b2l_aud_quicken. */
+struct b2l_aud_bus { volatile uint8_t *p1; bool stuck, quick; };
+static inline void b2l_aud_part(const struct b2l_aud_bus *b) { IODelay(b->quick ? 1 : 5); }
 
 /* gph0-0 to -3 are the sensor hub's bus (round 136): a pin register is changed under the lock its driver takes too
  * (b2l_pins_rmw, bsd/dev/b2l_shub.c). The host test's pins are not memory, and nobody else's. */
@@ -254,15 +284,15 @@ static void b2l_aud_pin_dat(volatile uint8_t *p1, uint32_t bank, unsigned pin, u
     b2l_aud_bits(p1, bank + 4, 1u << pin, v ? 1u << pin : 0);
 }
 static inline unsigned b2l_aud_pin_get(volatile uint8_t *p1, unsigned pin) { return (b2l_aud_rd(p1, B2L_AUD_GPH0 + 4) >> pin) & 1u; }
-static inline void b2l_aud_low(struct b2l_aud_bus *b, unsigned pin) { b2l_aud_pin_mode(b->p1, B2L_AUD_GPH0, pin, 1); IODelay(5); }
-static inline void b2l_aud_sda_rel(struct b2l_aud_bus *b) { b2l_aud_pin_mode(b->p1, B2L_AUD_GPH0, B2L_AUD_SDA, 0); IODelay(5); }
+static inline void b2l_aud_low(struct b2l_aud_bus *b, unsigned pin) { b2l_aud_pin_mode(b->p1, B2L_AUD_GPH0, pin, 1); b2l_aud_part(b); }
+static inline void b2l_aud_sda_rel(struct b2l_aud_bus *b) { b2l_aud_pin_mode(b->p1, B2L_AUD_GPH0, B2L_AUD_SDA, 0); b2l_aud_part(b); }
 /* Release SCL and wait for it (a slave may stretch the clock), at most 1 ms. */
 static void b2l_aud_scl_rel(struct b2l_aud_bus *b)
 {
     b2l_aud_pin_mode(b->p1, B2L_AUD_GPH0, B2L_AUD_SCL, 0);
     for (unsigned i = 0; i < 1000 && !b2l_aud_pin_get(b->p1, B2L_AUD_SCL); ++i) IODelay(1);
     if (!b2l_aud_pin_get(b->p1, B2L_AUD_SCL)) b->stuck = true;
-    IODelay(5);
+    b2l_aud_part(b);
 }
 static void b2l_aud_start(struct b2l_aud_bus *b)
 {
@@ -393,6 +423,8 @@ static unsigned b2l_aud_poll(struct b2l_aud_bus *b, uint8_t addr, uint32_t reg, 
     }
     return ms_max + 1;
 }
+
+#include "b2l_amp_guard.h"   /* S10 port, round 151 */
 
 static const char *const b2l_aud_name[2] = { "bot@40", "rcv@41" };
 
@@ -714,9 +746,10 @@ static bool b2l_aud_path_off(volatile uint8_t *x, struct b2l_aud_path *p, bool *
  * - the levels are Android's for that path, for both amplifiers: PCM gain 17 (B2L_AUD_GAIN), the volume's ceiling
  *   at 0 dB ("Digital PCM Volume" 817), the boost converter on ("Boost Enable"; its peak current, 4100 mA, was
  *   set by A3 all along), with the class H and battery settings of b2l_audio_amp_board().
- * What Android has and this has not: the protection firmware in the amplifiers' DSP ("DSP1 Firmware" Protection,
- * the sound passing through it), which knows how warm the coil is and how far the membrane moves, and turns the
- * sound down by that.  Here the amplifier plays what it is given.  What still stands guard: the error bits, read
+ * What Android had and this had not until round 151: the protection program in the amplifiers' own processor ("DSP1
+ * Firmware" Protection, the sound passing through it), which knows how warm the coil is and how far the membrane
+ * moves, and turns the sound down by that (b2l_amp_guard.h: from the image's slot, if the owner's script filled it).
+ * Without it the amplifier plays what it is given.  What still stands guard then: the error bits, read
  * ten times a second (an error of the boost converter also leaves the converter off until the next boot: the
  * sound goes on from the battery's voltage), and the plug-in's filters (b2l_speaker.h). ---- */
 #define B2L_AUD_LEAD            2048u   /* frames written ahead of the RDMA after a (re)start: 43 ms (B1L-0279: was 21) */
@@ -742,6 +775,11 @@ struct b2l_aud_svc {
     uint32_t clean;            /* frames zeroed one after the other since the last write: a whole ring of them is silence */
     bool asleep;               /* the thread waits for a write */
     bool rest;                 /* it may: b2l_audio_rest=0 has it look every 10 ms for ever, as before */
+    /* S10 port, round 151 */
+    struct b2l_aud_guard guard;
+    bool soft;                 /* iOS's volume is in the samples and the amplifiers stay at their ceiling: from the moment the
+                                * protection program runs in one of them, for good */
+    uint32_t gain, gain_to;    /* in 2^23rds: the volume of the last frame written, and the one asked for */
 };
 static struct b2l_aud_svc b2l_aud_svc;
 
@@ -763,8 +801,28 @@ static void b2l_aud_ring_clean(int32_t *ring, uint32_t from, uint32_t n)
 /* AMP_DIG_VOL_CTRL PCM volume (1/8 dB, two's complement) for iOS's setting under the guard's ceiling. */
 static uint32_t b2l_aud_vol_code(const struct b2l_aud_svc *s)
 {
-    const uint32_t total = s->max_below + s->below;
+    const uint32_t total = s->max_below + (s->soft ? 0 : s->below);
     return s->muted || total >= 816 ? 0x4cfu : (0x800u - total) & 0x7ffu;
+}
+
+/* S10 port, round 151: a volume of so many eighths of a dB under the loudest, as a factor in 2^23rds: the product of
+ * 10^(-2^k / 160) for the bits of `below`, each kept in 2^30ths. */
+#define B2L_AUD_UNITY           (1u << 23)
+static uint32_t b2l_aud_gain_of(uint32_t below)
+{
+    static const uint32_t part[10] = { 1058400094u, 1043277569u, 1013677647u, 956973408u, 852903448u, 677485290u, 427464319u,
+        170176611u, 26971175u, 677485u };
+    uint64_t g = 1u << 30;
+    if (below >= 816) return 0;
+    for (unsigned k = 0; k < 10; ++k) if (below >> k & 1) g = (g * part[k] + (1u << 29)) >> 30;
+    return (uint32_t)((g + 64) >> 7);
+}
+/* One frame nearer to the volume asked for: a 256th of the way (5 ms or so to get there), so that a change is not
+ * heard as a click. */
+static inline void b2l_aud_gain_step(struct b2l_aud_svc *s)
+{
+    const int32_t way = (int32_t)(s->gain_to - s->gain);
+    if (way) s->gain += (uint32_t)(way / 256 ? way / 256 : way > 0 ? 1 : -1);
 }
 
 #ifndef B2L_AUDIO_HOST_TEST
@@ -798,6 +856,7 @@ extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n, uint32_t whole
         uint32_t ahead = (s->wpos + N - r) % N;
         if (!s->wvalid || ahead > s->wahead || ahead < 64 || ahead > N - B2L_AUD_GUARD) {   /* first write, or the RDMA caught up: restart ahead of it */
             ahead = b2l_aud_lead(whole); s->wpos = (r + ahead) % N; s->wvalid = true; s->resyncs++;
+            s->gain = s->gain_to;
         }
         const uint32_t room = N - B2L_AUD_GUARD - ahead;
         taken = n < room ? n : room;
@@ -808,7 +867,11 @@ extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n, uint32_t whole
             /* S10 port, round 130: the first channel to the bottom speaker (slot 1), the second to the top one
              * (slot 0) while its amplifier plays; it was (L + R) / 2 into slot 1 */
             const int32_t m = (int32_t)lr[2 * i] * 65536, h = top ? (int32_t)lr[2 * i + 1] * 65536 : 0;
-            f[0] = h; f[1] = m; f[2] = 0; f[3] = 0;
+            if (s->soft && (s->gain != B2L_AUD_UNITY || s->gain_to != B2L_AUD_UNITY)) {
+                b2l_aud_gain_step(s);
+                f[0] = (int32_t)(((int64_t)h * s->gain) >> 23); f[1] = (int32_t)(((int64_t)m * s->gain) >> 23);
+            } else { f[0] = h; f[1] = m; }
+            f[2] = 0; f[3] = 0;
             loud = loud || m || h;
             const uint32_t a = m < 0 ? (uint32_t)-(int64_t)m : (uint32_t)m, c = h < 0 ? (uint32_t)-(int64_t)h : (uint32_t)h;
             if (a > s->peak) s->peak = a;
@@ -831,6 +894,27 @@ extern "C" void b2l_audio_volume_set(uint32_t below, uint32_t muted)
 {
     struct b2l_aud_svc *s = &b2l_aud_svc;
     s->below = below > 816 ? 816 : below; s->muted = muted != 0; s->vol_gen++;
+    s->gain_to = b2l_aud_gain_of(s->below);
+}
+/* S10 port, round 151: whether the sound of amplifier `a` goes through the protection program. */
+static inline bool b2l_aud_guarded(const struct b2l_aud_svc *s, unsigned a)
+{
+    return s->soft && s->guard.state[a] == B2L_GUARD_READY;
+}
+/* For the plug-in (/dev/hakios-audio, ioctl 'r' 4), which filters what goes to a speaker nothing looks after
+ * (userspace/hakios-audio/b2l_speaker.h) and leaves the others' alone: bit 0 the bottom one, bit 1 the top one. */
+extern "C" uint32_t b2l_audio_guarded(void)
+{
+    const struct b2l_aud_svc *s = &b2l_aud_svc;
+    return (b2l_aud_guarded(s, 0) ? 1u : 0) | (b2l_aud_guarded(s, 1) ? 2u : 0);
+}
+/* The sound of one amplifier from the bus again, until the next boot. */
+static void b2l_aud_guard_out(struct b2l_aud_svc *s, unsigned a, const char *what, unsigned e, uint32_t v)
+{
+    s->guard.state[a] = B2L_GUARD_OUT;
+    b2l_aud_upd(&s->bus, (uint8_t)(0x40 + a), B2L_CS_PCM_SOURCE, 0x7f, 0x08, nullptr);
+    b2l_diag_record("B2L AUDIO: guard: %s: %s failed (step %u, value %08x): the sound goes straight to the amplifier until reboot\n",
+        b2l_aud_name[a], what, e, v);
 }
 
 #define B2L_CS_ERR_RELEASE      0x02034u   /* PROTECT_REL_ERR_IGN: 6:1 let go of what an error latched */
@@ -844,8 +928,11 @@ static unsigned b2l_aud_amp_up1(struct b2l_aud_svc *s, unsigned a)
     struct b2l_aud_bus *b = &s->bus;
     const uint8_t addr = (uint8_t)(0x40 + a);
     uint32_t v = 0;
-    const uint32_t dapm[4][3] = { { 0x04c00, 0x7f, 0x08 }, { 0x0201c, 0x10, 0x10 }, { 0x02024, 0x10, 0 },
-                                  { 0x02018, 0x31, s->boost ? 0x21u : 0x01u } };
+    /* S10 port, round 151: through the protection program when it is there, with the converters it measures with on
+     * (voltage 12, current 13, battery 8, boost 9, temperature 10) */
+    const bool guarded = b2l_aud_guarded(s, a);
+    const uint32_t dapm[4][3] = { { B2L_CS_PCM_SOURCE, 0x7f, guarded ? 0x32u : 0x08u }, { 0x0201c, 0x10, 0x10 }, { 0x02024, 0x10, 0 },
+                                  { 0x02018, guarded ? 0x3731u : 0x31u, (guarded ? 0x3700u : 0) | (s->boost ? 0x21u : 0x01u) } };
     if ((s->faults || s->top_faults) && (b2l_aud_upd(b, addr, B2L_CS_ERR_RELEASE, 0x7eu, 0x7eu, nullptr) == 2 ||
         b2l_aud_upd(b, addr, B2L_CS_ERR_RELEASE, 0x7eu, 0, nullptr) == 2)) return 7;
     for (unsigned i = 0; i < 4; ++i) if (b2l_aud_upd(b, addr, dapm[i][0], dapm[i][1], dapm[i][2], nullptr)) return 1;
@@ -853,6 +940,10 @@ static unsigned b2l_aud_amp_up1(struct b2l_aud_svc *s, unsigned a)
     if (!b2l_aud_seq(b, addr, b2l_aud_pup, 5) || b2l_aud_upd(b, addr, B2L_CS_PWR_CTRL1, 1, 1, nullptr)) return 3;
     if (b2l_aud_poll(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 24, 20, &v) > 20) return 4;
     if (v & B2L_CS_ERR_BITS) return 5;
+    if (guarded) {
+        const unsigned e = b2l_aud_guard_order(b, addr, 2, 0, &v);
+        if (e) b2l_aud_guard_out(s, a, "going on", e, v);   /* the volume is still muted: nothing was heard */
+    }
     return 0;
 }
 /* One amplifier down, its volume muted and ramped down before: GLOBAL_EN off, power-down patch, PDN_DONE, then the
@@ -862,6 +953,7 @@ static void b2l_aud_amp_down1(struct b2l_aud_svc *s, unsigned a)
     struct b2l_aud_bus *b = &s->bus;
     const uint8_t addr = (uint8_t)(0x40 + a);
     uint32_t v = 0;
+    if (b2l_aud_guarded(s, a) && !b->stuck && b2l_aud_guard_order(b, addr, 1, 1, &v)) s->guard.late++;
     b2l_aud_write32(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 23);
     b2l_aud_upd(b, addr, B2L_CS_PWR_CTRL1, 1, 0, nullptr);
     IODelay(1000);
@@ -917,6 +1009,89 @@ static void b2l_aud_fault(struct b2l_aud_svc *s, const char *what, uint32_t v, b
     b2l_diag_record("B2L AUDIO: ios-fault %s value=%08x faults=%u | %s%s\n", what, v, s->faults,
         s->dead ? "speaker-off-until-reboot" : "speaker-off-30s", b2l_aud_boost_drop(s, boost));
 }
+/* S10 port, round 151: one step of giving the amplifiers their program: a piece, or the start once all of it is there,
+ * or the turn of the other one.  Only while nothing plays. */
+static bool b2l_aud_guard_pending(const struct b2l_aud_svc *s) { return s->guard.plan && s->guard.amp < 2; }
+static void b2l_aud_guard_step(struct b2l_aud_svc *s)
+{
+    struct b2l_aud_guard *g = &s->guard;
+    if (!b2l_aud_guard_pending(s) || s->bus.stuck) return;
+    const unsigned a = g->amp;
+    const uint8_t addr = (uint8_t)(0x40 + a);
+    if (g->state[a] == B2L_GUARD_WAITS && (s->amps >> a & 1)) {
+        struct b2l_amp_piece p = { 0, 0, 0, nullptr };
+        uint32_t at = g->at;
+        if (!g->bytes && !g->done) g->began = s->tick;
+        while (b2l_amp_plan_next(g->plan, g->length, &at, &p) == 1 && !(p.who >> a & 1)) { g->at = at; p.data = nullptr; }
+        if (p.data) {
+            const uint32_t n = p.bytes - g->done < B2L_GUARD_PIECE ? p.bytes - g->done : B2L_GUARD_PIECE;
+            const unsigned e = b2l_aud_block(&s->bus, addr, p.reg + g->done, p.data + g->done, n);
+            if (e) {
+                b2l_aud_bus_free(&s->bus);
+                if (++g->tries >= 3) b2l_aud_guard_out(s, a, "loading", e, p.reg + g->done);
+                return;
+            }
+            g->tries = 0; g->bytes += n; g->done += n;
+            if (g->done == p.bytes) { g->at = at; g->done = 0; }
+            return;
+        }
+        uint32_t id[2] = { 0, 0 }, state = 0;
+        const unsigned e = b2l_aud_guard_start(&s->bus, a, id);
+        if (e == 1 && ++g->tries < 3) { b2l_aud_bus_free(&s->bus); return; }   /* the bus: from the first register again */
+        if (e) b2l_aud_guard_out(s, a, "starting", e, id[0]);
+        else {
+            g->state[a] = B2L_GUARD_READY;
+            b2l_aud_read32(&s->bus, addr, B2L_CS_STATE, &state);
+            b2l_diag_record("B2L AUDIO: guard: %s: program %x, algorithm %x, %u bytes in %u ms: started, its state is %u\n",
+                b2l_aud_name[a], id[0], id[1], g->bytes, (s->tick - g->began) * 10, state);
+        }
+    }
+    g->amp++; g->at = g->done = g->bytes = 0; g->tries = 0;
+    if (g->amp == 2 && (g->state[0] == B2L_GUARD_READY || g->state[1] == B2L_GUARD_READY)) {
+        IOSimpleLockLock(s->lock);
+        s->gain = s->gain_to; s->soft = true;
+        IOSimpleLockUnlock(s->lock);
+        b2l_diag_record("B2L AUDIO: guard: the speakers' protection is on: bottom %s, top %s; the volume is in the samples from now on\n",
+            g->state[0] == B2L_GUARD_READY ? "yes" : "no", g->state[1] == B2L_GUARD_READY ? "yes" : "no");
+    }
+}
+/* Once a second while an amplifier plays: the program still runs.  The first time, whether its heartbeat moves. */
+static void b2l_aud_guard_look(struct b2l_aud_svc *s, unsigned a)
+{
+    struct b2l_aud_guard *g = &s->guard;
+    const uint8_t addr = (uint8_t)(0x40 + a);
+    uint32_t v = 0, w = 0;
+    if (b2l_aud_read32(&s->bus, addr, B2L_CS_MBOX_STATE, &v)) return;   /* the bus: the look at the errors says so */
+    if (v != 0) {
+        b2l_aud_upd(&s->bus, addr, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, nullptr);
+        IOSleep(20);
+        b2l_aud_guard_out(s, a, "running", 0, v);
+        b2l_aud_upd(&s->bus, addr, B2L_CS_VOL, 0x7ffu << 3, b2l_aud_vol_code(s) << 3, nullptr);
+        return;
+    }
+    if (!(g->said >> a & 1) && !b2l_aud_read32(&s->bus, addr, B2L_CS_BEAT, &v)) {
+        uint32_t state = 0;
+        IOSleep(5);
+        if (!b2l_aud_read32(&s->bus, addr, B2L_CS_BEAT, &w) && !b2l_aud_read32(&s->bus, addr, B2L_CS_STATE, &state)) {
+            g->said |= 1u << a;
+            b2l_diag_record("B2L AUDIO: guard: %s plays through its program: state %u, heartbeat %x, 5 ms later %x\n", b2l_aud_name[a],
+                state, v, w);
+        }
+    }
+}
+/* When a sound is over: what the program saw of the speaker since the last time (Samsung's "big data" words). */
+static void b2l_aud_guard_report(struct b2l_aud_svc *s, unsigned a)
+{
+    uint32_t v[5] = { 0, 0, 0, 0, 0 };
+    if (!b2l_aud_guarded(s, a)) return;
+    for (unsigned i = 0; i < 5; ++i)
+        if (b2l_aud_read32(&s->bus, (uint8_t)(0x40 + a), B2L_CS_REPORT + 4 * i, &v[i]) ||
+            b2l_aud_write32(&s->bus, (uint8_t)(0x40 + a), B2L_CS_REPORT + 4 * i, 0)) return;
+    if (s->guard.reports >= 60 && !v[2] && !v[3] && !v[4]) return;
+    s->guard.reports++;
+    b2l_diag_record("B2L AUDIO: guard: %s: coil at most %u.%u C (over its limit %u times), membrane at most %u.%03u (over %u times), muted %u times\n",
+        b2l_aud_name[a], v[0] >> 14, ((v[0] & 0x3fffu) * 10) >> 14, v[2], v[1] >> 19, ((v[1] & 0x7ffffu) * 1000) >> 19, v[3], v[4]);
+}
 /* One 10 ms step of the service thread (the host test calls it directly). */
 static void b2l_aud_svc_step(struct b2l_aud_svc *s)
 {
@@ -957,6 +1132,8 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
             s->amps, s->boost, b2l_aud_vol_code(s), s->below, s->muted, (unsigned long long)in, (unsigned long long)lost,
             (unsigned long long)resyncs, r);
     } else if (!sound && s->amp_on) {
+        b2l_aud_guard_report(s, 0);
+        if (s->top_on) b2l_aud_guard_report(s, 1);
         b2l_aud_amp_down(s);
         s->amp_on = false;
         b2l_diag_record("B2L AUDIO: ios-stop amp=off in=%llu lost=%llu resyncs=%llu played=%llu peak=%08x top=%08x\n",
@@ -984,7 +1161,9 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
             if (a == 0) b2l_aud_fault(s, io ? "i2c" : "amp-error", err, (err & B2L_CS_ERR_BOOST) != 0);
             else b2l_aud_top_off(s, io ? "i2c" : "amp-error", err, (err & B2L_CS_ERR_BOOST) != 0);
         }
-    }
+        for (unsigned a = 0; t % 100 == 55 && a < 2 && s->amp_on; ++a)   /* S10 port, round 151 */
+            if (b2l_aud_guarded(s, a) && (a == 0 || s->top_on)) b2l_aud_guard_look(s, a);
+    } else if (!sound) b2l_aud_guard_step(s);
 }
 /* S10 port: nothing to do until the next write: the ring is silent all round, the amplifiers are down and no fault
  * cools.  The thread woke a hundred times a second, and zeroed what was zero, for as long as the phone was on, the
@@ -992,7 +1171,7 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
 static bool b2l_aud_idle(const struct b2l_aud_svc *s)
 {
     return s->rest && s->clean >= B2L_AUD_RING_FRAMES && !s->wvalid && !s->amp_on && !s->bus.stuck && (s->dead || s->tick >= s->cool) &&
-        !(s->sound_tick && s->tick - s->sound_tick < 300);
+        !(s->sound_tick && s->tick - s->sound_tick < 300) && (s->dead || !b2l_aud_guard_pending(s));
 }
 #ifndef B2L_AUDIO_HOST_TEST
 static void b2l_aud_svc_thread(void *, wait_result_t)
@@ -1019,21 +1198,38 @@ static void b2l_aud_svc_thread(void *, wait_result_t)
  * asking the same of it. They were there at every boot read so far; an amplifier without them plays nothing here.
  * Set before the service starts. */
 static bool b2l_aud_top_trimmed;
+/* S10 port, round 151: the bus faster, if both amplifiers say who they are at that speed three times over.  A look at one
+ * amplifier's errors kept a processor busy for a millisecond and a half, ten times a second for each. */
+static void b2l_aud_quicken(struct b2l_aud_bus *b)
+{
+    uint32_t id = 0;
+    bool same = true;
+    b->quick = true;
+    for (unsigned i = 0; same && i < 6; ++i) same = !b2l_aud_read32(b, (uint8_t)(0x40 + (i & 1)), 0, &id) && id == B2L_AUD_CS35L40_ID;
+    if (same) return;
+    b->quick = false;
+    b2l_aud_bus_free(b);
+}
 /* Hand the running path (ring silent, bot@40 in standby out of reset) to the service; false if it cannot start. */
 static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, int32_t *ring)
 {
     struct b2l_aud_svc *s = &b2l_aud_svc;
     s->lock = IOSimpleLockAlloc();
     if (!s->lock) return false;
-    uint32_t max = 0, top = 1, boost = 1, rest = 1;   /* S10 port, round 130: Android's; they were 48 (24 at least), no top, no boost */
+    uint32_t dsp = 1, max = 0, top = 1, boost = 1, rest = 1;   /* S10 port, round 130: Android's; they were 48 (24 at least), no top, no boost */
     PE_parse_boot_argn("b2l_audio_max", &max, sizeof(max));
     PE_parse_boot_argn("b2l_audio_top", &top, sizeof(top));
     PE_parse_boot_argn("b2l_audio_boost", &boost, sizeof(boost));
     PE_parse_boot_argn("b2l_audio_rest", &rest, sizeof(rest));
+    PE_parse_boot_argn("b2l_audio_dsp", &dsp, sizeof(dsp));
     s->rest = rest != 0;
     s->max_below = max > 816 ? 816 : max;
     s->amps = top && b2l_aud_top_trimmed ? 3u : 1u; s->boost = boost != 0;
     s->bus = *b; s->x = x; s->ring = ring; s->tick = 1;
+    b2l_aud_quicken(&s->bus);
+    s->gain = s->gain_to = b2l_aud_gain_of(s->below);
+    if (dsp) s->guard.plan = b2l_aud_plan(&s->guard.length);
+    for (unsigned a = 0; a < 2; ++a) s->guard.state[a] = s->guard.plan && (s->amps >> a & 1) ? B2L_GUARD_WAITS : B2L_GUARD_NONE;
     const uint32_t r = b2l_aud_rpos(x);
     s->zpos = r < B2L_AUD_RING_FRAMES ? r : 0;
 #ifndef B2L_AUDIO_HOST_TEST
@@ -1203,7 +1399,7 @@ static void b2l_audio_amps(volatile uint8_t *p1, uint32_t level, const struct b2
 {
     const uint32_t con0 = b2l_aud_rd(p1, B2L_AUD_GPH0), dat0 = b2l_aud_rd(p1, B2L_AUD_GPH0 + 4);
     const uint32_t con1 = b2l_aud_rd(p1, B2L_AUD_GPH1), dat1 = b2l_aud_rd(p1, B2L_AUD_GPH1 + 4);
-    struct b2l_aud_bus bus = { p1, false };
+    struct b2l_aud_bus bus = { p1, false, false };
     uint32_t id[2] = { 0, 0 }, rev[2] = { 0, 0 };
     unsigned eid[2] = { 9, 9 }, erev[2] = { 9, 9 };   /* 9 = not tried */
 

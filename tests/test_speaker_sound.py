@@ -25,6 +25,10 @@ kernel = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LAudio.h").read_text(encoding="
 plugin = (ROOT / "userspace/hakios-audio/audio_plugin.c").read_text(encoding="utf-8")
 assert "!speaker_write(sink, buffer, frames)" in plugin and "write(sink, buffer" not in plugin.replace("speaker_write(sink, buffer", "")
 assert "b2l_audio_amp_gain(b, a) == 2" in kernel
+# round 151: asked of the kernel at each start of the speaker, not once for ever
+assert "ioctl(sink, _IOR('r', 4, uint32_t), &guarded)" in plugin and 'say("hakios: audio: playing\\n");\n\t\t\tspeaker_begins();' in plugin
+device = (ROOT / "xnu-overlay/bsd/kern/b2l_hakios_dev.h").read_text(encoding="utf-8")
+assert "#define B2L_HAUD_GUARDED    _IOR('r', 4, uint32_t)" in device
 start = kernel.index("#define B2L_CS_AMP_GAIN")
 gain = kernel[start:kernel.index("\n}\n", start) + 3].replace("nullptr", "NULL")
 
@@ -133,6 +137,18 @@ int main(void) {
  b2l_speaker_process(&t, in, other, N);
  for (int i = 0; i < N; i++) assert(other[2 * i] == out[2 * i] && other[2 * i + 1] == -out[2 * i + 1]);
  assert(top(other, N / 2, N) > 7900 && top(other, N / 2, N) < 8010 && top(other + 1, N / 2, N - 1) > 7900);
+ /* round 151: a speaker its amplifier protects gets its samples as they came, the other is filtered as ever, whatever
+  * came before; and they are measured all the same */
+ for (uint32_t g = 1; g < 4; g++) {
+  static struct b2l_speaker u; static int16_t both[2 * N];
+  memcpy(&u, &t, sizeof(u)); u.frames = u.bottom2 = u.top2 = 0; u.guarded = g;
+  memset(&t, 0, sizeof(t));
+  b2l_speaker_process(&u, in, both, N);
+  for (int i = 0; i < N; i++) { assert(!(g & 1) || both[2 * i] == in[2 * i]); assert(!(g & 2) || both[2 * i + 1] == in[2 * i + 1]); }
+  assert(u.frames == N && u.bottom2 && u.top2 && ((g & 1) || top(both, N / 2, N) == top(other, N / 2, N)));
+  u.guarded = 0; b2l_speaker_process(&u, in, both, N);             /* and filtered again when it no longer is */
+  for (int i = N; i < 2 * N; i++) { const int d = both[i] - other[i]; assert(d >= -1 && d <= 1); }
+ }
  /* a top channel alone leaves the bottom speaker silent, and the other way round */
  memset(&t, 0, sizeof(t)); for (int i = 0; i < N; i++) in[2 * i] = 0;
  b2l_speaker_process(&t, in, other, N);

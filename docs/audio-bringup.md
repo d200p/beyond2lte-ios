@@ -365,6 +365,52 @@ Boot arguments: `b2l_mic=0` none (no device: the plug-in records silence, as
 before), `1` the bottom one on both sides, `2` the top one, `3` both (the default); `b2l_mic_vol=` the digital volume,
 0x80 is 0 dB, half a dB a step, 0x90 by itself, 0x9a at most.
 
+## Round 151: protection, headphones, stereo, the clock
+
+All of it has only run on the computer when this was written.
+
+### The speakers' protection
+
+Each amplifier has a processor of its own, and on Android the sound goes through it: the program there measures the coil's voltage and
+current, knows from them how far the membrane moves and how warm the coil is, and turns the sound down in time. It is Samsung's and
+Cirrus's, so it is in no public build. `scripts/attach-amp-firmware.py` puts the owner's own copy in a slot of the BOOT image, already
+cut into the pieces the bus takes (`b2l_amp_plan.h`); the kernel gives them to the amplifiers a little at a time while nothing plays,
+starts the program and speaks to it as Samsung's driver does (`b2l_amp_guard.h`).
+
+- No answer, or a wrong one: the sound comes from the bus again, as in every build before, until the next boot. `b2l_audio_dsp=0`: never.
+- With the program in the way, iOS's volume is in the samples, as on Android: the program must see the sound as it will be played.
+- The coil's resistance as measured at the factory is not on this phone (`/efs/cirrus` does not exist). Samsung's driver then takes
+  8580 and 23 degrees; so does this one. The program is then right for an average speaker.
+
+`B2L AUDIO: guard:` says how far it came. Tests: `tests/test_amp_plan.py`, `tests/test_audio_two_speakers.py`.
+
+### The headphone jack
+
+`B2LJack.h`, `bsd/kern/b2l_jack_dev.h`, `userspace/hakios-audio/b2l_jack.h`. The codec watches the two pins of the jack while it sleeps and
+pulls a line low when something changes; the line is on the pins the volume keys are read from. The plug-in then gives iOS one device
+more, headphones or a headset, of the kind iOS takes for an iPhone's own port: the route changes by itself, music stops when they are
+pulled out, the volume is their own. The headset's microphone and its three buttons work through the same codec.
+
+- The sound has a way of its own (ABOX's second reader, UAIF0, the codec's output 2); the loudspeakers' is not touched.
+- The level is Samsung's for 14 to 25 ohm. How many ohm there are is not measured, nor whether the jack is wet: start low.
+- The first time of a kernel is behind marks on the disk, the watch and the sound each its own. `b2l_jack=0`: no jack; `=2`: asked every two
+  seconds instead of waiting for the line.
+
+Tests: `tests/test_jack.py` (a made-up codec), `tests/test_jack_plugin.py`.
+
+### Two channels in films
+
+iOS makes a film's left and right of the iPhone's four microphones; here each of the two stands for the pair at its end. Stereo is offered
+from the start of `cameracaptured` after the first film whose sound worked, and taken back for good if it does not start
+(`userspace/camera27/film_sound.h`; `cam_mic=0` none, `2` at once, `3` never; `tests/test_film_sound.py`).
+
+### A clock of 24 MHz written in the libraries
+
+CoreAudio, AudioToolbox, AudioToolboxCore, AVFAudio, caulk and VirtualAudio have an iPhone's 24 000 000 ticks a second as a constant,
+and one over it; this phone's clock has 26 000 000. `userspace/hakios-audio/b2l_clock26.h` puts the two numbers right in the memory of `audiomxd`
+and `cameracaptured`, in those six libraries, and nowhere else. MediaExperience has none. In the apps' own processes the constants stay as they
+are, but for AVFAudio's, corrected on the disk: `what-remains.md`, "The 24 MHz clock".
+
 ## Round 127 (boot 127): it plays, and it sounds bad
 
 The log of 90 minutes: no amplifier error, music at peaks of 0.95 of full
@@ -452,7 +498,8 @@ silence it until the next boot; a wire of their bus held low is one of those
 errors, and they are muted as soon as it is let go), and the plug-in's filters. Loud for long is
 the case nothing here covers. Loading that firmware (the files are on the
 phone's vendor partition, private like the Wi-Fi's) is the next step of the
-audio, and the only one that makes these levels as safe as on Android.
+audio, and the only one that makes these levels as safe as on Android. (Written in
+round 151, above.)
 
 The way back, without a new build of the drivers: `b2l_audio_top=0` (one
 speaker), `b2l_audio_boost=0`, `b2l_audio_max=48`, `b2l_audio_gain=13`.

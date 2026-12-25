@@ -11,6 +11,9 @@
  * device has passed that question or gone round it. So only audiomxd may open it (0666 all the same, for it does not
  * run as root), and root, for a look from the console. Anybody else gets EPERM and a line in the log. One at a time.
  *
+ * Round 151: a second node, /dev/hakios-headset (minor 1): the microphone of the headset in the jack, the same way, its
+ * sample twice. One listener to each; the hardware listens to whichever was opened last (B2LMic.h).
+ *
  * Boot argument b2l_mic=0: no device; the plug-in then records silence, as before round 144. */
 #ifndef B2L_MIC_DEV_H
 #define B2L_MIC_DEV_H
@@ -19,44 +22,49 @@
 /* iokit/Kernel/arm/B2LMic.h, all five; the first is given the two that keep the mark, for that file is in kernels
  * without this one too */
 extern int b2l_mic_prepare(char (*mark_read)(void), int (*mark_write)(char state));
-extern int b2l_mic_open(void);
-extern void b2l_mic_close(void);
-extern uint32_t b2l_mic_ready(uint32_t want);
-extern uint32_t b2l_mic_take(int16_t *out, uint32_t n);
+extern int b2l_mic_open(uint32_t kind);         /* 0 the phone's microphones, 1 the headset's */
+extern void b2l_mic_close(uint32_t kind);
+extern uint32_t b2l_mic_ready(uint32_t want, uint32_t kind);
+extern uint32_t b2l_mic_take(int16_t *out, uint32_t n, uint32_t kind);
 extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 
 #define B2L_HMIC_MOST 4096u     /* frames a read; the plug-in asks for no more */
 
 static int
-b2l_hmic_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+b2l_hmic_may_open(const char *what)
 {
 	static unsigned refused;
 	char who[33];
 	who[0] = 0;
 	proc_selfname(who, sizeof(who));
-	if (strncmp(who, "audiomxd", sizeof(who)) != 0 && !kauth_cred_issuser(kauth_cred_get())) {
-		if (refused++ < 16) printf("B2L MIC: %s may not listen: only iOS's sound server opens /dev/hakios-mic2\n", who);
-		return EPERM;
-	}
-	if (flags & FWRITE) return EPERM;
-	int e = b2l_mic_open();
-	if (e && refused++ < 16) printf("B2L MIC: %s opens it: error %d\n", who, e);
-	return e;
-}
-static int
-b2l_hmic_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
-{
-	b2l_mic_close();        /* the kernel calls this at the last close only */
+	if (strncmp(who, "audiomxd", sizeof(who)) == 0 || kauth_cred_issuser(kauth_cred_get())) return 1;
+	if (refused++ < 16) printf("B2L MIC: %s may not listen: only iOS's sound server opens /dev/%s\n", who, what);
 	return 0;
 }
 static int
-b2l_hmic_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+b2l_hmic_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+{
+	static unsigned refused;
+	if (!b2l_hmic_may_open(minor(dev) ? "hakios-headset" : "hakios-mic2") || (flags & FWRITE)) return EPERM;
+	int e = b2l_mic_open((uint32_t)minor(dev));
+	if (e && refused++ < 16) printf("B2L MIC: iOS opens %s: error %d\n", minor(dev) ? "the headset's" : "the phone's", e);
+	return e;
+}
+static int
+b2l_hmic_close(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	b2l_mic_close((uint32_t)minor(dev));    /* the kernel calls this at the last close only */
+	return 0;
+}
+static int
+b2l_hmic_read(dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	int16_t buf[2 * 128];
 	const user_ssize_t room = uio_resid(uio) / 4;
-	uint32_t left = b2l_mic_ready(room > (user_ssize_t)B2L_HMIC_MOST ? B2L_HMIC_MOST : (uint32_t)room);
+	const uint32_t kind = (uint32_t)minor(dev);
+	uint32_t left = b2l_mic_ready(room > (user_ssize_t)B2L_HMIC_MOST ? B2L_HMIC_MOST : (uint32_t)room, kind);
 	while (left > 0) {
-		const uint32_t got = b2l_mic_take(buf, left < 128 ? left : 128);
+		const uint32_t got = b2l_mic_take(buf, left < 128 ? left : 128, kind);
 		if (got == 0) break;    /* it was switched off meanwhile */
 		int e = uiomove((caddr_t)buf, (int)(got * 4), uio);
 		if (e) return e;
@@ -132,6 +140,8 @@ b2l_mic_mark_read(void)
 	return left;
 }
 
+#include "b2l_jack_dev.h"
+
 /* called by b2l_hakios_seed(), before audiomxd runs; touches no hardware */
 void
 b2l_mic_dev_init(void)
@@ -140,5 +150,6 @@ b2l_mic_dev_init(void)
 	int major = cdevsw_add(-1, &b2l_hmic_cdevsw);
 	void *node = major < 0 ? NULL : devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic2");
 	printf("B2L MIC: /dev/hakios-mic2 major=%d node=%d: off until iOS listens\n", major, node != NULL);
+	b2l_jack_dev_init(major);
 }
 #endif

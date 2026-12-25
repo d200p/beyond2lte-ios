@@ -20,6 +20,7 @@ extern "C" {
 #include "b2l_touch_kinds.h"
 }
 extern "C" void b2l_hid_key(int,int);
+extern "C" void b2l_jack_line(int low);     /* B2LJack.h: the codec's line, gpa2-2, beside the side button's */
 extern "C" void b2l_power_request_recovery(void);
 extern "C" void b2l_hid_touch(int,int,int,int);
 extern "C" void b2l_native_cache_input_activity(void);
@@ -228,6 +229,7 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     /* a key holds for two looks 8 ms apart or more, however often the finger is looked at */
     const bool keys=begin-s->lastKeysUS>=7000||!s->lastKeysUS;
     if(keys)s->lastKeysUS=begin;
+    if(keys)b2l_jack_line(!( *(volatile uint32_t*)(s->gpio+0x44)&4u));
     for(unsigned k=0;keys&&k<4;++k){
         unsigned off=k?4:0x44;
         bool down=!( *(volatile uint32_t*)(s->gpio+off)&masks[k]);

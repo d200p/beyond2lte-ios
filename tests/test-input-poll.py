@@ -30,6 +30,8 @@ static unsigned activity_hints;
 void b2l_native_cache_input_activity(){activity_hints++;}
 static std::vector<int> keys;
 void b2l_hid_key(int k,int d){keys.push_back(k*2+d);}
+static unsigned jack_looks;static int jack_low;   /* round 151: the codec's line, on the same pins */
+extern "C" void b2l_jack_line(int low){jack_looks++;jack_low=low;}
 static unsigned boosts;
 void b2l_cpu_touch_boost(){boosts++;}
 static unsigned recovery_requests;
@@ -86,6 +88,13 @@ LIFTALL
 '''
 post=r'''
 int main(){
+ {
+  B2LInput s;IOTimerEventSource t;display_off=1;tick=9000000;B2LInput::poll(&s,&t);assert(jack_looks==1&&!jack_low);
+  *(uint32_t*)(s.backing+0x44)&=~4u;tick+=8000;B2LInput::poll(&s,&t);assert(jack_looks==2&&jack_low);
+  tick+=1000;B2LInput::poll(&s,&t);assert(jack_looks==2);   /* with the keys, not with every look at the finger */
+  display_off=0;
+ }
+ delivered.clear();keys.clear();fingers.clear();activity_hints=boosts=recovery_requests=0;tick=1;
  IOTimerEventSource timer;
  {B2LInput s;unsigned before=activity_hints;s.add(0x60,{Event{}});B2LInput::poll(&s,&timer);assert(s.next==1&&!s.eventCount&&timer.ms==16&&activity_hints==before);}
  // Deferred retry runs after its deadline and preserves the GPIO/poll cadence.

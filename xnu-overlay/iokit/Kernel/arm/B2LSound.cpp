@@ -13,12 +13,15 @@
  * from the CPU coordinator's thread; here from this service's own thread, a
  * few seconds after the drivers start, never on the boot path.
  *
- * The amplifiers have no protection firmware (ios-b1lte's notes): the driver
- * keeps the speaker's ceiling 6 dB under full scale (b2l_audio_max, eighths of
- * a dB, never less than 3 dB) and mutes on any error bit.
+ * The amplifiers' protection firmware is Samsung's and is not in this tree: since
+ * round 151 the owner's own copy is put into the finished image on their computer
+ * (scripts/attach-amp-firmware.py, b2l_amp_plan.h) and started by b2l_amp_guard.h.
+ * An image without it has none (ios-b1lte's notes): the driver then keeps the
+ * ceiling b2l_audio_max gives (eighths of a dB), filters what is too much for the
+ * speakers (userspace/hakios-audio/b2l_speaker.h), and mutes on any error bit.
  * Round 130, the owner's decision: both speakers play (the earpiece is the top
  * one) and the amplifiers have the levels Android gives them: PCM gain 17, the
- * ceiling at 0 dB, the boost converters on. The firmware is still not there;
+ * ceiling at 0 dB, the boost converters on. Without the firmware
  * B2LAudio.h (A6) says what stands guard instead. b2l_audio_top=0,
  * b2l_audio_boost=0, b2l_audio_max=48 and b2l_audio_gain=13 are the way back.
  *
@@ -28,6 +31,7 @@
  *
  * Round 144: the microphones, B2LMic.h (b2l_mic=0..2, b2l_mic_vol): nothing of
  * theirs runs until iOS opens /dev/hakios-mic2 (bsd/kern/b2l_mic_dev.h).
+ * Round 151: the headphone jack, B2LJack.h (b2l_jack=0..2), on the same codec.
  *
  * What iOS needs to know (ios-b1lte builds 0273 to 0277):
  * - IODeviceTree:/product/audio acoustic-id: without it iOS's VirtualAudio
@@ -51,6 +55,7 @@
 #include "B2LAudio.h"
 #include "b2l_product_id.h"
 #include "B2LMic.h"
+#include "B2LJack.h"
 
 extern "C" void proc_selfname(char *buf, int size);
 extern "C" int proc_selfpid(void);

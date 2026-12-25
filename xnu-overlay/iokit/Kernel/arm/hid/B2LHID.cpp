@@ -577,13 +577,13 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 	collection->release();
 }
 
-/* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
+/* key: 0 power (side button), 1 volume up, 2 volume down, 3 home, 4 play/pause (a headset's button: B2LJack.h) */
 extern "C" void
 b2l_hid_key(int key, int down)
 {
 	static const UInt32 usages[] = {
 		kHIDUsage_Csmr_Power, kHIDUsage_Csmr_VolumeIncrement,
-		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
+		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu, kHIDUsage_Csmr_PlayOrPause,
 	};
 
 	if (gB2LButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {

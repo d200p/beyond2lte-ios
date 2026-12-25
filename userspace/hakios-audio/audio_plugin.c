@@ -14,7 +14,8 @@
  * through which everything in Darwin is routed. It knows an iPhone's own devices by their names
  * (their UIDs) and makes a port of each: "Speaker" becomes the speaker port, the route an iPhone
  * with nothing plugged in plays through, with a volume, the volume display and the place in
- * Control Center that go with it. So this presents four devices under those names:
+ * Control Center that go with it. So this presents four devices under those names (and a fifth while there are
+ * headphones in the S10's jack: b2l_jack.h):
  *
  *   "Speaker"   a stereo output whose samples are written to /dev/hakios-audio, where the
  *               kernel takes them to whatever can play them (see sys/board/audio.h), and a
@@ -173,6 +174,7 @@ enum {
 	kAudioStreamPropertyPhysicalFormat = 'pft ', kAudioStreamPropertyAvailablePhysicalFormats = 'pfta',
 
 	kAudioStreamTerminalTypeSpeaker = 'spkr', kAudioStreamTerminalTypeMicrophone = 'micr',
+	kAudioStreamTerminalTypeHeadphones = 'hdph', kAudioStreamTerminalTypeHeadsetMicrophone = 'hmic',
 
 	kAudioServerPlugInIOOperationReadInput = 'read', kAudioServerPlugInIOOperationWriteMix = 'rite',
 
@@ -197,7 +199,9 @@ enum {
 	OBJECT_CODEC, OBJECT_CODEC_INPUT,
 	OBJECT_SPEAKER_VOLUME,          /* the speaker output's volume control */
 	OBJECT_CODEC_SOURCE,            /* the codec input's data source control: its microphones */
-	OBJECT_LAST = OBJECT_CODEC_SOURCE
+	OBJECT_PHONES, OBJECT_PHONES_OUTPUT,                            /* what is in the jack: one of these two, or neither */
+	OBJECT_HEADSET, OBJECT_HEADSET_OUTPUT, OBJECT_HEADSET_INPUT,
+	OBJECT_LAST = OBJECT_HEADSET_INPUT
 };
 
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
@@ -245,10 +249,15 @@ static struct device devices[] = {
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
+	{ .object = OBJECT_PHONES, .uid = CFSTR("HakiosPhones"), .output = OBJECT_PHONES_OUTPUT, .output_channels = 2 },
+	{ .object = OBJECT_HEADSET, .uid = CFSTR("HakiosHeadset"), .output = OBJECT_HEADSET_OUTPUT, .input = OBJECT_HEADSET_INPUT,
+	  .output_channels = 2, .input_channels = 1 },
 };
 #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
+#define IN_THE_JACK(object)     ((object) == OBJECT_PHONES || (object) == OBJECT_HEADSET)
 
 #define TRANSPORT_BUILT_IN      'bltn'
+#define TRANSPORT_USB           'usb '
 /*
  * The codec's input has data sources, one for each microphone, and the virtual audio device will not
  * take a codec without them (VirtualAudio asks for kAudioDevicePropertyDataSources on its input, and
@@ -334,6 +343,8 @@ volume_to_kernel(Float32 level)
 	    v.below / 8.0);
 }
 
+#include "b2l_jack.h"
+
 /* The device with this object number, or the one this stream belongs to; NULL = neither. */
 static struct device *
 device_of(AudioObjectID object)
@@ -387,6 +398,23 @@ release(__unused void *driver)
 	return 1;
 }
 
+/* B2L: audiomxd's own libraries count the iPhone's clock (b2l_clock26.h) */
+#include "b2l_clock26.h"
+static void
+clock_said(const char *library, int corrected, double hertz)
+{
+	say("hakios: audio: %s: %d constants of a 24 MHz clock %s (%ld Hz)\n", library, corrected < 0 ? 0 : corrected,
+	    corrected < 0 ? "could NOT be written" : "put right in this process", (long)hertz);
+}
+
+static void
+clock_correct(void)
+{
+	static const char *const libraries[] = { "/CoreAudio", "/AudioToolbox", "/AudioToolboxCore", "/caulk", "/AVFAudio", "/VirtualAudio" };
+
+	b2l_clock_correct(libraries, sizeof(libraries) / sizeof(libraries[0]), clock_said);
+}
+
 static OSStatus
 initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef the_host)
 {
@@ -397,6 +425,8 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
 	say("hakios: audio: the speaker is with the HAL (%s: %s)\n", HAKIOS_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
+	clock_correct();
+	jack_begin();
 	return 0;
 }
 
@@ -433,7 +463,7 @@ struct value {
 	bool empty;
 	bool string;                    /* a CFString: whoever is given it gets a reference of their own */
 	union {
-		UInt32 words[4];
+		UInt32 words[8];
 		Float64 number;
 		Float32 decimal;
 		CFStringRef string;
@@ -561,7 +591,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		case kAudioObjectPropertyOwnedObjects:
 		case kAudioPlugInPropertyDeviceList:
 			for (unsigned i = 0; i < DEVICES; i++) {
-				LIST(devices[i].object);
+				if (jack_has(devices[i].object)) {
+					LIST(devices[i].object);
+				}
 			}
 			break;
 		case kAudioPlugInPropertyBoxList:
@@ -574,7 +606,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(0);
 			for (unsigned i = 0; i < DEVICES; i++) {
 				if (qualifier_size == sizeof(CFStringRef) && qualifier != NULL && *(const CFStringRef *)qualifier != NULL &&
-				    CFEqual(*(const CFStringRef *)qualifier, devices[i].uid)) {
+				    CFEqual(*(const CFStringRef *)qualifier, devices[i].uid) && jack_has(devices[i].object)) {
 					WORD(devices[i].object);
 				}
 			}
@@ -589,12 +621,14 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			STRING(MANUFACTURER);
 			break;
 		case kAudioObjectPropertyName:
+			STRING(IN_THE_JACK(object) ? jack_name() : d->uid);
+			break;
 		case kAudioDevicePropertyDeviceUID:
 		case kAudioDevicePropertyModelUID:
 			STRING(d->uid);
 			break;
 		case kAudioDevicePropertyTransportType:
-			WORD(TRANSPORT_BUILT_IN);
+			WORD(IN_THE_JACK(object) ? TRANSPORT_USB : TRANSPORT_BUILT_IN);
 			break;
 		case kAudioDevicePropertyRelatedDevices:
 			WORD(d->object);
@@ -606,7 +640,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(0);
 			break;
 		case kAudioDevicePropertyDeviceIsAlive:
-			WORD(1);
+			WORD(jack_has(object));
 			break;
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
@@ -650,14 +684,25 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			v.size = sizeof(AudioValueRange);
 			break;
 #ifdef HAKIOS_IOS27
-		case 'cust':                    /* kAudioObjectPropertyCustomPropertyInfoList: the codec's 'MCCs' */
-			if (d->object == OBJECT_CODEC) {
-				v.u.words[0] = CUSTOM_MAX_INPUT_CHANNELS;
+		case 'cust':                    /* kAudioObjectPropertyCustomPropertyInfoList: the codec's 'MCCs', the headphones' 'uAFC' */
+			if (d->object == OBJECT_CODEC || IN_THE_JACK(object)) {
+				v.u.words[0] = d->object == OBJECT_CODEC ? CUSTOM_MAX_INPUT_CHANNELS : CUSTOM_FORM;
 				v.u.words[1] = CUSTOM_TYPE_PROPERTY_LIST;
 				v.u.words[2] = 0;       /* no qualifier */
 				v.size = 3 * sizeof(UInt32);
 			} else {
 				v.empty = true;
+			}
+			break;
+		case CUSTOM_FORM:
+			if (IN_THE_JACK(object)) {
+				static CFNumberRef form;
+				const int headset_form = JACK_FORM_HEADSET;
+
+				if (form == NULL) {
+					form = CFNumberCreate(NULL, kCFNumberIntType, &headset_form);
+				}
+				STRING((CFStringRef)form);      /* (given with a reference, as a string is) */
 			}
 			break;
 		case CUSTOM_MAX_INPUT_CHANNELS:
@@ -695,7 +740,11 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(object == d->input);
 			break;
 		case kAudioStreamPropertyTerminalType:
-			WORD(object == d->input ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
+			if (IN_THE_JACK(d->object)) {
+				WORD(object == d->input ? kAudioStreamTerminalTypeHeadsetMicrophone : kAudioStreamTerminalTypeHeadphones);
+			} else {
+				WORD(object == d->input ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
+			}
 			break;
 		case kAudioStreamPropertyStartingChannel:
 			WORD(1);
@@ -1118,6 +1167,7 @@ codec_read(int16_t *samples, UInt32 frames)
 
 static void haptic_open(void);
 static void haptic_stopped(void);
+static void speaker_begins(void);
 
 static OSStatus
 start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
@@ -1144,12 +1194,16 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		/* (the speaker's: the actuator has an output too, and starting it is no reason to count the speaker's afresh) */
 		if (d->object == OBJECT_SPEAKER) {
 			say("hakios: audio: playing\n");
+			speaker_begins();
 		}
 		if (d->object == OBJECT_ACTUATOR) {
 			haptic_open();
 		}
 		if (d->object == OBJECT_CODEC) {
 			codec_open();
+		}
+		if (IN_THE_JACK(d->object)) {
+			phones_open();
 		}
 	}
 	pthread_mutex_unlock(&io_lock);
@@ -1176,6 +1230,8 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 			codec_close();
 		} else if (d->object == OBJECT_ACTUATOR) {
 			haptic_stopped();
+		} else if (IN_THE_JACK(d->object)) {
+			phones_close();
 		} else if (d->output != 0) {
 			say("hakios: audio: stopped after %llu.%02llu s (%llu frames not taken by %s; %llu cycles skipped by the HAL, "
 			    "%llu frames)\n", written / HAKIOS_AUDIO_RATE, written % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, refused,
@@ -1305,6 +1361,25 @@ actuator_write(const int16_t *samples, UInt32 frames)
 #include "b2l_speaker.h"
 static struct b2l_speaker speaker_state;
 
+/* Round 151: which speakers the kernel's amplifiers look after by themselves (ioctl 'r' 4). Asked at each start of the
+ * speaker: the program gets to the amplifiers some seconds after the phone has started. */
+static void
+speaker_begins(void)
+{
+	static uint32_t said = ~0u;
+	uint32_t guarded = 0;
+
+	if (sink >= 0 && ioctl(sink, _IOR('r', 4, uint32_t), &guarded) < 0) {
+		guarded = 0;
+	}
+	__atomic_store_n(&speaker_state.guarded, guarded, __ATOMIC_RELAXED);
+	if (guarded != said) {
+		said = guarded;
+		say("hakios: audio: the bottom speaker is %s, the top one %s\n", (guarded & 1) != 0 ? "protected by its amplifier" : "filtered here",
+		    (guarded & 2) != 0 ? "protected by its amplifier" : "filtered here");
+	}
+}
+
 /* Round 130: what iOS gave the two channels since the last time, said when the speaker stops (its thread has
  * stopped by then): b2l_speaker.h says what the four figures tell apart. */
 static void
@@ -1355,11 +1430,15 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	}
 	if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_CODEC_INPUT) {
 		codec_read(buffer, frames);
+	} else if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_HEADSET_INPUT) {
+		headset_read(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationReadInput) {
 		/* the speaker's and Hawking's inputs: silence */
 		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames);
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && IN_THE_JACK(d->object)) {
+		phones_write(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
 		/* the kernel takes it all or leaves it: this thread must not wait */
 		if (cycle != NULL) {
