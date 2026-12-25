@@ -1980,6 +1980,58 @@ pictures_of(void *context)
 	w->us = camera_now_us() - from;
 }
 
+/*
+ * The light, from one lens to the next (S10 port, round 153): each lens is a stream with a worker and a white balance of its own, and
+ * a change of lens is another part of the same scene. The front camera looks the other way: only its own.
+ */
+#define LIGHT_KEEPS_US  30000000ull     /* so long is what a lens saw worth something */
+#define LIGHT_FRONT     2u              /* (camera_sensors.h) */
+#define LIGHT_SETTLES   10              /* frames of a lens before what it says is anybody else's */
+static struct {
+	pthread_mutex_t lock;
+	uint32_t        sensor;
+	float           cct;
+	uint64_t        at;
+} light_seen = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0 };
+
+static void
+light_from(struct isp *isp, uint32_t sensor)
+{
+	uint32_t whose;
+	float cct;
+	uint64_t age;
+
+	if (isp->white || isp->guessed) {
+		return;
+	}
+	pthread_mutex_lock(&light_seen.lock);
+	whose = light_seen.sensor;
+	cct = light_seen.cct;
+	age = camera_now_us() - light_seen.at;
+	pthread_mutex_unlock(&light_seen.lock);
+	if (cct <= 0 || age > LIGHT_KEEPS_US || (whose != sensor && (whose == LIGHT_FRONT || sensor == LIGHT_FRONT))) {
+		return;
+	}
+	/* (the less of the scene the lens has before it, the less it has to say against it) */
+	isp_light(isp, cct, sensor == whose ? 40 : sensor == HAKIOS_CAMERA_SENSOR_TELE ? 15 : 30);
+	say("the light another lens has just seen: about %.0f K, camera %u after camera %u", (double)cct, sensor, whose);
+}
+
+static void
+light_for(const struct isp *isp, uint32_t sensor, const struct isp_stats *st, unsigned frames)
+{
+	if (!isp->white || frames < LIGHT_SETTLES || st->mean[1] < 16) {
+		return;
+	}
+	const float cct = isp_cct(isp);
+
+	pthread_mutex_lock(&light_seen.lock);
+	light_seen.sensor = sensor;
+	light_seen.cct = cct;
+	light_seen.at = camera_now_us();
+	pthread_mutex_unlock(&light_seen.lock);
+}
+
 static void *
 worker(void *context)
 {
@@ -1996,6 +2048,7 @@ worker(void *context)
 	bool switched = false, on_tele = false, tele_failed = false, own_failed = false, turned;
 
 	float lux = -1, cct = -1;
+	unsigned light_frames = 0;
 	struct af af = { 0 };
 	struct bracket bracket = { 0 };
 	int64_t af_command = -1;                        /* the CommandID of the focus being looked for, or found last */
@@ -2187,7 +2240,9 @@ worker(void *context)
 		isp_measure(&isp, f, raw, &st);
 		/* (1300 lux, and four times that: a lit room has a few hundred) */
 		isp.daylight = (105 - (lux < 0 ? lux_index(&isp, f) : lux)) / 92;
+		light_from(&isp, f->sensor);
 		isp_awb(&isp, &st);
+		light_for(&isp, f->sensor, &st, ++light_frames);
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
 		 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.

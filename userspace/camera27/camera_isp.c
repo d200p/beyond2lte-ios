@@ -729,18 +729,42 @@ reference_at(const struct isp_tuning *t, float cct, float *rg, float *bg)
 	*bg = expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
 }
 
+/* the colour temperature nearest to a grey of these */
+static float
+line_cct(const struct isp_tuning *t, float rg, float bg)
+{
+	uint32_t i;
+	float u;
+
+	on_reference_line(t, rg, bg, &i, &u);
+	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
+}
+
 float
 isp_cct(const struct isp *isp)
 {
 	const struct isp_tuning *t = isp->tuning;
-	uint32_t i;
-	float u;
 
 	if (t == NULL || t->refs < 2 || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
 		return 0;
 	}
-	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u);
-	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
+	return line_cct(t, 1 / isp->wb[0], 1 / isp->wb[2]);
+}
+
+void
+isp_light(struct isp *isp, float cct, float room)
+{
+	float rg, bg;
+
+	if (isp->tuning == NULL || !isp->tuning->own || !(cct >= 2000 && cct <= 12000)) {
+		return;
+	}
+	reference_at(isp->tuning, cct, &rg, &bg);
+	isp->wb[0] = 1 / rg;
+	isp->wb[2] = 1 / bg;
+	isp->white = true;
+	isp->light = 1e6f / cct;
+	isp->light_room = room;
 }
 
 /*
@@ -863,12 +887,45 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 			b = 1 / bg;
 		}
 	}
+	/*
+	 * Another lens has just seen the light (round 153). The telephoto has a sixth of the wide camera's picture before it, a roof
+	 * or the sky, and each lens began anew: the same street was 3770 K, 9986 K and 2856 K one after the other (boot 163), and a
+	 * photograph taken at once had the sky yellow or cyan. No further from it than there is room for, more of it with every frame:
+	 * after half a minute the lens is on its own.
+	 */
+	if (own && isp->light > 0) {
+		const float mired = 1e6f / line_cct(isp->tuning, 1 / r, 1 / b);
+		const float low = isp->light - isp->light_room, high = isp->light + isp->light_room;
+
+		if (mired < low || mired > high) {
+			reference_at(isp->tuning, 1e6f / (mired < low ? low : high), &rg, &bg);
+			r = 1 / rg;
+			b = 1 / bg;
+		}
+		isp->light_room += 0.15f;
+		isp->light = isp->light_room > 120 ? 0 : isp->light;
+	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
-	/* (the first frame with something to see: at once, or the viewfinder opened green and took a second to come round) */
-	const float share = isp->white || !own ? 0.1f : 1;
+	/*
+	 * A few levels above black say little of the light: a level of error in what black is, is a tenth of them (the telephoto's
+	 * first frames, 4 and 7 levels, made of a lamp's what was the day's). Nothing at 4, all at 16.
+	 */
+	const float trust = !own ? 1 : s->mean[1] <= 4 ? 0 : s->mean[1] >= 16 ? 1 : (float)(s->mean[1] - 4) / 12;
+	float share = 0.1f * trust;
 
-	isp->white = true;
+	if (own && !isp->white) {
+		/* (the first frame with something to see: at once, or the viewfinder opened green and took a second to come round) */
+		share = 1;
+		if (trust < 1) {
+			reference_at(isp->tuning, isp->daylight > 0.3f ? 5500 : 4000, &rg, &bg);
+			r = 1 / rg + (r - 1 / rg) * trust;
+			b = 1 / bg + (b - 1 / bg) * trust;
+			share = isp->guessed ? 0.3f : 1;
+			isp->guessed = true;
+		}
+	}
+	isp->white = isp->white || trust >= 1;
 	isp->wb[0] += (r - isp->wb[0]) * share;
 	isp->wb[2] += (b - isp->wb[2]) * share;
 }

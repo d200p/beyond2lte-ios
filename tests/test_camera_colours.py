@@ -136,6 +136,37 @@ int main(void) {
  /* a black frame says nothing: the first one that shows something is still taken whole */
  struct isp isp; for (int i = 0; i < 24; i++) cam[i][0] = cam[i][1] = cam[i][2] = 0;
  frame(&f, 1, cam, 420); isp_init(&isp); assert(isp_own_tuning(&isp, 1)); isp_measure(&isp, &f, raw, &st); isp_awb(&isp, &st); assert(!isp.white && isp.wb[0] == 1);
+ /*
+  * Round 153: the telephoto full of sky at five in the afternoon. On its own the sky is a white under a much bluer light, and is made
+  * grey: yellowish roofs. Started under the light the wide camera has just seen, it stays by it; and is on its own half a minute later.
+  */
+ {
+  struct isp alone, after; const double sky[3] = { linear(150), linear(182), linear(222) };
+  for (int i = 0; i < 24; i++) seen(&sensor_colours[3], 5000, 0.3457, 0.3587, sky, cam[i]);
+  frame(&f, 4, cam, 700);
+  isp_init(&alone); assert(isp_own_tuning(&alone, 4)); alone.daylight = 1; isp_init(&after); assert(isp_own_tuning(&after, 4)); after.daylight = 1;
+  isp_light(&after, 5000, 15); assert(after.white && isp_cct(&after) > 4900 && isp_cct(&after) < 5100);
+  for (int n = 0; n < 60; n++) { isp_measure(&alone, &f, raw, &st); isp_awb(&alone, &st); isp_measure(&after, &f, raw, &st); isp_awb(&after, &st); }
+  printf("a sky by 5000 K through the telephoto: %d K on its own, %d K two seconds after the wide camera\n", (int)isp_cct(&alone), (int)isp_cct(&after));
+  assert(isp_cct(&alone) > 7000 && isp_cct(&after) > 4800 && isp_cct(&after) < 5900);
+  for (int n = 0; n < 900; n++) { isp_measure(&after, &f, raw, &st); isp_awb(&after, &st); }
+  assert(after.light == 0 && isp_cct(&after) > 0.95f * isp_cct(&alone));
+  /* not a light, or a sensor without colours of its own: nothing changes */
+  isp_init(&after); isp_light(&after, 5000, 15); assert(!after.white && after.light == 0 && after.wb[0] == 1);
+  assert(isp_own_tuning(&after, 4)); isp_light(&after, 0, 15); assert(!after.white && after.light == 0);
+ }
+ /* the first frames, six levels above a black that is one level lower than it is said to be: the usual light, not a lamp; then the first one with light */
+ {
+  struct isp isp; const double wall[3] = { linear(200), linear(200), linear(200) };
+  for (int i = 0; i < 24; i++) seen(&sensor_colours[3], 5500, 0.3325, 0.3476, wall, cam[i]);
+  isp_init(&isp); assert(isp_own_tuning(&isp, 4)); isp.daylight = 0;
+  frame(&f, 4, cam, 12); f.black = 65;
+  for (int n = 0; n < 5; n++) { isp_measure(&isp, &f, raw, &st); isp_awb(&isp, &st); }
+  printf("green %d.%d levels above black: %d K\n", T(st.mean[1]), (int)isp_cct(&isp));
+  assert(st.mean[1] < 8 && !isp.white && isp_cct(&isp) > 3600 && isp_cct(&isp) < 5600);
+  frame(&f, 4, cam, 420); isp_measure(&isp, &f, raw, &st); isp_awb(&isp, &st);
+  assert(isp.white && isp_cct(&isp) > 4900 && isp_cct(&isp) < 6200);
+ }
  printf("the four sensors' colours: at worst %d.%d steps off, where the typical matrix was at best %d.%d\n", T(most_own), T(least_typical));
  return 0;
 }

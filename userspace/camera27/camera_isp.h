@@ -146,6 +146,9 @@ struct isp {
 	double          held;           /* held back so much for what is bright in the picture, at no bias */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s or isp_own_tuning()'s, or none */
 	bool            white;          /* the white balance has been set by a frame (until then: the first one's whole) */
+	bool            guessed;        /* no frame had light enough to say it whole yet: some of what they say */
+	float           light;          /* the light another lens has just seen, in mired (0: none): isp_light() */
+	float           light_room;     /* and how far from it this one may go, more with every frame */
 	float           daylight;       /* 0 to 1: how sure it is, by the light there is, that it is daylight (the white balance's) */
 };
 
@@ -181,6 +184,11 @@ bool isp_iris(struct isp *isp, const struct hakios_camera_frame *f, struct hakio
  * tuning's reference lights when there is one, a little of the way at a time.
  */
 void isp_awb(struct isp *isp, const struct isp_stats *s);
+/*
+ * The lens starts (S10 port, round 153): under the light, a colour temperature, that another lens on the same side has just seen, or
+ * this one itself, and no further from it than `room' mired to begin with.
+ */
+void isp_light(struct isp *isp, float cct, float room);
 /*
  * A picture of the frame, width x height, of the sensor's middle part with the picture's proportions
  * (rows from first_row to end_row only, for doing it in pieces). NV12: y and uv planes, full range (420f) or video
