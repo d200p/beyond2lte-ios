@@ -292,8 +292,8 @@ nfc_thread(__unused void *arg, __unused wait_result_t wait)
 		look();
 		b2l_try_end(MARK_PATH);
 	}
-	thread_terminate_self();
-	__builtin_unreachable();
+	thread_terminate(current_thread());
+	/* NOTREACHED */
 }
 
 void

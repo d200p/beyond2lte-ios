@@ -35,7 +35,7 @@ processor whose cache the others do not see, and here they do.
 +bool
 +b2l_idle_ready(unsigned cpu)
 +{
-+	return b2l_prepare_cpu_start(cpu) && CpuDataEntries[cpu].cpu_data_vaddr->cpu_reset_handler == resume_idle_cpu_paddr;
++	return b2l_prepare_cpu_start(cpu) && CpuDataEntries[cpu].cpu_data_vaddr->cpu_reset_handler == ml_static_vtop((vm_offset_t)&resume_idle_cpu);
 +}
 +
 +/* On the processor itself, right before its power goes. */

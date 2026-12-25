@@ -159,7 +159,7 @@ static bool b2l_try_done(const char *p) { (void)p; return mark_ == 'D'; }
 typedef void (*filo)(void *, wait_result_t); static filo thread_;
 static int kernel_thread_start(filo f, void *a, thread_t *t) { (void)a; *t = NULL; thread_ = f; return 0; }
 static void thread_deallocate(thread_t t) { (void)t; }
-#define thread_terminate_self() return
+#define thread_terminate(t) return
 #define printf said
 '''
 MAIN = r'''
@@ -226,7 +226,7 @@ def body(source):
         assert n == 1, name
     source = re.sub(r'^extern .*$', '', source, flags=re.M)
     source = re.sub(r'^#include (<.*>|"b2l_try.h")$', '', source, flags=re.M)
-    return once(source, '	__builtin_unreachable();\n', '')
+    return source
 
 def build(tmp, name, source, head):
     d = tmp / name; d.mkdir()
