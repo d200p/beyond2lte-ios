@@ -634,3 +634,6 @@ b2l_hid_touch(int finger, int down, int x, int y)
 
 /* The sensor hub's sensors (round 136): in this file for the same reason. */
 #include "B2LHIDSensors.h"
+
+/* The temperatures (round 151): in this file for the same reason. */
+#include "B2LHIDHeat.h"

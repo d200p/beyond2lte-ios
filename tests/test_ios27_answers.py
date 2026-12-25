@@ -25,7 +25,7 @@ prepare = (ROOT / "scripts/prepare-xnu.sh").read_text(encoding="utf-8")
 places = [prepare.index(f"patches/{name}") for name in (
     "0092-b2l-cameras.patch", "0093-b2l-ios27-network-statistics.patch", "0094-b2l-platform-validation-category.patch",
     "0095-b2l-copy-window-faults.patch", "0096-b2l-connect-before-address.patch", "0097-b2l-processors-down.patch",
-    "0098-b2l-kept-program.patch", "0100-b2l-try-mark.patch")]
+    "0098-b2l-kept-program.patch", "0100-b2l-try-mark.patch", "0101-b2l-sensors-and-reports.patch")]
 assert places == sorted(places)
 
 added = [line[1:] for line in stats.splitlines() if line.startswith("+") and not line.startswith("+++")]

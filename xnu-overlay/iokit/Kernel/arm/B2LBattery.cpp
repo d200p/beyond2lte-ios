@@ -105,7 +105,7 @@ AppleSmartBatteryPack::apply(const struct b2l_battery_state *s)
 	if (data == NULL) return;
 	AppleSmartBattery::dictNumber(data, "RemainingCapacity", s->remaining_mah);
 	AppleSmartBattery::dictNumber(data, "MaxCapacity", s->full_mah);
-	AppleSmartBattery::dictNumber(data, "NominalChargeCapacity", s->full_mah);
+	AppleSmartBattery::dictNumber(data, "NominalChargeCapacity", s->nominal_mah);
 	if (s->design_mah) AppleSmartBattery::dictNumber(data, "DesignCapacity", s->design_mah);
 	AppleSmartBattery::dictNumber(data, "Voltage", s->millivolts);
 	AppleSmartBattery::dictNumber(data, "AverageCurrent", s->avg_milliamps);
@@ -211,7 +211,7 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	setNumber("InstantAmperage", s->milliamps);
 	setNumber("AppleRawCurrentCapacity", s->remaining_mah);
 	setNumber("AppleRawMaxCapacity", s->full_mah);
-	setNumber("NominalChargeCapacity", s->full_mah);
+	setNumber("NominalChargeCapacity", s->nominal_mah);   /* round 151: the cell's own, not the load's */
 	if (s->design_mah) setNumber("DesignCapacity", s->design_mah);
 	setCycleCount(s->cycles);
 	if (s->temp_valid) {
@@ -353,6 +353,7 @@ private:
 	static void adcWrite(void *ctx, unsigned off, uint32_t value);
 	static void adcWait(void *ctx, unsigned us);
 	void thermistor(struct b2l_battery_state *s);
+	static void thermTell(const struct b2l_therm_reading *got);
 	static void poll(OSObject *owner, IOTimerEventSource *sender);
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -594,6 +595,7 @@ B2LBattery::thermistor(struct b2l_battery_state *s)
 	}
 
 	const struct b2l_therm_reading *b = &got[B2L_THERM_BATTERY];
+	thermTell(got);
 	const bool was_decided = thermWatch.decided;
 	const int gauge = s->temp_valid ? s->temp_centi_c : 0;
 	const bool give = b2l_therm_trust(&thermWatch, thermMode, b, s->temp_valid, s->temp_centi_c);
@@ -861,6 +863,7 @@ B2LBattery::sample()
 		if (readFG(B2L_FG_REPCAP, &raw.repcap) && readFG(B2L_FG_FULLCAPREP, &raw.fullcaprep) &&
 		    readFG(B2L_FG_DESIGNCAP, &raw.designcap) && readFG(B2L_FG_CYCLES, &raw.cycles) &&
 		    readFG(B2L_FG_TTE, &raw.tte) && readFG(B2L_FG_TTF, &raw.ttf)) {
+			if (readFG(B2L_FG_FULLCAPNOM, &v)) raw.fullcapnom = v;
 			if (readFG(B2L_FG_CURRENT, &v)) raw.current = (int16_t)v;
 			if (readFG(B2L_FG_AVGCURRENT, &v)) raw.avgcurrent = (int16_t)v;
 			if (readFG(B2L_FG_TEMP, &v)) raw.temp = (int16_t)v;
@@ -974,6 +977,9 @@ B2LBattery::sample()
 	battery->apply(&s);
 	if (!published) {
 		published = true;
+		b2l_diag_record("B2L BATTERY: the cell holds %u mAh when full of the %u it had new (%u%%), %s; at the load of now the gauge "
+		    "reckons %u\n", s.nominal_mah, s.design_mah, s.design_mah != 0 ? s.nominal_mah * 100 / s.design_mah : 0,
+		    s.nominal_known ? "the gauge's own nominal capacity" : "THE LOAD'S OWN, the nominal one is not to be believed", s.full_mah);
 		if (pack != NULL) pack->registerService();
 		battery->registerService();
 		b2l_diag_record("B2L BATTERY: AppleSmartBattery published\n");
@@ -1053,6 +1059,46 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 static B2LBattery *gB2LBatteryForHalt;
 
 extern "C" bool b2l_battery_temperature_centi(int *centi);
+
+/* Round 151: the three thermistors for B2LSensors.cpp, each as it was last read; not known when the last reading had none, or
+ * is older than two of them. The battery's is what iOS is given: the gauge's register where the thermistor is not trusted is
+ * not a temperature of now, and is not told here. */
+static int gB2LTherm[3];
+static uint32_t gB2LThermKnown;
+static uint64_t gB2LThermAt;
+
+void
+B2LBattery::thermTell(const struct b2l_therm_reading *got)
+{
+	static const unsigned order[3] = { B2L_THERM_BATTERY, B2L_THERM_CHARGER, B2L_THERM_USB };
+	uint32_t known = 0;
+
+	for (unsigned i = 0; i < 3; i++) {
+		if (got[order[i]].valid) {
+			__atomic_store_n(&gB2LTherm[i], got[order[i]].centi, __ATOMIC_RELAXED);
+			known |= 1u << i;
+		}
+	}
+	__atomic_store_n(&gB2LThermKnown, known, __ATOMIC_RELAXED);
+	__atomic_store_n(&gB2LThermAt, uptimeUS(), __ATOMIC_RELEASE);
+}
+
+extern "C" bool b2l_battery_thermistors(int centi[3], bool known[3]);
+extern "C" bool
+b2l_battery_thermistors(int centi[3], bool known[3])
+{
+	const uint64_t at = __atomic_load_n(&gB2LThermAt, __ATOMIC_ACQUIRE);
+	const uint32_t have = __atomic_load_n(&gB2LThermKnown, __ATOMIC_RELAXED);
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	const bool fresh = at != 0 && ns / 1000 - at < 3 * B2L_BAT_POLL_MS * 1000ull;
+	for (unsigned i = 0; i < 3; i++) {
+		centi[i] = __atomic_load_n(&gB2LTherm[i], __ATOMIC_RELAXED);
+		known[i] = fresh && (have >> i & 1u) != 0;
+	}
+	return fresh && have != 0;
+}
 
 extern "C" bool
 b2l_battery_temperature_centi(int *centi)

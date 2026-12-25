@@ -1,0 +1,22 @@
+S10 port, round 151: what the phone measures of itself for iOS (iokit/Kernel/arm/B2LSensors.cpp) and IOReportHub (B2LReports.cpp).
+
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -199,3 +199,7 @@
+ iokit/Kernel/arm/B2LBluetooth.cpp optional iokitcpp b2l
+ 
+ iokit/Kernel/arm/B2LSound.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LSensors.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LReports.cpp optional iokitcpp b2l
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -90,6 +90,7 @@
+     "   {'IOClass'=B2LUSB;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LUSB;},"
+     "   {'IOClass'=B2LBluetooth;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LBluetooth;},"
+     "   {'IOClass'=B2LSound;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LSound;},"
++    "   {'IOClass'=B2LSensors;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LSensors;},"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"

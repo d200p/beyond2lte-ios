@@ -46,6 +46,7 @@
 #include "b2l_mali_uapi.h"
 #include "b2l_ahead.h"
 #include "b2l_acpm.h"
+#include "b2l_power_meter.h"
 #include "b2l_cores.h"
 #include "b2l_rtc.h"
 #include "../../../bsd/dev/ssp/b2l_hub_supply.h"
@@ -473,7 +474,8 @@ public:
 	void busRests();
 	void pmicPowerOffPrepare();
 	int hubSupply(int what, uint8_t *was, uint8_t *is);
-	int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read);
+	int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read, uint8_t speedy = 0);
+	void gpuNumbers(struct b2l_gpu_numbers *to);
 private:
 	void clusterBoost();
 	void acpmStart();
@@ -490,6 +492,7 @@ private:
 	void flushTables();
 	static void idleExpired(thread_call_param_t owner, thread_call_param_t unused);
 	bool coresUp();
+	void coresOff();
 	void recover();
 	bool resetNeeded;               /* round 144: the last reset did not work, coresUp starts with one */
 	void evictSlot(unsigned index);
@@ -644,6 +647,32 @@ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
 
 extern "C" const char *b2l_metal_plugin_name(void);
 
+/* Round 151: the accelerator iOS sees, for the GPU's numbers (B2LSensors.cpp); there for as long as the phone runs. */
+static IOAcceleratorES *gB2LAccelerator;
+extern "C" IOService *b2l_accelerator(void);
+extern "C" IOService *
+b2l_accelerator(void)
+{
+	return __atomic_load_n(&gB2LAccelerator, __ATOMIC_ACQUIRE);
+}
+
+/* The chip's sensors as the clusters' thread last read them, every two seconds, for B2LSensors.cpp: no reading of its own. */
+static int gB2LChipTemperatures[B2L_TMU_COUNT];
+static uint64_t gB2LChipTemperaturesAt;
+extern "C" bool b2l_chip_temperatures(int to[B2L_TMU_COUNT]);
+extern "C" bool
+b2l_chip_temperatures(int to[B2L_TMU_COUNT])
+{
+	const uint64_t at = __atomic_load_n(&gB2LChipTemperaturesAt, __ATOMIC_ACQUIRE);
+	uint64_t now = 0;
+
+	for (unsigned i = 0; i < B2L_TMU_COUNT; i++) {
+		to[i] = __atomic_load_n(&gB2LChipTemperatures[i], __ATOMIC_RELAXED);
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	return at != 0 && now - at < 30000000000ull;
+}
+
 static void
 b2l_metal_publish(IOService *gpu)
 {
@@ -669,6 +698,7 @@ b2l_metal_publish(IOService *gpu)
 	bool attached = nub->attach(gpu);
 	if (attached) {
 		nub->registerService();
+		__atomic_store_n(&gB2LAccelerator, nub, __ATOMIC_RELEASE);
 	}
 	b2l_diag_record("B2L METAL: IOAcceleratorES %s, MetalPluginName %s, level %d\n",
 	    attached ? "registered" : "not attached", name, level);
@@ -1768,6 +1798,12 @@ B2LMali::readTemperatures(int *temperatures)
 			answered = temperatures[i] >= 0;
 		}
 		b2l_ask_heard(&sensorAsk, answered, nowNS());
+		for (unsigned i = 0; i < B2L_TMU_COUNT && answered; i++) {
+			__atomic_store_n(&gB2LChipTemperatures[i], temperatures[i], __ATOMIC_RELAXED);
+		}
+		if (answered) {
+			__atomic_store_n(&gB2LChipTemperaturesAt, nowNS(), __ATOMIC_RELEASE);
+		}
 	}
 	for (unsigned i = 0; i < B2L_TMU_COUNT && !answered; i++) {
 		temperatures[i] = -1;
@@ -1899,6 +1935,34 @@ B2LMali::checkTemperature()
 	gpuClock(true);
 }
 
+/* Round 151: what the GPU did since the start, for B2LSensors.cpp. Under runtimeLock, but for a reader, who may be a job late. */
+static uint64_t gB2LGpuWorked[2];               /* ns of the tiler's jobs and of the fragments' */
+static uint64_t gB2LGpuOnNS, gB2LGpuOnSince;    /* with its cores on: until the last end, and since when now (0: off) */
+static uint32_t gB2LGpuRecovered;
+
+void
+B2LMali::coresOff()
+{
+	if (gB2LGpuOnSince != 0) {
+		gB2LGpuOnNS += nowNS() - gB2LGpuOnSince;
+		gB2LGpuOnSince = 0;
+	}
+	coresOn = false;
+}
+
+void
+B2LMali::gpuNumbers(struct b2l_gpu_numbers *to)
+{
+	const uint64_t since = gB2LGpuOnSince, now = nowNS();
+
+	to->tiler_ns = gB2LGpuWorked[0];
+	to->fragment_ns = gB2LGpuWorked[1];
+	to->on_ns = gB2LGpuOnNS + (since != 0 && now > since ? now - since : 0);
+	to->khz = since != 0 ? gpuRateKHz : 0;
+	to->bytes = boBytes;
+	to->recovered = gB2LGpuRecovered;
+}
+
 bool
 B2LMali::coresUp()
 {
@@ -1927,6 +1991,7 @@ B2LMali::coresUp()
 		return false;
 	}
 	coresOn = true;
+	gB2LGpuOnSince = nowNS();
 	if (!clockChecked && acpmReady) {
 		b2l_diag_record("B2L ACPM: first change, %u to %u kHz\n", gpuBaseKHz, gpuBoostKHz);
 	}
@@ -1954,10 +2019,11 @@ B2LMali::recover()
 {
 	static unsigned said;
 
+	gB2LGpuRecovered++;
 	if (b2l_mali_recover(&io, pt.tables_pa)) {
 		return;
 	}
-	coresOn = false;
+	coresOff();
 	resetNeeded = true;
 	if (said++ < 8) {
 		b2l_diag_record("B2L GPU: the reset after a fault did not work (time %u); tried again before the next job\n", said);
@@ -1974,7 +2040,7 @@ B2LMali::idleExpired(thread_call_param_t owner, thread_call_param_t unused __unu
 	if (self->coresOn && nowNS() - self->lastJobNS >= B2L_RT_IDLE_MS * 1000000ull) {
 		self->gpuClock(false);
 		b2l_mali_power_off(&self->io);
-		self->coresOn = false;
+		self->coresOff();
 	}
 	IOLockUnlock(self->runtimeLock);
 }
@@ -2013,7 +2079,7 @@ B2LMali::runtimeEnd()
 	if (coresOn) {
 		gpuClock(false);
 		b2l_mali_power_off(&io);
-		coresOn = false;
+		coresOff();
 	}
 	OSSafeReleaseNULL(runtimeTables);
 	OSSafeReleaseNULL(runtimeHeap);
@@ -3083,6 +3149,7 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	out[0] = status;
 	out[1] = ran;
 	boRunNS += ran;
+	gB2LGpuWorked[slot == B2L_MALI_SLOT_FRAGMENT] += ran;
 	boJobs++;
 	if (boJobs % B2L_JOBS_TOLD == 0) {
 		b2l_diag_record("B2L GPU BO: %llu jobs: last 5000 ran %llu ms, surface cleaning %llu ms before + %llu ms after"
@@ -3815,9 +3882,9 @@ b2l_mif_for_display(int on)
  * it (the power-off, the sensor hub's supply, the microphones', the clock), each after b2l_pmic_take().
  */
 int
-B2LMali::pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read)
+B2LMali::pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read, uint8_t speedy)
 {
-	uint32_t cmd[4] = { (uint32_t)(type & 0xf) << 8 | reg, (uint32_t)func | (uint32_t)value << 8 | (uint32_t)mask << 16, 0, 0 };
+	uint32_t cmd[4] = { (uint32_t)(speedy & 0xf) << 12 | (uint32_t)(type & 0xf) << 8 | reg, (uint32_t)func | (uint32_t)value << 8 | (uint32_t)mask << 16, 0, 0 };
 	if (!pmicReady || !b2l_acpm_call(&acpm, &acpmPmic, cmd)) {
 		return -1;
 	}
@@ -3911,6 +3978,18 @@ b2l_pmic_power_off_prepare(void)
 	}
 }
 
+extern "C" bool b2l_gpu_numbers(struct b2l_gpu_numbers *to);
+extern "C" bool
+b2l_gpu_numbers(struct b2l_gpu_numbers *to)
+{
+	B2LMali *mali = gB2LMaliPresent;
+
+	if (mali != NULL) {
+		mali->gpuNumbers(to);
+	}
+	return mali != NULL;
+}
+
 /*
  * Round 144, for the microphones (B2LMic.h): one register of the PMIC's supplies (type 1), read (func 0) or written
  * (func 1). The only one that may be written is LDO18M's, "vdd_codec_1p2", the audio codec's core, and never above the
@@ -3931,6 +4010,24 @@ b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
 	}
 	const int e = mali->pmicCall((uint8_t)func, (uint8_t)type, (uint8_t)reg, func == B2L_PMIC_FUNC_WRITE ? *v : 0, 0,
 	        func == B2L_PMIC_FUNC_READ ? v : NULL);
+	b2l_pmic_drop(true);
+	return e;
+}
+
+/*
+ * Round 151: the two PMICs' power meters (b2l_power_meter.h), for B2LSensors.cpp. Any other register is refused, on either
+ * chip. The channel is taken for one register at a time: a reading is some forty of them, and nobody waits for all.
+ */
+extern "C" int b2l_pmic_meter(void *ctx, uint8_t speedy, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read);
+extern "C" int
+b2l_pmic_meter(void *ctx __unused, uint8_t speedy, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read)
+{
+	B2LMali *mali = gB2LMaliPresent;
+
+	if (mali == NULL || !b2l_meter_may_write(speedy, reg) || (mask == 0 && read == NULL) || !b2l_pmic_take()) {
+		return -1;
+	}
+	const int e = mali->pmicCall(mask != 0 ? B2L_PMIC_FUNC_UPDATE : B2L_PMIC_FUNC_READ, B2L_PMIC_TYPE_PM, reg, value, mask, read, speedy);
 	b2l_pmic_drop(true);
 	return e;
 }

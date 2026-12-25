@@ -72,9 +72,11 @@ struct B2LMali {
 	void gpuClock(bool) {}
 	void measureClock() {}
 	bool coresUp();
+	void coresOff();
 	void recover();
 };
-''' + function("coresUp", "bool") + function("recover", "void") + r'''
+static uint64_t gB2LGpuOnNS, gB2LGpuOnSince; static uint32_t gB2LGpuRecovered;
+''' + function("coresOff", "void") + function("coresUp", "bool") + function("recover", "void") + r'''
 int main()
 {
 	B2LMali m;
@@ -84,7 +86,8 @@ int main()
 	m.recover(); assert(m.coresOn && resets == 1 && reg[B2L_MALI_SHADER_READY / 4] == 0xfff);
 	assert(m.coresUp() && resets == 1);
 	/* one that does not: off, and "not ready" is said for as long as it does not work, soon each time */
-	resets_work = false; m.recover(); assert(!m.coresOn && resets == 2);
+	resets_work = false; { const uint64_t since = gB2LGpuOnSince, on = gB2LGpuOnNS; m.recover(); assert(since && !gB2LGpuOnSince && gB2LGpuOnNS - on == clock_us * 1000 - since && gB2LGpuRecovered == 2); }
+	assert(!m.coresOn && resets == 2);
 	const uint64_t before = clock_us;
 	assert(!m.coresUp() && !m.coresOn && resets == 3 && clock_us - before < 300000);
 	resets_work = true; assert(m.coresUp() && m.coresOn && resets == 4);

@@ -6,7 +6,7 @@
  * i.e. a 5 mOhm sense resistor). Only reads are ever performed.
  *   fuel gauge (I2C 0x36): RepCap 0x05, RepSOC 0x06, Temp 0x08, VCell 0x09,
  *     Current 0x0A, AvgCurrent 0x0B, FullCapRep 0x10, TTE 0x11, Cycles 0x17,
- *     DesignCap 0x18, TTF 0x20, VEmpty 0x3A; 16-bit little endian.
+ *     DesignCap 0x18, TTF 0x20, FullCapNom 0x23, VEmpty 0x3A; 16-bit little endian.
  *   charger (I2C 0x69): CHG_INT_OK 0xB2 (CHGIN_OK bit 6, WCIN_OK bit 5),
  *     CHG_DETAILS_00 0xB3 (CHGIN_DTLS [6:5], WCIN_DTLS [4:3], 3 = valid),
  *     CHG_DETAILS_01 0xB4 (CHG_DTLS [3:0]: 0 prequal, 1 fast CC, 2 fast CV,
@@ -36,6 +36,7 @@
 #define B2L_FG_CYCLES        0x17
 #define B2L_FG_DESIGNCAP     0x18
 #define B2L_FG_TTF           0x20
+#define B2L_FG_FULLCAPNOM    0x23
 #define B2L_FG_VEMPTY        0x3A
 #define B2L_CHG_INT_OK       0xB2
 #define B2L_CHG_DETAILS_00   0xB3
@@ -106,7 +107,7 @@ b2l_chg_socket(const uint8_t c[3])
 }
 
 struct b2l_battery_raw {
-    uint16_t repcap, repsoc, vcell, fullcaprep, designcap, cycles, tte, ttf;
+    uint16_t repcap, repsoc, vcell, fullcaprep, fullcapnom, designcap, cycles, tte, ttf;
     int16_t current, avgcurrent, temp;
     bool charger_ok;                   /* charger registers were read */
     uint8_t int_ok, details00, details01;
@@ -118,6 +119,8 @@ struct b2l_battery_state {
     unsigned millivolts;
     int milliamps, avg_milliamps;      /* positive: charging */
     unsigned remaining_mah, full_mah, design_mah, cycles;
+    unsigned nominal_mah;              /* what the cell can hold when full, b2l_fg_nominal()'s word */
+    bool nominal_known;                /* the gauge's own nominal capacity, not the stand-in for it */
     bool temp_valid;
     int temp_centi_c;
     bool external, charging, full;
@@ -148,6 +151,21 @@ b2l_fg_mah(uint16_t raw)
     return (unsigned)(((uint32_t)raw * B2L_FG_RESISTOR) / 2u);
 }
 
+/*
+ * Round 151. What the cell can still hold (the health iOS shows is this over the design capacity). The gauge has two
+ * numbers: FullCapRep (0x10) is what it reckons it can give at the load of the moment, and moved between 1700 and 2450 mAh
+ * within a day here; FullCapNom (0x23) is the cell's nominal capacity as learned over its life, and is the one Samsung's own
+ * battery health is made of (this phone's: 2254 of 3300 mAh, 68%, read from the stock kernel on 25/12/2026). Like Samsung's
+ * driver, a nominal capacity of more than eleven tenths of the design's is not believed, nor one under a quarter of it: the
+ * reported one stands in then, as it did before.
+ */
+static inline unsigned
+b2l_fg_nominal(uint16_t nominal, uint16_t reported, uint16_t design, bool *known)
+{
+    *known = nominal != 0 && design != 0 && (uint32_t)nominal * 10u <= (uint32_t)design * 11u && (uint32_t)nominal * 4u >= design;
+    return b2l_fg_mah(*known ? nominal : reported);
+}
+
 static inline void
 b2l_battery_decode(const struct b2l_battery_raw *r, struct b2l_battery_state *s)
 {
@@ -162,6 +180,7 @@ b2l_battery_decode(const struct b2l_battery_raw *r, struct b2l_battery_state *s)
     s->remaining_mah = b2l_fg_mah(r->repcap);
     s->full_mah = b2l_fg_mah(r->fullcaprep);
     s->design_mah = b2l_fg_mah(r->designcap);
+    s->nominal_mah = b2l_fg_nominal(r->fullcapnom, r->fullcaprep, r->designcap, &s->nominal_known);
     s->cycles = r->cycles / 100u;                      /* 1% of a cycle per LSB */
     s->temp_centi_c = (int)(((int32_t)r->temp * 100) / 256);
     s->temp_valid = s->temp_centi_c > -2000 && s->temp_centi_c < 8000;

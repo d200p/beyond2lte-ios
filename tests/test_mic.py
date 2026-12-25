@@ -64,12 +64,16 @@ static int b2l_acpm_call(const struct b2l_acpm_io *, struct b2l_acpm_channel *, 
  if (meanwhile) { void (*m)() = meanwhile; meanwhile = NULL; m(); }
  cmd[1] = 0xabu << 8; return answers;
 }
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#include "b2l_power_meter.h"
 @@NAMES@@
 @@SUPPLY@@
 @@CLOCK@@
 struct B2LMali {
  bool pmicReady = true; struct b2l_acpm_io acpm; struct b2l_acpm_channel acpmPmic;
- int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read);
+ int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read, uint8_t speedy = 0);
  void pmicPowerOffPrepare();
  int hubSupply(int apply, uint8_t *was, uint8_t *is);
 };
@@ -117,6 +121,12 @@ int main() {
  { meanwhile = second; const unsigned n = calls; assert(b2l_pmic_clock_set(1798064642) == 3 && calls == n + 1 && last[0] == 0x200); }
  { answers = false; assert(b2l_pmic_clock_set(1798064642) == 2); answers = true; }
  waited = 0; assert(b2l_pmic_rw(1, 0x57, 0, &v) == 0 && !waited);
+ /* round 151: the meters, on either chip, and nothing beside them; the turn is given back after each */
+ { uint8_t m = 0; const unsigned n = calls;
+  assert(b2l_pmic_meter(NULL, 1, 0x4b, 0x86, 0xbf, NULL) == 0 && last[0] == 0x114b && last[1] == (2u | 0x86u << 8 | 0xbfu << 16));
+  assert(b2l_pmic_meter(NULL, 0, 0xc2, 0, 0, &m) == 0 && last[0] == 0x01c2 && last[1] == 0 && m == 0xab);
+  assert(b2l_pmic_meter(NULL, 0, 0x57, 0, 0, &m) == -1 && b2l_pmic_meter(NULL, 0, 0x4b, 1, 0xff, NULL) == -1 && b2l_pmic_meter(NULL, 1, 0xc1, 1, 0xff, NULL) == -1 &&
+   b2l_pmic_meter(NULL, 2, 0x4b, 1, 0xff, NULL) == -1 && b2l_pmic_meter(NULL, 1, 0x4c, 0, 0, NULL) == -1 && calls == n + 2 && !b2l_pmic_busy); }
  one.pmicReady = false; assert(b2l_pmic_rw(1, 0x57, 0, &v) == -1);
  puts("PASS"); return 0;
 }

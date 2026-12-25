@@ -98,6 +98,7 @@ python3 tests/test_platform_uuid.py
 python3 tests/test_battery_model.py
 python3 tests/test_blocks_off.py
 python3 tests/test_dark.py
+python3 tests/test_sensors.py
 python3 tests/test_cores.py
 python3 tests/test_thermistor.py
 python3 tests/test_gpu_bench.py

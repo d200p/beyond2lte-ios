@@ -65,6 +65,12 @@ int main(void){
    assert(x.external==y.external&&x.charging==y.charging&&x.full==y.full);}
   const uint8_t none[3]={0x9f,0x80,0x78},in[3]={0xdf,0xe0,0x71};assert(b2l_chg_seen(none)!=b2l_chg_seen(in));assert(!b2l_chg_socket(none)&&b2l_chg_socket(in));  /* boot 157's bytes without a cable; with one */
  }
+ /* Round 151: the capacity that is the cell's, the gauge's nominal one; what is out of all measure is not believed. */
+ {struct b2l_battery_raw q=r;q.designcap=3273;q.fullcaprep=2100;q.fullcapnom=2254;struct b2l_battery_state x=run(q);
+  assert(x.nominal_known&&x.nominal_mah==2254&&x.full_mah==2100);
+  q.fullcapnom=3600;x=run(q);assert(x.nominal_known&&x.nominal_mah==3600);
+  const uint16_t bad[]={0,3601,0xffff,818,1};for(unsigned i=0;i<5;i++){q.fullcapnom=bad[i];x=run(q);assert(!x.nominal_known&&x.nominal_mah==2100);}
+  q.fullcapnom=819;x=run(q);assert(x.nominal_known);q.designcap=0;x=run(q);assert(!x.nominal_known&&x.nominal_mah==2100);}
  /* Clamps and plausibility. */
  r.repsoc=0x64FF;s=run(r);assert(s.percent==100&&s.valid);
  r.repsoc=0x6600;s=run(r);assert(!s.valid);
