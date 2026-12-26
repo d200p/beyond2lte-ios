@@ -21,8 +21,8 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-25**, kernel build 150 on the phone.
-What is said to work was seen by the owner on this S10. What build 150 brings is
+**State on 2026-12-26**, kernel build 150 on the phone.
+What is said to work was seen by the owner on this S10. What build 151 brings is
 tested on a computer only, and is listed on its own below.
 
 | | State | Limits |
@@ -39,6 +39,14 @@ tested on a computer only, and is listed on its own below.
 | CarPlay, wireless | Works and is fluid with the car it was tried in (build 144). See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | Tried with one car; that it connects by itself is not confirmed. |
 | Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147. In build 148 the wide camera's had a zigzag over them, and one asked for just before another lens was chosen was lost: build 149 is about both. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
+
+**In build 151, tested on a computer only:**
+
+| | What is new |
+| --- | --- |
+| Web pages | WebKit has its JIT again: iOS counts on processors that see freshly written code by themselves, these do not, and the kernel now makes it ready. Pages have more room for their pictures. See [the arm64e runtime](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/arm64e-runtime.md). |
+| Storage | A file saved over itself no longer costs a whole transaction of the file system, which was most of what programs asked for. See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
+| Battery | iOS's diary of power no longer takes a change of clock for 27 years, and does not write an archive for each of their days. See [the clock](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/rtc-bringup.md). |
 
 **In build 150, on the phone, not all of it tried by its owner yet:**
 
