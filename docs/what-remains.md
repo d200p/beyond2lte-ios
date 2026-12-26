@@ -127,3 +127,17 @@ was refused, Weather has no grey rectangles.
 - **backboardd's pictures of the whole screen**: 28 after some twenty-five applications, 332 MB, held by backboardd alone and by nobody
   else. They are its own, and it marks them as "take it when you need it": the kernel would have to do that.
 - **The step counter** is registered and the hub answers it. Somebody has to walk.
+
+### The corners of an app for a second after it opens (round 161)
+
+An application's window is cut with the display's own corners while it grows (30 points here, from `DeviceCornerRadius`), but SpringBoard tells
+the application a radius from a table of its own by the kind of display, 55 for one of 393 by 852 points, and the application cuts its own
+picture with it until it is told that nothing moves any more: the window is there, square, and what it shows has the round corners of
+an iPhone for a tenth of a second or more. In SpringBoard now no window is rounder than the glass (`userspace/b2l-kbd.c`,
+`-[BSCornerRadiusConfiguration sbh_initWithCornerMetrics:]`, `tests/test_window_corners.py`). `b2l_sb_corner=0`.
+
+### Tips' empty squares are a film the hardware is not asked for yet
+
+The film Tips shows is H.264 with more than eight bits a sample (profile 122, 2880 by 720). The phone's video block is told of eight bits only,
+and Apple's decoder in software answers `codecBadDataErr` for each of the 300 pictures; an iPhone plays it in its block. The same
+is true of HDR films and of ten-bit HEVC. The S10's block can do ten bits: a piece of work of its own.

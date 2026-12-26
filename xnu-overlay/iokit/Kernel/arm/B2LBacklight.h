@@ -34,6 +34,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include "b2l_backlight_model.h"
+extern "C" void thread_set_thread_name(thread_t, const char *);
 
 class AppleARMBacklight : public IOService {
 	OSDeclareDefaultStructors(AppleARMBacklight);
@@ -348,6 +349,7 @@ AppleCLCD::brightnessStart(void)
 		thread_t thread;
 		retain();
 		if (fBrightLock != NULL && kernel_thread_start(&AppleCLCD::brightnessMain, this, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "b2l brightness");
 			thread_deallocate(thread);
 		} else {
 			release();

@@ -97,17 +97,19 @@
 #include <pexpert/pexpert.h>    /* S10 port: boot-arg b2l_apfs_commit_ms */
 #ifdef KERNEL
 #include <arm64/b2l_diag.h>     /* b2l_miss(): what is asked for and not done here */
+extern void thread_set_thread_name(thread_t, const char *);
 #endif
 
 #define APFS_RW_HASH            4096u           /* chains of the node table, a power of two */
 /*
  * A transaction with changes is committed once this old.
  * S10 port: five seconds, where this was one, and boot-arg b2l_apfs_commit_ms says another age.  Every commit first
- * looks at every file the kernel holds for pages to write out; this is a phone's own flash, for which Apple's waits
- * up to ten.  What a program says must not be lost it says with fsync(2), and that does not wait for the age.
+ * writes out the pages of every file that has some; this is a phone's own flash, for which Apple's waits up to ten.  What a program says must not be lost it says with fsync(2), and that does not wait for the age.
  */
 static uint32_t apfs_rw_commit_age_ms = 5000;
 static uint32_t apfs_rw_spare = 1;      /* round 157: no commit for a file that needs none (rw_commit_for) */
+static uint32_t apfs_rw_marks = 1;      /* round 161: only the files that may have pages to write are asked for them (rw_push_all) */
+#define APFS_RW_WALK_SECS       300             /* ...and all of them this often, should one have been missed */
 #define APFS_RW_COMMIT_AGE_MS   ((uint64_t)apfs_rw_commit_age_ms)
 #define APFS_RW_IDLE_SECS       10              /* the committer's sleep with nothing to commit */
 #define APFS_RW_KEEP_BLOCKS     16384           /* metadata blocks kept in memory between transactions (64 MB) */
@@ -139,6 +141,10 @@ struct apfs_rwmount {
 	lck_mtx_t            rm_clock;          /* the writer's table of blocks (apfs_w's cache_lock) */
 	lck_mtx_t            rm_wake;           /* the committer's sleep */
 	lck_spin_t           rm_map_spin;       /* the nodes' n_map */
+	lck_spin_t           rm_mark_spin;      /* the files that may have pages to write (round 161): the list and the nodes' part of it */
+	struct apfs_rwnode  *rm_marked, **rm_marked_end;
+	uint64_t             rm_mark_order;     /* of the last one that came into it */
+	uint32_t             rm_nmarked;
 	struct apfs_dev      rm_dev;
 	struct apfs_w        rm_w;
 	struct apfs_wvol     rm_v;
@@ -169,6 +175,9 @@ struct apfs_rwmount {
 	uint64_t             rm_t_lock, rm_n_lock, rm_t_strategy, rm_n_strategy, rm_t_slock, rm_n_slock;
 	uint64_t             rm_t_unpack, rm_n_unpack;  /* pieces of compressed files unpacked (S10 port) */
 	uint32_t             rm_n_bad_pieces;
+	/* every file's pages to the device (round 161): how often, from the list and from all there are; and what the list had missed */
+	uint64_t             rm_t_all, rm_n_all, rm_n_asked, rm_t_walk, rm_n_walk, rm_walk_at, rm_walk_ops;
+	uint32_t             rm_missed;
 	/* how long the lock is held, by where it was taken (under the lock) */
 #define HOLD_SITES 24
 	struct {
@@ -216,6 +225,11 @@ struct apfs_rwnode {
 	lck_rw_t             n_size;            /* the file's length (S10 port: see the top) */
 	/* blocks promised to write(2) and not known to be on the device yet; of them, those of the writes going on now */
 	uint64_t             n_promised, n_writing;
+	/* under rm_mark_spin (round 161): in the list since, how often it was put there, and written through a mapping */
+	struct apfs_rwnode  *n_mark_next;
+	uint64_t             n_mark_order;
+	uint32_t             n_marks;
+	bool                 n_marked, n_mapped;
 	struct rw_packed    *n_packed;          /* kept compressed (S10 port: below); looked into under the mount's lock */
 };
 #define N_CREATING      0x1
@@ -476,7 +490,7 @@ rw_changed(struct apfs_rwmount *rm, struct apfs_rwnode *node, int error, const c
 
 static int rw_commit(struct apfs_rwmount *rm, bool push);
 static int rw_commit_for(struct apfs_rwmount *rm, bool push, const struct apfs_rwnode *node);
-static int rw_push_cb(vnode_t vp, void *arg);
+static void rw_push_all(struct apfs_rwmount *rm, bool every);
 
 /* Fewer than RESERVE blocks free, with BLOCKS of new data besides (and, for those, what write(2) was promised)? */
 static bool
@@ -595,7 +609,7 @@ rw_commit_for(struct apfs_rwmount *rm, bool push, const struct apfs_rwnode *node
 	int error;
 
 	if (push) {
-		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
+		rw_push_all(rm, false);
 	}
 	lck_mtx_lock(&rm->rm_cmtx);
 	rw_lock(rm);
@@ -681,34 +695,177 @@ rw_unpromise(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t blocks)
 	rm->rm_promised -= MIN(blocks, rm->rm_promised);
 }
 
-/* Every file's dirty pages to the device: what the extents committed next say is there, is (no lock held) */
+/*
+ * Round 161: the files that may have pages to write.
+ *
+ * A commit, and sync(2), first want every page a program changed on the device, and asked for them of every file the kernel
+ * holds: tens of thousands, nearly all of them only read, each looked through page by page, every five seconds while
+ * anything is written. At rest that was launchd's sync(2): 0.8 s of a processor in 30, on both volumes.
+ *
+ * Pages become dirty in two ways only: write(2) and what comes through it (apfs_rw_write), and a shared mapping that may be
+ * written (apfs_rw_mmap: XNU tells the protection the mapping can ever have, not the one it has, so mprotect(2) later
+ * changes nothing). Such a file is put in the mount's list, and leaves it once all of it was written and it has not been
+ * put there again meanwhile (n_marks); one that is mapped stays until the last mapping is gone. The page a page-out could not
+ * write is dirty still, and its file never left. What the list had missed is looked for in all of them now and then
+ * (APFS_RW_WALK_SECS), and before the phone goes off, and counted.
+ *
+ * MAPPED: 1 it is from now on, -1 no longer, 0 as it was. Under a spin lock: nothing here may wait.
+ */
+static void
+rw_mark(struct apfs_rwmount *rm, struct apfs_rwnode *node, int mapped)
+{
+	lck_spin_lock(&rm->rm_mark_spin);
+	node->n_marks++;
+	if (mapped != 0) {
+		node->n_mapped = mapped > 0;
+	}
+	if (!node->n_marked) {
+		node->n_marked = true;
+		node->n_mark_order = ++rm->rm_mark_order;       /* (at the end: the list is in this order) */
+		node->n_mark_next = NULL;
+		*rm->rm_marked_end = node;
+		rm->rm_marked_end = &node->n_mark_next;
+		rm->rm_nmarked++;
+	}
+	lck_spin_unlock(&rm->rm_mark_spin);
+}
+
+/* Out of the list (rm_mark_spin held) */
+static void
+rw_unmark(struct apfs_rwmount *rm, struct apfs_rwnode *node)
+{
+	struct apfs_rwnode **link = &rm->rm_marked;
+
+	if (!node->n_marked) {
+		return;
+	}
+	while (*link != node) {
+		link = &(*link)->n_mark_next;
+	}
+	*link = node->n_mark_next;
+	if (rm->rm_marked_end == &node->n_mark_next) {
+		rm->rm_marked_end = link;
+	}
+	node->n_marked = false;
+	rm->rm_nmarked--;
+}
+
+/* VP's dirty pages to the device; true: it has none any more, as far as is known (no lock held) */
+static bool
+rw_push_file(vnode_t vp)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	const bool wrote = node->n_written;
+	uint64_t kept = 0;
+	int error;
+
+	/* (S10 port: the swap file has no pages of its own: what is in it goes there straight from the compressor) */
+	if (!vnode_isreg(vp) || ubc_getsize(vp) == 0 || vnode_isswap(vp)) {
+		return true;
+	}
+	node->n_written = false;
+	/* (S10 port: what the writes that have ended were promised has its blocks once all of it is out) */
+	if (node->n_promised != 0) {
+		rw_lock(rm);
+		kept = node->n_promised - MIN(node->n_writing, node->n_promised);
+		rw_unlock(rm);
+	}
+	if ((error = ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC)) == 0 && kept != 0) {
+		rw_lock(rm);
+		rw_unpromise(rm, node, kept);
+		rw_unlock(rm);
+	}
+	if (wrote || node->n_written) {
+		rm->rm_written = true;
+	}
+	return error == 0 && !node->n_late;
+}
+
 static int
 rw_push_cb(vnode_t vp, __unused void *arg)
 {
-	/* (S10 port: the swap file has no pages of its own: what is in it goes there straight from the compressor) */
-	if (vnode_isreg(vp) && ubc_getsize(vp) != 0 && !vnode_isswap(vp)) {
-		struct apfs_rwnode *node = NODE(vp);
-		struct apfs_rwmount *rm = node->n_mount;
-		const bool wrote = node->n_written;
-		uint64_t kept = 0;
+	struct apfs_rwnode *node = NODE(vp);
+	const bool listed = node->n_marked;
+	const uint32_t marks = node->n_marks;
 
-		node->n_written = false;
-		/* (S10 port: what the writes that have ended were promised has its blocks once all of it is out) */
-		if (node->n_promised != 0) {
-			rw_lock(rm);
-			kept = node->n_promised - MIN(node->n_writing, node->n_promised);
-			rw_unlock(rm);
-		}
-		if (ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC) == 0 && kept != 0) {
-			rw_lock(rm);
-			rw_unpromise(rm, node, kept);
-			rw_unlock(rm);
-		}
-		if (wrote || node->n_written) {
-			rm->rm_written = true;
-		}
+	(void)rw_push_file(vp);
+	/* (a page went out of a file that was not in the list, nor came into it meanwhile) */
+	if (apfs_rw_marks != 0 && !listed && node->n_written && node->n_marks == marks && os_atomic_inc(&node->n_mount->rm_missed, relaxed) <= 8) {
+		printf("apfs-rw: volume %d: inode %llu had pages to write and was not in the list\n", node->n_mount->rm_volume,
+		    (unsigned long long)node->n_id);
 	}
 	return VNODE_RETURNED;
+}
+
+/*
+ * The files in the list; those that come into it from now on are left for the next time. A node in the list has its vnode
+ * (its reclaim takes it out first), and the hold is what keeps that one's memory until its iocount is ours.
+ */
+static void
+rw_push_marked(struct apfs_rwmount *rm)
+{
+	uint64_t until, done = 0;
+
+	lck_spin_lock(&rm->rm_mark_spin);
+	until = rm->rm_mark_order;
+	for (;;) {
+		struct apfs_rwnode *node = rm->rm_marked;
+		uint32_t marks, vid;
+		vnode_t vp;
+		bool got;
+
+		while (node != NULL && node->n_mark_order <= done) {
+			node = node->n_mark_next;
+		}
+		if (node == NULL || node->n_mark_order > until) {
+			break;
+		}
+		done = node->n_mark_order;
+		marks = node->n_marks;
+		vp = node->n_vp;
+		vid = node->n_vid;
+		vnode_hold(vp);
+		lck_spin_unlock(&rm->rm_mark_spin);
+		got = vnode_getwithvid(vp, vid) == 0;           /* (else on its way out: that writes its pages too) */
+		(void)vnode_drop(vp);
+		if (got) {
+			const bool clean = rw_push_file(vp);
+
+			lck_spin_lock(&rm->rm_mark_spin);
+			if (clean && node->n_marks == marks && !node->n_mapped) {
+				rw_unmark(rm, node);
+			}
+			lck_spin_unlock(&rm->rm_mark_spin);
+			os_atomic_inc(&rm->rm_n_asked, relaxed);
+			(void)vnode_put(vp);
+		}
+		lck_spin_lock(&rm->rm_mark_spin);
+	}
+	lck_spin_unlock(&rm->rm_mark_spin);
+}
+
+/* Every file's dirty pages to the device: what the extents committed next say is there, is (no lock held) */
+static void
+rw_push_all(struct apfs_rwmount *rm, bool every)
+{
+	uint64_t t0 = mach_absolute_time();
+
+	if (apfs_rw_marks != 0) {
+		rw_push_marked(rm);
+		rm->rm_t_all += rw_us(t0);
+		rm->rm_n_all++;
+		/* (nothing was changed since the last look at all of them: there is nothing to miss) */
+		if (!every && (rm->rm_ops == rm->rm_walk_ops || rw_us(rm->rm_walk_at) < APFS_RW_WALK_SECS * USEC_PER_SEC)) {
+			return;
+		}
+		t0 = mach_absolute_time();
+	}
+	rm->rm_walk_at = t0;
+	rm->rm_walk_ops = rm->rm_ops;
+	(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
+	rm->rm_t_walk += rw_us(t0);
+	rm->rm_n_walk++;
 }
 
 /*
@@ -2571,6 +2728,7 @@ again:
 			error = cluster_write(vp, uio, size, MAX(size, end), size, (off_t)0, lflag);
 		}
 		rm->rm_t_cwrite += rw_us(t0);
+		rw_mark(rm, node, 0);   /* (now that the pages are, and before the length says so; whatever became of the rest) */
 	}
 	end = uio_offset(uio);
 	if (end > size) {
@@ -2854,13 +3012,24 @@ apfs_rw_fsync(struct vnop_fsync_args *ap)
 static int
 apfs_rw_mmap(struct vnop_mmap_args *ap)
 {
+	struct apfs_rwnode *node = NODE(ap->a_vp);
+
+	if (!vnode_isreg(ap->a_vp) || !(ap->a_fflags & PROT_WRITE)) {
+		return 0;
+	}
+	rw_mark(node->n_mount, node, 1);        /* (first: it is mapped whatever is answered here) */
 	/* (S10 port: pages that may be written through the mapping are a plain file's) */
-	return vnode_isreg(ap->a_vp) && (ap->a_fflags & PROT_WRITE) ? rw_plain(ap->a_vp) : 0;
+	return rw_plain(ap->a_vp);
 }
 
 static int
-apfs_rw_mnomap(__unused struct vnop_mnomap_args *ap)
+apfs_rw_mnomap(struct vnop_mnomap_args *ap)
 {
+	struct apfs_rwnode *node = NODE(ap->a_vp);
+
+	if (node->n_mapped) {
+		rw_mark(node->n_mount, node, -1);       /* (the last mapping: what was written through it goes out once more) */
+	}
 	return 0;
 }
 
@@ -3291,6 +3460,9 @@ apfs_rw_reclaim(struct vnop_reclaim_args *ap)
 		rw_unpromise(rm, node, node->n_promised);
 		rw_unlock(rm);
 	}
+	lck_spin_lock(&rm->rm_mark_spin);
+	rw_unmark(rm, node);
+	lck_spin_unlock(&rm->rm_mark_spin);
 	lck_mtx_lock(&rm->rm_nlock);
 	node->n_vp = NULLVP;
 	node->n_vid = 0;
@@ -3707,6 +3879,7 @@ rw_free(struct apfs_rwmount *rm)
 	lck_mtx_destroy(&rm->rm_clock, &apfs_rw_grp);
 	lck_mtx_destroy(&rm->rm_wake, &apfs_rw_grp);
 	lck_spin_destroy(&rm->rm_map_spin, &apfs_rw_grp);
+	lck_spin_destroy(&rm->rm_mark_spin, &apfs_rw_grp);
 	kfree_type(struct apfs_rwmount, rm);
 }
 
@@ -3728,6 +3901,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 		apfs_rw_commit_age_ms = age;
 	}
 	(void)PE_parse_boot_argn("b2l_apfs_spare", &apfs_rw_spare, sizeof(apfs_rw_spare));
+	(void)PE_parse_boot_argn("b2l_apfs_marks", &apfs_rw_marks, sizeof(apfs_rw_marks));
 	if ((error = VNOP_OPEN(devvp, FREAD | FWRITE, ctx)) != 0) {
 		vnode_put(devvp);
 		return error;
@@ -3745,6 +3919,9 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	lck_mtx_init(&rm->rm_clock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_wake, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_spin_init(&rm->rm_map_spin, &apfs_rw_grp, LCK_ATTR_NULL);
+	lck_spin_init(&rm->rm_mark_spin, &apfs_rw_grp, LCK_ATTR_NULL);
+	rm->rm_marked_end = &rm->rm_marked;
+	rm->rm_walk_at = mach_absolute_time();
 	rm->rm_mp = mp;
 	rm->rm_devvp = devvp;
 	rm->rm_devblock = devblock;
@@ -3830,6 +4007,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 
 		rm->rm_committer_on = true;
 		if (kernel_thread_start(rw_committer, rm, &th) == KERN_SUCCESS) {
+			thread_set_thread_name(th, "b2l apfs commit");
 			thread_deallocate(th);
 		} else {
 			rm->rm_committer_on = false;
@@ -3916,7 +4094,8 @@ apfs_rw_sync_all(void)
 		if (!any) {
 			return;
 		}
-		if (rw_commit(rm, true) != 0) {
+		rw_push_all(rm, true);          /* (the phone goes off: of every file, whatever the list says) */
+		if (rw_commit(rm, false) != 0) {
 			return;
 		}
 	}
@@ -4050,6 +4229,9 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		    rm->rm_n_map, rm->rm_t_wmeta, rm->rm_n_wmeta, rm->rm_t_cwrite, rm->rm_t_push, rm->rm_n_push, rm->rm_t_lock,
 		    rm->rm_n_lock, rm->rm_t_slock, rm->rm_n_slock, rm->rm_t_strategy, rm->rm_n_strategy, rm->rm_t_unpack,
 		    rm->rm_n_unpack, rm->rm_n_bad_pieces);
+		used += (size_t)snprintf(buf + used, 8192 - used, "  pages of the files that may have some %llu/%llu (%llu files asked, %u in the list now), "
+		    "of all files %llu/%llu, missed by the list %u\n", rm->rm_t_all, rm->rm_n_all, rm->rm_n_asked, rm->rm_nmarked, rm->rm_t_walk,
+		    rm->rm_n_walk, rm->rm_missed);
 		used += (size_t)snprintf(buf + used, 8192 - used, "  the lock held (us: count, all, longest):");
 		for (int i = 0; i < HOLD_SITES && rm->rm_hold[i].name != NULL && used < 7800; i++) {
 			used += (size_t)snprintf(buf + used, 8192 - used, " %s %llu/%llu/%llu;", rm->rm_hold[i].name,
@@ -4063,5 +4245,5 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 	return error;
 }
 
-SYSCTL_PROC(_kern, OID_AUTO, apfs_rw, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, apfs_rw_sysctl, "A",
+SYSCTL_PROC(_kern, OID_AUTO, apfs_rw, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, apfs_rw_sysctl, "A",
     "the read-write APFS volumes: transactions, commits, space");

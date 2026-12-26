@@ -42,6 +42,7 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <arm64/b2l_acpm_layout.h>
+extern void thread_set_thread_name(thread_t, const char *);
 
 extern unsigned int real_ncpus;
 extern kern_return_t processor_info(processor_t, processor_flavor_t, host_t *, processor_info_t, mach_msg_type_number_t *);
@@ -539,7 +540,7 @@ b2l_acpm_dvfs_start(void)
         printf("B2L DVFS: disabled; clocks stay as S-Boot left them\n");
         return;
     }
-    if (kernel_thread_start(dvfs_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    if (kernel_thread_start(dvfs_thread, NULL, &thread) == KERN_SUCCESS) { thread_set_thread_name(thread, "b2l dvfs"); thread_deallocate(thread); }
 }
 
 /* For the LIVE reporter: last temperatures and requested clocks. */

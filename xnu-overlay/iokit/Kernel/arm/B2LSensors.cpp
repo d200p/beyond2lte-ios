@@ -30,6 +30,7 @@
 #include "b2l_acpm.h"
 #include "b2l_power_meter.h"
 #include "b2l_heat.h"
+extern "C" void thread_set_thread_name(thread_t, const char *);
 
 extern "C" int b2l_fb_display_is_off(void);
 extern "C" bool b2l_battery_thermistors(int centi[3], bool known[3]);           /* B2LBattery.cpp */
@@ -126,6 +127,16 @@ AppleSMCSensorDispatcherUserClient::externalMethod(uint32_t selector, IOExternal
 #define B2L_REPORT_OFF          IOREPORT_MAKEID('O', 'F', 'F', ' ', ' ', ' ', ' ', ' ')
 #define B2L_REPORT_ON           IOREPORT_MAKEID('P', '1', ' ', ' ', ' ', ' ', ' ', ' ')
 
+/* The last reading of each chip, in mW, for the measures in the dark (b2l_dark.h): all that is followed, and the disk's supply. */
+static uint32_t gB2LPowerWhole[B2L_METER_CHIPS], gB2LPowerDisk;
+extern "C" uint32_t b2l_power_now(uint32_t *disk);
+extern "C" uint32_t
+b2l_power_now(uint32_t *disk)
+{
+	*disk = __atomic_load_n(&gB2LPowerDisk, __ATOMIC_RELAXED);
+	return __atomic_load_n(&gB2LPowerWhole[B2L_METER_MAIN], __ATOMIC_RELAXED) + __atomic_load_n(&gB2LPowerWhole[B2L_METER_SUB], __ATOMIC_RELAXED);
+}
+
 class B2LSensors : public IOService {
 	OSDeclareDefaultStructors(B2LSensors);
 	struct b2l_meter_sum sum;
@@ -193,6 +204,7 @@ B2LSensors::start(IOService *provider)
 		release();
 		return false;
 	}
+	thread_set_thread_name(thread, "b2l meters");
 	thread_deallocate(thread);
 	registerService();
 	b2l_diag_record("B2L HEAT: iOS is %s; the power meters are %s\n", heatMode == 0 ? "not told the heat (b2l_heat=0)" :
@@ -350,6 +362,14 @@ B2LSensors::measure(uint64_t now, bool dark, bool all)
 				continue;
 			}
 			meterLost = 0;
+			uint32_t whole = 0;
+			for (unsigned i = 0; i < rails; i++) {
+				whole += uw[i];
+			}
+			__atomic_store_n(&gB2LPowerWhole[c], whole / 1000, __ATOMIC_RELAXED);
+			if (c == B2L_METER_MAIN) {
+				__atomic_store_n(&gB2LPowerDisk, uw[B2L_METER_DISK] / 1000, __ATOMIC_RELAXED);
+			}
 			if (readAt[c] != 0) {
 				IOLockLock(reportLock);
 				b2l_meter_add(&sum, c, rails, uw, (uint32_t)(now - readAt[c]));

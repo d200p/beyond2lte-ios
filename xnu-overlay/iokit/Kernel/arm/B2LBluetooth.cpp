@@ -61,6 +61,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLocks.h>
 #include <libkern/c++/OSData.h>
+extern "C" void thread_set_thread_name(thread_t, const char *);
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);     /* bsd/dev/b2l_shub.c */
@@ -268,6 +269,7 @@ B2LBluetooth::start(IOService *provider)
 	thread_t th;
 	retain();
 	if (kernel_thread_start(&B2LBluetooth::btThread, this, &th) == KERN_SUCCESS) {
+		thread_set_thread_name(th, "b2l bluetooth");
 		thread_deallocate(th);
 	} else {
 		release();

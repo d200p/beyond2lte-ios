@@ -242,6 +242,10 @@ int main(void) {
  /* a try that hung, then a codec that does not answer: that one stays counted. Done stays done, whatever fails later. */
  boot_as('S'); wrong.codec_gone = true; three_times("does not answer", true);
  boot_as('D'); wrong.codec_gone = true; listens(); pass(6000000); assert(b2l_mic.dead && written == 0 && letter == 'D');
+ /* a codec that hears the slow clock only: found so once, and spoken to slowly from then on */
+ boot_as('D'); wrong.slow_only = true; listens(); pass(3000000);
+ assert(b2l_mic_slow && said("slowly from now on") == 1 && hear(512) && ons == 1 && !deaf && !b2l_mic.fails);
+ boot_as('D'); listens(); pass(300000); assert(!b2l_mic_slow && hear(512));
  boot_as('T'); listens(); pass(3000000);
  assert(written == 0 && touches == 0 && pmic_calls == 0 && b2l_mic.dead && said("TWO TRIES NEVER ENDED") == 1 && !hear(512));
  b2l_mic_close(0); assert(b2l_mic_open(0) == ENXIO);

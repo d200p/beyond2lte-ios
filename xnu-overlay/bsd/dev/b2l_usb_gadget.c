@@ -1002,6 +1002,35 @@ say_link(const char *when)
 	    pep[PEP_OUT].active, acm.config, acm.lines, n_resets, n_setups, resets_no_setup, resets_no_config, n_restarts);
 }
 
+/* A value too long for one line of the log (kern.apfs_rw's counts): by its own lines, a long one in pieces. */
+#define CONSOLE_LONG            8192u
+static void
+console_sysctl_long(const char *name)
+{
+	size_t len = CONSOLE_LONG - 1;
+	char *text = kalloc_data(CONSOLE_LONG, Z_WAITOK | Z_ZERO);
+	int error = text == NULL ? ENOMEM : kernel_sysctlbyname(name, text, &len, NULL, 0);
+
+	if (error != 0) {
+		say("sysctl %s: error %d\n", name, error);
+	}
+	for (char *at = text; error == 0 && *at != 0;) {
+		char piece[181];
+		size_t n = 0;
+
+		while (n < sizeof(piece) - 1 && at[n] != 0 && at[n] != '\n') {
+			piece[n] = at[n];
+			n++;
+		}
+		piece[n] = 0;
+		say("%s\n", piece);
+		at += n + (at[n] == '\n');
+	}
+	if (text != NULL) {
+		kfree_data(text, CONSOLE_LONG);
+	}
+}
+
 /* sysctl NAME: an integer's or a string's value, read only. The kernel may reach only those marked CTLFLAG_KERN. */
 static void
 console_sysctl(const char *name)
@@ -1012,6 +1041,10 @@ console_sysctl(const char *name)
 
 	memset(&v, 0, sizeof(v));
 	int error = kernel_sysctlbyname(name, &v, &len, NULL, 0);
+	if (error == ENOMEM) {
+		console_sysctl_long(name);
+		return;
+	}
 	if (error != 0) {
 		say("sysctl %s: error %d%s\n", name, error, error == EPERM ? " (not one the kernel may read)" : "");
 		return;

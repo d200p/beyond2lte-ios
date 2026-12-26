@@ -226,3 +226,47 @@ manager thermalmonitord publishes the notification's state; for this model it do
 backboardd's library says it now (`userspace/b2l-aging.c`): 2, "not slowed down", which is so, because nothing here lowers a frequency for the battery's
 age. To read: `battery's age: the phone is not slowed down because of it: said to iOS`. Settings should then say 70 % and, below 80, that the
 battery wants service. Not seen on the phone yet.
+
+## Round 161: the disk's supply drew 460 mW all night, and why none of the seven measures had ever run
+
+Written and tested on the computer; the phone has not run it yet.
+
+**What the meters said.** In the dark the phone draws 620 to 750 mW by its own power chips (boots 162 to 176), and 435 to 500 of them
+on one supply, the main chip's 2 V, the same in every stretch of every boot, whatever ran. The other supplies read as they do under
+Samsung's kernel, so the scale is right. Under that kernel, in the recovery, on this phone:
+
+| | that supply |
+|---|---|
+| nothing asked of the disk | 37 mW |
+| 38 reads of 4 KB a second | 320 mW |
+| reading at full speed | 542 mW |
+
+It is what the disk hangs on, and what costs is not the reading: it is the link being awake. Samsung's kernel puts it to sleep 16 ms
+after the last request; here it was awake from the start to the end.
+
+**Why.** Its sleep has been written since round 151, as the fifth of seven measures that come one after the other in the dark. They
+waited for a phone without a charger, since the battery's current was all there was to judge them by; and this phone lies on its cable
+nearly all the time. In no boot that was kept did even the first of them come into force. So the order of things changed
+(`b2l_dark.h`):
+
+- with a cable in too: what is measured is what the power chips say, the battery's current beside it when there is no cable. Two
+  readings let go by and four taken, 20 s each;
+- the disk first, then the radio's link, the clocks, the interconnect, the four larger processors, the processors' own deep idle; the
+  USB's rest last, and only without a cable;
+- a measure that this kernel has come to the end of in an earlier start (its mark on the disk) is in force at once in the next, the
+  disk's four minutes after the start and with the display on too, the others when the display first goes off.
+
+      B2L REST: in the dark for 80 s, after the disk's link asleep when nothing is asked of it: ... mW in all, ... on the disk's supply; a cable is in; before that ... and ...
+
+**Sooner.** The link sleeps after 25 ms, not 200, and does not stay awake for the later flush of written data (half a second): waking it
+costs a few tenths of a millisecond. The tests are the ones of round 151 (`tests/test_ufs_queue.py 4`), with the driver broken in ten ways.
+
+**The jack.** Without a line that tells of it the jack is asked every two seconds while the display is on, and each look kept a processor
+for some 50 ms: the codec's wires are moved by hand, a microsecond for each half of the clock. The codec takes 25 MHz; now a read of the
+pins is the wait. A codec that does not say who it is that way is asked slowly as before, once and for the rest of the boot.
+
+**No longer asked** (their answers were given long ago): a line each second for the first five minutes, the clock of each processor
+measured by 56 runs of additions, twice at the start and once more every 30 s; who keeps IOKit busy, with the stacks of configd and timed, at
+60 and 120 s, in the thread that sets the clocks; the words of the power firmware's channels.
+
+The kernel's own threads have names now, so `B2L KTHREADS` says whose the work is. `sysctl kern.apfs_rw` can be read from the USB console.

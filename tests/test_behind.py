@@ -228,6 +228,7 @@ static unsigned pictures_a_sleep;
 static void IOSleep(unsigned ms) { slept_for += ms; fb.fAheadRuns += ahead_a_sleep; if (goes_away_at != 0 && fb.fAheadRuns >= goes_away_at) b2l_fb_pace_pid = 67; fb.fGpuFrames += pictures_a_sleep; if (started) fb.fBehindRuns += pictures_a_sleep; }
 static int kernel_thread_start(void (*f)(void *, wait_result_t), void *owner, thread_t *) { assert(f == &AppleCLCD::behindMain && owner == &fb); ++started; return KERN_SUCCESS; }
 static void thread_deallocate(thread_t) {}
+static void thread_set_thread_name(thread_t, const char *name) { assert(!strcmp(name, "b2l display")); }
 static int current_thread() { return 0; }
 static void thread_terminate(int) {}
 ''' + get + behind + rest.replace('__asm__ volatile("dsb sy":::"memory");', '/* host: no ARM barrier */') + r'''

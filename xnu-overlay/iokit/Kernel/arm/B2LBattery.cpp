@@ -338,10 +338,11 @@ class B2LBattery : public IOService {
 	uint64_t sampledUS;                     /* when that was; 0: none yet */
 	unsigned chargerLines;
 	struct b2l_dark dark;                   /* round 149: one measure after the other */
-	int32_t darkBefore;                     /* the mean of the stretch before, 0: none */
+	struct b2l_dark_reading darkBefore;     /* the mean of the stretch before, 0: none */
 	volatile bool darkDone;                 /* darkMain put the next one in force, or found that it is not to be */
 	volatile unsigned darkRefused;          /* a bit for each that is not */
-	unsigned darkNext;
+	uint8_t darkNext;
+	uint32_t darkProven;
 	struct b2l_path path;                   /* round 151: the switch on the socket's data wires */
 	unsigned pathLines;
 	static bool pathRead(void *ctx, uint8_t reg, uint8_t *to, unsigned n);
@@ -665,6 +666,8 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" void b2l_try_end(const char *path);
+extern "C" bool b2l_try_done(const char *path);
+extern "C" uint32_t b2l_power_now(uint32_t *disk);      /* B2LSensors.cpp */
 extern "C" int b2l_dark_drew_lately(void);              /* B2LMali.cpp */
 extern "C" void b2l_bus_rests(void);
 extern "C" bool b2l_cores_trial(void);                  /* B2LCPU.cpp */
@@ -798,27 +801,40 @@ gateWrite(void *ctx __unused, uint32_t at, uint32_t value)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static const char *const darkNames[B2L_DARK_MEASURES] = { "the USB at rest without a cable", "the clocks that stop by themselves",
-	"the interconnect at 200 MHz", "the four larger processors down",
-	"the disk's link asleep when nothing is asked of it", "the radio's link asleep between two looks at it",
-	"the processors without power while they wait" };
+static const struct { const char *name, *arg, *mark; } darkOf[B2L_DARK_MEASURES] = {
+	{ "the disk's link asleep when nothing is asked of it", "b2l_ufs_rest", B2L_DISK_MARK_PATH },
+	{ "the radio's link asleep between two looks at it", "b2l_wifi_rest", B2L_WIFI_MARK_PATH },
+	{ "the clocks that stop by themselves", "b2l_gates", B2L_GATES_MARK_PATH },
+	{ "the interconnect at 200 MHz", "b2l_bus_rest", NULL },
+	{ "the four larger processors down", "b2l_cores", B2L_CORES_MARK_PATH },
+	{ "the processors without power while they wait", "b2l_idle_down", B2L_IDLE_MARK_PATH },
+	{ "the USB at rest without a cable", "b2l_usb_rest", B2L_USB_REST_MARK_PATH } };
 
 /* On a thread of its own: the marks are written to the disk, and the processors take their time. */
 void
 B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 {
-	static const struct { const char *arg, *mark; } of[B2L_DARK_MEASURES] = {
-		{ "b2l_usb_rest", B2L_USB_REST_MARK_PATH }, { "b2l_gates", B2L_GATES_MARK_PATH }, { "b2l_bus_rest", NULL },
-		{ "b2l_cores", B2L_CORES_MARK_PATH }, { "b2l_ufs_rest", B2L_DISK_MARK_PATH },
-		{ "b2l_wifi_rest", B2L_WIFI_MARK_PATH }, { "b2l_idle_down", B2L_IDLE_MARK_PATH } };
 	B2LBattery *const self = (B2LBattery *)owner;
 	const unsigned m = self->darkNext;
 	int wanted = 1;
 	bool done = false;
 
-	PE_parse_boot_argn(of[m].arg, &wanted, sizeof(wanted));
+	if (m == B2L_DARK_LOOK) {
+		/* (the interconnect has no mark: it is as good as proven once the others are) */
+		uint32_t proven = 0;
+		for (unsigned i = 0; i < B2L_DARK_MEASURES; i++) {
+			if (darkOf[i].mark != NULL && b2l_try_done(darkOf[i].mark)) {
+				proven |= 1u << i | 1u << B2L_DARK_BUS;
+				b2l_diag_record("B2L REST: %s: tried by this kernel in an earlier start: in force at once\n", darkOf[i].name);
+			}
+		}
+		self->darkProven = proven;
+		__atomic_store_n(&self->darkDone, true, __ATOMIC_RELEASE);
+		thread_terminate(current_thread());
+	}
+	PE_parse_boot_argn(darkOf[m].arg, &wanted, sizeof(wanted));
 	if (!wanted) {
-		b2l_diag_record("B2L REST: %s: left out (%s=0)\n", darkNames[m], of[m].arg);
+		b2l_diag_record("B2L REST: %s: left out (%s=0)\n", darkOf[m].name, darkOf[m].arg);
 	} else if (m == B2L_DARK_USB && b2l_try_begin(B2L_USB_REST_MARK_PATH)) {
 		b2l_usb_rest_allow();
 		IOSleep(B2L_DARK_TRIAL_MS);
@@ -856,7 +872,7 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 			IOSleep(B2L_DARK_TRIAL_MS);
 		} else if (b2l_wifi_link_rest_answer == 0) {
 			b2l_wifi_link_rest_asked = 0;           /* never without the mark */
-			b2l_diag_record("B2L REST: %s: no network was joined, or something always passed: left out until the next start\n", darkNames[m]);
+			b2l_diag_record("B2L REST: %s: no network was joined, or something always passed: left out until the next start\n", darkOf[m].name);
 		}
 		done = b2l_wifi_link_rest_answer == 1;
 		if (b2l_wifi_link_rest_answer != 3) {           /* 3: the link was lost over it; twice, and it is not tried again */
@@ -869,7 +885,7 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 		}
 		b2l_try_end(B2L_IDLE_MARK_PATH);
 	} else {
-		b2l_diag_record("B2L REST: %s: left out: TWO TRIES NEVER ENDED (%s); another build tries again\n", darkNames[m], of[m].mark);
+		b2l_diag_record("B2L REST: %s: left out: TWO TRIES NEVER ENDED (%s); another build tries again\n", darkOf[m].name, darkOf[m].mark);
 	}
 	if (!done) {
 		self->darkRefused |= 1u << m;
@@ -883,24 +899,34 @@ void
 B2LBattery::darkStep(const struct b2l_battery_state *s)
 {
 	struct b2l_dark_said said;
+	struct b2l_dark_reading now = {};
 
 	if (__atomic_load_n(&darkDone, __ATOMIC_ACQUIRE)) {
 		darkDone = false;
-		b2l_dark_done(&dark);
+		b2l_dark_done(&dark, darkNext, darkProven);
 	}
-	if (pmu == NULL || uptimeUS() < B2L_DARK_AFTER_US ||
-	    !b2l_dark_feed(&dark, b2l_fb_display_is_off() && !b2l_dark_drew_lately() && !s->external, s->avg_milliamps, &said)) {
+	if (pmu == NULL || uptimeUS() < B2L_DARK_AFTER_US) {
 		return;
 	}
-	const char *const last = said.in_force == 0 ? "nothing yet" : darkNames[said.in_force - 1];
-	const bool refused = said.in_force != 0 && (darkRefused >> (said.in_force - 1) & 1u) != 0;
-	b2l_diag_record("B2L REST: in the dark, %u of %u measures in (the last: %s%s): %d mA on average over %u s (%d to %d); the "
-	    "stretch before %d\n", said.in_force, B2L_DARK_MEASURES, last, refused ? ", LEFT OUT" : "", said.mean, B2L_DARK_READINGS * 20,
-	    said.lowest, said.highest, darkBefore);
-	darkBefore = said.mean;
-	if (said.next) {
+	now.battery = s->avg_milliamps;
+	now.whole = b2l_power_now(&now.disk);
+	if (!b2l_dark_feed(&dark, b2l_fb_display_is_off() && !b2l_dark_drew_lately(), s->external, &now, &said)) {
+		return;
+	}
+	if (said.measured) {
+		const bool refused = said.last != B2L_DARK_NONE && (darkRefused >> said.last & 1u) != 0;
+		char battery[48] = "a cable is in";
+		if (!said.cable) {
+			snprintf(battery, sizeof(battery), "%d mA into the battery", said.mean.battery);
+		}
+		b2l_diag_record("B2L REST: in the dark for %u s, after %s%s: %u mW in all, %u on the disk's supply; %s; before that %u and %u\n",
+		    B2L_DARK_READINGS * 20, said.last == B2L_DARK_NONE ? "nothing yet" : darkOf[said.last].name, refused ? " (LEFT OUT)" : "",
+		    said.mean.whole, said.mean.disk, battery, darkBefore.whole, darkBefore.disk);
+		darkBefore = said.mean;
+	}
+	if (said.next != B2L_DARK_NONE) {
 		thread_t thread;
-		darkNext = said.in_force;
+		darkNext = said.next;
 		if (kernel_thread_start(darkMain, this, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		}

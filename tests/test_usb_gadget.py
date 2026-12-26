@@ -114,11 +114,12 @@ int b2l_launch_follow(const char *name);
 int b2l_launch_follow(const char *name) { if (followed[0]) return 0; snprintf(followed, sizeof(followed), "%s", name); return 1; }
 /* round 158: what the phone from the PC moves and looks at */
 #define Z_WAITOK 0
+#define Z_ZERO 0x100
 #ifndef ENODATA
 #define ENODATA 96
 #endif
 static unsigned allocated;
-static void *kalloc_data(size_t n, int f) { (void)f; allocated++; return malloc(n); }
+static void *kalloc_data(size_t n, int f) { allocated++; void *p = malloc(n); memset(p, f & Z_ZERO ? 0 : 0xdd, n); return p; }
 static void kfree_data(void *p, size_t n) { memset(p, 0xdd, n); free(p); allocated--; }
 static uint32_t crc32(uint32_t crc, const void *p, size_t n)
 {
@@ -167,6 +168,10 @@ int kernel_sysctlbyname(const char *n, void *o, size_t *ol, void *w, size_t wl)
 	assert(w == NULL && wl == 0);                           /* reads only */
 	if (strcmp(n, "kern.ostype") == 0) { memcpy(o, "Darwin", 7); *ol = 7; return 0; }
 	if (strcmp(n, "kern.maxproc") == 0) { int v = 4000; memcpy(o, &v, 4); *ol = 4; return 0; }
+	if (strcmp(n, "kern.long") == 0) {                      /* two lines of 300, one of 3 */
+		if (*ol < 700) { *ol = 0; return ENOMEM; }
+		char *t = o; memset(t, 'a', 300); t[300] = '\n'; memset(t + 301, 'b', 300); memcpy(t + 601, "\nend\n", 6); *ol = 607; return 0;
+	}
 	return EPERM;
 }
 
@@ -743,11 +748,22 @@ int main(void)
 	type("help\r\n");
 	type("upt");
 	type("ime\r");
-	type("ps\r"); type("sysctl kern.ostype\r"); type("sysctl kern.maxproc\r"); type("sysctl no.such\r"); type("usb\r"); type("stat\r");
+	type("ps\r"); type("sysctl kern.ostype\r"); type("sysctl kern.maxproc\r"); type("sysctl no.such\r"); type("sysctl kern.long\r"); type("usb\r"); type("stat\r");
 	type("rm -rf /\r");
 	take_all();
 	assert(strstr(taken, "recovery (the log synced") && strstr(taken, "> uptime") && strstr(taken, "B2L USB: up ") && strstr(taken, "3 processes"));
 	assert(strstr(taken, "kern.ostype = Darwin") && strstr(taken, "kern.maxproc = 4000") && strstr(taken, "no.such: error 1"));
+	{       /* every line of a long value, one of 300 letters in pieces of 180 and 120 */
+		const char *end = strstr(taken, "B2L USB: end"), *b = strstr(taken, "B2L USB: bbb"), *a = strstr(taken, "B2L USB: aaa");
+		assert(a && b && end && a < b && b < end);
+		size_t run = 0, runs = 0;
+		for (const char *at = a; at < end; at++) {
+			if (*at == 'a' || *at == 'b') { run++; continue; }
+			if (run > 1) { assert(run == (runs & 1 ? 120 : 180)); runs++; }
+			run = 0;
+		}
+		assert(runs == 4);
+	}
 	assert(strstr(taken, "link now: configured") && strstr(taken, "rm: not a command") && recoveries == 0);
 	same_as_text(taken, taken_n, 0, text_end);
 	type("stack Photos\r");

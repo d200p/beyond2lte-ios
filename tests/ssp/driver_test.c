@@ -585,6 +585,8 @@ int PE_parse_boot_argn(const char *name, void *value, int size)
 static void (*thread_body)(void *, wait_result_t);
 static int kernel_thread_start(void (*body)(void *, wait_result_t), void *arg, thread_t *t) { (void)arg; *t = 1; thread_body = body; return 0; }
 static void thread_deallocate(thread_t t) { (void)t; }
+void thread_set_thread_name(thread_t thread, const char *name);
+void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; (void)name; }
 static thread_t current_thread(void) { return 1; }
 static bool thread_ended;
 static void thread_terminate(thread_t t) { (void)t; thread_ended = true; }

@@ -151,6 +151,7 @@ typedef void *thread_t;
 #define KERN_SUCCESS 0
 #define kernel_thread_start(f, a, t) ((void)(f), *(t) = NULL, 5)        /* (none: the test commits) */
 #define thread_deallocate(t) ((void)(t))
+#define thread_set_thread_name(t, name) ((void)(name))
 
 static bool privileged;                 /* the pageout daemon's turn */
 bool
@@ -254,8 +255,8 @@ struct vnode {
 	void         *node;
 	mount_t       mp;
 	uint32_t      vid;
-	int           io, use;
-	bool          recycle, leaving, swap;
+	int           io, use, hold;
+	bool          recycle, leaving, swap, mapped;
 	uint64_t      size;
 	struct page  *pages[PAGE_CHAINS];
 };
@@ -587,10 +588,14 @@ cluster_pageout(vnode_t vp, upl_t upl, upl_size_t uo, int64_t off, int size, int
 }
 #define cluster_pagein(...) EIO
 
+static unsigned msyncs;                         /* of whole files: how many were looked through for pages */
+static void (*pushed)(vnode_t vp);              /* (what another thread does as soon as a file's pages are out) */
 static int
 ubc_msync(vnode_t vp, int64_t beg, int64_t end, void *resid, int flags)
 {
 	int error = 0;
+
+	msyncs += beg == 0 && (uint64_t)end == vp->size;
 
 	(void)resid;
 	CHECK(flags == (UBC_PUSHDIRTY | UBC_SYNC));
@@ -623,6 +628,9 @@ ubc_msync(vnode_t vp, int64_t beg, int64_t end, void *resid, int flags)
 			error = error != 0 ? error : e;
 			i += n - 1;
 		}
+	}
+	if (pushed != NULL) {
+		pushed(vp);
 	}
 	return error;
 }
@@ -798,7 +806,11 @@ vnode_end(vnode_t vp)
 
 	vp->leaving = true;
 	vp->io++;
+	CHECK(vp->hold == 0);
 	(void)apfs_rw_fsync(&f);
+	if (vp->type == VREG && vp->size != 0) {
+		(void)ubc_msync(vp, 0, (int64_t)vp->size, NULL, UBC_PUSHDIRTY | UBC_SYNC);     /* (vclean: a page of a mapping too) */
+	}
 	CHECK(apfs_rw_reclaim(&r) == 0 && vp->node == NULL);
 	(void)ubc_setsize(vp, 0);
 	for (vnode_t *pp = &vnodes; *pp != NULL; pp = &(*pp)->next) {
@@ -826,6 +838,19 @@ vnode_put(vnode_t vp)
 	return 0;
 }
 #define vnode_get(vp) ((vp)->io++, 0)
+
+static void
+vnode_hold(vnode_t vp)
+{
+	vp->hold++;
+}
+
+static vnode_t
+vnode_drop(vnode_t vp)
+{
+	CHECK(vp->hold-- > 0);
+	return vp;
+}
 
 static int
 vnode_getwithvid(vnode_t vp, uint32_t vid)

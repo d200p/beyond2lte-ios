@@ -29,6 +29,7 @@
 #include "b2l_shrink.h"
 #include "b2l_early.h"
 #include <sys/errno.h>
+extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* S10 port: B2LMali draws the scaled frame onto the panel (see runCopy). */
@@ -1173,6 +1174,7 @@ AppleCLCD::behindTrial(void *owner, wait_result_t result __unused)
 	} else if (kernel_thread_start(&AppleCLCD::behindMain, self, &thread) != KERN_SUCCESS) {
 		b2l_diag_record("B2L FB BEHIND: off: no thread\n");
 	} else {
+		thread_set_thread_name(thread, "b2l display");
 		thread_deallocate(thread);
 		b2l_diag_record("B2L FB BEHIND: from now on SwapEnd returns and a thread draws the picture\n");
 		const unsigned enough = early ? B2L_EARLY_PICTURES : B2L_BEHIND_TRIAL;

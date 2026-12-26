@@ -26,6 +26,7 @@
 #include <libkern/OSAtomic.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+extern void thread_set_thread_name(thread_t, const char *);
 
 static LCK_GRP_DECLARE(apfs_lck_grp, "apfs");
 
@@ -957,6 +958,7 @@ apfs_pool_start(void)
 		if (kernel_thread_start(apfs_pool_thread, NULL, &th) != KERN_SUCCESS) {
 			break;
 		}
+		thread_set_thread_name(th, "b2l apfs read");
 		thread_deallocate(th);
 		OSIncrementAtomic((volatile SInt32 *)&apfs_pool_threads);
 	}

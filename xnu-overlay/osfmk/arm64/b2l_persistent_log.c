@@ -21,10 +21,9 @@
 #include <vm/vm_shared_region_xnu.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
-#include "b2l_cpu_clock.h"
 #include "b2l_task_dump.h"
 #include "../../iokit/Kernel/arm/b2l_answer.h"
-void b2l_cpu_clock_measure(void){b2l_cpu_clock_report();}
+extern void thread_set_thread_name(thread_t, const char *);
 /* Scheduler ticks of all CPUs so far, for a load figure over an interval. */
 void b2l_cpu_load_sample(uint64_t*busy,uint64_t*idle)
 {
@@ -799,31 +798,6 @@ static void b2l_stack_thread(void *arg __unused, wait_result_t result __unused)
         }
     }
 }
-/* Estimate the current CPU's core clock from a dependent add chain of
- * 1,048,576 single-cycle instructions timed by the generic timer. No PMU or
- * clock-management register is touched. The value is the clock of whichever
- * CPU runs the reporter at that moment; successive lines sample others. */
-static uint64_t b2l_cpu_mhz_sample(unsigned*cpu)
-{
-    uint64_t x=0,ns=0;
-    disable_preemption();
-    *cpu=(unsigned)cpu_number();
-    uint64_t began=mach_absolute_time();
-#if defined(__arm64__)
-    for(unsigned i=0;i<65536;i++){
-        __asm__ volatile(
-            "add %0,%0,#1\n\tadd %0,%0,#1\n\tadd %0,%0,#1\n\tadd %0,%0,#1\n\t"
-            "add %0,%0,#1\n\tadd %0,%0,#1\n\tadd %0,%0,#1\n\tadd %0,%0,#1\n\t"
-            "add %0,%0,#1\n\tadd %0,%0,#1\n\tadd %0,%0,#1\n\tadd %0,%0,#1\n\t"
-            "add %0,%0,#1\n\tadd %0,%0,#1\n\tadd %0,%0,#1\n\tadd %0,%0,#1"
-            :"+r"(x));
-    }
-#endif
-    uint64_t elapsed=mach_absolute_time()-began;
-    enable_preemption();
-    absolutetime_to_nanoseconds(elapsed,&ns);
-    return ns&&x==65536ull*16?(65536ull*16*1000)/ns:0;
-}
 static struct b2l_log_writer disk_writer;
 static uint32_t start_state;
 static uint64_t flush_failures;
@@ -850,26 +824,21 @@ static void b2l_ufs_report(void)
 static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
 {
     unsigned reports=0,ticks=0;
-    bool clocks_reported=false;
     static uint8_t pages[128*1024] __attribute__((aligned(4096)));
     int resumed=b2l_log_writer_resume(&disk_writer,pages,sizeof(pages));
     b2l_early_trace("B2L LOG: this start is epoch %llu, from record %llu of the region (%d): the starts before it stay until it comes round\n",
         disk_writer.epoch,disk_writer.record_index,resumed);
     for(;;){
-        /* For the first 300 s, drain every second and leave a TICK line, so
-         * the last line on disk dates a stall to within about one second. */
+        /* For the first 300 s, drain every second (a line of its own each time said nothing any more: round 161). */
         uint64_t up=0;absolutetime_to_nanoseconds(mach_absolute_time(),&up);up/=NSEC_PER_SEC;
         bool early=up<300;
-        if(early)b2l_early_trace("B2L TICK sec=%llu\n",up);
-        /* Once, after SMP bring-up and before the UI loads the CPUs. */
-        if(!clocks_reported&&up>=20){clocks_reported=true;b2l_cpu_clock_report();}
         int err=b2l_log_writer_drain(&disk_writer,&console_ring,128);
         if(err){__atomic_fetch_add(&flush_failures,1,__ATOMIC_RELAXED);__atomic_store_n(&last_error,err,__ATOMIC_RELAXED);}
         /* Outside every storage lock/callback. One bounded progress line per
          * ~30s distinguishes an awake scheduler from silent EL0 execution. */
         if(early){if(++ticks<5)goto sleep;ticks=0;}
         if(++reports==6){
-            uint64_t v[4];b2l_arm64e_compat_snapshot(v);reports=0;
+            reports=0;
             /* Round 136: all eight numbers were zero in every line of boot 139 (nothing is emulated any more);
              * the line is written only when one of them is not. */
             uint64_t perf[6];b2l_arm64e_perf_snapshot(perf);
@@ -880,9 +849,8 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             }
             b2l_diag_progress();
             uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
-            unsigned cpu=0;uint64_t mhz=b2l_cpu_mhz_sample(&cpu);
-            b2l_early_trace("B2L LIVE: traps=%llu done=%llu pid=%llu pc=0x%llx flush_errors=%llu last_error=%d sec=%llu pacga=%s cpu=%u mhz=%llu js=%llu\n",
-                v[0],v[1],v[2],v[3],__atomic_load_n(&flush_failures,__ATOMIC_RELAXED),__atomic_load_n(&last_error,__ATOMIC_RELAXED),ns/1000000000,b2l_arm64e_pacga_name(),cpu,mhz,b2l_arm64e_fjcvtzs_count());
+            b2l_early_trace("B2L LIVE: sec=%llu flush_errors=%llu last_error=%d js=%llu\n",ns/1000000000,
+                __atomic_load_n(&flush_failures,__ATOMIC_RELAXED),__atomic_load_n(&last_error,__ATOMIC_RELAXED),b2l_arm64e_fjcvtzs_count());
             /* Round 157: WebKit's JIT, only while it writes code. "left" are ARMv8.3 words not in JIT memory, "old code" what a
              * core had fetched before it was ready. */
             static uint64_t jit_calls;struct b2l_jit_numbers jit;b2l_jit_snapshot(&jit);
@@ -943,9 +911,10 @@ int b2l_log_start(const struct b2l_log_sink*sink)
     if(err){__atomic_store_n(&start_state,0,__ATOMIC_RELEASE);return err;}
     thread_t worker; kern_return_t kr=kernel_thread_start(b2l_log_worker,0,&worker);
     if(kr!=KERN_SUCCESS){disk_writer.active=0;__atomic_store_n(&start_state,0,__ATOMIC_RELEASE);return (int)kr;}
+    thread_set_thread_name(worker, "b2l log");
     thread_deallocate(worker);__atomic_store_n(&start_state,2,__ATOMIC_RELEASE);
     int pcs=0;(void)PE_parse_boot_argn("b2l_pcs",&pcs,sizeof(pcs));__atomic_store_n(&b2l_pcs_on,pcs!=0,__ATOMIC_RELAXED);
-    thread_t sampler;if(kernel_thread_start(b2l_stack_thread,0,&sampler)==KERN_SUCCESS)thread_deallocate(sampler);
+    thread_t sampler;if(kernel_thread_start(b2l_stack_thread,0,&sampler)==KERN_SUCCESS){ thread_set_thread_name(sampler, "b2l samples"); thread_deallocate(sampler); }
     return 0;
 }
 /*

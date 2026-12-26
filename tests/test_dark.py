@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
 """Round 149: what the phone does less of in the dark. The measures one after the other (b2l_dark.h) on readings of the test's
-own, and the clocks that stop by themselves (b2l_clock_gates.h) on registers of its own: nothing in a block without power is
-touched, no bit beside the ones meant, nothing written that was there. Then both broken in each way that matters."""
+own (round 161: with a cable in too, what an earlier start has proven at once), and the clocks that stop by themselves
+(b2l_clock_gates.h) on registers of its own: nothing in a block without power is touched, no bit beside the ones meant,
+nothing written that was there. Then both broken in each way that matters."""
 from pathlib import Path
 import subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,30 +86,68 @@ static int gates(void)
 	return 0;
 }
 
+static const unsigned whole = B2L_DARK_SETTLE + B2L_DARK_READINGS;
+static struct b2l_dark_reading at(uint32_t mw, uint32_t disk, int ma) { return (struct b2l_dark_reading){ mw, disk, ma }; }
+
+/* One stretch from its start to its end: not a word before it, and its mean is of the last readings alone. */
+static bool stretch(struct b2l_dark *d, bool cable, uint32_t mw, struct b2l_dark_said *s)
+{
+	struct b2l_dark_reading r = at(9999, 9999, 9999);
+	for (unsigned i = 0; i < B2L_DARK_SETTLE; i++) { if (b2l_dark_feed(d, true, cable, &r, s)) { return false; } }
+	for (unsigned i = 0; i + 1 < B2L_DARK_READINGS; i++) { r = at(mw + i * 10, mw / 2, -300); if (b2l_dark_feed(d, true, cable, &r, s)) { return false; } }
+	r = at(mw + 10 * (B2L_DARK_READINGS - 1), mw / 2, -300 - 4 * (int)B2L_DARK_READINGS);
+	return b2l_dark_feed(d, true, cable, &r, s) && s->measured && s->cable == cable && s->mean.whole == mw + 5 * (B2L_DARK_READINGS - 1) &&
+	    s->mean.disk == mw / 2 && s->mean.battery == -304;
+}
+
 static int dark(void)
 {
 	struct b2l_dark d = { 0 };
 	struct b2l_dark_said s;
-	const unsigned whole = B2L_DARK_SETTLE + B2L_DARK_READINGS;
-	for (unsigned m = 0; m <= B2L_DARK_MEASURES; m++) {
-		NEED(d.in_force == m);
-		/* a stretch cut short by the display, twice; what was read of it is not used */
-		for (unsigned i = 0; i + 1 < whole; i++) { NEED(!b2l_dark_feed(&d, true, -5000, &s)); }
-		NEED(!b2l_dark_feed(&d, false, -1200, &s) && d.in_force == m);
-		for (unsigned i = 0; i < B2L_DARK_SETTLE; i++) { NEED(!b2l_dark_feed(&d, true, -9999, &s)); }     /* let go by */
-		for (unsigned i = 0; i + 1 < B2L_DARK_READINGS; i++) { NEED(!b2l_dark_feed(&d, true, -300 + (int)m * 20 - (i == 0 ? 30 : 0), &s)); }
-		NEED(b2l_dark_feed(&d, true, -270 + (int)m * 20, &s));
-		NEED(s.mean == -300 + (int)m * 20 && s.lowest == -330 + (int)m * 20 && s.highest == -270 + (int)m * 20 && s.in_force == m);
-		NEED(s.next == (m < B2L_DARK_MEASURES));
-		if (s.next) {
-			for (unsigned i = 0; i < 3 * whole; i++) { NEED(!b2l_dark_feed(&d, true, -100, &s)); }   /* not before it is in force */
-			b2l_dark_done(&d);
-		}
+	struct b2l_dark_reading r = at(600, 460, -330);
+
+	/* first the marks are read, whatever the display does; nothing more is asked for until they were */
+	NEED(b2l_dark_feed(&d, false, true, &r, &s) && s.next == B2L_DARK_LOOK && !s.measured);
+	for (unsigned i = 0; i < 3 * whole; i++) { NEED(!b2l_dark_feed(&d, true, true, &r, &s)); }
+	b2l_dark_done(&d, B2L_DARK_LOOK, 0);
+	NEED(d.looked && d.tried == 0);
+	for (unsigned i = 0; i < 3 * whole; i++) { NEED(!b2l_dark_feed(&d, false, true, &r, &s)); }     /* the display is on: nothing */
+	/* with a cable in, all of them but the USB's, the disk's first, each after a stretch of its own */
+	for (unsigned m = 0; m < B2L_DARK_USB; m++) {
+		/* cut short by the display, and by the cable; what was read of it is not used */
+		for (unsigned i = 0; i + 1 < whole; i++) { NEED(!b2l_dark_feed(&d, true, true, &r, &s)); }
+		NEED(!b2l_dark_feed(&d, false, true, &r, &s));
+		for (unsigned i = 0; i + 1 < whole; i++) { NEED(!b2l_dark_feed(&d, true, true, &r, &s)); }
+		NEED(!b2l_dark_feed(&d, true, false, &r, &s) && !b2l_dark_feed(&d, false, true, &r, &s));
+		NEED(stretch(&d, true, 700 - m * 20, &s) && s.next == m && s.last == (m == 0 ? B2L_DARK_NONE : m - 1));
+		NEED(m != 0 || s.next == B2L_DARK_DISK);
+		for (unsigned i = 0; i < 3 * whole; i++) { NEED(!b2l_dark_feed(&d, true, true, &r, &s)); }      /* not before it is in force */
+		b2l_dark_done(&d, s.next, 0);
+		NEED(d.tried == (2u << m) - 1);
 	}
-	NEED(d.over);
-	b2l_dark_done(&d);
-	for (unsigned i = 0; i < 3 * whole; i++) { NEED(!b2l_dark_feed(&d, true, -100, &s)); }
-	NEED(d.in_force == B2L_DARK_MEASURES);
+	/* the last one's worth is said, once; then nothing until the cable goes */
+	NEED(stretch(&d, true, 200, &s) && s.next == B2L_DARK_NONE && s.last == B2L_DARK_USB - 1);
+	for (unsigned i = 0; i < 5 * whole; i++) { NEED(!b2l_dark_feed(&d, true, true, &r, &s)); }
+	NEED(stretch(&d, false, 190, &s) && s.next == B2L_DARK_USB && s.last == B2L_DARK_USB - 1);
+	b2l_dark_done(&d, s.next, 0);
+	NEED(stretch(&d, false, 180, &s) && s.next == B2L_DARK_NONE && s.last == B2L_DARK_USB && d.tried == (1u << B2L_DARK_MEASURES) - 1);
+	for (unsigned i = 0; i < 5 * whole; i++) { NEED(!b2l_dark_feed(&d, true, i > whole, &r, &s)); }
+	b2l_dark_done(&d, B2L_DARK_DISK, 0);            /* nobody asked */
+	NEED(d.last == B2L_DARK_USB && !d.waits);
+
+	/* a later start: what is proven comes at once, one after the other; the disk's with the display on, the others not */
+	d = (struct b2l_dark){ 0 };
+	NEED(b2l_dark_feed(&d, false, false, &r, &s) && s.next == B2L_DARK_LOOK);
+	b2l_dark_done(&d, B2L_DARK_LOOK, 1u << B2L_DARK_DISK | 1u << B2L_DARK_GATES | 1u << B2L_DARK_CORES);
+	NEED(b2l_dark_feed(&d, false, false, &r, &s) && s.next == B2L_DARK_DISK && !s.measured);
+	NEED(!b2l_dark_feed(&d, false, false, &r, &s));
+	b2l_dark_done(&d, s.next, 0);
+	NEED(stretch(&d, false, 300, &s) && s.next == B2L_DARK_WIFI && s.last == B2L_DARK_DISK);       /* this one is not */
+	b2l_dark_done(&d, s.next, 0);
+	for (unsigned i = 0; i < 3; i++) { NEED(!b2l_dark_feed(&d, false, false, &r, &s)); }
+	NEED(b2l_dark_feed(&d, true, false, &r, &s) && s.next == B2L_DARK_GATES && !s.measured);
+	b2l_dark_done(&d, s.next, 0);
+	NEED(d.proven != 0 && stretch(&d, false, 250, &s) && s.next == B2L_DARK_BUS && s.last == B2L_DARK_GATES);
 	return 0;
 }
 
@@ -143,9 +182,15 @@ BROKEN = [
     ("b2l_clock_gates.h", "other bits lost", "(was & ~g->mask) | g->value", "g->value"),
     ("b2l_clock_gates.h", "written again", "if ((was & g->mask) == g->value) {", "if ((was & g->mask) == g->value && on == 1) {"),
     ("b2l_dark.h", "the settling counted", "d->let_go < B2L_DARK_SETTLE", "d->let_go < 1"),
-    ("b2l_dark.h", "the display's readings counted", "\tif (!rest) {\n\t\td->let_go = d->readings = 0;\n", "\tif (!rest) {\n"),
-    ("b2l_dark.h", "measured while the next one is not in force", "if (d->over || d->waits) {", "if (d->over) {"),
-    ("b2l_dark.h", "a sum of two stretches", "\t\td->sum = 0;\n", ""),
+    ("b2l_dark.h", "the display's readings counted", "\tif (!rest || cable != d->cable) {\n\t\td->cable = cable;\n\t\tb2l_dark_over(d);\n\t}\n", "\td->cable = cable;\n"),
+    ("b2l_dark.h", "a stretch with and without a cable", "\tif (!rest || cable != d->cable) {", "\tif (!rest) {"),
+    ("b2l_dark.h", "measured while the next one is not in force", "\tif (d->waits) {\n", "\tif (0) {\n"),
+    ("b2l_dark.h", "a sum of two stretches", "\td->whole = d->disk = 0;\n", ""),
+    ("b2l_dark.h", "the USB's tried with a cable in", " && !(m == B2L_DARK_USB && cable)", " && (m < 99 || cable)"),
+    ("b2l_dark.h", "a proven one put in force with the display on", "(rest || next == B2L_DARK_DISK)", "(rest || next != B2L_DARK_NONE)"),
+    ("b2l_dark.h", "the disk's waits for the dark", "(rest || next == B2L_DARK_DISK)", "rest"),
+    ("b2l_dark.h", "said again and again", "if (!rest || (next == B2L_DARK_NONE && d->measured)) {", "if (!rest) {"),
+    ("b2l_dark.h", "tried before the marks are read", "\tif (!d->looked) {", "\tif (d->tried == 77) {"),
 ]
 for name, what, old, new in BROKEN:
     text = (HERE / name).read_text()

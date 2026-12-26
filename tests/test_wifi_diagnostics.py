@@ -129,6 +129,8 @@ static kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread
     (void)fn; (void)arg; (void)out; thread_starts++; assert(0); return 1;
 }
 static void thread_deallocate(thread_t thread) { (void)thread; assert(0); }
+void thread_set_thread_name(thread_t thread, const char *name);
+void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; assert(!strncmp(name, "b2l ", 4)); }
 void read_frandom(void *p, unsigned n) { (void)p; (void)n; assert(0); }
 /* round 110: en0 (bsd/net/b2l_net.c), never reached here */
 int b2l_net_attach(const uint8_t address[6]) { (void)address; assert(0); return -1; }

@@ -32,7 +32,8 @@ static void IOLockUnlock(struct IOLock *l) { assert(l->held); l->held = false; }
 static unsigned woken, jack_woken;
 static void IOLockWakeup(struct IOLock *l, void *, bool) { assert(l->held); ++*(l == &mic_lock ? &woken : &jack_woken); }
 static bool phone_off, thread_lives; static void look(void);
-static void IODelay(unsigned us) { now_us += us; moved(); if (phone_off && thread_lives && us == 10000) { thread_lives = false; look(); thread_lives = true; } }
+static unsigned waits;
+static void IODelay(unsigned us) { waits++; now_us += us; moved(); if (phone_off && thread_lives && us == 10000) { thread_lives = false; look(); thread_lives = true; } }
 static void IOSleep(unsigned ms) { assert(!mic_lock.held && !jack_lock.held && (!phone_off || thread_lives)); now_us += ms * 1000; moved(); line_seen(); }      /* never with the lock */
 typedef int IOSimpleLock; static IOSimpleLock spin;
 static IOSimpleLock *IOSimpleLockAlloc(void) { return &spin; }
@@ -62,7 +63,7 @@ static uint32_t &at(int b, uint32_t o) { assert(o < 0x4000 && !(o & 3)); return 
 static unsigned touches, writes, pmic_calls, pmic_fail_from = ~0u, threads, ons; static uint8_t l18;
 static char letter; static bool first_time;                                   /* the mark, and whether the disk said "done" at the start */
 static struct {
- bool codec_gone, no_lock, stuck_reg, no_input, no_main, no_top, main_still, top_still, one_signal, wdma_never, wdma_freezes, wdma_goes_on, wdma_runs_over, address_no;
+ bool codec_gone, no_lock, stuck_reg, no_input, no_main, no_top, main_still, top_still, one_signal, wdma_never, wdma_freezes, wdma_goes_on, wdma_runs_over, address_no, slow_only;
  uint64_t freeze_us;
 } wrong;
 extern "C" vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t);
@@ -151,6 +152,9 @@ static void codec_power() {
 static void spi_edges(uint32_t was, uint32_t is) {                            /* the four wires, before and after a write */
  const bool cs = (is >> 7) & 1, cs_was = (was >> 7) & 1, clk = (is >> 4) & 1, old = (was >> 4) & 1;
  if (!awake) return;                                                          /* in reset it hears nothing */
+ static unsigned before; static bool garbled;                                /* wires that carry the slow clock only (round 161) */
+ if (clk != old) { garbled = garbled || (wrong.slow_only && waits == before); before = waits; }
+ if (garbled) { miso = 1; if (!cs) return; garbled = selected = false; return; }
  if (cs) {
   if (!cs_was && !selected) deaf++;                                           /* a word whose beginning it never saw */
   if (selected && clocks == 80) { assert(shifted_hi >= 0x3000 && shifted_hi < 0x3200); fixes32 += (uint32_t)shifted; selected = false; return; }
@@ -418,7 +422,7 @@ static uint32_t whole(const struct blocks &a) {                               /*
  return bad;
 }
 static void boot_as(char left) {                                              /* the letter the last boot left on the disk */
- memset(&regs, 0, sizeof regs); memset(&wrong, 0, sizeof wrong); memset((void *)&b2l_mic, 0, sizeof b2l_mic); memset(locks, 0, sizeof locks); locks_made = 0;
+ b2l_mic_slow = false; memset(&regs, 0, sizeof regs); memset(&wrong, 0, sizeof wrong); memset((void *)&b2l_mic, 0, sizeof b2l_mic); memset(locks, 0, sizeof locks); locks_made = 0;
  { static const struct b2l_jack fresh = { .key = -1, .key_seen = -1 }; memcpy((void *)&b2l_jack, (const void *)&fresh, sizeof fresh); }
  plug = 0; button = -1; raw_late = 0; jack_allowed = line_stuck = line_wakes = no_line = no_bias = deaf_watch = rdma_never = rdma_goes_on = rdma_runs = given_out1 = false; jack_asleep = true; jack_woken = jack_threads = 0; out_n = 0; kind = 0;
  tries[0] = keys[0] = 0; tries_refused[0] = tries_refused[1] = false; display_off = 0; arg_jack = -1; fixes32 = 0; memset((void *)&b2l_aud_svc, 0, sizeof b2l_aud_svc);

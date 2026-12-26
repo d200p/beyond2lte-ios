@@ -342,6 +342,58 @@ others(void)
 
 static uint8_t bytes[1 << 20];
 
+/* A file mapped for others to see, writable: what mmap(2) says of it, a program's stores, and the last munmap(2) */
+static void
+map_file(vnode_t vp)
+{
+	struct vnop_mmap_args a = { .a_vp = vp, .a_fflags = PROT_WRITE };
+
+	CHECK(apfs_rw_mmap(&a) == 0);
+	vp->use += !vp->mapped;                 /* (ubc_map: one reference for all of its mappings) */
+	vp->mapped = true;
+}
+
+static void
+unmap_file(vnode_t vp)
+{
+	struct vnop_mnomap_args a = { .a_vp = vp };
+
+	CHECK(vp->mapped && apfs_rw_mnomap(&a) == 0);
+	vp->mapped = false;
+	vp->use--;
+}
+
+static void
+store(vnode_t vp, uint64_t off, const void *from, uint32_t n)
+{
+	const uint8_t *p = from;
+
+	CHECK(vp->mapped && off + n <= vp->size);
+	while (n != 0) {
+		const uint32_t in = (uint32_t)(off % PAGE_SIZE), some = MIN(n, (uint32_t)PAGE_SIZE - in);
+		struct page *pg;
+
+		CHECK(page_get(vp, off / PAGE_SIZE, vp->size, false, &pg) == 0);
+		memcpy(pg->data + in, p, some);
+		pg->dirty = true;               /* (in no cluster: fsync(2) does not look for it) */
+		p += some, off += some, n -= some;
+	}
+}
+
+/* Pages of VP that only a mapping wrote and nobody has sent out yet */
+static bool
+stored_only(vnode_t vp)
+{
+	for (int c = 0; c < PAGE_CHAINS; c++) {
+		for (struct page *p = vp->pages[c]; p != NULL; p = p->next) {
+			if (p->dirty && p->index * PAGE_SIZE < vp->size) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 /* Fills the volume with a file NAME until no more than KEEP blocks are free */
 static void
 fill(const char *name, uint64_t keep)
@@ -547,6 +599,7 @@ case_late(void)
 	struct page *pg;
 
 	CHECK(set_size(vp, 4 * PAGE_SIZE) == 0);
+	map_file(vp);
 	fill("big", APFS_RW_RESERVE_DATA);
 	CHECK(page_get(vp, 2, 4 * PAGE_SIZE, false, &pg) == 0);
 	memset(pg->data, 7, PAGE_SIZE);
@@ -558,6 +611,7 @@ case_late(void)
 	ALIVE();
 	CHECK(unlink_name(root, "big") == 0);
 	CHECK(fsync_it(vp) == 0 && !pg->dirty);
+	unmap_file(vp);
 	vnode_put(vp);
 	ALIVE();
 }
@@ -1481,6 +1535,172 @@ case_emptied(void)
 	ALIVE();
 }
 
+/* The list of the files that may have pages to write is whole; when all are out, only what is mapped is in it */
+static void
+listed(void)
+{
+	struct apfs_rwmount *rm = VOLUME;
+	struct apfs_rwnode **end = &rm->rm_marked;
+	uint64_t last = 0;
+	uint32_t n = 0;
+
+	for (struct apfs_rwnode *node = rm->rm_marked; node != NULL; node = node->n_mark_next, n++) {
+		CHECK(node->n_marked && node->n_mark_order > last && NODE(node->n_vp) == node);
+		CHECK(node->n_mapped == node->n_vp->mapped && (node->n_mapped || node->n_late));
+		last = node->n_mark_order;
+		end = &node->n_mark_next;
+	}
+	CHECK(rm->rm_marked_end == end && rm->rm_nmarked == n && rm->rm_missed == 0);
+	for (vnode_t vp = vnodes; vp != NULL; vp = vp->next) {
+		CHECK(vp->hold == 0 && (!vp->mapped || NODE(vp)->n_marked));
+	}
+}
+
+static vnode_t meanwhile_vp;
+static int meanwhile_does;
+
+/* Another thread's write, or its store and munmap(2), as soon as the file's pages are out and before the list is looked at */
+static void
+meanwhile(vnode_t vp)
+{
+	const int what = meanwhile_does;
+
+	if (vp != meanwhile_vp || what == 0) {
+		return;
+	}
+	meanwhile_does = 0;
+	if (what == 1) {
+		CHECK(put_bytes(vp, 5, "meanwhile", 9, 0) == 0);
+	} else {
+		store(vp, 5, "meanwhile", 9);
+		unmap_file(vp);
+	}
+}
+
+/* Round 161: a commit and sync(2) ask for the pages of the files that may have some, and never miss one */
+static void
+case_listed(void)
+{
+	struct apfs_rwmount *rm;
+	vnode_t vp[60], a, b;
+	uint8_t got[32];
+	char name[16];
+
+	/* sixty files that are there, and nothing to write: nobody is asked; three are written: three are */
+	for (int i = 0; i < 60; i++) {
+		(void)snprintf(name, sizeof(name), "r%d", i);
+		vp[i] = opened(root, name, VREG);
+		CHECK(put_bytes(vp[i], 0, "0123456789abcdefghij", 20, 0) == 0);
+	}
+	rm = VOLUME;
+	CHECK(rm->rm_nmarked == 60 && apfs_rw_sync(&mnt, 0, NULL) == 0 && rm->rm_nmarked == 0 && dirty_pages() == 0);
+	msyncs = 0;
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && msyncs == 0);
+	for (int i = 10; i < 40; i += 10) {
+		CHECK(put_bytes(vp[i], 3, "XYZ", 3, 0) == 0 && put_bytes(vp[i], 9, "W", 1, 0) == 0);
+	}
+	CHECK(rm->rm_nmarked == 3 && apfs_rw_sync(&mnt, 0, NULL) == 0 && msyncs == 3 && rm->rm_nmarked == 0 && dirty_pages() == 0);
+	listed();
+	/* a mapping nobody can write through is none; one that somebody can stays in the list, and so does what was stored last */
+	{
+		struct vnop_mmap_args m = { .a_vp = vp[1], .a_fflags = 1 };
+
+		CHECK(apfs_rw_mmap(&m) == 0 && rm->rm_nmarked == 0);
+	}
+	map_file(vp[2]), map_file(vp[3]), map_file(vp[3]);
+	CHECK(rm->rm_nmarked == 2 && apfs_rw_sync(&mnt, 0, NULL) == 0 && rm->rm_nmarked == 2);
+	store(vp[2], 5, "mapped", 6), store(vp[3], 5, "MAPPED", 6);
+	unmap_file(vp[3]);
+	CHECK(rm->rm_nmarked == 2 && apfs_rw_sync(&mnt, 0, NULL) == 0 && dirty_pages() == 0);
+	listed();
+	CHECK(rm->rm_nmarked == 1 && NODE(vp[2])->n_marked);
+	store(vp[2], 5, "again!", 6);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && dirty_pages() == 0);
+	/* written again while its pages go out, or stored into and unmapped: it stays for the next time */
+	pushed = meanwhile;
+	for (int what = 1; what <= 2; what++) {
+		meanwhile_vp = what == 1 ? vp[4] : vp[2];
+		meanwhile_does = what;
+		CHECK(what == 2 || put_bytes(vp[4], 0, "4", 1, 0) == 0);
+		CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && meanwhile_does == 0 && rm->rm_nmarked == 3 - (uint32_t)what && dirty_pages() == 1);
+		CHECK(NODE(meanwhile_vp)->n_marked && apfs_rw_sync(&mnt, 0, NULL) == 0 && dirty_pages() == 0);
+	}
+	pushed = NULL;
+	CHECK(rm->rm_nmarked == 0);
+	/* files that go while they are in it: the first, one in the middle, the last; and one more after them */
+	for (int i = 50; i < 60; i++) {
+		CHECK(put_bytes(vp[i], 0, "gone", 4, 0) == 0);
+	}
+	for (int i = 50; i < 60; i += i == 50 ? 4 : 5) {
+		vnode_put(vp[i]);
+		vnode_end(vp[i]);
+	}
+	CHECK(rm->rm_nmarked == 7 && put_bytes(vp[5], 0, "five", 4, 0) == 0 && rm->rm_nmarked == 8);
+	msyncs = 0;
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && msyncs == 8 && dirty_pages() == 0);
+	listed();
+	/* no room for a page: its file stays until there is, and is out then */
+	CHECK(set_size(vp[6], 4 * PAGE_SIZE) == 0);
+	map_file(vp[6]);
+	fill("big", APFS_RW_RESERVE_DATA - 60);
+	store(vp[6], 2 * PAGE_SIZE, "late", 4);
+	unmap_file(vp[6]);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && dirty_pages() == 1 && NODE(vp[6])->n_marked);
+	CHECK(unlink_name(root, "big") == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0 && dirty_pages() == 0);
+	CHECK(fsync_it(vp[6]) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	listed();
+	CHECK(rm->rm_nmarked == 0);
+	/* a page nobody told of is found when all files are looked at, and said; not before, and not when nothing changed since */
+	store((vp[7]->mapped = true, vp[7]), 1, "lost", 4);
+	vp[7]->mapped = false;
+	CHECK(rm->rm_ops != rm->rm_walk_ops && apfs_rw_sync(&mnt, 0, NULL) == 0 && dirty_pages() == 1 && rm->rm_missed == 0 && rm->rm_n_walk == 0);
+	model_now += 301 * NSEC_PER_SEC;
+	msyncs = 0;
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && dirty_pages() == 0 && rm->rm_missed == 1 && rm->rm_n_walk == 1 && msyncs >= 57);
+	model_now += 301 * NSEC_PER_SEC;
+	rm->rm_walk_ops = rm->rm_ops;
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && rm->rm_n_walk == 1);
+	/* a file that is in the list is not one it missed */
+	CHECK(put_bytes(vp[8], 0, "eight", 5, 0) == 0);
+	map_file(vp[9]);
+	store(vp[9], 0, "nine!", 5);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && rm->rm_n_walk == 2 && rm->rm_missed == 1);
+	unmap_file(vp[9]);
+	/* the phone goes off: all of them, whatever the time */
+	store((vp[7]->mapped = true, vp[7]), 10, "last", 4);
+	vp[7]->mapped = false;
+	CHECK(put_bytes(vp[8], 5, "8", 1, 0) == 0);
+	apfs_rw_sync_all();
+	CHECK(dirty_pages() == 0 && rm->rm_n_walk == 3 && !rm->rm_dirty);
+	/* b2l_apfs_marks=0: every file, every time, as before */
+	apfs_rw_marks = 0;
+	msyncs = 0;
+	CHECK(put_bytes(vp[8], 6, "8", 1, 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0 && msyncs >= 57 && dirty_pages() == 0 && rm->rm_missed == 2);
+	apfs_rw_marks = 1;
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	for (int i = 0; i < 60; i++) {
+		if (i != 50 && i != 54 && i != 59) {
+			vnode_put(vp[i]);
+		}
+	}
+	/* and all of it is there without power */
+	crash();
+	CHECK(mount_it() == 0);
+	a = opened(root, "r2", VREG), b = opened(root, "r4", VREG);
+	CHECK(get_bytes(a, 0, got, 20) == 20 && memcmp(got, "01234meanwhileefghij", 20) == 0);
+	CHECK(get_bytes(b, 0, got, 20) == 20 && memcmp(got, "41234meanwhileefghij", 20) == 0);
+	vnode_put(a), vnode_put(b);
+	a = opened(root, "r3", VREG), b = opened(root, "r54", VREG);
+	CHECK(get_bytes(a, 0, got, 20) == 20 && memcmp(got, "01234MAPPEDbcdefghij", 20) == 0);
+	CHECK(get_bytes(b, 0, got, 20) == 20 && memcmp(got, "gone456789abcdefghij", 20) == 0);
+	vnode_put(a), vnode_put(b);
+	a = opened(root, "r7", VREG), b = opened(root, "r9", VREG);
+	CHECK(get_bytes(a, 0, got, 20) == 20 && memcmp(got, "0lost56789lastefghij", 20) == 0);
+	CHECK(get_bytes(b, 0, got, 20) == 20 && memcmp(got, "nine!56789abcdefghij", 20) == 0);
+	vnode_put(a), vnode_put(b);
+	ALIVE();
+}
+
 /* ---- programs at random, and crashes ---- */
 
 #define FILES 24
@@ -1491,7 +1711,7 @@ static struct file {
 	uint32_t size;
 	uint8_t *data;
 } files[DIRS][FILES];
-static uint64_t counts[8];
+static uint64_t counts[8], stores;
 
 static vnode_t
 directory(int d)
@@ -1598,6 +1818,27 @@ step(void)
 			m->size = 0;
 			memset(m->data, 0, BIG);
 		}
+	} else if (what < 7 && m->size != 0) {
+		const uint32_t off = rnd(m->size), some = 1 + rnd(40000), n = MIN(some, m->size - off);
+		uint64_t p = 0, run = 0, b = off / 4096;
+
+		/* through a mapping, where the file has its blocks (nobody promises a store any); it may stay mapped for long */
+		while (b <= (off + n - 1) / 4096 && apfs_fs_map(&VOLUME->rm_v, NODE(vp)->n_id, b, 1, false, &p, &run) == 0 && p != 0) {
+			b++;
+		}
+		map_file(vp);
+		if (b > (off + n - 1) / 4096) {
+			for (uint32_t i = 0; i < n; i++) {
+				bytes[i] = (uint8_t)rnd(256);
+			}
+			store(vp, off, bytes, n);
+			memcpy(m->data + off, bytes, n);
+			m->sure = false;
+			stores++;
+		}
+		if (rnd(2)) {
+			unmap_file(vp);
+		}
 	} else if (what < 50) {
 		uint32_t off = rnd(3) ? rnd(m->size + 1) : rnd(BIG), n = 1 + rnd(rnd(3) ? 9000 : 120000);
 		const int flags = rnd(8) == 0 ? IO_APPEND : 0;
@@ -1689,7 +1930,7 @@ step(void)
 			DIE("fsync d%d/f%d: %d (%s), %llu free, %llu promised", d, f, error, VOLUME->rm_w.why ? VOLUME->rm_w.why : "",
 			    (unsigned long long)SPACE(), (unsigned long long)VOLUME->rm_promised);
 		}
-		m->sure = !power_gone;                          /* (its bytes; its name goes with the same transaction) */
+		m->sure = !power_gone && !stored_only(vp);      /* (its bytes; its name goes with the same transaction) */
 		counts[5]++;
 	} else {
 		compare(d, f, true);
@@ -1699,6 +1940,11 @@ step(void)
 	}
 	vnode_put(dvp);
 	others();
+	for (vnode_t v = vnodes; v != NULL; v = v->next) {
+		if (v->mapped && rnd(60) == 0) {
+			unmap_file(v);
+		}
+	}
 	if (VOLUME->rm_broken) {
 		DIE("the volume stopped: %s (%s)", VOLUME->rm_broken_why, VOLUME->rm_w.why ? VOLUME->rm_w.why : "");
 	}
@@ -2038,7 +2284,7 @@ database(void)
 		}
 		if (rnd(4) != 0) {
 			CHECK(fsync_it(vp) == 0);
-			m->sure = !power_gone;
+			m->sure = !power_gone && !stored_only(vp);
 			synced++;
 		}
 	}
@@ -2091,6 +2337,7 @@ case_random(int rounds)
 				DIE("%d pages written by programs have no room: %llu free", dirty_pages(), (unsigned long long)SPACE());
 			}
 			CHECK(VOLUME->rm_promised == 0);
+			listed();
 			for (int d = 0; d < DIRS; d++) {
 				for (int f = 0; f < FILES; f++) {
 					compare(d, f, true);
@@ -2111,9 +2358,9 @@ case_random(int rounds)
 		all_sure();
 	}
 	fprintf(stdout, "%llu steps, %d crashes; %llu writes, %llu truncations, %llu removals, %llu renames, %llu clones, %llu fsyncs, "
-	    "%llu refused for want of room; %llu blocks written\n", (unsigned long long)steps, rounds, (unsigned long long)counts[0],
+	    "%llu refused for want of room; %llu stores; %llu blocks written\n", (unsigned long long)steps, rounds, (unsigned long long)counts[0],
 	    (unsigned long long)counts[1], (unsigned long long)counts[2], (unsigned long long)counts[3], (unsigned long long)counts[4],
-	    (unsigned long long)(counts[5] + synced), (unsigned long long)counts[7], (unsigned long long)dev_writes);
+	    (unsigned long long)(counts[5] + synced), (unsigned long long)counts[7], (unsigned long long)stores, (unsigned long long)dev_writes);
 }
 
 int
@@ -2127,7 +2374,7 @@ main(int argc, char **argv)
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "refused", case_refused }, { "emptied", case_emptied },
 		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
-		{ "spared", case_spared },
+		{ "spared", case_spared }, { "listed", case_listed },
 	};
 	const uint32_t absent = 0xffffffffu, zeroes = 0xfffffffeu;
 	uint32_t *map, held = 0;

@@ -105,6 +105,8 @@ static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thr
     *thread = NULL; launches++; fn(arg, 0); return KERN_SUCCESS;
 }
 static void thread_deallocate(thread_t thread) { (void)thread; }
+void thread_set_thread_name(thread_t thread, const char *name);
+void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; assert(!strncmp(name, "b2l ", 4)); }
 '''
 post = r'''
 static void reset(int requested) {

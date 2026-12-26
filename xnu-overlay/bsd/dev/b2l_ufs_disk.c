@@ -30,6 +30,7 @@
 #include "../kern/b2l_native_cache.h"
 #include "b2l_build_profile.h"
 #include "../kern/b2l_cache_core.h"
+extern void thread_set_thread_name(thread_t, const char *);
 
 struct b2l_ufs_view {
 	uint64_t base, size;
@@ -242,6 +243,7 @@ b2l_io_start(void)
 	for (unsigned i = 0; i < B2L_IO_THREADS; i++) {
 		thread_t thread;
 		if (kernel_thread_start(b2l_io_thread, NULL, &thread) != KERN_SUCCESS) break;
+		thread_set_thread_name(thread, "b2l disk");
 		thread_deallocate(thread);
 		b2l_io_threads++;
 	}

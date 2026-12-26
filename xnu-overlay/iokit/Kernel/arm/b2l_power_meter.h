@@ -20,6 +20,7 @@
 #define B2L_METER_SUB           1
 #define B2L_METER_RAILS         8       /* at most, of one chip */
 #define B2L_METER_GPU           0       /* the second chip's first */
+#define B2L_METER_DISK          7       /* the main chip's last: 37 mW with the disk's link asleep, some 460 awake, 540 at full speed */
 
 #define B2L_METER_ENABLE        0x80    /* CTRL3 */
 #define B2L_METER_POINTER       0x3f    /* CTRL3: which byte DATA is */

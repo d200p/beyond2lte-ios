@@ -53,9 +53,8 @@
 #include "b2l_rtc.h"
 #include "../../../bsd/dev/ssp/b2l_hub_supply.h"
 #include "B2LSurface.h"
+extern "C" void thread_set_thread_name(thread_t, const char *);
 
-extern "C" void b2l_task_dump(const char *name);
-extern "C" void b2l_cpu_clock_measure(void);
 extern "C" void b2l_cores_want(bool less);            /* B2LCPU.cpp; nothing before its trial */
 extern "C" void b2l_bus_rests(void);
 extern "C" unsigned b2l_cpu_load_each(uint64_t *busy, uint64_t *idle, unsigned slots);
@@ -465,9 +464,7 @@ class B2LMali : public IOService {
 	static uint32_t acpmRead(void *ctx, uint32_t offset);
 	static void acpmWrite(void *ctx, uint32_t offset, uint32_t value);
 	static void acpmMailboxWrite(void *ctx, uint32_t offset, uint32_t value);
-	void acpmDump();
 	void readTemperatures(int *temperatures);
-	void busyDump(unsigned second);
 	bool setRate(uint32_t domain, uint32_t khz);
 	bool setCluster(unsigned cluster, uint32_t khz);
 	void memoryClock();
@@ -1414,64 +1411,6 @@ B2LMali::acpmMailboxWrite(void *ctx, uint32_t offset, uint32_t value)
 }
 
 /*
- * The firmware's description of the channels in use, as words, for offline
- * reading. Not all of the SRAM can be read: walking every channel and following
- * its offsets froze the bus in 0133. So this reads only these, and each step
- * reaches the log before the next, to date any stall.
- */
-void
-B2LMali::acpmDump()
-{
-	const uint32_t fw = B2L_ACPM_INITDATA;
-	uint32_t table = acpmRead(this, fw + B2L_ACPM_FW_CHANNELS);
-	static const uint32_t channels[] = { B2L_ACPM_CHANNEL_DVFS, 1, B2L_ACPM_CHANNEL_TMU };
-
-	b2l_diag_record("B2L ACPM FW: plugins %x/%u channels %x/%u ap_max %u\n", acpmRead(this, fw), acpmRead(this, fw + 4),
-	    table, acpmRead(this, fw + 12), acpmRead(this, fw + B2L_ACPM_FW_AP_MAX));
-	if (table >= B2L_ACPM_SRAM_BYTES - 16 * B2L_ACPM_CHANNEL_BYTES) {
-		return;
-	}
-	for (unsigned n = 0; n < sizeof(channels) / sizeof(channels[0]); n++) {
-		uint32_t at = table + channels[n] * B2L_ACPM_CHANNEL_BYTES;
-		for (uint32_t i = 0; i < 18; i += 6) {
-			b2l_diag_record("B2L ACPM CH %u +%02x: %x %x %x %x %x %x\n", channels[n], i * 4, acpmRead(this, at + i * 4),
-			    acpmRead(this, at + (i + 1) * 4), acpmRead(this, at + (i + 2) * 4), acpmRead(this, at + (i + 3) * 4),
-			    acpmRead(this, at + (i + 4) * 4), acpmRead(this, at + (i + 5) * 4));
-		}
-	}
-}
-
-/* Who keeps IOKit from going quiet, and where the daemons behind Settings are. */
-void
-B2LMali::busyDump(unsigned second)
-{
-	IOService *root = IOService::getServiceRoot();
-	unsigned listed = 0;
-
-	b2l_diag_record("B2L BUSY: sec=%u root=%u\n", second, root ? root->getBusyState() : 0);
-	IORegistryIterator *services = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
-	while (services != NULL && listed < 24) {
-		IOService *service = OSDynamicCast(IOService, services->getNextObject());
-		if (service == NULL) {
-			if (services->isValid()) {
-				break;
-			}
-			services->reset();
-			continue;
-		}
-		if (service->getBusyState() != 0) {
-			b2l_diag_record("B2L BUSY: %s (%s) %u\n", service->getName(), service->getMetaClass()->getClassName(),
-			    service->getBusyState());
-			listed++;
-		}
-	}
-	OSSafeReleaseNULL(services);
-	b2l_task_dump("configd");
-	b2l_task_dump("timed");
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
-}
-
-/*
  * Ask ACPM for a rate; under runtimeLock. False when no reply came, or when
  * one did not a moment ago and it is not time to ask again (b2l_mali_ask.h).
  * After that the rate is not known: the firmware may have done what it was
@@ -1624,7 +1563,6 @@ b2l_cpu_touch_boost(void)
 void
 B2LMali::clusterBoost()
 {
-	static const unsigned dumps[] = { 60, 120 };
 	int enabled = 1;
 	PE_parse_boot_argn("b2l_cpu_boost", &enabled, sizeof(enabled));
 	lockRuntime();
@@ -1645,8 +1583,8 @@ B2LMali::clusterBoost()
 	struct b2l_cores_rule cores = {};
 	unsigned bigStep = 0, told = 0;
 	int holding = 0;
-	bool measured = false, wasStandby = false, touched = false, blind = false;
-	unsigned dumped = 0, changes = 0, reads = 0, percent = 0, touches = 0;
+	bool wasStandby = false, touched = false, blind = false;
+	unsigned changes = 0, reads = 0, percent = 0, touches = 0;
 	uint32_t busiest[B2L_CPU_CLUSTERS] = {};
 	uint32_t rates[B2L_CPU_CLUSTERS];
 
@@ -1683,9 +1621,6 @@ B2LMali::clusterBoost()
 		}
 		const uint64_t looked = passed;
 		passed = pass;
-		if (dumped < sizeof(dumps) / sizeof(dumps[0]) && nowNS() >= dumps[dumped] * 1000000000ull) {
-			busyDump(dumps[dumped++]);
-		}
 		/* A touch wakes this thread early: too short a time to measure a load. */
 		if (nowNS() - sampled >= every * 750000ull) {
 			uint64_t nowBusy[B2L_CPU_SLOTS] = {}, nowIdle[B2L_CPU_SLOTS] = {}, used = 0, total = 0;
@@ -1744,7 +1679,6 @@ B2LMali::clusterBoost()
 				reported = passed;
 			}
 		}
-		bool raised = false;
 		/* Display off: standby rates, and boot rates at most under load. Round 147: not while the phone draws for another
 		 * display, which would get 520 MHz to draw and encode with: then as with its own display on. */
 		const bool dark = b2l_fb_display_is_off(), drew = drawing.on;
@@ -1783,14 +1717,9 @@ B2LMali::clusterBoost()
 					rates[i] = 0;           /* not known: asked for again after a pause */
 					continue;
 				}
-				raised |= want == b2l_cpu_clusters[i].boost_khz;
 				rates[i] = want;
 				changes++;
 			}
-		}
-		if (raised && !measured) {
-			measured = true;
-			b2l_cpu_clock_measure();
 		}
 	}
 }
@@ -1854,7 +1783,6 @@ B2LMali::acpmStart()
 	acpm = { this, acpmRead, acpmWrite, acpmMailboxWrite, acpmDelay };
 
 	b2l_diag_record("B2L ACPM: reading channel table\n");
-	acpmDump();
 	int temperatures[B2L_TMU_COUNT] = { -1, -1, -1, -1, -1 };
 	if (b2l_acpm_open(&acpm, B2L_ACPM_CHANNEL_TMU, &acpmTmu)) {
 		readTemperatures(temperatures);
@@ -1902,6 +1830,7 @@ B2LMali::acpmStart()
 		release();
 		return;
 	}
+	thread_set_thread_name(thread, "b2l clocks");
 	thread_deallocate(thread);
 }
 
@@ -4483,6 +4412,7 @@ B2LMali::start(IOService *provider)
 	if (queueLock != NULL) {
 		retain();
 		if (kernel_thread_start(&B2LMali::queueMain, this, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "b2l gpu queue");
 			thread_deallocate(thread);
 			asyncJobs = true;
 		} else {
@@ -4510,6 +4440,7 @@ B2LMali::start(IOService *provider)
 		release();
 		return false;
 	}
+	thread_set_thread_name(thread, "b2l gpu start");
 	thread_deallocate(thread);
 	return true;
 }

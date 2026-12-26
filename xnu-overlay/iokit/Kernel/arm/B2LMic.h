@@ -249,15 +249,21 @@ static void b2l_mic_out(volatile uint8_t *p0, uint32_t bank, uint32_t cons, uint
 }
 
 /* ---- the codec's SPI, by hand: mode 0, most significant bit first; 32 bits of address (its top bit: a read), 16 of
- * padding, 16 of value. The chip takes 25 MHz; this is a few hundred kHz. ---- */
+ * padding, 16 of value. The chip takes 25 MHz; this is one or two.
+ *
+ * Round 161: half a clock was a microsecond of waiting, and one look at the jack 50 ms of a processor, every two seconds
+ * with the display on. A read of the pins' own register is wait enough: it is answered after the write before it has got to
+ * the pins, some tenth of a microsecond later. Should the codec not say who it is that way, it is asked slowly as before. ---- */
+static bool b2l_mic_slow;
+static void b2l_mic_half(volatile uint8_t *p0) { if (b2l_mic_slow) IODelay(1); else (void)b2l_aud_rd(p0, B2L_MIC_GPP0 + 4); }
 static uint8_t b2l_mic_byte(volatile uint8_t *p0, uint8_t out)
 {
     uint8_t in = 0;
     for (int b = 7; b >= 0; b--) {
         b2l_aud_bits(p0, B2L_MIC_GPP0 + 4, 1u << B2L_MIC_CLK | 1u << B2L_MIC_MOSI, ((out >> b) & 1u) << B2L_MIC_MOSI);
-        IODelay(1);
+        b2l_mic_half(p0);
         b2l_aud_bits(p0, B2L_MIC_GPP0 + 4, 1u << B2L_MIC_CLK, 1u << B2L_MIC_CLK);
-        IODelay(1);
+        b2l_mic_half(p0);
         in = (uint8_t)(in << 1 | ((b2l_aud_rd(p0, B2L_MIC_GPP0 + 4) >> B2L_MIC_MISO) & 1u));
     }
     b2l_aud_bits(p0, B2L_MIC_GPP0 + 4, 1u << B2L_MIC_CLK, 0);
@@ -392,7 +398,12 @@ static bool b2l_codec_wake(struct b2l_mic *c, uint32_t who)
         IOSleep(1);
         id = b2l_mic_read(c, 0);
         if (id == B2L_MIC_ID) done = b2l_mic_read(c, 0x1880);
-        if (ms >= 20 && id != B2L_MIC_ID) break;
+        if (ms >= 20 && id != B2L_MIC_ID) {
+            if (b2l_mic_slow) break;
+            b2l_mic_slow = true;
+            b2l_diag_record("B2L MIC: the codec is not heard at the fast clock (%04x): slowly from now on\n", id);
+            ms = 0;
+        }
     }
     if (id != B2L_MIC_ID) {
         b2l_diag_record("B2L MIC: the codec does not answer: register 0 is %04x, not 6371\n", id);
@@ -1014,10 +1025,12 @@ static void b2l_mic_thread(void *, wait_result_t)
         }
     }
 }
+extern "C" void thread_set_thread_name(thread_t, const char *);
 static bool b2l_mic_thread_start(void)
 {
     thread_t th;
     if (kernel_thread_start(b2l_mic_thread, nullptr, &th) != KERN_SUCCESS) return false;
+    thread_set_thread_name(th, "b2l microphone");
     thread_deallocate(th);
     return true;
 }

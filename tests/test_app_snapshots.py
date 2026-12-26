@@ -6,7 +6,7 @@ as known, and not with b2l_sb_jpeg=0. tests/test_kbd_library.py has the whole li
 import pathlib, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 s = (ROOT / 'userspace/b2l-kbd.c').read_text(encoding='utf-8')
-PART = s[s.index('/* ---- the pictures SpringBoard keeps'):s.index('#include "b2l-camera-app.h"')]
+PART = s[s.index('/* ---- the pictures SpringBoard keeps'):s.index('/* ---- the corners of a window that opens')]
 assert s.count('\t\tsnapshot_install(args);\n') == 1
 BEFORE = r'''
 #include <stdio.h>

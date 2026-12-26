@@ -60,9 +60,12 @@ static struct {
 /*
  * Round 151: the link asleep (b2l_ufs_link.h) when nothing was asked of the disk for B2L_UFS_REST_AFTER_MS, in force once
  * b2l_ufs_transport_rest() has tried it. Everything here is under the mutex: a thread that takes a slot finds the link
- * awake, or wakes it, and it is put to sleep only with no slot taken and no flush to come.
+ * awake, or wakes it, and it is put to sleep only with no slot taken.
+ * Round 161: after 25 ms, where it was 200 (Samsung's kernel waits 16), and with the later flush still to come too. Awake
+ * the link costs some 420 mW, and it is back in a few tenths of a millisecond: to wait half a second for a flush cost more
+ * than a thousand times the second waking it saved, and with a write every second the link would hardly ever have slept.
  */
-#define B2L_UFS_REST_AFTER_MS   200u
+#define B2L_UFS_REST_AFTER_MS   25u
 #define B2L_UFS_REST_TRIES      8u
 enum { B2L_REST_AWAKE, B2L_REST_ASLEEP, B2L_REST_BETWEEN };
 
@@ -174,9 +177,7 @@ rest_look(thread_call_param_t a, thread_call_param_t b)
 	now = mach_absolute_time();
 	rest.set = 0;
 	if (rest.may && rest.state == B2L_REST_AWAKE && !queue.busy && !host.poisoned) {
-		if (queue.armed || queue.flushing) {
-			rest_look_at(now + rest.after);         /* the later flush first: it would only wake the link again */
-		} else if (now - rest.last < rest.after) {
+		if (now - rest.last < rest.after) {
 			rest_look_at(rest.last + rest.after);
 		} else {
 			(void)rest_sleep();

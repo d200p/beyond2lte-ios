@@ -26,7 +26,8 @@
  * apps are told which motion sensors the phone has (b2l-motion.h), and so is
  * locationd, which gets the library for that and nothing else of it. Round 148: the
  * Camera app is told which cameras there are (b2l-camera-app.h). Round 159:
- * SpringBoard keeps the pictures of the apps as JPEG (snapshot_install).
+ * SpringBoard keeps the pictures of the apps as JPEG (snapshot_install). Round
+ * 161: and gives their windows the display's own corners (corner_install).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -488,6 +489,94 @@ snapshot_install(const char *args)
 	console_line("B2L SB SNAPSHOT: the apps' pictures are kept as JPEG, not PNG (b2l_sb_jpeg)\n");
 }
 
+/* ---- the corners of a window that opens ---- */
+
+/*
+ * SpringBoard tells every app how round the corners of its window are, and the
+ * app cuts its own picture with them while the window moves. For the main window
+ * it takes the number from a table by the screen's size in points
+ * (SpringBoardHome): 55 for 393 by 852, the iPhones of that size. The window
+ * itself SpringBoard cuts with the display's own radius, MobileGestalt's
+ * DeviceCornerRadius, which is 30 here (uefi/XnuLoader/DeviceTree.c). So an app
+ * that had just opened filled the display for a tenth of a second with corners
+ * of 55 points on a glass of 30, the wallpaper showing in between, and then they
+ * jumped to nothing (boot 176).
+ *
+ * All five users of the table make a BSCornerRadiusConfiguration of it with one
+ * method, and no window is rounder than the glass: what is more than the display's
+ * radius becomes it, anything less stays. b2l_sb_corner=0 turns it off.
+ */
+struct corner_radii {
+	double top_left, bottom_left, bottom_right, top_right;
+};
+typedef id (*corner_fn)(id self, SEL cmd, struct corner_radii r);
+static corner_fn corner_original;
+static double corner_glass = -1;                /* not asked for yet; 0: not known */
+
+static double
+corner_of_the_glass(void)
+{
+	double glass = corner_glass;
+
+	if (glass < 0) {
+		CFTypeRef (*answer)(CFStringRef, CFDictionaryRef) =
+		    (CFTypeRef (*)(CFStringRef, CFDictionaryRef))dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+		CFTypeRef number = answer != NULL ? answer(CFSTR("DeviceCornerRadius"), NULL) : NULL;
+
+		if (number == NULL || CFGetTypeID(number) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue((CFNumberRef)number, kCFNumberDoubleType, &glass) || !(glass >= 1 && glass <= 100)) {
+			glass = 0;
+		}
+		if (number != NULL) {
+			CFRelease(number);
+		}
+		corner_glass = glass;
+	}
+	return glass;
+}
+
+static double
+corner_within(double radius, double glass)
+{
+	return glass > 0 && radius > glass ? glass : radius;
+}
+
+static id
+corner_init(id self, SEL cmd, struct corner_radii r)
+{
+	const double glass = corner_of_the_glass();
+
+	r.top_left = corner_within(r.top_left, glass);
+	r.bottom_left = corner_within(r.bottom_left, glass);
+	r.bottom_right = corner_within(r.bottom_right, glass);
+	r.top_right = corner_within(r.top_right, glass);
+	return corner_original(self, cmd, r);
+}
+
+static void
+corner_install(const char *args)
+{
+	static const char before[] = "@48@0:8{", after[] = "=dddd}16";
+
+	if (strcmp(getprogname(), "SpringBoard") != 0 || boot_number(args, "b2l_sb_corner", 1) != 1) {
+		return;
+	}
+	Class c = objc_lookUpClass("BSCornerRadiusConfiguration");
+	Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName("sbh_initWithCornerMetrics:")) : NULL;
+	const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+	const size_t length = types != NULL ? strlen(types) : 0;
+
+	/* four numbers of 8 bytes, whatever their structure is called */
+	if (length < sizeof(before) + sizeof(after) - 2 || strncmp(types, before, sizeof(before) - 1) != 0 ||
+	    strcmp(types + length - (sizeof(after) - 1), after) != 0) {
+		console_line("B2L SB CORNER: SpringBoard's method is not as known: the windows' corners stay as its table has them\n");
+		return;
+	}
+	corner_original = (corner_fn)method_getImplementation(m);
+	method_setImplementation(m, (IMP)corner_init);
+	console_line("B2L SB CORNER: no window is rounder than the display (b2l_sb_corner)\n");
+}
+
 #include "b2l-camera-app.h"
 
 /* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
@@ -578,6 +667,7 @@ b2l_kbd_start(void)
 		hole_start(args);
 		rate_install(args);
 		snapshot_install(args);
+		corner_install(args);
 		camera_app_install(args);
 #ifdef B2L_IPA_LIBRARY
 		/* Round 153: the installer of .ipa files (userspace/ipa27), a library of its own, in SpringBoard alone. */

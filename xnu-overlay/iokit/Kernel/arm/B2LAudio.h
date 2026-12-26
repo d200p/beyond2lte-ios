@@ -1223,6 +1223,9 @@ static void b2l_aud_quicken(struct b2l_aud_bus *b)
     b2l_aud_bus_free(b);
 }
 /* Hand the running path (ring silent, bot@40 in standby out of reset) to the service; false if it cannot start. */
+#ifndef B2L_AUDIO_HOST_TEST
+extern "C" void thread_set_thread_name(thread_t, const char *);
+#endif
 static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, int32_t *ring)
 {
     struct b2l_aud_svc *s = &b2l_aud_svc;
@@ -1247,6 +1250,7 @@ static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, 
 #ifndef B2L_AUDIO_HOST_TEST
     thread_t th;
     if (kernel_thread_start(b2l_aud_svc_thread, nullptr, &th) != KERN_SUCCESS) return false;
+    thread_set_thread_name(th, "b2l speakers");
     thread_deallocate(th);
 #endif
     __atomic_store_n(&s->running, true, __ATOMIC_RELEASE);

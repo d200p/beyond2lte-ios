@@ -56,6 +56,7 @@
 #include "b2l_product_id.h"
 #include "B2LMic.h"
 #include "B2LJack.h"
+extern "C" void thread_set_thread_name(thread_t, const char *);
 
 extern "C" void proc_selfname(char *buf, int size);
 extern "C" int proc_selfpid(void);
@@ -326,6 +327,7 @@ B2LSound::start(IOService *provider)
 	thread_t th;
 	retain();
 	if (kernel_thread_start(&B2LSound::soundThread, this, &th) == KERN_SUCCESS) {
+		thread_set_thread_name(th, "b2l sound start");
 		thread_deallocate(th);
 	} else {
 		release();

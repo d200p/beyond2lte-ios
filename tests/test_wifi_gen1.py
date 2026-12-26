@@ -167,6 +167,8 @@ static kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread
     return KERN_SUCCESS;
 }
 static void thread_deallocate(thread_t thread) { assert(thread == (thread_t)&thread_starts); threads_released++; }
+void thread_set_thread_name(thread_t thread, const char *name);
+void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; assert(!strncmp(name, "b2l ", 4)); }
 void read_frandom(void *p, unsigned n) {
     assert(mode >= 11 && (n == 128 || (mode >= 23 && (n == 32 || n == 4))));   /* mode 23: SNonce, xid */
     static unsigned nonces;

@@ -197,3 +197,20 @@ for ever. Two causes, both of this driver:
   PosterBoard use it), and the two about counting what a directory holds, for which iOS's own "nobody counts here" is now the answer.
 
 `tests/test_apfs_rw.py marks`. What iOS still asks in vain is in the kernel's log as `B2L MISS: fsctl apfs`.
+
+## Round 161: only the files that have something to write are asked
+
+A commit, and `sync(2)`, first want every changed page on the device. Both asked for them of every file the kernel holds, tens of thousands,
+nearly all of them only read, page by page: with the phone at rest that was launchd's `sync(2)`, 0.8 to 0.95 s of a processor in every
+30 (boot 176), on both volumes; in use the commit's every five seconds.
+
+A page becomes changed in two ways: `write(2)`, and a shared mapping that may be written. Such a file is put in the mount's list
+(`rw_mark`) and leaves it once all of its pages are out and nobody has put it there again meanwhile; one that is mapped stays until its last
+mapping is gone. XNU tells the file system the protection a mapping can ever have, not the one it has, so `mprotect(2)` hides nothing.
+
+What the list had missed would be a page that a crash loses though a program believed it safe with `sync(2)` (`fsync(2)` does not go by the
+list). So all files are still looked at every five minutes when something was written, and before the phone goes off; a page found that way is
+written, counted and said (`had pages to write and was not in the list`). `b2l_apfs_marks=0` asks all files every time, as before.
+
+`tests/test_apfs_rw.py listed`, stores through mappings in the random programs, and fifteen drivers broken on purpose; one of them, which only
+counts wrongly, was not told and is harmless.

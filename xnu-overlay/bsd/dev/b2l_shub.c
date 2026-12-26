@@ -64,6 +64,7 @@
 #include "ssp/b2l_steps.h"
 #include "ssp/b2l_shub_slot.h"
 #include "ssp/b2l_hub_supply.h"
+extern void thread_set_thread_name(thread_t, const char *);
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void delay(int usec);
@@ -1738,6 +1739,7 @@ b2l_shub_init(void)
 		say("no thread: no sensors\n");
 		return;
 	}
+	thread_set_thread_name(thread, "b2l sensors");
 	thread_deallocate(thread);
 }
 #endif /* ARM64_BOARD_CONFIG_B2L */

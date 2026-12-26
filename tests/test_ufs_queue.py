@@ -774,10 +774,10 @@ int main(int argc, char **argv)
     assert(!b2l_ufs_transport_read(3, 1, big[1]) && is(big[1], 3, 1) && link_up());
     b2l_ufs_transport_rested(r);
     assert(!r[B2L_UFS_REST_TIMES] && r[B2L_UFS_REST_TICKS] && r[B2L_UFS_REST_TICKS] < 100000000u && r[B2L_UFS_REST_WAKE_MOST] == r[B2L_UFS_REST_WAKE_TICKS] && r[B2L_UFS_REST_WAKE_MOST]);
-    wait_for(120000000);
+    wait_for(B2L_UFS_REST_AFTER_MS * 600000);
     assert(link_up());                                  /* not before its time */
     assert(!b2l_ufs_transport_read(3, 1, big[1]));
-    wait_for(150000000);
+    wait_for(B2L_UFS_REST_AFTER_MS * 750000);
     assert(link_up());                                  /* counted from the last request, not from the first */
     wait_for(300000000);
     assert(l.asleep);
@@ -791,12 +791,14 @@ int main(int argc, char **argv)
     slow = 0;
     wait_for(300000000);
     assert(l.asleep);
-    /* A write: its flush comes first, half a second later, and then it sleeps: one time, not two. */
+    /* A write: it sleeps soon after, wakes for its flush half a second later, and sleeps again. */
     const uint32_t sleeps = l.sleeps;
     assert(!b2l_ufs_transport_write(600, 128, big[0]) && !the_same());
     for (unsigned b = 0; b < 128; b++) version[600 + b] = 77;
-    wait_for(1200000000);
-    assert(the_same() && l.sleeps == sleeps + 1 && l.asleep && is(flash[727], 727, 77));
+    wait_for(300000000);
+    assert(l.sleeps == sleeps + 1 && l.asleep && the_call.set);
+    wait_for(900000000);
+    assert(the_same() && l.sleeps == sleeps + 2 && l.asleep && is(flash[727], 727, 77));
     /* Eight threads, with pauses now and then in which it goes to sleep under them. */
     for (unsigned i = 0; i < 12; i++) { all_users(25); assert(!trouble && !host.poisoned); wait_for(690000000 + i * 15000000); }
     wait_for(1200000000);
@@ -848,8 +850,8 @@ int main(int argc, char **argv)
 BROKEN = [
     ('a command to a link that sleeps', 'b2l_ufs_queue.h', '\t\t\trest_wake();\n\t\t\tbreak;', '\t\t\tbreak;'),
     ('asleep with a command on its way', 'b2l_ufs_queue.h', 'rest.state == B2L_REST_AWAKE && !queue.busy &&', 'rest.state == B2L_REST_AWAKE &&'),
-    ('asleep and the flush still to come', 'b2l_ufs_queue.h', 'if (queue.armed || queue.flushing) {', 'if (queue.flushing) {'),
-    ('asleep too early', 'b2l_ufs_queue.h', '} else if (now - rest.last < rest.after) {\n\t\t\trest_look_at(rest.last + rest.after);', '} else if (0) {'),
+    ('awake until the flush', 'b2l_ufs_queue.h', 'if (now - rest.last < rest.after) {', 'if (queue.armed || now - rest.last < rest.after) {'),
+    ('asleep too early', 'b2l_ufs_queue.h', 'if (now - rest.last < rest.after) {', 'if (now < rest.last) {'),
     ('a panic that does not wake it', 'b2l_ufs_transport.c', '    rest_panic();\n', ''),
     ('put away in the wrong order', 'b2l_ufs_link.h', 'e = b2l_link_command(io, B2L_LINK_DME_EXIT, 0, B2L_LINK_ENDED_EXIT, 0);', 'e = B2L_LINK_OK;'),
     ('the clocks stopped before the rest', 'b2l_ufs_link.h', '\tb2l_link_analogue(io, b2l_link_away, sizeof(b2l_link_away) / sizeof(b2l_link_away[0]));\n', ''),

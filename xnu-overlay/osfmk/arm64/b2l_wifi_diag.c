@@ -86,6 +86,7 @@
 #include <arm64/b2l_wifi_doze.h>
 #include <arm64/b2l_wifi_link_rest.h>
 #include "../../bsd/net/b2l_wifi_air.h"
+extern void thread_set_thread_name(thread_t, const char *);
 
 #define wlog(...) b2l_early_trace("B2L WIFI: " __VA_ARGS__)
 #define WIFI_FIRMWARE_BYTES 1297036u
@@ -5754,6 +5755,7 @@ b2l_wifi_diag_start(void)
             wlog("mode %u: thread start failed; no MMIO access\n", mode);
             return;
         }
+        thread_set_thread_name(thread, "b2l wifi");
         thread_deallocate(thread);
         wlog("mode %u: firmware download and boot deferred %u s%s\n", mode, wifi_defer_s,
             wifi_defer_s >= WIFI_DEFER_S ? ", after the Metal test window" : " (b2l_wifi_defer)");

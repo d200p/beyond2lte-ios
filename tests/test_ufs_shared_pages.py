@@ -244,6 +244,8 @@ kernel_thread_start(void (*body)(void *, wait_result_t), void *argument, thread_
 	return pthread_create(thread, NULL, run_thread, argument);
 }
 static void thread_deallocate(thread_t t) { (void)t; }
+void thread_set_thread_name(thread_t thread, const char *name);
+void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; assert(!strncmp(name, "b2l ", 4)); }
 '''
 
 POST = r'''
