@@ -526,8 +526,8 @@ motion_say(void *context)
 
 	(void)context;
 	if (__atomic_exchange_n(&said, now, __ATOMIC_RELAXED) != now) {
-		os_log(log_handle, "motion sensors: told to images %{public}#x, refused by %{public}#x (1 CoreMotion, 2 CoreLocation, 4 locationd); providers %{public}#x",
-		    told, refused, motion_providers);
+		os_log(log_handle, "motion sensors: told to images %{public}#x, refused by %{public}#x (1 CoreMotion, 2 CoreLocation, 4 locationd); providers %{public}#x, steps %{public}#x",
+		    told, refused, motion_providers, motion_counts);
 	}
 }
 
@@ -551,6 +551,7 @@ motion_start(void)
 	if (strcmp(getprogname(), "locationd") == 0 && motion_model_told()) {
 		motion_providers = B2L_MOTION_WIFI;
 	}
+	motion_counts = (sensors & B2L_MOTION_STEPS) != 0 ? B2L_MOTION_STEPS_BIT : 0;
 	motion_heard = motion_say_soon;
 	_dyld_register_func_for_add_image(motion_image_loaded);
 }

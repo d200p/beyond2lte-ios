@@ -68,6 +68,10 @@ b2l_pace_seen10(uint64_t fresh, uint64_t again)
  * comes next, all pull the figure down and no work on the drawing can mend them. The time from where the process that
  * shows the pictures begins one (b2l_pace_began) to its SwapEnd is the drawing's own. When that fits in a refresh, the
  * picture was begun late; when not, the GPU or the processor was.
+ *
+ * Round 159: a picture that takes 19 ms and comes 215 ms after the last one was not late for the processor, as boot 175's
+ * log had it 5 to 14 times in every half minute: nobody had asked for it until then. When a refresh and more had gone by
+ * before it was begun, it was begun late, however long it took.
  */
 #define B2L_PACE_REFRESH_NS 16666667ull
 
@@ -82,11 +86,12 @@ b2l_pace_began(uint64_t asked_ns, uint64_t chain_ns)
 	return asked_ns != 0 && asked_ns < chain_ns && chain_ns - asked_ns <= B2L_PACE_REFRESH_NS ? asked_ns : chain_ns;
 }
 
-/* drawing_ns: 0 when no chain was queued for it. */
+/* gap_ns: from the last picture to this one. drawing_ns: 0 when no chain was queued for it. */
 static inline unsigned
-b2l_pace_cause(uint64_t drawing_ns, uint64_t gpu_ns)
+b2l_pace_cause(uint64_t gap_ns, uint64_t drawing_ns, uint64_t gpu_ns)
 {
-	return drawing_ns <= B2L_PACE_REFRESH_NS ? B2L_PACE_BEGUN_LATE : 2 * gpu_ns >= drawing_ns ? B2L_PACE_BY_GPU : B2L_PACE_BY_CPU;
+	return drawing_ns <= B2L_PACE_REFRESH_NS || gap_ns > drawing_ns + B2L_PACE_REFRESH_NS ? B2L_PACE_BEGUN_LATE :
+	    2 * gpu_ns >= drawing_ns ? B2L_PACE_BY_GPU : B2L_PACE_BY_CPU;
 }
 
 /* A late picture in one word, the longest gap the largest: milliseconds of the gap, of the drawing and of the GPU, and

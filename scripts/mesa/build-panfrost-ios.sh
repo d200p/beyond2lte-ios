@@ -229,6 +229,14 @@ EOF
       xcrun clang -x ir -c -emit-llvm -Wno-everything -target arm64-apple-macos13 "$ll" -o "$build/$name.bc" &&
         "$build/host/$air" --eval "$build/$name.bc" 2>&1 | head -40 || echo "air-check: $name: NOT DONE"
     done
+    # Round 159: a function that the pipeline links to a shader (tests/air/linked).
+    echo "air-check: linked: $(grep '^; EXPECTS' "$repo/tests/air/linked/calls.ll")"
+    { for name in calls effect; do
+        xcrun clang -x ir -c -emit-llvm -Wno-everything -target arm64-apple-macos13 "$repo/tests/air/linked/$name.ll" \
+          -o "$build/linked-$name.bc"
+      done
+      "$build/host/$air" --link "effect=$build/linked-effect.bc" --eval "$build/linked-calls.bc"; } 2>&1 | head -40 ||
+      echo "air-check: linked: NOT DONE"
   else
     echo "air-check: air2nir was not built"; tail -20 "$build/air-build.log"
   fi

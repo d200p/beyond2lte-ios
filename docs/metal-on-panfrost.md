@@ -2308,3 +2308,20 @@ encoder, `externFunctionNames`, `sharedMemorySize`, `dedicatedMemorySize`.
 
 None of this has been on the phone yet. To see: clouds with a shape in Weather, and no line `render pipeline particle_quad_vert +
 particle_quad_frag refused`.
+
+### Round 159: functions linked into a pipeline (the icons)
+
+`scripts/mesa/air` (`air_to_nir.c`, `--link NAME=FILE[:FUNCTION]` of `air2nir`), `b2l_mtl.c` (`function_linked`, API version 15),
+`b2l-metal.c` (`with_linked`); `tests/air/linked`, compiled and joined in every build of Mesa (`air-check: linked:`).
+
+`MTLLinkedFunctions` gives a pipeline functions of another library. RenderBox draws iOS's icons with it: `newFunctionWithDescriptor:`
+makes `sdfFill_v1` and its kin under one name, `custom_fn` or `custom_blend` (`specializedName`), and they go into the fragment stage's
+`privateFunctions`. Its own shader calls that name, which its library declares and nobody defines, or takes the address of it and calls
+through that.
+
+- The translator puts the linked function's body where it is called. A call through an address is followed back to the one function whose
+  address it is; one that cannot be followed is refused, with its name.
+- The linked function's constants are its own: it is made with the values it was asked for with, before it is joined.
+- Two pipelines with the same shader and different linked functions are two shaders in the cache on the phone.
+- Not here: `functions` and `binaryFunctions` with visible function tables, `groups`, and `newLibraryWithStitchedDescriptor:`, which
+  SwiftUI's own shaders of a program would want.

@@ -79,7 +79,10 @@ int main(void)
 	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 200000, 0x1f, false) == 0);
 	assert(b2l_shub_period(B2L_SENSOR_LIGHT, 0, 0x3f, true) == 0 && b2l_shub_period(B2L_SENSOR_LIGHT, 0, B2L_SENSORS_DEFAULT, false) == 200);
 	assert(b2l_shub_period(B2L_SENSOR_LIGHT, 0, 0x2f, false) == 0);
-	assert(B2L_SENSORS_DEFAULT == 0x3f && B2L_SENSORS_MOTION == 0xf);
+	assert(B2L_SENSORS_DEFAULT == 0x7f && B2L_SENSORS_MOTION == 0xf);
+	/* the steps are counted in a pocket too, and make the thread look no more often */
+	assert(b2l_shub_period(B2L_SENSOR_STEPS, 0, 0x7f, true) == 200 && b2l_shub_period(B2L_SENSOR_STEPS, 1000, 0x7f, false) == 200 && b2l_shub_period(B2L_SENSOR_STEPS, 1000, 0x3f, false) == 0);
+	{ uint32_t p[B2L_SENSORS] = { 0 }; p[B2L_SENSOR_STEPS] = 200; assert(b2l_shub_look_ms(p) == B2L_SHUB_IDLE_MS); p[0] = 60; assert(b2l_shub_look_ms(p) == 15); }
 	/* round 149, the panel's own light: in a dim room the lowest of 1.6 s; by day the last; dark at once, bright after it */
 	struct b2l_lux l = { { 0 }, 0, 0, 0 };
 	uint64_t ms = 5000;
@@ -128,16 +131,18 @@ struct IOService : OSObject { int attached = 0; static IOService *getResourceSer
 static int sent[16]; static int32_t last[16];
 struct IOHIDEventService : IOService { OSArray *_clients = nullptr; void dispatchEvent(IOHIDEvent *); virtual UInt32 getPrimaryUsagePage() = 0; virtual UInt32 getPrimaryUsage() = 0; virtual UInt32 getProductID() = 0; virtual UInt32 getReportInterval() = 0;
 	virtual IOHIDEvent *copyEvent(IOHIDEventType, IOHIDEvent *, IOOptionBits) = 0; };
-enum { kIOHIDEventTypeAccelerometer = 1, kIOHIDEventTypeGyro, kIOHIDEventTypeCompass, kIOHIDEventTypeAtmosphericPressure, kIOHIDEventTypeAmbientLightSensor, kIOHIDEventTypeProximity };
+enum { kIOHIDEventTypeAccelerometer = 1, kIOHIDEventTypeGyro, kIOHIDEventTypeCompass, kIOHIDEventTypeAtmosphericPressure, kIOHIDEventTypeAmbientLightSensor, kIOHIDEventTypeProximity, kIOHIDEventTypeVendorDefined };
+typedef uint8_t UInt8;
 enum { kIOHIDEventFieldAmbientLightSensorIlluminance, kIOHIDEventFieldAmbientLightSensorColorTemperature };
 struct IOHIDEvent : OSObject { int type; int32_t v; static IOHIDEvent *of(int t, int32_t v) { IOHIDEvent *e = new IOHIDEvent; e->type = t; e->v = v; return e; }
 	static IOHIDEvent *accelerometerEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(1, x); } static IOHIDEvent *gyroEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(2, x); }
 	static IOHIDEvent *compassEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(3, x); } static IOHIDEvent *atmosphericPressureEvent(uint64_t, IOFixed x, uint32_t) { return of(4, x); }
 	static IOHIDEvent *ambientLightSensorEvent(uint64_t, UInt32 x) { return of(5, (int32_t)x); } static IOHIDEvent *proximityEvent(uint64_t, unsigned x, int) { return of(6, (int32_t)x); }
+	static IOHIDEvent *vendorDefinedEvent(uint64_t t, UInt32 page, UInt32 usage, UInt32 version, UInt8 *d, UInt32 n) { return t == 77 && page == 0xFF0C && usage == 1 && version == 0 ? of(7, (int32_t)(n * 256 + d[0])) : nullptr; }
 	void setIntegerValue(int, SInt32) {} };
 void IOHIDEventService::dispatchEvent(IOHIDEvent *e) { sent[e->type]++; last[e->type] = e->v; }
 #include "sensors.h"
-static uint32_t asked[6]; static int asks;
+static uint32_t asked[7]; static int asks;
 static bool last_word;
 extern "C" void b2l_shub_interval(int sensor, uint32_t us) { asked[sensor] = us; asks++; const int32_t none[3] = { 0, 0, 0 }; if (last_word && us == 0) b2l_hid_sensor(sensor, 1, none); }
 static void set(int sensor, const char *key, uint32_t v, const char *other = "", uint32_t w = 0)
@@ -195,6 +200,13 @@ int main()
 	now += 121 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[4] != nullptr);
 	now += 61 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[4] != nullptr);
 	now += 59 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[4] == nullptr && gB2LSensors[5] != nullptr);
+	/* round 159, the steps: a message goes out as it is, and is there for who asks later */
+	const uint8_t steps[64] = { 4 };
+	anew(); b2l_hid_sensors_publish(0x3f); b2l_hid_steps(77, steps, 64); assert(sent[7] == 0);
+	anew(); b2l_hid_sensors_publish(0x40); b2l_hid_steps(77, steps, 64); assert(sent[7] == 1 && last[7] == 64 * 256 + 4 && strstr(said, "step counter's first message (64 bytes"));
+	b2l_hid_steps(77, steps, 64); assert(sent[7] == 2);
+	{ IOHIDEvent *e = gB2LSensors[6]->copyEvent(kIOHIDEventTypeVendorDefined); assert(e && e->refs == 2 && e->v == 64 * 256 + 4); e->release(); assert(gB2LSensors[6]->copyEvent(kIOHIDEventTypeGyro) == nullptr); }
+	set(6, "ReportInterval", 2560000);                      /* it may be asked for; the driver counts anyway */
 	/* without the service nothing of this happens */
 	anew(); b2l_hid_sensors_publish(0x0f); b2l_hid_sensors_backboardd_ended(); assert(asks == 0 && gB2LSensors[0] && said[0]);
 	return 0;
@@ -209,6 +221,11 @@ BROKEN = [      # which text, what, with what
     ("model", "hub_ns > last_ns && ", ""),
     ("model", "hub_ns <= now_ns && now_ns - hub_ns <= B2L_SHUB_TAKEN_NS", "true"),
     ("model", "return ms != 0 ? B2L_SHUB_DARK_MS : 0;", "return B2L_SHUB_DARK_MS;"),
+    ("model", "return (given & (1u << sensor)) != 0 ? B2L_SHUB_DARK_MS : 0;\n\tdefault", "return dark ? 0 : B2L_SHUB_DARK_MS;\n\tdefault"),
+    ("model", "i != B2L_SENSOR_STEPS && period[i] != 0", "period[i] != 0"),
+    ("sensors", "\tsend(event);\n}\n\n/* the hub's thread: one reading */", "\tevent->release();\n}\n\n/* the hub's thread: one reading */"),
+    ("sensors", "0xFF0C, 0x01, kIOHIDEventTypeVendorDefined", "0xFF00, 0x01, kIOHIDEventTypeVendorDefined"),
+    ("sensors", "\tevent->retain();\n\tIOLockLock(fLastLock);\n\told = fLast;", "\tIOLockLock(fLastLock);\n\told = fLast;"),
     ("sensors", "if (fKind != B2L_HID_PROXIMITY) {", "if (true) {"),
     ("sensors", "mode == B2L_HID_DETECT_ACTIVE ? b2l_hid", "mode != 0 ? b2l_hid"),
     ("sensors", "\t\tsensor->detect(0);", "\t\tb2l_shub_interval(5, 0);"),

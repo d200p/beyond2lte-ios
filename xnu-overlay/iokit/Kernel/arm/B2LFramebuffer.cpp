@@ -764,7 +764,8 @@ b2l_fb_pace_snapshot(uint64_t out[6])
  */
 static int b2l_fb_pace_pid;
 static uint64_t b2l_fb_drawing_asked, b2l_fb_drawing_from, b2l_fb_drawing_gpu, b2l_fb_drawing_chains;  /* since the last swap */
-static uint64_t b2l_fb_late[2 * B2L_PACE_CAUSES], b2l_fb_drawn[3], b2l_fb_late_worst;
+static uint64_t b2l_fb_drawing_others;          /* of the GPU's time, what was other programs' (round 159, b2l_first.h) */
+static uint64_t b2l_fb_late[2 * B2L_PACE_CAUSES], b2l_fb_drawn[4], b2l_fb_late_worst;
 /* Round 148: a picture is on its way with SwapEnd over; the process that shows the pictures may go on meanwhile. */
 static bool b2l_fb_drawing_still, b2l_fb_ahead_on;
 extern "C" bool
@@ -787,9 +788,12 @@ extern "C" void
 b2l_fb_pace_ran(int pid, uint64_t ran_ns)
 {
 	/* another process's chain, while a picture is being drawn, is time that picture waited for the GPU too */
-	if (pid == __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED) || __atomic_load_n(&b2l_fb_drawing_from, __ATOMIC_RELAXED) != 0 ||
-	    __atomic_load_n(&b2l_fb_drawing_still, __ATOMIC_RELAXED)) {
+	const bool own = pid == __atomic_load_n(&b2l_fb_pace_pid, __ATOMIC_RELAXED);
+	if (own || __atomic_load_n(&b2l_fb_drawing_from, __ATOMIC_RELAXED) != 0 || __atomic_load_n(&b2l_fb_drawing_still, __ATOMIC_RELAXED)) {
 		__atomic_fetch_add(&b2l_fb_drawing_gpu, ran_ns, __ATOMIC_RELAXED);
+		if (!own) {
+			__atomic_fetch_add(&b2l_fb_drawing_others, ran_ns, __ATOMIC_RELAXED);
+		}
 	}
 }
 /* SwapWait: the page of the next picture is asked for. The first time since the last swap counts. */
@@ -816,7 +820,8 @@ static void
 b2l_fb_pace_drawn(uint64_t now_ns, uint64_t gap_ns, unsigned pace, const b2l_fb_picture *p)
 {
 	const uint64_t from = p->from, chains = p->chains;
-	const uint64_t gpu = __atomic_exchange_n(&b2l_fb_drawing_gpu, 0, __ATOMIC_RELAXED);
+	const uint64_t gpu = __atomic_exchange_n(&b2l_fb_drawing_gpu, 0, __ATOMIC_RELAXED),
+	    others = __atomic_exchange_n(&b2l_fb_drawing_others, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&b2l_fb_drawing_still, false, __ATOMIC_RELAXED);
 	const uint64_t drawing = from != 0 && now_ns > from ? now_ns - from : 0;
 	if (pace >= B2L_PACE_CLASSES) {
@@ -825,8 +830,9 @@ b2l_fb_pace_drawn(uint64_t now_ns, uint64_t gap_ns, unsigned pace, const b2l_fb_
 	__atomic_fetch_add(&b2l_fb_drawn[0], drawing, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&b2l_fb_drawn[1], gpu, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&b2l_fb_drawn[2], chains, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&b2l_fb_drawn[3], others, __ATOMIC_RELAXED);
 	if (pace != B2L_PACE_ON_TIME) {
-		const unsigned cause = b2l_pace_cause(drawing, gpu);
+		const unsigned cause = b2l_pace_cause(gap_ns, drawing, gpu);
 		__atomic_fetch_add(&b2l_fb_late[cause], 1, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&b2l_fb_late[B2L_PACE_CAUSES + cause], gap_ns, __ATOMIC_RELAXED);
 		const uint64_t word = b2l_pace_pack(gap_ns, drawing, gpu, chains);
@@ -836,9 +842,10 @@ b2l_fb_pace_drawn(uint64_t now_ns, uint64_t gap_ns, unsigned pace, const b2l_fb_
 	}
 }
 /* After b2l_fb_pace_snapshot(), with what it said: pictures by cause, milliseconds by cause, tenths of a picture a second
- * without those begun late; a picture's drawing and GPU time in microseconds, its chains in tenths; the worst one. */
+ * without those begun late; a picture's drawing and GPU time in microseconds, its chains in tenths; the worst one; the
+ * microseconds of that GPU time that were other programs'. */
 extern "C" void
-b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[11])
+b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[12])
 {
 	uint64_t ns[B2L_PACE_CAUSES], pictures = 0;
 	for (unsigned i = 0; i < B2L_PACE_CLASSES; i++) {
@@ -856,6 +863,8 @@ b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[11])
 		out[7 + i] = pictures == 0 ? 0 : i < 2 ? all / pictures / 1000 : 10 * all / pictures;
 	}
 	out[10] = __atomic_exchange_n(&b2l_fb_late_worst, 0, __ATOMIC_RELAXED);
+	const uint64_t others = __atomic_exchange_n(&b2l_fb_drawn[3], 0, __ATOMIC_RELAXED);
+	out[11] = pictures == 0 ? 0 : others / pictures / 1000;
 }
 extern "C" void
 b2l_fb_swap_snapshot(uint64_t out[7])

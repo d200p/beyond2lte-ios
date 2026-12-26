@@ -61,6 +61,7 @@
 #include <arm64/b2l_diag.h>
 #include "mfc/b2l_mfc_mark.h"
 #include "ssp/b2l_shub_model.h"
+#include "ssp/b2l_steps.h"
 #include "ssp/b2l_shub_slot.h"
 #include "ssp/b2l_hub_supply.h"
 
@@ -71,6 +72,7 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 /* iokit/Kernel/arm/hid/B2LHIDSensors.h: the services made (bits by B2L_SENSOR_*), and one event of one of them */
 extern void b2l_hid_sensors_publish(uint32_t mask);
 extern void b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3]);
+extern void b2l_hid_steps(uint64_t time, const uint8_t *message, uint32_t bytes);
 /* iokit/Kernel/arm/B2LMali.cpp, which has the PMIC's channel: b2l_hub_supply.h's questions and answers; `was` and `is` the
  * register */
 extern int b2l_hub_supply(int what, uint8_t *was, uint8_t *is);
@@ -901,6 +903,7 @@ static struct b2l_turn turn;
 static struct b2l_lux lux;
 static uint64_t accel_at_ms;
 static uint32_t samples[B2L_SENSORS];
+static struct b2l_steps walk;                   /* counted since the phone started, through every start of the hub */
 static uint64_t taken_ns[B2L_SENSORS];           /* the time given to each sensor's last sample */
 
 static void
@@ -965,6 +968,18 @@ proximity_off(void)
 	prox.have = false;
 }
 
+/* the steps counted since the last message, to locationd; every 2.56 s while one walks */
+static void
+steps_tell(uint64_t now)
+{
+	uint8_t message[B2L_STEPS_BYTES];
+
+	if (b2l_steps_due(&walk, now)) {
+		b2l_steps_message(&walk, message);
+		b2l_hid_steps(mach_absolute_time(), message, sizeof(message));
+	}
+}
+
 static void
 on_sample(void *ctx __unused, const struct shub_sample *s)
 {
@@ -980,6 +995,17 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 		return;
 	}
 	samples[sensor]++;
+	if (sensor == B2L_SENSOR_STEPS) {
+		const uint32_t more = s->data[0] | (uint32_t)s->data[1] << 8 | (uint32_t)s->data[2] << 16 | (uint32_t)s->data[3] << 24;
+
+		if (samples[sensor] == 1) {
+			say("the hub counts steps: %u in its first report\n", more);
+		}
+		if ((given & (1u << sensor)) != 0) {
+			b2l_steps_add(&walk, more, ms);
+		}
+		return;
+	}
 	if (sensor == B2L_SENSOR_ACCEL) {
 		accel_at_ms = ms;
 	}
@@ -1454,6 +1480,7 @@ run(bool *marked)
 		look_ms = gnss_look(look_ms);
 		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, gnss_wants);
 		gnss_turn();
+		steps_tell(now_ms());
 		const uint64_t away = now_ms();
 
 		if (!*marked && now - from >= TRY_LASTS_MS) {
@@ -1494,13 +1521,16 @@ rest(void)
  * What kern.b2l_sensors says: the sensors there are, once there are any. The library in the apps reads it once, at the
  * app's start: an app that is there before the hub (the first 45 s, among them those iOS starts by itself) has no motion
  * sensors until it is started again, as in every build before; told of sensors that never come it would wait for them.
+ * 0x10 (round 159): the steps are counted.
  */
 static void
 tell_motion(bool runs)
 {
 	const uint32_t sensors = runs ? given & B2L_SENSORS_MOTION : 0;
 
-	sensors_told = sensors == 0 || (motion & 3) == 0 ? 0 : (int)(sensors | (motion & 3) << 8);
+	const uint32_t counted = (given & (1u << B2L_SENSOR_STEPS)) != 0 ? 0x10 : 0;
+
+	sensors_told = sensors == 0 || (motion & 3) == 0 ? 0 : (int)(sensors | counted | (motion & 3) << 8);
 }
 
 /*

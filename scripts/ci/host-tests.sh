@@ -222,6 +222,7 @@ python3 tests/test_torch_heat.py
 python3 tests/test_slow_bus.py
 python3 tests/test_ram_lookup.py
 python3 tests/test_sensor_service.py
+python3 tests/test_steps.py #15
 python3 tests/test_motion_types.py
 python3 tests/test_product_id.py
 python3 tests/test_wifi_air.py
@@ -254,6 +255,7 @@ python3 tests/test_mali_chain.py
 python3 tests/test_pass_again.py
 python3 tests/test_behind.py
 python3 tests/test_ahead.py
+python3 tests/test_first.py #40
 TESTS
 }
 case "${TEST_PART:-}" in

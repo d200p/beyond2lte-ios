@@ -90,13 +90,13 @@ static void picture(uint64_t idle, uint64_t drawing, uint64_t gpu, unsigned chai
 }
 int main()
 {
-	uint64_t pace[6], out[11];
+	uint64_t pace[6], out[12];
 	b2l_fb_pace_pid = 66;
 	for (unsigned i = 0; i < 600; i++) picture(10000 * US, 6667 * US, 4000 * US, 30);
 	b2l_fb_pace_snapshot(pace);
 	b2l_fb_pace_causes(pace, out);
 	assert(pace[0] == 600 && pace[5] == 600 && out[0] + out[1] + out[2] == 0 && out[6] == 600);
-	assert(out[7] == 6667 && out[8] == 4000 && out[9] == 300 && out[10] == 0);
+	assert(out[7] == 6667 && out[8] == 4000 && out[9] == 300 && out[10] == 0 && out[11] == 2000);     /* half of the GPU time was others' */
 	/* the clock's hand with the same drawing: the old figure falls, the new one does not */
 	for (unsigned i = 0; i < 600; i++) picture(10000 * US, 6667 * US, 4000 * US, 30);
 	for (unsigned i = 0; i < 40; i++) picture(43000 * US, 7000 * US, 4000 * US, 30);
@@ -116,13 +116,18 @@ int main()
 	assert(out[10] >> 48 == 100 && (out[10] >> 32 & 0xffff) == 90 && (out[10] >> 16 & 0xffff) == 80 && (out[10] & 0xffff) == 77);
 	b2l_fb_pace_snapshot(pace);
 	b2l_fb_pace_causes(pace, out);
-	for (unsigned i = 0; i < 11; i++) assert(out[i] == 0);
+	for (unsigned i = 0; i < 12; i++) assert(out[i] == 0);
 	/* 19 ms from the page to SwapEnd, 3 of them before the first chain: each is a refresh late, and by the drawing */
 	for (unsigned i = 0; i < 100; i++) picture(17333 * US, 16000 * US, 9000 * US, 45, 3000 * US);
 	picture(35000 * US, 5000 * US, 4000 * US, 30, 34000 * US);      /* it asked, drew nothing, and went on much later */
 	b2l_fb_pace_snapshot(pace);
 	b2l_fb_pace_causes(pace, out);
 	assert(pace[1] == 101 && out[0] == 1 && out[1] == 0 && out[2] == 100 && out[6] == 300);
+	/* boot 175: 19 ms of drawing, and nobody had asked for that picture for 196 ms: not the processor's fault */
+	for (unsigned i = 0; i < 5; i++) picture(196000 * US, 19000 * US, 8000 * US, 24);
+	b2l_fb_pace_snapshot(pace);
+	b2l_fb_pace_causes(pace, out);
+	assert(pace[3] == 5 && out[0] == 5 && out[1] == 0 && out[2] == 0 && out[10] == 0);
 	/* round 148: SwapEnd comes before the GPU is done. The figures are the picture's own, to its real end */
 	for (unsigned i = 0; i < 600; i++) picture(5000 * US, 11667 * US, 9500 * US, 45, 3000 * US, 9000 * US);
 	b2l_fb_pace_snapshot(pace);
@@ -145,6 +150,6 @@ with tempfile.TemporaryDirectory() as tmp:
     print(subprocess.run([str(tmp / "late")], check=True, capture_output=True, text=True).stdout, end="")
 mali = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LMali.cpp").read_text(encoding="utf-8")
 assert "b2l_fb_pace_asked(proc_selfpid(), b2l_fb_now_ns());\n\t\tfFB->waitSwap(" in fb      # before the wait: it is the picture's too
-assert "b2l_fb_pace_queued(job->pid, job->queuedNS)" in mali and "b2l_fb_pace_ran(jobPid, ran);" in mali
+assert "b2l_fb_pace_queued(job.pid, job.queuedNS)" in mali and "b2l_fb_pace_ran(jobPid, ran);" in mali
 log = (ROOT / "xnu-overlay/osfmk/arm64/b2l_persistent_log.c").read_text(encoding="utf-8")
 assert '#include "b2l_pace.h"' in fb and "b2l_fb_pace_snapshot(uint64_t out[6])" in fb and "b2l_fb_pace_snapshot(uint64_t out[6])" in log

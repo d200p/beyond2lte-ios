@@ -3551,12 +3551,21 @@ struct b2l_mtl_function {
 	struct b2l_mtl_function *twin;
 	unsigned char key[20];                  /* M4: function_key(), when keyed */
 	bool keyed;
+	/* Round 159: made of another function, held (its constants are that one's), and of those the pipeline
+	 * links to it, held too (function_linked). */
+	struct b2l_mtl_function *of;
+	struct b2l_mtl_linked *linked;
+	unsigned num_linked;
 };
 
 static void
 function_destroy(void *self)
 {
 	struct b2l_mtl_function *f = self;
+	for (unsigned i = 0; i < f->num_linked; i++) {
+		obj_unref(f->linked[i].function);
+	}
+	obj_unref(f->of);
 	ralloc_free(f->mem);
 	pthread_mutex_destroy(&f->lock);
 	obj_unref(f->twin);
@@ -3644,6 +3653,47 @@ function_new(struct b2l_mtl_library *l, uint32_t index, const struct b2l_mtl_con
 		    num_decls);
 	}
 	stall_add(STALL_FUNCTION, now_us() - made0);
+	return f;
+}
+
+/*
+ * Round 159 (boot 175): a function with those a pipeline links to it (MTLLinkedFunctions). iOS's icons are drawn so:
+ * RenderBox's shader calls "custom_fn" and only declares it, and the pipeline says which function that is. Without
+ * this the shader was refused, or drew without its effect.
+ */
+static struct b2l_mtl_function *
+function_linked(struct b2l_mtl_function *of, const struct b2l_mtl_linked *linked, uint32_t count, char *why, size_t why_size)
+{
+	if (of == NULL || of->num_linked != 0 || count == 0 || count > B2L_MTL_MOST_LINKED) {
+		say(why, why_size, "%u functions to link", count);
+		return NULL;
+	}
+	struct b2l_mtl_function *f = calloc(1, sizeof(*f));
+	void *mem = f != NULL ? ralloc_context(NULL) : NULL;
+	struct b2l_mtl_linked *list = mem != NULL ? rzalloc_array(mem, struct b2l_mtl_linked, count) : NULL;
+	if (list == NULL) {
+		ralloc_free(mem);
+		free(f);
+		say(why, why_size, "out of memory");
+		return NULL;
+	}
+	obj_init(&f->base, function_destroy);
+	pthread_mutex_init(&f->lock, NULL);
+	f->library = obj_ref(of->library);
+	f->index = of->index;
+	f->mem = mem;
+	f->constants = of->constants;
+	f->num_constants = of->num_constants;
+	f->decls = of->decls;
+	f->num_decls = of->num_decls;
+	f->stage = of->stage;
+	f->of = obj_ref(of);
+	f->linked = list;
+	for (uint32_t i = 0; i < count; i++) {
+		list[i].name = ralloc_strdup(mem, linked[i].name);
+		list[i].function = obj_ref(linked[i].function);
+		f->num_linked++;
+	}
 	return f;
 }
 
@@ -3814,6 +3864,14 @@ function_key(const struct b2l_mtl_function *f, unsigned char sha1[20])
 		if (f->constants[k].bits_hi != 0) {     /* a wider value; the key of others unchanged */
 			_mesa_sha1_update(&ctx, &f->constants[k].bits_hi, sizeof(f->constants[k].bits_hi));
 		}
+	}
+	for (unsigned k = 0; k < f->num_linked; k++) {   /* round 159: the shader is these too, under these names */
+		static const char salt[] = "b2l:linked";
+		unsigned char own[20];
+		function_key(f->linked[k].function, own);
+		_mesa_sha1_update(&ctx, salt, sizeof(salt));
+		_mesa_sha1_update(&ctx, f->linked[k].name, strlen(f->linked[k].name) + 1);
+		_mesa_sha1_update(&ctx, own, sizeof(own));
 	}
 	_mesa_sha1_final(&ctx, sha1);
 }
@@ -4165,6 +4223,20 @@ function_translate(struct b2l_mtl_device *dev, struct b2l_mtl_function *f)
 		memset(&options, 0, sizeof(options));
 		options.constants = f->constants;
 		options.num_constants = f->num_constants;
+		struct air_linked_function links[B2L_MTL_MOST_LINKED];
+		memset(links, 0, sizeof(links));
+		for (unsigned i = 0; i < f->num_linked; i++) {
+			const struct b2l_mtl_function *g = f->linked[i].function;
+			const struct air_metallib_function *mg = &g->library->lib.functions[g->index];
+			links[i].name = f->linked[i].name;
+			links[i].bitcode = mg->bitcode;
+			links[i].size = mg->bitcode_size;
+			links[i].module = library_module(g->library, g->index);
+			links[i].constants = g->constants;
+			links[i].num_constants = g->num_constants;
+		}
+		options.linked = links;
+		options.num_linked = f->num_linked;
 		const char *error = NULL;
 		uint64_t t0 = now_us();
 		options.module = library_module(f->library, f->index);
@@ -9030,6 +9102,7 @@ static const struct b2l_mtl_api api = {
 	.function_library = function_library,
 	.function_arguments_off = function_arguments_off,
 	.function_constant = function_constant,
+	.function_linked = function_linked,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a

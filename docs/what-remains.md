@@ -78,15 +78,20 @@ wrong, and where it stands (round 159; "corrected" means here, on the PC, and to
 | 212 to 222 ms without a new picture at the start of every application | the picture of the application kept as PNG | corrected in part: JPEG; the status bar is made anew in the same moment |
 | grey rectangles over Weather | particles without their picture (`docs/metal-on-panfrost.md`) | corrected |
 | Compass without a heading | iOS had started its compass, the field came in (37 uT), and it asked to be calibrated (`CompassCalibrationViewService`): that wants the phone turned in the hand, and it lay on a table | to be seen with the phone in the hand |
-| steps and Fitness at 0 | iOS gets no steps from the sensor hub | open |
+| steps and Fitness at 0 | iOS gets no steps from the sensor hub | corrected: the hub's step counter, in the words of an iPhone's coprocessor (`docs/sensors-bringup.md`); somebody has to walk to see it. The ring for movement may want more: the kind of motion, which nobody tells iOS yet |
 | the camera dark in every application until the next start of the phone | the same full room: three times no memory were counted as three failures of the camera | corrected: a shortage is no failure, the camera is asked again until there is room |
-| four rows of Settings without their icon (Bluetooth, Battery, Passcode, Emergency SOS), and the page icon of an `.ipa` file | drawn empty by the icon service, each time (below) | open |
-| the keyboard of the search 0.6 s late | not known | open |
-| three empty squares in Tips | not known | open |
+| four rows of Settings without their icon (Bluetooth, Battery, Passcode, Emergency SOS), and the page icon of an `.ipa` file | drawn empty by the icon service, each time (below) | corrected: it has the GPU, and the functions its shaders are joined with |
+| the keyboard of the search 0.6 s late | the first time the search opens after its program began: 0.55 s until its first picture, then its keyboard is built, 460 keys drawn, in 0.35 s, all of it the program's own work on processors slower than an iPhone's. Nothing waited for this kernel | stays; the second time to be measured |
+| three empty squares in Tips | the first pictures of a film: it had begun 0.6 s before | no fault; to be looked at a few seconds later |
 | App Store, iTunes Store, Podcasts, Stocks, Weather's large widget "not available" | they want an activated device, or an account | stays |
-| one tap of 60 ms in 49 not taken | not known | open |
+| one tap of 60 ms in 49 not taken | the display was being dimmed before it goes off, and iOS takes a touch then for a wish for light (`ignoring touch event ((backlight dim/off))`) | no fault: an iPhone does the same |
 
-Pages of the Home Screen 51.6 pictures a second while they move, Settings 52.7: not the 60 this port aims at.
+Pages of the Home Screen 51.6 pictures a second while they move, Settings 52.7: not the 60 this port aims at. The display's drawing now
+goes before other programs' on the GPU (`docs/frame-time.md`, the end).
+
+backboardd had made 41 surfaces of the whole screen, 486 MB, and none was in use: as many as applications had been opened. Who keeps them
+is not known: `B2L SURF CENSUS` says since round 159 how many of a kind their maker holds and how many others, and the last of these. iOS
+marks 212 MB as "take it when you need it"; nothing does here, and since the room has doubled nothing needs it.
 
 ### The empty icons
 
@@ -98,9 +103,10 @@ points is whole. So the old pictures are not to blame, and throwing them away wo
 `iconservicesagent` draws them with RenderBox, and here without the GPU: the Metal device is shown to few programs, and it is not one of
 them. RenderBox then draws with the processor, a road an iPhone never takes. Which step of it leaves nothing for those five is not known.
 
-The way on: show it the device. Its shaders (`IconRendering.framework/default.metallib`: the edge's light, the masks, the glow) are functions
-that RenderBox joins to its own while it runs (stitched and linked functions), and `b2l-metal.c` cannot do that yet, though the translator
-can (`scripts/mesa/air`, `--stitch`). To try first, over the USB console: `metal iconservicesagent`, and a page of Settings never opened.
+Round 159 shows it the device. Its shaders (`IconRendering.framework/default.metallib`: the edge's light, the masks, the glow) are functions
+that RenderBox joins to its own while it runs; `b2l-metal.c` and the translator do that now (`docs/metal-on-panfrost.md`, the end). To be
+seen on the phone. iOS may go on showing the empty ones it has kept: a size never shown before says whether the new ones are whole.
+`metal -iconservicesagent` on the USB console takes the device away again until the next start.
 
 ### Said thousands of times, and harmless
 

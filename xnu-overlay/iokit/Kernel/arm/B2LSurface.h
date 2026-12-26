@@ -61,6 +61,10 @@ public:
 	/* Round 117 (boot 116): who made it and when, for the census (b2l_surface_census). */
 	char                      creator[17];
 	uint64_t                  born;         /* mach_absolute_time */
+	/* Round 159 (boot 175: 41 whole-screen ones of backboardd's, 486 MB, none in use; whose?): the processes that have it
+	 * mapped, those of the creator's name and the others, and the last of these. */
+	volatile SInt32           refsOwn, refsOther;
+	char                      other[17];    /* under b2l_surface_lock */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;

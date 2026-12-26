@@ -24,7 +24,7 @@
 #include <stdint.h>
 
 #define B2L_MTL_API_VERSION 15     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
-                                    * 15: function_constant */
+                                    * 15: function_constant, function_linked */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -243,6 +243,13 @@ struct b2l_mtl_argument_member {
 	uint32_t id, count, offset, stride, size, kind;
 };
 
+/* One function a pipeline links to its shader: what the shader calls it, and what it is. */
+struct b2l_mtl_linked {
+	const char *name;
+	struct b2l_mtl_function *function;
+};
+#define B2L_MTL_MOST_LINKED 16
+
 struct b2l_mtl_api {
 	uint32_t version;
 
@@ -438,6 +445,11 @@ struct b2l_mtl_api {
 	/* Version 15 (round 159, -functionConstantsDictionary). The function constant `which` of those a function
 	 * declares, given a value or not; false after the last. */
 	bool (*function_constant)(struct b2l_mtl_function *function, uint32_t which, struct b2l_mtl_constant_decl *decl);
+
+	/* Version 15 too (MTLLinkedFunctions). A function as `function` is, with the functions a pipeline gives it:
+	 * those its shader calls by these names and only declares. New; NULL when it cannot be made. */
+	struct b2l_mtl_function *(*function_linked)(struct b2l_mtl_function *function, const struct b2l_mtl_linked *linked,
+	    uint32_t count, char *why, size_t why_size);
 };
 
 /* The table, or NULL if this library does not have that version. */

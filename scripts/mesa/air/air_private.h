@@ -56,6 +56,13 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   /* S10 port, round 159: THE ADDRESS OF A FUNCTION, .function. RenderBox hands
+    * its helper the function the pipeline links as a pointer, and the helper
+    * calls through it; a call is translated for its own arguments, so which
+    * function it is stays known where it is called.
+    */
+   AIR_PTR_FUNCTION,
 };
 
 struct air_ptr {
@@ -65,6 +72,7 @@ struct air_ptr {
    unsigned handles;                 /* S10 port: how many textures or samplers an argument is */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+   const struct air_function *function;   /* AIR_PTR_FUNCTION */
 };
 
 enum air_val_kind {
@@ -308,6 +316,15 @@ struct air_ctx {
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
+
+   /* S10 port, round 159: the functions the pipeline links (options->linked, one
+    * for one), each read and its globals planned the first time it is called */
+   struct air_link {
+      const struct air_module *m;
+      const struct air_function *f;
+      struct air_global_plan *plan;
+      struct air_to_nir_options options;
+   } *links;
 
    char error[256];
 };

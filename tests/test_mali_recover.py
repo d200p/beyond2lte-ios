@@ -20,7 +20,8 @@ submit, chain = function("submit", "IOReturn"), function("jobSubmit", "IOReturn"
 assert submit.count("recover();") == 1 and chain.count("recover();") == 1
 assert "b2l_mali_soft_reset" not in submit + chain
 queue = function("queueMain", "void")
-assert queue.count("queueMax = 0;") == 1 and "if (note) {\n\t\t\tself->queueMax = 0;" in queue
+at = queue.index("if (note) {")
+assert queue.count("self->queueMax = ") == 1 and "self->queueMax = self->firstPassed = self->firstBefore = 0;" in queue[at:queue.index("}", at)]
 # a new object's pages are found, wired and cleaned before the GPU's lock is taken
 at = s.index("\nB2LMaliUserClient::externalMethod(")
 call = s[at:s.index("\n}\n", at)]

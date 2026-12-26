@@ -127,6 +127,11 @@ static const struct air_stitch_graph *stitch = NULL;
 static struct air_stitch_function *stitch_fns = NULL;
 static unsigned num_stitch_fns = 0;
 
+/* --link NAME=FILE[:FUNCTION]: a function the pipeline gives to a shader that
+ * only declares it (struct air_linked_function), out of a module or a library. */
+static struct air_linked_function linked[8];
+static unsigned num_linked = 0;
+
 /* -- evaluating a shader by folding it -------------------------------------
  *
  * For the class of shader that only reads buffers and computes -- 256 of the
@@ -377,7 +382,8 @@ eval_module(const struct module_ref *mod)
                                         .library_wrapper = library_wrapper,
                                         .stitch = stitch,
                                         .stitch_functions = stitch_fns,
-                                        .num_stitch_functions = num_stitch_fns };
+                                        .num_stitch_functions = num_stitch_fns,
+                                        .linked = linked, .num_linked = num_linked };
    struct air_shader_info info;
    nir_shader *nir = air_to_nir(ctx, mod->bitcode, mod->size, NULL, &options,
                                 &default_options, &info, &err);
@@ -491,7 +497,8 @@ interface_module(const struct module_ref *mod)
                                         .library_wrapper = library_wrapper,
                                         .stitch = stitch,
                                         .stitch_functions = stitch_fns,
-                                        .num_stitch_functions = num_stitch_fns };
+                                        .num_stitch_functions = num_stitch_fns,
+                                        .linked = linked, .num_linked = num_linked };
    struct air_shader_info info;
    nir_shader *nir = air_to_nir(ctx, mod->bitcode, mod->size, NULL, &options,
                                 &default_options, &info, &err);
@@ -588,7 +595,8 @@ report_one(const struct module_ref *mod)
                                         .library_wrapper = library_wrapper,
                                         .stitch = stitch,
                                         .stitch_functions = stitch_fns,
-                                        .num_stitch_functions = num_stitch_fns };
+                                        .num_stitch_functions = num_stitch_fns,
+                                        .linked = linked, .num_linked = num_linked };
    if (num_fc)
       printf("\tfc=%u", num_fc);
 
@@ -632,8 +640,11 @@ main(int argc, char **argv)
    enum { TRANSLATE, LL, LIST, REPORT, EVAL, INTERFACE } mode = TRANSLATE;
    int i = 1;
    const char *stitch_text = NULL;
+   const char *link_text[ARRAY_SIZE(linked)];
+   unsigned num_link_text = 0;
    while (i < argc && (!strcmp(argv[i], "--library") ||
                        (!strcmp(argv[i], "--fc") && i + 1 < argc) ||
+                       (!strcmp(argv[i], "--link") && i + 1 < argc) ||
                        (!strcmp(argv[i], "--stitch") && i + 1 < argc))) {
       if (!strcmp(argv[i], "--library")) {
          library_wrapper = true, i++;
@@ -654,6 +665,14 @@ main(int argc, char **argv)
          fc_set[num_fc_set].bits = val;
          num_fc_set++;
          i += 2;
+      } else if (!strcmp(argv[i], "--link")) {
+         if (!strchr(argv[i + 1], '=') || num_link_text >= ARRAY_SIZE(link_text)) {
+            fprintf(stderr, "air2nir: --link wants NAME=FILE[:FUNCTION], %u at most\n",
+                    (unsigned)ARRAY_SIZE(link_text));
+            return 2;
+         }
+         link_text[num_link_text++] = argv[i + 1];
+         i += 2;
       } else {
          stitch_text = argv[i + 1], i += 2;
       }
@@ -670,7 +689,7 @@ main(int argc, char **argv)
       mode = INTERFACE, i++;
    if (i >= argc) {
       fprintf(stderr,
-              "usage: air2nir [--library] [--stitch GRAPH] "
+              "usage: air2nir [--library] [--stitch GRAPH] [--link NAME=FILE[:FUNCTION]] "
               "[--ll | --list | --report | --eval | --interface] "
               "FILE [FUNCTION]\n"
               "       GRAPH is \"f(in0); g(n0)\": one node per `;', arguments inN, nN, "
@@ -681,6 +700,26 @@ main(int argc, char **argv)
    glsl_type_singleton_init_or_ref();
    void *ctx = ralloc_context(NULL);
    int status = 0;
+
+   for (unsigned k = 0; k < num_link_text; k++) {
+      char *name = ralloc_strdup(ctx, link_text[k]);
+      char *file = strchr(name, '=');
+      *file++ = 0;
+      char *function = strrchr(file, ':');
+      if (function)
+         *function++ = 0;
+      struct module_ref *mods;
+      if (modules_of(ctx, file, function, &mods) == 0) {
+         fprintf(stderr, "air2nir: --link %s: no such function in %s\n", name, file);
+         return 2;
+      }
+      struct air_constant_value *fc = NULL;
+      const unsigned num_fc = air_module_function_constants(ctx, mods[0].bitcode, mods[0].size, &fc);
+      linked[num_linked++] = (struct air_linked_function){
+         .name = name, .bitcode = mods[0].bitcode, .size = mods[0].size,
+         .constants = fc, .num_constants = num_fc,
+      };
+   }
 
    /* The module translated is the OUTPUT node's: a stitched graph is still
     * handed to air_to_nir as one module plus a graph, and that module has to
@@ -770,7 +809,8 @@ main(int argc, char **argv)
                                             .library_wrapper = library_wrapper,
                                             .stitch = stitch,
                                             .stitch_functions = stitch_fns,
-                                            .num_stitch_functions = num_stitch_fns };
+                                            .num_stitch_functions = num_stitch_fns,
+                                        .linked = linked, .num_linked = num_linked };
       struct air_shader_info info;
       nir_shader *nir = air_to_nir(ctx, mods[k].bitcode, mods[k].size, NULL, &options,
                                    &default_options, &info, &err);

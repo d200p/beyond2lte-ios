@@ -239,7 +239,8 @@ b2l_surface_put(B2LSurface *s)
 #define B2L_CENSUS_GROUPS 48
 static struct b2l_census_group {
 	char creator[17];
-	uint32_t width, height, format, count, used, imported;
+	char other[17];
+	uint32_t width, height, format, count, used, imported, own, others;
 	uint64_t bytes, oldest;
 } b2l_census[B2L_CENSUS_GROUPS];
 static volatile UInt32 b2l_census_busy;
@@ -290,6 +291,11 @@ b2l_surface_census(const char *why)
 		b2l_census[g].bytes += s->allocSize;
 		b2l_census[g].used += s->useCount > 0;
 		b2l_census[g].imported += s->gpuImports > 0;
+		b2l_census[g].own += s->refsOwn > 0;
+		if (s->refsOther > 0) {
+			b2l_census[g].others++;
+			strlcpy(b2l_census[g].other, s->other, sizeof(b2l_census[g].other));
+		}
 		if (s->born < b2l_census[g].oldest) {
 			b2l_census[g].oldest = s->born;
 		}
@@ -313,10 +319,12 @@ b2l_surface_census(const char *why)
 		b2l_census[best] = t;
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(now - b2l_census[shown].oldest, &ns);
-		IOLog("B2L SURF CENSUS: %s %ux%u fmt 0x%x: %u surfaces, %llu MB, %u in use, %u imported by the GPU, oldest %llu s\n",
+		IOLog("B2L SURF CENSUS: %s %ux%u fmt 0x%x: %u surfaces, %llu MB, %u in use, %u imported by the GPU, oldest %llu s; "
+		    "%u held by who made them, %u by others%s%s\n",
 		    b2l_census[shown].creator[0] ? b2l_census[shown].creator : "?", b2l_census[shown].width,
 		    b2l_census[shown].height, b2l_census[shown].format, b2l_census[shown].count,
-		    b2l_census[shown].bytes >> 20, b2l_census[shown].used, b2l_census[shown].imported, ns / 1000000000ull);
+		    b2l_census[shown].bytes >> 20, b2l_census[shown].used, b2l_census[shown].imported, ns / 1000000000ull,
+		    b2l_census[shown].own, b2l_census[shown].others, b2l_census[shown].others ? ", " : "", b2l_census[shown].other);
 	}
 	OSCompareAndSwap(1, 0, &b2l_census_busy);
 }
@@ -757,6 +765,7 @@ public:
 	IOMemoryMap  *state;
 	uint32_t      count;
 	uint32_t      uses[2];      /* this client's use count per category (0 or 1: iOS only calls on 0 <-> 1) */
+	bool          foreign;      /* the client is not of the creator's name (b2l_surface_held) */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
@@ -785,6 +794,23 @@ b2l_surface_use_add(B2LSurface *s, unsigned category, int delta)
 	}
 }
 
+/* Round 159: for the census: a process has mapped a surface. Its reference counts it until it goes. */
+static void
+b2l_surface_held(B2LSurfaceRef *ref)
+{
+	B2LSurface *s = ref->surface;
+	char name[17] = "";
+
+	proc_selfname(name, sizeof(name));
+	ref->foreign = strncmp(name, s->creator, sizeof(name)) != 0;
+	OSIncrementAtomic(ref->foreign ? &s->refsOther : &s->refsOwn);
+	if (ref->foreign) {
+		IOLockLock(b2l_surface_lock);
+		strlcpy(s->other, name, sizeof(s->other));
+		IOLockUnlock(b2l_surface_lock);
+	}
+}
+
 OSDefineMetaClassAndStructors(B2LSurfaceRef, OSObject);
 
 void
@@ -800,6 +826,7 @@ B2LSurfaceRef::free()
 				uses[c] = 0;
 			}
 		}
+		OSDecrementAtomic(foreign ? &surface->refsOther : &surface->refsOwn);
 		b2l_surface_put(surface);
 		surface->release();
 		surface = NULL;
@@ -1086,6 +1113,7 @@ IOSurfaceRootUserClient::addRef(B2LSurface *s, B2LSurfaceRef **refOut, bool cach
 	s->retain();
 	ref->surface = s;
 	ref->count = 1;
+	b2l_surface_held(ref);
 	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
 	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
 	if (ref->data == NULL || ref->state == NULL) {

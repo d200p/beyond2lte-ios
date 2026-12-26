@@ -65,7 +65,7 @@ int
 main(void)
 {
 	static const char *const from_the_first[] = { "backboardd", "PosterBoard", "MercuryPosterExtension",
-	    "WidgetRenderer_Default", "chronod", "Photos", "SBRendererService" };
+	    "WidgetRenderer_Default", "chronod", "Photos", "SBRendererService", "iconservicesagent" };
 	for (size_t i = 0; i < sizeof(from_the_first) / sizeof(from_the_first[0]); i++) {
 		assert(shown(from_the_first[i], NULL, 2) && !shown(from_the_first[i], NULL, 1));
 	}

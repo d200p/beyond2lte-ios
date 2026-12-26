@@ -308,6 +308,13 @@ shown_to_this_process(int level)
 		say("M3: %s shown the device too, for widgets (b2l_metal=%d)", name, level);
 		return true;
 	}
+	/* Boot 175: iOS's own icons (the rows of Settings, the page of a file). The service that makes them draws with
+	 * RenderBox, and without the device with the processor, as no iPhone does: five of them came out empty each time
+	 * (Battery, Passcode, Emergency SOS, small Bluetooth, the unknown file). */
+	if (level >= 2 && name != NULL && strcmp(name, "iconservicesagent") == 0) {
+		say("M3: %s shown the device too, for the icons (b2l_metal=%d)", name, level);
+		return true;
+	}
 	/* Boot 120, iOS 27: the apps that have nothing to fall back on. Weather goes
 	 * on with the nil it gets and ends with a null pointer, Maps never draws its
 	 * map (iOS 26's was not shown the device either), Photos stays stuck when a
@@ -2298,8 +2305,9 @@ function_dealloc(id self, SEL _cmd)
 	dealloc_with(self, function_free);
 }
 
+/* (specialized: the name the new function is to have, nil: its own; round 159, a pipeline links by it) */
 static id
-library_function(id self, id name, id values, id *error)
+library_function(id self, id name, id values, id specialized, id *error)
 {
 	struct library_state *s = state_of(self);
 	char text[256];
@@ -2367,7 +2375,7 @@ library_function(id self, id name, id values, id *error)
 		return nil;
 	}
 	f->mf = mf;
-	f->name = nsstring(text);
+	f->name = specialized != nil && msg_u(specialized, "length") != 0 ? msg(specialized, "copy") : nsstring(text);
 	f->library = objc_retain(self);
 	return make_object(gFunctionClass, f);
 }
@@ -2376,14 +2384,14 @@ static id
 library_new_function(id self, SEL _cmd, id name)
 {
 	(void)_cmd;
-	return library_function(self, name, nil, NULL);
+	return library_function(self, name, nil, nil, NULL);
 }
 
 static id
 library_new_function_constants(id self, SEL _cmd, id name, id values, id *error)
 {
 	(void)_cmd;
-	return library_function(self, name, values, error);
+	return library_function(self, name, values, nil, error);
 }
 
 /* Round 124: the same question as a pipeline library puts it, with a cache of
@@ -2393,7 +2401,7 @@ library_new_function_cached(id self, SEL _cmd, id name, id values, id cache, id 
 {
 	(void)_cmd;
 	(void)cache;
-	return library_function(self, name, values, error);
+	return library_function(self, name, values, nil, error);
 }
 
 static id
@@ -2401,8 +2409,7 @@ library_new_function_cached_named(id self, SEL _cmd, id name, id values, id cach
 {
 	(void)_cmd;
 	(void)cache;
-	(void)specialized;
-	return library_function(self, name, values, error);
+	return library_function(self, name, values, specialized, error);
 }
 
 /* MTLFunctionDescriptor: Core Animation's way (name and constantValues). */
@@ -2410,7 +2417,8 @@ static id
 library_new_function_descriptor(id self, SEL _cmd, id descriptor, id *error)
 {
 	(void)_cmd;
-	return library_function(self, msg(descriptor, "name"), msg(descriptor, "constantValues"), error);
+	return library_function(self, msg(descriptor, "name"), msg(descriptor, "constantValues"),
+	    msg(descriptor, "specializedName"), error);
 }
 
 /* Boot 99: RenderBox (the widgets, the Control Center's controls) asks for its
@@ -2436,7 +2444,7 @@ library_new_function_constants_async(id self, SEL _cmd, id name, id values, void
 {
 	(void)_cmd;
 	id error = nil;
-	id f = library_function(self, name, values, &error);
+	id f = library_function(self, name, values, nil, &error);
 	if (handler != NULL) {
 		handler(f, error);
 	}
@@ -2658,6 +2666,47 @@ pipeline_dealloc(id self, SEL _cmd)
 	dealloc_with(self, pipeline_free);
 }
 
+/*
+ * Round 159: the shader with the functions that the descriptor links to it (MTLLinkedFunctions: `functions` and
+ * `privateFunctions`), each under its own name. *made is then the caller's to release; NULL: nothing linked, and the
+ * shader is as it was. RenderBox gives an icon's light, glow and masks to its own shader so, one per pipeline.
+ */
+static struct b2l_mtl_function *
+with_linked(id descriptor, const char *which, struct b2l_mtl_function *function, struct b2l_mtl_function **made)
+{
+	static const char *const lists[] = { "privateFunctions", "functions" };
+	struct b2l_mtl_linked linked[B2L_MTL_MOST_LINKED];
+	char names[B2L_MTL_MOST_LINKED][96];
+	uint32_t count = 0;
+	id l = function != NULL && responds(descriptor, which) ? msg(descriptor, which) : nil;
+
+	*made = NULL;
+	for (unsigned i = 0; l != nil && i < sizeof(lists) / sizeof(lists[0]); i++) {
+		id list = responds(l, lists[i]) ? msg(l, lists[i]) : nil;
+		const unsigned long n = list != nil ? msg_u(list, "count") : 0;
+		for (unsigned long k = 0; k < n && count < B2L_MTL_MOST_LINKED; k++) {
+			id one = msg_at(list, k);
+			linked[count].function = mesa_function(one);
+			if (linked[count].function != NULL) {
+				cstring(msg(one, "name"), names[count], sizeof(names[count]));
+				linked[count].name = names[count];
+				count++;
+			}
+		}
+	}
+	if (count == 0) {
+		return function;
+	}
+	char why[128] = "";
+	*made = mtl->function_linked(function, linked, count, why, sizeof(why));
+	static unsigned told;
+	if (*made == NULL || __atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 12) {
+		say("%s: %u functions linked, the first %s (%s)%s%s", mtl->function_name(function), count, names[0],
+		    mtl->function_name(linked[0].function), *made == NULL ? ": NOT DONE, " : "", why);
+	}
+	return *made != NULL ? *made : function;
+}
+
 static id
 device_new_render_pipeline_options(id self, SEL _cmd, id d, unsigned long options, id *reflection, id *error)
 {
@@ -2724,7 +2773,15 @@ device_new_render_pipeline_options(id self, SEL _cmd, id d, unsigned long option
 	}
 	struct b2l_mtl_pipeline_report report;
 	char why[192] = "";
+	struct b2l_mtl_function *linked[2];
+	desc.vertex = with_linked(d, "vertexLinkedFunctions", desc.vertex, &linked[0]);
+	desc.fragment = with_linked(d, "fragmentLinkedFunctions", desc.fragment, &linked[1]);
 	struct b2l_mtl_render_pipeline *mp = mtl->render_pipeline_new(mdev, &desc, &report, why, sizeof(why));
+	for (unsigned i = 0; i < 2; i++) {
+		if (linked[i] != NULL) {
+			mtl->function_release(linked[i]);       /* (the pipeline holds its own) */
+		}
+	}
 	if (mp == NULL) {
 		say("render pipeline %s + %s refused: %s", vname, fname, why);
 		set_error(error, 1, why);
@@ -3360,8 +3417,9 @@ compute_dealloc(id self, SEL _cmd)
 	dealloc_with(self, compute_free);
 }
 
+/* (descriptor: nil when only the function was given) */
 static id
-compute_make(id device, id function, id *reflection, id *error)
+compute_make(id device, id function, id descriptor, id *reflection, id *error)
 {
 	if (!gpu_ready("newComputePipelineStateWithFunction:error:")) {
 		set_error(error, 1, "no Panfrost device");
@@ -3376,8 +3434,16 @@ compute_make(id device, id function, id *reflection, id *error)
 		return nil;
 	}
 	struct compute_state *s = calloc(1, sizeof(*s));
+	struct b2l_mtl_function *linked = NULL;
 	char why[192] = "";
-	if (s == NULL || (s->mp = mtl->compute_pipeline_new(mdev, mf, &s->report, why, sizeof(why))) == NULL) {
+	mf = with_linked(descriptor, "linkedFunctions", mf, &linked);
+	if (s != NULL) {
+		s->mp = mtl->compute_pipeline_new(mdev, mf, &s->report, why, sizeof(why));
+	}
+	if (linked != NULL) {
+		mtl->function_release(linked);
+	}
+	if (s == NULL || s->mp == NULL) {
 		say("compute pipeline %s refused: %s", name, why);
 		set_error(error, 1, why[0] != 0 ? why : "out of memory");
 		free(s);
@@ -3398,7 +3464,7 @@ static id
 device_new_compute(id self, SEL _cmd, id function, id *error)
 {
 	(void)_cmd;
-	return compute_make(self, function, NULL, error);
+	return compute_make(self, function, nil, NULL, error);
 }
 
 static id
@@ -3409,14 +3475,14 @@ device_new_compute_options(id self, SEL _cmd, id function, unsigned long options
 	if (reflection != NULL) {
 		*reflection = nil;
 	}
-	return compute_make(self, function, reflection, error);
+	return compute_make(self, function, nil, reflection, error);
 }
 
 static id
 device_new_compute_descriptor(id self, SEL _cmd, id descriptor, id *error)
 {
 	(void)_cmd;
-	return compute_make(self, msg(descriptor, "computeFunction"), NULL, error);
+	return compute_make(self, msg(descriptor, "computeFunction"), descriptor, NULL, error);
 }
 
 static id
@@ -3428,7 +3494,7 @@ device_new_compute_descriptor_options(id self, SEL _cmd, id descriptor, unsigned
 	if (reflection != NULL) {
 		*reflection = nil;
 	}
-	return compute_make(self, msg(descriptor, "computeFunction"), reflection, error);
+	return compute_make(self, msg(descriptor, "computeFunction"), descriptor, reflection, error);
 }
 
 /* The completion-handler forms: made at once, the handler called before
@@ -3438,7 +3504,7 @@ device_new_compute_async(id self, SEL _cmd, id function, void (^handler)(id, id)
 {
 	(void)_cmd;
 	id error = nil;
-	id p = compute_make(self, function, NULL, &error);
+	id p = compute_make(self, function, nil, NULL, &error);
 	if (handler != NULL) {
 		handler(p, error);
 	}

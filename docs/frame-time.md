@@ -265,3 +265,33 @@ Boots 157 to 161 on the phone; what is new here has only run on the computer.
 A late picture is not always one that is seen late: with three pages the one before may still be queued. `B2L FRAMES: on the
 panel` now says what the panel itself showed while something moved: new pictures, refreshes that showed one again, and what that
 makes a second. The old line stays, to hold against the boots before.
+
+## Round 159: the display's chains go before the others' that wait
+
+`b2l_first.h`, `B2LMali.cpp` (`jobQueue`, `firstPlace`, `presentTakesBack`, `queueMain`, `chainStage`), `tests/test_first.py`. On the
+computer only so far.
+
+One queue, first come first served, whoever a chain was from; and the GPU leaves none half way. Measured in boot 175: a pass of the
+animated wallpaper 9.6 ms, 17 at the most; a widget's up to 14; Weather's particles up to 10. Any of these that came a moment before
+backboardd's picture made it a refresh late or two. On an iPhone the display's work has the highest priority.
+
+- A chain of the process that shows the pictures is put into the ring before the others' that have not begun. What the interrupt's side
+  had been handed already is taken back first (`b2l_mali_chain_withdraw`, which was there for whoever wants the GPU's lock).
+- A process's own chains keep their order: a pass's fragment chain needs its tiler chain.
+- One that has waited 33 ms is passed by no more, so a picture that asks for more than there is stops nobody.
+- What a picture reads of another process was drawn before: a program's commit comes back with the GPU's work done, and only then does it
+  hand its surface on. Only backboardd's does not wait, and that is the one that goes first.
+- "Done up to n" is no longer the last chain that ran: it goes on when every chain up to n is over. backboardd asks for its own
+  (`b2l_first_done`), whoever frees memory for everybody's.
+- Found by the new test, older than this round: a chain handed to the interrupt before SwapEnd named the picture could start between the
+  picture's last chain and its way onto the panel. Taken back too.
+
+In the test, with the lock screen's wallpaper and a widget beside a picture of 30 chains: 25 of 290 pictures late in the order they came,
+none of 301 with the display first; the others' passes took 45 ms at the worst instead of 38.
+
+It begins with the chains the interrupt starts (`B2L GPU CHAINS`, behind their mark); `b2l_gpu_first=0` leaves it off. On the phone:
+`B2L GPU QUEUE: ... N of the display's went before M of others`, and in `B2L FRAMES: a picture took ...` how much of the GPU's time was
+`for others`.
+
+A picture of 19 ms that came 215 ms after the last one counted as late for the processor, 5 to 14 times in every half minute of boot 175.
+Nobody had asked for it until then: it counts as begun late now (`b2l_pace_cause`).

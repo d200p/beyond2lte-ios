@@ -16,14 +16,16 @@
 #include "hakios.ssp_prox.h"
 
 /* the sensors iOS is given, in the order of iokit/Kernel/arm/hid/B2LHIDSensors.h's table */
-enum { B2L_SENSOR_ACCEL, B2L_SENSOR_GYRO, B2L_SENSOR_COMPASS, B2L_SENSOR_PRESSURE, B2L_SENSOR_LIGHT, B2L_SENSOR_PROXIMITY, B2L_SENSORS };
-#define B2L_SENSORS_DEFAULT     0x3fu           /* b2l_shub_hid=: all; the light sensor too since round 149 */
+enum { B2L_SENSOR_ACCEL, B2L_SENSOR_GYRO, B2L_SENSOR_COMPASS, B2L_SENSOR_PRESSURE, B2L_SENSOR_LIGHT, B2L_SENSOR_PROXIMITY, B2L_SENSOR_STEPS, B2L_SENSORS };
+#define B2L_SENSORS_DEFAULT     0x7fu           /* b2l_shub_hid=: all; the light sensor too since round 149, the steps since 159 */
 #define B2L_SENSORS_MOTION      0x0fu           /* accelerometer, gyroscope, magnetometer, barometer */
 
-static const uint8_t b2l_sensor_ssp[B2L_SENSORS] = { SSP_ACCEL, SSP_GYRO, SSP_MAG, SSP_PRESSURE, SSP_LIGHT, SSP_PROXIMITY };
+#define B2L_SSP_STEPS           18u             /* the hub's number for its step counter, as in Samsung's sensor_list.h */
+
+static const uint8_t b2l_sensor_ssp[B2L_SENSORS] = { SSP_ACCEL, SSP_GYRO, SSP_MAG, SSP_PRESSURE, SSP_LIGHT, SSP_PROXIMITY, B2L_SSP_STEPS };
 
 /* the shortest period in ms each sensor is asked for, whatever iOS wants */
-static const uint16_t b2l_sensor_least_ms[B2L_SENSORS] = { 10, 10, 20, 200, 200, 200 };
+static const uint16_t b2l_sensor_least_ms[B2L_SENSORS] = { 10, 10, 20, 200, 200, 200, 200 };
 
 #define B2L_SHUB_TURN_MS        60u             /* the accelerometer, for the orientation alone */
 #define B2L_SHUB_DARK_MS        200u            /* the accelerometer with the screen dark, if iOS listens to it */
@@ -34,6 +36,7 @@ static const uint16_t b2l_sensor_least_ms[B2L_SENSORS] = { 10, 10, 20, 200, 200,
  * The period in ms a sensor is to run at; 0: off. `interval_us` is what iOS last asked for (0: nobody listens), `given`
  * the sensors iOS has, `dark` the screen off.
  * The proximity sensor is a lamp under the panel: it runs only while iOS wants it active (a call), the screen dark or not.
+ * The steps are counted always, as on an iPhone: a phone in a pocket is dark.
  */
 static inline uint32_t
 b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark)
@@ -63,6 +66,8 @@ b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark
 		return dark || !(given & (1u << sensor)) ? 0 : B2L_SHUB_DARK_MS;
 	case B2L_SENSOR_PROXIMITY:
 		return ms != 0 ? B2L_SHUB_DARK_MS : 0;
+	case B2L_SENSOR_STEPS:
+		return (given & (1u << sensor)) != 0 ? B2L_SHUB_DARK_MS : 0;
 	default:
 		return dark ? 0 : ms;
 	}
@@ -105,14 +110,15 @@ b2l_lux_outside(struct b2l_lux *l, uint32_t lux, uint64_t now_ms)
 	return least < B2L_LUX_DIM ? least : lux;
 }
 
-/* how long the hub's thread sleeps between two looks at the hub's line, in ms: a quarter of the fastest sensor's period */
+/* how long the hub's thread sleeps between two looks at the hub's line, in ms: a quarter of the fastest sensor's period.
+ * The step counter has none: it speaks when there were steps, and nobody waits for it. */
 static inline uint32_t
 b2l_shub_look_ms(const uint32_t period[B2L_SENSORS])
 {
 	uint32_t least = 0;
 
 	for (unsigned i = 0; i < B2L_SENSORS; i++) {
-		if (period[i] != 0 && (least == 0 || period[i] < least)) {
+		if (i != B2L_SENSOR_STEPS && period[i] != 0 && (least == 0 || period[i] < least)) {
 			least = period[i];
 		}
 	}

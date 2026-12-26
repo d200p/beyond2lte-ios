@@ -21,15 +21,21 @@
  * backboardd end soon after it was given the service, right after it asked for the lamp, or right after an event of it, the
  * service goes until the next boot, as the brightness does (B2LBacklight.h): without backboardd there is no interface.
  *
+ * The steps (0xFF0C/1; round 159) are not a reading but a message of Apple's motion coprocessor, made by the hub's driver
+ * (bsd/dev/ssp/b2l_steps.h). locationd looks for the service by this page and usage and listens without asking for an
+ * interval. It also tries to open it as a device, to send the coprocessor its settings: there is none, and it goes on as
+ * it does on a phone whose coprocessor does not answer yet.
+ *
  * SPDX-License-Identifier: MIT-0
  */
 #include "IOHIDEventTypes.h"
 
 extern "C" void b2l_hid_sensors_publish(uint32_t mask);
 extern "C" void b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3]);
+extern "C" void b2l_hid_steps(uint64_t time, const uint8_t *message, uint32_t bytes);
 extern "C" void b2l_shub_interval(int sensor, uint32_t interval_us);
 
-#define B2L_HID_SENSORS 6
+#define B2L_HID_SENSORS 7
 /* in the order of bsd/dev/ssp/b2l_shub_model.h's B2L_SENSOR_* */
 static const struct {
 	const char *name;
@@ -43,6 +49,7 @@ static const struct {
 	{ "barometer", 0x20, 0x31, kIOHIDEventTypeAtmosphericPressure, 200000 },
 	{ "ambient light sensor", 0xFF00, 0x04, kIOHIDEventTypeAmbientLightSensor, 200000 },
 	{ "proximity sensor", 0xFF00, 0x08, kIOHIDEventTypeProximity, 200000 },
+	{ "step counter", 0xFF0C, 0x01, kIOHIDEventTypeVendorDefined, 2560000 },
 };
 
 class B2LHIDSensor : public IOHIDEventService {
@@ -53,6 +60,7 @@ public:
 	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
 	void value(uint64_t time, const int32_t v[3]);
+	void message(uint64_t time, const uint8_t *data, uint32_t bytes);
 	void detect(uint32_t mode);
 	int fKind;                      /* set before start() */
 protected:
@@ -61,6 +69,7 @@ protected:
 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 3 + (UInt32)fKind; }
 	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return b2l_hid_sensor_kinds[fKind].interval_us; }
 private:
+	void send(IOHIDEvent *event);
 	IOLock *fLastLock;
 	IOHIDEvent *fLast;              /* the last event sent, for a client that asks rather than listens */
 	uint32_t fInterval, fSent, fLogged, fMode;
@@ -70,6 +79,7 @@ OSDefineMetaClassAndStructors(B2LHIDSensor, IOHIDEventService);
 static B2LHIDSensor *gB2LSensors[B2L_HID_SENSORS];
 #define B2L_HID_LIGHT           4
 #define B2L_HID_PROXIMITY       5
+#define B2L_HID_STEPS           6
 #define B2L_HID_DETECT_ACTIVE   2
 /* when the service was given, the lamp last asked for and an event last sent, for b2l_hid_sensors_backboardd_ended(); 0: never */
 static uint64_t gB2LProximityGiven, gB2LProximityLit, gB2LProximitySent;
@@ -167,11 +177,43 @@ B2LHIDSensor::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOp
 	return event;
 }
 
+/* the hub's thread: an event, which this lets go of */
+void
+B2LHIDSensor::send(IOHIDEvent *event)
+{
+	IOHIDEvent *old;
+
+	event->retain();
+	IOLockLock(fLastLock);
+	old = fLast;
+	fLast = event;
+	IOLockUnlock(fLastLock);
+	OSSafeReleaseNULL(old);
+	dispatchEvent(event);
+	event->release();
+}
+
+/* the hub's thread: one message of the coprocessor's */
+void
+B2LHIDSensor::message(uint64_t time, const uint8_t *data, uint32_t bytes)
+{
+	IOHIDEvent *event = IOHIDEvent::vendorDefinedEvent(time, b2l_hid_sensor_kinds[fKind].page, b2l_hid_sensor_kinds[fKind].usage, 0,
+	    const_cast<UInt8 *>(data), bytes);
+
+	if (event == NULL) {
+		return;
+	}
+	if (fSent++ == 0) {
+		IOLog("B2L HID: %s's first message (%u bytes; %u clients)\n", b2l_hid_sensor_kinds[fKind].name, bytes, _clients ? _clients->getCount() : 0);
+	}
+	send(event);
+}
+
 /* the hub's thread: one reading */
 void
 B2LHIDSensor::value(uint64_t time, const int32_t v[3])
 {
-	IOHIDEvent *event = NULL, *old;
+	IOHIDEvent *event = NULL;
 
 	switch (b2l_hid_sensor_kinds[fKind].type) {
 	case kIOHIDEventTypeAccelerometer:
@@ -211,14 +253,7 @@ B2LHIDSensor::value(uint64_t time, const int32_t v[3])
 	if (fKind == B2L_HID_PROXIMITY) {
 		__atomic_store_n(&gB2LProximitySent, mach_absolute_time(), __ATOMIC_RELAXED);
 	}
-	event->retain();
-	IOLockLock(fLastLock);
-	old = fLast;
-	fLast = event;
-	IOLockUnlock(fLastLock);
-	OSSafeReleaseNULL(old);
-	dispatchEvent(event);
-	event->release();
+	send(event);
 }
 
 extern "C" void
@@ -319,5 +354,15 @@ b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3])
 
 	if (service != NULL) {
 		service->value(time, v);
+	}
+}
+
+extern "C" void
+b2l_hid_steps(uint64_t time, const uint8_t *message, uint32_t bytes)
+{
+	B2LHIDSensor *service = __atomic_load_n(&gB2LSensors[B2L_HID_STEPS], __ATOMIC_ACQUIRE);
+
+	if (service != NULL) {
+		service->message(time, message, bytes);
 	}
 }

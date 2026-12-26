@@ -549,6 +549,20 @@ unsigned air_stitch_functions_of(void *mem_ctx, const struct air_stitch_graph *g
 struct air_module;
 struct air_module *air_module_open(void *mem_ctx, const void *bitcode, size_t size, const char **error);
 
+/* S10 port, round 159: a function that the PIPELINE gives to a shader which only
+ * declares it (section "air.externally_defined"): MTLLinkedFunctions, on the
+ * pipeline's descriptor. RenderBox draws an icon's light, glow and masks so: its
+ * own shader calls "custom_fn", and which function that is each pipeline says.
+ */
+struct air_linked_function {
+   const char *name;                     /* as the shader calls it, without ".MTL_VISIBLE_FN_REF" */
+   const void *bitcode;                  /* its module, whose air.visible function it is */
+   size_t size;
+   const struct air_module *module;      /* the same, read already; or NULL */
+   const struct air_constant_value *constants;     /* its own function constants */
+   unsigned num_constants;
+};
+
 struct air_to_nir_options {
    const struct air_constant_value *constants;
    unsigned num_constants;
@@ -596,6 +610,12 @@ struct air_to_nir_options {
     * air.simd_ballot), and the layout of a set is in the metadata alone.
     */
    bool interface_only;
+
+   /* The functions the pipeline links, by name. One the shader calls and that is
+    * not here is answered as before: its colour argument, and a note.
+    */
+   const struct air_linked_function *linked;
+   unsigned num_linked;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

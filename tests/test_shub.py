@@ -81,7 +81,7 @@ MUTANTS = [
     ("the hub put to sleep during a call", "whole", "dark && interval_us[B2L_SENSOR_PROXIMITY] == 0;", "dark;"),
     ("iOS told of a hub that does not run", "falls-silent", "\ttell_motion(false);\n\twhile (", "\twhile ("),
     ("iOS told before the hub has started", "whole", "\tif (kernel_thread_start(hub_thread,", "\ttell_motion(true);\n\tif (kernel_thread_start(hub_thread,"),
-    ("locationd told against the argument", "swap", "(int)(sensors | (motion & 3) << 8)", "(int)(sensors | 0x300)"),
+    ("locationd told against the argument", "swap", "(int)(sensors | counted | (motion & 3) << 8)", "(int)(sensors | counted | 0x300)"),
     ("locationd told during the boot", "whole", "if (b2l_home_screen_seconds() < TELL_HOME_S) {", "if (false) {"),
     ("locationd told by the phone's clock", "home-late", "if (b2l_home_screen_seconds() < TELL_HOME_S) {", "if (now < 265000) {"),
     ("the mark open while the hub rests", "told-falls", "\t\tIOSleep(500);\n\t\ttell_lasted();\n\t}\n}\n", "\t\tIOSleep(500);\n\t}\n}\n"),
@@ -92,6 +92,8 @@ MUTANTS = [
     ("locationd ended again and again", "whole", "\tdone = true;\n", ""),
     ("its mark never closed", "whole", "\ttold_at = now;\n", ""),
     ("a third try with locationd", "told-twice", "b2l_shub_mark_next(mark_read(B2L_MOTION_MARK_PATH))", "'S'"),
+    ("the steps not told", "whole", "\t\tsteps_tell(now_ms());\n", ""),
+    ("iOS not told that steps are counted", "whole", "(int)(sensors | counted |", "(int)(sensors |"),
     ("the time sent once", "whole", "\t\t\ttimed = now;\n\t\t\tsend_time();\n", "\t\t\ttimed = now;\n"),
 ]
 
@@ -131,9 +133,9 @@ with tempfile.TemporaryDirectory() as tmp:
 # the same sensors in the same order in the driver and in the HID services
 hid = (ROOT / "xnu-overlay/iokit/Kernel/arm/hid/B2LHIDSensors.h").read_text(encoding="utf-8")
 table = re.findall(r'\{ "[a-z ]+", (0x[0-9A-F]+), (0x[0-9A-F]+), kIOHIDEventType(\w+), \d+ \}', hid)
-assert [t[2] for t in table] == ["Accelerometer", "Gyro", "Compass", "AtmosphericPressure", "AmbientLightSensor", "Proximity"]
+assert [t[2] for t in table] == ["Accelerometer", "Gyro", "Compass", "AtmosphericPressure", "AmbientLightSensor", "Proximity", "VendorDefined"]
 model = (DEV / "ssp/b2l_shub_model.h").read_text(encoding="utf-8")
-assert "enum { B2L_SENSOR_ACCEL, B2L_SENSOR_GYRO, B2L_SENSOR_COMPASS, B2L_SENSOR_PRESSURE, B2L_SENSOR_LIGHT, B2L_SENSOR_PROXIMITY, B2L_SENSORS };" in model
+assert "enum { B2L_SENSOR_ACCEL, B2L_SENSOR_GYRO, B2L_SENSOR_COMPASS, B2L_SENSOR_PRESSURE, B2L_SENSOR_LIGHT, B2L_SENSOR_PROXIMITY, B2L_SENSOR_STEPS, B2L_SENSORS };" in model
 # the shared pin banks: the amplifiers' bus and the Wi-Fi chip's power go through the hub's lock
 audio = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LAudio.h").read_text(encoding="utf-8")
 assert not re.search(r"b2l_aud_wr\(p1, (bank|B2L_AUD_GPH0)", audio), "a write of a shared pin bank outside the lock"

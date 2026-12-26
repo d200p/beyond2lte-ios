@@ -510,7 +510,8 @@ val_is_pointerish(const struct air_val *v)
 static bool
 same_ptr(const struct air_ptr *a, const struct air_ptr *b)
 {
-   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image)
+   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image ||
+       a->function != b->function)
       return false;
    if (a->offset == b->offset)
       return true;
@@ -739,6 +740,11 @@ air_get(struct air_ctx *c, const struct air_value *v)
       if (val)
          air_set(c, v, val);
       return val;
+   }
+   if (v->kind == AIR_VALUE_FUNCTION) {
+      /* S10 port, round 159: its address, which only a call can use */
+      struct air_ptr p = { .class = AIR_PTR_FUNCTION, .function = (const struct air_function *)v };
+      return air_val_ptr(c, p);
    }
    air_error(c, "instruction: a %s value used before it is defined%s%s",
              v->kind == AIR_VALUE_GLOBAL ? "global" :
@@ -4405,6 +4411,13 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
    }
    case AIR_OP_CALL: {
       const struct air_value *callee = in->operands[0];
+      if (callee->kind != AIR_VALUE_FUNCTION) {
+         /* S10 port, round 159: a function handed over as an argument (AIR_PTR_FUNCTION) */
+         const struct hash_entry *e = _mesa_hash_table_search(c->values, callee);
+         const struct air_val *to = e ? e->data : NULL;
+         if (to && to->kind == AIR_VAL_PTR && to->ptr.class == AIR_PTR_FUNCTION)
+            callee = &to->ptr.function->base;
+      }
       if (callee->kind != AIR_VALUE_FUNCTION || !callee->name)
          return air_error(c, "instruction: a call through a pointer");
       return air_translate_call(c, in, callee->name);
@@ -5305,9 +5318,10 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
  * argument of a function translated on its own, so the branch does not fold here
  * and the call is met whether or not a pipeline has a custom blend.
  *
- * Nothing links functions here, so the call answers its colour argument, the
- * first one of the type it returns: the source as it is, which is what drawing
- * without a custom effect or blend gives. The note says so.
+ * A pipeline that links one says so in options->linked (linked_call, below). For
+ * one that does not the call answers its colour argument, the first one of the
+ * type it returns: the source as it is, which is what drawing without a custom
+ * effect or blend gives. The note says so.
  */
 static bool
 unlinked_visible_call(struct air_ctx *c, const struct air_inst *in,
@@ -5326,6 +5340,140 @@ unlinked_visible_call(struct air_ctx *c, const struct air_inst *in,
    }
    return air_error(c, "intrinsic: a call of %s, which the pipeline links, with no argument "
                        "of the type it returns", name);
+}
+
+static bool emit_call(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
+                      const char *name, nir_function *fn, struct air_val **argv, const bool *is_param);
+static const struct air_function *visible_function_of(const struct air_module *m,
+                                                      const struct air_md **entry);
+static void plan_globals(struct air_ctx *c);
+static void materialise_globals(struct air_ctx *c);
+static void run_static_initializers(struct air_ctx *c);
+
+/* S10 port, round 159: which of the pipeline's linked functions a reference
+ * names, or -1. The module declares it as NAME.MTL_VISIBLE_FN_REF.
+ */
+static int
+linked_function(const struct air_to_nir_options *o, const char *name)
+{
+   static const char ref[] = ".MTL_VISIBLE_FN_REF";
+   size_t n = strlen(name);
+   if (n > sizeof(ref) - 1 && !strcmp(name + n - (sizeof(ref) - 1), ref))
+      n -= sizeof(ref) - 1;
+   for (unsigned i = 0; o && i < o->num_linked; i++)
+      if (o->linked[i].name && strlen(o->linked[i].name) == n && !memcmp(o->linked[i].name, name, n))
+         return (int)i;
+   return -1;
+}
+
+/* A value of the one type is a value of the other, across two modules (each has
+ * type objects of its own): the same numbers, or a pointer into the same space.
+ */
+static bool
+same_shape(struct air_ctx *c, const struct air_type *a, const struct air_type *b)
+{
+   if (!a || !b)
+      return a == b;
+   if (a->kind != b->kind)
+      return false;
+   switch (a->kind) {
+   case AIR_TYPE_VOID:
+      return true;
+   case AIR_TYPE_POINTER:
+      return a->addrspace == b->addrspace;
+   case AIR_TYPE_STRUCT:
+      if (a->num_members != b->num_members)
+         return false;
+      for (unsigned i = 0; i < a->num_members; i++)
+         if (!same_shape(c, a->members[i], b->members[i]))
+            return false;
+      return true;
+   case AIR_TYPE_ARRAY:
+      return a->count == b->count && same_shape(c, a->elem, b->elem);
+   default:
+      return air_nir_components(a) == air_nir_components(b) &&
+             air_nir_bit_size(c, a) == air_nir_bit_size(c, b);
+   }
+}
+
+/* A call of a function the pipeline links: a function of ANOTHER module, with
+ * globals and function constants of its own, translated for this call as one of
+ * this module would be. Its module, its plan and its constants are the current
+ * ones while its body is, and the caller's again after it.
+ */
+static bool
+linked_call(struct air_ctx *c, const struct air_inst *in, const struct air_function *decl,
+            const char *name, unsigned which)
+{
+   const struct air_linked_function *src = &c->options->linked[which];
+   if (!c->links)
+      c->links = rzalloc_array(c->mem_ctx, struct air_link, c->options->num_linked);
+   struct air_link *l = &c->links[which];
+
+   const struct air_module *saved_m = c->m;
+   struct air_global_plan *saved_plan = c->global_plan;
+   const struct air_to_nir_options *saved_options = c->options;
+
+   if (!l->f) {
+      const char *why = NULL;
+      const struct air_md *entry = NULL;
+      l->m = src->module ? src->module : air_module_read(c->mem_ctx, src->bitcode, src->size, &why);
+      if (!l->m)
+         return air_error(c, "link: %s: reader: %s", src->name, why ? why : "?");
+      const struct air_function *f = visible_function_of(l->m, &entry);
+      if (!f)
+         return air_error(c, "link: %s is not a visible function", src->name);
+      l->options.constants = src->constants;
+      l->options.num_constants = src->num_constants;
+      c->m = l->m;
+      c->options = &l->options;
+      c->global_plan = NULL;
+      plan_globals(c);
+      l->plan = c->global_plan;
+      c->m = saved_m;
+      c->options = saved_options;
+      c->global_plan = saved_plan;
+      if (c->error[0])
+         return false;
+      l->f = f;
+   }
+
+   const struct air_function *f = l->f;
+   bool same = f->num_args == decl->num_args && same_shape(c, f->fn_type->elem, decl->fn_type->elem);
+   for (unsigned i = 0; same && i < f->num_args; i++)
+      same = same_shape(c, f->args[i].type, in->operands[i + 1]->type);
+   if (!same)
+      return air_error(c, "link: %s takes or returns something else than the shader's %s",
+                       f->base.name ? f->base.name : src->name, name);
+
+   struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *, MAX2(f->num_args, 1));
+   bool *is_param = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
+   for (unsigned i = 0; i < f->num_args; i++) {
+      argv[i] = air_get(c, in->operands[i + 1]);
+      if (!argv[i])
+         return false;
+   }
+
+   c->m = l->m;
+   c->options = &l->options;
+   c->global_plan = l->plan;
+   /* Its constructors run before it, here: nothing says that this place is
+    * reached once only, and what they write does not change.
+    */
+   for (unsigned i = 0; i < l->m->num_functions; i++) {
+      const struct air_function *k = l->m->functions[i];
+      if (!k->is_declaration && k->section && !strcmp(k->section, "air.static_init")) {
+         materialise_globals(c);
+         if (!c->error[0])
+            run_static_initializers(c);
+         break;
+      }
+   }
+   nir_function *fn = c->error[0] ? NULL : translate_callee(c, f, argv, is_param);
+   c->m = saved_m;
+   c->options = saved_options;
+   c->global_plan = saved_plan;
+   return fn && emit_call(c, in, f, name, fn, argv, is_param);
 }
 
 /* A call of a function this module defines. The callee is translated as a
@@ -5357,8 +5505,11 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
       return air_error(c, "intrinsic: a call of %s with %u arguments, wanting %u", name,
                        in->num_operands - 1, f->num_args);
 
-   if (f->is_declaration && f->section && !strcmp(f->section, "air.externally_defined"))
-      return unlinked_visible_call(c, in, f, name);
+   if (f->is_declaration && f->section && !strcmp(f->section, "air.externally_defined")) {
+      const int linked = linked_function(c->options, name);
+      return linked >= 0 ? linked_call(c, in, f, name, linked) :
+                           unlinked_visible_call(c, in, f, name);
+   }
 
    /* resolved in the CALLER's value map, which is the live one here */
    struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *,
@@ -5373,7 +5524,14 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    nir_function *fn = translate_callee(c, f, argv, is_param);
    if (!fn)
       return false;   /* translate_callee has said why */
+   return emit_call(c, in, f, name, fn, argv, is_param);
+}
 
+/* The call itself, of a function translate_callee made for these arguments. */
+static bool
+emit_call(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
+          const char *name, nir_function *fn, struct air_val **argv, const bool *is_param)
+{
    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
    bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;

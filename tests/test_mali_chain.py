@@ -43,6 +43,7 @@ SRC = r'''
 #include "b2l_mali_irq.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_ahead.h"
+#include "b2l_first.h"
 
 /* ---- the kernel, as far as these files see it; the clock is in ns */
 typedef int IOInterruptState, wait_result_t;
@@ -90,13 +91,15 @@ static uint64_t gB2LIrqWoken, gB2LIrqLagNS, gB2LIrqLagMaxNS, gB2LIrqRanOut, gB2L
 #define B2L_JOB_QUEUE           256
 #define B2L_CHAIN_GROUP         128u
 static unsigned gB2LChainGroup;
+static uint64_t gB2LChainOrder;                 /* tests/test_first.py */
 class B2LMali {
 public:
 	volatile uint32_t *base;
 	struct b2l_mali_io io;
 	IOLock *queueLock;
-	struct queuedJob { uint64_t jc, requirements, seq; int pid; uint32_t flush; uint64_t queuedNS; };
-	struct jobQueueMemory { struct queuedJob ring[B2L_JOB_QUEUE]; } *jobs;
+	typedef struct b2l_queued_chain queuedJob;
+	struct jobQueueMemory { queuedJob ring[B2L_JOB_QUEUE]; } *jobs;
+	struct b2l_first first;
 	uint64_t queueHead, queueTail, presentDue;      /* the last: round 148, tests/test_ahead.py */
 	unsigned cleaned;
 	void boSurfacesClean(bool before) { assert(before); cleaned++; advance(2000); }
@@ -235,6 +238,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 	bool kept = false;
 	int put = 0;
 	started = 0; still_ns = last_end = 0; *followed = 0; running = -1; gpu.queueHead = gpu.queueTail = 0;
+	gpu.first = { 1, 0, 0 };                /* all of them the display's */
 	memset(&gB2LChains, 0, sizeof(gB2LChains));
 	gB2LStillNS = gB2LStillMaxNS = 0; gB2LChainEndNS = now;
 	for (int i = 0; i < n; i++) {
@@ -250,6 +254,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 			advance(1000);
 		}
 		const B2LMali::queuedJob job = gpu.jobs->ring[gpu.queueHead++ % B2L_JOB_QUEUE];
+		b2l_first_took(&gpu.first, &job);
 		if (!kept) {
 			assert(!held && running < 0);
 			if (gpu.presentDue != 0 && job.seq > gpu.presentDue) { gpu.presentDue = 0; }  /* the picture is there */
@@ -263,7 +268,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 			gB2LChainGroup = 0;
 		}
 		gB2LChainGroup++;
-		assert(held && job.jc == VA(i) && !b2l_ahead_holds(gpu.presentDue, job.seq));
+		assert(held && job.jc == VA(i) && !b2l_first_holds(&gpu.first, gpu.presentDue, &job));
 		struct b2l_mali_chain_job record;
 		const uint32_t status = b2l_chain_run(&gpu.io, script[i].slot, job.jc, 1, job.flush, 50000, chain ? B2LMali::chainStage :
 		    [](void *) {}, &gpu, &record);

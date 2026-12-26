@@ -13,9 +13,12 @@
  * compass and barometer as plain HID services, read and fused by the program itself. The other is a word of abilities,
  * and there 0x20 is a phone with Apple's motion coprocessor: walking and driving recognised, a phone felt on the body,
  * the fusion done beside the processor. Nothing here does any of that, and a program told so would wait for what never
- * comes, so the word is written down on its own: 0, what it is today (type 0 gives the same). Steps, floors and activity
- * stay "not available", which is the truth: they are the coprocessor's work. The altimeter's relative height is not: the
- * program works it out from the barometer.
+ * comes, so the word is written down on its own: 0, what it is today (type 0 gives the same). Floors and activity stay
+ * "not available", which is the truth: they are the coprocessor's work. The altimeter's relative height is not: the
+ * program works it out from the barometer. Steps were not available either until round 159: the sensor hub counts them,
+ * the kernel hands them to locationd (bsd/dev/ssp/b2l_steps.h), and CoreMotion is told so, with one bit (29:
+ * CMPedometer's isStepCountingAvailable and isDistanceAvailable). Not the next one, pace and cadence as an app sees them:
+ * locationd has to have both bits for that, and then also sets up a calibration of the step by satellite.
  *
  * locationd's word has one bit, 1: the object it talks to the coprocessor through is made. It wants it wherever there is
  * a barometer: most of its code uses the object without looking whether it is there. With 0 it fell four times in a row,
@@ -52,8 +55,11 @@
 
 #define B2L_MOTION_TYPE 0x20u           /* its set of sensors: HID accelerometer, gyroscope, compass, barometer */
 #define B2L_MOTION_ABILITIES 0u         /* the word of abilities: none of the motion coprocessor's */
+#define B2L_MOTION_COUNTS 0xfffffffeu   /* in the table: motion_counts, below */
+#define B2L_MOTION_STEPS_BIT 0x20000000u /* the ability to count steps */
 #define B2L_MOTION_OBJECT 0x2u          /* and locationd's: none either, but the object they are asked of is made */
-#define B2L_MOTION_APPS 0x100           /* kern.b2l_sensors, beside the sensors in bits 0 to 3 */
+#define B2L_MOTION_STEPS 0x10           /* kern.b2l_sensors, beside the sensors in bits 0 to 3: the steps are counted */
+#define B2L_MOTION_APPS 0x100           /* the apps are to be told */
 #define B2L_MOTION_LOCATIOND 0x200
 #define B2L_MOTION_PROVIDERS 0xffffffffu /* in the table: motion_providers, below */
 #define B2L_MOTION_WIFI 0x2u            /* the providers' bit of the Wi-Fi one ("@ClxWifi, supported") */
@@ -73,7 +79,7 @@ struct motion_image {
 
 static const struct motion_image motion_images[] = {
 	{ "CoreMotion", 0x1a8404000, { 0xf6, 0xdf, 0xd6, 0xeb, 0xc2, 0x3c, 0x36, 0xcf, 0xaf, 0xa3, 0x11, 0xe0, 0xbc, 0xa0, 0x8e, 0x16 },
-	    2, { { 0x1ee1caf78, 0x1ee1caf80, 8, B2L_MOTION_ABILITIES }, { 0x1ee1caef0, 0x1ee1caed4, 4, B2L_MOTION_TYPE } } },
+	    2, { { 0x1ee1caf78, 0x1ee1caf80, 8, B2L_MOTION_COUNTS }, { 0x1ee1caef0, 0x1ee1caed4, 4, B2L_MOTION_TYPE } } },
 	{ "CoreLocation", 0x1a7b82000, { 0xb3, 0xfb, 0x74, 0x82, 0x6f, 0xa8, 0x3c, 0x0b, 0x9a, 0x02, 0x59, 0x1b, 0xaa, 0xdb, 0x87, 0xaa },
 	    2, { { 0x1edf2a090, 0x1edf2a098, 8, B2L_MOTION_ABILITIES }, { 0x1edf2a018, 0x1edf2a000, 4, B2L_MOTION_TYPE } } },
 	{ "locationd", 0x100000000, { 0x41, 0xb9, 0x46, 0xf0, 0xa9, 0x84, 0x3d, 0x21, 0xbc, 0x0e, 0xc9, 0x43, 0xa4, 0x04, 0x6f, 0xf7 },
@@ -84,6 +90,7 @@ static const struct motion_image motion_images[] = {
 
 static unsigned motion_told, motion_refused;    /* bits by motion_images[] */
 static uint32_t motion_providers;
+static uint32_t motion_counts;                  /* CoreMotion's word of abilities: B2L_MOTION_STEPS_BIT or none */
 static void (*motion_heard)(void);              /* called when one of the two above has changed; dyld's locks may be held */
 
 /* does the image write to all of [at, at + bytes) itself? */
@@ -151,7 +158,8 @@ motion_image_tell(const struct motion_image *image, const struct mach_header_64 
 		const struct motion_answer *a = &image->answer[i];
 
 		/* the upper half of an 8-byte one is 0 and stays it */
-		*(volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) = a->value == B2L_MOTION_PROVIDERS ? motion_providers : a->value;
+		*(volatile uint32_t *)(uintptr_t)(a->at + (uint64_t)slide) = a->value == B2L_MOTION_PROVIDERS ? motion_providers :
+		    a->value == B2L_MOTION_COUNTS ? motion_counts : a->value;
 		/* ~0: done, for whoever asks from now on, on any processor */
 		__atomic_store_n((uint64_t *)(uintptr_t)(a->token + (uint64_t)slide), ~0ull, __ATOMIC_RELEASE);
 	}

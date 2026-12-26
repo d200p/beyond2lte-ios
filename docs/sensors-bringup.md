@@ -232,13 +232,36 @@ the log (`orientation: ...`). The kernel says when the orientation is read and
 the first 24 changes (`B2L SHUB: the phone is ...`). Test:
 `tests/test_orientation_start.py`.
 
+## Steps (round 159)
+
+`bsd/dev/ssp/b2l_steps.h`, `b2l_shub.c` (`steps_tell`), `B2LHIDSensors.h` (`message`), `b2l-motion.h`; `tests/test_steps.py`,
+`test_shub.py`, `test_sensor_service.py`, `test_motion_types.py`. Read in locationd of 24B156; not yet seen on the phone.
+
+An iPhone's motion coprocessor counts the steps by itself, also with the phone asleep in a pocket, and tells locationd in messages of its
+own over a HID service (vendor page 0xFF0C, usage 1). The first byte says what the rest is. The one with the steps, number 4, is 64 bytes:
+the steps since the start, how many of them are new, the length of a step, how long they took, the pace. From there iOS does what it
+always does: distance, its database, Health.
+
+The S10's hub counts steps too (its sensor 18): 4 bytes, the steps since it last said so. Here each of its reports is added up, and at most
+every 2.56 s one message in the coprocessor's words goes out.
+
+- The steps are the hub's, none is made up. The length of a step is: 17 cm and 30 more for each step a second, a usual man's or woman's
+  figure, where the coprocessor has measured. So the distance is an estimate.
+- iOS takes the first message after a start as where to count from: those steps are not counted, as on an iPhone.
+- With the display off the hub may keep its reports until something wakes it. The steps are all there then, but dated at that moment.
+- Not told: the kind of motion (standing, walking, driving: message 3), floors, and the pace to programs that ask for it live. With the
+  pace locationd begins to measure each person's step with the satellites, which this phone gives it only while somebody asks for a
+  position.
+
+In the log: `B2L SHUB: the hub counts steps`, `B2L HID: step counter's first message`.
+
 ## Boot arguments
 
 | Argument | Meaning |
 | --- | --- |
 | `b2l_shub=0` | the hub is left alone, no sensors |
 | `b2l_shub_ldo=0` | the hub's supply is looked at and never switched; if it is off there is no start |
-| `b2l_shub_hid=N` | the sensors iOS is given: 1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity (default 0x3f; 0x2f until round 148). Without all of the first four no program is told of motion sensors |
+| `b2l_shub_hid=N` | the sensors iOS is given: 1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity, 0x40 steps (default 0x7f; 0x3f until round 159, 0x2f until round 148). Without all of the first four no program is told of motion sensors |
 | `b2l_motion=N` | who is told of the motion sensors: 1 the apps, 2 locationd, 3 both (default), 0 nobody |
 | `b2l_shub_turn=N` | 1 swaps the two landscapes, 2 leaves the orientation out |
 
@@ -256,8 +279,7 @@ drivers at once could undo each other's. All three now go through one lock
   satellite side for one program, with this driver's thread as the only one
   that speaks to the hub ([location](location.md)). Nobody has a position from
   it without Broadcom's closed program.
-- The step counter and gestures the hub offers: iOS takes those from its own
-  coprocessor.
+- The gestures the hub offers: iOS takes those from its own coprocessor.
 
 The rest of the phone's sensors, by its device tree:
 

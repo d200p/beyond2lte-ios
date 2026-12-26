@@ -26,7 +26,7 @@ CODE = "".join(function(*f) for f in (("queueMain", "void"), ("queueHeld", "bool
     ("jobWait", "void"), ("jobDrain", "void"))).replace('__asm__ volatile("dsb sy" ::: "memory");', "/* host */")
 # a chain that must wait is not started by the interrupt of the one before it either
 stage = function("chainStage", "void")
-assert "|| b2l_ahead_holds(self->presentDue, job->seq)) {\n\t\t\tbreak;" in stage
+assert "|| b2l_first_holds(&seen, self->presentDue, job)) {\n\t\t\t\tbreak;" in stage
 # the client's word for the last chain that may use an object; closing the client waits for all of them
 assert "owner->jobDrain(args->scalarInputCount == 2 ? args->scalarInput[1] : UINT64_MAX);" in s
 SRC = r'''
@@ -40,6 +40,7 @@ SRC = r'''
 #include "b2l_mali_core.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_ahead.h"
+#include "b2l_first.h"
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -92,18 +93,22 @@ class B2LMali {
 public:
 	struct b2l_mali_io io{};
 	IOLock lock1{}, lock2{}, *queueLock = &lock1, *runtimeLock = &lock2;
-	struct queuedJob { uint64_t jc, requirements, seq; int pid; uint32_t flush; uint64_t queuedNS; };
-	struct jobQueueMemory { struct queuedJob ring[B2L_JOB_QUEUE]; uint32_t status[B2L_JOB_QUEUE]; } *jobs;
+	typedef struct b2l_queued_chain queuedJob;
+	struct jobQueueMemory { queuedJob ring[B2L_JOB_QUEUE]; uint32_t status[B2L_JOB_QUEUE]; uint64_t over[B2L_JOB_QUEUE]; } *jobs;
+	struct b2l_first first{};
+	uint64_t firstPassed = 0, firstBefore = 0;
+	void presentTakesBack(uint64_t) {}
+	uint64_t firstPlace(const queuedJob *) { return queueTail; }    /* in the order they came: tests/test_first.py has the other */
 	uint64_t queueHead = 0, queueTail = 0, queuedSeq = 0, doneSeq = 0, queueMax = 0, queueFullWaits = 0, queueDrains = 0;
 	uint64_t drawnSeq = 0, presentDue = 0, presentHeldNS = 0, presentsLate = 0;
 	bool asyncJobs = true, coresOn = false;
 	int jobPid = 0;
 	void lockRuntime();
-	bool queueHeld(uint64_t seq, uint64_t *deadline);
+	bool queueHeld(const queuedJob *job, uint64_t *deadline);
 	static void queueMain(void *owner, wait_result_t result);
 	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
 	IOReturn jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out);
-	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out);
+	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out, int pid);
 	void jobDrain(uint64_t upTo);
 	uint64_t drawnChain(void);
 	void presentIsDue(uint64_t seq);
@@ -234,7 +239,7 @@ IOReturn B2LMali::jobSubmit(uint64_t jc, uint64_t, uint64_t *out)
 	const uint64_t seq = doneSeq + 1;
 	assert(lock2.held && jobs->ring[(queueHead - 1) % B2L_JOB_QUEUE].seq == seq && ran[seq] == 0);  /* in order, once */
 	assert(jobPid == (jc == 0x9000 ? OTHER : SERVER));
-	assert(!b2l_ahead_holds(presentDue, seq));      /* the picture before it is on the panel, or was waited for long enough */
+	assert(presentDue == 0 || seq <= presentDue);   /* the picture before it is on the panel, or was waited for long enough */
 	ran[last_run = seq] = now;
 	advance((jc == 0x9000 ? 200 : how.chain_us) * US);
 	out[0] = 1;
@@ -253,6 +258,7 @@ static wait_result_t thread_block(void *)
 	while (chains_end && gpu.doneSeq < gpu.queuedSeq) {
 		gpu.doneSeq++;
 		gpu.jobs->status[gpu.doneSeq % B2L_JOB_QUEUE] = 1;
+		gpu.jobs->over[gpu.doneSeq % B2L_JOB_QUEUE] = gpu.doneSeq;
 		if (wait_event == &gpu.jobs->status[gpu.doneSeq % B2L_JOB_QUEUE]) return THREAD_AWAKENED;
 	}
 	now = wait_deadline;
@@ -264,6 +270,7 @@ static B2LMali::jobQueueMemory memory;
 static void begin(unsigned ms)
 {
 	gpu = B2LMali();
+	memset(&memory, 0, sizeof(memory));
 	gpu.jobs = &memory; gpu.queueLock = &gpu.lock1; gpu.runtimeLock = &gpu.lock2;
 	memset(ran, 0, sizeof(ran));
 	server = {}; panel = {};
@@ -308,14 +315,14 @@ static void waits()
 	assert(gpu.drawnChain() == 6);                  /* the other process's four are not the picture's */
 	/* what the client is told: who may go on without the GPU */
 	self_pid = SERVER;
-	gpu.jobWait(0, 0, out);
+	gpu.jobWait(0, 0, out, self_pid);
 	assert(out[0] == 0 && out[2] == (B2L_MALI_QUEUES | B2L_MALI_AHEAD));
 	self_pid = OTHER;
-	gpu.jobWait(0, 0, out);
+	gpu.jobWait(0, 0, out, self_pid);
 	assert(out[2] == B2L_MALI_QUEUES);
 	self_pid = SERVER;
 	ahead_on = false;
-	gpu.jobWait(0, 0, out);
+	gpu.jobWait(0, 0, out, self_pid);
 	assert(out[2] == B2L_MALI_QUEUES && blocks == 0);
 	ahead_on = true;
 	/* an object may go once the last chain that may use it is done; a client that closes waits for all */
@@ -342,7 +349,7 @@ static void waits()
 	assert(gpu.presentDue == 0);
 	gpu.asyncJobs = false;
 	assert(gpu.drawnChain() == 0);
-	gpu.jobWait(0, 0, out);
+	gpu.jobWait(0, 0, out, self_pid);
 	assert(out[2] == 0);
 }
 static void next_scene()
@@ -355,7 +362,6 @@ static void next_scene()
 	case 3: how.others = true; how.chain_us = 100; how.late_us = 45000; how.late_every = 2; begin(5000); break;
 	case 4: how.others = true; how.absent = true; begin(5000); break;
 	default:
-		assert(b2l_ahead_holds(7, 8) && !b2l_ahead_holds(7, 7) && !b2l_ahead_holds(0, 8));
 		puts("the next picture ahead of the GPU: the order, the picture first, 30 ms at most, the waits PASS");
 		exit(0);
 	}

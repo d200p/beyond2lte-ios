@@ -45,6 +45,7 @@
 #include "b2l_pixel_shift.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_ahead.h"
+#include "b2l_first.h"
 #include "b2l_early.h"
 #include "b2l_acpm.h"
 #include "b2l_power_meter.h"
@@ -581,34 +582,34 @@ private:
 	 * chain queued until then, which may still use its memory.
 	 */
 	IOLock *queueLock;
-	struct queuedJob {
-		uint64_t jc, requirements, seq;
-		int pid;
-		uint32_t flush;                 /* round 136: the GPU's flush count when the chain was queued */
-		uint64_t queuedNS;
-	};
+	typedef struct b2l_queued_chain queuedJob;
 	/*
 	 * Round 126: beside the class and not in it. A class of IOKit may be 16 KB
 	 * at most (KALLOC_SAFE_ALLOC_SIZE), and with the process in each entry this
 	 * one was past it. There when queueLock is; under it too.
 	 */
 	struct jobQueueMemory {
-		struct queuedJob ring[B2L_JOB_QUEUE];
+		queuedJob ring[B2L_JOB_QUEUE];
 		uint32_t status[B2L_JOB_QUEUE]; /* by sequence number modulo B2L_JOB_QUEUE */
+		uint64_t over[B2L_JOB_QUEUE];   /* the same: the last chain done that has this place */
 	} *jobs;
 	uint64_t queueHead, queueTail;          /* chains taken and put, counted */
-	uint64_t queuedSeq, doneSeq;            /* the last chain queued, the last one done */
+	uint64_t queuedSeq, doneSeq;            /* the last chain queued; the last one with every chain up to it done */
+	struct b2l_first first;                 /* round 159: whose chains go before the others' */
+	uint64_t firstPassed, firstBefore;      /* since the last line: chains of its that went before others, and how many */
+	uint64_t firstPlace(const queuedJob *job);
+	void presentTakesBack(uint64_t seq);
 	uint64_t queueMax, queueFullWaits, queueDrains;
 	/* Round 148 (b2l_ahead.h), under queueLock: the last chain of the process that shows the pictures; the last chain of
 	 * the picture that is to go onto the panel next, and since when a chain waits for that. */
 	uint64_t drawnSeq, presentDue, presentHeldNS, presentsLate;
-	bool queueHeld(uint64_t seq, uint64_t *deadline);
+	bool queueHeld(const queuedJob *job, uint64_t *deadline);
 	bool asyncJobs;
 	static void queueMain(void *owner, wait_result_t result);
 	static void chainStage(void *owner);
 	static void chainTrial(void *owner, wait_result_t result);
 	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
-	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out);
+	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out, int pid);
 	void jobDrain(uint64_t upTo);
 	IOReturn clientBegin(bool draw);
 	void clientEnd(bool draw, void *owner);
@@ -3293,26 +3294,31 @@ B2LMali::clientBegin(bool draw)
 #define B2L_CHAIN_AFTER_JOBS    10000u          /* some 1400 pictures: a minute or more after the home screen */
 #define B2L_CHAIN_TRIAL         5000u           /* chains started by the interrupt, and the mark goes */
 static unsigned gB2LChainGroup;
+static uint64_t gB2LChainOrder;                 /* under gB2LChainLock: how often the order to come was changed (firstPlace) */
 
 void
 B2LMali::chainStage(void *owner)
 {
 	B2LMali *self = (B2LMali *)owner;
-	struct queuedJob next[B2L_MALI_CHAIN_DEPTH];
+	queuedJob next[B2L_MALI_CHAIN_DEPTH];
 	unsigned found = 0;
 
 	if (!gB2LGpuIrq.live || __atomic_load_n(&gB2LChainWanted, __ATOMIC_SEQ_CST) != 0) {
 		return;
 	}
 	IOLockLock(self->queueLock);
-	const uint64_t ahead = gB2LChains.staged - gB2LChains.taken;
-	for (uint64_t at = self->queueHead + ahead; at < self->queueTail && ahead + found + 1 < B2L_MALI_CHAIN_DEPTH &&
+	const uint64_t ahead = gB2LChains.staged - gB2LChains.taken, order = gB2LChainOrder;
+	struct b2l_first seen = self->first;    /* as it will be when the thread comes to each of them */
+	for (uint64_t at = self->queueHead; at < self->queueTail && ahead + found + 1 < B2L_MALI_CHAIN_DEPTH &&
 	    gB2LChainGroup + ahead + found < B2L_CHAIN_GROUP; at++) {
-		const struct queuedJob *job = &self->jobs->ring[at % B2L_JOB_QUEUE];
-		if ((job->requirements & B2L_MALI_REQ_FLUSH) || b2l_ahead_holds(self->presentDue, job->seq)) {
-			break;
+		const queuedJob *job = &self->jobs->ring[at % B2L_JOB_QUEUE];
+		if (at >= self->queueHead + ahead) {
+			if ((job->requirements & B2L_MALI_REQ_FLUSH) || b2l_first_holds(&seen, self->presentDue, job)) {
+				break;
+			}
+			next[found++] = *job;
 		}
-		next[found++] = *job;
+		b2l_first_took(&seen, job);
 	}
 	IOLockUnlock(self->queueLock);
 	if (found == 0) {
@@ -3320,7 +3326,8 @@ B2LMali::chainStage(void *owner)
 	}
 	self->boSurfacesClean(true);
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
-	if (__atomic_load_n(&gB2LChainWanted, __ATOMIC_SEQ_CST) == 0 && gB2LChains.staged - gB2LChains.taken == ahead) {
+	if (__atomic_load_n(&gB2LChainWanted, __ATOMIC_SEQ_CST) == 0 && gB2LChains.staged - gB2LChains.taken == ahead &&
+	    gB2LChainOrder == order) {
 		for (unsigned i = 0; i < found; i++) {
 			(void)b2l_mali_chain_stage(&gB2LChains, (next[i].requirements & B2L_MALI_REQ_FS) ? B2L_MALI_SLOT_FRAGMENT :
 			    B2L_MALI_SLOT_TILER, next[i].jc, gB2LFlushReduce != 0, next[i].flush);
@@ -3370,7 +3377,7 @@ B2LMali::chainTrial(void *owner, wait_result_t result __unused)
 	thread_terminate(current_thread());
 }
 
-/* Boot 97: the queue's runner. One chain at a time, in order, under runtimeLock. */
+/* Boot 97: the queue's runner. One chain at a time, in the ring's order, under runtimeLock. */
 void
 B2LMali::queueMain(void *owner, wait_result_t result __unused)
 {
@@ -3381,14 +3388,15 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 		for (uint64_t deadline;;) {
 			if (self->queueHead == self->queueTail) {
 				IOLockSleep(self->queueLock, &self->queueTail, THREAD_UNINT);
-			} else if (!kept && self->queueHeld(self->jobs->ring[self->queueHead % B2L_JOB_QUEUE].seq, &deadline)) {
+			} else if (!kept && self->queueHeld(&self->jobs->ring[self->queueHead % B2L_JOB_QUEUE], &deadline)) {
 				IOLockSleepDeadline(self->queueLock, &self->queueTail, deadline, THREAD_UNINT);
 			} else {
 				break;
 			}
 		}
-		struct queuedJob job = self->jobs->ring[self->queueHead % B2L_JOB_QUEUE];
+		const queuedJob job = self->jobs->ring[self->queueHead % B2L_JOB_QUEUE];
 		self->queueHead++;
+		b2l_first_took(&self->first, &job);
 		IOLockWakeup(self->queueLock, &self->queueHead, false);         /* room for a waiting submit */
 		IOLockUnlock(self->queueLock);
 
@@ -3417,31 +3425,42 @@ B2LMali::queueMain(void *owner, wait_result_t result __unused)
 		}
 
 		IOLockLock(self->queueLock);
-		self->doneSeq = job.seq;
 		self->jobs->status[job.seq % B2L_JOB_QUEUE] = status;
+		self->jobs->over[job.seq % B2L_JOB_QUEUE] = job.seq;
+		b2l_first_ended(&self->first, &job);
 		/* Round 137: whoever waits for this chain (jobWait), not every waiter at every chain: a frame is some
 		 * thirty chains and its thread waits for the last one. */
 		IOLockWakeup(self->queueLock, &self->jobs->status[job.seq % B2L_JOB_QUEUE], false);
+		/* Round 159: a chain that was passed by is over: so is all up to the last of those that passed it, and whoever
+		 * waits for everything up to one of them sleeps at that one's place. */
+		while (self->jobs->over[(self->doneSeq + 1) % B2L_JOB_QUEUE] == self->doneSeq + 1) {
+			self->doneSeq++;
+			if (self->doneSeq != job.seq) {
+				IOLockWakeup(self->queueLock, &self->jobs->status[self->doneSeq % B2L_JOB_QUEUE], false);
+			}
+		}
 		const bool note = job.seq % 5000 == 0;
-		const uint64_t most = self->queueMax, full = self->queueFullWaits, drains = self->queueDrains;
+		const uint64_t most = self->queueMax, full = self->queueFullWaits, drains = self->queueDrains,
+		    passed = self->firstPassed, before = self->firstBefore;
 		if (note) {
-			self->queueMax = 0;     /* (round 144: it was set to 0 at every chain, and the line said 0 or 1) */
+			/* (round 144: queueMax was set to 0 at every chain, and the line said 0 or 1) */
+			self->queueMax = self->firstPassed = self->firstBefore = 0;
 		}
 		IOLockUnlock(self->queueLock);
 		if (note) {
-			b2l_diag_record("B2L GPU QUEUE: %llu chains so far; in the last 5000 at most %llu waiting at once, %llu "
-			    "submits waited for room, %llu buffer frees or closes waited for the queue\n", job.seq, most, full,
-			    drains);
+			b2l_diag_record("B2L GPU QUEUE: %llu chains so far; in the last 5000 at most %llu waiting at once, %llu of the "
+			    "display's went before %llu of others; %llu submits waited for room, %llu buffer frees or closes waited "
+			    "for the queue\n", job.seq, most, passed, before, full, drains);
 		}
 	}
 }
 
-/* Round 148 (b2l_ahead.h): is chain `seq` to wait for the picture before it, and until when at most? Under queueLock,
- * from the queue's thread, which comes to `seq` only when every chain of that picture is done. */
+/* Round 148 (b2l_ahead.h): is this chain to wait for the picture before it, and until when at most? Under queueLock,
+ * from the queue's thread, which comes to it only when every chain of that picture is done. */
 bool
-B2LMali::queueHeld(uint64_t seq, uint64_t *deadline)
+B2LMali::queueHeld(const queuedJob *job, uint64_t *deadline)
 {
-	if (!b2l_ahead_holds(presentDue, seq)) {
+	if (!b2l_first_holds(&first, presentDue, job)) {
 		return false;
 	}
 	const uint64_t now = nowNS();
@@ -3451,7 +3470,7 @@ B2LMali::queueHeld(uint64_t seq, uint64_t *deadline)
 	if (now - presentHeldNS >= B2L_AHEAD_HOLD_NS) {
 		presentDue = presentHeldNS = 0;
 		if (presentsLate++ < 8) {
-			b2l_diag_record("B2L GPU QUEUE: chain %llu waited %llu ms for the picture before it and goes first\n", seq,
+			b2l_diag_record("B2L GPU QUEUE: chain %llu waited %llu ms for the picture before it and goes first\n", job->seq,
 			    B2L_AHEAD_HOLD_NS / 1000000);
 		}
 		return false;
@@ -3468,9 +3487,37 @@ B2LMali::drawnChain(void)
 		return 0;
 	}
 	IOLockLock(queueLock);
-	const uint64_t seq = drawnSeq > doneSeq ? drawnSeq : 0;
+	const uint64_t seq = drawnSeq > b2l_first_done(&first, first.pid, doneSeq) ? drawnSeq : 0;
 	IOLockUnlock(queueLock);
 	return seq;
+}
+
+/*
+ * Round 159: chains that are to wait for this picture may have been handed over before anybody knew of it (chainStage):
+ * the interrupt would have started them behind its last chain. Taken back; the thread hands over again what may go.
+ * Under queueLock.
+ */
+void
+B2LMali::presentTakesBack(uint64_t seq)
+{
+	if (__atomic_load_n(&gB2LChainOn, __ATOMIC_ACQUIRE) == 0) {
+		return;
+	}
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
+	const uint64_t ahead = gB2LChains.staged - gB2LChains.taken;
+	struct b2l_first seen = first;
+	bool held = false;
+	for (uint64_t at = queueHead; at < queueTail && at < queueHead + ahead && !held; at++) {
+		const queuedJob *job = &jobs->ring[at % B2L_JOB_QUEUE];
+		held = b2l_first_holds(&seen, seq, job);
+		b2l_first_took(&seen, job);
+	}
+	if (held) {
+		gB2LChainBack += gB2LChains.staged - gB2LChains.run;
+		b2l_mali_chain_withdraw(&gB2LChains);
+	}
+	gB2LChainOrder++;                       /* nor what is on its way there now */
+	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
 }
 
 /* The picture whose last chain is `seq` is the next to go onto the panel: what was queued after it waits. */
@@ -3480,6 +3527,7 @@ B2LMali::presentIsDue(uint64_t seq)
 	IOLockLock(queueLock);
 	presentDue = seq;
 	presentHeldNS = 0;
+	presentTakesBack(seq);
 	IOLockUnlock(queueLock);
 }
 
@@ -3495,12 +3543,49 @@ B2LMali::presentIsOver(uint64_t seq)
 	IOLockUnlock(queueLock);
 }
 
+/* `seq` is one of the process that shows the pictures: its own chains up to that one, whoever else still waits. */
 bool
 B2LMali::chainDone(uint64_t seq, uint64_t milliseconds)
 {
 	uint64_t out[3] = { 0, 0, 0 };
-	jobWait(seq, milliseconds * 1000, out);
+	jobWait(seq, milliseconds * 1000, out, __atomic_load_n(&first.pid, __ATOMIC_RELAXED));
 	return out[0] >= seq;
+}
+
+/*
+ * Round 159 (b2l_first.h): the place in the ring of a chain of the process that shows the pictures. Under queueLock.
+ * Chains it goes before may have been handed over to the interrupt's side already, or be on their way there
+ * (chainStage): the first are taken back, the second not handed over (gB2LChainOrder). One the GPU has begun keeps its
+ * place, and so does the one after it when the thread has not come to the one that runs yet.
+ */
+static int gB2LGpuFirst = 1;                    /* b2l_gpu_first=0: in the order they came, whoever they are from */
+
+uint64_t
+B2LMali::firstPlace(const queuedJob *job)
+{
+	if (!gB2LGpuFirst || __atomic_load_n(&gB2LChainOn, __ATOMIC_ACQUIRE) == 0) {
+		return queueTail;
+	}
+	uint64_t at = b2l_first_place(jobs->ring, B2L_JOB_QUEUE, queueHead, queueTail, job);
+	if (at == queueTail) {
+		return at;
+	}
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
+	if (at < queueHead + (gB2LChains.staged - gB2LChains.taken)) {
+		gB2LChainBack += gB2LChains.staged - gB2LChains.run;
+		b2l_mali_chain_withdraw(&gB2LChains);
+		const uint64_t begun = queueHead + (gB2LChains.run > gB2LChains.taken ? gB2LChains.run - gB2LChains.taken : 0);
+		if (at < begun) {
+			at = begun < queueTail ? begun : queueTail;
+		}
+	}
+	gB2LChainOrder++;
+	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
+	if (at != queueTail) {
+		firstPassed++;
+		firstBefore += queueTail - at;
+	}
+	return at;
 }
 
 IOReturn
@@ -3515,19 +3600,23 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 		queueFullWaits++;
 		IOLockSleep(queueLock, &queueHead, THREAD_UNINT);
 	}
-	struct queuedJob *job = &jobs->ring[queueTail % B2L_JOB_QUEUE];
-	job->jc = jc;
-	job->requirements = requirements;
-	job->pid = proc_selfpid();
+	queuedJob job;
+	job.jc = jc;
+	job.requirements = requirements;
+	job.pid = proc_selfpid();
 	/* The client has written the chain and everything it names (the dsb above): what the GPU flushes from here
 	 * on, it flushes after those writes. Nothing to compare with while the cores are off: 0, as Linux has it. */
-	job->flush = gB2LFlushReduce != 0 && coresOn ? b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) : 0;
-	job->queuedNS = nowNS();
-	job->seq = ++queuedSeq;
-	if (b2l_fb_pace_queued(job->pid, job->queuedNS)) {
-		drawnSeq = job->seq;
+	job.flush = gB2LFlushReduce != 0 && coresOn ? b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) : 0;
+	job.queuedNS = nowNS();
+	job.seq = ++queuedSeq;
+	uint64_t at = queueTail;
+	if (b2l_fb_pace_queued(job.pid, job.queuedNS)) {
+		b2l_first_is(&first, job.pid);
+		drawnSeq = job.seq;
+		at = firstPlace(&job);
 	}
-	*seq = job->seq;
+	b2l_first_put(jobs->ring, B2L_JOB_QUEUE, at, queueTail, &job);
+	*seq = job.seq;
 	queueTail++;
 	if (queueTail - queueHead > queueMax) {
 		queueMax = queueTail - queueHead;
@@ -3538,11 +3627,12 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 }
 
 /* Until chain `seq` is done or timeoutUS has passed (0: just ask): out[0] the last
- * chain done, out[1] that chain's status when it is known, out[2] whether chains
+ * chain done (of process `pid`'s own; pid 0: with every chain of everybody's up to
+ * it), out[1] that chain's status when it is known, out[2] whether chains
  * are queued at all (libdrm asks with seq 0 when it opens), and whether the
  * asking process may go on while its picture is being drawn (b2l_ahead.h). */
 void
-B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out)
+B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out, int pid)
 {
 	uint64_t deadline = 0;
 	if (timeoutUS != 0) {
@@ -3550,7 +3640,7 @@ B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out)
 		    &deadline);
 	}
 	IOLockLock(queueLock);
-	while (doneSeq < seq && timeoutUS != 0) {
+	while (b2l_first_done(&first, pid, doneSeq) < seq && timeoutUS != 0) {
 		/* the chain's own place: one 256 chains before it wakes this thread too, which looks and waits again */
 		assert_wait_deadline((event_t)&jobs->status[seq % B2L_JOB_QUEUE], THREAD_UNINT, deadline);
 		IOLockUnlock(queueLock);
@@ -3560,8 +3650,8 @@ B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out)
 			break;
 		}
 	}
-	out[0] = doneSeq;
-	out[1] = seq != 0 && doneSeq >= seq && doneSeq - seq < B2L_JOB_QUEUE ? jobs->status[seq % B2L_JOB_QUEUE] : 0;
+	out[0] = b2l_first_done(&first, pid, doneSeq);
+	out[1] = seq != 0 && jobs->over[seq % B2L_JOB_QUEUE] == seq ? jobs->status[seq % B2L_JOB_QUEUE] : 0;
 	out[2] = !asyncJobs ? 0 : B2L_MALI_QUEUES | (b2l_fb_ahead(proc_selfpid()) ? B2L_MALI_AHEAD : 0);
 	IOLockUnlock(queueLock);
 }
@@ -3584,7 +3674,7 @@ B2LMali::jobDrain(uint64_t upTo)
 	IOLockUnlock(queueLock);
 	for (unsigned tries = 0; busy && tries < 30; tries++) {
 		uint64_t out[3];
-		jobWait(last, 1000000, out);
+		jobWait(last, 1000000, out, 0);
 		if (out[0] >= last) {
 			return;
 		}
@@ -3610,7 +3700,7 @@ B2LMali::queueIdle(uint64_t milliseconds, uint64_t *waitedNS)
 	}
 	const uint64_t begin = nowNS();
 	uint64_t out[3] = { 0, 0, 0 };
-	jobWait(last, milliseconds * 1000, out);
+	jobWait(last, milliseconds * 1000, out, 0);
 	const uint64_t waited = nowNS() - begin;
 	*waitedNS = waited ? waited : 1;
 	return out[0] >= last;
@@ -4224,7 +4314,7 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 			args->scalarOutput[0] = args->scalarOutput[1] = args->scalarOutput[2] = 0;
 			return kIOReturnSuccess;
 		}
-		owner->jobWait(args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
+		owner->jobWait(args->scalarInput[0], args->scalarInput[1], args->scalarOutput, proc_selfpid());
 		return kIOReturnSuccess;
 	}
 	if (selector == kB2LMaliJobQueue) {
@@ -4408,6 +4498,7 @@ B2LMali::start(IOService *provider)
 			release();
 		}
 	}
+	PE_parse_boot_argn("b2l_gpu_first", &gB2LGpuFirst, sizeof(gB2LGpuFirst));
 	int flushred = 1;
 	PE_parse_boot_argn("b2l_gpu_flushred", &flushred, sizeof(flushred));
 	gB2LFlushReduce = asyncJobs && flushred != 0;

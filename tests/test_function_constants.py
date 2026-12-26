@@ -31,7 +31,7 @@ def cut(text, start, end="\n}\n"):
 
 # nothing else bounds them, and the caller refuses when there was no room
 assert "MAX_CONSTANTS" not in m
-user = cut(m, "static id\nlibrary_function(id self, id name, id values, id *error)")
+user = cut(m, "static id\nlibrary_function(id self, id name, id values, id specialized, id *error)")
 assert user.index("if (!constants_of(values, &constants, &count)) {") < user.index("return nil;\n\t}\n\tchar why") < \
     user.index("mtl->function_new(")
 assert user.count("free(constants);") == 1 and user.index("mtl->function_new(") < user.index("free(constants);")
