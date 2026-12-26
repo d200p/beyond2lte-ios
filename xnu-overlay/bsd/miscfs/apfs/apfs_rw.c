@@ -789,6 +789,13 @@ rw_push_cb(vnode_t vp, __unused void *arg)
 	const bool listed = node->n_marked;
 	const uint32_t marks = node->n_marks;
 
+	/*
+	 * (round 165: what rw_push_file has nothing to do for keeps the mark of its last write. All that boot 177 told of were
+	 * databases' logs cut to nothing, and the kernel's own memory file: nothing had been missed)
+	 */
+	if (!vnode_isreg(vp) || ubc_getsize(vp) == 0 || vnode_isswap(vp)) {
+		return VNODE_RETURNED;
+	}
 	(void)rw_push_file(vp);
 	/* (a page went out of a file that was not in the list, nor came into it meanwhile) */
 	if (apfs_rw_marks != 0 && !listed && node->n_written && node->n_marks == marks && os_atomic_inc(&node->n_mount->rm_missed, relaxed) <= 24) {

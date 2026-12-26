@@ -1679,6 +1679,9 @@ case_listed(void)
 	model_now += 301 * NSEC_PER_SEC;
 	rm->rm_walk_ops = rm->rm_ops;
 	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && rm->rm_n_walk == 1);
+	/* (round 165, boot 177) nor is one whose pages went out by themselves and that was cut to nothing afterwards, a database's log */
+	CHECK(set_size(vp[10], 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0 && !NODE(vp[10])->n_marked);
+	NODE(vp[10])->n_written = true;
 	/* a file that is in the list is not one it missed */
 	CHECK(put_bytes(vp[8], 0, "eight", 5, 0) == 0);
 	map_file(vp[9]);
@@ -1694,7 +1697,7 @@ case_listed(void)
 	/* b2l_apfs_marks=0: every file, every time, as before */
 	apfs_rw_marks = 0;
 	msyncs = 0;
-	CHECK(put_bytes(vp[8], 6, "8", 1, 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0 && msyncs >= 57 && dirty_pages() == 0 && rm->rm_missed == 2);
+	CHECK(put_bytes(vp[8], 6, "8", 1, 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0 && msyncs >= 56 && dirty_pages() == 0 && rm->rm_missed == 2);
 	apfs_rw_marks = 1;
 	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
 	for (int i = 0; i < 60; i++) {

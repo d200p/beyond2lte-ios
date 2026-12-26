@@ -221,3 +221,7 @@ found: a write put the file there before the file's length said so, and a commit
 the new pages still in memory. The mark comes after the length now. That is a matter of microseconds and does not explain so many, so the line says since then which volume and which file it was, and how often it had been in the list. Pages that
 only came in from the disk are not the cause: the kernel maps them writable for that, which marks them, but in boot 176, where every file was
 asked every five seconds, 2.2 GB read had left 0.18 GB written, and of all the system volume's files, read in 87,000 requests, one was found.
+
+Round 165, with the phone's files read: **nothing had been missed.** All eight files told of on the data volume are databases' logs (`-wal`) cut
+to nothing, and the system volume's is the kernel's own memory file. The look at all files leaves both kinds alone, and then took the mark of
+their last write for a page that had just gone out. It does not count them any more. The writes of the system volume in the dark are that file's.
