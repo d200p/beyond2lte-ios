@@ -10,7 +10,7 @@ target triple = "air64_v29-apple-ios27.0.0"
 
 define void @local_loop(ptr addrspace(1) "air-buffer-no-alias" %0, ptr addrspace(2) "air-buffer-no-alias" %1) {
   %3 = alloca %layer, align 8
-  call void @llvm.lifetime.start.p0(ptr %3)
+  call void @llvm.lifetime.start.p0(i64 48, ptr %3)
   br label %4
 
 4:
@@ -31,7 +31,7 @@ define void @local_loop(ptr addrspace(1) "air-buffer-no-alias" %0, ptr addrspace
   %16 = load <2 x float>, ptr %15, align 8
   %17 = extractelement <2 x float> %16, i64 0
   store float %17, ptr addrspace(1) %0, align 4
-  call void @llvm.lifetime.end.p0(ptr %3)
+  call void @llvm.lifetime.end.p0(i64 48, ptr %3)
   ret void
 }
 
@@ -67,8 +67,8 @@ define void @handed(i64 %0) {
 }
 
 declare void @taker(ptr)
-declare void @llvm.lifetime.start.p0(ptr)
-declare void @llvm.lifetime.end.p0(ptr)
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
 
 !air.version = !{!0}
 !air.language_version = !{!1}
