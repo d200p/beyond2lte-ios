@@ -102,6 +102,12 @@ layout_lookup(const struct air_module *m, char kind, unsigned bits, bool *found)
       return q.abi;
    unsigned best_bigger = q.best_bigger, best_bigger_bits = q.best_bigger_bits;
    unsigned largest = q.largest, largest_bits = q.largest_bits;
+   /* What the string leaves out has LLVM's own value (its reference, "Data Layout"). Metal's compiler writes all of
+    * these; a clang told another target does not, and an i32 was as wide as the i64 the string did name. */
+   if (kind == 'i' && (bits == 1 || bits == 8 || bits == 16 || bits == 32)) {
+      *found = true;
+      return MAX2(bits, 8);
+   }
    if (kind == 'i') {
       /* the smallest wider integer's, or failing that the widest */
       if (best_bigger_bits != ~0u)

@@ -5,7 +5,8 @@
 Metal's compiler writes an address into a table (a constant getelementptr) in the older of LLVM's forms, and only those
 were read. A newer LLVM has one more (record 32), so the shaders of tests/air that have such an address could not be read
 in the build of Mesa, and the one that looks at functions linked into a pipeline proved nothing. Here the same modules are
-made by the clang at hand and read whole: the address is the table's, with its two steps."""
+made by the clang at hand and read whole: the address is the table's, with its two steps. That clang gives them its own
+target's layout, which leaves the i32 out: LLVM's default is 4 bytes, and here it was taken for 8 (air_layout.c)."""
 import os, pathlib, shutil, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 AIR = ROOT / 'scripts/mesa/air'
@@ -25,6 +26,15 @@ UTIL = {'macros.h': r"""
 #define PRINTFLIKE(a, b)
 #ifndef unreachable
 #define unreachable(s) abort()
+#endif
+""", 'u_math.h': r"""
+#pragma once
+#define DIV_ROUND_UP(a, b) (((a) + (b) - 1) / (b))
+#define ALIGN_NPOT(x, a) (((x) + (a) - 1) / (a) * (a))
+static inline uint64_t util_next_power_of_two64(uint64_t x) { uint64_t p = 1; while (p < x) p <<= 1; return p; }
+static inline unsigned util_next_power_of_two(unsigned x) { return (unsigned)util_next_power_of_two64(x); }
+#ifdef _WIN32
+static inline unsigned long strtoul(const char *s, char **end, int base) { unsigned long n = 0; while (*s >= '0' && *s <= '9') n = n * (unsigned)base + (unsigned)(*s++ - '0'); if (end) *end = (char *)(uintptr_t)s; return n; }
 #endif
 """, 'ralloc.h': r"""
 #pragma once
@@ -72,14 +82,20 @@ static void look(const char *name, const unsigned char *data, size_t size, unsig
          for (unsigned i = 0; i < m->functions[f]->blocks[b].num_insts; i++, insts++)
             for (unsigned k = 0; k < m->functions[f]->blocks[b].insts[i]->num_operands; k++)
                found += seen(m->functions[f]->blocks[b].insts[i]->operands[k], entries);
+   for (unsigned i = 0; i < m->num_types; i++)          /* that clang's layout does not name i32, and it is no i64 */
+      if (m->types[i].kind == AIR_TYPE_INT && m->types[i].bits == 32)
+         assert(air_type_alloc_size(m, &m->types[i]) == 4 && air_type_abi_align(m, &m->types[i]) == 4);
    printf("%s: %u instructions, %u addresses into a table\n", name, insts, found);
    if (found != want || insts < 2) exit(1);
 }
 """
 
 
+LAYOUT = (AIR / 'air_layout.c').read_text(encoding='utf-8')
+
+
 def program(modules, source):
-    text = '#include <assert.h>\n#include <stdio.h>\n#include <stdlib.h>\n#ifdef _WIN32\ntypedef struct no_file FILE;      /* the little C library these tests have there */\n#endif\n#include "air_module.c"\n#include "air_bitcode.c"\nvoid air_layout_read(struct air_module *m) { (void)m; }      /* sizes are not looked at here */\n' + MAIN
+    text = '#include <assert.h>\n#include <stdio.h>\n#include <stdlib.h>\n#ifdef _WIN32\ntypedef struct no_file FILE;      /* the little C library these tests have there */\n#endif\n#include "air_module.c"\n#include "air_bitcode.c"\n#include "air_layout.c"\n' + MAIN
     for name, data in modules.items():
         text += 'static const unsigned char %s_bc[] __attribute__((aligned(8))) = {%s};\n' % (name, ','.join(map(str, data)))
     return text + 'int main(void)\n{\n' + ''.join('   look("%s", %s_bc, sizeof(%s_bc), %d, %d);\n' % (n, n, n, LL[n][1], LL[n][2]) for n in modules) + '   return 0;\n}\n'
@@ -94,8 +110,9 @@ with tempfile.TemporaryDirectory() as folder:
         out = top / (name + '.bc')
         subprocess.run([CLANG, '-x', 'ir', '-c', '-emit-llvm', '-Wno-everything', '-target', 'arm64-apple-macos13', str(ll), '-o', str(out)], check=True)
         modules[name] = out.read_bytes()
-    for name, source, good in (('good', SRC, True), ('1', SRC.replace('c->inbounds = e.ops[i++] & 1;', 'c->inbounds = e.ops[i] & 1;'), False),
-                               ('2', SRC.replace('c->pending[k] = e.ops[i + 1];', 'c->pending[k] = e.ops[i];'), False)):
+    for name, source, layout, good in (('good', SRC, LAYOUT, True), ('1', SRC.replace('c->inbounds = e.ops[i++] & 1;', 'c->inbounds = e.ops[i] & 1;'), LAYOUT, False),
+                               ('2', SRC.replace('c->pending[k] = e.ops[i + 1];', 'c->pending[k] = e.ops[i];'), LAYOUT, False),
+                                       ('3', SRC, LAYOUT.replace("bits == 16 || bits == 32)", 'bits == 16)'), False)):
         d = top / name
         (d / 'util').mkdir(parents=True)
         for h, t in UTIL.items():
@@ -103,6 +120,7 @@ with tempfile.TemporaryDirectory() as folder:
         if os.name == 'nt':
             (d / 'inttypes.h').write_text('#pragma once\n#include <stdint.h>\n#define PRIu64 "llu"\n#define PRId64 "lld"\n#define PRIx64 "llx"\n', newline='\n')
         (d / 'air_module.c').write_text(source, encoding='utf-8', newline='\n')
+        (d / 'air_layout.c').write_text(layout, encoding='utf-8', newline='\n')
         c, exe = d / 'test.c', d / 'test'
         c.write_text(program(modules, source), newline='\n')
         subprocess.run(['clang', '-std=c11', '-O1', '-Wall', '-Wno-unused', '-Wno-sign-compare', '-I', str(d), '-I', str(AIR), str(c), '-o', str(exe)], check=True)
