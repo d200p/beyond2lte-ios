@@ -271,6 +271,8 @@ typedef int64_t user_ssize_t;
 typedef int errno_t;
 #define NULLVP ((vnode_t)NULL)
 #define vfs_context_kernel() NULL
+#define vnode_getname(vp) ((const char *)((vp) != NULL ? "a file" : NULL))
+#define vnode_putname(name) ((void)(name))
 #define vfs_context_issuser(c) 1
 #define vfs_context_pid(c) ((c) == NULL ? 0 : 1)        /* (the kernel's own context, or a program's) */
 #define vfs_fsprivate(mp) ((mp)->fs)
@@ -765,9 +767,15 @@ cluster_write(vnode_t vp, struct uio *u, int64_t old, int64_t new, int64_t head,
 	return error;
 }
 
+/* What another thread does as a file is about to be longer: its new pages are in memory, its length does not say so yet */
+static void (*lengthened)(vnode_t vp);
+
 static int
 ubc_setsize(vnode_t vp, int64_t size)
 {
+	if ((uint64_t)size > vp->size && lengthened != NULL) {
+		lengthened(vp);
+	}
 	for (int c = 0; c < PAGE_CHAINS; c++) {
 		for (struct page **pp = &vp->pages[c]; *pp != NULL;) {
 			struct page *pg = *pp;

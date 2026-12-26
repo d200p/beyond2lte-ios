@@ -792,8 +792,15 @@ rw_push_cb(vnode_t vp, __unused void *arg)
 	(void)rw_push_file(vp);
 	/* (a page went out of a file that was not in the list, nor came into it meanwhile) */
 	if (apfs_rw_marks != 0 && !listed && node->n_written && node->n_marks == marks && os_atomic_inc(&node->n_mount->rm_missed, relaxed) <= 8) {
-		printf("apfs-rw: volume %d: inode %llu had pages to write and was not in the list\n", node->n_mount->rm_volume,
-		    (unsigned long long)node->n_id);
+		const char *name = vnode_getname(vp);
+
+		/* (round 163, boot 177: five to twelve files in half an hour. How often it had been in the list says which way to look) */
+		printf("apfs-rw: %s: inode %llu (%s, %lld bytes) had pages to write and was not in the list, where it had been put %u times\n",
+		    vfs_statfs(node->n_mount->rm_mp)->f_mntonname, (unsigned long long)node->n_id, name != NULL ? name : "?",
+		    (long long)ubc_getsize(vp), marks);
+		if (name != NULL) {
+			vnode_putname(name);
+		}
 	}
 	return VNODE_RETURNED;
 }
@@ -2728,12 +2735,16 @@ again:
 			error = cluster_write(vp, uio, size, MAX(size, end), size, (off_t)0, lflag);
 		}
 		rm->rm_t_cwrite += rw_us(t0);
-		rw_mark(rm, node, 0);   /* (now that the pages are, and before the length says so; whatever became of the rest) */
 	}
 	end = uio_offset(uio);
 	if (end > size) {
 		(void)ubc_setsize(vp, end);
 	}
+	/*
+	 * (Whatever became of the rest; now that the pages are, and that the length has them: a commit pushes a file up to its
+	 * length, and one that came between the mark and the length took the file off the list with the new pages in memory.)
+	 */
+	rw_mark(rm, node, 0);
 	{
 		int e = 0;
 		uint64_t t0;

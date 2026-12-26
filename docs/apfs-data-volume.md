@@ -214,3 +214,10 @@ written, counted and said (`had pages to write and was not in the list`). `b2l_a
 
 `tests/test_apfs_rw.py listed`, stores through mappings in the random programs, and fifteen drivers broken on purpose; one of them, which only
 counts wrongly, was not told and is harmless.
+
+Boot 177 (round 163) said it of a dozen files in half an hour, one of them at every look, with the display off. One way out of the list was
+found: a write put the file there before the file's length said so, and a commit in between pushes a file up to its length and takes it off,
+the new pages still in memory. The mark comes after the length now. That is a matter of microseconds and does not explain a file that comes
+back every five minutes, so the line says since then which volume and which file it was, and how often it had been in the list. Pages that
+only came in from the disk are not the cause: the kernel maps them writable for that, which marks them, but in boot 176, where every file was
+asked every five seconds, 2.2 GB read had left 0.18 GB written.

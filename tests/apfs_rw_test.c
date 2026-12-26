@@ -1577,6 +1577,15 @@ meanwhile(vnode_t vp)
 	}
 }
 
+static void
+sync_as_it_grows(vnode_t vp)
+{
+	if (vp == meanwhile_vp) {
+		meanwhile_vp = NULL;
+		CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	}
+}
+
 /* Round 161: a commit and sync(2) ask for the pages of the files that may have some, and never miss one */
 static void
 case_listed(void)
@@ -1627,6 +1636,16 @@ case_listed(void)
 	}
 	pushed = NULL;
 	CHECK(rm->rm_nmarked == 0);
+	/*
+	 * Round 163: a file in the list grows, and a commit comes when its new pages are in memory and its length does not say so:
+	 * it pushes the file as long as it was. The file is in the list afterwards, for the pages past that.
+	 */
+	lengthened = sync_as_it_grows;
+	CHECK(put_bytes(vp[45], 0, "4", 1, 0) == 0);
+	meanwhile_vp = vp[45];
+	CHECK(put_bytes(vp[45], PAGE_SIZE + 7, "longer", 6, 0) == 0 && meanwhile_vp == NULL && dirty_pages() != 0 && NODE(vp[45])->n_marked);
+	lengthened = NULL;
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && dirty_pages() == 0 && rm->rm_nmarked == 0);
 	/* files that go while they are in it: the first, one in the middle, the last; and one more after them */
 	for (int i = 50; i < 60; i++) {
 		CHECK(put_bytes(vp[i], 0, "gone", 4, 0) == 0);
