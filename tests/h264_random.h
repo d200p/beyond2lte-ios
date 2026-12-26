@@ -412,7 +412,9 @@ gen_make(const struct gen_kind *k, uint64_t seed, int pictures)
 	gen_seed = seed * 0x2545f4914f6cdd1dull + 88172645463325252ull;
 	log2_fn = k->temporal ? 8 : 4 + (int)rnd(4);
 	log2_lsb = 5 + (int)rnd(4);
-	gen_parameters(k, log2_fn, log2_lsb, (int)rnd(25) - 12, (int)rnd(25) - 12);
+	/* one after the other: which argument of a call comes first is the compiler's affair, and not the same everywhere */
+	const int cr = (int)rnd(25) - 12, cb = (int)rnd(25) - 12;
+	gen_parameters(k, log2_fn, log2_lsb, cb, cr);
 	if (d == NULL || g264_sets(d, gen_sets[0], gen_set_bytes[0]) != NULL || g264_sets(d, gen_sets[1], gen_set_bytes[1]) != NULL || !g264_ready(d)) {
 		return false;
 	}

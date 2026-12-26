@@ -21,6 +21,9 @@ BEFORE = r'''
 #ifndef __APPLE__
 void *_NSConcreteStackBlock[32], *_NSConcreteGlobalBlock[32];
 #endif
+/* a Mac's headers have their own */
+#define getprogname made_up_progname
+#define pthread_main_np made_up_main_np
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 /* one kind of object for all: counted */
 typedef struct cls *Class; typedef struct obj { Class isa; int refs; int kind; void *of; double scale; long turned; bool opaque;

@@ -24,6 +24,7 @@
 #include "b2l_task_dump.h"
 #include "../../iokit/Kernel/arm/b2l_answer.h"
 extern void thread_set_thread_name(thread_t, const char *);
+extern unsigned int real_ncpus;
 /* Scheduler ticks of all CPUs so far, for a load figure over an interval. */
 void b2l_cpu_load_sample(uint64_t*busy,uint64_t*idle)
 {
