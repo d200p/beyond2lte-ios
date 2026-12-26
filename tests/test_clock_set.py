@@ -17,7 +17,9 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 source = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LPlatformExpert.cpp').read_text(encoding='utf-8')
 a = source.index('/*\n * Round 149: kern.monotonicclock_usecs goes on')
-body = source[a:source.index('\n}\n', source.index('B2LPlatformExpert::setGMTTimeOfDay(long secs)\n{')) + 3]
+c = source.index('/*\n * Round 157: what iOS\'s clocks count from')
+d = source.index('extern "C" uint32_t\nb2l_monotonic_seconds(void)')
+body = source[c:source.index('\n}\n', c) + 3] + source[d:source.index('\n}\n', d) + 3] + source[a:source.index('\n}\n', source.index('B2LPlatformExpert::setGMTTimeOfDay(long secs)\n{')) + 3]
 body = body.replace('B2LPlatformExpert::', '').replace('extern "C" int b2l_pmic_clock_set(int64_t seconds);', '').replace('extern "C" bool b2l_clock_moves(void);', '').replace('extern "C" ', 'static ')
 for old, new in (('long\ngetGMTTimeOfDay(void)', 'static long long\ngetGMTTimeOfDay(void)'), ('return calendar ? (long)(', 'return calendar ? (long long)('),
                  ('void\nsetGMTTimeOfDay(long secs)', 'static void\nsetGMTTimeOfDay(long long secs)'), ('static bool read;', 'static int read;'),
@@ -49,12 +51,14 @@ static uint64_t mach_absolute_time(void) { return uptime; }
 static uint64_t mach_continuous_time(void) { return uptime; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static int64_t b2l_pmic_rtc_seconds(void) {
+ if (!chip_at_start) return 0;          /* the chip was not read */
  b2l_rtc_counter = chip_at_start - 946684800; b2l_rtc_counter_at = uptime;
  return chip_at_start >= B2L_RTC_FLOOR ? chip_at_start : 0;
 }
-static int b2l_pmic_clock_set(int64_t s) { assert(!kept || !b2l_rtc_counter || marks == writes + 1); writes++; if (chip_answers == 0) chip_is = s - (int64_t)(uptime / NSEC_PER_SEC); return chip_answers; }
+static int b2l_pmic_clock_set(int64_t s) { assert(!kept || marks == writes + 1); writes++; if (chip_answers == 0) chip_is = s - (int64_t)(uptime / NSEC_PER_SEC); return chip_answers; }
 static void b2l_diag_record(const char *f, ...) { (void)f; }
 #define S(n) ((uint64_t)(n) * NSEC_PER_SEC)
+#define BUILT (B2L_BUILD_EPOCH - 946684800ull)
 BODY
 int main(int argc, char **argv) {
  (void)argv;
@@ -62,9 +66,11 @@ int main(int argc, char **argv) {
  if (argc > 1 && argv[1][0] == 'n') {   /* the next start: the chip has the date, and iOS's clock goes on from it */
   chip_at_start = 1798064700;
   assert(!b2l_clock_date_known() && b2l_clock_offset_usecs() == 0 && !b2l_clock_kept());
-  assert(b2l_monotonic_usecs(uptime) == 3000000);       /* nobody has read the chip: from the start */
+  assert(b2l_monotonic_usecs(uptime) == (BUILT + 3) * USEC_PER_SEC);    /* nobody has read the chip: from the kernel's date */
+  assert(b2l_monotonic_seconds() == BUILT + 3);
   assert(getGMTTimeOfDay() == 1798064700);
   assert(b2l_clock_date_known() && b2l_clock_kept() && b2l_monotonic_usecs(uptime) == (1798064700 - 946684800) * 1000000ull);
+  assert(b2l_monotonic_seconds() == 1798064700 - 946684800);
   assert(b2l_clock_offset_usecs() == 946684800000000);  /* CoreTime has it before timed gives one */
   uptime = S(60) + 7000;
   assert(b2l_monotonic_usecs(uptime) == (1798064757 - 946684800) * 1000000ull + 7);
@@ -79,6 +85,17 @@ int main(int argc, char **argv) {
   assert(b2l_monotonic_usecs(uptime) == (1798064757 - 946684800) * 1000000ull + 7);
   puts("the next start"); return 0;
  }
+ if (argc > 1 && argv[1][0] == 'u') {   /* the chip was not read: a count from the kernel's date, never from the start */
+  assert(getGMTTimeOfDay() == B2L_BUILD_EPOCH && !b2l_clock_date_known() && !b2l_clock_kept() && b2l_clock_offset_usecs() == 0);
+  uptime = S(50);
+  assert(b2l_monotonic_usecs(uptime) == (BUILT + 50) * USEC_PER_SEC && b2l_monotonic_seconds() == BUILT + 50);
+  mark_kept = 0; setGMTTimeOfDay(1798064700);
+  assert(!writes && marks == 1);        /* the next start would take this one's pairs for its own: no mark, no date */
+  mark_kept = 1; marks = 0; setGMTTimeOfDay(1798064700);
+  assert(writes == 1 && marks == 1 && chip_is == 1798064650);
+  assert(b2l_monotonic_usecs(uptime) == (BUILT + 50) * USEC_PER_SEC);   /* and it does not jump */
+  puts("a chip not read"); return 0;
+ }
  if (argc > 1) {                        /* b2l_clock_kept=0: from the start of the phone, and the chip at 2 s, as in round 145 */
   kept = 0; chip_at_start = 1798064700;
   assert(getGMTTimeOfDay() == 1798064700 && !b2l_clock_kept() && b2l_monotonic_usecs(uptime) == 3000000);
@@ -91,6 +108,7 @@ int main(int argc, char **argv) {
  chip_at_start = 1550000000;            /* 2019, as this phone's was */
  assert(getGMTTimeOfDay() == B2L_BUILD_EPOCH);
  assert(!b2l_clock_date_known() && b2l_clock_offset_usecs() == 0);      /* the file's date is better than the build's */
+ assert(!b2l_clock_kept() && b2l_monotonic_usecs(uptime) == BUILT * USEC_PER_SEC && b2l_monotonic_seconds() == BUILT);
  uptime = S(70);
  assert(getGMTTimeOfDay() == B2L_BUILD_EPOCH + 67);
  setGMTTimeOfDay(1700000000);           /* a date from before the kernel was made: not kept */
@@ -142,6 +160,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([str(exe)], check=True)
     subprocess.run([str(exe), 'next'], check=True)
     subprocess.run([str(exe), 'without'], check=True)
+    subprocess.run([str(exe), 'unread'], check=True)
 
     # timed's file: the seconds of its pair, from property lists made here, and from the same with bytes changed or cut off
     # (nothing outside them is read: the sanitizers would say)

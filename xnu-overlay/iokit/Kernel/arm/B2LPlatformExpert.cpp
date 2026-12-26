@@ -95,6 +95,21 @@ static void b2l_rtc_delay(void *, uint32_t us) { IODelay(us); }
 static int64_t b2l_rtc_counter;
 static uint64_t b2l_rtc_counter_at;
 
+/*
+ * Round 157: what iOS's clocks count from, in seconds since 2000: the PMIC's counter; and when that was not read, or says
+ * a date from before this kernel was made, this kernel's date. Never the start of the phone: PowerlogCore keeps one archive
+ * for each day between the first and the last row of its battery table, by that clock. With rows of a count from the start
+ * and rows of one from 2000 in it (the start that brought round 149) that was 9856 days: boots 168 and 169 made one after
+ * the other, 10 MB/s and three quarters of a CPU for some 19 hours to come.
+ */
+static int64_t
+b2l_count_from(void)
+{
+	const int64_t least = B2L_BUILD_EPOCH - 946684800;
+
+	return b2l_rtc_counter > least ? b2l_rtc_counter : least > 0 ? least : 0;
+}
+
 static int64_t
 b2l_pmic_rtc_seconds(void)
 {
@@ -139,26 +154,25 @@ b2l_pmic_rtc_seconds(void)
  * Round 122: kern.monotonicclock (bsd/kern/b2l_diag.c), the seconds of a clock
  * that is never set while the phone runs and goes on across sleeps and restarts. locationd keeps its
  * times in it and logged a fault 93 times in boot 121 because it was missing.
- * The PMIC's counter plus the time since it was read; without it, the time
- * since boot.
+ * The PMIC's counter plus the time since it was read (b2l_count_from).
  */
 extern "C" uint32_t
 b2l_monotonic_seconds(void)
 {
 	const uint64_t now = mach_continuous_time();
 	uint64_t ns;
-	absolutetime_to_nanoseconds(b2l_rtc_counter > 0 ? now - b2l_rtc_counter_at : now, &ns);
-	const uint64_t seconds = (b2l_rtc_counter > 0 ? (uint64_t)b2l_rtc_counter : 0) + ns / NSEC_PER_SEC;
+	absolutetime_to_nanoseconds(now - b2l_rtc_counter_at, &ns);
+	const uint64_t seconds = (uint64_t)b2l_count_from() + ns / NSEC_PER_SEC;
 	return seconds > INT32_MAX ? INT32_MAX : (uint32_t)seconds;
 }
 
 /*
  * Round 149: kern.monotonicclock_usecs goes on from the PMIC's counter too, as an iPhone's does from its power chip's, so
- * that what timed kept on the disk holds at the next start (bsd/kern/b2l_timed_pair.h). b2l_clock_kept=0, or a PMIC that
- * was not read: from the start of the phone, as before.
+ * that what timed kept on the disk holds at the next start (bsd/kern/b2l_timed_pair.h). b2l_clock_kept=0: from the start
+ * of the phone, as before.
  */
-extern "C" bool
-b2l_clock_kept(void)
+static bool
+b2l_count_wanted(void)
 {
 	static int wanted = -1;
 
@@ -167,17 +181,24 @@ b2l_clock_kept(void)
 		PE_parse_boot_argn("b2l_clock_kept", &on, sizeof(on));
 		wanted = on != 0;
 	}
-	return wanted != 0 && b2l_rtc_counter > 0;
+	return wanted != 0;
+}
+
+/* It is the PMIC's own count, which the next start goes on with; not this kernel's date in its place (b2l_count_from). */
+extern "C" bool
+b2l_clock_kept(void)
+{
+	return b2l_count_wanted() && b2l_rtc_counter > 0 && b2l_count_from() == b2l_rtc_counter;
 }
 
 extern "C" uint64_t
 b2l_monotonic_usecs(uint64_t continuous)
 {
-	const bool on = b2l_clock_kept();
+	const bool on = b2l_count_wanted();
 	uint64_t ns;
 
 	absolutetime_to_nanoseconds(on ? continuous - b2l_rtc_counter_at : continuous, &ns);
-	return (on ? (uint64_t)b2l_rtc_counter * USEC_PER_SEC : 0) + ns / NSEC_PER_USEC;
+	return (on ? (uint64_t)b2l_count_from() * USEC_PER_SEC : 0) + ns / NSEC_PER_USEC;
 }
 
 /* The calendar less the time since the start, in nanoseconds; 0: not known yet. One word, so that whoever reads it while
@@ -252,7 +273,8 @@ b2l_clock_offset_usecs(void)
  * Round 149: the pairs timed keeps are on that count, so a chip that is set is told to the next start first
  * (b2l_clock_moves: a mark on the disk, without which the chip stays as it is). That start has to wait for the network
  * again, so it is done at 5 s off, not 2: the chip's crystal is a second or two a day at most, and timed's own pair has
- * the date to the second meanwhile. A chip that had no date to believe is set in any case.
+ * the date to the second meanwhile. A chip that had no date to believe is set in any case, and the mark is made then too:
+ * the pairs of this start are on a count from this kernel's date (b2l_count_from), near enough to be taken for the chip's.
  */
 extern "C" int b2l_pmic_clock_set(int64_t seconds);     /* B2LMali.cpp */
 extern "C" bool b2l_clock_moves(void);                  /* bsd/kern/b2l_data_volume.c */
@@ -283,7 +305,7 @@ B2LPlatformExpert::setGMTTimeOfDay(long secs)
 	const int64_t off = (want - chip) / (int64_t)NSEC_PER_SEC, most = b2l_clock_kept() && b2l_date_known ? 5 : 2;
 	if ((chip == 0 || off >= most || off <= -most) && times < 32) {
 		times++;
-		const int e = b2l_clock_kept() && !b2l_clock_moves() ? -2 : b2l_pmic_clock_set(secs);
+		const int e = b2l_count_wanted() && !b2l_clock_moves() ? -2 : b2l_pmic_clock_set(secs);
 		if (e == 0) {
 			chip_ns = want;
 		}

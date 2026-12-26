@@ -59,3 +59,11 @@ written: a round of its own, with the owner's word for the download and for the 
 - **"Transient surfaces left over"** on the car's display: always the same single surface, used again with each picture. A line in the log.
 - **Turned and mirrored films**: `camera_scale.c` does both together now, turning first, as VideoToolbox does (`tests/test_camera_turn.py`).
 - **Files**: its daemon no longer falls. The app has not been opened since the data are in APFS.
+
+## Many small commits
+
+`apfs-rw: unmounted` after 13 min of boot 169: 9799 commits for 10452 fsyncs. Every `fsync(2)`, `F_FULLFSYNC` and `F_BARRIERFSYNC` closes a
+transaction of its own, and a transaction writes the space manager, the bitmaps and the trees it touched however little changed: `locationd`
+writes 11 MB of its own at a start and 108 MB reach the flash. Most of these are sqlite writing its log over the same blocks again, where
+the only metadata changed are the times. To be measured, then: no commit for a file whose blocks and length are those of the last one,
+only the flash's cache flushed.

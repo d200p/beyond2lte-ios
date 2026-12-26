@@ -76,3 +76,18 @@ with the display off (26265 times); together about 2 % of a processor, and a pho
 - The log: `B2L DATA: timed goes on from its pair of the last start, N s ago`. The first start with this build says
   `emptied ...; it is of another count`.
 - `b2l_clock_kept=0`: as before.
+
+## Round 157: never a count from the start of the phone
+
+The change of round 149 had a cost nobody saw for two days. iOS's diary of power (`PerfPowerServices`, `PowerlogCore`) dates its rows
+by `kern.monotonicclock_usecs` and keeps one archive for each day between the first and the last row of its battery table. At the start
+that brought round 149 the table had rows of a count from the start of the phone and rows of one from 2000: 9856 days apart. It put
+9856 archives in its queue, each a copy of the whole database, cut down and packed: 10 MB/s written and three quarters of a CPU, some
+19 hours of it, going on at the next start where it had stopped.
+
+- The count is the PMIC's, or, when the PMIC is not read or says a date from before the kernel was made, the kernel's own date
+  (`b2l_count_from`): days off at the worst, not years. `kern.monotonicclock` too.
+- A count that is not the chip's own is near enough to it to be taken for it at the next start, so the mark is made whenever the chip is
+  set. `b2l_clock_kept` says whether the count is the chip's.
+- The queue on the phone was taken out of the database from the recovery (9706 made-up archives; the two real ones and all other
+  tables as they were).
