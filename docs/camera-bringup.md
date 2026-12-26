@@ -571,8 +571,9 @@ and the four means of a cell of the wide sensor, which have to be near each othe
 
 ## Round 158: photographs saved sooner, a wider focus, and each module's own white (boot 174)
 
-Boot 174's four photographs were all saved, one of each kind, but slowly, and three things were wrong with them. Nothing of what follows has run
-on the phone yet.
+Boot 174's four photographs were all saved, one of each kind, but slowly, and three things were wrong with them. On the phone since build 153:
+boot 175's two photographs, both in a dark place, were given 2.0 s after they were asked for (merge 0.35 and 0.32 s, development 0.61 and
+0.65; the rest is the six frames being taken), and the wide camera's memory answered: red 0.478 of green, blue 0.575.
 
 - **2.9 to 4.5 s from the shutter to the photograph.** Of the 2.9 by day: 0.3 the frames, 0.8 making them one, 1.8 developing it; iOS then took another
   0.8 for the JPEG and the library. Developing was cut into 32 pieces, each with 48 of the sensor's lines around it that it threw away

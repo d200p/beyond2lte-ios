@@ -12,6 +12,7 @@ They are done in their order. Places are in the pixels of the whole screen, what
 name says how many of them one of its own is (NNN-by2.png: times 2). Pictures go into DIR and nowhere else; the key is
 read from its file and never printed. Neither is in the phone's log.
 #>
+[CmdletBinding(PositionalBinding = $false)]     # (what has no name is something to do, not the port)
 param(
     [Parameter(Mandatory)][string]$Key,
     [string]$Out,
@@ -25,6 +26,32 @@ Add-Type -TypeDefinition @'
 using System;
 using System.IO;
 using System.IO.Compression;
+using System.Threading;
+// The port read by a thread of its own: Windows keeps little of what nobody takes, and drops the rest without a word. While
+// the script went through a burst of the log line by line, six packets out of the middle of a picture were gone.
+public class B2LReader {
+    readonly Stream from; readonly object gate = new object();
+    byte[] held = new byte[4 << 20]; int count; volatile bool stop; string why; readonly Thread thread;
+    public B2LReader(Stream s) { from = s; thread = new Thread(Run) { IsBackground = true, Priority = ThreadPriority.Highest }; thread.Start(); }
+    void Run() {
+        var b = new byte[1 << 18];
+        while (!stop) {
+            int n;
+            try { n = from.Read(b, 0, b.Length); } catch (TimeoutException) { continue; } catch (Exception e) { if (!stop) why = e.Message; return; }
+            lock (gate) {
+                if (count + n > held.Length) Array.Resize(ref held, Math.Max(held.Length * 2, count + n));
+                Buffer.BlockCopy(b, 0, held, count, n); count += n;
+            }
+        }
+    }
+    public byte[] Take() {
+        lock (gate) {
+            if (count == 0 && why != null) throw new IOException(why);
+            var all = new byte[count]; Buffer.BlockCopy(held, 0, all, 0, count); count = 0; return all;
+        }
+    }
+    public void Stop() { stop = true; thread.Join(1000); }
+}
 public static class B2LRemote {
     static readonly uint[] table = Make();
     static uint[] Make() {
@@ -38,6 +65,12 @@ public static class B2LRemote {
         return c ^ 0xffffffffu;
     }
     static readonly byte[] mark = System.Text.Encoding.ASCII.GetBytes("<<B2L-SCREEN ");
+    static readonly byte[] said = System.Text.Encoding.ASCII.GetBytes("B2L USB: remote: ");
+    // where the phone's own words begin again after a picture that lost some of its bytes, and took them for its own
+    public static int Words(byte[] b, int from, int n) {
+        for (int i = from; i + said.Length <= n; i++) { int k = 0; while (k < said.Length && b[i + k] == said[k]) k++; if (k == said.Length) return i; }
+        return n;
+    }
     public static int Find(byte[] b, int from, int n) {
         for (int i = from; i + mark.Length <= n; i++) { int k = 0; while (k < mark.Length && b[i + k] == mark[k]) k++; if (k == mark.Length) return i; }
         return -1;
@@ -83,17 +116,18 @@ $serial.WriteTimeout = 2000
 $serial.DtrEnable = $true
 $log_file = if ($Log) { [IO.File]::Open($Log, 'Append', 'Write', 'Read') } else { $null }
 $got = [byte[]]::new(32MB)
-$n = 0; $seen = 0; $saved = 0; $next = 0; $waiting = 0; $text = [Text.StringBuilder]::new(); $ended = $false; $opened = $false
-$chunk = [byte[]]::new(1MB)
+$n = 0; $seen = 0; $saved = 0; $next = 0; $waiting = 0; $rest = ''; $ended = $false; $opened = $false
 
 # text of the log goes out line by line: only what the phone says of this
 function Read-Text([byte[]]$bytes, [int]$from, [int]$count) {
     if ($count -le 0) { return }
     if ($script:log_file) { $script:log_file.Write($bytes, $from, $count) }
-    $null = $script:text.Append([Text.Encoding]::Latin1.GetString($bytes, $from, $count))
-    while (($at = $script:text.ToString().IndexOf("`n")) -ge 0) {
-        $line = $script:text.ToString(0, $at).TrimEnd("`r")
-        $null = $script:text.Remove(0, $at + 1)
+    $all = $script:rest + [Text.Encoding]::Latin1.GetString($bytes, $from, $count)
+    $last = $all.LastIndexOf("`n")
+    $script:rest = $all.Substring($last + 1)
+    if ($last -lt 0) { return }
+    foreach ($line in $all.Substring(0, $last).Split("`n")) {
+        $line = $line.TrimEnd("`r")
         if ($line -match 'B2L USB: remote: (.*)$') {
             $said = $Matches[1]
             if ($said -match '^open') { $script:opened = $true }
@@ -105,10 +139,11 @@ function Read-Text([byte[]]$bytes, [int]$from, [int]$count) {
         }
     }
 }
-$missed = 0; $finished = 0
+$missed = 0; $finished = 0; $reader = $null
 $until = (Get-Date).AddSeconds($Seconds)
 try {
     $serial.Open()
+    $reader = [B2LReader]::new($serial.BaseStream)
     $serial.Write("open $secret`r")
     while ((Get-Date) -lt $until) {
         if ($opened) {
@@ -116,7 +151,8 @@ try {
             while ($next -lt $Do.Count -and $waiting - $finished -lt 40) { $serial.Write("$($Do[$next])`r"); $next++; $waiting++ }
             if ($next -ge $Do.Count -and $finished -ge $waiting -and ($saved + $missed) -ge $pictures) { $ended = $true; break }
         }
-        try { $read = $serial.Read($chunk, 0, $chunk.Length) } catch [TimeoutException] { continue }
+        $chunk = $reader.Take(); $read = $chunk.Length
+        if ($read -eq 0) { Start-Sleep -Milliseconds 5; continue }
         if ($n + $read -gt $got.Length) { [Array]::Copy($got, $seen, $got, 0, $n - $seen); $n -= $seen; $seen = 0 }
         [Array]::Copy($chunk, 0, $got, $n, $read); $n += $read
         while ($true) {
@@ -137,6 +173,8 @@ try {
             if ($n - ($end + 1) -lt $bytes) { break }
             if ([B2LRemote]::Sum($got, $end + 1, $bytes) -ne $sum) {
                 Write-Output 'a picture came damaged: not kept'; $missed++
+                $seen = [B2LRemote]::Words($got, $end + 1, $end + 1 + $bytes)
+                continue
             } else {
                 $path = Join-Path $Out ('{0}-{1:000}-by{2}.png' -f (Get-Date -Format 'HHmmss'), $saved, $by)
                 [B2LRemote]::Save($got, $end + 1, $w, $h, [IO.Path]::GetFullPath($path, $PWD.Path))
@@ -150,7 +188,9 @@ try {
     if (-not $ended) { throw "not all of it was done in $Seconds s ($finished of $($Do.Count), $saved of $pictures pictures)" }
     Write-Output "done: $finished"
 } finally {
-    if ($serial.IsOpen) { try { $serial.Write("shut`r") } catch { }; $serial.Close() }
+    if ($serial.IsOpen) { try { $serial.Write("shut`r") } catch { } }
+    if ($reader) { $reader.Stop() }
+    if ($serial.IsOpen) { $serial.Close() }
     $serial.Dispose()
     if ($log_file) { $log_file.Dispose() }
 }

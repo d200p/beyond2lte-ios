@@ -21,9 +21,8 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-26**, kernel build 152 on the phone.
-What is said to work was seen by the owner on this S10. What build 153 brings is
-tested on a computer only, and is listed on its own below.
+**State on 2026-12-26**, kernel build 153 on the phone.
+What is said to work was seen on this S10.
 
 | | State | Limits |
 | --- | --- | --- |
@@ -40,12 +39,12 @@ tested on a computer only, and is listed on its own below.
 | Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147. In build 148 the wide camera's had a zigzag over them, and one asked for just before another lens was chosen was lost: build 149 is about both. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 153, tested on a computer only:**
+**In build 153, on the phone since 26 December: it runs; seen and touched over the cable, two photographs taken:**
 
 | | What is new |
 | --- | --- |
 | The phone from a computer | Over the USB console, and only with a key that its owner puts into the image, the screen can be seen and touched and the keys pressed: for tests without anybody at the phone. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). |
-| Cameras | A photograph is developed with a third of the work, and the frames it is made of are joined without waiting for the slow processors: it took 2.9 to 4.5 s. The lens may go further for far things; each module's own white, as its maker measured it, is taken from its memory, and the telephoto is no longer teal. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
+| Cameras | A photograph is developed with a third of the work, and the frames it is made of are joined without waiting for the slow processors: it takes 2.0 s, where it took 2.9 to 4.5. The lens may go further for far things; each module's own white, as its maker measured it, is taken from its memory, and the telephoto is no longer teal. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
 
 **In build 152, on the phone since 26 December: it runs, Safari used and photographs taken** (build 151 had the same and restarted within a minute: [why](docs/arm64e-runtime.md)):
 

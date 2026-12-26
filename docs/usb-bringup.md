@@ -136,7 +136,8 @@ Not tried on the phone yet. To read, some two seconds after the start: "B2L USB 
 
 ## Round 158: the phone from the PC
 
-Written and tested on the computer only. While iOS runs, the serial port shows what is on the screen and moves a finger
+On the phone since build 153 (boot 175): the lock screen seen, unlocked with a finger from here, the camera opened and two
+photographs taken. While iOS runs, the serial port shows what is on the screen and moves a finger
 and the keys, so that a change can be tried without anybody at the phone:
 
 ```
@@ -157,6 +158,10 @@ the log, with its sum, and its memory is given back. With the display off there 
 
 **The finger** is the last of ten, told where it is every 4 ms on a straight way at an even pace, through the same door
 as the panel's (`B2LHIDTouch::touch`): iOS cannot tell them apart. `B2L ANSWER` counts it like any other.
+
+**On the PC the port is read by a thread of its own.** In boot 175 pictures that came with much of the log came damaged: the
+phone had sent all of them, but the script was busy with the log and Windows had dropped six packets of 512 bytes (3072) without
+a word. A picture that is damaged all the same is said so, and what the phone said after it is still found.
 
 `tests/test_usb_gadget.py`: the driver whole, with the finger, the keys and pictures of every size, the cable out half
 way through each. `tests/test_remote_key.py`: the slot and the script.
