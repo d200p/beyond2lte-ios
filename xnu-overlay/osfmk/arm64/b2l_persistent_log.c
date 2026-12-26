@@ -653,7 +653,8 @@ static void b2l_launch_thread(void *arg __unused, wait_result_t result __unused)
         b2l_early_trace("B2L LAUNCH: %s: %u samples in %llu ms, %u waiting; disk: %llu reads, %llu KB, %llu ms\n",
             b2l_launch_name, samples, ms, waits, after[0] - before[0], (after[1] - before[1]) >> 10, ns / NSEC_PER_MSEC);
         b2l_stack_times = true;
-        b2l_stack_report(task, b2l_launch_name, samples, lost, misses, B2L_STK_SHOW);
+        b2l_stack_report(task, b2l_launch_name, samples, lost, misses,
+            b2l_launch_now ? B2L_STK_SLOTS : B2L_STK_SHOW);      /* asked for by hand: all of it (round 162) */
         if (task != TASK_NULL) task_deallocate(task);
         __atomic_store_n(&b2l_launch_busy, 0, __ATOMIC_RELEASE);
     }

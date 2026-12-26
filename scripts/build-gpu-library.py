@@ -207,7 +207,7 @@ def main():
     mfc_object = a.output.parent / 'mfc27.o'
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
                     '-O2', '-Wall', '-Werror=unused-function', '-Wextra', '-fno-ptrauth-returns', '-fno-ptrauth-calls', '-fno-ptrauth-intrinsics',
-                    '-I', str(ROOT / 'xnu-overlay/bsd/dev/mfc'),
+                    '-I', str(ROOT / 'xnu-overlay/bsd/dev/mfc'), '-I', str(ROOT / 'userspace'),
                     '-c', str(ROOT / 'userspace/mfc27/mfc27.c'), '-o', str(mfc_object)], check=True)
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,
                     '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', '-fno-ptrauth-returns',

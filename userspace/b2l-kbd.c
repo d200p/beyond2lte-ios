@@ -27,7 +27,9 @@
  * locationd, which gets the library for that and nothing else of it. Round 148: the
  * Camera app is told which cameras there are (b2l-camera-app.h). Round 159:
  * SpringBoard keeps the pictures of the apps as JPEG (snapshot_install). Round
- * 161: and gives their windows the display's own corners (corner_install).
+ * 161: and gives their windows the display's own corners (corner_install). Round
+ * 162: and has the picture of an app that opens unpacked on another processor
+ * (b2l-picture.h).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -36,6 +38,8 @@
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
 #include <os/log.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -577,6 +581,7 @@ corner_install(const char *args)
 	console_line("B2L SB CORNER: no window is rounder than the display (b2l_sb_corner)\n");
 }
 
+#include "b2l-picture.h"
 #include "b2l-camera-app.h"
 
 /* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
@@ -668,6 +673,7 @@ b2l_kbd_start(void)
 		rate_install(args);
 		snapshot_install(args);
 		corner_install(args);
+		picture_install(args);
 		camera_app_install(args);
 #ifdef B2L_IPA_LIBRARY
 		/* Round 153: the installer of .ipa files (userspace/ipa27), a library of its own, in SpringBoard alone. */

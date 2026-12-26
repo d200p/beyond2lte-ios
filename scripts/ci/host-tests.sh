@@ -198,6 +198,8 @@ python3 tests/test_reflection.py
 python3 tests/test_constants_dictionary.py
 python3 tests/test_app_snapshots.py
 python3 tests/test_window_corners.py
+python3 tests/test_app_picture.py #8
+python3 tests/test_h264.py #30
 python3 tests/test_texture_memory.py
 python3 tests/test_texture_source.py
 python3 tests/test_metal_shown.py

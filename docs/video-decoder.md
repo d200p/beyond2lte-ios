@@ -13,7 +13,8 @@ under iOS 27, HEVC has not.
 | Frames in IOSurfaces | `xnu-overlay/iokit/Kernel/arm/B2LSurface.cpp` |
 | The decoder VideoToolbox sees, in videocodecd | `userspace/mfc27/mfc27.c`, linked into `b2l-vtenc` |
 | The firmware's place and the script that fills it | `mfc/b2l_mfc_slot.h`, `scripts/attach-mfc-firmware.py` |
-| Tests | `tests/test_mfc_session.py`, `test_mfc_driver.py`, `test_mfc_slot.py` |
+| Films the block cannot read (round 162) | `userspace/b2l_h264.h`, `b2l_h264_two.h`, `b2l_h264_tables.h`, called by `mfc27.c` |
+| Tests | `tests/test_mfc_session.py`, `test_mfc_driver.py`, `test_mfc_slot.py`, `test_h264.py` |
 
 What differs from the S9: this block's memory goes through two SysMMUs that
 translate, so it can write only to pages it was given and needs no memory of
@@ -42,6 +43,27 @@ of `tests/test_mfc_session.py` checks them the same way.
 
 Sites also choose VP9 or AV1 when they are offered them, which this block's
 port does not take.
+
+## Round 162: H.264 with more than eight bits, or 4:2:2
+
+The block reads H.264 with eight bits and 4:2:0 only, and iOS's decoder in
+software no more than that. Films with ten bits or 4:2:2 (Tips has one) were
+empty squares. `userspace/b2l_h264.h` reads them on the processors: High,
+High 10 and High 4:2:2 as such films are made: whole frames, CABAC, both
+transforms, I, P and B slices with their weights. What it does not take
+(fields, CAVLC, scaling matrices) is told before the first picture and goes to
+iOS's decoder as before. A second thread
+(`b2l_h264_two.h`) smooths the edges and writes the picture out in the eight
+bits and 4:2:0 that the rest of the chain takes. `mfc27.c` uses it for an
+`avc1` stream of more than eight bits or other color than 4:2:0, and for
+nothing else.
+
+Judged by Chrome: the 300 pictures of Tips' film are the same bit for bit.
+`tests/test_h264.py` writes its own streams of nine kinds, reads them with one
+and with two threads, compares their sums with those Chrome gave, and reads
+damaged ones. On a PC a picture of 2880 by 720 takes 2.9 ms; on the phone it is
+not measured yet. Log lines: `an H.264 session of ... read here, on two
+threads`, `the first 120 pictures read here: ...`.
 
 ## Round 148: pictures with a side that is no multiple of a block
 

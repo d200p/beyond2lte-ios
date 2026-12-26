@@ -75,14 +75,14 @@ wrong, and where it stands (round 159; "corrected" means here, on the PC, and to
 | Seen | Cause | State |
 |---|---|---|
 | camera black in Measure and Magnifier, Maps without a map, white cards in the switcher, after some thirty applications | the kernel's room for shared data full at half of what it should hold (`docs/kernel-room.md`) | corrected |
-| 212 to 222 ms without a new picture at the start of every application | the picture of the application kept as PNG | corrected in part: JPEG; the status bar is made anew in the same moment |
+| 212 to 222 ms without a new picture at the start of every application | the picture of the application, unpacked on the main thread in the middle of it | round 159: JPEG in place of PNG; round 162: unpacked on another processor (below) |
 | grey rectangles over Weather | particles without their picture (`docs/metal-on-panfrost.md`) | corrected |
 | Compass without a heading | iOS had started its compass, the field came in (37 uT), and it asked to be calibrated (`CompassCalibrationViewService`): that wants the phone turned in the hand, and it lay on a table | to be seen with the phone in the hand |
 | steps and Fitness at 0 | iOS gets no steps from the sensor hub | corrected: the hub's step counter, in the words of an iPhone's coprocessor (`docs/sensors-bringup.md`); somebody has to walk to see it. The ring for movement may want more: the kind of motion, which nobody tells iOS yet |
 | the camera dark in every application until the next start of the phone | the same full room: three times no memory were counted as three failures of the camera | corrected: a shortage is no failure, the camera is asked again until there is room |
 | four rows of Settings without their icon (Bluetooth, Battery, Passcode, Emergency SOS), and the page icon of an `.ipa` file | drawn empty by the icon service, each time (below) | half corrected in build 154: it has the GPU, and one of its shaders was refused (below); the rest is in round 160 |
 | the keyboard of the search 0.6 s late | the first time the search opens after its program began: 0.55 s until its first picture, then its keyboard is built, 460 keys drawn, in 0.35 s, all of it the program's own work on processors slower than an iPhone's. Nothing waited for this kernel | stays; the second time to be measured |
-| three empty squares in Tips | not known: still so after 30 seconds, and nothing moves in the card. The film that was thought to be beginning is not it | open |
+| three empty squares in Tips | a film with ten bits a sample, which nothing here could read (below) | corrected in round 162, to be seen on the phone |
 | App Store, iTunes Store, Podcasts, Stocks, Weather's large widget "not available" | they want an activated device, or an account | stays |
 | one tap of 60 ms in 49 not taken | the display was being dimmed before it goes off, and iOS takes a touch then for a wish for light (`ignoring touch event ((backlight dim/off))`) | no fault: an iPhone does the same |
 
@@ -136,8 +136,18 @@ picture with it until it is told that nothing moves any more: the window is ther
 an iPhone for a tenth of a second or more. In SpringBoard now no window is rounder than the glass (`userspace/b2l-kbd.c`,
 `-[BSCornerRadiusConfiguration sbh_initWithCornerMetrics:]`, `tests/test_window_corners.py`). `b2l_sb_corner=0`.
 
-### Tips' empty squares are a film the hardware is not asked for yet
+### Tips' empty squares are a film nothing here could read
 
-The film Tips shows is H.264 with more than eight bits a sample (profile 122, 2880 by 720). The phone's video block is told of eight bits only,
-and Apple's decoder in software answers `codecBadDataErr` for each of the 300 pictures; an iPhone plays it in its block. The same
-is true of HDR films and of ten-bit HEVC. The S10's block can do ten bits: a piece of work of its own.
+The film Tips shows is H.264 with ten bits a sample and 4:2:2 color (High 4:2:2 profile, 2880 by 720, 300 pictures). An iPhone's video block
+reads it. The S10's does ten bits of HEVC and VP9, but H.264 with eight bits and 4:2:0 only; Apple's decoder in software answers
+`codecBadDataErr` for each picture. So this port reads such films itself (`userspace/b2l_h264.h`, `docs/video-decoder.md`, round 162).
+HDR films in HEVC with ten bits are still work for the video block.
+
+### An application's first 200 ms
+
+SpringBoard shows the picture kept of an application while it starts. An iPhone unpacks it with a JPEG chip when the file is read; here
+Core Animation did it on the main thread at the end of the transaction that begins the animation (boot 176: 203 ms without a new picture,
+155 of them SpringBoard's own work; 230 to 290 ms where the picture was a PNG). Now it goes on a surface that another processor fills while
+the main thread builds the window, and the main thread makes sure that it is there just before the transaction is sent
+(`userspace/b2l-picture.h`, `tests/test_app_picture.py`, `b2l_sb_picture=0`, log line `B2L SB PICTURE`). What stays is iOS's own work:
+the status bar made anew is a quarter of it, the rest the transition and the layout, on processors about as fast as an iPhone 6s's.

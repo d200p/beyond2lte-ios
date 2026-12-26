@@ -7,7 +7,7 @@ of another shape, or without an answer from MobileGestalt."""
 import pathlib, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 s = (ROOT / 'userspace/b2l-kbd.c').read_text(encoding='utf-8')
-PART = s[s.index('/* ---- the corners of a window that opens'):s.index('#include "b2l-camera-app.h"')]
+PART = s[s.index('/* ---- the corners of a window that opens'):s.index('#include "b2l-picture.h"')]
 assert s.count('\t\tcorner_install(args);\n') == 1
 BEFORE = r'''
 #include <stdio.h>

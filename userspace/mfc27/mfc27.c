@@ -43,8 +43,9 @@
  * library for videocodecd (scripts/build-gpu-library.py, beside userspace/b2l-vtenc.c), which the kernel puts there. The
  * kernel's side is bsd/dev/b2l_mfc.c and b2l_mfc_dec.c, whose device is there unless b2l_mfc=0 or the image has no
  * firmware. What differs: rows are a multiple of 64 bytes, as this phone's GPU reads them (a frame whose rows are not the
- * firmware's is refused by the kernel, and the stream is software's), and a frame's memory may be any. Nothing of it has
- * run on an S10 yet.
+ * firmware's is refused by the kernel, and the stream is software's), and a frame's memory may be any.
+ * Round 162: H.264 of more than eight bits a sample, or 4:2:2, is decoded here in software (userspace/b2l_h264.h): the block
+ * takes neither, and iOS's own decoder in software cannot give such pictures at all. The device is not asked for it.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -53,16 +54,20 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hakios.mfc_dev.h"
 #include "hakios.mfc_nal.h"
+#include "b2l_h264.h"
+#include "b2l_h264_two.h"
 
 #define PROGRAM                 "videocodecd"
 #define ERR_COULD_NOT_FIND      (-12906)        /* kVTCouldNotFindVideoDecoderErr */
@@ -109,6 +114,9 @@ struct mfc_decoder {
 	uint8_t *stream;
 	size_t stream_bytes;
 	uint32_t n_in, n_out, n_dropped;
+	struct h264_dec *soft;          /* what the block cannot read, read here */
+	struct h264_two two;
+	uint64_t soft_ns, soft_most;
 };
 
 /*
@@ -282,6 +290,95 @@ number(int32_t value)
 	return CFNumberCreate(NULL, kCFNumberSInt32Type, &value);
 }
 
+/*
+ * The pool's frames, as VideoToolbox is asked for them: rows of the length the kernel asks the firmware for (the width up to 64),
+ * planes on 256 bytes, and below the picture the rows the firmware may write past it (BELOW). BLOCK: for the block to write.
+ */
+static bool
+ask_for_frames(struct mfc_decoder *d, CMVideoFormatDescriptionRef format, CMVideoDimensions size, int32_t below, bool block)
+{
+	d->width = size.width;
+	d->height = size.height;
+
+	CFBooleanRef full = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
+	int32_t pixel = (full != NULL && CFGetTypeID(full) == CFBooleanGetTypeID() && CFBooleanGetValue(full)) ?
+	    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+
+#define KEEP(to, key) do { CFTypeRef v = CMFormatDescriptionGetExtension(format, key); d->to = v != NULL ? CFRetain(v) : NULL; } while (0)
+	KEEP(matrix, kCMFormatDescriptionExtension_YCbCrMatrix);
+	KEEP(primaries, kCMFormatDescriptionExtension_ColorPrimaries);
+	KEEP(transfer, kCMFormatDescriptionExtension_TransferFunction);
+#undef KEEP
+	CFNumberRef pixel_n = number(pixel), width_n = number(size.width), height_n = number(size.height), one_n = number(1),
+	    align_row_n = number(64), align_plane_n = number(256), extra_n = number(below);
+	const void *surface_keys[] = { CFSTR(HAKIOS_MFC_FRAME_KEY) };
+	const void *surface_values[] = { one_n };
+	CFDictionaryRef surface = CFDictionaryCreate(NULL, surface_keys, surface_values, block ? 1 : 0, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	const void *keys[] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey,
+		kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferBytesPerRowAlignmentKey, kCVPixelBufferPlaneAlignmentKey,
+		kCVPixelBufferExtendedPixelsBottomKey };
+	const void *values[] = { pixel_n, width_n, height_n, surface, align_row_n, align_plane_n, extra_n };
+	CFDictionaryRef attributes = CFDictionaryCreate(NULL, keys, values, 7, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	OSStatus status = VTDecoderSessionSetPixelBufferAttributes_(d->session, attributes);
+
+	CFRelease(attributes);
+	CFRelease(surface);
+	CFRelease(pixel_n);
+	CFRelease(width_n);
+	CFRelease(height_n);
+	CFRelease(one_n);
+	CFRelease(align_row_n);
+	CFRelease(align_plane_n);
+	CFRelease(extra_n);
+	if (status != noErr) {
+		say("VideoToolbox does not take the frames' attributes (%d): software", (int)status);
+		return false;
+	}
+	return true;
+}
+
+static uint64_t
+now_ns(void)
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+/* A stream the block has no eyes for, begun in software: true when it is ours. False says nothing: the block is asked next. */
+static bool
+soft_begin(struct mfc_decoder *d, CMVideoFormatDescriptionRef format, CMVideoDimensions size, size_t count)
+{
+	struct h264_dec *h = h264_new();
+	const uint8_t *set;
+	size_t bytes;
+	pthread_attr_t attributes;
+	bool two = false;
+
+	for (size_t i = 0; i < count && h != NULL; i++) {
+		if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &bytes, NULL, NULL) != noErr || h264_sets(h, set, bytes) != NULL) {
+			h264_free(h);
+			return false;
+		}
+	}
+	if (h == NULL || (h->depth == 8 && h->chroma == 1) || h->width != size.width || h->height != size.height || ((h->width | h->height) & 1) ||
+	    !h264_ready(h) || !ask_for_frames(d, format, size, 0, false)) {
+		h264_free(h);
+		return false;
+	}
+	d->soft = h;
+	if (pthread_attr_init(&attributes) == 0) {
+		(void)pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INITIATED, 0);
+		two = h264_two_begin(&d->two, h, &attributes);
+		(void)pthread_attr_destroy(&attributes);
+	} else {
+		d->two.d = h;
+	}
+	say("an H.264 session of %dx%d with %d bits a sample, 4:2:%d: the block takes eight and 4:2:0, so it is read here, on %s", size.width,
+	    size.height, h->depth, h->chroma == 1 ? 0 : 2, two ? "two threads" : "one thread");
+	return true;
+}
+
 static OSStatus
 start_session(void *decoder, void *session, CMVideoFormatDescriptionRef format)
 {
@@ -305,6 +402,9 @@ start_session(void *decoder, void *session, CMVideoFormatDescriptionRef format)
 			return ERR_COULD_NOT_FIND;
 		}
 	}
+	if (d->codec == HAKIOS_MFC_CODEC_H264 && soft_begin(d, format, size, count)) {
+		return noErr;
+	}
 	d->fd = open(HAKIOS_MFC_DEV, O_RDWR);
 	if (d->fd < 0) {
 		say("%s: %s: software", HAKIOS_MFC_DEV, errno == EBUSY ? "another session has the block" : errno == ENOENT ?
@@ -321,47 +421,7 @@ start_session(void *decoder, void *session, CMVideoFormatDescriptionRef format)
 		close_block(d);
 		return ERR_COULD_NOT_FIND;
 	}
-	d->width = size.width;
-	d->height = size.height;
-
-	CFBooleanRef full = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
-	int32_t pixel = (full != NULL && CFGetTypeID(full) == CFBooleanGetTypeID() && CFBooleanGetValue(full)) ?
-	    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-
-#define KEEP(to, key) do { CFTypeRef v = CMFormatDescriptionGetExtension(format, key); d->to = v != NULL ? CFRetain(v) : NULL; } while (0)
-	KEEP(matrix, kCMFormatDescriptionExtension_YCbCrMatrix);
-	KEEP(primaries, kCMFormatDescriptionExtension_ColorPrimaries);
-	KEEP(transfer, kCMFormatDescriptionExtension_TransferFunction);
-#undef KEEP
-	/*
-	 * The pool's frames: rows of the length the kernel asks the firmware for (the width up to 64), planes on 256 bytes, and
-	 * below the picture the rows the firmware may write past it.
-	 */
-	CFNumberRef pixel_n = number(pixel), width_n = number(size.width), height_n = number(size.height), one_n = number(1),
-	    align_row_n = number(64), align_plane_n = number(256), extra_n = number((int32_t)(o.rows - o.height));
-	const void *surface_keys[] = { CFSTR(HAKIOS_MFC_FRAME_KEY) };
-	const void *surface_values[] = { one_n };
-	CFDictionaryRef surface = CFDictionaryCreate(NULL, surface_keys, surface_values, 1, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	const void *keys[] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey,
-		kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferBytesPerRowAlignmentKey, kCVPixelBufferPlaneAlignmentKey,
-		kCVPixelBufferExtendedPixelsBottomKey };
-	const void *values[] = { pixel_n, width_n, height_n, surface, align_row_n, align_plane_n, extra_n };
-	CFDictionaryRef attributes = CFDictionaryCreate(NULL, keys, values, 7, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	OSStatus status = VTDecoderSessionSetPixelBufferAttributes_(session, attributes);
-
-	CFRelease(attributes);
-	CFRelease(surface);
-	CFRelease(pixel_n);
-	CFRelease(width_n);
-	CFRelease(height_n);
-	CFRelease(one_n);
-	CFRelease(align_row_n);
-	CFRelease(align_plane_n);
-	CFRelease(extra_n);
-	if (status != noErr) {
-		say("VideoToolbox does not take the frames' attributes (%d): software", (int)status);
+	if (!ask_for_frames(d, format, size, (int32_t)(o.rows - o.height), true)) {
 		close_block(d);
 		return ERR_COULD_NOT_FIND;
 	}
@@ -482,6 +542,39 @@ decode_unit(struct mfc_decoder *d, const uint8_t *stream, size_t bytes, uint32_t
 	return noErr;
 }
 
+/* One access unit of a stream that is read here: its picture is given back before this returns (decoding order, as the block's). */
+static void
+soft_frame(struct mfc_decoder *d, void *frame, const uint8_t *source, size_t bytes)
+{
+	const uint32_t tag = d->next_tag++ & 0x7FFFFFFF;
+	CVPixelBufferRef image = frame_from_pool(d);
+	uint64_t ns = now_ns();
+	int shown = 0;
+
+	d->pending[tag % PENDING_MAX] = frame;
+	d->pending_set[tag % PENDING_MAX] = true;
+	d->n_in++;
+	if (image != NULL && CVPixelBufferGetPlaneCount(image) == 2 && CVPixelBufferLockBaseAddress(image, 0) == kCVReturnSuccess) {
+		shown = h264_two_decode(&d->two, source, bytes, d->length_size, CVPixelBufferGetBaseAddressOfPlane(image, 0),
+		    CVPixelBufferGetBytesPerRowOfPlane(image, 0), CVPixelBufferGetBaseAddressOfPlane(image, 1), CVPixelBufferGetBytesPerRowOfPlane(image, 1));
+		(void)CVPixelBufferUnlockBaseAddress(image, 0);
+	} else if (d->n_dropped == 0) {
+		say("no frame to write to (%s): the picture is dropped", image == NULL ? "the pool gives none" : "it cannot be reached");
+	}
+	ns = now_ns() - ns;
+	d->soft_ns += ns;
+	d->soft_most = ns > d->soft_most ? ns : d->soft_most;
+	emit(d, tag, shown == 1 ? image : NULL);
+	if (image != NULL && shown != 1 && d->spare == NULL) {
+		d->spare = image;
+	} else if (image != NULL) {
+		CVPixelBufferRelease(image);
+	}
+	if (d->n_in == 120) {
+		say("the first 120 pictures read here: %u shown, %llu us each, %llu at most", d->n_out, d->soft_ns / d->n_in / 1000, d->soft_most / 1000);
+	}
+}
+
 static OSStatus
 decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flags, uint32_t *info)
 {
@@ -501,6 +594,11 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 	if (d->failed || source == NULL || block == NULL || CMBlockBufferCopyDataBytes(block, 0, total, source) != kCMBlockBufferNoErr) {
 		free(source);
 		VTDecoderSessionEmitDecodedFrame_(d->session, frame, d->failed ? ERR_MALFUNCTION : ERR_BAD_DATA, 0, NULL);
+		return noErr;
+	}
+	if (d->soft != NULL) {
+		soft_frame(d, frame, source, total);
+		free(source);
 		return noErr;
 	}
 	/* length-prefixed NAL units to Annex B; a sync frame's slice (H.264 IDR; HEVC IDR, BLA, CRA) makes the access unit one a session can start at */
@@ -641,6 +739,12 @@ finalize(void *object)
 	if (d->fd >= 0) {
 		say("the session ends: %u access units in, %u frames out, %u dropped%s", d->n_in, d->n_out, d->n_dropped,
 		    d->failed ? "; it had failed" : "");
+	}
+	if (d->soft != NULL) {
+		say("the session read here ends: %u access units in, %u frames out, %u dropped, %llu us each, %llu at most", d->n_in, d->n_out, d->n_dropped,
+		    d->n_in > 0 ? d->soft_ns / d->n_in / 1000 : 0, d->soft_most / 1000);
+		h264_two_end(&d->two);
+		h264_free(d->soft);
 	}
 	for (unsigned i = 0; i < RECENT_FRAMES; i++) {
 		if (d->recent[i] != NULL) {

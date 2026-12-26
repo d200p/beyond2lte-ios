@@ -23,6 +23,7 @@ these sources by this repository's own workflow.
 | `bsd/miscfs/apfs/libzbitmap/` | Corellium's libzbitmap, as HakiOS has it | MIT (one of its two licences) |
 | `bsd/dev/ssp/b2l_shub_gnss.h` | Scion-Project/scion-kernel at 87eb1fbed, `drivers/input/ssp/hakios.ssp_gnss.c`: the sensor hub's satellite side | APSL 2.0 (the text: `userspace/hakios-audio/LICENSE.APSL-2.0.txt`) |
 | `userspace/gnss27/` | the same, `tools/ios27/gnss/` and `userland/src/gnss_chip.*`: the words of locationd's older client, NMEA, the receiver's start | MIT-0, and MIT for `gnss_chip.*` (`NOTICE`, `LICENSE.MIT.txt` there) |
+| `userspace/b2l_h264_tables.h` | cisco/openh264 at d6f1960cd: the tables of the H.264 standard (CABAC contexts, scans), as that project has them (round 162). The decoder beside it is written here | BSD-2-Clause |
 | `iokit/Kernel/arm/b2l_mali_irq.h` | scion-kernel, `drivers/gpu/mali/hakios.starlte_gpu_irq.h` | MIT-0 |
 
 Facts only, no code: `scripts/mesa/b2l-target/b2l_ycc.h` (how Metal's
