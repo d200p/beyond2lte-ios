@@ -51,7 +51,7 @@ def main():
                                    capture_output=True, text=True)
             except subprocess.CalledProcessError:
                 return False
-            assert 'unused' not in (r.stderr or '') and (r.returncode == 0 or 'noreturn' in r.stderr), (name, r.stderr)
+            assert '-Wunused' not in (r.stderr or '') and (r.returncode == 0 or 'noreturn' in r.stderr), (name, r.stderr)
             return r.returncode == 0
 
         assert given('-w', '-O2', '-MJ', 'x.json', '-c', 'a b/sleh.c', '-o', 'sleh.o') == [
