@@ -187,6 +187,7 @@ def patch_text():
     assert mmap.index('b2l_jit_room_made(user_addr, b2l_room)') < mmap.index('user_addr += b2l_room')
     trap = new['osfmk/arm64/sleh.c']
     assert trap.index('case B2L_JIT_SERVED:\n\t\treturn;') < trap.index('exception_triage(EXC_BAD_ACCESS')
+    assert '\n-__attribute__((noreturn))\n static void\n handle_msr_trap(' in parts['osfmk/arm64/sleh.c'], 'it comes back now (build 151)'
     assert 'osfmk/arm64/b2l_jit.c optional b2l' in new['osfmk/conf/files']
     assert 'b2l_jit.o_CFLAGS_ADD += -mgeneral-regs-only' in new['osfmk/conf/Makefile.template'], 'the registers of numbers are the user\'s'
     assert 'python3 tests/test_webkit_jit.py' in (ROOT / 'scripts/ci/host-tests.sh').read_text(encoding='utf-8')

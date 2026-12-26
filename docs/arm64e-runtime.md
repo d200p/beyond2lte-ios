@@ -158,7 +158,13 @@ against the definition, a made-up cache, each word left out once.
 
 ## Round 157: WebKit's JIT
 
-Written and tested on the computer only; it has not run on the phone yet.
+Tested on the computer only. Build 151 had it and did not get past its first
+minute: `handle_msr_trap` is declared `noreturn` in XNU, so the compiler threw
+away the way back the patch had added, and each cache instruction was served and
+then raised as undefined. backboardd ended three times and iOS restarted (boots
+171 to 173). The patch takes the word away, and such a mistake now stops the
+build in every file of XNU a patch touches (`tests/test_noreturn.py`): clang
+does say it, but the kernel is compiled with `-w`.
 
 **Why it did not work.** In boot 110, the last one with a JIT, 27 of 28 web
 processes fell on an ordinary ARMv8.0 instruction, right in memory and fetched

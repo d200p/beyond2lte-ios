@@ -25,13 +25,24 @@ if [[ "${B2L_CCACHE:-0}" == 1 ]] && command -v ccache >/dev/null; then
   # wrapper scripts call ccache with the real compilers.
   wrap_dir="$build_root/ccache-bin"
   mkdir -p "$wrap_dir"
+  # Round 157: the kernel is compiled with -w. In build 151 that hid the one thing
+  # clang had to say: a patch had put a "return" in a function declared noreturn.
+  # In the files the patches touch it is an error now (tests/test_noreturn.py).
+  touched=" $(sed -nE 's#^[+]{3} b/.*/([A-Za-z0-9_]*[.](c|cpp))$#\1#p' "$repo_root"/patches/*.patch | sort -u | tr '\n' ' ')"
   for tool in clang clang++; do
     # XNU asks for -MJ FILE (one compile_commands.json entry per object), which
     # ccache refuses to cache: 1169 of 1267 files at round 114. Nothing here
     # reads those entries, so the wrapper leaves an empty one and drops the pair.
     {
       echo '#!/bin/sh'
+      echo "touched='$touched'"
       cat <<'WRAPPER'
+strict=
+for argument in "$@"; do
+  case "$argument" in
+    *.c|*.cpp) case "$touched" in *" ${argument##*/} "*) strict=1 ;; esac ;;
+  esac
+done
 left=$#
 while [ "$left" -gt 0 ]; do
   argument=$1
@@ -41,10 +52,15 @@ while [ "$left" -gt 0 ]; do
     : > "$1"
     shift
     left=$((left - 1))
+  elif [ "$argument" = -w ] && [ -n "$strict" ]; then
+    :
   else
     set -- "$@" "$argument"
   fi
 done
+if [ -n "$strict" ]; then
+  set -- "$@" -Wno-everything -Werror=invalid-noreturn
+fi
 WRAPPER
       # Round 137: B2L_ANALYZE=FOLDER puts what clang's analyzer and warnings say of the port's own files there.
       if [[ -n "${B2L_ANALYZE:-}" ]]; then

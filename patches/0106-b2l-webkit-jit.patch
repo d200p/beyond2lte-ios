@@ -2,6 +2,8 @@ S10 port, round 157: WebKit's JIT (osfmk/arm64/b2l_jit.c; docs/arm64e-runtime.md
 
 The cache instructions of EL0 come to the kernel (sleh.c, each processor's start in arm_init.c, two routines beside
 copyin's), and mmap no longer refuses WebKit's JIT memory: it asks for a little more and keeps the first part.
+handle_msr_trap comes back now, so it is no longer "noreturn": with that left in place build 151 served the instruction and
+raised the error all the same, and backboardd ended at every start.
 
 --- a/bsd/kern/kern_mman.c
 +++ b/bsd/kern/kern_mman.c
@@ -71,7 +73,15 @@ copyin's), and mmap no longer refuses WebKit's JIT memory: it asks for a little 
  #endif
  #include <kern/cpc.h>
  #include <arm64/instructions.h>
-@@ -2883,6 +2884,23 @@
+@@ -2866,7 +2867,6 @@
+ }
+ 
+ 
+-__attribute__((noreturn))
+ static void
+ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ {
+@@ -2883,6 +2883,23 @@
  		panic("MSR/MRS trap (ESR 0x%llx) from kernel", esr);
  	}
  

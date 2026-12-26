@@ -22,7 +22,7 @@ history the fork started from: where the two differ, this section is the
 current one.
 
 **State on 2026-12-26**, kernel build 150 on the phone.
-What is said to work was seen by the owner on this S10. What build 151 brings is
+What is said to work was seen by the owner on this S10. What build 152 brings is
 tested on a computer only, and is listed on its own below.
 
 | | State | Limits |
@@ -40,7 +40,7 @@ tested on a computer only, and is listed on its own below.
 | Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147. In build 148 the wide camera's had a zigzag over them, and one asked for just before another lens was chosen was lost: build 149 is about both. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 151, tested on a computer only:**
+**In build 152, tested on a computer only** (build 151 had the same and restarted within a minute: [why](docs/arm64e-runtime.md)):
 
 | | What is new |
 | --- | --- |
