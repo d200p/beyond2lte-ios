@@ -77,11 +77,34 @@ wrong, and where it stands (round 159; "corrected" means here, on the PC, and to
 | camera black in Measure and Magnifier, Maps without a map, white cards in the switcher, after some thirty applications | the kernel's room for shared data full at half of what it should hold (`docs/kernel-room.md`) | corrected |
 | 212 to 222 ms without a new picture at the start of every application | the picture of the application kept as PNG | corrected in part: JPEG; the status bar is made anew in the same moment |
 | grey rectangles over Weather | particles without their picture (`docs/metal-on-panfrost.md`) | corrected |
-| Compass without a heading, steps and Fitness at 0 | iOS gets no heading and no steps from the sensor hub | open |
-| four rows of Settings without their icon (Bluetooth, Battery, Passcode, Emergency SOS) | not known; the system's own log of this boot is needed | open |
+| Compass without a heading | iOS had started its compass, the field came in (37 uT), and it asked to be calibrated (`CompassCalibrationViewService`): that wants the phone turned in the hand, and it lay on a table | to be seen with the phone in the hand |
+| steps and Fitness at 0 | iOS gets no steps from the sensor hub | open |
+| the camera dark in every application until the next start of the phone | the same full room: three times no memory were counted as three failures of the camera | corrected: a shortage is no failure, the camera is asked again until there is room |
+| four rows of Settings without their icon (Bluetooth, Battery, Passcode, Emergency SOS), and the page icon of an `.ipa` file | drawn empty by the icon service, each time (below) | open |
 | the keyboard of the search 0.6 s late | not known | open |
-| an `.ipa` file nearly invisible in Files; three empty squares in Tips | not known | open |
+| three empty squares in Tips | not known | open |
 | App Store, iTunes Store, Podcasts, Stocks, Weather's large widget "not available" | they want an activated device, or an account | stays |
 | one tap of 60 ms in 49 not taken | not known | open |
 
 Pages of the Home Screen 51.6 pictures a second while they move, Settings 52.7: not the 60 this port aims at.
+
+### The empty icons
+
+iOS keeps the icons it has drawn (`com.apple.IconsCache`, 422 pictures since 20 December), under a name made from the kind of icon. Of 64
+small ones of Settings, 28 points, those of `battery`, `passcode`, `emergency-sos` and `bluetooth` are empty, and so is the page of
+`public.data`, which stands for a file nobody knows. They were drawn empty on 20, 23 and 26 December, by three builds; Bluetooth's at 60
+points is whole. So the old pictures are not to blame, and throwing them away would change nothing.
+
+`iconservicesagent` draws them with RenderBox, and here without the GPU: the Metal device is shown to few programs, and it is not one of
+them. RenderBox then draws with the processor, a road an iPhone never takes. Which step of it leaves nothing for those five is not known.
+
+The way on: show it the device. Its shaders (`IconRendering.framework/default.metallib`: the edge's light, the masks, the glow) are functions
+that RenderBox joins to its own while it runs (stitched and linked functions), and `b2l-metal.c` cannot do that yet, though the translator
+can (`scripts/mesa/air`, `--stitch`). To try first, over the USB console: `metal iconservicesagent`, and a page of Settings never opened.
+
+### Said thousands of times, and harmless
+
+- `HALS_IOStreamDSP ... failed to run DSP`: iOS's guard for its own amplifiers (`docs/audio-bringup.md`).
+- `Failed to parse AD response`: every time for service data of 68 bytes, which iOS takes for too long: one device nearby.
+- `CGImageCreateCopyWithColorSpace: image headroom ... not copied`: about pictures with more than white in them.
+- `healthappd` ended at 27 MB: iOS's own limit for it while nobody uses it, 25 MB, on every iPhone of this model.

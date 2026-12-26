@@ -373,13 +373,13 @@ static void pins_changed(struct bank *b)
 
 /* ---- memory: the processor's view, and what is behind its caches ---- */
 struct block { uint8_t *host, *behind; uint32_t bytes, *whose; uint64_t pa; bool used; struct { uint32_t frame, offset; bool clean; } *page; };
-static struct block blocks[64]; static unsigned nblocks, live;
+static struct block blocks[64]; static unsigned nblocks, live, refused; static bool short_of_it;
 /* pages of 16 KB in an order of their own: not one piece */
 static uint32_t page_of(const struct block *m, uint32_t i) { const uint32_t pages = m->bytes / 16384; return pages % 7 ? (i * 7 + 3) % pages : i; }
 static void *b2l_mfc_memory(uint32_t bytes, uint8_t **memory)
 {
 	struct block *m = &blocks[nblocks];
-	if ((SCENE("no-memory") && bytes > 1000000) || (SCENE("all-no-memory") && bytes > 40000000)) return NULL;
+	if ((short_of_it && bytes > 1000000) || (SCENE("all-no-memory") && bytes > 40000000)) { refused++; return NULL; }
 	CHECK(nblocks < 63, "memory taken again and again"); if (nblocks < 63) nblocks++;
 	m->bytes = (bytes + 16383) & ~16383u; m->host = calloc(1, m->bytes); m->behind = calloc(1, m->bytes);
 	m->page = calloc(m->bytes / 4096, sizeof(*m->page)); m->pa = 0x880000000ull + nblocks * 0x10000000ull; m->used = true; live++;
@@ -977,7 +977,7 @@ int main(int argc, char **argv)
 		CHECK(b2l_camera_command(3, 9, 0, 0) == 0 && look(128) == EIO && b2l_camera_command(3, 0, 0, 0) == 0 && look(128) == EIO, "a camera there is not");
 		b2l_camera_close(); as_before("closed"); CHECK(live == 1, "memory: %u pieces", live);
 		CHECK(look(128) == 0 && head.sensor == B2L_CAM_WIDE, "the next program does not begin with the wide camera"); b2l_camera_close();
-	} else if (SCENE("absent") || SCENE("wrong-id") || SCENE("held") || SCENE("rail-other") || SCENE("rail-fails") || SCENE("sysmmu-refuses") || SCENE("no-frames") || SCENE("domain-dead") || SCENE("monitor-refuses") || SCENE("no-memory")) {
+	} else if (SCENE("absent") || SCENE("wrong-id") || SCENE("held") || SCENE("rail-other") || SCENE("rail-fails") || SCENE("sysmmu-refuses") || SCENE("no-frames") || SCENE("domain-dead") || SCENE("monitor-refuses")) {
 		/* tried three times, the reader told to come back while there is one more */
 		for (unsigned i = 0; i < 6; i++) { CHECK(look(128) == (i < 2 ? EAGAIN : EIO), "try %u: a frame from nowhere, or no other try", i); as_before("after a failure"); CHECK(files[1][0] == 'N', "a failure leaves '%c' on the disk", files[1][0]); }
 		CHECK(!strcmp(history, "1S1N1S1N1S1N"), "the marks %s", history);
@@ -987,6 +987,18 @@ int main(int argc, char **argv)
 		    said("did not start: reset pin 1, reads 1; clock pin 2, mux 00000000 divider 00000000 gate 00308000 00000007; the bus reads 1 1; the lens motor: answered\n")), "a sensor that does not answer, and nothing said of what it lives on");
 		b2l_camera_close(); as_before("closed");
 		if (SCENE("absent")) { CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(128) == 0 && head.lenses == 0x1c, "the front camera pays for the wide one (%x)", head.lenses); b2l_camera_close(); as_before("the front one closed"); }
+	} else if (SCENE("no-memory")) {
+		/* the kernel's room is full for a while: no failure of the camera's, however often it is asked, and there it is when there is room */
+		short_of_it = true;
+		for (unsigned i = 0; i < 20; i++) { CHECK(look(128) == EAGAIN, "try %u without memory is not told to come back", i); as_before("without memory"); }
+		CHECK(refused == 20 && nhistory == 0 && behind_the_domain == 0, "%u asked, marks '%s': something was begun", refused, history);
+		{ const char *once = strstr(lines, "times so far): not now"); CHECK(once && !strstr(once + 1, "times so far): not now"), "said again and again"); }
+		CHECK(!said("not again in this boot") && !said("did not start"), "a shortage taken for a failure");
+		short_of_it = false;
+		CHECK(look(128) == 0 && said("after it was refused 20 times"), "no camera though there is memory again"); b2l_camera_close(); as_before("closed");
+		/* and in between two uses */
+		short_of_it = true; CHECK(look(128) == EAGAIN, "a frame without memory"); as_before("without memory again");
+		short_of_it = false; CHECK(look(128) == 0, "the second time"); b2l_camera_close(); as_before("closed again");
 	} else if (SCENE("hard-breaks")) {
 		/* it stops in the middle of a table: that start fails, and the next one is by hand */
 		CHECK(look(128) == EAGAIN && cam.s == NULL, "a start with half its registers"); as_before("after the controller stopped");
@@ -1004,7 +1016,7 @@ int main(int argc, char **argv)
 		CHECK(b2l_camera_command(3, B2L_CAM_WIDE, 0, 0) == 0 && look(128) == 0 && head.lenses == 0x0e && sysctl_b2l_camera_lenses() == 0x0e, "the wide camera after it: %x", head.lenses);
 		b2l_camera_close(); as_before("closed");
 	} else if (SCENE("tried-twice")) {
-		CHECK(look(128) == EIO && nhistory == 0 && behind_the_domain == 0 && nblocks == 0, "a third try"); as_before("not tried");
+		CHECK(look(128) == EIO && nhistory == 0 && behind_the_domain == 0 && live <= 1, "a third try, or its memory kept (%u)", live); as_before("not tried");
 		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(128) == 0 && head.lenses == 0x1c, "the front camera pays for the wide one's"); b2l_camera_close(); as_before("closed");
 	} else if (SCENE("dma-stuck")) {
 		CHECK(look(128) == 0, "a frame"); b2l_camera_close();

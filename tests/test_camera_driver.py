@@ -34,6 +34,9 @@ SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-sta
           "all", "all-other-slot", "all-old", "all-none", "all-off", "all-no-memory", "all-fails", "all-lost", "all-goes-off",
           "iris-gone", "iris-off", "iris-stuck", "iris-test", "iris-low", "iris-still", "iris-mute", "iris-dead"]
 MUTANTS = [
+    ("a shortage of memory counted as a failure", "no-memory", "\tif (!memory_take(&b2l_cam_sensors[which], false)) {\n\t\treturn EAGAIN;", "\tif (!memory_take(&b2l_cam_sensors[which], false)) {\n\t\treturn failed(which);"),
+    ("the slots' memory kept though nothing is begun", "tried-twice", "\t\trings_back(true);\n", ""),
+    ("slots the SysMMU was never told of", "whole", "\tif (r->mapped) {\n", "\tif (r->memory != NULL) {\n"),
     ("a bus faster than its chips", "by-hand", "\twhile (now_ns() < until) {\n", "\twhile (now_ns() < until && ns > 1000) {\n"),
     ("a sleep for every rest of a bus", "by-hand", "\tconst uint64_t until = now_ns() + ns;\n", "\tconst uint64_t until = 0;\n\n\tdelay((int)(ns / 1000 + 1));\n"),
     ("a controller's clocks left on", "whole", "\t\thard_clocks_back(n, cam.hard_was);\n", ""),
@@ -58,8 +61,8 @@ MUTANTS = [
     ("a supply's voltage changed under somebody", "rail-other", "if (found == B2L_CAM_FOUND_OTHER) {", "if (false) {"),
     ("the wrong camera taken for the right one", "wrong-id", "answer != BUS_OK || (id[0] << 8 | id[1]) != s->id", "answer != BUS_OK"),
     ("the DMA started though the SysMMU did not take its table", "sysmmu-refuses", "if (rd(sysmmu, B2L_SYSMMU_CTRL) != B2L_SYSMMU_ON || rd(sysmmu, B2L_SYSMMU_BASE) != base) {", "if (rd(sysmmu, B2L_SYSMMU_BASE) != base) {"),
-    ("the tables left in the caches", "whole", "\tb2l_mfc_out(tables, B2L_CAM_TABLE_BYTES);\n\treturn true;", "\treturn true;"),
-    ("memory given back under the DMA", "dma-stuck", "if (rings[i].memory != NULL && idle && !halting) {", "if (rings[i].memory != NULL && !halting) {"),
+    ("the tables left in the caches", "whole", "\tb2l_mfc_out(tables, B2L_CAM_TABLE_BYTES);\n\tr->mapped = true;", "\tr->mapped = true;"),
+    ("memory given back under the DMA", "dma-stuck", "\trings_back(idle && !halting);\n", "\trings_back(!halting);\n"),
     ("a DMA that did not stop started again", "dma-stuck", "return broken ? 0 : can;", "return can;"),
     ("the domain touched with the panel's off", "panel-off", "if ((rd(pmu, PMU_PANEL_STATUS) & 1) == 0) {\n\t\tif (!dark_told) {", "if (false) {\n\t\tif (!dark_told) {"),
     ("the domain's own power not looked at", "domain-off", "if ((rd(pmu, PMU_DOMAIN_STATUS) & 1) == 0) {", "if (false) {"),

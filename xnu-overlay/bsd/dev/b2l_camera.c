@@ -215,7 +215,7 @@ static thread_call_t unread_call, sweep_call, iris_call;
 
 static vm_offset_t pins[2], cmgp, pmu, cmu_top, cmu, sysreg, dma_top, sysmmu, phy, links[B2L_CAM_LINKS], dmas[B2L_CAM_LINKS];
 static uint32_t *tables;
-static struct ring { void *memory; uint8_t *at; } rings[2];     /* the viewfinder's slots, and those of every pixel */
+static struct ring { void *memory; uint8_t *at; bool mapped; } rings[2];        /* the viewfinder's slots, and those of every pixel */
 static uint8_t *ring;                           /* the one in use */
 static void *tables_memory;
 static uint8_t packed[STRIDE_MOST * ROWS_AT_ONCE];
@@ -1643,6 +1643,19 @@ stream_down(void)
 	return !cam.stuck;
 }
 
+/* no slots any more, and their memory the kernel's again if the DMA is known to be done with it */
+static void
+rings_back(bool give)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		if (rings[i].memory != NULL && give) {
+			b2l_mfc_memory_free(rings[i].memory);
+		}
+		rings[i] = (struct ring){ NULL, NULL, false };
+	}
+	ring = NULL;
+}
+
 /* everything that is on, off in the reverse order. The power domain stays on if it was found so; a supply does not */
 static void
 stop(const char *why)
@@ -1684,13 +1697,7 @@ stop(const char *why)
 		clocks_back();
 		domain_down();
 	}
-	for (unsigned i = 0; i < 2; i++) {
-		if (rings[i].memory != NULL && idle && !halting) {
-			b2l_mfc_memory_free(rings[i].memory);
-		}
-		rings[i] = (struct ring){ NULL, NULL };
-	}
-	ring = NULL;
+	rings_back(idle && !halting);
 	lens_down();
 	iris_down();
 	(void)hard_bus(false);
@@ -1857,6 +1864,33 @@ ring_take(bool whole)
 	}
 }
 
+/* the slots' memory, if there is any. Whoever has the camera open asks ten times a second: said at first, and then every minute */
+static bool
+memory_take(const struct b2l_cam_sensor *s, bool whole)
+{
+	static uint32_t refused;
+	struct ring *r = &rings[whole];
+	const uint32_t slot = B2L_CAM_SLOT(s);
+
+	if (tables_memory == NULL) {
+		tables_memory = b2l_mfc_memory(B2L_CAM_TABLE_BYTES, (uint8_t **)&tables);
+	}
+	if (tables_memory != NULL && r->memory == NULL) {
+		r->memory = b2l_mfc_memory(slot * B2L_CAM_SLOTS, &r->at);
+	}
+	if (tables_memory == NULL || r->memory == NULL) {
+		if (refused++ % 600 == 0) {
+			say("no memory for %u frames of %u KB (%u times so far): not now\n", B2L_CAM_SLOTS, slot >> 10, refused);
+		}
+		return false;
+	}
+	if (refused != 0) {
+		say("memory for %u frames of %u KB, after it was refused %u times\n", B2L_CAM_SLOTS, slot >> 10, refused);
+		refused = 0;
+	}
+	return true;
+}
+
 /* the slots, and the tables that give them, and nothing else, to the DMA. (Those of every pixel are 127 MB at the most: taken for the
  * first photograph, given back when the camera goes off) */
 static bool
@@ -1865,15 +1899,10 @@ memory_up(const struct b2l_cam_sensor *s, bool whole)
 	struct ring *r = &rings[whole];
 	const uint32_t slot = B2L_CAM_SLOT(s);
 
-	if (r->memory != NULL) {
+	if (r->mapped) {
 		return true;
 	}
-	if (tables_memory == NULL) {
-		tables_memory = b2l_mfc_memory(B2L_CAM_TABLE_BYTES, (uint8_t **)&tables);
-	}
-	r->memory = b2l_mfc_memory(slot * B2L_CAM_SLOTS, &r->at);
-	if (tables_memory == NULL || r->memory == NULL) {
-		say("no memory for %u frames of %u KB\n", B2L_CAM_SLOTS, slot >> 10);
+	if (!memory_take(s, whole)) {
 		return false;
 	}
 	if (!b2l_cam_dma_map(tables, whole, B2L_CAM_FRAME(s), tables_pa, ring_pa, r)) {
@@ -1883,6 +1912,7 @@ memory_up(const struct b2l_cam_sensor *s, bool whole)
 	/* nothing of ours left in the caches, to be written back over a frame */
 	b2l_mfc_out(r->at, slot * B2L_CAM_SLOTS);
 	b2l_mfc_out(tables, B2L_CAM_TABLE_BYTES);
+	r->mapped = true;
 	return true;
 }
 
@@ -2257,7 +2287,16 @@ start(uint32_t given_as)
 		return failed(which);
 	}
 	hard_look();
+	/*
+	 * Before the mark and the count too: after thirty applications the kernel had no room left for 24 MB in one piece (boot 175),
+	 * three starts were counted as failures of the camera, and it was dark until the phone was started again. Whoever asks is told
+	 * to come back.
+	 */
+	if (!memory_take(&b2l_cam_sensors[which], false)) {
+		return EAGAIN;
+	}
 	if (!mark_begin(which)) {
+		rings_back(true);
 		failures[which] = FAILURES_MOST;
 		say("TWO STARTS OR STOPS OF CAMERA %u NEVER ENDED (%s%u): this kernel leaves it alone; another build tries again\n", which,
 		    B2L_CAM_MARK_PATH, which);

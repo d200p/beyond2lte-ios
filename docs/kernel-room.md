@@ -31,5 +31,12 @@ The table is a model of the kernel's rule (`tests/test_kernel_room.py`), which r
 phone yet:** the next boot has to go past 1024 MB of pictures without a `refused`, and Measure and Magnifier have to show what is
 in front of the camera.
 
+## The camera, which stayed dark
+
+`b2l_camera.c` counted a start without memory as a failure of the camera's, and three failures as a camera not to be tried again in this
+boot. Measure asked three times in a second; from there on Camera and Magnifier were dark too, although there was room again. The memory is
+now taken before a start is counted, or marked on the disk; without it the reader is told to come back, for as long as it wants
+(`tests/camera/phone_test.c`, `no-memory`).
+
 Not touched: why iOS holds so many. backboardd kept 41 pictures of the whole display, 486 MB, with none in use, and 212 MB of all
 were marked as "may be thrown away". Throwing those away when the room gets short is the next thing to do here.
