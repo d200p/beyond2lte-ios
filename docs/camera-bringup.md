@@ -568,3 +568,28 @@ What boot 165 showed. Nothing of what follows has run on the phone yet.
 
 To read: `B2L stills: the graph's stop waits for a photograph`, `the graph's stop waited N s for a photograph, and it has taken it`,
 and the four means of a cell of the wide sensor, which have to be near each other on something grey.
+
+## Round 158: photographs saved sooner, a wider focus, and each module's own white (boot 174)
+
+Boot 174's four photographs were all saved, one of each kind, but slowly, and three things were wrong with them. Nothing of what follows has run
+on the phone yet.
+
+- **2.9 to 4.5 s from the shutter to the photograph.** Of the 2.9 by day: 0.3 the frames, 0.8 making them one, 1.8 developing it; iOS then took another
+  0.8 for the JPEG and the library. Developing was cut into 32 pieces, each with 48 of the sensor's lines around it that it threw away
+  again, and each plane of each piece in memory of its own: 470 MB asked for, blacked and given back. It goes down the sensor once
+  now, a few lines at a time through all the steps, with only the lines somebody still needs (`still_step()`); eight workers take
+  48 rows at a time and go on with the next ones, if nobody has them, from where they are. What was done one by one (the lens's shading,
+  the tone curve, the colours between their sites) is done by eights. On a PC 540 million cycles for 1580, and the same picture: one step of 255
+  apart in a pixel or two of some hundred thousand. Making the frames one waited for the slow processors' last pieces (a frame's
+  coarse pictures, 16 rows of tiles): it is cut finer, in the same manner, and gives the same bytes.
+- **Soft by day.** The wide camera's photograph was taken with the lens at 288, the very end of where it is let go (`af_range()`: 100 below the maker's
+  place for far things), and the telephoto stood at its own end. There are 200 now.
+- **The telephoto teal, the ultra-wide a little yellow.** Two causes. No two modules are alike: their makers write down what each gives
+  for one lamp, and this phone's telephoto gives a seventh less red and a tenth less blue than what is published of its sensor, its ultra-wide a
+  sixth less blue. The kernel reads those eight bytes once in a boot (`white_measured()`, from the module's memory, only read) and
+  hands them on in the frame's header (`module_red`, `module_blue`); the library moves its reference lights by them. And the telephoto had been handed
+  the ultra-wide's last word about the light, 6200 K, of a street the wide camera had at 8400: what is handed on now is what they have all said,
+  over seconds (`light_moved()`). Together red x1.33 and blue x0.91 for that photograph; the same things in the wide camera's ask for 1.28 to 1.34 and 0.90 to 0.93.
+
+To read: `white, as its maker measured this module`, `a photograph of ... made ... in N ms; camera C, white by K, the lens at P`, and
+`the photograph is given ... N ms after it was asked for`.

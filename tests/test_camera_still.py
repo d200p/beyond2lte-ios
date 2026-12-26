@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FAKES = runpy.run_path(str(ROOT / 'tests/test_camera_isp.py'))['FAKES']
 TEST = r'''
 #include <assert.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,6 +122,17 @@ static uint8_t *outdoors(struct hakios_camera_frame *f, int sky, int ground) {
   uint8_t *g = raw + (size_t)y * f->stride + x / 4 * 5; g[x % 4] = (uint8_t)(q >> 2); g[4] = (uint8_t)((g[4] & ~(3 << (2 * (x % 4)))) | (q & 3) << (2 * (x % 4))); }
  return raw;
 }
+/* by eight at once, as on the phone: who has which rows is another matter every time */
+struct several { size_t next, n; void *context; void (*work)(void *, size_t); };
+static void *one_of(void *p) { struct several *s = p; for (size_t i; (i = __atomic_fetch_add(&s->next, 1, __ATOMIC_RELAXED)) < s->n;) s->work(s->context, i); return NULL; }
+static void eight_at_once(size_t n, void *context, void (*work)(void *, size_t)) {
+ pthread_t t[8]; struct several s = { 0, n, context, work };
+ for (int i = 0; i < 8; i++) assert(pthread_create(&t[i], NULL, one_of, &s) == 0);
+ for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+}
+/* (the third has them all, the others come too late, or never: no thread to spare) */
+static void only_the_third(size_t n, void *context, void (*work)(void *, size_t)) { for (size_t i = 2; i < n; i++) work(context, i); }
+static uint32_t sum_of(void) { uint32_t s = 0; for (size_t i = 0; i < sizeof Y; i++) s = s * 31 + Y[i]; for (size_t i = 0; i < sizeof C; i++) s = s * 31 + C[i]; return s; }
 int main(void) {
  static struct isp isp; struct hakios_camera_frame f; uint8_t *raw; double was[2], is[2];
  static const struct { uint32_t bayer, gain; bool noisy; unsigned broken; double y, c; } cases[] = {
@@ -147,10 +159,19 @@ int main(void) {
    for (unsigned k = 0; k < pieces; k++) isp_render_still_nv12(&isp, &f, raw, Y2, PW + 11, C2, PW + 6, PW, PH, k * rows & ~1u, k + 1 == pieces ? PH : (k + 1) * rows & ~1u, false);
    assert(!memcmp(Y, Y2, sizeof Y) && !memcmp(C, C2, sizeof C));
   }
+  for (int way = 0; way < 4; way++) {
+   memset(Y2, 0xEE, sizeof Y2); memset(C2, 0xEE, sizeof C2);
+   isp_render_still(&isp, &f, raw, Y2, PW + 11, C2, PW + 6, PW, PH, false, way < 3 ? eight_at_once : only_the_third);
+   assert(!memcmp(Y, Y2, sizeof Y) && !memcmp(C, C2, sizeof C));
+  }
+  printf("  the bytes: %d\n", (int)sum_of());
   /* turned */
   isp.turned = true;
   isp_render_still_nv12(&isp, &f, raw, Y2, PW + 11, C2, PW + 6, PW, PH, 0, PH, false);
   isp.turned = false;
+  { static uint8_t Y3[sizeof Y], C3[sizeof C]; memset(Y3, 0xEE, sizeof Y3); memset(C3, 0xEE, sizeof C3);
+   isp.turned = true; isp_render_still(&isp, &f, raw, Y3, PW + 11, C3, PW + 6, PW, PH, false, eight_at_once); isp.turned = false;
+   for (int y = 0; y < PH; y++) assert(!memcmp(Y2 + y * (PW + 11), Y3 + y * (PW + 11), PW)); for (int y = 0; y < PH / 2; y++) assert(!memcmp(C2 + y * (PW + 6), C3 + y * (PW + 6), PW)); }
   for (int y = 0; y < PH; y++) for (int x = 0; x < PW; x++) { int d = Y[y * (PW + 11) + x] - Y2[(PH - 1 - y) * (PW + 11) + PW - 1 - x]; assert(d >= -1 && d <= 1); }
   free(raw);
  }
@@ -163,7 +184,8 @@ int main(void) {
   isp_render_still_nv12(&isp, &f, raw, Y, w + 3, C, cw + 4, w, h, 0, h, true);
   for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w + 3; x++) assert(x < w ? Y[y * (w + 3) + x] >= 16 && Y[y * (w + 3) + x] <= 235 : Y[y * (w + 3) + x] == 0xEE);
   for (uint32_t y = 0; y < (h + 1) / 2; y++) for (uint32_t x = cw; x < cw + 4; x++) assert(C[y * (cw + 4) + x] == 0xEE);
-  assert(Y[h * (w + 3)] == 0xEE && C[(h + 1) / 2 * (cw + 4)] == 0xEE);
+  assert(Y[h * (w + 3)] == 0xEE && C[(h + 1) / 2 * (cw + 4)] == 0xEE); printf("  the bytes: %d\n", (int)sum_of());
+  memset(Y2, 0xEE, sizeof Y2); memset(C2, 0xEE, sizeof C2); isp_render_still(&isp, &f, raw, Y2, w + 3, C2, cw + 4, w, h, true, eight_at_once); assert(!memcmp(Y, Y2, sizeof Y) && !memcmp(C, C2, sizeof C));
  }
  free(raw); isp.zoom = 1; isp.turned = false;
  /* a grey field, with a sensor's typical colours and lens shading: grey, and brighter outwards by the shading alone */
@@ -239,4 +261,18 @@ if __name__ == "__main__":
         (tmp / "t.c").write_text(TEST)
         subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
                         "-I", str(ROOT / "userspace/camera27"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
-        subprocess.run([str(tmp / "t")], check=True)
+        said = subprocess.run([str(tmp / "t")], check=True, capture_output=True, text=True).stdout
+        print(said, end="")
+        # the lines that are kept are enough: with four times as many of each plane, and fewer steps at a time, the same bytes
+        header = (ROOT / "userspace/camera27/camera_still.h").read_text(encoding="utf-8")
+        for old, new in (("STILL_AT_ONCE   8 ", "STILL_AT_ONCE   2 "), ("STILL_SHORT     16 ", "STILL_SHORT     64 "), ("STILL_LONG      32 ", "STILL_LONG      128 ")):
+            assert header.count(old) == 1, old
+            header = header.replace(old, new)
+        (tmp / "more").mkdir()
+        (tmp / "more/camera_still.h").write_text(header, encoding="utf-8")
+        for name in ("camera_isp.c", "camera_isp.h", "camera_merge.h"):
+            (tmp / "more" / name).write_text((ROOT / "userspace/camera27" / name).read_text(encoding="utf-8"), encoding="utf-8")
+        subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-w", "-I", str(tmp / "fake"), "-I", str(tmp / "more"), "-I", str(ROOT / "userspace/camera27"),
+                        str(tmp / "t.c"), "-o", str(tmp / "more/t")], check=True)
+        again = subprocess.run([str(tmp / "more/t")], check=True, capture_output=True, text=True).stdout
+        assert "the bytes" in said and again == said, "lines are read that are not there any more"

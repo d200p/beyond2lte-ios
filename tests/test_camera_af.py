@@ -64,7 +64,7 @@ int main(void)
   n = worst = far = 0; sum = off = off_worst = 0;
   for (int lag = 0; lag < 3; lag++) for (int width = 0; width < 3; width++) for (uint32_t from = 16; from <= 768; from += 94)
   for (int to = 40; to <= 740; to += 50) {
-   if (known && to < 290) continue;
+   if (known && to < 190) continue;
    struct af af; unsigned t; double d;
    memset(&af, 0, sizeof af); memset(&lens, 0, sizeof lens);
    lens.focus = to; lens.width = 50 + 45 * width; lens.floor = .02; lens.height = .5; lens.level = 100; lens.noise = dark ? .05 : .02;

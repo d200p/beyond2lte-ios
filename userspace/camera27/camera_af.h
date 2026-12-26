@@ -27,7 +27,7 @@ enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
 #define AF_NEAR         16u             /* (off the stop at 0) */
 #define AF_FAR          768u            /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
 #define AF_STEP         48u             /* from one place measured to the next */
-#define AF_ROOM         100u            /* below the place for far things */
+#define AF_ROOM         200u            /* below the place for far things */
 #define AF_WALK         96u             /* the most in one frame, where nothing is measured on the way */
 #define AF_FINE         24u             /* between the places around the sharpest */
 #define AF_LAG          12              /* what a sweep's places are ahead of the frames that show them */
@@ -345,7 +345,8 @@ af_climb_frame(int device, struct af *af, float sharpness, bool quick)
 /*
  * Where there is anything to be found: from what the maker found out about this very lens (its memory: how it stands for what is
  * far, and for the nearest there is), with room for its warmth and for how the phone is held: far things were sharpest 40 to 60 below the
- * place written there for them (boot 162). Without it, the whole travel.
+ * place written there for them (boot 162); and in the cold of a December street more than the 100 there was room for: a photograph of the wide
+ * camera's was taken at that end, and soft, and the telephoto stood at its own (boot 174). Without it, the whole travel.
  */
 static void
 af_range(struct af *af, const struct hakios_camera_frame *f)

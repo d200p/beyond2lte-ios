@@ -50,6 +50,8 @@ struct hakios_camera_frame {
 	uint32_t        focus_near;     /* focused on, by its maker's measurement (both 0: not known) */
 	uint32_t        whole;          /* S10 port, round 153: 2: this frame has every pixel of the sensor, where the others have one for four;
 	                                 * 1: such frames can be asked for (HAKIOS_CAMERA_SENSOR, b 1); 0: they cannot */
+	uint32_t        module_red;     /* S10 port, round 158: what this very module gives for its maker's white lamp, */
+	uint32_t        module_blue;    /* in 1/4096ths of its green (both 0: not known) */
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu

@@ -21,6 +21,11 @@
  *      says what is there: the sky over a street, a lamp in a room. The picture's white is then that much further up.
  *
  * How much noise there is, is reckoned (still_grain()) and then measured, level by level: merge_measured().
+ *
+ * Round 158: the work is cut finer. Four of the phone's eight processors are slow ones, and a photograph waited for what they had begun
+ * last: a frame's coarse pictures (100 ms of theirs), where its tiles are (as much), 16 rows of tiles (200). Now each does four rows and
+ * goes on with the next four, if nobody has them, where it is: a row that two would have made is made once. And a line is made black just before it is
+ * written, not a hundred of them, which then are not in the processor's memory any more. The same bytes, however it is cut.
  */
 #ifndef CAMERA_MERGE_H
 #define CAMERA_MERGE_H
@@ -36,7 +41,47 @@
 #define MERGE_CALM      2.0f            /* what is left and is so many times as much as noise alone would make is half kept ... */
 #define MERGE_QUICK     1.0f            /* ... and for the quickest cosines so much more */
 #define MERGE_LIGHT     1.6f            /* frames whose exposures are further apart are not merged */
-#define MERGE_PIECES    12              /* so many, or a piece for each 16 rows of tiles: the last ones are not to be waited for on one slow core */
+#define MERGE_BANDS     8               /* a frame's coarse pictures, and where its tiles are, in so many pieces */
+#define MERGE_ROWS      4               /* rows of tiles that are taken at a time */
+#define PHOTO_WORKERS   8               /* as many as the phone has processors */
+
+/*
+ * A photograph's work in chunks, down the picture. Each worker takes one, then those after it, and when somebody has those, some that nobody
+ * is near. photo_take(): it is this one's. photo_next(): the longest stretch that nobody has, from its middle on (whose is before it goes
+ * on towards there), a short one from its beginning; UINT32_MAX: there is none.
+ */
+static bool
+photo_take(uint8_t *taken, uint32_t chunks, uint32_t chunk)
+{
+	return chunk < chunks && !__atomic_exchange_n(&taken[chunk], 1, __ATOMIC_RELAXED);
+}
+
+static uint32_t
+photo_next(uint8_t *taken, uint32_t chunks)
+{
+	for (;;) {
+		uint32_t best = 0, at = 0;
+
+		for (uint32_t i = 0, free_ones = 0; i <= chunks; i++) {
+			if (i < chunks && !__atomic_load_n(&taken[i], __ATOMIC_RELAXED)) {
+				free_ones++;
+				continue;
+			}
+			if (free_ones > best) {
+				best = free_ones;
+				at = i - free_ones;
+			}
+			free_ones = 0;
+		}
+		if (best == 0) {
+			return UINT32_MAX;
+		}
+		at += best > 3 ? best / 2 : 0;
+		if (photo_take(taken, chunks, at)) {
+			return at;
+		}
+	}
+}
 
 /* the cosines of 8 places, each of length 1 */
 static const float merge_cosine[8][8] = {
@@ -65,14 +110,16 @@ struct merge_frame {
 	float times;                    /* what makes it as bright as the first */
 	struct still_grain grain;       /* its sites' noise */
 	struct merge_level level[MERGE_LEVELS];
-	struct merge_place *place;      /* where the first's tiles of the finest level are on it */
+	struct merge_place *place;      /* where the first's tiles of the finest level are on it; after them, the level's above */
+	uint64_t steps[MERGE_BANDS];    /* from each cell to the next, all together: */
 	uint32_t sharp;
 };
 struct merge {
 	struct merge_frame frame[ISP_MERGE_MOST + 1];   /* the darker one after the others */
 	bool dark;
 	unsigned frames, levels;
-	int pieces;
+	uint8_t *taken;                 /* which rows somebody has: photo_take() */
+	uint32_t chunks;
 	int tiles_w, tiles_h;           /* of the finest level */
 	float sigma;                    /* the noise of a cell's four sites together, at the picture's mean */
 	struct still_grain grain;       /* one frame's noise, as it was measured */
@@ -88,50 +135,80 @@ merge_noise(float v, struct still_grain grain)
 	return (v > 0 ? v : 0) * grain.per + grain.reading;
 }
 
+/*
+ * Eight numbers added or multiplied at once. (Round 155: what was still done one by one -- the sites taken out of their bytes, the
+ * tiles put together, a tile's mean, how much of it is lit -- was two thirds of a photograph's time.)
+ */
+typedef float merge_line __attribute__((ext_vector_type(8)));
+typedef int32_t merge_whole __attribute__((ext_vector_type(8)));
+typedef int16_t merge_eight __attribute__((ext_vector_type(8)));
+typedef int16_t merge_sites __attribute__((ext_vector_type(16)));
+typedef uint8_t merge_bytes __attribute__((ext_vector_type(16)));
+
+/* 16 sites of a line, from the first of a group of four (five bytes: four sites' upper eight bits, then the lower two of each) or from its third on */
+static inline merge_sites
+merge_unpack(const uint8_t *g, bool third)
+{
+	merge_bytes a, b, upper, lower;
+
+	memcpy(&a, g, 16);
+	memcpy(&b, g + (third ? 9 : 4), 16);
+	if (third) {
+		const merge_bytes by = { 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2 };
+
+		upper = __builtin_shufflevector(a, b, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 23, 24, 25, 27, 28);
+		lower = __builtin_shufflevector(a, b, 4, 4, 9, 9, 9, 9, 14, 14, 14, 14, 26, 26, 26, 26, 31, 31) >> by;
+	} else {
+		const merge_bytes by = { 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6 };
+
+		upper = __builtin_shufflevector(a, b, 0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 28, 29, 30);
+		lower = __builtin_shufflevector(a, b, 4, 4, 4, 4, 9, 9, 9, 9, 14, 14, 14, 14, 31, 31, 31, 31) >> by;
+	}
+	return __builtin_convertvector(upper, merge_sites) << 2 | __builtin_convertvector(lower & 3, merge_sites);
+}
+
 /* ---- laid over each other --------------------------------------------------------------------------------- */
 
-/* a frame's cells, each the sum of its four sites, as bright as the first's; then each level the mean of the one before */
+/* the lines of level `l' in a band: of the coarsest as many as there are, of the others what those are made of */
+static inline int
+merge_band(const struct merge *m, const struct merge_frame *a, unsigned l, size_t band)
+{
+	const int coarsest = a->level[m->levels - 1].h;
+
+	return band >= MERGE_BANDS ? a->level[l].h : (int)(band * (size_t)coarsest / MERGE_BANDS) << (m->levels - 1 - l);
+}
+
+/* a band of a frame's cells, each the sum of its four sites, as bright as the first's; then each level the mean of the one before */
 static void
 merge_levels(void *context, size_t which)
 {
 	struct merge *m = context;
-	struct merge_frame *a = &m->frame[which];
+	struct merge_frame *a = &m->frame[which / MERGE_BANDS];
+	const size_t band = which % MERGE_BANDS;
 	const struct hakios_camera_frame *f = a->f;
-	const int black = 4 * (int)f->black;
+	const int black = 4 * (int)f->black, w = a->level[0].w;
+	/* (each site no brighter than the first's can be: a darker frame has more there, and would be laid elsewhere for it) */
+	const int cut = m->dark && which / MERGE_BANDS == m->frames ? (int)f->black + (int)(WHITE / a->times) : 1023;
+	const merge_sites most = (merge_sites){ 0 } + (int16_t)cut;
 
-	for (int y = 0; y < a->level[0].h; y++) {
-		const uint8_t *restrict u = a->raw + (size_t)(2 * y) * f->stride, *restrict d = u + f->stride;
-		uint16_t *restrict o = a->level[0].p + (size_t)y * a->level[0].w;
+	for (int y = merge_band(m, a, 0, band); y < merge_band(m, a, 0, band + 1); y++) {
+		const uint8_t *restrict u = a->raw + (size_t)(2 * y) * f->stride;
+		uint16_t *restrict o = a->level[0].p + (size_t)y * w;
 
-		for (int x = 0; x + 1 < a->level[0].w; x += 2, u += 5, d += 5) {
-			const int l = (u[0] + u[1] + d[0] + d[1]) * 4 + (u[4] & 3) + (u[4] >> 2 & 3) + (d[4] & 3) + (d[4] >> 2 & 3);
-			const int r = (u[2] + u[3] + d[2] + d[3]) * 4 + (u[4] >> 4 & 3) + (u[4] >> 6) + (d[4] >> 4 & 3) + (d[4] >> 6);
+		/* (sixteen sites at once; a line has eights of them, so the last may be some that are done already) */
+		for (int x = 0; x < 2 * w; x += 16) {
+			x = x > 2 * w - 16 ? 2 * w - 16 : x;
+			merge_sites p = merge_unpack(u + x / 4 * 5, false), q = merge_unpack(u + f->stride + x / 4 * 5, false);
 
-			o[x] = (uint16_t)l;
-			o[x + 1] = (uint16_t)r;
+			p = (p & (p < most)) | (most & ~(p < most));
+			q = (q & (q < most)) | (most & ~(q < most));
+			p += q;
+			const merge_eight cells = __builtin_shufflevector(p, p, 0, 2, 4, 6, 8, 10, 12, 14) + __builtin_shufflevector(p, p, 1, 3, 5, 7, 9, 11, 13, 15);
+
+			memcpy(o + x / 2, &cells, sizeof(cells));
 		}
-		if (m->dark && which == m->frames) {
-			/* (each site no brighter than the first's can be: a darker frame has more there, and would be laid elsewhere for it) */
-			const int cut = (int)f->black + (int)(WHITE / a->times);
-
-			u = a->raw + (size_t)(2 * y) * f->stride;
-			d = u + f->stride;
-			for (int x = 0; x < a->level[0].w; x++) {
-				const int k = 2 * (x & 1);
-				const uint8_t *restrict p = u + (x >> 1) * 5, *restrict q = d + (x >> 1) * 5;
-				const int s[4] = { p[k] << 2 | (p[4] >> 2 * k & 3), p[k + 1] << 2 | (p[4] >> (2 * k + 2) & 3),
-					q[k] << 2 | (q[4] >> 2 * k & 3), q[k + 1] << 2 | (q[4] >> (2 * k + 2) & 3) };
-				int l = 0;
-
-				for (int i = 0; i < 4; i++) {
-					l += s[i] < cut ? s[i] : cut;
-				}
-				const float v = (float)(l - black) * a->times + (float)black;
-
-				o[x] = (uint16_t)(v < 0 ? 0 : v + 0.5f);
-			}
-		} else if (a->times != 1) {
-			for (int x = 0; x < a->level[0].w; x++) {
+		if (a->times != 1) {
+			for (int x = 0; x < w; x++) {
 				const float v = (float)(o[x] - black) * a->times + (float)black;
 
 				o[x] = (uint16_t)(v < 0 ? 0 : v + 0.5f);
@@ -141,7 +218,7 @@ merge_levels(void *context, size_t which)
 	for (unsigned l = 1; l < m->levels; l++) {
 		const struct merge_level *from = &a->level[l - 1], *to = &a->level[l];
 
-		for (int y = 0; y < to->h; y++) {
+		for (int y = merge_band(m, a, l, band); y < merge_band(m, a, l, band + 1); y++) {
 			const uint16_t *restrict u = from->p + (size_t)(2 * y) * from->w, *restrict d = u + from->w;
 			uint16_t *restrict o = to->p + (size_t)y * to->w;
 
@@ -151,19 +228,19 @@ merge_levels(void *context, size_t which)
 		}
 	}
 	/* (the noise is in all of them alike) */
-	const struct merge_level *half = &a->level[m->levels > 1 ? 1 : 0];
-	uint64_t steps = 0;
+	const unsigned second = m->levels > 1 ? 1 : 0;
+	const struct merge_level *half = &a->level[second];
 
-	for (int y = 0; y < half->h; y++) {
+	a->steps[band] = 0;
+	for (int y = merge_band(m, a, second, band); y < merge_band(m, a, second, band + 1); y++) {
 		const uint16_t *restrict p = half->p + (size_t)y * half->w;
 		uint32_t line = 0;
 
 		for (int x = 0; x + 1 < half->w; x++) {
 			line += (uint32_t)(p[x] > p[x + 1] ? p[x] - p[x + 1] : p[x + 1] - p[x]);
 		}
-		steps += line;
+		a->steps[band] += line;
 	}
-	a->sharp = (uint32_t)(steps * 256 / ((uint64_t)half->w * half->h));
 }
 
 /* how unlike two tiles are; UINT32_MAX: the second is not all in its picture */
@@ -193,75 +270,89 @@ merge_tiles(int cells)
 	return (cells + MERGE_SIDE - 1) / MERGE_SIDE;
 }
 
-/* where each tile of the first frame is on this one */
+/* where the tiles of the first frame's level `l' are on this one, rows [from, to) of them: into `places', by those of the level above (or NULL) */
+static void
+merge_find(const struct merge *m, const struct merge_frame *a, unsigned l, int from, int to, struct merge_place *restrict places, const struct merge_place *restrict above)
+{
+	const struct merge_level *first = &m->frame[0].level[l], *this = &a->level[l];
+	const int w = merge_tiles(first->w), reach = l + 1 == m->levels ? 4 : l == 0 ? 1 : 2;
+	const int above_w = above != NULL ? merge_tiles(first[1].w) : 0, above_h = above != NULL ? merge_tiles(first[1].h) : 0;
+	/* a place is changed for one that is better by more than the noise might make it */
+	const uint32_t doubt = (uint32_t)(0.06f * MERGE_SIDE * MERGE_SIDE * m->sigma / (float)(1u << l));
+
+	for (int j = from; j < to; j++) {
+		for (int i = 0; i < w; i++) {
+			const int x = i * MERGE_SIDE < first->w - MERGE_SIDE ? i * MERGE_SIDE : first->w - MERGE_SIDE;
+			const int y = j * MERGE_SIDE < first->h - MERGE_SIDE ? j * MERGE_SIDE : first->h - MERGE_SIDE;
+			int bx = 0, by = 0;
+			uint32_t best = UINT32_MAX;
+
+			if (above_w != 0) {
+				/* the tile above it, and its neighbours on this one's side */
+				const int px = i / 2 < above_w ? i / 2 : above_w - 1, py = j / 2 < above_h ? j / 2 : above_h - 1;
+				const int nx = px + (i & 1 ? 1 : -1), ny = py + (j & 1 ? 1 : -1);
+				const int from[3][2] = { { px, py }, { nx, py }, { px, ny } };
+
+				for (int k = 0; k < 3; k++) {
+					if (from[k][0] < 0 || from[k][1] < 0 || from[k][0] >= above_w || from[k][1] >= above_h) {
+						continue;
+					}
+					const struct merge_place p = above[from[k][1] * above_w + from[k][0]];
+					const uint32_t d = merge_apart(first, x, y, this, x + 2 * p.x, y + 2 * p.y);
+
+					if (best == UINT32_MAX ? d != best : d + doubt < best) {
+						best = d;
+						bx = 2 * p.x;
+						by = 2 * p.y;
+					}
+				}
+			} else {
+				best = merge_apart(first, x, y, this, x, y);
+			}
+			const int cx = bx, cy = by;
+
+			for (int dy = -reach; dy <= reach; dy++) {
+				for (int dx = -reach; dx <= reach; dx++) {
+					const uint32_t d = dx == 0 && dy == 0 ? UINT32_MAX : merge_apart(first, x, y, this, x + cx + dx, y + cy + dy);
+
+					if (d != UINT32_MAX && (best == UINT32_MAX || d + (bx == cx && by == cy ? doubt : 0) < best)) {
+						best = d;
+						bx = cx + dx;
+						by = cy + dy;
+					}
+				}
+			}
+			places[j * w + i] = (struct merge_place){ (int16_t)bx, (int16_t)by };
+		}
+	}
+}
+
+/* ... of all levels but the finest */
 static void
 merge_lay(void *context, size_t which)
 {
-	struct merge *m = context;
-	struct merge_frame *a = &m->frame[which];
+	const struct merge *m = context;
+	const struct merge_frame *a = &m->frame[which + 1];
 	struct merge_place *places = a->place, *above = a->place + (size_t)m->tiles_w * m->tiles_h;
-	int above_w = 0, above_h = 0;
 
-	if (which == 0) {
-		return;
+	for (unsigned l = m->levels; l-- > 1;) {
+		const int w = merge_tiles(a->level[l].w), h = merge_tiles(a->level[l].h);
+
+		merge_find(m, a, l, 0, h, places, l + 1 == m->levels ? NULL : above);
+		memcpy(above, places, sizeof(*above) * (size_t)w * h);
 	}
-	for (unsigned l = m->levels; l-- > 0;) {
-		const struct merge_level *first = &m->frame[0].level[l], *this = &a->level[l];
-		const int w = merge_tiles(first->w), h = merge_tiles(first->h), reach = l + 1 == m->levels ? 4 : l == 0 ? 1 : 2;
-		/* a place is changed for one that is better by more than the noise might make it */
-		const uint32_t doubt = (uint32_t)(0.06f * MERGE_SIDE * MERGE_SIDE * m->sigma / (float)(1u << l));
+}
 
-		for (int j = 0; j < h; j++) {
-			for (int i = 0; i < w; i++) {
-				const int x = i * MERGE_SIDE < first->w - MERGE_SIDE ? i * MERGE_SIDE : first->w - MERGE_SIDE;
-				const int y = j * MERGE_SIDE < first->h - MERGE_SIDE ? j * MERGE_SIDE : first->h - MERGE_SIDE;
-				int bx = 0, by = 0;
-				uint32_t best = UINT32_MAX;
+/* ... and a band of the finest */
+static void
+merge_lay_finest(void *context, size_t which)
+{
+	const struct merge *m = context;
+	const struct merge_frame *a = &m->frame[which / MERGE_BANDS + 1];
+	const int band = (int)(which % MERGE_BANDS);
 
-				if (above_w != 0) {
-					/* the tile above it, and its neighbours on this one's side */
-					const int px = i / 2 < above_w ? i / 2 : above_w - 1, py = j / 2 < above_h ? j / 2 : above_h - 1;
-					const int nx = px + (i & 1 ? 1 : -1), ny = py + (j & 1 ? 1 : -1);
-					const int from[3][2] = { { px, py }, { nx, py }, { px, ny } };
-
-					for (int k = 0; k < 3; k++) {
-						if (from[k][0] < 0 || from[k][1] < 0 || from[k][0] >= above_w || from[k][1] >= above_h) {
-							continue;
-						}
-						const struct merge_place p = above[from[k][1] * above_w + from[k][0]];
-						const uint32_t d = merge_apart(first, x, y, this, x + 2 * p.x, y + 2 * p.y);
-
-						if (best == UINT32_MAX ? d != best : d + doubt < best) {
-							best = d;
-							bx = 2 * p.x;
-							by = 2 * p.y;
-						}
-					}
-				} else {
-					best = merge_apart(first, x, y, this, x, y);
-				}
-				const int cx = bx, cy = by;
-
-				for (int dy = -reach; dy <= reach; dy++) {
-					for (int dx = -reach; dx <= reach; dx++) {
-						const uint32_t d = dx == 0 && dy == 0 ? UINT32_MAX : merge_apart(first, x, y, this, x + cx + dx, y + cy + dy);
-
-						if (d != UINT32_MAX && (best == UINT32_MAX || d + (bx == cx && by == cy ? doubt : 0) < best)) {
-							best = d;
-							bx = cx + dx;
-							by = cy + dy;
-						}
-					}
-				}
-				places[j * w + i] = (struct merge_place){ (int16_t)bx, (int16_t)by };
-			}
-		}
-		if (l != 0) {
-			memcpy(above, places, sizeof(*above) * (size_t)w * h);
-			above_w = w;
-			above_h = h;
-		}
-	}
+	merge_find(m, a, 0, band * m->tiles_h / MERGE_BANDS, (band + 1) * m->tiles_h / MERGE_BANDS, a->place,
+	    m->levels > 1 ? a->place + (size_t)m->tiles_w * m->tiles_h : NULL);
 }
 
 /* ---- made one ----------------------------------------------------------------------------------------------- */
@@ -272,16 +363,6 @@ merge_mirror(int at, int size)
 	at = at < 0 ? -at : at;
 	return at >= size ? 2 * (size - 1) - at : at;
 }
-
-/*
- * Eight numbers added or multiplied at once. (Round 155: what was still done one by one -- the sites taken out of their bytes, the
- * tiles put together, a tile's mean, how much of it is lit -- was two thirds of a photograph's time.)
- */
-typedef float merge_line __attribute__((ext_vector_type(8)));
-typedef int32_t merge_whole __attribute__((ext_vector_type(8)));
-typedef int16_t merge_eight __attribute__((ext_vector_type(8)));
-typedef int16_t merge_sites __attribute__((ext_vector_type(16)));
-typedef uint8_t merge_bytes __attribute__((ext_vector_type(16)));
 
 static inline merge_line
 merge_load(const float from[8])
@@ -322,28 +403,6 @@ merge_one_over(merge_line a)
 #else
 	return 1 / a;
 #endif
-}
-
-/* 16 sites of a line, from the first of a group of four (five bytes: four sites' upper eight bits, then the lower two of each) or from its third on */
-static inline merge_sites
-merge_unpack(const uint8_t *g, bool third)
-{
-	merge_bytes a, b, upper, lower;
-
-	memcpy(&a, g, 16);
-	memcpy(&b, g + (third ? 9 : 4), 16);
-	if (third) {
-		const merge_bytes by = { 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2 };
-
-		upper = __builtin_shufflevector(a, b, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 23, 24, 25, 27, 28);
-		lower = __builtin_shufflevector(a, b, 4, 4, 9, 9, 9, 9, 14, 14, 14, 14, 26, 26, 26, 26, 31, 31) >> by;
-	} else {
-		const merge_bytes by = { 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6 };
-
-		upper = __builtin_shufflevector(a, b, 0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 28, 29, 30);
-		lower = __builtin_shufflevector(a, b, 4, 4, 4, 4, 9, 9, 9, 9, 14, 14, 14, 14, 31, 31, 31, 31) >> by;
-	}
-	return __builtin_convertvector(upper, merge_sites) << 2 | __builtin_convertvector(lower & 3, merge_sites);
 }
 
 /* 16x16 sites from an even place on, sorted by where in the cell they are, above black */
@@ -658,51 +717,74 @@ merge_lights(const struct merge *m, int x, int y, float tile[4][8][8])
 	}
 }
 
+/*
+ * Row `j' of the tiles, laid onto the picture: its upper eight lines, where the row above it is already, and its lower eight, which are
+ * the first there. Whoever makes a row's lower half says how much noise is left in it (of the last row, which has none, the upper).
+ */
 static void
-merge_piece(void *context, size_t piece)
+merge_row(const struct merge *m, int j, bool upper, bool lower)
 {
-	struct merge *m = context;
 	struct isp_merged *o = m->out;
-	const int rows = (o->tiles_h - 1 + m->pieces - 1) / m->pieces, from = (int)piece * rows;
-	const int to = from + rows < o->tiles_h - 1 ? from + rows : o->tiles_h - 1;
-	const int a = from * MERGE_STEP, b = to * MERGE_STEP < o->height ? to * MERGE_STEP : o->height;
+	const int y = (j - 1) * MERGE_STEP, a = upper && y >= 0 ? y : y + 8, b = lower ? y + 16 : y + 8, end = b < o->height ? b : o->height;
 	float tile[4][8][8];
 
-	if (from >= to) {
-		return;
+	for (int l = y + 8; l < end; l++) {
+		memset(o->mosaic + (size_t)l * o->width, 0, sizeof(float) * (size_t)o->width);
 	}
-	memset(o->mosaic + (size_t)a * o->width, 0, sizeof(float) * (size_t)(b - a) * o->width);
-	for (int j = from; j <= to; j++) {
-		for (int i = 0; i < o->tiles_w; i++) {
-			const int x = (i - 1) * MERGE_STEP, y = (j - 1) * MERGE_STEP;
-			const float left = merge_tile(m, x, y, tile);
+	for (int i = 0; i < o->tiles_w; i++) {
+		const int x = (i - 1) * MERGE_STEP;
+		const float left = merge_tile(m, x, y, tile);
 
-			if (m->dark) {
-				merge_lights(m, x, y, tile);
+		if (m->dark) {
+			merge_lights(m, x, y, tile);
+		}
+		if (lower || j == o->tiles_h - 1) {
+			o->less[j * o->tiles_w + i] = left;
+		}
+		for (int at = a; at < end; at++) {
+			const int l = at - y;
+			float *line = o->mosaic + (size_t)at * o->width;
+			const float down = merge_share[l >> 1];
+
+			if (x >= 0 && x + 16 <= o->width) {
+				const merge_line part = merge_load(merge_share) * down;
+				const merge_line s = part * merge_load(tile[(l & 1) * 2][l >> 1]), t = part * merge_load(tile[(l & 1) * 2 + 1][l >> 1]);
+				const merge_line sum[2] = { merge_load(line + x) + __builtin_shufflevector(s, t, 0, 8, 1, 9, 2, 10, 3, 11),
+					merge_load(line + x + 8) + __builtin_shufflevector(s, t, 4, 12, 5, 13, 6, 14, 7, 15) };
+
+				memcpy(line + x, sum, sizeof(sum));
+				continue;
 			}
-
-			/* (a row of tiles that two pieces need is made by both) */
-			if (j < to || to == o->tiles_h - 1) {
-				o->less[j * o->tiles_w + i] = left;
-			}
-			for (int l = y < a ? a - y : 0; l < 16 && y + l < b; l++) {
-				float *line = o->mosaic + (size_t)(y + l) * o->width;
-				const float down = merge_share[l >> 1];
-
-				if (x >= 0 && x + 16 <= o->width) {
-					const merge_line part = merge_load(merge_share) * down;
-					const merge_line a = part * merge_load(tile[(l & 1) * 2][l >> 1]), b = part * merge_load(tile[(l & 1) * 2 + 1][l >> 1]);
-					const merge_line sum[2] = { merge_load(line + x) + __builtin_shufflevector(a, b, 0, 8, 1, 9, 2, 10, 3, 11),
-						merge_load(line + x + 8) + __builtin_shufflevector(a, b, 4, 12, 5, 13, 6, 14, 7, 15) };
-
-					memcpy(line + x, sum, sizeof(sum));
-					continue;
-				}
-				for (int k = x < 0 ? -x : 0; k < 16 && x + k < o->width; k++) {
-					line[x + k] += down * merge_share[k >> 1] * tile[(l & 1) * 2 + (k & 1)][l >> 1][k >> 1];
-				}
+			for (int k = x < 0 ? -x : 0; k < 16 && x + k < o->width; k++) {
+				line[x + k] += down * merge_share[k >> 1] * tile[(l & 1) * 2 + (k & 1)][l >> 1][k >> 1];
 			}
 		}
+	}
+}
+
+/* chunk n: from the lower half of row n MERGE_ROWS on to the upper one of the next chunk's first */
+static void
+merge_worker(void *context, size_t which)
+{
+	const struct merge *m = context;
+	const int last = m->out->tiles_h - 1;
+	uint32_t chunk = (uint32_t)which * m->chunks / PHOTO_WORKERS;
+
+	if (!photo_take(m->taken, m->chunks, chunk)) {
+		chunk = photo_next(m->taken, m->chunks);
+	}
+	while (chunk != UINT32_MAX) {
+		merge_row(m, (int)chunk * MERGE_ROWS, false, true);
+		for (bool more = true; more; chunk++) {
+			const int from = (int)chunk * MERGE_ROWS, to = from + MERGE_ROWS < last ? from + MERGE_ROWS : last;
+
+			for (int j = from + 1; j < to; j++) {
+				merge_row(m, j, true, true);
+			}
+			more = photo_take(m->taken, m->chunks, chunk + 1);
+			merge_row(m, to, true, more);
+		}
+		chunk = photo_next(m->taken, m->chunks);
 	}
 }
 
@@ -869,13 +951,15 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	m.tiles_w = merge_tiles((int)n->width / 2);
 	m.tiles_h = merge_tiles((int)n->height / 2);
 	tiles = (size_t)m.tiles_w * m.tiles_h;
-	m.memory = malloc(count * (cells * sizeof(uint16_t) + 2 * tiles * sizeof(struct merge_place)));
 
 	const int out_w = ((int)n->width + MERGE_STEP - 1) / MERGE_STEP + 1, out_h = ((int)n->height + MERGE_STEP - 1) / MERGE_STEP + 1;
 
+	m.memory = malloc(count * (cells * sizeof(uint16_t) + 2 * tiles * sizeof(struct merge_place)));
+	m.taken = calloc((size_t)out_h, 1);
 	m.out = malloc(sizeof(*m.out) + sizeof(float) * ((size_t)n->width * n->height + (size_t)out_w * out_h));
-	if (m.memory == NULL || m.out == NULL) {
+	if (m.memory == NULL || m.out == NULL || m.taken == NULL) {
 		free(m.memory);
+		free(m.taken);
 		free(m.out);
 		return NULL;
 	}
@@ -894,7 +978,17 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 			p += (size_t)a->level[l].w * a->level[l].h;
 		}
 	}
-	run(count, &m, merge_levels);
+	m.chunks = (uint32_t)(out_h - 1 + MERGE_ROWS - 1) / MERGE_ROWS;
+	run((size_t)count * MERGE_BANDS, &m, merge_levels);
+	for (unsigned i = 0; i < count; i++) {
+		const struct merge_level *half = &m.frame[i].level[m.levels > 1 ? 1 : 0];
+		uint64_t steps = 0;
+
+		for (int band = 0; band < MERGE_BANDS; band++) {
+			steps += m.frame[i].steps[band];
+		}
+		m.frame[i].sharp = (uint32_t)(steps * 256 / ((uint64_t)half->w * half->h));
+	}
 
 	/* the sharpest of the newest three (of the same exposure as the newest, whose tone curve it gets), if it is so by a little */
 	unsigned best = 0;
@@ -917,11 +1011,11 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 		level += top->p[i];
 	}
 	m.sigma = 2 * __builtin_sqrtf(merge_noise((float)(level / (uint64_t)(top->w * top->h)) / 4 - n->black, m.frame[0].grain));
-	run(count, &m, merge_lay);
+	run(count - 1, &m, merge_lay);
+	run((size_t)(count - 1) * MERGE_BANDS, &m, merge_lay_finest);
 	m.grain = merge_measured(&m);
 	m.noise = merge_noise(100, m.grain) / merge_noise(100, m.frame[0].grain);
-	m.pieces = out_h / 16 > MERGE_PIECES ? out_h / 16 : MERGE_PIECES;
-	run((size_t)m.pieces, &m, merge_piece);
+	run(PHOTO_WORKERS, &m, merge_worker);
 
 	double sum = 0;
 
@@ -940,6 +1034,7 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 		m.out->moved = far > m.out->moved ? far : m.out->moved;
 	}
 	free(m.memory);
+	free(m.taken);
 	return m.out;
 }
 #endif

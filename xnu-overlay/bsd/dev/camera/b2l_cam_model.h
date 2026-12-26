@@ -161,6 +161,9 @@ struct b2l_cam_sensor {
 	uint8_t lens_address;           /* AK7374; 0: none */
 	uint8_t lens_bank, lens_scl, lens_sda;  /* on PERIC1's pins */
 	uint16_t lens_rom;              /* where its maker's measurement is in the module's memory, beside the motor on its bus; 0: none */
+	/* round 158: where its maker wrote down how this very module sees white, in the same memory: 7 bits of address, the pins it is on */
+	uint8_t white_address, white_bank, white_scl, white_sda;
+	uint16_t white_rom;
 	bool seen;                      /* frames of it were seen on this phone's model */
 	struct b2l_cam_step on[B2L_CAM_STEPS_MOST], off[B2L_CAM_STEPS_MOST];
 	uint8_t on_steps, off_steps;
@@ -186,6 +189,7 @@ static const struct b2l_cam_sensor b2l_cam_sensors[B2L_CAM_COUNT] = {
 		.width = 2016, .height = 1512, .vc1_width = 2016, .vc1_height = 378, .vc1_pixels = 2,
 		.frame_lines = 0x62c0, .margin = 0x30, .lines_least = 0x10, .line_ns = 1318, .gain_most = 0x200,
 		.lens_address = 0x0c, .lens_bank = B2L_CAM_GPC0, .lens_scl = 6, .lens_sda = 7, .lens_rom = 0x7424, .seen = true,
+		.white_address = 0x50, .white_bank = B2L_CAM_GPC0, .white_scl = 6, .white_sda = 7, .white_rom = 0x7474,
 		.on = { B2L_CAM_S_RESET(0, 0), B2L_CAM_S_RAIL(KEEP, 1), B2L_CAM_S_RAIL(ANALOG28, 0), B2L_CAM_S_RAIL(ANALOG24, 1),
 		    B2L_CAM_S_RAIL(CORE, 1), B2L_CAM_S_RAIL(WIDE_LENS, 1), B2L_CAM_S_RAIL(IO, 1), B2L_CAM_S_RAIL(LINK, 1000),
 		    B2L_CAM_S_CLOCK(1, 1500), B2L_CAM_S_RESET(1, 23000) }, .on_steps = 10,     /* (3 ms, and Samsung's 20 for the stabilizer beside it) */
@@ -202,6 +206,7 @@ static const struct b2l_cam_sensor b2l_cam_sensors[B2L_CAM_COUNT] = {
 		.width = 1824, .height = 1368, .vc1_pixels = 1,
 		.frame_lines = 0x05a3, .margin = 4, .lines_least = 2, .line_ns = 23088, .gain_most = 0,
 		.lens_address = 0x0c, .lens_bank = B2L_CAM_GPP5, .lens_scl = 2, .lens_sda = 3, .seen = false,
+		.white_address = 0x51, .white_bank = B2L_CAM_GPP5, .white_scl = 2, .white_sda = 3, .white_rom = 0x1a4c,
 		.on = { B2L_CAM_S_RESET(0, 0), B2L_CAM_S_RAIL(BUCK, 0), B2L_CAM_S_SELECT(0, 2000), B2L_CAM_S_RAIL(FRONT_LENS, 0),
 		    B2L_CAM_S_RAIL(FRONT_ANALOG, 0), B2L_CAM_S_RAIL(FRONT_IO, 0), B2L_CAM_S_RAIL(FRONT_CORE, 1000), B2L_CAM_S_RESET(1, 0),
 		    B2L_CAM_S_CLOCK(1, 9000) }, .on_steps = 9,
@@ -216,6 +221,7 @@ static const struct b2l_cam_sensor b2l_cam_sensors[B2L_CAM_COUNT] = {
 		.reset_block = 0, .reset_bank = B2L_CAM_GPG0, .reset_pin = 3, .clock = 3, .link = 1, .mbps = 2054, .settle = 10,
 		.width = 2304, .height = 1728, .vc1_pixels = 1,
 		.frame_lines = 2 * 0x0728, .margin = 8, .lines_least = 7, .line_ns = 9092, .gain_most = 0x200, .seen = false,
+		.white_address = 0x51, .white_bank = B2L_CAM_GPC0, .white_scl = 2, .white_sda = 3, .white_rom = 0x2224,
 		.on = { B2L_CAM_S_RAIL(BUCK, 0), B2L_CAM_S_RESET(0, 0), B2L_CAM_S_RAIL(ULTRA_ANALOG, 0), B2L_CAM_S_RAIL(ULTRA_CORE, 0),
 		    B2L_CAM_S_RAIL(ULTRA_IO, 10), B2L_CAM_S_RESET(1, 0), B2L_CAM_S_CLOCK(1, 1100) }, .on_steps = 7,
 		.off = { B2L_CAM_S_RESET(0, 0), B2L_CAM_S_RAIL(ULTRA_IO, 0), B2L_CAM_S_RAIL(ULTRA_CORE, 0), B2L_CAM_S_RAIL(ULTRA_ANALOG, 0),
@@ -229,6 +235,7 @@ static const struct b2l_cam_sensor b2l_cam_sensors[B2L_CAM_COUNT] = {
 		.width = 2016, .height = 1512, .vc1_width = 128, .vc1_height = 736, .vc1_pixels = 1,
 		.frame_lines = 0x0667, .margin = 0x1c, .lines_least = 7, .line_ns = 20308, .gain_most = 0,
 		.lens_address = 0x0f, .lens_bank = B2L_CAM_GPC0, .lens_scl = 6, .lens_sda = 7, .lens_rom = 0xae34, .seen = false,
+		.white_address = 0x50, .white_bank = B2L_CAM_GPC0, .white_scl = 6, .white_sda = 7, .white_rom = 0xae84,
 		.on = { B2L_CAM_S_RESET(0, 0), B2L_CAM_S_RAIL(BUCK, 0), B2L_CAM_S_SELECT(1, 2000), B2L_CAM_S_RAIL(TELE_ANALOG, 0),
 		    B2L_CAM_S_RAIL(TELE_CORE, 0), B2L_CAM_S_RAIL(TELE_LENS, 2000), B2L_CAM_S_RAIL(IO, 100), B2L_CAM_S_RAIL(TELE_IO, 100),
 		    B2L_CAM_S_CLOCK(1, 10), B2L_CAM_S_RESET(1, 8000) }, .on_steps = 10,
@@ -722,6 +729,33 @@ b2l_cam_lens_measured(const uint8_t rom[B2L_CAM_ROM_BYTES], bool nearest)
 	const uint32_t near = nearest ? at[3] : 2 * at[1] - at[0];
 
 	return (struct b2l_cam_lens_places){ (uint16_t)at[0], (uint16_t)(near > B2L_CAM_LENS_MOST ? B2L_CAM_LENS_MOST : near) };
+}
+
+/*
+ * ... and of how it sees white (rom_awb_module_addr): the levels of the four sites of a cell under the maker's lamp, 16 bits each, the
+ * lowest byte first: red, two greens, blue. No two modules are alike: this phone's telephoto gives a seventh less red and a tenth less
+ * blue than what is published of its sensor. Red and blue in 1/4096ths of green; both 0: not known.
+ */
+#define B2L_CAM_WHITE_BYTES     8u
+struct b2l_cam_white { uint16_t red, blue; };
+
+static inline struct b2l_cam_white
+b2l_cam_white_measured(const uint8_t rom[B2L_CAM_WHITE_BYTES])
+{
+	uint32_t at[4];
+
+	for (unsigned i = 0; i < 4; i++) {
+		at[i] = (uint32_t)rom[2 * i] | (uint32_t)rom[2 * i + 1] << 8;
+		if (at[i] < 100 || at[i] > 1023) {
+			return (struct b2l_cam_white){ 0, 0 };
+		}
+	}
+	const uint32_t green = at[1] + at[2], apart = at[1] > at[2] ? at[1] - at[2] : at[2] - at[1];
+
+	if (apart * 20 > green || at[0] > green || at[3] > green) {
+		return (struct b2l_cam_white){ 0, 0 };
+	}
+	return (struct b2l_cam_white){ (uint16_t)(at[0] * 8192 / green), (uint16_t)(at[3] * 8192 / green) };
 }
 
 #define B2L_CAM_LENS_STEP       24u             /* the walk to rest: thrown there it knocks */

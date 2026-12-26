@@ -146,6 +146,7 @@ struct isp {
 	double          asked_total;    /* that exposure, all of its gains with it */
 	double          held;           /* held back so much for what is bright in the picture, at no bias */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s or isp_own_tuning()'s, or none */
+	float           module[2];      /* red and blue over green that this very module gives for its maker's lamp (0: not known): for isp_own_tuning() */
 	bool            white;          /* the white balance has been set by a frame (until then: the first one's whole) */
 	bool            guessed;        /* no frame had light enough to say it whole yet: some of what they say */
 	float           light;          /* the light another lens has just seen, in mired (0: none): isp_light() */
@@ -207,14 +208,17 @@ void isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f,
 void isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y,
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range);
+/* RUN(n, context, work) does work(context, i) for all i below n, in any order, at once if it can */
+typedef void isp_apply(size_t n, void *context, void (*work)(void *context, size_t i));
+/* the whole of it: the same bytes, by as many at once as `run' has, each going on where it is (round 158) */
+void isp_render_still(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range, isp_apply *run);
 /*
  * Frames of one sensor, the newest first, made one: NULL when there are not two that go together, or no memory. `*first' is
- * which of them it looks like: that one's header goes to isp_render_still_nv12() with it. `run' does work(context, i) for all i
- * below n, in any order, at once if it can. isp_merged_free() when the photograph is made.
+ * which of them it looks like: that one's header goes to isp_render_still_nv12() with it. isp_merged_free() when the photograph is made.
  *
  * `dark', `dark_raw' (or NULL): one more frame of the same scene with a shorter exposure, for what is white in the others.
  */
-typedef void isp_apply(size_t n, void *context, void (*work)(void *context, size_t i));
 struct isp_merged *isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw, unsigned frames,
     const struct hakios_camera_frame *dark, const uint8_t *dark_raw, isp_apply *run, unsigned *first);
 /* how many times the sensor's white a photograph of `merged' needs, 1 to 8; and the tone curve for that many (isp->range too) */

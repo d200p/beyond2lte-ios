@@ -8,6 +8,7 @@ matrix "typical of a phone's" for every sensor, is measured beside it.
 """
 from pathlib import Path
 import importlib.util
+import re
 import subprocess
 import tempfile
 
@@ -26,6 +27,7 @@ static char *test_getenv(const char *name) { (void)name; return NULL; }
 #define getenv test_getenv
 #define __thread
 #include "camera_isp.c"
+LIGHT_FROM_THE_DEVICE
 
 /* the chart in sRGB, as it is commonly given */
 static const uint8_t chart[24][3] = {
@@ -90,7 +92,7 @@ static double off(struct isp *isp, const struct hakios_camera_frame *f, double l
 int main(void) {
  static const struct { double cct, x, y; float daylight; const char *name; } lights[] = {
   { 2700, 0.4599, 0.4106, 0, "a warm lamp" }, { 4000, 0.3805, 0.3767, 0, "a cool lamp" }, { 6504, 0.3127, 0.3291, 1, "daylight" }, { 7500, 0.2990, 0.3149, 0.3f, "shade" } };
- struct hakios_camera_frame f; struct isp_stats st; double cam[24][3], grey, most_own = 0, least_typical = 1e9;
+ struct hakios_camera_frame f; struct isp_stats st; double cam[24][3], grey, most_own = 0, least_typical = 1e9, all_known = 0, all_not = 0;
  for (size_t s = 0; s < 4; s++) for (int l = 0; l < 4; l++) {
   struct isp isp, old;
   for (int i = 0; i < 24; i++) {
@@ -121,7 +123,31 @@ int main(void) {
   assert(isp_own_tuning(&isp, sensor_colours[(s + 1) % 4].sensor)); assert(isp_cct(&isp) / (found * later) > 0.97f && isp_cct(&isp) / (found * later) < 1.03f);
   assert(!isp_own_tuning(&isp, 0) && isp.tuning == NULL && isp_cct(&isp) == 0);       /* and one nobody has the colours of: the typical one's */
   isp.lsc.on = false; isp_general(&isp, 1); assert(isp.ccm[0][0] > 1.44f && isp.ccm[0][0] < 1.46f);
+  /* round 158: a module that gives less red and less blue than its kind, as its maker wrote down: the same light, the same colours. Not known: neither */
+  { static const double less[2][2] = { { 0.855, 0.905 }, { 1.10, 0.84 } }; double grey_known, grey_not;
+    for (int k = 0; k < 2; k++) { double here[24][3];
+     isp_init(&isp); assert(isp_own_tuning(&isp, sensor_colours[s].sensor)); const float at[2] = { isp.tuning->ref[4][0], isp.tuning->ref[4][1] };
+     assert(isp.tuning->ref[4][2] == 5000);
+     for (int i = 0; i < 24; i++) { here[i][0] = cam[i][0] * less[k][0]; here[i][1] = cam[i][1]; here[i][2] = cam[i][2] * less[k][1]; }
+     frame(&f, sensor_colours[s].sensor, here, 420);
+     isp.module[0] = at[0] * 0.978f * (float)less[k][0]; isp.module[1] = at[1] * 0.834f * (float)less[k][1]; assert(isp_own_tuning(&isp, sensor_colours[s].sensor));
+     isp.daylight = lights[l].daylight; isp_measure(&isp, &f, raw, &st); isp_awb(&isp, &st); isp.lsc.on = false; isp_general(&isp, 1);
+     const double known = off(&isp, &f, 420, &grey_known), light = isp_cct(&isp);
+     isp_init(&old); assert(isp_own_tuning(&old, sensor_colours[s].sensor)); old.daylight = lights[l].daylight; isp_measure(&old, &f, raw, &st); isp_awb(&old, &st); old.lsc.on = false; isp_general(&old, 1);
+     (void)off(&old, &f, 420, &grey_not);
+     printf("  a module of its own (%d): light found %d K; patches %d.%d off, greys %d.%d (its kind's: %d.%d)\n", k, (int)light, T(known), T(grey_known), T(grey_not));
+     assert(light / found > 0.96 && light / found < 1.04 && known < own + 2 && grey_known < 8); all_known += grey_known; all_not += grey_not;
+     /* what cannot be so is not believed */
+     isp.module[0] *= 2; assert(isp_own_tuning(&isp, sensor_colours[s].sensor) && isp.tuning->ref[4][0] == at[0] && isp.tuning->ref[4][1] == at[1]);
+    } }
  }
+ printf("greys of modules of their own: %d.%d off on average, as their kind %d.%d\n", T(all_known / 32), T(all_not / 32)); assert(all_not > 6 * all_known);
+ /* what is handed from lens to lens: seconds, not the last word; the other side of the phone's, or an old one, not at all */
+ { float had = 0; uint32_t whose = 0; for (int i = 0; i < 300; i++) { had = light_moved(had, whose, 33000, 8400, 1); whose = 1; } assert(had > 8399 && had < 8401);
+   for (int i = 0; i < 120; i++) had = light_moved(had, i ? 3 : 1, 33000, 6200, 3);
+   printf("after four seconds of another lens that says 6200 K, of 8400: %d K\n", (int)had); assert(had > 7200 && had < 7800);
+   assert(light_moved(had, 3, 33000, 3000, 2) == 3000 && light_moved(3000, 2, 33000, 6500, 1) == 6500 && light_moved(had, 3, LIGHT_KEEPS_US + 1, 3000, 1) == 3000 && light_moved(had, 4, 33000, 3000, 1) == 3000);
+   assert(light_moved(5000, 4, 33000, 4000, 4) > 4990); }
  /* a picture full of wood, of leaves, of a red wall, by daylight: never taken for lamplight or for a green light */
  static const uint8_t full[3][3] = { { 168, 118, 72 }, { 70, 120, 50 }, { 170, 50, 45 } };
  for (int k = 0; k < 3; k++) {
@@ -231,7 +257,10 @@ if __name__ == "__main__":
         for name, text in isp.FAKES.items():
             (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
             (tmp / "fake" / name).write_text(text)
-        (tmp / "t.c").write_text(TEST)
+        device = (ROOT / "userspace/camera27/camera_device.c").read_text(encoding="utf-8")
+        light = re.search(r"#define LIGHT_KEEPS_US.*?\n#define LIGHT_MOVES[^\n]*\n", device, re.S).group(0)
+        light += re.search(r"static float\nlight_moved\(.*?\n}\n", device, re.S).group(0)
+        (tmp / "t.c").write_text(TEST.replace("LIGHT_FROM_THE_DEVICE", light))
         subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(tmp / "fake"),
                         "-I", str(ROOT / "userspace/camera27"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
         subprocess.run([str(tmp / "t")], check=True)

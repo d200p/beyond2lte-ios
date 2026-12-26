@@ -47,11 +47,17 @@ static void photograph(unsigned first, const struct isp_merged *merged) {
  isp.merged = NULL;
  for (int y = 0; y < PH; y++) for (int x = PW; x < PW + 11; x++) assert(Y[y * (PW + 11) + x] == 0xEE);
 }
-static struct isp_merged *merge_of(unsigned frames, unsigned *first) {
+/* (one after the other, by eight at once, by one that comes late: the same bytes, whoever makes which rows) */
+static struct isp_merged *merge_with(unsigned frames, const struct hakios_camera_frame *dark, const uint8_t *dark_raw, unsigned *first) {
  const struct hakios_camera_frame *p[6]; const uint8_t *q[6];
  for (unsigned i = 0; i < 6; i++) { p[i] = &f[i]; q[i] = raw[i]; }
- return isp_merge(p, q, frames, NULL, NULL, one_by_one, first);
+ struct isp_merged *m = isp_merge(p, q, frames, dark, dark_raw, one_by_one, first);
+ for (int way = 0; m != NULL && way < 3; way++) { unsigned one; struct isp_merged *o = isp_merge(p, q, frames, dark, dark_raw, eight_at_once, &one);
+  assert(o != NULL && one == *first && o->mean == m->mean && o->noise == m->noise && o->per == m->per && o->reading == m->reading && o->moved == m->moved && o->times == m->times);
+  assert(!memcmp(o->mosaic, m->mosaic, sizeof(float) * W * H) && !memcmp(o->less, m->less, sizeof(float) * (size_t)m->tiles_w * m->tiles_h)); isp_merged_free(o); }
+ return m;
 }
+static struct isp_merged *merge_of(unsigned frames, unsigned *first) { return merge_with(frames, NULL, NULL, first); }
 /* the mean square error of brightness in a field without edges, and in the stripes, five sites wide */
 static void places(double e[2]) {
  static const int at[2][4] = { { 190, 90, 310, 240 }, { 20, 280, 210, 370 } }; static const double part[3] = { 0.299, 0.587, 0.114 };
@@ -65,7 +71,7 @@ static struct hakios_camera_frame fd; static uint8_t *rawd;
 static struct isp_merged *lit_merge(void) {
  const struct hakios_camera_frame *p[6]; const uint8_t *q[6]; unsigned first;
  for (unsigned i = 0; i < 6; i++) { p[i] = &f[i]; q[i] = raw[i]; }
- struct isp_merged *m = isp_merge(p, q, 6, &fd, rawd, one_by_one, &first); assert(m != NULL && first == 0); return m;
+ struct isp_merged *m = merge_with(6, &fd, rawd, &first); assert(m != NULL && first == 0); return m;
 }
 /* what the mosaic is off by, in hundredths of what is there: [0] above the sensor's white, [1] below; [2] the scene's part above */
 static void lit_errors(const struct isp_merged *m, double light, int from, int to, double e[3]) {
@@ -202,7 +208,11 @@ int main(void) {
 LIMITS = [(99, 100, 56), (106, 124, 20), (94, 100, 52), (91, 118, 29), (98, 128, 19), (95, 131, 18), (101, 102, 66), (91, 118, 29), (73, 121, 10)]
 # what the measure above has to notice: the header broken on purpose
 BROKEN = [
-    ("not laid over each other", "\tif (which == 0) {\n\t\treturn;\n\t}\n", "\tif (m->frames != 0) {\n\t\tmemset(places, 0, sizeof(*places) * (size_t)m->tiles_w * m->tiles_h);\n\t\treturn;\n\t}\n"),
+    ("not laid over each other", "= (struct merge_place){ (int16_t)bx, (int16_t)by };", "= (struct merge_place){ 0, 0 };"),
+    ("the finest places from the ones beside those above", "const struct merge_place p = above[from[k][1] * above_w + from[k][0]];", "const struct merge_place p = above[from[2 - k][1] < 0 || from[2 - k][1] >= above_h ? 0 : from[2 - k][1] * above_w];"),
+    ("a band of cells short of its last line", "y < merge_band(m, a, 0, band + 1); y++", "y < merge_band(m, a, 0, band + 1) - 1; y++"),
+    ("a row's lower half made twice", "merge_row(m, to, true, more);", "merge_row(m, to, true, true);"),
+    ("... or by nobody", "merge_row(m, to, true, more);", "merge_row(m, to, true, false);"),
     ("averaged whatever moves", "share = room * merge_one_over(far * far + room);", "share = far * 0 + (room > 0 ? 0.95f : 1);"),
     ("the noise as reckoned", "\tm.grain = merge_measured(&m);\n", "\t(void)merge_measured;\n\tm.grain = m.frame[0].grain;\n"),
     ("what is left not held against the noise", "merge_line real = merge_real(merge_load(over[j]), (across + (float)j) / 14);", "merge_line real = across * 0 + 1;"),

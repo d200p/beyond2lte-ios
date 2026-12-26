@@ -1046,7 +1046,6 @@ struct render_job {
 	const uint8_t *raw;
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
-	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
 };
 
 static void
@@ -1166,10 +1165,6 @@ render_piece(void *context, size_t i)
 	if (j->format == PF_BGRA) {
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
-	} else if (j->still) {
-		isp_render_still_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
-		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
-		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end, j->format == PF_420V);
 	} else {
 		isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
 		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
@@ -1393,8 +1388,9 @@ picture_begin(struct output *out, struct made *m)
 static void
 picture_photograph(const struct made *m, struct isp *isp, uint8_t *const *frame, unsigned n, const uint8_t *dark, isp_apply *run)
 {
-	struct render_job job = { .isp = isp, .pb = m->draw, .format = m->format, .width = m->width, .height = m->height, .still = m->format != PF_BGRA };
-	struct isp_merged *merged = merged_frames(frame, job.still ? n : 1, dark, run, &job.f, &job.raw);
+	struct render_job job = { .isp = isp, .pb = m->draw, .format = m->format, .width = m->width, .height = m->height, .pieces = 12 };
+	const bool still = m->format != PF_BGRA;
+	struct isp_merged *merged = merged_frames(frame, still ? n : 1, dark, run, &job.f, &job.raw);
 	const uint64_t from = camera_now_us();
 
 	if (merged != NULL) {
@@ -1407,13 +1403,19 @@ picture_photograph(const struct made *m, struct isp *isp, uint8_t *const *frame,
 			say("the photograph's white is %.1f times the sensor's", range);
 		}
 	}
-	/* (each makes some of the sensor around its piece too, and needs the memory for both: camera_still.h) */
-	job.pieces = job.f->height > 2000 ? 32 : 12;
-	run(job.pieces, &job, render_piece);
+	if (still) {
+		isp_render_still(isp, job.f, job.raw, CVPixelBufferGetBaseAddressOfPlane(m->draw, 0), CVPixelBufferGetBytesPerRowOfPlane(m->draw, 0),
+		    CVPixelBufferGetBaseAddressOfPlane(m->draw, 1), CVPixelBufferGetBytesPerRowOfPlane(m->draw, 1), m->width, m->height,
+		    m->format == PF_420V, run);
+	} else {
+		run(job.pieces, &job, render_piece);
+	}
 	isp->merged = NULL;
 	isp_merged_free(merged);
-	say("a photograph of %ux%u made of a sensor's %ux%u in %.0f ms", m->width, m->height, job.f->width, job.f->height,
-	    (double)(camera_now_us() - from) / 1000);
+	/* (what a photograph's colours and its sharpness hang on, beside it) */
+	say("a photograph of %ux%u made of a sensor's %ux%u in %.0f ms; camera %u, white by %.0f K (red %.2f, blue %.2f), the lens at %d (%u far, %u near)",
+	    m->width, m->height, job.f->width, job.f->height, (double)(camera_now_us() - from) / 1000, job.f->sensor, (double)isp_cct(isp), (double)isp->wb[0],
+	    (double)isp->wb[2], job.f->focus == HAKIOS_CAMERA_NO_FOCUS ? -1 : (int)job.f->focus, job.f->focus_far, job.f->focus_near);
 }
 
 /* drawn: the buffer is let go of, and says what it is */
@@ -1541,7 +1543,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		picture_photograph(&m, &made, frame, n, s->past.dark, hakios_camera_at_once);
 	} else {
 		/* (16 pieces: each works out some rows around its own as well, and with 32 of them that was a quarter of the work) */
-		struct render_job job = { isp, f, raw, m.draw, m.format, m.width, m.height, 16, false };
+		struct render_job job = { isp, f, raw, m.draw, m.format, m.width, m.height, 16 };
 
 		hakios_camera_at_once(job.pieces, &job, render_piece);
 	}
@@ -1710,7 +1712,8 @@ load_tuning(struct isp *isp, uint32_t sensor)
 		    isp->tuning->ccm.lights, isp->tuning->lsc.lights);
 	} else {
 		if (isp_own_tuning(isp, sensor)) {
-			say("sensor %u: its own colours, as Samsung publishes them", sensor);
+			say("sensor %u: its own colours, as Samsung publishes them; of its module's white red is %.3f of green, blue %.3f (0: not known)", sensor,
+			    (double)isp->module[0], (double)isp->module[1]);
 		} else {
 			say("no colour tuning for sensor %u: what is typical of a phone's instead", sensor);
 		}
@@ -2014,6 +2017,11 @@ pictures_of(void *context)
 #define LIGHT_KEEPS_US  30000000ull     /* so long is what a lens saw worth something */
 #define LIGHT_FRONT     2u              /* (camera_sensors.h) */
 #define LIGHT_SETTLES   10              /* frames of a lens before what it says is anybody else's */
+/*
+ * What is handed on is not the last word of the last lens, but what they have all said (round 158): each frame moves it by so much. The
+ * ultra-wide went from 9300 K to 6200 in a few seconds, of a street that the wide camera had at 8400, and the telephoto after it took that.
+ */
+#define LIGHT_MOVES     (1 / 240.0f)
 static struct {
 	pthread_mutex_t lock;
 	uint32_t        sensor;
@@ -2045,6 +2053,17 @@ light_from(struct isp *isp, uint32_t sensor, bool changed)      /* changed: the 
 	say("the light another lens has just seen: about %.0f K, camera %u after camera %u", (double)cct, sensor, whose);
 }
 
+/* what is known of the light after one more frame: in reciprocals, by which the eye goes. After half a minute, or from the other side of the phone, as if nothing had been */
+static float
+light_moved(float had, uint32_t whose, uint64_t age, float says, uint32_t sensor)
+{
+	if (had <= 0 || age > LIGHT_KEEPS_US || (whose == LIGHT_FRONT) != (sensor == LIGHT_FRONT) ||
+	    (whose == HAKIOS_CAMERA_SENSOR_TELE && sensor != whose)) {
+		return says;
+	}
+	return 1 / (1 / had + (1 / says - 1 / had) * LIGHT_MOVES);
+}
+
 static void
 light_for(const struct isp *isp, uint32_t sensor, const struct isp_stats *st, unsigned frames)
 {
@@ -2056,8 +2075,8 @@ light_for(const struct isp *isp, uint32_t sensor, const struct isp_stats *st, un
 	pthread_mutex_lock(&light_seen.lock);
 	if (sensor != HAKIOS_CAMERA_SENSOR_TELE || light_seen.sensor == sensor || light_seen.cct <= 0 ||
 	    camera_now_us() - light_seen.at > LIGHT_KEEPS_US) {
+		light_seen.cct = light_moved(light_seen.cct, light_seen.sensor, camera_now_us() - light_seen.at, cct, sensor);
 		light_seen.sensor = sensor;
-		light_seen.cct = cct;
 		light_seen.at = camera_now_us();
 	}
 	pthread_mutex_unlock(&light_seen.lock);
@@ -2252,6 +2271,8 @@ worker(void *context)
 			const bool zoomed = tuned_for != ~0u;
 
 			tuned_for = f->sensor;
+			isp.module[0] = (float)f->module_red / 4096;
+			isp.module[1] = (float)f->module_blue / 4096;
 			load_tuning(&isp, f->sensor);   /* (before the white balance: it is the sensor's) */
 			isp.light = 0;
 			light_frames = 0;

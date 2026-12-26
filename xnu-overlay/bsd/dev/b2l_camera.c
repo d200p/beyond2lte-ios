@@ -193,8 +193,9 @@ struct frame_header {
 	uint32_t aperture;              /* tenths: 15, 24; 0xffff while it moves (reserved[1]: 0 from another kernel, and where there is one alone) */
 	uint32_t focus_far, focus_near; /* the lens's places for what is far and what is nearest (0: not known) */
 	uint32_t whole;                 /* 2: it is of every pixel; 1: the sensor could be asked for that; 0: it could not */
+	uint32_t module_red, module_blue;       /* what this module gives for its maker's white, in 1/4096ths of green (0: not known) */
 };
-_Static_assert(sizeof(struct frame_header) == 120, "hakios.camera.h's frame");
+_Static_assert(sizeof(struct frame_header) == 128, "hakios.camera.h's frame");
 
 /* Filled by the script; volatile, because a compiler sees only zeros here. */
 __attribute__((used, aligned(16)))
@@ -1186,6 +1187,36 @@ lens_measured(void)
 	cam.places = known[cam.which];
 }
 
+/*
+ * ... and of how the module sees white (round 158): likewise. By hand, and before the sensor's bus goes over to its controller: the
+ * ultra-wide's memory is on that one, and is no faster than the lens motors.
+ */
+static struct b2l_cam_white white_known[B2L_CAM_COUNT];
+
+static void
+white_measured(void)
+{
+	static uint8_t tries[B2L_CAM_COUNT];
+	const struct b2l_cam_sensor *s = cam.s;
+	struct wires bus = { pins[1], { s->white_bank, s->white_bank }, { s->white_scl, s->white_sda }, LENS_BUS_NS, false };
+	const uint8_t out[2] = { (uint8_t)(s->white_rom >> 8), (uint8_t)s->white_rom };
+	uint8_t rom[B2L_CAM_WHITE_BYTES];
+
+	if (s->white_address == 0 || white_known[cam.which].red != 0 || tries[cam.which] >= 3) {
+		return;
+	}
+	tries[cam.which]++;
+	bzero(rom, sizeof(rom));
+
+	const int answer = bus_message(&bus, s->white_address, out, 2, rom, sizeof(rom));
+
+	if (answer == BUS_OK) {
+		white_known[cam.which] = b2l_cam_white_measured(rom);
+	}
+	say("%s: white, as its maker measured this module: %s; red %u, blue %u of 4096%s\n", s->name, bus_said(answer), white_known[cam.which].red,
+	    white_known[cam.which].blue, white_known[cam.which].red == 0 ? " (not known: as the sensor's kind)" : "");
+}
+
 static void
 lens_up(void)
 {
@@ -1758,6 +1789,7 @@ sensor_up(void)
 		}
 	}
 	iris_up();
+	white_measured();
 	cam.bus = (struct wires){ pins[s->bus_block], { s->bus_bank, s->bus_bank }, { s->scl, s->sda }, SENSOR_BUS_NS, false };
 	(void)hard_bus(true);
 	answer = sensor_get(0x0000, id, 2);
@@ -2511,6 +2543,8 @@ frame_give(struct uio *uio, uint32_t slot)
 	h.focus_far = cam.lens ? cam.places.far * 2u : 0;
 	h.focus_near = cam.lens ? cam.places.near * 2u : 0;
 	h.lenses = lenses_now();
+	h.module_red = white_known[cam.which].red;
+	h.module_blue = white_known[cam.which].blue;
 	h.whole = cam.whole ? 2 : (wholes & 1u << cam.which) != 0 && !whole_bad[cam.which] ? 1 : 0;
 	h.aperture = b2l_cam_iris_of(&cam.iris, s, &e, cam.sure || cam.ended_at < one ? cam.ended_at : cam.ended_at - one);
 	error = uiomove((const char *)&h, (int)sizeof(h), uio);

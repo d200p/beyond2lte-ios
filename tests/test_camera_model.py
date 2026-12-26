@@ -226,6 +226,15 @@ static void memory(void)
 	bad_at = 2; assert(!b2l_cam_dma_map(map, false, frame, table_at, ring_at, &base) && !b2l_cam_dma_map(map, true, larger, table_at, ring_at, &base)); bad_at = 0;
 	for (unsigned w = 0; w < 2; w++) assert(!b2l_cam_dma_map(map, w, B2L_CAM_DMA_PLACE(w), table_at, ring_at, &base) && !b2l_cam_dma_map(map, w, 0, table_at, ring_at, &base));
 	base += 4096; assert(!b2l_cam_dma_map(map, false, frame, table_at, ring_at, &base)); base = 0; assert(!b2l_cam_dma_map(map, false, frame, table_at, ring_at, &base));
+	/* how a module sees white: this phone's telephoto; an empty memory, a wrong place, two greens far apart: nothing */
+	{
+		static const uint8_t tele[8] = { 0x64, 1, 5, 3, 9, 3, 0x7e, 1 }, greens[8] = { 0x64, 1, 5, 3, 0, 2, 0x7e, 1 }, red[8] = { 0xff, 3, 0, 1, 0, 1, 0, 1 };
+		uint8_t none[8]; struct b2l_cam_white w = b2l_cam_white_measured(tele);
+		assert(w.red == 356 * 8192 / (773 + 777) && w.blue == 382 * 8192 / (773 + 777));
+		memset(none, 0xff, 8); assert(b2l_cam_white_measured(none).red == 0); memset(none, 0, 8); assert(b2l_cam_white_measured(none).red == 0);
+		assert(b2l_cam_white_measured(greens).red == 0 && b2l_cam_white_measured(greens).blue == 0 && b2l_cam_white_measured(red).red == 0);
+		for (int i = 0; i < B2L_CAM_COUNT; i++) { const struct b2l_cam_sensor *s = &b2l_cam_sensors[i]; assert(s->id == 0 || (s->white_rom != 0 && (s->white_address | 1) == 0x51 && (s->lens_rom == 0 || (s->white_rom > s->lens_rom && s->white_address == B2L_CAM_ROM_ADDRESS)))); }
+	}
 	/* the slot: whatever the pointer counts from, right from the first frame on */
 	for (uint32_t from = 0; from < 4; from++) {
 		uint32_t offset = 0;

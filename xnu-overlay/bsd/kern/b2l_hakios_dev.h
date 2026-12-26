@@ -162,7 +162,7 @@ struct b2l_cam_frame {
 	uint32_t header_bytes, width, height, stride, format, bayer, black;
 	uint64_t sequence, time;
 	uint32_t exposure_lines, line_ns, gain, gain_unity, gain_max, frame_lines, frame_lines_min, frame_lines_max, margin;
-	uint32_t sensor, focus, reserved[5];
+	uint32_t sensor, focus, reserved[7];
 };
 static uint64_t b2l_cam_seq, b2l_cam_last;
 static uint32_t b2l_cam_sensor = 1;

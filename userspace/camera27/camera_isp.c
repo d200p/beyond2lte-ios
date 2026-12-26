@@ -2415,6 +2415,20 @@ isp_own_tuning(struct isp *isp, uint32_t sensor)
 		t->ref[i][1] = c[2] / c[1];
 		t->ref[i][2] = light[i][0];
 	}
+	/*
+	 * No two modules are alike, and their makers write down what each gives for one lamp (round 158). This phone's telephoto gives a
+	 * seventh less red and a tenth less blue than what is published of its sensor, its ultra-wide a sixth less blue: beside the wide camera's, the one's
+	 * photographs were teal, the other's a little yellow. What that lamp is over daylight of 5000 K is known from the wide
+	 * camera, whose photographs are right: 0.978 in red, 0.834 in blue.
+	 */
+	const float red = isp->module[0] / (t->ref[4][0] * 0.978f), blue = isp->module[1] / (t->ref[4][1] * 0.834f);
+
+	if (red > 0.75f && red < 1.33f && blue > 0.75f && blue < 1.33f) {
+		for (uint32_t i = 0; i < t->refs; i++) {
+			t->ref[i][0] *= red;
+			t->ref[i][1] *= blue;
+		}
+	}
 	for (int k = 0; k < 2; k++) {
 		for (int c = 0; c < 3; c++) {
 			float *m = &t->to_srgb[k][3 * c], sum = 0;

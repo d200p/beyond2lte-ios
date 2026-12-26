@@ -132,7 +132,7 @@ struct sensor {
 static struct sensor sensors[B2L_CAM_COUNT];
 static struct b2l_cam_sensor whole_of[B2L_CAM_COUNT];   /* each as it is with every pixel read: which of the two it is, its registers say */
 static uint8_t lens_regs[3][256];
-static unsigned lens_moves, lens_jumps, hard_messages, rom_reads, rom_bytes[2];
+static unsigned lens_moves, lens_jumps, hard_messages, rom_reads, rom_bytes[2], white_bytes[4];
 struct device {
 	uint8_t address; int kind, n;           /* kind 0: a sensor, 1: a lens motor (0 wide, 1 front, 2 telephoto), 2: the S2MPB03, 3: the iris's processor */
 };
@@ -146,11 +146,11 @@ struct bus {
 static struct bus buses[] = {
 	{ .scl_bank = CMGP + 0xc0, .sda_bank = CMGP + 0xe0, .scl = 0, .sda = 0, .pullup = -1, .d = { { 0x56, 2, 0 } }, .devices = 1 },
 	{ .scl_bank = PERIC1 + 0x60, .sda_bank = PERIC1 + 0x60, .scl = 0, .sda = 1, .pullup = B2L_CAM_RAIL_IO, .d = { { 0x10, 0, B2L_CAM_WIDE } }, .devices = 1 },
-	{ .scl_bank = PERIC1 + 0x60, .sda_bank = PERIC1 + 0x60, .scl = 2, .sda = 3, .pullup = B2L_CAM_RAIL_ULTRA_IO, .d = { { 0x2d, 0, B2L_CAM_ULTRA } }, .devices = 1 },
+	{ .scl_bank = PERIC1 + 0x60, .sda_bank = PERIC1 + 0x60, .scl = 2, .sda = 3, .pullup = B2L_CAM_RAIL_ULTRA_IO, .d = { { 0x2d, 0, B2L_CAM_ULTRA }, { 0x51, 4, 1 } }, .devices = 2 },
 	{ .scl_bank = PERIC1 + 0x60, .sda_bank = PERIC1 + 0x60, .scl = 4, .sda = 5, .pullup = B2L_CAM_RAIL_FRONT_IO, .d = { { 0x10, 0, B2L_CAM_FRONT } }, .devices = 1 },
 	{ .scl_bank = PERIC1 + 0x60, .sda_bank = PERIC1 + 0x60, .scl = 6, .sda = 7, .pullup = B2L_CAM_RAIL_IO, .d = { { 0x0c, 1, 0 }, { 0x0f, 1, 2 }, { 0x50, 4, 0 } }, .devices = 3 },
 	{ .scl_bank = PERIC1 + 0x00, .sda_bank = PERIC1 + 0x00, .scl = 6, .sda = 7, .pullup = B2L_CAM_RAIL_IO, .d = { { 0x2d, 0, B2L_CAM_TELE } }, .devices = 1 },
-	{ .scl_bank = PERIC1 + 0x20, .sda_bank = PERIC1 + 0x20, .scl = 2, .sda = 3, .pullup = B2L_CAM_RAIL_FRONT_IO, .d = { { 0x0c, 1, 1 } }, .devices = 1 },
+	{ .scl_bank = PERIC1 + 0x20, .sda_bank = PERIC1 + 0x20, .scl = 2, .sda = 3, .pullup = B2L_CAM_RAIL_FRONT_IO, .d = { { 0x0c, 1, 1 }, { 0x51, 4, 2 } }, .devices = 2 },
 	{ .scl_bank = PERIC1 + 0xe0, .sda_bank = PERIC1 + 0xe0, .scl = 4, .sda = 5, .pullup = B2L_CAM_RAIL_IRIS_CORE, .d = { { 0x51, 3, 0 } }, .devices = 1 },
 };
 /* the processor that moves the iris: 20 ms after its reset it answers and is ready; told to go it is busy for 15 */
@@ -209,7 +209,14 @@ static uint8_t device_reads(struct bus *b)
 	if (d->kind == 4) {
 		/* the module's memory: two bytes of address, then as many as are read; the rest of it is nobody's business */
 		static const uint32_t written[2][4] = { { 194, 229, 0xffffffff, 391 }, { 280, 343, 0xffffffff, 0xffffffff } };
-		const uint32_t at = (uint32_t)(b->first[0] << 8 | b->first[1]) + rom_reads++; const unsigned tele = at >= 0xae34, i = at - (tele ? 0xae34 : 0x7424);
+		static const struct { uint32_t from; int n; uint16_t level[4]; } white[4] = { { 0x7474, 0, { 380, 794, 796, 457 } }, { 0x1a4c, 2, { 375, 776, 771, 468 } }, { 0x2224, 1, { 378, 778, 777, 375 } }, { 0xae84, 0, { 356, 773, 777, 382 } } };
+		const uint32_t at = (uint32_t)(b->first[0] << 8 | b->first[1]) + rom_reads++;
+		for (unsigned k = 0; k < 4; k++) if (at - white[k].from < 8 && white[k].n == d->n) {
+			CHECK(++white_bytes[k] <= (SCENE("bad-rom") ? 24 : 8), "the module's white read again");
+			return SCENE("bad-rom") ? 0xff : (uint8_t)(white[k].level[(at - white[k].from) / 2] >> (8 * (at - white[k].from & 1)));
+		}
+		CHECK(d->n == 0, "the module's memory read at %x", at);
+		const unsigned tele = at >= 0xae34, i = at - (tele ? 0xae34 : 0x7424);
 		CHECK(i < 16, "the module's memory read at %x", at); CHECK(++rom_bytes[tele] <= (SCENE("bad-rom") ? 48 : 16), "the module's memory read again");
 		return SCENE("bad-rom") ? 0xff : (uint8_t)(written[tele][i / 4] >> (8 * (i % 4)));
 	}
@@ -635,7 +642,7 @@ static void calls_run(void) { for (unsigned i = 0; i < ncalls; i++) while (call_
 static void idle(uint64_t ms) { for (uint64_t i = 0; i < ms; i += 10) { passes(10000000); calls_run(); } }
 static ptrdiff_t moved_most; static uint64_t slow;       /* nanoseconds more, for one piece of a copy */
 static user_ssize_t uio_resid(const struct uio *u) { return u->left; }
-static int uiomove(const char *p, int n, struct uio *u) { if (u->fails) return EFAULT; CHECK(n >= 0 && n <= u->left, "too much"); memcpy(u->to, p, (size_t)n); u->to += n; u->left -= n; if (n > moved_most) moved_most = n; passes((uint64_t)n / 8 + (n > 120 ? slow : 0)); if (n > 120) slow = 0; return 0; }
+static int uiomove(const char *p, int n, struct uio *u) { if (u->fails) return EFAULT; CHECK(n >= 0 && n <= u->left, "too much"); memcpy(u->to, p, (size_t)n); u->to += n; u->left -= n; if (n > moved_most) moved_most = n; passes((uint64_t)n / 8 + (n > 128 ? slow : 0)); if (n > 128) slow = 0; return 0; }
 static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t bytes) { CHECK((pa & 0xfff) == 0 && bytes <= 0x9000, "a map of %llx", (unsigned long long)pa); return pa; }
 static const char *args[8]; static uint32_t arg_values[8]; static unsigned nargs;
 int PE_parse_boot_argn(const char *name, void *value, int size) { CHECK(size == 4, "an argument's size"); for (unsigned i = 0; i < nargs; i++) if (!strcmp(args[i], name)) { memcpy(value, &arg_values[i], 4); return 1; } return 0; }
@@ -753,7 +760,7 @@ static void as_before(const char *when)
 }
 
 /* ---- the reader ---- */
-static uint8_t picture[120 + 5760 * 3456]; static struct frame_header head; static uint32_t frame_seen, said_late; static bool steady;
+static uint8_t picture[128 + 5760 * 3456]; static struct frame_header head; static uint32_t frame_seen, said_late; static bool steady;
 static uint64_t time_seen;
 static int look(size_t bytes)
 {
@@ -761,20 +768,20 @@ static int look(size_t bytes)
 	int e = b2l_camera_read(&u); calls_run();
 	if (e == EAGAIN && u.left != (long long)bytes) e = 0;   /* read(), as bsd/kern/sys_generic.c has it: some bytes have gone, so it is no error */
 	CHECK(now - from < 4 * NSEC_PER_SEC, "a read of %llu ms", (unsigned long long)((now - from) / 1000000)); CHECK(!held, "the lock is kept");
-	if (e == 0 && bytes >= 120) memcpy(&head, picture, sizeof head);
+	if (e == 0 && bytes >= 128) memcpy(&head, picture, sizeof head);
 	return e;
 }
-static uint32_t px(uint32_t x, uint32_t y) { const uint8_t *g = picture + 120 + (size_t)y * head.stride + x / 4 * 5; return (uint32_t)g[x % 4] << 2 | (g[4] >> (2 * (x % 4)) & 3); }
+static uint32_t px(uint32_t x, uint32_t y) { const uint8_t *g = picture + 128 + (size_t)y * head.stride + x / 4 * 5; return (uint32_t)g[x % 4] << 2 | (g[4] >> (2 * (x % 4)) & 3); }
 static bool all_can = true;     /* the header says so of the viewfinder's frames */
 /* a whole frame, and the frame is the newest there is, and it says the exposure it had */
 static bool all;                /* every pixel asked for */
 static void whole_frame(uint32_t sensor, uint32_t given_as)
 {
-	const struct b2l_cam_sensor *s = all ? &whole_of[sensor] : &b2l_cam_sensors[sensor]; const size_t bytes = 120 + (size_t)s->width / 4 * 5 * s->height;
+	const struct b2l_cam_sensor *s = all ? &whole_of[sensor] : &b2l_cam_sensors[sensor]; const size_t bytes = 128 + (size_t)s->width / 4 * 5 * s->height;
 	const uint32_t before = last_whole;
 	const int e = look(bytes); uint32_t n = 0;
 	CHECK(e == 0, "a frame: error %d", e); if (e) return;
-	CHECK(!memcmp(head.magic, "RWFRAME1", 8) && head.header_bytes == 120 && head.width == s->width && head.height == s->height && head.stride == s->width / 4u * 5 && head.format == 1 &&
+	CHECK(!memcmp(head.magic, "RWFRAME1", 8) && head.header_bytes == 128 && head.width == s->width && head.height == s->height && head.stride == s->width / 4u * 5 && head.format == 1 &&
 	    head.bayer == 1 && head.black == (SCENE("black") ? 80 : 64) && head.frame_lines_max == b2l_cam_frame_most(s) && head.sensor == given_as && head.line_ns == s->line_ns && head.margin == s->margin && head.frame_lines_min == s->frame_lines && head.whole == (all ? 2 : all_can ? 1 : 0), "the frame's header (every pixel: %u)", head.whole);
 	for (uint32_t k = before > 8 ? before - 8 : 1; k <= last_whole + 1 && !n; k++) if (px(0, 0) == value_of(k, 0) && px(1, 3) == value_of(k, 3 * s->width + 1)) n = k;
 	CHECK(n != 0 && n + 1 >= last_whole && n > frame_seen, "the frame given is %u, the newest %u, the one before %u", n, last_whole, frame_seen);
@@ -864,7 +871,7 @@ int main(int argc, char **argv)
 	for (no_path = 1; no_path < 3; no_path++) CHECK(b2l_camera_open(NULL) == EPERM && vnodes_held == 0, "nobody knows who, and it has the camera"); no_path = 0;
 	{
 		unsigned answers = 0;
-		while (now < 47900ull * NSEC_PER_MSEC) { CHECK(look(120) == EAGAIN, "a frame while iOS starts"); answers++; }
+		while (now < 47900ull * NSEC_PER_MSEC) { CHECK(look(128) == EAGAIN, "a frame while iOS starts"); answers++; }
 		CHECK(answers < 600, "%u answers: the reader does not sleep", answers); passes(200 * NSEC_PER_MSEC);
 	}
 	CHECK(nblocks == 0 && nhistory == 0 && behind_the_domain == 0, "something was touched while iOS starts");
@@ -872,7 +879,7 @@ int main(int argc, char **argv)
 
 	if (SCENE("whole") || SCENE("no-rom") || SCENE("bad-rom") || SCENE("domain-off") || SCENE("domain-stays") || SCENE("domain-stuck") || SCENE("left-on") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("other-slot") || SCENE("no-lens") || SCENE("slack") || SCENE("base-on") ||
 	    SCENE("by-hand") || SCENE("hard-tried") || SCENE("hard-gone") || SCENE("hard-mute") || SCENE("iris-gone") || SCENE("iris-off") || SCENE("iris-stuck")) {
-		CHECK(look(120) == 0 && head.width == 2016 && head.lenses == 0x1e, "the first header (lenses %x)", head.lenses);
+		CHECK(look(128) == 0 && head.width == 2016 && head.lenses == 0x1e, "the first header (lenses %x)", head.lenses);
 		CHECK(sysctl_b2l_camera_lenses() == 0x1e, "the lenses told: %x", sysctl_b2l_camera_lenses());
 		sensor_right(B2L_CAM_WIDE);
 		/* round 149: its bus controller's work, or by hand where there is none, and it is said which */
@@ -883,6 +890,7 @@ int main(int argc, char **argv)
 		for (unsigned i = 0; i < 12; i++) whole_frame(B2L_CAM_WIDE, B2L_CAM_WIDE);
 		const bool rom = !SCENE("no-lens") && !SCENE("no-rom") && !SCENE("bad-rom");
 		CHECK(head.focus == (SCENE("no-lens") ? 0xffffffffu : rom ? 338 : 240) && head.focus_far == (rom ? 388 : 0) && head.focus_near == (rom ? 782 : 0), "the lens at %u, %u to %u", head.focus, head.focus_far, head.focus_near);
+		{ const bool white = !SCENE("no-rom") && !SCENE("bad-rom"); CHECK(head.module_red == (white ? 380 * 8192 / 1590 : 0) && head.module_blue == (white ? 457 * 8192 / 1590 : 0), "the module's white %u, %u", head.module_red, head.module_blue); }
 		if (SCENE("no-lens")) { CHECK(b2l_camera_command(4, 300, 0, 0) == ENXIO, "a lens that is not there moves"); }
 		/* the exposure: into the frame it changes, not before; held to what the sensor can do */
 		CHECK(b2l_camera_command(1, 5000, 64, 0) == 0, "the exposure");
@@ -926,7 +934,7 @@ int main(int argc, char **argv)
 		CHECK(SCENE("base-on") ? base_writes == 0 && said("BUCK1 as found d8 90: on\n") : SCENE("left-on") || (base_writes == 3 && said("BUCK1 as found 58 40: on now") && said("the buck-boost as found 58 2a: on now")), "%u writes to what is always on", base_writes);
 		/* a slow reader: the newest frame each time, never one that is being written */
 		if (!SCENE("whole")) for (unsigned i = 0; i < 6; i++) { idle(70 + 13 * i); whole_frame(1, 1); }
-		{ struct uio u = { (char *)picture, 120 + 2520 * 10 + 7, 0 }; CHECK(b2l_camera_read(&u) == 0 && u.left == 0, "a short buffer"); }
+		{ struct uio u = { (char *)picture, 128 + 2520 * 10 + 7, 0 }; CHECK(b2l_camera_read(&u) == 0 && u.left == 0, "a short buffer"); }
 		{ struct uio u = { (char *)picture, 1000, 1 }; CHECK(b2l_camera_read(&u) == EFAULT && !held, "a bad buffer"); }
 		const unsigned jumps = lens_jumps, moves = lens_moves;
 		b2l_camera_close(); as_before("closed");
@@ -936,76 +944,78 @@ int main(int argc, char **argv)
 		CHECK(monitor_calls == (SCENE("domain-off") || SCENE("domain-stays") ? 2u : SCENE("domain-stuck") ? 3u : 0u), "the monitor's calls: %u", monitor_calls);
 		CHECK(said("as this boot finds them (a bit each): on 0, ") == !SCENE("left-on"), "the supplies are not told as found");
 		/* again: the exposure where it was, and no new mark */
-		CHECK(look(120) == 0 && head.exposure_lines == 8000 && head.gain == 100, "the second time: %u lines, gain %u", head.exposure_lines, head.gain);
+		CHECK(look(128) == 0 && head.exposure_lines == 8000 && head.gain == 100, "the second time: %u lines, gain %u", head.exposure_lines, head.gain);
 		CHECK(SCENE("iris-gone") || SCENE("iris-off") || (iris.at == (SCENE("iris-stuck") ? 2 : 1) && cam.iris.now == (SCENE("iris-stuck") ? 0u : 24u)), "the iris not where it was left");
 		frame_seen = 0; whole_frame(1, 1);
 		idle(9000); as_before("nobody reads"); CHECK(said("nobody reads it") && nhistory == 8, "it stays on with nobody there");
-		CHECK(look(120) == 0, "it does not come back"); b2l_camera_close(); as_before("closed again");
+		CHECK(look(128) == 0, "it does not come back"); b2l_camera_close(); as_before("closed again");
 	} else if (SCENE("front") || SCENE("tele") || SCENE("ultra")) {
 		const uint32_t which = SCENE("front") ? B2L_CAM_FRONT : SCENE("tele") ? B2L_CAM_TELE : B2L_CAM_ULTRA, as = SCENE("ultra") ? B2L_CAM_WIDE : which;
 		CHECK(b2l_camera_command(3, as, 0, 0) == 0 && behind_the_domain == 0, "the sensor's choice");
-		CHECK(look(120) == 0 && head.sensor == as && head.width == b2l_cam_sensors[which].width, "camera %u's first header", which); sensor_right(which); frame_seen = 0;
+		CHECK(look(128) == 0 && head.sensor == as && head.width == b2l_cam_sensors[which].width, "camera %u's first header", which); sensor_right(which); frame_seen = 0;
 		for (unsigned i = 0; i < 8; i++) whole_frame(which, as);
 		CHECK(b2l_camera_command(1, 700, 3000, 0) == 0, "its exposure"); for (unsigned i = 0; i < 6; i++) whole_frame(which, as);
 		CHECK(head.exposure_lines == 700 && head.gain == (SCENE("front") ? 0x7c0 : 0x200) && head.gain_max == head.gain, "its most gain %u", head.gain);
 		/* the longest it is said to take, and it is still a camera: also when it begins with that */
 		CHECK(b2l_camera_command(1, 0xffff, 32, 0xffff) == 0, "its longest exposure"); for (unsigned i = 0; i < 5; i++) whole_frame(which, as);
 		CHECK(head.frame_lines == head.frame_lines_max && head.exposure_lines == head.frame_lines_max - head.margin, "%u lines of %u, at most %u", head.exposure_lines, head.frame_lines, head.frame_lines_max);
-		b2l_camera_close(); as_before("closed with a long exposure"); CHECK(b2l_camera_command(3, as, 0, 0) == 0 && look(120) == 0, "again"); frame_seen = 0; whole_frame(which, as);
+		b2l_camera_close(); as_before("closed with a long exposure"); CHECK(b2l_camera_command(3, as, 0, 0) == 0 && look(128) == 0, "again"); frame_seen = 0; whole_frame(which, as);
 		CHECK(head.frame_lines == head.frame_lines_max, "it begins with %u lines", head.frame_lines);
 		CHECK((head.focus != 0xffffffffu) == !SCENE("ultra"), "its lens");
+		{ static const uint32_t white[3][3] = { { 375, 776 + 771, 468 }, { 356, 773 + 777, 382 }, { 378, 778 + 777, 375 } }; const uint32_t *w = white[SCENE("front") ? 0 : SCENE("tele") ? 1 : 2];
+		  CHECK(head.module_red == w[0] * 8192 / w[1] && head.module_blue == w[2] * 8192 / w[1], "its module's white %u, %u", head.module_red, head.module_blue); }
 		if (SCENE("tele")) CHECK(head.focus == 510 && head.focus_far == 560 && head.focus_near == 812, "its lens at %u, %u to %u", head.focus, head.focus_far, head.focus_near);
 		CHECK(!SCENE("ultra") || (head.lenses == 0x1e), "the lenses %x", head.lenses);
 		b2l_camera_close(); as_before("closed");
 	} else if (SCENE("switch")) {
 		for (unsigned round = 0; round < 3; round++) for (unsigned k = 0; k < 4; k++) {
 			static const uint32_t order[4] = { B2L_CAM_WIDE, B2L_CAM_TELE, B2L_CAM_ULTRA, B2L_CAM_FRONT }; unsigned on = 0;
-			CHECK(b2l_camera_command(3, order[k], ~0u, 0) == 0 && look(120) == 0 && head.sensor == order[k], "to camera %u", order[k]); frame_seen = 0; whole_frame(order[k], order[k]);
+			CHECK(b2l_camera_command(3, order[k], ~0u, 0) == 0 && look(128) == 0 && head.sensor == order[k], "to camera %u", order[k]); frame_seen = 0; whole_frame(order[k], order[k]);
 			for (unsigned i = 1; i < B2L_CAM_COUNT; i++) on += sensor_alive(&sensors[i]);
 			CHECK(on == 1, "%u cameras on", on);
 		}
-		CHECK(b2l_camera_command(3, 9, 0, 0) == 0 && look(120) == EIO && b2l_camera_command(3, 0, 0, 0) == 0 && look(120) == EIO, "a camera there is not");
+		CHECK(b2l_camera_command(3, 9, 0, 0) == 0 && look(128) == EIO && b2l_camera_command(3, 0, 0, 0) == 0 && look(128) == EIO, "a camera there is not");
 		b2l_camera_close(); as_before("closed"); CHECK(live == 1, "memory: %u pieces", live);
-		CHECK(look(120) == 0 && head.sensor == B2L_CAM_WIDE, "the next program does not begin with the wide camera"); b2l_camera_close();
+		CHECK(look(128) == 0 && head.sensor == B2L_CAM_WIDE, "the next program does not begin with the wide camera"); b2l_camera_close();
 	} else if (SCENE("absent") || SCENE("wrong-id") || SCENE("held") || SCENE("rail-other") || SCENE("rail-fails") || SCENE("sysmmu-refuses") || SCENE("no-frames") || SCENE("domain-dead") || SCENE("monitor-refuses") || SCENE("no-memory")) {
 		/* tried three times, the reader told to come back while there is one more */
-		for (unsigned i = 0; i < 6; i++) { CHECK(look(120) == (i < 2 ? EAGAIN : EIO), "try %u: a frame from nowhere, or no other try", i); as_before("after a failure"); CHECK(files[1][0] == 'N', "a failure leaves '%c' on the disk", files[1][0]); }
+		for (unsigned i = 0; i < 6; i++) { CHECK(look(128) == (i < 2 ? EAGAIN : EIO), "try %u: a frame from nowhere, or no other try", i); as_before("after a failure"); CHECK(files[1][0] == 'N', "a failure leaves '%c' on the disk", files[1][0]); }
 		CHECK(!strcmp(history, "1S1N1S1N1S1N"), "the marks %s", history);
 		CHECK(said("it has failed, not again in this boot"), "tried without end");
 		CHECK(!SCENE("sysmmu-refuses") || dma_frames == 0, "frames without a SysMMU");
 		CHECK(!SCENE("absent") || (said("did not start: supplies (chip:register=value) 0:06=9a 0:08=a8 0:07=98 0:03=9c 1:2b=ec 0:05=ac 0:04=a0; the S2MPB03's status 00 00; BUCK1 d8 90, buck-boost d8 2a\n") &&
 		    said("did not start: reset pin 1, reads 1; clock pin 2, mux 00000000 divider 00000000 gate 00308000 00000007; the bus reads 1 1; the lens motor: answered\n")), "a sensor that does not answer, and nothing said of what it lives on");
 		b2l_camera_close(); as_before("closed");
-		if (SCENE("absent")) { CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == 0 && head.lenses == 0x1c, "the front camera pays for the wide one (%x)", head.lenses); b2l_camera_close(); as_before("the front one closed"); }
+		if (SCENE("absent")) { CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(128) == 0 && head.lenses == 0x1c, "the front camera pays for the wide one (%x)", head.lenses); b2l_camera_close(); as_before("the front one closed"); }
 	} else if (SCENE("hard-breaks")) {
 		/* it stops in the middle of a table: that start fails, and the next one is by hand */
-		CHECK(look(120) == EAGAIN && cam.s == NULL, "a start with half its registers"); as_before("after the controller stopped");
-		CHECK(look(120) == 0 && cam.bus.hard == 0, "by hand then"); sensor_right(B2L_CAM_WIDE); frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		CHECK(look(128) == EAGAIN && cam.s == NULL, "a start with half its registers"); as_before("after the controller stopped");
+		CHECK(look(128) == 0 && cam.bus.hard == 0, "by hand then"); sensor_right(B2L_CAM_WIDE); frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
 		b2l_camera_close(); as_before("closed");
 	} else if (SCENE("panel-off") || SCENE("no-chip")) {
 		if (SCENE("no-chip")) { const unsigned moved = pins_touched; idle(130000); CHECK(pins_touched == moved && !said("supplies as this boot"), "pins whose clock nobody opened are touched"); }
-		{ const uint64_t from = now; for (unsigned i = 0; i < 6; i++) CHECK(look(120) == (SCENE("panel-off") || i < 2 ? EAGAIN : EIO), "a frame"); CHECK(SCENE("no-chip") || now - from > 500 * NSEC_PER_MSEC, "the reader does not rest"); }
+		{ const uint64_t from = now; for (unsigned i = 0; i < 6; i++) CHECK(look(128) == (SCENE("panel-off") || i < 2 ? EAGAIN : EIO), "a frame"); CHECK(SCENE("no-chip") || now - from > 500 * NSEC_PER_MSEC, "the reader does not rest"); }
 		{ const char *once = strstr(lines, "hangs on it: not now"); CHECK(!SCENE("panel-off") || (once && !strstr(once + 1, "hangs on it: not now")), "said again and again"); }
 		as_before("nothing begun"); CHECK(behind_the_domain == 0 && nhistory == 0 && nblocks == 0, "something was touched");
-		if (SCENE("panel-off")) { hw_pmu[0x1e04 / 4] = 1; domain_changes(true); hw_cmu[0x1804 / 4] = 1; remember(); CHECK(look(120) == 0, "not when the panel is back"); b2l_camera_close(); as_before("closed"); }
+		if (SCENE("panel-off")) { hw_pmu[0x1e04 / 4] = 1; domain_changes(true); hw_cmu[0x1804 / 4] = 1; remember(); CHECK(look(128) == 0, "not when the panel is back"); b2l_camera_close(); as_before("closed"); }
 	} else if (SCENE("tele-dies") || SCENE("no-tele-table")) {
-		CHECK(look(120) == 0 && head.lenses == 0x1e, "lenses %x", head.lenses);
-		CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(120) == EIO, "a telephoto that is dead"); as_before("the telephoto failed");
-		CHECK(b2l_camera_command(3, B2L_CAM_WIDE, 0, 0) == 0 && look(120) == 0 && head.lenses == 0x0e && sysctl_b2l_camera_lenses() == 0x0e, "the wide camera after it: %x", head.lenses);
+		CHECK(look(128) == 0 && head.lenses == 0x1e, "lenses %x", head.lenses);
+		CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(128) == EIO, "a telephoto that is dead"); as_before("the telephoto failed");
+		CHECK(b2l_camera_command(3, B2L_CAM_WIDE, 0, 0) == 0 && look(128) == 0 && head.lenses == 0x0e && sysctl_b2l_camera_lenses() == 0x0e, "the wide camera after it: %x", head.lenses);
 		b2l_camera_close(); as_before("closed");
 	} else if (SCENE("tried-twice")) {
-		CHECK(look(120) == EIO && nhistory == 0 && behind_the_domain == 0 && nblocks == 0, "a third try"); as_before("not tried");
-		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == 0 && head.lenses == 0x1c, "the front camera pays for the wide one's"); b2l_camera_close(); as_before("closed");
+		CHECK(look(128) == EIO && nhistory == 0 && behind_the_domain == 0 && nblocks == 0, "a third try"); as_before("not tried");
+		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(128) == 0 && head.lenses == 0x1c, "the front camera pays for the wide one's"); b2l_camera_close(); as_before("closed");
 	} else if (SCENE("dma-stuck")) {
-		CHECK(look(120) == 0, "a frame"); b2l_camera_close();
+		CHECK(look(128) == 0, "a frame"); b2l_camera_close();
 		CHECK(live == 2 && hw_sysmmu[0] == 3, "a DMA at work, and its memory given back"); CHECK(!memcmp(pb03_0, pb03, sizeof pb03), "a supply");
-		CHECK(look(120) == EIO && said("no camera until the next boot"), "started again over a DMA that is at work"); b2l_camera_close();
+		CHECK(look(128) == EIO && said("no camera until the next boot"), "started again over a DMA that is at work"); b2l_camera_close();
 	} else if (SCENE("left-on-idle")) {
 		CHECK(!all_off(), "nothing was left on"); idle(60000); CHECK(!all_off() && nhistory == 0, "the supplies touched while iOS starts");
 		idle(20000); CHECK(all_off(), "a sensor on for the whole of the boot"); as_before("never opened"); CHECK(nhistory == 0 && nblocks == 0 && behind_the_domain == 0, "more than the supplies touched");
 	} else if (SCENE("refused-stuck")) {
 		/* the monitor does not open the domain, and it does not go off: it is on, and nobody may read in it */
-		for (unsigned i = 0; i < 3; i++) CHECK(look(120) == EIO, "a camera behind a domain nobody opened");
+		for (unsigned i = 0; i < 3; i++) CHECK(look(128) == EIO, "a camera behind a domain nobody opened");
 		CHECK(behind_the_domain == 0 && monitor_calls == 1 && all_off() && said("neither works nor goes off"), "the closed domain touched");
 	} else if (SCENE("iris-test") || SCENE("iris-low") || SCENE("iris-still") || SCENE("iris-mute") || SCENE("iris-dead")) {
 		/* round 152: 50 seconds after the start the iris opens, closes and opens, each time to be seen; nothing of it stays on, and no sensor was */
@@ -1016,52 +1026,52 @@ int main(int argc, char **argv)
 		    said("its sensor says 82 as found, 0 at f/1.5, 978 at f/2.4, 0 at f/1.5 again: it opens and closes\n") == SCENE("iris-low") && said("IT DOES NOT MOVE, and is not used\n") == SCENE("iris-still") &&
 		    said("told to move, not seen\n") == SCENE("iris-mute") && said("no answer (status 00), 0 moves of 3") == SCENE("iris-dead"), "what the test says");
 		idle(20000); CHECK(iris.moves == (SCENE("iris-dead") ? 0u : 3u), "tested again");
-		CHECK(look(120) == 0, "the camera after it"); frame_seen = 0; for (unsigned i = 0; i < 6; i++) whole_frame(1, 1);
+		CHECK(look(128) == 0, "the camera after it"); frame_seen = 0; for (unsigned i = 0; i < 6; i++) whole_frame(1, 1);
 		CHECK(head.aperture == (SCENE("iris-still") || SCENE("iris-dead") ? 0u : 15u), "f/%u after it", head.aperture);
 		b2l_camera_close(); as_before("closed");
 	} else if (SCENE("rail-late")) {
 		/* the chip does not take the first "off": what is still on as the camera is started is off with it */
-		CHECK(look(120) == 0 && said("supply 15 is on already"), "a frame"); b2l_camera_close(); as_before("closed");
+		CHECK(look(128) == 0 && said("supply 15 is on already"), "a frame"); b2l_camera_close(); as_before("closed");
 	} else if (SCENE("buck-half")) {
-		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == 0 && said("half on"), "a frame of the front camera"); b2l_camera_close(); as_before("closed");
+		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(128) == 0 && said("half on"), "a frame of the front camera"); b2l_camera_close(); as_before("closed");
 	} else if (SCENE("buck-other")) {
-		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == EAGAIN && look(120) == EAGAIN && look(120) == EIO, "BUCK2 at a voltage of its own"); b2l_camera_close(); as_before("closed");
-		CHECK(look(120) == 0, "the wide camera, which has nothing of it"); b2l_camera_close(); as_before("the wide one closed");
+		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(128) == EAGAIN && look(128) == EAGAIN && look(128) == EIO, "BUCK2 at a voltage of its own"); b2l_camera_close(); as_before("closed");
+		CHECK(look(128) == 0, "the wide camera, which has nothing of it"); b2l_camera_close(); as_before("the wide one closed");
 	} else if (SCENE("base-other")) {
 		/* BUCK1 on at a voltage of nobody's: 1.3 V, as Samsung's kernel makes it; the buck-boost above what it may be: left off */
-		CHECK(look(120) == 0 && base_on() && base_writes == 1 && said("BUCK1 as found d8 40: on now") && said("the buck-boost as found 58 71: NOT ON"), "a frame, %u writes", base_writes);
+		CHECK(look(128) == 0 && base_on() && base_writes == 1 && said("BUCK1 as found d8 40: on now") && said("the buck-boost as found 58 71: NOT ON"), "a frame, %u writes", base_writes);
 		pb02_0[0x0c] = 0x90; b2l_camera_close(); as_before("closed");
 	} else if (SCENE("base-fails")) {
-		for (unsigned i = 0; i < 3; i++) { CHECK(look(120) == (i < 2 ? EAGAIN : EIO), "the wide camera without BUCK1"); as_before("after a failure"); }
+		for (unsigned i = 0; i < 3; i++) { CHECK(look(128) == (i < 2 ? EAGAIN : EIO), "the wide camera without BUCK1"); as_before("after a failure"); }
 		CHECK(said("BUCK1 as found 58 40: NOT ON") && said("BUCK1 58 90"), "not said");
-		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(120) == 0, "the front camera, which has nothing of it"); b2l_camera_close(); as_before("the front one closed");
+		CHECK(b2l_camera_command(3, B2L_CAM_FRONT, 0, 0) == 0 && look(128) == 0, "the front camera, which has nothing of it"); b2l_camera_close(); as_before("the front one closed");
 	} else if (SCENE("round")) {
 		/* a reader that stays away for so long that the DMA is where it was: never the frame that is being written */
-		CHECK(look(120) == 0, "a frame"); frame_seen = 0;
+		CHECK(look(128) == 0, "a frame"); frame_seen = 0;
 		for (unsigned i = 0; i < 90; i++) { passes(100000000 + i * 1700000); whole_frame(1, 1); }
 		b2l_camera_close(); as_before("closed");
 	} else if (SCENE("fast-beat")) {
 		/* the reader comes just after a frame's end, by the sensor's clock, which is not ours: never one time for two frames */
-		CHECK(look(120) == 0, "a frame"); frame_seen = 0;
+		CHECK(look(128) == 0, "a frame"); frame_seen = 0;
 		for (unsigned i = 0; i < 120; i++) { passes(31500000 + i % 40 * 25000); whole_frame(1, 1); }
 		CHECK(cam.late > 5, "%u late: nothing was tried", cam.late); b2l_camera_close(); as_before("closed");
 	} else if (SCENE("all") || SCENE("all-other-slot")) {
 		/* round 153: for a photograph the sensor gives every pixel, and then the viewfinder's frames again, each of the four */
 		for (uint32_t s = 1; s < B2L_CAM_COUNT; s++) {
 			const struct b2l_cam_sensor *one = &b2l_cam_sensors[s], *w = &whole_of[s];
-			CHECK(b2l_camera_command(3, s, ~0u, 0) == 0 && look(120) == 0 && head.width == one->width && head.whole == 1, "camera %u", s); frame_seen = 0;
+			CHECK(b2l_camera_command(3, s, ~0u, 0) == 0 && look(128) == 0 && head.width == one->width && head.whole == 1, "camera %u", s); frame_seen = 0;
 			for (unsigned i = 0; i < 70; i++) whole_frame(s, s);
 			CHECK(b2l_camera_command(1, one->frame_lines / 3, 64, 0) == 0, "the exposure"); for (unsigned i = 0; i < 6; i++) whole_frame(s, s);
 			for (unsigned round = 0; round < 3; round++) {
 				const uint32_t lines = head.exposure_lines, long_one = head.frame_lines, resets = sensors[s].told_first; const uint64_t from = now; const unsigned was = live, rails = pb03[5];
-				CHECK(b2l_camera_command(3, s, 1, 0) == 0 && look(120) == 0, "every pixel asked for");
+				CHECK(b2l_camera_command(3, s, 1, 0) == 0 && look(128) == 0, "every pixel asked for");
 				CHECK(now - from < 330 * NSEC_PER_MSEC, "camera %u, time %u: %llu ms until the first", s, round, (unsigned long long)((now - from) / 1000000));
 				CHECK(head.width == w->width && head.height == w->height && head.sensor == s && head.whole == 2 && head.focus_far == (one->lens_rom ? head.focus_far : 0), "camera %u gives %ux%u", s, head.width, head.height);
 				all = true; frame_seen = 0; said_late = 0; last_whole = 0; for (unsigned i = 0; i < 4; i++) whole_frame(s, s);
 				CHECK(head.gain == 64 && head.exposure_lines * (uint64_t)w->line_ns + w->line_ns > lines * (uint64_t)one->line_ns && head.exposure_lines * (uint64_t)w->line_ns < lines * (uint64_t)one->line_ns + w->line_ns, "%u lines for %u of the other mode's", head.exposure_lines, lines);
 				CHECK(sensors[s].reg[0x3012] == (s == 1 ? 2 : sensors[s].reg[0x3012]), "its lines are not read twice");
 				CHECK(b2l_camera_command(1, head.exposure_lines / 4, 32, 0) == 0, "a darker one"); for (unsigned i = 0; i < 4; i++) whole_frame(s, s); CHECK(head.gain == 32, "it does not come");
-				CHECK(b2l_camera_command(3, s, ~0u, 0) == 0 && look(120) == 0 && head.width == one->width && head.whole == 1 && head.exposure_lines == lines && head.gain == 64 && head.frame_lines == long_one, "back: %u lines of %u, gain %u", head.exposure_lines, head.frame_lines, head.gain);
+				CHECK(b2l_camera_command(3, s, ~0u, 0) == 0 && look(128) == 0 && head.width == one->width && head.whole == 1 && head.exposure_lines == lines && head.gain == 64 && head.frame_lines == long_one, "back: %u lines of %u, gain %u", head.exposure_lines, head.frame_lines, head.gain);
 				all = false; frame_seen = 0; said_late = 0; last_whole = 0; for (unsigned i = 0; i < 5; i++) whole_frame(s, s);
 				CHECK(sensors[s].reg[0x3012] == (s == 1), "its lines are still read twice"); CHECK(files[s + 5][0] == 'D' && sensors[s].told_first == resets && live == was + (round == 0) && pb03[5] == rails, "the mark '%c', %u pieces of memory", files[s + 5][0], live);
 			}
@@ -1069,64 +1079,64 @@ int main(int argc, char **argv)
 		}
 		b2l_camera_close(); as_before("closed");
 		/* asked for with nothing on, and closed in the middle of it */
-		CHECK(b2l_camera_command(3, B2L_CAM_WIDE, 1, 0) == 0 && look(120) == 0 && head.whole == 2, "every pixel from the start");
+		CHECK(b2l_camera_command(3, B2L_CAM_WIDE, 1, 0) == 0 && look(128) == 0 && head.whole == 2, "every pixel from the start");
 		/* (what it is given then is in the lines of that mode: none of the viewfinder's business) */
 		{ const uint32_t had = last_exposure[1].lines; CHECK(b2l_camera_command(1, 777, 48, 0) == 0 && last_exposure[1].lines == had, "%u lines left for the next stream", last_exposure[1].lines); }
 		b2l_camera_close(); as_before("closed in the middle");
-		CHECK(look(120) == 0 && head.whole == 1, "the next one begins with every pixel"); b2l_camera_close(); as_before("closed again");
+		CHECK(look(128) == 0 && head.whole == 1, "the next one begins with every pixel"); b2l_camera_close(); as_before("closed again");
 	} else if (SCENE("all-old") || SCENE("all-none") || SCENE("all-off") || SCENE("all-no-memory")) {
-		CHECK(look(120) == 0 && head.whole == all_can, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
-		CHECK(b2l_camera_command(3, 1, 1, 0) == 0 && look(120) == 0 && head.whole == (SCENE("all-old") ? 2 : all_can), "asked for");
+		CHECK(look(128) == 0 && head.whole == all_can, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		CHECK(b2l_camera_command(3, 1, 1, 0) == 0 && look(128) == 0 && head.whole == (SCENE("all-old") ? 2 : all_can), "asked for");
 		if (SCENE("all-old")) { CHECK(sensors[1].reg[0x3012] == 1 && said("read once"), "an old one told to read twice"); all = true; last_whole = 0; }
 		frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1); b2l_camera_close(); as_before("closed");
 	} else if (SCENE("all-fails") || SCENE("all-lost")) {
 		/* what does not work costs one restart, and is not tried again */
-		CHECK(look(120) == 0, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(1, 1);
-		CHECK(b2l_camera_command(3, 1, 1, 0) == 0, "asked for"); if (SCENE("all-lost")) { CHECK(look(120) == 0 && head.whole == 2, "there"); lost = true; }
-		CHECK(look(120) == EAGAIN, "no frames, and it is not said"); as_before("after it"); lost = false; CHECK(files[6][0] == 'N', "'%c' on the disk", files[6][0]);
-		all_can = false; CHECK(look(120) == 0 && head.whole == 0 && head.width == 2016 && failures[1] == 0, "the viewfinder does not come back"); frame_seen = 0; last_whole = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
-		CHECK(b2l_camera_command(3, 1, 1, 0) == 0 && look(120) == 0 && head.whole == 0, "tried again"); b2l_camera_close(); as_before("closed");
+		CHECK(look(128) == 0, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(1, 1);
+		CHECK(b2l_camera_command(3, 1, 1, 0) == 0, "asked for"); if (SCENE("all-lost")) { CHECK(look(128) == 0 && head.whole == 2, "there"); lost = true; }
+		CHECK(look(128) == EAGAIN, "no frames, and it is not said"); as_before("after it"); lost = false; CHECK(files[6][0] == 'N', "'%c' on the disk", files[6][0]);
+		all_can = false; CHECK(look(128) == 0 && head.whole == 0 && head.width == 2016 && failures[1] == 0, "the viewfinder does not come back"); frame_seen = 0; last_whole = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		CHECK(b2l_camera_command(3, 1, 1, 0) == 0 && look(128) == 0 && head.whole == 0, "tried again"); b2l_camera_close(); as_before("closed");
 	} else if (SCENE("all-goes-off")) {
-		CHECK(look(120) == 0 && b2l_camera_command(3, 1, 1, 0) == 0, "a frame"); off_at = now + 60 * NSEC_PER_MSEC; int e = 0; while (off_at != 0 && e == 0) e = look(120);
+		CHECK(look(128) == 0 && b2l_camera_command(3, 1, 1, 0) == 0, "a frame"); off_at = now + 60 * NSEC_PER_MSEC; int e = 0; while (off_at != 0 && e == 0) e = look(128);
 		b2l_camera_quiesce(); CHECK(all_off() && !held && !said("not known to be off"), "a camera on in a phone that goes off");
 		for (unsigned i = 0; i < nblocks; i++) if (blocks[i].used && blocks[i].bytes > 1000000) { blocks[i].used = false; live--; } as_before("going off");
 	} else if (SCENE("black")) {
-		CHECK(look(120) == 0, "a frame"); frame_seen = 0; whole_frame(1, 1); CHECK(said("black 80; exposure"), "the log says another black level than the frames"); b2l_camera_close();
+		CHECK(look(128) == 0, "a frame"); frame_seen = 0; whole_frame(1, 1); CHECK(said("black 80; exposure"), "the log says another black level than the frames"); b2l_camera_close();
 	} else if (SCENE("slow-copy")) {
-		CHECK(look(120) == 0, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		CHECK(look(128) == 0, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
 		slow = 110 * NSEC_PER_MSEC; CHECK(look(sizeof picture) == EAGAIN, "a frame with a part of a newer one in it");
-		slow = 60 * NSEC_PER_MSEC; frame_seen = 0; { const int e = look(120 + 2520 * 1512); CHECK(e == 0, "a frame copied in time: %d", e); } whole_frame(1, 1);
+		slow = 60 * NSEC_PER_MSEC; frame_seen = 0; { const int e = look(128 + 2520 * 1512); CHECK(e == 0, "a frame copied in time: %d", e); } whole_frame(1, 1);
 		/* with frames of 86 ms there is more time */
 		CHECK(b2l_camera_command(1, 65000, 32, 0) == 0, "a long exposure"); for (unsigned i = 0; i < 6; i++) whole_frame(1, 1);
-		slow = 180 * NSEC_PER_MSEC; { const int e = look(120 + 2520 * 1512); CHECK(e == 0, "a frame copied in the time there is: %d", e); } b2l_camera_close(); as_before("closed"); CHECK(said(" 1 overtaken"), "not counted");
+		slow = 180 * NSEC_PER_MSEC; { const int e = look(128 + 2520 * 1512); CHECK(e == 0, "a frame copied in the time there is: %d", e); } b2l_camera_close(); as_before("closed"); CHECK(said(" 1 overtaken"), "not counted");
 	} else if (SCENE("hiccup")) {
 		/* no frames for a while: the reader is told to come back, and they are there again; before two seconds of them and after */
-		CHECK(look(120) == 0, "a frame"); for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
+		CHECK(look(128) == 0, "a frame"); for (unsigned i = 0; i < 5; i++) whole_frame(1, 1);
 		for (unsigned round = 0; round < 6; round++) {
-			lost = true; CHECK(look(120) == EAGAIN, "round %u: a fault, and no other try", round); as_before("after a fault"); lost = false;
-			CHECK(look(120) == 0, "round %u: it does not come back", round); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(1, 1);
+			lost = true; CHECK(look(128) == EAGAIN, "round %u: a fault, and no other try", round); as_before("after a fault"); lost = false;
+			CHECK(look(128) == 0, "round %u: it does not come back", round); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(1, 1);
 		}
 		CHECK(files[1][0] == 'D', "'%c' on the disk", files[1][0]); b2l_camera_close(); as_before("closed");
-		lost = true; for (unsigned i = 0; i < 5; i++) CHECK(look(120) == (i < 2 ? EAGAIN : EIO), "try %u", i);
+		lost = true; for (unsigned i = 0; i < 5; i++) CHECK(look(128) == (i < 2 ? EAGAIN : EIO), "try %u", i);
 	} else if (SCENE("tele-hiccup")) {
 		/* a telephoto that has given frames is there: one start that fails (a bus kept waiting, boot 157) does not cost it the day */
-		CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(120) == 0, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(B2L_CAM_TELE, B2L_CAM_TELE);
+		CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(128) == 0, "a frame"); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(B2L_CAM_TELE, B2L_CAM_TELE);
 		b2l_camera_close(); as_before("closed");
-		lost = true; for (unsigned i = 0; i < 2; i++) CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(120) == EAGAIN && sysctl_b2l_camera_lenses() == 0x1e, "try %u: gone after one fault", i); lost = false;
-		CHECK(look(120) == 0 && head.sensor == B2L_CAM_TELE, "it does not come back"); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(B2L_CAM_TELE, B2L_CAM_TELE); b2l_camera_close(); as_before("closed again");
-		lost = true; for (unsigned i = 0; i < 4; i++) CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(120) == (i < 2 ? EAGAIN : EIO), "try %u of a dead one", i);
+		lost = true; for (unsigned i = 0; i < 2; i++) CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(128) == EAGAIN && sysctl_b2l_camera_lenses() == 0x1e, "try %u: gone after one fault", i); lost = false;
+		CHECK(look(128) == 0 && head.sensor == B2L_CAM_TELE, "it does not come back"); frame_seen = 0; for (unsigned i = 0; i < 70; i++) whole_frame(B2L_CAM_TELE, B2L_CAM_TELE); b2l_camera_close(); as_before("closed again");
+		lost = true; for (unsigned i = 0; i < 4; i++) CHECK(b2l_camera_command(3, B2L_CAM_TELE, 0, 0) == 0 && look(128) == (i < 2 ? EAGAIN : EIO), "try %u of a dead one", i);
 		CHECK(sysctl_b2l_camera_lenses() == 0x0e, "a dead one still offered");
 	} else if (SCENE("fails-then-hangs")) {
 		/* the first start ends early and well, the next one reaches the hardware: were the phone to hang there the disk would say so (mark_there) */
-		absent = true; CHECK(look(120) == EAGAIN, "a sensor that does not answer"); absent = false; CHECK(files[1][0] == 'N', "'%c'", files[1][0]);
-		CHECK(look(120) == 0 && files[1][0] == 'S', "the next start leaves '%c'", files[1][0]); b2l_camera_close(); as_before("closed at once");
+		absent = true; CHECK(look(128) == EAGAIN, "a sensor that does not answer"); absent = false; CHECK(files[1][0] == 'N', "'%c'", files[1][0]);
+		CHECK(look(128) == 0 && files[1][0] == 'S', "the next start leaves '%c'", files[1][0]); b2l_camera_close(); as_before("closed at once");
 		CHECK(files[1][0] == 'N' && !marked[1], "a start of no time at all is taken for a good one: '%c'", files[1][0]);
 	} else if (SCENE("goes-off-starting")) {
 		/* another processor begins to switch the phone off at some moment of a start, or of the wait for a frame: who has the lock lets go of it soon, with everything off */
 		unsigned in_start = 0; uint64_t longest = 0;
 		for (uint64_t ms = 1; ms < 1200; ms += ms < 330 ? 7 : 47) {
 			const unsigned marks = nhistory; const uint64_t at = now + ms * NSEC_PER_MSEC; int e = 0;
-			lines_at = 0; lines[0] = '\0'; off_at = at; while (off_at != 0 && e == 0) e = look(120);
+			lines_at = 0; lines[0] = '\0'; off_at = at; while (off_at != 0 && e == 0) e = look(128);
 			in_start += !said("S5K2L4 on");
 			longest = now - at > longest ? now - at : longest; CHECK(now >= at && now - at < 60 * NSEC_PER_MSEC, "%llu ms into a start: %llu ms more", (unsigned long long)ms, (unsigned long long)((now - at) / 1000000));
 			b2l_camera_quiesce(); CHECK(now - at < 700 * NSEC_PER_MSEC && all_off() && live <= 2 && !held, "%llu ms into a start: a camera on in a phone that goes off", (unsigned long long)ms);
@@ -1138,13 +1148,13 @@ int main(int argc, char **argv)
 		}
 		CHECK(in_start > 30, "%u of them during a start", in_start); printf("the longest until all is off: %llu ms; ", (unsigned long long)(longest / 1000000));
 	} else if (SCENE("goes-off")) {
-		CHECK(look(120) == 0, "a frame"); phone_going_off = true; const unsigned marks = nhistory; const uint64_t from = now;
+		CHECK(look(128) == 0, "a frame"); phone_going_off = true; const unsigned marks = nhistory; const uint64_t from = now;
 		b2l_camera_quiesce(); CHECK(now - from < 600 * NSEC_PER_MSEC && nhistory == marks, "%llu ms", (unsigned long long)((now - from) / 1000000));
 		bases_stay();
 		CHECK(!memcmp(pmu0, hw_pmu, sizeof pmu0) && !memcmp(pb03_0, pb03, sizeof pb03) && !memcmp(pb02_0, pb02, sizeof pb02) && !dma_running, "a camera on in a phone that is off");
-		{ const unsigned spoken = buses[0].messages, behind = behind_the_domain; CHECK(look(120) == EIO && buses[0].messages == spoken && behind_the_domain == behind, "switched on again"); }
+		{ const unsigned spoken = buses[0].messages, behind = behind_the_domain; CHECK(look(128) == EIO && buses[0].messages == spoken && behind_the_domain == behind, "switched on again"); }
 	} else if (SCENE("goes-off-busy")) {
-		CHECK(look(120) == 0, "a frame"); lock_kept = true; const uint64_t from = now; b2l_camera_quiesce(); CHECK(now - from < 700 * NSEC_PER_MSEC && now - from > 300 * NSEC_PER_MSEC, "the phone waits %llu ms for a camera", (unsigned long long)((now - from) / 1000000)); lock_kept = false;
+		CHECK(look(128) == 0, "a frame"); lock_kept = true; const uint64_t from = now; b2l_camera_quiesce(); CHECK(now - from < 700 * NSEC_PER_MSEC && now - from > 300 * NSEC_PER_MSEC, "the phone waits %llu ms for a camera", (unsigned long long)((now - from) / 1000000)); lock_kept = false;
 	} else CHECK(false, "no scene %s", scene);
 end:
 	CHECK(checks > 10, "nothing was checked");
