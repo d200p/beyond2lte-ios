@@ -107,6 +107,11 @@ that RenderBox joins to its own while it runs; `b2l-metal.c` and the translator 
 draws, its small icons are made again each time (so nothing old is kept), and the four rows were empty still: `custom_effect_fragment`
 with `clampToEdges_v1`, the function that closes an icon's edges, was refused some fifty times (`docs/metal-on-panfrost.md`, round 160).
 The service ended once over its limit of memory (111 MB) in the middle of these tries; to be looked at again when none is refused.
+Boot 177: the function is taken and draws (three draws, three times), nothing is refused, and the four are empty still. Read again beside
+RenderBox's shader, the translation has no fault to be seen: the numbers past the end of the declared struct are reached, the two samplers
+of the same name stay two. Opened once more half an hour later, Settings got its icons without the service drawing anything. Whether iOS
+still finds them transparent (`Central pixel is still transparent even with retry`) or keeps a picture made before is in its own log and
+in the dates of the cache's files, both to be read with the phone in TWRP.
 
 ### Said thousands of times, and harmless
 

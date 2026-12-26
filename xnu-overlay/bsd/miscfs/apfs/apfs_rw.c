@@ -791,10 +791,10 @@ rw_push_cb(vnode_t vp, __unused void *arg)
 
 	(void)rw_push_file(vp);
 	/* (a page went out of a file that was not in the list, nor came into it meanwhile) */
-	if (apfs_rw_marks != 0 && !listed && node->n_written && node->n_marks == marks && os_atomic_inc(&node->n_mount->rm_missed, relaxed) <= 8) {
+	if (apfs_rw_marks != 0 && !listed && node->n_written && node->n_marks == marks && os_atomic_inc(&node->n_mount->rm_missed, relaxed) <= 24) {
 		const char *name = vnode_getname(vp);
 
-		/* (round 163, boot 177: five to twelve files in half an hour. How often it had been in the list says which way to look) */
+		/* (round 163, boot 177: 99 on the data volume in half an hour. How often it had been in the list says which way to look) */
 		printf("apfs-rw: %s: inode %llu (%s, %lld bytes) had pages to write and was not in the list, where it had been put %u times\n",
 		    vfs_statfs(node->n_mount->rm_mp)->f_mntonname, (unsigned long long)node->n_id, name != NULL ? name : "?",
 		    (long long)ubc_getsize(vp), marks);
