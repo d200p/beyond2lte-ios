@@ -243,6 +243,87 @@ type_has_pointer(const struct air_type *t, unsigned depth)
    }
 }
 
+/* S10 port, round 160 (boot 176): a local whose type holds a pointer that nobody
+ * puts there or takes out, and whose numbers are reached by an index computed at
+ * run time. IconRendering's clampToEdges_v1 has one: a struct RB::Layer, a texture
+ * and five pairs of floats, of which a loop fills the pairs; the texture itself
+ * comes from an argument. A slot has no place for a computed index, and the bytes
+ * hold no pointer, so they can be memory like any other local's.
+ *
+ * True only when every use is one of those that memory answers: an address inside
+ * it, a load or a store of numbers, the marks of its lifetime. Anything else
+ * (handed to a function, copied whole, chosen between two) leaves it a slot, and so
+ * does a local that no computed index reaches: a slot is no memory access at all.
+ */
+#define AIR_MOST_ADDRESSES 128
+static bool
+local_is_numbers(const struct air_function *f, const struct air_value *local)
+{
+   const struct air_value *at[AIR_MOST_ADDRESSES] = { local };
+   unsigned n = 1;
+   bool computed = false;
+   /* an address is defined before it is used, but the blocks may stand in another order */
+   for (unsigned before = 0; before != n;) {
+      before = n;
+      for (unsigned b = 0; b < f->num_blocks; b++) {
+         for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
+            const struct air_inst *in = f->blocks[b].insts[i];
+            unsigned from = 0, known = 0;
+            if (in->op != AIR_OP_GEP && !(in->op == AIR_OP_CAST && in->sub == AIR_CAST_BITCAST))
+               continue;
+            while (from < n && at[from] != in->operands[0])
+               from++;
+            while (known < n && at[known] != &in->base)
+               known++;
+            if (from == n || known < n)
+               continue;
+            if (n == AIR_MOST_ADDRESSES)
+               return false;
+            at[n++] = &in->base;
+         }
+      }
+   }
+   for (unsigned b = 0; b < f->num_blocks; b++) {
+      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
+         const struct air_inst *in = f->blocks[b].insts[i];
+         for (unsigned k = 0; k < in->num_operands; k++) {
+            unsigned a = 0;
+            while (a < n && at[a] != in->operands[k])
+               a++;
+            if (a == n)
+               continue;
+            switch (in->op) {
+            case AIR_OP_GEP:
+               if (k)
+                  return false;
+               for (unsigned j = 1; j < in->num_operands; j++)
+                  computed |= in->operands[j]->kind != AIR_VALUE_CONSTANT;
+               break;
+            case AIR_OP_CAST:
+               if (in->sub != AIR_CAST_BITCAST)
+                  return false;
+               break;
+            case AIR_OP_LOAD:
+               if (type_has_pointer(in->base.type, 8))
+                  return false;
+               break;
+            case AIR_OP_STORE:
+               if (k != 1 || type_has_pointer(in->operands[0]->type, 8))
+                  return false;
+               break;
+            case AIR_OP_CALL:
+               if (!in->operands[0]->name || strncmp(in->operands[0]->name, "llvm.lifetime.", 14))
+                  return false;
+               break;
+            default:
+               return false;
+            }
+         }
+      }
+   }
+   return computed;
+}
+
 static unsigned
 new_slot(struct air_ctx *c, const struct air_type *type, const struct air_value *init)
 {
@@ -4227,7 +4308,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        * array would need an index, and an index into a tree of values is the
        * thing this deliberately does not do.
        */
-      if (count == 1 && type_has_pointer(in->aux_type, 8)) {
+      if (count == 1 && type_has_pointer(in->aux_type, 8) && !local_is_numbers(c->fn, &in->base)) {
          struct air_ptr sp = {
             .class = AIR_PTR_SLOT,
             .binding = new_slot(c, in->aux_type, NULL),

@@ -80,9 +80,9 @@ wrong, and where it stands (round 159; "corrected" means here, on the PC, and to
 | Compass without a heading | iOS had started its compass, the field came in (37 uT), and it asked to be calibrated (`CompassCalibrationViewService`): that wants the phone turned in the hand, and it lay on a table | to be seen with the phone in the hand |
 | steps and Fitness at 0 | iOS gets no steps from the sensor hub | corrected: the hub's step counter, in the words of an iPhone's coprocessor (`docs/sensors-bringup.md`); somebody has to walk to see it. The ring for movement may want more: the kind of motion, which nobody tells iOS yet |
 | the camera dark in every application until the next start of the phone | the same full room: three times no memory were counted as three failures of the camera | corrected: a shortage is no failure, the camera is asked again until there is room |
-| four rows of Settings without their icon (Bluetooth, Battery, Passcode, Emergency SOS), and the page icon of an `.ipa` file | drawn empty by the icon service, each time (below) | corrected: it has the GPU, and the functions its shaders are joined with |
+| four rows of Settings without their icon (Bluetooth, Battery, Passcode, Emergency SOS), and the page icon of an `.ipa` file | drawn empty by the icon service, each time (below) | half corrected in build 154: it has the GPU, and one of its shaders was refused (below); the rest is in round 160 |
 | the keyboard of the search 0.6 s late | the first time the search opens after its program began: 0.55 s until its first picture, then its keyboard is built, 460 keys drawn, in 0.35 s, all of it the program's own work on processors slower than an iPhone's. Nothing waited for this kernel | stays; the second time to be measured |
-| three empty squares in Tips | the first pictures of a film: it had begun 0.6 s before | no fault; to be looked at a few seconds later |
+| three empty squares in Tips | not known: still so after 30 seconds, and nothing moves in the card. The film that was thought to be beginning is not it | open |
 | App Store, iTunes Store, Podcasts, Stocks, Weather's large widget "not available" | they want an activated device, or an account | stays |
 | one tap of 60 ms in 49 not taken | the display was being dimmed before it goes off, and iOS takes a touch then for a wish for light (`ignoring touch event ((backlight dim/off))`) | no fault: an iPhone does the same |
 
@@ -104,9 +104,10 @@ points is whole. So the old pictures are not to blame, and throwing them away wo
 them. RenderBox then draws with the processor, a road an iPhone never takes. Which step of it leaves nothing for those five is not known.
 
 Round 159 shows it the device. Its shaders (`IconRendering.framework/default.metallib`: the edge's light, the masks, the glow) are functions
-that RenderBox joins to its own while it runs; `b2l-metal.c` and the translator do that now (`docs/metal-on-panfrost.md`, the end). To be
-seen on the phone. iOS may go on showing the empty ones it has kept: a size never shown before says whether the new ones are whole.
-`metal -iconservicesagent` on the USB console takes the device away again until the next start.
+that RenderBox joins to its own while it runs; `b2l-metal.c` and the translator do that now (`docs/metal-on-panfrost.md`, the end). Boot 176: the service
+draws, its small icons are made again each time (so nothing old is kept), and the four rows were empty still: `custom_effect_fragment`
+with `clampToEdges_v1`, the function that closes an icon's edges, was refused some fifty times (`docs/metal-on-panfrost.md`, round 160).
+The service ended once over its limit of memory (111 MB) in the middle of these tries; to be looked at again when none is refused.
 
 ### Said thousands of times, and harmless
 
@@ -114,3 +115,15 @@ seen on the phone. iOS may go on showing the empty ones it has kept: a size neve
 - `Failed to parse AD response`: every time for service data of 68 bytes, which iOS takes for too long: one device nearby.
 - `CGImageCreateCopyWithColorSpace: image headroom ... not copied`: about pictures with more than white in them.
 - `healthappd` ended at 27 MB: iOS's own limit for it while nobody uses it, 25 MB, on every iPhone of this model.
+
+## Boot 176: build 154
+
+Over the USB remote again. No application ended by itself, the map and the camera are there after some twenty-five applications, no surface
+was refused, Weather has no grey rectangles.
+
+- **Pictures a second while something moves**: pages of the Home Screen 53.2 (boot 175: 51.6), Settings 54.8 (52.7). What is late now is
+  mostly *begun* late, by iOS, after the finger or a pause; without those 59.8 and 58.7. For the GPU waited 8 pictures of 718 and 24 of 1432.
+- **The keyboard of the search**: from its second opening on it is there 0.1 s after the field.
+- **backboardd's pictures of the whole screen**: 28 after some twenty-five applications, 332 MB, held by backboardd alone and by nobody
+  else. They are its own, and it marks them as "take it when you need it": the kernel would have to do that.
+- **The step counter** is registered and the hub answers it. Somebody has to walk.

@@ -6,14 +6,19 @@ Metal's compiler writes an address into a table (a constant getelementptr) in th
 were read. A newer LLVM has one more (record 32), so the shaders of tests/air that have such an address could not be read
 in the build of Mesa, and the one that looks at functions linked into a pipeline proved nothing. Here the same modules are
 made by the clang at hand and read whole: the address is the table's, with its two steps. That clang gives them its own
-target's layout, which leaves the i32 out: LLVM's default is 4 bytes, and here it was taken for 8 (air_layout.c)."""
+target's layout, which leaves the i32 out: LLVM's default is 4 bytes, and here it was taken for 8 (air_layout.c).
+
+Round 160: which locals with room for a pointer are memory all the same (local_is_numbers of air_to_nir.c)."""
 import os, pathlib, shutil, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 AIR = ROOT / 'scripts/mesa/air'
 SRC = (AIR / 'air_module.c').read_text(encoding='utf-8')
+NIR = (AIR / 'air_to_nir.c').read_text(encoding='utf-8')
+LOCAL = NIR[NIR.index('static bool\ntype_has_pointer('):NIR.index('static unsigned\nnew_slot(')]
+assert 'type_has_pointer(in->aux_type, 8) && !local_is_numbers(c->fn, &in->base)' in NIR
 LL = {'effect': (ROOT / 'tests/air/linked/effect.ll', 1, 2), 'calls': (ROOT / 'tests/air/linked/calls.ll', 0, 0),
       'table_phi': (ROOT / 'tests/air/table_phi.ll', 2, 6), 'copy_tail': (ROOT / 'tests/air/copy_tail.ll', 0, 0),
-      'null_buffer': (ROOT / 'tests/air/null_buffer.ll', 0, 0)}
+      'null_buffer': (ROOT / 'tests/air/null_buffer.ll', 0, 0), 'local_loop': (ROOT / 'tests/air/local_loop.ll', 0, 0)}
 CLANG = shutil.which('clang')
 assert CLANG, 'a clang that reads LLVM IR'
 
@@ -56,7 +61,7 @@ static inline void *again(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p
 static inline char *ralloc_strndup(const void *ctx, const char *s, size_t n) { (void)ctx; size_t l = 0; while (l < n && s[l]) l++; char *p = made(l + 1); return memcpy(p, s, l); }
 static inline char *ralloc_strdup(const void *ctx, const char *s) { return ralloc_strndup(ctx, s, strlen(s)); }
 """}
-MAIN = r"""
+MAIN = LOCAL + r"""
 /* the addresses into a table that a module's instructions use, looked at one by one */
 static unsigned seen(const struct air_value *v, uint64_t entries)
 {
@@ -71,6 +76,7 @@ static unsigned seen(const struct air_value *v, uint64_t entries)
    assert(step && step->ckind == AIR_CONST_INT && step->u == (entries == 2 ? 1 : 2));
    return 1;
 }
+static unsigned locals;
 static void look(const char *name, const unsigned char *data, size_t size, unsigned want, uint64_t entries)
 {
    const char *why = NULL;
@@ -85,6 +91,16 @@ static void look(const char *name, const unsigned char *data, size_t size, unsig
    for (unsigned i = 0; i < m->num_types; i++)          /* that clang's layout does not name i32, and it is no i64 */
       if (m->types[i].kind == AIR_TYPE_INT && m->types[i].bits == 32)
          assert(air_type_alloc_size(m, &m->types[i]) == 4 && air_type_abi_align(m, &m->types[i]) == 4);
+   for (unsigned f = 0; f < m->num_functions; f++)
+      for (unsigned b = 0; b < m->functions[f]->num_blocks; b++)
+         for (unsigned i = 0; i < m->functions[f]->blocks[b].num_insts; i++) {
+            const struct air_inst *in = m->functions[f]->blocks[b].insts[i];
+            if (in->op != AIR_OP_ALLOCA)
+               continue;
+            assert(type_has_pointer(in->aux_type, 8));
+            assert(local_is_numbers(m->functions[f], &in->base) == !strcmp(m->functions[f]->base.name, "local_loop"));
+            locals++;
+         }
    printf("%s: %u instructions, %u addresses into a table\n", name, insts, found);
    if (found != want || insts < 2) exit(1);
 }
@@ -94,11 +110,11 @@ static void look(const char *name, const unsigned char *data, size_t size, unsig
 LAYOUT = (AIR / 'air_layout.c').read_text(encoding='utf-8')
 
 
-def program(modules, source):
-    text = '#include <assert.h>\n#include <stdio.h>\n#include <stdlib.h>\n#ifdef _WIN32\ntypedef struct no_file FILE;      /* the little C library these tests have there */\n#endif\n#include "air_module.c"\n#include "air_bitcode.c"\n#include "air_layout.c"\n' + MAIN
+def program(modules, main):
+    text = '#include <assert.h>\n#include <stdio.h>\n#include <stdlib.h>\n#ifdef _WIN32\ntypedef struct no_file FILE;      /* the little C library these tests have there */\n#endif\n#include "air_module.c"\n#include "air_bitcode.c"\n#include "air_layout.c"\n' + main
     for name, data in modules.items():
         text += 'static const unsigned char %s_bc[] __attribute__((aligned(8))) = {%s};\n' % (name, ','.join(map(str, data)))
-    return text + 'int main(void)\n{\n' + ''.join('   look("%s", %s_bc, sizeof(%s_bc), %d, %d);\n' % (n, n, n, LL[n][1], LL[n][2]) for n in modules) + '   return 0;\n}\n'
+    return text + 'int main(void)\n{\n' + ''.join('   look("%s", %s_bc, sizeof(%s_bc), %d, %d);\n' % (n, n, n, LL[n][1], LL[n][2]) for n in modules) + '   return locals == 4 ? 0 : 1;\n}\n'
 
 
 NEWER = '      case CST_CODE_CE_GEP: {\n'
@@ -110,9 +126,12 @@ with tempfile.TemporaryDirectory() as folder:
         out = top / (name + '.bc')
         subprocess.run([CLANG, '-x', 'ir', '-c', '-emit-llvm', '-Wno-everything', '-target', 'arm64-apple-macos13', str(ll), '-o', str(out)], check=True)
         modules[name] = out.read_bytes()
-    for name, source, layout, good in (('good', SRC, LAYOUT, True), ('1', SRC.replace('c->inbounds = e.ops[i++] & 1;', 'c->inbounds = e.ops[i] & 1;'), LAYOUT, False),
-                               ('2', SRC.replace('c->pending[k] = e.ops[i + 1];', 'c->pending[k] = e.ops[i];'), LAYOUT, False),
-                                       ('3', SRC, LAYOUT.replace("bits == 16 || bits == 32)", 'bits == 16)'), False)):
+    for name, source, layout, main, good in (('good', SRC, LAYOUT, MAIN, True), ('1', SRC.replace('c->inbounds = e.ops[i++] & 1;', 'c->inbounds = e.ops[i] & 1;'), LAYOUT, MAIN, False),
+                               ('2', SRC.replace('c->pending[k] = e.ops[i + 1];', 'c->pending[k] = e.ops[i];'), LAYOUT, MAIN, False),
+                                       ('3', SRC, LAYOUT.replace("bits == 16 || bits == 32)", 'bits == 16)'), MAIN, False),
+                                       ('4', SRC, LAYOUT, MAIN.replace('return computed;', 'return true;'), False),
+                                       ('5', SRC, LAYOUT, MAIN.replace('if (k != 1 || type_has_pointer(in->operands[0]->type, 8))', 'if (k != 1)').replace('if (type_has_pointer(in->base.type, 8))', 'if (false)'), False),
+                                       ('6', SRC, LAYOUT, MAIN.replace('if (!in->operands[0]->name || strncmp(in->operands[0]->name, "llvm.lifetime.", 14))', 'if (false)'), False)):
         d = top / name
         (d / 'util').mkdir(parents=True)
         for h, t in UTIL.items():
@@ -122,10 +141,10 @@ with tempfile.TemporaryDirectory() as folder:
         (d / 'air_module.c').write_text(source, encoding='utf-8', newline='\n')
         (d / 'air_layout.c').write_text(layout, encoding='utf-8', newline='\n')
         c, exe = d / 'test.c', d / 'test'
-        c.write_text(program(modules, source), newline='\n')
+        c.write_text(program(modules, main), newline='\n')
         subprocess.run(['clang', '-std=c11', '-O1', '-Wall', '-Wno-unused', '-Wno-sign-compare', '-I', str(d), '-I', str(AIR), str(c), '-o', str(exe)], check=True)
         r = subprocess.run([str(exe)], capture_output=True, text=True)
         assert (r.returncode == 0) == good, (name, r.returncode, r.stdout[-400:], r.stderr[-400:])
         if good:
             print(r.stdout, end='')
-print('PASS: modules of a newer LLVM are read, tables and all')
+print('PASS: modules of a newer LLVM are read, tables and all; a local of numbers is memory')

@@ -2325,3 +2325,11 @@ through that.
 - Two pipelines with the same shader and different linked functions are two shaders in the cache on the phone.
 - Not here: `functions` and `binaryFunctions` with visible function tables, `groups`, and `newLibraryWithStitchedDescriptor:`, which
   SwiftUI's own shaders of a program would want.
+
+### Round 160 (boot 176): a local that could hold a pointer and holds numbers
+
+`clampToEdges_v1` of IconRendering keeps a texture and five pairs of numbers in one local, fills the pairs in a loop, and takes the texture
+from an argument. A local whose type has a pointer is no memory here but a set of places known while translating, so a store at a computed
+place was refused, and with it the small icons of Settings. Such a local is memory now when nobody puts a pointer in or takes one out, it is
+handed to nobody, and a computed index reaches it (`local_is_numbers()`); every other stays what it was. `tests/air/local_loop.ll`,
+`tests/test_air_reader.py`.
