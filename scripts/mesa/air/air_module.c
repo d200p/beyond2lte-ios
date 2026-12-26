@@ -52,6 +52,7 @@ enum {
    MODULE_CODE_VSTOFFSET = 13,
    MODULE_CODE_SOURCE_FILENAME = 16,
    MODULE_CODE_HASH = 17,
+   MODULE_CODE_GUIDLIST = 20, /* newer writers: a number for each name, for linking */
 };
 
 /* type records */
@@ -103,6 +104,7 @@ enum {
    CST_CODE_CE_INBOUNDS_GEP = 20,
    CST_CODE_DATA = 22,
    CST_CODE_CE_GEP_WITH_INRANGE_INDEX = 24,
+   CST_CODE_CE_GEP = 32, /* newer writers: [type, flags, (type, value)...] */
    CST_CODE_CE_UNOP = 25,
    CST_CODE_POISON = 26,
 };
@@ -530,13 +532,17 @@ read_constants_block(struct reader *r)
          break;
       case CST_CODE_CE_GEP_OLD:
       case CST_CODE_CE_INBOUNDS_GEP:
-      case CST_CODE_CE_GEP_WITH_INRANGE_INDEX: {
+      case CST_CODE_CE_GEP_WITH_INRANGE_INDEX:
+      case CST_CODE_CE_GEP: {
+         const bool flags = e.id == CST_CODE_CE_GEP || e.id == CST_CODE_CE_GEP_WITH_INRANGE_INDEX;
          unsigned i = 0;
+         if (flags && e.num_ops < 4)
+            return fail(r, "CE_GEP too short");
          c = new_constant(r, cur, AIR_CONST_EXPR);
          c->expr_op = AIR_OP_GEP;
-         if (e.id == CST_CODE_CE_GEP_WITH_INRANGE_INDEX || (e.num_ops & 1))
+         if (flags || (e.num_ops & 1))
             c->src_type = type_by_id(r, e.ops[i++]);
-         if (e.id == CST_CODE_CE_GEP_WITH_INRANGE_INDEX)
+         if (flags)
             c->inbounds = e.ops[i++] & 1;
          else
             c->inbounds = e.id == CST_CODE_CE_INBOUNDS_GEP;
@@ -1840,6 +1846,7 @@ read_module_block(struct reader *r)
          break;
       case MODULE_CODE_VSTOFFSET:
       case MODULE_CODE_HASH:
+      case MODULE_CODE_GUIDLIST:
       case MODULE_CODE_GCNAME:
          break;
       default:
