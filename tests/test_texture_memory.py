@@ -34,6 +34,7 @@ NOCOPY = NOCOPY.replace('void (^deallocator)', 'void (*deallocator)').replace('B
 mtl = (ROOT / 'scripts/mesa/b2l-target/b2l_mtl.c').read_text(encoding='utf-8')
 # the 8x8 format the wallpapers use is one of the device's, and its rows are rows of blocks there too
 assert 'case 194: return PIPE_FORMAT_ASTC_8x8_SRGB;' in mtl
+assert 'case 230: return PIPE_FORMAT_ASTC_8x8;' in mtl and 'case 236: return PIPE_FORMAT_ASTC_12x12;' in mtl
 assert '/* bytes_per_row is a row of blocks for a compressed format */' in mtl
 
 PROGRAM = r'''
@@ -290,8 +291,11 @@ main(void)
 			free(memory);
 		}
 	}
-	assert(formats == 28 + 10 + 6 + 14 + 20 + 8 + 3);
-	assert(format_block(222).bytes == 0 && format_block(191).bytes == 0 && format_block(203).bytes == 0);
+	assert(formats == 42 + 10 + 6 + 14 + 20 + 8 + 3);
+	assert(format_block(221).bytes == 0 && format_block(191).bytes == 0 && format_block(203).bytes == 0);
+	/* the HDR ones (round 159) */
+	assert(format_block(222).bytes == 16 && format_block(222).width == 4 && format_block(230).width == 8 && format_block(236).height == 12);
+	assert(format_block(227).bytes == 0 && format_block(237).bytes == 0);
 
 	/* what is not one plain picture is not told */
 	struct b2l_mtl_texture_desc cube = { 5, 194, 64, 64, 1, 1, 1, 1 }, list = { 3, 194, 64, 64, 1, 1, 6, 1 };

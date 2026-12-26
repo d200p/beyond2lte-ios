@@ -159,9 +159,11 @@ python3 tests/test_pass_clock.py
 python3 tests/test_ra_forget.py
 python3 tests/test_written.py
 python3 tests/test_surface_at.py
+python3 tests/test_kernel_room.py
 python3 tests/test_const_table.py
 python3 tests/test_air_uses.py
 python3 tests/test_air_places.py
+python3 tests/test_air_sets.py
 python3 tests/test_host_tests.py
 python3 tests/test_shub_slot.py
 python3 tests/test_narrow_varyings.py
@@ -192,6 +194,8 @@ python3 tests/test_apfs_unpack.py
 python3 tests/test_two_samples.py
 python3 tests/test_native_metallib.py
 python3 tests/test_reflection.py
+python3 tests/test_constants_dictionary.py
+python3 tests/test_app_snapshots.py
 python3 tests/test_texture_memory.py
 python3 tests/test_texture_source.py
 python3 tests/test_metal_shown.py

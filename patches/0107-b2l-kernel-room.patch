@@ -1,0 +1,26 @@
+S10 port, round 159: large shared data without guard objects (docs/kernel-room.md).
+
+XNU gives what the kernel allocates a slot whose size is a power of two, and leaves a quarter of the slots empty. Apple relaxes
+that on small kernels for data above 128 MB; this kernel's rooms are smaller still, and full of pictures.
+
+--- a/osfmk/vm/vm_map_store.c
++++ b/osfmk/vm/vm_map_store.c
+@@ -63,7 +63,18 @@
+  */
+ #define VMGO_SMALL_CONFIG       1
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * S10 port, round 159. The kernel's room for shared data is 1913 MB here, and all of iOS's pictures are in it: this driver
++ * keeps each of them mapped. With guards a picture of the whole display, 12 MB, takes a slot of 16 MB and every fourth slot
++ * stays empty, so the room was full at 850 MB of pictures (boot 175, after some thirty applications): no camera, no map, no
++ * pictures in the application switcher, until the next boot. Data below 1 MB keep their guards, and so does everything
++ * that holds a pointer.
++ */
++#define VMGO_MAX_KDATA_SIZE     MiB(1)
++#else
+ #define VMGO_MAX_KDATA_SIZE     MiB(128)
++#endif
+ 
+ #define VMGO_CHUNK_LIMIT_2      MiB(64)
+ #define VMGO_CHUNK_LIMIT_3      MiB(2)

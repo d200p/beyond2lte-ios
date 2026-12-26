@@ -105,13 +105,15 @@ static void again(bool committed, bool over, bool handled, unsigned handlers)
 int main(void)
 {
 	meanwhile = other;
-	again(false, false, false, 0);          /* never committed: said once, no wait */
+	again(false, false, false, 1);          /* another thread commits it after the wait begins (round 159) */
 	cmdbuf_wait(&s, "x");
-	cmdbuf_wait(&s, "x");
-	assert(sleeps == 0 && said == 1);
+	assert(s.over && s.handled && step == 5 && said == 2);          /* both sayings, each once in a process */
+	again(false, false, false, 1);
+	cmdbuf_wait_scheduled(&s, "x");
+	assert(s.sent && !s.over && step == 2);
 	again(true, false, false, 1);           /* another thread is committing it */
 	cmdbuf_wait(&s, "x");
-	assert(s.over && s.handled && step == 5 && said == 1 && strstr(line, "another thread") != NULL);
+	assert(s.over && s.handled && step == 5 && said == 0);
 	again(true, false, false, 1);           /* scheduled: not the GPU, not the handlers */
 	cmdbuf_wait_scheduled(&s, "x");
 	assert(s.sent && !s.over && !s.handled && step == 2);
@@ -137,6 +139,16 @@ int main(void)
 	again(true, false, false, 0);
 	cmdbuf_wait(&s, "x");
 	assert(clock_us - t0 == 10000000 && said == 1 && handlers_waiting == 0);
+	t0 = clock_us;                          /* one nobody commits: once, and never again */
+	again(false, false, false, 0);
+	cmdbuf_wait(&s, "x");
+	assert(clock_us - t0 == 10000000 && said == 1 && strstr(line, "not committed") != NULL);
+	cmdbuf_wait(&s, "x");
+	assert(clock_us - t0 == 10000000 && said == 1 && sleeps == 1);
+	meanwhile = other;                      /* the others still wait as they did */
+	again(true, false, false, 1);
+	cmdbuf_wait(&s, "x");
+	assert(s.over && step == 3);            /* (its handlers are not, since the one above that never ended) */
 	puts("metal wait: ok");
 	return 0;
 }

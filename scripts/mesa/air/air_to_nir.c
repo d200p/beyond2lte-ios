@@ -2083,14 +2083,46 @@ descriptor_kind_key(const struct air_md *desc)
  *  - `air.indirect_buffer` is a pointer to another set.
  * What is none of these is kept as such and refused when a shader reads it:
  * that a set declares a member is no reason not to draw with the others.
+ *
+ * Round 159 (boot 175, the clouds of Weather). A member that is a struct may
+ * hold descriptors as well as numbers: VFX keeps a particle's picture as
+ * `struct { texture2d<half> storage; } texture [[id(201)]]`. Its own layout is
+ * then written as a set's is, seven fields for each member, with the ids
+ * counted from the struct's; those members are the set's own, at the struct's
+ * byte and from its id. Kept as numbers, the pointer read there was refused.
  */
 static bool
+argbuf_describes_members(const struct air_md *sti, unsigned depth)
+{
+   bool any = false;
+   for (unsigned i = 0; i < sti->num_ops; i += 7) {
+      const char *first = md_str(sti, i);
+      const struct air_md *inner = NULL;
+      const bool bytes = first && !strcmp(first, "air.struct_type_info");
+      if (bytes) {
+         inner = i + 1 < sti->num_ops ? sti->ops[i + 1] : NULL;
+         i += 2;
+      }
+      const char *key = md_str(sti, i + 5);
+      if (!key || strcmp(key, "air.indirect_argument") || i + 6 >= sti->num_ops || !sti->ops[i + 6])
+         return false;
+      if (sti->ops[i + 6]->kind == AIR_MD_NODE)
+         any |= md_key(sti->ops[i + 6], "air.indirect_constant") < 0;
+      else if (inner && inner->kind == AIR_MD_NODE && depth < 8)
+         any |= argbuf_describes_members(inner, depth + 1);
+   }
+   return any;
+}
+
+static bool
 argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_type *st,
-               struct air_argbuf *ab)
+               struct air_argbuf *ab, uint64_t base, unsigned base_id, unsigned depth,
+               unsigned *ids)
 {
    const char *abname = ab->name ? ab->name : "unnamed";
-   unsigned n = 0;
-   for (unsigned i = 0; i < sti->num_ops; n++) {
+   unsigned most = 0;
+   for (unsigned i = 0; i < sti->num_ops;) {
+      const unsigned n = ab->num_members;
       const char *first = md_str(sti, i);
       const bool bytes = first && !strcmp(first, "air.struct_type_info");
       const struct air_md *numbers = NULL;
@@ -2122,9 +2154,39 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                           mname, abname, key ? key : "nothing");
       i += 7;
 
+      /* The module's own type of the member, when it has it: the one at the
+       * same BYTE, not of the same number: a set with a number before a vector
+       * is a packed struct with the bytes between them as members of their
+       * own. */
+      const struct air_type *mt = NULL;
+      for (unsigned k = 0; st && k < st->num_members && !mt; k++)
+         if (air_struct_member_offset(c->m, st, k) == off)
+            mt = st->members[k];
+
+      if (!desc && numbers && depth < 8 && argbuf_describes_members(numbers, depth)) {
+         const struct air_type *inner = mt;
+         if (inner && inner->kind == AIR_TYPE_ARRAY && count)
+            inner = inner->elem;
+         if (inner && inner->kind != AIR_TYPE_STRUCT)
+            inner = NULL;
+         unsigned id = (unsigned)first_id;
+         for (unsigned k = 0; k < MAX2(MIN2(count, 4096), 1); k++) {
+            unsigned used = 0;
+            if (ab->num_members >= 65536)
+               return air_error(c, "interface: the argument buffer %s has more members than "
+                                   "are counted here", abname);
+            if (!argbuf_members(c, numbers, inner, ab, base + off + k * msize, base_id + id,
+                                depth + 1, &used))
+               return false;
+            id += used;
+         }
+         most = MAX2(most, id);
+         continue;
+      }
+
       struct air_argbuf_member m = {
-         .offset = off, .size = msize, .count = (unsigned)MAX2(MIN2(count, 4096), 1),
-         .what = AIR_ARGBUF_VALUE, .metal_id = (unsigned)first_id,
+         .offset = base + off, .size = msize, .count = (unsigned)MAX2(MIN2(count, 4096), 1),
+         .what = AIR_ARGBUF_VALUE, .metal_id = base_id + (unsigned)first_id,
          .name = mname, .type_name = mtype, .node = desc, .numbers = desc ? NULL : numbers,
       };
       if (desc) {
@@ -2142,16 +2204,7 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
          if (mli < 0 || !md_int(desc, mli + 1, &mid))
             return air_error(c, "interface: member %s of the argument buffer %s has no "
                                 "air.location_index", mname, abname);
-         m.metal_id = (unsigned)mid;
-
-         /* The module's own struct type, when it has it: the address space of a
-          * buffer's pointer. Its member at the same BYTE, not of the same
-          * number: a set with a number before a vector is a packed struct with
-          * the bytes between them as members of their own. */
-         const struct air_type *mt = NULL;
-         for (unsigned k = 0; st && k < st->num_members && !mt; k++)
-            if (air_struct_member_offset(c->m, st, k) == off)
-               mt = st->members[k];
+         m.metal_id = base_id + (unsigned)mid;
 
          if (is_set + is_buffer + is_texture + is_sampler + is_value != 1) {
             const char *what = descriptor_kind_key(desc);
@@ -2162,8 +2215,9 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
          } else if (is_value) {
             m.what = AIR_ARGBUF_VALUE;
          } else if (is_buffer || is_set) {
-            /* The member IS the pointer, and its address space is what says
-             * whether the descriptor is a constant buffer or a device one. */
+            /* The member IS the pointer, and its address space, from the module's
+             * own struct type, is what says whether the descriptor is a constant
+             * buffer or a device one. */
             m.what = is_set ? AIR_ARGBUF_SET : AIR_ARGBUF_RESOURCE;
             if (mt && mt->kind == AIR_TYPE_POINTER && (mt->addrspace == 1 || mt->addrspace == 2))
                m.addrspace = mt->addrspace;
@@ -2189,7 +2243,10 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
       ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, n + 1);
       ab->members[n] = m;
       ab->num_members = n + 1;
+      most = MAX2(most, m.metal_id - base_id + m.count);
    }
+   if (ids)
+      *ids = most;
    return true;
 }
 
@@ -2236,7 +2293,7 @@ argbuf_describe(struct air_ctx *c, const struct air_md *node, struct air_argbuf 
             st = t;
       }
    }
-   return argbuf_members(c, sti, st, ab);
+   return argbuf_members(c, sti, st, ab, 0, 0, 0, NULL);
 }
 
 /* Metal's argument buffer: `air.indirect_buffer`, one struct of descriptors

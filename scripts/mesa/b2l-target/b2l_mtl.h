@@ -23,7 +23,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 14     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection */
+#define B2L_MTL_API_VERSION 15     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
+                                    * 15: function_constant */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -139,6 +140,13 @@ struct b2l_mtl_constant {
 	uint32_t data_type;             /* MTLDataType */
 	uint8_t bytes[16];
 	uint32_t size;
+};
+
+/* A function constant as its function declares it. */
+struct b2l_mtl_constant_decl {
+	const char *name, *type;        /* "enable_texture_2d", "bool"; as long as the function lives */
+	uint32_t index;
+	bool required;                  /* the shader never asks whether it was given */
 };
 
 struct b2l_mtl_color_desc {
@@ -426,6 +434,10 @@ struct b2l_mtl_api {
 	const void *(*function_library)(struct b2l_mtl_function *function, size_t *size);
 	bool (*function_arguments_off)(struct b2l_mtl_function *function, uint32_t off[B2L_MTL_MOST_ARGUMENTS / 32],
 	    uint32_t *count);
+
+	/* Version 15 (round 159, -functionConstantsDictionary). The function constant `which` of those a function
+	 * declares, given a value or not; false after the last. */
+	bool (*function_constant)(struct b2l_mtl_function *function, uint32_t which, struct b2l_mtl_constant_decl *decl);
 };
 
 /* The table, or NULL if this library does not have that version. */

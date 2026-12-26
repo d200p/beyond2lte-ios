@@ -25,7 +25,8 @@
  * raises the frame rates the Home Screen asks for (rate_install). Round 144: the
  * apps are told which motion sensors the phone has (b2l-motion.h), and so is
  * locationd, which gets the library for that and nothing else of it. Round 148: the
- * Camera app is told which cameras there are (b2l-camera-app.h).
+ * Camera app is told which cameras there are (b2l-camera-app.h). Round 159:
+ * SpringBoard keeps the pictures of the apps as JPEG (snapshot_install).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -408,6 +409,85 @@ rate_install(const char *args)
 	console_line(line);
 }
 
+/* ---- the pictures SpringBoard keeps of the apps ---- */
+
+/*
+ * When an app is left, SpringBoard writes its last picture to a file, and shows
+ * that file while the app opens again and in the application switcher. Which
+ * kind of file it is SplashBoard decides by the model, once
+ * (+[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:]): the GPU's
+ * own blocks where the display has wide color; on an iPhone without it JPEG
+ * (3), 0.97 good, for a scene's picture with nothing to see through; and PNG
+ * (0) where the GPU reads no ASTC, which no iPhone of today is. This phone tells
+ * MobileGestalt no kind of GPU, so it got PNG, and unpacking one of the whole
+ * display on the main thread was most of the 212 to 222 ms without a new
+ * picture that every start of an app began with (boot 175).
+ *
+ * So PNG becomes what an iPhone with an sRGB display has, on Apple's own two
+ * conditions; anything else stays as Apple answers it, and files already there
+ * are read as before. b2l_sb_jpeg=0 in the boot arguments turns it off.
+ */
+#define SNAPSHOT_PNG 0
+#define SNAPSHOT_JPEG 3
+typedef long (*snapshot_fn)(id self, SEL cmd, id snapshot);
+typedef long (*snapshot_long_fn)(id self, SEL cmd);
+typedef signed char (*snapshot_bool_fn)(id self, SEL cmd);
+static snapshot_fn snapshot_original;
+static snapshot_long_fn snapshot_content;
+static snapshot_bool_fn snapshot_opaque;
+static SEL snapshot_content_sel, snapshot_opaque_sel;
+static Class snapshot_class;
+
+static long
+snapshot_format(id self, SEL cmd, id snapshot)
+{
+	const long format = snapshot_original(self, cmd, snapshot);
+
+	if (format != SNAPSHOT_PNG || snapshot == NULL || object_getClass(snapshot) != snapshot_class ||
+	    snapshot_content(snapshot, snapshot_content_sel) != 0 || !snapshot_opaque(snapshot, snapshot_opaque_sel)) {
+		return format;
+	}
+	return SNAPSHOT_JPEG;
+}
+
+/* a method without arguments but `more`, which answers a number of 8 bytes or a yes or no */
+static Method
+snapshot_method(Class c, const char *name, char answer, const char *more)
+{
+	Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName(name)) : NULL;
+	const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+	if (types == NULL || !(answer == 'q' ? types[0] == 'q' || types[0] == 'Q' : types[0] == 'B' || types[0] == 'c') ||
+	    strcmp(types + 1, more) != 0) {
+		return NULL;
+	}
+	return m;
+}
+
+static void
+snapshot_install(const char *args)
+{
+	if (strcmp(getprogname(), "SpringBoard") != 0 || boot_number(args, "b2l_sb_jpeg", 1) != 1) {
+		return;
+	}
+	Class manifest = objc_lookUpClass("XBApplicationSnapshotManifestImpl");
+	Method format = snapshot_method(manifest != Nil ? object_getClass((id)manifest) : Nil, "_outputFormatForSnapshot:", 'q', "24@0:8@16");
+	snapshot_class = objc_lookUpClass("XBApplicationSnapshot");
+	Method content = snapshot_method(snapshot_class, "contentType", 'q', "16@0:8");
+	Method opaque = snapshot_method(snapshot_class, "isImageOpaque", 'B', "16@0:8");
+	if (format == NULL || content == NULL || opaque == NULL) {
+		console_line("B2L SB SNAPSHOT: SplashBoard's methods are not as known: the apps' pictures stay PNG\n");
+		return;
+	}
+	snapshot_content_sel = sel_registerName("contentType");
+	snapshot_opaque_sel = sel_registerName("isImageOpaque");
+	snapshot_content = (snapshot_long_fn)method_getImplementation(content);
+	snapshot_opaque = (snapshot_bool_fn)method_getImplementation(opaque);
+	snapshot_original = (snapshot_fn)method_getImplementation(format);
+	method_setImplementation(format, (IMP)snapshot_format);
+	console_line("B2L SB SNAPSHOT: the apps' pictures are kept as JPEG, not PNG (b2l_sb_jpeg)\n");
+}
+
 #include "b2l-camera-app.h"
 
 /* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
@@ -496,6 +576,7 @@ b2l_kbd_start(void)
 		}
 		hole_start(args);
 		rate_install(args);
+		snapshot_install(args);
 		camera_app_install(args);
 #ifdef B2L_IPA_LIBRARY
 		/* Round 153: the installer of .ipa files (userspace/ipa27), a library of its own, in SpringBoard alone. */

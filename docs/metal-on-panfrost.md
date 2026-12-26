@@ -2275,3 +2275,36 @@ made with some. `tests/test_function_constants.py` gives a function more than it
 Read name by name, the scaler's programs use two intrinsics the translator refused: `air.pack.unorm.rgb10a2` and its inverse, a pixel of ten
 bits a colour in one word. A scaling with such a picture on either side made no pipeline. They are there now (`rgb10a2_op()`,
 `tests/test_air_rgb10a2.py`), with the layout of Apple's own table. Nothing of this has been seen on the phone yet.
+
+## Round 159 (boot 175): Weather's clouds, and what a function says of its constants
+
+The top of Weather's page was covered by grey rectangles. They are its clouds: particles of VFX, each a square with a picture of
+a cloud on it, drawn here without the picture.
+
+**Why.** `particle_quad_frag` chooses with function constants whether the particle has a picture (`enable_texture_2d`, `_3d`,
+`_2d_array`, `_cube`) and gives white when it has none. VFX makes the function first without constants, asks it for its
+`functionConstantsDictionary`, and then gives the one it will use only those of the effect's constants that it finds there. This
+driver answered with an empty dictionary: VFX then gives none at all, every choice is "no", and nothing is refused or
+logged. Now the dictionary holds an `MTLFunctionConstant` of Metal's own class for each constant the module declares, with its
+type, its index and whether it is required (`function_constants_dictionary()`, `b2l_constant_type.h`,
+`tests/test_constants_dictionary.py`). The rain and the snow go through the same path.
+
+**What the shader needs then.** The picture is a member of a member: `struct { texture2d<half> storage; } texture [[id(201)]]`
+in the argument buffer of the material. The translator kept a struct inside a set as numbers and refused the pointer read from
+it. Its members are the set's own now, at the struct's byte and with ids counted from its id (`argbuf_members()`,
+`tests/test_air_sets.py`). Over the 119 functions at hand that take argument buffers, the description changes only where such a
+struct holds a texture, a buffer or a sampler: VFX's particles, RealityKit's materials, Maps' splats.
+
+**ASTC HDR** (`MTLPixelFormat` 222 to 236) was refused though the Mali reads it: Panfrost gives every block that is not sRGB the
+format that takes both kinds. Accepted now, also as texture memory. Which format the clouds' files have is not known here; the
+driver says so in the log if it refuses one.
+
+**A wait that begins before the commit.** Weather waits on one thread for a command buffer another has not committed yet; the
+wait came back at once. Metal's own looks only at "scheduled" and "completed", so it waits, and so does this one now, for ten
+seconds at most and once in a process if nobody ever commits (`tests/test_metal_wait.py`).
+
+Small ones, asked for in boot 175 and answered with nothing: `useResources:count:usage:stages:` and its kin on the render
+encoder, `externFunctionNames`, `sharedMemorySize`, `dedicatedMemorySize`.
+
+None of this has been on the phone yet. To see: clouds with a shape in Weather, and no line `render pipeline particle_quad_vert +
+particle_quad_frag refused`.

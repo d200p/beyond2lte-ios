@@ -66,3 +66,22 @@ Round 157 spares those that a file does not need (`docs/apfs-data-volume.md`, "T
 `apfs-rw: unmounted: ... commits ..., ... fsyncs, ... of them without a commit`, and `B2L UFS PERF` against boot 170 (1296 MB in the first
 three and a half minutes, 5 to 9 MB each half minute at rest). What is left then: the size of a transaction (the space manager and the bitmaps
 are written whole), and several calls in the same moment sharing one.
+
+## Boot 175: every application opened once
+
+Build 153, over the USB remote: some 35 applications, the switcher, both centres, the search. No application ended by itself. What was
+wrong, and where it stands (round 159; "corrected" means here, on the PC, and to be seen on the phone):
+
+| Seen | Cause | State |
+|---|---|---|
+| camera black in Measure and Magnifier, Maps without a map, white cards in the switcher, after some thirty applications | the kernel's room for shared data full at half of what it should hold (`docs/kernel-room.md`) | corrected |
+| 212 to 222 ms without a new picture at the start of every application | the picture of the application kept as PNG | corrected in part: JPEG; the status bar is made anew in the same moment |
+| grey rectangles over Weather | particles without their picture (`docs/metal-on-panfrost.md`) | corrected |
+| Compass without a heading, steps and Fitness at 0 | iOS gets no heading and no steps from the sensor hub | open |
+| four rows of Settings without their icon (Bluetooth, Battery, Passcode, Emergency SOS) | not known; the system's own log of this boot is needed | open |
+| the keyboard of the search 0.6 s late | not known | open |
+| an `.ipa` file nearly invisible in Files; three empty squares in Tips | not known | open |
+| App Store, iTunes Store, Podcasts, Stocks, Weather's large widget "not available" | they want an activated device, or an account | stays |
+| one tap of 60 ms in 49 not taken | not known | open |
+
+Pages of the Home Screen 51.6 pictures a second while they move, Settings 52.7: not the 60 this port aims at.

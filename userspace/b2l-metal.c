@@ -69,6 +69,7 @@
 #include "b2l_mali_uapi.h"
 #include "b2l_mtl.h"
 #include "b2l_arg_layout.h"
+#include "b2l_constant_type.h"
 #include "b2l_reflection.h"
 #include "b2l_say_limit.h"
 #include "b2l_texture_source.h"
@@ -1575,9 +1576,8 @@ format_block(uint32_t format)
 	static const uint8_t astc[15][2] = { { 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 0, 0 }, { 8, 5 }, { 8, 6 },
 	    { 8, 8 }, { 10, 5 }, { 10, 6 }, { 10, 8 }, { 10, 10 }, { 12, 10 }, { 12, 12 } };
 	const struct format_block none = { 1, 1, 0 };
-	/* sRGB from 186, plain from 204: the same order in each. The HDR ones, from
-	 * 222, no texture of ours can have (b2l_mtl.c). */
-	if (format >= 186 && format <= 218 && (format - 186) % 18 < 15) {
+	/* sRGB from 186, plain from 204, HDR from 222: the same order in each */
+	if (format >= 186 && format <= 236 && (format - 186) % 18 < 15) {
 		const uint8_t *b = astc[(format - 186) % 18];
 		return b[0] != 0 ? (struct format_block){ b[0], b[1], 16 } : none;
 	}
@@ -2466,13 +2466,46 @@ function_type(id self, SEL _cmd)
 	}
 }
 
+/*
+ * -functionConstantsDictionary: an MTLFunctionConstant of Metal's own class for each constant the function
+ * declares, by name.
+ *
+ * Round 159 (boot 175, Weather's clouds: grey rectangles). It was always empty here. VFX takes the constants its
+ * effect was given and hands a function only those it finds in this dictionary; with nothing in it, it gives none
+ * at all, and every choice of the shader was "no": the particles were drawn without their picture, each one a
+ * whole white rectangle.
+ */
 static id
-function_empty_dictionary(id self, SEL _cmd)
+function_constants_dictionary(id self, SEL _cmd)
 {
-	(void)self;
 	(void)_cmd;
-	return objc_autorelease((id)CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks));
+	struct function_state *s = state_of(self);
+	CFMutableDictionaryRef all = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	Class c = objc_getClass("MTLFunctionConstantInternal");
+	SEL init = S("initWithName:type:index:required:");
+	struct b2l_mtl_constant_decl decl;
+	if (all != NULL && s != NULL && c != Nil && class_getInstanceMethod(c, init) != NULL) {
+		for (uint32_t i = 0; mtl->function_constant(s->mf, i, &decl); i++) {
+			const uint32_t type = b2l_constant_type(decl.type);
+			if (decl.name == NULL || type == 0) {
+				say("a function constant of type %s is not in -functionConstantsDictionary",
+				    decl.type != NULL ? decl.type : "?");
+				continue;
+			}
+			id name = nsstring(decl.name);
+			id one = name != nil ? ((id (*)(id, SEL, id, unsigned long, unsigned long, BOOL))objc_msgSend)(
+			    class_createInstance(c, 0), init, name, type, decl.index, decl.required) : nil;
+			if (one != nil) {
+				CFDictionarySetValue(all, (const void *)name, (const void *)one);
+				objc_release(one);
+			}
+			if (name != nil) {
+				objc_release(name);
+			}
+		}
+	}
+	return objc_autorelease((id)all);
 }
 
 static id
@@ -4239,21 +4272,35 @@ cmdbuf_wait_for(const bool *flag, uint64_t us)
  * queue: a handler that waits for another buffer's would wait for itself, so
  * on that queue only the work is waited for; and a wait that came to nothing
  * once is not tried again in this process.
+ *
+ * Round 159 (boot 175): VFX, which draws Weather's sky, waits on one thread for
+ * a buffer that another has not committed yet. Metal waits all the same (its
+ * two methods look at nothing but "scheduled" and "completed"); here the wait
+ * came back at once, with the buffer's work not even sent. A buffer nobody ever
+ * commits holds an iPhone for good and this phone 10 s, once in a process.
  */
 static bool
 cmdbuf_wait_until(id self, bool scheduled)
 {
+	static bool never;
 	struct cmdbuf_state *s = state_of(self);
-	if (s == NULL || !s->committed) {
-		if (s != NULL && first_time(S("waitUntilCompleted before commit"))) {
-			say("waitUntilCompleted on a command buffer not committed");
-		}
+	if (s == NULL) {
+		return false;
+	}
+	const bool early = !s->committed;
+	if (early && __atomic_load_n(&never, __ATOMIC_RELAXED)) {
 		return false;
 	}
 	const uint64_t t0 = now_us();
 	if (!cmdbuf_wait_for(scheduled ? &s->sent : &s->over, 10000000)) {
-		say("a command buffer waited for, not over after 10 s");
+		if (early) {
+			__atomic_store_n(&never, true, __ATOMIC_RELAXED);
+		}
+		say("a command buffer waited for, %s after 10 s", early ? "not committed before the wait and not over" : "not over");
 		return false;
+	}
+	if (early && first_time(S("waitUntilCompleted before commit"))) {
+		say("waitUntilCompleted before another thread's commit: %llu us", (unsigned long long)(now_us() - t0));
 	}
 	const uint64_t us = now_us() - t0;
 	if (us >= 1000 && first_time(S("waitUntilCompleted on another thread"))) {
@@ -5679,6 +5726,14 @@ render_ignore_id_number2(id self, SEL _cmd, id object, unsigned long a, unsigned
 	(void)b;
 }
 
+/* Round 159: -useResources:count:usage:stages:, Weather's (boot 175). */
+static void
+render_ignore_id_number3(id self, SEL _cmd, id object, unsigned long a, unsigned long b, unsigned long d)
+{
+	render_ignore_id_number2(self, _cmd, object, a, b);
+	(void)d;
+}
+
 static void
 render_ignore_numbers3(id self, SEL _cmd, unsigned long a, unsigned long b, unsigned long c)
 {
@@ -6282,6 +6337,16 @@ device_max_layers(id self, SEL _cmd)
 }
 
 static uint64_t
+device_shared_memory(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	uint64_t bytes = 0;
+	size_t size = sizeof(bytes);
+	return sysctlbyname("hw.memsize", &bytes, &size, NULL, 0) == 0 ? bytes : 0;
+}
+
+static uint64_t
 device_working_set(id self, SEL _cmd)
 {
 	(void)self;
@@ -6638,7 +6703,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("dealloc"), (IMP)function_dealloc, "v@:");
 		class_addMethod(c, S("name"), (IMP)function_name_of, "@@:");
 		class_addMethod(c, S("functionType"), (IMP)function_type, "Q@:");
-		class_addMethod(c, S("functionConstantsDictionary"), (IMP)function_empty_dictionary, "@@:");
+		class_addMethod(c, S("functionConstantsDictionary"), (IMP)function_constants_dictionary, "@@:");
 		class_addMethod(c, S("vertexAttributes"), (IMP)function_empty_array, "@@:");
 		class_addMethod(c, S("stageInputAttributes"), (IMP)function_empty_array, "@@:");
 		class_addMethod(c, S("patchType"), (IMP)object_zero, "Q@:");
@@ -6654,6 +6719,7 @@ register_object_classes(Class device)
 	if ((c = object_class("B2LMetalLibrary", library)) != Nil) {
 		class_addMethod(c, S("dealloc"), (IMP)library_dealloc, "v@:");
 		class_addMethod(c, S("functionNames"), (IMP)library_function_names, "@@:");
+		class_addMethod(c, S("externFunctionNames"), (IMP)function_empty_array, "@@:");
 		class_addMethod(c, S("newFunctionWithName:"), (IMP)library_new_function, "@@:@");
 		class_addMethod(c, S("newFunctionWithName:constantValues:error:"), (IMP)library_new_function_constants,
 		    "@@:@@^@");
@@ -6742,6 +6808,10 @@ register_object_classes(Class device)
 		class_addMethod(c, S("useResource:usage:stages:"), (IMP)render_ignore_id_number2, "v@:@QQ");
 		class_addMethod(c, S("useHeap:"), (IMP)object_nothing_id, "v@:@");
 		class_addMethod(c, S("useHeap:stages:"), (IMP)render_ignore_id_number, "v@:@Q");
+		class_addMethod(c, S("useResources:count:usage:"), (IMP)render_ignore_id_number2, "v@:r^@QQ");
+		class_addMethod(c, S("useResources:count:usage:stages:"), (IMP)render_ignore_id_number3, "v@:r^@QQQ");
+		class_addMethod(c, S("useHeaps:count:"), (IMP)object_ignore_pointer_count, "v@:r^@Q");
+		class_addMethod(c, S("useHeaps:count:stages:"), (IMP)render_ignore_id_number2, "v@:r^@QQ");
 		class_addMethod(c, S("textureBarrier"), (IMP)object_nothing, "v@:");
 		class_addMethod(c, S("updateFence:afterStages:"), (IMP)encoder_fence_stages, "v@:@Q");
 		class_addMethod(c, S("waitForFence:beforeStages:"), (IMP)encoder_fence_stages, "v@:@Q");
@@ -6819,6 +6889,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("useResource:usage:"), (IMP)render_ignore_id_number, "v@:@Q");
 		class_addMethod(c, S("useResources:count:usage:"), (IMP)render_ignore_id_number2, "v@:r^@QQ");
 		class_addMethod(c, S("useHeap:"), (IMP)object_nothing_id, "v@:@");
+		class_addMethod(c, S("useHeaps:count:"), (IMP)object_ignore_pointer_count, "v@:r^@Q");
 		class_addMethod(c, S("updateFence:"), (IMP)encoder_fence, "v@:@");
 		class_addMethod(c, S("waitForFence:"), (IMP)encoder_fence, "v@:@");
 		class_addMethod(c, S("dispatchType"), (IMP)compute_dispatch_type, "Q@:");
@@ -6934,6 +7005,8 @@ register_object_classes(Class device)
 		class_addMethod(c, S("dealloc"), (IMP)cmdbuf_dealloc, "v@:");
 		class_addMethod(c, S("commit"), (IMP)cmdbuf_commit, "v@:");
 		class_addMethod(c, S("commitAndWaitUntilSubmitted"), (IMP)cmdbuf_commit, "v@:");
+		class_addMethod(c, S("commitWithDeadline:"), (IMP)cmdbuf_commit, "v@:Q");
+		class_addMethod(c, S("commitAndWaitUntilSubmittedWithDeadline:"), (IMP)cmdbuf_commit, "v@:Q");
 		class_addMethod(c, S("enqueue"), (IMP)cmdbuf_enqueue, "v@:");
 		class_addMethod(c, S("waitUntilCompleted"), (IMP)cmdbuf_wait, "v@:");
 		class_addMethod(c, S("waitUntilScheduled"), (IMP)cmdbuf_wait_scheduled, "v@:");
@@ -6984,6 +7057,9 @@ register_object_classes(Class device)
 	class_addMethod(device, S("maxFragmentSamplers"), (IMP)device_max_fragment_samplers, "Q@:");
 	class_addMethod(device, S("gpuCoreCount"), (IMP)device_core_count, "Q@:");
 	class_addMethod(device, S("recommendedMaxWorkingSetSize"), (IMP)device_working_set, "Q@:");
+	/* Round 159 (Measure, boot 175): all the memory is the processor's too, and none is the GPU's alone. */
+	class_addMethod(device, S("sharedMemorySize"), (IMP)device_shared_memory, "Q@:");
+	class_addMethod(device, S("dedicatedMemorySize"), (IMP)object_zero, "Q@:");
 	class_addMethod(device, S("supportsFamily:"), (IMP)device_supports_family, "B@:q");
 	class_addMethod(device, S("supportsSampleCount:"), (IMP)device_supports_samples, "B@:Q");
 	class_addMethod(device, S("supportsTextureSampleCount:"), (IMP)device_supports_samples, "B@:Q");

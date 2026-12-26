@@ -708,8 +708,7 @@ pixel_format(uint32_t mtl)
 	case 124: return PIPE_FORMAT_R32G32B32A32_SINT;
 	case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
 	/* Round 122 (boot 121): ETC2 and ASTC, which the Mali reads itself. Weather
-	 * ended on an 8x8 one it was refused, Photos on a 4x4 one. The HDR ones
-	 * (222-236) are still refused. */
+	 * ended on an 8x8 one it was refused, Photos on a 4x4 one. */
 	case 170: return PIPE_FORMAT_ETC2_R11_UNORM;
 	case 172: return PIPE_FORMAT_ETC2_R11_SNORM;
 	case 174: return PIPE_FORMAT_ETC2_RG11_UNORM;
@@ -748,6 +747,22 @@ pixel_format(uint32_t mtl)
 	case 216: return PIPE_FORMAT_ASTC_10x10;
 	case 217: return PIPE_FORMAT_ASTC_12x10;
 	case 218: return PIPE_FORMAT_ASTC_12x12;
+	/* Round 159: the HDR ones, 222 to 236. The Mali has one way of reading a block that is not sRGB, and it takes
+	 * both kinds, each value a half (Panfrost's table: ASTC_2D_HDR). */
+	case 222: return PIPE_FORMAT_ASTC_4x4;
+	case 223: return PIPE_FORMAT_ASTC_5x4;
+	case 224: return PIPE_FORMAT_ASTC_5x5;
+	case 225: return PIPE_FORMAT_ASTC_6x5;
+	case 226: return PIPE_FORMAT_ASTC_6x6;
+	case 228: return PIPE_FORMAT_ASTC_8x5;
+	case 229: return PIPE_FORMAT_ASTC_8x6;
+	case 230: return PIPE_FORMAT_ASTC_8x8;
+	case 231: return PIPE_FORMAT_ASTC_10x5;
+	case 232: return PIPE_FORMAT_ASTC_10x6;
+	case 233: return PIPE_FORMAT_ASTC_10x8;
+	case 234: return PIPE_FORMAT_ASTC_10x10;
+	case 235: return PIPE_FORMAT_ASTC_12x10;
+	case 236: return PIPE_FORMAT_ASTC_12x12;
 	case 250: return PIPE_FORMAT_Z16_UNORM;
 	case 252: return PIPE_FORMAT_Z32_FLOAT;
 	case 253: return PIPE_FORMAT_S8_UINT;
@@ -759,7 +774,7 @@ pixel_format(uint32_t mtl)
 	 * bits and no room above white (see texture_template). */
 	case 552: case 554: return PIPE_FORMAT_B8G8R8A8_UNORM;
 	case 553: case 555: return PIPE_FORMAT_B8G8R8A8_SRGB;
-	default: return PIPE_FORMAT_NONE;   /* A1BGR5, BC, ASTC HDR */
+	default: return PIPE_FORMAT_NONE;   /* A1BGR5, BC */
 	}
 }
 
@@ -3522,7 +3537,8 @@ struct b2l_mtl_function {
 	uint32_t index;
 	void *mem;
 	struct air_constant_value *constants;
-	unsigned num_constants;
+	struct air_constant_decl *decls;        /* round 159: their names and types, as the module has them */
+	unsigned num_constants, num_decls;
 	int32_t stage;
 	pthread_mutex_t lock;
 	nir_shader *nir;                        /* translated and cleaned up, kept for every pipeline */
@@ -3588,6 +3604,8 @@ function_new(struct b2l_mtl_library *l, uint32_t index, const struct b2l_mtl_con
 		f->num_constants = air_module_function_constants(f->mem, mf->bitcode, mf->bitcode_size, &f->constants);
 		num_decls = air_module_function_constant_decls(f->mem, mf->bitcode, mf->bitcode_size, &decls);
 	}
+	f->decls = decls;
+	f->num_decls = num_decls;
 	unsigned unmatched = 0;
 	for (uint32_t i = 0; i < count; i++) {
 		int32_t want = given[i].index;
@@ -3672,6 +3690,20 @@ function_arguments_off(struct b2l_mtl_function *f, uint32_t off[B2L_MTL_MOST_ARG
 	memcpy(off, info.args_off, sizeof(info.args_off));
 	ralloc_free(mem);
 	return info.num_args != 0;
+}
+
+/* b2l_mtl.h, version 15 */
+static bool
+function_constant(struct b2l_mtl_function *f, uint32_t which, struct b2l_mtl_constant_decl *decl)
+{
+	if (f == NULL || which >= f->num_decls) {
+		return false;
+	}
+	*decl = (struct b2l_mtl_constant_decl){
+		.name = f->decls[which].name, .type = f->decls[which].type_name, .index = f->decls[which].index,
+		.required = f->decls[which].required,
+	};
+	return true;
 }
 
 static int32_t
@@ -8997,6 +9029,7 @@ static const struct b2l_mtl_api api = {
 	.work_wait = work_wait,
 	.function_library = function_library,
 	.function_arguments_off = function_arguments_off,
+	.function_constant = function_constant,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
@@ -9004,5 +9037,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 14 add to the end */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 15 add to the end */
 }
