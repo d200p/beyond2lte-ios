@@ -37,7 +37,12 @@ changes are marked "S10 port". Two were defects that show only on a container of
 - giving back blocks scattered over all the chunks at once passed the limit of the internal pool's queue, and the volume
   went read-only. What is given back in a transaction is now limited by the chunks it touches; the rest waits its turn.
 
-A transaction is closed at most 5 s after it began (`b2l_apfs_commit_ms`), so a forced restart loses at most that. Volumes
+A transaction is closed at most 5 s after it began (`b2l_apfs_commit_ms`), so a forced restart loses at most that; what a
+program saves with `fsync(2)`, `F_FULLFSYNC` or `F_BARRIERFSYNC` is on the flash when the call returns. Since round 157 that is a
+transaction of its own only when the file has other blocks, another length, name or attribute than in the last one: bytes
+written over others in the same blocks (sqlite's log, most of the time) need the flash's cache flushed and no more. Only the
+time of such a write waits for the next transaction. In 13 minutes of boot 169 there were 9799 transactions for 10452 of these
+calls, of some 130 KB each. `b2l_apfs_spare=0`: a transaction each, as before; at the unmount the log says how many were spared. Volumes
 are unmounted in order by a normal restart and by the restart into the recovery. The swap file stays on the root
 (`/private/b2l-swapfile`).
 

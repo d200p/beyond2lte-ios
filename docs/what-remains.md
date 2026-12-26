@@ -62,8 +62,7 @@ written: a round of its own, with the owner's word for the download and for the 
 
 ## Many small commits
 
-`apfs-rw: unmounted` after 13 min of boot 169: 9799 commits for 10452 fsyncs. Every `fsync(2)`, `F_FULLFSYNC` and `F_BARRIERFSYNC` closes a
-transaction of its own, and a transaction writes the space manager, the bitmaps and the trees it touched however little changed: `locationd`
-writes 11 MB of its own at a start and 108 MB reach the flash. Most of these are sqlite writing its log over the same blocks again, where
-the only metadata changed are the times. To be measured, then: no commit for a file whose blocks and length are those of the last one,
-only the flash's cache flushed.
+Round 157 spares those that a file does not need (`docs/apfs-data-volume.md`, "The driver"). To be read in the first boot with it:
+`apfs-rw: unmounted: ... commits ..., ... fsyncs, ... of them without a commit`, and `B2L UFS PERF` against boot 170 (1296 MB in the first
+three and a half minutes, 5 to 9 MB each half minute at rest). What is left then: the size of a transaction (the space manager and the bitmaps
+are written whole), and several calls in the same moment sharing one.

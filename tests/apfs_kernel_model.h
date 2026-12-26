@@ -293,6 +293,7 @@ typedef int errno_t;
 #define vnode_recycle(vp) ((vp)->recycle = true)
 #define vnode_update_identity(...) ((void)0)
 #define vnode_startwrite(vp) ((void)0)
+#define vnode_waitforwrites(vp, n, flag, time, what) ((void)(vp), 0)    /* (one thread: none is on its way) */
 #define VNODE_UPDATE_PARENT 1
 #define VNODE_UPDATE_NAME 2
 #define ubc_getsize(vp) ((int64_t)(vp)->size)

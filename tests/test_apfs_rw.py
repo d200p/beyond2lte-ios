@@ -27,7 +27,7 @@ d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
 CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'ahead', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone',
-         'refused', 'emptied', 'classes', 'swap', 'marks')
+         'refused', 'emptied', 'classes', 'swap', 'marks', 'spared')
 
 
 def body():
@@ -103,7 +103,8 @@ def main():
                 run(program, folder, case, 90000 if case == 'pieces' else 70000)
                 print('%s: passed' % case)
         for seed in range(first, first + count):
-            print('seed %d: %s: passed' % (seed, run(program, folder, 'random', 70000 + seed % 5 * 6000, str(seed), '12')))
+            for kind in ('random', 'synced'):       # (synced: with programs that keep a database, round 157)
+                print('%s, seed %d: %s: passed' % (kind, seed, run(program, folder, kind, 70000 + seed % 5 * 6000, str(seed), '12')))
 
 
 if __name__ == '__main__':

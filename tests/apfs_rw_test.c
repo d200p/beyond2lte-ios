@@ -358,7 +358,7 @@ fill(const char *name, uint64_t keep)
 
 		rw_lock(VOLUME);
 		rw_begin(VOLUME);
-		error = rw_changed(VOLUME, apfs_fs_map(&VOLUME->rm_v, NODE(vp)->n_id, at / DB, MIN(SPACE() - keep, 4096ull), true, &p, &run),
+		error = rw_changed(VOLUME, NODE(vp), apfs_fs_map(&VOLUME->rm_v, NODE(vp)->n_id, at / DB, MIN(SPACE() - keep, 4096ull), true, &p, &run),
 		    "filling");
 		rw_unlock(VOLUME);
 		at += run * DB;
@@ -1218,9 +1218,9 @@ pieces(const char *name, uint64_t count)
 		rw_lock(VOLUME);
 		CHECK(rw_may_change(VOLUME, 2) == 0);
 		rw_begin(VOLUME);
-		CHECK(rw_changed(VOLUME, apfs_fs_map(&VOLUME->rm_v, NODE(vp)->n_id, i, 1, true, &p, &run), "pieces") == 0);
+		CHECK(rw_changed(VOLUME, NODE(vp), apfs_fs_map(&VOLUME->rm_v, NODE(vp)->n_id, i, 1, true, &p, &run), "pieces") == 0);
 		rw_begin(VOLUME);
-		CHECK(rw_changed(VOLUME, apfs_fs_map(&VOLUME->rm_v, NODE(gap)->n_id, i, 1, true, &p, &run), "pieces") == 0);
+		CHECK(rw_changed(VOLUME, NODE(gap), apfs_fs_map(&VOLUME->rm_v, NODE(gap)->n_id, i, 1, true, &p, &run), "pieces") == 0);
 		rw_unlock(VOLUME);
 	}
 	CHECK(attribute(vp, 2) == count && attribute(gap, 2) == count);
@@ -1441,7 +1441,7 @@ case_refused(void)
 	rw_lock(VOLUME);
 	CHECK(rw_purge_id(VOLUME, NODE(vp)->n_id) == 0);
 	rw_begin(VOLUME);
-	CHECK(rw_changed(VOLUME, apfs_fs_setxattr(&VOLUME->rm_v, NODE(vp)->n_id, "a", "b", 1, 0), "") == ENOENT);
+	CHECK(rw_changed(VOLUME, NODE(vp), apfs_fs_setxattr(&VOLUME->rm_v, NODE(vp)->n_id, "a", "b", 1, 0), "") == ENOENT);
 	{
 		uint32_t n;
 
@@ -1771,6 +1771,281 @@ case_marks(void)
 	ALIVE();
 }
 
+/*
+ * fsync(2) without a commit (round 157): of a file of which only bytes are new, over others. And with one as soon as anything
+ * else of it is: each of these is on the device after the crash that follows.
+ */
+static bool
+synced_with(vnode_t vp, uint64_t commits)
+{
+	static int turn;
+	const uint64_t was = VOLUME->rm_commits, spared = VOLUME->rm_spared, flushes = VOLUME->rm_n_flush;
+	const bool dirty = VOLUME->rm_dirty;
+
+	CHECK((turn++ % 3 == 0 ? fsync_it(vp) : ioctl_it(vp, turn % 3 == 0 ? F_FULLFSYNC : F_BARRIERFSYNC, NULL)) == 0);
+	CHECK(VOLUME->rm_n_flush > flushes);            /* (never without a flush) */
+	return VOLUME->rm_commits == was + commits && VOLUME->rm_spared == spared + (commits == 0 && dirty);
+}
+
+static vnode_t
+after_crash(vnode_t vp, const char *name)
+{
+	vnode_put(vp);
+	crash();
+	CHECK(mount_it() == 0);
+	CHECK(lookup(root, name, 0, &vp) == 0);
+	return vp;
+}
+
+static void
+case_spared(void)
+{
+	static uint8_t is[70000], b[70000];
+	vnode_t vp = opened(root, "log", VREG), other = opened(root, "other", VREG), tvp;
+	struct vnode_attr va;
+	struct vnop_setattr_args set = { .a_vap = &va };
+	struct vnop_getattr_args get = { .a_vap = &va };
+	uint64_t time;
+	uint32_t flags;
+	size_t n;
+
+	memset(is, 1, 65536);
+	CHECK(put_bytes(vp, 0, is, 65536, 0) == 0 && synced_with(vp, 1));
+	CHECK(put_bytes(other, 0, is, 100, 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	for (int i = 2; i < 60; i++) {
+		const uint32_t off = rnd(60000), len = 1 + rnd(5000);
+
+		memset(is + off, i, len);
+		CHECK(put_bytes(vp, off, is + off, len, 0) == 0);
+		if (i % 3 == 0) {                       /* (somebody else's file grows: that is not this one's business) */
+			CHECK(put_bytes(other, 0, "x", 1, IO_APPEND) == 0);
+		}
+		if (i % 7 == 0) {
+			CHECK(rw_commit(VOLUME, false) == 0);
+		}
+		if (i % 5 == 0) {                       /* (written with IO_SYNC: the same) */
+			const uint64_t was = VOLUME->rm_commits;
+
+			CHECK(put_bytes(vp, off, is + off, len, IO_SYNC) == 0 && VOLUME->rm_commits == was);
+		} else {
+			CHECK(synced_with(vp, 0));
+		}
+		if (i % 4 == 0) {
+			vnode_put(other);
+			vp = after_crash(vp, "log");
+			other = opened(root, "other", VREG);
+			CHECK(get_bytes(vp, 0, b, sizeof(b)) == 65536 && memcmp(b, is, 65536) == 0);
+			/* (a node that has just come: nobody knows what was done to its file before, so once with a commit) */
+			CHECK(put_bytes(vp, 0, is, 1, 0) == 0 && synced_with(vp, 1));
+		}
+	}
+	/* the time of such a write comes with the next commit */
+	CHECK(put_bytes(vp, 0, is, 1, 0) == 0 && synced_with(vp, 0));
+	time = attribute(vp, 1);
+	CHECK(rw_commit(VOLUME, true) == 0);
+	vnode_put(other);
+	vp = after_crash(vp, "log");
+	CHECK(attribute(vp, 1) == time);
+	for (int op = 0; op < 17; op++) {
+		CHECK(put_bytes(vp, 5, "before", 6, 0) == 0 && fsync_it(vp) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+		CHECK(put_bytes(vp, 5, "before", 6, 0) == 0 && synced_with(vp, 0));
+		switch (op) {
+		case 0:         /* longer; and not twice for the same */
+			CHECK(put_bytes(vp, 0, "0123456789", 10, IO_APPEND) == 0 && synced_with(vp, 1) && synced_with(vp, 0));
+			vp = after_crash(vp, "log");
+			CHECK(attribute(vp, 0) == 65546 && get_bytes(vp, 65536, b, 100) == 10 && memcmp(b, "0123456789", 10) == 0);
+			break;
+		case 1:         /* longer, and committed for somebody else meanwhile */
+			CHECK(put_bytes(vp, 0, is, 5000, IO_APPEND) == 0 && rw_commit(VOLUME, false) == 0);
+			CHECK(synced_with(vp, 1));      /* (its last block came with the push) */
+			CHECK(put_bytes(vp, 0, "0123456789", 10, IO_APPEND) == 0 && rw_commit(VOLUME, false) == 0);
+			CHECK(synced_with(vp, 0));      /* (in that block: the length is out, the bytes go now) */
+			CHECK(put_bytes(vp, 70546, "ABC", 3, 0) == 0 && rw_commit(VOLUME, true) == 0 && synced_with(vp, 0));
+			vp = after_crash(vp, "log");
+			CHECK(get_bytes(vp, 70546, b, 100) == 10 && memcmp(b, "ABC3456789", 10) == 0);
+			CHECK(get_bytes(vp, 65546, b, 5000) == 5000 && memcmp(b, is, 5000) == 0);
+			/* longer within the block it has: nothing but the length says so */
+			CHECK(put_bytes(vp, 0, is, 1, 0) == 0 && fsync_it(vp) == 0 && put_bytes(vp, 0, is, 1, 0) == 0 && synced_with(vp, 0));
+			CHECK(put_bytes(vp, 0, "more", 4, IO_APPEND) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(attribute(vp, 0) == 70560 && get_bytes(vp, 70546, b, 100) == 14 && memcmp(b, "ABC3456789more", 14) == 0);
+			break;
+		case 2:         /* shorter */
+			CHECK(set_size(vp, 30000) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(attribute(vp, 0) == 30000);
+			break;
+		case 3:         /* a hole; bytes in it: blocks, and no other length */
+			CHECK(set_size(vp, 900000) == 0 && synced_with(vp, 1));
+			CHECK(put_bytes(vp, 500000, "in the hole", 11, 0) == 0 && synced_with(vp, 1));
+			CHECK(put_bytes(vp, 500003, "THE", 3, 0) == 0 && synced_with(vp, 0));
+			vp = after_crash(vp, "log");
+			CHECK(attribute(vp, 0) == 900000 && get_bytes(vp, 500000, b, 11) == 11 && memcmp(b, "in THE hole", 11) == 0);
+			break;
+		case 4:
+			CHECK(set_attribute(vp, "mark", "value", 5) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(attr_size(vp, "mark", 0, &n) == 0 && n == 5);
+			CHECK(put_bytes(vp, 0, is, 1, 0) == 0 && fsync_it(vp) == 0 && put_bytes(vp, 0, is, 1, 0) == 0 && synced_with(vp, 0));
+			CHECK(set_attribute(vp, "com.apple.ResourceFork", is, 9000) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(attr_size(vp, "com.apple.ResourceFork", 0, &n) == 0 && n == 9000);
+			break;
+		case 5: {
+			struct vnop_removexattr_args r = { .a_vp = vp, .a_name = "mark" };
+
+			CHECK(apfs_rw_removexattr(&r) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(attr_size(vp, "mark", 0, &n) == ENOATTR);
+			break;
+		}
+		case 6:         /* who may, and a time that a program sets */
+			VATTR_INIT(&va);
+			VATTR_SET(&va, va_mode, 0600);
+			set.a_vp = vp;
+			CHECK(apfs_rw_setattr(&set) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			VATTR_INIT(&va);
+			VATTR_WANTED(&va, va_mode);
+			get.a_vp = vp;
+			CHECK(apfs_rw_getattr(&get) == 0 && (va.va_mode & 07777) == 0600);
+			break;
+		case 7:
+			VATTR_INIT(&va);
+			VATTR_SET(&va, va_modify_time, ((struct timespec){ 1234567, 0 }));
+			set.a_vp = vp;
+			CHECK(apfs_rw_setattr(&set) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(attribute(vp, 1) == 1234567ull * NSEC_PER_SEC);
+			break;
+		case 8:
+			CHECK(cas_flags(vp, 0, UF_TRACKED, &flags) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(flags_of(vp) == UF_TRACKED);
+			break;
+		case 9:
+			flags = 77;
+			CHECK(ioctl_it(vp, RAMFSIOC_SET_GENCOUNT, &flags) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(ioctl_it(vp, RAMFSIOC_GET_GENCOUNT, &flags) == 0 && flags == 77);
+			break;
+		case 10: {      /* another name, and that one gone */
+			struct componentname c = cn("log2", CREATE);
+			struct vnop_link_args l = { .a_vp = vp, .a_tdvp = root, .a_cnp = &c };
+
+			CHECK(apfs_rw_link(&l) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log2");
+			CHECK(put_bytes(vp, 0, is, 1, 0) == 0 && fsync_it(vp) == 0 && put_bytes(vp, 0, is, 1, 0) == 0 && synced_with(vp, 0));
+			CHECK(unlink_name(root, "log2") == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(lookup(root, "log2", 0, &tvp) == ENOENT);
+			break;
+		}
+		case 11:
+			CHECK(rename_names(root, "log", root, "moved", 0) == 0 && synced_with(vp, 1));
+			vp = after_crash(vp, "moved");
+			CHECK(lookup(root, "log", 0, &tvp) == ENOENT && rename_names(root, "moved", root, "log", 0) == 0);
+			break;
+		case 12:        /* two names exchanged: either file's fsync has it */
+		case 13:
+			tvp = opened(root, "second", VREG);
+			CHECK(put_bytes(tvp, 0, "second", 6, 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+			CHECK(rename_names(root, "log", root, "second", VFS_RENAME_SWAP) == 0 && synced_with(op == 12 ? vp : tvp, 1));
+			vnode_put(tvp);
+			vp = after_crash(vp, "log");
+			CHECK(attribute(vp, 0) == 6 && rename_names(root, "log", root, "second", VFS_RENAME_SWAP) == 0);
+			vnode_put(vp);
+			vp = opened(root, "log", VREG);
+			CHECK(attribute(vp, 0) == 900000);
+			break;
+		case 14:        /* a new file: its bytes, and that it is there */
+			tvp = opened(root, "new", VREG);
+			CHECK(put_bytes(tvp, 0, "new", 3, 0) == 0 && synced_with(tvp, 1));
+			vnode_put(tvp);
+			vnode_put(after_crash(vp, "new"));
+			vp = opened(root, "log", VREG);
+			break;
+		case 15:        /* its node gone and come again, with what was not committed */
+			CHECK(put_bytes(vp, 0, "end", 3, IO_APPEND) == 0);
+			vnode_put(vp);
+			vnodes_reuse(100);
+			vp = opened(root, "log", VREG);
+			CHECK(synced_with(vp, 1));
+			vp = after_crash(vp, "log");
+			CHECK(attribute(vp, 0) == 900003);
+			break;
+		case 16:        /* a folder: always; b2l_apfs_spare=0: everything, always */
+			for (int way = 0; way < 3; way++) {
+				CHECK(put_bytes(vp, 0, "x", 1, 0) == 0 && synced_with(root, 1));
+			}
+			apfs_rw_spare = 0;
+			CHECK(put_bytes(vp, 0, "x", 1, 0) == 0 && synced_with(vp, 1));
+			apfs_rw_spare = 1;
+			break;
+		}
+		CHECK(vp->type == VREG);
+		ALIVE();
+	}
+	vnode_put(vp);
+	/* a compressed file made a plain one, and a plain one that is said to be compressed */
+	vp = packed_file("squeezed", 12, 200000);
+	CHECK(fsync_it(vp) == 0 && put_bytes(other = opened(root, "other", VREG), 0, "x", 1, 0) == 0 && synced_with(vp, 0));
+	vnode_put(other);
+	CHECK(put_bytes(vp, 7, plain_bytes + 7, 1, 0) == 0 && synced_with(vp, 1));      /* (written to: a plain one first) */
+	vp = after_crash(vp, "squeezed");
+	CHECK(flags_of(vp) == UF_NODUMP);
+	is_plain_bytes(vp, 200000);
+	(void)fork_put(vp, 12, 200000, 65536);
+	head_put(vp, 12, 200000, "", 0);
+	CHECK(fsync_it(vp) == 0 && put_bytes(vp, 0, plain_bytes, 1, 0) == 0 && synced_with(vp, 0));
+	CHECK(cas_flags(vp, UF_NODUMP, UF_COMPRESSED | UF_NODUMP, &flags) == 0 && synced_with(vp, 1));
+	vp = after_crash(vp, "squeezed");
+	CHECK(flags_of(vp) == (UF_COMPRESSED | UF_NODUMP));
+	is_plain_bytes(vp, 200000);
+	vnode_put(vp);
+}
+
+/* A program that keeps a database: bytes over others in a file that stays as long, and fsync(2); the others go on meanwhile */
+static bool syncing;
+static uint64_t synced;
+
+static void
+database(void)
+{
+	const int d = (int)rnd(DIRS), f = (int)rnd(FILES);
+	struct file *m = &files[d][f];
+	vnode_t dvp, vp = NULLVP;
+	char name[8];
+
+	if (!m->there || m->size == 0 || power_gone) {
+		return;
+	}
+	dvp = directory(d);
+	(void)snprintf(name, sizeof(name), "f%d", f);
+	CHECK(lookup(dvp, name, 0, &vp) == 0);
+	for (int times = 1 + (int)rnd(4); times > 0 && !power_gone; times--) {
+		const bool longer = rnd(5) == 0 && m->size <= BIG - 300;        /* (by little: often within its last block) */
+		const uint32_t off = longer ? m->size : rnd(m->size), some = 1 + rnd(longer ? 300 : 9000),
+		    n = longer ? some : MIN(some, m->size - off);
+
+		for (uint32_t i = 0; i < n; i++) {
+			bytes[i] = (uint8_t)rnd(256);
+		}
+		m->sure = false;
+		if (went(put_bytes(vp, off, bytes, n, 0), d, f)) {
+			memcpy(m->data + off, bytes, n);
+			m->size = MAX(m->size, off + n);
+		}
+		if (rnd(4) != 0) {
+			CHECK(fsync_it(vp) == 0);
+			m->sure = !power_gone;
+			synced++;
+		}
+	}
+	vnode_put(vp);
+	vnode_put(dvp);
+}
+
 static void
 case_random(int rounds)
 {
@@ -1796,6 +2071,9 @@ case_random(int rounds)
 		behind_commits = behind_dies = false;
 		for (int i = 0; i < n && !power_gone; i++, steps++) {
 			step();
+			if (syncing) {
+				database();
+			}
 		}
 		behind = NULL;
 		if (r % 3 == 2 && !power_gone) {
@@ -1835,7 +2113,7 @@ case_random(int rounds)
 	fprintf(stdout, "%llu steps, %d crashes; %llu writes, %llu truncations, %llu removals, %llu renames, %llu clones, %llu fsyncs, "
 	    "%llu refused for want of room; %llu blocks written\n", (unsigned long long)steps, rounds, (unsigned long long)counts[0],
 	    (unsigned long long)counts[1], (unsigned long long)counts[2], (unsigned long long)counts[3], (unsigned long long)counts[4],
-	    (unsigned long long)counts[5], (unsigned long long)counts[7], (unsigned long long)dev_writes);
+	    (unsigned long long)(counts[5] + synced), (unsigned long long)counts[7], (unsigned long long)dev_writes);
 }
 
 int
@@ -1849,6 +2127,7 @@ main(int argc, char **argv)
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "refused", case_refused }, { "emptied", case_emptied },
 		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
+		{ "spared", case_spared },
 	};
 	const uint32_t absent = 0xffffffffu, zeroes = 0xfffffffeu;
 	uint32_t *map, held = 0;
@@ -1876,7 +2155,7 @@ main(int argc, char **argv)
 	CHECK((stable = malloc(disk_blocks * DB)) != NULL);
 	memcpy(stable, disk, disk_blocks * DB);
 	CHECK(mount_it() == 0);
-	if (strcmp(argv[4], "random") == 0) {
+	if (strcmp(argv[4], "random") == 0 || (syncing = strcmp(argv[4], "synced") == 0)) {
 		case_random(argc > 6 ? atoi(argv[6]) : 12);
 		found = true;
 	}
