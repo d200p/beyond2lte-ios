@@ -179,6 +179,7 @@ python3 tests/test_surface_layout.py
 python3 tests/test_surface_event.py
 python3 tests/test_pace.py
 python3 tests/test_answer.py
+python3 tests/test_cputop.py
 python3 tests/test_kernel_checks.py
 python3 tests/test_flip.py
 python3 tests/test_framebuffer_swap.py

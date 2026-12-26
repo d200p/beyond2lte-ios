@@ -160,6 +160,7 @@ struct apfs_rwmount {
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
 	uint64_t             rm_commits, rm_commit_us, rm_commit_us_max, rm_ops, rm_fsyncs, rm_purged;
+	uint64_t             rm_wrote;          /* bytes of the commits' own: what is not a file's (round 158) */
 	uint64_t             rm_spared;         /* fsyncs that needed no commit, though there was one to make (round 157) */
 	/* where the time goes (microseconds, counts): kern.apfs_rw */
 	uint64_t             rm_t_dread, rm_n_dread, rm_t_dwrite, rm_n_dwrite, rm_t_flush, rm_n_flush;
@@ -307,6 +308,7 @@ rw_dev_write(void *ctx, uint64_t off, const void *buf, size_t len)
 
 	rm->rm_t_dwrite += rw_us(t0);
 	rm->rm_n_dwrite++;
+	rm->rm_wrote += len;
 	return error;
 }
 
@@ -3856,8 +3858,8 @@ apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 	}
 	lck_mtx_unlock(&rm->rm_wake);
 	error = rw_commit(rm, false);
-	printf("apfs-rw: unmounted: %llu commits (%llu ms in them, the longest %llu ms), %llu operations, %llu fsyncs, %llu of them without a commit%s\n",
-	    (unsigned long long)rm->rm_commits, (unsigned long long)rm->rm_commit_us / 1000,
+	printf("apfs-rw: unmounted: %llu commits (%llu MB of their own, %llu ms in them, the longest %llu ms), %llu operations, %llu fsyncs, %llu of them without a commit%s\n",
+	    (unsigned long long)rm->rm_commits, (unsigned long long)rm->rm_wrote >> 20, (unsigned long long)rm->rm_commit_us / 1000,
 	    (unsigned long long)rm->rm_commit_us_max / 1000, (unsigned long long)rm->rm_ops, (unsigned long long)rm->rm_fsyncs,
 	    (unsigned long long)rm->rm_spared, rm->rm_broken ? "; BROKEN, the last changes not written" : "");
 	lck_mtx_lock(&apfs_rw_list_lock);

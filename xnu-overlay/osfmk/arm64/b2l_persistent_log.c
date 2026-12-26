@@ -73,7 +73,32 @@ extern char *proc_name_address(struct proc *p);
  */
 #define B2L_CPUTOP_SLOTS 768u
 #define B2L_CPUTOP_SHOW  8u
-struct b2l_cputop_entry { int pid; uint64_t total; };
+struct b2l_cputop_entry { int pid; uint64_t total, wrote; };
+/*
+ * Round 158: and the six that wrote the most to the storage, when it was more than 16 MB. Boot 174 wrote 2.2 GB in its first four
+ * minutes, and whose it was had to be guessed from the files. (What a commit of APFS writes is of the task whose fsync(2) made it.)
+ *   B2L WRITERS: N MB: name(pid)=MB ...
+ */
+#define B2L_WRITERS_SHOW 6u
+#define B2L_WRITERS_LEAST (16ull << 20)
+struct b2l_top_task { int pid; uint64_t delta; char name[20]; };
+
+/* TASK among the MOST that have the greatest DELTA, SHOWN of them so far; how many there are then */
+static unsigned b2l_top_put(struct b2l_top_task *top, unsigned shown, unsigned most, task_t task, int pid, uint64_t delta)
+{
+    unsigned at = shown < most ? shown : most - 1;
+    if (delta == 0 || (shown == most && delta <= top[at].delta)) return shown;
+    while (at > 0 && top[at - 1].delta < delta) { top[at] = top[at - 1]; at--; }
+    top[at].pid = pid;
+    top[at].delta = delta;
+    const char *name = "kernel_task";
+    if (task != kernel_task) {
+        void *p = get_bsdtask_info(task);
+        name = p ? proc_name_address((struct proc *)p) : "?";
+    }
+    strlcpy(top[at].name, name ? name : "?", sizeof(top[at].name));
+    return shown < most ? shown + 1 : shown;
+}
 /*
  * Round 148: which of the kernel's threads work in the dark. Boot 156 lay there with its display off and the kernel took
  * 3 s of each 30. (launchd's 2 s were its sync() of every volume: the sampler that said so went in round 149.)
@@ -90,40 +115,39 @@ static unsigned b2l_cputop_prev_count;
 static uint64_t b2l_cputop_last_abs;
 static void b2l_cputop_report(void)
 {
-    struct { int pid; uint64_t delta; char name[20]; } top[B2L_CPUTOP_SHOW];
-    unsigned shown = 0, count = 0;
-    uint64_t now = mach_absolute_time(), busy = 0;
+    struct b2l_top_task top[B2L_CPUTOP_SHOW], writers[B2L_WRITERS_SHOW];
+    unsigned shown = 0, count = 0, writing = 0;
+    uint64_t now = mach_absolute_time(), busy = 0, written = 0;
     bool first = b2l_cputop_last_abs == 0;
     task_t task;
     memset(top, 0, sizeof(top));
+    memset(writers, 0, sizeof(writers));
     lck_mtx_lock(&tasks_threads_lock);
     queue_iterate(&tasks, task, task_t, tasks) {
         if (count >= B2L_CPUTOP_SLOTS) break;
         struct recount_times_mach t = recount_task_times(task);
-        uint64_t total = t.rtm_user + t.rtm_system, prev = 0;
+        uint64_t total = t.rtm_user + t.rtm_system, prev = 0, wrote = 0, wrote_before = 0;
+        /* (counted by whoever reads and writes, without a lock: the one may be a request ahead of the other) */
+        if (task->task_io_stats != NULL) {
+            uint64_t all = task->task_io_stats->total_io.size, reads = task->task_io_stats->disk_reads.size;
+            wrote = all > reads ? all - reads : 0;
+        }
         int pid = task == kernel_task ? 0 : task_pid(task);
         bool known = false;
         for (unsigned i = 0; i < b2l_cputop_prev_count; i++) {
-            if (b2l_cputop_prev[i].pid == pid) { prev = b2l_cputop_prev[i].total; known = true; break; }
+            if (b2l_cputop_prev[i].pid == pid) { prev = b2l_cputop_prev[i].total; wrote_before = b2l_cputop_prev[i].wrote; known = true; break; }
         }
         b2l_cputop_next[count].pid = pid;
         b2l_cputop_next[count].total = total;
+        b2l_cputop_next[count].wrote = wrote;
         count++;
         uint64_t delta = known ? (total >= prev ? total - prev : 0) : total;
         busy += delta;
-        if (first || delta == 0) continue;
-        unsigned at = shown < B2L_CPUTOP_SHOW ? shown : B2L_CPUTOP_SHOW - 1;
-        if (shown == B2L_CPUTOP_SHOW && delta <= top[at].delta) continue;
-        while (at > 0 && top[at - 1].delta < delta) { top[at] = top[at - 1]; at--; }
-        top[at].pid = pid;
-        top[at].delta = delta;
-        const char *name = "kernel_task";
-        if (task != kernel_task) {
-            void *p = get_bsdtask_info(task);
-            name = p ? proc_name_address((struct proc *)p) : "?";
-        }
-        strlcpy(top[at].name, name ? name : "?", sizeof(top[at].name));
-        if (shown < B2L_CPUTOP_SHOW) shown++;
+        uint64_t wrote_now = wrote > wrote_before ? wrote - wrote_before : 0;
+        written += wrote_now;
+        if (first) continue;
+        shown = b2l_top_put(top, shown, B2L_CPUTOP_SHOW, task, pid, delta);
+        writing = b2l_top_put(writers, writing, B2L_WRITERS_SHOW, task, pid, wrote_now >> 20);
     }
     lck_mtx_unlock(&tasks_threads_lock);
     memcpy(b2l_cputop_prev, b2l_cputop_next, count * sizeof(b2l_cputop_next[0]));
@@ -142,6 +166,13 @@ static void b2l_cputop_report(void)
         used += snprintf(line + used, sizeof(line) - (size_t)used, " %s(%d)=%llu", top[i].name, top[i].pid, ns / 1000000);
     }
     b2l_early_trace("%s\n", line);
+    if (written >= B2L_WRITERS_LEAST) {
+        used = snprintf(line, sizeof(line), "B2L WRITERS: %llu MB:", written >> 20);
+        for (unsigned i = 0; i < writing && used > 0 && (size_t)used < sizeof(line); i++) {
+            used += snprintf(line + used, sizeof(line) - (size_t)used, " %s(%d)=%llu", writers[i].name, writers[i].pid, writers[i].delta);
+        }
+        b2l_early_trace("%s\n", line);
+    }
     for (unsigned i = 0; i < shown; i++) {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(top[i].delta, &ns);
