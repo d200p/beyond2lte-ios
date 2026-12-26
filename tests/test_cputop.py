@@ -23,6 +23,7 @@ static struct task kernel, *kernel_task = &kernel;
 static void *get_bsdtask_info(task_t t) { return t->p; }
 static char *proc_name_address(struct proc *p) { return p->name; }
 static void copy_name(char *to, const char *from, size_t most) { size_t i = 0; for (; i + 1 < most && from[i]; i++) to[i] = from[i]; to[i] = 0; }
+#undef strlcpy                 /* (a macro of the Macs' own) */
 #define strlcpy copy_name
 ''' + put + r'''
 int main(void)
