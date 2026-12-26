@@ -5,7 +5,7 @@ own (round 161: with a cable in too, what an earlier start has proven at once), 
 (b2l_clock_gates.h) on registers of its own: nothing in a block without power is touched, no bit beside the ones meant,
 nothing written that was there. Then both broken in each way that matters."""
 from pathlib import Path
-import subprocess, tempfile
+import re, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
 HERE = ROOT / "xnu-overlay/iokit/Kernel/arm"
 SRC = r"""
@@ -87,7 +87,7 @@ static int gates(void)
 }
 
 static const unsigned whole = B2L_DARK_SETTLE + B2L_DARK_READINGS;
-static struct b2l_dark_reading at(uint32_t mw, uint32_t disk, int ma) { return (struct b2l_dark_reading){ mw, disk, ma }; }
+static struct b2l_dark_reading at(uint32_t mw, uint32_t disk, int ma) { return (struct b2l_dark_reading){ .whole = mw, .disk = disk, .phone = mw * 2, .battery = ma }; }
 
 /* One stretch from its start to its end: not a word before it, and its mean is of the last readings alone. */
 static bool stretch(struct b2l_dark *d, bool cable, uint32_t mw, struct b2l_dark_said *s)
@@ -97,6 +97,7 @@ static bool stretch(struct b2l_dark *d, bool cable, uint32_t mw, struct b2l_dark
 	for (unsigned i = 0; i + 1 < B2L_DARK_READINGS; i++) { r = at(mw + i * 10, mw / 2, -300); if (b2l_dark_feed(d, true, cable, &r, s)) { return false; } }
 	r = at(mw + 10 * (B2L_DARK_READINGS - 1), mw / 2, -300 - 4 * (int)B2L_DARK_READINGS);
 	return b2l_dark_feed(d, true, cable, &r, s) && s->measured && s->cable == cable && s->mean.whole == mw + 5 * (B2L_DARK_READINGS - 1) &&
+	    s->mean.phone == 2 * s->mean.whole &&
 	    s->mean.disk == mw / 2 && s->mean.battery == -304;
 }
 
@@ -142,12 +143,10 @@ static int dark(void)
 	NEED(b2l_dark_feed(&d, false, false, &r, &s) && s.next == B2L_DARK_DISK && !s.measured);
 	NEED(!b2l_dark_feed(&d, false, false, &r, &s));
 	b2l_dark_done(&d, s.next, 0);
-	NEED(stretch(&d, false, 300, &s) && s.next == B2L_DARK_WIFI && s.last == B2L_DARK_DISK);       /* this one is not */
-	b2l_dark_done(&d, s.next, 0);
 	for (unsigned i = 0; i < 3; i++) { NEED(!b2l_dark_feed(&d, false, false, &r, &s)); }
 	NEED(b2l_dark_feed(&d, true, false, &r, &s) && s.next == B2L_DARK_GATES && !s.measured);
 	b2l_dark_done(&d, s.next, 0);
-	NEED(d.proven != 0 && stretch(&d, false, 250, &s) && s.next == B2L_DARK_BUS && s.last == B2L_DARK_GATES);
+	NEED(d.proven != 0 && stretch(&d, false, 250, &s) && s.next == B2L_DARK_BUS && s.last == B2L_DARK_GATES);       /* this one is not */
 	return 0;
 }
 
@@ -185,7 +184,7 @@ BROKEN = [
     ("b2l_dark.h", "the display's readings counted", "\tif (!rest || cable != d->cable) {\n\t\td->cable = cable;\n\t\tb2l_dark_over(d);\n\t}\n", "\td->cable = cable;\n"),
     ("b2l_dark.h", "a stretch with and without a cable", "\tif (!rest || cable != d->cable) {", "\tif (!rest) {"),
     ("b2l_dark.h", "measured while the next one is not in force", "\tif (d->waits) {\n", "\tif (0) {\n"),
-    ("b2l_dark.h", "a sum of two stretches", "\td->whole = d->disk = 0;\n", ""),
+    ("b2l_dark.h", "a sum of two stretches", "\td->whole = d->disk = d->phone = 0;\n", ""),
     ("b2l_dark.h", "the USB's tried with a cable in", " && !(m == B2L_DARK_USB && cable)", " && (m < 99 || cable)"),
     ("b2l_dark.h", "a proven one put in force with the display on", "(rest || next == B2L_DARK_DISK)", "(rest || next != B2L_DARK_NONE)"),
     ("b2l_dark.h", "the disk's waits for the dark", "(rest || next == B2L_DARK_DISK)", "rest"),
@@ -200,5 +199,15 @@ for name, what, old, new in BROKEN:
 # the driver uses both, the first with a mark on the disk before it writes
 driver = (HERE / "B2LBattery.cpp").read_text()
 assert driver.index("b2l_try_begin(B2L_GATES_MARK_PATH)") < driver.index("b2l_gates_apply(&")
+# round 164: the names in the list's own order, each with an argument and (but for the bus) a mark that nobody else has
+order = re.findall(r"^\tB2L_DARK_([A-Z]+),  ", (HERE / "b2l_dark.h").read_text(), re.M)
+listed = re.findall(r'^\t\{ "[^"]+", "(b2l_\w+)", (\w+) \}', driver[driver.index("darkOf[B2L_DARK_MEASURES] = {"):], re.M)
+assert order == ["DISK", "GATES", "BUS", "CORES", "IDLE", "TOUCH", "GPU", "WIFI", "BT", "USB"]
+assert [a for a, _ in listed] == ["b2l_ufs_rest", "b2l_gates", "b2l_bus_rest", "b2l_cores", "b2l_idle_down", "b2l_touch_rest", "b2l_gpu_rest",
+                                  "b2l_wifi_rest", "b2l_bt_rest", "b2l_usb_rest"], listed
+marks = [driver.split("#define " + m)[1].split('"')[1] for _, m in listed if m != "NULL"]
+assert len(set(marks)) == 9
+for m in order:
+    assert m == "BUS" or "m == B2L_DARK_%s && b2l_try_begin(" % m in driver, m
 assert "python3 tests/test_dark.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()
 print(r.stdout.strip())

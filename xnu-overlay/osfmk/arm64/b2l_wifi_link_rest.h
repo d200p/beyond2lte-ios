@@ -1,12 +1,12 @@
 /*
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * S10 port, round 151: the radio's PCIe link asleep between two looks at the chip, in the dark (b2l_wifi_diag.c).
+ * S10 port, round 151: the deeper rest of the radio's PCIe link, L1.2 (b2l_wifi_diag.c).
  *
  * The link was brought up without any of PCIe's ways to rest: its reference clock, PLL, transmitters and receivers were on
- * all night for a look every 50 ms, and a chip whose link never rests keeps its own fast clock too. With L1.2 both ends
- * switch the pair off by themselves after some microseconds without traffic, the clock as well, and are back in about 0.1 ms
- * for whoever has something to say: a register of the chip's read or written here, or the chip with a frame (CLKREQ).
+ * all night for a look every 50 ms. With L1.2 both ends switch the pair off by themselves after some microseconds without traffic,
+ * the clock as well, and are back in about 0.1 ms for whoever has something to say. Round 164: allowed to, the link never did
+ * (boot 177: 0 looks of 40), for a chip that is awake keeps it. A chip in D3hot does not (b2l_wifi_sleep.h), and that is when it rests.
  *
  * What is written, and in which order, are facts from Samsung's published driver for this chip (pcie-exynos-host-v0.c and .h,
  * GPL: nothing copied): the times both ends are told, the bits that allow it, and the small sequencer beside the controller
@@ -35,8 +35,7 @@ struct b2l_rest_io {
 
 #define B2L_REST_ROOT_LINK      0x80u   /* link control; the half above it is status, taken away by writing ones */
 #define B2L_REST_CHIP_LINK      0xbcu
-#define B2L_REST_MAY            3u      /* its bits for L0s and L1 */
-#define B2L_REST_L1             2u
+#define B2L_REST_BY_ITSELF     3u      /* its bits for L0s and L1 with the chip awake: never here */
 #define B2L_REST_ONE_CLOCK      0x40u
 #define B2L_REST_CLOCK_REQUEST  0x100u
 #define B2L_REST_L1SS           0x40a0000fu     /* L1.1 and L1.2, both ways into them; L1.2 when 160 us are to be had */
@@ -64,26 +63,27 @@ b2l_rest_bits(const struct b2l_rest_io *io, enum b2l_rest_window w, uint32_t at,
 	return io->read(io->ctx, w, at);
 }
 
-/* The link may rest, or not. This end first when it may, the chip first when not: never the chip alone. */
+/* With the chip awake the link is awake too; both ends have one clock, and the chip says when it needs it. */
 static inline int
-b2l_rest_allow(const struct b2l_rest_io *io, int may)
+b2l_rest_awake(const struct b2l_rest_io *io)
 {
-	uint32_t root, chip;
+	const uint32_t chip = b2l_rest_bits(io, B2L_REST_CHIP, B2L_REST_CHIP_LINK, 0xffff0000u | B2L_REST_BY_ITSELF,
+	    B2L_REST_CLOCK_REQUEST | B2L_REST_ONE_CLOCK);
+	const uint32_t root = b2l_rest_bits(io, B2L_REST_ROOT, B2L_REST_ROOT_LINK, 0xffff0000u | B2L_REST_BY_ITSELF, B2L_REST_ONE_CLOCK);
 
-	if (!may) {
-		chip = b2l_rest_bits(io, B2L_REST_CHIP, B2L_REST_CHIP_LINK, 0xffff0000u | B2L_REST_MAY, 0);
-		root = b2l_rest_bits(io, B2L_REST_ROOT, B2L_REST_ROOT_LINK, 0xffff0000u | B2L_REST_MAY, 0);
-	} else {
-		root = b2l_rest_bits(io, B2L_REST_ROOT, B2L_REST_ROOT_LINK, 0xffff0000u | B2L_REST_MAY, B2L_REST_ONE_CLOCK | B2L_REST_L1);
-		chip = b2l_rest_bits(io, B2L_REST_CHIP, B2L_REST_CHIP_LINK, 0xffff0000u | B2L_REST_MAY,
-		    B2L_REST_CLOCK_REQUEST | B2L_REST_ONE_CLOCK | B2L_REST_L1);
-	}
-	return root != UINT32_MAX && chip != UINT32_MAX && (root & B2L_REST_MAY) == (may ? B2L_REST_L1 : 0) &&
-	    (chip & B2L_REST_MAY) == (may ? B2L_REST_L1 : 0);
+	return root != UINT32_MAX && chip != UINT32_MAX && ((root | chip) & B2L_REST_BY_ITSELF) == 0;
 }
 
-/* Once for each time the chip was started: everything but the leave to rest. 0: not the two ends this is for (nothing was
- * written), or one of them did not take it (they may not rest). */
+/* Neither L1.1 nor L1.2, the chip first: plain L1 is all the link does. */
+static inline void
+b2l_rest_undo(const struct b2l_rest_io *io)
+{
+	(void)b2l_rest_bits(io, B2L_REST_CHIP, 0x248, 0xfu, 0);
+	(void)b2l_rest_bits(io, B2L_REST_ROOT, 0x158, 0xfu, 0);
+}
+
+/* Once for each time the chip was started: L1.2 for whenever the link is in L1. 0: not the two ends this is for (nothing
+ * was written), or one of them did not take it (b2l_rest_undo). */
 static inline int
 b2l_rest_prepare(const struct b2l_rest_io *io)
 {
@@ -95,7 +95,7 @@ b2l_rest_prepare(const struct b2l_rest_io *io)
 	    (io->read(io->ctx, B2L_REST_ROOT, 0x150) & 0xffffu) != 0x1eu) {
 		return 0;
 	}
-	if (!b2l_rest_allow(io, 0)) {
+	if (!b2l_rest_awake(io)) {
 		return 0;
 	}
 	io->write(io->ctx, B2L_REST_ELBI, 0x34, 0x10);                  /* L1.2's end is an event for the sequencer */
@@ -125,35 +125,5 @@ b2l_rest_where(const struct b2l_rest_io *io)
 		return 0;
 	}
 	return (io->read(io->ctx, B2L_REST_ELBI, 0x20) & (1u << 23)) != 0 ? 2 : 1;
-}
-
-/*
- * The first looks after it was allowed say whether it is worth anything. B2LBattery.cpp asks for it as the last of the dark's
- * measures, with a mark on the disk around the trial.
- */
-#define B2L_REST_LOOKS          40u
-
-enum b2l_rest_answer { B2L_REST_NOT_YET, B2L_REST_IN_FORCE, B2L_REST_REFUSED, B2L_REST_LOST };
-
-struct b2l_rest {
-	uint8_t ready, on, answer;
-	unsigned looks, l1, l12;
-	unsigned times;                 /* how often it was allowed */
-};
-
-/* Before a look at the chip: 1 when the trial has just come to its end (r->answer). */
-static inline int
-b2l_rest_saw(struct b2l_rest *r, int where)
-{
-	if (!r->on || r->answer != B2L_REST_NOT_YET) {
-		return 0;
-	}
-	r->l1 += where == 1;
-	r->l12 += where == 2;
-	if (++r->looks < B2L_REST_LOOKS) {
-		return 0;
-	}
-	r->answer = r->l1 + r->l12 >= B2L_REST_LOOKS / 2 ? B2L_REST_IN_FORCE : B2L_REST_REFUSED;
-	return 1;
 }
 #endif

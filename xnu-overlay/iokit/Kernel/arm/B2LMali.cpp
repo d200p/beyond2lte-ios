@@ -49,6 +49,8 @@
 #include "b2l_early.h"
 #include "b2l_acpm.h"
 #include "b2l_power_meter.h"
+#include "b2l_touch_power.h"
+#include "b2l_gpu_power.h"
 #include "b2l_cores.h"
 #include "b2l_rtc.h"
 #include "../../../bsd/dev/ssp/b2l_hub_supply.h"
@@ -88,6 +90,7 @@ static const struct {
 	{ "cl2", B2L_DVFS_CPUCL2, 1378000, 2080000, 520000, 0xc0, true },
 };
 extern "C" int b2l_fb_display_is_off(void);
+extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 /* Round 148, for the Wi-Fi radio's sleep (b2l_wifi_doze.h): something was drawn for another display, a car's, in the last
  * five minutes. A still picture there draws nothing, and its next touch must not wait for the network's beacon. */
 extern "C" int b2l_dark_drew_lately(void);
@@ -484,6 +487,7 @@ class B2LMali : public IOService {
 public:
 	void displayMemory(bool on);
 	void busRests();
+	bool blockTrial();
 	void pmicPowerOffPrepare();
 	int hubSupply(int what, uint8_t *was, uint8_t *is);
 	int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read, uint8_t speedy = 0);
@@ -505,6 +509,10 @@ private:
 	static void idleExpired(thread_call_param_t owner, thread_call_param_t unused);
 	bool coresUp();
 	void coresOff();
+	/* Round 164, b2l_gpu_power.h; under runtimeLock. */
+	struct b2l_gpu_power block;
+	bool blockPower(bool on);
+	void blockRests();
 	void recover();
 	bool resetNeeded;               /* round 144: the last reset did not work, coresUp starts with one */
 	void evictSlot(unsigned index);
@@ -1377,7 +1385,8 @@ B2LMali::runtimeBegin()
 		return false;
 	}
 	flushTables();
-	if (!b2l_mali_soft_reset(&io)) {
+	/* (backboardd may start again in the dark) */
+	if ((block.off && !blockPower(true)) || !b2l_mali_soft_reset(&io)) {
 		return false;
 	}
 	coresOn = false;
@@ -1621,6 +1630,7 @@ B2LMali::clusterBoost()
 		}
 		const uint64_t looked = passed;
 		passed = pass;
+		blockRests();
 		/* A touch wakes this thread early: too short a time to measure a load. */
 		if (nowNS() - sampled >= every * 750000ull) {
 			uint64_t nowBusy[B2L_CPU_SLOTS] = {}, nowIdle[B2L_CPU_SLOTS] = {}, used = 0, total = 0;
@@ -1921,6 +1931,9 @@ B2LMali::coresUp()
 		return true;
 	}
 	uint64_t powerStart = nowNS();
+	if (block.off && !blockPower(true)) {
+		return false;
+	}
 	if (resetNeeded) {
 		if (!b2l_mali_soft_reset(&io)) {
 			return false;
@@ -1958,6 +1971,26 @@ B2LMali::coresUp()
 	return true;
 }
 
+#define B2L_GPU_BLOCK_IDLE_NS   (2ull * NSEC_PER_SEC)
+
+/* The registers of b2l_gpu_power.h: five places, mapped once and kept. */
+static uintptr_t
+b2l_gpu_block_place(uint32_t at)
+{
+	static vm_offset_t maps[5];
+	static const uint32_t places[5] = { B2L_GP_PMU, B2L_GP_TREE, 0x18420000u, 0x18430000u, B2L_GP_TOP };
+
+	for (unsigned i = 0; i < 5; i++) {
+		if ((at & 0xffff0000u) == places[i]) {
+			if (maps[i] == 0) {
+				maps[i] = ml_io_map(places[i], i == 0 ? 0x10000 : 0x4000);
+			}
+			return (uintptr_t)maps[i] + (at & 0xffffu);
+		}
+	}
+	panic("B2L GPU: 0x%x is not one of its block's", at);
+}
+
 /*
  * After a job that faulted or did not end. Round 144: a reset that fails used
  * to be passed by, with coresOn left true, and every job after it waited out
@@ -1979,6 +2012,127 @@ B2LMali::recover()
 	if (said++ < 8) {
 		b2l_diag_record("B2L GPU: the reset after a fault did not work (time %u); tried again before the next job\n", said);
 	}
+}
+
+/*
+ * Round 164: the GPU's whole block off in the dark, and on again before the first job (b2l_gpu_power.h). Under runtimeLock, the cores
+ * off. After it the GPU has forgotten everything: `resetNeeded' says so.
+ */
+static uint32_t
+gpuBlockRead(void *ctx __unused, uint32_t at)
+{
+	return *(volatile uint32_t *)b2l_gpu_block_place(at);
+}
+
+static void
+gpuBlockWrite(void *ctx __unused, uint32_t at, uint32_t value)
+{
+	*(volatile uint32_t *)b2l_gpu_block_place(at) = value;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint32_t
+gpuBlockMonitor(void *ctx __unused, bool on, uint32_t block)
+{
+	register uint64_t x0 __asm__("x0") = 0x82000410u;
+	register uint64_t x1 __asm__("x1") = on;
+	register uint64_t x2 __asm__("x2") = block;
+	register uint64_t x3 __asm__("x3") = 2;
+
+	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+	    "x13", "x14", "x15", "x16", "x17", "memory");
+	return (uint32_t)x0;
+}
+
+static void
+gpuBlockDelay(void *ctx __unused, uint32_t us)
+{
+	IODelay(us);
+}
+
+static volatile bool gB2LGpuBlockRest;          /* tried, and good */
+static uint32_t gB2LGpuBlockTimes, gB2LGpuBlockSlowest;
+
+bool
+B2LMali::blockPower(bool on)
+{
+	static const struct b2l_gp_io gp = { NULL, gpuBlockRead, gpuBlockWrite, gpuBlockMonitor, gpuBlockDelay };
+	static unsigned said;
+	const uint64_t from = nowNS();
+
+	if (on) {
+		bool came = false;
+		for (unsigned i = 0; i < 3 && !came; i++) {
+			came = b2l_gp_on(&block, &gp);
+		}
+		const uint32_t us = (uint32_t)((nowNS() - from) / 1000);
+		if (!came && said++ < 8) {
+			b2l_diag_record("B2L GPU: ITS BLOCK DID NOT GET ITS POWER BACK in %u us (%u times off so far); tried again at the next job\n", us,
+			    gB2LGpuBlockTimes);
+		} else if (came && us > gB2LGpuBlockSlowest) {
+			gB2LGpuBlockSlowest = us;
+			b2l_diag_record("B2L GPU: its block has power again after %u us, the slowest of %u times\n", us, gB2LGpuBlockTimes);
+		}
+		return came;
+	}
+	b2l_mali_quiet_irqs(&io);
+	resetNeeded = true;
+	const enum b2l_gp_end end = b2l_gp_off(&block, &gp);
+	if (end == B2L_GP_OFF) {
+		gB2LGpuBlockTimes++;
+		return true;
+	}
+	gB2LGpuBlockRest = false;
+	b2l_diag_record("B2L GPU: its block keeps its power from now on: %s\n", end == B2L_GP_REFUSED ? "the monitor says no" :
+	    end == B2L_GP_ON_AGAIN ? "it did not go off, and is as it was" : "IT DID NOT GO OFF AND DOES NOT COME BACK");
+	return false;
+}
+
+/* From the clusters' thread at every look, one a second in the dark. */
+void
+B2LMali::blockRests()
+{
+	if (!gB2LGpuBlockRest || block.off || coresOn || !panelSleeps || nowNS() - lastJobNS < B2L_GPU_BLOCK_IDLE_NS) {
+		return;
+	}
+	lockRuntime();
+	if (gB2LGpuBlockRest && !block.off && !coresOn && panelSleeps && nowNS() - lastJobNS >= B2L_GPU_BLOCK_IDLE_NS) {
+		(void)blockPower(false);
+	}
+	IOLockUnlock(runtimeLock);
+}
+
+/* Off and on, then as much of the GPU as a job needs, three times, before it is trusted with a night. */
+bool
+B2LMali::blockTrial()
+{
+	bool good = selfTestPassed && base != NULL;
+	uint32_t id = 0;
+
+	for (unsigned i = 0; i < 200 && coresOn; i++) {         /* (they go 50 ms after a job) */
+		IOSleep(10);
+	}
+	lockRuntime();
+	good = good && !coresOn && pt.tables_pa != 0;
+	for (unsigned i = 0; i < 3 && good; i++) {
+		b2l_diag_record("B2L GPU: its block off, and on again (%u of 3)\n", i + 1);
+		good = blockPower(false);
+		if (good) {
+			IODelay(1000);
+		}
+		good = blockPower(true) && good;
+		id = good ? b2l_mali_r(&io, B2L_MALI_ID) : 0;
+		good = good && id == B2L_MALI_GPU_ID && coresUp();
+		if (coresOn) {
+			gpuClock(false);
+			b2l_mali_power_off(&io);
+			coresOff();
+		}
+	}
+	gB2LGpuBlockRest = good;
+	IOLockUnlock(runtimeLock);
+	b2l_diag_record("B2L GPU: without power in the dark, tried: %s (id 0x%x)\n", good ? "it comes back as after a start" : "left as it is", id);
+	return good;
 }
 
 /* The client has gone quiet: drop the L2, tiler and shader cores. */
@@ -3535,7 +3689,11 @@ B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 	job.pid = proc_selfpid();
 	/* The client has written the chain and everything it names (the dsb above): what the GPU flushes from here
 	 * on, it flushes after those writes. Nothing to compare with while the cores are off: 0, as Linux has it. */
+	/* Round 164: between the question and the register nothing may come: some time after its cores the block goes without power, and
+	 * a register of it stops the phone then. The way there is a hundred times longer than these two steps. */
+	const boolean_t heard = ml_set_interrupts_enabled(FALSE);
 	job.flush = gB2LFlushReduce != 0 && coresOn ? b2l_mali_r(&io, B2L_MALI_LATEST_FLUSH) : 0;
+	ml_set_interrupts_enabled(heard);
 	job.queuedNS = nowNS();
 	job.seq = ++queuedSeq;
 	uint64_t at = queueTail;
@@ -3944,6 +4102,13 @@ B2LMali::stillMemory(bool rest)
 	IOLockUnlock(runtimeLock);
 }
 
+extern "C" bool b2l_gpu_rest_trial(void);
+extern "C" bool
+b2l_gpu_rest_trial(void)
+{
+	return gB2LMaliPresent != NULL && gB2LMaliPresent->blockTrial();
+}
+
 extern "C" void
 b2l_mif_for_display(int on)
 {
@@ -4079,13 +4244,15 @@ b2l_gpu_numbers(struct b2l_gpu_numbers *to)
  * Round 144, for the microphones (B2LMic.h): one register of the PMIC's supplies (type 1), read (func 0) or written
  * (func 1). The only ones that may be written are LDO18M's, "vdd_codec_1p2", the audio codec's core, never above the
  * 1.2 V the device tree gives it, and (round 151, bsd/dev/b2l_nfc.c) LDO22M's, "VDD_NFC_1P8", at 1.8 V exactly, on or
- * off: a wrong number here must not reach another supply. 0: done; -1: refused, no answer, or
+ * off, and (round 164, b2l_touch_power.h) the touch chip's two, each at the voltage it is made for, on or off: a wrong number here must
+ * not reach another supply. 0: done; -1: refused, no answer, or
  * the channel is somebody else's for longer than a call can take.
  */
 static bool
 b2l_pmic_may_write(uint32_t reg, uint8_t v)
 {
-	return (reg == B2L_PMIC_L18CTRL && (v & 0x3f) <= B2L_PMIC_L18_1V2) || (reg == B2L_PMIC_L22CTRL && (v & 0x3f) == B2L_PMIC_L22_1V8);
+	return (reg == B2L_PMIC_L18CTRL && (v & 0x3f) <= B2L_PMIC_L18_1V2) || (reg == B2L_PMIC_L22CTRL && (v & 0x3f) == B2L_PMIC_L22_1V8) ||
+	       b2l_tp_may_write(reg, v);
 }
 extern "C" int
 b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)

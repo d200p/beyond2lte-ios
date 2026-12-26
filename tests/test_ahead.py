@@ -44,7 +44,10 @@ SRC = r'''
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
-typedef int IOReturn, wait_result_t;
+typedef int IOReturn, wait_result_t, boolean_t;
+#define FALSE 0
+static bool may_come = true;                    /* interrupts: what is asked of the GPU between a question and its register */
+static boolean_t ml_set_interrupts_enabled(boolean_t on) { const bool was = may_come; may_come = on; return was; }
 typedef const void *event_t;
 struct IOLock { int held; };
 enum { THREAD_AWAKENED, THREAD_TIMED_OUT, THREAD_UNINT, kIOReturnSuccess = 0, kIOReturnBadArgument = -1 };

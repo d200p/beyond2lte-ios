@@ -75,6 +75,7 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 #include "b2l_bt_traffic.h"   /* S10 port, round 128 */
 #include "b2l_bt_lescan.h"    /* S10 port, round 149 */
 #include "b2l_bt_links.h"     /* S10 port, round 136 */
+#include "b2l_bt_rest.h"      /* S10 port, round 164 */
 #include "b2l_iap2_trace.h"   /* S10 port, round 136 */
 
 /* Step 2: patch RAM file. S10 port: the slot below is part of the kernel image; a public build has it empty
@@ -136,6 +137,7 @@ b2l_bt_fetch(void)
 #define BT_GPG2             0x0C0u
 #define BT_GPM8             0x100u
 #define BT_HOSTWAKE_PIN     3u
+#define BT_REST_POLL_MS     30u             /* round 164: the UART while the chip rests; RTS holds what is more than its FIFO */
 #define PIN_CON 0x00u
 #define PIN_DAT 0x04u
 #define PIN_PUD 0x08u
@@ -222,6 +224,7 @@ class B2LBluetooth : public IOService {
 	bool lineLost;           /* round 149: the chip did not follow a faster line: once more, at 115200 */
 	bool publishEntry(const uint8_t address[6], bool ready);
 	void h4Serve(void);
+	void wakePin(bool up);          /* S10 port, round 164 */
 	int readEvent(uint8_t *buf, int max, unsigned ms);
 	int cmd(uint16_t op, const uint8_t *p, uint8_t n, unsigned ms, uint8_t *ev, int *evLen);
 	int64_t logVersion(const char *when);
@@ -796,6 +799,26 @@ bt_iap2_say(void *, const char *line)
  */
 static int bt_lescan_on = 1;
 static struct b2l_bt_lescan bt_lescan;
+/* Round 164: the chip at rest in the dark (b2l_bt_rest.h). Asked for by B2LBattery.cpp, which waits for the answer. */
+extern "C" {
+volatile uint32_t b2l_bt_rest_asked, b2l_bt_rest_answer;
+int b2l_bt_linked(void);
+int b2l_fb_display_is_off(void);
+int b2l_dark_drew_lately(void);
+}
+static struct b2l_bt_rest bt_rest;
+
+/* How many links there are, of either kind: read by the radio's thread too. */
+int
+b2l_bt_linked(void)
+{
+	int n = 0;
+	for (unsigned i = 0; i < B2L_BT_LINKS; i++) {
+		n += bt_links.link[i].used != 0;
+	}
+	return n;
+}
+
 static bool
 bt_tx_ready(void)
 {
@@ -893,12 +916,16 @@ B2LBluetooth::h4Serve(void)
 	b2l_iap2_begin(&bt_iap2, bt_iap2_say, NULL);
 	uint32_t iap2_said = 0;
 	char words[256];
+	/* S10 port, round 164 */
+	uint8_t ours[16];
+	uint32_t restSaid = 0;
+	b2l_bt_rest_begin(&bt_rest, (uint32_t)bt_now_ms());
 	for (;;) {
 		if (session != bt_session) {
 			session = bt_session;
 			cmds = 0;
 		}
-		const unsigned pause = quiet >= 250 ? 8 : 1;
+		const unsigned pause = !bt_rest.wake ? BT_REST_POLL_MS : quiet >= 250 ? 8 : 1;
 		if ((passes += pause) >= 30000) {
 			passes = 0;
 			if (b2l_bt_traffic_moved(&traffic, &said) && sums < 120) {
@@ -913,6 +940,11 @@ B2LBluetooth::h4Serve(void)
 				if (bt_lescan.refused) {        /* S10 port, round 149 */
 					b2l_diag_record("B2L BLUETOOTH LE: scans asked %u, begun %u; refusals %u (last %#x)\n",
 					    bt_lescan.asked, bt_lescan.done, bt_lescan.refused, bt_lescan.why);
+				}
+				if (bt_rest.times != restSaid) {        /* S10 port, round 164 */
+					restSaid = bt_rest.times;
+					b2l_diag_record("B2L BLUETOOTH: the chip was let rest %u times, %u s in all; scans cut to a tenth of the time %u\n",
+					    bt_rest.times, bt_rest.rested_ms / 1000, bt_rest.scans);
 				}
 				said = traffic;
 			}
@@ -958,7 +990,9 @@ B2LBluetooth::h4Serve(void)
 				got--;
 				tail = !whole;
 			}
-			if (whole && rx.cap[0] == 4) {
+			if (whole && rx.cap[0] == 4 && b2l_bt_rest_heard(&bt_rest, &bt_lescan, rx.cap, (uint32_t)bt_now_ms())) {
+				got = start;            /* S10 port, round 164: the answer to a command of ours */
+			} else if (whole && rx.cap[0] == 4) {
 				const uint8_t *c = rx.cap;
 				int op = c[1] == 0x0e ? (c[4] | (c[5] << 8)) : c[1] == 0x0f ? (c[5] | (c[6] << 8)) : -1;
 				int st = c[1] == 0x0e ? c[6] : c[1] == 0x0f ? c[3] : 0;
@@ -1032,8 +1066,28 @@ B2LBluetooth::h4Serve(void)
 		carry = keep;
 		quiet = avail != 0 || owed || rx.used != 0 ? 0 : quiet < 250 ? quiet + pause : quiet;
 		/* TX: as much as the FIFO takes now; RTS/CTS by hardware (UMCON AFC). */
+		bool hold = false;
+		if (tx.used == 0) {     /* S10 port, round 164 */
+			const uint8_t before = bt_rest.wake, answer = bt_rest.answer;
+			const unsigned n = b2l_bt_rest_step(&bt_rest, &bt_lescan, (uint32_t)bt_now_ms(), b2l_bt_rest_asked && bt_lescan_on &&
+			    b2l_fb_display_is_off() && !b2l_dark_drew_lately() && !b2l_bt_linked(), bt_tx_head != bt_tx_tail, quiet == 0, ours, &hold);
+			if (bt_rest.wake != before) {
+				wakePin(bt_rest.wake != 0);
+			}
+			for (unsigned i = 0; i < n; i++) {
+				for (unsigned k = 0; k < 1000 && (rd(uart, U_FSTAT) & UFSTAT_TXFULL); k++) {
+					IODelay(10);
+				}
+				wr(uart, U_TXH, ours[i]);
+			}
+			if (bt_rest.answer != answer || b2l_bt_rest_answer != bt_rest.answer) {
+				b2l_bt_rest_answer = bt_rest.answer;
+				b2l_diag_record("B2L BLUETOOTH: the chip's rest in the dark: %s\n", bt_rest.answer != B2L_BT_REFUSED ?
+				    bt_rest.never ? "it does not know how to sleep by a pin; only its scans are cut" : "it sleeps, wakes and answers: in force" : "IT REFUSED, OR DID NOT ANSWER: awake until the phone starts again");
+			}
+		}
 		IOLockLock(bt_lock);
-		while (bt_tx_head != bt_tx_tail && !(rd(uart, U_FSTAT) & UFSTAT_TXFULL)) {
+		while (!hold && bt_tx_head != bt_tx_tail && !(rd(uart, U_FSTAT) & UFSTAT_TXFULL)) {
 			if (tx.used == 0 && !bt_tx_ready()) {
 				break;
 			}
@@ -1052,6 +1106,7 @@ B2LBluetooth::h4Serve(void)
 			}
 			if (sent && tx.cap[0] == 1) {
 				uint16_t op = (uint16_t)(tx.cap[1] | (tx.cap[2] << 8));
+				b2l_bt_rest_sent(&bt_rest, &bt_lescan, op, (uint32_t)bt_now_ms());      /* S10 port, round 164 */
 				if ((op >> 10) == 0x3f) {
 					vsc_op = op;
 					vsc_p0 = tx.cap[3] ? tx.cap[4] : 0;
@@ -1063,8 +1118,15 @@ B2LBluetooth::h4Serve(void)
 			}
 		}
 		IOLockUnlock(bt_lock);
-		IOSleep(quiet >= 250 ? 8 : 1);
+		IOSleep(!bt_rest.wake ? BT_REST_POLL_MS : quiet >= 250 ? 8 : 1);
 	}
+}
+
+/* S10 port, round 164: BT_WAKE. */
+void
+B2LBluetooth::wakePin(bool up)
+{
+	b2l_pins_rmw((volatile uint32_t *)(peri0 + BT_GPG2 + PIN_DAT), 1u, up ? 1u : 0);
 }
 
 bool

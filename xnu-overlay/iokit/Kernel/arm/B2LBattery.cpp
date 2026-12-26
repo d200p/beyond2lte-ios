@@ -54,11 +54,15 @@
 /* Round 149, what is less in the dark (b2l_dark.h): from here on, when the blocks above are off and their trial is over */
 #define B2L_DARK_AFTER_US    240000000ull
 #define B2L_DARK_TRIAL_MS    30000
+#define B2L_DARK_ANSWER_MS   120000                     /* round 164: for one that another thread tries */
 #define B2L_USB_REST_MARK_PATH "/usr/local/lib/.b2l-usb-rest"
 #define B2L_GATES_MARK_PATH  "/usr/local/lib/.b2l-clock-gates"
 #define B2L_CORES_MARK_PATH  "/usr/local/lib/.b2l-cores-down"
 #define B2L_DISK_MARK_PATH   "/usr/local/lib/.b2l-disk-rest"
 #define B2L_WIFI_MARK_PATH   "/usr/local/lib/.b2l-wifi-rest"
+#define B2L_TOUCH_MARK_PATH  "/usr/local/lib/.b2l-touch-rest"   /* round 164, these three */
+#define B2L_GPU_MARK_PATH    "/usr/local/lib/.b2l-gpu-rest"
+#define B2L_BT_MARK_PATH     "/usr/local/lib/.b2l-bt-rest"
 #define B2L_IDLE_MARK_PATH   "/usr/local/lib/.b2l-idle-down"
 #define B2L_CABLE_FRESH_US   15000000ull        /* what the charger said longer ago than this is not known any more */
 
@@ -354,6 +358,7 @@ class B2LBattery : public IOService {
 	uint32_t poweredSaid[2];                /* with the display on, off: what was said last, and 1 << 31 */
 	unsigned poweredLines;
 	uint64_t periodBusy, periodIdle;
+	uint64_t periodPhone;           /* round 164: the sum of the readings of what the whole phone draws, mW */
 	unsigned periodLines;
 public:
 	volatile bool halting;          /* the power-off path owns the bus: the poll stands down */
@@ -673,7 +678,10 @@ extern "C" void b2l_bus_rests(void);
 extern "C" bool b2l_cores_trial(void);                  /* B2LCPU.cpp */
 extern "C" bool b2l_idle_trial(void);
 extern "C" int b2l_ufs_transport_rest(void);            /* bsd/dev/b2l_ufs_queue.h */
-extern "C" volatile uint32_t b2l_wifi_link_rest_asked, b2l_wifi_link_rest_answer;      /* osfmk/arm64/b2l_wifi_diag.c */
+extern "C" volatile uint32_t b2l_wifi_sleep_asked, b2l_wifi_sleep_answer;      /* osfmk/arm64/b2l_wifi_diag.c, b2l_wifi_sleep.h */
+extern "C" volatile uint32_t b2l_bt_rest_asked, b2l_bt_rest_answer;            /* B2LBluetooth.cpp, b2l_bt_rest.h */
+extern "C" bool b2l_touch_rest_trial(void);             /* B2LInput.cpp */
+extern "C" bool b2l_gpu_rest_trial(void);               /* B2LMali.cpp */
 extern "C" void b2l_usb_rest_allow(void);               /* bsd/dev/b2l_usb_gadget.c */
 
 /* Round 148 (b2l_blocks_off.h): the blocks that nothing here uses, off for the rest of the boot. */
@@ -803,12 +811,25 @@ gateWrite(void *ctx __unused, uint32_t at, uint32_t value)
 
 static const struct { const char *name, *arg, *mark; } darkOf[B2L_DARK_MEASURES] = {
 	{ "the disk's link asleep when nothing is asked of it", "b2l_ufs_rest", B2L_DISK_MARK_PATH },
-	{ "the radio's link asleep between two looks at it", "b2l_wifi_rest", B2L_WIFI_MARK_PATH },
 	{ "the clocks that stop by themselves", "b2l_gates", B2L_GATES_MARK_PATH },
 	{ "the interconnect at 200 MHz", "b2l_bus_rest", NULL },
 	{ "the four larger processors down", "b2l_cores", B2L_CORES_MARK_PATH },
 	{ "the processors without power while they wait", "b2l_idle_down", B2L_IDLE_MARK_PATH },
+	{ "the touch chip without power", "b2l_touch_rest", B2L_TOUCH_MARK_PATH },
+	{ "the GPU's block without power", "b2l_gpu_rest", B2L_GPU_MARK_PATH },
+	{ "the radio's chip asleep", "b2l_wifi_rest", B2L_WIFI_MARK_PATH },
+	{ "the Bluetooth chip asleep between two messages", "b2l_bt_rest", B2L_BT_MARK_PATH },
 	{ "the USB at rest without a cable", "b2l_usb_rest", B2L_USB_REST_MARK_PATH } };
+
+/* What another thread says of its own trial: 0, it has not come to the end of it. The radio's takes six sleeps of ten seconds at most. */
+static uint32_t
+darkAnswer(const volatile uint32_t *answer)
+{
+	for (unsigned i = 0; i < B2L_DARK_ANSWER_MS / 100 && *answer == 0; i++) {
+		IOSleep(100);
+	}
+	return *answer;
+}
 
 /* On a thread of its own: the marks are written to the disk, and the processors take their time. */
 void
@@ -863,21 +884,33 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 		IOSleep(B2L_DARK_TRIAL_MS);
 		b2l_try_end(B2L_DISK_MARK_PATH);
 	} else if (m == B2L_DARK_WIFI && b2l_try_begin(B2L_WIFI_MARK_PATH)) {
-		/* The radio's own thread does it, when a network is joined and nothing passes; it answers after its first looks. */
-		b2l_wifi_link_rest_asked = 1;
-		for (unsigned i = 0; i < B2L_DARK_TRIAL_MS / 100 && b2l_wifi_link_rest_answer == 0; i++) {
-			IOSleep(100);
-		}
-		if (b2l_wifi_link_rest_answer == 1) {
-			IOSleep(B2L_DARK_TRIAL_MS);
-		} else if (b2l_wifi_link_rest_answer == 0) {
-			b2l_wifi_link_rest_asked = 0;           /* never without the mark */
+		/* The radio's own thread does it, when a network is joined and nothing passes; it answers after its first sleeps. */
+		b2l_wifi_sleep_asked = 1;
+		if (darkAnswer(&b2l_wifi_sleep_answer) == 0) {
+			b2l_wifi_sleep_asked = 0;               /* never without the mark */
 			b2l_diag_record("B2L REST: %s: no network was joined, or something always passed: left out until the next start\n", darkOf[m].name);
 		}
-		done = b2l_wifi_link_rest_answer == 1;
-		if (b2l_wifi_link_rest_answer != 3) {           /* 3: the link was lost over it; twice, and it is not tried again */
+		done = b2l_wifi_sleep_answer == 1;
+		if (b2l_wifi_sleep_answer != 3) {               /* 3: the chip did not come back; twice, and it is not tried again */
 			b2l_try_end(B2L_WIFI_MARK_PATH);
 		}
+	} else if (m == B2L_DARK_BT && b2l_try_begin(B2L_BT_MARK_PATH)) {
+		b2l_bt_rest_asked = 1;
+		if (darkAnswer(&b2l_bt_rest_answer) == 0) {
+			b2l_bt_rest_asked = 0;
+			b2l_diag_record("B2L REST: %s: something was linked, or always passed: left out until the next start\n", darkOf[m].name);
+		}
+		done = b2l_bt_rest_answer == 1;
+		b2l_try_end(B2L_BT_MARK_PATH);
+	} else if (m == B2L_DARK_TOUCH && b2l_try_begin(B2L_TOUCH_MARK_PATH)) {
+		done = b2l_touch_rest_trial();
+		b2l_try_end(B2L_TOUCH_MARK_PATH);
+	} else if (m == B2L_DARK_GPU && b2l_try_begin(B2L_GPU_MARK_PATH)) {
+		done = b2l_gpu_rest_trial();
+		if (done) {
+			IOSleep(B2L_DARK_TRIAL_MS);
+		}
+		b2l_try_end(B2L_GPU_MARK_PATH);
 	} else if (m == B2L_DARK_IDLE && b2l_try_begin(B2L_IDLE_MARK_PATH)) {
 		done = b2l_idle_trial();
 		if (done) {
@@ -910,6 +943,7 @@ B2LBattery::darkStep(const struct b2l_battery_state *s)
 	}
 	now.battery = s->avg_milliamps;
 	now.whole = b2l_power_now(&now.disk);
+	now.phone = s->system_milliamps * s->millivolts / 1000;
 	if (!b2l_dark_feed(&dark, b2l_fb_display_is_off() && !b2l_dark_drew_lately(), s->external, &now, &said)) {
 		return;
 	}
@@ -919,9 +953,10 @@ B2LBattery::darkStep(const struct b2l_battery_state *s)
 		if (!said.cable) {
 			snprintf(battery, sizeof(battery), "%d mA into the battery", said.mean.battery);
 		}
-		b2l_diag_record("B2L REST: in the dark for %u s, after %s%s: %u mW in all, %u on the disk's supply; %s; before that %u and %u\n",
-		    B2L_DARK_READINGS * 20, said.last == B2L_DARK_NONE ? "nothing yet" : darkOf[said.last].name, refused ? " (LEFT OUT)" : "",
-		    said.mean.whole, said.mean.disk, battery, darkBefore.whole, darkBefore.disk);
+		b2l_diag_record("B2L REST: in the dark for %u s, after %s%s: the whole phone %u mW, %u by its power chips, %u on the disk's supply; "
+		    "%s; before that %u, %u and %u\n", B2L_DARK_READINGS * 20, said.last == B2L_DARK_NONE ? "nothing yet" : darkOf[said.last].name,
+		    refused ? " (LEFT OUT)" : "", said.mean.phone, said.mean.whole, said.mean.disk, battery, darkBefore.phone, darkBefore.whole,
+		    darkBefore.disk);
 		darkBefore = said.mean;
 	}
 	if (said.next != B2L_DARK_NONE) {
@@ -951,6 +986,7 @@ B2LBattery::sample()
 			if (readFG(B2L_FG_CURRENT, &v)) raw.current = (int16_t)v;
 			if (readFG(B2L_FG_AVGCURRENT, &v)) raw.avgcurrent = (int16_t)v;
 			if (readFG(B2L_FG_TEMP, &v)) raw.temp = (int16_t)v;
+			if (readFG(B2L_FG_AVGSYSTEM, &v)) raw.avgsystem = v;
 		}
 		uint8_t c[3];
 		if (readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3)) {
@@ -1016,9 +1052,10 @@ B2LBattery::sample()
 			const uint64_t ticks = (busy - periodBusy) + (idle - periodIdle);
 			const int t = s.temp_valid ? s.temp_centi_c : 0;
 			periodLines++;
-			b2l_diag_record("B2L BATTERY: the display was %s for %u s: %d mA on average into the battery (between %d and %d; "
-			    "negative is out of it), %s; the CPUs were busy %u%% of that time; the battery is at %d.%02d C%s\n",
+			b2l_diag_record("B2L BATTERY: the display was %s for %u s: %d mA on average into the battery (between %d and %d), "
+			    "the whole phone %u mW, %s; the CPUs were busy %u%% of that time; the battery is at %d.%02d C%s\n",
 			    done.off ? "off" : "on", seconds, b2l_power_period_mean(&done), done.lowest, done.highest,
+			    done.samples != 0 ? (unsigned)(periodPhone / done.samples) : 0,
 			    done.external ? "a charger was attached" : "no charger", ticks != 0 ? (unsigned)(((busy - periodBusy) * 100) / ticks) : 0,
 			    t / 100, (t < 0 ? -t : t) % 100, thermWatch.trusted ? "" : " by the gauge's old register");
 		}
@@ -1049,7 +1086,9 @@ B2LBattery::sample()
 		if (period.samples == 1) {
 			periodBusy = busy;
 			periodIdle = idle;
+			periodPhone = 0;
 		}
+		periodPhone += s.system_milliamps * s.millivolts / 1000;
 	}
 	last = s;
 	if (s.temp_valid) {

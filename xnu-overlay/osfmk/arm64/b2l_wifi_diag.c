@@ -85,6 +85,7 @@
 #include <arm64/b2l_wifi_signal_pace.h>
 #include <arm64/b2l_wifi_doze.h>
 #include <arm64/b2l_wifi_link_rest.h>
+#include <arm64/b2l_wifi_sleep.h>
 #include "../../bsd/net/b2l_wifi_air.h"
 extern void thread_set_thread_name(thread_t, const char *);
 
@@ -179,17 +180,15 @@ extern int b2l_fb_display_is_off(void);
 static uint32_t wifi_dark_ms = 50;
 /*
  * Round 148: in the dark the radio may sleep between two beacons (b2l_wifi_doze.h). b2l_wifi_doze=0: it always listens.
- * A second, deeper sleep is the whole chip's: it asks for it with a message of the control ring (0x24, data 2) and goes
- * only if the host agrees (0x23, data 2). Nobody agrees here, so it stays reachable: this driver looks at the chip's
- * memory twenty times a second, and a chip in that sleep has to be woken before each look. Its requests are counted.
+ * Round 164: and the whole chip while nothing passes (b2l_wifi_sleep.h). Asked for by B2LBattery.cpp, which waits for the answer.
  */
 extern int b2l_dark_drew_lately(void);  /* B2LMali.cpp */
 static uint32_t wifi_doze_on = 1;
 static unsigned wifi_doze_losses, wifi_doze_said;
-static unsigned wifi_deep_asked, wifi_deep_other;
-/* Round 151: the PCIe link asleep between two looks, in the dark (b2l_wifi_link_rest.h). Asked for by B2LBattery.cpp, which
- * waits for the answer. */
-volatile uint32_t b2l_wifi_link_rest_asked, b2l_wifi_link_rest_answer;
+static unsigned wifi_deep_other;
+volatile uint32_t b2l_wifi_sleep_asked, b2l_wifi_sleep_answer;
+extern int b2l_bt_linked(void);         /* B2LBluetooth.cpp: how many Bluetooth links there are */
+extern int b2l_net_address4(uint8_t ip[4]);     /* bsd/net/b2l_net.c: en0's IPv4 address, 0: none */
 static uint32_t wifi_signal_on = 1;     /* round 144: iOS is told how the network is heard; b2l_wifi_signal=0: not */
 /* Round 144: what a look at a served link costs (wifi_ring_view) and one doorbell for a pass's frames; with
  * b2l_wifi_light=0 as before: the whole view, the three rings made coherent, a doorbell for each frame. */
@@ -1309,8 +1308,7 @@ wifi_deep_item(const uint8_t *c)
 {
     if (c[0] != 0x24) return;
     const uint32_t word = wifi_le32(c + 12);
-    if (word == 2) wifi_deep_asked++;
-    else if (wifi_deep_other++ < 8) wlog("mode 26: the chip's mailbox says %#x\n", word);
+    if (word != B2L_WS_CHIP_AGREES && wifi_deep_other++ < 8) wlog("mode 26: the chip's mailbox says %#x\n", word);
 }
 
 /* Round 144: the items of completion ring r from index `from` up to `to`, as the device wrote them and not as the
@@ -3387,7 +3385,7 @@ wifi_signal_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h
     return 0;
 }
 
-/* Round 151: the link's rest. The sequencer's registers are mapped when it is first asked for, and stay so. */
+/* The link's own rest while the chip sleeps (b2l_wifi_link_rest.h). The sequencer's registers are mapped when it is first asked for. */
 static struct wifi_region wifi_sq = { 0x13ec0000, 0, 0x4000 };
 
 static const struct wifi_region *
@@ -3408,43 +3406,221 @@ wifi_rest_write(void *ctx, enum b2l_rest_window w, uint32_t at, uint32_t value)
     wifi_write(wifi_rest_region(ctx, w), at + (w == B2L_REST_CHIP ? 0x2000 : 0), value);
 }
 
-/* After each pass of the service loop: may the link rest until the next one? 0, or the link does not take its orders. */
-static int
-wifi_rest_step(struct wifi_region *regions, struct b2l_rest *rest, int may)
-{
-    const struct b2l_rest_io io = { regions, wifi_rest_read, wifi_rest_write };
+/*
+ * Round 164: the whole chip asleep (b2l_wifi_sleep.h), while its radio sleeps between beacons and nothing passes. What it is told, how
+ * it is woken, and the filter that keeps the network's talk to everybody from waking it.
+ */
+static struct b2l_ws wifi_ws;
+static struct wifi_region wifi_alive = { 0x15850000, 0, 0x4000 };       /* its pin, WLAN_HOST_WAKE: gpa0-7 */
+static uint8_t wifi_filtered, wifi_filter_made, wifi_filter_ip[4], wifi_link_low;            /* the filter is on; the link's own deeper rest: 1 ready, 2 not to be had */
+static unsigned wifi_found[3];                          /* where the link was in the first of those sleeps: awake, L1, L1.2 */
 
-    if (!b2l_wifi_link_rest_asked || rest->answer >= B2L_REST_REFUSED) may = 0;
-    if (may && !rest->ready) {
-        if (!wifi_sq.mapped) wifi_sq.mapped = ml_io_map_unmappable(wifi_sq.physical, wifi_sq.size, VM_WIMG_IO);
-        rest->ready = wifi_sq.mapped && b2l_rest_prepare(&io);
-        if (!rest->ready) {
-            wlog("mode 26: the PCIe link cannot be let rest: its two ends are not as known, or did not take it\n");
-            rest->answer = B2L_REST_REFUSED;
-            b2l_wifi_link_rest_answer = B2L_REST_REFUSED;
-            return 0;
-        }
-    }
-    if (may == rest->on) return 0;
-    if (!b2l_rest_allow(&io, may)) {
-        wlog("mode 26: the PCIe link did not take the leave to rest (%d)\n", may);
-        return -1;
-    }
-    rest->on = (uint8_t)may;
-    rest->times += may != 0;
-    return 0;
+static uint32_t
+wifi_ws_read(void *ctx, uint32_t at)
+{
+    return wifi_read(&((struct wifi_region *)ctx)[9], 0x2000 + at);
 }
 
-/* Before a look at the chip, which wakes the link: was it asleep? */
 static void
-wifi_rest_look(struct wifi_region *regions, struct b2l_rest *rest)
+wifi_ws_write(void *ctx, uint32_t at, uint32_t value)
 {
-    const struct b2l_rest_io io = { regions, wifi_rest_read, wifi_rest_write };
+    wifi_write(&((struct wifi_region *)ctx)[9], 0x2000 + at, value);
+}
 
-    if (!rest->on || rest->answer != B2L_REST_NOT_YET || !b2l_rest_saw(rest, b2l_rest_where(&io))) return;
-    wlog("mode 26: the PCIe link may rest between two looks: of %u looks %u found it in L1.2 and %u in L1%s\n", rest->looks,
-        rest->l12, rest->l1, rest->answer == B2L_REST_IN_FORCE ? "" : ": NOT WORTH IT, awake from now on");
-    b2l_wifi_link_rest_answer = rest->answer;
+static void
+wifi_ws_wait(void *ctx, unsigned ms)
+{
+    (void)ctx;
+    delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
+static void
+wifi_ws_over(const char *why)
+{
+    b2l_wifi_sleep_answer = wifi_ws.answer;
+    wlog("mode 26: the chip's own sleep: %s\n", why);
+}
+
+/* The firmware's filter for the dark, on or off. 0, also when it refuses (then the chip is not sent to sleep), or -1. */
+static int
+wifi_filter_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, int on)
+{
+    uint8_t value[B2L_WS_FILTER_ROOM], ip[4];
+    unsigned n = B2L_WS_FILTERS;
+    int status = 0, r = 0;
+
+    if (on && !b2l_net_address4(ip)) return 0;          /* no address yet: at a later pass */
+    wifi_prompt = 1;
+    if (on && (!wifi_filter_made || memcmp(ip, wifi_filter_ip, 4))) {
+        n = wifi_filter_made ? 1 : 0;
+        if (wifi_filter_made) {
+            wifi_put(value, B2L_WS_FILTER_ID + 1, 4);
+            r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "pkt_filter_delete", value, 4, 0x400u, &status);
+        } else {
+            wifi_put(value, 1, 4);                      /* what one of them knows passes, and nothing else */
+            r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "pkt_filter_mode", value, 4, 0x400u, &status);
+        }
+        for (; !r && !status && n < (wifi_filter_made ? 2u : B2L_WS_FILTERS); n++) {
+            const unsigned bytes = b2l_ws_filter(n, ip, value);
+            r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "pkt_filter_add", value, bytes, 0x400u, &status);
+        }
+        if (!r && !status) {
+            wifi_filter_made = 1;
+            memcpy(wifi_filter_ip, ip, 4);
+        }
+    }
+    for (n = 0; !r && (!status || !on) && n < B2L_WS_FILTERS; n++) {
+        wifi_put(value, B2L_WS_FILTER_ID + n, 4);
+        wifi_put(value + 4, (uint32_t)on, 4);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "pkt_filter_enable", value, 8, 0x400u, &status);
+    }
+    wifi_prompt = 0;
+    wifi_filtered = 0;
+    if (r < 0) return -1;
+    if (!r && !status) {
+        wifi_filtered = (uint8_t)on;
+        return 0;
+    }
+    if (!on) {
+        wlog("mode 26: the firmware's filter was told to go and %s\n", r ? "did not answer" : "refused");
+        return 0;
+    }
+    wifi_ws.answer = B2L_WS_REFUSED;
+    wifi_ws_over(r ? "the firmware did not answer about its filter" : "the firmware refused its filter");
+    return wifi_filter_set(regions, info, d2h_mb, last, next, 0);       /* (none of them on alone) */
+}
+
+/* What the chip wrote since it was told that the host sleeps: 0 its answer is not there, 1 it is and nothing else, 2 other things
+ * too, -1 a failed access. Nothing is taken: wifi_join_look does it all, awake. */
+static int
+wifi_ws_said(struct wifi_region *regions, const uint32_t *info, struct wifi_host_view *last, const struct wifi_join_state *j)
+{
+    uint64_t deadline;
+    int agreed = 0, more;
+    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+    if (wifi_ring_view(regions, info, last, deadline)) return -1;
+    if (last->d2h_count - wifi_d2h_parsed >= wifi_rings[2].items) return 2;
+    more = (last->d2h_write[1] < wifi_rings[3].items && last->d2h_write[1] != j->tx_seen) ||
+        (last->d2h_write[2] < wifi_rings[4].items && last->d2h_write[2] != j->rx_read);
+    wifi_ring_flush(2, wifi_d2h_parsed % wifi_rings[2].items, last->d2h_count % wifi_rings[2].items);
+    for (uint32_t k = wifi_d2h_parsed; k < last->d2h_count; k++) {
+        const uint8_t *c = wifi_host + wifi_rings[2].offset + wifi_rings[2].size * (k % wifi_rings[2].items);
+        if (c[0] == B2L_WS_D2H_MAILBOX && (wifi_le32(c + 12) & B2L_WS_CHIP_AGREES)) agreed = 1;
+        else more = 1;
+    }
+    return agreed ? 1 + more : 0;
+}
+
+/* One sleep of the chip's, from "the host sleeps" to "the host is ready". 0: go on (*slept: ms), -1: the chip is lost. */
+static int
+wifi_nap(struct wifi_region *regions, const uint32_t *info, struct wifi_host_view *last, unsigned *next,
+    const struct wifi_join_state *j, unsigned *slept)
+{
+    const struct b2l_ws_io io = { regions, wifi_ws_read, wifi_ws_write, wifi_ws_wait };
+    const struct b2l_rest_io link = { regions, wifi_rest_read, wifi_rest_write };
+    struct b2l_ws *const w = &wifi_ws;
+    enum b2l_ws_why why = B2L_WS_BY_CLOCK;
+    unsigned waited = 0, frames = 0;
+    uint64_t deadline;
+    int said = 0, down = 0;
+
+    *slept = 0;
+    if (!w->power) {
+        w->power = (uint16_t)b2l_ws_find(&io);
+        if (!wifi_alive.mapped) wifi_alive.mapped = ml_io_map_unmappable(wifi_alive.physical, wifi_alive.size, VM_WIMG_IO);
+        if (!w->power || !wifi_alive.mapped) {
+            w->answer = B2L_WS_REFUSED;
+            wifi_ws_over("it is not the chip this is for");
+            return 0;
+        }
+        b2l_pins_rmw((volatile uint32_t *)wifi_alive.mapped, 0xfu << 28, 0);            /* the pin: an input, pulled down */
+        b2l_pins_rmw((volatile uint32_t *)(wifi_alive.mapped + 8), 0xfu << 28, 1u << 28);
+    }
+    if (w->good == 2 && !wifi_link_low) {
+        /* (the first two with the link in L1 alone: what goes wrong then is not the deeper rest's) */
+        if (!wifi_sq.mapped) wifi_sq.mapped = ml_io_map_unmappable(wifi_sq.physical, wifi_sq.size, VM_WIMG_IO);
+        wifi_link_low = wifi_sq.mapped && b2l_rest_prepare(&link) ? 1 : 2;
+        if (wifi_link_low == 2) {
+            if (wifi_sq.mapped) b2l_rest_undo(&link);
+            wlog("mode 26: the PCIe link's own deeper rest is not to be had: its two ends are not as known, or did not take it\n");
+        }
+    }
+
+    uint8_t *e = wifi_host + wifi_rings[0].offset + wifi_rings[0].size * (*next % wifi_rings[0].items);
+    memset(e, 0, wifi_rings[0].size);
+    e[0] = B2L_WS_H2D_MAILBOX;
+    e[3] = (uint8_t)((254 + *next) % 253);
+    wifi_put(e + 8, B2L_WS_HOST_SLEEPS, 4);
+    CleanPoC_DcacheRegion((vm_offset_t)e, wifi_rings[0].size);
+    const unsigned windex = ++*next % wifi_rings[0].items;
+    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+    if (wifi_tcm_set(regions, info[1], windex, deadline) ||
+        wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | windex, deadline)) return -1;
+    /* No doorbell from here on. The answer counts when it is seen twice: an index can be there before its item. */
+    for (int before = 0; waited < B2L_WS_ANSWER_MS; waited++, before = said) {
+        delay_for_interval(1, NSEC_PER_MSEC);
+        said = wifi_ws_said(regions, info, last, j);
+        if (said < 0) return -1;
+        if (said && before) break;
+    }
+    if (!said) {
+        if (b2l_ws_failed(w)) wifi_ws_over("it does not answer that the host sleeps; it stays awake from now on");
+    } else if (said == 1) {
+        down = b2l_ws_down(w, &io);
+        if (down == 0 && b2l_ws_failed(w)) wifi_ws_over("it does not take D3hot; it stays awake from now on");
+    }
+    if (down > 0) {
+        const unsigned began = wifi_ms(), most = b2l_ws_most(w);
+        unsigned ms = 0;
+        for (int looked = 0;;) {
+            delay_for_interval(B2L_WS_LOOK_MS, NSEC_PER_MSEC);
+            ms = wifi_ms() - began;
+            if (!looked && ms >= 2 * B2L_WS_LOOK_MS) {
+                looked = 1;
+                wifi_found[b2l_rest_where(&link)]++;
+            }
+            if (wifi_read(&wifi_alive, 4) >> 7 & 1u) why = B2L_WS_BY_CHIP;
+            else if (!b2l_fb_display_is_off() || b2l_dark_drew_lately()) why = B2L_WS_BY_DISPLAY;
+            else if (b2l_net_waiting()) why = B2L_WS_BY_FRAMES;
+            else if (b2l_wifi_sta_pending()) why = B2L_WS_BY_IOS;
+            else if (b2l_bt_linked()) why = B2L_WS_BY_LINK;
+            else if (ms < most) continue;
+            break;
+        }
+        *slept = ms;
+    }
+    if (down < 0 || !b2l_ws_up(w, &io)) {
+        w->answer = B2L_WS_LOST;
+        wifi_ws_over("IT DID NOT COME BACK: no Wi-Fi until the phone starts again");
+        return -1;
+    }
+    clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+    if (wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB1, B2L_WS_HOST_READY, deadline)) return -1;
+    if (down <= 0) return 0;
+    /* What it kept for us comes now. Its memory may still be on its way too: indices beyond the rings are no indices. */
+    const uint32_t rx = j->rx_read;
+    for (unsigned i = 0; i < 50; i++) {
+        delay_for_interval(1, NSEC_PER_MSEC);
+        clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+        if (wifi_ring_view(regions, info, last, deadline)) return -1;
+        if (last->d2h_write[2] >= wifi_rings[4].items) continue;
+        frames = (last->d2h_write[2] + wifi_rings[4].items - rx) % wifi_rings[4].items;
+        if (frames || why == B2L_WS_BY_DISPLAY || why == B2L_WS_BY_FRAMES || (why == B2L_WS_BY_CLOCK && i >= 20)) break;
+    }
+    if (last->d2h_write[2] >= wifi_rings[4].items) {
+        wlog("mode 26: the chip's memory is not there 50 ms after its sleep (index %#x)\n", last->d2h_write[2]);
+        return -1;
+    }
+    if (w->times < 8)
+        wlog("mode 26: the chip slept %u ms (its answer came after %u ms), woken by %s; %u frames were waiting; %u registers of its "
+            "configuration were lost and written again\n", *slept, waited, why == B2L_WS_BY_CHIP ? "its pin" : why == B2L_WS_BY_FRAMES ?
+            "a frame of ours" : why == B2L_WS_BY_DISPLAY ? "the display" : why == B2L_WS_BY_IOS ? "iOS" : why == B2L_WS_BY_LINK ?
+            "a Bluetooth link" : "the clock", frames, w->lost_registers);
+    if (b2l_ws_ended(w, *slept, why, frames))
+        wifi_ws_over(w->answer == B2L_WS_IN_FORCE ? "it goes and comes back: in force" :
+            "its pin does not tell of what waits; it stays awake from now on");
+    return 0;
 }
 
 /* Round 148: the radio may sleep between beacons (pm 2) or listens all the time (0). 0: go on, -1: a failed access. */
@@ -3517,16 +3693,15 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     unsigned dark_looks = 0, dark_group = j->rx_group;          /* round 144 */
     struct wifi_signal_state signal = { .off = !wifi_sta_mode || !wifi_signal_on, .failed = j->tx_bad, .heard = j->rx_cmplt };
     struct b2l_wifi_doze doze = { .off = !wifi_sta_mode || !wifi_doze_on };
-    static struct b2l_rest rest;        /* (the chip is started once: what both ends were told stays) */
     /* The frames of the last second, both ways, for a scan with the network joined (b2l_wifi_air.h). */
     const unsigned joined = real_start;
     unsigned second = real_start, second_at = j->rx_cmplt + j->tx_w, frames = 0;
+    unsigned moved = real_start;                        /* round 164: the last frame of this phone's own */
     for (;;) {
         const unsigned began = wifi_ms();
         unsigned pass_sent = 0;
         const unsigned rx_before = j->rx_cmplt, tx_before = j->tx_w, done_before = j->tx_done;
         const unsigned group_before = j->rx_group;
-        wifi_rest_look(regions, &rest);
         r = wifi_join_look(regions, info, d2h_mb, last, next, j);
         if (r) break;
         quiet = j->tx_done != done_before || !j->tx_busy ? 0 : quiet + step;
@@ -3599,6 +3774,9 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
                 const int pm = b2l_wifi_doze_step(&doze, wifi_ms(), b2l_fb_display_is_off() && !b2l_dark_drew_lately(),
                     so_far > frames ? so_far : frames, wifi_doze_losses);
                 if (pm >= 0 && (r = wifi_doze_set(regions, info, d2h_mb, last, next, &doze, pm)) != 0) break;
+                /* (round 164; with a car or headphones linked everything passes, as with the display on) */
+                const int sleeps = doze.on && b2l_wifi_sleep_asked && wifi_ws.answer < B2L_WS_REFUSED && !b2l_bt_linked();
+                if (sleeps != wifi_filtered && (r = wifi_filter_set(regions, info, d2h_mb, last, next, sleeps)) != 0) break;
             }
         }
         /* Round 144: every frame of the pass goes on the ring, then one write index and one doorbell for them all, as
@@ -3617,7 +3795,8 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
         }
         if (wifi_light && j->tx_w != put_from) r = wifi_tx_ring(regions, info, j);
         if (r) break;
-        if (b2l_net_waiting() != 0) {
+        const unsigned waiting = b2l_net_waiting();
+        if (waiting != 0) {
             if ((unsigned)__builtin_popcountll(j->tx_busy) >= wifi_txbufs - 1) held_window++;
             else held_slot++;
         }
@@ -3637,8 +3816,15 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
                     "comes or goes (b2l_wifi_dark_ms)\n", step);
             }
         }
-        if (wifi_sta_mode && (r = wifi_rest_step(regions, &rest, !lively && dark && !b2l_dark_drew_lately())) != 0) break;
-        delay_for_interval(step, NSEC_PER_MSEC);
+        if (lively == WIFI_LIVELY) moved = wifi_ms();
+        if (wifi_filtered && dark && !lively && !j->tx_busy && !j->eapol_len && !j->gtk_pending && !j->ptk_pending && !j->ptk_after &&
+            wifi_ms() - moved >= B2L_WS_QUIET_MS && !waiting && !b2l_dark_drew_lately() && wifi_ws.answer < B2L_WS_REFUSED) {
+            unsigned slept = 0;
+            if ((r = wifi_nap(regions, info, last, next, j, &slept)) != 0) break;
+            ms += slept;
+            if (slept) step = 0;        /* (what it kept for us is looked at now) */
+        }
+        if (step) delay_for_interval(step, NSEC_PER_MSEC);
         ms += step;
         /* (round 135: a link's first report after 15 s, for the links that last less than a minute: a car's) */
         if (ms - reported >= (reported ? 60000u : 15000u)) {
@@ -3653,12 +3839,14 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
                 wlog("mode 25: %u of those passes came %u ms after the one before, the display off; %u of all frames "
                     "received since the last account were for a group, not for this phone\n", dark_looks, wifi_dark_ms,
                     j->rx_group - dark_group);
-            if (rest.times)
-                wlog("mode 26: the PCIe link was given leave to rest %u times%s\n", rest.times, rest.on ? ", has it now" : "");
             if (doze.ever)
-                wlog("mode 26: the radio may have slept %u s on this link; the whole chip asked %u times to sleep deeper "
-                    "(nobody agrees: this driver looks at its memory)\n", b2l_wifi_doze_ms(&doze, wifi_ms()) / 1000,
-                    wifi_deep_asked);
+                wlog("mode 26: the radio may have slept %u s on this link\n", b2l_wifi_doze_ms(&doze, wifi_ms()) / 1000);
+            if (wifi_ws.times)
+                wlog("mode 26: the chip slept %u times since the start, %u s in all; woken by its pin %u, frames of ours %u, the display %u, "
+                    "iOS %u, the clock %u, a Bluetooth link %u; the link was in L1.2 %u times, L1 %u, awake %u; %u failures\n",
+                    wifi_ws.times, wifi_ws.asleep_ms / 1000, wifi_ws.by[B2L_WS_BY_CHIP], wifi_ws.by[B2L_WS_BY_FRAMES],
+                    wifi_ws.by[B2L_WS_BY_DISPLAY], wifi_ws.by[B2L_WS_BY_IOS], wifi_ws.by[B2L_WS_BY_CLOCK], wifi_ws.by[B2L_WS_BY_LINK],
+                    wifi_found[2], wifi_found[1], wifi_found[0], wifi_ws.fails);
             dark_looks = 0;
             dark_group = j->rx_group;
             passes = longest = most = held_window = held_slot = 0;
@@ -3666,14 +3854,7 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             b2l_net_report();
         }
     }
-    if (rest.on) {
-        if (r) {
-            wlog("mode 26: the link failed while it could rest (allowed %u times): awake until the phone starts again\n", rest.times);
-            rest.answer = B2L_REST_LOST;
-            b2l_wifi_link_rest_answer = B2L_REST_LOST;
-        }
-        (void)wifi_rest_step(regions, &rest, 0);
-    }
+    if (wifi_filtered && r >= 0 && wifi_filter_set(regions, info, d2h_mb, last, next, 0)) r = -1;     /* the next network's DHCP is for everybody */
     if (asked && doze.on) {                             /* what comes next, a join or a scan, finds it awake */
         r = wifi_doze_set(regions, info, d2h_mb, last, next, &doze, 0);
     } else if (!asked && b2l_wifi_doze_blamed(&doze, wifi_ms())) {

@@ -98,6 +98,8 @@ python3 tests/test_boot_payload.py
 python3 tests/test_platform_uuid.py
 python3 tests/test_battery_model.py
 python3 tests/test_blocks_off.py
+python3 tests/test_gpu_power.py
+python3 tests/test_touch_power.py
 python3 tests/test_dark.py
 python3 tests/test_sensors.py
 python3 tests/test_cores.py
@@ -150,6 +152,7 @@ python3 tests/test_nfc.py
 python3 tests/test_ubo_compact.py
 python3 tests/test_bt_traffic.py
 python3 tests/test_bt_lescan.py
+python3 tests/test_bt_rest.py
 python3 tests/test_bt_speed.py
 python3 tests/test_bt_links.py
 python3 tests/test_iap2_trace.py
@@ -210,6 +213,7 @@ python3 tests/test_graphics_limit.py
 python3 tests/test_disk_cache_names.py
 python3 tests/test_wifi_signal.py
 python3 tests/test_wifi_link_rest.py
+python3 tests/test_wifi_sleep.py
 python3 tests/test_wifi_doze.py
 python3 tests/test_respawn.py
 python3 tests/test_pixel_shift.py

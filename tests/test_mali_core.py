@@ -422,9 +422,15 @@ with tempfile.TemporaryDirectory() as tmp:
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
     assert run.returncode == 0 and run.stdout.strip() == "PASS", run.stdout + run.stderr[-1500:]
 source = (CORE / "B2LMali.cpp").read_text()
-# This stage must stay read-only towards the PMU: only the status page is
-# mapped, and only for input. Secure monitor calls and CMU addresses stay out.
+# At the start it stays read-only towards the PMU: only the status page is mapped, and only for input. CMU addresses stay out.
+# Round 164: the monitor is called in one place, for the GPU's own block (b2l_gpu_power.h has the rest and its test), and that
+# is reached only from the block's own two functions, tried first with a mark on the disk.
 assert "kIODirectionIn)" in source and "B2L_GPU_PMU_PAGE, 4096, kIODirectionIn)" in source
-for forbidden in ("0x18400000", "0x1A240000", "0x1a240000", "smc #", "__smc"):
+for forbidden in ("0x18400000", "0x1A240000", "0x1a240000", "__smc"):
     assert forbidden not in source, forbidden
+assert source.count("smc #") == 1 and source.count("gpuBlockMonitor") == 2 and source.count("b2l_gp_on(") == source.count("b2l_gp_off(") == 1
+at = source.index("\ngpuBlockMonitor(")
+assert "smc #0" in source[at:source.index("\n}\n", at)] and '"x0") = 0x82000410u' in source[at:source.index("\n}\n", at)]
+battery = (CORE / "B2LBattery.cpp").read_text()
+assert battery.index("b2l_try_begin(B2L_GPU_MARK_PATH)") < battery.index("done = b2l_gpu_rest_trial();")
 print("mali core tests passed")

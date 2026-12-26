@@ -46,7 +46,15 @@ struct b2l_bt_lescan {
 	uint8_t on;                     /* the last enable asked for a scan */
 	uint32_t asked, done, refused;  /* scans asked, begun by the chip, refused (either command) */
 	uint8_t why;                    /* the chip's last refusal */
+	/* round 164, b2l_bt_rest.h: in the dark a scan listens for a tenth of the time at most */
+	uint8_t low;                    /* now: so for what iOS asks from here on */
+	uint8_t chip_low;               /* the chip has less than was asked */
+	uint8_t once;                   /* each device is reported once */
+	uint8_t body[8];                /* the last parameters as they were asked, in the standard form */
 };
+
+#define B2L_LESCAN_LOW_INTERVAL   480u    /* 300 ms */
+#define B2L_LESCAN_LOW_WINDOW     48u     /* 30 ms */
 
 /* Whether a command is one of this file's: it must be whole before it goes to the chip. */
 static inline int
@@ -59,6 +67,51 @@ static inline unsigned
 b2l_bt_lescan_le16(const uint8_t *p)
 {
 	return p[0] | (unsigned)p[1] << 8;
+}
+
+/* Whether what was asked is more than a tenth of the time. */
+static inline int
+b2l_bt_lescan_capped(const struct b2l_bt_lescan *s)
+{
+	return b2l_bt_lescan_le16(s->body + 6) * (B2L_LESCAN_LOW_INTERVAL / B2L_LESCAN_LOW_WINDOW) > b2l_bt_lescan_le16(s->body + 4);
+}
+
+/* The parameters for the chip, as asked or for the dark: eight bytes. */
+static inline void
+b2l_bt_lescan_body(const struct b2l_bt_lescan *s, uint8_t *q)
+{
+	memcpy(q, s->body, 8);
+	if (s->low && b2l_bt_lescan_capped(s)) {
+		q[4] = (uint8_t)B2L_LESCAN_LOW_INTERVAL;
+		q[5] = (uint8_t)(B2L_LESCAN_LOW_INTERVAL >> 8);
+		q[6] = (uint8_t)B2L_LESCAN_LOW_WINDOW;
+		q[7] = 0;
+	}
+}
+
+/* Two commands of our own (b2l_bt_rest.h): the parameters once more, and the scan off or on. */
+static inline unsigned
+b2l_bt_lescan_again(const struct b2l_bt_lescan *s, uint8_t *p)
+{
+	p[0] = 1;
+	p[1] = (uint8_t)B2L_LESCAN_PARAMETERS;
+	p[2] = (uint8_t)(B2L_LESCAN_PARAMETERS >> 8);
+	p[3] = 8;
+	b2l_bt_lescan_body(s, p + 4);
+	return 12;
+}
+
+static inline unsigned
+b2l_bt_lescan_switch(const struct b2l_bt_lescan *s, int on, uint8_t *p)
+{
+	memset(p, 0, 10);
+	p[0] = 1;
+	p[1] = (uint8_t)B2L_LESCAN_ENABLE;
+	p[2] = (uint8_t)(B2L_LESCAN_ENABLE >> 8);
+	p[3] = 6;
+	p[4] = on != 0;
+	p[5] = on != 0 && s->once;
+	return 10;
 }
 
 /* A whole command of iOS's (`len` bytes at `p`). Rewritten in place where it is one of ours; returns its new length,
@@ -103,6 +156,9 @@ b2l_bt_lescan_out(struct b2l_bt_lescan *s, uint8_t *p, unsigned len)
 		q[5] = (uint8_t)(i >> 8);
 		q[6] = (uint8_t)w;
 		q[7] = (uint8_t)(w >> 8);
+		memcpy(s->body, q, 8);
+		b2l_bt_lescan_body(s, q);
+		s->chip_low = s->low && b2l_bt_lescan_capped(s);
 		return 12;
 	}
 	if (op == B2L_LESCAN_ENABLE_IOS && n == 9 && s->enables != 255) {
@@ -111,6 +167,7 @@ b2l_bt_lescan_out(struct b2l_bt_lescan *s, uint8_t *p, unsigned len)
 		s->enables++;
 		s->on = on;
 		s->asked += on;
+		s->once = once;
 		s->interval = s->window = 0;    /* the next scan's parameters begin anew */
 		s->active = 0;
 		p[1] = (uint8_t)B2L_LESCAN_ENABLE;

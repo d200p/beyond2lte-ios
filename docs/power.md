@@ -270,3 +270,38 @@ measured by 56 runs of additions, twice at the start and once more every 30 s; w
 60 and 120 s, in the thread that sets the clocks; the words of the power firmware's channels.
 
 The kernel's own threads have names now, so `B2L KTHREADS` says whose the work is. `sysctl kern.apfs_rw` can be read from the USB console.
+
+## Round 164: half an hour without a cable, and the half that no meter sees
+
+Boot 177 (build 155), 30 minutes on a table with the display off and no cable, all seven measures in force: 100 to 97 %, 149 mA on
+average, **633 mW**. The power chips told of **316**. The processors were busy 2 % of the time, so it is not work: it is what is on.
+
+What the meters do not see hangs on the battery itself: the Wi-Fi and Bluetooth chip, the touch chip's 3 V, the display's own supplies,
+the amplifiers; and what is lost in the conversions. Which of them it is was not measured: that can only be done by putting each to
+rest. What is known is how this port differed from the stock kernel, which does all four of these:
+
+| | what rests | how | leave out |
+|---|---|---|---|
+| touch | the chip's two supplies go (`b2l_touch_power.h`) | it was only told to sleep; it is started again before the display is on | `b2l_touch_rest=0` |
+| GPU | the block around the cores, its clock tree and its PLL (`b2l_gpu_power.h`) | 47 mW on its supply with nothing drawn for half an hour: these are measured | `b2l_gpu_rest=0` |
+| Wi-Fi | the whole chip, told that the phone sleeps, in D3hot, its link in L1.2 (`osfmk/arm64/b2l_wifi_sleep.h`) | awake it kept its link awake: the measure of round 151 was left out in every start ("0 looks of 40") | `b2l_wifi_rest=0` |
+| Bluetooth | the chip between two messages, and its scans cut (`b2l_bt_rest.h`) | see below | `b2l_bt_rest=0` |
+
+**The meter for them.** The battery's gauge (MAX77705) knows the whole phone's current, with a cable in too: the charger tells it what it
+lets in. `B2L REST` says it first now, and `B2L BATTERY: the display was off for ...` has it as well.
+
+**Wi-Fi.** The chip is told over its control ring, answers, its configuration is kept and it goes to D3hot. It wakes the phone with a pin
+when something comes for it; until the pin has proved itself, and in the trial, it is looked at every 10 s, then every 60. While it
+sleeps it lets through what is addressed to this phone, the ARP requests for its address and its IPv6 neighbours' questions. Other
+multicast (the announcements of printers and televisions) does not reach iOS in the dark. Never with a Bluetooth link or a car's
+screen. **If it does not come back** there is no Wi-Fi until the phone starts again; after two such starts this kernel leaves it alone.
+
+**Bluetooth.** iOS never sends this chip the vendor's command that lets it sleep: an iPhone's has its own arrangement. And iOS lets it
+listen for Low Energy devices 75 to 100 % of the time (its log: `Main:30ms/40ms`, `Main:30ms/30ms`), the display off or not: on an
+iPhone that is a second, small receiver's work. In the dark, with nothing linked, the scan is cut to 30 ms of every 300 (iOS's own
+figure for what may wait), and the pin that keeps the chip awake goes low 100 ms after the last byte. The commands for it are our own;
+iOS's wait meanwhile, and the answers are kept from it. With the display on, or a link, all is as iOS asked within some 50 ms.
+
+Each has its mark on the disk and is tried once in the dark, after a stretch in which the phone is measured as it is. One that does
+not work is left out by itself. Tests: `test_touch_power.py`, `test_gpu_power.py`, `test_wifi_sleep.py`, `test_wifi_gen1.py`,
+`test_bt_rest.py`, `test_bt_serve.py`, `test_dark.py`. **Not on the phone yet: what each is worth will be in the log of the next start.**

@@ -32,6 +32,7 @@ struct B2LInput {
   assert(op.write&&op.cmd==p[0]&&op.bytes.size()==n&&timeoutUS==100000);
   assert(!memcmp(p,op.bytes.data(),n));return op.ok;}
  void initializeTouch();
+ const char *setUpTouch(uint8_t *boot,uint8_t *integrity,uint8_t device[5]);
  void good(){ops={{false,0x22,{0x53,0x45,0x37,0x71,0},true},
   {false,0x21,{0x80},true},{false,0x55,{0x20},true},
   {true,0x62,{0x62},true},{true,0x30,{0x30,0x61,0},true},{true,0x10,{0x10},true}};next=0;}

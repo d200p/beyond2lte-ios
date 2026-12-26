@@ -36,6 +36,7 @@ BEFORE = r'''
 #include "b2l_bt_traffic.h"
 #include "b2l_bt_links.h"
 #include "b2l_bt_lescan.h"
+#include "b2l_bt_rest.h"
 #include "b2l_iap2_trace.h"
 #undef ENOBUFS
 #undef ENOMEM
@@ -55,6 +56,9 @@ BEFORE = r'''
 #define BT_CTL_NAME "control"
 #define BT_LOG_CTL_NAME "log"
 #define BT_TX_RING 16384u
+#define BT_REST_POLL_MS 30u
+#define BT_GPG2 0xc0u
+#define PIN_DAT 4u
 #define CTL_FLAG_REG_SOCK_STREAM 4
 #define PE_parse_boot_argn(name, value, size) ((void)(value), 0)
 #define bzero(p, n) memset((p), 0, (n))
@@ -124,8 +128,19 @@ static errno_t ctl_enqueuedata(kern_ctl_ref c, uint32_t unit, void *data, size_t
 	got_len[unit] += (unsigned)len;
 	return 0;
 }
+static unsigned display_off, drew, pins;
+extern "C" int b2l_fb_display_is_off(void) { return (int)display_off; }
+extern "C" int b2l_dark_drew_lately(void) { return (int)drew; }
+static void IODelay(unsigned) {}
+static uint8_t bank[256];
+static void b2l_pins_rmw(volatile uint32_t *reg, uint32_t clear, uint32_t set)
+{
+	assert((volatile uint8_t *)reg == bank + 0xc4 && clear == 1);
+	pins = pins << 1 | set;         /* what BT_WAKE did, the last in bit 0 */
+}
 struct B2LBluetooth {
-	volatile uint8_t *uart;
+	volatile uint8_t *uart, *peri0;
+	void wakePin(bool up);
 	bool publishEntry(const uint8_t *, bool) { return true; }
 	void h4Serve(void);
 };
@@ -195,8 +210,43 @@ static void scan_pass(void)
 	if (pass_ == 100) assert(sent_len == sizeof(chip_gets));
 	if (pass_ == 160) { assert(sent_len == sizeof(chip_gets) + 9); puts("ok"); exit(0); }
 }
+/* round 164: the display goes off, the chip rests, and nobody in iOS hears of it */
+static unsigned answered_, own_, step_, step_at;
+static void rest_pass(void)
+{
+	static const uint8_t dark[] = { 1, 0x27, 0xfc, 12, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0x42, 0x20, 6, 0, 0, 0, 0, 0, 0,
+		1, 0x41, 0x20, 8, 1, 0, 1, 1, 0xe0, 1, 48, 0, 1, 0x42, 0x20, 6, 1, 1, 0, 0, 0, 0 },
+	    light[] = { 1, 0x42, 0x20, 6, 0, 0, 0, 0, 0, 0, 1, 0x41, 0x20, 8, 1, 0, 1, 1, 64, 0, 48, 0, 1, 0x42, 0x20, 6, 1, 1, 0, 0, 0, 0 };
+	static unsigned heard;
+	/* the chip answers each command as soon as it is whole */
+	while (sent_len >= answered_ + 4 && sent_len >= answered_ + 4 + sent_[answered_ + 3]) {
+		const uint8_t e[] = { 4, 0x0e, 4, 1, sent_[answered_ + 1], sent_[answered_ + 2], 0 };
+		assert(pins % 2);                                       /* it is awake */
+		memcpy(wire + wire_len, e, 7);
+		wire_len += 7;
+		answered_ += 4u + sent_[answered_ + 3];
+	}
+	wire_at = wire_len;
+	const unsigned ms = (unsigned)(now_ns / 1000000);
+	switch (step_) {
+	case 0: write_(set_, sizeof(set_)); write_(on_, sizeof(on_)); break;
+	case 1: if (ms < 500) return; heard = got_len[1]; own_ = sent_len; assert(own_ == 22 && heard); display_off = 1; drew = 1; break;
+	case 2: if (ms < 9000) return; assert(sent_len == own_); drew = 0; b2l_bt_rest_asked = 0; break;   /* a car's screen */
+	case 3: if (ms < 18000) return; assert(sent_len == own_); b2l_bt_rest_asked = 1; break;            /* not asked for */
+	case 4: if (ms < 24000) return; assert(sent_len == own_ + sizeof(dark) && !memcmp(sent_ + own_, dark, sizeof(dark)) && pins == 2); break;
+	case 5: if (ms < 40000) return; assert(b2l_bt_rest_answer == B2L_BT_IN_FORCE && pins == 0xaa);     /* down, up to ask, thrice */
+		assert(sent_len == own_ + sizeof(dark) + 12); own_ = sent_len; display_off = 0; break;
+	case 6: if (ms < 40200) return; assert(sent_len == own_ + sizeof(light) && !memcmp(sent_ + own_, light, sizeof(light)) && pins == 0x155);
+		display_off = 1; own_ = sent_len; break;
+	case 7: if (ms < 50000) return; assert(sent_len == own_ + 32 && !(pins % 2)); bt_links.link[2].used = 1; break;
+	case 8: if (ms < 50300) return; assert(sent_len == own_ + 64 && pins % 2 && b2l_bt_linked() == 1 && got_len[1] == heard); puts("ok"); exit(0);
+	}
+	step_++;
+	step_at = pass_;
+}
 static void IOSleep(unsigned ms)
 {
+	if (scan_mode == 2) { now_ns += ms * 1000000ull; pass_++; rest_pass(); return; }
 	if (scan_mode) { now_ns += ms * 1000000ull; pass_++; scan_pass(); return; }
 	now_ns += ms * 1000000ull;
 	pass_++;
@@ -231,11 +281,13 @@ int main(int argc, char **)
 {
 	cut_event = argc > 1;
 	if (argc > 2) {         /* round 149: the ring's end falls inside a command */
-		scan_mode = 1;
+		scan_mode = argc > 3 ? 2 : 1;
+		b2l_bt_rest_asked = 1;
+		pins = 1;
 		bt_tx_head = bt_tx_tail = BT_TX_RING - 19;
 		bt_unit = 1;
 		static uint8_t there[1];
-		B2LBluetooth c = { there };
+		B2LBluetooth c = { there, bank };
 		c.h4Serve();
 	}
 	for (unsigned i = 0; i < 60; i++) {
@@ -246,7 +298,7 @@ int main(int argc, char **)
 	}
 	bt_unit = 1;
 	static uint8_t here[1];
-	B2LBluetooth b = { here };
+	B2LBluetooth b = { here, bank };
 	b.h4Serve();
 	return 1;
 }
@@ -259,7 +311,8 @@ with tempfile.TemporaryDirectory(prefix='b2l-bt-serve-') as temporary:
     subprocess.run(shlex.split(os.environ.get('CXX', 'clang++')) +
                    ['-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
                     '-I', str(CORE), '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
-    for arguments, what in (([], 'a data packet'), (['event'], 'an event'), (['scan', '1'], 'iOS scans and nothing else')):
+    for arguments, what in (([], 'a data packet'), (['event'], 'an event'), (['scan', '1'], 'iOS scans and nothing else'),
+                            (['scan', '1', 'rest'], 'the chip rests in the dark')):
         run = subprocess.run([str(binary)] + arguments, capture_output=True, text=True)
         assert run.returncode == 0 and run.stdout.rstrip().endswith('ok'), run.stdout + run.stderr
         print('Bluetooth worker, bluetoothd back while', what, 'arrives:', run.stdout.rstrip())

@@ -110,6 +110,7 @@ def test_kernel():
 #include "b2l_wifi_signal_pace.h"
 #include "b2l_wifi_doze.h"
 #include "b2l_wifi_link_rest.h"
+#include "b2l_wifi_sleep.h"
 #include "b2l_wifi_air.h"
 #include "b2l_wifi_phy_data.h"
 #include "wifi_firmware_fixture.h"
@@ -140,6 +141,10 @@ unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) { (void)frame; (void)roo
 unsigned b2l_net_waiting(void) { assert(0); return 0; }
 int b2l_fb_display_is_off(void) { assert(0); return 0; }
 int b2l_dark_drew_lately(void) { assert(0); return 0; }
+int b2l_bt_linked(void);
+int b2l_bt_linked(void) { assert(0); return 0; }
+int b2l_net_address4(uint8_t ip[4]);
+int b2l_net_address4(uint8_t ip[4]) { (void)ip; assert(0); return 0; }
 void b2l_wifi_sta_country(const char country[2]) { (void)country; assert(0); }
 void b2l_net_report(void) { assert(0); }
 /* round 111: iOS's Wi-Fi (bsd/net/b2l_wifi_sta.c), never reached here */

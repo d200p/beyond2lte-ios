@@ -72,6 +72,7 @@ static int b2l_acpm_call(const struct b2l_acpm_io *, struct b2l_acpm_channel *, 
 #define __unused __attribute__((unused))
 #endif
 #include "b2l_power_meter.h"
+#include "b2l_touch_power.h"
 @@NAMES@@
 @@SUPPLY@@
 @@CLOCK@@

@@ -19,6 +19,7 @@ extern "C" {
 #include "b2l_touch_bus.h"
 #include "b2l_touch_pace.h"
 #include "b2l_touch_kinds.h"
+#include "b2l_touch_power.h"
 }
 struct OSObject{};
 struct IOTimerEventSource{unsigned ms=0,us=0;void setTimeoutMS(unsigned n){ms=n;us=0;}void setTimeoutUS(unsigned n){us=n;ms=0;}};
@@ -74,6 +75,8 @@ LIFTALL
  B2LInput(){memset(backing,0xff,sizeof(backing));}
  static uint64_t uptimeUS(){return tick++;}
  void quiesce(){quiesced++;}
+ struct b2l_touch_power power={};uint64_t lastKeyUS=0;unsigned powerLooks=0;bool powerDark=false;
+ void touchPower(uint64_t now,bool dark){assert(now==lastPollStart);++powerLooks;powerDark=dark;}   /* tests/test_touch_power.py */
  bool command(uint8_t cmd,uint8_t*out,unsigned n){
   assert(n&&n<=256&&next<script.size());const auto&r=script[next++];assert(r.cmd==cmd&&r.bytes.size()==n);
   if(r.ok)memcpy(out,r.bytes.data(),n);return r.ok;
@@ -92,7 +95,15 @@ int main(){
   B2LInput s;IOTimerEventSource t;display_off=1;tick=9000000;B2LInput::poll(&s,&t);assert(jack_looks==1&&!jack_low);
   *(uint32_t*)(s.backing+0x44)&=~4u;tick+=8000;B2LInput::poll(&s,&t);assert(jack_looks==2&&jack_low);
   tick+=1000;B2LInput::poll(&s,&t);assert(jack_looks==2);   /* with the keys, not with every look at the finger */
-  display_off=0;
+  assert(s.powerLooks==3&&s.powerDark&&t.ms==30);
+  /* round 164: a key pressed in the dark counts as the display for three seconds; while the chip gets its power back it is looked at sooner */
+  *(uint32_t*)(s.backing+0x44)&=~(1u<<4);
+  for(unsigned i=0;i<4;++i){tick+=8000;B2LInput::poll(&s,&t);}
+  assert(keys.size()==1&&!s.powerDark);tick+=2900000;B2LInput::poll(&s,&t);assert(!s.powerDark);
+  tick+=200000;B2LInput::poll(&s,&t);assert(s.powerDark);
+  s.power.where=B2L_TP_STARTING;tick+=30000;B2LInput::poll(&s,&t);assert(t.ms==10);
+  s.power.where=B2L_TP_DARK;tick+=30000;B2LInput::poll(&s,&t);assert(t.ms==30);
+  display_off=0;tick+=30000;s.touch=false;B2LInput::poll(&s,&t);assert(!s.powerDark&&t.ms==4);
  }
  delivered.clear();keys.clear();fingers.clear();activity_hints=boosts=recovery_requests=0;tick=1;
  IOTimerEventSource timer;

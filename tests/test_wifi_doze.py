@@ -61,6 +61,6 @@ look = serve[serve.index("if (!wifi_air.running && !j->ptk_after && !j->ptk_pend
 assert look.index("b2l_wifi_doze_step(&doze, wifi_ms(), b2l_fb_display_is_off() && !b2l_dark_drew_lately(),") < look.index("wifi_doze_set(")
 assert serve.index('"WLC_SET_PM", one') < serve.index("struct b2l_wifi_doze doze = {")
 assert serve.index("if (asked && doze.on)") < serve.index("b2l_wifi_sta_ending();")
-# the chip's wish for the deeper sleep is counted wherever its ring is read, and never agreed to
+# the chip's wish for the deeper sleep is counted wherever its ring is read; it is told of the phone's in one place (round 164)
 assert radio.count("wifi_deep_item(c);") == 2 and "] = 0x23;" not in radio
 print("the radio's sleep: asked in the right places PASS")

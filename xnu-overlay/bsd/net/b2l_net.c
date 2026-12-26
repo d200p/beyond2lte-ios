@@ -626,6 +626,25 @@ b2l_net_addresses(sa_family_t family)
 	return n;
 }
 
+/* Round 164: en0's first IPv4 address, for the radio's filter in the dark (b2l_wifi_sleep.h). 0: it has none. */
+int
+b2l_net_address4(uint8_t ip[4])
+{
+	ifaddr_t *list = NULL;
+	struct sockaddr_in at = {};
+	int has = 0;
+
+	if (b2l_net_ifp != NULL && ifnet_get_address_list_family(b2l_net_ifp, &list, AF_INET) == 0 && list != NULL) {
+		if (list[0] != NULL && ifaddr_address(list[0], (struct sockaddr *)&at, sizeof(at)) == 0 && at.sin_family == AF_INET &&
+		    at.sin_addr.s_addr != 0) {
+			memcpy(ip, &at.sin_addr.s_addr, 4);
+			has = 1;
+		}
+		ifnet_free_address_list(list);
+	}
+	return has;
+}
+
 /* en0's counts so far, and how many addresses it has (never which). */
 void
 b2l_net_report(void)

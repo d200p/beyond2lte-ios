@@ -37,6 +37,11 @@
 #define B2L_FG_DESIGNCAP     0x18
 #define B2L_FG_TTF           0x20
 #define B2L_FG_FULLCAPNOM    0x23
+/* Round 164. What the whole phone draws, wherever it comes from: the gauge hears the charger's input current over the wires between
+ * the two and adds it to its own reading. So it tells the phone's drain with a cable in too, when the battery's current tells only
+ * what is left over. An average, as 0x0B is; 312.5 uA a step on every board with this resistor (Samsung's driver corrects the
+ * others). It has what the power chips' meters do not: everything that hangs on the battery itself. */
+#define B2L_FG_AVGSYSTEM     0x4B
 #define B2L_FG_VEMPTY        0x3A
 #define B2L_CHG_INT_OK       0xB2
 #define B2L_CHG_DETAILS_00   0xB3
@@ -109,6 +114,7 @@ b2l_chg_socket(const uint8_t c[3])
 struct b2l_battery_raw {
     uint16_t repcap, repsoc, vcell, fullcaprep, fullcapnom, designcap, cycles, tte, ttf;
     int16_t current, avgcurrent, temp;
+    uint16_t avgsystem;
     bool charger_ok;                   /* charger registers were read */
     uint8_t int_ok, details00, details01;
 };
@@ -118,6 +124,7 @@ struct b2l_battery_state {
     unsigned percent;                  /* 0..100 */
     unsigned millivolts;
     int milliamps, avg_milliamps;      /* positive: charging */
+    unsigned system_milliamps;         /* what the whole phone draws, on average; 0: not known */
     unsigned remaining_mah, full_mah, design_mah, cycles;
     unsigned nominal_mah;              /* what the cell can hold when full, b2l_fg_nominal()'s word */
     bool nominal_known;                /* the gauge's own nominal capacity, not the stand-in for it */
@@ -177,6 +184,7 @@ b2l_battery_decode(const struct b2l_battery_raw *r, struct b2l_battery_state *s)
     s->millivolts = (unsigned)(((uint32_t)r->vcell * 625u) / 8000u);   /* 78.125 uV */
     s->milliamps = b2l_fg_milliamps(r->current);
     s->avg_milliamps = b2l_fg_milliamps(r->avgcurrent);
+    s->system_milliamps = (unsigned)(((uint32_t)r->avgsystem * 3125u) / 10000u);
     s->remaining_mah = b2l_fg_mah(r->repcap);
     s->full_mah = b2l_fg_mah(r->fullcaprep);
     s->design_mah = b2l_fg_mah(r->designcap);

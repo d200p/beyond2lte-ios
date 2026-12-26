@@ -69,7 +69,10 @@ SRC = r'''
 #include "b2l_ahead.h"
 #include "b2l_first.h"
 KERNEL
-typedef int IOReturn;
+typedef int IOReturn, boolean_t;
+#define FALSE 0
+static bool may_come = true;
+static boolean_t ml_set_interrupts_enabled(boolean_t on) { const bool was = may_come; may_come = on; return was; }
 enum { kIOReturnSuccess = 0, kIOReturnBadArgument = -1 };
 #define kMicrosecondScale 1000ull
 #define B2L_JOB_QUEUE   256

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Round 144: after a fault the GPU is reset. A reset that does not work turns the cores off, and the next job resets
 first, instead of running jobs that never end on a GPU that is not there. A short wait (an address space command) looks
-before it sleeps. An evicted mapping goes with the flush that drops it, and the queue's longest is kept until it is said."""
+before it sleeps. An evicted mapping goes with the flush that drops it, and the queue's longest is kept until it is said.
+Round 164: the whole block goes without power in the dark. Its registers stop this test, as they stop the phone, until it has it back;
+the next job finds a GPU that was reset; a block that does not come back is no GPU, and is asked for again at each job."""
 from pathlib import Path
 import subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +32,7 @@ assert call.index("externalMethodLocked(") < call.index("made->complete();") < c
 create = function("boCreate", "IOReturn")
 assert "flush_dcache64" not in create and create.count("*made = NULL;") == 1
 assert create.index("mapMemory(memory, base, resident, exec)") < create.index("*made = NULL;"), "taken once nothing can fail any more"
+REST = s[s.index('static volatile bool gB2LGpuBlockRest;'):s.index('bool\nB2LMali::blockPower(')] + s[s.index('#define B2L_GPU_BLOCK_IDLE_NS'):s.index('/* The registers of b2l_gpu_power.h: five places')]
 SRC = r'''
 #include <cassert>
 #include <cstdint>
@@ -38,16 +41,19 @@ SRC = r'''
 #include "b2l_mali_core.h"
 typedef uint64_t IOByteCount;
 #define B2L_MALI_VA_LOG2 48
+static bool dead, locked, comes_back = true, goes = true; static unsigned offs, ons, said_;
 static uint32_t reg[0x4000 / 4]; static uint64_t clock_us; static unsigned delays, resets, busy_looks;
 static bool resets_work = true, power_works = true;
 static uint32_t rd(void *, uint32_t o)
 {
 	clock_us++;
+	assert(!dead);
 	if (o == B2L_MALI_AS0 + B2L_MALI_AS_STATUS && busy_looks) { busy_looks--; return B2L_MALI_AS_ACTIVE; }
 	return reg[o / 4];
 }
 static void wr(void *, uint32_t o, uint32_t v)
 {
+	assert(!dead);
 	if (o == B2L_MALI_GPU_COMMAND && v == B2L_MALI_CMD_SOFT_RESET) {
 		resets++;
 		reg[B2L_MALI_L2_READY / 4] = reg[B2L_MALI_TILER_READY / 4] = reg[B2L_MALI_SHADER_READY / 4] = 0;
@@ -63,7 +69,34 @@ static void wr(void *, uint32_t o, uint32_t v)
 }
 static void wait_(void *, uint32_t us) { delays++; clock_us += us > 60 ? us : 60; }     /* a sleep takes longer than asked */
 static uint64_t now(void *) { return clock_us; }
-static void b2l_diag_record(const char *, ...) {}
+static void b2l_diag_record(const char *, ...) { said_++; }
+/* b2l_gpu_power.h has a test of its own (test_gpu_power.py) */
+struct b2l_gpu_power { bool off; };
+struct b2l_gp_io { void *ctx; void *read, *write, *monitor, *delay; };
+enum b2l_gp_end { B2L_GP_OFF, B2L_GP_REFUSED, B2L_GP_ON_AGAIN, B2L_GP_LOST };
+static void *gpuBlockRead, *gpuBlockWrite, *gpuBlockMonitor, *gpuBlockDelay;
+static bool b2l_gp_on(struct b2l_gpu_power *p, const struct b2l_gp_io *)
+{
+	assert(locked && p->off == dead);
+	if (!p->off) { return true; }
+	ons++; clock_us += 1200;
+	if (!comes_back) { return false; }
+	for (uint32_t &r : reg) { r = 0x5a5a5a5a; }              /* it has forgotten everything */
+	reg[B2L_MALI_ID / 4] = B2L_MALI_GPU_ID; reg[B2L_MALI_AS0 / 4 + B2L_MALI_AS_STATUS / 4] = 0;
+	reg[B2L_MALI_L2_PRESENT / 4] = 1; reg[B2L_MALI_TILER_PRESENT / 4] = 1; reg[B2L_MALI_SHADER_PRESENT / 4] = 0xfff;
+	return p->off = dead = false, true;
+}
+static enum b2l_gp_end b2l_gp_off(struct b2l_gpu_power *p, const struct b2l_gp_io *)
+{
+	assert(locked && !p->off && !dead && !reg[B2L_MALI_L2_READY / 4] && !reg[B2L_MALI_JOB_IRQ_MASK / 4]); offs++;
+	if (!goes) { return B2L_GP_REFUSED; }
+	return p->off = dead = true, B2L_GP_OFF;
+}
+typedef int IOLock;
+#define NSEC_PER_SEC 1000000000ull
+static void IOLockUnlock(IOLock *) { assert(locked); locked = false; }
+static void IOSleep(unsigned ms) { clock_us += ms * 1000; }
+static void IODelay(unsigned us) { clock_us += us; }
 struct B2LMali {
 	struct b2l_mali_io io = { nullptr, rd, wr, wait_, now, nullptr };
 	struct { uint64_t tables_pa; } pt = { 0x100000 };
@@ -76,9 +109,16 @@ struct B2LMali {
 	bool coresUp();
 	void coresOff();
 	void recover();
+	/* round 164 */
+	struct b2l_gpu_power block = {};
+	bool panelSleeps = false, selfTestPassed = true; void *base = this; uint64_t lastJobNS = 0; IOLock *runtimeLock = nullptr;
+	void lockRuntime() { assert(!locked); locked = true; }
+	bool blockPower(bool on);
+	void blockRests();
+	bool blockTrial();
 };
 static uint64_t gB2LGpuOnNS, gB2LGpuOnSince; static uint32_t gB2LGpuRecovered;
-''' + function("coresOff", "void") + function("coresUp", "bool") + function("recover", "void") + r'''
+''' + REST + function("blockPower", "bool") + function("blockRests", "void") + function("blockTrial", "bool") + function("coresOff", "void") + function("coresUp", "bool") + function("recover", "void") + r'''
 int main()
 {
 	B2LMali m;
@@ -105,6 +145,28 @@ int main()
 	assert(b2l_mali_flush_region(&m.io, 0, B2L_MALI_VA_LOG2) && delays == 0);
 	busy_looks = 30; assert(b2l_mali_flush_region(&m.io, 0, B2L_MALI_VA_LOG2) && delays > 0);
 	assert(!b2l_mali_wait(&m.io, B2L_MALI_GPU_IRQ_RAWSTAT, 1u << 30, 1u << 30, 1000));
+	/* round 164: nothing before it was tried; then in the dark, two seconds after the last job, its cores off */
+	resets_work = power_works = true; busy_looks = 0;
+	const auto rest = [&] { m.blockRests(); assert(!locked); };
+	const auto up = [&] { m.lockRuntime(); const bool ok = m.coresUp(); IOLockUnlock(nullptr); return ok; };
+	const auto idle = [&] { b2l_mali_power_off(&m.io); m.coresOff(); reg[B2L_MALI_L2_READY / 4] = 0; m.lastJobNS = m.nowNS(); };
+	assert(up()); idle();
+	m.panelSleeps = true; clock_us += 5000000; rest(); assert(offs == 0);
+	resets = 0; assert(m.blockTrial() && !locked && offs == 3 && ons == 3 && resets == 3 && !dead && !m.coresOn && gB2LGpuBlockRest);
+	reg[B2L_MALI_L2_READY / 4] = 0;
+	m.lastJobNS = m.nowNS(); clock_us += 1900000; rest(); assert(offs == 3);
+	m.panelSleeps = false; clock_us += 200000; rest(); assert(offs == 3);
+	m.panelSleeps = true; rest(); assert(offs == 4 && dead); rest(); assert(offs == 4);
+	assert(up() && !dead && ons == 4 && resets == 4 && m.coresOn && reg[B2L_MALI_SHADER_READY / 4] == 0xfff);
+	clock_us += 5000000; rest(); assert(offs == 4);         /* with the cores on it stays */
+	idle(); clock_us += 5000000; rest(); assert(offs == 5 && dead);
+	/* it does not come back: no job, and it is asked for at each; then it does */
+	comes_back = false; assert(!up() && !m.coresOn && ons == 7 && dead); assert(!up() && ons == 10);
+	comes_back = true; assert(up() && m.coresOn && !dead && resets == 5);
+	/* the monitor says no: never again */
+	idle(); goes = false; clock_us += 5000000; rest(); assert(offs == 6 && !dead && !gB2LGpuBlockRest); rest(); assert(offs == 6);
+	assert(up() && resets == 6);
+	idle(); assert(!m.blockTrial() && !dead && !gB2LGpuBlockRest && !locked);
 	puts("the GPU after a fault: ok");
 	return 0;
 }

@@ -9,6 +9,10 @@
  * stretch over, never the list. A measure once in force stays so for the rest of the boot (the ones that belong to the dark
  * follow the display).
  *
+ * Round 164: with the first seven in force the phone drew 633 mW of its battery and its power chips told of 316. What hangs on
+ * the battery itself, the radios, the touch chip, the display's supplies, passes none of their meters; the gauge has a figure for the
+ * whole phone, cable or not, and that is said first now.
+ *
  * One at a time for a second reason: each new one has a mark of its own on the disk (b2l_try.h), and a phone that stops under
  * one of them leaves the others alone at its next start. One that this very kernel has come to the end of in an earlier start
  * is proven: it is put in force without being measured again, and the disk's even with the display on.
@@ -21,11 +25,14 @@
 /* In this order. First what is worth most: with the link awake the disk's supply draws some 460 mW all night, 40 asleep. */
 enum b2l_dark_measure {
 	B2L_DARK_DISK,          /* the disk's link asleep between two requests (bsd/dev/b2l_ufs_link.h) */
-	B2L_DARK_WIFI,          /* the radio's link asleep between two looks at the chip (osfmk/arm64/b2l_wifi_link_rest.h) */
 	B2L_DARK_GATES,         /* the clocks that stop by themselves (b2l_clock_gates.h) */
 	B2L_DARK_BUS,           /* the interconnect at 200 MHz, not 400 */
 	B2L_DARK_CORES,         /* the four larger processors without power (b2l_cores.h) */
 	B2L_DARK_IDLE,          /* a processor that waits goes without power (b2l_idle_down.h); with the display on too */
+	B2L_DARK_TOUCH,         /* the touch chip without power while the display is off (b2l_touch_power.h) */
+	B2L_DARK_GPU,           /* the GPU's block without power while the display is off (b2l_gpu_power.h) */
+	B2L_DARK_WIFI,          /* the radio's chip told that the phone sleeps (osfmk/arm64/b2l_wifi_sleep.h) */
+	B2L_DARK_BT,            /* the Bluetooth one's too, between two messages (b2l_bt_rest.h) */
 	B2L_DARK_USB,           /* the USB's analogue part off while nothing is plugged in: not tried with a cable in */
 	B2L_DARK_MEASURES,
 	B2L_DARK_LOOK = B2L_DARK_MEASURES,      /* not a measure: which of them are proven is read from the disk */
@@ -37,6 +44,7 @@ enum b2l_dark_measure {
 
 struct b2l_dark_reading {
 	uint32_t whole, disk;   /* mW: all that the power chips follow, and the supply the disk is on. 0: not known */
+	uint32_t phone;         /* mW: the whole phone, by the battery's gauge (round 164): what hangs on the battery itself too */
 	int32_t battery;        /* mA, negative out of it */
 };
 
@@ -48,7 +56,7 @@ struct b2l_dark {
 	bool cable;
 	uint8_t last;           /* the last one tried, when `tried' is not 0 */
 	unsigned let_go, readings;
-	uint64_t whole, disk;
+	uint64_t whole, disk, phone;
 	int64_t battery;
 };
 
@@ -75,7 +83,7 @@ static inline void
 b2l_dark_over(struct b2l_dark *d)
 {
 	d->let_go = d->readings = 0;
-	d->whole = d->disk = 0;
+	d->whole = d->disk = d->phone = 0;
 	d->battery = 0;
 }
 
@@ -92,7 +100,7 @@ b2l_dark_feed(struct b2l_dark *d, bool rest, bool cable, const struct b2l_dark_r
 	said->cable = cable;
 	said->last = d->tried != 0 ? d->last : (uint8_t)B2L_DARK_NONE;
 	said->next = B2L_DARK_NONE;
-	said->mean.whole = said->mean.disk = 0;
+	said->mean.whole = said->mean.disk = said->mean.phone = 0;
 	said->mean.battery = 0;
 	if (!d->looked) {
 		said->next = B2L_DARK_LOOK;
@@ -117,6 +125,7 @@ b2l_dark_feed(struct b2l_dark *d, bool rest, bool cable, const struct b2l_dark_r
 	}
 	d->whole += now->whole;
 	d->disk += now->disk;
+	d->phone += now->phone;
 	d->battery += now->battery;
 	if (++d->readings < B2L_DARK_READINGS) {
 		return false;
@@ -124,6 +133,7 @@ b2l_dark_feed(struct b2l_dark *d, bool rest, bool cable, const struct b2l_dark_r
 	said->measured = d->measured = true;
 	said->mean.whole = (uint32_t)(d->whole / B2L_DARK_READINGS);
 	said->mean.disk = (uint32_t)(d->disk / B2L_DARK_READINGS);
+	said->mean.phone = (uint32_t)(d->phone / B2L_DARK_READINGS);
 	said->mean.battery = (int32_t)(d->battery / (int32_t)B2L_DARK_READINGS);
 	said->next = next;
 	d->waits = next != B2L_DARK_NONE;

@@ -34,11 +34,11 @@ int main(void){
 
  /* Units: 3.85 V, 51% (0x32 + 0x80/256 rounds up), 312 mA, 4000 mAh. */
  struct b2l_battery_raw r={0};
- r.vcell=49280;r.repsoc=0x3280;r.current=1000;r.avgcurrent=-1000;r.repcap=2000;r.fullcaprep=4000;r.designcap=4100;
+ r.vcell=49280;r.repsoc=0x3280;r.current=1000;r.avgcurrent=-1000;r.avgsystem=1600;r.repcap=2000;r.fullcaprep=4000;r.designcap=4100;
  r.cycles=12345;r.temp=6528;r.tte=640;r.ttf=0xFFFF;
  struct b2l_battery_state s=run(r);
  assert(s.valid&&s.millivolts==3850&&s.percent==51&&s.milliamps==312&&s.avg_milliamps==-312);
- assert(s.remaining_mah==2000&&s.full_mah==4000&&s.design_mah==4100&&s.cycles==123);
+ assert(s.system_milliamps==500&&s.remaining_mah==2000&&s.full_mah==4000&&s.design_mah==4100&&s.cycles==123);
  assert(s.temp_valid&&s.temp_centi_c==2550);
  /* No charger reading, discharging: unplugged, time to empty from TTE. */
  assert(!s.external&&!s.charging&&!s.full&&s.minutes_to_empty==60&&s.minutes_to_full==-1);
