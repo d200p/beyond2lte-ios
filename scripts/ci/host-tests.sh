@@ -127,6 +127,7 @@ python3 tests/test_swift_clock.py
 python3 tests/test_fix_jcvt.py
 python3 tests/test_webkit_jit.py #60
 python3 tests/test_noreturn.py
+python3 tests/test_remote_key.py
 python3 tests/test_acpm.py
 python3 tests/test-input-init.py
 python3 tests/test_wl_owner.py

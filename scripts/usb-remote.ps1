@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: BSD-2-Clause
+<#
+The phone from the PC, while iOS runs (docs/usb-bringup.md, "The phone from the PC"): what it shows, a finger, the keys.
+
+  pwsh scripts/usb-remote.ps1 -Key KEYFILE -Out DIR screen
+  pwsh scripts/usb-remote.ps1 -Key KEYFILE -Out DIR 'press power' 'wait 800' 'swipe 589 2500 589 900' 'wait 1000' screen
+  pwsh scripts/usb-remote.ps1 -Key KEYFILE -Out DIR -Log log.txt 'tap 300 700' 'wait 1500' 'screen 1'
+
+  tap X Y [MS]    swipe X Y X Y [MS [HOLD]]    press power|louder|quieter|home [MS]    wait MS    screen [N]
+
+They are done in their order. Places are in the pixels of the whole screen, whatever N a picture was made with: its
+name says how many of them one of its own is (NNN-by2.png: times 2). Pictures go into DIR and nowhere else; the key is
+read from its file and never printed. Neither is in the phone's log.
+#>
+param(
+    [Parameter(Mandatory)][string]$Key,
+    [string]$Out,
+    [string]$Log,
+    [string]$Port,
+    [int]$Seconds = 60,
+    [Parameter(ValueFromRemainingArguments)][string[]]$Do
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.IO.Compression;
+public static class B2LRemote {
+    static readonly uint[] table = Make();
+    static uint[] Make() {
+        var t = new uint[256];
+        for (uint i = 0; i < 256; i++) { uint c = i; for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? c >> 1 ^ 0xedb88320u : c >> 1; t[i] = c; }
+        return t;
+    }
+    public static uint Sum(byte[] b, int at, int n) {
+        uint c = 0xffffffffu;
+        for (int i = at; i < at + n; i++) c = table[(c ^ b[i]) & 255] ^ c >> 8;
+        return c ^ 0xffffffffu;
+    }
+    static readonly byte[] mark = System.Text.Encoding.ASCII.GetBytes("<<B2L-SCREEN ");
+    public static int Find(byte[] b, int from, int n) {
+        for (int i = from; i + mark.Length <= n; i++) { int k = 0; while (k < mark.Length && b[i + k] == mark[k]) k++; if (k == mark.Length) return i; }
+        return -1;
+    }
+    static void Part(Stream f, string name, byte[] data) {
+        var b = new byte[data.Length + 4];
+        System.Text.Encoding.ASCII.GetBytes(name, 0, 4, b, 0);
+        Array.Copy(data, 0, b, 4, data.Length);
+        f.Write(Big((uint)data.Length), 0, 4); f.Write(b, 0, b.Length); f.Write(Big(Sum(b, 0, b.Length)), 0, 4);
+    }
+    static byte[] Big(uint v) { return new byte[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v }; }
+    public static void Save(byte[] b, int at, int w, int h, string path) {
+        var head = new byte[13];
+        Big((uint)w).CopyTo(head, 0); Big((uint)h).CopyTo(head, 4);
+        head[8] = 8; head[9] = 2;       // 8 bits, R G B
+        var packed = new MemoryStream();
+        using (var z = new ZLibStream(packed, CompressionLevel.Fastest, true))
+            for (int y = 0; y < h; y++) { z.WriteByte(0); z.Write(b, at + y * w * 3, w * 3); }
+        using (var f = File.Create(path)) {
+            f.Write(new byte[] { 0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10 }, 0, 8);
+            Part(f, "IHDR", head); Part(f, "IDAT", packed.ToArray()); Part(f, "IEND", new byte[0]);
+        }
+    }
+}
+'@
+$secret = (Get-Content -LiteralPath $Key -Raw).Trim()
+if ($secret -cnotmatch '^[0-9a-f]{64}$') { throw 'the key file does not hold 64 digits' }
+$Do = @($Do | Where-Object { $_ })
+$pictures = @($Do | Where-Object { $_ -match '^screen' }).Count
+if ($pictures -and -not $Out) { throw 'screen needs -Out' }
+if ($Out) { $null = New-Item -ItemType Directory -Force $Out }
+
+if (-not $Port) {
+    $Port = Get-CimInstance Win32_PnPEntity -Filter "DeviceID LIKE 'USB\\VID[_]1209&PID[_]0001%'" |
+        ForEach-Object { if ($_.Name -match '\((COM\d+)\)') { $Matches[1] } } | Select-Object -First 1
+}
+if (-not $Port) { throw 'the phone is not there (USB 1209:0001): iOS has to run, with the cable in' }
+
+$serial = [IO.Ports.SerialPort]::new($Port, 115200)
+$serial.ReadBufferSize = 16MB
+$serial.ReadTimeout = 100
+$serial.WriteTimeout = 2000
+$serial.DtrEnable = $true
+$log_file = if ($Log) { [IO.File]::Open($Log, 'Append', 'Write', 'Read') } else { $null }
+$got = [byte[]]::new(32MB)
+$n = 0; $seen = 0; $saved = 0; $next = 0; $waiting = 0; $text = [Text.StringBuilder]::new(); $ended = $false; $opened = $false
+$chunk = [byte[]]::new(1MB)
+
+# text of the log goes out line by line: only what the phone says of this
+function Read-Text([byte[]]$bytes, [int]$from, [int]$count) {
+    if ($count -le 0) { return }
+    if ($script:log_file) { $script:log_file.Write($bytes, $from, $count) }
+    $null = $script:text.Append([Text.Encoding]::Latin1.GetString($bytes, $from, $count))
+    while (($at = $script:text.ToString().IndexOf("`n")) -ge 0) {
+        $line = $script:text.ToString(0, $at).TrimEnd("`r")
+        $null = $script:text.Remove(0, $at + 1)
+        if ($line -match 'B2L USB: remote: (.*)$') {
+            $said = $Matches[1]
+            if ($said -match '^open') { $script:opened = $true }
+            if ($said -match '^(refused|not yet)') { throw "the phone: $said" }
+            if ($said -match '^no') { Write-Output "the phone: $said" }
+            if ($said -match '^no:') { $script:waiting-- }
+            if ($said -match '^no picture') { $script:missed++ }
+            if ($said -match '^idle after (\d+)') { $script:finished = [int]$Matches[1] }
+        }
+    }
+}
+$missed = 0; $finished = 0
+$until = (Get-Date).AddSeconds($Seconds)
+try {
+    $serial.Open()
+    $serial.Write("open $secret`r")
+    while ((Get-Date) -lt $until) {
+        if ($opened) {
+            # a few at a time: the phone keeps 64
+            while ($next -lt $Do.Count -and $waiting - $finished -lt 40) { $serial.Write("$($Do[$next])`r"); $next++; $waiting++ }
+            if ($next -ge $Do.Count -and $finished -ge $waiting -and ($saved + $missed) -ge $pictures) { $ended = $true; break }
+        }
+        try { $read = $serial.Read($chunk, 0, $chunk.Length) } catch [TimeoutException] { continue }
+        if ($n + $read -gt $got.Length) { [Array]::Copy($got, $seen, $got, 0, $n - $seen); $n -= $seen; $seen = 0 }
+        [Array]::Copy($chunk, 0, $got, $n, $read); $n += $read
+        while ($true) {
+            $at = [B2LRemote]::Find($got, $seen, $n)
+            if ($at -lt 0) {
+                $keep = [Math]::Min(16, $n - $seen)             # the mark may be cut in two
+                Read-Text $got $seen ($n - $seen - $keep); $seen = $n - $keep
+                if ($keep -and -not ([Text.Encoding]::Latin1.GetString($got, $seen, $keep).Contains('<'))) { Read-Text $got $seen $keep; $seen = $n }
+                break
+            }
+            Read-Text $got $seen ($at - $seen); $seen = $at
+            $end = [Array]::IndexOf($got, [byte]10, $at, [Math]::Min(96, $n - $at))
+            if ($end -lt 0) { break }
+            $head = [Text.Encoding]::Latin1.GetString($got, $at, $end - $at)
+            if ($head -notmatch '^<<B2L-SCREEN (\d+) (\d+) (\d+) (\d+) (\d+) ([0-9a-f]{8})>>') { $seen = $at + 1; continue }
+            $w, $h, $by, $torn, $bytes = 1..5 | ForEach-Object { [int]$Matches[$_] }
+            $sum = [Convert]::ToUInt32($Matches[6], 16)
+            if ($n - ($end + 1) -lt $bytes) { break }
+            if ([B2LRemote]::Sum($got, $end + 1, $bytes) -ne $sum) {
+                Write-Output 'a picture came damaged: not kept'; $missed++
+            } else {
+                $path = Join-Path $Out ('{0}-{1:000}-by{2}.png' -f (Get-Date -Format 'HHmmss'), $saved, $by)
+                [B2LRemote]::Save($got, $end + 1, $w, $h, [IO.Path]::GetFullPath($path, $PWD.Path))
+                Write-Output ("{0}  {1}x{2}, times {3}{4}" -f $path, $w, $h, $by, $(if ($torn) { ', drawn into meanwhile' } else { '' })); $saved++
+            }
+            $seen = $end + 1 + $bytes
+        }
+        if ($log_file) { $log_file.Flush() }
+    }
+    if (-not $opened) { throw 'the phone did not open' }
+    if (-not $ended) { throw "not all of it was done in $Seconds s ($finished of $($Do.Count), $saved of $pictures pictures)" }
+    Write-Output "done: $finished"
+} finally {
+    if ($serial.IsOpen) { try { $serial.Write("shut`r") } catch { }; $serial.Close() }
+    $serial.Dispose()
+    if ($log_file) { $log_file.Dispose() }
+}

@@ -26,7 +26,9 @@
 #include "b2l_answer.h"
 #include "b2l_behind.h"
 #include "b2l_ahead.h"
+#include "b2l_shrink.h"
 #include "b2l_early.h"
+#include <sys/errno.h>
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* S10 port: B2LMali draws the scaled frame onto the panel (see runCopy). */
@@ -2627,6 +2629,63 @@ b2l_fb_flip_set(int mode)
 	}
 	static const char *const names[B2L_FLIP_MODES] = { "one buffer", "the newest picture", "the queue" };
 	return names[__atomic_load_n(&gB2LFlipWanted, __ATOMIC_RELAXED)];
+}
+
+/* Round 158: what iOS shows, in its own pixels, for the USB console (bsd/dev/b2l_usb_remote.h). */
+extern "C" void
+b2l_fb_shown_size(uint32_t *width, uint32_t *height)
+{
+	AppleCLCD *fb = gB2LCLCD;
+	*width = fb != NULL ? fb->fWidth : 0;
+	*height = fb != NULL ? fb->fHeight : 0;
+}
+
+/*
+ * The last picture, R G B, one pixel for a square of `by`: the surface the GPU last put on the panel, or the shadow when
+ * the CPU did. 0; 1 when it was drawn into meanwhile, and may be of two pictures; ENXIO with the display off; ENODATA with
+ * no picture; EINVAL when it does not fit. The surface is held, so nothing waits for this; only reads.
+ */
+extern "C" int
+b2l_fb_grab(unsigned by, uint8_t *out, uint32_t room)
+{
+	AppleCLCD *fb = gB2LCLCD;
+	if (fb == NULL || fb->fLock == NULL) {
+		return ENODATA;
+	}
+	const uint32_t w = fb->fWidth, h = fb->fHeight;
+	if (by == 0 || by > 8 || (uint64_t)(w / by) * (h / by) * 3 > room) {
+		return EINVAL;
+	}
+	IOLockLock(fb->fLock);
+	if (fb->fBlanked) {
+		IOLockUnlock(fb->fLock);
+		return ENXIO;
+	}
+	B2LSurface *s = fb->fLastGpuFrame != 0 && fb->fLastGpuFrame == fb->fGpuFrames ? fb->fLastSource : NULL;
+	const uint8_t *shadow = s == NULL && fb->fShadowValid ? fb->fShadow : NULL;
+	const uint32_t seed = fb->fLastSeed;
+	if (s != NULL) {
+		s->retain();
+	}
+	IOLockUnlock(fb->fLock);
+	if (s == NULL) {
+		if (shadow == NULL) {
+			return ENODATA;
+		}
+		b2l_shrink(shadow, fb->fShadowStride, w, h, by, out);   /* made once, never given back */
+		return 1;
+	}
+	int answer = ENODATA;
+	const uintptr_t at = s->kernelAddress();
+	if (at != 0 && s->memory != NULL && s->width == w && s->height == h && s->bytesPerElement == 4 &&
+	    s->pixelFormat == B2L_FB_FORMAT_BGRA && s->bytesPerRow >= w * 4 &&
+	    s->offset + (uint64_t)s->bytesPerRow * h <= s->memory->getLength()) {
+		b2l_surface_cpu_access(s);      /* drop lines the GPU made stale */
+		b2l_shrink((const uint8_t *)at + s->offset, s->bytesPerRow, w, h, by, out);
+		answer = b2l_surface_current_seed(s) == seed ? 0 : 1;
+	}
+	s->release();
+	return answer;
 }
 
 /* The end of a panic that stays on the screen (arm64/b2l_early.c): its text is in the boot loader's buffer. No lock. */

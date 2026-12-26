@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
 """The USB serial port, whole, against a pretended DWC3 and a pretended PC: the steps, what Windows asks when the device
-is plugged in, the log going out and sent again when the port closes, the console, a stuck link restarted."""
+is plugged in, the log going out and sent again when the port closes, the console, a stuck link restarted; and (round 158) the phone from
+the PC: the owner's key, the finger, the keys, the picture of the screen."""
 from pathlib import Path
 import re
 import subprocess
@@ -9,6 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DEV = ROOT / 'xnu-overlay/bsd/dev'
+SHRINK = ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_shrink.h'
 
 BEFORE = r'''
 #include <assert.h>
@@ -110,6 +112,46 @@ int b2l_launch_set(int on) { if (on >= 0) launch = on; return launch; }
 static char followed[32];
 int b2l_launch_follow(const char *name);
 int b2l_launch_follow(const char *name) { if (followed[0]) return 0; snprintf(followed, sizeof(followed), "%s", name); return 1; }
+/* round 158: what the phone from the PC moves and looks at */
+#define Z_WAITOK 0
+#ifndef ENODATA
+#define ENODATA 96
+#endif
+static unsigned allocated;
+static void *kalloc_data(size_t n, int f) { (void)f; allocated++; return malloc(n); }
+static void kfree_data(void *p, size_t n) { memset(p, 0xdd, n); free(p); allocated--; }
+static uint32_t crc32(uint32_t crc, const void *p, size_t n)
+{
+	const uint8_t *b = p;
+	crc = ~crc;
+	while (n--) { crc ^= *b++; for (int i = 0; i < 8; i++) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0); }
+	return ~crc;
+}
+static struct { uint64_t at; int down, x, y; } finger[4096];
+static struct { uint64_t at; int key, down; } keys[64];
+static unsigned fingers, key_n, grabs;
+static int dark, answers, grab_answer;
+void b2l_hid_touch_shown(int down, int x, int y);
+void b2l_hid_touch_shown(int down, int x, int y) { assert(fingers < 4096); finger[fingers].at = now_ns; finger[fingers].down = down; finger[fingers].x = x; finger[fingers++].y = y; }
+void b2l_hid_key(int key, int down);
+void b2l_hid_key(int key, int down) { assert(key_n < 64); keys[key_n].at = now_ns; keys[key_n].key = key; keys[key_n++].down = down; }
+int b2l_fb_display_is_off(void);
+int b2l_fb_display_is_off(void) { return dark; }
+void b2l_fb_answer_finger(int down);
+void b2l_fb_answer_finger(int down) { answers += down ? 1 : -1; assert(answers == 0 || answers == 1); }
+static uint32_t shown_w = 1179, shown_h = 2556;
+void b2l_fb_shown_size(uint32_t *w, uint32_t *h);
+void b2l_fb_shown_size(uint32_t *w, uint32_t *h) { *w = shown_w; *h = shown_h; }
+int b2l_fb_grab(unsigned by, uint8_t *out, uint32_t room);
+int b2l_fb_grab(unsigned by, uint8_t *out, uint32_t room)
+{
+	assert(room == (shown_w / by) * (shown_h / by) * 3);
+	grabs++;
+	for (uint32_t i = 0; i < room; i++) out[i] = (uint8_t)(i * 31 + (i >> 9) + by);
+	return dark ? ENXIO : grab_answer;
+}
+void b2l_cpu_touch_boost(void);
+void b2l_cpu_touch_boost(void) {}
 char b2l_metal_apps[160];                                       /* patch 0077's, in kern_sysctl.c */
 static int proc_pid(proc_t p) { return (int)(uintptr_t)p; }
 static int proc_ppid(proc_t p) { return p ? 1 : 0; }
@@ -332,7 +374,7 @@ static void lines(unsigned v)
 	uint8_t d[8];
 	assert(ask((const uint8_t[8]){ 0x21, 0x22, (uint8_t)v, 0, 0, 0, 0, 0 }, d, NULL) == 0);
 }
-static char taken[1 << 21];
+static char taken[1 << 24];
 static size_t taken_n;
 static void take_all(void)
 {
@@ -380,6 +422,239 @@ static void restart_everything(unsigned n)
 	dwc_r[0xc120 / 4] = 0x33313130; dwc_r[0xc110 / 4] = 0x30c12004; dwc_r[0xc704 / 4] = 0x00f00000; dwc_r[0xc70c / 4] = 0x00d33b04;
 	allow_con = allow_dwc = true; stuck_reset = false;
 	b2l_usb_gadget_start(n);
+}
+
+/* the picture in what came: its numbers, its bytes checked against its sum, and where the log goes on; NULL: none */
+static const char *picture(const char *from, unsigned *w, unsigned *h, unsigned *by, unsigned *torn)
+{
+	const char *at = from;
+	unsigned n[6] = { 0 };
+	for (; ; at++) {
+		at = memchr(at, '<', (size_t)(taken + taken_n - at));
+		if (at == NULL) return NULL;
+		if (memcmp(at, "<<B2L-SCREEN ", 13) == 0) break;
+	}
+	at += 13;
+	for (unsigned i = 0; i < 6; i++, at++) {
+		for (; *at != ' ' && *at != '>'; at++) {
+			assert(b2l_remote_digit(*at) >= 0 && b2l_remote_digit(*at) < (i < 5 ? 10 : 16));
+			n[i] = n[i] * (i < 5 ? 10 : 16) + (unsigned)b2l_remote_digit(*at);
+		}
+	}
+	assert(memcmp(at - 1, ">>\r\n", 4) == 0);
+	at += 3;
+	*w = n[0]; *h = n[1]; *by = n[2]; *torn = n[3];
+	const unsigned bytes = n[4], sum = n[5];
+	assert(bytes == *w * *h * 3 && at + bytes + 2 <= taken + taken_n);
+	assert(crc32(0, at, bytes) == sum && at[bytes] == '\r' && at[bytes + 1] == '\n');
+	return at + bytes + 2;
+}
+/* the same, but some transfers are a whole number of packets on purpose: the last one of a picture must not be */
+static unsigned last_n;
+static void take_picture(void)
+{
+	for (int i = 0; i < 4000; i++) {
+		pass(2);
+		if (!ep[PEP_IN].on) { if (remote.pixels == NULL && remote.count == 0) break; continue; }
+		const bool of_it = remote.going, last = of_it && remote.shot.at == b2l_remote_shot_total(&remote.shot);
+		const uint32_t n = ep_trb(PEP_IN)->size & 0xffffff;
+		assert(taken_n + n < sizeof(taken) && (!last || n % 64 != 0) && (!of_it || last || n == IN_CHUNK));
+		memcpy(taken + taken_n, ep_buf(PEP_IN), n);
+		taken_n += n;
+		if (last) last_n = n;
+		ep_done(PEP_IN, n);
+	}
+	take_all();
+}
+static void remote_scenes(void)
+{
+	static const char good[] = "open 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1eff\r";
+	static const char zero[] = "open 0000000000000000000000000000000000000000000000000000000000000000\r";
+	unsigned w, h, by, torn;
+
+	/* a kernel without a key opens for none, the empty one included; and nothing is said of what was tried */
+	restart_everything(5);
+	pass(1000); enumerate(); lines(1); take_all();
+	type(zero); type("tap 5 5\r"); type("screen\r"); type("press power\r");
+	assert(!remote.open && fingers == 0 && key_n == 0 && grabs == 0 && said("remote: refused") && said("remote: shut (open KEY)"));
+	for (unsigned i = 0; i < 32; i++) b2l_remote_slot_image.key[i] = (uint8_t)(i == 31 ? 0xff : i);
+	/* not again at once after a wrong one, not even the right one */
+	type(good);
+	assert(!remote.open && said("remote: not yet"));
+	pass(REMOTE_REFUSED_MS);
+	type("open\r"); assert(!remote.open); pass(REMOTE_REFUSED_MS);
+	type("open 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e\r"); assert(!remote.open); pass(REMOTE_REFUSED_MS);
+	type("open 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1eff00\r"); assert(!remote.open); pass(REMOTE_REFUSED_MS);
+	type("open 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1efe\r"); assert(!remote.open); pass(REMOTE_REFUSED_MS);
+	type("open 100102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1eff\r"); assert(!remote.open); pass(REMOTE_REFUSED_MS);
+	type(good);
+	assert(remote.open && said("remote: open, 1179 x 2556, the display is on"));
+	assert(!said("0001020304") && !said("00000000000000000000"));
+
+	/* a tap: down at the pixel's middle, up at the same place 60 ms later; what is typed is in no log */
+	type("tap 589 1277\r"); pass(200);
+	assert(fingers >= 2 && finger[0].down && !finger[fingers - 1].down && answers == 0);
+	for (unsigned i = 0; i < fingers; i++) assert(finger[i].x == 2047 && finger[i].y == 2046 + 0 * i);
+	const uint64_t held = finger[fingers - 1].at - finger[0].at;
+	assert(held >= 60 * NSEC_PER_MSEC && held <= 70 * NSEC_PER_MSEC && !said("589") && said("remote: idle after 1"));
+
+	/* a swipe: even steps of 4 ms, never back, from the first place to the last, then still, and up there */
+	fingers = 0;
+	type("swipe 100 2400 1100 200 300 100\r"); pass(600);
+	assert(finger[0].x == b2l_remote_place(100, 1179) && finger[0].y == b2l_remote_place(2400, 2556));
+	assert(finger[fingers - 1].x == b2l_remote_place(1100, 1179) && finger[fingers - 1].y == b2l_remote_place(200, 2556) && !finger[fingers - 1].down);
+	assert(fingers > 60 && fingers < 130);
+	for (unsigned i = 1; i < fingers; i++) {
+		const int64_t ms = (int64_t)(finger[i].at - finger[0].at) / (int64_t)NSEC_PER_MSEC;
+		const int64_t want = finger[0].x + (int64_t)(finger[fingers - 1].x - finger[0].x) * (ms < 300 ? ms : 300) / 300;
+		assert(finger[i].x >= finger[i - 1].x && finger[i].y <= finger[i - 1].y && want - finger[i].x <= 12 && finger[i].x - want <= 12);
+		assert(finger[i].down == (i + 1 < fingers) && (i + 1 == fingers || finger[i].at - finger[i - 1].at <= 7 * NSEC_PER_MSEC));
+	}
+	assert(finger[fingers - 1].at - finger[0].at >= 400 * NSEC_PER_MSEC);
+
+	/* one after the other, in their order; a key; a wait */
+	fingers = 0;
+	type("press home\rwait 500\rtap 0 0\rtap 1178 2555 100\r"); pass(1500);
+	assert(key_n == 2 && keys[0].key == 3 && keys[0].down && !keys[1].down && keys[1].at - keys[0].at >= 100 * NSEC_PER_MSEC);
+	assert(finger[0].at - keys[1].at >= 500 * NSEC_PER_MSEC && finger[0].x == 1 && finger[0].y == 0 && finger[fingers - 1].x == 4093 && finger[fingers - 1].y == 4094);
+	unsigned ups = 0;
+	for (unsigned i = 0; i < fingers; i++) ups += !finger[i].down;
+	assert(ups == 2);
+	key_n = 0;
+	type("press power 40\rpress louder\rpress quieter 30\r"); pass(600);
+	assert(key_n == 6 && keys[0].key == 0 && keys[2].key == 1 && keys[4].key == 2);
+
+	/* what makes no sense moves nothing */
+	fingers = key_n = 0;
+	const unsigned had = grabs;
+	const char *const bad[] = { "tap\r", "tap 5\r", "tap 1179 5\r", "tap 5 2556\r", "tap 5 5 5\r", "tap 5 5 10001\r", "tap 5 5 60 1\r", "tap 5 x\r", "tap -5 5\r",
+	    "tap 5 5x\r", "tap 4294967296 5\r", "swipe 1 1 1\r", "swipe 1 1 2 1179000\r", "swipe 1 1 2 2 5\r", "swipe 1 1 2 2 10001\r", "swipe 1 1 2 2 300 10001\r",
+	    "swipe 1 1 1179 2\r", "swipe 1179 1 1 2\r", "swipe 1 2556 1 2\r", "swipe 1 1 1 2556\r", "swipe 1 1 2 2 3 4 5\r", "press\r", "press bixby\r", "press power 20\r", "press power 5001\r", "press power 50 50\r", "press powerful\r",
+	    "wait\r", "wait 30001\r", "wait 1 1\r", "screen 0\r", "screen 9\r", "screen 258\r", "screen 1 1\r", "screen x\r" };
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) { const unsigned done = remote.done; type(bad[i]); pass(300); assert(remote.done == done && remote.count == 0); }
+	assert(fingers == 0 && key_n == 0 && grabs == had);
+
+	/* a picture: whole, right, at once; the log before and after it as it was, nothing missing, nothing twice */
+	taken_n = 0;
+	take_all(); taken_n = 0;
+	const uint64_t before = text_end;
+	b2l_diag_record("a line before the picture\n");
+	type("screen 3\r");
+	b2l_diag_record("a line while it goes\n");
+	take_picture();
+	const char *end = picture(taken, &w, &h, &by, &torn);
+	assert(end != NULL && w == 393 && h == 852 && by == 3 && torn == 0 && allocated == 0 && last_n % 64 != 0);
+	{
+		static char log[1 << 16];
+		const char *head = strstr(taken, "\r\n<<B2L-SCREEN");
+		size_t n = (size_t)(head - taken);
+		memcpy(log, taken, n);
+		while (end < taken + taken_n && *end == '\n') end++;     /* (what kept the last packet short) */
+		memcpy(log + n, end, (size_t)(taken + taken_n - end));
+		same_as_text(log, n + (size_t)(taken + taken_n - end), before, text_end);
+	}
+	/* every size, and the ends that would be whole packets */
+	for (unsigned n = 1; n <= 8; n++) {
+		char line[16];
+		snprintf(line, sizeof(line), "screen %u\r", n);
+		taken_n = 0; type(line); take_picture();
+		assert(picture(taken, &w, &h, &by, &torn) && w == 1179 / n && h == 2556 / n && allocated == 0);
+	}
+	unsigned whole = 0;
+	for (shown_w = 16; shown_w < 90; shown_w++) {
+		shown_h = 37 + shown_w % 11;
+		whole += (45 + shown_w * shown_h * 3) % 64 < 2 || (43 + shown_w * shown_h * 3) % 64 < 2;
+		taken_n = 0; type("screen 1\r"); take_picture();
+		assert(picture(taken, &w, &h, &by, &torn) && w == shown_w && last_n % 64 != 0);
+	}
+	assert(whole > 2);
+	shown_w = 1179; shown_h = 2556;
+	/* half a picture is none, and the log does not say again what it had said just before */
+	taken_n = 0; take_all(); taken_n = 0;
+	const uint64_t half = text_end;
+	b2l_diag_record("a line that has gone\n");
+	pass(60);
+	assert(ep[PEP_IN].on && !remote.going);
+	type("screen 1\r");
+	assert(remote.pixels && !remote.going && ep[PEP_IN].on);
+	const uint32_t gone = ep_trb(PEP_IN)->size & 0xffffff;
+	memcpy(taken, ep_buf(PEP_IN), gone); taken_n = gone;
+	ep_done(PEP_IN, gone); pass(4);
+	assert(remote.pixels && remote.going && !picture(taken, &w, &h, &by, &torn));
+	lines(0); lines(1); take_all();
+	assert(!strstr(taken, "<<B2L-SCREEN") && allocated == 0);
+	same_as_text(taken, taken_n, half, text_end);
+	type(good);
+	assert(remote.open);
+	/* two at once: one after the other; one that was drawn into says so */
+	grab_answer = 1;
+	taken_n = 0; type("screen 4\rscreen 5\r"); take_picture();
+	end = picture(taken, &w, &h, &by, &torn);
+	assert(end && by == 4 && torn == 1 && picture(end, &w, &h, &by, &torn) && by == 5 && allocated == 0);
+	grab_answer = ENODATA;
+	taken_n = 0; type("screen\r"); take_picture();
+	assert(!picture(taken, &w, &h, &by, &torn) && allocated == 0 && strstr(taken, "no picture: none yet"));
+	grab_answer = 0;
+
+	/* the display off: no picture, no finger; the keys do */
+	dark = 1; fingers = key_n = 0;
+	taken_n = 0; type("screen\rtap 5 5\rpress power\r"); take_picture(); pass(300);
+	assert(!picture(taken, &w, &h, &by, &torn) && allocated == 0 && fingers == 0 && key_n == 2 && strstr(taken, "no picture: the display is off") && strstr(taken, "no finger: the display is off"));
+	dark = 0;
+
+	/* no more than fit, and those that do are all done */
+	for (unsigned i = 0; i < REMOTE_ACTS + 3; i++) type("wait 9000\r");
+	assert(remote.count == REMOTE_ACTS && said("are waiting"));
+	type("shut\r");
+	assert(!remote.open && remote.count == 0);
+	type("tap 5 5\r"); pass(100);
+	assert(fingers == 0);
+
+	/* the port closed, the cable gone or a reset with the finger down, a key down, a picture half way: nothing stays */
+	for (unsigned how = 0; how < 3; how++) {
+		for (unsigned what = 0; what < 3; what++) {
+			socket = 1; frames = true;
+			if (acm.config == 0) { pc_ev = ev_pos; enumerate(); }
+			lines(1); take_all(); pass(REMOTE_REFUSED_MS);
+			type(good); take_all();
+			assert(remote.open);
+			fingers = key_n = 0; taken_n = 0;
+			type(what == 0 ? "swipe 5 5 900 900 9000\r" : what == 1 ? "press power 5000\r" : "screen 1\r");
+			if (what == 2) { pass(4); assert(remote.pixels && remote.going && allocated == 1); } else pass(100);
+			assert(what != 0 || (fingers > 5 && finger[fingers - 1].down));
+			assert(what != 1 || (key_n == 1 && keys[0].down));
+			if (how == 0) lines(0);
+			else if (how == 1) { b2l_usb_rest_allow(); socket = 0; frames = false; pass(REST_AFTER_MS + 4000); assert(resting); }
+			else { plug(); pass(60); }
+			assert(!remote.open && allocated == 0 && !remote.pixels && remote.count == 0 && answers == 0);
+			assert(what != 0 || !finger[fingers - 1].down);
+			assert(what != 1 || (key_n == 2 && !keys[1].down));
+			if (how == 1) { socket = 1; frames = true; pass(REST_LOOK_MS + 200); assert(!resting); pc_ev = ev_pos; }
+			const unsigned f = fingers, k = key_n;
+			pass(500);
+			assert(fingers == f && key_n == k);
+		}
+	}
+	/* opened by the PC again: shut until the key */
+	if (acm.config == 0) { pc_ev = ev_pos; enumerate(); }
+	fingers = 0;
+	lines(1); type("tap 5 5\r"); pass(100);
+	assert(fingers == 0 && !remote.open);
+	socket = -1;
+
+	/* the picture made smaller: each pixel the mean of its square, R G B, whatever the row's own length */
+	static uint8_t big[64 * 4 * 50], small[64 * 50 * 3];
+	for (unsigned n = 1; n <= 8; n++) {
+		for (unsigned i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 97 + i / 251);
+		memset(small, 0xee, sizeof(small));
+		b2l_shrink(big, 64 * 4, 61, 47, n, small);
+		for (unsigned y = 0; y < 47 / n; y++) for (unsigned x = 0; x < 61 / n; x++) for (unsigned c = 0; c < 3; c++) {
+			unsigned sum = 0;
+			for (unsigned j = 0; j < n * n; j++) sum += big[(y * n + j / n) * 256 + (x * n + j % n) * 4 + 2 - c];
+			assert(small[(y * (61 / n) + x) * 3 + c] == (sum + n * n / 2) / (n * n));
+		}
+		assert(small[(47 / n) * (61 / n) * 3] == 0xee);
+	}
 }
 
 static uint64_t fake_end(void) { return 5000; }
@@ -617,6 +892,8 @@ int main(void)
 	stuck_reset = true; socket = 1; pass(3000); assert(!resting && !(dwc_r[0xc704 / 4] >> 31));
 	stuck_reset = false; pass(40 * 1000); assert(dwc_r[0xc704 / 4] >> 31);
 	phy_first = false;
+	socket = -1; rest_allowed = false;
+	remote_scenes();
 	puts("usb gadget: ok");
 	return 0;
 }
@@ -637,7 +914,7 @@ def main():
     driver = driver[:start] + driver[driver.index("/* ---- the Exynos 9820's side"):]
     with tempfile.TemporaryDirectory() as directory:
         test = Path(directory) / 'usb.c'
-        test.write_text(BEFORE + driver + '\nstatic uint32_t pc_ev;\nstatic bool frames;\n' + AFTER, encoding='utf-8', newline='\n')
+        test.write_text(BEFORE + f'#include "{SHRINK.as_posix()}"\n' + driver + '\nstatic uint32_t pc_ev;\nstatic bool frames;\n' + AFTER, encoding='utf-8', newline='\n')
         program = Path(directory) / 'usb'
         subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-sign-compare', '-Wno-unused-function',
                         '-fsanitize=address,undefined', f'-I{DEV}', str(test), '-o', str(program)], check=True)

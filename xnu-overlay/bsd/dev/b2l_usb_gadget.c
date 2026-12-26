@@ -30,7 +30,9 @@
 #include <stdint.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#include <kern/kalloc.h>
 #include <kern/thread_call.h>
+#include <libkern/crc.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -47,6 +49,7 @@
 #include <arm64/b2l_persistent_log.h>
 #include "b2l_usb_acm.h"
 #include "b2l_usb_log.h"
+#include "b2l_usb_remote.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -456,6 +459,38 @@ static uint16_t ep0_out_len;
 static int ep0_status_pep = -1, ep0_notready_pep = -1;
 static struct { bool active; uint32_t rsc; uint32_t len; } pep[NPEPS];
 
+/*
+ * Round 158, b2l_usb_remote.h: the phone from the PC. Open from the owner's key until the port closes, the cable goes or
+ * `shut`; closed again, no finger and no key stays down. What is asked for is done in its order, one thing after the
+ * other, in this driver's own thread.
+ */
+#define REMOTE_ACTS             64u
+#define REMOTE_TELL_MS          4u      /* a moving finger is told this often: 250 times a second */
+#define REMOTE_REFUSED_MS       2000u   /* no key is looked at for so long after a wrong one */
+extern void b2l_hid_touch_shown(int down, int x, int y);        /* hid/B2LHID.cpp */
+extern void b2l_hid_key(int key, int down);
+extern int b2l_fb_display_is_off(void);         /* B2LFramebuffer.cpp */
+extern void b2l_fb_answer_finger(int down);
+extern void b2l_fb_shown_size(uint32_t *width, uint32_t *height);
+extern int b2l_fb_grab(unsigned by, uint8_t *out, uint32_t room);
+extern void b2l_cpu_touch_boost(void);          /* B2LMali.cpp */
+volatile struct b2l_remote_slot b2l_remote_slot_image = { B2L_REMOTE_MAGIC_INIT, { 0 } };
+static struct {
+	bool open, running, finger, key;
+	bool going;                             /* the transfer under way is of the picture */
+	uint32_t first, count, done;
+	uint64_t since, told, refused;          /* mach_absolute_time */
+	int x, y;
+	struct b2l_remote_act acts[REMOTE_ACTS];
+	struct b2l_remote_shot shot;
+	uint8_t *pixels;                        /* the picture on its way; NULL: none */
+	uint32_t room;
+} remote;
+static void remote_shot_drop(void);
+static void remote_shut(void);
+static void remote_step(void);
+static bool remote_line(const char *verb, char *arg);
+
 static uint64_t n_resets, n_setups, n_stalls, n_in, n_out, n_events, last_phy_say;
 static const char *usb_state = "off";
 
@@ -556,7 +591,10 @@ end_xfer(int p)
 	(void)depcmd(p, CMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | DEPCMD_PARAM(pep[p].rsc), 0, 0, 0, NULL);
 	delay(100);             /* as gadget.c's dwc3_stop_active_transfer waits */
 	pep[p].active = false;
-	if (p == PEP_IN) {
+	if (p == PEP_IN && remote.going) {
+		remote.going = false;
+		remote_shot_drop();             /* half a picture is none: the PC asks again */
+	} else if (p == PEP_IN) {
 		b2l_usb_log_again(&log_out);    /* the PC did not take it all: the same again when it can */
 	}
 }
@@ -658,6 +696,7 @@ apply(const struct usbacm_reply *r)
 		say("the host %s the port (DTR %u RTS %u)\n", (acm.lines & 1) ? "opened" : "closed", acm.lines & 1, (acm.lines >> 1) & 1);
 		if (!(acm.lines & 1)) {
 			end_xfer(PEP_IN);
+			remote_shut();
 		}
 	}
 }
@@ -792,7 +831,7 @@ bulk_up(void)
 	}
 }
 
-/* the log, one bulk IN transfer at a time, while the PC has the port open */
+/* the log, one bulk IN transfer at a time, while the PC has the port open; a picture goes before it, whole */
 static void
 pump_in(void)
 {
@@ -800,6 +839,16 @@ pump_in(void)
 
 	if (stage < 5 || acm.config == 0 || !(acm.lines & 1) || pep[PEP_IN].active || (acm.halted & 2)) {
 		return;
+	}
+	remote.going = false;
+	if (remote.pixels != NULL) {
+		n = b2l_remote_shot_fill(&remote.shot, dma + IN_OFF, IN_CHUNK);
+		if (n != 0 && start_xfer(PEP_IN, dma_pa + IN_OFF, n, TRBCTL_NORMAL) == 0) {
+			remote.going = true;
+			return;
+		}
+		remote_shot_drop();             /* all of it is there, or it cannot go */
+		n = 0;
 	}
 	if (log_out.unsaid != 0) {
 		n = (uint32_t)snprintf((char *)(uintptr_t)(dma + IN_OFF), 80, "\r\n[B2L USB: %u bytes of log overwritten before being read]\r\n",
@@ -1140,6 +1189,208 @@ console_launch(const char *arg)
 	say("launch: the apps that start are %s\n", b2l_launch_set(on) ? "followed for 3 s" : "not followed");
 }
 
+/* ---- the phone from the PC ---- */
+
+static void
+remote_shot_drop(void)
+{
+	if (remote.pixels != NULL) {
+		kfree_data(remote.pixels, remote.room);
+	}
+	remote.pixels = NULL;
+	remote.shot = (struct b2l_remote_shot){ .at = 0 };
+}
+
+static void
+remote_release(void)
+{
+	if (remote.finger) {
+		remote.finger = false;
+		b2l_hid_touch_shown(0, remote.x, remote.y);
+		b2l_fb_answer_finger(0);
+	}
+	if (remote.key) {
+		remote.key = false;
+		b2l_hid_key(remote.acts[remote.first].number, 0);
+	}
+}
+
+static void
+remote_shut(void)
+{
+	if (!remote.open) {
+		return;
+	}
+	remote_release();
+	remote_shot_drop();             /* (what the controller has is a copy) */
+	remote.open = remote.running = false;
+	remote.first = remote.count = 0;
+	say("remote: shut after %u\n", remote.done);
+}
+
+/* The picture made ready to go. */
+static void
+remote_look(unsigned by)
+{
+	uint32_t w = 0, h = 0;
+	int answer;
+
+	b2l_fb_shown_size(&w, &h);
+	w /= by;
+	h /= by;
+	if (w == 0 || h == 0) {
+		say("remote: no picture: none yet\n");
+		return;
+	}
+	remote.room = w * h * 3;
+	remote.pixels = kalloc_data(remote.room, Z_WAITOK);
+	if (remote.pixels == NULL) {
+		say("remote: no picture: no memory\n");
+		return;
+	}
+	answer = b2l_fb_grab(by, remote.pixels, remote.room);
+	if (answer > 1) {
+		remote_shot_drop();
+		say("remote: no picture: %s\n", answer == ENXIO ? "the display is off" : "none yet");
+		return;
+	}
+	remote.shot = (struct b2l_remote_shot){ .data = remote.pixels, .len = remote.room };
+	remote.shot.head_len = (uint32_t)snprintf(remote.shot.head, sizeof(remote.shot.head), "\r\n<<B2L-SCREEN %u %u %u %u %u %08x>>\r\n",
+	    w, h, by, answer, remote.room, (uint32_t)crc32(0, remote.pixels, remote.room));
+}
+
+/* What the act at hand wants now; true once it is done. */
+static bool
+remote_act(const struct b2l_remote_act *act)
+{
+	const bool begins = !remote.running;
+	uint64_t ms;
+	int x, y;
+
+	if (begins) {
+		if (act->kind == B2L_REMOTE_SCREEN && remote.pixels != NULL) {
+			return false;           /* the one before it first */
+		}
+		if (act->kind == B2L_REMOTE_TOUCH && b2l_fb_display_is_off()) {
+			say("remote: no finger: the display is off\n");
+			return true;            /* as the panel, which is not read then */
+		}
+		remote.running = true;
+		remote.since = mach_absolute_time();
+	}
+	ms = ms_since(remote.since);
+	switch (act->kind) {
+	case B2L_REMOTE_SCREEN:
+		remote_look(act->number);
+		return true;
+	case B2L_REMOTE_PRESS:
+		if (begins) {
+			b2l_cpu_touch_boost();
+			remote.key = true;
+			b2l_hid_key(act->number, 1);
+		}
+		break;
+	case B2L_REMOTE_TOUCH:
+		if (!b2l_remote_finger(act, ms, &x, &y)) {
+			remote.x = x;           /* it leaves from the end of its way */
+			remote.y = y;
+			b2l_hid_touch_shown(1, x, y);
+			break;
+		}
+		if (begins || ms / REMOTE_TELL_MS != remote.told) {
+			remote.told = ms / REMOTE_TELL_MS;
+			remote.x = x;
+			remote.y = y;
+			if (begins) {
+				b2l_cpu_touch_boost();
+			}
+			b2l_hid_touch_shown(1, x, y);
+			if (begins) {
+				remote.finger = true;
+				b2l_fb_answer_finger(1);
+			}
+		}
+		return false;
+	default:
+		break;
+	}
+	return ms >= (uint64_t)act->ms + act->hold;
+}
+
+static void
+remote_step(void)
+{
+	if (!remote.open) {
+		return;
+	}
+	if (acm.config == 0 || !(acm.lines & 1)) {
+		remote_shut();
+		return;
+	}
+	if (remote.count == 0 || !remote_act(&remote.acts[remote.first])) {
+		return;
+	}
+	remote_release();
+	remote.running = false;
+	remote.first = (remote.first + 1) % REMOTE_ACTS;
+	remote.count--;
+	remote.done++;
+	if (remote.count == 0) {
+		say("remote: idle after %u\n", remote.done);
+	}
+}
+
+/* A line of the phone from the PC; false: it is another command's. */
+static bool
+remote_line(const char *verb, char *arg)
+{
+	static const char *const verbs[] = { "tap", "swipe", "press", "wait", "screen", "shut" };
+	struct b2l_remote_act act;
+	uint32_t w = 0, h = 0;
+	const char *wrong;
+	unsigned i = 0;
+
+	if (strcmp(verb, "open") == 0) {
+		if (remote.refused != 0 && ms_since(remote.refused) < REMOTE_REFUSED_MS) {
+			say("remote: not yet\n");
+		} else if (b2l_remote_opens(&b2l_remote_slot_image, arg)) {
+			remote.refused = 0;
+			remote.done = 0;
+			remote.open = true;
+			b2l_fb_shown_size(&w, &h);
+			say("remote: open, %u x %u, the display is %s\n", w, h, b2l_fb_display_is_off() ? "off" : "on");
+		} else {
+			remote.refused = mach_absolute_time();
+			say("remote: refused\n");
+		}
+		return true;
+	}
+	while (i < sizeof(verbs) / sizeof(verbs[0]) && strcmp(verb, verbs[i]) != 0) {
+		i++;
+	}
+	if (i == sizeof(verbs) / sizeof(verbs[0])) {
+		return false;
+	}
+	if (!remote.open) {
+		say("remote: shut (open KEY)\n");
+		return true;
+	}
+	if (strcmp(verb, "shut") == 0) {
+		remote_shut();
+		return true;
+	}
+	b2l_fb_shown_size(&w, &h);
+	wrong = b2l_remote_parse(verb, arg, w, h, &act);
+	if (wrong != NULL) {
+		say("remote: no: %s\n", wrong);
+	} else if (remote.count == REMOTE_ACTS) {
+		say("remote: no: %u are waiting\n", REMOTE_ACTS);
+	} else {
+		remote.acts[(remote.first + remote.count++) % REMOTE_ACTS] = act;
+	}
+	return true;
+}
+
 static void
 console(char *line)
 {
@@ -1151,10 +1402,13 @@ console(char *line)
 	while (*arg == ' ') {
 		*arg++ = 0;
 	}
+	if (remote_line(line, arg)) {
+		return;                 /* before the line is said: the key, and what the finger types, stay out of the log */
+	}
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], launch [on|off|NAME], recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], launch [on|off|NAME], open KEY (then tap, swipe, press, wait, screen, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1570,12 +1824,14 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		}
 	}
 	if (cable_watch()) {
+		remote_shut();
 		clock_interval_to_deadline(REST_LOOK_MS, NSEC_PER_MSEC, &deadline);
 		thread_call_enter_delayed(call, deadline);
 		return;
 	}
 	link_watch();
 	events();
+	remote_step();
 	pump_in();
 	if (!connected && say_waits > 0 && (last_phy_say == 0 || ms_since(last_phy_say) > 10000)) {
 		char st[80];
@@ -1590,7 +1846,7 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		seen_in = n_in;
 		busy_at = mach_absolute_time();
 	}
-	period = busy_at != 0 && ms_since(busy_at) < 200 ? POLL_BUSY_MS :
+	period = remote.count != 0 || (busy_at != 0 && ms_since(busy_at) < 200) ? POLL_BUSY_MS :
 	    connected && ms_since(last_heard) < ASLEEP_SECONDS * 1000 ? POLL_IDLE_MS : POLL_AWAY_MS;
 	clock_interval_to_deadline(period, NSEC_PER_MSEC, &deadline);
 	thread_call_enter_delayed(call, deadline);

@@ -133,3 +133,30 @@ a made-up chip, with the cable pulled at every moment.
 
 Not tried on the phone yet. To read, some two seconds after the start: "B2L USB PATH: the switch was not on USB: closed now (0x3f, 0x09)",
 "the data wires go to USB", and "bus reset 1" with no hand on the cable. If the first line says 0x09 already, the switch was not the cause.
+
+## Round 158: the phone from the PC
+
+Written and tested on the computer only. While iOS runs, the serial port shows what is on the screen and moves a finger
+and the keys, so that a change can be tried without anybody at the phone:
+
+```
+pwsh scripts/usb-remote.ps1 -Key KEYFILE -Out DIR 'press power' 'wait 800' 'swipe 589 2500 589 900' 'wait 1000' screen
+```
+
+`tap X Y [MS]`, `swipe X Y X Y [MS [HOLD]]`, `press power|louder|quieter|home [MS]`, `wait MS`, `screen [N]`: 64 at most
+waiting, done one after the other in the phone's own time. Places are in iOS's pixels (1179 x 2556).
+
+**A key.** Who has the cable and this open sees and does what the phone's owner can. So a public build opens for nobody:
+the kernel carries an empty slot, and `scripts/attach-remote-key.py` writes 32 random bytes into it, in an image on the
+owner's computer. `open KEY` comes first; after a wrong one nothing is looked at for two seconds. It is shut again when
+the port closes, the cable goes or the PC resets the link, and no finger and no key stays down then.
+
+**Nothing of it is kept.** The commands are not in the log (a finger on the keyboard types passwords), only how many were
+done. A picture is copied from the surface the GPU last put on the panel (`b2l_fb_grab`), goes out between two pieces of
+the log, with its sum, and its memory is given back. With the display off there is none, and no finger; the keys work.
+
+**The finger** is the last of ten, told where it is every 4 ms on a straight way at an even pace, through the same door
+as the panel's (`B2LHIDTouch::touch`): iOS cannot tell them apart. `B2L ANSWER` counts it like any other.
+
+`tests/test_usb_gadget.py`: the driver whole, with the finger, the keys and pictures of every size, the cable out half
+way through each. `tests/test_remote_key.py`: the slot and the script.
