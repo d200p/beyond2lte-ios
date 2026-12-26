@@ -90,6 +90,7 @@ static void Block_release(handler_t h) { (void)h; __atomic_fetch_sub(&copies, 1,
 static pthread_mutex_t handlers_lock = PTHREAD_MUTEX_INITIALIZER;
 static handler_t
 """ + cut("cmdbuf_next_completed(struct cmdbuf_state *s, unsigned i)\n{") + "static void\n" + cut(
+    "cmdbuf_add_late(id self, struct growing *list, const bool *past, handler_t handler)\n{") + "static void\n" + cut(
     "cmdbuf_when_completed(id self, SEL _cmd, handler_t handler)\n{") + """
 static unsigned called[3];
 static void late(id self) { (void)self; __atomic_fetch_add(&called[2], 1, __ATOMIC_RELAXED); }

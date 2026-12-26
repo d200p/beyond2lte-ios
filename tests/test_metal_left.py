@@ -7,7 +7,10 @@ GPU is done. Here thousands of command buffers are committed, some left to the G
 error; that thread and the completion queue get on whenever the dice say so. Held to: the completed handlers in the order of the
 commits, each once and only when the GPU is done with that buffer, the events it signals told before them; the scheduled ones
 before them, and without waiting for the GPU; never more than eight at once; every reference given back; and without the thread,
-or where nothing is left to the GPU, all as it was. (The waits: tests/test_metal_wait.py.)"""
+or where nothing is left to the GPU, all as it was. (The waits: tests/test_metal_wait.py.)
+
+Round 163: the handlers given after the commit, as Core Animation gives the scheduled ones when -commitAndWaitUntilSubmitted
+does not say yes: each called once, the scheduled at once, the completed in their turn; and that commit does say yes."""
 from pathlib import Path
 import re
 import subprocess
@@ -157,6 +160,13 @@ static const struct { int (*cmdbuf_submit)(void *, uint64_t *, uint64_t *, char 
 static struct { id o; void (*f)(void *); } queued[4 * MOST];
 static unsigned put, taken;
 static int handler_queue;
+static int copies;
+static void *copied(void *h) { copies++; return h; }
+#define Block_copy(h)   copied(h)
+#define Block_release(h) ((void)(h), copies--)
+#define sel_getName(s)  (s)
+#define object_getClass(o) (o)
+#define class_getName(o) ((o) != nil ? "class" : "?")
 static pthread_once_t handler_once = PTHREAD_ONCE_INIT;
 static void handler_queue_make(void) {}
 static void dispatch_async_f(int q, void *context, void (*f)(void *)) { assert(q == handler_queue && put < 4 * MOST); queued[put].o = context; queued[put++].f = f; }
@@ -176,12 +186,18 @@ static unsigned long committed_count;
 #define CALL(h, o) called(h, o)
 static void called(handler_t h, id o);
 static void event_signal(id e, uint64_t value) { assert(e == nil && value == events + 1); events++; }
+GROW
 NEXT_COMPLETED
 TELL
 HANDLERS
 FINISH
 LEFT
 COMMIT
+SUBMITTED
+ADD
+LATE
+COMPLETED
+SCHEDULED
 static int create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *arg)
 {
 	assert(t != NULL && a->flags == (PTHREAD_CREATE_DETACHED | 0x21 << 8) && f == left_main && arg == NULL);
@@ -206,7 +222,7 @@ static struct object buffers[MOST];
 static struct { unsigned number; bool scheduled; } blocks[MOST][2];
 static handler_t handlers[MOST][2];
 static struct signal signals[MOST];
-static unsigned scheduled_calls, completed_calls;
+static unsigned scheduled_calls, completed_calls, given_late, asked;
 static bool expect_error[MOST];
 static void called(handler_t h, id o)
 {
@@ -232,16 +248,37 @@ static void commit(unsigned n)
 	blocks[n][1].scheduled = true;
 	handlers[n][0] = (handler_t)&blocks[n][0];
 	handlers[n][1] = (handler_t)&blocks[n][1];
-	s->completed = (struct growing){ &handlers[n][0], 1, 1 };
-	s->scheduled = (struct growing){ &handlers[n][1], 1, 1 };
+	/* round 163: some are given once the buffer has been committed; the others before, as ever */
+	const bool late_one = roll(3) == 0, late_other = roll(3) == 0;
+	if (!late_one) cmdbuf_add_completed(&buffers[n], "addCompletedHandler:", handlers[n][0]);
+	if (!late_other) cmdbuf_add_scheduled(&buffers[n], "addScheduledHandler:", handlers[n][1]);
+	assert(s->completed.count == !late_one && s->scheduled.count == !late_other);
 	signals[n] = (struct signal){ nil, n + 1 };
 	s->signals = (struct growing){ &signals[n], 1, 1 };
 	expect_error[n] = fails;
 	now_submitting = (int)n;
 	const unsigned before = waited, room = slept_for_room;
 	const uint64_t from = clock_us;
-	cmdbuf_commit(&buffers[n], "commit");
+	if (roll(2)) {
+		assert(cmdbuf_commit_submitted(&buffers[n], "commitAndWaitUntilSubmitted"));    /* a no made Core Animation late */
+		asked++;
+	} else {
+		cmdbuf_commit(&buffers[n], "commit");
+	}
 	cmdbuf_commit(&buffers[n], "commit");           /* a second time: nothing */
+	if (late_other) {
+		const unsigned called_before = scheduled_calls, copies_before = (unsigned)copies;
+		pools++;
+		cmdbuf_add_scheduled(&buffers[n], "addScheduledHandler:", handlers[n][1]);
+		pools--;
+		assert(scheduled_calls == called_before + 1 && (unsigned)copies == copies_before && s->scheduled.count == 0);
+		given_late++;
+	}
+	if (late_one) {
+		cmdbuf_add_completed(&buffers[n], "addCompletedHandler:", handlers[n][0]);
+		assert(s->completed.count == 1 && !s->handled);
+		given_late++;
+	}
 	assert(s->sent && s->number == n + 1 && s->gpu_start == (double)from / 1e6);
 	if (may_leave && !fails && !no_thread) {
 		assert(!s->over || slept_for_room > room);
@@ -255,7 +292,12 @@ static void all_done(unsigned n)
 	while (taken < put) queue_step();
 	assert(left_count == 0 && left_last == NULL && completed_calls == n && scheduled_calls == n && events == n && pools == 0);
 	assert(waited == left_so_far);
-	for (unsigned i = 0; i < n; i++) assert(buffers[i].refs == 1 && buffers[i].s.over && buffers[i].s.handled);
+	int held = 0;
+	for (unsigned i = 0; i < n; i++) {
+		assert(buffers[i].refs == 1 && buffers[i].s.over && buffers[i].s.handled);
+		held += (int)(buffers[i].s.completed.count + buffers[i].s.scheduled.count);
+	}
+	assert(held == copies);
 }
 int main(void)
 {
@@ -298,21 +340,36 @@ int main(void)
 	assert(!buffers[n].s.over && buffers[n].s.status == CB_SCHEDULED && left_count == 1);
 	queue_step();
 	assert(scheduled_calls == n + 1 && completed_calls == n);       /* scheduled is said with the GPU at work */
+	assert(given_late > 2000 && asked > 2000);
 	worker_step();
 	assert(buffers[n].s.over && buffers[n].s.gpu_end > buffers[n].s.gpu_start);
 	all_done(n + 1);
+	/* and one that comes when all is over: at once, and nothing kept */
+	const int kept = copies;
+	completed_calls = n;
+	pools++;
+	cmdbuf_add_completed(&buffers[n], "addCompletedHandler:", handlers[n][0]);
+	pools--;
+	assert(completed_calls == n + 1 && copies == kept);
+	for (unsigned i = 0; i <= n; i++) {
+		free(buffers[i].s.completed.at);
+		free(buffers[i].s.scheduled.at);
+	}
 	printf("left to the GPU: %u of %u, at most %u at once, %u commits waited for room: order, handlers, references PASS\n",
 	    left_so_far, n + 1, most, slept_for_room);
 	return 0;
 }
 """
-for mark, name in (("NEXT_COMPLETED\n", "cmdbuf_next_completed"), ("TELL\n", "cmdbuf_tell"), ("HANDLERS\n", "cmdbuf_handlers"),
+for mark, name in (("GROW\n", "grow_one"), ("SUBMITTED\n", "cmdbuf_commit_submitted"), ("ADD\n", "cmdbuf_add_handler"),
+                   ("LATE\n", "cmdbuf_add_late"), ("COMPLETED\n", "cmdbuf_add_completed"),
+                   ("SCHEDULED\n", "cmdbuf_add_scheduled"), ("NEXT_COMPLETED\n", "cmdbuf_next_completed"), ("TELL\n", "cmdbuf_tell"), ("HANDLERS\n", "cmdbuf_handlers"),
                    ("FINISH\n", "cmdbuf_finish"), ("COMMIT\n", "cmdbuf_commit")):
     SRC = SRC.replace("\n" + mark, "\n" + fn(name).replace("\\", "\\\\").replace("\\\\", "\\"), 1)
 SRC = SRC.replace("\nLEFT\n", "\n" + left, 1)
 SRC = SRC.replace("\t\t((handler_t *)s->scheduled.at)[i](self);", "\t\tCALL(((handler_t *)s->scheduled.at)[i], self);")
 SRC = SRC.replace("\t\thandler(self);", "\t\tCALL(handler, self);")
-assert SRC.count("CALL(") == 4
+SRC = SRC.replace("\t\tmine(self);", "\t\tCALL(mine, self);")
+assert SRC.count("CALL(") == 5
 with tempfile.TemporaryDirectory() as d:
     c = Path(d) / "t.c"
     c.write_text(SRC, encoding="utf-8", newline="\n")

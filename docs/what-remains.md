@@ -82,16 +82,15 @@ wrong, and where it stands (round 159; "corrected" means here, on the PC, and to
 | the camera dark in every application until the next start of the phone | the same full room: three times no memory were counted as three failures of the camera | corrected: a shortage is no failure, the camera is asked again until there is room |
 | four rows of Settings without their icon (Bluetooth, Battery, Passcode, Emergency SOS), and the page icon of an `.ipa` file | drawn empty by the icon service, each time (below) | half corrected in build 154: it has the GPU, and one of its shaders was refused (below); the rest is in round 160 |
 | the keyboard of the search 0.6 s late | the first time the search opens after its program began: 0.55 s until its first picture, then its keyboard is built, 460 keys drawn, in 0.35 s, all of it the program's own work on processors slower than an iPhone's. Nothing waited for this kernel | stays; the second time to be measured |
-| three empty squares in Tips | a film with ten bits a sample, which nothing here could read (below) | corrected in round 162, to be seen on the phone |
+| three empty squares in Tips | a film with ten bits a sample, which nothing here could read (below) | corrected: seen in boot 177 |
 | App Store, iTunes Store, Podcasts, Stocks, Weather's large widget "not available" | they want an activated device, or an account | stays |
 | one tap of 60 ms in 49 not taken | the display was being dimmed before it goes off, and iOS takes a touch then for a wish for light (`ignoring touch event ((backlight dim/off))`) | no fault: an iPhone does the same |
 
 Pages of the Home Screen 51.6 pictures a second while they move, Settings 52.7: not the 60 this port aims at. The display's drawing now
 goes before other programs' on the GPU (`docs/frame-time.md`, the end).
 
-backboardd had made 41 surfaces of the whole screen, 486 MB, and none was in use: as many as applications had been opened. Who keeps them
-is not known: `B2L SURF CENSUS` says since round 159 how many of a kind their maker holds and how many others, and the last of these. iOS
-marks 212 MB as "take it when you need it"; nothing does here, and since the room has doubled nothing needs it.
+backboardd had made 41 surfaces of the whole screen, 486 MB, and none was in use: as many as applications had been opened. Who kept them
+was found in boot 177 (below, "An application that goes away is black").
 
 ### The empty icons
 
@@ -125,7 +124,7 @@ was refused, Weather has no grey rectangles.
   mostly *begun* late, by iOS, after the finger or a pause; without those 59.8 and 58.7. For the GPU waited 8 pictures of 718 and 24 of 1432.
 - **The keyboard of the search**: from its second opening on it is there 0.1 s after the field.
 - **backboardd's pictures of the whole screen**: 28 after some twenty-five applications, 332 MB, held by backboardd alone and by nobody
-  else. They are its own, and it marks them as "take it when you need it": the kernel would have to do that.
+  else. Not iOS's own reserve, as was thought here, but a loss (below, "An application that goes away is black").
 - **The step counter** is registered and the hub answers it. Somebody has to walk.
 
 ### The corners of an app for a second after it opens (round 161)
@@ -151,3 +150,31 @@ Core Animation did it on the main thread at the end of the transaction that begi
 the main thread builds the window, and the main thread makes sure that it is there just before the transaction is sent
 (`userspace/b2l-picture.h`, `tests/test_app_picture.py`, `b2l_sb_picture=0`, log line `B2L SB PICTURE`). What stays is iOS's own work:
 the status bar made anew is a quarter of it, the rest the transition and the layout, on processors about as fast as an iPhone 6s's.
+
+Boot 177: the picture is unpacked in 41 to 81 ms on another processor and the main thread waits a microsecond for it, but the hole is
+196 ms on average (nine openings, 180 to 220), against 203. Three samples of the main thread show no unpacking in it any more; its
+150 to 160 ms are all iOS's own code now. The 150 ms expected of round 162 were an estimate, and it was wrong.
+
+## Boot 177: build 155
+
+Over the USB remote. The three ticks of Tips are there: 300 pictures of 300 read, none left out, 13.4 ms each on average. With the display
+off and the disk's link asleep the phone takes 380 mW, against 923 before it (cable in; `B2L REST`).
+
+### An application that goes away is black (round 163)
+
+On its way to the Home page, and in the switcher, the window of the application just left was black. So it was in boots 175 and 176, where
+one picture of each shows it, and nobody had looked.
+
+SpringBoard gives such a window to Core Animation's asynchronous renderer: a thread of backboardd draws the application on a surface of its
+own, and the display's thread shows the last one that is ready. "Ready" is said by a block given to the command buffer, called when that
+has been submitted. Core Animation commits with `-commitAndWaitUntilSubmitted`, which answers yes or no; after a yes it calls the blocks
+itself, after a no it gives them to the buffer, late. `b2l-metal.c` had the method and answered nothing, so a no was read, and handlers
+given after the commit were thrown away. The renderer's thread waited for good on the first of them; the display, which found nothing
+ready, showed an empty surface; and each window kept its surface of 12 MB in backboardd, 47 after ten minutes (557 MB). At 1536 MB no
+surface could have been made any more.
+
+Now the answer is given, and a handler that comes after the commit is called, at once when its moment has passed
+(`tests/test_metal_left.py`, `tests/test_metal_answers.py`: every method of the library against what its function gives back; three more
+said nothing where iOS reads an answer, the two priorities of a queue and the commit with a deadline). To be seen on the phone: windows
+with their contents while they close, cards whole in the switcher, and `B2L SURF CENSUS: backboardd 1179x2556` at a few surfaces, not
+dozens.

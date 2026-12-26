@@ -4057,6 +4057,24 @@ cmdbuf_commit(id self, SEL _cmd)
 	}
 }
 
+/*
+ * Round 163 (boot 177): the two commits that wait for the submission answer
+ * whether it took place. They went to -commit, which answers nothing, and Core
+ * Animation read what was left in the register, a no. After a no it gives the
+ * buffer its scheduled handlers late (cmdbuf_add_scheduled), and those were
+ * thrown away: the thread that draws a leaving application's window on a
+ * surface of its own waited for one of them for good. The window was black on
+ * its way to the Home page and in the switcher, and backboardd kept a picture
+ * of the whole screen, 12 MB, each time.
+ */
+static bool
+cmdbuf_commit_submitted(id self, SEL _cmd)
+{
+	cmdbuf_commit(self, _cmd);
+	const struct cmdbuf_state *s = state_of(self);
+	return s != NULL && s->sent;
+}
+
 static void
 cmdbuf_encode_signal(id self, SEL _cmd, id event, uint64_t value)
 {
@@ -4125,11 +4143,36 @@ cmdbuf_add_handler(id self, SEL _cmd, struct growing *g, handler_t handler)
 	}
 }
 
+/*
+ * One more handler for a buffer that has been committed. PAST says, under the
+ * lock, that nobody will look at LIST again: it is called here and now then.
+ */
+static void
+cmdbuf_add_late(id self, struct growing *list, const bool *past, handler_t handler)
+{
+	handler_t mine = Block_copy(handler);
+	pthread_mutex_lock(&handlers_lock);
+	handler_t *slot = *past ? NULL : grow_one(list, sizeof(*slot));
+	if (slot != NULL) {
+		*slot = mine;
+	}
+	pthread_mutex_unlock(&handlers_lock);
+	if (slot == NULL) {                     /* too late for the list, or no memory: better early than never */
+		mine(self);
+		Block_release(mine);
+	}
+}
+
 static void
 cmdbuf_add_completed(id self, SEL _cmd, handler_t handler)
 {
 	struct cmdbuf_state *s = state_of(self);
-	if (s != NULL && !s->committed && handler != NULL) {
+	if (s == NULL || handler == NULL) {
+		return;
+	}
+	if (s->committed) {
+		cmdbuf_add_late(self, &s->completed, &s->handled, handler);
+	} else {
 		cmdbuf_add_handler(self, _cmd, &s->completed, handler);
 	}
 }
@@ -4147,27 +4190,22 @@ cmdbuf_when_completed(id self, SEL _cmd, handler_t handler)
 {
 	(void)_cmd;
 	struct cmdbuf_state *s = state_of(self);
-	if (s == NULL || handler == NULL) {
-		return;
-	}
-	handler_t mine = Block_copy(handler);
-	pthread_mutex_lock(&handlers_lock);
-	handler_t *slot = s->handled ? NULL : grow_one(&s->completed, sizeof(*slot));
-	if (slot != NULL) {
-		*slot = mine;
-	}
-	pthread_mutex_unlock(&handlers_lock);
-	if (slot == NULL) {                     /* over, or no memory: better early than never */
-		mine(self);
-		Block_release(mine);
+	if (s != NULL && handler != NULL) {
+		cmdbuf_add_late(self, &s->completed, &s->handled, handler);
 	}
 }
 
+/* Metal takes one after the commit too, and Core Animation has some to give then (cmdbuf_commit_submitted). */
 static void
 cmdbuf_add_scheduled(id self, SEL _cmd, handler_t handler)
 {
 	struct cmdbuf_state *s = state_of(self);
-	if (s != NULL && !s->committed && handler != NULL) {
+	if (s == NULL || handler == NULL) {
+		return;
+	}
+	if (s->committed) {
+		cmdbuf_add_late(self, &s->scheduled, &s->sent, handler);
+	} else {
 		cmdbuf_add_handler(self, _cmd, &s->scheduled, handler);
 	}
 }
@@ -6564,12 +6602,14 @@ queue_label(id self, SEL _cmd)
 	return (id)CFSTR("B2LMetalQueue");
 }
 
-static void
-queue_ignore_number(id self, SEL _cmd, unsigned long value)
+/* The two priorities of a queue: taken (they answer yes), and one for all here. */
+static bool
+queue_take_number(id self, SEL _cmd, unsigned long value)
 {
 	(void)self;
 	(void)_cmd;
 	(void)value;
+	return true;
 }
 
 /*
@@ -6603,8 +6643,8 @@ register_queue_class(void)
 	class_addMethod(cls, S("label"), (IMP)queue_label, "@@:");
 	class_addMethod(cls, S("setLabel:"), (IMP)object_nothing_id, "v@:@");
 	class_addMethod(cls, S("setCompletionQueue:"), (IMP)object_nothing_id, "v@:@");
-	class_addMethod(cls, S("setGPUPriority:"), (IMP)queue_ignore_number, "v@:Q");
-	class_addMethod(cls, S("setBackgroundGPUPriority:"), (IMP)queue_ignore_number, "v@:Q");
+	class_addMethod(cls, S("setGPUPriority:"), (IMP)queue_take_number, "B@:Q");
+	class_addMethod(cls, S("setBackgroundGPUPriority:"), (IMP)queue_take_number, "B@:Q");
 	class_addMethod(cls, S("getGPUPriority"), (IMP)object_zero, "Q@:");
 	class_addMethod(cls, S("getBackgroundGPUPriority"), (IMP)object_zero, "Q@:");
 	class_addMethod(cls, S("commandBuffer"), (IMP)queue_command_buffer, "@@:");
@@ -7070,15 +7110,15 @@ register_object_classes(Class device)
 	if ((c = object_class("B2LMetalCommandBuffer", cmdbuf)) != Nil) {
 		class_addMethod(c, S("dealloc"), (IMP)cmdbuf_dealloc, "v@:");
 		class_addMethod(c, S("commit"), (IMP)cmdbuf_commit, "v@:");
-		class_addMethod(c, S("commitAndWaitUntilSubmitted"), (IMP)cmdbuf_commit, "v@:");
+		class_addMethod(c, S("commitAndWaitUntilSubmitted"), (IMP)cmdbuf_commit_submitted, "B@:");
 		class_addMethod(c, S("commitWithDeadline:"), (IMP)cmdbuf_commit, "v@:Q");
-		class_addMethod(c, S("commitAndWaitUntilSubmittedWithDeadline:"), (IMP)cmdbuf_commit, "v@:Q");
+		class_addMethod(c, S("commitAndWaitUntilSubmittedWithDeadline:"), (IMP)cmdbuf_commit_submitted, "B@:Q");
 		class_addMethod(c, S("enqueue"), (IMP)cmdbuf_enqueue, "v@:");
 		class_addMethod(c, S("waitUntilCompleted"), (IMP)cmdbuf_wait, "v@:");
 		class_addMethod(c, S("waitUntilScheduled"), (IMP)cmdbuf_wait_scheduled, "v@:");
 		class_addMethod(c, S("addCompletedHandler:"), (IMP)cmdbuf_add_completed, "v@:@?");
 		class_addMethod(c, S("__waitUntilCompletedAsync:"), (IMP)cmdbuf_when_completed, "v@:@?");
-		class_addMethod(c, S("setResponsibleTaskIDs:count:"), (IMP)object_ignore_pointer_count, "v@:r^IQ");
+		class_addMethod(c, S("setResponsibleTaskIDs:count:"), (IMP)object_ignore_pointer_count, "v@:r^II");
 		class_addMethod(c, S("presentDrawable:"), (IMP)cmdbuf_present, "v@:@");
 		class_addMethod(c, S("presentDrawable:atTime:"), (IMP)cmdbuf_present_at, "v@:@d");
 		class_addMethod(c, S("presentDrawable:afterMinimumDuration:"), (IMP)cmdbuf_present_after, "v@:@d");

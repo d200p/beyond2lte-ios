@@ -2333,3 +2333,10 @@ from an argument. A local whose type has a pointer is no memory here but a set o
 place was refused, and with it the small icons of Settings. Such a local is memory now when nobody puts a pointer in or takes one out, it is
 handed to nobody, and a computed index reaches it (`local_is_numbers()`); every other stays what it was. `tests/air/local_loop.ll`,
 `tests/test_air_reader.py`.
+
+### Round 163 (boot 177): the commits that answer
+
+`-commitAndWaitUntilSubmitted` and its kin with a deadline give back whether the buffer has been submitted, `-setGPUPriority:` and
+`-setBackgroundGPUPriority:` whether the priority was taken; all four gave back nothing. After a no Core Animation gives its scheduled
+handlers to a buffer already committed, and those were dropped here. The story is in `docs/what-remains.md`. Found by comparing the type
+strings of the library's 365 methods with iOS's own; the rest agree.
