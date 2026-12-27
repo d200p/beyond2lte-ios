@@ -113,6 +113,12 @@ of the same name stay two. Opened once more half an hour later, Settings got its
 still finds them transparent (`Central pixel is still transparent even with retry`) or keeps a picture made before is in its own log and
 in the dates of the cache's files, both to be read with the phone in TWRP.
 
+**Found (round 167).** The four rows, and the page of `public.data`, are one file: iOS stores an icon under its own content, and all five
+point to the same picture, empty, written on 20 December by a build whose translator could not draw it. Nothing draws them again: the cache
+knows them by what was asked, not by who drew them, so every later build got the old one back. The kernel moves the cache aside once, at the
+start and before anybody has opened it (`b2l_persona_seed.c`: `com.apple.IconsCache` becomes `com.apple.IconsCache.b2l-before-v1`), and iOS
+draws all its icons anew, with the shaders that work now. To read: `B2L ICONS: the icons iOS had drawn, error=0`.
+
 ### Said thousands of times, and harmless
 
 - `HALS_IOStreamDSP ... failed to run DSP`: iOS's guard for its own amplifiers (`docs/audio-bringup.md`).

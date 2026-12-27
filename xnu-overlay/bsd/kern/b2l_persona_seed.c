@@ -259,17 +259,17 @@ static void b2l_accessibility_before_init(vfs_context_t ctx)
  * more happens. Returns 0 renamed, EEXIST already done. */
 static const char mg_cache_path[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
 static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-region-v12.plist";
-static int b2l_mg_cache_refresh(vfs_context_t ctx)
+static int b2l_move_aside(const char *path,const char *backup,enum vtype type,vfs_context_t ctx)
 {
     vnode_t saved=NULLVP;
-    int error=vnode_lookup(mg_cache_backup,0,&saved,ctx);
+    int error=vnode_lookup(backup,0,&saved,ctx);
     if(!error){vnode_put(saved);return EEXIST;}
     if(error!=ENOENT)return error;
     struct nameidata from,to;bool have_to=false;
-    NDINIT(&from,DELETE,OP_UNLINK,WANTPARENT,UIO_SYSSPACE,CAST_USER_ADDR_T(mg_cache_path),ctx);
+    NDINIT(&from,DELETE,OP_UNLINK,WANTPARENT,UIO_SYSSPACE,CAST_USER_ADDR_T(path),ctx);
     error=namei(&from);if(error)return error;
-    if(!root_type(from.ni_vp,VREG)||!root_type(from.ni_dvp,VDIR)){error=EINVAL;goto done;}
-    NDINIT(&to,RENAME,OP_RENAME,WANTPARENT,UIO_SYSSPACE,CAST_USER_ADDR_T(mg_cache_backup),ctx);
+    if(!root_type(from.ni_vp,type)||!root_type(from.ni_dvp,VDIR)){error=EINVAL;goto done;}
+    NDINIT(&to,RENAME,OP_RENAME,WANTPARENT,UIO_SYSSPACE,CAST_USER_ADDR_T(backup),ctx);
     error=namei(&to);if(error)goto done;have_to=true;
     if(to.ni_vp){error=EEXIST;goto done;}
     if(to.ni_dvp!=from.ni_dvp){error=EXDEV;goto done;}
@@ -284,10 +284,24 @@ static void b2l_mg_before_init(vfs_context_t ctx)
 {
     int refresh=0;
     if(!PE_parse_boot_argn("b2l_mg_refresh",&refresh,sizeof(refresh))||refresh!=1)return;
-    int error=b2l_mg_cache_refresh(ctx);
+    int error=b2l_move_aside(mg_cache_path,mg_cache_backup,VREG,ctx);
     int sync=error?0:VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
     printf("B2L MG: MobileGestalt cache refresh error=%d sync=%d (0 moved aside, %d already done, %d no cache)\n",
         error,sync,EEXIST,ENOENT);
+}
+/*
+ * Round 167: the icons iOS has drawn. Four rows of Settings (Bluetooth, Battery, Passcode, Emergency SOS) share one empty
+ * picture of 20 December, made before the function that draws them was translated; those drawn since are whole, and iOS never
+ * draws again what it finds here. It is a cache: moved aside once, it is made anew, by the same service that made it on a new
+ * installation. A later set of pictures to be thrown away wants a new name.
+ */
+static const char icon_cache_path[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
+static const char icon_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache.b2l-before-v1";
+static void b2l_icons_before_init(vfs_context_t ctx)
+{
+    int error=b2l_move_aside(icon_cache_path,icon_cache_backup,VDIR,ctx);
+    int sync=error?0:VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
+    printf("B2L ICONS: the icons iOS had drawn, error=%d sync=%d (0 moved aside, %d already done, %d none)\n",error,sync,EEXIST,ENOENT);
 }
 /*
  * S10: TextInput's key image cache (TIImageCache) lives in
@@ -332,6 +346,7 @@ void b2l_persona_before_init(void)
        b2l_root_fs(vnode_mount(rootvnode))){
         b2l_accessibility_before_init(vfs_context_current());
         b2l_mg_before_init(vfs_context_current());
+        b2l_icons_before_init(vfs_context_current());
         b2l_keyboard_cache_before_init(vfs_context_current());
         b2l_voicemail_before_init(vfs_context_current());
     }
