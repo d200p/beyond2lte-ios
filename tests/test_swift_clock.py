@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""scripts/fix-swift-clock.py: run Swift's sums, before and after, instruction by instruction; AVFAudio's two numbers;
-and the whole script on a made-up cache."""
+"""scripts/fix-swift-clock.py: run Swift's sums, before and after, instruction by instruction; AVFAudio's two numbers,
+CoreHaptics' one; and the whole script on a made-up cache."""
 import importlib.util
 import os
 import random
@@ -52,19 +52,19 @@ def voice_memos(seconds):
     return ticks * seconds + 4096 / 48000 <= 446 + 4096 / 48000 + 0.5
 
 
-def cache(folder, swift, audio):
-    """A cache of one file with the two images, at the places its tables say."""
+def cache(folder, swift, audio, haptics):
+    """A cache of one file with the three images, at the places its tables say."""
     path, start = os.path.join(folder, 'dyld_shared_cache_arm64e'), 0x180000000
     head = bytearray(0x8000)
     head[:8] = b'dyld_v1 '
     struct.pack_into('<II', head, 0x10, 0x200, 1)
-    struct.pack_into('<QQQII', head, 0x200, start, 0x10000, 0, 5, 5)
-    struct.pack_into('<II', head, 0x1C0, 0x300, 2)
-    for i, (image, at) in enumerate(((clock.IMAGE, 0x8000), (clock.AUDIO, 0xC000))):
+    struct.pack_into('<QQQII', head, 0x200, start, 0x14000, 0, 5, 5)
+    struct.pack_into('<II', head, 0x1C0, 0x300, 3)
+    for i, (image, at) in enumerate(((clock.IMAGE, 0x8000), (clock.AUDIO, 0xC000), (clock.HAPTICS, 0x10000))):
         struct.pack_into('<QQQII', head, 0x300 + 32 * i, start + at, 0, 0, 0x400 + 0x80 * i, 0)
         head[0x400 + 0x80 * i:0x400 + 0x80 * i + len(image)] = image
     with open(path, 'wb') as f:
-        f.write(bytes(head) + swift.ljust(0x4000, b'\0') + audio.ljust(0x4000, b'\0'))
+        f.write(bytes(head) + swift.ljust(0x4000, b'\0') + audio.ljust(0x4000, b'\0') + haptics.ljust(0x4000, b'\0'))
     return path
 
 
@@ -105,23 +105,36 @@ def main():
     assert clock.audio_places(numbers + struct.pack('<d', 24e6)) == []          # one more, alone: not the known library
     assert clock.audio_places(b'\0' * 4 + numbers) == []                        # not where a number can be
 
+    # CoreHaptics: boot 178, a vibration's end told three hours after the start
+    one = struct.pack('<2d', 0.5, 1 / 24e6) + b'\0' * 8
+    assert [(p[0], p[3]) for p in clock.haptics_places(one)] == [(8, 'old')] and clock.haptics_places(b'\0' * 4 + one) == []
+    ticks = 11661.07 * 26e6
+    assert abs(ticks * struct.unpack('<d', pack(clock.haptics_places(one)[0][1]))[0] - 12632.8) < 0.1
+    assert abs(ticks * struct.unpack('<d', pack(clock.haptics_places(one)[0][2]))[0] - 11661.07) < 1e-6
+
     script = os.path.join(HERE, '..', 'scripts', 'fix-swift-clock.py')
     swift = pack([clock.NOP] * 5 + high_old + [0xD65F03C0] * 3 + low_old + [0xD65F03C0])
     with tempfile.TemporaryDirectory() as folder:
-        path = cache(folder, swift, numbers)
+        path = cache(folder, swift, numbers, one)
         before = open(path, 'rb').read()
         say = lambda *a: subprocess.run([sys.executable, script, folder, *a], capture_output=True, text=True)  # noqa: E731
         r = say('--check')
-        assert r.returncode == 0 and r.stdout.count('24 MHz') == 3 and open(path, 'rb').read() == before, r
-        assert say().stdout.endswith('done\n') and say('--check').stdout.count('26 MHz') == 3
+        assert r.returncode == 0 and r.stdout.count('24 MHz') == 4 and open(path, 'rb').read() == before, r
+        assert say().stdout.endswith('done\n') and say('--check').stdout.count('26 MHz') == 4
         after = open(path, 'rb').read()
         differ = [i for i in range(len(before)) if before[i] != after[i]]
-        assert len(before) == len(after) and all(0x8000 <= i < 0x8000 + len(swift) or 0xC018 <= i < 0xC028 for i in differ)
+        assert len(before) == len(after) and all(0x8000 <= i < 0x8000 + len(swift) or 0xC018 <= i < 0xC028 or 0x10008 <= i < 0x10010 for i in differ)
+        pages, said = clock.plan(folder)
+        assert said == {'libswift_Concurrency.dylib': ['new', 'new'], 'AVFAudio': ['new'], 'CoreHaptics': ['new']}
+        words = {off + at: (old, new) for _, off, page in pages for at, old, new in page}
+        assert all(struct.unpack_from('<I', before, at)[0] == w[0] and struct.unpack_from('<I', after, at)[0] == w[1] for at, w in words.items())
+        assert {i // 4 * 4 for i in differ} <= set(words) and len(words) == 2 * 9 + 4 + 2
         assert say('--undo').returncode == 0 and open(path, 'rb').read() == before
-        # one of the two is not the library known: neither is written
-        path = cache(folder, swift, numbers + numbers)
-        before = open(path, 'rb').read()
-        assert say().returncode != 0 and open(path, 'rb').read() == before
+        # one of them is not the library known: none is written
+        for audio, haptics in ((numbers + numbers, one), (numbers, one + one)):
+            path = cache(folder, swift, audio, haptics)
+            before = open(path, 'rb').read()
+            assert say().returncode != 0 and open(path, 'rb').read() == before
     print('swift and audio clock: ok')
 
 

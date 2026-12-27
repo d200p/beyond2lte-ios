@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Teach Swift's concurrency runtime and AVFAudio that this counter runs at 26 MHz, not 24.
+"""Teach Swift's concurrency runtime, AVFAudio and CoreHaptics that this counter runs at 26 MHz, not 24.
 
 swift/stdlib/public/Concurrency/DispatchGlobalExecutor.cpp, platform_time(): "Apple
 arm platforms currently use a fixed mach timebase of 125/3 (24 MHz)". Deadlines in
@@ -20,9 +20,13 @@ node, the recorder, the taps). Seconds come out 1/12 of the uptime too late: Voi
 which keeps a buffer only once its end is in the past, threw all of them away and saved
 memos of 0 s (boots 151 and 152). Both numbers become those of 26 MHz.
 
+CoreHaptics (round 168) has one, 1/24000000. By it a program says at what time its vibration is over: "now", which came
+out 1/12 of the uptime late. The sound server kept the actuator running until then, a fifth of a processor, after every
+vibration: three hours after the start, for sixteen minutes (boot 178: begun at 11661.07 s, ended at 12632.8).
+
   fix-swift-clock.py CACHE_DIR            change the cache of a mounted root
   fix-swift-clock.py CACHE_DIR --check    only say how it is
-  fix-swift-clock.py CACHE_DIR --undo     put the 24 MHz back, in both
+  fix-swift-clock.py CACHE_DIR --undo     put the 24 MHz back, in all
 """
 import glob
 import os
@@ -31,6 +35,7 @@ import sys
 
 IMAGE = b'/usr/lib/swift/libswift_Concurrency.dylib'
 AUDIO = b'/System/Library/Frameworks/AVFAudio.framework/AVFAudio'
+HAPTICS = b'/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics'
 NOP = 0xD503201F
 BY125 = 0x0624DD2F1A9FBE77              # 2^70 / 125 - 2^64, for n / 125 with one umulh
 TICKS = (26 << 64) // 1000              # ticks = high half of ns * this
@@ -80,8 +85,20 @@ def audio_places(text):
     return sorted(out)
 
 
+def haptics_places(text):
+    """The same, for CoreHaptics' one number."""
+    old, new = pair(24_000_000)[:2], pair(26_000_000)[:2]
+    out = []
+    for which, words in (('old', old), ('new', new)):
+        needle, at = struct.pack('<2I', *words), -1
+        while (at := text.find(needle, at + 1)) >= 0:
+            if at % 8 == 0:
+                out.append((at, old, new, which))
+    return sorted(out)
+
+
 # image: what looks for the places, how many there must be, how many different ones
-IMAGES = {IMAGE: (places, 2, 2), AUDIO: (audio_places, 1, 1)}
+IMAGES = {IMAGE: (places, 2, 2), AUDIO: (audio_places, 1, 1), HAPTICS: (haptics_places, 1, 1)}
 
 
 def known(image, text):
@@ -119,6 +136,20 @@ def find(folder, image=IMAGE):
                     f.seek(off + address - start)
                     return name, off + address - start, f.read(min(end, start + size) - address)
     sys.exit('the image is in no file')
+
+
+def plan(folder):
+    """([(cache file, offset of a page, [(offset in it, old word, new word)])], what was found), as fix-jcvt.py's."""
+    pages, said = {}, {}
+    for image in IMAGES:
+        name, base, text = find(folder, image)
+        found = known(image, text)
+        said[os.path.basename(image.decode())] = [p[3] for p in found]
+        for at, old, new, _ in found:
+            for i, (o, n) in enumerate(zip(old, new)):
+                off = base + at + 4 * i
+                pages.setdefault((os.path.basename(name), off // 4096 * 4096), []).append((off % 4096, o, n))
+    return [(name, off, words) for (name, off), words in sorted(pages.items())], said
 
 
 def main():

@@ -409,7 +409,7 @@ from the start of `cameracaptured` after the first film whose sound worked, and 
 CoreAudio, AudioToolbox, AudioToolboxCore, AVFAudio, caulk and VirtualAudio have an iPhone's 24 000 000 ticks a second as a constant,
 and one over it; this phone's clock has 26 000 000. `userspace/hakios-audio/b2l_clock26.h` puts the two numbers right in the memory of `audiomxd`
 and `cameracaptured`, in those six libraries, and nowhere else. MediaExperience has none. In the apps' own processes the constants stay as they
-are, but for AVFAudio's, corrected on the disk: `what-remains.md`, "The 24 MHz clock".
+are, but for AVFAudio's and CoreHaptics', corrected on the disk: `ios27-port.md`, "Swift's 24 MHz".
 
 ## Round 156: silence after a minute, and a third of a processor
 

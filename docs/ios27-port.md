@@ -247,6 +247,11 @@ and 152: the microphone's samples were there, the waveform moved). The applicati
 once its end, in seconds, is in the past; AVFAudio makes the seconds with 1/24000000, 1/12 of the
 uptime too late, so no buffer ever was. The same script corrects its two numbers.
 
+Round 168: CoreHaptics is another, with one number. A program tells the sound server when its vibration is over, and
+"now" came out 1/12 of the uptime late: after every vibration the actuator's part of `audiomxd` ran on, a fifth of a processor
+with the display off, for as long as that (boot 178: begun 11661 s after the start, ended at 12632.8 = 11661.07 x 26 / 24). It
+had looked like the microphone of the Measure application, which only was what had been closed last. Same script, one number.
+
 The counter itself cannot run at 24 MHz: it is the board's 26 MHz crystal. It could be made to
 look so: `mach_absolute_time` in iOS 27's libsystem_kernel has two branches this processor never
 takes, room enough for a multiplication by 12/13, with the kernel counting in the same unit. Not done.
