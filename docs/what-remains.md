@@ -191,3 +191,15 @@ dozens.
   corrections; those drawn on the 26th are whole. So an old picture is to blame after all: that file has to go.
 - The level of Measure followed a turn seconds late: the gyroscope's unit (`docs/sensors-bringup.md`, round 165).
 - With the Wi-Fi chip asleep its PCIe link was never found in L1.2 (0 of 248): the next place to look for what the phone draws in the dark.
+
+### The corners, again (round 166)
+
+Round 161's correction works and nobody could see it. Measured on the phone's own pictures of boot 178 with the curve UIKit draws: a card of
+Settings, 26 points in UIKit, is 26.0; an app's window that opens is 54 to 55, as in boot 176 before the correction; so are the lock screen
+pulled down and the switcher's cards. iOS 27 does not get `DeviceCornerRadius` from MobileGestalt (30 there, read in its cache): SpringBoard
+writes the radius of its table by the screen's size into the description of the device it hands to every program and to itself
+(`+[UISDeviceContext(SpringBoard) sb_defaultContext]`), and `-[UIScreen _displayCornerRadius]` takes that first.
+
+The same number tells UIKit which screen this is, and the status bar with it, so it stays. What is cut with it says the glass's 30 now, in every
+program: the trait `displayCornerRadius` and the shape of the screen that sheets and bars follow (`screen_install` in
+`userspace/b2l-kbd.c`, `tests/test_window_corners.py`). To be looked at on the phone.

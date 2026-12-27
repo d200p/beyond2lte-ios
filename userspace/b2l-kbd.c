@@ -27,7 +27,8 @@
  * locationd, which gets the library for that and nothing else of it. Round 148: the
  * Camera app is told which cameras there are (b2l-camera-app.h). Round 159:
  * SpringBoard keeps the pictures of the apps as JPEG (snapshot_install). Round
- * 161: and gives their windows the display's own corners (corner_install). Round
+ * 161: and gives their windows the display's own corners (corner_install; round
+ * 166: every program, screen_install). Round
  * 162: and has the picture of an app that opens unpacked on another processor
  * (b2l-picture.h).
  */
@@ -581,6 +582,94 @@ corner_install(const char *args)
 	console_line("B2L SB CORNER: no window is rounder than the display (b2l_sb_corner)\n");
 }
 
+/*
+ * Round 166. The above changed nothing that anybody could see: in boot 178 the window of an app, the pulled down lock screen
+ * and the cards of the switcher all had corners of 55 points still (measured on the phone's own pictures; a card of
+ * Settings, 26 in UIKit, measures 26.0 the same way). iOS 27 does not ask MobileGestalt any more. SpringBoard hands each
+ * program it starts, and itself, a description of the device (+[UISDeviceContext(SpringBoard) sb_defaultContext]), and the
+ * radius in it comes from the same table by the screen's size. UIKit takes MobileGestalt's only when there is none in it.
+ *
+ * -[UIScreen _displayCornerRadius] is also how UIKit, the status bar and SpringBoard know what kind of screen this is, so
+ * it goes on saying 55. Corrected is what comes of it for the eye:
+ *  - the trait displayCornerRadius, which everything that cuts a window reads: the screen's traits are the only thing that
+ *    asks _traitCollectionDisplayCornerRadius;
+ *  - the shape of the screen that sheets and bars put their own corners in the middle of
+ *    (_updateCornerProviderWithTraitCollection:), which asks _displayCornerRadius while it runs, on the same thread.
+ * In every program with a screen of UIKit's; b2l_sb_corner=0 turns both parts off.
+ */
+typedef double (*screen_radius_fn)(id self, SEL cmd);
+typedef void (*screen_shape_fn)(id self, SEL cmd, id traits);
+static screen_radius_fn screen_trait_original, screen_radius_original;
+static screen_shape_fn screen_shape_original;
+static pthread_t screen_shaping;                /* the thread that makes the screen's shape, NULL: none */
+
+static double
+screen_trait_radius(id self, SEL cmd)
+{
+	return corner_within(screen_trait_original(self, cmd), corner_of_the_glass());
+}
+
+static double
+screen_radius(id self, SEL cmd)
+{
+	const double radius = screen_radius_original(self, cmd);
+	const pthread_t shaping = __atomic_load_n(&screen_shaping, __ATOMIC_RELAXED);
+
+	return shaping != NULL && pthread_equal(shaping, pthread_self()) ? corner_within(radius, corner_of_the_glass()) : radius;
+}
+
+static void
+screen_shape(id self, SEL cmd, id traits)
+{
+	pthread_t none = NULL;
+	const bool ours = __atomic_compare_exchange_n(&screen_shaping, &none, pthread_self(), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+
+	screen_shape_original(self, cmd, traits);
+	if (ours) {
+		__atomic_store_n(&screen_shaping, (pthread_t)NULL, __ATOMIC_RELAXED);
+	}
+}
+
+/* The method of UIScreen with this name, when its arguments are the ones known. */
+static Method
+screen_method(Class c, const char *name, const char *types)
+{
+	Method m = class_getInstanceMethod(c, sel_registerName(name));
+	const char *has = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+	return has != NULL && strcmp(has, types) == 0 ? m : NULL;
+}
+
+static void
+screen_install(const char *args)
+{
+	Class c = objc_lookUpClass("UIScreen");
+
+	if (c == Nil || boot_number(args, "b2l_sb_corner", 1) != 1) {
+		return;
+	}
+	Method trait = screen_method(c, "_traitCollectionDisplayCornerRadius", "d16@0:8");
+	Method radius = screen_method(c, "_displayCornerRadius", "d16@0:8");
+	Method shape = screen_method(c, "_updateCornerProviderWithTraitCollection:", "v24@0:8@16");
+	const int known = (trait != NULL) + (radius != NULL && shape != NULL);
+
+	if (trait != NULL) {
+		screen_trait_original = (screen_radius_fn)method_getImplementation(trait);
+		method_setImplementation(trait, (IMP)screen_trait_radius);
+	}
+	if (radius != NULL && shape != NULL) {
+		screen_radius_original = (screen_radius_fn)method_getImplementation(radius);
+		screen_shape_original = (screen_shape_fn)method_getImplementation(shape);
+		method_setImplementation(radius, (IMP)screen_radius);
+		method_setImplementation(shape, (IMP)screen_shape);
+	}
+	if (strcmp(getprogname(), "SpringBoard") == 0) {        /* once in a boot, not once for every program */
+		console_line(known == 2 ? "B2L SB CORNER: the screen's own corners are the glass's, for what is cut with them\n" :
+		    known == 1 ? "B2L SB CORNER: one of the two ways to the screen's corners is not as known: that one stays Apple's\n" :
+		    "B2L SB CORNER: UIKit's screen is not as known: its corners stay as SpringBoard's table has them\n");
+	}
+}
+
 #include "b2l-picture.h"
 #include "b2l-camera-app.h"
 
@@ -673,6 +762,7 @@ b2l_kbd_start(void)
 		rate_install(args);
 		snapshot_install(args);
 		corner_install(args);
+		screen_install(args);
 		picture_install(args);
 		camera_app_install(args);
 #ifdef B2L_IPA_LIBRARY
