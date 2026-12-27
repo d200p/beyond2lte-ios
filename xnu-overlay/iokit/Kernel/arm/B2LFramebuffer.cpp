@@ -29,12 +29,14 @@
 #include "b2l_shrink.h"
 #include "b2l_early.h"
 #include "b2l_told.h"
+#include "b2l_always_on.h"
 #include <sys/errno.h>
 extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* S10 port: B2LMali draws the scaled frame onto the panel (see runCopy). */
-extern "C" void b2l_mif_for_display(int on);
+extern "C" void b2l_mif_for_display(int on);           /* 2: up, without waking the larger processors */
+extern "C" void b2l_home_screen_display(int off);     /* bsd/dev/b2l_home_screen.c */
 extern "C" void b2l_shub_screen(int on);                /* bsd/dev/b2l_shub.c: the sensors slower, or off, in the dark */
 extern "C" int b2l_mali_present_scaled(uint32_t source_id, uint32_t panel_id, uint32_t width, uint32_t height,
     uint64_t *gpu_ns);
@@ -269,8 +271,20 @@ public:
 	void readPps(void);
 	bool dsimPacket(uint8_t type, const uint8_t *data, uint32_t length);
 	bool dcsWrite(const uint8_t *data, uint32_t length);
-	unsigned panelOn(void);
+	unsigned panelOn(bool lit);
+	unsigned panelLit(void);
 	unsigned panelOff(void);
+	/* Round 167: the time on a display that is off (B2LAlwaysOn.h). fPanelLock. */
+	bool          fAonShown;
+	uint32_t      fAonTop, fAonRows, fAonFailures, fAonTimes, fAonPictures;
+	struct b2l_aon_light fAonLight;         /* fBrightLock */
+	unsigned alwaysOnEnter(unsigned level);
+	unsigned alwaysOnLeave(void);
+	void alwaysOnDraw(const uint8_t *grey, uint32_t rows, uint32_t top);
+	void alwaysOnSend(void);
+	bool alwaysOnShow(const uint8_t *grey, uint32_t rows, uint32_t top, unsigned level);
+	void alwaysOnDark(void);
+	bool alwaysOnWake(void);
 	/* Round 115: the brightness slider (B2LBacklight.h). fPanelLock: one user of
 	 * the command path at a time, the display's on and off or a fade's step;
 	 * taken before fLock. fAorWanted: the level to send again after a wake, 0
@@ -1349,6 +1363,27 @@ b2l_fb_display_power(int on)
 	if (fb == NULL || fb->fBlankCall == NULL) return;
 	__atomic_store_n(&fb->fBlankWanted, on ? 0 : 1, __ATOMIC_RELEASE);
 	thread_call_enter(fb->fBlankCall);
+	b2l_home_screen_display(!on);
+}
+
+extern "C" uint32_t
+b2l_fb_panel_rows(void)
+{
+	return gB2LCLCD != NULL ? gB2LCLCD->fOutHeight : 0;
+}
+
+/* The time for a display that is off, or none (rows 0), from the library in SpringBoard. */
+extern "C" bool
+b2l_fb_always_on(const uint8_t *grey, uint32_t rows, uint32_t top)
+{
+	AppleCLCD *fb = gB2LCLCD;
+	bool shown;
+
+	if (fb == NULL || fb->fPanelLock == NULL) return false;
+	IOLockLock(fb->fPanelLock);
+	shown = fb->alwaysOnShow(grey, rows, top, b2l_aon_level(fb->fAonLight.nits));
+	IOLockUnlock(fb->fPanelLock);
+	return shown;
 }
 
 /* 2026-11-16: the panel off now, from the power-off path (B2LPower.cpp), which
@@ -1360,7 +1395,7 @@ b2l_fb_panel_off_now(void)
 	AppleCLCD *fb = gB2LCLCD;
 	/* Already off (a low-battery shutdown in standby): the DSI link may be
 	 * idle, so nothing is written to it. */
-	if (__atomic_exchange_n(&gB2LDisplayOff, 1, __ATOMIC_ACQ_REL) || fb == NULL) return 0;
+	if ((__atomic_exchange_n(&gB2LDisplayOff, 1, __ATOMIC_ACQ_REL) && (fb == NULL || !fb->fAonShown)) || fb == NULL) return 0;
 	__atomic_store_n(&fb->fBlankWanted, 1, __ATOMIC_RELEASE);
 	return fb->panelOff();
 }
@@ -1542,8 +1577,9 @@ AppleCLCD::readPps(void)
 	    fPpsFromDecon ? "DECON's" : "Samsung's");
 }
 
+#define B2L_PANEL_ON_PACKETS 25u
 unsigned
-AppleCLCD::panelOn(void)
+AppleCLCD::panelOn(bool lit)
 {
 	unsigned sent = 0;
 	sent += B2L_DCS(kPanelKey1On);
@@ -1569,10 +1605,17 @@ AppleCLCD::panelOn(void)
 	sent += B2L_DCS(kPanelKey3Off);
 	sent += B2L_DCS(kPanelTspHsync);
 	sent += B2L_DCS(kPanelKey2Off);
+	return sent + (lit ? panelLit() : 0);           /* 25 when all went out, 22 without the last step */
+}
+
+unsigned
+AppleCLCD::panelLit(void)
+{
+	unsigned sent = 0;
 	sent += B2L_DCS(kPanelKey1On);
 	sent += B2L_DCS(kPanelDisplayOn);
 	sent += B2L_DCS(kPanelKey1Off);
-	return sent;            /* 24 when all went out */
+	return sent;
 }
 
 /* Display off, then sleep in, each inside the level-1 key. */
@@ -1588,6 +1631,8 @@ AppleCLCD::panelOff(void)
 	sent += B2L_DCS(kPanelKey1Off);
 	return sent;            /* 6 */
 }
+
+#include "B2LAlwaysOn.h"
 
 uint32_t
 AppleCLCD::watchRead(unsigned i)
@@ -1809,13 +1854,16 @@ AppleCLCD::applyBlank(void)
 	 * gets sleep out + display on, still held, and only then frames resume. */
 	bool sleepPanel = off && fPanelSleep && !fPanelAsleep;
 	auto light = [this]() {
-		if (!fPanelAsleep) return;
-		bool done = false;
-		if (fPanelInit) {
+		const bool awake = alwaysOnWake();              /* round 167 */
+		if (!fPanelAsleep && !awake) return;
+		bool done = awake;
+		if (awake) {
+			b2l_diag_record("B2L FB: the panel out of its low power mode (%u pictures of the time in all)\n", fAonPictures);
+		} else if (fPanelInit) {
 			unsigned sent = 0;
 			for (unsigned attempt = 0; attempt < 2 && !done; attempt++) {
-				sent = panelOn();
-				done = sent == 25;
+				sent = panelOn(true);
+				done = sent == B2L_PANEL_ON_PACKETS;
 				if (!done) IOSleep(20);
 			}
 			b2l_diag_record("B2L FB: panel power-on sequence, %u of 25 packets (self mask off)\n", sent);
@@ -2921,8 +2969,19 @@ b2l_fb_grab(unsigned by, uint8_t *out, uint32_t room)
 	}
 	IOLockLock(fb->fLock);
 	if (fb->fBlanked) {
+		const bool time = fb->fAonShown;        /* round 167: what the panel has then, nearest pixel, all of it grey */
 		IOLockUnlock(fb->fLock);
-		return ENXIO;
+		if (!time) {
+			return ENXIO;
+		}
+		for (uint32_t y = 0; y < h / by; y++) {
+			const volatile uint32_t *row = (const volatile uint32_t *)(fb->fPixels +
+			    (uintptr_t)((uint64_t)y * by * fb->fOutHeight / h) * fb->fRowBytes);
+			for (uint32_t x = 0; x < w / by; x++, out += 3) {
+				out[0] = out[1] = out[2] = (uint8_t)row[(uint64_t)x * by * fb->fOutWidth / w];
+			}
+		}
+		return 0;
 	}
 	B2LSurface *s = fb->fLastGpuFrame != 0 && fb->fLastGpuFrame == fb->fGpuFrames ? fb->fLastSource : NULL;
 	const uint8_t *shadow = s == NULL && fb->fShadowValid ? fb->fShadow : NULL;

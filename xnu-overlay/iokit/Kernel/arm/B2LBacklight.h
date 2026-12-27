@@ -163,6 +163,9 @@ AppleCLCD::brightnessAsk(uint32_t nits16, bool live)
 	IOLockLock(fBrightLock);
 	if (live || !fBrightLive) {
 		fBrightNits = nits16;
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		b2l_aon_lit(&fAonLight, nits16 >> 16, ns / NSEC_PER_USEC);
 		fBrightLive = fBrightLive || live;
 		fBrightAsked++;
 		IOLockWakeup(fBrightLock, &fBrightAsked, false);

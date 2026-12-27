@@ -7,7 +7,7 @@
  * on the cover sheet's; it takes no touch away from anybody (nothing is cancelled, nothing held back, others may recognize at
  * the same time). Not for a touch that lands on something: an icon, a widget, a notification, a button, the search, an open
  * folder; and not while the icons are being arranged. What it does is the side button: SpringBoard asks the kernel to press it
- * (kern.b2l_side_key, bsd/dev/b2l_usb_gadget.c, where nobody else is heard), so that everything that follows is iOS's own.
+ * (kern.b2l_side_key, bsd/dev/b2l_home_screen.c, where nobody else is heard), so that everything that follows is iOS's own.
  *
  * b2l_tap_sleep=0 in the boot arguments leaves it out.
  */

@@ -133,7 +133,7 @@ for which, old, new in BROKEN:
 assert "s->touchPower(begin,dark,!b2l_tt_mine(&s->tap,tapWake!=0));" in DRIVER and "may&&gB2LTouchRestAsked!=0" in DRIVER
 assert "python3 tests/test_touch_tap.py" in (ROOT / "scripts/ci/host-tests.sh").read_text(encoding="utf-8")
 # and SpringBoard alone has the side button pressed
-GADGET = (ROOT / "xnu-overlay/bsd/dev/b2l_usb_gadget.c").read_text(encoding="utf-8")
+GADGET = (ROOT / "xnu-overlay/bsd/dev/b2l_home_screen.c").read_text(encoding="utf-8")
 part = GADGET[GADGET.index("\nsysctl_side_key SYSCTL"):GADGET.index("SYSCTL_PROC(_kern, OID_AUTO, b2l_side_key")]
-assert part.index('"SpringBoard"') < part.index("return EPERM;") < part.index("SYSCTL_IN(") < part.index("b2l_touch_side_key();")
+assert '"SpringBoard"' in GADGET and part.index('from_springboard()') < part.index("return EPERM;") < part.index("SYSCTL_IN(") < part.index("b2l_touch_side_key();")
 print(r.stdout.strip())

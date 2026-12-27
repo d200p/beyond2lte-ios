@@ -1,0 +1,199 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/*
+ * Round 167: what our library in SpringBoard asks the kernel for, and nobody else may.
+ *
+ * kern.b2l_side_key, written 1: the side button is pressed once (userspace/b2l-two-taps.h: two taps on an empty place turn the
+ * display off).
+ *
+ * kern.b2l_always_on: the time on a display that is off (iokit/Kernel/arm/b2l_always_on.h). A read waits until a picture is
+ * wanted, half a second after the display went off and then once a minute, and says its number, its width and by how much it
+ * stands aside this time; a write brings the picture. The wait sleeps for a whole minute, or for as long as the display is on:
+ * it costs nothing. b2l_always_on=0 in the boot arguments: nothing is ever asked for.
+ */
+#if defined(ARM64_BOARD_CONFIG_B2L)
+#include <kern/clock.h>
+#include <kern/kalloc.h>
+#include <kern/locks.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/errno.h>
+#include <sys/param.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+#include <arm64/b2l_diag.h>
+#include "../../iokit/Kernel/arm/b2l_always_on.h"
+
+extern void b2l_touch_side_key(void);           /* iokit/Kernel/arm/B2LInput.cpp */
+extern bool b2l_fb_always_on(const uint8_t *grey, uint32_t rows, uint32_t top);         /* B2LFramebuffer.cpp */
+extern uint32_t b2l_fb_panel_rows(void);
+void b2l_home_screen_display(int off);          /* from there, at every change */
+
+static LCK_GRP_DECLARE(home_group, "b2l_home_screen");
+static LCK_MTX_DECLARE(home_lock, &home_group);
+static struct b2l_always_on home;
+static uint32_t home_answered, home_refused;    /* pictures brought; "not now" */
+
+static bool
+from_springboard(void)
+{
+	char who[33] = "";
+
+	proc_selfname(who, sizeof(who));
+	return strncmp(who, "SpringBoard", sizeof("SpringBoard")) == 0 && proc_selfppid() == 1;
+}
+
+static int
+sysctl_side_key SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int press = 0;
+	int error;
+
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, &press, sizeof(press));
+	}
+	if (!from_springboard()) {
+		return EPERM;
+	}
+	error = SYSCTL_IN(req, &press, sizeof(press));
+	if (error != 0) {
+		return error;
+	}
+	if (press != 1) {
+		return EINVAL;
+	}
+	b2l_touch_side_key();
+	return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, b2l_side_key, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_side_key, "I",
+    "SpringBoard's side button");
+
+static uint64_t
+now_us(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_USEC;
+}
+
+void
+b2l_home_screen_display(int off)
+{
+	lck_mtx_lock(&home_lock);
+	b2l_aon_screen(&home, off != 0, now_us());
+	wakeup(&home);
+	lck_mtx_unlock(&home_lock);
+}
+
+/* The next question, waited for. 0, or why the wait ended (never EAGAIN: sysctl would come again by itself). */
+static int
+always_on_ask(struct b2l_aon_ask *ask)
+{
+	int error = 0;
+
+	memset(ask, 0, sizeof(*ask));
+	ask->width = B2L_AON_WIDTH;
+	lck_mtx_lock(&home_lock);
+	for (;;) {
+		clock_sec_t s;
+		clock_usec_t us;
+		uint64_t wait = 0;
+
+		clock_get_calendar_microtime(&s, &us);
+		if (b2l_aon_wants(&home, now_us(), (uint64_t)s * USEC_PER_SEC + us, &wait)) {
+			ask->number = home.number;
+			b2l_aon_moves(home.minute, &ask->move_x, &ask->move_y);
+			break;
+		}
+		struct timespec ts = { .tv_sec = (long)(wait / USEC_PER_SEC), .tv_nsec = (long)(wait % USEC_PER_SEC * NSEC_PER_USEC) };
+		error = msleep(&home, &home_lock, PZERO | PCATCH, "b2l_time", wait != 0 ? &ts : NULL);
+		if (error != 0 && error != EWOULDBLOCK) {
+			break;
+		}
+		error = 0;
+	}
+	lck_mtx_unlock(&home_lock);
+	return error == EWOULDBLOCK ? 0 : error;
+}
+
+static int
+always_on_answer(struct sysctl_req *req)
+{
+	struct b2l_aon_answer w = {};
+	uint8_t *grey = NULL;
+	const size_t bytes = req->newlen;
+	size_t size = 0;
+	int error = bytes < sizeof(w) ? EINVAL : SYSCTL_IN(req, &w, sizeof(w));
+
+	if (error != 0) {
+		return error;
+	}
+	if (!b2l_aon_answer_is_well(&w, bytes, b2l_fb_panel_rows())) {
+		return EINVAL;
+	}
+	if (w.rows != 0) {
+		size = (size_t)w.rows * w.width;
+		grey = kalloc_data(size, Z_WAITOK);
+		if (grey == NULL) {
+			return ENOMEM;
+		}
+		error = SYSCTL_IN(req, grey, size);
+	}
+	if (error == 0) {
+		lck_mtx_lock(&home_lock);
+		const bool stale = !home.dark || w.number != home.number;
+		lck_mtx_unlock(&home_lock);
+		if (stale) {
+			error = ESTALE;
+		} else {
+			(void)b2l_fb_always_on(grey, w.rows, w.top);    /* (looks for itself whether the display is still off) */
+			const uint32_t n = w.rows != 0 ? ++home_answered : ++home_refused;
+			if (n <= 2) {
+				b2l_diag_record("B2L ALWAYS ON: SpringBoard %s for question %u (%u rows from %u)\n",
+				    w.rows != 0 ? "brought the time" : "wants a dark display", w.number, w.rows, w.top);
+			}
+		}
+	}
+	if (grey != NULL) {
+		kfree_data(grey, size);
+	}
+	return error;
+}
+
+static int
+sysctl_always_on SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static int wanted = -1;
+
+	if (wanted < 0) {
+		int on = 1;
+		PE_parse_boot_argn("b2l_always_on", &on, sizeof(on));
+		wanted = on != 0;
+	}
+	if (!wanted) {
+		return ENOTSUP;
+	}
+	if (!from_springboard()) {
+		return EPERM;
+	}
+	if (req->newptr != USER_ADDR_NULL) {
+		return always_on_answer(req);
+	}
+	struct b2l_aon_ask ask;
+	if (req->oldptr == USER_ADDR_NULL || req->oldlen < sizeof(ask)) {
+		return EINVAL;          /* (a question for the size alone does not wait) */
+	}
+	const int error = always_on_ask(&ask);
+	return error != 0 ? error : SYSCTL_OUT(req, &ask, sizeof(ask));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, b2l_always_on, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_always_on, "S",
+    "the time on a display that is off");
+#endif /* ARM64_BOARD_CONFIG_B2L */

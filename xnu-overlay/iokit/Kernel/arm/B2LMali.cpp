@@ -485,7 +485,7 @@ class B2LMali : public IOService {
 	volatile bool busLow;           /* round 149: the interconnect may go to its lower rate */
 	bool restClock(unsigned which, bool full);
 public:
-	void displayMemory(bool on);
+	void displayMemory(bool on, bool cores);
 	void busRests();
 	bool blockTrial();
 	void pmicPowerOffPrepare();
@@ -4001,7 +4001,7 @@ b2l_bus_rests(void)
  * the MIF FVMAP table boot 32 logged (421..2093).
  */
 void
-B2LMali::displayMemory(bool on)
+B2LMali::displayMemory(bool on, bool cores)
 {
 	int mif = B2L_MIF_KHZ;
 	PE_parse_boot_argn("b2l_mif_khz", &mif, sizeof(mif));
@@ -4022,7 +4022,7 @@ B2LMali::displayMemory(bool on)
 	if (runtimeLock == NULL) {
 		return;         /* before start() finished: ACPM is not up either */
 	}
-	if (on) {
+	if (on && cores) {
 		b2l_cores_want(false);          /* round 149: they are back by the time the panel is on */
 	}
 	lockRuntime();
@@ -4121,7 +4121,7 @@ b2l_mif_for_display(int on)
 {
 	B2LMali *mali = gB2LMaliPresent;
 	if (mali != NULL) {
-		mali->displayMemory(on != 0);
+		mali->displayMemory(on != 0, on != 2);
 	}
 }
 

@@ -469,7 +469,6 @@ static struct { bool active; uint32_t rsc; uint32_t len; } pep[NPEPS];
 #define REMOTE_REFUSED_MS       2000u   /* no key is looked at for so long after a wrong one */
 extern void b2l_hid_touch_shown(int down, int x, int y);        /* hid/B2LHID.cpp */
 extern void b2l_hid_key(int key, int down);
-extern void b2l_touch_side_key(void);          /* B2LInput.cpp */
 extern int b2l_fb_display_is_off(void);         /* B2LFramebuffer.cpp */
 extern void b2l_fb_answer_finger(int down);
 extern void b2l_fb_shown_size(uint32_t *width, uint32_t *height);
@@ -1234,39 +1233,6 @@ remote_shot_drop(void)
 	remote.pixels = NULL;
 	remote.shot = (struct b2l_remote_shot){ .at = 0 };
 }
-
-/*
- * kern.b2l_side_key: SpringBoard, and nobody else, has the side button pressed once (userspace/b2l-two-taps.h: two taps on an
- * empty place turn the display off). Nothing is said to whoever reads it.
- */
-static int
-sysctl_side_key SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-	char who[33] = "";
-	int press = 0;
-	int error;
-
-	if (req->newptr == USER_ADDR_NULL) {
-		return SYSCTL_OUT(req, &press, sizeof(press));
-	}
-	proc_selfname(who, sizeof(who));
-	if (strncmp(who, "SpringBoard", sizeof("SpringBoard")) != 0 || proc_selfppid() != 1) {
-		return EPERM;
-	}
-	error = SYSCTL_IN(req, &press, sizeof(press));
-	if (error != 0) {
-		return error;
-	}
-	if (press != 1) {
-		return EINVAL;
-	}
-	b2l_touch_side_key();
-	return 0;
-}
-
-SYSCTL_PROC(_kern, OID_AUTO, b2l_side_key, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_side_key, "I",
-    "SpringBoard's side button");
 
 static void
 remote_release(void)

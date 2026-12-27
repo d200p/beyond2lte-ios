@@ -181,8 +181,47 @@ int main(void) {
 	return 0;
 }
 '''
+# The time on a display that is off (round 167): the library's own drawing, with the Mac's CoreText.
+CLOCK = r'''
+#include "b2l-kbd.c"
+int main(void)
+{
+	enum { W = 1440 };
+	static uint8_t picture[W * AON_ROWS], moved[W * AON_ROWS];
+	struct aon_ask ask = { 1, W, 0, 0 };
+	int first[2] = { AON_ROWS, AON_ROWS }, last[2] = { -1, -1 }, left = W, right = -1, brightest = 0;
+
+	if (!aon_find() || !aon_draw(picture, &ask)) return 2;
+	for (int y = 0; y < AON_ROWS; y++) for (int x = 0; x < W; x++) if (picture[y * W + x] > 60) {
+		const int line = y >= 125;      /* the date above, the time below */
+		if (y < first[line]) first[line] = y;
+		if (y > last[line]) last[line] = y;
+		if (x < left) left = x;
+		if (x > right) right = x;
+		if (picture[y * W + x] > brightest) brightest = picture[y * W + x];
+	}
+	printf("date %d..%d, time %d..%d, columns %d..%d, brightest %d\n", first[0], last[0], first[1], last[1], left, right, brightest);
+	if (first[0] < 5 || last[0] - first[0] < 40 || last[0] > 122 || first[1] < 126 || last[1] - first[1] < 180 || last[1] > AON_ROWS - 40) return 3;
+	if (left < 60 || right > W - 60 || left + right < W - 60 || left + right > W + 60 || brightest < 180 || brightest > 235) return 4;
+	ask.move_x = 24;
+	if (!aon_draw(moved, &ask)) return 5;
+	for (int y = 0; y < AON_ROWS; y++) if (memcmp(picture + y * W, moved + y * W + 24, W - 24) != 0) return 6;
+	puts("clock ok");
+	return 0;
+}
+'''
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
+    (tmp / 'clock.c').write_text(CLOCK)
+    subprocess.run(['clang', '-O2', '-Wall', '-fblocks', '-I', str(ROOT / 'userspace'), '-framework', 'CoreFoundation', '-framework', 'CoreText',
+                    '-framework', 'CoreGraphics', '-lobjc', '-DB2L_KBD_BOOT_ARGS="b2l_kbd=1"', str(tmp / 'clock.c'), '-o', str(tmp / 'clock')], check=True)
+    # (the minute may change between its two pictures: once more, then)
+    for _ in range(2):
+        seen = subprocess.run([str(tmp / 'clock')], capture_output=True, text=True, timeout=60)
+        if seen.returncode != 6:
+            break
+    assert seen.returncode == 0 and seen.stdout.strip().endswith('clock ok'), f'clock: {seen.returncode} {seen.stdout} {seen.stderr[-600:]}'
+    print(seen.stdout.strip())
     library = tmp / 'b2l-kbd.dylib'
     warn = ['-O2', '-Wall', '-Wextra', '-Werror']
     subprocess.run(['clang', *warn, '-dynamiclib', '-fblocks', '-framework', 'CoreFoundation', '-lobjc',
