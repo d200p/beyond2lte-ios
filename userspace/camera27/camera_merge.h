@@ -104,6 +104,7 @@ struct merge_level {
 struct merge_place {
 	int16_t x, y;                   /* cells */
 };
+struct merge_lean;
 struct merge_frame {
 	const struct hakios_camera_frame *f;
 	const uint8_t *raw;
@@ -111,11 +112,15 @@ struct merge_frame {
 	struct still_grain grain;       /* its sites' noise */
 	struct merge_level level[MERGE_LEVELS];
 	struct merge_place *place;      /* where the first's tiles of the finest level are on it; after them, the level's above */
+	struct merge_lean *lean;        /* ... and to a part of a cell, as each tile sees it; and in the end, in sites */
+	float *moved;
 	uint64_t steps[MERGE_BANDS];    /* from each cell to the next, all together: */
 	uint32_t sharp;
 };
+struct merge_way;
 struct merge {
 	struct merge_frame frame[ISP_MERGE_MOST + 1];   /* the darker one after the others */
+	const struct merge_way *way;    /* of each but the first, the whole picture's */
 	bool dark;
 	unsigned frames, levels;
 	uint8_t *taken;                 /* which rows somebody has: photo_take() */
@@ -404,6 +409,285 @@ merge_one_over(merge_line a)
 	return 1 / a;
 #endif
 }
+
+/* ---- to a part of a site (round 170) ------------------------------------------------------------------------ */
+
+/*
+ * merge_find() lays whole cells over each other, and that is enough to take noise off. For camera_super.h it has to be known where a site of
+ * another frame is on the first one to a tenth of a site: the way of Lucas and Kanade (1981), from the place that is known already. How a tile's
+ * cells change from one to the next says by how much it is off when the two are not alike; three times, each from where the last one led.
+ */
+struct merge_lean {
+	float xx, xy, yy;               /* the slopes' squares, all of the tile's: how surely it is known, and in which direction */
+	float x, y;                     /* cells */
+};
+
+typedef uint16_t merge_cells __attribute__((ext_vector_type(8)));
+
+static inline merge_line
+merge_level_at(const uint16_t *from)
+{
+	merge_cells v;
+
+	memcpy(&v, from, sizeof(v));
+	return __builtin_convertvector(v, merge_line);
+}
+
+/* between the second and the third of four, `t' of the way: Catmull and Rom's cubic */
+static inline void
+merge_cubic(float t, float w[4])
+{
+	w[0] = ((-0.5f * t + 1) * t - 0.5f) * t;
+	w[1] = (1.5f * t - 2.5f) * t * t + 1;
+	w[2] = ((-1.5f * t + 2) * t + 0.5f) * t;
+	w[3] = (0.5f * t - 0.5f) * t * t;
+}
+
+/*
+ * How the whole picture lies on another frame: moved, and a little turned or slanted with every tile further on. By least squares, those that are far
+ * from what the others say counting less each time: who walks through has his own way, and of stripes one looks like the next.
+ */
+struct merge_way {
+	float x[3], y[3];               /* cells: in the first tile, and more for each tile across, and down */
+};
+
+static inline void
+merge_way_at(const struct merge_way *g, int i, int j, float to[2])
+{
+	to[0] = g->x[0] + g->x[1] * (float)i + g->x[2] * (float)j;
+	to[1] = g->y[0] + g->y[1] * (float)i + g->y[2] * (float)j;
+}
+
+static struct merge_way
+merge_way(const struct merge *m, const struct merge_frame *a)
+{
+	const int w = m->tiles_w, h = m->tiles_h;
+	const float calm = 512 * m->sigma * m->sigma;
+	struct merge_way g = { { 0 }, { 0 } };
+	uint32_t across[129] = { 0 }, down[129] = { 0 }, all = 0;
+
+	/* to begin with, the place in the middle of all */
+	for (int i = 0; i < w * h; i++) {
+		const struct merge_place p = a->place[i];
+
+		across[p.x < -64 ? 0 : p.x > 64 ? 128 : p.x + 64]++;
+		down[p.y < -64 ? 0 : p.y > 64 ? 128 : p.y + 64]++;
+	}
+	for (int i = 0; i < 129 && all < (uint32_t)(w * h) / 2; g.x[0] = (float)(i++ - 64)) {
+		all += across[i];
+	}
+	all = 0;
+	for (int i = 0; i < 129 && all < (uint32_t)(w * h) / 2; g.y[0] = (float)(i++ - 64)) {
+		all += down[i];
+	}
+	for (int round = 0; round < 6; round++) {
+		double n[6] = { 1e-3, 0, 0, 1e-1, 0, 1e-1 }, u[3] = { 0 }, v[3] = { 0 };         /* 1, i, j, ii, ij, jj; (a turn that nothing speaks for is none) */
+		const float room = round < 3 ? 0.25f : 1.5f;
+
+		for (int j = 0; j < h; j++) {
+			for (int i = 0; i < w; i++) {
+				const struct merge_lean *t = &a->lean[j * w + i];
+				const float slopes = t->xx < t->yy ? t->xx : t->yy;     /* (known in both directions) */
+				float is[2];
+
+				if (slopes < calm) {
+					continue;
+				}
+				merge_way_at(&g, i, j, is);
+				const float dx = t->x - is[0], dy = t->y - is[1], far = (dx * dx + dy * dy) * room, k = 1 / ((1 + far) * (1 + far));
+				const double at[3] = { 1, i, j };
+
+				n[0] += k;
+				n[1] += k * at[1];
+				n[2] += k * at[2];
+				n[3] += k * at[1] * at[1];
+				n[4] += k * at[1] * at[2];
+				n[5] += k * at[2] * at[2];
+				for (int q = 0; q < 3; q++) {
+					u[q] += k * at[q] * dx;
+					v[q] += k * at[q] * dy;
+				}
+			}
+		}
+		/* three by three, by its own cofactors */
+		const double c0 = n[3] * n[5] - n[4] * n[4], c1 = n[2] * n[4] - n[1] * n[5], c2 = n[1] * n[4] - n[2] * n[3];
+		const double c3 = n[0] * n[5] - n[2] * n[2], c4 = n[1] * n[2] - n[0] * n[4], c5 = n[0] * n[3] - n[1] * n[1];
+		const double whole = n[0] * c0 + n[1] * c1 + n[2] * c2;
+
+		if (n[0] < 6 || whole <= 0) {
+			break;
+		}
+		const double inverse[3][3] = { { c0, c1, c2 }, { c1, c3, c4 }, { c2, c4, c5 } };
+
+		for (int q = 0; q < 3; q++) {
+			g.x[q] += (float)((inverse[q][0] * u[0] + inverse[q][1] * u[1] + inverse[q][2] * u[2]) / whole);
+			g.y[q] += (float)((inverse[q][0] * v[0] + inverse[q][1] * v[1] + inverse[q][2] * v[2]) / whole);
+		}
+	}
+	return g;
+}
+
+static void
+merge_fine(void *context, size_t which)
+{
+	const struct merge *m = context;
+	const struct merge_frame *a = &m->frame[which / MERGE_BANDS + 1];
+	const int band = (int)(which % MERGE_BANDS);
+	const struct merge_level *first = &m->frame[0].level[0], *this = &a->level[0];
+	const float still = 32 * m->sigma * m->sigma;
+	const uint32_t doubt = (uint32_t)(0.25f * MERGE_SIDE * MERGE_SIDE * m->sigma);
+
+	for (int j = band * m->tiles_h / MERGE_BANDS; j < (band + 1) * m->tiles_h / MERGE_BANDS; j++) {
+		for (int i = 0; i < m->tiles_w; i++) {
+			const int x = i * MERGE_SIDE < first->w - MERGE_SIDE ? i * MERGE_SIDE : first->w - MERGE_SIDE;
+			const int y = j * MERGE_SIDE < first->h - MERGE_SIDE ? j * MERGE_SIDE : first->h - MERGE_SIDE;
+			struct merge_place p = a->place[j * m->tiles_w + i];
+			struct merge_lean *o = &a->lean[j * m->tiles_w + i];
+			merge_line is[16][2], sx[16][2], sy[16][2], xx = { 0 }, xy = { 0 }, yy = { 0 };
+			float dx = 0, dy = 0;
+			bool good = true;
+
+			if (m->way != NULL) {
+				/* the second time: of a tile that lies elsewhere than the picture, is it as much like what is where the picture lies? */
+				float to[2];
+
+				merge_way_at(&m->way[which / MERGE_BANDS], i, j, to);
+				const float ox = o->x - to[0], oy = o->y - to[1];
+				const struct merge_place g = { (int16_t)((int)(to[0] + 1024.5f) - 1024), (int16_t)((int)(to[1] + 1024.5f) - 1024) };
+
+				if (ox * ox + oy * oy < 0.25f) {
+					continue;
+				}
+				const uint32_t is_ = merge_apart(first, x, y, this, x + p.x, y + p.y), as = merge_apart(first, x, y, this, x + g.x, y + g.y);
+
+				if (as == UINT32_MAX || as > is_ + is_ / 2 + doubt) {
+					continue;
+				}
+				p = g;
+			}
+			*o = (struct merge_lean){ .x = p.x, .y = p.y };
+			/* (at the picture's rim there is nothing beside it to tell a slope by) */
+			if (x < 1 || y < 1 || x + MERGE_SIDE + 1 > first->w || y + MERGE_SIDE + 1 > first->h) {
+				continue;
+			}
+			for (int l = 0; l < MERGE_SIDE; l++) {
+				const uint16_t *restrict at = first->p + (size_t)(y + l) * first->w + x;
+
+				for (int k = 0; k < 2; k++) {
+					const uint16_t *restrict q = at + 8 * k;
+
+					is[l][k] = merge_level_at(q);
+					sx[l][k] = 0.5f * (merge_level_at(q + 1) - merge_level_at(q - 1));
+					sy[l][k] = 0.5f * (merge_level_at(q + first->w) - merge_level_at(q - first->w));
+					xx += sx[l][k] * sx[l][k];
+					xy += sx[l][k] * sy[l][k];
+					yy += sy[l][k] * sy[l][k];
+				}
+			}
+			o->xx = merge_sum(xx);
+			o->xy = merge_sum(xy);
+			o->yy = merge_sum(yy);
+
+			/* (of a bare wall nothing can be learnt) */
+			if (o->xx + o->yy < 16 * still) {
+				continue;
+			}
+
+			const float a_ = o->xx + still, d_ = o->yy + still, over = 1 / (a_ * d_ - o->xy * o->xy);
+
+			for (int round = 0; round < 3 && good; round++) {
+				const int wx = (int)(dx + 8) - 8, wy = (int)(dy + 8) - 8, bx = x + p.x + wx - 1, by = y + p.y + wy - 1;
+				float across[4], down[4];
+				merge_line ex = { 0 }, ey = { 0 }, line[MERGE_SIDE + 3][2];
+
+				if (bx < 0 || by < 0 || bx + MERGE_SIDE + 3 > this->w || by + MERGE_SIDE + 3 > this->h) {
+					good = false;
+					break;
+				}
+				merge_cubic(dx - (float)wx, across);
+				merge_cubic(dy - (float)wy, down);
+				for (int l = 0; l < MERGE_SIDE + 3; l++) {
+					const uint16_t *restrict q = this->p + (size_t)(by + l) * this->w + bx;
+
+					for (int k = 0; k < 2; k++) {
+						const uint16_t *restrict n = q + 8 * k;
+
+						line[l][k] = across[0] * merge_level_at(n) + across[1] * merge_level_at(n + 1) + across[2] * merge_level_at(n + 2) +
+						    across[3] * merge_level_at(n + 3);
+					}
+				}
+				for (int l = 0; l < MERGE_SIDE; l++) {
+					for (int k = 0; k < 2; k++) {
+						const merge_line e = down[0] * line[l][k] + down[1] * line[l + 1][k] + down[2] * line[l + 2][k] + down[3] * line[l + 3][k] - is[l][k];
+
+						ex += e * sx[l][k];
+						ey += e * sy[l][k];
+					}
+				}
+				const float u = merge_sum(ex), v = merge_sum(ey);
+
+				const float right = (d_ * u - o->xy * v) * over, below = (a_ * v - o->xy * u) * over;
+
+				dx -= right;
+				dy -= below;
+				good = dx > -1.5f && dx < 1.5f && dy > -1.5f && dy < 1.5f;
+				if (right * right + below * below < 4e-4f) {
+					break;                  /* (a fiftieth of a cell) */
+				}
+			}
+			if (good) {
+				o->x += dx;
+				o->y += dy;
+			} else {
+				o->xx = o->xy = o->yy = 0;      /* (it says nothing: its neighbours do) */
+			}
+		}
+	}
+}
+
+/*
+ * A tile knows where it is along its slopes and not across them, and a bare wall not at all. So each asks its neighbours, by how surely
+ * they know, and a little the whole picture. Into sites.
+ */
+static void
+merge_settle(void *context, size_t which)
+{
+	const struct merge *m = context;
+	const struct merge_frame *a = &m->frame[which + 1];
+	const int w = m->tiles_w, h = m->tiles_h;
+	const float little = 512 * m->sigma * m->sigma;
+
+	for (int j = 0; j < h; j++) {
+		for (int i = 0; i < w; i++) {
+			const struct merge_lean *own = &a->lean[j * w + i];
+			const bool sure = own->xx + own->yy > 4 * little;
+			float xx = little, xy = 0, yy = little, x, y, to[2];
+
+			merge_way_at(&m->way[which], i, j, to);
+			x = little * to[0];
+			y = little * to[1];
+
+			for (int v = j > 0 ? j - 1 : 0; v <= j + 1 && v < h; v++) {
+				for (int u = i > 0 ? i - 1 : 0; u <= i + 1 && u < w; u++) {
+					const struct merge_lean *t = &a->lean[v * w + u];
+					const float fx = t->x - own->x, fy = t->y - own->y, part = t == own ? 1 : sure && fx * fx + fy * fy > 1 ? 0 : 0.2f;
+
+					xx += part * t->xx;
+					xy += part * t->xy;
+					yy += part * t->yy;
+					x += part * (t->xx * t->x + t->xy * t->y);
+					y += part * (t->xy * t->x + t->yy * t->y);
+				}
+			}
+			const float over = 2 / (xx * yy - xy * xy);
+
+			a->moved[2 * (j * w + i)] = (yy * x - xy * y) * over;
+			a->moved[2 * (j * w + i) + 1] = (xx * y - xy * x) * over;
+		}
+	}
+}
+
+/* ---- a tile ------------------------------------------------------------------------------------------------- */
 
 /* 16x16 sites from an even place on, sorted by where in the cell they are, above black */
 static void
@@ -1036,9 +1320,9 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 
 	const int out_w = ((int)n->width + MERGE_STEP - 1) / MERGE_STEP + 1, out_h = ((int)n->height + MERGE_STEP - 1) / MERGE_STEP + 1;
 
-	m.memory = malloc(count * (cells * sizeof(uint16_t) + 2 * tiles * sizeof(struct merge_place)));
+	m.memory = malloc(count * (cells * sizeof(uint16_t) + 2 * tiles * sizeof(struct merge_place) + tiles * sizeof(struct merge_lean)));
 	m.taken = calloc((size_t)out_h, 1);
-	m.out = malloc(sizeof(*m.out) + sizeof(float) * ((size_t)n->width * n->height + (size_t)out_w * out_h));
+	m.out = malloc(sizeof(*m.out) + sizeof(float) * ((size_t)n->width * n->height + (size_t)out_w * out_h + 2 * tiles * m.frames) + 3 * sizeof(uint32_t));
 	if (m.memory == NULL || m.out == NULL || m.taken == NULL) {
 		free(m.memory);
 		free(m.taken);
@@ -1051,9 +1335,12 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	m.out->less = m.out->mosaic + (size_t)n->width * n->height;
 	for (unsigned i = 0; i < count; i++) {
 		struct merge_frame *a = &m.frame[i];
-		struct merge_place *places = (struct merge_place *)(void *)m.memory;
+		struct merge_lean *leans = (struct merge_lean *)(void *)m.memory;
+		struct merge_place *places = (struct merge_place *)(void *)(leans + tiles * count);
 		uint16_t *p = (uint16_t *)(void *)(places + 2 * tiles * count) + cells * i;
 
+		a->lean = leans + tiles * i;
+		a->moved = m.out->less + (size_t)out_w * out_h + 2 * tiles * (i < m.frames ? i : 0);
 		a->place = places + 2 * tiles * i;
 		for (unsigned l = 0; l < m.levels; l++) {
 			a->level[l] = (struct merge_level){ (int)n->width / 2 >> l, (int)n->height / 2 >> l, p };
@@ -1095,6 +1382,16 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	m.sigma = 2 * __builtin_sqrtf(merge_noise((float)(level / (uint64_t)(top->w * top->h)) / 4 - n->black, m.frame[0].grain));
 	run(count - 1, &m, merge_lay);
 	run((size_t)(count - 1) * MERGE_BANDS, &m, merge_lay_finest);
+
+	struct merge_way way[ISP_MERGE_MOST];
+
+	run((size_t)(m.frames - 1) * MERGE_BANDS, &m, merge_fine);
+	for (unsigned i = 1; i < m.frames; i++) {
+		way[i - 1] = merge_way(&m, &m.frame[i]);
+	}
+	m.way = way;
+	run((size_t)(m.frames - 1) * MERGE_BANDS, &m, merge_fine);
+	run(m.frames - 1, &m, merge_settle);
 	m.grain = merge_measured(&m);
 	m.noise = merge_noise(100, m.grain) / merge_noise(100, m.frame[0].grain);
 	run(PHOTO_WORKERS, &m, merge_worker);
@@ -1109,6 +1406,14 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	m.out->per = m.grain.per;
 	m.out->reading = m.grain.reading;
 	m.out->frames = m.frames;
+	m.out->parts = m.frames;
+	m.out->tally = (uint32_t *)(void *)(m.out->less + (size_t)out_w * out_h + 2 * tiles * m.frames);
+	memset(m.out->tally, 0, 3 * sizeof(uint32_t));
+	m.out->parts_w = m.tiles_w;
+	m.out->parts_h = m.tiles_h;
+	for (unsigned i = 0; i < m.frames; i++) {
+		m.out->part[i] = (struct isp_part){ m.frame[i].f, m.frame[i].raw, m.frame[i].times, i == 0 ? NULL : m.frame[i].moved };
+	}
 	for (unsigned i = 1; i < m.frames; i++) {
 		const struct merge_place p = m.frame[i].place[(m.tiles_h / 2) * m.tiles_w + m.tiles_w / 2];
 		const int far = 2 * (p.x * p.x > p.y * p.y ? p.x < 0 ? -p.x : p.x : p.y < 0 ? -p.y : p.y);

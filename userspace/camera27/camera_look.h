@@ -31,6 +31,7 @@
 struct isp_look {
 	int     w, h;                   /* the grid's */
 	float   detail;                 /* what a place has over what is around it counts so much more (0: as it is) */
+	float   lights;                 /* 0 to 1: the curve has drawn the lights together, and their colours with them (look_lights()) */
 	float   blur;                   /* sites, a bell's half width; 0: sharp, or nobody knows */
 	float   *flat, *level;          /* at each point: what is around it is flat * the place's own + level, in stops */
 };

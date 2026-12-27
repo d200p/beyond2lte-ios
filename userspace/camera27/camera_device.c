@@ -1410,6 +1410,9 @@ picture_photograph(const struct made *m, struct isp *isp, uint8_t *const *frame,
 		const float range = isp_range(isp, merged);
 
 		isp->merged = merged;
+		if (scion_boot_arg_number("cam_super", 1) == 0) {
+			merged->parts = 0;
+		}
 		if (range > 1) {
 			isp_tone_range(isp, range);
 			say("the photograph's white is %.1f times the sensor's", range);
@@ -1428,6 +1431,12 @@ picture_photograph(const struct made *m, struct isp *isp, uint8_t *const *frame,
 		    m->format == PF_420V, run);
 		isp->look = NULL;
 		isp_look_free(look);
+		if (merged != NULL && merged->parts > 2) {
+			const uint32_t *t = merged->tally;
+
+			say("the frames' own sites in place of guesses in %u blocks of %u that have something in them; %u%% of what they had to say was not heard",
+			    t[1], t[0], t[0] != 0 ? (unsigned)(100ull * t[2] / ((uint64_t)t[0] * merged->parts)) : 0);
+		}
 	} else {
 		run(job.pieces, &job, render_piece);
 	}
@@ -2455,6 +2464,7 @@ worker(void *context)
 				    (double)(camera_now_us() - from) / 1000,
 				    p->whole.level, p->whole.apart * 100);
 				p->isp = isp;
+				p->isp.cct = isp_cct(&isp);
 				p->isp.tuning = NULL;           /* (this thread's, which another sensor's takes the place of) */
 				p->isp.digital *= p->whole.level > 1 ? p->whole.level : 1;
 				p->isp.zoom = still_zoom(isp.zoom, s->zoom);

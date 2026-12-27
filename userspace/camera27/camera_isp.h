@@ -104,6 +104,19 @@ struct isp_merged {
 	unsigned        frames;
 	float           times;          /* how many times the sensor's white it goes up to (1: no darker frame is in it) */
 	int             moved;          /* sites, the furthest of the picture's middle */
+	/*
+	 * The frames it is made of, the one it looks like first, as they are (until the photograph is made nobody may free their bytes), and
+	 * where each tile of 32 sites of the first is on them, to a part of a site: camera_super.h (parts 0: there is nothing for it).
+	 */
+	struct isp_part {
+		const struct hakios_camera_frame *f;
+		const uint8_t   *raw;
+		float           times;          /* what makes it as bright as the first */
+		const float     *moved;         /* across and down, for each tile (NULL: nowhere) */
+	} part[ISP_MERGE_MOST];
+	unsigned        parts;
+	int             parts_w, parts_h;       /* how many tiles */
+	uint32_t        *tally;         /* of blocks: with something in them; changed; and of frames that had no say in such a one */
 };
 
 struct isp_look;
@@ -123,6 +136,7 @@ struct isp {
 	float           detail;         /* how much of what only single pixels show the preview gets (isp_init(): 1.2; 0: none) */
 	/* the tone (isp_tone()): the curve, 0 to 255 with what is after the point; what it was made of; the darker places' own gain */
 	float           curve[4097], logs[1024];
+	float           cct;            /* of its white, once its tuning is not with it any more (a photograph's) */
 	struct isp_toned {
 		float           power;          /* the levels to this power: 1 none, 0.5 the most */
 		float           most;           /* and no level by more than this */

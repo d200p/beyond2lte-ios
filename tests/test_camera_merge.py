@@ -60,7 +60,7 @@ static struct isp_merged *merge_with(unsigned frames, const struct hakios_camera
 static struct isp_merged *merge_of(unsigned frames, unsigned *first) { return merge_with(frames, NULL, NULL, first); }
 /* the mean square error of brightness in a field without edges, and in the stripes, five sites wide */
 static void places(double e[2]) {
- static const int at[2][4] = { { 190, 90, 310, 240 }, { 20, 280, 210, 370 } }; static const double part[3] = { 0.299, 0.587, 0.114 };
+ static const int at[2][4] = { { 200, 90, 310, 240 }, { 20, 280, 210, 370 } }; static const double part[3] = { 0.299, 0.587, 0.114 };
  for (int k = 0; k < 2; k++) { int n = 0; e[k] = 0;
   for (int y = 2 * at[k][1]; y < 2 * at[k][3]; y++) for (int x = 2 * at[k][0]; x < 2 * at[k][2]; x++) { double c[3], l = 0; scene_at((x + 0.5) / 2 - 0.5, (y + 0.5) / 2 - 0.5, c);
    for (int i = 0; i < 3; i++) l += part[i] * isp.gamma[(int)(c[i] * LUT_WHITE + 0.5)]; l -= Y[y * (PW + 11) + x]; e[k] += l * l; n++; }
@@ -199,9 +199,12 @@ int main(void) {
   if (100 * what[0] > cases[k].field * where[0]) { printf("  A FIELD WITH MORE THAN %d%% OF ONE FRAME'S NOISE\n", cases[k].field); bad++; }
   /* nobody left a ghost: beside the post, where it was in the others and is not in this one */
   if (cases[k].walks) {
-   double worst = 0;
-   for (int y = 40; y < PH - 40; y++) { double d = 0; for (int x = 2 * (150 + 60); x < 2 * (150 + 180); x++) d += Y[y * (PW + 11) + x] - Y2[y * (PW + 11) + x]; d /= 240; if (d < 0) d = -d; worst = d > worst ? d : worst; }
-   printf("  where somebody was: a line's mean is off by %d hundredths of a step at most\n", (int)(100 * worst)); assert(worst < 4);
+   /* (above the bars; there, where each edge is made anew from what six frames saw, nearer to the scene than one frame is) */
+   double worst = 0, ours = 0, theirs = 0; static const double part[3] = { 0.299, 0.587, 0.114 };
+   for (int y = 40; y < PH - 40; y++) { double d = 0, e = 0; for (int x = 2 * (150 + 60); x < 2 * (150 + 180); x++) { double c[3], l = 0; d += Y[y * (PW + 11) + x] - Y2[y * (PW + 11) + x];
+     if (y >= 520) { scene_at((x + 0.5) / 2 - 0.5, (y + 0.5) / 2 - 0.5, c); for (int i = 0; i < 3; i++) l += part[i] * isp.gamma[(int)(c[i] * LUT_WHITE + 0.5)]; e += Y[y * (PW + 11) + x] - l; } }
+    d /= 240; e /= 240; if (y < 510) worst = d > worst ? d : -d > worst ? -d : worst; else if (y >= 520) { ours += e < 0 ? -e : e; theirs += e - d < 0 ? d - e : e - d; } }
+   printf("  where somebody was: a line's mean is off by %d hundredths of a step at most; across the bars by %d in all, one frame's by %d\n", (int)(100 * worst), (int)ours, (int)theirs); assert(worst < 1.2 && ours < theirs);
   }
   isp_merged_free(m);
   for (unsigned i = 0; i < 6; i++) free(raw[i]);
@@ -234,7 +237,7 @@ int main(void) {
  return 0;
 }
 """
-LIMITS = [(99, 100, 56), (106, 124, 20), (94, 100, 52), (91, 118, 29), (98, 128, 19), (95, 131, 18), (101, 102, 66), (91, 118, 29), (73, 121, 10)]
+LIMITS = [(76, 100, 52), (82, 124, 19), (72, 101, 46), (73, 116, 27), (79, 128, 18), (78, 136, 17), (101, 102, 28), (70, 103, 27), (57, 135, 10)]
 # what the measure above has to notice: the header broken on purpose
 BROKEN = [
     ("not laid over each other", "= (struct merge_place){ (int16_t)bx, (int16_t)by };", "= (struct merge_place){ 0, 0 };"),
@@ -279,7 +282,7 @@ if __name__ == "__main__":
             at = tmp / f"b{i}"
             at.mkdir()
             (at / "camera_merge.h").write_text(header.replace(old, new))
-            for name in ("camera_isp.c", "camera_isp.h", "camera_still.h"):
+            for name in ("camera_isp.c", "camera_isp.h", "camera_still.h", "camera_super.h"):
                 (at / name).write_text((CAMERA / name).read_text(encoding="utf-8"), encoding="utf-8")
             subprocess.run(["cc", *flags, "-I", str(at), "-I", str(CAMERA), str(tmp / "t.c"), "-o", str(at / "t")], check=True)
             return what, subprocess.run([str(at / "t")], capture_output=True).returncode

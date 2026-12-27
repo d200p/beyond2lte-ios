@@ -27,10 +27,11 @@ static double nothing(double x, double y) { (void)x; (void)y; return 0; }
 static double white(double x, double y) { (void)x; (void)y; return 3; }
 /* a ground with stones a fifth darker, under a sky twenty times as bright, and a hole nearly black */
 static double street(double x, double y) { if (y < 120) return 0.8; if (x > 40 && x < 90 && y > 300 && y < 350) return 0.0005; return ((int)(x / 12) + (int)(y / 12)) % 2 ? 0.04 : 0.032; }
+static bool blue; static const double of_sky[3] = { 0.48, 0.75, 1.06 };
 static void shoot(double (*of)(double, double), uint32_t gain) {
  int r, b; free(raw); cell_places(1, &r, &b); memset(&f, 0, sizeof f); memcpy(f.magic, HAKIOS_CAMERA_MAGIC, 8); f.header_bytes = sizeof f; f.width = W; f.height = H; f.stride = W / 4 * 5; f.format = 1; f.bayer = 1; f.black = 64;
  f.gain = gain * 32; f.gain_unity = 32; f.gain_max = 512; f.sensor = 1; f.exposure_lines = 1000; raw = calloc(1, (size_t)f.stride * H); light = of;
- for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const int s = (y & 1) * 2 + (x & 1), c = s == r ? 0 : s == b ? 2 : 1; double v = (of(x, y) + veil) / gains[c] * WHITE;
+ for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const int s = (y & 1) * 2 + (x & 1), c = s == r ? 0 : s == b ? 2 : 1; double v = (of(x, y) + veil) * (blue && y < 120 ? of_sky[c] : 1) / gains[c] * WHITE;
   const double n = v * gain / STILL_GRAINS + STILL_READ * STILL_READ * (0.5 + 0.5 * gain) * (0.5 + 0.5 * gain); int z = (int)(v + 64.5 + bell() / t_exp(-0.5 * t_log(n))); z = z < 0 ? 0 : z > 1023 ? 1023 : z;
   uint8_t *q = raw + (size_t)y * f.stride + x / 4 * 5; q[x % 4] = (uint8_t)(z >> 2); q[4] = (uint8_t)(q[4] | (z & 3) << (2 * (x % 4))); }
 }
@@ -58,11 +59,11 @@ int main(void) {
  /* an unsharp edge: found, and undone */
  for (unsigned i = 0; i < 4; i++) { double was, is, before, after; bells(cases[i].sigma); tone(1); shoot(wall, 1); show(false); before = width_of(&was); show(true); after = width_of(&is);
   printf("unsharp by %d hundredths of a site, found %d: an edge %d hundredths wide, was %d; over its side by %d%%\n", (int)(100 * cases[i].sigma), blurred, (int)(100 * after), (int)(100 * before), (int)(100 * is));
-  assert(blurred > 100 * cases[i].sigma - 12 && blurred < 100 * cases[i].sigma + 20 && after < cases[i].most && is < 0.09); }
+  assert(blurred > 100 * cases[i].sigma - 12 && blurred < 100 * cases[i].sigma + 20 && after < cases[i].most && is < 0.075); }
  /* an empty wall: no noise is made of it, at any gain, though the picture is unsharp elsewhere (told so) */
  for (uint32_t gain = 1; gain < 17; gain *= 4) { tone(0.6f); shoot(plaster, gain); show(false); const double was = rough_of(); struct isp_look *k = isp_look(&isp, &f, raw, &blurred, &black); assert(k != NULL && k->blur == 0 && black <= 30); k->blur = 1.2f; isp.look = k;
   isp_render_still_nv12(&isp, &f, raw, Y, PW + 11, C, PW + 6, PW, PH, 0, PH, false); isp.look = NULL; const double is = rough_of(); printf("an empty wall at %ux: its noise's square %d hundredths of a step, was %d (contrast %d%%)\n", gain, (int)(100 * is), (int)(100 * was), (int)(100 * k->detail)); isp_look_free(k);
-  assert(is < 3.2 * was + 0.1); }
+  assert(is < 2.6 * was + 0.1); }
  /* the street: stones, a sky, a hole; then the same with a veil over it */
  double plain[4], with[4], veiled[4], cleared[4];
  for (int k = 0; k < 2; k++) { double *a = k ? veiled : plain, *b = k ? cleared : with; veil = k ? 0.012 : 0; tone(0.6f); shoot(street, 1);
@@ -74,6 +75,16 @@ int main(void) {
   { double far = 0, by = 0, sky = 0, edge = 0; for (int i = 0; i < 6; i++) { far += (mean_at(210 + 12 * i, 270, 3) + mean_at(210 + 12 * i, 258, 3)) / 12; by += (mean_at(210 + 12 * i, 138, 3) + mean_at(210 + 12 * i, 126, 3)) / 12; sky += mean_at(210 + 12 * i, 40, 3) / 6; edge += mean_at(210 + 12 * i, 112, 3) / 6; }
     printf("  the stones beside the sky %d, far from it %d; the sky beside the stones %d, far from them %d\n", (int)by, (int)far, (int)edge, (int)sky); assert(by > far - 14 && by < far + 14 && edge > sky - 8 && edge < sky + 8); } }
  veil = 0;
+ /* a blue sky over a dark ground: its colour drawn together by the curve, and given back; the ground's grey stays, and no light is lost where the curve is an ordinary one */
+ for (int k = 0; k < 2; k++) { double had[2], light_[2], grey[2]; blue = true; tone(k ? 1 : 0.5f); if (!k) isp_tone_range(&isp, 1.4f); shoot(street, 1);
+  for (int with = 0; with < 2; with++) { show(with != 0); double l = mean_at(258, 60, 9), u = 0, v = 0, lin[3], most = 0; for (int j = 50; j < 70; j++) for (int i = 250; i < 270; i++) { const uint8_t *q = C + j * (PW + 6) + 2 * i; u += (q[0] - 128) / 400.0; v += (q[1] - 128) / 400.0; }
+   const double is[3] = { l + 1.402 * v, l - 0.344136 * u - 0.714136 * v, l + 1.772 * u }; for (int c = 0; c < 3; c++) { int n = 0; while (n < 4095 && isp.srgb[n] < is[c]) n++; lin[c] = n; most = is[c] > most ? is[c] : most; }
+   had[with] = lin[0] / lin[2]; light_[with] = l; grey[with] = 0; for (int j = 250; j < 280; j++) for (int i = 200; i < 260; i++) { const uint8_t *q = C + j * (PW + 6) + 2 * i; grey[with] += (q[0] - 128) + (q[1] - 128); } grey[with] /= 3600; assert(most < 256); }
+  struct isp_look *a = isp_look(&isp, &f, raw, NULL, NULL); const float lights = a->lights; isp.look = NULL; isp_look_free(a);
+  printf("a blue sky, %s curve: red %d%% of its blue, without this %d%%, on the sensor 45%%; as light as %d, was %d; the ground's colour %d hundredths (lights %d%%)\n", k ? "an ordinary" : "a strong", (int)(100 * had[1]), (int)(100 * had[0]), (int)light_[1], (int)light_[0], (int)(100 * grey[1]), (int)(100 * lights));
+  if (k) assert(lights == 0 && had[1] > had[0] - 0.02 && light_[1] > light_[0] - 3); else assert(lights > 0.9 && had[1] < had[0] - 0.12 && had[1] > 0.4 && light_[1] < light_[0] - 5 && light_[1] > light_[0] - 16);
+  assert(grey[1] < 0.5 && grey[1] > -0.5); }
+ blue = false;
  /* nothing at all, all white; turned, zoomed, in the video range: within its ends, whoever makes it */
  tone(0.6f); shoot(nothing, 4); show(true); assert(mean_at(200, 200, 20) < 12); shoot(white, 1); show(true); assert(mean_at(200, 200, 20) > 252 && black <= 30);
  bells(1); shoot(street, 4);
@@ -90,6 +101,9 @@ BROKEN = [
     ("undone twice as much", "3 * own - 6 * sum[0]", "9 * own - 12 * sum[0]"),
     ("noise taken for what was lost", "s->amplified = 9 * whole;", "s->amplified = 0 * whole;"),
     ("no limit to an edge", "still_least(now, most + room), least - room", "still_least(now, most + 99 * room), least - 99 * room"),
+    ("the lights' colours as pale as the curve leaves them", "0.7f - 0.3f * *cr *", "0 * *cr *"),
+    ("the lights stay up", "#define LIGHTS_DOWN     14.0f", "#define LIGHTS_DOWN     0.0f"),
+    ("the lights of every picture", "return more < 0 ? 0 : more > 1 ? 1 : more;", "return 1 + 0 * more;"),
     ("a line before the one it needs", "s->calm_to - STILL_REACH, still_restore", "s->calm_to - STILL_REACH + 2, still_restore"),
     ("the veil stays", "if (is > now.black) {", "if (is > 9) {"),
     ("the middle darker for it", "now.power *= logf(had) / logf(has);", "now.power *= logf(has) / logf(had);"),

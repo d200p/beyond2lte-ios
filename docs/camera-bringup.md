@@ -163,7 +163,8 @@ The step goes after the sensor hub's and before the image is padded.
 | `b2l_camera_focus=0` | the lens motors are left alone |
 | `b2l_camera_iris=` | the wide lens's two apertures: 1 used, and tried 50 s after the start (by itself), 2 without that test, 0 left alone |
 | `cam_hdr=0` | no darker frame for what is white in a photograph |
-| `cam_look=0` | a photograph without its own black, contrast and sharpness, as before round 170 |
+| `cam_look=0` | a photograph without its own black, contrast and sharpness, and with its lights as pale as the curve leaves them, as before round 170 |
+| `cam_super=0` | a photograph's missing colours guessed from its neighbours alone, not from what the other frames saw there, as before round 170 |
 | `cam_stage=0` | a frame's pictures drawn by the thread that reads the next one, as before round 152 |
 | `cam_pool=N` | the threads that draw the viewfinder's pieces: 7 by itself, 0 dispatch's, as before round 154 |
 | `b2l_camera_bayer=` | the order of the colours: 0 RGGB, 1 GRBG (by itself), 2 GBRG, 3 BGGR |
@@ -646,10 +647,39 @@ late frames: 2 to 4 wrong of 1275, 388 before.
 
 What it costs, measured on a PC with one of the photographs of 4032 x 3024: drawing it takes 1.45 to 1.5 times as long, and looking at it before,
 on one thread, half as long as a plain drawing on eight. Boot 182 drew one in 0.30 to 0.37 s of the 1.2 to 1.4 s a photograph takes, so some 0.2 s
-more are to be expected; the lines `its edges are ...: seen in N ms` and `a photograph of ... in N ms` will say. Not done, and why: several frames in place of the colours' interpolation
-(more memory than there is for it, and a hand's movement to rely on), the coloured fringes (less than half a site on all three), the ultra-wide's
+more are to be expected; the lines `its edges are ...: seen in N ms` and `a photograph of ... in N ms` will say.
+
+**What the other frames saw, in place of guesses** (`camera_super.h`, `merge_fine()` in `camera_merge.h`; `cam_super=0` leaves it out). A sensor's
+site sees one colour of three; the other two were guessed from the sites around it, and a guess is wrong on writing, on a hair, on a weave: that is
+where the coloured dots come from. A hand is never still, so the next frame has another colour's site at that place, or one halfway between two.
+The way is the one published for hand-held bursts (Wronski and others, "Handheld Multi-Frame Super-Resolution", 2019), cut down to what this phone
+can do in a fraction of a second:
+
+- *Where each frame lies, to a part of a site.* The merge knew it to two sites. From there every place of 32 sites is led on by the light's own slopes
+  (Lucas and Kanade's), the whole picture's common movement helps where a place has nothing to go by or repeats itself, and neighbours agree. On
+  the owner's photographs moved by known amounts: 80 of 100 places within a tenth of a site, nearly all of the rest within a fifth.
+- *What it says.* The merged picture gives the first answer, as before. Then, block of 8 by 8, every frame says how far the answer is from what it saw,
+  each site at the place where it lay; the mean of that, as far as it is more than noise, is put right in the answer. A block in which a frame saw something else
+  (who walks by), or that is near white, is not asked; bare walls are left as they are, which is half of the time saved.
+- The last sharpening is half as strong where this was done.
+
+Squared error against the true scene, light: the owner's garden 380 to 225, the same in the dark 552 to 438, a chart's hairs 1016 to 254, its small writing 7374
+to 1675 with half of the false colour. (Part of it is the smaller sharpening: with every frame lying alike, on a tripod, there is that part alone.) The
+picture stays one of 12 million points: iOS wants that, and what the lens has blurred together no frame can tell apart. It needs three frames
+or more. Drawing takes 1.4 to 1.6 times as long, laying the frames a tenth more: some 0.2 s, to be read in `a photograph of ... in N ms` and
+`the frames' own sites in place of guesses in N blocks of M`.
+
+**The sky was pale** (`still_lights()`, `look_lights()`). The owner photographed the same garden with a Galaxy S25 Ultra: its sky was 160, 199, 238, ours 207,
+221, 232. The blue was on the sensor -- red half of it -- and the curve that raises the ground lost it, because it draws each colour's lights
+together by itself. Now, as much as the photograph's own curve does that more than an ordinary one would, what is above the middle comes down by up to 14 of 255 (white
+stays white) and its colours are made stronger again, the reds least. An ordinary photograph is left as it is. The darkest hundredth of that
+photograph went from 35 to 15 (the S25's: 9). Its picture is darker as a whole (65 in the middle, ours 100); that is a matter of taste and was left.
+
+A photograph's line said `white by 0 K`: the number got lost on the way to the thread that draws, the colours did not.
+
+Not done, and why: the coloured fringes (less than half a site on all three), the ultra-wide's
 bent lines (iOS straightens nothing either unless asked), raw files, a gain map for bright screens.
 
 To read: `B2L CAMERA`'s `every pixel: ... (N said to be it were not)`, `the lights by a frame N times darker`, `its edges are N hundredths of a site
-wide, its black is at N thousandths of white`. Tests: `test_camera_look.py`, `test_camera_merge.py`, `test_camera_whole.py`, `test_camera_af.py`,
+wide, its black is at N thousandths of white`. Tests: `test_camera_look.py`, `test_camera_super.py`, `test_camera_merge.py`, `test_camera_whole.py`, `test_camera_af.py`,
 `test_camera_model.py`, `test_camera_driver.py`.

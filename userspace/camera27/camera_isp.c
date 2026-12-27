@@ -746,7 +746,7 @@ isp_cct(const struct isp *isp)
 	const struct isp_tuning *t = isp->tuning;
 
 	if (t == NULL || t->refs < 2 || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
-		return 0;
+		return isp->cct;
 	}
 	return line_cct(t, 1 / isp->wb[0], 1 / isp->wb[2]);
 }

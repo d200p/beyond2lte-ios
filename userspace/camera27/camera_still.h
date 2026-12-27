@@ -13,6 +13,7 @@
  *   2. green at every site, along the direction in which the picture changes less, helped by the site's own colour
  *      (the second differences: Hamilton and Adams, 1997); the two directions are blended, not chosen, so that noise
  *      makes no maze;
+ *   2b. (round 170) where the photograph is of several frames, what their own sites say in place of that guess: camera_super.h;
  *   3. red and blue as their difference from green, which hardly changes over an edge. The noise of the differences is what
  *      is seen as coloured blotches: they are averaged with the cells around that differ by no more than noise would;
  *   4. green's noise drawn towards the mean of the neighbours that are like it: little in good light, more in the dark;
@@ -34,7 +35,7 @@
 #ifndef CAMERA_STILL_H
 #define CAMERA_STILL_H
 
-#define STILL_PAD       24              /* sensor lines and columns around what is made: all that the steps reach */
+#define STILL_PAD       32              /* sensor lines and columns around what is made: all that the steps reach */
 #define STILL_AT_ONCE   8               /* lines more with every step; even */
 #define STILL_SHORT     16              /* the lines kept of a plane ... */
 #define STILL_LONG      32              /* ... and of those that later steps come back to: powers of two (what they reach back is in still_step()) */
@@ -72,6 +73,7 @@ struct still {
 	struct still_grain grain;       /* one frame's noise */
 	float rough;                    /* the noise's square that is left, over a binned site's at the least gain */
 	bool twice;                     /* step 3 a second time, further out */
+	bool super;                     /* step 2b: camera_super.h, where the photograph is of several frames */
 	/* the picture */
 	uint8_t *y, *uv;
 	size_t y_stride, uv_stride;
@@ -79,9 +81,10 @@ struct still {
 	float sx, sy;                   /* sensor sites to a pixel */
 	bool video, plain;              /* plain: a pixel is a site, neither scaled nor turned */
 	/* the lines that are done, one past the last: the sensor's, or of cells (two lines, their colours one) */
-	int levels_to, roots_to, green_to, once_to, twice_to, calm_to, crisp_to, curve_to, sharp_to;
+	int levels_to, roots_to, green_to, super_to, once_to, twice_to, calm_to, crisp_to, curve_to, sharp_to;
 	bool begun;
 	uint32_t next;                  /* the picture's row that goes on from there */
+	struct still_plane guess, guess_diff[2];        /* green and the differences as step 2 has them, for step 2b */
 	struct still_plane bare, mosaic, green, smooth, crisp, luma, sharp, chroma[2], diff[3][2];
 	float *memory, *shade, *times[2], *slack[2], *light[2], *reading[2], *red, *blue, *row, *weights;
 	float *less[4], *less_cells[4];
@@ -292,10 +295,10 @@ still_green(struct still *s, int from, int to)
 	for (int j = 2 * from; j < 2 * to; j++) {
 		const float *restrict m = still_line(&s->mosaic, j), *restrict up = still_line(&s->mosaic, j - 1), *restrict under = still_line(&s->mosaic, j + 1);
 		const float *restrict above = still_line(&s->mosaic, j - 2), *restrict below = still_line(&s->mosaic, j + 2);
-		float *restrict g = still_line(&s->green, j);
+		float *restrict g = still_line(s->super ? &s->guess : &s->green, j);
 		const int y = j & 1, k = s->colour[y * 2] == 1 ? 1 : 0;         /* the column that has no green */
 		const int which = s->colour[y * 2 + k] == 0 ? 0 : 1;
-		float *restrict diff = still_line(&s->diff[0][which], j >> 1);
+		float *restrict diff = still_line(s->super ? &s->guess_diff[which] : &s->diff[0][which], j >> 1);
 
 		memcpy(g, m, sizeof(*g) * (size_t)W);
 		for (int i = 1; i < W / 2 - 1; i++) {
@@ -557,6 +560,32 @@ still_contrast(const struct still *s, int x, merge_line clip, merge_line u, merg
 	}
 }
 
+/*
+ * 5a: the lights. A curve that raises the ground under a sky draws the sky's levels together, each colour's by itself, and it is pale: on
+ * the photographs of 27 December its red was half of its blue on the sensor and three quarters in the picture, where the same sky by a
+ * Galaxy S25 had two fifths. So what is above the middle, white itself left alone, comes down by up to LIGHTS_DOWN of 255, which is
+ * where there is room for a colour, and its colours are made as much as twice as strong: least the reds (a face in the sun), and none past what a screen can show.
+ */
+#define LIGHTS_FROM     120.0f
+#define LIGHTS_DOWN     14.0f
+static inline void
+still_lights(float some, merge_line *bright, merge_line *cb, merge_line *cr, const merge_line t[3])
+{
+	const merge_line zero = *bright * 0, was = *bright;
+	const merge_line u = still_least(merge_more((was - LIGHTS_FROM) * (1 / (255 - LIGHTS_FROM)), zero), 1 - zero);
+	const merge_line now = was - some * LIGHTS_DOWN * 6.75f * u * u * (1 - u), by = now * merge_one_over(merge_more(was, 1 - zero));
+	const merge_line red = merge_more(*cr, -*cr), blue = merge_more(*cb, -*cb);
+	const merge_line more = 1 + some * still_least(1.5f * u, 1 - zero) * (0.7f - 0.3f * *cr * merge_one_over(red + blue + 1));
+	/* (how far each colour may go from the grey: to white, and to nothing) */
+	const merge_line top = merge_more(merge_more(t[0], t[1]), t[2]) - was, low = was - still_least(still_least(t[0], t[1]), t[2]);
+	const merge_line room = still_least((254 - now) * merge_one_over(merge_more(top * by, zero + 0.5f)), now * merge_one_over(merge_more(low * by, zero + 0.5f)));
+	const merge_line times = by * still_least(more, merge_more(room, 1 - zero));
+
+	*bright = now;
+	*cb *= times;
+	*cr *= times;
+}
+
 /* 5: brightness and the two colours, full range, 0 to 255 with what is after the point */
 static void
 still_curve(struct still *s, int from, int to)
@@ -598,13 +627,18 @@ still_curve(struct still *s, int from, int to)
 				still_pairs(curve, n, &here, &next);
 				t[c] = here + (next - here) * (at - __builtin_convertvector(n, merge_line));
 			}
-			const merge_line bright = 0.299f * t[0] + 0.587f * t[1] + 0.114f * t[2];
+			merge_line bright = 0.299f * t[0] + 0.587f * t[1] + 0.114f * t[2];
 			/* (next to black there is no telling a colour: the shade's blue and the noise's violet) */
 			const merge_line some = s->look != NULL ? still_least(bright * (1 / 24.0f), 1 - bright * 0) : 1 - bright * 0;
 
+			merge_line u = (-0.168736f * t[0] - 0.331264f * t[1] + 0.5f * t[2]) * some, w = (0.5f * t[0] - 0.418688f * t[1] - 0.081312f * t[2]) * some;
+
+			if (s->look != NULL && s->look->lights > 0) {
+				still_lights(s->look->lights, &bright, &u, &w, t);
+			}
 			still_put(oy + x, bright);
-			still_put(cb + x, (-0.168736f * t[0] - 0.331264f * t[1] + 0.5f * t[2]) * some);
-			still_put(cr + x, (0.5f * t[0] - 0.418688f * t[1] - 0.081312f * t[2]) * some);
+			still_put(cb + x, u);
+			still_put(cr + x, w);
 		}
 	}
 }
@@ -614,7 +648,8 @@ static void
 still_sharpen(struct still *s, int from, int to)
 {
 	const int W = s->wide;
-	const float more = s->rough <= 2 ? 0.5f : s->rough >= 16 ? 0.2f : 0.5f - 0.3f * (s->rough - 2) / 14, core = 1.5f + 0.5f * s->rough;
+	/* (half of it where step 2b has been: it was for what the guess and the frames laid by whole cells had made soft) */
+	const float more = (s->rough <= 2 ? 0.5f : s->rough >= 16 ? 0.2f : 0.5f - 0.3f * (s->rough - 2) / 14) * (s->super ? 0.5f : 1), core = 1.5f + 0.5f * s->rough;
 
 	for (int j = from; j < to; j++) {
 		const float *restrict m = still_line(&s->luma, j), *restrict u = still_line(&s->luma, j - 1), *restrict d = still_line(&s->luma, j + 1);
@@ -726,6 +761,8 @@ still_pair(const struct still *s, uint32_t r, int line, float t)
 	}
 }
 
+#include "camera_super.h"
+
 /* ---- down the sensor --------------------------------------------------------------------------------------------- */
 
 /*
@@ -743,11 +780,17 @@ still_step(struct still *s)
 #define STILL_GO(count, end, make) do { to = (end); if (to > (count)) { make; (count) = to; } } while (0)
 	STILL_GO(s->roots_to, s->levels_to - 2, still_roots(s, s->roots_to, to));
 	STILL_GO(s->green_to, (s->roots_to - 2) >> 1, still_green(s, s->green_to, to));
-	STILL_GO(s->once_to, s->green_to - 2, still_colours(s, 0, s->once_to, to));
+	if (s->super) {                 /* (a block's reach: two cells of the two others beyond it) */
+		STILL_GO(s->super_to, (2 * s->green_to - 4) & ~(SUPER_SIDE - 1), still_super(s, s->super_to, to));
+	}
+
+	const int made = s->super ? s->super_to >> 1 : s->green_to;
+
+	STILL_GO(s->once_to, made - 2, still_colours(s, 0, s->once_to, to));
 	if (s->twice) {                 /* in the dark the blotches are larger */
 		STILL_GO(s->twice_to, s->once_to - 4, still_colours(s, 1, s->twice_to, to));
 	}
-	STILL_GO(s->calm_to, 2 * s->green_to - 1, still_calm(s, s->calm_to, to));
+	STILL_GO(s->calm_to, 2 * made - 1, still_calm(s, s->calm_to, to));
 	if (s->look != NULL) {
 		STILL_GO(s->crisp_to, s->calm_to - STILL_REACH, still_restore(s, s->crisp_to, to));
 	}
@@ -763,14 +806,18 @@ still_step(struct still *s)
 static void
 still_begin(struct still *s, int top)
 {
-	const int first = (top - (STILL_PAD - 2)) & ~1, cell = first >> 1;
+	const int first = (top - (s->super ? STILL_PAD - 2 : STILL_PAD - 10)) & ~1, cell = first >> 1;
 
 	s->levels_to = first;
 	s->roots_to = first + 2;
 	s->green_to = cell + 2;
-	s->once_to = cell + 4;
-	s->twice_to = cell + 8;
-	s->calm_to = 2 * s->green_to + 1;
+	s->super_to = (2 * s->green_to + 4 + SUPER_SIDE - 1) & ~(SUPER_SIDE - 1);
+
+	const int made = s->super ? s->super_to >> 1 : s->green_to;
+
+	s->once_to = made + 2;
+	s->twice_to = made + 6;
+	s->calm_to = 2 * made + 1;
 	s->crisp_to = s->calm_to + STILL_REACH;
 	s->curve_to = 2 * ((s->twice ? s->twice_to : s->once_to) + 1);
 	s->curve_to = s->look != NULL && s->crisp_to > s->curve_to ? s->crisp_to : s->curve_to;
@@ -899,6 +946,7 @@ still_open(struct still *s, const struct isp *isp, const struct hakios_camera_fr
 	/* how rough: the noise's square that is left at a middling level, over a binned site's at the least gain */
 	s->rough = still_noise(100, 1, s->grain) * (isp->merged != NULL ? isp->merged->mean : 1) / (100 / STILL_GRAINS);
 	s->twice = s->rough > 4;
+	s->super = isp->merged != NULL && isp->merged->parts > 2 && isp->merged->parts_w > 1 && isp->merged->parts_h > 1;
 	s->sx = 2.0f * cw / width;
 	s->sy = 2.0f * ch / height;
 	s->plain = s->sx == 1 && s->sy == 1 && !isp->turned;
@@ -906,7 +954,8 @@ still_open(struct still *s, const struct isp *isp, const struct hakios_camera_fr
 
 	const size_t W = (size_t)s->wide, cells = 6 * STILL_SHORT * (W / 2);
 	const size_t looks = s->look != NULL ? (STILL_LONG + 6) * W + 2 * (size_t)s->look->w + 16 : 0;
-	const size_t floats = (6 * STILL_SHORT + 2 * STILL_LONG) * W + cells + (1 + 8 + 3 + 6) * W + 4 * (size_t)width + 64 + looks;
+	const size_t supers = s->super ? (STILL_LONG + STILL_SHORT) * W : 0;
+	const size_t floats = (6 * STILL_SHORT + 2 * STILL_LONG) * W + cells + (1 + 8 + 3 + 6) * W + 4 * (size_t)width + 64 + looks + supers;
 	struct still_plane *const of_lines[8] = { &s->bare, &s->mosaic, &s->luma, &s->sharp, &s->chroma[0], &s->chroma[1], &s->green, &s->smooth };
 	float *p = malloc(sizeof(float) * floats + sizeof(int) * (3 * W + 24 + width));
 
@@ -947,7 +996,12 @@ still_open(struct still *s, const struct isp *isp, const struct hakios_camera_fr
 	s->shade = p + 3 * W;
 	s->weights = p + 4 * W;
 	s->flat = s->weights + 4 * (size_t)width + 8;
-	s->line = (int *)(void *)(s->flat + looks);
+	s->guess = (struct still_plane){ s->flat + looks, STILL_LONG, s->wide };
+	for (int c = 0; c < 2; c++) {
+		s->guess_diff[c] = (struct still_plane){ s->guess.p + ((size_t)STILL_LONG + (size_t)c * STILL_SHORT / 2) * W, STILL_SHORT, s->wide / 2 };
+	}
+	memset(s->guess_diff[0].p, 0, s->super ? sizeof(float) * STILL_SHORT * W : 0);
+	s->line = (int *)(void *)(s->flat + looks + supers);
 	s->node_at = s->line + W;
 	s->column = s->node_at + W + 8;
 	s->point = s->column + width;
@@ -1039,6 +1093,25 @@ void
 isp_look_free(struct isp_look *look)
 {
 	free(look);
+}
+
+/* how much more the curve draws the lights together than the middle: a third more is what any picture's does, twice as much is a lot */
+static float
+look_lights(const float *curve)
+{
+	static const float at[4] = { 95, 125, 185, 215 };
+	float where[4];
+
+	for (int i = 0, n = 1; i < 4; i++) {
+		while (n < LUT_WHITE && curve[n] < at[i]) {
+			n++;
+		}
+		where[i] = logf((float)n);
+	}
+	const float middle = where[1] - where[0], lights = (where[3] - where[2]) * (logf(at[1] / at[0]) / logf(at[3] / at[2]));
+	const float more = middle > 0 ? (lights / middle - 1.35f) / 0.65f : 0;
+
+	return more < 0 ? 0 : more > 1 ? 1 : more;
 }
 
 struct isp_look *
@@ -1136,6 +1209,7 @@ isp_look(struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *ra
 	const float rough = s.rough <= 2 ? 1 : s.rough >= 16 ? 0.3f : 1 - 0.7f * (s.rough - 2) / 14, more = 0.95f / now.power - 1;
 
 	k->detail = (more < 0 ? 0 : more > 0.7f ? 0.7f : more) * rough;
+	k->lights = look_lights(isp->curve) * rough;
 
 	/* the sharpest tenth of its edges */
 	sharp = 0;
