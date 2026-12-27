@@ -172,7 +172,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert driver.count(old) == 1, (what, driver.count(old))
         exe = build(tmp / f"m{number}", driver.replace(old, new), "-Wno-error", "-w")
         try:
-            return what, subprocess.run([str(exe), where], capture_output=True, timeout=120).returncode
+            return what, subprocess.run([str(exe), where], capture_output=True, timeout=25).returncode     # (one waits for ever: caught)
         except subprocess.TimeoutExpired:
             return what, -1
 
