@@ -54,8 +54,14 @@ close that. Boot-arg `b2l_fence`: 0 off, 1 everything is only written in the log
 
 What it does not do yet, in the log for now (`B2L FENCE: an app, calls ...`, `opens ...`): the services an app calls and the drivers it
 opens are not chosen; each service still decides by itself whom it answers. The network is not looked at. iOS's own programs
-are outside; WebKit's pages (`com.apple.WebKit.WebContent`) are watched, to learn what a fence round them must let through. And the
+are outside, but for WebKit's pages (`com.apple.WebKit.WebContent`, below). And the
 storage is not encrypted: all this holds while iOS runs, not for who reads the disk by a cable.
+
+**Web pages (round 168).** They run what strangers wrote, so they are inside too, in Safari and in every app that shows one. From round 154
+to 167 they were watched: in 26 starts they asked for five settings files and for nothing of the owner's; what touches files is done for
+them by the services beside them (network, video, the windows). The same rules, and other apps' folders are shut also when nobody told the
+page its own. A picture the owner chooses to upload comes by a sandbox extension. `b2l_fence_web=0` only watches again. In the log:
+`B2L FENCE: a web page, ...`.
 
 `tests/test_fence.py` tries the rules and every hook against a pretended kernel: both ends of a move, hard links and clones, `..`,
 a file without a name, a rewritten `HOME`, extensions, a full table, no memory, and that the log names nothing personal.

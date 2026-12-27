@@ -7,8 +7,11 @@
  * the kernel about the app (sandbox_check) hears the same.
  *
  * What it is not: Apple's sandbox. The drivers an app opens and the services it calls are written in the log for now, the
- * network is not looked at, and iOS's own programs are not inside; WebKit's pages are watched, to know what a fence round
- * them would have to let through. Boot-arg b2l_fence: 0 off, 1 everything is only written, 2 (without it) the fence.
+ * network is not looked at, and iOS's own programs are not inside. But for WebKit's pages: they run what strangers wrote, and
+ * the services beside them (network, video, the windows) do for them what touches files. Watched from round 154 on, in 26 starts
+ * they read nothing of the owner's; since round 168 they are inside, and other apps' folders are shut to them too.
+ *
+ * Boot-args: b2l_fence 0 off, 1 everything is only written, 2 (without it) the fence; b2l_fence_web=0 leaves the pages watched.
  *
  * Included by b2l_sandbox.c.
  */
@@ -36,6 +39,18 @@ b2l_fence_mode(void)
     return mode;
 }
 
+static bool
+b2l_fence_web(void)
+{
+    static uint32_t web = UINT32_MAX;
+    if (web == UINT32_MAX) {
+        uint32_t value = 1;
+        (void)PE_parse_boot_argn("b2l_fence_web", &value, sizeof(value));
+        web = value != 0;
+    }
+    return web != 0;
+}
+
 /* Which kind of program has CREDENTIAL. */
 static enum b2l_fence_kind
 b2l_fence_kind_of(kauth_cred_t credential)
@@ -43,7 +58,8 @@ b2l_fence_kind_of(kauth_cred_t credential)
     const unsigned mode = b2l_fence_mode();
     if (mode == 0 || !b2l_sandbox_development_enabled()) return B2L_FENCE_NONE;
     const enum b2l_fence_kind kind = (enum b2l_fence_kind)b2l_amfi_cred_fence(credential);
-    return kind == B2L_FENCE_APP && mode == 1 ? B2L_FENCE_WATCHED : kind;
+    if (mode == 1) return kind == B2L_FENCE_APP ? B2L_FENCE_WATCHED : kind;
+    return kind == B2L_FENCE_WATCHED && b2l_fence_web() ? B2L_FENCE_WEB : kind;
 }
 
 static bool
@@ -52,7 +68,7 @@ b2l_fence_holds(proc_t target)
     kauth_cred_t credential = kauth_cred_proc_ref(target);
     const enum b2l_fence_kind kind = b2l_fence_kind_of(credential);
     kauth_cred_unref(&credential);
-    return kind == B2L_FENCE_APP;
+    return b2l_fence_inside(kind);
 }
 
 /* Each thing is said once, and only so many of each sort: what an app is refused, or lets the log know it uses. */
@@ -74,7 +90,7 @@ b2l_fence_say(unsigned sort, enum b2l_fence_kind kind, const char *what, const c
     if (news) said[sort][count[sort]++] = hash;
     lck_spin_unlock(&b2l_fence_lock);
     if (news) {
-        printf("B2L FENCE: %s, %s %s: %s\n", kind == B2L_FENCE_APP ? "an app" : "a watched one", what, which, answer);
+        printf("B2L FENCE: %s, %s %s: %s\n", kind == B2L_FENCE_APP ? "an app" : kind == B2L_FENCE_WEB ? "a web page" : "a watched one", what, which, answer);
     }
 }
 
@@ -132,11 +148,13 @@ b2l_fence_forget(uint64_t owner)
 
 /* The rule for PATH, and what the system has handed to PROCESS. */
 static enum b2l_fence_verdict
-b2l_fence_path(proc_t process, const char *path, bool write)
+b2l_fence_path(proc_t process, enum b2l_fence_kind kind, const char *path, bool write)
 {
     struct b2l_fence_who who;
     b2l_fence_who_is(process, &who);
-    enum b2l_fence_verdict verdict = b2l_fence_rule(path, write, who.home, who.bundle);
+    /* an app whose folder nobody told may be in its own; a page that has none has none among the apps' */
+    const char *home = who.home[0] == '\0' && kind != B2L_FENCE_APP ? "/var/empty" : who.home;
+    enum b2l_fence_verdict verdict = b2l_fence_rule(path, write, home, who.bundle);
     if (verdict == B2L_FENCE_SHUT && b2l_ext_reaches(who.owner, path, write)) verdict = B2L_FENCE_OPEN;
     return verdict;
 }
@@ -163,16 +181,16 @@ b2l_fence_file(kauth_cred_t credential, struct vnode *vp, const struct component
             memcpy(path + n, name->cn_nameptr, (size_t)name->cn_namelen);
             path[n + (size_t)name->cn_namelen] = '\0';
         }
-        verdict = b2l_fence_path(current_proc(), path, write);
+        verdict = b2l_fence_path(current_proc(), kind, path, write);
     }
     if (verdict != B2L_FENCE_OPEN) {
         char said[128];
         b2l_fence_said(path, said, sizeof(said));
         b2l_fence_say(B2L_FENCE_FILES, kind, write ? "writes" : "reads", said,
-            verdict == B2L_FENCE_NOTED ? "let through" : kind == B2L_FENCE_APP ? "REFUSED" : "would be refused");
+            verdict == B2L_FENCE_NOTED ? "let through" : b2l_fence_inside(kind) ? "REFUSED" : "would be refused");
     }
     kfree_data(path, room);
-    return verdict == B2L_FENCE_SHUT && kind == B2L_FENCE_APP ? EPERM : 0;
+    return verdict == B2L_FENCE_SHUT && b2l_fence_inside(kind) ? EPERM : 0;
 }
 
 /* The hooks. The arguments are mac_policy.h's. */
@@ -287,7 +305,7 @@ static int
 b2l_fence_searchfs(kauth_cred_t c, struct vnode *vp __unused, struct label *l __unused, struct attrlist *r __unused,
     struct attrlist *s __unused)
 {
-    return b2l_fence_kind_of(c) == B2L_FENCE_APP ? EPERM : 0;
+    return b2l_fence_inside(b2l_fence_kind_of(c)) ? EPERM : 0;
 }
 static int
 b2l_fence_bind(kauth_cred_t c, struct vnode *dvp, struct label *l __unused, struct componentname *cnp,
@@ -307,13 +325,13 @@ b2l_fence_exec(kauth_cred_t c, struct vnode *vp __unused, struct vnode *s __unus
     struct label *sl __unused, struct label *el __unused, struct componentname *cnp __unused, u_int *f __unused,
     void *a __unused, size_t n __unused)
 {
-    return b2l_fence_kind_of(c) == B2L_FENCE_APP ? EPERM : 0;
+    return b2l_fence_inside(b2l_fence_kind_of(c)) ? EPERM : 0;
 }
 static int
 b2l_fence_fork(kauth_cred_t c, struct proc *p __unused)
 {
     const enum b2l_fence_kind kind = b2l_fence_kind_of(c);
-    if (kind != B2L_FENCE_APP) return 0;
+    if (!b2l_fence_inside(kind)) return 0;
     b2l_fence_say(B2L_FENCE_OTHERS, kind, "starts", "a program", "REFUSED");
     return EPERM;
 }
@@ -323,8 +341,8 @@ b2l_fence_other(kauth_cred_t c, uint64_t target, const char *what)
 {
     const enum b2l_fence_kind kind = b2l_fence_kind_of(c);
     if (kind == B2L_FENCE_NONE || target == proc_uniqueid(current_proc())) return 0;
-    b2l_fence_say(B2L_FENCE_OTHERS, kind, what, "another program", kind == B2L_FENCE_APP ? "REFUSED" : "would be refused");
-    return kind == B2L_FENCE_APP ? EPERM : 0;
+    b2l_fence_say(B2L_FENCE_OTHERS, kind, what, "another program", b2l_fence_inside(kind) ? "REFUSED" : "would be refused");
+    return b2l_fence_inside(kind) ? EPERM : 0;
 }
 static int
 b2l_fence_signal(kauth_cred_t c, proc_ident_t from __unused, proc_ident_t to, int signal __unused)
@@ -387,7 +405,7 @@ b2l_fence_refuses(proc_t target, const struct b2l_sandbox_check_args *args)
     if (filter == by_path && b2l_fence_file_question(operation, &write)) {
         b2l_ext_tidy(about);
         refused = strcmp(about, "/") != 0 &&
-            (!b2l_ext_canonical(about) || b2l_fence_path(target, about, write) == B2L_FENCE_SHUT);
+            (!b2l_ext_canonical(about) || b2l_fence_path(target, kind, about, write) == B2L_FENCE_SHUT);
         char said[128];
         b2l_fence_said(about, said, sizeof(said));
         if (refused) b2l_fence_say(B2L_FENCE_FILES, kind, operation, said, "a service is told no");
@@ -408,7 +426,7 @@ b2l_fence_refuses(proc_t target, const struct b2l_sandbox_check_args *args)
         b2l_fence_say(B2L_FENCE_OTHERS, kind, "is asked about for", operation, "let through");
     }
     kfree_data(about, MAXPATHLEN);
-    return refused && kind == B2L_FENCE_APP;
+    return refused && b2l_fence_inside(kind);
 }
 
 /* An app hands on (sandbox_extension_issue_file) only what it may touch itself. */
@@ -418,7 +436,7 @@ b2l_fence_may_hand_on(proc_t process, const char *path, bool write)
     kauth_cred_t credential = kauth_cred_proc_ref(process);
     const enum b2l_fence_kind kind = b2l_fence_kind_of(credential);
     kauth_cred_unref(&credential);
-    if (kind != B2L_FENCE_APP || b2l_fence_path(process, path, write) == B2L_FENCE_OPEN) return true;
+    if (!b2l_fence_inside(kind) || b2l_fence_path(process, kind, path, write) == B2L_FENCE_OPEN) return true;
     b2l_fence_say(B2L_FENCE_OTHERS, kind, "hands on", write ? "a file to write" : "a file to read", "REFUSED");
     return false;
 }
@@ -430,7 +448,7 @@ b2l_fence_launched(proc_t process, bool told)
     kauth_cred_t credential = kauth_cred_proc_ref(process);
     const enum b2l_fence_kind kind = b2l_fence_kind_of(credential);
     kauth_cred_unref(&credential);
-    if (kind == B2L_FENCE_APP) {
+    if (b2l_fence_inside(kind)) {
         b2l_fence_say(B2L_FENCE_OTHERS, kind, "starts with its folder", told ? "told by launchd" : "NOT told by launchd", "inside the fence");
     }
 }

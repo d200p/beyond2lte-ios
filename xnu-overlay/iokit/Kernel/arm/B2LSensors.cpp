@@ -220,7 +220,9 @@ B2LSensors::makeReporters()
 
 	reportLock = IOLockAlloc();
 	reporters = OSSet::withCapacity(2);
-	energy = IOSimpleReporter::with(this, kIOReportCategoryPower, kIOReportUnit_nJ);
+	/* "Field" too: analyticsd reads the plain numbers of that sort, which every iPhone has. With none to be had its subscription
+	 * fails, it takes the sample as made all the same, and reads a dictionary that is not there: three deaths at each start. */
+	energy = IOSimpleReporter::with(this, kIOReportCategoryPower | kIOReportCategoryField, kIOReportUnit_nJ);
 	phases = IOStateReporter::with(this, kIOReportCategoryPerformance, 2, kIOReportUnit_ns);
 	if (reportLock == NULL || reporters == NULL || energy == NULL || phases == NULL) {
 		OSSafeReleaseNULL(reporters);           /* nothing is told then */

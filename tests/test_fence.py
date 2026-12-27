@@ -67,11 +67,11 @@ typedef struct proc_ident *proc_ident_t;
 struct componentname { char *cn_nameptr; int cn_namelen; };
 struct label; struct vnode_attr; struct attrlist; struct kauth_acl; struct uio;
 struct b2l_sandbox_check_args { user64_addr_t result; int64_t pid; user64_addr_t operation; uint64_t filter_type, filter_arg, flags; };
-static int allocations, credentials, boot_arg = -1;
+static int allocations, credentials, boot_arg = -1, web_arg = -1;
 static bool memory_is_out;
 static void *kalloc_data(size_t n, int f) { (void)f; assert(!locked); if (memory_is_out) return NULL; allocations++; return calloc(1, n); }
 static void kfree_data(void *p, size_t n) { (void)n; assert(allocations > 0); allocations--; free(p); }
-static bool PE_parse_boot_argn(const char *n, void *p, int s) { assert(!strcmp(n, "b2l_fence") && s == 4); if (boot_arg < 0) return false; memcpy(p, &boot_arg, 4); return true; }
+static bool PE_parse_boot_argn(const char *n, void *p, int s) { const int v = !strcmp(n, "b2l_fence_web") ? web_arg : boot_arg; assert(!strncmp(n, "b2l_fence", 9) && s == 4); if (v < 0) return false; memcpy(p, &v, 4); return true; }
 static bool b2l_sandbox_development_enabled(void) { return true; }
 static proc_t now;
 static proc_t current_proc(void) { return now; }
@@ -245,18 +245,25 @@ main(void)
     assert(b2l_fence_searchfs(&app.cred, NULL, NULL, NULL, NULL) == EPERM && !b2l_fence_driver(&app.cred, "IOSurfaceRootUserClient", 0));
     /* the services hear the same */
     now = &service;
-    assert(b2l_fence_holds(&app) && !b2l_fence_holds(&service) && !b2l_fence_holds(&page));
+    assert(b2l_fence_holds(&app) && !b2l_fence_holds(&service) && b2l_fence_holds(&page));
     assert(asked(&app, "file-read-data", 1, "/var/mobile/Library/SMS/sms.db") && !asked(&app, "file-read-metadata", 1, "/var/mobile/Library/SMS/sms.db"));
     assert(!asked(&app, "file-read-data", 1, HOME "/Documents/a") && !asked(&app, "file-write-data", 1, HOME "/Documents/a/") && !asked(&app, "file-read-data", 1, "/"));
     assert(asked(&app, "file-read-data", 1, HOME "/../../../../Media/x") && asked(&app, "file-read-data", 1, NULL));
     assert(!asked(&app, "mach-lookup", 6, "com.apple.photos.service") && !asked(&app, "user-preference-read", 0x1c, "com.apple.springboard"));
     assert(asked(&app, "user-preference-write", 0x1c, "com.apple.springboard") && !asked(&app, "user-preference-write", 0x1c, "dev.x.app"));
-    assert(!asked(&service, "file-read-data", 1, "/var/mobile/Library/SMS/sms.db") && !asked(&page, "file-read-data", 1, "/var/mobile/Library/SMS/sms.db"));
-    /* everybody else is where they were; a watched one is only written about */
+    assert(!asked(&service, "file-read-data", 1, "/var/mobile/Library/SMS/sms.db") && asked(&page, "file-read-data", 1, "/var/mobile/Library/SMS/sms.db"));
+    /* everybody else is where they were */
     assert(!b2l_fence_open(&service.cred, file("/private/var/mobile/Media/DCIM"), NULL, FREAD | FWRITE) && !b2l_fence_open(NULL, file("/x"), NULL, FREAD));
+    /* a web page: nothing of the owner's, no app's folder although nobody told its own; what iOS shows everybody, and what it is handed */
     now = &page;
-    assert(!b2l_fence_open(&page.cred, file("/private/var/mobile/Library/Safari/History.db"), NULL, FREAD) && strstr(logged, "a watched one, reads /var/mobile/Library/Safari/History.db: would be refused"));
-    assert(!b2l_fence_fork(&page.cred, &page) && !b2l_fence_signal(&page.cred, NULL, &them, 9));
+    assert(b2l_fence_open(&page.cred, file("/private/var/mobile/Library/Safari/History.db"), NULL, FREAD) == EPERM && strstr(logged, "a web page, reads /var/mobile/Library/Safari/History.db: REFUSED"));
+    assert(b2l_fence_open(&page.cred, file("/private" HOME "/Documents/a"), NULL, FREAD) == EPERM && b2l_fence_open(&page.cred, file("/private" HOME "/Documents/a"), NULL, FWRITE) == EPERM);
+    assert(b2l_fence_fork(&page.cred, &page) == EPERM && b2l_fence_signal(&page.cred, NULL, &them, 9) == EPERM);
+    assert(!b2l_fence_open(&page.cred, file("/private/var/mobile/Library/Preferences/com.apple.Accessibility.plist"), NULL, FREAD));
+    assert(!b2l_fence_open(&page.cred, file("/private/var/mobile/Library/Caches/b2l-mesa-cache/x"), NULL, FREAD) && !b2l_fence_open(&page.cred, file("/System/Library/Fonts/x"), NULL, FREAD));
+    token.owner = page.unique; token.path = HOME "/tmp/upload"; token.write = false;
+    assert(!b2l_fence_open(&page.cred, file("/private" HOME "/tmp/upload/photo.jpg"), NULL, FREAD) && !asked(&page, "file-read-data", 1, HOME "/tmp/upload/photo.jpg"));
+    token.path = NULL;
     /* a thing is said once, and nothing personal */
     const unsigned before = lines;
     now = &app;
@@ -315,6 +322,21 @@ main(void)
 '''
 run(quiet, '-DMODE=1')
 run(quiet, '-DMODE=0')
+# b2l_fence_web=0, or b2l_fence=1: the pages are only written about; the apps inside as before with the first
+watched = PROGRAM[:PROGRAM.index('int\nmain(void)')] + r'''
+int
+main(void)
+{
+    MODE; now = &page;
+    assert(!b2l_fence_open(&page.cred, file("/private/var/mobile/Library/Safari/History.db"), NULL, FREAD) && strstr(logged, "a watched one, reads /var/mobile/Library/Safari/History.db: would be refused"));
+    assert(!b2l_fence_fork(&page.cred, &page) && !b2l_fence_holds(&page) && !asked(&page, "file-read-data", 1, "/var/mobile/Library/SMS/sms.db"));
+    assert(b2l_fence_holds(&app) == (boot_arg < 0));
+    (void)rules; (void)service;
+    return 0;
+}
+'''
+run(watched, '-DMODE=web_arg=0')
+run(watched, '-DMODE=boot_arg=1')
 
 # The mark comes from b2l_amfi.c, and every hook of the fence is in the policy.
 amfi = (KERN / 'b2l_amfi.c').read_text(encoding='utf-8')

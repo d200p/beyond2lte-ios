@@ -9,7 +9,13 @@
 #ifndef B2L_FENCE_RULES_H
 #define B2L_FENCE_RULES_H
 
-enum b2l_fence_kind { B2L_FENCE_NONE, B2L_FENCE_APP, B2L_FENCE_WATCHED };
+/* A web page (WebKit's program for one) is watched until b2l_sandbox_fence.h, asked with the boot-arg b2l_fence_web, puts it inside. */
+enum b2l_fence_kind { B2L_FENCE_NONE, B2L_FENCE_APP, B2L_FENCE_WATCHED, B2L_FENCE_WEB };
+static inline bool
+b2l_fence_inside(enum b2l_fence_kind kind)
+{
+    return kind == B2L_FENCE_APP || kind == B2L_FENCE_WEB;
+}
 enum b2l_fence_verdict {
     B2L_FENCE_OPEN,
     B2L_FENCE_NOTED,        /* let through, and said once: not known whether an app needs it */
@@ -81,6 +87,7 @@ static const struct { const char *where; enum b2l_fence_verdict read; } b2l_fenc
     /* what iOS itself reads inside an app */
     { "/var/mobile/Library/Preferences/.GlobalPreferences.plist", B2L_FENCE_OPEN },
     { "/var/mobile/Library/Preferences/.GlobalPreferences_m.plist", B2L_FENCE_OPEN },
+    { "/var/mobile/Library/Preferences/com.apple.Accessibility.plist", B2L_FENCE_OPEN },   /* larger text, less motion */
     { "/var/mobile/Library/UserConfigurationProfiles", B2L_FENCE_OPEN },
     { "/var/mobile/Library/Carrier Bundles", B2L_FENCE_OPEN },
     { "/var/mobile/Library/Caches/com.apple.keyboards", B2L_FENCE_OPEN },
