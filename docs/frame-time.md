@@ -381,7 +381,7 @@ begun late by iOS. With those closed, 58.1. In the Control Center 300 late pictu
 ## Round 170: a pass's geometry beside the pixels of the pass before it
 
 `b2l_mali_chain.h`, `b2l_mali_runner.h`, `B2LMali.cpp` (`besideTrial`), `scripts/mesa/b2l-drm/patch_pan_beside.py`, `b2l_drm.c`
-(`b2l_drm_heap_part`); `tests/test_mali_chain.py`, `tests/test_pan_beside.py`. On the computer only so far.
+(`b2l_drm_heap_part`); `tests/test_mali_chain.py`, `tests/test_pan_beside.py`.
 
 The Control Center is the worst of the four gestures: 42.1 pictures a second, 300 of 339 late ones for the GPU, 8.9 ms and 78 chains a picture. The
 clocks are at their highest and the GPU stands still a microsecond a chain, so what is left is the chains themselves. The kernel said
@@ -411,10 +411,25 @@ On the made-up GPU of the test thirty passes of 50 us and 60 us take 2.0 ms wher
 with geometry beside them; the most there is to gain is that quarter: 8.9 to some 7 ms in the Control Center, 4.8 to 3.7 in a list. To see:
 `B2L GPU BESIDE: of 5000 chains ...`, and the four gestures.
 
+### On the phone (build 159, boot 183)
+
+The trial ended well after 5182 pairs, and in the first quarter of an hour, a million chains, no chain went wrong; the pictures of the screen show nothing
+missing. Of 5000 chains 2150 to 2340 are geometry beside pixels, 65 to 104 ms of the GPU's time saved; a chain of the Control Center costs 95 us where it cost
+114. Whole windows of 30 s, each gesture repeated for more than a minute (a shorter run mixes two gestures in a window):
+
+| | build 158 | build 159 |
+| --- | --- | --- |
+| Home, page to page | 58.1 | 59.3 |
+| a list in Settings | 56.7 | 58.1, 58.3 |
+| an app opened and closed | 51.8, 53.4 | 52.0, 49.8 |
+| the Control Center | 42.1 | 38.5, 41.9, 38.8 |
+
+The Control Center has not moved. Its windows now hold 81 to 107 chains a picture (78 then), and the pictures that come late have 230 to 310, over 20 ms of the GPU:
+no saving of a sixth brings those into 16.7. And the work is in a row: 3.2 ms of encoding, then some 5.3 of the GPU (`left to the GPU, which needed ... more`), then
+1.55 of the way onto the panel. What is left to try: fewer passes in those pictures, and the GPU begun while the rest is encoded.
+
 ### Begun late, or nothing to draw?
 
-Scrolling in Settings had 67 late pictures in boot 181, every one begun late, in 24 gestures: 2.7 a gesture, always the same. In the second after the
-finger left the longest time without a picture was under 42 ms in 23 of 24. A list that is caught stands still until the finger has moved a
-little, on an iPhone too, and that is a refresh or two without a new picture. Whether that is what they are was not to be told; now `B2L FRAMES: of those
-begun late N as a finger came to the glass and N as it left` says it (`b2l_pace_finger`), with the figure without them. If they are nearly all of
-them there is nothing to mend there, and the line can go again.
+Scrolling in Settings has some 30 late pictures in 30 s, every one begun late. The idea that they are the moments in which a finger catches the list was put to the
+phone in build 159 and is wrong: 1 to 4 of 30. The line that said so is gone again. Not known yet; perhaps the end of a list's run, when it moves by less than a
+point a refresh and there is nothing new to draw.

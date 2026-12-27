@@ -13,16 +13,23 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 logs=out/ci-logs/tests
 mkdir -p "$logs"
+# A test that takes more than TEST_LIMIT seconds is stopped, with what it started, and named: twice (builds 158 and 159) one of the
+# second part never ended, the Mac was taken away after 45 minutes, and its log with it.
+limited() {
+  perl -e '$t = shift; $p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    $SIG{ALRM} = sub { kill "KILL", -$p; waitpid $p, 0; print "stopped after $t s: it never ended\n"; exit 124 };
+    alarm $t; waitpid $p, 0; exit($? & 127 ? 1 : $? >> 8)' "${TEST_LIMIT:-900}" bash -c "$1"
+}
 run_one() {
   local log="$1/$(printf '%s' "$2" | tr ' /' '__').log" start=$SECONDS
-  if bash -c "$2" > "$log" 2>&1; then
+  if limited "$2" > "$log" 2>&1; then
     printf '== passed in %s s: %s\n%s\n' "$((SECONDS - start))" "$2" "$(cat "$log")"
   else
     printf '##[error]test failed: %s\n%s\n' "$2" "$(cat "$log")"
     return 1
   fi
 }
-export -f run_one
+export -f run_one limited
 tests() {
   awk -v part="${TEST_PART:-}" '
     {

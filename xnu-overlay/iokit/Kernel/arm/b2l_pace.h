@@ -94,18 +94,6 @@ b2l_pace_cause(uint64_t gap_ns, uint64_t drawing_ns, uint64_t gpu_ns)
 	    2 * gpu_ns >= drawing_ns ? B2L_PACE_BY_GPU : B2L_PACE_BY_CPU;
 }
 
-/*
- * Round 170: was a picture begun late because a finger had just come to the glass, or left it? A list that is caught stands still
- * until the finger has moved a little, and the app has nothing new to say: no picture is missing. Boot 181, scrolling in Settings: 67
- * begun late in 24 gestures, and nobody could say whether anything was wrong. `at_ns`: when the finger came or left, 0 never;
- * it counts from a refresh before the gap to the end of it.
- */
-static inline int
-b2l_pace_finger(uint64_t now_ns, uint64_t gap_ns, uint64_t at_ns)
-{
-	return at_ns != 0 && at_ns <= now_ns && now_ns - at_ns <= gap_ns + B2L_PACE_REFRESH_NS;
-}
-
 /* A late picture in one word, the longest gap the largest: milliseconds of the gap, of the drawing and of the GPU, and
  * the chains. */
 static inline uint64_t

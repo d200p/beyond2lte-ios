@@ -162,6 +162,9 @@ widgets' always do, and as CoreUI asks for its other one, which draws the icons 
 as it is. The word is written on the phone from the recovery, before the kernel of this round, which moves the icons aside once more
 (`...b2l-before-v3`). To look at: the four rows, no "Failed to generate CUINamedIconLayerStack" in iOS's log, `mediaanalysisd`'s use of the processor.
 
+**Boot 183 (build 159): done.** Bluetooth, Battery, Passcode and Emergency SOS have their symbols, a minute after the first start, with the word of CoreImage
+written from the recovery and the cache moved aside once more (`...b2l-before-v3`). The analysis of photographs draws with the processor now too; it ended by itself.
+
 ### Said thousands of times, and harmless
 
 - `HALS_IOStreamDSP ... failed to run DSP`: iOS's guard for its own amplifiers (`docs/audio-bringup.md`).

@@ -90,7 +90,7 @@ static void picture(uint64_t idle, uint64_t drawing, uint64_t gpu, unsigned chai
 }
 int main()
 {
-	uint64_t pace[6], out[16];
+	uint64_t pace[6], out[12];
 	b2l_fb_pace_pid = 66;
 	for (unsigned i = 0; i < 600; i++) picture(10000 * US, 6667 * US, 4000 * US, 30);
 	b2l_fb_pace_snapshot(pace);
@@ -116,7 +116,7 @@ int main()
 	assert(out[10] >> 48 == 100 && (out[10] >> 32 & 0xffff) == 90 && (out[10] >> 16 & 0xffff) == 80 && (out[10] & 0xffff) == 77);
 	b2l_fb_pace_snapshot(pace);
 	b2l_fb_pace_causes(pace, out);
-	for (unsigned i = 0; i < 16; i++) assert(out[i] == 0);
+	for (unsigned i = 0; i < 12; i++) assert(out[i] == 0);
 	/* 19 ms from the page to SwapEnd, 3 of them before the first chain: each is a refresh late, and by the drawing */
 	for (unsigned i = 0; i < 100; i++) picture(17333 * US, 16000 * US, 9000 * US, 45, 3000 * US);
 	picture(35000 * US, 5000 * US, 4000 * US, 30, 34000 * US);      /* it asked, drew nothing, and went on much later */
@@ -128,24 +128,6 @@ int main()
 	b2l_fb_pace_snapshot(pace);
 	b2l_fb_pace_causes(pace, out);
 	assert(pace[3] == 5 && out[0] == 5 && out[1] == 0 && out[2] == 0 && out[10] == 0);
-	/* round 170: a list caught by a finger, and let go: one refresh without a picture each time, and one more in between that has no such
-	 * reason; one the GPU was late for has none either, finger or not */
-	for (unsigned i = 0; i < 10; i++) {
-		for (unsigned k = 0; k < 40; k++) picture(10000 * US, 6667 * US, 4000 * US, 30);
-		b2l_fb_finger_ns[1] = now + 3000 * US;
-		picture(26667 * US, 6667 * US, 4000 * US, 30);
-		for (unsigned k = 0; k < 10; k++) picture(10000 * US, 6667 * US, 4000 * US, 30);
-		b2l_fb_finger_ns[0] = now - 10000 * US;         /* it left while the last one was drawn */
-		picture(26667 * US, 6667 * US, 4000 * US, 30);
-		for (unsigned k = 0; k < 10; k++) picture(10000 * US, 6667 * US, 4000 * US, 30);
-		picture(26667 * US, 6667 * US, 4000 * US, 30);
-		b2l_fb_finger_ns[1] = now + 1000 * US;
-		picture(3000 * US, 30000 * US, 20000 * US, 60);
-	}
-	b2l_fb_pace_snapshot(pace);
-	b2l_fb_pace_causes(pace, out);
-	assert(out[0] == 30 && out[1] == 10 && out[13] == 10 && out[12] == 10 && out[14] == 666 && out[15] > pace[5] && out[15] < out[6]);
-	b2l_fb_finger_ns[0] = b2l_fb_finger_ns[1] = 0;
 	/* round 148: SwapEnd comes before the GPU is done. The figures are the picture's own, to its real end */
 	for (unsigned i = 0; i < 600; i++) picture(5000 * US, 11667 * US, 9500 * US, 45, 3000 * US, 9000 * US);
 	b2l_fb_pace_snapshot(pace);
