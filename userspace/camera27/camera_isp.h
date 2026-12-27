@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "camera_white.h"
 #include "hakios.camera.h"
 
 /*
@@ -148,6 +149,7 @@ struct isp {
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s or isp_own_tuning()'s, or none */
 	float           module[2];      /* red and blue over green that this very module gives for its maker's lamp (0: not known): for isp_own_tuning() */
 	bool            white;          /* the white balance has been set by a frame (until then: the first one's whole) */
+	struct white_rest settled;      /* camera_white.h (round 167) */
 	bool            guessed;        /* no frame had light enough to say it whole yet: some of what they say */
 	float           light;          /* the light another lens has just seen, in mired (0: none): isp_light() */
 	float           light_room;     /* and how far from it this one may go, more with every frame */

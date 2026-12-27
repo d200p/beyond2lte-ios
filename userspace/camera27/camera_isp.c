@@ -763,6 +763,7 @@ isp_light(struct isp *isp, float cct, float room)
 	isp->wb[0] = 1 / rg;
 	isp->wb[2] = 1 / bg;
 	isp->white = true;
+	white_begins(&isp->settled, 1e6f / cct);
 	isp->light = 1e6f / cct;
 	isp->light_room = room;
 }
@@ -913,6 +914,7 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	 */
 	const float trust = !own ? 1 : s->mean[1] <= 4 ? 0 : s->mean[1] >= 16 ? 1 : (float)(s->mean[1] - 4) / 12;
 	float share = 0.1f * trust;
+	bool guessed = false;           /* before this frame, and none has said it whole */
 
 	if (own && !isp->white) {
 		/* (the first frame with something to see: at once, or the viewfinder opened green and took a second to come round) */
@@ -922,7 +924,21 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 			r = 1 / rg + (r - 1 / rg) * trust;
 			b = 1 / bg + (b - 1 / bg) * trust;
 			share = isp->guessed ? 0.3f : 1;
+			guessed = isp->guessed;
 			isp->guessed = true;
+		}
+	}
+	if (own && isp->tuning->refs >= 2) {
+		const float mired = 1e6f / line_cct(isp->tuning, 1 / r, 1 / b);
+
+		if (!isp->white && !guessed) {
+			white_begins(&isp->settled, mired);
+		} else if (!white_moves(&isp->settled, 1e6f / isp_cct(isp), mired, trust)) {
+			return;
+		} else {
+			reference_at(isp->tuning, 1e6f / isp->settled.seen, &rg, &bg);
+			r = 1 / rg;
+			b = 1 / bg;
 		}
 	}
 	isp->white = isp->white || trust >= 1;

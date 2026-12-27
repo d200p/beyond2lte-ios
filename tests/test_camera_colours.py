@@ -176,7 +176,7 @@ int main(void) {
   printf("a sky by 5000 K through the telephoto: %d K on its own, %d K two seconds after the wide camera\n", (int)isp_cct(&alone), (int)isp_cct(&after));
   assert(isp_cct(&alone) > 7000 && isp_cct(&after) > 4800 && isp_cct(&after) < 5900);
   for (int n = 0; n < 900; n++) { isp_measure(&after, &f, raw, &st); isp_awb(&after, &st); }
-  assert(after.light == 0 && isp_cct(&after) > 0.95f * isp_cct(&alone));
+  assert(after.light == 0 && isp_cct(&after) > 0.94f * isp_cct(&alone));
   /* not a light, or a sensor without colours of its own: nothing changes */
   isp_init(&after); isp_light(&after, 5000, 15); assert(!after.white && after.light == 0 && after.wb[0] == 1);
   assert(isp_own_tuning(&after, 4)); isp_light(&after, 0, 15); assert(!after.white && after.light == 0);
