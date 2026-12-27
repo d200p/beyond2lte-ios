@@ -21,7 +21,8 @@ struct meth { const char *name, *types; IMP imp; }; typedef struct meth *Method;
 typedef struct cls { struct obj *isa_; const char *name; struct cls *up; struct meth m[12]; int n; } *Class;
 typedef struct obj { Class isa; struct obj *up, *view, *delegate, *target; SEL action; unsigned long taps; int cancels, begins, ends, editing, kept, seen; } *id;
 #define Nil ((Class)0)
-static const char *prog = "SpringBoard"; static const char *getprogname(void) { return prog; }
+static const char *prog = "SpringBoard"; static const char *test_progname(void) { return prog; }
+#define getprogname test_progname        /* a Mac has its own */
 static long boot_number(const char *a, const char *n, long o) { const char *p = strstr(a, n); return p ? p[strlen(n) + 1] - '0' : o; }
 static char said[300]; static int lines; static void console_line(const char *l) { strcpy(said, l); lines++; }
 static int pressed, refused; static int sysctlbyname(const char *n, void *o, size_t *os, void *v, size_t s) { NEED(!strcmp(n, "kern.b2l_side_key") && !o && !os && s == 4 && *(int *)v == 1); pressed++; return refused; }

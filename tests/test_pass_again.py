@@ -320,7 +320,7 @@ int main(int argc, char **argv)
 with tempfile.TemporaryDirectory(prefix='b2l-again-') as d:
     c, exe = Path(d) / 'again.c', Path(d) / 'again'
     c.write_text(SRC)
-    subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', str(c), '-o', str(exe)], check=True)
+    subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', str(c), '-o', str(exe)], check=True)
     for args in ([], ['off']):
         print(subprocess.run([str(exe)] + args, check=True, capture_output=True, text=True).stdout, end='')
 assert '#define PASS_AGAIN_AFTER        1200u' in MTL and 'if (++count < 600) {' in MTL     # the first two summaries are without it
