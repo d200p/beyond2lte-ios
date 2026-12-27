@@ -52,6 +52,14 @@ Out since 14 December 2026 (24C69). The port has some thirty addresses and entry
 answers of AMFI that are of 24B156 to the byte. Its files (13 GB, from Apple) have to be fetched, then all of those found again and the root
 written: a round of its own, with the owner's word for the download and for the write.
 
+## Left out of round 168 on purpose
+
+The owner asked for the whole list at once, done while nobody could press a key. What can shut the phone out, or takes away the way back while
+a build is new, waits for the owner to be there: the passcode and the encryption, the 24 MHz clock, the old root's 48 GiB. Not begun either:
+4K and more than 30 pictures a second, Live Photos, portraits and night, focus by phase, AirDrop with other phones, reading NFC tags (each
+several rounds with tries in the hand), and the panel's own scaler in place of the GPU's last step (0.5 ms a picture less at best; nobody can
+see over the cable what the panel shows).
+
 ## Looked at and closed
 
 - **FSEvents, `fileindexerd`**: went with the move to APFS; alive for the whole of boot 161.
@@ -66,6 +74,17 @@ Round 157 spares those that a file does not need (`docs/apfs-data-volume.md`, "T
 `apfs-rw: unmounted: ... commits ..., ... fsyncs, ... of them without a commit`, and `B2L UFS PERF` against boot 170 (1296 MB in the first
 three and a half minutes, 5 to 9 MB each half minute at rest). What is left then: the size of a transaction (the space manager and the bitmaps
 are written whole), and several calls in the same moment sharing one.
+
+## Three programs that end at the start (round 168)
+
+- **`analyticsd`**, three times with a bad address, each start. It asks IOReport for the plain numbers of the sort "field" (0x100), and
+  gets a list without one; its subscription fails; it takes its sample as made all the same, and looks a word up in a dictionary that is not
+  there. Every iPhone has such numbers. The energy of the processors, the GPU and the memory, measured here, is of that sort too now
+  (`B2LSensors.cpp`). To read: no `B2L CRASH: analyticsd`.
+- **`AppleVisionProApp`**, once, when iOS warms it up: RealityKit, which wants functions of Metal that are not there (`-reflectionWithOptions:`).
+  It is for who owns that device. Left.
+- **`MauiAUSP`, `KonaSynthesizer`** (LIBXPC 3) and the metrics' extensions (RunningBoard, 15): put away by iOS when they had done. No fault.
+- **`peakpowermanager`** ends with 1 at every start of its own: it finds none of the hardware by which an iPhone limits its peaks. Left.
 
 ## Boot 175: every application opened once
 
