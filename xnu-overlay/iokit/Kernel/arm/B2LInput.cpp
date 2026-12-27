@@ -19,9 +19,11 @@ extern "C" {
 #include "b2l_touch_pace.h"
 #include "b2l_touch_kinds.h"
 #include "b2l_touch_power.h"
+#include "b2l_touch_tap.h"
 }
 extern "C" int b2l_pmic_rw(uint32_t type,uint32_t reg,uint32_t func,uint8_t *v);    /* B2LMali.cpp: 0 done; func 0 read, 1 write */
 extern "C" void b2l_hid_key(int,int);
+extern "C" void b2l_touch_side_key(void);
 extern "C" void b2l_jack_line(int low);     /* B2LJack.h: the codec's line, gpa2-2, beside the side button's */
 extern "C" void b2l_power_request_recovery(void);
 extern "C" void b2l_hid_touch(int,int,int,int);
@@ -60,7 +62,10 @@ class B2LInput : public IOService {
     bool asking;        /* it has just got its power: that it does not answer yet is no failure */
     static bool powerRead(void*,uint8_t reg,uint8_t *v);
     static bool powerWrite(void*,uint8_t reg,uint8_t v);
-    void touchPower(uint64_t now,bool dark);
+    void touchPower(uint64_t now,bool dark,bool may);
+    struct b2l_touch_tap tap;      /* round 167: two taps in the dark */
+    uint64_t darkUS;               /* since when the display is off */
+    void touchTap(uint64_t now,bool dark,bool wanted);
     unsigned debounce[4],failures,keyLogs,transferLogs,timeoutUS;
     unsigned initAttempts;
     bool initPending;
@@ -223,13 +228,13 @@ bool B2LInput::start(IOService *provider){
     return true;
 }
 /* Round 164: the trial B2LBattery.cpp asks for in the dark, and its answer. */
-static volatile uint32_t gB2LTouchRestAsked,gB2LTouchRestAnswer,gB2LTouchRestTook;
+static volatile uint32_t gB2LTouchRestAsked,gB2LTouchRestAnswer,gB2LTouchRestTook,gB2LTouchListens;
 bool B2LInput::powerRead(void*,uint8_t reg,uint8_t *v){return b2l_pmic_rw(1,reg,0,v)==0;}
 bool B2LInput::powerWrite(void*,uint8_t reg,uint8_t v){return b2l_pmic_rw(1,reg,1,&v)==0;}
-void B2LInput::touchPower(uint64_t now,bool dark){
+void B2LInput::touchPower(uint64_t now,bool dark,bool may){
     const struct b2l_tp_io io={NULL,powerRead,powerWrite};
     if(power.answer==B2L_TP_NOT_ASKED&&gB2LTouchRestAsked)power.answer=B2L_TP_ASKED;
-    const enum b2l_tp_do what=b2l_tp_step(&power,&io,now,dark,gB2LTouchRestAsked!=0,touch&&!initPending);
+    const enum b2l_tp_do what=b2l_tp_step(&power,&io,now,dark,may&&gB2LTouchRestAsked!=0,touch&&!initPending);
     if(what==B2L_TP_FORGET||what==B2L_TP_QUIET){
         uint8_t off=0x11;       /* "sense off"; one that did not hear it is set up again all the same */
         if(what==B2L_TP_QUIET&&!writeCommand(&off,1))++transferFailures;
@@ -255,10 +260,54 @@ void B2LInput::touchPower(uint64_t now,bool dark){
     if(power.power_took!=gB2LTouchRestTook)__atomic_store_n(&gB2LTouchRestTook,power.power_took,__ATOMIC_RELEASE);
     __atomic_store_n(&gB2LTouchRestAnswer,(uint32_t)power.answer,__ATOMIC_RELEASE);
 }
+/* Round 167: SpringBoard has the side button pressed when an empty place is tapped twice (userspace/b2l-two-taps.h). */
+static volatile uint32_t gB2LSideKey;
+extern "C" void b2l_touch_side_key(void){__atomic_store_n(&gB2LSideKey,1,__ATOMIC_RELEASE);}
+/* Two taps on the dark glass are the power key. b2l_tap_wake=0 leaves it out. */
+void B2LInput::touchTap(uint64_t now,bool dark,bool wanted){
+    uint8_t wantedOnes[4]={0x91,0,0,B2L_TT_WANTED},look=0x93,mode[2]={0xe4,1},clear=0x62,is=0xff;
+    enum b2l_tt_do what=b2l_tt_step(&tap,now,dark,wanted,touch&&!initPending);
+    if(what==B2L_TT_GONE&&b2l_tt_told(&tap,now,command(0xe4,&is,1)&&is==1&&writeCommand(&clear,1)))what=B2L_TT_GO;
+    if(what==B2L_TT_GO){
+        if(touch){touch=false;liftAll();}
+        if(!writeCommand(wantedOnes,4)||!writeCommand(&look,1)||!writeCommand(mode,2))++transferFailures;
+        if(tap.nights==1&&tap.tries==1)b2l_diag_record("B2L TOUCH: in the dark it listens for two taps, in its low power mode\n");
+    }else if(what==B2L_TT_COME){
+        mode[1]=0;
+        if(!writeCommand(mode,2))++transferFailures;
+    }else if(what==B2L_TT_BACK&&command(0xe4,&is,1)&&is==0){
+        uint8_t boot=0,integrity=0,device[5]={0};
+        asking=true;setUpTouch(&boot,&integrity,device);asking=false;quiesce();
+        (void)b2l_tt_told(&tap,uptimeUS(),touch);
+        if(touch)failures=0;
+    }else if(what==B2L_TT_LEAVE){
+        b2l_diag_record("B2L TOUCH: it did not come back from its low power mode: set up the slow way, and not sent there again\n");
+        initAttempts=0;initPending=true;nextInitUS=now+100000;
+    }
+    if(tap.where==B2L_TT_LISTENING&&!(*(volatile uint32_t*)(gpio+0x24)&1u)){
+        uint8_t event[8]={0};
+        const bool read=command(0x60,event,8);
+        if(b2l_tt_event(&tap,read,event)&&!tap.held&&!stable[0]){
+            tap.held=true;tap.key=lastKeyUS=now;
+            b2l_cpu_touch_boost();b2l_hid_key(0,1);
+            if(tap.wakes<=8)b2l_diag_record("B2L TOUCH: two taps in the dark (%u so far; %u other events): the display is asked for\n",tap.wakes,tap.others);
+        }
+    }
+    if(__atomic_exchange_n(&gB2LSideKey,0,__ATOMIC_ACQ_REL)&&!dark&&!tap.held&&!stable[0]){
+        tap.held=true;tap.key=lastKeyUS=now;b2l_hid_key(0,1);
+    }
+    if(tap.held&&now-tap.key>=80000){tap.held=false;b2l_hid_key(0,0);}
+    __atomic_store_n(&gB2LTouchListens,tap.where==B2L_TT_LISTENING?1u:0u,__ATOMIC_RELEASE);
+}
 /* In the dark: off and on once, and if that is not to be, told to look for no finger, once. Whether one of the two is in force from
  * now on; not asked any more when the display was on all along. */
 extern "C" bool b2l_touch_rest_trial(void);
 extern "C" bool b2l_touch_rest_trial(void){
+    if(__atomic_load_n(&gB2LTouchListens,__ATOMIC_ACQUIRE)){
+        __atomic_store_n(&gB2LTouchRestAsked,1,__ATOMIC_RELEASE);      /* (for a chip that is not sent there again) */
+        b2l_diag_record("B2L TOUCH: its rest in the dark: it listens for two taps, and keeps its power for that\n");
+        return true;
+    }
     uint32_t answer=B2L_TP_ASKED;
     __atomic_store_n(&gB2LTouchRestAsked,1,__ATOMIC_RELEASE);
     for(unsigned i=0;i<300&&answer!=B2L_TP_GOOD&&answer!=B2L_TP_BAD&&answer!=B2L_TP_HUSH;++i){
@@ -301,7 +350,7 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     if(s->initPending && begin>=s->nextInitUS)s->initializeTouch();
     bool displayOff=b2l_fb_display_is_off()!=0;
     if(displayOff && !s->touchResting){
-        s->touchResting=true;
+        s->touchResting=true;s->darkUS=begin;
         /* no finger left down while the reads stop */
         s->liftAll();
     }else if(!displayOff && s->touchResting){
@@ -311,7 +360,12 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
         if(s->touch && !s->writeCommand(&clear,1))++s->transferFailures;
     }
     const bool dark=displayOff&&(s->lastKeyUS==0||begin-s->lastKeyUS>=3000000);
-    s->touchPower(begin,dark);
+    static int tapWake=-1;
+    if(tapWake<0){tapWake=1;PE_parse_boot_argn("b2l_tap_wake",&tapWake,sizeof(tapWake));}
+    /* A key in the dark has the glass ready before the picture; the key that turned the display off is no such key. */
+    const bool listen=displayOff&&!(s->lastKeyUS>s->darkUS&&begin-s->lastKeyUS<2000000);
+    s->touchTap(begin,listen,tapWake!=0&&s->power.where==B2L_TP_POWERED);
+    s->touchPower(begin,dark,!b2l_tt_mine(&s->tap,tapWake!=0));
     const bool pending=!(*(volatile uint32_t*)(s->gpio+0x24)&1u);
     if(!b2l_touch_pace_any(&s->pace)&&s->pace.hz!=b2l_touch_hz_set(-1)){
         s->pace.hz=b2l_touch_hz_set(-1);
@@ -397,6 +451,7 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     bool settling=false;
     for(unsigned k=0;k<4;++k)settling=settling||s->candidate[k]!=s->stable[k];
     if(!displayOff&&s->touch&&s->pace.hz&&b2l_touch_pace_any(&s->pace))sender->setTimeoutUS(b2l_touch_pace_wait(&s->pace,end));
+    else if(b2l_tt_soon_ms(&s->tap)!=0||s->tap.held)sender->setTimeoutMS(10);
     else if(b2l_tp_soon_ms(&s->power,dark)!=0)sender->setTimeoutMS(b2l_tp_soon_ms(&s->power,dark));
     else sender->setTimeoutMS(displayOff?(settling?B2L_INPUT_SETTLE_MS:B2L_INPUT_STANDBY_MS):b2l_touch_poll_ms(&s->line,B2LSecTsTouchesDown(&s->touches)!=0,s->lastEventUS,begin));
 }

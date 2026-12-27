@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "b2l-peak.h"
 
 #define NAME            "com.apple.thermalmonitor.ageAwareMitigationState"
 #define NOT_SLOWED_DOWN 2
@@ -59,6 +60,10 @@ aging_thread(void *arg)
 	for (int i = 0; i < 60 && !b2l_gpu_log(line); i++) {
 		sleep(1);
 	}
+	status = b2l_peak_say();
+	snprintf(line, sizeof(line), "battery's peak: its limit of %d mOhm %s (status %u, user %u)", B2L_PEAK_MILLIOHMS,
+	    status == NOTIFY_STATUS_OK ? "said to powerd" : "is not for this program to say", (unsigned)status, (unsigned)getuid());
+	b2l_gpu_log(line);
 	return NULL;
 }
 

@@ -49,6 +49,7 @@
 #include <unistd.h>
 
 #include "b2l-motion.h"
+#include "b2l-peak.h"
 
 #define B2L_KBD_INTERVAL_NS 2000000000ull
 
@@ -672,6 +673,7 @@ screen_install(const char *args)
 
 #include "b2l-picture.h"
 #include "b2l-camera-app.h"
+#include "b2l-two-taps.h"
 
 /* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
 static int
@@ -745,6 +747,10 @@ b2l_kbd_start(void)
 	log_handle = os_log_create("dev.b2l.kbd", "keyboard");
 	motion_start();
 	if (strcmp(getprogname(), "locationd") == 0) {
+		const uint32_t peak = b2l_peak_say();
+		if (peak != 0) {
+			os_log(log_handle, "the battery's peak: its limit is not told: %{public}u", peak);
+		}
 		return;                 /* a program without a keyboard */
 	}
 #ifdef B2L_KBD_BOOT_ARGS        /* tests/test_kbd_library.py, on a Mac */
@@ -765,6 +771,7 @@ b2l_kbd_start(void)
 		screen_install(args);
 		picture_install(args);
 		camera_app_install(args);
+		taps_install(args);
 #ifdef B2L_IPA_LIBRARY
 		/* Round 153: the installer of .ipa files (userspace/ipa27), a library of its own, in SpringBoard alone. */
 		if (strcmp(getprogname(), "SpringBoard") == 0 && boot_number(args, "b2l_ipa", 1) == 1) {

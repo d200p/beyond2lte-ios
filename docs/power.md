@@ -227,6 +227,18 @@ backboardd's library says it now (`userspace/b2l-aging.c`): 2, "not slowed down"
 age. To read: `battery's age: the phone is not slowed down because of it: said to iOS`. Settings should then say 70 % and, below 80, that the
 battery wants service. Not seen on the phone yet.
 
+## Round 167: "this iPhone cannot determine" the battery's peak
+
+Boot 177: the health is there, 71 %, and below it Settings cannot say whether the battery still gives the phone its peak. powerd's own log has
+the reason: `flags=34603012 state=5`, and before it `Battery P0 threshold is not set`. It holds the cell's inner resistance (`WeightedRa` of
+the pack) against a limit it is told in the state of `com.apple.system.batteryHealth.p0Threshold`, by the peak power manager of an iPhone,
+and with a limit of 0 the flag 0x2000000 makes state 5 of it: not to be determined.
+
+The resistance is measured here: the fuel gauge works it out from how the cell's voltage falls under load (RCell, register 0x14), and the
+kernel publishes it now. The limit is this phone's own (`userspace/b2l-peak.h`, with the reckoning): 130 mOhm. Below it Settings says the
+battery gives the normal peak, above it that it no longer does. To read: `the cell's inner resistance is N mOhm (register 0x14 = ...)` and
+`battery's peak: its limit of 130 mOhm`. Names below `com.apple.system` are root's, so locationd says it.
+
 ## Round 161: the disk's supply drew 460 mW all night, and why none of the seven measures had ever run
 
 Written and tested on the computer; the phone has not run it yet.

@@ -71,6 +71,10 @@ int main(void){
   q.fullcapnom=3600;x=run(q);assert(x.nominal_known&&x.nominal_mah==3600);
   const uint16_t bad[]={0,3601,0xffff,818,1};for(unsigned i=0;i<5;i++){q.fullcapnom=bad[i];x=run(q);assert(!x.nominal_known&&x.nominal_mah==2100);}
   q.fullcapnom=819;x=run(q);assert(x.nominal_known);q.designcap=0;x=run(q);assert(!x.nominal_known&&x.nominal_mah==2100);}
+ /* Round 167: the cell's resistance, half of what the register says at 10 mOhm; none that no cell has. */
+ {struct b2l_battery_raw q=r;q.rcell=819;struct b2l_battery_state x=run(q);assert(x.milliohms==99);
+  const uint16_t bad[]={0,1,163,4924,0xffff};for(unsigned i=0;i<5;i++){q.rcell=bad[i];x=run(q);assert(!x.milliohms);}
+  q.rcell=164;x=run(q);assert(x.milliohms==20);q.rcell=4915;x=run(q);assert(x.milliohms==599);}
  /* Clamps and plausibility. */
  r.repsoc=0x64FF;s=run(r);assert(s.percent==100&&s.valid);
  r.repsoc=0x6600;s=run(r);assert(!s.valid);

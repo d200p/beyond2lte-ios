@@ -139,6 +139,9 @@ AppleSmartBatteryPack::apply(const struct b2l_battery_state *s)
 	AppleSmartBattery::dictNumber(data, "Voltage", s->millivolts);
 	AppleSmartBattery::dictNumber(data, "AverageCurrent", s->avg_milliamps);
 	AppleSmartBattery::dictNumber(data, "CycleCount", s->cycles);
+	/* Round 167: in thousandths of an ohm. powerd holds it against the limit it is told (userspace/b2l-peak.h), and Settings
+	 * says from that whether the battery still gives the phone its peak. */
+	if (s->milliohms) AppleSmartBattery::dictNumber(data, "WeightedRa", s->milliohms);
 	AppleSmartBattery::dictNumber(data, "StateOfCharge", s->percent);
 	AppleSmartBattery::dictNumber(data, "FullyCharged", s->full ? 1 : 0);
 	if (s->temp_valid) {
@@ -987,6 +990,7 @@ B2LBattery::sample()
 			if (readFG(B2L_FG_AVGCURRENT, &v)) raw.avgcurrent = (int16_t)v;
 			if (readFG(B2L_FG_TEMP, &v)) raw.temp = (int16_t)v;
 			if (readFG(B2L_FG_AVGSYSTEM, &v)) raw.avgsystem = v;
+			if (readFG(B2L_FG_RCELL, &v)) raw.rcell = v;
 		}
 		uint8_t c[3];
 		if (readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3)) {
@@ -1103,6 +1107,8 @@ B2LBattery::sample()
 		b2l_diag_record("B2L BATTERY: the cell holds %u mAh when full of the %u it had new (%u%%), %s; at the load of now the gauge "
 		    "reckons %u\n", s.nominal_mah, s.design_mah, s.design_mah != 0 ? s.nominal_mah * 100 / s.design_mah : 0,
 		    s.nominal_known ? "the gauge's own nominal capacity" : "THE LOAD'S OWN, the nominal one is not to be believed", s.full_mah);
+		b2l_diag_record("B2L BATTERY: the cell's inner resistance is %u mOhm (register 0x14 = 0x%x%s)\n", s.milliohms, raw.rcell,
+		    s.milliohms != 0 ? "" : ": not believed");
 		if (pack != NULL) pack->registerService();
 		if (relay != NULL) relay->registerService();
 		battery->registerService();
