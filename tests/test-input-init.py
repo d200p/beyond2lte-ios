@@ -19,7 +19,7 @@ static uint64_t tick=123;
 void b2l_diag_record(const char*,...){}
 struct Op {bool write;unsigned cmd;std::vector<uint8_t> bytes;bool ok;};
 struct B2LInput {
- unsigned initAttempts=0,timeoutUS=20000,quiesced=0;bool touch=false,initPending=false;
+ unsigned initAttempts=0,inits=0,timeoutUS=20000,quiesced=0;bool touch=false,initPending=false,worked=false;
  uint64_t nextInitUS=0;bool timing=true;std::vector<Op> ops;unsigned next=0;
  bool slowBus=false;alignas(uint32_t) uint8_t backing[64]={};uint8_t*gpio=backing;
  uint32_t r(unsigned off){assert(off==0x60||off==0x64||off==0x68);return timing?1:0;}
@@ -51,6 +51,10 @@ int main(){
   s.initializeTouch();assert(s.initAttempts==i&&!s.touch&&s.initPending==(i<4));
   /* the last two at the timing the firmware left */
   assert(s.slowBus==(i>=3)&&s.timeoutUS==(i>=3?20000u:3000u));tick=s.nextInitUS;}}
+ // One that worked once is asked for as long as it takes: the way back from every dark.
+ {B2LInput s;s.good();s.initializeTouch();assert(s.touch&&s.worked);s.touch=false;s.initAttempts=0;
+  for(unsigned i=1;i<=30;++i){s.next=0;s.ops={{false,0x22,{0,0,0,0,0},false}};s.initializeTouch();assert(!s.touch&&s.initPending);tick=s.nextInitUS;}
+  s.good();s.initializeTouch();assert(s.touch&&!s.initPending);}
  // Missing inherited timing never touches sensor and never schedules another attempt.
  {B2LInput s;s.timing=false;s.initializeTouch();assert(!s.touch&&!s.initPending&&s.next==0&&s.timeoutUS==3000);}
  // Every read/write failure aborts setup and cannot report ready.

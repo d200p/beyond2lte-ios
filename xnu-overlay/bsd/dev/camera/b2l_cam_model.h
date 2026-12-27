@@ -759,6 +759,47 @@ b2l_cam_white_measured(const uint8_t rom[B2L_CAM_WHITE_BYTES])
 }
 
 #define B2L_CAM_LENS_STEP       24u             /* the walk to rest: thrown there it knocks */
+
+/*
+ * Where the lens stood for a frame (round 170). Until now a frame said where the lens had been told to go last; which frames showed
+ * that was left to iOS's side to guess, and boot 182's photographs were out of focus by a step for it. A sensor reads its lines one
+ * after the other: the middle of the picture, where the focus is looked for, was exposed for a while that ended about half a frame before
+ * the frame did. B2L_CAM_LENS_MOVED: it was told to go elsewhere so shortly before that, or during it, that the middle is of two places.
+ */
+#define B2L_CAM_LENS_MOVES      6u
+#define B2L_CAM_LENS_LATE_NS    5000000ull      /* half its way after so long, */
+#define B2L_CAM_LENS_REST_NS    12000000ull     /* and still */
+#define B2L_CAM_LENS_MOVED      0x10000u
+struct b2l_cam_lens_moves {
+	struct { uint32_t at; uint64_t told; } q[B2L_CAM_LENS_MOVES];   /* the last one first */
+};
+static inline void
+b2l_cam_lens_told(struct b2l_cam_lens_moves *m, uint32_t at, uint64_t now)
+{
+	for (unsigned i = B2L_CAM_LENS_MOVES - 1; i > 0; i--) {
+		m->q[i] = m->q[i - 1];
+	}
+	m->q[0].at = at;
+	m->q[0].told = now;
+}
+static inline uint32_t
+b2l_cam_lens_of(const struct b2l_cam_lens_moves *m, const struct b2l_cam_sensor *s, const struct b2l_cam_exposure *e, uint64_t ended)
+{
+	const uint64_t frame = B2L_CAM_FRAME_NS(s, s->frame_lines), exposed = B2L_CAM_FRAME_NS(s, e->lines);
+	/* (from the first of the middle's lines on, to the last's end) */
+	const uint64_t back = frame / 4 * 3 + exposed + B2L_CAM_LENS_REST_NS, from = ended > back ? ended - back : 0, to = ended - (ended > frame / 8 ? frame / 8 : 0);
+	const uint64_t half = frame / 2 + exposed / 2 + B2L_CAM_LENS_LATE_NS, middle = ended > half ? ended - half : 0;
+	bool moved = false;
+	unsigned i = 0;
+
+	for (unsigned k = 0; k + 1 < B2L_CAM_LENS_MOVES; k++) {
+		moved = moved || (m->q[k].told > from && m->q[k].told < to && m->q[k].at != m->q[k + 1].at);
+	}
+	while (i + 1 < B2L_CAM_LENS_MOVES && m->q[i].told > middle) {
+		i++;
+	}
+	return m->q[i].at | (moved ? B2L_CAM_LENS_MOVED : 0);
+}
 #define B2L_CAM_NO_FOCUS        0xffffffffu
 
 /* ---- the wide camera's iris (round 152) ----------------------------------------------------------------------------------- */

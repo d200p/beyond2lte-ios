@@ -254,9 +254,31 @@ static void memory(void)
 }
 static unsigned puts_of[2]; static uint32_t phy_regs[0x140];
 static void put(void *ctx, uint32_t reg, uint32_t mask, uint32_t value) { (void)ctx; assert(reg < 0x500 && (reg & 3) == 0 && (value & ~mask) == 0); phy_regs[reg / 4] = (phy_regs[reg / 4] & ~mask) | value; puts_of[0]++; }
+/* round 170: the lens a frame says it saw, against the frame's middle line by line, for any moment it was told to go */
+static void lens_seen(void)
+{
+	unsigned still = 0, all = 0;
+	for (unsigned which = B2L_CAM_WIDE; which <= B2L_CAM_TELE; which++) for (unsigned part = 0; part < 3; part++) for (int told_us = -5000; told_us < 120000; told_us += 313) {
+		const struct b2l_cam_sensor *s = &b2l_cam_sensors[which]; struct b2l_cam_lens_moves m; const uint64_t base = 10 * 1000000000ull, frame = B2L_CAM_FRAME_NS(s, s->frame_lines), told = base + (uint64_t)((int64_t)told_us * 1000);
+		struct b2l_cam_exposure e = { 0 }; e.lines = part == 0 ? s->frame_lines / 100 + 1 : part == 1 ? s->frame_lines / 2 : s->frame_lines - s->margin; e.frame = s->frame_lines; memset(&m, 0, sizeof(m));
+		b2l_cam_lens_told(&m, 338, base - 1000000000ull); b2l_cam_lens_told(&m, 386, told);
+		for (unsigned n = 1; n < 6; n++) {
+			const uint64_t ended = base + n * frame; const uint32_t is = b2l_cam_lens_of(&m, s, &e, ended); unsigned before = 0, after = 0, between = 0;
+			for (unsigned line = 30; line <= 70; line++) for (unsigned k = 0; k <= 10; k++) {      /* a line's exposure ends as it is read out */
+				const uint64_t at = ended - frame + frame * line / 100 - B2L_CAM_FRAME_NS(s, e.lines) * k / 10;
+				if (at < told) before++; else if (at >= told + B2L_CAM_LENS_REST_NS) after++; else between++;
+			}
+			all++;
+			if ((is & B2L_CAM_LENS_MOVED) == 0) { still++; assert(between == 0 && (before == 0 || after == 0) && is == (before ? 338u : 386u)); }
+			else if (between == 0 && before > 4 * after) assert((is & 0xffff) == 338); else if (between == 0 && after > 4 * before) assert((is & 0xffff) == 386);
+		}
+	}
+	assert(still > all / 2);
+}
+
 int main(void)
 {
-	supplies(); beat(); ways(); tables(); exposure(); memory();
+	lens_seen(); supplies(); beat(); ways(); tables(); exposure(); memory();
 	for (uint32_t c = 1; c < B2L_CAM_COUNT; c++) {
 		const struct b2l_cam_sensor *s = &b2l_cam_sensors[c];
 		memset(phy_regs, 0, sizeof(phy_regs)); puts_of[0] = 0;

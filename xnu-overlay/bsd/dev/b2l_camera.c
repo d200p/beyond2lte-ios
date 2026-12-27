@@ -328,6 +328,7 @@ static struct {
 	uint32_t gain_most;
 	bool lens;
 	uint32_t lens_at;
+	struct b2l_cam_lens_moves lens_moves;
 	struct b2l_cam_lens_places places;
 	struct wires iris_bus;
 	struct b2l_cam_iris iris;
@@ -1164,6 +1165,7 @@ lens_go(uint32_t position)
 		return false;
 	}
 	cam.lens_at = position > B2L_CAM_LENS_MOST ? B2L_CAM_LENS_MOST : position;
+	b2l_cam_lens_told(&cam.lens_moves, cam.lens_at * 2, now_ns());
 	return true;
 }
 
@@ -2695,7 +2697,8 @@ frame_give(struct uio *uio, uint32_t slot)
 	const struct b2l_cam_sensor *s = cam.s;
 	/* a frame that was waiting may be the one before the last: then what it was exposed with is the older too */
 	const uint64_t one = B2L_CAM_FRAME_NS(s, cam.exposures.q[0].frame);
-	const struct b2l_cam_exposure e = b2l_cam_exposure_of(&cam.exposures, s, cam.sure || cam.ended_at < one ? cam.ended_at : cam.ended_at - one);
+	const uint64_t ended = cam.sure || cam.ended_at < one ? cam.ended_at : cam.ended_at - one;
+	const struct b2l_cam_exposure e = b2l_cam_exposure_of(&cam.exposures, s, ended);
 	const uint8_t *frame = ring + slot * cam.slot_bytes;
 	const uint32_t stride = B2L_CAM_STRIDE(s), line = B2L_CAM_LINE(s);
 	const user_ssize_t asked = uio_resid(uio);
@@ -2723,14 +2726,14 @@ frame_give(struct uio *uio, uint32_t slot)
 	h.frame_lines_max = b2l_cam_frame_most(s);
 	h.margin = s->margin;
 	h.sensor = cam.given_as;
-	h.focus = cam.lens ? cam.lens_at * 2 : B2L_CAM_NO_FOCUS;
+	h.focus = cam.lens ? b2l_cam_lens_of(&cam.lens_moves, s, &e, ended) : B2L_CAM_NO_FOCUS;
 	h.focus_far = cam.lens ? cam.places.far * 2u : 0;
 	h.focus_near = cam.lens ? cam.places.near * 2u : 0;
 	h.lenses = lenses_now();
 	h.module_red = white_known[cam.which].red;
 	h.module_blue = white_known[cam.which].blue;
 	h.whole = cam.whole ? 2 : (wholes & 1u << cam.which) != 0 && !whole_bad[cam.which] ? 1 : 0;
-	h.aperture = b2l_cam_iris_of(&cam.iris, s, &e, cam.sure || cam.ended_at < one ? cam.ended_at : cam.ended_at - one);
+	h.aperture = b2l_cam_iris_of(&cam.iris, s, &e, ended);
 	error = uiomove((const char *)&h, (int)sizeof(h), uio);
 	if (error != 0 || uio_resid(uio) <= 0) {
 		return error;           /* a buffer the size of the header asks what the frames are */

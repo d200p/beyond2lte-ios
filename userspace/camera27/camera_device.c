@@ -387,6 +387,7 @@ format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov
 
 /* ---- the stream ------------------------------------------------------------------------------------- */
 
+#define PHOTO_PATIENCE 20       /* frames, two thirds of a second, that a photograph waits for the focus */
 #define HELD    3               /* the moving pictures kept from the pool after they are given (see deliver) */
 
 struct output {
@@ -1151,8 +1152,8 @@ merged_frames(uint8_t *const *frame, unsigned n, const uint8_t *dark, isp_apply 
 		return NULL;
 	}
 	say("%u of %u frames made one in %.0f ms, like number %u: the noise's square is %.0f%% of one frame's, measured %.2f times what "
-	    "was reckoned; moved %d sites; %s", merged->frames, n, (double)(camera_now_us() - from) / 1000, first, merged->mean * 100, merged->noise,
-	    merged->moved, merged->times > 1 ? "and a darker one for the lights" : "no darker one");
+	    "was reckoned; moved %d sites; the lights by a frame %.2f times darker (1: none)", merged->frames, n, (double)(camera_now_us() - from) / 1000, first, merged->mean * 100, merged->noise,
+	    merged->moved, merged->times);
 	*f = header[first];
 	*raw = bytes[first];
 	return merged;
@@ -1415,9 +1416,16 @@ picture_photograph(const struct made *m, struct isp *isp, uint8_t *const *frame,
 		}
 	}
 	if (still) {
+		int blur = 0, black = 0;
+		struct isp_look *look = scion_boot_arg_number("cam_look", 1) != 0 ? isp_look(isp, job.f, job.raw, &blur, &black) : NULL;
+
+		isp->look = look;
+		say("its edges are %d hundredths of a site wide, its black is at %d thousandths of white", blur, black);
 		isp_render_still(isp, job.f, job.raw, CVPixelBufferGetBaseAddressOfPlane(m->draw, 0), CVPixelBufferGetBytesPerRowOfPlane(m->draw, 0),
 		    CVPixelBufferGetBaseAddressOfPlane(m->draw, 1), CVPixelBufferGetBytesPerRowOfPlane(m->draw, 1), m->width, m->height,
 		    m->format == PF_420V, run);
+		isp->look = NULL;
+		isp_look_free(look);
 	} else {
 		run(job.pieces, &job, render_piece);
 	}
@@ -1426,7 +1434,7 @@ picture_photograph(const struct made *m, struct isp *isp, uint8_t *const *frame,
 	/* (what a photograph's colours and its sharpness hang on, beside it) */
 	say("a photograph of %ux%u made of a sensor's %ux%u in %.0f ms; camera %u, white by %.0f K (red %.2f, blue %.2f), the lens at %d (%u far, %u near)",
 	    m->width, m->height, job.f->width, job.f->height, (double)(camera_now_us() - from) / 1000, job.f->sensor, (double)isp_cct(isp), (double)isp->wb[0],
-	    (double)isp->wb[2], job.f->focus == HAKIOS_CAMERA_NO_FOCUS ? -1 : (int)job.f->focus, job.f->focus_far, job.f->focus_near);
+	    (double)isp->wb[2], job.f->focus == HAKIOS_CAMERA_NO_FOCUS ? -1 : (int)(job.f->focus & ~HAKIOS_CAMERA_FOCUS_MOVED), job.f->focus_far, job.f->focus_near);
 }
 
 /* drawn: the buffer is let go of, and says what it is */
@@ -2105,6 +2113,7 @@ worker(void *context)
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u, want = s->camera->sensor, tele = 0, lenses = 0;
 	unsigned iris_frames = 0;
+	unsigned patience = 0;                          /* frames a photograph has waited for the focus */
 	uint32_t whole_failed = 0;                      /* the sensors that were asked for every pixel, and it was not right */
 	bool switched = false, on_tele = false, tele_failed = false, own_failed = false, turned;
 
@@ -2409,7 +2418,12 @@ worker(void *context)
 		/* (there was somebody who may ask for one, as of that frame: then this one is kept) */
 		const bool photographs = w->photographs;
 
-		const bool wanted = __atomic_load_n(&s->stills_wanted, __ATOMIC_RELAXED) > 0;
+		/* the focus first, as a camera does (round 170): not while the lens goes to and fro, but not for ever either */
+		const bool asked = __atomic_load_n(&s->stills_wanted, __ATOMIC_RELAXED) > 0;
+		const bool unsharp = asked && af_searching(&af) && !s->ending && patience < PHOTO_PATIENCE;
+
+		patience = !asked ? 0 : patience + unsharp;
+		const bool wanted = asked && !unsharp;
 		const bool every = wanted && s->graph_running && !holds && whole_now(s, f, whole_failed);
 		const bool waits = !every && bracket_goes(&bracket, &s->past, device, &isp, f, &st, s->graph_running && wanted && s->past.frames > 0);
 
@@ -2434,8 +2448,9 @@ worker(void *context)
 			    frames_for(f), &p->whole)) {
 				const struct hakios_camera_frame *first = (const void *)p->whole.frame[0];
 
-				say("every pixel: %u frames of %ux%u%s in %.0f ms; the viewfinder's levels are %.2f times theirs, %.0f%% apart", p->whole.frames,
-				    first->width, first->height, p->whole.dark != NULL ? " and a darker one" : "", (double)(camera_now_us() - from) / 1000,
+				say("every pixel: %u frames of %ux%u%s (%u said to be it were not) in %.0f ms; the viewfinder's levels are %.2f times theirs, %.0f%% apart",
+				    p->whole.frames, first->width, first->height, p->whole.dark != NULL ? " and a darker one" : "", p->whole.early,
+				    (double)(camera_now_us() - from) / 1000,
 				    p->whole.level, p->whole.apart * 100);
 				p->isp = isp;
 				p->isp.tuning = NULL;           /* (this thread's, which another sensor's takes the place of) */

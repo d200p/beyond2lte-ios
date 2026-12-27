@@ -658,7 +658,19 @@ merge_lit(float top)
  * much darker, that is such an edge, and the brightest cell beside it is taken; or something was there that has moved: nobody
  * knows what is behind it, and all four of its sites are as white as white gets (left as it is, or one by one, it would be pink
  * or green beside what is brighter).
+ *
+ * The sites the others saw well say how bright the cell is, too (round 170): half of it a rail and half the sky, its red is half the
+ * sky's, and its green and blue from the darker frame were the whole sky's: a cyan line along every rail (boot 182). So what comes
+ * from the darker one is as bright as those say, where the two do not agree by more than the noise.
  */
+static float
+merge_agree(float is, float reckoned)
+{
+	const float r = reckoned > 0.04f * WHITE ? is / reckoned : 1, apart = (0.85f - r) / 0.15f, whole = apart < 0 ? 0 : apart > 1 ? 1 : apart;
+
+	return 1 + whole * (r - 1);
+}
+
 static void
 merge_lights(const struct merge *m, int x, int y, float tile[4][8][8])
 {
@@ -707,11 +719,25 @@ merge_lights(const struct merge *m, int x, int y, float tile[4][8][8])
 					}
 				}
 			}
-			for (int c = 0; c < 4; c++) {
-				const float had = tile[c][j][i], v = (had / WHITE - 0.4f) / 0.4f, full = v < 0 ? 0 : v > 1 ? 1 : v;
-				const float beside = (1 - here) * lit[bj][bi], unknown = 1 - here - beside;
+			const float beside = (1 - here) * lit[bj][bi], known = here + beside, unknown = 1 - known;
+			float full[4], from[4], is = 0, reckoned = 0;
 
-				tile[c][j][i] += share[j][i] * (full * here * (other[c][j][i] - had) + full * beside * (other[c][bj][bi] - had) + unknown * (white - had));
+			for (int c = 0; c < 4; c++) {
+				const float v = (tile[c][j][i] / WHITE - 0.4f) / 0.4f;
+
+				full[c] = v < 0 ? 0 : v > 1 ? 1 : v;
+				from[c] = known > 0 ? (here * other[c][j][i] + beside * other[c][bj][bi]) / known : 0;
+				is += (1 - full[c]) * tile[c][j][i];
+				reckoned += (1 - full[c]) * from[c];
+			}
+			const float as = merge_agree(is, reckoned);
+
+			for (int c = 0; c < 4; c++) {
+				const float had = tile[c][j][i], least = from[c] < had ? from[c] : had;
+				/* (never less than the others saw: they were full) */
+				const float now = as * from[c] < least ? least : as * from[c];
+
+				tile[c][j][i] += share[j][i] * (full[c] * known * (now - had) + unknown * (white - had));
 			}
 		}
 	}
@@ -894,6 +920,59 @@ merge_measured(const struct merge *m)
 	return (struct still_grain){ (float)per, (float)reading };
 }
 
+/*
+ * What a frame says it was exposed with is what the sensor was told, and when it does as it is told is reckoned. The ultra-wide
+ * camera's darker frame was none (boot 182): as bright as the others, and made four times brighter still, it turned the sky cyan. So the
+ * sites themselves are asked: those the first saw well, a brighter one more than a dim one, and of their answers the middle one,
+ * whatever moves or stands before the sky. `sure': most say the same, and then it is their mean.
+ */
+float
+isp_lighter(const struct hakios_camera_frame *f, const uint8_t *raw, const struct hakios_camera_frame *d, const uint8_t *dark_raw, bool *sure)
+{
+	enum { ROWS = 144, GROUPS = 256, FINE = 16, MOST = 24 * FINE };
+	const int black = (int)f->black;
+	uint32_t one[MOST + 1] = { 0 }, other[MOST + 1] = { 0 }, all = 0, below = 0, near_one = 0, near_other = 0;
+	int middle = 0;
+
+	*sure = false;
+	if (f->width != d->width || f->height != d->height || f->stride != d->stride) {
+		return 0;
+	}
+	for (uint32_t j = 0; j < ROWS; j++) {
+		/* (a line of each kind in turn: all four sites of a cell) */
+		const size_t y = (((2 * j + 1) * f->height / (2 * ROWS)) & ~1u) + (j & 1);
+		const uint8_t *u = raw + y * f->stride, *v = dark_raw + y * f->stride;
+
+		for (uint32_t i = 0; i < GROUPS; i++) {
+			const size_t x = (size_t)((2 * i + 1) * (f->width / 4) / (2 * GROUPS)) * 5;
+
+			for (int k = 0; k < 4; k++) {
+				const int a = (u[x + k] << 2 | (u[x + 4] >> 2 * k & 3)) - black, b = (v[x + k] << 2 | (v[x + 4] >> 2 * k & 3)) - black;
+
+				if (a > 48 && a < (int)(0.6f * WHITE)) {
+					const int at = b < 1 ? MOST : (FINE * a + b / 2) / b;
+
+					one[at < MOST ? at : MOST] += (uint32_t)a;
+					other[at < MOST ? at : MOST] += (uint32_t)(b < 0 ? 0 : b);
+					all += (uint32_t)a;
+				}
+			}
+		}
+	}
+	if (all < ROWS * GROUPS * 4) {
+		return 0;                       /* (a hundredth of them, middling) */
+	}
+	while (middle < MOST && (below += one[middle]) < all / 2) {
+		middle++;
+	}
+	for (int at = middle - middle / 4; at <= middle + middle / 4 + 1 && at <= MOST; at++) {
+		near_one += one[at];
+		near_other += other[at];
+	}
+	*sure = middle < MOST && near_one > all / 5 * 3 && near_other != 0;
+	return *sure ? (float)near_one / (float)near_other : (float)middle / FINE;
+}
+
 static float
 merge_light(const struct hakios_camera_frame *f)
 {
@@ -934,9 +1013,12 @@ isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw,
 	}
 	if (dark != NULL && dark_raw != NULL && merge_light(dark) > 0 && dark->width == n->width && dark->height == n->height && dark->stride == n->stride &&
 	    dark->sensor == n->sensor && dark->bayer == n->bayer && dark->black == n->black && dark->aperture == n->aperture) {
-		const float times = merge_light(n) / merge_light(dark);
+		bool sure;
+		const float said = merge_light(n) / merge_light(dark), seen = isp_lighter(n, raw[0], dark, dark_raw, &sure);
+		/* (as it is said where the two are one but for the measure's own error, or nobody knows) */
+		const float times = sure && (seen > 1.06f * said || seen < 0.94f * said) ? seen : said;
 
-		m.dark = times > MERGE_LIGHT && times <= 16;
+		m.dark = said > MERGE_LIGHT && times > MERGE_LIGHT && times <= 16 && !(seen > 0 && seen * seen < said);
 		m.frame[m.frames] = (struct merge_frame){ .f = dark, .raw = dark_raw, .times = times };
 	}
 	const unsigned count = m.frames + m.dark;

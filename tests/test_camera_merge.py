@@ -84,6 +84,27 @@ static void lit_errors(const struct isp_merged *m, double light, int from, int t
 }
 static double luma_at(int x, int y) { double s = 0; for (int j = -4; j < 5; j++) for (int i = -4; i < 5; i++) s += Y[(2 * y + j) * (PW + 11) + 2 * x + i]; return s / 81; }
 static void chroma_at(int x, int y, double c[2]) { c[0] = c[1] = 0; for (int j = -3; j < 4; j++) for (int i = -3; i < 4; i++) { const uint8_t *p = C + (y + j) * (PW + 6) + 2 * (x + i); c[0] += (p[0] - 128) / 49.0; c[1] += (p[1] - 128) / 49.0; } }
+static double rail_at(double x) { double v = 0; for (int s = 0; s < 8; s++) { const double u = x + (s - 3.5) / 8; v += (u < W / 3.0 ? 0.12 : u - 40 * (int)(u / 40) < 7 ? 0.06 : 1) / 8; } return v; }
+/* rails before the sky, thinner than what is laid over: whatever is white there is of the sky's colour, not half of it the rail's */
+static void rails(void) {
+ int r, b; static const double sky[3] = { 0.75, 0.9, 1 }; cell_places(1, &r, &b); const double shown = 1.9 * WHITE; struct hakios_camera_frame g[7]; uint8_t *of[7];
+ const struct hakios_camera_frame *p[6]; const uint8_t *q[6]; unsigned first;
+ for (int k = 0; k < 7; k++) { g[k] = f[0]; g[k].gain = 32; g[k].exposure_lines = k == 6 ? 250 : 1000; of[k] = calloc(1, (size_t)g[k].stride * H);
+  const double light = k == 6 ? 0.25 : 1, by = k == 6 ? 1.3 : 0;
+  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const int site = (y & 1) * 2 + (x & 1), c = site == r ? 0 : site == b ? 2 : 1; double v = rail_at(x + by) * sky[c] / gains[c] * shown * light; const double n = v / STILL_GRAINS + STILL_READ * STILL_READ; int z = (int)(v + 64.5 + bell() / t_exp(-0.5 * t_log(n))); z = z < 0 ? 0 : z > 1023 ? 1023 : z;
+   uint8_t *t = of[k] + (size_t)y * g[k].stride + x / 4 * 5; t[x % 4] = (uint8_t)(z >> 2); t[4] = (uint8_t)(t[4] | (z & 3) << (2 * (x % 4))); }
+  if (k < 6) { p[k] = &g[k]; q[k] = of[k]; } }
+ struct isp_merged *m = isp_merge(p, q, 6, &g[6], of[6], one_by_one, &first); assert(m != NULL); printf("  rails: %d hundredths darker\n", (int)(100 * m->times)); assert(m->times > 3.7f && m->times < 4.3f);
+ int cells = 0, cyan = 0, red = 0; double level = 0; int sure = 0;
+ for (int y = 24; y < H - 24; y += 2) for (int x = W / 3 / 2 * 2 + 40; x < W - 24; x += 2) { double v[3] = { 0, 0, 0 }, is[3] = { 0, 0, 0 };
+  for (int s = 0; s < 4; s++) { const int c = s == r ? 0 : s == b ? 2 : 1; v[c] += m->mosaic[(y + (s >> 1)) * W + x + (s & 1)]; is[c] += rail_at(x + (s & 1)) * sky[c] / gains[c] * shown; }
+  /* (each against what is there: a rail's edge within a cell is another for each of its sites) */
+  const double gr = v[1] / is[1], re = v[0] / is[0]; if (is[1] < 0.25 * 1.8 * shown) continue;
+  cells++; cyan += gr > 1.35 * re; red += re > 1.35 * gr; if (x % 40 > 14 && x % 40 < 34) { level += gr; sure++; } }
+ printf("  rails before the sky: of %d bright cells %d are green or blue by a third, %d red; the sky between them at %d%%\n", cells, cyan, red, (int)(100 * level / sure));
+ assert(cells > 5000 && cyan * 100 < cells && red * 100 < cells && level / sure > 0.97 && level / sure < 1.03);
+ isp_merged_free(m); for (int k = 0; k < 7; k++) free(of[k]);
+}
 static void lights(void) {
  double e[3], none[3]; const double light = 5; struct hakios_camera_command c; struct isp_stats st;
  for (unsigned i = 0; i < 6; i++) raw[i] = shot(&f[i], 2, light, (struct hand){ 0.9 * i, -0.6 * i, 0.0003 * i }, STILL_GRAINS);
@@ -111,6 +132,14 @@ static void lights(void) {
  walker = 330; walker_w = 40; for (unsigned i = 0; i < 6; i++) { free(raw[i]); raw[i] = shot(&f[i], 2, light, (struct hand){ 0, 0, 0 }, STILL_GRAINS); }
  free(rawd); walker = -1000; rawd = shot(&fd, 2, light / 4, (struct hand){ 0, 0, 0 }, STILL_GRAINS); m = lit_merge(); isp_tone_range(&isp, isp_range(&isp, m)); photograph(0, m); isp_tone_range(&isp, 1); isp.range = 0;
  printf("  who had left when it came: %d\n", (int)luma_at(350, 200)); assert(luma_at(350, 200) > 110 && luma_at(350, 200) < 135); isp_merged_free(m);
+ /* round 170: one said to be darker that is not (as boot 182's), is by another number, or is dark and says nothing of itself */
+ { const uint8_t *said = rawd; uint8_t *as_bright = shot(&fd, 2, light, (struct hand){ -2.6, 1.7, -0.0004 }, STILL_GRAINS); fd.exposure_lines = f[0].exposure_lines / 4;
+   bool sure; float is = isp_lighter(&f[0], raw[0], &fd, as_bright, &sure); assert(sure && __builtin_fabsf(is - 1) < 0.03f); is = isp_lighter(&f[0], raw[0], &fd, said, &sure); assert(sure && __builtin_fabsf(is - 4) < 0.12f);
+   rawd = as_bright; m = lit_merge(); assert(m->times == 1); isp_merged_free(m); free(as_bright);
+   rawd = shot(&fd, 2, light / 3, (struct hand){ 0, 0, 0 }, STILL_GRAINS); fd.exposure_lines = f[0].exposure_lines / 4; m = lit_merge(); printf("  said to have a quarter of the light, and has a third: %d hundredths\n", (int)(100 * m->times));
+   assert(m->times > 2.9f && m->times < 3.1f); isp_merged_free(m); free(rawd);
+   rawd = calloc(1, (size_t)fd.stride * H); assert(isp_lighter(&f[0], rawd, &fd, rawd, &sure) == 0 && !sure); free(rawd); rawd = (uint8_t *)said; fd.exposure_lines = f[0].exposure_lines / 4; }
+ rails();
  /* one that does not go with them: another aperture's, as light as they are, another sensor's */
  fd.aperture = 24; m = lit_merge(); assert(m->times == 1); isp_merged_free(m); fd.aperture = 0; fd.sensor = 2; m = lit_merge(); assert(m->times == 1); isp_merged_free(m);
  fd.sensor = 1; fd.exposure_lines = 5000; m = lit_merge(); assert(m->times == 1); isp_merged_free(m);
@@ -220,10 +249,12 @@ BROKEN = [
     ("the darkest group alone measured", "for (int g = 0; g < GROUPS; g++) {", "for (int g = 0; g < 1; g++) {"),
     ("frames of three times the light merged", "times > MERGE_LIGHT || times * MERGE_LIGHT < 1", "false"),
     ("the newest, however blurred", "best = i;", "(void)i;"),
-    ("what the others saw well taken from the darker one", "full = v < 0 ? 0 : v > 1 ? 1 : v;", "full = v < 9 ? 1 : 0;"),
+    ("what the others saw well taken from the darker one", "full[c] = v < 0 ? 0 : v > 1 ? 1 : v;", "full[c] = v < 9 ? 1 : 0;"),
     ("who is before the light in the darker one", "const float here = lit[j][i];", "const float here = 1;"),
     ("the sites from a group's third on taken for others", "2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 23,", "2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 22,"),
     ("their lower bits another's", "= { 4, 6, 0, 2, 4, 6,", "= { 0, 2, 4, 6, 4, 6,"),
+    ("the darker one's word taken for it", "sure && (seen > 1.06f * said || seen < 0.94f * said) ? seen : said", "seen > 1e9f ? seen : said"),
+    ("its brightness not held against what the others saw", "return 1 + whole * (r - 1);", "return 1 + 0 * whole;"),
     ("the darker one not laid", "merge_take(a, x + 2 * p.x, y + 2 * p.y, other);", "(void)p; merge_take(a, x, y, other);"),
 ]
 

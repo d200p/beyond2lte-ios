@@ -17,6 +17,8 @@
  *      is seen as coloured blotches: they are averaged with the cells around that differ by no more than noise would;
  *   4. green's noise drawn towards the mean of the neighbours that are like it: little in good light, more in the dark;
  *   5. the colour matrix and the tone curve;
+ *   (4b, 5b, round 170: green made as sharp as the lens left it before it blurred it, and every place's own contrast kept through the
+ *      curve: camera_look.h. Only with isp->look.)
  *   6. brightness a little sharpened, by less the more noise there is, and never by more than a few steps;
  *   7. brightness scaled to the picture by a cubic (Catmull-Rom), colours by straight lines.
  *
@@ -36,6 +38,8 @@
 #define STILL_AT_ONCE   8               /* lines more with every step; even */
 #define STILL_SHORT     16              /* the lines kept of a plane ... */
 #define STILL_LONG      32              /* ... and of those that later steps come back to: powers of two (what they reach back is in still_step()) */
+#define STILL_REACH     7               /* lines and columns that step 4b looks at, each way */
+#define STILL_SEAM      0.06f           /* an edge may go beyond its two sides by so much of its height */
 #define STILL_CHUNK     48u             /* the picture's rows that are taken at a time; even */
 
 /* beyond the sensor's edge the picture goes on as in a mirror; an odd site stays odd, so its colour is the same */
@@ -75,14 +79,19 @@ struct still {
 	float sx, sy;                   /* sensor sites to a pixel */
 	bool video, plain;              /* plain: a pixel is a site, neither scaled nor turned */
 	/* the lines that are done, one past the last: the sensor's, or of cells (two lines, their colours one) */
-	int levels_to, roots_to, green_to, once_to, twice_to, calm_to, curve_to, sharp_to;
+	int levels_to, roots_to, green_to, once_to, twice_to, calm_to, crisp_to, curve_to, sharp_to;
 	bool begun;
 	uint32_t next;                  /* the picture's row that goes on from there */
-	struct still_plane bare, mosaic, green, smooth, luma, sharp, chroma[2], diff[3][2];
+	struct still_plane bare, mosaic, green, smooth, crisp, luma, sharp, chroma[2], diff[3][2];
 	float *memory, *shade, *times[2], *slack[2], *light[2], *reading[2], *red, *blue, *row, *weights;
 	float *less[4], *less_cells[4];
 	int less_row[4];
 	int *line, *column, *node_at;
+	/* camera_look.h's: the grid's rows a line lies between, made one, and where on it each column is; what undoes the blur */
+	const struct isp_look *look;
+	float *flat, *level, *between, *work;
+	int *point;
+	float bell[3][STILL_REACH + 1], amplified;
 };
 
 /* the expected square of the noise of a level `v` that has been multiplied by `times` */
@@ -411,6 +420,80 @@ still_calm(struct still *s, int from, int to)
 	}
 }
 
+/*
+ * 4b: what a blur has taken, put back (round 170). A blur of known width is undone by taking it for what it is: what blurring the picture
+ * once more takes away is about what the first time took; added, and the same done with what is still missing, three times over (van
+ * Cittert's way; with bells it is a sum of the picture and of three bells wider by a root). What a camera's own programs call lens
+ * optimization or capture sharpening. It makes the noise larger as well, so what is no larger than noise gets nothing; and nothing
+ * gets brighter or darker than what is around it by more than a little, or every edge would have a seam of light.
+ */
+static void
+still_restore(struct still *s, int from, int to)
+{
+	const int W = s->wide;
+	float *const row[3] = { s->work, s->work + W, s->work + 2 * W }, *const low = s->work + 3 * W, *const high = s->work + 4 * W;
+
+	for (int j = from; j < to; j++) {
+		const float *restrict g = still_line(&s->smooth, j), *restrict less = still_less(s, j, false);
+		float *restrict o = still_line(&s->crisp, j);
+		const float *line[2 * STILL_REACH + 1];
+
+		memcpy(o, g, sizeof(float) * (size_t)W);
+		if (s->look->blur <= 0) {
+			continue;
+		}
+		for (int v = -STILL_REACH; v <= STILL_REACH; v++) {
+			line[v + STILL_REACH] = still_line(&s->smooth, j + v);
+		}
+		for (int x = 0; x < W; x += 8) {
+			x = x > W - 8 ? W - 8 : x;
+			const merge_line own = merge_load(g + x);
+			merge_line sum[3], least = own, most = own;
+
+			for (int k = 0; k < 3; k++) {
+				sum[k] = own * s->bell[k][0];
+			}
+			for (int v = 1; v <= STILL_REACH; v++) {
+				const merge_line a = merge_load(line[STILL_REACH - v] + x), b = merge_load(line[STILL_REACH + v] + x), both = a + b;
+
+				for (int k = 0; k < 3; k++) {
+					sum[k] += both * s->bell[k][v];
+				}
+				if (v <= 3) {
+					least = still_least(still_least(least, a), b);
+					most = merge_more(merge_more(most, a), b);
+				}
+			}
+			for (int k = 0; k < 3; k++) {
+				still_put(row[k] + x, sum[k]);
+			}
+			still_put(low + x, least);
+			still_put(high + x, most);
+		}
+		for (int x = STILL_REACH; x < W - STILL_REACH; x += 8) {
+			x = x > W - STILL_REACH - 8 ? W - STILL_REACH - 8 : x;
+			const merge_line own = merge_load(g + x);
+			merge_line sum[3], least = merge_load(low + x), most = merge_load(high + x);
+
+			for (int k = 0; k < 3; k++) {
+				sum[k] = merge_load(row[k] + x) * s->bell[k][0];
+				for (int h = 1; h <= STILL_REACH; h++) {
+					sum[k] += (merge_load(row[k] + x - h) + merge_load(row[k] + x + h)) * s->bell[k][h];
+				}
+			}
+			for (int h = 1; h <= 3; h++) {
+				least = still_least(still_least(least, merge_load(low + x - h)), merge_load(low + x + h));
+				most = merge_more(merge_more(most, merge_load(high + x - h)), merge_load(high + x + h));
+			}
+			const merge_line back = 3 * own - 6 * sum[0] + 4 * sum[1] - sum[2], square = back * back;
+			const merge_line noise = still_root_noises(merge_more(sum[0], own), s->p.wb[1], s->grain) * merge_load(less + x) * s->amplified + 1e-3f;
+			const merge_line now = own + back * square * merge_one_over(square + noise), room = STILL_SEAM * (most - least);
+
+			still_put(o + x, merge_more(still_least(now, most + room), least - room));
+		}
+	}
+}
+
 /* a colour's difference from green at every site of a line: its own sites are every other line and column */
 static void
 still_between(const struct still *s, int j, int c, float *restrict o)
@@ -432,6 +515,48 @@ still_between(const struct still *s, int j, int c, float *restrict o)
 	}
 }
 
+/* 5b: a line's place on camera_look.h's grid */
+static void
+still_around(struct still *s, int j)
+{
+	const struct isp_look *k = s->look;
+	const float at = ((float)still_mirror(j, s->height) - 2.5f) / LOOK_STEP;
+	const float down = at < 0 ? 0 : at > (float)(k->h - 1) ? (float)(k->h - 1) : at;
+	const int row = (int)down > k->h - 2 ? k->h - 2 : (int)down;
+	const float t = down - (float)row, *restrict a = k->flat + (size_t)row * k->w, *restrict b = k->level + (size_t)row * k->w;
+
+	for (int x = 0; x < k->w; x++) {
+		s->flat[x] = a[x] + (a[x + k->w] - a[x]) * t;
+		s->level[x] = b[x] + (b[x + k->w] - b[x]) * t;
+	}
+}
+
+/* ... and what each of eight sites has over what is around it, larger: the light it has, three colours'. `noise': its square, of green's root `u' */
+static inline void
+still_contrast(const struct still *s, int x, merge_line clip, merge_line u, merge_line noise, merge_line v[3])
+{
+	merge_whole at;
+	merge_line here, next, flat, level;
+	const merge_line t = merge_load(s->between + x), own = look_stops(0.25f * (v[0] + v[2]) + 0.5f * v[1] + LOOK_FLOOR * LUT_WHITE);
+
+	memcpy(&at, s->point + x, sizeof(at));
+	still_pairs(s->flat, at, &here, &next);
+	flat = here + (next - here) * t;
+	still_pairs(s->level, at, &here, &next);
+	level = here + (next - here) * t;
+
+	/* (a step of the root in stops: 2 / ln 2 of its share of it. What is no more than three times the noise stays nearly as it is) */
+	const merge_line over = own - flat * own - level, square = over * over, small = 75 * noise * merge_one_over(merge_more(u * u, 1 + noise * 0));
+	const merge_line by = s->look->detail * over * square * merge_one_over(square + small + 1e-5f), top = merge_more(merge_more(v[0], v[1]), merge_more(v[2], clip * 0.01f));
+	merge_line times = look_times(merge_more(still_least(by, 1 - by * 0), by * 0 - 1));
+
+	/* (up to white, and not past it: half of the way that is left) */
+	times = still_least(times, 0.5f + 0.5f * clip * merge_one_over(top));
+	for (int c = 0; c < 3; c++) {
+		v[c] *= times;
+	}
+}
+
 /* 5: brightness and the two colours, full range, 0 to 255 with what is after the point */
 static void
 still_curve(struct still *s, int from, int to)
@@ -441,11 +566,16 @@ still_curve(struct still *s, int from, int to)
 	const struct pipe q = s->p;
 
 	for (int j = from; j < to; j++) {
-		const float *restrict g = still_line(&s->smooth, j), *restrict red = s->red, *restrict blue = s->blue;
+		const float *restrict g = still_line(s->look != NULL ? &s->crisp : &s->smooth, j), *restrict red = s->red, *restrict blue = s->blue;
 		float *restrict oy = still_line(&s->luma, j), *restrict cb = still_line(&s->chroma[0], j), *restrict cr = still_line(&s->chroma[1], j);
 
 		still_between(s, j, 0, s->red);
 		still_between(s, j, 1, s->blue);
+		const float *restrict less = still_less(s, j, false);
+
+		if (s->look != NULL) {
+			still_around(s, j);
+		}
 		for (int x = 2; x < W - 2; x += 8) {
 			x = x > W - 10 ? W - 10 : x;
 			const merge_line green = merge_load(g + x), clip = q.clip - green * 0;
@@ -456,6 +586,9 @@ still_curve(struct still *s, int from, int to)
 
 				v[c] = still_least(u * u - STILL_UNDER, clip);
 			}
+			if (s->look != NULL && s->look->detail > 0) {
+				still_contrast(s, x, clip, green, still_root_noises(green, s->p.wb[1], s->grain) * merge_load(less + x), v);
+			}
 			for (int c = 0; c < 3; c++) {
 				const merge_line m = q.m[c][0] * v[0] + q.m[c][1] * v[1] + q.m[c][2] * v[2];
 				const merge_line at = still_least(still_over(m), 4095 - green * 0);
@@ -465,9 +598,13 @@ still_curve(struct still *s, int from, int to)
 				still_pairs(curve, n, &here, &next);
 				t[c] = here + (next - here) * (at - __builtin_convertvector(n, merge_line));
 			}
-			still_put(oy + x, 0.299f * t[0] + 0.587f * t[1] + 0.114f * t[2]);
-			still_put(cb + x, -0.168736f * t[0] - 0.331264f * t[1] + 0.5f * t[2]);
-			still_put(cr + x, 0.5f * t[0] - 0.418688f * t[1] - 0.081312f * t[2]);
+			const merge_line bright = 0.299f * t[0] + 0.587f * t[1] + 0.114f * t[2];
+			/* (next to black there is no telling a colour: the shade's blue and the noise's violet) */
+			const merge_line some = s->look != NULL ? still_least(bright * (1 / 24.0f), 1 - bright * 0) : 1 - bright * 0;
+
+			still_put(oy + x, bright);
+			still_put(cb + x, (-0.168736f * t[0] - 0.331264f * t[1] + 0.5f * t[2]) * some);
+			still_put(cr + x, (0.5f * t[0] - 0.418688f * t[1] - 0.081312f * t[2]) * some);
 		}
 	}
 }
@@ -611,10 +748,13 @@ still_step(struct still *s)
 		STILL_GO(s->twice_to, s->once_to - 4, still_colours(s, 1, s->twice_to, to));
 	}
 	STILL_GO(s->calm_to, 2 * s->green_to - 1, still_calm(s, s->calm_to, to));
+	if (s->look != NULL) {
+		STILL_GO(s->crisp_to, s->calm_to - STILL_REACH, still_restore(s, s->crisp_to, to));
+	}
 
-	const int cells = 2 * ((s->twice ? s->twice_to : s->once_to) - 1);
+	const int cells = 2 * ((s->twice ? s->twice_to : s->once_to) - 1), bright = s->look != NULL ? s->crisp_to : s->calm_to;
 
-	STILL_GO(s->curve_to, cells < s->calm_to ? cells : s->calm_to, still_curve(s, s->curve_to, to));
+	STILL_GO(s->curve_to, cells < bright ? cells : bright, still_curve(s, s->curve_to, to));
 	STILL_GO(s->sharp_to, s->curve_to - 1, still_sharpen(s, s->sharp_to, to));
 #undef STILL_GO
 }
@@ -631,7 +771,9 @@ still_begin(struct still *s, int top)
 	s->once_to = cell + 4;
 	s->twice_to = cell + 8;
 	s->calm_to = 2 * s->green_to + 1;
+	s->crisp_to = s->calm_to + STILL_REACH;
 	s->curve_to = 2 * ((s->twice ? s->twice_to : s->once_to) + 1);
+	s->curve_to = s->look != NULL && s->crisp_to > s->curve_to ? s->crisp_to : s->curve_to;
 	s->sharp_to = s->curve_to + 1;
 	s->begun = true;
 }
@@ -694,6 +836,49 @@ still_rows(struct still *s, uint32_t first, uint32_t end)
 	s->next = turned ? first : end;
 }
 
+/* what isp->look wants of the memory: the levels of a line, where each column is among the grid's points, and the three bells */
+static void
+still_look(struct still *s)
+{
+	const struct isp_look *k = s->look;
+	const float blur = k->blur;
+	float whole = 9;
+
+	s->level = s->flat + k->w;
+	s->between = s->level + k->w;
+	s->work = s->between + s->wide;
+	s->crisp = (struct still_plane){ s->work + 5 * (size_t)s->wide, STILL_LONG, s->wide };
+	for (int x = 0; x < s->wide; x++) {
+		const float at = ((float)still_mirror(x - STILL_PAD, s->width) - 3.5f) / LOOK_STEP;
+		const float on = at < 0 ? 0 : at > (float)(k->w - 1) ? (float)(k->w - 1) : at;
+
+		s->point[x] = (int)on > k->w - 2 ? k->w - 2 : (int)on;
+		s->between[x] = on - (float)s->point[x];
+	}
+	for (int n = 0; n < 3; n++) {
+		const float square = blur * blur * (float)(n + 1);
+		float sum = 0;
+
+		for (int i = 0; i <= STILL_REACH; i++) {
+			s->bell[n][i] = blur > 0 ? expf(-0.5f * (float)(i * i) / square) : i == 0;
+			sum += (i == 0 ? 1 : 2) * s->bell[n][i];
+		}
+		for (int i = 0; i <= STILL_REACH; i++) {
+			s->bell[n][i] /= sum;
+		}
+	}
+	/* how much larger it makes a site's noise: the squares of all that a site is made of, and nine times that is let pass */
+	for (int v = -STILL_REACH; v <= STILL_REACH; v++) {
+		for (int h = -STILL_REACH; h <= STILL_REACH; h++) {
+			const int a = v < 0 ? -v : v, b = h < 0 ? -h : h;
+			const float w = -6 * s->bell[0][a] * s->bell[0][b] + 4 * s->bell[1][a] * s->bell[1][b] - s->bell[2][a] * s->bell[2][b];
+
+			whole += a == 0 && b == 0 ? (3 + w) * (3 + w) - 9 : w * w;
+		}
+	}
+	s->amplified = 9 * whole;
+}
+
 /* what one worker needs for this picture; false: it cannot be made, or there is no memory */
 static bool
 still_open(struct still *s, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
@@ -701,7 +886,7 @@ still_open(struct still *s, const struct isp *isp, const struct hakios_camera_fr
 {
 	uint32_t cw, ch;
 
-	*s = (struct still){ .isp = isp, .f = f, .raw = raw, .width = (int)f->width, .height = (int)f->height, .y = y, .uv = uv, .y_stride = y_stride,
+	*s = (struct still){ .isp = isp, .look = isp->look, .f = f, .raw = raw, .width = (int)f->width, .height = (int)f->height, .y = y, .uv = uv, .y_stride = y_stride,
 		.uv_stride = uv_stride, .out_w = width, .out_h = height, .video = video_range };
 	if (width == 0 || height == 0 || s->width < 64 || s->height < 64 || (s->width & 1) != 0 ||
 	    (isp->merged != NULL && (isp->merged->width != s->width || isp->merged->height != s->height))) {
@@ -720,9 +905,10 @@ still_open(struct still *s, const struct isp *isp, const struct hakios_camera_fr
 	s->wide = s->width + 2 * STILL_PAD;
 
 	const size_t W = (size_t)s->wide, cells = 6 * STILL_SHORT * (W / 2);
-	const size_t floats = (6 * STILL_SHORT + 2 * STILL_LONG) * W + cells + (1 + 8 + 3 + 6) * W + 4 * (size_t)width + 64;
+	const size_t looks = s->look != NULL ? (STILL_LONG + 6) * W + 2 * (size_t)s->look->w + 16 : 0;
+	const size_t floats = (6 * STILL_SHORT + 2 * STILL_LONG) * W + cells + (1 + 8 + 3 + 6) * W + 4 * (size_t)width + 64 + looks;
 	struct still_plane *const of_lines[8] = { &s->bare, &s->mosaic, &s->luma, &s->sharp, &s->chroma[0], &s->chroma[1], &s->green, &s->smooth };
-	float *p = malloc(sizeof(float) * floats + sizeof(int) * (2 * W + 16 + width));
+	float *p = malloc(sizeof(float) * floats + sizeof(int) * (3 * W + 24 + width));
 
 	if ((s->memory = p) == NULL) {
 		return false;
@@ -760,9 +946,14 @@ still_open(struct still *s, const struct isp *isp, const struct hakios_camera_fr
 	s->row = p + 2 * W;
 	s->shade = p + 3 * W;
 	s->weights = p + 4 * W;
-	s->line = (int *)(void *)(s->weights + 4 * (size_t)width + 8);
+	s->flat = s->weights + 4 * (size_t)width + 8;
+	s->line = (int *)(void *)(s->flat + looks);
 	s->node_at = s->line + W;
 	s->column = s->node_at + W + 8;
+	s->point = s->column + width;
+	if (s->look != NULL) {
+		still_look(s);
+	}
 	for (int x = 0; x < s->width + 8; x++) {        /* (eight more: they are read eight at a time) */
 		const float cells_w = s->width > 2 ? (float)(s->width / 2 - 1) : 1, gx = (float)(x / 2) / cells_w * (LSC_W - 1);
 		const int n = (int)gx > LSC_W - 2 ? LSC_W - 2 : (int)gx;
@@ -840,5 +1031,130 @@ isp_render_still(const struct isp *isp, const struct hakios_camera_frame *f, con
 	run(PHOTO_WORKERS, &w, still_worker);
 	still_worker(&w, 0);                    /* (what one without memory has left) */
 	free(w.taken);
+}
+
+/* ---- what the photograph should look like ------------------------------------------------------------------------- */
+
+void
+isp_look_free(struct isp_look *look)
+{
+	free(look);
+}
+
+struct isp_look *
+isp_look(struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, int *blur, int *black)
+{
+	enum { BINS = 512 };
+	const struct isp_toned plain = { 1, 1, 0 };
+	const float range = isp->range > 1 ? isp->range : 1, unit = range / LUT_WHITE;
+	struct isp_toned now = isp->tone.power > 0 ? isp->tone : plain;
+	const int w = (int)f->width / LOOK_STEP, h = (int)f->height / LOOK_STEP;
+	const size_t points = (size_t)w * h;
+	uint32_t steps[101] = { 0 }, bins[BINS] = { 0 }, edges = 0, sharp = 0, dark = 0;
+	struct isp_look *k;
+	struct still s;
+
+	isp->look = NULL;
+	if (w < 2 * LOOK_AROUND || h < 2 * LOOK_AROUND || !still_open(&s, isp, f, raw, NULL, 0, NULL, 0, 8, 8, false)) {
+		return NULL;
+	}
+	if ((k = malloc(sizeof(*k) + sizeof(float) * 4 * (points + 8))) == NULL) {
+		free(s.memory);
+		return NULL;
+	}
+	*k = (struct isp_look){ .w = w, .h = h };
+	k->flat = (float *)(void *)(k + 1);
+	k->level = k->flat + points + 8;
+
+	float *const square = k->level + points + 8, *const work = square + points + 8;
+	const float quiet = 12 * __builtin_sqrtf(still_noise(0.15f * s.p.clip, s.p.wb[1], s.grain) * (isp->merged != NULL ? isp->merged->mean : 1));
+
+	for (int y = 0; y < h; y++) {
+		const int at = y * LOOK_STEP + 2;
+
+		still_levels(&s, at, at + 2);
+		const float *const u = still_line(&s.bare, at) + STILL_PAD, *const d = still_line(&s.bare, at + 1) + STILL_PAD;
+
+		for (int x = 0; x < w; x++) {
+			float all = 0;
+
+			for (int i = x * LOOK_STEP; i < (x + 1) * LOOK_STEP; i++) {
+				all += u[i] + d[i];     /* (a quarter red, a quarter blue, half green: as still_contrast() has it) */
+			}
+			k->level[(size_t)y * w + x] = all / (2 * LOOK_STEP);
+		}
+		look_edges(u, s.colour[0] == 1 ? 0 : 1, (int)f->width, s.p.clip, quiet, steps);
+		look_edges(d, s.colour[2] == 1 ? 0 : 1, (int)f->width, s.p.clip, quiet, steps);
+	}
+	free(s.memory);
+
+	/* the light in stops; how dark the darkest are; and where the middle is, what is bright counting as a middling grey (isp_tone()) */
+	const float least = LOOK_FLOOR * LUT_WHITE, middling = 0.2f / unit;
+	double key = 0;
+
+	for (size_t i = 0; i < points; i++) {
+		const float v = k->level[i] > 0 ? k->level[i] : 0;
+		const int bin = (int)(v * unit * (BINS / (2 * LOOK_BLACK)));
+
+		bins[bin < BINS ? bin : BINS - 1]++;
+		key += logf((v < middling ? v : middling) * unit + 0.002f);
+	}
+	for (size_t i = 0; i < points; i += 8) {
+		const merge_line v = look_stops(still_over(merge_load(k->level + i)) + least);
+
+		still_put(k->flat + i, v);
+		still_put(square + i, v * v);
+	}
+	while (dark < BINS - 1 && (sharp += bins[dark]) * (uint64_t)LOOK_DARKEST < points) {
+		dark++;
+	}
+	const float darkest = (float)dark * (2 * LOOK_BLACK / BINS) * 0.75f, is = darkest > LOOK_BLACK ? LOOK_BLACK : darkest;
+	const float middle = expf((float)(key / (double)points)) - 0.002f;
+
+	if (is > now.black) {
+		const float had = (middle - now.black) / (1 - now.black), has = (middle - is) / (1 - is);
+
+		if (has > 0.001f && had < 0.9f) {
+			now.power *= logf(had) / logf(has);
+			now.power = now.power < 0.42f ? 0.42f : now.power;
+		}
+		now.black = is;
+	}
+	tone_curve(isp, &now, range);
+
+	/* what is around: the guided filter, the picture its own guide */
+	look_means(k->flat, work, w, h);
+	look_means(square, work, w, h);
+	for (size_t i = 0; i < points; i++) {
+		const float mean = k->flat[i], apart = square[i] - mean * mean, flat = apart > 0 ? apart / (apart + LOOK_EDGE) : 0;
+
+		k->flat[i] = flat;
+		k->level[i] = mean * (1 - flat);
+	}
+	look_means(k->flat, work, w, h);
+	look_means(k->level, work, w, h);
+	const float rough = s.rough <= 2 ? 1 : s.rough >= 16 ? 0.3f : 1 - 0.7f * (s.rough - 2) / 14, more = 0.95f / now.power - 1;
+
+	k->detail = (more < 0 ? 0 : more > 0.7f ? 0.7f : more) * rough;
+
+	/* the sharpest tenth of its edges */
+	sharp = 0;
+	for (int i = 0; i <= 100; i++) {
+		edges += steps[i];
+	}
+	for (int i = 100; i >= 0 && edges >= LOOK_EDGES; i--) {
+		if ((sharp += steps[i]) * 10 >= edges) {
+			k->blur = look_blur((float)i / 100);
+			break;
+		}
+	}
+	if (blur != NULL) {
+		*blur = (int)(100 * k->blur);
+	}
+	if (black != NULL) {
+		*black = (int)(1000 * now.black + 0.5f);
+	}
+	k->blur = k->blur < LOOK_BLUR_LEAST ? 0 : k->blur > LOOK_BLUR_MOST ? LOOK_BLUR_MOST : k->blur;
+	return k;
 }
 #endif

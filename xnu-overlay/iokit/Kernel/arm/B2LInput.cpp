@@ -67,8 +67,8 @@ class B2LInput : public IOService {
     uint64_t darkUS;               /* since when the display is off */
     void touchTap(uint64_t now,bool dark,bool wanted);
     unsigned debounce[4],failures,keyLogs,transferLogs,timeoutUS;
-    unsigned initAttempts;
-    bool initPending;
+    unsigned initAttempts,inits;
+    bool initPending,worked;
     uint64_t nextInitUS;
     uint64_t pollCount,eventCount,updateCount,bulkCount,transferFailures;
     uint64_t lastPollStart,lastDiagnostic,lastDiagnosticUpdates,maxPollGapUS,maxPollWorkUS,chordStart;
@@ -167,11 +167,13 @@ void B2LInput::initializeTouch(){
         /* The timing is Android's 400 kHz, and from the third attempt on the one the firmware left. */
         const char *stage=setUpTouch(&boot,&integrity,device);
         timeoutUS=slowBus?20000:B2L_TOUCH_SHORT_US;   /* eight bytes take 0.3 ms at 400 kHz */
-        initPending=!touch && initAttempts<4 && r(0x60) && r(0x64);
-        nextInitUS=uptimeUS()+1000000;
-        b2l_diag_record("B2L TOUCH INIT: stage=%s ready=%d boot=0x%x integrity=0x%x id=%02x%02x%02x%02x%02x attempt=%u retry_pending=%d\n",
+        worked=worked||touch;
+        /* one that worked is asked for as long as it takes (since round 170 this is a way back from every dark) */
+        initPending=!touch && (initAttempts<4 || worked) && r(0x60) && r(0x64);
+        nextInitUS=uptimeUS()+(initAttempts<4?1000000:5000000);
+        if(initAttempts<=8 && inits++<40)b2l_diag_record("B2L TOUCH INIT: stage=%s ready=%d boot=0x%x integrity=0x%x id=%02x%02x%02x%02x%02x attempt=%u retry_pending=%d\n",
             stage,touch,boot,integrity,device[0],device[1],device[2],device[3],device[4],initAttempts,initPending);
-        b2l_diag_record("B2L TOUCH BUS: %s, fs1=0x%x fs2=0x%x fs3=0x%x, interrupt pin con=0x%x level=%u\n",
+        if(initAttempts<=1 && inits<=1)b2l_diag_record("B2L TOUCH BUS: %s, fs1=0x%x fs2=0x%x fs3=0x%x, interrupt pin con=0x%x level=%u\n",
             slowBus?"the firmware's timing":"400 kHz",r(0x60),r(0x64),r(0x68),*(volatile uint32_t*)(gpio+0x20)&15u,
             *(volatile uint32_t*)(gpio+0x24)&1u);
         quiesce();
@@ -266,22 +268,35 @@ extern "C" void b2l_touch_side_key(void){__atomic_store_n(&gB2LSideKey,1,__ATOMI
 /* Two taps on the dark glass are the power key. b2l_tap_wake=0 leaves it out. */
 void B2LInput::touchTap(uint64_t now,bool dark,bool wanted){
     uint8_t wantedOnes[4]={0x91,0,0,B2L_TT_WANTED},look=0x93,mode[2]={0xe4,1},clear=0x62,is=0xff;
+    const char *stage="not set up";
+    /* It holds the clock while it changes over: a question that is cut off has to be got over as well (as in touchPower). */
+    const unsigned usual=timeoutUS;timeoutUS=B2L_TOUCH_SETUP_US;
     enum b2l_tt_do what=b2l_tt_step(&tap,now,dark,wanted,touch&&!initPending);
-    if(what==B2L_TT_GONE&&b2l_tt_told(&tap,now,command(0xe4,&is,1)&&is==1&&writeCommand(&clear,1)))what=B2L_TT_GO;
+    if(what==B2L_TT_GONE&&b2l_tt_told(&tap,now,command(0xe4,&is,1)&&is==1&&writeCommand(&clear,1),false))what=B2L_TT_GO;
+    if(what==B2L_TT_BACK){
+        if(tap.held){tap.held=false;b2l_hid_key(0,0);}         /* it may take its time, and a key held that long is Siri's */
+        const bool heard=command(0xe4,&is,1);
+        if(heard&&is==0){
+            uint8_t boot=0,integrity=0,device[5]={0};
+            asking=true;stage=setUpTouch(&boot,&integrity,device);asking=false;quiesce();
+        }
+        const bool again=b2l_tt_told(&tap,uptimeUS(),touch,heard&&is==1);
+        if(touch)failures=0;
+        if(tap.nights<=4)b2l_diag_record("B2L TOUCH: back from the dark (%u): %u ms after the order it %s, mode %x: %s%s\n",tap.nights,
+            (uint32_t)((uptimeUS()-tap.since)/1000),heard?"answers":"does not answer",is,stage,again?"; told again":"");
+        if(again)what=B2L_TT_COME;
+    }
     if(what==B2L_TT_GO){
         if(touch){touch=false;liftAll();}
         if(!writeCommand(wantedOnes,4)||!writeCommand(&look,1)||!writeCommand(mode,2))++transferFailures;
+        tap.since=uptimeUS();
         if(tap.nights==1&&tap.tries==1)b2l_diag_record("B2L TOUCH: in the dark it listens for two taps, in its low power mode\n");
     }else if(what==B2L_TT_COME){
         mode[1]=0;
         if(!writeCommand(mode,2))++transferFailures;
-    }else if(what==B2L_TT_BACK&&command(0xe4,&is,1)&&is==0){
-        uint8_t boot=0,integrity=0,device[5]={0};
-        asking=true;setUpTouch(&boot,&integrity,device);asking=false;quiesce();
-        (void)b2l_tt_told(&tap,uptimeUS(),touch);
-        if(touch)failures=0;
+        tap.asked=uptimeUS();
     }else if(what==B2L_TT_LEAVE){
-        b2l_diag_record("B2L TOUCH: it did not come back from its low power mode: set up the slow way, and not sent there again\n");
+        if(tap.nights<=4)b2l_diag_record("B2L TOUCH: it did not come back from its low power mode: set up the slow way\n");
         initAttempts=0;initPending=true;nextInitUS=now+100000;
     }
     if(tap.where==B2L_TT_LISTENING&&!(*(volatile uint32_t*)(gpio+0x24)&1u)){
@@ -293,6 +308,7 @@ void B2LInput::touchTap(uint64_t now,bool dark,bool wanted){
             if(tap.wakes<=8)b2l_diag_record("B2L TOUCH: two taps in the dark (%u so far; %u other events): the display is asked for\n",tap.wakes,tap.others);
         }
     }
+    timeoutUS=usual;
     if(__atomic_exchange_n(&gB2LSideKey,0,__ATOMIC_ACQ_REL)&&!dark&&!tap.held&&!stable[0]){
         tap.held=true;tap.key=lastKeyUS=now;b2l_hid_key(0,1);
     }

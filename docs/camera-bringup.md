@@ -614,3 +614,39 @@ nobody pushes is not held in that boot.
   the camera open `the lens against the hand: held`.
 - Not done: the telephoto (its lens hangs on the same processor, but what feeds its driver is not known yet), and the processor's other
   ways for films; it holds as for a photograph all the time.
+
+## Round 170: a cyan patch, a lens one step off, and what a photographer's camera does (boot 182)
+
+Four photographs taken out of doors by the phone's owner, looked at one by one. Written and tested on the computer; what the phone says of it
+goes below.
+
+**The cyan patch in the sky (ultra-wide), and cyan lines along a railing (telephoto).** The "darker" frame was not darker: the sensor had not
+taken the shorter exposure yet, and what it had seen was multiplied by four all the same, in the colours that were burnt out and not in the one
+that was not. Now the frames themselves say how much darker one is (`isp_lighter()`: the middle of the ratios, site by site), one that is as
+bright as the others is passed over for the next (`whole_take()`), and what is taken from the darker frame is never brighter than what the
+others saw well beside it (`merge_agree()`), which was the lines.
+
+**The wide lens's photograph was the softest of all.** The search had found 330 and the lens stood at 386: its frames were two orders late, so
+each sharpness was written down one place too far. The kernel now says with each frame where the lens stood in the middle of its exposure, or that
+it was moving (`focus`, `HAKIOS_CAMERA_FOCUS_MOVED`); the search goes by that, measures standing still at the end, and looks once more when
+what it settled on is less sharp than what it had seen. The shutter waits for a search that is under way, 20 frames at most. On made-up scenes with
+late frames: 2 to 4 wrong of 1275, 388 before.
+
+**What a camera for photographers does that this did not** (`camera_look.h`, `isp_look()`; `cam_look=0` leaves it out):
+
+- *Its own black.* The tone curve raises the darks up to four times, and with them the light the lens scatters: nothing was darker than 26 of 255.
+  Black is now where the photograph's own darkest 0.2 % are (three thousandths to three hundredths of white), and the curve is bent
+  so that the middle stays as bright as it was. In the deepest shadows the colour fades: there it is noise.
+- *Contrast near by.* A curve that shows ground and sky together flattens what lies on either. What a place has over what is around it (a
+  guided filter's, so that nothing glows beside a great edge) is made larger by as much as the curve takes away, and not where it is noise.
+- *Sharpness by measure.* How wide the sharpest tenth of the photograph's own edges are says how unsharp lens and sensor made it (made-up edges
+  of 0.5 to 1.6 sites: found within 0.08). That is undone in linear light, before anything else is done to the picture, three rounds of it, less
+  where noise would grow, and never past what its neighbours have. An edge of a lens unsharp by 0.8 sites: 2.0 sites wide before, 1.4 after.
+
+On a 12-megapixel photograph this is a quarter more work than the rest of it. Not done, and why: several frames in place of the colours' interpolation
+(more memory than there is for it, and a hand's movement to rely on), the coloured fringes (less than half a site on all three), the ultra-wide's
+bent lines (iOS straightens nothing either unless asked), raw files, a gain map for bright screens.
+
+To read: `B2L CAMERA`'s `every pixel: ... (N said to be it were not)`, `the lights by a frame N times darker`, `its edges are N hundredths of a site
+wide, its black is at N thousandths of white`. Tests: `test_camera_look.py`, `test_camera_merge.py`, `test_camera_whole.py`, `test_camera_af.py`,
+`test_camera_model.py`, `test_camera_driver.py`.

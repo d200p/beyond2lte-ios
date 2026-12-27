@@ -27,7 +27,7 @@ static float t_abs(float x) { return x < 0 ? -x : x; }
 #define logf(x) ((float)t_ln(x))
 #define fabsf t_abs
 
-static struct { double focus, width, floor, height, level, noise, lag, scale; uint32_t now, before, most, least, furthest; } lens;
+static struct { double focus, width, floor, height, level, noise, lag, scale; uint32_t now, before, most, least, furthest, late, had[4]; } lens;
 #define TENTHS(x) (int)(x), (int)((x) * 10) % 10
 static uint32_t rnd = 1;
 static double noise(void) { rnd = rnd * 1103515245u + 12345u; return ((int)(rnd >> 16 & 0x7fff) - 16384) / 16384.0; }
@@ -36,7 +36,9 @@ static float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *r
  (void)f; (void)raw; (void)a; (void)b; (void)c; (void)d;
  *level = (float)(lens.level * (1 + 0.01 * noise()));
  assert(block == (f->gain > 10 * f->gain_unity ? 4u : f->gain <= 6 * f->gain_unity ? 2u : block)); if (block == 4 && lens.scale) return (float)(lens.scale * curve(lens.now));
- return (float)((curve(lens.before) * lens.lag + curve(lens.now) * (1 - lens.lag)) * (1 + lens.noise * noise()));
+ /* (round 170: whoever reads the frames may be some behind) */
+ const uint32_t now = lens.late ? lens.had[lens.late - 1] : lens.now, before = lens.late ? lens.had[lens.late] : lens.before;
+ return (float)((curve(before) * lens.lag + curve(now) * (1 - lens.lag)) * (1 + lens.noise * noise()));
 }
 static long t_write(int fd, const void *p, size_t n) {
  const struct hakios_camera_command *c = p; uint32_t step;
@@ -52,7 +54,11 @@ static long t_write(int fd, const void *p, size_t n) {
 static struct hakios_camera_frame f;
 static const float middle[4] = { .3f, .3f, .7f, .7f };
 /* a frame: exposed with the lens as it was before the last command for LAG of the time; what is written now moves it for the next */
-static void frame(struct af *af) { uint32_t here = lens.now; af_frame(7, af, &f, NULL, middle, false); lens.before = here; }
+static bool blind;             /* a kernel that says where the lens was told to go last, as before round 170 */
+static void frame(struct af *af) { uint32_t here = lens.now; for (int i = 0; i < 4; i++) lens.had[i] = lens.had[i] ? lens.had[i] : here;
+ const uint32_t now = lens.late ? lens.had[lens.late - 1] : here, before = lens.late ? lens.had[lens.late] : lens.before;
+ if (f.focus != HAKIOS_CAMERA_NO_FOCUS) f.focus = blind ? here & ~1u : ((lens.lag >= .5 ? before : now) & ~1u) | (now != before ? HAKIOS_CAMERA_FOCUS_MOVED : 0);
+ af_frame(7, af, &f, NULL, middle, false); lens.before = here; for (int i = 3; i > 0; i--) lens.had[i] = lens.had[i - 1]; lens.had[0] = here; }
 static unsigned settle(struct af *af, unsigned most) { unsigned n = 0; do { frame(af); n++; } while (af_searching(af) && n < most); return n; }
 
 int main(void)
@@ -68,7 +74,7 @@ int main(void)
    struct af af; unsigned t; double d;
    memset(&af, 0, sizeof af); memset(&lens, 0, sizeof lens);
    lens.focus = to; lens.width = 50 + 45 * width; lens.floor = .02; lens.height = .5; lens.level = 100; lens.noise = dark ? .05 : .02;
-   lens.lag = lag ? .4 + .3 * lag : .7; lens.now = lens.before = from; lens.least = 768;
+   lens.lag = lag ? .4 * lag : .7; lens.now = lens.before = from; lens.least = 768;
    f.focus = from; f.gain = dark ? 32 * 16 : 64; af.at = af.target = from;
    af_ask(&af); assert(af_searching(&af));
    t = settle(&af, 200); assert(!af_searching(&af) && lens.now == af.at);
@@ -83,6 +89,19 @@ int main(void)
   if (LIMITS) { assert(far * 100 <= n * (dark ? 4 : 1) && sum / n < (dark ? 62 : 27) && worst <= (dark ? 100 : 45) && all * 50 <= n); }
   all = 0;
  }
+ /* round 170: the frames are one behind (boot 182: from 338, where what is far is sharp, to 386, every time the camera came up) */
+ for (int late = 1; late < 5; late++) { blind = late > 2; const int by = late > 2 ? late - 2 : late;
+  n = far = worst = 0; sum = off = off_worst = 0; f.focus_far = 388; f.focus_near = 782; f.gain = 32;
+  for (int width = 0; width < 3; width++) for (uint32_t from = 200; from <= 768; from += 23) for (int to = 210; to <= 740; to += 32) {
+   struct af af; unsigned t; double d; memset(&af, 0, sizeof af); memset(&lens, 0, sizeof lens);
+   lens.focus = to; lens.width = 50 + 30 * width; lens.floor = .02; lens.height = 3; lens.level = 100; lens.noise = .02; lens.lag = .7; lens.late = (uint32_t)by; lens.now = lens.before = from; lens.least = 768;
+   f.focus = from; af.at = af.target = from; af_ask(&af); t = settle(&af, 200); assert(!af_searching(&af) && lens.now == af.at);
+   d = lens.now > to ? lens.now - to : to - lens.now; n++; sum += t; off += d; worst = t > worst ? t : worst; off_worst = d > off_worst ? d : off_worst; far += d > lens.width * .5;
+  }
+  printf("camera-af: the frames %d behind%s: %u searches, %d.%d frames on average (%u at most), off by %d on average (%d at most), %u not found\n", by, blind ? ", and nobody says so" : "", n, TENTHS(sum / n), worst, (int)(off / n), (int)off_worst, far);
+  if (LIMITS) assert(late > 2 || (far * 100 <= n && sum / n < 40 && worst <= 70));
+ }
+ blind = false;
  f.focus_far = f.focus_near = 0;
  /* by itself: the scene changes, to one near and to one far */
  n = worst = far = 0; sum = off = 0;
@@ -110,7 +129,7 @@ int main(void)
   for (int i = 0; i < 400; i++) frame(&af);
   at = lens.now; assert(!af_searching(&af)); moves = af.steps;
   for (int k = 0; k < 6; k++) { lens.level *= k & 1 ? 1.6 : .6; for (int i = 0; i < 100; i++) frame(&af); assert(af.steps <= 12 && !af_searching(&af)); }
-  printf("camera-af: a blank wall: one search of %u moves, then a few steps when its light changes; from 300 to %u to %u\n", moves, at, lens.now);
+  printf("camera-af: a blank wall: one search of %u moves, then a few steps when its light changes; from 300 to %u to %u\n", moves, at, lens.now); assert(at == 300 && lens.now == 300);
   /* then something to see in the same light: looked for, wherever it is */
   for (int to = 120; to <= 700; to += 145) {
    struct af wall = af; lens.level = 100; lens.now = lens.before = wall.at = wall.target = 300; lens.height = 0; wall.level = 100; wall.sharpness = .02f; wall.unlike = 0;

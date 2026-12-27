@@ -54,13 +54,15 @@ static int test_create(pthread_t *t, const void *a, void *(*f)(void *), void *c)
 #undef pthread_create
 #undef ssize_t
 enum { W = 512, H = 384 };
-static struct { bool whole, never, stays, garbage, other, dead; int eagain, shorter, late; double level; uint32_t lines[3], gain[3]; int reads, whole_reads, told, asked_whole, asked_back; bool wide; } k;
+static struct { bool whole, stuck, never, stays, garbage, other, dead; int eagain, shorter, late; double level; uint32_t lines[3], gain[3]; int ahead; uint32_t had_lines[4], had_gain[4]; int reads, whole_reads, told, asked_whole, asked_back; bool wide; } k;
 static double scene(double u, double v) { return 40 + 300 * u * v + ((int)(u * 9) + (int)(v * 7)) % 2 * 160; }
 static void fill(uint8_t *to, uint32_t w, uint32_t h, double level, bool whole) {
 	struct hakios_camera_frame *f = (void *)to; memset(f, 0, sizeof *f); memcpy(f->magic, HAKIOS_CAMERA_MAGIC, 8);
 	f->header_bytes = sizeof *f; f->width = w; f->height = h; f->stride = w / 4 * 5; f->format = 1; f->bayer = 1; f->black = 64; f->sensor = 1; f->whole = whole ? 2 : 1;
 	f->line_ns = whole ? 2636 : 1318; f->exposure_lines = k.lines[0]; f->gain = k.gain[0]; f->gain_unity = 32; f->gain_max = 512; f->sequence = (uint64_t)k.reads;
-	uint8_t *raw = to + sizeof *f; const double light = level * k.lines[0] * f->line_ns / 13180000.0 * k.gain[0] / 32;
+	uint8_t *raw = to + sizeof *f; for (int i = 3; i > 0; i--) { k.had_lines[i] = k.had_lines[i - 1]; k.had_gain[i] = k.had_gain[i - 1]; } k.had_lines[0] = k.lines[0]; k.had_gain[0] = k.gain[0];
+	/* (round 170: a sensor that does as it is told later than its frames say) */
+	const int was = k.had_lines[k.ahead] != 0 ? k.ahead : 0; if (k.stuck) { k.had_lines[0] = 2500; k.had_gain[0] = 32; if (!whole) k.had_lines[0] = k.lines[0]; } const double light = level * k.had_lines[was] * f->line_ns / 13180000.0 * k.had_gain[was] / 32;
 	for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x += 4) {
 		double v = k.garbage && whole ? (x * 7919 + y * 104729) % 700 : scene((x + 2.0) / w, (y + 0.5) / h) * light + 64; const int q = v > 1023 ? 1023 : (int)v;
 		uint8_t *g = raw + (size_t)y * f->stride + x / 4 * 5; g[0] = g[1] = g[2] = g[3] = (uint8_t)(q >> 2); g[4] = (uint8_t)((q & 3) * 0x55); }
@@ -82,7 +84,7 @@ static long test_read(int d, void *p, size_t n) {
 	bytes = bytes < n ? bytes : n; memcpy(p, sent, bytes); return (long)bytes;
 }
 static uint8_t *finder; static const struct hakios_camera_frame *ff;
-static void begin(uint32_t gain) { memset(&k, 0, sizeof k); k.level = 1; for (int i = 0; i < 3; i++) { k.lines[i] = 5000; k.gain[i] = gain; } fill(finder, W, H, 32.0 / gain, false); for (int i = 0; i < 3; i++) k.lines[i] = 2500; k.level = 32.0 / gain; }
+static void begin(uint32_t gain) { memset(&k, 0, sizeof k); k.level = 1; for (int i = 0; i < 3; i++) { k.lines[i] = 5000; k.gain[i] = gain; } fill(finder, W, H, 32.0 / gain, false); for (int i = 0; i < 3; i++) k.lines[i] = 2500; k.level = 32.0 / gain; memset(k.had_lines, 0, sizeof k.had_lines); }
 static bool take(const struct hakios_camera_command *dark, unsigned most, struct whole *o) {
 	const bool got = whole_take(7, ff, finder + sizeof *ff, dark, most, o);
 	assert(k.dead || (k.asked_whole == 1 && k.asked_back == 1 && !k.whole)); assert(got == (o->frames != 0) && (got || (o->why != NULL && o->dark == NULL)));
@@ -105,6 +107,10 @@ int main(void) {
 	}
 	begin(32); k.level = 0.5; assert(take(NULL, 4, &o) && o.level > 1.9f && o.level < 2.1f && o.apart < 0.05f); gone(&o);
 	begin(64); assert(take(NULL, 4, &o) && o.level > 0.95f && o.level < 1.05f); gone(&o);
+	/* the sensor is later than its frames say: the one taken is the one that is darker, and one that never is is none */
+	for (int ahead = 1; ahead < 4; ahead++) { begin(32); k.ahead = ahead; assert(take(&dark, 4, &o) && o.frames == 4 && o.early == (unsigned)ahead && o.dark != NULL);
+		const struct hakios_camera_frame *a = (void *)o.frame[0], *d = (void *)o.dark; bool sure; const float seen = isp_lighter(a, o.frame[0] + sizeof *a, d, o.dark + sizeof *d, &sure); if (!(seen > 3.6f && seen < 4.4f)) printf("ahead %d early %u seen %d\n", ahead, o.early, (int)(100 * seen)); assert(seen > 3.6f && seen < 4.4f); gone(&o); }
+	begin(32); k.ahead = 3; assert(take(&dark, 4, &o)); gone(&o); begin(32); k.stuck = true; assert(take(&dark, 4, &o) && o.frames == 4 && o.dark == NULL && o.early > 1 && k.reads < 12); gone(&o);
 	/* the darker one does not come: without, and not for ever */
 	begin(32); k.stays = true; assert(take(&dark, 4, &o) && o.frames == 4 && o.dark == NULL && k.reads < 12); gone(&o);
 	/* what the kernel says while it changes over; a frame cut short; for ever */
@@ -138,6 +144,7 @@ BROKEN = [
     ("one that does not come waited for", "left != 0 && (o->frames", "(left != 0 || true) && (o->frames"),
     ("the viewfinder's frames taken for these", "if (n->whole != 2) {", "if (false) {"),
     ("a frame cut short taken", "\t\tif (got != (ssize_t)bytes) {\n\t\t\tcontinue;\n\t\t}\n", ""),
+    ("the darker one's word taken for it", "if (seen > 0 && (double)", "if (seen > 1e9f && (double)"),
     ("the last buffer lost", "\tfree(place);\n\tc = ", "\tc = "),
     ("the last photograph first", "for (last = &q->first; *last != NULL; last = &(*last)->next) {\n\t}\n\t*last = p;", "last = &q->first;\n\tp->next = *last;\n\t*last = p;"),
     ("what is left when it ends not made", "while (q->first == NULL && !q->ends)", "if (q->ends) {\n\t\t\tbreak;\n\t\t}\n\t\twhile (q->first == NULL && !q->ends)"),

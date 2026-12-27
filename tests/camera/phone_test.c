@@ -938,7 +938,10 @@ int main(int argc, char **argv)
 		for (unsigned i = 0; i < 6; i++) whole_frame(B2L_CAM_WIDE, B2L_CAM_WIDE);
 		if (!SCENE("no-lens")) {
 			CHECK(b2l_camera_command(4, 288, 0, 0) == 0 && b2l_camera_command(4, 5000, 0, 0) == EINVAL, "the lens"); whole_frame(1, 1);
-			CHECK(head.focus == 288 && lens_regs[0][0] == 72 && lens_regs[0][2] == 0, "the lens at %u", head.focus);
+			/* round 170: a frame says where the lens stood for it: this one's was exposed while it went, and soon there is one that saw it stand */
+			CHECK((head.focus & 0x10000) != 0 && ((head.focus & 0xffff) == 288 || (head.focus & 0xffff) == 338) && lens_regs[0][0] == 72 && lens_regs[0][2] == 0, "the lens at %x", head.focus);
+			for (unsigned i = 0; i < 3 && head.focus != 288; i++) whole_frame(1, 1);
+			CHECK(head.focus == 288, "the lens at %x", head.focus);
 		}
 		/* round 152, the iris: where the stream begins is known; told to go, with the exposure that goes with it, no frame says one of the two before both are so */
 		if (SCENE("iris-gone") || SCENE("iris-off")) {

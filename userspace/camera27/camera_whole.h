@@ -39,6 +39,7 @@ struct whole {
 	uint8_t         *frame[ISP_MERGE_MOST];         /* each its header and its bytes, the one taken first first */
 	unsigned        frames;
 	uint8_t         *dark;                          /* one with less light, or NULL */
+	unsigned        early;                          /* frames that were said to be that one and were as bright as the others */
 	float           level;                          /* the viewfinder's levels are so many times these */
 	float           apart;                          /* what they differ in when that is put right: 0 nothing, 1 all */
 	const char      *why;                           /* what was wrong */
@@ -180,6 +181,15 @@ whole_take(int device, const struct hakios_camera_frame *f, const uint8_t *raw, 
 			continue;
 		}
 		if (asked && whole_light(n) < 0.75 * whole_light((const void *)o->frame[0])) {
+			const struct hakios_camera_frame *first = (const void *)o->frame[0];
+			bool sure;
+			const float seen = isp_lighter(first, o->frame[0] + sizeof(*first), n, place + sizeof(*n), &sure);
+
+			/* (when a sensor does as it is told is reckoned: the picture says whether it has, and else the next one is it) */
+			if (seen > 0 && (double)seen * seen < whole_light(first) / whole_light(n)) {
+				o->early++;
+				continue;
+			}
 			o->dark = place;
 			place = NULL;
 			break;                  /* (what is after it is as dark) */

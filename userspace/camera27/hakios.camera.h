@@ -41,8 +41,9 @@ struct hakios_camera_frame {
 	uint32_t        margin;         /* exposure_lines is at most frame_lines - margin */
 	uint32_t        sensor;         /* which: 0 the macro, 1 the wide, 2 the front, 3 the ultra-wide, 4 the telephoto camera
 	                                 * (HAKIOS_CAMERA_SENSOR_TELE: Star2's S5K3M3) */
-	uint32_t        focus;          /* the lens's position as last set, 0 (the furthest) to 1023: HAKIOS_CAMERA_NO_FOCUS where it
-	                                 * has no motor (or it does not answer) */
+	uint32_t        focus;          /* the lens's position, 0 (the furthest) to 1023: HAKIOS_CAMERA_NO_FOCUS where it has no motor
+	                                 * (or it does not answer). S10 port, round 170: where it stood as the middle of this frame was
+	                                 * exposed, and HAKIOS_CAMERA_FOCUS_MOVED with it if it did not stand still for that */
 	uint32_t        lenses;         /* S10 port, round 144: the sensors that can be asked for now, bit n for sensor n; 0: not said */
 	uint32_t        aperture;       /* S10 port, round 152: the iris it was taken with, in tenths (15: f/1.5; 24: f/2.4); 0: there is one
 	                                 * aperture; HAKIOS_CAMERA_APERTURE_MOVES: neither, or not yet the exposure that goes with it */
@@ -55,6 +56,7 @@ struct hakios_camera_frame {
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
+#define HAKIOS_CAMERA_FOCUS_MOVED 0x10000u
 #define HAKIOS_CAMERA_APERTURE_MOVES 0xffffu
 #define HAKIOS_CAMERA_SENSOR_ULTRA 3u   /* the ultra-wide's (S10 port) */
 #define HAKIOS_CAMERA_SENSOR_TELE 4u    /* the telephoto camera's number in `sensor' and HAKIOS_CAMERA_SENSOR */

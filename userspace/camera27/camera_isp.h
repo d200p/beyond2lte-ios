@@ -106,7 +106,9 @@ struct isp_merged {
 	int             moved;          /* sites, the furthest of the picture's middle */
 };
 
+struct isp_look;
 struct isp {
+	const struct isp_look *look;    /* a photograph's own black, contrast and sharpness: isp_look() (NULL: none, as before round 170) */
 	const struct isp_merged *merged;        /* the photograph is made of this and not of the frame's own bytes (NULL: it is) */
 	float           wb[3];          /* the white balance's gains, green 1 */
 	float           range;          /* a photograph: its white is so many times the sensor's (0 as 1): isp_range() */
@@ -223,12 +225,24 @@ void isp_render_still(const struct isp *isp, const struct hakios_camera_frame *f
  */
 struct isp_merged *isp_merge(const struct hakios_camera_frame *const *f, const uint8_t *const *raw, unsigned frames,
     const struct hakios_camera_frame *dark, const uint8_t *dark_raw, isp_apply *run, unsigned *first);
+/*
+ * How many times as much light the frame `f' has as `d', by what is in the two (round 170); 0: there is nothing in them to tell it by.
+ * Two of the same sensor, size and mode. `sure': it can be reckoned with; else it is about that.
+ */
+float isp_lighter(const struct hakios_camera_frame *f, const uint8_t *raw, const struct hakios_camera_frame *d, const uint8_t *dark_raw, bool *sure);
 /* how many times the sensor's white a photograph of `merged' needs, 1 to 8; and the tone curve for that many (isp->range too) */
 float isp_range(const struct isp *isp, const struct isp_merged *merged);
 void isp_tone_range(struct isp *isp, float range);
 /* is a darker frame worth taking for a photograph now, after a frame like this one: `c' the exposure for it */
 bool isp_dark(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c);
 void isp_merged_free(struct isp_merged *merged);
+/*
+ * What a photograph of this frame (of isp->merged, where there is one) needs to look like one (camera_look.h), after isp_tone_range():
+ * the curve gets its black, and what is given back goes into isp->look until the photograph is made. NULL: no memory, or too small.
+ * `blur', `black' (or NULL): what was found, in hundredths of a site and in thousandths of the sensor's white.
+ */
+struct isp_look *isp_look(struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, int *blur, int *black);
+void isp_look_free(struct isp_look *look);
 /*
  * Lens shading measured from a frame of a flat field (a white sheet held over the lens, evenly lit):
  * each colour's level at each grid point (a block's mean) over the brightest of its own; false if

@@ -2143,6 +2143,7 @@ still_grain(const struct hakios_camera_frame *f)
 	return (struct still_grain){ each * gain / STILL_GRAINS, each * reading * reading };
 }
 #include "camera_merge.h"
+#include "camera_look.h"
 #include "camera_still.h"
 
 /*
