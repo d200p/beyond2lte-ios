@@ -19,7 +19,8 @@ static struct chip {
 	uint8_t io, analog;
 	uint64_t whole;                 /* since then it has both */
 	unsigned boots, half, busy, dead;       /* half: ms spent with the 3.0 V alone; busy: orders to be refused */
-	bool set_up;
+	bool set_up, hushed;            /* hushed: told to look for no finger */
+	unsigned slow, deaf, quiets;    /* slow: ms more than the usual 85; deaf: does not answer after "sense off" */
 	unsigned bad;                   /* an order it must never get */
 } c;
 static uint64_t io_at, analog_at;
@@ -45,7 +46,7 @@ static bool wr(void *x, uint8_t reg, uint8_t v)
 		c.analog = v; analog_at = now;
 	}
 	if (on && !was && (c.io & B2L_TP_ON) && (c.analog & B2L_TP_ON)) { c.whole = now; c.boots++; }
-	if (!on) { c.set_up = false; }
+	if (!on) { c.set_up = c.hushed = false; }
 	return true;
 }
 static const struct b2l_tp_io io = { 0, rd, wr };
@@ -54,8 +55,10 @@ static bool powered(void) { return (c.io & B2L_TP_ON) && (c.analog & B2L_TP_ON);
 static bool answers(void)
 {
 	if (!powered() || now - c.whole < 60000) { c.bad++; }           /* never asked while it cannot */
-	if (c.dead) { return false; }
-	return powered() && now - c.whole >= 85000 ? (c.set_up = true) : false;
+	if (c.dead || (c.deaf && c.hushed)) { return false; }
+	if (!powered() || now - c.whole < 85000 + c.slow * 1000ull) { return false; }
+	c.hushed = false;
+	return c.set_up = true;
 }
 static bool works;
 static unsigned forgets, leaves, setups;
@@ -65,6 +68,7 @@ static void look(bool dark, bool may)
 {
 	const enum b2l_tp_do d = b2l_tp_step(&p, &io, now, dark, may, works);
 	if (d == B2L_TP_FORGET) { forgets++; works = false; }
+	if (d == B2L_TP_QUIET) { c.bad += !works || !powered(); c.quiets++; c.hushed = true; c.set_up = works = false; }
 	if (d == B2L_TP_LEAVE) { leaves++; }
 	if (d == B2L_TP_SET_UP) { setups++; works = answers(); b2l_tp_set_up(&p, now, works); }
 	const uint32_t soon = b2l_tp_soon_ms(&p, dark);
@@ -112,7 +116,7 @@ int main(void)
 			fresh(); p.answer = B2L_TP_GOOD;
 			run(ms * 1000, true, true); run(ms2 * 1000, false, true); run(20000, true, true);
 			t = now; while (!works && now - t < 1000000) { look(false, true); }
-			NEED(works && powered() && c.set_up && !c.bad && now - t < 260000 && !leaves);
+			NEED(works && powered() && c.set_up && !c.bad && now - t < 260000 && !leaves && !c.quiets);
 		}
 	}
 	/* the channel busy for a while at every step */
@@ -124,9 +128,32 @@ int main(void)
 		NEED(works && powered() && c.set_up && !c.bad && !leaves);
 	}
 	/* one that does not come back: off and on again twice more, then it keeps its power, and is not taken away again */
-	fresh(); p.answer = B2L_TP_ASKED; c.dead = 1; run(8000000, true, true);
-	NEED(leaves == 1 && powered() && p.answer == B2L_TP_BAD && c.boots == 3 && !c.bad);
-	c.dead = 0; works = true; run(60000000, true, true); NEED(forgets == 1 && powered());
+	fresh(); p.answer = B2L_TP_ASKED; c.dead = 1; run(12000000, true, true);
+	NEED(leaves == 1 && powered() && p.answer == B2L_TP_HUSH_ASKED && c.boots == 3 && !c.bad && !p.power_took);
+	run(60000000, true, true); NEED(!c.quiets);             /* nothing is asked of one that is not set up */
+	/* then the driver's slow way finds it: from now on it keeps its power, and is hushed: tried once, then for the night */
+	c.dead = 0; works = c.set_up = true; run(2100000, true, true); NEED(c.quiets == 1 && c.hushed && powered());
+	run(1100000, true, true); NEED(p.answer == B2L_TP_HUSH && works && !c.hushed && c.set_up);
+	run(60000000, true, true); NEED(c.quiets == 2 && c.hushed && forgets == 1 && powered() && !c.bad);
+	const unsigned before = setups; run(3600000000ull, true, true); NEED(setups == before && c.quiets == 2);
+	t = now; while (!works && now - t < 1000000) { look(false, true); }
+	NEED(works && c.set_up && !c.hushed && now - t < 45000 && forgets == 1);
+	/* it does not hear any more: the slow way, and awake from then on */
+	run(3000000, true, true); NEED(c.quiets == 3 && c.hushed); c.deaf = 1; run(1500000, false, true);
+	NEED(leaves == 2 && p.answer == B2L_TP_BAD && powered());
+	c.deaf = 0; c.hushed = false; works = true; run(60000000, true, true); NEED(c.quiets == 3 && works);
+	/* one that needs two seconds: found out in the trial, and its power is not taken again */
+	for (unsigned slow = 0; slow < 2300; slow += 50) {
+		fresh(); p.answer = B2L_TP_ASKED; c.slow = slow; run(9000000, true, true);
+		const bool soon = slow <= 190;
+		if (slow > 190 && slow < 250) { continue; }
+		NEED(p.power_took >= (85 + slow) * 1000 && p.power_took < (85 + slow + 60) * 1000 && !leaves && !c.bad);
+		NEED(p.answer == (soon ? B2L_TP_GOOD : B2L_TP_HUSH) && c.boots == 1 && powered() == !soon && forgets == (soon ? 2u : 1u));
+	}
+	/* the display comes on in the middle of the trial of one that does not come back: not three times 2.5 s without a finger */
+	fresh(); p.answer = B2L_TP_ASKED; c.dead = 1; run(3300000, true, true); t = now;
+	while (!leaves && now - t < 9000000) { look(false, true); }
+	NEED(leaves == 1 && now - t < 2600000);
 	/* and the last word is not lost when the channel is busy just then */
 	for (unsigned n = 1; n < 12; n++) {
 		fresh(); p.answer = B2L_TP_GOOD; c.dead = 1; run(2500000, true, true);
@@ -141,8 +168,8 @@ int main(void)
 	fresh(); p.answer = B2L_TP_GOOD; run(3000000, true, true); c.dead = 1; run(900000, false, true); NEED(p.losses == 1); c.dead = 0; run(1500000, false, true);
 	NEED(works && !leaves && p.losses == 0);
 	/* supplies that are not as known */
-	fresh(); p.answer = B2L_TP_ASKED; c.io = 0xc0 | 20; run(5000000, true, true); NEED(p.answer == B2L_TP_BAD && !forgets && c.io == (0xc0 | 20));
-	fresh(); p.answer = B2L_TP_ASKED; c.analog = B2L_TP_ANALOG_3V0; run(5000000, true, true); NEED(p.answer == B2L_TP_BAD && !forgets);
+	fresh(); p.answer = B2L_TP_ASKED; c.io = 0xc0 | 20; run(9000000, true, true); NEED(p.answer == B2L_TP_HUSH && !forgets && c.quiets == 2 && c.io == (0xc0 | 20));
+	fresh(); p.answer = B2L_TP_ASKED; c.analog = B2L_TP_ANALOG_3V0; run(9000000, true, true); NEED(p.answer == B2L_TP_BAD && !forgets && c.analog == B2L_TP_ANALOG_3V0);
 	/* a chip that is not set up is left alone */
 	fresh(); p.answer = B2L_TP_GOOD; works = false; run(60000000, true, true); NEED(!forgets);
 	/* found on in another way: goes back to that one */
@@ -172,17 +199,22 @@ r = run(whole)
 assert r.returncode == 0, r.stdout + r.stderr
 for what, old, new in [
     ("another voltage written", "(v & B2L_TP_VOLTS) == B2L_TP_ANALOG_3V0", "(v & B2L_TP_VOLTS) >= B2L_TP_ANALOG_3V0"),
-    ("off without having been asked", "p->answer == B2L_TP_BAD || (p->answer != B2L_TP_GOOD && p->answer != B2L_TP_ASKED)", "p->answer == B2L_TP_BAD"),
+    ("off without having been asked", "p->answer == B2L_TP_BAD || p->answer == B2L_TP_NOT_ASKED", "p->answer == B2L_TP_BAD"),
     ("off at once", "\t\tif (past < B2L_TP_DARK_US) {", "\t\tif (past < 1000) {"),
     ("the 1.8 V go too soon", "past >= B2L_TP_APART_OFF_US && io->write", "past + 9 >= 1 && io->write"),
     ("the 3.0 V come too soon", "past >= B2L_TP_APART_ON_US && io->write", "past + 9 >= 1 && now % 2 == 0 && b2l_tp_find(p, io) && io->write(io->ctx, B2L_TP_ANALOG, p->analog) && io->write"),
     ("asked before it has started", "past < B2L_TP_BOOT_US || ", "past < 20000 || "),
     ("no trial", "(dark && !(p->trial && past >= B2L_TP_TRIAL_OFF_US) && p->losses == 0)", "dark"),
     ("tried again for ever", "if (++p->losses >= B2L_TP_LOSSES) {", "if (++p->losses >= 90) {"),
-    ("left without its power", "\t\tp->where = B2L_TP_POWERED;\n\t\tp->answer = B2L_TP_BAD;", "\t\tio->write(io->ctx, B2L_TP_ANALOG, p->analog & B2L_TP_VOLTS);\n\t\tp->where = B2L_TP_POWERED;\n\t\tp->answer = B2L_TP_BAD;"),
+    ("left without its power", "\t\tp->where = B2L_TP_POWERED;\n\t\tp->answer = B2L_TP_HUSH_ASKED;", "\t\tio->write(io->ctx, B2L_TP_ANALOG, p->analog & B2L_TP_VOLTS);\n\t\tp->where = B2L_TP_POWERED;\n\t\tp->answer = B2L_TP_HUSH_ASKED;"),
     ("supplies not looked at", "\t\tif (!b2l_tp_fit(p)) {", "\t\tif (p->known && p->io == 0x77) {"),
     ("taken from one that is not set up", "!may || !works ||", "!may || (!works && now == 7) ||"),
-    ("losses kept for ever", "\tp->losses = 0;\n", ""),
+    ("slow and yet without its power", "p->took <= B2L_TP_SOON_US ?", "p->took ?"),
+    ("cut short in the trial", "p->trial && dark ? B2L_TP_TRIAL_LATE_US", "false ? B2L_TP_TRIAL_LATE_US"),
+    ("the trial's patience with the display on", "p->trial && dark ? B2L_TP_TRIAL_LATE_US", "p->trial ? B2L_TP_TRIAL_LATE_US"),
+    ("hushed without a trial", "p->trial = p->answer == B2L_TP_HUSH_ASKED;", "p->trial = false;"),
+    ("deaf for ever", "if (now - p->back >= B2L_TP_LATE_US) {", "if (now - p->back >= 99000000) {"),
+    ("losses kept for ever", "\tp->losses = 0;\n\t/*", "\t/*"),
 ]:
     assert whole.count(old) == 1, what
     assert run(whole.replace(old, new)).returncode != 0, "not noticed: " + what

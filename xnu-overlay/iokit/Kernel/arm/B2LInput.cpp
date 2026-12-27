@@ -223,47 +223,54 @@ bool B2LInput::start(IOService *provider){
     return true;
 }
 /* Round 164: the trial B2LBattery.cpp asks for in the dark, and its answer. */
-static volatile uint32_t gB2LTouchRestAsked,gB2LTouchRestAnswer;
+static volatile uint32_t gB2LTouchRestAsked,gB2LTouchRestAnswer,gB2LTouchRestTook;
 bool B2LInput::powerRead(void*,uint8_t reg,uint8_t *v){return b2l_pmic_rw(1,reg,0,v)==0;}
 bool B2LInput::powerWrite(void*,uint8_t reg,uint8_t v){return b2l_pmic_rw(1,reg,1,&v)==0;}
 void B2LInput::touchPower(uint64_t now,bool dark){
     const struct b2l_tp_io io={NULL,powerRead,powerWrite};
     if(power.answer==B2L_TP_NOT_ASKED&&gB2LTouchRestAsked)power.answer=B2L_TP_ASKED;
     const enum b2l_tp_do what=b2l_tp_step(&power,&io,now,dark,gB2LTouchRestAsked!=0,touch&&!initPending);
-    if(what==B2L_TP_FORGET){
+    if(what==B2L_TP_FORGET||what==B2L_TP_QUIET){
+        uint8_t off=0x11;       /* "sense off"; one that did not hear it is set up again all the same */
+        if(what==B2L_TP_QUIET&&!writeCommand(&off,1))++transferFailures;
         touch=false;liftAll();
     }else if(what==B2L_TP_SET_UP){
         uint8_t boot=0,integrity=0,device[5]={0};
-        asking=true;timeoutUS=slowBus?20000:B2L_TOUCH_SHORT_US;
+        asking=true;timeoutUS=B2L_TOUCH_SETUP_US;      /* a question that is cut off is one more thing it has to get over */
         setUpTouch(&boot,&integrity,device);
-        asking=false;quiesce();
+        asking=false;timeoutUS=slowBus?20000:B2L_TOUCH_SHORT_US;quiesce();
         b2l_tp_set_up(&power,uptimeUS(),touch);
         if(touch){
             failures=0;
             if(power.took>slowestStart&&(slowestStart==0||power.took>=slowestStart+5000)){
                 slowestStart=power.took;
-                b2l_diag_record("B2L TOUCH: its power back, set up again after %u ms (night %u); the slowest so far\n",power.took/1000,power.nights);
+                b2l_diag_record("B2L TOUCH: after the dark (night %u) set up again in %u ms; the slowest so far\n",power.nights,power.took/1000);
             }
         }
     }else if(what==B2L_TP_LEAVE){
-        b2l_diag_record("B2L TOUCH: it did not come back %u times in a row: it keeps its power from now on, and is set up the slow way\n",power.losses);
+        b2l_diag_record("B2L TOUCH: it did not come back (%u questions in the last try, its line %s): it keeps its power from now on, and is set up the slow way\n",
+            power.questions,*(volatile uint32_t*)(gpio+0x24)&1u?"quiet":"asks for the driver");
         initAttempts=0;initPending=true;nextInitUS=now+100000;
     }
+    if(power.power_took!=gB2LTouchRestTook)__atomic_store_n(&gB2LTouchRestTook,power.power_took,__ATOMIC_RELEASE);
     __atomic_store_n(&gB2LTouchRestAnswer,(uint32_t)power.answer,__ATOMIC_RELEASE);
 }
-/* Off and on once, in the dark. Whether it may go without its power from now on; not asked any more when the display was on all along. */
+/* In the dark: off and on once, and if that is not to be, told to look for no finger, once. Whether one of the two is in force from
+ * now on; not asked any more when the display was on all along. */
 extern "C" bool b2l_touch_rest_trial(void);
 extern "C" bool b2l_touch_rest_trial(void){
     uint32_t answer=B2L_TP_ASKED;
     __atomic_store_n(&gB2LTouchRestAsked,1,__ATOMIC_RELEASE);
-    for(unsigned i=0;i<200&&answer!=B2L_TP_GOOD&&answer!=B2L_TP_BAD;++i){
+    for(unsigned i=0;i<300&&answer!=B2L_TP_GOOD&&answer!=B2L_TP_BAD&&answer!=B2L_TP_HUSH;++i){
         IOSleep(100);
         answer=__atomic_load_n(&gB2LTouchRestAnswer,__ATOMIC_ACQUIRE);
     }
-    if(answer!=B2L_TP_GOOD)__atomic_store_n(&gB2LTouchRestAsked,0,__ATOMIC_RELEASE);
-    b2l_diag_record("B2L TOUCH: without its power in the dark, tried: %s\n",answer==B2L_TP_GOOD?"it comes back":
-        answer==B2L_TP_BAD?"IT DOES NOT COME BACK, or its supplies are not as known: it keeps it":"no dark to try it in");
-    return answer==B2L_TP_GOOD;
+    const bool good=answer==B2L_TP_GOOD||answer==B2L_TP_HUSH;
+    if(!good)__atomic_store_n(&gB2LTouchRestAsked,0,__ATOMIC_RELEASE);
+    b2l_diag_record("B2L TOUCH: its rest in the dark, tried: %s; %u ms from its power to its answer (0: none)\n",
+        answer==B2L_TP_GOOD?"it goes without its power":answer==B2L_TP_HUSH?"it keeps its power and looks for no finger":
+        answer==B2L_TP_BAD?"NEITHER WAY BRINGS IT BACK: it stays awake":"no dark to try it in",gB2LTouchRestTook/1000);
+    return good;
 }
 void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     B2LInput *s=(B2LInput*)owner;

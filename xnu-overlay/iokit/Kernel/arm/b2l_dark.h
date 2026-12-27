@@ -29,7 +29,7 @@ enum b2l_dark_measure {
 	B2L_DARK_BUS,           /* the interconnect at 200 MHz, not 400 */
 	B2L_DARK_CORES,         /* the four larger processors without power (b2l_cores.h) */
 	B2L_DARK_IDLE,          /* a processor that waits goes without power (b2l_idle_down.h); with the display on too */
-	B2L_DARK_TOUCH,         /* the touch chip without power while the display is off (b2l_touch_power.h) */
+	B2L_DARK_TOUCH,         /* the touch chip without power, or looking for no finger, while the display is off (b2l_touch_power.h) */
 	B2L_DARK_GPU,           /* the GPU's block without power while the display is off (b2l_gpu_power.h) */
 	B2L_DARK_WIFI,          /* the radio's chip told that the phone sleeps (osfmk/arm64/b2l_wifi_sleep.h) */
 	B2L_DARK_BT,            /* the Bluetooth one's too, between two messages (b2l_bt_rest.h) */

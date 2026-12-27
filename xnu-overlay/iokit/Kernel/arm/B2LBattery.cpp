@@ -815,7 +815,7 @@ static const struct { const char *name, *arg, *mark; } darkOf[B2L_DARK_MEASURES]
 	{ "the interconnect at 200 MHz", "b2l_bus_rest", NULL },
 	{ "the four larger processors down", "b2l_cores", B2L_CORES_MARK_PATH },
 	{ "the processors without power while they wait", "b2l_idle_down", B2L_IDLE_MARK_PATH },
-	{ "the touch chip without power", "b2l_touch_rest", B2L_TOUCH_MARK_PATH },
+	{ "the touch chip at rest", "b2l_touch_rest", B2L_TOUCH_MARK_PATH },
 	{ "the GPU's block without power", "b2l_gpu_rest", B2L_GPU_MARK_PATH },
 	{ "the radio's chip asleep", "b2l_wifi_rest", B2L_WIFI_MARK_PATH },
 	{ "the Bluetooth chip asleep between two messages", "b2l_bt_rest", B2L_BT_MARK_PATH },

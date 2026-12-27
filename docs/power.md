@@ -305,3 +305,11 @@ iOS's wait meanwhile, and the answers are kept from it. With the display on, or 
 Each has its mark on the disk and is tried once in the dark, after a stretch in which the phone is measured as it is. One that does
 not work is left out by itself. Tests: `test_touch_power.py`, `test_gpu_power.py`, `test_wifi_sleep.py`, `test_wifi_gen1.py`,
 `test_bt_rest.py`, `test_bt_serve.py`, `test_dark.py`. **Not on the phone yet: what each is worth will be in the log of the next start.**
+
+## Round 165: the touch chip needs its time
+
+Boot 178 tried it for the first time. Given its power again the chip was asked every 10 ms, each question cut off after 3 ms, for
+0.7 s: three times nothing, and it kept its power for the rest of the boot. Left alone for a second it answered at the first
+question. The stock kernel lets a question end, asks 20 ms after the last one and waits up to 2 s; the trial does the same now and
+says how long the chip took. If that is more than 300 ms the first touch after the display would be lost, so the power stays and
+the chip is told to stop looking for fingers instead ("sense off"); the set-up of every start brings it back.
