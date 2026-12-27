@@ -197,7 +197,7 @@ assert "sensors | counted | (motion & 3) << 8" in kernel and "? 0x10 : 0;" in ke
 assert "#define B2L_MOTION_APPS 0x100 " in HEADER and "#define B2L_MOTION_LOCATIOND 0x200\n" in HEADER
 library = (ROOT / "userspace/b2l-kbd.c").read_text(encoding="utf-8")
 start = library[library.index("\nb2l_kbd_start(void)"):]
-assert start.index("motion_start();") < start.index('"locationd") == 0) {\n\t\tconst uint32_t peak = b2l_peak_say();') < start.index("\t\treturn;") < start.index("gamut_install();"), "locationd gets more than the motion part and the battery's peak"
+assert start.index("motion_start();") < start.index('"locationd") == 0) {\n\t\treturn;') < start.index("\t\treturn;") < start.index("gamut_install();"), "locationd gets more than the motion part"
 assert re.search(r"\n/\* dyld, at every image.*?\nmotion_image_loaded\(.*?\n}\n", HEADER, re.S) and "objc_" not in HEADER
 # every image is reported, and never from dyld's callback itself, whose locks are held
 soon = re.search(r"\nmotion_say_soon\(void\)\n\{\n(.*?)\n\}\n", library, re.S)

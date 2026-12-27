@@ -294,9 +294,11 @@ static void b2l_mg_before_init(vfs_context_t ctx)
  * picture of 20 December, made before the function that draws them was translated; those drawn since are whole, and iOS never
  * draws again what it finds here. It is a cache: moved aside once, it is made anew, by the same service that made it on a new
  * installation. A later set of pictures to be thrown away wants a new name.
+ * v2, round 169 (boot 179): the ones made by that were the first the GPU drew, and a function of theirs was not translated:
+ * the glass was missing in Photos, Health, Settings, and what came out empty was given the empty grid.
  */
 static const char icon_cache_path[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
-static const char icon_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache.b2l-before-v1";
+static const char icon_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache.b2l-before-v2";
 static void b2l_icons_before_init(vfs_context_t ctx)
 {
     int error=b2l_move_aside(icon_cache_path,icon_cache_backup,VDIR,ctx);

@@ -95,13 +95,25 @@ OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource);
  * AppleSmartBattery, but the cell's capacities, voltage, current, cycles and
  * serial from a service of this class for each of BatteryPackCount packs (one
  * when absent, as here): it looks for the one whose "ID" is the pack's index
- * and reads its "BatteryData". Without it every pack field stays zero. No banks
- * below it: BankCount 0 is taken as such. iOS 26 never looks for this class.
+ * and reads its "BatteryData". Without it every pack field stays zero. iOS 26
+ * never looks for this class.
+ *
+ * Round 169 (boot 179): the cell's resistance it takes from the pack's first
+ * bank alone, a service of the class below attached to the pack, as many as
+ * BankCount says, each with a "BatteryData" of its own. There were none here,
+ * and Settings said that this iPhone cannot determine the battery's peak. The
+ * one cell of this phone is one bank, with what the pack says.
  */
+class AppleSmartBatteryBank : public IOService {
+	OSDeclareDefaultStructors(AppleSmartBatteryBank);
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService);
+
 class AppleSmartBatteryPack : public IOService {
 	OSDeclareDefaultStructors(AppleSmartBatteryPack);
 public:
 	void apply(const struct b2l_battery_state *s);
+	IOService *bank;                /* the registry keeps it */
 };
 OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService);
 
@@ -139,8 +151,8 @@ AppleSmartBatteryPack::apply(const struct b2l_battery_state *s)
 	AppleSmartBattery::dictNumber(data, "Voltage", s->millivolts);
 	AppleSmartBattery::dictNumber(data, "AverageCurrent", s->avg_milliamps);
 	AppleSmartBattery::dictNumber(data, "CycleCount", s->cycles);
-	/* Round 167: in thousandths of an ohm. powerd holds it against the limit it is told (userspace/b2l-peak.h), and Settings
-	 * says from that whether the battery still gives the phone its peak. */
+	/* Round 167: in thousandths of an ohm. powerd holds it against the limit thermalmonitord tells it, Apple's own for a
+	 * battery it does not know (849), and Settings says from that whether the battery still gives the phone its peak. */
 	if (s->milliohms) AppleSmartBattery::dictNumber(data, "WeightedRa", s->milliohms);
 	AppleSmartBattery::dictNumber(data, "StateOfCharge", s->percent);
 	AppleSmartBattery::dictNumber(data, "FullyCharged", s->full ? 1 : 0);
@@ -161,6 +173,7 @@ AppleSmartBatteryPack::apply(const struct b2l_battery_state *s)
 		serial->release();
 	}
 	setProperty("BatteryData", data);
+	if (bank != NULL) bank->setProperty("BatteryData", data);
 	data->release();
 }
 
@@ -1343,7 +1356,12 @@ B2LBattery::start(IOService *provider)
 	}
 	if (pack != NULL) {
 		pack->setProperty("ID", 0ull, 32);
-		pack->setProperty("BankCount", 0ull, 32);
+		AppleSmartBatteryBank *bank = OSTypeAlloc(AppleSmartBatteryBank);
+		if (bank != NULL && bank->init() && bank->attach(pack)) {
+			pack->bank = bank;
+		}
+		OSSafeReleaseNULL(bank);        /* the pack keeps it */
+		pack->setProperty("BankCount", pack->bank != NULL ? 1ull : 0ull, 32);
 	}
 	int trust = 1;
 	PE_parse_boot_argn("b2l_batt_trust", &trust, sizeof(trust));

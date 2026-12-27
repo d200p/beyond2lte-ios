@@ -138,6 +138,12 @@ knows them by what was asked, not by who drew them, so every later build got the
 start and before anybody has opened it (`b2l_persona_seed.c`: `com.apple.IconsCache` becomes `com.apple.IconsCache.b2l-before-v1`), and iOS
 draws all its icons anew, with the shaders that work now. To read: `B2L ICONS: the icons iOS had drawn, error=0`.
 
+**Boot 179 (round 169): drawn anew, and worse.** Photos came out empty, the App Store, Games, Health and Settings without their glass, Podcasts,
+Tips and Wallet as the empty grid. The icons there until then had been drawn by the processor. 101 pipelines were refused in that service, all
+for one function, `displacementMap_v1`, which is translated now (`docs/metal-on-panfrost.md`, round 169); an icon whose parts are all drawn by it
+comes out transparent, and iOS puts the grid in its place. So the cache is moved aside once more, to a new name (`...b2l-before-v2`).
+The service's end at 111 MB is iOS's own: 15 MB while it has nothing to do and the 96 this kernel adds; it is begun again when asked.
+
 ### Said thousands of times, and harmless
 
 - `HALS_IOStreamDSP ... failed to run DSP`: iOS's guard for its own amplifiers (`docs/audio-bringup.md`).

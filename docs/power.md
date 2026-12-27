@@ -235,9 +235,15 @@ the pack) against a limit it is told in the state of `com.apple.system.batteryHe
 and with a limit of 0 the flag 0x2000000 makes state 5 of it: not to be determined.
 
 The resistance is measured here: the fuel gauge works it out from how the cell's voltage falls under load (RCell, register 0x14), and the
-kernel publishes it now. The limit is this phone's own (`userspace/b2l-peak.h`, with the reckoning): 130 mOhm. Below it Settings says the
-battery gives the normal peak, above it that it no longer does. To read: `the cell's inner resistance is N mOhm (register 0x14 = ...)` and
-`battery's peak: its limit of 130 mOhm`. Names below `com.apple.system` are root's, so locationd says it.
+kernel publishes it now. To read: `the cell's inner resistance is N mOhm (register 0x14 = ...)`: 221 on boot 179.
+
+## Round 169: and where powerd looks for it
+
+Boot 179: still "cannot determine". powerd's log has two different reasons, before and after second 31. Until then no limit; then
+thermalmonitord tells it one, Apple's own for a battery whose chemistry it does not know (849), so round 167's limit from this side was
+one too many and is gone. From then on `Failed to read battery weightedRa`: iOS 27 takes the resistance from the pack's first bank,
+an `AppleSmartBatteryBank` below `AppleSmartBatteryPack` with a `BatteryData` of its own, and this kernel said `BankCount` 0. There is one
+bank now, the phone's one cell.
 
 ## Round 161: the disk's supply drew 460 mW all night, and why none of the seven measures had ever run
 

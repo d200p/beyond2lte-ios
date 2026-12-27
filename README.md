@@ -21,7 +21,7 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-27**, kernel build 156 on the phone.
+**State on 2026-12-27**, kernel build 157 on the phone, 158 made to correct it.
 What is said to work was seen on this S10.
 
 | | State | Limits |
@@ -39,7 +39,8 @@ What is said to work was seen on this S10.
 | Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147. In build 148 the wide camera's had a zigzag over them, and one asked for just before another lens was chosen was lost: build 149 is about both. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 157, tried on the computer only so far:**
+**In build 157, on the phone since 27 December: it runs, tried over the cable. Build 158 has the same and corrects what 157 did wrong (icons drawn
+without their glass, two taps that never turned the display off, slower layers, the battery's peak):**
 
 | | What is new |
 | --- | --- |

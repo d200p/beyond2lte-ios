@@ -49,7 +49,6 @@
 #include <unistd.h>
 
 #include "b2l-motion.h"
-#include "b2l-peak.h"
 
 #define B2L_KBD_INTERVAL_NS 2000000000ull
 
@@ -748,10 +747,6 @@ b2l_kbd_start(void)
 	log_handle = os_log_create("dev.b2l.kbd", "keyboard");
 	motion_start();
 	if (strcmp(getprogname(), "locationd") == 0) {
-		const uint32_t peak = b2l_peak_say();
-		if (peak != 0) {
-			os_log(log_handle, "the battery's peak: its limit is not told: %{public}u", peak);
-		}
 		return;                 /* a program without a keyboard */
 	}
 #ifdef B2L_KBD_BOOT_ARGS        /* tests/test_kbd_library.py, on a Mac */
