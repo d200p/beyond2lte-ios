@@ -706,7 +706,7 @@ static void steps(void)
 		CHECK(PERIOD(SSP_ACCEL) == 10 && PERIOD(SSP_GYRO) == 10 && PERIOD(SSP_MAG) == (SCENE("no-mag") ? 0u : 20u) && PERIOD(SSP_PRESSURE) == 1000, "the asked rates %u %u %u %u",
 		    PERIOD(SSP_ACCEL), PERIOD(SSP_GYRO), PERIOD(SSP_MAG), PERIOD(SSP_PRESSURE));
 		CHECK(ev[0].n > 300 && ev[0].v[1] == -65536 && ev[0].v[0] == 0, "the accelerometer: %u events, %d %d %d", ev[0].n, ev[0].v[0], ev[0].v[1], ev[0].v[2]);
-		CHECK(ev[1].n > 300 && ev[1].v[0] == 40034 && ev[1].v[1] == -40034, "the gyroscope: %u events, %d", ev[1].n, ev[1].v[0]);
+		CHECK(ev[1].n > 300 && ev[1].v[0] == 35 * 65536 && ev[1].v[1] == -35 * 65536, "the gyroscope: %u events, %d", ev[1].n, ev[1].v[0]);
 		CHECK(SCENE("no-mag") ? ev[2].n == 0 : ev[2].n > 150 && NEAR_(ev[2].v[0], 983040, 3000), "the magnetometer: %u events, %d", ev[2].n, ev[2].v[0]);
 		CHECK(ev[3].n >= 2 && ev[3].n <= 5 && NEAR_(ev[3].v[0], 6638797, 700), "the barometer: %u events, %d", ev[3].n, ev[3].v[0]);
 		CHECK(ev[0].gap < 40000000, "%llu us between two events", (unsigned long long)ev[0].gap / 1000);

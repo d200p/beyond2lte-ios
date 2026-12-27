@@ -189,6 +189,7 @@ static const uint8_t mag_matrix[27] = {
 #define TEXTS_SAID              24
 #define TURNS_SAID              24
 #define FIELDS_SAID             12
+#define TWISTS_SAID             6u              /* lots of steps that told nothing of the gyroscope's axes */
 
 /* Filled by the script; volatile, because a compiler sees only zeros here. */
 __attribute__((used, aligned(16)))
@@ -901,6 +902,7 @@ static uint32_t period[B2L_SENSORS];            /* what the hub was told, in ms;
 static struct shub_hid_als als;
 static struct shub_hid_prox prox;
 static struct b2l_turn turn;
+static struct b2l_twist twist;
 static struct b2l_lux lux;
 static uint64_t accel_at_ms;
 static uint32_t samples[B2L_SENSORS];
@@ -936,6 +938,18 @@ on_field(const int32_t v[3], uint64_t ms)
 	said++;
 	at = ms;
 	say("field: %d %d %d uT, strength %u\n", v[0] / 65536, v[1] / 65536, v[2] / 65536, b2l_shub_strength(v));
+}
+
+/* the gyroscope's axes, against the accelerometer's: b2l_twist_accel() */
+static void
+on_twist(void)
+{
+	if (twist.answer != B2L_TWIST_ASKED || twist.unclear <= TWISTS_SAID) {
+		say("the gyroscope's axes: %s (the reading moved %llu, of it %llu left as sent, %llu half a turn about the phone's length)\n",
+		    twist.answer == B2L_TWIST_AS_SENT ? "as the accelerometer's" : twist.answer == B2L_TWIST_TURNED ?
+		    "THE OTHER WAY ROUND in x and z, corrected from here on" : "not clear from these steps", twist.moved, twist.sent, twist.turned);
+	}
+	b2l_twist_again(&twist);
 }
 
 /* a sample's time for iOS, from the hub's: b2l_shub_taken() */
@@ -1012,6 +1026,12 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 	}
 	if (!b2l_shub_event(sensor, s->data, ssp.accel_range != 0 ? ssp.accel_range : SSP_ACCEL_RANGE_DEFAULT, v)) {
 		return;
+	}
+	if (sensor == B2L_SENSOR_GYRO) {
+		b2l_twist_gyro(&twist, v, s->time);
+	}
+	if (sensor == B2L_SENSOR_ACCEL && b2l_twist_accel(&twist, v, s->time)) {
+		on_twist();
 	}
 	if (sensor == B2L_SENSOR_ACCEL && turning < 2 && b2l_turn_step(&turn, v, ms, turning == 1)) {
 		on_turn(turn.now);

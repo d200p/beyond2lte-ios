@@ -9,7 +9,7 @@
  * not start has no sensor that never speaks.
  *
  * iOS reads the motion sensors from built-in services of Apple's vendor page: 3 the accelerometer (g), 9 the gyroscope
- * (rad/s), 0x0A the magnetometer (uT); the barometer from the sensor page, 0x20/0x31 (kPa). Nothing is sent before a
+ * (degrees a second), 0x0A the magnetometer (uT); the barometer from the sensor page, 0x20/0x31 (kPa). Nothing is sent before a
  * client sets "ReportInterval" (microseconds; 0 stops it), and the hub does not run the sensor either. Light
  * (0xFF00/4, lux) is read without asking, as on an iPhone. Since round 149 it is given (the readings of boot 157, by day,
  * were what was missing): the brightness follows it. backboardd is who reads it, so it goes until the next boot when

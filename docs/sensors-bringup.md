@@ -147,6 +147,14 @@ alone when the kernel tells locationd the model. Thirteen readers
 (eight in locationd, all of satellite positioning, five in CoreLocation) could
 not be followed to their end.
 
+**The gyroscope's unit (round 165).** Seen on the phone, build 156: the level follows a turn seconds late. iOS takes degrees a second:
+CoreMotion turns what comes from the service into radians itself, in both of its filters and in `CMGyroData` (read in 24B156). It was
+given radians, so every turn was 57 times too slow for it, and what an app sees followed the accelerometer alone, which the filter
+trusts only over seconds. Now it is degrees. With that the axes begin to matter, and nothing had ever tried them: the hub writes its
+turn rates twice, half a turn about the phone's length apart. So the driver checks them against the accelerometer in the first
+second or two of a turn with both running, turns them round if they are the other way, and says so once ("the gyroscope's axes").
+Tests: `tests/test_gyro_frame.py`. Not yet seen on the phone.
+
 | What | With 0x20 |
 | --- | --- |
 | Accelerometer, gyroscope, magnetometer, device motion | expected to work in any app |
