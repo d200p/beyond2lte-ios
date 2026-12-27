@@ -147,7 +147,9 @@ cache names a picture by what is in it. The service says nothing while it draws 
 - the symbols: twelve renditions each in `Glyphs.car` like the others (Bluetooth's nine, in `GlyphsPrivate.car`);
 - a picture made beforehand: `MobileCoreTypes.car` and `IconFoundation.car` have none for them.
 
-Next: a line from inside the service for each icon it draws (the symbol it got, its size), which takes a build.
+Round 170: `userspace/b2l-icon-watch.h` says it from inside the service, `B2L GPU UI: ... ICONS: ...`: for each icon the symbol asked for, the
+layers iOS made of it, and the picture at the end, each with how many of 16 x 16 points have anything on them. Between the last line that is not
+empty and the first that is lies the reason. A diagnosis: it is to go when that is known.
 
 ### Said thousands of times, and harmless
 

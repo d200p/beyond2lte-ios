@@ -1417,10 +1417,12 @@ picture_photograph(const struct made *m, struct isp *isp, uint8_t *const *frame,
 	}
 	if (still) {
 		int blur = 0, black = 0;
+		const uint64_t before = camera_now_us();
 		struct isp_look *look = scion_boot_arg_number("cam_look", 1) != 0 ? isp_look(isp, job.f, job.raw, &blur, &black) : NULL;
 
 		isp->look = look;
-		say("its edges are %d hundredths of a site wide, its black is at %d thousandths of white", blur, black);
+		say("its edges are %d hundredths of a site wide, its black is at %d thousandths of white: seen in %.0f ms", blur, black,
+		    (double)(camera_now_us() - before) / 1000);
 		isp_render_still(isp, job.f, job.raw, CVPixelBufferGetBaseAddressOfPlane(m->draw, 0), CVPixelBufferGetBytesPerRowOfPlane(m->draw, 0),
 		    CVPixelBufferGetBaseAddressOfPlane(m->draw, 1), CVPixelBufferGetBytesPerRowOfPlane(m->draw, 1), m->width, m->height,
 		    m->format == PF_420V, run);

@@ -52,6 +52,8 @@ static void *dlsym(void *where, const char *symbol)
 }
 #define say(...) ((void)snprintf(line, sizeof(line), __VA_ARGS__))
 static char line[256];
+static int watched;                                      /* round 170: what the icon service draws is said, and nobody else's */
+static void icon_watch(void) { assert(strcmp(program, "iconservicesagent") == 0); watched++; }
 NAMED
 SHOWN
 static bool shown(const char *name, const char *named, int level)
@@ -69,6 +71,7 @@ main(void)
 	for (size_t i = 0; i < sizeof(from_the_first) / sizeof(from_the_first[0]); i++) {
 		assert(shown(from_the_first[i], NULL, 2) && !shown(from_the_first[i], NULL, 1));
 	}
+	assert(watched == 1);
 	/* those that draw without one stay without, until the kernel or the console names them */
 	assert(!shown("SpringBoard", NULL, 2) && !shown("Preferences", NULL, 2) && !shown("Posterior", "", 1));
 	assert(shown("Preferences", "Maps,Preferences", 2) && shown("SpringBoard", NULL, 3));

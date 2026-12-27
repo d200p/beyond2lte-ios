@@ -644,7 +644,9 @@ late frames: 2 to 4 wrong of 1275, 388 before.
   of 0.5 to 1.6 sites: found within 0.08). That is undone in linear light, before anything else is done to the picture, three rounds of it, less
   where noise would grow, and never past what its neighbours have. An edge of a lens unsharp by 0.8 sites: 2.0 sites wide before, 1.4 after.
 
-On a 12-megapixel photograph this is a quarter more work than the rest of it. Not done, and why: several frames in place of the colours' interpolation
+What it costs, measured on a PC with one of the photographs of 4032 x 3024: drawing it takes 1.45 to 1.5 times as long, and looking at it before,
+on one thread, half as long as a plain drawing on eight. Boot 182 drew one in 0.30 to 0.37 s of the 1.2 to 1.4 s a photograph takes, so some 0.2 s
+more are to be expected; the lines `its edges are ...: seen in N ms` and `a photograph of ... in N ms` will say. Not done, and why: several frames in place of the colours' interpolation
 (more memory than there is for it, and a hand's movement to rely on), the coloured fringes (less than half a site on all three), the ultra-wide's
 bent lines (iOS straightens nothing either unless asked), raw files, a gain map for bright screens.
 

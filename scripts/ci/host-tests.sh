@@ -60,6 +60,7 @@ python3 tests/test_camera_still.py #6
 python3 tests/test_camera_look.py #9
 python3 tests/test_clock24.py #8
 python3 tests/test_dark_widgets.py #2
+python3 tests/test_icon_watch.py #3
 python3 tests/test_camera_lenses.py #4
 python3 tests/test_camera_app.py #3
 python3 tests/test-input-poll.py #13
