@@ -24,6 +24,10 @@ no touch from anybody. Not on an icon, a widget, a notification, a button or in 
 two taps belong to the app. SpringBoard asks the kernel to press the side button (`kern.b2l_side_key`, for SpringBoard alone), so locking,
 sounds and the way back are the button's. `b2l_tap_sleep=0` leaves it out.
 
+Boot 181 (build 158), over the cable: two taps on the empty place beside Settings' icon and on the lit lock screen turned the display off, the time
+stayed on it; two on Safari's icon opened Safari, two on a widget opened Maps. The dark glass is still to be tapped by a finger: the
+cable's touches do not go through the chip.
+
 ## To read
 
 `B2L TOUCH: in the dark it listens for two taps`, `B2L TOUCH: two taps in the dark (N so far; M other events)`, `B2L SB TAPS: ...`.

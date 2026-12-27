@@ -358,3 +358,21 @@ where they take 15.0, and every pixel of the last picture was wrong. They cannot
 
 `B2L FB TOLD`: of the first 100 pictures 93 came to the panel at the refresh iOS had asked for, 5 one later. Of the late pictures of the
 scrolling list 37 to 41 were begun late, where 86 were.
+
+### Boot 181 (build 158), the same gestures
+
+| Gesture | Boot 178 | Boot 179 | Boot 181 | The GPU, a picture |
+| --- | --- | --- | --- | --- |
+| Home pages | 54.3 | 57.0 | 58.1 | 2.3 ms |
+| Opening and closing Settings | 46.5 (see below) | 53.7, 50.4 | 51.8, 53.4 | 6.2, 5.4 ms |
+| Scrolling in Settings | 56.4 | 54.3, 53.6 | 56.7 | 4.8 ms |
+| Control Center | 39.7 | 40.8 | 42.1 | 8.9 ms |
+
+The 59.6 written for boot 178 in the table above was not that gesture: Settings is not among the programs that worked in that half minute, and
+the GPU needed 2.2 ms and six jobs a picture, as for a Home Screen. Another run of the same boot in which Settings did open says 46.5.
+
+The Home pages gave 43.0 the first time on boot 181, with Maps, Safari and a page of video open behind: 443 pictures a refresh late, all of them
+begun late by iOS. With those closed, 58.1. In the Control Center 300 late pictures of 339 waited for the GPU, 78 jobs each.
+
+`B2L FB TOLD` starts well and does not stay so: 93 of the first 100 pictures at the refresh iOS had asked for, 51 % of 14 400 (39 % one after it,
+10 % later). Pictures drawn while nothing hurries are in that count; which of the two it is has not been looked at.

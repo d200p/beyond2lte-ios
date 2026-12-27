@@ -144,6 +144,18 @@ for one function, `displacementMap_v1`, which is translated now (`docs/metal-on-
 comes out transparent, and iOS puts the grid in its place. So the cache is moved aside once more, to a new name (`...b2l-before-v2`).
 The service's end at 111 MB is iOS's own: 15 MB while it has nothing to do and the 96 this kernel adds; it is begun again when asked.
 
+**Boot 181 (build 158): every icon of the Home Screen whole, nothing refused, and the same four rows of Settings empty** (Bluetooth, Battery,
+Passcode, Emergency SOS). Drawn that minute, 28 points at three pixels each, all 84 x 84 pixels zero; the four share one file because the
+cache names a picture by what is in it. The service says nothing while it draws them. Not the reason, each looked at:
+
+- the GPU: the processor drew the same four empty on 20 December, before the service had a Metal device;
+- the request: the same description as for the sixteen rows that come out right, digest included;
+- the kind of icon: Bluetooth's has the colours of Wi-Fi's (blue, white) and the same recipe in `container_recipes.plist`, number by number;
+- the symbols: twelve renditions each in `Glyphs.car` like the others (Bluetooth's nine, in `GlyphsPrivate.car`);
+- a picture made beforehand: `MobileCoreTypes.car` and `IconFoundation.car` have none for them.
+
+Next: a line from inside the service for each icon it draws (the symbol it got, its size), which takes a build.
+
 ### Said thousands of times, and harmless
 
 - `HALS_IOStreamDSP ... failed to run DSP`: iOS's guard for its own amplifiers (`docs/audio-bringup.md`).
