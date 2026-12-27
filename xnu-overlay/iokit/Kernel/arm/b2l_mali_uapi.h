@@ -53,6 +53,9 @@ enum {
 /* S10 port, experiment: clean and invalidate every GPU cache and drop the
  * whole TLB before the chain (libdrm sets it when B2L_DRM_FLUSH is set). */
 #define B2L_MALI_REQ_FLUSH      2u
+/* Round 166: this chain and the next one, when that asks for it too and is the same process's, may run with the GPU's caches
+ * left as they are between the two (b2l_mali_chain.h). Only the bench asks (B2L_DRM_KEEP=1). */
+#define B2L_MALI_REQ_KEEP       4u
 
 #define B2L_MALI_BUFFER_CODE    1u      /* executable by the GPU */
 #define B2L_MALI_MAX_LOG        256

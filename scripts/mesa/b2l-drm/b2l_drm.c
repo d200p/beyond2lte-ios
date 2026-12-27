@@ -1283,6 +1283,11 @@ submit(struct drm_panfrost_submit *args)
 	if (flush != NULL && flush[0] == '1') {
 		in[1] |= B2L_MALI_REQ_FLUSH;
 	}
+	/* Round 166, the bench's experiment: the GPU's caches kept from one chain to the next (b2l_mali_chain.h). */
+	const char *keep = getenv("B2L_DRM_KEEP");
+	if (keep != NULL && keep[0] == '1') {
+		in[1] |= B2L_MALI_REQ_KEEP;
+	}
 	uint64_t out[2] = { 0, 0 };
 	uint32_t count = 2;
 	if (drm.async) {

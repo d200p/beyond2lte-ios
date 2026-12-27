@@ -18,6 +18,14 @@
  * not yet started back and does what it always did. A lost interrupt costs one
  * sleep: the thread's look after it takes the same step.
  *
+ * Round 166. Every job ends with a flush of all the GPU's caches, and the next one reads back from memory what the last one
+ * had just written: a picture of the Control Center is a hundred jobs of 0.1 ms. Two chains of one process that both allow
+ * it (`keep`) run with the caches left alone between them, when the second waits already as the first starts. What the
+ * processor wrote before the second was queued must be behind a flush all the same (`flushed`), or the second makes one;
+ * the shader cores' own caches are emptied in any case. Whoever else comes after a chain that left the caches starts with the
+ * whole flush. ARM's own driver has this for its library (SKIP_CACHE_START and _END). Here the bench asks for it, and
+ * nobody else: whether a picture comes out the same, and what it saves, is for the phone to say.
+ *
  * Chains are counted from 1. Everything here runs under one spin lock of
  * B2LMali.cpp's, interrupts off. Plain C: tests/test_mali_chain.py runs it on
  * a made-up GPU.
@@ -35,6 +43,8 @@ struct b2l_mali_chain_job {
 	uint8_t slot, reduce;
 	uint8_t followed;               /* started when the one before it ended, and not by the thread's own hand */
 	uint8_t flushed;                /* the GPU had flushed since it was queued: begun without a flush */
+	uint8_t kept;                   /* its end left the caches to the next one */
+	int keep;                       /* the process that allows it; 0: it does not */
 	uint64_t began, ended;          /* the caller's clock */
 };
 
@@ -44,6 +54,7 @@ struct b2l_mali_chains {
 	uint64_t staged;                /* the last one handed over */
 	uint64_t run;                   /* the last one started */
 	uint64_t ended;                 /* the last one that is over; equal to `run`: the GPU has none */
+	int kept;                       /* whose last chain left the caches as they were; 0: they are flushed */
 };
 
 enum {
@@ -70,9 +81,17 @@ b2l_mali_chain_stage(struct b2l_mali_chains *c, unsigned slot, uint64_t va, int 
 	j->slot = (uint8_t)slot;
 	j->reduce = reduce != 0;
 	j->flush_id = flush_id;
-	j->followed = j->flushed = 0;
+	j->followed = j->flushed = j->kept = 0;
+	j->keep = 0;
 	j->began = j->ended = 0;
 	return 1;
+}
+
+/* The chain just handed over allows the caches to be kept between it and the next of the same process. */
+static inline void
+b2l_mali_chain_keeps(struct b2l_mali_chains *c, int process)
+{
+	b2l_mali_chain_at(c, c->staged)->keep = process;
 }
 
 static inline void
@@ -83,7 +102,20 @@ b2l_mali_chain_start(struct b2l_mali_chains *c, const struct b2l_mali_io *io, ui
 	j->followed = followed != 0;
 	j->flushed = j->reduce && b2l_mali_r(io, B2L_MALI_LATEST_FLUSH) != j->flush_id;
 	j->began = now;
-	b2l_mali_start_job(io, j->slot, j->va, j->reduce, j->flush_id);
+
+	uint32_t config = B2L_MALI_JS_CONFIG | (j->reduce ? B2L_MALI_JS_CONFIG_REDUCE : 0);
+	if (c->kept != 0) {             /* the caches are as the last chain left them: no count says so, it is decided here */
+		config = B2L_MALI_JS_CONFIG;
+		if (c->kept == j->keep && j->flushed) {
+			config = (config & ~B2L_MALI_JS_START_FLUSH) | B2L_MALI_JS_START_SHADERS;
+		}
+	}
+	c->kept = j->keep != 0 && c->staged > c->run && b2l_mali_chain_at(c, c->run + 1)->keep == j->keep ? j->keep : 0;
+	if (c->kept != 0) {
+		config &= ~B2L_MALI_JS_END_FLUSH;
+	}
+	j->kept = c->kept != 0;
+	b2l_mali_start_job_with(io, j->slot, j->va, config, j->flush_id);
 }
 
 /*

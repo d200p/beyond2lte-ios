@@ -22,6 +22,7 @@ static uint32_t gB2LChainOn;                    /* chains are handed over (b2l_g
 static uint32_t gB2LChainWanted;                /* threads that wait for runtimeLock */
 /* since the last log line: chains the interrupt started, those taken back; how long a chain that waited saw the GPU idle */
 static uint64_t gB2LChainFollowed, gB2LChainFollowedEver, gB2LChainBack, gB2LStillNS, gB2LStillMaxNS;
+static uint64_t gB2LChainKept;                  /* round 166: chains that left the caches to the next one, since the start */
 static uint64_t gB2LChainEndNS;                 /* when the GPU ended the last chain, or a present */
 
 static uint64_t
