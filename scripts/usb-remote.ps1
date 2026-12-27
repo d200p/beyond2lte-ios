@@ -22,36 +22,11 @@ param(
     [Parameter(ValueFromRemainingArguments)][string[]]$Do
 )
 $ErrorActionPreference = 'Stop'
+Add-Type -Path (Join-Path $PSScriptRoot 'usb-reader.cs')
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
 using System.IO.Compression;
-using System.Threading;
-// The port read by a thread of its own: Windows keeps little of what nobody takes, and drops the rest without a word. While
-// the script went through a burst of the log line by line, six packets out of the middle of a picture were gone.
-public class B2LReader {
-    readonly Stream from; readonly object gate = new object();
-    byte[] held = new byte[4 << 20]; int count; volatile bool stop; string why; readonly Thread thread;
-    public B2LReader(Stream s) { from = s; thread = new Thread(Run) { IsBackground = true, Priority = ThreadPriority.Highest }; thread.Start(); }
-    void Run() {
-        var b = new byte[1 << 18];
-        while (!stop) {
-            int n;
-            try { n = from.Read(b, 0, b.Length); } catch (TimeoutException) { continue; } catch (Exception e) { if (!stop) why = e.Message; return; }
-            lock (gate) {
-                if (count + n > held.Length) Array.Resize(ref held, Math.Max(held.Length * 2, count + n));
-                Buffer.BlockCopy(b, 0, held, count, n); count += n;
-            }
-        }
-    }
-    public byte[] Take() {
-        lock (gate) {
-            if (count == 0 && why != null) throw new IOException(why);
-            var all = new byte[count]; Buffer.BlockCopy(held, 0, all, 0, count); count = 0; return all;
-        }
-    }
-    public void Stop() { stop = true; thread.Join(1000); }
-}
 public static class B2LRemote {
     static readonly uint[] table = Make();
     static uint[] Make() {
