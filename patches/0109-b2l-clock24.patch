@@ -1,0 +1,136 @@
+S10 port, round 170: the clock counts 24 000 000 a second, as an iPhone's (osfmk/arm64/b2l_clock24.h; docs/clock.md).
+
+The counter is read in one place of the kernel and turned there, a timer the other way round; EL0's function takes the way
+of ARMv8.6's instruction, which iOS's copy on the disk has made into the same sum, and which is made here for any copy that has not.
+
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -65,6 +65,7 @@
+ #include <pexpert/arm64/board_config.h>
+ #if defined(B2L)
+ #include <arm64/b2l_cpu_affinity.h>
++#include <arm64/b2l_clock24.h>
+ #endif
+ #include <kern/smr.h>
+ 
+@@ -502,6 +503,12 @@ user_cont_hwclock_allowed(void)
+ uint8_t
+ user_timebase_type(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* the way of iOS's function that is made to count as the kernel does (scripts/fix-clock24.py), or comes here to ask */
++	if (b2l_clock24) {
++		return USER_TIMEBASE_NOSPEC;
++	}
++#endif
+ #if HAS_ACNTVCT
+ 	return USER_TIMEBASE_NOSPEC_APPLE;
+ #elif HAS_APPLE_GENERIC_TIMER
+@@ -2515,6 +2522,14 @@ ml_set_decrementer(uint32_t dec_value)
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	cdp->cpu_decrementer = dec_value;
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (__improbable(b2l_clock_watch != b2l_clock_watched[cdp->cpu_number])) {
++		b2l_clock_watch_here(cdp->cpu_number);
++	}
++	if (b2l_clock24) {
++		dec_value = b2l_clock_timer(dec_value);
++	}
++#endif
+ 	if (cdp->cpu_set_decrementer_func) {
+ 		cdp->cpu_set_decrementer_func(dec_value);
+ 	} else {
+@@ -2529,7 +2544,13 @@ ml_set_decrementer(uint32_t dec_value)
+ static inline uint64_t
+ speculative_timebase(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	const uint64_t count = __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++
++	return __probable(b2l_clock24) ? b2l_clock_of(count) : count;
++#else
+ 	return __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++#endif
+ }
+ 
+ /**
+@@ -2656,6 +2677,11 @@ ml_get_decrementer(void)
+ 		wide_val = __builtin_arm_rsr64(KERNEL_CNTV_TVAL_EL0);
+ 		dec = (uint32_t)wide_val;
+ 		assert(wide_val == (uint64_t)dec);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (b2l_clock24) {
++			dec = b2l_clock_timer_left(dec);
++		}
++#endif
+ 	}
+ 
+ 	return dec;
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -39,6 +39,7 @@
+ #include <arm64/b2l_arm64e_compat.h>
+ #include <arm64/b2l_early.h>
+ #include <arm64/b2l_jit.h>
++#include <arm64/b2l_clock24.h>
+ #endif
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
+@@ -1241,6 +1242,9 @@ handle_uncategorized(arm_saved_state_t *state)
+ 
+ #if defined(ARM64_BOARD_CONFIG_B2L)
+ 	if (read_trace) b2l_early_trace("B2L TRAP: instruction fetch32 result=%d insn=0x%x\n", instruction_read_error, instr);
++	if (b2l_clock24_trap(state, instr)) {
++		return;
++	}
+ 	uint64_t original_pc = get_saved_state_pc(state);
+ 	if (b2l_arm64e_compat_emulate(state, instr)) {
+ 		static unsigned emulated_samples;
+@@ -2901,6 +2905,11 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ #endif
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (b2l_clock24_trap(state, instr)) {
++		return;
++	}
++#endif
+ 	codes[1] = instr;
+ 
+ 	exception_triage(exception, codes, numcodes);
+--- a/osfmk/conf/Makefile.template
++++ b/osfmk/conf/Makefile.template
+@@ -522,6 +522,7 @@ include $(MakeInc_dir)
+ $(foreach o,b2l_arm64e_compat.o b2l_compat.o b2l_pacga_qarma5.o,$(eval $(o)_CFLAGS_ADD += -mgeneral-regs-only))
+ b2l_arm64e_compat.o_CFLAGS_ADD += -DVM_UNSAFE_TYPES
+ b2l_jit.o_CFLAGS_ADD += -mgeneral-regs-only -DVM_UNSAFE_TYPES
++b2l_clock24.o_CFLAGS_ADD += -mgeneral-regs-only
+ b2l_compat.o_CFLAGS_ADD += -DB2L_COMPAT_USE_ASM
+ 
+ b2l_log_core.o_CFLAGS_ADD += -mgeneral-regs-only
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -413,5 +413,6 @@ osfmk/arm64/b2l_arm64e_compat.c optional b2l
+ osfmk/arm64/b2l_compat.c optional b2l
+ osfmk/arm64/b2l_compat_fast.s optional b2l
+ osfmk/arm64/b2l_jit.c optional b2l
++osfmk/arm64/b2l_clock24.c optional b2l
+ osfmk/arm64/b2l_pacga_qarma5.c optional b2l
+ osfmk/arm64/b2l_pacga_qarma5_arm64.s optional b2l
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -58,8 +58,11 @@ pe_identify_machine(boot_args * bootArgs)
+ 	if (counter_hz == 0 || counter_hz > UINT32_MAX) {
+ 		panic("B2L clock: invalid architected counter frequency");
+ 	}
+-	gPEClockFrequencyInfo.timebase_frequency_hz = (uint32_t)counter_hz;
+-	gPEClockFrequencyInfo.dec_clock_rate_hz = (uint32_t)counter_hz;
++	/* osfmk/arm64/b2l_clock24.h: the clock made of it counts as an iPhone's, 24 000 000 a second. */
++	extern uint32_t b2l_clock24_begin(uint32_t counter_hz);
++	const uint32_t clock_hz = b2l_clock24_begin((uint32_t)counter_hz);
++	gPEClockFrequencyInfo.timebase_frequency_hz = clock_hz;
++	gPEClockFrequencyInfo.dec_clock_rate_hz = clock_hz;
+ 	gPEClockFrequencyInfo.bus_clock_rate_den = 1;
+ 	gPEClockFrequencyInfo.bus_to_cpu_rate_den = 1;
+ 	gPEClockFrequencyInfo.bus_to_dec_rate_den = 1;

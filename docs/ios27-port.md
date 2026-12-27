@@ -254,7 +254,8 @@ had looked like the microphone of the Measure application, which only was what h
 
 The counter itself cannot run at 24 MHz: it is the board's 26 MHz crystal. It could be made to
 look so: `mach_absolute_time` in iOS 27's libsystem_kernel has two branches this processor never
-takes, room enough for a multiplication by 12/13, with the kernel counting in the same unit. Not done.
+takes, room enough for a multiplication by 12/13, with the kernel counting in the same unit. Done in round 170
+(`clock.md`): from build 159 on the three corrections above are taken back.
 
 ## Boot 123: round 123 on the phone, and what is slow (19 December)
 

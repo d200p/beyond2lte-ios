@@ -411,6 +411,8 @@ and one over it; this phone's clock has 26 000 000. `userspace/hakios-audio/b2l_
 and `cameracaptured`, in those six libraries, and nowhere else. MediaExperience has none. In the apps' own processes the constants stay as they
 are, but for AVFAudio's and CoreHaptics', corrected on the disk: `ios27-port.md`, "Swift's 24 MHz".
 
+Since round 170 the phone's clock counts 24 000 000 a second (`clock.md`): the constants are right as they are, and this does nothing.
+
 ## Round 156: silence after a minute, and a third of a processor
 
 Boot 166 was silent from its first minute on; its logs and those of boots 162

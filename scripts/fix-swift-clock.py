@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Teach Swift's concurrency runtime, AVFAudio and CoreHaptics that this counter runs at 26 MHz, not 24.
 
+Only for a kernel that says so: up to build 158, or with b2l_clock24=0. Since round 170 the clock counts 24 000 000 a second as an
+iPhone's (docs/clock.md), Apple's numbers are right, and these have to be put back (--undo).
+
 swift/stdlib/public/Concurrency/DispatchGlobalExecutor.cpp, platform_time(): "Apple
 arm platforms currently use a fixed mach timebase of 125/3 (24 MHz)". Deadlines in
 nanoseconds become counter ticks with * 3 / 125. The Exynos 9820's counter runs at

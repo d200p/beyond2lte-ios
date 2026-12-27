@@ -163,6 +163,7 @@ The step goes after the sensor hub's and before the image is padded.
 | `b2l_camera_focus=0` | the lens motors are left alone |
 | `b2l_camera_iris=` | the wide lens's two apertures: 1 used, and tried 50 s after the start (by itself), 2 without that test, 0 left alone |
 | `cam_hdr=0` | no darker frame for what is white in a photograph |
+| `cam_look=0` | a photograph without its own black, contrast and sharpness, as before round 170 |
 | `cam_stage=0` | a frame's pictures drawn by the thread that reads the next one, as before round 152 |
 | `cam_pool=N` | the threads that draw the viewfinder's pieces: 7 by itself, 0 dispatch's, as before round 154 |
 | `b2l_camera_bayer=` | the order of the colours: 0 RGGB, 1 GRBG (by itself), 2 GBRG, 3 BGGR |

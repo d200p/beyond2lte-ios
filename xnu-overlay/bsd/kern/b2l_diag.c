@@ -20,6 +20,34 @@
 #include <pexpert/pexpert.h>
 #include <arm64/b2l_diag.h>
 #include <arm64/b2l_persistent_log.h>
+#include "../../osfmk/arm64/b2l_clock24.h"
+
+/*
+ * Round 170: over the cable only. For a second every read of the counter that does not go through iOS's function is written down:
+ * who still counts at 26 MHz (b2l_clock24.c). The first line is that function itself, and how often it is asked.
+ */
+static int
+b2l_sysctl_clock SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    static struct b2l_clock_reader readers[32];
+    static char text[2048];
+    uint64_t not_known = 0;
+    if (current_proc() != kernproc) return EPERM;
+    if (req->oldptr == USER_ADDR_NULL) return SYSCTL_OUT(req, NULL, sizeof(text));
+    b2l_clock_watch_begin();
+    struct timespec second = { 1, 0 };
+    (void)msleep(&readers, NULL, PZERO, "b2l_clock", &second);
+    b2l_clock_watch_end();
+    const unsigned n = b2l_clock_readers(readers, 32, &not_known);
+    int used = snprintf(text, sizeof(text), "%u a second; reads made here since the start: %llu; the counter's readers in one second:\n",
+        b2l_clock24 ? B2L_CLOCK_HZ : B2L_CLOCK_COUNTER_HZ, not_known);
+    for (unsigned i = 0; i < n && used < (int)sizeof(text) - 80; i++)
+        used += snprintf(text + used, sizeof(text) - (size_t)used, "%u at 0x%llx, %s\n", readers[i].times, readers[i].pc, readers[i].name);
+    return SYSCTL_OUT(req, text, (size_t)used + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, b2l_clock, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    b2l_sysctl_clock, "A", "the clock's rate, and who reads the counter itself");
 
 /* Round 122: see b2l_monotonic_seconds in B2LPlatformExpert.cpp. */
 extern uint32_t b2l_monotonic_seconds(void);

@@ -39,13 +39,6 @@ Since round 152 the system is in APFS too (`apfs-data-volume.md`), in 26 GiB kep
 is the way back; its 48 GiB can be given to the data once the new one has proved itself. That needs the data container grown by a piece in the
 middle of the partition, and a kernel that no longer looks for a root there: a write of its own, with the owner's word.
 
-## The 24 MHz clock
-
-iOS's libraries take a tick for 1/24 000 000 s in some places without asking (`audio-bringup.md`). The complete cure is a clock that does count 24:
-the kernel's own times at 24, and `mach_absolute_time` in `libsystem_kernel` multiplied by 12/13. What reads the counter by itself, without that
-function, would then disagree with everybody else; those have to be found first, all of them. It changes the time under every process at
-once and a page of the system on the disk: a round of its own, never together with something else that touches the start.
-
 ## iOS 27.3
 
 Out since 14 December 2026 (24C69). The port has some thirty addresses and entry words in QuartzCore, layouts of Apple80211 and the
@@ -55,7 +48,7 @@ written: a round of its own, with the owner's word for the download and for the 
 ## Left out of round 168 on purpose
 
 The owner asked for the whole list at once, done while nobody could press a key. What can shut the phone out, or takes away the way back while
-a build is new, waits for the owner to be there: the passcode and the encryption, the 24 MHz clock, the old root's 48 GiB. Not begun either:
+a build is new, waits for the owner to be there: the passcode and the encryption, the old root's 48 GiB. (The 24 MHz clock came in round 170: `clock.md`.) Not begun either:
 4K and more than 30 pictures a second, Live Photos, portraits and night, focus by phase, AirDrop with other phones, reading NFC tags (each
 several rounds with tries in the hand), and the panel's own scaler in place of the GPU's last step (0.5 ms a picture less at best; nobody can
 see over the cable what the panel shows).

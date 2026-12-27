@@ -95,6 +95,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  * five minutes. A still picture there draws nothing, and its next touch must not wait for the network's beacon. */
 extern "C" int b2l_dark_drew_lately(void);
 static uint64_t gB2LDarkDrewAt;
+static uint64_t gB2LDarkScreenNS;               /* in the dark: the last chain that was not a widget's (b2l_dark_widgets.h) */
 int
 b2l_dark_drew_lately(void)
 {
@@ -815,6 +816,8 @@ static int gB2LGpuIrqEvent;
 /* since the last log line: waits the interrupt ended, how long after it, sleeps that ran out */
 static uint64_t gB2LIrqWoken, gB2LIrqLagNS, gB2LIrqLagMaxNS, gB2LIrqRanOut, gB2LIrqMissed;
 #include "b2l_mali_runner.h"
+#include "b2l_dark_widgets.h"
+extern "C" void proc_name(int pid, char *buf, int size);
 
 /* Interrupt context. With nobody waiting the GPU may be off, so its registers are not touched then. */
 int
@@ -1693,7 +1696,7 @@ B2LMali::clusterBoost()
 		 * display, which would get 520 MHz to draw and encode with: then as with its own display on. */
 		const bool dark = b2l_fb_display_is_off(), drew = drawing.on;
 		b2l_acpm_drawing_step(&drawing, dark, gB2LChainEndNS >= looked, B2L_CPU_DRAWN_QUIET);
-		if (drawing.on) {
+		if (drawing.on && __atomic_load_n(&gB2LDarkScreenNS, __ATOMIC_RELAXED) >= looked) {
 			__atomic_store_n(&gB2LDarkDrewAt, mach_absolute_time(), __ATOMIC_RELAXED);
 		}
 		bool standby = enabled && dark && !drawing.on;
@@ -3249,6 +3252,10 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	}
 	if (queued) {   /* the interrupt says when the GPU was done; `ran` also has the thread's wake-up when not chained */
 		b2l_chain_still(gB2LJobQueuedNS, begin, ended > begin && ended < begin + ran ? ended : begin + ran);
+		static struct b2l_dark_known known;     /* (under runtimeLock) */
+		if (b2l_fb_display_is_off() && !b2l_dark_pid_for_later(&known, jobPid, proc_name)) {
+			__atomic_store_n(&gB2LDarkScreenNS, gB2LChainEndNS, __ATOMIC_RELAXED);
+		}
 	}
 	boSurfacesClean(false);         /* CPU readers will drop stale lines first */
 	out[0] = status;

@@ -650,7 +650,7 @@ void B2LCPU::waitForStartup(unsigned id)
         unsigned initialized=__atomic_load_n(&c->cpuInitialized,__ATOMIC_ACQUIRE);
         bool ipi=b2l_cpu_ipi_ready(id);
         uint64_t timer=b2l_cpu_irq_count(id,TRUE);
-        if(stage!=lastStage || low!=lastLow || !lastLog || now-lastLog>=B2L_COUNTER_HZ){
+        if(stage!=lastStage || low!=lastLow || !lastLog || now-lastLog>=gPEClockFrequencyInfo.timebase_frequency_hz){
             b2l_early_trace("B2L SMP WAIT: cpu=%u low=%llu secondary=%llu EL=%llu MPIDR=0x%llx MIDR=0x%llx init=%u ipi=%u timer=%llu\n",
                 id,low,stage,secondary_page[B2L_SECONDARY_IDENTITY_WORD]>>2,
                 secondary_page[B2L_SECONDARY_IDENTITY_WORD+1],secondary_page[B2L_SECONDARY_IDENTITY_WORD+2],
