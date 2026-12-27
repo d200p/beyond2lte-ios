@@ -32,7 +32,8 @@ SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-sta
           "no-tele-table", "dma-stuck", "fails-then-hangs", "hiccup", "slow-copy", "black", "goes-off", "goes-off-busy", "goes-off-starting", "slack", "fast-beat",
           "round", "base-on", "base-other", "base-fails", "by-hand", "hard-tried", "hard-gone", "hard-mute", "hard-breaks",
           "all", "all-other-slot", "all-old", "all-none", "all-off", "all-no-memory", "all-fails", "all-lost", "all-goes-off",
-          "iris-gone", "iris-off", "iris-stuck", "iris-test", "iris-low", "iris-still", "iris-mute", "iris-dead"]
+          "iris-gone", "iris-off", "iris-stuck", "iris-test", "iris-low", "iris-still", "iris-mute", "iris-dead",
+          "steady-off", "steady-loose", "steady-mute"]
 MUTANTS = [
     ("a shortage of memory counted as a failure", "no-memory", "\tif (!memory_take(&b2l_cam_sensors[which], false)) {\n\t\treturn EAGAIN;", "\tif (!memory_take(&b2l_cam_sensors[which], false)) {\n\t\treturn failed(which);"),
     ("the slots' memory kept though nothing is begun", "tried-twice", "\t\trings_back(true);\n", ""),
@@ -127,6 +128,13 @@ MUTANTS = [
     ("the iris's test leaves its bus's supply on", "iris-test", "\t(void)rail_off(B2L_CAM_RAIL_IO);\n\tiris_seen", "\tiris_seen"),
     ("the iris tried without the lens motor's supply", "iris-test", "\tif (rail_on(B2L_CAM_RAIL_WIDE_LENS) && rail_on(", "\tif (rail_on("),
     ("the iris forgotten between two streams", "whole", "\tiris_last = tenths;\n", ""),
+    ("the lens held while the blades move", "whole", "ok && moving != 0 && i < 20; i++", "ok && (moving = 0) != 0 && i < 20; i++"),
+    ("a lens held by a memory of nothing", "bad-rom", "\t\tif (steady_writes == 0) {\n", "\t\tif (steady_writes == 0 && (steady_writes = 1) == 0) {\n"),
+    ("the focus not told to who holds the lens", "whole", "lens_go(a >> 1) ? 0 : EIO;\n\t\tsteady_focus();\n", "lens_go(a >> 1) ? 0 : EIO;\n"),
+    ("the processor put out while it holds", "whole", "\tsteady_end();\n\tpin_out", "\tpin_out"),
+    ("a lens that does not follow used", "steady-loose", "\tsteady_wanted = ok && result == 0;\n", ""),
+    ("a test that never ends waited for", "steady-mute", "steady_wanted = ok && result == 0;", "steady_wanted = result != 1;"),
+    ("held though it is switched off", "steady-off", "|| !steady_wanted || !steady_measured()", "|| !steady_measured()"),
     ("an app given the camera", "whole", "\t\treturn EPERM;\n", ""),
     ("every pixel into the viewfinder's memory", "all", "wr(dma, DMA_ADDRESS(i), B2L_CAM_DMA_AT(cam.whole) + i * B2L_CAM_DMA_PLACE(cam.whole));", "wr(dma, DMA_ADDRESS(i), B2L_CAM_DMA_AT(false) + i * B2L_CAM_DMA_PLACE(false));"),
     ("the other mode's lines for this one's", "all", "expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0)", "expose(e.lines, e.gain, was == 0)"),

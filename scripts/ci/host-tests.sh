@@ -245,7 +245,7 @@ python3 tests/test_camera_model.py
 python3 tests/test_camera_slot.py
 python3 tests/test_camera_isp.py
 python3 tests/test_camera_exif.py
-python3 tests/test_camera_white.py
+python3 tests/test_camera_white.py tests/test_camera_steady.py
 python3 tests/test_camera_colours.py
 python3 tests/test_camera_af.py
 python3 tests/test_camera_ae.py

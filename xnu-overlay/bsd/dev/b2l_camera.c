@@ -30,7 +30,8 @@
  * Boot arguments: b2l_camera=0 leaves the test pattern (as an empty slot does); b2l_camera_lenses= the sensors offered, a
  * bit for each number (2 wide, 4 front, 8 ultra-wide, 0x10 telephoto; 0x1e by itself; 6: the two of the builds before the
  * 142nd), which kern.b2l_camera_lenses tells the library in cameracaptured; b2l_camera_rear=N the back camera's frames from sensor N instead, to look at one in the Camera app;
- * b2l_camera_focus=0 leaves the lens motors alone, b2l_camera_iris=0 the wide camera's aperture (2: only without its test after the start); b2l_camera_bayer= the order of the colours told to iOS (0 RGGB, 1 GRBG,
+ * b2l_camera_focus=0 leaves the lens motors alone, b2l_camera_iris=0 the wide camera's aperture (2: only without its test after the start), b2l_camera_steady=0 its lens as it hangs, not held against the
+ * hand's shaking (round 168); b2l_camera_bayer= the order of the colours told to iOS (0 RGGB, 1 GRBG,
  * 2 GBRG, 3 BGGR; 1 by itself) and b2l_camera_black= the black level (64), should the picture's colours be wrong. Log lines
  * start with "B2L CAMERA:". docs/camera-bringup.md.
  */
@@ -57,6 +58,7 @@
 #include <arm64/b2l_diag.h>
 #include "camera/b2l_cam_model.h"
 #include "camera/b2l_cam_slot.h"
+#include "camera/b2l_cam_steady.h"
 #include "mfc/b2l_mfc.h"
 #include "mfc/b2l_mfc_mark.h"
 #include "b2l_try.h"
@@ -208,6 +210,7 @@ static bool offered;                            /* the slot holds tables, and no
 static uint32_t lenses, rear;
 static bool focus_wanted = true, iris_wanted = true, iris_seen;     /* (seen: it has moved in this boot, by its test or in a stream) */
 static uint32_t iris_last = B2L_CAM_F15;        /* where the last stream left it */
+static bool steady_wanted = true;
 static uint32_t bayer = B2L_CAM_BAYER_GRBG, black = B2L_CAM_BLACK;
 static uint64_t made_at;
 static uint8_t kernel_digest[32];
@@ -329,6 +332,8 @@ static struct {
 	struct wires iris_bus;
 	struct b2l_cam_iris iris;
 	uint64_t iris_up_at;            /* 0: it is not switched on */
+	bool steady;                    /* its processor holds the lens against the hand's shaking, */
+	uint8_t steady_at;              /* and was told this place of the focus */
 	uint32_t slot_bytes, slot_offset, written;
 	uint64_t sequence, started_at, read_at, ended_at;       /* nanoseconds */
 	uint32_t last;                  /* where the DMA's pointer was for the frame handled last; B2L_CAM_SLOTS: there was none */
@@ -1278,12 +1283,148 @@ iris_put(uint16_t reg, uint8_t value)
 	return bus_message(&cam.iris_bus, B2L_CAM_IRIS_ADDRESS, out, 3, NULL, 0) == BUS_OK;
 }
 
+static bool
+iris_write(uint16_t reg, const uint8_t *bytes, unsigned count)
+{
+	uint8_t out[2 + 4] = { (uint8_t)(reg >> 8), (uint8_t)reg };
+
+	if (count > 4) {
+		return false;
+	}
+	memcpy(out + 2, bytes, count);
+	return bus_message(&cam.iris_bus, B2L_CAM_IRIS_ADDRESS, out, 2 + count, NULL, 0) == BUS_OK;
+}
+
+/* the processor has nothing to do */
+static bool
+iris_idle(unsigned tries)
+{
+	uint8_t status = 0;
+
+	for (unsigned i = 0; i < tries && status != 1 && status != B2L_CAM_STEADY_IDLE; i++) {
+		if ((i != 0 && !pause_us(1000)) || iris_get(B2L_CAM_IRIS_STATUS, &status) != BUS_OK) {
+			return false;
+		}
+	}
+	return status == 1 || status == B2L_CAM_STEADY_IDLE;
+}
+
+/*
+ * ---- the lens held against the hand's shaking (round 168: b2l_cam_steady.h) ------------------------------------------------------
+ *
+ * How far this very lens goes for what it is told, from the module's memory: read once in a boot, only these bytes.
+ */
+static struct b2l_cam_steady_write steady_plan[B2L_CAM_STEADY_WRITES];
+static unsigned steady_writes;
+
+static bool
+steady_measured(void)
+{
+	static uint8_t tries;
+	uint8_t gains[B2L_CAM_STEADY_BYTES], shifts[B2L_CAM_STEADY_BYTES];
+	const uint8_t from[2][2] = { { B2L_CAM_STEADY_GAINS >> 8, B2L_CAM_STEADY_GAINS & 0xff }, { B2L_CAM_STEADY_SHIFTS >> 8, B2L_CAM_STEADY_SHIFTS & 0xff } };
+
+	if (steady_writes == 0 && tries < 3) {
+		tries++;
+		bzero(gains, sizeof(gains));
+		bzero(shifts, sizeof(shifts));
+
+		const int first = bus_message(&cam.lens_bus, B2L_CAM_ROM_ADDRESS, from[0], 2, gains, sizeof(gains));
+		const int second = bus_message(&cam.lens_bus, B2L_CAM_ROM_ADDRESS, from[1], 2, shifts, sizeof(shifts));
+
+		if (first == BUS_OK && second == BUS_OK) {
+			steady_writes = b2l_cam_steady_plan(gains, shifts, steady_plan);
+		}
+		if (steady_writes == 0) {
+			say("the lens against the hand: what its maker measured: %s, %s, and not to be believed: it stays as it hangs\n", bus_said(first), bus_said(second));
+		}
+	}
+	return steady_writes != 0;
+}
+
+/* where the focus is; a message that is lost costs a little of the sharpness, and the next one is another */
+static void
+steady_focus(void)
+{
+	const uint8_t at = (uint8_t)(cam.lens_at / 2);
+
+	if (cam.steady && at != cam.steady_at && iris_put(B2L_CAM_STEADY_FOCUS, at)) {
+		cam.steady_at = at;
+	}
+}
+
+/* after the iris and the lens motor, on whose bus the memory is */
+static void
+steady_begin(void)
+{
+	static uint32_t told;
+	uint8_t moving = 1;
+	bool ok = true;
+
+	if (cam.iris_up_at == 0 || !cam.lens || !steady_wanted || !steady_measured()) {
+		return;
+	}
+	for (unsigned i = 0; ok && moving != 0 && i < 20; i++) {        /* (the blades first: Samsung's kernel waits for them too) */
+		ok = (i == 0 || pause_us(1000)) && iris_get(B2L_CAM_IRIS_GO, &moving) == BUS_OK;
+	}
+	ok = ok && moving == 0;
+	for (unsigned i = 0; ok && i < steady_writes; i++) {
+		ok = iris_write(steady_plan[i].reg, steady_plan[i].value, steady_plan[i].bytes);
+	}
+	cam.steady = ok && iris_idle(20) && iris_put(B2L_CAM_STEADY_GO, 1);
+	cam.steady_at = 0;
+	steady_focus();
+	if (!cam.steady || told == 0) {
+		if (told++ < 4) {
+			say("the lens against the hand: %s\n", cam.steady ? "held" : "its processor does not take it: it stays as it hangs");
+		}
+	}
+}
+
+/* let go, and the gyroscope's second door shut, before the supplies go */
+static void
+steady_end(void)
+{
+	if (!cam.steady) {
+		return;
+	}
+	cam.steady = false;
+	(void)iris_put(B2L_CAM_STEADY_GO, 0);
+	(void)iris_idle(20);
+	(void)iris_put(B2L_CAM_STEADY_SLEEP, 3);
+	(void)pause_us(1000);
+}
+
+/* With the iris's test, once in a boot: the maker's own. A lens that nobody can push stays as it hangs, as in every build before. */
+static void
+steady_test(void)
+{
+	uint8_t busy = 1, result = 0xff, seen[8] = { 0 };
+	const uint8_t from[2] = { B2L_CAM_STEADY_SEEN >> 8, B2L_CAM_STEADY_SEEN & 0xff };
+	bool ok = iris_idle(20);
+
+	for (unsigned i = 0; ok && i < sizeof(b2l_cam_steady_test) / sizeof(b2l_cam_steady_test[0]); i++) {
+		ok = iris_write(b2l_cam_steady_test[i].reg, b2l_cam_steady_test[i].value, b2l_cam_steady_test[i].bytes);
+	}
+	for (unsigned waited = 0; ok && busy != 0 && waited < B2L_CAM_STEADY_TESTS_MS; waited += 50) {
+		ok = pause_us(50000) && iris_get(B2L_CAM_STEADY_TEST, &busy) == BUS_OK;
+	}
+	ok = ok && busy == 0 && iris_get(B2L_CAM_STEADY_RESULT, &result) == BUS_OK &&
+	    bus_message(&cam.iris_bus, B2L_CAM_IRIS_ADDRESS, from, 2, seen, sizeof(seen)) == BUS_OK;
+	steady_wanted = ok && result == 0;
+	say("the lens against the hand, its test: %s (%02x); too far off %d and %d times, by %d and %d at the most\n",
+	    !ok ? "NOT DONE, and it is not used" : result == 0 ? "it goes where it is sent" : "IT DOES NOT, and is not used", result,
+	    (int16_t)(seen[1] << 8 | seen[0]), (int16_t)(seen[3] << 8 | seen[2]), (int16_t)(seen[5] << 8 | seen[4]), (int16_t)(seen[7] << 8 | seen[6]));
+	(void)iris_put(B2L_CAM_STEADY_SLEEP, 3);
+}
+
 static void
 iris_down(void)
 {
 	if (cam.iris_up_at == 0) {
 		return;
 	}
+	steady_end();
 	pin_out(0, B2L_CAM_GPG0, B2L_CAM_IRIS_RESET_PIN, false);
 	(void)rail_off(B2L_CAM_RAIL_IRIS_CORE);
 	(void)rail_off(B2L_CAM_RAIL_IRIS_MOTOR);
@@ -1425,6 +1566,9 @@ iris_test(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 	const bool told = moves == 3 && at[0] >= 0 && at[1] >= 0 && at[2] >= 0 && (found > 0 || (at[0] | at[1] | at[2]) != 0);    /* (all 0: it is mute) */
 	const bool still = told && (apart < (int32_t)B2L_CAM_IRIS_HALL_LEAST || open >= apart);
 
+	if (moves == 3 && !still && steady_wanted && !halting) {
+		steady_test();
+	}
 	iris_down();
 	(void)rail_off(B2L_CAM_RAIL_WIDE_LENS);
 	(void)rail_off(B2L_CAM_RAIL_IO);
@@ -1835,6 +1979,7 @@ sensor_up(void)
 	cam.exposures.q[0].at = 0;
 	iris_begin();
 	lens_up();
+	steady_begin();
 	return true;
 }
 
@@ -2717,6 +2862,7 @@ b2l_camera_command(uint32_t command, uint32_t a, uint32_t b, uint32_t c)
 		break;
 	case COMMAND_FOCUS:
 		error = cam.s == NULL || !cam.lens ? ENXIO : a > 1023 ? EINVAL : lens_go(a >> 1) ? 0 : EIO;
+		steady_focus();
 		break;
 	case COMMAND_APERTURE:
 		/* a: tenths; b, c: the lines and the gain that go with it, 0: as they are */
@@ -2842,7 +2988,7 @@ void
 b2l_camera_init(void)
 {
 	const uint32_t length = b2l_cam_slot_image.length;
-	uint32_t on = 1, focus = 1, iris = 1, whole = 1;
+	uint32_t on = 1, focus = 1, iris = 1, steady = 1, whole = 1;
 	uint64_t at = 0;
 	uint8_t digest[32];
 
@@ -2861,6 +3007,8 @@ b2l_camera_init(void)
 	focus_wanted = focus != 0;
 	PE_parse_boot_argn("b2l_camera_iris", &iris, sizeof(iris));
 	iris_wanted = iris != 0;
+	PE_parse_boot_argn("b2l_camera_steady", &steady, sizeof(steady));
+	steady_wanted = steady != 0;
 	made_at = now_ns();
 	if (on == 0 || length == 0) {
 		say("%s: /dev/hakios-camera gives the test pattern\n", on == 0 ? "b2l_camera=0" :

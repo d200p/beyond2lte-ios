@@ -155,6 +155,10 @@ static struct bus buses[] = {
 };
 /* the processor that moves the iris: 20 ms after its reset it answers and is ready; told to go it is busy for 15 */
 static struct { bool out; uint64_t since, busy_until; uint8_t at, where; unsigned moves, looks; uint32_t hall; } iris;
+/* round 168: the same processor holds the lens: what it was told, and the bytes of the module's memory it has to be told */
+static struct { uint8_t reg[0x600]; bool on, asleep; unsigned begun, tests; uint64_t test_until; } grip;
+static const uint8_t steady_gains[8] = { 0x71, 0x3d, 0x8a, 0x3f, 0x5c, 0x8f, 0x82, 0xbf }, steady_shifts[8] = { 0x10, 0x01, 0xf0, 0xfe, 9, 9, 9, 9 };
+static unsigned steady_bytes;
 static bool iris_ready(void) { return iris.out && now - iris.since >= 20000000 && !SCENE("iris-gone") && !SCENE("iris-dead"); }
 #define BUSES (sizeof(buses) / sizeof(buses[0]))
 static uint32_t hw_cmu_top[0x1000], hw_cmu[0x1000], hw_pmu[0xc00], hw_sysreg[0x400], hw_dma_top[8], hw_sysmmu[0x2400], hw_links[3][0x400], hw_dmas[3][0x400];
@@ -216,11 +220,19 @@ static uint8_t device_reads(struct bus *b)
 			return SCENE("bad-rom") ? 0xff : (uint8_t)(white[k].level[(at - white[k].from) / 2] >> (8 * (at - white[k].from & 1)));
 		}
 		CHECK(d->n == 0, "the module's memory read at %x", at);
+		if (at - 0x7550u < 8 || at - 0xb625u < 8) {
+			CHECK(++steady_bytes <= (SCENE("bad-rom") ? 48 : 16), "what the lens is held by read again");
+			return SCENE("bad-rom") ? 0xff : at < 0x8000 ? steady_gains[at - 0x7550] : steady_shifts[at - 0xb625];
+		}
 		const unsigned tele = at >= 0xae34, i = at - (tele ? 0xae34 : 0x7424);
 		CHECK(i < 16, "the module's memory read at %x", at); CHECK(++rom_bytes[tele] <= (SCENE("bad-rom") ? 48 : 16), "the module's memory read again");
 		return SCENE("bad-rom") ? 0xff : (uint8_t)(written[tele][i / 4] >> (8 * (i % 4)));
 	}
 	if (d->kind == 3) {
+		const unsigned at = (unsigned)(b->first[0] << 8 | b->first[1]);
+		if (at == 0x50) { CHECK(grip.tests == 1, "a test nobody began"); return SCENE("steady-mute") || now < grip.test_until; }
+		if (at == 0x51) return SCENE("steady-loose");
+		if (at == 0xe4) { static const uint8_t seen[8] = { 0, 0, 0, 0, 7, 0, 0xf4, 0xff }; return seen[rom_reads++ & 7]; }
 		CHECK(b->first[0] == 0 && (b->first[1] == 0x01 || b->first[1] == 0x61 || (iris.looks && (b->first[1] == 0x2c || b->first[1] == 0x2d))), "the iris's register %02x%02x read", b->first[0], b->first[1]);
 		if (b->first[1] >= 0x2c && b->first[1] <= 0x2d) return (uint8_t)(iris.hall >> (b->first[1] == 0x2d ? 8 : 0));
 		return b->first[1] == 0x01 ? now - iris.since >= 26000000 : SCENE("iris-stuck") && iris.moves != 0 ? 1 : now < iris.busy_until;
@@ -239,6 +251,22 @@ static void device_writes(struct bus *b, uint8_t byte)
 	} else if (d->kind == 1 && n == 1) {
 		if (b->first[0] == 0) { const int step = (int)byte - lens_regs[d->n][0]; lens_moves++; if (step > 13 || step < -13) lens_jumps++; }
 		lens_regs[d->n][b->first[0]] = byte;
+	} else if (d->kind == 3 && n >= 2 && !(b->first[0] == 0 && (b->first[1] == 0x61 || b->first[1] == 0x63))) {
+		const unsigned at = (unsigned)(b->first[0] << 8 | b->first[1]) + n - 2;
+		static const uint16_t told[] = { 0, 2, 0x30, 0x39, 0x3a, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0xbe, 0x238, 0x239, 0x23a, 0x23b, 0x240, 0x241, 0x242,
+			0x254, 0x255, 0x256, 0x257, 0x258, 0x259, 0x25a, 0x25b, 0x348, 0x349, 0x34a, 0x34b, 0x3d8, 0x3d9, 0x3da, 0x3db, 0x440, 0x442, 0x443, 0x444, 0x445 };
+		bool known = false; for (unsigned i = 0; i < sizeof(told) / sizeof(told[0]); i++) known |= told[i] == at;
+		CHECK(known, "the lens's processor told %x at %x", byte, at); CHECK(now - iris.since >= 26000000, "it is told before it is ready");
+		rom_reads = 0; if (!known) return;
+		grip.reg[at] = byte;
+		if (at == 0 && byte == 1) {
+			CHECK(!memcmp(grip.reg + 0x254, steady_gains, 8) && !memcmp(grip.reg + 0x442, steady_shifts, 4) && grip.reg[0x440] == 1, "held without what its maker measured");
+			CHECK(grip.reg[0x240] == 1 && grip.reg[0x241] == 1 && grip.reg[0x242] == 0x20 && grip.reg[0xbe] == 1 && grip.reg[2] == 0 && grip.reg[0x39] == 1, "held the wrong way round");
+			CHECK(now >= iris.busy_until && rail_is(B2L_CAM_RAIL_WIDE_LENS), "held while the blades move, or without what pushes it"); grip.on = true; grip.begun++; grip.asleep = false;
+		} else if (at == 0) grip.on = false;
+		else if (at == 0x30) { CHECK(byte == 3 && !grip.on, "the gyroscope's door shut while it is looked through"); grip.asleep = true; }
+		else if (at == 0x50) { CHECK(byte == 1 && grip.reg[0x52] == 0xff && grip.reg[0xbe] == 1 && grip.reg[0x55] == 0x34 && now >= iris.busy_until && !grip.on, "a test of what"); grip.tests++; grip.test_until = now + 400000000; }
+		else if (at != 0x3a) CHECK(!grip.on, "told %x while it holds", at);
 	} else if (d->kind == 3 && n == 2) {
 		CHECK(b->first[0] == 0 && (b->first[1] == 0x63 ? byte == 1 || byte == 2 : b->first[1] == 0x61 && (byte == 1 || byte == 0x10)), "the iris's register %02x%02x gets %x", b->first[0], b->first[1], byte);
 		CHECK(now >= iris.busy_until, "the iris told while it moves"); CHECK(now - iris.since >= 26000000, "the iris told before it is ready");
@@ -356,6 +384,7 @@ static void pins_changed(struct bank *b)
 	passes(100); supplies_first();
 	{ const bool out = out_high(PERIC0 + 0x80, 6), fed = rail_is(B2L_CAM_RAIL_IRIS_MOTOR) && rail_is(B2L_CAM_RAIL_IRIS_CORE);
 	  if (out && !iris.out) { CHECK(fed && con_of(CMGP + 0x3a0, 0) == 1 && !(bank_at(CMGP + 0x3a0)->dat & 1), "the iris's processor let go without its supplies, or into its loader"); iris.since = now; iris.busy_until = 0; }
+	  if (iris.out && !out) { CHECK(!grip.on && (grip.begun == 0 || grip.asleep), "the lens's processor put out while it holds"); memset(grip.reg, 0, sizeof(grip.reg)); }
 	  iris.out = out && fed; }
 	for (unsigned i = 0; i < BUSES; i++) if (buses[i].scl_bank == b->at || buses[i].sda_bank == b->at) bus_moves(&buses[i]);
 	/* round 156: the amplifiers' driver, on two other pins of the iris's bank, at any moment: it writes back what these read */
@@ -855,7 +884,8 @@ int main(int argc, char **argv)
 	if (SCENE("buck-half")) { pb02[0x0d] = 0x55; }          /* off in the end: 0x15 */
 	if (SCENE("buck-other")) { pb02[0x0d] = 0xd5; remember(); }
 	if (SCENE("black")) arg("b2l_camera_black", 80);
-	if (SCENE("iris-off")) arg("b2l_camera_iris", 0); else if (!SCENE("iris-test") && !SCENE("iris-low") && !SCENE("iris-still") && !SCENE("iris-mute") && !SCENE("iris-dead")) arg("b2l_camera_iris", 2);
+	if (SCENE("iris-off")) arg("b2l_camera_iris", 0); else if (!SCENE("iris-test") && !SCENE("iris-low") && !SCENE("iris-still") && !SCENE("iris-mute") && !SCENE("iris-dead") && !SCENE("steady-loose") && !SCENE("steady-mute")) arg("b2l_camera_iris", 2);
+	if (SCENE("steady-off")) arg("b2l_camera_steady", 0);
 
 	b2l_camera_init();
 	CHECK(nblocks == 0 && behind_the_domain == 0, "hardware or memory at the start");
@@ -878,7 +908,7 @@ int main(int argc, char **argv)
 	CHECK(look(100) == EINVAL, "a buffer smaller than the header");
 
 	if (SCENE("whole") || SCENE("no-rom") || SCENE("bad-rom") || SCENE("domain-off") || SCENE("domain-stays") || SCENE("domain-stuck") || SCENE("left-on") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("other-slot") || SCENE("no-lens") || SCENE("slack") || SCENE("base-on") ||
-	    SCENE("by-hand") || SCENE("hard-tried") || SCENE("hard-gone") || SCENE("hard-mute") || SCENE("iris-gone") || SCENE("iris-off") || SCENE("iris-stuck")) {
+	    SCENE("by-hand") || SCENE("hard-tried") || SCENE("hard-gone") || SCENE("hard-mute") || SCENE("iris-gone") || SCENE("iris-off") || SCENE("iris-stuck") || SCENE("steady-off")) {
 		CHECK(look(128) == 0 && head.width == 2016 && head.lenses == 0x1e, "the first header (lenses %x)", head.lenses);
 		CHECK(sysctl_b2l_camera_lenses() == 0x1e, "the lenses told: %x", sysctl_b2l_camera_lenses());
 		sensor_right(B2L_CAM_WIDE);
@@ -891,6 +921,11 @@ int main(int argc, char **argv)
 		const bool rom = !SCENE("no-lens") && !SCENE("no-rom") && !SCENE("bad-rom");
 		CHECK(head.focus == (SCENE("no-lens") ? 0xffffffffu : rom ? 338 : 240) && head.focus_far == (rom ? 388 : 0) && head.focus_near == (rom ? 782 : 0), "the lens at %u, %u to %u", head.focus, head.focus_far, head.focus_near);
 		{ const bool white = !SCENE("no-rom") && !SCENE("bad-rom"); CHECK(head.module_red == (white ? 380 * 8192 / 1590 : 0) && head.module_blue == (white ? 457 * 8192 / 1590 : 0), "the module's white %u, %u", head.module_red, head.module_blue); }
+		/* round 168: the lens is held, by what its maker measured, and the processor knows where the focus is */
+		{ const bool held = rom && !SCENE("iris-gone") && !SCENE("iris-off") && !SCENE("iris-stuck") && !SCENE("steady-off");
+		  CHECK(grip.on == held && grip.begun == held && cam.steady == held && said("the lens against the hand: held") == held && grip.reg[0x3a] == (held ? 84 : 0), "the lens held: %d, its focus at %u", grip.on, grip.reg[0x3a]);
+		  CHECK(steady_bytes == (SCENE("steady-off") || SCENE("no-lens") || SCENE("no-rom") || SCENE("iris-gone") || SCENE("iris-off") ? 0u : 16u), "%u bytes of the module's memory", steady_bytes);
+		  if (held) { const uint8_t had = grip.reg[0x3a]; CHECK(b2l_camera_command(4, 400, 0, 0) == 0 && grip.reg[0x3a] == 100 && b2l_camera_command(4, 338, 0, 0) == 0 && grip.reg[0x3a] == had, "the focus not told"); } }
 		if (SCENE("no-lens")) { CHECK(b2l_camera_command(4, 300, 0, 0) == ENXIO, "a lens that is not there moves"); }
 		/* the exposure: into the frame it changes, not before; held to what the sensor can do */
 		CHECK(b2l_camera_command(1, 5000, 64, 0) == 0, "the exposure");
@@ -1029,17 +1064,21 @@ int main(int argc, char **argv)
 		/* the monitor does not open the domain, and it does not go off: it is on, and nobody may read in it */
 		for (unsigned i = 0; i < 3; i++) CHECK(look(128) == EIO, "a camera behind a domain nobody opened");
 		CHECK(behind_the_domain == 0 && monitor_calls == 1 && all_off() && said("neither works nor goes off"), "the closed domain touched");
-	} else if (SCENE("iris-test") || SCENE("iris-low") || SCENE("iris-still") || SCENE("iris-mute") || SCENE("iris-dead")) {
+	} else if (SCENE("iris-test") || SCENE("iris-low") || SCENE("iris-still") || SCENE("iris-mute") || SCENE("iris-dead") || SCENE("steady-loose") || SCENE("steady-mute")) {
 		/* round 152: 50 seconds after the start the iris opens, closes and opens, each time to be seen; nothing of it stays on, and no sensor was */
 		const uint64_t from = now; idle(5000); bases_stay();
 		CHECK(iris.moves == (SCENE("iris-dead") ? 0u : 3u) && iris.at == (SCENE("iris-dead") ? 0 : 2) && now - from >= 5000000000ull, "%u moves", iris.moves); as_before("after the iris's test");
 		CHECK(nhistory == 0 && behind_the_domain == 0, "more than the iris was touched");
-		CHECK(said("its sensor says 2577 as found, 2578 at f/1.5, 1317 at f/2.4, 2580 at f/1.5 again: it opens and closes\n") == SCENE("iris-test") &&
+		CHECK(said("its sensor says 2577 as found, 2578 at f/1.5, 1317 at f/2.4, 2580 at f/1.5 again: it opens and closes\n") == (SCENE("iris-test") || SCENE("steady-loose") || SCENE("steady-mute")) &&
 		    said("its sensor says 82 as found, 0 at f/1.5, 978 at f/2.4, 0 at f/1.5 again: it opens and closes\n") == SCENE("iris-low") && said("IT DOES NOT MOVE, and is not used\n") == SCENE("iris-still") &&
 		    said("told to move, not seen\n") == SCENE("iris-mute") && said("no answer (status 00), 0 moves of 3") == SCENE("iris-dead"), "what the test says");
+		/* round 168: and the lens is sent round once, where the iris moves */
+		CHECK(grip.tests == (SCENE("iris-dead") || SCENE("iris-still") ? 0u : 1u) && !grip.on && said("it goes where it is sent (00); too far off 0 and 0 times, by 7 and -12 at the most\n") == (SCENE("iris-test") || SCENE("iris-low") || SCENE("iris-mute")) &&
+		    said("IT DOES NOT, and is not used (01)") == SCENE("steady-loose") && said("NOT DONE, and it is not used (ff)") == SCENE("steady-mute"), "what the lens's test says (%u)", grip.tests);
 		idle(20000); CHECK(iris.moves == (SCENE("iris-dead") ? 0u : 3u), "tested again");
 		CHECK(look(128) == 0, "the camera after it"); frame_seen = 0; for (unsigned i = 0; i < 6; i++) whole_frame(1, 1);
 		CHECK(head.aperture == (SCENE("iris-still") || SCENE("iris-dead") ? 0u : 15u), "f/%u after it", head.aperture);
+		CHECK(grip.on == (SCENE("iris-test") || SCENE("iris-low") || SCENE("iris-mute")), "held after its test: %d", grip.on);
 		b2l_camera_close(); as_before("closed");
 	} else if (SCENE("rail-late")) {
 		/* the chip does not take the first "off": what is still on as the camera is started is off with it */

@@ -212,8 +212,8 @@ is colour from RAW.
   as before; with 0x16 the telephoto comes in by itself from 2x on.
 - **Two cameras at once**: not possible with one ring; the last one asked for is
   the one that is on.
-- **Optical stabilisation**: not driven. A small processor of its own does it
-  under Android; here the lens is left as it hangs, as in ios-b1lte.
+- **Optical stabilisation**: since round 168 for the wide camera (at the end of this page); the telephoto's lens is still left as
+  it hangs.
 
 ## What to look for in the log
 
@@ -496,7 +496,7 @@ To read: `the iris's test: ... it opens and closes`, `the iris to f/2.4`, `its l
 after N moves, M frames`, `and a darker one for the lights`, `the photograph's white is X times the sensor's`, and at the end of a
 stream how many frames were late.
 
-Still missing: 12 megapixels in one frame (the telephoto shows it most), the stabilizer, a measured shading.
+Still missing: 12 megapixels in one frame (the telephoto shows it most), a measured shading. (The stabilizer: round 168, at the end.)
 
 ## Round 153: every pixel, one light for all the lenses, and what iOS wants of each frame (boot 163)
 
@@ -594,3 +594,23 @@ boot 175's two photographs, both in a dark place, were given 2.0 s after they we
 
 To read: `white, as its maker measured this module`, `a photograph of ... made ... in N ms; camera C, white by K, the lens at P`, and
 `the photograph is given ... N ms after it was asked for`.
+
+## Round 168: the wide lens held against the hand
+
+`bsd/dev/camera/b2l_cam_steady.h` (what is told, and what of the module's memory is believed), `b2l_camera.c` (`steady_...`),
+`tests/test_camera_steady.py` and the scenes `steady-...` of `test_camera_driver.py`. On the computer only so far.
+
+The processor that moves the iris is the stabilizer's too: it reads the gyroscope by wires of its own and pushes the lens the other way.
+After the iris and the lens motor it is told how far this very lens goes for what it is told (two numbers its maker wrote into the module's
+memory at 0x7550, and two at 0xb625), how the gyroscope sits (the device tree's `ois_gyro_list`), where the focus is, again at every
+move of it, and to hold. Before the supplies go it lets go and shuts the gyroscope's second door. Numbers that cannot be a gain (an
+empty memory's) are not used, and the lens hangs as in every build before.
+
+Once in a boot, after the iris's test, the maker's own: the lens is sent round, and the processor says whether it went there. A lens that
+nobody pushes is not held in that boot.
+
+- `b2l_camera_steady=0` leaves it out.
+- To read: `the lens against the hand, its test: it goes where it is sent (00); too far off N and N times, by N and N at the most`, and with
+  the camera open `the lens against the hand: held`.
+- Not done: the telephoto (its lens hangs on the same processor, but what feeds its driver is not known yet), and the processor's other
+  ways for films; it holds as for a photograph all the time.
