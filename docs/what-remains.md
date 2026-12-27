@@ -147,9 +147,20 @@ cache names a picture by what is in it. The service says nothing while it draws 
 - the symbols: twelve renditions each in `Glyphs.car` like the others (Bluetooth's nine, in `GlyphsPrivate.car`);
 - a picture made beforehand: `MobileCoreTypes.car` and `IconFoundation.car` have none for them.
 
-Round 170: `userspace/b2l-icon-watch.h` says it from inside the service, `B2L GPU UI: ... ICONS: ...`: for each icon the symbol asked for, the
-layers iOS made of it, and the picture at the end, each with how many of 16 x 16 points have anything on them. Between the last line that is not
-empty and the first that is lies the reason. A diagnosis: it is to go when that is known.
+**Found (round 170), by reading what the service had said.** In boot 181 it wrote four errors and four faults, taken for iOS's own warnings: "Failed to
+generate CUINamedIconLayerStack for ... graphic variant", and "Central pixel is still transparent even with retry". What the four have in
+common is the shape: the battery and SOS are low, the lock and Bluetooth narrow. CoreUI (`CUIEncapsulatedVectorGlyph`,
+`rasterizeImageUsingRenderBlock:`) draws a symbol that is less than 32 pixels wide or high twice as large and has CoreImage make it smaller
+(`CIAppleSmithGossettScale`), in a context asked for with nothing said, `[[CIContext alloc] init]`. Without a Metal device that is nil, which
+is the 20th of December; with ours it is a context that cannot draw, since CoreImage makes its programs with
+`newLibraryWithDescriptor:` and an `MTLStitchedLibraryDescriptor`, which is not translated. No picture, no layer, no icon; and Bluetooth's at 60
+points is whole because there it is wider than 32 pixels.
+
+It is not only the icons: Camera, Safari, Maps and `mediaanalysisd` have asked for such a context too and got none ("No Metal renderer available",
+"No OpenGLES renderer available" in iOS's log). `scripts/fix-coreimage.py` changes one word of CoreImage: such a context draws with the processor, as
+widgets' always do, and as CoreUI asks for its other one, which draws the icons that come out right. A context asked for with a device of its own is left
+as it is. The word is written on the phone from the recovery, before the kernel of this round, which moves the icons aside once more
+(`...b2l-before-v3`). To look at: the four rows, no "Failed to generate CUINamedIconLayerStack" in iOS's log, `mediaanalysisd`'s use of the processor.
 
 ### Said thousands of times, and harmless
 

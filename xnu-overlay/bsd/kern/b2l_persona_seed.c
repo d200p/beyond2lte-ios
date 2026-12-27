@@ -296,9 +296,11 @@ static void b2l_mg_before_init(vfs_context_t ctx)
  * installation. A later set of pictures to be thrown away wants a new name.
  * v2, round 169 (boot 179): the ones made by that were the first the GPU drew, and a function of theirs was not translated:
  * the glass was missing in Photos, Health, Settings, and what came out empty was given the empty grid.
+ * v3, round 170: the four rows of Settings were still empty, for another reason: CoreImage had no way to draw a small symbol
+ * (scripts/fix-coreimage.py, a word of iOS's own code, written on the phone before this kernel).
  */
 static const char icon_cache_path[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
-static const char icon_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache.b2l-before-v2";
+static const char icon_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache.b2l-before-v3";
 static void b2l_icons_before_init(vfs_context_t ctx)
 {
     int error=b2l_move_aside(icon_cache_path,icon_cache_backup,VDIR,ctx);

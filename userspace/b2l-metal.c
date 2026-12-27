@@ -146,8 +146,6 @@ say(const char *format, ...)
 	}
 }
 
-#include "b2l-icon-watch.h"      /* round 170, a diagnosis: what iOS's icon service draws */
-
 static uint64_t
 now_us(void)
 {
@@ -315,7 +313,6 @@ shown_to_this_process(int level)
 	 * (Battery, Passcode, Emergency SOS, small Bluetooth, the unknown file). */
 	if (level >= 2 && name != NULL && strcmp(name, "iconservicesagent") == 0) {
 		say("M3: %s shown the device too, for the icons (b2l_metal=%d)", name, level);
-		icon_watch();
 		return true;
 	}
 	/* Boot 120, iOS 27: the apps that have nothing to fall back on. Weather goes

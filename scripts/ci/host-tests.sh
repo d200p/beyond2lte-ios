@@ -61,7 +61,6 @@ python3 tests/test_camera_look.py #9
 python3 tests/test_camera_super.py #14
 python3 tests/test_clock24.py #8
 python3 tests/test_dark_widgets.py #2
-python3 tests/test_icon_watch.py #3
 python3 tests/test_camera_lenses.py #4
 python3 tests/test_camera_app.py #3
 python3 tests/test-input-poll.py #13
@@ -137,6 +136,7 @@ python3 tests/test_vtenc_hw.py
 python3 tests/test_hid_report.py
 python3 tests/test_swift_clock.py
 python3 tests/test_fix_jcvt.py
+python3 tests/test_fix_coreimage.py
 python3 tests/test_webkit_jit.py #60
 python3 tests/test_noreturn.py
 python3 tests/test_remote_key.py
