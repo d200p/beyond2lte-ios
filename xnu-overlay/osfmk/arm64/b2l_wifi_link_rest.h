@@ -7,6 +7,10 @@
  * all night for a look every 50 ms. With L1.2 both ends switch the pair off by themselves after some microseconds without traffic,
  * the clock as well, and are back in about 0.1 ms for whoever has something to say. Round 164: allowed to, the link never did
  * (boot 177: 0 looks of 40), for a chip that is awake keeps it. A chip in D3hot does not (b2l_wifi_sleep.h), and that is when it rests.
+ * Round 167: not even then (boot 178: awake in 1280 looks of 1299). Both ends of a link go to rest when each hears the other fall silent, and
+ * this end had been told not to notice silence: bit 3 of the PCS's 0xec, which Samsung's driver sets for the few instructions of an access
+ * to the controller's own configuration, and which was set here once, when the link was made, for good. It listens now while the chip
+ * sleeps; and whoever wants the chip's configuration then has the link awake first, and held awake as long as it takes.
  *
  * What is written, and in which order, are facts from Samsung's published driver for this chip (pcie-exynos-host-v0.c and .h,
  * GPL: nothing copied): the times both ends are told, the bits that allow it, and the small sequencer beside the controller
@@ -24,13 +28,15 @@ enum b2l_rest_window {
 	B2L_REST_ELBI,                  /* 0x13ed0000: the controller's own registers */
 	B2L_REST_SQ,                    /* 0x13ec0000: the sequencer */
 	B2L_REST_ROOT,                  /* 0x13f00000: this end's configuration */
-	B2L_REST_CHIP                   /* the chip's configuration */
+	B2L_REST_CHIP,                  /* the chip's configuration */
+	B2L_REST_PCS                    /* 0x13ee0000: between the controller and its transmitter */
 };
 
 struct b2l_rest_io {
 	void *ctx;
 	uint32_t (*read)(void *ctx, enum b2l_rest_window w, uint32_t at);
 	void (*write)(void *ctx, enum b2l_rest_window w, uint32_t at, uint32_t value);
+	void (*wait_us)(void *ctx, unsigned us);
 };
 
 #define B2L_REST_ROOT_LINK      0x80u   /* link control; the half above it is status, taken away by writing ones */
@@ -115,6 +121,37 @@ b2l_rest_prepare(const struct b2l_rest_io *io)
 	good &= (b2l_rest_bits(io, B2L_REST_ROOT, 0x98, UINT32_MAX, 0x400) & 0x400u) != 0;
 	good &= (b2l_rest_bits(io, B2L_REST_CHIP, 0x248, 0, B2L_REST_L1SS | 0xa00u) & B2L_REST_L1SS) == B2L_REST_L1SS;
 	return good;
+}
+
+/* Whether this end hears that the other has fallen silent: without it the link never rests. 1: it took it. */
+static inline int
+b2l_rest_listen(const struct b2l_rest_io *io, int on)
+{
+	const uint32_t is = b2l_rest_bits(io, B2L_REST_PCS, 0xec, on ? 8u : 0, on ? 0 : 8u);
+
+	return is != UINT32_MAX && ((is & 8u) == 0) == (on != 0);
+}
+
+/* Awake, and kept so until b2l_rest_let_go(). 0: it did not wake within 3 ms, and nobody may ask the chip for anything. */
+static inline int
+b2l_rest_hold(const struct b2l_rest_io *io)
+{
+	io->write(io->ctx, B2L_REST_ELBI, 0x40, 1);
+	(void)b2l_rest_bits(io, B2L_REST_ELBI, 0xf4, 1, 0);             /* as it is told here, not when an access comes by */
+	for (unsigned n = 0; n < 300; n++) {
+		if ((io->read(io->ctx, B2L_REST_ELBI, 0x74) & 0x1fu) == 0x11u) {
+			return 1;
+		}
+		io->wait_us(io->ctx, 10);
+	}
+	return 0;
+}
+
+static inline void
+b2l_rest_let_go(const struct b2l_rest_io *io)
+{
+	(void)b2l_rest_bits(io, B2L_REST_ELBI, 0xf4, 0, 1);
+	io->write(io->ctx, B2L_REST_ELBI, 0x40, 0);
 }
 
 /* Where the link is: 0 awake (or on its way), 1 in L1, 2 in L1.2. Looking does not wake it. */

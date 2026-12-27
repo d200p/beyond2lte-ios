@@ -13,12 +13,14 @@ SRC = r"""
 #include "b2l_wifi_link_rest.h"
 #define NEED(x) do { if (!(x)) { printf("%d: %s\n", __LINE__, #x); return 1; } } while (0)
 
-static uint32_t reg[4][0x1000 / 4];
+static uint32_t reg[5][0x1000 / 4];
+static unsigned slow, waits, stuck;       /* how many waits until it is awake; it never is */
 static unsigned writes, wrong, sticks_w = 9, sticks_at, undoing;
 static uint32_t rd(void *c, enum b2l_rest_window w, uint32_t at)
 {
 	(void)c;
 	wrong += at % 4 != 0 || at >= 0x1000;
+	if (w == B2L_REST_ELBI && at == 0x74 && !stuck && reg[w][0x40 / 4] == 1 && (reg[w][0xf4 / 4] & 1) == 0 && waits >= slow) { return 0x40084411; }
 	return reg[w][at / 4];
 }
 static void wr(void *c, enum b2l_rest_window w, uint32_t at, uint32_t v)
@@ -28,7 +30,8 @@ static void wr(void *c, enum b2l_rest_window w, uint32_t at, uint32_t v)
 	writes++;
 	if ((unsigned)w == sticks_w && at == sticks_at) { return; }
 	switch (w) {
-	case B2L_REST_ELBI: wrong += !(at == 0x34 && v == 0x10) && !(at == 0x2f0 && v == 0); break;
+	case B2L_REST_ELBI: wrong += !(at == 0x34 && v == 0x10) && !(at == 0x2f0 && v == 0) && !(at == 0x40 && v <= 1) && !(at == 0xf4 && (v & ~1u) == 0x10); break;
+	case B2L_REST_PCS: wrong += at != 0xec || ((v ^ *r) & ~8u) != 0; break;
 	case B2L_REST_SQ: wrong += at > 0x15c || (at == 0 && reg[w][0x150 / 4] != 0x40030010); break;      /* begun when it is all there */
 	case B2L_REST_ROOT: {
 		const uint32_t mine = at == 0x80 ? 0x43 : at == 0x158 ? 0xffffffff : at == 0x15c || at == 0xb44 || at == 0x98 ? 0xffffffff : 0;
@@ -51,7 +54,8 @@ static void wr(void *c, enum b2l_rest_window w, uint32_t at, uint32_t v)
 	}
 	*r = at == 0x80 || at == 0xbc ? (*r & 0xffff0000u) | (v & 0xffff) : v;
 }
-static const struct b2l_rest_io io = { 0, rd, wr };
+static void wait_us(void *c, unsigned us) { (void)c; wrong += us != 10; waits++; }
+static const struct b2l_rest_io io = { 0, rd, wr, wait_us };
 
 static void ends(void)
 {
@@ -105,6 +109,27 @@ int main(void)
 	reg[B2L_REST_ELBI][0x20 / 4] = 0;
 	NEED(b2l_rest_where(&io) == 1 && writes == 0);
 
+	/* silence is heard, or not; nothing else in that register changes */
+	ends();
+	reg[B2L_REST_PCS][0xec / 4] = 0x1c9;
+	NEED(b2l_rest_listen(&io, 1) && reg[B2L_REST_PCS][0xec / 4] == 0x1c1 && b2l_rest_listen(&io, 0) && reg[B2L_REST_PCS][0xec / 4] == 0x1c9 && wrong == 0);
+	sticks_w = B2L_REST_PCS; sticks_at = 0xec;
+	NEED(!b2l_rest_listen(&io, 1));
+	reg[B2L_REST_PCS][0xec / 4] = 0xffffffff;
+	NEED(!b2l_rest_listen(&io, 0));
+	sticks_w = 9;
+
+	/* held awake, and let go: by itself again when an access comes by */
+	ends();
+	reg[B2L_REST_ELBI][0x74 / 4] = 0x40084414; reg[B2L_REST_ELBI][0xf4 / 4] = 0x11; slow = 20;
+	NEED(b2l_rest_hold(&io) && waits == 20 && reg[B2L_REST_ELBI][0x40 / 4] == 1 && reg[B2L_REST_ELBI][0xf4 / 4] == 0x10);
+	b2l_rest_let_go(&io);
+	NEED(reg[B2L_REST_ELBI][0x40 / 4] == 0 && reg[B2L_REST_ELBI][0xf4 / 4] == 0x11 && wrong == 0);
+	stuck = 1; waits = 0;
+	NEED(!b2l_rest_hold(&io) && waits == 300);
+	b2l_rest_let_go(&io);
+	NEED(reg[B2L_REST_ELBI][0x40 / 4] == 0 && reg[B2L_REST_ELBI][0xf4 / 4] == 0x11 && wrong == 0);
+
 	puts("the radio's link: ok");
 	return 0;
 }
@@ -132,6 +157,9 @@ BROKEN = [
     ("the capabilities not looked for", "(io->read(io->ctx, B2L_REST_ROOT, 0x150) & 0xffffu) != 0x1eu) {", "0) {"),
     ("what was there lost", "b2l_rest_bits(io, B2L_REST_CHIP, 0x248, 0, ", "b2l_rest_bits(io, B2L_REST_CHIP, 0x248, UINT32_MAX, "),
     ("the sequencer not read back", "good &= io->read(io->ctx, B2L_REST_SQ, b2l_rest_sequence[i].at) == b2l_rest_sequence[i].value;", "good &= i < n;"),
+    ("on its way taken for awake", "0x74) & 0x1fu) == 0x11u", "0x74) & 0x1fu) >= 0x11u"),
+    ("held for good", "\tio->write(io->ctx, B2L_REST_ELBI, 0x40, 0);\n", ""),
+    ("deaf when it should hear", "on ? 8u : 0, on ? 0 : 8u", "on ? 0 : 8u, on ? 8u : 0"),
     ("L1 taken for L1.2", "(1u << 23)) != 0 ? 2 : 1", "(1u << 23)) != 0 ? 2 : 2"),
 ]
 for what, old, new in BROKEN:

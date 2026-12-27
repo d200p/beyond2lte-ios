@@ -148,6 +148,7 @@ static int rssi144;
  * stays low, 5 a frame comes together with its answer, 6 a Bluetooth link from the fortieth second on. */
 static unsigned nap164, maps164, filters164, added164, chip164, naps164, answers164, held164, dropped164, second164, sent164, bt164;
 static uint32_t sq151[0x1000], alive164[0x1000];
+static unsigned rests167, held167, woken167, deaf167;       /* round 167: looks at a link at rest, accesses over one held awake, waits until it is; nap164 7: it does not wake while it can hear silence */
 extern volatile uint32_t b2l_wifi_sleep_asked, b2l_wifi_sleep_answer;
 enum { AWAKE164, TOLD164, ASLEEP164, BACK164 };         /* what the chip is: told that the host sleeps, in D3hot, in D0 but not told yet */
 static void time164(void);
@@ -1655,7 +1656,7 @@ static void powered(unsigned index) {
     assert(memory[0][0x71c/4] & 1);
     assert(((memory[1][0x80/4] >> 20) & 15) == 1 && (memory[1][0x84/4] & 32));
     assert(((memory[2][0x20/4] >> 8) & 15) == 1);
-    if (index >= 8) assert(memory[6][0xec/4] & 8); /* DBI/config accesses ignore RX idle. */
+    if (index == 8 || (index == 9 && !(nap164 && chip164 != AWAKE164))) assert(memory[6][0xec/4] & 8); /* DBI/config accesses ignore RX idle. */
 }
 static int valid_link_setup(void) {
     for (unsigned i = 0; i < sizeof(b2l_wifi_cmn); i++)
@@ -1690,10 +1691,22 @@ static int rest_register(uintptr_t address, unsigned off, uint32_t *value, int w
     if (address == (uintptr_t)sq151) { assert(off < 0x160); if (write) sq151[off/4] = *value; else *value = sq151[off/4]; return 1; }
     const unsigned i = address == (uintptr_t)memory[4] ? 4 : address == (uintptr_t)memory[8] ? 8 : address == (uintptr_t)memory[9] ? 9 : address == (uintptr_t)memory[10] ? 10 : 0;
     if (i == 10) { assert(chip164 != ASLEEP164 && (chip164 != BACK164 || (write && off == 0x144) || off == 0x40)); return 0; }
+    /* A chip in D3hot lets the link go to L1, and both ends' bits to L1.2: when this end hears the silence (bit 3 of the PCS's 0xec is not
+     * set), and is not told to stay awake. The way back takes a while, and nothing reaches the chip before. */
+    const int quiet = chip164 == ASLEEP164 && !(memory[6][0xec/4] & 8), held = memory[4][0x40/4] == 1 && !(memory[4][0xf4/4] & 1);
     if (i == 4 && (off == 0x74 || off == 0x20) && !write && chip164 == ASLEEP164) {
-        *value = off == 0x74 ? 0x40084414 : (memory[8][0x158/4] & memory[9][0x2248/4] & 5) == 5 ? 1u << 23 : 0;
+        const int rests = quiet && (!held || woken167 < 12 || deaf167);
+        if (quiet && held && off == 0x74) woken167++;
+        if (rests && !held && off == 0x74) rests167++;
+        *value = off == 0x74 ? rests ? 0x40084414 : 0x40084411 : rests && (memory[8][0x158/4] & memory[9][0x2248/4] & 5) == 5 ? 1u << 23 : 0;
         return 1;
     }
+    if (i == 4 && (off == 0x40 || off == 0xf4) && chip164 != AWAKE164) {
+        if (write) { assert(off == 0x40 ? *value <= 1 : ((*value ^ memory[4][0xf4/4]) & ~0x11u) == 0); memory[4][off/4] = *value; if (off == 0x40) woken167 = 0; }
+        else *value = memory[4][off/4];
+        return 1;
+    }
+    if (i == 9 && quiet) { assert(held && woken167 >= 12 && !deaf167); held167++; }
     int here = (i == 4 && (off == 0x34 || off == 0x2f0)) || (i == 8 && (off == 0x70 || off == 0x98 || off == 0x150 || off == 0x158 ||
         off == 0x15c || off == 0xb44)) || (i == 8 && off == 0x80 && write);
     if (i == 9) {
@@ -3390,7 +3403,7 @@ int main(void) {
     }
     r134 = 0; home135 = 0;
     /* Round 144: a link that is served, one thing at a time; then the radio restarted three times */
-    for (unsigned c144 = 1; c144 <= 16; c144++) {
+    for (unsigned c144 = 1; c144 <= 17; c144++) {
         heavy144 = c144 == 7 || c144 == 8; r144 = heavy144 ? c144 - 6 : c144 > 10 ? 8 : c144 > 8 ? 7 : c144;    /* 7, 8: 1 and 2 with b2l_wifi_light=0 */
         signal144 = c144 > 8 && c144 < 11 ? c144 - 8 : 0;
         nap164 = c144 > 10 ? c144 - 10 : 0;
@@ -3400,6 +3413,7 @@ int main(void) {
         host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0; sta_only_join = r144 != 5;
         b2l_wifi_sleep_asked = nap164 != 0; b2l_wifi_sleep_answer = 0;
         maps164 = filters164 = added164 = chip164 = naps164 = answers164 = held164 = dropped164 = second164 = sent164 = bt164 = 0;
+        rests167 = held167 = woken167 = 0; deaf167 = nap164 == 7; wifi_link_rests = wifi_link_never = 0;
         memset(alive164, 0, sizeof(alive164)); memset(sq151, 0, sizeof(sq151));
         /* (a phone that has just started) */
         memset(&wifi_ws, 0, sizeof(wifi_ws)); memset(wifi_found, 0, sizeof(wifi_found)); wifi_alive.mapped = wifi_sq.mapped = 0;
@@ -3427,11 +3441,16 @@ int main(void) {
         if (r144 == 8) {
             printf("  the chip told %u times, asleep %u times, %u frames of other people's kept off, %u came in; answer %u\n", answers164, naps164,
                 dropped164, net_inputs, b2l_wifi_sleep_answer);
-            assert(b2l_wifi_sleep_answer == (nap164 == 1 || nap164 == 5 ? 1u : nap164 == 3 ? 3u : nap164 == 6 ? 0u : 2u));
+            assert(b2l_wifi_sleep_answer == (nap164 == 1 || nap164 == 5 || nap164 == 7 ? 1u : nap164 == 3 ? 3u : nap164 == 6 ? 0u : 2u));
             assert(nap164 == 3 ? sta_left_err[0] == 5 && naps164 == 3 && strstr(logs, "IT DID NOT COME BACK") != NULL : !pm148 && !filters164);
             assert(nap164 != 2 || (answers164 == 3 && !naps164 && strstr(logs, "it does not answer that the host sleeps")));
             assert(nap164 != 4 || (naps164 >= 3 && strstr(logs, "its pin does not tell of what waits")));
             assert(nap164 != 5 || answers164 == naps164 + 1);
+            /* round 167: at rest at every look, L1 for the first two and L1.2 from then on, and left as it was found */
+            assert(!wifi_link_rests && !(memory[4][0x40/4] & 1));
+            if (nap164 == 7) assert(wifi_link_never && naps164 >= 8 && !held167 && strstr(logs, "over a link that rests: it is now;") && strstr(logs, "its link awake, "));
+            else if (nap164 != 3) assert(!wifi_link_never && (!naps164 || (held167 >= naps164 * 3 && rests167 && !wifi_found[0])));
+            if (nap164 == 1) assert(wifi_found[1] == 2 && wifi_found[2] >= 4 && strstr(logs, "its link in L1, ") && strstr(logs, "its link in L1.2, "));
             if (nap164 == 1) {
                 assert(naps164 >= 8 && naps164 <= 20 && dropped164 > 170 && maps164 == 3 && j23_arp >= 1 && strstr(logs, "woken by its pin; 1 frames"));
                 assert(strstr(logs, "it goes and comes back: in force\n") && strstr(logs, "7 registers of its configuration were lost"));
@@ -3446,7 +3465,7 @@ int main(void) {
             "the radio restarted three times, no event buffer lost", "a failed ring access, the station side told",
             "how the network is heard, asked every 10 s and told when it changes", "the whole chip asleep in the dark" };
         static const char *const nap[] = { "", "", " (it does not answer)", " (it does not come back)", " (its pin stays low)",
-            " (a frame together with its answer)", " (then a Bluetooth link)" };
+            " (a frame together with its answer)", " (then a Bluetooth link)", " (its link does not wake)" };
         if (r144 == 7) {
             printf("  the signal asked %u times, the noise %u, the speed %u; told %u times, %u frames heard\n", asked144[0],
                 asked144[1], asked144[2], told144, heard144);

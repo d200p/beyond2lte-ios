@@ -3391,7 +3391,7 @@ static struct wifi_region wifi_sq = { 0x13ec0000, 0, 0x4000 };
 static const struct wifi_region *
 wifi_rest_region(const struct wifi_region *regions, enum b2l_rest_window w)
 {
-    return w == B2L_REST_SQ ? &wifi_sq : &regions[w == B2L_REST_CHIP ? 9 : w == B2L_REST_ROOT ? 8 : 4];
+    return w == B2L_REST_SQ ? &wifi_sq : &regions[w == B2L_REST_CHIP ? 9 : w == B2L_REST_ROOT ? 8 : w == B2L_REST_PCS ? 6 : 4];
 }
 
 static uint32_t
@@ -3406,6 +3406,13 @@ wifi_rest_write(void *ctx, enum b2l_rest_window w, uint32_t at, uint32_t value)
     wifi_write(wifi_rest_region(ctx, w), at + (w == B2L_REST_CHIP ? 0x2000 : 0), value);
 }
 
+static void
+wifi_rest_wait(void *ctx, unsigned us)
+{
+    (void)ctx;
+    delay(us);
+}
+
 /*
  * Round 164: the whole chip asleep (b2l_wifi_sleep.h), while its radio sleeps between beacons and nothing passes. What it is told, how
  * it is woken, and the filter that keeps the network's talk to everybody from waking it.
@@ -3414,17 +3421,29 @@ static struct b2l_ws wifi_ws;
 static struct wifi_region wifi_alive = { 0x15850000, 0, 0x4000 };       /* its pin, WLAN_HOST_WAKE: gpa0-7 */
 static uint8_t wifi_filtered, wifi_filter_made, wifi_filter_ip[4], wifi_link_low;            /* the filter is on; the link's own deeper rest: 1 ready, 2 not to be had */
 static unsigned wifi_found[3];                          /* where the link was in the first of those sleeps: awake, L1, L1.2 */
+static uint8_t wifi_link_rests, wifi_link_never;        /* round 167: it may be at rest now; the chip was not reached once, and it never may */
 
 static uint32_t
 wifi_ws_read(void *ctx, uint32_t at)
 {
-    return wifi_read(&((struct wifi_region *)ctx)[9], 0x2000 + at);
+    const struct b2l_rest_io link = { ctx, wifi_rest_read, wifi_rest_write, wifi_rest_wait };
+    uint32_t value = UINT32_MAX;
+    if (!wifi_link_rests) return wifi_rest_read(ctx, B2L_REST_CHIP, at);
+    if (b2l_rest_hold(&link)) value = wifi_rest_read(ctx, B2L_REST_CHIP, at);
+    b2l_rest_let_go(&link);
+    return value;
 }
 
 static void
 wifi_ws_write(void *ctx, uint32_t at, uint32_t value)
 {
-    wifi_write(&((struct wifi_region *)ctx)[9], 0x2000 + at, value);
+    const struct b2l_rest_io link = { ctx, wifi_rest_read, wifi_rest_write, wifi_rest_wait };
+    if (!wifi_link_rests) {
+        wifi_rest_write(ctx, B2L_REST_CHIP, at, value);
+        return;
+    }
+    if (b2l_rest_hold(&link)) wifi_rest_write(ctx, B2L_REST_CHIP, at, value);
+    b2l_rest_let_go(&link);
 }
 
 static void
@@ -3518,12 +3537,12 @@ wifi_nap(struct wifi_region *regions, const uint32_t *info, struct wifi_host_vie
     const struct wifi_join_state *j, unsigned *slept)
 {
     const struct b2l_ws_io io = { regions, wifi_ws_read, wifi_ws_write, wifi_ws_wait };
-    const struct b2l_rest_io link = { regions, wifi_rest_read, wifi_rest_write };
+    const struct b2l_rest_io link = { regions, wifi_rest_read, wifi_rest_write, wifi_rest_wait };
     struct b2l_ws *const w = &wifi_ws;
     enum b2l_ws_why why = B2L_WS_BY_CLOCK;
     unsigned waited = 0, frames = 0;
     uint64_t deadline;
-    int said = 0, down = 0;
+    int said = 0, down = 0, up, where = 0;
 
     *slept = 0;
     if (!w->power) {
@@ -3567,6 +3586,10 @@ wifi_nap(struct wifi_region *regions, const uint32_t *info, struct wifi_host_vie
     if (!said) {
         if (b2l_ws_failed(w)) wifi_ws_over("it does not answer that the host sleeps; it stays awake from now on");
     } else if (said == 1) {
+        if (!wifi_link_never) {
+            wifi_link_rests = 1;
+            if (!b2l_rest_listen(&link, 1)) wifi_link_never = 1;
+        }
         down = b2l_ws_down(w, &io);
         if (down == 0 && b2l_ws_failed(w)) wifi_ws_over("it does not take D3hot; it stays awake from now on");
     }
@@ -3578,7 +3601,8 @@ wifi_nap(struct wifi_region *regions, const uint32_t *info, struct wifi_host_vie
             ms = wifi_ms() - began;
             if (!looked && ms >= 2 * B2L_WS_LOOK_MS) {
                 looked = 1;
-                wifi_found[b2l_rest_where(&link)]++;
+                where = b2l_rest_where(&link);
+                wifi_found[where]++;
             }
             if (wifi_read(&wifi_alive, 4) >> 7 & 1u) why = B2L_WS_BY_CHIP;
             else if (!b2l_fb_display_is_off() || b2l_dark_drew_lately()) why = B2L_WS_BY_DISPLAY;
@@ -3590,7 +3614,18 @@ wifi_nap(struct wifi_region *regions, const uint32_t *info, struct wifi_host_vie
         }
         *slept = ms;
     }
-    if (down < 0 || !b2l_ws_up(w, &io)) {
+    up = down >= 0 && b2l_ws_up(w, &io);
+    if (wifi_link_rests) {
+        /* (the controller's own configuration wants it deaf again; and a chip that was not reached is asked once more like that) */
+        (void)b2l_rest_listen(&link, 0);
+        if (!up && w->down) {
+            wifi_link_never = 1;
+            up = b2l_ws_up(w, &io);
+            wlog("mode 26: the chip was not reached over a link that rests: %s; the link stays awake from now on\n", up ? "it is now" : "nor over one that does not");
+        }
+        wifi_link_rests = 0;
+    }
+    if (!up) {
         w->answer = B2L_WS_LOST;
         wifi_ws_over("IT DID NOT COME BACK: no Wi-Fi until the phone starts again");
         return -1;
@@ -3613,8 +3648,8 @@ wifi_nap(struct wifi_region *regions, const uint32_t *info, struct wifi_host_vie
         return -1;
     }
     if (w->times < 8)
-        wlog("mode 26: the chip slept %u ms (its answer came after %u ms), woken by %s; %u frames were waiting; %u registers of its "
-            "configuration were lost and written again\n", *slept, waited, why == B2L_WS_BY_CHIP ? "its pin" : why == B2L_WS_BY_FRAMES ?
+        wlog("mode 26: the chip slept %u ms (its answer came after %u ms), its link %s, woken by %s; %u frames were waiting; %u registers of its "
+            "configuration were lost and written again\n", *slept, waited, where == 2 ? "in L1.2" : where ? "in L1" : "awake", why == B2L_WS_BY_CHIP ? "its pin" : why == B2L_WS_BY_FRAMES ?
             "a frame of ours" : why == B2L_WS_BY_DISPLAY ? "the display" : why == B2L_WS_BY_IOS ? "iOS" : why == B2L_WS_BY_LINK ?
             "a Bluetooth link" : "the clock", frames, w->lost_registers);
     if (b2l_ws_ended(w, *slept, why, frames))

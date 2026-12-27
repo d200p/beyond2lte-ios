@@ -162,7 +162,7 @@ battery = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LBattery.cpp").read_text()
 assert battery.index("b2l_try_begin(B2L_WIFI_MARK_PATH)") < battery.index("b2l_wifi_sleep_asked = 1;")
 # between D3hot and D0 nothing but its configuration may be touched
 nap = driver[driver.index("\nwifi_nap(struct wifi_region"):]
-nap = nap[nap.index("if (down > 0) {"):nap.index("!b2l_ws_up(w, &io)")]
+nap = nap[nap.index("if (down > 0) {"):nap.index("up = down >= 0 && b2l_ws_up(w, &io)")]
 for touches in ("wifi_bp_", "wifi_tcm_", "wifi_ring_view", "wifi_join_", "regions[10]", "wifi_host_view"):
     assert touches not in nap, touches
 assert driver.count("wifi_nap(regions,") == 1
