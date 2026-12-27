@@ -30,6 +30,11 @@ assert re.search(rf'#define\s+BENCH_W\s+{width}\b', test) and re.search(rf'#defi
 # Every line of it is told apart from the test's verdicts.
 bench = test[test.index('fill_bench(id device'):test.index('\nb2l_mtl_test_run(void)\n{')]
 assert 'bench: ' in bench and 'verdict(' not in bench and 'FAILED' not in bench
+# Round 166: the three ways a texture may lie in memory, with pictures that change; no pass that failed is averaged.
+kept = test[test.index('bench_kept(id device'):test.index('static void\nfill_bench(id device')]
+assert '{ 80, 5, "' in kept and '{ 70, 5, "' in kept and '{ 80, 7, "' in kept and 'S("setStorageMode:"), 2)' in kept
+assert 'made = us != 0;' in kept and 'b.texture = t[1 + turn % 2];' in kept and 'bench_once(&b, turn < 10 ? 1 : 4, true)' in kept
+assert bench.count('bench_kept(device, queue, image, b.sampler);') == 1 and 'FAILED' not in kept and 'verdict(' not in kept
 
 # The store pass: only with loads left, never past a load that could read anything, never a narrow value.
 drop = mtl[mtl.index('drop_unread_scratch_stores(nir_shader *nir, unsigned size)'):]

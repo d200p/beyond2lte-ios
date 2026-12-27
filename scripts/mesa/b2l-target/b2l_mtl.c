@@ -79,6 +79,7 @@
 #include "b2l_const_table.h"
 #include "b2l_turn.h"
 #include "b2l_same.h"
+#include "b2l_packed.h"
 
 #define B2L_EXPORT __attribute__((visibility("default")))
 
@@ -111,6 +112,10 @@ say(char *why, size_t why_size, const char *format, ...)
 static uint64_t alive_textures, alive_texture_bytes, alive_buffers, alive_buffer_bytes;
 /* Round 116: shared buffers (buffer_new_shared) with no GPU copy, and their bytes. */
 static uint64_t alive_lazy_buffers, alive_lazy_bytes;
+/* Round 166 (b2l_packed.h): since the last summary. Under dev->lock, but for the first two. */
+static uint64_t packed_textures, packed_bytes;
+static unsigned images_tiled, packs_undone, copies_drawn, copies_carried, targets_dropped;
+static bool packs_on(void);
 static uint64_t cpu_tiled_textures;             /* written by the CPU: tiled, no AFBC (texture_new_bind) */
 static uint64_t upload_count, upload_bytes, upload_us;  /* replaceRegion since the last summary */
 
@@ -1354,6 +1359,7 @@ struct b2l_mtl_texture {
 	bool linear_filled;             /* round 137: the storage holds the pixels that linear_same says */
 	uint64_t own_bytes;             /* M4 (boot 91): counted in alive_texture_bytes */
 	bool cpu_tiled;                 /* made without AFBC, for the CPU's writes */
+	bool packed;                    /* round 166 (b2l_packed.h): Metal's blue first, kept red first, compressed */
 	/* Round 124 (boot 123): MTLPixelFormatStencil8 as an attachment, kept as
 	 * Z24S8 with the stencil in the top byte (stencil8_rows). */
 	bool stencil8;
@@ -1526,6 +1532,19 @@ texture_template(const struct b2l_mtl_texture_desc *d, struct pipe_resource *t, 
 	return true;
 }
 
+/* Round 166 (b2l_packed.h): the same colours with red and blue in each other's place; NONE for what has no such twin. */
+static enum pipe_format
+red_first(enum pipe_format format)
+{
+	switch (format) {
+	case PIPE_FORMAT_B8G8R8A8_UNORM: return PIPE_FORMAT_R8G8B8A8_UNORM;
+	case PIPE_FORMAT_B8G8R8A8_SRGB: return PIPE_FORMAT_R8G8B8A8_SRGB;
+	case PIPE_FORMAT_R8G8B8A8_UNORM: return PIPE_FORMAT_B8G8R8A8_UNORM;
+	case PIPE_FORMAT_R8G8B8A8_SRGB: return PIPE_FORMAT_B8G8R8A8_SRGB;
+	default: return PIPE_FORMAT_NONE;
+	}
+}
+
 /*
  * Round 121 (boot 120): what the textures and buffers of this process may hold
  * before a texture is refused here. The kernel's limit (B2LMali.cpp) is above
@@ -1602,6 +1621,11 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	}
 	obj_init(&t->base, texture_destroy);
 	t->dev = dev;
+	t->packed = extra_bind == 0 && b2l_packed_wanted(desc->pixel_format, desc->usage, desc->storage_mode, desc->type,
+	    templat.width0, templat.height0, templat.last_level + 1, templat.nr_samples) && packs_on();
+	if (t->packed) {
+		templat.format = red_first(templat.format);
+	}
 	t->format = templat.format;
 	t->desc = *desc;
 	t->stencil8 = desc->pixel_format == 253 && templat.format != PIPE_FORMAT_S8_UINT;
@@ -1658,7 +1682,13 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	}
 	/* Round 124: Panfrost reads the stencil of an AFBC Z24S8 only after
 	 * unpacking all of it into another texture, at each pass that samples it. */
-	const bool as_tiles = t->cpu_tiled || (t->stencil8 && flat && templat.width0 >= 2 && templat.height0 >= 2 &&
+	/* Round 166: Panfrost lays a texture that compute may write out in rows, and such a one is drawn into and read by
+	 * passes too: in tiles, as OpenGL's are. */
+	const bool image_tiled = desc->storage_mode == 2 && (templat.bind & PIPE_BIND_SHADER_IMAGE) &&
+	    !(templat.bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR)) && templat.target == PIPE_TEXTURE_2D &&
+	    templat.nr_samples <= 1 && templat.width0 >= 2 && templat.height0 >= 2 &&
+	    dev->screen->resource_create_with_modifiers != NULL && packs_on();
+	const bool as_tiles = t->cpu_tiled || image_tiled || (t->stencil8 && flat && templat.width0 >= 2 && templat.height0 >= 2 &&
 	    dev->screen->resource_create_with_modifiers != NULL);
 	bool room = budget_has(&templat);
 	if (!room) {
@@ -1711,6 +1741,13 @@ texture_new_bind(struct b2l_mtl_device *dev, const struct b2l_mtl_texture_desc *
 	census_grew();
 	if (t->cpu_tiled) {
 		__atomic_add_fetch(&cpu_tiled_textures, 1, __ATOMIC_RELAXED);
+	}
+	if (t->packed) {
+		__atomic_add_fetch(&packed_textures, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&packed_bytes, t->own_bytes, __ATOMIC_RELAXED);
+	}
+	if (image_tiled) {
+		__atomic_add_fetch(&images_tiled, 1, __ATOMIC_RELAXED);
 	}
 	texture_whole(t);
 	return t;
@@ -2778,6 +2815,9 @@ texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t typ
 		return NULL;
 	}
 	enum pipe_format format = base->stencil8 && mtl_format == 253 ? base->format : pixel_format(mtl_format);
+	if (base->packed) {
+		format = red_first(format);             /* round 166: the bytes are in the other order */
+	}
 	if (format == PIPE_FORMAT_NONE) {
 		say(why, why_size, "pixel format %u not handled", mtl_format);
 		return NULL;
@@ -2804,6 +2844,7 @@ texture_view_new(struct b2l_mtl_texture *base, uint32_t mtl_format, uint32_t typ
 	t->dev = base->dev;
 	t->format = format;
 	t->stencil8 = base->stencil8;
+	t->packed = base->packed;
 	t->desc = base->desc;
 	t->desc.pixel_format = mtl_format;
 	t->desc.type = type;
@@ -2875,6 +2916,27 @@ stencil8_rows(struct b2l_mtl_texture *t, const struct pipe_box *box, uint32_t le
 	pipe_texture_unmap(pipe, transfer);
 }
 
+/* The caller's pixels into the texture. Under dev->lock. */
+static void
+texture_put_locked(struct b2l_mtl_texture *t, const struct pipe_box *box, uint32_t level, const void *bytes,
+    uint64_t bytes_per_row, uint64_t bytes_per_image)
+{
+	uint8_t *turned = NULL;
+	if (t->packed) {                                /* round 166 (b2l_packed.h) */
+		turned = b2l_packed_turned(bytes, (uint32_t)box->width, (uint32_t)box->height, (uint32_t)box->depth,
+		    bytes_per_row, bytes_per_image);
+		if (turned == NULL) {
+			return;
+		}
+		bytes = turned;
+		bytes_per_row = (uint64_t)box->width * 4;
+		bytes_per_image = bytes_per_row * (uint64_t)box->height;
+	}
+	t->dev->pipe->texture_subdata(t->dev->pipe, t->res, level, PIPE_MAP_WRITE, box, bytes, (unsigned)bytes_per_row,
+	    (uintptr_t)bytes_per_image);
+	free(turned);
+}
+
 static void
 texture_replace(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, uint32_t level, uint32_t slice,
     const void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image)
@@ -2892,8 +2954,7 @@ texture_replace(struct b2l_mtl_texture *t, const struct b2l_mtl_region *region, 
 	if (t->stencil8) {
 		stencil8_rows(t, &box, texture_level(t, level), NULL, bytes, bytes_per_row, bytes_per_image);
 	} else {
-		t->dev->pipe->texture_subdata(t->dev->pipe, t->res, texture_level(t, level), PIPE_MAP_WRITE, &box, bytes,
-		    (unsigned)bytes_per_row, (uintptr_t)image);
+		texture_put_locked(t, &box, texture_level(t, level), bytes, bytes_per_row, image);
 	}
 	pthread_mutex_unlock(&t->dev->lock);
 	__atomic_add_fetch(&upload_count, 1, __ATOMIC_RELAXED);
@@ -2925,8 +2986,11 @@ texture_read_locked(struct b2l_mtl_texture *t, const struct pipe_box *box, uint3
 	uint64_t image = bytes_per_image != 0 ? bytes_per_image : bytes_per_row * (uint64_t)rows;
 	for (int z = 0; z < box->depth; z++) {
 		for (unsigned y = 0; y < rows; y++) {
-			memcpy(out + (uint64_t)z * image + (uint64_t)y * bytes_per_row,
-			    map + (size_t)z * transfer->layer_stride + (size_t)y * transfer->stride, row);
+			uint8_t *at = out + (uint64_t)z * image + (uint64_t)y * bytes_per_row;
+			memcpy(at, map + (size_t)z * transfer->layer_stride + (size_t)y * transfer->stride, row);
+			if (t->packed) {
+				b2l_packed_turn(at, (size_t)box->width);        /* round 166 */
+			}
 		}
 	}
 	pipe_texture_unmap(pipe, transfer);
@@ -6202,6 +6266,7 @@ enum op_kind {
 
 struct op {
 	enum op_kind kind;
+	bool reads_own;                 /* round 166, OP_PASS_BEGIN: a packed texture the pass draws into is read by it too */
 	union {
 		struct b2l_mtl_pass_desc pass;
 		struct {
@@ -6268,6 +6333,7 @@ struct b2l_mtl_cmdbuf {
 	struct util_dynarray ops;
 	struct util_dynarray surfaces;  /* pipe_surface *, while executing */
 	int once;                       /* round 144, surfaces_once: 0 not asked yet, 1 yes, -1 no */
+	unsigned pass_open;             /* round 166: the open pass's OP_PASS_BEGIN is the op before this one, 0: none open */
 	bool executed;
 };
 
@@ -6387,12 +6453,15 @@ cmdbuf_pass_begin(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *des
 	obj_ref(op->u.pass.depth.resolve);
 	obj_ref(op->u.pass.stencil.texture);
 	obj_ref(op->u.pass.stencil.resolve);
+	cb->pass_open = util_dynarray_num_elements(&cb->ops, struct op);
 }
 
 static void
 cmdbuf_pass_end(struct b2l_mtl_cmdbuf *cb)
 {
-	cmdbuf_push(cb, OP_PASS_END);
+	if (cmdbuf_push(cb, OP_PASS_END) != NULL) {
+		cb->pass_open = 0;
+	}
 }
 
 static void
@@ -6562,6 +6631,8 @@ cmdbuf_set_bytes(struct b2l_mtl_cmdbuf *cb, uint32_t stage, uint32_t index, cons
 	op->u.bind.length = (uint32_t)length;
 }
 
+static bool pass_draws_into(const struct b2l_mtl_pass_desc *pass, const struct b2l_mtl_texture *t);
+
 static void
 cmdbuf_set_texture(struct b2l_mtl_cmdbuf *cb, uint32_t stage, uint32_t index, struct b2l_mtl_texture *texture)
 {
@@ -6570,6 +6641,10 @@ cmdbuf_set_texture(struct b2l_mtl_cmdbuf *cb, uint32_t stage, uint32_t index, st
 		op->u.resource.stage = stage;
 		op->u.resource.index = index;
 		op->u.resource.texture = obj_ref(texture);
+		if (texture != NULL && texture->packed && cb->pass_open != 0) {         /* round 166 */
+			struct op *begin = util_dynarray_element(&cb->ops, struct op, cb->pass_open - 1);
+			begin->reads_own = begin->reads_own || pass_draws_into(&begin->u.pass, texture);
+		}
 	}
 }
 
@@ -7784,6 +7859,16 @@ switched_off(const char *what)
 	return false;
 }
 
+static bool
+packs_on(void)
+{
+	static int off = -1;
+	if (off < 0) {
+		off = switched_off("b2l_gpu_pack=0");
+	}
+	return !off && b2l_drm_ahead();         /* the process that shows the pictures, once iOS is up (b2l_ahead.h) */
+}
+
 /* Is it one of the textures the pass draws into? */
 static bool
 pass_draws_into(const struct b2l_mtl_pass_desc *pass, const struct b2l_mtl_texture *t)
@@ -8060,14 +8145,117 @@ exec_resolve(struct b2l_mtl_device *dev, const struct b2l_mtl_attachment *a, uns
 	}
 }
 
+/*
+ * Round 166. What a pass draws into and does not keep (MTLStoreActionDontCare, 0) is not written to memory. Until here it
+ * was, every time: the depth of an app's pass, eight bytes a pixel of a memoryless texture, which on an iPhone has no
+ * memory at all. Not for an IOSurface: another process may look at it. A resource that is attached twice goes only when
+ * neither place keeps it. b2l_gpu_drop=0 keeps everything.
+ */
+static bool
+pass_drops(const struct b2l_mtl_pass_desc *pass, const struct pipe_resource *res)
+{
+	const struct b2l_mtl_attachment *all[B2L_MTL_MAX_COLORS + 2] = { &pass->depth, &pass->stencil };
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		all[i + 2] = &pass->color[i];
+	}
+	for (unsigned i = 0; i < ARRAY_SIZE(all); i++) {
+		if (all[i]->texture != NULL && all[i]->texture->res == res && (all[i]->store != 0 || all[i]->texture->surface != NULL ||
+		    all[i]->texture->linear_buffer != NULL)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void
+exec_discard(struct b2l_mtl_device *dev, const struct b2l_mtl_pass_desc *pass)
+{
+	static int off = -1;
+	if (off < 0) {
+		off = switched_off("b2l_gpu_drop=0");
+	}
+	const struct b2l_mtl_texture *zs = pass->depth.texture != NULL ? pass->depth.texture : pass->stencil.texture;
+	for (unsigned i = 0; i <= B2L_MTL_MAX_COLORS && !off; i++) {
+		const struct b2l_mtl_texture *t = i < B2L_MTL_MAX_COLORS ? pass->color[i].texture : zs;
+		if (t != NULL && pass_drops(pass, t->res)) {
+			dev->pipe->invalidate_resource(dev->pipe, t->res);
+			targets_dropped++;
+		}
+	}
+}
+
 static void
 exec_pass_end(struct b2l_mtl_device *dev, const struct b2l_mtl_pass_desc *pass)
 {
+	exec_discard(dev, pass);        /* while the pass's framebuffer is still the current one */
 	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 		exec_resolve(dev, &pass->color[i], PIPE_MASK_RGBA);
 	}
 	exec_resolve(dev, &pass->depth, PIPE_MASK_Z);
 	exec_resolve(dev, &pass->stencil, PIPE_MASK_S);
+}
+
+/*
+ * Round 166. A pass that reads the texture it draws into finds pixels of before and of now side by side; compressed it would
+ * find halves of blocks. Panfrost takes a texture out of its compressed form when compute is to write it: it is told so,
+ * before the pass, and the texture stays that way.
+ */
+static void
+pass_unpack(struct b2l_mtl_device *dev, const struct b2l_mtl_pass_desc *pass)
+{
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		const struct b2l_mtl_texture *t = pass->color[i].texture;
+		if (t == NULL || !t->packed) {
+			continue;
+		}
+		struct pipe_image_view v;
+		memset(&v, 0, sizeof(v));
+		v.resource = t->res;
+		v.format = t->format;
+		v.access = v.shader_access = PIPE_IMAGE_ACCESS_READ;
+		dev->pipe->set_shader_images(dev->pipe, PIPE_SHADER_COMPUTE, 0, 1, 0, &v);
+		dev->pipe->set_shader_images(dev->pipe, PIPE_SHADER_COMPUTE, 0, 1, 0, NULL);
+		dev->pending = true;
+		packs_undone++;
+	}
+}
+
+/*
+ * Round 166. copyFromTexture:toTexture: as a drawing, where that gives the same bytes (b2l_packed_family). False: it is for
+ * the processor, as all of them were. Packed or not, a texture's bytes are Metal's when it is looked at in the format that
+ * fits the order they are kept in.
+ */
+static bool
+copy_drawn(struct b2l_mtl_device *dev, const struct b2l_mtl_texture *from, unsigned from_level, const struct pipe_box *box,
+    const struct b2l_mtl_texture *to, unsigned to_level, unsigned x, unsigned y, unsigned z)
+{
+	const unsigned family = b2l_packed_family(from->desc.pixel_format);
+	if (family == 0 || family != b2l_packed_family(to->desc.pixel_format) || from->res == to->res ||
+	    from->res->nr_samples > 1 || to->res->nr_samples > 1 || from->res->target == PIPE_TEXTURE_3D ||
+	    to->res->target == PIPE_TEXTURE_3D || from_level > from->res->last_level || to_level > to->res->last_level ||
+	    box->depth != 1 || box->x + box->width > (int)u_minify(from->res->width0, from_level) ||
+	    box->y + box->height > (int)u_minify(from->res->height0, from_level) ||
+	    x + (unsigned)box->width > u_minify(to->res->width0, to_level) ||
+	    y + (unsigned)box->height > u_minify(to->res->height0, to_level) ||
+	    (!from->packed && !to->packed && !packs_on())) {
+		return false;
+	}
+	const enum pipe_format bytes = util_format_linear(pixel_format(from->desc.pixel_format));
+	struct pipe_blit_info blit;
+	memset(&blit, 0, sizeof(blit));
+	blit.src.resource = from->res;
+	blit.src.level = from_level;
+	blit.src.format = from->packed ? red_first(bytes) : bytes;
+	blit.src.box = *box;
+	blit.dst.resource = to->res;
+	blit.dst.level = to_level;
+	blit.dst.format = to->packed ? red_first(bytes) : bytes;
+	u_box_3d((int)x, (int)y, (int)z, box->width, box->height, 1, &blit.dst.box);
+	blit.mask = PIPE_MASK_RGBA;
+	blit.filter = PIPE_TEX_FILTER_NEAREST;
+	dev->pipe->blit(dev->pipe, &blit);
+	dev->pending = true;
+	return true;
 }
 
 static void
@@ -8109,8 +8297,7 @@ exec_buffer_texture(struct b2l_mtl_cmdbuf *cb, const struct op *op)
 	if (op->kind == OP_BUFFER_TO_TEXTURE && t->stencil8) {
 		stencil8_rows(t, &box, level, NULL, bytes, row, image);
 	} else if (op->kind == OP_BUFFER_TO_TEXTURE) {
-		cb->dev->pipe->texture_subdata(cb->dev->pipe, t->res, level, PIPE_MAP_WRITE, &box, bytes, (unsigned)row,
-		    (uintptr_t)image);
+		texture_put_locked(t, &box, level, bytes, row, image);
 	} else {
 		texture_read_locked(t, &box, level, bytes, row, image);
 		if (b->source != NULL && b->map != NULL) {      /* round 144: and in the GPU's copy, for what comes next */
@@ -8257,6 +8444,16 @@ execute_summary(struct b2l_mtl_device *dev, uint64_t encode_us, uint64_t wait_us
 	}
 	chains_said = chains;
 	passes_run = passes_again = 0;
+	const uint64_t packed = __atomic_exchange_n(&packed_textures, 0, __ATOMIC_RELAXED);
+	const uint64_t bytes = __atomic_exchange_n(&packed_bytes, 0, __ATOMIC_RELAXED);
+	const unsigned images = __atomic_exchange_n(&images_tiled, 0, __ATOMIC_RELAXED);
+	if (packed + images + packs_undone + copies_drawn + copies_carried + targets_dropped != 0) {
+		b2l_drm_note("mtl M4: ... %llu new targets compressed, %llu MB (%u undone: read by their own pass), %u for compute in "
+		    "tiles; copies from texture to texture: %u drawn, %u by the processor; %u targets not kept",
+		    (unsigned long long)packed, (unsigned long long)(bytes >> 20), packs_undone, images, copies_drawn,
+		    copies_carried, targets_dropped);
+	}
+	packs_undone = copies_drawn = copies_carried = targets_dropped = 0;
 	char alive[160];
 	alive_say(alive, sizeof(alive));
 	b2l_drm_note("mtl M4: ... replaceRegion %llu times, %llu MB in %llu ms; alive: %s",
@@ -8838,6 +9035,9 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 		switch (op->kind) {
 		case OP_PASS_BEGIN:
 			pass_timing_before(dev, &timing);
+			if (op->reads_own) {
+				pass_unpack(dev, &op->u.pass);
+			}
 			exec_pass_begin(cb, st, &op->u.pass, first[0] == 0 ? first : NULL, sizeof(first));
 			pass = &op->u.pass;
 			pass_timing_begin(&timing, st, pass);
@@ -8928,9 +9128,15 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			if (to->res->target != PIPE_TEXTURE_3D) {
 				z += to->first_layer;
 			}
-			pipe->resource_copy_region(pipe, to->res, texture_level(to, op->u.copy_texture.to_level),
-			    op->u.copy_texture.to_x, op->u.copy_texture.to_y, z, from->res,
-			    texture_level(from, op->u.copy_texture.from_level), &box);
+			if (copy_drawn(dev, from, texture_level(from, op->u.copy_texture.from_level), &box, to,
+			    texture_level(to, op->u.copy_texture.to_level), op->u.copy_texture.to_x, op->u.copy_texture.to_y, z)) {
+				copies_drawn++;
+			} else {
+				pipe->resource_copy_region(pipe, to->res, texture_level(to, op->u.copy_texture.to_level),
+				    op->u.copy_texture.to_x, op->u.copy_texture.to_y, z, from->res,
+				    texture_level(from, op->u.copy_texture.from_level), &box);
+				copies_carried++;
+			}
 			shadow_drawn(dev, to->res);
 			plane_drawn(dev, to);
 			break;
