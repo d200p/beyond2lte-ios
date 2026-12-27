@@ -52,7 +52,7 @@ struct B2LMali {
 	static uint64_t nowNS() { return t; }
 	volatile uint32_t mifKHz = 2093000; volatile bool panelSleeps = false; uint32_t memoryFullKHz = 0; struct b2l_ask memoryAsk = {}; int lock = 0; IOLock runtimeLock = &lock; void lockRuntime() {}
 	enum { restInterconnect, restDisplay, restCount }; uint32_t restKHz[restCount] = {}; bool restAsked[restCount] = {}; volatile bool busLow = false;
-	bool restClock(unsigned which, bool full); void displayMemory(bool on); void sleepMemory(bool busy); void busRests();
+	bool restClock(unsigned which, bool full); void displayMemory(bool on, bool cores = true); void sleepMemory(bool busy); void busRests();
 	volatile bool memoryLow = false; bool coresOn = false; void stillMemory(bool rest); void stillChange(bool rest);
 	bool setRate(uint32_t domain, uint32_t khz); void gpuClock(bool busy); void checkTemperature(); void readTemperatures(int *temperatures);
 };
@@ -83,6 +83,7 @@ static void rests()
 	B2LMali n; domains[1] = 534000; domains[0] = 2093000; ordered = 0; coresBack = 0;
 	n.busRests(); assert(ordered == 0 && domains[1] == 534000);
 	n.displayMemory(false); assert(domains[1] == 200000); n.displayMemory(true); assert(domains[1] == 534000 && coresBack == 1);
+	n.displayMemory(false); n.displayMemory(true, false); assert(domains[1] == 534000 && coresBack == 1);  /* the time on a display that is off: the memory, and no large processor */
 	n.busLow = false; n.displayMemory(false); assert(domains[1] == 400000); n.busRests(); assert(domains[1] == 200000);
 	n.sleepMemory(true); assert(domains[1] == 534000 && domains[0] == 2093000); n.sleepMemory(false); assert(domains[1] == 200000);
 	/* round 151: the display on and its picture still: down with nobody reading, up before any work, and never the other way */
