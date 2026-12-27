@@ -54,7 +54,7 @@ unsigned b2l_cpu_load_each(uint64_t*busy,uint64_t*idle,unsigned slots)
 static struct b2l_log_ring console_ring;
 extern void b2l_fb_swap_snapshot(uint64_t out[7]);
 extern void b2l_fb_pace_snapshot(uint64_t out[6]); /* B2LFramebuffer.cpp, b2l_pace.h */
-extern void b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[12]);
+extern void b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[16]);
 extern bool b2l_fb_flip_snapshot(uint64_t out[7]); /* the same, b2l_flip.h */
 extern void b2l_fb_still_snapshot(uint64_t out[2]); /* the same: the frames that stand still */
 extern bool b2l_idle_snapshot(unsigned cpu,uint64_t out[4]); /* B2LCPU.cpp, b2l_idle_down.h */
@@ -871,9 +871,11 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             uint64_t pace[6];b2l_fb_pace_snapshot(pace);
             if(pace[4]>=500)b2l_early_trace("B2L FRAMES: while something moved (%llu ms): %llu.%llu pictures a second; %llu on time, %llu a refresh late, %llu two or three, %llu more\n",
                 pace[4],pace[5]/10,pace[5]%10,pace[0],pace[1],pace[2],pace[3]);
-            uint64_t late[12];b2l_fb_pace_causes(pace,late);
+            uint64_t late[16];b2l_fb_pace_causes(pace,late);
             if(pace[4]>=500)b2l_early_trace("B2L FRAMES: of the late ones %llu were begun late (%llu ms), %llu waited for the GPU (%llu ms) and %llu for the processor (%llu ms); without those begun late %llu.%llu pictures a second\n",
                 late[0],late[3],late[1],late[4],late[2],late[5],late[6]/10,late[6]%10);
+            if(pace[4]>=500&&late[12]+late[13])b2l_early_trace("B2L FRAMES: of those begun late %llu as a finger came to the glass and %llu as it left (%llu ms), when a list stands still; without these %llu.%llu pictures a second\n",
+                late[13],late[12],late[14],late[15]/10,late[15]%10);
             if(pace[4]>=500)b2l_early_trace("B2L FRAMES: a picture took %llu us from asking for its page to SwapEnd, the GPU at work for %llu of them (%llu for others), %llu.%llu chains; the worst of the late: %llu ms after the last, %llu ms of drawing, the GPU %llu, %llu chains\n",
                 late[7],late[8],late[11],late[9]/10,late[9]%10,late[10]>>48,late[10]>>32&0xffff,late[10]>>16&0xffff,late[10]&0xffff);
             struct b2l_answer answer;

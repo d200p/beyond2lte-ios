@@ -2324,7 +2324,9 @@ through that.
 - The linked function's constants are its own: it is made with the values it was asked for with, before it is joined.
 - Two pipelines with the same shader and different linked functions are two shaders in the cache on the phone.
 - Not here: `functions` and `binaryFunctions` with visible function tables, `groups`, and `newLibraryWithStitchedDescriptor:`, which
-  SwiftUI's own shaders of a program would want.
+  SwiftUI's own shaders of a program would want. So does CoreImage for every filter it draws with the GPU (`newLibraryWithDescriptor:` with an
+  `MTLStitchedLibraryDescriptor`, a graph of functions): from round 170 on a context nobody gave a device to draws with the processor
+  (`scripts/fix-coreimage.py`, `docs/what-remains.md`, "The empty icons"); one made with a device of the program's own still cannot draw.
 
 ### Round 160 (boot 176): a local that could hold a pointer and holds numbers
 

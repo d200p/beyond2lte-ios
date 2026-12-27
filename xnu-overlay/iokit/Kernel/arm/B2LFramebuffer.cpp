@@ -821,6 +821,8 @@ static int b2l_fb_pace_pid;
 static uint64_t b2l_fb_drawing_asked, b2l_fb_drawing_from, b2l_fb_drawing_gpu, b2l_fb_drawing_chains;  /* since the last swap */
 static uint64_t b2l_fb_drawing_others;          /* of the GPU's time, what was other programs' (round 159, b2l_first.h) */
 static uint64_t b2l_fb_late[2 * B2L_PACE_CAUSES], b2l_fb_drawn[4], b2l_fb_late_worst;
+/* Round 170: when a finger last left the glass and came to it; the pictures begun late then, and their time */
+static uint64_t b2l_fb_finger_ns[2], b2l_fb_late_finger[4];
 /* Round 148: a picture is on its way with SwapEnd over; the process that shows the pictures may go on meanwhile. */
 static bool b2l_fb_drawing_still, b2l_fb_ahead_on;
 extern "C" bool
@@ -890,6 +892,13 @@ b2l_fb_pace_drawn(uint64_t now_ns, uint64_t gap_ns, unsigned pace, const b2l_fb_
 		const unsigned cause = b2l_pace_cause(gap_ns, drawing, gpu);
 		__atomic_fetch_add(&b2l_fb_late[cause], 1, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&b2l_fb_late[B2L_PACE_CAUSES + cause], gap_ns, __ATOMIC_RELAXED);
+		for (int down = 1; down >= 0 && cause == B2L_PACE_BEGUN_LATE; down--) {
+			if (b2l_pace_finger(now_ns, gap_ns, __atomic_load_n(&b2l_fb_finger_ns[down], __ATOMIC_RELAXED))) {
+				__atomic_fetch_add(&b2l_fb_late_finger[down], 1, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&b2l_fb_late_finger[2 + down], gap_ns, __ATOMIC_RELAXED);
+				break;
+			}
+		}
 		const uint64_t word = b2l_pace_pack(gap_ns, drawing, gpu, chains);
 		uint64_t worst = __atomic_load_n(&b2l_fb_late_worst, __ATOMIC_RELAXED);
 		while (cause != B2L_PACE_BEGUN_LATE && word > worst && !__atomic_compare_exchange_n(&b2l_fb_late_worst, &worst, word, 0,
@@ -898,9 +907,10 @@ b2l_fb_pace_drawn(uint64_t now_ns, uint64_t gap_ns, unsigned pace, const b2l_fb_
 }
 /* After b2l_fb_pace_snapshot(), with what it said: pictures by cause, milliseconds by cause, tenths of a picture a second
  * without those begun late; a picture's drawing and GPU time in microseconds, its chains in tenths; the worst one; the
- * microseconds of that GPU time that were other programs'. */
+ * microseconds of that GPU time that were other programs'. Round 170: of those begun late, the ones as a finger left and as
+ * one came, the milliseconds of both, and tenths of a picture a second without them. */
 extern "C" void
-b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[12])
+b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[16])
 {
 	uint64_t ns[B2L_PACE_CAUSES], pictures = 0;
 	for (unsigned i = 0; i < B2L_PACE_CLASSES; i++) {
@@ -920,6 +930,14 @@ b2l_fb_pace_causes(const uint64_t pace[6], uint64_t out[12])
 	out[10] = __atomic_exchange_n(&b2l_fb_late_worst, 0, __ATOMIC_RELAXED);
 	const uint64_t others = __atomic_exchange_n(&b2l_fb_drawn[3], 0, __ATOMIC_RELAXED);
 	out[11] = pictures == 0 ? 0 : others / pictures / 1000;
+	uint64_t finger_ns = 0;
+	for (unsigned i = 0; i < 2; i++) {
+		out[12 + i] = __atomic_exchange_n(&b2l_fb_late_finger[i], 0, __ATOMIC_RELAXED);
+		finger_ns += __atomic_exchange_n(&b2l_fb_late_finger[2 + i], 0, __ATOMIC_RELAXED);
+	}
+	const uint64_t apart = out[12] + out[13];
+	out[14] = finger_ns / NSEC_PER_MSEC;
+	out[15] = pictures > apart && moving > finger_ns ? b2l_pace_rate10(pictures - apart, moving - finger_ns) : 0;
 }
 extern "C" void
 b2l_fb_swap_snapshot(uint64_t out[7])
@@ -971,6 +989,7 @@ b2l_fb_answer_finger(int down)
 		b2l_use_snapshot(&use);
 	}
 	const uint64_t now = b2l_fb_now_ns();
+	__atomic_store_n(&b2l_fb_finger_ns[down != 0], now, __ATOMIC_RELAXED);
 	IOSimpleLockLock(b2l_fb_answer_lock);
 	b2l_answer_finger(&b2l_fb_answer, down, now);
 	b2l_fb_answer_use = use;

@@ -21,7 +21,8 @@ the interrupt's handler, which starts the next one as soon as one ends clean.
 The thread's own work for the chain that ended goes on meanwhile.
 
 - One chain at a time and in order, as before. Panfrost's chains share a tiler
-  heap, so a tiler chain beside the fragment chain of another pass is not tried.
+  heap, so a tiler chain beside the fragment chain of another pass is not tried
+  (round 170, below: with a heap in parts it is).
 - A failed chain, a page fault or a timeout starts nothing: the chains not begun
   are taken back and the thread does what it always did.
 - Whoever wants the GPU's lock (a buffer made or freed, a clock, the present)
@@ -376,3 +377,44 @@ begun late by iOS. With those closed, 58.1. In the Control Center 300 late pictu
 
 `B2L FB TOLD` starts well and does not stay so: 93 of the first 100 pictures at the refresh iOS had asked for, 51 % of 14 400 (39 % one after it,
 10 % later). Pictures drawn while nothing hurries are in that count; which of the two it is has not been looked at.
+
+## Round 170: a pass's geometry beside the pixels of the pass before it
+
+`b2l_mali_chain.h`, `b2l_mali_runner.h`, `B2LMali.cpp` (`besideTrial`), `scripts/mesa/b2l-drm/patch_pan_beside.py`, `b2l_drm.c`
+(`b2l_drm_heap_part`); `tests/test_mali_chain.py`, `tests/test_pan_beside.py`. On the computer only so far.
+
+The Control Center is the worst of the four gestures: 42.1 pictures a second, 300 of 339 late ones for the GPU, 8.9 ms and 78 chains a picture. The
+clocks are at their highest and the GPU stands still a microsecond a chain, so what is left is the chains themselves. The kernel said
+until round 164 how their time divides (`B2L GPU PASSES`, 500 at a time); the lines of boots 157 to 164 in which the interface was drawn:
+
+| | share of the GPU's time | each |
+| --- | --- | --- |
+| geometry (vertex and tiler jobs) | 21 to 28 % | 48 to 56 us |
+| pixels of a target under half a megapixel | the rest, | 55 to 86 us |
+| pixels of the whole panel | with these | 0.7 to 0.9 ms |
+
+A pass is one of each, and the GPU has a slot for each: it does both at once, and ARM's own driver has it do so. Here one chain ran at a
+time, because Panfrost has one tiler heap for all of a process's passes: the geometry fills it from its start, the pixels read it.
+
+- `backboardd`'s passes take four parts of the heap in turn, 8 MiB each of the 32 there is memory for. Every other program keeps the whole.
+- Each chain says what it reads and writes: geometry with a texture or an image in a vertex shader, or with a compute job in the batch, waits as
+  before; so does any behind pixels that write buffers.
+- The kernel starts the next chain in order beside the running one when it is such geometry, behind such pixels, in another part of the heap. Two at
+  most, and to everybody else chains end in order: the second counts as ended when the first has. The queue, the display's precedence and the
+  picture's way onto the panel are as they were.
+- The time they share is counted once, so the GPU's figures in `B2L FRAMES` stay comparable: they should fall.
+- A chain that goes wrong with another beside it is the last to have one until the next start. A fault of the address space does not say whose it
+  is: the one that is not at fault is let end first.
+- It begins when the interrupt's chains have gone well, behind the mark of a try (`/usr/local/lib/.b2l-gpu-beside`); `b2l_gpu_beside=0` leaves it off.
+
+On the made-up GPU of the test thirty passes of 50 us and 60 us take 2.0 ms where they took 3.5. On the phone the pixels will go a little slower
+with geometry beside them; the most there is to gain is that quarter: 8.9 to some 7 ms in the Control Center, 4.8 to 3.7 in a list. To see:
+`B2L GPU BESIDE: of 5000 chains ...`, and the four gestures.
+
+### Begun late, or nothing to draw?
+
+Scrolling in Settings had 67 late pictures in boot 181, every one begun late, in 24 gestures: 2.7 a gesture, always the same. In the second after the
+finger left the longest time without a picture was under 42 ms in 23 of 24. A list that is caught stands still until the finger has moved a
+little, on an iPhone too, and that is a refresh or two without a new picture. Whether that is what they are was not to be told; now `B2L FRAMES: of those
+begun late N as a finger came to the glass and N as it left` says it (`b2l_pace_finger`), with the figure without them. If they are nearly all of
+them there is nothing to mend there, and the line can go again.
