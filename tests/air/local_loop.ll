@@ -35,7 +35,7 @@ define void @local_loop(ptr addrspace(1) "air-buffer-no-alias" %0, ptr addrspace
   ret void
 }
 
-; the same local with a pointer in it: a slot, and its computed index stays refused
+; the same local with a pointer in it: the numbers are memory, the pointer is kept beside them (round 169)
 define float @with_pointer(ptr addrspace(1) %0, i64 %1) {
   %3 = alloca %layer, align 8
   store ptr addrspace(1) %0, ptr %3, align 8

@@ -250,14 +250,20 @@ type_has_pointer(const struct air_type *t, unsigned depth)
  * comes from an argument. A slot has no place for a computed index, and the bytes
  * hold no pointer, so they can be memory like any other local's.
  *
+ * Round 169 (boot 179): and one whose pointer is put there, and may be taken out.
+ * displacementMap_v1, the bend of the glass in Photos', Health's and Settings' icons,
+ * is handed two textures, puts each into such a struct beside its pairs, and samples
+ * the arguments. The pairs are memory, the pointer is kept in a slot beside it
+ * (beside_cell), where a constant offset finds it as in any other slot.
+ *
  * True only when every use is one of those that memory answers: an address inside
- * it, a load or a store of numbers, the marks of its lifetime. Anything else
+ * it, a load or a store of numbers or of one pointer, the marks of its lifetime. Anything else
  * (handed to a function, copied whole, chosen between two) leaves it a slot, and so
  * does a local that no computed index reaches: a slot is no memory access at all.
  */
 #define AIR_MOST_ADDRESSES 128
 static bool
-local_is_numbers(const struct air_function *f, const struct air_value *local)
+local_is_memory(const struct air_function *f, const struct air_value *local)
 {
    const struct air_value *at[AIR_MOST_ADDRESSES] = { local };
    unsigned n = 1;
@@ -304,11 +310,12 @@ local_is_numbers(const struct air_function *f, const struct air_value *local)
                   return false;
                break;
             case AIR_OP_LOAD:
-               if (type_has_pointer(in->base.type, 8))
+               if (in->base.type->kind != AIR_TYPE_POINTER && type_has_pointer(in->base.type, 8))
                   return false;
                break;
             case AIR_OP_STORE:
-               if (k != 1 || type_has_pointer(in->operands[0]->type, 8))
+               if (k != 1 || (in->operands[0]->type->kind != AIR_TYPE_POINTER &&
+                              type_has_pointer(in->operands[0]->type, 8)))
                   return false;
                break;
             case AIR_OP_CALL:
@@ -484,6 +491,18 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
    return NULL;
 }
 
+
+/* S10 port (round 169): where a local in memory keeps the pointer that `p` names, in the
+ * slot beside it (local_is_memory). NULL: no pointer is there, or its place is computed. */
+static struct air_val **
+beside_cell(struct air_ctx *c, const struct air_ptr *p, const struct air_type *want)
+{
+   if (!p->offset || !nir_src_is_const(nir_src_for_ssa(p->offset)))
+      return NULL;
+   const uint64_t off = nir_src_as_uint(nir_src_for_ssa(p->offset));
+   const uint32_t at = c->slots[p->beside - 1].at;
+   return off < at ? NULL : slot_cell(c, p->beside - 1, off - at, want);
+}
 
 /* S10 port (round 122): the texture or sampler at a byte of an argument that is
  * an ARRAY of them (air_ptr.handles). The handles are the runtime's and have no
@@ -4308,7 +4327,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        * array would need an index, and an index into a tree of values is the
        * thing this deliberately does not do.
        */
-      if (count == 1 && type_has_pointer(in->aux_type, 8) && !local_is_numbers(c->fn, &in->base)) {
+      if (count == 1 && type_has_pointer(in->aux_type, 8) && !local_is_memory(c->fn, &in->base)) {
          struct air_ptr sp = {
             .class = AIR_PTR_SLOT,
             .binding = new_slot(c, in->aux_type, NULL),
@@ -4326,6 +4345,10 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          .offset = nir_imm_int(&c->b, c->scratch_size),
          .pointee = in->aux_type,
       };
+      if (count == 1 && type_has_pointer(in->aux_type, 8)) {
+         p.beside = new_slot(c, in->aux_type, NULL) + 1;
+         c->slots[p.beside - 1].at = c->scratch_size;
+      }
       c->scratch_size += size;
       air_set(c, &in->base, air_val_ptr(c, p));
       return true;
@@ -4346,6 +4369,15 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       struct air_val *p = air_get(c, in->operands[0]);
       if (!p)
          return false;
+      if (p->kind == AIR_VAL_PTR && p->ptr.beside && in->base.type->kind == AIR_TYPE_POINTER) {
+         struct air_val **cell = beside_cell(c, &p->ptr, in->base.type);
+         if (!cell || !*cell)
+            return air_error(c, cell ? "instruction: a load of a pointer that has not been written to its local"
+                                     : "instruction: a load of a pointer at a place of its local that holds none, or "
+                                       "that is computed at run time");
+         air_set(c, &in->base, *cell);
+         return true;
+      }
       unsigned slot;
       if (slot_base(c, p, &slot)) {
          struct air_val *v = slot_at_zero(c->slots[slot].val, in->base.type);
@@ -4425,6 +4457,14 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       struct air_val *sv = air_get(c, in->operands[0]);
       if (!sv)
          return false;
+      if (p->kind == AIR_VAL_PTR && p->ptr.beside && in->operands[0]->type->kind == AIR_TYPE_POINTER) {
+         struct air_val **cell = beside_cell(c, &p->ptr, in->operands[0]->type);
+         if (!cell)
+            return air_error(c, "instruction: a store of a pointer at a place of its local that holds none, or that "
+                                "is computed at run time");
+         *cell = sv;
+         return true;
+      }
       unsigned sslot;
       uint64_t soff;
       if (slot_base(c, p, &sslot) &&

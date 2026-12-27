@@ -73,6 +73,7 @@ struct air_ptr {
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
    const struct air_function *function;   /* AIR_PTR_FUNCTION */
+   unsigned beside;                  /* S10 port: a local in memory whose pointers are in slot `beside` - 1; 0: none */
 };
 
 enum air_val_kind {
@@ -281,6 +282,7 @@ struct air_ctx {
       struct air_val *val;
       const struct air_type *type;      /* what a whole load of it yields */
       const struct air_value *init;     /* a read-only global's initialiser, or NULL */
+      uint32_t at;                      /* S10 port: the byte of scratch the local begins at, whose pointers these are */
    } *slots;
    unsigned num_slots;
 

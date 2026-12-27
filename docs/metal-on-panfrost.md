@@ -2331,8 +2331,16 @@ through that.
 `clampToEdges_v1` of IconRendering keeps a texture and five pairs of numbers in one local, fills the pairs in a loop, and takes the texture
 from an argument. A local whose type has a pointer is no memory here but a set of places known while translating, so a store at a computed
 place was refused, and with it the small icons of Settings. Such a local is memory now when nobody puts a pointer in or takes one out, it is
-handed to nobody, and a computed index reaches it (`local_is_numbers()`); every other stays what it was. `tests/air/local_loop.ll`,
+handed to nobody, and a computed index reaches it (`local_is_memory()`); every other stays what it was. `tests/air/local_loop.ll`,
 `tests/test_air_reader.py`.
+
+### Round 169 (boot 179): and a pointer beside the numbers
+
+Round 167 had iOS draw its icons again, and Photos, Health, Settings, the App Store and Games came out without their glass parts: until then they
+had been the ones the processor drew, before the icon service was given the GPU. RenderBox's `displacementMap_v1`, which bends what is
+behind the glass, puts each of its two textures into such a local before it fills the numbers in a loop, and samples the arguments: a pointer put
+in, so it stayed a slot, and the computed store was refused. The numbers of such a local are memory now and its pointer is kept in a slot beside
+it (`beside_cell()`), found by a constant offset as in any other. `tests/air/local_beside.ll`, `tests/test_air_reader.py`.
 
 ### Round 163 (boot 177): the commits that answer
 
