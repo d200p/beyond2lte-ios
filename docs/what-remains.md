@@ -183,3 +183,11 @@ Now the answer is given, and a handler that comes after the commit is called, at
 said nothing where iOS reads an answer, the two priorities of a queue and the commit with a deadline). To be seen on the phone: windows
 with their contents while they close, cards whole in the switcher, and `B2L SURF CENSUS: backboardd 1179x2556` at a few surfaces, not
 dozens.
+
+## Boot 178: build 156
+
+- Windows are whole while they close, and so are the cards of the switcher. The battery's page gives its health (71 %).
+- The four empty rows of Settings all name one and the same small picture in iOS's cache, drawn empty on 20 December before any of the
+  corrections; those drawn on the 26th are whole. So an old picture is to blame after all: that file has to go.
+- The level of Measure followed a turn seconds late: the gyroscope's unit (`docs/sensors-bringup.md`, round 165).
+- With the Wi-Fi chip asleep its PCIe link was never found in L1.2 (0 of 248): the next place to look for what the phone draws in the dark.
