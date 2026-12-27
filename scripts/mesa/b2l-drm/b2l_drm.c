@@ -110,6 +110,7 @@ static struct {
 	uint64_t waits, wait_us;        /* kernel waits made, and how long they slept */
 	uint64_t aside, aside_us;       /* round 148: those of b2l_drm_wait_chain, which keep no drawing waiting */
 	bool ahead;                     /* the kernel's last answer (B2L_MALI_AHEAD), without the lock */
+	bool beside;                    /* round 170: the chains say what may run beside what */
 } drm = { .lock = PTHREAD_MUTEX_INITIALIZER, .anchor = -1 };
 
 /* One line in the kernel log, "B2L GPU UI: ..." (B2LMali log selector). */
@@ -192,6 +193,7 @@ b2l_drm_open(void)
 		drm.async = (sync_only == NULL || sync_only[0] != '1') &&
 		    IOConnectCallMethod(connection, kB2LMaliJobWait, probe_in, 2, NULL, 0, probe_out, &probe_count, NULL,
 		    NULL) == KERN_SUCCESS && probe_count == 3 && probe_out[2] != 0;
+		drm.beside = drm.async && (probe_out[2] & B2L_MALI_BESIDE) && strcmp(getprogname(), "backboardd") == 0;
 		drm.done_seq = probe_out[0];
 		drm.last_seq = probe_out[0];
 	}
@@ -772,6 +774,26 @@ chain_wait(uint64_t target, int64_t deadline)
 }
 
 bool
+b2l_drm_beside(void)
+{
+	return drm.beside;      /* settled when the device was opened */
+}
+
+unsigned
+b2l_drm_heap_part(uint64_t *from, uint64_t *bytes)
+{
+	static unsigned turn;
+
+	if (!drm.beside) {
+		return 0;
+	}
+	const unsigned part = __atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % B2L_MALI_HEAP_PARTS;
+	*bytes = B2L_MALI_BO_HEAP_RESIDENT / B2L_MALI_HEAP_PARTS;
+	*from = part * *bytes;
+	return part + 1;
+}
+
+bool
 b2l_drm_ahead(void)
 {
 	return drm.async && __atomic_load_n(&drm.ahead, __ATOMIC_RELAXED);
@@ -1278,6 +1300,9 @@ submit(struct drm_panfrost_submit *args)
 		return fail(ENOENT);
 	}
 	uint64_t in[2] = { args->jc, args->requirements & PANFROST_JD_REQ_FS ? B2L_MALI_REQ_FS : 0 };
+	if (drm.beside) {
+		in[1] |= (args->requirements >> 8) & B2L_MALI_REQ_MARKS;        /* patch_pan_beside.py */
+	}
 	/* Experiment (boot 42): the kernel cleans every GPU cache and drops the TLB first. */
 	const char *flush = getenv("B2L_DRM_FLUSH");
 	if (flush != NULL && flush[0] == '1') {

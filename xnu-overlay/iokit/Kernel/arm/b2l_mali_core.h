@@ -882,13 +882,11 @@ b2l_mali_flush_everything(const struct b2l_mali_io *io, unsigned log2_bytes)
  * now stops the job at once.
  */
 static inline void
-b2l_mali_start_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
+b2l_mali_slot_start(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
 {
 	const uint32_t js = B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE;
 	const uint32_t shader = b2l_mali_r(io, B2L_MALI_SHADER_READY);
 
-	b2l_mali_w(io, B2L_MALI_JOB_IRQ_CLEAR, 0xffffffffu);
-	b2l_mali_w(io, B2L_MALI_MMU_IRQ_CLEAR, B2L_MALI_MMU_AS0_FAULT);
 	b2l_mali_w(io, js + B2L_MALI_JS_HEAD_NEXT_LO, (uint32_t)job_va);
 	b2l_mali_w(io, js + B2L_MALI_JS_HEAD_NEXT_HI, (uint32_t)(job_va >> 32));
 	b2l_mali_w(io, js + B2L_MALI_JS_AFFINITY_NEXT_LO, shader);
@@ -898,6 +896,23 @@ b2l_mali_start_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va,
 		b2l_mali_w(io, js + B2L_MALI_JS_FLUSH_ID_NEXT, flush_id);
 	}
 	b2l_mali_w(io, js + B2L_MALI_JS_COMMAND_NEXT, B2L_MALI_JS_START);
+}
+
+/* With nothing else on the GPU: whatever was raised before is cleared. */
+static inline void
+b2l_mali_start_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
+{
+	b2l_mali_w(io, B2L_MALI_JOB_IRQ_CLEAR, 0xffffffffu);
+	b2l_mali_w(io, B2L_MALI_MMU_IRQ_CLEAR, B2L_MALI_MMU_AS0_FAULT);
+	b2l_mali_slot_start(io, slot, job_va, reduce, flush_id);
+}
+
+/* Round 170: with a job on the other slot, whose bits stay as they are: it may have ended since anybody looked. */
+static inline void
+b2l_mali_start_beside(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
+{
+	b2l_mali_w(io, B2L_MALI_JOB_IRQ_CLEAR, B2L_MALI_JOB_DONE(slot) | B2L_MALI_JOB_FAILED(slot));
+	b2l_mali_slot_start(io, slot, job_va, reduce, flush_id);
 }
 
 /* (round 144: the start and the wait apart, for b2l_mali_chain.h) */

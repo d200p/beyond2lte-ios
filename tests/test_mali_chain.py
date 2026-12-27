@@ -3,10 +3,12 @@
 """Round 144: the interrupt that ends a job chain starts the next one (b2l_mali_chain.h, b2l_mali_runner.h).
 
 The queue's thread, the handler and chainStage as they are in the kernel, on a made-up GPU: chains of random lengths, some
-that fail, fault or never end, interrupts that get lost, others that want the GPU's lock. Held to: one chain at a time and in
-order, each once, each with its own status; none after a bad one until the thread has reset the GPU; no register touched
-without the lock (the GPU's power may be off); whoever asks for the lock waits for the running chain only; and the time the GPU
-stands still with chains waiting, which is what all of this is for."""
+that fail, fault or never end, interrupts that get lost, others that want the GPU's lock. Held to: in order, each once, each
+with its own status; none after a bad one until the thread has reset the GPU; no register touched without the lock (the GPU's
+power may be off); whoever asks for the lock waits for what is on the GPU only; and the time the GPU stands still with chains
+waiting, which is what all of this is for.
+Round 170: two on the GPU only when the second is the geometry that may, right behind pixels that let it, in another part of the
+heap; a chain counts as ended when all before it have; and the time the two share is counted once."""
 from pathlib import Path
 import subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +21,7 @@ def body(start, end):
     return mali[a:mali.index(end, a)]
 
 
-stage = body("void\nB2LMali::chainStage(void *owner)", "/*\n * Round 144: chains are not handed over while iOS starts")
+stage = body("void\nB2LMali::chainStage(void *owner)", "/*\n * Round 170: geometry beside pixels (b2l_mali_chain.h), when")
 handler = body("int\nB2LMali::gpuInterrupt(void *ctx", "void\nB2LMali::ioJobWait")
 runner = body("B2LMali::queueMain(void *owner", "IOReturn\nB2LMali::jobQueue")
 submit = body("B2LMali::jobSubmit(uint64_t jc", "/* The drawing client's buffers")
@@ -32,6 +34,11 @@ assert "if (!begun) {\n\t\tcheckTemperature();" in submit and "if (!begun) {\n\t
 order = [trial.index(x) for x in ('"b2l_gpu_chain"', "boJobs < B2L_EARLY_CHAINS", "wanted && b2l_early()", "!early && self->boJobs < B2L_CHAIN_AFTER_JOBS",
                                   "!early && !b2l_try_begin(", "&gB2LChainOn, 1", "if (!early) {", "b2l_try_end(")]
 assert order == sorted(order) and mali.count("&gB2LChainOn, 1") == 1
+beside = body("static void\nbesideTrial(void)", "/*\n * Round 144: chains are not handed over while iOS starts")
+order = [beside.index(x) for x in ('"b2l_gpu_beside"', "!b2l_try_begin(B2L_BESIDE_MARK_PATH)", "&gB2LChainBeside, 1", "b2l_try_end(B2L_BESIDE_MARK_PATH)")]
+assert order == sorted(order) and mali.count("&gB2LChainBeside, 1") == 1 and trial.index("the trial is over") < trial.index("besideTrial();")
+# a chain that goes wrong with another beside it is the last to have one
+assert "status != B2L_MALI_STATUS_DONE && (record.beside || b2l_mali_chain_ahead(&gB2LChains)) &&\n\t\t    __atomic_exchange_n(&gB2LChainBeside, 0," in submit
 SRC = r'''
 #include <cassert>
 #include <cstddef>
@@ -109,62 +116,83 @@ public:
 STAGE
 HANDLER
 
-/* ---- the GPU: one chain at a time; how each ends is the script's */
+/* ---- the GPU: a slot for pixels and one for geometry; how each chain ends is the script's */
 enum { GOOD, FAILS, FAULTS, HANGS, LOST };      /* LOST: ends well and its interrupt never comes */
 #define VA(n)   (0x100000ull + 64ull * (n))
 #define MOST    4000
-static struct { int how; unsigned us; int slot; } script[MOST];
+static struct { int how; unsigned us; int slot; uint32_t marks; int pid; } script[MOST];
 static uint32_t reg[0x4000 / 4], base_words[0x4000 / 4];
-static int held, broken, running = -1, lose_irq, stopped;
-static int started, latency_us = 2, wake_us = 50;
-static uint64_t ends_at, line_since, still_ns, last_end;
+static int held, broken, running[2] = { -1, -1 }, lose_irq, stopped[2];
+static int started, latency_us = 2, wake_us = 50, pairs, spoilt[MOST];
+static uint64_t ends_at[2], line_since, still_ns, last_end;
 static B2LMali gpu;
-static uint32_t rd(void *, uint32_t o) { assert(held); return reg[o / 4]; }
+static int busy(void) { return running[0] >= 0 || running[1] >= 0; }
+static void job_event(int slot);
+static unsigned events;
+static uint32_t rd(void *, uint32_t o)
+{
+	assert(held);
+	const uint32_t v = reg[o / 4];
+	now += 150;                     /* the GPU goes on while its registers are read: a chain may end between a look and what is done of it */
+	for (int i = 0; i < 2; i++) { if (running[i] >= 0 && ends_at[i] <= now) { job_event(i); } }
+	return v;
+}
 static void wr(void *, uint32_t o, uint32_t v)
 {
 	assert(held);
 	if (o == B2L_MALI_JOB_IRQ_CLEAR) { reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] &= ~v; return; }
-	if (o == B2L_MALI_MMU_IRQ_CLEAR) { reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] &= ~v; return; }
+	if (o == B2L_MALI_MMU_IRQ_CLEAR) { assert(!busy()); reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] &= ~v; return; }
 	reg[o / 4] = v;
-	for (unsigned slot = 0; slot < 2; slot++) {
+	for (int slot = 0; slot < 2; slot++) {
 		const uint32_t js = B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE;
 		if (o == js + B2L_MALI_JS_COMMAND_NEXT && v == B2L_MALI_JS_START) {
-			/* in order, each once, alone, with nothing broken, and what the one before raised is cleared */
-			assert(running < 0 && !broken && reg[(js + B2L_MALI_JS_HEAD_NEXT_LO) / 4] == VA(started));
-			assert(script[started].slot == (int)slot && reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] == 0);
+			/* in order, each once, with nothing broken, and what the one before raised is cleared */
+			assert(running[slot] < 0 && reg[(js + B2L_MALI_JS_HEAD_NEXT_LO) / 4] == VA(started));
+			assert(script[started].slot == slot && !(reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] & (B2L_MALI_JOB_DONE(slot) | B2L_MALI_JOB_FAILED(slot))));
 			assert(reg[(js + B2L_MALI_JS_FLUSH_ID_NEXT) / 4] == (uint32_t)started + 7);
-			running = started++;
-			stopped = 0;
-			ends_at = now + script[running].us * 1000ull;
-			if (last_end != 0) { still_ns += now - last_end; }
+			if (gB2LChains.run == gB2LChains.ended + 1) {   /* nothing else is there */
+				assert(!broken && running[!slot] < 0 && reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] == 0 && reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] == 0);
+				if (last_end != 0) { still_ns += now - last_end; }
+			} else {                /* beside the pixels right before it, and only where it may */
+				const auto &pixels = script[started - 1], &mine = script[started];
+				assert(gB2LChainBeside && slot == B2L_MALI_SLOT_TILER && pixels.slot == B2L_MALI_SLOT_FRAGMENT);
+				assert(running[!slot] == started - 1 || running[!slot] < 0);    /* (they may have ended this moment) */
+				assert((mine.marks & B2L_MALI_REQ_BESIDE) && !(pixels.marks & B2L_MALI_REQ_ALONE));
+				assert(pixels.pid != mine.pid || ((pixels.marks ^ mine.marks) & B2L_MALI_REQ_HEAPS));
+				pairs++;
+			}
+			running[slot] = started++;
+			stopped[slot] = 0;
+			ends_at[slot] = now + script[running[slot]].us * 1000ull;
 		}
-		if (o == js + B2L_MALI_JS_COMMAND && v == B2L_MALI_JS_HARD_STOP && running >= 0) {
-			assert(running == (int)gB2LChains.run - 1);
-			stopped = 1;
-			ends_at = now + 5000;
+		if (o == js + B2L_MALI_JS_COMMAND && v == B2L_MALI_JS_HARD_STOP && running[slot] >= 0) {
+			stopped[slot] = 1;
+			ends_at[slot] = now + 5000;
 		}
 	}
 }
-static void job_event(void)
+static void job_event(int slot)
 {
-	const int slot = script[running].slot, how = script[running].how;
-	if (stopped || how == FAILS) {
+	const int n = running[slot], how = script[n].how;
+	events++;
+	if (stopped[slot] || how == FAILS) {
 		reg[(B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE + B2L_MALI_JS_STATUS) / 4] = 0x40 + slot;
 		reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] |= B2L_MALI_JOB_FAILED(slot);
+		spoilt[n] = how == GOOD || how == LOST;         /* stopped for the other one's fault */
 		broken = 1;
 	} else if (how == FAULTS || how == HANGS) {
 		if (how == FAULTS) {
 			reg[(B2L_MALI_AS0 + B2L_MALI_AS_FAULTSTATUS) / 4] = 0xc1;
 			reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] |= 1;
 		}
-		ends_at = ~0ull;                /* it stays on the GPU until it is stopped */
+		ends_at[slot] = ~0ull;          /* it stays on the GPU until it is stopped */
 		return;
 	} else {
 		reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] |= B2L_MALI_JOB_DONE(slot);
 		lose_irq = how == LOST;
 	}
 	last_end = now;
-	running = -1;
+	running[slot] = -1;
 }
 static int line(void)
 {
@@ -182,20 +210,22 @@ static void advance(uint64_t by)
 	inside = 1;
 	for (;;) {
 		uint64_t next = to;
-		if (running >= 0 && ends_at < next) { next = ends_at; }
+		for (int i = 0; i < 2; i++) { if (running[i] >= 0 && ends_at[i] < next) { next = ends_at[i]; } }
 		if (line() && !off_depth && line_since + latency_us * 1000ull < next) { next = line_since + latency_us * 1000ull; }
 		if (asks_at != 0 && !off_depth && asks_at < next) { next = asks_at; }
 		if (next > now) { now = next; }
-		if (running >= 0 && ends_at <= now) { job_event(); line_since = now; continue; }
+		const int over = running[0] >= 0 && ends_at[0] <= now ? 0 : running[1] >= 0 && ends_at[1] <= now ? 1 : -1;
+		if (over >= 0) { const int up = line(); job_event(over); line_since = up ? line_since : now; continue; }
 		if (line() && !off_depth && line_since + latency_us * 1000ull <= now) {
 			base_words[B2L_MALI_JOB_IRQ_MASK / 4] = 1;
+			const unsigned before = events;
 			B2LMali::gpuInterrupt(&gpu, 320);
 			if (base_words[B2L_MALI_JOB_IRQ_MASK / 4] == 0) {
 				reg[B2L_MALI_JOB_IRQ_MASK / 4] = reg[B2L_MALI_MMU_IRQ_MASK / 4] = 0;
 			}
 			/* Boot 156: a level nobody takes down comes again at once, and if the queue's thread sits on the processor
 			 * that takes it, that thread never runs again; after a thousand the line was turned off for good. */
-			assert(!line());
+			assert(!line() || events != before);
 			line_since = now;
 			continue;
 		}
@@ -237,15 +267,17 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 	uint64_t due = now;
 	bool kept = false;
 	int put = 0;
-	started = 0; still_ns = last_end = 0; *followed = 0; running = -1; gpu.queueHead = gpu.queueTail = 0;
+	uint64_t spent = 0;
+	started = 0; still_ns = last_end = 0; *followed = 0; running[0] = running[1] = -1; gpu.queueHead = gpu.queueTail = 0;
+	pairs = 0; memset(spoilt, 0, sizeof(spoilt));
 	gpu.first = { 1, 0, 0 };                /* all of them the display's */
 	memset(&gB2LChains, 0, sizeof(gB2LChains));
 	gB2LStillNS = gB2LStillMaxNS = 0; gB2LChainEndNS = now;
 	for (int i = 0; i < n; i++) {
 		for (;;) {
 			while (put < n && put - i < B2L_JOB_QUEUE - 1 && now >= due) {
-				gpu.jobs->ring[gpu.queueTail++ % B2L_JOB_QUEUE] = { VA(put), script[put].slot == B2L_MALI_SLOT_FRAGMENT ? 1ull : 0ull,
-				    (uint64_t)put, 1, (uint32_t)put + 7, now };
+				gpu.jobs->ring[gpu.queueTail++ % B2L_JOB_QUEUE] = { VA(put), script[put].marks |
+				    (script[put].slot == B2L_MALI_SLOT_FRAGMENT ? 1ull : 0ull), (uint64_t)put, script[put].pid, (uint32_t)put + 7, now };
 				put++;
 				due += gap_us * 1000ull;
 			}
@@ -256,7 +288,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 		const B2LMali::queuedJob job = gpu.jobs->ring[gpu.queueHead++ % B2L_JOB_QUEUE];
 		b2l_first_took(&gpu.first, &job);
 		if (!kept) {
-			assert(!held && running < 0);
+			assert(!held && !busy());
 			if (gpu.presentDue != 0 && job.seq > gpu.presentDue) { gpu.presentDue = 0; }  /* the picture is there */
 			if (asked) {            /* the other thread's turn: the GPU is its own, and nothing began since it asked */
 				assert(started == started_when_asked && gB2LChains.run == gB2LChains.ended);
@@ -270,27 +302,35 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 		gB2LChainGroup++;
 		assert(held && job.jc == VA(i) && !b2l_first_holds(&gpu.first, gpu.presentDue, &job));
 		struct b2l_mali_chain_job record;
-		const uint32_t status = b2l_chain_run(&gpu.io, script[i].slot, job.jc, 1, job.flush, 50000, chain ? B2LMali::chainStage :
-		    [](void *) {}, &gpu, &record);
-		assert(status == expected(i) && record.va == VA(i) && record.ended >= record.began);
+		const uint32_t status = b2l_chain_run(&gpu.io, script[i].slot, job.jc, 1, job.flush, b2l_chain_marks(job.requirements), job.pid,
+		    120000, chain ? B2LMali::chainStage : [](void *) {}, &gpu, &record);
+		assert(record.va == VA(i) && record.ended >= record.began && record.from >= record.began && record.pid == job.pid);
+		/* it is over, and so are all before it; one that was stopped with the other's fault says so and not that it is done */
+		assert(started > i && !(running[0] >= 0 && running[0] <= i) && !(running[1] >= 0 && running[1] <= i));
+		assert(spoilt[i] ? status != 1 : script[i].how == GOOD || script[i].how == LOST ? status == 1 : status != 1);
+		assert(spoilt[i] || status == expected(i) || record.beside || started > i + 1);
+		spent += record.spent;
 		if (status == 1) {
 			assert(record.ended - record.began >= script[i].us * 1000ull);
-			if (script[i].how == GOOD && chain && gB2LGpuIrq.live && !line_off) { assert(record.ended - record.began < script[i].us * 1000ull + 110000); }
+			/* seen at once, when no interrupt was lost here or right beside it */
+			if (script[i].how == GOOD && (i == 0 || script[i - 1].how == GOOD) && (i + 1 == n || script[i + 1].how == GOOD) && chain &&
+			    gB2LGpuIrq.live && !line_off) { assert(record.ended - record.began < script[i].us * 1000ull + 110000); }
 		} else {                        /* the thread's reset; nothing began in between */
-			assert(running < 0 && started == i + 1 && !b2l_mali_chain_ahead(&gB2LChains));
+			assert(!busy() && started <= i + 2 && gB2LChains.run == (uint64_t)started && gB2LChains.staged == gB2LChains.run);
+			if (started == i + 1) { assert(!b2l_mali_chain_ahead(&gB2LChains)); }
 			broken = 0;
 			reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] = reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] = 0;
 		}
 		*followed += record.followed;
-		b2l_chain_still(job.queuedNS, record.began, record.ended);
+		b2l_chain_still(job.queuedNS, record.from, record.from + record.spent);
 		advance(20000);                 /* the line of figures, whoever waits is told */
 		kept = b2l_mali_chain_ahead(&gB2LChains) != 0;
 		if (!kept) {
-			assert(running < 0 && gB2LGpuIrqArmed == 0 && reg[B2L_MALI_JOB_IRQ_MASK / 4] == 0);
+			assert(!busy() && gB2LGpuIrqArmed == 0 && reg[B2L_MALI_JOB_IRQ_MASK / 4] == 0);
 			held = 0;
 		}
 	}
-	assert(started == n && !kept && !held);
+	assert(started == n && !kept && !held && spent <= now - begin);         /* no time is counted twice */
 	return now - begin;
 }
 static void fresh(void)
@@ -310,7 +350,7 @@ int main(void)
 	now = 1000000000ull;
 
 	/* boot 150's app switch: sixty chains of 58 us each, all queued. Without the change each costs the thread's wake-up too. */
-	for (int i = 0; i < 60; i++) { script[i] = { GOOD, 58, i % 2 ? 0 : 1 }; }
+	for (int i = 0; i < 60; i++) { script[i] = { GOOD, 58, i % 2 ? 0 : 1, 0, 1 }; }
 	fresh();
 	const uint64_t before = run(60, 0, 0, &followed);
 	const uint64_t before_still = still_ns;
@@ -342,7 +382,7 @@ int main(void)
 	assert(!gB2LGpuIrq.live && gB2LIrqMissed >= 16 && gB2LIrqRanOut < 60);
 
 	/* boot 156: the line turned off at the GIC. The ends are looked for, and after the pause it is on again and in use */
-	for (int i = 0; i < 60; i++) { script[i] = { GOOD, 58, i % 2 ? 0 : 1 }; }
+	for (int i = 0; i < 60; i++) { script[i] = { GOOD, 58, i % 2 ? 0 : 1, 0, 1 }; }
 	fresh();
 	line_off = 1;
 	run(60, 0, 1, &followed);
@@ -351,15 +391,58 @@ int main(void)
 	run(60, 0, 1, &followed);
 	assert(gB2LGpuIrq.live && !line_off && strstr(said, "the jobs' line was turned off and is on again") && followed >= 58);
 
+	/* round 170: thirty passes of 50 us of geometry and 60 of pixels, as a picture of the Control Center has them. In turns 3.3 ms;
+	 * beside each other the geometry of all but the first costs nothing. The marks alone change nothing: it has to be on. */
+	const auto passes = [](uint32_t geometry, uint32_t pixels, unsigned parts) {
+		for (int i = 0; i < 60; i++) {
+			const uint32_t heap = B2L_MALI_REQ_HEAP(1 + (i / 2) % parts);
+			script[i] = { GOOD, i % 2 ? 60u : 50u, i % 2 ? 0 : 1, heap | (i % 2 ? pixels : geometry), 1 };
+		}
+		fresh();
+	};
+	passes(B2L_MALI_REQ_BESIDE, 0, 4);
+	const uint64_t turns = run(60, 0, 1, &followed);
+	assert(pairs == 0 && gB2LBesideRuns == 0);
+	gB2LChainBeside = 1;
+	passes(B2L_MALI_REQ_BESIDE, 0, 4);
+	const uint64_t both = run(60, 0, 1, &followed);
+	printf("thirty passes: %llu us in turns, %llu with the geometry beside (%d, %llu us shared)\n", (unsigned long long)turns / 1000,
+	    (unsigned long long)both / 1000, pairs, (unsigned long long)gB2LBesideNS / 1000);
+	assert(pairs == 29 && gB2LBesideRuns == 29 && gB2LBesideNS >= 29ull * 50000 && gB2LBesideNS < 29ull * 54000 && followed == 59);
+	assert(turns - both > 29ull * 45000);
+	/* nor where it may not: geometry that reads what is drawn, pixels that write buffers, one part of the heap for all */
+	passes(0, 0, 4);
+	run(60, 0, 1, &followed);
+	assert(pairs == 0);
+	passes(B2L_MALI_REQ_BESIDE, B2L_MALI_REQ_ALONE, 4);
+	run(60, 0, 1, &followed);
+	assert(pairs == 0);
+	passes(B2L_MALI_REQ_BESIDE, 0, 1);
+	run(60, 0, 1, &followed);
+	assert(pairs == 0);
+	/* geometry that takes longer than the pixels it began beside: the rest of it is its own time */
+	passes(B2L_MALI_REQ_BESIDE, 0, 2);
+	for (int i = 0; i < 60; i += 2) { script[i].us = 200; }
+	run(60, 0, 1, &followed);
+	assert(pairs == 29 && gB2LBesideNS > 0);
+	/* the picture that ends with chain 30 goes onto the panel first: the next one's geometry does not begin either */
+	passes(B2L_MALI_REQ_BESIDE, 0, 4);
+	gpu.presentDue = 29;
+	run(60, 0, 1, &followed);
+	assert(pairs == 28 && gpu.presentDue == 0);
+
 	/* everything at once, many times over */
-	unsigned long asks = 0, bad = 0;
-	for (unsigned seed = 1; seed <= 300; seed++) {
+	unsigned long asks = 0, bad = 0, two = 0, victims = 0;
+	for (unsigned seed = 1; seed <= 900; seed++) {
 		srand(seed);
+		gB2LChainBeside = seed % 3 != 0;
 		const int n = 50 + rand() % 300, trouble = seed % 3 ? 40 : 1000000;
 		for (int i = 0; i < n; i++) {
 			const int r = rand() % trouble;
 			script[i] = { r == 0 ? FAILS : r == 1 ? FAULTS : r == 2 ? HANGS : r == 3 || r == 4 ? LOST : GOOD,
-			    5u + (unsigned)rand() % (rand() % 8 ? 200u : 3000u), rand() % 2 };
+			    rand() % 300 == 0 ? 80000u : rand() % 20 == 0 ? 0u : 5u + (unsigned)rand() % (rand() % 8 ? 200u : 3000u), seed % 4 ? !(i % 2) : rand() % 2,
+			    B2L_MALI_REQ_HEAP(rand() % 12 ? 1 + (i / 2) % 4 : rand() % 8), 1 + (rand() % 10 == 0) };
+			script[i].marks |= script[i].slot ? (rand() % 5 ? B2L_MALI_REQ_BESIDE : 0) : (rand() % 8 ? 0 : B2L_MALI_REQ_ALONE);
 			bad += r < 3;
 		}
 		latency_us = 1 + rand() % 5; wake_us = rand() % 120;
@@ -369,11 +452,14 @@ int main(void)
 		asks += asks_at == 0;
 		asks_at = 0;
 		if (asked) { b2l_chain_got(); asked = 0; }
-		assert(gB2LChainWanted == 0 && followed > 0);
+		two += (unsigned)pairs;
+		for (int i = 0; i < n; i++) { victims += (unsigned)spoilt[i]; }
+		assert(gB2LChainWanted == 0 && followed > 0 && (gB2LChainBeside || pairs == 0));
 	}
-	assert(asks > 200 && bad > 500);
+	printf("900 rounds: %lu asked for the lock, %lu chains ended badly, %lu ran beside another, %lu went with the other's fault\n", asks,
+	    bad, two, victims);
+	assert(asks > 600 && bad > 1500 && two > 10000 && victims > 0 && victims * 200 < bad);
 	assert(gB2LGpuIrq.live);
-	printf("300 rounds: %lu asked for the lock, %lu chains ended badly: ok\n", asks, bad);
 	return 0;
 }
 '''

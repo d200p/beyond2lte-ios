@@ -151,6 +151,7 @@ python3 tests/test_metal_handlers.py
 python3 tests/test_texture_swizzle.py
 python3 tests/test_pan_push_ubo.py
 python3 tests/test_pan_sampler_count.py
+python3 tests/test_pan_beside.py
 python3 tests/test_speaker_sound.py
 python3 tests/test_audio_two_speakers.py
 python3 tests/test_amp_plan.py

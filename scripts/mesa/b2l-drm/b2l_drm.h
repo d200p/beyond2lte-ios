@@ -49,6 +49,13 @@ uint64_t b2l_drm_chains(void);
 bool b2l_drm_ahead(void);
 uint64_t b2l_drm_last_chain(void);
 void b2l_drm_wait_chain(uint64_t seq);
+/*
+ * Round 170 (patch_pan_beside.py): does this process say of its chains what may run beside what? Only backboardd, whose
+ * passes are few triangles and many, and only when the kernel knows the marks. b2l_drm_heap_part gives a pass's geometry the next
+ * part of the tiler heap, 1 to B2L_MALI_HEAP_PARTS, and where in the heap it is; 0, and nothing else touched: the whole heap.
+ */
+bool b2l_drm_beside(void);
+unsigned b2l_drm_heap_part(uint64_t *from, uint64_t *bytes);
 
 #ifdef __cplusplus
 }

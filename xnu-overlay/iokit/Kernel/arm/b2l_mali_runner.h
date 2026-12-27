@@ -23,6 +23,18 @@ static uint32_t gB2LChainWanted;                /* threads that wait for runtime
 /* since the last log line: chains the interrupt started, those taken back; how long a chain that waited saw the GPU idle */
 static uint64_t gB2LChainFollowed, gB2LChainFollowedEver, gB2LChainBack, gB2LStillNS, gB2LStillMaxNS;
 static uint64_t gB2LChainEndNS;                 /* when the GPU ended the last chain, or a present */
+/* Round 170: geometry beside pixels: allowed (B2LMali::chainTrial); since the last log line how often, and the time saved */
+static uint32_t gB2LChainBeside;
+static uint64_t gB2LBesideRuns, gB2LBesideNS, gB2LBesideEver;
+#define B2L_CHAIN_FAULT_NS      50000000ull     /* a fault that stands with two chains on the GPU */
+#define B2L_CHAIN_SECOND_US     50000u          /* for the second to end when the first has gone wrong */
+
+/* What a queued chain says of itself; nothing while geometry stays behind the pixels before it. */
+static uint32_t
+b2l_chain_marks(uint64_t requirements)
+{
+	return __atomic_load_n(&gB2LChainBeside, __ATOMIC_ACQUIRE) != 0 ? (uint32_t)requirements & B2L_MALI_REQ_MARKS : 0;
+}
 
 static uint64_t
 b2l_chain_now(void)
@@ -37,7 +49,8 @@ static void
 b2l_chain_arm(const struct b2l_mali_io *io)
 {
 	__atomic_store_n(&gB2LGpuIrqArmed, B2L_GPU_ARMED_CHAINS, __ATOMIC_RELEASE);
-	b2l_mali_w(io, B2L_MALI_MMU_IRQ_MASK, B2L_MALI_MMU_AS0_FAULT);
+	/* (a fault that waits for one of two chains to end keeps its line up: not asked for again) */
+	b2l_mali_w(io, B2L_MALI_MMU_IRQ_MASK, gB2LChains.fault_at != 0 ? 0 : B2L_MALI_MMU_AS0_FAULT);
 	b2l_mali_w(io, B2L_MALI_JOB_IRQ_MASK, b2l_mali_chain_bits(&gB2LChains));
 }
 
@@ -189,14 +202,19 @@ b2l_chain_sleep(const struct b2l_mali_io *io, uint64_t n)
  * GPU's own times for it. `more` hands over the chains that wait behind it.
  */
 static uint32_t
-b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int reduce, uint32_t flush_id, uint32_t timeout_us,
-    void (*more)(void *), void *ctx, struct b2l_mali_chain_job *record)
+b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int reduce, uint32_t flush_id, uint32_t marks, int pid,
+    uint32_t timeout_us, void (*more)(void *), void *ctx, struct b2l_mali_chain_job *record)
 {
-	uint32_t status = B2L_MALI_STATUS_DONE;
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
-	const uint64_t n = b2l_mali_chain_take(&gB2LChains, io, slot, va, reduce, flush_id, b2l_chain_now());
+	gB2LChains.fault_ns = B2L_CHAIN_FAULT_NS;
+	const uint64_t n = b2l_mali_chain_take(&gB2LChains, io, slot, va, reduce, flush_id, marks, pid, b2l_chain_now());
+	*record = *b2l_mali_chain_at(&gB2LChains, n);
+	const bool known = gB2LChains.ended >= n && record->status != B2L_MALI_STATUS_DONE;
 	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
 
+	if (known) {
+		return record->status;  /* it went wrong with the one before it: nothing is started until the caller has seen to it */
+	}
 	more(ctx);
 	const uint64_t from = io->now_us(io->ctx);
 	for (;;) {
@@ -213,8 +231,13 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 			gB2LChainBack += gB2LChains.staged - gB2LChains.run;
 			b2l_mali_chain_withdraw(&gB2LChains);
 			b2l_chain_disarm(io);
+			struct b2l_mali_chain_job *mine = b2l_mali_chain_at(&gB2LChains, n), *second = b2l_mali_chain_second(&gB2LChains);
+			gB2LChains.seen_to = 1;
 			IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
-			status = b2l_mali_finish_job(io, slot, 0);      /* why, and the hard stop */
+			mine->status = b2l_mali_finish_job(io, slot, 0);        /* why, and the hard stop */
+			if (second != NULL) {
+				second->status = b2l_mali_finish_job(io, second->slot, B2L_CHAIN_SECOND_US);
+			}
 			s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
 			b2l_mali_chain_over(&gB2LChains, b2l_chain_now());
 			break;
@@ -224,7 +247,11 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 	}
 	*record = *b2l_mali_chain_at(&gB2LChains, n);
 	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
-	return status;
+	if (record->beside) {
+		gB2LBesideRuns++;
+		gB2LBesideNS += record->ended - record->began - record->spent;
+	}
+	return record->status;
 }
 
 /* Somebody waits for runtimeLock: the thread lets go of it after the chain that runs, as it always did. */

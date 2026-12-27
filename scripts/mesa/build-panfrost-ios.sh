@@ -102,6 +102,9 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_push_ubo.py" "$src/src/gallium/dri
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_sampler_count.py" "$src/src/panfrost/lib/pan_shader.c"
 # Tiler jobs wait for every earlier job (B2L_NO_TILER_BARRIER=1 undoes it): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_jm_barrier.py" "$src/src/gallium/drivers/panfrost/pan_jm.c"
+# A pass's geometry may be drawn beside the pixels of the pass before it (round 170): see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_pan_beside.py" \
+  "$src/src/gallium/drivers/panfrost/pan_jm.c" "$src/src/gallium/drivers/panfrost/pan_job.h"
 # A refused IOSurface import returns NULL instead of crashing (boot 58): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_bo_import.py" "$src/src/gallium/drivers/panfrost/pan_bo.c"
 # A refused staging texture fails the map instead of crashing (boot 91): see the script.
@@ -139,9 +142,10 @@ sum_of() { while IFS= read -r f; do shasum -a 1 "$f"; done | shasum -a 1 | cut -
 layer_id=$(cd "$repo" && find scripts/mesa -type f ! -name '*.pyc' | LC_ALL=C sort | sum_of)
 # patch_bi_unhandled.py is left out: it changes nothing for a NIR the compiler has all the code for, and the others
 # (a load_constant) no longer reach it, so what the phone has compiled stays good. So are patch_bi_ra.py, whose code is
-# Mesa's to the bit (b2l-pass-check registers, below, stops the build if it is not), and patch_bi_steps.py, a clock.
+# Mesa's to the bit (b2l-pass-check registers, below, stops the build if it is not), patch_bi_steps.py, a clock, and
+# patch_pan_beside.py, which is about how chains are handed over.
 patches_id=$(cd "$repo" && find scripts/mesa/b2l-drm -type f -name 'patch_*.py' ! -name patch_bi_unhandled.py \
-  ! -name patch_bi_ra.py ! -name patch_bi_steps.py | LC_ALL=C sort | sum_of)
+  ! -name patch_bi_ra.py ! -name patch_bi_steps.py ! -name patch_pan_beside.py | LC_ALL=C sort | sum_of)
 cache_id=$(printf '%s\n' "$(basename "$src")" "${args[@]}" "$patches_id" | shasum -a 1 | cut -c1-40)
 echo "disk shader cache id: $cache_id, layer $layer_id" | tee "$build/cache-id.txt"
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_disk_cache.py" "$src/src/gallium/drivers/panfrost/pan_disk_cache.c" \

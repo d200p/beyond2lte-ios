@@ -28,10 +28,11 @@ enum {
 	/* Boot 97, when the kernel queues chains (b2l_gpu_async): */
 	kB2LMaliJobQueue      = 11,     /* in: job chain VA, B2L_MALI_REQ_*; out: sequence number */
 	kB2LMaliJobWait       = 12,     /* in: sequence number, timeout in us (0: just ask);
-	                                 * out: last done, its status if known, B2L_MALI_QUEUES and _AHEAD */
+	                                 * out: last done, its status if known, B2L_MALI_QUEUES, _AHEAD, _BESIDE */
 };
 #define B2L_MALI_QUEUES         1u      /* the kernel queues chains */
 #define B2L_MALI_AHEAD          2u      /* round 148 (b2l_ahead.h): this process need not wait for its pictures */
+#define B2L_MALI_BESIDE         4u      /* round 170: the marks of B2L_MALI_REQ_MARKS are known */
 
 #define B2L_MALI_CLIENT_DRAW    0u      /* IOServiceOpen types */
 #define B2L_MALI_CLIENT_BO      1u
@@ -53,6 +54,16 @@ enum {
 /* S10 port, experiment: clean and invalidate every GPU cache and drop the
  * whole TLB before the chain (libdrm sets it when B2L_DRM_FLUSH is set). */
 #define B2L_MALI_REQ_FLUSH      2u
+/* Round 170 (b2l_mali_chain.h): what lets a pass's geometry run beside the pixels of the pass before it. Known to the kernel when
+ * a wait answers B2L_MALI_BESIDE. The heap: 0 the whole of it, 1 to 4 a part of its own, B2L_MALI_REQ_HEAP_NONE none is used. */
+#define B2L_MALI_REQ_BESIDE     4u      /* geometry that reads nothing the GPU draws or computes */
+#define B2L_MALI_REQ_ALONE      8u      /* pixels that also write buffers: nothing beside them */
+#define B2L_MALI_REQ_HEAP(n)    ((uint32_t)(n) << 4)
+#define B2L_MALI_REQ_HEAPS      B2L_MALI_REQ_HEAP(7)
+#define B2L_MALI_REQ_HEAP_NONE  7u
+#define B2L_MALI_REQ_MARKS      (B2L_MALI_REQ_BESIDE | B2L_MALI_REQ_ALONE | B2L_MALI_REQ_HEAPS)
+#define B2L_MALI_REQ_KNOWN      (B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH | B2L_MALI_REQ_MARKS)
+#define B2L_MALI_HEAP_PARTS     4u      /* of B2L_MALI_BO_HEAP_RESIDENT, the memory a heap has */
 
 #define B2L_MALI_BUFFER_CODE    1u      /* executable by the GPU */
 #define B2L_MALI_MAX_LOG        256

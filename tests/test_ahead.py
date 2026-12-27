@@ -319,14 +319,14 @@ static void waits()
 	/* what the client is told: who may go on without the GPU */
 	self_pid = SERVER;
 	gpu.jobWait(0, 0, out, self_pid);
-	assert(out[0] == 0 && out[2] == (B2L_MALI_QUEUES | B2L_MALI_AHEAD));
+	assert(out[0] == 0 && out[2] == (B2L_MALI_QUEUES | B2L_MALI_BESIDE | B2L_MALI_AHEAD));
 	self_pid = OTHER;
 	gpu.jobWait(0, 0, out, self_pid);
-	assert(out[2] == B2L_MALI_QUEUES);
+	assert(out[2] == (B2L_MALI_QUEUES | B2L_MALI_BESIDE));
 	self_pid = SERVER;
 	ahead_on = false;
 	gpu.jobWait(0, 0, out, self_pid);
-	assert(out[2] == B2L_MALI_QUEUES && blocks == 0);
+	assert(out[2] == (B2L_MALI_QUEUES | B2L_MALI_BESIDE) && blocks == 0);
 	ahead_on = true;
 	/* an object may go once the last chain that may use it is done; a client that closes waits for all */
 	chains_end = true;

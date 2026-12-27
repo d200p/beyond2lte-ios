@@ -341,7 +341,7 @@ IOReturn B2LMali::jobSubmit(uint64_t jc, uint64_t, uint64_t *out)
 	const uint64_t n = (jc - VA(0)) / 64;
 	struct b2l_mali_chain_job record;
 	assert(held == 1 && jobPid == chain[n].pid && gB2LJobFlush == 0);
-	out[0] = b2l_chain_run(&io, B2L_MALI_SLOT_TILER, jc, 1, gB2LJobFlush, 50000, chainStage, this, &record);
+	out[0] = b2l_chain_run(&io, B2L_MALI_SLOT_TILER, jc, 1, gB2LJobFlush, 0, jobPid, 50000, chainStage, this, &record);
 	assert(out[0] == 1 && record.va == jc && chain[n].ended != 0);
 	advance(20000);
 	if (now >= ends) { server.chains = 0; others_n = 0; }

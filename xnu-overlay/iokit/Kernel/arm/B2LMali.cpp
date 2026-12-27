@@ -3201,7 +3201,7 @@ job:
 IOReturn
 B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 {
-	if (jc == 0 || (requirements & ~(uint64_t)(B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH))) {
+	if (jc == 0 || (requirements & ~(uint64_t)B2L_MALI_REQ_KNOWN)) {
 		return kIOReturnBadArgument;
 	}
 	__asm__ volatile("dsb sy" ::: "memory");        /* the client's write-combined stores */
@@ -3238,10 +3238,16 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	uint32_t status;
 	if (chained) {
 		struct b2l_mali_chain_job record;
-		status = b2l_chain_run(&io, slot, jc, reduce ? 1 : 0, gB2LJobFlush, B2L_RT_JOB_TIMEOUT_US, chainStage, this, &record);
-		begin = record.began;
-		ran = record.ended - record.began;      /* the GPU's own time: without the thread's wake-up */
+		status = b2l_chain_run(&io, slot, jc, reduce ? 1 : 0, gB2LJobFlush, b2l_chain_marks(requirements), jobPid,
+		    B2L_RT_JOB_TIMEOUT_US, chainStage, this, &record);
+		begin = record.from;
+		ran = record.spent;                     /* the GPU's own time: without the thread's wake-up, nor what it shared */
 		gB2LChainFollowed += record.followed;
+		if (status != B2L_MALI_STATUS_DONE && (record.beside || b2l_mali_chain_ahead(&gB2LChains)) &&
+		    __atomic_exchange_n(&gB2LChainBeside, 0, __ATOMIC_RELEASE) != 0) {
+			b2l_diag_record("B2L GPU BESIDE: OFF until the next start: a chain went wrong (0x%x) with another beside it\n",
+			    status);
+		}
 	} else {
 		status = b2l_mali_run_job_from(&io, slot, jc, B2L_RT_JOB_TIMEOUT_US, reduce ? 1 : 0, gB2LJobFlush);
 		ran = nowNS() - begin;
@@ -3282,6 +3288,12 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 		b2l_diag_record("B2L GPU CHAINS: %llu of 5000 chains started by the interrupt of the one before (%s); with a chain"
 		    " waiting the GPU stood still %llu us in all, %llu at most; %llu handed over and taken back\n", gB2LChainFollowed,
 		    gB2LChainOn ? "on" : "off", gB2LStillNS / 1000, gB2LStillMaxNS / 1000, gB2LChainBack);
+		if (gB2LBesideRuns != 0) {
+			b2l_diag_record("B2L GPU BESIDE: of 5000 chains %llu were a pass's geometry drawn beside the pixels of the pass before:"
+			    " %llu ms of the GPU's time saved\n", gB2LBesideRuns, gB2LBesideNS / 1000000);
+			gB2LBesideEver += gB2LBesideRuns;
+			gB2LBesideRuns = gB2LBesideNS = 0;
+		}
 		gB2LChainFollowedEver += gB2LChainFollowed;
 		gB2LChainFollowed = gB2LChainBack = gB2LStillNS = gB2LStillMaxNS = 0;
 		gB2LIrqWoken = gB2LIrqLagNS = gB2LIrqLagMaxNS = gB2LIrqRanOut = gB2LIrqMissed = 0;
@@ -3420,10 +3432,43 @@ B2LMali::chainStage(void *owner)
 	    gB2LChainOrder == order) {
 		for (unsigned i = 0; i < found; i++) {
 			(void)b2l_mali_chain_stage(&gB2LChains, (next[i].requirements & B2L_MALI_REQ_FS) ? B2L_MALI_SLOT_FRAGMENT :
-			    B2L_MALI_SLOT_TILER, next[i].jc, gB2LFlushReduce != 0, next[i].flush);
+			    B2L_MALI_SLOT_TILER, next[i].jc, gB2LFlushReduce != 0, next[i].flush, b2l_chain_marks(next[i].requirements),
+			    next[i].pid);
 		}
 	}
 	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
+}
+
+/*
+ * Round 170: geometry beside pixels (b2l_mali_chain.h), when the chains above have gone well: behind a mark of its own, taken away
+ * after so many of them. b2l_gpu_beside=0: never. Off by itself as soon as a chain goes wrong with another beside it.
+ */
+#define B2L_BESIDE_MARK_PATH    "/usr/local/lib/.b2l-gpu-beside"
+#define B2L_BESIDE_TRIAL        5000u
+
+static void
+besideTrial(void)
+{
+	int wanted = 1;
+
+	PE_parse_boot_argn("b2l_gpu_beside", &wanted, sizeof(wanted));
+	if (!wanted) {
+		b2l_diag_record("B2L GPU BESIDE: off (b2l_gpu_beside=0): one chain at a time\n");
+		return;
+	}
+	if (!b2l_try_begin(B2L_BESIDE_MARK_PATH)) {
+		b2l_diag_record("B2L GPU BESIDE: off: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_BESIDE_MARK_PATH);
+		return;
+	}
+	b2l_diag_record("B2L GPU BESIDE: from now on a pass's geometry may be drawn beside the pixels of the pass before\n");
+	__atomic_store_n(&gB2LChainBeside, 1, __ATOMIC_RELEASE);
+	for (unsigned tries = 0; gB2LBesideEver < B2L_BESIDE_TRIAL && __atomic_load_n(&gB2LChainBeside, __ATOMIC_ACQUIRE) != 0 && tries < 600;
+	    tries++) {
+		IOSleep(1000);
+	}
+	b2l_try_end(B2L_BESIDE_MARK_PATH);
+	b2l_diag_record("B2L GPU BESIDE: the trial is over after %llu: %s\n", gB2LBesideEver,
+	    __atomic_load_n(&gB2LChainBeside, __ATOMIC_ACQUIRE) != 0 ? "it stays" : "off");
 }
 
 /*
@@ -3462,6 +3507,7 @@ B2LMali::chainTrial(void *owner, wait_result_t result __unused)
 			b2l_try_end(B2L_CHAIN_MARK_PATH);
 		}
 		b2l_diag_record("B2L GPU CHAINS: the trial is over, %llu started by the interrupt\n", gB2LChainFollowedEver);
+		besideTrial();
 	}
 	self->release();
 	thread_terminate(current_thread());
@@ -3681,7 +3727,7 @@ B2LMali::firstPlace(const queuedJob *job)
 IOReturn
 B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 {
-	if (jc == 0 || (requirements & ~(uint64_t)(B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH))) {
+	if (jc == 0 || (requirements & ~(uint64_t)B2L_MALI_REQ_KNOWN)) {
 		return kIOReturnBadArgument;
 	}
 	__asm__ volatile("dsb sy" ::: "memory");        /* the client's write-combined stores, from its own CPU */
@@ -3746,7 +3792,7 @@ B2LMali::jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out, int pid)
 	}
 	out[0] = b2l_first_done(&first, pid, doneSeq);
 	out[1] = seq != 0 && jobs->over[seq % B2L_JOB_QUEUE] == seq ? jobs->status[seq % B2L_JOB_QUEUE] : 0;
-	out[2] = !asyncJobs ? 0 : B2L_MALI_QUEUES | (b2l_fb_ahead(proc_selfpid()) ? B2L_MALI_AHEAD : 0);
+	out[2] = !asyncJobs ? 0 : B2L_MALI_QUEUES | B2L_MALI_BESIDE | (b2l_fb_ahead(proc_selfpid()) ? B2L_MALI_AHEAD : 0);
 	IOLockUnlock(queueLock);
 }
 
