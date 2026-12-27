@@ -65,6 +65,7 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include "camera_exif.h"        /* what the photographs' files say of how they were taken */
 #include "camera_isp.h"
 #include "camera_lenses.h"
 #include "camera_say.h"
@@ -152,7 +153,8 @@ static CFStringRef port_ultra;          /* kFigCapturePortType_BackFacingSuperWi
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
 	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_FNUMBER,
-	MD_AF_STABLE, MD_FOCUS_PEAKS, MD_FOCUS_COMMAND, MD_AE_LIMITS, MD_BIAS, MD_BIAS_COMMAND, MD_MOTION, MD_LENS, MD_KEYS
+	MD_AF_STABLE, MD_FOCUS_PEAKS, MD_FOCUS_COMMAND, MD_AE_LIMITS, MD_BIAS, MD_BIAS_COMMAND, MD_MOTION, MD_LENS,
+	MD_ISO, MD_MILLIMETRES, MD_ON_35MM, MD_BRIGHTNESS, MD_APERTURE, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
@@ -165,6 +167,8 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray", "kFigCaptureStreamMetadata_FocusNowCommandID",
 	"kFigCaptureStreamMetadata_AELimitsReached", "kFigCaptureStreamMetadata_ExposureBias", "kFigCaptureStreamMetadata_ExposureBiasCommandID",
 	"kFigCaptureStreamMetadata_ISPMotionData", "kFigCaptureStreamMetadata_CurrentFocusPosition",
+	"kFigCaptureStreamMetadata_ISOSpeedRating", "kFigCaptureStreamMetadata_FocalLength", "kFigCaptureStreamMetadata_FocalLenIn35mmFilm",
+	"kFigCaptureStreamMetadata_BrightnessValue", "Fnumber",      /* (the key itself: CoreMedia gives no name for it) */
 };
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
@@ -189,8 +193,8 @@ find_functions(void)
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 	md_attachment = port != NULL ? *port : NULL;
 	for (int i = 0; i < MD_KEYS; i++) {
-		port = dlsym(RTLD_DEFAULT, md_names[i]);
-		md_key[i] = port != NULL ? *port : NULL;
+		port = md_names[i][0] == 'k' ? dlsym(RTLD_DEFAULT, md_names[i]) : NULL;
+		md_key[i] = port != NULL ? *port : md_names[i][0] != 'k' ? CFStringCreateWithCString(NULL, md_names[i], kCFStringEncodingUTF8) : NULL;
 		if (md_key[i] == NULL) {
 			say("%s is not there: the frames' metadata go without it", md_names[i]);
 		}
@@ -1296,7 +1300,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_AE_STABLE, number_i(isp->ae_stable));
 	md_put(m, MD_AE_LOCKED, number_i(isp->ae_locked));
 	md_put(m, MD_AE_LIMITS, number_i(isp->ae_at_limit));
-	md_put(m, MD_BIAS, number_i(s->ae_bias));
+	md_put(m, MD_BIAS, number_f(exif_stops(s->ae_bias)));
 	if (s->ae_bias_command >= 0) {
 		md_put(m, MD_BIAS_COMMAND, number_i(s->ae_bias_command));
 	}
@@ -1308,7 +1312,14 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 * and would make up the rest of what was asked for itself; without it, a zoomed preview stood still.
 	 */
 	md_put(m, MD_ZOOM, number_f(isp->zoom * (isp->lens_zoom > 0 ? isp->lens_zoom : 1)));
-	md_put(m, MD_FNUMBER, number_f(f->aperture == 15 || f->aperture == 24 ? f->aperture / 10.0 : s->camera->f_number));
+	const struct exif_lens lens = exif_lens(f->sensor, f->aperture);
+
+	md_put(m, MD_FNUMBER, number_f(lens.f_number));
+	md_put(m, MD_APERTURE, number_f(lens.f_number));
+	md_put(m, MD_ISO, number_f(exif_iso(total)));
+	md_put(m, MD_MILLIMETRES, number_f(lens.millimetres));
+	md_put(m, MD_ON_35MM, number_i(lens.on_35mm));
+	md_put(m, MD_BRIGHTNESS, number_f(exif_brightness(exposure, lens.f_number, exif_iso(total))));
 	/*
 	 * What the ISP measured with its gyroscope while the frame was taken (an int32 0, how many samples, 40 bytes each): none,
 	 * which is an answer. Without it every frame of a lens that moves went without its matrix, five lines of errors each
