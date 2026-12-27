@@ -101,11 +101,6 @@
  */
 #define B2L_MALI_JS_FLUSH_ID_NEXT  0x70
 #define B2L_MALI_JS_CONFIG_REDUCE  (1u << 14)
-/* Round 166 (b2l_mali_chain.h): what the job does to the caches at its start, two bits, and at its end, two more. 3 cleans
- * and invalidates all of them, 0 nothing; 2 at the start: the shader cores' own go, what lies in the second level stays. */
-#define B2L_MALI_JS_START_FLUSH    (3u << 8)
-#define B2L_MALI_JS_START_SHADERS  (2u << 8)
-#define B2L_MALI_JS_END_FLUSH      (3u << 12)
 #define B2L_MALI_JOB_DONE(js)      (1u << (js))
 #define B2L_MALI_JOB_FAILED(js)    (1u << ((js) + 16))
 
@@ -887,7 +882,7 @@ b2l_mali_flush_everything(const struct b2l_mali_io *io, unsigned log2_bytes)
  * now stops the job at once.
  */
 static inline void
-b2l_mali_start_job_with(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, uint32_t config, uint32_t flush_id)
+b2l_mali_start_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
 {
 	const uint32_t js = B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE;
 	const uint32_t shader = b2l_mali_r(io, B2L_MALI_SHADER_READY);
@@ -898,17 +893,11 @@ b2l_mali_start_job_with(const struct b2l_mali_io *io, unsigned slot, uint64_t jo
 	b2l_mali_w(io, js + B2L_MALI_JS_HEAD_NEXT_HI, (uint32_t)(job_va >> 32));
 	b2l_mali_w(io, js + B2L_MALI_JS_AFFINITY_NEXT_LO, shader);
 	b2l_mali_w(io, js + B2L_MALI_JS_AFFINITY_NEXT_HI, 0);
-	b2l_mali_w(io, js + B2L_MALI_JS_CONFIG_NEXT, config);
-	if (config & B2L_MALI_JS_CONFIG_REDUCE) {
+	b2l_mali_w(io, js + B2L_MALI_JS_CONFIG_NEXT, B2L_MALI_JS_CONFIG | (reduce ? B2L_MALI_JS_CONFIG_REDUCE : 0));
+	if (reduce) {
 		b2l_mali_w(io, js + B2L_MALI_JS_FLUSH_ID_NEXT, flush_id);
 	}
 	b2l_mali_w(io, js + B2L_MALI_JS_COMMAND_NEXT, B2L_MALI_JS_START);
-}
-
-static inline void
-b2l_mali_start_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
-{
-	b2l_mali_start_job_with(io, slot, job_va, B2L_MALI_JS_CONFIG | (reduce ? B2L_MALI_JS_CONFIG_REDUCE : 0), flush_id);
 }
 
 /* (round 144: the start and the wait apart, for b2l_mali_chain.h) */

@@ -1331,7 +1331,6 @@ struct bench {
 	enum bench_kind kind;
 	id vertices, indices;           /* BENCH_SOLID, BENCH_CA */
 	id texture, sampler;            /* BENCH_IMAGE */
-	float shift;                    /* BENCH_IMAGE: how far to the right of itself the texture is read (1: its width) */
 };
 
 /* One layer over the whole target. */
@@ -1340,10 +1339,10 @@ bench_layer(const struct bench *b, id e)
 {
 	static const float transform[4] = { 1, 0, 0, 1 };
 	static const float u[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
-	const struct {
+	static const struct {
 		float min[2], max[2], st_min[2], st_max[2];
 		uint32_t edge_mask, pad;
-	} rect = { { -1, -1 }, { 1, 1 }, { b->shift, 0 }, { 1 + b->shift, 1 }, 0, 0 };
+	} rect = { { -1, -1 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, 0, 0 };
 	static const float mvp[16] = { 2.0f / BENCH_W, 0, 0, 0, 0, -2.0f / BENCH_H, 0, 0, 0, 0, 0, 0, -1, 1, 0, 1 };
 	static const uint8_t uniforms[256];
 	switch (b->kind) {
@@ -1582,82 +1581,6 @@ bench_kept(id device, id queue, id image, id sampler)
 	}
 }
 
-/*
- * Round 166 (xnu-overlay/iokit/Kernel/arm/b2l_mali_chain.h): what the flush of the GPU's caches between two jobs costs, and
- * whether it can be left out. Sixty passes in one command buffer, each drawing what the last one drew a pixel further on, as
- * a blur or the glass goes from one small texture to another: a pass that read a stale line would leave it in the picture.
- * First as always, then with the caches kept from job to job (only this process ever asks for that).
- */
-static void
-bench_caches(id device, id queue, id image, id sampler)
-{
-	static const unsigned sides[] = { 128, 512 };
-	for (unsigned s = 0; s < sizeof(sides) / sizeof(sides[0]); s++) {
-		const unsigned side = sides[s], bytes = side * side * 4;
-		uint8_t *pixels = malloc(3 * (size_t)bytes);
-		uint64_t us[2] = { 0, 0 };
-		bool made = pixels != NULL;
-		id td = MSG(id, unsigned long, unsigned long, unsigned long, bool)(cls("MTLTextureDescriptor"),
-		    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, side, side, false);
-		MSG(void, unsigned long)(td, S("setUsage:"), 1);
-		id picture = MSG(id, id)(device, S("newTextureWithDescriptor:"), td);
-		MSG(void, unsigned long)(td, S("setUsage:"), 5);
-		id t[2] = { MSG(id, id)(device, S("newTextureWithDescriptor:"), td), MSG(id, id)(device, S("newTextureWithDescriptor:"), td) };
-		made = made && picture != nil && t[0] != nil && t[1] != nil;
-		region_t whole = { { 0, 0, 0 }, { side, side, 1 } };
-		if (made) {
-			for (unsigned i = 0; i < bytes; i++) {
-				pixels[i] = (uint8_t)(i * 2654435761u >> 24);
-			}
-			MSG(void, region_t, unsigned long, const void *, unsigned long)(picture,
-			    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), whole, 0, pixels, side * 4);
-		}
-		for (unsigned kept = 0; kept < 2 && made; kept++) {
-			if (kept) {
-				setenv("B2L_DRM_KEEP", "1", 1);
-			}
-			for (unsigned turn = 0; turn < 10 && made; turn++) {
-				id cb = MSG(id)(queue, S("commandBuffer"));
-				for (unsigned i = 0; i < 60; i++) {
-					struct bench b = { .queue = queue, .pipeline = image, .kind = BENCH_IMAGE, .sampler = sampler,
-						.target = t[i % 2], .texture = i == 0 ? picture : t[1 - i % 2], .shift = i == 0 ? 0 : 1.0f / (float)side };
-					id pass = MSG(id)(cls("MTLRenderPassDescriptor"), S("renderPassDescriptor"));
-					id a = at(MSG(id)(pass, S("colorAttachments")), 0);
-					MSG(void, id)(a, S("setTexture:"), b.target);
-					MSG(void, unsigned long)(a, S("setLoadAction:"), 0);
-					MSG(void, unsigned long)(a, S("setStoreAction:"), 1);
-					id e = MSG(id, id)(cb, S("renderCommandEncoderWithDescriptor:"), pass);
-					MSG(void, id)(e, S("setRenderPipelineState:"), b.pipeline);
-					bench_layer(&b, e);
-					MSG(void)(e, S("endEncoding"));
-				}
-				const uint64_t t0 = now_us();
-				MSG(void)(cb, S("commit"));
-				MSG(void)(cb, S("waitUntilCompleted"));
-				us[kept] += turn >= 2 ? now_us() - t0 : 0;
-				made = MSG(unsigned long)(cb, S("status")) == 4;
-			}
-			unsetenv("B2L_DRM_KEEP");
-			MSG(void, void *, unsigned long, region_t, unsigned long)(t[1],
-			    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pixels + (1 + kept) * (size_t)bytes, side * 4, whole, 0);
-		}
-		if (made) {
-			unsigned differ = 0;
-			for (unsigned i = 0; i < bytes; i += 4) {
-				differ += memcmp(pixels + bytes + i, pixels + 2 * (size_t)bytes + i, 4) != 0;
-			}
-			say("bench: 60 passes of %ux%u, each reads the last: %llu us with the caches flushed between jobs, %llu us with them "
-			    "kept: %u pixels differ", side, side, (unsigned long long)(us[0] / 8), (unsigned long long)(us[1] / 8), differ);
-		} else {
-			say("bench: 60 passes of %ux%u: no texture, or a pass did not complete", side, side);
-		}
-		free(pixels);
-		MSG(void)(picture, S("release"));
-		MSG(void)(t[0], S("release"));
-		MSG(void)(t[1], S("release"));
-	}
-}
-
 static void
 fill_bench(id device, id queue, id library, id solid, id image)
 {
@@ -1742,8 +1665,6 @@ fill_bench(id device, id queue, id library, id solid, id image)
 	    pixel, 4, middle, 0);
 	say("bench: the middle pixel after the last pass: %02x%02x%02x%02x (BGRA; a red layer is 0000ffff)", pixel[0], pixel[1],
 	    pixel[2], pixel[3]);
-	id nearest = make("MTLSamplerDescriptor");
-	bench_caches(device, queue, image, MSG(id, id)(device, S("newSamplerStateWithDescriptor:"), nearest));  /* the last one */
 }
 
 void

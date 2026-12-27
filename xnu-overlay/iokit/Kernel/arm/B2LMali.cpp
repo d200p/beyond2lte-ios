@@ -3198,7 +3198,7 @@ job:
 IOReturn
 B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 {
-	if (jc == 0 || (requirements & ~(uint64_t)(B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH | B2L_MALI_REQ_KEEP))) {
+	if (jc == 0 || (requirements & ~(uint64_t)(B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH))) {
 		return kIOReturnBadArgument;
 	}
 	__asm__ volatile("dsb sy" ::: "memory");        /* the client's write-combined stores */
@@ -3239,10 +3239,6 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 		begin = record.began;
 		ran = record.ended - record.began;      /* the GPU's own time: without the thread's wake-up */
 		gB2LChainFollowed += record.followed;
-		if (record.kept && (++gB2LChainKept == 1 || gB2LChainKept % 1000 == 0)) {
-			b2l_diag_record("B2L GPU CHAINS: %llu chains so far that left the caches to the next (pid %d)\n", gB2LChainKept,
-			    jobPid);
-		}
 	} else {
 		status = b2l_mali_run_job_from(&io, slot, jc, B2L_RT_JOB_TIMEOUT_US, reduce ? 1 : 0, gB2LJobFlush);
 		ran = nowNS() - begin;
@@ -3416,11 +3412,8 @@ B2LMali::chainStage(void *owner)
 	if (__atomic_load_n(&gB2LChainWanted, __ATOMIC_SEQ_CST) == 0 && gB2LChains.staged - gB2LChains.taken == ahead &&
 	    gB2LChainOrder == order) {
 		for (unsigned i = 0; i < found; i++) {
-			if (b2l_mali_chain_stage(&gB2LChains, (next[i].requirements & B2L_MALI_REQ_FS) ? B2L_MALI_SLOT_FRAGMENT :
-			    B2L_MALI_SLOT_TILER, next[i].jc, gB2LFlushReduce != 0, next[i].flush) &&
-			    (next[i].requirements & B2L_MALI_REQ_KEEP)) {
-				b2l_mali_chain_keeps(&gB2LChains, next[i].pid);         /* round 166: the bench's */
-			}
+			(void)b2l_mali_chain_stage(&gB2LChains, (next[i].requirements & B2L_MALI_REQ_FS) ? B2L_MALI_SLOT_FRAGMENT :
+			    B2L_MALI_SLOT_TILER, next[i].jc, gB2LFlushReduce != 0, next[i].flush);
 		}
 	}
 	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
@@ -3681,7 +3674,7 @@ B2LMali::firstPlace(const queuedJob *job)
 IOReturn
 B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
 {
-	if (jc == 0 || (requirements & ~(uint64_t)(B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH | B2L_MALI_REQ_KEEP))) {
+	if (jc == 0 || (requirements & ~(uint64_t)(B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH))) {
 		return kIOReturnBadArgument;
 	}
 	__asm__ volatile("dsb sy" ::: "memory");        /* the client's write-combined stores, from its own CPU */
