@@ -220,7 +220,9 @@ for what, old, new in [
     assert run(whole.replace(old, new)).returncode != 0, "not noticed: " + what
 
 driver = (ARM / "B2LInput.cpp").read_text()
-assert "touchPower(begin,dark)" in driver and driver.index("touchPower(begin,dark)") < driver.index("command(0x60,events[0]")
+# before the events are read, and not while the chip listens for two taps in the dark (round 167)
+rests = "touchPower(begin,dark,!b2l_tt_mine(&s->tap,tapWake!=0));"
+assert driver.count(rests) == 1 and driver.index(rests) < driver.index("command(0x60,events[0]")
 assert "b2l_tp_may_write(reg, v)" in (ARM / "B2LMali.cpp").read_text()
 assert "python3 tests/test_touch_power.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()
 print(r.stdout.strip())
