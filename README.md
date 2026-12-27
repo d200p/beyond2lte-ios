@@ -21,7 +21,7 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-26**, kernel build 153 on the phone.
+**State on 2026-12-27**, kernel build 156 on the phone.
 What is said to work was seen on this S10.
 
 | | State | Limits |
@@ -32,12 +32,30 @@ What is said to work was seen on this S10.
 | Bluetooth | BCM4375 over the UART with the vendor's firmware: it is in Settings and other devices pair. See [Bluetooth](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/bluetooth-bringup.md). | No audio profile tried. |
 | Audio, vibration | Sound plays from both speakers (CS35L41 amplifiers), and the phone vibrates. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). | The amplifiers' protection firmware is not loaded before build 145. |
 | Video | The Exynos's own decoder plays H.264 and HEVC; YouTube in Safari plays above 144p. See [the video block](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/video-decoder.md). | VP9 and AV1 are left to software. |
-| Sensors | The hub answers: accelerometer, gyroscope, magnetometer, barometer, and the battery's real temperature; the interface turns with the phone. See [sensors](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sensors-bringup.md). | No automatic brightness, no steps, no altimeter. |
+| Sensors | The hub answers: accelerometer, gyroscope, magnetometer, barometer, and the battery's real temperature; the interface turns with the phone. See [sensors](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sensors-bringup.md). | Steps are counted since build 154, by a phone nobody has walked with yet. The kind of motion is not told. |
 | Touch, buttons, brightness, torch | Work, two-finger zoom included. See [brightness](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/brightness-bringup.md) and [torch](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/torch-bringup.md). | |
 | USB | A serial console over USB gives the kernel's log live while iOS runs. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). | None of iOS's own USB functions (no Finder, no Xcode). |
 | CarPlay, wireless | Works and is fluid with the car it was tried in (build 144). See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | Tried with one car; that it connects by itself is not confirmed. |
 | Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147. In build 148 the wide camera's had a zigzag over them, and one asked for just before another lens was chosen was lost: build 149 is about both. |
 | Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
+
+**In build 157, tried on the computer only so far:**
+
+| | What is new |
+| --- | --- |
+| Display | The time on a display that is off, in the panel's own low power mode; two taps on the dark glass turn it on, two on an empty place of the Home Screen off. See [always on](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/always-on.md) and [two taps](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/two-taps.md). |
+| Speed | iOS is told when each picture came to the panel, and its layers are compressed in memory: aimed at scrolling and at Control Center. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
+| Rest | The Wi-Fi chip's link can reach its deepest state. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
+| Cameras | The wide lens is held against the hand's shaking; photographs say ISO, aperture and focal length, and a light that has not changed keeps its white. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
+| Safety | Web pages reach none of the owner's files, as installed apps since build 148. See [the fence](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sandbox-policy.md). |
+
+**In builds 154 to 156, on the phone since 26 December: they run, every application opened over the cable:**
+
+| | What is new |
+| --- | --- |
+| Speed | The display's own drawing goes before other programs' on the GPU; an app's picture is unpacked behind; no window is black as it closes. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
+| Rest | Display off for half an hour without a cable: 0.63 W with build 155. The disk's link, the GPU, the touch, Wi-Fi and Bluetooth chips rest. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
+| Storage | Only files that changed are asked for when the file system is saved. See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
 
 **In build 153, on the phone since 26 December: it runs; seen and touched over the cable, two photographs taken:**
 
