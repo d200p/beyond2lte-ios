@@ -496,11 +496,6 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                  * Round 126: 3, the chip set up as Android does and left dark,
                  * for Control Center's flashlight (/dev/hakios-torch). */
                 "b2l_torch=3 "
-                /* Round 136: once a boot, 200 s after the window server
-                 * starts, a few seconds of passes over a panel-size target
-                 * that say what a layer costs (userspace/b2l-mtltest.c,
-                 * "bench:"). 0 or absent: not run. */
-                "b2l_gpu_bench=1 "
                 /* Round 115: the USB port in iOS as a serial port with the
                  * log and a small console (bsd/dev/b2l_usb_gadget.c); 0 off. */
                 "b2l_usb=5 "

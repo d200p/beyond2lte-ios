@@ -44,7 +44,7 @@ What is said to work was seen on this S10.
 | | What is new |
 | --- | --- |
 | Display | The time on a display that is off, in the panel's own low power mode; two taps on the dark glass turn it on, two on an empty place of the Home Screen off. See [always on](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/always-on.md) and [two taps](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/two-taps.md). |
-| Speed | iOS is told when each picture came to the panel, and its layers are compressed in memory: aimed at scrolling and at Control Center. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
+| Speed | iOS is told when each picture came to the panel, so that its timers and an application's run with it. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
 | Rest | The Wi-Fi chip's link can reach its deepest state. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
 | Cameras | The wide lens is held against the hand's shaking; photographs say ISO, aperture and focal length, and a light that has not changed keeps its white. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
 | Safety | Web pages reach none of the owner's files, as installed apps since build 148. See [the fence](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sandbox-policy.md). |

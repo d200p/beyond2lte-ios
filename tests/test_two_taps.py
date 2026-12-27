@@ -19,7 +19,7 @@ SRC = r"""
 typedef const char *SEL; typedef void (*IMP)(void);
 struct meth { const char *name, *types; IMP imp; }; typedef struct meth *Method;
 typedef struct cls { struct obj *isa_; const char *name; struct cls *up; struct meth m[12]; int n; } *Class;
-typedef struct obj { Class isa; struct obj *up, *view, *delegate, *target; SEL action; unsigned long taps; int cancels, begins, ends, editing, kept, seen; } *id;
+typedef struct obj { Class isa; struct obj *up, *view, *delegate, *target; SEL action; unsigned long taps; int cancels, begins, ends, editing, kept, seen; double height; } *id;
 #define Nil ((Class)0)
 static const char *prog = "SpringBoard"; static const char *test_progname(void) { return prog; }
 #define getprogname test_progname        /* a Mac has its own */
@@ -39,7 +39,7 @@ static bool class_addMethod(Class c, SEL s, IMP i, const char *t) { for (int k =
 static const char *method_getTypeEncoding(Method m) { return m->types; } static IMP method_getImplementation(Method m) { return m->imp; }
 static void method_setImplementation(Method m, IMP i) { m->imp = i; }
 static Class objc_allocateClassPair(Class up, const char *n, size_t e) { NEED(e == 0); return objc_lookUpClass(n) ? Nil : cls(n, up); } static void objc_registerClassPair(Class c) { (void)c; }
-static struct obj heap[80]; static int objects; static id thing(Class c, id up) { NEED(objects < 80); id o = &heap[objects++]; memset(o, 0, sizeof(*o)); o->isa = c; o->up = up; return o; }
+static struct obj heap[80]; static int objects; static id thing(Class c, id up) { NEED(objects < 80); id o = &heap[objects++]; memset(o, 0, sizeof(*o)); o->isa = c; o->up = up; o->height = 852; return o; }
 static id class_createInstance(Class c, size_t e) { NEED(e == 0); return thing(c, 0); }
 /* UIKit, as far as it is asked */
 static id k_view(id s, SEL c) { (void)c; return s->view; } static id k_up(id s, SEL c) { (void)c; return s->up; } static bool k_editing(id s, SEL c) { (void)c; return s->editing; }
@@ -49,14 +49,15 @@ static void k_begins(id s, SEL c, bool y) { (void)c; s->begins = y; } static voi
 static id tap_of[8]; static int taps; static void k_add(id s, SEL c, id t) { (void)c; t->view = s; t->kept++; NEED(taps < 8); tap_of[taps++] = t; } static void k_release(id s, SEL c) { (void)c; s->kept--; }
 static int base_laid, home_laid; static void k_laid(id s, SEL c) { (void)c; s->seen++; base_laid++; } static void home_laid_out(id s, SEL c) { NEED(!strcmp(c, "viewDidLayoutSubviews")); s->seen++; home_laid++; }
 #include "b2l-two-taps.h"
+static struct taps_rect k_bounds(id s, SEL c) { NEED(!strcmp(c, "bounds")); return (struct taps_rect){ 0, 0, 393, s->height }; }
 #define ADD(c, n, t, f) class_addMethod(c, sel_registerName(n), (IMP)(f), t)
 static Class view, control, home, cover, other;
 static void world(int own)
 {
-	memset(made, 0, sizeof(made)); classes = objects = taps = base_laid = home_laid = lines = pressed = 0; said[0] = 0; taps_target = 0;
+	memset(made, 0, sizeof(made)); classes = objects = taps = base_laid = home_laid = lines = pressed = 0; said[0] = 0; taps_target = 0; taps_said = 0;
 	for (unsigned i = 0; i < TAPS_PLACES; i++) { taps_places[i].original = 0; taps_places[i].on = 0; }
 	Class object = cls("NSObject", 0), meta = cls("(class of classes)", 0); ADD(meta, "alloc", "@16@0:8", k_alloc);
-	view = cls("UIView", object); ADD(view, "superview", "@16@0:8", k_up); ADD(view, "addGestureRecognizer:", "v24@0:8@16", k_add);
+	view = cls("UIView", object); ADD(view, "superview", "@16@0:8", k_up); ADD(view, "bounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", k_bounds); ADD(view, "addGestureRecognizer:", "v24@0:8@16", k_add);
 	control = cls("UIControl", view);
 	Class tap = cls("UITapGestureRecognizer", object); ADD(tap, "view", "@16@0:8", k_view); ADD(tap, "initWithTarget:action:", "@32@0:8@16:24", k_init); ADD(tap, "release", "v16@0:8", k_release);
 	ADD(tap, "setNumberOfTapsRequired:", "v24@0:8Q16", k_taps); ADD(tap, "setCancelsTouchesInView:", "v20@0:8B16", k_cancels); ADD(tap, "setDelaysTouchesBegan:", "v20@0:8B16", k_begins);
@@ -69,9 +70,9 @@ static void world(int own)
 static void laid_out(id c) { ((void (*)(id, SEL))class_getMethodImplementation(c->isa, "viewDidLayoutSubviews"))(c, sel_registerName("viewDidLayoutSubviews")); }
 static bool hears(id tap, id at) { id t = thing(objc_lookUpClass("UITouch"), 0); t->view = at; bool r = ((bool (*)(id, SEL, id, id))class_getMethodImplementation(tap->delegate->isa, "gestureRecognizer:shouldReceiveTouch:"))(tap->delegate, "x", tap, t); objects--; return r; }
 static bool on(id tap, const char *const *chain, int n, int control_at)
-{	/* the views from the recognizer's own to the one touched */
+{	/* the views from the recognizer's own to the one touched; a star: as large as the display */
 	const int c0 = classes, o0 = objects; id v = tap->view;
-	for (int i = 0; i < n; i++) { Class c = objc_lookUpClass(chain[i]); if (!c) c = cls(chain[i], i == control_at ? control : view); v = thing(c, v); }
+	for (int i = 0; i < n; i++) { const bool large = chain[i][0] == '*'; const char *n = chain[i] + large; Class c = objc_lookUpClass(n); if (!c) c = cls(n, i == control_at ? control : view); v = thing(c, v); if (!large) v->height = 170; }
 	const bool r = hears(tap, v); memset(&made[c0], 0, sizeof(made[0]) * (classes - c0)); classes = c0; objects = o0; return r;
 }
 #define ON(tap, at, ...) on(tap, (const char *const[]){ __VA_ARGS__ }, sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(char *), at)
@@ -88,14 +89,15 @@ int main(void)
 		for (int i = 0; i < 2; i++) { id x = tap_of[i]; NEED(x->taps == 2 && !x->cancels && !x->begins && !x->ends && x->kept == 1 && x->target == taps_target && x->delegate == taps_target);
 			NEED(((bool (*)(id, SEL, id, id))class_getMethodImplementation(x->delegate->isa, "gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:"))(x->delegate, "x", x, t)); }
 		h->view = thing(view, 0); laid_out(h); NEED(taps == 3 && tap_of[2]->view == h->view); t = tap_of[2];
-		NEED(hears(t, h->view) && ON(t, -1, "SBHomeScreenView", "SBRootFolderView", "SBIconScrollView", "SBIconListView"));
-		NEED(!ON(t, -1, "SBRootFolderView", "SBIconListView", "SBIconView") && !ON(t, -1, "SBRootFolderView", "SBIconListView", "SBIconView", "UIImageView"));
-		NEED(!ON(t, -1, "SBRootFolderView", "SBFloatyFolderView", "SBIconListView") && !ON(t, -1, "SBHSearchPillView") && !ON(t, -1, "SBHWidgetContainerView", "SomeView"));
-		NEED(!ON(t, 1, "SBRootFolderView", "SBSomethingToPush", "UILabel") && !hears(t, 0) && !hears(t, u->view));
-		Class folder = cls("SBRootFolderView", view); ADD(folder, "isEditing", "B16@0:8", k_editing); id f = thing(folder, h->view), l = thing(cls("SBIconListView", view), f);
+		NEED(hears(t, h->view) && ON(t, -1, "*SBIconContentView", "*SBFolderContainerView", "*SBRootFolderView", "*SBIconScrollView", "*SBIconListView") && ON(t, -1, "*SomethingWithAnIconInIt") && lines == 1);
+		NEED(!ON(t, -1, "*SBRootFolderView", "*SBIconListView", "SBIconView") && lines == 2 && strstr(said, "a finger on SBIconView: not an empty place"));
+		NEED(!ON(t, -1, "*SBRootFolderView", "*SBIconListView", "SBIconView", "UIImageView") && !ON(t, -1, "*SBRootFolderView", "SBFloatyFolderView", "SBSomeList"));
+		NEED(!ON(t, -1, "SBHSearchPillView") && !ON(t, -1, "*SBHLibraryView") && !ON(t, -1, "*SBSpotlightView", "*SomeView") && !ON(t, -1, "SBHWidgetContainerView", "SomeView"));
+		NEED(!ON(t, 1, "*SBRootFolderView", "SBSomethingToPush", "UILabel") && !ON(t, 1, "*SBRootFolderView", "*SBLargeThingToPush") && !hears(t, 0) && !hears(t, u->view) && lines == 7); lines = 1;
+		Class folder = cls("SBRootFolderView", view); ADD(folder, "isEditing", "B16@0:8", k_editing); id f = thing(folder, h->view), l = thing(cls("SBListOfThem", view), f);
 		NEED(hears(t, l)); f->editing = 1; NEED(!hears(t, l)); f->editing = 0;
-		NEED(ON(u, -1, "CSMainPageView", "NCNotificationListView") && !ON(u, -1, "CSMainPageView", "NCNotificationListView", "NCNotificationListCell", "UILabel"));
-		NEED(!ON(u, -1, "CSQuickActionsView", "CSQuickActionsButton") && ON(u, -1, "CSQuickActionsView"));
+		NEED(ON(u, -1, "*CSMainPageView", "*NCNotificationStructuredListRootView") && !ON(u, -1, "*CSMainPageView", "*NCNotificationListView", "NCNotificationListCell", "UILabel") && !ON(u, -1, "*CSPasscodeView"));
+		NEED(!ON(u, -1, "*CSQuickActionsView", "CSQuickActionsButton") && ON(u, -1, "*CSQuickActionsView"));
 		void (*done)(id, SEL, id) = (void (*)(id, SEL, id))class_getMethodImplementation(t->target->isa, t->action); done(t->target, t->action, t); NEED(pressed == 1 && lines == 1);
 		refused = -1; done(t->target, t->action, t); refused = 0; NEED(pressed == 2 && lines == 2);
 		id deep = h->view; for (int i = 0; i < 63; i++) { if (objects > 74) objects = 10 + 40; deep = thing(view, deep); if (i > 20) break; } NEED(hears(t, deep));
@@ -122,9 +124,12 @@ for old, new in [
     ('view != place->on', 'true'),
     ('\t\tplace->on = view;\n', ''),
     ('\tplace->original(self, cmd);\n', ''),
-    ('"SBIconListView", "SBIconScrollView", ', ''),
+    ('height * 2 < whole && ', ''),
+    ('height * 2 < whole', 'height * 9 < whole'),
+    ('"Spotlight", ', ''),
+    ('taps_said < 6', 'true'),
     ('"Floaty", ', ''),
-    ('\t\t\tif (up == control) {\n\t\t\t\treturn false;\n\t\t\t}\n', ''),
+    ('\t\t\tif (up == control) {\n\t\t\t\treturn taps_in_the_way(class_getName(c));\n\t\t\t}\n', ''),
     ('"isEditing")(view, editing))', '"isEditing")(view, editing) && false)'),
     ('return false;                           /* not from below', 'return true;                           /* not from below'),
     ('"setCancelsTouchesInView:"), false', '"setCancelsTouchesInView:"), true'),

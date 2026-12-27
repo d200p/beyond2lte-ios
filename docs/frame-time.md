@@ -298,8 +298,7 @@ Nobody had asked for it until then: it counts as begun late now (`b2l_pace_cause
 
 ## Round 166: what a gesture costs, one at a time
 
-Measured on boot 178 (build 156) over the cable, each gesture for half a minute, and then looked for on the computer. What follows has
-not run on the phone yet.
+Measured on boot 178 (build 156) over the cable, each gesture for half a minute, and then looked for on the computer.
 
 | Gesture | Pictures a second | On the panel | What held it back |
 | --- | --- | --- | --- |
@@ -327,19 +326,35 @@ Found on the way: the ports for iOS's messages were one for all kinds, the last 
 - "a picture took ... from asking for its page" may read less than before: iOS asks the kernel to wait for a page only when it has not
   heard yet that the picture before is on the panel.
 
-### Control Center: nothing Core Animation drew was compressed
+### Control Center: compression tried, measured, and taken out (round 169)
 
-Panfrost compresses (AFBC) red-first eight bits a channel on a Mali-G76, and not blue-first, which is what Core Animation asks for. A
-texture a compute function writes was in rows, not in tiles. A copy between textures was made by the processor, pixel by pixel. And a
-target iOS said it would not keep was written to memory all the same.
+Panfrost compresses (AFBC) red-first eight bits a channel on a Mali-G76, and not blue-first, which is what Core Animation asks for. Build 157
+kept such layers red first and compressed. Its bench drew the same picture into private textures of the size of the panel, on boot 179:
 
-`scripts/mesa/b2l-target/b2l_packed.h` has which textures are turned round: private, one level, one sample, from 128 x 128 up, only drawn
-and sampled. Whoever reads or writes their bytes gets Metal's order back (`tests/test_packed.py`, 20 000 random operations against
-Metal's bytes). `b2l_gpu_pack=0` and `b2l_gpu_drop=0` leave the two halves off. On the phone: `mtl M4: ... N new targets compressed, N MB
-(N undone ...)`.
+| How the texture lies in memory | One layer | Four layers |
+| --- | --- | --- |
+| tiles, not compressed (as before) | 1.6 ms | 3.6 ms |
+| compressed | 3.8 ms | 9.7 ms |
+| rows | 9.0 ms | 9.8 ms |
 
-The bench (`b2l-mtltest`) says what each is worth: `a picture that changes, private textures, {blue first | red first | blue first,
-compute's too}`, and `60 passes of 128x128 / 512x512, each reads the last: N us with the caches flushed between jobs, N us with them kept:
-N pixels differ`. The second is an experiment only the bench can turn on: ARM's own driver may leave the GPU's caches alone between two
-jobs, and with a hundred jobs of 0.1 ms a picture that could be worth a good part of them (`b2l_mali_chain.h`,
-`tests/test_chain_caches.py`).
+The interface said the same: the GPU needed 6.1 ms for a picture of a scrolling list where it had needed 4.7, and 5.4 to 7.3 for an
+application that opens. So the layers are in tiles again and the code is gone. Two more parts of that round met nothing to do in
+`backboardd`, not one texture and not one copy in half an hour, and went with it: compute's textures in tiles, and copies made by drawing.
+
+What stays: a target iOS says it will not keep is not written to memory (`exec_discard()`, `tests/test_targets_dropped.py`,
+`b2l_gpu_drop=0`); an application's depth is one, 11 574 of them in the first minutes.
+
+The other question the bench had: can the GPU's caches be left alone between two jobs? 60 passes of 128 x 128, each reading the last, took 9.4 ms
+where they take 15.0, and every pixel of the last picture was wrong. They cannot, and that experiment is gone from the kernel too.
+
+### Boot 179 (build 157), the same gestures
+
+| Gesture | Boot 178 | Boot 179 | The GPU, a picture |
+| --- | --- | --- | --- |
+| Home pages | 54.3 | 57.0 | 3.9 -> 2.2 ms |
+| Opening and closing Settings | 59.6 | 53.7, 50.4 | 2.2 -> 5.4, 7.3 ms (compressed layers) |
+| Scrolling in Settings | 56.4 | 54.3, 53.6 | 4.7 -> 6.5, 6.1 ms (compressed layers) |
+| Control Center | 39.7 | 40.8 | 10.1 -> 9.7 ms |
+
+`B2L FB TOLD`: of the first 100 pictures 93 came to the panel at the refresh iOS had asked for, 5 one later. Of the late pictures of the
+scrolling list 37 to 41 were begun late, where 86 were.

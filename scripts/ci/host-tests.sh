@@ -110,6 +110,7 @@ python3 tests/test_cores.py
 python3 tests/test_idle_down.py
 python3 tests/test_thermistor.py
 python3 tests/test_gpu_bench.py
+python3 tests/test_targets_dropped.py
 python3 tests/test_haptics_announce.py
 python3 tests/test_torch_model.py
 python3 tests/test_power.py
@@ -270,7 +271,6 @@ python3 tests/test_mic_eq.py
 bash scripts/test-ufs-transport.sh
 python3 tests/test_mali_chain.py
 python3 tests/test_pass_again.py
-python3 tests/test_packed.py
 python3 tests/test_behind.py
 python3 tests/test_ahead.py
 python3 tests/test_first.py #40

@@ -1669,7 +1669,7 @@ remaining load reads. It does nothing when a load's offset is not a constant
 (such a load could read anything) and leaves values narrower than a byte
 alone. Only loads read scratch, so nothing else can miss a store.
 
-**The bench.** `b2l_gpu_bench=1` (on in this round's loader) runs, once a
+**The bench.** `b2l_gpu_bench=1` (in the loader's arguments from round 136 to round 168) runs, once a
 boot and 200 s after the window server starts, a few seconds of passes on a
 1179 x 2556 target in the test process and says for each what one layer
 costs: a clear alone, a load alone, a constant colour with and without the

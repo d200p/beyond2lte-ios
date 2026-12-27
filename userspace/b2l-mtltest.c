@@ -1377,40 +1377,32 @@ bench_layer(const struct bench *b, id e)
 	}
 }
 
-/* One pass of `layers` layers: its microseconds, 0 when it did not complete. */
-static uint64_t
-bench_once(const struct bench *b, unsigned layers, bool load)
-{
-	id cb = MSG(id)(b->queue, S("commandBuffer"));
-	id pass = MSG(id)(cls("MTLRenderPassDescriptor"), S("renderPassDescriptor"));
-	id a = at(MSG(id)(pass, S("colorAttachments")), 0);
-	MSG(void, id)(a, S("setTexture:"), b->target);
-	MSG(void, unsigned long)(a, S("setLoadAction:"), load ? 1 : 2);      /* MTLLoadActionLoad, Clear */
-	MSG(void, unsigned long)(a, S("setStoreAction:"), 1);
-	MSG(void, clear_color)(a, S("setClearColor:"), (clear_color){ 0.25, 0.5, 0.75, 1.0 });
-	id e = MSG(id, id)(cb, S("renderCommandEncoderWithDescriptor:"), pass);
-	if (layers != 0 && b->pipeline != nil) {
-		MSG(void, id)(e, S("setRenderPipelineState:"), b->pipeline);
-	}
-	for (unsigned i = 0; i < layers; i++) {
-		bench_layer(b, e);
-	}
-	MSG(void)(e, S("endEncoding"));
-	const uint64_t t0 = now_us();
-	MSG(void)(cb, S("commit"));
-	MSG(void)(cb, S("waitUntilCompleted"));
-	const uint64_t us = now_us() - t0;
-	return MSG(unsigned long)(cb, S("status")) != 4 ? 0 : us != 0 ? us : 1;
-}
-
-/* The same three times; the fastest in microseconds, 0 when a pass did not complete. */
+/* One pass of `layers` layers, three times; the fastest in microseconds, 0 when a pass did not complete. */
 static uint64_t
 bench_pass(const struct bench *b, unsigned layers, bool load, uint64_t *first)
 {
 	uint64_t best = 0;
 	for (unsigned turn = 0; turn < 3; turn++) {
-		const uint64_t us = bench_once(b, layers, load);
-		if (us == 0) {
+		id cb = MSG(id)(b->queue, S("commandBuffer"));
+		id pass = MSG(id)(cls("MTLRenderPassDescriptor"), S("renderPassDescriptor"));
+		id a = at(MSG(id)(pass, S("colorAttachments")), 0);
+		MSG(void, id)(a, S("setTexture:"), b->target);
+		MSG(void, unsigned long)(a, S("setLoadAction:"), load ? 1 : 2);      /* MTLLoadActionLoad, Clear */
+		MSG(void, unsigned long)(a, S("setStoreAction:"), 1);
+		MSG(void, clear_color)(a, S("setClearColor:"), (clear_color){ 0.25, 0.5, 0.75, 1.0 });
+		id e = MSG(id, id)(cb, S("renderCommandEncoderWithDescriptor:"), pass);
+		if (layers != 0 && b->pipeline != nil) {
+			MSG(void, id)(e, S("setRenderPipelineState:"), b->pipeline);
+		}
+		for (unsigned i = 0; i < layers; i++) {
+			bench_layer(b, e);
+		}
+		MSG(void)(e, S("endEncoding"));
+		const uint64_t t0 = now_us();
+		MSG(void)(cb, S("commit"));
+		MSG(void)(cb, S("waitUntilCompleted"));
+		const uint64_t us = now_us() - t0;
+		if (MSG(unsigned long)(cb, S("status")) != 4) {
 			return 0;
 		}
 		if (turn == 0) {
@@ -1498,89 +1490,6 @@ bench_ca_pipeline(id device, id library, bool fetch)
 	return MSG(id, id, id *)(device, S("newRenderPipelineStateWithDescriptor:error:"), d, &error);
 }
 
-/*
- * Round 166 (scripts/mesa/b2l-target/b2l_packed.h): what the way a texture lies in memory costs. The passes above draw the
- * same picture again and again, and the chip leaves out the tiles that come out as they were; an animation's do not. Here
- * two pictures that look like an interface (a gradient, panels, lines as of text) are drawn in turn over a target that is
- * loaded, everything private: as Core Animation asks for its layers, blue first; red first, which Panfrost compresses in
- * any process; and with compute's usage too, which lies in rows.
- */
-static void
-bench_kept(id device, id queue, id image, id sampler)
-{
-	static const struct {
-		unsigned long format, usage;
-		const char *what;
-	} kinds[] = {
-		{ 80, 5, "blue first (tiles, not compressed)" },
-		{ 70, 5, "red first (compressed)" },
-		{ 80, 7, "blue first, compute's too (rows)" },
-	};
-	uint8_t *pixels = malloc((size_t)BENCH_W * BENCH_H * 4);
-	id pictures[2] = { nil, nil };
-	for (unsigned p = 0; p < 2 && pixels != NULL; p++) {
-		for (unsigned y = 0; y < BENCH_H; y++) {
-			for (unsigned x = 0; x < BENCH_W; x++) {
-				const unsigned py = y + 37 * p, panel = py % 320 < 250 && x > 60 && x < BENCH_W - 60;
-				const unsigned text = panel && py % 40 < 22 && (x * 7 + py / 40 * 131) % 29 < 11 && x < 60 + (py / 40 * 173) % 1000;
-				uint8_t *at = pixels + 4 * ((size_t)y * BENCH_W + x);
-				at[0] = (uint8_t)(text ? 20 : panel ? 235 : 90 + y / 20 + x / 40);
-				at[1] = (uint8_t)(text ? 20 : panel ? 230 : 60 + y / 30);
-				at[2] = (uint8_t)(text ? 24 : panel ? 228 : 40 + 60 * p + x / 16);
-				at[3] = 255;
-			}
-		}
-		id td = MSG(id, unsigned long, unsigned long, unsigned long, bool)(cls("MTLTextureDescriptor"),
-		    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, BENCH_W, BENCH_H, false);
-		MSG(void, unsigned long)(td, S("setUsage:"), 1);
-		pictures[p] = MSG(id, id)(device, S("newTextureWithDescriptor:"), td);
-		if (pictures[p] != nil) {
-			region_t whole = { { 0, 0, 0 }, { BENCH_W, BENCH_H, 1 } };
-			MSG(void, region_t, unsigned long, const void *, unsigned long)(pictures[p],
-			    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), whole, 0, pixels, BENCH_W * 4);
-		}
-	}
-	free(pixels);
-	for (unsigned k = 0; k < sizeof(kinds) / sizeof(kinds[0]) && pictures[0] != nil && pictures[1] != nil; k++) {
-		id t[3];
-		bool made = true;
-		for (unsigned i = 0; i < 3; i++) {
-			id td = MSG(id, unsigned long, unsigned long, unsigned long, bool)(cls("MTLTextureDescriptor"),
-			    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), kinds[k].format, BENCH_W, BENCH_H, false);
-			MSG(void, unsigned long)(td, S("setUsage:"), kinds[k].usage);
-			MSG(void, unsigned long)(td, S("setStorageMode:"), 2);
-			t[i] = MSG(id, id)(device, S("newTextureWithDescriptor:"), td);
-			made = made && t[i] != nil;
-		}
-		struct bench b = { .queue = queue, .pipeline = image, .kind = BENCH_IMAGE, .sampler = sampler };
-		uint64_t one = 0, four = 0;
-		for (unsigned i = 0; i < 2 && made; i++) {
-			b.target = t[1 + i];
-			b.texture = pictures[i];
-			made = bench_once(&b, 1, false) != 0;
-		}
-		b.target = t[0];
-		for (unsigned turn = 0; turn < 20 && made; turn++) {
-			b.texture = t[1 + turn % 2];
-			const uint64_t us = bench_once(&b, turn < 10 ? 1 : 4, true);
-			made = us != 0;
-			*(turn < 10 ? &one : &four) += turn % 10 >= 2 ? us : 0;
-		}
-		if (made) {
-			say("bench: a picture that changes, private textures, %s: 1 layer %llu us, 4 layers %llu us", kinds[k].what,
-			    (unsigned long long)(one / 8), (unsigned long long)(four / 8));
-		} else {
-			say("bench: a picture that changes, %s: no texture, or a pass did not complete", kinds[k].what);
-		}
-		for (unsigned i = 0; i < 3; i++) {
-			MSG(void)(t[i], S("release"));
-		}
-	}
-	for (unsigned p = 0; p < 2; p++) {
-		MSG(void)(pictures[p], S("release"));
-	}
-}
-
 static void
 fill_bench(id device, id queue, id library, id solid, id image)
 {
@@ -1634,7 +1543,6 @@ fill_bench(id device, id queue, id library, id solid, id image)
 	MSG(void, unsigned long)(sd, S("setMagFilter:"), 1);
 	b.sampler = MSG(id, id)(device, S("newSamplerStateWithDescriptor:"), sd);
 	bench_pair(&b, "a texture (image_rect_blit), linear", false);
-	bench_kept(device, queue, image, b.sampler);
 
 	/* Core Animation's own shader, a colour layer: plain, then with its blending (it reads the target) */
 	static const struct {

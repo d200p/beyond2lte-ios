@@ -33,24 +33,46 @@ static struct taps_place {
 #define TAPS_PLACES (sizeof(taps_places) / sizeof(taps_places[0]))
 static id taps_target;
 
-/* What stands on the wallpaper, by what is in the name of a class around the touch. */
-static bool
-taps_on_something(const char *class_name)
-{
-	static const char *const things[] = { "Icon", "Widget", "Platter", "Notification", "Button", "Media", "Activity", "Complication",
-	    "Search", "Spotlight", "Library", "Floaty", "Passcode", "Quick", "Control", "Today", "Player" };
-	static const char *const ground[] = { "SBIconListView", "SBIconScrollView", "SBDockIconListView", "NCNotificationListView",
-	    "CSNotificationLegibilityDimView", "CSQuickActionsView" };
+/* What is on the wallpaper, by what is in the name of a class around the touch: only as long as it is no larger than half of
+ * what the recognizer is on. The pages, the lists of icons and of notifications, and whatever holds them, have such names too
+ * and are as large as the display (round 169: by their names alone every place was taken, boot 179). */
+struct taps_rect { double x, y, width, height; };
+typedef struct taps_rect (*taps_rect_fn)(id self, SEL cmd);
 
-	for (unsigned i = 0; i < sizeof(ground) / sizeof(ground[0]); i++) {
-		if (strcmp(class_name, ground[i]) == 0) {
-			return false;           /* the page or the list itself, not what is on it */
-		}
-	}
-	for (unsigned i = 0; i < sizeof(things) / sizeof(things[0]); i++) {
-		if (strstr(class_name, things[i]) != NULL) {
+static bool
+taps_named(const char *class_name, const char *const *names, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++) {
+		if (strstr(class_name, names[i]) != NULL) {
 			return true;
 		}
+	}
+	return false;
+}
+
+static bool
+taps_on_something(const char *class_name, double height, double whole)
+{
+	static const char *const things[] = { "Icon", "Widget", "Platter", "Notification", "Button", "Media", "Activity", "Complication",
+	    "Floaty", "Quick", "Control", "Player" };
+	static const char *const rooms[] = { "Search", "Spotlight", "Library", "Passcode", "Today" };        /* of any size */
+
+	return taps_named(class_name, rooms, sizeof(rooms) / sizeof(rooms[0])) ||
+	    (height * 2 < whole && taps_named(class_name, things, sizeof(things) / sizeof(things[0])));
+}
+
+/* The first few that were in the way are said, so that a wrong one is found. */
+static unsigned taps_said;
+
+static bool
+taps_in_the_way(const char *class_name)
+{
+	char line[160];
+
+	if (taps_said < 6) {
+		taps_said++;
+		snprintf(line, sizeof(line), "B2L SB TAPS: a finger on %.80s: not an empty place\n", class_name);
+		console_line(line);
 	}
 	return false;
 }
@@ -59,10 +81,11 @@ taps_on_something(const char *class_name)
 static bool
 taps_receive(id self, SEL cmd, id recognizer, id touch)
 {
+	const SEL bounds = sel_registerName("bounds"), editing = sel_registerName("isEditing");
 	const id last = TAPS_ASK(taps_id_fn, recognizer, "view")(recognizer, sel_registerName("view"));
 	id view = TAPS_ASK(taps_id_fn, touch, "view")(touch, sel_registerName("view"));
 	const Class control = objc_lookUpClass("UIControl");
-	const SEL editing = sel_registerName("isEditing");
+	const double whole = last != NULL ? TAPS_ASK(taps_rect_fn, last, "bounds")(last, bounds).height : 0;
 
 	(void)self;
 	(void)cmd;
@@ -74,12 +97,12 @@ taps_receive(id self, SEL cmd, id recognizer, id touch)
 		}
 		for (Class up = c; control != Nil && up != Nil; up = class_getSuperclass(up)) {
 			if (up == control) {
-				return false;
+				return taps_in_the_way(class_getName(c));
 			}
 		}
-		if (taps_on_something(class_getName(c)) ||
+		if (taps_on_something(class_getName(c), TAPS_ASK(taps_rect_fn, view, "bounds")(view, bounds).height, whole) ||
 		    (class_getInstanceMethod(c, editing) != NULL && TAPS_ASK(taps_bool_fn, view, "isEditing")(view, editing))) {
-			return false;
+			return taps_in_the_way(class_getName(c));
 		}
 		view = TAPS_ASK(taps_id_fn, view, "superview")(view, sel_registerName("superview"));
 	}
