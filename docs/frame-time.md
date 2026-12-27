@@ -295,3 +295,51 @@ It begins with the chains the interrupt starts (`B2L GPU CHAINS`, behind their m
 
 A picture of 19 ms that came 215 ms after the last one counted as late for the processor, 5 to 14 times in every half minute of boot 175.
 Nobody had asked for it until then: it counts as begun late now (`b2l_pace_cause`).
+
+## Round 166: what a gesture costs, one at a time
+
+Measured on boot 178 (build 156) over the cable, each gesture for half a minute, and then looked for on the computer. What follows has
+not run on the phone yet.
+
+| Gesture | Pictures a second | On the panel | What held it back |
+| --- | --- | --- | --- |
+| Home pages, pauses included | 54.3 | 54.5 | - |
+| Opening and closing Settings | 59.6 | 59.3 | - |
+| Scrolling in Settings | 56.4 | 56.8 | 86 of 1621 a refresh late, ALL begun late; the GPU needs 4.7 ms a picture |
+| Control Center | 39.7 | - | 358 late for the GPU: 10 ms and 102 chains a picture, 316 at most |
+
+### Scrolling: iOS did not know when the panel refreshes
+
+An iPhone's display tells iOS after every picture when it came to the panel. Core Animation takes the refresh's time from that, keeps it in
+a page every app sees, and sets its own timer and every app's display link to it. This kernel answered the question "what can be told of a
+picture?" with an empty list. iOS then asks for nothing, and every timer runs at 60 Hz from wherever it was started: the app that scrolls
+draws at one moment, the server that collects its picture looks at another, and the panel (59.90) drifts through both.
+
+`b2l_told.h` has the format and the reasons, `B2LFramebuffer.cpp` (`told...`) the interrupt that says a refresh has begun. It is on only
+while a picture is awaited. An interrupt that comes late does not make the beat jump. `tests/test_told.py` runs the driver's own functions
+on a made-up controller: 123 000 pictures, every one that was on the panel told once, with its own number and its own refresh.
+
+Found on the way: the ports for iOS's messages were one for all kinds, the last one given; there is one for each kind now.
+
+- a try the first time a build does it (`/usr/local/lib/.b2l-fb-told`): a display server that ends before 1000 pictures is told nothing
+  from then on, as until now; `b2l_fb_told=0` the same.
+- on the phone: `B2L FB TOLD: ... pictures so far: N at the refresh iOS had asked for, N one after it, N later`.
+- "a picture took ... from asking for its page" may read less than before: iOS asks the kernel to wait for a page only when it has not
+  heard yet that the picture before is on the panel.
+
+### Control Center: nothing Core Animation drew was compressed
+
+Panfrost compresses (AFBC) red-first eight bits a channel on a Mali-G76, and not blue-first, which is what Core Animation asks for. A
+texture a compute function writes was in rows, not in tiles. A copy between textures was made by the processor, pixel by pixel. And a
+target iOS said it would not keep was written to memory all the same.
+
+`scripts/mesa/b2l-target/b2l_packed.h` has which textures are turned round: private, one level, one sample, from 128 x 128 up, only drawn
+and sampled. Whoever reads or writes their bytes gets Metal's order back (`tests/test_packed.py`, 20 000 random operations against
+Metal's bytes). `b2l_gpu_pack=0` and `b2l_gpu_drop=0` leave the two halves off. On the phone: `mtl M4: ... N new targets compressed, N MB
+(N undone ...)`.
+
+The bench (`b2l-mtltest`) says what each is worth: `a picture that changes, private textures, {blue first | red first | blue first,
+compute's too}`, and `60 passes of 128x128 / 512x512, each reads the last: N us with the caches flushed between jobs, N us with them kept:
+N pixels differ`. The second is an experiment only the bench can turn on: ARM's own driver may leave the GPU's caches alone between two
+jobs, and with a hundred jobs of 0.1 ms a picture that could be worth a good part of them (`b2l_mali_chain.h`,
+`tests/test_chain_caches.py`).

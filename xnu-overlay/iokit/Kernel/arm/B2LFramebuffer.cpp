@@ -28,6 +28,7 @@
 #include "b2l_ahead.h"
 #include "b2l_shrink.h"
 #include "b2l_early.h"
+#include "b2l_told.h"
 #include <sys/errno.h>
 extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
@@ -41,6 +42,7 @@ extern "C" uint64_t b2l_mali_drawn_chain(void);         /* round 148 (b2l_ahead.
 extern "C" bool b2l_mali_chain_done(uint64_t seq, uint64_t milliseconds);
 extern "C" void b2l_mali_picture_due(uint64_t seq, bool due);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
+extern "C" kern_return_t b2l_spi_attach(unsigned intid, int (*handler)(void *context, unsigned intid), void *context);
 extern "C" void b2l_try_end(const char *path);
 extern "C" bool b2l_try_done(const char *path);
 
@@ -56,6 +58,7 @@ extern "C" bool b2l_try_done(const char *path);
 #include <IOKit/system.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <kern/thread_call.h>
 #include <sys/proc.h>
 #include <arm64/b2l_early.h>
@@ -75,6 +78,7 @@ enum {
 	kB2LFBIsMainDisplay           = 18,
 	kB2LFBGetDotPitch             = 28,
 	kB2LFBNotifications           = 72,
+	kB2LFBFrameInfoSelect         = 73,
 	kB2LFBFrameInfoDescriptor     = 74,
 	kB2LFBSetContrast             = 84,
 	kB2LFBSelectDisplay           = 88,
@@ -88,7 +92,8 @@ enum {
 #define B2L_FB_SWAP_REC_SIZE          0x588
 #define B2L_FB_SWAP_REC_SIZE_27       0x6e0
 #define B2L_FB_LAYERS                 4
-#define B2L_FB_NOTIFY_TYPES           8
+#define B2L_FB_NOTIFY_TYPES           12    /* 0 to 11 in 24B156's IOMobileFramebuffer */
+#define B2L_FB_NOTIFY_FRAME_INFO      3
 #define B2L_FB_NOTIFY_VSYNC           5
 #define B2L_FB_VSYNC_US               16667
 #define B2L_FB_DOT_PITCH              522     /* S10+ panel; geometry still comes from GOP */
@@ -120,6 +125,13 @@ enum {
 #define B2L_DECON_UPDATE              0x60
 #define B2L_DECON_UPDATE_ALL          (1u << 31 | 0x3f)
 #define B2L_DECON_FRAMES              0x2a0           /* refreshes begun since the controller started */
+/* Round 166 (b2l_told.h): INTERRUPT_ENABLE and INTERRUPT_PENDING (written back to clear), the same source; the start of a
+ * refresh is the first of decon_f@19030000's interrupts in the phone's own device tree. */
+#define B2L_DECON_INT_ENABLE          0x40
+#define B2L_DECON_INT_PENDING         0x4c
+#define B2L_DECON_INT_ALL             (1u << 0)
+#define B2L_DECON_INT_START           (1u << 12)
+#define B2L_DECON_START_INTID         (32 + 183)
 #define B2L_DMA0_IRQ                  0x1004          /* DPU_DMA channel 0 */
 #define B2L_DMA0_SRC_SIZE             0x1010
 #define B2L_DMA0_SRC_OFFSET           0x1014
@@ -183,7 +195,7 @@ public:
 	/* One queued presentation (guarded by fLock) and the copy worker. */
 	struct Layer { B2LSurface *s; int32_t sx, sy, dx, dy, w, h; };
 	/* Round 148: the picture's last chain when the GPU was still at it (0: done), and when its drawing began. */
-	struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; uint64_t chain; b2l_fb_picture begun; };
+	struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; uint64_t chain; b2l_fb_picture begun; b2l_told_picture told; };
 	Job           fJob;
 	bool          fBusy;            /* a job is queued or being copied */
 	thread_call_t fCopyCall;
@@ -356,6 +368,26 @@ public:
 	void ringPumpLater(void);
 	bool ringTaken(void);
 	static void ringWorker(thread_call_param_t owner, thread_call_param_t unused);
+	/* Round 166 (b2l_told.h): iOS is told when a picture came to the panel. fTold under fToldLock, interrupts off. */
+	struct b2l_told fTold;
+	struct b2l_told_clock fToldClock;
+	IOSimpleLock *fToldLock;
+	IOInterruptState fToldState;    /* of whoever holds the lock from toldBefore() to toldAfter() */
+	thread_call_t fToldCall;
+	uint32_t      fToldAnswer;      /* B2L_TOLD_UNASKED and on: is there anything to tell? */
+	bool          fToldOn;          /* a client listens */
+	bool          fToldMore;        /* toldBefore() to toldAfter() */
+	uint32_t      fToldCount;
+	void toldStart(void);
+	bool toldAsk(void);
+	void toldListen(void);
+	void toldBefore(unsigned buffer);
+	void toldAfter(void);
+	void toldNow(const Job *job);
+	void toldTell(void);
+	static void toldDecide(void *owner, wait_result_t result);
+	static int toldInterrupt(void *owner, unsigned intid);
+	static void toldWorker(thread_call_param_t owner, thread_call_param_t unused);
 	void programChannel(uint32_t base, uint32_t stride_px, uint32_t w, uint32_t h, uint32_t top);
 
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -376,7 +408,9 @@ class IOMobileFramebufferUserClient : public IOUserClient {
 public:
 	AppleCLCD          *fFB;
 	task_t              fTask;
-	mach_port_t         fPort;
+	mach_port_t         fPort[B2L_FB_NOTIFY_TYPES];  /* one for each kind of message: iOS listens to each on a thread of its own */
+	uint32_t            fPortLast;
+	uint32_t            fToldMask;  /* b2l_told.h: what of a picture it wants to hear */
 	io_user_reference_t fFunc[B2L_FB_NOTIFY_TYPES];
 	io_user_reference_t fRefcon[B2L_FB_NOTIFY_TYPES];
 
@@ -391,7 +425,12 @@ public:
 	/* fLock held: somebody waits for these. */
 	bool wants(uint32_t type) const
 	{
-		return type < B2L_FB_NOTIFY_TYPES && fFunc[type] != 0 && fPort != MACH_PORT_NULL;
+		return type < B2L_FB_NOTIFY_TYPES && fFunc[type] != 0 && port(type) != MACH_PORT_NULL;
+	}
+	/* Its own, or the last one given (until round 166 the only one: a second kind's port took the first one's place). */
+	mach_port_t port(uint32_t type) const
+	{
+		return fPort[type] != MACH_PORT_NULL ? fPort[type] : fPort[fPortLast];
 	}
 	void notify(uint32_t type, const uint64_t *values, uint32_t count);
 };
@@ -538,6 +577,7 @@ AppleCLCD::start(IOService *provider)
 	fScanout = scanout && fDecon != NULL && fDma != NULL;
 	IOLog("B2L FB: scanout from surfaces %s\n", fScanout ? "on" : "off");
 	ringStart();
+	toldStart();
 	int dump = 1;
 	PE_parse_boot_argn("b2l_decon_dump", &dump, sizeof(dump));
 	if (dump) {
@@ -682,7 +722,7 @@ void
 AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 {
 	AppleCLCD *fb = (AppleCLCD *)owner;
-	uint64_t now = mach_absolute_time();
+	uint64_t now = mach_continuous_time();  /* round 166: the library makes mach_absolute_time of it (_kern_egest_timestamp) */
 	uint64_t count = ++fb->fVsyncCount;
 	uint64_t values[6] = {
 		(uint32_t)count, (uint32_t)(count >> 32),
@@ -2468,10 +2508,17 @@ AppleCLCD::ringAsk(unsigned buffer)
 		b2l_pace_shown(&fSeen, frames - fSeenFrame, since);
 		fSeenFrame = frames;
 	}
+	const bool told = __atomic_load_n(&fToldOn, __ATOMIC_ACQUIRE);
+	if (told) {
+		toldBefore(buffer);
+	}
 	fDma[B2L_DMA0_BASE / 4] = fRingBase[buffer];
 	__asm__ volatile("dsb sy":::"memory");
 	fDecon[B2L_DECON_UPDATE / 4] = B2L_DECON_UPDATE_ALL;
 	__asm__ volatile("dsb sy":::"memory");
+	if (told) {
+		toldAfter();
+	}
 	stillTouch();           /* after the request: the first refresh let through finds it */
 }
 
@@ -2599,6 +2646,211 @@ void
 AppleCLCD::ringWorker(thread_call_param_t owner, thread_call_param_t unused __unused)
 {
 	((AppleCLCD *)owner)->ringPump();
+}
+
+/*
+ * Round 166 (b2l_told.h): iOS is told when each picture came to the panel.
+ *
+ * A try the first time a build does it, as with the thread that draws the picture: the display server that hears of its
+ * pictures goes ways it never went here. If it ends before B2L_TOLD_TRIAL of them, the next one is told there is nothing
+ * to hear, as every one was until now; if the phone ends twice, so is every one of this build. b2l_fb_told=0: the same.
+ */
+#define B2L_TOLD_MARK_PATH      "/usr/local/lib/.b2l-fb-told"
+#define B2L_TOLD_TRIAL          1000u
+#define B2L_TOLD_SPIN_US        60u
+enum { B2L_TOLD_UNASKED, B2L_TOLD_ASKING, B2L_TOLD_NO, B2L_TOLD_TRYING, B2L_TOLD_PROVEN };
+
+void
+AppleCLCD::toldStart(void)
+{
+	b2l_told_start(&fTold);
+	/* 59.90 refreshes a second (docs/frame-time.md) */
+	clock_interval_to_absolutetime_interval(16694, NSEC_PER_USEC, &fToldClock.refresh);
+	clock_interval_to_absolutetime_interval(200, NSEC_PER_USEC, &fToldClock.slack);
+	clock_interval_to_absolutetime_interval(100, NSEC_PER_MSEC, &fToldClock.spell);
+	fToldLock = IOSimpleLockAlloc();
+	fToldCall = thread_call_allocate_with_priority(&AppleCLCD::toldWorker, this, THREAD_CALL_PRIORITY_KERNEL_HIGH);
+}
+
+/* A thread of its own, for the mark on the disk; it stays until the try is over. */
+void
+AppleCLCD::toldDecide(void *owner, wait_result_t result __unused)
+{
+	AppleCLCD *self = (AppleCLCD *)owner;
+	const char *why = NULL;
+	bool proven = false;
+	int wanted = 1;
+
+	PE_parse_boot_argn("b2l_fb_told", &wanted, sizeof(wanted));
+	if (!wanted) {
+		why = "b2l_fb_told=0";
+	} else if (!self->fFlip.on || self->fToldLock == NULL || self->fToldCall == NULL) {
+		why = "one buffer";
+	} else if (!(proven = b2l_try_done(B2L_TOLD_MARK_PATH)) && !b2l_try_begin(B2L_TOLD_MARK_PATH)) {
+		why = "TWO TRIES NEVER ENDED (" B2L_TOLD_MARK_PATH "), or no mark can be written";
+	} else {
+		self->fDecon[B2L_DECON_INT_PENDING / 4] = B2L_DECON_INT_START;
+		if (b2l_spi_attach(B2L_DECON_START_INTID, &AppleCLCD::toldInterrupt, self) != KERN_SUCCESS) {
+			why = "no interrupt";
+			b2l_try_end(B2L_TOLD_MARK_PATH);
+		}
+	}
+	b2l_diag_record("B2L FB TOLD: %s%s\n", why == NULL ? "iOS hears when its pictures come to the panel" : "off: ",
+	    why != NULL ? why : proven ? "" : " (a try)");
+	__atomic_store_n(&self->fToldAnswer, why != NULL ? B2L_TOLD_NO : proven ? B2L_TOLD_PROVEN : B2L_TOLD_TRYING, __ATOMIC_RELEASE);
+	while (__atomic_load_n(&self->fToldAnswer, __ATOMIC_ACQUIRE) == B2L_TOLD_TRYING) {
+		if (__atomic_load_n(&self->fToldCount, __ATOMIC_RELAXED) >= B2L_TOLD_TRIAL) {
+			b2l_try_end(B2L_TOLD_MARK_PATH);
+			__atomic_store_n(&self->fToldAnswer, B2L_TOLD_PROVEN, __ATOMIC_RELEASE);
+			b2l_diag_record("B2L FB TOLD: the try is over\n");
+			break;
+		}
+		IOSleep(2000);
+	}
+	thread_terminate(current_thread());
+}
+
+/* Is there anything to tell of a picture? A client's question; no lock held. */
+bool
+AppleCLCD::toldAsk(void)
+{
+	uint32_t was = B2L_TOLD_UNASKED;
+
+	if (__atomic_compare_exchange_n(&fToldAnswer, &was, B2L_TOLD_ASKING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		thread_t thread;
+		if (kernel_thread_start(&AppleCLCD::toldDecide, this, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		} else {
+			__atomic_store_n(&fToldAnswer, B2L_TOLD_NO, __ATOMIC_RELEASE);
+		}
+	}
+	while ((was = __atomic_load_n(&fToldAnswer, __ATOMIC_ACQUIRE)) == B2L_TOLD_ASKING) {
+		IOSleep(2);
+	}
+	return was == B2L_TOLD_TRYING || was == B2L_TOLD_PROVEN;
+}
+
+/* fLock held, after a client said what it wants to hear, or went. */
+void
+AppleCLCD::toldListen(void)
+{
+	bool on = false;
+
+	for (unsigned int i = 0; i < fClients->getCount(); i++) {
+		IOMobileFramebufferUserClient *client = (IOMobileFramebufferUserClient *)fClients->getObject(i);
+		on |= client->fToldMask != 0 && client->wants(B2L_FB_NOTIFY_FRAME_INFO);
+	}
+	__atomic_store_n(&fToldOn, on, __ATOMIC_RELEASE);
+}
+
+/* Around the request for `buffer`, so that a refresh that begins meanwhile is not taken for the one that took it: what
+ * began before is cleared first, and what comes is heard once the request is made. */
+void
+AppleCLCD::toldBefore(unsigned buffer)
+{
+	const IOInterruptState state = IOSimpleLockLockDisableInterrupt(fToldLock);
+	fToldState = state;
+	fToldMore = b2l_told_ask(&fTold, buffer, ringTaken(), mach_absolute_time(), &fToldClock);
+	fDecon[B2L_DECON_INT_PENDING / 4] = B2L_DECON_INT_START;
+}
+
+void
+AppleCLCD::toldAfter(void)
+{
+	const IOInterruptState state = fToldState;
+	const bool more = fToldMore;
+	fDecon[B2L_DECON_INT_ENABLE / 4] = fDecon[B2L_DECON_INT_ENABLE / 4] | B2L_DECON_INT_START | B2L_DECON_INT_ALL;
+	IOSimpleLockUnlockEnableInterrupt(fToldLock, state);
+	if (more) {
+		thread_call_enter(fToldCall);
+	}
+}
+
+/* A picture no refresh was watched for. */
+void
+AppleCLCD::toldNow(const Job *job)
+{
+	if (job->count == 0 || !__atomic_load_n(&fToldOn, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	const IOInterruptState state = IOSimpleLockLockDisableInterrupt(fToldLock);
+	const bool tell = b2l_told_now(&fTold, job->told, mach_absolute_time(), &fToldClock);
+	IOSimpleLockUnlockEnableInterrupt(fToldLock, state);
+	if (tell) {
+		thread_call_enter(fToldCall);
+	}
+}
+
+/* Interrupt context: a refresh has begun. */
+int
+AppleCLCD::toldInterrupt(void *owner, unsigned intid __unused)
+{
+	AppleCLCD *self = (AppleCLCD *)owner;
+	const uint64_t now = mach_absolute_time();
+	bool tell = false;
+
+	IOSimpleLockLock(self->fToldLock);
+	const uint32_t began = self->fDecon[B2L_DECON_INT_PENDING / 4] & B2L_DECON_INT_START;
+	if (began) {
+		self->fDecon[B2L_DECON_INT_PENDING / 4] = B2L_DECON_INT_START;
+		if (self->fTold.asked >= 0) {
+			/* it is being taken: the register may be a moment behind. (Only a refresh that began in the instant between
+			 * toldBefore()'s clearing and the request has not taken it; then the next one does.) */
+			for (unsigned us = 0; !self->ringTaken() && us < B2L_TOLD_SPIN_US; us++) {
+				IODelay(1);
+			}
+			tell = b2l_told_refresh(&self->fTold, now, self->ringTaken(), &self->fToldClock);
+		}
+	}
+	if (self->fTold.asked < 0) {
+		self->fDecon[B2L_DECON_INT_ENABLE / 4] = self->fDecon[B2L_DECON_INT_ENABLE / 4] & ~B2L_DECON_INT_START;
+	}
+	IOSimpleLockUnlock(self->fToldLock);
+	if (tell) {
+		thread_call_enter(self->fToldCall);
+	}
+	return began != 0;
+}
+
+void
+AppleCLCD::toldTell(void)
+{
+	struct b2l_told_one one;
+
+	for (;;) {
+		const uint64_t ahead = mach_continuous_time() - mach_absolute_time();
+		IOInterruptState state = IOSimpleLockLockDisableInterrupt(fToldLock);
+		const bool any = b2l_told_take(&fTold, &one);
+		if (any) {
+			b2l_told_count(&fTold, &one, ahead, &fToldClock);
+		}
+		const struct b2l_told t = fTold;
+		IOSimpleLockUnlockEnableInterrupt(fToldLock, state);
+		if (!any) {
+			return;
+		}
+		IOLockLock(fLock);
+		for (unsigned int i = 0; i < fClients->getCount(); i++) {
+			IOMobileFramebufferUserClient *client = (IOMobileFramebufferUserClient *)fClients->getObject(i);
+			if (client->fToldMask != 0) {
+				uint64_t values[B2L_TOLD_VALUES];
+				const uint32_t n = b2l_told_pack(values, &one, ahead, client->fToldMask);
+				client->notify(B2L_FB_NOTIFY_FRAME_INFO, values, n);
+			}
+		}
+		IOLockUnlock(fLock);
+		const uint32_t told = __atomic_add_fetch(&fToldCount, 1, __ATOMIC_RELAXED);
+		if (told == 100 || told % 3600 == 0) {
+			b2l_diag_record("B2L FB TOLD: %u pictures so far: %llu at the refresh iOS had asked for, %llu one after it, %llu "
+			    "later; %llu interrupts came late, %llu pictures had no room\n", told, t.due, t.one, t.more, t.late, t.lost);
+		}
+	}
+}
+
+void
+AppleCLCD::toldWorker(thread_call_param_t owner, thread_call_param_t unused __unused)
+{
+	((AppleCLCD *)owner)->toldTell();
 }
 
 /* Rounds 139 and 140 (b2l_flip.h): pictures ready, those never seen because newer ones took their place, those that
@@ -2794,6 +3046,7 @@ AppleCLCD::runCopy(void)
 			}
 			s->release();
 		}
+		toldNow(&job);
 		IOLockLock(fLock);
 		if (full) fShadowValid = true;
 		fBusy = false;
@@ -2828,7 +3081,12 @@ AppleCLCD::runCopy(void)
 			const bool there = b2l_mali_present_scaled(s->id, panel->id, fOutWidth, fOutHeight, &gpuNS);
 			if (job.chain != 0) b2l_mali_picture_due(job.chain, false);
 			if (there) {
-				if (fFlip.on) ringShow(buffer);
+				if (fFlip.on) {
+					fTold.in[buffer] = job.told;    /* nobody else looks at it before ringShow() */
+					ringShow(buffer);
+				} else {
+					toldNow(&job);
+				}
 				uint64_t ticks = mach_absolute_time() - gpuStart;
 				b2l_fb_copy_note(ticks);
 				if (fGpuLogs < 12) {
@@ -2881,6 +3139,7 @@ AppleCLCD::runCopy(void)
 		}
 		__asm__ volatile("dsb sy":::"memory");
 		pointAtPanel();         /* round 139: the CPU draws into the boot loader's buffer */
+		toldNow(&job);
 		uint64_t scaledTicks = mach_absolute_time() - scaledStart;
 		if (scaledCopies) b2l_fb_copy_note(scaledTicks);
 		IOLockLock(fLock);
@@ -2899,6 +3158,7 @@ AppleCLCD::runCopy(void)
 		IOLockUnlock(fLock);
 		return;
 	}
+	toldNow(&job);
 	if (job.count == 1 && flipTo(job.layer[0].s, &job.layer[0])) {
 		job.layer[0].s->release();
 		IOLockLock(fLock);
@@ -3009,6 +3269,8 @@ AppleCLCD::swap(const uint8_t *rec)
 	job.count = 0;
 	job.chain = b2l_mali_drawn_chain();
 	job.begun = b2l_fb_pace_taken(job.chain != 0);
+	job.told.swap = get32(rec, 0x98);
+	job.told.requested = get32(rec, 0) | (uint64_t)get32(rec, 4) << 32;     /* b2l_told.h */
 	for (uint32_t layer = 0; layer < B2L_FB_LAYERS; layer++) {
 		uint32_t id = get32(rec, 0x9c + 4 * layer);
 		const uint8_t *a = rec + 0xac + 16 * layer;
@@ -3116,12 +3378,25 @@ IOMobileFramebufferUserClient::clientClose(void)
 {
 	if (fFB != NULL) {
 		fFB->removeClient(this);
+		mach_port_t old[B2L_FB_NOTIFY_TYPES];
 		IOLockLock(fFB->fLock);
-		mach_port_t old = fPort;
-		fPort = MACH_PORT_NULL;
+		memcpy(old, fPort, sizeof(old));
+		bzero(fPort, sizeof(fPort));
+		const bool heard = fToldMask != 0;
+		fToldMask = 0;
+		fFB->toldListen();
 		IOLockUnlock(fFB->fLock);
-		if (old != MACH_PORT_NULL) {
-			releaseNotificationPort(old);
+		for (unsigned i = 0; i < B2L_FB_NOTIFY_TYPES; i++) {
+			if (old[i] != MACH_PORT_NULL) {
+				releaseNotificationPort(old[i]);
+			}
+		}
+		/* Round 166: who heard of its pictures is gone before the try was over: the next one does as it always did. */
+		uint32_t trying = B2L_TOLD_TRYING;
+		if (heard && __atomic_compare_exchange_n(&fFB->fToldAnswer, &trying, B2L_TOLD_NO, false, __ATOMIC_ACQ_REL,
+		    __ATOMIC_RELAXED)) {
+			b2l_diag_record("B2L FB TOLD: off until the next start: the display server ended after %u pictures\n",
+			    __atomic_load_n(&fFB->fToldCount, __ATOMIC_RELAXED));
 		}
 	}
 	terminate();
@@ -3129,13 +3404,16 @@ IOMobileFramebufferUserClient::clientClose(void)
 }
 
 IOReturn
-IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, __unused UInt32 type,
+IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
     __unused io_user_reference_t refCon)
 {
 	mach_port_t old;
+	const uint32_t slot = type < B2L_FB_NOTIFY_TYPES ? type : B2L_FB_NOTIFY_TYPES - 1;
 	IOLockLock(fFB->fLock);
-	old = fPort;
-	fPort = port;
+	old = fPort[slot];
+	fPort[slot] = port;
+	fPortLast = slot;
+	fFB->toldListen();
 	if (wants(B2L_FB_NOTIFY_VSYNC)) {
 		fFB->vsyncStart();
 	}
@@ -3156,7 +3434,7 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
 		return;
 	}
 	bzero(ref, sizeof(ref));
-	setAsyncReference64(ref, fPort, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
+	setAsyncReference64(ref, port(type), (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
 	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
 	    kIOUserNotifyOptionCanDrop);
 }
@@ -3184,19 +3462,34 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		    args->structureInputSize != 0 || args->structureInputDescriptor != NULL) {
 			return kIOReturnBadArgument;
 		}
-		if (args->scalarInput[0] != 0) return kIOReturnBadArgument;
+		/* Round 166 (b2l_told.h): the names of what is told of a picture, one a call. With none, native enumeration
+		 * (_InfoKeyInitialize) stops at the count of zero and iOS asks for no message. */
+		const uint32_t names = fFB->toldAsk() ? B2L_TOLD_NAMES : 0;
+		if (args->scalarInput[0] != 0 && args->scalarInput[0] >= names) return kIOReturnBadArgument;
 		if (args->structureOutputDescriptor != NULL) return kIOReturnUnsupported;
 		if (args->scalarOutputCount != 2 || args->scalarOutput == NULL ||
 		    args->structureOutputSize != 64 || args->structureOutput == NULL) {
 			return kIOReturnNoSpace;
 		}
-		/* Fixed CPU scanout has no frame-info profiles. Native enumeration
-		 * at 0x2294bde68 accepts descriptor count zero without reading a name. */
-		bzero(args->structureOutput, 64);
+		bzero(args->structureOutput, B2L_TOLD_NAME_BYTES);
+		if (names != 0) {
+			strlcpy((char *)args->structureOutput, b2l_told_name[args->scalarInput[0]], B2L_TOLD_NAME_BYTES);
+		}
 		args->structureOutputSize = 64;
-		outCount = 2; /* count = 0, selected index = 0 */
+		out[0] = names;
+		outCount = 2; /* the second: 0, a message on the port of type 3 (1 would be a queue in shared memory) */
 		break;
 	}
+	case kB2LFBFrameInfoSelect:     /* {3, the names wanted, a bit each} */
+		if (args->scalarInputCount != 2 || args->scalarInput == NULL || args->scalarInput[0] != B2L_FB_NOTIFY_FRAME_INFO ||
+		    (args->scalarInput[1] & ~(uint64_t)B2L_TOLD_ALL)) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(fFB->fLock);
+		fToldMask = (uint32_t)args->scalarInput[1];
+		fFB->toldListen();
+		IOLockUnlock(fFB->fLock);
+		break;
 	case kB2LFBSetContrast: {
 		uint32_t contrastBits;
 		if (args->scalarInputCount != 0 || args->structureInputDescriptor != NULL ||
@@ -3269,6 +3562,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			if (wants(B2L_FB_NOTIFY_VSYNC)) {
 				fFB->vsyncStart();
 			}
+			fFB->toldListen();
 			IOLockUnlock(fFB->fLock);
 			char name[32];
 			proc_selfname(name, sizeof(name));
@@ -3315,7 +3609,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
     for(uint32_t i=0;i<outCount;++i)args->scalarOutput[i]=out[i];
     args->scalarOutputCount=outCount;
 
-	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL && selector != kB2LFBFrameInfoDescriptor) {
 		bzero(args->structureOutput, args->structureOutputSize);
 	}
 	if (selector >= 64 || !(b2l_fb_logged & (1ULL << selector))) {

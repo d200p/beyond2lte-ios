@@ -10,7 +10,7 @@ tail=s[s.index('    if(outCount &&'):s.index('\tif (selector >= 64')]
 code=r'''#include <cassert>
 #include <cstdint>
 #include <cstring>
-#include <strings.h>
+#define bzero(p,n) memset((p),0,(n))
 #include <cstddef>
 #include <initializer_list>
 using IOReturn=int;
@@ -23,6 +23,13 @@ struct Args {
  void *structureInputDescriptor,*structureOutputDescriptor;
 };
 ''' + enums + r'''
+#include "b2l_told.h"
+#define B2L_FB_NOTIFY_FRAME_INFO 3
+static size_t strlcpy_(char *to,const char *from,size_t n){size_t l=strlen(from);if(n){size_t c=l<n-1?l:n-1;memcpy(to,from,c);to[c]=0;}return l;}
+#define strlcpy strlcpy_
+static int locked;static void IOLockLock(int*){assert(!locked);locked=1;}static void IOLockUnlock(int*){assert(locked);locked=0;}
+static struct Display {bool tells;int lock,*fLock=&lock;unsigned listened;bool toldAsk(){assert(!locked);return tells;}void toldListen(){assert(locked);listened++;}} display,*fFB=&display;
+static uint32_t fToldMask;
 static IOReturn call(unsigned selector,Args *args) {
  if (args == NULL) return kIOReturnBadArgument;
  IOReturn ret=kIOReturnSuccess;uint64_t out[2]={0,0};uint32_t outCount=0;
@@ -52,6 +59,21 @@ int main() {
   assert(out[0]==9&&out[1]==9&&b.structureOutputSize==before);
   for(uint8_t v:buf)assert(v==0xa5);
  }
+ /* round 166: the names of what is told of a picture, one a call, as _InfoKeyInitialize asks for them: the count from the first,
+  * and none past it; then the mask of those wanted */
+ Args mask{};uint64_t want[2]={3,3};mask.scalarInputCount=2;mask.scalarInput=want;
+ display.tells=true;
+ for(in=0;in<4;++in) {
+  memset(buf,0xa5,sizeof(buf));out[0]=out[1]=out[2]=9;Args b{1,2,&in,out,0,64,nullptr,buf+1,nullptr,nullptr};
+  if(in>=B2L_TOLD_NAMES){assert(call(74,&b)==kIOReturnBadArgument&&out[0]==9&&buf[1]==0xa5);continue;}
+  assert(call(74,&b)==0&&out[0]==B2L_TOLD_NAMES&&out[1]==0&&out[2]==9&&buf[0]==0xa5&&buf[65]==0xa5);
+  assert(!strcmp((char*)buf+1,in==0?"Presentation_time":"Requested_presentation"));
+  for(size_t i=1+strlen((char*)buf+1);i<65;++i)assert(buf[i]==0);
+ }
+ display.tells=false;in=0;
+ assert(call(73,&mask)==0&&fToldMask==3&&display.listened==1);want[1]=0;assert(call(73,&mask)==0&&fToldMask==0);
+ want[1]=4;assert(call(73,&mask)==kIOReturnBadArgument);want[1]=1;want[0]=5;assert(call(73,&mask)==kIOReturnBadArgument);
+ want[0]=3;mask.scalarInputCount=1;assert(call(73,&mask)==kIOReturnBadArgument&&fToldMask==0&&!locked);
  uint32_t neutral=0x3f800000;Args contrast{};contrast.structureInput=&neutral;contrast.structureInputSize=4;
  assert(call(84,&contrast)==0);
  for(uint32_t v:{0U,0x3f000000U,0x7fc00000U,0x7f800000U}) {neutral=v;assert(call(84,&contrast)==kIOReturnUnsupported);}
@@ -67,6 +89,6 @@ int main() {
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-fb-query-') as tmp:
  tmp=Path(tmp);src=tmp/'check.cpp';src.write_text(code);binary=tmp/'check'
- subprocess.run(['clang++','-std=c++17','-g','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(src),'-o',str(binary)],check=True)
+ subprocess.run(['clang++','-I',str(root/'xnu-overlay/iokit/Kernel/arm'),'-std=c++17','-g','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(src),'-o',str(binary)],check=True)
  subprocess.run([str(binary)],check=True)
 print('PASS: actual framebuffer descriptor, identity contrast and main display ABI dispatch (ASan/UBSan)')

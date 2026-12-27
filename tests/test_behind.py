@@ -33,6 +33,7 @@ SRC = r'''
 #include "b2l_flip.h"
 #include "b2l_behind.h"
 #include "b2l_ahead.h"
+#include "b2l_told.h"
 #include "b2l_early.h"
 struct b2l_fb_picture { uint64_t from, chains; };
 #ifndef __unused
@@ -140,7 +141,7 @@ public:
 	uint32_t fPerfSwaps = 0, fPerfCopies = 0, fPerfFull = 0, fPerfWaits = 0, fCopyLogs = 64;
 	uint64_t fPerfPixels = 0, fPerfTicks = 0, fPerfMaxTicks = 0, fPerfWritten = 0, fPerfWaitTicks = 0;
 	struct Layer { B2LSurface *s; int32_t sx, sy, dx, dy, w, h; };
-	struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; uint64_t chain; b2l_fb_picture begun; };
+	struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; uint64_t chain; b2l_fb_picture begun; b2l_told_picture told; };
 	Job fJob{};
 	bool fBusy = false;
 	thread_call_t fCopyCall = nullptr;
@@ -168,7 +169,12 @@ public:
 	bool flipTo(B2LSurface *, const Layer *) { return false; }
 	void pointAtPanel() {}
 	B2LSurface *ringTarget(unsigned *b) { *b = 1; return &panel; }
-	void ringShow(unsigned) {}
+	/* round 166 (tests/test_told.py): every picture ends once, on the panel or told of at once, with its own swap's number */
+	struct b2l_told fTold{};
+	uint32_t last_ended = 0, ended = 0;
+	void end(uint32_t swap) { assert(swap > last_ended); last_ended = swap; ended++; }
+	void ringShow(unsigned b) { end(fTold.in[b].swap); }
+	void toldNow(const Job *job) { if (job->count != 0) end(job->told.swap); }
 	bool copyScaled(B2LSurface *s, const Layer *, bool, uint64_t *, uint64_t *, bool *cover);
 };
 static AppleCLCD fb;

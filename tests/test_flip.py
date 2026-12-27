@@ -82,6 +82,7 @@ struct AppleCLCD {
 	bool fHoldFrames = true, fHeldForPanel = false, fStillWanted = true, fStill = false, fStillSet = false;
 	uint64_t fStillSince = 0, fStillBegan = 0, fStillTicks = 0; uint32_t fStillTimes = 0; thread_call_t fStillCall = nullptr;
 	bool holdFrames(bool hold); void triggerApply(); void stillTouch(); void stillLook();
+	bool fToldOn = false; void toldBefore(unsigned) { abort(); } void toldAfter() { abort(); }     /* tests/test_told.py */
 };
 static unsigned gB2LFlipWanted = B2L_FLIP_QUEUE;
 ''' + FB[FB.index('static const char *\nb2l_flip_name('):FB.index('\n}\n', FB.index('b2l_flip_name(')) + 3] + ''.join(

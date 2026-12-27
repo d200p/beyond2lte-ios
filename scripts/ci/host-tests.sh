@@ -189,6 +189,7 @@ python3 tests/test_answer.py
 python3 tests/test_cputop.py
 python3 tests/test_kernel_checks.py
 python3 tests/test_flip.py
+python3 tests/test_told.py
 python3 tests/test_framebuffer_swap.py
 python3 tests/test_touch_inset.py
 python3 tests/test_touch_still.py

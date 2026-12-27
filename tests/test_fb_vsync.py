@@ -20,7 +20,7 @@ SRC = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
-#define B2L_FB_NOTIFY_TYPES 8
+#define B2L_FB_NOTIFY_TYPES 12
 #define B2L_FB_NOTIFY_VSYNC 5
 #define B2L_FB_VSYNC_US 16667
 #define MACH_PORT_NULL 0
@@ -33,14 +33,14 @@ static void IOLockLock(IOLock *) { assert(!locked); locked = 1; }
 static void IOLockUnlock(IOLock *) { assert(locked); locked = 0; }
 static void IOLog(const char *, ...) {}
 static void b2l_diag_record(const char *, ...) {}
-static uint64_t mach_absolute_time() { return 7; }
+static uint64_t mach_continuous_time() { return 7; }
 static void releaseNotificationPort(mach_port_t) {}
 struct OSObject {};
 struct IOTimerEventSource { int set; void setTimeoutUS(unsigned us) { assert(us == B2L_FB_VSYNC_US && locked); set++; } };
 struct AppleCLCD;
 struct Arguments { uint32_t scalarInputCount; const uint64_t *scalarInput; };
 struct IOMobileFramebufferUserClient {
-	AppleCLCD *fFB; mach_port_t fPort; io_user_reference_t fFunc[B2L_FB_NOTIFY_TYPES], fRefcon[B2L_FB_NOTIFY_TYPES];
+	AppleCLCD *fFB; mach_port_t fPort[B2L_FB_NOTIFY_TYPES]; uint32_t fPortLast; io_user_reference_t fFunc[B2L_FB_NOTIFY_TYPES], fRefcon[B2L_FB_NOTIFY_TYPES];
 ''' + wants + r'''
 	void notify(uint32_t type, const uint64_t *, uint32_t) { sent += wants(type); }
 	IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon);
@@ -51,6 +51,7 @@ struct AppleCLCD : OSObject {
 	IOTimerEventSource *fVsync; uint64_t fVsyncCount; bool fVsyncRuns; uint8_t *fProbe; IOLock *fLock; Clients *fClients;
 	void probeTick() {}
 	void vsyncStart();
+	unsigned listened; void toldListen() { assert(locked); listened++; }
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
 };
 ''' + function("AppleCLCD::vsyncStart", "void") + function("AppleCLCD::vsyncFired", "void") + register + r'''
