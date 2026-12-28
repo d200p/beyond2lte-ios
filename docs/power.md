@@ -389,5 +389,21 @@ Looked at and left as it is:
   GPU is at 702 MHz whenever it works. Light animations could save 150 to 200 mW, but a clock too low shows as a picture late: it wants
   measuring on the phone first.
 - **Processors 4, 6 and 7** almost never lose their power with the display on. Their thresholds are the stock kernel's; 30 to 50 mW.
-- **The charger.** With a cable in, the battery was never seen to take more than 560 mA. Nothing in this kernel sets the charger's
-  limits; since this round they are read and said when a cable comes (`the charger may ask the cable for`).
+- **The charger.** With a cable in, the battery was never seen to take more than 560 mA: nothing in this kernel set the charger's
+  limits. That was the state when this was written; what came of it is the next section.
+
+### Round 171, after both kernels were read (`two-kernels.md`)
+
+- **Charging by what the cable gives** (`b2l_charge.h`, `tests/test_charge.py`): the port, then the temperatures of battery, charger and socket,
+  then what a weak charger can hold. At most 1500 mA (`b2l_charge_most=`, 2100 is stock's); a computer 550 as before. To read: `B2L CHARGE`.
+- **The charge limit** of Settings > Battery (`b2l_smc.h`, `tests/test_smc.py`): `B2L CHARGE: iOS wants the battery charged to N%`.
+- **Low Power Mode**: SpringBoard tells the kernel (`kern.b2l_low_power`). With the display on the two larger clusters stay at 1222 and
+  1378 MHz under a finger too, and the GPU works at 572 MHz at most; a car's pictures are let alone. `B2L POWER: Low Power Mode on`.
+- **The display's clock** 333 and 200 MHz for 640 (`docs/brightness-bringup.md`), the panel off by its own supply chip in the dark.
+- **Five chips without a use, and the video block**, have no power: `B2L IDLE`, `B2L BLOCKS: mfc`.
+- **The GPU's block without power** under a lit picture that stands still (`b2l_gpu_lit_rest=0`: as before).
+- **Two radios that raise a line** where they were asked 20 and 33 times a second (`b2l_wake_pins=0`), a radio that hears one announcement in
+  three and answers the router by itself.
+- **The battery's gauge** is told the battery's temperature: it reckons resistance and what is left by it.
+
+None of it has been on the phone: build 160 will say what each is worth.

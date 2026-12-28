@@ -691,7 +691,10 @@ bypass), `use-cache-coherency = "false"` (rings and buffers uncached, or
 cleaned/invalidated around each use), `use-msi = "false"` (the legacy
 interrupt, SPI 0xfd, or polling); `use-ia` only drives a PHY CDR-reset
 sequencer. Bus mastering is still off on both sides, so until mode 13 the
-chip cannot reach host memory at all.
+chip cannot reach host memory at all. (Round 171: the tree on the phone itself,
+read in its recovery, says `true` for the SysMMU and for cache coherency. Stock
+has both on; here the SysMMU stays in bypass and the CPU cleans the buffers,
+which is right either way, only slower.)
 
 Boot 73 (build 71) ran mode 12 again with the same result. The shared area
 was at `0x24f8bc` again, while the console (`0x2e9768`) and `ring_info`
@@ -2090,3 +2093,17 @@ To read: "iOS asked for what is known already: N networks, without the radio". T
 Since round 144 iOS is told of the signal while the phone is joined (event 39: 17 times in boot 160), and the bars follow it. The
 channel and its band were missing, so iOS wrote "Channel: 0, Unknown" beside a good figure. They are filled in from the joined
 network's own channel (`b2l_wifi_signal.h`, +0x244 and +0x248; `tests/test_wifi_signal.py`).
+
+### Round 171: networks without a key, and a radio that sleeps deeper
+
+- **An open network** (a hotel's, a bar's) can be joined: no cipher, no key management, no handshake. A network asked for with a key is never
+  joined through a stranger's open one of the same name, nor the other way round. `tests/test_wifi_open.py`.
+- **In the dark** the radio hears one in three of the beacons that announce something for everybody (`b2l_wifi_skip=0`: each), and has the
+  access point keep what is for the phone for ten of them. After ten minutes the chip is asked how it slept: `the chip's own account`.
+- **WLAN_HOST_WAKE** (GPA0-7) tells of a message; the thread no longer looks 20 times a second (`b2l_wake_pins=0`).
+- **ARP.** A router's "who has this address?" woke the phone for half a second each time. While the phone sleeps the chip answers with the
+  address it was given (`arpoe`, `arp_ol`, `arp_hostip`); the filter that let the question through is left out meanwhile. `b2l_wifi_arp=0`:
+  as before. The same for IPv6 (`ndoe`) is not done: a router asks by the phone's own address first, which wakes it and is answered.
+- **Manners** of the stock driver, once a link: a word every 30 s so that no access point forgets the phone, twelve tries at the edge of the
+  reach, frames in a row unless Bluetooth has a link (`b2l_wifi_manners=0`). `lpc`, `txbf` and `vht_features` are only read and said.
+- `awdl0` is there and says that it is down, so that iOS need not look for it every two seconds (`b2l_awdl=0`).

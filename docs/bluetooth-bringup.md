@@ -290,3 +290,7 @@ offers no such interface, and the S10's Wi-Fi firmware (18.41.117) has no comman
 
 To read: `the line at 750000 baud ...: THE CHIP FOLLOWS` twice, `waited N ms for the chip, once`, no `RESPAWN: /usr/sbin/bluetoothd`.
 
+### Round 171: the chip says when it has something
+
+At rest the kernel asked the serial line 33 times a second whether something had come. BT_HOST_WAKE (GPA2-3) rises when it has:
+the thread sleeps until then (`iokit/Kernel/arm/B2LWakePins.h`, `b2l_wake_pins=0`: as before). With a link up nothing changes.

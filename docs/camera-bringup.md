@@ -149,7 +149,7 @@ The step goes after the sensor hub's and before the image is padded.
 - `/dev/hakios-camera` is open to all, so that cameracaptured has it; an app
   that opens it itself, without iOS's question to the user, is refused, and so is
   a program the kernel cannot name.
-- The sensors' and modules' EEPROMs are neither written nor read.
+- The sensors' and modules' EEPROMs are never written. (Read since round 171: below.)
 
 ## Boot arguments
 
@@ -683,3 +683,14 @@ bent lines (iOS straightens nothing either unless asked), raw files, a gain map 
 To read: `B2L CAMERA`'s `every pixel: ... (N said to be it were not)`, `the lights by a frame N times darker`, `its edges are N hundredths of a site
 wide, its black is at N thousandths of white`. Tests: `test_camera_look.py`, `test_camera_super.py`, `test_camera_merge.py`, `test_camera_whole.py`, `test_camera_af.py`,
 `test_camera_model.py`, `test_camera_driver.py`.
+
+## Round 171: what the stock driver knows of these cameras
+
+- A frame that lost something on its way (the link's or the memory writer's own error bits) is not given to iOS, three in a row at most.
+- Under lamps on the mains an exposure from 10 ms on is a whole number of the light's beats, so that the picture does not pulse
+  (`cam_beat=8333` where the mains have 60 Hz, `0`: not minded).
+- The telephoto's window is centred where its maker measured the lens's middle (its EEPROM says it). The module's reference white is said.
+- Each lens's shade, a table of its maker's, is read once and left on the phone (`/usr/local/lib/.b2l-lens-N`) to be understood; it is not
+  used yet, and it stays private.
+- The wide sensor counts lines by four when it joins them, by two otherwise; the memory's clock does not fall while frames come; the iris
+  is told its place twice, as the stock driver does.

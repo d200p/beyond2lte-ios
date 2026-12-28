@@ -3,7 +3,7 @@
  *
  * Register meanings follow the MAX77705 (ModelGauge m5) register map used by
  * the S10+ (stock device tree: max77705-fuelgauge, fuelgauge,fg_resistor = 2,
- * i.e. a 5 mOhm sense resistor). Only reads are ever performed.
+ * i.e. a 5 mOhm sense resistor). Nothing here writes.
  *   fuel gauge (I2C 0x36): RepCap 0x05, RepSOC 0x06, Temp 0x08, VCell 0x09,
  *     Current 0x0A, AvgCurrent 0x0B, FullCapRep 0x10, TTE 0x11, RCell 0x14, Cycles 0x17,
  *     DesignCap 0x18, TTF 0x20, FullCapNom 0x23, VEmpty 0x3A; 16-bit little endian.

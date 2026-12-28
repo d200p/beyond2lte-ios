@@ -135,3 +135,12 @@ video block: ...` or `stays with iOS's encoder: <why>`.
 
 Left: HEVC (HEIC photographs stay with iOS's software encoder), and other
 clock rates: the block runs at what the boot chain left.
+
+### Round 171: power only while it is used
+
+The boot chain leaves the block's domain on, and once opened it stayed on until the next start; it was on for whoever never played a film
+too. Twenty to forty seconds after the last client, its processor is stopped, its SysMMUs shut, what the domain forgets is kept (the list
+is the stock kernel's), the monitor is told and the power goes. The next client starts the firmware again; the tests of the first start are
+not repeated. The first time in a boot is tried under a mark of its own (`/usr/local/lib/.b2l-video-off`), the first return under
+the block's old one. `b2l_mfc_rest=0`: as before. To read: `B2L BLOCKS: mfc, the video's, has no power until somebody wants it`,
+`B2L MFC: power: it runs again after a rest without power, in N us`.

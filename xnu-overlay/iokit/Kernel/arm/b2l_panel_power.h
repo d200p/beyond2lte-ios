@@ -16,7 +16,8 @@
  * left as it always was for the rest of the boot; one that fails later is given its power anew once, and then never cut again.
  *
  * The supply chip hangs on two wires (GPM10-0 clock, GPM11-0 data) that nobody else uses; they are moved by hand here, and only
- * while a byte is said. Only its enable register is ever written, and only the three bits of the panel's supplies.
+ * while a byte is said. Of its switches only the enable register is ever written, and only the three bits
+ * of the panel's supplies; the other register written is its meter's (b2l_panel_meter.h).
  *
  * Nothing but C's own types: tests/test_panel_power.py compiles this file as it is.
  */

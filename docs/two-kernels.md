@@ -64,3 +64,49 @@ All but the watchdog are under one mark on the disk (`bsd/dev/b2l_try.h`): a ker
 
 **The GPU's heat** in steps, 650, 572, 433, 325 MHz, one at each look from 85 degrees on, the boot chain's clock only at 90. It fell
 from 702 MHz to the lowest at 85 and stayed there until 75.
+
+**Charging** (`b2l_charge.h`). Nothing had set the charger's two limits since the boot loader: the battery took 560 mA at most, whatever
+was at the other end, and only the chip's own protection knew heat from cold. The limits follow the port, the battery, the charger and
+the socket now: a computer as before, a wall charger 1500 mA at most (`b2l_charge_most=`; stock 2100), less from 39 degrees with the
+display on, none in the frost. `b2l_charge=1` only says what it would do. The float voltage is never touched.
+
+**The charge limit of Settings > Battery** (`b2l_smc.h`). powerd writes it to a service of an iPhone's power chip, one key of two
+bytes; that service is here for powerd alone and with that key alone. The charge stops at the limit and begins again two percent under
+it. A battery above the limit is not emptied on the cable, as an iPhone's is.
+
+**The display** (`docs/brightness-bringup.md`). Its current limit, its light after its first picture, 10 ms after sleep out instead of
+120, its clock by what it shows, its temperature told, and iOS's colour matrices: Night Shift, colour filters, the white point.
+
+**True Tone** (`iokit/Kernel/arm/hid/b2l_light_colour.h`, `docs/sensors-bringup.md`).
+
+**Low Power Mode** (`userspace/b2l-low-power.h`). On an iPhone it takes the whole chip to a budget of 2000 mW; here it only dimmed and
+stopped mail. The two larger clusters stay at the boot chain's clocks under a finger too, the GPU stops at 572 MHz.
+
+**Chips that lie idle.** The grip sensor, the secure element, the card's coil, the fingerprint reader and the heart rate sensor lose
+their supplies (`b2l_idle_chips=`), and the video block has power only while a film plays (`docs/video-decoder.md`).
+
+**Radio** (`docs/wifi-bringup.md`, `docs/bluetooth-bringup.md`). Networks without a key; one announcement in three heard in the dark; the
+chip answers for the phone's address; both radios raise a line when they have something, where they were asked 20 and 33 times a second.
+
+**Cameras** (`docs/camera-bringup.md`), **sensors**, **touch**: a bus whose data wire a chip holds is freed by hand, a chip that starts
+again is set up again, the hub hears its board's numbers.
+
+**Apps** that require an accelerometer, a gyroscope or an autofocus camera were refused at installation, though all three are here and
+work: MobileGestalt looks for a node or a property of that name in the device tree (`uefi/XnuLoader/DeviceTree.c`).
+
+## What was looked at and left
+
+- **Sixteen bits of address-space number.** Samsung uses them; with eight, more than 255 processes share numbers and lose translations
+  when two of a pair follow each other. Apple's files do not compile with them outside SPTM, so that path has run on no machine.
+  The start says now what each kind of core can do (`B2L CPU: cpu=0 features`).
+- **Cache-coherent disk and radio.** Samsung lets both see the processors' caches. Every transfer here cleans them by hand. A round of
+  its own, one device at a time.
+- **Link-time optimisation.** Apple uses it. 66000 calls go to functions of eight instructions or fewer. Alone in a build.
+- **The GPU's and the memory's clock by the work**, the interconnect's priorities, jobs queued two at a time, tiler memory that grows:
+  they need measuring on the phone, one after the other.
+- **The GPU's compression of layers**: tried in round 167, slower.
+- **The charger's 9 volts**, the panel's brightness table in its flash, encryption by the disk's controller, raise to wake, the Bixby
+  key as an action button, 239 MB kept for the modem: each is the owner's decision.
+- **The light sensor's and the panel's partial update, the scaler, the JPEG block**: large, and no fault behind them.
+
+**Nothing of round 171 has been on the phone yet.**

@@ -96,3 +96,19 @@ volume down. Since round 152 the S10's own are there
 against a picture on the panel: volume 19 to 38 mm from the phone's top edge,
 power 27.5 to 37.5, right to about 2 mm; volume down then put 2 mm lower, as
 its owner saw it.
+
+### Round 171: the panel's limit, its first light, its colours
+
+- The panel's current limit (15 % less for a page that is all white, as the S10 does it) was written one byte too early and did nothing.
+  `b2l_panel_acl=0` leaves it off.
+- The light comes on after the first picture has reached the panel, which is ready 10 ms after "sleep out" (`b2l_panel_wait=120`: as
+  before). The panel is told its temperature and its supply chip's meter is read: `B2L POWER: the panel's own`.
+- The controller's clock was 640 MHz always. 333 MHz carry this panel's pictures, 200 a still one (`b2l_disp_khz=0` leaves it alone);
+  should the link once complain, 640 for the rest of the boot: `THE LINK TO THE PANEL COMPLAINED`.
+
+**Colours.** At every start iOS hands the display a matrix of nine numbers (IOMobileFramebuffer's method 55; with a picture, for the
+Accessibility filters, method 69), and at each of 172 starts it was refused: Night Shift, the colour filters, Reduce White Point and
+True Tone did nothing. Behind our channel in the display controller stands a block that does it for nothing, once the gamma is undone and
+before it is put back (`b2l_colours.h`, `B2LColours.h`): out = M in, linear light, 16 bits of fraction. The block is not touched before iOS asks
+for a matrix that changes something. `b2l_colours=0`: refused as before. In the log `B2L COLOURS:` with the nine numbers. Tests:
+`tests/test_colours.py` (every value from 0 to 255 comes back as itself), `tests/test_framebuffer_queries.py`.

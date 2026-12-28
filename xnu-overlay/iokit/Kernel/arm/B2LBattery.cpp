@@ -3,8 +3,9 @@
  * HSI2C45 (CMGP USI03, 0x15D60000; stock DT hsi2c_45 / max77705@66) and
  * publish an AppleSmartBattery IOPMPowerSource, which powerd matches.
  *
- * Only reads go to the MAX77705: no charger, regulator or fuel-gauge model
- * register is ever written. The bus itself is brought up exactly like the
+ * What is written to the MAX77705: the charger's mode and its two current
+ * limits (b2l_charge.h), its watchdog, the USB switch (b2l_socket_path.h) and
+ * the gauge's temperature. Never a voltage, never the gauge's model. The bus itself is brought up exactly like the
  * platform UEFI HsI2cDxe does (pins GPM12-0/GPM13-0 function 2, USI mode I2C,
  * reset, 400 kHz timing from the 200 MHz input clock) unless the boot chain
  * already left it configured. Boot argument b2l_battery=0 disables the driver.

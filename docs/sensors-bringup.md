@@ -205,9 +205,8 @@ integration times are read if they are there. Two precautions:
 
 The sensor runs five times a second while the screen is lit, not in the dark.
 Settings > Accessibility > Display & Text Size has iOS's own switch for it.
-`b2l_shub_hid=0x2f` leaves it out. Still not used: the hub's command 0x91, with
-which Android tells the hub the panel's brightness so that it takes the panel's
-share out itself; the scale of that brightness is not known here.
+`b2l_shub_hid=0x2f` leaves it out. (Since round 171 the hub is told the panel's
+brightness, command 0x91: below.)
 
 ## The interface turned with the phone
 
@@ -300,3 +299,16 @@ The rest of the phone's sensors, by its device tree:
 | Fingerprint, under the panel | not in the device tree's normal part | belongs to the secure world, which gives it to nobody else |
 | Thermistors by the processor, the Wi-Fi chip and the power amplifier | ADC at 15C40000, channels 0, 2, 7 | the kernel already watches the processor's own sensors; iOS's thermal daemon has a table for each product, and a sensor under the wrong name would slow the phone down or dim it |
 | Battery's temperature | the charger's and the gauge's driver | given to iOS already |
+
+## Round 171: what the hub is told, and the light's colour
+
+- The hub's first command now has this board's revision (it was the first prototype's), the light sensor's seven numbers, the limits
+  of the proximity's lamp. The panel's brightness and the panel's own count of the picture above the sensor go to it as they change
+  (`b2l_panel_told=0`), so that it takes the panel's share out of what it sees.
+- What the hub learned of the gyroscope and the compass is kept on the disk and given back at each start.
+- Four commands in a row without an answer: it is started again.
+- **True Tone.** The hub gives a colour temperature with the lux. iOS wants X, Y and Z and a property `crgb` on the light sensor; then
+  True Tone is in Settings > Display. The temperature's point comes from daylight's curve from 4000 K up and the glowing body's below. Under
+  60 lux, where the panel's own picture is part of what the sensor sees, and for lamps that have no temperature (2700 to 8000 K are
+  believed), the last good colour stays. `b2l_true_tone=0`: no True Tone. `hid/b2l_light_colour.h`, `tests/test_light_colour.py`.
+- The grip sensor, the fingerprint reader and the heart rate sensor lose their supplies: iOS has no use for them (`b2l_idle_chips=`).
