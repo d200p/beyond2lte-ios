@@ -106,6 +106,56 @@ b2l_aor_fade(uint32_t now, uint32_t target)
 }
 
 /*
+ * Round 171: what the sensor hub is told of the panel, for the light sensor sits under it and sees it (Samsung's PANEL_INFORMATION):
+ * the backlight's number, a hundred for each of its 255 steps, and how much of a picture's time the panel is dark, in 1/10000. The
+ * steps' nits are those of Samsung's table for this panel; here the gamma always is the brightest one's, 420 nits, so what the panel
+ * gives is 420 less its dark part, and the step told is the one that gives as much.
+ */
+static const uint16_t b2l_bl_steps[][2] = {     /* step, nits */
+	{ 0, 2 }, { 7, 3 }, { 14, 4 }, { 21, 5 }, { 28, 6 }, { 35, 7 }, { 36, 8 }, { 38, 9 }, { 40, 10 }, { 42, 11 }, { 44, 12 }, { 46, 13 },
+	{ 48, 14 }, { 50, 15 }, { 52, 16 }, { 54, 17 }, { 56, 19 }, { 57, 20 }, { 59, 21 }, { 61, 22 }, { 63, 24 }, { 65, 25 }, { 67, 27 }, { 69, 29 },
+	{ 70, 30 }, { 72, 32 }, { 74, 34 }, { 76, 37 }, { 78, 39 }, { 80, 41 }, { 82, 44 }, { 84, 47 }, { 86, 50 }, { 88, 53 }, { 90, 56 }, { 92, 60 },
+	{ 94, 64 }, { 96, 68 }, { 98, 72 }, { 100, 77 }, { 102, 82 }, { 104, 87 }, { 106, 93 }, { 108, 98 }, { 110, 105 }, { 112, 111 }, { 114, 119 }, { 116, 126 },
+	{ 118, 134 }, { 120, 143 }, { 122, 152 }, { 124, 162 }, { 126, 172 }, { 128, 183 }, { 135, 195 }, { 142, 207 }, { 149, 220 }, { 157, 234 }, { 165, 249 }, { 174, 265 },
+	{ 183, 282 }, { 193, 300 }, { 201, 316 }, { 210, 333 }, { 219, 350 }, { 223, 357 }, { 227, 365 }, { 230, 372 }, { 234, 380 }, { 238, 387 }, { 242, 395 }, { 246, 403 },
+	{ 250, 412 }, { 255, 420 }
+};
+#define B2L_BL_STEPS (sizeof(b2l_bl_steps) / sizeof(b2l_bl_steps[0]))
+#define B2L_BL_LINES 3064u
+static inline void
+b2l_panel_told(uint32_t aor, uint32_t *brightness, uint32_t *dark)
+{
+	const uint32_t off = aor < B2L_AOR_BRIGHTEST ? B2L_AOR_BRIGHTEST : aor > B2L_AOR_DARKEST ? B2L_AOR_DARKEST : aor;
+	const uint32_t centi = 42000u * (B2L_BL_LINES - off) / (B2L_BL_LINES - B2L_AOR_BRIGHTEST);     /* nits, a hundredth */
+
+	*dark = (off * 100000u / B2L_BL_LINES + 5) / 10;
+	*brightness = 100u * b2l_bl_steps[B2L_BL_STEPS - 1][0];
+	for (unsigned i = 1; i < B2L_BL_STEPS; i++) {
+		const uint32_t low = 100u * b2l_bl_steps[i - 1][1], high = 100u * b2l_bl_steps[i][1];
+
+		if (centi <= high) {
+			*brightness = 100u * b2l_bl_steps[i - 1][0] +
+			    (centi <= low ? 0 : 100u * (b2l_bl_steps[i][0] - b2l_bl_steps[i - 1][0]) * (centi - low) / (high - low));
+			return;
+		}
+	}
+}
+
+/*
+ * And the panel's own count of the picture's light, "COPR", that the hub reads over a wire of its own: on, one weight for each colour,
+ * six areas of the glass, the last two the spot over the light sensor. Samsung's driver sends this after every start of the panel.
+ */
+static const uint8_t b2l_panel_count[] = {
+	0xe1, 0x05, 0x3f, 0x3f, 0, 0, 0, 0, 0, 0, 0x00, 0x03, 0x3f,
+	0x00, 0x00, 0x00, 0x00, 0x05, 0x9f, 0x00, 0x5f,         /* from x, y to x, y */
+	0x00, 0x00, 0x00, 0x60, 0x05, 0x9f, 0x00, 0xc4,
+	0x00, 0x00, 0x00, 0xc5, 0x05, 0x9f, 0x0a, 0xcf,
+	0x00, 0x00, 0x0a, 0xd0, 0x05, 0x9f, 0x0b, 0x8f,
+	0x04, 0x24, 0x00, 0xa9, 0x04, 0x4b, 0x00, 0xcb,
+	0x04, 0x24, 0x00, 0xa9, 0x04, 0x4b, 0x00, 0xcb
+};
+
+/*
  * CoreBrightness turns the slider (0 to 100 %) into nits with a table of 101
  * values, 16.16, published as backlight-marketing-table. A curve of our own with
  * the range of the calibration published beside it, 1 to 2175 nits:

@@ -253,6 +253,36 @@ AppleCLCD::tellPanelWarmth(void)
 	(void)(dcsWrite(kPanelKey2On, sizeof(kPanelKey2On)) + dcsWrite(word, sizeof(word)) + dcsWrite(kPanelKey2Off, sizeof(kPanelKey2Off)));
 }
 
+/* Round 171: the light sensor's hub hears of the panel above it. b2l_panel_told=0: neither the count nor the brightness. */
+extern "C" void b2l_shub_panel(uint32_t brightness, uint32_t dark);
+static bool
+panelTells(void)
+{
+	static int tells = -1;
+	if (tells < 0) {
+		tells = 1;
+		PE_parse_boot_argn("b2l_panel_told", &tells, sizeof(tells));
+	}
+	return tells != 0;
+}
+void
+AppleCLCD::tellPanelCount(void)         /* frames held */
+{
+	if (panelTells()) {
+		(void)(dcsWrite(kPanelKey2On, sizeof(kPanelKey2On)) + dcsWrite(b2l_panel_count, sizeof(b2l_panel_count)) +
+		    dcsWrite(kPanelKey2Off, sizeof(kPanelKey2Off)));
+	}
+}
+static void
+tellHub(uint32_t aor)
+{
+	uint32_t brightness = 0, dark = 0;
+	if (panelTells()) {
+		b2l_panel_told(aor, &brightness, &dark);
+		b2l_shub_panel(brightness, dark);
+	}
+}
+
 /*
  * The panel's current limit switched on, frames held: key, control, on, latch,
  * key. Once a boot (look) what was there is read first and what is there after;
@@ -307,6 +337,7 @@ AppleCLCD::brightnessRun(void)
 		int limit = 1;
 		PE_parse_boot_argn("b2l_panel_acl", &limit, sizeof(limit));
 		fPanelLimit = limit != 0 && b2l_aor_allowed(start) && currentLimit(true);
+		tellPanelCount();
 		holdFrames(false);
 	}
 	IOLockUnlock(fPanelLock);
@@ -316,6 +347,7 @@ AppleCLCD::brightnessRun(void)
 		return;
 	}
 	uint32_t now = start, seen = 0, notes = 0;
+	tellHub(now);
 	for (;;) {
 		IOLockLock(fBrightLock);
 		while (fBrightAsked == seen) IOLockSleep(fBrightLock, &fBrightAsked, THREAD_UNINT);
@@ -350,6 +382,7 @@ AppleCLCD::brightnessRun(void)
 				break;          /* a newer wish: aim again from here */
 			}
 		}
+		tellHub(now);
 		if (now == target && notes < 100) {
 			notes++;
 			b2l_diag_record("B2L BACKLIGHT: %u.%02u nits: AOR %04x in %u steps%s\n", nits16 >> 16,

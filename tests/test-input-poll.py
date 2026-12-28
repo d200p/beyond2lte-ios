@@ -39,6 +39,8 @@ static unsigned boosts;
 void b2l_cpu_touch_boost(){boosts++;}
 static unsigned recovery_requests;
 void b2l_power_request_recovery(){recovery_requests++;}
+static unsigned saves;
+void b2l_power_save_now(){saves++;}
 extern "C" void b2l_hid_touch(int f,int d,int x,int y){delivered.emplace_back(f,d,x,y);}
 static bool is(size_t i,int f,int d,int x,int y){
  return i<delivered.size()&&std::get<0>(delivered[i])==f&&std::get<1>(delivered[i])==d&&std::get<2>(delivered[i])==x&&std::get<3>(delivered[i])==y;
@@ -69,7 +71,7 @@ public:
  unsigned debounce[4]={},failures=0,keyLogs=0;
  B2L_SEC_TS_TOUCHES touches={};
  uint64_t pollCount=0,eventCount=0,updateCount=0,bulkCount=0,transferFailures=0;
- uint64_t lastPollStart=0,lastDiagnostic=0,lastDiagnosticUpdates=0,maxPollGapUS=0,maxPollWorkUS=0,chordStart=0;
+ uint64_t lastPollStart=0,lastDiagnostic=0,lastDiagnosticUpdates=0,maxPollGapUS=0,maxPollWorkUS=0,chordStart=0,cutStart=0;bool cutSaved=false;
  unsigned maxPending=0,quiesced=0;
  unsigned initAttempts=0,initCalls=0;bool initPending=false;uint64_t nextInitUS=0;
  uint64_t transferTimeUS=0,maxTransferUS=0,firstFailUS=0;unsigned clears=0;
@@ -117,6 +119,15 @@ int main(){
   s.power.where=B2L_TP_DARK;tick+=30000;B2LInput::poll(&s,&t);assert(t.ms==30);
   display_off=0;tick+=30000;s.touch=false;B2LInput::poll(&s,&t);assert(!s.powerDark&&!s.tapDark&&t.ms==4);
  }
+ /* round 171: side key and volume down for a second: the disks brought up to date once a hold; not with volume up, not for a short press */
+ {B2LInput s;IOTimerEventSource t;s.touch=false;tick=20000000;saves=recovery_requests=0;
+  auto look=[&](unsigned n){while(n--){tick+=8000;B2LInput::poll(&s,&t);}};
+  auto side=[&](bool d){if(d)*(uint32_t*)(s.backing+0x44)&=~(1u<<4);else *(uint32_t*)(s.backing+0x44)|=1u<<4;};
+  auto down=[&](bool d){if(d)*(uint32_t*)(s.backing+4)&=~(1u<<4);else *(uint32_t*)(s.backing+4)|=1u<<4;};
+  auto up=[&](bool d){if(d)*(uint32_t*)(s.backing+4)&=~(1u<<3);else *(uint32_t*)(s.backing+4)|=1u<<3;};
+  look(4);side(true);look(300);assert(!saves);down(true);look(110);assert(!saves);look(30);assert(saves==1);look(400);assert(saves==1);
+  down(false);look(4);down(true);look(140);assert(saves==2);down(false);look(4);up(true);look(300);assert(saves==2&&!recovery_requests);
+  up(false);look(4);down(true);look(60);down(false);look(4);assert(saves==2);}
  delivered.clear();keys.clear();fingers.clear();activity_hints=boosts=recovery_requests=0;tick=1;
  IOTimerEventSource timer;
  {B2LInput s;unsigned before=activity_hints;s.add(0x60,{Event{}});B2LInput::poll(&s,&timer);assert(s.next==1&&!s.eventCount&&timer.ms==16&&activity_hints==before);}

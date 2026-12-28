@@ -558,6 +558,7 @@ struct shub_sample {
 struct shub_frame_counts {
 	uint32_t samples, init_done, meta, debug, other;
 	size_t stopped_at;              /* where the record that stopped the frame starts */
+	const uint8_t *gyro_cal, *mag_cal;      /* the last of each in the frame, or NULL */
 };
 
 /*
@@ -614,6 +615,11 @@ shub_ssp_frame(const uint8_t *p, size_t len, struct shub_frame_counts *c, void *
 			}
 			if (rec == SSP_REC_BIG_COLLECT && (p[at] != 1 || p[at + 1] > SSP_GYRO)) {
 				return SSP_FRAME_UNKNOWN;
+			}
+			if (rec == SSP_REC_GYRO_CAL) {
+				c->gyro_cal = p + at;
+			} else if (rec == SSP_REC_MAG_CAL) {
+				c->mag_cal = p + at;
 			}
 			at += n;
 			c->other++;

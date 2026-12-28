@@ -33,6 +33,7 @@ static unsigned checks, failures;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { if (failures++ < 25) { printf("FAIL line %d: ", __LINE__); \
 	printf(__VA_ARGS__); printf("\n"); } } } while (0)
 #include "hakios.bcm_shub.h"
+#include "b2l_shub_told.h"
 #include "b2l_hub_supply.h"
 
 static const char *scene;
@@ -217,11 +218,11 @@ static struct {
 	uint32_t period[SSP_SENSORS]; uint64_t next[SSP_SENSORS];
 	unsigned sent[SSP_SENSORS];
 	int g[3];                                       /* gravity, in the hub's counts and sign */
-	bool asleep, silent, fell;
+	bool asleep, silent, fell, deaf;                /* deaf: no command is answered, the samples go on */
 	uint64_t clock, clock_at;                       /* the time it was told, and when */
 	unsigned owed_acks, acks;
 } hub;
-static uint8_t settings[256][32]; static unsigned settings_seen[256];
+static uint8_t settings[256][32]; static unsigned settings_seen[256], levels_read;
 static unsigned reliable_seen, reliable_twice, dropped_acks, cmds_bad, partial;
 static void out_bytes(const uint8_t *p, size_t n)
 {
@@ -256,13 +257,17 @@ static void out_ssp(uint16_t opts, uint16_t len, const uint8_t *d, uint16_t n)
 		out_rpc(SHUB_RPC_SENSOR_RSP, c, (uint16_t)(2 + 4 + n - 20), false);
 	} else out_rpc(SHUB_RPC_SENSOR_RSP, b, (uint16_t)(6 + n), false);
 }
+static unsigned lamps;
 static void setting(uint8_t cmd, const uint8_t *d, unsigned n)
 {
+	static const unsigned char sizes[256] = { [0x46] = 13, [0x49] = 28, [0x91] = 8, [0xCD] = 12, [0xF2] = 8 };
+	CHECK(!sizes[cmd] || n == sizes[cmd], "%u bytes for %02x", n, cmd);
 	settings_seen[cmd]++;
 	memcpy(settings[cmd], d, n < 32 ? n : 32);
 	if (cmd == 0xA1 || cmd == 0xA4) {
 		CHECK(n == 10 && d[0] < SSP_SENSORS && shub_le32(d + 1) >= 10, "a sensor switched on with %u bytes, sensor %u, %u ms", n, d[0], shub_le32(d + 1));
 		CHECK((cmd == 0xA4) == (hub.period[d[0]] != 0), "add and change mixed up for sensor %u", d[0]);
+		CHECK(cmd != 0xA1 || d[0] != 7 || settings_seen[0xF2] > lamps++, "the lamp without its limits");
 		hub.period[d[0]] = shub_le32(d + 1);
 		hub.next[d[0]] = now + hub.period[d[0]] * 1000000ull;
 	} else if (cmd == 0xA2) {
@@ -284,7 +289,7 @@ static void ssp_in(const uint8_t *d, unsigned n)
 		return;
 	}
 	CHECK(n >= 9, "a command of %u bytes", n);
-	if (n < 9) return;
+	if (n < 9 || hub.deaf) return;
 	const uint8_t cmd = d[0];
 	const uint16_t len = shub_le16(d + 1), opts = shub_le16(d + 3);
 	if (opts == 0) {
@@ -293,6 +298,9 @@ static void ssp_in(const uint8_t *d, unsigned n)
 		else if (cmd == 0xF4) shub_put32(a, SCENE("no-mag") ? 0x2a3 : 0x402b3);     /* that one has no step counter either */
 		else if (cmd == 0xF0) shub_put32(a, 21031900);
 		else if (cmd == 0xE1) a[0] = 8;
+		/* the light sensor's numbers: others at first, what was written after; the panel's count */
+		else if (cmd == 0x50) { CHECK(len == 28, "%u bytes of the light's", len); if (settings_seen[0x49]) memcpy(a, settings[0x49], 28); else if (SCENE("light")) b2l_shub_coef_bytes(a); else shub_put32(a, 7); }
+		else if (cmd == 0x90) { CHECK(len == 2, "%u bytes of the panel's", len); a[0] = 0x2c; levels_read++; }
 		else { cmds_bad++; CHECK(false, "a read of %02x", cmd); }
 		out_ssp(0, len, a, len);
 	} else if (opts == 1 && len == 0) {
@@ -357,7 +365,7 @@ static void hub_packet(void)
 			memset(&hub.rx, 0, sizeof(hub.rx));
 			hub.app = true; hub.baud = false; hub.nout = 0; hub.tx_seq = 40; hub.tx_rel = 9; hub.rx_rel = 200; hub.rel_any = false;
 			hub.owed_acks = 0;
-			hub.starts++;
+			hub.starts++; hub.deaf = false;
 			hub.deaf_until = now + 130000000ull;
 			return;
 		} else if (id == SHUB_RPC_SENSOR_REQ && hub.app) {
@@ -497,6 +505,9 @@ static void sample(int s)
 		for (int i = 0; i < 8; i++) f[n++] = (uint8_t)(t >> (8 * i));
 	}
 	if (hub.sent[s] == 3 && s == SSP_ACCEL) { f[n++] = SSP_REC_BIG_COLLECT; f[n++] = 1; f[n++] = 1; memset(f + n, 0xB0, 17); n += 17; }
+	/* it learns: a gyroscope's zero, twice the same, then another; the magnetometer's */
+	if (!SCENE("told-once") && s == SSP_ACCEL && (hub.sent[s] == 7 || hub.sent[s] == 9 || hub.sent[s] == 30 || hub.sent[s] == 4000)) { f[n++] = SSP_REC_GYRO_CAL; memset(f + n, hub.sent[s] == 4000 ? 0x23 : hub.sent[s] == 30 ? 0x22 : 0x21, 12); n += 12; }
+	if (!SCENE("told-once") && s == SSP_ACCEL && hub.sent[s] == 8) { f[n++] = SSP_REC_MAG_CAL; memset(f + n, 0x33, 13); n += 13; }
 	if (hub.sent[s] == 5 && s == SSP_ACCEL) { f[n++] = 0x99; f[n++] = 1; }           /* a record nobody knows */
 	hub.sent[s]++;
 	out_ssp(2, (uint16_t)n, f, (uint16_t)n);
@@ -615,11 +626,17 @@ void *devfs_make_node(dev_t dev, int type, int uid, int gid, int mode, const cha
 static char file[32]; static int file_bytes = -1; static char history[16]; static unsigned nhistory; static bool file_open;
 static char told_file[32]; static int told_bytes = -1; static char told_history[8]; static unsigned ntold;      /* locationd's */
 static uint64_t told_done_at;
-struct k_vnode { int x; }; static struct k_vnode file_vnode, told_vnode;
+struct k_vnode { int x; }; static struct k_vnode file_vnode, told_vnode, cal_vnode;
+static uint8_t cal_file[48]; static int cal_bytes = -1; static unsigned cal_writes; static uint64_t cal_at;       /* what the hub learned */
 vfs_context_t vfs_context_kernel(void) { return (vfs_context_t)1; }
 int vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx)
 {
 	(void)cmode; (void)ctx;
+	if (strcmp(path, "/usr/local/lib/.b2l-shub-cal") == 0) {
+		CHECK(flags == VNODE_LOOKUP_NOFOLLOW && !file_open, "the file %s", path);
+		if (cal_bytes < 0 && !(fmode & O_CREAT)) return ENOENT;
+		file_open = true; *vpp = &cal_vnode; return 0;
+	}
 	const bool hub_s = strcmp(path, "/usr/local/lib/.b2l-shub-start") == 0;
 	CHECK((hub_s || strcmp(path, "/usr/local/lib/.b2l-motion-start") == 0) && flags == VNODE_LOOKUP_NOFOLLOW && !file_open, "the file %s", path);
 	if ((hub_s ? file_bytes : told_bytes) < 0 && !(fmode & O_CREAT)) return ENOENT;
@@ -631,6 +648,12 @@ static int proc_pid(struct proc *p) { (void)p; return 77; }
 int vn_rdwr(enum uio_rw rw, vnode_t vp, caddr_t base, int len, long long offset, int seg, int ioflg, kauth_cred_t cred, int *resid, struct proc *p)
 {
 	(void)offset; (void)seg; (void)ioflg; (void)cred; (void)p;
+	if (vp == &cal_vnode) {
+		if (rw == UIO_READ) { const int n = cal_bytes < len ? cal_bytes : len; memcpy(base, cal_file, (size_t)n); *resid = len - n; return 0; }
+		CHECK(len == 40 && (!cal_writes || now - cal_at >= 1800ull * NSEC_PER_SEC), "written again after %llu s", (unsigned long long)((now - cal_at) / NSEC_PER_SEC));
+		memcpy(cal_file, base, (size_t)len); cal_bytes = len; *resid = 0; cal_writes++; cal_at = now;
+		return 0;
+	}
 	if (vp == &told_vnode) {
 		if (rw == UIO_READ) { const int n = told_bytes < len ? told_bytes : len; memcpy(base, told_file, (size_t)n); *resid = len - n; return 0; }
 		memcpy(told_file, base, (size_t)len); told_bytes = len; *resid = 0;
@@ -683,15 +706,19 @@ static void steps(void)
 		CHECK(!ev[0].n && !ev[1].n && !ev[2].n && !ev[3].n, "events nobody asked for");
 		CHECK(turned() == 1 && turned() == 0, "upright is not told once");
 		CHECK(history[0] == 'S' && history[1] == 'D' && nhistory == 2, "the marks %s", history);
-		CHECK(settings_seen[0xB6] == 1 && settings[0xB6][0] == 1 && settings[0xB6][1] == 1 && settings[0xF1][0] == 4 && settings[0xF1][1] == 4 &&
+		CHECK(settings_seen[0xB6] == 1 && settings[0xB6][0] == 1 && settings[0xB6][1] == 26 && settings[0xF1][0] == 4 && settings[0xF1][1] == 4 &&
 		    settings[0xF1][2] == 7 && settings_seen[0xEC] == 1 && settings[0xEC][0] == 0 && settings[0xB3][0] == 0x41 && settings[0xB3][3] == 4,
 		    "the board's settings");
+		CHECK(settings_seen[0x49] == 1 && shub_le32(settings[0x49]) == (uint32_t)-888 && shub_le32(settings[0x49] + 16) == 3673 && shub_le32(settings[0x49] + 24) == 1370, "the light's numbers");
+		CHECK(settings_seen[0x91] == 0 && settings_seen[0xCD] == 0 && settings_seen[0x46] == 0, "something told that nobody knows yet");
+		b2l_shub_panel(12800, 5020);
 		CHECK(settings_seen[0xFD] == (SCENE("no-mag") ? 0 : 1) && (SCENE("no-mag") || (settings[0xFD][0] == 0x69 && settings[0xFD][26] == 0x1c)), "the magnetometer's matrix");
 		CHECK(settings_seen[0xD1] == 1 && settings_seen[0xD3] == 1 && settings_seen[0xA7] >= 1, "awake and on time");
 		CHECK((gpa0_dat & 0x20) && (gpa0_con & 0xf00000) == 0x100000 && (gpa1_pud >> 28) == 1 && (gpa1_con >> 28) == 0, "the pins of the phone's state");
 		hold(-G, 0, 200);                                /* the top to the left: Android's x is down on the left side */
 		AFTER(200);
-	case 2: CHECK(turned() == 0, "a turn told before it held"); AFTER(1500);
+	case 2: CHECK(turned() == 0, "a turn told before it held");
+		CHECK(settings_seen[0x91] == 1 && shub_le32(settings[0x91]) == 12800 && shub_le32(settings[0x91] + 4) == 5020, "the panel's brightness, %u times", settings_seen[0x91]); AFTER(1500);
 	case 3: CHECK(turned() == (SCENE("swap") ? 3 : 4), "x up"); hold(G, 0, 200); AFTER(1500);
 	case 4: CHECK(turned() == (SCENE("swap") ? 4 : 3), "x down"); hold(0, G, 0); AFTER(1500);
 	case 5: CHECK(turned() == 1, "upright again"); hold(0, 2600, 2600); AFTER(1500);
@@ -807,6 +834,13 @@ static void steps(void)
 		AFTER(20000);
 	case 29:
 		if (SCENE("silence") || SCENE("exception")) CHECK(ev[5].n == 8 && ev[5].v[0] == 0x40, "a hub that fell leaves the ear where it was: %u events", ev[5].n);
+		if (lamps) {       /* what it learned, given back to a hub that starts again, and once on the disk; the panel told again */
+			const bool twice = SCENE("silence") || SCENE("exception");
+			CHECK(cal_writes == 1 && cal_bytes == 40 && cal_file[8] == 3 && cal_file[9] == 0x22 && cal_file[21] == 0x33, "on the disk %u times, %d bytes", cal_writes, cal_bytes);
+			CHECK(settings_seen[0xCD] == (twice ? 1u : 0u) && settings_seen[0x46] == (twice ? 1u : 0u) && (!twice || (settings[0xCD][11] == 0x23 && settings[0x46][12] == 0x33)), "given back %u and %u times", settings_seen[0xCD], settings_seen[0x46]);
+			CHECK(settings_seen[0x49] == 1 && settings_seen[0x91] == (twice ? 2u : 1u) && levels_read >= 1 && levels_read <= (twice ? 6u : 3u), "the light's %u, the panel's %u, its count %u", settings_seen[0x49], settings_seen[0x91], levels_read);
+			CHECK(settings_seen[0xF2] == lamps && lamps >= 1 && settings[0xF2][4] == 0x3f && settings[0xF2][5] == 0xf0, "the lamp's limits, %u", lamps);
+		}
 		CHECK(hub.starts == (SCENE("silence") || SCENE("exception") ? 2u : 1u), "started %u times", hub.starts);
 		CHECK(publishes == 1, "the services made again");
 		if (NOW_MS > 400000 && !SCENE("told-twice")) CHECK(locationd_ends == (SCENE("swap") ? 0u : 1u) && ntold == 2 * locationd_ends && (!ntold || told_history[1] == 'D'), "locationd's mark at the end: %s", told_history);
@@ -818,6 +852,12 @@ static void steps(void)
 		AFTER(5000);
 	default:
 		if (SCENE("falls-silent")) hub.silent = true;
+		if (SCENE("deaf")) {    /* four commands without an answer, and it is started again */
+			CHECK(hub.starts == (step < 1006 ? 1u : 2u), "started %u times at step %u", hub.starts, step);
+			if (step == 1001) hub.deaf = true;
+			if (step <= 1005) { b2l_shub_panel(100 * step, 1); AFTER(step == 1005 ? 30000 : 1000); }
+			if (step == 1006) { CHECK(!hub.deaf && shub_le32(settings[0x91]) == 100500, "back, with the last brightness: %u", shub_le32(settings[0x91])); quiesced = true; b2l_shub_quiesce(); }
+		}
 		if (SCENE("mute") || SCENE("cold-mute") || SCENE("cold-left")) CHECK(*sysctl_b2l_sensors == 0, "iOS is told of sensors that never came");
 		if (SCENE("off-in-start")) { quiesced = true; b2l_shub_quiesce(); }
 		if (SCENE("falls-often") && step > 1001) { if (step > 1006) b2l_shub_quiesce(); else hub.silent = true; }
@@ -876,6 +916,13 @@ int main(int argc, char **argv)
 		b2l_mfc_mark_make(told_file, SCENE("told-once") ? 'S' : 'T', d); told_bytes = 19;
 	}
 	if (SCENE("other-kernel")) { const uint8_t d[32] = { 1, 2, 3 }; b2l_mfc_mark_make(file, 'T', d); file_bytes = 19; }
+	/* a phone that had learned; one whose file is not whole; one whose file has another length */
+	if (SCENE("told-once") || SCENE("tried-once") || SCENE("other-kernel")) {
+		struct b2l_shub_cal c = { .has_gyro = true, .has_mag = true };
+		memset(c.gyro, 0x44, 12); memset(c.mag, 0x55, 13);
+		b2l_shub_cal_write(cal_file, &c); cal_bytes = SCENE("other-kernel") ? 41 : 40;
+		if (SCENE("tried-once")) cal_file[12] ^= 1;
+	}
 	next_step = 39000000000ull;
 	b2l_shub_init();
 	if (SCENE("off") || SCENE("empty")) {
@@ -898,6 +945,9 @@ int main(int argc, char **argv)
 	if (SCENE("off-in-start")) next_step = 40010000000ull;          /* the supply is there, standby about to be left */
 	thread_body(NULL, 0);
 	CHECK(thread_ended, "the thread goes on");
+	if (SCENE("told-once")) CHECK(settings_seen[0xCD] == 1 && settings[0xCD][0] == 0x44 && settings_seen[0x46] == 1 && settings[0x46][0] == 0x55 && !cal_writes, "the disk's not given: %u %u, %u writes", settings_seen[0xCD], settings_seen[0x46], cal_writes);
+	if (SCENE("tried-once") || SCENE("other-kernel")) CHECK(!settings_seen[0xCD] && !settings_seen[0x46], "a file that is not whole believed");
+	if (SCENE("light")) CHECK(!settings_seen[0x49], "right numbers written again");
 	CHECK(*sysctl_b2l_sensors == 0 && !b2l_shub_tells_locationd(), "iOS is told of sensors nobody runs");
 	if (walks) {
 		CHECK(step >= 29, "the scene ended at step %u", step);
@@ -931,6 +981,8 @@ int main(int argc, char **argv)
 		CHECK(locationd_ends == 1 && strcmp(told_history, "SD") == 0 && told_done_at - locationd_at >= 120000000000ull && told_done_at - locationd_at < 128000000000ull,
 		    "the mark of a hub that fell: %s, %llu s after", told_history, (unsigned long long)(told_done_at - locationd_at) / 1000000000);
 		CHECK(!hub.on && strstr(lines, "no sensors until the next boot"), "a hub that does not work is left on");
+	} else if (SCENE("deaf")) {
+		CHECK(!hub.on && publishes == 1 && step == 1006 && strstr(lines, "the hub's program fell"), "the end at step %u", step);
 	} else if (SCENE("off-in-start") || SCENE("off-between")) {
 		CHECK(!hub.on && lets_go == (SCENE("off-between") ? 1u : 0u) && publishes == 0, "a start goes on after the phone went off: let go %u times", lets_go);
 	} else if (SCENE("cold-mute")) {

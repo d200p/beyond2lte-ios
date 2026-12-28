@@ -64,6 +64,7 @@
 #include "ssp/b2l_steps.h"
 #include "ssp/b2l_shub_slot.h"
 #include "ssp/b2l_hub_supply.h"
+#include "ssp/b2l_shub_told.h"
 extern void thread_set_thread_name(thread_t, const char *);
 /* a service nobody waits for: on the small cores, unless they are full (osfmk/arm64/b2l_acpm_dvfs.c; b2l_light=0) */
 extern void b2l_light_thread(thread_t);
@@ -150,7 +151,7 @@ int b2l_shub_tells_locationd(void);
 
 /* what the board's device tree says of the sensors */
 #define AP_TYPE                 1
-#define AP_REVISION             1
+#define AP_REVISION             26              /* the boot line's; the tree's ssp-ap-rev, 1, is read by nobody: that was a prototype with other glass */
 #define ACCEL_POSITION          4
 #define MAG_POSITION            7
 static const uint8_t thermistor[4] = { 0x41, 0x04, 0x4a, 0x04 };        /* up 0x0441, sub 0x044a */
@@ -174,6 +175,7 @@ static const uint8_t mag_matrix[27] = {
 #define RELIABLE_TRIES          10
 #define START_MS                40
 #define SSP_MS                  400
+#define UNHEARD_MOST            3
 #define TIME_MS                 20
 #define INIT_DONE_MS            1000
 #define ACK_EVERY               100
@@ -187,6 +189,7 @@ static const uint8_t mag_matrix[27] = {
 #define TELL_HOME_S             240             /* SpringBoard has lived this long: the start and its rush are over */
 #define TELL_LOOK_MS            5000            /* how often that is asked */
 #define TELL_LASTS_MS           120000          /* the phone has lived this long with it: the mark becomes "done" */
+#define COEF_AGAIN_MS           2500
 #define TRY_LASTS_MS            5000            /* the mark on the disk becomes "done" after this much running */
 #define TEXTS_SAID              24
 #define TURNS_SAID              24
@@ -208,6 +211,10 @@ static volatile uint32_t interval_us[B2L_SENSORS];      /* what iOS last asked o
 static volatile bool stopped;                           /* the phone is being turned off */
 static volatile uint64_t dark_since_ms;                 /* 0: the screen is lit */
 static uint8_t kernel_digest[32];
+static struct b2l_shub_cal cal;                         /* what the hub learned: b2l_shub_told.h */
+static bool cal_new;                                    /* more than the disk has */
+static uint64_t cal_after_ms;                           /* not written before this */
+static uint64_t panel_now, panel_told;                  /* brightness << 32 | the dark part, 1/10000; 0: not known, not told */
 
 static LCK_GRP_DECLARE(shub_grp, "b2l_shub");
 static LCK_SPIN_DECLARE(pins_lock, &shub_grp);
@@ -437,7 +444,7 @@ static struct shub_ssp_rx ssprx;
 static uint8_t last_status;
 static uint64_t bytes_in;
 static uint32_t look_ms;                        /* the thread's sleep between two looks; 0: loading, 0.5 ms and awake */
-static bool hub_fell;                           /* the hub reported an exception of its own */
+static bool hub_fell;                           /* the hub reported an exception of its own, or answers no command any more */
 static uint32_t texts_said;
 
 static bool pay_ack(void);
@@ -893,6 +900,7 @@ program_whole(void)
 
 static struct {
 	uint32_t init_done, frames, frame_errors;
+	unsigned unheard;               /* commands in a row without an answer */
 	bool answered;
 	uint16_t answer_opts, answer_len;
 	uint8_t answer[64];
@@ -1097,6 +1105,8 @@ ssp_stream(void)
 			}
 			ssp.frames++;
 			ssp.init_done += c.init_done;
+			cal_new |= b2l_shub_cal_learn(cal.gyro, &cal.has_gyro, c.gyro_cal, sizeof(cal.gyro));
+			cal_new |= b2l_shub_cal_learn(cal.mag, &cal.has_mag, c.mag_cal, sizeof(cal.mag));
 		} else {
 			ssp.answered = true;
 			ssp.answer_opts = opts;
@@ -1147,6 +1157,11 @@ ssp_cmd(uint8_t cmd, uint16_t type, uint8_t *buf, uint16_t len)
 	look_ms = look_ms > 2 ? 2 : look_ms;
 	pump(SSP_MS, ssp_answered);
 	look_ms = look;
+	if (ssp.answered) {
+		ssp.unheard = 0;
+	} else if (++ssp.unheard > UNHEARD_MOST) {
+		hub_fell = true;        /* its samples may still come: started again all the same, as Samsung's driver does */
+	}
 	if (!ssp.answered || ssp.answer_opts != type) {
 		say("command %02x: %s (options %x)\n", cmd, ssp.answered ? "another answer" : "no answer", ssp.answered ? ssp.answer_opts : 0);
 		ssprx.want_read = 0;
@@ -1183,6 +1198,72 @@ send_time(void)
 	}
 }
 
+/* the light sensor's own numbers: read, and written if they are others (Samsung's driver writes them at each start, and again soon) */
+static void
+light_coef(void)
+{
+	static unsigned said;
+	uint8_t want[28], b[28] = { 0 };
+	bool asked, taken = false;
+
+	b2l_shub_coef_bytes(want);
+	asked = ssp_cmd(SSP_GET_LIGHT_COEF, SSP_AP2HUB_READ, b, sizeof(b));
+	const bool same = asked && b2l_shub_cal_same(b, want, sizeof(b));
+
+	if (!same) {
+		uint8_t out[28];
+
+		memcpy(out, want, sizeof(out));
+		taken = ssp_cmd(SSP_SET_LIGHT_COEF, SSP_AP2HUB_WRITE, out, sizeof(out));
+	}
+	if (said++ < 4) {
+		say("light: its numbers were %d %d %d %d %d %d %d: %s\n", (int)shub_le32(b), (int)shub_le32(b + 4), (int)shub_le32(b + 8),
+		    (int)shub_le32(b + 12), (int)shub_le32(b + 16), (int)shub_le32(b + 20), (int)shub_le32(b + 24), same ? "right" :
+		    taken ? "Samsung's sent" : "Samsung's not taken");
+	}
+}
+
+/* what it had learned before its supply went, or before the phone was started */
+static void
+cal_back(void)
+{
+	uint8_t b[13];
+	bool gyro = false, mag = false;
+
+	if (cal.has_gyro) {
+		memcpy(b, cal.gyro, sizeof(cal.gyro));
+		gyro = ssp_cmd(SSP_SET_GYRO_CAL, SSP_AP2HUB_WRITE, b, sizeof(cal.gyro));
+	}
+	if (cal.has_mag && (ssp.found & (1ull << SSP_MAG)) != 0) {
+		memcpy(b, cal.mag, sizeof(cal.mag));
+		mag = ssp_cmd(SSP_SET_MAG_CAL, SSP_AP2HUB_WRITE, b, sizeof(cal.mag));
+	}
+	say("what it had learned: gyroscope %s, compass %s\n", gyro ? "given back" : cal.has_gyro ? "NOT TAKEN" : "nothing yet",
+	    mag ? "given back" : cal.has_mag ? "NOT TAKEN" : "nothing yet");
+}
+
+/* how bright the panel is, and how much of the time it is dark: the light sensor is under it (from the panel's thread) */
+void
+b2l_shub_panel(uint32_t brightness, uint32_t dark)
+{
+	__atomic_store_n(&panel_now, (uint64_t)brightness << 32 | dark, __ATOMIC_RELAXED);
+}
+
+static void
+panel_tell(void)
+{
+	const uint64_t is = __atomic_load_n(&panel_now, __ATOMIC_RELAXED);
+	uint8_t b[8];
+
+	if (is == panel_told) {
+		return;
+	}
+	shub_put32(b, (uint32_t)(is >> 32));
+	shub_put32(b + 4, (uint32_t)is);
+	(void)ssp_cmd(SSP_PANEL_INFORMATION, SSP_AP2HUB_WRITE, b, sizeof(b));
+	panel_told = is;                /* (one that was not taken is told with the next change) */
+}
+
 /* the protocol's start, in the order Samsung's driver has for this phone */
 static bool
 ssp_start(void)
@@ -1209,12 +1290,15 @@ ssp_start(void)
 	if (ssp_cmd(SSP_SENSOR_SCANNING, SSP_AP2HUB_READ, b, 8)) {
 		ssp.found = (uint64_t)shub_le32(b) | (uint64_t)shub_le32(b + 4) << 32;
 	}
+	light_coef();
 	if ((ssp.found & (1ull << SSP_MAG)) != 0) {
 		memcpy(b, mag_matrix, sizeof(mag_matrix));
 		taken += ssp_cmd(SSP_SET_MAG_MATRIX, SSP_AP2HUB_WRITE, b, sizeof(mag_matrix));
 	}
 	memcpy(b, thermistor, sizeof(thermistor));
 	taken += ssp_cmd(SSP_SET_THERMISTOR, SSP_AP2HUB_WRITE, b, sizeof(thermistor));
+	cal_back();
+	panel_told = 0;
 	if (ssp_cmd(SSP_FIRMWARE_REV, SSP_AP2HUB_READ, b, 4)) {
 		ssp.fw_rev = shub_le32(b);
 	}
@@ -1366,6 +1450,12 @@ set_rates(bool dark)
 		if (ms == period[i]) {
 			continue;
 		}
+		if (i == B2L_SENSOR_PROXIMITY && period[i] == 0) {
+			uint8_t limits[8];
+
+			memcpy(limits, b2l_shub_prox_limits, sizeof(limits));
+			(void)ssp_cmd(SSP_PROX_THRESHOLD, SSP_AP2HUB_WRITE, limits, sizeof(limits));
+		}
 		shub_put32(b + 1, ms);
 		ok = ms == 0 ? ssp_cmd(SSP_SENSOR_REMOVE, SSP_AP2HUB_WRITE, b, 5) :
 		    ssp_cmd(period[i] != 0 ? SSP_CHANGE_DELAY : SSP_SENSOR_ADD, SSP_AP2HUB_WRITE, b, sizeof(b));
@@ -1428,6 +1518,49 @@ mark_read(const char *path)
 	return left;
 }
 
+/* what the hub learned, on the disk: read once a start of the phone, written seldom */
+static void
+cal_load(void)
+{
+	const vfs_context_t ctx = vfs_context_kernel();
+	uint8_t b[B2L_SHUB_CAL_BYTES + 1];
+	vnode_t vp = NULLVP;
+	int resid = 0;
+
+	cal_after_ms = now_ms() + B2L_SHUB_CAL_FIRST_MS;
+	if (vnode_open(B2L_SHUB_CAL_PATH, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
+		return;
+	}
+	if (vnode_isreg(vp) && vn_rdwr(UIO_READ, vp, (caddr_t)b, (int)sizeof(b), 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
+	    vfs_context_proc(ctx)) == 0 && resid >= 0 && resid <= (int)sizeof(b)) {
+		(void)b2l_shub_cal_read(&cal, b, sizeof(b) - (size_t)resid);
+	}
+	(void)vnode_close(vp, FREAD, ctx);
+}
+
+static void
+cal_save(uint64_t now)
+{
+	const vfs_context_t ctx = vfs_context_kernel();
+	uint8_t b[B2L_SHUB_CAL_BYTES];
+	vnode_t vp = NULLVP;
+	int resid = 0;
+
+	if (!cal_new || now < cal_after_ms) {
+		return;
+	}
+	cal_new = false;
+	cal_after_ms = now + B2L_SHUB_CAL_EVERY_MS;
+	b2l_shub_cal_write(b, &cal);
+	if (vnode_open(B2L_SHUB_CAL_PATH, FREAD | FWRITE | O_CREAT, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
+		return;
+	}
+	if (vnode_isreg(vp)) {
+		(void)vn_rdwr(UIO_WRITE, vp, (caddr_t)b, (int)sizeof(b), 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+	}
+	(void)vnode_close(vp, FREAD | FWRITE, ctx);
+}
+
 /*
  * locationd, told of the sensors (userspace/b2l-motion.h). It starts with the phone, and that start is as it always was;
  * once SpringBoard has lived four minutes, with the hub running, it is ended once and launchd starts it again, now with
@@ -1480,6 +1613,8 @@ run(bool *marked)
 {
 	const uint64_t from = now_ms();
 	uint64_t timed = from, tried = 0;
+	unsigned levels = 0;
+	bool coef_again = false;
 	bool told_dark = false, told_sleep = false;
 
 	gnss_hub_runs();
@@ -1501,6 +1636,13 @@ run(bool *marked)
 		if (tried == 0 || now - tried >= 1000) {
 			tried = set_rates(dark) ? 0 : now;
 		}
+		if (!dark) {
+			panel_tell();
+			if (!coef_again && now - from >= COEF_AGAIN_MS) {
+				coef_again = true;
+				light_coef();
+			}
+		}
 		look_ms = gnss_look(look_ms);
 		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, gnss_wants);
 		gnss_turn();
@@ -1515,6 +1657,7 @@ run(bool *marked)
 		}
 		if (*marked) {
 			tell_locationd(now);
+			cal_save(now);
 		}
 		tell_lasted();
 		/* Round 152: what this thread did not listen to is no silence of the hub's. In boots 161 and 162 the look for the Home
@@ -1523,6 +1666,14 @@ run(bool *marked)
 		if (now - timed >= 60000) {
 			timed = now;
 			send_time();
+			if (!dark && levels < 3) {
+				uint8_t level[2] = { 0 };
+
+				levels++;
+				if (ssp_cmd(SSP_GET_PANEL_LEVEL, SSP_AP2HUB_READ, level, sizeof(level))) {
+					say("the picture above the light sensor, as the panel counts it: %u\n", shub_le16(level));
+				}
+			}
 		}
 		if (hub_fell || (!dark && period[B2L_SENSOR_ACCEL] != 0 && now_ms() - accel_at_ms > SILENT_MS)) {
 			say("%s after %llu s\n", hub_fell ? "the hub's program fell" : "the accelerometer says nothing any more", (now - from) / 1000);
@@ -1567,6 +1718,7 @@ live(const char mark)
 {
 	bool marked = false, published = false;
 
+	cal_load();
 	for (unsigned failed = 0, rests = 0; !stopped;) {
 		const uint64_t from = now_ms();
 

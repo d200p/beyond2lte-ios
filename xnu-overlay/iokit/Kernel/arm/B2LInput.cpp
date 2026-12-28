@@ -27,6 +27,7 @@ extern "C" void b2l_hid_key(int,int);
 extern "C" void b2l_touch_side_key(void);
 extern "C" void b2l_jack_line(int low);     /* B2LJack.h: the codec's line, gpa2-2, beside the side button's */
 extern "C" void b2l_power_request_recovery(void);
+extern "C" void b2l_power_save_now(void);              /* B2LPower.cpp: the side key and volume down, held */
 extern "C" void b2l_hid_touch(int,int,int,int);
 extern "C" void b2l_native_cache_input_activity(void);
 extern "C" int b2l_fb_display_is_off(void);
@@ -56,6 +57,7 @@ class B2LInput : public IOService {
     IOWorkLoop *loop;
     IOTimerEventSource *timer;
     volatile uint8_t *gpio,*i2c;
+    bool cutSaved;      /* side key and volume down: this hold was seen to */
     bool stable[4],candidate[4],touch,touchResting,told;
     /* Round 164, b2l_touch_power.h: the chip without power in the dark. */
     struct b2l_touch_power power;
@@ -73,7 +75,7 @@ class B2LInput : public IOService {
     bool initPending,worked;
     uint64_t nextInitUS;
     uint64_t pollCount,eventCount,updateCount,bulkCount,transferFailures;
-    uint64_t lastPollStart,lastDiagnostic,lastDiagnosticUpdates,maxPollGapUS,maxPollWorkUS,chordStart;
+    uint64_t lastPollStart,lastDiagnostic,lastDiagnosticUpdates,maxPollGapUS,maxPollWorkUS,chordStart,cutStart;
     unsigned maxPending;
     uint64_t transferTimeUS,maxTransferUS;
     /* Round 124: the bus at 400 kHz; slowBus goes back to the timing found at boot. */
@@ -423,6 +425,11 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
         if(!s->chordStart)s->chordStart=begin;
         else if(begin-s->chordStart>=3000000)b2l_power_request_recovery();
     }else s->chordStart=0;
+    /* Side key and volume down for 1 s: the power chip will cut the phone off, the disks are brought up to date before. */
+    if(s->stable[0]&&s->stable[2]&&!s->stable[1]){
+        if(!s->cutStart)s->cutStart=begin;
+        else if(!s->cutSaved&&begin-s->cutStart>=1000000){s->cutSaved=true;b2l_power_save_now();}
+    }else{s->cutStart=0;s->cutSaved=false;}
     if(s->initPending && begin>=s->nextInitUS)s->initializeTouch();
     bool displayOff=b2l_fb_display_is_off()!=0;
     if(displayOff && !s->touchResting){

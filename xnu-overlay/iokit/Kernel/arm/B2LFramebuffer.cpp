@@ -290,6 +290,7 @@ public:
 	void alwaysOnSend(void);
 	bool firstLight(void);
 	void tellPanelWarmth(void);
+	void tellPanelCount(void);
 	bool alwaysOnShow(const uint8_t *grey, uint32_t rows, uint32_t top, unsigned level);
 	void alwaysOnDark(void);
 	bool alwaysOnWake(void);
@@ -1975,6 +1976,7 @@ AppleCLCD::applyBlank(void)
 		fPanelAsleep = false;
 		if (fAorWanted != 0) {
 			tellPanelWarmth();
+			tellPanelCount();
 			const bool level = aorPackets(fAorWanted);      /* frames are still held */
 			const bool limit = !fPanelLimit || currentLimit(false);
 			b2l_diag_record("B2L BACKLIGHT: AOR %04x sent again after the wake%s%s\n", fAorWanted, level ? "" : ": FAILED",

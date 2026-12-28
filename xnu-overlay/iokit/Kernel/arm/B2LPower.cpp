@@ -264,6 +264,39 @@ b2l_power_request_recovery(void)
 }
 
 /*
+ * Round 171: the side key with volume down, held on, ends in the power chip's own cut (about seven seconds), which asks nobody. What
+ * the file systems and the disk's own memory still hold is sent on after the first second, once for each hold, as Samsung's kernel does.
+ * Called from the input poll: it must not block.
+ */
+extern "C" int sync_internal(void);
+static volatile UInt32 b2l_power_saving;
+
+static void
+save_thread(void *unused __unused, wait_result_t result __unused)
+{
+	(void)sync_internal();
+	(void)b2l_ufs_transport_sync();
+	b2l_diag_record("B2L POWER: side key and volume down held: the disks are up to date\n");
+	OSCompareAndSwap(1, 0, &b2l_power_saving);
+	thread_terminate(current_thread());
+}
+
+extern "C" void
+b2l_power_save_now(void)
+{
+	thread_t thread;
+
+	if (!OSCompareAndSwap(0, 1, &b2l_power_saving)) {
+		return;
+	}
+	if (kernel_thread_start(&save_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	} else {
+		OSCompareAndSwap(1, 0, &b2l_power_saving);
+	}
+}
+
+/*
  * S10 port: b2l_recovery_after=<seconds> restarts into recovery that long
  * after start, the same synced way as the volume keys, so a test boot comes
  * back to TWRP for its log with nobody at the phone. Absent or 0: never;

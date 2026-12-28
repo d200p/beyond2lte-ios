@@ -54,6 +54,28 @@ int main(void)
 		assert(!b2l_acl_reads_back(said, B2L_ACL_BYTES));
 		said[i] ^= 1;
 	}
+
+	/* what the light sensor's hub is told: Samsung's own numbers at the two ends, always darker with more dark lines */
+	uint32_t brightness, dark, brightest = 0, darkest = 0;
+	b2l_panel_told(0x14, &brightness, &dark);
+	assert(brightness == 25500 && dark == 65);
+	b2l_panel_told(0x476, &brightest, &dark); assert(dark == 3727);
+	b2l_panel_told(0x602, &brightest, &dark); assert(dark == 5020);
+	b2l_panel_told(0xbc9, &brightest, &dark);
+	assert(dark == 9847 && brightest >= 2800 && brightest <= 3600);         /* 6.5 of 420 nits: between its steps for 6 and 7 */
+	b2l_panel_told(0, &brightest, &darkest); assert(brightest == 25500 && darkest == 65);
+	brightest = UINT32_MAX; darkest = 0;
+	for (uint32_t aor = B2L_AOR_BRIGHTEST; aor <= B2L_AOR_DARKEST; aor++) {
+		b2l_panel_told(aor, &brightness, &dark);
+		assert(brightness <= brightest && dark >= darkest && brightness <= 25500 && dark <= 10000);
+		brightest = brightness; darkest = dark;
+	}
+	/* the panel's count: its command, its settings, six areas inside the glass, the last on the light sensor */
+	assert(sizeof(b2l_panel_count) == 61 && b2l_panel_count[0] == 0xe1 && b2l_panel_count[1] == 5 && b2l_panel_count[12] == 0x3f);
+	for (unsigned i = 0; i < 6; i++) {
+		const uint8_t *a = b2l_panel_count + 13 + 8 * i;
+		assert((a[0] << 8 | a[1]) < (a[4] << 8 | a[5]) && (a[2] << 8 | a[3]) < (a[6] << 8 | a[7]) && (a[4] << 8 | a[5]) < 1440 && (a[6] << 8 | a[7]) < 3040);
+	}
 	return 0;
 }
 '''

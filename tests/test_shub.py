@@ -26,7 +26,7 @@ assert driver.count("#define LOCK_TRIES              1000000u\n") == 1
 driver = driver.replace("              1000000u\n", "              200u\n")       # a made-up lock is not worth a million questions
 SCENES = ["whole", "swap", "silence", "exception", "no-mag", "stuck-lock", "light", "off", "empty", "damaged", "tried-once", "tried-twice",
           "other-kernel", "gate-shut", "mute", "not-sensors", "bus-stuck", "falls-silent", "cold", "cold-left", "pmic-silent", "rail-late",
-          "falls-often", "no-times", "told-once", "told-twice", "cold-mute", "home-late", "told-falls", "told-late", "off-in-start", "off-between"]
+          "falls-often", "no-times", "told-once", "told-twice", "cold-mute", "home-late", "told-falls", "told-late", "off-in-start", "off-between", "deaf"]
 MUTANTS = [
     ("a start after the rest without its mark", "mute", "if (again && !stopped) {", "if (false) {"),
     ("the bus's clocks not opened", "whole", "reg_put(cmu, gates[i], reg_get(cmu, gates[i]) | CMU_GATE_ON);", "(void)0;"),
@@ -94,6 +94,17 @@ MUTANTS = [
     ("a third try with locationd", "told-twice", "b2l_shub_mark_next(mark_read(B2L_MOTION_MARK_PATH))", "'S'"),
     ("the steps not told", "whole", "\t\tsteps_tell(now_ms());\n", ""),
     ("iOS not told that steps are counted", "whole", "(int)(sensors | counted |", "(int)(sensors |"),
+    ("a prototype's board", "whole", "#define AP_REVISION             26", "#define AP_REVISION             1"),
+    ("the light's numbers not sent", "whole", "\tif (!same) {\n\t\tuint8_t out[28];", "\tif (false) {\n\t\tuint8_t out[28];"),
+    ("the light's numbers sent whatever they are", "light", "\tif (!same) {\n\t\tuint8_t out[28];", "\tif (true) {\n\t\tuint8_t out[28];"),
+    ("the lamp without its limits", "whole", "\t\tif (i == B2L_SENSOR_PROXIMITY && period[i] == 0) {", "\t\tif (false) {"),
+    ("what it learned not given back", "silence", "\tcal_back();\n\tpanel_told = 0;", "\tpanel_told = 0;"),
+    ("what it learned not read from the disk", "told-once", "\tcal_load();\n", ""),
+    ("what it learned written each time", "whole", "\tcal_after_ms = now + B2L_SHUB_CAL_EVERY_MS;\n", ""),
+    ("the panel's brightness not told", "whole", "\t\t\tpanel_tell();\n", ""),
+    ("the panel's brightness told all the time", "whole", "\tif (is == panel_told) {", "\tif (is == 1) {"),
+    ("the panel not told again after a fall", "silence", "\tcal_back();\n\tpanel_told = 0;", "\tcal_back();"),
+    ("a hub that answers nothing left as it is", "deaf", "++ssp.unheard > UNHEARD_MOST", "++ssp.unheard > 1000"),
     ("the time sent once", "whole", "\t\t\ttimed = now;\n\t\t\tsend_time();\n", "\t\t\ttimed = now;\n"),
 ]
 
