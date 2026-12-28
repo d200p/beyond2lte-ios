@@ -26,6 +26,9 @@ static uint64_t gB2LChainEndNS;                 /* when the GPU ended the last c
 /* Round 170: geometry beside pixels: allowed (B2LMali::chainTrial); since the last log line how often, and the time saved */
 static uint32_t gB2LChainBeside;
 static uint64_t gB2LBesideRuns, gB2LBesideNS, gB2LBesideEver;
+/* Round 171: geometry that leaves the caches to its pixels: allowed (leaveTrial); how often, and how often they did not follow */
+static uint32_t gB2LChainLeave;
+static uint64_t gB2LLeftRuns, gB2LLeftAlone, gB2LLeftEver;
 #define B2L_CHAIN_FAULT_NS      50000000ull     /* a fault that stands with two chains on the GPU */
 #define B2L_CHAIN_SECOND_US     50000u          /* for the second to end when the first has gone wrong */
 
@@ -207,6 +210,7 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 {
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
 	gB2LChains.fault_ns = B2L_CHAIN_FAULT_NS;
+	gB2LChains.leave = __atomic_load_n(&gB2LChainLeave, __ATOMIC_RELAXED) != 0;
 	const uint64_t n = b2l_mali_chain_take(&gB2LChains, io, slot, va, reduce, flush_id, marks, pid, b2l_chain_now());
 	*record = *b2l_mali_chain_at(&gB2LChains, n);
 	const bool known = gB2LChains.ended >= n && record->status != B2L_MALI_STATUS_DONE;
@@ -217,12 +221,14 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 	}
 	more(ctx);
 	const uint64_t from = io->now_us(io->ctx);
+	bool last = false;
 	for (;;) {
 		s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
 		const int state = b2l_chain_look(io);
 		if (gB2LChains.ended >= n) {
 			if (gB2LChains.run == n) {
 				b2l_chain_disarm(io);           /* nothing follows: the lock goes, and the GPU's power may */
+				last = true;
 			}
 			break;
 		}
@@ -247,6 +253,13 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 	}
 	*record = *b2l_mali_chain_at(&gB2LChains, n);
 	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
+	if (record->left) {
+		gB2LLeftRuns++;
+		if (last) {             /* round 171: its pixels do not follow: what it left in the caches goes to memory now */
+			gB2LLeftAlone++;
+			(void)b2l_mali_clean_caches(io);
+		}
+	}
 	if (record->beside) {
 		gB2LBesideRuns++;
 		gB2LBesideNS += record->ended - record->began - record->spent;

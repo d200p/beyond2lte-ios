@@ -31,6 +31,14 @@
  * everybody else chains end in order as ever, and a chain that goes wrong is
  * dealt with when it is the first.
  *
+ * Round 171: every chain ends with a flush of all the GPU's caches, so that whoever reads next, the processor, the display or
+ * another chain, finds it in memory and nobody reads an older line. What a pass's geometry writes, its triangles' places and
+ * the lists of the tiles, only its own pixels read, on the same second-level cache, and their end flushes it all. So such
+ * geometry (`left`) ends without a flush when its pixels are handed over already, and beside the pixels of another pass it no
+ * longer throws away what those have in the caches. If its pixels do not follow after all, because somebody wants the GPU's lock
+ * or a chain went wrong, whoever sees it end writes the caches back before the lock goes (b2l_chain_run): nothing of
+ * a chain that has ended is ever only in the GPU's caches while its memory may go to somebody else.
+ *
  * Chains are counted from 1. Everything here runs under one spin lock of
  * B2LMali.cpp's, interrupts off. Plain C: tests/test_mali_chain.py runs it on
  * a made-up GPU.
@@ -51,6 +59,7 @@ struct b2l_mali_chain_job {
 	uint8_t flushed;                /* the GPU had flushed since it was queued: begun without a flush */
 	uint8_t beside;                 /* begun beside the one before it */
 	uint8_t over;                   /* the GPU is done with it, and perhaps not with the one before it */
+	uint8_t left;                   /* its end leaves the caches to its own pixels, the next chain */
 	uint8_t bad;                    /* it went wrong behind one that still runs: seen to when it is the first */
 	uint32_t marks;                 /* B2L_MALI_REQ_MARKS: what may run beside what */
 	int pid;                        /* whose it is */
@@ -68,6 +77,7 @@ struct b2l_mali_chains {
 	uint64_t counted;               /* the GPU's time is accounted for until then */
 	uint64_t fault_at;              /* since when a fault of the address space stands with two on the GPU; 0: none */
 	uint64_t fault_ns;              /* for how long it may: then it is the thread's affair, whoever's it is (0: at once) */
+	int leave;                      /* geometry may leave the caches to its pixels */
 	int seen_to;                    /* the thread is at a chain that went wrong: an interrupt on its way does nothing */
 };
 
@@ -95,7 +105,7 @@ b2l_mali_chain_stage(struct b2l_mali_chains *c, unsigned slot, uint64_t va, int 
 	j->slot = (uint8_t)slot;
 	j->reduce = reduce != 0;
 	j->flush_id = flush_id;
-	j->followed = j->flushed = j->beside = j->over = j->bad = 0;
+	j->followed = j->flushed = j->beside = j->over = j->bad = j->left = 0;
 	j->marks = marks;
 	j->pid = pid;
 	j->status = B2L_MALI_STATUS_DONE;
@@ -117,6 +127,15 @@ b2l_mali_chain_pair(const struct b2l_mali_chain_job *j, const struct b2l_mali_ch
 	       (j->pid != next->pid || (heap != 0 && heap != (next->marks & B2L_MALI_REQ_HEAPS)));
 }
 
+/* Are `next` the pixels of the pass whose geometry `j` is? Of one process, with the same part of its heap, right behind it. */
+static inline int
+b2l_mali_chain_own(const struct b2l_mali_chain_job *j, const struct b2l_mali_chain_job *next)
+{
+	return j->slot == B2L_MALI_SLOT_TILER && next->slot == B2L_MALI_SLOT_FRAGMENT && j->pid == next->pid &&
+	       (j->marks & B2L_MALI_REQ_BESIDE) && (j->marks & B2L_MALI_REQ_HEAPS) != 0 &&
+	       (j->marks & B2L_MALI_REQ_HEAPS) == (next->marks & B2L_MALI_REQ_HEAPS);
+}
+
 static inline void
 b2l_mali_chain_start(struct b2l_mali_chains *c, const struct b2l_mali_io *io, uint64_t now, int followed)
 {
@@ -127,10 +146,12 @@ b2l_mali_chain_start(struct b2l_mali_chains *c, const struct b2l_mali_io *io, ui
 	j->beside = beside != 0;
 	j->flushed = j->reduce && b2l_mali_r(io, B2L_MALI_LATEST_FLUSH) != j->flush_id;
 	j->began = now;
+	j->left = c->leave && c->staged != c->run && b2l_mali_chain_own(j, b2l_mali_chain_at(c, c->run + 1));
+	const uint32_t config = (B2L_MALI_JS_CONFIG & ~(j->left ? B2L_MALI_JS_END_FLUSH : 0)) | (j->reduce ? B2L_MALI_JS_CONFIG_REDUCE : 0);
 	if (beside) {
-		b2l_mali_start_beside(io, j->slot, j->va, j->reduce, j->flush_id);
+		b2l_mali_start_beside(io, j->slot, j->va, config, j->flush_id);
 	} else {
-		b2l_mali_start_job(io, j->slot, j->va, j->reduce, j->flush_id);
+		b2l_mali_start_job(io, j->slot, j->va, config, j->flush_id);
 	}
 }
 

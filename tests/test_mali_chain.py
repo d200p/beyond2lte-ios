@@ -34,11 +34,18 @@ assert "if (!begun) {\n\t\tcheckTemperature();" in submit and "if (!begun) {\n\t
 order = [trial.index(x) for x in ('"b2l_gpu_chain"', "boJobs < B2L_EARLY_CHAINS", "wanted && b2l_early()", "!early && self->boJobs < B2L_CHAIN_AFTER_JOBS",
                                   "!early && !b2l_try_begin(", "&gB2LChainOn, 1", "if (!early) {", "b2l_try_end(")]
 assert order == sorted(order) and mali.count("&gB2LChainOn, 1") == 1
-beside = body("static void\nbesideTrial(void)", "/*\n * Round 144: chains are not handed over while iOS starts")
+beside = body("static void\nbesideTrial(void)", "/*\n * Round 171: geometry that leaves the caches to its own pixels")
 order = [beside.index(x) for x in ('"b2l_gpu_beside"', "!b2l_try_begin(B2L_BESIDE_MARK_PATH)", "&gB2LChainBeside, 1", "b2l_try_end(B2L_BESIDE_MARK_PATH)")]
 assert order == sorted(order) and mali.count("&gB2LChainBeside, 1") == 1 and trial.index("the trial is over") < trial.index("besideTrial();")
 # a chain that goes wrong with another beside it is the last to have one
 assert "status != B2L_MALI_STATUS_DONE && (record.beside || b2l_mali_chain_ahead(&gB2LChains)) &&\n\t\t    __atomic_exchange_n(&gB2LChainBeside, 0," in submit
+# round 171: only where the self-test's picture was right without the flush and the job shorter; off with the first chain that goes wrong
+leave = body("static void\nleaveTrial(void)", "/*\n * Round 144: chains are not handed over while iOS starts")
+order = [leave.index(x) for x in ('"b2l_gpu_leave"', "gB2LFlushSpare < B2L_LEAVE_LEAST", "&gB2LChainBeside, __ATOMIC_ACQUIRE) == 0", "!b2l_try_begin(B2L_LEAVE_MARK_PATH)",
+                                  "&gB2LChainLeave, 1", "b2l_try_end(B2L_LEAVE_MARK_PATH)")]
+assert order == sorted(order) and mali.count("&gB2LChainLeave, 1") == 1 and trial.index("besideTrial();") < trial.index("leaveTrial();")
+assert "gB2LFlushSpare = wrong == 0 && " in mali and mali.count("gB2LFlushSpare =") == 1
+assert "(record.marks & B2L_MALI_REQ_HEAPS) != 0 &&\n\t\t    __atomic_exchange_n(&gB2LChainLeave, 0," in submit
 SRC = r'''
 #include <cassert>
 #include <cstddef>
@@ -127,6 +134,7 @@ static int started, latency_us = 2, wake_us = 50, pairs, spoilt[MOST];
 static uint64_t ends_at[2], line_since, still_ns, last_end;
 static B2LMali gpu;
 static int busy(void) { return running[0] >= 0 || running[1] >= 0; }
+static int unsaved, leaves[2], left_runs, cleans;       /* round 171: chains whose work is only in the GPU's caches; does the one on this slot leave it there */
 static void job_event(int slot);
 static unsigned events;
 static uint32_t rd(void *, uint32_t o)
@@ -142,6 +150,12 @@ static void wr(void *, uint32_t o, uint32_t v)
 	assert(held);
 	if (o == B2L_MALI_JOB_IRQ_CLEAR) { reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] &= ~v; return; }
 	if (o == B2L_MALI_MMU_IRQ_CLEAR) { assert(!busy()); reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] &= ~v; return; }
+	if (o == B2L_MALI_GPU_IRQ_CLEAR) { reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] &= ~v; return; }
+	if (o == B2L_MALI_GPU_COMMAND) {
+		assert(v == B2L_MALI_CMD_CLEAN_INV_CACHES && !busy());
+		reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] |= B2L_MALI_IRQ_CLEAN_CACHES_DONE; unsaved = 0; cleans++;
+		return;
+	}
 	reg[o / 4] = v;
 	for (int slot = 0; slot < 2; slot++) {
 		const uint32_t js = B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE;
@@ -160,6 +174,17 @@ static void wr(void *, uint32_t o, uint32_t v)
 				assert((mine.marks & B2L_MALI_REQ_BESIDE) && !(pixels.marks & B2L_MALI_REQ_ALONE));
 				assert(pixels.pid != mine.pid || ((pixels.marks ^ mine.marks) & B2L_MALI_REQ_HEAPS));
 				pairs++;
+			}
+			/* round 171: the flush at the start is the same for all; none at the end only for geometry whose pixels wait right behind it */
+			const uint32_t config = reg[(js + B2L_MALI_JS_CONFIG_NEXT) / 4], end = config & B2L_MALI_JS_END_FLUSH;
+			assert((config & ~B2L_MALI_JS_END_FLUSH) == ((B2L_MALI_JS_CONFIG & ~B2L_MALI_JS_END_FLUSH) | B2L_MALI_JS_CONFIG_REDUCE));
+			assert(end == B2L_MALI_JS_END_FLUSH || end == 0);
+			leaves[slot] = end == 0;
+			if (end == 0) {
+				const auto &mine = script[started], &pixels = script[started + 1];
+				assert(gB2LChainLeave && gB2LChainBeside && slot == B2L_MALI_SLOT_TILER && gB2LChains.staged > gB2LChains.run && pixels.slot == B2L_MALI_SLOT_FRAGMENT);
+				assert(pixels.pid == mine.pid && (mine.marks & B2L_MALI_REQ_BESIDE) && (mine.marks & B2L_MALI_REQ_HEAPS) && !((mine.marks ^ pixels.marks) & B2L_MALI_REQ_HEAPS));
+				left_runs++;
 			}
 			running[slot] = started++;
 			stopped[slot] = 0;
@@ -190,6 +215,7 @@ static void job_event(int slot)
 	} else {
 		reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] |= B2L_MALI_JOB_DONE(slot);
 		lose_irq = how == LOST;
+		unsaved = leaves[slot] ? unsaved + 1 : 0;       /* a flush at any chain's end is everybody's */
 	}
 	last_end = now;
 	running[slot] = -1;
@@ -268,6 +294,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 	bool kept = false;
 	int put = 0;
 	uint64_t spent = 0;
+	unsaved = left_runs = cleans = 0;
 	started = 0; still_ns = last_end = 0; *followed = 0; running[0] = running[1] = -1; gpu.queueHead = gpu.queueTail = 0;
 	pairs = 0; memset(spoilt, 0, sizeof(spoilt));
 	gpu.first = { 1, 0, 0 };                /* all of them the display's */
@@ -319,6 +346,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 			assert(!busy() && started <= i + 2 && gB2LChains.run == (uint64_t)started && gB2LChains.staged == gB2LChains.run);
 			if (started == i + 1) { assert(!b2l_mali_chain_ahead(&gB2LChains)); }
 			broken = 0;
+			unsaved = 0;            /* the reset forgets them */
 			reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] = reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] = 0;
 		}
 		*followed += record.followed;
@@ -327,6 +355,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 		kept = b2l_mali_chain_ahead(&gB2LChains) != 0;
 		if (!kept) {
 			assert(!busy() && gB2LGpuIrqArmed == 0 && reg[B2L_MALI_JOB_IRQ_MASK / 4] == 0);
+			assert(unsaved == 0);   /* the lock goes, and with it perhaps the memory of what has ended */
 			held = 0;
 		}
 	}
@@ -431,11 +460,33 @@ int main(void)
 	run(60, 0, 1, &followed);
 	assert(pairs == 28 && gpu.presentDue == 0);
 
+	/* round 171: the same thirty passes, each geometry leaving the caches to its pixels: the flushes are half as many, and nothing is
+	 * left when the GPU is let go. The first one is started by the thread's own hand, with nothing handed over behind it yet. */
+	passes(B2L_MALI_REQ_BESIDE, 0, 4);
+	run(60, 0, 1, &followed);
+	assert(left_runs == 0);
+	gB2LChainLeave = 1;
+	gB2LLeftRuns = gB2LLeftAlone = 0;
+	passes(B2L_MALI_REQ_BESIDE, 0, 4);
+	run(60, 0, 1, &followed);
+	assert(left_runs == 29 && gB2LLeftRuns == 29 && cleans == 0 && gB2LLeftAlone == 0);
+	/* somebody asks for the lock while such geometry runs alone: its pixels are taken back, and it is written back before the lock goes */
+	passes(B2L_MALI_REQ_BESIDE, 0, 4);
+	for (int i = 0; i < 60; i += 2) { script[i].us = 400; }
+	asks_at = now + 5 * 400000 + 200000;
+	run(60, 0, 1, &followed);
+	assert(asks_at == 0 && !asked && cleans == 1 && gB2LLeftAlone == 1 && left_runs == 29);
+	/* pixels that write buffers, or geometry that reads what is drawn: that one ends with its flush (the marks say it of a pass) */
+	passes(0, 0, 4);
+	run(60, 0, 1, &followed);
+	assert(left_runs == 0);
+
 	/* everything at once, many times over */
-	unsigned long asks = 0, bad = 0, two = 0, victims = 0;
+	unsigned long asks = 0, bad = 0, two = 0, victims = 0, lefts = 0, cleaned = 0;
 	for (unsigned seed = 1; seed <= 900; seed++) {
 		srand(seed);
 		gB2LChainBeside = seed % 3 != 0;
+		gB2LChainLeave = seed % 7 != 0;
 		const int n = 50 + rand() % 300, trouble = seed % 3 ? 40 : 1000000;
 		for (int i = 0; i < n; i++) {
 			const int r = rand() % trouble;
@@ -453,19 +504,43 @@ int main(void)
 		asks_at = 0;
 		if (asked) { b2l_chain_got(); asked = 0; }
 		two += (unsigned)pairs;
+		lefts += (unsigned)left_runs;
+		cleaned += (unsigned)cleans;
 		for (int i = 0; i < n; i++) { victims += (unsigned)spoilt[i]; }
 		assert(gB2LChainWanted == 0 && followed > 0 && (gB2LChainBeside || pairs == 0));
 	}
 	printf("900 rounds: %lu asked for the lock, %lu chains ended badly, %lu ran beside another, %lu went with the other's fault\n", asks,
 	    bad, two, victims);
+	printf("%lu left the caches to their pixels, %lu of them were written back for the pixels did not follow\n", lefts, cleaned);
+	assert(lefts > 10000 && cleaned >= 5);
 	assert(asks > 600 && bad > 1500 && two > 10000 && victims > 0 && victims * 200 < bad);
 	assert(gB2LGpuIrq.live);
 	return 0;
 }
 '''
+BROKEN = (
+    ("b2l_mali_runner.h", "			(void)b2l_mali_clean_caches(io);\n", ""),
+    ("b2l_mali_runner.h", "				last = true;\n", ""),
+    ("b2l_mali_chain.h", "next->slot == B2L_MALI_SLOT_FRAGMENT && j->pid == next->pid &&", "next->slot == B2L_MALI_SLOT_FRAGMENT &&"),
+    ("b2l_mali_chain.h", "	       (j->marks & B2L_MALI_REQ_HEAPS) == (next->marks & B2L_MALI_REQ_HEAPS);\n}\n\nstatic inline void\nb2l_mali_chain_start", "	       1;\n}\n\nstatic inline void\nb2l_mali_chain_start"),
+    ("b2l_mali_chain.h", "c->leave && c->staged != c->run && b2l", "c->leave && b2l"),
+)
 with tempfile.TemporaryDirectory() as d:
-    c, exe = Path(d) / "t.cpp", Path(d) / "t"
-    c.write_text(SRC.replace("STAGE", stage).replace("HANDLER", handler), encoding="utf-8")
-    subprocess.run(["c++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Werror",
-                    "-fsanitize=address,undefined", "-I", str(ARM), str(c), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    def run(name, change=None):
+        """The whole test on the files as they are, or with one line of them broken."""
+        c, exe, own = Path(d) / (name + ".cpp"), Path(d) / name, Path(d) / (name + "-h")
+        own.mkdir()
+        if change:
+            text = (ARM / change[0]).read_text(encoding="utf-8")
+            assert text.count(change[1]) == 1, change
+            (own / change[0]).write_text(text.replace(change[1], change[2]), encoding="utf-8")
+            if change[0] != "b2l_mali_runner.h":        # the file that includes it looks beside itself first
+                (own / "b2l_mali_runner.h").write_text((ARM / "b2l_mali_runner.h").read_text(encoding="utf-8"), encoding="utf-8")
+        c.write_text(SRC.replace("STAGE", stage).replace("HANDLER", handler), encoding="utf-8")
+        subprocess.run(["c++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Werror",
+                        "-fsanitize=address,undefined", "-I", str(own), "-I", str(ARM), str(c), "-o", str(exe)], check=True)
+        return subprocess.run([str(exe)], capture_output=change is not None)
+    assert run("whole").returncode == 0
+    for n, b in enumerate(BROKEN):
+        assert run("broken%d" % n, b).returncode != 0, b
+print("the chains: %d variants broken on purpose are noticed" % len(BROKEN))

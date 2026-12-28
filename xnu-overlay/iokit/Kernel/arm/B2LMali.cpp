@@ -425,6 +425,8 @@ class B2LMali : public IOService {
 	bool mapScattered(IOBufferMemoryDescriptor *memory, uint64_t va, IOByteCount bytes);
 	void runTests();
 	void runPass();
+	void buildPass(bool fill);
+	void measureFlush();
 	bool checkPass(uint64_t tilerNS, uint64_t fragmentNS);
 	void reportFault(unsigned run);
 	static int gpuRead(void *owner, uint64_t va, void *to, unsigned bytes);
@@ -1187,7 +1189,7 @@ B2LMali::checkPass(uint64_t tilerNS, uint64_t fragmentNS)
  * rectangle and a translucent layer, on a BGRA target.
  */
 void
-B2LMali::runPass()
+B2LMali::buildPass(bool fill)
 {
 	uint8_t *memory = (uint8_t *)control->getBytesNoCopy();
 	uint8_t *code = memory + B2L_GPU_CODE_OFFSET;
@@ -1202,13 +1204,13 @@ B2LMali::runPass()
 	bcopy(b2l_mali_shader_textured, code + B2L_GPU_CODE_TEXTURED, sizeof(b2l_mali_shader_textured));
 	bcopy(b2l_mali_shader_solid, code + B2L_GPU_CODE_SOLID, sizeof(b2l_mali_shader_solid));
 	bcopy(b2l_mali_shader_modulated, code + B2L_GPU_CODE_MODULATED, sizeof(b2l_mali_shader_modulated));
-	for (uint32_t y = 0; y < B2L_GPU_TEX_SIZE; y++) {
+	for (uint32_t y = 0; fill && y < B2L_GPU_TEX_SIZE; y++) {
 		for (uint32_t x = 0; x < B2L_GPU_TEX_SIZE; x++) {
 			ramp[y * B2L_GPU_TEX_SIZE + x] = 0xff000055u | (x << 16) | (y << 8);
 			white[y * B2L_GPU_TEX_SIZE + x] = 0xffffffffu;
 		}
 	}
-	for (size_t i = 0; i < B2L_GPU_RT_BYTES / 4; i++) {
+	for (size_t i = 0; fill && i < B2L_GPU_RT_BYTES / 4; i++) {
 		pixels[i] = B2L_GPU_SENTINEL;
 	}
 
@@ -1235,9 +1237,85 @@ B2LMali::runPass()
 	b2l_mali_pass_add(&pass, &layer);
 
 	flush_dcache64((addr64_t)(memory + B2L_GPU_PASS_OFFSET), B2L_GPU_PASS_BYTES + 4096, FALSE);
-	flush_dcache64((addr64_t)ramp, 2 * B2L_GPU_TEX_BYTES, FALSE);
-	flush_dcache64((addr64_t)pixels, B2L_GPU_RT_BYTES, FALSE);
+	if (fill) {
+		flush_dcache64((addr64_t)ramp, 2 * B2L_GPU_TEX_BYTES, FALSE);
+		flush_dcache64((addr64_t)pixels, B2L_GPU_RT_BYTES, FALSE);
+	}
+}
 
+/*
+ * Round 171: what the flush of the caches at a job's two ends costs. A picture of the Control Center is a hundred jobs and more
+ * of 0.1 ms, small ones, and each empties the caches when it ends. The bench of round 166 did not answer: it timed the
+ * processor's share too, and its "kept" threw away what was not written back (b2l_mali_core.h), so of course every pixel was
+ * wrong. Here the job alone, by the GPU's own clock: 64 x 64 pixels cleared, this pass's geometry, its pixels, each with the
+ * flush at both ends, at the end only, a write-back at the end, and nothing; and the picture is looked at after each. The
+ * caches are flushed whole when a way has had its turn. Once a start, some 0.15 s on the driver's own thread.
+ */
+static uint32_t gB2LFlushSpare;                 /* cycles a geometry job is shorter by without its flush; 0: none, or a wrong picture */
+
+void
+B2LMali::measureFlush()
+{
+	static const uint32_t ends[] = { B2L_MALI_JS_START_FLUSH | B2L_MALI_JS_END_FLUSH, B2L_MALI_JS_END_FLUSH, B2L_MALI_JS_END_CLEAN, 0 };
+	enum { WAYS = sizeof(ends) / sizeof(ends[0]), JOBS = 3, TURNS = 6 };
+	uint8_t *const job = (uint8_t *)control->getBytesNoCopy() + B2L_GPU_PT_TABLES * 4096;
+	const uint32_t kept = B2L_MALI_JS_CONFIG & ~(B2L_MALI_JS_START_FLUSH | B2L_MALI_JS_END_FLUSH);
+	uint32_t cycles[WAYS][JOBS] = {}, wrong = 0;
+
+	b2l_mali_w(&io, B2L_MALI_GPU_COMMAND, B2L_MALI_CMD_CYCLES_START);
+	for (unsigned way = 0; way < WAYS; way++) {
+		for (unsigned turn = 0; turn < TURNS; turn++) {
+			b2l_mali_clear_job(job, B2L_GPU_JOB_VA, B2L_GPU_RT_VA, 64, 64, B2L_GPU_STRIDE, B2L_GPU_COLOUR);
+			flush_dcache64((addr64_t)job, B2L_MALI_JOB_BYTES, FALSE);
+			buildPass(turn == TURNS - 1);   /* (the picture looked at is the last turn's) */
+			/* What the processor has just written is seen by all of them: the caches hold nothing older. */
+			if (b2l_mali_flush_everything(&io, B2L_MALI_VA_LOG2) == 0) {
+				wrong |= 0x100;
+			}
+			for (unsigned which = 0; which < JOBS; which++) {
+				const unsigned slot = which == 1 ? B2L_MALI_SLOT_TILER : B2L_MALI_SLOT_FRAGMENT;
+				const uint64_t va = which == 0 ? B2L_GPU_JOB_VA : B2L_GPU_PASS_VA + (which == 1 ? B2L_MALI_PASS_DRAWS : B2L_MALI_PASS_FRAGMENT);
+				const uint32_t bits = B2L_MALI_JOB_DONE(slot) | B2L_MALI_JOB_FAILED(slot);
+				b2l_mali_w(&io, B2L_MALI_JOB_IRQ_CLEAR, 0xffffffffu);
+				b2l_mali_w(&io, B2L_MALI_MMU_IRQ_CLEAR, B2L_MALI_MMU_AS0_FAULT);
+				const uint32_t from = b2l_mali_r(&io, B2L_MALI_CYCLE_COUNT_LO);
+				b2l_mali_slot_start(&io, slot, va, kept | ends[way], 0);
+				uint32_t up = 0;
+				for (uint64_t t = nowNS(); up == 0 && nowNS() - t < 50000000ull;) {
+					up = b2l_mali_r(&io, B2L_MALI_JOB_IRQ_RAWSTAT) & bits;
+				}
+				/* (the first turn has the shaders and the tables still to be fetched) */
+				cycles[way][which] += turn != 0 ? b2l_mali_r(&io, B2L_MALI_CYCLE_COUNT_LO) - from : 0;
+				if (up != B2L_MALI_JOB_DONE(slot)) {
+					b2l_diag_record("B2L GPU: the flush could not be measured (way %u, job %u)\n", way, which);
+					reportFault(way);
+					(void)b2l_mali_finish_job(&io, slot, 100000);
+					way = WAYS;
+					turn = TURNS;
+					break;
+				}
+			}
+			if (way < WAYS && b2l_mali_flush_everything(&io, B2L_MALI_VA_LOG2) == 0) {
+				wrong |= 0x100;
+			}
+		}
+		if (way < WAYS && !checkPass(way, 0)) {
+			wrong |= 1u << way;
+		}
+	}
+	b2l_mali_w(&io, B2L_MALI_GPU_COMMAND, B2L_MALI_CMD_CYCLES_STOP);
+	const unsigned n = TURNS - 1;
+	b2l_diag_record("B2L GPU FLUSH: cycles of 64x64 cleared / the pass's geometry / its pixels: flushed at both ends %u %u %u, at the end %u %u %u,"
+	    " written back at the end %u %u %u, not at all %u %u %u; pictures wrong 0x%x\n",
+	    cycles[0][0] / n, cycles[0][1] / n, cycles[0][2] / n, cycles[1][0] / n, cycles[1][1] / n, cycles[1][2] / n,
+	    cycles[2][0] / n, cycles[2][1] / n, cycles[2][2] / n, cycles[3][0] / n, cycles[3][1] / n, cycles[3][2] / n, wrong);
+	gB2LFlushSpare = wrong == 0 && cycles[1][1] / n > cycles[3][1] / n ? cycles[1][1] / n - cycles[3][1] / n : 0;
+}
+
+void
+B2LMali::runPass()
+{
+	buildPass(true);
 	uint64_t begin = nowNS();
 	uint32_t status = b2l_mali_run_job(&io, B2L_MALI_SLOT_TILER,
 	    B2L_GPU_PASS_VA + B2L_MALI_PASS_DRAWS, 2000000);
@@ -1259,6 +1337,7 @@ B2LMali::runPass()
 	if (checkPass(tilerNS, fragmentNS)) {
 		selfTestPassed = true;
 		b2l_diag_record("B2L GPU: self test passed\n");
+		measureFlush();
 	}
 }
 
@@ -3249,6 +3328,10 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			b2l_diag_record("B2L GPU BESIDE: OFF until the next start: a chain went wrong (0x%x) with another beside it\n",
 			    status);
 		}
+		if (status != B2L_MALI_STATUS_DONE && (record.marks & B2L_MALI_REQ_HEAPS) != 0 &&
+		    __atomic_exchange_n(&gB2LChainLeave, 0, __ATOMIC_RELEASE) != 0) {
+			b2l_diag_record("B2L GPU LEAVE: OFF until the next start: a chain of the interface's went wrong (0x%x)\n", status);
+		}
 	} else {
 		status = b2l_mali_run_job_from(&io, slot, jc, B2L_RT_JOB_TIMEOUT_US, reduce ? 1 : 0, gB2LJobFlush);
 		ran = nowNS() - begin;
@@ -3294,6 +3377,12 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			    " %llu ms of the GPU's time saved\n", gB2LBesideRuns, gB2LBesideNS / 1000000);
 			gB2LBesideEver += gB2LBesideRuns;
 			gB2LBesideRuns = gB2LBesideNS = 0;
+		}
+		if (gB2LLeftRuns != 0) {
+			b2l_diag_record("B2L GPU LEAVE: of 5000 chains %llu were geometry that left the caches to its pixels; %llu times those did not"
+			    " follow\n", gB2LLeftRuns, gB2LLeftAlone);
+			gB2LLeftEver += gB2LLeftRuns;
+			gB2LLeftRuns = gB2LLeftAlone = 0;
 		}
 		gB2LChainFollowedEver += gB2LChainFollowed;
 		gB2LChainFollowed = gB2LChainBack = gB2LStillNS = gB2LStillMaxNS = 0;
@@ -3473,6 +3562,39 @@ besideTrial(void)
 }
 
 /*
+ * Round 171: geometry that leaves the caches to its own pixels (b2l_mali_chain.h), when the above has gone well: only on a GPU
+ * that at this start drew the self-test's picture right with such a job and was quicker (measureFlush), and behind a mark of its
+ * own. b2l_gpu_leave=0: never. Off by itself as soon as a chain of the passes it is for goes wrong.
+ */
+#define B2L_LEAVE_MARK_PATH     "/usr/local/lib/.b2l-gpu-leave"
+#define B2L_LEAVE_LEAST         1500u           /* cycles, 2 us at the highest clock */
+
+static void
+leaveTrial(void)
+{
+	int wanted = 1;
+
+	PE_parse_boot_argn("b2l_gpu_leave", &wanted, sizeof(wanted));
+	if (!wanted || gB2LFlushSpare < B2L_LEAVE_LEAST || __atomic_load_n(&gB2LChainBeside, __ATOMIC_ACQUIRE) == 0) {
+		b2l_diag_record("B2L GPU LEAVE: off (%s, %u cycles to gain): geometry ends with a flush\n",
+		    wanted ? "nothing to gain, or one chain at a time" : "b2l_gpu_leave=0", gB2LFlushSpare);
+		return;
+	}
+	if (!b2l_try_begin(B2L_LEAVE_MARK_PATH)) {
+		b2l_diag_record("B2L GPU LEAVE: off: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_LEAVE_MARK_PATH);
+		return;
+	}
+	b2l_diag_record("B2L GPU LEAVE: from now on a pass's geometry leaves the caches to its own pixels (%u cycles each)\n", gB2LFlushSpare);
+	__atomic_store_n(&gB2LChainLeave, 1, __ATOMIC_RELEASE);
+	for (unsigned tries = 0; gB2LLeftEver < B2L_BESIDE_TRIAL && __atomic_load_n(&gB2LChainLeave, __ATOMIC_ACQUIRE) != 0 && tries < 600; tries++) {
+		IOSleep(1000);
+	}
+	b2l_try_end(B2L_LEAVE_MARK_PATH);
+	b2l_diag_record("B2L GPU LEAVE: the trial is over after %llu: %s\n", gB2LLeftEver,
+	    __atomic_load_n(&gB2LChainLeave, __ATOMIC_ACQUIRE) != 0 ? "it stays" : "off");
+}
+
+/*
  * Round 144: chains are not handed over while iOS starts, and a kernel that
  * hung or fell twice in the first ones leaves it alone (bsd/dev/b2l_try.c).
  * Round 151: from the first chains on when this build has got through all its
@@ -3509,6 +3631,7 @@ B2LMali::chainTrial(void *owner, wait_result_t result __unused)
 		}
 		b2l_diag_record("B2L GPU CHAINS: the trial is over, %llu started by the interrupt\n", gB2LChainFollowedEver);
 		besideTrial();
+		leaveTrial();
 	}
 	self->release();
 	thread_terminate(current_thread());

@@ -101,6 +101,11 @@
  */
 #define B2L_MALI_JS_FLUSH_ID_NEXT  0x70
 #define B2L_MALI_JS_CONFIG_REDUCE  (1u << 14)
+/* What a job does to the GPU's caches at its start and at its end: bit 0 of each pair writes back what is newer than the
+ * memory, bit 1 throws all of it away. 2 alone would throw away what was never written back. */
+#define B2L_MALI_JS_START_FLUSH    (3u << 8)
+#define B2L_MALI_JS_END_CLEAN      (1u << 12)
+#define B2L_MALI_JS_END_FLUSH      (3u << 12)
 #define B2L_MALI_JOB_DONE(js)      (1u << (js))
 #define B2L_MALI_JOB_FAILED(js)    (1u << ((js) + 16))
 
@@ -845,6 +850,18 @@ b2l_mali_recover(const struct b2l_mali_io *io, uint64_t root_pa)
 	return 0;
 }
 
+/* What the GPU's caches hold and the memory has not is written back, and nothing stays in them. Returns 1 when it was done. */
+static inline int
+b2l_mali_clean_caches(const struct b2l_mali_io *io)
+{
+	b2l_mali_w(io, B2L_MALI_GPU_IRQ_CLEAR, B2L_MALI_IRQ_CLEAN_CACHES_DONE);
+	b2l_mali_w(io, B2L_MALI_GPU_COMMAND, B2L_MALI_CMD_CLEAN_INV_CACHES);
+	const int cleaned = b2l_mali_wait(io, B2L_MALI_GPU_IRQ_RAWSTAT, B2L_MALI_IRQ_CLEAN_CACHES_DONE,
+	    B2L_MALI_IRQ_CLEAN_CACHES_DONE, 100000);
+	b2l_mali_w(io, B2L_MALI_GPU_IRQ_CLEAR, B2L_MALI_IRQ_CLEAN_CACHES_DONE);
+	return cleaned;
+}
+
 /*
  * Clean and invalidate all GPU caches (GPU_COMMAND CLEAN_INV_CACHES), then
  * drop every TLB entry of address space 0 with FLUSH_MEM over the region
@@ -853,11 +870,7 @@ b2l_mali_recover(const struct b2l_mali_io *io, uint64_t root_pa)
 static inline int
 b2l_mali_flush_everything(const struct b2l_mali_io *io, unsigned log2_bytes)
 {
-	b2l_mali_w(io, B2L_MALI_GPU_IRQ_CLEAR, B2L_MALI_IRQ_CLEAN_CACHES_DONE);
-	b2l_mali_w(io, B2L_MALI_GPU_COMMAND, B2L_MALI_CMD_CLEAN_INV_CACHES);
-	int cleaned = b2l_mali_wait(io, B2L_MALI_GPU_IRQ_RAWSTAT, B2L_MALI_IRQ_CLEAN_CACHES_DONE,
-	    B2L_MALI_IRQ_CLEAN_CACHES_DONE, 100000);
-	b2l_mali_w(io, B2L_MALI_GPU_IRQ_CLEAR, B2L_MALI_IRQ_CLEAN_CACHES_DONE);
+	int cleaned = b2l_mali_clean_caches(io);
 	uint64_t lock = (uint64_t)(log2_bytes - 1);
 	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_LOCKADDR_LO, (uint32_t)lock);
 	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_LOCKADDR_HI, (uint32_t)(lock >> 32));
@@ -882,7 +895,7 @@ b2l_mali_flush_everything(const struct b2l_mali_io *io, unsigned log2_bytes)
  * now stops the job at once.
  */
 static inline void
-b2l_mali_slot_start(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
+b2l_mali_slot_start(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, uint32_t config, uint32_t flush_id)
 {
 	const uint32_t js = B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE;
 	const uint32_t shader = b2l_mali_r(io, B2L_MALI_SHADER_READY);
@@ -891,8 +904,8 @@ b2l_mali_slot_start(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va
 	b2l_mali_w(io, js + B2L_MALI_JS_HEAD_NEXT_HI, (uint32_t)(job_va >> 32));
 	b2l_mali_w(io, js + B2L_MALI_JS_AFFINITY_NEXT_LO, shader);
 	b2l_mali_w(io, js + B2L_MALI_JS_AFFINITY_NEXT_HI, 0);
-	b2l_mali_w(io, js + B2L_MALI_JS_CONFIG_NEXT, B2L_MALI_JS_CONFIG | (reduce ? B2L_MALI_JS_CONFIG_REDUCE : 0));
-	if (reduce) {
+	b2l_mali_w(io, js + B2L_MALI_JS_CONFIG_NEXT, config);
+	if (config & B2L_MALI_JS_CONFIG_REDUCE) {
 		b2l_mali_w(io, js + B2L_MALI_JS_FLUSH_ID_NEXT, flush_id);
 	}
 	b2l_mali_w(io, js + B2L_MALI_JS_COMMAND_NEXT, B2L_MALI_JS_START);
@@ -900,19 +913,19 @@ b2l_mali_slot_start(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va
 
 /* With nothing else on the GPU: whatever was raised before is cleared. */
 static inline void
-b2l_mali_start_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
+b2l_mali_start_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, uint32_t config, uint32_t flush_id)
 {
 	b2l_mali_w(io, B2L_MALI_JOB_IRQ_CLEAR, 0xffffffffu);
 	b2l_mali_w(io, B2L_MALI_MMU_IRQ_CLEAR, B2L_MALI_MMU_AS0_FAULT);
-	b2l_mali_slot_start(io, slot, job_va, reduce, flush_id);
+	b2l_mali_slot_start(io, slot, job_va, config, flush_id);
 }
 
 /* Round 170: with a job on the other slot, whose bits stay as they are: it may have ended since anybody looked. */
 static inline void
-b2l_mali_start_beside(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, int reduce, uint32_t flush_id)
+b2l_mali_start_beside(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, uint32_t config, uint32_t flush_id)
 {
 	b2l_mali_w(io, B2L_MALI_JOB_IRQ_CLEAR, B2L_MALI_JOB_DONE(slot) | B2L_MALI_JOB_FAILED(slot));
-	b2l_mali_slot_start(io, slot, job_va, reduce, flush_id);
+	b2l_mali_slot_start(io, slot, job_va, config, flush_id);
 }
 
 /* (round 144: the start and the wait apart, for b2l_mali_chain.h) */
@@ -962,7 +975,7 @@ static inline uint32_t
 b2l_mali_run_job_from(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, uint32_t timeout_us, int reduce,
     uint32_t flush_id)
 {
-	b2l_mali_start_job(io, slot, job_va, reduce, flush_id);
+	b2l_mali_start_job(io, slot, job_va, B2L_MALI_JS_CONFIG | (reduce ? B2L_MALI_JS_CONFIG_REDUCE : 0), flush_id);
 	return b2l_mali_finish_job(io, slot, timeout_us);
 }
 
