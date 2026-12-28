@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPPLY = (ROOT / "xnu-overlay/bsd/dev/ssp/b2l_hub_supply.h").read_text(encoding="utf-8")
 MODEL = (ROOT / "xnu-overlay/bsd/dev/ssp/b2l_shub_model.h").read_text(encoding="utf-8")
 HID = (ROOT / "xnu-overlay/iokit/Kernel/arm/hid/B2LHIDSensors.h").read_text(encoding="utf-8")
+COLOUR = (ROOT / "xnu-overlay/iokit/Kernel/arm/hid/b2l_light_colour.h").read_text(encoding="utf-8")
 RULES = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -123,24 +124,28 @@ struct OSDictionary : OSObject { const char *key[2] = { "", "" }; OSNumber n[2];
 struct IOLock {}; static IOLock *IOLockAlloc() { static IOLock l; return &l; } static void IOLockFree(IOLock *) {} static void IOLockLock(IOLock *) {} static void IOLockUnlock(IOLock *) {}
 static char said[8192];
 static void IOLog(const char *f, ...) { va_list a; va_start(a, f); const size_t n = strlen(said); vsnprintf(said + n, sizeof(said) - n, f, a); va_end(a); }
-static uint64_t now = 1000 * NSEC_PER_SEC;
+static uint64_t now = 1000 * NSEC_PER_SEC; static unsigned coloured;
 static uint64_t mach_absolute_time() { return now; }
 static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *b) { *b = a; }
 struct IOHIDEvent;
 struct IOService : OSObject { int attached = 0; static IOService *getResourceService() { static IOService s; return &s; } bool attach(IOService *) { attached = 1; return true; } void detach(IOService *) { attached = 0; } virtual bool start(IOService *) { return true; }
-	void setProperty(const char *, uint64_t, unsigned) {} void setProperty(const char *, OSObject *) {} void registerService() {} int ended = 0; void terminate() { ended++; } virtual IOReturn setProperties(OSObject *) { return 0; } };
+	void setProperty(const char *k, uint64_t w, unsigned) { if (!strcmp(k, "crgb") && w == 1) coloured++; } void setProperty(const char *, OSObject *) {} void registerService() {} int ended = 0; void terminate() { ended++; } virtual IOReturn setProperties(OSObject *) { return 0; } };
 static int sent[16]; static int32_t last[16];
 struct IOHIDEventService : IOService { OSArray *_clients = nullptr; void dispatchEvent(IOHIDEvent *); virtual UInt32 getPrimaryUsagePage() = 0; virtual UInt32 getPrimaryUsage() = 0; virtual UInt32 getProductID() = 0; virtual UInt32 getReportInterval() = 0;
 	virtual IOHIDEvent *copyEvent(IOHIDEventType, IOHIDEvent *, IOOptionBits) = 0; };
 enum { kIOHIDEventTypeAccelerometer = 1, kIOHIDEventTypeGyro, kIOHIDEventTypeCompass, kIOHIDEventTypeAtmosphericPressure, kIOHIDEventTypeAmbientLightSensor, kIOHIDEventTypeProximity, kIOHIDEventTypeVendorDefined };
 typedef uint8_t UInt8;
-enum { kIOHIDEventFieldAmbientLightSensorIlluminance, kIOHIDEventFieldAmbientLightSensorColorTemperature };
+typedef int IOHIDEventField;
+enum { kIOHIDEventFieldAmbientLightSensorIlluminance, kIOHIDEventFieldAmbientLightSensorColorTemperature, kIOHIDEventFieldAmbientLightColorSpace,
+	kIOHIDEventFieldAmbientLightColorComponent0, kIOHIDEventFieldAmbientLightColorComponent1, kIOHIDEventFieldAmbientLightColorComponent2 };
+static double field[6]; static bool field_set[6]; static int true_tone = -1;
+static bool PE_parse_boot_argn(const char *n, void *to, int) { if (strcmp(n, "b2l_true_tone") || true_tone < 0) return false; memcpy(to, &true_tone, 4); return true; }
 struct IOHIDEvent : OSObject { int type; int32_t v; static IOHIDEvent *of(int t, int32_t v) { IOHIDEvent *e = new IOHIDEvent; e->type = t; e->v = v; return e; }
 	static IOHIDEvent *accelerometerEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(1, x); } static IOHIDEvent *gyroEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(2, x); }
 	static IOHIDEvent *compassEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(3, x); } static IOHIDEvent *atmosphericPressureEvent(uint64_t, IOFixed x, uint32_t) { return of(4, x); }
 	static IOHIDEvent *ambientLightSensorEvent(uint64_t, UInt32 x) { return of(5, (int32_t)x); } static IOHIDEvent *proximityEvent(uint64_t, unsigned x, int) { return of(6, (int32_t)x); }
 	static IOHIDEvent *vendorDefinedEvent(uint64_t t, UInt32 page, UInt32 usage, UInt32 version, UInt8 *d, UInt32 n) { return t == 77 && page == 0xFF0C && usage == 1 && version == 0 ? of(7, (int32_t)(n * 256 + d[0])) : nullptr; }
-	void setIntegerValue(int, SInt32) {} };
+	void setIntegerValue(int f, SInt32 w) { field[f] = w; field_set[f] = true; } void setFixedValue(int f, IOFixed w) { field[f] = w / 65536.0; field_set[f] = true; } };
 void IOHIDEventService::dispatchEvent(IOHIDEvent *e) { sent[e->type]++; last[e->type] = e->v; }
 #include "sensors.h"
 static uint32_t asked[7]; static int asks;
@@ -201,6 +206,19 @@ int main()
 	now += 121 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[4] != nullptr);
 	now += 61 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[4] != nullptr);
 	now += 59 * NSEC_PER_SEC; b2l_hid_sensors_backboardd_ended(); assert(gB2LSensors[4] == nullptr && gB2LSensors[5] != nullptr);
+	/* round 171: the light's colour, for True Tone; and none of it where it is not wanted */
+	for (true_tone = 1; true_tone >= 0; true_tone--) {
+		const int32_t lamp[3] = { 300, 2856, 0 }, noon[3] = { 90000, 5503, 0 }, dim[3] = { 9, 7000, 0 };
+		anew(); coloured = 0; b2l_hid_sensors_publish(0x1f); assert(coloured == (unsigned)true_tone);
+		memset(field, 0, sizeof(field)); memset(field_set, 0, sizeof(field_set));
+		b2l_hid_sensor(0, 1, lamp); assert(!field_set[0]);
+		b2l_hid_sensor(4, 1, lamp); assert(field[0] == 300 && field[1] == 2856 && field_set[2] == (true_tone == 1) && field_set[5] == (true_tone == 1));
+		if (true_tone == 0) { b2l_hid_sensor(4, 1, dim); assert(field[1] == 7000 && !field_set[3]); continue; }
+		assert(field[2] == 1 && field[4] == 300 && field[3] > 328 && field[3] < 331 && field[5] > 105 && field[5] < 108);     /* CIE A: 109.85, 100, 35.58 */
+		b2l_hid_sensor(4, 1, noon); assert(field[0] == 90000 && field[4] == 90000 && field[3] > 85500 && field[3] < 87000 && field[5] > 82000 && field[5] < 84000 && field[1] == 5503);
+		b2l_hid_sensor(4, 1, dim); assert(field[0] == 9 && field[4] == 9 && field[1] == 5503);        /* the last good colour */
+	}
+	true_tone = -1; anew(); coloured = 0; b2l_hid_sensors_publish(0x1f); assert(coloured == 1);
 	/* round 159, the steps: a message goes out as it is, and is there for who asks later */
 	const uint8_t steps[64] = { 4 };
 	anew(); b2l_hid_sensors_publish(0x3f); b2l_hid_steps(77, steps, 64); assert(sent[7] == 0);
@@ -235,6 +253,10 @@ BROKEN = [      # which text, what, with what
     ("sensors", "!fresh && !lit && !told", "!fresh && !lit"),
     ("sensors", "\tif (fKind == B2L_HID_PROXIMITY) {\n\t\t__atomic_store_n(&gB2LProximitySent", "\tif (true) {\n\t\t__atomic_store_n(&gB2LProximitySent"),
     ("sensors", "\tif (!fresh && !lit && !told) {", "\tif (!fresh && !lit && !b2lProximityJust(gB2LProximitySent, now, 10)) {"),
+    ("sensors", "setProperty(\"crgb\", 1ULL, 32);", ";"),
+    ("sensors", "if (v[0] < 20000) {", "if (true) {"),
+    ("sensors", "fColour = wanted != 0;", "fColour = true;"),
+    ("sensors", "kIOHIDEventFieldAmbientLightColorSpace, 1)", "kIOHIDEventFieldAmbientLightColorSpace, 0)"),
     ("supply", "if (what == B2L_HUB_SUPPLY_BACK) {", "if (what == 7) {"),
     ("supply", "call(ctx, B2L_HUB_LDO_REG, 0, B2L_HUB_LDO_MODE, NULL)", "call(ctx, B2L_HUB_LDO_REG, 0, 0xff, NULL)"),
     ("supply", "return (v & B2L_HUB_LDO_MODE) == 0 ? B2L_HUB_SUPPLY_OFF : B2L_HUB_SUPPLY_REFUSED;", "return B2L_HUB_SUPPLY_OFF;"),
@@ -243,7 +265,8 @@ BROKEN = [      # which text, what, with what
 with tempfile.TemporaryDirectory() as d:
     d = Path(d)
     def tried(number):
-        texts = {"supply": SUPPLY, "model": MODEL, "sensors": HID.replace('#include "IOHIDEventTypes.h"\n', "")}
+        texts = {"supply": SUPPLY, "model": MODEL, "sensors": HID.replace('#include "IOHIDEventTypes.h"\n', "").replace('"b2l_light_colour.h"', '"colour.h"'),
+                 "colour": COLOUR}
         if number >= 0:
             which, old, new = BROKEN[number]
             assert texts[which].count(old) == 1, (old, texts[which].count(old))

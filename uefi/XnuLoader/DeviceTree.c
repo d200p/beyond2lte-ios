@@ -238,6 +238,10 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * one (its programs were not looked through): it promises nothing here. */
     prop(&w, &product, "oled-display", &one, sizeof(one));
     prop(&w, &product, "supports-burnin-mitigation", &one, sizeof(one));
+    /* Round 171: the charge limit in Settings > Battery (MobileGestalt's
+     * DeviceSupports80ChargeLimit). The kernel has who takes it from powerd and
+     * a charger that keeps to it (iokit/Kernel/arm/b2l_smc.h, b2l_charge.h). */
+    prop(&w, &product, "supports-lotx", &one, sizeof(one));
     /* Round 152: where the buttons are, for the edge that swells beside them:
      * the picture's width and height, the button's distance from the picture's
      * top, its length, and how many of these units make a millimetre (here the
@@ -259,6 +263,8 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     {
         struct node camera = begin(&w, &product, "camera");
         prop(&w, &camera, "flash", &one, sizeof(one));
+        /* Round 171: and auto-focus-camera, the same way (docs/two-kernels.md): apps that ask for it were not installed. */
+        prop(&w, &camera, "auto-focus", &one, sizeof(one));
         end(&w, &camera);
     }
     /* Round 143: launchd leaves com.apple.lskdd alone when a node of this name
@@ -361,6 +367,16 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
         prop(&w, &isp, "camera-front", &one, sizeof(one));
         prop(&w, &isp, "camera-rear", &one, sizeof(one));
         end(&w, &isp);
+    }
+    /* Round 171: MobileGestalt says "accelerometer" and "gyroscope" when a node
+     * of that name is anywhere below /arm-io (24B156, 0x1afee73ec and 0x1afee590c).
+     * Both sensors work (docs/sensors-bringup.md), but whoever asked was told
+     * no: installd refuses an app that requires one. Nothing matches these. */
+    {
+        struct node accel = begin(&w, &arm_io, "accel");
+        end(&w, &accel);
+        struct node gyro = begin(&w, &arm_io, "gyro");
+        end(&w, &gyro);
     }
     end(&w, &arm_io);
     if (c->video.base) {

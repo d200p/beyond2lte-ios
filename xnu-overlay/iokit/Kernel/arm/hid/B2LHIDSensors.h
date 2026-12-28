@@ -21,6 +21,9 @@
  * backboardd end soon after it was given the service, right after it asked for the lamp, or right after an event of it, the
  * service goes until the next boot, as the brightness does (B2LBacklight.h): without backboardd there is no interface.
  *
+ * Since round 171 the light has its colour too, for True Tone (b2l_light_colour.h; boot-arg b2l_true_tone=0: lux and the hub's
+ * temperature alone, as before, and no True Tone in Settings).
+ *
  * The steps (0xFF0C/1; round 159) are not a reading but a message of Apple's motion coprocessor, made by the hub's driver
  * (bsd/dev/ssp/b2l_steps.h). locationd looks for the service by this page and usage and listens without asking for an
  * interval. It also tries to open it as a device, to send the coprocessor its settings: there is none, and it goes on as
@@ -29,6 +32,7 @@
  * SPDX-License-Identifier: MIT-0
  */
 #include "IOHIDEventTypes.h"
+#include "b2l_light_colour.h"
 
 extern "C" void b2l_hid_sensors_publish(uint32_t mask);
 extern "C" void b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3]);
@@ -73,6 +77,8 @@ private:
 	IOLock *fLastLock;
 	IOHIDEvent *fLast;              /* the last event sent, for a client that asks rather than listens */
 	uint32_t fInterval, fSent, fLogged, fMode;
+	bool fColour;                   /* the light sensor: iOS is given the light's colour */
+	struct b2l_light_colour fLight;
 };
 OSDefineMetaClassAndStructors(B2LHIDSensor, IOHIDEventService);
 
@@ -94,6 +100,14 @@ B2LHIDSensor::start(IOService *provider)
 	}
 	if (b2l_hid_sensor_kinds[fKind].type == kIOHIDEventTypeProximity) {
 		setProperty("Placement", 1ULL, 32);     /* backboardd takes the one at the top */
+	}
+	if (b2l_hid_sensor_kinds[fKind].type == kIOHIDEventTypeAmbientLightSensor) {
+		int wanted = 1;
+		PE_parse_boot_argn("b2l_true_tone", &wanted, sizeof(wanted));
+		fColour = wanted != 0;
+		if (fColour) {
+			setProperty("crgb", 1ULL, 32);
+		}
 	}
 	registerService();
 	IOLog("B2L HID: %s registered\n", b2l_hid_sensor_kinds[fKind].name);
@@ -232,7 +246,21 @@ B2LHIDSensor::value(uint64_t time, const int32_t v[3])
 		event = IOHIDEvent::ambientLightSensorEvent(time, (UInt32)v[0]);
 		if (event != NULL) {
 			event->setIntegerValue(kIOHIDEventFieldAmbientLightSensorIlluminance, (SInt32)v[0]);
-			if (v[1] != 0) {
+			if (fColour) {
+				static const IOHIDEventField part[3] = { kIOHIDEventFieldAmbientLightColorComponent0,
+				    kIOHIDEventFieldAmbientLightColorComponent1, kIOHIDEventFieldAmbientLightColorComponent2 };
+				int64_t xyz[3];
+				const int32_t kelvin = b2l_light_xyz(&fLight, v[0], v[1], xyz);
+				event->setIntegerValue(kIOHIDEventFieldAmbientLightColorSpace, 1);
+				for (unsigned i = 0; i < 3; i++) {      /* in the sun they are more than sixteen bits hold */
+					if (v[0] < 20000) {
+						event->setFixedValue(part[i], (IOFixed)xyz[i]);
+					} else {
+						event->setIntegerValue(part[i], (SInt32)(xyz[i] >> 16));
+					}
+				}
+				event->setIntegerValue(kIOHIDEventFieldAmbientLightSensorColorTemperature, (SInt32)kelvin);
+			} else if (v[1] != 0) {
 				event->setIntegerValue(kIOHIDEventFieldAmbientLightSensorColorTemperature, (SInt32)v[1]);
 			}
 		}

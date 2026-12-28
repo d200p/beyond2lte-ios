@@ -9,7 +9,7 @@ static unsigned boot_lun_properties, secondary_properties;
 static unsigned wifi_firmware_properties;
 static unsigned development_security_properties, wifi_mac_properties, sleep_disabled_properties, wlan_mac_properties, wlan_compatible;
 static unsigned bluetooth_mac_properties, camera_flash_properties, isp_camera_properties, bluetooth_le_properties;
-static unsigned carplay_properties, no_lskdd_nodes, software_properties, maps_nodes;
+static unsigned carplay_properties, no_lskdd_nodes, software_properties, maps_nodes, sensor_nodes;
 static unsigned cpu_nodes, cpu_ids, product_nodes, manifest_nodes, target_type_properties;
 static uint64_t read64(const unsigned char*p){uint64_t v;memcpy(&v,p,8);return v;}
 static uint32_t read32(const unsigned char *p) { uint32_t n; memcpy(&n,p,4); return n; }
@@ -86,7 +86,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             assert(depth==2 && node_name && !strcmp(node_name,"maps") && !strcmp(parent_path,"/product"));
             assert(len==4 && read32(buf+off)==1);
         }
-        if (!strcmp(name,"oled-display") || !strcmp(name,"supports-burnin-mitigation")) {     /* round 148: what the panel is */
+        if (!strcmp(name,"oled-display") || !strcmp(name,"supports-burnin-mitigation") || !strcmp(name,"supports-lotx")) {     /* round 148: what the panel is; round 171: the charge limit */
             ++software_properties;
             assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
         }
@@ -101,7 +101,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             else assert(!strcmp(name,"side-button-location"));
         }
         assert(strcmp(name,"carplay-2") && strcmp(name,"wlan.lowlatency"));  /* not claimed */
-        if (!strcmp(name,"flash")) {
+        if (!strcmp(name,"flash") || !strcmp(name,"auto-focus")) {
             ++camera_flash_properties;
             assert(depth==2 && node_name && !strcmp(node_name,"camera") && !strcmp(parent_path,"/product"));
             assert(len==4 && read32(buf+off)==1);
@@ -189,7 +189,10 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++memory_map_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product")) {
-        ++product_nodes; assert(nprops==26 && children==3);
+        ++product_nodes; assert(nprops==27 && children==3);
+    }
+    if(!strcmp(path,"/arm-io/accel") || !strcmp(path,"/arm-io/gyro")) {      /* round 171: what MobileGestalt looks for by name */
+        ++sensor_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product/maps")) {
         ++maps_nodes; assert(nprops==4 && children==0);
@@ -223,8 +226,8 @@ int main(void)
     assert(b2l_build_device_tree(buf,sizeof(buf),&c,&used)==0);
     unsigned nodes=0, props=0;
     assert(decode(buf,used,0,0,&nodes,&props,"")==used);
-    assert(nodes==27 && props>51 && seed_properties==1);
-    assert(bluetooth_mac_properties==1 && camera_flash_properties==1 && isp_camera_properties==2);
+    assert(nodes==29 && props>51 && seed_properties==1);
+    assert(bluetooth_mac_properties==1 && camera_flash_properties==2 && isp_camera_properties==2);
     assert(bluetooth_le_properties==1 && carplay_properties==4 && no_lskdd_nodes==1);
     assert(wlan_mac_properties==1 && wlan_compatible==1);
     assert(memory_map_nodes==1 && defaults_nodes==1 && ctrr_properties==1);
@@ -233,7 +236,7 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
-    assert(maps_nodes==1 && software_properties==12);
+    assert(maps_nodes==1 && software_properties==13 && sensor_nodes==2);
     /* Firmware staging must remain inside the owned kernel arena. */
     c.wifi_firmware_base=c.memory_base+256*1024*1024;c.wifi_firmware_size=B2L_WIFI_FIRMWARE_BYTES;
     assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);

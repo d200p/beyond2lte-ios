@@ -18,6 +18,9 @@
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOKitKeys.h>
+#include <IOKit/IOKitKeysPrivate.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -36,6 +39,7 @@
 #include "b2l_clock_gates.h"
 #include "b2l_dark.h"
 #include "b2l_charge.h"
+#include "b2l_smc.h"
 #include "b2l_bus_free.h"
 #include "b2l_soc.h"
 
@@ -141,6 +145,90 @@ class AppleAuthCPRelay : public IOService {
 	OSDeclareDefaultStructors(AppleAuthCPRelay);
 };
 OSDefineMetaClassAndStructors(AppleAuthCPRelay, IOService);
+
+/*
+ * Round 171: who tells the charger how far to go (b2l_smc.h). For powerd alone: the chip of this name does much more in an iPhone, and
+ * whoever else looks for it finds, as before, that there is none to be had. The limit does not outlive a restart: powerd brings it again.
+ */
+static struct b2l_smc_limit gB2LChargeLimit;
+static uint32_t gB2LChargeUntil = 100;
+
+class AppleSMC : public IOService {
+	OSDeclareDefaultStructors(AppleSMC);
+};
+OSDefineMetaClassAndStructors(AppleSMC, IOService);
+
+class AppleSMCClient : public IOUserClient {
+	OSDeclareDefaultStructors(AppleSMCClient);
+public:
+	bool initWithTask(task_t owner, void *security, UInt32 type) APPLE_KEXT_OVERRIDE;
+	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch, OSObject *target,
+	    void *reference) APPLE_KEXT_OVERRIDE;
+};
+OSDefineMetaClassAndStructors(AppleSMCClient, IOUserClient);
+
+bool
+AppleSMCClient::initWithTask(task_t owner, void *security, UInt32 type)
+{
+	char who[33] = "";
+
+	proc_selfname(who, sizeof(who));
+	return strncmp(who, "powerd", sizeof("powerd")) == 0 && proc_selfppid() == 1 && IOUserClient::initWithTask(owner, security, type);
+}
+
+bool
+AppleSMCClient::start(IOService *provider)
+{
+	if (!IOUserClient::start(provider)) {
+		return false;
+	}
+	setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
+	setProperty(kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanTrue);
+	setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanTrue);
+	return true;
+}
+
+IOReturn
+AppleSMCClient::clientClose(void)
+{
+	if (!isInactive()) {
+		terminate();
+	}
+	return kIOReturnSuccess;
+}
+
+/* 0 and 1: the beginning and the end of a talk; 2: a question. */
+IOReturn
+AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch __unused,
+    OSObject *target __unused, void *reference __unused)
+{
+	static unsigned said;
+	uint8_t in[B2L_SMC_BYTES], out[B2L_SMC_BYTES];
+
+	if (selector > 2) {
+		return kIOReturnUnsupported;
+	}
+	if (selector < 2) {
+		return kIOReturnSuccess;
+	}
+	if (args->structureInput == NULL || args->structureInputSize != sizeof(in) || args->structureOutput == NULL ||
+	    args->structureOutputSize < sizeof(out)) {
+		return kIOReturnBadArgument;
+	}
+	memcpy(in, args->structureInput, sizeof(in));
+	if (b2l_smc_ask(&gB2LChargeLimit, in, out)) {
+		const uint32_t until = (uint32_t)b2l_smc_until(&gB2LChargeLimit);
+		if (__atomic_exchange_n(&gB2LChargeUntil, until, __ATOMIC_RELAXED) != until && said++ < 20) {
+			b2l_diag_record("B2L CHARGE: iOS wants the battery charged to %u%% (it says %u, %u)\n", until, gB2LChargeLimit.percent,
+			    gB2LChargeLimit.how);
+		}
+	}
+	memcpy(args->structureOutput, out, sizeof(out));
+	args->structureOutputSize = sizeof(out);
+	return kIOReturnSuccess;
+}
 
 void
 AppleSmartBatteryPack::apply(const struct b2l_battery_state *s)
@@ -1251,7 +1339,7 @@ B2LBattery::chargeStep(const uint8_t c[3])
 	seen.cell_mv = (int)last.millivolts;
 	seen.cell_new = cellNew;
 	seen.percent = published ? (int)last.percent : -1;
-	seen.until = 100;
+	seen.until = (int)__atomic_load_n(&gB2LChargeUntil, __ATOMIC_RELAXED);
 	cellNew = false;
 	const unsigned next = b2l_charge_step(&charge, &io, &seen, chargeMode == 2, &told);
 	if (told && chargeLines < 120) {
@@ -1564,6 +1652,16 @@ B2LBattery::start(IOService *provider)
 		if (relay != NULL) {
 			relay->setProperty("isTrustedForUI", kOSBooleanTrue);
 		}
+	}
+	if (chargeMode == 2) {          /* round 171: only where the charger does as it is told */
+		AppleSMC *smc = OSTypeAlloc(AppleSMC);
+		if (smc != NULL && smc->init() && smc->attach(this)) {
+			smc->setProperty("IOUserClientClass", "AppleSMCClient");
+			if (smc->start(this)) {
+				smc->registerService();
+			}
+		}
+		OSSafeReleaseNULL(smc);         /* the registry keeps it */
 	}
 	int wires = 1;                  /* round 151 */
 	PE_parse_boot_argn("b2l_usb_path", &wires, sizeof(wires));
