@@ -211,6 +211,8 @@ b2l_ws_ended(struct b2l_ws *w, uint32_t ms, enum b2l_ws_why why, unsigned frames
  */
 #define B2L_WS_FILTERS          3u
 #define B2L_WS_FILTER_ID        164u
+#define B2L_WS_FILTER_ARP       1u              /* (left out while the chip answers by itself: round 171) */
+#define B2L_WS_ARP_MODE         0x19u           /* it is an agent, answers who asks, learns the phone's own */
 #define B2L_WS_FILTER_ROOM      84u
 
 static inline unsigned

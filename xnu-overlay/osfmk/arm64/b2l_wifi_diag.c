@@ -191,6 +191,12 @@ static uint32_t wifi_doze_on = 2;
 static unsigned wifi_doze_losses, wifi_doze_said;
 /* Round 171: beacons left out in the dark (b2l_wifi_beacons.h). b2l_wifi_skip=0: every one that announces something is heard. */
 static uint32_t wifi_skip_on = 1;
+/* and the chip answers who asks for this phone's IPv4 address by itself, in the dark, as with the stock driver: a router's question
+ * need not wake the phone for half a second. b2l_wifi_arp=0: the question passes, as since round 164. */
+static uint32_t wifi_arp_on = 1;
+static uint8_t wifi_arp_told, wifi_arp_off;             /* it answers now; off: the chip refused, on this link */
+/* what else the stock driver tells the chip on each link (wifi_manners): b2l_wifi_manners=0 */
+static uint32_t wifi_manners_on = 1;
 static uint8_t wifi_skipping, wifi_skip_off;            /* off: the chip refused, on this link */
 static unsigned wifi_account_said;                      /* how often it was asked how it rested; 100: it does not say */
 static unsigned wifi_deep_other;
@@ -3474,6 +3480,35 @@ wifi_ws_over(const char *why)
     wlog("mode 26: the chip's own sleep: %s\n", why);
 }
 
+/* Round 171: the chip answers for the phone's IPv4 address, or no longer. 0: go on (wifi_arp_told says), -1: a failed access. */
+static int
+wifi_arp_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, const uint8_t *ip)
+{
+    uint8_t value[4] = { 0 };
+    int status = 0, r = 0;
+    if (ip) {
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "arp_hostip_clear", value, 0, 0x400u, &status);
+        if (!r && !status) r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "arp_hostip", ip, 4, 0x400u, &status);
+        wifi_put(value, B2L_WS_ARP_MODE, 4);
+        if (!r && !status) r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "arp_ol", value, 4, 0x400u, &status);
+    }
+    if (r >= 0 && ((!r && !status) || !ip)) {
+        wifi_put(value, ip != NULL, 4);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "arpoe", value, 4, 0x400u, &status);
+    }
+    if (r < 0) return -1;
+    static unsigned said;
+    if (ip && said++ < 4)
+        wlog("mode 26: the chip answers for the phone's address while it sleeps: %s\n", r ? "no answer" : status ? "refused" : "taken");
+    wifi_arp_told = ip && !r && !status;
+    if (ip && !wifi_arp_told) {
+        wifi_arp_off = 1;
+        return wifi_arp_set(regions, info, d2h_mb, last, next, NULL);
+    }
+    return 0;
+}
+
 /* The firmware's filter for the dark, on or off. 0, also when it refuses (then the chip is not sent to sleep), or -1. */
 static int
 wifi_filter_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
@@ -3503,9 +3538,11 @@ wifi_filter_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_
             memcpy(wifi_filter_ip, ip, 4);
         }
     }
+    if (r >= 0 && ((on && !r && !status && !wifi_arp_off) || (!on && wifi_arp_told)) &&
+        wifi_arp_set(regions, info, d2h_mb, last, next, on ? ip : NULL)) r = -1;
     for (n = 0; !r && (!status || !on) && n < B2L_WS_FILTERS; n++) {
         wifi_put(value, B2L_WS_FILTER_ID + n, 4);
-        wifi_put(value + 4, (uint32_t)on, 4);
+        wifi_put(value + 4, (uint32_t)(on && !(n == B2L_WS_FILTER_ARP && wifi_arp_told)), 4);
         r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "pkt_filter_enable", value, 8, 0x400u, &status);
     }
     wifi_prompt = 0;
@@ -3722,6 +3759,41 @@ wifi_ask(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, str
     return 0;
 }
 
+/*
+ * Round 171: what the stock driver tells the chip once it is on a network, one thing a pass, a few seconds after the link: a word every
+ * half a minute to a network that forgets who is silent; twelve tries for a frame at the edge of its reach; frames in a row where they
+ * wait (not beside Bluetooth, which wants its turn). Three more are only asked and told: they want the radio down to be changed.
+ * 0: go on, -1: a failed access.
+ */
+#define WIFI_MANNERS            6u
+#define WIFI_MANNERS_MS         3000u
+static int
+wifi_manners(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last, unsigned *next, unsigned step)
+{
+    static const struct { const char *name; uint16_t ask, tell; uint8_t want; } list[WIFI_MANNERS] = {
+        { "mkeep_alive", 0, 263, 0 }, { "WLC_SET_LRL", 33, 34, 12 }, { "WLC_SET_FAKEFRAG", 218, 219, 1 },
+        { "lpc", 262, 0, 0 }, { "txbf", 262, 0, 0 }, { "vht_features", 262, 0, 0 },
+    };
+    static const uint8_t alive[11] = { 1, 0, 11, 0, 0x30, 0x75, 0, 0, 0, 0, 0 };        /* version 1, 11 bytes, 30000 ms, an empty frame, number 0 */
+    static unsigned said;
+    uint32_t had = 0;
+    uint8_t value[4];
+    int status = 0, asked = 0, r = 0;
+    if (step >= WIFI_MANNERS || (list[step].tell == 219 && b2l_bt_linked())) return 0;
+    if (list[step].ask) asked = wifi_ask(regions, info, d2h_mb, last, next, list[step].ask, list[step].name, &had);
+    if (asked < 0) return -1;
+    if (list[step].tell && (list[step].tell == 263 || (!asked && had != list[step].want))) {
+        wifi_put(value, list[step].want, 4);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, list[step].tell, list[step].name, list[step].tell == 263 ? alive : value,
+            list[step].tell == 263 ? sizeof(alive) : 4, 0x400u, &status);
+        if (r < 0) return -1;
+    }
+    if (said++ < 2 * WIFI_MANNERS)
+        wlog("mode 26: %s: was %#x%s%s\n", list[step].name, had, asked ? " (not said)" : "", !list[step].tell ? "" : r ? ", no answer" :
+            status ? ", refused" : list[step].tell == 263 || (!asked && had != list[step].want) ? ", told" : "");
+    return 0;
+}
+
 /* Round 171: beacons left out from now on, or not any more (b2l_wifi_beacons.h). 0: go on, -1: a failed access. */
 static int
 wifi_skip_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
@@ -3826,6 +3898,8 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     struct wifi_signal_state signal = { .off = !wifi_sta_mode || !wifi_signal_on, .failed = j->tx_bad, .heard = j->rx_cmplt };
     struct b2l_wifi_doze doze = { .off = !wifi_sta_mode || !wifi_doze_on };
     wifi_skip_off = !wifi_skip_on;
+    wifi_arp_off = !wifi_arp_on;
+    unsigned manners = wifi_sta_mode && wifi_manners_on ? 0 : WIFI_MANNERS;
     /* The frames of the last second, both ways, for a scan with the network joined (b2l_wifi_air.h). */
     const unsigned joined = real_start;
     unsigned second = real_start, second_at = j->rx_cmplt + j->tx_w, frames = 0;
@@ -3903,6 +3977,8 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             const unsigned so_far = j->rx_cmplt + j->tx_w - second_at;
             r = wifi_air_step(regions, info, d2h_mb, last, next, joined, so_far > frames ? so_far : frames);
             if (r) break;
+            if (manners < WIFI_MANNERS && !wifi_air.running && !j->ptk_after && !j->ptk_pending && wifi_ms() - real_start >= WIFI_MANNERS_MS &&
+                (r = wifi_manners(regions, info, d2h_mb, last, next, manners++)) != 0) break;
             if (!wifi_air.running && !j->ptk_after && !j->ptk_pending) {
                 const int off = b2l_fb_display_is_off();
                 const int quiet = b2l_wifi_doze_quiet(off, off && b2l_dark_drew_lately(), !off && wifi_doze_on > 1,
@@ -6062,6 +6138,8 @@ b2l_wifi_diag_start(void)
     if (PE_parse_boot_argn("b2l_wifi_dark_ms", &wifi_dark_ms, sizeof(wifi_dark_ms)) && wifi_dark_ms > 200) wifi_dark_ms = 200;
     if (!PE_parse_boot_argn("b2l_wifi_signal", &wifi_signal_on, sizeof(wifi_signal_on)) || wifi_signal_on != 0) wifi_signal_on = 1;
     if (!PE_parse_boot_argn("b2l_wifi_skip", &wifi_skip_on, sizeof(wifi_skip_on))) wifi_skip_on = 1;
+    if (!PE_parse_boot_argn("b2l_wifi_arp", &wifi_arp_on, sizeof(wifi_arp_on))) wifi_arp_on = 1;
+    if (!PE_parse_boot_argn("b2l_wifi_manners", &wifi_manners_on, sizeof(wifi_manners_on))) wifi_manners_on = 1;
     if (!PE_parse_boot_argn("b2l_wifi_doze", &wifi_doze_on, sizeof(wifi_doze_on)) || wifi_doze_on > 2) wifi_doze_on = 2;
     if (!PE_parse_boot_argn("b2l_wifi_light", &wifi_light, sizeof(wifi_light)) || wifi_light != 0) wifi_light = 1;
     if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 26) {
