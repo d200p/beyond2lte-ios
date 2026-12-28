@@ -244,6 +244,13 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 			if (second != NULL) {
 				second->status = b2l_mali_finish_job(io, second->slot, B2L_CHAIN_SECOND_US);
 			}
+			struct b2l_mali_chain_job *behind = gB2LChains.run == n + 1 ? b2l_mali_chain_at(&gB2LChains, n + 1) : NULL;
+			if (behind != NULL && behind->left && behind->status == B2L_MALI_STATUS_DONE) {
+				/* Geometry that went well beside this one: the reset that comes would take from the caches what its pixels want. */
+				behind->left = 0;
+				gB2LLeftAlone++;
+				(void)b2l_mali_clean_caches(io);
+			}
 			s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
 			b2l_mali_chain_over(&gB2LChains, b2l_chain_now());
 			break;

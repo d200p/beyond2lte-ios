@@ -433,3 +433,27 @@ no saving of a sixth brings those into 16.7. And the work is in a row: 3.2 ms of
 Scrolling in Settings has some 30 late pictures in 30 s, every one begun late. The idea that they are the moments in which a finger catches the list was put to the
 phone in build 159 and is wrong: 1 to 4 of 30. The line that said so is gone again. Not known yet; perhaps the end of a list's run, when it moves by less than a
 point a refresh and there is nothing new to draw.
+
+## Round 171: what a job costs beside its work
+
+The late pictures of the Control Center have 230 to 310 job chains of some 95 us, most of them for targets of a few thousand pixels. What is it that takes 95 us?
+
+**The bench of round 166 did not answer.** Its passes were timed from `commit`, the processor's share included; the first of its two sizes ran while the clocks still
+rose, and the second showed no difference at all. And its "kept" caches threw away what was not written back: the job manager's value 2 is
+"invalidate" without "clean" on this GPU. Of course every pixel was wrong. That they cannot be kept is not shown.
+
+**`B2L GPU FLUSH`** (`B2LMali::measureFlush`) measures it at each start, by the GPU's own clock and with nothing else running: 64 x 64 pixels cleared, the
+self-test's geometry and its pixels, with the flush at both ends, at the end, a write-back at the end and nothing; the picture is compared each time.
+
+**Geometry that leaves the caches to its own pixels** (`b2l_mali_chain.h`, `left`). What a pass's geometry writes only its own pixels read, on the same second-level
+cache, and their end flushes everything. So it ends without a flush when its pixels are handed over already, and no longer empties the caches under
+the pixels it runs beside. When they do not follow after all, whoever sees it end writes the caches back before the GPU's lock goes: nothing
+of a chain that has ended is ever only in the GPU's caches while its memory may go to somebody else. `tests/test_mali_chain.py` holds that through 900 rounds of chains that fail,
+hang and are taken back, a reset that would take what the caches hold included. It begins only if `B2L GPU FLUSH` found the picture right and the job shorter, behind `/usr/local/lib/.b2l-gpu-leave`; `b2l_gpu_leave=0`.
+What it gains is for the phone to say: `B2L GPU LEAVE`, and the time of 5000 chains.
+
+**What an iPhone does there.** Core Animation blurs and captures what lies behind the glass with compute, one encoder for a whole blur, when the GPU is of
+the family Apple4: that answer is asked in three places of QuartzCore only (`capture_backdrop`, `create_blur_surface`, the buffer of a path). Its
+kernels use an explicit imageblock for one thing: each thread puts its pixel there and the first thread writes the block to the texture. That
+can be translated exactly (each thread writes its own pixel, no barrier; a group of 32 x 32 is more than the 384 threads the Mali takes, so the groups have to be
+cut). Whether it is quicker here is open: a Mali stores to a texture more slowly than it draws. To be decided with the numbers above.

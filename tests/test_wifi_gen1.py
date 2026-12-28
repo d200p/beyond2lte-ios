@@ -1222,6 +1222,7 @@ unsigned b2l_net_waiting(void) {
 }
 /* round 136: the display, for the slower look at an idle link (lit but in round 144's case 3) */
 int b2l_fb_display_is_off(void) { return (r144 == 3 || r144 == 8) && !lit148; }
+uint32_t b2l_report_apart(uint32_t seconds) { return seconds; }
 int b2l_dark_drew_lately(void) { return 0; }
 static char country148[3];               /* round 148: what iOS is told the radio runs with */
 void b2l_wifi_sta_country(const char country[2]) { assert(mode >= 19); country148[0] = country[0]; country148[1] = country[1]; }

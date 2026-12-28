@@ -46,6 +46,7 @@ static std::vector<int> fingers;
 extern "C" void b2l_fb_answer_finger(int down){fingers.push_back(down);}
 static int display_off;
 int b2l_fb_display_is_off(){return display_off;}
+uint32_t b2l_report_apart(uint32_t seconds){return seconds;}
 static int tap_wake=1;
 static bool PE_parse_boot_argn(const char*n,void*p,unsigned s){assert(!strcmp(n,"b2l_tap_wake")&&s==4);memcpy(p,&tap_wake,4);return true;}
 #define B2L_INPUT_STANDBY_MS 30

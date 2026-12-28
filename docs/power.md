@@ -331,3 +331,35 @@ Boot 178 tried it for the first time. Given its power again the chip was asked e
 question. The stock kernel lets a question end, asks 20 ms after the last one and waits up to 2 s; the trial does the same now and
 says how long the chip took. If that is more than 300 ms the first touch after the display would be lost, so the power stays and
 the chip is told to stop looking for fingers instead ("sense off"); the set-up of every start brings it back.
+
+## Round 171: a night of 17 hours and 49 minutes, and the supplies nobody ever measured
+
+Boot 183 (build 159), no cable from 01:11:11 to about 19:00, the display lit five times for some 23 s in all: 100 to 33 %, 3.8 % an hour,
+**340 mW** on average (322 to 356 in stretches of half an hour). Build 155 drew 633.
+
+It is not work. All the processors' supplies together drew 5 mW, three of the four small cores were without power 90 to 96 % of the time, the
+Wi-Fi chip slept 97 % of it and the disk's link 29.5 s of every 30. The eleven supplies the two meters follow told of some 60 mW, once their
+own error is taken off (85 counts of the main chip's with nothing to measure). The other 200 to 250 hang on the battery itself or on supplies
+no meter was ever pointed at: the two chips have 56.
+
+- **`B2L RAILS`** (`b2l_power_meter.h`, `B2LSensors::everySupply`): once a boot, after 40 minutes of dark, the meters go round all 56, eight and
+  three at a time, 45 s each. Counts, not milliwatts: the unit differs from supply to supply. To be taken out when it has answered.
+- **The panel without power** (`b2l_panel_power.h`, `B2LPanelPower.h`). In the recovery, with the display off, the stock kernel has the display's three
+  supplies (1.6, 1.8 and 3.0 V) off. This one had the panel asleep with all of them on. Now, when the panel has slept, the link goes to its
+  lowest state, its reset goes low and the supplies go; for the next picture they come back, and what the panel had been told is told again.
+  First a survey (which supplies, whether the panel's own measured colours can be read back and are the same after it), then one try in the dark, behind a mark
+  (`/usr/local/lib/.b2l-panel-rest`); two failures leave it off. `b2l_panel_rest=0`. Waking takes some 25 ms more.
+- **The interface iOS looked for all night.** AirPlay's server asked for the interface with the part "awdl" every two seconds, 6897 times in under four
+  hours, and Wi-Fi's daemon answered each: with the keychain's question below a quarter of all the work in the dark. `awdl0` is there now
+  (`b2l_awdl.h`), says what it is and that it is down: the radio's firmware is Samsung's and does not speak Apple's protocol, so AirDrop does not begin to work by
+  this. `b2l_awdl=0`.
+- **The keychain's question**, every five seconds: Wi-Fi's daemon asks whether iCloud's keychain is on, and is told that nobody is signed in. That is so. An
+  iPhone without an account says the same, and nothing here is missing: left alone.
+- **The log.** After ten minutes of dark what is told again and again comes every ten minutes and not every thirty seconds, and the disk is written every
+  20 s, not 5 (`b2l_report_apart`). The night's was 3 MB, half of it numbers that had not moved.
+- **The sensor hub** is looked at every 0.1 s in the dark, not every 25 ms: somebody in iOS keeps the accelerometer on all night, and it has five readings a second.
+
+Looked at and left: the keys every 30 ms and the Bluetooth UART every 30 ms (5 mW is what *all* processors draw; the second would touch a car's link), and the
+whole chip's sleep of the stock kernel (SICD), a large change for perhaps 30 to 50 mW.
+
+**Nothing of this has been on the phone yet**: what each is worth will be in the log of build 160.

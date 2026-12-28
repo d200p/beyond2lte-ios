@@ -134,7 +134,9 @@ static int started, latency_us = 2, wake_us = 50, pairs, spoilt[MOST];
 static uint64_t ends_at[2], line_since, still_ns, last_end;
 static B2LMali gpu;
 static int busy(void) { return running[0] >= 0 || running[1] >= 0; }
-static int unsaved, leaves[2], left_runs, cleans;       /* round 171: chains whose work is only in the GPU's caches; does the one on this slot leave it there */
+/* round 171: does the chain on this slot leave its work in the GPU's caches; the chains whose work is only there; those whose work a reset took */
+static int leaves[2], left_runs, cleans, dirty[MOST], lost[MOST];
+static int unsaved(void) { int n = 0; for (int i = 0; i < started; i++) { n += dirty[i]; } return n; }
 static void job_event(int slot);
 static unsigned events;
 static uint32_t rd(void *, uint32_t o)
@@ -153,7 +155,7 @@ static void wr(void *, uint32_t o, uint32_t v)
 	if (o == B2L_MALI_GPU_IRQ_CLEAR) { reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] &= ~v; return; }
 	if (o == B2L_MALI_GPU_COMMAND) {
 		assert(v == B2L_MALI_CMD_CLEAN_INV_CACHES && !busy());
-		reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] |= B2L_MALI_IRQ_CLEAN_CACHES_DONE; unsaved = 0; cleans++;
+		reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] |= B2L_MALI_IRQ_CLEAN_CACHES_DONE; memset(dirty, 0, sizeof(dirty)); cleans++;
 		return;
 	}
 	reg[o / 4] = v;
@@ -180,6 +182,7 @@ static void wr(void *, uint32_t o, uint32_t v)
 			assert((config & ~B2L_MALI_JS_END_FLUSH) == ((B2L_MALI_JS_CONFIG & ~B2L_MALI_JS_END_FLUSH) | B2L_MALI_JS_CONFIG_REDUCE));
 			assert(end == B2L_MALI_JS_END_FLUSH || end == 0);
 			leaves[slot] = end == 0;
+			assert(slot != B2L_MALI_SLOT_FRAGMENT || started == 0 || !lost[started - 1]);   /* its geometry is there to be read */
 			if (end == 0) {
 				const auto &mine = script[started], &pixels = script[started + 1];
 				assert(gB2LChainLeave && gB2LChainBeside && slot == B2L_MALI_SLOT_TILER && gB2LChains.staged > gB2LChains.run && pixels.slot == B2L_MALI_SLOT_FRAGMENT);
@@ -215,7 +218,7 @@ static void job_event(int slot)
 	} else {
 		reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] |= B2L_MALI_JOB_DONE(slot);
 		lose_irq = how == LOST;
-		unsaved = leaves[slot] ? unsaved + 1 : 0;       /* a flush at any chain's end is everybody's */
+		if (leaves[slot]) { dirty[n] = 1; } else { memset(dirty, 0, sizeof(dirty)); }   /* a flush at any chain's end is everybody's */
 	}
 	last_end = now;
 	running[slot] = -1;
@@ -294,7 +297,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 	bool kept = false;
 	int put = 0;
 	uint64_t spent = 0;
-	unsaved = left_runs = cleans = 0;
+	left_runs = cleans = 0; memset(dirty, 0, sizeof(dirty)); memset(lost, 0, sizeof(lost));
 	started = 0; still_ns = last_end = 0; *followed = 0; running[0] = running[1] = -1; gpu.queueHead = gpu.queueTail = 0;
 	pairs = 0; memset(spoilt, 0, sizeof(spoilt));
 	gpu.first = { 1, 0, 0 };                /* all of them the display's */
@@ -346,7 +349,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 			assert(!busy() && started <= i + 2 && gB2LChains.run == (uint64_t)started && gB2LChains.staged == gB2LChains.run);
 			if (started == i + 1) { assert(!b2l_mali_chain_ahead(&gB2LChains)); }
 			broken = 0;
-			unsaved = 0;            /* the reset forgets them */
+			for (int k = 0; k < started; k++) { lost[k] |= dirty[k]; dirty[k] = 0; }        /* the reset forgets what is only in the caches */
 			reg[B2L_MALI_JOB_IRQ_RAWSTAT / 4] = reg[B2L_MALI_MMU_IRQ_RAWSTAT / 4] = 0;
 		}
 		*followed += record.followed;
@@ -355,7 +358,7 @@ static uint64_t run(int n, unsigned gap_us, int chain, unsigned *followed)
 		kept = b2l_mali_chain_ahead(&gB2LChains) != 0;
 		if (!kept) {
 			assert(!busy() && gB2LGpuIrqArmed == 0 && reg[B2L_MALI_JOB_IRQ_MASK / 4] == 0);
-			assert(unsaved == 0);   /* the lock goes, and with it perhaps the memory of what has ended */
+			assert(unsaved() == 0); /* the lock goes, and with it perhaps the memory of what has ended */
 			held = 0;
 		}
 	}
@@ -519,8 +522,9 @@ int main(void)
 }
 '''
 BROKEN = (
-    ("b2l_mali_runner.h", "			(void)b2l_mali_clean_caches(io);\n", ""),
+    ("b2l_mali_runner.h", "\n			(void)b2l_mali_clean_caches(io);\n", "\n"),
     ("b2l_mali_runner.h", "				last = true;\n", ""),
+    ("b2l_mali_runner.h", "				(void)b2l_mali_clean_caches(io);\n", ""),
     ("b2l_mali_chain.h", "next->slot == B2L_MALI_SLOT_FRAGMENT && j->pid == next->pid &&", "next->slot == B2L_MALI_SLOT_FRAGMENT &&"),
     ("b2l_mali_chain.h", "	       (j->marks & B2L_MALI_REQ_HEAPS) == (next->marks & B2L_MALI_REQ_HEAPS);\n}\n\nstatic inline void\nb2l_mali_chain_start", "	       1;\n}\n\nstatic inline void\nb2l_mali_chain_start"),
     ("b2l_mali_chain.h", "c->leave && c->staged != c->run && b2l", "c->leave && b2l"),

@@ -1290,6 +1290,7 @@ B2LMali::measureFlush()
 					b2l_diag_record("B2L GPU: the flush could not be measured (way %u, job %u)\n", way, which);
 					reportFault(way);
 					(void)b2l_mali_finish_job(&io, slot, 100000);
+					wrong |= 0x200;         /* what was not measured is not a gain (gB2LFlushSpare) */
 					way = WAYS;
 					turn = TURNS;
 					break;
@@ -1309,7 +1310,7 @@ B2LMali::measureFlush()
 	    " written back at the end %u %u %u, not at all %u %u %u; pictures wrong 0x%x\n",
 	    cycles[0][0] / n, cycles[0][1] / n, cycles[0][2] / n, cycles[1][0] / n, cycles[1][1] / n, cycles[1][2] / n,
 	    cycles[2][0] / n, cycles[2][1] / n, cycles[2][2] / n, cycles[3][0] / n, cycles[3][1] / n, cycles[3][2] / n, wrong);
-	gB2LFlushSpare = wrong == 0 && cycles[1][1] / n > cycles[3][1] / n ? cycles[1][1] / n - cycles[3][1] / n : 0;
+	gB2LFlushSpare = wrong == 0 && cycles[1][1] / n > cycles[3][1] / n ? (uint32_t)(cycles[1][1] / n - cycles[3][1] / n) : 0;
 }
 
 void

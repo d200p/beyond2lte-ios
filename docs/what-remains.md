@@ -21,6 +21,8 @@ also use Wi-Fi Aware (NAN), which this firmware does know (`nan`, `nanp2p`, `nan
 Aware in the driver, then the requests by which iOS drives it through Apple80211. It shares the radio with the
 joined network: a work of several rounds, each with tries on the phone.
 
+`awdl0` is there since round 171 and says that it is down (`docs/power.md`), so that iOS need not look for it every two seconds. It changes nothing in the above. Not on the phone yet.
+
 ## A passcode, and the fingerprint
 
 `b2l_aks_core.c` answers what a phone without a passcode answers. Round 151 adds what was still refused and has an honest answer: the
