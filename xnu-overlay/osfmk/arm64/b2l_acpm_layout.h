@@ -154,4 +154,16 @@ b2l_acpm_read_domain_rates(const struct b2l_acpm_reader *r, uint32_t map, unsign
     return 0;
 }
 
+/* Round 171: and the voltage that goes with each, in microvolts, 0 where it makes no sense. After the rates were accepted. */
+static inline void
+b2l_acpm_read_domain_volts(const struct b2l_acpm_reader *r, uint32_t map, unsigned domain, uint32_t uv[B2L_ACPM_MAX_RATES], unsigned count)
+{
+    uint32_t offsets = 0;
+    const int good = domain <= 15 && b2l_acpm_word(r, map + domain * 24 + 20, &offsets) == 0;
+    for (unsigned l = 0; l < count && l < B2L_ACPM_MAX_RATES; l++) {
+        uint32_t v = 0;
+        uv[count - 1 - l] = good && b2l_acpm_word(r, map + (offsets & 0xffff) + l * 8 + 4, &v) == 0 && v >= 300000 && v <= 1500000 ? v : 0;
+    }
+}
+
 #endif

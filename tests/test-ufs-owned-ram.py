@@ -32,7 +32,7 @@ typedef void *DTEntry;
 #define NSEC_PER_SEC 1000000000ULL
 static int b2l_ufs_mutex,kernel_map,kernel_pmap;
 static struct {
- vm_offset_t hci,vs,dma;uint64_t dma_pa;
+ vm_offset_t hci,vs,dma,phy;uint64_t dma_pa;
  struct b2l_ufs_io io;struct b2l_ufs_geometry geometry;
  int initialized,error,poisoned,write_reported;uint32_t slot,tag;
 } host;

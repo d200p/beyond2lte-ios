@@ -313,15 +313,18 @@ read_fvmap(void)
         }
         dlog("%s: %u validated rates, MHz%s\n", k->name, k->nrates, line);
     }
-    /* S10: memory and internal bus tables, logged only (standby clocks). */
-    static const char *const other[] = { "mif", "int" };
-    for (unsigned d = 0; d < 2; d++) {
-        uint32_t khz[B2L_ACPM_MAX_RATES]; unsigned n = 0;
-        char line[200]; size_t at = 0;
-        if (b2l_acpm_read_domain_rates(&reader, base, d, khz, &n)) { dlog("%s: FVMAP table invalid\n", other[d]); continue; }
-        for (unsigned l = 0; l < n && at < sizeof(line) - 12; l++)
-            at += (size_t)snprintf(line + at, sizeof(line) - at, " %u", khz[l] / 1000);
-        dlog("%s: %u validated rates, MHz%s\n", other[d], n, line);
+    /* S10: the other tables, logged only; round 171: with the voltage of each rate, which says what a lower one saves. */
+    static const struct { const char *name; unsigned domain; } other[] = { { "mif", 0 }, { "int", 1 }, { "big", 2 }, { "mid", 3 }, { "little", 4 },
+        { "disp", 6 }, { "aud", 8 }, { "g3d", 10 } };
+    for (unsigned d = 0; d < sizeof(other) / sizeof(other[0]); d++) {
+        uint32_t khz[B2L_ACPM_MAX_RATES], uv[B2L_ACPM_MAX_RATES]; unsigned n = 0;
+        char line[220]; size_t at = 0;
+        line[0] = 0;
+        if (b2l_acpm_read_domain_rates(&reader, base, other[d].domain, khz, &n)) { dlog("%s: FVMAP table invalid\n", other[d].name); continue; }
+        b2l_acpm_read_domain_volts(&reader, base, other[d].domain, uv, n);
+        for (unsigned l = 0; l < n && at < sizeof(line) - 16; l++)
+            at += (size_t)snprintf(line + at, sizeof(line) - at, " %u:%u", khz[l] / 1000, uv[l] / 1000);
+        dlog("%s: %u validated rates, MHz:mV%s\n", other[d].name, n, line);
     }
     return 0;
 }

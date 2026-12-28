@@ -336,7 +336,7 @@ main(void)
 
 
 def program():
-    listed = SOURCE[SOURCE.index("#define B2L_IO_THREADS"):SOURCE.index("static struct buf *\nb2l_io_next(void)")]
+    listed = SOURCE[SOURCE.index("#define B2L_IO_THREADS"):SOURCE.index("static struct buf *\nb2l_io_next(int *write)")]
     listed = "\n".join(line for line in listed.splitlines() if "LCK_MTX_DECLARE" not in line) + "\n"
     names = ("b2l_strategy_now", "b2l_io_next", "b2l_io_thread", "b2l_io_start", "b2l_strategy")
     return (PRE + "static uint64_t b2l_io_later, b2l_io_full;\n" + listed + "\n".join(function(n) for n in names) + POST)

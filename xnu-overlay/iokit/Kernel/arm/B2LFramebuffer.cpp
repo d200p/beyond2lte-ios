@@ -2138,7 +2138,7 @@ void
 AppleCLCD::panelRead(const char *when, bool hold)
 {
 	static const struct { uint8_t reg, length; } regs[] = {
-		{ 0x0a, 1 }, { 0x0e, 1 }, { 0x05, 1 }, { 0xee, 1 }, { 0xea, 3 }, { 0x7a, 4 },
+		{ 0x0a, 1 }, { 0x0e, 1 }, { 0x0f, 1 }, { 0x05, 1 }, { 0xee, 1 }, { 0xea, 3 }, { 0x7a, 4 },
 	};
 	if (fDsim == NULL || !fPanelSleep || fPanelAsleep || fPanelReads >= 40) return;
 	fPanelReads++;
@@ -2164,6 +2164,14 @@ AppleCLCD::panelRead(const char *when, bool hold)
 	uint32_t intsrc = fDsim[B2L_DSIM_INTSRC / 4];
 	b2l_diag_record("B2L PANEL READ %s:%s dsim intsrc=%08x%s\n", when, line, intsrc,
 	    (intsrc & B2L_DSIM_INT_UNDER_RUN) ? " UNDERRUN" : "");
+	/* Round 171: whether the link's clock generator may sleep between two pictures as in the stock kernel (DSIM 0x4c bit 29, DECON
+	 * 0x90 bit 0) and its clock lane be let go (0x20 bit 25); and the panel's own word that its supply is there (gpg2-2). Only read. */
+	static volatile uint32_t *pin;
+	if (pin == NULL) {
+		pin = panelPowerPlace(0x104300c4ull);
+	}
+	b2l_diag_record("B2L PANEL LINK %s: dsim 4c=%08x 20=%08x decon 90=%08x, the panel's supply %s\n", when, fDsim[0x4c / 4],
+	    fDsim[0x20 / 4], fDecon != NULL ? fDecon[0x90 / 4] : 0, pin == NULL ? "unknown" : *pin >> 2 & 1u ? "there" : "GONE");
 }
 
 /* The scanout pixel within the 3x3 source texels around (sx, sy), per colour

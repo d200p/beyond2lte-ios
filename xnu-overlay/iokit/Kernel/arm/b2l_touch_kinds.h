@@ -18,6 +18,9 @@ struct b2l_touch_kinds {
 	uint32_t n[B2L_TOUCH_KINDS];
 	uint32_t bursts;
 	uint8_t  odd;           /* the first byte of the first event that is not a coordinate, nor empty */
+	/* Round 171: how large a finger is to the chip (bytes 4 and 5, its long and its short side), by fives to 25 and over: iOS has a
+	 * place for it in millimetres, and what the chip's numbers are has to be seen first. */
+	uint32_t sides[2][6];
 };
 
 static inline unsigned
@@ -49,6 +52,11 @@ b2l_touch_kinds_add(struct b2l_touch_kinds *k, const uint8_t event[8])
 	const unsigned kind = b2l_touch_kind(event);
 
 	k->n[kind]++;
+	if (kind == B2L_TOUCH_KIND_MOVE) {
+		for (unsigned i = 0; i < 2; i++) {
+			k->sides[i][event[4 + i] / 5 < 5 ? event[4 + i] / 5 : 5]++;
+		}
+	}
 	if (k->odd == 0 && kind >= B2L_TOUCH_KIND_STATUS && kind != B2L_TOUCH_KIND_EMPTY) {
 		k->odd = event[0];
 	}

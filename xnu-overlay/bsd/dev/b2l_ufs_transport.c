@@ -179,7 +179,20 @@ static int takeover(void)
     if(native_read(NULL,0x58) || native_read(NULL,0x78))return EBUSY;
     /* These public vendor settings were established by the working EFI UFS
      * driver. Refuse a different descriptor contract instead of guessing. */
-    if(vs_read(0)!=12 || vs_read(4)!=12 || vs_read(0x60)!=0xA)return ENOTSUP;
+    if((vs_read(0)&0x7fffffffU)!=12 || vs_read(4)!=12 || vs_read(0x60)!=0xA)return ENOTSUP;
+    /* Round 171: the way data goes over the bus, as the stock driver has it after every reset: bursts of 3 both ways with the last
+     * one whole (0x6c), and the tables of pieces fetched ahead (bit 31 of 0). Nothing is under way here. b2l_ufs_burst=0: as found. */
+    {
+        int burst=1;
+        const uint32_t ahead=vs_read(0),bursts=vs_read(0x6c);
+        PE_parse_boot_argn("b2l_ufs_burst",&burst,sizeof(burst));
+        if(burst) {
+            vs_write(0,0x80000000U|12);
+            vs_write(0x6c,bursts|1U<<31|3U<<27|3U);
+        }
+        printf("B2L UFS: tables ahead 0x%x to 0x%x, bursts 0x%x to 0x%x\n",ahead,vs_read(0),bursts,vs_read(0x6c));
+        if((vs_read(0)&0x7fffffffU)!=12)return EIO;
+    }
     native_write(NULL,0x24,0); /* Disable controller interrupts, poll completion. */
     native_write(NULL,0x60,0);native_write(NULL,0x80,0);
     if(wait_run_bit(0x60,0) || wait_run_bit(0x80,0))return ETIMEDOUT;

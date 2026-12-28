@@ -529,9 +529,14 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
             s->maxPending,s->transferFailures,s->maxPollGapUS,s->maxPollWorkUS,
             s->maxTransferUS,s->transferTimeUS,s->touch,s->initAttempts,s->initPending,s->slowBus,
             s->line.low,s->line.high,s->line.empty,s->line.skipped);
-        if(s->pace.told)b2l_diag_record("B2L INPUT PERF: iOS told %llu times (%u a second at most); of the panel's events %u presses %u moves %u releases %u without an action %u status %u gesture %u other %u empty\n",
+        if(s->pace.told){
+        b2l_diag_record("B2L INPUT PERF: iOS told %llu times (%u a second at most); of the panel's events %u presses %u moves %u releases %u without an action %u status %u gesture %u other %u empty\n",
             s->pace.told,s->pace.hz,s->kinds.n[B2L_TOUCH_KIND_PRESS],s->kinds.n[B2L_TOUCH_KIND_MOVE],s->kinds.n[B2L_TOUCH_KIND_RELEASE],
             s->kinds.n[B2L_TOUCH_KIND_NONE],s->kinds.n[B2L_TOUCH_KIND_STATUS],s->kinds.n[B2L_TOUCH_KIND_GESTURE],s->kinds.n[B2L_TOUCH_KIND_OTHER],s->kinds.n[B2L_TOUCH_KIND_EMPTY]);
+        const uint32_t *l=s->kinds.sides[0],*w=s->kinds.sides[1];
+        b2l_diag_record("B2L TOUCH: a finger's sides by fives: long %u %u %u %u %u %u, short %u %u %u %u %u %u\n",
+            l[0],l[1],l[2],l[3],l[4],l[5],w[0],w[1],w[2],w[3],w[4],w[5]);
+        }
         s->maxPending=0;s->maxPollGapUS=0;s->maxPollWorkUS=0;s->maxTransferUS=0;
     }
     bool settling=false;

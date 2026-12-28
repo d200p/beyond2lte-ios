@@ -4,6 +4,16 @@ As in an iPhone's kernel: no check of every sum for an overflow, no questions be
 instructions, launchd's marks of a group of threads heard. As in Samsung's for this chip: a broadcast TLB invalidation after
 each local one, a barrier after each line of the instruction cache, a TLB conflict cured and not a panic.
 
+iokit/conf/files: the chip's safety nets (iokit/Kernel/arm/B2LGuard.cpp).
+
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -203,3 +203,5 @@
+ iokit/Kernel/arm/B2LSensors.cpp optional iokitcpp b2l
+ 
+ iokit/Kernel/arm/B2LReports.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LGuard.cpp optional iokitcpp b2l
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -778,6 +778,10 @@

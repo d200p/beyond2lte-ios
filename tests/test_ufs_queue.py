@@ -155,7 +155,7 @@ static int host_printf(const char *format, ...)
 }
 static int queue_wanted = 1;
 static int PE_parse_boot_argn(const char *name, void *out, size_t n)
-{ assert(!strcmp(name, "b2l_ufs_queue") && n == 4); memcpy(out, &queue_wanted, 4); return 1; }
+{ if (!strcmp(name, "b2l_ufs_burst")) return 0; assert(!strcmp(name, "b2l_ufs_queue") && n == 4); memcpy(out, &queue_wanted, 4); return 1; }
 
 /* The DMA memory, three times: the processor's caches, the RAM the controller reads, and what a line of the first was
  * when the two last agreed (it differs: the line is dirty). */
@@ -299,8 +299,8 @@ static void reg_write(uint32_t offset, uint32_t value)
     }
     pthread_mutex_unlock(&model);
 }
-static uint32_t clock_stop = 0x100, clock_may = 0x400;
-static uint32_t vendor_read(uint32_t offset) { return offset == 0x60 ? 0xa : offset == 0xb0 ? clock_stop : offset == 0xb4 ? clock_may : 12; }
+static uint32_t clock_stop = 0x100, clock_may = 0x400, pieces_ahead = 12, bursts = 3;
+static uint32_t vendor_read(uint32_t offset) { return offset == 0 ? pieces_ahead : offset == 0x6c ? bursts : offset == 0x60 ? 0xa : offset == 0xb0 ? clock_stop : offset == 0xb4 ? clock_may : 12; }
 static void vendor_write(uint32_t offset, uint32_t value)
 {
     if (offset == 0xb0) {
@@ -312,6 +312,9 @@ static void vendor_write(uint32_t offset, uint32_t value)
         return;
     }
     if (offset == 0xb4) { assert(value == (0x400 | 0x8e0)); clock_may = value; return; }
+    /* round 171: only at the takeover, with nothing asked for */
+    if (offset == 0) { assert(value == 0x8000000cu && !doorbell); pieces_ahead = value; return; }
+    if (offset == 0x6c) { assert(value == 0x98000003u && !doorbell); bursts = value; return; }
     assert(offset == 0x40 && link_up()); __atomic_store_n(&nexus, value, __ATOMIC_SEQ_CST);
 }
 /* The analogue part: put away only asleep and before the clocks stop, taken back only with them. A lane's receiver has its
