@@ -3,6 +3,7 @@
  * Never suspend tasks, alter messages or replace syscall/security results.
  */
 #ifndef B2L_DIAG_HOST_TEST
+#define B2L_DIAG_BODIES         /* arm64/b2l_diag.h: the functions here, not the looks before them */
 #include <sys/proc_internal.h>
 #include <sys/systm.h>
 #include <sys/syscall.h>
@@ -131,6 +132,7 @@ void b2l_diag_record(const char *fmt,...)
  * on every system call and Mach message; parsing the boot arguments each time
  * cost backboardd two scans of the whole command line per system call. The
  * host tests change it between cases and read it every time. */
+unsigned b2l_diag_awake=1;     /* round 171: what the callers look at; the first of them finds out */
 static int b2l_diag_on(void)
 {
 #ifndef B2L_DIAG_HOST_TEST
@@ -142,6 +144,7 @@ static int b2l_diag_on(void)
     int on=requested==1;
 #ifndef B2L_DIAG_HOST_TEST
     __atomic_store_n(&cached,on,__ATOMIC_RELAXED);
+    __atomic_store_n(&b2l_diag_awake,(unsigned)on,__ATOMIC_RELAXED);
 #endif
     return on;
 }
