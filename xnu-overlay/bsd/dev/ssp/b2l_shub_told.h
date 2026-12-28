@@ -14,7 +14,6 @@
 #define SSP_SET_MAG_CAL         0x46    /* write 13: what the hub gave in its record 0x09 */
 #define SSP_SET_LIGHT_COEF      0x49    /* write 28 */
 #define SSP_GET_LIGHT_COEF      0x50    /* read 28 */
-#define SSP_GET_PANEL_LEVEL     0x90    /* read 2: the mean of the picture above the light sensor, by the panel's own count */
 #define SSP_PANEL_INFORMATION   0x91    /* write 8: s32 brightness, s32 the part of a picture's time the panel is dark, in 1/10000 */
 #define SSP_PROX_THRESHOLD      0xF2    /* write 8, high byte first: high, low, high and low for the first look */
 

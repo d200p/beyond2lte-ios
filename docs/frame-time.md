@@ -457,3 +457,13 @@ the family Apple4: that answer is asked in three places of QuartzCore only (`cap
 kernels use an explicit imageblock for one thing: each thread puts its pixel there and the first thread writes the block to the texture. That
 can be translated exactly (each thread writes its own pixel, no barrier; a group of 32 x 32 is more than the 384 threads the Mali takes, so the groups have to be
 cut). Whether it is quicker here is open: a Mali stores to a texture more slowly than it draws. To be decided with the numbers above.
+
+## Round 172: torn pictures in build 160
+
+Build 160 has the display controller do iOS's colours (Night Shift, True Tone; `B2LColours.h`). They are asked for through the same
+request register as a picture. While True Tone faded in at boot 184's start, a request a refresh, the register read "not taken yet"
+whenever the driver looked, and the time it goes by was that of a picture long before. Eight pictures in a row, a tenth of a second:
+"the controller does not take the pictures asked for", one buffer for the rest of that start, drawn into while the panel reads it.
+The owner saw it at once, "as with vsync off in a game". A request that is no picture now goes through `ringBeside()`: the picture
+taken before it is counted first, and the next one is timed from its own request. `tests/test_flip.py` fades for 3000 refreshes, with
+the request after the refresh, in the middle, just before the next and anywhere; without the change it falls at once.

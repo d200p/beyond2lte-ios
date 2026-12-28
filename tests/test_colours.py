@@ -152,6 +152,7 @@ assert "kB2LFBSetMatrix               = 55" in fb and "kB2LFBSwapSetColorMatrix 
 sets = part[part.index("AppleCLCD::coloursSet"):]
 assert sets.index("IOLockLock(fRingLock)") < sets.index("memcpy(") < sets.index("coloursApply()") < sets.index("IOLockUnlock(fRingLock)")
 apply = part[part.index("AppleCLCD::coloursApply"):part.index("AppleCLCD::coloursSet")]
-assert apply.index("if (fPanelAsleep)") < apply.index("b2l_colours_put(") < apply.index("B2L_DECON_UPDATE_ALL") < apply.index("stillTouch()")
+assert apply.index("if (fPanelAsleep)") < apply.index("b2l_colours_put(") < apply.index("ringBeside()")
+assert "B2L_DECON_UPDATE" not in part, "the request goes through ringBeside(), which counts the picture before it (tests/test_flip.py)"
 assert apply.index("!fColours.has_light && !fColours.has_need") < apply.index("withPhysicalAddress"), "nothing looked at before it is needed"
 print(f"test_colours: every value comes back as itself, {len(CASES)} colours right, {len(broken)} broken variants noticed: PASS")

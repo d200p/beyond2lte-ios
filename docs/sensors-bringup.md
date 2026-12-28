@@ -306,6 +306,7 @@ The rest of the phone's sensors, by its device tree:
   of the proximity's lamp. The panel's brightness and the panel's own count of the picture above the sensor go to it as they change
   (`b2l_panel_told=0`), so that it takes the panel's share out of what it sees.
 - What the hub learned of the gyroscope and the compass is kept on the disk and given back at each start.
+- Asked for that count (command 0x90) the phone's hub never answers (build 160, boot 184): not asked any more since round 172.
 - Four commands in a row without an answer: it is started again.
 - **True Tone.** The hub gives a colour temperature with the lux. iOS wants X, Y and Z and a property `crgb` on the light sensor; then
   True Tone is in Settings > Display. The temperature's point comes from daylight's curve from 4000 K up and the glowing body's below. Under

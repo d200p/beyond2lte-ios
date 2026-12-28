@@ -253,12 +253,13 @@ b2l_llc_data(uint32_t word)
 /* ---- Why the chip started: the PMU's word, which whoever restarts it on purpose sets to 0 before. */
 #define B2L_RST_WATCHDOG        (1u << 24)
 #define B2L_RST_WATCHDOG_2      (1u << 23)
+#define B2L_RST_PROGRAM         (1u << 29)      /* boot 184, after TWRP's `reboot' */
 
 static inline const char *
 b2l_reset_cause(uint32_t word)
 {
 	return word & B2L_RST_WATCHDOG ? "THE WATCHDOG: nobody ran the phone any more" : word & B2L_RST_WATCHDOG_2 ? "the other watchdog" :
-	       word == 0 ? "asked for" : "something else";
+	       word == 0 || (word & B2L_RST_PROGRAM) ? "asked for" : "something else";
 }
 
 /* The power chip's own two words, 0x10 why it switched on and 0x11 why it had gone off, a name for each bit that is set, a space

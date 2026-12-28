@@ -82,11 +82,12 @@ struct AppleCLCD {
 	bool fHoldFrames = true, fHeldForPanel = false, fStillWanted = true, fStill = false, fStillSet = false;
 	uint64_t fStillSince = 0, fStillBegan = 0, fStillTicks = 0; uint32_t fStillTimes = 0; thread_call_t fStillCall = nullptr;
 	bool holdFrames(bool hold); void triggerApply(); void stillTouch(); void stillLook();
+	bool fFlipBeside = false; void ringBeside();
 	bool fToldOn = false; void toldBefore(unsigned) { abort(); } void toldAfter() { abort(); }     /* tests/test_told.py */
 };
 static unsigned gB2LFlipWanted = B2L_FLIP_QUEUE;
 ''' + FB[FB.index('static const char *\nb2l_flip_name('):FB.index('\n}\n', FB.index('b2l_flip_name(')) + 3] + ''.join(
-    function(f) for f in ('ringTaken', 'ringAsk', 'ringTarget', 'ringShow', 'ringPumpLater', 'ringPump', 'pointAtPanel', 'holdFrames', 'triggerApply', 'stillTouch', 'stillLook')).replace(
+    function(f) for f in ('ringTaken', 'ringAsk', 'ringBeside', 'ringTarget', 'ringShow', 'ringPumpLater', 'ringPump', 'pointAtPanel', 'holdFrames', 'triggerApply', 'stillTouch', 'stillLook')).replace(
     '__asm__ volatile("dsb sy":::"memory");', '') + r'''
 static B2LSurface surfaces[B2L_FLIP_BUFFERS] = { { 1 }, { 2 }, { 3 }, { 4 } };
 static AppleCLCD fb;
@@ -217,6 +218,36 @@ int main(void) {
 	const unsigned bursts = seen.repeats + seen.skips;
 	start(4, B2L_FLIP_QUEUE); go(next_us + 100); run(3600, 16639, wobble);
 	assert(bursts > 12 && seen.skips >= 5 && seen.skips <= 8 && seen.repeats <= 1 && seen.worst == 2);
+
+	/* Round 172, True Tone and Night Shift fading while something moves: at nearly every refresh the controller is also asked for
+	 * other colours, just after it took a picture, just before, with one waiting or none. Not a picture more is lost or late, and
+	 * nobody takes the controller for dead (build 160 did after eight pictures, a tenth of a second) */
+	for (unsigned kind = 0; kind < 4; kind++) {
+		start(4, B2L_FLIP_QUEUE); go(next_us + 100); n = 1;
+		uint32_t shown = 0; unsigned skips = 0, again = 0;
+		const b2l_pace_panel said = fb.fSeen;
+		for (unsigned i = 0; i < 3000; i++) {
+			const uint64_t refresh = next_us - 16667;
+			const unsigned at = kind == 0 ? 200 : kind == 1 ? 6000 : kind == 2 ? 15000 : 100 + rand() % 16000;
+			const unsigned picture_at = 3000 + rand() % 9000;
+			for (unsigned step = 0; step < 2; step++) {
+				if ((step == 0) == (at < picture_at)) {
+					go(refresh + at > now_us ? refresh + at : now_us); fb.ringBeside();
+				} else {
+					go(refresh + picture_at > now_us ? refresh + picture_at : now_us);
+					unsigned b; fb.ringTarget(&b); assert(on_panel() != b && fb.fFlip.on);
+					picture[b] = ++n; fb.ringShow(b);
+				}
+			}
+			go(refresh + 16667 + 50);
+			const uint32_t now = picture[on_panel()];
+			if (i > 8) { assert(now >= shown); skips += now > shown + 1; again += now == shown; }
+			shown = now;
+		}
+		assert(!gave_up && fb.fFlip.on && skips == 0 && again == 0 && fb.fFlip.unseen == 0);
+		assert(fb.fSeen.again - said.again <= 2 && fb.fSeen.fresh - said.fresh >= 2990);
+		go(now_us + 34000);
+	}
 
 	/* the CPU and the wake's black go to the boot loader's buffer, before what queues, and the panel shows it */
 	do { present(++n, 1700); go(now_us + 34000); } while (on_panel() == 0);         /* nothing waits, another buffer shows */

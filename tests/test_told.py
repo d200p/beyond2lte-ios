@@ -91,7 +91,7 @@ struct Clients { IOMobileFramebufferUserClient *c[2]; unsigned getCount() { retu
 struct AppleCLCD {
 	Regs fDecon; uint32_t *fDma = dma; b2l_flip fFlip; uint32_t fRingBase[B2L_FLIP_BUFFERS] = { 100, 101, 102, 103 };
 	struct Job { uint32_t count; b2l_told_picture told; };
-	uint64_t fFlipAsked = 0; b2l_pace_panel fSeen = { 0, 0 }; uint32_t fSeenFrame = 0;
+	uint64_t fFlipAsked = 0; bool fFlipBeside = false; b2l_pace_panel fSeen = { 0, 0 }; uint32_t fSeenFrame = 0;
 	struct b2l_told fTold; struct b2l_told_clock fToldClock = { P + 3000, 200000, 100000000 };      /* the period is known to 3 us */
 	IOSimpleLock lock = { 0 }, *fToldLock = &lock; IOInterruptState fToldState = 0; thread_call_t fToldCall = nullptr;
 	bool fToldOn = true, fToldMore = false; uint32_t fToldCount = 0; IOLock l2 = { 0 }, *fLock = &l2; Clients *fClients;

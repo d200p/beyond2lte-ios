@@ -1613,7 +1613,6 @@ run(bool *marked)
 {
 	const uint64_t from = now_ms();
 	uint64_t timed = from, tried = 0;
-	unsigned levels = 0;
 	bool coef_again = false;
 	bool told_dark = false, told_sleep = false;
 
@@ -1666,14 +1665,7 @@ run(bool *marked)
 		if (now - timed >= 60000) {
 			timed = now;
 			send_time();
-			if (!dark && levels < 3) {
-				uint8_t level[2] = { 0 };
 
-				levels++;
-				if (ssp_cmd(SSP_GET_PANEL_LEVEL, SSP_AP2HUB_READ, level, sizeof(level))) {
-					say("the picture above the light sensor, as the panel counts it: %u\n", shub_le16(level));
-				}
-			}
 		}
 		if (hub_fell || (!dark && period[B2L_SENSOR_ACCEL] != 0 && now_ms() - accel_at_ms > SILENT_MS)) {
 			say("%s after %llu s\n", hub_fell ? "the hub's program fell" : "the accelerometer says nothing any more", (now - from) / 1000);

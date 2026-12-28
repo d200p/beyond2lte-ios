@@ -222,7 +222,7 @@ static struct {
 	uint64_t clock, clock_at;                       /* the time it was told, and when */
 	unsigned owed_acks, acks;
 } hub;
-static uint8_t settings[256][32]; static unsigned settings_seen[256], levels_read;
+static uint8_t settings[256][32]; static unsigned settings_seen[256];
 static unsigned reliable_seen, reliable_twice, dropped_acks, cmds_bad, partial;
 static void out_bytes(const uint8_t *p, size_t n)
 {
@@ -300,7 +300,6 @@ static void ssp_in(const uint8_t *d, unsigned n)
 		else if (cmd == 0xE1) a[0] = 8;
 		/* the light sensor's numbers: others at first, what was written after; the panel's count */
 		else if (cmd == 0x50) { CHECK(len == 28, "%u bytes of the light's", len); if (settings_seen[0x49]) memcpy(a, settings[0x49], 28); else if (SCENE("light")) b2l_shub_coef_bytes(a); else shub_put32(a, 7); }
-		else if (cmd == 0x90) { CHECK(len == 2, "%u bytes of the panel's", len); a[0] = 0x2c; levels_read++; }
 		else { cmds_bad++; CHECK(false, "a read of %02x", cmd); }
 		out_ssp(0, len, a, len);
 	} else if (opts == 1 && len == 0) {
@@ -838,7 +837,7 @@ static void steps(void)
 			const bool twice = SCENE("silence") || SCENE("exception");
 			CHECK(cal_writes == 1 && cal_bytes == 40 && cal_file[8] == 3 && cal_file[9] == 0x22 && cal_file[21] == 0x33, "on the disk %u times, %d bytes", cal_writes, cal_bytes);
 			CHECK(settings_seen[0xCD] == (twice ? 1u : 0u) && settings_seen[0x46] == (twice ? 1u : 0u) && (!twice || (settings[0xCD][11] == 0x23 && settings[0x46][12] == 0x33)), "given back %u and %u times", settings_seen[0xCD], settings_seen[0x46]);
-			CHECK(settings_seen[0x49] == 1 && settings_seen[0x91] == (twice ? 2u : 1u) && levels_read >= 1 && levels_read <= (twice ? 6u : 3u), "the light's %u, the panel's %u, its count %u", settings_seen[0x49], settings_seen[0x91], levels_read);
+			CHECK(settings_seen[0x49] == 1 && settings_seen[0x91] == (twice ? 2u : 1u) && settings_seen[0x90] == 0, "the light's %u, the panel's %u", settings_seen[0x49], settings_seen[0x91]);
 			CHECK(settings_seen[0xF2] == lamps && lamps >= 1 && settings[0xF2][4] == 0x3f && settings[0xF2][5] == 0xf0, "the lamp's limits, %u", lamps);
 		}
 		CHECK(hub.starts == (SCENE("silence") || SCENE("exception") ? 2u : 1u), "started %u times", hub.starts);

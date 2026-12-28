@@ -401,6 +401,8 @@ public:
 	B2LSurface *ringTarget(unsigned *buffer);
 	void ringShow(unsigned buffer);
 	void ringAsk(unsigned buffer);
+	bool          fFlipBeside;      /* round 172: what the controller has to take is no picture (ringBeside()) */
+	void ringBeside(void);
 	struct b2l_colours fColours;    /* round 171 (B2LColours.h), under fRingLock */
 	volatile uint32_t *fCm, *fCmChannel;
 	bool          fColoursOff;
@@ -2682,8 +2684,9 @@ AppleCLCD::ringTaken(void)
 void
 AppleCLCD::ringAsk(unsigned buffer)
 {
-	if (ringTaken()) {
+	if (ringTaken() || fFlipBeside) {
 		const uint64_t before = fFlipAsked;
+		fFlipBeside = false;
 		fFlipAsked = mach_absolute_time();      /* else: since the first of those that still wait */
 		/* round 151 (b2l_pace.h): how many refreshes showed the picture before this one */
 		const uint32_t frames = fDecon[B2L_DECON_FRAMES / 4];
@@ -2704,6 +2707,23 @@ AppleCLCD::ringAsk(unsigned buffer)
 		toldAfter();
 	}
 	stillTouch();           /* after the request: the first refresh let through finds it */
+}
+
+/* The controller has something else to take at its next refresh, no picture (the colours). Its register then reads as if a picture
+ * still waited, so the one that was there until now is counted first. fRingLock is held. (Build 160, boot 184: while True Tone faded in
+ * at the start, a request a refresh, eight pictures in a row looked as if they were never taken, and the driver went back to one buffer
+ * for the rest of that start: drawn into while the panel reads it.) */
+void
+AppleCLCD::ringBeside(void)
+{
+	if (ringTaken()) {
+		b2l_flip_settle(&fFlip, true);
+		fFlipBeside = true;
+	}
+	__asm__ volatile("dsb sy":::"memory");
+	fDecon[B2L_DECON_UPDATE / 4] = B2L_DECON_UPDATE_ALL;
+	__asm__ volatile("dsb sy":::"memory");
+	stillTouch();
 }
 
 /* Where the next picture goes. The frames of a panel that is asleep or gets commands are held: a request then waits

@@ -57,10 +57,7 @@ AppleCLCD::coloursApply(void)
 		return false;
 	}
 	if (put > 0) {
-		__asm__ volatile("dsb sy":::"memory");
-		fDecon[B2L_DECON_UPDATE / 4] = B2L_DECON_UPDATE_ALL;
-		__asm__ volatile("dsb sy":::"memory");
-		stillTouch();
+		ringBeside();
 	}
 	return true;
 }
