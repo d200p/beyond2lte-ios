@@ -42,7 +42,7 @@ block = monitor_replaced(swap(block, [
 void test_reset_block(void);
 void test_reset_block(void)
 {
-	regs = pmu = cmu_top = cmu_mfc = mmu[0] = mmu[1] = NULL; gates_known = translating = false;
+	regs = pmu = cmu_top = cmu_mfc = sysreg = mmu[0] = mmu[1] = NULL; gates_known = translating = kept_known = top_known = reachable = false; starts = 0;
 	window = NULL; tables = NULL; window_memory = tables_memory = NULL; memset(&block, 0, sizeof(block));
 }
 """
@@ -55,7 +55,7 @@ void test_reset_decoder(void)
 {
 	memset(&B, 0, sizeof(B)); memset(&S, 0, sizeof(S)); block_state = BLOCK_OFF; codec_state[0] = codec_state[1] = CODEC_UNTESTED;
 	codec_rows[0] = codec_rows[1] = 0; dead = opened = hevc_off = false; memset(slot_frame, 0, sizeof(slot_frame)); slot_has = 0; regions = 0;
-	elsewhere = sessions_said = frames_total = users = 0;
+	elsewhere = sessions_said = frames_total = users = alone = 0; offered = asleep = stays = woken = false;
 }
 """
 encoder = (DEV / "b2l_mfc_enc.c").read_text(encoding="utf-8") + """
@@ -69,6 +69,21 @@ MUTANTS = [
     ("a SysMMU not looked at again", BLOCK, "if (rd(mmu[i], B2L_SYSMMU_CTRL) != B2L_SYSMMU_ON || ", "if ("),
     ("the monitor's answer not looked at", BLOCK, "if ((uint32_t)answer != 0) {", "if (0) {"),
     ("the clocks not asked for", BLOCK, "on ? gate_found[i] | QCH_REQ : gate_found[i]", "gate_found[i]"),
+    ("the power gone and nobody told the monitor", BLOCK, "answer = (uint32_t)monitor(MONITOR_DOMAIN, 0, MONITOR_MFC, MONITOR_GROUP);", "answer = 0;"),
+    ("the power gone under a processor that runs", BLOCK, "\t\twr(regs, RISC_ON, 0);\n\t\tdelay(100);\n", ""),
+    ("the power gone and the SysMMUs open", BLOCK, "\t\tdelay(100);\n\t\tb2l_mfc_shut();\n", ""),
+    ("the monitor's no to the power's end not heard", BLOCK, "\tif (answer == 0) {\n", "\tif (1) {\n"),
+    ("what the domain forgets not put back", BLOCK, "\t\twr(cmu_mfc, kept_at[i], kept[i]);\n", ""),
+    ("SYSREG's word not put back", BLOCK, "\t\twr(sysreg, SYSREG_MFC_DRCG, kept[KEPT_CMU]);\n", ""),
+    ("the last firmware's notes left there", BLOCK, "\t\tbzero(window, MFC_FW_ROOM + MFC_FW_DEV_CONTEXT);\n", ""),
+    ("the first gates forgotten", BLOCK, "\t\t\twr(cmu_top, TOP_GATE_MFC, top_found[0]);\n", ""),
+    ("a register of a domain that is off", BLOCK, "\treachable = false;\n\tanswer", "\tanswer"),
+    ("no power for whoever has it", DECODER, "\t} else if (users != 0) {\n\t\talone = 0;\n", "\t} else if (0) {\n"),
+    ("off at the first look", DECODER, "} else if (++alone >= 2) {", "} else if (++alone >= 1) {"),
+    ("not started again", DECODER, "asleep && (block_state == BLOCK_FIRMWARE", "0 && (block_state == BLOCK_FIRMWARE"),
+    ("no mark before it comes back", DECODER, "if (first && mark_write(B2L_MFC_MARK_TRYING) != 0) {", "if (0) {"),
+    ("a mark at every film", DECODER, "\t\t\twoken = true;\n", ""),
+    ("asked again though it does not go off", DECODER, "\t\tstays = !asleep;\n", ""),
     ("the slot's bytes not checked", BLOCK, "if (memcmp(want, have, sizeof(have)) != 0) {", "if (0) {"),
     ("the last owner's pixels over the picture", DECODER, "\tb2l_mfc_out(h.frame.memory, h.frame.bytes);\n\te = mfc_session_frame", "\te = mfc_session_frame"),
     ("a picture the CPU does not see", DECODER, "\t\tb2l_mfc_out(h.frame.memory, h.frame.bytes);\n\t\tif (e == 0) {", "\t\tif (e == 0) {"),

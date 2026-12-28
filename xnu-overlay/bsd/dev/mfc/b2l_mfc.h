@@ -26,8 +26,13 @@ struct b2l_mfc_block {
 	uint32_t window_at, window_bytes;
 	uint32_t sessions, sessions_bytes;      /* the part of it a session may use */
 };
-/* once a boot, by the decoder, when the device is first opened; NULL: a step failed and was said */
+/* by the decoder, when the device is first opened and after every b2l_mfc_stop(); NULL: a step failed and was said */
 const struct b2l_mfc_block *b2l_mfc_start(void);
+/* round 171: the block without power, whether it was ever started or not; nobody has it. False: it keeps it until the next boot. */
+bool b2l_mfc_stop(void);
+/* the same for whoever looks now and then (B2LBattery.cpp): 1 it has no power, 0 somebody has it or had it at the last look, -1 never */
+int b2l_mfc_rest(void);
+int b2l_mfc_rest_would(void);                   /* only asks: 1 nobody has it, 0 somebody, -1 never */
 /* the block's clocks asked for (a client has the device) or left to its own gating as the boot chain had them */
 void b2l_mfc_clocks(bool on);
 /* the lines of [memory, memory + bytes) written to RAM and dropped from every cache */

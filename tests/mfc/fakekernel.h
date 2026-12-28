@@ -61,6 +61,7 @@ void kfree_data(void *p, size_t bytes);
 #define LCK_MTX_DECLARE(v, group) int v
 void lck_mtx_lock(int *lock);
 void lck_mtx_unlock(int *lock);
+bool lck_mtx_try_lock(int *lock);
 int copyin(user_addr_t from, void *to, size_t bytes);
 int copyout(const void *from, user_addr_t to, size_t bytes);
 uint32_t k_crc32(uint32_t crc, const void *p, size_t bytes);

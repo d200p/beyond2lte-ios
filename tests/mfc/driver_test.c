@@ -73,6 +73,7 @@ void *kalloc_data(size_t bytes, int flags) { (void)flags; allocations++; return 
 void kfree_data(void *p, size_t bytes) { (void)bytes; allocations--; free(p); }
 void lck_mtx_lock(int *l) { (void)l; CHECK(!locked); locked = 1; }
 void lck_mtx_unlock(int *l) { (void)l; CHECK(locked); locked = 0; }
+bool lck_mtx_try_lock(int *l) { (void)l; if (locked) return false; locked = 1; return true; }
 int copyin(user_addr_t from, void *to, size_t bytes) { if (from == 0) return EFAULT; memcpy(to, (const void *)(uintptr_t)from, bytes); return 0; }
 int copyout(const void *from, user_addr_t to, size_t bytes) { if (to == 0) return EFAULT; memcpy((void *)(uintptr_t)to, from, bytes); return 0; }
 void b2l_sha256(const void *p, size_t bytes, uint8_t out[32]);
@@ -208,12 +209,13 @@ void *devfs_make_node(dev_t d, int type, int uid, int gid, int mode, const char 
 void proc_selfname(char *name, int bytes) { snprintf(name, (size_t)bytes, "%s", caller); }
 
 /* ---- the hardware ---- */
-enum { PMU, TOP, CMU, MFC, MMU0, MMU1, BLOCKS };
-static const uint64_t block_at[BLOCKS] = { 0x15860000, 0x1A240000, 0x18800000, 0x188D0000, 0x18890000, 0x188B0000 };
-static const uint32_t block_bytes[BLOCKS] = { 0x3000, 0x8000, 0x8000, 0x10000, 0x9000, 0x9000 };
+enum { PMU, TOP, CMU, MFC, MMU0, MMU1, SYS, BLOCKS };
+static const uint64_t block_at[BLOCKS] = { 0x15860000, 0x1A240000, 0x18800000, 0x188D0000, 0x18890000, 0x188B0000, 0x18810000 };
+static const uint32_t block_bytes[BLOCKS] = { 0x3000, 0x8000, 0x8000, 0x10000, 0x9000, 0x9000, 0x1000 };
 static uint32_t reg[BLOCKS][0x10000 / 4];
 static bool mapped[BLOCKS], monitor_called;
-static uint64_t monitor_says;
+static uint64_t monitor_says, monitor_says_off;
+static bool power_stays; static unsigned power_offs;
 static uint32_t tlb[4096], *tlb2[4096];         /* what the SysMMUs know: the tables as they were at the last flush */
 static int mmu_refuses = -1;                    /* this SysMMU does not switch on */
 /* the firmware's ways */
@@ -306,6 +308,7 @@ starts(void)
 	CHECK(memcmp(image, firmware_file, sizeof(image)) == 0);        /* in RAM, not only in the CPU's cache */
 	block_reads(R(MFC, 0x54) + (1u << 20) - 4096, next, 4096);
 	for (int i = 0; i < 1024; i++) CHECK(next[i] == 0);
+	block_fills(R(MFC, 0x54) + (1u << 20) - 4096, 0x77, 4096);      /* its own notes: they must not be there the next time */
 	F.runs = true;
 	R(MFC, 0xF028) = 0x1300;
 	if (!F.silent) answer(12, 0);
@@ -421,6 +424,14 @@ command(uint32_t c)
 	}
 	CHECK(!"a command nobody knows");
 }
+/* as the domain comes on, without a thing the boot chain had set; or with it */
+static void
+domain_fresh(bool by_the_boot_chain)
+{
+	for (int b = CMU; b <= SYS; b++) memset(reg[b], 0, sizeof(reg[b]));
+	for (uint32_t q = 0x300C; q <= 0x305C; q += 4) R(CMU, q) = by_the_boot_chain ? 0x5004 : 0x4004;
+	if (by_the_boot_chain) { R(CMU, 0x1804) = 3; R(CMU, 0x800) = 0x70000000; R(SYS, 0x104) = 0x1f; R(SYS, 0x108) = 0x11; } else R(SYS, 0x108) = 0x10;
+}
 uint32_t host_rd(volatile uint8_t *p, uint32_t r) { const int b = block_of(p); CHECK((r & 3) == 0 && r < block_bytes[b]); return R(b, r); }
 void
 host_wr(volatile uint8_t *p, uint32_t r, uint32_t v)
@@ -429,7 +440,15 @@ host_wr(volatile uint8_t *p, uint32_t r, uint32_t v)
 	CHECK((r & 3) == 0 && r < block_bytes[b]);
 	if ((b == MMU0 || b == MMU1) && r == 0 && b - MMU0 == mmu_refuses && v == 5) v = 0;
 	R(b, r) = v;
-	if (b == PMU && r == 0x2600) R(PMU, 0x2604) = v & 1;
+	if (b == PMU && r == 0x2600) {
+		if ((v & 1) == 0 && (R(PMU, 0x2604) & 1)) {     /* everything in there is forgotten; it has to be quiet and closed */
+			CHECK(!monitor_called && !F.runs && R(MMU0, 0) != 5 && R(MMU1, 0) != 5);
+			if (power_stays) return;
+			power_offs++;
+			domain_fresh(false);
+		} else if ((v & 1) && !(R(PMU, 0x2604) & 1)) monitor_called = false;
+		R(PMU, 0x2604) = v & 1;
+	}
 	if ((b == MMU0 || b == MMU1) && r == 0x10) { CHECK(R(MMU1, 0xC) == 0 || R(MMU0, 0xC) == R(MMU1, 0xC)); if (b == MMU1 || R(MMU1, 0) == 5) tlb_flush(); }
 	if ((b == MMU0 || b == MMU1) && r == 0x64) R(b, 0x60) &= ~v;
 	if (b == MFC && r == 0) { if (v == 1 && !F.runs) starts(); if (v == 0) F.runs = false; }
@@ -439,7 +458,8 @@ uint64_t
 host_monitor(uint64_t f, uint64_t a, uint64_t b, uint64_t c)
 {
 	did('S');
-	CHECK(f == 0x82000410 && a == 1 && b == 0x18820204 && c == 2 && (R(PMU, 0x2604) & 1));
+	CHECK(f == 0x82000410 && a <= 1 && b == 0x18820204 && c == 2 && (R(PMU, 0x2604) & 1));
+	if (a == 0) { CHECK(monitor_called); monitor_called = false; return monitor_says_off; }
 	monitor_called = true;
 	return monitor_says;
 }
@@ -513,8 +533,9 @@ phone(const char *name)                 /* a new boot of a new phone; the file o
 	memory_count = page_next = memory_refuse = 0;
 	memset(reg, 0, sizeof(reg)); memset(mapped, 0, sizeof(mapped)); memset(&F, 0, sizeof(F));
 	for (uint32_t i = 0; i < 4096; i++) { free(tlb2[i]); tlb2[i] = NULL; tlb[i] = 0; }
-	monitor_called = false; monitor_says = 0; mmu_refuses = -1;
-	for (uint32_t q = 0x300C; q <= 0x305C; q += 4) R(CMU, q) = 0x5004;       /* as the domain comes on: the clock not asked for */
+	monitor_called = power_stays = false; monitor_says = monitor_says_off = 0; mmu_refuses = -1; power_offs = 0;
+	domain_fresh(true);     /* the clocks not asked for */
+	R(TOP, 0x20A8) = R(TOP, 0x20AC) = 0x200000;
 	device = encoder = NULL; node_made = nodes_made = 0; talked = 0; talk[0] = 0; order[0] = 0; arg_mfc = arg_enc = -1; file_refuses = 0; allocations = 0;
 	snprintf(caller, sizeof(caller), "videocodecd");
 	fill_slot();
@@ -703,6 +724,65 @@ test_wrong(void)
 	CHECK(surfaces[s].holds == 1 && surfaces[t].holds == 1 && dopen() == ENXIO);    /* what the block had is kept from everyone */
 }
 
+/* round 171: the block without power when nobody has it */
+static void
+test_rest(void)
+{
+	struct hakios_mfc27_open o;
+	struct hakios_mfc27_decode d;
+
+	phone("video left out"); arg_mfc = 0; b2l_mfc_init();
+	CHECK(b2l_mfc_rest() == -1 && b2l_mfc_rest_would() == -1 && untouched());
+	for (int found_on = 0; found_on < 2; found_on++) {      /* a phone that never plays a film, as the boot chain leaves the domain */
+		phone("nobody ever"); b2l_mfc_init();
+		if (found_on) { R(PMU, 0x2600) = R(PMU, 0x2604) = 1; }
+		CHECK(b2l_mfc_rest_would() == 1 && untouched() && b2l_mfc_rest() == 0 && untouched() && b2l_mfc_rest() == 1 && b2l_mfc_rest() == 1);
+		CHECK(!(R(PMU, 0x2604) & 1) && !(R(PMU, 0x2600) & 1) && power_offs == 1 && memory_count == 0 && !F.runs && R(TOP, 0x20A8) == 0x200000 && R(TOP, 0x20AC) == 0x200000);
+		order[0] = 0;
+		CHECK(dopen() == 0 && !strcmp(order, "TSRD") && session(0, &o) == 0);   /* and then the first one comes: as always, and what the boot chain had set is there */
+		CHECK(R(CMU, 0x1804) == 3 && R(CMU, 0x800) == 0x70000000 && R(SYS, 0x104) == 0x1f && R(SYS, 0x108) == 0x11 && R(CMU, 0x3010) == (0x5004 | 2));
+		dclose();
+		CHECK(R(CMU, 0x3010) == 0x5004);
+	}
+	/* a film, a rest, a film: the same pictures, the tests not made again */
+	for (int again = 0; again < 3; again++) {
+		order[0] = 0;
+		CHECK(b2l_mfc_rest() == (again != 0) && dopen() == 0 && b2l_mfc_rest_would() == 0 && b2l_mfc_rest() == 0 && b2l_mfc_rest() == 0 && b2l_mfc_rest() == 0);
+		CHECK(!strcmp(order, again == 0 ? "" : again == 1 ? "TSRD" : "SR"));    /* the mark only around the first return */
+		CHECK(session(0, &o) == 0 && (R(PMU, 0x2604) & 1));
+		const uint32_t s = surface_make(192, 176, 144, o.rows, 0x34323076);
+		CHECK(decode(0, 0, s, &d) == 0 && d.shown && picture(s, 0));
+		CHECK(ctl(HAKIOS_MFC27_CLOSE, NULL) == 0);
+		dclose();
+		CHECK(b2l_mfc_rest() == 0 && F.runs && b2l_mfc_rest() == 1 && !F.runs && power_offs == 2u + (unsigned)again && live() == 3u + (unsigned)again);    /* the pictures are the client's */
+	}
+	CHECK(SAID("it runs again after a rest without power") && dopen() == 0);
+	dclose();
+	/* the monitor says no, or the power does not go: it stays on, nobody asks again, and video goes on */
+	for (int how = 0; how < 2; how++) {
+		phone(how ? "a power that stays" : "a monitor that says no"); b2l_mfc_init();
+		CHECK(dopen() == 0); dclose();
+		if (how) power_stays = true; else monitor_says_off = 7;
+		CHECK(b2l_mfc_rest() == 0 && b2l_mfc_rest() == -1 && b2l_mfc_rest() == -1 && b2l_mfc_rest_would() == -1 && SAID("DID NOT GO OFF") && (R(PMU, 0x2604) & 1));
+		CHECK(dopen() == 0 && session(0, &o) == 0 && F.runs);
+		const uint32_t s = surface_make(192, 176, 144, o.rows, 0x34323076);
+		CHECK(decode(0, 0, s, &d) == 0 && picture(s, 0));
+		dclose();
+		CHECK(b2l_mfc_rest() == -1 && b2l_mfc_rest() == -1 && F.runs);
+	}
+	/* it does not come back: software, and nothing of the domain is touched any more */
+	phone("a firmware that does not start twice"); b2l_mfc_init();
+	CHECK(dopen() == 0); dclose();
+	CHECK(b2l_mfc_rest() == 0 && b2l_mfc_rest() == 1);
+	F.silent = true;
+	CHECK(dopen() == ENXIO && SAID("IT DOES NOT COME BACK") && dopen() == ENXIO && b2l_mfc_rest() == -1 && file[0] == 'D');
+	phone("a monitor that opens only once"); b2l_mfc_init();
+	CHECK(dopen() == 0); dclose();
+	CHECK(b2l_mfc_rest() == 0 && b2l_mfc_rest() == 1);
+	monitor_says = 9;
+	CHECK(dopen() == ENXIO && dopen() == ENXIO);
+}
+
 static void
 test_mark(void)
 {
@@ -754,6 +834,7 @@ main(void)
 	test_off();
 	test_whole();
 	test_wrong();
+	test_rest();
 	test_mark();
 	test_encoder();
 	test_encoder_wrong();

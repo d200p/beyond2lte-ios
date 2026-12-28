@@ -97,6 +97,9 @@ static uint32_t slot_has;                       /* slots whose slot_frame is hel
 static uint64_t regions;                        /* bit i: that place in the block's addresses is a frame's */
 static uint32_t elsewhere, sessions_said, frames_total;
 static uint32_t users;                          /* clients that have the block: the decoder's one and the encoder's */
+/* round 171: the block has no power and its firmware is gone; how often it was found with nobody; it does not go off; it came back once */
+static bool offered, asleep, stays, woken;
+static uint32_t alone;
 
 /* ---- the mark on the disk ---- */
 
@@ -467,6 +470,31 @@ codec_test(uint32_t codec)
 static int
 block_ready(void)
 {
+	if (asleep && (block_state == BLOCK_FIRMWARE || block_state == BLOCK_READY)) {  /* what the tests said stays true */
+		const bool first = !woken;
+		uint64_t from = mach_absolute_time(), ns;
+
+		if (first && mark_write(B2L_MFC_MARK_TRYING) != 0) {
+			say("the mark %s cannot be kept: the block is not touched\n", B2L_MFC_MARK_PATH);
+			block_state = BLOCK_FAILED;
+			return ENXIO;
+		}
+		const struct b2l_mfc_block *block = b2l_mfc_start();
+
+		if (block != NULL) {
+			B = *block;
+		} else {
+			block_state = BLOCK_FAILED;
+		}
+		if (first) {
+			(void)mark_write(B2L_MFC_MARK_DONE);
+			woken = true;
+			absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
+			say("power: %s after a rest without power, in %llu us\n", block != NULL ? "it runs again" : "IT DOES NOT COME BACK",
+			    (unsigned long long)(ns / 1000));
+		}
+	}
+	asleep = false;
 	if (block_state == BLOCK_OFF || block_state == BLOCK_FIRMWARE) {
 		int e = mark_write(B2L_MFC_MARK_TRYING);
 
@@ -515,8 +543,9 @@ b2l_mfc_enter(void)
 	if (dead) {
 		return ENXIO;
 	}
+	alone = 0;
 	if (users == 0) {
-		b2l_mfc_clocks(true);           /* nothing before the block was ever on */
+		b2l_mfc_clocks(true);           /* nothing before the block was ever on, and nothing while it has no power */
 	}
 	if ((e = block_ready()) == 0) {         /* the first user switches the block on, starts its firmware and tests it */
 		users++;
@@ -532,6 +561,42 @@ b2l_mfc_leave(void)
 	if (--users == 0 && !dead) {
 		b2l_mfc_clocks(false);
 	}
+}
+
+int
+b2l_mfc_rest_would(void)
+{
+	return !offered || dead || stays || block_state == BLOCK_FAILED ? -1 : users == 0;
+}
+
+int
+b2l_mfc_rest(void)
+{
+	int result = 0;
+
+	if (!offered) {
+		return -1;
+	}
+	if (!lck_mtx_try_lock(&mfc_lock)) {
+		return 0;
+	}
+	if (dead || stays || block_state == BLOCK_FAILED) {
+		result = -1;
+	} else if (asleep) {
+		result = 1;
+	} else if (users != 0) {
+		alone = 0;
+	} else if (++alone >= 2) {
+		alone = 0;
+		asleep = b2l_mfc_stop();
+		stays = !asleep;
+		result = asleep ? 1 : -1;
+		if (stays && block_state != BLOCK_OFF) {
+			asleep = true;          /* its firmware is stopped all the same: the next client starts it */
+		}
+	}
+	lck_mtx_unlock(&mfc_lock);
+	return result;
 }
 
 /* ---- the device ---- */
@@ -882,6 +947,7 @@ b2l_mfc_decoder_init(void)
 		say("/dev/hakios-mfc could not be made: video stays in software\n");
 		return;
 	}
+	offered = true;
 	say("/dev/hakios-mfc is there%s; the block is switched on, started and tested when it is first opened\n", hevc_off ? " (H.264 only)" : "");
 	b2l_mfc_encoder_init();
 }

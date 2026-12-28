@@ -17,7 +17,8 @@
  * open: the power domain, the monitor's call, the clocks, the tables, the SysMMUs on and read back, the firmware
  * copied, the block's processor started, SYS_INIT, the firmware's date. A step that fails ends there: the processor
  * is stopped if it ran, the SysMMUs let nothing through any more, and video stays in iOS's software decoders until the
- * next boot. Once on the domain stays on; its clocks are asked for only while a client has the device.
+ * next boot. Its clocks are asked for only while a client has the device, and since round 171 it has no power a little
+ * after the last one went (b2l_mfc_stop(); b2l_mfc_rest=0: once on it stays on).
  *
  * Round 151: the same block encodes (b2l_mfc_enc.c, over the decoder's lock and this file's tables).
  *
@@ -72,7 +73,11 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 #define SYSMMU0_PA              0x18890000UL
 #define SYSMMU1_PA              0x188B0000UL
 #define SYSMMU_SIZE             0x9000UL
-#define MONITOR_DOMAIN          0x82000410u     /* the secure monitor's "a power domain came on (1)" call */
+#define SYSREG_MFC_PA           0x18810000UL
+#define SYSREG_SIZE             0x1000UL
+#define SYSREG_MFC_DRCG         0x0104u
+#define SYSREG_MFC_MEMCLK       0x0108u         /* bit 0 */
+#define MONITOR_DOMAIN          0x82000410u     /* the secure monitor's "a power domain came on (1), goes off (0)" call */
 #define MONITOR_MFC             0x18820204u
 #define MONITOR_GROUP           2u
 
@@ -103,6 +108,15 @@ volatile struct b2l_mfc_slot b2l_mfc_slot_image = { B2L_MFC_SLOT_MAGIC_INIT, 0, 
 static volatile uint8_t *regs, *pmu, *cmu_top, *cmu_mfc, *mmu[2];
 static uint32_t gate_found[CMU_MFC_QCH_COUNT];  /* the domain's clock gates as they came on */
 static bool gates_known;
+/* round 171: what the domain forgets without power beside its gates, as it was the first time it lost it */
+static const uint16_t kept_at[] = { 0x1804, CMU_MFC_USER_WFD, CMU_MFC_USER_MFC, 0x0800 };
+#define KEPT_CMU                (sizeof(kept_at) / sizeof(kept_at[0]))
+static uint32_t kept[KEPT_CMU + 2], top_found[2];
+static bool kept_known, top_known;
+static bool reachable;                          /* the domain has power, the monitor's word and its clocks */
+static uint32_t starts;                         /* how often the firmware was started; the first two are told in full */
+static volatile uint8_t *sysreg;
+#define told(...)               do { if (starts < 2) { say(__VA_ARGS__); } } while (0)
 static uint8_t *window;
 static uint32_t *tables;
 static void *window_memory, *tables_memory;
@@ -343,7 +357,7 @@ tables_make(void)
 void
 b2l_mfc_clocks(bool on)
 {
-	if (!gates_known) {
+	if (!reachable) {
 		return;
 	}
 	for (uint32_t i = 0; i < CMU_MFC_QCH_COUNT; i++) {
@@ -354,24 +368,28 @@ b2l_mfc_clocks(bool on)
 	}
 }
 
+/* The domain with power, open and with its clocks: after this its registers may be touched. */
 static bool
-block_on(void)
+domain_open(void)
 {
-	const struct b2l_sysmmu_port *const ports[2] = { b2l_mfc_mmu0_ports, b2l_mfc_mmu1_ports };
-	const uint32_t counts[2] = { sizeof(b2l_mfc_mmu0_ports) / sizeof(b2l_mfc_mmu0_ports[0]),
-		sizeof(b2l_mfc_mmu1_ports) / sizeof(b2l_mfc_mmu1_ports[0]) };
-	const uint64_t base = b2l_mfc_memory_pa(tables_memory, 0);
 	uint64_t answer;
 
-	pmu = (volatile uint8_t *)ml_io_map(PMU_PA, PMU_SIZE);
-	cmu_top = (volatile uint8_t *)ml_io_map(CMU_TOP_PA, CMU_SIZE);
+	if (pmu == NULL) {
+		pmu = (volatile uint8_t *)ml_io_map(PMU_PA, PMU_SIZE);
+		cmu_top = (volatile uint8_t *)ml_io_map(CMU_TOP_PA, CMU_SIZE);
+	}
 	if (pmu == NULL || cmu_top == NULL) {
 		say("power: the power and clock registers could not be mapped\n");
 		return false;
 	}
-	say("as found: the domain's config %#x, status %#x (bit 0: on); CMU_TOP: MFC mux %#x, divider %#x, gate %#x; WFD %#x, %#x, %#x\n",
-	    rd(pmu, PMU_MFC_CONFIG), rd(pmu, PMU_MFC_STATUS), rd(cmu_top, TOP_MUX_MFC), rd(cmu_top, TOP_DIV_MFC), rd(cmu_top, TOP_GATE_MFC),
-	    rd(cmu_top, TOP_MUX_WFD), rd(cmu_top, TOP_DIV_WFD), rd(cmu_top, TOP_GATE_WFD));
+	if (!top_known) {
+		top_found[0] = rd(cmu_top, TOP_GATE_MFC);
+		top_found[1] = rd(cmu_top, TOP_GATE_WFD);
+		top_known = true;
+		say("as found: the domain's config %#x, status %#x (bit 0: on); CMU_TOP: MFC mux %#x, divider %#x, gate %#x; WFD %#x, %#x, %#x\n",
+		    rd(pmu, PMU_MFC_CONFIG), rd(pmu, PMU_MFC_STATUS), rd(cmu_top, TOP_MUX_MFC), rd(cmu_top, TOP_DIV_MFC), top_found[0],
+		    rd(cmu_top, TOP_MUX_WFD), rd(cmu_top, TOP_DIV_WFD), top_found[1]);
+	}
 	if ((rd(pmu, PMU_MFC_STATUS) & 1) == 0) {
 		wr(pmu, PMU_MFC_CONFIG, rd(pmu, PMU_MFC_CONFIG) | 1);
 		if (!wait_bits(pmu, PMU_MFC_STATUS, 1, 1, 20000)) {
@@ -381,20 +399,26 @@ block_on(void)
 	}
 	/* before any register of the domain: without it the first access is an SError */
 	answer = monitor(MONITOR_DOMAIN, 1, MONITOR_MFC, MONITOR_GROUP);
-	say("power: the domain is on; the monitor's call answered %#llx\n", answer);
+	told("power: the domain is on; the monitor's call answered %#llx\n", answer);
 	if ((uint32_t)answer != 0) {
 		say("power: the monitor did not open the domain: nothing of the block is touched\n");
 		return false;
 	}
 	wr(cmu_top, TOP_GATE_MFC, rd(cmu_top, TOP_GATE_MFC) | TOP_GATE_MANUAL | TOP_GATE_ON);
 	wr(cmu_top, TOP_GATE_WFD, rd(cmu_top, TOP_GATE_WFD) | TOP_GATE_MANUAL | TOP_GATE_ON);
-	cmu_mfc = (volatile uint8_t *)ml_io_map(CMU_MFC_PA, CMU_SIZE);
-	regs = (volatile uint8_t *)ml_io_map(MFC_PA, MFC_SIZE);
-	mmu[0] = (volatile uint8_t *)ml_io_map(SYSMMU0_PA, SYSMMU_SIZE);
-	mmu[1] = (volatile uint8_t *)ml_io_map(SYSMMU1_PA, SYSMMU_SIZE);
-	if (cmu_mfc == NULL || regs == NULL || mmu[0] == NULL || mmu[1] == NULL) {
+	if (cmu_mfc == NULL) {
+		cmu_mfc = (volatile uint8_t *)ml_io_map(CMU_MFC_PA, CMU_SIZE);
+		sysreg = (volatile uint8_t *)ml_io_map(SYSREG_MFC_PA, SYSREG_SIZE);
+		regs = (volatile uint8_t *)ml_io_map(MFC_PA, MFC_SIZE);
+		mmu[0] = (volatile uint8_t *)ml_io_map(SYSMMU0_PA, SYSMMU_SIZE);
+		mmu[1] = (volatile uint8_t *)ml_io_map(SYSMMU1_PA, SYSMMU_SIZE);
+	}
+	if (cmu_mfc == NULL || sysreg == NULL || regs == NULL || mmu[0] == NULL || mmu[1] == NULL) {
 		say("power: the block's registers could not be mapped\n");
 		return false;
+	}
+	for (unsigned i = 0; kept_known && i < KEPT_CMU; i++) {
+		wr(cmu_mfc, kept_at[i], kept[i]);
 	}
 	wr(cmu_mfc, CMU_MFC_USER_MFC, rd(cmu_mfc, CMU_MFC_USER_MFC) | (1u << 4));
 	wr(cmu_mfc, CMU_MFC_USER_WFD, rd(cmu_mfc, CMU_MFC_USER_WFD) | (1u << 4));
@@ -402,14 +426,32 @@ block_on(void)
 		say("power: a clock's switch stays busy (%#x, %#x)\n", rd(cmu_mfc, CMU_MFC_USER_MFC), rd(cmu_mfc, CMU_MFC_USER_WFD));
 		return false;
 	}
-	for (uint32_t i = 0; i < CMU_MFC_QCH_COUNT; i++) {
+	for (uint32_t i = 0; !gates_known && i < CMU_MFC_QCH_COUNT; i++) {
 		gate_found[i] = rd(cmu_mfc, CMU_MFC_QCH_FIRST + 4 * i);
 	}
-	gates_known = true;
+	gates_known = reachable = true;
 	b2l_mfc_clocks(true);
 	delay(100);
-	say("power: clocks: MFC %#x, WFD %#x; the first gates %#x, %#x as found\n", rd(cmu_mfc, CMU_MFC_USER_MFC), rd(cmu_mfc, CMU_MFC_USER_WFD),
+	if (kept_known) {
+		wr(sysreg, SYSREG_MFC_DRCG, kept[KEPT_CMU]);
+		wr(sysreg, SYSREG_MFC_MEMCLK, (rd(sysreg, SYSREG_MFC_MEMCLK) & ~1u) | (kept[KEPT_CMU + 1] & 1u));
+	}
+	told("power: clocks: MFC %#x, WFD %#x; the first gates %#x, %#x as found\n", rd(cmu_mfc, CMU_MFC_USER_MFC), rd(cmu_mfc, CMU_MFC_USER_WFD),
 	    gate_found[0], gate_found[1]);
+	return true;
+}
+
+static bool
+block_on(void)
+{
+	const struct b2l_sysmmu_port *const ports[2] = { b2l_mfc_mmu0_ports, b2l_mfc_mmu1_ports };
+	const uint32_t counts[2] = { sizeof(b2l_mfc_mmu0_ports) / sizeof(b2l_mfc_mmu0_ports[0]),
+		sizeof(b2l_mfc_mmu1_ports) / sizeof(b2l_mfc_mmu1_ports[0]) };
+	const uint64_t base = b2l_mfc_memory_pa(tables_memory, 0);
+
+	if (!domain_open()) {
+		return false;
+	}
 	/* the SysMMUs before anything of the block runs, and read back: one that did not take it would let addresses through as they are */
 	for (unsigned i = 0; i < 2; i++) {
 		const uint32_t found = rd(mmu[i], B2L_SYSMMU_CTRL);
@@ -420,11 +462,57 @@ block_on(void)
 			    rd(mmu[i], B2L_SYSMMU_VERSION), rd(mmu[i], B2L_SYSMMU_CTRL), rd(mmu[i], B2L_SYSMMU_BASE));
 			return false;
 		}
-		say("power: SysMMU %u: version %#x, control %#x as found, now it translates (config %#x)\n", i, rd(mmu[i], B2L_SYSMMU_VERSION), found,
+		told("power: SysMMU %u: version %#x, control %#x as found, now it translates (config %#x)\n", i, rd(mmu[i], B2L_SYSMMU_VERSION), found,
 		    rd(mmu[i], B2L_SYSMMU_CFG));
 	}
 	translating = true;
 	return true;
+}
+
+/*
+ * Round 171: and off. The boot chain leaves the domain with power, so it had it from the start to the end whether a film was ever
+ * played or not; Samsung's kernel takes it away at the last client's end. Nobody has the block and its sessions are closed: its
+ * processor stops, the SysMMUs let nothing through, what the domain forgets is kept (the list is Samsung's), the monitor is told and
+ * the power goes. False: it has its power still, and is not asked again. The next b2l_mfc_start() begins from nothing.
+ */
+bool
+b2l_mfc_stop(void)
+{
+	uint32_t answer;
+
+	if (!reachable && (!domain_open() || !reachable)) {
+		return false;
+	}
+	b2l_mfc_clocks(true);
+	if (translating) {
+		wr(regs, RISC_ON, 0);
+		delay(100);
+		b2l_mfc_shut();
+		translating = false;
+	}
+	if (!kept_known) {
+		for (unsigned i = 0; i < KEPT_CMU; i++) {
+			kept[i] = rd(cmu_mfc, kept_at[i]);
+		}
+		kept[KEPT_CMU] = rd(sysreg, SYSREG_MFC_DRCG);
+		kept[KEPT_CMU + 1] = rd(sysreg, SYSREG_MFC_MEMCLK);
+		kept_known = true;
+	}
+	b2l_mfc_clocks(false);
+	reachable = false;
+	answer = (uint32_t)monitor(MONITOR_DOMAIN, 0, MONITOR_MFC, MONITOR_GROUP);
+	if (answer == 0) {
+		wr(pmu, PMU_MFC_CONFIG, rd(pmu, PMU_MFC_CONFIG) & ~1u);
+		if (wait_bits(pmu, PMU_MFC_STATUS, 1, 0, 20000)) {
+			wr(cmu_top, TOP_GATE_MFC, top_found[0]);
+			wr(cmu_top, TOP_GATE_WFD, top_found[1]);
+			return true;
+		}
+		wr(pmu, PMU_MFC_CONFIG, rd(pmu, PMU_MFC_CONFIG) | 1);
+	}
+	say("power: THE DOMAIN DID NOT GO OFF (the monitor said %#x, status %#x): it keeps its power until the next boot\n", answer,
+	    rd(pmu, PMU_MFC_STATUS));
+	return false;
 }
 
 /* ---- the firmware ---- */
@@ -506,7 +594,8 @@ firmware_start(uint32_t size)
 	if (!mfc_fw_layout(B2L_MFC_WINDOW_AT, B2L_MFC_WINDOW_BYTES, &layout)) {
 		return false;
 	}
-	b2l_mfc_out(window, B2L_MFC_WINDOW_BYTES);      /* the firmware, and every zero around it */
+	/* the firmware, and every zero around it; the second time what a session has of its own is no news to it */
+	b2l_mfc_out(window, starts++ == 0 ? B2L_MFC_WINDOW_BYTES : MFC_FW_ROOM + MFC_FW_DEV_CONTEXT);
 	wr(regs, RISC2HOST_CMD, 0);
 	wr(regs, HOST2RISC_CMD, 0);
 	for (uint32_t i = 0; i < 1024; i++) {
@@ -535,7 +624,7 @@ firmware_start(uint32_t size)
 		return firmware_ended(MFC_START_NO_INIT);
 	}
 	v = mfc_fw_version(rd(regs, FW_VERSION));
-	say("firmware: it runs: %u bytes, its date %02u-%02u-%02u%s, the block's version %#x%s\n", size, v.year, v.month, v.day,
+	told("firmware: it runs: %u bytes, its date %02u-%02u-%02u%s, the block's version %#x%s\n", size, v.year, v.month, v.day,
 	    v.plausible ? "" : " (NO DATE)", rd(regs, MFC_VERSION), (rd(regs, MFC_VERSION) & 0xFFFF) == VERSION_9820 ? "" : " (not this phone's 0x1300)");
 	block.regs = regs;
 	block.window = window;
@@ -552,7 +641,10 @@ b2l_mfc_start(void)
 	uint32_t size;
 
 	/* the memory and the file first: nothing of the hardware is touched for a phone without either */
-	if (!tables_make() || (size = firmware_read(window)) == 0) {
+	if (starts != 0) {
+		bzero(window, MFC_FW_ROOM + MFC_FW_DEV_CONTEXT);
+	}
+	if ((tables == NULL && !tables_make()) || (size = firmware_read(window)) == 0) {
 		if (tables_memory != NULL) {
 			b2l_mfc_memory_free(tables_memory);
 		}

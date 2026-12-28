@@ -844,6 +844,43 @@ blocksDelay(void *ctx __unused, uint32_t us)
 	IODelay(us);
 }
 
+/*
+ * Round 171: the video block has a user, now and then, and keeps its power only while it has it (bsd/dev/b2l_mfc.c). The first time
+ * is tried like the others, with a mark of its own; from then on poll() looks every twenty seconds. Boot-arg b2l_mfc_rest=0: never.
+ */
+extern "C" int b2l_mfc_rest(void);
+extern "C" int b2l_mfc_rest_would(void);
+#define B2L_VIDEO_MARK_PATH     "/usr/local/lib/.b2l-video-off"
+static volatile bool gB2LVideoRests;
+
+static void
+videoRestTry()
+{
+	int wanted = 1, r;
+
+	PE_parse_boot_argn("b2l_mfc_rest", &wanted, sizeof(wanted));
+	if (!wanted) {
+		return;
+	}
+	while ((r = b2l_mfc_rest_would()) == 0) {
+		IOSleep(20000);
+	}
+	if (r < 0) {
+		return;                 /* no video block here, or one that is not understood */
+	}
+	if (!b2l_try_begin(B2L_VIDEO_MARK_PATH)) {
+		b2l_diag_record("B2L BLOCKS: mfc keeps its power: TWO TRIES NEVER ENDED (%s); another build tries again\n", B2L_VIDEO_MARK_PATH);
+		return;
+	}
+	(void)b2l_mfc_rest();
+	r = b2l_mfc_rest();             /* the second look in a row is the one that counts */
+	b2l_diag_record("B2L BLOCKS: mfc, the video's, %s\n", r == 1 ? "has no power until somebody wants it" : r == 0 ? "was wanted just now" :
+	    "KEEPS ITS POWER");
+	IOSleep(B2L_BLOCKS_TRIAL_MS);
+	b2l_try_end(B2L_VIDEO_MARK_PATH);
+	gB2LVideoRests = r >= 0;
+}
+
 static void
 blocksOffMain(void *pmu, wait_result_t result __unused)
 {
@@ -867,6 +904,7 @@ blocksOffMain(void *pmu, wait_result_t result __unused)
 		b2l_try_end(B2L_BLOCKS_MARK_PATH);
 		b2l_domains_names(~b2l_domains_read((const volatile uint8_t *)pmu), names, sizeof(names));
 		b2l_diag_record("B2L BLOCKS: a minute later without power:%s\n", names);
+		videoRestTry();
 	}
 	thread_terminate(current_thread());
 }
@@ -1222,6 +1260,9 @@ B2LBattery::sample()
 		}
 		if (pmu == NULL) {
 			pmu = (volatile uint8_t *)ml_io_map(B2L_SOC_PMU_PA, B2L_DOMAINS_BYTES);
+		}
+		if (gB2LVideoRests && b2l_mfc_rest() < 0) {
+			gB2LVideoRests = false;
 		}
 		if (pmu != NULL && !blocksAsked && uptimeUS() >= B2L_BLOCKS_AFTER_US) {
 			thread_t thread;
