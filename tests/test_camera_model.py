@@ -161,7 +161,7 @@ static void exposure(void)
 		for (unsigned i = 0; i < 12; i++) for (unsigned j = 0; j < 12; j++) for (unsigned k = 0; k < 12; k++) {
 			const struct b2l_cam_exposure e = b2l_cam_exposure_fit(s, 0x200, some[i], some[j], some[k]);
 			assert(e.gain >= 0x20 && e.gain <= 0x200 && e.frame >= s->frame_lines && e.frame <= b2l_cam_frame_most(s) && e.lines >= s->lines_least && e.lines + s->margin <= e.frame);
-			assert(some[i] < s->lines_least || (uint64_t)some[i] + s->margin > b2l_cam_frame_most(s) || e.lines == some[i]);
+			assert(some[i] < s->lines_least || (uint64_t)some[i] + s->margin > b2l_cam_frame_most(s) || e.lines == some[i] - (s->lines_step ? some[i] % s->lines_step : 0));
 		}
 		/* the reader gives a camera up after a second: two of the longest frames are less than that, and it is longer than the usual one */
 		assert((uint64_t)b2l_cam_frame_most(s) * s->line_ns <= 400000000 && b2l_cam_frame_most(s) <= 0xffff && b2l_cam_frame_most(s) > 2 * s->frame_lines);

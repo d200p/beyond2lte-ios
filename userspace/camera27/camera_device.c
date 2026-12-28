@@ -2161,6 +2161,7 @@ worker(void *context)
 	w->given_before = s->out[0].delivered;
 	stage_begin(&stage, pictures_of, w, scion_boot_arg_number("cam_stage", 1) != 0);
 	isp_init(&isp);
+	isp.beat_ns = 1000.0 * scion_boot_arg_number("cam_beat", 10000);        /* 8333 where the mains have 60 Hz; 0: not minded */
 	s->ae_locked = s->af_locked = false;            /* (what a camera left was locked for is not in front of this one) */
 	ask_sensor(device, want);
 	while (s->running && failures < 5) {

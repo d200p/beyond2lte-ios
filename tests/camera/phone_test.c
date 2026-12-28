@@ -187,6 +187,7 @@ static void sensor_written(struct sensor *x, uint16_t reg, uint16_t value, unsig
 	if (x->burst) { x->told = (x->told ^ x->burst) * 16777619u; x->burst = 0; }
 	if (reg == 0x0104 && value == 1 && !x->held) { x->held = true; x->told_first = x->told; }
 	x->told = (x->told ^ (uint32_t)(reg << 4 | bytes)) * 16777619u; x->told = (x->told ^ value) * 16777619u;
+	if (reg == 0x034c && x == &sensors[B2L_CAM_TELE]) { static const uint8_t window[8] = { 0, 100, 0, 60, 0x10, 0x23, 0x0c, 0x0b }; memcpy(x->reg + 0x344, window, 8); }   /* (its table has them) */
 	if (reg == 0x034c) { const ptrdiff_t i = x - sensors; CHECK(!x->streams, "a mode told to camera %d while it streams", (int)i); x->s = value == whole_of[i].width ? &whole_of[i] : &b2l_cam_sensors[i]; }
 	if (reg == 0x0100) {
 		const bool on = x->reg[0x0100] == 1 && !(SCENE("all-fails") && x->s->width == whole_of[x - sensors].width);
@@ -200,6 +201,15 @@ static void sensor_written(struct sensor *x, uint16_t reg, uint16_t value, unsig
 		x->next.lines = (uint32_t)(x->reg[0x202] << 8 | x->reg[0x203]);
 		x->next.gain = (uint32_t)(x->reg[0x204] << 8 | x->reg[0x205]);
 	}
+}
+static const int shade_n[B2L_CAM_SHADES] = { 0, 0, 0, 1, 2 };   /* which module's memory each is in */
+static unsigned shade_reads; static bool shades_from;           /* no lens's shade is read while a picture is waited for */
+static uint8_t shade_byte(uint32_t at) { return (uint8_t)(at * 2654435761u >> 24); }
+static uint32_t shade_sum(unsigned k)
+{
+	static uint32_t sums[B2L_CAM_SHADES]; static uint8_t t[0x3300];
+	if (!sums[k]) { for (uint32_t i = 0; i < b2l_cam_shades[k].bytes; i++) t[i] = shade_byte(b2l_cam_shades[k].from + i); sums[k] = b2l_cam_sum(t, b2l_cam_shades[k].bytes); }
+	return sums[k];
 }
 static uint8_t device_reads(struct bus *b)
 {
@@ -215,6 +225,14 @@ static uint8_t device_reads(struct bus *b)
 		static const uint32_t written[2][4] = { { 194, 229, 0xffffffff, 391 }, { 280, 343, 0xffffffff, 0xffffffff } };
 		static const struct { uint32_t from; int n; uint16_t level[4]; } white[4] = { { 0x7474, 0, { 380, 794, 796, 457 } }, { 0x1a4c, 2, { 375, 776, 771, 468 } }, { 0x2224, 1, { 378, 778, 777, 375 } }, { 0xae84, 0, { 356, 773, 777, 382 } } };
 		const uint32_t at = (uint32_t)(b->first[0] << 8 | b->first[1]) + rom_reads++;
+		/* round 171: the module its tables were made with, the telephoto's middle, the lenses' shades with their sums */
+		static const struct { uint32_t from; int n; uint16_t level[4]; } master[4] = { { 0x7450, 0, { 390, 800, 800, 470 } }, { 0x1a40, 2, { 375, 776, 771, 468 } }, { 0x2200, 1, { 378, 778, 777, 375 } }, { 0xae60, 0, { 400, 800, 800, 400 } } };
+		for (unsigned k = 0; k < 4; k++) if (at - master[k].from < 8 && master[k].n == d->n) return SCENE("bad-rom") ? 0xff : (uint8_t)(master[k].level[(at - master[k].from) / 2] >> (8 * (at - master[k].from & 1)));
+		if (d->n == 0 && at - 0xb696u < 2) return SCENE("bad-rom") ? 0xff : SCENE("tele") ? (at & 1 ? 9 : 7) : 0;
+		for (unsigned k = 0; k < B2L_CAM_SHADES; k++) if (shade_n[k] == d->n && (at - b2l_cam_shades[k].from < b2l_cam_shades[k].bytes || at - b2l_cam_shades[k].sum_at < 4u) && shades_from) {
+			if (at - b2l_cam_shades[k].from < b2l_cam_shades[k].bytes) { shade_reads++; return shade_byte(at); }
+			return (uint8_t)((shade_sum(k) ^ (SCENE("bad-rom") ? 1 : 0)) >> (8 * (at - b2l_cam_shades[k].sum_at)));
+		}
 		for (unsigned k = 0; k < 4; k++) if (at - white[k].from < 8 && white[k].n == d->n) {
 			CHECK(++white_bytes[k] <= (SCENE("bad-rom") ? 24 : 8), "the module's white read again");
 			return SCENE("bad-rom") ? 0xff : (uint8_t)(white[k].level[(at - white[k].from) / 2] >> (8 * (at - white[k].from & 1)));
@@ -613,6 +631,8 @@ static void host_reg_put(uint64_t at, uint32_t v)
 }
 
 /* ---- frames ---- */
+static unsigned frames_harmed, harmed_frame;
+#define DMA_ERROR_BIT (1u << 12)
 static uint32_t frame_lines_of[4096], frame_gain_of[4096], frame_len_of[4096]; static uint64_t frame_end_of[4096]; static uint32_t last_whole; static bool lost;
 static void frame_edges(void)
 {
@@ -647,6 +667,9 @@ static void frame_edges(void)
 						m->page[at / 4096].frame = n; m->page[at / 4096].offset = page;
 					}
 					frame_lines_of[n % 4096] = x->reading.lines; frame_gain_of[n % 4096] = x->reading.gain; frame_len_of[n % 4096] = x->reading.frame; frame_end_of[n % 4096] = end[i]; last_whole = n;
+					if (SCENE("harmed") && n % 10 == 0) { hw_links[l][0x14 / 4] |= 1u << 8; frames_harmed++; harmed_frame = n; }
+					if (SCENE("harmed-dma") && n % 10 == 0) { dma[0x408 / 4] |= DMA_ERROR_BIT; frames_harmed++; harmed_frame = n; }
+					if (SCENE("harmed-all")) { hw_links[l][0x14 / 4] |= 1u; frames_harmed++; }
 					dma[0x408 / 4] |= 1u << 8;
 				}
 				x->began += period(x, x->exposing.frame); end[i] = 0;
@@ -679,11 +702,18 @@ static void arg(const char *name, uint32_t value) { args[nargs] = name; arg_valu
 char version[] = "Darwin Kernel Version made up";
 static void b2l_sha256(const void *p, size_t n, uint8_t out[32]) { uint32_t h = 2166136261u; for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)p)[i]) * 16777619u; for (int i = 0; i < 32; i++) out[i] = (uint8_t)(h >> (i % 4 * 8)); }
 struct k_vnode { int x; }; static struct k_vnode file_vnode, app_vnode;
+static unsigned lens_kept[B2L_CAM_SHADES], lens_writes;
 static char files[10][B2L_MFC_MARK_BYTES], history[64]; static unsigned nhistory, open_file; static bool file_there[10];
 vfs_context_t vfs_context_kernel(void) { return &file_vnode; }
 int vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx)
 {
-	(void)cmode; (void)ctx; CHECK(flags == VNODE_LOOKUP_NOFOLLOW && !strncmp(path, "/usr/local/lib/.b2l-camera-", 27) && path[27] >= '1' && path[27] <= '9' && path[27] != '5' && !path[28] && !open_file, "the file %s", path);
+	(void)cmode; (void)ctx;
+	if (!strncmp(path, "/usr/local/lib/.b2l-lens-", 25)) {
+		CHECK(path[25] >= '0' && path[25] < '0' + (int)B2L_CAM_SHADES && !path[26] && !open_file, "the file %s", path);
+		open_file = 20u + (unsigned)(path[25] - '0'); if (!lens_kept[open_file - 20] && !(fmode & O_CREAT)) { open_file = 0; shades_from = true; return 2; }
+		*vpp = &file_vnode; return 0;
+	}
+	CHECK(flags == VNODE_LOOKUP_NOFOLLOW && !strncmp(path, "/usr/local/lib/.b2l-camera-", 27) && path[27] >= '1' && path[27] <= '9' && path[27] != '5' && !path[28] && !open_file, "the file %s", path);
 	open_file = (unsigned)(path[27] - '0');
 	if (!file_there[open_file] && !(fmode & O_CREAT)) { open_file = 0; return 2; }
 	file_there[open_file] = true; *vpp = &file_vnode; return 0;
@@ -692,6 +722,10 @@ int vnode_close(vnode_t vp, int flags, vfs_context_t ctx) { (void)vp; (void)flag
 int vnode_isreg(vnode_t vp) { (void)vp; return 1; }
 int vn_rdwr(enum uio_rw rw, vnode_t vp, caddr_t base, int len, long long offset, int seg, int ioflg, kauth_cred_t cred, int *resid, struct proc *p)
 {
+	if (open_file >= 20) {
+		const unsigned k = open_file - 20; CHECK(rw == UIO_WRITE && offset == 0 && len == b2l_cam_shades[k].bytes && b2l_cam_sum((const uint8_t *)base, (uint32_t)len) == shade_sum(k), "a lens's shade of %d bytes", len);
+		lens_kept[k]++; lens_writes++; *resid = 0; return 0;
+	}
 	(void)vp; (void)seg; (void)ioflg; (void)cred; (void)p; CHECK(offset == 0 && len == (int)B2L_MFC_MARK_BYTES && open_file, "the mark's bytes"); *resid = 0;
 	if (rw == UIO_WRITE) { memcpy(files[open_file], base, (size_t)len); if (nhistory < 60) { history[nhistory++] = (char)('0' + open_file); history[nhistory++] = base[0]; } } else memcpy(base, files[open_file], (size_t)len);
 	return 0;
@@ -735,6 +769,7 @@ static void fill_slot(void)
 			else { h = told(h, 0x034c, s->width, 2); h = told(h, 0x034e, s->height, 2); h = told(h, 0x0340, i == B2L_CAM_ULTRA ? s->frame_lines / 2 : s->frame_lines, 2); h = told(h, 0x0114, 3, 1); if (i == B2L_CAM_WIDE) h = told(h, 0x021e, 0, 2); }
 		}
 		for (unsigned j = 0; j < B2L_CAM_WRITES_MOST && s->after_mode[j].reg; j++) h = told(h, s->after_mode[j].reg, s->after_mode[j].value, s->after_mode[j].bytes);
+		if (i == B2L_CAM_TELE && SCENE("tele")) { h = told(h, 0x0344, 164, 2); h = told(h, 0x0346, 108, 2); h = told(h, 0x0348, 0x1023 + 64, 2); h = told(h, 0x034a, 0x0c0b + 48, 2); }
 		expect_told[i] = h;
 		h = 2166136261u;
 		for (unsigned kind = i == B2L_CAM_WIDE ? 0 : 1; kind < 2; kind++) for (uint32_t j = 0; j < 40; j++) { const uint32_t w = (j * 2654435761u) >> 16; h = (h ^ (w >> 8)) * 16777619u; h = (h ^ (w & 255)) * 16777619u; }
@@ -872,7 +907,7 @@ int main(int argc, char **argv)
 	if (SCENE("tried-once") || SCENE("tried-twice")) {
 		uint8_t d[32]; b2l_sha256(version, strlen(version), d); b2l_mfc_mark_make(files[1], SCENE("tried-once") ? 'S' : 'T', d); file_there[1] = true;
 	}
-	if (SCENE("other-kernel")) { const uint8_t d[32] = { 1, 2, 3 }; b2l_mfc_mark_make(files[1], 'T', d); file_there[1] = true; }
+	if (SCENE("other-kernel")) { lens_kept[0] = lens_kept[1] = 1; const uint8_t d[32] = { 1, 2, 3 }; b2l_mfc_mark_make(files[1], 'T', d); file_there[1] = true; }
 	/* a restart while the wide camera ran, and the front one at that: what is on is to be off in the end */
 	if (SCENE("left-on") || SCENE("left-on-idle") || SCENE("rail-late")) {
 		for (unsigned i = 0; i < B2L_CAM_RAILS; i++) if (!b2l_cam_rails[i].chip || i == B2L_CAM_RAIL_WIDE_LENS || i == B2L_CAM_RAIL_FRONT_IO) (b2l_cam_rails[i].chip ? pb02 : pb03)[b2l_cam_rails[i].reg] = b2l_cam_rails[i].value;
@@ -934,8 +969,9 @@ int main(int argc, char **argv)
 		CHECK(b2l_camera_command(1, 60000, 9999, 0) == 0, "a long exposure");
 		for (unsigned i = 0; i < 6; i++) whole_frame(B2L_CAM_WIDE, B2L_CAM_WIDE);
 		CHECK(head.exposure_lines == 60000 && head.gain == 512 && head.frame_lines == 60048, "a long exposure: %u, %u, %u", head.exposure_lines, head.gain, head.frame_lines);
-		CHECK(b2l_camera_command(1, 8000, 100, 0) == 0, "back");
+		CHECK(b2l_camera_command(1, 8001, 100, 0) == 0, "back (two lines at a time)");
 		for (unsigned i = 0; i < 6; i++) whole_frame(B2L_CAM_WIDE, B2L_CAM_WIDE);
+		CHECK(head.exposure_lines == 8000, "%u lines of a sensor that counts them by two", head.exposure_lines);
 		if (!SCENE("no-lens")) {
 			CHECK(b2l_camera_command(4, 288, 0, 0) == 0 && b2l_camera_command(4, 5000, 0, 0) == EINVAL, "the lens"); whole_frame(1, 1);
 			/* round 170: a frame says where the lens stood for it: this one's was exposed while it went, and soon there is one that saw it stand */
@@ -987,6 +1023,14 @@ int main(int argc, char **argv)
 		frame_seen = 0; whole_frame(1, 1);
 		idle(9000); as_before("nobody reads"); CHECK(said("nobody reads it") && nhistory == 8, "it stays on with nobody there");
 		CHECK(look(128) == 0, "it does not come back"); b2l_camera_close(); as_before("closed again");
+		CHECK(lens_writes == (SCENE("no-rom") || SCENE("bad-rom") || SCENE("other-kernel") ? 0u : 2u) && (!SCENE("other-kernel") || shade_reads == 0) && (lens_writes == 0 || (lens_kept[0] == 1 && lens_kept[1] == 1 && shade_reads == 2 * 0x19fc)), "the lens's shade kept %u times, %u bytes read", lens_writes, shade_reads);
+		CHECK(SCENE("no-rom") || SCENE("bad-rom") || said("and the module its maker went by: red 1996, blue 2406\n"), "the module gone by");
+	} else if (SCENE("harmed") || SCENE("harmed-dma") || SCENE("harmed-all")) {
+		/* round 171: a frame that lost something on its way is not given; but no lens goes dark for it */
+		CHECK(look(128) == 0, "a frame"); frame_seen = 0;
+		for (unsigned i = 0; i < 40; i++) { whole_frame(1, 1); CHECK(SCENE("harmed-all") || frame_seen % 10 != 0, "frame %u is not whole and was given", frame_seen); }
+		CHECK(SCENE("harmed-all") ? cam.bad >= 100 && frame_seen >= 150 : cam.bad >= 3 && cam.bad <= 5 && frame_seen <= 48, "%u not given, frame %u", cam.bad, frame_seen);
+		b2l_camera_close(); as_before("closed"); CHECK(said("not given for them"), "not said");
 	} else if (SCENE("front") || SCENE("tele") || SCENE("ultra")) {
 		const uint32_t which = SCENE("front") ? B2L_CAM_FRONT : SCENE("tele") ? B2L_CAM_TELE : B2L_CAM_ULTRA, as = SCENE("ultra") ? B2L_CAM_WIDE : which;
 		CHECK(b2l_camera_command(3, as, 0, 0) == 0 && behind_the_domain == 0, "the sensor's choice");
@@ -1002,6 +1046,7 @@ int main(int argc, char **argv)
 		CHECK((head.focus != 0xffffffffu) == !SCENE("ultra"), "its lens");
 		{ static const uint32_t white[3][3] = { { 375, 776 + 771, 468 }, { 356, 773 + 777, 382 }, { 378, 778 + 777, 375 } }; const uint32_t *w = white[SCENE("front") ? 0 : SCENE("tele") ? 1 : 2];
 		  CHECK(head.module_red == w[0] * 8192 / w[1] && head.module_blue == w[2] * 8192 / w[1], "its module's white %u, %u", head.module_red, head.module_blue); }
+		if (SCENE("tele")) CHECK(said("its middle, as its maker measured it (7 9): moved by 64, 48\n") && sensors[which].reg[0x345] == 164, "its window");
 		if (SCENE("tele")) CHECK(head.focus == 510 && head.focus_far == 560 && head.focus_near == 812, "its lens at %u, %u to %u", head.focus, head.focus_far, head.focus_near);
 		CHECK(!SCENE("ultra") || (head.lenses == 0x1e), "the lenses %x", head.lenses);
 		b2l_camera_close(); as_before("closed");
@@ -1122,7 +1167,7 @@ int main(int argc, char **argv)
 				CHECK(now - from < 330 * NSEC_PER_MSEC, "camera %u, time %u: %llu ms until the first", s, round, (unsigned long long)((now - from) / 1000000));
 				CHECK(head.width == w->width && head.height == w->height && head.sensor == s && head.whole == 2 && head.focus_far == (one->lens_rom ? head.focus_far : 0), "camera %u gives %ux%u", s, head.width, head.height);
 				all = true; frame_seen = 0; said_late = 0; last_whole = 0; for (unsigned i = 0; i < 4; i++) whole_frame(s, s);
-				CHECK(head.gain == 64 && head.exposure_lines * (uint64_t)w->line_ns + w->line_ns > lines * (uint64_t)one->line_ns && head.exposure_lines * (uint64_t)w->line_ns < lines * (uint64_t)one->line_ns + w->line_ns, "%u lines for %u of the other mode's", head.exposure_lines, lines);
+				CHECK(head.gain == 64 && head.exposure_lines * (uint64_t)w->line_ns + (s == 1 ? 4 : 1) * w->line_ns > lines * (uint64_t)one->line_ns && (s != 1 || head.exposure_lines % 4 == 0) && head.exposure_lines * (uint64_t)w->line_ns < lines * (uint64_t)one->line_ns + w->line_ns, "%u lines for %u of the other mode's", head.exposure_lines, lines);
 				CHECK(sensors[s].reg[0x3012] == (s == 1 ? 2 : sensors[s].reg[0x3012]), "its lines are not read twice");
 				CHECK(b2l_camera_command(1, head.exposure_lines / 4, 32, 0) == 0, "a darker one"); for (unsigned i = 0; i < 4; i++) whole_frame(s, s); CHECK(head.gain == 32, "it does not come");
 				CHECK(b2l_camera_command(3, s, ~0u, 0) == 0 && look(128) == 0 && head.width == one->width && head.whole == 1 && head.exposure_lines == lines && head.gain == 64 && head.frame_lines == long_one, "back: %u lines of %u, gain %u", head.exposure_lines, head.frame_lines, head.gain);

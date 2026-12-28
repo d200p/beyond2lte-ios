@@ -150,6 +150,7 @@ struct isp {
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
 	uint32_t        unseen;         /* frames since then that did not have it */
+	double          beat_ns;                /* a lamp on the mains: 10 ms at 50 Hz, 8.33 at 60; 0: not minded */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
 	/* what the camera app wants of AE */
 	float           bias;           /* the pictures so many times as bright as AE would have them (0: as 1) */

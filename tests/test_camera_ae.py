@@ -11,6 +11,7 @@ from test_camera_isp import FAKES
 ROOT = Path(__file__).resolve().parents[1]
 TEST = r"""
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -122,6 +123,22 @@ int main(void) {
 	  assert(p.iris == 15 && p.moves == 4);
 	  /* locked, or with one aperture, or none known: left alone */
 	  begin(&p, outdoors); p.iris = 15; p.isp.ae_locked = true; iris(&p, 200); assert(p.moves == 0); p.isp.ae_locked = false; p.iris = 0; iris(&p, 200); assert(p.moves == 0); }
+
+	/* round 171: under a lamp of 50 Hz whole beats of it (434.8 lines here), the picture as bright as ever, no going to and fro */
+	{ const double beat = 10e6 / 23000; double last = 0; unsigned kinds = 0;
+	  for (double light = 2; light > 0.012; light *= 0.985) {
+		const struct room r = { light, light, light, 0, 0 };
+		if (last == 0) begin(&p, r); else p.room = r;
+		frames(&p, 60); assert(p.isp.ae_stable && (p.isp.ae_at_limit || near(p.mean, target, 0.07)));
+		const double lines = p.lines[0], beats = lines / beat, whole = (int)(beats + 0.5), off = beats > whole ? beats - whole : whole - beats;
+		assert(lines < beat - 2 || off * beat < 2.5); assert((p.lines[0] & 1) == 0 && lines <= 3 * beat); assert(lines >= last - 2 || lines >= beat);
+		kinds |= lines < beat - 2 ? 1u : 1u << (int)whole; last = lines; told = p.told; frames(&p, 30); assert(p.told == told);
+	  }
+	  assert(kinds == (1u | 2u | 4u | 8u));
+	  /* and lighter again; at every light in between it settles */
+	  for (double light = 0.012; light < 2; light *= 1.02) { const struct room r = { light, light, light, 0, 0 }; p.room = r; frames(&p, 60); told = p.told; frames(&p, 30); assert(p.told == told && p.isp.ae_stable); }
+	  /* not minded: any number of lines, as before */
+	  begin(&p, plain); p.isp.beat_ns = 0; p.room.wall = p.room.lamp = p.room.corner = 0.27; frames(&p, 60); const double b = p.lines[0] / beat, o = b - (int)b; assert(o * beat > 10 && o * beat < beat - 10); }
 
 	/* a command that is lost is not waited for without an end */
 	begin(&p, plain); p.lost = true; p.isp.bias = 2; frames(&p, 6); assert(p.told); p.lost = false; frames(&p, 60); assert(near(p.mean, 2 * target, 0.07));

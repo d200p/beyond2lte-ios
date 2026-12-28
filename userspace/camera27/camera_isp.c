@@ -27,6 +27,7 @@ isp_init(struct isp *isp)
 	memset(isp, 0, sizeof(*isp));
 	isp->wb[0] = isp->wb[1] = isp->wb[2] = 1;
 	isp->digital = 1;
+	isp->beat_ns = 10e6;            /* (cam_beat, in microseconds) */
 	isp->zoom = 1;
 	for (int i = 0; i < 3; i++) {
 		isp->ccm[i][i] = 1;
@@ -536,16 +537,31 @@ static bool
 ae_set(struct isp *isp, const struct hakios_camera_frame *f, double want, struct hakios_camera_command *c)
 {
 	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : f->frame_lines_min;  /* 30 fps kept: the dark costs gain, not smoothness (owner, 0529: 15 fps felt slow) */
+	/*
+	 * S10 port, round 171: a lamp on the mains beats a hundred times a second. A picture exposed for whole beats has as much of it as the
+	 * next one; one of 33 ms had 3.3, and the viewfinder pulsed and had bands. From one beat on, then, only whole ones, the rest by gain;
+	 * under a beat nothing helps. From one number of beats to the next with a tenth to spare, or a light in between would go to and fro.
+	 */
+	const double beat = f->line_ns ? isp->beat_ns / f->line_ns : 0;
+	const uint32_t slow = beat > 0 && fast >= beat ? (uint32_t)((uint32_t)(fast / beat) * beat) & ~1u : fast;
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
 	bool same;
 
-	if (want <= fast) {
+	if (beat > 0 && want >= beat && want < slow) {
+		uint32_t beats = (uint32_t)(want / beat);
+		const uint32_t had = (uint32_t)(f->exposure_lines / beat + 0.5);
+
+		beats = beats > 1 && had == beats - 1 && want < beats * beat * 1.1 ? had : beats;
+		lines = (uint32_t)(beats * beat) & ~1u;
+		gain = (uint32_t)(want / lines * f->gain_unity);
+	} else if (want <= slow) {
 		lines = want < 4 ? 4 : (uint32_t)want;
+		lines = lines < 16 ? lines : lines & ~1u;               /* (the wide sensor counts them by two) */
 		gain = f->gain_unity;
-	} else if (want <= (double)fast * 16) {
-		lines = fast;
-		gain = (uint32_t)(want / fast * f->gain_unity);
+	} else if (want <= (double)slow * 16) {
+		lines = slow;
+		gain = (uint32_t)(want / lines * f->gain_unity);
 		/*
 		 * (held to the sensor's most: a sensor whose most is under 16x -- 15.5x on two of them -- is held there by the
 		 * kernel, and the frames' gain would never again be what was asked: the exposure would stop for good)
@@ -553,7 +569,9 @@ ae_set(struct isp *isp, const struct hakios_camera_frame *f, double want, struct
 		gain = gain > f->gain_max ? f->gain_max : gain;
 	} else {
 		lines = (uint32_t)(want / 16);
-		lines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;
+		lines = lines > longest - f->margin ? longest - f->margin : lines;
+		lines = beat > 0 && lines >= beat ? (uint32_t)((uint32_t)(lines / beat) * beat) & ~1u : lines;
+		lines = lines < slow ? slow : lines;
 		frame_lines = lines + f->margin;
 		double g = want / lines;
 

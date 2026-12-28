@@ -353,6 +353,7 @@ static const uint32_t b2lGpuHeat[] = { 0, 650000, 572000, 433000, 325000 };
  * a memory at work. b2l_mif_still is in kHz; 0 leaves it up.
  */
 #define B2L_MIF_STILL_KHZ      676000
+extern "C" bool b2l_camera_streams(void);      /* bsd/dev/b2l_camera.c */
 #define B2L_MIF_STILL_AFTER_MS 200             /* (400 until round 171) */
 #define B2L_MIF_TEST_BYTES     (8u << 20)
 #define B2L_CPU_ALL_HOT_C      88              /* any sensor: every cluster goes to its boot rate */
@@ -1870,7 +1871,7 @@ B2LMali::clusterBoost()
 		/* Before the clusters: whoever draws or works waits for the memory too. displayMemory follows the panel. */
 		sleepMemory(drawing.on || standbyLoad.boosted);
 		const bool still = enabled && !dark && !touched && !load.boosted && !one[0].boosted && !one[1].boosted && !one[2].boosted &&
-		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS;
+		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS && !b2l_camera_streams();     /* (its DMA writes 730 MB/s that cannot wait) */
 		stillMemory(still);
 		displayLook(still);
 		/* Round 171: the same picture, and the processors with next to nothing to do: their lowest clocks. */
