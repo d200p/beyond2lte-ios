@@ -35,6 +35,8 @@
 #include <libkern/c++/OSNumber.h>
 
 extern "C" void B2LNetRegistryStart(const char * name, const uint8_t * address, int wireless);
+extern "C" void B2LNetRegistryVirtual(const char * name, const char * prefix, const char * role, const uint8_t * address,
+    unsigned mtu);
 
 class IONetworkController : public IOService
 {
@@ -138,6 +140,8 @@ setNumber(IOService * service, const char * key, unsigned long long value)
 	}
 }
 
+static IOService * gB2LNetController;   /* en0's, for the ones that come after it. Never taken away. */
+
 /* Once, when en0 exists. The address goes into the registry only, never the log. */
 void
 B2LNetRegistryStart(const char * name, const uint8_t * address, int wireless)
@@ -200,5 +204,42 @@ B2LNetRegistryStart(const char * name, const uint8_t * address, int wireless)
 		    "an IO80211Controller, AppleWLANDriver, and its Infrastructure interface" :
 		    "an Ethernet controller and interface");
 	}
-	controller->release();
+	gB2LNetController = controller;         /* (kept) */
+}
+
+/*
+ * Round 171: another interface of the same radio (awdl0, bsd/net/b2l_awdl.h). IO80211.framework finds it by IOInterfaceName and
+ * takes it for a virtual one by IO80211VirtualInterfaceRole ("AirLink"); SystemConfiguration, which would list it among the
+ * networks a person can choose, leaves those with such a role out.
+ */
+void
+B2LNetRegistryVirtual(const char * name, const char * prefix, const char * role, const uint8_t * address, unsigned mtu)
+{
+	B2LWiFiInterface * interface = gB2LNetController != NULL ? OSTypeAlloc(B2LWiFiInterface) : NULL;
+	OSData * mac;
+
+	if (interface == NULL || !interface->init()) {
+		OSSafeReleaseNULL(interface);
+		IOLog("B2L NET: %s's registry entry cannot be made\n", name);
+		return;
+	}
+	if ((mac = OSData::withBytes(address, 6)) != NULL) {
+		interface->setProperty("IOMACAddress", mac);
+		mac->release();
+	}
+	interface->setProperty("IOInterfaceName", name);
+	interface->setProperty("BSD Name", name);
+	interface->setProperty("IOInterfaceNamePrefix", prefix);
+	setNumber(interface, "IOInterfaceType", 6);                             /* IFT_ETHER */
+	setNumber(interface, "IOInterfaceUnit", 0);
+	setNumber(interface, "IOMaxTransferUnit", mtu);
+	interface->setProperty("IOBuiltin", true);
+	interface->setProperty("IOPrimaryInterface", false);
+	interface->setProperty("IO80211VirtualInterfaceRole", role);
+	if (publish(interface, gB2LNetController, "B2LWiFiInterface") == NULL) {
+		IOLog("B2L NET: %s's registry entry did not start\n", name);
+	} else {
+		interface->release();
+		IOLog("B2L NET: %s's registry entry published (%s)\n", name, role);
+	}
 }

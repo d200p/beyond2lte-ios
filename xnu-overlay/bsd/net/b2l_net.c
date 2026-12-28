@@ -40,16 +40,20 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/proc_internal.h>
+#include <sys/random.h>
 #include <sys/signalvar.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
+#include "b2l_awdl.h"
 #include "b2l_net_kinds.h"
 #include "b2l_net_trace.h"
 
 extern void B2LNetRegistryStart(const char *name, const uint8_t *address, int wireless);
+extern void B2LNetRegistryVirtual(const char *name, const char *prefix, const char *role, const uint8_t *address, unsigned mtu);
 extern errno_t hakios_apple80211_ioctl(u_long command, void *data);
+extern errno_t b2l_awdl_apple80211(u_long command, void *data);
 /* Round 135: the long lines go straight into the port's log, 640 characters each at most. Through printf a line ends
  * at 255: the report of en0's counts had always lost its end there (boot 138: "... addresses: IPv4 1, IPv6", and the
  * next record glued to it), and the counts by kind, with their lists of ports, would have lost the TCP ones. */
@@ -529,6 +533,118 @@ b2l_net_quality(int quality)
 	}
 }
 
+/* ---- awdl0 (round 171, b2l_awdl.h) ------------------------------------------------------------------------ */
+
+/* Nothing is sent: the link does not exist. */
+static errno_t
+b2l_awdl_output(__unused ifnet_t ifp, mbuf_t packet)
+{
+	mbuf_freem_list(packet);
+	return ENETDOWN;
+}
+
+static errno_t
+b2l_awdl_ioctl(ifnet_t ifp, u_long command, void *data)
+{
+	const int media[] = { IFM_IEEE80211 | IFM_AUTO };
+	struct ifreq *request = data;
+	struct ifmediareq *media_request = data;
+	user_addr_t list;
+
+	switch (command) {
+	case SIOCSIFFLAGS:
+		/* down it stays, and who asked is told */
+		if ((ifnet_flags(ifp) & (IFF_UP | IFF_RUNNING)) != 0) {
+			ifnet_set_flags(ifp, 0, IFF_UP | IFF_RUNNING);
+			return ENETDOWN;
+		}
+		return 0;
+	case SIOCGIFMEDIA32:
+	case SIOCGIFMEDIA64:
+		list = command == SIOCGIFMEDIA64 ? ((struct ifmediareq64 *)media_request)->ifmu_ulist :
+		    CAST_USER_ADDR_T(((struct ifmediareq32 *)media_request)->ifmu_ulist);
+		media_request->ifm_active = media_request->ifm_current = media[0];
+		media_request->ifm_mask = 0;
+		media_request->ifm_status = IFM_AVALID;         /* known, and not active */
+		if (list != USER_ADDR_NULL && media_request->ifm_count > 0 && copyout(media, list, sizeof(media)) != 0) {
+			return EFAULT;
+		}
+		media_request->ifm_count = 1;
+		return 0;
+	case SIOCGIFDEVMTU:
+		request->ifr_devmtu.ifdm_current = request->ifr_devmtu.ifdm_max = ifnet_mtu(ifp);
+		request->ifr_devmtu.ifdm_min = IF_MINMTU;
+		return 0;
+	case SIOCADDMULTI:
+	case SIOCDELMULTI:
+		return 0;
+	default:
+		return command == B2L_SIOCSA80211 || command == B2L_SIOCGA80211 ? b2l_awdl_apple80211(command, data) : EOPNOTSUPP;
+	}
+}
+
+/* Once, behind en0. Nothing depends on it: when it cannot be made the phone is as it was. */
+static void
+b2l_awdl_attach(void)
+{
+	static const char uniqueid[] = "b2l-wifi-awdl0";
+	struct ifnet_init_eparams init = {
+		.ver = IFNET_INIT_CURRENT_VERSION,
+		.len = sizeof(init),
+		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
+		.uniqueid = uniqueid,
+		.uniqueid_len = sizeof(uniqueid) - 1,
+		.name = "awdl",
+		.unit = 0,
+		.softc = NULL,
+		.family = IFNET_FAMILY_ETHERNET,
+		.subfamily = IFNET_SUBFAMILY_WIFI,
+		.type = IFT_ETHER,
+		.output = b2l_awdl_output,
+		.demux = ether_demux,
+		.add_proto = ether_add_proto,
+		.del_proto = ether_del_proto,
+		.check_multi = ether_check_multi,
+		.framer_extended = ether_frameout_extended,
+		.ioctl = b2l_awdl_ioctl,
+		.broadcast_addr = etherbroadcastaddr,
+		.broadcast_len = ETHER_ADDR_LEN,
+	};
+	uint8_t address[ETHER_ADDR_LEN];
+	ifnet_t ifp = NULL;
+	errno_t error;
+	int on = 1;
+
+	PE_parse_boot_argn("b2l_awdl", &on, sizeof(on));
+	if (on == 0) {
+		printf("B2L NET: no awdl0 (b2l_awdl=0)\n");
+		return;
+	}
+	if ((error = ifnet_allocate_extended(&init, &ifp)) != 0) {
+		printf("B2L NET: awdl0 cannot be made: error %d\n", error);
+		return;
+	}
+	ifnet_set_capabilities_enabled(ifp, 0, -1);
+	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
+	ifnet_set_mtu(ifp, B2L_AWDL_MTU);
+	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
+	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
+	ifnet_set_offload(ifp, 0);
+	if ((error = ifnet_attach(ifp, NULL)) != 0) {
+		printf("B2L NET: awdl0 cannot be attached: error %d\n", error);
+		ifnet_release(ifp);
+		return;
+	}
+	read_random(address, sizeof(address));
+	b2l_awdl_address(address);
+	ifnet_set_lladdr(ifp, address, ETHER_ADDR_LEN);
+	/* what it is, for XNU and for whoever asks: never routed through, and for those of iOS's own programs that may */
+	error = ifnet_set_eflags(ifp, IFEF_AWDL | IFEF_AWDL_RESTRICTED, IFEF_AWDL | IFEF_AWDL_RESTRICTED);
+	printf("B2L NET: awdl0 attached: iOS finds it, and that it is down (the radio's firmware does not know Apple's protocol)%s\n",
+	    error == 0 ? "" : "; its kind was not taken");
+	B2LNetRegistryVirtual(B2L_AWDL_NAME, "awdl", "AirLink", address, B2L_AWDL_MTU);
+}
+
 /* en0, once: 0 when it is there (now or from before), -1 when it cannot be made. */
 int
 b2l_net_attach(const uint8_t address[6])
@@ -598,6 +714,9 @@ b2l_net_attach(const uint8_t address[6])
 	printf("B2L NET: en0 attached (the Wi-Fi link, shown as %s), link down\n", b2l_net_wireless ? "Wi-Fi" :
 	    "wired Ethernet");
 	B2LNetRegistryStart("en0", address, b2l_net_wireless);
+	if (b2l_net_wireless) {
+		b2l_awdl_attach();
+	}
 	return 0;
 }
 

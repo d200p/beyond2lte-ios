@@ -59,6 +59,8 @@
 #include "b2l_wifi_signal.h"
 errno_t hakios_apple80211_ioctl(u_long command, void *data);
 extern char b2l_wifi_country[3];        /* b2l_wifi_sta.c */
+#include "b2l_awdl.h"
+errno_t b2l_awdl_apple80211(u_long command, void *data);
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
@@ -916,6 +918,40 @@ hakios_apple80211_summary(void)
 			printf("; the last refusal: %d%s\n", kinds[i].last_error, kinds[i].last_error == EOPNOTSUPP ? " (not built)" : "");
 		}
 	}
+}
+
+/* Round 171: the same for awdl0 (b2l_awdl.h): what it is and whose. Every other request is refused, and named for a while. */
+errno_t
+b2l_awdl_apple80211(u_long command, void *data)
+{
+	static unsigned said;
+	struct apple80211req *request = data;
+	const bool is_set = command == SIOCSA80211;
+	uint8_t bytes[16] = { 0 };
+	uint32_t length = 0;
+	int error = EOPNOTSUPP;
+
+	if (command != SIOCSA80211 && command != SIOCGA80211) {
+		return EOPNOTSUPP;
+	}
+	switch (is_set ? B2L_AWDL_REFUSED : b2l_awdl_get(request->req_type, request->req_len, &request->req_val, bytes, &length)) {
+	case B2L_AWDL_VALUE:
+		error = 0;
+		break;
+	case B2L_AWDL_DATA:
+		error = give(request, bytes, length);
+		break;
+	default:
+		break;
+	}
+	if (said < 60) {
+		char who[32] = "?";
+		said++;
+		proc_selfname(who, sizeof(who));
+		printf("apple80211: awdl0: %s %s %d (%s), value %d, %u bytes: %s\n", who, is_set ? "sets" : "gets", request->req_type,
+		    type_name(request->req_type), request->req_val, request->req_len, error == 0 ? "answered" : "refused");
+	}
+	return error;
 }
 
 /* An Apple80211 request for the radio's interface, from the process that is running now. */
