@@ -172,7 +172,9 @@
 #define B2L_CS_PLL_CLK_CTRL     0x02c04u
 #define B2L_CS_IRQ1_STATUS1     0x10010u   /* PUP_DONE bit 24, PDN_DONE bit 23 */
 #define B2L_CS_IRQ1_STATUS4     0x1001cu   /* OTP_BOOT_DONE bit 1 */
-#define B2L_CS_ERR_BITS         0x800281c0u /* AMP_SHORT, TEMP_ERR, BST_SHORT, BST_DCM_UVP, BST_OVP */
+#define B2L_CS_ERR_BITS         0x800201c0u /* AMP_SHORT, TEMP_ERR, BST_SHORT, BST_DCM_UVP, BST_OVP */
+#define B2L_CS_WARM             0x00008000u /* round 171: TEMP_WARN: a word, not an error. It was among the errors, and a warm speaker
+                                             * was silent for 30 s, at the third time until the next boot; stock lets go of it and plays on */
 #define B2L_CS_VOL              0x06000u   /* AMP_DIG_VOL_CTRL: PCM volume 13:3 (1/8 dB, 0x4cf mute), ramp 2:0 */
 #define B2L_CS_VOL_BEEP         0x7b0u     /* -10 dB */
 #define B2L_AUD_X_RDMA0         0x1000u    /* CTRL0; STATUS at +0x30: PROGRESS 31, RBUF_OFFSET 27:16 */
@@ -788,7 +790,22 @@ struct b2l_aud_svc {
     bool soft;                 /* iOS's volume is in the samples and the amplifiers stay at their ceiling: from the moment the
                                 * protection program runs in one of them, for good */
     uint32_t gain, gain_to;    /* in 2^23rds: the volume of the last frame written, and the one asked for */
+    /* S10 port, round 171 */
+    uint32_t stride;           /* tens of ms since the step before (0: one) */
+    uint32_t look, guard_at;   /* when the amplifiers' errors, and their programs, are read next */
+    uint32_t boost_at, top_at, boost_falls, warm;   /* when what an error put out is tried again (0: not), how often it fell */
+    volatile bool loud;        /* a write that is not silence came since the last step */
+    uint8_t nap;               /* enum b2l_aud_nap */
+    uint8_t quiet, tries;      /* looks, a second apart, that found nothing to do; and steps of the way down or up */
+    bool naps, fresh;          /* it may (b2l_audio_nap=0: never); the bit clock has only just come back */
+    bool starting;             /* RDMA0 was told to go and does not say yet that it does: it will begin at 0 */
+    uint32_t napped;
 };
+/* Round 171: nothing plays: RDMA0 read a ring of silence out of the memory, 512 bytes every 0.67 ms, and UAIF1 clocked it
+ * out to two amplifiers in standby, day and night. Stock stops both with the last sound. Here after five seconds; what the
+ * microphones and the jack stand on (the domain, the PLL, the way to the memory) stays. The write that ends it starts them itself. */
+enum b2l_aud_nap { B2L_AUD_UP, B2L_AUD_STOPPING, B2L_AUD_NAP };
+#define B2L_AUD_QUIET           5u      /* looks */
 static struct b2l_aud_svc b2l_aud_svc;
 
 /* RDMA read pointer in frames, as abox_rdma_pointer() reads it on ABOX 2.0.1 (version 02000100 in 0212):
@@ -851,6 +868,42 @@ static uint32_t b2l_aud_lead(uint32_t n)
     return n >= (hold - B2L_AUD_LEAD_MIN) / 2 ? B2L_AUD_LEAD_MIN : hold - 2 * n;   /* two of them just fit */
 }
 
+/* The bits of QCH_DISABLE are the microphones' (UAIF0) too: changed under the service's lock only. Called with it held. */
+static inline void b2l_aud_qch_bits(volatile uint8_t *x, uint32_t mask, uint32_t value)
+{
+    b2l_aud_wr(x, B2L_AUD_X_QCH_DISABLE, (b2l_aud_rd(x, B2L_AUD_X_QCH_DISABLE) & ~mask) | value);
+}
+/* UAIF1's bit clock and RDMA0 on again, from the start of the ring, which is silent. With the lock held; no wait. */
+static void b2l_aud_nap_end(struct b2l_aud_svc *s)
+{
+    b2l_aud_qch_bits(s->x, 1u << 3, 1u << 3);
+    b2l_aud_wr(s->x, B2L_AUD_X_UAIF1_CTRL0, b2l_aud_rd(s->x, B2L_AUD_X_UAIF1_CTRL0) | 1u);
+    b2l_aud_wr(s->x, B2L_AUD_X_RDMA0, b2l_aud_rd(s->x, B2L_AUD_X_RDMA0) | 1u);
+    s->nap = B2L_AUD_UP; s->quiet = s->tries = 0; s->fresh = s->starting = true;
+    s->zpos = B2L_AUD_RING_FRAMES - B2L_AUD_LAG;
+}
+/* One step of the way down: RDMA0 told to stop, then, once it has (its clock still there), the clock. From the service's thread. */
+static void b2l_aud_nap_step(struct b2l_aud_svc *s)
+{
+    IOSimpleLockLock(s->lock);
+    if (s->nap == B2L_AUD_UP) {
+        b2l_aud_wr(s->x, B2L_AUD_X_RDMA0, b2l_aud_rd(s->x, B2L_AUD_X_RDMA0) & ~1u);
+        s->nap = B2L_AUD_STOPPING; s->tries = 0; s->wvalid = false;
+    } else if (!(b2l_aud_rd(s->x, B2L_AUD_X_RDMA0 + 0x30) >> 31)) {
+        b2l_aud_wr(s->x, B2L_AUD_X_UAIF1_CTRL0, b2l_aud_rd(s->x, B2L_AUD_X_UAIF1_CTRL0) & ~1u);
+        b2l_aud_qch_bits(s->x, 1u << 3, 0);
+        s->nap = B2L_AUD_NAP; s->napped++;
+        if (s->wvalid) b2l_aud_nap_end(s);   /* written meanwhile, as from the start of the ring (b2l_audio_sink) */
+    } else if (++s->tries >= 5) {   /* it does not stop: on it goes, and no more of this until the next boot */
+        b2l_aud_wr(s->x, B2L_AUD_X_RDMA0, b2l_aud_rd(s->x, B2L_AUD_X_RDMA0) | 1u);
+        s->nap = B2L_AUD_UP; s->naps = false;
+    }
+    const uint32_t napped = s->napped; const bool gone = s->nap == B2L_AUD_NAP, off = !s->naps;
+    IOSimpleLockUnlock(s->lock);
+    if (off || (gone && napped <= 3)) b2l_diag_record("B2L AUDIO: nothing plays: %s\n", off ? "the ring's reader does not stop, it stays on" :
+        "the ring is not read and the speakers' clock is off until the next sound");
+}
+
 /* Called from write() on any thread; never waits.  `whole` is what is left of the write these `n` frames begin (it
  * comes in pieces).  Returns the frames taken (the rest are lost). */
 extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n, uint32_t whole)
@@ -858,7 +911,11 @@ extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n, uint32_t whole
     struct b2l_aud_svc *s = &b2l_aud_svc;
     if (!s->running) return 0;
     IOSimpleLockLock(s->lock);
-    const uint32_t N = B2L_AUD_RING_FRAMES, r = b2l_aud_rpos(s->x);
+    const uint32_t N = B2L_AUD_RING_FRAMES;
+    uint32_t r = b2l_aud_rpos(s->x);
+    if (s->nap == B2L_AUD_NAP) b2l_aud_nap_end(s);
+    if (s->nap == B2L_AUD_STOPPING || (s->starting && r >= N)) r = 0;     /* it starts there, and does not say so yet */
+    else s->starting = false;
     uint32_t taken = 0;
     if (r < N) {
         uint32_t ahead = (s->wpos + N - r) % N;
@@ -887,7 +944,7 @@ extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n, uint32_t whole
         }
         b2l_aud_ring_clean(s->ring, s->wpos, taken);
         s->wpos = (s->wpos + taken) % N; s->wahead = ahead + taken;
-        if (loud) s->sound_tick = s->tick;
+        if (loud) s->loud = true;   /* the step gives it its time: the thread may have slept, and its count with it */
     }
     s->in += n; s->lost += n - taken;
     s->clean = 0;
@@ -944,7 +1001,7 @@ static unsigned b2l_aud_amp_up1(struct b2l_aud_svc *s, unsigned a)
     if ((s->faults || s->top_faults) && (b2l_aud_upd(b, addr, B2L_CS_ERR_RELEASE, 0x7eu, 0x7eu, nullptr) == 2 ||
         b2l_aud_upd(b, addr, B2L_CS_ERR_RELEASE, 0x7eu, 0, nullptr) == 2)) return 7;
     for (unsigned i = 0; i < 4; ++i) if (b2l_aud_upd(b, addr, dapm[i][0], dapm[i][1], dapm[i][2], nullptr)) return 1;
-    if (b2l_aud_write32(b, addr, B2L_CS_IRQ1_STATUS1, (3u << 23) | B2L_CS_ERR_BITS)) return 2;   /* sticky bits cleared (W1C) */
+    if (b2l_aud_write32(b, addr, B2L_CS_IRQ1_STATUS1, (3u << 23) | B2L_CS_ERR_BITS | B2L_CS_WARM)) return 2;   /* sticky bits cleared (W1C) */
     if (!b2l_aud_seq(b, addr, b2l_aud_pup, 5) || b2l_aud_upd(b, addr, B2L_CS_PWR_CTRL1, 1, 1, nullptr)) return 3;
     if (b2l_aud_poll(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 24, 20, &v) > 20) return 4;
     if (v & B2L_CS_ERR_BITS) return 5;
@@ -969,14 +1026,17 @@ static void b2l_aud_amp_down1(struct b2l_aud_svc *s, unsigned a)
     b2l_aud_poll(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 23, 20, &v);
     b2l_aud_upd(b, addr, 0x02018, 0x31, 0, nullptr);
 }
-/* An error that may be the boost converter's own, with the converter on: it stays off until the next boot. */
-static const char *b2l_aud_boost_drop(struct b2l_aud_svc *s, bool its)
+/* An error that may be the boost converter's own, with the converter on: it goes off. */
+static const char *b2l_aud_boost_drop(struct b2l_aud_svc *s, uint32_t v, bool its)
 {
     if (!its || !s->boost) return "";
     s->boost = false;
-    return " boost-off-until-reboot";
+    /* round 171: stock starts it again on the spot. Here 30 s later, twice; a short of the converter's is the end of it at once */
+    if ((v & 0x100u) || ++s->boost_falls >= 3) return " boost-off-until-reboot";
+    s->boost_at = s->tick + 3000;
+    return " boost-off-30s";
 }
-/* The top speaker's amplifier out until the next boot; the bottom one is not touched. */
+/* The top speaker's amplifier out, for 30 s (round 171; at the third time until the next boot); the bottom one is not touched. */
 static void b2l_aud_top_off(struct b2l_aud_svc *s, const char *what, uint32_t v, bool boost)
 {
     s->amps = s->amps & ~2u;   /* the writer gives slot 0 nothing from now on */
@@ -985,8 +1045,9 @@ static void b2l_aud_top_off(struct b2l_aud_svc *s, const char *what, uint32_t v,
     IOSleep(20);   /* the ramp down; it was a wait with the processor kept busy */
     b2l_aud_amp_down1(s, 1);
     ++s->top_faults;
-    b2l_diag_record("B2L AUDIO: ios-top-off %s value=%08x | rcv@41 off until reboot, the bottom speaker alone%s\n", what, v,
-        b2l_aud_boost_drop(s, boost));
+    s->top_at = s->top_faults < 3 ? s->tick + 3000 : 0;
+    b2l_diag_record("B2L AUDIO: ios-top-off %s value=%08x | rcv@41 off %s, the bottom speaker alone%s\n", what, v,
+        s->top_at ? "for 30 s" : "until reboot", b2l_aud_boost_drop(s, v, boost));
 }
 /* One amplifier up and playing: to PUP_DONE, then its volume with the soft ramp.  0 = playing, else the step
  * that failed. */
@@ -1019,7 +1080,7 @@ static void b2l_aud_fault(struct b2l_aud_svc *s, const char *what, uint32_t v, b
     if (!wires) ++s->hurt;
     s->dead = s->hurt >= 3;
     b2l_diag_record("B2L AUDIO: ios-fault %s value=%08x faults=%u | %s%s\n", what, v, s->faults,
-        s->dead ? "speaker-off-until-reboot" : "speaker-off-30s", b2l_aud_boost_drop(s, boost));
+        s->dead ? "speaker-off-until-reboot" : "speaker-off-30s", b2l_aud_boost_drop(s, v, boost));
 }
 /* S10 port, round 151: one step of giving the amplifiers their program: a piece, or the start once all of it is there,
  * or the turn of the other one.  Only while nothing plays. */
@@ -1104,11 +1165,17 @@ static void b2l_aud_guard_report(struct b2l_aud_svc *s, unsigned a)
     b2l_diag_record("B2L AUDIO: guard: %s: coil at most %u.%u C (over its limit %u times), membrane at most %u.%03u (over %u times), muted %u times\n",
         b2l_aud_name[a], v[0] >> 14, ((v[0] & 0x3fffu) * 10) >> 14, v[2], v[1] >> 19, ((v[1] & 0x7ffffu) * 1000) >> 19, v[3], v[4]);
 }
-/* One 10 ms step of the service thread (the host test calls it directly). */
+/* One step of the service thread, 10 ms after the last or `stride' times that (the host test calls it directly). */
 static void b2l_aud_svc_step(struct b2l_aud_svc *s)
 {
     IOSimpleLockLock(s->lock);
-    const uint32_t t = ++s->tick, N = B2L_AUD_RING_FRAMES, r = b2l_aud_rpos(s->x);
+    const uint32_t t = s->tick += s->stride ? s->stride : 1, N = B2L_AUD_RING_FRAMES, r = b2l_aud_rpos(s->x);
+    if (s->loud) { s->loud = false; if (!s->dead) s->sound_tick = t; }
+    /* (round 171: the reader was started again and stands still: once more, then it is left on for good) */
+    if (r >= N && s->nap == B2L_AUD_UP && s->napped && ++s->tries >= 5) {
+        s->tries = 0; s->naps = false;
+        b2l_aud_nap_end(s);
+    } else if (r < N && s->nap == B2L_AUD_UP) s->tries = 0;
     if (r < N) {   /* zero what has been played */
         const uint32_t z = (r + N - B2L_AUD_LAG) % N;
         uint32_t d = (z + N - s->zpos) % N;
@@ -1133,8 +1200,13 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
     IOSimpleLockUnlock(s->lock);
 
     /* what a fault could not say to the amplifiers because the wires were held: asked again every second */
-    if (s->bus.stuck && !s->amp_on && t % 100 == 0 && b2l_aud_bus_free(&s->bus)) b2l_aud_amp_down(s);
+    if (s->bus.stuck && !s->amp_on && (int32_t)(t - s->look) >= 0) {
+        s->look = t + 100;
+        if (b2l_aud_bus_free(&s->bus)) b2l_aud_amp_down(s);
+    }
     if (s->dead) return;
+    if (!s->amp_on && s->top_at && t >= s->top_at) { s->top_at = 0; s->amps = s->amps | 2u; }
+    if (!s->amp_on && s->boost_at && t >= s->boost_at) { s->boost_at = 0; s->boost = true; }
     if (sound && !s->amp_on && t >= s->cool) {
         s->vol_seen = s->vol_gen;
         const unsigned e = b2l_aud_amp_up(s, 0);
@@ -1164,16 +1236,26 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
             if (s->top_on) b2l_aud_upd(&s->bus, 0x41, B2L_CS_VOL, 0x7ffu << 3, b2l_aud_vol_code(s) << 3, nullptr);
             b2l_diag_record("B2L AUDIO: ios-volume below=%u muted=%u vol=%03x\n", s->below, s->muted, b2l_aud_vol_code(s));
         }
-        for (unsigned a = 0; t % 10 == 0 && a < 2 && s->amp_on; ++a) {   /* every 100 ms, each amplifier that plays */
+        /* each amplifier that plays, every half a second (round 171; it was a tenth): they look after themselves, this only
+         * starts them again, and it kept a processor awake through a piece of music */
+        const bool look = (int32_t)(t - s->look) >= 0;
+        if (look) s->look = t + 50;
+        for (unsigned a = 0; look && a < 2 && s->amp_on; ++a) {
             uint32_t v = 0;
             if (a == 1 && !s->top_on) continue;
             const bool io = b2l_aud_read32(&s->bus, (uint8_t)(0x40 + a), B2L_CS_IRQ1_STATUS1, &v) != 0;
             const uint32_t err = io ? 0 : v & B2L_CS_ERR_BITS;
+            if (!io && (v & B2L_CS_WARM)) {
+                b2l_aud_write32(&s->bus, (uint8_t)(0x40 + a), B2L_CS_IRQ1_STATUS1, B2L_CS_WARM);
+                if (++s->warm <= 5) b2l_diag_record("B2L AUDIO: %s says it is getting warm (%u so far): it plays on\n", b2l_aud_name[a], s->warm);
+            }
             if (!io && !err) continue;
             if (a == 0) b2l_aud_fault(s, io ? "i2c" : "amp-error", err, (err & B2L_CS_ERR_BOOST) != 0, io);
             else b2l_aud_top_off(s, io ? "i2c" : "amp-error", err, (err & B2L_CS_ERR_BOOST) != 0);
         }
-        for (unsigned a = 0; t % 100 == 55 && a < 2 && s->amp_on; ++a)   /* S10 port, round 151 */
+        const bool guards = (int32_t)(t - s->guard_at) >= 0;
+        if (guards) s->guard_at = t + 100;
+        for (unsigned a = 0; guards && a < 2 && s->amp_on; ++a)   /* S10 port, round 151 */
             if (b2l_aud_guarded(s, a) && (a == 0 || s->top_on)) b2l_aud_guard_look(s, a);
     } else if (!sound) b2l_aud_guard_step(s);
 }
@@ -1183,24 +1265,42 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
 static bool b2l_aud_idle(const struct b2l_aud_svc *s)
 {
     return s->rest && s->clean >= B2L_AUD_RING_FRAMES && !s->wvalid && !s->amp_on && !s->bus.stuck && (s->dead || s->tick >= s->cool) &&
-        !(s->sound_tick && s->tick - s->sound_tick < 300) && (s->dead || !b2l_aud_guard_pending(s));
+        !s->loud && !(s->sound_tick && s->tick - s->sound_tick < 300) && (s->dead || !b2l_aud_guard_pending(s));
+}
+/* Round 171: how long until the next step, in ms. A ring holds 170 and what is written lies 43 ahead: while music plays, with nothing
+ * to bring up, four steps in one are enough, a hundred wakes of a processor a second less 75. */
+static uint32_t b2l_aud_pause(const struct b2l_aud_svc *s)
+{
+    return s->nap != B2L_AUD_STOPPING && s->amp_on && (s->top_on || !(s->amps & 2u)) && s->vol_seen == s->vol_gen ? 40 : 10;
 }
 #ifndef B2L_AUDIO_HOST_TEST
 static void b2l_aud_svc_thread(void *, wait_result_t)
 {
     struct b2l_aud_svc *s = &b2l_aud_svc;
+    uint64_t before = mach_absolute_time();
     for (;;) {
         IOSimpleLockLock(s->lock);
         const bool idle = b2l_aud_idle(s);
         s->asleep = idle;
-        if (idle) {   /* a write wakes it; a look a second whatever happens */
+        if (idle) {   /* a write wakes it; a look a second whatever happens, two a minute once the clock is off */
             uint64_t until;
-            clock_interval_to_deadline(1, NSEC_PER_SEC, &until);
+            clock_interval_to_deadline(s->nap == B2L_AUD_NAP ? 30 : 1, NSEC_PER_SEC, &until);
             assert_wait_deadline((event_t)&s->asleep, THREAD_UNINT, until);
         }
         IOSimpleLockUnlock(s->lock);
-        if (idle) thread_block(THREAD_CONTINUE_NULL);
-        else IOSleep(10);
+        wait_result_t why = THREAD_AWAKENED;
+        if (idle) why = thread_block(THREAD_CONTINUE_NULL);
+        else IOSleep(b2l_aud_pause(s));
+        if (s->fresh) { s->fresh = false; IOSleep(3); }   /* the amplifiers lock on to the bit clock, as at the start */
+        if (idle && why == THREAD_TIMED_OUT && s->naps && s->nap == B2L_AUD_UP) {
+            if (++s->quiet >= B2L_AUD_QUIET) b2l_aud_nap_step(s);
+        } else if (!idle && s->nap != B2L_AUD_STOPPING) s->quiet = 0;
+        while (s->nap == B2L_AUD_STOPPING) { IOSleep(2); b2l_aud_nap_step(s); }
+        uint64_t ns = 0;
+        const uint64_t now = mach_absolute_time();
+        absolutetime_to_nanoseconds(now - before, &ns);
+        s->stride = ns < 15 * NSEC_PER_MSEC ? 1 : (uint32_t)((ns + 5 * NSEC_PER_MSEC) / (10 * NSEC_PER_MSEC));
+        before = now;
         b2l_aud_svc_step(s);
     }
 }
@@ -1231,13 +1331,14 @@ static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, 
     struct b2l_aud_svc *s = &b2l_aud_svc;
     s->lock = IOSimpleLockAlloc();
     if (!s->lock) return false;
-    uint32_t dsp = 1, max = 0, top = 1, boost = 1, rest = 1;   /* S10 port, round 130: Android's; they were 48 (24 at least), no top, no boost */
+    uint32_t dsp = 1, max = 0, top = 1, boost = 1, rest = 1, nap = 1;   /* S10 port, round 130: Android's; they were 48 (24 at least), no top, no boost */
     PE_parse_boot_argn("b2l_audio_max", &max, sizeof(max));
     PE_parse_boot_argn("b2l_audio_top", &top, sizeof(top));
     PE_parse_boot_argn("b2l_audio_boost", &boost, sizeof(boost));
     PE_parse_boot_argn("b2l_audio_rest", &rest, sizeof(rest));
     PE_parse_boot_argn("b2l_audio_dsp", &dsp, sizeof(dsp));
-    s->rest = rest != 0;
+    PE_parse_boot_argn("b2l_audio_nap", &nap, sizeof(nap));
+    s->rest = rest != 0; s->naps = rest && nap;
     s->max_below = max > 816 ? 816 : max;
     s->amps = top && b2l_aud_top_trimmed ? 3u : 1u; s->boost = boost != 0;
     s->bus = *b; s->x = x; s->ring = ring; s->tick = 1;

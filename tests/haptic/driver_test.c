@@ -119,7 +119,7 @@ static void plays(void)
 {
 	while (play.every != 0 && play.next <= clock_us && play.next < play.until) {
 		int16_t s[480];
-		for (int i = 0; i < 480; i++) s[i] = (int16_t)(i == 77 ? play.loud : 3);
+		for (int i = 0; i < 480; i++) s[i] = (int16_t)(i / 120 % 2 ? play.loud : play.loud == -32768 ? 32767 : -play.loud);     /* 200 Hz */
 		struct uio u = { s, sizeof(s) };
 		CHECK(haptic_write(0, &u, 0) == 0 && u.left == 0, "a write not taken");
 		play.next += play.every;
@@ -216,7 +216,7 @@ static void fresh(int m, int cap, int ms)
 	memset(top, 0, sizeof(top)); top[0x02] = 0x35; top[0x10] = 0x25;
 	bus_fails = bus_lies = 0; bus_uses = maps = 0; nodes = 0; table = NULL; lines_said = 0;
 	mode = 0; started = false; pwm = cmu = gpio = 0; pwm_count = 0; motor_tried = motor_ready = motor_broken = motor_on = false;
-	stopped = retract = false; heard_us = 0; heard_peak = 0; writes = 0; memset(&st, 0, sizeof(st));
+	stopped = retract = false; heard_us = 0; memset(&shape, 0, sizeof(shape)); writes = 0; memset(&st, 0, sizeof(st));
 	was_on = waiting = false; longest = driven = 0; retracted = 0; thread_body = NULL; thread_fails = 0;
 	wire_high = true;                                                    /* so that the driver can see it */
 	arg_mode = m; arg_max = cap; arg_ms = ms; clock_us = 5000000; memset(&play, 0, sizeof(play));
@@ -249,7 +249,7 @@ int main(void)
 	/* one tap: 40 ms of sound */
 	run(1000, 40000, 10000, 16384, 1000000);
 	CHECK(maps == 3 && motor_ready && st.runs == 1 && st.cuts == 0, "a tap: %u maps, %u runs", maps, st.runs);
-	CHECK(longest >= 55000 && longest <= 64000, "a tap of 40 ms: the motor ran %llu us", (unsigned long long)longest);
+	CHECK(longest >= 40000 + 8000 && longest <= 48000 + 8000, "a tap of 40 ms: the motor ran %llu us", (unsigned long long)longest);
 	CHECK(PIN_IS_PWM && BOOST_IS_OUTPUT && !BOOST_HIGH && !PWM_RUNS, "after the tap");
 	CHECK(top[0x02] == (0x35 | 0x80) && top[0x10] == (0x25 | 0x80 | 0x02), "the chip after the tap: %02x %02x", top[0x02], top[0x10]);
 	CHECK((CMU(0x2018) & 0x300000) == 0x300000 && (CMU(0x2020) & 0x300000) == 0x300000 && (CMU(0x3008) & 3) == 3 && (CMU(0x3014) & 3) == 3, "the clocks");
@@ -260,19 +260,23 @@ int main(void)
 	CHECK(PWM(0x18) == 634 && PWM(0x18) - PWM(0x1C) == 397, "duty at 5000: %u of 635", PWM(0x18) - PWM(0x1C));
 	pwm_duty(10000);
 	CHECK(PWM(0x18) - PWM(0x1C) == 476, "duty at the most: %u of 635", PWM(0x18) - PWM(0x1C));
+	pwm_duty(-5000);
+	CHECK(PWM(0x18) == 634 && PWM(0x18) - PWM(0x1C) == 635 - 397, "held back at 5000: %u of 635", PWM(0x18) - PWM(0x1C));
+	pwm_duty(-10000);
+	CHECK(PWM(0x18) - PWM(0x1C) == 635 - 476, "held back at the most: %u of 635", PWM(0x18) - PWM(0x1C));
 	pwm_duty(0);
 	CHECK(PWM(0x18) - PWM(0x1C) == 317 || PWM(0x18) - PWM(0x1C) == 318, "still is 50 %%: %u", PWM(0x18) - PWM(0x1C));
-	/* iOS playing for ten seconds without a pause: cut at 500 ms, as long a rest */
+	/* iOS playing for ten seconds without a pause: cut at two, half of one to rest */
 	longest = driven = 0;
 	run(1000, 10000000, 10000, -32768, 11000000);
-	CHECK(longest >= 490000 && longest <= 502000 && st.cuts >= 9, "ten seconds: the longest run %llu us, %u cuts", (unsigned long long)longest, st.cuts);
-	CHECK(driven <= 5300000, "ten seconds: driven %llu us", (unsigned long long)driven);
+	CHECK(longest >= 1998000 && longest <= 2012000 && st.cuts == 4, "ten seconds: the longest run %llu us, %u cuts", (unsigned long long)longest, st.cuts);
+	CHECK(driven >= 7900000 && driven <= 8100000, "ten seconds: driven %llu us", (unsigned long long)driven);
 	CHECK(maps == 3, "set up more than once");
 	/* the caps asked for */
 	fresh(1, 2000, 100);
 	longest = 0;
 	run(1000, 1000000, 10000, 32767, 2000000);
-	CHECK(longest <= 102000 && longest >= 90000, "b2l_haptics_ms=100: %llu us", (unsigned long long)longest);
+	CHECK(longest <= 112000 && longest >= 98000, "b2l_haptics_ms=100: %llu us", (unsigned long long)longest);
 	CHECK(max77705_haptic_cap(st.cap) == 2000, "b2l_haptics_max=2000");
 	/* the bus fails at the set-up: no motor, still, never tried again */
 	fresh(1, 0, 0); bus_fails = 1;
@@ -315,6 +319,7 @@ int main(void)
 	CHECK(PWM_RUNS && BOOST_HIGH, "the run");
 	b2l_haptic_quiesce();
 	CHECK(!PWM_RUNS && !BOOST_HIGH, "going off");
+	memset(&shape, 0, sizeof(shape));
 	longest = 0; was_on = false;
 	run(1000, 3000000, 10000, 20000, 4000000);
 	CHECK(longest == 0 && !PWM_RUNS && !BOOST_HIGH, "the motor after the phone went off");

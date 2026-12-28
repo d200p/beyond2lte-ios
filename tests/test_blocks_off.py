@@ -48,19 +48,19 @@ int main(void)
 	enum b2l_block_end last; unsigned left; char names[128];
 	uint32_t off = run(&last, &left);
 	b2l_domains_names(off, names, sizeof(names));
-	NEED(!strcmp(names, " npu0 npu1 dspm dsps g2d isphq isplp iva vra2"));
-	NEED(wrong == 0 && last == B2L_BLOCK_OFF && left == 0 && count == 9 && waited == 0);
+	NEED(!strcmp(names, " npu0 npu1 dspm dsps g2d isphq isplp iva vts vra2"));
+	NEED(wrong == 0 && last == B2L_BLOCK_OFF && left == 0 && count == 10 && waited == 0);
 	NEED((~b2l_domains_read((const volatile uint8_t *)pmu) & 0xffff) == off);
 	for (unsigned i = 0; i < B2L_BLOCKS_OFF_COUNT; i++) { NEED(pmu[b2l_blocks_off[i].at / 4] == 0xa0); }
 	/* a second time: nothing to do, and the monitor is not asked */
 	told = 0; NEED(b2l_blocks_off_all(&io, &last, &left) == off && last == B2L_BLOCK_WAS_OFF && told == 0 && left == 0);
 	/* one that does not go off: on again, its parent and the rest left alone */
 	stays = 0x1f00; off = run(&last, &left);
-	NEED(last == B2L_BLOCK_ON_AGAIN && left == 6 && count == 2 && wrong == 0 && waited >= B2L_BLOCKS_OFF_WAIT_US && waited < 2 * B2L_BLOCKS_OFF_WAIT_US);
+	NEED(last == B2L_BLOCK_ON_AGAIN && left == 7 && count == 2 && wrong == 0 && waited >= B2L_BLOCKS_OFF_WAIT_US && waited < 2 * B2L_BLOCKS_OFF_WAIT_US);
 	NEED((pmu[0x1f00 / 4] & 1) && (pmu[0x1f04 / 4] & 1) && (pmu[0x1e80 / 4] & 1) && !(off >> 5 & 1));
-	refuses_back = 0x1f00; run(&last, &left); NEED(last == B2L_BLOCK_STUCK && left == 6); refuses_back = 0; stays = 0;
+	refuses_back = 0x1f00; run(&last, &left); NEED(last == B2L_BLOCK_STUCK && left == 7); refuses_back = 0; stays = 0;
 	/* the monitor says no: its setting is as it was */
-	refuses = 0x2b00; run(&last, &left); NEED(last == B2L_BLOCK_REFUSED && left == 4 && pmu[0x2b00 / 4] == 0xa1 && (pmu[0x2480 / 4] & 1) && wrong == 0);
+	refuses = 0x2b00; run(&last, &left); NEED(last == B2L_BLOCK_REFUSED && left == 5 && pmu[0x2b00 / 4] == 0xa1 && (pmu[0x2480 / 4] & 1) && wrong == 0);
 	refuses = 0;
 	puts("blocks off: ok");
 	return 0;

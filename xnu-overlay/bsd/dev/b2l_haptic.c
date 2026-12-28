@@ -14,9 +14,10 @@
  * on the battery's own work loop, so a transfer of the motor's never falls inside one of the gauge's or the charger's.
  *
  * What iOS plays on the motor: the audio plug-in's "Actuator" device (userspace/hakios-audio/audio_plugin.c, in audiomxd)
- * writes the haptic waveform, 16-bit samples of one channel, to /dev/hakios-haptic. A write that is not silence keeps the
- * motor going for 30 ms, at a strength from the waveform's loudest sample; a run without a pause is cut at 500 ms, and the
- * motor then rests as long. write() never waits: it notes the time and the loudness and wakes the motor's thread.
+ * writes the haptic waveform, 16-bit samples of one channel, to /dev/hakios-haptic. Since round 171
+ * the motor follows the waveform, 2 ms at a time, and is held back when it ends (haptic/b2l_haptic_shape.h); a run without a
+ * pause is cut at two seconds, and the motor then rests for half of one. write() never waits: it notes the time and the loudness and
+ * wakes the motor's thread.
  * Nothing is mapped, clocked or written before iOS plays something the first time.
  *
  * iOS plays haptics at all only when it is told that the phone has a motor of the iPhone's kind (B2LSound.cpp,
@@ -28,7 +29,7 @@
  *   b2l_haptics=1       the motor (the default); 0 no motor and nothing said to iOS; 2 a dry run: what iOS plays is counted
  *                       ("would buzz"), the motor never driven
  *   b2l_haptics_max=N   the strength's cap, 1-10000 (10000 = 75 % duty, Samsung's maximum; default 6000)
- *   b2l_haptics_ms=N    a run's cut, 20-1000 ms (default 500)
+ *   b2l_haptics_ms=N    a run's cut, 20-5000 ms (default 2000)
  */
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -46,6 +47,7 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include "haptic/hakios.max77705_haptic.h"
+#include "haptic/b2l_haptic_shape.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 /* bsd/dev/b2l_shub.c: some bits of a shared pin bank, under the one lock its drivers have */
@@ -86,7 +88,7 @@ void b2l_haptic_quiesce(void);
 #define GPG1                    0x0A0           /* pin 7: the motor's boost, an output */
 #define TOUT1_PIN               1
 #define BOOST_PIN               7
-#define TICK_US                 2000u           /* the thread's step while the motor may run */
+#define TICK_US                 B2L_SHAPE_US           /* the thread's step while the motor may run */
 
 static int mode;                                /* b2l_haptics=: 0 off, 1 the motor, 2 a dry run */
 static bool started;                            /* /dev/hakios-haptic made and the motor's thread running */
@@ -96,7 +98,7 @@ static bool motor_tried, motor_ready, motor_broken, motor_on;
 static volatile bool stopped;                   /* the phone is being turned off: the motor stays still */
 static volatile bool retract;                   /* audiomxd keeps starting again: take the announcement back */
 static volatile uint64_t heard_us;
-static volatile uint32_t heard_peak;
+static struct b2l_shape shape;                  /* what iOS plays, a window of 2 ms at a time */
 static volatile uint32_t writes;
 static struct max77705_haptic_state st;
 static int wake_event;
@@ -162,11 +164,11 @@ motor_bits(uint8_t reg, uint8_t mask, uint8_t value)
 /* ---- the PWM and the boost ------------------------------------------------------------------------------------ */
 
 static void
-pwm_duty(uint32_t strength)
+pwm_duty(int32_t strength)
 {
 	uint32_t tcntb = 0, tcmpb = 0;
 
-	if (max77705_haptic_pwm(strength, pwm_count, &tcntb, &tcmpb)) {
+	if (max77705_haptic_pwm_both(strength, pwm_count, &tcntb, &tcmpb)) {
 		reg_put(pwm, PWM_TCNTB1, tcntb);
 		reg_put(pwm, PWM_TCMPB1, tcmpb);
 	}
@@ -179,7 +181,7 @@ boost(bool high)
 }
 
 static void
-motor_go(uint32_t strength)
+motor_go(int32_t strength)
 {
 	uint32_t tcon;
 
@@ -269,11 +271,9 @@ motor_setup(void)
 static bool
 haptic_step_now(uint64_t now)
 {
-	const uint64_t heard = __atomic_load_n(&heard_us, __ATOMIC_ACQUIRE);
-	uint32_t strength = 0;
-	const int a = max77705_haptic_step(&st, now, heard, heard_peak, &strength);
+	const int32_t strength = b2l_shape_step(&shape, &max77705_haptic_limits, &st, now);
 
-	if (a == MAX77705_HAPTIC_GO && mode == 1 && !stopped) {
+	if (strength != 0 && mode == 1 && !stopped) {
 		if (!motor_tried) {
 			motor_tried = true;
 			motor_ready = motor_setup();
@@ -284,7 +284,7 @@ haptic_step_now(uint64_t now)
 	} else {
 		motor_still();          /* nothing when the motor is not on (a dry run never turns it on) */
 	}
-	return st.on || (heard != 0 && heard <= now && now - heard < MAX77705_HAPTIC_ACTIVE_US);
+	return b2l_shape_more(&shape, now);
 }
 
 static void __attribute__((noreturn))
@@ -334,16 +334,12 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 
 	while (uio_resid(uio) >= 2) {
 		user_ssize_t bytes = uio_resid(uio);
-		uint32_t peak;
-
 		bytes = bytes > (user_ssize_t)sizeof(samples) ? (user_ssize_t)sizeof(samples) : bytes & ~(user_ssize_t)1;
 		if ((error = uiomove((caddr_t)samples, (int)bytes, uio)) != 0) {
 			break;
 		}
 		writes++;
-		peak = max77705_haptic_peak(samples, (uint32_t)(bytes / 2));
-		if (peak > MAX77705_HAPTIC_SILENT_BELOW) {
-			heard_peak = peak;
+		if (b2l_shape_put(&shape, &max77705_haptic_limits, now_us(), samples, (size_t)(bytes / 2))) {
 			__atomic_store_n(&heard_us, now_us(), __ATOMIC_RELEASE);
 			thread_wakeup((event_t)&wake_event);
 		}

@@ -35,12 +35,12 @@ MUTANTS = [
     ("the S9's gate", "#define CMU_GATE_PWM            0x2020", "#define CMU_GATE_PWM            0x2044"),
     ("the timer's divider left", "\treg_put(pwm, PWM_TCFG1, reg_get(pwm, PWM_TCFG1) & ~(0xfu << 4));\n", ""),
     ("the prescaler not counted", "OSC_HZ / ((tcfg0 & 0xff) + 1)", "OSC_HZ"),
-    ("a dry run that drives the motor", "a == MAX77705_HAPTIC_GO && mode == 1 && !stopped", "a == MAX77705_HAPTIC_GO && !stopped"),
+    ("a dry run that drives the motor", "strength != 0 && mode == 1 && !stopped", "strength != 0 && !stopped"),
     ("set up again at every step", "\t\t\tmotor_tried = true;\n", ""),
     ("the motor after the phone went off", "mode == 1 && !stopped", "mode == 1"),
     ("the announcement taken back again and again", "\t\t\tretracted = true;\n", ""),
-    ("silence heard", "if (peak > MAX77705_HAPTIC_SILENT_BELOW) {", "if (peak > 0) {"),
-    ("the cut asked for not kept", "st.run_ms = max77705_haptic_run_ms(v);", "st.run_ms = 1000;"),
+    ("a write that ends nothing", "if (b2l_shape_put(&shape, &max77705_haptic_limits, now_us(), samples, (size_t)(bytes / 2))) {", "if (true) {"),
+    ("the cut asked for not kept", "st.run_ms = max77705_haptic_run_ms(v);", "st.run_ms = 0;"),
 ]
 
 
@@ -57,9 +57,26 @@ def run(tmp, text, quiet):
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
-    for name in ("haptic_request_test.c", "max77705_haptic_test.c"):
+    for name in ("haptic_request_test.c", "max77705_haptic_test.c", "shape_test.c"):
         if subprocess.run([str(build(tmp, TESTS / name, DEV / "haptic"))]).returncode != 0:
             sys.exit(f"{name} failed")
+    # the shape broken on purpose: its own test has to notice each
+    shape = (DEV / "haptic/b2l_haptic_shape.h").read_text(encoding="utf-8")
+    SHAPES = [
+        ("no window kept for the holes of a low note", "#define B2L_SHAPE_HOLD          3u", "#define B2L_SHAPE_HOLD          1u"),
+        ("felt at once, so that a late cycle leaves a hole", "#define B2L_SHAPE_LEAD          4u", "#define B2L_SHAPE_LEAD          1u"),
+        ("the tail felt", "if (level * B2L_SHAPE_FAINT < s->top) {", "if (false) {"),
+        ("held back for ever", "\tif (now >= s->brake_until) {\n\t\ts->last = 0;\n\t}\n", ""),
+        ("never held back", "s->brake_until = now + (", "s->brake_until = 0 * ("),
+        ("held back for as long as it ran", "(now - s->since) * 6 / 10", "(now - s->since) * 100"),
+        ("more windows than there are", "if (next - at < B2L_SHAPE_WINDOWS - B2L_SHAPE_HOLD) {", "if (true) {"),
+        ("an old window taken for this one", "== w && s->level", "!= 0 && s->level"),
+    ]
+    (tmp / "broken").mkdir()
+    for what, old, new in SHAPES:
+        assert shape.count(old) == 1, (shape.count(old), old)
+        (tmp / "broken/b2l_haptic_shape.h").write_text(shape.replace(old, new), encoding="utf-8", newline="\n")
+        assert subprocess.run([str(build(tmp, TESTS / "shape_test.c", tmp / "broken", DEV / "haptic"))], capture_output=True).returncode != 0, f"not caught: {what}"
     if run(tmp, driver, False) != 0:
         sys.exit("the motor's driver failed")
     for what, old, new in MUTANTS:
@@ -79,4 +96,4 @@ assert "if (me->halting || me->i2c == NULL) return kIOReturnNotReady;" in batter
 assert battery.index("loop->addEventSource(timer)") < battery.index("\tgB2LBatteryBus = this;")
 power = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LPower.cpp").read_text(encoding="utf-8")
 assert power.index("\t\tb2l_haptic_quiesce();") < power.index("\t\tb2l_battery_halt_begin();")
-print(f"vibration motor: the rules, the driver whole on a made-up phone, and {len(MUTANTS)} variants broken on purpose caught: PASS")
+print(f"vibration motor: the rules, the driver whole on a made-up phone, and {len(MUTANTS) + len(SHAPES)} variants broken on purpose caught: PASS")

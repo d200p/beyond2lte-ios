@@ -67,7 +67,38 @@ static uint32_t heard_out(uint32_t from) {
  return n;
 }
 
+/* a pair of so many ohm goes in and plays: what the codec was told */
+static void plugged(double ohms, const char *word, unsigned level, uint16_t r466, uint16_t r46b, uint16_t r47d) {
+ plug_ohms = ohms; hpd_asked = 0; change(1); pass(2500000); assert(state() == 1);
+ if (word && said(word) != 1) { printf("%s", logged); assert(!"the ohms"); }
+ assert(!(codec[0x299] & 0x8000)); assert(b2l_phones_open() == 0); written_f = 0; out_n = 0; pass(400000); plays(20);
+ if (level) { assert(b2l_jack.up && (codec[0x419] & 0xff) == level && (codec[0x41d] & 0xff) == level && codec[0x466] == r466 && codec[0x46b] == r46b && codec[0x47d] == r47d); pass(100000); assert(heard_out(0) > 15 * 512); }
+ else assert(!b2l_jack.up && !b2l_jack.no_sound);
+ b2l_phones_close(); change(0); pass(4500000); assert(state() == 0 && !b2l_jack.up); logged[0] = 0;
+}
 int main(void) {
+ /* ---- round 171: a codec that says other things too, as the real one: its line gets here all the same, and is quiet ---- */
+ talks = true; jack_boot(0); pass(500000); assert(said("it gets here") == 1 && !said("low before that") && b2l_jack.line_works); sleeps();
+ { const unsigned p = pmic_calls; pass(59000000); assert(pmic_calls == p); }
+ change(2); pass(1500000); assert(state() == 3 && said("(the line said so)") == 1); assert(!line_low()); change(0); pass(1500000); assert(state() == 0); sleeps();
+ /* ---- the ohms ---- */
+ for (int trims = 0; trims < 3; trims++) {
+  otp[0] = trims == 0 ? 0 : trims == 1 ? 0x80808080 : 0x8c7a8674; otp[1] = trims == 0 ? 0 : trims == 1 ? 0x8080 : 0x7b88;
+  jack_boot(0); pass(500000); logged[0] = 0;
+  plugged(8, "ohm (range 1): level 70, output stage 0\n", 0x70, 0xc21, 0x5ad5, 0x1027);
+  plugged(16, "ohm (range 1): level 75, output stage 1\n", 0x75, 0xc21, 0x65ea, 0x203a);
+  plugged(32, "ohm (range 1): level 77, output stage 2\n", 0x77, 0x21, 0x65ea, 0x203a);
+  assert(hpd_asked == 1);
+  plugged(80, "ohm (range 2): level 7e, output stage 2\n", 0x7e, 0x21, 0x65ea, 0x203a);
+  plugged(300, "ohm (range 2): level 84, output stage 2\n", 0x84, 0x21, 0x65ea, 0x203a);
+  plugged(2000, "(range 3): level 80, output stage 2\n", 0x80, 0x21, 0x65ea, 0x203a);
+  plugged(1, ", a SHORT: it stays off\n", 0, 0, 0, 0);
+  plugged(16, "ohm (range 1): level 75, output stage 1\n", 0x75, 0xc21, 0x65ea, 0x203a);                        /* nothing of the one before */
+ }
+ no_ohms = true; plugged(300, "the codec did not measure the headphones", 0x75, 0xc21, 0x65ea, 0x203a); no_ohms = false;
+ /* half in, then all the way, without coming out: measured again, and it plays */
+ plug_ohms = 0.5; change(1); pass(2500000); assert(b2l_phones_open() == 0); pass(3000000); assert(!b2l_jack.up); plug_ohms = 32; pass(7000000); assert(b2l_jack.up && (codec[0x419] & 0xff) == 0x77);
+ b2l_phones_close(); change(0); pass(4500000); assert(state() == 0); plug_ohms = 20; otp[0] = otp[1] = 0; talks = false;
  /* ---- nothing in it: one look under the mark, the line tried, then asleep and quiet ---- */
  jack_boot(0); assert(state() == 0 && gen == 0);
  pass(500000); assert(!strcmp(tries, "Jj") && said("it gets here") == 1 && said("nothing in it now; it says so when that changes") == 1);

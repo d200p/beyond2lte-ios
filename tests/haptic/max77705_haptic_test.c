@@ -19,8 +19,8 @@
  *   - the PWM: for every period from the least usable to 100000 ticks and every strength up to twice the maximum, the duty
  *     between 50 % and 75 % (to a tick), 50 % at strength 0; a period too coarse refused;
  *   - when the motor runs: a tap holds it for 30 ms and no longer; silence and a quiet waveform do not start it; a time going
- *     backwards does not; iOS playing without a pause for 20 s: no run longer than the cut, a rest after each cut as long
- *     as the run, at most half of any 2 s window driven; haptics_ms= clamped to 20-1000 ms.
+ *     backwards does not; iOS playing without a pause for 20 s: no run longer than the cut, a rest after each cut a quarter
+ *     as long as the run; haptics_ms= clamped to 20-5000 ms.
  */
 #include <stdio.h>
 #include <string.h>
@@ -255,7 +255,7 @@ test_runs(void)
 	uint32_t strength = 0;
 
 	CHECK(max77705_haptic_run_ms(0) == MAX77705_HAPTIC_RUN_MS_DEFAULT, "the default run");
-	CHECK(max77705_haptic_run_ms(5000) == MAX77705_HAPTIC_RUN_MS_HARD, "haptics_ms=5000 not cut to 1000");
+	CHECK(max77705_haptic_run_ms(6000) == MAX77705_HAPTIC_RUN_MS_HARD, "haptics_ms=6000 not cut to 5000");
 	CHECK(max77705_haptic_run_ms(1) == MAX77705_HAPTIC_RUN_MS_LEAST, "haptics_ms=1 not raised to 20");
 
 	/* a tap: one write at t=1000000 us; the motor runs until 30 ms after it, not longer */
@@ -314,7 +314,7 @@ test_runs(void)
 				for (unsigned i = w; i < w + 2000; i++) {
 					driven += on[i];
 				}
-				CHECK(driven <= 1000 + run_ms, "haptics_ms=%u: %u ms of 2000 driven from %u ms", runs[r], driven, w);
+				CHECK(run_ms >= 2000 || driven <= 1600 + run_ms, "haptics_ms=%u: %u ms of 2000 driven from %u ms", runs[r], driven, w);
 			}
 		}
 	}

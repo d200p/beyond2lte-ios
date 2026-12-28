@@ -21,14 +21,17 @@
  * THE FIRST TIME of a kernel both the watch and the sound run under a mark on the disk (bsd/dev/b2l_try.h): a kernel that
  * hung there twice leaves them alone. Nothing at all happens before the plug-in opens /dev/hakios-jack.
  *
- * Not done: how many ohm there are (Samsung sets the level and the output's thresholds by that; here always those for 14
- * to 25), water in the jack (Samsung measures for it; here a wet jack is a plug), a call's own settings.
+ * Round 171: how many ohm there are is measured each time something goes in (b2l_phones_load.h), and sets the level and the
+ * output's thresholds; and the codec's line gets here, now that the codec is told to say only what is wanted.
+ *
+ * Not done: water in the jack (Samsung measures for it; here a wet jack is a plug), a call's own settings.
  *
  * Boot arguments: b2l_jack=0 no jack (no devices either), 1 the watch and the headphones (the default), 2 the same without the
  * line (only asked). Log lines start with "B2L JACK:".
  */
 #ifndef B2L_JACK_H
 #define B2L_JACK_H
+#include "b2l_phones_load.h"
 
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c; never with a lock held */
 extern "C" void b2l_try_end(const char *path);
@@ -49,7 +52,11 @@ extern "C" void b2l_hid_key(int key, int down);         /* hid/B2LHID.cpp: 1 vol
 #define B2L_JACK_RAW            0x1886u     /* [4]: the clamp has let go: nothing in the jack */
 #define B2L_JACK_EVENT          0x1806u
 #define B2L_JACK_OUTPUTS        0x000cu     /* 0x0400: output 2's two sides */
-#define B2L_JACK_LEVEL          0x75u       /* 0x80 is 0 dB, half a dB a step: Samsung's 0x70, and 5 for 14 to 25 ohm */
+#define B2L_JACK_LEVEL          0x75u       /* 0x80 is 0 dB, half a dB a step: Samsung's 0x70, and 5 for 14 to 25 ohm: when the ohms are not known */
+#define B2L_JACK_HPD_PINS       0x0299u     /* which pins: ground [2:0], sense [7:4], force [11:8], output [14:12]; [15] the outputs held off */
+#define B2L_JACK_HPD            0x029bu     /* go [0], range [10:9] */
+#define B2L_JACK_HPD_LEVEL      0x029cu     /* done [15], half ohms [14:0] */
+#define B2L_JACK_HPD_DAC        0x029du
 /* the codec's line to the processor: gpa2-2 */
 #define B2L_JACK_LINE_PA        0x15850000u
 #define B2L_JACK_LINE_DAT       0x0044u
@@ -77,6 +84,7 @@ extern "C" void b2l_hid_key(int key, int down);         /* hid/B2LHID.cpp: 1 vol
 #define B2L_JACK_IN_MS          3000u       /* in, and nothing plays */
 #define B2L_JACK_LINGER_MS      3000u       /* the output stays on after the last player went */
 #define B2L_JACK_BUTTONS_MS     120000u     /* ...and with a headset, whose button is what makes it play again */
+#define B2L_JACK_AGAIN_MS       5000u
 #define B2L_JACK_FAILS_MOST     3u
 #define B2L_JACK_MIC_OHMS       1258u       /* Samsung's: less than this on the microphone's contact is a button, or no microphone */
 
@@ -99,6 +107,10 @@ struct b2l_jack {
     unsigned turn;
     int key, key_seen;                  /* the button held down, and what the last look saw; -1 none */
     bool detecting, said;
+    uint8_t level, stage;               /* what the ohms of this pair ask for */
+    bool shorted;
+    int32_t load;                       /* hundredths of an ohm; -1 not known */
+    uint64_t loaded_ms;
     uint8_t told;                       /* the watch's registers, the supply's: said once each */
     /* the ring */
     void *mem;
@@ -110,7 +122,7 @@ struct b2l_jack {
     uint32_t save_spus0, save_spus1, save_route0, save_sbank, save_cnt;
     bool path;
 };
-static struct b2l_jack b2l_jack = { .key = -1, .key_seen = -1 };
+static struct b2l_jack b2l_jack = { .key = -1, .key_seen = -1, .level = B2L_JACK_LEVEL, .stage = 1, .load = -1 };
 
 /* ---- what the codec is told each time its core comes on ---- */
 static const struct b2l_mic_reg b2l_jack_watched[] = {
@@ -124,9 +136,46 @@ static const struct b2l_mic_reg b2l_jack_watched[] = {
     { 0x02a9, 0x3f3f, 0x252b, 0 }, { 0x02a8, 0x3f3f, 0x333c, 0 }, { 0x02a7, 0x3f3f, 0x3f3f, 0 }, { 0x02a6, 0x3f3f, 0x3f3f, 0 },
     { 0x0299, 0x0007, 0x0001, 0 }, { 0x041a, 0x0007, 0x0001, 0 },       /* the headphones' ground is beside the microphone's */
     { 0x1840, 0x0080, 0x0080, 0 },              /* its line: not for having started, */
-    { 0x1846, 0x003f, 0x000f, 0 },              /* only for the clamp, either way */
+    { 0x1846, 0xffff, 0xffcf, 0 },              /* only for the clamp, either way */
     { 0x02d3, 0x0003, 0x0003, 2 },              /* and both jack pins looked at */
 };
+/* Registers one after the other in one word on the wires, as the chip takes them. */
+static void b2l_jack_many(struct b2l_mic *c, uint32_t reg, uint16_t *v, unsigned n, bool read)
+{
+    b2l_aud_bits(c->p0, B2L_MIC_GPP0 + 4, 1u << B2L_MIC_CS, 0);
+    IODelay(1);
+    const uint32_t address = reg | (read ? 0x80000000u : 0);
+    for (int i = 3; i >= 0; i--) (void)b2l_mic_byte(c->p0, (uint8_t)(address >> (8 * i)));
+    (void)b2l_mic_byte(c->p0, 0);
+    (void)b2l_mic_byte(c->p0, 0);
+    for (unsigned i = 0; i < n; ++i) {
+        const uint8_t high = b2l_mic_byte(c->p0, read ? 0 : (uint8_t)(v[i] >> 8)), low = b2l_mic_byte(c->p0, read ? 0 : (uint8_t)v[i]);
+        if (read) v[i] = (uint16_t)(high << 8 | low);
+    }
+    b2l_aud_bits(c->p0, B2L_MIC_GPP0 + 4, 1u << B2L_MIC_CS, 1u << B2L_MIC_CS);
+    IODelay(1);
+}
+/*
+ * Round 171. In 127 tries out of 127 the line was low before anybody had said anything, and so the jack was asked every two seconds
+ * (20 ms of the codec's core each). It was not the wire: the chip begins with a good many of its events let through (its clocks', its
+ * outputs', its own switches'), and any one of them, once, holds the line down until it is taken back. Nobody did. Stock shuts them
+ * all, takes them all back, and lets through what it wants: here the clamp alone, which the table below opens.
+ */
+#define B2L_JACK_EVENTS         0x1800u
+#define B2L_JACK_MASKS          0x1840u
+#define B2L_JACK_EVENTS_N       33u
+static void b2l_jack_hear_out(struct b2l_mic *c)        /* everything it has said, taken back */
+{
+    uint16_t v[B2L_JACK_EVENTS_N];
+    b2l_jack_many(c, B2L_JACK_EVENTS, v, B2L_JACK_EVENTS_N, true);
+    b2l_jack_many(c, B2L_JACK_EVENTS, v, B2L_JACK_EVENTS_N, false);
+}
+static void b2l_jack_shut_up(struct b2l_mic *c)
+{
+    uint16_t v[B2L_JACK_EVENTS_N];
+    for (unsigned i = 0; i < B2L_JACK_EVENTS_N; ++i) v[i] = 0xffff;
+    b2l_jack_many(c, B2L_JACK_MASKS, v, B2L_JACK_EVENTS_N, false);
+}
 static bool b2l_jack_steps(struct b2l_mic *c, uint8_t bit, const char *what, const struct b2l_mic_reg *r, unsigned n)
 {
     const bool was = c->said;
@@ -139,6 +188,7 @@ static bool b2l_jack_steps(struct b2l_mic *c, uint8_t bit, const char *what, con
 static bool b2l_jack_watch(struct b2l_mic *c)
 {
     b2l_jack.detecting = false;
+    b2l_jack_shut_up(c);
     const unsigned n = sizeof(b2l_jack_watched) / sizeof(b2l_jack_watched[0]), half = n / 2;        /* (two lines of the log) */
     return b2l_jack_steps(c, 1, "jack", b2l_jack_watched, half) && b2l_jack_steps(c, 2, "jack too", b2l_jack_watched + half, n - half);
 }
@@ -172,7 +222,7 @@ static void b2l_jack_wake(struct b2l_jack *j)
 static void b2l_jack_hush(struct b2l_mic *c)
 {
     if (b2l_mic_read(c, B2L_JACK_CLK32K) & 2u) b2l_mic_write(c, B2L_JACK_CLK32K, 0x0041);
-    b2l_mic_write(c, 0x1800, 0x0080);
+    b2l_jack_hear_out(c);
     if (b2l_jack_is_in(c) != b2l_jack.seen_in && b2l_jack.armed) b2l_jack_wake(&b2l_jack);
 }
 /* Does the line get to the processor? The codec's core has just come on, and "I have started" stands in it unread. */
@@ -180,7 +230,14 @@ static bool b2l_jack_line_try(struct b2l_jack *j, struct b2l_mic *c)
 {
     if (!j->pins) j->pins = (volatile uint8_t *)ml_io_map(B2L_JACK_LINE_PA, 0x1000);
     if (!j->pins) return false;
-    const uint16_t mask = b2l_mic_read(c, 0x1840), had = b2l_mic_read(c, 0x1800);
+    const uint16_t mask = b2l_mic_read(c, 0x1840);
+    uint16_t said[B2L_JACK_EVENTS_N];
+    /* the clamp's event of its own switching on is taken back, and what stands is said, should the line be low all the same; "I have
+     * started" is left where it is: it is what speaks here */
+    b2l_mic_write(c, B2L_JACK_EVENT, 0x003f);
+    IODelay(200);
+    b2l_jack_many(c, B2L_JACK_EVENTS, said, B2L_JACK_EVENTS_N, true);
+    const uint16_t had = said[0];
     const uint32_t rest = b2l_aud_rd(j->pins, B2L_JACK_LINE_DAT);
     b2l_mic_write(c, 0x1840, (uint16_t)(mask & ~0x0080u));
     IODelay(200);
@@ -193,6 +250,14 @@ static bool b2l_jack_line_try(struct b2l_jack *j, struct b2l_mic *c)
     b2l_diag_record("B2L JACK: the codec's line, tried: %u at rest, %u when it speaks, %u after (events %04x): %s\n",
         (rest & B2L_JACK_LINE_BIT) != 0, (says & B2L_JACK_LINE_BIT) != 0, (after & B2L_JACK_LINE_BIT) != 0, had,
         ok ? "it gets here" : "it does NOT get here");
+    if (!(rest & B2L_JACK_LINE_BIT)) {
+        struct b2l_aud_txt t = { {0}, 0 };
+        b2l_aud_ts(&t, "B2L JACK: low before that; it had said");
+        for (unsigned i = 0; i < B2L_JACK_EVENTS_N; ++i)
+            if (said[i]) { b2l_aud_ts(&t, " "); b2l_aud_tx(&t, B2L_JACK_EVENTS + i, 4); b2l_aud_ts(&t, ":"); b2l_aud_tx(&t, said[i], 4); }
+        b2l_aud_ts(&t, "\n");
+        b2l_diag_record("%s", t.s);
+    }
     return ok;
 }
 
@@ -243,6 +308,53 @@ static uint32_t b2l_jack_measure(struct b2l_mic *c)
     b2l_diag_record("B2L JACK: on the microphone's contact: %u, %u, %u ohm: %s\n", v[0], v[1], v[2],
         mid >= B2L_JACK_MIC_OHMS ? "a headset with a microphone" : "headphones without one");
     return mid;
+}
+static uint32_t b2l_jack_read32(struct b2l_mic *c, uint32_t reg)
+{
+    uint16_t v[2];
+    b2l_jack_many(c, reg, v, 2, true);
+    return (uint32_t)v[0] << 16 | v[1];
+}
+/* The ohms of what is plugged in, as Samsung's driver has the codec measure them; -1: it did not say. The output is off, MICBIAS2 on. */
+static int32_t b2l_jack_load(struct b2l_mic *c)
+{
+    const uint16_t pins = b2l_mic_read(c, B2L_JACK_HPD_PINS), det = b2l_mic_read(c, B2L_JACK_DET), mode = b2l_mic_read(c, B2L_JACK_DET_MODE);
+    unsigned range = B2L_LOAD_FIRST;
+    uint16_t level = 0;
+    int32_t load = -1;
+    b2l_mic_write(c, B2L_JACK_HPD_PINS, (uint16_t)((pins & 0x0008u) | 0xa551u));       /* ground 1, HPDET2 both ways, output 2, held */
+    b2l_mic_write(c, B2L_JACK_DET_MODE, (uint16_t)(mode | 0x8000u));
+    b2l_mic_write(c, B2L_JACK_DET, (uint16_t)((det & 0x00fcu) | 1u));                  /* its supply as it is; no wait, no average */
+    const uint16_t hpd = (uint16_t)(b2l_mic_read(c, B2L_JACK_HPD) & ~0x0601u);
+    for (; range < B2L_LOAD_RANGES; ++range) {
+        b2l_mic_write(c, B2L_JACK_HPD, (uint16_t)(hpd | range << 9));
+        b2l_mic_write(c, B2L_JACK_HPD, (uint16_t)(hpd | range << 9 | 1u));
+        for (unsigned ms = 0; ms < 300 && !((level = b2l_mic_read(c, B2L_JACK_HPD_LEVEL)) & 0x8000u); ms += 20) b2l_mic_rest(c, 20);
+        if (!(level & 0x8000u) || level == 0xffffu) break;
+        level &= 0x7fffu;
+        if (range + 1 < B2L_LOAD_RANGES && level / 2 >= b2l_load_ranges[range].most) continue;
+        load = b2l_load_ohms(range, b2l_mic_read(c, B2L_JACK_HPD_DAC), level, b2l_jack_read32(c, 0x20004), b2l_jack_read32(c, 0x20006));
+        break;
+    }
+    b2l_mic_write(c, B2L_JACK_DET, (uint16_t)(det & ~1u));
+    IODelay(300);
+    b2l_mic_write(c, B2L_JACK_DET_EVENT, 0x0101);
+    b2l_mic_write(c, B2L_JACK_HPD, (uint16_t)(hpd | B2L_LOAD_FIRST << 9));
+    b2l_mic_write(c, B2L_JACK_HPD_PINS, pins);
+    b2l_mic_write(c, B2L_JACK_DET_MODE, mode);
+    if (load < 0) b2l_diag_record("B2L JACK: the codec did not measure the headphones (range %u, %04x): the usual level\n", range, level);
+    else b2l_diag_record("B2L JACK: %s%d.%02d ohm (range %u): level %02x, output stage %u%s\n", load >= B2L_LOAD_OPEN ? "more than " : "", load / 100, load % 100,
+        range, b2l_load_level(load), b2l_load_stage(load), load <= B2L_LOAD_SHORT ? ", a SHORT: it stays off" : "");
+    return load;
+}
+/* and what follows from them: nothing known, as before */
+static void b2l_jack_loaded(struct b2l_jack *j, int32_t load)
+{
+    const bool known = load >= 0 && load < B2L_LOAD_OPEN;
+    j->load = load; j->loaded_ms = b2l_mic_clock();
+    j->shorted = load >= 0 && load <= B2L_LOAD_SHORT;
+    j->level = known && !j->shorted ? b2l_load_level(load) : B2L_JACK_LEVEL;
+    j->stage = known && !j->shorted ? (uint8_t)b2l_load_stage(load) : 1;
 }
 /* The button that is held: 4 play/pause, 1 louder, 2 quieter (b2l_hid_key()'s numbers), -1 none. */
 static int b2l_jack_button(struct b2l_mic *c)
@@ -375,8 +487,8 @@ static void b2l_jack_sound_down(struct b2l_jack *j, struct b2l_mic *c)
     const bool entered = b2l_mic_enter(c);
     j->flowing = false;
     if (c->clocked & B2L_CODEC_PHONES) {
-        b2l_mic_write(c, 0x0419, 0x0300u | B2L_JACK_LEVEL);     /* muted, slowly; then off */
-        b2l_mic_write(c, 0x041d, 0x0300u | B2L_JACK_LEVEL);
+        b2l_mic_write(c, 0x0419, 0x0300u | j->level);           /* muted, slowly; then off */
+        b2l_mic_write(c, 0x041d, 0x0300u | j->level);
         b2l_mic_rest(c, 12);
         b2l_mic_write(c, 0x0400, (uint16_t)(b2l_mic_read(c, 0x0400) & ~B2L_JACK_OUTPUTS));
         b2l_mic_rest(c, 4);
@@ -398,12 +510,14 @@ static bool b2l_jack_sound_steps(struct b2l_jack *j, struct b2l_mic *c)
     if (!b2l_codec_wake(c, B2L_CODEC_PHONES) || !b2l_codec_clock(c, B2L_CODEC_PHONES)) return false;
     for (unsigned i = 0; i < sizeof(b2l_jack_fix) / sizeof(b2l_jack_fix[0]); ++i) b2l_mic_write(c, b2l_jack_fix[i][0], b2l_jack_fix[i][1]);
     for (unsigned i = 0; i < sizeof(b2l_jack_fix32) / sizeof(b2l_jack_fix32[0]); ++i) b2l_jack_write32(c, b2l_jack_fix32[i].reg, b2l_jack_fix32[i].value);
-    b2l_mic_write(c, 0x0419, 0x0300u | B2L_JACK_LEVEL);
-    b2l_mic_write(c, 0x041d, 0x0300u | B2L_JACK_LEVEL);
+    if (j->stage == 0) for (unsigned i = 0; i < sizeof(b2l_load_low) / sizeof(b2l_load_low[0]); ++i) b2l_mic_write(c, b2l_load_low[i][0], b2l_load_low[i][1]);
+    if (j->stage == 2) for (unsigned i = 0; i < sizeof(b2l_load_high) / sizeof(b2l_load_high[0]); ++i) b2l_mic_write(c, b2l_load_high[i][0], b2l_load_high[i][1]);
+    b2l_mic_write(c, 0x0419, 0x0300u | j->level);
+    b2l_mic_write(c, 0x041d, 0x0300u | j->level);
     if (!b2l_uaif0_on(c) || !b2l_jack_path_on(j, c) || !b2l_jack_steps(c, 8, "output 2", out, sizeof(out) / sizeof(out[0]))) return false;
     if (!j->said) b2l_diag_record("B2L JACK: output 2 on: enables %04x, status %04x\n", b2l_mic_read(c, 0x0400), b2l_mic_read(c, 0x0406));
-    b2l_mic_write(c, 0x0419, 0x0200u | B2L_JACK_LEVEL);
-    b2l_mic_write(c, 0x041d, 0x0200u | B2L_JACK_LEVEL);
+    b2l_mic_write(c, 0x0419, 0x0200u | j->level);
+    b2l_mic_write(c, 0x041d, 0x0200u | j->level);
     return true;
 }
 static bool b2l_jack_sound_up(struct b2l_jack *j, struct b2l_mic *c)
@@ -522,10 +636,12 @@ static bool b2l_jack_ask(struct b2l_jack *j, struct b2l_mic *c, bool *mic)
 {
     const bool entered = b2l_mic_enter(c);
     bool ok = b2l_codec_wake(c, B2L_CODEC_LOOK) && b2l_codec_clock(c, B2L_CODEC_LOOK) && b2l_jack_bias(c);
+    if (!(c->clocked & B2L_CODEC_PHONES)) b2l_jack_loaded(j, -1);
     if (ok) {
         b2l_mic_rest(c, 100);
         *mic = b2l_jack_measure(c) >= B2L_JACK_MIC_OHMS;
         c->headset = *mic;
+        if (!(c->clocked & B2L_CODEC_PHONES)) b2l_jack_loaded(j, b2l_jack_load(c));
         if (!*mic) b2l_jack_bias_off(c);
         j->seen_in = b2l_jack_is_in(c);
     }
@@ -595,6 +711,15 @@ static uint32_t b2l_jack_step(struct b2l_jack *j, struct b2l_mic *c)
         j->looked_ms = now;
         j->alike = in ? 1 : 0;
         return b2l_jack_rest_ms(j);
+    }
+    /* a short is not played on: a plug half in may have gone in the rest of the way, so it is measured again */
+    if (j->want && !j->up && !j->no_sound && j->in && j->shorted) {
+        if (now - j->loaded_ms < B2L_JACK_AGAIN_MS) return B2L_JACK_AGAIN_MS;
+        bool mic = false;
+        IOLockUnlock(j->lock);
+        (void)b2l_jack_ask(j, c, &mic);
+        IOLockLock(j->lock);
+        if (j->shorted) return B2L_JACK_AGAIN_MS;
     }
     /* the output: on when somebody plays, off a while after the last one went */
     if (j->want && !j->up && !j->no_sound && j->in) {

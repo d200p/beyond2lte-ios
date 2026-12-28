@@ -24,8 +24,9 @@
  *   - strength 0 to 10000 is 50 % to 70 % duty; the driver's cap is MAX77705_HAPTIC_CAP_DEFAULT unless haptics_max= gives a
  *     lower or higher one, never above 10000 (Samsung's own maximum);
  *   - a run of the motor (iOS playing without a pause of 30 ms) is cut at MAX77705_HAPTIC_RUN_MS_DEFAULT unless haptics_ms=
- *     gives another, never above MAX77705_HAPTIC_RUN_MS_HARD; after a cut the motor stays still for as long again, whatever
- *     iOS plays, so the motor is never driven for more than half of any stretch of time once a run is cut.
+ *     gives another, never above MAX77705_HAPTIC_RUN_MS_HARD; after a cut the motor stays still for a quarter as long, whatever
+ *     iOS plays. (Round 171: it was cut at 500 ms and still for 500: a ringing telephone stammered. Samsung lets this motor run for
+ *     ten seconds, at up to 75 % duty; here two, at the cap of 62.)
  * The rules themselves (how iOS's sound becomes "run at a strength" or "be still") are every motor's, in
  * hakios.haptic_request.h; here are this chip's numbers for them, and the names the fork's driver calls them by.
  *
@@ -164,6 +165,19 @@ max77705_haptic_pwm(uint32_t strength, uint32_t count, uint32_t *tcntb, uint32_t
 	return true;
 }
 
+/* The same for a strength that may be under zero (round 171): as far on the other side of 50 %, the push the other way. */
+static inline bool
+max77705_haptic_pwm_both(int32_t strength, uint32_t count, uint32_t *tcntb, uint32_t *tcmpb)
+{
+	if (!max77705_haptic_pwm((uint32_t)(strength < 0 ? -strength : strength), count, tcntb, tcmpb)) {
+		return false;
+	}
+	if (strength < 0) {
+		*tcmpb = count - 2 - *tcmpb;    /* high for count - duty ticks where it was duty */
+	}
+	return true;
+}
+
 /* the PWM's period in ticks of a timer running at `tick_hz` (0 when it cannot be worked out) */
 static inline uint32_t
 max77705_haptic_count(uint32_t tick_hz)
@@ -175,8 +189,8 @@ max77705_haptic_count(uint32_t tick_hz)
 
 #define MAX77705_HAPTIC_ACTIVE_US       30000u  /* a write that is not silence keeps the motor going this long */
 #define MAX77705_HAPTIC_SILENT_BELOW    256u    /* a waveform whose loudest sample is no louder is silence */
-#define MAX77705_HAPTIC_RUN_MS_DEFAULT  500u    /* a run is cut here (the 16.5 driver's was 1000) */
-#define MAX77705_HAPTIC_RUN_MS_HARD     1000u   /* ... and never later, whatever haptics_ms= says */
+#define MAX77705_HAPTIC_RUN_MS_DEFAULT  2000u   /* a run is cut here (the 16.5 driver's was 1000) */
+#define MAX77705_HAPTIC_RUN_MS_HARD     5000u   /* ... and never later, whatever haptics_ms= says */
 #define MAX77705_HAPTIC_RUN_MS_LEAST    20u
 
 static const struct haptic_limits max77705_haptic_limits = {

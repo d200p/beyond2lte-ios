@@ -343,6 +343,13 @@ static const char *b2l_path_look(struct b2l_mic *c)     /* what is missing, or n
     else if (!(b2l_aud_rd(c->x, 0x14) & 1u)) no = "ABOX has no way to memory";
     return no;
 }
+/* UAIF0's bit of QCH_DISABLE; the speakers' service changes its own beside it (round 171). The service runs: b2l_path_look. */
+static void b2l_mic_qch(volatile uint8_t *x, uint32_t value)
+{
+    IOSimpleLockLock(b2l_aud_svc.lock);
+    b2l_aud_qch_bits(x, 1u << 2, value);
+    IOSimpleLockUnlock(b2l_aud_svc.lock);
+}
 static const char *b2l_mic_look(struct b2l_mic *c)
 {
     const char *no = b2l_path_look(c);
@@ -597,7 +604,7 @@ static bool b2l_uaif0_on(struct b2l_mic *c)
 
     b2l_aud_wr(x, B2L_MIC_X_UAIF0_CTRL1, B2L_MIC_UAIF0_CTRL1);
     b2l_aud_wr(x, B2L_MIC_X_UAIF0_CTRL0, (c->c0 & ~0x1bu) | 0x14u);         /* master, DATA_MODE; neither side on yet */
-    b2l_aud_wr(x, B2L_AUD_X_QCH_DISABLE, b2l_aud_rd(x, B2L_AUD_X_QCH_DISABLE) | (1u << 2));  /* UAIF0's bit clock stays on */
+    b2l_mic_qch(x, 1u << 2);  /* UAIF0's bit clock stays on */
     if (!(c->told & 4u)) {
         c->told |= 4u;
         b2l_diag_record("B2L MIC: uaif0 bclk %llu Hz (%llu / %llu), ctrl0 %08x > %08x ctrl1 %08x > %08x, qch_disable %08x > %08x\n",
@@ -614,7 +621,7 @@ static void b2l_uaif0_off(struct b2l_mic *c, uint32_t who)
     b2l_aud_wr(x, B2L_MIC_X_UAIF0_CTRL0, c->c0);
     b2l_aud_wr(x, B2L_MIC_X_UAIF0_CTRL1, c->c1);
     /* only UAIF0's bit: the others are the loudspeaker's */
-    b2l_aud_wr(x, B2L_AUD_X_QCH_DISABLE, (b2l_aud_rd(x, B2L_AUD_X_QCH_DISABLE) & ~(1u << 2)) | (c->qch & (1u << 2)));
+    b2l_mic_qch(x, c->qch & (1u << 2));
     b2l_aud_bits(c->pins, 0x00, 0xffff0u, c->pin_con & 0xffff0u);
     b2l_aud_bits(c->pins, 0x08, 0xffff0u, c->pin_pud & 0xffff0u);
     b2l_aud_wr(c->cmu, B2L_MIC_A_BCLK_UAIF0, c->gate);

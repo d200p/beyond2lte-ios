@@ -8,7 +8,7 @@
  * What is checked: the cap and the run cut for every kind of number asked for; the strength for every peak between the
  * floor and the cap, rising, to the numbers worked out by hand; the loudest sample, the most negative one included; a tap
  * held for exactly the time a write is worth; silence, a write from the future and a rest starting nothing; a run cut and
- * rested as long, and never more than half of any window driven while iOS plays without a pause; the driver's own three
+ * rested a quarter as long, and never more than four fifths of any window driven while iOS plays without a pause; the driver's own three
  * effects held to a driver's cap and cut.
  */
 #include <stdio.h>
@@ -66,7 +66,7 @@ test_tap(void)
 	CHECK(haptic_step(&lim, &r, 16500, 16500, 32768, &s) == HAPTIC_GO, "a clock that went back");
 }
 
-/* iOS playing without a pause: every run and rest exactly run_ms, at each length */
+/* iOS playing without a pause: every run exactly run_ms, every rest a quarter of it, at each length */
 static void
 test_cut(void)
 {
@@ -75,7 +75,7 @@ test_cut(void)
 	for (unsigned i = 0; i < sizeof(asked) / sizeof(asked[0]); i++) {
 		static uint8_t on[8000];
 		struct haptic_run r = { .run_ms = asked[i] };
-		uint32_t want = haptic_run_ms(&lim, asked[i]), s = 0;
+		uint32_t want = haptic_run_ms(&lim, asked[i]), s = 0, rest = (want + 3) / 4;
 		unsigned length = 0;
 		int before = HAPTIC_STILL;
 
@@ -83,7 +83,7 @@ test_cut(void)
 			uint64_t t = 1000000u + ms * 1000u;
 			int now = haptic_step(&lim, &r, t, t, 20000, &s);
 			if (now != before && ms > 0) {
-				CHECK(length == want, "asked for %u ms: %s for %u ms", asked[i], before == HAPTIC_GO ? "a run" : "a rest", length);
+				CHECK(length == (before == HAPTIC_GO ? want : rest), "asked for %u ms: %s for %u ms", asked[i], before == HAPTIC_GO ? "a run" : "a rest", length);
 				length = 0;
 			}
 			before = now;
@@ -91,13 +91,13 @@ test_cut(void)
 			CHECK(length <= want, "asked for %u ms: %u ms and going", asked[i], length);
 			on[ms] = now == HAPTIC_GO;
 		}
-		CHECK(r.cuts >= 8000 / want / 2 - 1 && r.runs >= r.cuts, "asked for %u ms: %u cuts of %u runs", asked[i], r.cuts, r.runs);
-		for (unsigned w = 0; w + 2 * want <= 8000; w++) {
+		CHECK(r.cuts >= 8000 / (want + rest) - 1 && r.runs >= r.cuts, "asked for %u ms: %u cuts of %u runs", asked[i], r.cuts, r.runs);
+		for (unsigned w = 0; w + want + rest <= 8000; w++) {
 			unsigned driven = 0;
-			for (unsigned j = w; j < w + 2 * want; j++) {
+			for (unsigned j = w; j < w + want + rest; j++) {
 				driven += on[j];
 			}
-			CHECK(driven <= want, "asked for %u ms: driven %u of %u ms from %u", asked[i], driven, 2 * want, w);
+			CHECK(driven <= want, "asked for %u ms: driven %u of %u ms from %u", asked[i], driven, want + rest, w);
 		}
 	}
 }

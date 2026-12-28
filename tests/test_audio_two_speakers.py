@@ -77,11 +77,11 @@ extern "C" void b2l_diag_record(const char *f, ...) {
  if (n > sizeof(logged) - 700) n = 0;
  int k = vsnprintf(logged + n, sizeof(logged) - n, f, a); va_end(a); assert(k > 0 && k < 640);
 }
-static uint32_t arg_max = ~0u, arg_top = ~0u, arg_boost = ~0u, arg_gain = ~0u, arg_rest = ~0u, arg_dsp = ~0u;
+static uint32_t arg_max = ~0u, arg_top = ~0u, arg_boost = ~0u, arg_gain = ~0u, arg_rest = ~0u, arg_dsp = ~0u, arg_nap = ~0u;
 static bool PE_parse_boot_argn(const char *n, void *v, int size) {
  const uint32_t *from = !strcmp(n, "b2l_audio_max") ? &arg_max : !strcmp(n, "b2l_audio_top") ? &arg_top :
      !strcmp(n, "b2l_audio_boost") ? &arg_boost : !strcmp(n, "b2l_audio_gain") ? &arg_gain :
-     !strcmp(n, "b2l_audio_rest") ? &arg_rest : !strcmp(n, "b2l_audio_dsp") ? &arg_dsp : NULL;
+     !strcmp(n, "b2l_audio_rest") ? &arg_rest : !strcmp(n, "b2l_audio_nap") ? &arg_nap : !strcmp(n, "b2l_audio_dsp") ? &arg_dsp : NULL;
  if (from == NULL || *from == ~0u) return false;
  assert(size == 4); memcpy(v, from, 4); return true;
 }
@@ -230,16 +230,41 @@ static void bus_edges(uint32_t con) {
  }
 }
 static uint8_t abox[0x2000];
+/* RDMA0 as it is told: it says that it goes, and that it has stopped, a few looks later, and begins at the start of the ring.
+ * It needs UAIF1's clock for both. The microphones' bit of QCH_DISABLE is somebody else's. */
+static struct { unsigned after, looks, deaf; bool on, wants; unsigned starts, stops, bad; } reader;
+#define X_RDMA0 0x1000
+#define X_UAIF1 0x0510
+#define X_QCH   0x0038
+static uint32_t abox_get(uint32_t off) { uint32_t v; memcpy(&v, abox + off, 4); return v; }
+static void abox_put(uint32_t off, uint32_t v) { memcpy(abox + off, &v, 4); }
+static bool uaif1_clock(void) { return (abox_get(X_UAIF1) & 1) && (abox_get(X_QCH) & 8); }
+static void reader_step(void) {
+ if (reader.wants == reader.on || reader.deaf) return;
+ if (reader.looks) { reader.looks--; return; }
+ if (!uaif1_clock()) { reader.bad++; return; }
+ reader.on = reader.wants;
+ if (reader.on) reader.starts++; else reader.stops++;
+ abox_put(X_RDMA0 + 0x30, reader.on ? 1u << 31 : 0);
+}
+static void abox_wrote(uint32_t off, uint32_t was, uint32_t v) {
+ if (off == X_RDMA0) { assert(!((was ^ v) & ~1u)); if (reader.wants != (v & 1)) reader.looks = reader.after; reader.wants = v & 1; }
+ if (off == X_UAIF1) assert(!((was ^ v) & ~1u));
+ if (off == X_QCH) { assert(locked && !((was ^ v) & ~8u)); }
+ if ((off == X_UAIF1 || off == X_QCH) && reader.on && !uaif1_clock()) reader.bad++;       /* the clock taken from under it */
+}
 static uint32_t b2l_aud_rd(volatile uint8_t *b, uint32_t off) {
  uint32_t v;
  if (b == pins && off == 0x0e4) {
   if (clock_held && --clock_held == 0) { memcpy(&v, pins + 0x0e0, 4); bus_edges(v); }
   return (scl ? 1u << 6 : 0) | (sda_master && !slave_low && !data_held ? 1u << 7 : 0);
  }
+ if (b == abox && off == X_RDMA0 + 0x30) reader_step();
  memcpy(&v, (const uint8_t *)b + off, 4); return v;
 }
 static bool stranger;                   /* the iris's bus is two other pins of this bank (the camera's driver, round 152) */
 static void b2l_aud_wr(volatile uint8_t *b, uint32_t off, uint32_t v) {
+ if (b == abox) { const uint32_t was = abox_get(off); abox_put(off, v); abox_wrote(off, was, v); return; }
  memcpy((uint8_t *)b + off, &v, 4);
  if (b == pins && off == 0x0e0) {
   bus_edges(v);
@@ -283,6 +308,8 @@ static void boot(void) {
   d->on = d->open = d->mute = d->lost = false; d->key = d->factory = d->stop_at = d->went = d->paused = d->refused = d->transfers = d->longest = 0;
  }
  refuse_at = 0;
+ memset(&reader, 0, sizeof(reader)); reader.on = reader.wants = true;
+ abox_put(X_RDMA0, 0x80001); abox_put(X_UAIF1, 5); abox_put(X_QCH, 0xc);
  rdma_at(100);
  b2l_aud_top_trimmed = top_trimmed;
  assert(b2l_aud_svc_start(&bus, abox, ring));
@@ -358,11 +385,11 @@ int main(void) {
 
  /* the top one's boost converter says an error: the top one goes, alone; no boost from the next time on */
  *amp_reg(&amps[1], 0x10010) |= 0x40;                      /* BST_OVP */
- play(1000, -2000, 64); steps(10);
+ play(1000, -2000, 64); steps(60);
  assert(s->amps == 1 && s->top_faults == 1 && !s->faults && !s->dead && s->amp_on && !s->boost && !s->top_on);
  assert(!is_up(1) && (amp_get(1, 0x02018) & 0x31) == 0 && volume(1) == 0x4cf);
  assert(is_up(0) && (amp_get(0, 0x02018) & 0x31) == 0x21 && volume(0) == 0);
- assert(strstr(logged, "ios-top-off amp-error value=00000040") && strstr(logged, "boost-off-until-reboot"));
+ assert(strstr(logged, "ios-top-off amp-error value=00000040") && strstr(logged, "boost-off-30s") && strstr(logged, "rcv@41 off for 30 s"));
  const unsigned top_writes = amps[1].writes;
  memset(ring, 0, sizeof(ring)); s->wvalid = false;
  play(1000, -2000, 64);
@@ -377,7 +404,7 @@ int main(void) {
  assert(amps[1].writes == top_writes && !is_up(1));
  /* an error of the bottom one: everything down, as before this round */
  *amp_reg(&amps[0], 0x10010) |= 0x80000000u;               /* AMP_SHORT */
- steps(10);
+ steps(60);
  assert(!s->amp_on && s->faults == 1 && !s->dead && !is_up(0) && strstr(logged, "ios-fault amp-error value=80000000 faults=1"));
 
  /* the top amplifier not answering when the sound starts: the bottom one plays */
@@ -409,7 +436,7 @@ int main(void) {
   assert(is_up(0) && is_up(1));
   s->sound_tick = s->tick;
   clock_held = late ? ~0u : 1200;
-  steps(10);
+  steps(60);
   assert(!s->amp_on && s->faults == 1 && !s->dead && strstr(logged, "ios-fault i2c"));
   assert(s->bus.stuck == (late != 0) && s->top_on == (late != 0));
   if (late) { assert(is_up(0) && is_up(1) && !b2l_aud_idle(s)); clock_held = 1; steps(100); }
@@ -446,7 +473,7 @@ int main(void) {
  for (unsigned i = 0; i < 3; i++) {
   play(1000, 1000, 64); steps(2);
   assert(s->amp_on && is_up(0) && !s->dead);
-  s->sound_tick = s->tick; *amp_reg(&amps[0], 0x10010) |= 0x80000000u; steps(10);
+  s->sound_tick = s->tick; *amp_reg(&amps[0], 0x10010) |= 0x80000000u; steps(60);
   assert(!s->amp_on && s->faults == i + 1 && s->hurt == i + 1 && s->dead == (i == 2));
   steps(3000);
  }
@@ -687,7 +714,7 @@ int main(void) {
  boot();
  while (b2l_aud_guard_pending(s)) steps(1);
  play(1000, 1000, 64); steps(2);
- s->sound_tick = s->tick; clock_held = 1200; steps(10);
+ s->sound_tick = s->tick; clock_held = 1200; steps(60);
  assert(s->faults == 1 && !s->amp_on && !is_up(0) && !is_up(1));
  steps(3000);
  play(1000, 1000, 64); steps(2);
@@ -705,6 +732,88 @@ int main(void) {
   assert(!is_up(0) && !is_up(1));
  }
  stranger = false;
+
+ /* ---- round 171 ---- */
+ /* a speaker that is warm says so and plays on; the word is let go of */
+ have_plan = false;
+ boot(); play(1000, 1000, 64); steps(2);
+ *amp_reg(&amps[0], 0x10010) |= 0x8000; s->sound_tick = s->tick; steps(60);
+ assert(s->amp_on && !s->faults && s->warm == 1 && s->boost && is_up(0) && !(amp_get(0, 0x10010) & 0x8000));
+ assert(strstr(logged, "bot@40 says it is getting warm (1 so far)"));
+ /* what an error of the converter put out comes back after thirty seconds, twice; the top speaker with it; a short never */
+ boot();
+ for (unsigned i = 0; i < 3; i++) {
+  play(1000, 1000, 64); steps(2);
+  assert(s->amps == 3 && s->boost && s->top_on && is_up(1));
+  *amp_reg(&amps[1], 0x10010) |= 0x80; s->sound_tick = s->tick; steps(60);
+  assert(s->amp_on && s->amps == 1 && !s->boost && !is_up(1) && s->boost_falls == i + 1 && s->top_faults == i + 1);
+  assert((s->boost_at == 0) == (i == 2) && (s->top_at == 0) == (i == 2));
+  steps(320); assert(!s->amp_on && !s->boost && s->amps == 1);                /* not before its time */
+  steps(2700);
+ }
+ assert(!s->boost && s->amps == 1 && strstr(logged, "boost-off-until-reboot") && strstr(logged, "rcv@41 off until reboot"));
+ play(1000, 1000, 64); steps(4); assert(s->amp_on && !is_up(1) && (amp_get(0, 0x02018) & 0x31) == 0x01);
+ boot(); play(1000, 1000, 64); steps(2);
+ *amp_reg(&amps[1], 0x10010) |= 0x100; s->sound_tick = s->tick; steps(60);
+ assert(!s->boost && !s->boost_at && strstr(logged, "boost-off-until-reboot"));
+ /* music: the thread's step may be four of the old ones: nothing played twice, nothing zeroed before it is played */
+ boot(); at = 100;
+ assert(b2l_aud_pause(s) == 10); play(1000, 1000, 512); assert(b2l_aud_pause(s) == 10); TURN(2);
+ assert(s->amp_on && s->top_on && b2l_aud_pause(s) == 40);
+ b2l_audio_volume_set(8, 0); assert(b2l_aud_pause(s) == 10); TURN(1); assert(b2l_aud_pause(s) == 40);
+ s->stride = 4;
+ for (unsigned i = 0; i < 400; i++) {
+  for (unsigned k = 0; k < 4; k++) play(1000, 1000, 480);
+  const uint32_t t0 = s->tick; at += 1920; rdma_at(at % B2L_AUD_RING_FRAMES); b2l_aud_svc_step(s);
+  assert(s->tick == t0 + 4 && s->amp_on && !s->faults && !s->lost && s->resyncs == 1);
+  for (uint32_t f = i ? at % B2L_AUD_RING_FRAMES : (s->wpos + B2L_AUD_RING_FRAMES - 1920) % B2L_AUD_RING_FRAMES; f != s->wpos; f = (f + 1) % B2L_AUD_RING_FRAMES)
+   if (i > 1) assert(ring[4 * f + 1] == 1000 * 65536);
+  for (uint32_t f = s->wpos; f != s->zpos; f = (f + 1) % B2L_AUD_RING_FRAMES) if (i > 5) assert(ring[4 * f + 1] == 0);
+ }
+ s->stride = 0;
+ /* nothing plays: the ring's reader stops, then its clock, never the other way round; the first sound starts both, whole,
+  * though it comes in pieces and the reader says only later that it goes */
+ for (unsigned after = 0; after < 12; after++) {
+  boot(); reader.after = after;
+  play(1000, 1000, 64); at = 100; TURN(400);
+  assert(b2l_aud_idle(s) && s->naps);
+  unsigned n = 0;
+  do { b2l_aud_nap_step(s); assert(++n < 8); } while (s->nap == B2L_AUD_STOPPING);
+  if (after > 4) {                                          /* it does not stop in time: on again, for good */
+   assert(s->nap == B2L_AUD_UP && !s->naps && reader.wants && uaif1_clock() && !reader.bad); continue;
+  }
+  assert(s->nap == B2L_AUD_NAP && reader.stops == 1 && !reader.bad && !(abox_get(X_UAIF1) & 1) && abox_get(X_QCH) == 4 && (abox_get(X_UAIF1) & 4));
+  steps(5); assert(b2l_aud_idle(s) && s->nap == B2L_AUD_NAP);
+  s->asleep = true; woken = 0;
+  assert(cycle(1024) == 0 && woken == 1 && s->nap == B2L_AUD_UP && s->fresh);
+  assert(s->wpos == B2L_AUD_LEAD + 1024 && uaif1_clock() && abox_get(X_QCH) == 0xc);
+  play(700, 700, 256); assert(s->wpos == B2L_AUD_LEAD + 1024 + 256 && s->resyncs == 2);
+  for (unsigned i = 0; i < 12 && !reader.on; i++) (void)b2l_aud_rpos(abox);
+  assert(reader.starts == 1 && !reader.bad);
+  steps(2); assert(s->amp_on && !s->lost);
+  at = 0;
+  while (at < B2L_AUD_LEAD + 1024) { for (unsigned i = 0; i < 256; i++) assert(ring[4 * (B2L_AUD_LEAD + 1024 + i) + 1] == 700 * 65536); TURN(1); }
+  TURN(400); for (unsigned i = 0; i < 4 * B2L_AUD_RING_FRAMES; i++) assert(ring[i] == 0);
+  assert(b2l_aud_idle(s) && s->naps);
+ }
+ /* written while it is stopping: it starts again as soon as it has stopped, and nothing is lost */
+ boot(); reader.after = 2; play(1000, 1000, 64); at = 100; TURN(400);
+ b2l_aud_nap_step(s); assert(s->nap == B2L_AUD_STOPPING);
+ play(900, 900, 512); assert(!s->lost && s->wpos == B2L_AUD_LEAD + 512);
+ while (s->nap == B2L_AUD_STOPPING) b2l_aud_nap_step(s);
+ assert(s->nap == B2L_AUD_UP && reader.stops == 1 && !reader.bad);
+ play(900, 900, 64); assert(s->wpos == B2L_AUD_LEAD + 576);
+ for (unsigned i = 0; i < 6; i++) (void)b2l_aud_rpos(abox);
+ assert(reader.on && reader.starts == 1);
+ for (unsigned i = 0; i < 576; i++) assert(ring[4 * (B2L_AUD_LEAD + i) + 1] == 900 * 65536);
+ /* it does not start again: told once more, and no nap after that */
+ boot(); play(1000, 1000, 64); at = 100; TURN(400);
+ while (s->nap != B2L_AUD_NAP) b2l_aud_nap_step(s);
+ reader.deaf = 1; play(1000, 1000, 64); steps(4); assert(s->naps);
+ steps(2); assert(!s->naps && reader.wants);
+ reader.deaf = 0; for (unsigned i = 0; i < 3; i++) (void)b2l_aud_rpos(abox);
+ assert(reader.on && !reader.bad);
+ arg_nap = 0; boot(); arg_nap = ~0u; assert(s->rest && !s->naps);
  puts("PASS");
  return 0;
 }

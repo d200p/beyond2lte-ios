@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * The blocks of the chip that nothing here uses, switched off (round 148). Boot 156 drew 383 mA with the display off and the
  * processors 3 % busy, and all sixteen blocks of b2l_domains.h had power: the boot chain leaves them on, and stock switches
- * off the ones without a user as its drivers come up. These nine are the neural processor's, the signal processor's, the part
+ * off the ones without a user as its drivers come up. These ten are the neural processor's, the signal processor's, the part
  * of the image processor that makes finished pictures (iOS makes them itself from the sensor's), the vision one and the 2D
  * one: no file here has an address of theirs. Not among them: audio, display, g3d, fsys0a (USB), isppre (the cameras'
- * receiver), mfc (video), and vts, the microphones' wake word: whether audio does without it is not known.
+ * receiver) and mfc (video). Round 171: vts, the microphones' wake word, is the tenth. Stock has it on only while it listens
+ * for that word: an ordinary recording goes codec, UAIF0, WDMA, and only a phone whose tree says "share vts sram" lets
+ * the sound's block borrow its memory; this one's does not.
  *
  * As stock does it, and as b2l_camera.c does with its own: the secure monitor is told first, which keeps what it has set in
  * there; then the setting's bit 0; then the state in the next word. A child goes before its parent (npu1 before npu0, dsps
@@ -19,7 +21,7 @@
 #include <stdint.h>
 #include "b2l_domains.h"
 
-#define B2L_BLOCKS_OFF_COUNT    9u
+#define B2L_BLOCKS_OFF_COUNT    10u
 #define B2L_BLOCKS_OFF_WAIT_US  20000u
 
 struct b2l_block {
@@ -36,6 +38,7 @@ static const struct b2l_block b2l_blocks_off[B2L_BLOCKS_OFF_COUNT] = {
 	{ 0x2400, 0x17710204 },         /* isphq */
 	{ 0x2580, 0x18070204 },         /* iva */
 	{ 0x2300, 0x18a10204 },         /* g2d */
+	{ 0x2a80, 0x15410204 },         /* vts */
 };
 
 struct b2l_blocks_io {

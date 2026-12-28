@@ -543,3 +543,27 @@ speaker), `b2l_audio_boost=0`, `b2l_audio_max=48`, `b2l_audio_gain=13`.
 
 Test: `tests/test_audio_two_speakers.py` runs the service on two made-up
 amplifiers, the bus followed wire by wire.
+
+## Round 171: what Samsung's own kernel does for the sound, and this one did not
+
+Read whole for this round: the sound part of the phone's stock kernel (102 files). Written here, tried on made-up devices only:
+
+- **Nothing plays, nothing runs.** RDMA0 read a silent ring out of the memory and UAIF1 clocked it out to two amplifiers in standby, day and
+  night. After five looks a second apart that find nothing to do, RDMA0 is stopped, and once it has stopped UAIF1's bit clock too. The first
+  write starts both by itself and loses nothing, however late RDMA0 says that it goes. If it does not stop, or not start again, it is left
+  on for that boot. `b2l_audio_nap=0`: never. The power domain and the PLL stay on (the microphones and the jack stand on them).
+- **The wake word's block (`vts`)** is the tenth block switched off at the start: only that word uses it.
+- **A warm speaker plays on.** Bit 15 of the amplifiers' errors is a warning; it was treated as a fault, so a warm speaker was silent for
+  30 s, and the third time until the next boot.
+- **An error of the boost converter** puts the converter out for 30 s, twice, and only then until the next boot; so for the top speaker. A
+  short is final at once, as before.
+- **While music plays** the service looks every 40 ms, not every 10, and at the amplifiers twice a second, not ten times.
+- **The vibration follows the waveform** (`haptic/b2l_haptic_shape.h`): windows of 2 ms, not 30 ms from every write, and at the end the motor is
+  held back with the push reversed, as stock does. A run is cut at 2 s, not 0.5.
+- **The jack's line does get here.** 127 tries of 127 had found it low before anybody spoke: the chip lets through a good many events of its own
+  until it is told not to, and any of them holds the line. All are shut and taken back now, the clamp's alone is open. So the jack is no longer
+  asked every two seconds.
+- **Headphones get their own level** (`b2l_phones_load.h`): the codec measures their ohms at each plug and the level and the output stage follow Samsung's
+  tables. A short is not played on, and is measured again every 5 s while iOS plays.
+
+Not done: water in the jack; the sound's domain and PLL off (stage two of the nap).

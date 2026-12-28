@@ -75,7 +75,10 @@ static uint64_t reset_off_us, fll_on_us; static bool awake;
  * its other supply feeds: they live on when the core's goes, and end with the reset. */
 static int plug, button = -1; static bool jack_allowed, said_started, clamp_was, no_line, no_bias, deaf_watch;
 static uint64_t det_on_us; static unsigned long fixes32;
-static bool kept(uint32_t r) { return r == 0x2d3 || r == 0x2c6 || r == 0x1a06 || (r >= 0x1800 && r < 0x1810) || (r >= 0x1840 && r < 0x1850); }
+static bool kept(uint32_t r) { return r == 0x2d3 || r == 0x2c6 || r == 0x1a06 || (r >= 0x1800 && r < 0x1821) || (r >= 0x1840 && r < 0x1861); }
+/* what the chip lets through until it is told (its own table), and what it says by itself: its clock is there, its outputs are on */
+static bool talks;
+static bool speaks() { for (uint32_t r = 0x1800; r < 0x1821; r++) if (codec[r] & (r == 0x1800 ? 0xffff : r == 0x1806 ? 0x3f : talks ? 0xffff : 0) & ~codec[r + 0x40]) return true; return false; }
 static bool watching() { return (codec[0x2d3] & 3) == 3 && (codec[0x2c6] & 15) == 8; }
 static bool clamp_open() { return !(plug && watching()); }                      /* bit 4 of 0x1886: nothing in the jack */
 static void jack_moved() {
@@ -84,7 +87,7 @@ static void jack_moved() {
 }
 static bool line_stuck, line_wakes;                                             /* the line is down whenever the core is on, and says nothing (boots 162 to 166) */
 static uint64_t raw_late;                                                      /* so long after the core comes on the clamp is said to be shut */
-static bool line_low() { return line_stuck || (line_wakes && awake) || (!no_line && ((codec[0x1800] & 0x80 & ~codec[0x1840]) || (codec[0x1806] & 0x3f & ~codec[0x1846]))); }
+static bool line_low() { return line_stuck || (line_wakes && awake) || (!no_line && speaks()); }
 static bool bias2() { return !no_bias && (codec[0x213] & 0x7e0) == 0x480 && (codec[0x200] & 1) && (codec[0x219] & 0x81eb) == 0x81a9 && (codec[0x21e] & 3) == 3 && !(codec[0x2c6] & 16) && (codec[0x100] & 0x43) == 0x42; }
 static uint32_t shifted_hi, clocks; static uint64_t shifted; static uint32_t miso; static uint16_t answer; static bool selected;
 static unsigned codec_writes, deaf;
@@ -104,14 +107,31 @@ static bool fll_locked() {
 static bool input_on() {
  return !wrong.no_input && fll_locked() && (codec[0x101] & 0x40) && (codec[0x200] & 1) && (codec[0x218] & 1);
 }
+/* the ohms of what is plugged in: the chip's own way there, asked for in one range after the other */
+static double plug_ohms = 20; static bool no_ohms; static uint32_t otp[2]; static unsigned hpd_asked; static uint64_t hpd_us;
+static uint16_t codec_get32(uint32_t r) { assert(r >= 0x20004 && r <= 0x20008); if (r == 0x20008) return 0; const uint32_t v = otp[(r - 0x20004) / 2]; return (uint16_t)(r & 1 ? v : v >> 16); }
+static bool hpd_set() { return (codec[0x299] & 0xfff7) == 0xa551 && (codec[0x2a2] & 0x8007) == 0x8001 && (codec[0x2a3] & 0xff03) == 1 && (codec[0x2a3] & 0xf0) == 0x40 && !(codec[0x400] & 12) && bias2() && fll_locked(); }
+static uint16_t hpd_dac(unsigned range) {
+ static const double c[4][6] = { { 1007000, -7200, 4005, 69300000, 381150, 600000 }, { 1007000, -7200, 7975, 69600000, 382800, 600000 },
+     { 9744000, -79500, 7300, 62900000, 345950, 600000 }, { 100684000, -949400, 7300, 63200000, 347600, 600000 } };
+ const double *k = c[range], o = 128 - (double)(otp[0] >> 8 * range & 255), g = 128 - (double)(otp[1] >> (range < 2 ? 0 : 8) & 255);
+ const double n = (k[0] + k[1] * o / 4) * 1e6 / ((plug_ohms + 33) * 1e6 + k[5]);
+ return (uint16_t)((n + 1e12 / (k[3] + k[4] * g / 4)) * k[2] / 1e6 + 0.0);
+}
 static uint16_t codec_get(uint32_t r) {
+ if (r >= 0x20000) return codec_get32(r);
  if (wrong.codec_gone || !awake || now_us - reset_off_us < 2000) return 0xffff;
  assert(r < 0x2000);
  if (r == 0) return 0x6371;
- if (now_us - reset_off_us > 8000 && !said_started) { said_started = true; codec[0x1800] |= 0x80; }
+ if (now_us - reset_off_us > 8000 && !said_started) { said_started = true; codec[0x1800] |= talks ? 0x180 : 0x80; if (talks) { codec[0x180b] |= 3; codec[0x1814] |= 1; } }
  if (r == 0x1880) return said_started ? 0x80 : 0;
  if (r == 0x1886) { assert(jack_allowed); return clamp_open() && now_us - reset_off_us >= raw_late ? 0x10 : 0; }
  if (r == 0x1805) { if ((codec[0x2a3] & 1) && bias2() && fll_locked() && now_us - det_on_us > 25000) codec[r] |= 0x100; return codec[r]; }
+ if (r == 0x29c || r == 0x29d) {
+  const unsigned range = codec[0x29b] >> 9 & 3; const double all = plug_ohms + 33; static const double most[4] = { 30, 100, 1000, 10000 };
+  if (no_ohms || !hpd_set() || !(codec[0x29b] & 1) || now_us - hpd_us < 45000) return 0;
+  return r == 0x29d ? hpd_dac(range) : (uint16_t)(0x8000 | (unsigned)((all < most[range] ? all : most[range]) * 2));
+ }
  if (r == 0x2ab) return (codec[0x2a3] & 1) || !(codec[0x1805] & 0x100) ? 0 : !(codec[0x2a2] & 0x8000) || (codec[0x2a2] & 0x77) != 1 ? 0 : plug == 2 ? 0x40 : 0x03;
  if (r == 0x2a5) return (codec[0x2a3] & 1) && bias2() && fll_locked() && !(codec[0x2a2] & 0x8000) ? 2 | (plug ? 1 : 0) | (button >= 0 ? 4u << button : 0x400) : 0;
  if (r == 0x1881) return fll_locked() ? 0x100 : 0;
@@ -122,9 +142,10 @@ static void codec_put(uint32_t r, uint16_t v) {
  codec_writes++;
  if (!awake) return;
  assert(r < 0x2000);
- if ((r >= 0x1800 && r < 0x1810)) { codec[r] = codec[r] & ~v; return; }          /* what it has to say: a 1 takes it back */
+ if ((r >= 0x1800 && r < 0x1821)) { codec[r] = codec[r] & ~v; return; }          /* what it has to say: a 1 takes it back */
  if (deaf_watch && r == 0x2c6) return;
  if (r == 0x2a3 && (v & 1) && !(codec[r] & 1)) det_on_us = now_us;
+ if (r == 0x29b && (v & 1)) { assert(hpd_set() || no_bias); hpd_us = now_us; hpd_asked++; }
  if (r == 0x172) v &= 0x7fff;
  if (r == 0x321 || r == 0x329) v &= 0x1ff;
  if (r == 0x708 && wrong.stuck_reg) return;
@@ -134,7 +155,7 @@ static void codec_put(uint32_t r, uint16_t v) {
 }
 static void codec_reset() {
  memset(codec, 0, sizeof codec); codec[0x171] = 0x0002; codec[0x321] = 0x0280 & 0x1ff; codec[0x1708] = 0x2001; codec[0x504] = 0; codec[0x21c] = 0x2222; codec[0x30c] = 2; codec[0x309] = 0x22;
- codec[0x219] = 0xe6; codec[0x21e] = 0x22; codec[0x2c6] = 0x210; codec[0x1846] = 0x0f3f; codec[0x1840] = 0x1200; codec[0x419] = codec[0x41d] = 0x180; codec[0x408] = 0x40; codec[0x41a] = 5; codec[0x448] = 0x3f;
+ codec[0x219] = 0xe6; codec[0x21e] = 0x22; codec[0x2c6] = 0x210; codec[0x1846] = 0x0f3f; codec[0x1840] = 0x1200; codec[0x1841] = 0x77e0; codec[0x1845] = 0x301; codec[0x184b] = 0x33f; codec[0x184e] = 0x1000; codec[0x419] = codec[0x41d] = 0x180; codec[0x408] = 0x40; codec[0x41a] = 5; codec[0x448] = 0x3f;
 }
 static void core_off() {                                                        /* its core without supply, its reset not held */
  static uint16_t keep[0x2000]; memcpy(keep, codec, sizeof codec); codec_reset();
@@ -157,9 +178,8 @@ static void spi_edges(uint32_t was, uint32_t is) {                            /*
  if (garbled) { miso = 1; if (!cs) return; garbled = selected = false; return; }
  if (cs) {
   if (!cs_was && !selected) deaf++;                                           /* a word whose beginning it never saw */
-  if (selected && clocks == 80) { assert(shifted_hi >= 0x3000 && shifted_hi < 0x3200); fixes32 += (uint32_t)shifted; selected = false; return; }
-  if (selected && clocks == 64 && !(shifted_hi >> 31)) codec_put(shifted_hi, (uint16_t)shifted);
-  assert(!selected || clocks == 64);
+  if (selected && clocks == 80 && !(shifted_hi >> 31)) { assert(shifted_hi >= 0x3000 && shifted_hi < 0x3200); fixes32 += (uint32_t)shifted; selected = false; return; }
+  assert(!selected || (clocks >= 64 && clocks % 16 == 0));
   selected = false; return;
  }
  if (cs_was) { assert(!clk); selected = true; clocks = 0; shifted = 0; shifted_hi = 0; miso = 1; return; }
@@ -168,9 +188,12 @@ static void spi_edges(uint32_t was, uint32_t is) {                            /*
   assert(((was >> 5) & 1) == ((is >> 5) & 1));                                /* the data stands when the clock rises */
   shifted = shifted << 1 | ((is >> 5) & 1); clocks++;
   if (clocks == 32) shifted_hi = (uint32_t)shifted;
-  if (clocks == 48) answer = shifted_hi >> 31 ? codec_get(shifted_hi & 0x7fffffff) : 0;
+  /* more words after the first are the next registers' */
+  const uint32_t word = (clocks - 48) / 16;
+  if (clocks >= 48 && clocks % 16 == 0) answer = shifted_hi >> 31 ? codec_get((shifted_hi & 0x7fffffff) + word) : 0;
+  if (clocks >= 64 && clocks % 16 == 0 && shifted_hi < 0x3000) codec_put(shifted_hi + word - 1, (uint16_t)shifted);
  }
- if (!clk && old && clocks >= 48 && clocks < 64) miso = (answer >> (63 - clocks)) & 1;
+ if (!clk && old && clocks >= 48) miso = (answer >> (15 - clocks % 16)) & 1;
 }
 
 /* the ring: what the sound block writes goes to memory; the processor sees it when the cache was cleaned */

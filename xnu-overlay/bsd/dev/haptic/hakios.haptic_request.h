@@ -17,7 +17,8 @@
  *
  * On a computer: tools/haptic-request-test.sh.
  *
- * S10 port, round 136: from Scion-Project/scion-kernel (drivers/haptic, MIT-0), unchanged but for this paragraph.
+ * S10 port, round 136: from Scion-Project/scion-kernel (drivers/haptic, MIT-0), unchanged but for this paragraph and, since round 171, the rest
+ * after a cut: a quarter of the run, not as long again.
  */
 #ifndef HAKIOS_HAPTIC_REQUEST_H
 #define HAKIOS_HAPTIC_REQUEST_H
@@ -112,7 +113,7 @@ haptic_step(const struct haptic_limits *l, struct haptic_run *s, uint64_t now_us
 	if (s->on && now_us >= s->on_since_us && now_us - s->on_since_us >= run_us) {
 		s->on = false;
 		s->cuts++;
-		s->rest_until_us = now_us + run_us;
+		s->rest_until_us = now_us + run_us / 4;
 		return HAPTIC_STILL;
 	}
 	if (!wanted) {
