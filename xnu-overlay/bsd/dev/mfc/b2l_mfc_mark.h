@@ -34,6 +34,21 @@ b2l_mfc_mark_make(char out[B2L_MFC_MARK_BYTES], char state, const uint8_t digest
 	out[18] = '\n';
 }
 
+/* The letter of a mark in the form above, whichever kernel wrote it; '\0' for anything else. */
+static inline char
+b2l_mfc_mark_letter(const char *text, size_t bytes)
+{
+	if (bytes != B2L_MFC_MARK_BYTES || text[1] != ' ' || text[B2L_MFC_MARK_BYTES - 1] != '\n') {
+		return '\0';
+	}
+	for (unsigned i = 2; i < B2L_MFC_MARK_BYTES - 1; i++) {
+		if (!(text[i] >= '0' && text[i] <= '9') && !(text[i] >= 'a' && text[i] <= 'f')) {
+			return '\0';
+		}
+	}
+	return text[0];
+}
+
 /* does what was read from the file say that this kernel's last try never ended? Anything not understood: no. */
 static inline bool
 b2l_mfc_mark_stops(const char *text, size_t bytes, const uint8_t digest[32])

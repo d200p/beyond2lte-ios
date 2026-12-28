@@ -54,7 +54,8 @@ drain, as the line itself says.)
   `b2l_int_standby_khz=`, `b2l_disp_standby_khz=`, 0 leaves a clock alone.
 
 - **The Wi-Fi radio may sleep between beacons in the dark** (`b2l_wifi_doze.h`, docs/wifi-bringup.md): after ten quiet seconds, and
-  never while a car's screen is drawn. `b2l_wifi_doze=0` leaves it listening.
+  never while a car's screen is drawn. `b2l_wifi_doze=0` leaves it listening; since round 171
+  it does so with the display on too when nobody touches it, `1` keeps that to the dark.
 
 What each gives is not known before the next boot's lines (`the display was off for ...`) are beside boot 156's 383 mA.
 
@@ -363,3 +364,30 @@ Looked at and left: the keys every 30 ms and the Bluetooth UART every 30 ms (5 m
 whole chip's sleep of the stock kernel (SICD), a large change for perhaps 30 to 50 mW.
 
 **Nothing of this has been on the phone yet**: what each is worth will be in the log of build 160.
+
+### And with the display on
+
+The rounds before looked at the dark. Boots 182 and 183 read with the display on, supply by supply: somebody reading costs about 1000 mW
+at the power chips and 2200 to 2350 mW in all; somebody scrolling 2100 to 3000 mW at the chips. What was found there, none of it on the
+phone yet:
+
+| What was seen | What is done now |
+| --- | --- |
+| the picture still, the processors nearly idle, and their clocks at the boot rates (1053, 1222, 1378 MHz) all the same | after half a second of it they go to the stock kernel's lowest (442, 377, 520 MHz). A finger, a key and the GPU's first job bring them back at once, a busy processor at the next look (`b2l_acpm_calm`, `b2l_cpu_calm=0`) |
+| 15 % of work anywhere took all three clusters up. Of 234 looks at raised clusters 104 found the middle one with next to nothing to do, 79 the little one, 26 the large one | a cluster goes up for a finger, for a processor of its own that is busy, or for the whole phone's work if it has a part in it (`b2l_acpm_level`). The highest rates are the same |
+| the GPU stayed on for 500 ms after its last job: on for 26 to 99 % of the time for 1 to 3 % of work | 60 ms (stock: 50). Pictures that follow each other, a film's 24 a second too, keep it on. The memory's lower clock comes after 200 ms of a still picture, not 400 |
+| the Wi-Fi radio listened all the time | it sleeps between beacons with the display on too, once nobody has touched it for ten seconds and next to nothing passes (docs/wifi-bringup.md) |
+| after a new build the disk's link stayed awake until the phone had lain in the dark for some minutes: its supply at 540 mW, against 150 to 180 | the mark of the build before lets the new one begin its own trial four minutes after the start, display on or not. Its own mark is written all the same |
+
+`B2L ACPM` now says how much of its time the processors spent at the lowest clocks with the display on.
+
+Looked at and left as it is:
+
+- **The panel's emission supply.** Samsung lowers it by level, some 5 % of what the light costs, but together with a gamma for each
+  level. This port changes only the lit part of a line. The supply alone would move the colours for some tens of mW.
+- **The GPU's and the memory's clocks by the work.** Stock has a table (the GPU at 260 MHz is content with the memory at 676). Here the
+  GPU is at 702 MHz whenever it works. Light animations could save 150 to 200 mW, but a clock too low shows as a picture late: it wants
+  measuring on the phone first.
+- **Processors 4, 6 and 7** almost never lose their power with the display on. Their thresholds are the stock kernel's; 30 to 50 mW.
+- **The charger.** With a cable in, the battery was never seen to take more than 560 mA. Nothing in this kernel sets the charger's
+  limits; since this round they are read and said when a cable comes (`the charger may ask the cable for`).

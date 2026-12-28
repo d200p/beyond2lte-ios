@@ -55,6 +55,8 @@
 #define B2L_CHG_CNFG_00          0xB7
 #define B2L_CHG_CNFG_00_MODE     0x0F
 #define B2L_CHG_MODE_BUCK_CHG_ON 0x05        /* MAX77705_MODE_5_BUCK_CHG_ON */
+#define B2L_CHG_CNFG_02          0xB9    /* bits 0-5: the most the battery is given */
+#define B2L_CHG_CNFG_09          0xC0    /* bits 0-6: the most the cable is asked for */
 #define B2L_CHG_CNFG_06          0xBD
 #define B2L_CHG_WDTCLR_MASK      0x03
 #define B2L_CHG_WDTCLR           0x01
@@ -76,6 +78,22 @@ b2l_chg_needs_restart(uint8_t int_ok, uint8_t details01)
 {
     uint8_t dtls = details01 & 0x0F;
     return (int_ok & B2L_CHG_CHGIN_OK) && dtls == B2L_CHG_DTLS_WDT_EXPIRED;
+}
+
+/* Round 171: the charger's two limits in mA. Only read: nothing sets them since the boot loader, and with a cable in the battery
+ * was never seen to take more than 560 mA in the logs of boots 140 to 183 (most of them at a computer's socket). */
+static inline unsigned
+b2l_chg_battery_most(uint8_t cnfg02)
+{
+    const unsigned v = cnfg02 & 0x3Fu;
+    return v <= 2 ? 100 : v * 50;
+}
+
+static inline unsigned
+b2l_chg_cable_most(uint8_t cnfg09)
+{
+    const unsigned v = cnfg09 & 0x7Fu;
+    return v <= 3 ? 100 : v >= 0x7Fu ? 3200 : (v + 1) * 25;
 }
 
 static inline uint8_t

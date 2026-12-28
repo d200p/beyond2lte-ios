@@ -179,12 +179,14 @@ extern unsigned b2l_net_waiting(void);          /* round 136 */
 extern int b2l_fb_display_is_off(void);
 static uint32_t wifi_dark_ms = 50;
 /*
- * Round 148: in the dark the radio may sleep between two beacons (b2l_wifi_doze.h). b2l_wifi_doze=0: it always listens.
+ * Round 148: in the dark the radio may sleep between two beacons (b2l_wifi_doze.h). b2l_wifi_doze=0: it always listens; 1: only in the dark.
  * Round 164: and the whole chip while nothing passes (b2l_wifi_sleep.h). Asked for by B2LBattery.cpp, which waits for the answer.
  */
 extern int b2l_dark_drew_lately(void);  /* B2LMali.cpp */
+extern uint32_t b2l_touched_ms_ago(void);       /* the same: a finger, or a key */
+extern uint32_t b2l_mfc_encoded_ms_ago(void);   /* bsd/dev/b2l_mfc_enc.c: a picture for a car, or a film */
 extern uint32_t b2l_report_apart(uint32_t seconds);     /* b2l_persistent_log.c: rarer in a long dark */
-static uint32_t wifi_doze_on = 1;
+static uint32_t wifi_doze_on = 2;
 static unsigned wifi_doze_losses, wifi_doze_said;
 static unsigned wifi_deep_other;
 volatile uint32_t b2l_wifi_sleep_asked, b2l_wifi_sleep_answer;
@@ -3680,8 +3682,8 @@ wifi_doze_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
     b2l_wifi_doze_told(d, wifi_ms(), pm);
     if (wifi_doze_said++ < 40) {
         if (pm)
-            wlog("mode 26: the display is off and next to nothing passes: the radio may sleep between beacons "
-                "(WLC_SET_PM 2)\n");
+            wlog("mode 26: %s and next to nothing passes: the radio may sleep between beacons (WLC_SET_PM 2)\n",
+                b2l_fb_display_is_off() ? "the display is off" : "nobody touches the display");
         else
             wlog("mode 26: the radio listens all the time again (%u s of sleep on this link so far)\n", d->slept / 1000);
     }
@@ -3807,11 +3809,13 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
             r = wifi_air_step(regions, info, d2h_mb, last, next, joined, so_far > frames ? so_far : frames);
             if (r) break;
             if (!wifi_air.running && !j->ptk_after && !j->ptk_pending) {
-                const int pm = b2l_wifi_doze_step(&doze, wifi_ms(), b2l_fb_display_is_off() && !b2l_dark_drew_lately(),
-                    so_far > frames ? so_far : frames, wifi_doze_losses);
+                const int off = b2l_fb_display_is_off();
+                const int quiet = b2l_wifi_doze_quiet(off, off && b2l_dark_drew_lately(), !off && wifi_doze_on > 1,
+                    off ? 0 : b2l_touched_ms_ago(), b2l_bt_linked(), b2l_mfc_encoded_ms_ago());
+                const int pm = b2l_wifi_doze_step(&doze, wifi_ms(), quiet, so_far > frames ? so_far : frames, wifi_doze_losses);
                 if (pm >= 0 && (r = wifi_doze_set(regions, info, d2h_mb, last, next, &doze, pm)) != 0) break;
                 /* (round 164; with a car or headphones linked everything passes, as with the display on) */
-                const int sleeps = doze.on && b2l_wifi_sleep_asked && wifi_ws.answer < B2L_WS_REFUSED && !b2l_bt_linked();
+                const int sleeps = quiet == 1 && doze.on && b2l_wifi_sleep_asked && wifi_ws.answer < B2L_WS_REFUSED && !b2l_bt_linked();
                 if (sleeps != wifi_filtered && (r = wifi_filter_set(regions, info, d2h_mb, last, next, sleeps)) != 0) break;
             }
         }
@@ -5938,7 +5942,7 @@ b2l_wifi_diag_start(void)
     if (!PE_parse_boot_argn("b2l_wifi_slow", &wifi_slow, sizeof(wifi_slow)) || wifi_slow != 1) wifi_slow = 0;
     if (PE_parse_boot_argn("b2l_wifi_dark_ms", &wifi_dark_ms, sizeof(wifi_dark_ms)) && wifi_dark_ms > 200) wifi_dark_ms = 200;
     if (!PE_parse_boot_argn("b2l_wifi_signal", &wifi_signal_on, sizeof(wifi_signal_on)) || wifi_signal_on != 0) wifi_signal_on = 1;
-    if (!PE_parse_boot_argn("b2l_wifi_doze", &wifi_doze_on, sizeof(wifi_doze_on)) || wifi_doze_on != 0) wifi_doze_on = 1;
+    if (!PE_parse_boot_argn("b2l_wifi_doze", &wifi_doze_on, sizeof(wifi_doze_on)) || wifi_doze_on > 2) wifi_doze_on = 2;
     if (!PE_parse_boot_argn("b2l_wifi_light", &wifi_light, sizeof(wifi_light)) || wifi_light != 0) wifi_light = 1;
     if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 26) {
         wlog("diagnostic disabled; no MMIO access\n");

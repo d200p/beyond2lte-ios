@@ -97,6 +97,7 @@ typedef int IOLock;
 static void IOLockUnlock(IOLock *) { assert(locked); locked = false; }
 static void IOSleep(unsigned ms) { clock_us += ms * 1000; }
 static void IODelay(unsigned us) { clock_us += us; }
+static unsigned pictures; static void b2l_cpu_picture_begins() { pictures++; }       /* round 171: test_clusters.py */
 struct B2LMali {
 	struct b2l_mali_io io = { nullptr, rd, wr, wait_, now, nullptr };
 	struct { uint64_t tables_pa; } pt = { 0x100000 };
@@ -124,8 +125,8 @@ int main()
 	B2LMali m;
 	reg[B2L_MALI_L2_PRESENT / 4] = 1; reg[B2L_MALI_TILER_PRESENT / 4] = 1; reg[B2L_MALI_SHADER_PRESENT / 4] = 0xfff;
 	m.memoryLow = true;                                     /* round 151: the memory is up before the first job, and before one that finds the cores on */
-	assert(m.coresUp() && m.coresOn && resets == 0 && m.memoryUps == 1);
-	m.memoryLow = true; assert(m.coresUp() && m.memoryUps == 2);
+	assert(m.coresUp() && m.coresOn && resets == 0 && m.memoryUps == 1 && pictures == 1);
+	m.memoryLow = true; assert(m.coresUp() && m.memoryUps == 2 && pictures == 1);
 	/* a fault, a reset that works: ready for the next job */
 	m.recover(); assert(m.coresOn && resets == 1 && reg[B2L_MALI_SHADER_READY / 4] == 0xfff);
 	assert(m.coresUp() && resets == 1);

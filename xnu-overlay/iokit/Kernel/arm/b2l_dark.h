@@ -15,7 +15,8 @@
  *
  * One at a time for a second reason: each new one has a mark of its own on the disk (b2l_try.h), and a phone that stops under
  * one of them leaves the others alone at its next start. One that this very kernel has come to the end of in an earlier start
- * is proven: it is put in force without being measured again, and the disk's even with the display on.
+ * is proven: it is put in force without being measured again, and the disk's even with the display on. The disk's also when it was
+ * another kernel (round 171): then it has its trial all the same, with its own mark, only not in the dark.
  */
 #ifndef B2L_DARK_H
 #define B2L_DARK_H

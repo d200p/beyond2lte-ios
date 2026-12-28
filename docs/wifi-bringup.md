@@ -2068,6 +2068,11 @@ Round 115 had turned the saving off because links ended with the display off, am
 not known. So a link that ends while the radio may sleep, or within five seconds of it, is counted; after two it listens until the
 phone starts again. `b2l_wifi_doze=0`: always.
 
+Round 171: with the display on too. Every phone does it; here the radio listened as long as the display was lit, whoever only read.
+Now it may sleep once nobody has touched the phone for ten seconds and no more than 20 frames a second pass. A touch wakes it at the next pass of the loop,
+some milliseconds later. Never while something is linked by Bluetooth, nor for five minutes after a picture was encoded
+(a car's screen). The whole chip's sleep stays for the dark. `b2l_wifi_doze=1`: only in the dark, as before.
+
 ### Round 149: "what is known already" costs no radio time
 
 Before each step of joining by itself, iOS asks for a scan of type 3, which means "cached results will do" (apple80211_var.h). This

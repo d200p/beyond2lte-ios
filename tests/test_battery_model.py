@@ -88,6 +88,8 @@ int main(void){
  assert(b2l_chg_kick_value(0xFC)==0xFD && b2l_chg_kick_value(0x0F)==0x0D && b2l_chg_kick_value(0x00)==0x01);
  assert(b2l_chg_needs_restart(0xCF,0x4B) && b2l_chg_needs_restart(0x40,0x0B));
  assert(!b2l_chg_needs_restart(0x8F,0x4B) && !b2l_chg_needs_restart(0xCF,0x31) && !b2l_chg_needs_restart(0xCF,0x48));
+ assert(b2l_chg_battery_most(0x00)==100 && b2l_chg_battery_most(0x02)==100 && b2l_chg_battery_most(0x0A)==500 && b2l_chg_battery_most(0xFF)==3150);
+ assert(b2l_chg_cable_most(0x03)==100 && b2l_chg_cable_most(0x13)==500 && b2l_chg_cable_most(0x93)==500 && b2l_chg_cable_most(0x7E)==3175 && b2l_chg_cable_most(0x7F)==3200);
  assert(b2l_chg_charge_mode_value(0x14)==0x15 && b2l_chg_charge_mode_value(0x10)==0x15 && b2l_chg_charge_mode_value(0xF4)==0xF5);
  /* Round 135: empty as the stock S10 has it, not at 5%. A reading of boot 135's afternoon first: 5%, 3636 mV, unplugged. */
  {

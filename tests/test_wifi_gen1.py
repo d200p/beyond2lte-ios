@@ -1224,6 +1224,8 @@ unsigned b2l_net_waiting(void) {
 int b2l_fb_display_is_off(void) { return (r144 == 3 || r144 == 8) && !lit148; }
 uint32_t b2l_report_apart(uint32_t seconds) { return seconds; }
 int b2l_dark_drew_lately(void) { return 0; }
+uint32_t b2l_touched_ms_ago(void) { return 0; }         /* (round 171: somebody uses it; the rule itself: test_wifi_doze.py) */
+uint32_t b2l_mfc_encoded_ms_ago(void) { return UINT32_MAX; }
 static char country148[3];               /* round 148: what iOS is told the radio runs with */
 void b2l_wifi_sta_country(const char country[2]) { assert(mode >= 19); country148[0] = country[0]; country148[1] = country[1]; }
 static unsigned air_dequeue(uint8_t *frame);

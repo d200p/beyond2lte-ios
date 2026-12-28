@@ -734,6 +734,22 @@ session_frame(struct place *p, struct b2l_mfc_enc_frame *o)
 	return 0;
 }
 
+/* Round 171, for the Wi-Fi radio (osfmk/arm64/b2l_wifi_doze.h): how long ago a picture was last encoded, for a car or a film. */
+static uint64_t encoded_at;
+uint32_t b2l_mfc_encoded_ms_ago(void);
+uint32_t
+b2l_mfc_encoded_ms_ago(void)
+{
+	const uint64_t at = __atomic_load_n(&encoded_at, __ATOMIC_RELAXED);
+	uint64_t ns = 0;
+
+	if (at == 0) {
+		return UINT32_MAX;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
+	return ns / NSEC_PER_MSEC > UINT32_MAX ? UINT32_MAX : (uint32_t)(ns / NSEC_PER_MSEC);
+}
+
 static int
 enc_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag __unused, struct proc *proc __unused)
 {
@@ -747,6 +763,7 @@ enc_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag __unused, struct pro
 		e = session_open(p, (struct b2l_mfc_enc_open *)(void *)data);
 	} else if (cmd == B2L_MFC_ENC_FRAME) {
 		e = session_frame(p, (struct b2l_mfc_enc_frame *)(void *)data);
+		__atomic_store_n(&encoded_at, mach_absolute_time(), __ATOMIC_RELAXED);
 	} else if (cmd == B2L_MFC_ENC_CLOSE) {
 		session_said(p);
 		place_end(p, "encoder (the client's close)");

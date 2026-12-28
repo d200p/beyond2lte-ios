@@ -261,6 +261,53 @@ b2l_acpm_drawing_step(struct b2l_acpm_drawing *d, int dark, int worked, uint32_t
 	return d->on;
 }
 
+/*
+ * Round 171: the display on and nothing on it moves: somebody reads. The clusters went to their boot rates then and no lower, the
+ * large one at 1378 MHz for next to nothing, some 150 mW. The stock kernel has them at their lowest within milliseconds. Here
+ * they go there after a run of looks that each found the picture still and every processor nearly idle, and leave it
+ * at the first that did not; a finger, and the GPU's first job, do not wait for a look (B2LMali.cpp).
+ */
+struct b2l_acpm_calm {
+	uint32_t looks;
+	int on;
+};
+
+static inline int
+b2l_acpm_calm_step(struct b2l_acpm_calm *c, int still, int looked, uint32_t busiest, uint32_t few, uint32_t many, uint32_t looks)
+{
+	if (!still || (looked && busiest >= many)) {
+		c->looks = 0;
+		c->on = 0;
+	} else if (looked && !c->on) {
+		c->looks = busiest < few ? c->looks + 1 : 0;
+		c->on = c->looks >= looks;
+	}
+	return c->on;
+}
+
+/* What a load at a slower clock would be at the boot rate, by which the marks for going up are meant. */
+static inline uint32_t
+b2l_acpm_at_boot(uint32_t percent, uint32_t khz, uint32_t boot_khz)
+{
+	return khz != 0 && khz < boot_khz ? (uint32_t)((uint64_t)percent * khz / boot_khz) : percent;
+}
+
+/*
+ * What a cluster is to run at, the display on. Up: for a finger, if it is one of the two that run what is on the screen; for a
+ * processor of its own that is busy; and when the whole phone works, if it has a part in that. Until round 171 the last took all
+ * three up, whoever worked: of 234 looks at raised clusters 104 found the middle one with next to nothing to do, 79 the little one.
+ */
+enum b2l_acpm_level { B2L_ACPM_LOWEST, B2L_ACPM_BOOT, B2L_ACPM_BOOST };
+
+static inline enum b2l_acpm_level
+b2l_acpm_level(int may, int calm, int touch, int all, int some, int one)
+{
+	if (may && (touch || one || (all && some))) {
+		return B2L_ACPM_BOOST;
+	}
+	return calm ? B2L_ACPM_LOWEST : B2L_ACPM_BOOT;
+}
+
 /* The load of the busiest of the CPUs in mask between two samples, in percent. */
 static inline uint32_t
 b2l_acpm_busiest(const uint64_t *busy0, const uint64_t *idle0, const uint64_t *busy1, const uint64_t *idle1,

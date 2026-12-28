@@ -141,6 +141,10 @@ unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) { (void)frame; (void)roo
 unsigned b2l_net_waiting(void) { assert(0); return 0; }
 int b2l_fb_display_is_off(void) { assert(0); return 0; }
 int b2l_dark_drew_lately(void) { assert(0); return 0; }
+uint32_t b2l_touched_ms_ago(void);
+uint32_t b2l_touched_ms_ago(void) { assert(0); return 0; }
+uint32_t b2l_mfc_encoded_ms_ago(void);
+uint32_t b2l_mfc_encoded_ms_ago(void) { assert(0); return 0; }
 int b2l_bt_linked(void);
 int b2l_bt_linked(void) { assert(0); return 0; }
 int b2l_net_address4(uint8_t ip[4]);

@@ -214,8 +214,10 @@ extern "C" void b2l_task_graphics_memory(task_t task);          /* patches/0091 
 #define B2L_RT_JOB_TIMEOUT_US  1000000
 /* Boot 57: Core Animation's frames came 100-300 ms apart while in use, so with
  * 50 ms the cores went off and on (power-up and whole TLB flush) nearly every
- * frame; 500 ms keeps them on while the phone is in use. */
-#define B2L_RT_IDLE_MS         500
+ * frame; 500 ms keeps them on while the phone is in use.
+ * Round 171: they come 17 ms apart since, or not at all, and a phone somebody reads on had the GPU on 26 to 99 % of the time for
+ * 1 to 3 % of work, some 100 mW, and the memory's clock up with it. Power comes back in 0.3 ms. The stock kernel waits 50 ms. */
+#define B2L_RT_IDLE_MS         60
 /* Boot 97: job chains queued at most when b2l_gpu_async is on. */
 #define B2L_JOB_QUEUE          256
 #define B2L_MALI_VA_LOG2       48              /* the whole GPU address space, for a full TLB flush */
@@ -334,7 +336,7 @@ b2l_bo_va_page(uint64_t va)
  * a memory at work. b2l_mif_still is in kHz; 0 leaves it up.
  */
 #define B2L_MIF_STILL_KHZ      676000
-#define B2L_MIF_STILL_AFTER_MS 400
+#define B2L_MIF_STILL_AFTER_MS 200             /* (400 until round 171) */
 #define B2L_MIF_TEST_BYTES     (8u << 20)
 #define B2L_CPU_ALL_HOT_C      88              /* any sensor: every cluster goes to its boot rate */
 #define B2L_CPU_ALL_COOL_C     78
@@ -351,6 +353,11 @@ b2l_bo_va_page(uint64_t va)
 #define B2L_CPU_ONE_UP         70              /* percent of the busiest CPU in a cluster */
 #define B2L_CPU_ONE_DOWN       40
 #define B2L_CPU_ONE_QUIET      10              /* 1 s */
+#define B2L_CPU_ONE_SOME       20              /* round 171: this busy a processor has a part in what the whole phone does */
+#define B2L_CPU_ONE_LITTLE     10
+#define B2L_CPU_CALM_FEW       25              /* the busiest of all, for the lowest clocks under a still picture (b2l_acpm_calm) */
+#define B2L_CPU_CALM_MANY      60              /* and at those clocks: no longer */
+#define B2L_CPU_CALM_LOOKS     5               /* half a second */
 #define B2L_CPU_SLOTS          16
 #define B2L_CPU_LOAD_UP        15              /* percent of all CPUs: about one core busy */
 #define B2L_CPU_LOAD_DOWN      8
@@ -1643,7 +1650,34 @@ b2l_cpu_touch_boost(void)
 	if (now >= gB2LTouchedUntil) {
 		IOLockWakeup(gB2LBoostLock, &gB2LTouchedUntil, true);
 	}
-	gB2LTouchedUntil = now + B2L_CPU_TOUCH_NS;
+	__atomic_store_n(&gB2LTouchedUntil, now + B2L_CPU_TOUCH_NS, __ATOMIC_RELAXED);
+	IOLockUnlock(gB2LBoostLock);
+}
+
+/* Round 171: how long ago a finger or a key was last there, in ms, for the Wi-Fi radio (b2l_wifi_diag.c). */
+extern "C" uint32_t
+b2l_touched_ms_ago(void)
+{
+	const uint64_t until = __atomic_load_n(&gB2LTouchedUntil, __ATOMIC_RELAXED);
+	uint64_t now = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	const uint64_t ms = until == 0 || now + B2L_CPU_TOUCH_NS < until ? 0 : (now + B2L_CPU_TOUCH_NS - until) / NSEC_PER_MSEC;
+	return until == 0 ? UINT32_MAX : ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+}
+
+/* The GPU's cores come on: a picture begins. If the processors are at their lowest clocks their thread is told now, and does
+ * not find out at its next look. Under runtimeLock, which that thread never asks for with its own lock held. */
+static bool gB2LCpusCalm;
+static void
+b2l_cpu_picture_begins(void)
+{
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);        /* coresOn is out before gB2LCpusCalm is read; the thread does it the other way round */
+	if (!__atomic_load_n(&gB2LCpusCalm, __ATOMIC_RELAXED) || gB2LBoostLock == NULL) {
+		return;
+	}
+	IOLockLock(gB2LBoostLock);
+	IOLockWakeup(gB2LBoostLock, &gB2LTouchedUntil, true);
 	IOLockUnlock(gB2LBoostLock);
 }
 
@@ -1671,7 +1705,8 @@ B2LMali::clusterBoost()
 	 * just over B2L_CPU_LOAD_UP, so the standby rates hardly ever held. With the
 	 * display off the lift to boot rates takes a load of its own. */
 	struct b2l_acpm_load standbyLoad = { 0, 0 };
-	struct b2l_acpm_load one[B2L_CPU_CLUSTERS] = {};
+	struct b2l_acpm_load one[B2L_CPU_CLUSTERS] = {}, some[B2L_CPU_CLUSTERS] = {};
+	struct b2l_acpm_calm calm = {};
 	struct b2l_acpm_drawing drawing = {};
 	struct b2l_cores_rule cores = {};
 	unsigned bigStep = 0, told = 0;
@@ -1686,6 +1721,10 @@ B2LMali::clusterBoost()
 	}
 	uint64_t busy[B2L_CPU_SLOTS] = {}, idle[B2L_CPU_SLOTS] = {};
 	uint64_t up[B2L_CPU_CLUSTERS] = {};     /* ns over the boot rate since the last line, and what it is a part of */
+	uint64_t low = 0;                       /* ns at the lowest with the display on */
+	int calmly = 1;
+
+	PE_parse_boot_argn("b2l_cpu_calm", &calmly, sizeof(calmly));
 
 	b2l_cpu_load_each(busy, idle, B2L_CPU_SLOTS);
 	uint64_t sampled = nowNS(), warmth = sampled, reported = sampled, passed = sampled;
@@ -1696,7 +1735,7 @@ B2LMali::clusterBoost()
 		const uint64_t every = wasStandby ? B2L_CPU_STANDBY_POLL_MS : B2L_CPU_POLL_MS;
 		if (gB2LBoostLock != NULL) {
 			IOLockLock(gB2LBoostLock);
-			if (touched || nowNS() >= gB2LTouchedUntil) {
+			if ((touched || nowNS() >= gB2LTouchedUntil) && !(calm.on && coresOn)) {
 				uint64_t deadline;
 				clock_interval_to_deadline((uint32_t)every, kMillisecondScale, &deadline);
 				IOLockSleepDeadline(gB2LBoostLock, &gB2LTouchedUntil, deadline, THREAD_UNINT);
@@ -1712,9 +1751,11 @@ B2LMali::clusterBoost()
 		for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
 			up[i] += rates[i] > b2l_cpu_clusters[i].boot_khz ? pass - passed : 0;
 		}
+		low += calm.on ? pass - passed : 0;
 		const uint64_t looked = passed;
 		passed = pass;
 		blockRests();
+		bool measured = false;
 		/* A touch wakes this thread early: too short a time to measure a load. */
 		if (nowNS() - sampled >= every * 750000ull) {
 			uint64_t nowBusy[B2L_CPU_SLOTS] = {}, nowIdle[B2L_CPU_SLOTS] = {}, used = 0, total = 0;
@@ -1725,11 +1766,16 @@ B2LMali::clusterBoost()
 			}
 			if (total != 0) {
 				percent = (unsigned)(used * 100 / total);
-				b2l_acpm_load_step(&load, percent, B2L_CPU_LOAD_UP, B2L_CPU_LOAD_DOWN, B2L_CPU_QUIET_POLLS);
+				measured = true;
+				/* (at the lowest clocks the same work is a larger part of the time: counted as it would be at the boot rates) */
+				b2l_acpm_load_step(&load, calm.on ? b2l_acpm_at_boot(percent, rates[0], b2l_cpu_clusters[0].boot_khz) : percent,
+				    B2L_CPU_LOAD_UP, B2L_CPU_LOAD_DOWN, B2L_CPU_QUIET_POLLS);
 				b2l_acpm_load_step(&standbyLoad, percent, B2L_CPU_STANDBY_UP, B2L_CPU_STANDBY_DOWN, B2L_CPU_STANDBY_QUIET);
 				for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
 					busiest[i] = b2l_acpm_busiest(busy, idle, nowBusy, nowIdle, cpus, b2l_cpu_clusters[i].cpus);
-					b2l_acpm_load_step(&one[i], busiest[i], B2L_CPU_ONE_UP, B2L_CPU_ONE_DOWN, B2L_CPU_ONE_QUIET);
+					const uint32_t its = calm.on ? b2l_acpm_at_boot(busiest[i], rates[i], b2l_cpu_clusters[i].boot_khz) : busiest[i];
+					b2l_acpm_load_step(&one[i], its, B2L_CPU_ONE_UP, B2L_CPU_ONE_DOWN, B2L_CPU_ONE_QUIET);
+					b2l_acpm_load_step(&some[i], its, B2L_CPU_ONE_SOME, B2L_CPU_ONE_LITTLE, B2L_CPU_ONE_QUIET);
 				}
 				memcpy(busy, nowBusy, sizeof(busy));
 				memcpy(idle, nowIdle, sizeof(idle));
@@ -1763,13 +1809,15 @@ B2LMali::clusterBoost()
 			}
 			if (++reads % B2L_CPU_REPORT_READS == 0 && passed - reported >= (b2l_report_apart(1) - 1) * 1000000000ull) {
 				b2l_diag_record("B2L ACPM: cpu big %d mid %d little %d g3d %d C load %u%% big %u kHz changes=%u holding=%d "
-				    "busiest %u %u %u%% mid %u little %u kHz touches=%u raised %llu %llu %llu%% of %llu s\n",
+				    "busiest %u %u %u%% mid %u little %u kHz touches=%u raised %llu %llu %llu%% of %llu s, at the lowest with the "
+				    "display on %llu%%\n",
 				    temperatures[B2L_TMU_BIG], temperatures[B2L_TMU_MID], temperatures[B2L_TMU_LITTLE],
 				    temperatures[B2L_TMU_G3D], percent, rates[B2L_CPU_CLUSTERS - 1], changes, holding,
 				    busiest[2], busiest[1], busiest[0], rates[1], rates[0], touches,
 				    up[2] * 100 / (passed - reported + 1), up[1] * 100 / (passed - reported + 1),
-				    up[0] * 100 / (passed - reported + 1), (passed - reported) / 1000000000ull);
+				    up[0] * 100 / (passed - reported + 1), (passed - reported) / 1000000000ull, low * 100 / (passed - reported + 1));
 				memset(up, 0, sizeof(up));
+				low = 0;
 				reported = passed;
 			}
 		}
@@ -1793,15 +1841,27 @@ B2LMali::clusterBoost()
 		sleepMemory(drawing.on || standbyLoad.boosted);
 		stillMemory(enabled && !dark && !touched && !load.boosted && !one[0].boosted && !one[1].boosted && !one[2].boosted &&
 		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS);
+		/* Round 171: the same picture, and the processors with next to nothing to do: their lowest clocks. */
+		const uint32_t most = busiest[0] > busiest[1] ? busiest[0] : busiest[1];
+		(void)b2l_acpm_calm_step(&calm, calmly != 0 && enabled && !dark && !touched && !coresOn &&
+		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS, measured, most > busiest[2] ? most : busiest[2], B2L_CPU_CALM_FEW,
+		    B2L_CPU_CALM_MANY, B2L_CPU_CALM_LOOKS);
+		__atomic_store_n(&gB2LCpusCalm, calm.on != 0, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);        /* before coresOn is looked at again (b2l_cpu_picture_begins) */
 		/* Round 149 (b2l_cores.h): the four larger ones without power while there is nothing for them; back before the rates. */
 		b2l_cores_want(b2l_cores_step(&cores, standby && panelSleeps && !standbyLoad.boosted));
 		for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
 			uint32_t want = b2l_cpu_clusters[i].boot_khz;
 			if (standby) {
 				want = standbyLoad.boosted ? b2l_cpu_clusters[i].boot_khz : b2l_cpu_clusters[i].standby_khz;
-			} else if (enabled && !holding && !blind &&
-			    (load.boosted || one[i].boosted || (touched && b2l_cpu_clusters[i].touch))) {
-				want = i == B2L_CPU_CLUSTERS - 1 ? b2l_big_steps[bigStep] : b2l_cpu_clusters[i].boost_khz;
+			} else {
+				const enum b2l_acpm_level level = b2l_acpm_level(enabled && !holding && !blind, calm.on,
+				    touched && b2l_cpu_clusters[i].touch, load.boosted, some[i].boosted, one[i].boosted);
+				if (level == B2L_ACPM_BOOST) {
+					want = i == B2L_CPU_CLUSTERS - 1 ? b2l_big_steps[bigStep] : b2l_cpu_clusters[i].boost_khz;
+				} else if (level == B2L_ACPM_LOWEST) {
+					want = b2l_cpu_clusters[i].standby_khz;
+				}
 			}
 			if (want != rates[i]) {
 				if (!setCluster(i, want)) {
@@ -2039,6 +2099,7 @@ B2LMali::coresUp()
 		return false;
 	}
 	coresOn = true;
+	b2l_cpu_picture_begins();
 	gB2LGpuOnSince = nowNS();
 	if (!clockChecked && acpmReady) {
 		b2l_diag_record("B2L ACPM: first change, %u to %u kHz\n", gpuBaseKHz, gpuBoostKHz);

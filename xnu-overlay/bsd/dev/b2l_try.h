@@ -27,4 +27,6 @@ bool b2l_try_begin(const char *path);
 void b2l_try_end(const char *path);
 /* Round 151: has this very kernel come to the end of that try, in a start before this one or in this one? Reads the disk. */
 bool b2l_try_done(const char *path);
+/* Round 171: has any kernel, this one or the last that was tried here? Then this one still has its own b2l_try_begin() before it. */
+bool b2l_try_known(const char *path);
 #endif

@@ -689,6 +689,7 @@ extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" void b2l_try_end(const char *path);
 extern "C" bool b2l_try_done(const char *path);
+extern "C" bool b2l_try_known(const char *path);
 extern "C" uint32_t b2l_power_now(uint32_t *disk);      /* B2LSensors.cpp */
 extern "C" int b2l_dark_drew_lately(void);              /* B2LMali.cpp */
 extern "C" void b2l_bus_rests(void);
@@ -866,6 +867,12 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 			if (darkOf[i].mark != NULL && b2l_try_done(darkOf[i].mark)) {
 				proven |= 1u << i | 1u << B2L_DARK_BUS;
 				b2l_diag_record("B2L REST: %s: tried by this kernel in an earlier start: in force at once\n", darkOf[i].name);
+			} else if (i == B2L_DARK_DISK && b2l_try_known(darkOf[i].mark)) {
+				/* Round 171: until here a new build had the disk's link awake, 400 mW, until the phone had lain in the dark for some
+				 * minutes, however long it was in use before that (boot 182: 10 and 11 minutes, the disk's supply at 540 mW). The
+				 * code is the one of the build before. The mark is this kernel's own all the same: below, as in the dark. */
+				proven |= 1u << i;
+				b2l_diag_record("B2L REST: %s: tried by the build before this one: tried now, without waiting for the dark\n", darkOf[i].name);
 			}
 		}
 		self->darkProven = proven;
@@ -1194,6 +1201,12 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 		if (s->chargerLines++ < 60) {
 			b2l_diag_record("B2L BATTERY: the charger's state changed (0x%x, now 0x%x): iOS is told now, not %u s later\n",
 			    s->chargerSeen, b2l_chg_seen(c), (unsigned)((B2L_BAT_POLL_MS * 1000ull - since) / 1000000));
+			uint8_t battery = 0, wire = 0;
+			if (b2l_chg_socket(c) && s->readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_02, &battery, 1) &&
+			    s->readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_09, &wire, 1)) {
+				b2l_diag_record("B2L BATTERY: the charger may ask the cable for %u mA and give the battery %u mA (the boot loader's)\n",
+				    b2l_chg_cable_most(wire), b2l_chg_battery_most(battery));
+			}
 		}
 	}
 	if (whole) {
