@@ -30,6 +30,7 @@
 #include "b2l_early.h"
 #include "b2l_told.h"
 #include "b2l_always_on.h"
+#include "b2l_panel_power.h"
 #include <sys/errno.h>
 extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
@@ -272,6 +273,7 @@ public:
 	bool dsimPacket(uint8_t type, const uint8_t *data, uint32_t length);
 	bool dcsWrite(const uint8_t *data, uint32_t length);
 	unsigned panelOn(bool lit);
+	unsigned panelSetUp(void);
 	unsigned panelLit(void);
 	unsigned panelOff(void);
 	/* Round 167: the time on a display that is off (B2LAlwaysOn.h). fPanelLock. */
@@ -285,6 +287,17 @@ public:
 	bool alwaysOnShow(const uint8_t *grey, uint32_t rows, uint32_t top, unsigned level);
 	void alwaysOnDark(void);
 	bool alwaysOnWake(void);
+	/* Round 171: the panel without power in the dark (B2LPanelPower.h). fPanelLock. */
+	struct b2l_panel_power fPower;
+	volatile uint32_t *fPowerWire[2], *fPowerReset, *fPowerPll;
+	uint32_t      fPowerWireWas[2];
+	bool          fPowerDeep;
+	bool powerMap(void);
+	void powerCut(void);
+	void powerFailed(const char *when);
+	bool powerGiven(void);
+	void powerSurvey(bool before);
+	int powerTrial(bool first);
 	/* Round 115: the brightness slider (B2LBacklight.h). fPanelLock: one user of
 	 * the command path at a time, the display's on and off or a fade's step;
 	 * taken before fLock. fAorWanted: the level to send again after a wake, 0
@@ -1386,6 +1399,15 @@ b2l_fb_always_on(const uint8_t *grey, uint32_t rows, uint32_t top)
 	return shown;
 }
 
+/* Round 171: the measure of the dark (B2LBattery.cpp): the panel without power, tried. 1: in force; 0: not to be; -1: not now. */
+extern "C" int
+b2l_panel_rest_trial(bool first)
+{
+	AppleCLCD *fb = gB2LCLCD;
+
+	return fb == NULL || fb->fPanelLock == NULL ? 0 : fb->powerTrial(first);
+}
+
 /* 2026-11-16: the panel off now, from the power-off path (B2LPower.cpp), which
  * may not sleep: display off and sleep in over DSI, whose waits are IODelay.
  * Returns the DCS writes that went out (6 when all did). */
@@ -1578,8 +1600,9 @@ AppleCLCD::readPps(void)
 }
 
 #define B2L_PANEL_ON_PACKETS 25u
+#include "B2LPanelPower.h"
 unsigned
-AppleCLCD::panelOn(bool lit)
+AppleCLCD::panelSetUp(void)
 {
 	unsigned sent = 0;
 	sent += B2L_DCS(kPanelKey1On);
@@ -1605,6 +1628,32 @@ AppleCLCD::panelOn(bool lit)
 	sent += B2L_DCS(kPanelKey3Off);
 	sent += B2L_DCS(kPanelTspHsync);
 	sent += B2L_DCS(kPanelKey2Off);
+	return sent;            /* 22 */
+}
+
+/* Round 171: a panel whose power was cut gets it back first, and what the boot loader had set after its setup. One that does not
+ * read as it should is cut and given its power once more: a panel in no state one knows is worse than a wake that takes longer. */
+unsigned
+AppleCLCD::panelOn(bool lit)
+{
+	unsigned sent = 0;
+
+	for (unsigned attempt = 0; attempt < 2; attempt++) {
+		const struct b2l_pp_io io = B2L_PP_IO(this);
+		const bool cut = fPower.cut;
+
+		fPower.why = NULL;
+		const bool back = !cut || b2l_pp_back(&fPower, &io);
+		sent = panelSetUp();
+		if (!cut || (powerGiven() && back)) {
+			break;
+		}
+		powerFailed("on");
+		if (attempt == 0) {
+			(void)b2l_pp_cut(&fPower, &io, false);
+			IOSleep(100);
+		}
+	}
 	return sent + (lit ? panelLit() : 0);           /* 25 when all went out, 22 without the last step */
 }
 
@@ -1939,7 +1988,10 @@ AppleCLCD::applyBlank(void)
 		b2l_diag_record("B2L FB: DCS display off %s, sleep in %s, DECON %s\n", dark ? "sent" : "FAILED",
 		    slept ? "sent" : "FAILED", !fHoldFrames ? "not held" : idle ? "held idle" : "held, still busy after 50 ms");
 		panelWatch("asleep");
-		if (slept) b2l_mif_for_display(0);
+		if (slept) {
+			powerCut();             /* round 171 */
+			b2l_mif_for_display(0);
+		}
 	}
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
@@ -1975,15 +2027,18 @@ AppleCLCD::applyBlank(void)
  * read request with a bus turnaround, then the reply from the RX FIFO.
  * Short replies carry 1-2 bytes in the header, long ones a length and payload
  * words; an acknowledge-and-error report (0x02) is returned in *report. Only
- * with DECON held, so nothing else is on the link. Up to 20 ms.
+ * with DECON held, so nothing else is on the link. Up to 20 ms. Round 171: up to
+ * 160 bytes (eight before).
  */
+#define B2L_DSIM_READ_MOST      160u    /* bytes: the longest register of b2l_panel_power.h, and a little */
+#define B2L_DSIM_READ_WORDS     64u     /* what the FIFO holds */
 bool
 AppleCLCD::dsimRead(uint8_t reg, uint8_t *buf, unsigned want, unsigned *got, uint32_t *intsrc, uint32_t *report)
 {
 	*got = 0;
 	*intsrc = 0;
 	*report = 0;
-	if (fDsim == NULL || !fPanelSleep || want == 0 || want > 8) return false;
+	if (fDsim == NULL || !fPanelSleep || want == 0 || want > B2L_DSIM_READ_MOST) return false;
 	for (unsigned i = 0; i < 32 && !(fDsim[B2L_DSIM_FIFOCTRL / 4] & B2L_DSIM_FIFO_EMPTY_RX); i++) {
 		(void)fDsim[B2L_DSIM_RXFIFO / 4];
 	}
@@ -2003,7 +2058,7 @@ AppleCLCD::dsimRead(uint8_t reg, uint8_t *buf, unsigned want, unsigned *got, uin
 	*intsrc = status;
 	if (!(status & B2L_DSIM_INT_RX_DATA_DONE)) return false;
 	unsigned n = 0;
-	for (unsigned w = 0; w < 16 && !(fDsim[B2L_DSIM_FIFOCTRL / 4] & B2L_DSIM_FIFO_EMPTY_RX); w++) {
+	for (unsigned w = 0; w < B2L_DSIM_READ_WORDS && !(fDsim[B2L_DSIM_FIFOCTRL / 4] & B2L_DSIM_FIFO_EMPTY_RX); w++) {
 		uint32_t v = fDsim[B2L_DSIM_RXFIFO / 4];
 		uint8_t type = (uint8_t)v;
 		if (type == 0x21 || type == 0x11 || type == 0x22 || type == 0x12) {
@@ -2011,7 +2066,7 @@ AppleCLCD::dsimRead(uint8_t reg, uint8_t *buf, unsigned want, unsigned *got, uin
 			for (unsigned b = 0; b < bytes && n < want; b++) buf[n++] = (uint8_t)(v >> (8 + 8 * b));
 		} else if (type == 0x1c || type == 0x1a) {
 			unsigned length = (v >> 8) & 0xffff;
-			for (unsigned i = 0; i < length && w < 16; i += 4) {
+			for (unsigned i = 0; i < length && w < B2L_DSIM_READ_WORDS; i += 4) {
 				if (fDsim[B2L_DSIM_FIFOCTRL / 4] & B2L_DSIM_FIFO_EMPTY_RX) break;
 				uint32_t word = fDsim[B2L_DSIM_RXFIFO / 4];
 				w++;

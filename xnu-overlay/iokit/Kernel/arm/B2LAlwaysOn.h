@@ -125,6 +125,7 @@ AppleCLCD::alwaysOnDark(void)
 	fPanelAsleep = true;
 	fAonShown = false;
 	fAonRows = 0;
+	powerCut();                             /* round 171 */
 }
 
 /* The display comes on again: the panel is awake and has its setup, so it is the low power mode alone that ends. The memory

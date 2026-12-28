@@ -202,11 +202,11 @@ assert driver.index("b2l_try_begin(B2L_GATES_MARK_PATH)") < driver.index("b2l_ga
 # round 164: the names in the list's own order, each with an argument and (but for the bus) a mark that nobody else has
 order = re.findall(r"^\tB2L_DARK_([A-Z]+),  ", (HERE / "b2l_dark.h").read_text(), re.M)
 listed = re.findall(r'^\t\{ "[^"]+", "(b2l_\w+)", (\w+) \}', driver[driver.index("darkOf[B2L_DARK_MEASURES] = {"):], re.M)
-assert order == ["DISK", "GATES", "BUS", "CORES", "IDLE", "TOUCH", "GPU", "WIFI", "BT", "USB"]
+assert order == ["DISK", "GATES", "BUS", "CORES", "IDLE", "TOUCH", "GPU", "WIFI", "BT", "PANEL", "USB"]
 assert [a for a, _ in listed] == ["b2l_ufs_rest", "b2l_gates", "b2l_bus_rest", "b2l_cores", "b2l_idle_down", "b2l_touch_rest", "b2l_gpu_rest",
-                                  "b2l_wifi_rest", "b2l_bt_rest", "b2l_usb_rest"], listed
+                                  "b2l_wifi_rest", "b2l_bt_rest", "b2l_panel_rest", "b2l_usb_rest"], listed
 marks = [driver.split("#define " + m)[1].split('"')[1] for _, m in listed if m != "NULL"]
-assert len(set(marks)) == 9
+assert len(set(marks)) == 10
 for m in order:
     assert m == "BUS" or "m == B2L_DARK_%s && b2l_try_begin(" % m in driver, m
 assert "python3 tests/test_dark.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()

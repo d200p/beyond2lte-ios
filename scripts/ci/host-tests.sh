@@ -92,6 +92,7 @@ python3 tests/test_wifi_result_time.py
 python3 tests/test_wifi_assoc_done.py
 python3 tests/test_wifi_scan_plan.py
 python3 tests/test_net_kinds.py
+python3 tests/test_awdl.py
 python3 tests/test_net_trace.py
 python3 tests/test_necp_platform.py
 python3 tests/test_necp_signing.py
@@ -116,6 +117,7 @@ python3 tests/test_two_taps.py
 python3 tests/test_always_on.py
 python3 tests/test_gyro_frame.py
 python3 tests/test_dark.py
+python3 tests/test_panel_power.py
 python3 tests/test_sensors.py
 python3 tests/test_cores.py
 python3 tests/test_idle_down.py

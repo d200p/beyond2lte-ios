@@ -56,6 +56,7 @@
 #define B2L_DARK_TRIAL_MS    30000
 #define B2L_DARK_ANSWER_MS   120000                     /* round 164: for one that another thread tries */
 #define B2L_USB_REST_MARK_PATH "/usr/local/lib/.b2l-usb-rest"
+#define B2L_PANEL_MARK_PATH  "/usr/local/lib/.b2l-panel-rest"   /* round 171 */
 #define B2L_GATES_MARK_PATH  "/usr/local/lib/.b2l-clock-gates"
 #define B2L_CORES_MARK_PATH  "/usr/local/lib/.b2l-cores-down"
 #define B2L_DISK_MARK_PATH   "/usr/local/lib/.b2l-disk-rest"
@@ -698,6 +699,7 @@ extern "C" volatile uint32_t b2l_wifi_sleep_asked, b2l_wifi_sleep_answer;      /
 extern "C" volatile uint32_t b2l_bt_rest_asked, b2l_bt_rest_answer;            /* B2LBluetooth.cpp, b2l_bt_rest.h */
 extern "C" bool b2l_touch_rest_trial(void);             /* B2LInput.cpp */
 extern "C" bool b2l_gpu_rest_trial(void);               /* B2LMali.cpp */
+extern "C" int b2l_panel_rest_trial(bool first);         /* B2LFramebuffer.cpp; -1: not now */
 extern "C" void b2l_usb_rest_allow(void);               /* bsd/dev/b2l_usb_gadget.c */
 
 /* Round 148 (b2l_blocks_off.h): the blocks that nothing here uses, off for the rest of the boot. */
@@ -835,6 +837,7 @@ static const struct { const char *name, *arg, *mark; } darkOf[B2L_DARK_MEASURES]
 	{ "the GPU's block without power", "b2l_gpu_rest", B2L_GPU_MARK_PATH },
 	{ "the radio's chip asleep", "b2l_wifi_rest", B2L_WIFI_MARK_PATH },
 	{ "the Bluetooth chip asleep between two messages", "b2l_bt_rest", B2L_BT_MARK_PATH },
+	{ "the panel without power", "b2l_panel_rest", B2L_PANEL_MARK_PATH },
 	{ "the USB at rest without a cable", "b2l_usb_rest", B2L_USB_REST_MARK_PATH } };
 
 /* What another thread says of its own trial: 0, it has not come to the end of it. The radio's takes six sleeps of ten seconds at most. */
@@ -927,6 +930,19 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 			IOSleep(B2L_DARK_TRIAL_MS);
 		}
 		b2l_try_end(B2L_GPU_MARK_PATH);
+	} else if (m == B2L_DARK_PANEL && b2l_try_begin(B2L_PANEL_MARK_PATH)) {
+		/* (a display that comes on, or shows the time, puts it off: looked at again for five minutes) */
+		int now = -1;
+		for (unsigned i = 0; i < 20 && (now = b2l_panel_rest_trial((self->darkProven >> m & 1u) == 0)) < 0; i++) {
+			IOSleep(15000);
+		}
+		done = now == 1;
+		if (now < 0) {
+			b2l_diag_record("B2L REST: %s: no dark to try it in: left out until the next start\n", darkOf[m].name);
+		} else if (done) {
+			IOSleep(B2L_DARK_TRIAL_MS);
+		}
+		b2l_try_end(B2L_PANEL_MARK_PATH);
 	} else if (m == B2L_DARK_IDLE && b2l_try_begin(B2L_IDLE_MARK_PATH)) {
 		done = b2l_idle_trial();
 		if (done) {

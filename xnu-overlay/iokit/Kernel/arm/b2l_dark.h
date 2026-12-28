@@ -33,6 +33,7 @@ enum b2l_dark_measure {
 	B2L_DARK_GPU,           /* the GPU's block without power while the display is off (b2l_gpu_power.h) */
 	B2L_DARK_WIFI,          /* the radio's chip told that the phone sleeps (osfmk/arm64/b2l_wifi_sleep.h) */
 	B2L_DARK_BT,            /* the Bluetooth one's too, between two messages (b2l_bt_rest.h) */
+	B2L_DARK_PANEL,         /* the panel's supplies off, not only the panel asleep (b2l_panel_power.h) */
 	B2L_DARK_USB,           /* the USB's analogue part off while nothing is plugged in: not tried with a cable in */
 	B2L_DARK_MEASURES,
 	B2L_DARK_LOOK = B2L_DARK_MEASURES,      /* not a measure: which of them are proven is read from the disk */

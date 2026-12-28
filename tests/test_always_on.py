@@ -75,7 +75,7 @@ SHOWN = r"""
 alignas(64) static uint32_t memory[ROWS][WIDE];         /* what the display controller sends */
 static uint32_t panel[ROWS];                            /* the first pixel of each row, as the panel has it */
 static uint32_t panel_mid[ROWS];
-static bool awake, lit, low, frames, key2; static unsigned sent, mif = 9, slept, refuse_from, lost_wish; static int lines;
+static bool awake, lit, low, frames, key2; static unsigned sent, mif = 9, slept, refuse_from, lost_wish; static int lines, cuts;
 static void b2l_mif_for_display(int on) { mif = on; }
 static void b2l_diag_record(const char *f, ...) { (void)f; lines++; }
 #define B2L_PANEL_ON_PACKETS 25u
@@ -96,6 +96,7 @@ struct AppleCLCD {
 	unsigned panelOn(bool light) { NEED(!frames && !light && !awake); awake = true; return refuse_from == 1 ? 21 : 22; }
 	unsigned panelLit(void) { NEED(awake && !frames); lit = true; return 3; }
 	unsigned panelOff(void) { NEED(!frames && (!low || refuse_from)); lit = awake = low = false; return 6; }
+	void powerCut(void) { NEED(!awake && fPanelAsleep && !fAonShown && !frames && mif != 0); cuts++; }      /* round 171 */
 	bool holdFrames(bool hold) { if (!hold) NEED(mif != 0 && awake); frames = !hold; return true; }
 	unsigned alwaysOnEnter(unsigned level); unsigned alwaysOnLeave(void); void alwaysOnDraw(const uint8_t *grey, uint32_t rows, uint32_t top); void alwaysOnSend(void);
 	bool alwaysOnShow(const uint8_t *grey, uint32_t rows, uint32_t top, unsigned level); void alwaysOnDark(void); bool alwaysOnWake(void);
@@ -119,7 +120,7 @@ int main(void)
 	NEED(d.alwaysOnShow(grey, 460, 300, 1) && awake && lit && low && !frames && !key2 && !d.fPanelAsleep && mif == 0 && d.fAonPictures == 1 && lines == 1); is(300, 460, 0xff808080u);
 	const unsigned first = slept; memset(grey, 0x20, sizeof(grey)); NEED(d.alwaysOnShow(grey, 460, 320, 1) && low && lit && mif == 0 && slept - first == 110); is(320, 460, 0xff202020u);
 	NEED(d.alwaysOnShow(grey, 100, 10, 1)); is(10, 100, 0xff202020u); NEED(d.alwaysOnShow(grey, 460, 540, 1)); is(540, 460, 0xff202020u);
-	NEED(d.alwaysOnShow(NULL, 0, 0, 1) && !awake && !lit && !low && d.fPanelAsleep && !d.fAonShown && mif == 0); is(0, 0, 0); /* the switch went off */
+	NEED(d.alwaysOnShow(NULL, 0, 0, 1) && !awake && !lit && !low && d.fPanelAsleep && !d.fAonShown && mif == 0 && cuts == 1); is(0, 0, 0); /* the switch went off */
 	NEED(!d.alwaysOnWake());                                                                        /* iOS wants it: the long way */
 	NEED(d.alwaysOnShow(grey, 460, 300, 3) && d.fAonTimes == 2); mif = 1; NEED(d.alwaysOnWake() && awake && lit && !low && !d.fPanelAsleep && !d.fAonShown && !d.alwaysOnWake());
 	/* not now */
