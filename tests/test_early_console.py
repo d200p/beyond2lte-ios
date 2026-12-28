@@ -54,10 +54,11 @@ static volatile uint32_t *host_framebuffer;
 void b2l_early_panic(const char *, va_list *);
 typedef uintptr_t vm_offset_t;
 #define FALSE 0
-static int host_interrupts=1,host_flushes,host_flush_error,host_recovery;
+static int host_interrupts=1,host_flushes,host_flush_error,host_recovery,host_guarded;
 static int ml_set_interrupts_enabled(int on){int was=host_interrupts;host_interrupts=on;return was;}
 static int ml_validate_nofault(vm_offset_t at,size_t size){(void)at;(void)size;return 0;}
 int b2l_log_panic_flush(void){assert(!host_interrupts);host_flushes++;return host_flush_error;}
+void b2l_guard_panic(void){assert(host_flushes==1);host_guarded++;}     /* round 171: what the watchers kept, after the first flush */
 void b2l_power_panic_recovery(void){assert(host_flushes==2);host_recovery++;}
 static int host_shown,host_unsaved;
 void b2l_power_init(void){}

@@ -687,7 +687,7 @@ static void passes(uint64_t ns) { now += ns; frame_edges(); if (off_at != 0 && n
 static int held; static bool lock_kept;
 void lck_mtx_lock(int *l) { (void)l; CHECK(!held, "the lock taken twice"); held = 1; }
 void lck_mtx_unlock(int *l) { (void)l; CHECK(held, "a lock not held let go"); held = 0; }
-static int lck_mtx_try_lock(int *l) { (void)l; if (held || lock_kept) return 0; held = 1; return 1; }
+bool lck_mtx_try_lock(int *l) { (void)l; if (held || lock_kept) return 0; held = 1; return 1; }
 static thread_call_t thread_call_allocate(void (*f)(void *, void *), void *p) { (void)p; CHECK(ncalls < 3, "calls"); the_calls[ncalls].run = f; return &the_calls[ncalls++]; }
 static int thread_call_enter_delayed(thread_call_t c, uint64_t at) { call_at[c - the_calls] = at; return 0; }
 static void calls_run(void) { for (unsigned i = 0; i < ncalls; i++) while (call_at[i] != 0 && now >= call_at[i] && !in_call) { call_at[i] = 0; in_call = true; the_calls[i].run(NULL, NULL); in_call = false; } }

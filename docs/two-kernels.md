@@ -107,6 +107,6 @@ work: MobileGestalt looks for a node or a property of that name in the device tr
 - **The GPU's compression of layers**: tried in round 167, slower.
 - **The charger's 9 volts**, the panel's brightness table in its flash, encryption by the disk's controller, raise to wake, the Bixby
   key as an action button, 239 MB kept for the modem: each is the owner's decision.
-- **The light sensor's and the panel's partial update, the scaler, the JPEG block**: large, and no fault behind them.
+- **Partial updates of the panel, the scaler and the JPEG block**: large, and no fault behind them.
 
 **Nothing of round 171 has been on the phone yet.**

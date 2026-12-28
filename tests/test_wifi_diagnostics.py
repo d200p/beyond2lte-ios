@@ -109,6 +109,7 @@ def test_kernel():
 #include "b2l_wifi_chanspec.h"
 #include "b2l_wifi_signal_pace.h"
 #include "b2l_wifi_doze.h"
+#include "b2l_wifi_beacons.h"
 #include "b2l_wifi_link_rest.h"
 #include "b2l_wifi_sleep.h"
 #include "b2l_wifi_air.h"
@@ -141,6 +142,8 @@ unsigned b2l_net_dequeue(uint8_t *frame, unsigned room) { (void)frame; (void)roo
 unsigned b2l_net_waiting(void) { assert(0); return 0; }
 int b2l_fb_display_is_off(void) { assert(0); return 0; }
 int b2l_dark_drew_lately(void) { assert(0); return 0; }
+_Bool b2l_wake_pin_wait(unsigned pin, uint32_t ms) { (void)pin; (void)ms; assert(0); return 0; }     /* round 171: only while the chip rests, */
+uint32_t b2l_report_apart(uint32_t seconds) { assert(0); return seconds; }     /* and how often it is written then */
 uint32_t b2l_touched_ms_ago(void);
 uint32_t b2l_touched_ms_ago(void) { assert(0); return 0; }
 uint32_t b2l_mfc_encoded_ms_ago(void);
@@ -258,6 +261,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     if (!strcmp(name, "b2l_wifi_doze") && size == 4) return 0;     /* round 148: likewise */
     if (!strcmp(name, "b2l_wifi_light") && size == 4) return 0;    /* round 144: likewise */
     if (!strcmp(name, "b2l_wifi_signal") && size == 4) return 0;
+    if ((!strcmp(name, "b2l_wifi_skip") || !strcmp(name, "b2l_wifi_arp") || !strcmp(name, "b2l_wifi_manners")) && size == 4) return 0;  /* round 171 */
     assert(!strcmp(name, "b2l_wifi_diag") && size == 4);
     if (mode == -1) return 0;
     *(uint32_t *)value = (uint32_t)mode; return 1;

@@ -57,6 +57,8 @@ BEFORE = r'''
 #define BT_LOG_CTL_NAME "log"
 #define BT_TX_RING 16384u
 #define BT_REST_POLL_MS 30u
+#define BT_REST_WAIT_MS 250u
+#define BT_HOST_WAKE 19u
 #define BT_GPG2 0xc0u
 #define PIN_DAT 4u
 #define CTL_FLAG_REG_SOCK_STREAM 4
@@ -145,6 +147,19 @@ struct B2LBluetooth {
 	void h4Serve(void);
 };
 static void IOSleep(unsigned ms);
+static unsigned waits, raised_;
+/* round 171: the chip's pin is high as long as there is something to read; a command or the display ends the wait too */
+static bool b2l_wake_pin_wait(unsigned pin, uint32_t ms)
+{
+	assert(pin == BT_HOST_WAKE && ms == BT_REST_WAIT_MS && display_off);
+	waits++;
+	for (uint32_t t = 0; t < ms; t += 10) {
+		IOSleep(10);
+		if (wire_at != fifo_at) { raised_++; return true; }
+		if (bt_tx_head != bt_tx_tail || !display_off) break;
+	}
+	return false;
+}
 '''
 
 AFTER = r'''
@@ -238,8 +253,13 @@ static void rest_pass(void)
 		assert(sent_len == own_ + sizeof(dark) + 12); own_ = sent_len; display_off = 0; break;
 	case 6: if (ms < 40200) return; assert(sent_len == own_ + sizeof(light) && !memcmp(sent_ + own_, light, sizeof(light)) && pins == 0x155);
 		display_off = 1; own_ = sent_len; break;
-	case 7: if (ms < 50000) return; assert(sent_len == own_ + 32 && !(pins % 2)); bt_links.link[2].used = 1; break;
-	case 8: if (ms < 50300) return; assert(sent_len == own_ + 64 && pins % 2 && b2l_bt_linked() == 1 && got_len[1] == heard); puts("ok"); exit(0);
+	case 7: if (ms < 48000) return; assert(sent_len == own_ + 32 && !(pins % 2) && !raised_); {      /* round 171: a device calls */
+		static const uint8_t calls[] = { 4, 0x04, 10, 1, 2, 3, 4, 5, 6, 4, 2, 0x5a, 1 };
+		memcpy(wire + wire_len, calls, sizeof(calls)); wire_len += sizeof(calls); wire_at = wire_len; break; }
+	case 8: if (ms < 48020) return; assert(raised_ == 1 && got_len[1] == heard + 13); heard += 13; break;   /* two looks later it is with iOS */
+	case 9: if (ms < 50000) return; bt_links.link[2].used = 1; break;
+	case 10: if (ms < 50300) return; assert(sent_len == own_ + 64 && pins % 2 && b2l_bt_linked() == 1 && got_len[1] == heard);
+		assert(waits > 30 && raised_ != 0); puts("ok"); exit(0);
 	}
 	step_++;
 	step_at = pass_;
