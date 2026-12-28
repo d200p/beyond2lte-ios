@@ -22,6 +22,7 @@
 #include "B2LBlit.h"
 #include "b2l_decon_dump.h"
 #include "b2l_flip.h"
+#include "b2l_colours.h"
 #include "b2l_pace.h"
 #include "b2l_answer.h"
 #include "b2l_behind.h"
@@ -81,6 +82,8 @@ enum {
 	kB2LFBGetDisplaySize          = 8,
 	kB2LFBIsMainDisplay           = 18,
 	kB2LFBGetDotPitch             = 28,
+	kB2LFBSetMatrix               = 55,     /* round 171 (b2l_colours.h) */
+	kB2LFBSwapSetColorMatrix      = 69,
 	kB2LFBNotifications           = 72,
 	kB2LFBFrameInfoSelect         = 73,
 	kB2LFBFrameInfoDescriptor     = 74,
@@ -398,6 +401,11 @@ public:
 	B2LSurface *ringTarget(unsigned *buffer);
 	void ringShow(unsigned buffer);
 	void ringAsk(unsigned buffer);
+	struct b2l_colours fColours;    /* round 171 (B2LColours.h), under fRingLock */
+	volatile uint32_t *fCm, *fCmChannel;
+	bool          fColoursOff;
+	bool coloursApply(void);
+	IOReturn coloursSet(bool need, const int64_t m[9]);
 	void ringPump(void);
 	void ringPumpLater(void);
 	bool ringTaken(void);
@@ -1609,6 +1617,7 @@ AppleCLCD::readPps(void)
 #define B2L_PANEL_ON_PACKETS 25u
 #include "B2LPanelPower.h"
 #include "B2LPanelMeter.h"
+#include "B2LColours.h"
 unsigned
 AppleCLCD::panelSetUp(void)
 {
@@ -1982,6 +1991,9 @@ AppleCLCD::applyBlank(void)
 			b2l_diag_record("B2L BACKLIGHT: AOR %04x sent again after the wake%s%s\n", fAorWanted, level ? "" : ": FAILED",
 			    limit ? "" : ", the current limit FAILED");
 		}
+		IOLockLock(fRingLock);
+		(void)coloursApply();           /* round 171: what was asked for meanwhile; and if the controller had lost it */
+		IOLockUnlock(fRingLock);
 		if (dark) {
 			done = firstLight() && done;
 		}
@@ -2615,6 +2627,9 @@ AppleCLCD::ringStart(void)
 	PE_parse_boot_argn("b2l_still", &still, sizeof(still));
 	fStillCall = thread_call_allocate(&AppleCLCD::stillWorker, this);
 	fStillWanted = still == 1 && fHoldFrames && fStillCall != NULL;
+	int colours = 1;
+	PE_parse_boot_argn("b2l_colours", &colours, sizeof(colours));
+	fColoursOff = colours == 0;
 	PE_parse_boot_argn("b2l_fb_flip", &want, sizeof(want));
 	if (want >= B2L_FLIP_MODES) {
 		want = B2L_FLIP_QUEUE;
@@ -3681,6 +3696,29 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		memcpy(&contrastBits, args->structureInput, sizeof(contrastBits));
 		/* Identity contrast needs no pixel transform; other values are unsupported. */
 		if (contrastBits != 0x3f800000U) ret = kIOReturnUnsupported;
+		break;
+	}
+	case kB2LFBSetMatrix: {
+		int64_t m[9];
+		if (args->scalarInputCount != 1 || args->scalarInput == NULL || args->structureInputDescriptor != NULL ||
+		    args->structureInput == NULL || args->structureInputSize != sizeof(m) || args->scalarOutputCount != 0 ||
+		    args->structureOutputSize != 0 || args->structureOutputDescriptor != NULL) {
+			return kIOReturnBadArgument;
+		}
+		memcpy(m, args->structureInput, sizeof(m));
+		ret = args->scalarInput[0] == B2L_COLOUR_WHERE ? fFB->coloursSet(false, m) : kIOReturnUnsupported;
+		break;
+	}
+	case kB2LFBSwapSetColorMatrix: {
+		uint8_t record[B2L_COLOUR_SWAP_BYTES];
+		int64_t m[9];
+		if (args->scalarInputCount != 0 || args->structureInputDescriptor != NULL || args->structureInput == NULL ||
+		    args->structureInputSize != sizeof(record) || args->scalarOutputCount != 0 || args->structureOutputSize != 0 ||
+		    args->structureOutputDescriptor != NULL) {
+			return kIOReturnBadArgument;
+		}
+		memcpy(record, args->structureInput, sizeof(record));
+		ret = b2l_colour_swap(record, m) ? fFB->coloursSet(true, m) : kIOReturnUnsupported;
 		break;
 	}
 	case kB2LFBSelectDisplay:

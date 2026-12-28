@@ -674,6 +674,7 @@ screen_install(const char *args)
 #include "b2l-camera-app.h"
 #include "b2l-two-taps.h"
 #include "b2l-always-on.h"
+#include "b2l-low-power.h"
 
 /* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
 static int
@@ -769,6 +770,7 @@ b2l_kbd_start(void)
 		camera_app_install(args);
 		taps_install(args);
 		aon_install(args);
+		lpm_install();
 #ifdef B2L_IPA_LIBRARY
 		/* Round 153: the installer of .ipa files (userspace/ipa27), a library of its own, in SpringBoard alone. */
 		if (strcmp(getprogname(), "SpringBoard") == 0 && boot_number(args, "b2l_ipa", 1) == 1) {

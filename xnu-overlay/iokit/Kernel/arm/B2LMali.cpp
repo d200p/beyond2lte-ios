@@ -116,6 +116,27 @@ b2l_dark_drew_lately(void)
 /* The big cluster under load, fastest first; the last is its boot rate. */
 static const uint32_t b2l_big_steps[] = { 2080000, 1820000, 1560000, 1378000 };
 #define B2L_BIG_STEPS (sizeof(b2l_big_steps) / sizeof(b2l_big_steps[0]))
+/*
+ * Round 171: Low Power Mode, told by SpringBoard (bsd/dev/b2l_home_screen.c). On the phone iOS believes it is on, the governor's budget
+ * falls to 2 W; here, with the display on, the two larger kinds of cores stay at the boot chain's clocks under any load, the small ones
+ * do what they did, and the GPU stops at 572 MHz. Not while something is drawn for a car's screen.
+ */
+#define B2L_GPU_SAVING_KHZ     572000
+extern "C" void b2l_low_power_set(int on);
+extern "C" int b2l_low_power(void);
+static int gB2LLowPower;
+int
+b2l_low_power(void)
+{
+	return __atomic_load_n(&gB2LLowPower, __ATOMIC_RELAXED);
+}
+void
+b2l_low_power_set(int on)
+{
+	if (__atomic_exchange_n(&gB2LLowPower, on, __ATOMIC_RELAXED) != on) {
+		b2l_diag_record("B2L POWER: Low Power Mode %s\n", on ? "on: lower clocks at most" : "off");
+	}
+}
 
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #define B2L_BO_CPU_PAGE        16384ull        /* user processes' page size: BOs come in whole ones */
@@ -1891,7 +1912,8 @@ B2LMali::clusterBoost()
 				const enum b2l_acpm_level level = b2l_acpm_level(enabled && !holding && !blind, calm.on,
 				    touched && b2l_cpu_clusters[i].touch, load.boosted, some[i].boosted, one[i].boosted);
 				if (level == B2L_ACPM_BOOST) {
-					want = i == B2L_CPU_CLUSTERS - 1 ? b2l_big_steps[bigStep] : b2l_cpu_clusters[i].boost_khz;
+					want = i > 0 && !dark && b2l_low_power() ? b2l_cpu_clusters[i].boot_khz :
+					    i == B2L_CPU_CLUSTERS - 1 ? b2l_big_steps[bigStep] : b2l_cpu_clusters[i].boost_khz;
 				} else if (level == B2L_ACPM_LOWEST) {
 					want = b2l_cpu_clusters[i].standby_khz;
 				}
@@ -2030,6 +2052,9 @@ B2LMali::gpuClock(bool busy)
 	uint32_t most = gpuBlind && gpuBoostKHz > B2L_GPU_UNGUARDED_KHZ ? B2L_GPU_UNGUARDED_KHZ : gpuBoostKHz;
 	if (heatStep > 0 && heatStep < B2L_GPU_HEAT_LAST && b2lGpuHeat[heatStep] < most) {
 		most = b2lGpuHeat[heatStep];
+	}
+	if (most > B2L_GPU_SAVING_KHZ && b2l_low_power() && !b2l_fb_display_is_off()) {
+		most = B2L_GPU_SAVING_KHZ;
 	}
 	uint32_t want = busy && heatStep < B2L_GPU_HEAT_LAST ? most : gpuBaseKHz;
 	if (want == gpuRateKHz || !b2l_ask_due(&clockAsk, nowNS())) {

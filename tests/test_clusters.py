@@ -66,6 +66,8 @@ static char said[600]; static bool line_seen;
 #define b2l_diag_record(...) ((void)snprintf(said, sizeof(said), __VA_ARGS__), line_seen = line_seen || strstr(said, " s, at the lowest with the display on 99%") != nullptr)
 static uint64_t gB2LChainEndNS, gB2LDarkScreenNS, gB2LDarkDrewAt;
 static int dark; static int b2l_fb_display_is_off() { return dark; }
+static int saving; static int b2l_low_power() { return saving; }        /* round 171: Low Power Mode */
+static bool films; static bool b2l_camera_streams() { return films; }
 static void b2l_cores_want(bool) {}
 static uint32_t b2l_report_apart(uint32_t v) { return v; }
 static uint64_t drawn_at; static uint32_t b2l_fb_still_ms();
@@ -73,7 +75,7 @@ static unsigned b2l_cpu_load_each(uint64_t *busy, uint64_t *idle, unsigned slots
 struct B2LMali {
 	bool acpmReady = true, tmuReady = true, panelSleeps = false; volatile bool coresOn = false; IOLock *runtimeLock = nullptr;
 	static uint64_t nowNS() { static uint64_t last; static unsigned same; same = last == t ? same + 1 : 0; last = t; assert(same < 10000); return t; }  /* (a thread that never sleeps) */
-	void lockRuntime() {} void memoryClock() {} void blockRests() {} void sleepMemory(bool) {} bool slow = false; void stillMemory(bool r) { slow = r; }
+	void lockRuntime() {} void memoryClock() {} void blockRests() {} void sleepMemory(bool) {} void displayLook(bool still) { assert(still == slow); } bool slow = false; void stillMemory(bool r) { slow = r; }
 	void readTemperatures(int *to);
 	bool setCluster(unsigned cluster, uint32_t khz);
 	void clusterBoost();
@@ -202,6 +204,22 @@ static void scenes()
 	at(24000, [] { assert(khz[2] == 2080000 && khz[1] == 2002000 && khz[0] == 1586000); });
 	scene(24100);
 
+	/* a camera's pictures come while the screen stands still: the memory stays as fast as it is */
+	fresh(); films = true;
+	at(2000, [] { assert(!m.slow); films = false; });
+	at(3000, [] { assert(m.slow); });
+	scene(3100);
+
+	/* Low Power Mode: all of them wanted, a finger, and the two larger kinds stay where the boot chain had them */
+	fresh();
+	saving = 1; next = { t, 3 };
+	for (double &n : need) { n = 0.6; }
+	at(2000, [] { assert(khz[2] == 1378000 && khz[1] == 1222000 && khz[0] == 1586000); next.what = 1; next.at = t + 1000000; });
+	at(2100, [] { assert(khz[2] == 1378000 && khz[1] == 1222000); });
+	at(3000, [] { saving = 0; });
+	at(3300, [] { assert(khz[2] == 2080000 && khz[1] == 2002000); });
+	scene(3400);
+
 	/* hot: no boost for anybody, and the lowest all the same when nothing moves */
 	fresh();
 	heat = 95; need[6] = 0.9; next = { t, 3 };
@@ -227,6 +245,9 @@ static void scenes()
 }
 '''
 BROKEN = (
+    (" && !b2l_camera_streams();", ";"),
+    ("i > 0 && !dark && b2l_low_power() ?", "false ?"),
+    ("i > 0 && !dark && b2l_low_power() ?", "!dark && b2l_low_power() ?"),
     ("&& !(calm.on && coresOn)", ""),
     ("	__atomic_store_n(&gB2LCpusCalm, calm.on != 0, __ATOMIC_RELAXED);\n", "	(void)0;\n"),
     ("load.boosted, some[i].boosted, one[i].boosted);", "load.boosted, 1, one[i].boosted);"),

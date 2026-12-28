@@ -5,6 +5,8 @@
  * kern.b2l_side_key, written 1: the side button is pressed once (userspace/b2l-two-taps.h: two taps on an empty place turn the
  * display off).
  *
+ * kern.b2l_low_power, written 0 or 1: Low Power Mode (userspace/b2l-low-power.h; what it does: iokit/Kernel/arm/B2LMali.cpp).
+ *
  * kern.b2l_always_on: the time on a display that is off (iokit/Kernel/arm/b2l_always_on.h). A read waits until a picture is
  * wanted, half a second after the display went off and then once a minute, and says its number, its width and by how much it
  * stands aside this time; a write brings the picture. The wait sleeps for a whole minute, or for as long as the display is on:
@@ -28,6 +30,8 @@
 #include "../../iokit/Kernel/arm/b2l_always_on.h"
 
 extern void b2l_touch_side_key(void);           /* iokit/Kernel/arm/B2LInput.cpp */
+extern void b2l_low_power_set(int on);          /* iokit/Kernel/arm/B2LMali.cpp */
+extern int b2l_low_power(void);
 extern bool b2l_fb_always_on(const uint8_t *grey, uint32_t rows, uint32_t top);         /* B2LFramebuffer.cpp */
 extern uint32_t b2l_fb_panel_rows(void);
 void b2l_home_screen_display(int off);          /* from there, at every change */
@@ -72,6 +76,33 @@ sysctl_side_key SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern, OID_AUTO, b2l_side_key, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_side_key, "I",
     "SpringBoard's side button");
+
+static int
+sysctl_low_power SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int on = b2l_low_power();
+	int error;
+
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, &on, sizeof(on));
+	}
+	if (!from_springboard()) {
+		return EPERM;
+	}
+	error = SYSCTL_IN(req, &on, sizeof(on));
+	if (error != 0) {
+		return error;
+	}
+	if (on != 0 && on != 1) {
+		return EINVAL;
+	}
+	b2l_low_power_set(on);
+	return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, b2l_low_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_low_power, "I",
+    "Low Power Mode, as SpringBoard says");
 
 static uint64_t
 now_us(void)

@@ -34,7 +34,7 @@ SRC = r'''
 #include <cstdio>
 #include <cstring>
 #include "b2l_mali_ask.h"
-''' + ACPM + HEAT + "".join(define(n) for n in ("B2L_GPU_UNGUARDED_KHZ", "B2L_GPU_HOT_C", "B2L_GPU_COOL_C", "B2L_GPU_MOST_C", "B2L_GPU_TEMP_HOT_NS", "B2L_GPU_TEMP_EVERY_NS", "B2L_GPU_STATS_EVERY", "B2L_MIF_KHZ", "B2L_INT_KHZ",
+''' + ACPM + HEAT + "".join(define(n) for n in ("B2L_GPU_UNGUARDED_KHZ", "B2L_GPU_SAVING_KHZ", "B2L_GPU_HOT_C", "B2L_GPU_COOL_C", "B2L_GPU_MOST_C", "B2L_GPU_TEMP_HOT_NS", "B2L_GPU_TEMP_EVERY_NS", "B2L_GPU_STATS_EVERY", "B2L_MIF_KHZ", "B2L_INT_KHZ",
     "B2L_INT_STANDBY_KHZ", "B2L_INT_REST_KHZ", "B2L_DISP_KHZ", "B2L_DISP_STILL_KHZ", "B2L_DISP_MOST_KHZ", "B2L_DISP_GRACE", "B2L_DISP_STANDBY_KHZ", "B2L_MIF_STANDBY_KHZ", "B2L_MIF_STANDBY_DEFAULT", "B2L_MIF_STILL_KHZ")) + r'''
 enum { B2L_TMU_BIG, B2L_TMU_MID, B2L_TMU_LITTLE, B2L_TMU_G3D, B2L_TMU_ISP, B2L_TMU_COUNT };
 enum { B2L_DVFS_MIF = 0, B2L_DVFS_INT = 1, B2L_DVFS_DISP = 6, B2L_DVFS_G3D = 10 };
@@ -48,6 +48,7 @@ static int b2l_acpm_set_rate(const int *, int *, uint32_t domain, uint32_t khz) 
 static int b2l_acpm_read_temp(const int *, int *, uint32_t) { looked++; if (!sensors) { t += SECOND / 20; return -1; } return heat; }
 static void b2l_diag_record(const char *, ...) {}
 static int gB2LChipTemperatures[B2L_TMU_COUNT]; static uint64_t gB2LChipTemperaturesAt;
+static int saving, dark; static int b2l_low_power() { return saving; } static int b2l_fb_display_is_off() { return dark; }       /* round 171 */
 static uint32_t still_ms; static uint32_t b2l_fb_still_ms() { return still_ms; }
 static uint32_t link_errors; static uint32_t b2l_fb_link_errors() { const uint32_t e = link_errors; link_errors = 0; return e; }
 static unsigned coresBack; static void b2l_cores_want(bool less) { assert(!less); coresBack++; }
@@ -154,6 +155,10 @@ int main()
 	assert(seen[0] == 650000 && seen[1] == 572000 && seen[2] == 433000 && seen[3] == 325000 && seen[7] == 325000);
 	m.gpuClock(false); assert(rate == 260000); m.gpuClock(true); assert(rate == 325000);
 	heat = 90; t += SECOND; m.checkTemperature(); assert(rate == 260000);
+	/* Low Power Mode: less at most, never more than the heat lets it; not for a car's pictures */
+	heat = 60; for (int i = 0; i < 6; i++) { t += SECOND; m.checkTemperature(); } assert(m.heatStep == 0 && rate == 702000);
+	saving = 1; m.gpuClock(true); assert(rate == 572000); m.gpuClock(false); assert(rate == 260000); dark = 1; m.gpuClock(true); assert(rate == 702000); dark = 0;
+	heat = 86; for (int i = 0; i < 3; i++) { t += 3 * SECOND; m.checkTemperature(); } assert(rate == 433000); saving = 0; m.gpuClock(true); assert(rate == 433000);
 	m.gpuBoostKHz = 572000; heat = 60; for (int i = 0; i < 6; i++) { t += SECOND; m.checkTemperature(); } assert(m.heatStep == 0 && rate == 572000);
 	/* the sensor silent: capped at once, and only as long as it is */
 	sensors = false; t += 3 * SECOND; m.checkTemperature(); assert(m.gpuBlind && rate == B2L_GPU_UNGUARDED_KHZ);
