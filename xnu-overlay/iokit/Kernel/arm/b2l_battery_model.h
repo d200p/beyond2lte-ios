@@ -80,8 +80,7 @@ b2l_chg_needs_restart(uint8_t int_ok, uint8_t details01)
     return (int_ok & B2L_CHG_CHGIN_OK) && dtls == B2L_CHG_DTLS_WDT_EXPIRED;
 }
 
-/* Round 171: the charger's two limits in mA. Only read: nothing sets them since the boot loader, and with a cable in the battery
- * was never seen to take more than 560 mA in the logs of boots 140 to 183 (most of them at a computer's socket). */
+/* Round 171: the charger's two limits in mA, read back. b2l_charge.h sets them. */
 static inline unsigned
 b2l_chg_battery_most(uint8_t cnfg02)
 {

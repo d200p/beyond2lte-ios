@@ -236,6 +236,24 @@ AppleCLCD::aorPackets(uint32_t aor)
 }
 
 /*
+ * Round 171: the panel corrects its supplies by the temperature it is told, in whole degrees, bit 7 for below zero; the stock kernel
+ * says it with every level, and here it had the boot loader's word for ever. At each wake, frames held; the next latch makes it count.
+ */
+extern "C" bool b2l_battery_temperature_centi(int *centi);
+void
+AppleCLCD::tellPanelWarmth(void)
+{
+	int centi = 0;
+
+	if (!b2l_battery_temperature_centi(&centi) || centi < -2000 || centi > 7000) {
+		return;
+	}
+	const uint8_t degrees = (uint8_t)(centi < 0 ? 0x80 | -centi / 100 : centi / 100);
+	const uint8_t word[] = { 0xb5, degrees };
+	(void)(dcsWrite(kPanelKey2On, sizeof(kPanelKey2On)) + dcsWrite(word, sizeof(word)) + dcsWrite(kPanelKey2Off, sizeof(kPanelKey2Off)));
+}
+
+/*
  * The panel's current limit switched on, frames held: key, control, on, latch,
  * key. Once a boot (look) what was there is read first and what is there after;
  * a control that does not read back is switched off again and not sent any more.

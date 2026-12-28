@@ -44,7 +44,7 @@ leave = body("static void\nleaveTrial(void)", "/*\n * Round 144: chains are not 
 order = [leave.index(x) for x in ('"b2l_gpu_leave"', "gB2LFlushSpare < B2L_LEAVE_LEAST", "&gB2LChainBeside, __ATOMIC_ACQUIRE) == 0", "!b2l_try_begin(B2L_LEAVE_MARK_PATH)",
                                   "&gB2LChainLeave, 1", "b2l_try_end(B2L_LEAVE_MARK_PATH)")]
 assert order == sorted(order) and mali.count("&gB2LChainLeave, 1") == 1 and trial.index("besideTrial();") < trial.index("leaveTrial();")
-assert "gB2LFlushSpare = wrong == 0 && " in mali and mali.count("gB2LFlushSpare =") == 1
+assert "gB2LFlushSpare = (wrong & ~0x30u) == 0 && " in mali and mali.count("gB2LFlushSpare =") == 1
 assert "(record.marks & B2L_MALI_REQ_HEAPS) != 0 &&\n\t\t    __atomic_exchange_n(&gB2LChainLeave, 0," in submit
 SRC = r'''
 #include <cassert>

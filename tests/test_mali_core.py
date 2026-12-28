@@ -267,12 +267,12 @@ static void w(void *c, uint32_t o, uint32_t v) {
  }
 }
 static void d(void *c, uint32_t us) { (void)c; (void)us; g.delays++; }
-static const struct b2l_mali_io io = { NULL, r, w, d, NULL, NULL };
+static const struct b2l_mali_io io = { NULL, r, w, d, NULL, NULL, 0 };
 /* Boot 91: a delay that sleeps 88 us whatever it is asked, and a clock. */
 static uint64_t clock_us;
 static void d88(void *c, uint32_t us) { (void)c; (void)us; clock_us += 88; g.delays++; }
 static uint64_t now(void *c) { (void)c; return clock_us; }
-static const struct b2l_mali_io io_clock = { NULL, r, w, d88, now, NULL };
+static const struct b2l_mali_io io_clock = { NULL, r, w, d88, now, NULL, 0x770077 };
 static uint64_t alloc_next;
 static uint64_t pa_alloc(unsigned pages) { uint64_t p = alloc_next; alloc_next += pages * 4096ull; return p; }
 int main(void) {

@@ -29,6 +29,7 @@ extern "C" void b2l_try_end(const char *path);
 extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" int b2l_fb_display_is_off(void);
 extern "C" bool b2l_power_started(uint32_t was[3]);     /* B2LPower.cpp */
+extern "C" int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v);
 extern "C" int b2l_pmic_droop(bool set, uint8_t *was);  /* B2LMali.cpp */
 extern "C" void b2l_guard_start(void);
 extern "C" void b2l_guard_feed(void);
@@ -216,6 +217,16 @@ guardMain(void *unused __unused, wait_result_t result __unused)
 	gBox = (volatile uint8_t *)ml_io_map(B2L_ACPM_BOX, 0x4000);
 	if (b2l_power_started(was)) {
 		b2l_diag_record("B2L GUARD: why this start: %s (0x%x; left for the boot chain 0x%x 0x%x)\n", b2l_reset_cause(was[0]), was[0], was[1], was[2]);
+	}
+	{
+		uint8_t on = 0, off = 0;
+		char came[120], went[120];
+		if (b2l_pmic_rw(1, B2L_POWER_ON_WHY, 0, &on) == 0 && b2l_pmic_rw(1, B2L_POWER_OFF_WHY, 0, &off) == 0) {
+			b2l_power_why(on, false, came, sizeof(came));
+			b2l_power_why(off, true, went, sizeof(went));
+			b2l_diag_record("B2L GUARD: the power chip: switched on by%s (0x%02x); before that off by%s (0x%02x)\n", on ? came : " nothing it says", on,
+			    off ? went : " nothing it says", off);
+		}
 	}
 	if (dog) {
 		const bool runs = b2l_wdt_start(&guardIO);

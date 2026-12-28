@@ -54,6 +54,26 @@ b2l_touch_kinds_add(struct b2l_touch_kinds *k, const uint8_t event[8])
 	}
 }
 
+/*
+ * Round 171: what the chip says of itself that is not to be passed over. Its watchdog started it again: it looks for no finger until
+ * it is told to. Its queue was full: a lift may be among what was lost. A shock on the glass: it wants its power taken and given.
+ */
+enum b2l_touch_says { B2L_TOUCH_SAYS_NOTHING, B2L_TOUCH_SAYS_RESTARTED, B2L_TOUCH_SAYS_LOST, B2L_TOUCH_SAYS_SHOCK };
+
+static inline enum b2l_touch_says
+b2l_touch_says(const uint8_t event[8])
+{
+	const unsigned type = event[0] >> 2 & 0xfu;
+
+	if ((event[0] & 3u) != 1u) {
+		return B2L_TOUCH_SAYS_NOTHING;
+	}
+	if (type == 2u && event[1] == 0 && event[2] == 0x20u) {
+		return B2L_TOUCH_SAYS_RESTARTED;
+	}
+	return type != 1u ? B2L_TOUCH_SAYS_NOTHING : event[1] == 1u ? B2L_TOUCH_SAYS_LOST : event[1] == 2u ? B2L_TOUCH_SAYS_SHOCK : B2L_TOUCH_SAYS_NOTHING;
+}
+
 static inline const char *
 b2l_touch_kind_name(const uint8_t event[8])
 {

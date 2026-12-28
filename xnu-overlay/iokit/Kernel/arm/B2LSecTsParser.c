@@ -153,7 +153,24 @@ B2LSecTsParseTouch (
    * events of the number it holds, which is this one.
    */
   Pointer = &Touches->Finger[TouchId - 1];
-  if (B2LSecTsParseEvent (Event, Pointer) != B2LSecTsUpdated) {
+  if (!Pointer->Active && (Action == SEC_TS_COORDINATE_ACTION_MOVE)) {
+    /*
+     * Round 171: a finger that moves is on the glass, whatever became of its
+     * press (lost, or from before the display was lit): taken as one, as the
+     * stock driver does.
+     */
+    B2L_U8    Press[B2L_SEC_TS_EVENT_SIZE];
+    unsigned  Index;
+
+    for (Index = 0; Index < B2L_SEC_TS_EVENT_SIZE; Index++) {
+      Press[Index] = Event[Index];
+    }
+
+    Press[0] = (B2L_U8)((Event[0] & 0x3F) | (SEC_TS_COORDINATE_ACTION_PRESS << 6));
+    if (B2LSecTsParseEvent (Press, Pointer) != B2LSecTsUpdated) {
+      return B2LSecTsIgnored;
+    }
+  } else if (B2LSecTsParseEvent (Event, Pointer) != B2LSecTsUpdated) {
     return B2LSecTsIgnored;
   }
 

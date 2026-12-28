@@ -207,7 +207,7 @@ struct AppleCLCD {
 	unsigned panelSetUp(void) { const uint8_t o[] = { 0x11 }; io_send(NULL, o, 1); slept += 120; return deaf_panel ? 22 : 22; }
 	unsigned panelLit(void) { const uint8_t o[] = { 0x29 }; io_send(NULL, o, 1); return 3; }
 	unsigned panelOff(void) { const uint8_t o[] = { 0x10 }; io_send(NULL, o, 1); return 6; }
-	unsigned panelOn(bool lit);
+	unsigned panelOn(void);
 };
 static AppleCLCD d;
 static void IOSleep(unsigned ms) { slept += ms; io_wait(NULL, ms * 1000); if (wish_at && slept >= wish_at) d.fBlankWanted = 0; }
@@ -219,7 +219,7 @@ static uint32_t wild[0x4000 / 4];
 #include "on.h"
 static void ready(void) { fresh(); wires_r[0] = wires_r[8] = 3; reset_r[0] = 0x00010000; reset_r[1] = 0x10; memset(&d, 0, sizeof(d)); static IOLock l; l = 0; d.fPanelLock = &l; d.fBlanked = d.fPanelAsleep = d.fPanelInit = d.fPanelSleep = d.fHoldFrames = d.fHeldForPanel = true;
 	d.fBlankWanted = 1; d.fAorWanted = 0x0bc9; d.fDsim = link_r; awake = false; said[0] = 0; lines = slept = wish_at = 0; }
-static void lights(bool restores) { const unsigned n = d.panelOn(true); NEED(n == 25 && powered() && up && awake && lit && !d.fPower.cut); if (restores) for (unsigned w = 0; w < B2L_PP_WINDOWS; w++) for (unsigned i = 0; i < b2l_pp_windows[w].bytes; i++) { const unsigned r = b2l_pp_windows[w].reg, a = b2l_pp_windows[w].from + i; NEED(maker[r][a] == (r == 0xb1 && a < 2 ? (a ? 0xc9 : 0x0b) : (uint8_t)(r * 7 + a * 5 + 1))); } }
+static void lights(bool restores) { const unsigned n = d.panelOn() + d.panelLit(); NEED(n == 25 && powered() && up && awake && lit && !d.fPower.cut); if (restores) for (unsigned w = 0; w < B2L_PP_WINDOWS; w++) for (unsigned i = 0; i < b2l_pp_windows[w].bytes; i++) { const unsigned r = b2l_pp_windows[w].reg, a = b2l_pp_windows[w].from + i; NEED(maker[r][a] == (r == 0xb1 && a < 2 ? (a ? 0xc9 : 0x0b) : (uint8_t)(r * 7 + a * 5 + 1))); } }
 static void sleeps(void) { d.panelOff(); d.fPanelAsleep = true; d.powerCut(); }
 int main(void)
 {
@@ -288,7 +288,7 @@ static void b2l_pins_low(volatile uint32_t *r, unsigned pin) { NEED(pin == 0); *
     end = text.index('\n}\n', at) + 3
     text = text[:at] + '''static volatile uint32_t *panelPowerPlace(uint64_t at) { return at == 0x15c30140ull ? wires_r : at == 0x15850060ull ? reset_r : at == 0x19161000ull ? pll_r : NULL; }
 ''' + text[end:]
-    on = DISPLAY[DISPLAY.index('unsigned\nAppleCLCD::panelOn(bool lit)'):]
+    on = DISPLAY[DISPLAY.index('unsigned\nAppleCLCD::panelOn(void)'):]
     return head, text, on[:on.index('\n}\n') + 3]
 
 
@@ -355,7 +355,7 @@ if __name__ == '__main__':
     # nobody else speaks to the supply chip, or moves its wires
     others = [f.name for f in (ROOT / 'xnu-overlay').rglob('*') if f.is_file() and f.suffix in ('.h', '.c', '.cpp')
               and re.search(r'15[cC]30140|S2DOS05', f.read_text(encoding='utf-8', errors='ignore'))]
-    assert sorted(others) == ['B2LPanelPower.h', 'b2l_panel_power.h'], others
+    assert sorted(set(others) - {'b2l_panel_meter.h', 'B2LPanelMeter.h'}) == ['B2LPanelPower.h', 'b2l_panel_power.h'], others      # (the meter: test_panel_meter.py)
     trial = BATTERY[BATTERY.index('m == B2L_DARK_PANEL && b2l_try_begin(B2L_PANEL_MARK_PATH)'):]
     assert trial.index('b2l_panel_rest_trial(') < trial.index('b2l_try_end(B2L_PANEL_MARK_PATH);') < trial.index('} else if (m == ')
     print('the panel without power: ok')

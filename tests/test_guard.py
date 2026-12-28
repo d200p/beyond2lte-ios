@@ -140,6 +140,15 @@ int main(void)
 	NEED(B2L_LLC_WHOSE(1) == 0x1042u && B2L_LLC_WHOSE(7) == 0x11c2u && B2L_LLC_ON == 0x1043u && B2L_LLC_EMPTY == 1u);
 	NEED(b2l_llc_error(0x2001u) == 1 && b2l_llc_error(0x1fffu) == 0 && b2l_llc_data(0x1043u) == 1 && b2l_llc_data(0x11c2u) == 7);
 	NEED(b2l_reset_cause(0)[0] == 'a' && b2l_reset_cause(1u << 24)[0] == 'T' && b2l_reset_cause(1u << 23)[4] == 'o' && b2l_reset_cause(1)[0] == 's');
+	char why[40];
+	b2l_power_why(0x90, true, why, sizeof(why));
+	NEED(!strcmp(why, " told to, THE BATTERY'S VOLTAGE"));
+	b2l_power_why(0x05, false, why, sizeof(why));
+	NEED(!strcmp(why, " the key, a charger"));
+	b2l_power_why(0xff, false, why, sizeof(why));
+	NEED(strlen(why) < sizeof(why) && !strcmp(why, " the key, the test jig, a charger"));
+	b2l_power_why(0, false, why, sizeof(why));
+	NEED(why[0] == 0);
 	printf("ok\n");
 	return 0;
 }

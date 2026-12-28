@@ -57,7 +57,7 @@ static uint32_t run(const struct b2l_mali_io *io, unsigned slot, unsigned after,
 }
 int main(void)
 {
-	const struct b2l_mali_io with = { NULL, r, w, d, now, jw }, without = { NULL, r, w, d, now, NULL }, blind = { NULL, r, w, d, NULL, jw };
+	const struct b2l_mali_io with = { NULL, r, w, d, now, jw, 0 }, without = { NULL, r, w, d, now, NULL, 0 }, blind = { NULL, r, w, d, NULL, jw, 0 };
 	/* the job's own two bits are asked for, and its end is read from the status */
 	assert(run(&with, 0, 3, B2L_MALI_JOB_DONE(0), 0) == 1 && waits == 3 && delays == 0 && asked_for == 0x00010001u);
 	assert(run(&with, 1, 1, B2L_MALI_JOB_DONE(1), 0) == 1 && waits == 1 && asked_for == 0x00020002u);

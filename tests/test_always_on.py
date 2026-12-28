@@ -75,7 +75,7 @@ SHOWN = r"""
 alignas(64) static uint32_t memory[ROWS][WIDE];         /* what the display controller sends */
 static uint32_t panel[ROWS];                            /* the first pixel of each row, as the panel has it */
 static uint32_t panel_mid[ROWS];
-static bool awake, lit, low, frames, key2; static unsigned sent, mif = 9, slept, refuse_from, lost_wish; static int lines, cuts;
+static bool awake, lit, low, frames, key2; static unsigned out_at, deaf_light, shown_for, sent, mif = 9, slept, refuse_from, lost_wish; static int lines, cuts;
 static void b2l_mif_for_display(int on) { mif = on; }
 static void b2l_diag_record(const char *f, ...) { (void)f; lines++; }
 #define B2L_PANEL_ON_PACKETS 25u
@@ -90,19 +90,20 @@ struct AppleCLCD {
 		if (b[0] == 0xb1) NEED(key2 && n == 3);
 		if (b[0] == 0xbb && b[1] == 5) NEED(key2 && n == 7);
 		if (b[0] == 0xf4) NEED(key2 && n == 6);
-		if (b[0] == 0x53) { NEED(n == 2); low = b[1] != 0; }
+		if (b[0] == 0x53) { NEED(n == 2); NEED(b[1] == 0 || slept - out_at >= 124); low = b[1] != 0; }
 		return true;
 	}
-	unsigned panelOn(bool light) { NEED(!frames && !light && !awake); awake = true; return refuse_from == 1 ? 21 : 22; }
-	unsigned panelLit(void) { NEED(awake && !frames); lit = true; return 3; }
+	unsigned panelOn(void) { NEED(!frames && !awake); awake = true; out_at = slept; return refuse_from == 1 ? 21 : 22; }
+	void panelRested(unsigned ms) { if (slept - out_at < ms) slept += ms - (slept - out_at); }
+	unsigned panelLit(void) { NEED(awake && !frames); if (deaf_light && deaf_light--) return 2; lit = true; return 3; }
 	unsigned panelOff(void) { NEED(!frames && (!low || refuse_from)); lit = awake = low = false; return 6; }
 	void powerCut(void) { NEED(!awake && fPanelAsleep && !fAonShown && !frames && mif != 0); cuts++; }      /* round 171 */
 	bool holdFrames(bool hold) { if (!hold) NEED(mif != 0 && awake); frames = !hold; return true; }
 	unsigned alwaysOnEnter(unsigned level); unsigned alwaysOnLeave(void); void alwaysOnDraw(const uint8_t *grey, uint32_t rows, uint32_t top); void alwaysOnSend(void);
-	bool alwaysOnShow(const uint8_t *grey, uint32_t rows, uint32_t top, unsigned level); void alwaysOnDark(void); bool alwaysOnWake(void);
+	bool alwaysOnShow(const uint8_t *grey, uint32_t rows, uint32_t top, unsigned level); void alwaysOnDark(void); bool alwaysOnWake(void); bool firstLight(void);
 };
 static AppleCLCD d;
-static void IOSleep(unsigned ms) { slept += ms; if (frames && ms >= 100) for (unsigned y = 0; y < ROWS; y++) { panel[y] = memory[y][0]; panel_mid[y] = memory[y][700]; } if (lost_wish && slept >= lost_wish) d.fBlankWanted = 0; }
+static void IOSleep(unsigned ms) { slept += ms; if (frames) { NEED(!lit || low || ms >= 100); shown_for += ms; } if (frames && ms >= 34) for (unsigned y = 0; y < ROWS; y++) { panel[y] = memory[y][0]; panel_mid[y] = memory[y][700]; } if (lost_wish && slept >= lost_wish) d.fBlankWanted = 0; }
 #define B2L_DCS(table) dcsWrite(table, sizeof(table))
 #include "B2LAlwaysOn.h"
 static uint8_t grey[900 * 1440];
@@ -123,6 +124,9 @@ int main(void)
 	NEED(d.alwaysOnShow(NULL, 0, 0, 1) && !awake && !lit && !low && d.fPanelAsleep && !d.fAonShown && mif == 0 && cuts == 1); is(0, 0, 0); /* the switch went off */
 	NEED(!d.alwaysOnWake());                                                                        /* iOS wants it: the long way */
 	NEED(d.alwaysOnShow(grey, 460, 300, 3) && d.fAonTimes == 2); mif = 1; NEED(d.alwaysOnWake() && awake && lit && !low && !d.fPanelAsleep && !d.fAonShown && !d.alwaysOnWake());
+	/* a wake: the picture is in the panel before its light is on */
+	off(); mif = 1; d.panelOn(); shown_for = 0; memset(panel, 0x5a, sizeof(panel)); NEED(d.firstLight() && lit && !frames && shown_for >= 34 && slept - out_at >= 50 && slept - out_at < 120 && panel[0] == 0xff010101u && panel[ROWS - 1] == 0xff010101u);
+	off(); mif = 1; d.panelOn(); deaf_light = 2; NEED(d.firstLight() && lit); off(); mif = 1; d.panelOn(); deaf_light = 3; NEED(!d.firstLight() && !lit && !frames); deaf_light = 0;
 	/* not now */
 	off(); d.fBlankWanted = 0; NEED(!d.alwaysOnShow(grey, 460, 300, 1)); d.fBlankWanted = 1; d.fBlanked = false; NEED(!d.alwaysOnShow(grey, 460, 300, 1)); d.fBlanked = true;
 	d.fAorWanted = 0; NEED(!d.alwaysOnShow(grey, 460, 300, 1)); d.fAorWanted = 1; d.fHoldFrames = false; NEED(!d.alwaysOnShow(grey, 460, 300, 1)); d.fHoldFrames = true;
@@ -181,11 +185,14 @@ for old, new in [
     ('(!fPanelAsleep || rows == 0)', '(rows == 0)'),
     ('	(void)alwaysOnLeave();\n	(void)panelOff();', '	(void)panelOff();'),
     ('	fAonTop = top;\n', ''),
+    ('		panelRested(124);  ', '		'),
+    ('	(void)holdFrames(false);\n	IOSleep(36);\n	(void)holdFrames(true);', '	IOSleep(36);'),
+    ('panelRested(50);', ''),
     ('fAonShown ? first : 0', 'first'),
     ('2 * x + 1 < B2L_AON_WIDTH', 'true'),
     ('			alwaysOnDark();\n			b2l_mif_for_display(0);\n			return false;', '			b2l_mif_for_display(0);\n			return false;'),
     ('			(void)panelLit();       /* somebody', '			/* somebody'),
-    ('	(void)holdFrames(true);\n', ''),
+    ('	IOSleep(110);\n	(void)holdFrames(true);\n', '	IOSleep(110);\n'),
     ('fAonFailures >= B2L_AON_FAILURES', 'false'),
 ]:
     assert PANEL.count(old) == 1, old
@@ -193,7 +200,7 @@ for old, new in [
 
 # the display: off for iOS all the while; the low power mode ends before anything else is said to the panel
 light = DISPLAY[DISPLAY.index('auto light = [this]()'):DISPLAY.index('panelRead("lit", false);')]
-assert light.index('alwaysOnWake()') < light.index('if (!fPanelAsleep && !awake) return;') < light.index('panelOn(true)') < light.index('aorPackets(fAorWanted)')
+assert light.index('alwaysOnWake()') < light.index('if (!fPanelAsleep && !awake) return;') < light.index('panelOn()') < light.index('aorPackets(fAorWanted)') < light.index('firstLight()')
 power = DISPLAY[DISPLAY.index('\nb2l_fb_display_power(int on)\n'):]
 assert power.index('thread_call_enter(fb->fBlankCall);') < power.index('b2l_home_screen_display(!on);') < power.index('\n}\n')
 shown = DISPLAY[DISPLAY.index('\nb2l_fb_always_on('):]

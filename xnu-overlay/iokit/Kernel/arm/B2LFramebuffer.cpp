@@ -272,10 +272,13 @@ public:
 	void readPps(void);
 	bool dsimPacket(uint8_t type, const uint8_t *data, uint32_t length);
 	bool dcsWrite(const uint8_t *data, uint32_t length);
-	unsigned panelOn(bool lit);
+	unsigned panelOn(void);
 	unsigned panelSetUp(void);
 	unsigned panelLit(void);
 	unsigned panelOff(void);
+	void panelRested(unsigned ms);
+	uint64_t fSleepOut;             /* round 171: when the panel was told to leave its sleep, ns */
+	unsigned fSleepOutWait;         /* and how long nothing is sent after it, ms (boot-arg b2l_panel_wait) */
 	/* Round 167: the time on a display that is off (B2LAlwaysOn.h). fPanelLock. */
 	bool          fAonShown;
 	uint32_t      fAonTop, fAonRows, fAonFailures, fAonTimes, fAonPictures;
@@ -284,6 +287,8 @@ public:
 	unsigned alwaysOnLeave(void);
 	void alwaysOnDraw(const uint8_t *grey, uint32_t rows, uint32_t top);
 	void alwaysOnSend(void);
+	bool firstLight(void);
+	void tellPanelWarmth(void);
 	bool alwaysOnShow(const uint8_t *grey, uint32_t rows, uint32_t top, unsigned level);
 	void alwaysOnDark(void);
 	bool alwaysOnWake(void);
@@ -1601,6 +1606,7 @@ AppleCLCD::readPps(void)
 
 #define B2L_PANEL_ON_PACKETS 25u
 #include "B2LPanelPower.h"
+#include "B2LPanelMeter.h"
 unsigned
 AppleCLCD::panelSetUp(void)
 {
@@ -1610,7 +1616,13 @@ AppleCLCD::panelSetUp(void)
 	sent += dsimPacket(0x0a, fPps, sizeof(fPps));                   /* picture parameter set */
 	sent += B2L_DCS(kPanelKey1Off);
 	sent += B2L_DCS(kPanelSleepOut);
-	IOSleep(120);
+	absolutetime_to_nanoseconds(mach_absolute_time(), &fSleepOut);
+	if (fSleepOutWait == 0) {
+		fSleepOutWait = 10;             /* the stock driver's; it was 120, which is what a sleep needs that follows a waking */
+		PE_parse_boot_argn("b2l_panel_wait", &fSleepOutWait, sizeof(fSleepOutWait));
+		fSleepOutWait = fSleepOutWait < 5 ? 5 : fSleepOutWait > 200 ? 200 : fSleepOutWait;
+	}
+	IOSleep(fSleepOutWait);
 	sent += B2L_DCS(kPanelKey2On);
 	sent += B2L_DCS(kPanelScaler);
 	sent += B2L_DCS(kPanelMaskOff);
@@ -1634,7 +1646,7 @@ AppleCLCD::panelSetUp(void)
 /* Round 171: a panel whose power was cut gets it back first, and what the boot loader had set after its setup. One that does not
  * read as it should is cut and given its power once more: a panel in no state one knows is worse than a wake that takes longer. */
 unsigned
-AppleCLCD::panelOn(bool lit)
+AppleCLCD::panelOn(void)
 {
 	unsigned sent = 0;
 
@@ -1654,7 +1666,7 @@ AppleCLCD::panelOn(bool lit)
 			IOSleep(100);
 		}
 	}
-	return sent + (lit ? panelLit() : 0);           /* 25 when all went out, 22 without the last step */
+	return sent;            /* 22; its light is panelLit() */
 }
 
 unsigned
@@ -1667,6 +1679,19 @@ AppleCLCD::panelLit(void)
 	return sent;
 }
 
+/* Nothing more before so long after it was told to leave its sleep. */
+void
+AppleCLCD::panelRested(unsigned ms)
+{
+	uint64_t now = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	const uint64_t past = (now - fSleepOut) / 1000000;
+	if (past < ms) {
+		IOSleep(ms - (unsigned)past);
+	}
+}
+
 /* Display off, then sleep in, each inside the level-1 key. */
 unsigned
 AppleCLCD::panelOff(void)
@@ -1675,6 +1700,7 @@ AppleCLCD::panelOff(void)
 	sent += B2L_DCS(kPanelKey1On);
 	sent += B2L_DCS(kPanelDisplayOff);
 	sent += B2L_DCS(kPanelKey1Off);
+	panelRested(120);
 	sent += B2L_DCS(kPanelKey1On);
 	sent += B2L_DCS(kPanelSleepIn);
 	sent += B2L_DCS(kPanelKey1Off);
@@ -1840,6 +1866,29 @@ AppleCLCD::stillWorker(thread_call_param_t owner, thread_call_param_t unused __u
 	((AppleCLCD *)owner)->stillLook();
 }
 
+/* Round 171: what was wrong between the memory and the panel since the last call, taken back by it. 1: the link had nothing to send in
+ * time (DSIM 0x50 bit 19); 2 and 4: the controller's resources and its time (DECON 0x50, bits 8 and 4). */
+extern "C" uint32_t
+b2l_fb_link_errors(void)
+{
+	AppleCLCD *fb = gB2LCLCD;
+	uint32_t what = 0;
+
+	if (fb == NULL || fb->fDsim == NULL || fb->fDecon == NULL) {
+		return 0;
+	}
+	if (fb->fDsim[0x50 / 4] & 1u << 19) {
+		fb->fDsim[0x50 / 4] = 1u << 19;
+		what |= 1;
+	}
+	const uint32_t extra = fb->fDecon[0x50 / 4] & 0x110u;
+	if (extra != 0) {
+		fb->fDecon[0x50 / 4] = extra;
+		what |= (extra & 0x100u ? 2 : 0) | (extra & 0x10u ? 4 : 0);
+	}
+	return what;
+}
+
 /* For the memory's clock (B2LMali.cpp): for how many ms nothing was sent to the panel; 0 while something is. */
 extern "C" uint32_t
 b2l_fb_still_ms(void)
@@ -1885,7 +1934,7 @@ AppleCLCD::applyBlank(void)
 	 * S10: display off = DCS display off, so the panel goes dark at once; the
 	 * panel memory is then painted black while dark, three frames let the black
 	 * reach the panel, and DCS sleep in puts it to sleep; frames wait in the
-	 * shadow. Display on = sleep out, 120 ms, display on: the panel holds black
+	 * shadow. Display on = sleep out, a picture, display on: the panel holds black
 	 * until iOS's next frame, so the frame from before off never shows.
 	 * Without DSIM this is plain blanking, as before.
 	 *
@@ -1905,17 +1954,15 @@ AppleCLCD::applyBlank(void)
 	auto light = [this]() {
 		const bool awake = alwaysOnWake();              /* round 167 */
 		if (!fPanelAsleep && !awake) return;
-		bool done = awake;
+		bool done = awake, dark = false;
 		if (awake) {
 			b2l_diag_record("B2L FB: the panel out of its low power mode (%u pictures of the time in all)\n", fAonPictures);
 		} else if (fPanelInit) {
-			unsigned sent = 0;
 			for (unsigned attempt = 0; attempt < 2 && !done; attempt++) {
-				sent = panelOn(true);
-				done = sent == B2L_PANEL_ON_PACKETS;
+				done = panelOn() == B2L_PANEL_ON_PACKETS - 3;
 				if (!done) IOSleep(20);
 			}
-			b2l_diag_record("B2L FB: panel power-on sequence, %u of 25 packets (self mask off)\n", sent);
+			dark = true;
 		} else {
 			for (unsigned attempt = 0; attempt < 3 && !done; attempt++) {
 				bool out = dsimShortWrite(0x11);        /* sleep out (harmless if awake) */
@@ -1926,10 +1973,14 @@ AppleCLCD::applyBlank(void)
 		}
 		fPanelAsleep = false;
 		if (fAorWanted != 0) {
+			tellPanelWarmth();
 			const bool level = aorPackets(fAorWanted);      /* frames are still held */
 			const bool limit = !fPanelLimit || currentLimit(false);
 			b2l_diag_record("B2L BACKLIGHT: AOR %04x sent again after the wake%s%s\n", fAorWanted, level ? "" : ": FAILED",
 			    limit ? "" : ", the current limit FAILED");
+		}
+		if (dark) {
+			done = firstLight() && done;
 		}
 		panelRead("lit", false);
 		bool held = holdFrames(false);

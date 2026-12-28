@@ -35,6 +35,8 @@
 #include "b2l_blocks_off.h"
 #include "b2l_clock_gates.h"
 #include "b2l_dark.h"
+#include "b2l_charge.h"
+#include "b2l_bus_free.h"
 #include "b2l_soc.h"
 
 #define B2L_BAT_HSI2C        0x15D60000ull
@@ -358,6 +360,17 @@ class B2LBattery : public IOService {
 	uint32_t chargerSeen;                   /* round 149: b2l_chg_seen() of the last whole reading */
 	uint64_t sampledUS;                     /* when that was; 0: none yet */
 	unsigned chargerLines;
+	struct b2l_charge charge;               /* round 171: the cable's and the battery's most (b2l_charge.h) */
+	int chargeMode;                         /* boot-arg b2l_charge: 0 as the boot loader left it, 1 only said, 2 set */
+	unsigned chargeLines, gaugeLines;
+	bool cellNew, haltLeft;
+	static bool chargeRead(void *ctx, uint8_t chip, uint8_t reg, uint8_t *to);
+	static bool chargeWrite(void *ctx, uint8_t chip, uint8_t reg, uint8_t value);
+	static bool chargeKeep(void *ctx);
+	static void chargeWait(void *ctx, unsigned ms);
+	static void chargeDelay(void *ctx, unsigned ms);
+	unsigned chargeStep(const uint8_t c[3]);
+	void gaugeWarmth();
 	struct b2l_dark dark;                   /* round 149: one measure after the other */
 	struct b2l_dark_reading darkBefore;     /* the mean of the stretch before, 0: none */
 	volatile bool darkDone;                 /* darkMain put the next one in force, or found that it is not to be */
@@ -487,7 +500,7 @@ B2LBattery::chargerKeepAlive(uint8_t int_ok, uint8_t details01)
 		if (keepAliveLogs++ < 8) b2l_diag_record("B2L BATTERY: charger watchdog kick failed\n");
 		return;
 	}
-	if (!b2l_chg_needs_restart(int_ok, details01)) return;
+	if (!b2l_chg_needs_restart(int_ok, details01) || charge.stopped) return;
 	bool restarted = readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_00, &cnfg00, 1) &&
 	    writeReg(B2L_CHG_ADDR, B2L_CHG_CNFG_00, b2l_chg_charge_mode_value(cnfg00));
 	if (keepAliveLogs++ < 64) {
@@ -1013,6 +1026,12 @@ B2LBattery::darkStep(const struct b2l_battery_state *s)
 static volatile int gB2LBatteryTempCenti;
 static volatile bool gB2LBatteryTempValid;
 
+static void
+busWait(unsigned us)
+{
+	IODelay(us);
+}
+
 void
 B2LBattery::sample()
 {
@@ -1045,6 +1064,18 @@ B2LBattery::sample()
 		if (failures++ < 8) {
 			b2l_diag_record("B2L BATTERY: fuel gauge %s (repsoc=0x%x vcell=0x%x)\n",
 			    ok ? "implausible" : "unreadable", raw.repsoc, raw.vcell);
+		}
+		if (!ok && failures % 4 == 2) {
+			/* Round 171: a chip that holds the data wire since a transfer that was cut off holds it until it has its clocks. */
+			volatile uint32_t *const gpm12 = (volatile uint32_t *)(gpioMap->getVirtualAddress() + B2L_BAT_GPM12_CON);
+			volatile uint32_t *const gpm13 = (volatile uint32_t *)(gpioMap->getVirtualAddress() + B2L_BAT_GPM13_CON);
+			const struct b2l_bus bus = { { gpm12, gpm12 + 1, 0 }, { gpm13, gpm13 + 1, 0 }, busWait, NULL };
+			quiesce();
+			const int how = b2l_bus_free(&bus);
+			resetController();
+			if (failures < 40) {
+				b2l_diag_record("B2L BATTERY: the bus after %u failures: %s (%d clocks)\n", failures, b2l_bus_words(how), how);
+			}
 		}
 		return;
 	}
@@ -1133,6 +1164,8 @@ B2LBattery::sample()
 		periodPhone += s.system_milliamps * s.millivolts / 1000;
 	}
 	last = s;
+	cellNew = true;
+	gaugeWarmth();
 	if (s.temp_valid) {
 		gB2LBatteryTempCenti = s.temp_centi_c;
 		gB2LBatteryTempValid = true;
@@ -1151,6 +1184,102 @@ B2LBattery::sample()
 		if (relay != NULL) relay->registerService();
 		battery->registerService();
 		b2l_diag_record("B2L BATTERY: AppleSmartBattery published\n");
+	}
+}
+
+/*
+ * Round 171: how much the charger asks of the cable and gives the battery (b2l_charge.h), a step at each look of the timer. Boot-args:
+ * b2l_charge=0 as the boot loader left it, 1 only says what it would do; b2l_charge_most the most of either in mA, 1500 without it.
+ */
+extern "C" int b2l_usb_has_pc(void);    /* bsd/dev/b2l_usb_gadget.c */
+extern "C" bool b2l_battery_thermistors(int centi[3], bool known[3]);
+
+bool
+B2LBattery::chargeRead(void *ctx, uint8_t chip, uint8_t reg, uint8_t *to)
+{
+	B2LBattery *const s = (B2LBattery *)ctx;
+	return s->readRegs(chip, reg, to, 1) || s->readRegs(chip, reg, to, 1);
+}
+
+bool
+B2LBattery::chargeWrite(void *ctx, uint8_t chip, uint8_t reg, uint8_t value)
+{
+	return ((B2LBattery *)ctx)->writeReg(chip, reg, value);
+}
+
+/* A command to the USB block, between two of b2l_socket_path.h's; its answer is read away by the next of those. */
+bool
+B2LBattery::chargeKeep(void *ctx)
+{
+	B2LBattery *const s = (B2LBattery *)ctx;
+	uint8_t send[3] = { 0x21, 0x57, 0x01 }, end[2] = { 0x41, 0 };
+
+	return s->path.step == B2L_PATH_REST && s->message(B2L_PATH_ADDR, send, 3, false) && s->message(B2L_PATH_ADDR, end, 2, false);
+}
+
+void
+B2LBattery::chargeWait(void *, unsigned ms)
+{
+	IOSleep(ms);
+}
+
+void
+B2LBattery::chargeDelay(void *, unsigned ms)
+{
+	IODelay(ms * 1000);
+}
+
+unsigned
+B2LBattery::chargeStep(const uint8_t c[3])
+{
+	const struct b2l_charge_io io = { this, chargeRead, chargeWrite, chargeKeep, chargeWait };
+	int centi[3] = { 0, 0, 0 };
+	bool known[3] = { false, false, false }, told = false;
+	struct b2l_charge_seen seen = {};
+
+	(void)b2l_battery_thermistors(centi, known);
+	seen.now_ms = uptimeUS() / 1000;
+	seen.ok = c[0];
+	seen.cable = c[1];
+	seen.doing = c[2];
+	seen.pc = b2l_usb_has_pc() != 0;
+	seen.lit = b2l_fb_display_is_off() == 0;
+	seen.warmth = thermWatch.trusted && known[0] && known[1] && known[2];
+	seen.battery_c100 = centi[0];
+	seen.charger_c100 = centi[1];
+	seen.socket_c100 = centi[2];
+	seen.cell_mv = (int)last.millivolts;
+	seen.cell_new = cellNew;
+	seen.percent = published ? (int)last.percent : -1;
+	seen.until = 100;
+	cellNew = false;
+	const unsigned next = b2l_charge_step(&charge, &io, &seen, chargeMode == 2, &told);
+	if (told && chargeLines < 120) {
+		chargeLines++;
+		b2l_diag_record("B2L CHARGE: %s%s: %u mA of the cable at most, %u to the battery%s (%s)%s; battery %d, charger %d, socket %d hundredths of a "
+		    "degree%s, %u mV\n", chargeMode == 2 ? "" : "WOULD BE ", b2l_charge_port_name((enum b2l_charge_port)charge.port), charge.cable, charge.battery,
+		    charge.stopped ? ", STOPPED" : "", charge.why != NULL ? charge.why : "", charge.gave_up ? "; THE CHIP DOES NOT TAKE IT: hands off" : "",
+		    centi[0], centi[1], centi[2], seen.warmth ? "" : " (not trusted)", last.millivolts);
+	}
+	return next;
+}
+
+/* The gauge reckons the cell's resistance and what is left by its temperature, and has none of its own: Android writes it. */
+void
+B2LBattery::gaugeWarmth()
+{
+	if (!thermWatch.trusted || !thermHave || thermLast < 0 || thermLast > 6000 || chargeMode == 0) {
+		return;
+	}
+	const unsigned value = (unsigned)thermLast * 256u / 100u;
+	uint8_t b[3] = { B2L_FG_TEMP, (uint8_t)value, (uint8_t)(value >> 8) };
+	uint16_t back = 0;
+	const bool done = message(B2L_FG_ADDR, b, 3, false) && readFG(B2L_FG_TEMP, &back) && back == value;
+
+	if (gaugeLines < 2 || (!done && gaugeLines < 6)) {
+		gaugeLines++;
+		b2l_diag_record("B2L BATTERY: the gauge is told the battery's temperature, %d hundredths of a degree: %s (0x%x)\n", thermLast,
+		    done ? "taken" : "NOT TAKEN", back);
 	}
 }
 
@@ -1206,7 +1335,7 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 			uint8_t battery = 0, wire = 0;
 			if (b2l_chg_socket(c) && s->readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_02, &battery, 1) &&
 			    s->readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_09, &wire, 1)) {
-				b2l_diag_record("B2L BATTERY: the charger may ask the cable for %u mA and give the battery %u mA (the boot loader's)\n",
+				b2l_diag_record("B2L BATTERY: the charger may ask the cable for %u mA and give the battery %u mA\n",
 				    b2l_chg_cable_most(wire), b2l_chg_battery_most(battery));
 			}
 		}
@@ -1216,6 +1345,10 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 		s->sample();
 	}
 	unsigned next = b2l_fb_display_is_off() ? B2L_CHG_LOOK_DARK_MS : B2L_CHG_LOOK_MS;
+	if (heard && s->chargeMode != 0) {
+		const unsigned soon = s->chargeStep(c);
+		next = soon != 0 && soon < next ? soon : next;
+	}
 	const int cable = s->path.read != NULL ? b2l_battery_cable() : -1;
 	if (cable >= 0) {
 		const unsigned soon = b2l_path_step(&s->path, uptimeUS() / 1000, cable != 0, b2l_usb_has_pc() != 0);
@@ -1286,6 +1419,11 @@ void
 B2LBattery::haltKick()
 {
 	uint8_t c[3];
+	if (i2c != NULL && chargeMode == 2 && !haltLeft) {
+		const struct b2l_charge_io io = { this, chargeRead, chargeWrite, chargeKeep, chargeDelay };
+		haltLeft = true;                /* nobody looks at the temperatures from here on: a computer's limits */
+		b2l_charge_leave(&charge, &io);
+	}
 	if (i2c != NULL && readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3)) {
 		chargerKeepAlive(c[0], c[2]);
 	}
@@ -1360,9 +1498,22 @@ B2LBattery::start(IOService *provider)
 	int kick = 1;
 	PE_parse_boot_argn("b2l_charge_keepalive", &kick, sizeof(kick));
 	keepAlive = kick != 0;
+	chargeMode = 2;
+	PE_parse_boot_argn("b2l_charge", &chargeMode, sizeof(chargeMode));
+	charge.most = B2L_CHARGE_MOST;
+	PE_parse_boot_argn("b2l_charge_most", &charge.most, sizeof(charge.most));
 	const char *bus = bringUpBus();
 	b2l_diag_record("B2L BATTERY: HSI2C45 %s, charger watchdog keep-alive %s\n", bus, keepAlive ? "on" : "off");
 	if (!i2c) return false;
+	{
+		/* Round 171: the charger's own settings as the boot loader left them, 0xb7 to 0xc3, once. */
+		uint8_t set[13] = {};
+		if (readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_00, set, 8) && readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_00 + 8, set + 8, 5)) {
+			b2l_diag_record("B2L CHARGE: the boot loader left 0xb7: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x: %u mA of the "
+			    "cable, %u to the battery\n", set[0], set[1], set[2], set[3], set[4], set[5], set[6], set[7], set[8], set[9], set[10], set[11],
+			    set[12], b2l_chg_cable_most(set[9]), b2l_chg_battery_most(set[2]));
+		}
+	}
 	thermMode = 1;
 	PE_parse_boot_argn("b2l_batt_adc", &thermMode, sizeof(thermMode));
 	if (thermMode != 0) {

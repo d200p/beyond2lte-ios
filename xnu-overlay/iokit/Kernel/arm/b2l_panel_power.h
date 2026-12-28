@@ -7,7 +7,7 @@
  * nothing copied; seen in the recovery with the display off: the three supplies disabled): the link goes to its lowest state,
  * the reset down, the supplies off.
  *
- * A panel that lost its power has lost its setup. What a wake sends (panelOn(), 25 packets) is the setup of Samsung's own start,
+ * A panel that lost its power has lost its setup. What a wake sends (panelOn(), 22 packets, and 3 for its light) is the setup of Samsung's own start,
  * except for what the boot loader wrote for the brightness: gamma, the lit part of a line, supplies' levels, and the like. Those
  * are nobody's tables here: they are read out of the panel once, while it still has them (b2l_pp_keep), and written back after every
  * return (b2l_pp_give). They stay in memory: no log has them, only how many there were.

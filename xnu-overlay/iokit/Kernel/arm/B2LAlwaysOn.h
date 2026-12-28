@@ -66,6 +66,24 @@ AppleCLCD::alwaysOnSend(void)
 	(void)holdFrames(true);
 }
 
+/* Round 171, a wake: the light comes after the first picture, as the stock kernel has it: a panel that was without its power has
+ * nothing sensible in its memory. Two of its refreshes, then the frames are held once more for the order. */
+bool
+AppleCLCD::firstLight(void)
+{
+	(void)holdFrames(false);
+	IOSleep(36);
+	(void)holdFrames(true);
+	panelRested(50);
+	for (unsigned attempt = 0; attempt < 3; attempt++) {
+		if (panelLit() == 3) {
+			return true;
+		}
+		IOSleep(20);
+	}
+	return false;
+}
+
 /* A picture (rows of B2L_AON_WIDTH bytes) or, with none, dark again. False: not now. fPanelLock is held. Not while the panel
  * still has the boot loader's level (fAorWanted 0): the low power mode writes over it, and nobody could put it back. */
 bool
@@ -85,7 +103,9 @@ AppleCLCD::alwaysOnShow(const uint8_t *grey, uint32_t rows, uint32_t top, unsign
 		return true;
 	}
 	if (!fAonShown) {
-		const unsigned on = panelOn(false), low = alwaysOnEnter(level);
+		const unsigned on = panelOn();
+		panelRested(124);                       /* the stock driver's, before this mode */
+		const unsigned low = alwaysOnEnter(level);
 
 		fPanelAsleep = false;
 		fAonShown = true;

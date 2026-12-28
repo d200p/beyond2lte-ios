@@ -16,6 +16,7 @@
 extern "C" {
 #include "B2LSecTsParser.h"
 #include "b2l_touch_bus.h"
+#include "b2l_bus_free.h"
 #include "b2l_touch_pace.h"
 #include "b2l_touch_kinds.h"
 #include "b2l_touch_power.h"
@@ -88,6 +89,12 @@ class B2LInput : public IOService {
     B2L_SEC_TS_TOUCHES touches;   /* round 136: every finger the panel tells of, not the first only */
     static void poll(OSObject*,IOTimerEventSource*);
     void initializeTouch();
+    void freeBus();
+    /* Round 171: what the chip said of itself in this look (b2l_touch_kinds.h); its power taken and given while it is wanted. */
+    unsigned says[4];
+    bool chipSays(const uint8_t *event);
+    void answerChip(uint64_t now);
+    bool cyclePower();
     const char *setUpTouch(uint8_t *boot,uint8_t *integrity,uint8_t device[5]);
     /* No finger is left down: each that iOS knows of is lifted, and the first one always. */
     void liftAll(){
@@ -163,6 +170,7 @@ OSDefineMetaClassAndStructors(B2LInput,IOService);
 void B2LInput::initializeTouch(){
         ++initAttempts;
         if(initAttempts>=3)slowBus=true;
+        if(initAttempts%2==0)(void)cyclePower();       /* it did not answer as it is */
         timeoutUS=B2L_TOUCH_SETUP_US;
         uint8_t boot=0,integrity=0,device[5]={0};
         /* The timing is Android's 400 kHz, and from the third attempt on the one the firmware left. */
@@ -229,6 +237,56 @@ bool B2LInput::start(IOService *provider){
     timer->setTimeoutMS(20);registerService();
     IOLog("B2L INPUT: GPIO GPA0.3/4/6 GPA2.4; active-low; Bixby=Home; sec_ts=%s\n",touch?"ready":"unavailable");
     return true;
+}
+/* Round 171: its bus, when transfers failed in a row: gpp1-4 the clock, gpp1-5 the data (b2l_bus_free.h). */
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys,vm_size_t size);
+static void busWait(unsigned us){IODelay(us);}
+void B2LInput::freeBus(){
+    static vm_offset_t pins;static unsigned said;
+    if(!pins)pins=ml_io_map(0x10430000,0x1000);
+    if(!pins)return;
+    volatile uint32_t *const con=(volatile uint32_t*)(pins+0x20);
+    const struct b2l_bus bus={{con,con+1,4},{con,con+1,5},busWait,NULL};
+    const int how=b2l_bus_free(&bus);
+    if(said++<20)b2l_diag_record("B2L TOUCH: its bus after those failures: %s (%d clocks)\n",b2l_bus_words(how),how);
+}
+/* Its two supplies off and on in the stock driver's order and times. Not while the rest in the dark has them. */
+bool B2LInput::cyclePower(){
+    const struct b2l_tp_io io={NULL,powerRead,powerWrite};
+    if(power.where!=B2L_TP_POWERED||!b2l_tp_find(&power,&io)||!b2l_tp_fit(&power))return false;
+    bool off=powerWrite(NULL,B2L_TP_ANALOG,power.analog&B2L_TP_VOLTS);
+    IOSleep(4);
+    off=powerWrite(NULL,B2L_TP_IO,power.io&B2L_TP_VOLTS)&&off;
+    IOSleep(30);
+    bool on=false;
+    for(unsigned i=0;i<20&&!on;++i){                       /* given back whatever happened to the taking */
+        on=powerWrite(NULL,B2L_TP_IO,power.io);
+        IOSleep(2);
+        on=powerWrite(NULL,B2L_TP_ANALOG,power.analog)&&on;
+    }
+    IOSleep(100);
+    b2l_diag_record("B2L TOUCH: its power taken and given: %s, %s\n",off?"off":"IT DID NOT GO OFF",on?"on again":"NOT ON AGAIN");
+    return on;
+}
+/* False: nothing of the fingers known until here holds. */
+bool B2LInput::chipSays(const uint8_t *event){
+    const enum b2l_touch_says what=b2l_touch_says(event);
+    if(what==B2L_TOUCH_SAYS_NOTHING)return true;
+    ++says[0];++says[what];
+    liftAll();
+    return false;
+}
+/* After the look in which it said so. */
+void B2LInput::answerChip(uint64_t now){
+    static unsigned lines;
+    if(!says[0])return;
+    if(lines++<20)b2l_diag_record("B2L TOUCH: it says: started again %u, events lost %u, a shock %u: no finger is down%s\n",says[B2L_TOUCH_SAYS_RESTARTED],
+        says[B2L_TOUCH_SAYS_LOST],says[B2L_TOUCH_SAYS_SHOCK],says[B2L_TOUCH_SAYS_RESTARTED]||says[B2L_TOUCH_SAYS_SHOCK]?"; set up again":"");
+    if(says[B2L_TOUCH_SAYS_SHOCK])(void)cyclePower();
+    if(says[B2L_TOUCH_SAYS_RESTARTED]||says[B2L_TOUCH_SAYS_SHOCK]){
+        touch=false;failures=0;initAttempts=0;initPending=true;nextInitUS=now;initializeTouch();
+    }
+    for(unsigned i=0;i<4;++i)says[i]=0;
 }
 /* Round 164: the trial B2LBattery.cpp asks for in the dark, and its answer. */
 static volatile uint32_t gB2LTouchRestAsked,gB2LTouchRestAnswer,gB2LTouchRestTook,gB2LTouchListens;
@@ -338,6 +396,7 @@ extern "C" bool b2l_touch_rest_trial(void){
         answer==B2L_TP_BAD?"NEITHER WAY BRINGS IT BACK: it stays awake":"no dark to try it in",gB2LTouchRestTook/1000);
     return good;
 }
+extern "C" bool b2l_battery_temperature_centi(int *centi);
 void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     B2LInput *s=(B2LInput*)owner;
     uint64_t begin=uptimeUS();
@@ -375,6 +434,12 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
         /* What touched the dark screen waits in the controller, up to 32 events: it was meant for nobody. */
         uint8_t clear=0x62;
         if(s->touch && !s->writeCommand(&clear,1))++s->transferFailures;
+        /* Round 171: and how warm it is, which the stock driver tells it whenever the display comes on: it matters in the cold. */
+        int centi=0;
+        if(s->touch&&b2l_battery_temperature_centi(&centi)&&centi>-3000&&centi<8000){
+            uint8_t warmth[2]={0xbe,(uint8_t)(int8_t)(centi/100)};
+            if(!s->writeCommand(warmth,2))++s->transferFailures;
+        }
     }
     const bool dark=displayOff&&(s->lastKeyUS==0||begin-s->lastKeyUS>=3000000);
     static int tapWake=-1;
@@ -401,6 +466,7 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
             ++s->eventCount;s->lastEventUS=begin;
             b2l_touch_line_event(&s->line,pending);
             b2l_touch_kinds_add(&s->kinds,events[0]);
+            (void)s->chipSays(events[0]);
             unsigned finger=0;
             if(B2LSecTsParseTouch(events[0],&s->touches,&finger)==B2LSecTsUpdated){
                 const B2L_SEC_TS_POINTER &p=s->touches.Finger[finger];
@@ -419,6 +485,7 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
                 if(ok)for(unsigned i=1;i<=count;++i){
                     ++s->eventCount;
                     b2l_touch_kinds_add(&s->kinds,events[i]);b2l_touch_kinds_add(&burst,events[i]);
+                    (void)s->chipSays(events[i]);
                     if(B2LSecTsParseTouch(events[i],&s->touches,&finger)==B2LSecTsUpdated){
                         const B2L_SEC_TS_POINTER &p=s->touches.Finger[finger];
                         ++s->updateCount;
@@ -434,6 +501,7 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
             }
         }
         if(!ok)++s->transferFailures;
+        s->answerChip(begin);
         if(ok)s->failures=0;
         else if(!s->failures++)s->firstFailUS=begin;
         if(!ok && b2l_touch_give_up(s->failures,s->firstFailUS,uptimeUS())){
@@ -443,6 +511,7 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
             s->liftAll();
             b2l_diag_record("B2L INPUT: %u touch transfers failed in a row at %s: set up again in a second\n",
                 s->failures,s->slowBus?"the firmware's timing":"400 kHz");
+            s->freeBus();
             s->slowBus=true;s->failures=0;s->initAttempts=0;s->initPending=true;s->nextInitUS=begin+1000000;
         }
     }

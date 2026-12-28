@@ -25,6 +25,7 @@ struct B2LInput {
  uint32_t r(unsigned off){assert(off==0x60||off==0x64||off==0x68);return timing?1:0;}
  static uint64_t uptimeUS(){return tick;}
  void quiesce(){++quiesced;}
+ unsigned cycles=0;bool cyclePower(){++cycles;return true;}
  bool command(uint8_t cmd,uint8_t *p,unsigned n){assert(next<ops.size());auto &op=ops[next++];
   assert(!op.write&&op.cmd==cmd&&op.bytes.size()==n&&timeoutUS==100000);
   if(op.ok)memcpy(p,op.bytes.data(),n);return op.ok;}
@@ -48,7 +49,7 @@ int main(){
   assert(s.touch&&!s.initPending&&s.initAttempts==2&&s.next==6&&s.timeoutUS==3000&&s.quiesced==2);}
  // Four failed attempts stop further scheduling; no unbounded retry loop.
  {B2LInput s;for(unsigned i=1;i<=4;++i){s.next=0;s.ops={{false,0x22,{0,0,0,0,0},false}};
-  s.initializeTouch();assert(s.initAttempts==i&&!s.touch&&s.initPending==(i<4));
+  s.initializeTouch();assert(s.initAttempts==i&&!s.touch&&s.initPending==(i<4)&&s.cycles==i/2);
   /* the last two at the timing the firmware left */
   assert(s.slowBus==(i>=3)&&s.timeoutUS==(i>=3?20000u:3000u));tick=s.nextInitUS;}}
  // One that worked once is asked for as long as it takes: the way back from every dark.

@@ -43,7 +43,10 @@ typedef uint64_t IOByteCount;
 #define B2L_MALI_VA_LOG2 48
 static bool dead, locked, comes_back = true, goes = true; static unsigned offs, ons, said_;
 static uint32_t reg[0x4000 / 4]; static uint64_t clock_us; static unsigned delays, resets, busy_looks;
-static bool resets_work = true, power_works = true;
+static bool resets_work = true, power_works = true, too_deep, cleaned; static unsigned hards, cleans; static uint32_t still_ms;
+static uint32_t b2l_fb_still_ms() { return still_ms; }
+static int PE_parse_boot_argn(const char *, void *, int) { return 0; }
+#define NSEC_PER_MSEC 1000000ull
 static uint32_t rd(void *, uint32_t o)
 {
 	clock_us++;
@@ -57,9 +60,17 @@ static void wr(void *, uint32_t o, uint32_t v)
 	if (o == B2L_MALI_GPU_COMMAND && v == B2L_MALI_CMD_SOFT_RESET) {
 		resets++;
 		reg[B2L_MALI_L2_READY / 4] = reg[B2L_MALI_TILER_READY / 4] = reg[B2L_MALI_SHADER_READY / 4] = 0;
-		if (resets_work) { reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] |= B2L_MALI_IRQ_RESET_DONE; }
+		if (resets_work && !too_deep) { reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] |= B2L_MALI_IRQ_RESET_DONE; }
+		reg[B2L_MALI_L2_MMU_CONFIG / 4] = 0x00c3f0a5; reg[B2L_MALI_COHERENCY_ENABLE / 4] = 0;
 		return;
 	}
+	if (o == B2L_MALI_GPU_COMMAND && v == B2L_MALI_CMD_HARD_RESET) {
+		hards++;
+		if (resets_work) { reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] |= B2L_MALI_IRQ_RESET_DONE; too_deep = false; }
+		return;
+	}
+	if (o == B2L_MALI_GPU_COMMAND && v == B2L_MALI_CMD_CLEAN_INV_CACHES) { cleans++; cleaned = true; reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] |= B2L_MALI_IRQ_CLEAN_CACHES_DONE; return; }
+	if (o == B2L_MALI_SHADER_PWROFF) { if (v != 0 && resets_work && power_works) { assert(cleaned); } cleaned = false; reg[B2L_MALI_SHADER_READY / 4] &= ~v; }
 	if (o == B2L_MALI_GPU_IRQ_CLEAR) { reg[B2L_MALI_GPU_IRQ_RAWSTAT / 4] &= ~v; return; }
 	if (o == B2L_MALI_L2_PWRON && power_works) { reg[B2L_MALI_L2_READY / 4] = v; }
 	if (o == B2L_MALI_TILER_PWRON) { reg[B2L_MALI_TILER_READY / 4] = v; }
@@ -134,9 +145,12 @@ int main()
 	resets_work = false; { const uint64_t since = gB2LGpuOnSince, on = gB2LGpuOnNS; m.recover(); assert(since && !gB2LGpuOnSince && gB2LGpuOnNS - on == clock_us * 1000 - since && gB2LGpuRecovered == 2); }
 	assert(!m.coresOn && resets == 2);
 	const uint64_t before = clock_us;
-	assert(!m.coresUp() && !m.coresOn && resets == 3 && clock_us - before < 300000);
+	assert(!m.coresUp() && !m.coresOn && resets == 3 && clock_us - before < 800000);
 	resets_work = true; assert(m.coresUp() && m.coresOn && resets == 4);
 	assert(m.coresUp() && resets == 4);
+	assert(reg[B2L_MALI_L2_MMU_CONFIG / 4] == 0x00c000a5 && reg[B2L_MALI_COHERENCY_ENABLE / 4] == 31);
+	/* round 171: one too deep for the soft reset comes back with the hard one */
+	{ const unsigned r = resets, h = hards; too_deep = true; m.recover(); assert(m.coresOn && resets == r + 1 && hards == h + 1); resets = r; }
 	/* the reset works and the cores do not come back: the same */
 	power_works = false; m.recover(); assert(!m.coresOn && resets == 5);
 	assert(!m.coresUp() && resets == 6);
@@ -157,6 +171,8 @@ int main()
 	reg[B2L_MALI_L2_READY / 4] = 0;
 	m.lastJobNS = m.nowNS(); clock_us += 1900000; rest(); assert(offs == 3);
 	m.panelSleeps = false; clock_us += 200000; rest(); assert(offs == 3);
+	still_ms = 1900; rest(); assert(offs == 3);             /* lit: a picture that stands for two seconds as well */
+	still_ms = 2100; rest(); assert(offs == 4 && dead); still_ms = 0; assert(up() && !dead); idle(); clock_us += 2100000; rest(); assert(offs == 4); offs = ons = resets = 3;
 	m.panelSleeps = true; rest(); assert(offs == 4 && dead); rest(); assert(offs == 4);
 	assert(up() && !dead && ons == 4 && resets == 4 && m.coresOn && reg[B2L_MALI_SHADER_READY / 4] == 0xfff);
 	clock_us += 5000000; rest(); assert(offs == 4);         /* with the cores on it stays */

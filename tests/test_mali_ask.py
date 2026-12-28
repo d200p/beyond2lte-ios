@@ -35,7 +35,7 @@ SRC = r'''
 #include <cstring>
 #include "b2l_mali_ask.h"
 ''' + ACPM + HEAT + "".join(define(n) for n in ("B2L_GPU_UNGUARDED_KHZ", "B2L_GPU_HOT_C", "B2L_GPU_COOL_C", "B2L_GPU_MOST_C", "B2L_GPU_TEMP_HOT_NS", "B2L_GPU_TEMP_EVERY_NS", "B2L_GPU_STATS_EVERY", "B2L_MIF_KHZ", "B2L_INT_KHZ",
-    "B2L_INT_STANDBY_KHZ", "B2L_INT_REST_KHZ", "B2L_DISP_KHZ", "B2L_DISP_STANDBY_KHZ", "B2L_MIF_STANDBY_KHZ", "B2L_MIF_STANDBY_DEFAULT", "B2L_MIF_STILL_KHZ")) + r'''
+    "B2L_INT_STANDBY_KHZ", "B2L_INT_REST_KHZ", "B2L_DISP_KHZ", "B2L_DISP_STILL_KHZ", "B2L_DISP_MOST_KHZ", "B2L_DISP_GRACE", "B2L_DISP_STANDBY_KHZ", "B2L_MIF_STANDBY_KHZ", "B2L_MIF_STANDBY_DEFAULT", "B2L_MIF_STILL_KHZ")) + r'''
 enum { B2L_TMU_BIG, B2L_TMU_MID, B2L_TMU_LITTLE, B2L_TMU_G3D, B2L_TMU_ISP, B2L_TMU_COUNT };
 enum { B2L_DVFS_MIF = 0, B2L_DVFS_INT = 1, B2L_DVFS_DISP = 6, B2L_DVFS_G3D = 10 };
 typedef int *IOLock;
@@ -49,6 +49,7 @@ static int b2l_acpm_read_temp(const int *, int *, uint32_t) { looked++; if (!sen
 static void b2l_diag_record(const char *, ...) {}
 static int gB2LChipTemperatures[B2L_TMU_COUNT]; static uint64_t gB2LChipTemperaturesAt;
 static uint32_t still_ms; static uint32_t b2l_fb_still_ms() { return still_ms; }
+static uint32_t link_errors; static uint32_t b2l_fb_link_errors() { const uint32_t e = link_errors; link_errors = 0; return e; }
 static unsigned coresBack; static void b2l_cores_want(bool less) { assert(!less); coresBack++; }
 struct B2LMali {
 	bool acpmReady = true, tmuReady = true, gpuBlind = false; unsigned heatStep = 0, heatSaid = 0; int acpm = 0, acpmDvfs = 0, acpmTmu = 0;
@@ -57,11 +58,12 @@ struct B2LMali {
 	static uint64_t nowNS() { return t; }
 	volatile uint32_t mifKHz = 2093000; volatile bool panelSleeps = false; uint32_t memoryFullKHz = 0; struct b2l_ask memoryAsk = {}; int lock = 0; IOLock runtimeLock = &lock; void lockRuntime() {}
 	enum { restInterconnect, restDisplay, restCount }; uint32_t restKHz[restCount] = {}; bool restAsked[restCount] = {}; volatile bool busLow = false;
+	bool displayFull = false; unsigned displayLooks = 0; struct b2l_ask displayAsk = {}; void displayLook(bool still);
 	bool restClock(unsigned which, bool full); void displayMemory(bool on, bool cores = true); void sleepMemory(bool busy); void busRests();
 	volatile bool memoryLow = false; bool coresOn = false; void stillMemory(bool rest); void stillChange(bool rest);
 	bool setRate(uint32_t domain, uint32_t khz); void gpuClock(bool busy); void checkTemperature(); void readTemperatures(int *temperatures);
 };
-''' + function("setRate", "bool") + function("gpuClock", "void") + function("checkTemperature", "void") + function("readTemperatures", "void") + function("restClock", "bool") + memory + function("busRests", "void") + function("sleepMemory", "void") + function("stillChange", "void") + function("stillMemory", "void") + r'''
+''' + function("setRate", "bool") + function("gpuClock", "void") + function("checkTemperature", "void") + function("readTemperatures", "void") + function("restClock", "bool") + function("displayLook", "void") + memory + function("busRests", "void") + function("sleepMemory", "void") + function("stillChange", "void") + function("stillMemory", "void") + r'''
 /* round 148: the three clocks that rest with the display */
 static void rests()
 {
@@ -74,13 +76,13 @@ static void rests()
 	m.sleepMemory(true); assert(ordered == 5);
 	m.sleepMemory(false); assert(domains[0] == 421000 && domains[1] == 400000 && ordered == 7);
 	/* the panel wakes: the display's first, the memory last, all up when it returns */
-	m.displayMemory(true); assert(domains[0] == 2093000 && domains[1] == 534000 && domains[6] == 640000 && ordered == 10);
+	m.displayMemory(true); assert(domains[0] == 2093000 && domains[1] == 534000 && domains[6] == 333000 && ordered == 10);
 	assert(order[7] == B2L_DVFS_DISP && order[8] == B2L_DVFS_INT && order[9] == B2L_DVFS_MIF);
 	m.sleepMemory(false); assert(ordered == 10);             /* never under a panel that is awake */
 	/* nobody answers as it goes off, all do as it wakes: up again, whatever they were */
 	answers = false; m.displayMemory(false); assert(m.restKHz[0] == 0 && m.restKHz[1] == 0 && m.mifKHz == 0);
 	domains[1] = 400000; domains[6] = 134000; answers = true; m.displayMemory(true);
-	assert(domains[1] == 534000 && domains[6] == 640000 && domains[0] == 2093000);
+	assert(domains[1] == 534000 && domains[6] == 333000 && domains[0] == 2093000);
 	/* one of them left alone, by argument */
 	arg_int_standby = 0; m.displayMemory(false); assert(domains[1] == 534000 && domains[6] == 134000 && domains[0] == 421000);
 	m.displayMemory(true); arg_int_standby = -1; m.acpmReady = false; ordered = 0; m.displayMemory(false); assert(ordered == 0);
@@ -110,6 +112,20 @@ static void rests()
 	answers = true; s.stillChange(false); assert(domains[0] == 2093000 && !s.memoryLow);
 	answers = false; asked = 0; s.stillMemory(true); assert(asked == 1 && s.memoryLow); answers = true; domains[0] = 676000;
 	s.stillMemory(false); assert(domains[0] == 2093000 && !s.memoryLow && s.mifKHz == 2093000);
+	/* round 171: the display's clock while it is on: down from where the start left it, lower still under a picture that stands */
+	B2LMali d; ordered = 0; domains[6] = 640000; link_errors = 7;
+	for (unsigned i = 0; i < 9; i++) d.displayLook(false);
+	assert(ordered == 1 && domains[6] == 333000 && !d.displayFull);
+	d.displayLook(true); assert(domains[6] == 200000); d.displayLook(true); d.displayLook(false); assert(domains[6] == 333000 && ordered == 3);
+	d.displayMemory(false); assert(domains[6] == 134000); ordered = 0; d.displayLook(false); assert(ordered == 0 && d.displayLooks == 0);
+	d.displayMemory(true); assert(domains[6] == 333000);
+	/* what the link says within the first second is of before; later it is believed, once and for all, whatever the picture does */
+	link_errors = 1; d.displayLook(false); assert(!d.displayFull); for (unsigned i = 0; i < 20; i++) d.displayLook(true);
+	assert(domains[6] == 200000); link_errors = 4; d.displayLook(true); assert(d.displayFull && domains[6] == 640000);
+	d.displayLook(true); assert(domains[6] == 640000); d.displayMemory(false); assert(domains[6] == 134000); d.displayMemory(true); assert(domains[6] == 640000);
+	/* nobody answers: not at every look */
+	B2LMali e; answers = false; asked = 0; e.displayLook(false); e.displayLook(false); assert(asked == 1 && e.restKHz[1] == 0);
+	answers = true; t += 2 * SECOND; e.displayLook(false); assert(domains[6] == 333000);
 	asked = 0; rate = 0;
 }
 ''' + r'''

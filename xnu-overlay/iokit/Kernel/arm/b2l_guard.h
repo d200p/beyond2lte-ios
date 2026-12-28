@@ -260,4 +260,44 @@ b2l_reset_cause(uint32_t word)
 	return word & B2L_RST_WATCHDOG ? "THE WATCHDOG: nobody ran the phone any more" : word & B2L_RST_WATCHDOG_2 ? "the other watchdog" :
 	       word == 0 ? "asked for" : "something else";
 }
+
+/* The power chip's own two words, 0x10 why it switched on and 0x11 why it had gone off, a name for each bit that is set, a space
+ * before each. Only read: who clears the second is the stock kernel and the boot chain. */
+#define B2L_POWER_ON_WHY        0x10u
+#define B2L_POWER_OFF_WHY       0x11u
+
+static inline void
+b2l_power_why(uint8_t word, bool off, char *text, unsigned size)
+{
+	static const char *const names[2][8] = {
+		{ "the key", "the test jig", "a charger", "the reset keys", "alarm 1", "alarm 2", "a short loss of power", "its own watchdog" },
+		{ "0", "ITS OWN HEAT", "a time that ran out", "a supply that failed", "told to", "5", "6", "THE BATTERY'S VOLTAGE" },
+	};
+	unsigned n = 0;
+
+	for (unsigned bit = 0; bit < 8; bit++) {
+		const char *from = names[off][bit];
+		unsigned length = 0;
+
+		if ((word >> bit & 1u) == 0) {
+			continue;
+		}
+		while (from[length] != '\0') {
+			length++;
+		}
+		if (n + length + 3 > size) {
+			break;
+		}
+		if (n != 0) {
+			text[n++] = ',';
+		}
+		text[n++] = ' ';
+		while (length-- > 0) {
+			text[n++] = *from++;
+		}
+	}
+	if (size != 0) {
+		text[n] = '\0';
+	}
+}
 #endif

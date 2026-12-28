@@ -5,6 +5,7 @@ import os,shlex,subprocess,tempfile
 root=Path(__file__).resolve().parents[1];arm=root/'xnu-overlay/iokit/Kernel/arm'
 s=(arm/'B2LInput.cpp').read_text();body=s[s.index('void B2LInput::poll('):s.index('void B2LInput::stop(')]
 lift=s[s.index('    void liftAll(){'):s.index('    uint32_t r(')]
+body+=s[s.index('/* False: nothing of the fingers'):s.index('/* Round 164: the trial B2LBattery.cpp asks')]
 pre=r'''
 #include <cassert>
 #include <cstdint>
@@ -44,7 +45,8 @@ static bool is(size_t i,int f,int d,int x,int y){
 }
 static std::vector<int> fingers;
 extern "C" void b2l_fb_answer_finger(int down){fingers.push_back(down);}
-static int display_off;
+static int display_off;static int battery_centi=2140,battery_known=1;
+extern "C" bool b2l_battery_temperature_centi(int *centi){*centi=battery_centi;return battery_known!=0;}
 int b2l_fb_display_is_off(){return display_off;}
 uint32_t b2l_report_apart(uint32_t seconds){return seconds;}
 static int tap_wake=1;
@@ -79,6 +81,8 @@ LIFTALL
  B2LInput(){memset(backing,0xff,sizeof(backing));}
  static uint64_t uptimeUS(){return tick++;}
  void quiesce(){quiesced++;}
+ unsigned freed=0,cycles=0;void freeBus(){++freed;}bool cyclePower(){++cycles;return true;}
+ unsigned says[4]={};bool chipSays(const uint8_t *event);void answerChip(uint64_t now);
  struct b2l_touch_power power={};uint64_t lastKeyUS=0;unsigned powerLooks=0;bool powerDark=false,powerMay=false;
  void touchPower(uint64_t now,bool dark,bool may){assert(now==lastPollStart&&tapLooks==powerLooks+1);++powerLooks;powerDark=dark;powerMay=may;}   /* tests/test_touch_power.py */
  struct b2l_touch_tap tap={};uint64_t darkUS=0;unsigned tapLooks=0;bool tapDark=false,tapWanted=false;
@@ -87,7 +91,7 @@ LIFTALL
   assert(n&&n<=256&&next<script.size());const auto&r=script[next++];assert(r.cmd==cmd&&r.bytes.size()==n);
   if(r.ok)memcpy(out,r.bytes.data(),n);return r.ok;
  }
- bool writeCommand(uint8_t*data,unsigned n){assert(n==1&&data[0]==0x62);++clears;return true;}
+ bool writeCommand(uint8_t*data,unsigned n){assert((n==1&&data[0]==0x62)||(n==2&&data[0]==0xbe&&clears));if(n==1)++clears;else warmth=(int8_t)data[1];return true;}int warmth=99;
  void add(uint8_t cmd,const std::vector<Event>&events,bool ok=true){
   Read r={cmd,{},ok};for(auto&e:events)r.bytes.insert(r.bytes.end(),e.begin(),e.end());script.push_back(r);
  }
@@ -220,11 +224,28 @@ int main(){
   s.add(0x60,{touch(1,3,110,210,1)});s.add(0x61,{touch(11,1,5,5,0)});B2LInput::poll(&s,&timer);
   assert(delivered.size()==5&&is(4,0,0,110,210));
   assert(!s.touches.Finger[0].Active&&s.touches.Finger[1].Active&&B2LSecTsTouchesDown(&s.touches)==1);
-  // a move and a lift of a touch that never pressed change nothing; the second finger lifts last
-  s.add(0x60,{touch(3,2,7,7,2)});s.add(0x61,{touch(3,3,7,7,1),touch(2,3,880,980,0)});B2LInput::poll(&s,&timer);
+  // a lift of a touch that never pressed changes nothing; the second finger lifts last
+  s.add(0x60,{touch(3,3,7,7,1)});s.add(0x61,{touch(2,3,880,980,0)});B2LInput::poll(&s,&timer);
   assert(delivered.size()==6&&is(5,1,0,880,980)&&B2LSecTsTouchesDown(&s.touches)==0);
   // the screen's answer is looked at from the moment the last finger was told gone, and once
   assert(fingers.size()==changes+1&&fingers.back()==0);
+ }
+ // Round 171: how warm it is, told when the display comes on, below zero too, and not when nobody knows.
+ for(int k=0;k<3;++k){B2LInput s;battery_centi=k?-700:2140;battery_known=k<2;display_off=1;B2LInput::poll(&s,&timer);display_off=0;
+  s.add(0x60,{Event{}});B2LInput::poll(&s,&timer);assert(s.clears==1&&s.warmth==(k==0?21:k==1?-7:99));}
+ // Round 171: a move without its press is a finger; the chip's own words. Its queue was full: every finger is lifted, and the one
+ // that still moves is taken again. It started again, in the middle of a swipe: lifted, set up at once, in the same look.
+ {B2LInput s;delivered.clear();
+  s.add(0x60,{touch(3,2,70,80,1)});s.add(0x61,{touch(3,3,71,81,0)});B2LInput::poll(&s,&timer);
+  assert(delivered.size()==2&&is(0,2,1,70,80)&&is(1,2,0,71,81));delivered.clear();
+  s.add(0x60,{touch(1,1,10,20,3)});s.add(0x61,{touch(2,1,30,40,2),Event{5,1,0,0,0,0,0,1},touch(2,2,31,41,0)});B2LInput::poll(&s,&timer);
+  assert(delivered.size()==5&&is(2,0,0,10,20)&&is(3,1,0,30,40)&&is(4,1,1,31,41)&&!s.initCalls&&!s.cycles&&s.touch);
+  delivered.clear();s.add(0x60,{Event{9,0,0x20,0,0,0,0,0}});B2LInput::poll(&s,&timer);
+  assert(delivered.size()==2&&s.initCalls==1&&!s.cycles&&s.touch&&B2LSecTsTouchesDown(&s.touches)==0&&!s.says[0]);
+  s.add(0x60,{Event{5,2,0,0,0,0,0,0}});B2LInput::poll(&s,&timer);assert(s.cycles==1&&s.initCalls==2);
+  // the others of its words are none of these: water, a change of mode, two taps
+  s.add(0x60,{Event{9,1,1,0,0,0,0,2}});s.add(0x61,{Event{0x1d,0x61,2,2,0,0,0,1},Event{9,0,0x10,0,0,0,0,0}});B2LInput::poll(&s,&timer);
+  assert(s.initCalls==2&&s.cycles==1&&!s.says[0]);
  }
  // The tenth finger is the last one taken; the screen going off lifts every finger that is down.
  {B2LInput s;delivered.clear();
@@ -237,7 +258,7 @@ int main(){
  // Three failed reads lift two fingers, each once.
  {B2LInput s;delivered.clear();s.add(0x60,{touch(2,1,10,20,1)});s.add(0x61,{touch(5,1,30,40,0)});B2LInput::poll(&s,&timer);
   for(unsigned i=0;i<3;i++){s.add(0x60,{Event{}},false);tick+=30000;B2LInput::poll(&s,&timer);}
-  assert(!s.touch&&delivered.size()==5&&B2LSecTsTouchesDown(&s.touches)==0);
+  assert(!s.touch&&delivered.size()==5&&B2LSecTsTouchesDown(&s.touches)==0&&s.freed==1);
   assert(is(2,0,0,0,0)&&is(3,1,0,10,20)&&is(4,4,0,30,40));
  }
  // Round 140, a finger told at even steps: the press at once, then looks at the line every millisecond and no read

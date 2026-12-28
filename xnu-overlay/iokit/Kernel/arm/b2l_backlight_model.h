@@ -33,7 +33,9 @@ b2l_aor_allowed(uint32_t aor)
  * wear on white pages; nothing changes on dark ones. Samsung's driver has it on
  * for every brightness below its high range with these very values (facts from
  * LineageOS's beyond1lte kernel, adaptive_control 5, which this phone's recovery
- * shows too); this port sent neither.
+ * shows too); this port sent neither. Until round 171 the 15 % stood one byte too
+ * early and "how much" was nought, the stock driver's word for off: the boot
+ * loader's 00 55 40 ff 26 48 in the logs says where each belongs.
  */
 #define B2L_ACL_BYTES   6
 #define B2L_ACL_ON      0x02
@@ -42,7 +44,8 @@ static const uint8_t b2l_acl_control[1 + B2L_ACL_BYTES] = {
 	0xb4, 0x00,
 	0x55,                   /* the mean of 32 pictures */
 	0x40, 0xff,             /* from half on */
-	0x50, 0x00,             /* 15 % at most */
+	0x26,
+	0x50,                   /* 15 % at most */
 };
 
 /* what the panel says of it, after: the same six bytes */

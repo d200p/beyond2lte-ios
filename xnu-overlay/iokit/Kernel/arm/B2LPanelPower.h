@@ -235,7 +235,7 @@ AppleCLCD::powerTrial(bool first)
 			end = fPower.why != NULL ? fPower.why : "its registers cannot be mapped";
 		}
 		if (end == NULL) {              /* awake, but dark: what it has is read from a panel that works */
-			(void)panelOn(false);
+			(void)panelOn();
 			(void)aorPackets(fAorWanted);           /* (a fade's last step may have come when it slept already) */
 			if (!b2l_pp_keep(&fPower, &io, fAorWanted)) {
 				end = fPower.why;

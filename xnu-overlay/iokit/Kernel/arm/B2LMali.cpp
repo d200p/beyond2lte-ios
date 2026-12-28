@@ -329,7 +329,15 @@ static const uint32_t b2lGpuHeat[] = { 0, 650000, 572000, 433000, 325000 };
 /* Round 149: and to 200 as stock, once the dark's measures come to it (b2l_dark.h). The storage's 400 was asked for at a time
  * when it wrote all the time (docs/apfs-data-volume.md); what it still does then works at any of the table's rates. */
 #define B2L_INT_REST_KHZ       200000
-#define B2L_DISP_KHZ           640000
+/*
+ * Round 171: it was 640 MHz, the highest there is, whenever the display was on. One picture of 1440x3040 sixty times a second needs
+ * 151.7 by the stock kernel's own sum, which gives it 200, the next of 134, 200, 333, 534 and 640. Here 333 while pictures move and
+ * 200 while the same one stands; and should the link to the panel ever say that it was not fed in time, 640 until the restart.
+ */
+#define B2L_DISP_KHZ           333000
+#define B2L_DISP_STILL_KHZ     200000
+#define B2L_DISP_MOST_KHZ      640000
+#define B2L_DISP_GRACE         10              /* looks after a wake: what is said until then is of before */
 #define B2L_DISP_STANDBY_KHZ   134000
 #define B2L_MIF_STANDBY_KHZ    421000          /* display off: the MIF table's lowest (421..2093 MHz; was 546) */
 /* S10: on again (build 41). Builds 36-40 kept the memory clock up while the
@@ -504,6 +512,10 @@ class B2LMali : public IOService {
 	bool restAsked[restCount];
 	volatile bool busLow;           /* round 149: the interconnect may go to its lower rate */
 	bool restClock(unsigned which, bool full);
+	bool displayFull;               /* round 171: the display's clock had to go back to its highest */
+	unsigned displayLooks;
+	struct b2l_ask displayAsk;
+	void displayLook(bool still);
 public:
 	void displayMemory(bool on, bool cores);
 	void busRests();
@@ -974,7 +986,7 @@ B2LMali::identify()
 		return false;
 	}
 	base = (volatile uint32_t *)regs->getVirtualAddress();
-	io = { this, ioRead, ioWrite, ioDelay, ioNow, NULL };
+	io = { this, ioRead, ioWrite, ioDelay, ioNow, NULL, 0 };
 
 	/* A stall on this read means the block is unclocked: date it in the log. */
 	b2l_diag_record("B2L GPU: reading GPU_ID\n");
@@ -988,6 +1000,8 @@ B2LMali::identify()
 	    b2l_mali_r(&io, B2L_MALI_AS_PRESENT), b2l_mali_r(&io, B2L_MALI_JS_PRESENT),
 	    b2l_mali_r(&io, B2L_MALI_SHADER_PRESENT), b2l_mali_r(&io, B2L_MALI_TILER_PRESENT),
 	    b2l_mali_r(&io, B2L_MALI_L2_PRESENT), b2l_mali_r(&io, B2L_MALI_COHERENCY));
+	b2l_diag_record("B2L GPU: found with its memory limits at 0x%x (0xf0c; bits 12 to 17 are taken out) and coherency 0x%x (none is 0x1f)\n",
+	    b2l_mali_r(&io, B2L_MALI_L2_MMU_CONFIG), b2l_mali_r(&io, B2L_MALI_COHERENCY_ENABLE));
 	if (id != B2L_MALI_GPU_ID) {
 		b2l_diag_record("B2L GPU: unexpected id, stopping\n");
 		return false;
@@ -1021,7 +1035,8 @@ B2LMali::readProps()
 	for (unsigned i = 0; i < 16; i++) {
 		props.js_features[i] = b2l_mali_r(&io, B2L_MALI_JS_FEATURES(i));
 	}
-	props.shader_present = b2l_mali_r(&io, B2L_MALI_SHADER_PRESENT) |
+	io.cores = b2l_mali_r(&io, B2L_MALI_SHADER_PRESENT);
+	props.shader_present = io.cores |
 	    (uint64_t)b2l_mali_r(&io, B2L_MALI_SHADER_PRESENT + 4) << 32;
 	props.tiler_present = b2l_mali_r(&io, B2L_MALI_TILER_PRESENT) |
 	    (uint64_t)b2l_mali_r(&io, B2L_MALI_TILER_PRESENT + 4) << 32;
@@ -1265,14 +1280,17 @@ B2LMali::buildPass(bool fill)
  * processor's share too, and its "kept" threw away what was not written back (b2l_mali_core.h), so of course every pixel was
  * wrong. Here the job alone, by the GPU's own clock: 64 x 64 pixels cleared, this pass's geometry, its pixels, each with the
  * flush at both ends, at the end only, a write-back at the end, and nothing; and the picture is looked at after each. The
- * caches are flushed whole when a way has had its turn. Once a start, some 0.15 s on the driver's own thread.
+ * caches are flushed whole when a way has had its turn. Once a start, some 0.2 s on the driver's own thread. The last two are the
+ * first two without bit 10, by which every start also empties the address caches: ours has it since the first job, ARM's driver
+ * never (its page changes are always followed by an order of their own, and so are these).
  */
 static uint32_t gB2LFlushSpare;                 /* cycles a geometry job is shorter by without its flush; 0: none, or a wrong picture */
 
 void
 B2LMali::measureFlush()
 {
-	static const uint32_t ends[] = { B2L_MALI_JS_START_FLUSH | B2L_MALI_JS_END_FLUSH, B2L_MALI_JS_END_FLUSH, B2L_MALI_JS_END_CLEAN, 0 };
+	static const uint32_t ends[] = { B2L_MALI_JS_START_FLUSH | B2L_MALI_JS_END_FLUSH, B2L_MALI_JS_END_FLUSH, B2L_MALI_JS_END_CLEAN, 0,
+	    B2L_MALI_JS_START_FLUSH | B2L_MALI_JS_END_FLUSH, B2L_MALI_JS_END_FLUSH };
 	enum { WAYS = sizeof(ends) / sizeof(ends[0]), JOBS = 3, TURNS = 6 };
 	uint8_t *const job = (uint8_t *)control->getBytesNoCopy() + B2L_GPU_PT_TABLES * 4096;
 	const uint32_t kept = B2L_MALI_JS_CONFIG & ~(B2L_MALI_JS_START_FLUSH | B2L_MALI_JS_END_FLUSH);
@@ -1295,7 +1313,7 @@ B2LMali::measureFlush()
 				b2l_mali_w(&io, B2L_MALI_JOB_IRQ_CLEAR, 0xffffffffu);
 				b2l_mali_w(&io, B2L_MALI_MMU_IRQ_CLEAR, B2L_MALI_MMU_AS0_FAULT);
 				const uint32_t from = b2l_mali_r(&io, B2L_MALI_CYCLE_COUNT_LO);
-				b2l_mali_slot_start(&io, slot, va, kept | ends[way], 0);
+				b2l_mali_slot_start(&io, slot, va, (way < 4 ? kept : kept & ~B2L_MALI_JS_START_MMU) | ends[way], 0);
 				uint32_t up = 0;
 				for (uint64_t t = nowNS(); up == 0 && nowNS() - t < 50000000ull;) {
 					up = b2l_mali_r(&io, B2L_MALI_JOB_IRQ_RAWSTAT) & bits;
@@ -1326,7 +1344,9 @@ B2LMali::measureFlush()
 	    " written back at the end %u %u %u, not at all %u %u %u; pictures wrong 0x%x\n",
 	    cycles[0][0] / n, cycles[0][1] / n, cycles[0][2] / n, cycles[1][0] / n, cycles[1][1] / n, cycles[1][2] / n,
 	    cycles[2][0] / n, cycles[2][1] / n, cycles[2][2] / n, cycles[3][0] / n, cycles[3][1] / n, cycles[3][2] / n, wrong);
-	gB2LFlushSpare = wrong == 0 && cycles[1][1] / n > cycles[3][1] / n ? (uint32_t)(cycles[1][1] / n - cycles[3][1] / n) : 0;
+	b2l_diag_record("B2L GPU FLUSH: the same without emptying the address caches at each start: flushed at both ends %u %u %u, at the end %u %u %u\n",
+	    cycles[4][0] / n, cycles[4][1] / n, cycles[4][2] / n, cycles[5][0] / n, cycles[5][1] / n, cycles[5][2] / n);
+	gB2LFlushSpare = (wrong & ~0x30u) == 0 && cycles[1][1] / n > cycles[3][1] / n ? (uint32_t)(cycles[1][1] / n - cycles[3][1] / n) : 0;
 }
 
 void
@@ -1848,8 +1868,10 @@ B2LMali::clusterBoost()
 		}
 		/* Before the clusters: whoever draws or works waits for the memory too. displayMemory follows the panel. */
 		sleepMemory(drawing.on || standbyLoad.boosted);
-		stillMemory(enabled && !dark && !touched && !load.boosted && !one[0].boosted && !one[1].boosted && !one[2].boosted &&
-		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS);
+		const bool still = enabled && !dark && !touched && !load.boosted && !one[0].boosted && !one[1].boosted && !one[2].boosted &&
+		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS;
+		stillMemory(still);
+		displayLook(still);
 		/* Round 171: the same picture, and the processors with next to nothing to do: their lowest clocks. */
 		const uint32_t most = busiest[0] > busiest[1] ? busiest[0] : busiest[1];
 		(void)b2l_acpm_calm_step(&calm, calmly != 0 && enabled && !dark && !touched && !coresOn &&
@@ -2108,7 +2130,7 @@ B2LMali::coresUp()
 	 */
 	if (b2l_mali_power_on(&io) != NULL || !b2l_mali_set_as0(&io, pt.tables_pa) ||
 	    !b2l_mali_flush_region(&io, 0, B2L_MALI_VA_LOG2)) {
-		b2l_mali_power_off(&io);
+		b2l_mali_cores_off(&io);
 		return false;
 	}
 	coresOn = true;
@@ -2246,15 +2268,25 @@ B2LMali::blockPower(bool on)
 	return false;
 }
 
-/* From the clusters' thread at every look, one a second in the dark. */
+/*
+ * From the clusters' thread at every look, one a second in the dark. Round 171: and under a picture that has stood for two seconds
+ * (b2l_gpu_lit_rest=0 without that): the block draws 47 mW doing nothing, the stock kernel takes it away 50 ms after the last job,
+ * and it is back in 1.4 ms at most (boots 180 to 183).
+ */
 void
 B2LMali::blockRests()
 {
-	if (!gB2LGpuBlockRest || block.off || coresOn || !panelSleeps || nowNS() - lastJobNS < B2L_GPU_BLOCK_IDLE_NS) {
+	static int lit = -1;
+	if (lit < 0) {
+		lit = 1;
+		PE_parse_boot_argn("b2l_gpu_lit_rest", &lit, sizeof(lit));
+	}
+	const bool still = panelSleeps || (lit != 0 && b2l_fb_still_ms() >= B2L_GPU_BLOCK_IDLE_NS / NSEC_PER_MSEC);
+	if (!gB2LGpuBlockRest || block.off || coresOn || !still || nowNS() - lastJobNS < B2L_GPU_BLOCK_IDLE_NS) {
 		return;
 	}
 	lockRuntime();
-	if (gB2LGpuBlockRest && !block.off && !coresOn && panelSleeps && nowNS() - lastJobNS >= B2L_GPU_BLOCK_IDLE_NS) {
+	if (gB2LGpuBlockRest && !block.off && !coresOn && (panelSleeps || b2l_fb_still_ms() != 0) && nowNS() - lastJobNS >= B2L_GPU_BLOCK_IDLE_NS) {
 		(void)blockPower(false);
 	}
 	IOLockUnlock(runtimeLock);
@@ -4207,6 +4239,7 @@ B2LMali::restClock(unsigned which, bool full)
 	uint32_t up = clocks[which].full, down = clocks[which].rest;
 	PE_parse_boot_argn(clocks[which].full_arg, &up, sizeof(up));
 	PE_parse_boot_argn(clocks[which].rest_arg, &down, sizeof(down));
+	up = which == restDisplay && displayFull ? B2L_DISP_MOST_KHZ : up;
 	down = which == restInterconnect && busLow && down > B2L_INT_REST_KHZ ? B2L_INT_REST_KHZ : down;
 	const uint32_t want = full ? up : down;
 	if (!acpmReady || up == 0 || down == 0 || want == restKHz[which] || (full && restKHz[which] == 0 && !restAsked[which])) {
@@ -4217,6 +4250,47 @@ B2LMali::restClock(unsigned which, bool full)
 	    b2l_acpm_set_rate(&acpm, &acpmDvfs, clocks[which].domain, want);
 	restKHz[which] = answered ? want : 0;
 	return answered;
+}
+
+/* Round 171: the display's clock while it is on, from the clusters' thread at every look. */
+extern "C" uint32_t b2l_fb_link_errors(void);  /* B2LFramebuffer.cpp: what its link and its controller complained of since the last */
+void
+B2LMali::displayLook(bool still)
+{
+	static uint32_t moving = 1, resting;
+	static unsigned said;
+
+	if (moving == 1) {
+		uint32_t up = B2L_DISP_KHZ, low = B2L_DISP_STILL_KHZ;
+		PE_parse_boot_argn("b2l_disp_khz", &up, sizeof(up));
+		PE_parse_boot_argn("b2l_disp_still_khz", &low, sizeof(low));
+		resting = low != 0 && low < up ? low : up;
+		moving = up;
+	}
+	if (panelSleeps || !acpmReady || moving == 0) {
+		displayLooks = 0;
+		return;
+	}
+	const uint32_t errors = b2l_fb_link_errors();
+	if (displayLooks < B2L_DISP_GRACE) {
+		displayLooks++;
+	} else if (errors != 0 && said < 20) {
+		said++;
+		b2l_diag_record("B2L FB: THE LINK TO THE PANEL COMPLAINED: %x (1 not fed in time, 2 two wanted the same, 4 a time ran out), its clock at %u "
+		    "kHz%s\n", errors, restKHz[restDisplay], displayFull ? "" : "; at its highest from now on");
+		displayFull = true;
+	}
+	const uint32_t want = displayFull ? B2L_DISP_MOST_KHZ : still ? resting : moving;
+	if (want == restKHz[restDisplay] || !b2l_ask_due(&displayAsk, nowNS())) {
+		return;
+	}
+	lockRuntime();
+	if (!panelSleeps) {
+		const bool answered = b2l_ask_heard(&displayAsk, b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_DISP, want), nowNS());
+		restAsked[restDisplay] = true;
+		restKHz[restDisplay] = answered ? want : 0;
+	}
+	IOLockUnlock(runtimeLock);
 }
 
 /* Round 149: from the dark's measures; at once when the interconnect is at its first resting rate, else from the next rest. */

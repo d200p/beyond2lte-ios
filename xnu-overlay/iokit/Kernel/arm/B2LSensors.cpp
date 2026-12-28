@@ -148,6 +148,10 @@ class B2LSensors : public IOService {
 	struct b2l_gpu_numbers gpuBefore, gpuStretch;
 	uint64_t readAt[B2L_METER_CHIPS];       /* ms; 0: not read yet, and no time to give a reading to */
 	uint64_t stretchAt, startedAt, darkSince;
+	/* round 171: the panel's own supplies over the stretch (b2l_panel_meter.h) */
+	uint64_t panelAt, panelSum[8];
+	unsigned panelReads;
+	void panel(uint64_t now);
 	bool everyDone;
 	bool everySupply();
 	unsigned heatSaid, lines, meterLost, ticks;
@@ -393,6 +397,32 @@ B2LSensors::measure(uint64_t now, bool dark, bool all)
 	}
 }
 
+/* Round 171: the panel's own supplies, every 20 s while they are on; the numbers are means over some 16 s. */
+extern "C" int b2l_fb_panel_meter(uint32_t uw[8], uint8_t *faults);     /* B2LPanelPower.h */
+void
+B2LSensors::panel(uint64_t now)
+{
+	static unsigned faulty;
+	uint32_t uw[8] = { 0 };
+	uint8_t faults = 0;
+
+	if (now - panelAt < 20000) {
+		return;
+	}
+	panelAt = now;
+	if (b2l_fb_panel_meter(uw, &faults) != 1) {
+		return;
+	}
+	panelReads++;
+	for (unsigned i = 0; i < 8; i++) {
+		panelSum[i] += uw[i];
+	}
+	if (faults != 0 && faulty++ < 10) {
+		b2l_diag_record("B2L POWER: THE PANEL'S SUPPLY CHIP SAYS %02x (1 too much current, 2 too low, 4 a short, 8 a short at the start, 16 too "
+		    "hot, 32 its meter)\n", faults);
+	}
+}
+
 /* What a stretch of the display on or off drew, when it ends, and every half an hour of a long one; not of a short one. */
 void
 B2LSensors::stretch(uint64_t now, bool dark)
@@ -416,6 +446,17 @@ B2LSensors::stretch(uint64_t now, bool dark)
 		b2l_diag_record("B2L POWER: and:%s; together %u; the GPU was on %u%% of the time and at work %u%%\n", text[1], whole / 10,
 		    b2l_gpu_percent(g.on_ns - gpuStretch.on_ns, now - stretchAt), b2l_gpu_percent(g.tiler_ns + g.fragment_ns - gpuStretch.tiler_ns -
 		    gpuStretch.fragment_ns, now - stretchAt));
+		if (panelReads != 0) {
+			static const char *const names[8] = { "light+", "light-", "analog", "core", "io", "ldo2", "ldo3", "drive" };
+			uint64_t all = 0;
+			size_t at = 0;
+			for (unsigned i = 0; i < 8; i++) {
+				const uint32_t mean = (uint32_t)(panelSum[i] / panelReads);
+				all += mean;
+				at += (size_t)scnprintf(text[0] + at, sizeof(text[0]) - at, "%s %s %u.%u", i != 0 ? "," : "", names[i], mean / 1000, mean / 100 % 10);
+			}
+			b2l_diag_record("B2L POWER: the panel's own, straight from the battery, %u readings; mW:%s; together %llu\n", panelReads, text[0], all / 1000);
+		}
 	}
 	IOLockLock(reportLock);
 	b2l_meter_stretch_ends(&sum);
@@ -423,6 +464,8 @@ B2LSensors::stretch(uint64_t now, bool dark)
 	(void)b2l_gpu_numbers(&gpuStretch);
 	stretchAt = now;
 	stretchDark = dark;
+	panelReads = 0;
+	memset(panelSum, 0, sizeof(panelSum));
 }
 
 /*
@@ -495,6 +538,9 @@ B2LSensors::run()
 			temperatures(dark);
 		}
 		measure(now, dark, ends);
+		if (meters && !ends) {
+			panel(now);
+		}
 		if (ends) {
 			stretch(now, dark);
 		}

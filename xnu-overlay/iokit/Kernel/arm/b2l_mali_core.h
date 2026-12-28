@@ -63,8 +63,13 @@
 #define B2L_MALI_STACK_PRESENT     0xe00
 #define B2L_MALI_JM_CONFIG         0xf00
 #define B2L_MALI_SHADER_CONFIG     0xf04
+#define B2L_MALI_L2_MMU_CONFIG     0xf0c
+#define B2L_MALI_L2_MMU_LIMITS     (0x3fu << 12)   /* how much it may have under way to the memory; nought: no limit */
+#define B2L_MALI_COHERENCY_ENABLE  0x304
+#define B2L_MALI_COHERENCY_NONE    31u
 
 #define B2L_MALI_CMD_SOFT_RESET    0x01
+#define B2L_MALI_CMD_HARD_RESET    0x02
 #define B2L_MALI_CMD_CYCLES_START  0x05
 #define B2L_MALI_CMD_CYCLES_STOP   0x06
 #define B2L_MALI_IRQ_RESET_DONE    (1u << 8)
@@ -89,8 +94,9 @@
 #define B2L_MALI_JS_COMMAND_NEXT   0x60
 #define B2L_MALI_JS_START          1u
 #define B2L_MALI_JS_HARD_STOP      3u
+#define B2L_MALI_JS_START_MMU      (1u << 10)      /* the address caches empty at each start: ARM's own driver never asks for it */
 #define B2L_MALI_JS_CONFIG \
-	((3u << 8) | (1u << 10) | (3u << 12) | (8u << 16)) /* flush, MMU, priority */
+	((3u << 8) | B2L_MALI_JS_START_MMU | (3u << 12) | (8u << 16)) /* flush, MMU, priority */
 /*
  * Round 136: flush reduction (a feature of the Mali-G76; Linux's panfrost asks for it on every GPU that has it).
  * A job starts with a flush of the GPU's caches, so that nothing it reads is older than what the CPU wrote.
@@ -661,6 +667,7 @@ struct b2l_mali_io {
 	 * sleeps until the GPU's interrupt says one of them is set.
 	 */
 	void (*job_wait)(void *ctx, uint32_t finished);
+	uint32_t cores;         /* round 171: those there are, once they were counted: a job is given all of them */
 };
 
 static inline uint32_t
@@ -752,8 +759,12 @@ b2l_mali_soft_reset(const struct b2l_mali_io *io)
 	b2l_mali_quiet_irqs(io);
 	b2l_mali_w(io, B2L_MALI_GPU_COMMAND, B2L_MALI_CMD_SOFT_RESET);
 	if (!b2l_mali_wait(io, B2L_MALI_GPU_IRQ_RAWSTAT, B2L_MALI_IRQ_RESET_DONE,
-	    B2L_MALI_IRQ_RESET_DONE, 100000)) {
-		return 0;
+	    B2L_MALI_IRQ_RESET_DONE, 250000)) {
+		/* Round 171: one that is stuck too deep for the soft one gets the other, as ARM's driver has it. */
+		b2l_mali_w(io, B2L_MALI_GPU_COMMAND, B2L_MALI_CMD_HARD_RESET);
+		if (!b2l_mali_wait(io, B2L_MALI_GPU_IRQ_RAWSTAT, B2L_MALI_IRQ_RESET_DONE, B2L_MALI_IRQ_RESET_DONE, 500000)) {
+			return 0;
+		}
 	}
 	b2l_mali_w(io, B2L_MALI_GPU_IRQ_CLEAR, 0xffffffffu);
 	/* The same settings the Android driver applies to tNOx after reset. */
@@ -761,6 +772,8 @@ b2l_mali_soft_reset(const struct b2l_mali_io *io)
 	    b2l_mali_r(io, B2L_MALI_SHADER_CONFIG) | B2L_MALI_SC_TLS_HASH);
 	b2l_mali_w(io, B2L_MALI_JM_CONFIG,
 	    b2l_mali_r(io, B2L_MALI_JM_CONFIG) | B2L_MALI_IDVS_GROUP_DEFAULT);
+	b2l_mali_w(io, B2L_MALI_L2_MMU_CONFIG, b2l_mali_r(io, B2L_MALI_L2_MMU_CONFIG) & ~B2L_MALI_L2_MMU_LIMITS);
+	b2l_mali_w(io, B2L_MALI_COHERENCY_ENABLE, B2L_MALI_COHERENCY_NONE);
 	return 1;
 }
 
@@ -788,7 +801,7 @@ b2l_mali_power_on(const struct b2l_mali_io *io)
 }
 
 static inline void
-b2l_mali_power_off(const struct b2l_mali_io *io)
+b2l_mali_cores_off(const struct b2l_mali_io *io)
 {
 	uint32_t shader = b2l_mali_r(io, B2L_MALI_SHADER_READY);
 	uint32_t tiler = b2l_mali_r(io, B2L_MALI_TILER_READY);
@@ -846,7 +859,7 @@ b2l_mali_recover(const struct b2l_mali_io *io, uint64_t root_pa)
 	if (b2l_mali_soft_reset(io) && b2l_mali_power_on(io) == NULL && b2l_mali_set_as0(io, root_pa)) {
 		return 1;
 	}
-	b2l_mali_power_off(io);
+	b2l_mali_cores_off(io);
 	return 0;
 }
 
@@ -860,6 +873,14 @@ b2l_mali_clean_caches(const struct b2l_mali_io *io)
 	    B2L_MALI_IRQ_CLEAN_CACHES_DONE, 100000);
 	b2l_mali_w(io, B2L_MALI_GPU_IRQ_CLEAR, B2L_MALI_IRQ_CLEAN_CACHES_DONE);
 	return cleaned;
+}
+
+/* Round 171: what the cores hold is written back before they lose their power (ARM's own order: a fault of this GPU otherwise). */
+static inline void
+b2l_mali_power_off(const struct b2l_mali_io *io)
+{
+	(void)b2l_mali_clean_caches(io);
+	b2l_mali_cores_off(io);
 }
 
 /*
@@ -898,7 +919,7 @@ static inline void
 b2l_mali_slot_start(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, uint32_t config, uint32_t flush_id)
 {
 	const uint32_t js = B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE;
-	const uint32_t shader = b2l_mali_r(io, B2L_MALI_SHADER_READY);
+	const uint32_t shader = io->cores != 0 ? io->cores : b2l_mali_r(io, B2L_MALI_SHADER_PRESENT);
 
 	b2l_mali_w(io, js + B2L_MALI_JS_HEAD_NEXT_LO, (uint32_t)job_va);
 	b2l_mali_w(io, js + B2L_MALI_JS_HEAD_NEXT_HI, (uint32_t)(job_va >> 32));

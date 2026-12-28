@@ -242,6 +242,9 @@ phy_on(void)
 	change("LINK_CTRL (PIPE3 forced idle)", LINK_CTRL, LINKCTRL_PIPE3_FORCE_EN | LINKCTRL_PIPE3_FORCE_RX_ELEC_IDLE,
 	    LINKCTRL_PIPE3_FORCE_PHY_STATUS);
 	change("COMBO_PMA_CTRL (low power)", COMBO_PMA_CTRL, PMA_LOW_PWRN, 0);
+	/* Round 171: the strength of the signal for this phone's board, from its device tree: level 12, pre-emphasis 3, resistance 3, squelch 3,
+	 * disconnect 7. The rest of the word stays. */
+	change("HSP_TUNE (this board's signal)", HSP_TUNE, 0xc06c0307u, 0x30000400u);
 	/* use_io_for_ovc 0 */
 	change("LINK_PORT (OCD selects)", LINK_PORT, LINKPORT_HUB_PORT_SEL_OCD_U3 | LINKPORT_HUB_PORT_SEL_OCD_U2, 0);
 	if (!phy_quiet) {
