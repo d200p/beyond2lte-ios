@@ -3634,7 +3634,7 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
 	    kIOUserNotifyOptionCanDrop);
 }
 
-static uint64_t b2l_fb_logged;        /* selectors already logged (< 64) */
+static uint64_t b2l_fb_logged[2];        /* selectors already logged, a bit each */
 
 IOReturn
 IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
@@ -3830,15 +3830,20 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL && selector != kB2LFBFrameInfoDescriptor) {
 		bzero(args->structureOutput, args->structureOutputSize);
 	}
-	if (selector >= 64 || !(b2l_fb_logged & (1ULL << selector))) {
-		if (selector < 64) {
-			b2l_fb_logged |= 1ULL << selector;
-		}
+	/* Round 171: once each, the ones from 64 up too: a colour filter comes with every picture. With what was asked, for the ones that
+	 * are refused and nobody has read yet. */
+	if (selector < 128 && !(b2l_fb_logged[selector / 64] & (1ULL << selector % 64))) {
+		b2l_fb_logged[selector / 64] |= 1ULL << selector % 64;
 		char name[32];
+		uint32_t word = 0;
 		proc_selfname(name, sizeof(name));
-		IOLog("B2L FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
+		if (args->structureInput != NULL && args->structureInputSize >= sizeof(word)) {
+			memcpy(&word, args->structureInput, sizeof(word));
+		}
+		IOLog("B2L FB: %s sel %u in %u/%u out %u/%u -> 0x%x (0x%llx 0x%llx, 0x%x)\n", name, selector,
 		    args->scalarInputCount, args->structureInputSize,
-		    args->scalarOutputCount, args->structureOutputSize, ret);
+		    args->scalarOutputCount, args->structureOutputSize, ret, args->scalarInputCount > 0 ? args->scalarInput[0] : 0,
+		    args->scalarInputCount > 1 ? args->scalarInput[1] : 0, word);
 	}
 	return ret;
 }

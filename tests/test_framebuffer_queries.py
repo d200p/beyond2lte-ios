@@ -6,7 +6,7 @@ root=Path(__file__).resolve().parents[1]
 s=(root/'xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp').read_text()
 enums=s[s.index('enum {'):s.index('};',s.index('enum {'))+2]
 cases=s[s.index('\tcase kB2LFBFrameInfoDescriptor: {'):s.index('\tcase kB2LFBGetLayerDefaultSurface:',s.index('\tcase kB2LFBFrameInfoDescriptor: {'))]
-tail=s[s.index('    if(outCount &&'):s.index('\tif (selector >= 64')]
+tail=s[s.index('    if(outCount &&'):s.index('\t/* Round 171: once each, the ones from 64')]
 code=r'''#include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -24,11 +24,13 @@ struct Args {
 };
 ''' + enums + r'''
 #include "b2l_told.h"
+#include "b2l_colours.h"
 #define B2L_FB_NOTIFY_FRAME_INFO 3
 static size_t strlcpy_(char *to,const char *from,size_t n){size_t l=strlen(from);if(n){size_t c=l<n-1?l:n-1;memcpy(to,from,c);to[c]=0;}return l;}
 #define strlcpy strlcpy_
 static int locked;static void IOLockLock(int*){assert(!locked);locked=1;}static void IOLockUnlock(int*){assert(locked);locked=0;}
-static struct Display {bool tells;int lock,*fLock=&lock;unsigned listened;bool toldAsk(){assert(!locked);return tells;}void toldListen(){assert(locked);listened++;}} display,*fFB=&display;
+static struct Display {bool tells;int lock,*fLock=&lock;unsigned listened;bool toldAsk(){assert(!locked);return tells;}void toldListen(){assert(locked);listened++;}
+ int64_t given[9];int swaps,sets;IOReturn coloursSet(bool swap,const int64_t m[9]){memcpy(given,m,sizeof(given));swap?swaps++:sets++;return 0;}} display,*fFB=&display;
 static uint32_t fToldMask;
 static IOReturn call(unsigned selector,Args *args) {
  if (args == NULL) return kIOReturnBadArgument;
@@ -79,6 +81,13 @@ int main() {
  for(uint32_t v:{0U,0x3f000000U,0x7fc00000U,0x7f800000U}) {neutral=v;assert(call(84,&contrast)==kIOReturnUnsupported);}
  neutral=0x3f800000;contrast.structureInputSize=3;assert(call(84,&contrast)==kIOReturnBadArgument);
  contrast.structureInputSize=4;contrast.structureInputDescriptor=(void*)1;assert(call(84,&contrast)==kIOReturnBadArgument);
+ /* round 171: the two colour matrices, 72 bytes for the whole display and 136 with a picture */
+ int64_t m[9]={1,2,3,4,5,6,7,8,9};uint64_t where=9;Args colour{};colour.scalarInputCount=1;colour.scalarInput=&where;colour.structureInput=m;colour.structureInputSize=72;
+ assert(call(55,&colour)==0&&display.sets==1&&!memcmp(display.given,m,72));where=8;assert(call(55,&colour)==kIOReturnUnsupported&&display.sets==1);where=9;
+ colour.structureInputSize=71;assert(call(55,&colour)==kIOReturnBadArgument);colour.structureInputSize=72;colour.scalarInputCount=0;assert(call(55,&colour)==kIOReturnBadArgument);
+ uint8_t record[136]={0};memcpy(record+0x20,m,72);record[0x80]=2;Args with{};with.structureInput=record;with.structureInputSize=136;
+ assert(call(69,&with)==0&&display.swaps==1&&!memcmp(display.given,m,72));with.structureInputSize=135;assert(call(69,&with)==kIOReturnBadArgument);
+ with.structureInputSize=136;with.scalarInputCount=1;with.scalarInput=&where;assert(call(69,&with)==kIOReturnBadArgument&&display.swaps==1&&display.sets==1);
  Args select{};in=0;select.scalarInputCount=1;select.scalarInput=&in;
  assert(call(88,&select)==0);in=1;assert(call(88,&select)==kIOReturnUnsupported);
  in=0;select.scalarOutputCount=1;assert(call(88,&select)==kIOReturnBadArgument);
