@@ -65,6 +65,21 @@ iokit/conf/files: the chip's safety nets (iokit/Kernel/arm/B2LGuard.cpp).
  	add		x8, x8, x3
  	cmp		x8, x1
  	b.lo	2b
+--- a/osfmk/arm64/platform_tests.c
++++ b/osfmk/arm64/platform_tests.c
+@@ -1318,7 +1318,12 @@
+ 		}
+ 		// this fault address is used for PAN test
+ 		// disable PAN and rerun
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		/* S10 port, round 171: mask_saved_state_cpsr() goes with DTrace */
++		set_saved_state_cpsr(state, get_saved_state_cpsr(state) & ~PSR64_PAN);
++#else
+ 		mask_saved_state_cpsr(state, 0, PSR64_PAN);
++#endif
+ 
+ 		retval = true;
+ 	}
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -787,6 +787,39 @@
@@ -276,3 +291,36 @@ iokit/conf/files: the chip's safety nets (iokit/Kernel/arm/B2LGuard.cpp).
  #endif
  	/* Now that all cores have registered, compute bitmaps for different core types */
  	for (int pset_id = 0; pset_id < sched_num_psets; pset_id++) {
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4295,6 +4295,9 @@
+ 	}
+ }
+ 
++#endif /* CONFIG_DTRACE */
++/* S10 port, round 171: these two are asked for without DTrace too (kern_sysctl.c, task_ref.c) */
++#if CONFIG_DTRACE || defined(ARM64_BOARD_CONFIG_B2L)
+ vm_offset_t
+ thread_get_kernel_stack(thread_t thread)
+ {
+@@ -4319,6 +4322,8 @@
+ {
+ 	return (uint32_t)thread->block_hint;
+ }
++#endif
++#if CONFIG_DTRACE
+ 
+ #if CONFIG_KCOV
+ kcov_thread_data_t *
+--- a/osfmk/kern/zalloc_internal.h
++++ b/osfmk/kern/zalloc_internal.h
+@@ -85,7 +85,8 @@
+ 
+ #if KASAN
+ #define ZALLOC_ENABLE_LOGGING           0
+-#elif DEBUG || DEVELOPMENT
++#elif (DEBUG || DEVELOPMENT) && !defined(ARM64_BOARD_CONFIG_B2L)
++/* (S10 port, round 171: not without CONFIG_ZLEAKS, whose condition is the only one that gives a zone its log further down) */
+ #define ZALLOC_ENABLE_LOGGING           1
+ #else
+ #define ZALLOC_ENABLE_LOGGING           0
