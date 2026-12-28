@@ -45,6 +45,13 @@ def main():
             r = subprocess.run([shell], input=script.encode(), capture_output=True, check=True, cwd=work)
             return r.stdout.decode().splitlines()
 
+        def cached(name):               # round 171: never an assembler file, whose includes ccache does not look at
+            script = f"touched='{names}'\nset -- -w -MJ x.json -c {name} -o x.o\n{body}\nprintf '%s' \"$cache\"\n"
+            return subprocess.run([shell], input=script.encode(), capture_output=True, check=True, cwd=work).stdout.decode()
+
+        assert [cached(n) for n in ('osfmk/arm64/locore.s', 'a/x.S', 'a/sleh.c', 'a/x.cpp', 'a/bits.c')] == ['', '', 'ccache', 'ccache', 'ccache']
+        assert """printf 'exec $cache %s "$@"\\n' "$(xcrun""" in BUILD and 'exec ccache' not in BUILD
+
         def compiles(name):
             try:
                 r = subprocess.run(['cc', *given('-w', '-O2', '-c', (work / name).as_posix(), '-o', (work / 'x.o').as_posix())],

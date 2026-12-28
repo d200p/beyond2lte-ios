@@ -28,6 +28,9 @@ if [[ "${B2L_CCACHE:-0}" == 1 ]] && command -v ccache >/dev/null; then
   # Round 157: the kernel is compiled with -w. In build 151 that hid the one thing
   # clang had to say: a patch had put a "return" in a function declared noreturn.
   # In the files the patches touch it is an error now (tests/test_noreturn.py).
+  # Round 171: never an assembler file. ccache takes ".s" for one that needs no preprocessor and looks at its text alone, not at
+  # what it includes: locore.o came back out of the cache with DTrace in it, and with it the places of fields (assym.s) of the
+  # configuration before. This time a name was missing at the link; else the phone would have found out.
   touched=" $(sed -nE 's#^[+]{3} b/.*/([A-Za-z0-9_]*[.](c|cpp))$#\1#p' "$repo_root"/patches/*.patch | sort -u | tr '\n' ' ')"
   for tool in clang clang++; do
     # XNU asks for -MJ FILE (one compile_commands.json entry per object), which
@@ -38,8 +41,10 @@ if [[ "${B2L_CCACHE:-0}" == 1 ]] && command -v ccache >/dev/null; then
       echo "touched='$touched'"
       cat <<'WRAPPER'
 strict=
+cache=ccache
 for argument in "$@"; do
   case "$argument" in
+    *.s|*.S) cache= ;;
     *.c|*.cpp) case "$touched" in *" ${argument##*/} "*) strict=1 ;; esac ;;
   esac
 done
@@ -66,7 +71,7 @@ WRAPPER
       if [[ -n "${B2L_ANALYZE:-}" ]]; then
         printf 'python3 %s %s "$@" || true\n' "$repo_root/scripts/ci/analyze-one.py" "$(xcrun -sdk macosx -find "$tool")"
       fi
-      printf 'exec ccache %s "$@"\n' "$(xcrun -sdk macosx -find "$tool")"
+      printf 'exec $cache %s "$@"\n' "$(xcrun -sdk macosx -find "$tool")"
     } > "$wrap_dir/$tool"
     chmod +x "$wrap_dir/$tool"
   done
