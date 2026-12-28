@@ -37,6 +37,7 @@ pre = r'''
 #include "b2l_wifi_chanspec.h"
 #include "b2l_wifi_signal_pace.h"
 #include "b2l_wifi_doze.h"
+#include "b2l_wifi_beacons.h"
 #include "b2l_wifi_link_rest.h"
 #include "b2l_wifi_sleep.h"
 #include "b2l_wifi_air.h"
@@ -111,6 +112,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
         *(uint32_t *)value = 0; return 1;
     }
     if (!strcmp(name, "b2l_wifi_dark_ms")) return 0;   /* round 136: the default, 50 ms (the display is lit here) */
+    if (!strcmp(name, "b2l_wifi_skip")) { assert(size == 4); return 0; }     /* round 171: not given */
     if (!strcmp(name, "b2l_wifi_doze")) { assert(size == 4); return 0; }     /* round 148: not given */
     if (!strcmp(name, "b2l_wifi_light")) {      /* round 144: not given, or 0 (as before it) */
         if (!heavy144) return 0;
@@ -313,6 +315,8 @@ static unsigned j26_notx, j26_stuck, j26_burst, j26_lost1, j26_gone, j26_pm, j26
 static unsigned j23_nocmplt;    /* round 109: frames written into the buffers, no completion (boot 108) */
 /* round 110, mode 25: allmulti set, the group key renewed (1: message 1 sent, 2: message 2 checked), en0's ARP */
 static unsigned j23_allmulti, j23_rekey, j23_arp, roam_off_set;
+static uint32_t apart171, every171 = 1;
+static unsigned skips171, accounts171;
 static const uint8_t j23_gtk2[16] = { 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f };
 /* en0 as the stubs of bsd/net/b2l_net.c see it */
 static unsigned net_attached, net_up, net_inputs, net_dequeues, net_reports;
@@ -658,6 +662,21 @@ static void iovar15(uint32_t value) {
         uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
         assert(mode >= 23 && length == strlen(input) + 5 && v == 1 && !j23_link);
         roam_off_set++;
+    } else if (cmd == 263 && !strcmp(input, "assoc_listen")) {        /* round 171 */
+        uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
+        assert(mode >= 23 && length == strlen(input) + 5 && v == 10 && !j23_link);
+    } else if (cmd == 75 || cmd == 77) {             /* round 171: the network's beacons, asked before some are left out */
+        static uint32_t beacons171[2] = { 100, 1 };
+        assert(net_up && length == 4 && pm148 == 2 && !apart171);
+        data = &beacons171[cmd == 77]; resp = 4;
+    } else if (cmd == 263 && !strncmp(input, "bcn_li_", 7)) {
+        uint32_t v; const unsigned n = (unsigned)strlen(input) + 1; memcpy(&v, input + n, 4);
+        assert(net_up && length == n + 4 && chip164 == AWAKE164);
+        if (!strcmp(input + 7, "dtim")) { assert(v == (apart171 ? 0u : 3u) && (v ? pm148 == 2 && !lit148 : 1)); apart171 = v; skips171++; }
+        else { assert(v == !apart171); every171 = v; }
+    } else if (cmd == 262 && !strcmp(input, "pwrstats")) {
+        assert(net_up && length == 512 && lit148 && input[9] == 1 && !input[10] && input[11] == 6 && !input[12]);
+        accounts171++; status = -23;
     } else if (cmd == 263 && !strcmp(input, "allmulti")) {
         uint32_t v; memcpy(&v, input + strlen(input) + 1, 4);
         assert(mode >= 25 && v == 1 && j23_keys == 2 && !j23_allmulti++);
@@ -1144,7 +1163,7 @@ static void pass144(void) {
             quick144 = 62; lit148 = 1; mark144 = pass;
         }
         if (quick144 == 62 && pass == mark144 + 3) {
-            assert(!pm148 && pm148_n == 2);
+            assert(!pm148 && pm148_n == 2 && skips171 == 2 && !apart171 && every171 == 1);      /* (round 171: fewer beacons, and all again) */
             ev23(6, 0, 3, 0);
         }
     } else if (r144 == 8) {
@@ -1222,6 +1241,20 @@ unsigned b2l_net_waiting(void) {
 }
 /* round 136: the display, for the slower look at an idle link (lit but in round 144's case 3) */
 int b2l_fb_display_is_off(void) { return (r144 == 3 || r144 == 8) && !lit148; }
+/* round 171: asleep until the pin rises, or something of ours for the chip (tests/test_wake_pins.py runs the real one) */
+static unsigned waits171, looks171;
+_Bool b2l_wake_pin_wait(unsigned pin, uint32_t ms);
+_Bool b2l_wake_pin_wait(unsigned pin, uint32_t ms) {
+    assert(pin == 7 && nap164 && (ms == 50 || ms == 1000) && chip164 == ASLEEP164);
+    waits171++;
+    for (uint32_t past = 0; past < ms; past += 50) {
+        delay_for_interval(50, NSEC_PER_MSEC);
+        looks171++;
+        if (alive164[1] >> 7 & 1u) return 1;
+        if (!b2l_fb_display_is_off() || b2l_net_waiting() || bt164) return 0;
+    }
+    return 0;
+}
 uint32_t b2l_report_apart(uint32_t seconds) { return seconds; }
 int b2l_dark_drew_lately(void) { return 0; }
 uint32_t b2l_touched_ms_ago(void) { return 0; }         /* (round 171: somebody uses it; the rule itself: test_wifi_doze.py) */

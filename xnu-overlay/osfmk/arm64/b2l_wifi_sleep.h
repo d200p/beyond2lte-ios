@@ -35,6 +35,7 @@
 #define B2L_WS_QUIET_MS         500u            /* nothing for this phone, before it may sleep */
 #define B2L_WS_ANSWER_MS        500u            /* how long the chip's answer is waited for */
 #define B2L_WS_LOOK_MS          50u             /* how often the pin is looked at */
+#define B2L_WS_REST_MS          1000u           /* and when it tells by its interrupt: for what nobody calls about */
 #define B2L_WS_FIRST_MS         10000u          /* the longest sleep of the trial, and while the pin has not proved itself; */
 #define B2L_WS_MOST_MS          60000u          /* after that */
 #define B2L_WS_FAILS            3u

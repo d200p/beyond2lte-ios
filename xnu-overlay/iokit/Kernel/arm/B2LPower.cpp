@@ -46,6 +46,10 @@ static volatile uint8_t *b2l_power_pmu, *b2l_power_gpio;
 static volatile bool b2l_power_to_recovery;
 static uint32_t b2l_power_was[3];
 
+extern "C" void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);   /* bsd/dev/b2l_shub.c */
+extern "C" kern_return_t b2l_spi_attach(unsigned intid, int (*handler)(void *context, unsigned intid), void *context);
+#include "B2LWakePins.h"
+
 static uint32_t
 pmu_read(void *ctx __unused, uint32_t offset)
 {

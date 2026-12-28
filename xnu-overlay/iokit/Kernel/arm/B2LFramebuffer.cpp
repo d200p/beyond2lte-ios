@@ -46,6 +46,7 @@ extern "C" bool b2l_mali_chain_done(uint64_t seq, uint64_t milliseconds);
 extern "C" void b2l_mali_picture_due(uint64_t seq, bool due);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" kern_return_t b2l_spi_attach(unsigned intid, int (*handler)(void *context, unsigned intid), void *context);
+extern "C" void b2l_wake_pin_kick(unsigned pin);                /* B2LWakePins.h */
 extern "C" void b2l_try_end(const char *path);
 extern "C" bool b2l_try_done(const char *path);
 
@@ -1997,6 +1998,10 @@ AppleCLCD::applyBlank(void)
 		return;
 	}
 	fBlanked = off;
+	if (!off) {             /* round 171: whoever sleeps with the radio's chip and with the Bluetooth one looks again (B2LWakePins.h) */
+		b2l_wake_pin_kick(7);
+		b2l_wake_pin_kick(19);
+	}
 	fBusy = true;           /* no copy runs while the panel is rewritten */
 	IOLockUnlock(fLock);
 

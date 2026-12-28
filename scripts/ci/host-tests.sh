@@ -240,6 +240,9 @@ python3 tests/test_wifi_signal.py
 python3 tests/test_wifi_link_rest.py
 python3 tests/test_wifi_sleep.py
 python3 tests/test_wifi_doze.py
+python3 tests/test_wifi_beacons.py
+python3 tests/test_wake_pins.py
+python3 tests/test_wifi_open.py
 python3 tests/test_respawn.py
 python3 tests/test_pixel_shift.py
 bash tests/test-persistent-log.sh

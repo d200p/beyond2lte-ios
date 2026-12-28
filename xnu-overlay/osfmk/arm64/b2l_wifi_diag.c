@@ -84,6 +84,7 @@
 #include <arm64/b2l_wifi_chanspec.h>
 #include <arm64/b2l_wifi_signal_pace.h>
 #include <arm64/b2l_wifi_doze.h>
+#include <arm64/b2l_wifi_beacons.h>
 #include <arm64/b2l_wifi_link_rest.h>
 #include <arm64/b2l_wifi_sleep.h>
 #include "../../bsd/net/b2l_wifi_air.h"
@@ -188,6 +189,10 @@ extern uint32_t b2l_mfc_encoded_ms_ago(void);   /* bsd/dev/b2l_mfc_enc.c: a pict
 extern uint32_t b2l_report_apart(uint32_t seconds);     /* b2l_persistent_log.c: rarer in a long dark */
 static uint32_t wifi_doze_on = 2;
 static unsigned wifi_doze_losses, wifi_doze_said;
+/* Round 171: beacons left out in the dark (b2l_wifi_beacons.h). b2l_wifi_skip=0: every one that announces something is heard. */
+static uint32_t wifi_skip_on = 1;
+static uint8_t wifi_skipping, wifi_skip_off;            /* off: the chip refused, on this link */
+static unsigned wifi_account_said;                      /* how often it was asked how it rested; 100: it does not say */
 static unsigned wifi_deep_other;
 volatile uint32_t b2l_wifi_sleep_asked, b2l_wifi_sleep_answer;
 extern int b2l_bt_linked(void);         /* B2LBluetooth.cpp: how many Bluetooth links there are */
@@ -2050,11 +2055,21 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
         else if (wifi_lower(bi[19 + i]) != wifi_lower(wifi_join[12 + i])) break;
     }
     const unsigned band_ok = wifi_band_pref == 5 ? channel > 14 : wifi_band_pref == 2 ? channel <= 14 : 1;
-    if (nocase && (!s->target || (exact && !s->target_exact) ||
+    /* wl_bss_info_t: ie_offset at 116, ie_length at 120; the RSN element (48) */
+    const uint8_t *rsn = NULL;
+    if (nocase) {
+        const unsigned size = wifi_le32(bi + 4), ie_off = bi[116] | bi[117] << 8, ie_len = wifi_le32(bi + 120);
+        if (size >= 124 && ie_off >= 124 && ie_len <= size && ie_off <= size - ie_len)
+            for (unsigned p = ie_off; !rsn && p + 2 <= ie_off + ie_len && p + 2u + bi[p + 1] <= ie_off + ie_len; p += 2u + bi[p + 1])
+                if (bi[p] == 48 && bi[p + 1] + 2u <= sizeof(s->target_rsn)) rsn = bi + p;
+    }
+    /* Round 171: asked without a key, only a network that asks for none (the capability's privacy bit, at 16, is 0); asked with
+     * one, only one that has a use for it: a stranger's open network of the same name is not the one wanted. */
+    const unsigned private = (bi[16] & 0x10u) != 0;
+    const unsigned suits = wifi_join && (wifi_join[9] ? private || rsn : !private);
+    if (nocase && suits && (!s->target || (exact && !s->target_exact) ||
         (exact == s->target_exact && band_ok && !s->target_band_ok) ||
         (exact == s->target_exact && band_ok == s->target_band_ok && rssi > s->target_rssi))) {
-        /* wl_bss_info_t: ie_offset at 116, ie_length at 120; the RSN element (48) */
-        const unsigned size = wifi_le32(bi + 4), ie_off = bi[116] | bi[117] << 8, ie_len = wifi_le32(bi + 120);
         s->target = 1;
         s->target_exact = exact;
         s->target_band_ok = band_ok;
@@ -2065,15 +2080,9 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
         s->target_rssi = rssi;
         s->target_rsn_len = 0;
         memcpy(s->target_bssid, bi + 8, 6);
-        if (size >= 124 && ie_off >= 124 && ie_len <= size && ie_off <= size - ie_len) {
-            for (unsigned p = ie_off; p + 2 <= ie_off + ie_len && p + 2u + bi[p + 1] <= ie_off + ie_len;
-                 p += 2u + bi[p + 1]) {
-                if (bi[p] == 48 && bi[p + 1] + 2u <= sizeof(s->target_rsn)) {
-                    memcpy(s->target_rsn, bi + p, bi[p + 1] + 2u);
-                    s->target_rsn_len = bi[p + 1] + 2u;
-                    break;
-                }
-            }
+        if (rsn) {
+            memcpy(s->target_rsn, rsn, rsn[1] + 2u);
+            s->target_rsn_len = rsn[1] + 2u;
         }
     }
     if (wifi_sta_mode) {
@@ -2220,6 +2229,7 @@ struct wifi_join_state {
      * transmit count after it, 0: not sent) to be out before it goes into the firmware */
     uint8_t new_ptk[48], new_anonce[32], new_snonce[32];
     unsigned have_new, ptk_pending, ptk_after, pair_keys;
+    unsigned open;                      /* round 171: the network asks for no key: no handshake, whoever sends one */
 };
 /* wifi_joining (declared above): while set, completions read elsewhere reach it */
 static unsigned wifi_rx_ready;                  /* mode 22: the firmware took receive buffers */
@@ -2691,7 +2701,7 @@ wifi_join_handshake(struct wifi_region *regions, const uint32_t *info, struct wi
 {
     const uint8_t *f = j->eapol;
     const unsigned len = j->eapol_len;
-    if (len < 99 || f[1] != 3 || f[4] != 2) {
+    if (j->open || len < 99 || f[1] != 3 || f[4] != 2) {
         j->eapol_other++;
         return 0;
     }
@@ -3421,6 +3431,7 @@ wifi_rest_wait(void *ctx, unsigned us)
  * it is woken, and the filter that keeps the network's talk to everybody from waking it.
  */
 static struct b2l_ws wifi_ws;
+extern _Bool b2l_wake_pin_wait(unsigned pin, uint32_t ms);       /* iokit/Kernel/arm/B2LWakePins.h */
 static struct wifi_region wifi_alive = { 0x15850000, 0, 0x4000 };       /* its pin, WLAN_HOST_WAKE: gpa0-7 */
 static uint8_t wifi_filtered, wifi_filter_made, wifi_filter_ip[4], wifi_link_low;            /* the filter is on; the link's own deeper rest: 1 ready, 2 not to be had */
 static unsigned wifi_found[3];                          /* where the link was in the first of those sleeps: awake, L1, L1.2 */
@@ -3600,7 +3611,9 @@ wifi_nap(struct wifi_region *regions, const uint32_t *info, struct wifi_host_vie
         const unsigned began = wifi_ms(), most = b2l_ws_most(w);
         unsigned ms = 0;
         for (int looked = 0;;) {
-            delay_for_interval(B2L_WS_LOOK_MS, NSEC_PER_MSEC);
+            /* Round 171: until the pin rises, or somebody has something for the chip; not looked at 20 times a second (B2LWakePins.h).
+             * Its first two looks are as they were, for the link's state. */
+            (void)b2l_wake_pin_wait(7, !looked ? B2L_WS_LOOK_MS : B2L_WS_REST_MS);
             ms = wifi_ms() - began;
             if (!looked && ms >= 2 * B2L_WS_LOOK_MS) {
                 looked = 1;
@@ -3690,6 +3703,87 @@ wifi_doze_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
     return 0;
 }
 
+/* One value asked of the firmware. 0: *v has it, 1: refused or no answer, -1: a failed access. */
+static int
+wifi_ask(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last, unsigned *next,
+    unsigned cmd, const char *name, uint32_t *v)
+{
+    static const uint8_t zero[4];
+    const uint8_t *answer = NULL;
+    unsigned bytes = 0;
+    int status = 0, r = wifi_host_repost(regions, info, last, *next, 11);
+    if (r < 0) return -1;
+    *next += (unsigned)r;
+    r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, cmd, name, zero, 4, 4, WIFI_HOST_IOVAR_IN + 0x400u,
+        &answer, &bytes, &status);
+    if (r) return r;
+    if (status || bytes < 4 || !answer) return 1;
+    *v = wifi_le32(answer);
+    return 0;
+}
+
+/* Round 171: beacons left out from now on, or not any more (b2l_wifi_beacons.h). 0: go on, -1: a failed access. */
+static int
+wifi_skip_set(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
+    unsigned *next, int on)
+{
+    uint32_t beacon = 0, dtim = 0, apart = 0;
+    uint8_t value[4];
+    int status = 0, r = 0;
+    wifi_prompt = 1;
+    if (on) {
+        r = wifi_ask(regions, info, d2h_mb, last, next, 75, "WLC_GET_BCNPRD", &beacon);
+        if (!r) r = wifi_ask(regions, info, d2h_mb, last, next, 77, "WLC_GET_DTIMPRD", &dtim);
+        apart = r ? 0 : b2l_wifi_dtims_apart(beacon, dtim);
+    }
+    if (r >= 0 && (apart > 1 || !on)) {
+        wifi_put(value, apart, 4);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "bcn_li_dtim", value, 4, 0x400u, &status);
+        if (r >= 0 && ((!r && !status) || !on)) {
+            /* (every beacon, or only the ones that announce something) */
+            wifi_put(value, on ? 0 : 1, 4);
+            r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "bcn_li_bcn", value, 4, 0x400u, &status);
+        }
+    }
+    wifi_prompt = 0;
+    if (r < 0) return -1;
+    wifi_skipping = (uint8_t)on;
+    if (on && (r || status || apart < 2)) {
+        wifi_skip_off = 1;                              /* nothing gained, or not its word: not again on this link */
+        if (apart < 2) wifi_skipping = 0;               /* (nothing was told; else the way back says it again) */
+    }
+    static unsigned said;
+    if (said++ < 12)
+        wlog("mode 26: beacons every %u units, one in %u for everybody: the radio hears one in %u of those now: %s\n", beacon, dtim,
+            on ? apart : 1, r ? "no answer" : status ? "refused" : on && apart < 2 ? "nothing to leave out" : "taken");
+    return 0;
+}
+
+/* Round 171: how the chip itself says it rested, since it was started. 0: go on, -1: a failed access. */
+static int
+wifi_account(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last, unsigned *next)
+{
+    static const uint8_t query[4] = { 1, 0, 6, 0 };
+    struct b2l_wifi_rest_account a;
+    const uint8_t *answer = NULL;
+    unsigned bytes = 0;
+    int status = 0, r = wifi_host_repost(regions, info, last, *next, 11);
+    if (r < 0) return -1;
+    *next += (unsigned)r;
+    r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, 262, "pwrstats", query, 4, 512, WIFI_HOST_IOVAR_IN + 0x400u,
+        &answer, &bytes, &status);
+    if (r < 0) return -1;
+    if (r || status || !b2l_wifi_rest_read(answer, bytes, &a)) {
+        wifi_account_said = 100;
+        wlog("mode 26: the chip does not say how it rested (%s, %u bytes)\n", r ? "no answer" : status ? "refused" : "another shape", bytes);
+        return 0;
+    }
+    wlog("mode 26: the chip's own account: deep sleep %u times, %u s in all; its link in L1.2 %u s, in L1 %u s, awake %u s; put to sleep "
+        "by us %u s, up %u s\n", a.sleeps, a.asleep_ms / 1000, a.l12_ms / 1000, a.l1_ms / 1000, a.l0_ms / 1000, a.d3_ms / 1000,
+        a.active_ms / 1000);
+    return 0;
+}
+
 static int
 wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
     unsigned *next, struct wifi_join_state *j, const struct wifi_scan *s)
@@ -3731,6 +3825,7 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     unsigned dark_looks = 0, dark_group = j->rx_group;          /* round 144 */
     struct wifi_signal_state signal = { .off = !wifi_sta_mode || !wifi_signal_on, .failed = j->tx_bad, .heard = j->rx_cmplt };
     struct b2l_wifi_doze doze = { .off = !wifi_sta_mode || !wifi_doze_on };
+    wifi_skip_off = !wifi_skip_on;
     /* The frames of the last second, both ways, for a scan with the network joined (b2l_wifi_air.h). */
     const unsigned joined = real_start;
     unsigned second = real_start, second_at = j->rx_cmplt + j->tx_w, frames = 0;
@@ -3817,6 +3912,9 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
                 /* (round 164; with a car or headphones linked everything passes, as with the display on) */
                 const int sleeps = quiet == 1 && doze.on && b2l_wifi_sleep_asked && wifi_ws.answer < B2L_WS_REFUSED && !b2l_bt_linked();
                 if (sleeps != wifi_filtered && (r = wifi_filter_set(regions, info, d2h_mb, last, next, sleeps)) != 0) break;
+                const int skips = quiet == 1 && doze.on && !b2l_bt_linked();
+                if (skips != wifi_skipping && !(skips && wifi_skip_off) &&
+                    (r = wifi_skip_set(regions, info, d2h_mb, last, next, skips)) != 0) break;
             }
         }
         /* Round 144: every frame of the pass goes on the ring, then one write index and one doorbell for them all, as
@@ -3887,6 +3985,15 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
                     wifi_ws.times, wifi_ws.asleep_ms / 1000, wifi_ws.by[B2L_WS_BY_CHIP], wifi_ws.by[B2L_WS_BY_FRAMES],
                     wifi_ws.by[B2L_WS_BY_DISPLAY], wifi_ws.by[B2L_WS_BY_IOS], wifi_ws.by[B2L_WS_BY_CLOCK], wifi_ws.by[B2L_WS_BY_LINK],
                     wifi_found[2], wifi_found[1], wifi_found[0], wifi_ws.fails);
+            /* (after a night, and with the display on: a question would wake it) */
+            if (doze.ever && !dark && wifi_account_said < 12) {
+                static uint32_t rested;
+                if (doze.slept + wifi_ws.asleep_ms - rested >= 600000u) {
+                    rested = doze.slept + wifi_ws.asleep_ms;
+                    wifi_account_said++;
+                    if ((r = wifi_account(regions, info, d2h_mb, last, next)) != 0) break;
+                }
+            }
             dark_looks = 0;
             dark_group = j->rx_group;
             passes = longest = most = held_window = held_slot = 0;
@@ -3895,6 +4002,7 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
         }
     }
     if (wifi_filtered && r >= 0 && wifi_filter_set(regions, info, d2h_mb, last, next, 0)) r = -1;     /* the next network's DHCP is for everybody */
+    if (wifi_skipping && r >= 0 && wifi_skip_set(regions, info, d2h_mb, last, next, 0)) r = -1;
     if (asked && doze.on) {                             /* what comes next, a join or a scan, finds it awake */
         r = wifi_doze_set(regions, info, d2h_mb, last, next, &doze, 0);
     } else if (!asked && b2l_wifi_doze_blamed(&doze, wifi_ms())) {
@@ -4020,7 +4128,13 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         (s->target_chanspec & 0xc000u) == 0 ? "2.4" : "5/6", s->target_rssi, rsn ? "present" : "absent", group,
         ccmp ? "yes" : "no", psk ? "yes" : "no", psk256 ? "yes" : "no", sae ? "yes" : "no",
         (caps & 0x40u) ? "required" : (caps & 0x80u) ? "capable" : "off");
-    if (!rsn || !ccmp || !psk || (group != 4 && group != 2) || (caps & 0x40u)) {
+    j.open = wifi_join[9] == 0;
+    if (j.open && n != 0) {
+        wlog("mode 23: asked without a key, and the network has a security element: no join\n");
+        wifi_sta_error = WIFI_EOPNOTSUPP;
+        return 0;
+    }
+    if (!j.open && (!rsn || !ccmp || !psk || (group != 4 && group != 2) || (caps & 0x40u))) {
         wlog("mode 23: not a WPA2-PSK network with CCMP that lets a station go without PMF; no join\n");
         wifi_sta_error = WIFI_EOPNOTSUPP;
         return 0;
@@ -4046,19 +4160,19 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             }
             j.pmk[i] = (uint8_t)v;
         }
-    } else {
+    } else if (!j.open) {
         b2l_pbkdf2_sha1(pass, pl, ssid, sl, 4096, j.pmk, 32);
     }
     memset(pass, 0, sizeof(pass));
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-    wlog("mode 23: PMK %s in %llu ms\n", pl == 64 ? "given as 64 hex digits" :
+    wlog("mode 23: PMK %s in %llu ms\n", j.open ? "none, an open network," : pl == 64 ? "given as 64 hex digits" :
         "derived from the passphrase (PBKDF2-HMAC-SHA1, 4096 rounds)", ns / 1000000);
     /* Ours: version 1, the network's group cipher, CCMP, PSK, no capabilities. */
     static const uint8_t base[22] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2,
                                       0, 0 };
     memcpy(j.ie, base, sizeof(base));
     j.ie[7] = (uint8_t)group;
-    j.ie_len = sizeof(base);
+    j.ie_len = j.open ? 0 : sizeof(base);
     j.group = group;
     /* The firmware's security, as brcmfmac sets it for a host supplicant.
      * Round 116 (boot 115): "roam_off" 1. After 46 s the firmware moved by
@@ -4066,12 +4180,13 @@ wifi_host_join(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
      * reassociation); the new one's message 1 came from another address, was
      * not taken for ours, and the network let us go (reason 15). The firmware
      * no longer moves on its own: a lost link is joined again by iOS. */
-    static const struct { unsigned cmd; const char *name; } sets[6] = {
+    static const struct { unsigned cmd; const char *name; } sets[7] = {
         { 20, "WLC_SET_INFRA" }, { 22, "WLC_SET_AUTH" }, { 263, "wsec" }, { 263, "wpa_auth" }, { 263, "mfp" },
-        { 263, "roam_off" },
+        { 263, "roam_off" }, { 263, "assoc_listen" },   /* round 171: what is for us is to be kept for so many beacons */
     };
-    const uint32_t values[6] = { 1, 0, group == 2 ? 6u : 4u, 0x80u, 0, 1 };
-    for (unsigned i = 0; i < 6; i++) {
+    /* (an open network: no cipher, no key management, and no element of ours: an empty one takes the last join's away) */
+    const uint32_t values[7] = { 1, 0, j.open ? 0 : group == 2 ? 6u : 4u, j.open ? 0 : 0x80u, 0, 1, 10 };
+    for (unsigned i = 0; i < 7; i++) {
         uint8_t v[4];
         wifi_put(v, values[i], 4);
         r = wifi_join_set(regions, info, d2h_mb, last, next, sets[i].cmd, sets[i].name, v, 4, 0x400u, &status);
@@ -4136,7 +4251,8 @@ again:
             if (!j.flow_ok) break;
             j.flow_done = 2;
         }
-        if (wifi_brcmfmac && j.flow_ok && !j.eapol_len && (!wifi_hostcap || waited - msg2_at >= 600))
+        if (j.open && j.set_ssid == 1 && j.link == 1 && j.flow_ok && !j.deauth) break;  /* that is all there is to it */
+        if (wifi_brcmfmac && !j.open && j.flow_ok && !j.eapol_len && (!wifi_hostcap || waited - msg2_at >= 600))
             wifi_join_sniff(&j);                /* round 109: frames written without a completion */
         if (j.eapol_len && j.flow_ok) {
             r = wifi_join_handshake(regions, info, &j);
@@ -4169,8 +4285,9 @@ again:
      * MIC, is a wrong passphrase. Let go sooner than that, the network had stopped waiting for us (round 115).
      */
     const int refused = j.mic_bad || (j.msg1 && !j.msg3 && waited >= msg2_at + 500);
-    wifi_sta_error = j.msg4 && !j.deauth ? WIFI_EIO : refused ? WIFI_EAUTH : WIFI_ETIMEDOUT;
-    if (wifi_sta_mode && tries < 3 && !refused && !(j.msg4 && !j.deauth)) {
+    const int in = !j.deauth && (j.open ? j.set_ssid == 1 && j.link == 1 && j.flow_ok : j.msg4 != 0);
+    wifi_sta_error = in ? WIFI_EIO : refused ? WIFI_EAUTH : WIFI_ETIMEDOUT;
+    if (wifi_sta_mode && tries < 3 && !refused && !in) {
         wlog("mode 26: try %u of 3 did not come through (%s): once more, on every channel\n", tries, j.deauth ?
             "the network let us go" : j.set_ssid > 1 ? "the firmware did not find it" : "no answer");
         r = wifi_join_end(regions, info, d2h_mb, last, next, &j);
@@ -4194,10 +4311,11 @@ again:
         for (unsigned d = 0; d < sizeof(dumps) / sizeof(dumps[0]); d++)
             wifi_join_dump(regions, info, d2h_mb, last, next, dumps[d], s->target_ssid, s->target_ssid_len);
     }
-    if (j.msg4 && !j.deauth) {
+    if (in) {
         static const uint8_t none[6] = { 0 };
         int pairwise = 0, group_status = 0;
-        r = wifi_join_key(regions, info, d2h_mb, last, next, 0, j.ptk + 32, 16, 4, 2, NULL, j.aa, &pairwise);
+        if (!j.open)
+            r = wifi_join_key(regions, info, d2h_mb, last, next, 0, j.ptk + 32, 16, 4, 2, NULL, j.aa, &pairwise);
         if (r) goto out;
         if (j.gtk_len == 32) {                  /* TKIP: the two MIC keys change places for a station */
             uint8_t t[8];
@@ -4211,7 +4329,8 @@ again:
                 0, j.gtk_rsc, none, &group_status);
             if (r) goto out;
         }
-        wlog("mode 23: pairwise key (CCMP) set: status %d; group key (id %u, %u bytes) %s: status %d\n", pairwise,
+        if (j.open) wlog("mode 23: an open network: no key to set\n");
+        else wlog("mode 23: pairwise key (CCMP) set: status %d; group key (id %u, %u bytes) %s: status %d\n", pairwise,
             j.gtk_id, j.gtk_len, j.gtk_len ? "set" : "not given", group_status);
         j.keyed = pairwise == 0;
         if (j.keyed && wifi_service_mode) {
@@ -4599,7 +4718,7 @@ wifi_sta_radio(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             memset(pass, 0, sizeof(pass));
             const uint8_t *file = wifi_join;
             wifi_join = wifi_sta_record;
-            wlog("mode 26: join %u asked by iOS (%s%s) at %u ms\n", joins, pass_len == 64 ? "a key" : "a passphrase",
+            wlog("mode 26: join %u asked by iOS (%s%s) at %u ms\n", joins, pass_len == 0 ? "an open network" : pass_len == 64 ? "a key" : "a passphrase",
                 (flags & 2u) ? "; the station side's own, the standing network" : "", wifi_ms());
             struct wifi_scan s;
             memset(&s, 0, sizeof(s));
@@ -5942,6 +6061,7 @@ b2l_wifi_diag_start(void)
     if (!PE_parse_boot_argn("b2l_wifi_slow", &wifi_slow, sizeof(wifi_slow)) || wifi_slow != 1) wifi_slow = 0;
     if (PE_parse_boot_argn("b2l_wifi_dark_ms", &wifi_dark_ms, sizeof(wifi_dark_ms)) && wifi_dark_ms > 200) wifi_dark_ms = 200;
     if (!PE_parse_boot_argn("b2l_wifi_signal", &wifi_signal_on, sizeof(wifi_signal_on)) || wifi_signal_on != 0) wifi_signal_on = 1;
+    if (!PE_parse_boot_argn("b2l_wifi_skip", &wifi_skip_on, sizeof(wifi_skip_on))) wifi_skip_on = 1;
     if (!PE_parse_boot_argn("b2l_wifi_doze", &wifi_doze_on, sizeof(wifi_doze_on)) || wifi_doze_on > 2) wifi_doze_on = 2;
     if (!PE_parse_boot_argn("b2l_wifi_light", &wifi_light, sizeof(wifi_light)) || wifi_light != 0) wifi_light = 1;
     if (!PE_parse_boot_argn("b2l_wifi_diag", &mode, sizeof(mode)) || mode < 1 || mode > 26) {

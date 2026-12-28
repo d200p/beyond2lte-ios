@@ -68,6 +68,7 @@ void b2l_net_link(int up);
 void b2l_net_input(const uint8_t *frame, unsigned length);
 unsigned b2l_net_dequeue(uint8_t *frame, unsigned room);
 unsigned b2l_net_waiting(void);
+extern void b2l_wake_pin_kick(unsigned pin);                    /* iokit/Kernel/arm/B2LWakePins.h */
 void b2l_net_report(void);
 
 #define B2L_NET_FRAME_MAX       (ETHER_HDR_LEN + ETHERMTU)      /* 1514: no VLAN tag, no jumbo frame */
@@ -263,6 +264,7 @@ b2l_net_output(ifnet_t ifp, mbuf_t packet)
 		b2l_net_trace_say();
 	}
 	if (queued) {
+		b2l_wake_pin_kick(7);           /* round 171: the radio's chip may be asleep, and its thread with it */
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
 	} else {
 		ifnet_stat_increment_out(ifp, 0, 0, 1);

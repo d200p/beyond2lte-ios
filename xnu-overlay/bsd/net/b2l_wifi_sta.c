@@ -63,6 +63,7 @@ void b2l_net_quality(int quality);
 
 enum { STA_NONE, STA_SCAN, STA_JOIN, STA_LEAVE };
 #define STA_PASSIVE     1u
+extern void b2l_wake_pin_kick(unsigned pin);    /* iokit/Kernel/arm/B2LWakePins.h */
 #define STA_OURS        2u      /* a join: the standing network asked for again by this file (round 134) */
 #define HEARD_MOST      48u
 
@@ -183,6 +184,7 @@ ask(int kind, const uint8_t *ssid, unsigned ssid_len, const uint8_t *pass, unsig
 	box_seq++;
 	sta_pending = 1;
 	thread_wakeup((event_t)&box.kind);
+	b2l_wake_pin_kick(7);                   /* round 171: the radio's thread may sleep with its chip */
 	while (!box.done) {
 		if (lck_mtx_sleep_deadline(&b2l_sta_lock, LCK_SLEEP_DEFAULT, (event_t)&box.done, THREAD_UNINT, deadline) ==
 		    THREAD_TIMED_OUT && !box.done) {
@@ -373,10 +375,9 @@ op_join(const struct hakios_sta_join *what)
 		return EINVAL;
 	}
 	if (what->security == HAKIOS_STA_OPEN) {
-		printf("B2L WIFI STA: a join of an open network asked: not built yet\n");
-		return EOPNOTSUPP;
-	}
-	if (what->passphrase_length >= 8 && what->passphrase_length <= 63) {
+		/* Round 171: a network of a hotel's, a station's or a bar's: no key at all, which is what the radio goes by. */
+		bzero(pass, sizeof(pass));
+	} else if (what->passphrase_length >= 8 && what->passphrase_length <= 63) {
 		memcpy(pass, what->passphrase, what->passphrase_length);
 		pass_len = what->passphrase_length;
 	} else {

@@ -75,6 +75,8 @@ static void lck_mtx_unlock(lck_mtx_t *m) {
 }
 static void clock_interval_to_deadline(uint32_t i, unsigned long long s, uint64_t *d) { *d = i * s; }
 static void thread_wakeup(event_t e) { (void)e; wakeups++; }
+void b2l_wake_pin_kick(unsigned pin);
+void b2l_wake_pin_kick(unsigned pin) { assert(pin == 7); }     /* round 171: tests/test_wake_pins.py */
 static wait_result_t lck_mtx_sleep(lck_mtx_t *m, int a, event_t e, int i);
 static wait_result_t lck_mtx_sleep_deadline(lck_mtx_t *m, int a, event_t e, int i, uint64_t d);
 static uint64_t now_ns;
@@ -169,6 +171,11 @@ static void radio_join_key_refused(void) {
         assert(r_pass[2 * i] == (uint8_t)two[0] && r_pass[2 * i + 1] == (uint8_t)two[1]);
     }
     b2l_wifi_sta_done(EAUTH);
+}
+static void radio_join_open(void) {
+    static const uint8_t none[64];
+    assert(take() == 2 && r_ssid_len == 7 && r_pass_len == 0 && !memcmp(r_pass, none, 64));
+    b2l_wifi_sta_done(ETIMEDOUT);
 }
 static void radio_join_after_end(void) {        /* the end of the old link comes first, then the join is taken */
     b2l_wifi_sta_left(ECONNRESET);
@@ -503,10 +510,13 @@ int main(void) {
     state(&s);
     assert(s.phase == HAKIOS_STA_IDLE && s.last_error == EAUTH);
 
-    /* an open network, a name too long: not asked of the radio */
-    radio_do = radio_never;
+    /* round 171: an open network is asked of the radio without a key, whatever else the request holds */
+    radio_do = radio_join_open;
     j.security = HAKIOS_STA_OPEN;
-    assert(attached->join(&j) == EOPNOTSUPP);
+    assert(attached->join(&j) == ETIMEDOUT && radio_runs == 5 && box_wiped());
+    radio_runs = 4;
+    /* a name too long: not asked of the radio */
+    radio_do = radio_never;
     j.security = HAKIOS_STA_WPA2_PSK; j.ssid_length = 33;
     assert(attached->join(&j) == EINVAL && radio_runs == 4);
     radio_do = NULL;

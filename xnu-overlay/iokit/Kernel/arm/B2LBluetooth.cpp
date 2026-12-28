@@ -137,6 +137,10 @@ b2l_bt_fetch(void)
 #define BT_GPG2             0x0C0u
 #define BT_GPM8             0x100u
 #define BT_HOSTWAKE_PIN     3u
+#define BT_HOST_WAKE        19u             /* gpa2-3: up while the chip has something for us (B2LWakePins.h) */
+#define BT_REST_WAIT_MS     250u            /* round 171: at rest, until that pin rises; its FIFO is looked at this often all the same */
+extern "C" bool b2l_wake_pin_wait(unsigned pin, uint32_t ms);
+extern "C" void b2l_wake_pin_kick(unsigned pin);
 #define BT_REST_POLL_MS     30u             /* round 164: the UART while the chip rests; RTS holds what is more than its FIFO */
 #define PIN_CON 0x00u
 #define PIN_DAT 0x04u
@@ -581,6 +585,7 @@ bt_ctl_send(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
 	}
 	bt_unit = unit;
 	IOLockUnlock(bt_lock);
+	b2l_wake_pin_kick(BT_HOST_WAKE);        /* S10 port, round 171: its thread may sleep with the chip */
 	mbuf_freem(m);   /* ours in every case (kern_control.h) */
 	return e;
 }
@@ -920,12 +925,14 @@ B2LBluetooth::h4Serve(void)
 	uint8_t ours[16];
 	uint32_t restSaid = 0;
 	b2l_bt_rest_begin(&bt_rest, (uint32_t)bt_now_ms());
+	unsigned waited = 1;    /* S10 port, round 171: ms of the last pause; and the pin was up at its end */
+	bool raised = false;
 	for (;;) {
 		if (session != bt_session) {
 			session = bt_session;
 			cmds = 0;
 		}
-		const unsigned pause = !bt_rest.wake ? BT_REST_POLL_MS : quiet >= 250 ? 8 : 1;
+		const unsigned pause = waited;
 		if ((passes += pause) >= 30000) {
 			passes = 0;
 			if (b2l_bt_traffic_moved(&traffic, &said) && sums < 120) {
@@ -1118,7 +1125,18 @@ B2LBluetooth::h4Serve(void)
 			}
 		}
 		IOLockUnlock(bt_lock);
-		IOSleep(!bt_rest.wake ? BT_REST_POLL_MS : quiet >= 250 ? 8 : 1);
+		/* Round 171: at rest until the chip raises its pin, iOS has a command, or the display is on again. (Up with nothing to
+		 * read: the pin says something else than was thought, or it stays up; then as before.) */
+		waited = quiet >= 250 ? 8 : 1;
+		if (bt_rest.wake || (raised && quiet != 0)) {
+			raised = false;
+			waited = bt_rest.wake ? waited : BT_REST_POLL_MS;
+			IOSleep(waited);
+		} else {
+			const uint64_t began = bt_now_ms();
+			raised = b2l_wake_pin_wait(BT_HOST_WAKE, BT_REST_WAIT_MS);
+			waited = (unsigned)(bt_now_ms() - began);
+		}
 	}
 }
 
