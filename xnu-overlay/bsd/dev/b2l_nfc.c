@@ -107,6 +107,7 @@ static uint8_t l22_was;
 static uint32_t clkout_was, own_was[4];
 static bool powered, clocked;
 static int nap_event;
+static uint32_t address = B2L_NFC_ADDRESS;
 
 static inline uint32_t
 rd(vm_offset_t base, uint32_t off)
@@ -191,6 +192,15 @@ bus_open(void)
 	return true;
 }
 
+static void
+bus_close(void)
+{
+	for (unsigned i = 4; clocked && i > 0; i--) {
+		wr(cmu, own[i - 1][0], own_was[i - 1]);
+	}
+	clocked = false;
+}
+
 /* its own line of the PMIC, its clock, its bus; off: everything as it was found */
 static bool
 power(__unused void *ctx, bool on)
@@ -200,10 +210,7 @@ power(__unused void *ctx, bool on)
 	if (!on) {
 		if (powered) {
 			wr(pmu, CLKOUT1, clkout_was);
-			for (unsigned i = 4; clocked && i > 0; i--) {
-				wr(cmu, own[i - 1][0], own_was[i - 1]);
-			}
-			clocked = false;
+			bus_close();
 			(void)b2l_pmic_rw(PMIC_TYPE, L22CTRL, 1, &l22_was);
 			powered = false;
 		}
@@ -234,7 +241,7 @@ message(const uint8_t *out, uint8_t *in, unsigned n)
 	unsigned at = 0;
 
 	wr(bus, INT_STATUS, rd(bus, INT_STATUS));
-	wr(bus, ADDRESS, 7u << 24 | B2L_NFC_ADDRESS << 10);
+	wr(bus, ADDRESS, 7u << 24 | address << 10);
 	wr(bus, CTL, CTL_MASTER | (in != NULL ? CTL_IN : CTL_OUT));
 	wr(bus, AUTO, what);
 	wr(bus, AUTO, what | 1u << 31);
@@ -285,13 +292,56 @@ look(void)
 	}
 }
 
+/*
+ * Round 171: the heart rate sensor (MAX86915) hangs on the same two wires and the same supply, which is on for the wires' sake. Nobody
+ * asks it anything here. Samsung's kernel starts it afresh and shuts it down before anything else: register 9, bit 6, then bit 7. Its
+ * name (0xff: 0x2b) is asked first. Each start, for whoever lost the supply forgot.
+ */
+#define HEART_ADDRESS           0x57u
+#define HEART_NAME              0x2bu
+static void
+heart_rest(void)
+{
+	static const uint8_t who = 0xff, mode = 0x09, afresh[2] = { 0x09, 0x40 }, rest[2] = { 0x09, 0x80 };
+	uint8_t name = 0, was = 0, now = 0;
+	const char *said = "its bus could not be had";
+	uint8_t supply = 0;
+
+	if (b2l_pmic_rw(PMIC_TYPE, L22CTRL, 0, &supply) != 0 || (supply & L22_ON) != L22_ON || L22_MV(supply) != 1800) {
+		return;         /* it has no supply, or not its own */
+	}
+	address = HEART_ADDRESS;
+	if (bus_open()) {
+		said = "no answer";
+		if (message(&who, NULL, 1) && message(NULL, &name, 1)) {
+			said = "not the chip this is for";
+			if (name == HEART_NAME && message(&mode, NULL, 1) && message(NULL, &was, 1)) {
+				(void)message(afresh, NULL, 2);
+				nap(NULL, 2);
+				said = message(rest, NULL, 2) && message(&mode, NULL, 1) && message(NULL, &now, 1) && (now & 0x80) != 0 ?
+				    "shut down" : "it did not take it";
+			}
+		}
+	}
+	bus_close();
+	address = B2L_NFC_ADDRESS;
+	b2l_diag_record("B2L IDLE: the heart rate sensor (%02x, its mode %02x): %s\n", name, was, said);
+}
+
+static bool look_owed;
+
 static void
 nfc_thread(__unused void *arg, __unused wait_result_t wait)
 {
 	nap(NULL, AFTER_MS);
-	if (b2l_try_begin(MARK_PATH)) {
+	if (look_owed && b2l_try_begin(MARK_PATH)) {
 		look();
 		b2l_try_end(MARK_PATH);
+	}
+	uint32_t how = 2;
+	PE_parse_boot_argn("b2l_idle_chips", &how, sizeof(how));
+	if (how >= 2) {
+		heart_rest();
 	}
 	thread_terminate(current_thread());
 	/* NOTREACHED */
@@ -321,9 +371,7 @@ b2l_nfc_init(void)
 		(void)b2l_pmic_rw(PMIC_TYPE, L22CTRL, 1, &supply);
 	}
 	/* asked once by each build: b2l_try_done reads the disk, there by now (as everything b2l_hakios_dev.h makes) */
-	if (on != 2 && b2l_try_done(MARK_PATH)) {
-		return;
-	}
+	look_owed = on == 2 || !b2l_try_done(MARK_PATH);
 	pmu = ml_io_map(PMU_PA, 0x1000);
 	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
 	cmu = ml_io_map(CMU_PERIC1_PA, 0x4000);

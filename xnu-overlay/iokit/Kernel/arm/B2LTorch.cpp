@@ -51,6 +51,8 @@
 extern "C" bool b2l_battery_temperature_centi(int *centi);
 extern "C" int b2l_torch_set(uint32_t permille);
 extern "C" void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);     /* bsd/dev/b2l_shub.c */
+#include "b2l_idle_chips.h"
+extern "C" int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v);
 extern "C" int b2l_s2mpb02_read(uint8_t reg, uint8_t *value);
 extern "C" int b2l_s2mpb02_write(uint8_t reg, uint8_t value);
 #define B2L_TORCH_LOCK_MS 200           /* the bus's: a message takes under one; no wait without an end, a restart may have stopped its holder */
@@ -82,6 +84,7 @@ class B2LTorch : public IOService {
 	bool put(uint8_t reg, uint8_t value);
 	bool clocksOn();
 	bool look();
+	void restIdleChips();
 	void pin(volatile uint8_t *bank, unsigned number, bool high);
 	static void pins(volatile uint8_t *bank, unsigned off, uint32_t mask, uint32_t value) { b2l_pins_rmw((volatile uint32_t *)(bank + off), mask, value); }
 	void dark();
@@ -326,8 +329,56 @@ B2LTorch::look()
 	    now.ctrl2, now.cur1, now.time1, all ? "" : " (not all read)");
 	busUp = all;
 	__asm__ volatile("dmb ish" ::: "memory");
-	if (all) gB2LPowerChip = this;
+	if (all) {
+		gB2LPowerChip = this;
+		restIdleChips();
+	}
 	return all;
+}
+
+/* Round 171 (b2l_idle_chips.h): each looked at, told of, and put to rest if it is not. b2l_idle_chips=1: only looked at. */
+void
+B2LTorch::restIdleChips()
+{
+	uint32_t how = 2;
+	PE_parse_boot_argn("b2l_idle_chips", &how, sizeof(how));
+	if (how == 0) return;
+	for (unsigned i = 0; i < B2L_IDLE_PINS; i++) {
+		const struct b2l_idle_pin *const p = &b2l_idle_pins[i];
+		volatile uint8_t *const bank = (p->block ? gpio1 : gpio0) + p->bank;
+		const uint32_t con = rd(bank, 0), level = rd(bank, 4), pull = rd(bank, 8);
+		const bool rests = b2l_idle_pin_rests(p, con, level, pull);
+		if (!rests && how >= 2) {
+			if (p->out) pin(bank, p->pin, false);
+			else pins(bank, 0, 0xFu << (4 * p->pin), 0);
+			pins(bank, 8, 0xFu << (4 * p->pin), 1u << (4 * p->pin));
+		}
+		b2l_diag_record("B2L IDLE: %s: its switch was CON %x, level %u, pull %x%s\n", p->what, con >> (4 * p->pin) & 0xF, level >> p->pin & 1,
+		    pull >> (4 * p->pin) & 0xF, rests ? ": at rest" : how < 2 ? "" : ": off now");
+	}
+	uint8_t v = 0, back = 0;
+	if (get(B2L_IDLE_GRIP_REG, &v)) {
+		bool done = true;
+		if ((v & B2L_IDLE_GRIP_ON) && how >= 2) {
+			const uint8_t off = (uint8_t)(v & ~B2L_IDLE_GRIP_ON);
+			done = b2l_idle_grip_may(B2L_IDLE_GRIP_REG, off) && lockBus();
+			if (done) {
+				done = store(B2L_IDLE_GRIP_REG, off, &back);
+				IOLockUnlock(busLock);
+			}
+		}
+		b2l_diag_record("B2L IDLE: the grip sensor's supply (LDO17) was %x: %s\n", v, !(v & B2L_IDLE_GRIP_ON) ? "off already" :
+		    how < 2 ? "on" : done ? "off now" : "it did not take");
+	}
+	if (b2l_pmic_rw(1, B2L_IDLE_CARD_REG, 0, &v) == 0) {
+		bool done = true;
+		if ((v & B2L_IDLE_CARD_ON) && how >= 2) {
+			back = (uint8_t)(v & ~B2L_IDLE_CARD_ON);
+			done = b2l_pmic_rw(1, B2L_IDLE_CARD_REG, 1, &back) == 0;
+		}
+		b2l_diag_record("B2L IDLE: the secure element's supply (LDO28M) was %x: %s\n", v, !(v & B2L_IDLE_CARD_ON) ? "off already" :
+		    how < 2 ? "on" : done ? "off now" : "it did not take");
+	}
 }
 
 /* A pin: an output at the level given (DAT first, then CON). */

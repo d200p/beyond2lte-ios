@@ -9,7 +9,8 @@
  * in the device tree, BUCK1 at 1.3 V). Nobody did that under iOS: after a start from nothing the chip has its own first
  * setting (seen on BUCK2: half on, at 0.8 V), and the wide camera, whose cores hang on the other small chip's 1.0 to 1.1 V
  * outputs, did not answer, while it did when the recovery's Linux had run before (boots 152 and 151). So those two may be
- * switched on as Samsung has them, never off. LDO17, always on as well, is the grip sensor's and is not touched.
+ * switched on as Samsung has them, never off. LDO17, always on there as well, is the
+ * grip sensor's: no camera's, and off since round 171 (b2l_idle_chips.h).
  *
  * Plain C: tests/test_camera_model.py checks it against the camera driver's own table.
  */

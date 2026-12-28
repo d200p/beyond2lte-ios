@@ -24,7 +24,7 @@ typedef uintptr_t vm_offset_t; typedef size_t vm_size_t; typedef void *thread_t;
 extern const char *scene;
 #define SCENE(s) (strcmp(scene, s) == 0)
 static int arg_nfc = -1;
-static bool PE_parse_boot_argn(const char *n, void *v, unsigned s) { assert(strcmp(n, "b2l_nfc") == 0 && s == 4); if (arg_nfc < 0) return false; *(int *)v = arg_nfc; return true; }
+static bool PE_parse_boot_argn(const char *n, void *v, unsigned s) { if (strcmp(n, "b2l_idle_chips") == 0) return false; assert(strcmp(n, "b2l_nfc") == 0 && s == 4); if (arg_nfc < 0) return false; *(int *)v = arg_nfc; return true; }
 static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t size) { (void)size; return pa; }
 static char log_[8][256]; static unsigned lines;
 static void keep(const char *f, va_list a) { assert(lines < 8); const int n = vsnprintf(log_[lines], 256, f, a); assert(n > 0 && n < 256 && log_[lines++][n - 1] == '\n'); }
@@ -119,9 +119,21 @@ static uint32_t rd(vm_offset_t b, uint32_t off)
 	}
 	return 0;
 }
+/* round 171: the heart rate sensor on the same wires, with a supply of its own switch's making; it forgets where it is read from never */
+static uint8_t heart_mode = 0x03, heart_at, heart_out; static unsigned heart_asked, heart_resets;
 static void run(void)
 {
 	const unsigned n = aut & 0xffff; const bool in = aut >> 16 & 1;
+	if (addr_ == (7u << 24 | 0x57u << 10)) {
+		assert((aut >> 17 & 1) == 1 && n > 0 && gpp5[2] == 0 && (gpp5[0] & 0xff) == 0x22 && !on_);
+		if (!l22_on() || SCENE("no heart")) { status_ |= 1u << 10; txn = 0; return; }
+		if (in) { assert(n == 1); heart_out = heart_at == 0xff ? (SCENE("other heart") ? 0x15 : 0x2b) : heart_at == 9 ? heart_mode : 0; rxp = &heart_out; rxn = 1; return; }
+		if (txn < n) return;
+		heart_asked++; heart_at = txq[0];
+		if (n == 2) { assert(txq[0] == 9 && !SCENE("other heart")); if (txq[1] == 0x40) { heart_mode = 0; heart_resets++; } else { assert(txq[1] == 0x80 && heart_resets == 1); heart_mode = 0x80; } }
+		txn = 0; status_ |= 1u << 7;
+		return;
+	}
 	assert((aut >> 17 & 1) == 1 && addr_ == (7u << 24 | 0x27u << 10) && n > 0 && (conf >> 31) == 1 && gpp5[2] == 0 && (gpp5[0] & 0xff) == 0x22);
 	const bool there = on_ && l22_on() && !SCENE("absent") && us - on_at >= 10000;
 	if (!there || (!in && SCENE("sleeps first") && sleeps++ == 0)) { status_ |= 1u << 10; txn = 0; return; }
@@ -184,16 +196,21 @@ int main(int n, char **v)
 	assert(l22 == (SCENE("wrong volts") ? 0x20 : SCENE("no pmic") || SCENE("not asked for") ? 0x2c : 0xec));
 	if (SCENE("not asked for")) { assert(thread_ == NULL && begun_pins == 0 && lines == 0); goto end; }
 	assert(!on_ && gpp6[0] == 0x1122 && gpp6[1] == 1u << 2 && logged("switched off (its pins were gpp6 CON"));      /* held off, whatever comes next */
-	if (SCENE("done")) { assert(thread_ == NULL && orders == 0); goto end; }
 	assert(thread_ != NULL);
 	thread_(NULL, 0);
+	/* the heart sensor, at each start: shut down; one that is not it is asked its name and no more; without the supply nobody is asked */
+	if (SCENE("no pmic") || SCENE("wrong volts")) assert(!heart_asked && heart_mode == 3);
+	else if (SCENE("other heart")) assert(heart_asked == 1 && heart_mode == 3 && logged("not the chip this is for"));
+	else if (SCENE("no heart")) assert(heart_mode == 3 && logged("(00, its mode 00): no answer"));
+	else assert(heart_mode == 0x80 && heart_resets == 1 && logged("the heart rate sensor (2b, its mode 03): shut down"));
 	/* off again, and all as it was found, however it went */
 	assert(!on_ && gpp6[0] == 0x1122 && gpp6[1] == 1u << 2 && l22 == l22_first && clkout == 0x0d01);
 	for (unsigned a = 0x2070; a <= 0x3050; a++) if (a == 0x2070 || a == 0x20c8 || a == 0x20cc || a == 0x3050) assert(cmu_[a / 4] == cmu_was[a / 4]);
+	if (SCENE("done")) { assert(orders == 0 && mark_ == 'D'); goto end; }
 	if (SCENE("fell twice")) { assert(orders == 0 && us > 90000000); goto end; }
 	assert(mark_ == 'D' && us > 90000000);
-	if (SCENE("nci2") || SCENE("sleeps first") || SCENE("done, again") || SCENE("left on")) {
-		assert(orders == 2 && logged("NCI 2.0, maker 75, its program 820a1106, features 01067e1a, 5 interfaces") && logged("3 messages") && (resets > 1) == SCENE("sleeps first"));
+	if (SCENE("nci2") || SCENE("no heart") || SCENE("other heart") || SCENE("sleeps first") || SCENE("done, again") || SCENE("left on")) {
+		assert(orders == 2 && logged("NCI 2.0, maker 75, its program 820a1106, features 01067e1a, 5 interfaces") && logged("3 messages") && (resets > (SCENE("no heart") ? 3 : 2)) == SCENE("sleeps first"));
 	} else if (SCENE("nci1")) assert(orders == 2 && logged("NCI 1.1, maker 75, its program 71041305, features 00020e02, 3 interfaces") && logged("2 messages"));
 	else if (SCENE("notice first")) assert(orders == 2 && logged("NCI 1.0") && logged("3 messages"));
 	else if (SCENE("silent")) assert(orders == 1 && logged("CORE_RESET taken, never answered, CORE_INIT taken, never answered") && !logged("NCI "));
@@ -201,7 +218,7 @@ int main(int n, char **v)
 	else if (SCENE("refuses")) assert(orders == 1 && logged("CORE_RESET refused, CORE_INIT refused (status 3)"));
 	else if (SCENE("init refused")) assert(orders == 2 && logged("CORE_RESET answered, CORE_INIT refused (status 6)") && logged("NCI 2.0"));
 	else if (SCENE("nonsense")) assert(orders == 1 && logged("not NCI"));
-	else if (SCENE("absent")) assert(orders == 0 && resets == 3 && logged("CORE_RESET nobody at its address"));
+	else if (SCENE("absent")) assert(orders == 0 && resets == 4 && logged("CORE_RESET nobody at its address"));
 	else if (SCENE("no pmic")) assert(orders == 0 && resets == 0 && logged("not reached"));
 	else if (SCENE("wrong volts")) assert(orders == 0 && logged("1500 mV, not 1800") && logged("not reached"));
 	else assert(!"scene");
@@ -211,9 +228,9 @@ end:
 }
 '''
 SCENES = ('nci2', 'nci1', 'sleeps first', 'notice first', 'silent', 'half', 'refuses', 'init refused', 'nonsense', 'absent', 'no pmic', 'wrong volts',
-          'not asked for', 'done', 'done, again', 'fell twice', 'left on')
+          'not asked for', 'done', 'done, again', 'fell twice', 'left on', 'no heart', 'other heart')
 mali = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LMali.cpp').read_text()
-MAY = (ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_touch_power.h').read_text() + ''.join(re.findall(r'^#define B2L_PMIC_L(?:18|22)\w+ .*\n', mali, re.M)) + mali[mali.index('static bool\nb2l_pmic_may_write('):mali.index('extern "C" int\nb2l_pmic_rw(')]
+MAY = (ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_touch_power.h').read_text() + (ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_idle_chips.h').read_text() + ''.join(re.findall(r'^#define B2L_PMIC_L(?:18|22)\w+ .*\n', mali, re.M)) + mali[mali.index('static bool\nb2l_pmic_may_write('):mali.index('extern "C" int\nb2l_pmic_rw(')]
 driver, header = (DEV / 'b2l_nfc.c').read_text(), (DEV / 'b2l_nfc.h').read_text()
 
 def once(text, a, b):
@@ -249,7 +266,9 @@ BROKEN = (
     ('no second try', 'h', '		if (!w->send(w->ctx, order, n)) {\n			return B2L_NFC_NOT_SENT;\n		}\n', '		return B2L_NFC_NOT_SENT;\n', 'sleeps first'),
     ('no patience', 'h', '#define B2L_NFC_BOOT_MS         20u', '#define B2L_NFC_BOOT_MS         1u', 'nci2'),
     ('the supply is not looked at', 'c', 'if (L22_MV(l22_was) != 1800)', 'if (false)', 'wrong volts'),
-    ('asked at every start', 'c', 'if (on != 2 && b2l_try_done(MARK_PATH))', 'if (false)', 'done'),
+    ('asked at every start', 'c', 'look_owed = on == 2 || !b2l_try_done(MARK_PATH);', 'look_owed = true;', 'done'),
+    ('the heart sensor told whoever it is', 'c', 'if (name == HEART_NAME && ', 'if (', 'other heart'),
+    ('its clocks left on after the heart sensor', 'c', '	bus_close();\n	address = B2L_NFC_ADDRESS;', '	address = B2L_NFC_ADDRESS;', 'done'),
     ('the first notice taken for the answer', 'h', 'if ((d[0] & 0xe0) == 0x40) {', 'if (true) {', 'notice first'),
 )
 with tempfile.TemporaryDirectory(prefix='b2l-nfc-') as tmp:

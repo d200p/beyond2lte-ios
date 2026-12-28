@@ -242,6 +242,7 @@ python3 tests/test_wifi_sleep.py
 python3 tests/test_wifi_doze.py
 python3 tests/test_wifi_beacons.py
 python3 tests/test_wake_pins.py
+python3 tests/test_idle_chips.py
 python3 tests/test_wifi_open.py
 python3 tests/test_respawn.py
 python3 tests/test_pixel_shift.py

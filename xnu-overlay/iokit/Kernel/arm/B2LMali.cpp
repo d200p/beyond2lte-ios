@@ -123,6 +123,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #define B2L_ACPM_CHANNEL_PMIC  2               /* DT s2mps19mfd acpm-ipc-channel */
 #define B2L_PMIC_TYPE_RTC      2               /* s2mps19_core.c I2C_ADDR_RTC */
 #define B2L_PMIC_TYPE_PM       1               /* the supplies' registers */
+#include "b2l_idle_chips.h"
 #define B2L_PMIC_L18CTRL       0x57            /* LDO18M: enable [7:6], 0.7 V + 12.5 mV a step [5:0] */
 #define B2L_PMIC_L18_1V2       40
 #define B2L_PMIC_L22CTRL       0x5b            /* LDO22M: enable [7:6], 0.7 V + 25 mV a step [5:0] */
@@ -4591,14 +4592,14 @@ b2l_pmic_droop(bool set, uint8_t *was)
  * (func 1). The only ones that may be written are LDO18M's, "vdd_codec_1p2", the audio codec's core, never above the
  * 1.2 V the device tree gives it, and (round 151, bsd/dev/b2l_nfc.c) LDO22M's, "VDD_NFC_1P8", at 1.8 V exactly, on or
  * off, and (round 164, b2l_touch_power.h) the touch chip's two, each at the voltage it is made for, on or off: a wrong number here must
- * not reach another supply. 0: done; -1: refused, no answer, or
+ * not reach another supply. (Round 171: and LDO28M's, the secure element's, off only: b2l_idle_chips.h.) 0: done; -1: refused, no answer, or
  * the channel is somebody else's for longer than a call can take.
  */
 static bool
 b2l_pmic_may_write(uint32_t reg, uint8_t v)
 {
 	return (reg == B2L_PMIC_L18CTRL && (v & 0x3f) <= B2L_PMIC_L18_1V2) || (reg == B2L_PMIC_L22CTRL && (v & 0x3f) == B2L_PMIC_L22_1V8) ||
-	       b2l_tp_may_write(reg, v);
+	       b2l_tp_may_write(reg, v) || b2l_idle_card_may(reg, v);
 }
 extern "C" int
 b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
