@@ -46,6 +46,8 @@ extern "C" bool b2l_modem_state(uint32_t state[3]);                             
 #define B2L_SENSORS_EVERY_MS    5000
 #define B2L_SENSORS_DARK_MS     20000
 #define B2L_SENSORS_STRETCH_MS  1800000
+#define B2L_SENSORS_EVERY_AFTER_MS      2400000 /* 40 min of dark: every rest of the night is in force */
+#define B2L_SENSORS_ROUND_MS    45000           /* two rounds of the main chip's meter and a little */
 #define B2L_SENSORS_AFTER_MS    10000           /* the ACPM's channels are opened by then */
 #define B2L_SENSORS_MAIN_MS     20000           /* the main chip's meter, which needs some 16 s for a round */
 
@@ -143,7 +145,9 @@ class B2LSensors : public IOService {
 	struct b2l_heat heat;
 	struct b2l_gpu_numbers gpuBefore, gpuStretch;
 	uint64_t readAt[B2L_METER_CHIPS];       /* ms; 0: not read yet, and no time to give a reading to */
-	uint64_t stretchAt, startedAt;
+	uint64_t stretchAt, startedAt, darkSince;
+	bool everyDone;
+	bool everySupply();
 	unsigned heatSaid, lines, meterLost, ticks;
 	int heatMode;
 	bool meters, stretchDark;
@@ -419,11 +423,57 @@ B2LSensors::stretch(uint64_t now, bool dark)
 	stretchDark = dark;
 }
 
+/*
+ * Round 171: every supply of the two power chips, once, in a dark that has lasted (b2l_power_meter.h). Counts are said, as the
+ * chips give them: what one is worth in milliwatts differs from supply to supply, and a meter that measures nothing does not say
+ * nought. The display coming on ends it; the next long dark begins again. The temperatures are looked at all the while.
+ */
+bool
+B2LSensors::everySupply()
+{
+	static uint16_t counts[B2L_METER_CHIPS][B2L_METER_EVERY + B2L_METER_RAILS];
+	bool good = true;
+
+	for (unsigned at = 0; good && at < B2L_METER_EVERY; at += b2l_meter_chips[B2L_METER_MAIN].rails) {
+		const unsigned from[B2L_METER_CHIPS] = { at, at / b2l_meter_chips[B2L_METER_MAIN].rails * b2l_meter_chips[B2L_METER_SUB].rails };
+		for (unsigned c = 0; c < B2L_METER_CHIPS && good; c++) {
+			good = b2l_meter_number(c, from[c]) == 0 || b2l_meter_start_at(c, (int)from[c], b2l_pmic_meter, NULL);
+		}
+		for (unsigned s = 0; s < B2L_SENSORS_ROUND_MS / 1000 && good; s++) {
+			IOSleep(1000);
+			good = b2l_fb_display_is_off() != 0;
+			if (heatMode != 0 && s % 20 == 19) {
+				temperatures(true);
+			}
+		}
+		for (unsigned c = 0; c < B2L_METER_CHIPS && good; c++) {
+			good = b2l_meter_number(c, from[c]) == 0 ||
+			    b2l_meter_counts(c, b2l_meter_chips[c].rails, b2l_pmic_meter, wait, NULL, &counts[c][from[c]]);
+		}
+	}
+	/* theirs again; what was drawn meanwhile is not known */
+	meters = b2l_meter_start(B2L_METER_MAIN, b2l_pmic_meter, NULL) && b2l_meter_start(B2L_METER_SUB, b2l_pmic_meter, NULL);
+	startedAt = nowMS();
+	readAt[0] = readAt[1] = 0;
+	for (unsigned c = 0; c < B2L_METER_CHIPS && good; c++) {
+		char text[200];
+		size_t n = 0;
+		for (unsigned i = 0; b2l_meter_number(c, i) != 0; i++) {
+			n += (size_t)scnprintf(text + n, sizeof(text) - n, " %x:%u", b2l_meter_number(c, i), counts[c][i]);
+			if (n > sizeof(text) - 24 || b2l_meter_number(c, i + 1) == 0) {
+				b2l_diag_record("B2L RAILS: the %s chip in the dark, supply:counts%s\n", c == B2L_METER_MAIN ? "main" : "second", text);
+				n = 0;
+			}
+		}
+	}
+	return good;
+}
+
 void
 B2LSensors::run()
 {
 	IOSleep(B2L_SENSORS_AFTER_MS);
-	stretchAt = nowMS();
+	stretchAt = darkSince = nowMS();
 	stretchDark = b2l_fb_display_is_off() != 0;
 	if (meters) {
 		meters = b2l_meter_start(B2L_METER_MAIN, b2l_pmic_meter, NULL) && b2l_meter_start(B2L_METER_SUB, b2l_pmic_meter, NULL);
@@ -445,6 +495,12 @@ B2LSensors::run()
 		measure(now, dark, ends);
 		if (ends) {
 			stretch(now, dark);
+		}
+		if (!dark) {
+			darkSince = now;
+		} else if (meters && !everyDone && now - darkSince >= B2L_SENSORS_EVERY_AFTER_MS) {
+			everyDone = everySupply();
+			darkSince = nowMS();
 		}
 		ticks++;
 		IOSleep(dark ? B2L_SENSORS_DARK_MS : B2L_SENSORS_EVERY_MS);

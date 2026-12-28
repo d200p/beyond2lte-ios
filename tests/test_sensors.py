@@ -68,6 +68,18 @@ int main(void)
 		/* the door: these four and no other, on either chip */
 		for (unsigned r = 0; r < 256; r++) { NEED(b2l_meter_may_write((uint8_t)c, (uint8_t)r) == (r >= (c ? 0x49 : 0xbf) && r <= (c ? 0x4c : 0xc2))); }
 	}
+	/* round 171: every supply once, as Samsung's meters number them: the bucks from 1, the linear ones from 0x41 and from 0x11 */
+	for (unsigned c = 0; c < 2; c++) {
+		const unsigned bucks = c ? 3 : 12, all = c ? 15 : 41, rails = b2l_meter_chips[c].rails; uint16_t counts[8]; unsigned seen = 0;
+		for (unsigned i = 0; i < 80; i++) { NEED(b2l_meter_number(c, i) == (i < bucks ? i + 1 : i < all ? (c ? 0x11 : 0x41) + i - bucks : 0)); }
+		NEED(all <= B2L_METER_EVERY && b2l_meter_number(c, all - 1) == (c ? 0x1c : 0x5d));
+		for (unsigned at = 0; at < all; at += rails) {
+			memset(chip, 0xff, sizeof(chip)); NEED(b2l_meter_start_at(c, (int)at, reg, 0) && foreign == 0 && (chip[c].c[2] & 0x80));
+			for (unsigned i = 0; i < 8; i++) { NEED(chip[c].chosen[i] == (i < rails && at + i < all ? b2l_meter_number(c, at + i) : 0xff)); seen += i < rails && at + i < all; chip[c].now[i] = (uint16_t)(1000 * at + 300 * i); }
+			NEED(b2l_meter_counts(c, rails, reg, wait_, 0, counts)); for (unsigned i = 0; i < rails; i++) { NEED(counts[i] == (uint16_t)(1000 * at + 300 * i)); }
+		}
+		NEED(seen == all && b2l_meter_start(c, reg, 0)); for (unsigned i = 0; i < rails; i++) { NEED(chip[c].chosen[i] == b2l_meter_chips[c].rail[i].number); }
+	}
 	NEED(!b2l_meter_may_write(2, 0xc0) && !b2l_meter_may_write(255, 0x49));
 	NEED(b2l_meter_microwatts(&b2l_meter_chips[1], 0, 180) == 35156 && b2l_meter_microwatts(&b2l_meter_chips[0], 2, 7083) == 691699);     /* the recovery's readings */
 	NEED(b2l_meter_microwatts(&b2l_meter_chips[0], 1, 0xffff) == 12799804);
@@ -132,6 +144,10 @@ assert "enum { B2L_TMU_BIG, B2L_TMU_MID, B2L_TMU_LITTLE, B2L_TMU_G3D, B2L_TMU_IS
 assert "{ B2L_THERM_BATTERY, B2L_THERM_CHARGER, B2L_THERM_USB }" in battery
 # the PMICs' door lets nothing else through, and says which chip
 assert "!b2l_meter_may_write(speedy, reg)" in mali and "(uint32_t)(speedy & 0xf) << 12" in mali
+# round 171: every supply once a boot, in a dark that lasted, by the thread that reads the meters; theirs again whatever ends it
+every = driver[driver.index("B2LSensors::everySupply()"):driver.index("\nB2LSensors::run()")]
+assert every.index("good = b2l_fb_display_is_off() != 0;") < every.index("meters = b2l_meter_start(B2L_METER_MAIN") < every.index("readAt[0] = readAt[1] = 0;") < every.index("B2L RAILS")
+assert "return" not in every[:every.index("return good;")] and driver.count("everySupply();") == 2 and "!everyDone && now - darkSince >= B2L_SENSORS_EVERY_AFTER_MS" in driver
 assert "python3 tests/test_sensors.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()
 hub = (HERE / "B2LReports.cpp").read_text(encoding="utf-8")
 assert "count > HUB_INTERESTS || size < 8 + (size_t)count * sizeof(hubInterest)" in hub and "Apple Public Source License 2.0" in hub
@@ -142,6 +158,8 @@ BROKEN = [
     ("b2l_power_meter.h", "2 * i + h", "i + h"),
     ("b2l_power_meter.h", "reg <= b2l_meter_chips[speedy].data", "reg <= b2l_meter_chips[speedy].data + 1"),
     ("b2l_power_meter.h", "{ 1, 0x49, 0x4a, 0x4b, 0x4c, 0x10, 0x06, 3, {", "{ 0, 0x49, 0x4a, 0x4b, 0x4c, 0x10, 0x06, 3, {"),
+    ("b2l_power_meter.h", "? 0x41 : 0x11", "? 0x40 : 0x11"),
+    ("b2l_power_meter.h", "		if (own == 0) {\n			break;\n		}\n", ""),
     ("b2l_heat.h", "h->chip_over >= B2L_HEAT_CHIP_READINGS ? over : 0", "over"),
     ("b2l_heat.h", "++h->calm >= B2L_HEAT_CALM_READINGS", "true"),
     ("b2l_heat.h", "battery_centi > b2l_heat_battery[i] - B2L_HEAT_BATTERY_LESS", "battery_centi > b2l_heat_battery[i]"),

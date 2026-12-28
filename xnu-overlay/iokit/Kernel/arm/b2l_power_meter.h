@@ -67,9 +67,23 @@ b2l_meter_microwatts(const struct b2l_meter_chip *c, unsigned rail, uint16_t cou
 	return (uint32_t)((uint64_t)counts * c->rail[rail].unit * 1000u / 256u);
 }
 
-/* Set going, off first, as the stock driver does. */
+/*
+ * Round 171: the supplies nobody ever measured. The meters follow the ones of the table above, eleven of fifty-six; a night
+ * drew 340 mW of the battery and those eleven told of 60. Once in a long dark (B2LSensors.cpp) they go round all of them, eight
+ * and three at a time. This is the number of a chip's `i'th supply as its meter counts, 0 when there are no more.
+ */
+#define B2L_METER_EVERY         41u     /* the main chip's: 12 bucks and 29 linear ones; the second has 3 and 12 */
+static inline uint8_t
+b2l_meter_number(unsigned chip, unsigned i)
+{
+	const unsigned bucks = chip == B2L_METER_MAIN ? 12 : 3, linear = chip == B2L_METER_MAIN ? 29 : 12;
+
+	return (uint8_t)(i < bucks ? i + 1 : i < bucks + linear ? (chip == B2L_METER_MAIN ? 0x41 : 0x11) + i - bucks : 0);
+}
+
+/* Set going, off first, as the stock driver does: on the table's supplies, or (`from' not negative) on the chip's own from there on. */
 static inline bool
-b2l_meter_start(unsigned chip, b2l_meter_reg reg, void *ctx)
+b2l_meter_start_at(unsigned chip, int from, b2l_meter_reg reg, void *ctx)
 {
 	const struct b2l_meter_chip *const c = &b2l_meter_chips[chip];
 
@@ -79,17 +93,27 @@ b2l_meter_start(unsigned chip, b2l_meter_reg reg, void *ctx)
 		return false;
 	}
 	for (unsigned i = 0; i < c->rails; i++) {
+		const uint8_t own = from < 0 ? c->rail[i].number : b2l_meter_number(chip, (unsigned)from + i);
+		if (own == 0) {
+			break;
+		}
 		if (reg(ctx, c->speedy, c->ctrl3, (uint8_t)(c->select_at + i), B2L_METER_POINTER, 0) != 0 ||
-		    reg(ctx, c->speedy, c->data, c->rail[i].number, 0xff, 0) != 0) {
+		    reg(ctx, c->speedy, c->data, own, 0xff, 0) != 0) {
 			return false;
 		}
 	}
 	return reg(ctx, c->speedy, c->ctrl3, B2L_METER_ENABLE, B2L_METER_ENABLE, 0) == 0;
 }
 
-/* The means of the first `rails` supplies in microwatts. False, and nothing to be believed, when a register did not answer. */
 static inline bool
-b2l_meter_read(unsigned chip, unsigned rails, b2l_meter_reg reg, b2l_meter_wait wait, void *ctx, uint32_t *microwatts)
+b2l_meter_start(unsigned chip, b2l_meter_reg reg, void *ctx)
+{
+	return b2l_meter_start_at(chip, -1, reg, ctx);
+}
+
+/* The means of the first `rails` supplies as the chip counts them. False, and nothing to be believed: a register did not answer. */
+static inline bool
+b2l_meter_counts(unsigned chip, unsigned rails, b2l_meter_reg reg, b2l_meter_wait wait, void *ctx, uint16_t *counts)
 {
 	const struct b2l_meter_chip *const c = &b2l_meter_chips[chip];
 
@@ -105,7 +129,22 @@ b2l_meter_read(unsigned chip, unsigned rails, b2l_meter_reg reg, b2l_meter_wait 
 				return false;
 			}
 		}
-		microwatts[i] = b2l_meter_microwatts(c, i, (uint16_t)(half[1] << 8 | half[0]));
+		counts[i] = (uint16_t)(half[1] << 8 | half[0]);
+	}
+	return true;
+}
+
+/* The same in microwatts, of the table's supplies. */
+static inline bool
+b2l_meter_read(unsigned chip, unsigned rails, b2l_meter_reg reg, b2l_meter_wait wait, void *ctx, uint32_t *microwatts)
+{
+	uint16_t counts[B2L_METER_RAILS];
+
+	if (!b2l_meter_counts(chip, rails, reg, wait, ctx, counts)) {
+		return false;
+	}
+	for (unsigned i = 0; i < rails && i < b2l_meter_chips[chip].rails; i++) {
+		microwatts[i] = b2l_meter_microwatts(&b2l_meter_chips[chip], i, counts[i]);
 	}
 	return true;
 }
