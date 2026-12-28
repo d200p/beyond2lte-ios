@@ -46,6 +46,22 @@ adds separately allocated low-bank and first-upper-bank conventional spans.
 The primary bootstrap arena remains 4024MiB; it is no longer the total RAM
 ceiling. All fixed runtime-DT reservations and live secure-world holes remain
 excluded, and each advertised range must be an actual EFI LoaderData allocation.
-The range whitelist ceiling is about7045MiB; active firmware allocations and
+The range whitelist ceiling was about7045MiB until round171 (7658 since, see below); active firmware allocations and
 alignment reduce the device result. The 0087 BOOT has been written and verified;
 actual owned-range/page counts still need a recovered boot log or device screen.
+
+## Round 171: 613 MiB more
+
+Stock's own kernel, read whole, does not keep two of the "fixed reservations" from its programs:
+
+- `camera`, `0x99000000..0xB4800000`, 440 MiB, is marked `ion,recyclable`: the page cache fills it whenever stock's camera is closed. In
+  recovery `/proc/meminfo` says `RbinTotal: 450560 kB`, counted in `MemTotal`.
+- `sec_rdx_bootdev`, `0x880000000..0x88AD00000`, 173 MiB, carries `no-ship`: the kernel skips it, and `/proc/iomem` shows the bank from its
+  first byte as System RAM.
+
+This port's camera takes its memory from the kernel and never touches the first. Both go to iOS now. Everything else stays reserved: the
+secure camera heaps (the secure world may lock them), the modem's 239 MiB (idle while nothing starts the modem), the crash-dump pages the
+bootloader reads. The way back is the two rows of `b2l_ram_ranges.h` (both copies) and `GIVEN` in `prepare-boot-firmware.py` and
+`fdt-memory-evidence.py`. On the phone: `B2L RAM: owned=` has to say about 7590 MiB (6976 before).
+
+Two stale lines above: the first upper bank has been iOS's since build 0087, not "entirely reserved".

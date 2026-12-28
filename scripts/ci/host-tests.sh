@@ -111,6 +111,7 @@ python3 tests/test_platform_uuid.py
 python3 tests/test_battery_model.py
 python3 tests/test_blocks_off.py
 python3 tests/test_gpu_power.py
+python3 tests/test_guard.py
 python3 tests/test_touch_power.py
 python3 tests/test_touch_tap.py
 python3 tests/test_two_taps.py

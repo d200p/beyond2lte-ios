@@ -59,3 +59,14 @@ resident fails, and the program gets EFAULT for a buffer that is good. `read()` 
 Patch 0095: when that copy fails and one side is a program's, it is made again by way of 512 bytes of the stack, where the fault
 is served with preemption on; only a buffer that is not there at all is refused still. `B2L COPY: ...` says how often, and the
 attributes of the page, which is not known yet. `tests/test_copy_window.py` runs the function itself over a model of memory.
+
+## Round 171: what is no longer compiled at all
+
+`validation_disables` skips a check; its test, and its call, were still there. Reading XNU's source for every condition on DEVELOPMENT
+(`two-kernels.md`) gave the list of what an iPhone's kernel does not contain. Taken out of `config/MASTER.arm64.b2l`: DTrace, lock statistics,
+the zone leak finder, the alternate debugger, the scheduler's hygiene checks, the rejection of system calls, the I/O trace, the memory
+micro stackshots, the reference debugging of processes, the limits a developer sets on a process's resources, and the runtime of the
+overflow checks. The checks themselves come from the compiler's flags (`makedefs/MakeInc.def`), so patch 0110 changes that line too: in
+build 159 their handler was called from 8277 places.
+
+What stays of DEVELOPMENT: the boot arguments, sysctls and the panic's text, which this port needs.

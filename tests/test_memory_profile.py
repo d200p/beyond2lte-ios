@@ -17,10 +17,31 @@ class Tests(unittest.TestCase):
         self.assertEqual(result,prep.xnu_memory_profile(result))
         self.assertNotIn(OLD,result)
         self.assertIn('"B2L DT el2_earlymem", 0x9FD800000ULL, 0x2800000ULL',result)
-        self.assertIn('"B2L DT sec_rdx_bootdev", 0x880000000ULL, 0xAD00000ULL',result)
+        # Stock gives these two to its programs: nothing may reserve them, whichever board's evidence is read.
+        for device in prep.DEVICES:
+            result=prep.xnu_memory_profile(original,device)
+            self.assertNotIn('sec_rdx',result);self.assertNotIn('"B2L DT camera"',result)
+            self.assertIn('"B2L DT camera_contig", 0x98200000ULL, 0xE00000ULL',result)
+            self.assertIn('"B2L DT secure_camera", 0x96000000ULL, 0x2200000ULL',result)
+            rows=[(int(a,16),int(b,16)) for a,b in re.findall(r'(0x[0-9A-F]+)ULL, (0x[0-9A-F]+)ULL, AddMem, MEM_RES',result)]
+            given=[(0x99000000,0xBAB00000),(0x880000000,0x9FD800000)]
+            self.assertFalse([r for r in rows for a,z in given if r[0]<z and a<r[0]+r[1]])
         self.assertIn('"Samsung U-H EL2"',result)
         self.assertIn('"B2L absent DDR", 0xBAB00000ULL',result)
         with self.assertRaises(ValueError):prep.xnu_memory_profile('unknown profile')
+    def test_a_given_reservation_that_moved_stops_the_build(self):
+        original='  // DDR Regions\n'+OLD+'\n'
+        for name in list(prep.GIVEN):
+            kept=prep.GIVEN[name]
+            try:
+                prep.GIVEN[name]=(kept[0],kept[1]+0x1000)
+                with self.assertRaises(ValueError):prep.xnu_memory_profile(original)
+            finally:prep.GIVEN[name]=kept
+    def test_the_whitelist_is_613_mib_larger(self):
+        header=(ROOT/'common/memory/b2l_ram_ranges.h').read_text()
+        rows=[(int(a,16),int(b,16)) for a,b in re.findall(r'\{(0x[0-9a-f]+)ULL,(0x[0-9a-f]+)ULL\}',header)]
+        self.assertEqual(round(sum(s for _,s in rows)/2**20),7658)
+        self.assertTrue(all(a+s<=b for (a,s),(b,_) in zip(rows,rows[1:])))
     def test_real_external_source_if_supplied(self):
         source=os.environ.get('B2L_EXTERNAL_MEMORY_MAP')
         if not source:self.skipTest('optional external source audit')

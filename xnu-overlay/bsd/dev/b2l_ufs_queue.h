@@ -21,6 +21,11 @@
  * At every start the queue first reads what the old path has just read (queue_check). Anything else than the same
  * bytes, and the old path stays in use.
  *
+ * Round 171, from reading Samsung's kernel whole. A command the device sends back ("busy", "my list is full", "something has
+ * changed", "aborted") is given again, B2L_UFS_AGAIN times at most: until here it was an error of the disk's for whoever had
+ * asked. A command has ten seconds, a flush twenty. A read is marked as urgent for the device, a flush goes to the head of
+ * its list. The errors of the link's own layers, which cure themselves, are counted and said.
+ *
  * b2l_ufs_queue=0 on the boot line: none of this, the old path in b2l_ufs_transport.c, one command and one flush at a
  * time. The start of the driver and a panic use that path in any case: polled, before the queue or with it shut.
  *
@@ -36,6 +41,9 @@
 #define B2L_UFS_NAP_ALONE_US    100u    /* and without the interrupt */
 #define B2L_UFS_MISSES          8u      /* ends in a row that no interrupt announced: it is not trusted any more */
 #define B2L_UFS_FLUSH_MS        500u
+#define B2L_UFS_AGAIN           5u
+#define B2L_UFS_AGAIN_SAID      20u     /* lines a start may write about them */
+#define B2L_UFS_LINK_ERRORS     0x38u   /* five registers, one per layer; reading empties them */
 #define B2L_UFS_CHECKS          4u
 #define B2L_UFS_IRQ_BITS        (1u | B2L_UFS_FATAL)    /* a transfer request completed; what stops the controller */
 
@@ -52,6 +60,8 @@ static struct {
 	uint64_t nap, nap_alone;        /* in ticks */
 	thread_call_t later;
 	struct { uint64_t at; uint32_t bytes; uint8_t op; } slot[B2L_UFS_SLOTS];
+	uint32_t again;                 /* commands given again */
+	uint32_t link[5], link_seen;    /* the last error of each layer, and how often one was found */
 	uint64_t perf[B2L_UFS_PERF_COUNT];
 } queue;
 
@@ -349,29 +359,31 @@ queue_give_back(int i, int ended)
 	lck_mtx_unlock(&b2l_ufs_mutex);
 }
 
+/* The descriptors of one command; the controller sees them after queue_ring. */
 static int
-queue_submit(int i, const uint8_t cdb[16], uint32_t bytes, const void *in)
+queue_prepare(int i, const uint8_t cdb[16], uint32_t bytes, int write)
 {
 	struct b2l_ufs_utrd *tr = queue_utrd((unsigned)i);
 	struct b2l_ufs_ucd *ucd = queue_ucd((unsigned)i);
 	const uint64_t offset = (uint64_t)i * B2L_UFS_SLOT_BYTES;
 	const int error = b2l_ufs_build_command(tr, ucd, host.dma_pa + B2L_UFS_UCD_OFFSET + (uint64_t)i * B2L_UFS_UCD_STRIDE,
 	    host.dma_pa + B2L_UFS_DATA_OFFSET + offset, (uint8_t)host.geometry.lun, (uint8_t)(i * B2L_UFS_SLOT_STRIDE),
-	    cdb, bytes, in != NULL);
+	    cdb, bytes, write);
 
 	if (error) {
 		return error;
 	}
-	if (in) {
-		memcpy(queue_data((unsigned)i), in, bytes);
-		CleanPoC_DcacheRegion((vm_offset_t)queue_data((unsigned)i), bytes);
-	}
-	/* (a slot's data is only ever written by the line above, and cleaned: a read has nothing to clean) */
 	CleanPoC_DcacheRegion((vm_offset_t)ucd, sizeof(*ucd));
 	CleanPoC_DcacheRegion((vm_offset_t)tr, sizeof(*tr));
 	__builtin_arm_dsb(0xf);
+	return B2L_UFS_OK;
+}
+
+static void
+queue_ring(int i, uint8_t op, uint32_t bytes)
+{
 	queue.slot[i].bytes = bytes;
-	queue.slot[i].op = cdb[0];
+	queue.slot[i].op = op;
 	/* A panic shuts the doorbell to everyone else and then waits for this count (b2l_ufs_transport_panic_write). */
 	__atomic_fetch_add(&host_in_use, 1, __ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&host_panicked, __ATOMIC_SEQ_CST)) {
@@ -385,12 +397,57 @@ queue_submit(int i, const uint8_t cdb[16], uint32_t bytes, const void *in)
 	__atomic_fetch_or(&queue.given, 1U << i, __ATOMIC_SEQ_CST);
 	native_write(NULL, 0x58, queue_bit((unsigned)i));       /* zeroes leave the other bells alone */
 	__atomic_fetch_sub(&host_in_use, 1, __ATOMIC_SEQ_CST);
+}
+
+static int
+queue_submit(int i, const uint8_t cdb[16], uint32_t bytes, const void *in)
+{
+	const int error = queue_prepare(i, cdb, bytes, in != NULL);
+
+	if (error) {
+		return error;
+	}
+	if (in) {
+		/* (a slot's data is only ever written here, and cleaned: a read has nothing to clean) */
+		memcpy(queue_data((unsigned)i), in, bytes);
+		CleanPoC_DcacheRegion((vm_offset_t)queue_data((unsigned)i), bytes);
+		__builtin_arm_dsb(0xf);
+	}
+	queue_ring(i, cdb[0], bytes);
 	return B2L_UFS_OK;
 }
 
-/* Sleeps until slot i has ended. *ended 0: it has not, and its memory is the controller's for good. */
+/* The errors of the link's layers since the last look (interrupt status, bit 2; no interrupt of its own: see
+ * B2L_UFS_FATAL). A frame lost is sent again by the hardware; many of them are a link that is going. */
+static void
+queue_link_errors(void)
+{
+	uint32_t found[5], any = 0;
+
+	if (!(native_read(NULL, 0x20) & 4u)) {
+		return;
+	}
+	native_write(NULL, 0x20, 4u);
+	for (unsigned k = 0; k < 5; k++) {
+		found[k] = native_read(NULL, B2L_UFS_LINK_ERRORS + 4 * k);
+		if (found[k] >> 31) {           /* the layer has something to say */
+			queue.link[k] = found[k];
+			any = 1;
+		}
+	}
+	if (any) {
+		const uint32_t n = __atomic_add_fetch(&queue.link_seen, 1, __ATOMIC_RELAXED);
+		if (!(n & (n - 1))) {
+			printf("B2L UFS: the link sent something again, %u times by now: PHY 0x%x data link 0x%x network 0x%x transport 0x%x DME 0x%x\n",
+			    n, queue.link[0], queue.link[1], queue.link[2], queue.link[3], queue.link[4]);
+		}
+	}
+}
+
+/* Sleeps until slot i has ended. *ended 0: it has not, and its memory is the controller's for good. B2L_UFS_BUSY, only
+ * where the caller can give it again: the device did not do it. */
 static int
-queue_finish(int i, int *ended)
+queue_wait_end(int i, int *ended, int again)
 {
 	const uint32_t bit = queue_bit((unsigned)i);
 	struct b2l_ufs_utrd *tr = queue_utrd((unsigned)i);
@@ -410,7 +467,7 @@ queue_finish(int i, int *ended)
 			*ended = 0;
 			break;
 		}
-		if (now - queue.slot[i].at >= host.io.timeout_ticks) {
+		if (now - queue.slot[i].at >= host.io.timeout_ticks << (op == 0x35)) {
 			error = B2L_UFS_TIMEOUT;
 			*ended = 0;
 			break;
@@ -446,6 +503,10 @@ queue_finish(int i, int *ended)
 		__builtin_arm_dsb(0xf);
 		error = b2l_ufs_result(tr, ucd, (uint8_t)host.geometry.lun, (uint8_t)(i * B2L_UFS_SLOT_STRIDE));
 	}
+	queue_link_errors();
+	if (error == B2L_UFS_SCSI_ERROR && again && b2l_ufs_again(ucd)) {
+		return B2L_UFS_BUSY;
+	}
 	if (error) {
 		queue_count(B2L_UFS_PERF_ERRORS, 1);
 		printf("B2L UFS: command 0x%x in slot %d failed error=%d OCS=0x%x response=0x%x status=0x%x after %llu ticks%s\n",
@@ -469,6 +530,38 @@ queue_finish(int i, int *ended)
 		queue_most(B2L_UFS_PERF_READ_MAX, took);
 	}
 	return B2L_UFS_OK;
+}
+
+/* The same command, in the same slot, with the data it had: a write's is still there and clean. */
+static int
+queue_finish(int i, int *ended)
+{
+	for (unsigned tries = 0;; tries++) {
+		struct b2l_ufs_ucd *ucd = queue_ucd((unsigned)i);
+		const int error = queue_wait_end(i, ended, tries < B2L_UFS_AGAIN);
+		uint8_t cdb[16];
+		uint64_t pause;
+
+		if (error != B2L_UFS_BUSY) {
+			return error;
+		}
+		if (__atomic_add_fetch(&queue.again, 1, __ATOMIC_RELAXED) <= B2L_UFS_AGAIN_SAID) {
+			printf("B2L UFS: command 0x%x in slot %d came back undone (response 0x%x, sense 0x%x 0x%x 0x%x): given again, %u of %u\n",
+			    queue.slot[i].op, i, ucd->response[7], ucd->response[34], ucd->response[35], ucd->response[36], tries + 1,
+			    B2L_UFS_AGAIN);
+		}
+		if (b2l_ufs_again(ucd) == 2) {          /* 1, 2, 4, 8, 16 ms */
+			clock_interval_to_deadline(1u << tries, NSEC_PER_MSEC, &pause);
+			assert_wait_deadline_with_leeway((event_t)&queue.again, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, pause, 0);
+			(void)thread_block(THREAD_CONTINUE_NULL);
+		}
+		__atomic_fetch_and(&queue.given, ~(1U << i), __ATOMIC_SEQ_CST);
+		memcpy(cdb, ucd->command + 16, sizeof(cdb));
+		if (queue_prepare(i, cdb, queue.slot[i].bytes, b2l_ufs_write_opcode(cdb))) {
+			return B2L_UFS_BAD_ARGUMENT;
+		}
+		queue_ring(i, cdb[0], queue.slot[i].bytes);
+	}
 }
 
 /* Every write that had ended when this was called is on the flash when it returns 0. One flush at a time: who comes

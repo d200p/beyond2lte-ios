@@ -1,0 +1,268 @@
+S10 port, round 171: what reading Apple's and Samsung's kernels whole found in XNU's own files (docs/two-kernels.md).
+
+As in an iPhone's kernel: no check of every sum for an overflow, no questions before every mutex, SHA-256 with the processor's
+instructions, launchd's marks of a group of threads heard. As in Samsung's for this chip: a broadcast TLB invalidation after
+each local one, a barrier after each line of the instruction cache, a TLB conflict cured and not a panic.
+
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -778,6 +778,10 @@
+ # as we work (independently) to both break the CFLAGS direct dependency and commonize the
+ # sanitizer runtimes.
+ UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG
++# S10 port, round 171: the checks of an overflow stay out, as in an iPhone's kernel (8277 calls of the handler in build 159).
++ifneq ($(filter B2L, $(CURRENT_MACHINE_CONFIG)),)
++UBSAN_MINIMAL_RUNTIME := DEBUG
++endif
+ ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
+ 
+ # This is (unfortunately) intentional. Currently the "kasan" denylist, which folds both
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -486,6 +486,11 @@
+ 		gARM_FEAT_PACIMP = 1;
+ 		bits |= kHasArmv8GPI;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* This is a Cortex-A55 speaking. The two large cores have no LDAPR: it works there, by a trap each time
++	 * (b2l_arm64e_compat.c), so whoever asks first is told not to use it. */
++	isar1 &= ~(uint64_t)ID_AA64ISAR1_EL1_LRCPC_MASK;
++#endif
+ 	if ((isar1 & ID_AA64ISAR1_EL1_LRCPC_MASK) >= ID_AA64ISAR1_EL1_LRCPC_EN) {
+ 		gARM_FEAT_LRCPC = 1;
+ 		bits |= kHasFeatLRCPC;
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -71,6 +71,10 @@
+ 	lsr		x1, x1, #MMU_I_CLINE					// Set cache line counter
+ L_ipui_loop:
+ 	ic		ivau, x0							// Invalidate icache line
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	dsb		ish									// each by itself: so does Samsung's kernel for this chip
++	isb		sy
++#endif
+ 	add		x0, x0, #1<<MMU_I_CLINE				// Get next cache aligned addr
+ 	subs	x1, x1, #1							// Decrementer cache line counter
+ 	b.pl	L_ipui_loop							// Loop in counter not null
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -768,6 +768,8 @@
+ 	mov		x8, x0
+ 2:
+ 	ic		ivau, x8
++	dsb		ish							// each by itself: so does Samsung's kernel for this chip
++	isb		sy
+ 	add		x8, x8, x3
+ 	cmp		x8, x1
+ 	b.lo	2b
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -787,6 +787,39 @@
+ 	       is_table_walk_error(fault_code);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * S10 port, round 171: two translations of one address in a processor's TLB ("TLB conflict abort", fault status 0x30). Nothing
++ * is wrong with the page: Samsung's kernel for this chip throws the translations away and lets the instruction run again, up
++ * to 256 times in a row. XNU has no name for it: a panic in the kernel, a crash in an app.
++ */
++static bool
++b2l_tlb_conflict(esr_exception_class_t class, uint64_t esr, vm_offset_t far, uint64_t pc)
++{
++	static uint32_t seen, in_a_row;
++	static uint64_t last_pc;
++	uint32_t n;
++
++	if ((class != ESR_EC_DABORT_EL0 && class != ESR_EC_DABORT_EL1 && class != ESR_EC_IABORT_EL0 && class != ESR_EC_IABORT_EL1) ||
++	    (ESR_ISS(esr) & 0x3f) != 0x30) {
++		return false;
++	}
++	flush_mmu_tlb();
++	if (os_atomic_xchg(&last_pc, pc, relaxed) != pc) {
++		os_atomic_store(&in_a_row, 0, relaxed);
++	}
++	if (os_atomic_inc(&in_a_row, relaxed) > 256) {
++		return false;           /* it does not go away: what follows says so */
++	}
++	n = os_atomic_inc(&seen, relaxed);
++	if (n <= 8) {
++		b2l_early_trace("B2L TLB: a conflict at 0x%llx, pc 0x%llx, class 0x%x: thrown away and tried again (%u)\n",
++		    (uint64_t)far, pc, (unsigned)class, n);
++	}
++	return true;
++}
++#endif
++
+ void
+ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
+ {
+@@ -805,6 +838,9 @@
+ 
+ 	ASSERT_CONTEXT_SANITY(context);
+ #if defined(ARM64_BOARD_CONFIG_B2L)
++	if (__improbable((ESR_ISS(esr) & 0x3f) == 0x30) && b2l_tlb_conflict(class, esr, far, get_saved_state_pc(state))) {
++		return;
++	}
+ 	/* At most one record per EC. Direct early output avoids console locks
+ 	 * while an exception may have interrupts masked. No user memory reads. */
+ 	if (b2l_arm64e_compat_enabled() && is_saved_state64(state) &&
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -116,6 +116,10 @@
+ #else
+ 	asm volatile ("tlbi vmalle1");
+ #endif /* HAS_FEAT_XS */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* This chip wants a broadcast one after every local one: Samsung's kernel does it at each of its own, only for this chip */
++	asm volatile ("tlbi vaale1is, xzr");
++#endif
+ }
+ 
+ static inline void
+@@ -345,6 +349,10 @@
+ #else
+ 	asm volatile ("tlbi aside1, %0" : : "r"(val));
+ #endif /* HAS_FEAT_XS */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* This chip wants a broadcast one after every local one: Samsung's kernel does it at each of its own, only for this chip */
++	asm volatile ("tlbi vaale1is, xzr");
++#endif
+ }
+ 
+ static inline void
+--- a/osfmk/corecrypto/ccsha256_ltc_di.c
++++ b/osfmk/corecrypto/ccsha256_ltc_di.c
+@@ -40,6 +40,44 @@
+ 
+ #if !CC_KERNEL || !CC_USE_ASM
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * S10 port, round 171: Apple's own routine for the processor's SHA-256 instructions (osfmk/arm64/corecrypto), linked in all along
++ * and called by nobody. The first block it is given is done both ways; if the two differ, C it stays.
++ */
++extern void AccelerateCrypto_SHA256_compress(ccdigest_state_t state, size_t nblocks, const void *in);
++
++static void
++b2l_sha256_compress(ccdigest_state_t state, size_t nblocks, const void *in)
++{
++	static int trusted;             /* 1 the instructions, -1 C; told twice at worst, and the same */
++	int use = __atomic_load_n(&trusted, __ATOMIC_RELAXED);
++
++	if (use == 0 && nblocks != 0) {
++		uint64_t one[CCSHA256_STATE_SIZE / 8], other[CCSHA256_STATE_SIZE / 8];
++		const uint64_t *was = (const uint64_t *)(const void *)state;
++
++		use = 1;
++		for (unsigned i = 0; i < CCSHA256_STATE_SIZE / 8; i++) {
++			one[i] = other[i] = was[i];
++		}
++		ccsha256_ltc_compress((ccdigest_state_t)(void *)one, 1, in);
++		AccelerateCrypto_SHA256_compress((ccdigest_state_t)(void *)other, 1, in);
++		for (unsigned i = 0; i < CCSHA256_STATE_SIZE / 8; i++) {
++			if (one[i] != other[i]) {
++				use = -1;
++			}
++		}
++		__atomic_store_n(&trusted, use, __ATOMIC_RELAXED);
++	}
++	if (use > 0) {
++		AccelerateCrypto_SHA256_compress(state, nblocks, in);
++	} else {
++		ccsha256_ltc_compress(state, nblocks, in);
++	}
++}
++#endif
++
+ const struct ccdigest_info ccsha256_ltc_di = {
+ 	.output_size = CCSHA256_OUTPUT_SIZE,
+ 	.state_size = CCSHA256_STATE_SIZE,
+@@ -47,7 +85,11 @@
+ 	.oid_size = ccoid_sha256_len,
+ 	.oid = CC_DIGEST_OID_SHA256,
+ 	.initial_state = ccsha256_initial_state,
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	.compress = b2l_sha256_compress,
++#else
+ 	.compress = ccsha256_ltc_compress,
++#endif
+ 	.final = ccdigest_final_64be,
+ 	.impl = CC_IMPL_SHA256_LTC,
+ };
+--- a/osfmk/kern/lock_mtx.c
++++ b/osfmk/kern/lock_mtx.c
+@@ -175,7 +175,8 @@
+ 	panic("Mutex %p is held as a full-mutex (spin-always lock attempted)", lck);
+ }
+ 
+-#if DEVELOPMENT || DEBUG
++/* S10 port, round 171: a mutex taken without asking first for the preemption level and for the interrupt, as on an iPhone */
++#if (DEVELOPMENT || DEBUG) && !defined(ARM64_BOARD_CONFIG_B2L)
+ __abortlike
+ static void
+ __lck_mtx_preemption_disabled_panic(lck_mtx_t *lck, int expected)
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1428,13 +1428,26 @@
+ #if defined(B2L) && CONFIG_SCHED_EDGE
+ /* No Apple CLPC provider exists on this board. Seed native Edge preferences
+  * by QoS, keeping binding, priority inheritance, runqueues and spill logic.
+- * P=Samsung M4, M=Cortex-A75, E=Cortex-A55. Only the explicit IO-storage
+- * group prefers A75. The system group is shared with userspace services. */
++ * P=Samsung M4, M=Cortex-A75, E=Cortex-A55.
++ * Round 171: what launchd says of a group when it is born, which CLPC reads on an iPhone. EFFICIENT and BEST_EFFORT are the
++ * daemons nobody looks at: their ordinary work goes to the A75 (A55 for the second kind) and the light one to the A55. An
++ * app, a group without a mark and whatever has a fixed priority stay as they were. (The group's number is not there yet
++ * when this is called: a rule by number, such as the one this had for the storage group, was never true.) */
+ static pset_id_t
+-b2l_sched_initial_preferred_pset(sched_bucket_t bucket, bool storage_group)
++b2l_sched_initial_preferred_pset(sched_bucket_t bucket, uint32_t flags)
+ {
+-    pset_type_t desired = bucket == TH_BUCKET_SHARE_BG ? PSET_AMP_E :
+-        (storage_group || bucket == TH_BUCKET_SHARE_UT) ? PSET_AMP_M : PSET_AMP_P;
++    static int marks = -1;
++    pset_type_t desired = bucket == TH_BUCKET_SHARE_BG ? PSET_AMP_E : bucket == TH_BUCKET_SHARE_UT ? PSET_AMP_M : PSET_AMP_P;
++
++    if (marks < 0) {
++        int asked = 1;
++        (void)PE_parse_boot_argn("b2l_light", &asked, sizeof(asked));
++        marks = asked != 0;
++    }
++    if (marks && bucket != TH_BUCKET_FIXPRI && (flags & (THREAD_GROUP_FLAGS_EFFICIENT | THREAD_GROUP_FLAGS_BEST_EFFORT))) {
++        desired = bucket == TH_BUCKET_SHARE_BG || bucket == TH_BUCKET_SHARE_UT ||
++            (bucket == TH_BUCKET_SHARE_DF && (flags & THREAD_GROUP_FLAGS_BEST_EFFORT)) ? PSET_AMP_E : PSET_AMP_M;
++    }
+     for (pset_id_t i = 0; i < sched_num_psets; ++i) {
+         if (pset_array[i] && pset_array[i]->pset_type == desired) return i;
+     }
+@@ -1455,7 +1468,7 @@
+ 		sched_clutch_bucket_group_init(&(clutch->sc_clutch_groups[i]), clutch, i);
+ #if defined(B2L) && CONFIG_SCHED_EDGE
+         os_atomic_store(&clutch->sc_clutch_groups[i].scbg_preferred_pset,
+-            b2l_sched_initial_preferred_pset(i, thread_group_id(tg) == THREAD_GROUP_IO_STORAGE), relaxed);
++            b2l_sched_initial_preferred_pset(i, thread_group_get_flags(tg)), relaxed);
+ #endif
+ 	}
+ 
+@@ -6391,12 +6404,14 @@
+         b2l_early_trace("B2L SCHED: Edge pset=%u cluster=%u type=%u cpus=0x%llx\n",
+             i,p->cluster_id,p->pset_type,(uint64_t)p->cpu_bitmask);
+     }
+-    b2l_early_trace("B2L SCHED: preferred foreground=%u default=%u utility=%u storage=%u background=%u (M4 > A75 > A55)\n",
+-        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_FG,false),
+-        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_DF,false),
+-        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_UT,false),
+-        b2l_sched_initial_preferred_pset(TH_BUCKET_FIXPRI,true),
+-        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_BG,false));
++    b2l_early_trace("B2L SCHED: preferred foreground=%u default=%u utility=%u background=%u, of an efficient group %u %u %u (M4 > A75 > A55)\n",
++        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_FG,0),
++        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_DF,0),
++        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_UT,0),
++        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_BG,0),
++        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_FG,THREAD_GROUP_FLAGS_EFFICIENT),
++        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_DF,THREAD_GROUP_FLAGS_EFFICIENT),
++        b2l_sched_initial_preferred_pset(TH_BUCKET_SHARE_UT,THREAD_GROUP_FLAGS_EFFICIENT));
+ #endif
+ 	/* Now that all cores have registered, compute bitmaps for different core types */
+ 	for (int pset_id = 0; pset_id < sched_num_psets; pset_id++) {

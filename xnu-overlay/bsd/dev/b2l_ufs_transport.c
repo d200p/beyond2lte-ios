@@ -242,7 +242,9 @@ int b2l_ufs_transport_init(struct b2l_ufs_geometry *out)
     printf("B2L UFS: owned contiguous DMA pa=0x%llx bytes=%u verified\n",
         host.dma_pa,B2L_UFS_DMA_SIZE);
     host.io=(struct b2l_ufs_io){NULL,native_read,native_write,native_clock,native_pause,native_sync,0};
-    nanoseconds_to_absolutetime(5ULL*NSEC_PER_SEC,&host.io.timeout_ticks);
+    /* Ten seconds, as Samsung's kernel gives a read or a write (round 171; five until then): a flash that tidies up is slow
+     * now and then, and a command given up is the disk given up. */
+    nanoseconds_to_absolutetime(10ULL*NSEC_PER_SEC,&host.io.timeout_ticks);
     if(!host.io.timeout_ticks) { error=EIO;goto done; }
     error=takeover();if(!error)error=geometry();
     if(!error)printf("B2L UFS: native LUN %u block=%u capacity=%llu blocks; writes restricted by SYSTEM adapter\n",

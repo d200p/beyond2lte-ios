@@ -13,13 +13,20 @@
 #
 ######################################################################
 #
+#  S10 port, round 171. The configuration is DEVELOPMENT, for the drivers' diagnosis; taken out of its lists is what an iPhone's
+#  kernel has not and nobody here uses: dtrace and the locks' statistics (every lock), sched_hygiene_debug, zleaks, iotrace,
+#  micro-stackshots, the second debugger, the refusal of system calls, proc_ref_debug, ubsan_minimal (with patch 0110), and
+#  config_proc_resource_limits, by which a daemon over launchd's figures was killed. Put in, as iPhones have it: ist_kdebug
+#  and config_skip_precise_user_kernel_time (no clock read at each way into the kernel and out: a process's system time is
+#  then told as its own).
+#
 #  Standard Apple OS Configurations:
 #  -------- ----- -- ---------------
 #
 #  ARM_EXTRAS_BASE = [ config_pmap_ppl nos_arm_asm nos_arm_pmap ]
 #  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
 #  KERNEL_RELEASE = [ KERNEL_BASE release ]
-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost config_ext_paniclog ]
 #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
 #  BSD_EXTRAS_BASE = [ ]
 #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
@@ -65,7 +72,7 @@
 
 #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
 #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+#  PERF_DBG_DEV =   [ PERF_DBG_BASE ist_kdebug PERF_EXTRAS_DEV ]
 #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
 #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
 #if SOC_IS_VIRTUALIZED
@@ -75,7 +82,7 @@
 #endif
 #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
 #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
-#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
+#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting importance_trace config_task_suspend_stats ]
 #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
 #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
 #  SCHED_RELEASE =  [ SCHED_BASE ]
@@ -93,7 +100,7 @@
 #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
 #  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
 #  VM_RELEASE =     [ VM_BASE ]
-#  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+#  VM_DEV =         [ VM_BASE dynamic_codesigning VM_EXTRA_DEV ]
 #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
 #  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tagging kernel_tbi]
 #  SECURITY_BASE =    [ config_macf kernel_integrity config_secure_bsd_root reslide_shared_cache ]

@@ -325,6 +325,22 @@ b2l_acpm_busiest(const uint64_t *busy0, const uint64_t *idle0, const uint64_t *b
 }
 
 /*
+ * Round 171: the GPU's clock for its temperature, a step at each look, as stock has it: one down from hot on, one back up at cool,
+ * the last at once from most on. It used to fall from the first to the last at 85 degrees and to stay there until 75.
+ */
+static inline unsigned
+b2l_acpm_heat_step(unsigned step, int temp, int hot, int cool, int most, unsigned last)
+{
+	if (temp >= most) {
+		return last;
+	}
+	if (temp >= hot) {
+		return step + 1 < last ? step + 1 : step;
+	}
+	return temp <= cool && step > 0 ? step - 1 : step;
+}
+
+/*
  * The big cluster's rate for its temperature: one step per 4 C from 76 C, and a
  * step back up only 3 C below the mark that took it down, so it does not flap.
  * Returns the index into a table that starts with the fastest rate.

@@ -107,6 +107,9 @@ static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thr
 static void thread_deallocate(thread_t thread) { (void)thread; }
 void thread_set_thread_name(thread_t thread, const char *name);
 void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; assert(!strncmp(name, "b2l ", 4)); }
+kern_return_t thread_soft_bind_pset_type(thread_t thread, char kind);
+static int soft_bound;
+kern_return_t thread_soft_bind_pset_type(thread_t thread, char kind) { (void)thread; assert(kind == 'E'); soft_bound++; return KERN_SUCCESS; }
 '''
 post = r'''
 static void reset(int requested) {

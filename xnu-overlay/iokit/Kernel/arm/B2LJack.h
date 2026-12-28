@@ -880,11 +880,13 @@ static void b2l_jack_thread(void *, wait_result_t)
 #define B2L_JACK_PRIORITY       37
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 extern "C" void thread_set_thread_name(thread_t, const char *);
+/* a service nobody waits for: on the small cores, unless they are full (osfmk/arm64/b2l_acpm_dvfs.c; b2l_light=0) */
+extern "C" void b2l_light_thread(thread_t);
 static bool b2l_jack_thread_start(void)
 {
     thread_t th;
     if (kernel_thread_start_priority(b2l_jack_thread, nullptr, B2L_JACK_PRIORITY, &th) != KERN_SUCCESS) return false;
-    thread_set_thread_name(th, "b2l jack");
+    thread_set_thread_name(th, "b2l jack"); b2l_light_thread(th);
     thread_deallocate(th);
     return true;
 }

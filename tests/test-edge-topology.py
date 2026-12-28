@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Feed the real EFI tree through the real XNU topology parser and Edge seed policy."""
 from pathlib import Path
-import subprocess,tempfile
-root=Path(__file__).resolve().parents[1];src=root/'out/build-env-0063/src/xnu'
+import os,subprocess,tempfile
+root=Path(__file__).resolve().parents[1];src=Path(os.environ.get('B2L_XNU') or root/'out/build-env-0063/src/xnu')
 s=(src/'osfmk/arm64/machine_routines.c').read_text();parser=s[s.index('void\nml_parse_cpu_topology(void)'):s.index('\nconst ml_topology_info_t *\nml_get_topology_info(void)')]
 parser=parser.replace('__builtin_arm_wsr64(', 'write_register(')
 s=(src/'osfmk/arm/cpu_topology.h').read_text();structs=s[s.index('typedef struct ml_topology_cpu {'):s.index('} ml_topology_info_t;')+len('} ml_topology_info_t;')]
 s=(src/'osfmk/kern/sched_clutch.c').read_text();a=s.index('static pset_id_t\nb2l_sched_initial_preferred_pset');policy=s[a:s.index('\n#endif',a)]
 # The system group may contain GUI services. Only the actual IO-storage ID
 # may select the storage override; regressions in the wiring must fail too.
-assert 'b2l_sched_initial_preferred_pset(i, thread_group_id(tg) == THREAD_GROUP_IO_STORAGE)' in s
+# (the group's number is given after this runs: thread_group_create_and_retain)
+assert 'b2l_sched_initial_preferred_pset(i, thread_group_get_flags(tg))' in s and 'thread_group_id(tg) == THREAD_GROUP_IO_STORAGE' not in s
 assert 'thread_group_id(tg) == THREAD_GROUP_SYSTEM' not in s
 assert 'thread_group_join_io_storage();' in (root/'xnu-overlay/bsd/kern/b2l_native_cache.c').read_text()
 a=s.index('void\nsched_clutch_init_with_thread_group(');b=s.index('\n/*\n * sched_clutch_destroy()',a);group_init=s[a:b]
@@ -23,6 +24,7 @@ pre=r'''
 #include <map>
 #include <vector>
 #include <algorithm>
+#include <climits>
 extern "C" {
 #include "DeviceTree.h"
 }
@@ -58,8 +60,9 @@ static int64_t cluster_offsets[3];
 #define CONFIG_SCHED_EDGE 1
 #define THREAD_GROUP_IO_STORAGE 4
 #define os_atomic_store(p,v,order) (*(p)=(v))
-struct thread_group {unsigned id;};
-static unsigned thread_group_id(thread_group*t){return t->id;}
+struct thread_group {uint32_t flags;};
+static uint32_t thread_group_get_flags(thread_group*t){return t->flags;}
+enum {THREAD_GROUP_FLAGS_EFFICIENT=1,THREAD_GROUP_FLAGS_APPLICATION=2,THREAD_GROUP_FLAGS_CRITICAL=4,THREAD_GROUP_FLAGS_BEST_EFFORT=8,THREAD_GROUP_FLAGS_UI_APP=0x100,THREAD_GROUP_FLAGS_CARPLAY_MODE=0x1000};
 struct sched_clutch;
 struct sched_clutch_bucket_group {unsigned scbg_preferred_pset;};
 using sched_clutch_bucket_group_t=sched_clutch_bucket_group*;
@@ -71,10 +74,11 @@ static uint32_t u32(const uint8_t*p){uint32_t v;memcpy(&v,p,4);return v;}
 static size_t decode(const uint8_t*p,size_t off){
  uint32_t n=u32(p+off),kids=u32(p+off+4);off+=8;std::string name;Props v;
  for(unsigned i=0;i<n;++i){std::string key((const char*)p+off);unsigned len=u32(p+off+32);off+=36;v[key]={p+off,p+off+len};if(key=="name")name=(const char*)p+off;off+=(len+3)&~3u;}
- if(name.size()==4&&name.substr(0,3)=="cpu"&&name[3]>='0'&&name[3]<='7')props[name[3]-'0']=v;
+ const char*c=name.c_str();if(name.size()==4&&!strncmp(c,"cpu",3)&&c[3]>='0'&&c[3]<='7')props[c[3]-'0']=v;
  for(unsigned i=0;i<kids;++i)off=decode(p,off);return off;
 }
-static int PE_parse_boot_argn(const char*n,void*p,size_t size){if(!strcmp(n,"cpus")&&limit!=8){assert(size==4);memcpy(p,&limit,4);return 1;}return 0;}
+static int light=1;
+static int PE_parse_boot_argn(const char*n,void*p,size_t size){if(!strcmp(n,"b2l_light")){memcpy(p,&light,4);return 1;}if(!strcmp(n,"cpus")&&limit!=8){assert(size==4);memcpy(p,&limit,4);return 1;}return 0;}
 static int SecureDTLookupEntry(void*,const char*n,DTEntry*p){assert(!strcmp(n,"/cpus"));*p=0;return 0;}
 static int SecureDTInitEntryIterator(DTEntry,OpaqueDTEntryIterator*p){p->at=0;return 0;}
 static int SecureDTIterateEntries(OpaqueDTEntryIterator*p,DTEntry*out){if(p->at==8)return 1;*out=p->at++;return 0;}
@@ -101,25 +105,27 @@ post=r'''
 }
 static void reset(){memset(cpus,0,sizeof(cpus));memset(clusters,0,sizeof(clusters));topology_info={};topology_info.cpus=cpus;topology_info.clusters=clusters;}
 int main(){
- uint8_t data[8192];b2l_dt_config c={};c.memory_base=0x900000000ULL;c.memory_size=512*1024*1024;c.counter_frequency=26000000;c.video.base=0xca000000;c.video.row_bytes=5760;c.video.width=1440;c.video.height=3040;
+ static uint8_t data[65536];b2l_dt_config c={};c.memory_base=0x900000000ULL;c.memory_size=512*1024*1024;c.counter_frequency=26000000;c.video.base=0xca000000;c.video.row_bytes=5760;c.video.width=1440;c.video.height=3040;
  size_t used=0;assert(!b2l_build_device_tree(data,sizeof(data),&c,&used));assert(decode(data,0)==used);
  reset();ml_parse_cpu_topology();assert(topology_info.num_clusters==3&&topology_info.num_cpus==8);
  assert(clusters[0].cpu_mask==15&&clusters[1].cpu_mask==48&&clusters[2].cpu_mask==192);
  assert(clusters[0].cluster_type==CLUSTER_TYPE_E&&clusters[1].cluster_type==CLUSTER_TYPE_M&&clusters[2].cluster_type==CLUSTER_TYPE_P);
  for(unsigned i=0;i<8;++i){assert(cpus[i].phys_id==(i<6?i:0x100+i-6));assert(cpus[i].cluster_id==(i<4?0:i<6?1:2));assert(cpus[i].cluster_core_id==(i<4?i:i<6?i-4:i-6));}
  for(unsigned i=0;i<3;++i){psets[i]={i==0?PSET_AMP_E:i==1?PSET_AMP_M:PSET_AMP_P,i,i};pset_array[i]=&psets[i];}sched_boot_pset=&psets[0];sched_num_psets=3;
- for(unsigned id: {0u,1u,4u,99u}) {thread_group tg{id};sched_clutch clutch{};sched_clutch_init_with_thread_group(&clutch,&tg);
-  assert(clutch.sc_tg==&tg);for(unsigned b=0;b<6;++b)assert(clutch.sc_clutch_groups[b].scbg_preferred_pset==(b==TH_BUCKET_SHARE_BG?0:(id==4||b==TH_BUCKET_SHARE_UT)?1:2));}
- for(unsigned b=0;b<TH_BUCKET_SCHED_MAX;++b){assert(b2l_sched_initial_preferred_pset(b,false)==(b==TH_BUCKET_SHARE_BG?0:b==TH_BUCKET_SHARE_UT?1:2));assert(b2l_sched_initial_preferred_pset(b,true)==(b==TH_BUCKET_SHARE_BG?0:1));}
+ /* fixed, foreground, initiated, default, utility, background: M4 2, A75 1, A55 0 */
+ const struct {uint32_t flags;unsigned want[6];} marks[]={{0,{2,2,2,2,1,0}},{THREAD_GROUP_FLAGS_APPLICATION|THREAD_GROUP_FLAGS_UI_APP,{2,2,2,2,1,0}},
+  {THREAD_GROUP_FLAGS_CRITICAL,{2,2,2,2,1,0}},{THREAD_GROUP_FLAGS_CARPLAY_MODE,{2,2,2,2,1,0}},{THREAD_GROUP_FLAGS_EFFICIENT,{2,1,1,1,0,0}},{THREAD_GROUP_FLAGS_BEST_EFFORT,{2,1,1,0,0,0}}};
+ for(auto&m:marks){thread_group tg{m.flags};sched_clutch clutch{};sched_clutch_init_with_thread_group(&clutch,&tg);
+  assert(clutch.sc_tg==&tg);for(unsigned b=0;b<6;++b){assert(clutch.sc_clutch_groups[b].scbg_preferred_pset==m.want[b]);assert(b2l_sched_initial_preferred_pset(b,m.flags)==m.want[b]);}}
  for(unsigned b=0;b<6;++b){auto pm=get_edge(2,1,b),pe=get_edge(2,0,b),me=get_edge(1,0,b);assert(pm.sce_migration_allowed&&pe.sce_migration_allowed&&me.sce_migration_allowed);assert(pm.sce_migration_weight<pe.sce_migration_weight);assert(!get_edge(0,2,b).sce_migration_allowed&&!get_edge(0,1,b).sce_migration_allowed);}
  // Partial-CPU safe fallback never returns a missing pset.
  limit=4;reset();ml_parse_cpu_topology();assert(topology_info.num_cpus==4&&topology_info.num_clusters==1&&clusters[0].cpu_mask==15);sched_num_psets=1;
- for(unsigned b=0;b<6;++b)for(unsigned k=0;k<2;++k)assert(b2l_sched_initial_preferred_pset(b,k)==0);
+ for(unsigned b=0;b<6;++b)for(unsigned k:{0u,1u,8u})assert(b2l_sched_initial_preferred_pset(b,k)==0);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-edge-topology-') as td:
  p=Path(td);(p/'test.cpp').write_text(pre+structs+mid.split('static sched_clutch_edge get_edge')[0]+parser+policy+'\n'+group_init+'\nstatic sched_clutch_edge get_edge(unsigned src,unsigned dst,unsigned bucket){\n processor_set_t src_pset=pset_array[src],dst_pset=pset_array[dst];\n'+defaults+edges+post)
- flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'uefi/XnuLoader'),'-I'+str(root/'common/smp')]
+ flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'uefi/XnuLoader'),'-I'+str(root/'common/smp'),'-I'+str(root/'common/memory')]
  subprocess.run(['clang','-std=c11',*flags,'-c',str(root/'uefi/XnuLoader/DeviceTree.c'),'-o',str(p/'dt.o')],check=True)
  subprocess.run(['clang++','-std=c++17',*flags,str(p/'test.cpp'),str(p/'dt.o'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

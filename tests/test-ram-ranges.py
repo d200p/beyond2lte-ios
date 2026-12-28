@@ -51,8 +51,8 @@ static void desc(unsigned char *p,unsigned t,uint64_t pa,uint64_t bytes){uint64_
 int main(void){
  unsigned char map[48*12];memset(map,0,sizeof(map));unsigned n=0;struct b2l_ram_range extras[128];
  /* Deliberately unsorted descriptors, a 4KiB unavailable page and a gap. */
- desc(map,7,0x88ad00000ULL,0x73000000ULL);
- desc(map+48,7,0xb4800000ULL,0x6300000);
+ desc(map,7,0x880000000ULL,0x7dd00000ULL);
+ desc(map+48,7,0x99000000ULL,0x21b00000);
  desc(map+96,0,0xbab00000ULL,0x5500000);
  desc(map+144,7,0x9fb800000ULL,0x2000000); /* required EFI headroom */
  desc(map+192,7,0xcb400000ULL,0x1000); /* too small for one VM page */
@@ -64,7 +64,7 @@ int main(void){
  desc(map+480,7,0xca000000ULL,0x1400000); /* GOP */
  desc(map+528,7,0x96000000ULL,0x2200000); /* secure camera */
  assert(!b2l_collect_extra_ram(map,sizeof(map),48,0x900000000ULL,4024ULL<<20,extras,&n));assert(n==3);
- assert(extras[0].base==0xb4800000ULL&&extras[1].base==0xcb404000ULL&&extras[2].base==0x88ad00000ULL);
+ assert(extras[0].base==0x99000000ULL&&extras[1].base==0xcb404000ULL&&extras[2].base==0x880000000ULL);
  for(unsigned i=0;i<n;i++)assert(b2l_ram_allowed(extras[i].base,extras[i].size));
  /* All candidate pages must be claimed as LoaderData before handoff. */
  assert(b2l_validate_owned_ram(map,sizeof(map),48,extras,n));
@@ -74,7 +74,7 @@ int main(void){
  desc(map+96,0,0xbab00000ULL,0x5500000);
  b2l_owned_ram_count=4;b2l_owned_ram[0]=extras[0];b2l_owned_ram[1]=extras[1];b2l_owned_ram[2]=extras[2];b2l_owned_ram[3]=(struct b2l_ram_range){0x900000000ULL,4024ULL<<20};
  assert(!b2l_ram_validate(b2l_owned_ram,4,0x900000000ULL,4024ULL<<20));
- assert(!b2l_managed_pa(0x87000000ULL)&&!b2l_managed_pa(0xca000000ULL)&&!b2l_managed_pa(0x880000000ULL));
+ assert(!b2l_managed_pa(0x87000000ULL)&&!b2l_managed_pa(0xca000000ULL)&&!b2l_managed_pa(0x98ffc000ULL)&&b2l_managed_pa(0x880000000ULL));
  unsigned count=0;for(unsigned r=0;r<4;r++)for(uint64_t p=b2l_owned_ram[r].base;p<b2l_owned_ram[r].base+b2l_owned_ram[r].size;p+=PAGE_SIZE){
   assert(b2l_ram_pai(b2l_owned_ram,4,p)==count);assert(b2l_ram_pa(b2l_owned_ram,4,count)==p);count++;
  }
@@ -104,7 +104,7 @@ assert not re.search(r'^\s*\{"(?:Lower dynamic guard|Upper bank guard)"',profile
 spans=[(int(a,16),int(b,16)) for a,b in re.findall(r'^\s*\{"[^"]+",\s*(0x[0-9a-fA-F]+)(?:ULL)?,\s*(0x[0-9a-fA-F]+)(?:ULL)?,.*?Reserv,',profile,re.M)]
 nodes=json.loads((R/'common/memory/beyond2lte-8g-dt.json').read_text());fixed=0
 for name,node in nodes.items():
- if not name.startswith('/reserved-memory/') or 'reg' not in node:continue
+ if not name.startswith('/reserved-memory/') or 'reg' not in node or name in prep.GIVEN:continue
  raw=bytes.fromhex(node['reg']);b=int.from_bytes(raw[:8],'big');n=int.from_bytes(raw[8:],'big');fixed+=1
  assert any(a<=b and a+z>=b+n for a,z in spans),name
 print('Firmware profile: all',fixed,'fixed runtime-DT reservations retained; broad budget guards removed')

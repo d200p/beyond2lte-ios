@@ -43,6 +43,8 @@
 #include <string.h>
 #include <arm64/b2l_acpm_layout.h>
 extern void thread_set_thread_name(thread_t, const char *);
+extern kern_return_t thread_soft_bind_pset_type(thread_t, char);
+void b2l_light_thread(thread_t);
 
 extern unsigned int real_ncpus;
 extern kern_return_t processor_info(processor_t, processor_flavor_t, host_t *, processor_info_t, mach_msg_type_number_t *);
@@ -531,6 +533,19 @@ dvfs_thread(void *arg __unused, wait_result_t wr_unused __unused)
     }
 }
 
+/*
+ * Round 171. A kernel thread has a fixed priority, and for the scheduler that means the two large cores first: our own services,
+ * which wake up all day long to look at a register, were waking an M4 each time. Softly bound to the small ones: with none
+ * of them there, or full, the scheduler goes on as before. Not the GPU's queue, the display's thread, sound, touch and radio.
+ */
+void
+b2l_light_thread(thread_t thread)
+{
+    int light = 1;
+    (void)PE_parse_boot_argn("b2l_light", &light, sizeof(light));
+    if (light && thread_soft_bind_pset_type(thread, 'E') != KERN_SUCCESS) printf("B2L LIGHT: a service has no small cores to go to\n");
+}
+
 void
 b2l_acpm_dvfs_start(void)
 {
@@ -540,7 +555,7 @@ b2l_acpm_dvfs_start(void)
         printf("B2L DVFS: disabled; clocks stay as S-Boot left them\n");
         return;
     }
-    if (kernel_thread_start(dvfs_thread, NULL, &thread) == KERN_SUCCESS) { thread_set_thread_name(thread, "b2l dvfs"); thread_deallocate(thread); }
+    if (kernel_thread_start(dvfs_thread, NULL, &thread) == KERN_SUCCESS) { thread_set_thread_name(thread, "b2l dvfs"); b2l_light_thread(thread); thread_deallocate(thread); }
 }
 
 /* For the LIVE reporter: last temperatures and requested clocks. */

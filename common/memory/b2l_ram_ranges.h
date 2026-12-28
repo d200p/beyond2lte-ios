@@ -8,7 +8,11 @@
  * reservation: RamManagerDxe also removes live secure-world memory holes.
  * SM-G973F live recovery DT (bootloader G973FXXUHHXJ1, 2026-11-09) adds one
  * fixed reservation, mm_debug 0x91200000+0x1000; its 16KiB page is excluded
- * for both boards (common/memory/beyond1lte-8g-dt.json). */
+ * for both boards (common/memory/beyond1lte-8g-dt.json).
+ * Two reservations are not kept from XNU since round 171, because stock Linux does not keep them from its programs:
+ * `camera` 0x99000000+0x1b800000 (`ion,recyclable`: 440 MiB that stock counts in MemTotal as RbinTotal and fills with
+ * the page cache whenever its camera is closed; this port's camera takes its memory from the kernel) and
+ * `sec_rdx_bootdev` 0x880000000+0xad00000 (`no-ship`: stock's own kernel skips it, and shows it as System RAM). */
 #define B2L_RAM_MAX_RANGES 128u
 #define B2L_RAM_PAGE 16384ULL
 struct b2l_ram_range { unsigned long long base, size; };
@@ -16,7 +20,7 @@ static const struct b2l_ram_range b2l_ram_allowlist[] = {
     {0x80004000ULL,0x6ffc000ULL},
     {0x87200000ULL,0xa000000ULL},
     {0x91204000ULL,0x4dfc000ULL},
-    {0xb4800000ULL,0x6300000ULL},
+    {0x99000000ULL,0x21b00000ULL},
     {0xc0080000ULL,0x8f80000ULL},
     {0xc9440000ULL,0xbc0000ULL},
     {0xcb400000ULL,0x3c00000ULL},
@@ -24,7 +28,7 @@ static const struct b2l_ram_range b2l_ram_allowlist[] = {
     {0xd1600000ULL,0xea00000ULL},
     {0xe1900000ULL,0x9a08000ULL},
     {0xed210000ULL,0x2df0000ULL},
-    {0x88ad00000ULL,0x172b00000ULL},
+    {0x880000000ULL,0x17d800000ULL},
 };
 static inline int b2l_ram_allowed(unsigned long long base,unsigned long long size)
 {

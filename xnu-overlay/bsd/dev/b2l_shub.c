@@ -65,6 +65,8 @@
 #include "ssp/b2l_shub_slot.h"
 #include "ssp/b2l_hub_supply.h"
 extern void thread_set_thread_name(thread_t, const char *);
+/* a service nobody waits for: on the small cores, unless they are full (osfmk/arm64/b2l_acpm_dvfs.c; b2l_light=0) */
+extern void b2l_light_thread(thread_t);
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void delay(int usec);
@@ -1760,7 +1762,7 @@ b2l_shub_init(void)
 		say("no thread: no sensors\n");
 		return;
 	}
-	thread_set_thread_name(thread, "b2l sensors");
+	thread_set_thread_name(thread, "b2l sensors"); b2l_light_thread(thread);
 	thread_deallocate(thread);
 }
 #endif /* ARM64_BOARD_CONFIG_B2L */

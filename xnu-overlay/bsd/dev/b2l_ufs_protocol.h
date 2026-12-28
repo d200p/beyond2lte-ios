@@ -86,6 +86,9 @@ static inline int b2l_ufs_build_command(struct b2l_ufs_utrd *tr,
     tr->prdt_length=(uint16_t)(n*sizeof(struct b2l_ufs_prdt));
     tr->prdt_offset=bytes?2048:0;
     ucd->command[0]=1;ucd->command[1]=bytes?(data_out?0x20:0x40):0;
+    /* What the device should do first (round 171, as Samsung's kernel marks them): a read is somebody waiting, a flush
+     * holds up the file system and goes to the head of the list. */
+    ucd->command[1]|=cdb[0]==0x28||cdb[0]==0x88?0x04:cdb[0]==0x35?0x02:0;
     ucd->command[2]=lun;ucd->command[3]=tag;
     b2l_ufs_be32_store(ucd->command+12,bytes);
     for(i=0;i<16;i++)ucd->command[16+i]=cdb[i];
@@ -136,6 +139,20 @@ static inline int b2l_ufs_result(const struct b2l_ufs_utrd *tr,
         (r[1]&0x60) || b2l_ufs_be32(r+12)!=0) return B2L_UFS_IO_ERROR;
     if(r[7])return B2L_UFS_SCSI_ERROR;
     return B2L_UFS_OK;
+}
+/* A command the device sent back untouched, or not to be believed yet: it is given again. 0: no, its answer stands. 1: at
+ * once (UNIT ATTENTION, something has changed; ABORTED COMMAND). 2: after a pause (BUSY, TASK SET FULL). The sense data
+ * stand in the response's words 8 to 12, behind their length. */
+static inline int b2l_ufs_again(const struct b2l_ufs_ucd *ucd)
+{
+    const uint8_t *r=ucd->response,*sense=r+34;
+    uint32_t length=(uint32_t)r[32]<<8|r[33];
+    uint8_t key=0;
+    if(r[7]==0x08 || r[7]==0x28)return 2;
+    if(r[7]!=0x02)return 0;
+    if(length>=3 && (sense[0]&0x7e)==0x70)key=sense[2]&15;          /* fixed */
+    else if(length>=2 && (sense[0]&0x7e)==0x72)key=sense[1]&15;     /* with descriptors */
+    return key==0x6 || key==0xb;
 }
 /* The descriptor builder permits only explicit read/write block commands,
  * capacity/sense probes, and SYNCHRONIZE CACHE. No query writes, UNMAP,

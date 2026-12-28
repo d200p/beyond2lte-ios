@@ -687,6 +687,7 @@ extern "C" int b2l_fb_display_is_off(void);
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
+extern "C" void b2l_guard_start(void);                  /* B2LGuard.cpp */
 extern "C" void b2l_try_end(const char *path);
 extern "C" bool b2l_try_done(const char *path);
 extern "C" bool b2l_try_known(const char *path);
@@ -875,6 +876,7 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 				b2l_diag_record("B2L REST: %s: tried by the build before this one: tried now, without waiting for the dark\n", darkOf[i].name);
 			}
 		}
+		b2l_guard_start();              /* the disk is there: its marks, and a log that is kept */
 		self->darkProven = proven;
 		__atomic_store_n(&self->darkDone, true, __ATOMIC_RELEASE);
 		thread_terminate(current_thread());

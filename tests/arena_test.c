@@ -10,7 +10,7 @@ static void desc(unsigned char *p,uint32_t type,uint64_t base,uint64_t size) {
 int main(void){
     unsigned char map[48*6];uint64_t base=123,size=456;
     desc(map,0,0x80000000,0x80000000); /* All low-bank reservations unchanged. */
-    desc(map+48,0,0x880000000ULL,0x80000000); /* sec_rdx bank remains guarded. */
+    desc(map+48,0,0x880000000ULL,0x80000000); /* a bank that EFI keeps to itself is never chosen */
     desc(map+96,7,0x900000000ULL,0xfd800000); /* Only verified contiguous span. */
     desc(map+144,0,0x9fd800000ULL,0x2800000); /* Actual EL2 early memory. */
     desc(map+192,7,0xA00000000ULL,0x200000000ULL); /* Outside actual board. */

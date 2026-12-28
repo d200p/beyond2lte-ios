@@ -19,6 +19,11 @@ def define(name):
     return s[at:s.index("\n", at) + 1]
 
 
+acpm_h = (ROOT / "xnu-overlay/iokit/Kernel/arm/b2l_acpm.h").read_text()
+at = acpm_h.index("static inline unsigned\nb2l_acpm_heat_step(")
+ACPM = acpm_h[at:acpm_h.index("\n}\n", at) + 3]
+at = s.index("static const uint32_t b2lGpuHeat[]")
+HEAT = s[at:s.index("\n", at) + 1] + define("B2L_GPU_HEAT_LAST")
 boost = function("clusterBoost", "void")
 assert "rates[i] = 0;" in boost and "!holding && !blind" in boost
 memory = function("displayMemory", "void")
@@ -29,7 +34,7 @@ SRC = r'''
 #include <cstdio>
 #include <cstring>
 #include "b2l_mali_ask.h"
-''' + "".join(define(n) for n in ("B2L_GPU_UNGUARDED_KHZ", "B2L_GPU_HOT_C", "B2L_GPU_COOL_C", "B2L_GPU_TEMP_EVERY_NS", "B2L_GPU_STATS_EVERY", "B2L_MIF_KHZ", "B2L_INT_KHZ",
+''' + ACPM + HEAT + "".join(define(n) for n in ("B2L_GPU_UNGUARDED_KHZ", "B2L_GPU_HOT_C", "B2L_GPU_COOL_C", "B2L_GPU_MOST_C", "B2L_GPU_TEMP_HOT_NS", "B2L_GPU_TEMP_EVERY_NS", "B2L_GPU_STATS_EVERY", "B2L_MIF_KHZ", "B2L_INT_KHZ",
     "B2L_INT_STANDBY_KHZ", "B2L_INT_REST_KHZ", "B2L_DISP_KHZ", "B2L_DISP_STANDBY_KHZ", "B2L_MIF_STANDBY_KHZ", "B2L_MIF_STANDBY_DEFAULT", "B2L_MIF_STILL_KHZ")) + r'''
 enum { B2L_TMU_BIG, B2L_TMU_MID, B2L_TMU_LITTLE, B2L_TMU_G3D, B2L_TMU_ISP, B2L_TMU_COUNT };
 enum { B2L_DVFS_MIF = 0, B2L_DVFS_INT = 1, B2L_DVFS_DISP = 6, B2L_DVFS_G3D = 10 };
@@ -46,7 +51,7 @@ static int gB2LChipTemperatures[B2L_TMU_COUNT]; static uint64_t gB2LChipTemperat
 static uint32_t still_ms; static uint32_t b2l_fb_still_ms() { return still_ms; }
 static unsigned coresBack; static void b2l_cores_want(bool less) { assert(!less); coresBack++; }
 struct B2LMali {
-	bool acpmReady = true, tmuReady = true, thermalHold = false, gpuBlind = false; int acpm = 0, acpmDvfs = 0, acpmTmu = 0;
+	bool acpmReady = true, tmuReady = true, gpuBlind = false; unsigned heatStep = 0, heatSaid = 0; int acpm = 0, acpmDvfs = 0, acpmTmu = 0;
 	struct b2l_ask clockAsk = {}, sensorAsk = {}; uint32_t gpuBaseKHz = 260000, gpuBoostKHz = 572000, gpuRateKHz = 260000, temperatureReads = 0;
 	uint64_t lastTemperatureNS = 0, cleanNS = 0;
 	static uint64_t nowNS() { return t; }
@@ -120,9 +125,20 @@ int main()
 	t += SECOND; m.gpuClock(false); assert(rate == 260000 && m.gpuRateKHz == 260000 && asked == 3 && m.clockAsk.lost == 0);
 	/* hot after a lost reply: the clock still comes down */
 	m.gpuClock(true); assert(rate == 572000);
-	answers = false; heat = 90; t += 3 * SECOND; m.checkTemperature(); assert(m.thermalHold && m.gpuRateKHz == 0);
+	answers = false; heat = 90; t += 3 * SECOND; m.checkTemperature(); assert(m.heatStep == B2L_GPU_HEAT_LAST && m.gpuRateKHz == 0);
 	answers = true; t += 3 * SECOND; m.checkTemperature(); assert(rate == 260000);
-	heat = 60; t += 3 * SECOND; m.checkTemperature(); assert(!m.thermalHold && rate == 572000);
+	/* round 171: and up again a step a look, no more than was asked for */
+	heat = 84; for (int i = 0; i < 9; i++) { t += SECOND; m.checkTemperature(); } assert(rate == 260000 && m.heatStep == B2L_GPU_HEAT_LAST);
+	heat = 60; t += SECOND; m.checkTemperature(); assert(rate == 325000); t += SECOND; m.checkTemperature(); assert(rate == 433000);
+	t += SECOND / 4; m.checkTemperature(); assert(rate == 433000);  /* not before its time */
+	for (int i = 0; i < 4; i++) { t += SECOND; m.checkTemperature(); } assert(m.heatStep == 0 && rate == 572000);
+	/* down a step a look: never under the last but one unless it is as hot as that */
+	m.gpuBoostKHz = 702000; heat = 86; uint32_t seen[8];
+	for (int i = 0; i < 8; i++) { t += 3 * SECOND; m.checkTemperature(); seen[i] = rate; }
+	assert(seen[0] == 650000 && seen[1] == 572000 && seen[2] == 433000 && seen[3] == 325000 && seen[7] == 325000);
+	m.gpuClock(false); assert(rate == 260000); m.gpuClock(true); assert(rate == 325000);
+	heat = 90; t += SECOND; m.checkTemperature(); assert(rate == 260000);
+	m.gpuBoostKHz = 572000; heat = 60; for (int i = 0; i < 6; i++) { t += SECOND; m.checkTemperature(); } assert(m.heatStep == 0 && rate == 572000);
 	/* the sensor silent: capped at once, and only as long as it is */
 	sensors = false; t += 3 * SECOND; m.checkTemperature(); assert(m.gpuBlind && rate == B2L_GPU_UNGUARDED_KHZ);
 	unsigned before = looked; m.checkTemperature(); assert(looked == before);

@@ -48,7 +48,7 @@ int main(void)
     assert(f.tr.command_low==0x50002000 && f.tr.command_high==9);
     assert(f.tr.response_offset==1024 && f.tr.response_length==1024);
     assert(f.tr.prdt_offset==2048 && f.tr.prdt_length==16*16);
-    assert(f.ucd.command[1]==0x40 && b2l_ufs_be32(f.ucd.command+12)==65536);
+    assert(f.ucd.command[1]==0x44 && b2l_ufs_be32(f.ucd.command+12)==65536);
     for(unsigned i=0;i<16;i++) {
         assert(f.ucd.prdt[i].high==9);
         assert(f.ucd.prdt[i].low==0x50003000+i*4096);
@@ -108,7 +108,7 @@ int main(void)
     assert(b2l_ufs_result(&f.tr,&f.ucd,3,0)==B2L_UFS_IO_ERROR);
     memset(&f,0,sizeof(f));f.completion=1;memset(cdb,0,sizeof(cdb));cdb[0]=0x35;
     assert(!b2l_ufs_build_read(&f.tr,&f.ucd,0x1000,0x2000,3,0,cdb,0));
-    assert(f.tr.dword[0]==0x01000000 && !f.tr.prdt_length && !f.ucd.command[1]);
+    assert(f.tr.dword[0]==0x01000000 && !f.tr.prdt_length && f.ucd.command[1]==2);
     assert(f.ucd.command[16]==0x35 && f.ucd.command[17]==0);io=io_for(&f);
     assert(!b2l_ufs_execute(&io,&f.tr,&f.ucd,3,0));
     f.tr.dword[2]=1;assert(b2l_ufs_result(&f.tr,&f.ucd,3,0)==B2L_UFS_IO_ERROR);

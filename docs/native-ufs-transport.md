@@ -159,3 +159,15 @@ thread had the whole list mapped. The strategy routine now uses `buf_map_range`:
 after the other for the same list (requests with lists of their own still go side by side).
 `tests/test_ufs_shared_pages.py` runs the adapter with real threads against a model of such a list, and checks that the
 code of boot 144 fails there.
+
+**Round 171, from the stock kernel.** Four things it does and this driver did not:
+
+- *Reads before writes.* Two lists: the reads go first, one write goes after every eight reads, and no more than four of the eight
+  threads carry a write at a time. A program that opens while another writes no longer waits behind everything that was written.
+- *A priority the device understands.* Reads carry the command priority flag, the flush the head of the queue.
+- *Time.* 10 s for a command, 20 s for a flush, as stock (a device that tidies up its cells may take that long).
+- *Again.* A command the device answers with "busy", "queue full" or "unit attention", or that a link error broke, is given again up
+  to five times, 1 to 16 ms apart, instead of failing the file system's request. "B2L UFS: ... came back undone" says so, and
+  "the link sent something again" when the link's own five error counters move.
+
+`tests/test_ufs_queue.py` has scenes for each, and 13 drivers broken on purpose.

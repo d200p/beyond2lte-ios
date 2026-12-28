@@ -587,6 +587,9 @@ static int kernel_thread_start(void (*body)(void *, wait_result_t), void *arg, t
 static void thread_deallocate(thread_t t) { (void)t; }
 void thread_set_thread_name(thread_t thread, const char *name);
 void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; (void)name; }
+void b2l_light_thread(thread_t thread);
+static int on_small_cores;
+void b2l_light_thread(thread_t thread) { (void)thread; on_small_cores++; }
 static thread_t current_thread(void) { return 1; }
 static bool thread_ended;
 static void thread_terminate(thread_t t) { (void)t; thread_ended = true; }

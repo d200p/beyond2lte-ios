@@ -179,7 +179,7 @@ static int media_write(uint64_t lba,uint32_t count,const void*in){
 }
 int b2l_ufs_transport_sync(void){assert(!held);sync_calls++;return sync_error;}
 '''
-    listed = source[source.index("#define B2L_IO_THREADS"):source.index("static struct buf *\nb2l_io_next(void)")]
+    listed = source[source.index("#define B2L_IO_THREADS"):source.index("/* The next one, or none that may be done now")]
     listed = "\n".join(line for line in listed.splitlines() if "LCK_MTX_DECLARE" not in line) + "\n"
     bodies = "static uint64_t b2l_io_edges, b2l_io_later, b2l_io_full;\n" + listed + "\n".join(function(source, name) for name in
                          ("b2l_view", "b2l_io", "b2l_view_pieces", "b2l_view_io", "b2l_open", "b2l_strategy_now", "b2l_io_next", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_probe_data", "b2l_probe_system", "b2l_select_root_slot", "b2l_probe_selected", "b2l_ufs_root_device",
@@ -374,7 +374,7 @@ static void side_by_side_tests(void){
  fixture(4096);for(size_t i=0;i<sizeof(image);i++)image[i]=(unsigned char)(i*5+i/4096);
  memset(b2l_views,0,sizeof(b2l_views));b2l_views[1]=(struct b2l_ufs_view){.base=4096,.size=131072,.sector_size=512,.ready=1,.writable=1};
  b2l_reader.writable_base=4096;b2l_reader.writable_size=131072;
- static unsigned char data[B2L_IO_ROOM+1][8192];struct buf list[B2L_IO_ROOM+1];
+ int wr;static unsigned char data[B2L_IO_ROOM+1][8192];struct buf list[B2L_IO_ROOM+1];
  uint64_t edges=b2l_io_edges;
  struct buf b={.dev=1,.count=8192,.flags=B_READ,.blkno=8,.data=data[0]};b2l_strategy(&b);
  assert(b.completed&&!b.error&&b2l_io_edges==edges&&!memcmp(data[0],image+8192,8192));
@@ -386,22 +386,36 @@ static void side_by_side_tests(void){
  b2l_io_threads=B2L_IO_THREADS;
  for(unsigned round=0;round<3;round++){
   /* A few come and go first: the ring begins elsewhere every time. */
-  for(unsigned i=0;i<=round;i++){b=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.data=data[0]};b2l_strategy(&b);assert(!b.completed&&b2l_io_next()==&b);b2l_strategy_now(&b);assert(b.completed);}
+  for(unsigned i=0;i<=round;i++){b=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.data=data[0]};b2l_strategy(&b);assert(!b.completed&&b2l_io_next(&wr)==&b);b2l_strategy_now(&b);assert(b.completed);}
   unsigned calls=read_calls;woken=0;
   for(unsigned i=0;i<B2L_IO_ROOM;i++){list[i]=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.blkno=8*(i%32),.data=data[i]};b2l_strategy(&list[i]);assert(!list[i].completed);}
-  assert(read_calls==calls&&woken==B2L_IO_ROOM&&b2l_io_held==B2L_IO_ROOM&&b2l_io_full==round);
+  assert(read_calls==calls&&woken==B2L_IO_ROOM&&b2l_io_list[0].held==B2L_IO_ROOM&&b2l_io_full==round);
   /* Full: whoever asks does it, and so does whoever waits. */
   list[B2L_IO_ROOM]=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.data=data[B2L_IO_ROOM]};b2l_strategy(&list[B2L_IO_ROOM]);
   assert(list[B2L_IO_ROOM].completed&&b2l_io_full==round+1);
   b=(struct buf){.dev=1,.count=4096,.flags=B_READ,.data=data[B2L_IO_ROOM]};b2l_strategy(&b);assert(b.completed);
-  for(unsigned i=0;i<B2L_IO_ROOM;i++){struct buf*n=b2l_io_next();assert(n==&list[i]);b2l_strategy_now(n);assert(n->completed&&!n->error&&!memcmp(data[i],image+4096+4096*(i%32),4096));}
+  for(unsigned i=0;i<B2L_IO_ROOM;i++){struct buf*n=b2l_io_next(&wr);assert(n==&list[i]);b2l_strategy_now(n);assert(n->completed&&!n->error&&!memcmp(data[i],image+4096+4096*(i%32),4096));}
   for(unsigned i=0;i<B2L_IO_ROOM;i++)assert(list[i].completed==1);
-  assert(!b2l_io_next());
+  assert(!b2l_io_next(&wr));
  }
  assert(b2l_io_later==3*B2L_IO_ROOM+6);
+ /* Reads and writes: a read first, a write for every eight of them, four writers at most, each kind in its own order. */
+ {
+  struct buf r[20],w[20];unsigned rd=0,wt=0,run=0;
+  for(unsigned i=0;i<20;i++){
+   w[i]=(struct buf){.dev=1,.count=4096,.flags=B_ASYNC,.blkno=8*i,.data=data[i]};b2l_strategy(&w[i]);
+   r[i]=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.blkno=8*i,.data=data[i]};b2l_strategy(&r[i]);
+  }
+  while(rd<20){struct buf*n=b2l_io_next(&wr);if(wr){assert(n==&w[wt]&&run==8);wt++;run=0;b2l_io_writers--;}else{assert(n==&r[rd]);rd++;run++;}}
+  assert(wt==2);for(unsigned i=0;i<B2L_IO_WRITERS;i++){assert(b2l_io_next(&wr)==&w[wt]&&wr);wt++;}
+  assert(!b2l_io_next(&wr)&&!wr&&b2l_io_list[1].held==14&&b2l_io_writers==B2L_IO_WRITERS);          /* the fifth waits for an end */
+  b2l_strategy(&r[0]);assert(b2l_io_next(&wr)==&r[0]&&!wr);                                  /* a read does not */
+  while(wt<20){b2l_io_writers--;assert(b2l_io_next(&wr)==&w[wt]&&wr);wt++;}
+  b2l_io_writers=0;assert(!b2l_io_next(&wr));b2l_io_later-=41;
+ }
  /* An error is the request's own, told when it is done. */
  fault_call=read_calls+1;b=(struct buf){.dev=1,.count=4096,.flags=B_READ|B_ASYNC,.data=data[0]};b2l_strategy(&b);assert(!b.completed&&!b.error);
- b2l_strategy_now(b2l_io_next());assert(b.completed&&b.error==EIO&&b.resid==4096);fault_call=0;b2l_io_threads=0;
+ b2l_strategy_now(b2l_io_next(&wr));assert(b.completed&&b.error==EIO&&b.resid==4096);fault_call=0;b2l_io_threads=0;
  /* Every question of vfs_init_io_attributes has an answer. */
  uint64_t v=99;assert(!b2l_ioctl_common(1,DKIOCGETMAXBYTECOUNTREAD,(void*)&v,0)&&v==B2L_UFS_MAX_IO_BYTES);
  assert(!b2l_ioctl_common(1,DKIOCGETMAXSEGMENTCOUNTREAD,(void*)&v,0)&&v==B2L_UFS_MAX_IO_BYTES/PAGE_SIZE);

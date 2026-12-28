@@ -51,11 +51,14 @@
 #include "b2l_power_meter.h"
 #include "b2l_touch_power.h"
 #include "b2l_gpu_power.h"
+#include "b2l_guard.h"
 #include "b2l_cores.h"
 #include "b2l_rtc.h"
 #include "../../../bsd/dev/ssp/b2l_hub_supply.h"
 #include "B2LSurface.h"
 extern "C" void thread_set_thread_name(thread_t, const char *);
+/* a service nobody waits for: on the small cores, unless they are full (osfmk/arm64/b2l_acpm_dvfs.c; b2l_light=0) */
+extern "C" void b2l_light_thread(thread_t);
 
 extern "C" void b2l_cores_want(bool less);            /* B2LCPU.cpp; nothing before its trial */
 extern "C" void b2l_bus_rests(void);
@@ -299,8 +302,13 @@ b2l_bo_va_page(uint64_t va)
 #define B2L_GPU_BOOST_KHZ      433000          /* the stock tree's sustainable level */
 #define B2L_GPU_UNGUARDED_KHZ  325000          /* the most without a temperature */
 #define B2L_GPU_MAX_KHZ        702000
-#define B2L_GPU_HOT_C          85
-#define B2L_GPU_COOL_C         75
+#define B2L_GPU_HOT_C          85              /* a step of b2lGpuHeat[] down at each look from here on */
+#define B2L_GPU_COOL_C         80              /* and one up */
+#define B2L_GPU_MOST_C         90              /* the boot chain's clock at once */
+#define B2L_GPU_TEMP_HOT_NS    500000000ull    /* a look while it is hot or held */
+/* What it may do at each step; 0: whatever is asked for; after them the boot chain's clock. Stock's steps, those its table has. */
+static const uint32_t b2lGpuHeat[] = { 0, 650000, 572000, 433000, 325000 };
+#define B2L_GPU_HEAT_LAST      ((unsigned)(sizeof(b2lGpuHeat) / sizeof(b2lGpuHeat[0])))
 /* S10 port: 80 (fork: 76). Boot 17 reached 80 C and spent its busiest windows
  * at 1820 MHz; B2L_CPU_ALL_HOT_C still sends every cluster to boot rates. */
 #define B2L_CPU_BIG_FIRST_C    80              /* the big sensor: that cluster steps down from here */
@@ -470,7 +478,8 @@ class B2LMali : public IOService {
 	volatile uint32_t *acpmMailboxBase, *acpmSramBase;
 	struct b2l_acpm_io acpm;
 	struct b2l_acpm_channel acpmDvfs, acpmTmu, acpmPmic;
-	bool acpmReady, tmuReady, thermalHold, clockChecked, pmicReady;
+	bool acpmReady, tmuReady, clockChecked, pmicReady;
+	unsigned heatStep, heatSaid;
 	uint32_t gpuBaseKHz, gpuBoostKHz, gpuRateKHz, temperatureReads;         /* gpuRateKHz 0: not known */
 	struct b2l_ask clockAsk, sensorAsk;     /* round 144: when to ask again after a lost reply */
 	bool gpuBlind;                          /* the last look at the GPU's sensor got no answer */
@@ -1984,7 +1993,7 @@ B2LMali::acpmStart()
 		release();
 		return;
 	}
-	thread_set_thread_name(thread, "b2l clocks");
+	thread_set_thread_name(thread, "b2l clocks"); b2l_light_thread(thread);
 	thread_deallocate(thread);
 }
 
@@ -1995,7 +2004,10 @@ B2LMali::gpuClock(bool busy)
 		return;
 	}
 	uint32_t most = gpuBlind && gpuBoostKHz > B2L_GPU_UNGUARDED_KHZ ? B2L_GPU_UNGUARDED_KHZ : gpuBoostKHz;
-	uint32_t want = busy && !thermalHold ? most : gpuBaseKHz;
+	if (heatStep > 0 && heatStep < B2L_GPU_HEAT_LAST && b2lGpuHeat[heatStep] < most) {
+		most = b2lGpuHeat[heatStep];
+	}
+	uint32_t want = busy && heatStep < B2L_GPU_HEAT_LAST ? most : gpuBaseKHz;
 	if (want == gpuRateKHz || !b2l_ask_due(&clockAsk, nowNS())) {
 		return;
 	}
@@ -2008,7 +2020,7 @@ B2LMali::checkTemperature()
 {
 	uint64_t now = nowNS();
 
-	if (!acpmReady || !tmuReady || now - lastTemperatureNS < B2L_GPU_TEMP_EVERY_NS || !b2l_ask_due(&sensorAsk, now)) {
+	if (!acpmReady || !tmuReady || now - lastTemperatureNS < (heatStep != 0 ? B2L_GPU_TEMP_HOT_NS : B2L_GPU_TEMP_EVERY_NS) || !b2l_ask_due(&sensorAsk, now)) {
 		return;
 	}
 	lastTemperatureNS = now;
@@ -2023,12 +2035,13 @@ B2LMali::checkTemperature()
 		gpuClock(true);         /* down to what may run without a temperature, now and not at the next pause */
 		return;
 	}
-	if (!thermalHold && g3d >= B2L_GPU_HOT_C) {
-		thermalHold = true;
-		b2l_diag_record("B2L ACPM: g3d %d C, holding boot clock\n", g3d);
-	} else if (thermalHold && g3d <= B2L_GPU_COOL_C) {
-		thermalHold = false;
-		b2l_diag_record("B2L ACPM: g3d %d C, clock released\n", g3d);
+	const unsigned step = b2l_acpm_heat_step(heatStep, g3d, B2L_GPU_HOT_C, B2L_GPU_COOL_C, B2L_GPU_MOST_C, B2L_GPU_HEAT_LAST);
+	if (step != heatStep) {
+		heatStep = step;
+		if (heatSaid < 40) {
+			heatSaid++;
+			b2l_diag_record("B2L ACPM: g3d %d C, its clock held at step %u of %u\n", g3d, step, B2L_GPU_HEAT_LAST);
+		}
 	}
 	if (++temperatureReads % B2L_GPU_STATS_EVERY == 0) {
 		b2l_diag_record("B2L ACPM: g3d %d C big %d C rate %u kHz clean_ms %llu\n", g3d,
@@ -4477,6 +4490,26 @@ b2l_gpu_numbers(struct b2l_gpu_numbers *to)
 		mali->gpuNumbers(to);
 	}
 	return mali != NULL;
+}
+
+/*
+ * Round 171 (b2l_guard.h): the mark under which the power chip says that the battery's voltage falls, as stock has it. was: what
+ * stood there. 0: done; -1: no answer.
+ */
+extern "C" int b2l_pmic_droop(bool set, uint8_t *was);
+extern "C" int
+b2l_pmic_droop(bool set, uint8_t *was)
+{
+	B2LMali *mali = gB2LMaliPresent;
+	if (mali == NULL || !b2l_pmic_take()) {
+		return -1;
+	}
+	int e = mali->pmicCall(B2L_PMIC_FUNC_READ, B2L_PMIC_TYPE_PM, B2L_DROOP_CHIP, 0, 0, was);
+	if (e == 0 && set && (*was & B2L_DROOP_CHIP_MASK) != B2L_DROOP_CHIP_VALUE) {
+		e = mali->pmicCall(B2L_PMIC_FUNC_UPDATE, B2L_PMIC_TYPE_PM, B2L_DROOP_CHIP, B2L_DROOP_CHIP_VALUE, B2L_DROOP_CHIP_MASK, NULL);
+	}
+	b2l_pmic_drop(true);
+	return e;
 }
 
 /*

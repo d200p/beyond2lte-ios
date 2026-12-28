@@ -31,6 +31,8 @@
 #include "b2l_power_meter.h"
 #include "b2l_heat.h"
 extern "C" void thread_set_thread_name(thread_t, const char *);
+/* a service nobody waits for: on the small cores, unless they are full (osfmk/arm64/b2l_acpm_dvfs.c; b2l_light=0) */
+extern "C" void b2l_light_thread(thread_t);
 
 extern "C" int b2l_fb_display_is_off(void);
 extern "C" bool b2l_battery_thermistors(int centi[3], bool known[3]);           /* B2LBattery.cpp */
@@ -208,7 +210,7 @@ B2LSensors::start(IOService *provider)
 		release();
 		return false;
 	}
-	thread_set_thread_name(thread, "b2l meters");
+	thread_set_thread_name(thread, "b2l meters"); b2l_light_thread(thread);
 	thread_deallocate(thread);
 	registerService();
 	b2l_diag_record("B2L HEAT: iOS is %s; the power meters are %s\n", heatMode == 0 ? "not told the heat (b2l_heat=0)" :

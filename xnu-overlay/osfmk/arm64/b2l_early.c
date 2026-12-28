@@ -36,6 +36,7 @@ extern void b2l_smp_dump(void);
 extern void b2l_power_panic_recovery(void);     /* iokit/Kernel/arm/B2LPower.cpp */
 extern void b2l_power_panic_unsaved(void);      /* the same */
 extern void b2l_power_init(void);
+extern void b2l_guard_panic(void);              /* iokit/Kernel/arm/B2LGuard.cpp */
 extern void b2l_fb_panic_show(void);            /* iokit/Kernel/arm/B2LFramebuffer.cpp */
 
 static void
@@ -219,6 +220,7 @@ static void b2l_panic_stack(void)
 static void b2l_panic_record(const char *fmt, va_list *args)
 {
     int saved = b2l_log_panic_flush();
+    b2l_guard_panic();
     if (args) {
         va_list copy;
         va_copy(copy, *args);

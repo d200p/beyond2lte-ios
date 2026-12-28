@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #ifndef B2L_LOG_TEXT_CAPACITY
-#define B2L_LOG_TEXT_CAPACITY (4u*1024u*1024u)
+#define B2L_LOG_TEXT_CAPACITY (1024u*1024u)
 #endif
 #define B2L_LOG_PAGE_BYTES 4096u
 #define B2L_LOG_REGION_BYTES (16u*1024u*1024u)
@@ -13,7 +13,8 @@
 #define B2L_LOG_RECORD_SPAN 3584u
 #define B2L_LOG_BITMAP_BYTES 448u
 #define B2L_LOG_SEQUENCE_LIMIT UINT64_C(0x00ffffffffffffff)
-/* 4 MiB of retained text occupies 32 MiB of atomic sequence-tagged storage. */
+/* 1 MiB of retained text occupies 8 MiB of atomic sequence-tagged storage (round 171; it was four times as much, for ever). It is emptied
+ * every 1, 5 or 20 seconds: only what is said before the disk is there has to find room, and that is a tenth of it. */
 struct b2l_log_ring {
     uint64_t next;
     uint64_t dropped;

@@ -202,22 +202,35 @@ b2l_strategy_now(struct buf *bp)
  * Round 140: a request nobody is waiting for at once (B_ASYNC: what a reader will want next, a file's pages on their
  * way out, the pieces of a long read whose thread then waits for all of them) is done by one of a few threads, and
  * the one that asked goes on. With no room in the list it does it itself, as every request until here.
+ *
+ * Round 171: a list for the reads and one for the writes. Somebody will soon want what is being read, and nobody waits for
+ * pages on their way out, of which a download or the swap sends sixty in a row: reads first, one write for every
+ * B2L_IO_READS_FIRST of them, and never more than B2L_IO_WRITERS of the threads writing (Samsung's kernel: four).
  */
 #define B2L_IO_THREADS 6
+#define B2L_IO_WRITERS 4
+#define B2L_IO_READS_FIRST 8
 #define B2L_IO_ROOM 64
 static LCK_MTX_DECLARE(b2l_io_lock, &b2l_ufs_disk_group);
-static struct buf *b2l_io_list[B2L_IO_ROOM];
-static unsigned b2l_io_first, b2l_io_held, b2l_io_threads;
+static struct { struct buf *bp[B2L_IO_ROOM]; unsigned first, held; } b2l_io_list[2];    /* reads, writes */
+static unsigned b2l_io_threads, b2l_io_writers, b2l_io_passed;
 
+/* The next one, or none that may be done now: whoever ends a write asks again. */
 static struct buf *
-b2l_io_next(void)
+b2l_io_next(int *write)
 {
-	struct buf *bp = NULL;
-	if (b2l_io_held) {
-		bp = b2l_io_list[b2l_io_first];
-		b2l_io_first = (b2l_io_first + 1) % B2L_IO_ROOM;
-		b2l_io_held--;
+	const int writes = b2l_io_list[1].held && b2l_io_writers < B2L_IO_WRITERS;
+	struct buf *bp;
+
+	*write = writes && (!b2l_io_list[0].held || b2l_io_passed >= B2L_IO_READS_FIRST);
+	if (!b2l_io_list[*write].held) {
+		return NULL;
 	}
+	bp = b2l_io_list[*write].bp[b2l_io_list[*write].first];
+	b2l_io_list[*write].first = (b2l_io_list[*write].first + 1) % B2L_IO_ROOM;
+	b2l_io_list[*write].held--;
+	b2l_io_writers += (unsigned)*write;
+	b2l_io_passed = *write || !b2l_io_list[1].held ? 0 : b2l_io_passed + 1;
 	return bp;
 }
 
@@ -226,10 +239,11 @@ b2l_io_thread(__unused void *argument, __unused wait_result_t result)
 {
 	/* Pages on their way out pass here: like the threads that ask for it, this one may use the last of the memory. */
 	(void)set_vm_privilege(TRUE);
-	for (;;) {
+	for (int write = 0;;) {
 		struct buf *bp;
 		lck_mtx_lock(&b2l_io_lock);
-		while ((bp = b2l_io_next()) == NULL)
+		b2l_io_writers -= (unsigned)write;      /* the one it has just ended */
+		while ((bp = b2l_io_next(&write)) == NULL)
 			lck_mtx_sleep(&b2l_io_lock, LCK_SLEEP_DEFAULT, (event_t)&b2l_io_list, THREAD_UNINT);
 		lck_mtx_unlock(&b2l_io_lock);
 		b2l_strategy_now(bp);
@@ -254,10 +268,11 @@ static void
 b2l_strategy(struct buf *bp)
 {
 	if ((buf_flags(bp) & B_ASYNC) && b2l_io_threads) {
+		const int write = !(buf_flags(bp) & B_READ);
 		int taken = 0;
 		lck_mtx_lock(&b2l_io_lock);
-		if (b2l_io_held < B2L_IO_ROOM) {
-			b2l_io_list[(b2l_io_first + b2l_io_held++) % B2L_IO_ROOM] = bp;
+		if (b2l_io_list[write].held < B2L_IO_ROOM) {
+			b2l_io_list[write].bp[(b2l_io_list[write].first + b2l_io_list[write].held++) % B2L_IO_ROOM] = bp;
 			b2l_io_later++;
 			taken = 1;
 			thread_wakeup_one((event_t)&b2l_io_list);

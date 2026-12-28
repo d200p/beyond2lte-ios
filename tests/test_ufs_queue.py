@@ -211,6 +211,7 @@ static struct {
 static int link_up(void) { return !l.asleep && !l.stopped && !l.put_away; }
 static void panic(const char *format, ...) { puts(format); exit(9); }
 /* The registers. */
+static uint32_t link_error[5];
 static uint32_t doorbell, status_bits, enabled, list_low, list_high, task_low, task_high, list_runs, nexus, gathering = 0x80000000u;
 static int (*handler)(void *, unsigned);
 static int no_attach, no_interrupts, fatal_now, takeovers;
@@ -230,6 +231,7 @@ static uint32_t reg_read(uint32_t offset)
     switch (offset) {
     case 0: v = 1u << 24 | 31; break;
     case 0x20: v = status_bits; break;
+    case 0x38: case 0x3c: case 0x40: case 0x44: case 0x48: v = link_error[(offset - 0x38) / 4]; link_error[(offset - 0x38) / 4] = 0; break;
     case 0x24: v = enabled; break;
     case 0x30: v = 7u | (l.uic_ready ? 8u : 0) | l.upmcrs << 8; break;
     case 0x94: case 0x98: case 0x9c: v = l.argument[(offset - 0x94) / 4]; break;
@@ -357,6 +359,8 @@ static uint32_t fail_op = NONE, stick_op = NONE;        /* the next command with
 static uint32_t dice = 12345;
 static uint32_t roll(void) { dice = dice * 1103515245u + 12345u; return dice >> 8; }
 static uint32_t stop_controller, controller_stopped, slow, stuck;
+static uint32_t back_op = NONE, back_times, back_key, back_status = 2, back_kind = 0x70, comes_back;     /* a command sent back undone, so many times */
+static uint64_t back_at[8];
 static uint32_t skip_ops, mixes;                           /* several reads at once: one gets what another asked for */
 
 static void answer(unsigned bell, struct b2l_ufs_utrd *tr, struct b2l_ufs_ucd *ucd, uint32_t ocs)
@@ -379,6 +383,18 @@ static void run(unsigned bell)
     assert(!ucd->response[0] && tr->prdt_length == (bytes + 4095) / 4096 * 16);
     if (cdb[0] == fail_op && skip_ops) skip_ops--;
     else if (cdb[0] == fail_op) { fail_op = NONE; answer(bell, tr, ucd, 7); return; }
+    assert((ucd->command[1] & 0x9f) == (cdb[0] == 0x28 ? 4 : cdb[0] == 0x35 ? 2 : 0));
+    if (cdb[0] == back_op && back_times) {
+        back_times--;
+        if (comes_back < 8) back_at[comes_back] = ticks;
+        comes_back++;
+        ucd->response[7] = (uint8_t)back_status;
+        if (back_status == 2) {
+            ucd->response[33] = 18; ucd->response[34] = (uint8_t)back_kind; ucd->response[back_kind >= 0x72 ? 35 : 36] = (uint8_t)back_key;
+        }
+        answer(bell, tr, ucd, 0);
+        return;
+    }
     if (cdb[0] == 0) { answer(bell, tr, ucd, 0); return; }
     if (cdb[0] == 0x25) {
         uint8_t *to = ram + B2L_UFS_DATA_OFFSET;
@@ -420,7 +436,7 @@ static void *controller(void *unused)
     while (!__atomic_load_n(&stop_controller, __ATOMIC_SEQ_CST)) {
         int raise = 0;
         pthread_mutex_lock(&model);
-        /* 5 us; 200 while nothing is left but the command that never ends, whose five seconds were a million turns. */
+        /* 5 us; 200 while nothing is left but the command that never ends, whose ten seconds were a million turns. */
         const unsigned looked = __atomic_load_n(&looks, __ATOMIC_SEQ_CST);
         if (looked != seen || ++alone == 200) {
             __atomic_store_n(&ticks, ticks + (stuck && !rung ? 200000 : 5000), __ATOMIC_SEQ_CST);
@@ -625,6 +641,38 @@ int main(int argc, char **argv)
         assert(strstr(said, "failed error=2 OCS=0x7") && !host.poisoned && !queue.busy && !queue.given && fail_op == NONE);
         assert(!b2l_ufs_transport_read(600, 128, big[1]) && !memcmp(big[0], big[1], sizeof(big[0])));
     }
+    /* Commands sent back undone: given again, with the same data, and nobody hears of it. */
+    static const struct { uint32_t status, kind, key, times, waits, error; } back[] = {
+        { 0x08, 0, 0, 1, 1, 0 }, { 0x28, 0, 0, 5, 1, 0 }, { 2, 0x70, 6, 2, 0, 0 }, { 2, 0x72, 6, 1, 0, 0 }, { 2, 0x70, 0xb, 5, 0, 0 },
+        { 0x08, 0, 0, 6, 1, EIO }, { 2, 0x70, 3, 1, 0, EIO }, { 2, 0x72, 5, 1, 0, EIO }, { 0x18, 0, 0, 1, 0, EIO } };
+    for (unsigned k = 0; k < sizeof(back) / sizeof(back[0]); k++) for (unsigned what = 0; what < 3; what++) {
+        back_op = what == 0 ? 0x28 : what == 1 ? 0x2a : 0x35;
+        back_status = back[k].status; back_kind = back[k].kind; back_key = back[k].key; comes_back = 0;
+        const uint32_t give_up = back[k].error != 0, tries = give_up && back[k].times == 1 ? 1 : back[k].times;
+        for (uint32_t b = 0; b < 5; b++) fill(big[1] + b * 4096, 640 + b, 1000 + 10 * k + what);
+        said[0] = 0; queue.again = 0;
+        if (what == 2) assert(!b2l_ufs_transport_write(640, 5, big[1]));
+        while (queue.armed) yield();                                    /* (not the later flush) */
+        wait_for(20000000);
+        while (queue.flushing) yield();
+        if (what == 2) assert(!b2l_ufs_transport_write(640, 5, big[1]));
+        back_times = back[k].times;
+        const int got = what == 0 ? b2l_ufs_transport_read(640, 5, big[1]) : what == 1 ? b2l_ufs_transport_write(640, 5, big[1]) : b2l_ufs_transport_sync();
+        back_times = 0; back_op = NONE;
+        assert(got == (int)back[k].error && comes_back == tries && !host.poisoned && !queue.busy && !queue.given);
+        if (!give_up || back[k].times > 1) for (uint32_t b = 1; b < comes_back; b++) assert(!back[k].waits || back_at[b] - back_at[b - 1] >= 1000000u << (b - 1));
+        assert(!strstr(said, "given again") == (give_up && back[k].times == 1) && !strstr(said, "failed error=5") == !give_up);
+        if (what == 1 && !got) for (uint32_t b = 0; b < 5; b++) assert(is(disk[640 + b], 640 + b, 1000 + 10 * k + what));
+        if (what == 2 && !got) assert(is(flash[640], 640, 1000 + 10 * k + what));
+        assert(!b2l_ufs_transport_sync());
+    }
+    /* What the link's layers had to send again is said, and costs nothing. */
+    said[0] = 0;
+    link_error[1] = 0x80000005; status_bits |= 4;
+    assert(!b2l_ufs_transport_read(0, 1, big[1]) && strstr(said, "sent something again, 1 times by now: PHY 0x0 data link 0x80000005") && !(status_bits & 4) && !link_error[1]);
+    said[0] = 0;
+    assert(!b2l_ufs_transport_read(0, 1, big[1]) && !said[0]);
+    assert(!b2l_ufs_transport_write(600, 128, big[0]));
     fail_op = 0x35;
     assert(b2l_ufs_transport_sync() == EIO && queue.kept < queue.wrote);        /* not taken for done */
     assert(!b2l_ufs_transport_sync() && queue.kept == queue.wrote && the_same());
@@ -663,7 +711,7 @@ int main(int argc, char **argv)
     }
 
     PART(3) {
-    /* A command that never ends: its request is told after five seconds, the disk refuses from then on, nobody hangs,
+    /* A command that never ends: its request is told after ten seconds, the disk refuses from then on, nobody hangs,
      * and the slot is never used again. */
     begin(1);
     stick_op = 0x28;
@@ -852,6 +900,9 @@ BROKEN = [
     ('asleep with a command on its way', 'b2l_ufs_queue.h', 'rest.state == B2L_REST_AWAKE && !queue.busy &&', 'rest.state == B2L_REST_AWAKE &&'),
     ('awake until the flush', 'b2l_ufs_queue.h', 'if (now - rest.last < rest.after) {', 'if (queue.armed || now - rest.last < rest.after) {'),
     ('asleep too early', 'b2l_ufs_queue.h', 'if (now - rest.last < rest.after) {', 'if (now < rest.last) {'),
+    ('asked again without a pause', 'b2l_ufs_queue.h', 'if (b2l_ufs_again(ucd) == 2) {', 'if (0) {'),
+    ('a refusal taken for an error', 'b2l_ufs_queue.h', 'error == B2L_UFS_SCSI_ERROR && again && b2l_ufs_again(ucd)', 'again && 0'),
+    ('any refusal given again', 'b2l_ufs_queue.h', 'error == B2L_UFS_SCSI_ERROR && again && b2l_ufs_again(ucd)', 'error == B2L_UFS_SCSI_ERROR && again'),
     ('a panic that does not wake it', 'b2l_ufs_transport.c', '    rest_panic();\n', ''),
     ('put away in the wrong order', 'b2l_ufs_link.h', 'e = b2l_link_command(io, B2L_LINK_DME_EXIT, 0, B2L_LINK_ENDED_EXIT, 0);', 'e = B2L_LINK_OK;'),
     ('the clocks stopped before the rest', 'b2l_ufs_link.h', '\tb2l_link_analogue(io, b2l_link_away, sizeof(b2l_link_away) / sizeof(b2l_link_away[0]));\n', ''),
@@ -912,7 +963,7 @@ def main():
     assert code == 0, code
     if not part or part == ['4']:
         for changed in BROKEN:
-            assert build_and_run(source_of(changed), ['4'], True) != 0, 'not noticed: ' + changed[0]
+            assert build_and_run(source_of(changed), ['1' if 'again' in changed[0] or 'refusal' in changed[0] else '4'], True) != 0, 'not noticed: ' + changed[0]
         print(f'UFS queue: {len(BROKEN)} drivers broken on purpose, all noticed')
 
 

@@ -26,6 +26,8 @@ import struct
 import sys
 
 FDT_MAGIC = 0xD00DFEED
+# Reservations that stock Linux itself gives to its programs (see b2l_ram_ranges.h); prepare-boot-firmware.py says the same.
+GIVEN = ("/reserved-memory/camera", "/reserved-memory/sec_rdx_bootdev")
 KEEP = ("#address-cells", "#size-cells", "reg", "size", "alloc-ranges", "model")
 
 
@@ -131,7 +133,7 @@ def allowlist_overlaps(doc, header_text):
         raise ValueError("no allowlist ranges found in header")
     hits = []
     for path, props in doc.items():
-        if not path.startswith("/reserved-memory/") or "reg" not in props:
+        if not path.startswith("/reserved-memory/") or "reg" not in props or path in GIVEN:
             continue
         raw = bytes.fromhex(props["reg"])
         if len(raw) != 12:

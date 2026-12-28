@@ -24,6 +24,8 @@
 #include "b2l_task_dump.h"
 #include "../../iokit/Kernel/arm/b2l_answer.h"
 extern void thread_set_thread_name(thread_t, const char *);
+/* a service nobody waits for: on the small cores, unless they are full (osfmk/arm64/b2l_acpm_dvfs.c; b2l_light=0) */
+extern void b2l_light_thread(thread_t);
 extern unsigned int real_ncpus;
 /* Scheduler ticks of all CPUs so far, for a load figure over an interval. */
 void b2l_cpu_load_sample(uint64_t*busy,uint64_t*idle)
@@ -931,7 +933,7 @@ int b2l_log_start(const struct b2l_log_sink*sink)
     if(err){__atomic_store_n(&start_state,0,__ATOMIC_RELEASE);return err;}
     thread_t worker; kern_return_t kr=kernel_thread_start(b2l_log_worker,0,&worker);
     if(kr!=KERN_SUCCESS){disk_writer.active=0;__atomic_store_n(&start_state,0,__ATOMIC_RELEASE);return (int)kr;}
-    thread_set_thread_name(worker, "b2l log");
+    thread_set_thread_name(worker, "b2l log"); b2l_light_thread(worker);
     thread_deallocate(worker);__atomic_store_n(&start_state,2,__ATOMIC_RELEASE);
     int pcs=0;(void)PE_parse_boot_argn("b2l_pcs",&pcs,sizeof(pcs));__atomic_store_n(&b2l_pcs_on,pcs!=0,__ATOMIC_RELAXED);
     thread_t sampler;if(kernel_thread_start(b2l_stack_thread,0,&sampler)==KERN_SUCCESS){ thread_set_thread_name(sampler, "b2l samples"); thread_deallocate(sampler); }

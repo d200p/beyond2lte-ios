@@ -38,9 +38,13 @@ extern "C" void b2l_battery_halt_kick(void);
 extern "C" void b2l_shub_quiesce(void);                 /* bsd/dev/b2l_shub.c: the sensor hub in standby */
 extern "C" void b2l_camera_quiesce(void);               /* bsd/dev/b2l_camera.c: a camera still on is switched off */
 extern "C" void b2l_mic_quiesce(void);                  /* B2LMic.h: the microphones off, if they are not already */
+extern "C" void b2l_guard_feed(void);                   /* B2LGuard.cpp: the watchdog, fed and stopped; and what a restart waits for */
+extern "C" void b2l_guard_stop(void);
+extern "C" void b2l_guard_before_restart(void);
 
 static volatile uint8_t *b2l_power_pmu, *b2l_power_gpio;
 static volatile bool b2l_power_to_recovery;
+static uint32_t b2l_power_was[3];
 
 static uint32_t
 pmu_read(void *ctx __unused, uint32_t offset)
@@ -78,7 +82,20 @@ b2l_power_init(void)
 		return;
 	}
 	b2l_power_pmu = (volatile uint8_t *)ml_io_map(B2L_POWER_PMU, B2L_PMU_BYTES);
+	b2l_power_was[0] = pmu_read(NULL, B2L_PMU_RST_STAT);
+	b2l_power_was[1] = pmu_read(NULL, B2L_PMU_INFORM2);
+	b2l_power_was[2] = pmu_read(NULL, B2L_PMU_INFORM3);
 	b2l_power_gpio = (volatile uint8_t *)ml_io_map(B2L_POWER_GPIO, 4096);
+}
+
+/* Round 171: why the chip started, as it was before anything here wrote there, and the two words the last kernel left for the boot chain. */
+extern "C" bool
+b2l_power_started(uint32_t was[3])
+{
+	for (unsigned i = 0; i < 3; i++) {
+		was[i] = b2l_power_was[i];
+	}
+	return b2l_power_gpio != NULL;
 }
 
 /* Round 151: the telephone modem has a power switch of its own in the PMU: [0] what it is set to (bit 0 on), [1] what it is
@@ -121,9 +138,12 @@ b2l_power_halt_restart(unsigned int type)
 		 * (halt_all_cpus), with the interrupts off: it may be a camera's own registers that brought the kernel down. */
 		b2l_camera_quiesce();
 	}
+	b2l_guard_feed();
 	IODelay(B2L_POWER_LOG_DRAIN_US);
+	b2l_guard_before_restart();
 	if (type == kPEHaltCPU) {
 		b2l_power_off(&b2l_power_ops);
+		b2l_guard_stop();       /* nobody feeds it from here on, and off is to stay off */
 		/*
 		 * 2026-11-16: still powered, which a charger does (the phone is
 		 * usually on USB). This used to restart, so iOS came straight back.
@@ -171,8 +191,10 @@ b2l_power_panic_recovery(void)
 
 	(void)PE_parse_boot_argn("b2l_panic_recovery", &wanted, sizeof(wanted));
 	if (!wanted || b2l_power_pmu == NULL || b2l_power_gpio == NULL) {
+		b2l_guard_stop();
 		return;
 	}
+	b2l_guard_before_restart();
 	b2l_power_restart(&b2l_power_ops, true);
 	for (;;) {
 		__builtin_arm_wfi();
@@ -193,9 +215,11 @@ b2l_power_panic_unsaved(void)
 
 	(void)PE_parse_boot_argn("b2l_panic_recovery", &wanted, sizeof(wanted));
 	if (!wanted || b2l_power_pmu == NULL || b2l_power_gpio == NULL) {
+		b2l_guard_stop();
 		return;
 	}
 	for (unsigned s = 0; s < B2L_POWER_READ_S; s++) {
+		b2l_guard_feed();
 		IODelay(1000000);
 	}
 	b2l_power_panic_recovery();

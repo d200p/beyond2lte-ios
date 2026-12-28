@@ -16,6 +16,10 @@ import uuid
 DEVICES = ("beyond2lte", "beyond1lte")
 
 
+# Reserved in the device tree, but given to programs by stock's own kernel: exactly these two places, or none.
+GIVEN = {"/reserved-memory/camera": (0x99000000, 0x1B800000), "/reserved-memory/sec_rdx_bootdev": (0x880000000, 0xAD00000)}
+
+
 def replace_function(source, name, body):
     start = source.index(name + " (")
     brace = source.index("{", start)
@@ -44,6 +48,9 @@ def xnu_memory_profile(source, device="beyond2lte"):
         if len(raw)!=12:raise ValueError("unexpected fixed reservation geometry")
         base=int.from_bytes(raw[:8],'big');size=int.from_bytes(raw[8:],'big')
         if base==0x87000000 and size==0x200000:continue
+        if name in GIVEN:
+            if GIVEN[name]!=(base,size):raise ValueError("a reservation given to XNU has moved")
+            continue
         entries.append('  {"B2L DT '+name.split('/')[-1]+'", 0x%XULL, 0x%XULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},\n'%(base,size))
     # These two low-bank gaps are absent from the live memory nodes.
     for base,size in ((0xBAB00000,0x5500000),(0xE0000000,0x1900000)):
