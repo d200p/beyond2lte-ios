@@ -76,7 +76,7 @@ MUTANTS = [
     ("good hours not counted", "falls-often", "\t\t\t\tfailed = rests = 0;\n", ""),
     ("the time of the reading", "whole", "b2l_shub_taken(now_ns, hub_ns, taken_ns[sensor])", "now_ns"),
     ("the hub's time believed as it is", "whole", "b2l_shub_taken(now_ns, hub_ns, taken_ns[sensor])", "hub_ns"),
-    ("the lamp left as it was after the call", "whole", "\t\t\tproximity_off();\n\t\t}\n\t}\n\tlook_ms", "\t\t}\n\t}\n\tlook_ms"),
+    ("the lamp left as it was after the call", "whole", "\t\t\tproximity_off();\n\t\t}\n\t}\n", "\t\t}\n\t}\n"),
     ("a stale ear after a fall", "silence", "\t\t\trun(&marked);\n\t\t\tproximity_off();\n", "\t\t\trun(&marked);\n"),
     ("the hub put to sleep during a call", "whole", "dark && interval_us[B2L_SENSOR_PROXIMITY] == 0;", "dark;"),
     ("iOS told of a hub that does not run", "falls-silent", "\ttell_motion(false);\n\twhile (", "\twhile ("),

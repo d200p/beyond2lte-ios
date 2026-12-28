@@ -2238,7 +2238,7 @@ index 3ad743f..b038275 100644
 +	    b2l_gic_read(b2l_gicd, 0x000) | 1U);
 +	__builtin_arm_dsb(DSB_SY);
 +	__builtin_arm_isb(ISB_SY);
-+	kprintf("B2L GIC: GICv2 IRQ ready, timer=%u, SGI=1, CNTFRQ=%llu Hz\n",
++	static uint32_t b2l_gic_said; if (__atomic_fetch_add(&b2l_gic_said, 1, __ATOMIC_RELAXED) < 8) kprintf("B2L GIC: GICv2 IRQ ready, timer=%u, SGI=1, CNTFRQ=%llu Hz\n",
 +	    B2L_TIMER_INTID, __builtin_arm_rsr64("CNTFRQ_EL0"));
 +}
 +#elif HAS_GIC_V3

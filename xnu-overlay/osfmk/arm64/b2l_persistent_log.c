@@ -823,9 +823,24 @@ static void b2l_ufs_report(void)
     if(r[0]||r[1])b2l_early_trace("B2L UFS REST: since the last such line the link slept %llu times, %llu ms in all; awake again in %llu us, %llu at most\n",
         r[0],b2l_ufs_us(r[1])/1000,r[0]?b2l_ufs_us(r[2])/r[0]:0,b2l_ufs_us(r[3]));
 }
+/*
+ * Round 171. In a dark that has lasted ten minutes what is told again and again, whoever tells it, comes every ten minutes: the
+ * night of boot 183 wrote 3 MB of it, half of them numbers that had not moved, and woke the disk for each. What happens is told
+ * when it happens, as always. `seconds': how often it comes with the display on.
+ */
+#define B2L_NIGHT_AFTER_S 600
+#define B2L_NIGHT_APART_S 600u
+extern int b2l_dark_drew_lately(void);          /* B2LMali.cpp: pictures for a car */
+static uint32_t night;
+uint32_t b2l_report_apart(uint32_t seconds);
+uint32_t b2l_report_apart(uint32_t seconds)
+{
+    return __atomic_load_n(&night,__ATOMIC_RELAXED)&&b2l_fb_display_is_off()&&seconds<B2L_NIGHT_APART_S?B2L_NIGHT_APART_S:seconds;
+}
 static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
 {
-    unsigned reports=0,ticks=0;
+    unsigned ticks=0;
+    uint64_t told=0,lit=0;
     static uint8_t pages[128*1024] __attribute__((aligned(4096)));
     int resumed=b2l_log_writer_resume(&disk_writer,pages,sizeof(pages));
     b2l_early_trace("B2L LOG: this start is epoch %llu, from record %llu of the region (%d): the starts before it stay until it comes round\n",
@@ -834,13 +849,16 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
         /* For the first 300 s, drain every second (a line of its own each time said nothing any more: round 161). */
         uint64_t up=0;absolutetime_to_nanoseconds(mach_absolute_time(),&up);up/=NSEC_PER_SEC;
         bool early=up<300;
+        if(!b2l_fb_display_is_off()||b2l_dark_drew_lately())lit=up;
+        const bool dark=up-lit>=B2L_NIGHT_AFTER_S;
+        __atomic_store_n(&night,dark,__ATOMIC_RELAXED);
         int err=b2l_log_writer_drain(&disk_writer,&console_ring,128);
         if(err){__atomic_fetch_add(&flush_failures,1,__ATOMIC_RELAXED);__atomic_store_n(&last_error,err,__ATOMIC_RELAXED);}
         /* Outside every storage lock/callback. One bounded progress line per
          * ~30s distinguishes an awake scheduler from silent EL0 execution. */
         if(early){if(++ticks<5)goto sleep;ticks=0;}
-        if(++reports==6){
-            reports=0;
+        if(up-told>=b2l_report_apart(early?28:29)){       /* (30 s: the ticks are 5, and take a little longer) */
+            told=up;
             /* Round 136: all eight numbers were zero in every line of boot 139 (nothing is emulated any more);
              * the line is written only when one of them is not. */
             uint64_t perf[6];b2l_arm64e_perf_snapshot(perf);
@@ -901,7 +919,7 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
             b2l_pcs_report();
         }
 sleep:
-        assert_wait_timeout((event_t)&disk_writer,THREAD_UNINT,early?1:5,NSEC_PER_SEC);
+        assert_wait_timeout((event_t)&disk_writer,THREAD_UNINT,early?1:dark?20:5,NSEC_PER_SEC);
         thread_block(THREAD_CONTINUE_NULL);
     }
 }

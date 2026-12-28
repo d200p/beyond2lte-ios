@@ -82,7 +82,8 @@ int main(void)
 	assert(B2L_SENSORS_DEFAULT == 0x7f && B2L_SENSORS_MOTION == 0xf);
 	/* the steps are counted in a pocket too, and make the thread look no more often */
 	assert(b2l_shub_period(B2L_SENSOR_STEPS, 0, 0x7f, true) == 200 && b2l_shub_period(B2L_SENSOR_STEPS, 1000, 0x7f, false) == 200 && b2l_shub_period(B2L_SENSOR_STEPS, 1000, 0x3f, false) == 0);
-	{ uint32_t p[B2L_SENSORS] = { 0 }; p[B2L_SENSOR_STEPS] = 200; assert(b2l_shub_look_ms(p) == B2L_SHUB_IDLE_MS); p[0] = 60; assert(b2l_shub_look_ms(p) == 15); }
+	{ uint32_t p[B2L_SENSORS] = { 0 }; p[B2L_SENSOR_STEPS] = 200; assert(b2l_shub_look_ms(p, false) == B2L_SHUB_IDLE_MS && b2l_shub_look_ms(p, true) == B2L_SHUB_IDLE_MS); p[0] = 60; assert(b2l_shub_look_ms(p, false) == 15 && b2l_shub_look_ms(p, true) == 30);
+	  p[0] = 200; assert(b2l_shub_look_ms(p, false) == 25 && b2l_shub_look_ms(p, true) == 100); p[0] = 1000; assert(b2l_shub_look_ms(p, true) == 100); p[0] = 5; assert(b2l_shub_look_ms(p, true) == 3); }
 	/* round 149, the panel's own light: in a dim room the lowest of 1.6 s; by day the last; dark at once, bright after it */
 	struct b2l_lux l = { { 0 }, 0, 0, 0 };
 	uint64_t ms = 5000;

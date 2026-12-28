@@ -29,6 +29,7 @@ extern "C" void b2l_power_request_recovery(void);
 extern "C" void b2l_hid_touch(int,int,int,int);
 extern "C" void b2l_native_cache_input_activity(void);
 extern "C" int b2l_fb_display_is_off(void);
+extern "C" uint32_t b2l_report_apart(uint32_t seconds);  /* osfmk/arm64/b2l_persistent_log.c: rarer in a long dark */
 extern "C" void b2l_fb_answer_finger(int);       /* B2LFramebuffer.cpp: how the screen answers */
 extern "C" void b2l_cpu_touch_boost(void);      /* B2LMali.cpp: the CPUs up at once */
 /* Boot 62: with the display off the touch reads went on, 50 a second at about
@@ -452,7 +453,7 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     if(work>s->maxPollWorkUS)s->maxPollWorkUS=work;
     /* Boot 92: every 10 s while touched, every 2 minutes at rest (12 % of a
      * 9-hour log was this line with nothing changed). */
-    if(end-s->lastDiagnostic>=(s->updateCount!=s->lastDiagnosticUpdates?10000000ULL:120000000ULL)){
+    if(end-s->lastDiagnostic>=(s->updateCount!=s->lastDiagnosticUpdates?10000000ULL:b2l_report_apart(120)*1000000ULL)){
         s->lastDiagnostic=end;s->lastDiagnosticUpdates=s->updateCount;
         b2l_diag_record("B2L INPUT PERF: sec=%llu polls=%llu wire=%llu updates=%llu bulk=%llu max_pending=%u transfer_failures=%llu max_gap_us=%llu max_work_us=%llu max_transfer_us=%llu bus_us=%llu enabled=%d init_attempts=%u init_pending=%d slow_bus=%d line low=%u high=%u empty=%u skipped=%llu\n",
             end/1000000,s->pollCount,s->eventCount,s->updateCount,s->bulkCount,

@@ -183,6 +183,7 @@ static uint32_t wifi_dark_ms = 50;
  * Round 164: and the whole chip while nothing passes (b2l_wifi_sleep.h). Asked for by B2LBattery.cpp, which waits for the answer.
  */
 extern int b2l_dark_drew_lately(void);  /* B2LMali.cpp */
+extern uint32_t b2l_report_apart(uint32_t seconds);     /* b2l_persistent_log.c: rarer in a long dark */
 static uint32_t wifi_doze_on = 1;
 static unsigned wifi_doze_losses, wifi_doze_said;
 static unsigned wifi_deep_other;
@@ -3862,7 +3863,7 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
         if (step) delay_for_interval(step, NSEC_PER_MSEC);
         ms += step;
         /* (round 135: a link's first report after 15 s, for the links that last less than a minute: a car's) */
-        if (ms - reported >= (reported ? 60000u : 15000u)) {
+        if (ms - reported >= (reported ? b2l_report_apart(60) * 1000u : 15000u)) {
             reported = ms;
             wlog("mode 25: after about %u s: %u frames received, %u sent (%u not sent, %u in flight, %u completed, %u "
                 "given up on, %u completions not ok); group keys renewed %u\n", ms / 1000, j->rx_cmplt - rx_start, sent,

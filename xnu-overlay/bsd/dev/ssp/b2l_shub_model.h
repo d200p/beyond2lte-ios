@@ -111,9 +111,10 @@ b2l_lux_outside(struct b2l_lux *l, uint32_t lux, uint64_t now_ms)
 }
 
 /* how long the hub's thread sleeps between two looks at the hub's line, in ms: a quarter of the fastest sensor's period.
- * The step counter has none: it speaks when there were steps, and nobody waits for it. */
+ * The step counter has none: it speaks when there were steps, and nobody waits for it. Round 171: with the display off half a
+ * period, 0.1 s: forty looks a second, all night, were for the four or five readings a second somebody asks for then. */
 static inline uint32_t
-b2l_shub_look_ms(const uint32_t period[B2L_SENSORS])
+b2l_shub_look_ms(const uint32_t period[B2L_SENSORS], bool dark)
 {
 	uint32_t least = 0;
 
@@ -125,8 +126,8 @@ b2l_shub_look_ms(const uint32_t period[B2L_SENSORS])
 	if (least == 0) {
 		return B2L_SHUB_IDLE_MS;
 	}
-	least /= 4;
-	return least < 3 ? 3 : least > 25 ? 25 : least;
+	least /= dark ? 2 : 4;
+	return least < 3 ? 3 : least > (dark ? 100u : 25u) ? (dark ? 100u : 25u) : least;
 }
 
 /*

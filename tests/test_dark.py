@@ -210,4 +210,12 @@ assert len(set(marks)) == 10
 for m in order:
     assert m == "BUS" or "m == B2L_DARK_%s && b2l_try_begin(" % m in driver, m
 assert "python3 tests/test_dark.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()
+# round 171: what is told again and again comes rarely in a dark that has lasted, whoever tells it, and at once when the display is on again
+log = (ROOT / "xnu-overlay/osfmk/arm64/b2l_persistent_log.c").read_text(encoding="utf-8")
+assert "&night,__ATOMIC_RELAXED)&&b2l_fb_display_is_off()&&seconds<B2L_NIGHT_APART_S?B2L_NIGHT_APART_S:seconds" in log
+assert "if(!b2l_fb_display_is_off()||b2l_dark_drew_lately())lit=up;" in log and "early?1:dark?20:5,NSEC_PER_SEC" in log
+for who, how in (("osfmk/arm64/b2l_wifi_diag.c", "b2l_report_apart(60) * 1000u"), ("iokit/Kernel/arm/B2LInput.cpp", "b2l_report_apart(120)*1000000ULL"),
+                 ("iokit/Kernel/arm/B2LMali.cpp", "(b2l_report_apart(1) - 1) * 1000000000ull")):
+    assert (ROOT / "xnu-overlay" / who).read_text(encoding="utf-8").count(how) == 1, who
+
 print(r.stdout.strip())

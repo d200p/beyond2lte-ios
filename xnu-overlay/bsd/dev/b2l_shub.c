@@ -1380,7 +1380,8 @@ set_rates(bool dark)
 			proximity_off();
 		}
 	}
-	look_ms = b2l_shub_look_ms(period);
+	/* (dark because the phone is at an ear is no rest: the hub says when the ear is gone) */
+	look_ms = b2l_shub_look_ms(period, dark && period[B2L_SENSOR_PROXIMITY] == 0);
 	return all;
 }
 

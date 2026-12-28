@@ -90,6 +90,7 @@ static const struct {
 	{ "cl2", B2L_DVFS_CPUCL2, 1378000, 2080000, 520000, 0xc0, true },
 };
 extern "C" int b2l_fb_display_is_off(void);
+extern "C" uint32_t b2l_report_apart(uint32_t seconds);         /* osfmk/arm64/b2l_persistent_log.c: rarer in a long dark */
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 /* Round 148, for the Wi-Fi radio's sleep (b2l_wifi_doze.h): something was drawn for another display, a car's, in the last
  * five minutes. A still picture there draws nothing, and its next touch must not wait for the network's beacon. */
@@ -1680,7 +1681,7 @@ B2LMali::clusterBoost()
 				b2l_diag_record("B2L ACPM: hottest %d C, CPUs %s\n", hottest, hold ? "held at boot clocks" : "released");
 				holding = hold;
 			}
-			if (++reads % B2L_CPU_REPORT_READS == 0) {
+			if (++reads % B2L_CPU_REPORT_READS == 0 && passed - reported >= (b2l_report_apart(1) - 1) * 1000000000ull) {
 				b2l_diag_record("B2L ACPM: cpu big %d mid %d little %d g3d %d C load %u%% big %u kHz changes=%u holding=%d "
 				    "busiest %u %u %u%% mid %u little %u kHz touches=%u raised %llu %llu %llu%% of %llu s\n",
 				    temperatures[B2L_TMU_BIG], temperatures[B2L_TMU_MID], temperatures[B2L_TMU_LITTLE],
