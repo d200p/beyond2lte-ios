@@ -121,6 +121,7 @@ static uint32_t apfs_rw_marks = 1;      /* round 161: only the files that may ha
 #define APFS_RW_CLONE_STEP      1024            /* blocks of a clone copied in one (S10 port): 4 MB */
 #define APFS_RW_SETTLE_US       50000           /* no write for so long: nobody is in the middle of one (rw_clone_hold) */
 #define APFS_RW_SETTLE_MOST_US  500000          /* ...and a clone waits no longer than this for it */
+#define APFS_RW_SETTLE_FROM     (1u << 20)      /* a file smaller than this is cloned as it is: iOS's own settings and notes */
 #define APFS_RW_MAX_XATTR       (16u << 20)
 #define APFS_RW_IO_MAX          (1u << 20)      /* one device request */
 
@@ -1972,7 +1973,7 @@ rw_clone_hold(vnode_t vp)
 
 	for (;;) {
 		lck_rw_lock_exclusive(&node->n_size);
-		if (vp->v_writecount <= 0 || node->n_wrote_at == 0 || rw_us(node->n_wrote_at) >= APFS_RW_SETTLE_US ||
+		if (vp->v_writecount <= 0 || node->n_wrote_at == 0 || ubc_getsize(vp) < (off_t)APFS_RW_SETTLE_FROM || rw_us(node->n_wrote_at) >= APFS_RW_SETTLE_US ||
 		    rw_us(t0) >= APFS_RW_SETTLE_MOST_US) {
 			break;
 		}

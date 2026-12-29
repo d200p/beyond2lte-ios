@@ -89,6 +89,7 @@ struct b2l_panel_power {
 	uint32_t clock;                 /* the link's */
 	uint32_t times, bad;
 	const char *why;                /* of the last thing that went wrong; NULL: nothing did */
+	uint32_t unread;                /* the window that did not come whole: its register << 16 | how many bytes did; 0: all did */
 	uint8_t keep[B2L_PP_KEPT];
 };
 
@@ -380,7 +381,7 @@ static const uint8_t b2l_pp_open[] = { 0xf0, 0x5a, 0x5a }, b2l_pp_shut[] = { 0xf
 
 /* The windows as the panel has them, into `to'. The registers are read from their first byte: this panel knows no other way. */
 static inline bool
-b2l_pp_windows_read(const struct b2l_pp_io *io, uint8_t to[B2L_PP_KEPT])
+b2l_pp_windows_read(struct b2l_panel_power *p, const struct b2l_pp_io *io, uint8_t to[B2L_PP_KEPT])
 {
 	uint8_t all[B2L_PP_LONGEST];
 	bool good = io->send(io->ctx, b2l_pp_open, sizeof(b2l_pp_open));
@@ -388,7 +389,11 @@ b2l_pp_windows_read(const struct b2l_pp_io *io, uint8_t to[B2L_PP_KEPT])
 
 	for (unsigned w = 0; w < B2L_PP_WINDOWS && good; w++) {
 		const uint32_t most = b2l_pp_windows[w].from + (uint32_t)b2l_pp_windows[w].bytes;
-		good = io->ask(io->ctx, b2l_pp_windows[w].reg, all, most) == most;
+		const uint32_t came = io->ask(io->ctx, b2l_pp_windows[w].reg, all, most);
+		good = came == most;
+		if (!good) {
+			p->unread = (uint32_t)b2l_pp_windows[w].reg << 16 | (came & 0xffffu);
+		}
 		for (uint32_t i = 0; i < b2l_pp_windows[w].bytes && good; i++) {
 			to[at + i] = all[b2l_pp_windows[w].from + i];
 		}
@@ -406,7 +411,7 @@ b2l_pp_keep(struct b2l_panel_power *p, const struct b2l_pp_io *io, uint32_t line
 	if (p->kept) {
 		return true;
 	}
-	if (!b2l_pp_windows_read(io, p->keep) || !b2l_pp_windows_read(io, again)) {
+	if (!b2l_pp_windows_read(p, io, p->keep) || !b2l_pp_windows_read(p, io, again)) {
 		p->why = "the panel's own setup cannot be read";
 		return false;
 	}
@@ -427,12 +432,12 @@ b2l_pp_keep(struct b2l_panel_power *p, const struct b2l_pp_io *io, uint32_t line
 
 /* How many of the kept bytes the panel does not have now; more than there are: it does not answer. */
 static inline uint32_t
-b2l_pp_missing(const struct b2l_panel_power *p, const struct b2l_pp_io *io)
+b2l_pp_missing(struct b2l_panel_power *p, const struct b2l_pp_io *io)
 {
 	uint8_t now[B2L_PP_KEPT];
 	uint32_t n = 0;
 
-	if (!b2l_pp_windows_read(io, now)) {
+	if (!b2l_pp_windows_read(p, io, now)) {
 		return B2L_PP_KEPT + 1;
 	}
 	for (uint32_t i = 0; i < B2L_PP_KEPT; i++) {

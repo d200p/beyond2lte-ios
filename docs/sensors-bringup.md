@@ -142,8 +142,9 @@ images, was run in an emulator with 0 and with 0x20. What differs, beside the wo
 of abilities, is the set of
 sensors, an antenna's number for a satellite receiver that is not there, one
 number in CoreLocation whose use is not known, and locationd's list of position
-providers. The library writes that list itself: empty, as it is today, or Wi-Fi
-alone when the kernel tells locationd the model. Thirteen readers
+providers. The library writes that list itself: empty, or, when the kernel tells
+locationd the model, what an iPhone has but the cells (until round 173 it was
+Wi-Fi alone: [location](location.md)). Thirteen readers
 (eight in locationd, all of satellite positioning, five in CoreLocation) could
 not be followed to their end.
 

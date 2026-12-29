@@ -158,6 +158,10 @@ MUTANTS = [
 ]
 
 
+# "2/3": the second third of the broken variants, for the Macs that need more than a quarter of an hour for all of them
+PART, PARTS = (int(x) for x in (sys.argv[1] if len(sys.argv) > 1 else "1/1").split("/"))
+
+
 def build(folder, text, *more):
     folder.mkdir()
     (folder / "driver.h").write_text(text, encoding="utf-8", newline="\n")
@@ -187,7 +191,7 @@ with tempfile.TemporaryDirectory() as tmp:
         failed = [name for name, r in pool.map(scene, SCENES) if r.returncode != 0 and (print(name, r.stdout[-5000:], r.stderr[-3000:]) or True)]
         if failed:
             sys.exit(f"failed: {', '.join(failed)}")
-        missed = [what for what, code in pool.map(broken, range(len(MUTANTS))) if code == 0]
+        missed = [what for what, code in pool.map(broken, range(PART - 1, len(MUTANTS), PARTS)) if code == 0]
         assert not missed, f"not caught: {missed}"
 
 # the power chip and the shared pins: one bus lock, one pins lock, for the light, Bluetooth and the cameras

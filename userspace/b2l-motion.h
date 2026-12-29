@@ -35,9 +35,12 @@
  * untouched; anything else and nothing at all is written. Nothing of the image's code is changed. The abilities go
  * before the type: whoever finds the type finds them there.
  *
- * locationd has one more answer that hangs on the type: the set of its position providers, which with 0x20 would name
- * a GPS receiver this phone's iOS does not have. It is written down first: none, as today; or Wi-Fi alone in a kernel
- * that tells locationd the model (/product product-id), which is there for positions made of the networks around.
+ * locationd has one more answer that hangs on the type: the set of its position providers. It is written down first:
+ * none, or in a kernel that tells locationd the model (/product product-id) the ones an iPhone has but the cells, there
+ * being no modem. Until round 172 it was Wi-Fi alone, from the days before the satellites (round 144): the locationd
+ * that is started again for the sensors had no GPS and no accessory for the rest of the boot. Its gpsd was never asked
+ * again after the fourth minute, in every boot that has a log, and a car that offers its own position to CarPlay
+ * (26 times in one morning, boot 185) was not listened to. The bits, by who reads them in locationd.
  *
  * The kernel says whom to tell and what is there: the sysctl kern.b2l_sensors (bsd/dev/b2l_shub.c), 0 until the hub has
  * started and its sensors are found, and again when it is given up. It is read once, at a program's start: one that
@@ -62,7 +65,11 @@
 #define B2L_MOTION_APPS 0x100           /* the apps are to be told */
 #define B2L_MOTION_LOCATIOND 0x200
 #define B2L_MOTION_PROVIDERS 0xffffffffu /* in the table: motion_providers, below */
-#define B2L_MOTION_WIFI 0x2u            /* the providers' bit of the Wi-Fi one ("@ClxWifi, supported") */
+#define B2L_MOTION_WIFI 0x2u            /* the providers' bit of the Wi-Fi one ("@ClxWifi, supported"); 0x1 is the cells' */
+#define B2L_MOTION_GPS 0x8u             /* the satellites, by gpsd */
+#define B2L_MOTION_ACCESSORY 0x10u      /* an accessory's position: a car's, in CarPlay */
+#define B2L_MOTION_FENCES 0xa500u       /* 8 places to be told about, 10 the networks joined kept with their place, 13 and 15 as every iPhone */
+#define B2L_MOTION_SOURCES (B2L_MOTION_WIFI | B2L_MOTION_GPS | B2L_MOTION_ACCESSORY | B2L_MOTION_FENCES)
 #define B2L_MOTION_NEEDED 0xf           /* accelerometer, gyroscope, magnetometer and barometer: the type promises all four */
 
 struct motion_answer {

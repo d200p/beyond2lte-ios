@@ -29,6 +29,7 @@ PROGRAM = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 static const char *program, *console;
@@ -50,6 +51,8 @@ static void *dlsym(void *where, const char *symbol)
 	assert(where == RTLD_DEFAULT && strcmp(symbol, "hakios_camera_say") == 0);
 	return camera_library ? &camera_library : NULL;
 }
+static const char *kept_at = "/System/Library/a";
+static int _NSGetExecutablePath(char *to, uint32_t *size) { return (size_t)snprintf(to, *size, "%s", kept_at) < *size ? 0 : -1; }
 #define say(...) ((void)snprintf(line, sizeof(line), __VA_ARGS__))
 static char line[256];
 NAMED
@@ -80,6 +83,12 @@ main(void)
 	camera_library = true;
 	assert(shown("cameracaptured", NULL, 2) && strstr(line, "for the viewfinder") != NULL);
 	assert(!shown("cameracaptured", NULL, 1) && !shown("cameracaptured", "-cameracaptured", 2) && !shown("Camera", NULL, 2));
+	/* an app the owner installed: from its first start, unless the console says no */
+	assert(!shown("Spotube", NULL, 2));
+	kept_at = "/private/var/containers/Bundle/Application/0/Spotube.app/Spotube";
+	assert(shown("Spotube", NULL, 2) && strstr(line, "installed app") != NULL && !shown("Spotube", NULL, 1) && !shown("Spotube", "-Spotube", 2));
+	kept_at = "/var/containers/Bundle/Application/0/A.app/A";
+	assert(shown("A", NULL, 2));
 	puts("shown the device: ok");
 	return 0;
 }

@@ -290,7 +290,8 @@ AppleCLCD::powerTrial(bool first)
 	const uint8_t answer = fPower.answer;
 	IOLockUnlock(fPanelLock);
 	if (end != NULL) {
-		b2l_diag_record("B2L PANEL POWER: it keeps its power, as before: %s\n", end);
+		b2l_diag_record("B2L PANEL POWER: it keeps its power, as before: %s (register %#x gave %u bytes)\n", end,
+		    fPower.unread >> 16, fPower.unread & 0xffffu);
 	}
 	return answer == B2L_PP_NOT_TRIED ? -1 : answer != B2L_PP_NEVER;
 }

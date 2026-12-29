@@ -984,6 +984,7 @@ on_twist(void)
  */
 #define SWING_SAMPLES           160
 #define SWING_FROM              (25 * 256)      /* 25 degrees a second about any axis */
+#define SWING_G                 65536ll         /* what v counts in one g */
 static int16_t swing[SWING_SAMPLES][8];         /* 4096 a g; 16 a degree a second; ms since the sample before, and since the turn's */
 static unsigned swinging;
 
@@ -997,6 +998,13 @@ swing_note(const int32_t v[3], uint64_t ns)
 		return;
 	}
 	before = ns;
+	/* Round 173: boot 185's was a phone being picked up, up to 3 g of the hand's own, and nothing could be made of it. The
+	 * accelerometer is to feel the ground and little else from the first sample to the last; else it is begun again. */
+	const int64_t square = (int64_t)v[0] * v[0] + (int64_t)v[1] * v[1] + (int64_t)v[2] * v[2];
+	if (square < SWING_G * SWING_G / 100 * 85 || square > SWING_G * SWING_G / 100 * 115) {
+		swinging = 0;
+		return;
+	}
 	if (swinging == 0 && twist.w[0] < SWING_FROM && twist.w[0] > -SWING_FROM && twist.w[1] < SWING_FROM && twist.w[1] > -SWING_FROM &&
 	    twist.w[2] < SWING_FROM && twist.w[2] > -SWING_FROM) {
 		return;
@@ -1015,23 +1023,6 @@ swing_note(const int32_t v[3], uint64_t ns)
 
 		say("a turn, %u: %d %d %d, %d %d %d, %d %d; %d %d %d, %d %d %d, %d %d\n", k, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
 		    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
-	}
-}
-
-/* iOS has a reading: how long it waited, for the first few times */
-static void
-light_first(uint64_t now)
-{
-	static unsigned said;
-	const uint64_t asked = light_asked_ms;
-
-	if (asked == 0) {
-		return;
-	}
-	light_asked_ms = 0;
-	if (said < 12) {
-		said++;
-		say("light: the first reading %llu ms after iOS asked%s\n", now - asked, light_old_sent ? ", the last one before the dark given meanwhile" : "");
 	}
 }
 
@@ -1135,7 +1126,7 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 		due = interval_us[sensor] != 0 || shub_hid_als_due(&als, (uint32_t)v[0], ms * 1000);
 		if (due) {
 			shub_hid_als_sent(&als, (uint32_t)v[0], ms * 1000);
-			light_first(ms);
+			light_asked_ms = 0;
 		}
 		break;
 	case B2L_SENSOR_PROXIMITY:

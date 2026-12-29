@@ -735,7 +735,7 @@ motion_start(void)
 		return;
 	}
 	if (strcmp(getprogname(), "locationd") == 0 && motion_model_told()) {
-		motion_providers = B2L_MOTION_WIFI;
+		motion_providers = B2L_MOTION_SOURCES;
 	}
 	motion_counts = (sensors & B2L_MOTION_STEPS) != 0 ? B2L_MOTION_STEPS_BIT : 0;
 	motion_heard = motion_say_soon;

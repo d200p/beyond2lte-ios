@@ -50,7 +50,9 @@ python3 tests/test_ufs_queue.py 1 #290
 python3 tests/test_ufs_queue.py 2 #290
 python3 tests/test_ufs_queue.py 3 #290
 python3 tests/test_ufs_queue.py 4 #40
-python3 tests/test_camera_driver.py #255
+python3 tests/test_camera_driver.py 1/3 #330
+python3 tests/test_camera_driver.py 2/3 #330
+python3 tests/test_camera_driver.py 3/3 #330
 python3 tests/test_wifi_gen1.py #190
 python3 tests/test_mfc_session.py #140
 python3 tests/test_apfs_rw.py #190

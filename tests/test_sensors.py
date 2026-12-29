@@ -144,10 +144,6 @@ assert "enum { B2L_TMU_BIG, B2L_TMU_MID, B2L_TMU_LITTLE, B2L_TMU_G3D, B2L_TMU_IS
 assert "{ B2L_THERM_BATTERY, B2L_THERM_CHARGER, B2L_THERM_USB }" in battery
 # the PMICs' door lets nothing else through, and says which chip
 assert "!b2l_meter_may_write(speedy, reg)" in mali and "(uint32_t)(speedy & 0xf) << 12" in mali
-# round 171: every supply once a boot, in a dark that lasted, by the thread that reads the meters; theirs again whatever ends it
-every = driver[driver.index("B2LSensors::everySupply()"):driver.index("\nB2LSensors::run()")]
-assert every.index("good = b2l_fb_display_is_off() != 0;") < every.index("meters = b2l_meter_start(B2L_METER_MAIN") < every.index("readAt[0] = readAt[1] = 0;") < every.index("B2L RAILS")
-assert "return" not in every[:every.index("return good;")] and driver.count("everySupply();") == 2 and "!everyDone && now - darkSince >= B2L_SENSORS_EVERY_AFTER_MS" in driver
 assert "python3 tests/test_sensors.py" in (ROOT / "scripts/ci/host-tests.sh").read_text()
 hub = (HERE / "B2LReports.cpp").read_text(encoding="utf-8")
 assert "count > HUB_INTERESTS || size < 8 + (size_t)count * sizeof(hubInterest)" in hub and "Apple Public Source License 2.0" in hub

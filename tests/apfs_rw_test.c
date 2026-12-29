@@ -1523,6 +1523,18 @@ case_settled(void)
 	CHECK(clone_name(vp, root, "of a log", &dst) == 0);
 	CHECK(attribute(dst, 0) == attribute(vp, 0) && times_slept >= 45 && times_slept <= 51);
 	vnode_put(dst);
+	/* a small file is not waited for, whoever writes it */
+	{
+		vnode_t small = opened(root, "settings", VREG);
+
+		CHECK(put_bytes(small, 0, bytes, 448, 0) == 0);
+		small->v_writecount = 1;
+		times_slept = 0;
+		CHECK(clone_name(small, root, "settings now", &dst) == 0 && times_slept == 0 && attribute(dst, 0) == 448);
+		vnode_put(dst);
+		small->v_writecount = 0;
+		vnode_put(small);
+	}
 	/* one that stopped long ago with the file still open; and one that has closed it just now */
 	model_now += 50 * NSEC_PER_MSEC;
 	times_slept = 0;

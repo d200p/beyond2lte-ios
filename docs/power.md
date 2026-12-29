@@ -343,8 +343,7 @@ Wi-Fi chip slept 97 % of it and the disk's link 29.5 s of every 30. The eleven s
 own error is taken off (85 counts of the main chip's with nothing to measure). The other 200 to 250 hang on the battery itself or on supplies
 no meter was ever pointed at: the two chips have 56.
 
-- **`B2L RAILS`** (`b2l_power_meter.h`, `B2LSensors::everySupply`): once a boot, after 40 minutes of dark, the meters go round all 56, eight and
-  three at a time, 45 s each. Counts, not milliwatts: the unit differs from supply to supply. To be taken out when it has answered.
+- **All 56 were read once**, in the dark of boot 185 (`B2L RAILS`, gone since round 173). Counts, not milliwatts: the unit differs from supply to supply.
 - **The panel without power** (`b2l_panel_power.h`, `B2LPanelPower.h`). In the recovery, with the display off, the stock kernel has the display's three
   supplies (1.6, 1.8 and 3.0 V) off. This one had the panel asleep with all of them on. Now, when the panel has slept, the link goes to its
   lowest state, its reset goes low and the supplies go; for the next picture they come back, and what the panel had been told is told again.

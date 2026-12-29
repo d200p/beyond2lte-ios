@@ -90,9 +90,10 @@ int main(void)
 	plain(); motion_image_loaded((const struct mach_header *)image(loc), slide + 0x4000); assert(heard == 1);
 	plain(); how.prot = 1; LOADED(); assert(heard == 2 && heard_with == 4 << 8);
 	motion_heard = NULL;
-	/* a kernel that tells locationd the model: Wi-Fi, and nothing else */
-	plain(); motion_providers = B2L_MOTION_WIFI; LOADED();
-	assert(TOLD() && value(0) == 2 && motion_told == 4);
+	/* a kernel that tells locationd the model: what an iPhone has but the cells */
+	assert(B2L_MOTION_SOURCES == 0xa51a);           /* an iPhone's (0xa51f) without the cells and the bit beside them */
+	plain(); motion_providers = B2L_MOTION_SOURCES; LOADED();
+	assert(TOLD() && value(0) == 0xa51a && motion_told == 4);
 	motion_providers = 0;
 	/* the steps, by the word that says so: in a copy of the table's line, for CoreMotion lies too far for this memory */
 	{

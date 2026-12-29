@@ -62,6 +62,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -362,6 +363,15 @@ shown_to_this_process(int level)
 	}
 	if (level >= 1 && named_on_the_console(name, false)) {
 		say("M3: %s shown the device too, as asked on the USB console", name);
+		return true;
+	}
+	/* Boot 185: an app the owner installed ended once after every restart of the phone, on the nil it got, and had the
+	 * device only from its next start (patch 0078, whose list does not outlive the boot). Theirs are the apps that draw
+	 * everything by themselves: they have it from the first. */
+	char path[1024];
+	uint32_t size = sizeof(path);
+	if (level >= 2 && _NSGetExecutablePath(path, &size) == 0 && strstr(path, "/containers/Bundle/Application/") != NULL) {
+		say("M3: %s shown the device too: an installed app (b2l_metal=%d)", name, level);
 		return true;
 	}
 	return level >= 3;

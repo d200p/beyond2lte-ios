@@ -785,15 +785,13 @@ static void steps(void)
 		step = 151;
 		AFTER(300);
 	case 151:
-		CHECK(!light_from && light_after < 230000000 && ev[4].n >= light_n + 1 && (SCENE("swap") ? ev[4].n >= light_n + 2 : light_saw == light_then && ev[4].n == light_n + 1),
+		CHECK(!light_from && light_after < 230000000 && ev[4].n >= light_n + 1 && (SCENE("swap") ? ev[4].n >= light_n + 2 && light_after < 150000000 /* a new one, before the old is given for want of it */ : light_saw == light_then && ev[4].n == light_n + 1),
 		    "the light's first reading after %llu ms: %d, before the dark %d; %u in 0.3 s", (unsigned long long)light_after / 1000000, light_saw, light_then, ev[4].n - light_n);
-		CHECK(SCENE("swap") || strstr(lines, "ms after iOS asked") == NULL, "an old reading taken for a new one");
 		light_n = ev[4].n;
 		step = 16;
 		AFTER(2700);
 	case 16:
 		CHECK(ev[4].n - light_n >= 15 && ev[4].n - light_n <= 28, "%u readings of the light in 2.7 s", ev[4].n - light_n);
-		CHECK(strstr(lines, "ms after iOS asked") != NULL && (strstr(lines, "given meanwhile") != NULL) == !SCENE("swap"), "the light's line");
 		CHECK(!hub.asleep && PERIOD(SSP_ACCEL) == 60, "light again: %u", PERIOD(SSP_ACCEL));
 		CHECK(told_steps == walked, "the last steps are not told: %u of %u", told_steps, walked);
 		AFTER(320000);

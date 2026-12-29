@@ -230,6 +230,30 @@ b2l_power_panic_unsaved(void)
 }
 
 enum { B2L_RECOVERY_KEYS = 1, B2L_RECOVERY_TIMER = 2 };
+#define B2L_RECOVERY_MOST_S     45      /* the orderly way has taken 10 to 15 */
+#define B2L_RECOVERY_SAVE_S     8       /* for the disks, then: a volume that does not answer is given up after 5 */
+extern "C" void b2l_power_save_now(void);
+
+/*
+ * Round 173: once in some twenty times (boot 184) the orderly way never came to its end: every program was gone, the kernel
+ * went on, and the owner had to hold the side and volume keys. After this long the disks are brought up to date as those keys do
+ * and the phone goes into recovery all the same. The thread is not there any more once the orderly way has restarted the phone.
+ */
+static void
+recovery_late_thread(void *unused __unused, wait_result_t result __unused)
+{
+	IOSleep(B2L_RECOVERY_MOST_S * 1000);
+	b2l_diag_record("B2L POWER: %u s and still here: the disks are brought up to date, then recovery without waiting any more\n",
+	    B2L_RECOVERY_MOST_S);
+	b2l_power_save_now();
+	IOSleep(B2L_RECOVERY_SAVE_S * 1000);
+	(void)b2l_ufs_transport_sync();
+	b2l_guard_before_restart();
+	b2l_power_restart(&b2l_power_ops, true);
+	for (;;) {
+		IOSleep(1000);
+	}
+}
 
 static void
 recovery_thread(void *why, wait_result_t result __unused)
@@ -253,6 +277,9 @@ request_recovery(uintptr_t why)
 	if (OSCompareAndSwap(0, 1, (volatile UInt32 *)&requested) &&
 	    kernel_thread_start(&recovery_thread, (void *)why, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+		if (kernel_thread_start(&recovery_late_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
 	}
 }
 

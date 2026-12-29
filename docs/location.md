@@ -106,6 +106,23 @@ locationd has two clients for this service and chooses by its setting
 boot of a new build may still use the other client, and the second boot counts.
 The switch of Location Services is the owner's and is not touched.
 
+## The fourth minute (round 173)
+
+Boot 185, a morning with 45 minutes of CarPlay: "the position works in fits". The receiver was asked for between 93 and 149 s after the start
+and never again. The same in every boot that has a log: some four minutes after the start this kernel ends locationd once, so that it starts again with the motion
+sensors ([sensors](sensors-bringup.md)), and the library it then has writes its list of position providers. That list said Wi-Fi alone: right in
+round 144, before there was a receiver, and never looked at again. From then on `@ClxGps` was not there, gpsd heard nothing, and the only positions
+were those of the networks around, which in a car without the internet are few.
+
+The bits of the list, by who reads them in locationd of 24B156: 0 the cells, 1 Wi-Fi, 3 the satellites, 4 an accessory's position, 8 places to be told
+about, 10 the joined networks' own places, 13 and 15 what every iPhone has. It is `0xa51a` now, an iPhone's without the cells.
+
+**The car's own position** hangs on the same list. The owner's car says in CarPlay that it can give one, 26 times that morning (ExternalAccessory: `support 1`);
+iOS asks for it together with the satellites, so nobody did (`areLocationAccessoriesEnabled` went to 1 only before the fourth minute). To be seen in the
+next drive: `startLocationInformation` without `skip`, and `AccessoryObserver`.
+
+What is still not known is whether the receiver finds a position in the open: no log has one yet.
+
 ## From satellites
 
 ### What the chip can be asked for
