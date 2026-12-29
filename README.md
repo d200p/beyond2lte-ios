@@ -3,13 +3,13 @@
 Boot Apple's open source XNU kernel on the Samsung Galaxy S10+ SM-G975F
 (`beyond2lte`, abbreviated **B2L**, Exynos 9820) and, in this fork, on the
 Galaxy S10 SM-G973F (`beyond1lte`), where iOS 27 now runs with graphics on the
-GPU, Wi-Fi, Bluetooth and sound.
+GPU, Wi-Fi, Bluetooth, sound, the cameras and wireless CarPlay.
 
-The port boots XNU and iOS userspace on the physical device. SpringBoard UI
-has appeared, and all eight CPUs have passed timer and cross-CPU interrupt
-checks. This is an experimental bring-up: UI responsiveness, service stability
-and hardware coverage remain incomplete. An IPSW is needed for iOS userspace,
-but not for a standalone kernel/console boot.
+The port boots XNU and iOS userspace on the physical device. It is an
+experiment, not a phone to rely on: parts of the hardware are missing, there
+are known defects, and nothing here makes the phone a genuine iPhone to Apple.
+An IPSW is needed for iOS userspace, but not for a standalone kernel/console
+boot.
 
 ## This fork: the Galaxy S10 (SM-G973F, `beyond1lte`)
 
@@ -21,102 +21,53 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2026-12-27**, kernel build 158 on the phone.
+**State on 2026-12-29**, kernel build 160 on the phone.
 What is said to work was seen on this S10.
 
 | | State | Limits |
 | --- | --- | --- |
-| iOS | iOS 27.2.1 (24B156) runs. The phone presents itself as an iPhone17,2. Its data are in APFS, which this kernel reads and writes with a driver of its own; it starts from a system in APFS too since build 146 ([how](docs/apfs-data-volume.md)), with the HFS+ root kept as the way back. See [iOS 27](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ios27-port.md). | Not activated, no secure element: nothing that needs Apple's identity of the device. |
-| Graphics | iOS draws with Metal on the Mali-G76: this project's Metal layer over Mesa's Panfrost, with Apple's AIR shaders translated to NIR. Lock screen, Home, apps, widgets and the map in Maps are drawn. See [Metal on Panfrost](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/metal-on-panfrost.md) and [Mesa](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/mesa-panfrost.md). | Not smooth everywhere: about 55 pictures a second while something moves; 60 is the goal. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
-| Wi-Fi | BCM4375 over PCIe with the vendor's firmware: iOS scans, joins a WPA2 network with its passphrase and has Internet. See [Wi-Fi](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/wifi-bringup.md). | No power saving. Some of iOS's requests to the driver are still refused. |
-| Bluetooth | BCM4375 over the UART with the vendor's firmware: it is in Settings and other devices pair. See [Bluetooth](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/bluetooth-bringup.md). | No audio profile tried. |
-| Audio, vibration | Sound plays from both speakers (CS35L41 amplifiers), and the phone vibrates. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). | The amplifiers' protection firmware is not loaded before build 145. |
-| Video | The Exynos's own decoder plays H.264 and HEVC; YouTube in Safari plays above 144p. See [the video block](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/video-decoder.md). | VP9 and AV1 are left to software. |
-| Sensors | The hub answers: accelerometer, gyroscope, magnetometer, barometer, and the battery's real temperature; the interface turns with the phone. See [sensors](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sensors-bringup.md). | Steps are counted since build 154, by a phone nobody has walked with yet. The kind of motion is not told. |
-| Touch, buttons, brightness, torch | Work, two-finger zoom included. See [brightness](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/brightness-bringup.md) and [torch](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/torch-bringup.md). | |
-| USB | A serial console over USB gives the kernel's log live while iOS runs. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). | None of iOS's own USB functions (no Finder, no Xcode). |
-| CarPlay, wireless | Works and is fluid with the car it was tried in (build 144). See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | Tried with one car; that it connects by itself is not confirmed. |
-| Cameras, microphones | The four cameras take photographs, the zoom changes lens; the microphones record. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | Photographs have every pixel since build 147. In build 148 the wide camera's had a zigzag over them, and one asked for just before another lens was chosen was lost: build 149 is about both. |
-| Not there | Cellular, NFC, fingerprint, a passcode, system sleep; the App Store and whatever needs FairPlay or activation. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
+| iOS | iOS 27.2.1 (24B156) runs. The phone presents itself as an iPhone17,2. System and data are in APFS, which this kernel reads and writes with a driver of its own ([how](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md)). See [iOS 27](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ios27-port.md). | Not activated, no secure element: nothing that needs Apple's identity of the device. No passcode, so the data are not encrypted. |
+| Graphics | iOS draws with Metal on the Mali-G76: this project's Metal layer over Mesa's Panfrost, with Apple's AIR shaders translated to NIR. Home, apps, widgets, wallpapers and Maps are drawn. See [Metal on Panfrost](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/metal-on-panfrost.md) and [Mesa](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/mesa-panfrost.md). | Apps that draw with Metal by themselves may show nothing yet. |
+| Smoothness | Pictures a second on the 60 Hz panel, build 159: 59 from page to page of the Home Screen, 58 in a list, 50 to 52 as apps open and close. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). | About 40 in the Control Center. Steady 60 is the goal. |
+| Display | Automatic brightness, the time on a display that is off ([always on](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/always-on.md)), [two taps](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/two-taps.md) to turn it on and off. New in build 160: Night Shift and True Tone, done by the display controller. | See the defects below. |
+| Wi-Fi | BCM4375 over PCIe with the vendor's firmware: iOS scans, joins and has Internet; the chip and its link sleep when nothing is asked of them. See [Wi-Fi](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/wifi-bringup.md). | One network at a time; no AirDrop. |
+| Bluetooth | BCM4375 over the UART with the vendor's firmware: other devices pair, and CarPlay starts over it. See [Bluetooth](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/bluetooth-bringup.md). | Headphones not tried. |
+| CarPlay, wireless | Works and is fluid with the car it was tried in (build 144). See [what it takes](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/carplay-wireless.md). | One car only; not tried again with build 160. No Internet meanwhile: the Wi-Fi is the car's, and there is no cellular. |
+| Cameras | All four take photographs, the zoom changes lens. A photograph joins several frames of a burst, with every pixel of the sensor, in about 2 s; films are recorded. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). | No portrait, night, Live Photo or stabilised films; 30 pictures a second at most. Films not looked at again since their colours and sound were corrected. |
+| Audio, vibration | Both speakers (CS35L40 amplifiers, with their own protection program), microphones, vibration. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). | Headphones in the jack: written, not tried. |
+| Video | The Exynos's own block decodes H.264 and HEVC and encodes H.264. See [the video block](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/video-decoder.md). | VP9, AV1 and 10-bit HEVC are left to software. |
+| Sensors | Accelerometer, gyroscope, magnetometer, barometer, light, proximity and steps, through the sensor hub. See [sensors](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sensors-bringup.md). | The gyroscope does not agree with the accelerometer yet: the level is not right. |
+| Satellites, NFC | The receiver of GNSS answers iOS ([location](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/location.md)); the NFC chip says who it is ([NFC](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/nfc.md)). | No position outdoors confirmed; no tag read. |
+| Power | Display off and no cable, 17 hours and 49 minutes: 3.8 % of the battery an hour, 340 mW (build 159; 633 with build 155). The battery's health is in Settings. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). | The processors and radios rest, the system as a whole does not sleep. The charge limit and the slower processors of Low Power Mode, new in build 160, are not tried yet. |
+| Web, apps | Safari with its JIT; an installer on the phone for an owner's `.ipa` files ([the installer](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ipa-installer.md)). Installed apps and web pages are [kept away](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sandbox-policy.md) from the rest of the data. | Encrypted App Store apps, and copies with that protection stripped, are refused. |
+| USB | A serial console gives the kernel's log while iOS runs, and with the owner's key shows and touches the screen for tests. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). | None of iOS's own USB functions (no Finder, no Xcode, no wired CarPlay). |
+| Not there | Cellular, fingerprint, Face ID, a passcode, system sleep; the App Store and whatever needs FairPlay or activation; what iOS computes on Apple's neural engine, such as recognising scenes and faces in Photos. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
-**In build 158, on the phone since 27 December: it runs, tried over the cable. It has what 157 brought and corrects what 157 did wrong (icons
-drawn without their glass, two taps that never turned the display off, slower layers, the battery's peak):**
+**Known defects of build 160.** Pictures tear after True Tone or Night Shift has faded, until the next start (switching both off and
+restarting avoids it). The display may turn warm for a second as it comes on, and automatic brightness follows late. An installed app that
+draws with Metal itself stays white. The planets of the astronomy wallpapers are drawn in part, and previews of new wallpapers are not made.
+Corrections are being tested.
 
-| | What is new |
+**Build 160** came from reading Apple's and Samsung's kernels for these machines side by side ([two kernels](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/two-kernels.md)): the kernel built
+as an iPhone's rather than a developer's, 613 MB more memory, the chip's own safety nets (watchdog, bus watchers, voltage droop), charging by
+Samsung's limits, and blocks nobody uses switched off.
+
+<details>
+<summary>What came with the builds before it</summary>
+
+| Build | What was new |
 | --- | --- |
-| Display | The time on a display that is off, in the panel's own low power mode; two taps on the dark glass turn it on, two on an empty place of the Home Screen off. See [always on](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/always-on.md) and [two taps](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/two-taps.md). |
-| Speed | iOS is told when each picture came to the panel, so that its timers and an application's run with it. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
-| Rest | The Wi-Fi chip's link can reach its deepest state. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
-| Cameras | The wide lens is held against the hand's shaking; photographs say ISO, aperture and focal length, and a light that has not changed keeps its white. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
-| Safety | Web pages reach none of the owner's files, as installed apps since build 148. See [the fence](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sandbox-policy.md). |
+| 159 | Geometry of one pass drawn beside the pixels of another on the GPU; finer photographs from the shaking of the hand; every clock of iOS at Apple's 24 MHz ([the clock](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/clock.md)) |
+| 157, 158 | The time on a display that is off, two taps, the wide lens held against shaking, web pages fenced in |
+| 154 to 156 | The display's own drawing first on the GPU; the disk's link, the GPU, the touch, Wi-Fi and Bluetooth chips rest; steps counted |
+| 153 | The screen seen and touched from a computer, with the owner's key; a photograph in 2.0 s instead of 2.9 to 4.5 |
+| 151, 152 | WebKit's JIT ([the arm64e runtime](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/arm64e-runtime.md)); far fewer writes to the flash |
+| 149, 150 | Sound that stays after the first minute; no zigzag over the wide camera's photographs |
+| 147, 148 | The installer; every pixel of the sensors; installed apps fenced in; photographs and films that are not green |
+| 145, 146 | The system in APFS too; the amplifiers' protection program; the video block encodes; consumption measured supply by supply |
+| 144 | Wireless CarPlay |
 
-**In builds 154 to 156, on the phone since 26 December: they run, every application opened over the cable:**
-
-| | What is new |
-| --- | --- |
-| Speed | The display's own drawing goes before other programs' on the GPU; an app's picture is unpacked behind; no window is black as it closes. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
-| Rest | Display off for half an hour without a cable: 0.63 W with build 155. The disk's link, the GPU, the touch, Wi-Fi and Bluetooth chips rest. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
-| Storage | Only files that changed are asked for when the file system is saved. See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
-
-**In build 153, on the phone since 26 December: it runs; seen and touched over the cable, two photographs taken:**
-
-| | What is new |
-| --- | --- |
-| The phone from a computer | Over the USB console, and only with a key that its owner puts into the image, the screen can be seen and touched and the keys pressed: for tests without anybody at the phone. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). |
-| Cameras | A photograph is developed with a third of the work, and the frames it is made of are joined without waiting for the slow processors: it takes 2.0 s, where it took 2.9 to 4.5. The lens may go further for far things; each module's own white, as its maker measured it, is taken from its memory, and the telephoto is no longer teal. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
-
-**In build 152, on the phone since 26 December: it runs, Safari used and photographs taken** (build 151 had the same and restarted within a minute: [why](docs/arm64e-runtime.md)):
-
-| | What is new |
-| --- | --- |
-| Web pages | WebKit has its JIT again: iOS counts on processors that see freshly written code by themselves, these do not, and the kernel now makes it ready. Pages have more room for their pictures. See [the arm64e runtime](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/arm64e-runtime.md). |
-| Storage | A file saved over itself no longer costs a whole transaction of the file system, which was most of what programs asked for. See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
-| Battery | iOS's diary of power no longer takes a change of clock for 27 years, and does not write an archive for each of their days. See [the clock](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/rtc-bringup.md). |
-
-**In build 150, on the phone, not all of it tried by its owner yet:**
-
-| | What is new |
-| --- | --- |
-| Sound | It stays, as its owner heard: since build 146 the speakers went silent a minute after the start. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). |
-| Speed | The headphone jack no longer looks at itself fifteen times a second, screen dark or not: since build 145 that took a third of a processor, ahead of every app. |
-
-**In build 149, on the phone, not all of it tried by its owner yet:**
-
-| | What is new |
-| --- | --- |
-| Cameras | No zigzag over the wide camera's photographs; one that was asked for is kept when another lens is chosen or Camera is left; joining its frames takes 40 % less. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
-| Apps | The installer finds Files' folders, and asks: in builds 147 and 148 it never did. The first app installed by its owner works. See [the installer](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ipa-installer.md). |
-
-**In build 148, on the phone, not all of it tried by its owner yet:**
-
-| | What is new |
-| --- | --- |
-| Pictures | Photos and films that are not green: a function takes all its Metal constants. See [Metal on Panfrost](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/metal-on-panfrost.md). |
-| Cameras | Less noise and more detail, lights that are not burnt, a viewfinder that does not wait for a processor. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
-| Files | Touching a file no longer freezes Files (seen in boot 165). See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
-| Battery | Its health in Settings, which build 147 did not show yet. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
-| Safety | An installed app is kept to its own folder and to what iOS hands to it; random numbers start from the chip's own generator. See [the fence](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/sandbox-policy.md) and [packaging](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/packaging.md). |
-
-**In build 147, on the phone, not all of it tried by its owner yet:**
-
-| | What is new |
-| --- | --- |
-| Apps | An installer on the phone: an `.ipa` in Files is asked about and installed, unless it is encrypted or a stripped copy from the App Store. See [the installer](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ipa-installer.md). |
-| Cameras | Every pixel of the sensors for photographs; one white balance for all the lenses. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
-| APFS | iOS's compressed files, discarded folders, reading ahead. See [the data volume](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md). |
-
-**In builds 145 and 146, on the phone, not all of it tried by its owner yet:**
-
-| | What is new |
-| --- | --- |
-| Films | Pictures that are not green, and their sound; two channels once one has worked. See [cameras](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/camera-bringup.md). |
-| Sound | The amplifiers' own protection program, from the owner's copy; headphones and headsets in the jack. See [audio](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/audio-bringup.md). |
-| Consumption, heat | Measured supply by supply and told to iOS; the flash's link, the radio's, the memory and the processors rest between two uses. See [power](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/power.md). |
-| Video block | It encodes H.264 too: films and CarPlay's picture. See [the video block](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/video-decoder.md). |
-| Fluidity | The first minutes of a start, labels, the viewfinder. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). |
-| Satellites | The receiver is asked by default. See [location](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/location.md). |
-| NFC | The chip is off when nobody uses it, and is asked who it is. See [NFC](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/nfc.md). |
-| USB | The PC sees the phone without the cable being pulled out and put back. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). |
+</details>
 
 Builds run on GitHub Actions: `mesa-panfrost.yml` builds Mesa for iOS, and
 `kernel-diagnostic.yml` runs the host tests, builds the kernel and packages the
@@ -136,7 +87,7 @@ and selects the XNU loader as its default boot application. U-Boot is not used.
 ## Device support and implementation
 
 What follows is the S10+ record; for the S10 see the section above. Cells of
-the table that say **S10** were brought up to date on 2026-12-20.
+the table that say **S10** were brought up to date on 2026-12-29.
 
 Current installed checkpoint: **0100**. The owner confirms Settings opens on
 0099;0100 logs verify D94 touch-profile selection. Icons/alert backing and a
@@ -255,7 +206,7 @@ longest gap between swaps.
 | Persistent native-code cache | Verified | Four workers learn eligible executed instructions and commit checked A/B records to a roughly 5.52 GiB SYSTEM cache file. A 1.5 MiB RAM hot window and disk index avoid keeping the whole file in RAM. On the next normal boot, XNU applies matching pages to the HFS root before launchd, archives undo data and reclaims applied cells. This is selective reuse, not a complete offline ARM64e conversion. See [cache lifecycle](docs/native-cache.md). |
 | Display and SpringBoard UI | Partial; Settings opens on0099 | Native QuartzCore software rendering submits IOSurfaces; the B2L framebuffer path copies supported BGRA layers to physical scanout using the CPU. 0092 reaches the lock screen in about90s by owner timing and touch works. The owner reports malformed icons and a black screen after tapping Settings; CoreImage render failures are logged, but causality for the black screen is unresolved. See [CPU presentation](docs/build-0061.md). |
 | Source-image application migration | Blocked: native staging requires APFS | The owned arm64e helper invokes the shipped SystemAppMigrator once;0099 finds50 candidates but installs0. MIStagingManager rejects the HFS volume with error166. A real HFS-compatible staging path and native desired-state handling remain required. |
-| GPU acceleration | S10: Metal on Panfrost in use. S10+: hardware path only | S10+: visible frames still use the CPU path. [0124](docs/build-0124.md) verifies Mali-G76 reset, MMU and job execution under XNU at 156 MHz. Textured, blended multi-layer passes with the project's own shaders work under the recovery kernel. S10 port: Core Animation's render server (backboardd) draws the lock and home screens with Metal over Mesa's Panfrost since boot 82 (M3); since then apps and widgets draw with it too (boot 130: no GPU fault; still jerky). See [Metal on Panfrost](docs/metal-on-panfrost.md) and the [translation layer](docs/gpu-translation-layer.md). |
+| GPU acceleration | S10: Metal on Panfrost in use. S10+: hardware path only | S10+: visible frames still use the CPU path. [0124](docs/build-0124.md) verifies Mali-G76 reset, MMU and job execution under XNU at 156 MHz. Textured, blended multi-layer passes with the project's own shaders work under the recovery kernel. S10 port: Core Animation's render server (backboardd) draws the lock and home screens with Metal over Mesa's Panfrost since boot 82 (M3); since then apps and widgets draw with it too, at 58 to 59 pictures a second in lists and on the Home Screen. See [Metal on Panfrost](docs/metal-on-panfrost.md) and the [translation layer](docs/gpu-translation-layer.md). |
 | Touchscreen | Partial; touch accepted on0092 | Native sec_ts/HSI2C input reaches backboardd, which matches it as the main built-in digitizer. [0089](docs/build-0089.md) fixes current-format child framing. On0092 the owner confirms working touch, and the kernel records down/up events. Settings subsequently produces a black screen; sustained interaction remains unverified. |
 | Physical buttons | Partial | GPIO input becomes HID consumer events for power/volume; Bixby currently maps to Home. The power-off overlay has been observed. Button events do not imply working audio or complete power management. |
 | Kernel and iOS logs | Verified | Framed kernel records persist in a separate 16 MiB SYSTEM tail. Native tracev3, UUIDText, timesync and crash reports can be exported from recovery and decoded offline; redacted/missing strings and uncommitted panic-tail records remain possible. |
@@ -266,7 +217,7 @@ longest gap between swaps.
 | Software product identity | Partial: native iPhone artwork profile verified on0098 | `hw.product`/`hw.machine` now advertise `iPhone17,2`; `/buttons/home-button-type=2` selects no physical Home button. Samsung driver matching is retained. Previously, the unknown product fell back to the iPod class. Native MobileGestalt now regenerates phone idiom, subtype2868, scale3 and iPhone16ProMax artwork metadata. The displayed identity still needs runtime confirmation. |
 | System suspend / resume | Not implemented | Deep system sleep is disabled to avoid entering unsupported CPU halt/resume paths. Display blanking and interrupt-driven CPU idle are separate; battery life and sustained thermal behavior are not validated. |
 | WiFi | S10: works in iOS (mode 26). S10+: bring-up diagnostics only | Recovery identifies BCM4375 on PCIe. XNU powers the chip, trains a Gen1 x1 link, reads its identity, EROM, R4 state and TCM banks, and (S10, boot 68) copies the private firmware to the halted R4's RAM with every word read back, then powers down. Mode 11 (S10 port, boot 70) boots that firmware with the board NVRAM, reads its shared area and console, and halts it again; mode 12 (boots 72, 73) reads the ring layout it prepared for the host. Mode 13 (boot 74) sets up the host side: rings in phone memory, bus mastering, the hostready and control doorbells; the firmware took all six posted buffers from phone memory. Mode 14 (boot 75) sent one ioctl, WLC_GET_MAGIC, and the firmware answered in phone memory (0x14e46c77). Mode 15 (boot 76) read the firmware's "ver" (18.41.117, 2022) and "cur_etheraddr". Mode 16 (boot 77) found the chip already using the attachment's MAC. Mode 17 (boot 78) brought the radio up: WLC_UP answered 0 and the interface event came. Mode 18 runs one passive scan, which only listens, and logs counts, channels and signal levels, never a name or an address. In boot 79 the firmware refused the version-1 escan and said it wants version 2; in boot 80 it took version 2 and refused it as not permitted (BCME_EPERM); boot 81 showed why: only the minimal built-in CLM data and no country. Mode 19 (boot 82) loaded the board's CLM blob from the private attachment as DHD does, and the passive scan heard 2 networks (channels 1 and 58); boot 83 set the country to Italy (accepted) and heard 2 weak networks; mode 20 (boot 84) found 37 channels allowed and the same 2 networks in two passes; mode 21 (boots 90, 91) made one active scan, the first transmission, and heard 4 networks; the firmware has no supplicant of its own (sup_wpa unsupported), so a join needs one on the host; mode 22 switches the association events on and posts the receive path's buffers, sending nothing; mode 23 (next) joins the network a private record names, with the WPA2 4-way handshake in the kernel, sets the keys and checks the data path with a DHCP offer, then leaves. Modes 24 to 26 (S10) gave iOS the network: `wifid`'s requests are answered in the kernel, and a join asked from iOS with a passphrase works. See [Wi-Fi bring-up](docs/wifi-bringup.md). |
-| Bluetooth, cellular and audio | S10: Bluetooth pairs and the speaker plays. Cellular: absent | S10: see the section at the top. No modem/call path is claimed, and the microphones have not run yet. Installing an iPhone IPSW or advertising its product identity does not add these hardware drivers. |
+| Bluetooth, cellular and audio | S10: Bluetooth pairs, speakers and microphones work. Cellular: absent | S10: see the section at the top. No modem/call path is claimed. Installing an iPhone IPSW or advertising its product identity does not add these hardware drivers. |
 | USB / ADB | Recovery; S10: a serial log console under iOS | Logs and BOOT updates use Android recovery's USB/ADB stack. S10: XNU also offers a serial console over USB with the kernel's log. An iOS USB gadget or ADB connection is not provided by XNU. |
 
 ## Source baseline
