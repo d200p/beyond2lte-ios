@@ -289,6 +289,7 @@ python3 tests/test_camera_stop.py
 python3 tests/test_ipa_sign.py
 python3 tests/test_ipa_zip.py
 python3 tests/test_ipa_install.py
+python3 tests/test_usb_install.py
 python3 tests/test_metal_objects.py
 python3 tests/test_function_constants.py
 python3 tests/test_metal_wait.py

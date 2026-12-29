@@ -7,6 +7,10 @@
  * installation (IXAppInstallCoordinator, as mobile_installation_proxy does for the Finder), so that it has its containers, its icon and
  * is deleted as any other app. Nothing is installed without that tap, and nothing happens while no file changes.
  *
+ * Round 172: or it comes from the owner's PC over the cable (scripts/usb-install.ps1; bsd/dev/b2l_usb_send.c writes it into SENT). There
+ * the owner's key was the answer: nothing is asked and no window is shown, the PC reads how it went. A file that is no app is put
+ * in Files' Downloads.
+ *
  * Any app, of anybody, whatever signature it has or has not. Two kinds are refused, and the reason is said: programs that FairPlay
  * encrypts, whose keys only Apple gives; and the App Store's with that protection taken away.
  *
@@ -42,8 +46,15 @@
 #ifndef WORK                                    /* (tests/test_ipa_install.py has its own) */
 #define WORK            @"/private/var/mobile/Library/Caches/dev.b2l.ipa"
 #endif
+#ifndef SENDER
+#define SENDER          0                       /* root (the test's files are not) */
+#endif
+#ifndef SENT
+#define SENT            @"/private/var/mobile/Library/Caches/dev.b2l.send"      /* (b2l_usb_send.c has it too) */
+#endif
 #define ASKED           @"/private/var/mobile/Library/Caches/dev.b2l.ipa-asked.plist"
 #define STARTS         "/private/var/mobile/Library/Caches/dev.b2l.ipa-starts"
+#define HELD            [WORK stringByAppendingPathComponent:@"from-pc"]        /* the PC's file, while it is at hand */
 #define NO_TEAM         @"B2LINSTALL"           /* ten characters, as a team's */
 #define MOST_UNPACKED   (8ull << 30)
 
@@ -54,6 +65,7 @@ static NSMutableArray *asked;                   /* of files: this one, of this n
 static dispatch_source_t groups;                /* where they are made */
 static NSMutableArray *sources;                 /* what watches them */
 static bool looking, sought;
+static bool from_pc;                            /* the file at hand; set before anything is done with it, until next_file() */
 
 /*
  * iOS's log, and the console, which the kernel keeps in its own and sends over USB (round 155: the first two builds with an installer
@@ -201,6 +213,10 @@ alert_window(NSString *title, NSString *text, NSString *stay, NSString *go, void
 static void
 show(NSString *title, NSString *text, NSString *go, void (^done)(bool yes))
 {
+	if (from_pc) {
+		dispatch_async(work_queue, ^{ done(true); });
+		return;
+	}
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (locked()) {
 			/* (not over the lock screen: when it is open. Only while there is something to say) */
@@ -224,6 +240,9 @@ show(NSString *title, NSString *text, NSString *go, void (^done)(bool yes))
 static void
 show_work(NSString *name)
 {
+	if (from_pc) {
+		return;
+	}
 	dispatch_async(dispatch_get_main_queue(), ^{
 		away(shown);
 		shown = alert_window([NSString stringWithFormat:@"Installo «%@»…", name], @"Un'app grande può richiedere qualche minuto.", @"Nascondi", nil,
@@ -864,6 +883,11 @@ static void look_around(void);
 static void
 next_file(void)
 {
+	if (from_pc) {
+		say("ipa: the one from the PC: over");
+		from_pc = false;
+		(void)[NSFileManager.defaultManager removeItemAtPath:HELD error:NULL];
+	}
 	looking = false;
 	look_around();
 }
@@ -891,9 +915,16 @@ offer(NSString *path)
 	NSString *program = info[@"CFBundleExecutable"], *identifier = info[@"CFBundleIdentifier"], *version = info[@"CFBundleShortVersionString"];
 	NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: program;
 
+	if (f.broken && m.at != NULL && ipa_zip_is_cut(m.at, m.size)) {
+		NSString *why = [NSString stringWithFormat:@"Il file è incompleto: qui sono arrivati %.1f MB e gli manca la fine. Scaricalo di nuovo.", (double)m.size / 1e6];
+
+		unmap(m);
+		refuse(file, why);
+		return;
+	}
 	if (![program isKindOfClass:NSString.class] || ![identifier isKindOfClass:NSString.class] || ![name isKindOfClass:NSString.class]) {
 		unmap(m);
-		refuse(file, @"Non contiene un'app per iPhone, oppure è danneggiato o scaricato a metà.");
+		refuse(file, f.broken ? @"È danneggiato, o non è un archivio .ipa." : @"Non contiene un'app per iPhone.");
 		return;
 	}
 	look_at_program(m, program, &f);
@@ -951,11 +982,87 @@ offer(NSString *path)
 
 /* ---- the folder ------------------------------------------------------------------------------------------------------------- */
 
+/* a file of Files: its Downloads, under a name that is free */
+static void
+keep_in_files(NSString *from, NSString *name)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSError *error = nil;
+
+	for (NSString *place in places) {
+		if (![place.lastPathComponent isEqual:@"Downloads"]) {
+			continue;
+		}
+		NSString *to = [place stringByAppendingPathComponent:name];
+
+		for (int i = 2; i < 1000 && [fm fileExistsAtPath:to]; i++) {
+			NSString *other = [NSString stringWithFormat:@"%@ %d", name.stringByDeletingPathExtension, i];
+
+			to = [place stringByAppendingPathComponent:name.pathExtension.length != 0 ? [other stringByAppendingPathExtension:name.pathExtension] : other];
+		}
+		/* (a copy: it is of whoever makes it, and the PC's was root's) */
+		if ([fm copyItemAtPath:from toPath:to error:&error]) {
+			say("ipa: not an app: it is in Downloads now");
+			return;
+		}
+	}
+	say("ipa: refused: %s (%ld)", error == nil ? "Downloads non c'è ancora: apri l'app File una volta" : "Non si può copiare in Downloads", (long)error.code);
+}
+
+/* a file whose bytes only the kernel can have put there: root's, and one */
+static bool
+is_roots(NSString *path, struct stat *s)
+{
+	return lstat(path.fileSystemRepresentation, s) == 0 && S_ISREG(s->st_mode) && s->st_uid == SENDER && s->st_nlink == 1;
+}
+
+/* What the kernel put in SENT for the PC: "file", and "ready" with its name once it is whole. false: nothing there. */
+static bool
+look_sent(void)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSString *file = [SENT stringByAppendingPathComponent:@"file"], *ready = [SENT stringByAppendingPathComponent:@"ready"];
+	struct stat s, r;
+
+	if (!is_roots(ready, &r) || !is_roots(file, &s)) {
+		return false;
+	}
+	NSData *said = [NSData dataWithContentsOfFile:ready];
+	NSString *name = said.length < 2 ? nil : [[NSString alloc] initWithData:[said subdataWithRange:NSMakeRange(0, said.length - 1)] encoding:NSUTF8StringEncoding];
+
+	if (said.length == 0 || ((const char *)said.bytes)[said.length - 1] != '\n') {
+		/* (it is being written) */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), work_queue, ^{ look_around(); });
+		return false;
+	}
+	looking = from_pc = true;
+	say("ipa: one from the PC, %lld bytes", (long long)s.st_size);
+	/* out of there before anything else: the next one may be sent, and nothing meets this one twice */
+	(void)[fm removeItemAtPath:HELD error:NULL];
+	NSString *held = [HELD stringByAppendingPathComponent:name ?: @"?"];
+	const bool good = name != nil && ipa_name_stays(said.bytes, said.length - 1) && ![name containsString:@"/"] &&
+	    [fm createDirectoryAtPath:HELD withIntermediateDirectories:YES attributes:nil error:NULL] &&
+	    rename(file.fileSystemRepresentation, held.fileSystemRepresentation) == 0;
+
+	(void)unlink(ready.fileSystemRepresentation);
+	if (!good) {
+		(void)unlink(file.fileSystemRepresentation);
+		say("ipa: refused: Il suo nome non va bene, o non c'è spazio");
+		next_file();
+	} else if ([@[@"ipa", @"tipa"] containsObject:name.pathExtension.lowercaseString]) {
+		offer(held);
+	} else {
+		keep_in_files(held, name);
+		next_file();
+	}
+	return true;
+}
+
 /* on work_queue: the first .ipa nobody was asked about; one that still grows is looked at again two seconds later */
 static void
 look_around(void)
 {
-	if (looking) {
+	if (looking || look_sent()) {
 		return;
 	}
 	bool grows = false;
@@ -1087,6 +1194,14 @@ begin(void)
 	/* what an installation cut short left behind */
 	(void)[fm removeItemAtPath:WORK error:NULL];
 	(void)unlink(STARTS);
+	/* (from here on the kernel takes a file from the PC: until this folder is there it says that nobody would) */
+	if ([fm createDirectoryAtPath:SENT withIntermediateDirectories:YES attributes:nil error:NULL]) {
+		const dispatch_source_t sent = watch(SENT, ^{ look_around(); });
+
+		if (sent != nil) {
+			[sources addObject:sent];
+		}
+	}
 	seek_folders();
 	look_around();
 }
@@ -1121,6 +1236,7 @@ start(void)
 	asked = [NSMutableArray array];
 	places = [NSMutableArray array];
 	sources = [NSMutableArray array];
+	dispatch_async(work_queue, ^{ (void)[NSFileManager.defaultManager removeItemAtPath:SENT error:NULL]; });      /* of the last start */
 	/* (after the Home screen's first minute: the start is not made longer, and Files' folder is there by then) */
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), work_queue, ^{ begin(); });
 }

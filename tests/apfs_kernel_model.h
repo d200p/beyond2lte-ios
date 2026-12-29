@@ -143,7 +143,19 @@ model_sleep(const char *what)
 	return 0;
 }
 #define msleep(p, l, f, what, t) model_sleep(what)
-#define tsleep(p, f, what, t)    model_sleep(what)
+/* (a wait with an end: the clock goes on, and the test does what another thread would meanwhile) */
+static void (*model_meanwhile)(const char *what);
+static inline int
+model_tsleep(const char *what, int ticks)
+{
+	if (model_meanwhile == NULL) {
+		return model_sleep(what);
+	}
+	model_now += (uint64_t)ticks * 10 * NSEC_PER_MSEC;
+	model_meanwhile(what);
+	return 0;
+}
+#define tsleep(p, f, what, t)    model_tsleep(what, t)
 #define os_atomic_add(p, v, o)   (*(p) += (v))
 #define os_atomic_inc(p, o)      (++*(p))
 typedef int wait_result_t;
@@ -255,7 +267,7 @@ struct vnode {
 	void         *node;
 	mount_t       mp;
 	uint32_t      vid;
-	int           io, use, hold;
+	int           io, use, hold, v_writecount;
 	bool          recycle, leaving, swap, mapped;
 	uint64_t      size;
 	struct page  *pages[PAGE_CHAINS];

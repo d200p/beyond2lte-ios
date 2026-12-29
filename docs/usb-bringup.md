@@ -165,3 +165,20 @@ a word. A picture that is damaged all the same is said so, and what the phone sa
 
 `tests/test_usb_gadget.py`: the driver whole, with the finger, the keys and pictures of every size, the cable out half
 way through each. `tests/test_remote_key.py`: the slot and the script.
+
+## Round 172: a file from the PC
+
+Behind the same key. `send NAME-BYTES FILE-BYTES SUM` announces a file: how long its name is, how long it is, and the CRC-32 of both, one
+after the other. The phone answers `send: go`, and from there on the port carries those bytes, the name first, and no lines. At their
+end it says `send: there: N bytes in N ms`, or `send: NOT there:` and why. The name is in no line and in no log.
+
+- **Speed.** A console line comes in transfers of one packet, one a tick: 256 KB/s. The file's come 64 KB at a time.
+- **The disk does not hold up the port's driver.** It puts the bytes in 4 MB of memory, and a thread writes them
+  (`b2l_usb_send.c`). With no room there no transfer is started, and the PC waits.
+- **What is left of a broken one is never a command.** When the disk fills up or the PC goes away half way, the bytes still on their way
+  would be read as lines, and a file may hold any. They are thrown away, to the last or until the port is opened anew.
+- **Where it goes.** `file` and `ready` in a folder that the installer makes and watches ([the installer](ipa-installer.md#from-the-pc)); both
+  are root's, and `ready`, which has the name, is written once the sum was right. No link is followed on the way there.
+
+`tests/test_usb_gadget.py`: files of the lengths where a transfer ends, a disk slower than the PC, one that fills up, a damaged file, the port
+closed, the cable out and a reset half way, all with commands among the bytes; eight drivers broken on purpose, all noticed.

@@ -37,24 +37,12 @@ static inline uint16_t ipa_z16(const uint8_t *p) { return (uint16_t)(p[0] | p[1]
 static inline uint32_t ipa_z32(const uint8_t *p) { return (uint32_t)ipa_z16(p) | (uint32_t)ipa_z16(p + 2) << 16; }
 static inline uint64_t ipa_z64(const uint8_t *p) { return ipa_z32(p) | (uint64_t)ipa_z32(p + 4) << 32; }
 
+/* The directory that the record at `at' tells of. */
 static inline bool
-ipa_zip_open(struct ipa_zip *z, const uint8_t *d, size_t size)
+ipa_zip_directory(struct ipa_zip *z, size_t at)
 {
-	size_t at = size < 22 ? 0 : size - 22;
-	const size_t last = size > 22 + 65535 ? size - 22 - 65535 : 0;
-
-	memset(z, 0, sizeof(*z));
-	z->d = d;
-	z->size = size;
-	if (size < 22) {
-		return false;
-	}
-	while (!(ipa_z32(d + at) == 0x06054b50 && at + 22 + ipa_z16(d + at + 20) == size)) {
-		if (at == last) {
-			return false;
-		}
-		at--;
-	}
+	const uint8_t *const d = z->d;
+	const size_t size = z->size;
 	uint64_t count = ipa_z16(d + at + 10), bytes = ipa_z32(d + at + 12), from = ipa_z32(d + at + 16);
 
 	if (count == 0xffff || bytes == 0xffffffffu || from == 0xffffffffu) {
@@ -71,13 +59,47 @@ ipa_zip_open(struct ipa_zip *z, const uint8_t *d, size_t size)
 		bytes = ipa_z64(d + wide + 40);
 		from = ipa_z64(d + wide + 48);
 	}
-	if (from > at || bytes > at - from || count > bytes / 46) {
+	if (from > at || bytes > at - from || count > bytes / 46 || (count != 0 && ipa_z32(d + from) != 0x02014b50)) {
 		return false;
 	}
 	z->at = from;
 	z->end = from + bytes;
 	z->left = count;
 	return true;
+}
+
+/* (round 172: a few bytes behind the archive's end -- a line's end, zeros -- do not make it another; the record that ends with the file
+ * is the first choice all the same) */
+static inline bool
+ipa_zip_open(struct ipa_zip *z, const uint8_t *d, size_t size)
+{
+	const size_t last = size > 22 + 65535 ? size - 22 - 65535 : 0;
+
+	memset(z, 0, sizeof(*z));
+	z->d = d;
+	z->size = size;
+	for (int loose = 0; loose < 2 && size >= 22; loose++) {
+		for (size_t at = size - 22; ; at--) {
+			if (ipa_z32(d + at) == 0x06054b50) {
+				const size_t end = at + 22 + ipa_z16(d + at + 20);
+
+				if ((end == size || (loose != 0 && end < size)) && ipa_zip_directory(z, at)) {
+					return true;
+				}
+			}
+			if (at == last) {
+				break;
+			}
+		}
+	}
+	return false;
+}
+
+/* An archive's beginning without its end: what is left of one that did not come whole. (Only of what ipa_zip_open() refuses.) */
+static inline bool
+ipa_zip_is_cut(const uint8_t *d, size_t size)
+{
+	return size >= 4 && ipa_z32(d) == 0x04034b50;
 }
 
 /* 1 and the next entry, 0 at the end, -1 when the archive is broken */
@@ -138,7 +160,11 @@ ipa_zip_next(struct ipa_zip *z, struct ipa_entry *e)
 		return -1;
 	}
 	e->data = z->d + data;
-	e->folder = e->name[name - 1] == '/' || (e->mode & 0170000) == 0040000;
+	while (e->name_size > 2 && e->name[0] == '.' && e->name[1] == '/') {
+		e->name += 2;                                   /* (some write "./Payload/...") */
+		e->name_size -= 2;
+	}
+	e->folder = e->name[e->name_size - 1] == '/' || (e->mode & 0170000) == 0040000;
 	e->link = (e->mode & 0170000) == 0120000;
 	z->unpacked += e->size;
 	z->at += 46 + (uint64_t)name + extra + comment;

@@ -18,6 +18,17 @@ reason is said:
 - **the App Store's with that protection taken away** (`SC_Info`, `iTunesMetadata.plist`, or the App Store's certificate in the
   signature): the installer does not take copies of that kind.
 
+### From the PC
+
+```
+pwsh scripts/usb-install.ps1 -Key KEYFILE app.ipa other.ipa "C:\Downloads\*.ipa"
+```
+
+Round 172, for the owner of a phone whose image has a key ([the phone from the PC](usb-bringup.md#round-158-the-phone-from-the-pc)). The
+file goes over the USB cable, with a sum over all of it, and is installed at once: the key is the answer that the phone asks for otherwise, so no
+window is shown on it, and the PC says how it went. The same apps are taken and the same two kinds refused. A file that is
+no `.ipa` is put in Files' Downloads. It works from a minute after the Home Screen on; the phone may be locked.
+
 **What such an app can reach.** Since round 154 the kernel keeps it to its own folder and to what iOS hands to it
 ([the fence](sandbox-policy.md#the-fence-round-154)). It is not Apple's sandbox, and the question still says so: install what you trust.
 
@@ -45,6 +56,8 @@ platform program; a program in `/var/mobile`, elsewhere in `/var/containers` or 
 
 ## If something goes wrong
 
+- "Il file è incompleto": it begins as an `.ipa` and has no end. In builds up to 160 a download in Safari could lose its last bytes on the
+  phone itself ([why](apfs-data-volume.md#round-172-a-clone-waits-for-the-last-writes)): download it again, or send it from the PC.
 - `b2l_ipa=0` publishes no library: neither SpringBoard nor `installd` has it.
 - A file is written down before anything is done with it, so SpringBoard never meets the same one twice; if it ends while the
   installer itself starts, the next start is without it.
@@ -62,5 +75,6 @@ platform program; a program in `/var/mobile`, elsewhere in `/var/containers` or 
 ## Tests
 
 `tests/test_ipa_sign.py` (every hash made again), `tests/test_ipa_zip.py` (868 harmed archives), `tests/test_ipa_install.py` (a whole
-app with a framework, an extension, languages and a link, judged by `codesign --verify --deep --strict` on a Mac),
+app with a framework, an extension, languages and a link, judged by `codesign --verify --deep --strict` on a Mac; what the kernel left there for the
+PC), `tests/test_usb_install.py` (the script for the PC against a pretended phone, on Windows),
 `tests/test-lifecycle.py` (whose a program is).

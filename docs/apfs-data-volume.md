@@ -225,3 +225,15 @@ asked every five seconds, 2.2 GB read had left 0.18 GB written, and of all the s
 Round 165, with the phone's files read: **nothing had been missed.** All eight files told of on the data volume are databases' logs (`-wal`) cut
 to nothing, and the system volume's is the kernel's own memory file. The look at all files leaves both kinds alone, and then took the mark of
 their last write for a page that had just gone out. It does not count them any more. The writes of the system volume in the dark are that file's.
+
+## Round 172: a clone waits for the last writes
+
+In boot 184 two of four apps downloaded in Safari were some 1 % short, and the installer rightly called them damaged; in boot 168 another was,
+and iOS's own log says that the network had delivered every byte of it. When a download ends, WebKit's helper clones the file into
+Downloads while the last one or two writes of the program that saves it are still on their way. Apple's clone takes no time, and nobody
+had noticed. This driver's copies the bytes, a second for 47 MB, and holds the file meanwhile: the writes wait for it, land in the
+original alone, and that is then thrown away. (That it is a clone is read from the times in the log; Apple's service was not read.)
+
+`rw_clone_hold()`: while a program has the file open for writing and wrote to it less than 50 ms ago, the clone waits, half a second at
+most. A closed file, or one left alone, waits for nothing. `apfs-rw: a file was cloned while a program wrote it: N us waited ...`, eight
+times at most. `tests/test_apfs_rw.py settled`: two late writes are in the clone, a writer that never stops holds it half a second.

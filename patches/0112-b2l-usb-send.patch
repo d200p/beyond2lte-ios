@@ -1,0 +1,12 @@
+S10 port, round 172: a file from the PC over the USB serial port (bsd/dev/b2l_usb_send.c), for the installer of .ipa files.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -234,6 +234,7 @@
+ bsd/net/b2l_hakios_sta.c optional b2l
+ bsd/net/b2l_hakios_apple80211.c optional b2l
+ bsd/dev/b2l_usb_gadget.c optional b2l
++bsd/dev/b2l_usb_send.c optional b2l
+ bsd/dev/b2l_mfc.c optional b2l
+ bsd/dev/b2l_mfc_dec.c optional b2l
+ bsd/dev/b2l_mfc_enc.c optional b2l

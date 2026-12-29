@@ -22,6 +22,10 @@ DRIVER = r'''
 #include "ipa_install.m"
 int main(int argc, char **argv) {
  @autoreleasepool {
+  if (argc == 3 && strcmp(argv[1], "sent") == 0) {
+   work_queue = dispatch_queue_create("test", NULL); places = [NSMutableArray arrayWithObject:@(argv[2])]; asked = [NSMutableArray array];
+   const bool had = look_sent(); printf("sent %d %d %d\n", had, looking, from_pc); return 0;
+  }
   if (argc != 3) return 9;
   const struct mapped m = map_file(argv[1]); struct found f; NSString *app = nil, *why, *into = @(argv[2]);
   [NSFileManager.defaultManager createDirectoryAtPath:WORK withIntermediateDirectories:YES attributes:nil error:NULL];
@@ -46,6 +50,10 @@ assert kept == {'application-identifier', 'com.apple.developer.team-identifier',
                 'com.apple.security.application-groups', 'com.apple.developer.kernel.increased-memory-limit',
                 'com.apple.developer.kernel.extended-virtual-addressing'}, kept
 offer = SOURCE[SOURCE.index('\noffer(NSString *path)'):]
+# from the PC no window and no question; only what is root's is taken for that; and it is over once, whatever became of it
+sent_part = SOURCE[SOURCE.index('\nlook_sent('):SOURCE.index('\nlook_around(void)\n{')]
+assert sent_part.index('is_roots(ready') < sent_part.index('from_pc = true') < sent_part.index('offer(held)') and SOURCE.count('from_pc = true') == 1
+assert '#define SENDER          0 ' in SOURCE and 's->st_uid == SENDER' in SOURCE
 order = [offer.index(x) for x in ('f.verdict != IPA_OK', 'if (f.store)', '!sound_identifier(', 'statfs(', '@"Installa"', 'unpack_app(', 'hand_over(')]
 assert order == sorted(order), 'nothing is unpacked before the question, and it is asked after every refusal'
 # the next file waits until the last word about this one was read: the window is one, and a question it covers is never answered
@@ -69,9 +77,9 @@ out = lambda *a: subprocess.run(a, check=True, capture_output=True, text=True).s
 with tempfile.TemporaryDirectory(prefix='b2l-ipa-') as d:
     d = Path(d).resolve()
     (d / 'driver.m').write_text(DRIVER, encoding='utf-8')
-    work = d / 'work'
+    work, sent, downloads = d / 'work', d / 'sent', d / 'Downloads'
     subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-fobjc-arc', '-fblocks', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    f'-DWORK=@"{work}"', '-I', str(ROOT / 'userspace/ipa27'), '-framework', 'Foundation', '-lobjc', '-lz',
+                    f'-DWORK=@"{work}"', f'-DSENT=@"{sent}"', '-DSENDER=getuid()', '-I', str(ROOT / 'userspace/ipa27'), '-framework', 'Foundation', '-lobjc', '-lz',
                     str(d / 'driver.m'), '-o', str(d / 'driver')], check=True)
     sdk = out('xcrun', '--sdk', 'iphoneos', '--show-sdk-path')
     cc = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios15.0', '-isysroot', sdk]
@@ -133,6 +141,25 @@ with tempfile.TemporaryDirectory(prefix='b2l-ipa-') as d:
         into = d / f'into{number[0]}'
         into.mkdir()
         return subprocess.run([str(d / 'driver'), str(path), str(into)], check=True, capture_output=True, text=True).stdout.strip()
+
+    # round 172: what the kernel leaves for the PC: into Downloads when it is no app, under a free name; nothing before its name is whole
+    sent.mkdir()
+    downloads.mkdir()
+    (downloads / 'note.pdf').write_bytes(b'before')
+    look = lambda: subprocess.run([str(d / 'driver'), 'sent', str(downloads)], check=True, capture_output=True, text=True).stdout.strip()
+    assert look() == 'sent 0 0 0'
+    (sent / 'file').write_bytes(b'from the PC')
+    (sent / 'ready').write_bytes(b'note.p')
+    assert look() == 'sent 0 0 0' and (sent / 'file').exists()
+    (sent / 'ready').write_bytes(b'note.pdf\n')
+    assert look() == 'sent 1 0 0' and not list(sent.iterdir())
+    assert (downloads / 'note 2.pdf').read_bytes() == b'from the PC' and (downloads / 'note.pdf').read_bytes() == b'before' and not (work / 'from-pc').exists()
+    (sent / 'file').write_bytes(b'out')
+    (sent / 'ready').write_bytes(b'../../out\n')
+    assert look() == 'sent 1 0 0' and not list(sent.iterdir()) and len(list(downloads.iterdir())) == 2
+    (sent / 'file').symlink_to(downloads / 'note.pdf')
+    (sent / 'ready').write_bytes(b'x.pdf\n')
+    assert look() == 'sent 0 0 0' and len(list(downloads.iterdir())) == 2
 
     said = install(pack('buona.ipa'))
     assert said.startswith('signed '), said

@@ -50,6 +50,7 @@
 #include "b2l_usb_acm.h"
 #include "b2l_usb_log.h"
 #include "b2l_usb_remote.h"
+#include "b2l_usb_send.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -375,8 +376,8 @@ phy_off(void)
 #define PEP_NOTIFY              5
 #define NPEPS                   6
 
-/* memory the controller reaches: one 32 KB block, mapped uncached */
-#define DMA_SIZE                (32 * 1024)
+/* memory the controller reaches: one block, mapped uncached */
+#define DMA_SIZE                (96 * 1024)
 #define EVT_OFF                 0x0000u
 #define EVT_SIZE                4096u
 #define TRB_OFF(slot)           (0x1000u + (slot) * 64u)       /* one TRB per cache line */
@@ -384,6 +385,8 @@ phy_off(void)
 #define OUT_OFF                 0x2400u         /* 512 bytes */
 #define IN_OFF                  0x4000u
 #define IN_CHUNK                16384u
+#define RECV_OFF                0x8000u         /* round 172: a file's bytes, so many at a time: a packet a tick is 256 KB/s */
+#define RECV_CHUNK              65536u
 
 #define POLL_BUSY_MS            2u              /* something moved in the last 200 ms */
 #define POLL_IDLE_MS            8u              /* a PC there, nothing moving */
@@ -489,6 +492,19 @@ static struct {
 	uint8_t *pixels;                        /* the picture on its way; NULL: none */
 	uint32_t room;
 } remote;
+/*
+ * Round 172, b2l_usb_send.h: a file from the PC, for whoever opened the remote. After the line `send' and the phone's word that it is
+ * ready, the port carries the file's bytes and no lines. Were it to end before all of them came -- the disk, the PC -- those still on
+ * their way are bytes of a file and would be read as lines: they are thrown away, to the last or until the port is opened anew.
+ */
+#define SEND_RING               (4u << 20)      /* a power of two */
+static struct b2l_send sending;
+static uint64_t send_due;               /* bytes of it still to come */
+static bool send_waste;                 /* and nobody wants them */
+static bool send_told;
+static uint64_t send_since;
+static uint32_t out_at = OUT_OFF;       /* where the transfer from the PC under way goes */
+static void send_drop(void);
 static void remote_shot_drop(void);
 static void remote_shut(void);
 static void remote_step(void);
@@ -657,6 +673,7 @@ ep0_try_status(void)
 
 static void bulk_down(void);
 static void bulk_up(void);
+static void out_start(void);
 
 static void
 apply(const struct usbacm_reply *r)
@@ -690,8 +707,8 @@ apply(const struct usbacm_reply *r)
 		} else {
 			end_xfer(p);    /* as __dwc3_gadget_ep_set_halt(0): a transfer left started never completes */
 			(void)depcmd(p, CMD_CLEARSTALL, 0, 0, 0, NULL);
-			if (p == PEP_OUT && steps >= 5 && !pep[PEP_OUT].active) {
-				(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, 512, TRBCTL_NORMAL);
+			if (p == PEP_OUT && steps >= 5) {
+				out_start();
 			}
 		}
 	}
@@ -700,6 +717,13 @@ apply(const struct usbacm_reply *r)
 		if (!(acm.lines & 1)) {
 			end_xfer(PEP_IN);
 			remote_shut();
+		} else if (send_waste) {
+			/* opened anew: what comes from here on is lines */
+			end_xfer(PEP_OUT);
+			send_waste = false;
+			send_due = 0;
+			memset(&cline, 0, sizeof(cline));
+			out_start();
 		}
 	}
 }
@@ -813,9 +837,22 @@ bulk_down(void)
 static void
 out_start(void)
 {
-	if (acm.config != 0 && !(acm.halted & 1) && !pep[PEP_OUT].active) {
-		(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, high_speed ? USBACM_HS_BULK : USBACM_FS_BULK, TRBCTL_NORMAL);
+	const uint32_t mps = high_speed ? USBACM_HS_BULK : USBACM_FS_BULK;
+	uint32_t n = mps;
+
+	if (acm.config == 0 || (acm.halted & 1) || pep[PEP_OUT].active) {
+		return;
 	}
+	out_at = OUT_OFF;
+	if (send_due != 0) {
+		/* (no more than is to come: a transfer that ends with a whole packet ends only when it is full) */
+		n = send_due < RECV_CHUNK ? ((uint32_t)send_due + mps - 1) / mps * mps : RECV_CHUNK;
+		if (!send_waste && (b2l_send_state(&sending) == B2L_SEND_OPENING || b2l_send_free(&sending.ring) < n)) {
+			return;                 /* the PC waits; send_step() comes back here */
+		}
+		out_at = RECV_OFF;
+	}
+	(void)start_xfer(PEP_OUT, dma_pa + out_at, n, TRBCTL_NORMAL);
 }
 
 static void
@@ -876,10 +913,24 @@ bulk_complete(int p)
 		n_in += done;
 		pump_in();
 	} else if (p == PEP_OUT) {
+		uint32_t i = 0;
+
 		n_out += done;
-		for (uint32_t i = 0; i < done && i < USBACM_HS_BULK; i++) {
-			if (usbacm_line_feed(&cline, dma[OUT_OFF + i])) {
+		if (send_due != 0) {
+			i = done < send_due ? done : (uint32_t)send_due;
+			if (!send_waste && b2l_send_state(&sending) == B2L_SEND_GOING) {
+				b2l_send_put(&sending.ring, (const uint8_t *)(uintptr_t)(dma + out_at), i);
+				b2l_send_wake(&sending);
+			}
+			send_due -= i;
+			send_waste = send_waste && send_due != 0;
+		}
+		while (i < done) {
+			if (usbacm_line_feed(&cline, dma[out_at + i++])) {
 				console(cline.line);
+				if (send_due != 0) {
+					break;          /* (a line's second end, say: the file begins after the phone's word) */
+				}
 			}
 		}
 		out_start();
@@ -1258,6 +1309,7 @@ remote_shut(void)
 		return;
 	}
 	remote_release();
+	send_drop();
 	remote_shot_drop();             /* (what the controller has is a copy) */
 	remote.open = remote.running = false;
 	remote.first = remote.count = 0;
@@ -1377,10 +1429,78 @@ remote_step(void)
 }
 
 /* A line of the phone from the PC; false: it is another command's. */
+/* `send N S SUM' */
+static void
+send_line(const char *arg)
+{
+	struct b2l_send_ask ask;
+	const char *wrong = b2l_send_state(&sending) != B2L_SEND_NONE ? "one is being written" : b2l_send_parse(arg, &ask);
+	uint8_t *ring;
+
+	if (wrong != NULL || (ring = kalloc_data(SEND_RING, Z_WAITOK)) == NULL) {
+		say("send: no: %s\n", wrong != NULL ? wrong : "no memory");
+		return;
+	}
+	memset(&sending, 0, sizeof(sending));
+	sending.ask = ask;
+	sending.ring = (struct b2l_send_ring){ .bytes = ring, .room = SEND_RING };
+	sending.state = B2L_SEND_OPENING;
+	if (b2l_send_begin(&sending) != 0) {
+		sending.state = B2L_SEND_NONE;
+		kfree_data(ring, SEND_RING);
+		say("send: no: no thread\n");
+		return;
+	}
+	send_due = ask.name + ask.size;
+	send_told = false;
+}
+
+/* the port was closed, or the cable went */
+static void
+send_drop(void)
+{
+	if (b2l_send_state(&sending) != B2L_SEND_NONE) {
+		__atomic_store_n(&sending.stop, true, __ATOMIC_RELEASE);
+		b2l_send_wake(&sending);
+	}
+	send_due = send_told ? send_due : 0;    /* (before the word that it may come, nothing does) */
+	send_waste = send_due != 0;
+}
+
+/* what the thread came to is said here: a line at the beginning, one at the end */
+static void
+send_step(void)
+{
+	const int state = b2l_send_state(&sending);
+
+	if (state == B2L_SEND_GOING && !send_told) {
+		send_told = true;
+		send_since = mach_absolute_time();
+		say("send: go\n");
+	} else if (state == B2L_SEND_OVER) {
+		const int error = sending.error;
+
+		kfree_data(sending.ring.bytes, SEND_RING);
+		sending.state = B2L_SEND_NONE;
+		send_due = send_told ? send_due : 0;
+		send_waste = send_due != 0;
+		if (error == 0) {
+			say("send: there: %llu bytes in %llu ms\n", sending.ask.size, ms_since(send_since));
+		} else {
+			say("send: NOT there: %s (%d)\n", error == B2L_SEND_DAMAGED ? "it came damaged" : error == B2L_SEND_STOPPED ? "the PC went away" :
+			    error == ENOENT ? "no installer yet" : error == EBUSY ? "the one before was not taken" : error == ENOSPC ? "no room" :
+			    error == EINVAL ? "not a name" : "an error", error);
+		}
+	}
+	if (state != B2L_SEND_NONE || send_due != 0) {
+		out_start();            /* (none was begun while the thread opened the file, or had no room) */
+	}
+}
+
 static bool
 remote_line(const char *verb, char *arg)
 {
-	static const char *const verbs[] = { "tap", "swipe", "press", "wait", "screen", "shut" };
+	static const char *const verbs[] = { "tap", "swipe", "press", "wait", "screen", "shut", "send" };
 	struct b2l_remote_act act;
 	uint32_t w = 0, h = 0;
 	const char *wrong;
@@ -1415,6 +1535,10 @@ remote_line(const char *verb, char *arg)
 		remote_shut();
 		return true;
 	}
+	if (strcmp(verb, "send") == 0) {
+		send_line(arg);
+		return true;
+	}
 	b2l_fb_shown_size(&w, &h);
 	wrong = b2l_remote_parse(verb, arg, w, h, &act);
 	if (wrong != NULL) {
@@ -1444,7 +1568,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], launch [on|off|NAME], open KEY (then tap, swipe, press, wait, screen, shut), recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], launch [on|off|NAME], open KEY (then tap, swipe, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1859,6 +1983,7 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 			return;         /* as far as it got; nothing polls */
 		}
 	}
+	send_step();
 	if (cable_watch()) {
 		remote_shut();
 		clock_interval_to_deadline(REST_LOOK_MS, NSEC_PER_MSEC, &deadline);

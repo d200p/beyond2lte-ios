@@ -1475,6 +1475,69 @@ case_clone(void)
 	free(copy);
 }
 
+/*
+ * A file cloned while a program is at it (round 172, a download handed over with its last writes still to come): they are in
+ * the clone. A program that never stops does not hold it up for ever, and nobody waits for a file that is written by no one.
+ */
+static vnode_t being_written;
+static int writes_left, times_slept;
+
+static void
+write_meanwhile(const char *what)
+{
+	CHECK(strcmp(what, "apfs-rw-settle") == 0);
+	times_slept++;
+	if (writes_left != 0) {
+		writes_left--;
+		CHECK(put_bytes(being_written, attribute(being_written, 0), bytes, 76351, 0) == 0);
+	}
+}
+
+static void
+case_settled(void)
+{
+	vnode_t vp = opened(root, "download", VREG), dst = NULLVP;
+	uint8_t *copy = malloc(sizeof(bytes));
+	uint64_t size;
+
+	for (size_t i = 0; i < sizeof(bytes); i++) {
+		bytes[i] = (uint8_t)(i * 5 + i / 4096);
+	}
+	being_written = vp;
+	for (int i = 0; i < 5; i++) {
+		CHECK(put_bytes(vp, (uint64_t)i * sizeof(bytes), bytes, sizeof(bytes), 0) == 0);
+	}
+	/* two writes late: the clone has them */
+	vp->v_writecount = 1;
+	model_meanwhile = write_meanwhile;
+	writes_left = 2;
+	CHECK(clone_name(vp, root, "handed over", &dst) == 0);
+	size = 5 * sizeof(bytes) + 2 * 76351;
+	CHECK(attribute(vp, 0) == size && attribute(dst, 0) == size && writes_left == 0 && times_slept >= 5 && times_slept <= 9);
+	CHECK(get_bytes(dst, size - 76351, copy, 76351) == 76351 && memcmp(copy, bytes, 76351) == 0);
+	vnode_put(dst);
+	/* one that writes for ever */
+	writes_left = -1;
+	times_slept = 0;
+	CHECK(put_bytes(vp, 0, bytes, 100, 0) == 0);
+	CHECK(clone_name(vp, root, "of a log", &dst) == 0);
+	CHECK(attribute(dst, 0) == attribute(vp, 0) && times_slept >= 45 && times_slept <= 51);
+	vnode_put(dst);
+	/* one that stopped long ago with the file still open; and one that has closed it just now */
+	model_now += 50 * NSEC_PER_MSEC;
+	times_slept = 0;
+	CHECK(clone_name(vp, root, "still open", &dst) == 0 && times_slept == 0);
+	vnode_put(dst);
+	CHECK(put_bytes(vp, 0, bytes, 100, 0) == 0);
+	vp->v_writecount = 0;
+	CHECK(clone_name(vp, root, "closed", &dst) == 0 && times_slept == 0);
+	vnode_put(dst);
+	model_meanwhile = NULL;
+	ALIVE();
+	vnode_put(vp);
+	free(copy);
+}
+
 /* A truncation refused leaves the file as it was */
 static void
 case_refused(void)
@@ -2394,7 +2457,7 @@ main(int argc, char **argv)
 		{ "packed", case_packed }, { "unpacked", case_unpacked },
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
-		{ "clone", case_clone }, { "refused", case_refused }, { "emptied", case_emptied },
+		{ "clone", case_clone }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
 		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
 		{ "spared", case_spared }, { "listed", case_listed },
 	};

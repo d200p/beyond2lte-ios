@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """The USB serial port, whole, against a pretended DWC3 and a pretended PC: the steps, what Windows asks when the device
 is plugged in, the log going out and sent again when the port closes, the console, a stuck link restarted; and (round 158) the phone from
-the PC: the owner's key, the finger, the keys, the picture of the screen."""
+the PC: the owner's key, the finger, the keys, the picture of the screen; and (round 172) a file from it, whole, damaged, cut short."""
 from pathlib import Path
 import re
 import subprocess
@@ -257,6 +257,42 @@ static void reg_wr(vm_offset_t b, uint32_t o, uint32_t v)
 '''
 
 AFTER = r'''
+/* round 172: the thread that writes the PC's file, and its disk */
+static struct b2l_send *disk;
+static unsigned disk_pace = 64;         /* its steps in a tick; 0: one in eight ticks, slower than the PC */
+static unsigned disk_ticks;
+static uint8_t disk_file[10u << 20];
+static uint64_t disk_n;
+static char disk_name[B2L_SEND_NAME + 1];
+static int disk_open, disk_error;
+static uint64_t disk_full = UINT64_MAX;
+int b2l_send_open(uint64_t size) { (void)size; if (disk_error) return disk_error; assert(!disk_open); disk_open = 1; disk_n = 0; disk_name[0] = 0; return 0; }
+int b2l_send_write(uint64_t at, const void *b, uint32_t n)
+{
+	assert(disk_open && at == disk_n && n && n <= B2L_SEND_PIECE);
+	if (at + n > disk_full) return ENOSPC;
+	assert(at + n <= sizeof(disk_file));
+	memcpy(disk_file + at, b, n); disk_n += n;
+	return 0;
+}
+int b2l_send_close(const char *name, uint32_t n)
+{
+	assert(disk_open); disk_open = 0;
+	if (name) { memcpy(disk_name, name, n); disk_name[n] = 0; } else disk_n = 0;
+	return 0;
+}
+int b2l_send_begin(struct b2l_send *s) { assert(!disk); disk = s; return 0; }
+void b2l_send_wake(struct b2l_send *s) { (void)s; }
+static void disk_work(void)
+{
+	const unsigned most = disk_pace ? disk_pace : ++disk_ticks % 8 == 0;
+	assert(!disk || disk->ring.put - disk->ring.took <= disk->ring.room);
+	for (unsigned i = 0; disk && i < most; i++) {
+		const int r = b2l_send_step(disk);
+		if (r == B2L_SEND_END) disk = NULL;
+		if (r != B2L_SEND_MORE) break;
+	}
+}
 static void pass(uint64_t ms)
 {
 	const uint64_t until = now_ns + ms * NSEC_PER_MSEC;
@@ -266,6 +302,7 @@ static void pass(uint64_t ms)
 		next_tick = 0;
 		dwc_r[0xc70c / 4] = (dwc_r[0xc70c / 4] & ~(0x3fffu << 3)) | (frames ? (uint32_t)((now_ns / 125000) & 0x3fff) << 3 : 0);
 		tick_call(NULL, NULL);
+		disk_work();
 	}
 	now_ns = now_ns > until ? now_ns : until;
 }
@@ -662,6 +699,157 @@ static void remote_scenes(void)
 	}
 }
 
+/*
+ * The bytes as the PC sends them, `piece' in each of its writes. A transfer ends when it is full or with a packet that is not: one that
+ * waits for more after the last whole packet would wait for ever. false: the phone did not take them all (`patience' ticks).
+ */
+static bool pour(const uint8_t *b, size_t n, size_t piece, unsigned patience)
+{
+	size_t at = 0;
+	while (at < n) {
+		unsigned waited = 0;
+		while (!ep[PEP_OUT].on) { if (++waited > patience) return false; pass(2); }
+		const uint32_t room = ep_trb(PEP_OUT)->size & 0xffffff;
+		uint8_t *to = ep_buf(PEP_OUT);
+		uint32_t have = 0;
+		assert(room && room % 512 == 0 && to >= dma_mem && to + room <= dma_mem + DMA_SIZE);
+		for (;;) {
+			size_t k = piece - at % piece;
+			k = k < n - at ? k : n - at;
+			k = k < room - have ? k : room - have;
+			memcpy(to + have, b + at, k); have += (uint32_t)k; at += k;
+			if (have == room || have % 512 != 0) break;
+			assert(at < n);
+		}
+		ep_done(PEP_OUT, have);
+	}
+	return true;
+}
+static uint8_t whole[10u << 20];
+/* name and file as they go, their line typed; how many bytes */
+static size_t announce(const char *name, size_t n, uint32_t spoil)
+{
+	char line[80];
+	const size_t k = strlen(name);
+	memcpy(whole, name, k);
+	for (size_t i = 0; i < n; i++) whole[k + i] = (uint8_t)(i * 167 + (i >> 8) * 13 + (i >> 16));
+	/* what would be commands, were it read as lines */
+	for (size_t i = 100; i + 20 < n; i += 997) memcpy(whole + k + i, "\rrecovery\rpress home\r", 21);
+	text_end = 0; memset(&log_out, 0, sizeof(log_out));
+	snprintf(line, sizeof(line), "send %u %llu %08x\r", (unsigned)k, (unsigned long long)n, (unsigned)(crc32(0, whole, k + n) ^ spoil));
+	type(line);
+	return k + n;
+}
+static void again(void)
+{
+	static const char good[] = "open 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1eff\r";
+	if (acm.config == 0) { pc_ev = ev_pos; enumerate(); }
+	lines(1); pass(REMOTE_REFUSED_MS); type(good);
+	assert(remote.open);
+}
+static void send_scenes(void)
+{
+	struct b2l_send_ask a;
+	const int recovered = recoveries;
+	const unsigned pressed = key_n;
+
+	assert(!b2l_send_parse("8 5000000000 00ff12ab", &a) && a.name == 8 && a.size == 5000000000ull && a.sum == 0x00ff12ab);
+	const char *const bad[] = { "", "8", "8 5", "8 5 ", "8 5 12345", "8 5 0123456G", "8 5 0123456A", "8 5 012345678", "8 5 01234567 ", " 8 5 01234567", "0 5 01234567",
+	    "256 5 01234567", "8 0 01234567", "8 8589934593 01234567", "8 1000000000000 01234567", "8 99999999999999999999 01234567", "-8 5 01234567" };
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) assert(b2l_send_parse(bad[i], &a));
+	assert(b2l_send_name("App 6.2 \xc3\xa8.ipa", 14) && b2l_send_name("a", 1) && b2l_send_name("a..", 3));
+	assert(!b2l_send_name("", 0) && !b2l_send_name("..", 2) && !b2l_send_name(".a", 2) && !b2l_send_name("a/b", 3) && !b2l_send_name("a\nb", 3) && !b2l_send_name("a\0b", 3));
+
+	/* not without the key */
+	socket = -1; restart_everything(5);
+	pass(1000); enumerate(); lines(1); take_all();
+	type("send 1 1 00000000\r");
+	assert(said("remote: shut (open KEY)") && !disk && allocated == 0);
+	again();
+	type("send 1 1\r"); type("send 1 0 00000000\r");
+	assert(said("send: no: send NAME-BYTES") && said("send: no: a file of 1 byte") && !disk && send_due == 0);
+
+	/* whole ones, of the lengths where a transfer ends; the port carries lines again after each */
+	const size_t sizes[] = { 1, 503, 504, 505, 1016, 65527, 65528, 65529, 131064, 700000, 9000000 };
+	for (unsigned i = 0; i < 2 * sizeof(sizes) / sizeof(sizes[0]); i++) {
+		const size_t n = sizes[i / 2], all = announce("Prova.ap", n, 0);
+		disk_pace = i & 1 ? 0 : 64;             /* (a slow disk: the PC waits, nothing is written over) */
+		assert(said("send: go") && allocated == 1);
+		assert(pour(whole, all, i & 1 ? 65536 : 100000, 4000));
+		pass(2000);
+		assert(said("send: there: ") && !disk && allocated == 0 && send_due == 0 && !send_waste);
+		assert(disk_n == n && !memcmp(disk_file, whole + 8, n) && !strcmp(disk_name, "Prova.ap") && !said("Prova"));
+		type("uptime\r");
+		assert(said("> uptime"));
+	}
+	disk_pace = 64;
+	/* what is behind the last byte in its packet is lines */
+	size_t all = announce("a.ipa", 3000, 0);
+	memcpy(whole + all, "uptime\r", 7);
+	assert(pour(whole, all + 7, 65536, 100)); pass(60);
+	assert(said("send: there: 3000 bytes") && said("> uptime") && disk_n == 3000);
+	/* and what is behind the line itself is not the file's: that begins after the phone's word */
+	text_end = 0; memset(&log_out, 0, sizeof(log_out));
+	whole[0] = 'b'; whole[1] = 'c';
+	char line[60];
+	snprintf(line, sizeof(line), "send 1 1 %08x\r\nuptime\r", (unsigned)crc32(0, whole, 2));
+	type(line);
+	assert(said("send: go") && !said("> uptime") && pour(whole, 2, 512, 10)); pass(60);
+	assert(said("send: there: 1 bytes") && disk_file[0] == 'c');
+
+	/* damaged on the way: not kept, and the next one is */
+	all = announce("a.ipa", 100000, 1);
+	assert(pour(whole, all, 65536, 100)); pass(60);
+	assert(said("send: NOT there: it came damaged") && disk_n == 0 && !disk_name[0] && !disk_open && allocated == 0);
+	/* it cannot begin: the PC sent nothing yet, so the port is for lines */
+	for (unsigned i = 0; i < 3; i++) {
+		disk_error = i == 0 ? ENOENT : i == 1 ? EBUSY : ENOSPC;
+		(void)announce("a.ipa", 100000, 0);
+		assert(said(i == 0 ? "NOT there: no installer yet" : i == 1 ? "NOT there: the one before was not taken" : "NOT there: no room") && !said("send: go") && allocated == 0);
+		type("uptime\r");
+		assert(said("> uptime") && !send_waste);
+	}
+	disk_error = 0;
+	/* no room half way, or no name at all: the rest of its bytes are nobody's, and none is a command */
+	for (unsigned i = 0; i < 2; i++) {
+		disk_full = i == 0 ? 3000000 : UINT64_MAX;
+		all = announce(i == 0 ? "a.ipa" : "../a.ipa", 9000000, 0);
+		assert(said("send: go") && pour(whole, all / 2, 65536, 100)); pass(100);
+		assert(said(i == 0 ? "NOT there: no room" : "NOT there: not a name") && send_waste && !disk_open && allocated == 0);
+		if (i == 0) {
+			assert(pour(whole + all / 2, all - all / 2, 65536, 100)); pass(60);
+		} else {
+			lines(0); lines(1);
+		}
+		assert(!send_waste && send_due == 0);
+		type("uptime\r");
+		assert(said("> uptime"));
+		again();
+	}
+	disk_full = UINT64_MAX;
+	/* the port closed, the cable out, a reset, half way: nothing kept, nothing run, and after it all is as before */
+	for (unsigned how = 0; how < 3; how++) {
+		socket = 1; frames = true;
+		again();
+		all = announce("a.ipa", 6000000, 0);
+		assert(said("send: go") && pour(whole, all / 3, 65536, 100));
+		if (how == 0) lines(0);
+		else if (how == 1) { b2l_usb_rest_allow(); socket = 0; frames = false; pass(REST_AFTER_MS + 4000); assert(resting); }
+		else { plug(); pass(60); }
+		pass(2 * REST_LOOK_MS);
+		assert(said("NOT there: the PC went away") && !disk && !disk_open && allocated == 0 && disk_n == 0 && !remote.open);
+		if (how == 0) assert(pour(whole + all / 3, 300000, 65536, 100));       /* (what was on its way) */
+		if (how == 1) { socket = 1; frames = true; pass(REST_LOOK_MS + 200); assert(!resting); pc_ev = ev_pos; }
+		again();
+		assert(!send_waste && send_due == 0);
+		all = announce("b.ipa", 200000, 0);
+		assert(pour(whole, all, 65536, 100)); pass(60);
+		assert(said("send: there: 200000 bytes") && !strcmp(disk_name, "b.ipa"));
+	}
+	assert(recoveries == recovered && key_n == pressed);
+	socket = -1;
+}
+
 static uint64_t fake_end(void) { return 5000; }
 static int fake_read(uint64_t at, uint8_t *c) { *c = 'x'; return at != 4001 && at != 4002; }
 
@@ -910,6 +1098,7 @@ int main(void)
 	phy_first = false;
 	socket = -1; rest_allowed = false;
 	remote_scenes();
+	send_scenes();
 	puts("usb gadget: ok");
 	return 0;
 }

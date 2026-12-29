@@ -119,6 +119,8 @@ static uint32_t apfs_rw_marks = 1;      /* round 161: only the files that may ha
 #define APFS_RW_RESERVE_FREE    128             /* S10 port: ...one that removes */
 #define APFS_RW_CUT             4096            /* extents given back in one step (S10 port) */
 #define APFS_RW_CLONE_STEP      1024            /* blocks of a clone copied in one (S10 port): 4 MB */
+#define APFS_RW_SETTLE_US       50000           /* no write for so long: nobody is in the middle of one (rw_clone_hold) */
+#define APFS_RW_SETTLE_MOST_US  500000          /* ...and a clone waits no longer than this for it */
 #define APFS_RW_MAX_XATTR       (16u << 20)
 #define APFS_RW_IO_MAX          (1u << 20)      /* one device request */
 
@@ -175,6 +177,7 @@ struct apfs_rwmount {
 	uint64_t             rm_t_lock, rm_n_lock, rm_t_strategy, rm_n_strategy, rm_t_slock, rm_n_slock;
 	uint64_t             rm_t_unpack, rm_n_unpack;  /* pieces of compressed files unpacked (S10 port) */
 	uint32_t             rm_n_bad_pieces;
+	uint32_t             rm_n_settled;      /* clones that waited for a writer (round 172) */
 	/* every file's pages to the device (round 161): how often, from the list and from all there are; and what the list had missed */
 	uint64_t             rm_t_all, rm_n_all, rm_n_asked, rm_t_walk, rm_n_walk, rm_walk_at, rm_walk_ops;
 	uint32_t             rm_missed;
@@ -225,6 +228,7 @@ struct apfs_rwnode {
 	lck_rw_t             n_size;            /* the file's length (S10 port: see the top) */
 	/* blocks promised to write(2) and not known to be on the device yet; of them, those of the writes going on now */
 	uint64_t             n_promised, n_writing;
+	uint64_t             n_wrote_at;        /* when the last write(2) of it ended (0: none), under n_size */
 	/* under rm_mark_spin (round 161): in the list since, how often it was put there, and written through a mapping */
 	struct apfs_rwnode  *n_mark_next;
 	uint64_t             n_mark_order;
@@ -1951,6 +1955,37 @@ rw_clone_file(struct apfs_rwmount *rm, uint64_t src, struct apfs_rwnode *dir, st
 	return error;
 }
 
+/*
+ * n_size of the file VP taken, exclusive, to clone it: nobody writes to it while it is copied (S10 port).
+ *
+ * Round 172: not between two writes of a program that is still at it. Safari's download is handed over by another program, which
+ * clones it as soon as every byte has come from the network; the last one or two write(2) are then still to be made, a commit
+ * having kept the one before. With Apple's clone, over at once, they are long done. This one copies the bytes, the last writes
+ * waited until it was over, and the file in Files was without its end, 76 to 345 KB of it, with nobody told of an error.
+ */
+static void
+rw_clone_hold(vnode_t vp)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	const uint64_t t0 = mach_absolute_time();
+	bool waited = false;
+
+	for (;;) {
+		lck_rw_lock_exclusive(&node->n_size);
+		if (vp->v_writecount <= 0 || node->n_wrote_at == 0 || rw_us(node->n_wrote_at) >= APFS_RW_SETTLE_US ||
+		    rw_us(t0) >= APFS_RW_SETTLE_MOST_US) {
+			break;
+		}
+		lck_rw_unlock_exclusive(&node->n_size);
+		waited = true;
+		(void)tsleep(&node->n_wrote_at, PRIBIO, "apfs-rw-settle", 1);   /* (10 ms) */
+	}
+	if (waited && os_atomic_inc(&node->n_mount->rm_n_settled, relaxed) <= 8) {
+		printf("apfs-rw: a file was cloned while a program wrote it: %llu us waited for its last write, %lld bytes\n",
+		    (unsigned long long)rw_us(t0), (long long)ubc_getsize(vp));
+	}
+}
+
 static int
 rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_attr *vap, uint32_t flags, bool with_acl,
     vnode_t *vpp)
@@ -1968,8 +2003,7 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 		return ENAMETOOLONG;
 	}
 	if (src->n_type == VREG) {
-		/* (nobody writes to it while it is copied; S10 port) */
-		lck_rw_lock_exclusive(&src->n_size);
+		rw_clone_hold(svp);
 	}
 	if (src->n_type == VREG && ubc_getsize(svp) != 0 &&
 	    (error = ubc_msync(svp, 0, ubc_getsize(svp), NULL, UBC_PUSHDIRTY | UBC_SYNC)) != 0) {
@@ -2775,6 +2809,7 @@ again:
 		}
 	}
 out:
+	node->n_wrote_at = mach_absolute_time();
 	if (alone) {
 		lck_rw_unlock_exclusive(&node->n_size);
 	} else {

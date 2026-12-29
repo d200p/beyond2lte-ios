@@ -83,6 +83,10 @@ static int all(const uint8_t *d, size_t size, bool tell) {
 }
 int main(void) {
  for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) printf("archive %u gives %d\n", i, all(cases[i].at, cases[i].size, i < 1));
+ for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) printf("cut %u %d\n", i, ipa_zip_is_cut(cases[i].at, cases[i].size));
+ struct ipa_zip z; struct ipa_entry e; const unsigned dotted = sizeof cases / sizeof cases[0] - 1;
+ if (!ipa_zip_open(&z, cases[dotted].at, cases[dotted].size)) return 5;
+ while (ipa_zip_next(&z, &e) > 0) { printf("plain "); for (unsigned i = 0; i < e.name_size; i++) printf("%02x", e.name[i]); printf(" %d %d\n", ipa_name_stays(e.name, e.name_size), e.folder); }
  /* harm: one byte at a time, and cut short; a copy of just the size, for the sanitizers to see its end */
  long whole = 0, tries = 0;
  for (size_t i = 0; i < cases[1].size; i++) for (int k = 0; k < 3; k++) {
@@ -134,7 +138,14 @@ def main():
         with z.open(zipfile.ZipInfo('Payload/A.app/A'), 'w', force_zip64=True) as f:
             f.write(b'big' * 100)
     cases.append(wide.getvalue())
-    expected = [len(entries), 2, -1, -2, 0, -2, -1, 1]
+    expected = [len(entries), 2, -1, -2, 0, -2, -2, 1]
+    # round 172: bytes behind the end; names that begin with "./"; an archive inside that is not the archive; the end cut off
+    inside = archive([('Payload/A.app/inner.zip', small, stat.S_IFREG | 0o644, stored), ('Payload/A.app/z', bytes(100), stat.S_IFREG | 0o644, stored)])
+    cases += [small + b'\r\n', small + bytes(3000), inside, inside[:inside.index(b'PK\x05\x06') + 60], first[:len(first) - 40]]
+    expected += [2, 2, 2, -2, -2]
+    dotted = archive([('./Payload/A.app/A', b'x', stat.S_IFREG | 0o755, stored), ('./Payload/A.app/', b'', stat.S_IFDIR | 0o755, stored)])
+    cases.append(dotted)
+    expected.append(2)
     arrays = ''.join('static const uint8_t c%d[] = {%s};\n' % (i, ','.join(map(str, d or b'\0'))) for i, d in enumerate(cases))
     arrays += 'static const struct { const uint8_t *at; size_t size; } cases[] = {%s};\n' % ','.join('{c%d,%d}' % (i, len(d)) for i, d in enumerate(cases))
     with tempfile.TemporaryDirectory() as folder:
@@ -154,6 +165,9 @@ def main():
         assert words[5] == ('0' if '..' in name or name[0] == '/' else '1'), words
     assert [int(line.split()[-1]) for line in lines if line.startswith('archive ')] == expected, lines[-12:]
     assert any(line.startswith('names and links 1') for line in lines)
+    assert [line.split()[1:] for line in lines if line.startswith('plain ')] == [[b'Payload/A.app/A'.hex(), '1', '0'], [b'Payload/A.app/'.hex(), '1', '1']], lines[-6:]
+    cut = [int(line.split()[-1]) for line in lines if line.startswith('cut ')]
+    assert cut == [int(d[:4] == b'PK\x03\x04') for d in cases], cut
     print('ipa archives:', next(line for line in lines if line.startswith('harmed')) + ': passed')
 
 
