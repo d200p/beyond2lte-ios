@@ -2350,3 +2350,24 @@ it (`beside_cell()`), found by a constant offset as in any other. `tests/air/loc
 `-setBackgroundGPUPriority:` whether the priority was taken; all four gave back nothing. After a no Core Animation gives its scheduled
 handlers to a buffer already committed, and those were dropped here. The story is in `docs/what-remains.md`. Found by comparing the type
 strings of the library's 365 methods with iOS's own; the rest agree.
+
+### Round 172 (boot 184): apps that draw by themselves, half a planet, functions told apart
+
+- **An installed app that draws with Metal itself showed white.** Its pictures are files the device makes, in `/private/var/tmp`, where the
+  fence of round 154 lets no installed app write. It asked again without end, and the phone got hot. They go into the app's own `tmp` when
+  that place is refused (`surface_file()` in `scripts/mesa/b2l-drm/b2l_drm.c`, `tests/test_app_surface_file.py`).
+- **Programs compiled from their source as the app runs** (Skia in Spotube 6, SceneKit in Measure). Metal's own method has the compiler
+  service make them, and wraps them in a class of Metal's, whose functions no pipeline here takes. The `.metallib` is taken out of it and
+  opened as any other (`device_new_library_source()`, `tests/test_metal_source.py`). Whether the service answers an installed app, and
+  whether the reader knows everything Skia writes, is to be seen on the phone.
+- **The planets of the astronomy wallpapers ended after two rows and a half.** Their patches' vertices are a `constant` array of 110,976
+  bytes; a constant array is a UBO here, and a UBO ends at 65,536: 14 patches of 289 vertices and 50 more, as the picture showed to the
+  quad. A shader whose arrays are longer gets a variant, made when one is bound, that reads them as memory (`wide_get()` in
+  `scripts/mesa/b2l-target/b2l_mtl.c`, `tests/test_wide_constants.py`).
+- **`-bitCodeHash`** answered 0 and the program that draws the icons read through it, twice. The library's own hash of the function, with
+  the constants it was specialised by mixed in (`b2l_function_hash()`, `tests/test_reflection.py`).
+- **The wallpapers' previews.** PosterBoard's calls to make a surface purgeable were refused, over a hundred while the previews were to be
+  made. The library always gives room for the old state, so it is the state itself that was not taken: as in XNU's own calls the bits
+  above the low four say in what order the memory would go. They are taken now, and a state that still is not known is written down.
+- **Whose memory.** iOS ends the icons' program at 111 MB and the wallpapers' extension at 226, every few minutes. `patches/0111` says at
+  that moment how much of it is the process's own and how much is mapped by drivers.

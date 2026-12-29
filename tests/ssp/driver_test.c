@@ -47,6 +47,14 @@ static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *at) { *at = now + (uint64_t)n * scale; }
 static void delay(int us) { passes((uint64_t)us * 1000); }
 static void IOSleep(unsigned ms) { passes((uint64_t)ms * 1000000); }
+/* a sleep that ends when it is woken, looked at every 0.1 ms */
+#define event_t const volatile void *
+#define THREAD_UNINT 0
+#define THREAD_CONTINUE_NULL NULL
+static const volatile void *slept_on; static uint64_t sleep_ns;
+static void assert_wait_timeout(event_t on, int how, unsigned n, uint64_t scale) { (void)how; slept_on = on; sleep_ns = n * scale; }
+static int thread_block(void *c) { (void)c; for (; slept_on && sleep_ns; sleep_ns -= sleep_ns < 100000 ? sleep_ns : 100000) passes(sleep_ns < 100000 ? sleep_ns : 100000); slept_on = NULL; return 0; }
+static void thread_wakeup(event_t on) { if (slept_on == on) slept_on = NULL; }
 #define NOW_MS (now / 1000000)
 
 /* ---- the lines the driver wrote ---- */
@@ -269,7 +277,8 @@ static void setting(uint8_t cmd, const uint8_t *d, unsigned n)
 		CHECK((cmd == 0xA4) == (hub.period[d[0]] != 0), "add and change mixed up for sensor %u", d[0]);
 		CHECK(cmd != 0xA1 || d[0] != 7 || settings_seen[0xF2] > lamps++, "the lamp without its limits");
 		hub.period[d[0]] = shub_le32(d + 1);
-		hub.next[d[0]] = now + hub.period[d[0]] * 1000000ull;
+		/* the light sensor needs its time when it is switched on: a second here, a tenth of one in one scene */
+		hub.next[d[0]] = now + (cmd == 0xA1 && d[0] == SSP_LIGHT && !SCENE("swap") ? 1000 : hub.period[d[0]]) * 1000000ull;
 	} else if (cmd == 0xA2) {
 		CHECK(n == 5 && hub.period[d[0]] != 0, "a sensor that is off switched off");
 		hub.period[d[0]] = 0;
@@ -564,6 +573,8 @@ static int b2l_locationd_end(void)
 	return 1;
 }
 static struct { unsigned n, uneven; int32_t v[3]; uint64_t at, gap; } ev[6];
+static uint64_t light_from, light_after; static int32_t light_saw;     /* the first event of the light after light_from, and how much after */
+static int32_t light_then; static unsigned light_n;
 static uint64_t even_gap;               /* the gyroscope's period, when its events' times are looked at */
 static void b2l_hid_sensors_publish(uint32_t mask) { publishes++; published = mask; }
 static void b2l_hid_sensor(int s, uint64_t t, const int32_t v[3])
@@ -572,6 +583,7 @@ static void b2l_hid_sensor(int s, uint64_t t, const int32_t v[3])
 	CHECK(t <= now, "an event of the future");
 	CHECK(t > ev[s].at, "sensor %d: a time that does not go on", s);
 	if (s == 1 && even_gap && (t - ev[1].at + 1000000 < even_gap || t - ev[1].at > even_gap + 1000000)) ev[1].uneven++;
+	if (s == 4 && light_from && t >= light_from) { light_after = now - light_from; light_saw = v[0]; light_from = 0; }
 	ev[s].n++; memcpy(ev[s].v, v, 12); ev[s].gap = t - ev[s].at; ev[s].at = t;
 }
 static unsigned told_steps, step_messages; static uint64_t steps_at;
@@ -700,7 +712,7 @@ static void steps(void)
 	case 1:                                                 /* ready, nobody listens: the accelerometer alone, for the orientation */
 		CHECK(hub.app && publishes == 1 && published == (SCENE("no-mag") ? 0x3bu : 0x7fu) && *sysctl_b2l_sensors == (SCENE("no-mag") ? 0x30b : SCENE("swap") ? 0x11f : 0x31f) &&
 		    !b2l_shub_tells_locationd() && !locationd_ends, "published %x (%u times)", published, publishes);
-		CHECK(PERIOD(SSP_ACCEL) == 60 && !PERIOD(SSP_GYRO) && !PERIOD(SSP_MAG) && !PERIOD(SSP_PRESSURE) && !PERIOD(SSP_PROXIMITY) && PERIOD(SSP_LIGHT) == 200,
+		CHECK(PERIOD(SSP_ACCEL) == 60 && !PERIOD(SSP_GYRO) && !PERIOD(SSP_MAG) && !PERIOD(SSP_PRESSURE) && !PERIOD(SSP_PROXIMITY) && PERIOD(SSP_LIGHT) == 100,
 		    "rates %u %u %u %u %u %u", PERIOD(SSP_ACCEL), PERIOD(SSP_GYRO), PERIOD(SSP_MAG), PERIOD(SSP_PRESSURE), PERIOD(SSP_PROXIMITY), PERIOD(SSP_LIGHT));
 		CHECK(!ev[0].n && !ev[1].n && !ev[2].n && !ev[3].n, "events nobody asked for");
 		CHECK(turned() == 1 && turned() == 0, "upright is not told once");
@@ -765,10 +777,23 @@ static void steps(void)
 		CHECK(bus_uses - uses_then < 12000, "the bus used %llu times in half a minute of walking", (unsigned long long)(bus_uses - uses_then));
 		CHECK(hub.starts == 1, "started again for the silence of the dark");
 		walking = false;
+		light_then = ev[4].v[0]; light_from = now;      /* as CoreBrightness: it asks when the display is on, and waits 250 ms */
 		CHECK(SCENE("no-mag") ? !walked && !step_messages : walked >= 49 && step_messages >= 9 && step_messages <= 12 && told_steps + 6 >= walked, "in the dark %u steps walked, %u told in %u messages", walked, told_steps, step_messages);
 		b2l_shub_screen(1);
-		AFTER(3000);
+		b2l_shub_interval(B2L_SENSOR_LIGHT, 99000);
+		light_n = ev[4].n;
+		step = 151;
+		AFTER(300);
+	case 151:
+		CHECK(!light_from && light_after < 230000000 && ev[4].n >= light_n + 1 && (SCENE("swap") ? ev[4].n >= light_n + 2 : light_saw == light_then && ev[4].n == light_n + 1),
+		    "the light's first reading after %llu ms: %d, before the dark %d; %u in 0.3 s", (unsigned long long)light_after / 1000000, light_saw, light_then, ev[4].n - light_n);
+		CHECK(SCENE("swap") || strstr(lines, "ms after iOS asked") == NULL, "an old reading taken for a new one");
+		light_n = ev[4].n;
+		step = 16;
+		AFTER(2700);
 	case 16:
+		CHECK(ev[4].n - light_n >= 15 && ev[4].n - light_n <= 28, "%u readings of the light in 2.7 s", ev[4].n - light_n);
+		CHECK(strstr(lines, "ms after iOS asked") != NULL && (strstr(lines, "given meanwhile") != NULL) == !SCENE("swap"), "the light's line");
 		CHECK(!hub.asleep && PERIOD(SSP_ACCEL) == 60, "light again: %u", PERIOD(SSP_ACCEL));
 		CHECK(told_steps == walked, "the last steps are not told: %u of %u", told_steps, walked);
 		AFTER(320000);
@@ -803,6 +828,7 @@ static void steps(void)
 	case 23:
 		CHECK(!PERIOD(SSP_PROXIMITY) && ev[5].n == 5 && ev[5].v[0] == 0, "the lamp out: %u ms, %u events, the last %x", PERIOD(SSP_PROXIMITY), ev[5].n, ev[5].v[0]);
 		CHECK(hub.asleep, "the dark after the call");
+		b2l_shub_interval(B2L_SENSOR_LIGHT, 0);
 		b2l_shub_screen(1);
 		b2l_shub_interval(B2L_SENSOR_GYRO, 10000);
 		AFTER(2000);

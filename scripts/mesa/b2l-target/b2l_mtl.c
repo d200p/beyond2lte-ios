@@ -4289,7 +4289,10 @@ struct stage_bindings {
 	 * compact_ubos() left of them */
 	uint8_t ubo_slot[B2L_MTL_MAX_BUFFERS];
 	uint32_t ubos_read;                     /* compact_ubos: the Metal indexes, 0 when left as they were */
+	uint32_t wide_able;                     /* round 172, wide_get(): the Metal indexes of arrays with no known end */
 };
+
+struct wide;
 
 struct b2l_mtl_render_pipeline {
 	struct obj base;
@@ -4304,6 +4307,7 @@ struct b2l_mtl_render_pipeline {
 	unsigned clip_planes;                   /* how many [[clip_distance]] it writes, 0 to 8 */
 	bool vs_shared, fs_shared;              /* M4: vs, fs are entries of dev->shaders */
 	struct stage_bindings bind[2];          /* B2L_MTL_VERTEX, B2L_MTL_FRAGMENT */
+	struct wide *wide[2];                   /* round 172; NULL: nothing in it can be longer than a UBO */
 	struct b2l_mtl_render_pipeline_desc desc;
 };
 
@@ -4412,6 +4416,151 @@ shader_put(struct b2l_mtl_device *dev, void *cso, gl_shader_stage stage, bool sh
 	shader_delete(dev, cso, stage);
 }
 
+/*
+ * Round 172 (the planets of the Astronomy wallpaper, cut off in the middle of a row).
+ *
+ * Metal's `constant' buffers are UBOs here, and a UBO of this GPU ends after 64 KB: what lies further on reads zero. On Apple's
+ * GPUs they have no end. NanoUniverse keeps the 24 patches of a planet, 17 by 17 vertices of 16 bytes each, in one constant
+ * array: 110976 bytes. The first 4096 vertices came, fourteen patches and two rows of the next, and nothing of the rest.
+ *
+ * A stage that computes where it reads in an array whose length its function does not say keeps its NIR. At a draw where such an
+ * array has more than a UBO shows, the stage is made once more with that array read from memory, as Metal's `device' buffers are.
+ * Only then: a UBO that is read past its end gives zero, memory that is read past its end ends the job.
+ */
+#define UBO_MOST                65536u
+#define WIDE_KINDS              4
+
+struct wide {
+	size_t size;
+	uint8_t *nir;                   /* serialized */
+	uint32_t made;
+	struct {
+		uint32_t mask;          /* the Metal indexes read from memory */
+		void *cso;              /* NULL: Panfrost refused it */
+	} of[WIDE_KINDS];
+};
+
+static struct wide *
+wide_keep(const nir_shader *nir, uint32_t able)
+{
+	struct wide *w = able != 0 ? calloc(1, sizeof(*w)) : NULL;
+	if (w == NULL) {
+		return NULL;
+	}
+	struct blob blob;
+	blob_init(&blob);
+	nir_serialize(&blob, nir, true);
+	if (!blob.out_of_memory && (w->nir = malloc(blob.size)) != NULL) {
+		memcpy(w->nir, blob.data, blob.size);
+		w->size = blob.size;
+	}
+	blob_finish(&blob);
+	if (w->nir == NULL) {
+		free(w);
+		return NULL;
+	}
+	return w;
+}
+
+/* The loads of the constant buffers in `mask' (Metal indexes; slot[]: the index of each UBO) as loads from memory. */
+static unsigned
+constants_from_memory(nir_shader *nir, const uint8_t slot[B2L_MTL_MAX_BUFFERS], uint32_t mask)
+{
+	unsigned changed = 0;
+	nir_foreach_function_impl(impl, nir) {
+		nir_builder b = nir_builder_at(nir_before_impl(impl));
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr_safe(instr, block) {
+				if (instr->type != nir_instr_type_intrinsic) {
+					continue;
+				}
+				nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+				if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) ||
+				    nir_src_as_uint(in->src[0]) >= B2L_MTL_MAX_BUFFERS) {
+					continue;
+				}
+				const unsigned index = slot[nir_src_as_uint(in->src[0])];
+				if ((mask & (1u << index)) == 0) {
+					continue;
+				}
+				b.cursor = nir_before_instr(instr);
+				nir_def *from = nir_load_ssbo(&b, in->def.num_components, in->def.bit_size, nir_imm_int(&b, (int)index),
+				    in->src[1].ssa, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER,
+				    .align_mul = nir_intrinsic_align_mul(in), .align_offset = nir_intrinsic_align_offset(in));
+				nir_def_rewrite_uses(&in->def, from);
+				nir_instr_remove(instr);
+				nir->info.num_ssbos = MAX2(nir->info.num_ssbos, index + 1);
+				changed++;
+			}
+		}
+		nir_metadata_preserve(impl, nir_metadata_control_flow);
+	}
+	return changed;
+}
+
+/* The stage with those arrays read from memory; NULL: none, the pipeline's own does. Under dev->lock. */
+static void *
+wide_get(struct b2l_mtl_device *dev, struct wide *w, const struct stage_bindings *b, uint32_t mask, gl_shader_stage stage,
+    unsigned shared_bytes, const char *name)
+{
+	for (uint32_t i = 0; i < w->made; i++) {
+		if (w->of[i].mask == mask) {
+			return w->of[i].cso;
+		}
+	}
+	if (w->made == WIDE_KINDS) {
+		return NULL;
+	}
+	struct blob_reader r;
+	blob_reader_init(&r, w->nir, w->size);
+	const uint64_t t0 = now_us();
+	nir_shader *nir = nir_deserialize(NULL, dev->nir_options, &r);
+	void *cso = NULL;
+	if (nir != NULL && (r.overrun || constants_from_memory(nir, b->ubo_slot, mask) == 0)) {
+		ralloc_free(nir);
+	} else if (nir != NULL && stage == MESA_SHADER_COMPUTE) {
+		struct pipe_compute_state cs;
+		memset(&cs, 0, sizeof(cs));
+		cs.ir_type = PIPE_SHADER_IR_NIR;
+		cs.prog = nir;
+		cs.static_shared_mem = shared_bytes;
+		cso = dev->pipe->create_compute_state(dev->pipe, &cs);
+	} else if (nir != NULL) {
+		bool shared = false, hit = false;
+		uint32_t ms = 0;
+		cso = shader_get(dev, nir, NULL, &shared, &hit, &ms);
+	}
+	w->of[w->made].mask = mask;
+	w->of[w->made++].cso = cso;
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 16 || cso == NULL) {
+		b2l_drm_note("mtl M2: %s: constant arrays 0x%x longer than 64 KB, read from memory: %s in %u ms", name, mask,
+		    cso != NULL ? "made" : "REFUSED", (unsigned)((now_us() - t0) / 1000));
+	}
+	return cso;
+}
+
+/* Under dev->lock. */
+static void
+wide_drop(struct b2l_mtl_device *dev, struct wide *w, gl_shader_stage stage)
+{
+	if (w == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < w->made; i++) {
+		if (w->of[i].cso == NULL) {
+			continue;
+		}
+		if (stage == MESA_SHADER_COMPUTE) {
+			dev->pipe->delete_compute_state(dev->pipe, w->of[i].cso);
+		} else {
+			shader_put(dev, w->of[i].cso, stage, false);
+		}
+	}
+	free(w->nir);
+	free(w);
+}
+
 static void
 render_pipeline_destroy(void *self)
 {
@@ -4425,6 +4574,8 @@ render_pipeline_destroy(void *self)
 			}
 		}
 	}
+	wide_drop(p->dev, p->wide[B2L_MTL_VERTEX], MESA_SHADER_VERTEX);
+	wide_drop(p->dev, p->wide[B2L_MTL_FRAGMENT], MESA_SHADER_FRAGMENT);
 	shader_put(p->dev, p->vs, MESA_SHADER_VERTEX, p->vs_shared);
 	shader_put(p->dev, p->fs, MESA_SHADER_FRAGMENT, p->fs_shared);
 	if (p->blend != NULL) {
@@ -4699,6 +4850,27 @@ compact_ubos(nir_shader *nir, uint8_t slot[B2L_MTL_MAX_BUFFERS], uint32_t *read)
 
 static void collect_bindings(const struct air_shader_info *info, const nir_shader *nir, struct stage_bindings *b);
 
+/* Round 172: of the UBOs the shader computes where to read in (their numbers in b->wide_able), the arrays the function does not
+ * say the end of, or that are longer than a UBO; now by their Metal index. */
+static void
+wide_arrays(const struct air_shader_info *info, struct stage_bindings *b)
+{
+	const uint32_t computed = b->wide_able;
+	uint32_t arrays = 0;
+	for (unsigned i = 0; i < info->num_resources; i++) {
+		const struct air_resource *r = &info->resources[i];
+		if (r->kind == AIR_RESOURCE_CONSTANT_BUFFER && r->index < B2L_MTL_MAX_BUFFERS && (r->size == 0 || r->size > UBO_MOST)) {
+			arrays |= 1u << r->index;
+		}
+	}
+	b->wide_able = 0;
+	for (unsigned i = 0; i < b->ubos; i++) {
+		if (computed & (1u << i)) {
+			b->wide_able |= arrays & (1u << b->ubo_slot[i]);
+		}
+	}
+}
+
 /* compact_ubos, then what the stage reads; one line for a shader that was renumbered (the first 24). */
 static void
 stage_bindings_of(const struct air_shader_info *info, nir_shader *nir, const char *name, struct stage_bindings *b)
@@ -4708,10 +4880,13 @@ stage_bindings_of(const struct air_shader_info *info, nir_shader *nir, const cha
 	const unsigned before = nir->info.num_ubos;
 	const int n = compact_ubos(nir, slot, &read);
 	collect_bindings(info, nir, b);
+	if (n >= 0) {
+		memcpy(b->ubo_slot, slot, sizeof(b->ubo_slot));
+	}
+	wide_arrays(info, b);
 	if (n < 0) {
 		return;
 	}
-	memcpy(b->ubo_slot, slot, sizeof(b->ubo_slot));
 	b->ubos_read = read;
 	static unsigned noted;
 	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24) {
@@ -4753,6 +4928,9 @@ collect_bindings(const struct air_shader_info *info, const nir_shader *nir, stru
 					continue;
 				}
 				const uint64_t end = nir_src_as_uint(in->src[1]) + in->def.num_components * (in->def.bit_size / 8u);
+				if (end > 65536) {
+					computed[ubo] = true;
+				}
 				b->ubo_bytes[ubo] = (uint32_t)MAX2(b->ubo_bytes[ubo], MIN2(end, 65536));
 			}
 		}
@@ -4760,6 +4938,7 @@ collect_bindings(const struct air_shader_info *info, const nir_shader *nir, stru
 	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
 		if (computed[i]) {
 			b->ubo_bytes[i] = 0;
+			b->wide_able |= 1u << i;        /* UBO numbers still: wide_arrays() */
 		}
 	}
 	for (unsigned i = 0; i < info->num_resources; i++) {
@@ -5931,6 +6110,8 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 	if (fs != NULL) {
 		fs->info.separate_shader = true;
 	}
+	p->wide[B2L_MTL_VERTEX] = wide_keep(vs, p->bind[B2L_MTL_VERTEX].wide_able);
+	p->wide[B2L_MTL_FRAGMENT] = fs != NULL ? wide_keep(fs, p->bind[B2L_MTL_FRAGMENT].wide_able) : NULL;
 	/* M4: the final NIR's identity, outside the lock (a large shader takes
 	 * some milliseconds to serialize). */
 	unsigned char vs_key[20], fs_key[20];
@@ -6057,6 +6238,7 @@ struct b2l_mtl_compute_pipeline {
 	struct b2l_mtl_function *function;      /* held */
 	void *cso;
 	struct stage_bindings bind;
+	struct wide *wide;                      /* round 172 */
 	unsigned threadgroup_bytes, max_threads;
 };
 
@@ -6071,6 +6253,7 @@ compute_pipeline_destroy(void *self)
 			pipe->delete_sampler_state(pipe, p->bind.inline_samplers[i]);
 		}
 	}
+	wide_drop(p->dev, p->wide, MESA_SHADER_COMPUTE);
 	if (p->cso != NULL) {
 		pipe->delete_compute_state(pipe, p->cso);
 	}
@@ -6112,6 +6295,7 @@ compute_pipeline_new(struct b2l_mtl_device *dev, struct b2l_mtl_function *functi
 	fold_scratch(nir, function_name(function), NULL);
 	prepare_for_gallium(nir);
 	stage_bindings_of(&function->info, nir, function_name(function), &p->bind);
+	p->wide = wide_keep(nir, p->bind.wide_able);
 	p->threadgroup_bytes = nir->info.shared_size;
 	report->threadgroup_bytes = p->threadgroup_bytes;
 	struct pipe_context *pipe = dev->pipe;
@@ -7358,6 +7542,38 @@ bind_stage(struct b2l_mtl_device *dev, struct encoder_state *st, enum pipe_shade
 	memcpy(st->samplers[s], kept.samplers, sizeof(kept.samplers));
 }
 
+/* Round 172: the arrays of a stage that show more than a UBO of what is bound. */
+static uint32_t
+wide_need(const struct stage_bindings *b, const struct bound *buffers)
+{
+	uint32_t need = 0;
+	for (uint32_t left = b->wide_able; left != 0; left &= left - 1) {
+		const unsigned i = (unsigned)__builtin_ctz(left);
+		const struct bound *bb = &buffers[i];
+		if (bb->bytes == NULL && bb->buffer != NULL && bb->offset < bb->buffer->length &&
+		    bb->buffer->length - bb->offset > UBO_MOST) {
+			need |= 1u << i;
+		}
+	}
+	return need;
+}
+
+/* The stage's shader for this draw and, in *with, its bindings. `own' and the pipeline's bindings when no array is that long. */
+static void *
+wide_stage(struct b2l_mtl_device *dev, struct wide *w, const struct stage_bindings **b, const struct bound *buffers, void *own,
+    struct stage_bindings *with, gl_shader_stage stage, unsigned shared_bytes, struct b2l_mtl_function *function)
+{
+	const uint32_t need = w != NULL ? wide_need(*b, buffers) : 0;
+	void *cso = need != 0 ? wide_get(dev, w, *b, need, stage, shared_bytes, function_name(function)) : NULL;
+	if (cso == NULL) {
+		return own;
+	}
+	*with = **b;
+	with->ssbo_mask |= need;
+	*b = with;
+	return cso;
+}
+
 /* The lowest and highest index a draw reads, from the buffer's mapping (the
  * CPU wrote it), so that Panfrost needs no index cache of its own. */
 static bool
@@ -7449,15 +7665,20 @@ exec_draw(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2l
 	/* M4: only what differs from what the context holds (dev->bound) */
 	struct bound_cache *bc = &dev->bound;
 	unsigned set = 0, skipped = 0;
-	if (bc->vs != p->vs) {
-		pipe->bind_vs_state(pipe, p->vs);
-		bc->vs = p->vs;
+	const struct stage_bindings *bv = &p->bind[B2L_MTL_VERTEX], *bf = &p->bind[B2L_MTL_FRAGMENT];
+	struct stage_bindings with[2];
+	void *const vs = wide_stage(dev, p->wide[B2L_MTL_VERTEX], &bv, st->buffers[B2L_MTL_VERTEX], p->vs, &with[0],
+	    MESA_SHADER_VERTEX, 0, p->vertex);
+	if (bc->vs != vs) {
+		pipe->bind_vs_state(pipe, vs);
+		bc->vs = vs;
 		set++;
 	} else {
 		skipped++;
 	}
 	/* round 128: a pipeline with no fragment function (no_fragment) */
-	void *const fs = p->fs != NULL ? p->fs : no_fragment(dev);
+	void *const fs = p->fs != NULL ? wide_stage(dev, p->wide[B2L_MTL_FRAGMENT], &bf, st->buffers[B2L_MTL_FRAGMENT], p->fs,
+	    &with[1], MESA_SHADER_FRAGMENT, 0, p->fragment) : no_fragment(dev);
 	void *const blend = p->fs != NULL ? p->blend : dev->no_blend;
 	if (fs == NULL || blend == NULL) {
 		return;
@@ -7530,9 +7751,9 @@ exec_draw(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2l
 	dev->state_set += set;
 	dev->state_skipped += skipped;
 	bind_vertex(dev, st, p);
-	bind_stage(dev, st, PIPE_SHADER_VERTEX, B2L_MTL_VERTEX, &p->bind[B2L_MTL_VERTEX]);
+	bind_stage(dev, st, PIPE_SHADER_VERTEX, B2L_MTL_VERTEX, bv);
 	if (p->fs != NULL) {
-		bind_stage(dev, st, PIPE_SHADER_FRAGMENT, B2L_MTL_FRAGMENT, &p->bind[B2L_MTL_FRAGMENT]);
+		bind_stage(dev, st, PIPE_SHADER_FRAGMENT, B2L_MTL_FRAGMENT, bf);
 	}
 	u_upload_unmap(pipe->stream_uploader);
 	const uint64_t v0 = now_us();
@@ -7693,8 +7914,11 @@ exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct
 	if ((uint64_t)groups[0] * groups[1] * groups[2] == 0) {
 		return;
 	}
-	pipe->bind_compute_state(pipe, p->cso);
-	bind_stage(dev, st, PIPE_SHADER_COMPUTE, B2L_MTL_COMPUTE, &p->bind);
+	const struct stage_bindings *bk = &p->bind;
+	struct stage_bindings with;
+	pipe->bind_compute_state(pipe, wide_stage(dev, p->wide, &bk, st->buffers[B2L_MTL_COMPUTE], p->cso, &with, MESA_SHADER_COMPUTE,
+	    p->threadgroup_bytes, p->function));
+	bind_stage(dev, st, PIPE_SHADER_COMPUTE, B2L_MTL_COMPUTE, bk);
 	struct pipe_grid_info grid;
 	memset(&grid, 0, sizeof(grid));
 	grid.work_dim = 3;

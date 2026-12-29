@@ -2001,11 +2001,16 @@ struct library_state {
 	id names;                       /* NSArray of NSString, made once */
 };
 
+struct function_hash { uint8_t bytes[B2L_FUNCTION_HASH]; };
+
 struct function_state {
 	struct base b;
 	struct b2l_mtl_function *mf;
 	id name;
 	id library;                     /* retained */
+	uint64_t given[4];              /* the constants it was made with, for its hash (round 172); 0: none */
+	struct function_hash hash;
+	bool hashed;                    /* under hash_lock */
 };
 
 static void
@@ -2103,6 +2108,109 @@ device_new_library_data(id self, SEL _cmd, dispatch_data_t data, id *error)
 		return nil;
 	}
 	return library_wrap(ml, "from data", t0);
+}
+
+/*
+ * Round 172: programs written in the app and compiled as it runs (Spotube 6, whose Skia does it for everything it draws; SceneKit
+ * in Measure). Metal's own method has the compiler service make the library, but wraps it in a class of its own, whose functions
+ * are not ours: "the vertex function is not one of ours", and a white screen. What the service made is a .metallib as any other,
+ * so it is taken out of there and opened as one.
+ */
+static id
+device_new_library_source(id self, SEL _cmd, id source, id options, id task, id *error)
+{
+	(void)_cmd;
+	if (!gpu_ready("newLibraryWithSource:options:error:")) {
+		set_error(error, 1, "no Panfrost device");
+		return nil;
+	}
+	static _Atomic unsigned told;
+	const uint64_t t0 = now_us();
+	id theirs_error = nil;
+	struct objc_super up = { self, gDeviceBase };
+	id theirs = ((id (*)(struct objc_super *, SEL, id, id, id, id *))objc_msgSendSuper)(&up,
+	    S("newLibraryWithSource:options:compilerTask:error:"), source, options, task, &theirs_error);
+	const uint64_t compiled = now_us() - t0;
+	if (theirs == nil) {
+		if (error != NULL) {
+			*error = theirs_error;
+		}
+		if (told++ < 16) {
+			char text[200] = "";
+			cstring(msg(theirs_error, "localizedDescription"), text, sizeof(text));
+			for (char *c = text; *c != 0; c++) {
+				*c = *c == '\n' ? ' ' : *c;
+			}
+			say("a library from its source (%lu characters): the compiler refused it in %llu ms: %s", msg_u(source, "length"),
+			    (unsigned long long)compiled / 1000, text);
+		}
+		return nil;
+	}
+	id data = msg(theirs, "libraryDataContents");           /* ours to release */
+	const void *bytes = data != nil ? (const void *)msg(data, "bytes") : NULL;
+	const size_t size = data != nil ? msg_u(data, "length") : 0;
+	char why[192] = "no data in what the compiler made";
+	struct b2l_mtl_library *ml = bytes != NULL && size != 0 ? mtl->library_new_data(mdev, bytes, size, why, sizeof(why)) : NULL;
+	if (data != nil) {
+		objc_release(data);
+	}
+	objc_release(theirs);
+	if (told++ < 16 || ml == NULL) {
+		say("a library from its source (%lu characters): compiled in %llu ms, %zu bytes, %u functions%s%s", msg_u(source, "length"),
+		    (unsigned long long)compiled / 1000, size, ml != NULL ? mtl->library_count(ml) : 0, ml != NULL ? "" : ": ",
+		    ml != NULL ? "" : why);
+	}
+	if (ml == NULL) {
+		set_error(error, 1, why);
+		return nil;
+	}
+	return library_wrap(ml, "from its source", t0);
+}
+
+typedef void (^library_handler_t)(id library, id error);
+struct source_call {
+	id device, source, options, task;
+	library_handler_t handler;
+};
+
+static void
+source_run(void *p)
+{
+	struct source_call *c = p;
+	id error = nil;
+	void *pool = objc_autoreleasePoolPush();
+	id library = device_new_library_source(c->device, NULL, c->source, c->options, c->task, &error);
+	c->handler(library, error);
+	if (library != nil) {
+		objc_release(library);
+	}
+	Block_release(c->handler);
+	objc_release(c->source);
+	if (c->options != nil) {
+		objc_release(c->options);
+	}
+	if (c->task != nil) {
+		objc_release(c->task);
+	}
+	objc_release(c->device);
+	free(c);
+	objc_autoreleasePoolPop(pool);
+}
+
+static void
+device_new_library_source_async(id self, SEL _cmd, id source, id options, id task, library_handler_t handler)
+{
+	(void)_cmd;
+	struct source_call *c = handler != NULL ? calloc(1, sizeof(*c)) : NULL;
+	if (c == NULL) {
+		return;
+	}
+	c->device = objc_retain(self);
+	c->source = msg(source, "copy");
+	c->options = options != nil ? msg(options, "copy") : nil;
+	c->task = task != nil ? objc_retain(task) : nil;
+	c->handler = Block_copy(handler);
+	dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), c, source_run);
 }
 
 static id
@@ -2365,6 +2473,16 @@ library_function(id self, id name, id values, id specialized, id *error)
 	} else if (strstr(why, "not this function") != NULL) {
 		trace("function %s (%u constants given): %s", text, count, why);
 	}
+	uint64_t given[4] = { 0, 0, 0, 0 };
+	for (unsigned i = 0; i < count; i++) {
+		const struct b2l_mtl_constant *c = &constants[i];
+		const uint32_t what[3] = { (uint32_t)c->index, c->data_type, c->size };
+		b2l_function_hash_mix(given, what, sizeof(what));
+		if (c->index < 0 && c->name != NULL) {
+			b2l_function_hash_mix(given, c->name, strlen(c->name));
+		}
+		b2l_function_hash_mix(given, c->bytes, c->size);
+	}
 	free(constants);
 	struct function_state *f = mf != NULL ? calloc(1, sizeof(*f)) : NULL;
 	if (f == NULL) {
@@ -2377,7 +2495,33 @@ library_function(id self, id name, id values, id specialized, id *error)
 	f->mf = mf;
 	f->name = specialized != nil && msg_u(specialized, "length") != 0 ? msg(specialized, "copy") : nsstring(text);
 	f->library = objc_retain(self);
+	memcpy(f->given, given, sizeof(given));
 	return make_object(gFunctionClass, f);
+}
+
+/*
+ * Round 172: RenderBox tells functions apart by it, and reads through the answer. The methods we have not made answer 0, and the
+ * program that draws the icons ended there twice in boot 184. It stays the function's, as Apple's points into its own.
+ */
+static const struct function_hash *
+function_bitcode_hash(id self, SEL _cmd)
+{
+	(void)_cmd;
+	static const struct function_hash nothing;
+	static pthread_mutex_t hash_lock = PTHREAD_MUTEX_INITIALIZER;
+	struct function_state *s = state_of(self);
+	if (s == NULL) {
+		return &nothing;
+	}
+	pthread_mutex_lock(&hash_lock);
+	if (!s->hashed) {
+		size_t size = 0;
+		const void *library = mtl->function_library(s->mf, &size);
+		b2l_function_hash(library, library != NULL ? size : 0, mtl->function_name(s->mf), s->given, s->hash.bytes);
+		s->hashed = true;
+	}
+	pthread_mutex_unlock(&hash_lock);
+	return &s->hash;
 }
 
 static id
@@ -6809,6 +6953,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("dealloc"), (IMP)function_dealloc, "v@:");
 		class_addMethod(c, S("name"), (IMP)function_name_of, "@@:");
 		class_addMethod(c, S("functionType"), (IMP)function_type, "Q@:");
+		class_addMethod(c, S("bitCodeHash"), (IMP)function_bitcode_hash, "r^{?=[32C]}@:");
 		class_addMethod(c, S("functionConstantsDictionary"), (IMP)function_constants_dictionary, "@@:");
 		class_addMethod(c, S("vertexAttributes"), (IMP)function_empty_array, "@@:");
 		class_addMethod(c, S("stageInputAttributes"), (IMP)function_empty_array, "@@:");
@@ -6847,6 +6992,9 @@ register_object_classes(Class device)
 		class_addMethod(device, S("newLibraryWithURL:error:"), (IMP)device_new_library_url, "@@:@^@");
 		class_addMethod(device, S("newLibraryWithFile:error:"), (IMP)device_new_library_file, "@@:@^@");
 		class_addMethod(device, S("newLibraryWithData:error:"), (IMP)device_new_library_data, "@@:@^@");
+		class_addMethod(device, S("newLibraryWithSource:options:compilerTask:error:"), (IMP)device_new_library_source, "@@:@@@^@");
+		class_addMethod(device, S("newLibraryWithSource:options:compilerTask:completionHandler:"),
+		    (IMP)device_new_library_source_async, "v@:@@@@?");
 		class_addMethod(device, S("newDefaultLibrary"), (IMP)device_new_default_library, "@@:");
 		class_addMethod(device, S("newDefaultLibraryWithBundle:error:"), (IMP)device_new_default_library_bundle,
 		    "@@:@^@");

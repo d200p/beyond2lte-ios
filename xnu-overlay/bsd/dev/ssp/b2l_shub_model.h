@@ -28,6 +28,7 @@ static const uint8_t b2l_sensor_ssp[B2L_SENSORS] = { SSP_ACCEL, SSP_GYRO, SSP_MA
 static const uint16_t b2l_sensor_least_ms[B2L_SENSORS] = { 10, 10, 20, 200, 200, 200, 200 };
 
 #define B2L_SHUB_TURN_MS        60u             /* the accelerometer, for the orientation alone */
+#define B2L_SHUB_LIGHT_MS       100u            /* the light sensor */
 #define B2L_SHUB_DARK_MS        200u            /* the accelerometer with the screen dark, if iOS listens to it */
 #define B2L_SHUB_MOST_MS        1000u
 #define B2L_SHUB_IDLE_MS        250u            /* between two looks at a hub with every sensor off */
@@ -62,8 +63,9 @@ b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark
 		}
 		return ms != 0 && ms < B2L_SHUB_TURN_MS ? ms : B2L_SHUB_TURN_MS;
 	case B2L_SENSOR_LIGHT:
-		/* CoreBrightness reads it without asking for an interval */
-		return dark || !(given & (1u << sensor)) ? 0 : B2L_SHUB_DARK_MS;
+		/* CoreBrightness asks for 99 ms when the display is on, some time after it is (round 172: it got the 200 of a sensor
+		 * nobody asks for). The same from the start: a change of the period would only delay the first reading. */
+		return dark || !(given & (1u << sensor)) ? 0 : B2L_SHUB_LIGHT_MS;
 	case B2L_SENSOR_PROXIMITY:
 		return ms != 0 ? B2L_SHUB_DARK_MS : 0;
 	case B2L_SENSOR_STEPS:
@@ -76,10 +78,12 @@ b2l_shub_period(unsigned sensor, uint32_t interval_us, uint32_t given, bool dark
 /*
  * Round 149: the light sensor lies under the panel, and the panel's own light only adds to what comes from outside: by up
  * to 8 lux, moving with the picture. In a dim room that is the greater part, and a brightness that followed it would
- * breathe with every page turned. So below B2L_LUX_DIM the lowest of the last eight readings (1.6 s) counts: the
+ * breathe with every page turned. So below B2L_LUX_DIM the lowest of the last 1.6 s counts: the
  * moment with least of the panel in it. Above, the last one: boot 157 read up to 711 lux by day, where 8 are nothing.
+ * Round 172: more than the panel can add is a lamp switched on, and counts at once; it had to wait those 1.6 s.
  */
-#define B2L_LUX_KEPT            8u
+#define B2L_LUX_KEPT            16u
+#define B2L_LUX_PANEL           24u
 #define B2L_LUX_DIM             60u
 #define B2L_LUX_APART_MS        1000u           /* readings further apart than this: the screen was dark between them */
 struct b2l_lux {
@@ -106,6 +110,10 @@ b2l_lux_outside(struct b2l_lux *l, uint32_t lux, uint64_t now_ms)
 		if (l->of[i] < least) {
 			least = l->of[i];
 		}
+	}
+	if (lux > least + B2L_LUX_PANEL) {
+		l->of[0] = least = lux;
+		l->have = l->at = 1;
 	}
 	return least < B2L_LUX_DIM ? least : lux;
 }

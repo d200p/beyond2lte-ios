@@ -179,6 +179,8 @@ static const uint8_t mag_matrix[27] = {
 #define TIME_MS                 20
 #define INIT_DONE_MS            1000
 #define ACK_EVERY               100
+#define LIGHT_LATE_MS           150             /* iOS waits 250 ms for the light's first reading, then takes a warm white of its own */
+#define LIGHT_OLD_MS            600000          /* a reading older than this says nothing of the room */
 #define WAKE_SETTLE_MS          2000            /* the screen dark this long before the hub hears of it */
 #define SILENT_MS               5000            /* an accelerometer that is on and says nothing this long: start again */
 #define STARTS_MOST             3               /* in a row; then a rest */
@@ -210,6 +212,11 @@ static bool supply_ours;                                /* LDO21 was off and thi
 static volatile uint32_t interval_us[B2L_SENSORS];      /* what iOS last asked of each */
 static volatile bool stopped;                           /* the phone is being turned off */
 static volatile uint64_t dark_since_ms;                 /* 0: the screen is lit */
+static volatile bool screen_came;                       /* it has just been lit: the thread is to look at once */
+static volatile uint64_t light_asked_ms;                /* iOS wants the light since then and has had no reading; 0: it has */
+static uint64_t light_at_ms;                            /* the last reading and when; 0: none yet */
+static int32_t light_last[3];
+static bool light_old_sent;                             /* for want of a new one, once each time it asks */
 static uint8_t kernel_digest[32];
 static struct b2l_shub_cal cal;                         /* what the hub learned: b2l_shub_told.h */
 static bool cal_new;                                    /* more than the disk has */
@@ -559,6 +566,14 @@ exchange(const uint8_t *p, uint32_t n)
 	return ok;
 }
 
+/* `ms` asleep, or until the display comes on */
+static void
+nap(uint32_t ms)
+{
+	assert_wait_timeout((event_t)&screen_came, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	(void)thread_block(THREAD_CONTINUE_NULL);
+}
+
 /* the hub listened to for `ms`, or until done() is true */
 static void
 pump(uint32_t ms, bool (*done)(void))
@@ -572,7 +587,7 @@ pump(uint32_t ms, bool (*done)(void))
 		if (host_req()) {
 			(void)exchange(NULL, 0);
 		} else if (look_ms != 0) {
-			IOSleep(look_ms);
+			nap(look_ms);
 		} else {
 			delay(500);
 		}
@@ -962,6 +977,64 @@ on_twist(void)
 	b2l_twist_again(&twist);
 }
 
+/*
+ * Round 172, once a boot: a second or two of a phone being turned, as the two sensors saw it. Build 160's level is not right, and
+ * fourteen lots of steps said only that the hand moves the reading five times as much as the turn does. With the samples in a row
+ * the turn's scale, its axes and how late it comes can be worked out. To go once they are known.
+ */
+#define SWING_SAMPLES           160
+#define SWING_FROM              (25 * 256)      /* 25 degrees a second about any axis */
+static int16_t swing[SWING_SAMPLES][8];         /* 4096 a g; 16 a degree a second; ms since the sample before, and since the turn's */
+static unsigned swinging;
+
+static void
+swing_note(const int32_t v[3], uint64_t ns)
+{
+	static uint64_t before;
+	const uint64_t since = ns - before;
+
+	if (swinging >= SWING_SAMPLES || !twist.have_w || period[B2L_SENSOR_GYRO] == 0) {
+		return;
+	}
+	before = ns;
+	if (swinging == 0 && twist.w[0] < SWING_FROM && twist.w[0] > -SWING_FROM && twist.w[1] < SWING_FROM && twist.w[1] > -SWING_FROM &&
+	    twist.w[2] < SWING_FROM && twist.w[2] > -SWING_FROM) {
+		return;
+	}
+	for (int i = 0; i < 3; i++) {
+		swing[swinging][i] = (int16_t)(v[i] / 16);
+		swing[swinging][3 + i] = (int16_t)(twist.w[i] / 16);
+	}
+	swing[swinging][6] = (int16_t)(since / 1000000 > 999 ? 999 : since / 1000000);
+	swing[swinging][7] = (int16_t)((int64_t)(ns - twist.w_ns) / 1000000);
+	if (++swinging < SWING_SAMPLES) {
+		return;
+	}
+	for (unsigned k = 0; k < SWING_SAMPLES; k += 2) {
+		const int16_t *a = swing[k], *b = swing[k + 1];
+
+		say("a turn, %u: %d %d %d, %d %d %d, %d %d; %d %d %d, %d %d %d, %d %d\n", k, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+		    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+	}
+}
+
+/* iOS has a reading: how long it waited, for the first few times */
+static void
+light_first(uint64_t now)
+{
+	static unsigned said;
+	const uint64_t asked = light_asked_ms;
+
+	if (asked == 0) {
+		return;
+	}
+	light_asked_ms = 0;
+	if (said < 12) {
+		said++;
+		say("light: the first reading %llu ms after iOS asked%s\n", now - asked, light_old_sent ? ", the last one before the dark given meanwhile" : "");
+	}
+}
+
 /* a sample's time for iOS, from the hub's: b2l_shub_taken() */
 static uint64_t
 when_taken(unsigned sensor, uint64_t hub_ns)
@@ -1043,6 +1116,9 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 	if (sensor == B2L_SENSOR_ACCEL && b2l_twist_accel(&twist, v, s->time)) {
 		on_twist();
 	}
+	if (sensor == B2L_SENSOR_ACCEL) {
+		swing_note(v, s->time);
+	}
 	if (sensor == B2L_SENSOR_ACCEL && turning < 2 && b2l_turn_step(&turn, v, ms, turning == 1)) {
 		on_turn(turn.now);
 	}
@@ -1052,9 +1128,14 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 	switch (sensor) {
 	case B2L_SENSOR_LIGHT:
 		v[0] = (int32_t)b2l_lux_outside(&lux, (uint32_t)v[0], ms);
-		due = shub_hid_als_due(&als, (uint32_t)v[0], ms * 1000);
+		memcpy(light_last, v, sizeof(light_last));
+		light_at_ms = ms;
+		/* Round 172: every reading, as on an iPhone, once iOS asks for them. What followed the light was fed only readings that
+		 * differed, or one a second: boot 184, one in a whole look at the phone, and a brightness slow to follow the room. */
+		due = interval_us[sensor] != 0 || shub_hid_als_due(&als, (uint32_t)v[0], ms * 1000);
 		if (due) {
 			shub_hid_als_sent(&als, (uint32_t)v[0], ms * 1000);
+			light_first(ms);
 		}
 		break;
 	case B2L_SENSOR_PROXIMITY:
@@ -1440,7 +1521,9 @@ set_rates(bool dark)
 {
 	bool all = true;
 
-	for (unsigned i = 0; i < B2L_SENSORS; i++) {
+	for (unsigned n = 0; n < B2L_SENSORS; n++) {
+		/* the light first: iOS waits for it with the display just lit */
+		const unsigned i = n == 0 ? B2L_SENSOR_LIGHT : n <= B2L_SENSOR_LIGHT ? n - 1 : n;
 		const uint8_t id = b2l_sensor_ssp[i];
 		const uint32_t ms = (ssp.found & (1ull << id)) == 0 ? 0 :
 		    b2l_shub_period(i, interval_us[i], given, dark);
@@ -1607,6 +1690,21 @@ tell_lasted(void)
 
 #include "ssp/b2l_shub_gnss.h"
 
+static bool
+light_late(uint64_t now)
+{
+	const uint64_t asked = light_asked_ms;
+
+	return asked != 0 && !light_old_sent && now - asked >= LIGHT_LATE_MS && light_at_ms != 0 && now - light_at_ms <= LIGHT_OLD_MS;
+}
+
+/* what ends the thread's listening: the display lit, a light reading that iOS waits for, the satellites' work */
+static bool
+thread_wanted(void)
+{
+	return screen_came || light_late(now_ms()) || gnss_wants();
+}
+
 /* the hub running, until it falls silent or the phone goes off */
 static void
 run(bool *marked)
@@ -1618,6 +1716,7 @@ run(bool *marked)
 
 	gnss_hub_runs();
 	while (!stopped) {
+		screen_came = false;                    /* before what it is about is read */
 		const uint64_t off = dark_since_ms, now = now_ms();
 		const bool dark = off != 0 && now >= off + WAKE_SETTLE_MS;
 		/* a screen dark because the phone is at an ear is no sleep: the hub has to say when the ear is gone */
@@ -1635,6 +1734,12 @@ run(bool *marked)
 		if (tried == 0 || now - tried >= 1000) {
 			tried = set_rates(dark) ? 0 : now;
 		}
+		if (light_late(now)) {
+			/* The sensor needs its time after the dark. The last reading, minutes old at most, is nearer the room than
+			 * what iOS takes when nothing comes: boot 183 showed a warm white for the second until the first one. */
+			light_old_sent = true;
+			b2l_hid_sensor(B2L_SENSOR_LIGHT, mach_absolute_time(), light_last);
+		}
 		if (!dark) {
 			panel_tell();
 			if (!coef_again && now - from >= COEF_AGAIN_MS) {
@@ -1643,7 +1748,7 @@ run(bool *marked)
 			}
 		}
 		look_ms = gnss_look(look_ms);
-		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, gnss_wants);
+		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, thread_wanted);
 		gnss_turn();
 		steps_tell(now_ms());
 		const uint64_t away = now_ms();
@@ -1800,6 +1905,10 @@ b2l_shub_screen(int on)
 	const uint64_t ms = on ? 0 : now_ms();
 
 	dark_since_ms = on || ms != 0 ? ms : 1;
+	if (on) {
+		screen_came = true;
+		thread_wakeup((event_t)&screen_came);
+	}
 }
 
 /* iokit/Kernel/arm/hid/B2LHIDSensors.h: the shortest interval any client of a service wants, in microseconds; 0: none */
@@ -1807,6 +1916,10 @@ void
 b2l_shub_interval(int sensor, uint32_t us)
 {
 	if (sensor >= 0 && sensor < B2L_SENSORS) {
+		if (sensor == B2L_SENSOR_LIGHT && (us != 0) != (interval_us[sensor] != 0)) {
+			light_old_sent = false;
+			light_asked_ms = us != 0 ? now_ms() : 0;
+		}
 		interval_us[sensor] = us;
 	}
 }

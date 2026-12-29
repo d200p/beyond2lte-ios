@@ -37,8 +37,9 @@ int main(void)
 	NEED(b2l_light_xyz(&c, 59, 6500, v) == 3000);
 	NEED(b2l_light_xyz(&c, 300, 12000, v) == 3000 && b2l_light_xyz(&c, 300, 20000, v) == 3000);     /* a violet lamp */
 	NEED(b2l_light_xyz(&c, 300, 0, v) == 3000 && b2l_light_xyz(&c, 300, 1000, v) == 3000 && b2l_light_xyz(&c, 300, -5, v) == 3000);
-	NEED(b2l_light_xyz(&c, 0, 6500, v) == 3000 && v[0] == 0 && v[1] == 0 && v[2] == 0);
-	NEED(b2l_light_xyz(&c, -7, 6500, v) == 3000 && v[0] == 0 && v[1] == 0 && v[2] == 0);
+	(void)b2l_light_xyz(&c, 1, 6500, w);
+	NEED(b2l_light_xyz(&c, 0, 6500, v) == 3000 && v[1] == 4096 && v[0] >= w[0] / 16 - 1 && v[0] <= w[0] / 16 + 1 && v[2] >= w[2] / 16 - 1 && v[2] <= w[2] / 16 + 1);   /* no light, the same colour */
+	NEED(b2l_light_xyz(&c, -7, 6500, v) == 3000 && v[1] == 4096);
 	NEED(b2l_light_xyz(&c, 200, 2700, v) == 2700 && b2l_light_xyz(&c, 200, 8000, v) == 8000);
 	for (int32_t k = B2L_LIGHT_COLDEST; k <= B2L_LIGHT_HOTTEST; k += 100) {        /* the two ways it is given: neither runs over */
 		(void)b2l_light_xyz(&c, 19999, k, v);
@@ -56,7 +57,8 @@ BROKEN = [
     ("t - 3500;", "0;", "a step where the curves meet"),
     ("t <= 7000 ? -4607", "t <= 5000 ? -4607", "the wrong half of daylight's curve"),
     ("xyz[2] = xyz[1] * (1000000 - x - y) / y;", "xyz[2] = xyz[1] * (1000000 - x - y) / 1000000;", "Z not over y"),
-    ("(lux > 0 ? lux : 0)", "lux", "less than no light"),
+    ("lux > 0 ? (int64_t)lux * 65536", "true ? (int64_t)lux * 65536", "less than no light"),
+    ("65536 : 4096;", "65536 : 0;", "no colour without light"),
     ("c->kelvin != 0 ? c->kelvin : B2L_LIGHT_WHITE", "c->kelvin", "no colour before the first"),
 ]
 

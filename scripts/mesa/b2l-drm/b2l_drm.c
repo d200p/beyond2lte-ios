@@ -1025,12 +1025,41 @@ drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle)
  * Buffer sharing: IOSurfaces come in as "prime" fds made by
  * b2l_drm_surface_fd (an unlinked sparse file of the surface's size, so
  * Mesa's lseek finds the size); exporting is not supported.
+ *
+ * Round 172: an app the owner installed makes no file in /private/var/tmp (the
+ * kernel's b2l_sandbox_fence.h, round 154): in its own folder's tmp then, as
+ * its shaders (b2l_mesa.c). Until here such an app had no picture to draw into
+ * and stayed white (Spotube, boot 184: 4096 refusals in a minute).
  */
+static int
+surface_file(char *path, size_t room)
+{
+	static int own;         /* the first place refused once: not asked again */
+	int fd = -1;
+
+	if (!__atomic_load_n(&own, __ATOMIC_RELAXED)) {
+		snprintf(path, room, "/private/var/tmp/b2l-surface-XXXXXX");
+		fd = mkstemp(path);
+	}
+	const int why = errno;
+	const char *home = fd < 0 ? getenv("HOME") : NULL;
+	if (home != NULL && strstr(home, "/Containers/Data/") != NULL &&
+	    snprintf(path, room, "%s/tmp/b2l-surface-XXXXXX", home) < (int)room) {
+		fd = mkstemp(path);
+		if (fd >= 0) {
+			__atomic_store_n(&own, 1, __ATOMIC_RELAXED);
+		} else {
+			errno = why;
+		}
+	}
+	return fd;
+}
+
 static int
 surface_fd(uint32_t surface_id, uint64_t bytes, int read_only)
 {
-	char path[] = "/private/var/tmp/b2l-surface-XXXXXX";
-	int fd = mkstemp(path);
+	char path[1024];
+	int fd = surface_file(path, sizeof(path));
 	if (fd < 0) {
 		return -1;
 	}

@@ -942,11 +942,11 @@ def source_of(changed=None):
         '#include "b2l_ufs_transport.h"', (DEV / 'b2l_ufs_transport.h').read_text(encoding='utf-8'))
     source = PRE.replace('#define MEMORY', protocol + '\n#define MEMORY', 1) + '#define printf host_printf\n' + body + \
         '#undef printf\n' + CONTROLLER + MAIN
-    return source.replace('ROUNDS', os.environ.get('B2L_UFS_ROUNDS', '300'))
+    return source.replace('ROUNDS', os.environ.get('B2L_UFS_ROUNDS', '60'))
 
 
-# Round 171: 300 rounds where nobody says otherwise. Fourteen threads that hand each other the turn take a second for them on a PC and
-# minutes on GitHub's Macs: with 1200 the second part was cut off after 45, 36 and 15 minutes (builds 158 to 160) and proved
+# Round 172: 60 rounds where nobody says otherwise (300 in round 171). Fourteen threads that hand each other the turn take a second for them on a PC and
+# minutes on GitHub's Macs: the second part was cut off after 45, 36, 15 and 45 minutes (builds 158 to 160) and proved
 # nothing. The 1200 are for the PC, before a push: B2L_UFS_ROUNDS=1200.
 def build_and_run(source, part, quiet=False):
     with tempfile.TemporaryDirectory(prefix='b2l-ufs-queue-') as temporary:

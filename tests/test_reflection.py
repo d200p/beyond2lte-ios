@@ -81,6 +81,15 @@ int main(int argc, char **argv) {
 			uint32_t off[8] = { 0x55555555 }; refused += !b2l_reflection_without(t, m, off, (uint32_t)all); free(t);
 		}
 		assert(refused > 20000);
+		/* the functions' hashes: as written, one each; with constants another; without one something of its own */
+		uint64_t none[4] = { 0 }, given[4] = { 0 }, other[4] = { 0 }; uint8_t h[32], k[32], want[32];
+		b2l_function_hash(lib, n, "second", none, h); for (int i = 0; i < 32; i++) want[i] = (uint8_t)(i * 7 + 1); assert(!memcmp(h, want, 32));
+		b2l_function_hash(lib, n, "sec", none, k); assert(memcmp(h, k, 32));
+		b2l_function_hash_mix(given, "\1\0\0", 3); b2l_function_hash_mix(other, "\1\0\1", 3); assert(memcmp(given, other, 32) && memcmp(given, none, 32));
+		b2l_function_hash(lib, n, "second", given, k); assert(memcmp(h, k, 32)); b2l_function_hash(lib, n, "second", other, h); assert(memcmp(h, k, 32));
+		b2l_function_hash(lib, n, "last", none, h); uint64_t own[4] = { 0 }; b2l_function_hash_mix(own, "last", 4); b2l_function_hash_mix(own, &n, sizeof n); assert(!memcmp(h, own, 32));     /* its field is too short */
+		b2l_function_hash(lib, n, "bare", none, h); b2l_function_hash(lib, n, "none such", none, k); assert(memcmp(h, k, 32) && memcmp(h, none, 32) && memcmp(k, none, 32));
+		for (size_t cut = 0; cut < n; cut += 3) { uint8_t *c = just(lib, cut); b2l_function_hash(c, cut, "second", none, h); free(c); }
 	}
 	printf("%u functions, %u with their table, %u with a list of arguments\n", count, found, listed);
 	return 0;
@@ -137,6 +146,8 @@ def library(functions):
         listed = b''
         for (name, arguments), at in zip(functions, offsets):
             e = field(b'NAME', name.encode() + b'\0') + field(b'TYPE', b'\0') + field(b'OFFT', bytes(24)) + field(b'MDSZ', struct.pack('<Q', 1))
+            if name != 'bare':
+                e += field(b'HASH', bytes((i * 7 + functions.index((name, arguments))) % 256 for i in range(8 if name == 'last' else 32)))
             if arguments is not None:
                 e += field(b'RFLT', struct.pack('<Q', at))
             e += b'ENDT'
@@ -184,6 +195,10 @@ with tempfile.TemporaryDirectory() as directory:
         ('b2l_reflection_at(b, n, entry, 2, &good)', 'b2l_reflection_at(b, n, entry, 1, &good)'),
         ('if (vtable < 0 || vtable > (int64_t)n - 4) {', 'if (0) {'),
         ('for (unsigned at = 0x20; at <= 0x30;', 'for (unsigned at = 0x20; at <= 0x20;'),
+        ('lanes[lane] ^= given[lane];', '(void)given;'),                       # one hash for every set of constants
+        ('memcpy(lanes, hash, sizeof(lanes));', 'memcpy(lanes, hash, 8);'),
+        ('b2l_function_hash_mix(lanes, name, strlen(name)); ', ''),
+        ('held = held != NULL && length == want ? held : NULL;', 'held = held != NULL && want != 0 ? held : NULL;'),
     ]
     for old, new in broken:
         assert header.count(old) == 1, old
@@ -192,6 +207,6 @@ with tempfile.TemporaryDirectory() as directory:
 
 metal = (ROOT / 'userspace/b2l-metal.c').read_text(encoding='utf-8')
 for need in ('S("reflection"), (IMP)pipeline_reflection', 'S("reflection"), (IMP)compute_reflection', 'b2l_reflection_head(block, r.length);',
-             'reflected_free(&s->reflected);'):
+             'reflected_free(&s->reflected);', 'S("bitCodeHash"), (IMP)function_bitcode_hash, "r^{?=[32C]}@:"'):
     assert need in metal, need
 print('PASS: reflection')

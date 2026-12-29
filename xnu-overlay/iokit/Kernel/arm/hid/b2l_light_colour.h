@@ -57,7 +57,9 @@ b2l_light_xyz(struct b2l_light_colour *c, int32_t lux, int32_t kelvin, int64_t x
 	}
 	const int32_t now = c->kelvin != 0 ? c->kelvin : B2L_LIGHT_WHITE;
 	b2l_light_point(now, &x, &y);
-	xyz[1] = (int64_t)(lux > 0 ? lux : 0) * 65536;
+	/* Round 172: a sixteenth of a lux when the sensor says none. Three zeros have no colour, and iOS went to a warm white of its
+	 * own at each of them, and back at the next reading. */
+	xyz[1] = lux > 0 ? (int64_t)lux * 65536 : 4096;
 	xyz[0] = xyz[1] * x / y;
 	xyz[2] = xyz[1] * (1000000 - x - y) / y;
 	return now;

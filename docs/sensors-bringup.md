@@ -313,3 +313,16 @@ The rest of the phone's sensors, by its device tree:
   60 lux, where the panel's own picture is part of what the sensor sees, and for lamps that have no temperature (2700 to 8000 K are
   believed), the last good colour stays. `b2l_true_tone=0`: no True Tone. `hid/b2l_light_colour.h`, `tests/test_light_colour.py`.
 - The grip sensor, the fingerprint reader and the heart rate sensor lose their supplies: iOS has no use for them (`b2l_idle_chips=`).
+
+## Round 172: the light in time, and the level
+
+**A warm flash when the display comes on, and a slow automatic brightness.** CoreBrightness waits a quarter of a second for the first
+reading after the display is on, then goes on without one, with a white point of its own of about 3950 K: True Tone's correction, shown until a
+reading came, 1.1 s later in the log of boot 183. The hub's thread slept up to half a second in the dark, asked for the light last, and gave
+only readings that were different. Now the display wakes the thread, the light sensor is asked for first and every 100 ms, every reading is
+given while iOS asks, and if none has come after 150 ms the last one before the dark is given, once. A lamp switched on counts at once: more
+than 24 lux above the lowest is more than the panel's own light can add. At 0 lux the colour is still said.
+
+**The level is not right in build 160.** The driver's own comparison of the gyroscope with the accelerometer said "not clear" fourteen times
+in all: after what the gyroscope explains, 82 to 141 % of the movement is left. So it is not only the axes. Build 161 writes down the first
+160 samples of a turn, both sensors with their times (`a turn, N: ...`); the scale, the axes and the delay can be worked out from them.

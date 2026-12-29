@@ -257,3 +257,13 @@ writes the radius of its table by the screen's size into the description of the 
 The same number tells UIKit which screen this is, and the status bar with it, so it stays. What is cut with it says the glass's 30 now, in every
 program: the trait `displayCornerRadius` and the shape of the screen that sheets and bars follow (`screen_install` in
 `userspace/b2l-kbd.c`, `tests/test_window_corners.py`). To be looked at on the phone.
+
+## Boot 184: build 160
+
+- **The Photos widget says that the library is still being looked at, and will go on saying so.** That work runs only on a phone that charges
+  and is left alone, which has happened twice; and then the recognition of scenes and faces fails. iOS brings those models for the neural
+  engine alone (`*.H17.espresso.hwx`): 145 of its 433 networks come without the weights a processor would need, SceneNet and the face
+  detector among them. There is no neural engine here that could run them.
+- **Internet while CarPlay runs.** The Wi-Fi is on the car's network, and an iPhone uses the mobile network meanwhile. `bluetoothd` has the
+  client's side of Bluetooth network sharing (PANU) and asks the kernel for an Ethernet interface (`IOEthernetController...`); that part of
+  the kernel is not here. With it another phone could share its connection.

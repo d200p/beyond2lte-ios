@@ -19,6 +19,8 @@ enum {
 	kB2LSurfacePurgeVolatile    = 1,
 	kB2LSurfacePurgeEmpty       = 2,
 	kB2LSurfacePurgeKeepCurrent = 3,
+	kB2LSurfacePurgeControl     = 0xf,
+	kB2LSurfacePurgeOptions     = 0xfff0,   /* mach/vm_purgable.h: which group, what order, how it ages */
 };
 
 /* Returns 0 and the previous state in *old, or -1 for an unknown request. */
@@ -26,6 +28,10 @@ static inline int
 b2l_surface_purgeable(uint32_t *state, uint64_t requested, uint64_t *old)
 {
 	uint32_t previous;
+	/* Round 172: PosterBoard's was refused over a hundred times while the wallpapers' previews were to be made. As in XNU's own
+	 * calls the low bits say what the memory is to be, and those above in what order it would be taken: nothing is, here. */
+	if (requested & ~(uint64_t)(kB2LSurfacePurgeControl | kB2LSurfacePurgeOptions)) return -1;
+	requested &= kB2LSurfacePurgeControl;
 	if (!state || !old || requested > kB2LSurfacePurgeKeepCurrent) return -1;
 	if (requested == kB2LSurfacePurgeKeepCurrent)
 		previous = __atomic_load_n(state, __ATOMIC_RELAXED);

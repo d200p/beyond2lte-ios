@@ -42,7 +42,7 @@ assert re.search(r"b->ubo_slot\[i\] = \(uint8_t\)i;", source)
 assert "k->copied == 0 ? fixed <= c.buffer_size : fixed != 0 && fixed <= k->copied" in bind
 # boot 128, Photos: a pipeline with no fragment function never binds NULL (Panfrost reads through it at the draw)
 draw = source[source.index("\nexec_draw("):source.index("\nunbind_all(")]
-assert "void *const fs = p->fs != NULL ? p->fs : no_fragment(dev);" in draw
+assert "void *const fs = p->fs != NULL ? wide_stage(dev, p->wide[B2L_MTL_FRAGMENT], &bf," in draw and ": no_fragment(dev);" in draw
 assert "void *const blend = p->fs != NULL ? p->blend : dev->no_blend;" in draw
 assert "bind_fs_state(pipe, fs);" in draw and "bind_fs_state(pipe, p->fs)" not in source
 assert draw.index("if (fs == NULL || blend == NULL) {\n\t\treturn;") < draw.index("pipe->draw_vbo(")

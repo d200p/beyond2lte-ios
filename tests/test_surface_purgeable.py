@@ -36,6 +36,10 @@ int main(void) {
     assert(!b2l_surface_purgeable(&state, kB2LSurfacePurgeNonVolatile, &old) && old == kB2LSurfacePurgeEmpty);
     /* Unknown requests and null pointers are rejected without changing state. */
     assert(b2l_surface_purgeable(&state, 4, &old) == -1 && state == 0);
+    /* Round 172: with the order it would be taken in; bits nobody knows are still refused. */
+    assert(!b2l_surface_purgeable(&state, kB2LSurfacePurgeVolatile | 0x340, &old) && old == 0 && state == kB2LSurfacePurgeVolatile);
+    assert(!b2l_surface_purgeable(&state, kB2LSurfacePurgeNonVolatile | 0x10, &old) && old == kB2LSurfacePurgeVolatile && state == 0);
+    assert(b2l_surface_purgeable(&state, 0x100000001ull, &old) == -1 && b2l_surface_purgeable(&state, 0x10001, &old) == -1 && b2l_surface_purgeable(&state, 0x104, &old) == -1 && state == 0);
     assert(b2l_surface_purgeable(0, 0, &old) == -1 && b2l_surface_purgeable(&state, 0, 0) == -1);
     pthread_t t[8]; for (uintptr_t i = 0; i < 8; i++) pthread_create(&t[i], 0, worker, (void *)i);
     for (int i = 0; i < 8; i++) pthread_join(t[i], 0);

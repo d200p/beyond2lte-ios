@@ -14,11 +14,12 @@ cd "$(dirname "$0")/../.."
 logs=out/ci-logs/tests
 mkdir -p "$logs"
 # A test that takes more than TEST_LIMIT seconds is stopped, with what it started, and named: twice (builds 158 and 159) one of the
-# second part never ended, the Mac was taken away after 45 minutes, and its log with it.
+# second part never ended, the Mac was taken away after 45 minutes, and its log with it. After the build of 160 again, limit and all:
+# a test that keeps every core busy leaves none to the program that reports to GitHub, so they all give way to it (nice).
 limited() {
   perl -e '$t = shift; $p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
     $SIG{ALRM} = sub { kill "KILL", -$p; waitpid $p, 0; print "stopped after $t s: it never ended\n"; exit 124 };
-    alarm $t; waitpid $p, 0; exit($? & 127 ? 1 : $? >> 8)' "${TEST_LIMIT:-900}" bash -c "$1"
+    alarm $t; waitpid $p, 0; exit($? & 127 ? 1 : $? >> 8)' "${TEST_LIMIT:-900}" nice -n 15 bash -c "$1"
 }
 run_one() {
   local log="$1/$(printf '%s' "$2" | tr ' /' '__').log" start=$SECONDS
@@ -227,6 +228,9 @@ python3 tests/test_constants_dictionary.py
 python3 tests/test_app_snapshots.py
 python3 tests/test_window_corners.py
 python3 tests/test_app_picture.py #8
+python3 tests/test_app_surface_file.py
+python3 tests/test_wide_constants.py
+python3 tests/test_metal_source.py
 python3 tests/test_h264.py #30
 python3 tests/test_texture_memory.py
 python3 tests/test_texture_source.py

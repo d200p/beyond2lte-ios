@@ -1503,6 +1503,10 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		uint64_t old = 0;
 		IOReturn ret = b2l_surface_purgeable(&s->purgeState, args->scalarInput[1], &old) == 0 ?
 		    kIOReturnSuccess : kIOReturnBadArgument;
+		static uint32_t unknown;
+		if (ret != kIOReturnSuccess && OSIncrementAtomic((SInt32 *)&unknown) < 4) {
+			IOLog("B2L SURF: a surface is to become 0x%llx, which is no state known here\n", args->scalarInput[1]);
+		}
 		if (ret == kIOReturnSuccess) {
 			args->scalarOutput[0] = old;
 			args->scalarOutputCount = 1;

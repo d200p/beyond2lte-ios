@@ -78,22 +78,22 @@ int main(void)
 	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 0, 0x3f, false) == 0 && b2l_shub_period(B2L_SENSOR_PROXIMITY, 0, 0x3f, true) == 0);
 	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 200000, 0x3f, true) == 200 && b2l_shub_period(B2L_SENSOR_PROXIMITY, 1, 0x3f, false) == 200);
 	assert(b2l_shub_period(B2L_SENSOR_PROXIMITY, 200000, 0x1f, false) == 0);
-	assert(b2l_shub_period(B2L_SENSOR_LIGHT, 0, 0x3f, true) == 0 && b2l_shub_period(B2L_SENSOR_LIGHT, 0, B2L_SENSORS_DEFAULT, false) == 200);
+	assert(b2l_shub_period(B2L_SENSOR_LIGHT, 0, 0x3f, true) == 0 && b2l_shub_period(B2L_SENSOR_LIGHT, 0, B2L_SENSORS_DEFAULT, false) == 100 && b2l_shub_period(B2L_SENSOR_LIGHT, 99000, 0x7f, false) == 100);
 	assert(b2l_shub_period(B2L_SENSOR_LIGHT, 0, 0x2f, false) == 0);
 	assert(B2L_SENSORS_DEFAULT == 0x7f && B2L_SENSORS_MOTION == 0xf);
 	/* the steps are counted in a pocket too, and make the thread look no more often */
 	assert(b2l_shub_period(B2L_SENSOR_STEPS, 0, 0x7f, true) == 200 && b2l_shub_period(B2L_SENSOR_STEPS, 1000, 0x7f, false) == 200 && b2l_shub_period(B2L_SENSOR_STEPS, 1000, 0x3f, false) == 0);
 	{ uint32_t p[B2L_SENSORS] = { 0 }; p[B2L_SENSOR_STEPS] = 200; assert(b2l_shub_look_ms(p, false) == B2L_SHUB_IDLE_MS && b2l_shub_look_ms(p, true) == B2L_SHUB_IDLE_MS); p[0] = 60; assert(b2l_shub_look_ms(p, false) == 15 && b2l_shub_look_ms(p, true) == 30);
 	  p[0] = 200; assert(b2l_shub_look_ms(p, false) == 25 && b2l_shub_look_ms(p, true) == 100); p[0] = 1000; assert(b2l_shub_look_ms(p, true) == 100); p[0] = 5; assert(b2l_shub_look_ms(p, true) == 3); }
-	/* round 149, the panel's own light: in a dim room the lowest of 1.6 s; by day the last; dark at once, bright after it */
+	/* round 149, the panel's own light: in a dim room the lowest of 1.6 s; by day the last; dark at once. Round 172: more than the panel can add counts at once */
 	struct b2l_lux l = { { 0 }, 0, 0, 0 };
 	uint64_t ms = 5000;
 	const uint32_t dim[] = { 9, 4, 11, 5, 12, 10 }, still[] = { 9, 4, 4, 4, 4, 4 };
-	for (unsigned i = 0; i < 6; i++) assert(b2l_lux_outside(&l, dim[i], ms += 200) == still[i]);
-	for (unsigned i = 0; i < 6; i++) assert(b2l_lux_outside(&l, 300, ms += 200) == (i < 3 ? 4 : i < 5 ? 5 : 10));
-	for (unsigned i = 0; i < 2; i++) (void)b2l_lux_outside(&l, 300 + i, ms += 200);
-	assert(b2l_lux_outside(&l, 290, ms += 200) == 290 && b2l_lux_outside(&l, 711, ms += 200) == 711);
-	assert(b2l_lux_outside(&l, 3, ms += 200) == 3 && b2l_lux_outside(&l, 700, ms += 200) == 3);
+	for (unsigned i = 0; i < 6; i++) assert(b2l_lux_outside(&l, dim[i], ms += 100) == still[i]);
+	for (unsigned i = 0; i < 16; i++) assert(b2l_lux_outside(&l, 28, ms += 100) == (i < 11 ? 4 : i < 13 ? 5 : i < 15 ? 10 : 28));
+	assert(b2l_lux_outside(&l, 20, ms += 100) == 20 && b2l_lux_outside(&l, 44, ms += 100) == 20 && b2l_lux_outside(&l, 45, ms += 100) == 45);
+	assert(b2l_lux_outside(&l, 44, ms += 100) == 44 && b2l_lux_outside(&l, 300, ms += 100) == 300 && b2l_lux_outside(&l, 290, ms += 100) == 290);
+	assert(b2l_lux_outside(&l, 711, ms += 100) == 711 && b2l_lux_outside(&l, 3, ms += 100) == 3 && b2l_lux_outside(&l, 700, ms += 100) == 700);
 	assert(b2l_lux_outside(&l, 250, ms += 60000) == 250 && b2l_lux_outside(&l, 0, ms += 60000) == 0);      /* the screen was dark between */
 	return 0;
 }

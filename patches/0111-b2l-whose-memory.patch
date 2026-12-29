@@ -1,0 +1,21 @@
+S10 port, round 172.
+
+What the memory of a process was made of when it goes over its limit: iOS ends the icons' program every few minutes and
+the wallpapers' extension while previews are made (boot 184), and the limit alone does not say whose memory it was.
+
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7345,6 +7345,13 @@
+ 
+ 	printf("process %s [%d] crossed memory %s (%d MB); EXC_RESOURCE "
+ 	    "\n", procname, pid, reason, max_footprint_mb);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* S10 port, round 172: what a process that ends for its memory had it for (the icons' and the wallpapers', boot 184) */
++	printf("B2L MEM: %s [%d]: %llu MB its own, %llu compressed, %llu mapped by drivers (the GPU's objects, surfaces), "
++	    "%llu of page tables, %llu purgeable, %llu tagged\n", procname, pid, get_task_internal(task) >> 20,
++	    get_task_internal_compressed(task) >> 20, get_task_iokit_mapped(task) >> 20, get_task_page_table(task) >> 20,
++	    get_task_purgeable_nonvolatile(task) >> 20, get_task_tagged_footprint(task) >> 20);
++#endif
+ 
+ 	/*
+ 	 * A task that has triggered an EXC_RESOURCE, should not be

@@ -105,6 +105,9 @@ MUTANTS = [
     ("the panel's brightness told all the time", "whole", "\tif (is == panel_told) {", "\tif (is == 1) {"),
     ("the panel not told again after a fall", "silence", "\tcal_back();\n\tpanel_told = 0;", "\tcal_back();"),
     ("a hub that answers nothing left as it is", "deaf", "++ssp.unheard > UNHEARD_MOST", "++ssp.unheard > 1000"),
+    ("the display lit and the thread asleep", "swap", "\t\tthread_wakeup((event_t)&screen_came);\n", ""),
+    ("no old reading while the sensor starts", "whole", "\t\tif (light_late(now)) {", "\t\tif (false) {"),
+    ("the light only when it differs", "whole", "due = interval_us[sensor] != 0 || shub_hid_als_due(", "due = shub_hid_als_due("),
     ("the time sent once", "whole", "\t\t\ttimed = now;\n\t\t\tsend_time();\n", "\t\t\ttimed = now;\n"),
 ]
 
