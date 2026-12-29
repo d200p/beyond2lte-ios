@@ -4292,7 +4292,7 @@ struct stage_bindings {
 	uint32_t wide_able;                     /* round 172, wide_get(): the Metal indexes of arrays with no known end */
 };
 
-struct wide;
+struct wide_code;
 
 struct b2l_mtl_render_pipeline {
 	struct obj base;
@@ -4307,7 +4307,7 @@ struct b2l_mtl_render_pipeline {
 	unsigned clip_planes;                   /* how many [[clip_distance]] it writes, 0 to 8 */
 	bool vs_shared, fs_shared;              /* M4: vs, fs are entries of dev->shaders */
 	struct stage_bindings bind[2];          /* B2L_MTL_VERTEX, B2L_MTL_FRAGMENT */
-	struct wide *wide[2];                   /* round 172; NULL: nothing in it can be longer than a UBO */
+	struct wide_code *wide[2];                   /* round 172; NULL: nothing in it can be longer than a UBO */
 	struct b2l_mtl_render_pipeline_desc desc;
 };
 
@@ -4430,7 +4430,7 @@ shader_put(struct b2l_mtl_device *dev, void *cso, gl_shader_stage stage, bool sh
 #define UBO_MOST                65536u
 #define WIDE_KINDS              4
 
-struct wide {
+struct wide_code {
 	size_t size;
 	uint8_t *nir;                   /* serialized */
 	uint32_t made;
@@ -4440,10 +4440,10 @@ struct wide {
 	} of[WIDE_KINDS];
 };
 
-static struct wide *
+static struct wide_code *
 wide_keep(const nir_shader *nir, uint32_t able)
 {
-	struct wide *w = able != 0 ? calloc(1, sizeof(*w)) : NULL;
+	struct wide_code *w = able != 0 ? calloc(1, sizeof(*w)) : NULL;
 	if (w == NULL) {
 		return NULL;
 	}
@@ -4500,7 +4500,7 @@ constants_from_memory(nir_shader *nir, const uint8_t slot[B2L_MTL_MAX_BUFFERS], 
 
 /* The stage with those arrays read from memory; NULL: none, the pipeline's own does. Under dev->lock. */
 static void *
-wide_get(struct b2l_mtl_device *dev, struct wide *w, const struct stage_bindings *b, uint32_t mask, gl_shader_stage stage,
+wide_get(struct b2l_mtl_device *dev, struct wide_code *w, const struct stage_bindings *b, uint32_t mask, gl_shader_stage stage,
     unsigned shared_bytes, const char *name)
 {
 	for (uint32_t i = 0; i < w->made; i++) {
@@ -4542,7 +4542,7 @@ wide_get(struct b2l_mtl_device *dev, struct wide *w, const struct stage_bindings
 
 /* Under dev->lock. */
 static void
-wide_drop(struct b2l_mtl_device *dev, struct wide *w, gl_shader_stage stage)
+wide_drop(struct b2l_mtl_device *dev, struct wide_code *w, gl_shader_stage stage)
 {
 	if (w == NULL) {
 		return;
@@ -6238,7 +6238,7 @@ struct b2l_mtl_compute_pipeline {
 	struct b2l_mtl_function *function;      /* held */
 	void *cso;
 	struct stage_bindings bind;
-	struct wide *wide;                      /* round 172 */
+	struct wide_code *wide;                      /* round 172 */
 	unsigned threadgroup_bytes, max_threads;
 };
 
@@ -7560,7 +7560,7 @@ wide_need(const struct stage_bindings *b, const struct bound *buffers)
 
 /* The stage's shader for this draw and, in *with, its bindings. `own' and the pipeline's bindings when no array is that long. */
 static void *
-wide_stage(struct b2l_mtl_device *dev, struct wide *w, const struct stage_bindings **b, const struct bound *buffers, void *own,
+wide_stage(struct b2l_mtl_device *dev, struct wide_code *w, const struct stage_bindings **b, const struct bound *buffers, void *own,
     struct stage_bindings *with, gl_shader_stage stage, unsigned shared_bytes, struct b2l_mtl_function *function)
 {
 	const uint32_t need = w != NULL ? wide_need(*b, buffers) : 0;

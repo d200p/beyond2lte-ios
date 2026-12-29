@@ -26,7 +26,7 @@ draw = S[S.index("\nexec_draw("):S.index("\nunbind_all(")]
 assert "bind_vs_state(pipe, vs);" in draw and "B2L_MTL_VERTEX, bv);" in draw and "B2L_MTL_FRAGMENT, bf);" in draw
 assert S.index("p->wide[B2L_MTL_VERTEX] = wide_keep(vs,") < S.index("name_for_disk(vs, pkey, 'v'")       # never found under the other's name
 CODE = "".join([
-    cut("#define UBO_MOST", "\n};\n"), "static struct wide *\n" + cut("wide_keep(const nir_shader *nir"),
+    cut("#define UBO_MOST", "\n};\n"), "static struct wide_code *\n" + cut("wide_keep(const nir_shader *nir"),
     "static unsigned\n" + cut("constants_from_memory(nir_shader *nir"), "static void *\n" + cut("wide_get(struct b2l_mtl_device *dev"),
     "static void\n" + cut("wide_drop(struct b2l_mtl_device *dev"), "static void\n" + cut("wide_arrays(const struct air_shader_info *info"),
     "static uint32_t\n" + cut("wide_need(const struct stage_bindings *b"), "static void *\n" + cut("wide_stage(struct b2l_mtl_device *dev")])
@@ -159,7 +159,7 @@ int main(void) {
 	assert(wide_keep(NULL, 0) == NULL);
 	/* the planet: load 0 reads array 3, load 1 array 5, load 2 array 3 again */
 	b.wide_able = 1u << 3; const int loads[] = { 0, 1, 0 }; nir_shader *own = shader(3, loads, 3);
-	struct wide *w = wide_keep(own, b.wide_able); assert(w != NULL);
+	struct wide_code *w = wide_keep(own, b.wide_able); assert(w != NULL);
 	struct b2l_mtl_buffer planet = { sizeof(vertices), vertices }, small = { 65536, vertices };
 	struct bound buffers[B2L_MTL_MAX_BUFFERS] = { 0 }; buffers[3].buffer = &planet; buffers[5].buffer = &small;
 	assert(sizeof(vertices) == 110976 && right(own, &b, buffers) == 4096);          /* as in build 160 */
