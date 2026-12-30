@@ -152,12 +152,14 @@ static void radio_join_pass(void) {
     assert(take() == 2 && r_ssid_len == 7 && !memcmp(r_ssid, "HomeNet", 7));
     assert(r_pass_len == 17 && !memcmp(r_pass, "secret passphrase", 17));
     quality_told = -9;
-    b2l_wifi_sta_signal(-60, -90, 433000, 1, 0, 2);
+    b2l_wifi_sta_signal(-60, -90, 433000, 1, 0, 2, NULL, 0);
     assert(quality_told == -9);         /* nothing of a link that is not there yet */
     assert(signals_n == 0);             /* round 144: no network joined, no signal of one */
     b2l_wifi_sta_joined(ap1, r_ssid, r_ssid_len, 36, -52);
     assert(quality_told == 100);
-    b2l_wifi_sta_signal(-61, -90, 433000, 1, 0, 2);
+    static const uint8_t ants[16] = { 1, 0, 0, 0, 2, 0, 0, 0, (uint8_t)-63, (uint8_t)-66 };      /* round 175 */
+    b2l_wifi_sta_signal(-61, -90, 433000, 1, 0, 2, ants, sizeof(ants));
+    assert(signal_heard.antenna[0] == -63 && signal_heard.antenna[1] == -66);
     assert(joined.rssi == -61 && signals_n == 1 && signal_heard.rssi == -61 && signal_heard.heard == 2 && signal_heard.channel == joined.frequency && joined.frequency);
     signals_n = 0;
     joined.rssi = -52;

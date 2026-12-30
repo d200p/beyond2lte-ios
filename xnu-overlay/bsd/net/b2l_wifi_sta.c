@@ -40,7 +40,8 @@ void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, unsigne
     int rssi, unsigned beacon, unsigned capability, const uint8_t *ies, unsigned ies_len);
 void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel, int rssi);
 void b2l_wifi_sta_left(int error);
-void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames);
+void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames,
+    const uint8_t *antennas, unsigned antennas_bytes);
 void b2l_wifi_sta_country(const char country[2]);
 extern char b2l_wifi_country[3];
 /* round 134: a scan's channels and time, what came of them, and a join of ours that lets iOS go first */
@@ -906,10 +907,13 @@ b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_l
 
 /* Round 144: how the network joined is heard now, for whoever asks and, through the listener, for iOS. */
 void
-b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames)
+b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames,
+    const uint8_t *antennas, unsigned antennas_bytes)
 {
 	struct b2l_wifi_signal now = { .rssi = rssi, .noise = noise, .rate = rate, .sent = sent, .failed = failed,
 		                       .heard = heard_frames };
+
+	b2l_wifi_signal_antennas(antennas, antennas_bytes, now.antenna);
 
 	lck_mtx_lock(&b2l_sta_lock);
 	const int served = phase == HAKIOS_STA_JOINED;

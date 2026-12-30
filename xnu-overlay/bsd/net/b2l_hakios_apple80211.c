@@ -99,7 +99,7 @@ type_name(int32_t type)
 		 * are the ones its IO80211.framework has for these numbers (a table of 591, in the order of the
 		 * numbers). None of them is answered yet: the names are for reading the log.
 		 */
-		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 115, "POWER_DEBUG_INFO" }, { 346, "BEACON_INFO" },
+		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 115, "POWER_DEBUG_INFO" }, { 346, "BEACON_INFO" }, { 353, "NSS" },
 		{ 365, "DISPLAY_STATE" }, { 386, "LQM_SUMMARY" }, { 387, "COLOCATED_NETWORK_SCOPE_ID" },
 		{ 470, "DHCP_RENEWAL_DATA" }, { 471, "MOVING_NETWORK" }, { 473, "MIMO_CONFIG" }, { 479, "POWER_PROFILE" },
 		{ 480, "FASTLANE_PROFILE_STATE" }, { 481, "HEARTBEAT" }, { 482, "INTERFACE_SETTING" },
@@ -457,6 +457,11 @@ get(struct apple80211req *request)
 
 		return give(request, &none, sizeof(none));
 	}
+	case 14:                                /* round 175: the ways the radio can speak; of the network joined, below */
+		if (request->req_len < 12) {
+			return EINVAL;
+		}
+		break;
 	case 21:                                /* how the last join went (0: not over yet) */
 		lck_mtx_lock(&apple80211_lock);
 		request->req_val = (int32_t)join_result;
@@ -545,6 +550,24 @@ get(struct apple80211req *request)
 			     .each_ext = { state->bss.rssi }, .all_ext = state->bss.rssi };
 
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 14: {                              /* round 175: refused, two errors with every word on the signal */
+		uint32_t streams;
+		const struct {
+			uint32_t version, can, now;
+		} answer = { .version = 1, .can = B2L_WIFI_MODES, .now = state->phase != HAKIOS_STA_JOINED ? 0 :
+			     b2l_wifi_signal_mode(state->bss.elements, state->bss.elements_length, state->bss.frequency, &streams) };
+
+		error = give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 353: {                             /* round 175: how many streams at once, with the network joined */
+		uint32_t streams;
+
+		(void)b2l_wifi_signal_mode(state->bss.elements, state->bss.elements_length, state->bss.frequency, &streams);
+		request->req_val = (int32_t)streams;
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : 0;
 		break;
 	}
 	case 103:                               /* all of it, as a scan's result */

@@ -173,8 +173,9 @@ void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned s
 }
 void b2l_wifi_sta_left(int error) { (void)error; assert(0); }
 void b2l_wifi_sta_gone(void) { assert(0); }
-void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames) {
-    (void)rssi; (void)noise; (void)rate; (void)sent; (void)failed; (void)heard_frames; assert(0);
+void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames,
+    const uint8_t *antennas, unsigned antennas_bytes) {
+    (void)rssi; (void)noise; (void)rate; (void)sent; (void)failed; (void)heard_frames; (void)antennas; (void)antennas_bytes; assert(0);
 }
 /* round 134: a scan's list of channels, what came of it, a join of ours that gives way: never reached here */
 unsigned b2l_wifi_sta_scan_plan(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms) {

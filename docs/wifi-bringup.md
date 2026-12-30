@@ -2034,8 +2034,8 @@ waits for an event, APPLE80211_M_RSSI_CHANGED (39), that never came. So the bars
 symptomsd complained that it was never told.
 
 The radio's thread asks the chip now (WLC_GET_RSSI, and with it WLC_GET_PHY_NOISE and WLC_GET_RATE): every 10 s while nothing
-moves, every 30 s while something does, never with the display off. iOS is told when the signal has moved by 3 dB or a minute
-has gone by, with the frames sent and heard since (`b2l_wifi_signal.h` has the record, `b2l_wifi_signal_pace.h` the pace).
+moves, every 25 s while something does, every 200 s with the display off and the chip awake (rounds before 175: 30 s, and never in the dark). iOS is told
+when the signal has moved by 3 dB or 25 s have gone by, with the frames sent and heard since (`b2l_wifi_signal.h` has the record, `b2l_wifi_signal_pace.h` the pace).
 What is not known stays out. The noise (request 17) and the speed (8) are answered from the same look.
 `b2l_wifi_signal=0`: never asked. In the kernel's log: "apple80211: the signal is …", 60 lines a start at most.
 
@@ -2044,6 +2044,13 @@ asked to go back up, and "off" when the link ends. Until round 144 it was never 
 background may use the network, counted the Wi-Fi as no network: in boot 147 one background download of 600 went through. The step
 under 20 is never given: XNU takes it as the order to close the interface's connections. `b2l_wifi_lqm=0`: never told.
 In the log: "B2L NET: en0's quality for iOS's scheduler".
+
+**Round 175, why symptomsd thought the network dead.** It wants a word about the quality within a minute of asking for them, and then one every five minutes at the least;
+without it takes the source for dead ("LQM Asystole"), leaves it and asks again, and now and then, when the end of the first comes in after the beginning of the second,
+stays without any. The kernel said nothing at all in the dark. Now it does, only when the chip is awake for something else: a day of a display that goes
+on and off leaves no gap over 240 s. The record also has each antenna's own signal ("phy_rssi_ant", asked for no more once refused), and
+two questions of wifid are answered: which kinds of network the radio has and which it is on now (14, PHY_MODE), and by how many streams at once (353, NSS).
+
 Not seen on the phone yet. If iOS drops a good network now and did not before, this is the first thing to turn off.
 
 ### Round 148: the country, told

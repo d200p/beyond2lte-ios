@@ -253,7 +253,8 @@ extern void b2l_wifi_sta_heard_add(const uint8_t bssid[6], const uint8_t *ssid, 
 extern void b2l_wifi_sta_joined(const uint8_t bssid[6], const uint8_t *ssid, unsigned ssid_len, unsigned channel,
     int rssi);
 extern void b2l_wifi_sta_left(int error);
-extern void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames);
+extern void b2l_wifi_sta_signal(int rssi, int noise, unsigned rate, unsigned sent, unsigned failed, unsigned heard_frames,
+    const uint8_t *antennas, unsigned antennas_bytes);
 extern void b2l_wifi_sta_gone(void);            /* round 144: wifi_sta_radio has ended, nobody answers any more */
 /* Round 134 (bsd/net/b2l_wifi_sta.c, b2l_wifi_scan_plan.h): the channels and the time of the scan just taken; what
  * came of a scan with a list (1: once more, on every channel); a join of the station side's own, between its two
@@ -3414,39 +3415,53 @@ wifi_lively(unsigned lively, unsigned received, unsigned group, int sent, int da
  * Round 144: how the network joined is heard now (bsd/net/b2l_wifi_signal.h has why, b2l_wifi_signal_pace.h how often). WLC_GET_RSSI, as DHD asks
  * it for the network joined (a record of 12 bytes, all zero), and when iOS is to be told also the noise
  * (WLC_GET_PHY_NOISE) and the speed (WLC_GET_RATE, in units of 500 kbit/s). 0: go on, 1: no answer (it is not asked
- * again on this link), -1: a failed access.
+ * again on this link), -1: a failed access. Round 175: and what each antenna hears ("phy_rssi_ant", as Samsung's driver
+ * asks it), unless the firmware has refused that once.
  */
 struct wifi_signal_state {
     struct b2l_wifi_signal_pace pace;
     unsigned off, sent, failed, heard;
 };
+static uint8_t wifi_signal_whole;       /* the firmware does not say what each antenna hears */
 
 static int
 wifi_signal_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last,
     unsigned *next, struct wifi_signal_state *s, unsigned sent, unsigned failed, unsigned heard)
 {
-    static const struct { unsigned cmd, bytes; const char *name; } asks[3] = {
-        { 127, 12, "WLC_GET_RSSI" }, { 135, 4, "WLC_GET_PHY_NOISE" }, { 12, 4, "WLC_GET_RATE" },
+    static const struct { unsigned cmd, bytes; const char *name; } asks[4] = {
+        { 127, 12, "WLC_GET_RSSI" }, { 135, 4, "WLC_GET_PHY_NOISE" }, { 12, 4, "WLC_GET_RATE" }, { 262, 32, "phy_rssi_ant" },
     };
     static const uint8_t zero[12];
     int32_t got[3] = { 0, 0, 0 };
-    for (unsigned i = 0; i < 3; i++) {
+    uint8_t antennas[16];
+    unsigned antennas_bytes = 0;
+    for (unsigned i = 0; i < (wifi_signal_whole ? 3u : 4u); i++) {
         const uint8_t *answer = NULL;
         unsigned bytes = 0;
         int status = 0, r = wifi_host_repost(regions, info, last, *next, 11);
         if (r < 0) return -1;
         *next += (unsigned)r;
         wifi_prompt = 1;
-        r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, asks[i].cmd, asks[i].name, zero,
-            asks[i].bytes, asks[i].bytes, WIFI_HOST_IOVAR_IN + 0x400u, &answer, &bytes, &status);
+        r = wifi_host_var(regions, info, d2h_mb, last, "mode 26", (*next)++, asks[i].cmd, asks[i].name, i < 3 ? zero : NULL,
+            i < 3 ? asks[i].bytes : 0, asks[i].bytes, WIFI_HOST_IOVAR_IN + 0x400u, &answer, &bytes, &status);
         wifi_prompt = 0;
-        if (r) return r;
+        if (r < 0 || (r && i < 3)) return r;
+        if (i == 3) {
+            if (r || status || !answer || bytes < 10) {
+                wifi_signal_whole = 1;
+                wlog("mode 26: what each antenna hears: %s; not asked again\n", r ? "no answer" : status ? "refused" : "another shape");
+            } else {
+                antennas_bytes = bytes < sizeof(antennas) ? bytes : (unsigned)sizeof(antennas);
+                memcpy(antennas, answer, antennas_bytes);
+            }
+            break;
+        }
         if (!status && bytes >= 4 && answer) got[i] = (int32_t)wifi_le32(answer);
         if (i == 0 && !b2l_wifi_signal_tell(&s->pace, wifi_ms(), got[0])) return 0;
     }
     const unsigned rate = got[2] > 0 && got[2] < 20000 ? (unsigned)got[2] * 500u : 0;
     b2l_wifi_sta_signal(got[0], b2l_wifi_signal_real(got[1]) ? got[1] : 0, rate, sent - s->sent, failed - s->failed,
-        heard - s->heard);
+        heard - s->heard, antennas_bytes ? antennas : NULL, antennas_bytes);
     s->sent = sent;
     s->failed = failed;
     s->heard = heard;

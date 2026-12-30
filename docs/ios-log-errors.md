@@ -31,4 +31,4 @@ is made again when it is needed.)
 
 ## Not followed to the end
 
-- symptomsd's "Wi-Fi LQM Asystole": no message about the link's quality comes from the driver.
+- symptomsd's "Wi-Fi LQM Asystole": found in round 175 (`wifi-bringup.md`): the messages came, and stopped with the display off. To be seen on build 164.

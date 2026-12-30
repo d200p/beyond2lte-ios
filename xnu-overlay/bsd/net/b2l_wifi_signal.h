@@ -29,6 +29,7 @@ struct b2l_wifi_signal {
 	int32_t noise;                  /* dBm; 0: not known */
 	uint32_t rate;                  /* the speed of what is sent, kbit/s; 0: not known */
 	uint32_t sent, failed, heard;   /* frames since iOS was last told */
+	int8_t antenna[2];              /* what each of the two antennas hears, dBm; 0: not known. Round 175 */
 	uint32_t channel;               /* the network's; 0: not known */
 	uint32_t channel_flags;         /* as in every other channel iOS is told of (b2l_hakios_apple80211.c) */
 };
@@ -48,6 +49,63 @@ b2l_wifi_signal_put(uint8_t *out, uint32_t value, unsigned bytes)
 	}
 }
 
+/*
+ * Round 175: what each antenna hears, out of the firmware's answer about "phy_rssi_ant" (wl_rssi_ant_t: a version, how many
+ * there are, a signed byte each). 1: both are known.
+ */
+static inline int
+b2l_wifi_signal_antennas(const uint8_t *answer, size_t bytes, int8_t antenna[2])
+{
+	antenna[0] = antenna[1] = 0;
+	if (answer == NULL || bytes < 10 || answer[4] < 2 || answer[4] > 8 || (answer[5] | answer[6] | answer[7]) != 0) {
+		return 0;
+	}
+	const int8_t first = (int8_t)answer[8], second = (int8_t)answer[9];
+	if (!b2l_wifi_signal_possible(first) || !b2l_wifi_signal_possible(second)) {
+		return 0;
+	}
+	antenna[0] = first;
+	antenna[1] = second;
+	return 1;
+}
+
+/*
+ * Round 175: how the network and this radio speak, out of the elements of its beacon: iOS's own words for the ways (IO80211:
+ * APPLE80211_MODE_11A 0x2, _11B 0x4, _11G 0x8, _11N 0x10, _11AC 0x80, _11AX 0x100). The radio has them all, so it is the
+ * best the network has; and the streams, two at most here.
+ */
+#define B2L_WIFI_MODES          0x19eu          /* what the radio can, on its two bands */
+
+static inline uint32_t
+b2l_wifi_signal_mode(const uint8_t *elements, size_t length, uint32_t mhz, uint32_t *streams)
+{
+	uint32_t mode = mhz > 5000 ? 0x2 : 0x4;
+
+	*streams = 1;
+	for (size_t at = 0; at + 2 <= length && at + 2 + elements[at + 1] <= length; at += 2u + elements[at + 1]) {
+		const uint8_t *body = elements + at + 2;
+		const uint8_t id = elements[at], size = elements[at + 1];
+
+		if (id == 50 && mode == 0x4) {                  /* more rates than 802.11b's four */
+			mode = 0x8;
+		} else if (id == 1 && mode == 0x4) {
+			for (unsigned i = 0; i < size; i++) {
+				if ((body[i] & 0x7f) == 12) {   /* 6 Mbit/s: the first of the ways after b */
+					mode = 0x8;
+				}
+			}
+		} else if (id == 45 && size >= 7) {             /* HT capabilities: the rates of each stream are a byte */
+			mode = mode < 0x10 ? 0x10 : mode;
+			*streams = body[4] != 0 ? 2 : 1;
+		} else if (id == 191 && size >= 12 && mhz > 5000) {
+			mode = mode < 0x80 ? 0x80 : mode;
+		} else if (id == 255 && size >= 1 && body[0] == 35) {
+			mode = 0x100;
+		}
+	}
+	return mode;
+}
+
 /* The event's data; its size, or 0 when there is no room or no signal. */
 static inline size_t
 b2l_wifi_signal_fill(uint8_t *out, size_t room, const struct b2l_wifi_signal *s)
@@ -65,6 +123,11 @@ b2l_wifi_signal_fill(uint8_t *out, size_t room, const struct b2l_wifi_signal *s)
 		b2l_wifi_signal_put(out + 0x0c, (uint32_t)(s->rssi - s->noise), 2);
 		out[0x0e] = 1;
 		b2l_wifi_signal_put(out + 0x10, (uint32_t)s->noise, 2);
+	}
+	if (b2l_wifi_signal_possible(s->antenna[0]) && b2l_wifi_signal_possible(s->antenna[1])) {
+		out[0x08] = 1;                  /* round 175: "Core0-RSSI", "Core1-RSSI", a byte each */
+		out[0x09] = (uint8_t)s->antenna[0];
+		out[0x0a] = (uint8_t)s->antenna[1];
 	}
 	b2l_wifi_signal_put(out + 0x64, s->failed, 4);
 	b2l_wifi_signal_put(out + 0x6c, s->sent, 4);

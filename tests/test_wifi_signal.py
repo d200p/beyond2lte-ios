@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = r'''
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "b2l_wifi_signal.h"
 #include "b2l_wifi_signal_pace.h"
@@ -49,6 +50,23 @@ int main(void)
 	assert(b2l_wifi_signal_fill(d, sizeof(d), &s) == 592 && d[0x0b] == 0 && d[0x0e] == 0 && word(d, 0x0c, 2) == 0);
 	s.noise = -40;
 	assert(b2l_wifi_signal_fill(d, sizeof(d), &s) == 592 && d[0x0b] == 0 && d[0x0e] == 0);
+	/* round 175: each antenna's own, both or none */
+	s.antenna[0] = -58, s.antenna[1] = -61;
+	assert(b2l_wifi_signal_fill(d, sizeof(d), &s) == 592 && d[0x08] == 1 && (int8_t)d[0x09] == -58 && (int8_t)d[0x0a] == -61 && d[0x0b] == 0);
+	s.antenna[1] = 0;
+	assert(b2l_wifi_signal_fill(d, sizeof(d), &s) == 592 && d[0x08] == 0 && d[0x09] == 0 && d[0x0a] == 0);
+	uint8_t ants[16] = { 1, 0, 0, 0, 2, 0, 0, 0, (uint8_t)-70, (uint8_t)-75, 0, 0, (uint8_t)-69 };
+	int8_t two[2] = { 5, 5 };
+	assert(b2l_wifi_signal_antennas(ants, 16, two) && two[0] == -70 && two[1] == -75);
+	assert(b2l_wifi_signal_antennas(ants, 10, two) && !b2l_wifi_signal_antennas(ants, 9, two) && two[0] == 0 && two[1] == 0);
+	assert(!b2l_wifi_signal_antennas(NULL, 16, two));
+	ants[4] = 1;
+	assert(!b2l_wifi_signal_antennas(ants, 16, two));       /* one antenna alone */
+	ants[4] = 2, ants[5] = 1;
+	assert(!b2l_wifi_signal_antennas(ants, 16, two));       /* 258 of them: not this record */
+	ants[5] = 0, ants[9] = 0;
+	assert(!b2l_wifi_signal_antennas(ants, 16, two) && two[0] == 0);
+
 	s.rssi = 0;                             /* no signal: nothing is told */
 	assert(b2l_wifi_signal_fill(d, sizeof(d), &s) == 0);
 	s.rssi = -57;
@@ -58,9 +76,40 @@ int main(void)
 		assert(b2l_wifi_signal_possible(v) == b2l_wifi_signal_real(v));
 	}
 
+	/* round 175: how the network speaks, out of its beacon */
+	{
+		static const uint8_t b_only[] = { 1, 4, 0x82, 0x84, 0x8b, 0x96 }, g[] = { 1, 8, 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108 };
+		static const uint8_t g_early[] = { 1, 5, 0x82, 0x84, 0x8b, 0x96, 0x8c }, a[] = { 1, 8, 0x8c, 18, 24, 36, 48, 72, 96, 108 };
+		uint8_t all[128], *w = all;
+		uint32_t n = 9;
+
+		assert(b2l_wifi_signal_mode(NULL, 0, 2412, &n) == 0x4 && n == 1 && b2l_wifi_signal_mode(NULL, 0, 5180, &n) == 0x2 && n == 1);
+		assert(b2l_wifi_signal_mode(b_only, sizeof(b_only), 2412, &n) == 0x4 && b2l_wifi_signal_mode(g, sizeof(g), 2412, &n) == 0x8 && n == 1);
+		assert(b2l_wifi_signal_mode(g_early, sizeof(g_early), 2412, &n) == 0x8 && b2l_wifi_signal_mode(a, sizeof(a), 5180, &n) == 0x2 && n == 1);
+		memset(all, 0, sizeof(all));
+		w[0] = 45, w[1] = 26, w[2 + 3] = 0xff, w += 28;         /* HT, one stream */
+		assert(b2l_wifi_signal_mode(all, 28, 5180, &n) == 0x10 && n == 1);
+		all[2 + 4] = 0xff;                                      /* and two */
+		assert(b2l_wifi_signal_mode(all, 28, 2437, &n) == 0x10 && n == 2);
+		w[0] = 191, w[1] = 12, w += 14;                         /* VHT: only at 5 GHz */
+		assert(b2l_wifi_signal_mode(all, 42, 5180, &n) == 0x80 && n == 2 && b2l_wifi_signal_mode(all, 42, 2437, &n) == 0x10);
+		w[0] = 255, w[1] = 22, w[2] = 35, w += 24;              /* HE; the operation of it (36) says nothing */
+		assert(b2l_wifi_signal_mode(all, 66, 5180, &n) == 0x100 && n == 2 && b2l_wifi_signal_mode(all, 66, 2437, &n) == 0x100);
+		all[44] = 36;
+		assert(b2l_wifi_signal_mode(all, 66, 5180, &n) == 0x80 && ((0x2 | 0x4 | 0x8 | 0x10 | 0x80 | 0x100) == B2L_WIFI_MODES));
+		all[44] = 35;
+		for (size_t cut = 0; cut < 66; cut++) {                 /* cut anywhere: nothing past the end is read */
+			uint8_t *mine = malloc(cut ? cut : 1);
+			memcpy(mine, all, cut);
+			const uint32_t m = b2l_wifi_signal_mode(mine, cut, 5180, &n);
+			assert(m == (cut < 28 ? 0x2u : cut < 42 ? 0x10u : 0x80u) && n == (cut < 28 ? 1u : 2u));
+			free(mine);
+		}
+	}
+
 	/* an hour from a clock about to go round: at rest every 10 s, the first after 5 s */
 	for (int kind = 0; kind < 3; kind++) {
-		struct b2l_wifi_signal_pace p = { 0 };
+		struct b2l_wifi_signal_pace p = { .any = kind == 2 };   /* (what is known already, with the display off) */
 		const uint32_t start = 0xffffff00u;
 		uint32_t first = 0;
 		unsigned asked = 0;
@@ -69,15 +118,40 @@ int main(void)
 				first = asked++ == 0 ? t : first;
 			}
 		}
-		assert(kind == 2 ? asked == 0 : kind == 1 ? asked == 120 && first == 25000 : asked == 360 && first == 5000);
+		assert(kind == 2 ? asked == 18 && first == 195000 : kind == 1 ? asked == 144 && first == 20000 : asked == 360 && first == 5000);
 	}
 
-	/* told the first time, when it moved by 3 dB, once a minute; never what cannot be */
+	/*
+	 * Round 175: symptomsd's own rule (24B156): it asks for reports, looks every 60 s, and takes them for dead when none has come
+	 * since it asked, or none for 300 s. Here a day of a phone whose display goes on and off, whose chip sleeps up to a minute
+	 * in the dark (it is asked at the first look after), whose signal stands still: it never has to ask again, but for the
+	 * first minutes when it asked in the dark.
+	 */
+	for (int never_dark = 0; never_dark < 2; never_dark++) {
+		struct b2l_wifi_signal_pace p = { 0 };
+		uint32_t last = 0, since = 0, dead = 0, reports = 0, gap = 0;
+		for (uint32_t t = 0; t < 86400000u; t += 20) {
+			const int dark = !never_dark && t / 1000 % 3000 >= 400, lively = !dark && t / 1000 % 100 < 60;
+			if ((!dark || t % 60000u < 20) && b2l_wifi_signal_due(&p, t, lively, dark) && b2l_wifi_signal_tell(&p, t, -61)) {
+				gap = reports && t - last > gap ? t - last : gap;
+				last = t;
+				reports++;
+			}
+			if (t != 0 && t % 60000u == 30000u && (last <= since ? t - since >= 60000u : t - last > 300000u)) {
+				since = t;
+				dead++;
+			}
+		}
+		printf("%s: %u reports in a day, the longest wait %u s, taken for dead %u times\n", never_dark ? "display on" : "on and off", reports, gap / 1000, dead);
+		assert(dead == 0 && gap <= (never_dark ? 50000u : 260000u) && reports <= (never_dark ? 3500u : 900u));
+	}
+
+	/* told the first time, when it moved by 3 dB, after 25 s; never what cannot be */
 	struct b2l_wifi_signal_pace p = { 0 };
 	assert(!b2l_wifi_signal_tell(&p, 100, 0));
-	assert(b2l_wifi_signal_tell(&p, 100, -57) && !b2l_wifi_signal_tell(&p, 10100, -58) && !b2l_wifi_signal_tell(&p, 20100, -55));
+	assert(b2l_wifi_signal_tell(&p, 100, -57) && !b2l_wifi_signal_tell(&p, 10100, -58) && !b2l_wifi_signal_tell(&p, 25099, -55));
 	assert(b2l_wifi_signal_tell(&p, 30100, -60) && !b2l_wifi_signal_tell(&p, 40100, -62) && b2l_wifi_signal_tell(&p, 50100, -57));
-	assert(!b2l_wifi_signal_tell(&p, 110099, -57) && b2l_wifi_signal_tell(&p, 110100, -57) && !b2l_wifi_signal_tell(&p, 200000, 1));
+	assert(!b2l_wifi_signal_tell(&p, 75099, -57) && b2l_wifi_signal_tell(&p, 75100, -57) && !b2l_wifi_signal_tell(&p, 200000, 1));
 	/* the link's quality: never 10, which is an order to XNU to close the connections; better comes 3 dB later than worse */
 	assert(b2l_wifi_signal_quality(0, 50) == -1 && b2l_wifi_signal_quality(-111, 50) == -1);
 	assert(b2l_wifi_signal_quality(-40, -1) == 100 && b2l_wifi_signal_quality(-72, -1) == 100 && b2l_wifi_signal_quality(-73, -1) == 50);
