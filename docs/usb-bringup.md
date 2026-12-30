@@ -68,7 +68,8 @@ Console: `help`, `stat`, `uptime`, `log`, `ps`, `stack NAME` (the threads of a
 program), `metal NAME,...` (who else sees the Metal device), `sysctl NAME` (read only),
 `usb [restart | drop MS | watch on|off]`, `library on|off` (our library in the apps that
 start from now on), `flip [one|newest|queue]` and `touch [raw|HZ]` (round 140's
-two changes to how motion looks, to compare them by eye), `launch on|off` (what
+two changes to how motion looks, to compare them by eye), `ease [on|off]` (round 176: the GPU's
+clock lower with little to do), `launch on|off` (what
 each app that starts does in its first three seconds, in the log) and `launch NAME`
 (what a program that runs already does in the next three), `metal -NAME`
 (one program is not shown the Metal device), `recovery` (syncs the log and

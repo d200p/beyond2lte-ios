@@ -42,6 +42,7 @@
 #include "b2l_mali_irq.h"
 #include "b2l_heap_rest.h"
 #include "b2l_mali_cost.h"
+#include "b2l_gpu_ease.h"
 #include "b2l_mali_ask.h"
 #include "b2l_mali_draw.h"
 #include "b2l_pixel_shift.h"
@@ -452,6 +453,19 @@ struct b2l_mali_bo {
 
 /* Round 176 (b2l_heap_rest.h). Beside the class, as its queue is, and under queueLock like it. */
 static struct b2l_mali_cost gB2LCost;           /* round 176, a diagnosis: under runtimeLock */
+static struct b2l_gpu_ease gB2LEase;            /* round 176: the clock with little to do; under runtimeLock */
+static int gB2LEaseOn = 1;                      /* b2l_gpu_ease=0, then the console's `ease` */
+extern "C" uint32_t b2l_mfc_encoded_ms_ago(void);       /* bsd/dev/b2l_mfc_enc.c: a car's picture, or a film being made */
+extern "C" int b2l_gpu_ease_set(int on, uint32_t *khz);
+int
+b2l_gpu_ease_set(int on, uint32_t *khz)
+{
+	if (on >= 0) {
+		__atomic_store_n(&gB2LEaseOn, on != 0, __ATOMIC_RELAXED);
+	}
+	*khz = b2l_ease_khz[__atomic_load_n(&gB2LEase.step, __ATOMIC_RELAXED)];
+	return __atomic_load_n(&gB2LEaseOn, __ATOMIC_RELAXED);
+}
 static struct b2l_heap gB2LHeaps[B2L_HEAPS];
 static IOBufferMemoryDescriptor *gB2LHeapSpare; /* wired, for the next one that draws */
 static IOBufferMemoryDescriptor *gB2LHeapStand; /* what an object without memory has in its place: a page, never the GPU's */
@@ -2065,6 +2079,7 @@ B2LMali::acpmStart()
 	    acpmRead(this, acpmDvfs.rx_rear), acpmRead(this, acpmDvfs.rx_front));
 	gpuRateKHz = gpuBaseKHz;
 	gpuBoostKHz = (uint32_t)requested;
+	PE_parse_boot_argn("b2l_gpu_ease", &gB2LEaseOn, sizeof(gB2LEaseOn));
 	if (!tmuReady && gpuBoostKHz > B2L_GPU_UNGUARDED_KHZ) {
 		gpuBoostKHz = B2L_GPU_UNGUARDED_KHZ;
 	}
@@ -2099,6 +2114,9 @@ B2LMali::gpuClock(bool busy)
 	}
 	if (weak >= 2 && most > B2L_GPU_WEAK_KHZ) {
 		most = B2L_GPU_WEAK_KHZ;
+	}
+	if (most > b2l_ease_khz[gB2LEase.step]) {
+		most = b2l_ease_khz[gB2LEase.step];     /* round 176: little to do */
 	}
 	uint32_t want = busy && heatStep < B2L_GPU_HEAT_LAST ? most : gpuBaseKHz;
 	if (want == gpuRateKHz || !b2l_ask_due(&clockAsk, nowNS())) {
@@ -3612,6 +3630,11 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	out[1] = ran;
 	boRunNS += ran;
 	gB2LGpuWorked[slot == B2L_MALI_SLOT_FRAGMENT] += ran;
+	const uint64_t over = nowNS();
+	if (b2l_ease_ran(&gB2LEase, over, ran, gpuRateKHz, __atomic_load_n(&gB2LEaseOn, __ATOMIC_RELAXED) != 0 && over >= __atomic_load_n(&gB2LTouchedUntil, __ATOMIC_RELAXED) &&
+	    !b2l_fb_display_is_off() && b2l_mfc_encoded_ms_ago() > 2000)) {
+		gpuClock(true);                 /* (with a chain on it too, as the stock driver does) */
+	}
 	if ((requirements & B2L_MALI_REQ_SIZES) != 0) {
 		b2l_mali_cost_add(&gB2LCost, slot == B2L_MALI_SLOT_FRAGMENT, (uint32_t)(requirements & B2L_MALI_REQ_SIZES) >> 7, ran);
 	}
@@ -3649,6 +3672,12 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			}
 		}
 		bzero(&gB2LCost, sizeof(gB2LCost));
+		if (gB2LEase.downs != 0) {
+			b2l_diag_record("B2L GPU EASE: %llu ms at 702 MHz, %llu at 572, %llu at 433; down %u times, up at once for a heavy picture %u\n",
+			    gB2LEase.spent[0] / 1000000, gB2LEase.spent[1] / 1000000, gB2LEase.spent[2] / 1000000, gB2LEase.downs, gB2LEase.bursts);
+			bzero(gB2LEase.spent, sizeof(gB2LEase.spent));
+			gB2LEase.downs = gB2LEase.bursts = 0;
+		}
 		if (gB2LLeftRuns != 0) {
 			b2l_diag_record("B2L GPU LEAVE: of 5000 chains %llu were geometry that left the caches to its pixels; %llu times those did not"
 			    " follow\n", gB2LLeftRuns, gB2LLeftAlone);

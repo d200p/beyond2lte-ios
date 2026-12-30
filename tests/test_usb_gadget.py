@@ -105,6 +105,9 @@ void b2l_kbd_set(int on) { library = on; }
 static int flip = 2, touch = 240, launch;
 const char *b2l_fb_flip_set(int mode);
 const char *b2l_fb_flip_set(int mode) { static const char *const n[] = { "one picture", "the newest", "a queue" }; if (mode >= 0) flip = mode; return n[flip]; }
+static int ease = 1;
+int b2l_gpu_ease_set(int on, uint32_t *khz);
+int b2l_gpu_ease_set(int on, uint32_t *khz) { if (on >= 0) ease = on; *khz = 572000; return ease; }
 unsigned b2l_touch_hz_set(int hz);
 unsigned b2l_touch_hz_set(int hz) { if (hz >= 0) touch = hz; return (unsigned)touch; }
 int b2l_launch_set(int on);
@@ -997,6 +1000,8 @@ int main(void)
 	assert(flip == 2);
 	type("flip one\r");
 	assert(flip == 0 && said("flip: one picture"));
+	type("ease\r"); assert(ease == 1 && said("for work now 572 MHz")); type("ease of\r"); assert(ease == 1 && said("ease [on | off]")); type("ease off\r"); assert(ease == 0 && said("at the top for any work"));
+	type("ease on\r"); assert(ease == 1);
 	type("flip queue\r");
 	type("touch\r"); type("touch 59\r"); type("touch 1001\r"); type("touch 12x\r"); type("touch 99999999999999999999\r");
 	assert(flip == 2 && touch == 240);

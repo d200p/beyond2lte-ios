@@ -384,9 +384,8 @@ Looked at and left as it is:
 
 - **The panel's emission supply.** Samsung lowers it by level, some 5 % of what the light costs, but together with a gamma for each
   level. This port changes only the lit part of a line. The supply alone would move the colours for some tens of mW.
-- **The GPU's and the memory's clocks by the work.** Stock has a table (the GPU at 260 MHz is content with the memory at 676). Here the
-  GPU is at 702 MHz whenever it works. Light animations could save 150 to 200 mW, but a clock too low shows as a picture late: it wants
-  measuring on the phone first.
+- **The memory's clock by the work.** Stock has a table (the GPU at 260 MHz is content with the memory at 676). Here it is at the top with
+  the display on, but for a picture that stands still. It would change while the display controller reads, which was never tried here.
 - **Processors 4, 6 and 7** almost never lose their power with the display on. Their thresholds are the stock kernel's; 30 to 50 mW.
 - **The charger.** With a cable in, the battery was never seen to take more than 560 mA: nothing in this kernel set the charger's
   limits. That was the state when this was written; what came of it is the next section.
@@ -451,3 +450,12 @@ time, with the display on, half an hour apart at least, as one of SpringBoard's 
 percent. `b2l_weak_notice=0`: no notice.
 
 None of it has been on the phone: build 164 will say.
+
+## The GPU's clock with little to do (round 176, b2l_gpu_ease.h)
+
+Until then 702 MHz for any work at all. The firmware's own table for this phone: 702 MHz 662 mV, 572 631, 433 606, 325 575. The same work
+costs 9 % less at 572 and 16 % less at 433, and so does the clock that beats while the cores wait for the next picture. It comes down for a
+film, a small thing that turns, the camera's picture; never with a finger there or in the 1.5 s after it, nor while a car's picture is
+encoded. Down a step after 0.8 s under a fifth (433 MHz) or three tenths (572) of the GPU's time, up to the top after 7 ms of work
+without a pause: a heavy picture among light ones takes 14 ms instead of 11. A change takes 0.18 ms (boots 189, 190).
+`b2l_gpu_ease=0` is the rule off, and `ease off` over the cable on a running phone. Read `B2L GPU EASE`. NOT yet seen on the phone.
