@@ -166,7 +166,8 @@ static uintptr_t plain_last(void *e, uintptr_t b, uintptr_t c, uintptr_t d, uint
 static int plain_invalidate(void *e) { check_plain(e); plain_invalidated++; return 3; }
 static void plain_finalize(void *e) { check_plain(e); plain_finalized++; }
 static int plain_copy(void *e, const void *key, const void *a, void *value) { check_plain(e); assert(key == (void *)1 && (a == (void *)2 || !a)); *(int *)value = 99; return -12782; }
-static int plain_set(void *e, const void *key, const void *value) { check_plain(e); assert(key == (void *)3 && value == (void *)4); seen |= 16; return -12780; }
+static int set_answer = -12780, sets; static const void *set_key = (void *)3;
+static int plain_set(void *e, const void *key, const void *value) { check_plain(e); assert(key == set_key && value == (void *)4); seen |= 16; sets++; return set_answer; }
 static struct b2l_car_base plain_base = { 1, 16, NULL, plain_invalidate, plain_finalize, NULL, plain_copy, plain_set, { NULL } };
 static struct b2l_car_class plain_class = { 2, { plain_start, plain_frame, plain_end, plain_other, NULL, NULL, NULL, plain_other,
  plain_other, plain_other, plain_other, plain_other, plain_other, plain_other, plain_other, plain_last, NULL, NULL, NULL, NULL } };
@@ -253,7 +254,12 @@ static void the_block(uint32_t codec) {
  assert(START(e, 1920, 640) == 0 && !block_opens);                            /* not before a picture: settings come after the start */
  for (int i = 0; i < 3; i++) assert(FRAME(e) == 0 && flags == 22 && block_pictures == i + 1 && block_opens == 1 && !(seen & 1) && !inside && !ends);
  assert(b2l_car_state.block == 1 && strstr(last, car ? "the car's picture, 1920 x 640, goes to the phone's video block: yes" : "a film, 1920 x 640, goes"));
- assert(!block_agains && ((int (*)(void *, const void *, const void *))TABLE(e)->base->set_property)(e, (void *)3, (void *)4) == -12780);
+#define SET(e) ((int (*)(void *, const void *, const void *))TABLE(e)->base->set_property)(e, set_key, (void *)4)
+ assert(!block_agains && SET(e) == -12780 && FRAME(e) == 0 && !block_agains);                 /* what was refused changed nothing */
+ { struct object *key = new_object(NUMBER), *other = new_object(NUMBER); int before = sets; set_answer = -12900; set_key = key;     /* not there: asked for once */
+  assert(SET(e) == -12900 && SET(e) == -12900 && sets == before + 1 && key->count == 2 && FRAME(e) == 0 && !block_agains);
+  set_key = other; assert(SET(e) == -12900 && SET(e) == -12900 && sets == before + 3 && other->count == 1); CFRelease(key); CFRelease(other); set_key = (void *)3; }
+ set_answer = 0; assert(SET(e) == 0); set_answer = -12780;
  assert(FRAME(e) == 0 && block_agains == 1 && FRAME(e) == 0 && block_agains == 1);          /* read again once */
  assert((int)((any_fn)TABLE(e)->encoder->slot[9])(e, 1, 2, 3, 4, 5, 6, (uintptr_t)&session) == -12900 && FRAME(e) == 0 && block_agains == 2);
  assert(((int (*)(void *, CMTime))TABLE(e)->encoder->slot[2])(e, (CMTime){ 12, 1, 1, 13 }) == 0 && !ends);

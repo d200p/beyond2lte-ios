@@ -72,6 +72,7 @@ struct front {
 	int width, height;
 	bool tried;                             /* the block was asked */
 	bool changed;                           /* atomic: a setting was given since the last picture */
+	const void *unknown;                    /* atomic, held: the first setting that the plain encoder has not (set_property) */
 	bool carplay;
 };
 
@@ -294,6 +295,10 @@ finalize(void *encoder)
 		CFRelease(f->plain);
 		f->plain = NULL;
 	}
+	if (f->unknown != NULL) {
+		CFRelease(f->unknown);
+		f->unknown = NULL;
+	}
 }
 
 static CFStringRef
@@ -310,13 +315,30 @@ copy_property(void *encoder, const void *key, const void *allocator, void *value
 	return ((int (*)(void *, const void *, const void *, void *))bare(f->base->copy_property))(f->plain, key, allocator, value);
 }
 
+/*
+ * Round 174 (boot 187): all through a trip AirPlay gives, ten times a second, a setting which iOS's encoder does not have. It was refused with
+ * an error in the log, and then every setting was read again, one of them with an error of its own: 12,827 lines in twenty minutes. What was
+ * refused changed nothing, and one that is not there (-12900, kVTPropertyNotSupportedErr) is refused here from the second time on.
+ */
 static int
 set_property(void *encoder, const void *key, const void *value)
 {
 	struct front *f = front(encoder);
+	const void *none = NULL;
+
+	if (key != NULL && key == __atomic_load_n(&f->unknown, __ATOMIC_ACQUIRE)) {
+		return -12900;
+	}
 	const int status = ((int (*)(void *, const void *, const void *))bare(f->base->set_property))(f->plain, key, value);
 
-	__atomic_store_n(&f->changed, true, __ATOMIC_RELEASE);
+	if (status == 0) {
+		__atomic_store_n(&f->changed, true, __ATOMIC_RELEASE);
+	} else if (status == -12900 && key != NULL) {
+		CFRetain(key);                  /* (its address stays its own) */
+		if (!__atomic_compare_exchange_n(&f->unknown, &none, key, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			CFRelease(key);
+		}
+	}
 	return status;
 }
 

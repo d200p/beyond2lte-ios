@@ -7,7 +7,8 @@ fault. They were grouped by who writes them and what they say, and each large gr
 
 | Lines | Who | Why | Now |
 |---|---|---|---|
-| 5,033 | the kernel (`virtual-memory`), about cameracaptured and others | iOS 27.2.1 asks `host_statistics64` with a longer structure than the published source has. The answer was right, and an error was written each time | written for apps that are not Apple's only (`patches/0113`) |
+| 23,446 | airplayd, all through CarPlay | our encoder library handed on a setting that iOS's own encoder has not, ten times a second, and then read them all again | refused here from the second time, nothing read again (`b2l-vtenc-car.c`) |
+| 5,076 | the kernel (`virtual-memory`), about cameracaptured and others | iOS 27.2.1 asks `host_statistics64` with a longer structure than the published source has. The answer was right, and an error was written each time | written for apps that are not Apple's only (`patches/0113`) |
 | 4,941 | thermalmonitord | `AppleSMC` opened for powerd alone | it takes the groups of temperatures, and keeps them (`b2l_smc.h`) |
 | 216 | wifid | which bands more the country allows (423) was refused | answered: none, the radio has no 6 GHz |
 | 180 | PerfPowerServices | four counts of the memory compressor's thread, not in the published source | counted (`vm.compressor.swapper.wakeups`) |
@@ -18,6 +19,9 @@ fault. They were grouped by who writes them and what they say, and each large gr
 
 Each asks again and gets the same truthful answer; nothing waits for them.
 
+(In the kernel's own log, at every start: `low swap: failed to create swapfile`. The first try comes a moment before the data volume is there. It
+is made again when it is needed.)
+
 - An Apple account, a push token, iCloud's keychain: findmylocated, identityservicesd, cloudd, akd, wifid's nearby sync, networkserviceproxy.
 - The Secure Enclave: ctkd, coreauthd, akd's keys, "volume does not support data protection" from SQLite.
 - An NFC chip with a secure element: nfcd, passd. A telephone line: CommCenter. The Neural Engine: mediaanalysisd, MarketplaceKit in cameracaptured.
@@ -27,5 +31,4 @@ Each asks again and gets the same truthful answer; nothing waits for them.
 
 ## Not followed to the end
 
-- airplayd, 23,446 lines during CarPlay, from two libraries whose texts were not kept with the log. CarPlay worked meanwhile.
 - symptomsd's "Wi-Fi LQM Asystole": no message about the link's quality comes from the driver.
