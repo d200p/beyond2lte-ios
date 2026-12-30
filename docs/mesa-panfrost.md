@@ -504,3 +504,16 @@ copied.
 The draws-with-no-program handling in `b2l_eagl.c` (its two fragment
 shaders and the approach) is adapted from HakiOS
 (github.com/oosexgang/hackios-xnu-kernel, `userland/src/eagl.c`), MIT.
+
+## Round 176: a program that does not draw lends its heap
+
+Each program that opens the GPU has a tiler heap with 32 MB wired behind it: ten of them on a home screen, 320 MB, and one or two draw.
+What a heap holds matters from a pass's geometry to its pixels and never after. So a heap keeps its addresses and gives its memory back when its
+program has drawn nothing for four seconds and none of its chains is left. One such piece stays ready: the next one that draws gets it by a
+change of page tables, without waiting for 32 MB of pages. Linux grows a heap at the GPU's own faults; here a chain gets into the queue only with
+the memory there, so nothing depends on a fault that has to be answered in time. The display's process is never asked.
+
+`iokit/Kernel/arm/b2l_heap_rest.h`, `heapWake()` and `heapsRest()` in `B2LMali.cpp`; `b2l_heap_rest=0`: every program keeps its own.
+Test: `tests/test_heap_rest.py`, the driver's own functions with programs that draw at random while the memory is taken back.
+To read: `B2L GPU HEAPS: N gave their memory back ... N MB of objects are left`, and how long the way back took.
+

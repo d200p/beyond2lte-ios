@@ -68,12 +68,20 @@ SRC = r'''
 #include "b2l_mali_uapi.h"
 #include "b2l_ahead.h"
 #include "b2l_first.h"
+#include "b2l_heap_rest.h"
 KERNEL
 typedef int IOReturn, boolean_t;
 #define FALSE 0
 static bool may_come = true;
 static boolean_t ml_set_interrupts_enabled(boolean_t on) { const bool was = may_come; may_come = on; return was; }
 enum { kIOReturnSuccess = 0, kIOReturnBadArgument = -1 };
+/* round 176: the programs' heaps at rest are tests/test_heap_rest.py's; here there is no thread call, so the queue asks nothing of them */
+typedef int *thread_call_t; static thread_call_t gB2LHeapCall; static bool gB2LHeapArmed; static struct b2l_heap gB2LHeaps[B2L_HEAPS];
+enum { kIOReturnNoMemory = -7 };
+#ifndef kMillisecondScale
+#define kMillisecondScale 1000000ull
+#endif
+static inline void thread_call_enter_delayed(thread_call_t, uint64_t) { assert(!"a heap's rest without a thread call"); }
 #define kMicrosecondScale 1000ull
 #define B2L_JOB_QUEUE   256
 #define B2L_CHAIN_GROUP 128u
@@ -111,7 +119,8 @@ public:
 	static void queueMain(void *owner, wait_result_t result);
 	static void chainStage(void *owner);
 	static int gpuInterrupt(void *ctx, unsigned intid);
-	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
+	bool heapWake(const void *) { assert(!"a heap woken without a thread call"); return false; }
+	IOReturn jobQueue(const void *client, uint64_t jc, uint64_t requirements, uint64_t *seq);
 	IOReturn jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out);
 	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out, int pid);
 	uint64_t drawnChain(void);
@@ -185,7 +194,7 @@ static uint64_t put(int pid, unsigned us)
 	const uint64_t n = gpu.queuedSeq + 1;
 	assert(n < MOST);
 	chain[n] = { pid, us, now, 0, 0, 0 };
-	assert(gpu.jobQueue(VA(n), 0, &seq) == kIOReturnSuccess && seq == n);
+	assert(gpu.jobQueue(&gpu, VA(n), 0, &seq) == kIOReturnSuccess && seq == n);
 	assert(gpu.queueTail - gpu.queueHead <= B2L_JOB_QUEUE);
 	still_true();
 	return seq;

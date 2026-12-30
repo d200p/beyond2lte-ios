@@ -575,6 +575,8 @@ b2l_awdl_attach(void)
 	B2LNetRegistryVirtual(B2L_AWDL_NAME, "awdl", "AirLink", address, B2L_AWDL_MTU);
 }
 
+#include "b2l_user_ethernet_if.h"
+
 /* en0, once: 0 when it is there (now or from before), -1 when it cannot be made. */
 int
 b2l_net_attach(const uint8_t address[6])

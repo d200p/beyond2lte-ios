@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 seed = (ROOT / 'xnu-overlay/bsd/kern/b2l_persona_seed.c').read_text(encoding='utf-8')
 sound = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LSound.cpp').read_text(encoding='utf-8')
 
-NAME = 'limit-v13'
+NAME = 'maps-v14'
 # what the loader says of the product (uefi/XnuLoader/DeviceTree.c), node by node
 LOADER = {
     'product': 'product-name model board-config product-description artwork-device-idiom artwork-device-subtype '
@@ -19,7 +19,7 @@ LOADER = {
                'ui-pip ui-reachability location-reminders oled-display supports-burnin-mitigation supports-lotx '
                'volume-up-button-location volume-down-button-location side-button-location',
     'camera': 'flash auto-focus',
-    'maps': 'navigation 3d-maps 3d-imagery',
+    'maps': 'navigation 3d-maps 3d-imagery adaptive-ui',
     'device-supports-gf2': '',
 }
 FACTS = {'compatible': 'D94AP iPhone17,2', 'acoustic-id': 8017, 'closed-loop': 1, 'supports-3rd-party-haptics': 1, 'power-control-features': 2}

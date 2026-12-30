@@ -260,6 +260,9 @@ python3 tests/test_idle_chips.py
 python3 tests/test_colours.py
 python3 tests/test_low_power.py
 python3 tests/test_weak_notice.py
+python3 tests/test_user_ethernet.py
+python3 tests/test_heap_rest.py
+python3 tests/test_moving.py
 python3 tests/test_smc.py
 python3 tests/test_light_colour.py
 python3 tests/test_wifi_open.py

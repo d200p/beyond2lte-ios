@@ -81,7 +81,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             ++software_properties;
             assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
         }
-        if (!strcmp(name,"navigation") || !strcmp(name,"3d-maps") || !strcmp(name,"3d-imagery")) {
+        if (!strcmp(name,"navigation") || !strcmp(name,"3d-maps") || !strcmp(name,"3d-imagery") || !strcmp(name,"adaptive-ui")) {
             ++software_properties;
             assert(depth==2 && node_name && !strcmp(node_name,"maps") && !strcmp(parent_path,"/product"));
             assert(len==4 && read32(buf+off)==1);
@@ -195,7 +195,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++sensor_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product/maps")) {
-        ++maps_nodes; assert(nprops==4 && children==0);
+        ++maps_nodes; assert(nprops==5 && children==0);
     }
     if(!strcmp(path,"/product/device-supports-gf2")) {      /* round 143: launchd does not start lskdd */
         ++no_lskdd_nodes; assert(nprops==1 && children==0);
@@ -236,7 +236,7 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
-    assert(maps_nodes==1 && software_properties==13 && sensor_nodes==2);
+    assert(maps_nodes==1 && software_properties==14 && sensor_nodes==2);
     /* Firmware staging must remain inside the owned kernel arena. */
     c.wifi_firmware_base=c.memory_base+256*1024*1024;c.wifi_firmware_size=B2L_WIFI_FIRMWARE_BYTES;
     assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);

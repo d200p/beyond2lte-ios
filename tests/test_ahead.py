@@ -41,6 +41,7 @@ SRC = r'''
 #include "b2l_mali_uapi.h"
 #include "b2l_ahead.h"
 #include "b2l_first.h"
+#include "b2l_heap_rest.h"
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -51,6 +52,13 @@ static boolean_t ml_set_interrupts_enabled(boolean_t on) { const bool was = may_
 typedef const void *event_t;
 struct IOLock { int held; };
 enum { THREAD_AWAKENED, THREAD_TIMED_OUT, THREAD_UNINT, kIOReturnSuccess = 0, kIOReturnBadArgument = -1 };
+/* round 176: the programs' heaps at rest are tests/test_heap_rest.py's; here there is no thread call, so the queue asks nothing of them */
+typedef int *thread_call_t; static thread_call_t gB2LHeapCall; static bool gB2LHeapArmed; static struct b2l_heap gB2LHeaps[B2L_HEAPS];
+enum { kIOReturnNoMemory = -7 };
+#ifndef kMillisecondScale
+#define kMillisecondScale 1000000ull
+#endif
+static inline void thread_call_enter_delayed(thread_call_t, uint64_t) { assert(!"a heap's rest without a thread call"); }
 #define THREAD_CONTINUE_NULL NULL
 #define kMicrosecondScale 1000ull
 static uint64_t now = 1000000;
@@ -109,7 +117,8 @@ public:
 	void lockRuntime();
 	bool queueHeld(const queuedJob *job, uint64_t *deadline);
 	static void queueMain(void *owner, wait_result_t result);
-	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
+	bool heapWake(const void *) { assert(!"a heap woken without a thread call"); return false; }
+	IOReturn jobQueue(const void *client, uint64_t jc, uint64_t requirements, uint64_t *seq);
 	IOReturn jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out);
 	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out, int pid);
 	void jobDrain(uint64_t upTo);
@@ -168,7 +177,7 @@ static void server_step()
 	uint64_t seq;
 	self_pid = SERVER;
 	if (server.queued < how.chains) {
-		assert(gpu.jobQueue(0x1000 + server.queued, 0, &seq) == kIOReturnSuccess);
+		assert(gpu.jobQueue(&gpu, 0x1000 + server.queued, 0, &seq) == kIOReturnSuccess);
 		server.last = seq;
 		server.queued++;
 		server.next_at = now + how.encode_us * US / how.chains;
@@ -193,7 +202,7 @@ static void other_step()
 	if (!how.others || now < other_at || gpu.queueTail - gpu.queueHead > 200) return;
 	uint64_t seq;
 	self_pid = OTHER;
-	assert(gpu.jobQueue(0x9000, 0, &seq) == kIOReturnSuccess);
+	assert(gpu.jobQueue(&gpu, 0x9000, 0, &seq) == kIOReturnSuccess);
 	other_at = now + (uint64_t)(rand() % 3000) * US;
 	self_pid = SERVER;
 }
@@ -313,8 +322,8 @@ static void waits()
 {
 	uint64_t out[3], seq;
 	begin(1);
-	for (unsigned i = 0; i < 10; i++) { self_pid = i < 6 ? SERVER : OTHER; assert(gpu.jobQueue(1, 0, &seq) == 0 && seq == i + 1); }
-	assert(gpu.jobQueue(0, 0, &seq) == kIOReturnBadArgument && gpu.jobQueue(1, 1u << 20, &seq) == kIOReturnBadArgument);
+	for (unsigned i = 0; i < 10; i++) { self_pid = i < 6 ? SERVER : OTHER; assert(gpu.jobQueue(&gpu, 1, 0, &seq) == 0 && seq == i + 1); }
+	assert(gpu.jobQueue(&gpu, 0, 0, &seq) == kIOReturnBadArgument && gpu.jobQueue(&gpu, 1, 1u << 20, &seq) == kIOReturnBadArgument);
 	assert(gpu.drawnChain() == 6);                  /* the other process's four are not the picture's */
 	/* what the client is told: who may go on without the GPU */
 	self_pid = SERVER;
@@ -341,7 +350,7 @@ static void waits()
 	assert(gpu.doneSeq == 10 && blocks == 3);
 	/* a chain that does not end: the picture is shown as it is after a second */
 	chains_end = false;
-	gpu.jobQueue(1, 0, &seq);
+	gpu.jobQueue(&gpu, 1, 0, &seq);
 	const uint64_t t0 = now;
 	assert(!gpu.chainDone(seq, B2L_AHEAD_WAIT_MS) && now - t0 == 1000000000ull);
 	/* what is over is over; another picture's end does not let this one's go */

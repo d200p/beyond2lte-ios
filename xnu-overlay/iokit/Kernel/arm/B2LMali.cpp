@@ -40,6 +40,7 @@
 #include <arm64/b2l_diag.h>
 #include "b2l_mali_core.h"
 #include "b2l_mali_irq.h"
+#include "b2l_heap_rest.h"
 #include "b2l_mali_ask.h"
 #include "b2l_mali_draw.h"
 #include "b2l_pixel_shift.h"
@@ -448,6 +449,14 @@ struct b2l_mali_bo {
 	uint16_t importNext, importPrev;        /* round 174: the imports in a row, by their handles (boImports); 0: none */
 };
 
+/* Round 176 (b2l_heap_rest.h). Beside the class, as its queue is, and under queueLock like it. */
+static struct b2l_heap gB2LHeaps[B2L_HEAPS];
+static IOBufferMemoryDescriptor *gB2LHeapSpare; /* wired, for the next one that draws */
+static IOBufferMemoryDescriptor *gB2LHeapStand; /* what an object without memory has in its place: a page, never the GPU's */
+static bool gB2LHeapArmed;                      /* heapsCall comes */
+static thread_call_t gB2LHeapCall;
+static uint64_t gB2LHeapRests, gB2LHeapWakes, gB2LHeapSpares, gB2LHeapWorstNS;
+
 /* Round 144 (b2l_mali_runner.h): somebody waits for runtimeLock, and has got it. */
 static void b2l_chain_ask(void);
 static void b2l_chain_got(void);
@@ -680,7 +689,10 @@ private:
 	static void queueMain(void *owner, wait_result_t result);
 	static void chainStage(void *owner);
 	static void chainTrial(void *owner, wait_result_t result);
-	IOReturn jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq);
+	IOReturn jobQueue(const void *client, uint64_t jc, uint64_t requirements, uint64_t *seq);
+	bool heapWake(const void *client);      /* round 176, b2l_heap_rest.h */
+	void heapsRest();
+	static void heapsCall(thread_call_param_t owner, thread_call_param_t unused);
 	void jobWait(uint64_t seq, uint64_t timeoutUS, uint64_t *out, int pid);
 	void jobDrain(uint64_t upTo);
 	IOReturn clientBegin(bool draw);
@@ -2397,6 +2409,15 @@ B2LMali::idleExpired(thread_call_param_t owner, thread_call_param_t unused __unu
 	IOLockUnlock(self->runtimeLock);
 }
 
+static void
+b2l_pages_drop(IOBufferMemoryDescriptor *memory)
+{
+	if (memory != NULL) {
+		memory->complete();
+		memory->release();
+	}
+}
+
 void
 B2LMali::runtimeEnd()
 {
@@ -2415,6 +2436,14 @@ B2LMali::runtimeEnd()
 		OSSafeReleaseNULL(buffers[i]);
 	}
 	kernelPass = kernelCode = -1;
+	if (queueLock != NULL) {
+		IOLockLock(queueLock);
+		bzero(gB2LHeaps, sizeof(gB2LHeaps));
+		IOBufferMemoryDescriptor *spare = gB2LHeapSpare;
+		gB2LHeapSpare = NULL;
+		IOLockUnlock(queueLock);
+		b2l_pages_drop(spare);
+	}
 	for (unsigned i = 0; bos != NULL && i < B2L_MALI_MAX_BOS; i++) {
 		if (bos[i].memory != NULL) {
 			bos[i].memory->complete();
@@ -2901,16 +2930,9 @@ b2l_bo_resident(uint64_t bytes, uint64_t flags)
  * creates well under the limit were refused, and an IOSurface would have
  * been too.
  */
-IOBufferMemoryDescriptor *
-B2LMali::boPagesMake(uint64_t bytes, uint64_t flags)
+static IOBufferMemoryDescriptor *
+b2l_pages_make(uint64_t resident)
 {
-	if (bytes == 0 || bytes > B2L_RT_BO_ONE) {
-		return NULL;
-	}
-	const uint64_t resident = b2l_bo_resident(bytes, flags);
-	if (boBytes + resident > B2L_RT_BO_LIMIT + B2L_RT_BO_RESERVE) {
-		return NULL;
-	}
 	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions((task_t)NULL,
 	    kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache, resident, 4096);
 	if (memory == NULL || memory->prepare() != kIOReturnSuccess) {
@@ -2926,6 +2948,40 @@ B2LMali::boPagesMake(uint64_t bytes, uint64_t flags)
 		}
 	}
 	return memory;
+}
+
+/* Round 176: the piece kept for a heap, the caller's from here on; NULL: none is. */
+static IOBufferMemoryDescriptor *
+b2l_heap_spare(IOLock *lock)
+{
+	if (lock == NULL) {
+		return NULL;
+	}
+	IOLockLock(lock);
+	IOBufferMemoryDescriptor *memory = gB2LHeapSpare;
+	gB2LHeapSpare = NULL;
+	gB2LHeapSpares += memory != NULL;
+	IOLockUnlock(lock);
+	return memory;
+}
+
+IOBufferMemoryDescriptor *
+B2LMali::boPagesMake(uint64_t bytes, uint64_t flags)
+{
+	if (bytes == 0 || bytes > B2L_RT_BO_ONE) {
+		return NULL;
+	}
+	const uint64_t resident = b2l_bo_resident(bytes, flags);
+	if (boBytes + resident > B2L_RT_BO_LIMIT + B2L_RT_BO_RESERVE) {
+		return NULL;
+	}
+	if ((flags & B2L_MALI_BO_HEAP) != 0 && resident == B2L_MALI_BO_HEAP_RESIDENT) {
+		IOBufferMemoryDescriptor *spare = b2l_heap_spare(queueLock);
+		if (spare != NULL) {
+			return spare;
+		}
+	}
+	return b2l_pages_make(resident);
 }
 
 /* *made: boPagesMake's, or NULL; taken when the object is there, the caller's otherwise. */
@@ -3006,6 +3062,11 @@ B2LMali::boCreate(void *owner, uint64_t bytes, uint64_t flags, IOBufferMemoryDes
 	}
 	*handle = index + 1;
 	*va = base;
+	if (heap && resident == B2L_MALI_BO_HEAP_RESIDENT && gB2LHeapCall != NULL) {
+		IOLockLock(queueLock);
+		(void)b2l_heap_add(gB2LHeaps, owner, index + 1, bo->pid, nowNS());
+		IOLockUnlock(queueLock);
+	}
 	return kIOReturnSuccess;
 }
 
@@ -3100,8 +3161,15 @@ B2LMali::boRefused(void *owner, uint64_t bytes, uint64_t flags, const char *why)
 void
 B2LMali::boDrop(struct b2l_mali_bo *bo)
 {
-	unmapRange(bo->va, bo->resident);
+	if (bo->resident != 0) {                /* (a heap at rest has nothing there) */
+		unmapRange(bo->va, bo->resident);
+	}
 	boRelease(b2l_bo_va_page(bo->va), bo->bytes >> 12);
+	if ((bo->flags & B2L_MALI_BO_HEAP) != 0 && queueLock != NULL) {
+		IOLockLock(queueLock);
+		b2l_heap_gone(gB2LHeaps, (uint32_t)(bo - bos) + 1);
+		IOLockUnlock(queueLock);
+	}
 	if (bo->surface == NULL) {
 		boBytes -= bo->resident;        /* imports never counted (boImport) */
 	}
@@ -4038,17 +4106,166 @@ B2LMali::firstPlace(const queuedJob *job)
 	return at;
 }
 
+/*
+ * Round 176 (b2l_heap_rest.h): the memory back behind this client's heaps, from the one that is to queue a chain and before it
+ * does. The piece kept ready makes it a matter of page tables; without one the pages are made first, with no lock held.
+ */
+bool
+B2LMali::heapWake(const void *client)
+{
+	const uint64_t begun = nowNS();
+	IOBufferMemoryDescriptor *memory = NULL;
+	bool good = true;
+
+	for (;;) {
+		if (memory == NULL && (memory = b2l_heap_spare(queueLock)) == NULL &&
+		    (memory = b2l_pages_make(B2L_MALI_BO_HEAP_RESIDENT)) == NULL) {
+			good = false;
+			break;
+		}
+		lockRuntime();
+		IOLockLock(queueLock);
+		const int which = b2l_heap_asleep(gB2LHeaps, client);
+		IOLockUnlock(queueLock);
+		if (which < 0) {                /* all of them, by this thread or another of the client's */
+			IOLockUnlock(runtimeLock);
+			break;
+		}
+		struct b2l_mali_bo *bo = &bos[gB2LHeaps[which].handle - 1];
+		if (!mapMemory(memory, bo->va, B2L_MALI_BO_HEAP_RESIDENT, false)) {
+			unmapRange(bo->va, B2L_MALI_BO_HEAP_RESIDENT);
+			IOLockUnlock(runtimeLock);
+			good = false;
+			break;
+		}
+		flushTables();
+		flushRange(bo->va, B2L_MALI_BO_HEAP_RESIDENT);
+		bo->memory->complete();
+		bo->memory->release();
+		bo->memory = memory;
+		memory = NULL;
+		bo->resident = B2L_MALI_BO_HEAP_RESIDENT;
+		boBytes += bo->resident;
+		if (boBytes > boPeak) {
+			boPeak = boBytes;
+		}
+		IOLockLock(queueLock);
+		gB2LHeaps[which].asleep = false;
+		gB2LHeaps[which].used_ns = nowNS();
+		gB2LHeapWakes++;
+		IOLockUnlock(queueLock);
+		IOLockUnlock(runtimeLock);
+	}
+	if (memory != NULL) {
+		IOLockLock(queueLock);
+		if (gB2LHeapSpare == NULL) {
+			gB2LHeapSpare = memory;
+			memory = NULL;
+		}
+		IOLockUnlock(queueLock);
+		b2l_pages_drop(memory);
+	}
+	const uint64_t took = nowNS() - begun;
+	if (took > gB2LHeapWorstNS) {
+		gB2LHeapWorstNS = took;
+	}
+	if (!good || gB2LHeapWakes <= 4 || gB2LHeapWakes % 100 == 0) {
+		b2l_diag_record("B2L GPU HEAPS: pid %d draws again: its heap's memory %s after %llu us (worst %llu); %llu given back so far, "
+		    "%llu taken again, %llu from the piece kept ready\n", proc_selfpid(), good ? "is there" : "COULD NOT BE HAD",
+		    took / 1000, gB2LHeapWorstNS / 1000, gB2LHeapRests, gB2LHeapWakes, gB2LHeapSpares);
+	}
+	return good;
+}
+
+/* The programs that have not drawn for a while. */
+void
+B2LMali::heapsRest()
+{
+	IOBufferMemoryDescriptor *drop[8];
+	unsigned dropped = 0, given = 0;
+	bool more = false;
+	int last = 0;
+
+	lockRuntime();
+	for (;;) {
+		IOLockLock(queueLock);
+		const int which = bos == NULL || dropped == 8 ? -1 : b2l_heap_due(gB2LHeaps, first.pid, doneSeq, nowNS());
+		if (which < 0) {
+			more = gB2LHeapArmed = b2l_heap_more(gB2LHeaps, first.pid);
+			IOLockUnlock(queueLock);
+			break;
+		}
+		struct b2l_mali_bo *bo = &bos[gB2LHeaps[which].handle - 1];
+		last = gB2LHeaps[which].pid;
+		gB2LHeapRests++;
+		IOLockUnlock(queueLock);
+		/* From here on a chain of its client's waits in heapWake() for runtimeLock. */
+		unmapRange(bo->va, bo->resident);
+		IOBufferMemoryDescriptor *memory = (IOBufferMemoryDescriptor *)bo->memory;
+		gB2LHeapStand->retain();
+		(void)gB2LHeapStand->prepare();
+		bo->memory = gB2LHeapStand;
+		boBytes -= bo->resident;
+		bo->resident = 0;
+		given++;
+		IOLockLock(queueLock);
+		if (gB2LHeapSpare == NULL) {
+			gB2LHeapSpare = memory;
+		} else {
+			drop[dropped++] = memory;
+		}
+		IOLockUnlock(queueLock);
+	}
+	const uint64_t held = boBytes;
+	IOLockUnlock(runtimeLock);
+	for (unsigned i = 0; i < dropped; i++) {
+		b2l_pages_drop(drop[i]);
+	}
+	if (more) {
+		uint64_t deadline;
+		clock_interval_to_deadline((uint32_t)(B2L_HEAP_REST_NS / 1000000), kMillisecondScale, &deadline);
+		thread_call_enter_delayed(gB2LHeapCall, deadline);
+	}
+	if (given != 0 && (gB2LHeapRests <= 12 || gB2LHeapRests % 100 < given)) {
+		b2l_diag_record("B2L GPU HEAPS: %u gave their memory back, the last of pid %d, which had drawn nothing for %llu s; %llu so far, "
+		    "%llu MB of objects are left\n", given, last, B2L_HEAP_REST_NS / 1000000000ull, gB2LHeapRests, held >> 20);
+	}
+}
+
+void
+B2LMali::heapsCall(thread_call_param_t owner, thread_call_param_t unused __unused)
+{
+	((B2LMali *)owner)->heapsRest();
+}
+
 IOReturn
-B2LMali::jobQueue(uint64_t jc, uint64_t requirements, uint64_t *seq)
+B2LMali::jobQueue(const void *client, uint64_t jc, uint64_t requirements, uint64_t *seq)
 {
 	if (jc == 0 || (requirements & ~(uint64_t)B2L_MALI_REQ_KNOWN)) {
 		return kIOReturnBadArgument;
 	}
 	__asm__ volatile("dsb sy" ::: "memory");        /* the client's write-combined stores, from its own CPU */
 	IOLockLock(queueLock);
-	while (queueTail - queueHead >= B2L_JOB_QUEUE) {
-		queueFullWaits++;
-		IOLockSleep(queueLock, &queueHead, THREAD_UNINT);
+	for (;;) {
+		while (queueTail - queueHead >= B2L_JOB_QUEUE) {
+			queueFullWaits++;
+			IOLockSleep(queueLock, &queueHead, THREAD_UNINT);
+		}
+		/* round 176: from here to its place in the ring the lock is not let go, so its heap cannot be taken either */
+		if (gB2LHeapCall == NULL || b2l_heap_use(gB2LHeaps, client, queuedSeq + 1, nowNS())) {
+			break;
+		}
+		IOLockUnlock(queueLock);
+		if (!heapWake(client)) {
+			return kIOReturnNoMemory;
+		}
+		IOLockLock(queueLock);
+	}
+	if (gB2LHeapCall != NULL && !gB2LHeapArmed && b2l_heap_more(gB2LHeaps, first.pid)) {
+		uint64_t deadline;
+		gB2LHeapArmed = true;
+		clock_interval_to_deadline((uint32_t)(B2L_HEAP_REST_NS / 1000000), kMillisecondScale, &deadline);
+		thread_call_enter_delayed(gB2LHeapCall, deadline);
 	}
 	queuedJob job;
 	job.jc = jc;
@@ -4893,7 +5110,7 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		if (!owner->asyncJobs || !opened || clientType != B2L_MALI_CLIENT_BO) {
 			return kIOReturnNotReady;
 		}
-		return owner->jobQueue(args->scalarInput[0], args->scalarInput[1], &args->scalarOutput[0]);
+		return owner->jobQueue(this, args->scalarInput[0], args->scalarInput[1], &args->scalarOutput[0]);
 	}
 	if (selector == kB2LMaliBoFree) {
 		owner->jobDrain(args->scalarInputCount == 2 ? args->scalarInput[1] : UINT64_MAX);
@@ -5059,6 +5276,14 @@ B2LMali::start(IOService *provider)
 			release();
 		}
 	}
+	int heaps = 1;
+	PE_parse_boot_argn("b2l_heap_rest", &heaps, sizeof(heaps));
+	if (asyncJobs && heaps != 0) {
+		gB2LHeapStand = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, PAGE_SIZE, PAGE_SIZE);
+		gB2LHeapCall = gB2LHeapStand != NULL ? thread_call_allocate(&B2LMali::heapsCall, (thread_call_param_t)this) : NULL;
+	}
+	b2l_diag_record("B2L GPU HEAPS: a program that does not draw %s\n", gB2LHeapCall != NULL ?
+	    "lends its heap's memory to those that do" : "keeps its heap's memory (b2l_heap_rest=0)");
 	gB2LChainLock = IOSimpleLockAlloc();
 	if (asyncJobs && gB2LChainLock != NULL) {
 		retain();

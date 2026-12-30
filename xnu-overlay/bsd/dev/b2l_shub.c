@@ -61,6 +61,7 @@
 #include <arm64/b2l_diag.h>
 #include "mfc/b2l_mfc_mark.h"
 #include "ssp/b2l_shub_model.h"
+#include "ssp/b2l_moving.h"
 #include "ssp/b2l_steps.h"
 #include "ssp/b2l_shub_slot.h"
 #include "ssp/b2l_hub_supply.h"
@@ -931,6 +932,7 @@ static struct b2l_twist twist;
 static struct b2l_lux lux;
 static uint64_t accel_at_ms;
 static uint32_t samples[B2L_SENSORS];
+static struct b2l_moving moving;                /* round 176: that one walks or runs, told beside the steps */
 static struct b2l_steps walk;                   /* counted since the phone started, through every start of the hub */
 static uint64_t taken_ns[B2L_SENSORS];           /* the time given to each sensor's last sample */
 
@@ -1072,6 +1074,21 @@ proximity_off(void)
 	prox.have = false;
 }
 
+static void
+moving_tell(uint64_t now)
+{
+	uint8_t message[B2L_MOVING_BYTES];
+	static uint32_t said, last = B2L_MOVING_UNKNOWN;
+
+	b2l_moving_message(&moving, now, message);
+	b2l_hid_steps(mach_absolute_time(), message, sizeof(message));
+	if (moving.kind != last && said < 8) {
+		said++;
+		say("whoever carries the phone %s\n", moving.kind == B2L_MOVING_WALKS ? "walks" : moving.kind == B2L_MOVING_RUNS ? "runs" : "takes no more steps");
+	}
+	last = moving.kind;
+}
+
 /* the steps counted since the last message, to locationd; every 2.56 s while one walks */
 static void
 steps_tell(uint64_t now)
@@ -1079,8 +1096,17 @@ steps_tell(uint64_t now)
 	uint8_t message[B2L_STEPS_BYTES];
 
 	if (b2l_steps_due(&walk, now)) {
+		const uint32_t steps = walk.waiting;
+		const uint64_t took = walk.waiting_ms;
+
 		b2l_steps_message(&walk, message);
+		/* what one does first: whoever hears of the steps then knows already what they are of */
+		if (b2l_moving_steps(&moving, steps, took, now)) {
+			moving_tell(now);
+		}
 		b2l_hid_steps(mach_absolute_time(), message, sizeof(message));
+	} else if (b2l_moving_ended(&moving, now)) {
+		moving_tell(now);
 	}
 }
 

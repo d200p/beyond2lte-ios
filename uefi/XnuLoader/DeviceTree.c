@@ -283,7 +283,9 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * /product/maps: navigation, turn by turn directions; 3d-maps, the map
      * tilted with two fingers; 3d-imagery, Flyover. Position comes from the
      * Wi-Fi networks around (docs/location.md), so directions follow the phone
-     * only as well as that does.
+     * only as well as that does. adaptive-ui (round 176), as the iPhone this
+     * says to be has it: without it MapKit overrides the blur of every panel
+     * over a map, in CarPlay too ([MKSystemController overrideBlurStyle]).
      * ui-pip, a video in a small window over the rest; ui-reachability, the
      * screen pulled down for one hand; location-reminders, a reminder at a
      * place.
@@ -295,6 +297,7 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
         prop(&w, &maps, "navigation", &one, sizeof(one));
         prop(&w, &maps, "3d-maps", &one, sizeof(one));
         prop(&w, &maps, "3d-imagery", &one, sizeof(one));
+        prop(&w, &maps, "adaptive-ui", &one, sizeof(one));
         end(&w, &maps);
     }
     end(&w, &product);

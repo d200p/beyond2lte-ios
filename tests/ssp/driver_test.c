@@ -587,9 +587,16 @@ static void b2l_hid_sensor(int s, uint64_t t, const int32_t v[3])
 	ev[s].n++; memcpy(ev[s].v, v, 12); ev[s].gap = t - ev[s].at; ev[s].at = t;
 }
 static unsigned told_steps, step_messages; static uint64_t steps_at;
+static uint32_t moving_kind = 99; static unsigned moving_messages; static uint64_t moving_at;
 static void b2l_hid_steps(uint64_t t, const uint8_t *m, uint32_t n)
 {
 	uint32_t total;
+	if (n == 105) {                                         /* round 176: what one does, before the steps it is of */
+		CHECK((published & 0x40) && m[0] == 3 && t <= now && t > moving_at && t > steps_at, "a message of %u bytes, %u", n, m[0]);
+		memcpy(&moving_kind, m + 4, 4); moving_messages++; moving_at = t;
+		return;
+	}
+	CHECK(moving_messages != 0 || told_steps + m[36] < 8, "%u steps told and nothing of what they are", told_steps + m[36]);
 	CHECK((published & 0x40) && n == 64 && m[0] == 4 && t <= now && t > steps_at, "a message of %u bytes, %u", n, m[0]);
 	memcpy(&total, m + 4, 4);
 	CHECK(total == told_steps + m[36] && total <= walked && m[36] >= 4 && m[36] <= 6, "%u steps, %u of them new, after %u; %u walked", total, m[36], told_steps, walked);
@@ -779,6 +786,7 @@ static void steps(void)
 		walking = false;
 		light_then = ev[4].v[0]; light_from = now;      /* as CoreBrightness: it asks when the display is on, and waits 250 ms */
 		CHECK(SCENE("no-mag") ? !walked && !step_messages : walked >= 49 && step_messages >= 9 && step_messages <= 12 && told_steps + 6 >= walked, "in the dark %u steps walked, %u told in %u messages", walked, told_steps, step_messages);
+		CHECK(SCENE("no-mag") ? !moving_messages : moving_kind == 0x10 && moving_messages >= 2 && moving_messages <= 4, "in the dark a walk told as %u, %u times", moving_kind, moving_messages);
 		b2l_shub_screen(1);
 		b2l_shub_interval(B2L_SENSOR_LIGHT, 99000);
 		light_n = ev[4].n;
@@ -796,6 +804,7 @@ static void steps(void)
 		CHECK(told_steps == walked, "the last steps are not told: %u of %u", told_steps, walked);
 		AFTER(320000);
 	case 17:                                                /* a call: the lamp, the ear, the screen dark by it, and back */
+		CHECK(SCENE("no-mag") ? !moving_messages : moving_kind == 0 && moving_messages >= 3 && moving_messages <= 6, "after the walk %u, %u messages", moving_kind, moving_messages);
 		CHECK(!PERIOD(SSP_PROXIMITY) && ev[5].n == 0, "the lamp before a call");
 		if (SCENE("swap")) CHECK(!locationd_ends && !ntold && !b2l_shub_tells_locationd(), "locationd told against the argument");
 		else CHECK(locationd_ends == 1 && locationd_with && locationd_at >= 265000000000ull && locationd_at < 272000000000ull && strcmp(told_history, "SD") == 0,

@@ -140,6 +140,8 @@ setNumber(IOService * service, const char * key, unsigned long long value)
 	}
 }
 
+#include "B2LUserEthernet.h"
+
 static IOService * gB2LNetController;   /* en0's, for the ones that come after it. Never taken away. */
 
 /* Once, when en0 exists. The address goes into the registry only, never the log. */
@@ -205,6 +207,7 @@ B2LNetRegistryStart(const char * name, const uint8_t * address, int wireless)
 		    "an Ethernet controller and interface");
 	}
 	gB2LNetController = controller;         /* (kept) */
+	userEthernetStart(platform);
 }
 
 /*

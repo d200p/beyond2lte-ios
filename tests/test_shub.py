@@ -93,6 +93,8 @@ MUTANTS = [
     ("its mark never closed", "whole", "\ttold_at = now;\n", ""),
     ("a third try with locationd", "told-twice", "b2l_shub_mark_next(mark_read(B2L_MOTION_MARK_PATH))", "'S'"),
     ("the steps not told", "whole", "\t\tsteps_tell(now_ms());\n", ""),
+    ("a walk not told", "whole", "\t\tif (b2l_moving_steps(&moving, steps, took, now)) {\n", "\t\tif (false) {\n"),
+    ("the end of a walk not told", "whole", "b2l_moving_ended(&moving, now)", "false"),
     ("iOS not told that steps are counted", "whole", "(int)(sensors | counted |", "(int)(sensors |"),
     ("a prototype's board", "whole", "#define AP_REVISION             26", "#define AP_REVISION             1"),
     ("the light's numbers not sent", "whole", "\tif (!same) {\n\t\tuint8_t out[28];", "\tif (false) {\n\t\tuint8_t out[28];"),
