@@ -104,6 +104,7 @@ python3 tests/test_awdl.py
 python3 tests/test_necp_platform.py
 python3 tests/test_necp_signing.py
 python3 tests/test_ios27_answers.py
+python3 tests/test_patch_names.py
 python3 tests/test_sha1_provider.py
 python3 tests/test_panic_log.py
 python3 tests/test_aks_core.py

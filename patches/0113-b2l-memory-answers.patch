@@ -8,7 +8,7 @@ S10 port, round 174: what iOS 27.2.1 asks the kernel's memory for and did not fi
  SYSCTL_NODE(_vm_compressor, OID_AUTO, swapper, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "VM Compressor Swapper");
 +/* S10 port, round 174 (osfmk/vm/vm_compressor.c) */
 +extern uint32_t b2l_swapper_wakeups, b2l_swapper_wakeups_minor, b2l_swapper_wakeups_age, b2l_swapper_wakeups_scavenger;
-+SYSCTL_NODE(_vm_compressor_swapper, OID_AUTO, wakeups, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "");
++SYSCTL_DECL(_vm_compressor_swapper_wakeups);   /* made in bsd/kern/kern_sysctl.c (patch 0091) */
 +SYSCTL_UINT(_vm_compressor_swapper_wakeups, OID_AUTO, total, CTLFLAG_RD | CTLFLAG_LOCKED, &b2l_swapper_wakeups, 0, "");
 +SYSCTL_UINT(_vm_compressor_swapper_wakeups, OID_AUTO, minor_compactions, CTLFLAG_RD | CTLFLAG_LOCKED, &b2l_swapper_wakeups_minor, 0, "");
 +SYSCTL_UINT(_vm_compressor_swapper_wakeups, OID_AUTO, target_age, CTLFLAG_RD | CTLFLAG_LOCKED, &b2l_swapper_wakeups_age, 0, "");
