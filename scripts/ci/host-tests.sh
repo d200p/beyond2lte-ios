@@ -263,6 +263,7 @@ python3 tests/test_weak_notice.py
 python3 tests/test_user_ethernet.py
 python3 tests/test_heap_rest.py
 python3 tests/test_moving.py
+python3 tests/test_mali_cost.py
 python3 tests/test_smc.py
 python3 tests/test_light_colour.py
 python3 tests/test_wifi_open.py

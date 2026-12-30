@@ -29,6 +29,8 @@ struct panfrost_batch {
    struct panfrost_context *ctx;
    struct { struct { struct pan_job_jc vtc_jc; uint64_t frag; } jobs; } jm;
    uint64_t tiler_desc;
+   unsigned minx, miny;
+   unsigned maxx, maxy;
    /* The batch contains a time query. */
    bool has_time_query;
 };
@@ -161,7 +163,8 @@ enum { PLAIN, CLEARS, VERTEX_READS, VERTEX_IMAGE, PIXELS_WRITE, COMPUTES, FEEDS_
 static void
 pass(int kind)
 {
-	struct panfrost_batch batch = { .ctx = &context, .jm.jobs.frag = 2 };
+	struct panfrost_batch batch = { .ctx = &context, .jm.jobs.frag = 2, .minx = 60, .miny = 100, .maxx = 124, .maxy = 163 };
+	if (kind == COMPUTES) { batch.minx = batch.miny = ~0u; batch.maxx = batch.maxy = 0; }
 	memset(&vertex, 0, sizeof(vertex)); memset(&fragment, 0, sizeof(fragment));
 	context.image_mask[PIPE_SHADER_VERTEX] = kind == VERTEX_IMAGE;
 	vertex.info.texture_count = kind == VERTEX_READS;
@@ -190,12 +193,14 @@ main(void)
 	for (unsigned i = 0; i < count; i++) { assert(chains[i].marks == 0); }
 	drm.beside = true;
 	assert(passes(plain, 9) == 8);
+	for (unsigned i = 0; i < count; i++) { assert((chains[i].marks & B2L_MALI_REQ_SIZES) == B2L_MALI_REQ_SIZE(11)); }        /* 64 x 63: 4032 pixels */
 	assert(last.size == 8u << 20 && last.bottom == last.base && last.top == last.base + last.size);
 	assert(last.top <= 0x40000000 + (uint64_t)B2L_MALI_BO_HEAP_RESIDENT);  /* where there is memory */
 	for (int kind = CLEARS; kind <= FEEDS_BACK; kind++) {
 		const int three[] = { PLAIN, kind, PLAIN };
 		/* a pass with no geometry stops nobody; one whose geometry reads waits itself; one whose pixels write has the next one wait */
 		assert(passes(three, 3) == 1);
+		if (kind == COMPUTES) { assert((chains[2].marks & B2L_MALI_REQ_SIZES) == 0); }          /* nothing drawn yet: nothing said */
 		const int its = kind == PIXELS_WRITE ? 1 : 0;
 		if (kind != CLEARS) { assert(b2l_mali_chain_pair(&chains[1], &chains[2]) == its && b2l_mali_chain_pair(&chains[3], &chains[4]) == !its); }
 	}
@@ -228,7 +233,7 @@ assert run(job_h, jm_c, main) == 0
 broken = 0
 for old, new in (("vs->info.texture_count ||", "false ||"), ("ctx->image_mask[PIPE_SHADER_VERTEX]", "0"), ("batch->b2l_writes ? 8 : 0", "0"),
                  ("   batch->b2l_reads = true;\n", ""), ("batch->b2l_reads |=", "batch->b2l_reads ="), ("? 0 : 7;", "? 0 : 0;"),
-                 ("return marks << 8;", "return marks << 7;")):
+                 ("return marks << 8;", "return marks << 7;"), ("63 - __builtin_clzll", "62 - __builtin_clzll")):
     assert old in jm_c, old
     assert run(job_h, jm_c.replace(old, new), main) != 0, old
     broken += 1

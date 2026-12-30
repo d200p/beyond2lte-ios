@@ -41,6 +41,7 @@
 #include "b2l_mali_core.h"
 #include "b2l_mali_irq.h"
 #include "b2l_heap_rest.h"
+#include "b2l_mali_cost.h"
 #include "b2l_mali_ask.h"
 #include "b2l_mali_draw.h"
 #include "b2l_pixel_shift.h"
@@ -450,6 +451,7 @@ struct b2l_mali_bo {
 };
 
 /* Round 176 (b2l_heap_rest.h). Beside the class, as its queue is, and under queueLock like it. */
+static struct b2l_mali_cost gB2LCost;           /* round 176, a diagnosis: under runtimeLock */
 static struct b2l_heap gB2LHeaps[B2L_HEAPS];
 static IOBufferMemoryDescriptor *gB2LHeapSpare; /* wired, for the next one that draws */
 static IOBufferMemoryDescriptor *gB2LHeapStand; /* what an object without memory has in its place: a page, never the GPU's */
@@ -3610,6 +3612,9 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	out[1] = ran;
 	boRunNS += ran;
 	gB2LGpuWorked[slot == B2L_MALI_SLOT_FRAGMENT] += ran;
+	if ((requirements & B2L_MALI_REQ_SIZES) != 0) {
+		b2l_mali_cost_add(&gB2LCost, slot == B2L_MALI_SLOT_FRAGMENT, (uint32_t)(requirements & B2L_MALI_REQ_SIZES) >> 7, ran);
+	}
 	boJobs++;
 	if (boJobs % B2L_JOBS_TOLD == 0) {
 		b2l_diag_record("B2L GPU BO: %llu jobs: last 5000 ran %llu ms, surface cleaning %llu ms before + %llu ms after"
@@ -3636,6 +3641,14 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			gB2LBesideEver += gB2LBesideRuns;
 			gB2LBesideRuns = gB2LBesideNS = 0;
 		}
+		for (int pixels = 0; pixels < 2; pixels++) {
+			char text[200];
+			b2l_mali_cost_tell(&gB2LCost, pixels, text, sizeof(text));
+			if (text[0] != 0) {
+				b2l_diag_record("B2L GPU COST: %s:%s\n", pixels ? "pixels" : "geometry", text);
+			}
+		}
+		bzero(&gB2LCost, sizeof(gB2LCost));
 		if (gB2LLeftRuns != 0) {
 			b2l_diag_record("B2L GPU LEAVE: of 5000 chains %llu were geometry that left the caches to its pixels; %llu times those did not"
 			    " follow\n", gB2LLeftRuns, gB2LLeftAlone);

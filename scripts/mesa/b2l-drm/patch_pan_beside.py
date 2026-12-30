@@ -15,7 +15,7 @@ Two things here, both only in the process b2l_drm_beside() says (backboardd, who
 - marks beside the requirements of each chain, which b2l_drm.c hands to the kernel (B2L_MALI_REQ_MARKS, b2l_mali_uapi.h; here
   they are 8 bits up): the part of the heap; for geometry, that it reads nothing the GPU has drawn or computed: no texture and no
   image in a vertex shader, no compute job in the batch; for pixels, that a shader of theirs writes buffers, which the next
-  pass's geometry might read.
+  pass's geometry might read; and, round 176, how many pixels the drawn part has, a diagnosis (b2l_mali_cost.h).
 
 What is run beside what is the kernel's to say (b2l_mali_chain.h). Nothing here changes what is compiled, so the disk cache's
 name stays (build-panfrost-ios.sh).
@@ -49,6 +49,13 @@ JM = (
      '      marks |= batch->b2l_writes ? 8 : 0;\n'
      '   else if (batch->b2l_part && !batch->b2l_reads)\n'
      '      marks |= 4;\n'
+     '   /* round 176, a diagnosis: the drawn part, as a power of two */\n'
+     '   const uint64_t b2l_drawn =\n'
+     '      batch->maxx > batch->minx && batch->maxy > batch->miny\n'
+     '         ? (uint64_t)(batch->maxx - batch->minx) *\n'
+     '              (batch->maxy - batch->miny)\n'
+     '         : 1;\n'
+     '   marks |= (uint32_t)(63 - __builtin_clzll(b2l_drawn)) << 7;\n'
      '   return marks << 8;\n'
      '}\n'
      '\n'
