@@ -126,9 +126,17 @@ The car's position works since build 162 (boot 187): one a second for the whole 
 **The phone's own receiver did not come back** (round 174). The list was right, and the restarted locationd then wrote
 `Constructing CLGnssUnknownDevice`: which kind of receiver there is hangs on the hardware type, and 0x20, the type the motion library writes for
 the sensors, is of a device without one. The first locationd works its type out from the model and has gpsd, so for four minutes all was well.
-locationd is told 0x23 now ([sensors](sensors-bringup.md)): accelerometer, gyroscope, compass and barometer as HID services too, with a satellite receiver
-beside the modem. All the 66 places where it reads the type were run for every type: between the two change the receiver, an offset for radio
-beacons, and whether the compass wants to hear of a keyboard. The apps keep 0x20.
+Round 174 told locationd 0x23 ([sensors](sensors-bringup.md)): the same sensors as HID services, with a satellite receiver beside the modem.
+
+**And with 0x23 it ended itself every four minutes** (boot 189, 15 times in an hour, "Heartbeat underflow; going to crash now"). The thread that makes the
+satellites' provider stood still from its start: its last words are `Constructing CLIceController`, and then libARI's "Creating XPC client" and "Registering
+AriHost actors". Which controller of a modem is made hangs on the type too; that one waits in its constructor for the radio's own service of CommCenter,
+which never answers on this phone. The model's own type makes another ("Eureka"), which does not wait: so again all was well for the first four minutes.
+
+0x9c since round 175: the receiver, and no modem at all. This time not only the 66 places that read the type were run for every type, but whatever hangs
+on their answers was followed through its callers. Against 0x20, under which locationd lived for hours: six questions change to what the model's own type answers,
+the assistance position is not fed, two flags to gpsd and one more notice of the telephone's. It does not know by itself whether there is a compass and
+looks for a service of that name, so that answer is written down as well. The apps keep 0x20.
 
 What is still not known is whether the receiver finds a position in the open: no log has one yet.
 

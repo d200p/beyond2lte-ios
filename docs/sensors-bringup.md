@@ -115,8 +115,9 @@ right for one of them:
   served the same request in the same boots and lived.
 
   Round 174: its satellite receiver hangs on the same number. For 0x20 locationd writes
-  `CLGnssUnknownDevice` and never opens ours; the number is 0x23 for it, which has the same
-  sensors and an outside receiver ([location](location.md)). The programs keep 0x20.
+  `CLGnssUnknownDevice` and never opens ours. The number is 0x9c for it since round 175 (0x23 in
+  round 174, which has a modem and hangs on it): the same sensors, a receiver and no modem
+  ([location](location.md)). The programs keep 0x20.
 
 The library in the apps writes the word and the number where the frameworks keep
 them, before they first ask. It writes only in the images it was made for, by

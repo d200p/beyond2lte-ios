@@ -49,7 +49,7 @@ static uint64_t token(int i) { uint64_t v; memcpy(&v, memory + (loc->answer[i].t
 static uint32_t value(int i) { uint32_t v; memcpy(&v, memory + (loc->answer[i].at - loc->base), 4); return v; }
 static void put(uint64_t at, uint64_t v, int n) { memcpy(memory + (at - loc->base), &v, (size_t)n); }
 static void plain(void) { how.data = 0x1024c4000; how.bytes = 0x110000; how.prot = 3; how.flags = 0; how.with_uuid = 1; how.size0 = 0; motion_told = motion_refused = 0; }
-static int untouched(void) { for (int i = 0; i < 3; i++) if (token(i) || value(i)) return 0; return 1; }
+static int untouched(void) { for (int i = 0; i < 4; i++) if (token(i) || value(i)) return 0; return 1; }
 static unsigned heard, heard_with;
 static void hears(void) { heard++; heard_with = motion_told | motion_refused << 8; }
 int main(void)
@@ -59,7 +59,7 @@ int main(void)
 		const struct motion_image *m = &motion_images[i];
 		if (!strcmp(m->name, "locationd")) loc = m;
 		/* in every image: the word of abilities, 8 bytes, and after it the type */
-		assert(m->answers >= 2 && m->answers <= 3 && m->answer[m->answers - 1].value == (!strcmp(m->name, "locationd") ? 0x23 : 0x20) && m->answer[m->answers - 1].bytes == 4 && (m->base & 0xfff) == 0);
+		assert(m->answers >= 2 && m->answers <= 4 && m->answer[m->answers - 1].value == (!strcmp(m->name, "locationd") ? 0x9c : 0x20) && m->answer[m->answers - 1].bytes == 4 && (m->base & 0xfff) == 0);
 		assert(B2L_MOTION_ABILITIES == 0 && B2L_MOTION_OBJECT == 1u << 1 && m->answer[m->answers - 2].bytes == 8);
 		/* the apps are promised steps, when they are counted, and nothing else; locationd's object must be there: with 0 it fell four times in boot 151 and in 152 */
 		assert(m->answer[m->answers - 2].value == (!strcmp(m->name, "locationd") ? B2L_MOTION_OBJECT : !strcmp(m->name, "CoreMotion") ? B2L_MOTION_COUNTS : B2L_MOTION_ABILITIES));
@@ -70,19 +70,21 @@ int main(void)
 			for (unsigned j = 0; j < m->answers; j++) assert(a->at + a->bytes <= m->answer[j].token || a->at >= m->answer[j].token + 8);
 		}
 	}
-	assert(loc && loc->answers == 3 && loc->answer[0].value == B2L_MOTION_PROVIDERS && loc->answer[0].bytes == 4);  /* the providers first */
+	assert(loc && loc->answers == 4 && loc->answer[0].value == B2L_MOTION_PROVIDERS && loc->answer[0].bytes == 4);  /* the providers first */
+	/* the type without a modem looks for the compass by itself: told, and nothing but its own byte's word is written (boot 189) */
+	assert(loc->answer[1].value == B2L_MOTION_COMPASS && loc->answer[1].token == 0x1025c10c0 && loc->answer[1].at == 0x1025c10c8);
 	memory = calloc(1, BYTES);
 	assert(memory && ((uintptr_t)memory & 7) == 0);
 	const intptr_t slide = (intptr_t)((uintptr_t)memory - loc->base);
 	#define LOADED() motion_image_loaded((const struct mach_header *)image(loc), slide)
 
-	#define TOLD() (token(0) == ~0ull && token(1) == ~0ull && token(2) == ~0ull && value(1) == 2 && value(2) == 0x23)
+	#define TOLD() (token(0) == ~0ull && token(1) == ~0ull && token(2) == ~0ull && token(3) == ~0ull && value(1) == 1 && value(2) == 2 && value(3) == 0x9c)
 	plain(); LOADED();
 	assert(TOLD() && value(0) == 0 && motion_told == 4 && motion_refused == 0);
 	{       /* nothing else of the image is written */
 		uint64_t others = 0;
 		for (uint64_t at = 0x25c0000; at < 0x25c2000; at++) others += memory[at];
-		assert(others == 24 * 255 + 2 + 0x23);
+		assert(others == 32 * 255 + 1 + 2 + 0x9c);
 	}
 	/* whoever hears of it: when an image of ours comes, not at every other one, and with the answer already noted */
 	motion_heard = hears;
@@ -98,10 +100,10 @@ int main(void)
 	/* the steps, by the word that says so: in a copy of the table's line, for CoreMotion lies too far for this memory */
 	{
 		struct motion_image copy = *loc;
-		copy.answer[1].value = B2L_MOTION_COUNTS;
-		plain(); assert(motion_image_tell(&copy, image(loc), slide) == 1 && token(1) == ~0ull && value(1) == 0 && value(2) == 0x23);
-		plain(); motion_counts = B2L_MOTION_STEPS_BIT; assert(motion_image_tell(&copy, image(loc), slide) == 1 && value(1) == 0x20000000u && value(0) == 0);
-		plain(); assert(motion_image_tell(loc, image(loc), slide) == 1 && value(1) == 2);
+		copy.answer[2].value = B2L_MOTION_COUNTS;
+		plain(); assert(motion_image_tell(&copy, image(loc), slide) == 1 && token(2) == ~0ull && value(2) == 0 && value(3) == 0x9c);
+		plain(); motion_counts = B2L_MOTION_STEPS_BIT; assert(motion_image_tell(&copy, image(loc), slide) == 1 && value(2) == 0x20000000u && value(0) == 0);
+		plain(); assert(motion_image_tell(loc, image(loc), slide) == 1 && value(2) == 2);
 		motion_counts = 0;
 	}
 	plain(); LOADED();

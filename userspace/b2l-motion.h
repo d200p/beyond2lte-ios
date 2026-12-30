@@ -58,12 +58,17 @@
 
 #define B2L_MOTION_TYPE 0x20u           /* its set of sensors: HID accelerometer, gyroscope, compass, barometer */
 /*
- * locationd's own, since round 174: the same four sensors and the same way of telling how the phone is held, and a satellite receiver
- * beside the modem ("discrete"), which is what this phone has. With 0x20, a set of parts without one, it made a
- * CLGnssUnknownDevice and never opened gpsd again (boot 187). Every question it asks of the type was run for 0 to 0x13f: from
- * 0x20 to 0x23 change the receiver, a radio offset for beacons, and the compass's wish to hear of a keyboard.
+ * locationd's own: the same four sensors and the same way of telling how the phone is held, and a satellite receiver. With 0x20, a
+ * set of parts without one, it made a CLGnssUnknownDevice and never opened gpsd again (boot 187).
+ * It was 0x23 in round 174, and locationd ended itself every four minutes ("Heartbeat underflow", boot 189): that type has a modem of
+ * the kind whose controller waits in its constructor for the radio's own service, which never answers here, and the whole thread of the
+ * satellites stood still in it. 0x9c has the receiver and no modem at all. Every question locationd asks of the type was run for
+ * 0 to 0x13f, and what hangs on each answer followed: where 0x9c says something else than 0x20 it says what the model's own type
+ * says, but for two flags sent to gpsd and one more notice asked of the telephone. Whether there is a compass it does not know by
+ * itself and looks for a service of that name: the answer is given too.
  */
-#define B2L_MOTION_TYPE_GNSS 0x23u
+#define B2L_MOTION_TYPE_GNSS 0x9cu
+#define B2L_MOTION_COMPASS 1u           /* there is a compass */
 #define B2L_MOTION_ABILITIES 0u         /* the word of abilities: none of the motion coprocessor's */
 #define B2L_MOTION_COUNTS 0xfffffffeu   /* in the table: motion_counts, below */
 #define B2L_MOTION_STEPS_BIT 0x20000000u /* the ability to count steps */
@@ -88,7 +93,7 @@ struct motion_image {
 	uint64_t base;                  /* unslid address of the header */
 	uint8_t uuid[16];
 	unsigned answers;
-	struct motion_answer answer[3]; /* in the order they are written */
+	struct motion_answer answer[4]; /* in the order they are written */
 };
 
 static const struct motion_image motion_images[] = {
@@ -97,8 +102,8 @@ static const struct motion_image motion_images[] = {
 	{ "CoreLocation", 0x1a7b82000, { 0xb3, 0xfb, 0x74, 0x82, 0x6f, 0xa8, 0x3c, 0x0b, 0x9a, 0x02, 0x59, 0x1b, 0xaa, 0xdb, 0x87, 0xaa },
 	    2, { { 0x1edf2a090, 0x1edf2a098, 8, B2L_MOTION_ABILITIES }, { 0x1edf2a018, 0x1edf2a000, 4, B2L_MOTION_TYPE } } },
 	{ "locationd", 0x100000000, { 0x41, 0xb9, 0x46, 0xf0, 0xa9, 0x84, 0x3d, 0x21, 0xbc, 0x0e, 0xc9, 0x43, 0xa4, 0x04, 0x6f, 0xf7 },
-	    3, { { 0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_PROVIDERS }, { 0x1025c10d0, 0x1025c10d8, 8, B2L_MOTION_OBJECT },
-	    { 0x1025c1118, 0x1025c1110, 4, B2L_MOTION_TYPE_GNSS } } },
+	    4, { { 0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_PROVIDERS }, { 0x1025c10c0, 0x1025c10c8, 4, B2L_MOTION_COMPASS },
+	    { 0x1025c10d0, 0x1025c10d8, 8, B2L_MOTION_OBJECT }, { 0x1025c1118, 0x1025c1110, 4, B2L_MOTION_TYPE_GNSS } } },
 };
 #define MOTION_IMAGES (sizeof(motion_images) / sizeof(motion_images[0]))
 
