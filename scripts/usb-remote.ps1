@@ -6,7 +6,7 @@ The phone from the PC, while iOS runs (docs/usb-bringup.md, "The phone from the 
   pwsh scripts/usb-remote.ps1 -Key KEYFILE -Out DIR 'press power' 'wait 800' 'swipe 589 2500 589 900' 'wait 1000' screen
   pwsh scripts/usb-remote.ps1 -Key KEYFILE -Out DIR -Log log.txt 'tap 300 700' 'wait 1500' 'screen 1'
 
-  tap X Y [MS]    swipe X Y X Y [MS [HOLD]]    press power|louder|quieter|home [MS]    wait MS    screen [N]
+  tap X Y [MS]    swipe X Y X Y [MS [HOLD]]    pinch X Y X Y FROM TO [MS [HOLD]]    press power|louder|quieter|home [MS]    wait MS    screen [N]
 
 They are done in their order. Places are in the pixels of the whole screen, whatever N a picture was made with: its
 name says how many of them one of its own is (NNN-by2.png: times 2). Pictures go into DIR and nowhere else; the key is

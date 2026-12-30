@@ -602,13 +602,13 @@ b2l_hid_touch(int finger, int down, int x, int y)
 	}
 }
 
-/* Round 158: the last finger, of the USB console (bsd/dev/b2l_usb_remote.h), already 0..4095 across what iOS shows. The
+/* Round 158: the last finger, and for a pinch the one before it, of the USB console (bsd/dev/b2l_usb_remote.h), already 0..4095 across what iOS shows. The
  * panel numbers its fingers from 0, and ten at once are nobody's. */
 extern "C" void
-b2l_hid_touch_shown(int down, int x, int y)
+b2l_hid_touch_shown(int second, int down, int x, int y)
 {
 	if (gB2LTouch) {
-		gB2LTouch->touch(B2L_TOUCH_FINGERS - 1, down != 0, x, y);
+		gB2LTouch->touch(B2L_TOUCH_FINGERS - (second != 0 ? 2 : 1), down != 0, x, y);
 	}
 }
 

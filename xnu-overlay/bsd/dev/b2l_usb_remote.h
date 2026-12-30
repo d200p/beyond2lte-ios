@@ -58,11 +58,12 @@ struct b2l_remote_act {
 	uint8_t  kind;
 	uint8_t  number;        /* PRESS: b2l_hid_key()'s; SCREEN: one pixel out of so many, each way */
 	uint16_t x0, y0, x1, y1;        /* TOUCH: 0 to 4095 across what iOS shows */
+	uint16_t apart0, apart1;        /* TOUCH, round 176: two fingers side by side, so far apart; 0 and 0: one */
 	uint32_t ms;            /* the way from one place to the other, or how long a key or nothing lasts */
 	uint32_t hold;          /* TOUCH: and then still, before it leaves */
 };
 
-#define B2L_REMOTE_NUMBERS 6u
+#define B2L_REMOTE_NUMBERS 8u
 
 /* The numbers of a line, one or more blanks between them; how many, or -1 for anything else. */
 static inline int
@@ -113,6 +114,8 @@ b2l_remote_place(uint32_t at, uint32_t size)
 /*
  * tap X Y [MS]                         a finger there for so long, 60 ms without it
  * swipe X Y X Y [MS [HOLD]]            from the first to the second in MS, 300 without it; HOLD ms still at the end
+ * pinch X Y X Y FROM TO [MS [HOLD]]    two fingers side by side, FROM and in the end TO pixels apart, their middle on its way like
+ *                                      a swipe's: as far apart as before it tilts a map, with the middle still it makes it larger
  * press power|louder|quieter|home [MS] a key, 100 ms without it
  * wait MS
  * screen [N]                           a picture of what iOS shows, one pixel out of N each way, 2 without it
@@ -123,7 +126,7 @@ static inline const char *
 b2l_remote_parse(const char *verb, char *arg, uint32_t width, uint32_t height, struct b2l_remote_act *act)
 {
 	uint32_t v[B2L_REMOTE_NUMBERS] = { 0 };
-	const bool tap = b2l_remote_same(verb, "tap"), swipe = b2l_remote_same(verb, "swipe");
+	const bool tap = b2l_remote_same(verb, "tap"), swipe = b2l_remote_same(verb, "swipe"), pinch = b2l_remote_same(verb, "pinch");
 
 	*act = (struct b2l_remote_act){ 0 };
 	if (b2l_remote_same(verb, "press")) {
@@ -157,18 +160,30 @@ b2l_remote_parse(const char *verb, char *arg, uint32_t width, uint32_t height, s
 		act->number = n == 1 ? (uint8_t)(v[0] > 8 ? 0 : v[0]) : 2;
 		return n < 0 || n > 1 || act->number == 0 ? "screen [1 to 8]" : 0;
 	}
-	if (!tap && !swipe) {
+	if (!tap && !swipe && !pinch) {
 		return "not a command";
 	}
 	if (width == 0 || height == 0) {
 		return "no picture yet";
 	}
-	if (tap ? n != 2 && n != 3 : n < 4) {
-		return tap ? "tap X Y [MS]" : "swipe X Y X Y [MS [HOLD]]";
+	if (tap ? n != 2 && n != 3 : swipe ? n < 4 || n > 6 : n < 6) {
+		return tap ? "tap X Y [MS]" : swipe ? "swipe X Y X Y [MS [HOLD]]" : "pinch X Y X Y FROM TO [MS [HOLD]]";
+	}
+	if (pinch) {
+		const uint32_t from = v[4], to = v[5];
+
+		/* (neither finger outside, and never the two on one place) */
+		if (from < 40 || to < 40 || from > width || to > width || v[0] < from / 2 || v[2] < to / 2 || v[0] + from / 2 >= width || v[2] + to / 2 >= width) {
+			return "outside the picture, or less than 40 pixels apart";
+		}
+		act->apart0 = (uint16_t)((uint64_t)from * 4095 / width);
+		act->apart1 = (uint16_t)((uint64_t)to * 4095 / width);
+		v[4] = n > 6 ? v[6] : 300;
+		v[5] = v[7];
 	}
 	act->kind = B2L_REMOTE_TOUCH;
 	act->ms = tap ? 0 : n > 4 ? v[4] : 300;
-	act->hold = tap ? (n > 2 ? v[2] : 60) : n > 5 ? v[5] : 0;
+	act->hold = tap ? (n > 2 ? v[2] : 60) : n > (pinch ? 7 : 5) ? v[5] : 0;
 	if (tap) {
 		v[2] = v[0];
 		v[3] = v[1];
@@ -199,6 +214,15 @@ b2l_remote_finger(const struct b2l_remote_act *act, uint64_t ms, int *x, int *y)
 		*y = act->y1;
 	}
 	return ms < (uint64_t)act->ms + act->hold;
+}
+
+/* How far each of two fingers is from their middle then; 0: there is one. */
+static inline int
+b2l_remote_apart(const struct b2l_remote_act *act, uint64_t ms)
+{
+	const int64_t part = ms < act->ms ? (int64_t)ms : (int64_t)act->ms, whole = act->ms ? (int64_t)act->ms : 1;
+
+	return (act->ms == 0 ? act->apart1 : act->apart0 + (int)(((int64_t)act->apart1 - act->apart0) * part / whole)) / 2;
 }
 
 /* ---- a picture on its way ---- */

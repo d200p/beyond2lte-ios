@@ -144,7 +144,7 @@ and the keys, so that a change can be tried without anybody at the phone:
 pwsh scripts/usb-remote.ps1 -Key KEYFILE -Out DIR 'press power' 'wait 800' 'swipe 589 2500 589 900' 'wait 1000' screen
 ```
 
-`tap X Y [MS]`, `swipe X Y X Y [MS [HOLD]]`, `press power|louder|quieter|home [MS]`, `wait MS`, `screen [N]`: 64 at most
+`tap X Y [MS]`, `swipe X Y X Y [MS [HOLD]]`, `pinch X Y X Y FROM TO [MS [HOLD]]`, `press power|louder|quieter|home [MS]`, `wait MS`, `screen [N]`: 64 at most
 waiting, done one after the other in the phone's own time. Places are in iOS's pixels (1179 x 2556).
 
 **A key.** Who has the cable and this open sees and does what the phone's owner can. So a public build opens for nobody:

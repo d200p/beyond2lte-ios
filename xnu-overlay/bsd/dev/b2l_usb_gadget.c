@@ -473,7 +473,7 @@ static struct { bool active; uint32_t rsc; uint32_t len; } pep[NPEPS];
 #define REMOTE_ACTS             64u
 #define REMOTE_TELL_MS          4u      /* a moving finger is told this often: 250 times a second */
 #define REMOTE_REFUSED_MS       2000u   /* no key is looked at for so long after a wrong one */
-extern void b2l_hid_touch_shown(int down, int x, int y);        /* hid/B2LHID.cpp */
+extern void b2l_hid_touch_shown(int second, int down, int x, int y);    /* hid/B2LHID.cpp */
 extern void b2l_hid_key(int key, int down);
 extern int b2l_fb_display_is_off(void);         /* B2LFramebuffer.cpp */
 extern void b2l_fb_answer_finger(int down);
@@ -486,7 +486,7 @@ static struct {
 	bool going;                             /* the transfer under way is of the picture */
 	uint32_t first, count, done;
 	uint64_t since, told, refused;          /* mach_absolute_time */
-	int x, y;
+	int x, y, apart;                        /* apart: 0 with one finger */
 	struct b2l_remote_act acts[REMOTE_ACTS];
 	struct b2l_remote_shot shot;
 	uint8_t *pixels;                        /* the picture on its way; NULL: none */
@@ -1288,12 +1288,22 @@ remote_shot_drop(void)
 	remote.shot = (struct b2l_remote_shot){ .at = 0 };
 }
 
+/* One finger, or two at their distance from the middle. */
+static void
+remote_fingers(int down)
+{
+	b2l_hid_touch_shown(0, down, remote.x - remote.apart, remote.y);
+	if (remote.apart != 0) {
+		b2l_hid_touch_shown(1, down, remote.x + remote.apart, remote.y);
+	}
+}
+
 static void
 remote_release(void)
 {
 	if (remote.finger) {
 		remote.finger = false;
-		b2l_hid_touch_shown(0, remote.x, remote.y);
+		remote_fingers(0);
 		b2l_fb_answer_finger(0);
 	}
 	if (remote.key) {
@@ -1382,17 +1392,19 @@ remote_act(const struct b2l_remote_act *act)
 		if (!b2l_remote_finger(act, ms, &x, &y)) {
 			remote.x = x;           /* it leaves from the end of its way */
 			remote.y = y;
-			b2l_hid_touch_shown(1, x, y);
+			remote.apart = b2l_remote_apart(act, ms);
+			remote_fingers(1);
 			break;
 		}
 		if (begins || ms / REMOTE_TELL_MS != remote.told) {
 			remote.told = ms / REMOTE_TELL_MS;
 			remote.x = x;
 			remote.y = y;
+			remote.apart = b2l_remote_apart(act, ms);
 			if (begins) {
 				b2l_cpu_touch_boost();
 			}
-			b2l_hid_touch_shown(1, x, y);
+			remote_fingers(1);
 			if (begins) {
 				remote.finger = true;
 				b2l_fb_answer_finger(1);
@@ -1500,7 +1512,7 @@ send_step(void)
 static bool
 remote_line(const char *verb, char *arg)
 {
-	static const char *const verbs[] = { "tap", "swipe", "press", "wait", "screen", "shut", "send" };
+	static const char *const verbs[] = { "tap", "swipe", "pinch", "press", "wait", "screen", "shut", "send" };
 	struct b2l_remote_act act;
 	uint32_t w = 0, h = 0;
 	const char *wrong;
@@ -1568,7 +1580,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], launch [on|off|NAME], open KEY (then tap, swipe, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,

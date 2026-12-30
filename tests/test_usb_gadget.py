@@ -132,8 +132,12 @@ static struct { uint64_t at; int down, x, y; } finger[4096];
 static struct { uint64_t at; int key, down; } keys[64];
 static unsigned fingers, key_n, grabs;
 static int dark, answers, grab_answer;
-void b2l_hid_touch_shown(int down, int x, int y);
-void b2l_hid_touch_shown(int down, int x, int y) { assert(fingers < 4096); finger[fingers].at = now_ns; finger[fingers].down = down; finger[fingers].x = x; finger[fingers++].y = y; }
+static unsigned seconds;                        /* what the second finger of two was told; `finger' is the first */
+static struct { int down, x, y; } second_first, second_last;
+void b2l_hid_touch_shown(int second, int down, int x, int y);
+void b2l_hid_touch_shown(int second, int down, int x, int y) { if (second) { assert(fingers && finger[fingers - 1].down == down && finger[fingers - 1].y == y && finger[fingers - 1].at == now_ns && finger[fingers - 1].x < x);
+	second_last.down = down; second_last.x = x; second_last.y = y; if (!seconds++) second_first = second_last; return; }
+	assert(fingers < 4096); finger[fingers].at = now_ns; finger[fingers].down = down; finger[fingers].x = x; finger[fingers++].y = y; }
 void b2l_hid_key(int key, int down);
 void b2l_hid_key(int key, int down) { assert(key_n < 64); keys[key_n].at = now_ns; keys[key_n].key = key; keys[key_n++].down = down; }
 int b2l_fb_display_is_off(void);
@@ -554,6 +558,19 @@ static void remote_scenes(void)
 	}
 	assert(finger[fingers - 1].at - finger[0].at >= 400 * NSEC_PER_MSEC);
 
+	/* two fingers: a pinch around a place, then a map tilted; both leave, and one after that is one again */
+	assert(seconds == 0); fingers = 0;
+	type("pinch 589 1278 589 1278 200 900 300\r"); pass(500);
+	assert(seconds == fingers && fingers > 60 && !second_last.down && !finger[fingers - 1].down && second_first.down && finger[0].down);
+	assert(second_first.x - finger[0].x >= 692 && second_first.x - finger[0].x <= 695 && second_last.x - finger[fingers - 1].x >= 3123 && second_last.x - finger[fingers - 1].x <= 3126);
+	for (unsigned i = 1; i < fingers; i++) assert(finger[i].x <= finger[i - 1].x && finger[i].y == finger[0].y);
+	assert(finger[0].x + second_first.x == finger[fingers - 1].x + second_last.x);
+	fingers = seconds = 0;
+	type("pinch 589 1500 589 900 300 300 200 100\r"); pass(500);
+	assert(seconds == fingers && finger[fingers - 1].x == finger[0].x && second_last.x == second_first.x && finger[0].y == b2l_remote_place(1500, 2556) && second_last.y == b2l_remote_place(900, 2556));
+	assert(finger[fingers - 1].at - finger[0].at >= 300 * NSEC_PER_MSEC && finger[fingers - 1].at - finger[0].at <= 312 * NSEC_PER_MSEC);
+	fingers = seconds = 0; type("tap 589 1278\r"); pass(200); assert(fingers && !seconds);
+
 	/* one after the other, in their order; a key; a wait */
 	fingers = 0;
 	type("press home\rwait 500\rtap 0 0\rtap 1178 2555 100\r"); pass(1500);
@@ -571,7 +588,9 @@ static void remote_scenes(void)
 	const unsigned had = grabs;
 	const char *const bad[] = { "tap\r", "tap 5\r", "tap 1179 5\r", "tap 5 2556\r", "tap 5 5 5\r", "tap 5 5 10001\r", "tap 5 5 60 1\r", "tap 5 x\r", "tap -5 5\r",
 	    "tap 5 5x\r", "tap 4294967296 5\r", "swipe 1 1 1\r", "swipe 1 1 2 1179000\r", "swipe 1 1 2 2 5\r", "swipe 1 1 2 2 10001\r", "swipe 1 1 2 2 300 10001\r",
-	    "swipe 1 1 1179 2\r", "swipe 1179 1 1 2\r", "swipe 1 2556 1 2\r", "swipe 1 1 1 2556\r", "swipe 1 1 2 2 3 4 5\r", "press\r", "press bixby\r", "press power 20\r", "press power 5001\r", "press power 50 50\r", "press powerful\r",
+	    "swipe 1 1 1179 2\r", "swipe 1179 1 1 2\r", "swipe 1 2556 1 2\r", "swipe 1 1 1 2556\r", "swipe 1 1 2 2 3 4 5\r", "pinch 589 1278 589 1278\r", "pinch 589 1278 589 1278 200\r", "pinch 589 1278 589 1278 39 200\r", "pinch 589 1278 589 1278 200 39\r",
+	    "pinch 50 1278 589 1278 200 200\r", "pinch 589 1278 50 1278 200 200\r", "pinch 1100 1278 589 1278 200 200\r", "pinch 589 1278 1100 1278 200 200\r", "pinch 589 1278 589 2556 200 200\r", "pinch 589 1278 589 1278 200 200 5\r",
+	    "pinch 589 1278 589 1278 200 200 300 1 1\r", "pinch 589 1278 589 1278 1180 200\r", "press\r", "press bixby\r", "press power 20\r", "press power 5001\r", "press power 50 50\r", "press powerful\r",
 	    "wait\r", "wait 30001\r", "wait 1 1\r", "screen 0\r", "screen 9\r", "screen 258\r", "screen 1 1\r", "screen x\r" };
 	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) { const unsigned done = remote.done; type(bad[i]); pass(300); assert(remote.done == done && remote.count == 0); }
 	assert(fingers == 0 && key_n == 0 && grabs == had);
