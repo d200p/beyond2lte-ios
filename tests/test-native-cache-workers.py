@@ -15,7 +15,7 @@ def section(start, end):
     return source[a:source.index(end, a)]
 bodies = section('static int identity(', 'static int same_file(')
 bodies += section('static int persist(', '\nvoid b2l_native_cache_observe')
-worker_struct = section('struct cache_worker {', '\nstatic struct cache_worker workers')
+worker_struct = section('struct cache_worker {', '\nstatic struct cache_worker*workers')
 pre = r'''
 #include "b2l_nc_store.h"
 #include <assert.h>

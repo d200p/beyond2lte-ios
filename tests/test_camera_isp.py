@@ -254,6 +254,9 @@ int main(void) {
  uint8_t *y = malloc(200 * 150), *c = malloc(200 * 75); assert(y && c);
  assert(!render_nv12_magnified(&isp, &f, raw, y, 200, c, 200, 200, 150, 0, 150, false));
  int v[4], w[4]; cell(raw, &f, 5, v); f.black = 60; cell(raw, &f, 5, w); assert(w[0] == v[0] + 4 && w[3] == v[3] + 4);
+ /* the working memory is a piece's, whoever draws it, and goes when a camera closes */
+ assert(scratches[0].have != 0 && !scratches[0].taken && scratches[1].memory == NULL); isp_rest();
+ for (int i = 0; i < SCRATCHES; i++) assert(scratches[i].memory == NULL && scratches[i].have == 0 && !scratches[i].taken);
  free(raw); free(y); free(c);
  printf("all the bytes: %08x\n", (unsigned)all_bytes);
  puts("camera picture tests passed");

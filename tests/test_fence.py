@@ -36,9 +36,23 @@ struct timespec_ { long tv_sec, tv_nsec; };
 #define FWRITE 2
 #undef O_TRUNC
 #define O_TRUNC 0x400
-#define VREAD 0400
-#define VWRITE 0200
-#define VEXEC 0100
+/* sys/unistd.h's */
+#undef X_OK
+#undef W_OK
+#undef R_OK
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
+#define _READ_OK (1 << 9)
+#define _WRITE_OK (1 << 10)
+#define _DELETE_OK (1 << 12)
+#define _APPEND_OK (1 << 13)
+#define _RMFILE_OK (1 << 14)
+#define _WATTR_OK (1 << 16)
+#define _REXT_OK (1 << 17)
+#define _WEXT_OK (1 << 18)
+#define _WPERM_OK (1 << 20)
+#define _CHOWN_OK (1 << 21)
 #define TASK_FLAVOR_CONTROL 0
 #define TASK_FLAVOR_NAME 3
 #define LCK_GRP_DECLARE(a, b) int a __unused
@@ -217,9 +231,10 @@ main(void)
     /* the camera, the microphone */
     assert(b2l_fence_open(&app.cred, file("/dev/hakios-camera"), NULL, FREAD | FWRITE) == EPERM && b2l_fence_open(&app.cred, file("/dev/hakios-mic2"), NULL, FREAD) == EPERM);
     /* access() tells the same as open(); whether a file is there is no secret */
-    assert(b2l_fence_access(&app.cred, file("/private/var/mobile/Media"), NULL, VREAD) == EPERM && !b2l_fence_access(&app.cred, file("/private/var/mobile/Media"), NULL, 0));
-    assert(b2l_fence_access(&app.cred, file("/private/var/mobile/Library/Caches/b2l-mesa-cache"), NULL, VWRITE) == EPERM);
-    assert(!b2l_fence_access(&app.cred, file("/private/var/mobile/Library/Caches/b2l-mesa-cache"), NULL, VREAD));
+    assert(b2l_fence_access(&app.cred, file("/private/var/mobile/Media"), NULL, R_OK) == EPERM && !b2l_fence_access(&app.cred, file("/private/var/mobile/Media"), NULL, 0));
+    assert(b2l_fence_access(&app.cred, file("/private/var/mobile/Media"), NULL, _READ_OK) == EPERM && !b2l_fence_access(&app.cred, file("/private/var/mobile/Media"), NULL, X_OK));
+    assert(b2l_fence_access(&app.cred, file("/private/var/mobile/Library/Caches/b2l-mesa-cache"), NULL, W_OK) == EPERM);
+    assert(!b2l_fence_access(&app.cred, file("/private/var/mobile/Library/Caches/b2l-mesa-cache"), NULL, R_OK));
     /* a file that has lost its name: not opened (it was asked for by number), but one already open is made shorter */
     assert(b2l_fence_open(&app.cred, file(NULL), NULL, FREAD) == EPERM && !b2l_fence_setmode(&app.cred, file(NULL), NULL, 0));
     assert(!b2l_fence_truncate(&app.cred, &app.cred, file("/private/var/mobile/Media/x"), NULL) && b2l_fence_truncate(&app.cred, NOCRED, file("/private/var/mobile/Media/x"), NULL) == EPERM);

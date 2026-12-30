@@ -3,7 +3,8 @@
 """When the radio may leave its network's channel for a scan (xnu-overlay/bsd/net/b2l_wifi_air.h), on a computer.
 
 Not early after the kernel's start nor after a join, not while frames pass at a video's rate, not one after the
-other, and no more at all once the link was lost twice right after one. The milliseconds wrap after 49 days.
+other, and no more at all once the link was lost twice right after one (a car switched off is not that). The
+milliseconds wrap after 49 days.
 What the radio does with the answer is run in tests/test_wifi_gen1.py, the list in tests/test_wifi_sta.py.
 """
 import os
@@ -53,9 +54,30 @@ int main(void) {
     b2l_air_began(&r, 100000); b2l_air_ended(&r, 104000, 0);
     assert(!b2l_air_link_lost(&r, 114000) && !r.losses);
     assert(!b2l_air_link_lost(&r, 113999) && r.losses == 1 && b2l_air_may(&r, 200000, 150000, 0, 0) == B2L_AIR_GO);
+    assert(!b2l_air_link_lost(&r, 113999) && r.losses == 1);        /* round 174: once for each scan, not for each end after it */
     b2l_air_began(&r, 200000);
     assert(b2l_air_link_lost(&r, 201000) && r.off && b2l_air_may(&r, 900000, 300000, 0, 1) == B2L_AIR_OFF);
     assert(!b2l_air_link_lost(&r, 201001));     /* (said once) */
+
+    /* round 174: ten drives in a boot, a scan every eleven seconds, the car switched off a second after the last one */
+    memset(&r, 0, sizeof(r));
+    for (unsigned drive = 0, now = 100000; drive < 10; drive++) {
+        for (unsigned i = 0; i < 10; i++, now += 11000) {
+            assert(b2l_air_may(&r, now, now - 30000, 0, 0) == B2L_AIR_GO);
+            b2l_air_began(&r, now); b2l_air_ended(&r, now, 0);
+        }
+        assert(!b2l_air_link_lost(&r, now - 10000) && r.losses == 1);
+    }
+    /* and a network whose link every third scan ends: as before */
+    memset(&r, 0, sizeof(r));
+    for (unsigned i = 0, now = 100000; i < 6; i++, now += 60000) {
+        b2l_air_began(&r, now); b2l_air_ended(&r, now, 0);
+        if (i % 3 == 2) assert(b2l_air_link_lost(&r, now + 1000) == (i == 5));
+    }
+    assert(r.off);
+    /* the network goes itself: its own word, "leaving"; not the radio's, nor for another reason */
+    assert(b2l_air_goes(6, 3) && b2l_air_goes(12, 8) && !b2l_air_goes(5, 3) && !b2l_air_goes(11, 8));
+    assert(!b2l_air_goes(6, 4) && !b2l_air_goes(12, 15) && !b2l_air_goes(16, 3));
     for (int i = 0; i <= B2L_AIR_GONE; i++) assert(strlen(b2l_air_word(i)) > 3);
     assert(!strcmp(b2l_air_word(-1), "?") && !strcmp(b2l_air_word(B2L_AIR_GONE + 1), "?"));
     puts("Wi-Fi scan with a network joined: when it may be made ok");

@@ -1921,7 +1921,10 @@ eagl_class(void)
  * 52) and vertex layout (48 bytes: position 4 floats, two texture coordinate
  * pairs, colour 4 halves), in several ways, reads the pixels back and checks
  * the middle of each quad's two triangles. Each way runs 3 times, as the
- * defect flickers; one log line per run. B2L_EAGL_SELFTEST=0 skips it.
+ * defect flickers; one log line per run. Boots 54 to 58 answered (the GPU's
+ * pages were not shareable; framebuffer fetch is right): round 174, it runs
+ * with B2L_EAGL_SELFTEST=1 only. A window server that comes back up with
+ * OpenGL ES drew some 1400 quads and read 30 pictures before its first one.
  */
 #define SFT_SIZE         256
 #define SFT_GRID         8
@@ -2356,8 +2359,7 @@ static void
 selftest(struct _glapi_table *d)
 {
 	const char *env = getenv("B2L_EAGL_SELFTEST");
-	if (env != NULL && env[0] == '0') {
-		note("selftest skipped (B2L_EAGL_SELFTEST=0)");
+	if (env == NULL || env[0] != '1') {
 		return;
 	}
 	uint64_t start = now_ms();

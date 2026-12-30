@@ -227,7 +227,7 @@ extern "C" void b2l_task_graphics_memory(task_t task);          /* patches/0091 
  * contiguous memory is not there (runtimeBegin). */
 #define B2L_RT_TABLES          3072
 #define B2L_RT_TABLES_LEAST    1024
-#define B2L_RT_HEAP_BYTES      (32u << 20)
+#define B2L_RT_HEAP_BYTES      (4u << 20)      /* round 174 (32): for one quad, the picture's way onto the panel; Mesa's heaps are objects */
 #define B2L_RT_HEAP_VA         0x40000000ull
 #define B2L_RT_BUFFER_VA       0x80000000ull
 #define B2L_RT_BUFFER_STEP     0x04000000ull   /* 64 MiB per buffer */
@@ -392,6 +392,12 @@ extern "C" bool b2l_camera_streams(void);      /* bsd/dev/b2l_camera.c */
 #define B2L_CPU_ONE_UP         70              /* percent of the busiest CPU in a cluster */
 #define B2L_CPU_ONE_DOWN       40
 #define B2L_CPU_ONE_QUIET      10              /* 1 s */
+/*
+ * Round 174: with its own display off the phone draws for the car alone. Boot 187, 15 minutes of it: 8 % of the processors used, 21
+ * pictures a second, and the two faster clusters raised 97 % of the time, 550 mW: a busy tenth of a second came before the quiet second
+ * was over, every time. There a cluster goes up for a busy processor of its own alone, and is back after 0.3 s. b2l_cpu_car=0: as before.
+ */
+#define B2L_CPU_CAR_QUIET      3
 #define B2L_CPU_ONE_SOME       20              /* round 171: this busy a processor has a part in what the whole phone does */
 #define B2L_CPU_ONE_LITTLE     10
 #define B2L_CPU_CALM_FEW       25              /* the busiest of all, for the lowest clocks under a still picture (b2l_acpm_calm) */
@@ -436,6 +442,7 @@ struct b2l_mali_bo {
 	bool cleaned;                           /* cleaned since the import */
 	bool readOnly;                          /* round 139: B2L_MALI_IMPORT_READ */
 	int pid;                                /* round 126: the process that made it */
+	uint16_t importNext, importPrev;        /* round 174: the imports in a row, by their handles (boImports); 0: none */
 };
 
 /* Round 144 (b2l_mali_runner.h): somebody waits for runtimeLock, and has got it. */
@@ -543,6 +550,7 @@ public:
 	void displayMemory(bool on, bool cores);
 	void busRests();
 	bool blockTrial();
+	bool blockRate(uint32_t domain, uint32_t khz);
 	void pmicPowerOffPrepare();
 	int hubSupply(int what, uint8_t *was, uint8_t *is);
 	int pmicCall(uint8_t func, uint8_t type, uint8_t reg, uint8_t value, uint8_t mask, uint8_t *read, uint8_t speedy = 0);
@@ -628,6 +636,7 @@ private:
 	IOReturn boImport(void *owner, uint32_t id, bool readOnly, uint64_t *out);
 	void boSurfacesClean(bool before);
 	unsigned boSurfaces;            /* imported surfaces alive */
+	unsigned boImports;             /* the handle of the last one made, 0: none; the others by importNext */
 	IOReturn jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out);
 	/*
 	 * Boot 97: ASYNCHRONOUS JOB CHAINS (boot argument b2l_gpu_async, on by
@@ -1757,7 +1766,7 @@ B2LMali::clusterBoost()
 	 * just over B2L_CPU_LOAD_UP, so the standby rates hardly ever held. With the
 	 * display off the lift to boot rates takes a load of its own. */
 	struct b2l_acpm_load standbyLoad = { 0, 0 };
-	struct b2l_acpm_load one[B2L_CPU_CLUSTERS] = {}, some[B2L_CPU_CLUSTERS] = {};
+	struct b2l_acpm_load one[B2L_CPU_CLUSTERS] = {}, some[B2L_CPU_CLUSTERS] = {}, car[B2L_CPU_CLUSTERS] = {};
 	struct b2l_acpm_calm calm = {};
 	struct b2l_acpm_drawing drawing = {};
 	struct b2l_cores_rule cores = {};
@@ -1774,9 +1783,10 @@ B2LMali::clusterBoost()
 	uint64_t busy[B2L_CPU_SLOTS] = {}, idle[B2L_CPU_SLOTS] = {};
 	uint64_t up[B2L_CPU_CLUSTERS] = {};     /* ns over the boot rate since the last line, and what it is a part of */
 	uint64_t low = 0;                       /* ns at the lowest with the display on */
-	int calmly = 1;
+	int calmly = 1, carly = 1;
 
 	PE_parse_boot_argn("b2l_cpu_calm", &calmly, sizeof(calmly));
+	PE_parse_boot_argn("b2l_cpu_car", &carly, sizeof(carly));
 
 	b2l_cpu_load_each(busy, idle, B2L_CPU_SLOTS);
 	uint64_t sampled = nowNS(), warmth = sampled, reported = sampled, passed = sampled;
@@ -1828,6 +1838,7 @@ B2LMali::clusterBoost()
 					const uint32_t its = calm.on ? b2l_acpm_at_boot(busiest[i], rates[i], b2l_cpu_clusters[i].boot_khz) : busiest[i];
 					b2l_acpm_load_step(&one[i], its, B2L_CPU_ONE_UP, B2L_CPU_ONE_DOWN, B2L_CPU_ONE_QUIET);
 					b2l_acpm_load_step(&some[i], its, B2L_CPU_ONE_SOME, B2L_CPU_ONE_LITTLE, B2L_CPU_ONE_QUIET);
+					b2l_acpm_load_step(&car[i], its, B2L_CPU_ONE_UP, B2L_CPU_ONE_DOWN, B2L_CPU_CAR_QUIET);
 				}
 				memcpy(busy, nowBusy, sizeof(busy));
 				memcpy(idle, nowIdle, sizeof(idle));
@@ -1904,13 +1915,15 @@ B2LMali::clusterBoost()
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);        /* before coresOn is looked at again (b2l_cpu_picture_begins) */
 		/* Round 149 (b2l_cores.h): the four larger ones without power while there is nothing for them; back before the rates. */
 		b2l_cores_want(b2l_cores_step(&cores, standby && panelSleeps && !standbyLoad.boosted));
+		const bool forCar = carly != 0 && drawing.on;
 		for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
 			uint32_t want = b2l_cpu_clusters[i].boot_khz;
 			if (standby) {
 				want = standbyLoad.boosted ? b2l_cpu_clusters[i].boot_khz : b2l_cpu_clusters[i].standby_khz;
 			} else {
 				const enum b2l_acpm_level level = b2l_acpm_level(enabled && !holding && !blind, calm.on,
-				    touched && b2l_cpu_clusters[i].touch, load.boosted, some[i].boosted, one[i].boosted);
+				    touched && b2l_cpu_clusters[i].touch, load.boosted && !forCar, some[i].boosted,
+				    forCar ? car[i].boosted : one[i].boosted);
 				if (level == B2L_ACPM_BOOST) {
 					want = i > 0 && !dark && b2l_low_power() ? b2l_cpu_clusters[i].boot_khz :
 					    i == B2L_CPU_CLUSTERS - 1 ? b2l_big_steps[bigStep] : b2l_cpu_clusters[i].boost_khz;
@@ -2397,7 +2410,7 @@ B2LMali::runtimeEnd()
 		bzero(&bos[i], sizeof(bos[i]));
 	}
 	boBytes = 0;
-	boSurfaces = 0;
+	boSurfaces = boImports = 0;
 	if (coresOn) {
 		gpuClock(false);
 		b2l_mali_power_off(&io);
@@ -2411,13 +2424,21 @@ B2LMali::runtimeEnd()
 bool
 B2LMali::mapMemory(IOMemoryDescriptor *memory, uint64_t va, IOByteCount bytes, bool code)
 {
-	for (IOByteCount off = 0; off < bytes; off += 4096) {
-		IOByteCount length = 0;
+	/* Round 174: asked once for all the pages that follow each other; each answer walks to their end. */
+	for (IOByteCount off = 0; off < bytes;) {
+		IOByteCount length = 0, done = 0;
 		addr64_t pa = memory->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
-		if (!pa || !(code ? b2l_mali_pt_map_code(&pt, va + off, pa) :
-		    b2l_mali_pt_map(&pt, va + off, pa))) {
+		if (!pa) {
 			return false;
 		}
+		do {
+			if (!(code ? b2l_mali_pt_map_code(&pt, va + off, pa + done) :
+			    b2l_mali_pt_map(&pt, va + off, pa + done))) {
+				return false;
+			}
+			off += 4096;
+			done += 4096;
+		} while (done < length && off < bytes);
 	}
 	return true;
 }
@@ -2492,6 +2513,7 @@ B2LMali::slotFor(B2LSurface *surface)
 	}
 	uint64_t va = B2L_RT_SURFACE_VA + ((uint64_t)free_slot << B2L_RT_SLOT_LOG2);
 	if (!mapMemory(surface->memory, va, bytes, false)) {
+		unmapRange(va, bytes);
 		return -1;
 	}
 	flushTables();
@@ -2522,6 +2544,7 @@ B2LMali::createBuffer(uint64_t bytes, uint64_t flags, uint64_t *va, uint64_t *ty
 		bzero(buffers[i]->getBytesNoCopy(), bytes);
 		uint64_t base_va = B2L_RT_BUFFER_VA + i * B2L_RT_BUFFER_STEP;
 		if (!mapMemory(buffers[i], base_va, bytes, flags & B2L_MALI_BUFFER_CODE)) {
+			unmapRange(base_va, bytes);
 			OSSafeReleaseNULL(buffers[i]);
 			return kIOReturnNoSpace;
 		}
@@ -2607,6 +2630,9 @@ B2LMali::mapRange(task_t task, uint64_t va, uint64_t bytes, uint64_t *gpu_va)
 	}
 	uint64_t slot_va = B2L_RT_SURFACE_VA + ((uint64_t)free_slot << B2L_RT_SLOT_LOG2);
 	if (free_slot < 0 || !mapMemory(memory, slot_va, length, false)) {
+		if (free_slot >= 0) {
+			unmapRange(slot_va, length);
+		}
 		memory->complete();
 		memory->release();
 		return kIOReturnNoSpace;
@@ -2874,11 +2900,12 @@ B2LMali::boPagesMake(uint64_t bytes, uint64_t flags)
 		OSSafeReleaseNULL(memory);
 		return NULL;
 	}
-	for (uint64_t off = 0; off < resident; off += 4096) {
+	for (uint64_t off = 0, run; off < resident; off += run) {
 		IOByteCount length = 0;
 		addr64_t pa = memory->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
+		run = length > 4096 ? length : 4096;    /* round 174: all that follow each other at once (mapMemory) */
 		if (pa) {
-			flush_dcache64(pa, 4096, TRUE);
+			flush_dcache64(pa, (unsigned)run, TRUE);
 		}
 	}
 	return memory;
@@ -3069,6 +3096,14 @@ B2LMali::boDrop(struct b2l_mali_bo *bo)
 		}
 		OSSafeReleaseNULL(bo->surface);
 		boSurfaces--;
+		if (bo->importNext != 0) {
+			bos[bo->importNext - 1].importPrev = bo->importPrev;
+		}
+		if (bo->importPrev != 0) {
+			bos[bo->importPrev - 1].importNext = bo->importNext;
+		} else {
+			boImports = bo->importNext;
+		}
 	}
 	bzero(bo, sizeof(*bo));
 	if ((unsigned)(bo - bos) < boFirstFree) {
@@ -3201,6 +3236,12 @@ B2LMali::boImport(void *owner, uint32_t id, bool readOnly, uint64_t *out)
 		OSIncrementAtomic(&surface->gpuImports);
 	}
 	boSurfaces++;
+	bo->importPrev = 0;
+	bo->importNext = (uint16_t)boImports;
+	if (boImports != 0) {
+		bos[boImports - 1].importPrev = (uint16_t)(index + 1);
+	}
+	boImports = index + 1;
 	out[0] = index + 1;
 	out[1] = base;
 	out[2] = bytes;
@@ -3230,26 +3271,24 @@ B2LMali::boImport(void *owner, uint32_t id, bool readOnly, uint64_t *out)
  * took 1.3 s of every 500 jobs against 70-130 ms of GPU work; now it only
  * marks the surfaces (b2l_surface_gpu_wrote) and a CPU reader drops the
  * stale lines when it locks the surface (b2l_surface_cpu_access). Both
- * passes are timed and logged every 500 jobs.
+ * passes are timed and logged every 500 jobs. Round 174: only the imports are
+ * gone through; it was every object there is, thousands of them, twice a job.
  */
 void
 B2LMali::boSurfacesClean(bool before)
 {
 	uint64_t start = nowNS();
-	for (unsigned i = 0, seen = 0; boSurfaces != 0 && i < B2L_MALI_MAX_BOS && seen < boSurfaces; i++) {
-		B2LSurface *surface = bos[i].surface;
-		if (surface == NULL) {
-			continue;
-		}
-		seen++;
+	for (unsigned at = boImports; at != 0; at = bos[at - 1].importNext) {
+		struct b2l_mali_bo *bo = &bos[at - 1];
+		B2LSurface *surface = bo->surface;
 		if (!before) {
-			if (!bos[i].readOnly) {
+			if (!bo->readOnly) {
 				b2l_surface_gpu_wrote(surface);
 			}
 			continue;
 		}
 		uint32_t seed = b2l_surface_current_seed(surface);
-		if (bos[i].cleaned && bos[i].cleanedSeed == seed) {
+		if (bo->cleaned && bo->cleanedSeed == seed) {
 			boCleanSkips++;
 			continue;
 		}
@@ -3258,8 +3297,8 @@ B2LMali::boSurfacesClean(bool before)
 			flush_dcache64((addr64_t)address, surface->usedBytes, FALSE);
 			boCleanBytes += surface->usedBytes;
 			/* Round 137: only when it was: without a mapping it is tried again at the next job. */
-			bos[i].cleaned = true;
-			bos[i].cleanedSeed = seed;
+			bo->cleaned = true;
+			bo->cleanedSeed = seed;
 		}
 	}
 	if (before) {
@@ -4469,6 +4508,50 @@ b2l_mif_for_display(int on)
 	if (mali != NULL) {
 		mali->displayMemory(on != 0, on != 2);
 	}
+}
+
+/*
+ * Round 174: a clock and the voltage it needs, for the two blocks that work now and then. Until then the cameras' bus was made fast by
+ * its multiplexer alone, and nobody was told: at 666 MHz it wants 0.72 V, and had them from the display's clock, which stood at 640
+ * MHz (0.71 V) until round 171 brought it down to 333 (0.58 V). From there on sites were written wrong now and then, eight in a row with
+ * the odd ones a copy of the even: dashes all over a photograph (boot 185). The firmware sets clock and voltage, and undoes both.
+ *
+ * The voltages are this phone's own, as its firmware's table has them: cameras 650 and 660 MHz 581 mV, 670 and 680 638, 690 719; video 134
+ * and 267 MHz 581 mV, 400 613, 534 675, 666 744. So the video block does its work in half the time for the same voltage.
+ */
+#define B2L_CAMERA_KHZ         690000
+#define B2L_CAMERA_REST_KHZ    650000          /* the boot chain's, and stock's when no camera is open */
+#define B2L_VIDEO_KHZ          267000          /* b2l_mfc_khz: 0 leaves the boot chain's */
+#define B2L_VIDEO_REST_KHZ     134000
+
+/* asked twice; false: nobody answered, and it is not known. Never under a lock that may not sleep */
+bool
+B2LMali::blockRate(uint32_t domain, uint32_t khz)
+{
+	if (runtimeLock == NULL) {
+		return false;
+	}
+	lockRuntime();
+	const bool answered = acpmReady && (b2l_acpm_set_rate(&acpm, &acpmDvfs, domain, khz) || b2l_acpm_set_rate(&acpm, &acpmDvfs, domain, khz));
+	IOLockUnlock(runtimeLock);
+	return answered;
+}
+
+extern "C" bool b2l_rate_camera(bool on);      /* bsd/dev/b2l_camera.c */
+extern "C" bool
+b2l_rate_camera(bool on)
+{
+	return gB2LMaliPresent != NULL && gB2LMaliPresent->blockRate(B2L_DVFS_CAM, on ? B2L_CAMERA_KHZ : B2L_CAMERA_REST_KHZ);
+}
+
+extern "C" bool b2l_rate_video(bool on);       /* bsd/dev/b2l_mfc.c */
+extern "C" bool
+b2l_rate_video(bool on)
+{
+	uint32_t khz = B2L_VIDEO_KHZ;
+
+	PE_parse_boot_argn("b2l_mfc_khz", &khz, sizeof(khz));
+	return khz != 0 && gB2LMaliPresent != NULL && gB2LMaliPresent->blockRate(B2L_DVFS_MFC, on ? khz : B2L_VIDEO_REST_KHZ);
 }
 
 /*

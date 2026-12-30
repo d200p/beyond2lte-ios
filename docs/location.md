@@ -121,6 +121,15 @@ about, 10 the joined networks' own places, 13 and 15 what every iPhone has. It i
 iOS asks for it together with the satellites, so nobody did (`areLocationAccessoriesEnabled` went to 1 only before the fourth minute). To be seen in the
 next drive: `startLocationInformation` without `skip`, and `AccessoryObserver`.
 
+The car's position works since build 162 (boot 187): one a second for the whole trip, 10 m of accuracy by the car's word.
+
+**The phone's own receiver did not come back** (round 174). The list was right, and the restarted locationd then wrote
+`Constructing CLGnssUnknownDevice`: which kind of receiver there is hangs on the hardware type, and 0x20, the type the motion library writes for
+the sensors, is of a device without one. The first locationd works its type out from the model and has gpsd, so for four minutes all was well.
+locationd is told 0x23 now ([sensors](sensors-bringup.md)): accelerometer, gyroscope, compass and barometer as HID services too, with a satellite receiver
+beside the modem. All the 66 places where it reads the type were run for every type: between the two change the receiver, an offset for radio
+beacons, and whether the compass wants to hear of a keyboard. The apps keep 0x20.
+
 What is still not known is whether the receiver finds a position in the open: no log has one yet.
 
 ## From satellites

@@ -202,7 +202,10 @@ b2l_fence_open(kauth_cred_t c, struct vnode *vp, struct label *l __unused, int m
 static int
 b2l_fence_access(kauth_cred_t c, struct vnode *vp, struct label *l __unused, int mode)
 {
-    return (mode & (VREAD | VWRITE)) == 0 ? 0 : b2l_fence_file(c, vp, NULL, (mode & VWRITE) != 0, true);
+    /* access()'s own bits, plain and extended (sys/unistd.h); looked for as VREAD and VWRITE until round 174, they were never found */
+    const bool write = (mode & (W_OK | _WRITE_OK | _DELETE_OK | _APPEND_OK | _RMFILE_OK | _WATTR_OK | _WEXT_OK | _WPERM_OK | _CHOWN_OK)) != 0;
+    if (!write && (mode & (R_OK | _READ_OK | _REXT_OK)) == 0) return 0;
+    return b2l_fence_file(c, vp, NULL, write, true);
 }
 static int
 b2l_fence_create(kauth_cred_t c, struct vnode *dvp, struct label *l __unused, struct componentname *cnp,

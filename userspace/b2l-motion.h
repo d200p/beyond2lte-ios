@@ -57,6 +57,13 @@
 #endif
 
 #define B2L_MOTION_TYPE 0x20u           /* its set of sensors: HID accelerometer, gyroscope, compass, barometer */
+/*
+ * locationd's own, since round 174: the same four sensors and the same way of telling how the phone is held, and a satellite receiver
+ * beside the modem ("discrete"), which is what this phone has. With 0x20, a set of parts without one, it made a
+ * CLGnssUnknownDevice and never opened gpsd again (boot 187). Every question it asks of the type was run for 0 to 0x13f: from
+ * 0x20 to 0x23 change the receiver, a radio offset for beacons, and the compass's wish to hear of a keyboard.
+ */
+#define B2L_MOTION_TYPE_GNSS 0x23u
 #define B2L_MOTION_ABILITIES 0u         /* the word of abilities: none of the motion coprocessor's */
 #define B2L_MOTION_COUNTS 0xfffffffeu   /* in the table: motion_counts, below */
 #define B2L_MOTION_STEPS_BIT 0x20000000u /* the ability to count steps */
@@ -91,7 +98,7 @@ static const struct motion_image motion_images[] = {
 	    2, { { 0x1edf2a090, 0x1edf2a098, 8, B2L_MOTION_ABILITIES }, { 0x1edf2a018, 0x1edf2a000, 4, B2L_MOTION_TYPE } } },
 	{ "locationd", 0x100000000, { 0x41, 0xb9, 0x46, 0xf0, 0xa9, 0x84, 0x3d, 0x21, 0xbc, 0x0e, 0xc9, 0x43, 0xa4, 0x04, 0x6f, 0xf7 },
 	    3, { { 0x1025c0f70, 0x1025c0f68, 4, B2L_MOTION_PROVIDERS }, { 0x1025c10d0, 0x1025c10d8, 8, B2L_MOTION_OBJECT },
-	    { 0x1025c1118, 0x1025c1110, 4, B2L_MOTION_TYPE } } },
+	    { 0x1025c1118, 0x1025c1110, 4, B2L_MOTION_TYPE_GNSS } } },
 };
 #define MOTION_IMAGES (sizeof(motion_images) / sizeof(motion_images[0]))
 

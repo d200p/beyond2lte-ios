@@ -1220,19 +1220,57 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0,
 	}
 }
 
-/* this thread's working memory, grown to `bytes` (what was in it is gone); NULL: there is none */
-static void *
-scratch(size_t bytes)
-{
-	static __thread void *memory;
-	static __thread size_t have;
+/*
+ * The working memory of a piece, one for each that is drawn at the same time. Until round 174 it was the thread's: the one that makes
+ * the pictures ends with every start of a camera and lost its 1.4 MB each time, and the pool's kept theirs with the camera closed.
+ */
+#define SCRATCHES       20
+static struct scratch {
+	void    *memory;
+	size_t  have;
+	bool    taken;
+} scratches[SCRATCHES];
 
-	if (bytes > have) {
-		free(memory);
-		memory = malloc(bytes);
-		have = memory != NULL ? bytes : 0;
+static void
+scratch_give(struct scratch *s)
+{
+	__atomic_store_n(&s->taken, false, __ATOMIC_RELEASE);
+}
+
+/* one of at least `bytes` (what was in it is gone), until scratch_give(); NULL: there is none */
+static struct scratch *
+scratch_take(size_t bytes)
+{
+	struct scratch *s = scratches;
+
+	while (__atomic_exchange_n(&s->taken, true, __ATOMIC_ACQUIRE)) {
+		if (++s == scratches + SCRATCHES) {
+			return NULL;
+		}
 	}
-	return memory;
+	if (bytes > s->have) {
+		free(s->memory);
+		s->memory = malloc(bytes);
+		s->have = s->memory != NULL ? bytes : 0;
+	}
+	if (s->memory == NULL) {
+		scratch_give(s);
+		return NULL;
+	}
+	return s;
+}
+
+void
+isp_rest(void)
+{
+	for (struct scratch *s = scratches; s < scratches + SCRATCHES; s++) {
+		if (!__atomic_exchange_n(&s->taken, true, __ATOMIC_ACQUIRE)) {
+			free(s->memory);
+			s->memory = NULL;
+			s->have = 0;
+			scratch_give(s);
+		}
+	}
 }
 
 /* where a picture's column or row lies between two cells: the first of them, and the second's weight in 1/256ths */
@@ -1835,14 +1873,15 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	const size_t wide = gw + 2, plane = wide * gh;
 	const size_t line = (size_t)gw * 2 + 8, fine = 2 * (size_t)ncols;       /* a row of the sensor as it is read, and of its detail */
 	const size_t gathers = width / 8 + 1;
-	uint8_t *at = scratch(((size_t)ncols) * sizeof(float) + gathers * (2 * sizeof(struct gather) + sizeof(struct gather_three)) + (2 * (size_t)width + half) *
+	struct scratch *const own = scratch_take(((size_t)ncols) * sizeof(float) + gathers * (2 * sizeof(struct gather) + sizeof(struct gather_three)) + (2 * (size_t)width + half) *
 	    sizeof(uint32_t) + (3 * plane + 3 * wide + 2 * line + 2 * gh * wide + 2 * nrows * fine + 2 * fine + gh * wide + 2 * ((size_t)ncols + 2) + 3 * (size_t)ncols) * sizeof(int16_t) +
 	    (6 * (size_t)ncols + GATHER_ROOM + fine + GATHER_ROOM + 2 * (size_t)width + 3 * (size_t)half + (size_t)ncols * nrows) * sizeof(uint16_t) +
 	    3 * (size_t)ncols * nrows + sizeof(isp->gamma) * sizeof(uint16_t));
 
-	if (at == NULL) {
+	if (own == NULL) {
 		return false;
 	}
+	uint8_t *at = own->memory;
 #define TAKE(type, n) ((type *)(void *)(at += (n) * sizeof(type)) - (n))
 	struct gather *by_cell = TAKE(struct gather, gathers), *by_pixel = TAKE(struct gather, gathers);
 	struct gather_three *by_colour = TAKE(struct gather_three, gathers);
@@ -2056,6 +2095,7 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 		mixed[2 * (size_t)ncols] = 0;           /* (what a pair at the end finds after it, with a weight of 0) */
 		gather_colours(mixed, mixed + ncols, by_colour, col_c, col_cw, half, o);
 	}
+	scratch_give(own);
 	return true;
 }
 

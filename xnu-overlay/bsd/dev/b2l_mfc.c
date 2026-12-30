@@ -22,7 +22,7 @@
  *
  * Round 151: the same block encodes (b2l_mfc_enc.c, over the decoder's lock and this file's tables).
  *
- * Not here: other clock rates (the block runs at what the boot chain left; a rate brings a voltage with it), the
+ * Its rate comes from the firmware, with the voltage for it (round 174, b2l_rate_video() of B2LMali.cpp). Not here: the
  * multimedia cache in front of the block (off: everything passes it), the interrupt (answers are polled).
  * b2l_mfc=0 leaves all of it out, b2l_mfc=2 leaves HEVC out. Log lines start with "B2L MFC:".
  */
@@ -40,6 +40,7 @@
 #include "mfc/hakios.mfc_fw.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern bool b2l_rate_video(bool on);            /* iokit/Kernel/arm/B2LMali.cpp */
 extern void delay(int usec);
 extern void IOSleep(unsigned milliseconds);
 extern void b2l_sha256(const void *, size_t, uint8_t[32]);
@@ -120,6 +121,7 @@ static volatile uint8_t *sysreg;
 static uint8_t *window;
 static uint32_t *tables;
 static void *window_memory, *tables_memory;
+static bool fresh;                              /* no firmware has had the window yet: every zero of it is still to go to RAM */
 static bool translating;                        /* both SysMMUs read back as on */
 static struct b2l_mfc_block block;
 
@@ -349,6 +351,32 @@ tables_make(void)
 		return false;
 	}
 	b2l_mfc_out(tables, B2L_MFC_TABLE_BYTES);
+	fresh = true;
+	return true;
+}
+
+/* given back; the block does not run, or never had it */
+static void
+tables_end(void)
+{
+	if (tables_memory != NULL) {
+		b2l_mfc_memory_free(tables_memory);
+	}
+	if (window_memory != NULL) {
+		b2l_mfc_memory_free(window_memory);
+	}
+	tables = NULL;
+	window = NULL;
+	tables_memory = window_memory = NULL;
+}
+
+bool
+b2l_mfc_room(void)
+{
+	if (tables == NULL && !tables_make()) {
+		tables_end();
+		return false;
+	}
 	return true;
 }
 
@@ -404,6 +432,7 @@ domain_open(void)
 		say("power: the monitor did not open the domain: nothing of the block is touched\n");
 		return false;
 	}
+	(void)b2l_rate_video(true);             /* (unanswered: the boot chain's 134 MHz, which will do) */
 	wr(cmu_top, TOP_GATE_MFC, rd(cmu_top, TOP_GATE_MFC) | TOP_GATE_MANUAL | TOP_GATE_ON);
 	wr(cmu_top, TOP_GATE_WFD, rd(cmu_top, TOP_GATE_WFD) | TOP_GATE_MANUAL | TOP_GATE_ON);
 	if (cmu_mfc == NULL) {
@@ -473,7 +502,8 @@ block_on(void)
  * Round 171: and off. The boot chain leaves the domain with power, so it had it from the start to the end whether a film was ever
  * played or not; Samsung's kernel takes it away at the last client's end. Nobody has the block and its sessions are closed: its
  * processor stops, the SysMMUs let nothing through, what the domain forgets is kept (the list is Samsung's), the monitor is told and
- * the power goes. False: it has its power still, and is not asked again. The next b2l_mfc_start() begins from nothing.
+ * the power goes. False: it has its power still, and is not asked again. The next b2l_mfc_start() begins from nothing: so the window's
+ * 32 MB and the tables go back as well (round 174), once nothing is left that could reach them.
  */
 bool
 b2l_mfc_stop(void)
@@ -506,6 +536,8 @@ b2l_mfc_stop(void)
 		if (wait_bits(pmu, PMU_MFC_STATUS, 1, 0, 20000)) {
 			wr(cmu_top, TOP_GATE_MFC, top_found[0]);
 			wr(cmu_top, TOP_GATE_WFD, top_found[1]);
+			(void)b2l_rate_video(false);
+			tables_end();
 			return true;
 		}
 		wr(pmu, PMU_MFC_CONFIG, rd(pmu, PMU_MFC_CONFIG) | 1);
@@ -595,7 +627,9 @@ firmware_start(uint32_t size)
 		return false;
 	}
 	/* the firmware, and every zero around it; the second time what a session has of its own is no news to it */
-	b2l_mfc_out(window, starts++ == 0 ? B2L_MFC_WINDOW_BYTES : MFC_FW_ROOM + MFC_FW_DEV_CONTEXT);
+	b2l_mfc_out(window, fresh ? B2L_MFC_WINDOW_BYTES : MFC_FW_ROOM + MFC_FW_DEV_CONTEXT);
+	fresh = false;
+	starts++;
 	wr(regs, RISC2HOST_CMD, 0);
 	wr(regs, HOST2RISC_CMD, 0);
 	for (uint32_t i = 0; i < 1024; i++) {
@@ -641,18 +675,11 @@ b2l_mfc_start(void)
 	uint32_t size;
 
 	/* the memory and the file first: nothing of the hardware is touched for a phone without either */
-	if (starts != 0) {
+	if (tables != NULL && !fresh) {
 		bzero(window, MFC_FW_ROOM + MFC_FW_DEV_CONTEXT);
 	}
-	if ((tables == NULL && !tables_make()) || (size = firmware_read(window)) == 0) {
-		if (tables_memory != NULL) {
-			b2l_mfc_memory_free(tables_memory);
-		}
-		if (window_memory != NULL) {
-			b2l_mfc_memory_free(window_memory);
-		}
-		tables = NULL;
-		tables_memory = window_memory = NULL;
+	if (!b2l_mfc_room() || (size = firmware_read(window)) == 0) {
+		tables_end();
 		say("the block is not switched on; video stays in software\n");
 		return NULL;
 	}

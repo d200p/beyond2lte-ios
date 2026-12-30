@@ -130,7 +130,7 @@ int main(void) {
 
 # b2l_net.c counts both ways with it, starts again at each link, and says both in its report
 assert '#include "b2l_net_kinds.h"' in NET
-assert NET.count('b2l_net_kind(&b2l_net_kinds_out, b2l_net_frames[slot], length);') == 1
+assert NET.count('b2l_net_kind(&b2l_net_kinds_out, frame, length);') == 1
 assert NET.count('b2l_net_kind(&b2l_net_kinds_in, frame, length);') == 1
 assert 'bzero(&b2l_net_kinds_out, sizeof(b2l_net_kinds_out));' in NET and 'bzero(&b2l_net_kinds_in, sizeof(b2l_net_kinds_in));' in NET
 assert "for (unsigned d = 0; d < 2 && (!up || told <= 5 || told % 10 == 0); d++) {" in NET

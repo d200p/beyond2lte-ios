@@ -48,8 +48,7 @@ struct IOMobileFramebufferUserClient {
 };
 struct Clients { IOMobileFramebufferUserClient *c[2]; unsigned getCount() { return 2; } void *getObject(unsigned i) { return c[i]; } };
 struct AppleCLCD : OSObject {
-	IOTimerEventSource *fVsync; uint64_t fVsyncCount; bool fVsyncRuns; uint8_t *fProbe; IOLock *fLock; Clients *fClients;
-	void probeTick() {}
+	IOTimerEventSource *fVsync; uint64_t fVsyncCount; bool fVsyncRuns; IOLock *fLock; Clients *fClients;
 	void vsyncStart();
 	unsigned listened; void toldListen() { assert(locked); listened++; }
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);

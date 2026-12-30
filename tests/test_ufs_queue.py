@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 DEV = ROOT / 'xnu-overlay/bsd/dev'
@@ -965,12 +966,19 @@ def build_and_run(source, part, quiet=False):
 
 def main():
     part = sys.argv[1:2] or os.environ.get('B2L_UFS_PART', '').split()
-    code = build_and_run(source_of(), part)
-    assert code == 0, code
-    if not part or part == ['4']:
-        for changed in BROKEN:
+    # Round 174: "broken/1" to "broken/4", a quarter each of the drivers broken on purpose. One that hangs is given up after 300 s, and
+    # all of them after the fourth part went over the 15 minutes a test has there.
+    share = int(part[0].split('/')[1]) if part and part[0].startswith('broken/') else 0
+    if not share:
+        code = build_and_run(source_of(), part)
+        assert code == 0, code
+    if not part or share:
+        those = BROKEN[share - 1::4] if share else BROKEN
+        for changed in those:
+            began = time.monotonic()
             assert build_and_run(source_of(changed), ['1' if 'again' in changed[0] or 'refusal' in changed[0] else '4'], True) != 0, 'not noticed: ' + changed[0]
-        print(f'UFS queue: {len(BROKEN)} drivers broken on purpose, all noticed')
+            print(f'{changed[0]}: noticed, {time.monotonic() - began:.0f} s', flush=True)
+        print(f'UFS queue: {len(those)} drivers broken on purpose, all noticed')
 
 
 if __name__ == '__main__':

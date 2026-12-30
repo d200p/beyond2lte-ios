@@ -16,13 +16,11 @@
  * space makes HID devices of its own (CarPlay's touch screen, knob, buttons).
  *
  * Hardware drivers feed them through the C entry points b2l_hid_key()
- * and b2l_hid_touch(). Boot-arg b2lhidtest=N (seconds) presses Home
- * every N seconds, to test the event path without input hardware.
+ * and b2l_hid_touch().
  */
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <IOKit/IOService.h>
-#include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSArray.h>
 #include <pexpert/pexpert.h>
 
@@ -363,11 +361,6 @@ protected:
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Csmr_ConsumerControl; }
 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 1; }
-private:
-	static void testFired(OSObject *owner, IOTimerEventSource *sender);
-	IOTimerEventSource *fTest;
-	UInt32 fTestSecs;
-	UInt32 fTestCount;
 };
 OSDefineMetaClassAndStructors(B2LHIDButtons, IOHIDEventService);
 
@@ -427,22 +420,6 @@ B2LHIDButtons::key(UInt32 usage, bool down)
 		    _clients ? _clients->getCount() : 0);
 		dispatchEvent(event);
 		event->release();
-	}
-}
-
-void
-B2LHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
-{
-	B2LHIDButtons *self = (B2LHIDButtons *)owner;
-
-	/*
-	 * Home (Menu) press, then the release 100 ms later; Setup's "Hello"
-	 * screen waits for it. Even counts press, odd counts release.
-	 */
-	bool press = (self->fTestCount & 1) == 0;
-	self->key(kHIDUsage_Csmr_Menu, press);
-	if (++self->fTestCount < 60) {
-		sender->setTimeoutMS(press ? 100 : self->fTestSecs * 1000);
 	}
 }
 

@@ -470,6 +470,10 @@ codec_test(uint32_t codec)
 static int
 block_ready(void)
 {
+	/* a moment without memory is no fault of the block's: this client is decoded in software, the next one asks again */
+	if (block_state != BLOCK_FAILED && (asleep || block_state == BLOCK_OFF) && !b2l_mfc_room()) {
+		return ENXIO;
+	}
 	if (asleep && (block_state == BLOCK_FIRMWARE || block_state == BLOCK_READY)) {  /* what the tests said stays true */
 		const bool first = !woken;
 		uint64_t from = mach_absolute_time(), ns;

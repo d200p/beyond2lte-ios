@@ -14,6 +14,8 @@
  * A touch, and it listens from the next pass of the loop. Never with a car: no Bluetooth link, and no picture
  * encoded lately, whichever display is on. A link the network ends while the radio may sleep, or within five seconds, counts against it: after
  * two it listens until the phone starts again.
+ * Round 174: not a link on which it slept for two hours and more (most networks renew a key every hour, and that went well too): it ends
+ * because the phone is carried out of its reach. That was counted, and after leaving home and work once each the chip slept no more.
  *
  * Nothing but C's own types: tests/test_wifi_doze.py compiles this file as it is.
  */
@@ -27,6 +29,7 @@
 #define B2L_DOZE_STREAM         100u
 #define B2L_DOZE_BLAME_MS       5000u
 #define B2L_DOZE_LOSSES         2u
+#define B2L_DOZE_PROVED_MS      7200000u
 
 struct b2l_wifi_doze {
 	uint32_t still;                 /* quiet since then */
@@ -92,7 +95,7 @@ b2l_wifi_doze_ms(const struct b2l_wifi_doze *d, uint32_t now)
 static inline int
 b2l_wifi_doze_blamed(const struct b2l_wifi_doze *d, uint32_t now)
 {
-	return d->on || (d->ever && now - d->ended < B2L_DOZE_BLAME_MS);
+	return b2l_wifi_doze_ms(d, now) < B2L_DOZE_PROVED_MS && (d->on || (d->ever && now - d->ended < B2L_DOZE_BLAME_MS));
 }
 
 #endif

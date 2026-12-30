@@ -1693,8 +1693,8 @@ at backboardd's `coreanimation.display` thread: every 20 ms that thread was
 held and stopped so that its stack could be read, fifty times a second, on
 the one thread every frame goes through. The PC sampler looked at the
 process's name in every timer interrupt. Nobody has read either since round
-130. Both are off now and are asked for by hand: `b2l_pcs=1` for the PC
-sampler, `b2l_stack=1` for the stacks, with `b2l_pcs_app=` and
+130. Both went off; the PC sampler is gone since round 174, the stacks are
+asked for by hand: `b2l_stack=1`, with `b2l_pcs_app=` and
 `b2l_stack_thread=` as before. (The paragraph of round 91 above describes
 the old default.)
 
@@ -2371,3 +2371,22 @@ strings of the library's 365 methods with iOS's own; the rest agree.
   above the low four say in what order the memory would go. They are taken now, and a state that still is not known is written down.
 - **Whose memory.** iOS ends the icons' program at 111 MB and the wallpapers' extension at 226, every few minutes. `patches/0111` says at
   that moment how much of it is the process's own and how much is mapped by drivers.
+
+### Round 174: memory that never went back
+
+Read whole, with nothing of it seen on the phone yet:
+
+- **A shader once read** (its bitcode as a tree, 20 to 40 times its bytes) stayed as long as its library, which for QuartzCore, RenderBox and
+  VideoToolbox is as long as the process. What is asked again of it, its stage and its constants, is kept beside; the tree goes when the process
+  has been quiet for three seconds.
+- **What goes last.** Panfrost's cache of buffers was emptied first and then filled again with what was let go after it. It is emptied last now,
+  and letting go of a texture wakes the thread that does it.
+- **A command buffer** lets go of its handlers and of what it used when its handlers have been called, as Metal does; one that named its own command
+  buffer kept a whole frame for good.
+- **A recorded command** is 80 bytes, not 976. A shared buffer is compared once a command buffer. The clock of the passes and OpenGL's self-test have
+  given their answers: `b2l_mtl_trace=1`, `B2L_EAGL_SELFTEST=1`.
+- **In the kernel**: a process's buffers are a list, not a table of 12,288 looked through at each job; the tiler's heap of the kernel's own
+  drawing is 4 MB; a surface is wiped once.
+
+Two trials for later, off: `b2l_tiler_barrier=0` and `b2l_idvs=1` take back what was done at boots 44 and 49 against triangles that got lost, whose
+cause was another one (boot 54).

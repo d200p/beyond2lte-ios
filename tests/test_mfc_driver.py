@@ -76,6 +76,8 @@ MUTANTS = [
     ("what the domain forgets not put back", BLOCK, "\t\twr(cmu_mfc, kept_at[i], kept[i]);\n", ""),
     ("SYSREG's word not put back", BLOCK, "\t\twr(sysreg, SYSREG_MFC_DRCG, kept[KEPT_CMU]);\n", ""),
     ("the last firmware's notes left there", BLOCK, "\t\tbzero(window, MFC_FW_ROOM + MFC_FW_DEV_CONTEXT);\n", ""),
+    ("the rate never asked for", BLOCK, "\t(void)b2l_rate_video(true); ", "\t"),
+    ("its voltage left up without power", BLOCK, "\t\t\t(void)b2l_rate_video(false);\n", ""),
     ("the first gates forgotten", BLOCK, "\t\t\twr(cmu_top, TOP_GATE_MFC, top_found[0]);\n", ""),
     ("a register of a domain that is off", BLOCK, "\treachable = false;\n\tanswer", "\tanswer"),
     ("no power for whoever has it", DECODER, "\t} else if (users != 0) {\n\t\talone = 0;\n", "\t} else if (0) {\n"),

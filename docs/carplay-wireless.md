@@ -520,8 +520,8 @@ last two labels of the name that begin with `_`. Never an address, an
 instance's or a host's name, a text record's words or a byte of data. The
 first 160 frames of each direction of each link, then only connections
 asked for, accepted or refused and "cannot be reached" (64 more), 1600 in a
-boot; `b2l_net_trace=0` turns it off. The car's link of boot 138 was 70
-frames in all.
+boot. The car's link of boot 138 was 70 frames in all. (Round 174: taken
+out; CarPlay works, and it cost every frame some words of text.)
 
 With it the seventh test reads one of four ways: the car never asks about
 `_carplay-ctrl._tcp` (it waits for something over iAP2 or Bluetooth); it
@@ -706,22 +706,9 @@ attached at 98.4 s when bluetoothd is up, and goes from "unavailable" to
 Nothing of the car's or of the network's is in these lines: no address, no
 name, no value of a parameter except the one number of 0x4E0D.
 
-**`B2L BLUETOOTH IAP2:`** (`b2l_iap2_trace.h`; boot argument
-`b2l_bt_iap2=0` turns it off). The bytes of the H4 stream are followed, in
-both directions, down to iAP2's control session: ACL fragments are put
-together, L2CAP's signalling channel says which service a channel is opened
-for and how the request was answered, RFCOMM frames say which channel opens,
-agrees, refuses or closes, and inside RFCOMM's data the iAP2 link packets are
-found by their start bytes. Said for each message: its direction, its number,
-its length and its parameters as number and length. For 0x4E0D the one value;
-for the car's identification (0x1D01) the two lists of message numbers, what
-it sends and what it takes; for 0x5703 nothing but that it went, because its
-parameters are the network's name and password. A link packet with the
-sequence number of the one before is "sent again" and its messages are not
-said twice. Each number is said three times for a session, the ones that
-matter (0x4E0D, 0x4E0E, 0x5702, 0x5703, the identification, the
-authentication) always; 900 lines a boot at most, and a line of sums every
-half minute while anything moved.
+**`B2L BLUETOOTH IAP2:`**, which said the numbers of iAP2's messages, is gone
+since round 174: what it was asked is answered below (round 144: half of 0x4E0E
+was missing; since then the car invites, and from boot 160 on CarPlay runs).
 
 **`B2L BLUETOOTH LINK:`** (`b2l_bt_links.h`). The life of each link from the
 controller's own events: made or failed with its status, encryption, role,

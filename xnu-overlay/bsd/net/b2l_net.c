@@ -12,15 +12,14 @@
  * The link is osfmk/arm64/b2l_wifi_diag.c, mode 25: its service loop, one kernel thread, is the only code that
  * touches the chip. Once the 4-way handshake is done and the keys are in, it calls b2l_net_attach (once) and
  * b2l_net_link; then b2l_net_input for every frame the network sends, and b2l_net_dequeue for the frames the stack
- * queued here. The stack's output only copies a frame into a queue of 64, so the stack never waits on the chip.
+ * queued here. The stack's output only puts a frame into a queue, so the stack never waits on the chip.
  *
  * Mode 25 shows it to iOS as wired Ethernet: configd names it and gives it a network service with DHCP, and the
  * system can route through it. Round 111, mode 26 (b2l_net_attach_wireless): en0 is a Wi-Fi interface (subfamily
  * Wi-Fi, registry entries under an IO80211Controller), made as soon as the radio is up with its link down, and
  * Apple80211's ioctls (SIOCGA80211/SIOCSA80211, from wifid) go to b2l_hakios_apple80211.c.
  *
- * Logged: counts, and of each link's first frames what kind they are (b2l_net_trace.h). No address (hardware, IPv4
- * or IPv6), no network name, no host name, ever.
+ * Logged: counts. No address (hardware, IPv4 or IPv6), no network name, no host name, ever.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -48,7 +47,6 @@
 
 #include "b2l_awdl.h"
 #include "b2l_net_kinds.h"
-#include "b2l_net_trace.h"
 
 extern void B2LNetRegistryStart(const char *name, const uint8_t *address, int wireless);
 extern void B2LNetRegistryVirtual(const char *name, const char *prefix, const char *role, const uint8_t *address, unsigned mtu);
@@ -76,8 +74,9 @@ void b2l_net_report(void);
  * phone's frames, TCP acknowledgements mostly, were dropped here; 256 holds such bursts (390 KB). */
 /* Round 136 (boot 139): 256 filled again. While 565 MB came in within a minute the radio's thread took about 630
  * frames a second from here and the stack gave it about 930: 18,212 of the phone's frames were dropped in that
- * minute, and whatever else the phone meant to send then went with them. 1024 (1.5 MB) holds a second of that;
- * why the thread takes so few is counted there now (b2l_wifi_diag.c, "sending:"), and here what a drop was for. */
+ * minute, and whatever else the phone meant to send then went with them. 1024 holds a second of that;
+ * why the thread takes so few is counted there now (b2l_wifi_diag.c, "sending:"), and here what a drop was for.
+ * Round 174: the stack's own packets wait here, not copies of them, which took 1.5 MB of memory for good. */
 #define B2L_NET_QUEUE           1024u
 
 static LCK_GRP_DECLARE(b2l_net_lck_grp, "b2l-net");
@@ -88,14 +87,13 @@ static int b2l_net_up;
 static int b2l_net_wireless;            /* mode 26: en0 is shown as Wi-Fi and answers Apple80211 */
 
 /* Frames from the stack, waiting for the service thread. Under b2l_net_lock. */
-static uint8_t b2l_net_frames[B2L_NET_QUEUE][B2L_NET_FRAME_MAX];
-static uint16_t b2l_net_lengths[B2L_NET_QUEUE];
+static mbuf_t b2l_net_packets[B2L_NET_QUEUE];
 static unsigned b2l_net_head, b2l_net_count;
 /* Round 136: why a frame was dropped (the link down, the queue full, or its size or its copy), and the most that waited. */
 static uint64_t b2l_net_drop_down, b2l_net_drop_full, b2l_net_drop_other;
 static unsigned b2l_net_deepest;
 
-/* What went through, by kind. Counted when a frame is queued (out) or handed up (in). */
+/* What went through, by kind. Counted when a frame is taken for the network (out) or handed up (in). */
 static struct b2l_net_counts {
 	uint64_t frames, bytes, dropped;
 	uint32_t arp, ipv4, ipv6, other, dhcp, dns, tcp_open;
@@ -106,79 +104,6 @@ static struct b2l_net_counts {
  * report made at a link's end is that link's own. */
 static struct b2l_net_kinds b2l_net_kinds_out, b2l_net_kinds_in;
 static unsigned b2l_net_links;
-
-/*
- * Round 135, after boot 138 (b2l_net_trace.h): the first frames of each link, each as a few words, a handful to a
- * line: "B2L NET: link 2 frames: 0.412< one 4 UDP 67>68 DHCP offer 342b; 0.431> all ARP ask (about itself) 42b".
- * The number is the seconds since the link came up; "<" came in, ">" went out. Of each link the first
- * B2L_NET_TRACE_FIRST frames of each direction, and after those the notable ones (a connection asked for, accepted
- * or refused, "cannot be reached") up to B2L_NET_TRACE_LATER; of a whole boot B2L_NET_TRACE_BOOT at most. The car's
- * link of boot 138 was 70 frames in all. Boot argument b2l_net_trace=0: none.
- */
-#define B2L_NET_TRACE_FIRST     160u
-#define B2L_NET_TRACE_LATER     64u
-#define B2L_NET_TRACE_BOOT      1600u
-#define B2L_NET_TRACE_LINE      512u    /* a line of the log is 640 at most */
-static LCK_MTX_DECLARE(b2l_net_trace_lock, &b2l_net_lck_grp);     /* one says at a time; taken before b2l_net_lock */
-static char b2l_net_trace_line[B2L_NET_TRACE_LINE];               /* under b2l_net_lock, as the counts below */
-static char b2l_net_trace_said[B2L_NET_TRACE_LINE];               /* under b2l_net_trace_lock */
-static unsigned b2l_net_trace_used, b2l_net_trace_first[2], b2l_net_trace_later, b2l_net_trace_boot;
-static uint64_t b2l_net_trace_since;
-static int b2l_net_trace_on = 1;
-
-/* With b2l_net_lock held: a frame of the link that is up. 1 when the line is long enough to be said. */
-static int
-b2l_net_trace_note(const uint8_t *frame, size_t length, int out)
-{
-	char words[B2L_NET_TRACE_WORDS];
-	uint64_t now = 0, ns = 0;
-
-	if (!b2l_net_trace_on || b2l_net_trace_boot >= B2L_NET_TRACE_BOOT ||
-	    (b2l_net_trace_first[out] >= B2L_NET_TRACE_FIRST && b2l_net_trace_later >= B2L_NET_TRACE_LATER)) {
-		return 0;
-	}
-	const unsigned notable = b2l_net_trace(frame, length, words, sizeof(words));
-	if (b2l_net_trace_first[out] < B2L_NET_TRACE_FIRST) {
-		b2l_net_trace_first[out]++;
-	} else if (notable & B2L_NET_TRACE_NOTABLE) {
-		b2l_net_trace_later++;
-	} else {
-		return 0;
-	}
-	b2l_net_trace_boot++;
-	clock_get_uptime(&now);
-	absolutetime_to_nanoseconds(now - b2l_net_trace_since, &ns);
-	const unsigned ms = (unsigned)(ns / 1000000u);
-	const int w = snprintf(b2l_net_trace_line + b2l_net_trace_used, sizeof(b2l_net_trace_line) - b2l_net_trace_used,
-	    "%s%u.%03u%c %s", b2l_net_trace_used ? "; " : "", ms / 1000u, ms % 1000u, out ? '>' : '<', words);
-	if (w > 0) {
-		b2l_net_trace_used += (unsigned)w;
-		if (b2l_net_trace_used >= sizeof(b2l_net_trace_line)) {
-			b2l_net_trace_used = sizeof(b2l_net_trace_line) - 1;
-		}
-	}
-	/* (room left for one more frame's words and its time, or the line is said) */
-	return b2l_net_trace_used + B2L_NET_TRACE_WORDS + 24 > sizeof(b2l_net_trace_line);
-}
-
-/* Say the frames that wait in the line. Never with b2l_net_lock held. */
-static void
-b2l_net_trace_say(void)
-{
-	unsigned link;
-
-	lck_mtx_lock(&b2l_net_trace_lock);
-	lck_mtx_lock(&b2l_net_lock);
-	memcpy(b2l_net_trace_said, b2l_net_trace_line, sizeof(b2l_net_trace_said));
-	b2l_net_trace_line[0] = 0;
-	b2l_net_trace_used = 0;
-	link = b2l_net_links;
-	lck_mtx_unlock(&b2l_net_lock);
-	if (b2l_net_trace_said[0] != 0) {
-		b2l_diag_record("B2L NET: link %u frames: %s\n", link, b2l_net_trace_said);
-	}
-	lck_mtx_unlock(&b2l_net_trace_lock);
-}
 
 /*
  * Count a frame by kind: ARP, IPv4, IPv6 or other; among IPv4 frames, DHCP (UDP 68 to 67 out, 67 to 68 in), DNS
@@ -222,31 +147,25 @@ b2l_net_tally(struct b2l_net_counts *c, const uint8_t *frame, size_t length, int
 }
 
 /*
- * Output callback: a frame from the stack, an mbuf chain that starts with the Ethernet header. It is copied into the
- * queue for the service thread, or dropped when the link is down or the queue is full, and freed here either way.
+ * Output callback: a frame from the stack, an mbuf chain that starts with the Ethernet header. It waits in the queue
+ * for the service thread, which frees it, or is dropped here when the link is down or the queue is full.
  */
 static errno_t
 b2l_net_output(ifnet_t ifp, mbuf_t packet)
 {
 	const size_t length = mbuf_pkthdr_len(packet);
-	int queued = 0, say = 0;
+	int queued = 0;
 
 	if (b2l_net_up) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 	}
 	lck_mtx_lock(&b2l_net_lock);
 	if (b2l_net_up && length >= ETHER_HDR_LEN && length <= B2L_NET_FRAME_MAX && b2l_net_count < B2L_NET_QUEUE) {
-		const unsigned slot = (b2l_net_head + b2l_net_count) % B2L_NET_QUEUE;
-		if (mbuf_copydata(packet, 0, length, b2l_net_frames[slot]) == 0) {
-			b2l_net_lengths[slot] = (uint16_t)length;
-			b2l_net_count++;
-			b2l_net_tally(&b2l_net_out, b2l_net_frames[slot], length, 1);
-			b2l_net_kind(&b2l_net_kinds_out, b2l_net_frames[slot], length);
-			say = b2l_net_trace_note(b2l_net_frames[slot], length, 1);
-			queued = 1;
-			if (b2l_net_count > b2l_net_deepest) {
-				b2l_net_deepest = b2l_net_count;
-			}
+		b2l_net_packets[(b2l_net_head + b2l_net_count) % B2L_NET_QUEUE] = packet;
+		b2l_net_count++;
+		queued = 1;
+		if (b2l_net_count > b2l_net_deepest) {
+			b2l_net_deepest = b2l_net_count;
 		}
 	}
 	if (!queued) {
@@ -260,16 +179,13 @@ b2l_net_output(ifnet_t ifp, mbuf_t packet)
 		}
 	}
 	lck_mtx_unlock(&b2l_net_lock);
-	if (say) {
-		b2l_net_trace_say();
-	}
 	if (queued) {
 		b2l_wake_pin_kick(7);           /* round 171: the radio's chip may be asleep, and its thread with it */
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
 	} else {
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
+		mbuf_freem(packet);
 	}
-	mbuf_freem(packet);
 	return 0;
 }
 
@@ -283,25 +199,44 @@ b2l_net_waiting(void)
 	return waiting;
 }
 
-/* The next frame for the network, copied into `frame`: its length, or 0 when none waits. */
-unsigned
-b2l_net_dequeue(uint8_t *frame, unsigned room)
+/* The packet that has waited longest, the caller's from here on; NULL: none waits. */
+static mbuf_t
+b2l_net_take(void)
 {
-	unsigned length = 0;
+	mbuf_t packet = NULL;
 
 	lck_mtx_lock(&b2l_net_lock);
 	if (b2l_net_count != 0) {
-		length = b2l_net_lengths[b2l_net_head];
-		if (length <= room) {
-			memcpy(frame, b2l_net_frames[b2l_net_head], length);
-		} else {
-			length = 0;             /* cannot happen: room is a whole frame */
-		}
+		packet = b2l_net_packets[b2l_net_head];
 		b2l_net_head = (b2l_net_head + 1) % B2L_NET_QUEUE;
 		b2l_net_count--;
 	}
 	lck_mtx_unlock(&b2l_net_lock);
-	return length;
+	return packet;
+}
+
+/* The next frame for the network, copied into `frame`: its length, or 0 when none waits. The radio's thread alone, as the reports. */
+unsigned
+b2l_net_dequeue(uint8_t *frame, unsigned room)
+{
+	mbuf_t packet;
+
+	while ((packet = b2l_net_take()) != NULL) {
+		const size_t length = mbuf_pkthdr_len(packet);
+		const int whole = length <= room && mbuf_copydata(packet, 0, length, frame) == 0;
+
+		mbuf_freem(packet);
+		if (whole) {
+			b2l_net_tally(&b2l_net_out, frame, length, 1);
+			b2l_net_kind(&b2l_net_kinds_out, frame, length);
+			return (unsigned)length;
+		}
+		lck_mtx_lock(&b2l_net_lock);
+		b2l_net_out.dropped++;
+		b2l_net_drop_other++;
+		lck_mtx_unlock(&b2l_net_lock);
+	}
+	return 0;
 }
 
 /*
@@ -335,12 +270,6 @@ b2l_net_input(const uint8_t *frame, unsigned length)
 	mbuf_pkthdr_setlen(packet, length);
 	b2l_net_tally(&b2l_net_in, frame, length, 0);
 	b2l_net_kind(&b2l_net_kinds_in, frame, length);
-	lck_mtx_lock(&b2l_net_lock);
-	const int say = b2l_net_up && b2l_net_trace_note(frame, length, 0);
-	lck_mtx_unlock(&b2l_net_lock);
-	if (say) {
-		b2l_net_trace_say();
-	}
 	/* As Ethernet drivers do before ifnet_input: note the header, then step over it. */
 	header = mbuf_data(packet);
 	mbuf_pkthdr_setrcvif(packet, b2l_net_ifp);
@@ -475,27 +404,26 @@ b2l_net_link_event(ifnet_t ifp, uint32_t code)
 void
 b2l_net_link(int up)
 {
+	mbuf_t packet;
+
 	if (b2l_net_ifp == NULL || !up == !b2l_net_up) {
 		return;
 	}
-	b2l_net_trace_say();            /* what waits is the link's that was: said under its number */
 	lck_mtx_lock(&b2l_net_lock);
 	b2l_net_up = up != 0;
 	if (!up) {
 		b2l_net_out.dropped += b2l_net_count;   /* what waited goes nowhere */
 		b2l_net_drop_down += b2l_net_count;
-		b2l_net_head = b2l_net_count = 0;
 	} else {
 		/* round 135: this link's own counts by kind */
 		bzero(&b2l_net_kinds_out, sizeof(b2l_net_kinds_out));
 		bzero(&b2l_net_kinds_in, sizeof(b2l_net_kinds_in));
 		b2l_net_links++;
-		/* and its own first frames, timed from now */
-		PE_parse_boot_argn("b2l_net_trace", &b2l_net_trace_on, sizeof(b2l_net_trace_on));
-		b2l_net_trace_first[0] = b2l_net_trace_first[1] = b2l_net_trace_later = 0;
-		clock_get_uptime(&b2l_net_trace_since);
 	}
 	lck_mtx_unlock(&b2l_net_lock);
+	while (!up && (packet = b2l_net_take()) != NULL) {
+		mbuf_freem(packet);
+	}
 	uint64_t now, ns;
 	clock_get_uptime(&now);
 	absolutetime_to_nanoseconds(now, &ns);
@@ -782,7 +710,6 @@ b2l_net_report(void)
 	if (b2l_net_ifp == NULL) {
 		return;
 	}
-	b2l_net_trace_say();            /* a line that is not full does not wait past a report */
 	lck_mtx_lock(&b2l_net_lock);
 	out = b2l_net_out;
 	in = b2l_net_in;

@@ -251,7 +251,7 @@ layout, one quad per indexed draw as Core Animation does, as non-indexed
 draws, as two draws per quad, as one draw for all, with the triangle that
 uses vertex 3 first, and with scissor and blending on; plus the texture
 coordinates as colour. The pixels are read back and the middle of every
-triangle checked, three runs per way (`B2L_EAGL_SELFTEST=0` skips it).
+triangle checked, three runs per way (since round 174 with `B2L_EAGL_SELFTEST=1` only).
 
 Boot 53 also explained the crash after the screen went off and on (boots 49,
 51, 53): the push_surface hook left the display surfaces on the context's

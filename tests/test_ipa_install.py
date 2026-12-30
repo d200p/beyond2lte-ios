@@ -192,6 +192,12 @@ with tempfile.TemporaryDirectory(prefix='b2l-ipa-') as d:
     assert install(pack('fuori.ipa', [('Payload/Prova.app/../../../fuori', b'x', 0o100644)])).startswith('refused')
     assert install(pack('legame.ipa', [('Payload/Prova.app/via', b'../../../..', 0o120777)])).startswith('refused')
     assert install(pack('dentro.ipa', [('Payload/Prova.app/dati/legame/x', b'x', 0o100644)])).startswith('signed')
+    # round 174: links through links, each good by its words: the app, the folder above it, the one above that
+    chain = [('Payload/Prova.app/dati/altri/su', b'../..', 0o120777), ('Payload/Prova.app/dati/altri/via', b'su/..', 0o120777),
+             ('Payload/Prova.app/dati/altri/oltre', b'via/..', 0o120777)]
+    assert install(pack('catena.ipa', chain + [('Payload/Prova.app/dati/altri/oltre/nuova/', b'', 0o040755)])).startswith('refused')
+    assert install(pack('catena2.ipa', chain + [('Payload/Prova.app/dati/altri/oltre/nuova/x', b'x', 0o100644)])).startswith('refused')
+    assert not (d / 'nuova').exists()
     assert install(pack('due.ipa', [('Payload/Altra.app/x', b'x', 0o100644)])).startswith('refused')
     assert install(pack('senza.ipa', without=('Payload/Prova.app/Info.plist',))) == 'no app'
     assert install(pack('monca.ipa', without=('Payload/Prova.app/Prova',))) == 'program 1'

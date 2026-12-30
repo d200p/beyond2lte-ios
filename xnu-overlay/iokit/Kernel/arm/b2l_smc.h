@@ -9,7 +9,14 @@
  * charge (0x1000331e4). What this charger does with it: b2l_charge.h's `until', which stops there and begins again two under it. It
  * does not empty a battery on the cable, so bit 1 is heard and not followed.
  *
- * Every other key is answered as a chip that has none of the name (0x84). Nothing but C's own types here: tests/test_smc.py.
+ * Every other key is answered as a chip that has none of the name (0x84).
+ *
+ * Round 174: thermalmonitord hands the chip its temperatures, in up to six groups of a key each, about every five seconds
+ * (0x1000034c8..0x100003608): 168 bytes in and out, the same places, up to 120 of value. It was refused, and said so in iOS's log
+ * each time, 4941 lines in six hours. An SMC keeps what is written to a key for whoever asks after it: so does this one, for groups
+ * (names that begin with z) alone. Nobody asks here; the phone's own guards read its own sensors.
+ *
+ * Nothing but C's own types here: tests/test_smc.py.
  */
 #ifndef B2L_SMC_H
 #define B2L_SMC_H
@@ -29,6 +36,44 @@
 #define B2L_SMC_LEAST           50              /* no lower than this, whoever asks */
 
 struct b2l_smc_limit { uint8_t percent, how; };
+
+#define B2L_SMC_WIDE_BYTES      168u
+#define B2L_SMC_WIDE_VALUE      (B2L_SMC_WIDE_BYTES - B2L_SMC_AT_VALUE)
+#define B2L_SMC_GROUPS          8u
+struct b2l_smc_groups { struct { uint32_t key, size; uint8_t value[B2L_SMC_WIDE_VALUE]; } group[B2L_SMC_GROUPS]; };
+
+/* One of the wide ones */
+static inline void
+b2l_smc_ask_wide(struct b2l_smc_groups *g, const uint8_t in[B2L_SMC_WIDE_BYTES], uint8_t out[B2L_SMC_WIDE_BYTES])
+{
+	const uint8_t ask = in[B2L_SMC_AT_ASK];
+	uint32_t key, size;
+	unsigned i = 0;
+
+	memset(out, 0, B2L_SMC_WIDE_BYTES);
+	memcpy(&key, in, sizeof(key));
+	memcpy(&size, in + B2L_SMC_AT_SIZE, sizeof(size));
+	memcpy(out, &key, sizeof(key));
+	while (i < B2L_SMC_GROUPS && g->group[i].key != key && g->group[i].key != 0) {
+		i++;
+	}
+	if (key >> 24 != 'z' || i == B2L_SMC_GROUPS || (ask != 6 && (g->group[i].key == 0 || (ask != 5 && ask != 9)))) {
+		out[B2L_SMC_AT_RESULT] = B2L_SMC_NO_SUCH_KEY;
+		return;
+	}
+	if (ask == 6) {
+		if (size == 0 || size > B2L_SMC_WIDE_VALUE) {
+			out[B2L_SMC_AT_RESULT] = B2L_SMC_WRONG_SIZE;
+			return;
+		}
+		g->group[i].key = key;
+		g->group[i].size = size;
+		memcpy(g->group[i].value, in + B2L_SMC_AT_VALUE, size);
+	} else if (ask == 5) {
+		memcpy(out + B2L_SMC_AT_VALUE, g->group[i].value, g->group[i].size);
+	}
+	memcpy(out + B2L_SMC_AT_SIZE, &g->group[i].size, sizeof(uint32_t));
+}
 
 /* `until' for the charger: 100, all of it, when there is no limit. */
 static inline int

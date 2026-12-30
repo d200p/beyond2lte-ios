@@ -217,6 +217,8 @@ void isp_light(struct isp *isp, float cct, float room);
  */
 void isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range);
+/* a camera closes: the memory isp_render_nv12() keeps from one picture to the next, given back; the next picture makes it again */
+void isp_rest(void);
 void isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out, size_t stride,
     uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row);
 /*

@@ -170,7 +170,9 @@ blk_drop_all(struct apfs_w *w)
 	}
 	w->blocks = w->blocks_tail = NULL;
 	w->nblocks = w->ndirty = 0;
-	memset(w->hash, 0, sizeof(w->hash));
+	if (w->hash != NULL) {
+		memset(w->hash, 0, APFS_W_HASH * sizeof(*w->hash));
+	}
 }
 
 static void
@@ -640,7 +642,8 @@ apfs_w_open(struct apfs_w *w, const struct apfs_dev *dev)
 	memset(w, 0, sizeof(*w));
 	w->dev = *dev;
 	w->bs = APFS_NX_MINIMUM_BLOCK_SIZE;
-	if ((w->nxsb = apfs_alloc(w->bs)) == NULL || (blk = apfs_alloc(w->bs)) == NULL) {
+	if ((w->nxsb = apfs_alloc(w->bs)) == NULL || (blk = apfs_alloc(w->bs)) == NULL ||
+	    (w->hash = apfs_alloc(APFS_W_HASH * sizeof(*w->hash))) == NULL) {
 		err = ENOMEM;
 		goto out;
 	}
@@ -836,6 +839,9 @@ apfs_w_close(struct apfs_w *w)
 	io_free(w->pending, w->bs);
 	w->pending = NULL;
 	blk_drop_all(w);
+	if (w->hash != NULL) {
+		apfs_free(w->hash, APFS_W_HASH * sizeof(*w->hash));
+	}
 	if (w->chunk_bm != NULL) {
 		for (uint64_t i = 0; i < w->chunk_count; i++) {
 			if (w->chunk_bm[i] != NULL) {
@@ -1375,6 +1381,26 @@ apfs_w_take_io(struct apfs_w *w)
 	return l;
 }
 
+/*
+ * N writes put in the order of their places, each there once: what a transaction allocates lies together, and comes from the
+ * table the last one first -- no neighbour ever followed its own, and every block was a command, and a wait, of its own.
+ */
+static void
+io_sort(struct apfs_wio *v, uint32_t n)
+{
+	for (uint32_t gap = n / 2; gap != 0; gap /= 2) {
+		for (uint32_t i = gap; i < n; i++) {
+			const struct apfs_wio one = v[i];
+			uint32_t k = i;
+
+			for (; k >= gap && v[k - gap].addr > one.addr; k -= gap) {
+				v[k] = v[k - gap];
+			}
+			v[k] = one;
+		}
+	}
+}
+
 /* The blocks before the superblock, a flush, the superblock's, a flush: the order that keeps the last checkpoint whole */
 int
 apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wiolist *l)
@@ -1386,6 +1412,7 @@ apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wioli
 	if (run == NULL) {
 		return ENOMEM;
 	}
+	io_sort(l->v, l->super_from < l->n ? l->super_from : l->n);     /* (what comes before the first flush has no order) */
 	for (uint32_t i = 0; i < l->n && err == 0;) {
 		uint32_t j = i + 1;
 
@@ -1520,8 +1547,12 @@ apfs_w_commit(struct apfs_w *w)
 			return err;
 		}
 	}
-	/* 4. every other block the transaction changed (the internal pool's frees above are in the queue now) */
-	for (struct apfs_wblk *b = w->blocks; b != NULL; b = b->lru_next) {
+	/*
+	 * 4. every other block the transaction changed (the internal pool's frees above are in the queue now). They are among
+	 * those used last: the walk stops at the last of them, not at the end of all that is held (64 MB, the lock held). One
+	 * allocated in this transaction is always one to write: here it ends to be new.
+	 */
+	for (struct apfs_wblk *b = w->blocks; b != NULL && w->ndirty != 0; b = b->lru_next) {
 		if (!b->dirty) {
 			continue;
 		}
@@ -1529,9 +1560,9 @@ apfs_w_commit(struct apfs_w *w)
 		if ((err = dev_write(w, b->addr, b->data)) != 0) {
 			return err;
 		}
-		b->dirty = false;
+		b->dirty = b->fresh = false;
+		w->ndirty--;
 	}
-	w->ndirty = 0;
 	/* 5. the ephemeral objects: the free queues' trees (their counts into the space manager), the reaper, the space manager */
 	if ((err = fq_build(w, APFS_SFQ_IP, &el)) != 0 || (err = fq_build(w, APFS_SFQ_MAIN, &el)) != 0) {
 		goto out;
@@ -1658,9 +1689,6 @@ apfs_w_commit(struct apfs_w *w)
 		w->durable = w->xid;
 	}
 	w->xid++;
-	for (struct apfs_wblk *b = w->blocks; b != NULL; b = b->lru_next) {
-		b->fresh = false;
-	}
 	w->allocated = w->freed = 0;
 	err = 0;
 	if (fq_flush(w, APFS_SFQ_IP) != 0 || fq_flush(w, APFS_SFQ_MAIN) != 0) {

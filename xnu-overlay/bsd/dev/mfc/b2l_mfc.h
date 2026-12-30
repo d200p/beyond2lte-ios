@@ -26,6 +26,8 @@ struct b2l_mfc_block {
 	uint32_t window_at, window_bytes;
 	uint32_t sessions, sessions_bytes;      /* the part of it a session may use */
 };
+/* the memory b2l_mfc_start() needs, and nothing of the hardware; false: there is none just now, the next one asks again */
+bool b2l_mfc_room(void);
 /* by the decoder, when the device is first opened and after every b2l_mfc_stop(); NULL: a step failed and was said */
 const struct b2l_mfc_block *b2l_mfc_start(void);
 /* round 171: the block without power, whether it was ever started or not; nobody has it. False: it keeps it until the next boot. */

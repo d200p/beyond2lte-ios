@@ -984,9 +984,11 @@ on_twist(void)
  */
 #define SWING_SAMPLES           160
 #define SWING_FROM              (25 * 256)      /* 25 degrees a second about any axis */
+#define SWING_FRESH_NS          100000000ll
+#define SWING_TURNED            60
 #define SWING_G                 65536ll         /* what v counts in one g */
 static int16_t swing[SWING_SAMPLES][8];         /* 4096 a g; 16 a degree a second; ms since the sample before, and since the turn's */
-static unsigned swinging;
+static unsigned swinging, swung;                /* samples kept, and those of them that turned */
 
 static void
 swing_note(const int32_t v[3], uint64_t ns)
@@ -1002,13 +1004,22 @@ swing_note(const int32_t v[3], uint64_t ns)
 	 * accelerometer is to feel the ground and little else from the first sample to the last; else it is begun again. */
 	const int64_t square = (int64_t)v[0] * v[0] + (int64_t)v[1] * v[1] + (int64_t)v[2] * v[2];
 	if (square < SWING_G * SWING_G / 100 * 85 || square > SWING_G * SWING_G / 100 * 115) {
-		swinging = 0;
+		swinging = swung = 0;
 		return;
 	}
-	if (swinging == 0 && twist.w[0] < SWING_FROM && twist.w[0] > -SWING_FROM && twist.w[1] < SWING_FROM && twist.w[1] > -SWING_FROM &&
-	    twist.w[2] < SWING_FROM && twist.w[2] > -SWING_FROM) {
+	/* Round 174: and with a turn read now. Boot 187's began with one of the gyroscope's last time on, seconds old, and was 160
+	 * samples of a phone lying still: a stale reading ends it, and one in which the phone hardly turned is begun again. */
+	const int64_t old = (int64_t)(ns - twist.w_ns);
+	if (old > SWING_FRESH_NS || old < -SWING_FRESH_NS) {
+		swinging = swung = 0;
 		return;
 	}
+	const bool turns = twist.w[0] >= SWING_FROM || twist.w[0] <= -SWING_FROM || twist.w[1] >= SWING_FROM || twist.w[1] <= -SWING_FROM ||
+	    twist.w[2] >= SWING_FROM || twist.w[2] <= -SWING_FROM;
+	if (swinging == 0 && !turns) {
+		return;
+	}
+	swung += turns;
 	for (int i = 0; i < 3; i++) {
 		swing[swinging][i] = (int16_t)(v[i] / 16);
 		swing[swinging][3 + i] = (int16_t)(twist.w[i] / 16);
@@ -1016,6 +1027,10 @@ swing_note(const int32_t v[3], uint64_t ns)
 	swing[swinging][6] = (int16_t)(since / 1000000 > 999 ? 999 : since / 1000000);
 	swing[swinging][7] = (int16_t)((int64_t)(ns - twist.w_ns) / 1000000);
 	if (++swinging < SWING_SAMPLES) {
+		return;
+	}
+	if (swung < SWING_TURNED) {
+		swinging = swung = 0;
 		return;
 	}
 	for (unsigned k = 0; k < SWING_SAMPLES; k += 2) {

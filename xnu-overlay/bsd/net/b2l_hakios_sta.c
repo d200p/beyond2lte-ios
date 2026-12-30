@@ -44,7 +44,7 @@
 
 extern void thread_set_thread_name(thread_t thread, const char *name);
 
-#define HEARD_MOST      128
+#define HEARD_MOST      48      /* (b2l_wifi_sta.c keeps no more) */
 #define CHANNELS_MOST   96
 
 static LCK_GRP_DECLARE(sta_lock_group, "hakios-sta");

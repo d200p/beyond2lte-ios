@@ -112,6 +112,7 @@ static bool trace_wanted(void) { return true; }
 static void probe_pixels(id o, id t, unsigned long n, unsigned i) { (void)o; (void)t; (void)n; (void)i; abort(); }
 static void watch_dump(struct cmdbuf_state *s, const char *when) { assert(s->status == CB_COMMITTED && when); }
 static void cmdbuf_show(id o, const struct cmdbuf_state *s) { (void)o; (void)s; abort(); }
+static void cmdbuf_let_go(struct cmdbuf_state *s) { assert(s->handled); }
 static uint64_t clock_us = 5000000;
 static uint64_t now_us(void) { return clock_us; }
 static uint32_t dice = 148;

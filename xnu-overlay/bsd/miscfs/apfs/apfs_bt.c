@@ -390,6 +390,7 @@ struct path {
 	struct tnode node[MAX_DEPTH];
 	uint32_t     idx[MAX_DEPTH];    /* in node[d], the child taken to node[d + 1] */
 	int          depth;             /* node[depth] is the leaf */
+	uint8_t      info[sizeof(((struct apfs_enode *)NULL)->info)];   /* what the root counts, as it was read */
 };
 
 static void
@@ -420,6 +421,9 @@ path_find(struct apfs_wtree *t, const void *key, uint32_t klen, struct path *p)
 			return err;
 		}
 		n = p->node[d].n;
+		if (d == 0) {
+			memcpy(p->info, n->info, sizeof(p->info));
+		}
 		if (n->level == 0) {
 			return 0;
 		}
@@ -546,13 +550,17 @@ split_plan(struct apfs_wtree *t, const struct apfs_enode *n, uint32_t *cut, int 
 
 /*
  * The path written from the leaf up, after the leaf's records changed: each node that no longer fits split, each
- * node written anew and its parent told its identifier, its first key, and a new sibling when it split.
+ * node written anew and its parent told its identifier, its first key, and a new sibling when it split. A parent told
+ * nothing it did not have stays as it is, where it is: in a tree of virtual nodes that is nearly every parent (the
+ * object map says where the child went), and each written was a new block, and a change of the object map, for nothing.
+ * The root also when what it counts changed.
  */
 static int
 path_write(struct apfs_wtree *t, struct path *p)
 {
 	struct apfs_w *w = t->w;
 	struct tnode right[SPLIT_MAX];
+	bool changed = true;            /* node[d] is not as it was read: where the path ends never is */
 	int nright = 0;
 	int err = 0;
 
@@ -562,6 +570,9 @@ path_write(struct apfs_wtree *t, struct path *p)
 		struct apfs_enode *n = tn->n;
 		uint64_t old_id = tn->id;
 
+		if (!changed && (d != 0 || memcmp(p->info, n->info, sizeof(p->info)) == 0)) {
+			continue;
+		}
 		/* what the level below left: new siblings to its right, in order */
 		for (int r = 0; r < nright; r++) {
 			uint8_t idv[8];
@@ -663,9 +674,11 @@ path_write(struct apfs_wtree *t, struct path *p)
 			struct apfs_enode *pn = p->node[d - 1].n;
 			uint32_t i = p->idx[d - 1];
 
-			if (tn->id != old_id || t->physical) {
+			changed = nright != 0;
+			if (tn->id != old_id) {
 				uint8_t idv[8];
 
+				changed = true;
 				memcpy(idv, &tn->id, 8);
 				if ((err = apfs_enode_set_val(pn, i, idv, 8)) != 0) {
 					goto out;
@@ -676,6 +689,7 @@ path_write(struct apfs_wtree *t, struct path *p)
 			    memcmp(apfs_enode_key(pn, i), apfs_enode_key(n, 0), n->rec[0].klen) != 0)) {
 				uint8_t v[8];
 
+				changed = true;
 				memcpy(v, apfs_enode_val(pn, i), 8);
 				apfs_enode_remove(pn, i);
 				if ((err = apfs_enode_insert(pn, i, apfs_enode_key(n, 0), n->rec[0].klen, v, 8)) != 0) {

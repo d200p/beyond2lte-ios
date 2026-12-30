@@ -31,6 +31,7 @@ struct componentname; struct vnode_attr;    /* mac_policy.h only names them, ins
 #include <pexpert/pexpert.h>
 #include <sys/vnode.h>
 #include <sys/fcntl.h>
+#include <sys/unistd.h>
 #include <sys/file.h>
 #include <sys/namei.h>
 #include <mach/mach_types.h>
@@ -250,9 +251,14 @@ b2l_locationd_end(void)
     return count;
 }
 
+extern int b2l_respawn_kept_pid;        /* b2l_exec_gpu_ui.h */
+
 static void
 b2l_sandbox_process_exit(proc_t process)
 {
+    /* the program that stays is gone (round 174): whoever gets its number next is to end as any other */
+    int kept = proc_pid(process);
+    (void)__atomic_compare_exchange_n(&b2l_respawn_kept_pid, &kept, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     b2l_sandbox_container_forget(proc_uniqueid(process));
     b2l_fence_forget(proc_uniqueid(process));
     /* launchd's own one: the Metal tests start children of the same name (userspace/b2l-gpu.c) */

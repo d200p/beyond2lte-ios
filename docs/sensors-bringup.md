@@ -114,6 +114,10 @@ right for one of them:
   locationd without the library, which has that bit because it is told the model,
   served the same request in the same boots and lived.
 
+  Round 174: its satellite receiver hangs on the same number. For 0x20 locationd writes
+  `CLGnssUnknownDevice` and never opens ours; the number is 0x23 for it, which has the same
+  sensors and an outside receiver ([location](location.md)). The programs keep 0x20.
+
 The library in the apps writes the word and the number where the frameworks keep
 them, before they first ask. It writes only in the images it was made for, by
 their UUID, so another build of iOS is as it was. SpringBoard is not told yet: it

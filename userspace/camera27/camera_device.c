@@ -2523,6 +2523,11 @@ worker(void *context)
 	}
 	stage_end(&stage);
 	photos_end(&s->photos);
+	isp_rest();
+	if (isp.tuning != NULL) {
+		free(isp.tuning->file);
+		free(isp.tuning);
+	}
 	free(w);
 	free(other);
 	free(buffer);

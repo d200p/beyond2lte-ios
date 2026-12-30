@@ -72,6 +72,7 @@ extern void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
 extern void b2l_pins_low(volatile uint32_t *bank, unsigned pin);
 extern int b2l_s2mpb02_read(uint8_t reg, uint8_t *value);                               /* iokit/Kernel/arm/B2LTorch.cpp */
 extern int b2l_s2mpb02_write(uint8_t reg, uint8_t value);
+extern bool b2l_rate_camera(bool on);                                                   /* iokit/Kernel/arm/B2LMali.cpp */
 
 void b2l_camera_init(void);
 int b2l_camera_open(struct proc *p);
@@ -1791,7 +1792,11 @@ clocks_back(void)
 	wr(cmu, CMU_QCH_DMA, cam.qch_was[1]);
 	wr(cmu, CMU_QCH_LINK(n), cam.qch_was[0]);
 	wr(cmu, CMU_BUS_USER, cam.user_was);
-	/* the divider first: the clock is never faster than it was asked to be */
+	/* the divider first: the clock is never faster than it was asked to be. The voltage goes when it is slow; and what the firmware
+	 * made of the clock then is as it was found once more */
+	wr(cmu_top, TOP_BUS_DIV, cam.top_div_was);
+	wr(cmu_top, TOP_BUS_MUX, cam.top_mux_was);
+	(void)b2l_rate_camera(false);
 	wr(cmu_top, TOP_BUS_DIV, cam.top_div_was);
 	wr(cmu_top, TOP_BUS_MUX, cam.top_mux_was);
 	wr(cmu_top, TOP_BUS_GATE, cam.top_gate_was);
@@ -2265,6 +2270,10 @@ domain_up(void)
 			say("the domain's divider stays busy (%#x)\n", rd(cmu, CMU_BUSP_DIV));
 			return false;
 		}
+	}
+	/* round 174: the voltage before the rate (B2LMali.cpp says what came of a bus that ran without) */
+	if (!b2l_rate_camera(true)) {
+		say("nobody answers for the bus's voltage: pictures may have wrong sites\n");
 	}
 	bits(cmu_top, TOP_BUS_MUX, 3, 0);
 	bits(cmu_top, TOP_BUS_DIV, 0xf, 0);

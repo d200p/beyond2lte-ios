@@ -6,8 +6,7 @@
  *     scripts/attach-bt-firmware.py (b2l_bt_slot.h); it is checked by its length and SHA-256;
  *   - "Wi-Fi's firmware is in" is this tree's b2l_wifi_dma_live (osfmk/arm64/b2l_wifi_diag.c);
  *   - round 136: the H4 worker says each link's life (b2l_bt_links.h: made, ended and why, how long each side had
- *     been silent, sniff mode, supervision timeout) and which iAP2 messages pass with an accessory
- *     (b2l_iap2_trace.h: numbers and lengths, never a value); boot-arg b2l_bt_iap2=0 turns the second off.
+ *     been silent, sniff mode, supervision timeout).
  *   - round 144: what bluetoothd's socket has no room for is kept and given again, never dropped in the middle of
  *     the stream; a bluetoothd that comes back does not get the tail of a packet that began before it.
  *   - round 149: iOS's Low Energy scans are translated for this chip (b2l_bt_lescan.h), and the line goes at 921600
@@ -76,7 +75,6 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 #include "b2l_bt_lescan.h"    /* S10 port, round 149 */
 #include "b2l_bt_links.h"     /* S10 port, round 136 */
 #include "b2l_bt_rest.h"      /* S10 port, round 164 */
-#include "b2l_iap2_trace.h"   /* S10 port, round 136 */
 
 /* Step 2: patch RAM file. S10 port: the slot below is part of the kernel image; a public build has it empty
  * (length 0) and the chip then stays on its ROM, which bluetoothd does not accept. State: 0 pending, 1 ready,
@@ -778,23 +776,14 @@ B2LBluetooth::publishEntry(const uint8_t address[6], bool ready)
 	return btEntry != nullptr;
 }
 
-/* S10 port, round 136: the links' lives and the iAP2 messages (b2l_bt_links.h, b2l_iap2_trace.h). Static: the second
- * is about 5 KB, too much for the worker's stack; the worker alone touches them (the transmit side under bt_lock). */
+/* S10 port, round 136: the links' lives (b2l_bt_links.h). The worker alone writes them. */
 static struct b2l_bt_links bt_links;
-static struct b2l_iap2 bt_iap2;
-static int bt_iap2_on = 1;                /* boot-arg b2l_bt_iap2 */
 static uint64_t
 bt_now_ms(void)
 {
 	uint64_t ns;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000000;
-}
-static void
-bt_iap2_say(void *, const char *line)
-{
-	const uint64_t now = bt_now_ms();       /* round 144: beside the times of en0's link, seconds since the start */
-	b2l_diag_record("B2L BLUETOOTH IAP2: %u.%03u %s\n", (unsigned)(now / 1000), (unsigned)(now % 1000), line);
 }
 
 /*
@@ -915,11 +904,7 @@ B2LBluetooth::h4Serve(void)
 	struct b2l_bt_traffic traffic = {}, said = {};
 	unsigned passes = 0, sums = 0;
 	unsigned quiet = 0;      /* milliseconds since a byte passed */
-	/* S10 port, round 136 */
-	PE_parse_boot_argn("b2l_bt_iap2", &bt_iap2_on, sizeof(bt_iap2_on));
 	PE_parse_boot_argn("b2l_bt_lescan", &bt_lescan_on, sizeof(bt_lescan_on));
-	b2l_iap2_begin(&bt_iap2, bt_iap2_say, NULL);
-	uint32_t iap2_said = 0;
 	char words[256];
 	/* S10 port, round 164 */
 	uint8_t ours[16];
@@ -955,15 +940,6 @@ B2LBluetooth::h4Serve(void)
 				}
 				said = traffic;
 			}
-			/* S10 port, round 136: and iAP2's sums, when a link packet passed since they were last said */
-			const uint32_t iap2_now = bt_iap2.packets[0] + bt_iap2.packets[1] + bt_iap2.unsaid;
-			if (iap2_now != iap2_said && sums < 120) {
-				iap2_said = iap2_now;
-				char all[400];
-				(void)b2l_iap2_sums(&bt_iap2, all, sizeof(all));
-				b2l_diag_record("B2L BLUETOOTH IAP2: %s; links: %u lines said, %u only counted\n", all, bt_links.lines,
-				    bt_links.unsaid);
-			}
 		}
 		const uint32_t unit = bt_unit;
 		if (unit != reader) {
@@ -983,9 +959,6 @@ B2LBluetooth::h4Serve(void)
 				start = got;     /* where this packet begins in buf */
 			}
 			buf[got++] = b;
-			if (bt_iap2_on) {       /* S10 port, round 136: before the push, which forgets where the byte is */
-				b2l_iap2_h4(&bt_iap2, B2L_IAP2_IN, rx.used ? rx.cap[0] : b, rx.used, b);
-			}
 			const bool whole = bt_h4_push(&rx, b);
 			if (whole) {
 				b2l_bt_traffic_in(&traffic, rx.cap);    /* S10 port, round 128 */
@@ -1100,9 +1073,6 @@ B2LBluetooth::h4Serve(void)
 			}
 			uint8_t b = bt_tx[bt_tx_tail++ % BT_TX_RING];
 			quiet = 0;
-			if (bt_iap2_on) {       /* S10 port, round 136 */
-				b2l_iap2_h4(&bt_iap2, B2L_IAP2_OUT, tx.used ? tx.cap[0] : b, tx.used, b);
-			}
 			wr(uart, U_TXH, b);
 			const bool sent = bt_h4_push(&tx, b);
 			if (sent) {

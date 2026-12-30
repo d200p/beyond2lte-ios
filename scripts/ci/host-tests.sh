@@ -50,6 +50,10 @@ python3 tests/test_ufs_queue.py 1 #290
 python3 tests/test_ufs_queue.py 2 #290
 python3 tests/test_ufs_queue.py 3 #290
 python3 tests/test_ufs_queue.py 4 #40
+python3 tests/test_ufs_queue.py broken/1 #200
+python3 tests/test_ufs_queue.py broken/2 #200
+python3 tests/test_ufs_queue.py broken/3 #200
+python3 tests/test_ufs_queue.py broken/4 #200
 python3 tests/test_camera_driver.py 1/3 #330
 python3 tests/test_camera_driver.py 2/3 #330
 python3 tests/test_camera_driver.py 3/3 #330
@@ -95,8 +99,8 @@ python3 tests/test_wifi_result_time.py
 python3 tests/test_wifi_assoc_done.py
 python3 tests/test_wifi_scan_plan.py
 python3 tests/test_net_kinds.py
+python3 tests/test_net_queue.py
 python3 tests/test_awdl.py
-python3 tests/test_net_trace.py
 python3 tests/test_necp_platform.py
 python3 tests/test_necp_signing.py
 python3 tests/test_ios27_answers.py
@@ -182,7 +186,6 @@ python3 tests/test_bt_lescan.py
 python3 tests/test_bt_rest.py
 python3 tests/test_bt_speed.py
 python3 tests/test_bt_links.py
-python3 tests/test_iap2_trace.py
 python3 tests/test_miss.py
 python3 tests/test_ycc.py
 python3 tests/test_pass_clock.py
@@ -263,6 +266,7 @@ python3 tests/test_bt_serve.py
 python3 tests/test_hid_client_lifetime.py
 python3 tests/test_fb_vsync.py
 python3 tests/test_surface_races.py
+python3 tests/test_surface_properties.py
 python3 tests/test_mali_recover.py
 python3 tests/test_mali_ask.py
 python3 tests/test_torch_heat.py

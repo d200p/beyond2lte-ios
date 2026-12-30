@@ -1452,6 +1452,12 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		if (sink < 0) {         /* B2L: audiomxd can start before the kernel has the device */
 			sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
 		}
+		/* B2L: and once a second: an amplifier's protection can end while a long sound plays, and its speaker is filtered here then */
+		static UInt32 since_asked;
+		if ((since_asked += frames) >= HAKIOS_AUDIO_RATE) {
+			since_asked = 0;
+			speaker_begins();
+		}
 		if (sink < 0 || !speaker_write(sink, buffer, frames)) {        /* S10 port: was write() */
 			refused += frames;
 		}

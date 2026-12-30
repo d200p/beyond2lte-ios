@@ -13,11 +13,17 @@ def body(name):
     return m.group(0)
 
 
+FACTS = re.search(r'^struct module_facts \{.*?^\};\n', SRC, re.S | re.M).group(0)
 FUNCTION = re.search(r'^struct b2l_mtl_function \{.*?^\};\n', SRC, re.S | re.M).group(0)
 LIBRARY = re.search(r'^struct b2l_mtl_library \{.*?^\};\n', SRC, re.S | re.M).group(0)
 SHARED = re.search(r'^struct shared_module \{.*?^\};\n\n#define MODULE_SHARED_FROM \d+u\n', SRC, re.S | re.M).group(0)
 KEPT = int(re.search(r'struct shared_module \*modules\[(\d+)\];', SRC).group(1))
 assert 'shared_modules_let_go(dev);' in body('trim_main')
+# round 174: every call that has a module's address in hand says so, or it could go meanwhile
+for user, times in (('library_facts', 1), ('function_arguments_off', 1), ('function_argument_buffer', 1), ('function_translate', 2)):
+    text = body(user)
+    assert text.count('library_module(') == times and text.index(', 1);') < text.index('library_module(') < text.rindex('library_module(') + 1 < text.index(', -1);'), user
+assert len(re.findall(r'(?<!static const struct air_module \*\n)\blibrary_module\(', re.sub(r'/\*.*?\*/', '', SRC, flags=re.S))) == 5
 PROGRAM = r"""
 #include <assert.h>
 #include <stdarg.h>
@@ -33,7 +39,8 @@ struct obj { int n; void (*gone)(void *); };
 #define MAX2(a, b) ((a) > (b) ? (a) : (b))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 struct shared_module;
-struct b2l_mtl_device { pthread_mutex_t modules_lock; struct shared_module *modules[KEPT]; };
+struct b2l_mtl_library;
+struct b2l_mtl_device { pthread_mutex_t modules_lock; struct shared_module *modules[KEPT]; pthread_mutex_t libraries_lock; struct b2l_mtl_library *libraries; unsigned reading; };
 typedef struct nir_shader nir_shader;
 struct air_shader_info { int unused; };
 struct air_module { int id; };
@@ -53,6 +60,7 @@ static void ralloc_free(void *p) { if (p != NULL) freed++; free(p); }
 static int munmap(void *p, size_t n) { (void)p; (void)n; return 0; }
 static void *ralloc_context(const void *c) { (void)c; return calloc(1, 16); }
 #define rzalloc_array(c, t, n) ((void)(c), (t *)calloc((n), sizeof(t)))
+#define rzalloc(c, t) rzalloc_array(c, t, 1)
 static char noted[256];
 static void b2l_drm_note(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(noted, sizeof(noted), f, a); va_end(a); }
 static bool b2l_drm_talks(void) { return true; }
@@ -84,8 +92,9 @@ static unsigned air_module_function_constants(void *c, const void *b, size_t n, 
 { (void)c; (void)b; (void)n; *o = NULL; whole++; return 0; }
 static unsigned air_module_function_constant_decls(void *c, const void *b, size_t n, struct air_constant_decl **o)
 { (void)c; (void)b; (void)n; *o = NULL; whole++; return 0; }
-""".replace('KEPT', str(KEPT)) + LIBRARY + SHARED + body('shared_module_destroy') + body('shared_module_get') + body('shared_modules_let_go') + \
-    body('library_destroy') + body('library_module') + body('library_module_unreadable') + FUNCTION + body('function_new') + r"""
+""".replace('KEPT', str(KEPT)) + LIBRARY + FACTS + SHARED + body('shared_module_destroy') + body('shared_module_get') + body('shared_modules_let_go') + \
+    body('modules_reading') + body('library_destroy') + body('library_module') + body('library_module_unreadable') + body('library_facts') + FUNCTION + \
+    body('function_new') + r"""
 static struct b2l_mtl_device dev;
 static struct b2l_mtl_library *library(struct air_metallib_function *f, unsigned n)
 {
@@ -186,6 +195,20 @@ int main(void)
 	}
 	assert(opened == 2 && whole == 0);
 	puts("Metal functions: a module is read once, understood or not PASS");
+	/* round 174: the process goes quiet. The module goes, not while somebody reads it; a function of it is made as before, and only
+	 * who asks for the module itself has it read again; what was not understood is not read again */
+	dev.libraries = &l; l.at = &dev.libraries;
+	dev.reading = 1; shared_modules_let_go(&dev);
+	assert(l.modules[0] != NULL);
+	dev.reading = 0; shared_modules_let_go(&dev);
+	assert(l.modules[0] == NULL && l.modules[1] != NULL);
+	struct b2l_mtl_function *g = function_new(&l, 0, &k, 1, why, sizeof(why)), *b = function_new(&l, 1, &k, 1, why, sizeof(why));
+	assert(g && g->stage == 7 && g->num_constants == 1 && g->constants[0].supplied && b && b->stage == -1 && opened == 2 && whole == 0);
+	assert(library_module(&l, 0) != NULL && opened == 3 && dev.reading == 0);
+	g = function_new(&l, 0, NULL, 0, why, sizeof(why));
+	assert(g && !g->constants[0].supplied && g->constants[0].bits == 0);    /* the values given to another are not its own */
+	dev.libraries = NULL; l.at = NULL;
+	puts("Metal functions: a quiet process keeps no module and makes its functions all the same PASS");
 	the_same_bytes();
 	return 0;
 }

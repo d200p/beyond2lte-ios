@@ -24,9 +24,10 @@ struct b2l_shape {
 	uint16_t level[B2L_SHAPE_WINDOWS];
 	uint32_t window[B2L_SHAPE_WINDOWS];     /* whose level it is: 0 none */
 	uint32_t next, taken, peak;             /* the window being filled, its samples so far */
+	uint32_t loud;                          /* the last window with something to be felt */
 	/* the motor's thread */
 	uint64_t since, brake_until;
-	uint32_t top;
+	uint32_t top, stepped;                  /* the loudest of late, and the window it was of when looked at last */
 	int32_t last;
 };
 
@@ -53,7 +54,10 @@ b2l_shape_put(struct b2l_shape *s, const struct haptic_limits *l, uint64_t now, 
 			s->level[next % B2L_SHAPE_WINDOWS] = (uint16_t)(peak > 0xffff ? 0xffff : peak);
 			__atomic_store_n(&s->window[next % B2L_SHAPE_WINDOWS], next, __ATOMIC_RELEASE);
 			__atomic_store_n(&s->next, ++next, __ATOMIC_RELEASE);
-			heard = heard || peak > l->silent_below;
+			if (peak > l->silent_below) {
+				__atomic_store_n(&s->loud, next - 1, __ATOMIC_RELEASE);
+				heard = true;
+			}
 		}
 		taken = peak = 0;
 	}
@@ -81,9 +85,14 @@ b2l_shape_level(const struct b2l_shape *s, uint64_t now)
 static inline int32_t
 b2l_shape_step(struct b2l_shape *s, const struct haptic_limits *l, struct haptic_run *run, uint64_t now)
 {
+	const uint32_t at = (uint32_t)(now / B2L_SHAPE_US);
 	uint32_t level = b2l_shape_level(s, now), strength = 0;
 
-	s->top -= s->top / 64;
+	/* (the thread sleeps while there is nothing: the windows it did not see count as well. After a second nothing is left) */
+	for (uint32_t n = at - s->stepped < 512 ? at - s->stepped : 512; n != 0; n--) {
+		s->top -= s->top / 64;
+	}
+	s->stepped = at;
 	s->top = level > s->top ? level : s->top;
 	if (level * B2L_SHAPE_FAINT < s->top) {
 		level = 0;
@@ -108,10 +117,10 @@ b2l_shape_step(struct b2l_shape *s, const struct haptic_limits *l, struct haptic
 	return s->last;
 }
 
-/* whether something is still to come, or to be ended */
+/* whether something is still to come, or to be ended. Silence is neither: iOS goes on writing it, and it had the thread up every 2 ms */
 static inline bool
 b2l_shape_more(const struct b2l_shape *s, uint64_t now)
 {
-	return s->last != 0 || (int32_t)(__atomic_load_n(&s->next, __ATOMIC_ACQUIRE) + B2L_SHAPE_HOLD - (uint32_t)(now / B2L_SHAPE_US)) > 0;
+	return s->last != 0 || (int32_t)(__atomic_load_n(&s->loud, __ATOMIC_ACQUIRE) + B2L_SHAPE_HOLD - (uint32_t)(now / B2L_SHAPE_US)) > 0;
 }
 #endif /* B2L_HAPTIC_SHAPE_H */

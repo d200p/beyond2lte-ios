@@ -16,6 +16,10 @@
  * meanwhile. After the first tables, one command buffer in ten seconds is
  * enough to say what changed.
  *
+ * Round 174: the question is answered (docs/frame-time.md), and a picture that
+ * waits for the GPU at each of its passes is not left to it either (work_leave):
+ * nothing is timed any more unless the boot arguments have b2l_mtl_trace=1.
+ *
  * What is kept of a timed pass: its size, samples and the bits a pixel of its
  * colours takes together (what the tile memory must hold); how many of its
  * colour attachments kept what was there (a load: the old contents are drawn

@@ -93,6 +93,15 @@ int main(void)
 	unsigned on = 0; uint64_t t = 50000000;
 	while (b2l_shape_more(&s, t)) { on += b2l_shape_step(&s, &lim, &run, t) > 0; t += 2000; CHECK(t < 51000000, "never ends"); if (t >= 51000000) break; }
 	CHECK(on >= 115 && on <= 128, "a write of four seconds: %u ms of it", 2 * on);
+	/* a tap, and silence written on and on: it is over with the tap. A faint one half a second later is felt, though nobody looked meanwhile */
+	memset(&s, 0, sizeof(s)); memset(&run, 0, sizeof(run)); silence(); note(0, 10, 200, 32000); note(500, 10, 200, 2000);
+	unsigned steps = 0; on = 0;
+	for (unsigned w = 0; w < 1000; w++) {
+		const uint64_t now = 60000000 + w * 2000u;
+		(void)b2l_shape_put(&s, &lim, now, wave + w * 96, 96);
+		if (b2l_shape_more(&s, now)) { steps++; on += b2l_shape_step(&s, &lim, &run, now) > 0; }
+	}
+	CHECK(run.runs == 2 && on >= 10 && on <= 16 && steps <= 36, "two taps in two seconds of writes: %u runs, %u ms, %u steps", run.runs, 2 * on, steps);
 	(void)b2l_shape_put(&s, &lim, 40000000, wave, 480); CHECK(b2l_shape_step(&s, &lim, &run, 40010000) >= 0, "a clock that went back");
 	printf("the shape of what is felt: %u failed\n", failures);
 	return failures != 0;

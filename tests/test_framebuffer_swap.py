@@ -7,8 +7,8 @@ import subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp').read_text()
 get=s[s.index('static uint32_t\nget32('):s.index('\nbool\nIOMobileFramebufferUserClient::initWithTask')]
-# The b2l_fb_probe diagnostic (IOMemoryDescriptor, IOMallocData) is not part of the present path.
-get=get[:get.index('static uint64_t\nb2l_probe_hash(')]+get[get.index('/* Wait until no presentation is queued or being copied. */'):]
+# The thread that draws behind (test_behind.py) is not part of the present path.
+get=get[:get.index('/* Round 144 (b2l_behind.h): one picture handed over')]+get[get.index('/* Wait until no presentation is queued or being copied. */'):]
 # The panel's power, the display-controller dump and the scanout flip touch registers; the mock class stubs them out.
 get=get[:get.index("/* S10 port: display off/on, see fBlanked. Called from iOS's display power")]+get[get.index('/* Copy the queued layers into the panel, then release them and go idle. */'):]
 code=r'''

@@ -42,6 +42,7 @@ b2l_fb_panel_meter(uint32_t uw[8], uint8_t *faults)
 		} else {
 			answer = b2l_pm_read(&meter, uw);
 			(void)panelMeterOne(fb, B2L_PM_FAULTS, faults, false);
+			*faults &= B2L_PM_FAULT_BITS;
 		}
 		missed = answer < 0 ? missed + 1 : 0;
 	}

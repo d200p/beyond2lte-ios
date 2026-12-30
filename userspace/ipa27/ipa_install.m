@@ -29,9 +29,11 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <os/log.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -767,6 +769,25 @@ look_at_program(const struct mapped m, NSString *program, struct found *f)
 	}
 }
 
+/*
+ * Round 174: is what there is of `path' already in `into' for real? A link is judged by its words (ipa_link_stays()), and one that goes
+ * through another says less than it does: "su" -> "../.." in the app's second folder is the app, "su/.." what is above it. Asked before
+ * anything is made there: a folder of the archive was made wherever such links led.
+ */
+static bool
+leads_inside(NSString *path, NSString *into)
+{
+	char is[PATH_MAX], root[PATH_MAX];
+
+	while (![path isEqual:into] && realpath(path.fileSystemRepresentation, is) == NULL) {
+		path = path.stringByDeletingLastPathComponent;
+	}
+	if ([path isEqual:into]) {
+		return true;                    /* nothing of it yet */
+	}
+	return realpath(into.fileSystemRepresentation, root) != NULL && strncmp(is, root, strlen(root)) == 0 && is[strlen(root)] == '/';
+}
+
 static NSString *
 unpack_app(const struct mapped m, NSString *into, NSString **app)
 {
@@ -792,16 +813,15 @@ unpack_app(const struct mapped m, NSString *into, NSString **app)
 			name = own;
 			NSString *path = [into stringByAppendingPathComponent:whole], *above = path.stringByDeletingLastPathComponent;
 
-			if (e.folder) {
-				if (![fm createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:NULL]) {
-					return @"Lo spazio sul telefono non basta.";
-				}
-				continue;
-			}
-			/* (nothing is written through a link that the archive itself put there) */
-			if (![fm createDirectoryAtPath:above withIntermediateDirectories:YES attributes:nil error:NULL] ||
-			    ![above.stringByResolvingSymlinksInPath hasPrefix:[into.stringByResolvingSymlinksInPath stringByAppendingString:@"/"]]) {
+			/* (nothing is made or written outside through the links that the archive itself put there) */
+			if (!leads_inside(e.folder ? path : above, into)) {
 				return @"L'archivio contiene collegamenti non ammessi.";
+			}
+			if (![fm createDirectoryAtPath:e.folder ? path : above withIntermediateDirectories:YES attributes:nil error:NULL]) {
+				return @"Lo spazio sul telefono non basta.";
+			}
+			if (e.folder) {
+				continue;
 			}
 			if (e.link) {
 				uint8_t to[1024] = { 0 };

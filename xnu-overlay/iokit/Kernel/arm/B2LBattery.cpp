@@ -148,9 +148,11 @@ class AppleAuthCPRelay : public IOService {
 OSDefineMetaClassAndStructors(AppleAuthCPRelay, IOService);
 
 /*
- * Round 171: who tells the charger how far to go (b2l_smc.h). For powerd alone: the chip of this name does much more in an iPhone, and
- * whoever else looks for it finds, as before, that there is none to be had. The limit does not outlive a restart: powerd brings it again.
+ * Round 171: who tells the charger how far to go (b2l_smc.h). For powerd, and since round 174 for thermalmonitord, which leaves its
+ * temperatures there: the chip of this name does much more in an iPhone, and whoever else looks for it finds, as before, that there is
+ * none to be had. The limit does not outlive a restart: powerd brings it again.
  */
+static struct b2l_smc_groups gB2LSMCGroups;
 static struct b2l_smc_limit gB2LChargeLimit;
 static uint32_t gB2LChargeUntil = 100;
 
@@ -161,6 +163,7 @@ OSDefineMetaClassAndStructors(AppleSMC, IOService);
 
 class AppleSMCClient : public IOUserClient {
 	OSDeclareDefaultStructors(AppleSMCClient);
+	bool fHeat;                     /* thermalmonitord's: the wide questions, and no others */
 public:
 	bool initWithTask(task_t owner, void *security, UInt32 type) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -176,7 +179,12 @@ AppleSMCClient::initWithTask(task_t owner, void *security, UInt32 type)
 	char who[33] = "";
 
 	proc_selfname(who, sizeof(who));
-	return strncmp(who, "powerd", sizeof("powerd")) == 0 && proc_selfppid() == 1 && IOUserClient::initWithTask(owner, security, type);
+	const bool heat = strncmp(who, "thermalmonitord", sizeof("thermalmonitord")) == 0;
+	if ((!heat && strncmp(who, "powerd", sizeof("powerd")) != 0) || proc_selfppid() != 1 || !IOUserClient::initWithTask(owner, security, type)) {
+		return false;
+	}
+	fHeat = heat;
+	return true;
 }
 
 bool
@@ -212,6 +220,19 @@ AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arg
 		return kIOReturnUnsupported;
 	}
 	if (selector < 2) {
+		return kIOReturnSuccess;
+	}
+	if (fHeat) {
+		uint8_t wide[B2L_SMC_WIDE_BYTES], answer[B2L_SMC_WIDE_BYTES];
+
+		if (args->structureInput == NULL || args->structureInputSize != sizeof(wide) || args->structureOutput == NULL ||
+		    args->structureOutputSize < sizeof(answer)) {
+			return kIOReturnBadArgument;
+		}
+		memcpy(wide, args->structureInput, sizeof(wide));
+		b2l_smc_ask_wide(&gB2LSMCGroups, wide, answer);
+		memcpy(args->structureOutput, answer, sizeof(answer));
+		args->structureOutputSize = sizeof(answer);
 		return kIOReturnSuccess;
 	}
 	if (args->structureInput == NULL || args->structureInputSize != sizeof(in) || args->structureOutput == NULL ||
@@ -487,12 +508,17 @@ public:
 	static IOReturn motorGate(OSObject *owner, void *reg, void *value, void *write, void *unused);
 private:
 
+	/* Round 174: 400 kHz, as fields of 0x60, 0x64 and 0x68. The controller's reset, and every message begins with one, puts its own
+	 * back: 52 kHz (b2l_touch_bus.h), at which a look at the gauge spun for 16 ms. slowBus: left at that, a gauge that is silent. */
+	uint32_t timing[3];
+	bool slowBus;
 	uint32_t r(unsigned off) { uint32_t v = *(volatile uint32_t *)(i2c + off); __asm__ volatile("dmb oshld" ::: "memory"); return v; }
 	void w(unsigned off, uint32_t v) { *(volatile uint32_t *)(i2c + off) = v; __asm__ volatile("dsb oshst" ::: "memory"); }
 	static uint64_t uptimeUS() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000; }
 	static IOMemoryMap *mapPage(uint64_t phys);
 	void quiesce() { w(0x20, 0); w(0x24, r(0x24)); w(0x44, r(0x44) & ~(1u << 31)); w(0, r(0) & ~0xc0u); }
-	void resetController() { w(0, r(0) | (1u << 31)); w(0, r(0) & ~(1u << 31)); w(0, 8); w(8, 0x00ffffff); w(0x40, r(0x40) | (1u << 31)); }
+	void busTiming() { if (!slowBus) { w(0x68, (r(0x68) & ~0x00ff0000u) | timing[2]); w(0x64, (r(0x64) & ~0x000000ffu) | timing[1]); w(0x60, (r(0x60) & ~0x00ff0000u) | timing[0]); } }
+	void resetController() { w(0, r(0) | (1u << 31)); w(0, r(0) & ~(1u << 31)); busTiming(); w(0, 8); w(8, 0x00ffffff); w(0x40, r(0x40) | (1u << 31)); }
 	bool message(uint8_t addr, uint8_t *buf, unsigned n, bool read);
 	bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned n);
 	bool readFG(uint8_t reg, uint16_t *out);
@@ -622,12 +648,15 @@ B2LBattery::bringUpBus()
 
 	uint32_t div, t, t1;
 	b2l_hsi2c_fast_timing(B2L_BAT_CLOCK, &div, &t, &t1);
+	timing[0] = t1 << 16;
+	timing[1] = t;
+	timing[2] = div << 16;
 	bool pins = (*gpm12 & 0xF) == 2 && (*gpm13 & 0xF) == 2;
 	bool mode = (*usi & 0x7) == B2L_BAT_USI_I2C;
-	bool timing = r(0x60) && r(0x64) && ((r(0x68) >> 16) & 0xFF);
+	bool timed = r(0x60) && r(0x64) && ((r(0x68) >> 16) & 0xFF);
 	b2l_diag_record("B2L BATTERY BUS: gpm12=0x%x gpm13=0x%x usi=0x%x fs1=0x%x fs2=0x%x fs3=0x%x conf=0x%x\n",
 	    *gpm12, *gpm13, *usi, r(0x60), r(0x64), r(0x68), r(0x40));
-	if (pins && mode && timing) return "reused";
+	if (pins && mode && timed) return "reused";
 
 	if (!pins) {
 		*gpm12 = (*gpm12 & ~0xFu) | 2u;
@@ -637,9 +666,7 @@ B2LBattery::bringUpBus()
 	__asm__ volatile("dsb sy" ::: "memory");
 	w(0xC4, 0);                                    /* usi_con */
 	w(0, r(0) | (1u << 31)); w(0, r(0) & ~(1u << 31));
-	w(0x68, (r(0x68) & ~0x00FF0000u) | (div << 16));
-	w(0x64, (r(0x64) & ~0x000000FFu) | t);
-	w(0x60, (r(0x60) & ~0x00FF0000u) | (t1 << 16));
+	busTiming();
 	w(0, 8);                                       /* HSI2C_MASTER */
 	w(8, 0x00FFFFFF);                              /* trailing count */
 	w(0x40, r(0x40) | (1u << 31));                 /* auto mode */
@@ -1199,6 +1226,7 @@ B2LBattery::sample()
 			const struct b2l_bus bus = { { gpm12, gpm12 + 1, 0 }, { gpm13, gpm13 + 1, 0 }, busWait, NULL };
 			quiesce();
 			const int how = b2l_bus_free(&bus);
+			slowBus = true;
 			resetController();
 			if (failures < 40) {
 				b2l_diag_record("B2L BATTERY: the bus after %u failures: %s (%d clocks)\n", failures, b2l_bus_words(how), how);

@@ -80,7 +80,6 @@ python3 "$repo_root/scripts/apply-board-patches.py" "$xnu_path" \
   "$repo_root/patches/0065-b2l-power.patch" \
   "$repo_root/patches/0066-b2l-mali-g76-selftest.patch" \
   "$repo_root/patches/0067-b2l-gpu-ui-exec.patch" \
-  "$repo_root/patches/0068-b2l-backboardd-pc-sampler.patch" \
   "$repo_root/patches/0069-b2l-s2mpb02-torch.patch" \
   "$repo_root/patches/0070-b2l-usb-look.patch" \
   "$repo_root/patches/0071-b2l-wifi-en0.patch" \
@@ -123,7 +122,8 @@ python3 "$repo_root/scripts/apply-board-patches.py" "$xnu_path" \
   "$repo_root/patches/0109-b2l-clock24.patch" \
   "$repo_root/patches/0110-b2l-as-an-iphone.patch" \
   "$repo_root/patches/0111-b2l-whose-memory.patch" \
-  "$repo_root/patches/0112-b2l-usb-send.patch"
+  "$repo_root/patches/0112-b2l-usb-send.patch" \
+  "$repo_root/patches/0113-b2l-memory-answers.patch"
 # New files have separate provenance and are kept as an overlay.
 while IFS= read -r -d '' source_file; do
   relative="${source_file#"$repo_root/xnu-overlay/"}"

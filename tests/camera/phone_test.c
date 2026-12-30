@@ -554,6 +554,11 @@ static void hard_put(uint64_t at, uint32_t v)
 static bool b2l_try_begin(const char *path) { CHECK(!strcmp(path, "/usr/local/lib/.b2l-camera-bus") && hard_touched == 0, "the bus's mark"); hard_tries++; hard_marked = !SCENE("hard-tried"); return hard_marked; }
 static void b2l_try_end(const char *path) { (void)path; CHECK(hard_marked && !hard_ended, "the mark's end"); hard_ended = true; }
 
+/* round 174: the bus's rate has a voltage, and the firmware gives both. The driver makes it 666 MHz itself: only while it is fed */
+static bool bus_fed;
+static bool b2l_rate_camera(bool on) { bus_fed = on; hw_cmu_top[0x1094 / 4] = on ? 0 : 1; hw_cmu_top[0x1884 / 4] = on ? 1 : 3; return true; }
+static void bus_look(void) { CHECK(bus_fed || (hw_cmu_top[0x1094 / 4] & 3) != 0 || (hw_cmu_top[0x1884 / 4] & 15) != 0, "the bus at its highest rate without the voltage for it"); }
+
 static uint32_t *reg_at(uint64_t at, bool write)
 {
 	if (at >= 0x10800000ull && at < 0x10804000ull) return &hw_peric1[(at - 0x10800000ull) / 4];
@@ -657,7 +662,7 @@ static void frame_edges(void)
 					CHECK((dma[0xa4 / 4] & 0x3fff) == x->s->width && (hw_links[l][0x44 / 4] == ((uint32_t)x->s->height << 16 | x->s->width)) && (hw_links[l][0x40 / 4] & 0x3fff) == (1u << 12 | 0x2b << 2),
 					    "the picture's size told to the link and the DMA");
 					CHECK((dma[0] >> 2 & 15) == 0 && (dma[0xb0 / 4] & 15) == 15 && hw_sysreg[(0x40c + 4 * l) / 4] == 0 && (hw_links[l][0x704 / 4] & 0x1f) == 0x1f, "the DMA's slots");
-					CHECK((hw_cmu_top[0x1094 / 4] & 3) == 0 && (hw_cmu_top[0x1884 / 4] & 15) == 0, "the bus slower than a frame needs");
+					CHECK((hw_cmu_top[0x1094 / 4] & 3) == 0 && (hw_cmu_top[0x1884 / 4] & 15) == 0, "the bus slower than a frame needs"); bus_look();
 					CHECK((hw_cmu[0x1804 / 4] & 7) == 1, "the registers' clock at the bus's rate");
 					for (uint32_t page = 0; page < bytes; page += 4096) {
 						struct block *t = NULL; uint32_t to = 0; const uint32_t va = address + page;
@@ -802,6 +807,7 @@ static void as_before(const char *when)
 	bases_stay();
 	if (SCENE("domain-stays") || SCENE("domain-stuck")) pmu0[0x2500 / 4] = pmu0[0x2504 / 4] = 1;  /* found off, and it will not go off again */
 	CHECK(!memcmp(top0, hw_cmu_top, sizeof top0), "%s: CMU_TOP is not as it was found", when);
+	CHECK(!bus_fed, "%s: the bus's voltage is still up", when);
 	CHECK(!memcmp(peric1_0, hw_peric1, sizeof peric1_0), "%s: the bus controllers' clocks are not as they were found", when);
 	CHECK(hard_tries <= 1 && (!hard_marked || hard_ended), "%s: the bus controllers looked at %u times", when, hard_tries);
 	CHECK(!memcmp(pmu0, hw_pmu, sizeof pmu0), "%s: the PMU: the domain is %s, as found %s", when, hw_pmu[0x2504 / 4] & 1 ? "on" : "off", pmu0[0x2504 / 4] & 1 ? "on" : "off");

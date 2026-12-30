@@ -150,7 +150,8 @@ class B2LSensors : public IOService {
 	uint64_t panelAt, panelSum[8];
 	unsigned panelReads;
 	void panel(uint64_t now);
-	unsigned heatSaid, lines, meterLost, ticks;
+	unsigned heatSaid, lines, ticks;
+	unsigned meterLost[B2L_METER_CHIPS], stretchLost[B2L_METER_CHIPS];      /* readings: in a row, and in the stretch */
 	int heatMode;
 	bool meters, stretchDark;
 	OSSet *reporters;
@@ -361,15 +362,21 @@ B2LSensors::measure(uint64_t now, bool dark, bool all)
 				continue;
 			}
 			const unsigned rails = b2l_meter_chips[c].rails;
-			if (!b2l_meter_read(c, rails, b2l_pmic_meter, wait, NULL, uw)) {
-				if (++meterLost == 5) {
+			bool read = b2l_meter_read(c, rails, b2l_pmic_meter, wait, NULL, uw);
+			if (!read && meterLost[c] < 5) {        /* one word of some forty that is not answered loses all of it: once more */
+				read = b2l_meter_read(c, rails, b2l_pmic_meter, wait, NULL, uw);
+			}
+			if (!read) {
+				stretchLost[c]++;
+				/* (round 174: counted for each: one that answers says nothing of the other) */
+				if (++meterLost[c] >= 5 && meterLost[B2L_METER_MAIN] >= 5 && meterLost[B2L_METER_SUB] >= 5) {
 					meters = false;
 					b2l_diag_record("B2L POWER: the meters do not answer: left alone for the rest of the boot\n");
 				}
 				readAt[c] = 0;          /* what was drawn in between is not known */
 				continue;
 			}
-			meterLost = 0;
+			meterLost[c] = 0;
 			uint32_t whole = 0;
 			for (unsigned i = 0; i < rails; i++) {
 				whole += uw[i];
@@ -415,7 +422,7 @@ B2LSensors::panel(uint64_t now)
 	}
 	if (faults != 0 && faulty++ < 10) {
 		b2l_diag_record("B2L POWER: THE PANEL'S SUPPLY CHIP SAYS %02x (1 too much current, 2 too low, 4 a short, 8 a short at the start, 16 too "
-		    "hot, 32 its meter)\n", faults);
+		    "hot)\n", faults);
 	}
 }
 
@@ -423,7 +430,7 @@ B2LSensors::panel(uint64_t now)
 void
 B2LSensors::stretch(uint64_t now, bool dark)
 {
-	if (sum.stretch_ms[0] >= 40000 && sum.stretch_ms[1] >= 40000 && lines < 120) {
+	if ((sum.stretch_ms[0] >= 40000 || sum.stretch_ms[1] >= 40000) && lines < 120) {
 		char text[2][200];
 		struct b2l_gpu_numbers g = {};
 		uint32_t whole = 0;
@@ -439,7 +446,8 @@ B2LSensors::stretch(uint64_t now, bool dark)
 		}
 		(void)b2l_gpu_numbers(&g);
 		b2l_diag_record("B2L POWER: the display was %s for %llu s; mW:%s\n", stretchDark ? "off" : "on", (now - stretchAt) / 1000, text[0]);
-		b2l_diag_record("B2L POWER: and:%s; together %u; the GPU was on %u%% of the time and at work %u%%\n", text[1], whole / 10,
+		b2l_diag_record("B2L POWER: and:%s; together %u (%u and %u readings lost); the GPU was on %u%% of the time and at work %u%%\n", text[1], whole / 10,
+		    stretchLost[B2L_METER_MAIN], stretchLost[B2L_METER_SUB],
 		    b2l_gpu_percent(g.on_ns - gpuStretch.on_ns, now - stretchAt), b2l_gpu_percent(g.tiler_ns + g.fragment_ns - gpuStretch.tiler_ns -
 		    gpuStretch.fragment_ns, now - stretchAt));
 		if (panelReads != 0) {
@@ -460,6 +468,7 @@ B2LSensors::stretch(uint64_t now, bool dark)
 	(void)b2l_gpu_numbers(&gpuStretch);
 	stretchAt = now;
 	stretchDark = dark;
+	memset(stretchLost, 0, sizeof(stretchLost));
 	panelReads = 0;
 	memset(panelSum, 0, sizeof(panelSum));
 }

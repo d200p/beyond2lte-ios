@@ -199,7 +199,7 @@ for old, new in [
     assert not run(RULES, PANEL.replace(old, new))[0], 'not noticed: ' + old
 
 # the display: off for iOS all the while; the low power mode ends before anything else is said to the panel
-light = DISPLAY[DISPLAY.index('auto light = [this]()'):DISPLAY.index('panelRead("lit", false);')]
+light = DISPLAY[DISPLAY.index('auto light = [this]()'):DISPLAY.index('panelRead("lit");')]
 assert light.index('alwaysOnWake()') < light.index('if (!fPanelAsleep && !awake) return;') < light.index('panelOn()') < light.index('aorPackets(fAorWanted)') < light.index('firstLight()')
 power = DISPLAY[DISPLAY.index('\nb2l_fb_display_power(int on)\n'):]
 assert power.index('thread_call_enter(fb->fBlankCall);') < power.index('b2l_home_screen_display(!on);') < power.index('\n}\n')

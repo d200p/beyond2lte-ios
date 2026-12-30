@@ -36,6 +36,7 @@
  */
 #include "B2LSurface.h"
 #include "b2l_surface_purgeable.h"
+#include "b2l_surface_ref.h"
 #include "b2l_surface_event.h"
 
 #if defined(B2L)
@@ -91,7 +92,7 @@ enum {
 	kB2LSurfaceTrapLock           = 2,
 	kB2LSurfaceTrapUnlock         = 3,
 	kB2LSurfaceTrapRelease        = 4,
-	kB2LSurfaceTrapReleaseFailed  = 5,
+	kB2LSurfaceTrapReleaseEnd     = 5,
 	kB2LSurfaceTrapEventWait      = 6,      /* -[IOSurfaceSharedEvent waitUntilSignaledValue:timeoutMS:] */
 	kB2LSurfaceTrapEventSignal    = 7,      /* -[IOSurfaceSharedEvent setSignaledValue:] */
 	kB2LSurfaceTrapRemoveCVValues = 8,      /* kIOSurfaceTrapRemoveCoreVideoBridgedValues */
@@ -424,8 +425,7 @@ b2l_mfc_memory(uint32_t bytes, uint8_t **memory)
 		m->release();
 		return NULL;
 	}
-	*memory = (uint8_t *)m->getBytesNoCopy();
-	bzero(*memory, round_page(bytes));
+	*memory = (uint8_t *)m->getBytesNoCopy();       /* zeroed by IOKit */
 	return m;
 }
 
@@ -763,7 +763,7 @@ public:
 	B2LSurface *surface;
 	IOMemoryMap  *data;
 	IOMemoryMap  *state;
-	uint32_t      count;
+	struct b2l_surface_clients clients;     /* of this process: b2l_surface_ref.h */
 	uint32_t      uses[2];      /* this client's use count per category (0 or 1: iOS only calls on 0 <-> 1) */
 	bool          foreign;      /* the client is not of the creator's name (b2l_surface_held) */
 
@@ -1005,6 +1005,7 @@ public:
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+	IOReturn trapReleaseEnd(void *id, void *, void *, void *, void *, void *);
 };
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
@@ -1074,7 +1075,7 @@ IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
 {
 	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
 		B2LSurfaceRef *ref = (B2LSurfaceRef *)fRefs->getObject(i);
-		if (ref->surface->id == id) {
+		if (ref->surface->id == id && b2l_surface_clients_live(&ref->clients)) {
 			if (index != NULL) {
 				*index = i;
 			}
@@ -1095,7 +1096,7 @@ IOSurfaceRootUserClient::addRef(B2LSurface *s, B2LSurfaceRef **refOut, bool cach
 	IOLockLock(fLock);
 	B2LSurfaceRef *ref = findRef(s->id, NULL);
 	if (ref != NULL && ref->surface == s) {
-		if (!cachedLookup) { ref->count++; *counted = true; }
+		if (!cachedLookup) { ref->clients.count++; *counted = true; }
 		ref->retain(); /* protect it before dropping the client lock */
 		IOLockUnlock(fLock);
 		b2l_surface_put(s);
@@ -1112,7 +1113,8 @@ IOSurfaceRootUserClient::addRef(B2LSurface *s, B2LSurfaceRef **refOut, bool cach
 	}
 	s->retain();
 	ref->surface = s;
-	ref->count = 1;
+	ref->clients.count = 1;
+	ref->clients.going = 0;
 	b2l_surface_held(ref);
 	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
 	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
@@ -1124,7 +1126,7 @@ IOSurfaceRootUserClient::addRef(B2LSurface *s, B2LSurfaceRef **refOut, bool cach
 	B2LSurfaceRef *raced = findRef(s->id, NULL);
 	if (raced != NULL && raced->surface == s) {
 		/* Another thread mapped it meanwhile: use its cached mapping. */
-		if (!cachedLookup) { raced->count++; *counted = true; }
+		if (!cachedLookup) { raced->clients.count++; *counted = true; }
 		raced->retain();
 		IOLockUnlock(fLock);
 		ref->release();
@@ -1242,8 +1244,10 @@ IOSurfaceRootUserClient::returnSurface(B2LSurface *s, IOExternalMethodArguments 
 	}
 	ref->release();
 	if (ret != kIOReturnSuccess && counted) {
-		/* Undo only the count added by this request, never a cached mapping. */
-		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
+		/* Undo only the count added by this request, never a cached mapping. Both steps: no client was made that would send the second. */
+		if (trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL) == kIOReturnSuccess) {
+			trapReleaseEnd((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
+		}
 	}
 	return ret;
 }
@@ -1319,8 +1323,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 				b2l_surface_census(why);
 			}
 		} else {
-			bzero(mem->getBytesNoCopy(), s->allocSize);
-			s->memory = mem;
+			s->memory = mem;        /* (both kinds of memory above come zeroed: IOKit asks for it) */
 			static volatile SInt64 next_mark = 384ll << 20;
 			const SInt64 mark = next_mark;
 			if ((SInt64)b2l_surface_wired >= mark && OSCompareAndSwap64((UInt64)mark, (UInt64)(mark + (128ll << 20)),
@@ -2385,17 +2388,40 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
 	return ret;
 }
 
+/* The first of a client's two steps out (b2l_surface_ref.h): no lookup finds it from here on, its mapping stays. */
 IOReturn
 IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
 {
-	unsigned int index;
 	IOLockLock(fLock);
-	B2LSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index);
-	if (ref != NULL && --ref->count == 0) {
-		fRefs->removeObject(index);     /* unmaps and drops the user count */
+	B2LSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, NULL);
+	if (ref != NULL) {
+		ref->clients.going++;
 	}
 	IOLockUnlock(fLock);
 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
+/* The second: the client is gone, and with the last one the mapping. */
+IOReturn
+IOSurfaceRootUserClient::trapReleaseEnd(void *id, void *, void *, void *, void *, void *)
+{
+	unsigned int index = 0;
+	int best = 0;
+
+	IOLockLock(fLock);
+	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
+		B2LSurfaceRef *ref = (B2LSurfaceRef *)fRefs->getObject(i);
+		const int suits = ref->surface->id == (uint32_t)(uintptr_t)id ? b2l_surface_clients_ends(&ref->clients) : 0;
+		if (suits > best) {
+			best = suits;
+			index = i;
+		}
+	}
+	if (best != 0 && b2l_surface_clients_end(&((B2LSurfaceRef *)fRefs->getObject(index))->clients)) {
+		fRefs->removeObject(index);     /* unmaps and drops the user count */
+	}
+	IOLockUnlock(fLock);
+	return best != 0 ? kIOReturnSuccess : kIOReturnNotFound;
 }
 
 static IOExternalTrap b2l_surface_traps[] = {
@@ -2404,7 +2430,7 @@ static IOExternalTrap b2l_surface_traps[] = {
 	[kB2LSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
 	[kB2LSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
 	[kB2LSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
-	[kB2LSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
+	[kB2LSurfaceTrapReleaseEnd]    = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapReleaseEnd },
 	[kB2LSurfaceTrapEventWait]     = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapEventWait },
 	[kB2LSurfaceTrapEventSignal]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapEventSignal },
 	[kB2LSurfaceTrapRemoveCVValues] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveCVValues },

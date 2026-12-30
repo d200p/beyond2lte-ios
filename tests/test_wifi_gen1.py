@@ -127,7 +127,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
 static uint64_t mach_absolute_time(void) { return now_us; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t * 1000; }
 static void clock_interval_to_deadline(unsigned n, unsigned unit, uint64_t *at) {
-    assert((n == 500 || (mode >= 5 && n == 100) || (mode >= 10 && n == 5000) || (mode >= 11 && n == 2000)) &&
+    assert((n == 500 || (mode >= 5 && n == 100) || (mode >= 10 && n == 5000) || (mode >= 11 && n == 2000) || (mode >= 25 && n == 1)) &&
         unit == NSEC_PER_MSEC); *at = now_us + n * 1000;
 }
 static void delay(unsigned us) { assert(us == 10 || us == 20 || us == 100); now_us += us; }
@@ -1047,7 +1047,7 @@ static void tx23(uint32_t value) {
                 assert(!memcmp(mic, p + 81, 16));
                 pair144++;                                  /* 3: the new key is due; 5: message 4 a second time */
             } else if (r144 == 4 && info == 0x0302 && pair144) {
-                assert(pair144 == 6 && j23_rekey == 1 && len == 99 && p[16] == 7);
+                assert((pair144 == 6 || pair144 == 7) && j23_rekey == 1 && len == 99 && p[16] == pair144 + 1);
                 mic23(frame, len, mic);
                 assert(!memcmp(mic, p + 81, 16));
                 j23_rekey = 2;
@@ -1157,10 +1157,11 @@ static void pass144(void) {
             printf("  a look at a link where nothing moves: %u.%02u register reads, %u.%02u writes, %u window moves in 100\n",
                 reads144 / 100, reads144 % 100, writes144 / 100, writes144 % 100, moves144);
             /* two guards and three indices, no window moved, the read index not written again */
-            assert(heavy144 ? moves144 == 200 && reads144 / 100 > 300 : !moves144 && reads144 / 100 <= 45);
+            assert(heavy144 ? moves144 == 200 && reads144 / 100 > 300 : !moves144 && reads144 / 100 <= 20);
         } else {
-            printf("  1200 frames of en0 sent with %u doorbells, %u window moves while 1000 came in\n", tx_db144, moves144);
-            assert(j23_arp == 1200 && net_inputs == 1000 && (heavy144 ? tx_db144 == 1200 : tx_db144 <= 30));
+            printf("  1200 frames of en0 sent with %u doorbells, %u window moves while 1000 came in; %u register reads, %u writes in 100 passes\n",
+                tx_db144, moves144, reads144, writes144);
+            assert(j23_arp == 1200 && net_inputs == 1000 && (heavy144 ? tx_db144 == 1200 : tx_db144 <= 30 && reads144 <= 100 * 45));
             j26_burst = 0;
         }
         ev23(6, 0, 3, 0);
@@ -1183,7 +1184,7 @@ static void pass144(void) {
         }
         if (quick144 == 62 && pass == mark144 + 3) {
             assert(!pm148 && pm148_n == 2 && skips171 == 2 && !apart171 && every171 == 1);      /* (round 171: fewer beacons, and all again) */
-            ev23(6, 0, 3, 0);
+            ev23(6, 0, 4, 0);                   /* (nothing heard of us: the sleep may be why; 3 is its own going) */
         }
     } else if (r144 == 8) {
         if (pass == 1) since144 = now_us;
@@ -1222,12 +1223,13 @@ static void pass144(void) {
             assert(pair144 == 5 && keys144 == 2); message3_144(6);
             break;
         case 65:        /* the group key is renewed with the new keys */
-            assert(pair144 == 5 && keys144 == 2);
-            pair144 = 6;
+        case 70:        /* round 174: and once more, its message 2 lost: answered, the key in use not set again */
+            assert(pair144 == (pass == 65 ? 5 : 6) && keys144 == (pass == 65 ? 2 : 3));
+            pair144++;
             memcpy(plain, kde1, 8); memcpy(plain + 8, j23_gtk, 16);
             b2l_aes_wrap(j23_ptk + 16, plain, 3, wrapped);
             j23_rekey = 1;
-            eapol23(0x1382, 7, wrapped, sizeof(wrapped), 1);
+            eapol23(0x1382, pass == 65 ? 7 : 8, wrapped, sizeof(wrapped), 1);
             break;
         case 75:
             assert(keys144 == 3 && j23_rekey == 2 && j23_arp >= 60);
@@ -1595,7 +1597,7 @@ static unsigned air_dequeue(uint8_t *frame) {
         net_dequeues = air150 == 6 ? 7000 : 1;
         over_at = 0;
         host13_fault = air150 == 5 || air150 == 4 ? host13_fault : 0;
-        ev23(6, 0, 3, 0);
+        ev23(6, 0, air150 == 5 ? 4 : 3, 0);     /* (3: it says that it goes itself) */
     }
     return 0;
 }
@@ -1990,6 +1992,7 @@ static uint32_t host_read(uintptr_t address, unsigned off) {
     }
     return memory[i][off/4];
 }
+static int wifi_serving; static uint32_t wifi_proved;     /* (the driver's own, below) */
 static void host_write(uintptr_t address, unsigned off, uint32_t value) {
     writes144++; moves144 += address == (uintptr_t)memory[9] && off == 0x2080;
     if (rest_register(address, off, &value, 1)) return;
@@ -2057,7 +2060,7 @@ static void host_write(uintptr_t address, unsigned off, uint32_t value) {
             if (value & 4) bme_ever = 1;
             if (host13_fault == 6 && (value & 4)) value &= ~4u; /* it does not stick */
         }
-        else assert(!(memory[9][0x2004/4] & 3)); /* Never move a live BAR. */
+        else assert(!(memory[9][0x2004/4] & 3) || (off == 0x2080 && wifi_serving && wifi_proved)); /* Never move a live BAR, but for a link that is served. */
         if (off == 0x2010) assert(value == 4 || value == 0x14400004);
         if (off == 0x2014) assert(value == 0);
         if (off == 0x2080) assert(value == 0x18000000 || value == 0x18001000 || (mode >= 7 && value == 0x18111000) ||
@@ -3585,7 +3588,7 @@ int main(void) {
         } else {
             assert(air_steps == 1 && !air_done_n && !air_begun_n && !scans);
         }
-        assert(!wifi_air.running);
+        assert(!wifi_air.running && wifi_air.rules.losses == (air150 == 5));
         printf("Firmware scan, mode 26, with the network joined: %s: passed\n", whatair[air150]);
     }
     air150 = 0; sta_only_join = 0;

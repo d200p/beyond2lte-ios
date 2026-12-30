@@ -452,6 +452,11 @@ get(struct apple80211req *request)
 
 		return give(request, &answer, sizeof(answer));
 	}
+	case 423: {                             /* round 174: which bands more the country allows, a word (wifid, 0x100039eb8): */
+		const uint32_t none = 0;        /* no 6 GHz, which this radio has not. Refused, it was an error at each look. */
+
+		return give(request, &none, sizeof(none));
+	}
 	case 21:                                /* how the last join went (0: not over yet) */
 		lck_mtx_lock(&apple80211_lock);
 		request->req_val = (int32_t)join_result;
@@ -884,6 +889,11 @@ note(const struct apple80211req *request, bool is_set, int error)
 {
 	unsigned i, row = 1;
 
+	/* Round 174: 5 is how a scan's list ends (get(), 11), not a refusal: counted as one, its ending was another than the
+	 * networks' before it, and each time iOS read the list the count began again, with four lines more. */
+	if (!is_set && request->req_type == 11 && error == EIO) {
+		error = 0;
+	}
 	lck_mtx_lock(&apple80211_lock);
 	for (i = 0; i < kind_count && !(kinds[i].type == request->req_type && kinds[i].set == is_set); i++) {
 	}

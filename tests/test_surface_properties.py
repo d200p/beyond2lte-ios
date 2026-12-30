@@ -222,36 +222,54 @@ struct IOExternalMethodArguments{Descriptor*structureOutputDescriptor=nullptr;ui
 /* The planes of the reply (b2l_surface_fill_result), as B2LSurface.h has them. */
 #define bzero(p,n) memset((p),0,(n))
 constexpr unsigned B2L_SURFACE_MAX_PLANES=20;
-struct b2l_surface_plane{uint32_t width,height,bytesPerRow,offset,size;uint16_t bytesPerElement;uint8_t elementWidth,elementHeight;};
-class B2LSurface:public OSObject{public:uint32_t id=77,allocSize=4096,width=16,height=16,bytesPerRow=64,offset=0,pixelFormat=0,cacheMode=0,planeCount=1,parentID=0;struct b2l_surface_plane planes[B2L_SURFACE_MAX_PLANES]={{16,16,64,0,1024,4,1,1}};uint16_t bytesPerElement=4;uint8_t elementWidth=1,elementHeight=1;unsigned mapCache=0,users=0;Descriptor*memory=new Descriptor(4096),*state=new Descriptor(4096);~B2LSurface()override{assert(users==0);memory->release();state->release();}};
+struct b2l_surface_plane{uint32_t width,height,bytesPerRow,offset,size;uint16_t bytesPerElement;uint8_t elementWidth,elementHeight;uint32_t extended[4];};
+class B2LSurface:public OSObject{public:uint32_t id=77,allocSize=4096,width=16,height=16,bytesPerRow=64,offset=0,pixelFormat=0,cacheMode=0,planeCount=1,parentID=0;struct b2l_surface_plane planes[B2L_SURFACE_MAX_PLANES]={{16,16,64,0,1024,4,1,1,{}}};uint16_t bytesPerElement=4;uint8_t elementWidth=1,elementHeight=1;unsigned mapCache=0,users=0;Descriptor*memory=new Descriptor(4096),*state=new Descriptor(4096);~B2LSurface()override{assert(users==0);memory->release();state->release();}};
 static void b2l_surface_put(B2LSurface*s){assert(s->users);--s->users;}
-class B2LSurfaceRef:public OSObject{public:B2LSurface*surface=nullptr;Mapping*data=nullptr,*state=nullptr;uint32_t count=0;~B2LSurfaceRef()override{OSSafeReleaseNULL(data);OSSafeReleaseNULL(state);if(surface){b2l_surface_put(surface);surface->release();}}};
+class B2LSurfaceRef:public OSObject{public:B2LSurface*surface=nullptr;Mapping*data=nullptr,*state=nullptr;struct b2l_surface_clients clients={0,0};~B2LSurfaceRef()override{OSSafeReleaseNULL(data);OSSafeReleaseNULL(state);if(surface){b2l_surface_put(surface);surface->release();}}};
+static void b2l_surface_held(B2LSurfaceRef*){}
 class OSArray:public OSObject{public:std::vector<OSObject*>v;~OSArray()override{for(auto*p:v)p->release();}unsigned getCount(){return v.size();}OSObject*getObject(unsigned i){return v.at(i);}bool setObject(OSObject*p){if(fail_array)return false;p->retain();v.push_back(p);return true;}void removeObject(unsigned i){auto*p=v.at(i);v.erase(v.begin()+i);p->release();}};
 using IOLock=std::mutex;static void IOLockLock(IOLock*p){p->lock();}static void IOLockUnlock(IOLock*p){p->unlock();}
-class IOSurfaceRootUserClient{public:task_t fTask=nullptr;IOLock own;IOLock*fLock=&own;OSArray*fRefs=new OSArray;~IOSurfaceRootUserClient(){fRefs->release();}B2LSurfaceRef*findRef(uint32_t,unsigned*);IOReturn addRef(B2LSurface*,B2LSurfaceRef**,bool,bool*);IOReturn returnSurface(B2LSurface*,IOExternalMethodArguments*,bool cached=false);IOReturn trapRelease(void*,void*,void*,void*,void*,void*);};
+class IOSurfaceRootUserClient{public:task_t fTask=nullptr;IOLock own;IOLock*fLock=&own;OSArray*fRefs=new OSArray;~IOSurfaceRootUserClient(){fRefs->release();}B2LSurfaceRef*findRef(uint32_t,unsigned*);IOReturn addRef(B2LSurface*,B2LSurfaceRef**,bool,bool*);IOReturn returnSurface(B2LSurface*,IOExternalMethodArguments*,bool cached=false);IOReturn trapRelease(void*,void*,void*,void*,void*,void*);IOReturn trapReleaseEnd(void*,void*,void*,void*,void*,void*);};
 '''
 LIFETIME_TESTS = r'''static IOReturn lookup(IOSurfaceRootUserClient&c,B2LSurface*s,IOExternalMethodArguments&a,bool cached){++s->users;return c.returnSurface(s,&a,cached);}
 static uint64_t base(const std::vector<uint8_t>&v){uint64_t n;memcpy(&n,v.data(),8);return n;}
-static void release(IOSurfaceRootUserClient&c,B2LSurface*s){assert(c.trapRelease((void*)(uintptr_t)s->id,nullptr,nullptr,nullptr,nullptr,nullptr)==0);}
+static int going(IOSurfaceRootUserClient&c,B2LSurface*s){return c.trapRelease((void*)(uintptr_t)s->id,nullptr,nullptr,nullptr,nullptr,nullptr);}
+static int gone(IOSurfaceRootUserClient&c,B2LSurface*s){return c.trapReleaseEnd((void*)(uintptr_t)s->id,nullptr,nullptr,nullptr,nullptr,nullptr);}
+static void release(IOSurfaceRootUserClient&c,B2LSurface*s){assert(going(c,s)==0&&gone(c,s)==0);}
 int main(){int baseline=live;
  {
  auto*s=new B2LSurface;IOSurfaceRootUserClient c;std::vector<uint8_t>out(B2L_SURFACE_RESULT_SIZE);
  IOExternalMethodArguments a;a.structureOutput=out.data();a.structureOutputSize=out.size();
  assert(lookup(c,s,a,true)==0&&base(out)==0x100000&&c.fRefs->getCount()==1&&s->users==1&&maps==2);
- auto*ref=c.findRef(77,nullptr);assert(ref->count==1&&ref->refs==1);
+ auto*ref=c.findRef(77,nullptr);assert(ref->clients.count==1&&ref->refs==1);
  int objects=live;
- assert(lookup(c,s,a,true)==0&&base(out)==UINT64_MAX&&ref->count==1&&ref->refs==1&&s->users==1&&maps==2&&live==objects);
+ assert(lookup(c,s,a,true)==0&&base(out)==UINT64_MAX&&ref->clients.count==1&&ref->refs==1&&s->users==1&&maps==2&&live==objects);
  uint32_t id;memcpy(&id,out.data()+0x18,4);assert(id==77);
  {uint32_t planes;uint64_t row;memcpy(&planes,out.data()+0x58,4);memcpy(&row,out.data()+0x88+0x20,8);assert(planes==1&&row==64);}
- fail_buffer=true;assert(lookup(c,s,a,true)==kIOReturnNoMemory&&ref->count==1&&s->users==1&&maps==2&&ref->refs==1);fail_buffer=false;
- a.structureOutputSize=1;assert(lookup(c,s,a,true)==kIOReturnNoSpace&&ref->count==1&&s->users==1&&maps==2);
+ fail_buffer=true;assert(lookup(c,s,a,true)==kIOReturnNoMemory&&ref->clients.count==1&&s->users==1&&maps==2&&ref->refs==1);fail_buffer=false;
+ a.structureOutputSize=1;assert(lookup(c,s,a,true)==kIOReturnNoSpace&&ref->clients.count==1&&s->users==1&&maps==2);
  Descriptor desc(B2L_SURFACE_RESULT_SIZE);desc.short_write=true;a.structureOutputDescriptor=&desc;
- assert(lookup(c,s,a,true)==kIOReturnVMError&&ref->count==1&&s->users==1&&maps==2);
+ assert(lookup(c,s,a,true)==kIOReturnVMError&&ref->clients.count==1&&s->users==1&&maps==2);
  a.structureOutputDescriptor=nullptr;a.structureOutputSize=out.size();
  /* Normal ID lookup retains the native kernel count and normal reply. */
- assert(lookup(c,s,a,false)==0&&base(out)==0x100000&&ref->count==2&&s->users==1);
- fail_buffer=true;assert(lookup(c,s,a,false)==kIOReturnNoMemory&&ref->count==2&&ref->refs==1);fail_buffer=false;
- release(c,s);assert(ref->count==1&&maps==2);release(c,s);assert(c.fRefs->getCount()==0&&s->users==0&&maps==0);s->release();
+ assert(lookup(c,s,a,false)==0&&base(out)==0x100000&&ref->clients.count==2&&s->users==1);
+ fail_buffer=true;assert(lookup(c,s,a,false)==kIOReturnNoMemory&&ref->clients.count==2&&ref->refs==1);fail_buffer=false;
+ release(c,s);assert(ref->clients.count==1&&maps==2);release(c,s);assert(c.fRefs->getCount()==0&&s->users==0&&maps==0);s->release();
+ }
+ assert(live==baseline&&buffers==0&&maps==0);
+ /* The two steps out: looked up again between them, the old client's end takes the old mapping and leaves the new one. */
+ {
+ auto*s=new B2LSurface;IOSurfaceRootUserClient c;std::vector<uint8_t>out(B2L_SURFACE_RESULT_SIZE);
+ IOExternalMethodArguments a;a.structureOutput=out.data();a.structureOutputSize=out.size();
+ assert(lookup(c,s,a,true)==0&&going(c,s)==0&&c.findRef(77,nullptr)==nullptr&&maps==2&&s->users==1);
+ assert(going(c,s)==kIOReturnNotFound);
+ assert(lookup(c,s,a,true)==0&&base(out)==0x100000&&c.fRefs->getCount()==2&&maps==4&&s->users==2);
+ auto*fresh=c.findRef(77,nullptr);assert(gone(c,s)==0&&c.fRefs->getCount()==1&&c.findRef(77,nullptr)==fresh&&maps==2&&s->users==1);
+ /* a lookup that cannot be answered leaves the others' counts as they were, and nothing going */
+ fail_buffer=true;assert(lookup(c,s,a,false)==kIOReturnNoMemory);fail_buffer=false;
+ assert(fresh->clients.count==1&&fresh->clients.going==0);
+ assert(gone(c,s)==0&&c.fRefs->getCount()==0&&maps==0&&gone(c,s)==kIOReturnNotFound);  /* the second step alone */
+ s->release();
  }
  assert(live==baseline&&buffers==0&&maps==0);
  /* A second lookup can publish the mapping while the first maps pixels. */
@@ -262,7 +280,7 @@ int main(){int baseline=live;
  int ret=lookup(c,s,a,cached);fail_buffer=false;
  auto*ref=c.findRef(77,nullptr);assert(ref&&ref->refs==1&&s->users==1&&maps==2);
  assert(ret==(fault?kIOReturnNoMemory:0));
- assert(ref->count==((cached||fault)?1:2));
+ assert(ref->clients.count==((cached||fault)?1:2));
  if(!fault)assert(base(out)==(cached?UINT64_MAX:0x100000));
  while(c.fRefs->getCount())release(c,s);s->release();
  assert(live==baseline+1); /* c's empty array remains until iteration end */
@@ -284,7 +302,7 @@ int main(){int baseline=live;
 
 def test_lookup_lifetime():
     source = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LSurface.cpp").read_text()
-    code = LIFETIME_PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'
+    code = (ROOT / "xnu-overlay/iokit/Kernel/arm/b2l_surface_ref.h").read_text() + LIFETIME_PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'
     code += "B2LSurfaceRef *\nIOSurfaceRootUserClient::findRef(" + extract(source, "B2LSurfaceRef *\nIOSurfaceRootUserClient::findRef(", "IOReturn\nIOSurfaceRootUserClient::create(")
     code += "IOReturn\nIOSurfaceRootUserClient::trapRelease(" + extract(source, "IOReturn\nIOSurfaceRootUserClient::trapRelease(", "static IOExternalTrap b2l_surface_traps[]")
     code += LIFETIME_TESTS

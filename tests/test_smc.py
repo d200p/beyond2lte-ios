@@ -75,6 +75,26 @@ int main(void)
 	for (p = 0; p < 50; p++) { NEED(charges(&c, p)); }
 	NEED(!charges(&c, 50));
 	NEED(powerd(chls, 255, 7) == 0 && charges(&c, 100));
+	/* round 174: a group of temperatures left there, as thermalmonitord does it, and asked after */
+	{
+		static struct b2l_smc_groups g;
+		static uint8_t wide[B2L_SMC_WIDE_BYTES], got[B2L_SMC_WIDE_BYTES];
+		const uint32_t names[3] = { 'z' << 24 | 'E' << 16 | 'T' << 8 | 'M', 'z' << 24 | 'E' << 16 | 'C' << 8 | 'm', chls };
+#define WIDE(name, what, bytes, first) do { const uint32_t n_ = (name), b_ = (bytes); memset(wide, (first), sizeof(wide)); memset(got, 0xee, sizeof(got)); \
+	memcpy(wide, &n_, 4); memcpy(wide + 0x1c, &b_, 4); wide[0x2a] = (what); b2l_smc_ask_wide(&g, wide, got); } while (0)
+		WIDE(names[0], 5, 0, 0); NEED(got[0x28] == 0x84);
+		WIDE(names[0], 6, 104, 7); NEED(got[0x28] == 0);
+		WIDE(names[1], 6, 40, 9); NEED(got[0x28] == 0);
+		WIDE(names[0], 5, 0, 0); NEED(got[0x28] == 0 && got[0x1c] == 104 && got[0x30] == 7 && got[0x30 + 103] == 7 && got[0x30 + 104] == 0);
+		WIDE(names[1], 9, 0, 0); NEED(got[0x28] == 0 && got[0x1c] == 40 && got[0x30] == 0);
+		WIDE(names[0], 6, 121, 3); NEED(got[0x28] == 0x87);
+		WIDE(names[0], 6, 0, 3); NEED(got[0x28] == 0x87);
+		WIDE(names[0], 6, 120, 4); NEED(got[0x28] == 0);
+		WIDE(names[0], 5, 0, 0); NEED(got[0x30 + 119] == 4);
+		WIDE(names[2], 6, 2, 80); NEED(got[0x28] == 0x84);
+		for (p = 0; p < 40; p++) { WIDE((uint32_t)('z' << 24 | p + 1), 6, 8, 1); NEED(got[0x28] == (p < 6 ? 0 : 0x84)); }
+		WIDE(names[1], 5, 0, 0); NEED(got[0x30 + 39] == 9 && got[0x30 + 40] == 0);
+	}
 	printf("ok\n");
 	return 0;
 }
@@ -85,6 +105,9 @@ BROKEN = [
     ("b2l_smc.h", "if (size != two) {", "if (size > 32) {", "a size it does not have"),
     ("b2l_smc.h", "if (key != B2L_SMC_CHLS) {", "if (key == 0) {", "a key there is not"),
     ("b2l_smc.h", "l->how = in[B2L_SMC_AT_VALUE + 1];\n\t\treturn true;", "l->how = in[B2L_SMC_AT_VALUE + 1];\n\t\treturn false;", "written and not told"),
+    ("b2l_smc.h", "size == 0 || size > B2L_SMC_WIDE_VALUE", "size == 0", "more than a group holds"),
+    ("b2l_smc.h", "i == B2L_SMC_GROUPS || ", "", "one group too many"),
+    ("b2l_smc.h", "key >> 24 != 'z' || ", "", "the charge limit written by whoever has the heat"),
     ("b2l_charge.h", "s->until, s->until - 2)", "s->until, s->until)", "one percent up and down for ever"),
     ("b2l_charge.h", "s->until >= 50 && s->until < 100) {", "s->until > 100) {", "a limit nobody keeps"),
 ]

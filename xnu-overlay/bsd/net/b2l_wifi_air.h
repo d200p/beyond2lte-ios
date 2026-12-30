@@ -14,7 +14,10 @@
  *   - not while frames pass at the rate of a video, a call or CarPlay's picture: the last list stands then, as
  *     before, with its true ages. A short list of channels is a small hole and is let through at a higher rate;
  *   - not one after the other: a while between two, longer after a scan of every channel;
- *   - a link that ends by itself within ten seconds of such a scan, twice in a boot: no more of them.
+ *   - a link that ends by itself within ten seconds of such a scan, twice in a boot: no more of them. Not counted: an
+ *     end the network announced itself (round 174: a car switched off was taken for the second one), nor one more
+ *     end after the same scan. And eight scans which the link stood make the loss before them something else's
+ *     doing: with a scan every ten seconds or so nearly every link ends right after one.
  *
  * Header-only, nothing logged; the times are milliseconds of uptime (they may wrap). tests/test_wifi_air.py.
  */
@@ -31,6 +34,7 @@
 #define B2L_AIR_CALLED_OFF_MS   1500u   /* ... and waited for this long after that */
 #define B2L_AIR_BLAME_MS        10000u
 #define B2L_AIR_LOSSES          2u
+#define B2L_AIR_STOOD           8u
 
 /* What became of an ask; the first four are answers of b2l_air_may. */
 enum {
@@ -46,7 +50,7 @@ enum {
 struct b2l_air_rules {
 	unsigned began, ended;          /* the last scan: when it was sent, when it was over */
 	unsigned pause;                 /* so long after it no other */
-	unsigned any, losses;
+	unsigned any, losses, stood;    /* stood: scans since the last loss that were followed by another on their link */
 	int off;
 };
 
@@ -69,6 +73,9 @@ b2l_air_may(const struct b2l_air_rules *r, unsigned now, unsigned joined, unsign
 static inline void
 b2l_air_began(struct b2l_air_rules *r, unsigned now)
 {
+	if (r->any && ++r->stood >= B2L_AIR_STOOD) {
+		r->losses = 0;
+	}
 	r->began = r->ended = now;
 	r->any = 1;
 	r->pause = B2L_AIR_BETWEEN_MS;
@@ -81,6 +88,14 @@ b2l_air_ended(struct b2l_air_rules *r, unsigned now, unsigned channels)
 	r->pause = channels == 0 || channels >= 36 ? B2L_AIR_BETWEEN_MS : 1000u + 250u * channels;
 }
 
+/* Does the network say that it goes itself? Its deauthentication or disassociation (WLC_E_DEAUTH_IND, WLC_E_DISASSOC_IND), reason
+ * "leaving" (3, 8): an access point switched off or started again. What a scan can bring about has other reasons, or no word. */
+static inline int
+b2l_air_goes(unsigned event, unsigned reason)
+{
+	return (event == 6u || event == 12u) && (reason == 3u || reason == 8u);
+}
+
 /* The link ended by itself (nobody asked). 1: it is this scan's second one, there are no more in this boot. */
 static inline int
 b2l_air_link_lost(struct b2l_air_rules *r, unsigned now)
@@ -88,6 +103,7 @@ b2l_air_link_lost(struct b2l_air_rules *r, unsigned now)
 	if (r->off || !r->any || now - r->ended >= B2L_AIR_BLAME_MS) {
 		return 0;
 	}
+	r->any = r->stood = 0;          /* (a scan is blamed once, however often the link comes and goes after it) */
 	if (++r->losses >= B2L_AIR_LOSSES) {
 		r->off = 1;
 	}

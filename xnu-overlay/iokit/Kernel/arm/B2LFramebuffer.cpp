@@ -169,18 +169,6 @@ class AppleCLCD : public IOMobileFramebuffer {
 	void publishLayerLimits(void);
 	void publishRefresh(void);
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
-	static void deconDumpMain(void *owner, wait_result_t result);
-	void deconDump(void);
-	/* b2l_fb_probe=1: a panel-sized buffer that is never presented. Its
-	 * physical runs are logged, per-page hashes are checked every 5 s to
-	 * catch writes from outside the kernel, and at 60 s uptime it is filled
-	 * with a pattern, as the dirty copy's first fill would. */
-	uint8_t      *fProbe;
-	uint64_t     *fProbeHash;
-	uint32_t      fProbePages, fProbeReports;
-	bool          fProbeFilled;
-	void probeStart(void);
-	void probeTick(void);
 
 public:
 	uint64_t      fPhys;
@@ -356,15 +344,10 @@ public:
 	 * and the scanout compared with the frame the GPU last put there. */
 	unsigned      fPanelReads;
 	bool dsimRead(uint8_t reg, uint8_t *buf, unsigned want, unsigned *got, uint32_t *intsrc, uint32_t *report);
-	void panelRead(const char *when, bool hold);
+	void panelRead(const char *when);
 	B2LSurface   *fLastSource;      /* surface of the last GPU present, retained */
 	uint32_t      fLastSeed;
 	uint64_t      fLastGpuFrame;    /* fGpuFrames after it; 0 once a CPU copy followed */
-	thread_call_t fScanCall;
-	unsigned      fScanStep, fScans;
-	bool          fScanWanted;      /* b2l_fb_scan=1: scans after each wake (build 42: off) */
-	void stripeScan(const char *when, bool locked);
-	static void scanWorker(thread_call_param_t owner, thread_call_param_t unused);
 	thread_call_t fBlankCall, fRestoreCall;
 	bool          fWakeRestore;     /* the shadow may be shown if no frame comes */
 	uint64_t      fWakeCopies;      /* fPerfCopies when the display came on */
@@ -560,9 +543,6 @@ AppleCLCD::start(IOService *provider)
 	PE_parse_boot_argn("b2l_fb_gpu", &gpuPresent, sizeof(gpuPresent));
 	fGpuPresent = gpuPresent && fScaled && fTopInset == 0;
 	IOLog("B2L FB: GPU present %s\n", fGpuPresent ? "on" : "off");
-	uint32_t probe = 0;
-	PE_parse_boot_argn("b2l_fb_probe", &probe, sizeof(probe));
-	if (probe) probeStart();
 	/* 0109 copied on a worker thread and SwapEnd returned before the copy;
 	 * backboardd then presented almost nothing and the screen stayed dark.
 	 * The thread was not why: the kernel stalled on unaligned writes of the
@@ -575,10 +555,6 @@ AppleCLCD::start(IOService *provider)
 	PE_parse_boot_argn("b2l_fb_blank", &blank, sizeof(blank));
 	fBlankCall = blank ? thread_call_allocate(&AppleCLCD::blankWorker, this) : NULL;
 	fRestoreCall = fBlankCall ? thread_call_allocate(&AppleCLCD::restoreWorker, this) : NULL;
-	fScanCall = fBlankCall ? thread_call_allocate(&AppleCLCD::scanWorker, this) : NULL;
-	int scan = 0;
-	PE_parse_boot_argn("b2l_fb_scan", &scan, sizeof(scan));
-	fScanWanted = scan == 1;
 	if (fBlankCall != NULL) gB2LCLCD = this;
 	IOLog("B2L FB: display off by blanking %s\n", fBlankCall ? "on" : "off");
 	IOMemoryDescriptor *regs = IOMemoryDescriptor::withPhysicalAddress(B2L_DECON_BASE, B2L_DECON_BYTES, kIODirectionInOut);
@@ -622,17 +598,6 @@ AppleCLCD::start(IOService *provider)
 	IOLog("B2L FB: scanout from surfaces %s\n", fScanout ? "on" : "off");
 	ringStart();
 	toldStart();
-	int dump = 1;
-	PE_parse_boot_argn("b2l_decon_dump", &dump, sizeof(dump));
-	if (dump) {
-		thread_t thread;
-		retain();
-		if (kernel_thread_start(&AppleCLCD::deconDumpMain, this, &thread) == KERN_SUCCESS) {
-			thread_deallocate(thread);
-		} else {
-			release();
-		}
-	}
 	if (fGpuPresent && fFlip.on) {
 		thread_t thread;
 		retain();
@@ -774,11 +739,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		0, 0,
 	};
 
-	if (fb->fProbe != NULL && count % 300 == 0) fb->probeTick();
 	IOLockLock(fb->fLock);
 	/* (round 136: the B2L FB PERF line of the first ten minutes is gone, B2L FRAMES and the GPU's pass clock say it
 	 * for the whole run; its counters are no longer set to zero under the wake's fPerfCopies comparison) */
-	bool wanted = fb->fProbe != NULL;
+	bool wanted = false;
 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
 		IOMobileFramebufferUserClient *client =
 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
@@ -1070,100 +1034,6 @@ b2l_fb_swap_note(const b2l_fb_picture *picture)
 			__atomic_fetch_add(&b2l_fb_pace[pace], 1, __ATOMIC_RELAXED);
 			__atomic_fetch_add(&b2l_fb_pace_moving_ns, gap_ns, __ATOMIC_RELAXED);
 		}
-	}
-}
-
-static uint64_t
-b2l_probe_hash(const uint8_t *p, uint32_t n)
-{
-	uint64_t h = 0xcbf29ce484222325ull, v;
-	for (uint32_t i = 0; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); h = (h ^ v) * 0x100000001b3ull; }
-	return h;
-}
-
-static uint64_t
-b2l_probe_uptime(void)
-{
-	uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns / NSEC_PER_SEC;
-}
-
-void
-AppleCLCD::probeStart(void)
-{
-	uint32_t bytes = fRowBytes * fHeight;
-	fProbePages = (uint32_t)((bytes + PAGE_SIZE - 1) / PAGE_SIZE);
-	fProbe = (uint8_t *)IOMallocData(bytes);
-	fProbeHash = (uint64_t *)IOMallocData(fProbePages * sizeof(uint64_t));
-	if (fProbe == NULL || fProbeHash == NULL) {
-		IOLog("B2L FB PROBE: allocation failed\n");
-		fProbe = NULL;
-		return;
-	}
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)fProbe, bytes,
-	    kIODirectionNone, kernel_task);
-	if (md != NULL && md->prepare() == kIOReturnSuccess) {
-		unsigned runs = 0;
-		for (IOByteCount off = 0; off < bytes && runs < 40;) {
-			IOByteCount len = 0;
-			addr64_t pa = md->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
-			if (!pa || !len) break;
-			IOLog("B2L FB PROBE: run %u va_off=0x%llx pa=0x%llx len=0x%llx\n", runs++,
-			    (uint64_t)off, (uint64_t)pa, (uint64_t)len);
-			off += len;
-		}
-		md->complete();
-	}
-	OSSafeReleaseNULL(md);
-	for (uint32_t i = 0; i < fProbePages; i++) {
-		uint32_t n = (i + 1) * PAGE_SIZE <= bytes ? PAGE_SIZE : bytes - i * PAGE_SIZE;
-		fProbeHash[i] = b2l_probe_hash(fProbe + (size_t)i * PAGE_SIZE, n);
-	}
-	IOLog("B2L FB PROBE: %u pages watched from sec=%llu, fill at sec=60\n", fProbePages, b2l_probe_uptime());
-}
-
-/* Every 5 s on the vsync work loop: report pages changed by anyone else,
- * then (once, at 60 s) fill the buffer and keep checking the pattern. */
-void
-AppleCLCD::probeTick(void)
-{
-	uint32_t bytes = fRowBytes * fHeight, changed = 0, logged = 0;
-	uint64_t sec = b2l_probe_uptime();
-	for (uint32_t i = 0; i < fProbePages; i++) {
-		uint32_t n = (i + 1) * PAGE_SIZE <= bytes ? PAGE_SIZE : bytes - i * PAGE_SIZE;
-		uint64_t h = b2l_probe_hash(fProbe + (size_t)i * PAGE_SIZE, n);
-		if (h != fProbeHash[i]) {
-			changed++;
-			if (logged++ < 8) {
-				IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
-				    (mach_vm_address_t)(fProbe + (size_t)i * PAGE_SIZE), PAGE_SIZE, kIODirectionNone, kernel_task);
-				addr64_t pa = 0;
-				if (md != NULL && md->prepare() == kIOReturnSuccess) {
-					IOByteCount len = 0;
-					pa = md->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
-					md->complete();
-				}
-				OSSafeReleaseNULL(md);
-				IOLog("B2L FB PROBE: foreign write page=%u pa=0x%llx sec=%llu\n", i, (uint64_t)pa, sec);
-			}
-			fProbeHash[i] = h;
-		}
-	}
-	if (fProbeReports++ < 120) {
-		IOLog("B2L FB PROBE: sec=%llu filled=%d changed_pages=%u\n", sec, fProbeFilled, changed);
-	}
-	if (!fProbeFilled && sec >= 60) {
-		/* The same kind of write the dirty copy's first fill makes. */
-		for (uint32_t y = 0; y < fHeight; y++) {
-			uint32_t *row = (uint32_t *)(fProbe + (size_t)y * fRowBytes);
-			for (uint32_t x = 0; x < fRowBytes / 4; x++) row[x] = 0xff000000u | (y << 8) | (x & 0xff);
-		}
-		for (uint32_t i = 0; i < fProbePages; i++) {
-			uint32_t n = (i + 1) * PAGE_SIZE <= bytes ? PAGE_SIZE : bytes - i * PAGE_SIZE;
-			fProbeHash[i] = b2l_probe_hash(fProbe + (size_t)i * PAGE_SIZE, n);
-		}
-		fProbeFilled = true;
-		IOLog("B2L FB PROBE: filled at sec=%llu\n", b2l_probe_uptime());
 	}
 }
 
@@ -1999,7 +1869,7 @@ AppleCLCD::applyBlank(void)
 		if (dark) {
 			done = firstLight() && done;
 		}
-		panelRead("lit", false);
+		panelRead("lit");
 		bool held = holdFrames(false);
 		b2l_diag_record("B2L FB: DCS sleep out + display on %s, frames %s\n", done ? "sent" : "FAILED",
 		    held ? "released" : "never held");
@@ -2025,10 +1895,6 @@ AppleCLCD::applyBlank(void)
 	IOLockLock(fLock);
 	bool shadowValid = fShadowValid;
 	IOLockUnlock(fLock);
-	if (off) {
-		if (fScanCall != NULL) thread_call_cancel(fScanCall);
-		if (fScans == 0 && fScanWanted) stripeScan("before the first off", true);
-	}
 	uint64_t start = mach_absolute_time();
 	if (off) {
 		/* Whole rows, so every write is 64-byte aligned like all other panel writes. */
@@ -2042,7 +1908,7 @@ AppleCLCD::applyBlank(void)
 	if (sleepPanel) {
 		IOSleep(50);                                    /* the black frame reaches the panel */
 		bool idle = holdFrames(true);
-		panelRead("before off", false);
+		panelRead("before off");
 		bool dark, slept;
 		if (fPanelInit) {
 			unsigned sent = panelOff();
@@ -2083,12 +1949,6 @@ AppleCLCD::applyBlank(void)
 		uint64_t deadline;
 		clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
 		thread_call_enter_delayed(fRestoreCall, deadline);
-	}
-	if (!off && fScanCall != NULL && fScanWanted) {
-		uint64_t deadline;
-		fScanStep = 0;
-		clock_interval_to_deadline(1500, NSEC_PER_MSEC, &deadline);
-		thread_call_enter_delayed(fScanCall, deadline);
 	}
 	b2l_diag_record("B2L FB: display %s, panel %s in %llu us\n", off ? "off" : "on",
 	    off ? (fPanelAsleep ? "blanked and asleep" : "blanked") : "black until the next frame", ns / 1000);
@@ -2156,14 +2016,13 @@ AppleCLCD::dsimRead(uint8_t reg, uint8_t *buf, unsigned want, unsigned *got, uin
 /* RDDPM 0x0a, RDDSM 0x0e, DSI error count 0x05, ERR_FG 0xee, ERR 0xea: what
  * Samsung's driver dumps when the panel misbehaves. */
 void
-AppleCLCD::panelRead(const char *when, bool hold)
+AppleCLCD::panelRead(const char *when)
 {
 	static const struct { uint8_t reg, length; } regs[] = {
 		{ 0x0a, 1 }, { 0x0e, 1 }, { 0x0f, 1 }, { 0x05, 1 }, { 0xee, 1 }, { 0xea, 3 }, { 0x7a, 4 },
 	};
 	if (fDsim == NULL || !fPanelSleep || fPanelAsleep || fPanelReads >= 40) return;
 	fPanelReads++;
-	bool held = hold && holdFrames(true);
 	dcsWrite(kPanelKey2On, sizeof(kPanelKey2On));          /* 0x7a sits behind level 2 */
 	char line[200];
 	int n = 0;
@@ -2181,7 +2040,6 @@ AppleCLCD::panelRead(const char *when, bool hold)
 		if (report) n += snprintf(line + n, sizeof(line) - n, "!%04x", report);
 	}
 	dcsWrite(kPanelKey2Off, sizeof(kPanelKey2Off));
-	if (held) holdFrames(false);
 	uint32_t intsrc = fDsim[B2L_DSIM_INTSRC / 4];
 	b2l_diag_record("B2L PANEL READ %s:%s dsim intsrc=%08x%s\n", when, line, intsrc,
 	    (intsrc & B2L_DSIM_INT_UNDER_RUN) ? " UNDERRUN" : "");
@@ -2193,158 +2051,6 @@ AppleCLCD::panelRead(const char *when, bool hold)
 	}
 	b2l_diag_record("B2L PANEL LINK %s: dsim 4c=%08x 20=%08x decon 90=%08x, the panel's supply %s\n", when, fDsim[0x4c / 4],
 	    fDsim[0x20 / 4], fDecon != NULL ? fDecon[0x90 / 4] : 0, pin == NULL ? "unknown" : *pin >> 2 & 1u ? "there" : "GONE");
-}
-
-/* The scanout pixel within the 3x3 source texels around (sx, sy), per colour
- * channel, give or take 12: what a bilinear GPU upscale can produce. */
-static bool
-b2l_near_source(uint32_t v, const uint8_t *src, uint32_t bpr, uint32_t w, uint32_t h, uint32_t sx, uint32_t sy)
-{
-	int lo[3] = { 255, 255, 255 }, hi[3] = { 0, 0, 0 };
-	for (int dy = -1; dy <= 1; dy++) {
-		int y = (int)sy + dy;
-		if (y < 0 || y >= (int)h) continue;
-		const uint32_t *row = (const uint32_t *)(src + (uint64_t)y * bpr);
-		for (int dx = -1; dx <= 1; dx++) {
-			int x = (int)sx + dx;
-			if (x < 0 || x >= (int)w) continue;
-			uint32_t t = row[x];
-			for (int c = 0; c < 3; c++) {
-				int k = (int)((t >> (8 * c)) & 0xff);
-				if (k < lo[c]) lo[c] = k;
-				if (k > hi[c]) hi[c] = k;
-			}
-		}
-	}
-	for (int c = 0; c < 3; c++) {
-		int k = (int)((v >> (8 * c)) & 0xff);
-		if (k < lo[c] - 12 || k > hi[c] + 12) return false;
-	}
-	return true;
-}
-
-/*
- * Every row of the scanout, every 8th pixel: rows still holding the sleep
- * paint, and rows unlike the surface the GPU last presented (when nothing
- * was drawn since). Runs of such rows are listed as first+count. With locked,
- * the caller holds fBusy already.
- */
-void
-AppleCLCD::stripeScan(const char *when, bool locked)
-{
-	if (fPixels == 0 || !fScaled || fScans >= 24) return;
-	if (!locked) {
-		IOLockLock(fLock);
-		while (fBusy) IOLockSleep(fLock, &fBusy, THREAD_UNINT);
-		if (fBlanked) {
-			IOLockUnlock(fLock);
-			return;
-		}
-		fBusy = true;
-		IOLockUnlock(fLock);
-		panelRead(when, true);
-	}
-	fScans++;
-	IOLockLock(fLock);
-	B2LSurface *src = fLastSource;
-	bool current = src != NULL && fLastGpuFrame != 0 && fLastGpuFrame == fGpuFrames;
-	uint32_t seed = fLastSeed;
-	if (src != NULL) src->retain();
-	IOLockUnlock(fLock);
-	const uint8_t *sp = NULL;
-	uint32_t sw = 0, sh = 0, sbpr = 0;
-	if (current && b2l_surface_current_seed(src) == seed && src->kernelAddress() != 0 &&
-	    src->width == fWidth && src->height == fHeight && src->bytesPerElement == 4 && src->bytesPerRow >= fWidth * 4) {
-		b2l_surface_cpu_access(src);    /* read with the CPU below: drop lines the GPU made stale */
-		sp = (const uint8_t *)src->kernelAddress() + src->offset;
-		sw = src->width;
-		sh = src->height;
-		sbpr = src->bytesPerRow;
-	}
-	uint64_t start = mach_absolute_time();
-	unsigned paintRows = 0, badRows = 0, runs = 0, samples = 0;
-	char list[120];
-	int n = 0;
-	list[0] = 0;
-	bool inRun = false;
-	uint32_t runStart = 0, firstX = 0, firstY = UINT32_MAX, firstPanel = 0, firstFrame = 0;
-	for (uint32_t y = 0; y <= fOutHeight; y++) {
-		bool stripe = false;
-		if (y < fOutHeight) {
-			const volatile uint32_t *row = (const volatile uint32_t *)(fPixels + (uintptr_t)y * fRowBytes);
-			uint32_t sy = sp ? (uint32_t)(((uint64_t)y * 2 + 1) * sh / (2ull * fOutHeight)) : 0;
-			unsigned paint = 0, bad = 0, count = 0;
-			for (uint32_t x = 4; x < fOutWidth; x += 8) {
-				uint32_t v = row[x];
-				count++;
-				if (v == B2L_FB_SLEEP_PAINT) paint++;
-				if (sp) {
-					uint32_t sx = (uint32_t)(((uint64_t)x * 2 + 1) * sw / (2ull * fOutWidth));
-					if (!b2l_near_source(v, sp, sbpr, sw, sh, sx, sy)) {
-						if (bad++ == 0 && firstY == UINT32_MAX) {
-							firstX = x;
-							firstY = y;
-							firstPanel = v & 0xffffff;
-							firstFrame = ((const uint32_t *)(sp + (uint64_t)sy * sbpr))[sx] & 0xffffff;
-						}
-					}
-				}
-			}
-			samples += count;
-			bool painted = paint * 2 > count;
-			bool unlike = bad * 8 > count;
-			paintRows += painted;
-			badRows += unlike;
-			stripe = painted || unlike;
-		}
-		if (stripe && !inRun) {
-			inRun = true;
-			runStart = y;
-		} else if (!stripe && inRun) {
-			inRun = false;
-			if (runs++ < 8 && n < (int)sizeof(list) - 16) {
-				n += snprintf(list + n, sizeof(list) - n, " %u+%u", runStart, y - runStart);
-			}
-		}
-	}
-	uint32_t intsrc = fDsim != NULL ? fDsim[B2L_DSIM_INTSRC / 4] : 0;
-	if (!locked) {
-		IOLockLock(fLock);
-		fBusy = false;
-		IOLockWakeup(fLock, &fBusy, false);
-		IOLockUnlock(fLock);
-	}
-	if (src != NULL) src->release();
-	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
-	if (!sp) {
-		b2l_diag_record("B2L STRIPES %s: %u rows sleep-painted, %u runs%s; no frame to compare (%s), %u samples in %llu us\n",
-		    when, paintRows, runs, list, src == NULL ? "no GPU frame yet" : current ? "redrawn since" : "CPU copy since",
-		    samples, ns / 1000);
-		return;
-	}
-	b2l_diag_record("B2L STRIPES %s: %u rows unlike the frame, %u sleep-painted, %u runs%s; first (%u,%u) panel %06x frame %06x; "
-	    "dsim intsrc=%08x; %u samples in %llu us\n", when, badRows, paintRows, runs, list, firstX,
-	    firstY == UINT32_MAX ? 0 : firstY, firstPanel, firstFrame, intsrc, samples, ns / 1000);
-}
-
-/* 1.5 and 20 s after the display came on (boot 41 found the scanout right). */
-void
-AppleCLCD::scanWorker(thread_call_param_t owner, thread_call_param_t unused __unused)
-{
-	static const unsigned at_ms[] = { 1500, 20000 };
-	AppleCLCD *fb = (AppleCLCD *)owner;
-	unsigned step = fb->fScanStep;
-	if (step >= sizeof(at_ms) / sizeof(at_ms[0])) return;
-	char when[40];
-	snprintf(when, sizeof(when), "%u.%u s after on", at_ms[step] / 1000, at_ms[step] % 1000 / 100);
-	fb->stripeScan(when, false);
-	if (step + 1 < sizeof(at_ms) / sizeof(at_ms[0]) && __atomic_load_n(&fb->fBlankWanted, __ATOMIC_ACQUIRE) == 0) {
-		uint64_t deadline;
-		fb->fScanStep = step + 1;
-		clock_interval_to_deadline(at_ms[step + 1] - at_ms[step], NSEC_PER_MSEC, &deadline);
-		thread_call_enter_delayed(fb->fScanCall, deadline);
-	}
 }
 
 void
@@ -2517,46 +2223,6 @@ AppleCLCD::copyScaled(B2LSurface *s, const Layer *l, bool shadowValid, uint64_t 
 	return 1;
 }
 
-void
-AppleCLCD::deconDumpMain(void *owner, wait_result_t result __unused)
-{
-	AppleCLCD *self = (AppleCLCD *)owner;
-
-	IOSleep(45000);         /* after the GPU stage, before the CPU boost */
-	self->deconDump();
-	self->release();
-	thread_terminate(current_thread());
-}
-
-/* See b2l_decon_dump.h. Nothing is written. */
-void
-AppleCLCD::deconDump(void)
-{
-	volatile uint32_t *decon = fDecon, *dma = fDma;
-
-	if (decon == NULL || dma == NULL) {
-		b2l_diag_record("B2L DECON: not mapped\n");
-		return;
-	}
-	b2l_diag_record("B2L DECON: reading global\n");
-	IOSleep(1500);
-	b2l_diag_record("B2L DECON: global=%08x shadow_req=%08x trig=%08x path0=%08x path2=%08x panel_pa=%llx\n",
-	    decon[0x0 / 4], decon[0x60 / 4], decon[0x70 / 4], decon[0x214 / 4], decon[0x230 / 4], (uint64_t)fPhys);
-	IOSleep(1500);
-	for (unsigned w = 0; w < B2L_DECON_WINDOWS; w++) {
-		unsigned at = (0x1000 + w * 0x30) / 4;
-		b2l_diag_record("B2L DECON: win%u control=%08x %08x start=%08x end=%08x\n", w, decon[at], decon[at + 1],
-		    decon[at + 2], decon[at + 3]);
-	}
-	IOSleep(1500);
-	for (unsigned c = 0; c < B2L_DPU_DMA_CHANNELS; c++) {
-		unsigned at = (0x1000 + c * 0x1000) / 4;
-		b2l_diag_record("B2L DECON: dma%u enable=%08x in_con=%08x src=%08x offset=%08x img=%08x base=%08x\n", c,
-		    dma[at], dma[at + 0x8 / 4], dma[at + 0x10 / 4], dma[at + 0x14 / 4], dma[at + 0x18 / 4], dma[at + 0x40 / 4]);
-	}
-	b2l_diag_record("B2L DECON: dump done\n");
-}
-
 /*
  * Point DMA channel 0 and window 5 at a frame. SRC_SIZE is the whole frame in
  * pixels, IMG_SIZE the part shown, both height in the high half; the window's
@@ -2638,8 +2304,8 @@ AppleCLCD::ringStart(void)
 	}
 	if (!fGpuPresent || fDecon == NULL || fDma == NULL) {
 		why = "the GPU does not draw the panel's pictures";
-	} else if (fScanWanted || fScanout) {
-		why = "b2l_fb_scan or b2l_scanout";
+	} else if (fScanout) {
+		why = "b2l_scanout";
 	} else if (fPhys + bytes > 0x100000000ull || fDma[B2L_DMA0_BASE / 4] != (uint32_t)fPhys ||
 	    fDma[B2L_DMA0_SRC_SIZE / 4] != whole || fDma[B2L_DMA0_SRC_OFFSET / 4] != 0 || fDecon[B2L_DECON_UPDATE / 4] != 0) {
 		why = "the controller is not as expected";

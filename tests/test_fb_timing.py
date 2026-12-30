@@ -9,7 +9,7 @@ import tempfile
 repo = Path(__file__).resolve().parents[1]
 source = (repo / 'xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp').read_text()
 start = source.index('static uint64_t b2l_fb_swap_count')
-body = source[start:source.index('static uint64_t\nb2l_probe_hash', start)]
+body = source[start:source.index('/* Round 144 (b2l_behind.h): one picture handed over', start)]
 # The fork's runCopy times the whole queued job once; the S10 merge feeds that
 # elapsed time to the same B2L FRAMES copy counters.
 assert 'if (copies) b2l_fb_copy_note(ticks);' in source

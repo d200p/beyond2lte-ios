@@ -64,6 +64,7 @@ struct b2l_mtl_buffer { struct obj base; struct b2l_mtl_device *dev; struct pipe
 	const uint8_t *source; bool lazy; uint32_t handle; uint64_t in_step, wrote_from, wrote_to; struct b2l_mtl_buffer *wrote_next;
 	void (*over)(void *context); void *over_context; };
 static int handles, alive_lazy_buffers, alive_lazy_bytes, alive_buffers, alive_buffer_bytes;
+static void device_worked(struct b2l_mtl_device *dev) { (void)dev; }
 static void b2l_handle_free(int *h, uint32_t x) { (void)h; (void)x; }
 static void census_buffer(struct b2l_mtl_buffer *b, bool add) { (void)b; (void)add; }
 static void alive_add(int *n, int *bytes, int a, int64_t b) { *n += a; *bytes += (int)b; }

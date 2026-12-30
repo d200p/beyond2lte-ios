@@ -276,6 +276,7 @@ static bool have_plan; static unsigned plans;
 static const uint8_t *b2l_aud_plan(uint32_t *length) {
  plans++; *length = have_plan ? sizeof(plan) : 0; return have_plan ? plan : NULL;
 }
+static void b2l_aud_plan_free(const uint8_t *p, uint32_t length) { assert(p == plan && length == sizeof(plan)); plans--; }
 #include "B2LAudio.h"
 
 static unsigned woken;
@@ -605,7 +606,7 @@ int main(void) {
   assert(before <= B2L_GUARD_PIECE / 4 + 100);              /* no step keeps the bus for long */
   assert(n < 400);
  }
- assert(n > 40 && s->soft && b2l_audio_guarded() == 3 && dsps[0].on && dsps[1].on && dsps[0].open && dsps[1].open);
+ assert(n > 40 && !plans && s->soft && b2l_audio_guarded() == 3 && dsps[0].on && dsps[1].on && dsps[0].open && dsps[1].open);
  assert(amp_read(0, 0x02800224) == 8580 && amp_read(1, 0x02800228) == 23 && amp_read(0, 0x0280022c) == 1 && amp_read(1, 0x02800230) == 8581);
  assert((amp_get(0, 0x12004) & 0x10f07) == 0x10206 && (amp_get(1, 0x12008) & 0x10f07) == 0x10206);
  assert(strstr(logged, "guard: bot@40: program 51234, algorithm 77,") && strstr(logged, "guard: rcv@41: program 51234") &&

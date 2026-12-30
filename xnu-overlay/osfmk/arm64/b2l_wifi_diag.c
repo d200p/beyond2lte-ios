@@ -654,17 +654,41 @@ wifi_cfg_restore(struct wifi_region *regions, unsigned offset, uint32_t value)
     return -1;
 }
 
+/*
+ * Round 174: with a link served (b2l_wifi_light) what the guard below proves holds for a millisecond: this thread alone moves the window,
+ * and the chip is put to sleep by wifi_nap, which ends it. Until then a guard is one read, of whether the PCIe link is up, not fourteen,
+ * four of them across it, and the window is moved as DHD moves it, with one write and its reading back. A pass with frames both ways
+ * read 318 registers and wrote 44 for the dozen it is about; now 36 and 8, and a look at a link where nothing moves 18, not 31
+ * (counted in tests/test_wifi_gen1.py). b2l_wifi_light=0 has the whole guard each time, as before.
+ */
+static uint32_t wifi_proved;            /* where the window is, its lowest bit set; 0: nothing is proved */
+static uint64_t wifi_proved_until;
+
+static int
+wifi_link_up(const struct wifi_region *regions)
+{
+    const uint32_t link = wifi_read(&regions[4], 0x74);
+    return link != UINT32_MAX && (link & 31u) >= 0x0d && (link & 31u) <= 0x14;
+}
+
 static int
 wifi_bar_ready(struct wifi_region *regions, uint32_t window, uint64_t deadline)
 {
     const struct wifi_region *dbi = &regions[8], *cfg = &regions[9];
+    if (wifi_proved && wifi_serving && mach_absolute_time() < wifi_proved_until)
+        return wifi_proved == (window | 1u) && wifi_link_up(regions) && mach_absolute_time() < deadline;
+    wifi_proved = 0;
     if (wifi_bits(dbi, 0x900, UINT32_MAX, 0)) return 0;
     uint32_t control = wifi_read(dbi, 0x908);
     if (wifi_bits(dbi, 0x900, UINT32_MAX, 1) || control != 0x80000000 ||
         !wifi_cfg_ready(regions, deadline) || (wifi_read(cfg, 0x2004) & 7u) != (2u | wifi_master) ||
-        wifi_read(cfg, 0x2010) != 0x14400004 || wifi_read(cfg, 0x2014) != 0 ||
-        wifi_read(cfg, 0x2080) != window) return 0;
-    return 1;
+        wifi_read(cfg, 0x2010) != 0x14400004 || wifi_read(cfg, 0x2014) != 0) return 0;
+    const uint32_t at = wifi_read(cfg, 0x2080);
+    if (wifi_serving && wifi_light && !(at & 4095u)) {
+        wifi_proved = at | 1u;                  /* (all of it holds wherever the window is: wifi_bp_window moves it) */
+        clock_interval_to_deadline(1, NSEC_PER_MSEC, &wifi_proved_until);
+    }
+    return at == window;
 }
 
 static int
@@ -892,6 +916,14 @@ wifi_bp_window(struct wifi_region *regions, uint32_t address, uint64_t deadline)
 {
     uint32_t window = address & ~4095u;
     if (wifi_bar_ready(regions, window, deadline)) return 0;
+    if (wifi_proved && mach_absolute_time() < deadline && wifi_link_up(regions)) {
+        wifi_write(&regions[9], 0x2080, window);
+        if (wifi_read(&regions[9], 0x2080) == window) {
+            wifi_proved = window | 1u;
+            return 0;
+        }
+    }
+    wifi_proved = 0;
     return wifi_backplane_window(regions, window, deadline) || !wifi_bar_ready(regions, window, deadline) ? -1 : 0;
 }
 
@@ -1295,7 +1327,7 @@ wifi_host_view(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
  * and nothing else: the control ring's read index and the mailbox words above are for the bring-up's log, and the
  * first mailbox lies in another 4 KiB window, so each look moved the window there and back even when nothing had
  * happened. With the control ring's read index written again as well, a look cost 329 register reads and 43 writes;
- * now 31 and 4 (counted in tests/test_wifi_gen1.py). The indices are three words in a row, read between two guards;
+ * now 18 and 2 (counted in tests/test_wifi_gen1.py). The indices are three words in a row, read between two guards;
  * across a window's end, one by one as above. The rest of *v stays as the last full look left it.
  */
 static int
@@ -2016,8 +2048,8 @@ wifi_scan_event(struct wifi_scan *s, const uint8_t *packet, unsigned length)
     /* wl_escan_result_t (buflen, version, sync_id, bss_count) then
      * wl_bss_info_t: BSSID at 8, chanspec at 72, RSSI at 78, n_cap at 81, ctl_ch at 88, little-endian */
     const uint8_t *e = m + 48, *bi = e + 12;
-    if (datalen < 12 + 80 || 72u + datalen > length || (e[10] | e[11] << 8) < 1 || wifi_le32(bi + 4) < 80 ||
-        12u + wifi_le32(bi + 4) > datalen) {
+    if (datalen < 12 + 80 || length < 72u || datalen > length - 72u || (e[10] | e[11] << 8) < 1 || wifi_le32(bi + 4) < 80 ||
+        wifi_le32(bi + 4) > datalen - 12u) {
         s->malformed++;
         return;
     }
@@ -2236,6 +2268,7 @@ struct wifi_join_state {
     uint8_t new_ptk[48], new_anonce[32], new_snonce[32];
     unsigned have_new, ptk_pending, ptk_after, pair_keys;
     unsigned open;                      /* round 171: the network asks for no key: no handshake, whoever sends one */
+    unsigned goes;                      /* round 174: the network said that it goes itself (b2l_air_goes) */
 };
 /* wifi_joining (declared above): while set, completions read elsewhere reach it */
 static unsigned wifi_rx_ready;                  /* mode 22: the firmware took receive buffers */
@@ -2254,7 +2287,10 @@ wifi_join_event(struct wifi_join_state *j, const uint8_t *packet, unsigned lengt
     j->events++;
     if (type == 0) j->set_ssid = (int)status + 1;               /* WLC_E_SET_SSID: 1 is success */
     else if (type == 16) j->link = (flags & 1u) ? 1 : -1;       /* WLC_E_LINK */
-    else if (type == 5 || type == 6 || type == 11 || type == 12) j->deauth = (int)reason + 1;
+    else if (type == 5 || type == 6 || type == 11 || type == 12) {
+        j->deauth = (int)reason + 1;
+        j->goes |= (unsigned)b2l_air_goes(type, reason);
+    }
     if (j->events <= 16) wlog("mode 23: event %u status %u reason %u flags %#x\n", type, status, reason, flags);
 }
 
@@ -2517,8 +2553,10 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
             if (c[0] != 0x12 || id < 0x100u || id >= 0x100u + wifi_rxbufs) continue;   /* MSG_TYPE_RX_CMPLT */
             j->rx_cmplt++;
             const unsigned k = id - 0x100u, len = c[14] | c[15] << 8, off = c[16] | c[17] << 8;
+            /* Round 174: as much of the buffer as is read below, not its 2 KiB for each acknowledgement of 66 bytes */
             if (wifi_serving)
-                FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k, WIFI_RXBUF_BYTES);
+                FlushPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k,
+                    off + len + 14 < WIFI_RXBUF_BYTES ? off + len + 14 : WIFI_RXBUF_BYTES);
             if (len >= 14 && off + len <= wifi_rxbuf_len)
                 wifi_join_rx(j, wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k + off, len);
             const uint8_t *kind = wifi_host + wifi_rxbuf_off + WIFI_RXBUF_BYTES * k + (off + 14 <= wifi_rxbuf_len ? off : 0);
@@ -2543,9 +2581,12 @@ wifi_join_look(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         if (wifi_tcm_set(regions, info[4] + 8, j->rx_read, deadline)) return -1;
     }
     if (reposted) {
-        const unsigned w = j->rx_next % wifi_rings[1].items;
-        CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[1].offset,
-            (unsigned long)wifi_rings[1].items * wifi_rings[1].size);
+        /* Round 174: the items posted now, not the 16 KiB of the ring at each pass that received something */
+        const unsigned items = wifi_rings[1].items, size = wifi_rings[1].size, w = j->rx_next % items;
+        const unsigned from = (w + items - reposted % items) % items, first = reposted < items - from ? reposted : items - from;
+        CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[1].offset + size * from, (unsigned long)size * first);
+        if (reposted > first)
+            CleanPoC_DcacheRegion((vm_offset_t)wifi_host + wifi_rings[1].offset, (unsigned long)size * (reposted - first));
         if (wifi_tcm_set(regions, info[1] + 4, w, deadline) ||
             wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB0, 0xff000000u | w, deadline)) return -1;
     }
@@ -2851,8 +2892,8 @@ wifi_join_handshake(struct wifi_region *regions, const uint32_t *info, struct wi
          * group key wrapped with the KEK, under the KCK's MIC and a replay counter above the last; message 2
          * answers, and the key is set by wifi_service. */
         j->group_msgs++;
-        uint8_t check[16], plain[248];
-        unsigned found = 0;
+        uint8_t check[16], plain[248], gtk[32];
+        unsigned gtk_id = 0, gtk_len = 0;
         wifi_eapol_mic(j->ptk, f, 4 + body, check);
         const int mic_ok = !memcmp(check, f + 81, 16) && memcmp(f + 9, j->replay, 8) > 0;
         memset(check, 0, sizeof(check));
@@ -2864,20 +2905,28 @@ wifi_join_handshake(struct wifi_region *regions, const uint32_t *info, struct wi
                 if (p + 2 + l > kdl - 8) break;
                 if (t == 0xdd && l >= 6 + 16 && l - 6 <= 32 && plain[p + 2] == 0 && plain[p + 3] == 0x0f &&
                     plain[p + 4] == 0xac && plain[p + 5] == 1) {
-                    j->gtk_id = plain[p + 6] & 3u;
-                    j->gtk_len = l - 6;
-                    memcpy(j->gtk, plain + p + 8, j->gtk_len);
-                    found = 1;
+                    gtk_id = plain[p + 6] & 3u;
+                    gtk_len = l - 6;
+                    memcpy(gtk, plain + p + 8, gtk_len);
                 }
             }
         }
         memset(plain, 0, sizeof(plain));
-        if (!found) {
+        if (!gtk_len) {
             if (j->group_bad++ < 4)
                 wlog("mode 25: a group key message did not check (MIC, replay counter or key data): ignored\n");
             return 0;
         }
-        memcpy(j->gtk_rsc, f + 65, 8);
+        /* Round 174: message 1 again (our answer did not get there) is answered again, but its key is in use: not set a
+         * second time, as after message 3 above. */
+        const int another = gtk_id != j->gtk_id || gtk_len != j->gtk_len || memcmp(gtk, j->gtk, 16);
+        if (another) {
+            j->gtk_id = gtk_id;
+            j->gtk_len = gtk_len;
+            memcpy(j->gtk, gtk, gtk_len);
+            memcpy(j->gtk_rsc, f + 65, 8);
+        }
+        memset(gtk, 0, sizeof(gtk));
         memcpy(j->replay, f + 9, 8);
         uint8_t m[4 + 95];
         memset(m, 0, sizeof(m));
@@ -2891,9 +2940,9 @@ wifi_join_handshake(struct wifi_region *regions, const uint32_t *info, struct wi
         wifi_eapol_mic(j->ptk, m, sizeof(m), m + 81);
         const int r = wifi_join_send(regions, info, j, j->aa, 0x888eu, m, sizeof(m));
         if (r < 0) return -1;
-        j->gtk_pending = 1;
-        wlog("mode 25: group key message 1 received, its MIC verified; group key of %u bytes, key id %u; message 2 "
-            "%s\n", j->gtk_len, j->gtk_id, r == 0 ? "sent" : "not sent");
+        if (another) j->gtk_pending = 1;
+        wlog("mode 25: group key message 1 received, its MIC verified; group key of %u bytes, key id %u%s; message 2 "
+            "%s\n", j->gtk_len, j->gtk_id, another ? "" : ", in use already", r == 0 ? "sent" : "not sent");
         return 0;
     }
     j->eapol_other++;
@@ -3596,6 +3645,7 @@ wifi_nap(struct wifi_region *regions, const uint32_t *info, struct wifi_host_vie
     int said = 0, down = 0, up, where = 0;
 
     *slept = 0;
+    wifi_proved = 0;
     if (!w->power) {
         w->power = (uint16_t)b2l_ws_find(&io);
         if (!wifi_alive.mapped) wifi_alive.mapped = ml_io_map_unmappable(wifi_alive.physical, wifi_alive.size, VM_WIMG_IO);
@@ -3683,6 +3733,7 @@ wifi_nap(struct wifi_region *regions, const uint32_t *info, struct wifi_host_vie
         wifi_ws_over("IT DID NOT COME BACK: no Wi-Fi until the phone starts again");
         return -1;
     }
+    wifi_proved = 0;
     clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
     if (wifi_bp_write(regions, WIFI_PCIE_CORE + WIFI_H2D_DB1, B2L_WS_HOST_READY, deadline)) return -1;
     if (down <= 0) return 0;
@@ -4081,14 +4132,14 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     if (wifi_skipping && r >= 0 && wifi_skip_set(regions, info, d2h_mb, last, next, 0)) r = -1;
     if (asked && doze.on) {                             /* what comes next, a join or a scan, finds it awake */
         r = wifi_doze_set(regions, info, d2h_mb, last, next, &doze, 0);
-    } else if (!asked && b2l_wifi_doze_blamed(&doze, wifi_ms())) {
+    } else if (!asked && !j->goes && b2l_wifi_doze_blamed(&doze, wifi_ms())) {
         wifi_doze_losses++;
         wlog("mode 26: the link ended while the radio could sleep (%u of them)%s\n", wifi_doze_losses,
             wifi_doze_losses >= B2L_DOZE_LOSSES ? ": it listens all the time from now on, until the phone starts again" : "");
     }
     if (wifi_sta_mode) {
         b2l_wifi_sta_ending();
-        r = wifi_air_end(regions, info, d2h_mb, last, next, j, r, !asked);
+        r = wifi_air_end(regions, info, d2h_mb, last, next, j, r, !asked && !j->goes);
     }
     wifi_serving = 0;
     b2l_net_link(0);
@@ -4372,6 +4423,7 @@ again:
         r = wifi_join_look(regions, info, d2h_mb, last, next, &j);      /* what the last try still had to say */
         if (r) goto out;
         j.set_ssid = j.link = j.deauth = 0;
+        j.goes = 0;
         j.msg1 = j.msg2 = j.msg3 = j.msg4 = j.msg4_tx = j.mic_bad = j.eapol_other = j.eapol_len = j.events = 0;
         j.have_ptk = j.have_snonce = j.gtk_len = j.gtk_id = j.gtk_pending = 0;
         j.flow_asked = j.flow_done = j.flow_status = j.flow_ok = 0;

@@ -911,6 +911,31 @@ rw_say_room(struct apfs_rwmount *rm)
 	}
 }
 
+/*
+ * The metadata held brought back to APFS_RW_KEEP_BLOCKS where no commit does it: the system's volume has next to none, and
+ * whatever was read of its 418 MB of names and places stayed, wired, until there was one. With RM_CMTX: a block whose write
+ * is still on its way is not to be read again. A few at a time, who waits for the lock in between.
+ */
+static void
+rw_trim(struct apfs_rwmount *rm)
+{
+	bool more = true;
+
+	while (more) {
+		lck_mtx_lock(&rm->rm_cmtx);
+		rw_lock(rm);
+		more = !rm->rm_broken && rm->rm_w.nblocks > APFS_RW_KEEP_BLOCKS;
+		if (more) {
+			const uint64_t held = rm->rm_w.nblocks;
+
+			apfs_w_trim(&rm->rm_w, MAX(held - 1024, (uint64_t)APFS_RW_KEEP_BLOCKS));
+			more = rm->rm_w.nblocks < held;
+		}
+		rw_unlock(rm);
+		lck_mtx_unlock(&rm->rm_cmtx);
+	}
+}
+
 static void
 rw_committer(void *arg, __unused wait_result_t wr)
 {
@@ -937,6 +962,11 @@ rw_committer(void *arg, __unused wait_result_t wr)
 			ts.tv_nsec = (long)(left_ns % NSEC_PER_SEC);     /* (never 0 and 0: that would be no time limit) */
 		}
 		(void)msleep(&rm->rm_dirty, &rm->rm_wake, PRIBIO, "apfs-rw-commit", &ts);
+		if (rm->rm_w.nblocks > APFS_RW_KEEP_BLOCKS) {
+			lck_mtx_unlock(&rm->rm_wake);
+			rw_trim(rm);
+			lck_mtx_lock(&rm->rm_wake);
+		}
 	}
 	rm->rm_committer_on = false;
 	wakeup(&rm->rm_committer_on);
@@ -4082,6 +4112,13 @@ apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 	if (error) {
 		return error;
 	}
+	/*
+	 * A volume that takes no more writes is let go of all the same when the phone goes off. VFS told of an error keeps the
+	 * mount, and asks it again: of RM, freed below (a panic there, and the system's volume after it never closed).
+	 */
+	if ((error = rw_commit(rm, false)) != 0 && !(mntflags & MNT_FORCE)) {
+		return error;
+	}
 	lck_mtx_lock(&rm->rm_wake);
 	rm->rm_stopping = true;
 	wakeup(&rm->rm_dirty);
@@ -4089,7 +4126,7 @@ apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 		msleep(&rm->rm_committer_on, &rm->rm_wake, PRIBIO, "apfs-rw-stop", NULL);
 	}
 	lck_mtx_unlock(&rm->rm_wake);
-	error = rw_commit(rm, false);
+	(void)rw_commit(rm, false);
 	printf("apfs-rw: unmounted: %llu commits (%llu MB of their own, %llu ms in them, the longest %llu ms), %llu operations, %llu fsyncs, %llu of them without a commit%s\n",
 	    (unsigned long long)rm->rm_commits, (unsigned long long)rm->rm_wrote >> 20, (unsigned long long)rm->rm_commit_us / 1000,
 	    (unsigned long long)rm->rm_commit_us_max / 1000, (unsigned long long)rm->rm_ops, (unsigned long long)rm->rm_fsyncs,
@@ -4106,7 +4143,7 @@ apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 	vnode_put(rm->rm_devvp);
 	vfs_setfsprivate(mp, NULL);
 	rw_free(rm);
-	return error;
+	return 0;
 }
 
 int

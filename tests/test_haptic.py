@@ -71,6 +71,8 @@ with tempfile.TemporaryDirectory() as tmp:
         ("held back for as long as it ran", "(now - s->since) * 6 / 10", "(now - s->since) * 100"),
         ("more windows than there are", "if (next - at < B2L_SHAPE_WINDOWS - B2L_SHAPE_HOLD) {", "if (true) {"),
         ("an old window taken for this one", "== w && s->level", "!= 0 && s->level"),
+        ("silence stepped through", "__atomic_load_n(&s->loud, __ATOMIC_ACQUIRE)", "__atomic_load_n(&s->next, __ATOMIC_ACQUIRE)"),
+        ("the last tap as loud after a rest", "at - s->stepped < 512 ? at - s->stepped : 512", "1"),
     ]
     (tmp / "broken").mkdir()
     for what, old, new in SHAPES:

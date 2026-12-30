@@ -45,7 +45,9 @@ static struct b2l_io cache_io;
 static uint8_t root_identity[12];
 #define HOT_CELLS 64u
 static struct b2l_nc_store store;
-static uint8_t hot_cells[HOT_CELLS*B2L_NC_CELL];
+/* hot_cells, hints and workers (round 174): 1.9 MB a precompiled root never touches, so taken only by a start that learns. */
+#define HOT_BYTES ((size_t)HOT_CELLS*B2L_NC_CELL)
+static uint8_t*hot_cells;
 static uint32_t hot_tags[HOT_CELLS];
 #define SLOT_COUNT store.slots
 static uint32_t storage_ready,ready,queue_lock,pending,active,peak_active;
@@ -54,7 +56,7 @@ static LCK_GRP_DECLARE(cache_lck_grp,"B2L native cache");
 static LCK_MTX_DECLARE(commit_lock,&cache_lck_grp);
 struct request {vm_map_t map;uint64_t pc;uint32_t instruction;};
 static struct request queue[QSIZE];static unsigned head,tail;
-static uint64_t hints[HINTS];
+static uint64_t*hints;
 static uint64_t queued,dropped,learned,applied,already,skipped,failures;
 /* Pre-init buffers have no concurrent users. Each runtime worker owns its I/O
  * scratch; only the slot index, hot cells and generation commit are shared. */
@@ -63,7 +65,7 @@ struct cache_worker {
  uint8_t record[B2L_NC_COPY],verify[B2L_NC_COPY],page[4096];
  uint64_t processed;uint32_t cpu_mask;unsigned id;
 };
-static struct cache_worker workers[CACHE_WORKERS];
+static struct cache_worker*workers;
 static struct b2l_nc_image integrity_image;
 struct integrity_file {uint8_t uuid[16];uint64_t size;int result;struct b2l_nc_exclusion range;};
 static struct integrity_file integrity_files[128];static unsigned integrity_count;
@@ -367,8 +369,9 @@ void b2l_native_cache_before_init(void){
  size_t key_bytes=(size_t)store.slots*sizeof(*store.keys),bucket_bytes=(size_t)buckets*sizeof(uint32_t);
  if(key_bytes>128u*1024u*1024u||bucket_bytes>128u*1024u*1024u-key_bytes)return;
  store.keys=kalloc_data(key_bytes,Z_WAITOK|Z_ZERO);store.buckets=kalloc_data(bucket_bytes,Z_WAITOK|Z_ZERO);
- if(!store.keys||!store.buckets){
-  if(store.keys)kfree_data(store.keys,key_bytes);if(store.buckets)kfree_data(store.buckets,bucket_bytes);return;
+ hot_cells=kalloc_data(HOT_BYTES,Z_WAITOK|Z_ZERO);
+ if(!store.keys||!store.buckets||!hot_cells){
+  if(store.keys)kfree_data(store.keys,key_bytes);if(store.buckets)kfree_data(store.buckets,bucket_bytes);if(hot_cells)kfree_data(hot_cells,HOT_BYTES);return;
  }
  store.bucket_count=buckets;store.hot=hot_cells;store.tags=hot_tags;store.hot_count=HOT_CELLS;
  /* Read only the committed high-water range, not every preallocated empty cell.
@@ -377,7 +380,7 @@ void b2l_native_cache_before_init(void){
   const uint8_t*r=NULL;
   if(b2l_ncs_read(&store,i,&r)||(r&&b2l_ncs_index(&store,i,r))){
    printf("B2L NCACHE: invalid/duplicate disk record; emulation retained\n");
-   kfree_data(store.keys,key_bytes);kfree_data(store.buckets,bucket_bytes);return;
+   kfree_data(store.keys,key_bytes);kfree_data(store.buckets,bucket_bytes);kfree_data(hot_cells,HOT_BYTES);return;
   }
   if(r&&b2l_nc_record_pacga(r))pacga_records++;
  }
@@ -390,7 +393,7 @@ void b2l_native_cache_before_init(void){
   b2l_arm64e_pacga_name(),pacga_records,b2l_nc_pacga_mask?"enabled":"disabled");
  b2l_boot_stage("cache-index-end");
  printf("B2L NCACHE: disk=%llu MiB slots=%u used=%u hot=%u KiB index=%llu KiB; disk-backed records\n",
-  cache_io.bytes/(1024*1024),store.slots,store.used,(unsigned)(sizeof(hot_cells)/1024),(uint64_t)(key_bytes+bucket_bytes)/1024);
+  cache_io.bytes/(1024*1024),store.slots,store.used,(unsigned)(HOT_BYTES/1024),(uint64_t)(key_bytes+bucket_bytes)/1024);
  /* Resolve the measured module before applying any native bytes. Failure is
   * explicit: never guess an exclusion or continue into a known dirty module. */
  int restore=0;(void)PE_parse_boot_argn("b2l_cache_restore",&restore,sizeof(restore));
@@ -454,6 +457,8 @@ void b2l_native_cache_before_init(void){
  }
  int count=CACHE_WORKERS;(void)PE_parse_boot_argn("b2l_cache_workers",&count,sizeof(count));
  if(count<1||count>(int)CACHE_WORKERS)count=CACHE_WORKERS;
+ hints=kalloc_data(HINTS*sizeof(*hints),Z_WAITOK|Z_ZERO);workers=kalloc_data(CACHE_WORKERS*sizeof(*workers),Z_WAITOK|Z_ZERO);
+ if(!hints||!workers)count=0;
  for(unsigned i=0;i<(unsigned)count;i++){
   workers[i].id=i;thread_t t;if(kernel_thread_start(worker,&workers[i],&t)!=KERN_SUCCESS)break;
   thread_deallocate(t);__atomic_add_fetch(&worker_count,1,__ATOMIC_RELEASE);

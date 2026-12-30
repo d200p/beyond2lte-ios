@@ -98,7 +98,14 @@ int main(void) {
  no_ohms = true; plugged(300, "the codec did not measure the headphones", 0x75, 0xc21, 0x65ea, 0x203a); no_ohms = false;
  /* half in, then all the way, without coming out: measured again, and it plays */
  plug_ohms = 0.5; change(1); pass(2500000); assert(b2l_phones_open() == 0); pass(3000000); assert(!b2l_jack.up); plug_ohms = 32; pass(7000000); assert(b2l_jack.up && (codec[0x419] & 0xff) == 0x77);
- b2l_phones_close(); change(0); pass(4500000); assert(state() == 0); plug_ohms = 20; otp[0] = otp[1] = 0; talks = false;
+ b2l_phones_close(); change(0); pass(4500000); assert(state() == 0);
+ /* round 174: half in while iOS plays, then out: known at once, and nothing is switched on for an empty jack; half in, then in, and it is a headset */
+ plug_ohms = 0.5; change(1); pass(2500000); assert(b2l_phones_open() == 0); pass(1000000); logged[0] = 0; plug_ohms = 1e6; change(0); pass(700000);
+ assert(state() == 0 && !b2l_jack.up && !said("the headphones play")); b2l_phones_close(); pass(4500000);
+ plug_ohms = 0.5; change(1); pass(2500000); assert(state() == 1 && b2l_phones_open() == 0); plug_ohms = 32; plug = 2; pass(7000000); assert(b2l_jack.up && state() == 3 && b2l_mic.headset);
+ b2l_phones_close(); change(0); pass(4500000); assert(state() == 0);
+ /* a headset that is out again before it has been asked leaves no supply on */
+ out_while_asked = true; change(2); pass(4500000); assert(!out_while_asked && state() == 0 && !b2l_mic.headset && !bias2()); plug_ohms = 20; otp[0] = otp[1] = 0; talks = false;
  /* ---- nothing in it: one look under the mark, the line tried, then asleep and quiet ---- */
  jack_boot(0); assert(state() == 0 && gen == 0);
  pass(500000); assert(!strcmp(tries, "Jj") && said("it gets here") == 1 && said("nothing in it now; it says so when that changes") == 1);
@@ -121,6 +128,8 @@ int main(void) {
  /* again: no words of the registers, and a pause in the middle is silence, not a turn of the ring heard twice */
  assert(b2l_phones_open() == 0); { const unsigned lines = said("B2L MIC:"); out_n = 0; written_f = 0; pass(400000); plays(100); assert(said("B2L MIC:") <= lines + 1); }
  { const uint32_t n = out_n; (void)n; pass(1000000); assert(heard_out(0) > 95 * 512); out_n = 0; plays(50); pass(100000); assert(heard_out(0) >= 49 * 512); }
+ /* round 174: the jack's thread 290 ms late, and what iOS wrote meanwhile is heard all the same */
+ out_n = 0; written_f = 0; plays(20); jack_next = now_us; pass(500); jack_next = now_us + 290000; plays(60); pass(100000); assert(heard_out(0) >= 79 * 512);
  /* ---- pulled out while it plays ---- */
  { const uint64_t from = now_us; change(0); while (state()) { plays(1); assert(now_us - from < 500000); } printf(", out known after %u ms while playing", (unsigned)((now_us - from) / 1000)); }
  plays(20); assert(!b2l_jack.up && said("nothing in it any more (while it played)") == 1); b2l_phones_close(); pass(500000); sleeps(); assert(gen == 2 && !keys[0]);

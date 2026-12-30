@@ -35,7 +35,7 @@
 
 #define kQueueSizeMin   0
 #define kQueueSizeFake  128
-#define kQueueSizeMax   16384
+#define kQueueSizeMax   (16384 - 64) // B2L: with the queue's own head and port, one page of 16 KB; 16384 took two for every client
 #define kEventSizeMax   131072 // 128KB
 
 #define kIOHIDSystemUserAccessServiceEntitlement "com.apple.hid.system.user-access-service"

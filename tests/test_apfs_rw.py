@@ -27,7 +27,7 @@ d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
 CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'ahead', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone', 'settled',
-         'refused', 'emptied', 'classes', 'swap', 'marks', 'spared', 'listed')
+         'refused', 'emptied', 'classes', 'swap', 'marks', 'spared', 'listed', 'deep')
 
 
 def body():

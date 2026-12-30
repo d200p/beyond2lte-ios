@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory() as d:
 # whether it is asked for before the buffer is over, while its handlers run, or after: blocks are functions here.
 assert '("__waitUntilCompletedAsync:"), (IMP)cmdbuf_when_completed' in m
 over = cut("cmdbuf_handlers(void *context)\n{")
-assert over.index("s->scheduled.at") < over.index("cmdbuf_next_completed(s, i)") < over.index("objc_release(self)")
+assert over.index("s->scheduled.at") < over.index("cmdbuf_next_completed(s, i)") < over.index("cmdbuf_let_go(s)") < over.index("objc_release(self)")
 src = """#include <assert.h>
 #include <pthread.h>
 #include <stdbool.h>

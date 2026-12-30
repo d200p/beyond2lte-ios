@@ -10,7 +10,7 @@ import re, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LMali.cpp').read_text(encoding='utf-8')
 # the marks as the driver has them
-MARKS = {n: re.search(r'(?m)^#define B2L_CPU_%s +(\d+)\b' % n, DRIVER)[1] for n in ('LOAD_UP', 'LOAD_DOWN', 'QUIET_POLLS', 'ONE_UP', 'ONE_DOWN', 'ONE_QUIET', 'POLL_MS', 'DRAWN_QUIET')}
+MARKS = {n: re.search(r'(?m)^#define B2L_CPU_%s +(\d+)\b' % n, DRIVER)[1] for n in ('LOAD_UP', 'LOAD_DOWN', 'QUIET_POLLS', 'ONE_UP', 'ONE_DOWN', 'ONE_QUIET', 'CAR_QUIET', 'POLL_MS', 'DRAWN_QUIET')}
 TEST = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -121,6 +121,21 @@ int main(void) {
    for (int n = 0; n < 10; n++) { b2l_acpm_load_step(&all, 1, LOAD_UP, LOAD_DOWN, QUIET_POLLS); b2l_acpm_load_step(&cpu, 5, ONE_UP, ONE_DOWN, ONE_QUIET); }
    assert(!all.boosted && !cpu.boosted);
   }
+ }
+ /* Round 174: that picture's own rule. A tenth of a second in eight busy, the rest next to nothing, as boot 187 had it for fifteen
+  * minutes: raised all the time by the old rule, less than half of it by this one; and what really works keeps its clock. */
+ {
+  struct b2l_acpm_load cpu = { 0, 0 }, car = { 0, 0 };
+  int before = 0, now = 0;
+  for (int n = 0; n < 8000; n++) {
+   const uint32_t busy = n % 8 == 0 ? 90 : 20;
+   b2l_acpm_load_step(&cpu, busy, ONE_UP, ONE_DOWN, ONE_QUIET);
+   b2l_acpm_load_step(&car, busy, ONE_UP, ONE_DOWN, CAR_QUIET);
+   before += cpu.boosted; now += car.boosted;
+  }
+  assert(before == 8000 && now > 0 && now <= 4000);
+  for (int n = 0; n < 600; n++) { b2l_acpm_load_step(&car, n % 3 == 0 ? 75 : 35, ONE_UP, ONE_DOWN, CAR_QUIET); assert(car.boosted); }
+  assert(CAR_QUIET * POLL_MS == 300);
  }
  /* Round 147: a picture for the car while the phone's own display is off. One job by itself is not it, two looks in a row
   * are; a picture that stands still for a moment does not end it, three seconds do, and so does the phone's own display. */

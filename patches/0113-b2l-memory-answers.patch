@@ -1,0 +1,86 @@
+S10 port, round 174: what iOS 27.2.1 asks the kernel's memory for and did not find: four counts, and an answer without an error in the log.
+
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -4447,6 +4447,13 @@
+     &vm_pageout_vminfo.vm_compactor_swapout_bytes_wasted, "The number of unused bytes in segments queued for swapout");
+ 
+ SYSCTL_NODE(_vm_compressor, OID_AUTO, swapper, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "VM Compressor Swapper");
++/* S10 port, round 174 (osfmk/vm/vm_compressor.c) */
++extern uint32_t b2l_swapper_wakeups, b2l_swapper_wakeups_minor, b2l_swapper_wakeups_age, b2l_swapper_wakeups_scavenger;
++SYSCTL_NODE(_vm_compressor_swapper, OID_AUTO, wakeups, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "");
++SYSCTL_UINT(_vm_compressor_swapper_wakeups, OID_AUTO, total, CTLFLAG_RD | CTLFLAG_LOCKED, &b2l_swapper_wakeups, 0, "");
++SYSCTL_UINT(_vm_compressor_swapper_wakeups, OID_AUTO, minor_compactions, CTLFLAG_RD | CTLFLAG_LOCKED, &b2l_swapper_wakeups_minor, 0, "");
++SYSCTL_UINT(_vm_compressor_swapper_wakeups, OID_AUTO, target_age, CTLFLAG_RD | CTLFLAG_LOCKED, &b2l_swapper_wakeups_age, 0, "");
++SYSCTL_UINT(_vm_compressor_swapper_wakeups, OID_AUTO, scavenger, CTLFLAG_RD | CTLFLAG_LOCKED, &b2l_swapper_wakeups_scavenger, 0, "");
+ SYSCTL_SCALABLE_COUNTER(_vm_compressor_swapper, swapouts_total, vm_statistics_swapouts,
+     "The lifetime amount of data swapped to the swapfile (in pages)");
+ SYSCTL_QUAD(_vm_compressor_swapper, OID_AUTO, swapouts_pressure, CTLFLAG_RD | CTLFLAG_LOCKED,
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -828,7 +828,9 @@
+ 	natural_t speculative_count = vm_page_speculative_count;
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+-	if (*count > HOST_VM_INFO64_COUNT) {
++	/* S10 port, round 174: iOS 27.2.1's own programs ask with a longer structure than this source has; the count they get back says
++	 * how much of it was filled. Said of theirs it was an error in iOS's log every five seconds. */
++	if (*count > HOST_VM_INFO64_COUNT && !task_get_platform_binary(current_task())) {
+ 		vm_log_error("host_statistics64() count is larger than expected "
+ 		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
+ 		    "%s [%d] and is likely to result in memory corruption. The buffer count "
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -2972,6 +2972,9 @@
+ #endif /* CONFIG_JETSAM */
+ 
+ uint32_t vm_wake_compactor_swapper_calls = 0;
++/* S10 port, round 174: how often the thread was woken, and for what (vm.compressor.swapper.wakeups, which iOS 27's power log reads).
++ * Under c_list_lock. */
++uint32_t b2l_swapper_wakeups, b2l_swapper_wakeups_minor, b2l_swapper_wakeups_age, b2l_swapper_wakeups_scavenger;
+ uint32_t vm_run_compactor_already_running = 0;
+ uint32_t vm_run_compactor_empty_minor_q = 0;
+ uint32_t vm_run_compactor_did_compact = 0;
+@@ -3039,6 +3042,7 @@
+ 
+ 		if (compaction_swapper_running == 0 && compaction_swapper_awakened == 0) {
+ 			vm_wake_compactor_swapper_calls++;
++			b2l_swapper_wakeups++;
+ 
+ 			compaction_swapper_awakened = 1;
+ 			thread_wakeup((event_t)&c_compressor_swap_trigger);
+@@ -3083,6 +3087,7 @@
+ vm_consider_waking_compactor_swapper(void)
+ {
+ 	bool need_wakeup = false;
++	uint32_t *why = NULL;
+ 
+ 	if (c_segment_count == 0) {
+ 		return;
+@@ -3095,9 +3100,13 @@
+ 	if (!compaction_swapper_inited && !compaction_swapper_init_now) {
+ 		compaction_swapper_init_now = 1;
+ 		need_wakeup = true;
+-	} else if (vm_compressor_needs_to_minor_compact() ||
+-	    compressor_needs_to_swap()) {
++	} else if (vm_compressor_needs_to_minor_compact()) {
+ 		need_wakeup = true;
++		why = &b2l_swapper_wakeups_minor;
++	} else if (compressor_needs_to_swap()) {
++		need_wakeup = true;
++		why = swapout_target_age ? &b2l_swapper_wakeups_age :
++		    VM_CONFIG_SCAVENGER_SWAP_IS_ACTIVE ? &b2l_swapper_wakeups_scavenger : NULL;
+ 	}
+ 
+ 	if (need_wakeup) {
+@@ -3107,6 +3116,10 @@
+ 
+ 		if (compaction_swapper_running == 0 && compaction_swapper_awakened == 0) {
+ 			memoryshot(DBG_VM_WAKEUP_COMPACTOR_SWAPPER, DBG_FUNC_NONE);
++			b2l_swapper_wakeups++;
++			if (why != NULL) {
++				(*why)++;
++			}
+ 
+ 			compaction_swapper_awakened = 1;
+ 			thread_wakeup((event_t)&c_compressor_swap_trigger);

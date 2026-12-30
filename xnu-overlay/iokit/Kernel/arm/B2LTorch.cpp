@@ -70,12 +70,17 @@ class B2LTorch : public IOService {
 
 	static uint32_t rd(volatile uint8_t *b, unsigned off) { uint32_t v = *(volatile uint32_t *)(b + off); __asm__ volatile("dmb oshld" ::: "memory"); return v; }
 	static void wr(volatile uint8_t *b, unsigned off, uint32_t v) { *(volatile uint32_t *)(b + off) = v; __asm__ volatile("dsb oshst" ::: "memory"); }
+	/* Round 174: 400 kHz at most, as fields of 0x60, 0x64 and 0x68. The controller's reset, and every message begins with one, puts
+	 * its own back: 26 MHz by 3840, 6.8 kHz, 5 ms for a register and up to 0.15 s for a camera's start. slowBus: left at that. */
+	uint32_t timing[3];
+	bool slowBus;
 	uint32_t r(unsigned off) { return rd(i2c, off); }
 	void w(unsigned off, uint32_t v) { wr(i2c, off, v); }
 	static uint64_t uptimeUS() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000; }
 	static IOMemoryMap *mapRange(uint64_t phys, IOByteCount length);
 	void quiesce() { w(0x20, 0); w(0x24, r(0x24)); w(0x44, r(0x44) & ~(1u << 31)); w(0, r(0) & ~0xc0u); }
-	void resetController() { w(0, r(0) | (1u << 31)); w(0, r(0) & ~(1u << 31)); w(0, 8); w(8, 0x00ffffff); w(0x40, r(0x40) | (1u << 31)); }
+	void busTiming() { if (!slowBus) { w(0x68, (r(0x68) & ~0x00ff0000u) | timing[2]); w(0x64, (r(0x64) & ~0x000000ffu) | timing[1]); w(0x60, (r(0x60) & ~0x00ff0000u) | timing[0]); } }
+	void resetController() { w(0, r(0) | (1u << 31)); w(0, r(0) & ~(1u << 31)); busTiming(); w(0, 8); w(8, 0x00ffffff); w(0x40, r(0x40) | (1u << 31)); }
 	bool message(uint8_t *buf, unsigned n, bool read);
 	bool lockBus();
 	bool fetch(uint8_t reg, uint8_t *value);
@@ -307,18 +312,24 @@ B2LTorch::look()
 
 	uint32_t div, t, t1;
 	b2l_hsi2c_fast_timing(ipclk, &div, &t, &t1);
+	timing[0] = t1 << 16;
+	timing[1] = t;
+	timing[2] = div << 16;
 	w(0xC4, 0);                                    /* usi_con: out of reset */
 	w(0, r(0) | (1u << 31)); w(0, r(0) & ~(1u << 31));
-	w(0x68, (r(0x68) & ~0x00FF0000u) | (div << 16));
-	w(0x64, (r(0x64) & ~0x000000FFu) | t);
-	w(0x60, (r(0x60) & ~0x00FF0000u) | (t1 << 16));
+	busTiming();
 	w(0, 8);                                       /* HSI2C_MASTER */
 	w(8, 0x00FFFFFF);                              /* trailing count */
 	w(0x40, r(0x40) | (1u << 31));                 /* auto mode */
 
 	uint8_t id = 0;
 	struct b2l_torch_regs now = {};
-	if (!get(B2L_TORCH_REG_ID, &id)) {
+	bool there = get(B2L_TORCH_REG_ID, &id);
+	if (!there) {
+		slowBus = true;         /* as slow as it always answered */
+		there = get(B2L_TORCH_REG_ID, &id);
+	}
+	if (!there) {
 		b2l_diag_record("B2L TORCH: no answer at 0x%x (fs3 0x%x fs2 0x%x fs1 0x%x)\n", B2L_TORCH_CHIP, r(0x68), r(0x64),
 		    r(0x60));
 		return false;

@@ -82,7 +82,7 @@ iokit/conf/files: the chip's safety nets (iokit/Kernel/arm/B2LGuard.cpp).
  	}
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -787,6 +787,39 @@
+@@ -787,6 +787,41 @@
  	       is_table_walk_error(fault_code);
  }
  
@@ -96,7 +96,8 @@ iokit/conf/files: the chip's safety nets (iokit/Kernel/arm/B2LGuard.cpp).
 +b2l_tlb_conflict(esr_exception_class_t class, uint64_t esr, vm_offset_t far, uint64_t pc)
 +{
 +	static uint32_t seen, in_a_row;
-+	static uint64_t last_pc;
++	static uint64_t last_pc, last_at;
++	const uint64_t now = mach_absolute_time();
 +	uint32_t n;
 +
 +	if ((class != ESR_EC_DABORT_EL0 && class != ESR_EC_DABORT_EL1 && class != ESR_EC_IABORT_EL0 && class != ESR_EC_IABORT_EL1) ||
@@ -104,7 +105,8 @@ iokit/conf/files: the chip's safety nets (iokit/Kernel/arm/B2LGuard.cpp).
 +		return false;
 +	}
 +	flush_mmu_tlb();
-+	if (os_atomic_xchg(&last_pc, pc, relaxed) != pc) {
++	/* in a row: less than a millisecond (24 MHz) apart, not since the start (round 174) */
++	if ((os_atomic_xchg(&last_pc, pc, relaxed) != pc) | (now - os_atomic_xchg(&last_at, now, relaxed) > 24000)) {
 +		os_atomic_store(&in_a_row, 0, relaxed);
 +	}
 +	if (os_atomic_inc(&in_a_row, relaxed) > 256) {

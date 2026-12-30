@@ -233,6 +233,7 @@ static const uint8_t *b2l_aud_plan(uint32_t *length)
     b2l_diag_record("B2L AUDIO: guard: the protection program in the image: %u bytes%s%s%s\n", n, *why ? " (" : "", why, *why ? ")" : "");
     return plan;
 }
+static void b2l_aud_plan_free(const uint8_t *plan, uint32_t length) { IOFreeData((void *)(uintptr_t)plan, length); }
 #endif
 
 #ifndef B2L_AUDIO_HOST_TEST   /* the host test supplies both with a simulated I2C bus */
@@ -1126,6 +1127,10 @@ static void b2l_aud_guard_step(struct b2l_aud_svc *s)
         IOSimpleLockUnlock(s->lock);
         b2l_diag_record("B2L AUDIO: guard: the speakers' protection is on: bottom %s, top %s; the volume is in the samples from now on\n",
             g->state[0] == B2L_GUARD_READY ? "yes" : "no", g->state[1] == B2L_GUARD_READY ? "yes" : "no");
+    }
+    if (g->amp == 2) {   /* it is loaded once: the copy is not looked at again */
+        b2l_aud_plan_free(g->plan, g->length);
+        g->plan = nullptr;
     }
 }
 /* Once a second while an amplifier plays: the program still runs.  The first time, whether its heartbeat moves. */

@@ -66,7 +66,7 @@ struct b2l_mtl_attachment { struct b2l_mtl_texture *texture; uint32_t level, sli
 struct b2l_mtl_pass_desc { struct b2l_mtl_attachment color[B2L_MTL_MAX_COLORS], depth, stencil; uint32_t width, height; };
 struct b2l_mtl_render_pipeline { struct { unsigned nargs; } bind[2]; };
 enum op_kind { OP_PASS_BEGIN, OP_PASS_END, OP_SET_TEXTURE, OP_GENERATE_MIPMAPS, OP_COPY_TEXTURE, OP_BUFFER_TO_TEXTURE, OP_TEXTURE_TO_BUFFER, OP_SET_PIPELINE, OP_DRAW };
-struct op { enum op_kind kind; union { struct b2l_mtl_pass_desc pass; struct { struct b2l_mtl_texture *texture; } resource, buffer_texture;
+struct op { enum op_kind kind; union { struct b2l_mtl_pass_desc *pass; struct { struct b2l_mtl_texture *texture; } resource, buffer_texture;
 	struct { struct b2l_mtl_texture *from, *to; } copy_texture; struct b2l_mtl_render_pipeline *pipeline; } u; };
 struct b2l_mtl_device { struct pipe_context *pipe; uint64_t serial; bool pending; };
 static bool ahead;
@@ -197,6 +197,7 @@ static unsigned run(const struct step *step, unsigned steps, uint64_t out[MEMORI
 	struct b2l_mtl_cmdbuf cb;
 	struct encoder_state st;
 	char why[80] = "";
+	struct b2l_mtl_pass_desc *passes = calloc(steps + 1, sizeof(*passes));
 	memset(&cb, 0, sizeof(cb));
 	cb.dev = &device;
 	chains = 0;
@@ -205,9 +206,10 @@ static unsigned run(const struct step *step, unsigned steps, uint64_t out[MEMORI
 		struct op op;
 		memset(&op, 0, sizeof(op));
 		op.kind = OP_PASS_BEGIN;
-		op.u.pass.color[0].texture = &textures[step[i].to];
-		op.u.pass.color[0].load = step[i].load;
-		op.u.pass.color[0].clear[0] = step[i].colour;
+		op.u.pass = &passes[i];
+		op.u.pass->color[0].texture = &textures[step[i].to];
+		op.u.pass->color[0].load = step[i].load;
+		op.u.pass->color[0].clear[0] = step[i].colour;
 		util_dynarray_append(&cb.ops, struct op, op);
 		if (step[i].samples) {
 			memset(&op, 0, sizeof(op));
@@ -222,7 +224,7 @@ static unsigned run(const struct step *step, unsigned steps, uint64_t out[MEMORI
 	unsigned i = 0;
 	util_dynarray_foreach(&cb.ops, struct op, op) {
 		if (op->kind != OP_PASS_BEGIN) continue;
-		exec_pass_begin(&cb, &st, &op->u.pass, why, sizeof(why));
+		exec_pass_begin(&cb, &st, op->u.pass, why, sizeof(why));
 		assert(st.width == 1179);
 		for (unsigned d = 0; d < step[i].draws; d++) draw(100 * i + d, step[i].samples ? textures[step[i].from].res : NULL);
 		i++;
@@ -232,6 +234,7 @@ static unsigned run(const struct step *step, unsigned steps, uint64_t out[MEMORI
 	util_dynarray_foreach(&cb.surfaces, struct pipe_surface *, s) free(*s);
 	free(cb.surfaces.data);
 	free(cb.ops.data);
+	free(passes);
 	return chains;
 }
 /* What Metal says the textures hold: pass after pass. */

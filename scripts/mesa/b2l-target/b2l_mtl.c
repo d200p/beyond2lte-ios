@@ -286,6 +286,10 @@ struct b2l_mtl_device {
 	/* round 148: the big modules read last, held (shared_module); the first is the last one asked for */
 	pthread_mutex_t modules_lock;
 	struct shared_module *modules[2];
+	/* round 174: every library there is; how many calls are reading a module now (shared_modules_let_go) */
+	pthread_mutex_t libraries_lock;
+	struct b2l_mtl_library *libraries;
+	unsigned reading;
 	/* M4: IOSurfaces whose rows the Mali cannot use (texture_shadow). */
 	struct surface_shadow {
 		uint32_t sid, plane, width, height;
@@ -534,6 +538,7 @@ device_open(char *why, size_t why_size)
 	pthread_mutex_init(&dev->lock, NULL);
 	pthread_mutex_init(&dev->functions_lock, NULL);
 	pthread_mutex_init(&dev->modules_lock, NULL);
+	pthread_mutex_init(&dev->libraries_lock, NULL);
 	pthread_mutex_init(&dev->trim_lock, NULL);
 	pthread_cond_init(&dev->trim_wake, NULL);
 	dev->screen = screen;
@@ -563,6 +568,9 @@ device_open(char *why, size_t why_size)
  * memory back from the kernel's side; here the process does it itself, three
  * seconds after its last command buffer (before iOS suspends an app that went
  * to the background). The thread sleeps until there has been work again.
+ * Round 174: letting go of a texture or a buffer is work too (gone_put). What an
+ * app frees when it is told that memory is short, or closes a document at rest,
+ * went into that cache after the last look at it, and stayed.
  */
 size_t b2l_panfrost_trim(struct pipe_screen *screen);   /* patch_pan_trim.py */
 
@@ -601,19 +609,22 @@ trim_main(void *arg)
 			usleep((useconds_t)((TRIM_IDLE_NS - idle) / 1000 + 1000));
 			continue;
 		}
-		const size_t bytes = b2l_panfrost_trim(dev->screen);
-		/* and the room a video's frames were converted in (shadow_fill_ycc) */
+		/* the room a video's frames were converted in (shadow_fill_ycc), and a texture's pixels copied (linear_room) */
 		pthread_mutex_lock(&dev->lock);
 		free(dev->ycc_pixels);
 		dev->ycc_pixels = NULL;
 		dev->ycc_pixels_size = 0;
+		free(dev->linear_room);
+		dev->linear_room = NULL;
+		dev->linear_room_bytes = 0;
 		shadows_let_go(dev, now_us());          /* round 139: those of a video that has ended */
 		pthread_mutex_unlock(&dev->lock);
 		gone_take(dev);
 		shared_modules_let_go(dev);
+		const size_t bytes = b2l_panfrost_trim(dev->screen);    /* the last: what went above is in its cache */
 		pthread_mutex_lock(&dev->trim_lock);
 		if (os_time_get_nano() - dev->worked_ns >= TRIM_IDLE_NS) {
-			dev->trim_armed = false;        /* nothing since: until the next command buffer */
+			dev->trim_armed = false;        /* nothing since: until there is work again */
 		}
 		pthread_mutex_unlock(&dev->trim_lock);
 		if (bytes >= (1u << 20) && said++ < 8) {
@@ -1043,6 +1054,7 @@ gone_put(struct b2l_mtl_device *dev, struct obj *o, void (*locked)(void *), void
 	while (!__atomic_compare_exchange_n(&dev->gone, &o->gone_next, o, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
 	}
 	gone_take(dev);
+	device_worked(dev);             /* its memory is Panfrost's to keep now: trim_main */
 	if (__atomic_load_n(&dev->gone, __ATOMIC_RELAXED) != NULL) {
 		static unsigned left;
 		const unsigned n = __atomic_add_fetch(&left, 1, __ATOMIC_RELAXED);
@@ -3158,22 +3170,48 @@ struct b2l_mtl_library {
 	const uint8_t *thin;            /* in the file or the copy: the library itself */
 	size_t thin_size;
 	/* Boot 94: each function's module, read when a function of it is first
-	 * made and kept until the library goes (air_module_open). Core Animation
-	 * made about twenty specialisations of one fragment function on the first
-	 * swipe, and each read the same bytes four times. modules_lock guards the
-	 * array; what it holds can be another library's too (shared_module). */
+	 * made and kept (air_module_open). Core Animation made about twenty
+	 * specialisations of one fragment function on the first swipe, and each
+	 * read the same bytes four times. modules_lock guards the arrays; what
+	 * this one holds can be another library's too (shared_module).
+	 * Round 174: kept until the process goes quiet, no longer until the
+	 * library goes: once read, a module takes twenty to forty times its bytes
+	 * (VTMTSComputeFunction: 499 KB, 20 MB). What newFunction asks of it is
+	 * kept beside it, and stays. */
 	pthread_mutex_t modules_lock;
 	struct shared_module **modules;
+	struct module_facts **facts;
+	struct b2l_mtl_library *next, **at;     /* dev->libraries, under its lock; at NULL: not in it */
+};
+
+/* The stage, the constants with no value yet, their names: one ralloc block. */
+struct module_facts {
+	int32_t stage;
+	unsigned num_constants, num_decls;
+	struct air_constant_value *constants;
+	struct air_constant_decl *decls;
 };
 
 static void
 library_destroy(void *self)
 {
 	struct b2l_mtl_library *l = self;
+	if (l->at != NULL) {
+		pthread_mutex_lock(&l->dev->libraries_lock);
+		*l->at = l->next;
+		if (l->next != NULL) {
+			l->next->at = l->at;
+		}
+		pthread_mutex_unlock(&l->dev->libraries_lock);
+	}
 	for (uint32_t i = 0; l->modules != NULL && i < l->lib.num_functions; i++) {
 		obj_unref(l->modules[i]);
 	}
+	for (uint32_t i = 0; l->facts != NULL && i < l->lib.num_functions; i++) {
+		ralloc_free(l->facts[i]);
+	}
 	free(l->modules);
+	free(l->facts);
 	pthread_mutex_destroy(&l->modules_lock);
 	ralloc_free(l->mem);
 	if (l->map != NULL) {
@@ -3277,6 +3315,14 @@ library_parse(struct b2l_mtl_library *l, const uint8_t *data, size_t size, char 
 	}
 	l->thin = thin;
 	l->thin_size = thin_size;
+	pthread_mutex_lock(&l->dev->libraries_lock);
+	l->next = l->dev->libraries;
+	l->at = &l->dev->libraries;
+	if (l->next != NULL) {
+		l->next->at = &l->next;
+	}
+	l->dev->libraries = l;
+	pthread_mutex_unlock(&l->dev->libraries_lock);
 	return l;
 }
 
@@ -3459,11 +3505,16 @@ shared_module_get(struct b2l_mtl_device *dev, const void *bitcode, size_t size, 
 	return s;
 }
 
-/* The process has gone quiet: what only the device still holds goes. */
+/*
+ * The process has gone quiet: what only the device still holds goes, and (round 174) what the libraries hold, which Core
+ * Animation, RenderBox and VideoToolbox keep as long as the process lives. A translation that is neither in memory nor on the
+ * disk reads its module again. One that was not understood stays: there is nothing in it, and nobody should read it again.
+ */
 static void
 shared_modules_let_go(struct b2l_mtl_device *dev)
 {
-	struct shared_module *out[ARRAY_SIZE(dev->modules)];
+	struct shared_module *out[ARRAY_SIZE(dev->modules)], **theirs = NULL;
+	size_t count = 0, room = 0;
 	pthread_mutex_lock(&dev->modules_lock);
 	memcpy(out, dev->modules, sizeof(out));
 	memset(dev->modules, 0, sizeof(dev->modules));
@@ -3471,6 +3522,40 @@ shared_modules_let_go(struct b2l_mtl_device *dev)
 	for (unsigned i = 0; i < ARRAY_SIZE(out); i++) {
 		obj_unref(out[i]);
 	}
+	pthread_mutex_lock(&dev->libraries_lock);
+	for (struct b2l_mtl_library *l = dev->libraries; l != NULL; l = l->next) {
+		pthread_mutex_lock(&l->modules_lock);
+		/* whoever has a module's address counted itself first; whoever comes now waits for this lock and finds none */
+		for (uint32_t i = 0; l->modules != NULL && i < l->lib.num_functions &&
+		    __atomic_load_n(&dev->reading, __ATOMIC_SEQ_CST) == 0; i++) {
+			if (l->modules[i] == NULL || l->modules[i]->module == NULL) {
+				continue;
+			}
+			if (count == room) {
+				struct shared_module **more = realloc(theirs, (room + 64) * sizeof(*theirs));
+				if (more == NULL) {
+					break;
+				}
+				theirs = more;
+				room += 64;
+			}
+			theirs[count++] = l->modules[i];
+			l->modules[i] = NULL;
+		}
+		pthread_mutex_unlock(&l->modules_lock);
+	}
+	pthread_mutex_unlock(&dev->libraries_lock);
+	while (count != 0) {
+		obj_unref(theirs[--count]);
+	}
+	free(theirs);
+}
+
+/* Before the first library_module() of a call (1) and after the last use of what it gave (-1). */
+static void
+modules_reading(struct b2l_mtl_device *dev, int by)
+{
+	__atomic_add_fetch(&dev->reading, (unsigned)by, __ATOMIC_SEQ_CST);
 }
 
 /* Boot 94: the module of function index, read once (see modules above);
@@ -3529,6 +3614,42 @@ library_module_unreadable(struct b2l_mtl_library *l, uint32_t index)
 	    l->modules[index]->module == NULL;
 	pthread_mutex_unlock(&l->modules_lock);
 	return unreadable;
+}
+
+/* Round 174: what function_new() wants to know of function index, asked of its module once; NULL when it cannot be read. */
+static const struct module_facts *
+library_facts(struct b2l_mtl_library *l, uint32_t index)
+{
+	pthread_mutex_lock(&l->modules_lock);
+	const struct module_facts *known = l->facts != NULL ? l->facts[index] : NULL;
+	pthread_mutex_unlock(&l->modules_lock);
+	if (known != NULL) {
+		return known;
+	}
+	modules_reading(l->dev, 1);
+	const struct air_module *module = library_module(l, index);
+	struct module_facts *made = module != NULL ? rzalloc(NULL, struct module_facts) : NULL;
+	if (made != NULL) {
+		made->stage = air_module_stage_of(made, module, NULL);
+		made->num_constants = air_module_function_constants_of(made, module, &made->constants);
+		made->num_decls = air_module_function_constant_decls_of(made, module, &made->decls);
+	}
+	modules_reading(l->dev, -1);
+	if (made == NULL) {
+		return NULL;
+	}
+	pthread_mutex_lock(&l->modules_lock);
+	if (l->facts == NULL) {
+		l->facts = calloc(l->lib.num_functions, sizeof(*l->facts));
+	}
+	if (l->facts != NULL && l->facts[index] == NULL) {
+		l->facts[index] = made;
+		made = NULL;
+	}
+	known = l->facts != NULL ? l->facts[index] : NULL;
+	pthread_mutex_unlock(&l->modules_lock);
+	ralloc_free(made);                      /* another call was faster */
+	return known;
 }
 
 struct b2l_mtl_function {
@@ -3596,11 +3717,16 @@ function_new(struct b2l_mtl_library *l, uint32_t index, const struct b2l_mtl_con
 	const char *error = NULL;
 	struct air_constant_decl *decls = NULL;
 	unsigned num_decls = 0;
-	const struct air_module *module = library_module(l, index);
-	if (module != NULL) {
-		f->stage = air_module_stage_of(f->mem, module, NULL);
-		f->num_constants = air_module_function_constants_of(f->mem, module, &f->constants);
-		num_decls = air_module_function_constant_decls_of(f->mem, module, &decls);
+	const struct module_facts *known = library_facts(l, index);
+	if (known != NULL) {
+		f->stage = known->stage;
+		f->num_constants = known->num_constants;
+		f->constants = rzalloc_array(f->mem, struct air_constant_value, MAX2(known->num_constants, 1));
+		for (unsigned k = 0; k < known->num_constants; k++) {
+			f->constants[k] = known->constants[k];
+		}
+		num_decls = known->num_decls;
+		decls = known->decls;           /* the library's, which the function holds */
 	} else if (library_module_unreadable(l, index)) {
 		/* Round 139: what the three calls below answer for bytes the reader does
 		 * not take, without reading them three times more. Weather asks for every
@@ -3729,6 +3855,7 @@ function_arguments_off(struct b2l_mtl_function *f, uint32_t off[B2L_MTL_MOST_ARG
 	}
 	void *mem = ralloc_context(NULL);
 	const struct air_metallib_function *mf = &f->library->lib.functions[f->index];
+	modules_reading(f->library->dev, 1);
 	const struct air_to_nir_options options = {
 		.constants = f->constants, .num_constants = f->num_constants, .interface_only = true,
 		.module = library_module(f->library, f->index),
@@ -3736,6 +3863,7 @@ function_arguments_off(struct b2l_mtl_function *f, uint32_t off[B2L_MTL_MOST_ARG
 	struct air_shader_info info;
 	const char *error = NULL;
 	(void)air_to_nir(mem, mf->bitcode, mf->bitcode_size, NULL, &options, f->library->dev->nir_options, &info, &error);
+	modules_reading(f->library->dev, -1);
 	*count = info.num_args;
 	memcpy(off, info.args_off, sizeof(info.args_off));
 	ralloc_free(mem);
@@ -3766,6 +3894,7 @@ function_argument_buffer(struct b2l_mtl_function *f, uint32_t buffer, const uint
 	}
 	void *mem = ralloc_context(NULL);
 	const struct air_metallib_function *mf = &f->library->lib.functions[f->index];
+	modules_reading(f->library->dev, 1);
 	const struct air_module *module = library_module(f->library, f->index);
 	const char *error = NULL;
 	if (module == NULL) {
@@ -3782,6 +3911,7 @@ function_argument_buffer(struct b2l_mtl_function *f, uint32_t buffer, const uint
 		}
 		count = air_module_argument_buffer(mem, module, buffer, ids, steps, &found, &bytes, &error);
 	}
+	modules_reading(f->library->dev, -1);
 	if (count < 0) {
 		say(why, why_size, "%s", error != NULL ? error : "the module cannot be read");
 	}
@@ -4225,6 +4355,7 @@ function_translate(struct b2l_mtl_device *dev, struct b2l_mtl_function *f)
 		options.num_constants = f->num_constants;
 		struct air_linked_function links[B2L_MTL_MOST_LINKED];
 		memset(links, 0, sizeof(links));
+		modules_reading(dev, 1);
 		for (unsigned i = 0; i < f->num_linked; i++) {
 			const struct b2l_mtl_function *g = f->linked[i].function;
 			const struct air_metallib_function *mg = &g->library->lib.functions[g->index];
@@ -4242,6 +4373,7 @@ function_translate(struct b2l_mtl_device *dev, struct b2l_mtl_function *f)
 		options.module = library_module(f->library, f->index);
 		f->nir = air_to_nir(f->mem, mf->bitcode, mf->bitcode_size, NULL, &options, dev->nir_options, &f->info,
 		    &error);
+		modules_reading(dev, -1);
 		if (f->nir == NULL) {
 			f->failed = true;
 			snprintf(f->error, sizeof(f->error), "%s: %s", mf->name, error != NULL ? error : "refused");
@@ -6384,10 +6516,11 @@ enum op_kind {
 	OP_GENERATE_MIPMAPS,
 };
 
+/* 80 bytes: every command of a picture is written here and gone through five times. What is large is kept beside it. */
 struct op {
 	enum op_kind kind;
 	union {
-		struct b2l_mtl_pass_desc pass;
+		struct b2l_mtl_pass_desc *pass;         /* 968 bytes of its own, freed with the op */
 		struct {
 			struct b2l_mtl_buffer *from, *to;
 			uint64_t from_offset, to_offset, size;
@@ -6461,13 +6594,14 @@ op_unref(struct op *op)
 	switch (op->kind) {
 	case OP_PASS_BEGIN:
 		for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
-			obj_unref(op->u.pass.color[i].texture);
-			obj_unref(op->u.pass.color[i].resolve);
+			obj_unref(op->u.pass->color[i].texture);
+			obj_unref(op->u.pass->color[i].resolve);
 		}
-		obj_unref(op->u.pass.depth.texture);
-		obj_unref(op->u.pass.depth.resolve);
-		obj_unref(op->u.pass.stencil.texture);
-		obj_unref(op->u.pass.stencil.resolve);
+		obj_unref(op->u.pass->depth.texture);
+		obj_unref(op->u.pass->depth.resolve);
+		obj_unref(op->u.pass->stencil.texture);
+		obj_unref(op->u.pass->stencil.resolve);
+		free(op->u.pass);
 		break;
 	case OP_COPY_BUFFER:
 		obj_unref(op->u.copy_buffer.from);
@@ -6558,19 +6692,22 @@ cmdbuf_push(struct b2l_mtl_cmdbuf *cb, enum op_kind kind)
 static void
 cmdbuf_pass_begin(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *desc)
 {
-	struct op *op = cmdbuf_push(cb, OP_PASS_BEGIN);
+	struct b2l_mtl_pass_desc *pass = malloc(sizeof(*pass));
+	struct op *op = pass != NULL ? cmdbuf_push(cb, OP_PASS_BEGIN) : NULL;
 	if (op == NULL) {
+		free(pass);             /* its draws say that they are outside a pass */
 		return;
 	}
-	op->u.pass = *desc;
+	*pass = *desc;
+	op->u.pass = pass;
 	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
-		obj_ref(op->u.pass.color[i].texture);
-		obj_ref(op->u.pass.color[i].resolve);
+		obj_ref(pass->color[i].texture);
+		obj_ref(pass->color[i].resolve);
 	}
-	obj_ref(op->u.pass.depth.texture);
-	obj_ref(op->u.pass.depth.resolve);
-	obj_ref(op->u.pass.stencil.texture);
-	obj_ref(op->u.pass.stencil.resolve);
+	obj_ref(pass->depth.texture);
+	obj_ref(pass->depth.resolve);
+	obj_ref(pass->stencil.texture);
+	obj_ref(pass->stencil.resolve);
 }
 
 static void
@@ -8048,10 +8185,10 @@ surfaces_once(const struct b2l_mtl_cmdbuf *cb)
 		case OP_COPY_TEXTURE: t[0] = op->u.copy_texture.from; t[1] = op->u.copy_texture.to; break;
 		case OP_BUFFER_TO_TEXTURE: case OP_TEXTURE_TO_BUFFER: t[0] = op->u.buffer_texture.texture; break;
 		case OP_PASS_BEGIN:
-			pass = &op->u.pass;
+			pass = op->u.pass;
 			for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
-				t[2 * i] = op->u.pass.color[i].texture;
-				t[2 * i + 1] = op->u.pass.color[i].resolve;
+				t[2 * i] = pass->color[i].texture;
+				t[2 * i + 1] = pass->color[i].resolve;
 			}
 			break;
 		case OP_PASS_END: pass = NULL; break;
@@ -8416,9 +8553,9 @@ linear_collect(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_texture **list, bool *w
 			break;
 		case OP_PASS_BEGIN:
 			for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
-				used[k] = op->u.pass.color[i].texture;
+				used[k] = op->u.pass->color[i].texture;
 				writes[k++] = true;
-				used[k] = op->u.pass.color[i].resolve;
+				used[k] = op->u.pass->color[i].resolve;
 				writes[k++] = true;
 			}
 			break;
@@ -9072,10 +9209,11 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 	dev->serial++;
 	/* Boot 99: shared (NoCopy) buffers the GPU reads, in step with their memory. */
 	util_dynarray_foreach(&cb->ops, struct op, sop) {
-		if (sop->kind == OP_SET_BUFFER) {
-			buffer_refresh(sop->u.bind.buffer);
-			if (sop->u.bind.buffer != NULL) {
-				sop->u.bind.buffer->in_step = dev->serial;
+		if (sop->kind == OP_SET_BUFFER || sop->kind == OP_DRAW) {
+			struct b2l_mtl_buffer *b = sop->kind == OP_DRAW ? sop->u.draw.index_buffer : sop->u.bind.buffer;
+			if (b != NULL && b->in_step != dev->serial) {   /* once, however often it is bound */
+				b->in_step = dev->serial;
+				buffer_refresh(b);
 			}
 		} else if (sop->kind == OP_COPY_BUFFER) {
 			buffer_refresh(sop->u.copy_buffer.from);
@@ -9084,8 +9222,6 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 		} else if (sop->kind == OP_FILL_BUFFER) {
 			buffer_refresh(sop->u.fill.buffer);
 			buffer_ready(sop->u.fill.buffer);
-		} else if (sop->kind == OP_DRAW) {
-			buffer_refresh(sop->u.draw.index_buffer);
 		}
 	}
 	const unsigned linears = linear_collect(cb, linear, linear_written);
@@ -9101,14 +9237,14 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 	dev->gpu_wrote = false;
 	struct pass_timing timing;
 	memset(&timing, 0, sizeof(timing));
-	timing.on = b2l_pass_clock_pick(&pass_clock, now_us()); /* round 131 */
+	timing.on = b2l_drm_talks() && b2l_pass_clock_pick(&pass_clock, now_us());      /* round 131; 174: when asked for */
 	util_dynarray_foreach(&cb->ops, struct op, op) {
 		struct pipe_box box;
 		switch (op->kind) {
 		case OP_PASS_BEGIN:
 			pass_timing_before(dev, &timing);
-			exec_pass_begin(cb, st, &op->u.pass, first[0] == 0 ? first : NULL, sizeof(first));
-			pass = &op->u.pass;
+			exec_pass_begin(cb, st, op->u.pass, first[0] == 0 ? first : NULL, sizeof(first));
+			pass = op->u.pass;
 			pass_timing_begin(&timing, st, pass);
 			break;
 		case OP_PASS_END:

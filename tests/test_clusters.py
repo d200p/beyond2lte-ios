@@ -60,8 +60,8 @@ static void IOLockSleepDeadline(IOLock *l, void *, uint64_t until, int)
 	l->held = 1;
 }
 static void IOSleep(unsigned) { assert(false); }
-static int arg_calm = 1, arg_boost = 1;
-static bool PE_parse_boot_argn(const char *n, int *v, int) { *v = !strcmp(n, "b2l_cpu_calm") ? arg_calm : (assert(!strcmp(n, "b2l_cpu_boost")), arg_boost); return true; }
+static int arg_calm = 1, arg_boost = 1, arg_car = 1;
+static bool PE_parse_boot_argn(const char *n, int *v, int) { *v = !strcmp(n, "b2l_cpu_calm") ? arg_calm : !strcmp(n, "b2l_cpu_car") ? arg_car : (assert(!strcmp(n, "b2l_cpu_boost")), arg_boost); return true; }
 static char said[600]; static bool line_seen;
 #define b2l_diag_record(...) ((void)snprintf(said, sizeof(said), __VA_ARGS__), line_seen = line_seen || strstr(said, " s, at the lowest with the display on 99%") != nullptr)
 static uint64_t gB2LChainEndNS, gB2LDarkScreenNS, gB2LDarkDrewAt;
@@ -237,6 +237,27 @@ static void scenes()
 	arg_boost = 1;
 	assert(line_seen);
 
+	/* round 174: the phone's display dark and a car's drawn (boot 187): the whole phone over its mark all the time, the large ones with
+	 * next to nothing. Each kind goes up for a processor of its own that is full, and comes back soon. */
+	fresh();
+	dark = 1; gB2LChainEndNS = ~0ull;
+	for (int i = 0; i < 4; i++) { need[i] = 0.62; }
+	need[4] = need[5] = 0.3; need[6] = need[7] = 0.3;
+	at(5000, [] { assert(khz[2] == 1378000 && khz[1] == 1222000 && khz[0] == 1053000); });
+	at(5001, [] { need[6] = 0.95; });
+	at(5600, [] { assert(khz[2] == 2080000 && khz[1] == 1222000); });
+	at(7000, [] { assert(khz[2] == 2080000); need[6] = 0.1; });
+	at(7900, [] { assert(khz[2] == 1378000); gB2LChainEndNS = 0; idle_phone(); });
+	at(16000, [] { assert(khz[2] == 520000 && khz[0] == 442000); });        /* nothing drawn any more: at standby */
+	scene(16100);
+	fresh();
+	arg_car = 0; gB2LChainEndNS = ~0ull;
+	for (int i = 0; i < 4; i++) { need[i] = 0.62; }
+	need[4] = need[5] = 0.3; need[6] = need[7] = 0.3;
+	at(5000, [] { assert(khz[2] == 2080000); });                            /* as before, by argument */
+	scene(5100);
+	arg_car = 1; dark = 0; gB2LChainEndNS = 0;
+
 	/* how long ago the last touch was, for the radio */
 	gB2LTouchedUntil = 0; assert(b2l_touched_ms_ago() == UINT32_MAX);
 	if (gB2LBoostLock == nullptr) { gB2LBoostLock = IOLockAlloc(); }
@@ -250,7 +271,9 @@ BROKEN = (
     ("i > 0 && !dark && b2l_low_power() ?", "!dark && b2l_low_power() ?"),
     ("&& !(calm.on && coresOn)", ""),
     ("	__atomic_store_n(&gB2LCpusCalm, calm.on != 0, __ATOMIC_RELAXED);\n", "	(void)0;\n"),
-    ("load.boosted, some[i].boosted, one[i].boosted);", "load.boosted, 1, one[i].boosted);"),
+    ("load.boosted && !forCar, some[i].boosted,", "load.boosted && !forCar, 1,"),
+    ("load.boosted && !forCar, ", "load.boosted, "),
+    ("forCar ? car[i].boosted : one[i].boosted);", "one[i].boosted);"),
     ("const uint32_t its = calm.on ? b2l_acpm_at_boot(busiest[i], rates[i], b2l_cpu_clusters[i].boot_khz) : busiest[i];", "const uint32_t its = busiest[i];"),
     ("!dark && !touched && !coresOn &&\n", "!dark && !touched &&\n"),
     ("want = b2l_cpu_clusters[i].standby_khz;\n\t\t\t\t}\n\t\t\t}", "want = b2l_cpu_clusters[i].boot_khz;\n\t\t\t\t}\n\t\t\t}"),

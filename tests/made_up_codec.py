@@ -108,7 +108,7 @@ static bool input_on() {
  return !wrong.no_input && fll_locked() && (codec[0x101] & 0x40) && (codec[0x200] & 1) && (codec[0x218] & 1);
 }
 /* the ohms of what is plugged in: the chip's own way there, asked for in one range after the other */
-static double plug_ohms = 20; static bool no_ohms; static uint32_t otp[2]; static unsigned hpd_asked; static uint64_t hpd_us;
+static bool out_while_asked; static unsigned asked; static double plug_ohms = 20; static bool no_ohms; static uint32_t otp[2]; static unsigned hpd_asked; static uint64_t hpd_us;
 static uint16_t codec_get32(uint32_t r) { assert(r >= 0x20004 && r <= 0x20008); if (r == 0x20008) return 0; const uint32_t v = otp[(r - 0x20004) / 2]; return (uint16_t)(r & 1 ? v : v >> 16); }
 static bool hpd_set() { return (codec[0x299] & 0xfff7) == 0xa551 && (codec[0x2a2] & 0x8007) == 0x8001 && (codec[0x2a3] & 0xff03) == 1 && (codec[0x2a3] & 0xf0) == 0x40 && !(codec[0x400] & 12) && bias2() && fll_locked(); }
 static uint16_t hpd_dac(unsigned range) {
@@ -132,6 +132,7 @@ static uint16_t codec_get(uint32_t r) {
   if (no_ohms || !hpd_set() || !(codec[0x29b] & 1) || now_us - hpd_us < 45000) return 0;
   return r == 0x29d ? hpd_dac(range) : (uint16_t)(0x8000 | (unsigned)((all < most[range] ? all : most[range]) * 2));
  }
+ if (r == 0x2ab && out_while_asked && ++asked == 3) { out_while_asked = false; plug = 0; jack_moved(); }
  if (r == 0x2ab) return (codec[0x2a3] & 1) || !(codec[0x1805] & 0x100) ? 0 : !(codec[0x2a2] & 0x8000) || (codec[0x2a2] & 0x77) != 1 ? 0 : plug == 2 ? 0x40 : 0x03;
  if (r == 0x2a5) return (codec[0x2a3] & 1) && bias2() && fll_locked() && !(codec[0x2a2] & 0x8000) ? 2 | (plug ? 1 : 0) | (button >= 0 ? 4u << button : 0x400) : 0;
  if (r == 0x1881) return fll_locked() ? 0x100 : 0;
@@ -377,6 +378,7 @@ extern "C" void b2l_try_end(const char *path) { assert(none_held()); add(tries, 
 static char keys[256]; extern "C" void b2l_hid_key(int key, int down) { char t[4] = { (char)(down ? '+' : '-'), (char)('0' + key), 0, 0 }; add(keys, t); }
 static int display_off; extern "C" int b2l_fb_display_is_off(void) { return display_off; }
 static const uint8_t *b2l_aud_plan(uint32_t *length) { *length = 0; return nullptr; }        /* (no protection program here) */
+static void b2l_aud_plan_free(const uint8_t *, uint32_t) { }
 #include "B2LAudio.h"
 static void b2l_aud_wake(struct b2l_aud_svc *) { }     /* (the loudspeaker plays nothing here) */
 #include "B2LMic.h"

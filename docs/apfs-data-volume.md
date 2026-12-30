@@ -237,3 +237,10 @@ original alone, and that is then thrown away. (That it is a clone is read from t
 `rw_clone_hold()`: while a program has the file open for writing and wrote to it less than 50 ms ago, the clone waits, half a second at
 most. A closed file, or one left alone, waits for nothing. `apfs-rw: a file was cloned while a program wrote it: N us waited ...`, eight
 times at most. `tests/test_apfs_rw.py settled`: two late writes are in the clone, a writer that never stops holds it half a second.
+
+## Round 174: what a commit costs
+
+- The blocks of a commit are written in the order of their addresses, and the look for them stops at the last one.
+- A parent node that did not change is not written again. The hash that finds a block has 16,384 chains.
+- Fletcher-64 takes its sums in larger steps. The system volume's cache is trimmed too, by the thread that commits.
+- `tests/test_apfs_rw.py`: 25 cases (`deep` is new) and 960 volumes with the power cut at any moment, on a PC.

@@ -37,7 +37,6 @@ BEFORE = r'''
 #include "b2l_bt_links.h"
 #include "b2l_bt_lescan.h"
 #include "b2l_bt_rest.h"
-#include "b2l_iap2_trace.h"
 #undef ENOBUFS
 #undef ENOMEM
 #undef EINVAL

@@ -10,7 +10,8 @@
  * A panel that lost its power has lost its setup. What a wake sends (panelOn(), 22 packets, and 3 for its light) is the setup of Samsung's own start,
  * except for what the boot loader wrote for the brightness: gamma, the lit part of a line, supplies' levels, and the like. Those
  * are nobody's tables here: they are read out of the panel once, while it still has them (b2l_pp_keep), and written back after every
- * return (b2l_pp_give). They stay in memory: no log has them, only how many there were.
+ * return (b2l_pp_give). They stay in memory: no log has them, only how many there were. Two pieces of 0xb1 are not read (round 174):
+ * the second needs 155 bytes in one answer, which the panel does not give (boot 187), and both are the same on every panel of this kind.
  *
  * It is tried before it counts: cut, 0.4 s, back, set up, everything read again and compared. One that does not come back equal is
  * left as it always was for the rest of the boot; one that fails later is given its power anew once, and then never cut again.
@@ -63,22 +64,27 @@
 #define B2L_PP_POLLS            1000u           /* of 10 us each */
 #define B2L_PP_FAILURES         2u              /* and it keeps its power for the rest of the boot */
 
-/* What a wake does not send and the boot loader set: register, first byte, how many. In the order they are written. */
-struct b2l_pp_window { uint8_t reg, from, bytes; };
+static const uint8_t b2l_pp_line[] = { 0x01, 0xaf, 0x00, 0x54, 0x68, 0xcc, 0x78, 0x30, 0xcc, 0x64, 0xff };     /* with every brightness */
+static const uint8_t b2l_pp_gamma_mode[] = { 0x00, 0x01, 0x00, 0x01, 0x00, 0x00 };                              /* once, at its start */
+
+/* What a wake does not send and the boot loader set: register, first byte, how many, and what, where it is known and not read. In the
+ * order they are written. */
+struct b2l_pp_window { uint8_t reg, from, bytes; const uint8_t *told; };
 static const struct b2l_pp_window b2l_pp_windows[] = {
-	{ 0xca, 0x00, 34 },     /* gamma */
-	{ 0xb1, 0x00, 2 }, { 0xb1, 0x06, 11 }, { 0xb1, 0x95, 6 },       /* the lit part of a line, its corrections, the gamma's mode */
-	{ 0xb5, 0x00, 3 }, { 0xb5, 0x38, 1 },                           /* the emission supply, by temperature */
-	{ 0xf4, 0x00, 2 },                                              /* the gates' and the pixels' first supply */
-	{ 0x95, 0x00, 28 },                                             /* the correction for the supply's drop */
-	{ 0x96, 0x02, 2 },
-	{ 0xf6, 0x04, 1 }, { 0xf6, 0x0b, 1 },
-	{ 0x86, 0x00, 15 },
-	{ 0xb4, 0x00, 6 },                                              /* the current limit's control */
+	{ 0xca, 0x00, 34, 0 },  /* gamma */
+	{ 0xb1, 0x00, 2, 0 }, { 0xb1, 0x06, 11, b2l_pp_line }, { 0xb1, 0x95, 6, b2l_pp_gamma_mode },    /* the lit part of a line, its
+	                                                                 * corrections, the gamma's mode */
+	{ 0xb5, 0x00, 3, 0 }, { 0xb5, 0x38, 1, 0 },                     /* the emission supply, by temperature */
+	{ 0xf4, 0x00, 2, 0 },                                           /* the gates' and the pixels' first supply */
+	{ 0x95, 0x00, 28, 0 },                                          /* the correction for the supply's drop */
+	{ 0x96, 0x02, 2, 0 },
+	{ 0xf6, 0x04, 1, 0 }, { 0xf6, 0x0b, 1, 0 },
+	{ 0x86, 0x00, 15, 0 },
+	{ 0xb4, 0x00, 6, 0 },                                           /* the current limit's control */
 };
 #define B2L_PP_WINDOWS          (sizeof(b2l_pp_windows) / sizeof(b2l_pp_windows[0]))
 #define B2L_PP_KEPT             112u            /* the sum of `bytes' */
-#define B2L_PP_LONGEST          155u            /* the furthest end: a register is read from its first byte */
+#define B2L_PP_LONGEST          57u             /* the furthest end of one that is read: from its register's first byte on */
 
 enum b2l_pp_answer { B2L_PP_NOT_TRIED, B2L_PP_DEEP, B2L_PP_PLAIN, B2L_PP_NEVER };     /* DEEP: the link's PLL off too */
 
@@ -379,7 +385,8 @@ b2l_pp_cut(struct b2l_panel_power *p, const struct b2l_pp_io *io, bool deep)
 
 static const uint8_t b2l_pp_open[] = { 0xf0, 0x5a, 0x5a }, b2l_pp_shut[] = { 0xf0, 0xa5, 0xa5 }, b2l_pp_latch[] = { 0xf7, 0x03 };
 
-/* The windows as the panel has them, into `to'. The registers are read from their first byte: this panel knows no other way. */
+/* The windows as the panel has them, into `to'; those that are known as they are known. The registers are read from their first byte:
+ * this panel knows no other way. */
 static inline bool
 b2l_pp_windows_read(struct b2l_panel_power *p, const struct b2l_pp_io *io, uint8_t to[B2L_PP_KEPT])
 {
@@ -388,6 +395,12 @@ b2l_pp_windows_read(struct b2l_panel_power *p, const struct b2l_pp_io *io, uint8
 	uint32_t at = 0;
 
 	for (unsigned w = 0; w < B2L_PP_WINDOWS && good; w++) {
+		if (b2l_pp_windows[w].told != 0) {
+			for (uint32_t i = 0; i < b2l_pp_windows[w].bytes; i++) {
+				to[at++] = b2l_pp_windows[w].told[i];
+			}
+			continue;
+		}
 		const uint32_t most = b2l_pp_windows[w].from + (uint32_t)b2l_pp_windows[w].bytes;
 		const uint32_t came = io->ask(io->ctx, b2l_pp_windows[w].reg, all, most);
 		good = came == most;

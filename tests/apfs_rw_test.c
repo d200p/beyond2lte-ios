@@ -2389,6 +2389,78 @@ database(void)
 	vnode_put(dvp);
 }
 
+/* A tree of three levels and more: names made and removed at random, commits and crashes between, every one asked for after */
+static void
+case_deep(void)
+{
+	enum { FOLDERS = 8, NAMES = 1500 };
+	static uint8_t there[FOLDERS][NAMES], saved[FOLDERS][NAMES], b[300];
+	char name[64];
+	vnode_t dir[FOLDERS], vp;
+
+	for (int d = 0; d < FOLDERS; d++) {
+		snprintf(name, sizeof(name), "folder-%d", d);
+		dir[d] = opened(root, name, VDIR);
+	}
+	for (int round = 0; round < 14; round++) {
+		const bool making = round % 2 == 0;
+
+		for (int n = 0; n < 5000; n++) {
+			const int d = (int)rnd(FOLDERS), i = (int)rnd(NAMES), what = (int)rnd(10);
+
+			snprintf(name, sizeof(name), "a file of some name %d.plist", i * 7919 % 100003);
+			if (making ? what < 8 : what < 1) {
+				vp = opened(dir[d], name, VREG);
+				if (rnd(3) == 0) {
+					CHECK(put_bytes(vp, 0, b, 1 + rnd(299), 0) == 0);
+				}
+				if (rnd(4) == 0) {
+					CHECK(set_attribute(vp, "user.some", b, rnd(200)) == 0);
+				}
+				vnode_put(vp);
+				there[d][i] = 1;
+			} else if (there[d][i]) {
+				CHECK(unlink_name(dir[d], name) == 0);
+				there[d][i] = 0;
+			}
+			if (rnd(90) == 0) {
+				CHECK(rw_commit(VOLUME, true) == 0);
+				memcpy(saved, there, sizeof(there));
+			}
+		}
+		if (round % 3 == 2) {
+			CHECK(rw_commit(VOLUME, true) == 0);
+			memcpy(saved, there, sizeof(there));
+			for (int n = 0; n < 50; n++) {          /* (lost with the power) */
+				snprintf(name, sizeof(name), "lost %d", n);
+				vnode_put(opened(dir[0], name, VREG));
+			}
+			for (int d = 0; d < FOLDERS; d++) vnode_put(dir[d]);
+			crash();
+			CHECK(mount_it() == 0);
+			memcpy(there, saved, sizeof(there));
+			for (int d = 0; d < FOLDERS; d++) {
+				snprintf(name, sizeof(name), "folder-%d", d);
+				dir[d] = opened(root, name, VDIR);
+			}
+		}
+		for (int d = 0; d < FOLDERS; d++) {
+			for (int i = 0; i < NAMES; i++) {
+				uint64_t id;
+				uint8_t type;
+				snprintf(name, sizeof(name), "a file of some name %d.plist", i * 7919 % 100003);
+				vp = NULLVP;
+				const int error = lookup(dir[d], name, 0, &vp);
+				CHECK(there[d][i] ? error == 0 : error == ENOENT);
+				if (vp != NULLVP) vnode_put(vp);
+			}
+		}
+		CHECK(rw_commit(VOLUME, true) == 0);
+		memcpy(saved, there, sizeof(there));
+	}
+	for (int d = 0; d < FOLDERS; d++) vnode_put(dir[d]);
+}
+
 static void
 case_random(int rounds)
 {
@@ -2471,7 +2543,7 @@ main(int argc, char **argv)
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
 		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
-		{ "spared", case_spared }, { "listed", case_listed },
+		{ "spared", case_spared }, { "listed", case_listed }, { "deep", case_deep },
 	};
 	const uint32_t absent = 0xffffffffu, zeroes = 0xfffffffeu;
 	uint32_t *map, held = 0;

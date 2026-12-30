@@ -91,6 +91,7 @@ static void io_write(void *x, bool pll, uint32_t at, uint32_t v)
 }
 
 /* ---- the panel ---- */
+static const uint8_t line_fix[] = { 1, 0xaf, 0, 0x54, 0x68, 0xcc, 0x78, 0x30, 0xcc, 0x64, 0xff }, gamma_mode[] = { 0, 1, 0, 1, 0, 0 };      /* the same on every panel */
 static uint8_t maker[256][160], factory[256][160]; static bool up = true, awake, lit, key2, inside = true, alive = true; static uint8_t from_at, from_reg; static unsigned latches, blind_after, asked, sent, deaf_panel, garbled;
 static bool powered(void) { return (chip[3] & 0x19) == 0x19; }
 static void panel_supplies(void) { if (!powered() || !up) { if (inside) { memcpy(maker, factory, sizeof(maker)); inside = false; } awake = lit = key2 = false; from_at = 0; } }
@@ -119,6 +120,7 @@ static uint32_t io_ask(void *x, uint8_t reg, uint8_t *b, uint32_t n)
 {
 	(void)x; link_follow(); asked++; NEED(n <= 160);
 	if (!powered() || !up || low_now() || deaf_panel || (blind_after && asked > blind_after)) return 0;
+	if (n > 58) return 0;                           /* boot 187: nothing at all, to who wants 155 */
 	if (reg == 0x0a) { b[0] = (uint8_t)(0x08 | (awake ? 0x10 : 0) | (lit ? 4 : 0)); return 1; }
 	if (!key2 || !awake) return 0;
 	memcpy(b, maker[reg], n); return n;
@@ -127,7 +129,7 @@ static void fresh(void)
 {
 	memset(chip, 0, sizeof(chip)); chip[3] = 0x19 | 0x40; chip[4] = 12 | 0x80; chip[7] = 12; chip[9] = 0xaf;
 	for (unsigned r = 0; r < 256; r++) for (unsigned i = 0; i < 160; i++) { factory[r][i] = (uint8_t)(r * 3 + i); maker[r][i] = (uint8_t)(r * 7 + i * 5 + 1); }
-	maker[0xb1][0] = 0x0b; maker[0xb1][1] = 0xc9; memset(link_r, 0, sizeof(link_r)); memset(pll_r, 0, sizeof(pll_r));
+	maker[0xb1][0] = 0x0b; maker[0xb1][1] = 0xc9; memcpy(&maker[0xb1][6], line_fix, 11); memcpy(&maker[0xb1][0x95], gamma_mode, 6); memset(link_r, 0, sizeof(link_r)); memset(pll_r, 0, sizeof(pll_r));
 	link_r[8] = 1u << 26 | 1u << 24 | 1u << 20 | 1u << 17 | 1u << 16 | 0x1f07; pll_r[64] = 0x1203; never_low = never_up = never_lock = fed = 0; ours = false; line_c = line_d = true; hold_d = false; st = 0; enter_was = wants_low = false;
 	up = awake = inside = true; lit = key2 = false; from_at = 0; writes = wrong_writes = chip_deaf = stuck_bits = refuse_on = refuse_off = latches = blind_after = asked = sent = deaf_panel = garbled = 0; us = 0; link_follow();
 }
@@ -142,7 +144,7 @@ static void begin(void) { fresh(); memset(&p, 0, sizeof(p)); NEED(b2l_pp_find(&p
 int main(void)
 {
 	/* the table's sums */
-	unsigned sum = 0, most = 0; for (unsigned i = 0; i < B2L_PP_WINDOWS; i++) { sum += b2l_pp_windows[i].bytes; const unsigned e = b2l_pp_windows[i].from + b2l_pp_windows[i].bytes; if (e > most) most = e; NEED(b2l_pp_windows[i].bytes <= 34); }
+	unsigned sum = 0, most = 0; for (unsigned i = 0; i < B2L_PP_WINDOWS; i++) { sum += b2l_pp_windows[i].bytes; const unsigned e = b2l_pp_windows[i].from + b2l_pp_windows[i].bytes; if (e > most && !b2l_pp_windows[i].told) most = e; NEED(b2l_pp_windows[i].bytes <= 34); }
 	NEED(sum == B2L_PP_KEPT && most == B2L_PP_LONGEST && b2l_pp_windows[1].reg == 0xb1 && b2l_pp_windows[1].from == 0);
 	/* the two wires: every byte, both ways */
 	fresh(); for (unsigned v = 0; v < 256; v++) { uint8_t b = 0; chip[0x55] = (uint8_t)v; NEED(b2l_pp_supply(&io, 0x55, &b, false) && b == v); } NEED(writes == 0 && us > 0);
@@ -219,7 +221,7 @@ static uint32_t wild[0x4000 / 4];
 #include "on.h"
 static void ready(void) { fresh(); wires_r[0] = wires_r[8] = 3; reset_r[0] = 0x00010000; reset_r[1] = 0x10; memset(&d, 0, sizeof(d)); static IOLock l; l = 0; d.fPanelLock = &l; d.fBlanked = d.fPanelAsleep = d.fPanelInit = d.fPanelSleep = d.fHoldFrames = d.fHeldForPanel = true;
 	d.fBlankWanted = 1; d.fAorWanted = 0x0bc9; d.fDsim = link_r; awake = false; said[0] = 0; lines = slept = wish_at = 0; }
-static void lights(bool restores) { const unsigned n = d.panelOn() + d.panelLit(); NEED(n == 25 && powered() && up && awake && lit && !d.fPower.cut); if (restores) for (unsigned w = 0; w < B2L_PP_WINDOWS; w++) for (unsigned i = 0; i < b2l_pp_windows[w].bytes; i++) { const unsigned r = b2l_pp_windows[w].reg, a = b2l_pp_windows[w].from + i; NEED(maker[r][a] == (r == 0xb1 && a < 2 ? (a ? 0xc9 : 0x0b) : (uint8_t)(r * 7 + a * 5 + 1))); } }
+static void lights(bool restores) { const unsigned n = d.panelOn() + d.panelLit(); NEED(n == 25 && powered() && up && awake && lit && !d.fPower.cut); if (restores) for (unsigned w = 0; w < B2L_PP_WINDOWS; w++) for (unsigned i = 0; i < b2l_pp_windows[w].bytes; i++) { const unsigned r = b2l_pp_windows[w].reg, a = b2l_pp_windows[w].from + i; NEED(maker[r][a] == (r == 0xb1 ? (a < 2 ? (a ? 0xc9 : 0x0b) : a < 0x95 ? line_fix[a - 6] : gamma_mode[a - 0x95]) : (uint8_t)(r * 7 + a * 5 + 1))); } }
 static void sleeps(void) { d.panelOff(); d.fPanelAsleep = true; d.powerCut(); }
 int main(void)
 {
@@ -317,7 +319,9 @@ if __name__ == '__main__':
     for old, new in (
             ('	b2l_pp_change(io, false, B2L_PP_LINK_CLOCK, B2L_PP_CLOCK_FAST, 0);\n', ''),
             ('	io->reset(io->ctx, false);\n', ''),
-            ('{ 0xb1, 0x06, 11 }', '{ 0xb1, 0x06, 12 }'),
+            ('{ 0xb1, 0x06, 11, b2l_pp_line }', '{ 0xb1, 0x07, 11, b2l_pp_line }'),
+            ('{ 0xb1, 0x95, 6, b2l_pp_gamma_mode }', '{ 0xb1, 0x95, 6, 0 }'),
+            ('0x54, 0x68, 0xcc', '0x68, 0x54, 0xcc'),
             ('{ 0xb0, v->from, v->reg }', '{ 0xb0, v->reg, v->from }'),
             ('buck < B2L_PP_BUCK_1V5 || ', ''),
             ('!p->known || !p->kept', '!p->known'),

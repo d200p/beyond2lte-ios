@@ -4,6 +4,8 @@
 
 Boot 157: the supplies' chip had taken a write, the controller had said so, and the thread came back more than 20 ms later: it took
 the message for late, the telephoto's start for failed, and the lens was gone until the next boot. A message that is done is done.
+
+Round 174: and how fast the wires go. The controller's reset, which begins every message, takes its timing with it.
 """
 from pathlib import Path
 import re
@@ -51,6 +53,25 @@ int main() {
 }
 """
 
+SPEED = r"""
+#include <cassert>
+#include <cstdint>
+struct Bus {
+ uint32_t reg[64] = {};
+ uint32_t r(unsigned off) { return reg[off / 4]; }
+ void w(unsigned off, uint32_t v) {
+  reg[off / 4] = v; if (off == 0 && v >> 31) { reg[0x60 / 4] = 0x11ffff22; reg[0x64 / 4] = 0x334455ff; reg[0x68 / 4] = 0x66ff7788; }
+ }
+MEMBERS
+};
+int main() {
+ Bus bus; bus.slowBus = false; bus.timing[0] = 0xf0 << 16; bus.timing[1] = 0xe0; bus.timing[2] = 33 << 16;
+ for (unsigned i = 0; i < 3; i++) { bus.resetController(); assert(bus.r(0x60) == 0x11f0ff22 && bus.r(0x64) == 0x334455e0 && bus.r(0x68) == 0x66217788 && bus.r(0) == 8 && bus.r(8) == 0xffffff && bus.r(0x40) == 1u << 31); }
+ bus.slowBus = true; bus.resetController(); assert(bus.r(0x60) == 0x11ffff22 && bus.r(0x64) == 0x334455ff && bus.r(0x68) == 0x66ff7788);
+ return 0;
+}
+"""
+
 
 def message(name):
     text = (KERNEL / f"{name}.cpp").read_text(encoding="utf-8")
@@ -73,4 +94,13 @@ if __name__ == "__main__":
             assert run(folder, name, function, parameters) == 0, name
             before = function.replace("for (bool last = false; !last;) {\n\t\tlast = uptimeUS() - begin >= budgetUS;\n", "while (uptimeUS() - begin < budgetUS) {\n")
             assert before != function and run(folder, name + "Before", before, parameters) != 0, f"{name}: as it was, and not noticed"
-    print("a message that is done is done, however late its thread: ok")
+            text = (KERNEL / f"{name}.cpp").read_text(encoding="utf-8")
+            members = re.search(r"\tuint32_t timing\[3\];\n\tbool slowBus;\n", text).group(0) + "".join(
+                re.search(r"\tvoid " + f + r"\(\) \{.*\}\n", text).group(0) for f in ("busTiming", "resetController"))
+            assert text.count("busTiming()") == 3, name
+            for broken in (False, True):
+                source = folder / f"{name}Speed{broken}.cpp"
+                source.write_text(SPEED.replace("MEMBERS", members.replace("busTiming(); w(0, 8)", "w(0, 8)") if broken else members))
+                subprocess.run(["c++", "-std=c++17", "-O1", "-w", str(source), "-o", str(source.with_suffix(""))], check=True)
+                assert (subprocess.run([str(source.with_suffix(""))], capture_output=True).returncode != 0) == broken, name
+    print("a message that is done is done, however late its thread, and a reset does not slow the bus: ok")

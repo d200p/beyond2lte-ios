@@ -569,8 +569,11 @@ static void b2l_jack_wipe(struct b2l_jack *j, struct b2l_mic *c)
     IOSimpleLockLock(j->ring_lock);
     const uint32_t r = j->flowing ? b2l_jack_rpos(c->x) : N;
     if (r < N) {
-        const uint32_t to = (r + N - B2L_JACK_LAG) % N, n = (to + N - j->zpos) % N;
+        const uint32_t to = (r + N - B2L_JACK_LAG) % N, after = (to + N - j->wpos) % N;
+        uint32_t n = (to + N - j->zpos) % N;
         if (n < N - B2L_JACK_LAG) {     /* (just after the start RDMA1 has not gone as far as the lag: nothing yet) */
+            /* a late turn: the writer has been round and written over the first of these (as the loudspeakers', B1L-0279) */
+            if (n > after && j->wvalid && (j->wpos + N - r) % N <= j->wahead) { j->zpos = j->wpos; n = after; }
             for (uint32_t i = 0; i < n; ++i) { int16_t *f = j->ring + 2 * ((j->zpos + i) % N); f[0] = f[1] = 0; }
             b2l_jack_ring_out(j, j->zpos, n);
             j->zpos = to;
@@ -644,6 +647,10 @@ static bool b2l_jack_ask(struct b2l_jack *j, struct b2l_mic *c, bool *mic)
         if (!(c->clocked & B2L_CODEC_PHONES)) b2l_jack_loaded(j, b2l_jack_load(c));
         if (!*mic) b2l_jack_bias_off(c);
         j->seen_in = b2l_jack_is_in(c);
+        if (!j->seen_in && *mic) {      /* out again: iOS is told nothing, so nobody else takes the microphone's supply back */
+            b2l_jack_bias_off(c);
+            *mic = c->headset = false;
+        }
     }
     b2l_codec_off(c, B2L_CODEC_LOOK);
     b2l_mic_leave(c, entered);
@@ -667,6 +674,7 @@ static void b2l_jack_tell(struct b2l_jack *j, bool in, bool mic, uint64_t now, c
 static uint32_t b2l_jack_rest_ms(const struct b2l_jack *j)
 {
     if (j->rang || j->alike) return B2L_JACK_SETTLE_MS;
+    if (j->in && j->want && j->shorted && !j->no_sound) return B2L_JACK_AGAIN_MS;       /* (measured again by then) */
     if (j->in) return j->line_works && j->mode != 2 ? 10 * B2L_JACK_IN_MS : b2l_fb_display_is_off() ? 3 * B2L_JACK_IN_MS : B2L_JACK_IN_MS / 3;
     return j->line_works && j->mode != 2 ? B2L_JACK_CHECK_MS : B2L_JACK_ASK_MS;
 }
@@ -712,17 +720,20 @@ static uint32_t b2l_jack_step(struct b2l_jack *j, struct b2l_mic *c)
         j->alike = in ? 1 : 0;
         return b2l_jack_rest_ms(j);
     }
-    /* a short is not played on: a plug half in may have gone in the rest of the way, so it is measured again */
-    if (j->want && !j->up && !j->no_sound && j->in && j->shorted) {
+    /* a short is not played on: a plug half in may have gone in the rest of the way, so it is measured again. Or it went out: what
+     * the line says is looked at first (below). */
+    if (j->want && !j->up && !j->no_sound && j->in && j->shorted && !j->rang && !j->alike) {
         if (now - j->loaded_ms < B2L_JACK_AGAIN_MS) return B2L_JACK_AGAIN_MS;
         bool mic = false;
         IOLockUnlock(j->lock);
-        (void)b2l_jack_ask(j, c, &mic);
+        const bool asked = b2l_jack_ask(j, c, &mic);
         IOLockLock(j->lock);
+        if (asked && !j->seen_in) { j->shorted = j->rang = true; return B2L_JACK_SETTLE_MS; }      /* nothing in it is no short either: a look */
         if (j->shorted) return B2L_JACK_AGAIN_MS;
+        if (asked) b2l_jack_tell(j, true, mic, now, "measured again");      /* half in, a headset's microphone is not found */
     }
     /* the output: on when somebody plays, off a while after the last one went */
-    if (j->want && !j->up && !j->no_sound && j->in) {
+    if (j->want && !j->up && !j->no_sound && j->in && !j->shorted) {
         IOLockUnlock(j->lock);
         const char *no = b2l_path_look(c);
         bool may = true, ok = false;
@@ -868,9 +879,9 @@ static void b2l_jack_thread(void *, wait_result_t)
         const uint32_t ms = b2l_jack_step(j, &b2l_mic);
         if (!ms) {
             IOLockSleep(j->lock, (void *)(uintptr_t)&j->rang, THREAD_UNINT);
-        } else if (!j->rang || ms <= B2L_JACK_SETTLE_MS) {      /* (what rings meanwhile takes the lock to say so) */
+        } else {        /* never without a sleep, which is when others get the lock; a short one when the line has rung meanwhile */
             uint64_t at = 0;
-            clock_interval_to_deadline(ms, kMillisecondScale, &at);
+            clock_interval_to_deadline(j->rang && ms > B2L_JACK_SETTLE_MS ? B2L_JACK_SETTLE_MS : ms, kMillisecondScale, &at);
             IOLockSleepDeadline(j->lock, (void *)(uintptr_t)&j->rang, at, THREAD_UNINT);
         }
     }

@@ -12,8 +12,8 @@ FLAGS = ["-std=gnu11", "-DARM64_BOARD_CONFIG_B2L=1", "-O1", "-g", "-Wall", "-Wex
 driver = (DEV / "b2l_camera.c").read_text(encoding="utf-8")
 assert "SPDX-License-Identifier: APSL-2.0" in driver[:60]
 driver = re.sub(r"^#include <.*>\n", "", driver, flags=re.M).replace('#include "mfc/', '#include "').replace('#include "camera/', '#include "')
-driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void b2l_sha256|void b2l_pins_rmw|void b2l_pins_low|int b2l_s2mpb02_\w+)\(.*\);.*\n", "", driver, flags=re.M)
-assert n == 7, n
+driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void b2l_sha256|void b2l_pins_rmw|void b2l_pins_low|int b2l_s2mpb02_\w+|bool b2l_rate_camera)\(.*\);.*\n", "", driver, flags=re.M)
+assert n == 8, n
 for real, made in (("\treturn *(volatile uint32_t *)(base + off);\n", "\treturn host_reg_get((uint64_t)base + off);\n"),
                    ("\t__builtin_arm_dsb(15);\n\t*(volatile uint32_t *)(base + off) = value;\n\t__builtin_arm_dsb(15);\n", "\thost_reg_put((uint64_t)base + off, value);\n")):
     assert driver.count(real) == 1, real
@@ -59,6 +59,8 @@ MUTANTS = [
     ("sensors while iOS starts", "whole", "if (now_ns() - made_at < START_AFTER_MS * NSEC_PER_MSEC) {", "if (now_ns() - made_at < 0 * START_AFTER_MS) {"),
     ("a frame not taken out of the caches", "whole", "\tb2l_mfc_out(frame, B2L_CAM_FRAME(s));", "\t//"),
     ("a new exposure said too early", "whole", "h.exposure_lines = e.lines;", "h.exposure_lines = cam.exposures.q[cam.exposures.count - 1].lines + 0 * e.lines;"),
+    ("the bus fast without its voltage", "whole", "\tif (!b2l_rate_camera(true)) {\n", "\tif (false) {\n"),
+    ("the voltage left up", "whole", "\t(void)b2l_rate_camera(false);\n", ""),
     ("the bus's clock left as found", "whole", "\tbits(cmu_top, TOP_BUS_DIV, 0xf, 0);\n", ""),
     ("the clocks not put back", "whole", "\t\tclocks_back();\n", ""),
     ("a supply left on", "whole", "if ((cam.rails_mine & (1u << rail)) == 0) {", "if ((cam.rails_mine & (1u << rail)) == 0 || rail == B2L_CAM_RAIL_LINK) {"),

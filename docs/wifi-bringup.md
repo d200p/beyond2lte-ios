@@ -2107,3 +2107,13 @@ network's own channel (`b2l_wifi_signal.h`, +0x244 and +0x248; `tests/test_wifi_
 - **Manners** of the stock driver, once a link: a word every 30 s so that no access point forgets the phone, twelve tries at the edge of the
   reach, frames in a row unless Bluetooth has a link (`b2l_wifi_manners=0`). `lpc`, `txbf` and `vht_features` are only read and said.
 - `awdl0` is there and says that it is down, so that iOS need not look for it every two seconds (`b2l_awdl=0`).
+
+### Round 174: a car switched off is no fault, and fewer looks at the chip
+
+- **Scans.** A link that ended within ten seconds of a scan counted against it, twice and there were no more scans in that boot. A network that says
+  it goes (reasons 3 and 8) does not count, a scan is blamed once, and eight scans which the link stood clear a loss before them.
+- **The radio's sleep**: a link on which it slept for two hours and that then ends was carried out of reach; no longer counted.
+- **Each access** proved the whole PCIe link again. While a link is served one proof holds for a millisecond: a pass with frames both ways reads 36
+  registers and not 318, a look at a link where nothing moves 18 and not 31 (in `tests/test_wifi_gen1.py`). `b2l_wifi_light=0`: as before.
+- **en0's queue** holds the stack's own packets: 8 KB for 1.55 MB, and a copy less for each frame. Only the bytes that moved are made coherent.
+- **A repeated group key** is answered and not set again (the group-key case of CVE-2017-13080).

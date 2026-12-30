@@ -6,7 +6,7 @@ Boot 139, in a car: the link ended for silence nine seconds after the Wi-Fi join
 why or how long the car had been silent; iOS's own log, read later from the recovery, could. The header is compiled
 here and given packets as the H4 worker of B2LBluetooth.cpp keeps them (the first 12 bytes, the H4 type first, bytes
 past a short packet's end left from an older one), with a clock; what it says is compared. And the worker's text: it
-gives both headers every packet and byte, and the iAP2 reader is static and can be turned off.
+gives the header every packet.
 """
 import pathlib
 import struct
@@ -19,22 +19,10 @@ driver = (CORE / 'B2LBluetooth.cpp').read_text(encoding='utf-8')
 
 serve = driver[driver.index('B2LBluetooth::h4Serve(void)\n{'):driver.index('B2LBluetooth::hciTest(uint32_t rate, bool faster)')]
 assert 'uint8_t cap[12];' in driver and 'if (p->used < sizeof(p->cap))' in driver
-assert 'static struct b2l_bt_links bt_links;' in driver and 'static struct b2l_iap2 bt_iap2;' in driver
-assert 'struct b2l_iap2 ' not in serve, 'about 5 KB: not on the stack of the worker'
-assert 'b2l_iap2_begin(&bt_iap2, bt_iap2_say, NULL);' in serve
-assert 'PE_parse_boot_argn("b2l_bt_iap2", &bt_iap2_on, sizeof(bt_iap2_on));' in serve
-# each byte is given with its place before the push, which sets `used` back to 0 at a packet's end
-receive = 'b2l_iap2_h4(&bt_iap2, B2L_IAP2_IN, rx.used ? rx.cap[0] : b, rx.used, b);'
-send = 'b2l_iap2_h4(&bt_iap2, B2L_IAP2_OUT, tx.used ? tx.cap[0] : b, tx.used, b);'
-assert serve.index(receive) < serve.index('const bool whole = bt_h4_push(&rx, b);')
-assert serve.index(send) < serve.index('const bool sent = bt_h4_push(&tx, b);')
+assert 'static struct b2l_bt_links bt_links;' in driver
 assert 'if (b2l_bt_links_in(&bt_links, rx.cap, bt_now_ms(), words, sizeof(words))) {' in serve
 assert 'if (b2l_bt_links_out(&bt_links, tx.cap, bt_now_ms(), words, sizeof(words))) {' in serve
 assert serve.count('b2l_diag_record("B2L BLUETOOTH LINK: %s\\n", words);') == 2
-assert 'b2l_diag_record("B2L BLUETOOTH IAP2: %u.%03u %s\\n", ' in driver       # round 144: with the time
-# the longest line of the iAP2 reader and its prefix fit what b2l_diag_record takes (640)
-header = (CORE / 'b2l_iap2_trace.h').read_text(encoding='utf-8')
-assert '#define B2L_IAP2_LINE      600u' in header and 600 + len('B2L BLUETOOTH IAP2: \n') < 640
 
 ADDRESS = bytes.fromhex('a1b2c3d4e5f6')
 STALE = b'\xee' * 12
@@ -151,6 +139,12 @@ int main(void)
 		said += b2l_bt_links_in(&links, sniff, 300, line, sizeof(line)) != 0;
 	}
 	assert(said == B2L_BT_MODE_LINES && links.unsaid == 100 - B2L_BT_MODE_LINES);
+	/* round 174: a Reset ends them all, without a word from the chip */
+	const unsigned char reset[12] = { 1, 0x03, 0x0c, 0 };
+	assert(links.link[0].used && links.link[5].used && b2l_bt_links_out(&links, reset, 350, line, sizeof(line)) == 0);
+	for (unsigned i = 0; i < B2L_BT_LINKS; i++) {
+		assert(!links.link[i].used);
+	}
 	/* and all lines at theirs */
 	links.lines = B2L_BT_LINK_LINES;
 	assert(b2l_bt_links_in(&links, ended, 400, line, sizeof(line)) == 0);

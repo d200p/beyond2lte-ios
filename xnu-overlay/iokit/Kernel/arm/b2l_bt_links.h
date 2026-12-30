@@ -239,6 +239,11 @@ b2l_bt_links_out(struct b2l_bt_links *l, const uint8_t *cap, uint64_t now_ms, ch
 	const unsigned handle = (cap[4] | (unsigned)cap[5] << 8) & 0xfffu;
 	const unsigned first = cap[6] | (unsigned)cap[7] << 8;
 	switch (op) {
+	case 0x0c03:            /* Reset: every link is over, and the chip ends none of them by an event */
+		for (unsigned i = 0; i < B2L_BT_LINKS; i++) {
+			l->link[i].used = 0;
+		}
+		return 0;
 	case 0x0406:            /* Disconnect: handle, reason */
 		return length >= 3 && b2l_bt_links_room(l, 0) ? (unsigned)snprintf(line, room, "iOS ends link %u: reason 0x%02x (%s)",
 		           handle, cap[6], b2l_bt_reason(cap[6])) : 0;

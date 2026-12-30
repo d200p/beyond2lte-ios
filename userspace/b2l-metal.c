@@ -894,6 +894,15 @@ mesa_open(void)
 		setenv("B2L_AIR_NODEMOTE", keep, 1);
 		say("b2l_nodemote: %s is translated without its discards (a test)", keep);
 	}
+	/* Round 174, two trials, off unless asked for: b2l_idvs=1, positions shaded first and the rest only for what is seen (patch_pan_shader_idvs.py);
+	 * b2l_tiler_barrier=0, a tiler job waits for its own vertex job and not for all before it (patch_pan_jm_barrier.py). Both ways were left
+	 * at boots 44 and 49 for triangles that got lost; boot 54 found why (the GPU's pages were not shareable) and nobody tried again. */
+	if (boot_arg_word("b2l_idvs=", keep, sizeof(keep)) && keep[0] == '1') {
+		setenv("B2L_IDVS", "1", 1);
+	}
+	if (boot_arg_word("b2l_tiler_barrier=", keep, sizeof(keep)) && keep[0] == '0') {
+		setenv("B2L_NO_TILER_BARRIER", "1", 1);
+	}
 	void *mesa = dlopen(B2L_MESA_LIBRARY, RTLD_NOW | RTLD_LOCAL);
 	const struct b2l_mtl_api *(*table)(uint32_t) =
 	    mesa != NULL ? (const struct b2l_mtl_api *(*)(uint32_t))dlsym(mesa, "b2l_mtl_api") : NULL;
@@ -3935,6 +3944,28 @@ cmdbuf_tell(void)
 	pthread_mutex_unlock(&handlers_lock);
 }
 
+/*
+ * Round 174: once a command buffer's handlers have been called Metal lets go
+ * of them, and of all that its commands used. Kept until the object went, a
+ * handler that names its own command buffer (to read its gpuEndTime, say) held
+ * it for good, and with it the textures, buffers and drawables of that frame.
+ */
+static void
+cmdbuf_let_go(struct cmdbuf_state *s)
+{
+	pthread_mutex_lock(&handlers_lock);
+	struct growing completed = s->completed, scheduled = s->scheduled;
+	s->completed = s->scheduled = (struct growing){ 0 };
+	pthread_mutex_unlock(&handlers_lock);
+	handlers_free(&completed);
+	handlers_free(&scheduled);
+	while (s->num_present != 0) {
+		objc_release(s->present[--s->num_present].drawable);
+	}
+	mtl->cmdbuf_release(s->mc);             /* nobody records after commit */
+	s->mc = NULL;
+}
+
 /* On the completion queue: the drawables, the handlers, then the reference
  * commit took. */
 static void
@@ -3954,6 +3985,9 @@ cmdbuf_handlers(void *context)
 		handler(self);
 	}
 	cmdbuf_tell();
+	if (s != NULL) {
+		cmdbuf_let_go(s);
+	}
 	objc_autoreleasePoolPop(pool);
 	objc_release(self);
 }

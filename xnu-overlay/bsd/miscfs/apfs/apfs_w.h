@@ -25,7 +25,7 @@
 #include "apfs_lib.h"
 #include "apfs_format.h"
 
-#define APFS_W_HASH     1024            /* buckets of the transaction's block table (a power of two) */
+#define APFS_W_HASH     16384           /* buckets of the table of blocks (a power of two): one for each the kernel keeps */
 
 /* A block the transaction has: read, or made, and changed (dirty: written at the commit) */
 struct apfs_wblk {
@@ -93,7 +93,7 @@ struct apfs_w {
 	uint64_t          nbm_dirty;    /* how many of them this transaction changed (S10 port) */
 	uint64_t          chunk_count;
 	/* the blocks of the transaction */
-	struct apfs_wblk *hash[APFS_W_HASH];
+	struct apfs_wblk **hash;                /* APFS_W_HASH chains */
 	struct apfs_wblk *blocks;               /* the one used last; the list goes on to the least lately used */
 	struct apfs_wblk *blocks_tail;
 	/*

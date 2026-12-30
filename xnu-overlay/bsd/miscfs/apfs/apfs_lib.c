@@ -78,11 +78,18 @@ apfs_fletcher64(const uint8_t *data, size_t len)
 {
 	const uint64_t mod = 0xFFFFFFFFULL;
 	uint64_t sum1 = 0, sum2 = 0;
-	size_t i;
+	size_t i = 0;
 
-	for (i = 0; i + 4 <= len; i += 4) {
-		sum1 = (sum1 + le32(data + i)) % mod;
-		sum2 = (sum2 + sum1) % mod;
+	/* (the remainders every 4 KB, not at every word: in 1024 words the sums do not reach 2^53) */
+	while (i + 4 <= len) {
+		const size_t end = len - i < 4096 ? len : i + 4096;
+
+		for (; i + 4 <= end; i += 4) {
+			sum1 += le32(data + i);
+			sum2 += sum1;
+		}
+		sum1 %= mod;
+		sum2 %= mod;
 	}
 	{
 		uint64_t c1 = mod - ((sum1 + sum2) % mod);

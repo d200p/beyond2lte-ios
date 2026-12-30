@@ -41,6 +41,13 @@ int main(void) {
 		assert(until(1000, 1, 0, 2, &at) == 0 && until(60000, 1, 0, 2, NULL) == -1);     /* two links lost: no more */
 		d.off = 1;
 		assert(until(60000, 1, 0, 0, NULL) == -1);
+		/* round 174: two hours of sleep on this link, in pieces or not, and its end is not the sleep's doing */
+		d = (struct b2l_wifi_doze){ 0 };
+		b2l_wifi_doze_told(&d, now, 2); now += 3600000;
+		b2l_wifi_doze_told(&d, now, 0);
+		assert(b2l_wifi_doze_blamed(&d, now + 1000));
+		b2l_wifi_doze_told(&d, now, 2);
+		assert(b2l_wifi_doze_blamed(&d, now + 3599999) && !b2l_wifi_doze_blamed(&d, now + 3600000));
 	}
 	/* round 171: who reads leaves it to sleep too; not with a car, a finger, or the argument that says only in the dark */
 	const uint32_t never = 0xffffffffu;

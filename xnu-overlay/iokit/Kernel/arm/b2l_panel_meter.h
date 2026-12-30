@@ -17,6 +17,7 @@
 #define B2L_PM_CHOICE           0x0bu   /* bit 7: on; 5:4: 1 power; 3:0: which byte 0x0c shows */
 #define B2L_PM_DATA             0x0cu
 #define B2L_PM_FAULTS           0x11u   /* 0 too much current, 1 too low, 2 a short, 3 a short at the start, 4 too hot; cleared by reading */
+#define B2L_PM_FAULT_BITS       0x1fu   /* 5 is no fault: the meter has done a round */
 #define B2L_PM_LOOKS            0x0cu
 #define B2L_PM_ON               0x90u
 #define B2L_PM_ON_MASK          0xb0u

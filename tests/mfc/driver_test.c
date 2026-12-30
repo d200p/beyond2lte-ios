@@ -87,7 +87,7 @@ b2l_sha256(const void *p, size_t bytes, uint8_t out[32])
 
 /* ---- memory: the CPU's view, RAM, and what both held when they last agreed ---- */
 #define PAGE 16384u
-#define PAGES 8192u
+#define PAGES 16384u
 #define RAM_AT 0x880000000ull
 struct memory { uint8_t *all, *cpu, *ram, *base, *zeroed; uint32_t bytes, first; bool live; };
 static struct memory memories[160];
@@ -229,6 +229,10 @@ static struct {
 #define R(b, r) reg[b][(r) / 4]
 static uint8_t firmware_file[200000];
 
+/* round 174: the block's rate and its voltage, up before its gates open and down once it has no power */
+static bool fed;
+bool b2l_rate_video(bool on);
+bool b2l_rate_video(bool on) { CHECK(on ? (R(TOP, 0x20A8) >> 20 & 3) != 3 || fed : !(R(PMU, 0x2604) & 1)); fed = on; return true; }
 vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t bytes);
 vm_offset_t
 ml_io_map(vm_offset_t pa, vm_size_t bytes)
@@ -533,7 +537,7 @@ phone(const char *name)                 /* a new boot of a new phone; the file o
 	memory_count = page_next = memory_refuse = 0;
 	memset(reg, 0, sizeof(reg)); memset(mapped, 0, sizeof(mapped)); memset(&F, 0, sizeof(F));
 	for (uint32_t i = 0; i < 4096; i++) { free(tlb2[i]); tlb2[i] = NULL; tlb[i] = 0; }
-	monitor_called = power_stays = false; monitor_says = monitor_says_off = 0; mmu_refuses = -1; power_offs = 0;
+	monitor_called = power_stays = false; monitor_says = monitor_says_off = 0; mmu_refuses = -1; power_offs = 0; fed = false;
 	domain_fresh(true);     /* the clocks not asked for */
 	R(TOP, 0x20A8) = R(TOP, 0x20AC) = 0x200000;
 	device = encoder = NULL; node_made = nodes_made = 0; talked = 0; talk[0] = 0; order[0] = 0; arg_mfc = arg_enc = -1; file_refuses = 0; allocations = 0;
@@ -595,6 +599,8 @@ test_off(void)
 	phone("no memory for the window"); memory_refuse = 2;
 	b2l_mfc_init();
 	CHECK(dopen() == ENXIO && untouched() && live() == 0);
+	CHECK(dopen() == 0 && live() == 2);             /* the next one has it */
+	dclose();
 }
 
 static void
@@ -737,7 +743,7 @@ test_rest(void)
 		phone("nobody ever"); b2l_mfc_init();
 		if (found_on) { R(PMU, 0x2600) = R(PMU, 0x2604) = 1; }
 		CHECK(b2l_mfc_rest_would() == 1 && untouched() && b2l_mfc_rest() == 0 && untouched() && b2l_mfc_rest() == 1 && b2l_mfc_rest() == 1);
-		CHECK(!(R(PMU, 0x2604) & 1) && !(R(PMU, 0x2600) & 1) && power_offs == 1 && memory_count == 0 && !F.runs && R(TOP, 0x20A8) == 0x200000 && R(TOP, 0x20AC) == 0x200000);
+		CHECK(!(R(PMU, 0x2604) & 1) && !(R(PMU, 0x2600) & 1) && power_offs == 1 && !fed && memory_count == 0 && !F.runs && R(TOP, 0x20A8) == 0x200000 && R(TOP, 0x20AC) == 0x200000);
 		order[0] = 0;
 		CHECK(dopen() == 0 && !strcmp(order, "TSRD") && session(0, &o) == 0);   /* and then the first one comes: as always, and what the boot chain had set is there */
 		CHECK(R(CMU, 0x1804) == 3 && R(CMU, 0x800) == 0x70000000 && R(SYS, 0x104) == 0x1f && R(SYS, 0x108) == 0x11 && R(CMU, 0x3010) == (0x5004 | 2));
@@ -749,14 +755,17 @@ test_rest(void)
 		order[0] = 0;
 		CHECK(b2l_mfc_rest() == (again != 0) && dopen() == 0 && b2l_mfc_rest_would() == 0 && b2l_mfc_rest() == 0 && b2l_mfc_rest() == 0 && b2l_mfc_rest() == 0);
 		CHECK(!strcmp(order, again == 0 ? "" : again == 1 ? "TSRD" : "SR"));    /* the mark only around the first return */
-		CHECK(session(0, &o) == 0 && (R(PMU, 0x2604) & 1));
+		CHECK(session(0, &o) == 0 && (R(PMU, 0x2604) & 1) && fed);
 		const uint32_t s = surface_make(192, 176, 144, o.rows, 0x34323076);
 		CHECK(decode(0, 0, s, &d) == 0 && d.shown && picture(s, 0));
 		CHECK(ctl(HAKIOS_MFC27_CLOSE, NULL) == 0);
 		dclose();
-		CHECK(b2l_mfc_rest() == 0 && F.runs && b2l_mfc_rest() == 1 && !F.runs && power_offs == 2u + (unsigned)again && live() == 3u + (unsigned)again);    /* the pictures are the client's */
+		CHECK(b2l_mfc_rest() == 0 && F.runs && b2l_mfc_rest() == 1 && !F.runs && power_offs == 2u + (unsigned)again && !fed && live() == 1u + (unsigned)again);    /* the pictures are the client's; the window and the tables went back */
 	}
-	CHECK(SAID("it runs again after a rest without power") && dopen() == 0);
+	CHECK(SAID("it runs again after a rest without power"));
+	memory_refuse = 2;                              /* no memory just now: that client goes without, the next one has the block */
+	order[0] = 0;
+	CHECK(dopen() == ENXIO && order[0] == 0 && live() == 3 && b2l_mfc_rest() == 1 && dopen() == 0 && live() == 3 + 2 && session(0, &o) == 0);
 	dclose();
 	/* the monitor says no, or the power does not go: it stays on, nobody asks again, and video goes on */
 	for (int how = 0; how < 2; how++) {

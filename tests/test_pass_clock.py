@@ -168,7 +168,7 @@ int main(void)
 mtl = (ROOT / "scripts/mesa/b2l-target/b2l_mtl.c").read_text()
 execute = mtl[mtl.index("\ncmdbuf_submit(struct b2l_mtl_cmdbuf *cb"):mtl.index("\ncmdbuf_release(struct b2l_mtl_cmdbuf *cb")]
 assert '#include "b2l_pass_clock.h"' in mtl
-assert "timing.on = b2l_pass_clock_pick(&pass_clock, now_us());" in execute
+assert "timing.on = b2l_drm_talks() && b2l_pass_clock_pick(&pass_clock, now_us());" in execute   # round 174: only when asked for
 # the wait before a pass comes before its clears, the pass's own wait after its resolves
 begin = execute.index("case OP_PASS_BEGIN:")
 assert execute.index("pass_timing_before(dev, &timing);", begin) < execute.index("exec_pass_begin(cb, st,", begin) \
