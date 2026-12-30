@@ -314,7 +314,7 @@ read_fvmap(void)
         dlog("%s: %u validated rates, MHz%s\n", k->name, k->nrates, line);
     }
     /* S10: the other tables, logged only; round 171: with the voltage of each rate, which says what a lower one saves. */
-    static const struct { const char *name; unsigned domain; } other[] = { { "mif", 0 }, { "int", 1 }, { "big", 2 }, { "mid", 3 }, { "little", 4 },
+    static const struct { const char *name; unsigned domain; } other[] = { { "mif", 0 }, { "int", 1 }, { "little", 2 }, { "mid", 3 }, { "big", 4 },
         { "disp", 6 }, { "aud", 8 }, { "g3d", 10 } };
     for (unsigned d = 0; d < sizeof(other) / sizeof(other[0]); d++) {
         uint32_t khz[B2L_ACPM_MAX_RATES], uv[B2L_ACPM_MAX_RATES]; unsigned n = 0;

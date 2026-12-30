@@ -4,6 +4,7 @@
 written; other keys, sizes and questions; then b2l_charge.h given that limit, charged from empty to it and let down again: it stops
 at the limit, begins two under it, never holds a low battery nor one whose gauge is silent, and goes on when the limit is taken away."""
 from pathlib import Path
+import re
 import subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
 ARM = ROOT / "xnu-overlay/iokit/Kernel/arm"
@@ -133,4 +134,9 @@ for name, old, new, what in BROKEN:
     with tempfile.TemporaryDirectory() as d:
         code, said = run(Path(d), {**texts, name: texts[name].replace(old, new)})
         assert code != 0, f"not noticed: {what}"
+# who may leave groups there, and that six of thermalmonitord's and powerexperienced's one have a place
+talk = (ARM / "B2LBattery.cpp").read_text(encoding="utf-8")
+heat = talk[talk.index("const bool heat = "):talk.index("fHeat = heat;")]
+assert re.findall(r'strncmp\(who, "(\w+)"', heat) == ["thermalmonitord", "powerexperienced", "powerd"] and "(!heat && " in heat and "proc_selfppid() != 1" in heat
+assert int(re.search(r"#define B2L_SMC_GROUPS +(\d+)u", texts["b2l_smc.h"])[1]) >= 7
 print(f"the charge limit: as powerd asks, kept, let go; {len(BROKEN)} faults noticed: PASS")

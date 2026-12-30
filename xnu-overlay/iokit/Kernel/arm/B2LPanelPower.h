@@ -168,6 +168,39 @@ AppleCLCD::powerGiven(void)
 	return false;
 }
 
+/* Awake, and it says so itself; `whole': with everything the boot loader had set. */
+bool
+AppleCLCD::powerAnswers(bool whole)
+{
+	const struct b2l_pp_io io = B2L_PP_IO(this);
+	uint8_t mode = 0;
+
+	return panelPowerAsk(this, 0x0a, &mode, 1) == 1 && (mode & 0x10u) != 0 && (!whole || b2l_pp_missing(&fPower, &io) == 0);
+}
+
+/* Round 175: a panel that does not come back is brought back, whatever happened to it: its reset and the link first, and from the
+ * second time on its power taken away for good before that. True: awake, set up, with all it had. */
+bool
+AppleCLCD::powerRevived(const char *when)
+{
+	const struct b2l_pp_io io = B2L_PP_IO(this);
+	unsigned tries = 0;
+	bool good = false;
+
+	if (!fPower.known || !fPower.kept || fPowerPll == NULL) {
+		return false;
+	}
+	while (!good && tries < 3) {
+		fPower.why = NULL;
+		good = b2l_pp_revive(&fPower, &io, tries++ != 0);
+		good = panelSetUp() == B2L_PANEL_ON_PACKETS - 3 && good;
+		good = powerGiven() && powerAnswers(true) && good;
+	}
+	b2l_diag_record("B2L PANEL POWER: %s: the panel did not answer: %s after %u%s%s\n", when, good ? "BROUGHT BACK" : "STILL SILENT", tries,
+	    fPower.why != NULL ? ": " : "", fPower.why != NULL ? fPower.why : "");
+	return good;
+}
+
 /* What else a panel has, 16 bytes of each of the maker's registers: whether anything is lost that nobody gives back. Numbers
  * of registers are said, not what is in them. Read twice in a trial of a new kernel, `before' the first time. */
 void
@@ -245,39 +278,52 @@ AppleCLCD::powerTrial(bool first)
 			(void)panelOff();
 			IOSleep(120);
 		}
-		for (unsigned deep = fPowerDeep ? 2 : 1; end == NULL && deep-- > 0;) {
+		/* The least first: the link alone, the power, the power and the link's PLL. What was good before a step that is not stays good,
+		 * once the panel is back. */
+		static const char *const steps[] = { "the link down and up", "without its power", "and the link's PLL off too" };
+		uint8_t good_for = B2L_PP_NOT_TRIED;
+		for (unsigned step = 0; end == NULL && step < (fPowerDeep ? 3u : 2u); step++) {
 			if (__atomic_load_n(&fBlankWanted, __ATOMIC_ACQUIRE) != 1) {
-				now = false;            /* another time */
+				now = good_for != B2L_PP_NOT_TRIED;     /* else another time */
 				break;
 			}
 			fPower.why = NULL;
-			bool good = b2l_pp_cut(&fPower, &io, deep != 0);
-			if (good) {
+			bool good = step == 0 ? b2l_pp_link_trial(&fPower, &io) : b2l_pp_cut(&fPower, &io, step == 2);
+			if (good && step != 0) {
 				for (unsigned i = 0; i < B2L_PP_CUT_US / 50000 && __atomic_load_n(&fBlankWanted, __ATOMIC_ACQUIRE) == 1; i++) {
 					IOSleep(50);
 				}
 			}
 			if (fPower.cut) {
 				good = b2l_pp_back(&fPower, &io) && good;
-				good = panelSetUp() == B2L_PANEL_ON_PACKETS - 3 && good;
-				lost = b2l_pp_missing(&fPower, &io);
-				good = powerGiven() && good;
-				left = b2l_pp_missing(&fPower, &io);
-				uint8_t mode = 0;
-				good = panelPowerAsk(this, 0x0a, &mode, 1) == 1 && (mode & 0x10u) != 0 && left == 0 && good;     /* out of its sleep */
-				if (good && first) {
-					powerSurvey(false);
-				}
-				(void)panelOff();
-				IOSleep(120);
 			}
-			b2l_diag_record("B2L PANEL POWER: tried%s: %s; %u of its %u bytes were gone, %u are missing now%s%s\n", deep ? ", the link's PLL off too" : "",
-			    good ? "it comes back as it was" : "IT DOES NOT COME BACK AS IT WAS", lost, B2L_PP_KEPT, left, fPower.why != NULL ? ": " : "",
-			    fPower.why != NULL ? fPower.why : "");
-			if (good) {
-				fPower.answer = deep ? B2L_PP_DEEP : B2L_PP_PLAIN;
+			const char *const why = fPower.why;
+			good = panelSetUp() == B2L_PANEL_ON_PACKETS - 3 && good;
+			lost = b2l_pp_missing(&fPower, &io);
+			if (step != 0) {
+				good = powerGiven() && good;
+			}
+			left = b2l_pp_missing(&fPower, &io);
+			good = left == 0 && powerAnswers(false) && good;
+			if (good && first && step != 0) {
+				powerSurvey(false);
+			}
+			b2l_diag_record("B2L PANEL POWER: tried, %s: %s; %u of its %u bytes were gone, %u are missing now%s%s\n", steps[step],
+			    good ? "it comes back as it was" : "IT DOES NOT COME BACK AS IT WAS", lost, B2L_PP_KEPT, left, why != NULL ? ": " : "",
+			    why != NULL ? why : "");
+			if (!good && !powerAnswers(true) && !powerRevived("the trial")) {
+				good_for = B2L_PP_NOT_TRIED;            /* nothing more is asked of it */
+				end = "it does not come back as it was, nor when it is started anew";
+			}
+			(void)panelOff();
+			IOSleep(120);
+			if (!good) {
 				break;
 			}
+			good_for = step == 2 ? B2L_PP_DEEP : step == 1 ? B2L_PP_PLAIN : B2L_PP_NOT_TRIED;
+		}
+		if (now) {
+			fPower.answer = good_for;
 		}
 		if (now && fPower.answer == B2L_PP_NOT_TRIED) {
 			fPower.answer = B2L_PP_NEVER;

@@ -60,13 +60,14 @@ static void IOLockSleepDeadline(IOLock *l, void *, uint64_t until, int)
 	l->held = 1;
 }
 static void IOSleep(unsigned) { assert(false); }
-static int arg_calm = 1, arg_boost = 1, arg_car = 1;
-static bool PE_parse_boot_argn(const char *n, int *v, int) { *v = !strcmp(n, "b2l_cpu_calm") ? arg_calm : !strcmp(n, "b2l_cpu_car") ? arg_car : (assert(!strcmp(n, "b2l_cpu_boost")), arg_boost); return true; }
+static int arg_calm = 1, arg_boost = 1, arg_car = 1, arg_top = 0;       /* (the scenes from before round 175 without its clocks) */
+static bool PE_parse_boot_argn(const char *n, int *v, int) { *v = !strcmp(n, "b2l_cpu_calm") ? arg_calm : !strcmp(n, "b2l_cpu_car") ? arg_car : !strcmp(n, "b2l_cpu_top") ? arg_top : (assert(!strcmp(n, "b2l_cpu_boost")), arg_boost); return true; }
 static char said[600]; static bool line_seen;
-#define b2l_diag_record(...) ((void)snprintf(said, sizeof(said), __VA_ARGS__), line_seen = line_seen || strstr(said, " s, at the lowest with the display on 99%") != nullptr)
+#define b2l_diag_record(...) ((void)snprintf(said, sizeof(said), __VA_ARGS__), line_seen = line_seen || strstr(said, " s, at the lowest with the display on 99%, at the fastest 0 0%, weak 0") != nullptr)
 static uint64_t gB2LChainEndNS, gB2LDarkScreenNS, gB2LDarkDrewAt;
 static int dark; static int b2l_fb_display_is_off() { return dark; }
 static int saving; static int b2l_low_power() { return saving; }        /* round 171: Low Power Mode */
+static int weak; static int b2l_battery_weak() { return weak; } static int cell = 2500; static bool b2l_battery_temperature_centi(int *to) { *to = cell; return true; }     /* round 175 */
 static bool films; static bool b2l_camera_streams() { return films; }
 static void b2l_cores_want(bool) {}
 static uint32_t b2l_report_apart(uint32_t v) { return v; }
@@ -82,7 +83,7 @@ struct B2LMali {
 } m;
 TOUCH
 /* ---- the phone */
-static struct { uint64_t at; void (*look)(); } checks[12]; static unsigned check_count, checked;
+static struct { uint64_t at; void (*look)(); } checks[24]; static unsigned check_count, checked;
 static uint32_t khz[3] = { 1053000, 1222000, 1378000 };
 static unsigned changes;
 static double need[8];                          /* of each processor's time, at its cluster's boot rate */
@@ -147,7 +148,7 @@ int main()
 # The scenes: what happens when, and what the clocks are to be then. The thread's sleep is where the made-up phone's time passes, so a
 # scene is looked at from there.
 SCENES = r'''
-static void at(unsigned ms, void (*look)()) { checks[check_count++] = { b2l_when(ms), look }; }
+static void at(unsigned ms, void (*look)()) { assert(check_count < sizeof(checks) / sizeof(checks[0])); checks[check_count++] = { b2l_when(ms), look }; }
 static void scene(unsigned ms) { checked = 0; run(ms); assert(checked == check_count); check_count = 0; }
 static void scenes()
 {
@@ -258,6 +259,27 @@ static void scenes()
 	scene(5100);
 	arg_car = 1; dark = 0; gB2LChainEndNS = 0;
 
+	/* round 175: the fastest clocks, for a busy processor of the cluster's own, cool, and not for a finger alone */
+	fresh();
+	arg_top = 1; heat = 40;
+	at(2000, [] { assert(lowest()); next = { t + 1000000, 1 }; });
+	at(2200, [] { assert(khz[1] == 2002000 && khz[2] == 2080000); });          /* a finger alone: as fast as ever, no more */
+	at(5000, [] { assert(lowest()); need[4] = 0.95; });
+	at(5600, [] { assert(khz[1] == 2314000 && khz[0] == 1053000 && khz[2] == 1378000); need[1] = 0.95; });
+	at(6200, [] { assert(khz[1] == 2314000 && khz[0] == 1950000); cell = 3950; });
+	at(9000, [] { assert(khz[1] == 2002000 && khz[0] == 1586000); cell = 3850; });
+	at(12000, [] { assert(khz[1] == 2002000); cell = 3700; });                /* (cooler, not yet cool) */
+	at(15000, [] { assert(khz[1] == 2314000 && khz[0] == 1950000); heat = 77; });
+	at(18000, [] { assert(khz[1] == 2002000 && khz[0] == 1586000); heat = 60; });
+	at(21000, [] { assert(khz[1] == 2314000); weak = 1; });
+	at(21600, [] { assert(khz[1] == 1222000 && khz[0] == 1586000); weak = 2; });
+	at(22200, [] { assert(khz[1] == 1222000 && khz[0] == 1053000); need[6] = 0.95; });
+	at(23000, [] { assert(khz[2] == 1378000); weak = 0; });
+	at(23600, [] { assert(khz[2] == 2080000 && khz[1] == 2314000 && khz[0] == 1950000); saving = 1; });
+	at(24200, [] { assert(khz[2] == 1378000 && khz[1] == 1222000 && khz[0] == 1586000); saving = 0; });
+	scene(24300);
+	arg_top = 0; cell = 2500;
+
 	/* how long ago the last touch was, for the radio */
 	gB2LTouchedUntil = 0; assert(b2l_touched_ms_ago() == UINT32_MAX);
 	if (gB2LBoostLock == nullptr) { gB2LBoostLock = IOLockAlloc(); }
@@ -267,8 +289,11 @@ static void scenes()
 '''
 BROKEN = (
     (" && !b2l_camera_streams();", ";"),
-    ("i > 0 && !dark && b2l_low_power() ?", "false ?"),
-    ("i > 0 && !dark && b2l_low_power() ?", "!dark && b2l_low_power() ?"),
+    ("dark, b2l_low_power(), b2l_battery_weak());\n\t\t\t\t}", "dark, 0, b2l_battery_weak());\n\t\t\t\t}"),
+    ("dark, b2l_low_power(), b2l_battery_weak());\n\t\t\t\t}", "dark, b2l_low_power(), 0);\n\t\t\t\t}"),
+    ("b2l_acpm_raised(&its, i == 0,", "b2l_acpm_raised(&its, 0,"),
+    ("b2l_acpm_raised(&its, i == 0, one[i].boosted,", "b2l_acpm_raised(&its, i == 0, some[i].boosted || touched,"),
+    ("cool = b2l_acpm_cool(cool, blind ? -1 : hottest, cell);", "cool = 1;"),
     ("&& !(calm.on && coresOn)", ""),
     ("	__atomic_store_n(&gB2LCpusCalm, calm.on != 0, __ATOMIC_RELAXED);\n", "	(void)0;\n"),
     ("load.boosted && !forCar, some[i].boosted,", "load.boosted && !forCar, 1,"),

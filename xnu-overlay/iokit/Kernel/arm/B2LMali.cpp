@@ -84,13 +84,13 @@ extern "C" unsigned b2l_cpu_load_each(uint64_t *busy, uint64_t *idle, unsigned s
  */
 static const struct {
 	const char *name;
-	uint32_t domain, boot_khz, boost_khz, standby_khz;
+	uint32_t domain, boot_khz, boost_khz, standby_khz, top_khz;     /* top: round 175, b2l_acpm_raised */
 	uint32_t cpus;                  /* by XNU's numbers */
 	bool touch;                     /* up at a touch: the two that run what is on the screen */
 } b2l_cpu_clusters[] = {
-	{ "cl0", B2L_DVFS_CPUCL0, 1053000, 1586000, 442000, 0x0f, false },
-	{ "cl1", B2L_DVFS_CPUCL1, 1222000, 2002000, 377000, 0x30, true },
-	{ "cl2", B2L_DVFS_CPUCL2, 1378000, 2080000, 520000, 0xc0, true },
+	{ "cl0", B2L_DVFS_CPUCL0, 1053000, 1586000, 442000, 1950000, 0x0f, false },
+	{ "cl1", B2L_DVFS_CPUCL1, 1222000, 2002000, 377000, 2314000, 0x30, true },
+	{ "cl2", B2L_DVFS_CPUCL2, 1378000, 2080000, 520000, 0, 0xc0, true },
 };
 extern "C" int b2l_fb_display_is_off(void);
 extern "C" uint32_t b2l_report_apart(uint32_t seconds);         /* osfmk/arm64/b2l_persistent_log.c: rarer in a long dark */
@@ -124,6 +124,9 @@ static const uint32_t b2l_big_steps[] = { 2080000, 1820000, 1560000, 1378000 };
 #define B2L_GPU_SAVING_KHZ     572000
 extern "C" void b2l_low_power_set(int on);
 extern "C" int b2l_low_power(void);
+extern "C" int b2l_battery_weak(void);                  /* B2LBattery.cpp: 1 under 15 %, 2 about to give way */
+extern "C" bool b2l_battery_temperature_centi(int *centi);
+#define B2L_GPU_WEAK_KHZ       433000                  /* round 175: with a cell about to give way */
 static int gB2LLowPower;
 int
 b2l_low_power(void)
@@ -1782,9 +1785,11 @@ B2LMali::clusterBoost()
 	}
 	uint64_t busy[B2L_CPU_SLOTS] = {}, idle[B2L_CPU_SLOTS] = {};
 	uint64_t up[B2L_CPU_CLUSTERS] = {};     /* ns over the boot rate since the last line, and what it is a part of */
+	uint64_t top[B2L_CPU_CLUSTERS] = {};    /* and at the fastest (round 175) */
 	uint64_t low = 0;                       /* ns at the lowest with the display on */
-	int calmly = 1, carly = 1;
+	int calmly = 1, carly = 1, tops = 1, cool = 0;
 
+	PE_parse_boot_argn("b2l_cpu_top", &tops, sizeof(tops));
 	PE_parse_boot_argn("b2l_cpu_calm", &calmly, sizeof(calmly));
 	PE_parse_boot_argn("b2l_cpu_car", &carly, sizeof(carly));
 
@@ -1812,6 +1817,7 @@ B2LMali::clusterBoost()
 		const uint64_t pass = nowNS();
 		for (unsigned i = 0; i < B2L_CPU_CLUSTERS; i++) {
 			up[i] += rates[i] > b2l_cpu_clusters[i].boot_khz ? pass - passed : 0;
+			top[i] += rates[i] > b2l_cpu_clusters[i].boost_khz ? pass - passed : 0;
 		}
 		low += calm.on ? pass - passed : 0;
 		const uint64_t looked = passed;
@@ -1865,6 +1871,9 @@ B2LMali::clusterBoost()
 			if (!blind) {
 				bigStep = b2l_acpm_big_step(bigStep, temperatures[B2L_TMU_BIG], B2L_CPU_BIG_FIRST_C, B2L_CPU_BIG_PER_C, B2L_BIG_STEPS);
 			}
+			int cell = INT32_MIN;
+			(void)b2l_battery_temperature_centi(&cell);
+			cool = b2l_acpm_cool(cool, blind ? -1 : hottest, cell);
 			int hold = blind ? holding : b2l_acpm_thermal_hold(holding, hottest, B2L_CPU_ALL_HOT_C, B2L_CPU_ALL_COOL_C);
 			if (hold != holding) {
 				b2l_diag_record("B2L ACPM: hottest %d C, CPUs %s\n", hottest, hold ? "held at boot clocks" : "released");
@@ -1873,13 +1882,15 @@ B2LMali::clusterBoost()
 			if (++reads % B2L_CPU_REPORT_READS == 0 && passed - reported >= (b2l_report_apart(1) - 1) * 1000000000ull) {
 				b2l_diag_record("B2L ACPM: cpu big %d mid %d little %d g3d %d C load %u%% big %u kHz changes=%u holding=%d "
 				    "busiest %u %u %u%% mid %u little %u kHz touches=%u raised %llu %llu %llu%% of %llu s, at the lowest with the "
-				    "display on %llu%%\n",
+				    "display on %llu%%, at the fastest %llu %llu%%, weak %d\n",
 				    temperatures[B2L_TMU_BIG], temperatures[B2L_TMU_MID], temperatures[B2L_TMU_LITTLE],
 				    temperatures[B2L_TMU_G3D], percent, rates[B2L_CPU_CLUSTERS - 1], changes, holding,
 				    busiest[2], busiest[1], busiest[0], rates[1], rates[0], touches,
 				    up[2] * 100 / (passed - reported + 1), up[1] * 100 / (passed - reported + 1),
-				    up[0] * 100 / (passed - reported + 1), (passed - reported) / 1000000000ull, low * 100 / (passed - reported + 1));
+				    up[0] * 100 / (passed - reported + 1), (passed - reported) / 1000000000ull, low * 100 / (passed - reported + 1),
+				    top[1] * 100 / (passed - reported + 1), top[0] * 100 / (passed - reported + 1), b2l_battery_weak());
 				memset(up, 0, sizeof(up));
+				memset(top, 0, sizeof(top));
 				low = 0;
 				reported = passed;
 			}
@@ -1925,8 +1936,10 @@ B2LMali::clusterBoost()
 				    touched && b2l_cpu_clusters[i].touch, load.boosted && !forCar, some[i].boosted,
 				    forCar ? car[i].boosted : one[i].boosted);
 				if (level == B2L_ACPM_BOOST) {
-					want = i > 0 && !dark && b2l_low_power() ? b2l_cpu_clusters[i].boot_khz :
-					    i == B2L_CPU_CLUSTERS - 1 ? b2l_big_steps[bigStep] : b2l_cpu_clusters[i].boost_khz;
+					const struct b2l_acpm_clocks its = { b2l_cpu_clusters[i].boot_khz,
+					    i == B2L_CPU_CLUSTERS - 1 ? b2l_big_steps[bigStep] : b2l_cpu_clusters[i].boost_khz,
+					    tops != 0 ? b2l_cpu_clusters[i].top_khz : 0 };
+					want = b2l_acpm_raised(&its, i == 0, one[i].boosted, cool, forCar, dark, b2l_low_power(), b2l_battery_weak());
 				} else if (level == B2L_ACPM_LOWEST) {
 					want = b2l_cpu_clusters[i].standby_khz;
 				}
@@ -2066,8 +2079,12 @@ B2LMali::gpuClock(bool busy)
 	if (heatStep > 0 && heatStep < B2L_GPU_HEAT_LAST && b2lGpuHeat[heatStep] < most) {
 		most = b2lGpuHeat[heatStep];
 	}
-	if (most > B2L_GPU_SAVING_KHZ && b2l_low_power() && !b2l_fb_display_is_off()) {
+	const int weak = b2l_battery_weak();
+	if (most > B2L_GPU_SAVING_KHZ && (b2l_low_power() || weak == 1) && !b2l_fb_display_is_off()) {
 		most = B2L_GPU_SAVING_KHZ;
+	}
+	if (weak >= 2 && most > B2L_GPU_WEAK_KHZ) {
+		most = B2L_GPU_WEAK_KHZ;
 	}
 	uint32_t want = busy && heatStep < B2L_GPU_HEAT_LAST ? most : gpuBaseKHz;
 	if (want == gpuRateKHz || !b2l_ask_due(&clockAsk, nowNS())) {

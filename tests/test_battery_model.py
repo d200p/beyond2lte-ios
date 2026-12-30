@@ -93,6 +93,27 @@ int main(void){
  assert(b2l_chg_charge_mode_value(0x14)==0x15 && b2l_chg_charge_mode_value(0x10)==0x15 && b2l_chg_charge_mode_value(0xF4)==0xF5);
  /* Round 135: empty as the stock S10 has it, not at 5%. A reading of boot 135's afternoon first: 5%, 3636 mV, unplugged. */
  {
+  /* round 175: a weak cell. The readings are the phone's own; the resistance the gauge's, or 200 when it says nothing likely */
+  {
+    struct b2l_battery_weak_watch k={0};
+    struct b2l_battery_state c={.valid=true,.percent=17,.millivolts=3172,.milliamps=-2192,.milliohms=190};
+    assert(b2l_battery_under_load(&c)==3172-134);
+    assert(b2l_battery_weak_step(&k,&c)==2);                        /* 29/12, minutes before it went dark */
+    c.millivolts=3500; c.milliamps=-900; assert(b2l_battery_under_load(&c)==3120);
+    for(int i=0;i<20;i++) assert(b2l_battery_weak_step(&k,&c)==2);   /* better because it goes slower: not over */
+    c.millivolts=3660; c.milliamps=-300; assert(b2l_battery_under_load(&c)==3166 && b2l_battery_weak_step(&k,&c)==2);
+    c.external=true; c.millivolts=3900; c.milliamps=1200;
+    assert(b2l_battery_weak_step(&k,&c)==2 && b2l_battery_weak_step(&k,&c)==2 && b2l_battery_weak_step(&k,&c)==0);
+    c.external=false; c.millivolts=3750; c.milliamps=-100; c.percent=15; assert(b2l_battery_weak_step(&k,&c)==0);
+    c.percent=14; assert(b2l_battery_weak_step(&k,&c)==1);
+    c.percent=17; assert(b2l_battery_weak_step(&k,&c)==1);           /* a gauge that goes up and down */
+    c.percent=18; assert(b2l_battery_weak_step(&k,&c)==0);
+    c.percent=3; assert(b2l_battery_weak_step(&k,&c)==1); c.external=true; assert(b2l_battery_weak_step(&k,&c)==0);
+    c.external=false; c.percent=60; c.millivolts=3547; c.milliamps=-2337; assert(b2l_battery_weak_step(&k,&c)==0);  /* a hard load, a cell that bears it */
+    c.milliohms=0; assert(b2l_battery_under_load(&c)==3547-112); c.milliohms=5000; assert(b2l_battery_under_load(&c)==3547-112);
+    c.percent=26; c.millivolts=3402; c.milliamps=-1105; c.milliohms=190; assert(b2l_battery_weak_step(&k,&c)==2);   /* 13 degrees: at 26 % already */
+    c.valid=false; c.millivolts=4300; assert(b2l_battery_weak_step(&k,&c)==2);                                      /* no reading: as it was */
+  }
   struct b2l_battery_raw e={0}; struct b2l_battery_empty_watch w={0}; struct b2l_battery_state t;
   e.charger_ok=true; e.repsoc=0x0500; e.vcell=46541; t=run(e);
   assert(t.valid&&t.percent==5&&t.millivolts==3636&&!t.external&&!b2l_battery_is_empty(&w,&e,&t));

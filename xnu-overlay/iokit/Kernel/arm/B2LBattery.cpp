@@ -149,7 +149,7 @@ OSDefineMetaClassAndStructors(AppleAuthCPRelay, IOService);
 
 /*
  * Round 171: who tells the charger how far to go (b2l_smc.h). For powerd, and since round 174 for thermalmonitord, which leaves its
- * temperatures there: the chip of this name does much more in an iPhone, and whoever else looks for it finds, as before, that there is
+ * temperatures there (and powerexperienced its group, round 175): the chip of this name does much more in an iPhone, and whoever else looks for it finds, as before, that there is
  * none to be had. The limit does not outlive a restart: powerd brings it again.
  */
 static struct b2l_smc_groups gB2LSMCGroups;
@@ -163,7 +163,7 @@ OSDefineMetaClassAndStructors(AppleSMC, IOService);
 
 class AppleSMCClient : public IOUserClient {
 	OSDeclareDefaultStructors(AppleSMCClient);
-	bool fHeat;                     /* thermalmonitord's: the wide questions, and no others */
+	bool fHeat;                     /* thermalmonitord's and powerexperienced's: the wide questions, and no others */
 public:
 	bool initWithTask(task_t owner, void *security, UInt32 type) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -179,7 +179,8 @@ AppleSMCClient::initWithTask(task_t owner, void *security, UInt32 type)
 	char who[33] = "";
 
 	proc_selfname(who, sizeof(who));
-	const bool heat = strncmp(who, "thermalmonitord", sizeof("thermalmonitord")) == 0;
+	const bool heat = strncmp(who, "thermalmonitord", sizeof("thermalmonitord")) == 0 ||
+	    strncmp(who, "powerexperienced", sizeof("powerexperienced")) == 0;      /* round 175: a group of its own, b2l_smc.h */
 	if ((!heat && strncmp(who, "powerd", sizeof("powerd")) != 0) || proc_selfppid() != 1 || !IOUserClient::initWithTask(owner, security, type)) {
 		return false;
 	}
@@ -818,6 +819,7 @@ extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" void b2l_guard_start(void);                  /* B2LGuard.cpp */
 extern "C" void b2l_try_end(const char *path);
+extern "C" void b2l_try_refuse(const char *path);
 extern "C" bool b2l_try_done(const char *path);
 extern "C" bool b2l_try_known(const char *path);
 extern "C" uint32_t b2l_power_now(uint32_t *disk);      /* B2LSensors.cpp */
@@ -1118,7 +1120,11 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 		} else if (done) {
 			IOSleep(B2L_DARK_TRIAL_MS);
 		}
-		b2l_try_end(B2L_PANEL_MARK_PATH);
+		if (now == 0) {
+			b2l_try_refuse(B2L_PANEL_MARK_PATH);    /* it said no: this build does not ask again */
+		} else {
+			b2l_try_end(B2L_PANEL_MARK_PATH);
+		}
 	} else if (m == B2L_DARK_IDLE && b2l_try_begin(B2L_IDLE_MARK_PATH)) {
 		done = b2l_idle_trial();
 		if (done) {
@@ -1126,7 +1132,7 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 		}
 		b2l_try_end(B2L_IDLE_MARK_PATH);
 	} else {
-		b2l_diag_record("B2L REST: %s: left out: TWO TRIES NEVER ENDED (%s); another build tries again\n", darkOf[m].name, darkOf[m].mark);
+		b2l_diag_record("B2L REST: %s: left out: this build tried twice and never ended, or the answer was no (%s); another build tries again\n", darkOf[m].name, darkOf[m].mark);
 	}
 	if (!done) {
 		self->darkRefused |= 1u << m;
@@ -1177,6 +1183,15 @@ B2LBattery::darkStep(const struct b2l_battery_state *s)
 }
 
 /* The last plausible battery temperature, for B2LTorch's heat guard. */
+static struct b2l_battery_weak_watch gB2LWeakWatch;      /* the poll's */
+static int gB2LWeak;                                    /* round 175: b2l_battery_model.h */
+extern "C" void b2l_home_screen_weak(int level);        /* bsd/dev/b2l_home_screen.c: the notice */
+extern "C" int b2l_battery_weak(void);
+extern "C" int
+b2l_battery_weak(void)
+{
+	return __atomic_load_n(&gB2LWeak, __ATOMIC_RELAXED);
+}
 static volatile int gB2LBatteryTempCenti;
 static volatile bool gB2LBatteryTempValid;
 
@@ -1239,6 +1254,20 @@ B2LBattery::sample()
 		thermistor(&s);         /* round 136: the real temperature, in place of the gauge's stale register */
 	}
 	s.empty = b2l_battery_is_empty(&emptyWatch, &raw, &s);
+	{
+		const int before = gB2LWeakWatch.level, weak = b2l_battery_weak_step(&gB2LWeakWatch, &s);
+		static unsigned weakLines;
+
+		__atomic_store_n(&gB2LWeak, weak, __ATOMIC_RELAXED);
+		if (weak == 2 || before == 2) {
+			b2l_home_screen_weak(weak);
+		}
+		if (weak != before && weakLines++ < 60) {
+			b2l_diag_record("B2L BATTERY: %u%%, %u mV at %d mA: %d mV left at 2.9 A: the processors %s\n", s.percent, s.millivolts,
+			    s.milliamps, b2l_battery_under_load(&s), weak == 2 ? "at the boot chain's clocks, the cell is about to give way" :
+			    weak == 1 ? "slower, under 15 %" : "as fast as they may again");
+		}
+	}
 	if (s.empty != last.empty || !published) {
 		/* Round 135: said whenever it changes, and once at the start with the gauge's own empty voltage (read only). */
 		uint16_t vempty = 0;

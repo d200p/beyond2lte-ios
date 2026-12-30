@@ -13,8 +13,15 @@
  * return (b2l_pp_give). They stay in memory: no log has them, only how many there were. Two pieces of 0xb1 are not read (round 174):
  * the second needs 155 bytes in one answer, which the panel does not give (boot 187), and both are the same on every panel of this kind.
  *
- * It is tried before it counts: cut, 0.4 s, back, set up, everything read again and compared. One that does not come back equal is
- * left as it always was for the rest of the boot; one that fails later is given its power anew once, and then never cut again.
+ * It is tried before it counts, one step after the other (round 175): the link down and up again with the panel's power on; the power off,
+ * 0.4 s, and back; then with the link's PLL off as well. After each the panel is set up, everything is read again and compared. The first
+ * step that does not come back equal ends it, for this build and not only for this boot; one that fails later is given its power anew,
+ * and after the second time it is never cut again.
+ *
+ * Build 163 left the owner with a dark display in a phone that worked (boot 189): the link's way out took its two requests back in the
+ * wrong order, the way out's first, and with the way in's still standing the link went down again at once. The trial saw that the panel
+ * did not come back, and went, leaving it so. Whoever finds a panel that does not answer now brings it back (b2l_pp_revive), in the trial
+ * and in every wake: supplies, clock, link, reset, in the order of the stock kernel's own start of a panel.
  *
  * The supply chip hangs on two wires (GPM10-0 clock, GPM11-0 data) that nobody else uses; they are moved by hand here, and only
  * while a byte is said. Of its switches only the enable register is ever written, and only the three bits
@@ -288,7 +295,11 @@ b2l_pp_change(const struct b2l_pp_io *io, bool pll, uint32_t at, uint32_t mask, 
 static inline bool
 b2l_pp_link_down(struct b2l_panel_power *p, const struct b2l_pp_io *io, bool deep)
 {
-	p->clock = io->read(io->ctx, false, B2L_PP_LINK_CLOCK);
+	const uint32_t clock = io->read(io->ctx, false, B2L_PP_LINK_CLOCK);
+
+	if (p->clock == 0 || (clock & B2L_PP_CLOCK_FAST) != 0) {        /* never the one of a link that was left half way */
+		p->clock = clock;
+	}
 	b2l_pp_change(io, false, B2L_PP_LINK_CLOCK, B2L_PP_CLOCK_FAST, 0);
 	if (!b2l_pp_until(io, false, B2L_PP_LINK_STATE, B2L_PP_REST_CLOCK, B2L_PP_REST_CLOCK)) {
 		p->why = "the link's clock does not come to rest";
@@ -296,9 +307,10 @@ b2l_pp_link_down(struct b2l_panel_power *p, const struct b2l_pp_io *io, bool dee
 		return false;
 	}
 	b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_ENTER | B2L_PP_ESCAPE_LEAVE, B2L_PP_ESCAPE_ENTER);
-	if (!b2l_pp_until(io, false, B2L_PP_LINK_STATE, B2L_PP_LOW_ALL, B2L_PP_LOW_ALL)) {
+	const bool low = b2l_pp_until(io, false, B2L_PP_LINK_STATE, B2L_PP_LOW_ALL, B2L_PP_LOW_ALL);
+	b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_ENTER, 0);   /* it stays there until it is told to leave */
+	if (!low) {
 		p->why = "the link does not go to its lowest state";
-		b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_ENTER, 0);
 		io->write(io->ctx, false, B2L_PP_LINK_CLOCK, p->clock);
 		return false;
 	}
@@ -309,6 +321,22 @@ b2l_pp_link_down(struct b2l_panel_power *p, const struct b2l_pp_io *io, bool dee
 		b2l_pp_change(io, true, B2L_PP_PLL_CONTROL, B2L_PP_PLL_ON, 0);
 	}
 	return true;
+}
+
+/* Out of it again: asked down once more, then out, then the request to go down is taken back FIRST. The other way round it falls back. */
+static inline bool
+b2l_pp_link_leave(const struct b2l_pp_io *io)
+{
+	b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_ENTER | B2L_PP_ESCAPE_LEAVE, B2L_PP_ESCAPE_ENTER);
+	(void)b2l_pp_until(io, false, B2L_PP_LINK_STATE, B2L_PP_LOW_ALL, B2L_PP_LOW_ALL);
+	b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_LEAVE, B2L_PP_ESCAPE_LEAVE);
+	(void)b2l_pp_until(io, false, B2L_PP_LINK_STATE, B2L_PP_LOW_ALL, 0);
+	io->wait(io->ctx, 1000);                /* the wires' own time to wake */
+	b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_ENTER, 0);
+	b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_LEAVE, 0);
+	io->wait(io->ctx, 100);
+	/* and it is looked at after both are gone, not between them */
+	return (io->read(io->ctx, false, B2L_PP_LINK_STATE) & B2L_PP_LOW_ALL) == 0;
 }
 
 static inline bool
@@ -325,23 +353,25 @@ b2l_pp_link_up(struct b2l_panel_power *p, const struct b2l_pp_io *io)
 		io->write(io->ctx, false, B2L_PP_LINK_CLOCK, p->clock & ~B2L_PP_CLOCK_FAST);
 		p->deep = false;
 	}
-	b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_LEAVE, B2L_PP_ESCAPE_LEAVE);
-	if (!b2l_pp_until(io, false, B2L_PP_LINK_STATE, B2L_PP_LOW_ALL, 0)) {
+	/* (one that is awake already is left alone; and it can only be asked down, to be let out, with its clock wire at rest) */
+	if ((io->read(io->ctx, false, B2L_PP_LINK_STATE) & B2L_PP_LOW_ALL) != 0) {
+		b2l_pp_change(io, false, B2L_PP_LINK_CLOCK, B2L_PP_CLOCK_FAST, 0);
+		if (!b2l_pp_link_leave(io)) {
+			(void)b2l_pp_link_leave(io);
+		}
+	}
+	if ((io->read(io->ctx, false, B2L_PP_LINK_STATE) & B2L_PP_LOW_ALL) != 0) {
 		p->why = "the link does not leave its lowest state";
 		good = false;
 	}
-	io->wait(io->ctx, 1000);                /* the wires' own time to wake */
-	b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_LEAVE, 0);
-	b2l_pp_change(io, false, B2L_PP_LINK_ESCAPE, B2L_PP_ESCAPE_ENTER, 0);
 	io->write(io->ctx, false, B2L_PP_LINK_CLOCK, p->clock);
 	return good;
 }
 
 /* ---- the panel ---- */
 
-/* Its supplies and its reset up, its link awake. It is asleep then, as after its own sleep, with none of its setup. */
 static inline bool
-b2l_pp_back(struct b2l_panel_power *p, const struct b2l_pp_io *io)
+b2l_pp_supplies(struct b2l_panel_power *p, const struct b2l_pp_io *io)
 {
 	bool good = b2l_pp_turn(p, io, B2L_PP_ON_LDO4, true);
 
@@ -350,11 +380,66 @@ b2l_pp_back(struct b2l_panel_power *p, const struct b2l_pp_io *io)
 	if (!good) {
 		p->why = "a supply of the panel's did not take its order";
 	}
+	return good;
+}
+
+/* Its supplies up, its link awake, then its reset: it starts with the wires as it wants to find them. It is asleep then, as after its own
+ * sleep, with none of its setup. */
+static inline bool
+b2l_pp_back(struct b2l_panel_power *p, const struct b2l_pp_io *io)
+{
+	bool good = b2l_pp_supplies(p, io);
+
 	io->wait(io->ctx, 10000);
-	io->reset(io->ctx, true);
-	io->wait(io->ctx, 5000);
 	good = b2l_pp_link_up(p, io) && good;
-	io->wait(io->ctx, 5000);
+	io->reset(io->ctx, true);
+	io->wait(io->ctx, 10000);
+	p->cut = false;
+	return good;
+}
+
+/* The link down and up, the panel's power and reset as they are: what there is to it besides the power. */
+static inline bool
+b2l_pp_link_trial(struct b2l_panel_power *p, const struct b2l_pp_io *io)
+{
+	if (!b2l_pp_link_down(p, io, false)) {
+		return false;
+	}
+	io->wait(io->ctx, 20000);
+	return b2l_pp_link_up(p, io);
+}
+
+/*
+ * A panel that does not answer, from whatever was left of it: nothing is taken for granted but `clock', the link's as it was found.
+ * `through': its supplies go off first, for as long as they need to be empty. As after b2l_pp_back() it has none of its setup then.
+ */
+static inline bool
+b2l_pp_revive(struct b2l_panel_power *p, const struct b2l_pp_io *io, bool through)
+{
+	bool good = true;
+
+	if (!p->known || p->clock == 0) {
+		return false;
+	}
+	io->reset(io->ctx, false);
+	if (through) {
+		if ((io->read(io->ctx, false, B2L_PP_LINK_STATE) & B2L_PP_LOW_ALL) != B2L_PP_LOW_ALL) {
+			(void)b2l_pp_link_down(p, io, false);   /* nothing flows into a panel without power, if it can be had */
+		}
+		(void)b2l_pp_turn(p, io, B2L_PP_ON_BUCK, false);
+		(void)b2l_pp_turn(p, io, B2L_PP_ON_LDO1, false);
+		(void)b2l_pp_turn(p, io, B2L_PP_ON_LDO4, false);
+		io->wait(io->ctx, 200000);
+	}
+	good = b2l_pp_supplies(p, io);
+	io->wait(io->ctx, 10000);
+	p->deep = (io->read(io->ctx, true, B2L_PP_PLL_CONTROL) & B2L_PP_PLL_ON) == 0;
+	if (!p->deep) {                         /* else b2l_pp_link_up() starts it and gives the clock back */
+		io->write(io->ctx, false, B2L_PP_LINK_CLOCK, p->clock & ~B2L_PP_CLOCK_FAST);
+	}
+	good = b2l_pp_link_up(p, io) && good;
+	io->reset(io->ctx, true);
+	io->wait(io->ctx, 10000);
 	p->cut = false;
 	return good;
 }

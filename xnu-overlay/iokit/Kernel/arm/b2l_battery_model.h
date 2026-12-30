@@ -269,6 +269,57 @@ b2l_battery_decode(const struct b2l_battery_raw *r, struct b2l_battery_state *s)
 #define B2L_BATT_EMPTY_RECOVER_MV   3480u       /* stock fuelgauge,sw_v_empty_recover_voltage */
 #define B2L_BATT_EMPTY_READINGS     2u
 
+/*
+ * Round 175: is the cell weak? 1: under 15 %, without a charger. 2, at any charge and with one: it is about to give way. On 29/12/2026 the
+ * phone went dark with 16 to 18 % left: 2995 mV at 2.9 A. A worn cell (2250 mAh of 3300) with 0.2 to 0.3 ohm inside loses that much under
+ * a load, more when it is cold, and the gauge's percent says nothing of it. So each reading is taken to that load: the voltage without one is
+ * what is read and what the current of now loses inside; less 2.9 A through the same. Of 346 readings of a month without a charger 12 fall under 3100 mV that way
+ * (the gauge says 0.19 ohm), all with less than 30 % left. The processors go slower then (B2LMali.cpp), as a phone of Apple's with a worn battery does.
+ */
+#define B2L_WEAK_PERCENT        15
+#define B2L_WEAK_PERCENT_OVER   18
+#define B2L_WEAK_MILLIAMPS      2900
+#define B2L_WEAK_MILLIVOLTS     3100
+#define B2L_WEAK_MILLIVOLTS_OVER 3200
+#define B2L_WEAK_READINGS       3               /* good ones in a row before it is over: a minute */
+#define B2L_WEAK_MILLIOHMS      200             /* when the gauge's own is not to be believed */
+
+struct b2l_battery_weak_watch {
+    int level;
+    unsigned good;
+};
+
+/* What the cell would have left under that load. */
+static inline int
+b2l_battery_under_load(const struct b2l_battery_state *s)
+{
+    const int ohm = s->milliohms >= 80 && s->milliohms <= 600 ? (int)s->milliohms : B2L_WEAK_MILLIOHMS;
+    const int out = s->milliamps < 0 ? -s->milliamps : 0;
+    return (int)s->millivolts + (out - B2L_WEAK_MILLIAMPS) * ohm / 1000;
+}
+
+static inline int
+b2l_battery_weak_step(struct b2l_battery_weak_watch *w, const struct b2l_battery_state *s)
+{
+    if (!s->valid) {
+        return w->level;
+    }
+    const int left = b2l_battery_under_load(s);
+    const bool few = !s->external && s->percent < (w->level == 1 ? B2L_WEAK_PERCENT_OVER : B2L_WEAK_PERCENT);
+    if (left < B2L_WEAK_MILLIVOLTS) {
+        w->level = 2;
+        w->good = 0;
+    } else if (w->level == 2) {
+        w->good = left >= B2L_WEAK_MILLIVOLTS_OVER ? w->good + 1 : 0;
+        if (w->good >= B2L_WEAK_READINGS) {
+            w->level = few ? 1 : 0;
+        }
+    } else {
+        w->level = few ? 1 : 0;
+    }
+    return w->level;
+}
+
 struct b2l_battery_empty_watch {
     unsigned low_readings;             /* readings in a row with the cell under the empty voltage */
     bool held;                         /* the cell was empty by voltage and has not recovered */

@@ -308,6 +308,33 @@ b2l_acpm_level(int may, int calm, int touch, int all, int some, int one)
 	return calm ? B2L_ACPM_LOWEST : B2L_ACPM_BOOT;
 }
 
+/*
+ * Round 175: the clock of a cluster that is raised. The little and the middle one stopped at 1586 and 2002 MHz, their last clocks
+ * at a low voltage; Samsung's go to 1950 and 2314. Those take a sixth to a quarter more speed for half again the power or more, so they are given
+ * for a processor of the cluster's own that is busy (somebody waits for that one thread), while the chip and the cell are cool,
+ * and never for a finger alone, for a car's picture or with the display off. A weak cell (b2l_battery_weak: 1 under 15 %, 2 about
+ * to give way) and Low Power Mode hold the two larger kinds at the boot chain's clocks; for a car's picture only a cell about to give way does.
+ */
+struct b2l_acpm_clocks {
+	uint32_t boot, boost, top;              /* top 0: none over boost */
+};
+
+static inline uint32_t
+b2l_acpm_raised(const struct b2l_acpm_clocks *c, int little, int own_busy, int cool, int car, int dark, int saving, int weak)
+{
+	if (weak >= 2 || (!little && !car && !dark && (saving || weak == 1))) {
+		return c->boot;
+	}
+	return c->top != 0 && own_busy && cool && !car && !dark && !saving && weak == 0 ? c->top : c->boost;
+}
+
+/* Cool enough for those clocks: the hottest of the chip's sensors, and the cell (hundredths; INT32_MIN: not known, then the chip alone). */
+static inline int
+b2l_acpm_cool(int cool, int hottest, int32_t cell)
+{
+	return hottest >= 0 && hottest < (cool ? 76 : 69) && cell < (cool ? 3900 : 3800);
+}
+
 /* The load of the busiest of the CPUs in mask between two samples, in percent. */
 static inline uint32_t
 b2l_acpm_busiest(const uint64_t *busy0, const uint64_t *idle0, const uint64_t *busy1, const uint64_t *idle1,

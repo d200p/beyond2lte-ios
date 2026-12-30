@@ -157,6 +157,25 @@ int main(void) {
  assert(b2l_acpm_busiest(b0, i0, b1, i1, 8, 0x0f) == 30 && b2l_acpm_busiest(b0, i0, b1, i1, 8, 0x30) == 50);
  assert(b2l_acpm_busiest(b0, i0, b1, i1, 8, 0xc0) == 90 && b2l_acpm_busiest(b0, i0, b1, i1, 6, 0xc0) == 0);
  assert(b2l_acpm_busiest(b1, i1, b1, i1, 8, 0xff) == 0);
+ /* Round 175: which clock a raised cluster has, for all there is to look at. */
+ {
+  const struct b2l_acpm_clocks little = { 1053000, 1586000, 1950000 }, mid = { 1222000, 2002000, 2314000 }, big = { 1378000, 1820000, 0 };
+  unsigned tops = 0;
+  for (unsigned n = 0; n < 1u << 6; n++) for (int weak = 0; weak < 3; weak++) for (int k = 0; k < 3; k++) {
+   const struct b2l_acpm_clocks *c = k == 0 ? &little : k == 1 ? &mid : &big;
+   const int own = n & 1, cool = n >> 1 & 1, car = n >> 2 & 1, dark = n >> 3 & 1, saving = n >> 4 & 1;
+   const uint32_t is = b2l_acpm_raised(c, k == 0, own, cool, car, dark, saving, weak);
+   assert(is == c->boot || is == c->boost || (is == c->top && c->top));
+   if (weak == 2) assert(is == c->boot);                                        /* whatever else: the cell comes first */
+   else if (is == c->boot) assert(k > 0 && !car && !dark && (saving || weak));    /* the little ones and a car's picture go on */
+   if (is == c->top) { tops++; assert(k < 2 && own && cool && !car && !dark && !saving && !weak); }
+   if (!weak && !saving && !own) assert(is == c->boost);                         /* a finger alone: as before */
+  }
+  assert(tops == 4);
+  assert(b2l_acpm_cool(0, 68, 3799) && !b2l_acpm_cool(0, 69, 3000) && !b2l_acpm_cool(0, 50, 3800));
+  assert(b2l_acpm_cool(1, 75, 3899) && !b2l_acpm_cool(1, 76, 3000) && !b2l_acpm_cool(1, 50, 3900));
+  assert(!b2l_acpm_cool(1, -1, 3000) && b2l_acpm_cool(0, 40, INT32_MIN));        /* a sensor lost: no; the cell not known: the chip alone */
+ }
  assert(!b2l_acpm_thermal_hold(0, 79, 80, 70) && b2l_acpm_thermal_hold(0, 80, 80, 70));
  assert(b2l_acpm_thermal_hold(1, 71, 80, 70) && !b2l_acpm_thermal_hold(1, 70, 80, 70));
  assert(rate_of(&d, B2L_DVFS_G3D) == 156000);
@@ -218,4 +237,12 @@ with tempfile.TemporaryDirectory() as tmp:
                     *(f'-D{n}={v}' for n, v in MARKS.items()), '-I', str(ROOT / 'xnu-overlay/iokit/Kernel/arm'), str(src), '-o', str(exe)], check=True)
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0 and run.stdout.strip() == 'PASS', run.stdout + run.stderr[-1500:]
+# round 175: the fastest clocks are entries of the firmware's tables as it lists them (boots 180 to 189), and Samsung's own limits
+CLUSTERS = re.findall(r'\{ "cl(\d)", B2L_DVFS_CPUCL\d, (\d+), (\d+), (\d+), (\d+),', DRIVER)
+assert len(CLUSTERS) == 3
+TABLE = {'0': (442, 1053, 1586, 1950), '1': (377, 1222, 2002, 2314), '2': (520, 1378, 2080)}
+for n, boot, boost, standby, top in CLUSTERS:
+    assert all(int(v) == 0 or (int(v) % 1000 == 0 and int(v) // 1000 in TABLE[n]) for v in (boot, boost, standby, top)), n
+    assert int(standby) < int(boot) < int(boost) and (int(top) == 0 or int(top) > int(boost))
+assert dict((n, int(top)) for n, _, _, _, top in CLUSTERS) == {'0': 1950000, '1': 2314000, '2': 0}
 print('acpm tests passed')

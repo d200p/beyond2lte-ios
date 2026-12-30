@@ -966,14 +966,14 @@ def build_and_run(source, part, quiet=False):
 
 def main():
     part = sys.argv[1:2] or os.environ.get('B2L_UFS_PART', '').split()
-    # Round 174: "broken/1" to "broken/4", a quarter each of the drivers broken on purpose. One that hangs is given up after 300 s, and
-    # all of them after the fourth part went over the 15 minutes a test has there.
+    # Round 174: "broken/1" and on, a part each of the drivers broken on purpose. One that hangs is given up after 300 s, and
+    # all of them after the fourth part went over the 15 minutes a test has there; four parts still took 881 s (build 163), so there are eight.
     share = int(part[0].split('/')[1]) if part and part[0].startswith('broken/') else 0
     if not share:
         code = build_and_run(source_of(), part)
         assert code == 0, code
     if not part or share:
-        those = BROKEN[share - 1::4] if share else BROKEN
+        those = BROKEN[share - 1::8] if share else BROKEN
         for changed in those:
             began = time.monotonic()
             assert build_and_run(source_of(changed), ['1' if 'again' in changed[0] or 'refusal' in changed[0] else '4'], True) != 0, 'not noticed: ' + changed[0]

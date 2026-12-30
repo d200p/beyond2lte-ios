@@ -14,7 +14,8 @@
  * Round 174: thermalmonitord hands the chip its temperatures, in up to six groups of a key each, about every five seconds
  * (0x1000034c8..0x100003608): 168 bytes in and out, the same places, up to 120 of value. It was refused, and said so in iOS's log
  * each time, 4941 lines in six hours. An SMC keeps what is written to a key for whoever asks after it: so does this one, for groups
- * (names that begin with z) alone. Nobody asks here; the phone's own guards read its own sensors.
+ * (names that begin with z) alone. Nobody asks here; the phone's own guards read its own sensors. Round 175: powerexperienced leaves
+ * a group there too, "zEPE", in the same words and as often (its 0x100001fcc); it was refused a hundred times in seven minutes.
  *
  * Nothing but C's own types here: tests/test_smc.py.
  */

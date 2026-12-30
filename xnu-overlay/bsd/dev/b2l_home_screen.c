@@ -11,6 +11,9 @@
  * wanted, half a second after the display went off and then once a minute, and says its number, its width and by how much it
  * stands aside this time; a write brings the picture. The wait sleeps for a whole minute, or for as long as the display is on:
  * it costs nothing. b2l_always_on=0 in the boot arguments: nothing is ever asked for.
+ *
+ * kern.b2l_weak_cell: a read waits until the user is to be told that the processors are slowed because the cell is about to
+ * give way (iokit/Kernel/arm/b2l_weak_notice.h; userspace/b2l-weak-cell.h shows it).
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -28,6 +31,7 @@
 #include <sys/systm.h>
 #include <arm64/b2l_diag.h>
 #include "../../iokit/Kernel/arm/b2l_always_on.h"
+#include "../../iokit/Kernel/arm/b2l_weak_notice.h"
 
 extern void b2l_touch_side_key(void);           /* iokit/Kernel/arm/B2LInput.cpp */
 extern void b2l_low_power_set(int on);          /* iokit/Kernel/arm/B2LMali.cpp */
@@ -35,10 +39,12 @@ extern int b2l_low_power(void);
 extern bool b2l_fb_always_on(const uint8_t *grey, uint32_t rows, uint32_t top);         /* B2LFramebuffer.cpp */
 extern uint32_t b2l_fb_panel_rows(void);
 void b2l_home_screen_display(int off);          /* from there, at every change */
+void b2l_home_screen_weak(int level);           /* B2LBattery.cpp, at every reading */
 
 static LCK_GRP_DECLARE(home_group, "b2l_home_screen");
 static LCK_MTX_DECLARE(home_lock, &home_group);
 static struct b2l_always_on home;
+static struct b2l_weak_notice weak;
 static uint32_t home_answered, home_refused;    /* pictures brought; "not now" */
 
 static bool
@@ -119,8 +125,49 @@ b2l_home_screen_display(int off)
 	lck_mtx_lock(&home_lock);
 	b2l_aon_screen(&home, off != 0, now_us());
 	wakeup(&home);
+	if (weak.holds) {
+		wakeup(&weak);
+	}
 	lck_mtx_unlock(&home_lock);
 }
+
+void
+b2l_home_screen_weak(int level)
+{
+	lck_mtx_lock(&home_lock);
+	b2l_weak_notice_level(&weak, level);
+	if (weak.holds && !weak.told) {
+		wakeup(&weak);          /* (at every reading: the half hour may be over) */
+	}
+	lck_mtx_unlock(&home_lock);
+}
+
+static int
+sysctl_weak_cell SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int level = 2;
+	int error = 0;
+
+	if (!from_springboard()) {
+		return EPERM;
+	}
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (req->oldptr == USER_ADDR_NULL || req->oldlen < sizeof(level)) {
+		return EINVAL;          /* (a question for the size alone does not wait) */
+	}
+	lck_mtx_lock(&home_lock);
+	while (error == 0 && !b2l_weak_notice_due(&weak, home.dark, now_us())) {
+		error = msleep(&weak, &home_lock, PZERO | PCATCH, "b2l_weak", NULL);
+	}
+	lck_mtx_unlock(&home_lock);
+	return error != 0 ? error : SYSCTL_OUT(req, &level, sizeof(level));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, b2l_weak_cell, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_weak_cell, "I",
+    "the cell is about to give way: the user is to be told");
 
 /* The next question, waited for. 0, or why the wait ended (never EAGAIN: sysctl would come again by itself). */
 static int

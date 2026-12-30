@@ -43,6 +43,11 @@ int main(void)
 	assert(b2l_try_begin("/mark") && file[0] == 'T' && !b2l_try_begin("/mark") && !b2l_try_known("/mark"));  /* twice, and it stops */
 	b2l_try_end("/mark");
 	assert(b2l_try_done("/mark") && b2l_try_known("/mark"));
+	/* round 175: a try whose answer was no is not begun again by this kernel, nor taken for one that went well by any */
+	b2l_try_refuse("/mark");
+	assert(file[0] == 'N' && !b2l_try_done("/mark") && !b2l_try_known("/mark") && !b2l_try_begin("/mark") && file[0] == 'N');
+	version = "build AA"; assert(b2l_try_begin("/mark") && file[0] == 'S'); version = "build A";
+	b2l_try_end("/mark");
 	/* another build: known, not done, and its own two tries are ahead of it */
 	version = "build B";
 	assert(!b2l_try_done("/mark") && b2l_try_known("/mark"));
@@ -66,4 +71,7 @@ with tempfile.TemporaryDirectory() as d:
 battery = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LBattery.cpp").read_text(encoding="utf-8")
 assert battery.count("b2l_try_known(darkOf[i].mark)") == 1 and "i == B2L_DARK_DISK && b2l_try_known(" in battery
 assert "m == B2L_DARK_DISK && b2l_try_begin(B2L_DISK_MARK_PATH)" in battery
+panel = battery[battery.index("m == B2L_DARK_PANEL && b2l_try_begin("):]
+panel = panel[:panel.index("} else if (m == ")]
+assert panel.index("if (now == 0) {") < panel.index("b2l_try_refuse(B2L_PANEL_MARK_PATH);") < panel.index("b2l_try_end(B2L_PANEL_MARK_PATH);")
 print("the disk's rest after a new build: tried with this build's own mark PASS")

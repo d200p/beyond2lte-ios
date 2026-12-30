@@ -50,10 +50,14 @@ python3 tests/test_ufs_queue.py 1 #290
 python3 tests/test_ufs_queue.py 2 #290
 python3 tests/test_ufs_queue.py 3 #290
 python3 tests/test_ufs_queue.py 4 #40
-python3 tests/test_ufs_queue.py broken/1 #200
-python3 tests/test_ufs_queue.py broken/2 #200
-python3 tests/test_ufs_queue.py broken/3 #200
-python3 tests/test_ufs_queue.py broken/4 #200
+python3 tests/test_ufs_queue.py broken/1 #110
+python3 tests/test_ufs_queue.py broken/2 #110
+python3 tests/test_ufs_queue.py broken/3 #110
+python3 tests/test_ufs_queue.py broken/4 #110
+python3 tests/test_ufs_queue.py broken/5 #110
+python3 tests/test_ufs_queue.py broken/6 #110
+python3 tests/test_ufs_queue.py broken/7 #110
+python3 tests/test_ufs_queue.py broken/8 #110
 python3 tests/test_camera_driver.py 1/3 #330
 python3 tests/test_camera_driver.py 2/3 #330
 python3 tests/test_camera_driver.py 3/3 #330
@@ -255,6 +259,7 @@ python3 tests/test_wake_pins.py
 python3 tests/test_idle_chips.py
 python3 tests/test_colours.py
 python3 tests/test_low_power.py
+python3 tests/test_weak_notice.py
 python3 tests/test_smc.py
 python3 tests/test_light_colour.py
 python3 tests/test_wifi_open.py

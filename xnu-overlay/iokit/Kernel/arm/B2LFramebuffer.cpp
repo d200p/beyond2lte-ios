@@ -294,6 +294,8 @@ public:
 	void powerCut(void);
 	void powerFailed(const char *when);
 	bool powerGiven(void);
+	bool powerAnswers(bool whole);
+	bool powerRevived(const char *when);
 	void powerSurvey(bool before);
 	int powerTrial(bool first);
 	/* Round 115: the brightness slider (B2LBacklight.h). fPanelLock: one user of
@@ -1526,30 +1528,25 @@ AppleCLCD::panelSetUp(void)
 	return sent;            /* 22 */
 }
 
-/* Round 171: a panel whose power was cut gets it back first, and what the boot loader had set after its setup. One that does not
- * read as it should is cut and given its power once more: a panel in no state one knows is worse than a wake that takes longer. */
+/* Round 171: a panel whose power was cut gets it back first, and what the boot loader had set after its setup. Round 175: one that does
+ * not take its setup, or does not read as it should, is started anew, whether its power was cut or not: a wake that takes longer is
+ * better than a display that stays dark (boot 189). */
 unsigned
 AppleCLCD::panelOn(void)
 {
-	unsigned sent = 0;
+	const struct b2l_pp_io io = B2L_PP_IO(this);
+	const bool cut = fPower.cut;
 
-	for (unsigned attempt = 0; attempt < 2; attempt++) {
-		const struct b2l_pp_io io = B2L_PP_IO(this);
-		const bool cut = fPower.cut;
-
-		fPower.why = NULL;
-		const bool back = !cut || b2l_pp_back(&fPower, &io);
-		sent = panelSetUp();
-		if (!cut || (powerGiven() && back)) {
-			break;
-		}
-		powerFailed("on");
-		if (attempt == 0) {
-			(void)b2l_pp_cut(&fPower, &io, false);
-			IOSleep(100);
-		}
+	fPower.why = NULL;
+	const bool back = !cut || b2l_pp_back(&fPower, &io);
+	const unsigned sent = panelSetUp();
+	if (sent == B2L_PANEL_ON_PACKETS - 3 && (!cut || (powerGiven() && back))) {
+		return sent;            /* 22; its light is panelLit() */
 	}
-	return sent;            /* 22; its light is panelLit() */
+	if (cut) {
+		powerFailed("on");
+	}
+	return powerRevived("a wake") ? B2L_PANEL_ON_PACKETS - 3 : sent;
 }
 
 unsigned

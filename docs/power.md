@@ -416,3 +416,38 @@ None of it has been on the phone: build 160 will say what each is worth.
 - **The video block** at 267 MHz for 134: the same voltage (0.58 V), half the time. `b2l_mfc_khz=0`: as before.
 - **CarPlay with the phone's display off** (boot 187: 2651 mW, 550 of them the two faster clusters, raised 97 % of the time for 8 % of work): a cluster
   goes up for a busy processor of its own alone, and is back after 0.3 s. `b2l_cpu_car=0`: as before.
+
+## Round 175: a display that did not come back, faster processors, and a weak cell
+
+**The display's own supplies.** Build 163 was the first to switch them off in the dark (round 174), and in boot 189 the display stayed black after half an
+hour in a pocket: the phone lived, sounds and all. What was wrong, each found in the log and in Samsung's driver, `dsim_reg.c`:
+
+- The link's two requests, to enter its sleep and to leave it, were given in the wrong order on the way back: the one to enter has to be taken away first.
+- The panel's reset was raised while the link was still asleep, so the panel saw its lines move.
+- A panel that did not answer was asked again the same way, for ever. From the second try on there is a whole new start now: supplies off, a wait, on, reset, and
+  the panel's words from the first ("BROUGHT BACK" in the log, or "STILL SILENT").
+- A trial that failed was marked as done, and the next night did it again. There are three marks now (`b2l_try.h`): not tried, well, refused. A refused one is
+  never repeated by itself.
+
+The trial goes in three steps, the least first, and after each the panel is set up, asked and compared: the link down and up with the supplies on; the supplies
+off for 0.4 s; the same with the link's own PLL off. What was good before a step that is not stays good. `b2l_panel_rest=0`: never.
+
+**The processors.** The little and the middle cluster stopped at 1586 and 2002 MHz, their last clocks at a low voltage. Samsung's own limits are 1950 and 2314
+(`/cpufreq` in its device tree), and the firmware brings the voltage with the clock (1.06 and 1.03 V for 0.89). They are given
+(`b2l_acpm_raised`) to a cluster with a processor of its own that is busy, with the chip under 69 degrees and the cell under 38, taken back at 76 and 39;
+never for a finger alone, for a car's picture, in the dark or in Low Power Mode. `b2l_cpu_top=0`: as before. The large cluster stays at 2080: over that Samsung
+switches cores off and watches the current with a circuit of its own (`exynos-ocp`), which this kernel does not drive.
+
+**A weak cell** (`b2l_battery_weak_step`). On 29 December 2026 the phone went dark with 16 to 18 percent left: 2995 mV at 2.9 A. The cell holds 2250 mAh of 3300 and
+loses 0.19 ohm times the current inside, more in the cold. So each reading of the gauge is taken to a load of 2.9 A:
+
+| | processors | GPU |
+|---|---|---|
+| under 15 percent, no charger | the two larger clusters at 1222 and 1378 MHz | 572 MHz at most |
+| less than 3100 mV left at 2.9 A, at any charge | all three at the boot chain's clocks | 433 MHz at most |
+
+The second ends after three good readings (3200 mV, a minute), and is told on the display (`b2l_weak_notice.h`, `userspace/b2l-weak-cell.h`): once each
+time, with the display on, half an hour apart at least, as one of SpringBoard's own notices. Of 346 readings of a month without a charger it would have been 12, all under 30
+percent. `b2l_weak_notice=0`: no notice.
+
+None of it has been on the phone: build 164 will say.
