@@ -138,7 +138,10 @@ patch = (ROOT / "patches/0101-b2l-sensors-and-reports.patch").read_text()
 assert "'IOClass'=B2LSensors;'IOProviderClass'=IOResources" in patch and patch.count("optional iokitcpp b2l\n") >= 3
 assert driver.index("smc->registerService()") < driver.index("kernel_thread_start(")
 assert "args->scalarOutput[0] = 1;" in driver and "heatMode == 2 ? 0 : level" in driver
-assert "(v >> 32) != 0 ?" in heat and len(re.findall(r"^\t\{ \"", heat, flags=re.M)) == 8 and "3 + i, chipKnown" in driver
+assert "(v >> 32) != 0 ?" in heat and len(re.findall(r"^\t\{ \"", heat, flags=re.M)) == 9 and "3 + i, chipKnown" in driver
+# the last of the names is the one without a reading: nothing can give it one
+names = re.findall(r'^\t\{ "([^"]+)"', heat, flags=re.M)
+assert names[8] == "Tarc" and "#define B2L_HID_HEATS_READ 8 " in heat and "which < B2L_HID_HEATS_READ ?" in heat and "sensor->fValue = 0;" in heat
 # the order of the chip's sensors is the ACPM's, of the thermistors the battery's driver's
 assert "enum { B2L_TMU_BIG, B2L_TMU_MID, B2L_TMU_LITTLE, B2L_TMU_G3D, B2L_TMU_ISP, B2L_TMU_COUNT };" in (HERE / "b2l_acpm.h").read_text()
 assert "{ B2L_THERM_BATTERY, B2L_THERM_CHARGER, B2L_THERM_USB }" in battery

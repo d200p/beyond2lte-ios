@@ -27,6 +27,9 @@ is made again when it is needed.)
 - The Secure Enclave: ctkd, coreauthd, akd's keys, "volume does not support data protection" from SQLite.
 - An NFC chip with a secure element: nfcd, passd. A telephone line: CommCenter. The Neural Engine: mediaanalysisd, MarketplaceKit in cameracaptured.
 - Two of the iPhone's thermal sensors, `Tarc` and the storage's: thermalmonitord, 9,876 lines. A made-up value could have iOS slow the phone down.
+  Round 177: half of them. iOS's list of sensors (`/System/Library/ThermalMonitor`) says of `Tarc` what to take when it has no reading, and takes
+  it silently from a service that is there and gives none: such a service is there now (`B2LHIDHeat.h`; `b2l_hid_tarc=0`). For the storage's it
+  has no such word, and this flash tells no temperature: that line stays, one every five seconds.
 - Apple's own graphics driver (`setGPURole`), the motion coprocessor, the filters Apple's Bluetooth chips have in their firmware.
 - Samples of the lens's place with each picture: cameracaptured, `FigMotionProcessingUtilities.c`. The list is given empty, which is the truth.
 

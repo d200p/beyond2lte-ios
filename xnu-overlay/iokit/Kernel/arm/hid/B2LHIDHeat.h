@@ -6,13 +6,21 @@
  * temperature (IOHIDServiceClientCopyEvent); nothing is sent unasked, so a sensor nobody reads costs nothing. The names are
  * those an iPhone's own sensors have, so that a program that knows them finds them, and the number of the place is, as there,
  * four letters. Only what is measured is here: the battery's, the charger's and the socket's thermistors and the chip's five.
+ *
+ * Round 177: and one that never has a reading. thermalmonitord goes through the sensors of the iPhone this phone says it is every
+ * five seconds, and wrote an error for each one that it did not find: "Tarc" and the storage's, 1308 lines an hour. Tarc is a chip that
+ * rests on an iPhone too: iOS's own list says what to take when it has nothing to tell, and takes it without a word when the
+ * service is there and gives no event. That is what this one does, always: there is no such chip here, and no number is made up.
+ * The storage's stays unanswered: iOS would write the same line for a service without a reading, and this flash (UFS 2.1) has no
+ * thermometer that it tells of. Boot-arg b2l_hid_tarc=0: not this one either.
  */
 #include "../b2l_heat.h"
 
 extern "C" void b2l_hid_heat_publish(void);
 extern "C" void b2l_hid_heat(unsigned which, bool known, int centi);
 
-#define B2L_HID_HEATS 8
+#define B2L_HID_HEATS 9
+#define B2L_HID_HEATS_READ 8    /* those that B2LSensors.cpp gives readings of */
 /* in the order of B2LSensors.cpp's */
 static const struct {
 	const char *name;
@@ -26,6 +34,7 @@ static const struct {
 	{ "eACC MTR Temp Sensor0", B2L_SMC_LETTERS('T', 'e', '0', '5') },
 	{ "GPU MTR Temp Sensor1", B2L_SMC_LETTERS('T', 'g', '0', '5') },
 	{ "ISP MTR Temp Sensor5", B2L_SMC_LETTERS('T', 's', '0', '5') },
+	{ "Tarc", B2L_SMC_LETTERS('T', 'a', 'r', 'c') },
 };
 
 class B2LHIDHeat : public IOHIDEventService {
@@ -69,7 +78,7 @@ B2LHIDHeat::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOpti
 extern "C" void
 b2l_hid_heat(unsigned which, bool known, int centi)
 {
-	B2LHIDHeat *const sensor = which < B2L_HID_HEATS ? __atomic_load_n(&gB2LHeats[which], __ATOMIC_ACQUIRE) : NULL;
+	B2LHIDHeat *const sensor = which < B2L_HID_HEATS_READ ? __atomic_load_n(&gB2LHeats[which], __ATOMIC_ACQUIRE) : NULL;
 
 	if (sensor != NULL) {
 		__atomic_store_n(&sensor->fValue, known ? 1ull << 32 | (uint32_t)b2l_heat_fixed(centi) : 0, __ATOMIC_RELEASE);
@@ -80,8 +89,10 @@ extern "C" void
 b2l_hid_heat_publish(void)
 {
 	IOService *const provider = IOService::getResourceService();
+	int tarc = 1;
 
-	for (unsigned i = 0; i < B2L_HID_HEATS && provider != NULL; i++) {
+	(void)PE_parse_boot_argn("b2l_hid_tarc", &tarc, sizeof(tarc));
+	for (unsigned i = 0; i < (tarc ? B2L_HID_HEATS : B2L_HID_HEATS_READ) && provider != NULL; i++) {
 		B2LHIDHeat *sensor = OSTypeAlloc(B2LHIDHeat);
 		if (sensor == NULL) {
 			continue;
