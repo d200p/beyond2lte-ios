@@ -163,6 +163,7 @@ struct isp {
 	float           bias_had;       /* the bias in what was asked for last */
 	double          asked_total;    /* that exposure, all of its gains with it */
 	double          held;           /* held back so much for what is bright in the picture, at no bias */
+	double          lacks;          /* the last picture should have been so many times as bright (0: not known) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s or isp_own_tuning()'s, or none */
 	float           module[2];      /* red and blue over green that this very module gives for its maker's lamp (0: not known): for isp_own_tuning() */
 	bool            white;          /* the white balance has been set by a frame (until then: the first one's whole) */

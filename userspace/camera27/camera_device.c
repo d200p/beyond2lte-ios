@@ -68,6 +68,7 @@
 #include "camera_exif.h"        /* what the photographs' files say of how they were taken */
 #include "camera_isp.h"
 #include "camera_lenses.h"
+#include "camera_moon.h"
 #include "camera_say.h"
 #include "scion_bootline.h"
 #ifdef HAKIOS_CAMERA_N104
@@ -2132,10 +2133,11 @@ worker(void *context)
 	unsigned light_frames = 0;
 	struct af af = { 0 };
 	struct bracket bracket = { 0 };
+	struct night night = { 0 };                     /* whether iOS is told that a photograph of longer frames is to be had */
 	int64_t af_command = -1;                        /* the CommandID of the focus being looked for, or found last */
 	float window[4];
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
-	bool pacing = camera_pace_on();
+	bool pacing = camera_pace_on(), moon_wanted = hakios_camera_night() != 0;
 	struct pace pace = { .every = 1 };
 	/* where a frame's time goes, microseconds summed since the last "frame N" line: read() (this thread's CPU time in it: the
 	 * copy out of the kernel's ring, not the wait for the frame), the statistics (exposure, white balance, focus, metadata;
@@ -2439,6 +2441,22 @@ worker(void *context)
 		const bool every = wanted && s->graph_running && !holds && whole_now(s, f, whole_failed);
 		const bool waits = !every && bracket_goes(&bracket, &s->past, device, &isp, f, &st, s->graph_running && wanted && s->past.frames > 0);
 
+		/* (round 177: with every pixel alone, and not in a film) */
+		if (moon_wanted && photographs && f->gain_unity != 0) {
+			const double gain = (double)f->gain / f->gain_unity * isp.digital, light = f->exposure_lines * (double)f->line_ns / 1e6 * gain;
+			const bool changed = night_frame(&night, whole_now(s, f, whole_failed) ? gain : 0);
+			struct night_plan least = { 0 }, most = { 0 };
+
+			if (changed || (night.says != 0 && s->frames % 30 == 0)) {
+				if (night.says != 0 && (!night_plan(&least, f->sensor, false, light, isp.lacks, (double)f->gain_max / f->gain_unity) ||
+				    !night_plan(&most, f->sensor, true, light, isp.lacks, (double)f->gain_max / f->gain_unity))) {
+					night = (struct night){ 0 };
+				}
+				/* (in tenths of a second, by which it is not another time with every flicker) */
+				hakios_camera_night_says(night.says, (int)(least.takes_ms / 100 + 0.5) / 10.0, (int)(most.takes_ms / 100 + 0.5) / 10.0);
+			}
+		}
+
 		w->isp = isp;
 		w->f = f;
 		w->metadata = metadata;
@@ -2454,11 +2472,25 @@ worker(void *context)
 		if (every) {
 			const uint64_t from = camera_now_us();
 			struct photo *p = calloc(1, sizeof(*p));
+			struct night_plan plan;
+			const int moon = night.says != 0 ? hakios_camera_night_asked() : 0;
+			const double unity = f->gain_unity != 0 ? f->gain_unity : 1;
+			bool dark = scion_boot_arg_number("cam_hdr", 1) != 0;
 
 			photos_wait(&s->photos, WHOLE_WAITING);
-			if (p != NULL && whole_take(device, f, raw, scion_boot_arg_number("cam_hdr", 1) != 0 && isp_dark(&isp, f, &st, &c) ? &c : NULL,
-			    frames_for(f), &p->whole)) {
+			if (p != NULL) {
+				p->night = moon != 0 && night_plan(&plan, f->sensor, moon == 2, f->exposure_lines * (double)f->line_ns / 1e6 * f->gain / unity * isp.digital,
+				    isp.lacks, f->gain_max / unity);
+			}
+			if (p != NULL && p->night) {
+				c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = (uint32_t)(plan.dark_ms * 1e6 / (f->line_ns != 0 ? f->line_ns : 1)),
+				    .b = (uint32_t)(plan.dark_gain * unity) };
+			} else {
+				dark = dark && isp_dark(&isp, f, &st, &c);
+			}
+			if (p != NULL && whole_take(device, f, raw, dark ? &c : NULL, frames_for(f), p->night ? &plan : NULL, &p->whole)) {
 				const struct hakios_camera_frame *first = (const void *)p->whole.frame[0];
+				struct isp_stats seen = st;
 
 				say("every pixel: %u frames of %ux%u%s (%u said to be it were not) in %.0f ms; the viewfinder's levels are %.2f times theirs, %.0f%% apart",
 				    p->whole.frames, first->width, first->height, p->whole.dark != NULL ? " and a darker one" : "", p->whole.early,
@@ -2467,9 +2499,22 @@ worker(void *context)
 				p->isp = isp;
 				p->isp.cct = isp_cct(&isp);
 				p->isp.tuning = NULL;           /* (this thread's, which another sensor's takes the place of) */
+				if (p->night) {
+					const double left = plan.light * plan.digital * 1e6 * unity / whole_light(first);
+
+					say("the night: %u frames of %.0f ms at %.1fx, %.1f times over, where the viewfinder has %.0f ms at %.1fx, %.1f times over (%.1f times too dark); "
+					    "%.2f s in all, %.2f s told", p->whole.frames, first->exposure_lines * (double)first->line_ns / 1e6, first->gain / unity, left,
+					    f->exposure_lines * (double)f->line_ns / 1e6, f->gain / unity, isp.digital, isp.lacks,
+					    (double)(camera_now_us() - from) / 1e6, plan.takes_ms / 1000);
+					p->isp.digital = left < 1 ? 1 : left > 4 ? 4 : (float)left;
+					seen.mean[1] = st.mean[1] * whole_light(first) / whole_light(f);
+				}
+
+				CFDictionaryRef says = frame_metadata(&p->isp, first, &seen, s, &af, af_command);
+
 				p->isp.digital *= p->whole.level > 1 ? p->whole.level : 1;
 				p->isp.zoom = still_zoom(isp.zoom, s->zoom);
-				p->metadata = frame_metadata(&isp, first, &st, s, &af, af_command);
+				p->metadata = says;
 				p->asked_us = from;
 				photos_give(&s->photos, p);     /* (first: there is no moment in which nothing says that one is due) */
 				pthread_mutex_lock(&s->lock);
@@ -2523,6 +2568,7 @@ worker(void *context)
 	}
 	stage_end(&stage);
 	photos_end(&s->photos);
+	hakios_camera_night_says(0, 0, 0);
 	isp_rest();
 	if (isp.tuning != NULL) {
 		free(isp.tuning->file);

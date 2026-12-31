@@ -75,6 +75,7 @@
 #include <unistd.h>
 #include "b2l_vtenc_car.h"
 #include "camera_lenses.h"
+#include "camera_moon.h"
 #include "camera_oslog.h"
 #include "camera_trace.h"
 #include "hakios.camera.h"
@@ -353,6 +354,17 @@ static struct replacement {
 	{ "BWNodeOutput", "emitSampleBuffer:", true, 3, 'v', (IMP)emit_sample_buffer, &original_emit_sample_buffer, false },
 	{ "FigM2MController", "maxUpscale", false, 2, '{', (IMP)max_upscale, &original_max_upscale, false },
 	{ "FigM2MController", "maxDownscale", false, 2, '{', (IMP)max_downscale, &original_max_downscale, false },
+	/* round 177: photographs at night (camera_moon.c) */
+	{ "FigCaptureStillImageSettings", "digitalFlashMode", true, 2, 'i', (IMP)moon_wish, &moon_original_wish, false },
+	{ "FigMomentCaptureSettings", "digitalFlashMode", true, 2, 'i', (IMP)moon_moment, &moon_original_moment, false },
+	{ "FigCaptureIrisSinkConfiguration", "digitalFlashCaptureEnabled", true, 2, 'B', (IMP)moon_ready, &moon_original_ready, false },
+	{ "BWFigVideoCaptureDevice", "digitalFlashStatus", true, 2, 'i', (IMP)moon_status, &moon_original_status, false },
+	{ "BWFigVideoCaptureDevice", "digitalFlashExposureTimes", true, 2, '@', (IMP)moon_times, &moon_original_times, false },
+	{ "BWFigVideoCaptureDevice", "setStillImageSceneMonitoringFlashMode:hdrMode:qualityPrioritization:digitalFlashMode:", true, 6, 'i',
+	  (IMP)moon_monitor, &moon_original_monitor, false },
+	{ "BWFigVideoCaptureDevice", "_postNotificationWithPayload:notificationPayload:", true, 4, 'v', (IMP)moon_post, &moon_original_post, false },
+	{ "BWFigVideoCaptureDevice", "setStreamingDigitalFlashMode:", true, 3, 'v', (IMP)moon_stream, &moon_original_stream, false },
+	{ "FigCaptureSourceCommonSettings", "photoProcessingTimeRangesInMS", true, 2, '@', (IMP)moon_ranges, &moon_original_ranges, false },
 };
 #define REPLACEMENTS (sizeof(replacements) / sizeof(replacements[0]))
 
@@ -604,6 +616,8 @@ b2l_cut_profile(CFURLRef original)
 			b2l_set_num(mp, CFSTR("Height"), 3024);
 			CFDictionarySetValue(mp, CFSTR("CaptureStreamFormat"), CFSTR("Photo"));
 			b2l_set_num(mp, CFSTR("MaxFrameRateOverride"), 30);
+			/* round 177: the Camera app's moon; what the graph is told is NO (camera_stills.c), the photograph is ours (camera_moon.c) */
+			if (hakios_camera_night() != 0) CFDictionarySetValue(mp, CFSTR("DigitalFlashSupported"), kCFBooleanTrue);
 			CFDictionarySetValue(df, CFSTR("12MP"), mp);
 			b2l_set_num(hd, CFSTR("Width"), 1280);
 			b2l_set_num(hd, CFSTR("Height"), 720);

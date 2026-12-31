@@ -630,6 +630,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	 * waited for without an end, the exposure would stop for good) */
 	isp->unseen = 0;
 	isp->bias_had = (float)bias;
+	isp->lacks = 1;
 	if (isp->ae_locked) {
 		if (!changed) {
 			isp->ae_stable = true;
@@ -653,6 +654,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	wanted = target * isp->held * bias;
 	/* (as bright as a picture can be with something left in it) */
 	wanted = bias > 1 && wanted > 0.65 * WHITE ? 0.65 * WHITE : wanted;
+	isp->lacks = wanted / mean;
 	ratio = wanted / mean / step;
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
 	if (ratio > 0.94 && ratio < 1.06) {

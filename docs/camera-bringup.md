@@ -694,3 +694,28 @@ wide, its black is at N thousandths of white`. Tests: `test_camera_look.py`, `te
   used yet, and it stays private.
 - The wide sensor counts lines by four when it joins them, by two otherwise; the memory's clock does not fall while frames come; the iris
   is told its place twice, as the stock driver does.
+
+## Round 177: what an iPhone's camera does that this one did not
+
+### Night (`camera_night.h`, `camera_moon.c`; `cam_night=0` leaves it out)
+
+The viewfinder keeps thirty frames a second in the dark, so a photograph was six frames of a thirtieth of a second at 16 times the gain and up to
+four on top. Now the Camera app has its own moon, with the seconds beside it. It shows it where three things say so: the model has a night
+mode (`userspace/b2l-camera-app.h`; no question of MobileGestalt's), the camera's format has `DigitalFlashSupported` (the list of formats
+`camera27.c` writes), and cameracaptured gives notice of a night scene with the least and the most seconds a photograph takes. iOS makes those
+photographs with a network this phone has no hardware for, so CMCapture is told that a plain picture is wanted and `camera_device.c` makes it:
+
+- *When.* From 8 times the gain on (the picture's own in it) there is a moon, from 24 times it is lit by itself. It has to be so for 12 frames, and
+  goes back at three quarters of that: a light in between does not flicker.
+- *What.* The sensor is asked for every pixel, then for frames of 160 ms (wide), 120 (ultra-wide), 100 (front) or 60 (telephoto), or with the
+  slider at its most 400, 300, 250, 120: only the wide lens is held against the hand. Always whole beats of a lamp. The gain is as much less, and what
+  the viewfinder lacked to be as bright as it should is made up for, up to twice. The usual merge makes the six one, and a seventh with an
+  eighth of the light brings the lamps back. A frame that says it is long and is not lighter is not taken.
+- *How long.* 1.4 s (wide) with the least, 2.8 s with the most, all in; the merge and the drawing after it are the usual 1.3 to 2.4 s, beside the
+  viewfinder, which stands still for the first part only. The app counts down what `photoProcessingTimeRange` says, and that is this plan's time.
+  Under 3 s, because from there on the app offers a button to stop, which nobody here would hear. No more memory than any photograph (7 frames of 15 MB).
+- The colours' matrix, the white balance and the tone are the viewfinder's: a room under violet lamps stays as violet as it is.
+
+`cam_night=2`: every photograph where the moon would be lit by itself is one, for apps that know nothing of it. To read: `the night: the moon by itself;
+1.4 to 2.8 s`, and of each photograph `the night: 6 frames of 160 ms at 6.6x, 1.0 times over, where the viewfinder has 30 ms at 16.0x, 2.2 times over ...; N s in
+all, N s told`. Tests: `test_camera_night.py`, `test_camera_whole.py`, `test_camera_app.py`. Not seen on a phone.

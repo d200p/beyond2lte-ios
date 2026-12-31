@@ -17,7 +17,8 @@
  * (+[CAMZoomControlUtilities shouldEmulateTripleCameraZoomForMode:...]). Its zoom control is shown where a camera of more
  * lenses is, and so -zoomControlSupported answers yes here too.
  *
- * Flash, HDR, Live Photo, bursts, Portrait and the rest stay "no": they need what is not made. Video (mode 1) is offered
+ * Night mode is "yes" since round 177 (cam_night=0 on the boot line: "no"). Flash, HDR, Live Photo, bursts, Portrait and the rest stay "no":
+ * they need what is not made. Video (mode 1) is offered
  * since round 149: 1920x1080 at 30 a second (camera27.c), encoded by iOS's own software encoders (H264SW, and VCPHEVC,
  * which camera27.c registers). Whether a recording is kept nobody has seen yet. b2l_camera_app: 3 as here, 1 without Video,
  * 0 nothing of this.
@@ -35,6 +36,7 @@
 #define CAMERA_ULTRA (1u << 3)
 #define CAMERA_TELE  (1u << 4)
 #define CAMERA_STILLS (1u << 8)         /* not a sensor: photographs only, no recording */
+#define CAMERA_NIGHT (1u << 9)          /* nor this: photographs of longer frames (userspace/camera27/camera_moon.c) */
 #define CAMERA_APP_TRIES 3u
 #define CAMERA_APP_SECONDS 15
 #define CAMERA_DIGITAL 5.0              /* how much of a lens's picture the app may cut: the middle fifth */
@@ -67,6 +69,10 @@ static const struct camera_app_field {
 	{ "__backTripleCameraVideoModeMaximumZoomFactor", 'd', CAMERA_WIDE | CAMERA_ULTRA | CAMERA_TELE, 4 * CAMERA_DIGITAL },
 	/* the shutter held down starts a recording, from Photo too */
 	{ "_longPressVideoCaptureFromPhotoModeSupported", 'B', CAMERA_STILLS, 0 },
+	/* round 177: the moon; its longer frames are the photograph's alone */
+	{ "_backNightModeSupported", 'B', CAMERA_NIGHT | CAMERA_WIDE, 1 },
+	{ "_frontNightModeSupported", 'B', CAMERA_NIGHT | CAMERA_FRONT, 1 },
+	{ "__backSuperWideTeleNightModeSupported", 'B', CAMERA_NIGHT | CAMERA_WIDE | CAMERA_ULTRA, 1 },
 	/* millimetres, in the label under the buttons */
 	{ "_backSuperWideFocalLengthDisplayValue", 'q', CAMERA_WIDE | CAMERA_ULTRA, 13 },
 	{ "_backWideFocalLengthDisplayValue", 'q', CAMERA_WIDE, 26 },
@@ -223,7 +229,8 @@ camera_app_install(const char *args)
 		console_line("B2L CAMERA APP: ended early three times in this boot: Apple's own answers\n");
 		return;
 	}
-	camera_app_lenses = (unsigned)lenses | ((wanted & 2) == 0 ? CAMERA_STILLS : 0);
+	camera_app_lenses = (unsigned)lenses | ((wanted & 2) == 0 ? CAMERA_STILLS : 0) |
+	    (boot_number(args, "cam_night", 1) > 0 && boot_number(args, "cam_whole", 1) != 0 ? CAMERA_NIGHT : 0);
 	/* the originals first: another thread may call a method from the moment it is changed */
 	camera_init_original = (camera_init_fn)method_getImplementation(init);
 	camera_mode_original = (camera_mode_fn)method_getImplementation(mode);

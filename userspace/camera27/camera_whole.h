@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "camera_pool.h"
+#include "camera_night.h"
 
 /*
  * With more gain than this: the old way. (Round 154: it was 12, and every photograph of a room at night was of one pixel for four, with
@@ -51,6 +52,7 @@ struct photo {
 	struct isp      isp;            /* as the viewfinder's last frame found it */
 	const void      *metadata;      /* (let go of by who makes it) */
 	uint64_t        asked_us;
+	bool            night;          /* its frames are longer than the viewfinder's (camera_night.h) */
 };
 
 static void
@@ -132,17 +134,19 @@ whole_light(const struct hakios_camera_frame *f)
 
 /*
  * The frames of a photograph from the sensor whose frame `f' is, `most' of them, and one with the exposure `dark' (in that frame's
- * lines; NULL: none). Whatever comes of it, the sensor has been asked for the viewfinder's frames again.
+ * lines; NULL: none). `night': of so long each (NULL: as the viewfinder's are); the first that comes is as long as those, says whether it is
+ * the scene, and is not one of them. Whatever comes of it, the sensor has been asked for the viewfinder's frames again.
  */
 static bool
 whole_take(int device, const struct hakios_camera_frame *f, const uint8_t *raw, const struct hakios_camera_command *dark, unsigned most,
-    struct whole *o)
+    const struct night_plan *night, struct whole *o)
 {
 	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = f->sensor, .b = 1 };
 	const uint32_t width = 2 * f->width, height = 2 * f->height, stride = width / 4 * 5;
 	const size_t bytes = sizeof(*f) + (size_t)stride * height;
 	bool asked = false;
-	uint8_t *place = NULL;
+	uint8_t *place = NULL, *usual = NULL;
+	uint32_t longer = 0;
 
 	memset(o, 0, sizeof(*o));
 	most = most > ISP_MERGE_MOST ? ISP_MERGE_MOST : most;
@@ -151,7 +155,7 @@ whole_take(int device, const struct hakios_camera_frame *f, const uint8_t *raw, 
 		return false;
 	}
 	/* (one that is not whole, another's or none: a few times each) */
-	for (unsigned left = most + 5; left != 0 && (o->frames < most || (asked && o->dark == NULL)); left--) {
+	for (unsigned left = most + 5 + (night != NULL ? 5 : 0); left != 0 && (o->frames < most || (asked && o->dark == NULL)); left--) {
 		const struct hakios_camera_frame *n;
 
 		if (place == NULL && (place = malloc(bytes)) == NULL) {
@@ -180,6 +184,34 @@ whole_take(int device, const struct hakios_camera_frame *f, const uint8_t *raw, 
 		if (got != (ssize_t)bytes) {
 			continue;
 		}
+		if (night != NULL && usual == NULL) {
+			o->frame[0] = usual = place;
+			place = NULL;
+			n = (const void *)usual;
+			if (!whole_like(o, f, raw)) {
+				o->why = "it is not the viewfinder's scene";
+				break;
+			}
+			longer = (uint32_t)(night->ms * 1e6 / (n->line_ns != 0 ? n->line_ns : 1));
+			c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = longer, .b = (uint32_t)(night->gain * n->gain_unity) };
+			if (longer < 4 || write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+				o->why = "it does not take a longer frame";
+				break;
+			}
+			continue;
+		}
+		if (night != NULL && o->frames == 0) {
+			/* (by what it says, and where it should be lighter by what is in it) */
+			const struct hakios_camera_frame *was = (const void *)usual;
+			const double said = whole_light(n) / whole_light(was);
+			bool sure;
+			const float seen = said > 1.6 ? isp_lighter(n, place + sizeof(*n), was, usual + sizeof(*was), &sure) : 0;
+
+			if (n->exposure_lines < longer - longer / 4 || (seen > 0 && (double)seen * seen < said)) {
+				o->early += n->exposure_lines >= longer - longer / 4;
+				continue;
+			}
+		}
 		if (asked && whole_light(n) < 0.75 * whole_light((const void *)o->frame[0])) {
 			const struct hakios_camera_frame *first = (const void *)o->frame[0];
 			bool sure;
@@ -199,7 +231,7 @@ whole_take(int device, const struct hakios_camera_frame *f, const uint8_t *raw, 
 		}
 		o->frame[o->frames++] = place;
 		place = NULL;
-		if (o->frames == 1 && !whole_like(o, f, raw)) {
+		if (night == NULL && o->frames == 1 && !whole_like(o, f, raw)) {
 			o->why = "it is not the viewfinder's scene";
 			break;
 		}
@@ -213,6 +245,7 @@ whole_take(int device, const struct hakios_camera_frame *f, const uint8_t *raw, 
 			asked = c.a >= 4 && write(device, &c, sizeof(c)) == (ssize_t)sizeof(c);
 		}
 	}
+	free(usual);
 	free(place);
 	c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_SENSOR, .a = f->sensor, .b = ~0u };
 	(void)write(device, &c, sizeof(c));

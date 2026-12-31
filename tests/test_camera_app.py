@@ -41,6 +41,10 @@ int main(void) {
 	assert(!told("_backTelephotoSupported", CAMERA_TELE | CAMERA_FRONT) && told("_frontCameraSupported", CAMERA_FRONT));
 	/* holding the shutter: only taken away, and only where nothing is recorded */
 	assert(!told("_longPressVideoCaptureFromPhotoModeSupported", all) && told("_longPressVideoCaptureFromPhotoModeSupported", all | CAMERA_STILLS) && at.b == 0);
+	/* night: only where its photographs are made, and the outer two lenses together */
+	assert(!told("_backNightModeSupported", all) && !told("_frontNightModeSupported", all) && !told("__backSuperWideTeleNightModeSupported", all));
+	assert(told("_backNightModeSupported", all | CAMERA_NIGHT) && at.b == 1 && told("_frontNightModeSupported", all | CAMERA_NIGHT) && told("__backSuperWideTeleNightModeSupported", all | CAMERA_NIGHT));
+	assert(!told("__backSuperWideTeleNightModeSupported", 6 | CAMERA_NIGHT) && !told("_frontNightModeSupported", CAMERA_WIDE | CAMERA_NIGHT));
 	/* the lenses say the same thing twice: what the buttons show is what the switch-over is */
 	assert(field("_telephotoDisplayZoomFactor")->value == field("__backDualCameraSwitchOverZoomFactor")->value);
 	assert(field("__backWideDualCameraSwitchOverZoomFactor")->value * field("_superWideDisplayZoomFactor")->value == 1);

@@ -86,7 +86,7 @@ static long test_read(int d, void *p, size_t n) {
 static uint8_t *finder; static const struct hakios_camera_frame *ff;
 static void begin(uint32_t gain) { memset(&k, 0, sizeof k); k.level = 1; for (int i = 0; i < 3; i++) { k.lines[i] = 5000; k.gain[i] = gain; } fill(finder, W, H, 32.0 / gain, false); for (int i = 0; i < 3; i++) k.lines[i] = 2500; k.level = 32.0 / gain; memset(k.had_lines, 0, sizeof k.had_lines); }
 static bool take(const struct hakios_camera_command *dark, unsigned most, struct whole *o) {
-	const bool got = whole_take(7, ff, finder + sizeof *ff, dark, most, o);
+	const bool got = whole_take(7, ff, finder + sizeof *ff, dark, most, NULL, o);
 	assert(k.dead || (k.asked_whole == 1 && k.asked_back == 1 && !k.whole)); assert(got == (o->frames != 0) && (got || (o->why != NULL && o->dark == NULL)));
 	for (unsigned i = 0; i < o->frames; i++) { const struct hakios_camera_frame *f = (void *)o->frame[i]; assert(f->whole == 2 && f->width == 2 * W && f->height == 2 * H && f->exposure_lines == 2500 && (i == 0 || f->sequence > ((struct hakios_camera_frame *)(void *)o->frame[i - 1])->sequence)); assert(o->frame[i][sizeof *f + 2 * W / 4 * 5 * 2 * H - 1] != 0xEE); }
 	return got;
@@ -124,6 +124,17 @@ int main(void) {
 	begin(32); k.level = 0; assert(!take(NULL, 4, &o)); gone(&o); begin(32); k.level = 20; (void)take(NULL, 4, &o); gone(&o);
 	/* in the dark there is nothing to tell by */
 	begin(32); memset(finder + sizeof *ff, 16, W / 4 * 5 * H); k.level = 0.004; assert(take(NULL, 6, &o) && o.level == 1 && o.frames == 6); gone(&o);
+	/* round 177, at night: as long as they are asked for, none of the usual ones among them, and the one for the lamps after them */
+	const struct night_plan night = { .ms = 26.36, .gain = 8, .digital = 1 }; const struct hakios_camera_command lamps = { .command = HAKIOS_CAMERA_EXPOSURE, .a = 5000, .b = 64 };
+	for (int ahead = 0; ahead < 4; ahead++) for (int late = 0; late < 2; late++) { begin(512); k.late = late; k.ahead = ahead; for (int i = 0; i < 4; i++) { k.had_lines[i] = 2500; k.had_gain[i] = 512; }
+		assert(whole_take(7, ff, finder + sizeof *ff, &lamps, 6, &night, &o) && o.why == NULL && o.frames >= 6u - late && o.dark != NULL && k.asked_back == 1 && !k.whole && k.told == 2);
+		assert(o.level > 0.9f && o.level < 1.1f && o.apart < 0.1f);
+		for (unsigned i = 0; i < o.frames; i++) { const struct hakios_camera_frame *a = (void *)o.frame[i], *z = (void *)o.frame[0]; bool sure; assert(a->exposure_lines == 10000 && a->gain == 256 && a->whole == 2);
+			const float seen = isp_lighter(z, o.frame[0] + sizeof *z, a, o.frame[i] + sizeof *a, &sure); if (!(seen > 0.9f && seen < 1.1f)) printf("ahead %d late %d frame %u seen %d\n", ahead, late, i, (int)(100 * seen)); assert(seen > 0.9f && seen < 1.1f); }
+		const struct hakios_camera_frame *d = (void *)o.dark, *z = (void *)o.frame[0]; bool sure; assert(d->exposure_lines == 2500 && d->gain == 64); const float seen = isp_lighter(z, o.frame[0] + sizeof *z, d, o.dark + sizeof *d, &sure); assert(seen > 12 && seen < 20); gone(&o); }
+	begin(512); k.stays = true; assert(!whole_take(7, ff, finder + sizeof *ff, &lamps, 6, &night, &o) && k.reads < 18 && k.asked_back == 1); gone(&o);
+	begin(512); k.garbage = true; assert(!whole_take(7, ff, finder + sizeof *ff, &lamps, 6, &night, &o) && !strcmp(o.why, "it is not the viewfinder's scene") && k.whole_reads == 1); gone(&o);
+	for (int at = 0; at < 9; at++) { begin(512); mallocs = 0; no_memory_at = at; const bool got = whole_take(7, ff, finder + sizeof *ff, &lamps, 6, &night, &o); assert(got == (at >= 3)); assert(!got || o.frames == (at < 7 ? (unsigned)at - 1 : 6)); gone(&o); } no_memory_at = -1;
 	/* no memory, at each of them */
 	for (int at = 0; at < 6; at++) { begin(32); mallocs = 0; no_memory_at = at; const bool got = take(&dark, 4, &o); assert(got == (at >= 2)); assert(!got || o.frames == (at < 4 ? (unsigned)at : 4)); gone(&o); } no_memory_at = -1;
 	/* made in order, all of them, with a thread and without; a second time after its end */
@@ -138,13 +149,16 @@ int main(void) {
 '''
 BROKEN = [
     ("the viewfinder not asked for again", "\tc = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_SENSOR, .a = f->sensor, .b = ~0u };\n\t(void)write(device, &c, sizeof(c));\n", ""),
-    ("whatever comes taken for the scene", "o->frames == 1 && !whole_like(o, f, raw)", "o->frames == 1 && !whole_like(o, f, raw) && false"),
+    ("whatever comes taken for the scene", "night == NULL && o->frames == 1 && !whole_like(o, f, raw)", "false"),
     ("the darker one among the others", "if (asked && whole_light(n)", "if (false && whole_light(n)"),
     ("its lines not this mode's", "(uint64_t)dark->a * f->line_ns / (first->line_ns != 0 ? first->line_ns : 1)", "(uint64_t)dark->a * (first->line_ns != 0)"),
     ("one that does not come waited for", "left != 0 && (o->frames", "(left != 0 || true) && (o->frames"),
     ("the viewfinder's frames taken for these", "if (n->whole != 2) {", "if (false) {"),
     ("a frame cut short taken", "\t\tif (got != (ssize_t)bytes) {\n\t\t\tcontinue;\n\t\t}\n", ""),
     ("the darker one's word taken for it", "if (seen > 0 && (double)", "if (seen > 1e9f && (double)"),
+    ("a usual frame among the long ones", "if (n->exposure_lines < longer - longer / 4 || ", "if ("),
+    ("a long one's word taken for it", "(seen > 0 && (double)seen * seen < said)) {\n\t\t\t\to->early +=", "false) {\n\t\t\t\to->early +="),
+    ("the first one lost", "\tfree(usual);\n", ""),
     ("the last buffer lost", "\tfree(place);\n\tc = ", "\tc = "),
     ("the last photograph first", "for (last = &q->first; *last != NULL; last = &(*last)->next) {\n\t}\n\t*last = p;", "last = &q->first;\n\tp->next = *last;\n\t*last = p;"),
     ("what is left when it ends not made", "while (q->first == NULL && !q->ends)", "if (q->ends) {\n\t\t\tbreak;\n\t\t}\n\t\twhile (q->first == NULL && !q->ends)"),
