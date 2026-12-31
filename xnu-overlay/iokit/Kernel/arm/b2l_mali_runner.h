@@ -26,10 +26,11 @@ static uint64_t gB2LChainEndNS;                 /* when the GPU ended the last c
 /* Round 170: geometry beside pixels: allowed (B2LMali::chainTrial); since the last log line how often, and the time saved */
 static uint32_t gB2LChainBeside;
 static uint64_t gB2LBesideRuns, gB2LBesideNS, gB2LBesideEver;
-/* Round 171: geometry that leaves the caches to its pixels: allowed (leaveTrial); how often, and how often they did not follow */
-static uint32_t gB2LChainLeave;
-static uint64_t gB2LLeftRuns, gB2LLeftAlone, gB2LLeftEver;
-#define B2L_CHAIN_FAULT_NS      50000000ull     /* a fault that stands with two chains on the GPU */
+/* Round 177: chains that wait in the slots' second registers: allowed (nextTrial), and since the last log line how many; and starts that
+ * leave the address caches as they are (tablesTrial) */
+static uint32_t gB2LChainNext, gB2LChainKeep;
+static uint64_t gB2LNextRuns, gB2LNextEver, gB2LKeepRuns, gB2LKeepEver;
+#define B2L_CHAIN_FAULT_NS      50000000ull     /* a fault that stands with several chains on the GPU */
 #define B2L_CHAIN_SECOND_US     50000u          /* for the second to end when the first has gone wrong */
 
 /* What a queued chain says of itself; nothing while geometry stays behind the pixels before it. */
@@ -123,7 +124,7 @@ static void
 b2l_chain_interrupt(const struct b2l_mali_io *io)
 {
 	IOSimpleLockLock(gB2LChainLock);
-	if (gB2LChains.run != gB2LChains.ended) {       /* else the thread has been here, and the GPU may be off */
+	if (b2l_mali_chain_live(&gB2LChains) != 0) {    /* else the thread has been here, and the GPU may be off */
 		b2l_mali_w(io, B2L_MALI_JOB_IRQ_MASK, 0);
 		b2l_mali_w(io, B2L_MALI_MMU_IRQ_MASK, 0);
 		if (b2l_mali_chain_look(&gB2LChains, io, b2l_chain_now()) == B2L_MALI_CHAIN_RUNNING) {
@@ -178,7 +179,7 @@ b2l_chain_sleep(const struct b2l_mali_io *io, uint64_t n)
 	/* The wait is there: an end from here on wakes it. One that came before it is seen now, and there is no sleep. */
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
 	const bool over = b2l_chain_look(io) == B2L_MALI_CHAIN_TROUBLE || gB2LChains.ended >= n;
-	if (gB2LChains.run != gB2LChains.ended && !over) {
+	if (b2l_mali_chain_live(&gB2LChains) != 0 && !over) {
 		b2l_chain_arm(io);
 	}
 	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
@@ -202,18 +203,24 @@ b2l_chain_sleep(const struct b2l_mali_io *io, uint64_t n)
 /*
  * One chain of the queue, from its start (here, or already behind the one
  * before it) to its end: its status as b2l_mali_run_job_from gives it, and the
- * GPU's own times for it. `more` hands over the chains that wait behind it.
+ * GPU's own times for it. `more` hands over the chains that wait behind it. `ahead`: whose chains may wait in the registers. `reset`: a
+ * chain behind this one went wrong while one before that was taken back: the caller resets the GPU before the next.
  */
 static uint32_t
 b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int reduce, uint32_t flush_id, uint32_t marks, int pid,
-    uint32_t timeout_us, void (*more)(void *), void *ctx, struct b2l_mali_chain_job *record)
+    int ahead, uint32_t timeout_us, void (*more)(void *), void *ctx, struct b2l_mali_chain_job *record, bool *reset)
 {
+	*reset = false;
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
 	gB2LChains.fault_ns = B2L_CHAIN_FAULT_NS;
-	gB2LChains.leave = __atomic_load_n(&gB2LChainLeave, __ATOMIC_RELAXED) != 0;
+	gB2LChains.ahead = __atomic_load_n(&gB2LChainNext, __ATOMIC_ACQUIRE) != 0 ? ahead : 0;
+	gB2LChains.keep = __atomic_load_n(&gB2LChainKeep, __ATOMIC_ACQUIRE) != 0;
 	const uint64_t n = b2l_mali_chain_take(&gB2LChains, io, slot, va, reduce, flush_id, marks, pid, b2l_chain_now());
 	*record = *b2l_mali_chain_at(&gB2LChains, n);
 	const bool known = gB2LChains.ended >= n && record->status != B2L_MALI_STATUS_DONE;
+	if (known) {
+		b2l_mali_chain_withdraw(&gB2LChains);
+	}
 	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
 
 	if (known) {
@@ -221,14 +228,12 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 	}
 	more(ctx);
 	const uint64_t from = io->now_us(io->ctx);
-	bool last = false;
 	for (;;) {
 		s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
 		const int state = b2l_chain_look(io);
 		if (gB2LChains.ended >= n) {
-			if (gB2LChains.run == n) {
+			if (b2l_mali_chain_live(&gB2LChains) == 0) {
 				b2l_chain_disarm(io);           /* nothing follows: the lock goes, and the GPU's power may */
-				last = true;
 			}
 			break;
 		}
@@ -237,22 +242,11 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 			gB2LChainBack += gB2LChains.staged - gB2LChains.run;
 			b2l_mali_chain_withdraw(&gB2LChains);
 			b2l_chain_disarm(io);
-			struct b2l_mali_chain_job *mine = b2l_mali_chain_at(&gB2LChains, n), *second = b2l_mali_chain_second(&gB2LChains);
-			gB2LChains.seen_to = 1;
+			gB2LChains.seen_to = 1;                 /* nobody else touches the chains or the slots until it is over */
 			IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
-			mine->status = b2l_mali_finish_job(io, slot, 0);        /* why, and the hard stop */
-			if (second != NULL) {
-				second->status = b2l_mali_finish_job(io, second->slot, B2L_CHAIN_SECOND_US);
-			}
-			struct b2l_mali_chain_job *behind = gB2LChains.run == n + 1 ? b2l_mali_chain_at(&gB2LChains, n + 1) : NULL;
-			if (behind != NULL && behind->left && behind->status == B2L_MALI_STATUS_DONE) {
-				/* Geometry that went well beside this one: the reset that comes would take from the caches what its pixels want. */
-				behind->left = 0;
-				gB2LLeftAlone++;
-				(void)b2l_mali_clean_caches(io);
-			}
+			*reset = b2l_mali_chain_stop(&gB2LChains, io, B2L_CHAIN_SECOND_US, b2l_chain_now) != 0;
 			s = IOSimpleLockLockDisableInterrupt(gB2LChainLock);
-			b2l_mali_chain_over(&gB2LChains, b2l_chain_now());
+			b2l_mali_chain_over(&gB2LChains);
 			break;
 		}
 		IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
@@ -260,13 +254,8 @@ b2l_chain_run(const struct b2l_mali_io *io, unsigned slot, uint64_t va, int redu
 	}
 	*record = *b2l_mali_chain_at(&gB2LChains, n);
 	IOSimpleLockUnlockEnableInterrupt(gB2LChainLock, s);
-	if (record->left) {
-		gB2LLeftRuns++;
-		if (last) {             /* round 171: its pixels do not follow: what it left in the caches goes to memory now */
-			gB2LLeftAlone++;
-			(void)b2l_mali_clean_caches(io);
-		}
-	}
+	gB2LNextRuns += record->next;
+	gB2LKeepRuns += gB2LChains.keep && record->followed;
 	if (record->beside) {
 		gB2LBesideRuns++;
 		gB2LBesideNS += record->ended - record->began - record->spent;

@@ -442,15 +442,16 @@ The late pictures of the Control Center have 230 to 310 job chains of some 95 us
 rose, and the second showed no difference at all. And its "kept" caches threw away what was not written back: the job manager's value 2 is
 "invalidate" without "clean" on this GPU. Of course every pixel was wrong. That they cannot be kept is not shown.
 
-**`B2L GPU FLUSH`** (`B2LMali::measureFlush`) measures it at each start, by the GPU's own clock and with nothing else running: 64 x 64 pixels cleared, the
-self-test's geometry and its pixels, with the flush at both ends, at the end, a write-back at the end and nothing; the picture is compared each time.
+**What a flush costs** (`B2L GPU FLUSH`, builds 160 to 165; gone again in round 177, it had answered). By the GPU's own clock at 702 MHz, with nothing else
+running, in thousands of cycles: 64 x 64 pixels cleared 5.7 with the flush at both ends, 4.2 at the end only, 4.2 written back at the end, 2.9 with none; the
+self-test's geometry 32.0, 30.5, 30.4, 29.3. The pictures were right in every way. So a flush of caches that hold little is 2 us, and geometry of three
+rectangles takes 42 us with none at all.
 
-**Geometry that leaves the caches to its own pixels** (`b2l_mali_chain.h`, `left`). What a pass's geometry writes only its own pixels read, on the same second-level
-cache, and their end flushes everything. So it ends without a flush when its pixels are handed over already, and no longer empties the caches under
-the pixels it runs beside. When they do not follow after all, whoever sees it end writes the caches back before the GPU's lock goes: nothing
-of a chain that has ended is ever only in the GPU's caches while its memory may go to somebody else. `tests/test_mali_chain.py` holds that through 900 rounds of chains that fail,
-hang and are taken back, a reset that would take what the caches hold included. It begins only if `B2L GPU FLUSH` found the picture right and the job shorter, behind `/usr/local/lib/.b2l-gpu-leave`; `b2l_gpu_leave=0`.
-What it gains is for the phone to say: `B2L GPU LEAVE`, and the time of 5000 chains.
+**Geometry that leaves the caches to its own pixels** never ran on the phone: it was to begin where it saves 1500 cycles, and at every start it was 981 to 1498. It is gone too.
+
+**What the chains cost by the size of what they draw** (`B2L GPU COST`, build 165, boot 192; gone again). Of 5000 chains while the Control Center is opened and closed,
+320 to 600 ms: 350 to 520 are passes over the whole panel, 340 to 630 us of pixels and 50 to 107 of geometry each, more than half of the time. Passes over 32 to
+16000 pixels take 20 to 32 us whatever their size, and as much again for their geometry. A late picture has 25 to 30 of the big ones.
 
 **What an iPhone does there.** Core Animation blurs and captures what lies behind the glass with compute, one encoder for a whole blur, when the GPU is of
 the family Apple4: that answer is asked in three places of QuartzCore only (`capture_backdrop`, `create_blur_surface`, the buffer of a path). Its
@@ -467,3 +468,36 @@ whenever the driver looked, and the time it goes by was that of a picture long b
 The owner saw it at once, "as with vsync off in a game". A request that is no picture now goes through `ringBeside()`: the picture
 taken before it is counted first, and the next one is timed from its own request. `tests/test_flip.py` fades for 3000 refreshes, with
 the request after the refresh, in the middle, just before the next and anywhere; without the change it falls at once.
+
+## Round 177: the next chain in the GPU's own registers, and the address caches kept
+
+`b2l_mali_chain.h`, `b2l_mali_runner.h`, `B2LMali.cpp` (`proveNext`, `aheadTrial`); `tests/test_mali_chain.py`.
+
+**Further ahead.** A slot of the job manager has two sets of registers, and a chain written into the second begins when the one before it on that slot has ended, with
+nobody awake. Only the first was used: each start waited for the interrupt, and, what costs more, the geometry of a pass could begin only when
+the pixels of the pass before had. A small pass of the Control Center has 30 to 35 us of geometry and 20 to 32 of pixels, so the pixels waited for it again and
+again, while behind the big passes the geometry slot stood empty. Now the pixels of the next pass wait in the registers, and with them on their
+way the geometry of the pass after that may begin as well. Played through with the passes of boot 192 (their numbers by size, `B2L GPU COST`), a picture of 130
+passes takes 24.3 ms where it took 29.7; 22.6 are its pixels alone. That is the most there is to gain: on the phone the two share the memory.
+
+- Only for the process that shows the pictures: what is in the registers cannot be passed by any more, and another program's chain may take 10 ms.
+- What the hardware does was read in ARM's and Linux's drivers (facts only): the second begins by itself only behind one that ended clean, behind one that failed it
+  waits until that one's bit is cleared; it can be taken back until it begins; one bit stands for one end or for two, and the state register, taken when the
+  bit is cleared, says which. `proveNext()` looks at each of these once a start, with two clears of a whole target, and the picture they leave
+  (`B2L GPU NEXT: a chain in the slot's second registers begins by itself and can be taken back`); a GPU that does anything else stays as before.
+- When a chain goes wrong, what waits in the registers is taken back and drawn after the reset, by the thread's own hand. The others end first.
+- 15 chains are handed over at once and not 7: with small ones the interrupt had started them all before the thread had handed over more.
+
+`b2l_gpu_next=0` turns it off; the first chain that goes wrong with others on the GPU does until the next start. It begins behind a mark of its own
+(`/usr/local/lib/.b2l-gpu-next`), after `B2L GPU BESIDE`.
+
+**The address caches.** Every start emptied them (bit 10 of the job's configuration), also under the chain that ran beside, and each chain walked the page tables
+from the memory again. The tables change only with the GPU's lock held and no chain on it, and each change is followed by an order of its own; ARM's driver never sets
+that bit. Now only the first start after the lock was taken does. What it gains was not measured: round 171's bench emptied them before each turn anyway.
+`b2l_gpu_tables=0`; off by itself with the first chain that ends on a fault of its memory; mark `/usr/local/lib/.b2l-gpu-tables`.
+
+To read: `B2L GPU NEXT: of 5000 chains 2100 waited in the GPU's own registers behind the one before; 4900 began with the address caches as they were`, and beside it the
+milliseconds of `B2L GPU BO: ... last 5000 ran`.
+
+**Not done: caches that keep what they hold at a chain's end** ("clean" without "invalidate"). ARM's list of what each GPU can has a mark for exactly this, and the
+Mali-G76 does not have it.

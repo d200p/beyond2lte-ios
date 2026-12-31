@@ -79,6 +79,7 @@
 #define B2L_MALI_JOB_IRQ_RAWSTAT   0x1000
 #define B2L_MALI_JOB_IRQ_CLEAR     0x1004
 #define B2L_MALI_JOB_IRQ_MASK      0x1008
+#define B2L_MALI_JOB_IRQ_JS_STATE  0x1010      /* taken when a bit is cleared: which slots had a chain on them, and 16 up one waiting */
 #define B2L_MALI_JS0               0x1800
 #define B2L_MALI_JS_STRIDE         0x80
 #define B2L_MALI_SLOT_FRAGMENT     0
@@ -92,6 +93,7 @@
 #define B2L_MALI_JS_AFFINITY_NEXT_HI 0x54
 #define B2L_MALI_JS_CONFIG_NEXT    0x58
 #define B2L_MALI_JS_COMMAND_NEXT   0x60
+#define B2L_MALI_JS_NOP            0u              /* in COMMAND_NEXT: takes back what has not begun */
 #define B2L_MALI_JS_START          1u
 #define B2L_MALI_JS_HARD_STOP      3u
 #define B2L_MALI_JS_START_MMU      (1u << 10)      /* the address caches empty at each start: ARM's own driver never asks for it */
@@ -107,11 +109,6 @@
  */
 #define B2L_MALI_JS_FLUSH_ID_NEXT  0x70
 #define B2L_MALI_JS_CONFIG_REDUCE  (1u << 14)
-/* What a job does to the GPU's caches at its start and at its end: bit 0 of each pair writes back what is newer than the
- * memory, bit 1 throws all of it away. 2 alone would throw away what was never written back. */
-#define B2L_MALI_JS_START_FLUSH    (3u << 8)
-#define B2L_MALI_JS_END_CLEAN      (1u << 12)
-#define B2L_MALI_JS_END_FLUSH      (3u << 12)
 #define B2L_MALI_JOB_DONE(js)      (1u << (js))
 #define B2L_MALI_JOB_FAILED(js)    (1u << ((js) + 16))
 

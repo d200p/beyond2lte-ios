@@ -61,11 +61,9 @@ enum {
 #define B2L_MALI_REQ_HEAP(n)    ((uint32_t)(n) << 4)
 #define B2L_MALI_REQ_HEAPS      B2L_MALI_REQ_HEAP(7)
 #define B2L_MALI_REQ_HEAP_NONE  7u
-/* Round 176, a diagnosis (b2l_mali_cost.h): how many pixels the drawn part of the target has, as a power of two. */
-#define B2L_MALI_REQ_SIZE(n)    ((uint32_t)(n) << 7)
-#define B2L_MALI_REQ_SIZES      B2L_MALI_REQ_SIZE(31)
-#define B2L_MALI_REQ_MARKS      (B2L_MALI_REQ_BESIDE | B2L_MALI_REQ_ALONE | B2L_MALI_REQ_HEAPS | B2L_MALI_REQ_SIZES)
-#define B2L_MALI_REQ_KNOWN      (B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH | B2L_MALI_REQ_MARKS)
+#define B2L_MALI_REQ_MARKS      (B2L_MALI_REQ_BESIDE | B2L_MALI_REQ_ALONE | B2L_MALI_REQ_HEAPS)
+#define B2L_MALI_REQ_OLD        (31u << 7)      /* round 176's Mesa said the size of what it draws here; nobody asks any more */
+#define B2L_MALI_REQ_KNOWN      (B2L_MALI_REQ_FS | B2L_MALI_REQ_FLUSH | B2L_MALI_REQ_MARKS | B2L_MALI_REQ_OLD)
 #define B2L_MALI_HEAP_PARTS     4u      /* of B2L_MALI_BO_HEAP_RESIDENT, the memory a heap has */
 
 #define B2L_MALI_BUFFER_CODE    1u      /* executable by the GPU */

@@ -19,7 +19,7 @@ def function(name, kind):
 evict = function("evictSlot", "void")
 assert "flushRange(va, bytes);" in evict and "b2l_mali_flush_region" not in evict
 submit, chain = function("submit", "IOReturn"), function("jobSubmit", "IOReturn")
-assert submit.count("recover();") == 1 and chain.count("recover();") == 1
+assert submit.count("recover();") == 1 and chain.count("recover();") == 2      # its own, and round 177 one behind it
 assert "b2l_mali_soft_reset" not in submit + chain
 queue = function("queueMain", "void")
 at = queue.index("if (note) {")
