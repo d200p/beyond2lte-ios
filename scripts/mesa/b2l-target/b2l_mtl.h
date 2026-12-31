@@ -23,8 +23,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 15     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
-                                    * 15: function_constant, function_linked */
+#define B2L_MTL_API_VERSION 16     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
+                                    * 15: function_constant, function_linked; 16: function_signature */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -32,6 +32,30 @@
 #define B2L_MTL_MOST_ARGUMENTS 256
 #define B2L_MTL_MAX_TEXTURES   32
 #define B2L_MTL_MAX_SAMPLERS   16
+
+/* What a [[stitchable]] function takes and returns (struct air_signature of nir_air.h: the numbers are Metal's own). */
+#define B2L_MTL_NO_TYPE UINT32_MAX
+struct b2l_mtl_signature_type {
+	const char *name;                       /* a struct's */
+	uint32_t data_type;                     /* MTLDataType */
+	uint32_t size, align;
+	uint32_t element;                       /* which of the types, for an array, a pointer and a texture */
+	uint32_t count;                         /* an array's */
+	uint32_t first_field, num_fields;       /* a struct's */
+	uint32_t texture_type, access;          /* MTLTextureType, MTLBindingAccess */
+	uint32_t depth;
+};
+struct b2l_mtl_signature_field {
+	const char *name;
+	uint32_t offset, type;
+};
+struct b2l_mtl_signature {
+	struct b2l_mtl_signature_type *types;
+	struct b2l_mtl_signature_field *fields;
+	uint32_t num_types, num_fields;
+	uint32_t first_argument, num_arguments; /* in `fields` */
+	uint32_t returns;                       /* B2L_MTL_NO_TYPE: nothing */
+};
 
 /* Shader stages of the encoders' set* calls. */
 #define B2L_MTL_VERTEX   0
@@ -450,6 +474,10 @@ struct b2l_mtl_api {
 	 * those its shader calls by these names and only declares. New; NULL when it cannot be made. */
 	struct b2l_mtl_function *(*function_linked)(struct b2l_mtl_function *function, const struct b2l_mtl_linked *linked,
 	    uint32_t count, char *why, size_t why_size);
+
+	/* Version 16 (round 177, -returnType and -arguments of a [[stitchable]] function). In one piece, for the caller to
+	 * free(); NULL: the function is not one, or `why` says what cannot be told. */
+	struct b2l_mtl_signature *(*function_signature)(struct b2l_mtl_function *function, char *why, size_t why_size);
 };
 
 /* The table, or NULL if this library does not have that version. */

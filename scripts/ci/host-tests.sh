@@ -228,6 +228,7 @@ python3 tests/test_air_places.py
 python3 tests/test_air_sets.py
 python3 tests/test_air_reader.py #5
 python3 tests/test_air_results.py
+python3 tests/test_air_signature.py
 python3 tests/test_host_tests.py
 python3 tests/test_shub_slot.py
 python3 tests/test_narrow_varyings.py
@@ -274,6 +275,8 @@ python3 tests/test_app_picture.py #60
 python3 tests/test_app_surface_file.py
 python3 tests/test_wide_constants.py
 python3 tests/test_metal_source.py
+python3 tests/test_metal_stitched.py
+python3 tests/test_protocol_list.py
 python3 tests/test_h264.py #30
 python3 tests/test_texture_memory.py
 python3 tests/test_texture_source.py

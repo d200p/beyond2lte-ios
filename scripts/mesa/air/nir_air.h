@@ -696,6 +696,34 @@ int air_module_argument_buffer(void *mem_ctx, const struct air_module *m, unsign
                                struct air_set_member **out, unsigned *size,
                                const char **error);
 
+/* S10 port, round 177: what a [[stitchable]] function takes and returns, for
+ * MTLFunction's -arguments and -returnType (air_signature.c). In mem_ctx; NULL:
+ * the function is not one, or, with *error, its metadata has something else. */
+#define AIR_NO_TYPE UINT32_MAX
+struct air_signature_type {
+   const char *name;                   /* a struct's */
+   uint32_t data_type;                 /* MTLDataType: 1 a struct, 2 an array, 58 a texture, 59 a sampler, 60 a pointer, 61 nothing */
+   uint32_t size, align;
+   uint32_t element;                   /* an array's, a pointer's and a texture's: which type; or AIR_NO_TYPE */
+   uint32_t count;                     /* an array's */
+   uint32_t first_field, num_fields;   /* a struct's, in a row */
+   uint32_t texture_type, access;      /* MTLTextureType, MTLBindingAccess */
+   uint32_t depth;                     /* a depth texture */
+};
+struct air_signature_field {
+   const char *name;
+   uint32_t offset, type;
+};
+struct air_signature {
+   struct air_signature_type *types;
+   struct air_signature_field *fields;
+   uint32_t num_types, num_fields;
+   uint32_t first_argument, num_arguments;   /* in `fields` */
+   uint32_t returns;                         /* AIR_NO_TYPE: nothing */
+};
+const struct air_signature *air_module_signature_of(void *mem_ctx, const struct air_module *m,
+                                                    const char *name, const char **error);
+
 #ifdef __cplusplus
 }
 #endif

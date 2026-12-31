@@ -481,26 +481,39 @@ static Class gComputePipelineClass, gEventClass, gSharedEventClass, gFenceClass,
 static Class gBinaryArchiveClass;
 static id gDevice;
 static unsigned gPort;
-static Protocol *gProtocols[96];
-static unsigned gProtocolCount;
+static Protocol **gProtocols;           /* the protocols our classes declare: grows while they are registered, only read after */
+static unsigned gProtocolCount, gProtocolRoom;
 
 typedef id (*send0_t)(id, SEL);
 typedef id (*super0_t)(struct objc_super *, SEL);
 
+/*
+ * A class of ours declares a protocol only if it is in the list: what a method we have not made answers is worked out from there
+ * (object_signature), and without it the message ends the process. Round 177: the list had 96 places, 48 of them in use, and a
+ * protocol past the last would have been declared and not listed.
+ */
 static void
 remember_protocol(Class cls, Protocol *protocol)
 {
-	if (protocol == NULL) {
-		return;
+	bool listed = protocol == NULL;
+
+	for (unsigned i = 0; i < gProtocolCount && !listed; i++) {
+		listed = gProtocols[i] == protocol;
 	}
-	class_addProtocol(cls, protocol);
-	for (unsigned i = 0; i < gProtocolCount; i++) {
-		if (gProtocols[i] == protocol) {
+	if (!listed && gProtocolCount == gProtocolRoom) {
+		const unsigned room = gProtocolRoom != 0 ? gProtocolRoom * 2 : 64;
+		Protocol **more = realloc(gProtocols, room * sizeof(*more));
+		if (more == NULL) {
 			return;
 		}
+		gProtocols = more;
+		gProtocolRoom = room;
 	}
-	if (gProtocolCount < sizeof(gProtocols) / sizeof(gProtocols[0])) {
+	if (!listed) {
 		gProtocols[gProtocolCount++] = protocol;
+	}
+	if (protocol != NULL) {
+		class_addProtocol(cls, protocol);
 	}
 }
 
@@ -562,15 +575,15 @@ static pthread_mutex_t seen_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool
 first_time(SEL selector)
 {
-	bool first = true;
 	pthread_mutex_lock(&seen_lock);
+	bool first = seen_count < SEEN_MAX;     /* full: nothing more is said, rather than everything each time */
 	for (unsigned i = 0; i < seen_count; i++) {
 		if (seen[i] == selector) {
 			first = false;
 			break;
 		}
 	}
-	if (first && seen_count < SEEN_MAX) {
+	if (first) {
 		seen[seen_count++] = selector;
 	}
 	pthread_mutex_unlock(&seen_lock);
@@ -2018,6 +2031,7 @@ struct library_state {
 	struct base b;
 	struct b2l_mtl_library *ml;
 	id names;                       /* NSArray of NSString, made once */
+	id front;                       /* the same bytes as a library of Metal's own, once a graph names a function of it (round 177) */
 };
 
 struct function_hash { uint8_t bytes[B2L_FUNCTION_HASH]; };
@@ -2030,6 +2044,10 @@ struct function_state {
 	uint64_t given[4];              /* the constants it was made with, for its hash (round 172); 0: none */
 	struct function_hash hash;
 	bool hashed;                    /* under hash_lock */
+	id values;                      /* of a function others call: its constants, for the front end (round 177) */
+	id returns, takes;              /* -returnType, -arguments; under facts_lock, as the next two */
+	id reflection;                  /* -reflectionWithOptions: */
+	bool described, reflected;
 };
 
 static void
@@ -2041,6 +2059,9 @@ library_free(void *p)
 	}
 	if (s->names != nil) {
 		objc_release(s->names);
+	}
+	if (s->front != nil) {
+		objc_release(s->front);
 	}
 }
 
@@ -2135,6 +2156,47 @@ device_new_library_data(id self, SEL _cmd, dispatch_data_t data, id *error)
  * are not ours: "the vertex function is not one of ours", and a white screen. What the service made is a .metallib as any other,
  * so it is taken out of there and opened as one.
  */
+/* `theirs' (let go here) as a library of ours; `what' it is, for the log and for a refusal */
+static id
+library_of_theirs(id theirs, const char *what, uint64_t t0, uint64_t made, bool tell, id *error)
+{
+	id data = msg(theirs, "libraryDataContents");           /* ours to release */
+	const void *bytes = data != nil ? (const void *)msg(data, "bytes") : NULL;
+	const size_t size = data != nil ? msg_u(data, "length") : 0;
+	char why[192] = "no data in what the compiler made";
+	struct b2l_mtl_library *ml = bytes != NULL && size != 0 ? mtl->library_new_data(mdev, bytes, size, why, sizeof(why)) : NULL;
+	if (data != nil) {
+		objc_release(data);
+	}
+	objc_release(theirs);
+	if (tell || ml == NULL) {
+		say("%s: compiled in %llu ms, %zu bytes, %u functions%s%s", what, (unsigned long long)made / 1000, size,
+		    ml != NULL ? mtl->library_count(ml) : 0, ml != NULL ? "" : ": ", ml != NULL ? "" : why);
+	}
+	if (ml == NULL) {
+		set_error(error, 1, why);
+		return nil;
+	}
+	return library_wrap(ml, what, t0);
+}
+
+/* what the compiler answered instead of a library, on one line */
+static void
+library_refused(id theirs_error, const char *what, uint64_t made, bool tell, id *error)
+{
+	if (error != NULL) {
+		*error = theirs_error;
+	}
+	if (tell) {
+		char text[200] = "";
+		cstring(msg(theirs_error, "localizedDescription"), text, sizeof(text));
+		for (char *c = text; *c != 0; c++) {
+			*c = *c == '\n' ? ' ' : *c;
+		}
+		say("%s: the compiler refused it in %llu ms: %s", what, (unsigned long long)made / 1000, text);
+	}
+}
+
 static id
 device_new_library_source(id self, SEL _cmd, id source, id options, id task, id *error)
 {
@@ -2146,44 +2208,18 @@ device_new_library_source(id self, SEL _cmd, id source, id options, id task, id 
 	static _Atomic unsigned told;
 	const uint64_t t0 = now_us();
 	id theirs_error = nil;
+	char what[80];
+	snprintf(what, sizeof(what), "a library from its source (%lu characters)", msg_u(source, "length"));
 	struct objc_super up = { self, gDeviceBase };
 	id theirs = ((id (*)(struct objc_super *, SEL, id, id, id, id *))objc_msgSendSuper)(&up,
 	    S("newLibraryWithSource:options:compilerTask:error:"), source, options, task, &theirs_error);
 	const uint64_t compiled = now_us() - t0;
+	const bool tell = told++ < 16;
 	if (theirs == nil) {
-		if (error != NULL) {
-			*error = theirs_error;
-		}
-		if (told++ < 16) {
-			char text[200] = "";
-			cstring(msg(theirs_error, "localizedDescription"), text, sizeof(text));
-			for (char *c = text; *c != 0; c++) {
-				*c = *c == '\n' ? ' ' : *c;
-			}
-			say("a library from its source (%lu characters): the compiler refused it in %llu ms: %s", msg_u(source, "length"),
-			    (unsigned long long)compiled / 1000, text);
-		}
+		library_refused(theirs_error, what, compiled, tell, error);
 		return nil;
 	}
-	id data = msg(theirs, "libraryDataContents");           /* ours to release */
-	const void *bytes = data != nil ? (const void *)msg(data, "bytes") : NULL;
-	const size_t size = data != nil ? msg_u(data, "length") : 0;
-	char why[192] = "no data in what the compiler made";
-	struct b2l_mtl_library *ml = bytes != NULL && size != 0 ? mtl->library_new_data(mdev, bytes, size, why, sizeof(why)) : NULL;
-	if (data != nil) {
-		objc_release(data);
-	}
-	objc_release(theirs);
-	if (told++ < 16 || ml == NULL) {
-		say("a library from its source (%lu characters): compiled in %llu ms, %zu bytes, %u functions%s%s", msg_u(source, "length"),
-		    (unsigned long long)compiled / 1000, size, ml != NULL ? mtl->library_count(ml) : 0, ml != NULL ? "" : ": ",
-		    ml != NULL ? "" : why);
-	}
-	if (ml == NULL) {
-		set_error(error, 1, why);
-		return nil;
-	}
-	return library_wrap(ml, "from its source", t0);
+	return library_of_theirs(theirs, what, t0, compiled, tell, error);
 }
 
 typedef void (^library_handler_t)(id library, id error);
@@ -2423,6 +2459,12 @@ function_free(void *p)
 	if (s->library != nil) {
 		objc_release(s->library);
 	}
+	const id kept[] = { s->values, s->returns, s->takes, s->reflection };
+	for (unsigned i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+		if (kept[i] != nil) {
+			objc_release(kept[i]);
+		}
+	}
 }
 
 static void
@@ -2535,6 +2577,9 @@ library_function(id self, id name, id values, id specialized, id *error)
 	f->name = specialized != nil && msg_u(specialized, "length") != 0 ? msg(specialized, "copy") : msg(name, "copy");
 	f->library = objc_retain(self);
 	memcpy(f->given, given, sizeof(given));
+	if (values != nil && mtl->function_stage(mf) < 0) {             /* no shader of its own: others call it */
+		f->values = msg(values, "copy");
+	}
 	return make_object(gFunctionClass, f);
 }
 
@@ -2735,30 +2780,33 @@ reflected_free(struct reflected *r)
 	}
 }
 
-/* one function's table, for this pipeline's constants; NULL: none. *left_out counts what they leave out */
+/* one function's table, for its constants, behind so many bytes (what a pipeline's class wants there, or none); NULL: no table.
+ * *left_out counts what the constants leave out */
 static dispatch_data_t
-reflected_data(id function, unsigned *left_out)
+reflected_data(id function, size_t head, unsigned *left_out)
 {
 	struct b2l_mtl_function *mf = mesa_function(function);
 	size_t size = 0;
 	const void *library = mf != NULL ? mtl->function_library(mf, &size) : NULL;
 	struct b2l_reflection r = library != NULL ? b2l_reflection_find(library, size, mtl->function_name(mf)) :
 	    (struct b2l_reflection){ NULL, 0 };
-	uint8_t *block = r.bytes != NULL ? malloc(B2L_REFLECTION_HEAD + r.length) : NULL;
+	uint8_t *block = r.bytes != NULL ? malloc(head + r.length) : NULL;
 	uint32_t off[B2L_MTL_MOST_ARGUMENTS / 32] = { 0 }, count = 0;
 
 	if (block == NULL) {
 		return NULL;
 	}
-	uint8_t *const copy = block + B2L_REFLECTION_HEAD;
-	b2l_reflection_head(block, r.length);
+	uint8_t *const copy = block + head;
+	if (head != 0) {
+		b2l_reflection_head(block, r.length);
+	}
 	memcpy(copy, r.bytes, r.length);
 	if (mtl->function_arguments_off(mf, off, &count) && b2l_reflection_without(copy, r.length, off, count)) {
 		for (unsigned i = 0; i < B2L_MTL_MOST_ARGUMENTS / 32; i++) {
 			*left_out += (unsigned)__builtin_popcount(off[i]);
 		}
 	}
-	return dispatch_data_create(block, B2L_REFLECTION_HEAD + r.length, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+	return dispatch_data_create(block, head + r.length, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
 }
 
 static id
@@ -2776,8 +2824,8 @@ reflected_ask(struct reflected *r, bool render, id device, const char *names)
 		    "serializedVertexDescriptor:device:options:flags:") :
 		    S("initWithSerializedData:serializedStageInputDescriptor:device:options:flags:");
 		dispatch_data_t one = c != Nil && class_getInstanceMethod(c, with) != NULL ?
-		    reflected_data(r->functions[0], &left_out) : NULL;
-		dispatch_data_t two = one != NULL && r->functions[1] != nil ? reflected_data(r->functions[1], &left_out) : NULL;
+		    reflected_data(r->functions[0], B2L_REFLECTION_HEAD, &left_out) : NULL;
+		dispatch_data_t two = one != NULL && r->functions[1] != nil ? reflected_data(r->functions[1], B2L_REFLECTION_HEAD, &left_out) : NULL;
 
 		/* (3: the arguments, and what the buffers hold) */
 		if (one != NULL && render) {
@@ -2812,6 +2860,462 @@ reflected_give(id pipeline, id *to)
 		id made = msg(pipeline, "reflection");
 		*to = made != nil ? objc_autorelease(objc_retain(made)) : nil;
 	}
+}
+
+/* ---- what a function says of itself (round 177) ---- */
+
+/*
+ * SwiftUI's drawing engine asks each function of an app's own shaders (.colorEffect, .layerEffect) what it takes and gives back before
+ * it joins them into one; Core Image stops the program when a kernel's function answers nothing. Metal's answers come out of its
+ * compiler for the GPU, which there is none of here: what the front end wrote into the module (b2l_mtl.h, function_signature) is made
+ * into the same objects, of Metal's own classes, as its reader of the compiler's answer makes them.
+ */
+static pthread_mutex_t facts_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* an object without its -init...; nil: this iOS has no such class, or it is not made so */
+static id
+raw_object(const char *name, SEL init)
+{
+	Class c = objc_getClass(name);
+	return c != Nil && class_getInstanceMethod(c, init) != NULL ? class_createInstance(c, 0) : nil;
+}
+
+/* the description of a type, ours to release; nil: none can be made (a sampler has none with Metal either) */
+static id
+signature_type(const struct b2l_mtl_signature *s, uint32_t which)
+{
+	const struct b2l_mtl_signature_type *t = which < s->num_types ? &s->types[which] : NULL;
+	const struct b2l_mtl_signature_type *of = t != NULL && t->element < s->num_types ? &s->types[t->element] : NULL;
+	id made = nil, inside = nil;
+	SEL init;
+
+	switch (t != NULL ? t->data_type : 59) {
+	case 1: {                                               /* a struct */
+		init = S("initWithName:offset:dataType:pixelFormat:aluType:indirectArgumentIndex:render_target:raster_order_group:details:");
+		id *members = calloc(t->num_fields + 1, sizeof(id));
+		uint32_t n = 0;
+		for (; members != NULL && n < t->num_fields; n++) {
+			const struct b2l_mtl_signature_field *f = &s->fields[t->first_field + n];
+			id details = signature_type(s, f->type), name = nsstring(f->name);
+			id one = details != nil ? raw_object("MTLStructMemberInternal", init) : nil;
+			if (one != nil) {
+				members[n] = ((id (*)(id, SEL, id, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long,
+				    unsigned long, unsigned long, id))objc_msgSend)(one, init, name, f->offset, s->types[f->type].data_type,
+				    0, 0, 0, 0, 0, details);
+			}
+			objc_release(name);
+			if (details != nil) {
+				objc_release(details);
+			}
+			if (members[n] == nil) {
+				break;
+			}
+		}
+		init = S("initWithMembers:count:typeName:");
+		made = members != NULL && n == t->num_fields ? raw_object("MTLStructTypeInternal", init) : nil;
+		if (made != nil) {
+			id name = nsstring(t->name);
+			made = ((id (*)(id, SEL, const id *, unsigned long, id))objc_msgSend)(made, init, members, n, name);
+			objc_release(name);
+		}
+		for (uint32_t i = 0; members != NULL && i < n; i++) {
+			objc_release(members[i]);
+		}
+		free(members);
+		return made;
+	}
+	case 2:                                                 /* an array */
+		init = S("initWithArrayLength:elementType:stride:pixelFormat:aluType:details:");
+		inside = of != NULL ? signature_type(s, t->element) : nil;
+		made = inside != nil ? raw_object("MTLArrayTypeInternal", init) : nil;
+		if (made != nil) {
+			made = ((id (*)(id, SEL, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, id))objc_msgSend)(
+			    made, init, t->count, of->data_type, of->data_type >= 58 && of->data_type <= 60 ? 0 : of->size, 0, 0, inside);
+		}
+		break;
+	case 58:                                                /* a texture */
+		init = S("initWithDataType:textureType:access:isDepthTexture:");
+		made = of != NULL ? raw_object("MTLTextureReferenceTypeInternal", init) : nil;
+		return made == nil ? nil : ((id (*)(id, SEL, unsigned long, unsigned long, unsigned long, BOOL))objc_msgSend)(made, init,
+		    of->data_type, t->texture_type, t->access, t->depth != 0);
+	case 59:                                                /* a sampler */
+		return nil;
+	case 60:                                                /* a pointer */
+		init = S("initWithElementType:elementTypeDescription:access:alignment:dataSize:elementIsIndirectArgumentBuffer:isConstantBuffer:");
+		inside = of != NULL ? signature_type(s, t->element) : nil;
+		made = inside != nil ? raw_object("MTLPointerTypeInternal", init) : nil;
+		if (made != nil) {
+			made = ((id (*)(id, SEL, unsigned long, id, unsigned long, unsigned long, unsigned long, BOOL, BOOL))objc_msgSend)(
+			    made, init, of->data_type, inside, 0, of->align, of->size, NO, NO);
+		}
+		break;
+	default:
+		init = S("initWithDataType:");
+		made = raw_object("MTLTypeInternal", init);
+		return made != nil ? ((id (*)(id, SEL, unsigned long))objc_msgSend)(made, init, t->data_type) : nil;
+	}
+	if (inside != nil) {
+		objc_release(inside);
+	}
+	return made;
+}
+
+/* one argument, ours to release: bound to nothing, as Metal answers for a function that only others call */
+static id
+signature_argument(const struct b2l_mtl_signature *s, const struct b2l_mtl_signature_field *f)
+{
+	const struct b2l_mtl_signature_type *t = f->type < s->num_types ? &s->types[f->type] : NULL;
+	id made = nil, name = nsstring(f->name), type = nil;
+	SEL init;
+
+	if (t == NULL) {
+		;
+	} else if (t->data_type == 58) {
+		init = S("initWithName:access:isActive:locationIndex:arraySize:dataType:textureType:isDepthTexture:");
+		made = t->element < s->num_types ? raw_object("MTLTextureBindingInternal", init) : nil;
+		if (made != nil) {
+			made = ((id (*)(id, SEL, id, unsigned long, BOOL, unsigned long, unsigned long, unsigned long, unsigned long, BOOL))
+			    objc_msgSend)(made, init, name, t->access, NO, 0, 0, s->types[t->element].data_type, t->texture_type, t->depth != 0);
+		}
+	} else if (t->data_type == 59) {
+		init = S("initWithName:type:access:index:active:arrayLength:");
+		made = raw_object("MTLBindingInternal", init);
+		if (made != nil) {
+			made = ((id (*)(id, SEL, id, unsigned long, unsigned long, unsigned long, BOOL, unsigned long))objc_msgSend)(made, init,
+			    name, 3, 0, 0, NO, 0);
+		}
+	} else if ((type = signature_type(s, f->type)) != nil) {
+		init = S("initWithName:type:access:index:active:arrayLength:typeDescription:");
+		made = raw_object("MTLBindingInternal", init);
+		if (made != nil) {
+			/* (Metal's own numbers for them: a struct, a pointer, a value) */
+			made = ((id (*)(id, SEL, id, unsigned long, unsigned long, unsigned long, BOOL, unsigned long, id))objc_msgSend)(made,
+			    init, name, t->data_type == 1 ? 29 : t->data_type == 60 ? 28 : 18, 0, 0, NO, 0, type);
+		}
+		objc_release(type);
+	}
+	objc_release(name);
+	return made;
+}
+
+/* Under facts_lock. All of it or nothing: a function with an argument missing would be another function. */
+static void
+function_describe(struct function_state *f)
+{
+	static unsigned told;
+	char why[160] = "", name[64];
+
+	if (f->described) {
+		return;
+	}
+	f->described = true;
+	struct b2l_mtl_signature *s = mtl->function_signature(f->mf, why, sizeof(why));
+	if (s != NULL) {
+		static const struct b2l_mtl_signature_type nothing = { .data_type = 61 };      /* MTLDataTypeVoid's place */
+		const struct b2l_mtl_signature none = { .types = (struct b2l_mtl_signature_type *)&nothing, .num_types = 1 };
+		id returns = s->returns != B2L_MTL_NO_TYPE ? signature_type(s, s->returns) : signature_type(&none, 0);
+		CFMutableArrayRef all = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+		uint32_t i = 0;
+		for (; all != NULL && i < s->num_arguments; i++) {
+			id one = signature_argument(s, &s->fields[s->first_argument + i]);
+			if (one == nil) {
+				snprintf(why, sizeof(why), "argument %u cannot be described", i);
+				break;
+			}
+			CFArrayAppendValue(all, (const void *)one);
+			objc_release(one);
+		}
+		if (returns != nil && all != NULL && i == s->num_arguments) {
+			f->returns = returns;
+			f->takes = (id)all;
+		} else {
+			if (why[0] == 0) {
+				snprintf(why, sizeof(why), "what it returns cannot be described");
+			}
+			if (returns != nil) {
+				objc_release(returns);
+			}
+			if (all != NULL) {
+				CFRelease(all);
+			}
+		}
+		free(s);
+	}
+	if ((f->takes != nil || why[0] != 0) && told++ < 12) {
+		cstring(f->name, name, sizeof(name));
+		say("function %s for others to call: %lu arguments%s%s", name, msg_u(f->takes, "count"), why[0] != 0 ? ": " : "", why);
+	}
+}
+
+static id
+function_returns(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct function_state *f = state_of(self);
+	if (f == NULL) {
+		return nil;
+	}
+	pthread_mutex_lock(&facts_lock);
+	function_describe(f);
+	pthread_mutex_unlock(&facts_lock);
+	return f->returns;
+}
+
+static id
+function_takes(id self, SEL _cmd)
+{
+	(void)_cmd;
+	(void)function_returns(self, NULL);
+	struct function_state *f = state_of(self);
+	return f != NULL ? f->takes : nil;
+}
+
+/* -reflectionWithOptions:: what the function binds. From the library's own table, read by Metal, as a pipeline's (above). */
+static id
+function_reflection(id self, SEL _cmd, unsigned long options)
+{
+	(void)_cmd;
+	(void)options;
+	struct function_state *f = state_of(self);
+	if (f == NULL) {
+		return nil;
+	}
+	pthread_mutex_lock(&facts_lock);
+	if (!f->reflected) {
+		SEL init = S("initWithDevice:libReflectionData:functionType:");
+		unsigned left_out = 0;
+		id made = raw_object("MTLFunctionReflectionInternal", init);
+		dispatch_data_t data = made != nil ? reflected_data(self, 0, &left_out) : NULL;
+
+		f->reflected = true;
+		if (data != NULL) {
+			f->reflection = ((id (*)(id, SEL, id, dispatch_data_t, unsigned long))objc_msgSend)(made, init,
+			    msg(f->library, "device"), data, msg_u(self, "functionType"));
+			dispatch_release(data);
+		} else if (made != nil) {
+			object_dispose(made);           /* (nothing in it yet) */
+		}
+	}
+	id made = f->reflection;
+	pthread_mutex_unlock(&facts_lock);
+	return made;
+}
+
+static id
+function_reflection_with(id self, SEL _cmd, unsigned long options, id where)
+{
+	(void)_cmd;
+	(void)where;            /* archives of compiled functions: none are ours */
+	return function_reflection(self, NULL, options);
+}
+
+static void
+function_reflection_async(id self, SEL _cmd, unsigned long options, void (^handler)(id reflection, id error))
+{
+	(void)_cmd;
+	id error = nil, made = function_reflection(self, NULL, options);
+	if (made == nil) {
+		set_error(&error, 5, "the library has no table of this function's arguments");
+	}
+	if (handler != NULL) {
+		handler(made, error);
+	}
+}
+
+/* -vertexAttributes and -stageInputAttributes: SceneKit makes its vertex descriptors of them */
+static id
+function_attributes_as(id self, const char *class_name)
+{
+	struct function_state *f = state_of(self);
+	struct b2l_attribute list[B2L_MTL_MAX_ATTRIBUTES];
+	size_t size = 0;
+	const void *library = f != NULL ? mtl->function_library(f->mf, &size) : NULL;
+	const int stage = f != NULL ? (int)mtl->function_stage(f->mf) : -1;
+	const uint32_t n = library != NULL && (stage == 0 || stage == 5) ?
+	    b2l_function_attributes(library, size, mtl->function_name(f->mf), list, B2L_MTL_MAX_ATTRIBUTES) : 0;
+	CFMutableArrayRef all = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+	SEL init = S("initWithName:attributeIndex:attributeType:flags:");
+
+	for (uint32_t i = 0; all != NULL && i < n; i++) {
+		id one = raw_object(class_name, init), name = nsstring(list[i].name);
+		if (one != nil) {
+			one = ((id (*)(id, SEL, id, unsigned long, unsigned long, unsigned long))objc_msgSend)(one, init, name, list[i].index,
+			    list[i].type, list[i].flags);
+			CFArrayAppendValue(all, (const void *)one);
+			objc_release(one);
+		}
+		objc_release(name);
+	}
+	return all != NULL ? objc_autorelease((id)all) : nil;
+}
+
+static id
+function_vertex_attributes(id self, SEL _cmd)
+{
+	(void)_cmd;
+	return function_attributes_as(self, "MTLVertexAttributeInternal");
+}
+
+static id
+function_stage_attributes(id self, SEL _cmd)
+{
+	(void)_cmd;
+	return function_attributes_as(self, "MTLAttributeInternal");
+}
+
+/* ---- functions joined by a graph (round 177) ---- */
+
+/*
+ * -newLibraryWithStitchedDescriptor:error:: a graph says which function's result is which argument of the next, and the answer is a
+ * library with one function that does it all. SwiftUI's drawing engine makes an app's own effects so, Core Image every filter it draws
+ * with the GPU. Metal's front end joins them without knowing the GPU, as it compiles a source, but only functions of its own classes:
+ * each of ours is asked of a library of its own over the same bytes. What comes out is taken as in the case of a source.
+ */
+static id
+front_function(id device, id function, char *why, size_t room)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	struct function_state *f = mesa_function(function) != NULL ? state_of(function) : NULL;
+	struct library_state *l = f != NULL ? state_of(f->library) : NULL;
+	char name[96];
+	id error = nil, theirs;
+
+	if (l == NULL) {
+		snprintf(why, room, "a function that is not of this device");
+		return nil;
+	}
+	pthread_mutex_lock(&lock);
+	if (l->front == nil) {
+		size_t size = 0;
+		const void *bytes = mtl->function_library(f->mf, &size);
+		dispatch_data_t data = bytes != NULL ? dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : NULL;
+		struct objc_super up = { device, gDeviceBase };
+		if (data != NULL) {
+			l->front = ((id (*)(struct objc_super *, SEL, dispatch_data_t, id *))objc_msgSendSuper)(&up,
+			    S("newLibraryWithData:error:"), data, &error);
+			dispatch_release(data);
+		}
+	}
+	theirs = l->front;
+	pthread_mutex_unlock(&lock);
+	id asked = nsstring(mtl->function_name(f->mf)), made = nil;
+	if (theirs != nil && f->values == nil) {
+		made = ((id (*)(id, SEL, id))objc_msgSend)(theirs, S("newFunctionWithName:"), asked);
+	} else if (theirs != nil) {
+		made = ((id (*)(id, SEL, id, id, id, id, id *))objc_msgSend)(theirs,
+		    S("newFunctionWithName:constantValues:functionCache:specializedName:error:"), asked, f->values, nil, f->name, &error);
+	}
+	objc_release(asked);
+	if (made == nil) {
+		char text[96] = "";
+		cstring(msg(error, "localizedDescription"), text, sizeof(text));
+		snprintf(why, room, "the front end has no function %s%s%s", cstring(f->name, name, sizeof(name)), text[0] != 0 ? ": " : "", text);
+	}
+	return made;
+}
+
+static id
+device_new_library_stitched(id self, SEL _cmd, id descriptor, id *error)
+{
+	(void)_cmd;
+	if (!gpu_ready("newLibraryWithStitchedDescriptor:error:")) {
+		set_error(error, 1, "no Panfrost device");
+		return nil;
+	}
+	char off[4];
+	if (boot_arg_word("b2l_stitch=", off, sizeof(off)) && off[0] == '0') {
+		set_error(error, 1, "functions are not joined here (b2l_stitch=0)");
+		return nil;
+	}
+	static _Atomic unsigned told;
+	const uint64_t t0 = now_us();
+	id given = msg(descriptor, "functions"), theirs_error = nil, theirs = nil;
+	const unsigned long count = msg_u(given, "count");
+	id copy = msg(descriptor, "copy");
+	CFMutableArrayRef functions = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+	CFArrayRef none = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+	char why[256] = "no memory", what[96];
+	unsigned long i = 0;
+
+	snprintf(what, sizeof(what), "a library of %lu functions joined by %lu graphs", count, msg_u(msg(descriptor, "functionGraphs"), "count"));
+	while (copy != nil && functions != NULL && none != NULL && i < count) {
+		id one = front_function(self, msg_at(given, i), why, sizeof(why));
+		if (one == nil) {
+			break;
+		}
+		CFArrayAppendValue(functions, (const void *)one);
+		objc_release(one);
+		i++;
+	}
+	const bool ready = copy != nil && functions != NULL && none != NULL && i == count;
+	const bool tell = told++ < 16;
+	uint64_t from = now_us();
+	if (ready) {
+		struct objc_super up = { self, gDeviceBase };
+		((void (*)(id, SEL, id))objc_msgSend)(copy, S("setFunctions:"), (id)functions);
+		if (responds(copy, "setBinaryArchives:")) {     /* ours hold nothing the front end could use */
+			((void (*)(id, SEL, id))objc_msgSend)(copy, S("setBinaryArchives:"), (id)none);
+		}
+		theirs = ((id (*)(struct objc_super *, SEL, id, id *))objc_msgSendSuper)(&up,
+		    S("newLibraryWithStitchedDescriptor:error:"), copy, &theirs_error);
+	}
+	from = now_us() - from;
+	if (copy != nil) {
+		objc_release(copy);
+	}
+	if (functions != NULL) {
+		CFRelease(functions);
+	}
+	if (none != NULL) {
+		CFRelease(none);
+	}
+	if (!ready) {
+		say("%s: %s", what, why);
+		set_error(error, 1, why);
+		return nil;
+	}
+	if (theirs == nil) {
+		library_refused(theirs_error, what, from, tell, error);
+		return nil;
+	}
+	return library_of_theirs(theirs, what, t0, from, tell, error);
+}
+
+struct stitched_call {
+	id device, descriptor;
+	library_handler_t handler;
+};
+
+static void
+stitched_run(void *p)
+{
+	struct stitched_call *c = p;
+	id error = nil;
+	void *pool = objc_autoreleasePoolPush();
+	id library = device_new_library_stitched(c->device, NULL, c->descriptor, &error);
+	c->handler(library, error);
+	if (library != nil) {
+		objc_release(library);
+	}
+	Block_release(c->handler);
+	objc_release(c->descriptor);
+	objc_release(c->device);
+	free(c);
+	objc_autoreleasePoolPop(pool);
+}
+
+static void
+device_new_library_stitched_async(id self, SEL _cmd, id descriptor, library_handler_t handler)
+{
+	(void)_cmd;
+	struct stitched_call *c = handler != NULL ? calloc(1, sizeof(*c)) : NULL;
+	if (c == NULL) {
+		return;
+	}
+	c->device = objc_retain(self);
+	c->descriptor = msg(descriptor, "copy");
+	c->handler = Block_copy(handler);
+	dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), c, stitched_run);
 }
 
 /* ---- render pipelines ---- */
@@ -7030,8 +7534,14 @@ register_object_classes(Class device)
 		class_addMethod(c, S("functionType"), (IMP)function_type, "Q@:");
 		class_addMethod(c, S("bitCodeHash"), (IMP)function_bitcode_hash, "r^{?=[32C]}@:");
 		class_addMethod(c, S("functionConstantsDictionary"), (IMP)function_constants_dictionary, "@@:");
-		class_addMethod(c, S("vertexAttributes"), (IMP)function_empty_array, "@@:");
-		class_addMethod(c, S("stageInputAttributes"), (IMP)function_empty_array, "@@:");
+		class_addMethod(c, S("vertexAttributes"), (IMP)function_vertex_attributes, "@@:");
+		class_addMethod(c, S("stageInputAttributes"), (IMP)function_stage_attributes, "@@:");
+		class_addMethod(c, S("returnType"), (IMP)function_returns, "@@:");
+		class_addMethod(c, S("arguments"), (IMP)function_takes, "@@:");
+		class_addMethod(c, S("reflectionWithOptions:"), (IMP)function_reflection, "@@:Q");
+		class_addMethod(c, S("reflectionWithOptions:binaryArchives:"), (IMP)function_reflection_with, "@@:Q@");
+		class_addMethod(c, S("reflectionWithOptions:pipelineLibrary:"), (IMP)function_reflection_with, "@@:Q@");
+		class_addMethod(c, S("reflectionWithOptions:completionHandler:"), (IMP)function_reflection_async, "v@:Q@?");
 		class_addMethod(c, S("patchType"), (IMP)object_zero, "Q@:");
 		class_addMethod(c, S("patchControlPointCount"), (IMP)object_zero, "q@:");
 		class_addMethod(c, S("options"), (IMP)object_zero, "Q@:");
@@ -7070,6 +7580,10 @@ register_object_classes(Class device)
 		class_addMethod(device, S("newLibraryWithSource:options:compilerTask:error:"), (IMP)device_new_library_source, "@@:@@@^@");
 		class_addMethod(device, S("newLibraryWithSource:options:compilerTask:completionHandler:"),
 		    (IMP)device_new_library_source_async, "v@:@@@@?");
+		/* (newLibraryWithDescriptor:..., the older name of both, sends these) */
+		class_addMethod(device, S("newLibraryWithStitchedDescriptor:error:"), (IMP)device_new_library_stitched, "@@:@^@");
+		class_addMethod(device, S("newLibraryWithStitchedDescriptor:completionHandler:"),
+		    (IMP)device_new_library_stitched_async, "v@:@@?");
 		class_addMethod(device, S("newDefaultLibrary"), (IMP)device_new_default_library, "@@:");
 		class_addMethod(device, S("newDefaultLibraryWithBundle:error:"), (IMP)device_new_default_library_bundle,
 		    "@@:@^@");

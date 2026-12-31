@@ -233,6 +233,61 @@ b2l_reflection_without(uint8_t *b, size_t n, const uint32_t *off, uint32_t count
 }
 
 /*
+ * Round 177: what a function takes from a vertex descriptor ([[attribute(n)]] of its [[stage_in]]), for -vertexAttributes and
+ * -stageInputAttributes. The function's entry says (OFFT, its first number) where its public facts are in the section the header has
+ * at 0x28; among them VATT is a count and, for each, a name, a zero and two bytes (the index, and three marks above it: 13 a patch's,
+ * 14 a control point's, 15 used), and VATY a count and the types, a byte each (MTLDataType). How many; at most `most' are written.
+ */
+struct b2l_attribute {
+	const char *name;               /* in the library */
+	uint32_t index, type;
+	uint32_t flags;                 /* as Metal's classes keep them: 1 used, 2 a patch's, 4 a control point's */
+};
+
+static inline uint32_t
+b2l_function_attributes(const uint8_t *library, size_t size, const char *name, struct b2l_attribute *out, uint32_t most)
+{
+	const uint8_t *after, *value = b2l_reflection_entry(library, size, name, "OFFT", 24, &after);
+	const uint64_t mine = value != NULL ? b2l_reflection_number(value, 8) : UINT64_MAX;
+	const uint64_t section = value != NULL ? b2l_reflection_number(library + 0x28, 8) : UINT64_MAX;
+	size_t names = 0, types = 0;
+
+	if (value == NULL || section > size || mine > size - section || size - section - mine < 4) {
+		return 0;
+	}
+	const uint8_t *at = library + section + mine;
+	const uint64_t held = b2l_reflection_number(at, 4);
+	if (held > size - section - mine - 4) {
+		return 0;
+	}
+	const uint8_t *const end = at + 4 + held;
+	const uint8_t *vatt = b2l_reflection_field(at + 4, end, "VATT", &names), *vaty = b2l_reflection_field(at + 4, end, "VATY", &types);
+	if (vatt == NULL || vaty == NULL || names < 2 || types < 2) {
+		return 0;
+	}
+	const uint32_t count = (uint32_t)b2l_reflection_number(vatt, 2);
+	const uint8_t *const names_end = vatt + names;
+	if (count > most || count != b2l_reflection_number(vaty, 2) || count > types - 2) {
+		return 0;
+	}
+	vatt += 2;
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *const zero = memchr(vatt, 0, (size_t)(names_end - vatt));
+
+		if (zero == NULL || names_end - zero < 3) {
+			return 0;
+		}
+		const uint32_t word = (uint32_t)b2l_reflection_number(zero + 1, 2);
+		out[i] = (struct b2l_attribute){
+			.name = (const char *)vatt, .index = word & 0x1fff, .type = vaty[2 + i],
+			.flags = word >> 15 | (word >> 13 & 1) << 1 | (word >> 14 & 1) << 2,
+		};
+		vatt = zero + 3;
+	}
+	return count;
+}
+
+/*
  * What Metal.framework wants before a table (its _MTLNewReflectionBlock): a mark, then where four things are and how long: an old
  * kind of table, the table, the table when a device is emulated, and what the GPU's own compiler plug-in has to add. The table is
  * told twice, as Metal tells it; the others are not there. Without this the table would be read as the plug-in's too.

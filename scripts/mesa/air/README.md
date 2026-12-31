@@ -65,4 +65,5 @@ made in a commit of its own so the difference from upstream stays readable:
   their heads), and with them `air_to_nir()` is the loop that translates a module
   again and `air_translate_module()` what it was. `ret_numbers()`: what a function
   returns, nested or an array. `resolve_pointer_phi()`: edges that go back. `nir_run.h`,
-  `air2nir --run`: a shader run with its memory.
+  `air2nir --run`: a shader run with its memory. `air_signature.c`: what a
+  [[stitchable]] function takes and returns, without translating it.

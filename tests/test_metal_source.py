@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 m = (ROOT / "userspace/b2l-metal.c").read_text(encoding="utf-8")
-start = m.index("static id\ndevice_new_library_source(id self, SEL _cmd, id source, id options, id task, id *error)\n{")
+start = m.index("static id\nlibrary_of_theirs(")
 whole = m[start:m.index("static id\ndevice_new_default_library_bundle(", start)]
 for need in ('S("newLibraryWithSource:options:compilerTask:error:"), (IMP)device_new_library_source, "@@:@@@^@")',
              '(IMP)device_new_library_source_async, "v@:@@@@?")'):
@@ -93,7 +93,7 @@ int main(void) {
 		assert((l != nil) == (kind == GOOD) && (!with_them || (e != nil) == (kind != GOOD)) && alive == 4 + (kind == GOOD));
 		if (kind == GOOD) assert(!strcmp(l->what, "ours")); if (l) objc_release(l);
 		if (kind == REFUSED) assert(strstr(last, "line one line two") && !strchr(last, '\n'));
-		if (kind == NOT_READ) assert(strstr(last, ": not read")); if (kind == NO_DATA) assert(strstr(last, "no data"));
+		if (kind == NOT_READ) assert(strstr(last, "(40 characters): compiled in") && strstr(last, ": not read")); if (kind == NO_DATA) assert(strstr(last, "no data"));
 		answers = 0; device_new_library_source_async(device, 0, source, o, t, handler);
 		assert(answers == 0 && waiting && copies == 1 && source->held == 2 && device->held == 2 && (!with_them || (options->held == 2 && task->held == 2)));
 		void (*f)(void *) = waiting; waiting = NULL; f(with);
@@ -104,6 +104,7 @@ int main(void) {
 	ready = false; id e = nil; assert(device_new_library_source(device, 0, source, nil, nil, &e) == nil && e && alive == 4);
 	ready = true; kind = GOOD; for (int i = 0; i < 100; i++) objc_release(device_new_library_source(device, 0, source, nil, nil, NULL));
 	assert(said <= 17 + 8);
+	const unsigned before = said; kind = NOT_READ; assert(device_new_library_source(device, 0, source, nil, nil, NULL) == nil && said == before + 1);
 	return 0;
 }
 """
@@ -123,12 +124,13 @@ assert r.returncode == 0, (r.stdout or "") + (r.stderr or "")
 broken = [
     ("	objc_release(theirs);\n", ""),
     ("		objc_release(data);\n", "		;\n"),
-    ("			*error = theirs_error;\n", "			*error = nil;\n"),
+    ("		*error = theirs_error;\n", "		*error = nil;\n"),
     ("	c->handler(library, error);\n", "	c->handler(library, nil);\n"),
     ("	Block_release(c->handler);\n", ""),
     ("		objc_release(library);\n", "		;\n"),
     ("	c->device = objc_retain(self);\n", "	c->device = self;\n"),
-    ("if (told++ < 16 || ml == NULL) {", "if (true) {"),
+    ("const bool tell = told++ < 16;", "const bool tell = true; (void)told;"),
+    ("	if (tell || ml == NULL) {", "	if (tell) {"),
 ]
 for old, new in broken:
     assert whole.count(old) == 1, old

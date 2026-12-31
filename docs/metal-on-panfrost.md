@@ -2323,9 +2323,9 @@ through that.
   address it is; one that cannot be followed is refused, with its name.
 - The linked function's constants are its own: it is made with the values it was asked for with, before it is joined.
 - Two pipelines with the same shader and different linked functions are two shaders in the cache on the phone.
-- Not here: `functions` and `binaryFunctions` with visible function tables, `groups`, and `newLibraryWithStitchedDescriptor:`, which
-  SwiftUI's own shaders of a program would want. So does CoreImage for every filter it draws with the GPU (`newLibraryWithDescriptor:` with an
-  `MTLStitchedLibraryDescriptor`, a graph of functions): from round 170 on a context nobody gave a device to draws with the processor
+- Not here: `functions` and `binaryFunctions` with visible function tables, and `groups`. `newLibraryWithStitchedDescriptor:`, which SwiftUI's own
+  shaders of a program want, and CoreImage for every filter it draws with the GPU (`newLibraryWithDescriptor:` with an
+  `MTLStitchedLibraryDescriptor`, a graph of functions), came with round 177 (below). Until then: from round 170 on a context nobody gave a device to draws with the processor
   (`scripts/fix-coreimage.py`, `docs/what-remains.md`, "The empty icons"); one made with a device of the program's own still cannot draw.
 
 ### Round 160 (boot 176): a local that could hold a pointer and holds numbers
@@ -2433,3 +2433,32 @@ was a wrong instruction without a word):
 - *The layer a vertex function chooses* is not written at all: a pass has one.
 - Left: eight histogram kernels of Metal Performance Shaders need a register more than an instruction word can name (`bi_pack.c`, "cannot read 3 and
   write 2"). That is in Mesa's scheduler, and was there before.
+
+### Round 177: functions joined by a graph, and what a function says of itself
+
+`newLibraryWithStitchedDescriptor:` (and `newLibraryWithDescriptor:`, its older name, which sends it) is asked with a graph: this function's result is
+that one's second argument, and so on. RenderBox makes an app's own SwiftUI effects so (`.colorEffect`, `.layerEffect`; its library has 22 small
+functions, `RB::stitch::*`, for the pieces between), and CoreImage every filter it draws with the GPU. Metal's front end joins the functions
+into one module without knowing the GPU, as it compiles a source (round 172), but it wants functions of its own classes:
+
+1. each function of the descriptor is asked of a library of Metal's own over the same bytes, made once for each library of ours, with the same
+   constants and the same name;
+2. the base class's own method joins them, in Apple's compiler service; archives of compiled functions are left out, for ours hold none of it;
+3. what comes out is a `.metallib`, opened as one from a source is.
+
+`mtl M2: a library of 9 functions joined by 1 graphs: compiled in 35 ms, 9120 bytes, 1 functions` is a good one (the first 16 of a process); the same
+line with a reason at its end is a refusal. **To leave it out: `b2l_stitch=0` among the boot arguments**; the caller is told so then, as before this
+round it was told by the base class. Seen to work only against stand-ins on a computer: nothing here has Apple's compiler service.
+
+Before it joins them, RenderBox asks each function what it takes, and CoreImage stops the program when a kernel's functions do not answer.
+`-returnType` and `-arguments` come from the module's own metadata now (`air.stitching_info`, `air_signature.c`; `b2l_mtl.h` version 16) as objects
+of Metal's classes, made as Metal makes them of its compiler's answer. All or nothing: an argument that cannot be described leaves both empty and
+says so (`mtl M2: function NAME for others to call: ...`). Read on a computer for all 22 of RenderBox and the seven of the icons (`glassHighlight` ...).
+
+`-reflectionWithOptions:` answers with the library's table of what the function binds, read by Metal as a pipeline's is (round 152), without
+what its constants leave out. `-vertexAttributes` and `-stageInputAttributes` (SceneKit) were always empty; the library has them too, with
+their names, places and types. A constant that leaves an attribute out does not take it from that list.
+
+The list of protocols our classes declare had 96 places, and 48 are in use in every process. A protocol past the last would have been declared and not
+listed, and a method of it that is not made would have ended the process instead of answering zero. It grows now. The other list, of the methods
+said to be missing, says nothing more when it is full: before, it would have said everything each time.

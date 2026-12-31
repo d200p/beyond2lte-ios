@@ -3884,6 +3884,82 @@ function_constant(struct b2l_mtl_function *f, uint32_t which, struct b2l_mtl_con
 	return true;
 }
 
+/* b2l_mtl.h, version 16 */
+static char *
+kept_text(char **at, const char *text)
+{
+	char *const to = *at;
+	const size_t size = text != NULL ? strlen(text) + 1 : 1;
+	memcpy(to, text != NULL ? text : "", size);
+	*at += size;
+	return to;
+}
+
+static struct b2l_mtl_signature *
+function_signature(struct b2l_mtl_function *f, char *why, size_t why_size)
+{
+	/* the two are one shape, told twice so that iOS's side needs no header of the translator */
+	_Static_assert(sizeof(struct b2l_mtl_signature_type) == sizeof(struct air_signature_type) &&
+	    sizeof(struct b2l_mtl_signature_field) == sizeof(struct air_signature_field) &&
+	    sizeof(struct b2l_mtl_signature) == sizeof(struct air_signature) &&
+	    offsetof(struct b2l_mtl_signature_type, depth) == offsetof(struct air_signature_type, depth) &&
+	    offsetof(struct b2l_mtl_signature_type, element) == offsetof(struct air_signature_type, element) &&
+	    offsetof(struct b2l_mtl_signature_field, type) == offsetof(struct air_signature_field, type) &&
+	    offsetof(struct b2l_mtl_signature, returns) == offsetof(struct air_signature, returns), "as nir_air.h has them");
+	struct b2l_mtl_signature *out = NULL;
+
+	why[0] = 0;
+	if (f == NULL) {
+		return NULL;
+	}
+	void *mem = ralloc_context(NULL);
+	const struct air_metallib_function *mf = &f->library->lib.functions[f->index];
+	modules_reading(f->library->dev, 1);
+	const struct air_module *module = library_module(f->library, f->index);
+	const char *error = NULL;
+	if (module == NULL) {
+		module = air_module_open(mem, mf->bitcode, mf->bitcode_size, &error);
+	}
+	const struct air_signature *s = module != NULL ? air_module_signature_of(mem, module, mf->name, &error) : NULL;
+	modules_reading(f->library->dev, -1);
+	if (error != NULL) {
+		say(why, why_size, "%s", error);
+	}
+	if (s != NULL) {
+		const size_t types = s->num_types * sizeof(*s->types), fields = s->num_fields * sizeof(*s->fields);
+		size_t names = 0;
+		for (uint32_t i = 0; i < s->num_types; i++) {
+			names += (s->types[i].name != NULL ? strlen(s->types[i].name) : 0) + 1;
+		}
+		for (uint32_t i = 0; i < s->num_fields; i++) {
+			names += (s->fields[i].name != NULL ? strlen(s->fields[i].name) : 0) + 1;
+		}
+		out = malloc(sizeof(*out) + types + fields + names);
+		if (out != NULL) {
+			memcpy(out, s, sizeof(*out));
+			out->types = (struct b2l_mtl_signature_type *)(out + 1);
+			out->fields = (struct b2l_mtl_signature_field *)((char *)out->types + types);
+			char *at = (char *)out->fields + fields;
+			if (types != 0) {
+				memcpy(out->types, s->types, types);
+			}
+			if (fields != 0) {
+				memcpy(out->fields, s->fields, fields);
+			}
+			for (uint32_t i = 0; i < out->num_types; i++) {
+				out->types[i].name = kept_text(&at, s->types[i].name);
+			}
+			for (uint32_t i = 0; i < out->num_fields; i++) {
+				out->fields[i].name = kept_text(&at, s->fields[i].name);
+			}
+		} else {
+			say(why, why_size, "no memory");
+		}
+	}
+	ralloc_free(mem);
+	return out;
+}
+
 static int32_t
 function_argument_buffer(struct b2l_mtl_function *f, uint32_t buffer, const uint32_t *path, uint32_t steps,
     struct b2l_mtl_argument_member *members, uint32_t max, uint32_t *size, char *why, size_t why_size)
@@ -9657,6 +9733,7 @@ static const struct b2l_mtl_api api = {
 	.function_arguments_off = function_arguments_off,
 	.function_constant = function_constant,
 	.function_linked = function_linked,
+	.function_signature = function_signature,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
@@ -9664,5 +9741,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 15 add to the end */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 16 add to the end */
 }

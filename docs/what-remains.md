@@ -150,7 +150,7 @@ common is the shape: the battery and SOS are low, the lock and Bluetooth narrow.
 `rasterizeImageUsingRenderBlock:`) draws a symbol that is less than 32 pixels wide or high twice as large and has CoreImage make it smaller
 (`CIAppleSmithGossettScale`), in a context asked for with nothing said, `[[CIContext alloc] init]`. Without a Metal device that is nil, which
 is the 20th of December; with ours it is a context that cannot draw, since CoreImage makes its programs with
-`newLibraryWithDescriptor:` and an `MTLStitchedLibraryDescriptor`, which is not translated. No picture, no layer, no icon; and Bluetooth's at 60
+`newLibraryWithDescriptor:` and an `MTLStitchedLibraryDescriptor`, which was not translated (until round 177: `docs/metal-on-panfrost.md`). No picture, no layer, no icon; and Bluetooth's at 60
 points is whole because there it is wider than 32 pixels.
 
 It is not only the icons: Camera, Safari, Maps and `mediaanalysisd` have asked for such a context too and got none ("No Metal renderer available",
