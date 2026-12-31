@@ -375,6 +375,13 @@ the GPU needed 2.2 ms and six jobs a picture, as for a Home Screen. Another run 
 The Home pages gave 43.0 the first time on boot 181, with Maps, Safari and a page of video open behind: 443 pictures a refresh late, all of them
 begun late by iOS. With those closed, 58.1. In the Control Center 300 late pictures of 339 waited for the GPU, 78 jobs each.
 
+*Read again in round 177: those 43.0 are a film, not a fault.* In the same half minute the video block gave out 519 pictures and the page's sound ran for 19.45 s: the page's
+video was playing, and nearly nothing but it changed on the display for half of the time. 443 pictures 33 ms apart are 14.8 s and 754 at 17 ms are 12.6: together the 28 s in
+which something moved. With the apps closed the same gestures moved the display for 19 s. The GPU needed 3.2 ms a picture, three were later than two refreshes, and
+none of it was other programs' work on the GPU (7 us a picture). Three of the four low half minutes of boot 182 (37.1, 41.7, 44.9) have a camera's viewfinder in them, 30 a second too; the fourth (41.2)
+has Maps at work and says no more. What cannot be known from these logs: whether a gesture itself was slower while the video played, because a picture is counted and not
+who asked for it. To measure the Home, stop the video first; to measure the video, look at `B2L MFC` and not at pictures a second.
+
 `B2L FB TOLD` starts well and does not stay so: 93 of the first 100 pictures at the refresh iOS had asked for, 51 % of 14 400 (39 % one after it,
 10 % later). Pictures drawn while nothing hurries are in that count; which of the two it is has not been looked at.
 

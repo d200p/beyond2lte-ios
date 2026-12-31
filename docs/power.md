@@ -438,7 +438,7 @@ explanation is wrong and the line says so.
 
 Read against Samsung's driver once more (order and times only): 3.0 V, 1.8 V and 1.6 V up in this order and down in the other; 10 ms; the reset up; 5 ms, and 5 more before
 the first word; 10 ms after the word to wake; 120 ms after the word to sleep before anything is taken away. Ours are the same or longer. One thing differs: there the reset
-goes up while the link's wires are still off and they wake after it, here they are awake first. Both are right by the panel's own rules, and ours is what brought the
+goes up while the link's wires are still off and they wake after it, here they are awake first. Ours is what brought the
 panel back in boot 192; the stock order is now the third and last thing a silent panel is offered. The chip's guard against a short is set for a lit panel by the boot
 loader and never touched.
 
