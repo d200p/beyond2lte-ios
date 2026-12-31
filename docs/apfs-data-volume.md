@@ -279,3 +279,24 @@ copied; so does the log's line of who writes.
 
 `scripts/data-volume/apfs_space.py` holds the count of each block to the number of files that name it. Tests: `tests/test_apfs_rw.py`,
 cases `shared` and `apart`, and the runs at random `cloned`.
+
+## Round 176: the old root's 48 GiB (not done on a phone yet)
+
+`scripts/data-volume/grow-volume.py` gives the room of the HFS+ root, which nothing has started from since round 152, to the data
+volume, as a third piece after its two: no block of the container changes its number, so nothing of it is moved, the system volume
+inside it included. No kernel is needed for it: builds from 146 on read three pieces and start from the APFS root. The ones up to 145
+start from the HFS+ root, and are lost with it.
+
+A container is as large as its space manager says, and that keeps a bitmap for each 128 MiB. More of them need a larger pool
+(3 x (chunks + their lists)), and a pool lies in one run: the new one is at the start of the new room, with every bitmap copied into
+it, and the old one becomes free. That, a new checkpoint and the superblock are some thirty blocks of 4 KiB on an empty volume, and
+one more for each 128 MiB in use.
+
+`try WORK COPIER` makes all of it here over what the phone has, and counts every block before and after: it writes nothing. `push
+WORK` writes it, each part on the flash and read back before the next: the pool, in room no description names yet (from here on the
+HFS+ root is lost); the root's volume header, which from then on says 4 MiB -- the kernel wants an HFS volume there to believe in two
+roots, and holds the pieces to its size; the description, longer than its container, as the kernel allows; the checkpoint; block 0;
+the superblock. Up to that last block the phone starts with the volume as it was.
+
+`apfs_w.c` took a container's size from block 0, which is written before the superblock here: now from the live superblock, as the
+reader always did. Test: `tests/test_grow_volume.py`, on containers the driver has used at random.

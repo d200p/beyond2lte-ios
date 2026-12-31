@@ -478,7 +478,7 @@ class Container:
         (d["spaceman_oid"], d["omap_oid"], d["reaper_oid"]) = struct.unpack_from("<QQQ", blk, 152)
         d["max_file_systems"] = struct.unpack_from("<I", blk, 180)[0]
         d["fs_oid"] = list(struct.unpack_from("<100Q", blk, 184))
-        _, _, _, d["xid"] = obj_hdr(blk)
+        _, d["xid"], _, _ = obj_hdr(blk)
         return d
 
     def _newest_superblock(self):

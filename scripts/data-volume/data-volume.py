@@ -819,7 +819,8 @@ def hfs_size(h):
     return struct.unpack_from('>II', h, 40)[0] * struct.unpack_from('>II', h, 40)[1] if h[:2] in (b'H+', b'HX') else 0
 
 
-def check(phone):
+def check(phone, grown=False):
+    """Which root starts. GROWN: for who only reads, a second root made small (grow-volume.py) will do"""
     selector = phone.read(SELECTOR, 16)
     first, second = hfs_size(phone.read(1024, 512)), hfs_size(phone.read(ROOT2 + 1024, 512))
     print('userdata: %.1f GiB; starts root %s' % (phone.size / GIB, selector[14:15].decode(errors='replace')))
@@ -827,7 +828,9 @@ def check(phone):
     print('second root (33 to 81 GiB): %s' % ('an HFS volume of %.1f GiB' % (second / GIB) if second else 'none'))
     d = phone.read(DATA_AT, 4096)
     print('data volume: %s' % ('described' if d[:14] == b'B2L-DATA-APFS=' else 'none'))
-    if selector != b'B2L-ROOT-SLOT=1\n' or second != ROOT2_END - ROOT2:
+    if second == 4 << 20:
+        print('(its room is the data volume\'s now: there is no HFS+ root to go back to)')
+    if selector != b'B2L-ROOT-SLOT=1\n' or not (second == ROOT2_END - ROOT2 or grown and second == 4 << 20):
         raise SystemExit('the second root is not the one that starts, or is not of 48 GiB: nothing may be moved')
     return first
 

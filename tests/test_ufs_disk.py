@@ -607,6 +607,15 @@ static void data_volume_tests(void){
  /* A device error in the second piece: what was done is told. */
  fault_write_call=0;memset(back,1,sizeof(back));read_calls=0;fault_call=2;
  assert(b2l_view_io(&b2l_views[B2L_DATA_VIEW],32*GIB-8192,16384,0,back,&done)==EIO&&done==8192);fault_call=0;
+ /* Round 176: the second root made small, and what it was a third piece (grow-volume.py): beside the four MiB, never in them. */
+ const uint64_t three[3][2]={{0,32*GIB},{65*GIB,4*GIB},{33*GIB+(16<<20),32*GIB-(16<<20)}},in_it[3][2]={{0,32*GIB},{65*GIB,4*GIB},{33*GIB+(4<<20)-4096,GIB}};
+ big_fixture("B2L-ROOT-SLOT=1\n",part);memset(window[0],0,sizeof(window[0]));big_hfs(3,4<<20);describe('1',3,three);big_expect(34*GIB,4<<20);
+ assert(b2l_data.pieces==3&&b2l_data.bytes==68*GIB-(16<<20)&&!b2l_publish(B2L_DATA_VIEW,0,b2l_data.bytes)&&b2l_ufs_data_disk(&bytes)&&bytes==68*GIB-(16<<20));
+ describe('1',2,both);big_expect(34*GIB,4<<20);assert(b2l_data.pieces==2);               /* (a power cut before the description: as before) */
+ { struct b2l_data_volume v;describe('1',3,in_it);
+ const char*said=b2l_data_volume_read(window[2]+4096,window[0]+1024,window[3]+1024,1,part,&v);assert(said&&!strcmp(said,"a piece reaches a root that is there")); }
+ big_fixture("B2L-ROOT-SLOT=1\n",part);memset(window[0],0,sizeof(window[0]));describe('1',3,three);data_refused("a piece reaches a root that is there");
+ big_fixture("B2L-ROOT-SLOT=1\n",part);memset(window[0],0,sizeof(window[0]));describe('1',2,both);big_expect(34*GIB,32*GIB);
  /* The first root: nothing described for it. */
  window[2][14]='0';big_hfs(0,32*GIB);big_expect(GIB,32*GIB);assert(!b2l_data.pieces);
  /* What is refused, and that the root is then as before. */

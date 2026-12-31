@@ -517,9 +517,9 @@ class PhoneSystem(d.PhoneData):
         self.phone, self.path = phone, 'phone'
 
 
-def check(phone):
+def check(phone, grown=False):
     """The phone's state; the place kept, in bytes of the partition (None: there is none)"""
-    d.check(phone)
+    d.check(phone, grown)
     block = phone.read(SYSTEM_AT, BS)
     pieces = pieces_said(block)
     print('system volume: %s' % ('described, %.2f GiB from %.2f GiB: it starts' % (sum(n for _, n in pieces) / (1 << 30),
@@ -640,11 +640,11 @@ def main(a):
     elif cmd == 'push':
         push(*a)
     elif cmd == 'check':
-        check(d.Phone())
+        check(d.Phone(), True)
     elif cmd in ('off', 'on'):
         phone = d.Phone()
         phone.work = a[0]
-        place = check(phone)
+        place = check(phone, cmd == 'on')           # (off: only where there still is an HFS+ root to start)
         if not place:
             raise SystemExit('no place is kept')
         if cmd == 'on':

@@ -66,6 +66,7 @@ python3 tests/test_mfc_session.py #140
 python3 tests/test_apfs_rw.py #190
 python3 tests/test_mfc_driver.py #110
 python3 tests/test_apfs_volume.py #133
+python3 tests/test_grow_volume.py
 python3 tests/test_shub.py #112
 python3 tests/test_gnss_pipe.py #111
 python3 tests/test_haptic.py #32
