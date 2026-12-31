@@ -113,6 +113,10 @@ python3 tests/test_patch_names.py
 python3 tests/test_sha1_provider.py
 python3 tests/test_panic_log.py
 python3 tests/test_aks_core.py
+python3 tests/test-aks-adapter.py
+python3 tests/test-aks-client.py
+python3 tests/test_code_crypto.py
+python3 tests/test_code_engine.py
 python3 tests/test_backlight_model.py
 python3 tests/test_backlight_withdraw.py
 python3 tests/test_usb_gadget.py

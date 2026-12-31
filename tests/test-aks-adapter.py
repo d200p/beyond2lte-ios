@@ -4,7 +4,7 @@
 from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parents[1]; arm=root/'xnu-overlay/iokit/Kernel/arm'
-s=(arm/'B2LKeyStore.cpp').read_text();start=s.index('static IOReturn result_code(');end=s.index('IOReturn AppleKeyStoreUserClient::externalMethod',start)
+s=(arm/'B2LKeyStore.cpp').read_text();start=s.index('static IOReturn result_code(');end=s.index('static bool b2l_aks_fetch(',start)
 pre=r'''
 #include <cassert>
 #include <cstring>
@@ -15,12 +15,14 @@ extern "C" {
 #include "b2l_aks_core.h"
 }
 using IOReturn=int;using IOByteCount=size_t;
-enum {kIOReturnSuccess=0,kIOReturnUnsupported=1,kIOReturnBadArgument=2,kIOReturnNotOpen=3,kIOReturnNotFound=4,kIOReturnNoSpace=5,kIOReturnError=6};
+enum {kIOReturnSuccess=0,kIOReturnUnsupported=1,kIOReturnBadArgument=2,kIOReturnNotOpen=3,kIOReturnNotFound=4,kIOReturnNoSpace=5,kIOReturnError=6,kIOReturnNotPermitted=7,kIOReturnNoMemory=8,kIOReturnIOError=9};
+static void memset_s(void*p,size_t n,int,size_t){memset(p,0,n);}
+static const b2l_aks_caller who={nullptr,nullptr,true};
 struct Descriptor { int prepare(int){return 0;} int complete(int){return 0;}
- uint8_t data[256]={};size_t length=0;bool shortRead=false,shortWrite=false;
+ uint8_t data[512]={};size_t length=0;bool shortRead=false,shortWrite=false;
  size_t getLength(){return length;}
- size_t readBytes(size_t,void*out,size_t n){if(shortRead)return 0;assert(n<=256);memcpy(out,data,n);return n;}
- size_t writeBytes(size_t,const void*in,size_t n){if(shortWrite)return 0;assert(n<=256);memcpy(data,in,n);return n;}
+ size_t readBytes(size_t,void*out,size_t n){if(shortRead)return 0;assert(n<=512);memcpy(out,data,n);return n;}
+ size_t writeBytes(size_t,const void*in,size_t n){if(shortWrite)return 0;assert(n<=512);memcpy(data,in,n);return n;}
 };
 struct IOExternalMethodArguments {
  uint32_t asyncWakePort=0,asyncReferenceCount=0;void*structureVariableOutputData=nullptr;
@@ -36,13 +38,15 @@ pre+='\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(root/'xnu-overlay/iokit/K
 post=r'''
 static void empty(IOExternalMethodArguments&a){assert(!a.scalarOutputCount&&!a.structureOutputSize&&!a.structureOutputDescriptorSize);}
 int main(){
- b2l_aks_client state; b2l_aks_client_init(&state);IOExternalMethodArguments a;
+ b2l_aks_client state; b2l_aks_client_init(&state);
+#define b2l_aks_external(state,selector,a) b2l_aks_external(state,&who,selector,a)
+IOExternalMethodArguments a;
  assert(b2l_aks_external(&state,0,&a)==kIOReturnSuccess&&state.opened);empty(a);
  uint64_t guarded[3]={0xbadcafe,0xa5a5,0xbadcafe};a.scalarOutput=&guarded[1];a.scalarOutputCount=1;
  assert(b2l_aks_external(&state,14,&a)==0&&a.scalarOutputCount==1&&guarded[1]==0&&guarded[0]==0xbadcafe&&guarded[2]==0xbadcafe);
  uint64_t handle=0;a={};a.scalarInput=&handle;a.scalarInputCount=1;a.scalarOutput=&guarded[1];a.scalarOutputCount=1;
  assert(b2l_aks_external(&state,7,&a)==0&&guarded[1]==4);
- handle=1;a.scalarOutputCount=1;assert(b2l_aks_external(&state,7,&a)==kIOReturnNotFound);empty(a);
+ handle=1;a.scalarOutputCount=1;assert(b2l_aks_external(&state,14,&a)==kIOReturnNotFound);empty(a);
  /* The actual adapter must copy only12 DER bytes, even for native4096 capacity. */
  for(unsigned sel=17;sel<=35;sel+=18){
   uint8_t bytes[4098];memset(bytes,0xa5,sizeof bytes);handle=0;
@@ -59,18 +63,25 @@ int main(){
  /* Missing buffers, oversized counts and all async paths fail before dispatch. */
  for(int k=0;k<10;k++){
    a={};a.scalarOutputCount=1;
-   switch(k){case 0:break;case 1:a.scalarInputCount=5;break;case 2:a.scalarInputCount=1;break;
-   case 3:a.scalarOutputCount=5;break;case 4:a.asyncWakePort=1;break;case 5:a.asyncReferenceCount=1;break;
-   case 6:a.structureVariableOutputData=&a;break;case 7:a.structureInputSize=257;break;
+   switch(k){case 0:break;case 1:a.scalarInputCount=17;break;case 2:a.scalarInputCount=1;break;
+   case 3:a.scalarOutputCount=17;break;case 4:a.asyncWakePort=1;break;case 5:a.asyncReferenceCount=1;break;
+   case 6:a.structureVariableOutputData=&a;break;case 7:a.structureInputSize=513;break;
    case 8:a.structureInputSize=1;break;case 9:a.scalarOutput=&guarded[1];a.structureInputSize=1;break;}
    assert(b2l_aks_external(&state,14,&a)==kIOReturnBadArgument);empty(a);
  }
  Descriptor d;d.length=1;d.shortRead=true;a={};a.structureInputDescriptor=&d;
  assert(b2l_aks_external(&state,0,&a)==kIOReturnBadArgument);empty(a);
- d.shortRead=false;a={};a.structureInputDescriptor=&d;a.structureInput=&d;
- assert(b2l_aks_external(&state,0,&a)==kIOReturnBadArgument);empty(a);
- a={};a.structureOutputDescriptor=&d;a.structureOutput=&d;
- assert(b2l_aks_external(&state,0,&a)==kIOReturnBadArgument);empty(a);
+ /* Round 177: XNU gives the inline pointer next to a descriptor. The descriptor is what is meant, both ways. */
+ {uint64_t two[2]={0,7};uint8_t inband[128];memset(inband,0x77,sizeof inband);Descriptor from,to;from.length=32;to.length=16384;
+  for(int i=0;i<32;i++)from.data[i]=(uint8_t)(3*i);
+  uint64_t clas=0;a={};a.scalarInput=two;a.scalarInputCount=2;a.scalarOutput=&clas;a.scalarOutputCount=1;
+  a.structureInputDescriptor=&from;a.structureInput=inband;a.structureOutputDescriptor=&to;a.structureOutput=inband;
+  assert(b2l_aks_external(&state,10,&a)==0&&clas==7&&a.structureOutputDescriptorSize==40&&a.structureOutputSize==0);
+  assert(!memcmp(to.data,"B2wr\7",5)&&(to.data[9]^3)==(uint8_t)(0x5a+37));
+  for(uint8_t b:inband)assert(b==0x77);
+  a={};a.scalarInput=two;a.scalarInputCount=1;a.structureOutputDescriptor=&to;a.structureOutput=inband;
+  assert(b2l_aks_external(&state,135,&a)==kIOReturnUnsupported);empty(a);}
+ d.shortRead=false;
  d.length=UINT64_MAX;a={};a.structureOutputDescriptor=&d;
  assert(b2l_aks_external(&state,0,&a)==kIOReturnBadArgument);empty(a);
  b2l_aks_client_init(&state);d.length=1;a={};a.structureOutputDescriptor=&d;
@@ -82,6 +93,6 @@ int main(){
 '''
 with tempfile.TemporaryDirectory() as td:
  t=Path(td);(t/'test.cpp').write_text(pre+s[start:end]+post)
- subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(arm),'-c',str(arm/'b2l_aks_core.c'),'-o',str(t/'core.o')],check=True)
+ subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-I'+str(arm),'-c',str(arm/'b2l_aks_core.c'),'-o',str(t/'core.o')],check=True)
  subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(arm),str(t/'test.cpp'),str(t/'core.o'),'-o',str(t/'test')],check=True)
  subprocess.run([str(t/'test')],check=True)

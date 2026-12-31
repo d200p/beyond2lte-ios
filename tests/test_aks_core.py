@@ -11,10 +11,8 @@ ARM = ROOT / 'xnu-overlay/iokit/Kernel/arm'
 with tempfile.TemporaryDirectory() as temporary:
     work = Path(temporary)
     source = work / 'aks.c'
-    source.write_text((ROOT / 'tests/test-aks-core.c').read_text().replace(
-        '#include "b2l_aks_core.h"', (ARM / 'b2l_aks_core.c').read_text().replace(
-            '#include "b2l_aks_core.h"', (ARM / 'b2l_aks_core.h').read_text())))
-    subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    str(source), '-o', str(work / 'aks')], check=True)
+    source.write_text((ROOT / 'tests/test-aks-core.c').read_text().replace('#include "b2l_aks_core.h"', '#include "b2l_aks_core.c"'))
+    subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined',
+                    '-I' + str(ARM), str(source), '-o', str(work / 'aks')], check=True)
     subprocess.run([str(work / 'aks')], check=True)
 print('keystore state, key wrap and unwrap at every length: PASS')

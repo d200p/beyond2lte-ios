@@ -99,6 +99,7 @@ out:lookup_done(&nd);return error;
 }
 #ifndef B2L_PERSONA_HOST_TEST
 #include "b2l_userspace_seed.h"
+#include "b2l_code_file.h"
 #include <pexpert/pexpert.h>
 /* Accessibility defaults for CPU-only composition. Blur, glass and slide
  * transitions are the most expensive software-rendered effects on this board
@@ -340,7 +341,9 @@ static void b2l_voicemail_before_init(vfs_context_t ctx)
 extern void b2l_acpm_dvfs_start(void);
 extern void b2l_wifi_diag_start(void);
 extern void b2l_power_schedule_recovery(void);   /* S10 port: B2LPower.cpp */
+extern void b2l_code_before_init(void);          /* B2LKeyStore.cpp: is there an unlock code? */
 #endif
+static void b2l_persona_manifest(void);
 void b2l_persona_before_init(void)
 {
 #ifndef B2L_PERSONA_HOST_TEST
@@ -357,6 +360,13 @@ void b2l_persona_before_init(void)
         b2l_voicemail_before_init(vfs_context_current());
     }
 #endif
+    b2l_persona_manifest();                       /* (makes /private/var/keybags) */
+#ifndef B2L_PERSONA_HOST_TEST
+    b2l_code_before_init();
+#endif
+}
+static void b2l_persona_manifest(void)
+{
     if(!b2l_amfi_active()||!rootvnode||vfs_isrdonly(vnode_mount(rootvnode))||
        !b2l_root_fs(vnode_mount(rootvnode)))return;
     vfs_context_t ctx=vfs_context_current();vnode_t vp=NULL;

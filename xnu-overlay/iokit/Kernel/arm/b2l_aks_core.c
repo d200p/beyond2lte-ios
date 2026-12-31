@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Original minimal iOS 26 no-passcode development state service.
  * State queries, plus (round 115) a reversible stand-in for the key wrap the
- * keychain needs. Nothing here is cryptography: see b2l_aks_wrap.
+ * keychain needs. Nothing here is cryptography: see b2l_aks_wrap. A phone with
+ * an unlock code: b2l_code_aks.h, at the end.
  */
 #include "b2l_aks_core.h"
 
@@ -49,6 +50,8 @@ static enum b2l_aks_result b2l_aks_unwrap(const struct b2l_aks_call *c,struct b2
 {
     const uint8_t *in=(const uint8_t *)c->structure_input;
     size_t n=c->structure_input_size,i;
+    /* Wrapped while there was a code, and asked for with b2l_code=0: not "damaged", for which securityd would delete it. */
+    if(n>B2L_AKS_WRAP_HEAD&&in[0]=='B'&&in[1]=='2'&&in[2]=='c'&&in[3]=='w')return B2L_AKS_NOT_PERMITTED;
     if(n<=B2L_AKS_WRAP_HEAD||n>B2L_AKS_WRAP_HEAD+B2L_AKS_WRAP_KEY)return B2L_AKS_BAD_ARGUMENT;
     for(i=0;i<sizeof(wrap_mark);i++)if(in[i]!=wrap_mark[i])return B2L_AKS_BAD_ARGUMENT;
     n-=B2L_AKS_WRAP_HEAD;
@@ -122,3 +125,4 @@ enum b2l_aks_result b2l_aks_dispatch(struct b2l_aks_client *s,
         return B2L_AKS_UNSUPPORTED;
     }
 }
+#include "b2l_code_aks.h"
