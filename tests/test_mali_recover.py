@@ -120,6 +120,7 @@ struct B2LMali {
 	bool memoryLow = false; unsigned memoryUps = 0; void stillChange(bool rest) { assert(!rest); memoryLow = false; memoryUps++; }
 	bool coresUp();
 	void coresOff();
+	bool shadersRest = false; bool shadersBack() { return true; }     /* round 177: tests/test_gpu_car_rest.py */
 	void recover();
 	/* round 164 */
 	struct b2l_gpu_power block = {};

@@ -473,8 +473,18 @@ for 1352. Now so does this one, with the steps of the section above: a film with
   is off until the next start (`B2L GPU MEMORY: OFF`).
 
 It begins after the trials of the GPU's chains, behind a mark of its own (`/usr/local/lib/.b2l-mem-ease`, taken away after 20 changes). `b2l_mem_ease=0`: never. To read:
-`B2L GPU MEMORY: 12400 ms below its highest clock with the display on and the GPU at work, down 3 times`. What it saves the battery's meter has to say. `tests/test_mem_ease.py`.
+`B2L GPU MEMORY: 12400 ms below its highest clock with the display on and the GPU at work, down 3 times` (made up). What it saves the battery's meter has to say. `tests/test_mem_ease.py`.
 NOT yet seen on the phone.
+
+## The shader cores between a car's pictures (round 177, `b2l_gpu_car_rest=1`; NOT on by default)
+
+While a car's screen is drawn the GPU has power 95 % of the time for 27 % of work: its pictures come closer together than the 60 ms after which the whole of it goes
+off, and those 60 ms have to stay. With this argument the twelve shader cores alone go off 3 ms after the last chain and come back before the next one; the L2, the
+tiler, the address space and the clock stay as they are. Only while pictures are encoded and no camera runs (so a car, not a film made here), never between the chains
+of a picture, never with a chain on. The caches are cleaned first: ARM's list of this GPU's faults wants it. `B2L GPU CAR: the shader cores rested 240 times, 3100 ms;
+back in 40 us, 90 at the most` is said with the other numbers of every 5000 chains; if the last figure goes over 500 it is not worth it. Cores that do not come back:
+a reset, as after a fault, and none of it until the next start (`B2L GPU CAR: OFF`). Expected: a part of 55 mW. To be tried in the car by somebody who
+is not driving, and only after a day on which CarPlay was well. `tests/test_gpu_car_rest.py`. NOT yet seen on the phone; the numbers above are made up.
 
 ## iOS's own pictures on the panel, enlarged by the display controller (round 176, B2LPages.h)
 

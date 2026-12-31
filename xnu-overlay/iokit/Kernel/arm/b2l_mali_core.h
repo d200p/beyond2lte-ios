@@ -880,6 +880,24 @@ b2l_mali_power_off(const struct b2l_mali_io *io)
 	b2l_mali_cores_off(io);
 }
 
+/* Round 177: the shader cores alone, off and on again; the L2, the tiler and the address space stay. ARM's list of this GPU's faults wants
+ * the caches cleaned before its cores go (TTRX_921). Nothing may be on the GPU. */
+static inline int
+b2l_mali_shaders(const struct b2l_mali_io *io, int on)
+{
+	const uint32_t shader = b2l_mali_r(io, B2L_MALI_SHADER_PRESENT);
+
+	if (on) {
+		b2l_mali_w(io, B2L_MALI_SHADER_PWRON, shader);
+		return b2l_mali_wait(io, B2L_MALI_SHADER_READY, shader, shader, 20000);
+	}
+	if (!b2l_mali_clean_caches(io)) {
+		return 0;
+	}
+	b2l_mali_w(io, B2L_MALI_SHADER_PWROFF, shader);
+	return b2l_mali_wait(io, B2L_MALI_SHADER_PWRTRANS, 0xffffffffu, 0, 20000);
+}
+
 /*
  * Clean and invalidate all GPU caches (GPU_COMMAND CLEAN_INV_CACHES), then
  * drop every TLB entry of address space 0 with FLUSH_MEM over the region

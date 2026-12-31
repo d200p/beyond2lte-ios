@@ -248,6 +248,7 @@ extern "C" void b2l_task_graphics_memory(task_t task);          /* patches/0091 
  * Round 171: they come 17 ms apart since, or not at all, and a phone somebody reads on had the GPU on 26 to 99 % of the time for
  * 1 to 3 % of work, some 100 mW, and the memory's clock up with it. Power comes back in 0.3 ms. The stock kernel waits 50 ms. */
 #define B2L_RT_IDLE_MS         60
+#define B2L_GPU_CAR_REST_MS    3       /* round 177: between a car's pictures, never between the chains of one */
 /* Boot 97: job chains queued at most when b2l_gpu_async is on. */
 #define B2L_JOB_QUEUE          256
 #define B2L_MALI_VA_LOG2       48              /* the whole GPU address space, for a full TLB flush */
@@ -453,6 +454,9 @@ struct b2l_mali_bo {
 /* Round 176 (b2l_heap_rest.h). Beside the class, as its queue is, and under queueLock like it. */
 static struct b2l_gpu_ease gB2LEase;            /* round 176: the clock with little to do; under runtimeLock */
 static int gB2LEaseOn = 1;                      /* b2l_gpu_ease=0, then the console's `ease` */
+/* Round 177: the shader cores rest between the pictures of a car (b2l_gpu_car_rest=1; not by default). Written under runtimeLock. */
+static uint32_t gB2LCarRest;
+static uint64_t gB2LCarRests, gB2LCarRestsSaid, gB2LCarRestNS, gB2LCarBackNS, gB2LCarBackMax;
 static uint32_t gB2LMemEase;                    /* round 177: the memory's clock follows (b2l_mem_ease, and not before its trial) */
 static bool gB2LMemMay, gB2LVideoOn;            /* the clusters' thread allows it; the video block decodes */
 static uint64_t gB2LMemTurns, gB2LMemTurnsSaid, gB2LMemLowNS;   /* changes down since the start, those of them told, and the time since then */
@@ -604,6 +608,10 @@ private:
 	void flushTables();
 	static void idleExpired(thread_call_param_t owner, thread_call_param_t unused);
 	bool coresUp();
+	bool shadersBack();
+	bool shadersRest;               /* round 177: the shader cores are off, all else is on */
+	volatile bool working;          /* a job is on; its end asks for idleExpired() again */
+	uint64_t restedSince;
 	void coresOff();
 	/* Round 164, b2l_gpu_power.h; under runtimeLock. */
 	struct b2l_gpu_power block;
@@ -2079,6 +2087,7 @@ B2LMali::acpmStart()
 	gpuRateKHz = gpuBaseKHz;
 	gpuBoostKHz = (uint32_t)requested;
 	PE_parse_boot_argn("b2l_gpu_ease", &gB2LEaseOn, sizeof(gB2LEaseOn));
+	PE_parse_boot_argn("b2l_gpu_car_rest", &gB2LCarRest, sizeof(gB2LCarRest));
 	if (!tmuReady && gpuBoostKHz > B2L_GPU_UNGUARDED_KHZ) {
 		gpuBoostKHz = B2L_GPU_UNGUARDED_KHZ;
 	}
@@ -2172,7 +2181,7 @@ B2LMali::coresOff()
 		gB2LGpuOnNS += nowNS() - gB2LGpuOnSince;
 		gB2LGpuOnSince = 0;
 	}
-	coresOn = false;
+	coresOn = shadersRest = false;
 }
 
 void
@@ -2195,7 +2204,7 @@ B2LMali::coresUp()
 		stillChange(false);
 	}
 	if (coresOn) {
-		return true;
+		return !shadersRest || shadersBack();
 	}
 	uint64_t powerStart = nowNS();
 	if (block.off && !blockPower(true)) {
@@ -2236,6 +2245,31 @@ B2LMali::coresUp()
 	}
 	powerUps++;
 	powerUpNS += nowNS() - powerStart;
+	return true;
+}
+
+/*
+ * Round 177: before the next job. While a car's screen is drawn the GPU had power 95 % of the time for 27 % of work: its pictures come
+ * closer together than B2L_RT_IDLE_MS, which has to stay (a whole power-up in every picture is what made it stutter). The shader cores
+ * alone come back in microseconds. Should they not, the GPU is reset as after a fault, and they do not rest again until the next start.
+ */
+bool
+B2LMali::shadersBack()
+{
+	const uint64_t from = nowNS();
+
+	shadersRest = false;
+	gB2LCarRestNS += from - restedSince;
+	if (!b2l_mali_shaders(&io, 1)) {
+		gB2LCarRest = 0;
+		b2l_diag_record("B2L GPU CAR: OFF until the next start: the shader cores did not come back (0x%x)\n",
+		    b2l_mali_r(&io, B2L_MALI_SHADER_READY));
+		recover();
+		return coresOn;
+	}
+	const uint64_t spent = nowNS() - from;
+	gB2LCarBackNS += spent;
+	gB2LCarBackMax = spent > gB2LCarBackMax ? spent : gB2LCarBackMax;
 	return true;
 }
 
@@ -2413,17 +2447,44 @@ B2LMali::blockTrial()
 	return good;
 }
 
+/* Pictures for a car are being made. A film made here has the camera beside it, and is let alone. */
+static bool
+b2l_gpu_car_rests()
+{
+	return __atomic_load_n(&gB2LCarRest, __ATOMIC_RELAXED) != 0 && b2l_mfc_encoded_ms_ago() <= 2000 && !b2l_camera_streams();
+}
+
 /* The client has gone quiet: drop the L2, tiler and shader cores. */
 void
 B2LMali::idleExpired(thread_call_param_t owner, thread_call_param_t unused __unused)
 {
 	B2LMali *self = (B2LMali *)owner;
+	const bool rests = b2l_gpu_car_rests();
 
+	if (rests && self->working) {
+		return;                 /* (the lock would take the GPU from a chain) */
+	}
 	self->lockRuntime();
-	if (self->coresOn && nowNS() - self->lastJobNS >= B2L_RT_IDLE_MS * 1000000ull) {
+	const uint64_t idle = nowNS() - self->lastJobNS;
+	if (self->coresOn && idle >= B2L_RT_IDLE_MS * 1000000ull) {
 		self->gpuClock(false);
 		b2l_mali_power_off(&self->io);
 		self->coresOff();
+	} else if (self->coresOn && !self->working) {
+		if (rests && !self->shadersRest && idle >= B2L_GPU_CAR_REST_MS * 1000000ull) {
+			if (b2l_mali_shaders(&self->io, 0)) {
+				gB2LCarRests++;
+			} else {
+				gB2LCarRest = 0;
+				b2l_diag_record("B2L GPU CAR: OFF until the next start: the shader cores did not go off\n");
+			}
+			self->shadersRest = true;       /* in both cases they are asked for before the next job */
+			self->restedSince = nowNS();
+		}
+		/* the rest of the way to B2L_RT_IDLE_MS */
+		uint64_t deadline = 0;
+		clock_interval_to_deadline((uint32_t)(B2L_RT_IDLE_MS + 1 - idle / 1000000), kMillisecondScale, &deadline);
+		thread_call_enter_delayed(self->idleCall, deadline);
 	}
 	IOLockUnlock(self->runtimeLock);
 }
@@ -2761,6 +2822,7 @@ B2LMali::submit(const struct b2l_mali_submit *request, uint64_t *out)
 	if (!coresUp()) {
 		return kIOReturnNotReady;
 	}
+	working = true;
 	checkTemperature();
 	uint32_t status = B2L_MALI_STATUS_DONE;
 	uint64_t tiler = 0;
@@ -2790,6 +2852,7 @@ B2LMali::submit(const struct b2l_mali_submit *request, uint64_t *out)
 	}
 	submits++;
 	lastJobNS = nowNS();
+	working = false;
 	if (idleCall != NULL) {
 		thread_call_enter_delayed(idleCall, lastJobTimeout());
 	}
@@ -3565,6 +3628,7 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	if (!coresUp()) {
 		return kIOReturnNotReady;
 	}
+	working = true;
 	if (boJobs == 0) {
 		/* Boot 44: IDVS lost its positions; the IDVS group size lives here. */
 		b2l_diag_record("B2L GPU BO: jm_config=0x%x shader_config=0x%x tiler_config=0x%x at the first job\n",
@@ -3684,6 +3748,13 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			bzero(gB2LEase.spent, sizeof(gB2LEase.spent));
 			gB2LEase.downs = gB2LEase.bursts = 0;
 		}
+		if (gB2LCarRests != gB2LCarRestsSaid) {
+			const uint64_t rests = gB2LCarRests - gB2LCarRestsSaid;
+			b2l_diag_record("B2L GPU CAR: the shader cores rested %llu times, %llu ms; back in %llu us, %llu at the most\n", rests,
+			    gB2LCarRestNS / 1000000, gB2LCarBackNS / rests / 1000, gB2LCarBackMax / 1000);
+			gB2LCarRestsSaid = gB2LCarRests;
+			gB2LCarRestNS = gB2LCarBackNS = gB2LCarBackMax = 0;
+		}
 		if (gB2LMemTurns != gB2LMemTurnsSaid) {
 			b2l_diag_record("B2L GPU MEMORY: %llu ms below its highest clock with the display on and the GPU at work, down %llu times\n",
 			    gB2LMemLowNS / 1000000, gB2LMemTurns - gB2LMemTurnsSaid);
@@ -3735,6 +3806,7 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	lastTilerChain = slot == B2L_MALI_SLOT_FRAGMENT ? 0 : jc;
 	lastTilerPid = jobPid;
 	lastJobNS = nowNS();
+	working = false;
 	if (idleCall != NULL) {
 		thread_call_enter_delayed(idleCall, lastJobTimeout());
 	}
@@ -4453,7 +4525,7 @@ uint64_t
 B2LMali::lastJobTimeout()
 {
 	uint64_t deadline = 0;
-	clock_interval_to_deadline(B2L_RT_IDLE_MS + 1, kMillisecondScale, &deadline);
+	clock_interval_to_deadline(b2l_gpu_car_rests() ? B2L_GPU_CAR_REST_MS : B2L_RT_IDLE_MS + 1, kMillisecondScale, &deadline);
 	return deadline;
 }
 
