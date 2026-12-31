@@ -15,6 +15,9 @@
  *   encoder (userspace/b2l-vtenc.c); b2l_vtenc=0 publishes none.
  * - airplayd (round 146): the same library, which gives it iOS's plain H.264
  *   encoder for CarPlay's picture in the place of FaceTime's.
+ * - mediaplaybackd (round 177): the same library, which tells it there that H.264
+ *   and HEVC are decoded by hardware (userspace/b2l_video_answer.h);
+ *   b2l_video_answer=0 leaves it as it was.
  * - locationd (round 144): the library of the apps (userspace/b2l-kbd.c), which
  *   does nothing there but say which motion sensors the phone has
  *   (userspace/b2l-motion.h); only while the sensor hub's driver has them
@@ -32,7 +35,7 @@
  * cameracaptured ran without a library before round 126: when it starts four
  * times in a row within 30 s of each other with the library, the library is
  * left out until the next boot (b2l_device_guard_allows). videocodecd, which
- * decodes every video of the phone, has the same guard, of its own; so have airplayd and locationd.
+ * decodes every video of the phone, has the same guard, of its own; so have airplayd, mediaplaybackd and locationd.
  * audiomxd (round 136) is given nothing here, only counted by the same guard: iOS's
  * haptic server lives in it, and when it keeps starting again the kernel stops
  * telling iOS of a vibration motor (bsd/dev/b2l_haptic.c), so that the phone
@@ -93,7 +96,7 @@ b2l_exec_devices_add(struct image_params *imgp, int pointer_size, const char *se
 static int
 b2l_exec_devices(struct image_params *imgp, int pointer_size)
 {
-	static int traced, traced_location, traced_airplay;
+	static int traced, traced_location, traced_airplay, traced_playback;
 	if (pointer_size != 8) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 	if (!strcmp(path, "/usr/libexec/audiomxd")) {
@@ -145,6 +148,20 @@ b2l_exec_devices(struct image_params *imgp, int pointer_size)
 			return 0;
 		}
 		error = b2l_exec_devices_add(imgp, pointer_size, b2l_vtenc_setting);
+	} else if (which == B2L_DEVICE_PLAYBACK) {
+		static struct b2l_device_guard guard;
+		int told = 1;
+		if (!b2l_vtenc_is_ready()) return 0;
+		(void)PE_parse_boot_argn("b2l_video_answer", &told, sizeof(told));
+		if (told == 0) return 0;
+		if (!b2l_device_guard_allows(&guard, b2l_exec_devices_seconds())) {
+			if (guard.off == 1) {
+				guard.off = 2;
+				b2l_early_trace("B2L DEVICES: %s keeps starting again: no library until the next boot\n", path);
+			}
+			return 0;
+		}
+		error = b2l_exec_devices_add(imgp, pointer_size, b2l_vtenc_setting);
 	} else if (which == B2L_DEVICE_LOCATION) {
 		static struct b2l_device_guard guard;
 		if (!b2l_kbd_is_ready() || !b2l_shub_tells_locationd()) return 0;
@@ -182,8 +199,9 @@ b2l_exec_devices(struct image_params *imgp, int pointer_size)
 		return 0;
 	}
 	/* bluetoothd started 27 times in boot 126: a line each would be the log. The starts of
-	 * locationd and airplayd with the library come minutes later than theirs: a few lines of their own. */
-	int *lines = which == B2L_DEVICE_LOCATION ? &traced_location : which == B2L_DEVICE_AIRPLAY ? &traced_airplay : &traced;
+	 * locationd, airplayd and mediaplaybackd with the library come minutes later than theirs: a few lines of their own. */
+	int *lines = which == B2L_DEVICE_LOCATION ? &traced_location : which == B2L_DEVICE_AIRPLAY ? &traced_airplay :
+	    which == B2L_DEVICE_PLAYBACK ? &traced_playback : &traced;
 	if (!error && (*lines)++ < (lines == &traced ? 12 : 4)) b2l_early_trace("B2L DEVICES: library selected for %s\n", path);
 	return error;
 }

@@ -216,6 +216,7 @@ python3 tests/test_mfc_slot.py
 python3 tests/test_mfc_rate.py
 python3 tests/test_mfc_enc_same.py
 python3 tests/test_video_facts.py
+python3 tests/test_video_answer.py
 python3 tests/test_linear_fill.py
 python3 tests/test_scratch_stores.py
 python3 tests/test_mg_refresh.py

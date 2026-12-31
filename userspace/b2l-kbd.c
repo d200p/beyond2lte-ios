@@ -677,6 +677,7 @@ screen_install(const char *args)
 #include "b2l-always-on.h"
 #include "b2l-low-power.h"
 #include "b2l-weak-cell.h"
+#include "b2l_video_answer.h"
 
 /* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
 static int
@@ -775,6 +776,19 @@ b2l_kbd_start(void)
 		aon_install(args);
 		lpm_install();
 		weak_install(args);
+		if (!video_answer_off(args, "b2l_video_answer")) {
+			/* round 177: an app that has VideoToolbox is told that films are decoded by hardware (b2l_video_answer.h) */
+			char *copy = strdup(args);
+
+			dispatch_async(dispatch_get_main_queue(), ^{
+				void *toolbox = copy != NULL ? dlopen(VIDEO_ANSWER_TOOLBOX, RTLD_NOW | RTLD_NOLOAD) : NULL;
+
+				if (toolbox != NULL) {
+					(void)video_answer(copy, toolbox);
+				}
+				free(copy);
+			});
+		}
 #ifdef B2L_IPA_LIBRARY
 		/* Round 153: the installer of .ipa files (userspace/ipa27), a library of its own, in SpringBoard alone. */
 		if (strcmp(getprogname(), "SpringBoard") == 0 && boot_number(args, "b2l_ipa", 1) == 1) {

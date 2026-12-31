@@ -51,6 +51,8 @@
  * here (userspace/b2l_video_facts.h). The kernel is told how many pictures a second the film has, for the block's clock, and
  * says how many shown frames to keep: up to 20 (Scion's PR 1128: with six, the pool of a small film gave a frame out again
  * before the player had shown it).
+ * And in mediaplaybackd the two names are made known without the decoders, so that films on the network in HEVC are not taken
+ * for ones to decode in software (userspace/b2l_video_answer.h).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -66,6 +68,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -73,9 +76,11 @@
 #include "hakios.mfc_nal.h"
 #include "b2l_h264.h"
 #include "b2l_h264_two.h"
+#include "b2l_video_answer.h"
 #include "b2l_video_facts.h"
 
 #define PROGRAM                 "videocodecd"
+#define PLAYER                  "mediaplaybackd"
 #define ERR_COULD_NOT_FIND      (-12906)        /* kVTCouldNotFindVideoDecoderErr */
 #define ERR_BAD_DATA            (-12909)        /* kVTVideoDecoderBadDataErr */
 #define ERR_MALFUNCTION         (-12911)        /* kVTVideoDecoderMalfunctionErr */
@@ -903,6 +908,18 @@ mfc27_init(void)
 {
 	const char *name = getprogname();
 
+	if (name != NULL && strcmp(name, PLAYER) == 0) {
+		char args[2048];
+		size_t size = sizeof(args) - 1;
+
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+			size = 0;
+		}
+		args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
+		say("in %s: H.264 and HEVC said to be decoded by hardware, in " PROGRAM ": %d of 2 (-1: they are not)", name,
+		    video_answer(args, dlopen(VIDEO_ANSWER_TOOLBOX, RTLD_NOW | RTLD_GLOBAL)));
+		return;
+	}
 	if (name == NULL || strcmp(name, PROGRAM) != 0) {
 		return;
 	}

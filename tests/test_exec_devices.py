@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the real exec hook that gives bluetoothd, BlueTool, cameracaptured, videocodecd and gpsd
+"""Run the real exec hook that gives bluetoothd, BlueTool, cameracaptured, videocodecd, mediaplaybackd and gpsd
 their libraries.
 
 Only the exact programs, only once the library is published; bluetoothd also gets
@@ -38,6 +38,8 @@ static int exec_add_user_string(struct image_params *i, const char *s, int seg, 
  size_t n = strlen(s) + 1; memcpy(i->ip_strendp, s, n); i->ip_strendp += n;
  i->ip_argspace -= (int)n; i->ip_strspace -= (int)n; added++; return 0;
 }
+static int answer = 1;
+static int PE_parse_boot_argn(const char *name, void *to, int bytes) { assert(!strcmp(name, "b2l_video_answer") && bytes == 4); if (answer == 1) return 0; memcpy(to, &answer, 4); return 1; }
 int b2l_bt_tool_is_ready(void) { return bt; }
 int b2l_cam_is_ready(void) { return cam; }
 int b2l_vtenc_is_ready(void) { return vt; }
@@ -157,6 +159,17 @@ int main(void) {
  traced = 0;
  for (int k = 0; k < 3; k++) { now_s += 11; i = setup(airp, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
  for (int k = 0; k < 20; k++) { now_s += 11; i = setup(airp, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
+ /* mediaplaybackd (round 177): the same library again, a count and lines of its own, and a switch */
+ const char *play = "/usr/libexec/mediaplaybackd";
+ vt = 0; i = setup(play, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ vt = 1; answer = 0; i = setup(play, NULL); assert(!b2l_exec_devices(&i, 8) && !added); answer = 1; traced = 0; now_s += 60;
+ i = setup(play, "A=1"); assert(!b2l_exec_devices(&i, 8) && added == 1 && i.ip_envc == 2 && has(&i, b2l_vtenc_setting) && traced == 1);
+ i = setup("/usr/libexec/mediaplaybackd2", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ for (int k = 0; k < 6; k++) { now_s += 60; i = setup(play, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ traced = 0;
+ for (int k = 0; k < 3; k++) { now_s += 11; i = setup(play, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ for (int k = 0; k < 20; k++) { now_s += 11; i = setup(play, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
+ assert(traced == 1);
  /* gpsd (round 144): the same, with its own library and its own count */
  const char *gps = "/usr/libexec/gpsd";
  i = setup(gps, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
