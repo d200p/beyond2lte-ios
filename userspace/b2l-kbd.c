@@ -678,6 +678,7 @@ screen_install(const char *args)
 #include "b2l-low-power.h"
 #include "b2l-weak-cell.h"
 #include "b2l_video_answer.h"
+#include "b2l-code-lock.h"
 
 /* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
 static int
@@ -789,6 +790,7 @@ b2l_kbd_start(void)
 				free(copy);
 			});
 		}
+		code_install(args);
 #ifdef B2L_IPA_LIBRARY
 		/* Round 153: the installer of .ipa files (userspace/ipa27), a library of its own, in SpringBoard alone. */
 		if (strcmp(getprogname(), "SpringBoard") == 0 && boot_number(args, "b2l_ipa", 1) == 1) {

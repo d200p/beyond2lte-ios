@@ -43,6 +43,9 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             assert(depth==1 && node_name && !strcmp(node_name,"defaults"));
             assert(len==4 && read32(buf+off)==1);
         }
+        if (!strcmp(name,"no-effaceable-storage")) {     /* round 177: keybagd changes an unlock code only with it */
+            assert(depth==1 && node_name && !strcmp(node_name,"defaults") && len==4 && read32(buf+off)==1);
+        }
         if (!strcmp(name,"local-mac-address")) {
             static const unsigned char fixture[6]={2,0,0,0,0,1};
             ++wlan_mac_properties;
@@ -213,7 +216,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++manifest_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/defaults")) {
-        ++defaults_nodes; assert(nprops==2 && children==0);
+        ++defaults_nodes; assert(nprops==3 && children==0);
     }
     for (uint32_t i=0; i<children; ++i) off=decode(buf,size,off,depth+1,nodes,properties,path);
     return off;

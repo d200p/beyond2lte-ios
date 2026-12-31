@@ -327,6 +327,9 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     /* Native PM must not enter CPU_OFF/S2R before the board has a resume path.
      * Display blanking and ordinary interrupt-driven CPU idle remain separate. */
     prop(&w, &defaults, "sleep-disabled", &one, sizeof(one));
+    /* keybagd changes an unlock code only on a device that says it has no effaceable storage, or that has it (docs/passcode.md);
+     * there is none here. */
+    prop(&w, &defaults, "no-effaceable-storage", &one, sizeof(one));
     end(&w, &defaults);
     memory = begin(&w, &root, "memory");
     text_prop(&w, &memory, "device_type", "memory");
