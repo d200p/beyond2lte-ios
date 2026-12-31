@@ -383,3 +383,17 @@ static void b2l_payload_give_back(void)
     b2l_static_mfree((vm_offset_t)first,(vm_size_t)((vm_offset_t)last-(vm_offset_t)first),"copies of the libraries");
 #endif
 }
+#if B2L_HAS_GPU_UI_PAYLOAD && B2L_HAS_MESA_PAYLOAD
+/* Round 177: the libraries of the builds before the last one, taken away some at a time (b2l_old_copies.h). */
+#include "b2l_old_copies.h"
+static void b2l_old_copies_start(void)
+{
+    static const char *mine[B2L_OLD_KINDS];     /* in the order of b2l_old_kinds */
+    static const char *const paths[]={B2L_MESA_LIBRARY,B2L_GPU_UI_LIBRARY,B2L_BT_TOOL_LIBRARY,B2L_CAM_LIBRARY,B2L_VTENC_LIBRARY,B2L_IPA_LIBRARY,B2L_GNSS_LIBRARY};
+    _Static_assert(sizeof(paths)/sizeof(paths[0])==B2L_OLD_KINDS,"one for each kind");
+    for(unsigned k=0;k<B2L_OLD_KINDS;k++)mine[k]=b2l_old_tag_of(paths[k]);
+    b2l_old_start(mine);
+}
+#else
+static void b2l_old_copies_start(void){}
+#endif

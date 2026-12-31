@@ -349,6 +349,7 @@ void b2l_persona_before_init(void)
 #ifndef B2L_PERSONA_HOST_TEST
     b2l_userspace_before_init();
     b2l_payload_give_back();
+    b2l_old_copies_start();
     b2l_acpm_dvfs_start();
     b2l_wifi_diag_start();
     b2l_power_schedule_recovery();

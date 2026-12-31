@@ -329,3 +329,16 @@ The log: `B2L STORAGE: disk0 of 127943 MB in the registry, with the system volum
 and each 10,000th. Boot-args: `b2l_disk0=0` (none of it), `b2l_app_sizes=0` (the disk, without spaceattributiond), `b2l_dir_sums=0` (zeroes
 again). Tests: `tests/test_apfs_rw.py`, case `sums`, and `broken`: the driver with a fault put in, which the case has to find;
 `tests/test_storage_registry.py`.
+## Round 177: our own old libraries, off the system volume
+
+Each build writes its libraries into `/usr/local/lib` under names that carry their hash, each file with two names: `.b2l-KIND-HASH`, where it
+is written, and `b2l-KIND-HASH.dylib`, linked once it is whole. Nobody took those of earlier builds away: 235 names on 31 December, 1,077 MB as
+`ls` counts them, half of that on the flash if the two names are still one file. `xnu-overlay/bsd/kern/b2l_old_copies.h` does, ten minutes
+after the start, one a second, at most 48 a start, the oldest first. Of each kind this build's own stay and the newest others, the last
+build's; an older image still writes what it lacks. Only names of exactly that form are looked at: seven kinds, twelve hexadecimal digits. The marks
+beside them (`.b2l-lens-0`, `.b2l-gpu-rest` ...) are none, a kind of which this build's own is missing is left alone, and so is a file in use or not root's.
+
+    B2L OLD COPIES: 218 names of ours in /usr/local/lib, 190 of builds before the last: 48 gone, 260 MB free again, 0 not (in use), 142 at the next start
+
+The megabytes count a file when its last name goes. No line: nothing to take away. `b2l_old_copies=0`: never; `b2l_old_copies=N`: at most N a start.
+Not looked at: the keyboard's library in `/usr/lib`, the Metal and audio bundles (small, and folders). Test: `tests/test_old_copies.py`.
