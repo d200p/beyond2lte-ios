@@ -34,6 +34,9 @@
  * library in the apps (userspace/b2l-motion.h) reads the sysctl kern.b2l_sensors, the sensors in bits 0 to 3 and this
  * argument in bits 8 and 9; it is 0 until the hub has started and its sensors are known, and again when it is given up.
  * b2l_gnss=0 leaves the satellite receiver alone (docs/location.md).
+ * b2l_shub_irq=0: the hub's line, HOST_REQ, is looked at every few milliseconds, as until round 177. Else the thread sleeps until
+ * the line rises, by its interrupt (iokit/Kernel/arm/B2LWakePins.h), or until somebody calls: in the dark with every sensor off that
+ * was four looks a second all night, for a hub that counts the steps by itself and says so when there were some.
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -84,6 +87,12 @@ extern int b2l_hub_supply(int what, uint8_t *was, uint8_t *is);
 /* bsd/kern/b2l_sandbox.c: how long the Home Screen's program has lived (0: there is none); locationd is ended, and launchd
  * starts it again: how many there were */
 extern uint64_t b2l_home_screen_seconds(void);
+/* iokit/Kernel/arm/B2LWakePins.h: asleep until the pin is high, somebody calls, or the time is over; its interrupt has been seen; it is
+ * only looked at */
+extern bool b2l_wake_pin_wait(unsigned pin, uint32_t ms);
+extern void b2l_wake_pin_kick(unsigned pin);
+extern bool b2l_wake_pin_tells(unsigned pin);
+extern bool b2l_wake_pin_dead(unsigned pin);
 extern int b2l_locationd_end(void);
 
 void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
@@ -146,6 +155,7 @@ int b2l_shub_tells_locationd(void);
 #define PIN_AP_SLEEP            5
 #define GPA1                    0x020           /* ALIVE: 7 HOST_REQ, high while the hub has something */
 #define PIN_HOST_REQ            7
+#define WAKE_HOST_REQ           15u             /* the same among the pins that wake: gpa0-0 is 0 */
 #define PIN_CON                 0x0
 #define PIN_DAT                 0x4
 #define PIN_PUD                 0x8
@@ -213,7 +223,8 @@ static bool supply_ours;                                /* LDO21 was off and thi
 static volatile uint32_t interval_us[B2L_SENSORS];      /* what iOS last asked of each */
 static volatile bool stopped;                           /* the phone is being turned off */
 static volatile uint64_t dark_since_ms;                 /* 0: the screen is lit */
-static volatile bool screen_came;                       /* it has just been lit: the thread is to look at once */
+static volatile bool screen_came;                       /* it has just been lit, or iOS asks for something else: the thread is to look at once */
+static uint32_t by_pin = 1;                             /* b2l_shub_irq= */
 static volatile uint64_t light_asked_ms;                /* iOS wants the light since then and has had no reading; 0: it has */
 static uint64_t light_at_ms;                            /* the last reading and when; 0: none yet */
 static int32_t light_last[3];
@@ -567,12 +578,45 @@ exchange(const uint8_t *p, uint32_t n)
 	return ok;
 }
 
-/* `ms` asleep, or until the display comes on */
+/* `ms` asleep, or until somebody calls; or, once the pin is asked for its interrupt, until the hub has something */
 static void
 nap(uint32_t ms)
 {
+	if (by_pin != 0 && !b2l_wake_pin_dead(WAKE_HOST_REQ)) {
+		(void)b2l_wake_pin_wait(WAKE_HOST_REQ, ms);
+		return;
+	}
 	assert_wait_timeout((event_t)&screen_came, THREAD_UNINT, ms, NSEC_PER_MSEC);
 	(void)thread_block(THREAD_CONTINUE_NULL);
+}
+
+/* the hub's line has woken this thread before, so there is no need to look at it */
+static bool
+line_tells(void)
+{
+	return by_pin != 0 && b2l_wake_pin_tells(WAKE_HOST_REQ);
+}
+
+/* from any thread, after what it is about has been written: the thread is to look at once */
+static void
+call_thread(void)
+{
+	if (by_pin != 0) {
+		b2l_wake_pin_kick(WAKE_HOST_REQ);
+	}
+	thread_wakeup((event_t)&screen_came);
+}
+
+/* what is left of a pump's time, for a sleep that the hub's line ends; no longer than the look for a light that is late */
+static uint32_t
+pump_ms(uint64_t end)
+{
+	const uint64_t now = mach_absolute_time();
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(end > now ? end - now : 0, &ns);
+	ns = ns / NSEC_PER_MSEC + 1;
+	return light_asked_ms != 0 && !light_old_sent && ns > B2L_SHUB_LATE_MS ? B2L_SHUB_LATE_MS : (uint32_t)ns;
 }
 
 /* the hub listened to for `ms`, or until done() is true */
@@ -588,7 +632,7 @@ pump(uint32_t ms, bool (*done)(void))
 		if (host_req()) {
 			(void)exchange(NULL, 0);
 		} else if (look_ms != 0) {
-			nap(look_ms);
+			nap(line_tells() ? pump_ms(end) : look_ms);
 		} else {
 			delay(500);
 		}
@@ -1528,7 +1572,9 @@ bring_up(void)
 	pin_field(gpio0 + GPG4, PIN_CON, PIN_MCU_RESP, 0);
 	pin_out(gpio0 + GPG4, PIN_MCU_REQ, false);
 	pin_field(alive + GPA1, PIN_PUD, PIN_HOST_REQ, 1);      /* pulled down, as the device tree has it */
-	pin_field(alive + GPA1, PIN_CON, PIN_HOST_REQ, 0);
+	if (((reg_get(alive, GPA1 + PIN_CON) >> (4 * PIN_HOST_REQ)) & 0xf) != 0xf) {   /* (that is its interrupt, and an input too) */
+		pin_field(alive + GPA1, PIN_CON, PIN_HOST_REQ, 0);
+	}
 	pin_out(gpio0 + GPG0, PIN_NSTDBY, false);
 	if (!supply_check()) {
 		pins_park();
@@ -1737,6 +1783,33 @@ thread_wanted(void)
 	return screen_came || light_late(now_ms()) || gnss_wants();
 }
 
+/*
+ * Round 177: in the dark, with the hub's line believed. Asleep until the line rises or somebody calls, or until the steps are to be told,
+ * a walk is over, or a change the hub did not take is to be tried again (`tried`); then what the hub has is read, and that is all.
+ */
+static void
+dark_rest(uint64_t tried)
+{
+	const uint64_t now = now_ms();
+	uint64_t at = now + B2L_SHUB_REST_MS;
+
+	if (tried != 0 && tried + 1000 < at) {
+		at = tried + 1000;
+	}
+	if (walk.waiting != 0 && walk.first_ms + B2L_STEPS_TELL_MS < at) {
+		at = walk.first_ms + B2L_STEPS_TELL_MS;
+	}
+	if (moving.kind != B2L_MOVING_UNKNOWN && moving.last_ms + B2L_MOVING_END_MS < at) {
+		at = moving.last_ms + B2L_MOVING_END_MS;
+	}
+	if (!host_req() && !thread_wanted() && !stopped) {
+		nap(at > now ? (uint32_t)(at - now) + 1 : 1);
+	}
+	for (unsigned i = 0; i < 8 && host_req() && !stopped; i++) {
+		(void)exchange(NULL, 0);
+	}
+}
+
 /* the hub running, until it falls silent or the phone goes off */
 static void
 run(bool *marked)
@@ -1780,7 +1853,11 @@ run(bool *marked)
 			}
 		}
 		look_ms = gnss_look(look_ms);
-		pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, thread_wanted);
+		if (dark && line_tells() && !gnss_listens()) {
+			dark_rest(tried);
+		} else {
+			pump(look_ms >= B2L_SHUB_IDLE_MS ? 2 * B2L_SHUB_IDLE_MS : 100, thread_wanted);
+		}
 		gnss_turn();
 		steps_tell(now_ms());
 		const uint64_t away = now_ms();
@@ -1939,7 +2016,7 @@ b2l_shub_screen(int on)
 	dark_since_ms = on || ms != 0 ? ms : 1;
 	if (on) {
 		screen_came = true;
-		thread_wakeup((event_t)&screen_came);
+		call_thread();
 	}
 }
 
@@ -1952,7 +2029,11 @@ b2l_shub_interval(int sensor, uint32_t us)
 			light_old_sent = false;
 			light_asked_ms = us != 0 ? now_ms() : 0;
 		}
-		interval_us[sensor] = us;
+		if (interval_us[sensor] != us) {
+			interval_us[sensor] = us;
+			screen_came = true;
+			call_thread();
+		}
 	}
 }
 
@@ -2035,6 +2116,7 @@ b2l_shub_init(void)
 	PE_parse_boot_argn("b2l_shub_hid", &given, sizeof(given));
 	PE_parse_boot_argn("b2l_shub_turn", &turning, sizeof(turning));
 	PE_parse_boot_argn("b2l_motion", &motion, sizeof(motion));
+	PE_parse_boot_argn("b2l_shub_irq", &by_pin, sizeof(by_pin));
 	if (on != 1 || b2l_shub_slot_image.length == 0) {
 		say("%s: no sensors, as before\n", on != 1 ? "b2l_shub=0" : "the image's firmware slot is empty (a public image)");
 		return;

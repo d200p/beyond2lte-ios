@@ -70,11 +70,18 @@ gnss_wants(void)
 	return gnss_pending || gnss_left;
 }
 
+/* the receiver is in use: the hub has something to say all the time, and the program wants it soon */
+static bool
+gnss_listens(void)
+{
+	return gnss_used && gnss_is_open;
+}
+
 /* the hub's thread's sleep between two looks, while the receiver is in use */
 static uint32_t
 gnss_look(uint32_t ms)
 {
-	return gnss_used && gnss_is_open && ms > B2L_GNSS_LOOK_MS ? B2L_GNSS_LOOK_MS : ms;
+	return gnss_listens() && ms > B2L_GNSS_LOOK_MS ? B2L_GNSS_LOOK_MS : ms;
 }
 
 static bool
@@ -194,6 +201,7 @@ gnss_close(dev_t dev __unused, int flags __unused, int type __unused, struct pro
 	gnss_is_open = false;
 	gnss_left = gnss_used && !gnss_over && gnss_live_at != 0;
 	lck_mtx_unlock(&gnss_lock);
+	call_thread();
 	return 0;
 }
 
@@ -327,6 +335,9 @@ gnss_request(uint16_t n, bool *given)
 			*given = true;
 		}
 		lck_mtx_unlock(&gnss_lock);
+		if (*given) {
+			call_thread();
+		}
 		return error;
 	}
 	return EINVAL;

@@ -278,7 +278,7 @@ static void setting(uint8_t cmd, const uint8_t *d, unsigned n)
 		CHECK(cmd != 0xA1 || d[0] != 7 || settings_seen[0xF2] > lamps++, "the lamp without its limits");
 		hub.period[d[0]] = shub_le32(d + 1);
 		/* the light sensor needs its time when it is switched on: a second here, a tenth of one in one scene */
-		hub.next[d[0]] = now + (cmd == 0xA1 && d[0] == SSP_LIGHT && !SCENE("swap") ? 1000 : hub.period[d[0]]) * 1000000ull;
+		hub.next[d[0]] = now + (cmd == 0xA1 && d[0] == SSP_LIGHT && !SCENE("swap") && !SCENE("looked-at") ? 1000 : hub.period[d[0]]) * 1000000ull;
 	} else if (cmd == 0xA2) {
 		CHECK(n == 5 && hub.period[d[0]] != 0, "a sensor that is off switched off");
 		hub.period[d[0]] = 0;
@@ -440,6 +440,24 @@ static void nstdby(bool high)
 	memset(got, 0, sizeof(got)); got_records = 0;
 }
 static bool hub_wants(void) { return hub.on && !hub.silent && hub.nout > 0 && now - hub.since > 1000000; }
+/* iokit/Kernel/arm/B2LWakePins.h (tests/test_wake_pins.py): the hub's line as an interrupt. In one scene it never comes. */
+static bool pin_kicked, pin_came, pin_is_dead; static unsigned pin_waits, pin_missed;
+static bool b2l_wake_pin_tells(unsigned pin) { CHECK(pin == 15, "pin %u", pin); return pin_came && !pin_is_dead; }
+static bool b2l_wake_pin_dead(unsigned pin) { CHECK(pin == 15, "pin %u", pin); return pin_is_dead; }
+static void b2l_wake_pin_kick(unsigned pin) { CHECK(pin == 15, "pin %u", pin); pin_kicked = true; }
+static bool b2l_wake_pin_wait(unsigned pin, uint32_t ms)
+{
+	CHECK(pin == 15 && ms >= 1 && ms <= 15001 && !lock_held && !SCENE("looked-at") && !pin_is_dead, "a wait of %u ms for pin %u", ms, pin);
+	if (pin_waits++ == 0) gpa1_con |= 0xf0000000u;          /* asked for once: whoever takes it away has no interrupt any more */
+	for (uint64_t left = ms * 1000000ull; left != 0 && !pin_kicked && (!hub_wants() || SCENE("pin-dead") || gpa1_con >> 28 != 0xf);) {
+		const uint64_t part = left < 100000 ? left : 100000;
+		passes(part); left -= part;
+	}
+	pin_kicked = false;
+	if (SCENE("pin-dead")) pin_is_dead = hub_wants() && ++pin_missed >= 3;
+	else pin_came |= hub_wants();
+	return hub_wants();
+}
 static void slave_select(bool on)
 {
 	if (on) {
@@ -606,7 +624,8 @@ static int arg_shub = -1, arg_hid = -1, arg_turn = -1, arg_ldo = -1, arg_motion 
 int PE_parse_boot_argn(const char *name, void *value, int size)
 {
 	const int v = strcmp(name, "b2l_shub") == 0 ? arg_shub : strcmp(name, "b2l_shub_hid") == 0 ? arg_hid : strcmp(name, "b2l_shub_turn") == 0 ? arg_turn :
-	    strcmp(name, "b2l_shub_ldo") == 0 ? arg_ldo : strcmp(name, "b2l_motion") == 0 ? arg_motion : strcmp(name, "b2l_gnss") == 0 ? 0 : -1;
+	    strcmp(name, "b2l_shub_ldo") == 0 ? arg_ldo : strcmp(name, "b2l_motion") == 0 ? arg_motion : strcmp(name, "b2l_shub_irq") == 0 && SCENE("looked-at") ? 0 :
+	    strcmp(name, "b2l_gnss") == 0 ? 0 : -1;
 	CHECK(size == 4, "an argument of %d bytes", size);
 	if (v >= 0) memcpy(value, &v, 4);
 	return v >= 0;
@@ -707,6 +726,7 @@ static unsigned step, seen[6];
 #define PERIOD(s) hub.period[s]
 #define NEAR_(a, b, d) ((a) - (b) <= (d) && (b) - (a) <= (d))
 #define AFTER(ms) next_step = now + (uint64_t)(ms) * 1000000; break
+static unsigned waits_then;
 static uint64_t uses_then;
 static void steps(void)
 {
@@ -732,7 +752,7 @@ static void steps(void)
 		b2l_shub_panel(12800, 5020);
 		CHECK(settings_seen[0xFD] == (SCENE("no-mag") ? 0 : 1) && (SCENE("no-mag") || (settings[0xFD][0] == 0x69 && settings[0xFD][26] == 0x1c)), "the magnetometer's matrix");
 		CHECK(settings_seen[0xD1] == 1 && settings_seen[0xD3] == 1 && settings_seen[0xA7] >= 1, "awake and on time");
-		CHECK((gpa0_dat & 0x20) && (gpa0_con & 0xf00000) == 0x100000 && (gpa1_pud >> 28) == 1 && (gpa1_con >> 28) == 0, "the pins of the phone's state");
+		CHECK((gpa0_dat & 0x20) && (gpa0_con & 0xf00000) == 0x100000 && (gpa1_pud >> 28) == 1 && (gpa1_con >> 28) == (SCENE("looked-at") ? 0u : 0xfu), "the pins of the phone's state");
 		hold(-G, 0, 200);                                /* the top to the left: Android's x is down on the left side */
 		AFTER(200);
 	case 2: CHECK(turned() == 0, "a turn told before it held");
@@ -772,14 +792,18 @@ static void steps(void)
 		for (int i = 0; i < SSP_SENSORS; i++) CHECK(PERIOD(i) == (i == HUB_STEPS && !SCENE("no-mag") ? 200u : 0u), "sensor %d in the dark: %u", i, PERIOD(i));
 		CHECK(!step_messages, "steps nobody took");
 		for (int i = 0; i < 4; i++) seen[i] = ev[i].n;
-		uses_then = bus_uses;
+		uses_then = bus_uses; waits_then = pin_waits;
 		AFTER(30000);
 	case 14:
+		CHECK(SCENE("looked-at") || SCENE("pin-dead") || pin_waits - waits_then <= 4, "awake %u times in half a minute of dark", pin_waits - waits_then);
+		waits_then = pin_waits;
+		if (SCENE("swap") || SCENE("looked-at")) b2l_shub_interval(B2L_SENSOR_LIGHT, 99000);        /* asked for in the dark already: only the display brings it */
 		CHECK(bus_uses - uses_then < 3000, "the bus used %llu times in half a minute of dark", (unsigned long long)(bus_uses - uses_then));
 		uses_then = bus_uses;
 		walking = true;                                 /* the phone in a pocket */
 		AFTER(30000);
-	case 15:
+	case 15:                                                /* fifty steps, twelve messages, and the time told */
+		CHECK(SCENE("looked-at") || SCENE("pin-dead") || pin_waits - waits_then <= 80, "awake %u times in half a minute of walking", pin_waits - waits_then);
 		for (int i = 0; i < 4; i++) CHECK(seen[i] == ev[i].n, "events in the dark");
 		CHECK(bus_uses - uses_then < 12000, "the bus used %llu times in half a minute of walking", (unsigned long long)(bus_uses - uses_then));
 		CHECK(hub.starts == 1, "started again for the silence of the dark");
@@ -793,7 +817,7 @@ static void steps(void)
 		step = 151;
 		AFTER(300);
 	case 151:
-		CHECK(!light_from && light_after < 230000000 && ev[4].n >= light_n + 1 && (SCENE("swap") ? ev[4].n >= light_n + 2 && light_after < 150000000 /* a new one, before the old is given for want of it */ : light_saw == light_then && ev[4].n == light_n + 1),
+		CHECK(!light_from && light_after < (SCENE("looked-at") || SCENE("pin-dead") ? 230000000u : 190000000u) && ev[4].n >= light_n + 1 && (SCENE("swap") || SCENE("looked-at") ? ev[4].n >= light_n + 1 + SCENE("swap") && light_after < 150000000 /* a new one, before the old is given for want of it */ : light_saw == light_then && ev[4].n == light_n + 1),
 		    "the light's first reading after %llu ms: %d, before the dark %d; %u in 0.3 s", (unsigned long long)light_after / 1000000, light_saw, light_then, ev[4].n - light_n);
 		light_n = ev[4].n;
 		step = 16;
@@ -875,6 +899,7 @@ static void steps(void)
 		}
 		CHECK(hub.starts == (SCENE("silence") || SCENE("exception") ? 2u : 1u), "started %u times", hub.starts);
 		CHECK(publishes == 1, "the services made again");
+		CHECK(gpa1_con >> 28 == (SCENE("looked-at") ? 0u : 0xfu), "the hub's line is no interrupt any more");
 		if (NOW_MS > 400000 && !SCENE("told-twice")) CHECK(locationd_ends == (SCENE("swap") ? 0u : 1u) && ntold == 2 * locationd_ends && (!ntold || told_history[1] == 'D'), "locationd's mark at the end: %s", told_history);
 		CHECK(PERIOD(SSP_ACCEL) == 60 && hub.owed_acks <= 1 && hub.acks > 0, "running at the end (one may be on its way); %u packets not acknowledged", hub.owed_acks);
 		quiesced = true;
@@ -966,7 +991,7 @@ int main(int argc, char **argv)
 	}
 	CHECK(thread_body && device && strcmp(node, "hakios-orientation") == 0, "the device and the thread");
 	CHECK(device->d_open(0, 0, 0, NULL) == 0 && turned() == 0, "an orientation before the hub");
-	const bool walks = SCENE("whole") || SCENE("swap") || SCENE("silence") || SCENE("exception") || SCENE("no-mag") || SCENE("stuck-lock") || SCENE("no-times");
+	const bool walks = SCENE("whole") || SCENE("swap") || SCENE("silence") || SCENE("exception") || SCENE("no-mag") || SCENE("stuck-lock") || SCENE("no-times") || SCENE("looked-at") || SCENE("pin-dead");
 	if (!walks) step = 1000, next_step = 180000000000ull;
 	if (!walks) {
 		/* one look each */
@@ -985,6 +1010,7 @@ int main(int argc, char **argv)
 		CHECK(step >= 29, "the scene ended at step %u", step);
 		CHECK(bus_uses == uses_then || bus_uses - uses_then < 60, "the bus used %llu times after the phone went off", (unsigned long long)(bus_uses - uses_then));
 		CHECK(reliable_seen > made_records && dropped_acks > 5 && reliable_twice > 2 && partial > 2, "the hub's bad moments: %u %u %u %u", reliable_seen, dropped_acks, reliable_twice, partial);
+		CHECK(pin_is_dead == SCENE("pin-dead") && pin_came == !(SCENE("pin-dead") || SCENE("looked-at")), "the hub's line: came %d, dead %d", pin_came, pin_is_dead);
 		CHECK(got_records == made_records, "%u writes of %u", got_records, made_records);
 		CHECK(strstr(lines, "is not understood from byte") != NULL, "the record nobody knows is not said");
 	} else if (SCENE("light")) {

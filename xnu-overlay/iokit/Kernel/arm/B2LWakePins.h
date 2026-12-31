@@ -131,7 +131,9 @@ b2l_wake_pin_wait(unsigned pin, uint32_t ms)
 	__atomic_store_n(&p->waiting, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&p->kicked, 0, __ATOMIC_SEQ_CST);      /* (what was called about is there to be seen by who waited) */
 	const bool high = wakePinHigh(pin);
-	if (how == THREAD_TIMED_OUT && high && came == __atomic_load_n(&p->came, __ATOMIC_ACQUIRE) && ++p->missed >= 3) {
+	if (came != __atomic_load_n(&p->came, __ATOMIC_ACQUIRE)) {
+		p->missed = 0;          /* (round 177: a pin that rises in the very moment a wait ends is no dead one; of a million waits some are such) */
+	} else if (how == THREAD_TIMED_OUT && high && ++p->missed >= 3) {
 		p->ready = 2;
 		b2l_diag_record("B2L POWER: wake pin gpa%u-%u: high three times without its interrupt: looked at from now on\n", pin / 8, pin % 8);
 	}
@@ -159,6 +161,13 @@ b2l_wake_pin_tells(unsigned pin)
 	const struct b2l_wake_pin *const p = &b2l_wake_pins[pin % B2L_WAKE_PINS];
 
 	return p->ready == 1 && __atomic_load_n(&p->came, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* It is only looked at, every B2L_WAKE_LOOK_MS at most: whoever can wait in a better way of its own does. */
+extern "C" bool
+b2l_wake_pin_dead(unsigned pin)
+{
+	return b2l_wake_pins[pin % B2L_WAKE_PINS].ready == 2;
 }
 
 /*

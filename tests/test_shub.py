@@ -26,7 +26,7 @@ assert driver.count("#define LOCK_TRIES              1000000u\n") == 1
 driver = driver.replace("              1000000u\n", "              200u\n")       # a made-up lock is not worth a million questions
 SCENES = ["whole", "swap", "silence", "exception", "no-mag", "stuck-lock", "light", "off", "empty", "damaged", "tried-once", "tried-twice",
           "other-kernel", "gate-shut", "mute", "not-sensors", "bus-stuck", "falls-silent", "cold", "cold-left", "pmic-silent", "rail-late",
-          "falls-often", "no-times", "told-once", "told-twice", "cold-mute", "home-late", "told-falls", "told-late", "off-in-start", "off-between", "deaf"]
+          "falls-often", "no-times", "told-once", "told-twice", "cold-mute", "home-late", "told-falls", "told-late", "off-in-start", "off-between", "deaf", "looked-at", "pin-dead"]
 MUTANTS = [
     ("a start after the rest without its mark", "mute", "if (again && !stopped) {", "if (false) {"),
     ("the bus's clocks not opened", "whole", "reg_put(cmu, gates[i], reg_get(cmu, gates[i]) | CMU_GATE_ON);", "(void)0;"),
@@ -74,7 +74,7 @@ MUTANTS = [
     ("given up for the whole boot after three starts", "rail-late", "if (rests++ >= RESTS_MOST) {", "if (true) {"),
     ("tried for ever", "mute", "if (rests++ >= RESTS_MOST) {", "if (rests++ >= 1000) {"),
     ("good hours not counted", "falls-often", "\t\t\t\tfailed = rests = 0;\n", ""),
-    ("the time of the reading", "whole", "b2l_shub_taken(now_ns, hub_ns, taken_ns[sensor])", "now_ns"),
+    ("the time of the reading", "looked-at", "b2l_shub_taken(now_ns, hub_ns, taken_ns[sensor])", "now_ns"),
     ("the hub's time believed as it is", "whole", "b2l_shub_taken(now_ns, hub_ns, taken_ns[sensor])", "hub_ns"),
     ("the lamp left as it was after the call", "whole", "\t\t\tproximity_off();\n\t\t}\n\t}\n", "\t\t}\n\t}\n"),
     ("a stale ear after a fall", "silence", "\t\t\trun(&marked);\n\t\t\tproximity_off();\n", "\t\t\trun(&marked);\n"),
@@ -107,7 +107,12 @@ MUTANTS = [
     ("the panel's brightness told all the time", "whole", "\tif (is == panel_told) {", "\tif (is == 1) {"),
     ("the panel not told again after a fall", "silence", "\tcal_back();\n\tpanel_told = 0;", "\tcal_back();"),
     ("a hub that answers nothing left as it is", "deaf", "++ssp.unheard > UNHEARD_MOST", "++ssp.unheard > 1000"),
-    ("the display lit and the thread asleep", "swap", "\t\tthread_wakeup((event_t)&screen_came);\n", ""),
+    ("the display lit and the thread asleep", "swap", "\t\tscreen_came = true;\n\t\tcall_thread();\n\t}\n}\n", "\t}\n}\n"),
+    ("the display lit and the thread asleep, the line only looked at", "looked-at", "\tthread_wakeup((event_t)&screen_came);\n", ""),
+    ("looked at all night as before", "whole", "\t\tif (dark && line_tells() && !gnss_listens()) {", "\t\tif (false) {"),
+    ("the steps told late in the dark", "whole", "\tif (walk.waiting != 0 && walk.first_ms + B2L_STEPS_TELL_MS < at) {", "\tif (false) {"),
+    ("the dark rest with a line that never tells", "pin-dead", "\treturn by_pin != 0 && b2l_wake_pin_tells(WAKE_HOST_REQ);\n", "\treturn true;\n"),
+    ("the line's interrupt taken away by a new start", "silence", "\tif (((reg_get(alive, GPA1 + PIN_CON) >> (4 * PIN_HOST_REQ)) & 0xf) != 0xf) {", "\tif (true) {"),
     ("no old reading while the sensor starts", "whole", "\t\tif (light_late(now)) {", "\t\tif (false) {"),
     ("the light only when it differs", "whole", "due = interval_us[sensor] != 0 || shub_hid_als_due(", "due = shub_hid_als_due("),
     ("the time sent once", "whole", "\t\t\ttimed = now;\n\t\t\tsend_time();\n", "\t\t\ttimed = now;\n"),

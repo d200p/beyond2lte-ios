@@ -32,6 +32,8 @@ static const uint16_t b2l_sensor_least_ms[B2L_SENSORS] = { 10, 10, 20, 200, 200,
 #define B2L_SHUB_DARK_MS        200u            /* the accelerometer with the screen dark, if iOS listens to it */
 #define B2L_SHUB_MOST_MS        1000u
 #define B2L_SHUB_IDLE_MS        250u            /* between two looks at a hub with every sensor off */
+#define B2L_SHUB_REST_MS        15000u          /* and in the dark, when its line has shown that it wakes the phone (round 177) */
+#define B2L_SHUB_LATE_MS        25u             /* while iOS waits for the light's first reading */
 
 /*
  * The period in ms a sensor is to run at; 0: off. `interval_us` is what iOS last asked for (0: nobody listens), `given`
