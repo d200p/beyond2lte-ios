@@ -25,5 +25,18 @@ one thing: the network interface to put it behind, which on an iPhone comes from
 Nothing of the car's links is touched: the Wi-Fi stays the car's, Bluetooth's links to it are bluetoothd's as they were. What the two share is
 the chip's one radio for 2.4 GHz; CarPlay is on 5 GHz.
 
-Tests: `tests/test_user_ethernet.py` (on a made-up kernel). Not tried on the phone yet. To read there: `B2L BT NET: a program may ask`, then with
+## Round 177: it was given up as soon as it was made
+
+First tried on the phone on 31 December (build 165), with a Galaxy S25 that shares its network: five times `en2 is there for a program`, five times `its
+program left it: 0 frames in, 0 out`, before the link to the other phone was even encrypted. Between the two lines, the reason: `B2L MISS: service
+IONetworkInterface ... by bluetoothd`. As soon as method 0 has answered, IOKit's library looks the interface up by the number it was given, and that
+search finds only what has been through its matching (`kIOServiceMatchedState`). `registerService()` leaves the matching to a thread of its own; the
+library was there first and let go of everything. Now both entries are matched on the thread of the call (`kIOServiceSynchronous`), before the
+answer. The line says so if it should ever not be: `BUT NOT YET TO BE FOUND`.
+
+The same interface serves the other way round too (the other phone uses this one's network, iOS's own Personal Hotspot), which this phone, without a modem, has nothing to give
+for. Which of the two it is, is up to who calls: **the phone that wants the network has to be the one that connects**, so: tethering on over there, then tap
+the other phone in this one's Bluetooth settings.
+
+Tests: `tests/test_user_ethernet.py` (on a made-up kernel). With round 177's change not tried on the phone yet. To read there: `B2L BT NET: a program may ask`, then with
 the other phone linked `en2 is there for a program`, `en2: the link is up`; at the end how many frames went each way.

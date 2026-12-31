@@ -187,6 +187,21 @@ for where, old, new in BROKEN:
     assert text.count(old) == 1, (text.count(old), old)
     r = run(RULES.replace(old, new) if where == "rules" else RULES, GLUE.replace(old, new) if where == "glue" else GLUE)
     assert r.returncode != 0, f"not noticed: {old!r}"
+# round 177: IOKit's library looks for the interface the moment method 0 has answered; what registerService() leaves to another thread is not
+# found then, and bluetoothd gives it up. Both entries are matched on the caller's thread, the answer comes after.
+def at_once(service, registry):
+    make = service[service.index("IOUserEthernetResourceUserClient::make("):service.index("IOUserEthernetResourceUserClient::externalMethod(")]
+    calls = [line for line in make.splitlines() if "publish(controller, " in line or "publish(interface, " in line]
+    publish = registry[registry.index("\npublish(IOService * service"):registry.index("\nsetNumber(")]
+    return (len(calls) == 2 and all("kIOServiceSynchronous)" in line for line in calls) and "service->registerService(how);" in publish and
+            make.index("b2l_ueth_known(fPlace") < make.index(calls[1]) < make.index("args->scalarOutput[0] ="))
+
+
+REGISTRY = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LNetRegistry.cpp").read_text(encoding="utf-8")
+assert at_once(SERVICE, REGISTRY)
+for old in ('"IOUserEthernetController", kIOServiceSynchronous', '"IOUserEthernetInterface", kIOServiceSynchronous'):
+    assert SERVICE.count(old) == 1 and not at_once(SERVICE.replace(old, old.split(",")[0]), REGISTRY), old
+assert not at_once(SERVICE, REGISTRY.replace("registerService(how)", "registerService()"))
 # the service: who may, one interface a client, its end; and that both sides are there
 assert SERVICE.index("copyClientEntitlement(owner, B2L_UETH_MAY)") < SERVICE.index("if (!allowed || !IOUserClient::initWithTask(")
 assert "fPlace >= 0 ? kIOReturnBusy : make(args)" in SERVICE and SERVICE.count("b2l_ueth_leave(place);") == 1

@@ -201,6 +201,7 @@ IOUserEthernetResourceUserClient::make(IOExternalMethodArguments * args)
 	OSNumber * const mtu = more != NULL ? OSDynamicCast(OSNumber, more->getObject("MaxTransferUnit")) : NULL;
 	char name[IFNAMSIZ] = "";
 	unsigned unit = 0;
+	bool found = false;
 
 	if (mac == NULL || !b2l_user_ethernet_address(mac->getBytesNoCopy(), mac->getLength())) {
 		IOLog("B2L BT NET: an interface without an address of its own is asked for: refused\n");
@@ -213,7 +214,12 @@ IOUserEthernetResourceUserClient::make(IOExternalMethodArguments * args)
 		result = kIOReturnError;
 		controller->setProperty("IOMACAddress", mac);
 		controller->setProperty("IOBuiltin", true);
-		controller = publish(controller, getProvider(), "IOUserEthernetController");
+		/*
+		 * Round 177: both on this very thread. IOKit's library looks the interface up by its number as soon as this call has returned
+		 * (IOServiceGetMatchingService), and that finds only what has been through its matching; left to a thread of its own, as
+		 * registerService() does, it was not there yet, and bluetoothd gave the interface up each time (boot 193, five of five).
+		 */
+		controller = publish(controller, getProvider(), "IOUserEthernetController", kIOServiceSynchronous);
 		if (controller != NULL) {
 			if (more != NULL) {
 				OSCollectionIterator * keys = OSCollectionIterator::withCollection(more);
@@ -232,7 +238,8 @@ IOUserEthernetResourceUserClient::make(IOExternalMethodArguments * args)
 			interface->setProperty("IOBuiltin", true);
 			interface->setProperty("IOPrimaryInterface", false);
 			b2l_ueth_known(fPlace, interface->getRegistryEntryID());
-			if (publish(interface, controller, "IOUserEthernetInterface") != NULL) {
+			if (publish(interface, controller, "IOUserEthernetInterface", kIOServiceSynchronous) != NULL) {
+				found = (interface->getState() & kIOServiceMatchedState) != 0;
 				args->scalarOutput[0] = interface->getRegistryEntryID();
 				args->scalarOutputCount = 1;
 				result = kIOReturnSuccess;
@@ -249,7 +256,8 @@ IOUserEthernetResourceUserClient::make(IOExternalMethodArguments * args)
 	if (result != kIOReturnSuccess) {
 		leave();
 	} else {
-		IOLog("B2L BT NET: %s is there for a program (pid %d)\n", name, proc_selfpid());        /* never its address */
+		IOLog("B2L BT NET: %s is there for a program (pid %d)%s\n", name, proc_selfpid(), found ? "" :
+		    ", BUT NOT YET TO BE FOUND: it will give it up");            /* never its address */
 		changed();
 	}
 	return result;

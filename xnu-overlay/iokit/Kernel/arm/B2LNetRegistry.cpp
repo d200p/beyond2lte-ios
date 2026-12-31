@@ -113,7 +113,7 @@ B2LWiFiInterface::newUserClient(task_t owningTask, void * securityID, UInt32 typ
 
 /* attach, start, register: the service, or NULL */
 static IOService *
-publish(IOService * service, IOService * provider, const char * name)
+publish(IOService * service, IOService * provider, const char * name, IOOptionBits how = 0)
 {
 	if (service == NULL || !service->attach(provider)) {
 		OSSafeReleaseNULL(service);
@@ -125,7 +125,7 @@ publish(IOService * service, IOService * provider, const char * name)
 		service->release();
 		return NULL;
 	}
-	service->registerService();
+	service->registerService(how);
 	return service;
 }
 
