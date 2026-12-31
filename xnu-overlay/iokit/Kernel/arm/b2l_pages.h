@@ -11,15 +11,23 @@
  *
  * And when: tests/test_scaler.py tried the rules against a window server with three pages, seven loads and five clocks. Only with nothing
  * waiting: one late picture, and all after it wait and are copied. With one waiting: all go, and with the GPU near its limit more pictures
- * are seen than with the copies, whose time it saves; fewer only when iOS asks late in the refresh, is told "busy" and loses its turn: so
- * a "busy" is followed by some copies (b2l_pages_may). No registers and no locks here.
+ * are seen than with the copies, whose time it saves.
+ *
+ * Round 177: how long iOS waits for its answer. Two milliseconds, and an iOS that asked late in the refresh was told "busy" and lost its
+ * turn; the eight pictures copied after that were two thirds of all on the phone (boot 192). Now it waits for the refresh that sets its page
+ * free (b2l_pages_patience), and nothing is copied for it. Only when two pictures have waited in front of the panel for some time, which
+ * is a clock of iOS's that runs a little before the panel's, is one question answered soon: the refresh that iOS then leaves out is one
+ * nobody misses, for a picture more than the panel can show is there. No registers and no locks here.
  */
 #ifndef B2L_PAGES_H
 #define B2L_PAGES_H
 
 #include "b2l_flip.h"
 
-#define B2L_PAGES_EASE 8        /* pictures copied after a "busy" */
+#define B2L_PAGES_BRIEF 2       /* milliseconds iOS waits when a picture more than enough is there */
+#define B2L_PAGES_REFRESH 17    /* else: a refresh */
+#define B2L_PAGES_FULL 12       /* so many questions in a row that found two waiting */
+#define B2L_PAGES_STUCK 200     /* "busy" so many times in a row, two seconds at least: the controller shows nothing any more */
 #define B2L_PAGES (B2L_FLIP_ALL - B2L_FLIP_BUFFERS)     /* shown, waiting, queued, and the one that comes */
 
 struct b2l_page {
@@ -29,8 +37,8 @@ struct b2l_page {
 
 struct b2l_pages {
 	struct b2l_page of[B2L_PAGES];
-	uint32_t ease;          /* so many to be copied first */
-	uint64_t shown, copied, broken, busy, late;     /* pictures shown so, copied because one waited, not in one piece; answers */
+	uint32_t full, refused;         /* questions in a row that found two waiting; "busy" in a row */
+	uint64_t shown, copied, broken, busy, late;     /* pictures shown so, copied because two waited, not in one piece; answers */
 };
 
 static inline bool
@@ -48,16 +56,23 @@ b2l_pages_any(const struct b2l_flip *f)
 }
 
 /* (b2l_flip_settle() first) May this picture go as it is? With one waiting before it, still: then two pages are taken and the third is
- * free after the next refresh, as with Apple's own. Not with two before it; and after a "busy" the next few are copied, which leaves
- * iOS its pages at once. */
+ * free after the next refresh, as with Apple's own. Not with two before it. */
 static inline bool
-b2l_pages_may(struct b2l_pages *p, const struct b2l_flip *f)
+b2l_pages_may(const struct b2l_flip *f)
 {
-	if (p->ease != 0) {
-		p->ease--;
-		return false;
-	}
 	return f->on && f->next < 0;
+}
+
+/* (b2l_flip_settle() first) iOS asks for a page: how many milliseconds may its answer take? */
+static inline unsigned
+b2l_pages_patience(struct b2l_pages *p, const struct b2l_flip *f)
+{
+	p->full = f->on && f->next >= 0 ? p->full + 1 : 0;
+	if (p->full <= B2L_PAGES_FULL) {
+		return B2L_PAGES_REFRESH;
+	}
+	p->full = 0;
+	return B2L_PAGES_BRIEF;
 }
 
 /* Where to note this surface: where it is already, else a place that nothing uses. There is always one. */

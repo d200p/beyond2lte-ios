@@ -36,6 +36,95 @@ b2l_fb_page_size(uint32_t width, uint32_t height)
 	return fb != NULL && fb->fScaled && b2l_pages_wanted() != 0 && width == fb->fWidth && height == fb->fHeight;
 }
 
+/*
+ * Round 177: the memory of the three pages. iOS makes its second and third a minute or more after the start, and by then twelve megabytes
+ * in one piece are not always left (boots 191 and 192: most pictures were copied for that alone). So three pieces are put by while the
+ * kernel starts, with the panel's own buffers, and the window server's pages get them (B2LSurface.cpp). It is the memory these pages
+ * would take anyway, also when nothing is shown from it. One reference is this list's: a piece that has no other is free again, after
+ * backboardd too has been started anew. What iOS has not asked for after B2L_PAGES_UNCLAIMED pictures goes back to the kernel.
+ */
+#define B2L_PAGES_KEPT          3
+#define B2L_PAGES_UNCLAIMED     10000           /* pictures: some minutes of use; a clock would run while nothing is drawn */
+
+static IOBufferMemoryDescriptor *gB2LPageMemory[B2L_PAGES_KEPT];
+static bool gB2LPageGiven[B2L_PAGES_KEPT];
+static IOLock *gB2LPageLock;
+
+static void
+b2l_pages_reserve(uint32_t width, uint32_t height)
+{
+	/* a row as B2LSurface.cpp lays it out: sixteen pixels to 64 bytes, and iOS asks for 64 pixels */
+	const uint32_t bytes = (uint32_t)round_page((uint64_t)((width + 63) & ~63u) * 4 * height);
+	unsigned had = 0;
+
+	if (gB2LPageLock != NULL || b2l_pages_wanted() == 0 || (gB2LPageLock = IOLockAlloc()) == NULL) {
+		return;
+	}
+	const uint64_t asked = mach_absolute_time();
+	for (unsigned i = 0; i < B2L_PAGES_KEPT; i++) {
+		IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, bytes, 0xfffff000ull);
+		if (memory == NULL) {
+			break;
+		}
+		gB2LPageMemory[had++] = memory;
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - asked, &ns);
+	b2l_diag_record("B2L PAGES: %u of %u pieces of %u KB put by for iOS's pages in %llu us\n", had, B2L_PAGES_KEPT, bytes >> 10, ns / 1000);
+}
+
+/* A piece for one of the window server's pages, zeroed, with a reference for the caller; NULL: none is free, or it is too small. */
+extern "C" IOBufferMemoryDescriptor *
+b2l_fb_page_memory(uint32_t bytes)
+{
+	IOBufferMemoryDescriptor *memory = NULL;
+
+	if (gB2LPageLock == NULL) {
+		return NULL;
+	}
+	IOLockLock(gB2LPageLock);
+	for (unsigned i = 0; i < B2L_PAGES_KEPT && memory == NULL; i++) {
+		/* nobody else holds it: neither a surface nor the GPU nor a process's mapping */
+		if (gB2LPageMemory[i] != NULL && gB2LPageMemory[i]->getRetainCount() == 1 && gB2LPageMemory[i]->getLength() >= bytes) {
+			memory = gB2LPageMemory[i];
+			memory->retain();
+			gB2LPageGiven[i] = true;
+		}
+	}
+	IOLockUnlock(gB2LPageLock);
+	if (memory != NULL) {
+		bzero(memory->getBytesNoCopy(), memory->getLength());
+		flush_dcache64((addr64_t)memory->getBytesNoCopy(), (unsigned)memory->getLength(), FALSE);
+	}
+	return memory;
+}
+
+/* What was never asked for goes back. */
+static void
+b2l_pages_unclaimed(void)
+{
+	IOBufferMemoryDescriptor *drop[B2L_PAGES_KEPT] = { };
+	unsigned kept = 0, dropped = 0;
+
+	if (gB2LPageLock == NULL) {
+		return;
+	}
+	IOLockLock(gB2LPageLock);
+	for (unsigned i = 0; i < B2L_PAGES_KEPT; i++) {
+		if (gB2LPageMemory[i] != NULL && !gB2LPageGiven[i]) {
+			drop[dropped++] = gB2LPageMemory[i];
+			gB2LPageMemory[i] = NULL;
+		}
+		kept += gB2LPageMemory[i] != NULL;
+	}
+	IOLockUnlock(gB2LPageLock);
+	for (unsigned i = 0; i < dropped; i++) {
+		drop[i]->release();
+	}
+	b2l_diag_record("B2L PAGES: iOS has taken %u of the pieces put by, %u given back\n", kept, dropped);
+}
+
 static uint32_t
 pagesGet(void *owner, unsigned block, uint32_t at)
 {
@@ -202,7 +291,7 @@ AppleCLCD::pageTake(B2LSurface *s, uint32_t swap, unsigned *buffer)
 	IOLockLock(fRingLock);
 	if (!whole) {
 		fPages.broken++;
-	} else if (!b2l_pages_may(&fPages, &fFlip)) {
+	} else if (!b2l_pages_may(&fFlip)) {
 		fPages.copied++;
 	} else if (!fPanelAsleep) {
 		bool ready = fPageState == B2L_PAGES_READY && b2l_pages_any(&fFlip) && s->bytesPerRow / 4 == fScaler.stride;
@@ -272,8 +361,8 @@ AppleCLCD::pagesAfter(unsigned buffer)
 	    fPageDpp[B2L_SC_DPP_ERROR / 4], fDecon[B2L_DECON_WIN_MAP / 4], fDecon[B2L_DECON_FRAMES / 4]);
 }
 
-/* SwapWait's second half: iOS wants to draw into a page again (b2l_pages.h). `flags' bit 31: it does not want to wait; two milliseconds
- * all the same, its clock and the panel's are not one. Without it a tenth of a second at most. */
+/* SwapWait's second half: iOS wants to draw into a page again (b2l_pages.h). `flags' bit 31: it does not want to wait; until the next
+ * refresh all the same, as b2l_pages_patience() says. Without it a tenth of a second at most. */
 IOReturn
 AppleCLCD::pageWait(uint32_t swap, uint32_t flags)
 {
@@ -282,27 +371,41 @@ AppleCLCD::pageWait(uint32_t swap, uint32_t flags)
 	if (fRingLock == NULL || fPageState == B2L_PAGES_UNTRIED) {
 		return kIOReturnSuccess;
 	}
-	for (unsigned tries = 0;; tries++) {
+	const uint64_t asked = mach_absolute_time();
+	unsigned most = 100;
+	for (bool first = true;; first = false) {
+		uint64_t waited = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - asked, &waited);     /* (a sleep of one millisecond takes up to two) */
 		IOLockLock(fRingLock);
 		b2l_flip_settle(&fFlip, ringTaken());
+		if (first && brief) {
+			most = b2l_pages_patience(&fPages, &fFlip);
+		}
 		const bool older = !fPanelAsleep && b2l_pages_older(&fPages, &fFlip, swap);
-		const bool last = tries >= (brief ? 2 : 100);
-		if (older && last) {
+		const bool last = waited >= most * NSEC_PER_MSEC;
+		bool stuck = false;
+		if (!older) {
+			fPages.refused = 0;
+		} else if (last) {
 			(*(brief ? &fPages.busy : &fPages.late))++;
-			fPages.ease = B2L_PAGES_EASE;
+			stuck = ++fPages.refused >= B2L_PAGES_STUCK;
+			if (stuck) {            /* iOS is not kept for good: from now on copies, which need no answer */
+				fPages.refused = 0;
+				pagesOff("the controller has taken no picture for seconds", swap);
+			}
 		}
 		IOLockUnlock(fRingLock);
 		if (!older) {
 			return kIOReturnSuccess;
 		}
 		if (last) {
-			return brief ? kIOReturnBusy : kIOReturnSuccess;
+			return brief && !stuck ? kIOReturnBusy : kIOReturnSuccess;
 		}
 		IOSleep(1);
 	}
 }
 
-/* The console's `pages': on 1, off 0, anything else only asks. out: pictures shown so, copied because another waited, copied because their
+/* The console's `pages': on 1, off 0, anything else only asks. out: pictures shown so, copied because two waited, copied because their
  * memory is in pieces, "busy", waited for in vain. 0 off, 1 on, -1 off until the next start, -2 never in this one. */
 extern "C" int
 b2l_fb_pages_set(int on, uint64_t out[5])

@@ -3,8 +3,8 @@
 """Round 176: iOS's own pictures on the panel, enlarged by the display controller (b2l_scaler.h, b2l_pages.h, B2LPages.h and the driver's
 ring functions, as they are) against a model of the controller with its two channels and a window server with three pages: what is on the
 panel is never drawn into, pictures come in their order, a page is read with everything set as it should be, what goes wrong ends it, and
-with every load at least as many pictures are seen as with the copies. The weights against their formula. Then the code broken in each way
-that matters."""
+with every load about as many pictures are seen as with the copies, with a busy GPU more. The weights against their formula. Round 177: the
+memory put by for the three pages. Then the code broken in each way that matters."""
 from pathlib import Path
 import math, re, subprocess, sys, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +59,7 @@ SRC = r'''
 #define assert(x) do { if (!(x)) { printf("%d: %s\n", __LINE__, #x); exit(1); } } while (0)
 ''' + DEFINES + r'''
 typedef int IOReturn; typedef uint64_t IOByteCount;
+enum { kIOMemoryKernelUserShared = 0x10000, kIOMemoryPhysicallyContiguous = 0x10 };
 enum { kIOReturnSuccess = 0, kIOReturnBusy = (int)0xe00002d5, kIODirectionInOut = 3, kIOMapInhibitCache = 1, kIOMemoryMapperNone = 1 };
 enum { W = 1179, H = 2556, ROW = 1216, OW = 1440, OH = 3040 };
 static uint64_t now_us, next_us = 16694;
@@ -118,6 +119,25 @@ static unsigned off_lines, page_lines;
 static void b2l_diag_record(const char *f, ...) { off_lines += strstr(f, "PAGES: off") != 0; page_lines += strstr(f, "PAGES: picture") != 0; }
 static int arg = -1;
 static void PE_parse_boot_argn(const char *n, void *v, unsigned) { assert(!strcmp(n, "b2l_pages")); if (arg >= 0) *(int *)v = arg; }
+/* the kernel's memory, as far as the pieces put by go: how many are left, how many live, and that one is flushed after it is zeroed */
+#ifndef FALSE
+#define FALSE 0
+#endif
+typedef uint64_t addr64_t; static void *kernel_task; static int pieces_left, pieces_live; static const void *flushed;
+static uint64_t round_page(uint64_t n) { return (n + 4095) & ~4095ull; }
+static IOLock *IOLockAlloc() { static IOLock one; one.held = false; return &one; }
+struct IOBufferMemoryDescriptor {
+	int refs; uint64_t length; uint8_t *at;
+	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *, int options, uint64_t bytes, uint64_t mask) {
+		assert(options == (kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous) && mask == 0xfffff000ull && bytes % 4096 == 0);
+		if (pieces_left == 0) return nullptr;
+		IOBufferMemoryDescriptor *m = (IOBufferMemoryDescriptor *)calloc(1, sizeof(*m)); m->refs = 1; pieces_left--; pieces_live++;
+		m->length = bytes; m->at = (uint8_t *)malloc(bytes); memset(m->at, 0xa5, bytes); return m;
+	}
+	void retain() { refs++; } int getRetainCount() { return refs; } uint64_t getLength() { return length; } void *getBytesNoCopy() { return at; }
+	void release() { assert(refs > 0); if (--refs == 0) { free(at); pieces_live--; free(this); } }
+};
+static void flush_dcache64(addr64_t at, unsigned n, int) { assert(((uint8_t *)at)[0] == 0 && ((uint8_t *)at)[n - 1] == 0); flushed = (const void *)at; }
 struct IOMemoryMap { uint32_t *at; uint64_t getVirtualAddress() { return (uint64_t)at; } };
 struct IOMemoryDescriptor {
 	uint32_t *regs; IOMemoryMap m; uint64_t pa, piece;
@@ -259,9 +279,10 @@ int main() {
 		}
 		if (SAY) printf("clock %u, load %u: %u of 1500 seen with copies, %u with pages (%u without a copy)\n", c, l, seen[0], seen[1], directs);
 		if (c < 2) assert(seen[1] + 8 >= seen[0] && (l == 4 || directs >= 1490) && (l != 3 || seen[1] >= seen[0] + 40));
-		assert(seen[1] * 100 >= seen[0] * 90 && directs > 300);
+		assert(seen[1] * 100 >= seen[0] * 94 && directs == seen[1]);    /* round 177: every one without a copy */
 	}
-	assert(all[1] >= all[0]);
+	if (SAY) printf("%u with copies, %u with pages\n", all[0], all[1]);
+	assert(all[1] >= all[0] + 400);
 	phase = 500; period = 0;
 	/* the display goes dark and comes back: the panel's own memory, then pages again; nothing kept for long */
 	start(2); server(60, 1500, light); assert(panel.channel == 1);
@@ -289,11 +310,26 @@ int main() {
 	start(0); { uint64_t n[5]; assert(b2l_fb_pages_set(1, n) == -2 && !b2l_fb_page_size(W, H)); } start(1); assert(b2l_fb_page_size(W, H) && !b2l_fb_page_size(H, W));
 	/* the answers: not while an older one is read; a caller that waits gets it at the refresh; the panel asleep keeps nobody */
 	start(2); in_page[0] = 7; assert(present(0, 50)); go(now_us + 40000); assert(fb.pageWait(50, 0x80000001u) == 0 && fb.pageWait(0, 2) == 0);
-	{ const uint64_t t = now_us; assert(fb.pageWait(51, 0x80000001u) == kIOReturnBusy && now_us - t <= 3000 && fb.fPages.busy == 1); }
-	assert(fb.fPages.ease == B2L_PAGES_EASE); fb.fPages.ease = 0; in_page[1] = 8; assert(present(1, 51)); { const uint64_t t = now_us; assert(fb.pageWait(51, 1) == 0 && now_us - t <= 17500 && fb.fPages.late == 0); }
+	{ const uint64_t t = now_us; assert(fb.pageWait(51, 0x80000001u) == kIOReturnBusy && now_us - t >= 16694 && now_us - t <= 19000 && fb.fPages.busy == 1); }
+	in_page[1] = 8; assert(present(1, 51)); { const uint64_t t = now_us; assert(fb.pageWait(51, 1) == 0 && now_us - t <= 17500 && fb.fPages.late == 0); }
 	{ const uint64_t t = now_us; assert(fb.pageWait(60, 1) == 0 && now_us - t >= 90000 && fb.fPages.late == 1); }
 	fb.fPanelAsleep = true; assert(fb.pageWait(60, 0x80000001u) == 0);
-	{ b2l_pages p{}; b2l_flip f{}; f.waiting = f.next = -1; assert(!b2l_pages_may(&p, &f)); f.on = true; assert(b2l_pages_may(&p, &f)); f.waiting = 1; assert(b2l_pages_may(&p, &f)); f.next = 2; assert(!b2l_pages_may(&p, &f)); }
+	{ b2l_flip f{}; f.waiting = f.next = -1; assert(!b2l_pages_may(&f)); f.on = true; assert(b2l_pages_may(&f)); f.waiting = 1; assert(b2l_pages_may(&f)); f.next = 2; assert(!b2l_pages_may(&f)); }
+	/* two have waited for a while: one question of thirteen is answered soon */
+	{ b2l_pages p{}; b2l_flip f{}; f.on = true; f.next = 2; unsigned soon = 0; for (int i = 0; i < 130; i++) soon += b2l_pages_patience(&p, &f) < 5; assert(soon == 10);
+	  for (int i = 0; i < 130; i++) { f.next = i % 12 ? 2 : -1; assert(b2l_pages_patience(&p, &f) == B2L_PAGES_REFRESH); } }
+	/* a controller that shows nothing any more does not keep iOS for good, and the pages are off */
+	start(2); in_page[0] = 7; assert(present(0, 50)); go(now_us + 40000); { unsigned n = 0; const uint64_t t = now_us; while (n < 1000 && fb.pageWait(51, 0x80000001u) != 0) n++; assert(n == B2L_PAGES_STUCK - 1 && now_us - t > 2000000 && off_lines == 1); }
+	/* round 177: the memory put by. None with b2l_pages=0; fewer when the kernel has no more; one goes only to one, and again when nobody holds it */
+	start(0); pieces_left = 9; b2l_pages_reserve(W, H); assert(pieces_live == 0 && gB2LPageLock == NULL && b2l_fb_page_memory(4096) == NULL); b2l_pages_unclaimed();
+	start(1); b2l_pages_reserve(W, H); b2l_pages_reserve(W, H); assert(pieces_live == 3 && gB2LPageMemory[0]->length == 12435456);
+	{ IOBufferMemoryDescriptor *a = b2l_fb_page_memory(12435456), *b = b2l_fb_page_memory(12435456);
+	  assert(a && b && a != b && a->refs == 2 && flushed == b->at && a->at[5000000] == 0 && b2l_fb_page_memory(12435457) == NULL);
+	  a->retain(); a->release(); a->at[7] = 9; a->release(); IOBufferMemoryDescriptor *again = b2l_fb_page_memory(4096); assert(again == a && a->at[7] == 0);
+	  b2l_pages_unclaimed(); assert(pieces_live == 2 && b2l_fb_page_memory(4096) == NULL); a->release(); b->release(); b2l_pages_unclaimed(); assert(pieces_live == 2);
+	  gB2LPageMemory[0]->release(); gB2LPageMemory[1]->release(); assert(pieces_live == 0); }
+	memset(gB2LPageMemory, 0, sizeof(gB2LPageMemory)); memset(gB2LPageGiven, 0, sizeof(gB2LPageGiven)); gB2LPageLock = NULL; pieces_left = 1;
+	b2l_pages_reserve(W, H); assert(pieces_live == 1); { IOBufferMemoryDescriptor *a = b2l_fb_page_memory(4096); assert(a && b2l_fb_page_memory(4096) == NULL); a->release(); } gB2LPageMemory[0]->release();
 	printf("pages: PASS\n");
 	return 0;
 }
@@ -303,7 +339,12 @@ BROKEN = {
     'the answer is always yes': (PAGES, '(int32_t)(p->of[i].swap - swap) < 0', 'false && (int32_t)(p->of[i].swap - swap) < 0'),
     'what waits does not count': (PAGES, 'return f->on && ((int)f->shown == number || f->waiting == number || f->next == number);', 'return f->on && (int)f->shown == number;'),
     'a third one waits': (PAGES, 'return f->on && f->next < 0;', 'return f->on && f->next < 9;'),
-    'a busy changes nothing': (DRIVER, 'fPages.ease = B2L_PAGES_EASE;', 'fPages.ease = 0;'),
+    'iOS waits two milliseconds, as before': (PAGES, 'define B2L_PAGES_REFRESH 17', 'define B2L_PAGES_REFRESH 2'),
+    'it waits a refresh every time': (PAGES, 'if (p->full <= B2L_PAGES_FULL) {', 'if (p->full < 100000) {'),
+    'iOS is kept for good': (DRIVER, 'return brief && !stuck ?', 'return brief ?'),
+    'a piece in use is given again': (DRIVER, 'gB2LPageMemory[i]->getRetainCount() == 1 &&', '1 &&'),
+    'a piece with an old picture in it': (DRIVER, 'bzero(memory->getBytesNoCopy(), memory->getLength());', ''),
+    'a piece in use goes back': (DRIVER, 'gB2LPageMemory[i] != NULL && !gB2LPageGiven[i]', 'gB2LPageMemory[i] != NULL'),
     'a place in use is taken': (PAGES, 'if (!b2l_pages_used(f, i)) {', 'if (f->on && i == 0) {'),
     'the alpha counts': (SCALER, '*format = f | 4;', '*format = f;'),
     'two windows with one channel': (SCALER, 'if (w != window && (map >> (4 * w) & 7) == to) {', 'if (w == 9) {'),
@@ -347,4 +388,9 @@ assert wait.index('fFB->waitSwap((uint32_t)') < wait.index('ret = fFB->pageWait(
 assert 'pagesColours() > 0 || put > 0' in (ARM / 'B2LColours.h').read_text(encoding='utf-8')
 surface = (ARM / 'B2LSurface.cpp').read_text(encoding='utf-8')
 assert 'strcmp(s->creator, "backboardd") == 0 && b2l_fb_page_size(s->width, s->height)' in surface
+take = surface[surface.index('props->getObject("IOSurfaceName")'):]
+assert take.index('name->isEqualTo("CA Framebuffer")') < take.index('mem = b2l_fb_page_memory(s->allocSize);') < take.index('if (mem == NULL) {') < take.index('inTaskWithPhysicalMask(')
+begin = function('ringStart')
+assert begin.index('b2l_flip_start(&fFlip, buffers, want);') < begin.index('if (fFlip.on && fScaled) {') < begin.index('b2l_pages_reserve(fWidth, fHeight);')
+assert run.index('fGpuFrames++;') < run.index('IOLockUnlock(fLock);', run.index('fGpuFrames++;')) < run.index('if (fGpuFrames == B2L_PAGES_UNCLAIMED) b2l_pages_unclaimed();')
 print('scaler and pages: PASS')

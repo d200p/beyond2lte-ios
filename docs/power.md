@@ -465,10 +465,23 @@ without a pause: a heavy picture among light ones takes 14 ms instead of 11. A c
 iOS draws 1179 x 2556, the panel has 1440 x 3040, and the GPU drew every picture a second time for it: 1.55 ms of its time and 35 MB of
 memory traffic each. The controller can enlarge while it reads (its channel 1, `b2l_scaler.h`), eight pixels weighed across and four down
 where the GPU's sampler has two by two. For that iOS's pages lie in one piece of memory (`B2L SURF: the window server's page`), and iOS is told the truth
-about when a page may be drawn into again. One picture may wait in front; after a "busy" the next eight are copied as before.
+about when a page may be drawn into again. One picture may wait in front.
 
-Against a model of the controller and of a window server with three pages (`tests/test_scaler.py`): with the GPU near its limit 1494 pictures of
-1500 are seen and not 1439; the worst case is an iOS that asks 11 ms after the refresh with one heavy picture in nine: 1372 and not 1500.
+On the phone (boots 191 and 192, `pages on` for a while) it worked without an error and gained nothing: of 1646 pictures of one try 583 went without a
+copy and 1061 were copied because iOS's second or third page lay in pieces: it makes them a minute or more after the start. Of the pictures
+whose page was in one piece more than half were copied too: a "busy" was followed by eight copies. Round 177:
+
+- three pieces of 12144 KB below 4 GB are put by while the kernel starts, next to the panel's own buffers (`B2L PAGES: 3 of 3 pieces ... put by`),
+  and go to backboardd's surfaces of that size that carry no name or the name "CA Framebuffer" (`B2L SURF: the window server's page 2, "CA Framebuffer",
+  ... in a piece put by`). It costs nothing: iOS's three pages take that memory anyway, with pages off as well. What iOS has not asked for
+  after 10000 pictures goes back (`B2L PAGES: iOS has taken 3 of the pieces put by, 0 given back`), and a piece whose surface is gone serves again;
+- iOS's question now waits for the refresh that sets the page free, 17 ms at most and not 2, and nothing is copied after a "busy". When a
+  picture more than enough has waited for twelve questions in a row, one is answered soon and iOS leaves a refresh out that nobody misses;
+- a controller that takes nothing for two hundred questions (seconds) ends it: `off until the next start`, and the GPU copies.
+
+Against the model of the controller and of a window server with three pages (`tests/test_scaler.py`), seven loads by five clocks: 51300 pictures seen of
+52500, every one without a copy, and 50700 with copies; with the GPU near its limit 1494 of 1500 and not 1439. The worst case is 6 % fewer: an iOS
+whose question comes 11 ms after the refresh, with one picture in nine that takes the GPU 26 ms.
 
 Off at the start: `pages on` over the cable begins, `pages` counts, `b2l_pages=2` has it on from the beginning and 0 does not even make the memory in
 one piece. The first word of the hardware that something is wrong ends it until the next start, and the GPU copies again. NOT yet seen on

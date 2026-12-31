@@ -2350,6 +2350,9 @@ AppleCLCD::ringStart(void)
 	}
 	__atomic_store_n(&gB2LFlipWanted, want, __ATOMIC_RELAXED);
 	b2l_flip_start(&fFlip, buffers, want);
+	if (fFlip.on && fScaled) {
+		b2l_pages_reserve(fWidth, fHeight);     /* round 177 (B2LPages.h) */
+	}
 	b2l_diag_record("B2L FB: %u buffer%s for the panel%s%s%s (b2l_fb_flip): %s\n", buffers, buffers == 1 ? "" : "s",
 	    why == NULL ? "" : " (", why == NULL ? "" : why, why == NULL ? "" : ")", b2l_flip_name(&fFlip));
 }
@@ -3018,6 +3021,7 @@ AppleCLCD::runCopy(void)
 				IOLockWakeup(fLock, &fBusy, false);
 				IOLockUnlock(fLock);
 				if (drop != NULL) drop->release();
+				if (fGpuFrames == B2L_PAGES_UNCLAIMED) b2l_pages_unclaimed();
 				return;
 			}
 			if (fGpuFallbacks++ < 8) {
