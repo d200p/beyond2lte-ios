@@ -30,8 +30,26 @@ is made again when it is needed.)
   Round 177: half of them. iOS's list of sensors (`/System/Library/ThermalMonitor`) says of `Tarc` what to take when it has no reading, and takes
   it silently from a service that is there and gives none: such a service is there now (`B2LHIDHeat.h`; `b2l_hid_tarc=0`). For the storage's it
   has no such word, and this flash tells no temperature: that line stays, one every five seconds.
-- Apple's own graphics driver (`setGPURole`), the motion coprocessor, the filters Apple's Bluetooth chips have in their firmware.
+- The motion coprocessor. locationd's "Failed to configure motion coprocessor" (593 lines of 990,000 in boot 190) is one line each time a client comes or
+  goes, not a timer; a service that takes the settings and never answers would be a lie, and iOS would wait for it. "Unsupported HW type" (465) is
+  CoreMotion and CoreLocation in the programs that do not have our library: they work the type out from the product's name, which is kept from them
+  because backboardd ends when it knows it. For them it means no motion sensors. The library in some fifty services would silence it, for the memory
+  of fifty libraries: not done.
+- Apple's own graphics driver (`setGPURole`), the filters Apple's Bluetooth chips have in their firmware.
 - Samples of the lens's place with each picture: cameracaptured, `FigMotionProcessingUtilities.c`. The list is given empty, which is the truth.
+
+## Written or worked at each start, and not ours (round 177)
+
+- audiomxd, some 116 MB: libAudioDSP compiles every one of its neural networks (22 here, `compiling "..."`) into its temporary folder each time audiomxd
+  starts, at the lowest priority, 30 s of one processor. It does not look whether they are there. The same on an iPhone.
+- mobileassetd, 63 to 78 MB in the first two minutes of boots 190 to 192: beside it Apple's catalogues are asked for again. Not by the way of clones: all the copies made
+  in their place by then were 10 MB, so `clones on` does not save these. Which files they are was not found out.
+- The heavy half hour. Boot 192, display off: with the cable the processors worked 178 s of 363 (of one processor's time), from the moment it was pulled out 215 s
+  of 1270, and of photoanalysisd, cloudd, logd, signpost_reporter, amsengagementd and ecosystemanalyticsd none was among the first eight of any of those half minutes. iOS
+  keeps that work for the cable by itself, and what it is told of the cable is true. Left on the battery: dasd (18 ms a second), wifid (18), akd in
+  bursts for want of an activation (9), PerfPowerServices (8). Nothing was changed.
+- `com.apple.intelligenceflow.toolbox.update` starts every five or six minutes for as long as the phone is on (49 times in boot 190), says "Device ineligible" and is
+  given back unfinished: about a second and a half of a processor each time. Apple Intelligence is for Apple's phones; left.
 
 ## Not followed to the end
 
