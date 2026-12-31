@@ -1213,6 +1213,25 @@ console_flip(const char *arg)
 	say("flip: %s for the panel's pictures\n", b2l_fb_flip_set(mode));
 }
 
+/* pages [on | off]: round 176, iOS's own pictures on the panel, enlarged by the display controller (B2LPages.h) */
+extern int b2l_fb_pages_set(int on, uint64_t out[5]);
+
+static void
+console_pages(const char *arg)
+{
+	const int on = strcmp(arg, "on") == 0 ? 1 : strcmp(arg, "off") == 0 ? 0 : -1;
+	uint64_t n[5];
+
+	if (on < 0 && *arg != 0) {
+		say("pages [on | off]\n");
+		return;
+	}
+	const int now = b2l_fb_pages_set(on, n);
+	say("pages: %s; %llu pictures without a copy, %llu copied because one waited, %llu because their memory is in pieces; iOS was told "
+	    "\"busy\" %llu times, and waited in vain %llu\n", now == 1 ? "on" : now == 0 ? "off" : now == -1 ? "off until the next start (see the log)" :
+	    "never in this start (b2l_pages=0)", n[0], n[1], n[2], n[3], n[4]);
+}
+
 /* ease [on | off]: round 176, the GPU's clock with little to do (b2l_gpu_ease.h), to compare the two on a running phone */
 extern int b2l_gpu_ease_set(int on, uint32_t *khz);     /* B2LMali.cpp */
 static void
@@ -1614,7 +1633,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, memory NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], clones [on|off], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], pages [on|off], clones [on|off], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1648,6 +1667,8 @@ console(char *line)
 		console_touch(arg);
 	} else if (strcmp(line, "ease") == 0) {
 		console_ease(arg);
+	} else if (strcmp(line, "pages") == 0) {
+		console_pages(arg);
 	} else if (strcmp(line, "clones") == 0) {
 		console_clones(arg);
 	} else if (strcmp(line, "launch") == 0) {

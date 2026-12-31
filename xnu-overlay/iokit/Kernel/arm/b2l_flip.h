@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 #define B2L_FLIP_BUFFERS 4
+#define B2L_FLIP_ALL (B2L_FLIP_BUFFERS + 4)      /* with iOS's own pages (round 176, b2l_pages.h): the numbers from 4 on */
 /* So many requests in a row found untaken after two refreshes: the controller does not take them. */
 #define B2L_FLIP_STUCK 8
 

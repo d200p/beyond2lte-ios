@@ -117,6 +117,9 @@ int apfs_rw_clones(const char *path, int on, uint64_t sum[6])
 	return clones_on;
 }
 int b2l_gpu_ease_set(int on, uint32_t *khz);
+static int pages = 0;
+int b2l_fb_pages_set(int on, uint64_t out[5]);
+int b2l_fb_pages_set(int on, uint64_t out[5]) { for (unsigned i = 0; i < 5; i++) out[i] = 70 + i; if (on >= 0 && pages >= 0) pages = on; return pages; }
 int b2l_gpu_ease_set(int on, uint32_t *khz) { if (on >= 0) ease = on; *khz = 572000; return ease; }
 unsigned b2l_touch_hz_set(int hz);
 unsigned b2l_touch_hz_set(int hz) { if (hz >= 0) touch = hz; return (unsigned)touch; }
@@ -1013,6 +1016,9 @@ int main(void)
 	assert(flip == 0 && said("flip: one picture"));
 	type("ease\r"); assert(ease == 1 && said("for work now 572 MHz")); type("ease of\r"); assert(ease == 1 && said("ease [on | off]")); type("ease off\r"); assert(ease == 0 && said("at the top for any work"));
 	type("ease on\r"); assert(ease == 1);
+	type("pages\r"); assert(pages == 0 && said("pages: off; 70 pictures without a copy, 71 copied because one waited, 72 because their memory is in pieces; iOS was told \"busy\" 73 times, and waited in vain 74"));
+	type("pages no\r"); assert(pages == 0 && said("pages [on | off]")); type("pages on\r"); assert(pages == 1 && said("pages: on;")); type("pages off\r"); assert(pages == 0);
+	pages = -1; type("pages on\r"); assert(said("off until the next start")); pages = -2; type("pages\r"); assert(said("never in this start")); pages = 0;
 	type("clones\r"); assert(!clones_on && said("clones: are copies; since the start 256 shared their blocks (2 MB), 768 were copies (4 MB); 5 MB copied when written, 6 MB shared now"));
 	type("clones now\r"); assert(!clones_on && said("clones [on | off]")); type("clones on\r"); assert(clones_on && said("clones: share their blocks")); type("clones off\r"); assert(!clones_on);
 	type("flip queue\r");

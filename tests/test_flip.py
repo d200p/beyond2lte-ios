@@ -22,6 +22,9 @@ CODE = r'''
 #include <cstdlib>
 #include <cstring>
 #include "b2l_flip.h"
+#include "b2l_pages.h"
+#include "b2l_scaler.h"
+#define B2L_DMA1 0x6000
 #include "b2l_pace.h"
 #define NSEC_PER_MSEC 1000000ull
 #define NSEC_PER_USEC 1000ull
@@ -83,6 +86,7 @@ struct AppleCLCD {
 	uint64_t fStillSince = 0, fStillBegan = 0, fStillTicks = 0; uint32_t fStillTimes = 0; thread_call_t fStillCall = nullptr;
 	bool holdFrames(bool hold); void triggerApply(); void stillTouch(); void stillLook();
 	bool fFlipBeside = false; void ringBeside();
+	b2l_pages fPages{}; void pagesChannel(unsigned channel) { assert(channel == 0); }        /* tests/test_scaler.py */
 	bool fToldOn = false; void toldBefore(unsigned) { abort(); } void toldAfter() { abort(); }     /* tests/test_told.py */
 };
 static unsigned gB2LFlipWanted = B2L_FLIP_QUEUE;

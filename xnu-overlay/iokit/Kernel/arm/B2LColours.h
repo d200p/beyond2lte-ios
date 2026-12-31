@@ -56,7 +56,7 @@ AppleCLCD::coloursApply(void)
 		b2l_diag_record("B2L COLOURS: the controller's block does not take its tables: the picture stays as it comes\n");
 		return false;
 	}
-	if (put > 0) {
+	if (pagesColours() > 0 || put > 0) {    /* round 176: behind both channels */
 		ringBeside();
 	}
 	return true;

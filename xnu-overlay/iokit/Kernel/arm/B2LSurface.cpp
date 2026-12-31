@@ -352,6 +352,7 @@ b2l_surface_current_seed(B2LSurface *s)
 	return *b2l_surface_seed(s);
 }
 
+extern "C" bool b2l_fb_page_size(uint32_t width, uint32_t height);      /* B2LPages.h */
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
 /*
@@ -1299,13 +1300,20 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		    s->allocSize <= B2L_SURFACE_WIRED_MAX) {
 			/* Panel-sized BGRA surfaces get contiguous memory under 4 GB, so the
 			 * display controller can scan them out (B2LFramebuffer); the first
-			 * few only, and an ordinary allocation if that fails. */
+			 * few only, and an ordinary allocation if that fails. Round 176: the
+			 * window server's own pages, whatever the size it draws in (B2LPages.h). */
 			static int scanout_candidates;
-			if (s->pixelFormat == 0x42475241 /* 'BGRA', as B2LFramebuffer */ && s->bytesPerElement == 4 && s->allocSize >= (16u << 20) &&
-			    OSIncrementAtomic(&scanout_candidates) < 6) {
+			if (s->pixelFormat == 0x42475241 /* 'BGRA', as B2LFramebuffer */ && s->bytesPerElement == 4 && s->planeCount == 0 &&
+			    strcmp(s->creator, "backboardd") == 0 && b2l_fb_page_size(s->width, s->height) &&
+			    OSIncrementAtomic(&scanout_candidates) < 12) {
+				const uint64_t asked = mach_absolute_time();
 				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
 				    s->allocSize, 0x00000000FFFFF000ULL);
+				uint64_t ns = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time() - asked, &ns);
+				b2l_diag_record("B2L SURF: the window server's page %d, %ux%u, %s after %llu us\n", (int)scanout_candidates, s->width,
+				    s->height, mem != NULL ? "in one piece" : "NOT to be had in one piece", ns / 1000);
 			}
 			if (mem == NULL) {
 				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,

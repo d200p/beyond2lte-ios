@@ -470,7 +470,7 @@ int main()
 	return 0;
 }
 '''
-assert 'fFB->waitSwap(args->scalarInputCount >= 1 && args->scalarInput != NULL ? (uint32_t)args->scalarInput[0] : 0);' in FB
+assert 'if (args->scalarInputCount >= 1 && args->scalarInput != NULL) {\n\t\t\tfFB->waitSwap((uint32_t)args->scalarInput[0]);' in FB and 'fFB->waitSwap(0);' in FB
 assert 'kernel_thread_start(&AppleCLCD::behindTrial, this, &thread)' in FB
 with tempfile.TemporaryDirectory(prefix='b2l-behind-') as tmp:
     tmp = Path(tmp)

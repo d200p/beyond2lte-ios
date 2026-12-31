@@ -52,6 +52,9 @@ CODE = r'''
 #include <cstdlib>
 #include <cstring>
 #include "b2l_flip.h"
+#include "b2l_pages.h"
+#include "b2l_scaler.h"
+#define B2L_DMA1 0x6000
 #include "b2l_pace.h"
 #include "b2l_told.h"
 #undef __unused          /* a Mac has its own */
@@ -97,6 +100,7 @@ struct AppleCLCD {
 	bool fToldOn = true, fToldMore = false; uint32_t fToldCount = 0; IOLock l2 = { 0 }, *fLock = &l2; Clients *fClients;
 	bool ringTaken() { return decon[B2L_DECON_UPDATE / 4] == 0; }
 	void stillTouch() {}
+	b2l_pages fPages{}; void pagesChannel(unsigned channel) { assert(channel == 0); }        /* tests/test_scaler.py */
 	void ringAsk(unsigned buffer); void toldBefore(unsigned buffer); void toldAfter(); void toldNow(const Job *job); void toldTell();
 	static int toldInterrupt(void *owner, unsigned intid);
 };

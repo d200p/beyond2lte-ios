@@ -23,6 +23,8 @@
 #include "b2l_decon_dump.h"
 #include "b2l_flip.h"
 #include "b2l_colours.h"
+#include "b2l_pages.h"
+#include "b2l_scaler.h"
 #include "b2l_pace.h"
 #include "b2l_answer.h"
 #include "b2l_behind.h"
@@ -393,6 +395,20 @@ public:
 	bool          fColoursOff;
 	bool coloursApply(void);
 	IOReturn coloursSet(bool need, const int64_t m[9]);
+	/* Round 176 (B2LPages.h): iOS's own pictures read by the controller, which enlarges them. All under fRingLock. */
+	enum { B2L_PAGES_UNTRIED, B2L_PAGES_READY, B2L_PAGES_WRONG };
+	uint8_t       fPageState;
+	struct b2l_pages fPages;
+	struct b2l_scaler fScaler;
+	volatile uint32_t *fPageDpp, *fPageCm;  /* channel 1's enlarger, and its block for the colours */
+	uint32_t      fPageMap[2];      /* which channel each window shows: as handed over, and with channel 1 in the panel's window */
+	bool pagesReady(uint32_t stride);
+	void pagesOff(const char *why, uint32_t what);
+	void pagesChannel(unsigned channel);
+	int pagesColours(void);
+	bool pageTake(B2LSurface *s, uint32_t swap, unsigned *buffer);
+	void pagesAfter(unsigned buffer);
+	IOReturn pageWait(uint32_t swap, uint32_t flags);
 	void ringPump(void);
 	void ringPumpLater(void);
 	bool ringTaken(void);
@@ -2263,6 +2279,8 @@ AppleCLCD::pointAtPanel(void)
 
 static unsigned gB2LFlipWanted = B2L_FLIP_QUEUE;       /* b2l_fb_flip, then the console's `flip` */
 
+#include "B2LPages.h"
+
 static const char *
 b2l_flip_name(const struct b2l_flip *f)
 {
@@ -2362,7 +2380,13 @@ AppleCLCD::ringAsk(unsigned buffer)
 	if (told) {
 		toldBefore(buffer);
 	}
-	fDma[B2L_DMA0_BASE / 4] = fRingBase[buffer];
+	if (buffer >= B2L_FLIP_BUFFERS) {       /* round 176: one of iOS's own, on the other channel */
+		fDma[(B2L_DMA1 + B2L_SC_DMA_BASE) / 4] = fPages.of[buffer - B2L_FLIP_BUFFERS].base;
+		pagesChannel(1);
+	} else {
+		fDma[B2L_DMA0_BASE / 4] = fRingBase[buffer];
+		pagesChannel(0);
+	}
 	__asm__ volatile("dsb sy":::"memory");
 	fDecon[B2L_DECON_UPDATE / 4] = B2L_DECON_UPDATE_ALL;
 	__asm__ volatile("dsb sy":::"memory");
@@ -2460,7 +2484,7 @@ AppleCLCD::ringShow(unsigned buffer)
 		us += 100;
 	}
 	b2l_diag_record("B2L FB: picture %llu, buffer %u at %08x: %s after %u us, irq %08x, refresh %u\n", shows, buffer,
-	    fRingBase[buffer], ringTaken() ? "taken" : "NOT taken", us, fDma[B2L_DMA0_IRQ / 4], fDecon[B2L_DECON_FRAMES / 4]);
+	    buffer < B2L_FLIP_BUFFERS ? fRingBase[buffer] : fPages.of[buffer - B2L_FLIP_BUFFERS].base, ringTaken() ? "taken" : "NOT taken", us, fDma[B2L_DMA0_IRQ / 4], fDecon[B2L_DECON_FRAMES / 4]);
 }
 
 /*
@@ -2836,6 +2860,7 @@ b2l_fb_panic_show(void)
 	AppleCLCD *fb = gB2LCLCD;
 	if (fb != NULL && fb->fFlip.on) {
 		fb->fDma[B2L_DMA0_BASE / 4] = fb->fRingBase[0];
+		fb->pagesChannel(0);
 		__asm__ volatile("dsb sy":::"memory");
 		fb->fDecon[B2L_DECON_UPDATE / 4] = B2L_DECON_UPDATE_ALL;
 		if (fb->fStill) {
@@ -2956,18 +2981,20 @@ AppleCLCD::runCopy(void)
 			unsigned buffer = 0;
 			B2LSurface *panel = ringTarget(&buffer);
 			uint64_t gpuStart = mach_absolute_time(), gpuNS = 0;
-			const bool there = b2l_mali_present_scaled(s->id, panel->id, fOutWidth, fOutHeight, &gpuNS);
+			const bool page = pageTake(s, job.told.swap, &buffer);          /* round 176: without a copy */
+			const bool there = page || b2l_mali_present_scaled(s->id, panel->id, fOutWidth, fOutHeight, &gpuNS);
 			if (job.chain != 0) b2l_mali_picture_due(job.chain, false);
 			if (there) {
 				if (fFlip.on) {
 					fTold.in[buffer] = job.told;    /* nobody else looks at it before ringShow() */
 					ringShow(buffer);
+					pagesAfter(buffer);
 				} else {
 					toldNow(&job);
 				}
 				uint64_t ticks = mach_absolute_time() - gpuStart;
 				b2l_fb_copy_note(ticks);
-				if (fGpuLogs < 12) {
+				if (fGpuLogs < 12 && !page) {
 					uint64_t ns = 0;
 					absolutetime_to_nanoseconds(ticks, &ns);
 					fGpuLogs++;
@@ -3473,7 +3500,12 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		break;
 	case kB2LFBSwapWait:            /* the swap's ID, flags, 0 (24B156's kern_SwapWait) */
 		b2l_fb_pace_asked(proc_selfpid(), b2l_fb_now_ns());
-		fFB->waitSwap(args->scalarInputCount >= 1 && args->scalarInput != NULL ? (uint32_t)args->scalarInput[0] : 0);
+		if (args->scalarInputCount >= 1 && args->scalarInput != NULL) {
+			fFB->waitSwap((uint32_t)args->scalarInput[0]);
+			ret = fFB->pageWait((uint32_t)args->scalarInput[0], args->scalarInputCount >= 2 ? (uint32_t)args->scalarInput[1] : 0);
+		} else {
+			fFB->waitSwap(0);
+		}
 		break;
 	case B2L_FB_SEL_DISPLAY_POWER:
 		/* S10 port: iOS's display power request. Boot 16: backboardd sends

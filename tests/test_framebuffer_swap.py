@@ -102,6 +102,7 @@ class AppleCLCD {
  void pointAtPanel(){}
  struct b2l_told fTold;unsigned ended=0;void toldNow(const Job *job){ended+=job->count!=0;}     /* tests/test_told.py */
  /* Its three buffers are tests/test_flip.py's. */
+ bool pageTake(B2LSurface *,uint32_t,unsigned *){return false;}void pagesAfter(unsigned){}   /* tests/test_scaler.py */
  b2l_flip fFlip{};B2LSurface *ringTarget(unsigned *b){*b=0;return fSurface;}void ringShow(unsigned){}
  /* Nor does it scale or present with the GPU, or turn the display off. */
  bool fBlanked=false,fScaled=false,fGpuPresent=false;uint32_t fShadowStride=20,fOutWidth=4,fOutHeight=3,fGpuLogs=0,fGpuFallbacks=0;

@@ -55,7 +55,7 @@ struct b2l_told_clock {
 	uint64_t refresh, slack, spell;
 };
 struct b2l_told {
-	struct b2l_told_picture in[B2L_FLIP_BUFFERS];   /* what each of the panel's buffers holds */
+	struct b2l_told_picture in[B2L_FLIP_ALL];   /* what each of the panel's buffers holds */
 	struct b2l_told_one ready[B2L_TOLD_ROOM];
 	unsigned first, count;
 	int      asked;                 /* the buffer the controller has been asked for and has not taken; -1: none */

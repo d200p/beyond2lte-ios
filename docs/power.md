@@ -459,3 +459,17 @@ film, a small thing that turns, the camera's picture; never with a finger there 
 encoded. Down a step after 0.8 s under a fifth (433 MHz) or three tenths (572) of the GPU's time, up to the top after 7 ms of work
 without a pause: a heavy picture among light ones takes 14 ms instead of 11. A change takes 0.18 ms (boots 189, 190).
 `b2l_gpu_ease=0` is the rule off, and `ease off` over the cable on a running phone. Read `B2L GPU EASE`. NOT yet seen on the phone.
+
+## iOS's own pictures on the panel, enlarged by the display controller (round 176, B2LPages.h)
+
+iOS draws 1179 x 2556, the panel has 1440 x 3040, and the GPU drew every picture a second time for it: 1.55 ms of its time and 35 MB of
+memory traffic each. The controller can enlarge while it reads (its channel 1, `b2l_scaler.h`), eight pixels weighed across and four down
+where the GPU's sampler has two by two. For that iOS's pages lie in one piece of memory (`B2L SURF: the window server's page`), and iOS is told the truth
+about when a page may be drawn into again. One picture may wait in front; after a "busy" the next eight are copied as before.
+
+Against a model of the controller and of a window server with three pages (`tests/test_scaler.py`): with the GPU near its limit 1494 pictures of
+1500 are seen and not 1439; the worst case is an iOS that asks 11 ms after the refresh with one heavy picture in nine: 1372 and not 1500.
+
+Off at the start: `pages on` over the cable begins, `pages` counts, `b2l_pages=2` has it on from the beginning and 0 does not even make the memory in
+one piece. The first word of the hardware that something is wrong ends it until the next start, and the GPU copies again. NOT yet seen on
+the phone.
