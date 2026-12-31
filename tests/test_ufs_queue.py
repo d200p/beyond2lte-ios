@@ -591,11 +591,12 @@ static void *one_request(void *p)
 
 MAIN = r'''
 static uint8_t big[2][128 * 4096];
-/* All of it, or one of three parts (each about a third of the time): each begins with a new disk. */
-#define PART(n) if (part == 0 || part == (n))
+/* Each part is a run of its own: what a panic stopped in the third never returns. */
+#define PART(n) if (part == (n))
 int main(int argc, char **argv)
 {
     const int part = argc > 1 ? argv[1][0] - '0' : 0;
+    assert(part >= 1 && part <= 8);
     me = 0;
     for (unsigned b = 0; b < 128; b++) fill(big[0] + b * 4096, 600 + b, 77);
     PART(1) {
@@ -645,6 +646,12 @@ int main(int argc, char **argv)
         assert(strstr(said, "failed error=2 OCS=0x7") && !host.poisoned && !queue.busy && !queue.given && fail_op == NONE);
         assert(!b2l_ufs_transport_read(600, 128, big[1]) && !memcmp(big[0], big[1], sizeof(big[0])));
     }
+    assert(!b2l_ufs_transport_sync() && the_same());
+    end();
+    }
+    PART(8) {
+    begin(1);
+    for (unsigned b = 0; b < 128; b++) fill(big[0] + b * 4096, 600 + b, 77);
     /* Commands sent back undone: given again, with the same data, and nobody hears of it. */
     static const struct { uint32_t status, kind, key, times, waits, error; } back[] = {
         { 0x08, 0, 0, 1, 1, 0 }, { 0x28, 0, 0, 5, 1, 0 }, { 2, 0x70, 6, 2, 0, 0 }, { 2, 0x72, 6, 1, 0, 0 }, { 2, 0x70, 0xb, 5, 0, 0 },
@@ -851,12 +858,23 @@ int main(int argc, char **argv)
     assert(l.sleeps == sleeps + 1 && l.asleep && the_call.set);
     wait_for(900000000);
     assert(the_same() && l.sleeps == sleeps + 2 && l.asleep && is(flash[727], 727, 77));
-    /* Eight threads, with pauses now and then in which it goes to sleep under them. */
-    for (unsigned i = 0; i < 12; i++) { all_users(25); assert(!trouble && !host.poisoned); wait_for(690000000 + i * 15000000); }
+    end();
+    }
+    /* Eight threads, with pauses now and then in which it goes to sleep under them: twelve lengths of a pause, six in each part. */
+    for (int half = 0; half < 2; half++) PART(5 + half) {
+    begin(1);
+    assert(!b2l_ufs_transport_rest());
+    const uint32_t sleeps = l.sleeps;
+    for (int i = half * 6; i < half * 6 + 6; i++) { all_users(25); assert(!trouble && !host.poisoned); wait_for(690000000u + (unsigned)i * 15000000u); }
     wait_for(1200000000);
-    assert(the_same() && l.sleeps > sleeps + 5 && l.asleep && l.sleeps == l.wakes + 1);
+    assert(the_same() && l.sleeps > sleeps + 2 && l.asleep && l.sleeps == l.wakes + 1);
     assert(!b2l_ufs_transport_rest() && l.asleep);      /* asked for twice: it is in force */
+    end();
+    }
+    PART(7) {
     /* It does not go to sleep: awake, and never tried again. */
+    begin(1);
+    assert(!b2l_ufs_transport_rest());
     assert(!b2l_ufs_transport_read(3, 1, big[1]));
     l.enter_fails = 1;
     wait_for(500000000);
@@ -889,30 +907,32 @@ int main(int argc, char **argv)
     assert(!b2l_ufs_transport_panic_write(5, 1, big[0]) && !b2l_ufs_transport_panic_sync() && link_up() && !memcmp(flash[5], big[0], 4096));
     end();
     }
-    printf("UFS queue%s%s: %s%s%s%spassed\n", part ? ", part " : "", part ? argv[1] : "",
-        part == 0 || part == 1 ? "threads, order, caches, flushes, a failure; " : "",
-        part == 0 || part == 2 ? "a lost interrupt, none, a check that fails; " : "",
-        part == 0 || part == 3 ? "one that never ends, writers and readers, one at a time, a panic; " : "",
-        part == 0 || part == 4 ? "the link asleep and awake; " : "");
+    static const char *const what[] = { "threads, order, caches, flushes, a failure", "a lost interrupt, none, a check that fails",
+        "one that never ends, writers and readers, one at a time, a panic", "the link asleep and awake",
+        "asleep under eight threads, the shorter pauses", "asleep under eight threads, the longer pauses",
+        "a link that does not go to sleep, another link, a panic", "commands sent back undone" };
+    printf("UFS queue, part %d: %s: passed\n", part, what[part - 1]);
     exit(0);                                    /* (and says it; the threads the panic stopped never return) */
 }
 '''
 
 
+PARTS = '12345678'
+# What is wrong, the file, what is there, what is put instead, the part that notices.
 BROKEN = [
-    ('a command to a link that sleeps', 'b2l_ufs_queue.h', '\t\t\trest_wake();\n\t\t\tbreak;', '\t\t\tbreak;'),
-    ('asleep with a command on its way', 'b2l_ufs_queue.h', 'rest.state == B2L_REST_AWAKE && !queue.busy &&', 'rest.state == B2L_REST_AWAKE &&'),
-    ('awake until the flush', 'b2l_ufs_queue.h', 'if (now - rest.last < rest.after) {', 'if (queue.armed || now - rest.last < rest.after) {'),
-    ('asleep too early', 'b2l_ufs_queue.h', 'if (now - rest.last < rest.after) {', 'if (now < rest.last) {'),
-    ('asked again without a pause', 'b2l_ufs_queue.h', 'if (b2l_ufs_again(ucd) == 2) {', 'if (0) {'),
-    ('a refusal taken for an error', 'b2l_ufs_queue.h', 'error == B2L_UFS_SCSI_ERROR && again && b2l_ufs_again(ucd)', 'again && 0'),
-    ('any refusal given again', 'b2l_ufs_queue.h', 'error == B2L_UFS_SCSI_ERROR && again && b2l_ufs_again(ucd)', 'error == B2L_UFS_SCSI_ERROR && again'),
-    ('a panic that does not wake it', 'b2l_ufs_transport.c', '    rest_panic();\n', ''),
-    ('put away in the wrong order', 'b2l_ufs_link.h', 'e = b2l_link_command(io, B2L_LINK_DME_EXIT, 0, B2L_LINK_ENDED_EXIT, 0);', 'e = B2L_LINK_OK;'),
-    ('the clocks stopped before the rest', 'b2l_ufs_link.h', '\tb2l_link_analogue(io, b2l_link_away, sizeof(b2l_link_away) / sizeof(b2l_link_away[0]));\n', ''),
-    ('a value of one lane only', 'b2l_ufs_link.h', '{ 0x568, 0x00, 1 }', '{ 0x568, 0x00, 0 }'),
-    ('any link', 'b2l_ufs_link.h', '*lanes == 2 && *mode == B2L_LINK_FAST ?', '*lanes == 2 ?'),
-    ('a sleep that failed taken for one', 'b2l_ufs_link.h', '\tif (e == B2L_LINK_OK && b2l_link_change(io) != B2L_LINK_LOCAL) {\n\t\te = B2L_LINK_REFUSED;\n\t}\n\tif (e != B2L_LINK_OK) {', '\tif (e != B2L_LINK_OK) {'),
+    ('a command to a link that sleeps', 'b2l_ufs_queue.h', '\t\t\trest_wake();\n\t\t\tbreak;', '\t\t\tbreak;', '4'),
+    ('asleep with a command on its way', 'b2l_ufs_queue.h', 'rest.state == B2L_REST_AWAKE && !queue.busy &&', 'rest.state == B2L_REST_AWAKE &&', '4'),
+    ('awake until the flush', 'b2l_ufs_queue.h', 'if (now - rest.last < rest.after) {', 'if (queue.armed || now - rest.last < rest.after) {', '4'),
+    ('asleep too early', 'b2l_ufs_queue.h', 'if (now - rest.last < rest.after) {', 'if (now < rest.last) {', '4'),
+    ('asked again without a pause', 'b2l_ufs_queue.h', 'if (b2l_ufs_again(ucd) == 2) {', 'if (0) {', '8'),
+    ('a refusal taken for an error', 'b2l_ufs_queue.h', 'error == B2L_UFS_SCSI_ERROR && again && b2l_ufs_again(ucd)', 'again && 0', '8'),
+    ('any refusal given again', 'b2l_ufs_queue.h', 'error == B2L_UFS_SCSI_ERROR && again && b2l_ufs_again(ucd)', 'error == B2L_UFS_SCSI_ERROR && again', '8'),
+    ('a panic that does not wake it', 'b2l_ufs_transport.c', '    rest_panic();\n', '', '7'),
+    ('put away in the wrong order', 'b2l_ufs_link.h', 'e = b2l_link_command(io, B2L_LINK_DME_EXIT, 0, B2L_LINK_ENDED_EXIT, 0);', 'e = B2L_LINK_OK;', '7'),
+    ('the clocks stopped before the rest', 'b2l_ufs_link.h', '\tb2l_link_analogue(io, b2l_link_away, sizeof(b2l_link_away) / sizeof(b2l_link_away[0]));\n', '', '7'),
+    ('a value of one lane only', 'b2l_ufs_link.h', '{ 0x568, 0x00, 1 }', '{ 0x568, 0x00, 0 }', '7'),
+    ('any link', 'b2l_ufs_link.h', '*lanes == 2 && *mode == B2L_LINK_FAST ?', '*lanes == 2 ?', '7'),
+    ('a sleep that failed taken for one', 'b2l_ufs_link.h', '\tif (e == B2L_LINK_OK && b2l_link_change(io) != B2L_LINK_LOCAL) {\n\t\te = B2L_LINK_REFUSED;\n\t}\n\tif (e != B2L_LINK_OK) {', '\tif (e != B2L_LINK_OK) {', '7'),
 ]
 
 
@@ -956,27 +976,32 @@ def build_and_run(source, part, quiet=False):
         subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
                        '-Wno-unused-function', '-Wno-unused-variable', '-fsanitize=address,undefined', '-pthread', str(path), '-o', str(binary)], check=True)
         # Only against one that hangs: fourteen threads take turns here, and beside a compilation on GitHub's Macs the
-        # same test took 198 s to 1040 s. It has a Mac without one now, and a third of it can be run alone.
+        # same test took 198 s to 1040 s. It has a Mac without one now, and each part of it can be run alone.
         said = {'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL} if quiet else {}
         try:
-            return subprocess.run([str(binary), *part], timeout=300 if quiet else 2400, **said).returncode
+            return subprocess.run([str(binary), part], timeout=600 if quiet else 2400, **said).returncode
         except subprocess.TimeoutExpired:
-            return -1
+            return None
 
 
 def main():
-    part = sys.argv[1:2] or os.environ.get('B2L_UFS_PART', '').split()
-    # Round 174: "broken/1" and on, a part each of the drivers broken on purpose. One that hangs is given up after 300 s, and
-    # all of them after the fourth part went over the 15 minutes a test has there; four parts still took 881 s (build 163), so there are eight.
-    share = int(part[0].split('/')[1]) if part and part[0].startswith('broken/') else 0
+    part = sys.argv[1] if len(sys.argv) > 1 else os.environ.get('B2L_UFS_PART', '')
+    # Round 174: "broken/1" and on, a part each of the drivers broken on purpose, for the 15 minutes a test has on GitHub.
+    # Round 177: the fourth part took 881 s there and is three now, and the first is two. A driver broken on purpose is run
+    # with the part that notices it and with no other, and one that runs out of its time is not noticed any more: four of
+    # them were taken for noticed after 300 s, before the line that notices them was reached.
+    share = int(part.split('/')[1]) if part.startswith('broken/') else 0
     if not share:
-        code = build_and_run(source_of(), part)
-        assert code == 0, code
+        for one in part or PARTS:
+            code = build_and_run(source_of(), one)
+            assert code == 0, code
     if not part or share:
         those = BROKEN[share - 1::8] if share else BROKEN
         for changed in those:
             began = time.monotonic()
-            assert build_and_run(source_of(changed), ['1' if 'again' in changed[0] or 'refusal' in changed[0] else '4'], True) != 0, 'not noticed: ' + changed[0]
+            code = build_and_run(source_of(changed), changed[4], True)
+            assert code is not None, 'neither noticed nor over after 600 s: ' + changed[0]
+            assert code != 0, 'not noticed: ' + changed[0]
             print(f'{changed[0]}: noticed, {time.monotonic() - began:.0f} s', flush=True)
         print(f'UFS queue: {len(those)} drivers broken on purpose, all noticed')
 

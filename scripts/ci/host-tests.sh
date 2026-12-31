@@ -46,39 +46,43 @@ tests() {
       load[least] += cost
       if (least == p[1]) print line
     }' <<'TESTS'
-python3 tests/test_ufs_queue.py 1 #290
-python3 tests/test_ufs_queue.py 2 #290
-python3 tests/test_ufs_queue.py 3 #290
-python3 tests/test_ufs_queue.py 4 #40
-python3 tests/test_ufs_queue.py broken/1 #110
-python3 tests/test_ufs_queue.py broken/2 #110
-python3 tests/test_ufs_queue.py broken/3 #110
-python3 tests/test_ufs_queue.py broken/4 #110
-python3 tests/test_ufs_queue.py broken/5 #110
-python3 tests/test_ufs_queue.py broken/6 #110
-python3 tests/test_ufs_queue.py broken/7 #110
-python3 tests/test_ufs_queue.py broken/8 #110
-python3 tests/test_camera_driver.py 1/3 #330
-python3 tests/test_camera_driver.py 2/3 #330
-python3 tests/test_camera_driver.py 3/3 #330
-python3 tests/test_wifi_gen1.py #190
+python3 tests/test_ufs_queue.py 1 #40
+python3 tests/test_ufs_queue.py 2 #30
+python3 tests/test_ufs_queue.py 3 #120
+python3 tests/test_ufs_queue.py 4 #110
+python3 tests/test_ufs_queue.py 5 #270
+python3 tests/test_ufs_queue.py 6 #270
+python3 tests/test_ufs_queue.py 7 #90
+python3 tests/test_ufs_queue.py 8 #350
+python3 tests/test_ufs_queue.py broken/1 #90
+python3 tests/test_ufs_queue.py broken/2 #130
+python3 tests/test_ufs_queue.py broken/3 #120
+python3 tests/test_ufs_queue.py broken/4 #140
+python3 tests/test_ufs_queue.py broken/5 #240
+python3 tests/test_ufs_queue.py broken/6 #35
+python3 tests/test_ufs_queue.py broken/7 #250
+python3 tests/test_ufs_queue.py broken/8 #70
+python3 tests/test_camera_driver.py 1/3 #220
+python3 tests/test_camera_driver.py 2/3 #280
+python3 tests/test_camera_driver.py 3/3 #200
+python3 tests/test_wifi_gen1.py #105
 python3 tests/test_mfc_session.py #140
 python3 tests/test_apfs_rw.py #190
 python3 tests/test_apfs_rw.py broken #60
-python3 tests/test_mfc_driver.py #110
+python3 tests/test_mfc_driver.py #200
 python3 tests/test_apfs_volume.py #133
 python3 tests/test_grow_volume.py
-python3 tests/test_shub.py #112
+python3 tests/test_shub.py #250
 python3 tests/test_gnss_pipe.py #111
 python3 tests/test_haptic.py #32
-bash scripts/test-native-cache.sh #20
+bash scripts/test-native-cache.sh #70
 python3 tests/test_kbd_library.py #26
 python3 tests/test_camera_transfer.py #15
 python3 tests/test_camera_scale.py #10
-python3 tests/test_camera_merge.py #7
+python3 tests/test_camera_merge.py #300
 python3 tests/test_camera_still.py #6
-python3 tests/test_camera_look.py #9
-python3 tests/test_camera_super.py #14
+python3 tests/test_camera_look.py #160
+python3 tests/test_camera_super.py #160
 python3 tests/test_clock24.py #8
 python3 tests/test_dark_widgets.py #2
 python3 tests/test_camera_lenses.py #4
@@ -204,7 +208,7 @@ python3 tests/test_bt_links.py
 python3 tests/test_miss.py
 python3 tests/test_ycc.py
 python3 tests/test_pass_clock.py
-python3 tests/test_ra_forget.py
+python3 tests/test_ra_forget.py #52
 python3 tests/test_written.py
 python3 tests/test_surface_at.py
 python3 tests/test_kernel_room.py
@@ -255,7 +259,7 @@ python3 tests/test_reflection.py
 python3 tests/test_constants_dictionary.py
 python3 tests/test_app_snapshots.py
 python3 tests/test_window_corners.py
-python3 tests/test_app_picture.py #8
+python3 tests/test_app_picture.py #60
 python3 tests/test_app_surface_file.py
 python3 tests/test_wide_constants.py
 python3 tests/test_metal_source.py
@@ -272,8 +276,8 @@ python3 tests/test_wifi_signal.py
 python3 tests/test_wifi_link_rest.py
 python3 tests/test_wifi_sleep.py
 python3 tests/test_wifi_doze.py
-python3 tests/test_wifi_beacons.py
-python3 tests/test_wake_pins.py
+python3 tests/test_wifi_beacons.py #63
+python3 tests/test_wake_pins.py #78
 python3 tests/test_idle_chips.py
 python3 tests/test_colours.py
 python3 tests/test_low_power.py
@@ -320,7 +324,7 @@ python3 tests/test_camera_af.py
 python3 tests/test_camera_ae.py
 python3 tests/test_camera_bracket.py
 python3 tests/test_camera_stage.py
-python3 tests/test_camera_whole.py
+python3 tests/test_camera_whole.py #68
 python3 tests/test_camera_night.py
 python3 tests/test_camera_stop.py
 python3 tests/test_ipa_sign.py

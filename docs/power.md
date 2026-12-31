@@ -278,7 +278,7 @@ nearly all the time. In no boot that was kept did even the first of them come in
       B2L REST: in the dark for 80 s, after the disk's link asleep when nothing is asked of it: ... mW in all, ... on the disk's supply; a cable is in; before that ... and ...
 
 **Sooner.** The link sleeps after 25 ms, not 200, and does not stay awake for the later flush of written data (half a second): waking it
-costs a few tenths of a millisecond. The tests are the ones of round 151 (`tests/test_ufs_queue.py 4`), with the driver broken in ten ways.
+costs a few tenths of a millisecond. The tests are the ones of round 151 (`tests/test_ufs_queue.py 4` to `7`), with the driver broken in ten ways.
 
 **The jack.** Without a line that tells of it the jack is asked every two seconds while the display is on, and each look kept a processor
 for some 50 ms: the codec's wires are moved by hand, a microsecond for each half of the clock. The codec takes 25 MHz; now a read of the
