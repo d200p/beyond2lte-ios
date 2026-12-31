@@ -161,7 +161,7 @@ volume does not keep would be written over one day, and the start stops there in
 5. `push` sends the container (418 MiB) and has the phone copy the files (`b2l-copy.c`, no library, for the recovery), each
    step read again from the flash and compared byte by byte. The description comes last.
 
-**The way back.** Nothing of the HFS+ root is written, ever. `system-volume.py off` takes the description away and it starts
+**The way back (until round 176, see the end: it is gone).** Nothing of the HFS+ root is written. `system-volume.py off` takes the description away and it starts
 again; so does the boot argument `b2l_root_apfs=0`; and if the volume does not mount, the kernel goes on to the HFS+ root by
 itself. While the APFS root is in use the old one can only be read. What was changed in the system since the move does not go
 back with it; the data are the same for both.
@@ -280,7 +280,7 @@ copied; so does the log's line of who writes.
 `scripts/data-volume/apfs_space.py` holds the count of each block to the number of files that name it. Tests: `tests/test_apfs_rw.py`,
 cases `shared` and `apart`, and the runs at random `cloned`.
 
-## Round 176: the old root's 48 GiB (not done on a phone yet)
+## Round 176: the old root's 48 GiB (done on the phone, 31 December 2026)
 
 `scripts/data-volume/grow-volume.py` gives the room of the HFS+ root, which nothing has started from since round 152, to the data
 volume, as a third piece after its two: no block of the container changes its number, so nothing of it is moved, the system volume
@@ -300,3 +300,7 @@ the superblock. Up to that last block the phone starts with the volume as it was
 
 `apfs_w.c` took a container's size from block 0, which is written before the superblock here: now from the live superblock, as the
 reader always did. Test: `tests/test_grow_volume.py`, on containers the driver has used at random.
+
+On the phone: 428 blocks written, each read back, in half a minute; from 61.95 to 109.93 GiB, 69 free. The next start mounted three
+pieces in 38 ms, and nothing ended that had not before. **There is no HFS+ root any more: `system-volume.py off` and `b2l_root_apfs=0`
+must not be used, and builds up to 145 do not start.**
