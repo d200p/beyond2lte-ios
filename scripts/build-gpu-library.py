@@ -177,8 +177,8 @@ def main():
     cam_dir = ROOT / 'userspace/camera27'
     cam_out = a.output.parent / 'b2l-cam.dylib'
     cam_sources = sorted(str(p) for p in cam_dir.glob('*.c'))
-    if len(cam_sources) != 27:
-        raise SystemExit(f'camera library: {len(cam_sources)} sources, 27 expected')
+    if len(cam_sources) != 28:
+        raise SystemExit(f'camera library: {len(cam_sources)} sources, 28 expected')
     # Round 151: films by the phone's video codec block, as CarPlay's picture below.
     block_sources = [str(ROOT / 'userspace/b2l-vtenc-car.c'), str(ROOT / 'userspace/b2l-vtenc-hw.c')]
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk,

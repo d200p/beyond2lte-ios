@@ -76,6 +76,7 @@
 #include "b2l_vtenc_car.h"
 #include "camera_lenses.h"
 #include "camera_moon.h"
+#include "camera_live_ios.h"
 #include "camera_oslog.h"
 #include "camera_trace.h"
 #include "hakios.camera.h"
@@ -365,6 +366,9 @@ static struct replacement {
 	{ "BWFigVideoCaptureDevice", "_postNotificationWithPayload:notificationPayload:", true, 4, 'v', (IMP)moon_post, &moon_original_post, false },
 	{ "BWFigVideoCaptureDevice", "setStreamingDigitalFlashMode:", true, 3, 'v', (IMP)moon_stream, &moon_original_stream, false },
 	{ "FigCaptureSourceCommonSettings", "photoProcessingTimeRangesInMS", true, 2, '@', (IMP)moon_ranges, &moon_original_ranges, false },
+	/* and the frames that wait for a Live Photo (camera_live.c) */
+	{ "BWIntermediateJPEGCompressor", "newJPEGSampleBufferFromUncompressedSampleBuffer:", true, 3, '^', (IMP)live_squeeze, &live_original_squeeze, false },
+	{ "BWPhotoDecompressor", "newUncompressedSampleBufferFromSampleBuffer:", true, 3, '^', (IMP)live_open, &live_original_open, false },
 };
 #define REPLACEMENTS (sizeof(replacements) / sizeof(replacements[0]))
 
@@ -452,6 +456,8 @@ trace_start(const char *name)
 	    hooked >= 10 ? ", info and debug on" : "");
 }
 
+static void live_decide(void);
+
 __attribute__((constructor))
 static void
 scion_camera_init(void)
@@ -494,6 +500,7 @@ scion_camera_init(void)
 	b2l_res_watch();
 	b2l_profile_hook();
 	register_hevc_encoder();
+	live_decide();                          /* (before the hooks below, which ask) */
 	{
 		/* round 151: films to the phone's video block, iOS's software encoder behind it (b2l-vtenc-car.c) */
 		const char *missing = NULL;
@@ -551,6 +558,12 @@ film_sound_path(void)
 		strlcat(path, "b2l-film-sound-151", sizeof(path));
 	}
 	return path;
+}
+
+static void
+live_decide(void)
+{
+	hakios_camera_live_decide(film_sound_letter(film_sound_path()));
 }
 
 /* the sound's libraries in cameracaptured count the iPhone's clock too */
@@ -624,6 +637,8 @@ b2l_cut_profile(CFURLRef original)
 			b2l_set_num(mp, CFSTR("MaxFrameRateOverride"), 30);
 			/* round 177: the Camera app's moon; what the graph is told is NO (camera_stills.c), the photograph is ours (camera_moon.c) */
 			if (hakios_camera_night() != 0) CFDictionarySetValue(mp, CFSTR("DigitalFlashSupported"), kCFBooleanTrue);
+			/* the same round: Live Photos (camera_live.c); no steadying of their film, which there is none of */
+			if (hakios_camera_live()) CFDictionarySetValue(mp, CFSTR("IrisSupported"), kCFBooleanTrue);
 			CFDictionarySetValue(df, CFSTR("12MP"), mp);
 			b2l_set_num(hd, CFSTR("Width"), 1280);
 			b2l_set_num(hd, CFSTR("Height"), 720);

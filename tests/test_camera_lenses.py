@@ -88,6 +88,9 @@ int main(void) {
  again(); assert(hakios_camera_lens(3)); later(NULL);
  /* a file that says nothing is no try */
  { int i = find("/T//b2l-lens-3", true); strcpy(files[i].text, "x"); again(); assert(hakios_camera_lens(3)); }
+ /* Live Photos are counted the same way, and take no lens with them */
+ for (unsigned i = 0; i < 3; i++) { again(); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_LIVE) == i); hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, true); hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, true); assert(both()); later(NULL); }
+ hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, false); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_LIVE) == 0); hakios_camera_try(40, true); assert(hakios_camera_tries(40) == 0);
  puts("the lenses: offered as the kernel says, taken away after two tries that never ended, only what was tried, only for that kernel");
  return 0;
 }
@@ -96,6 +99,8 @@ int main(void) {
 
 def main():
     text = (CAMERA / "camera_lenses.c").read_text(encoding="utf-8")
+    header = (ROOT / "userspace/camera27/camera_lenses.h").read_text(encoding="utf-8")
+    text = text.replace('#include "camera_lenses.h"\n', "".join(re.findall(r"^#define HAKIOS_CAMERA_.*\n", header, flags=re.M)))
     text = re.sub(r"^#include .*\n", "", text, flags=re.M).replace("void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));    /* camera_say.c */\n", "")
     with tempfile.TemporaryDirectory() as d:
         source, exe = Path(d) / "t.c", Path(d) / "t"

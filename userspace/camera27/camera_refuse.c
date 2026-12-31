@@ -22,6 +22,8 @@
  * Photo was switched off too (rc.jobs.photo: it needs the video and the sound around the shutter). -[FigCaptureIrisSinkConfiguration
  * irisMovieCaptureEnabled] and -momentCaptureMovieRecordingEnabled answer NO (checked: 2 arguments, BOOL): the photograph
  * is taken without its movie. Said once. NOT RUN ON A PHONE.
+ * S10 port, round 177: here the source gives a film its pictures (round 149), and where Live Photos are offered (camera_live.c, which also
+ * says when) the first of the two answers as it always did. The second, a film from a held shutter, stays NO.
  *
  * 3. The 10-bit still image. N104's photo formats say UsesPacked10BitFirmwareStillImageOutputPixelFormat (the A13's ISP
  * gives its photographs in a packed 10-bit format); the source node then wants a 10-bit full-range pool for its still image
@@ -41,6 +43,7 @@
 #include <sys/sysctl.h>
 #include "scion_bootline.h"
 #include "camera_trace.h"
+#include "camera_live_ios.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));    /* camera_say.c */
 #define say hakios_camera_say
@@ -73,8 +76,12 @@ static bool
 w_no_movie(id self, SEL sel)
 {
 	static int said;
-	bool asked = (sel == sel_registerName("irisMovieCaptureEnabled") ? o_iris_movie : o_moment_movie)(self, sel);
+	const bool iris = sel == sel_registerName("irisMovieCaptureEnabled"), asked = (iris ? o_iris_movie : o_moment_movie)(self, sel);
 
+	if (asked && iris && hakios_camera_live()) {
+		hakios_camera_live_asked();
+		return true;
+	}
 	if (asked && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) == 0) {
 		say("live photo: the session asked for the Live Photo movie (%s): the photograph is taken without it", sel_getName(sel));
 	}
@@ -96,7 +103,7 @@ replace_bool(Class c, const char *selector, bool (**original)(id, SEL))
 	}
 	*original = (bool (*)(id, SEL))method_getImplementation(m);
 	method_setImplementation(m, (IMP)w_no_movie);
-	say("live photo: -[FigCaptureIrisSinkConfiguration %s] replaced (NO)", selector);
+	say("live photo: -[FigCaptureIrisSinkConfiguration %s] replaced (%s)", selector, hakios_camera_live() ? "NO where there are no Live Photos" : "NO");
 }
 
 static bool (*o_packed10)(id, SEL);

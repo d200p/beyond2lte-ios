@@ -26,7 +26,7 @@ void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1,
 
 #define SENSORS         5
 #define EXTRA           (1u << 3 | 1u << 4)     /* the ultra-wide and the telephoto */
-#define MOST            2
+#define MOST            HAKIOS_CAMERA_TRIES
 #define START_LASTS     20
 
 static pthread_mutex_t lenses_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -152,16 +152,30 @@ hakios_camera_lens(uint32_t sensor)
 	return is;
 }
 
+unsigned
+hakios_camera_tries(uint32_t which)
+{
+	pthread_mutex_lock(&lenses_lock);
+	const unsigned tries = mark_read(which);
+	pthread_mutex_unlock(&lenses_lock);
+	return tries;
+}
+
+void
+hakios_camera_try(uint32_t which, bool begins)
+{
+	pthread_mutex_lock(&lenses_lock);
+	if (which < 32 && begins != ((trying >> which & 1) != 0)) {
+		trying ^= 1u << which;
+		mark_write(which, begins ? mark_read(which) + 1 : 0);
+	}
+	pthread_mutex_unlock(&lenses_lock);
+}
+
 void
 hakios_camera_lens_try(uint32_t sensor, bool begins)
 {
-	if (sensor >= SENSORS || (EXTRA >> sensor & 1) == 0) {
-		return;
+	if (sensor < SENSORS && (EXTRA >> sensor & 1) != 0) {
+		hakios_camera_try(sensor, begins);
 	}
-	pthread_mutex_lock(&lenses_lock);
-	if (begins != ((trying >> sensor & 1) != 0)) {
-		trying ^= 1u << sensor;
-		mark_write(sensor, begins ? mark_read(sensor) + 1 : 0);
-	}
-	pthread_mutex_unlock(&lenses_lock);
 }

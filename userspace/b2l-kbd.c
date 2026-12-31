@@ -37,6 +37,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <notify.h>
 #include <objc/runtime.h>
 #include <os/log.h>
 #include <pthread.h>

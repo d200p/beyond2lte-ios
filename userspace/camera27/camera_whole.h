@@ -25,6 +25,7 @@
 #include <string.h>
 #include "camera_pool.h"
 #include "camera_night.h"
+#include "camera_live.h"
 
 /*
  * With more gain than this: the old way. (Round 154: it was 12, and every photograph of a room at night was of one pixel for four, with
@@ -257,6 +258,65 @@ whole_take(int device, const struct hakios_camera_frame *f, const uint8_t *raw, 
 		return false;
 	}
 	return true;                            /* (two of them and then no more: a photograph of two) */
+}
+
+/*
+ * Round 177: the photograph's frames once more, as the viewfinder's would have been (camera_live.h): for the film of a Live Photo, which has
+ * nothing else of that half second.
+ */
+struct whole_half {
+	uint8_t         *frame[ISP_MERGE_MOST];         /* each its header and its bytes, the one taken first first */
+	float           level[ISP_MERGE_MOST];          /* the viewfinder's levels are so many times its */
+	unsigned        frames;
+	const struct whole *of;
+	const struct hakios_camera_frame *like;
+};
+#define WHOLE_HALF_PIECES 8u                    /* of a frame, each on a processor */
+
+static void
+whole_half_piece(void *context, size_t i)
+{
+	struct whole_half *h = context;
+	const struct hakios_camera_frame *f = h->like, *n = (const void *)h->of->frame[i / WHOLE_HALF_PIECES];
+	const uint32_t piece = (uint32_t)(i % WHOLE_HALF_PIECES), rows = f->height;
+
+	live_half(h->frame[i / WHOLE_HALF_PIECES] + sizeof(*f), f->stride, (const uint8_t *)n + sizeof(*n), n->stride, f->width / 4,
+	    rows * piece / WHOLE_HALF_PIECES, rows * (piece + 1) / WHOLE_HALF_PIECES);
+}
+
+static void
+whole_half_drop(struct whole_half *h)
+{
+	while (h->frames != 0) {
+		free(h->frame[--h->frames]);
+	}
+}
+
+/* as many of `o' as there is memory for, like the viewfinder's frame `f' */
+static void
+whole_half(struct whole_half *h, const struct whole *o, const struct hakios_camera_frame *f, isp_apply *run)
+{
+	memset(h, 0, sizeof(*h));
+	h->of = o;
+	h->like = f;
+	while (h->frames < o->frames) {
+		const struct hakios_camera_frame *n = (const void *)o->frame[h->frames];
+		struct hakios_camera_frame *made = malloc(sizeof(*f) + (size_t)f->stride * f->height);
+
+		if (made == NULL) {
+			break;
+		}
+		*made = *f;
+		made->sequence = n->sequence;
+		made->time = n->time;
+		made->gain = n->gain;
+		made->exposure_lines = (uint32_t)((uint64_t)n->exposure_lines * n->line_ns / (f->line_ns != 0 ? f->line_ns : 1));
+		h->level[h->frames] = (float)(o->level * whole_light((const void *)o->frame[0]) / whole_light(n));
+		h->frame[h->frames++] = (uint8_t *)made;
+	}
+	if (h->frames != 0) {
+		run((size_t)h->frames * WHOLE_HALF_PIECES, h, whole_half_piece);
+	}
 }
 
 /* ---- made one after the other, beside the viewfinder ----------------------------------------------------------- */

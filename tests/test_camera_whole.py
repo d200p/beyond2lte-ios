@@ -59,7 +59,7 @@ static double scene(double u, double v) { return 40 + 300 * u * v + ((int)(u * 9
 static void fill(uint8_t *to, uint32_t w, uint32_t h, double level, bool whole) {
 	struct hakios_camera_frame *f = (void *)to; memset(f, 0, sizeof *f); memcpy(f->magic, HAKIOS_CAMERA_MAGIC, 8);
 	f->header_bytes = sizeof *f; f->width = w; f->height = h; f->stride = w / 4 * 5; f->format = 1; f->bayer = 1; f->black = 64; f->sensor = 1; f->whole = whole ? 2 : 1;
-	f->line_ns = whole ? 2636 : 1318; f->exposure_lines = k.lines[0]; f->gain = k.gain[0]; f->gain_unity = 32; f->gain_max = 512; f->sequence = (uint64_t)k.reads;
+	f->line_ns = whole ? 2636 : 1318; f->exposure_lines = k.lines[0]; f->gain = k.gain[0]; f->gain_unity = 32; f->gain_max = 512; f->sequence = (uint64_t)k.reads; f->time = (uint64_t)k.reads * 1000 + 7;
 	uint8_t *raw = to + sizeof *f; for (int i = 3; i > 0; i--) { k.had_lines[i] = k.had_lines[i - 1]; k.had_gain[i] = k.had_gain[i - 1]; } k.had_lines[0] = k.lines[0]; k.had_gain[0] = k.gain[0];
 	/* (round 170: a sensor that does as it is told later than its frames say) */
 	const int was = k.had_lines[k.ahead] != 0 ? k.ahead : 0; if (k.stuck) { k.had_lines[0] = 2500; k.had_gain[0] = 32; if (!whole) k.had_lines[0] = k.lines[0]; } const double light = level * k.had_lines[was] * f->line_ns / 13180000.0 * k.had_gain[was] / 32;
@@ -94,6 +94,7 @@ static bool take(const struct hakios_camera_command *dark, unsigned most, struct
 static void gone(struct whole *o) { whole_drop(o); assert(lives == 0 && o->frames == 0 && o->dark == NULL); }
 static volatile int made[64], nmade, inside; static int slow;
 static void make(void *c, struct photo *p) { assert(c == (void *)&slow && !inside); inside = 1; volatile unsigned long spin = 0; for (int i = 0; i < slow * 400000; i++) spin += i; made[nmade] = (int)p->asked_us; nmade = nmade + 1; inside = 0; }
+static void one_by_one(size_t n, void *c, void (*w)(void *, size_t)) { while (n > 0) w(c, --n); }
 int main(void) {
 	struct whole o; const struct hakios_camera_command dark = { .command = HAKIOS_CAMERA_EXPOSURE, .a = 1250, .b = 32 };
 	finder = malloc(sizeof *ff + W / 4 * 5 * H); ff = (void *)finder;
@@ -135,6 +136,13 @@ int main(void) {
 	begin(512); k.stays = true; assert(!whole_take(7, ff, finder + sizeof *ff, &lamps, 6, &night, &o) && k.reads < 18 && k.asked_back == 1); gone(&o);
 	begin(512); k.garbage = true; assert(!whole_take(7, ff, finder + sizeof *ff, &lamps, 6, &night, &o) && !strcmp(o.why, "it is not the viewfinder's scene") && k.whole_reads == 1); gone(&o);
 	for (int at = 0; at < 9; at++) { begin(512); mallocs = 0; no_memory_at = at; const bool got = whole_take(7, ff, finder + sizeof *ff, &lamps, 6, &night, &o); assert(got == (at >= 3)); assert(!got || o.frames == (at < 7 ? (unsigned)at - 1 : 6)); gone(&o); } no_memory_at = -1;
+	/* for the film of a Live Photo: what the viewfinder would have shown then, each at its own time, and as many as there is memory for */
+	for (int with = 0; with < 2; with++) { begin(32); k.level = with ? 0.5 : 1; assert(take(NULL, 4, &o)); struct whole_half h; whole_half(&h, &o, ff, one_by_one); assert(h.frames == 4);
+		for (unsigned i = 0; i < 4; i++) { const struct hakios_camera_frame *a = (void *)h.frame[i], *n = (void *)o.frame[i]; bool sure; assert(a->whole == 1 && a->width == W && a->height == H && a->stride == ff->stride && a->header_bytes == sizeof *a);
+			assert(a->sequence == n->sequence && a->time == n->time && a->gain == n->gain && a->exposure_lines == 5000); const float seen = isp_lighter(ff, finder + sizeof *ff, a, h.frame[i] + sizeof *a, &sure); assert(seen > h.level[i] * 0.96f && seen < h.level[i] * 1.04f); }
+		whole_half_drop(&h); assert(h.frames == 0); gone(&o); }
+	begin(32); assert(take(NULL, 4, &o)); ((struct hakios_camera_frame *)(void *)o.frame[2])->gain = 64; mallocs = 0; no_memory_at = 3; { struct whole_half h; whole_half(&h, &o, ff, one_by_one); assert(h.frames == 3 && h.level[2] < h.level[0] * 0.51f && h.level[2] > h.level[0] * 0.49f); whole_half_drop(&h);
+		mallocs = 0; no_memory_at = 0; whole_half(&h, &o, ff, one_by_one); assert(h.frames == 0); } no_memory_at = -1; gone(&o);
 	/* no memory, at each of them */
 	for (int at = 0; at < 6; at++) { begin(32); mallocs = 0; no_memory_at = at; const bool got = take(&dark, 4, &o); assert(got == (at >= 2)); assert(!got || o.frames == (at < 4 ? (unsigned)at : 4)); gone(&o); } no_memory_at = -1;
 	/* made in order, all of them, with a thread and without; a second time after its end */
@@ -160,6 +168,9 @@ BROKEN = [
     ("a long one's word taken for it", "(seen > 0 && (double)seen * seen < said)) {\n\t\t\t\to->early +=", "false) {\n\t\t\t\to->early +="),
     ("the first one lost", "\tfree(usual);\n", ""),
     ("the last buffer lost", "\tfree(place);\n\tc = ", "\tc = "),
+    ("a film's frame at the photograph's time", "\t\tmade->time = n->time;\n", ""),
+    ("a film's frame darker than the others", "(float)(o->level * whole_light((const void *)o->frame[0]) / whole_light(n))", "1"),
+    ("the lower rows of a film's frame left out", "rows * (piece + 1) / WHOLE_HALF_PIECES", "rows * piece / WHOLE_HALF_PIECES + 1"),
     ("the last photograph first", "for (last = &q->first; *last != NULL; last = &(*last)->next) {\n\t}\n\t*last = p;", "last = &q->first;\n\tp->next = *last;\n\t*last = p;"),
     ("what is left when it ends not made", "while (q->first == NULL && !q->ends)", "if (q->ends) {\n\t\t\tbreak;\n\t\t}\n\t\twhile (q->first == NULL && !q->ends)"),
 ]

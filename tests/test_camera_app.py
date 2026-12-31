@@ -45,6 +45,9 @@ int main(void) {
 	assert(!told("_backNightModeSupported", all) && !told("_frontNightModeSupported", all) && !told("__backSuperWideTeleNightModeSupported", all));
 	assert(told("_backNightModeSupported", all | CAMERA_NIGHT) && at.b == 1 && told("_frontNightModeSupported", all | CAMERA_NIGHT) && told("__backSuperWideTeleNightModeSupported", all | CAMERA_NIGHT));
 	assert(!told("__backSuperWideTeleNightModeSupported", 6 | CAMERA_NIGHT) && !told("_frontNightModeSupported", CAMERA_WIDE | CAMERA_NIGHT));
+	/* Live Photos: only where cameracaptured said so, and not for a camera that is not there */
+	assert(!told("_backLivePhotoSupported", all) && !told("_frontLivePhotoSupported", all | CAMERA_NIGHT));
+	assert(told("_backLivePhotoSupported", all | CAMERA_LIVE) && at.b == 1 && told("_frontLivePhotoSupported", all | CAMERA_LIVE) && !told("_frontLivePhotoSupported", CAMERA_WIDE | CAMERA_LIVE));
 	/* the lenses say the same thing twice: what the buttons show is what the switch-over is */
 	assert(field("_telephotoDisplayZoomFactor")->value == field("__backDualCameraSwitchOverZoomFactor")->value);
 	assert(field("__backWideDualCameraSwitchOverZoomFactor")->value * field("_superWideDisplayZoomFactor")->value == 1);

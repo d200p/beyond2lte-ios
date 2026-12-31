@@ -17,7 +17,9 @@
  * (+[CAMZoomControlUtilities shouldEmulateTripleCameraZoomForMode:...]). Its zoom control is shown where a camera of more
  * lenses is, and so -zoomControlSupported answers yes here too.
  *
- * Night mode is "yes" since round 177 (cam_night=0 on the boot line: "no"). Flash, HDR, Live Photo, bursts, Portrait and the rest stay "no":
+ * Night mode is "yes" since round 177 (cam_night=0 on the boot line: "no"), and Live Photo where cameracaptured offers it (cam_live, and
+ * userspace/camera27/camera_live.c, which says so in a notice's state). Its film is of 1440x1080, and not of the 1920x1440 of the newest
+ * models: the viewfinder's own frames are 1572x1178, and would all be made larger for it. Flash, HDR, bursts, Portrait and the rest stay "no":
  * they need what is not made. Video (mode 1) is offered
  * since round 149: 1920x1080 at 30 a second (camera27.c), encoded by iOS's own software encoders (H264SW, and VCPHEVC,
  * which camera27.c registers). Whether a recording is kept nobody has seen yet. b2l_camera_app: 3 as here, 1 without Video,
@@ -37,6 +39,8 @@
 #define CAMERA_TELE  (1u << 4)
 #define CAMERA_STILLS (1u << 8)         /* not a sensor: photographs only, no recording */
 #define CAMERA_NIGHT (1u << 9)          /* nor this: photographs of longer frames (userspace/camera27/camera_moon.c) */
+#define CAMERA_LIVE (1u << 10)          /* nor this: Live Photos (userspace/camera27/camera_live.c) */
+#define CAMERA_LIVE_NOTICE "org.hakios.camera.live"     /* its LIVE_NOTICE */
 #define CAMERA_APP_TRIES 3u
 #define CAMERA_APP_SECONDS 15
 #define CAMERA_DIGITAL 5.0              /* how much of a lens's picture the app may cut: the middle fifth */
@@ -73,6 +77,8 @@ static const struct camera_app_field {
 	{ "_backNightModeSupported", 'B', CAMERA_NIGHT | CAMERA_WIDE, 1 },
 	{ "_frontNightModeSupported", 'B', CAMERA_NIGHT | CAMERA_FRONT, 1 },
 	{ "__backSuperWideTeleNightModeSupported", 'B', CAMERA_NIGHT | CAMERA_WIDE | CAMERA_ULTRA, 1 },
+	{ "_backLivePhotoSupported", 'B', CAMERA_LIVE | CAMERA_WIDE, 1 },
+	{ "_frontLivePhotoSupported", 'B', CAMERA_LIVE | CAMERA_FRONT, 1 },
 	/* millimetres, in the label under the buttons */
 	{ "_backSuperWideFocalLengthDisplayValue", 'q', CAMERA_WIDE | CAMERA_ULTRA, 13 },
 	{ "_backWideFocalLengthDisplayValue", 'q', CAMERA_WIDE, 26 },
@@ -157,6 +163,33 @@ camera_mode(id self, SEL cmd, long mode, long device)
 	return mode == 1 ? 0 : camera_mode_original(self, cmd, mode, device);
 }
 
+struct camera_size {
+	int32_t width, height;
+};
+
+/* +[AVCapturePhotoOutput maxLivePhotoMovieDimensions] */
+static struct camera_size
+camera_live_size(id self, SEL cmd)
+{
+	(void)self, (void)cmd;
+	return (struct camera_size){ 1440, 1080 };
+}
+
+/* Does cameracaptured offer Live Photos? */
+static int
+camera_live_offered(void)
+{
+	uint64_t state = 0;
+	int token = 0;
+
+	if (notify_register_check(CAMERA_LIVE_NOTICE, &token) != NOTIFY_STATUS_OK) {
+		return 0;
+	}
+	const uint32_t got = notify_get_state(token, &state);
+	(void)notify_cancel(token);
+	return got == NOTIFY_STATUS_OK && state == 1;
+}
+
 static char camera_mark_path[1088];
 
 static void
@@ -230,13 +263,23 @@ camera_app_install(const char *args)
 		return;
 	}
 	camera_app_lenses = (unsigned)lenses | ((wanted & 2) == 0 ? CAMERA_STILLS : 0) |
-	    (boot_number(args, "cam_night", 1) > 0 && boot_number(args, "cam_whole", 1) != 0 ? CAMERA_NIGHT : 0);
+	    (boot_number(args, "cam_night", 1) > 0 && boot_number(args, "cam_whole", 1) != 0 ? CAMERA_NIGHT : 0) |
+	    (boot_number(args, "cam_live", 1) > 0 && camera_live_offered() ? CAMERA_LIVE : 0);
 	/* the originals first: another thread may call a method from the moment it is changed */
 	camera_init_original = (camera_init_fn)method_getImplementation(init);
 	camera_mode_original = (camera_mode_fn)method_getImplementation(mode);
 	camera_zoom_original = (camera_flag_fn)method_getImplementation(zoom);
 	if ((wanted & 2) == 0) {
 		method_setImplementation(mode, (IMP)camera_mode);
+	}
+	if ((camera_app_lenses & CAMERA_LIVE) != 0) {
+		const Class photos = objc_lookUpClass("AVCapturePhotoOutput");
+		const Method size = photos != Nil ? class_getClassMethod(photos, sel_registerName("maxLivePhotoMovieDimensions")) : NULL;
+		const char *type = size != NULL ? method_getTypeEncoding(size) : NULL;
+
+		if (type != NULL && strncmp(type, "{?=ii}", 6) == 0) {
+			method_setImplementation(size, (IMP)camera_live_size);
+		}
 	}
 	method_setImplementation(zoom, (IMP)camera_zoom);
 	method_setImplementation(init, (IMP)camera_init);

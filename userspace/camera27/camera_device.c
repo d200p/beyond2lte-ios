@@ -69,6 +69,7 @@
 #include "camera_isp.h"
 #include "camera_lenses.h"
 #include "camera_moon.h"
+#include "camera_live_ios.h"
 #include "camera_say.h"
 #include "scion_bootline.h"
 #ifdef HAKIOS_CAMERA_N104
@@ -1116,6 +1117,8 @@ in_time(size_t n, void *context, void (*work)(void *context, size_t i))
 {
 	dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), context, work);
 }
+
+#define FILM_APART_US   4000            /* between the frames given for a Live Photo's film after its photograph (camera_whole.h) */
 
 /* how many frames for a photograph: in good light there is little noise to take off, and less for a moving hand to blur. cam_merge=N: at most */
 static unsigned
@@ -2510,6 +2513,13 @@ worker(void *context)
 					seen.mean[1] = st.mean[1] * whole_light(first) / whole_light(f);
 				}
 
+				struct whole_half film = { .frames = 0 };
+
+				stage_wait(&stage);
+				if (!p->night && !s->ending && hakios_camera_live_runs()) {
+					whole_half(&film, &p->whole, f, hakios_camera_at_once);
+				}
+
 				CFDictionaryRef says = frame_metadata(&p->isp, first, &seen, s, &af, af_command);
 
 				p->isp.digital *= p->whole.level > 1 ? p->whole.level : 1;
@@ -2520,8 +2530,20 @@ worker(void *context)
 				pthread_mutex_lock(&s->lock);
 				s->stills_wanted -= s->stills_wanted != 0;
 				pthread_mutex_unlock(&s->lock);
-				stage_wait(&stage);
 				past_drop(&s->past);            /* (from before that: too long ago to be of the next one) */
+				/* (round 177: while the sensor goes back to the viewfinder's mode, and has none to give) */
+				for (unsigned i = 0; i < film.frames; i++) {
+					w->f = (const void *)film.frame[i];
+					w->isp = isp;
+					w->isp.digital *= film.level[i];
+					w->metadata = frame_metadata(&isp, w->f, &st, s, &af, af_command);
+					w->picture = true;
+					w->still = false;
+					stage_give(&stage);
+					stage_wait(&stage);
+					usleep(FILM_APART_US);  /* (the graph has a handful of buffers: it is to get one back) */
+				}
+				whole_half_drop(&film);
 			} else {
 				say("camera %u does not give every pixel (%s; the levels %.2f, %.0f%% apart): photographs of the viewfinder's frames", f->sensor,
 				    p == NULL ? "no memory" : p->whole.why, p != NULL ? p->whole.level : 0, p != NULL ? p->whole.apart * 100 : 0);

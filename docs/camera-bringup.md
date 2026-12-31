@@ -720,3 +720,24 @@ photographs with a network this phone has no hardware for, so CMCapture is told 
 `cam_night=2`: every photograph where the moon would be lit by itself is one, for apps that know nothing of it. To read: `the night: the moon by itself;
 1.4 to 2.8 s`, and of each photograph `the night: 6 frames of 160 ms at 6.6x, 1.0 times over, where the viewfinder has 30 ms at 16.0x, 2.2 times over ...; N s in
 all, N s told`. Tests: `test_camera_night.py`, `test_camera_whole.py`, `test_camera_app.py`. Not seen on a phone.
+
+### Live Photos (`camera_live.h`, `camera_live.c`; `cam_live=0` leaves them out)
+
+iOS makes the film of a Live Photo itself: the session keeps the viewfinder's frames and the sound of the last 1.5 s, and a photograph takes those and
+the 1.5 s after them, with one mark in both files. Until now the film was refused (`camera_refuse.c`), because on the Galaxy S9 cameracaptured
+ended while it built that part ("Output can't be nil": no video output). Here films have had their pictures since round 149. What was missing:
+
+- *Those that wait.* iOS squeezes each as a JPEG with Apple's hardware. Here each is a copy in memory of our own: about a millisecond, 2.8 MB (1572x1178),
+  some 130 MB for the 1.5 s and never more than 75 frames (210 MB); all given back when the camera closes. The frames are the viewfinder's own: nothing
+  more is drawn. The film is 1440x1080, H.264 by the phone's video block.
+- *The middle.* For the half second in which the sensor gives every pixel there are no viewfinder frames. The photograph's own frames, four pixels made
+  one, are those of that moment (`whole_half()`), each with its own time. They are given while the sensor goes back, when nobody has anything to do: about
+  10 ms and 24 MB for the time of it before the photograph is handed on. Two gaps of a tenth of a second stay, where the sensor changes over.
+- *When it is offered.* The format's `IrisSupported`, and the app's two variables (`b2l-camera-app.h`), to which cameracaptured says so with the state of the
+  notice `org.hakios.camera.live`. Only from the start of cameracaptured after the first film whose sound started (`film_sound.h`): iOS's writer waits for a
+  sound that does not come for ever. And it is on trial as the lenses are: written down before the graph is built and before the first film is made, taken
+  back after 60 frames and after 6 s; twice not taken back, and this kernel does not offer it any more.
+
+`cam_live=2`: without waiting for a film with a sound. To read: `live photo: offered`, or why not; `the frames before a photograph wait: 1572x1178, 2.8 MB
+and 0.9 ms each`; and of each `a film of 84 frames, 2.97 s, at most 120 ms between two`. A photograph at night (above) is one without a film: the app sees to that.
+Tests: `test_camera_live.py`, `test_camera_whole.py`, `test_camera_lenses.py`. Not seen on a phone.
