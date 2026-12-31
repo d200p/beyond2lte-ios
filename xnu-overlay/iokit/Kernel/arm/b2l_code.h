@@ -93,7 +93,7 @@ struct b2l_code {
 	bool     closing;               /* locked, and the keys that go with it are still here for them */
 	bool     said_disk;
 	bool     told_first;            /* keybagd has told of the first unlock: its own note */
-	uint8_t  page[B2L_CODE_PLACE];  /* under turn */
+	_Alignas(8) uint8_t page[B2L_CODE_PLACE];       /* under turn; read as a record */
 };
 
 static const uint8_t b2l_code_magic[8] = { 'B', '2', 'L', '-', 'C', 'O', 'D', 'E' };
