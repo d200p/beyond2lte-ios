@@ -8,7 +8,7 @@ import re, subprocess, tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 read = lambda name: (ROOT / name).read_text(encoding="utf-8")
-patch = read("patches/0115-b2l-consumi.patch")
+patch = read("patches/0117-b2l-consumi.patch")
 added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
 at = added.index("void\nb2l_static_mfree(vm_offset_t vaddr")
 FUNCTION = added[at:added.index("\n}\n", at) + 3]
