@@ -108,6 +108,9 @@ static int flip = 2, touch = 240, launch;
 const char *b2l_fb_flip_set(int mode);
 const char *b2l_fb_flip_set(int mode) { static const char *const n[] = { "one picture", "the newest", "a queue" }; if (mode >= 0) flip = mode; return n[flip]; }
 static int ease = 1, clones_on;
+static int island[7] = { 1, 3540, 243, 325, 440, 310, 3765 };
+int b2l_island_change(const char *arg, int now[7]);
+int b2l_island_change(const char *arg, int now[7]) { if (!strcmp(arg, "what")) return -1; if (!strcmp(arg, "off")) island[0] = 0; if (!strcmp(arg, "3550 250")) { island[1] = 3550; island[2] = 250; } memcpy(now, island, sizeof(island)); return 7; }
 int apfs_rw_clones(const char *path, int on, uint64_t sum[6]);
 int apfs_rw_clones(const char *path, int on, uint64_t sum[6])
 {
@@ -590,14 +593,14 @@ static void remote_scenes(void)
 	/* one after the other, in their order; a key; a wait */
 	fingers = 0;
 	type("press home\rwait 500\rtap 0 0\rtap 1178 2555 100\r"); pass(1500);
-	assert(key_n == 2 && keys[0].key == 3 && keys[0].down && !keys[1].down && keys[1].at - keys[0].at >= 100 * NSEC_PER_MSEC);
+	assert(key_n == 2 && keys[0].key == 5 && keys[0].down && !keys[1].down && keys[1].at - keys[0].at >= 100 * NSEC_PER_MSEC);
 	assert(finger[0].at - keys[1].at >= 500 * NSEC_PER_MSEC && finger[0].x == 1 && finger[0].y == 0 && finger[fingers - 1].x == 4093 && finger[fingers - 1].y == 4094);
 	unsigned ups = 0;
 	for (unsigned i = 0; i < fingers; i++) ups += !finger[i].down;
 	assert(ups == 2);
 	key_n = 0;
-	type("press power 40\rpress louder\rpress quieter 30\r"); pass(600);
-	assert(key_n == 6 && keys[0].key == 0 && keys[2].key == 1 && keys[4].key == 2);
+	type("press power 40\rpress louder\rpress quieter 30\rpress action 900\r"); pass(1700);
+	assert(key_n == 8 && keys[0].key == 0 && keys[2].key == 1 && keys[4].key == 2 && keys[6].key == 3 && keys[7].at - keys[6].at >= 900 * NSEC_PER_MSEC);
 
 	/* what makes no sense moves nothing */
 	fingers = key_n = 0;
@@ -1019,6 +1022,8 @@ int main(void)
 	type("pages\r"); assert(pages == 0 && said("pages: off; 70 pictures without a copy, 71 copied because one waited, 72 because their memory is in pieces; iOS was told \"busy\" 73 times, and waited in vain 74"));
 	type("pages no\r"); assert(pages == 0 && said("pages [on | off]")); type("pages on\r"); assert(pages == 1 && said("pages: on;")); type("pages off\r"); assert(pages == 0);
 	pages = -1; type("pages on\r"); assert(said("off until the next start")); pages = -2; type("pages\r"); assert(said("never in this start")); pages = 0;
+	type("island\r"); assert(said("island: around the hole; the hole at 3540,243, 325 wide; 440 for iOS, content 310 away, the dot at 3765"));
+	type("island what\r"); assert(said("island [on | off | X Y")); type("island 3550 250\r"); assert(said("the hole at 3550,250")); type("island off\r"); assert(said("island: iOS's own"));
 	type("clones\r"); assert(!clones_on && said("clones: are copies; since the start 256 shared their blocks (2 MB), 768 were copies (4 MB); 5 MB copied when written, 6 MB shared now"));
 	type("clones now\r"); assert(!clones_on && said("clones [on | off]")); type("clones on\r"); assert(clones_on && said("clones: share their blocks")); type("clones off\r"); assert(!clones_on);
 	type("flip queue\r");

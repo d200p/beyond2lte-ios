@@ -116,7 +116,8 @@ b2l_remote_place(uint32_t at, uint32_t size)
  * swipe X Y X Y [MS [HOLD]]            from the first to the second in MS, 300 without it; HOLD ms still at the end
  * pinch X Y X Y FROM TO [MS [HOLD]]    two fingers side by side, FROM and in the end TO pixels apart, their middle on its way like
  *                                      a swipe's: as far apart as before it tilts a map, with the middle still it makes it larger
- * press power|louder|quieter|home [MS] a key, 100 ms without it
+ * press power|louder|quieter|action|home [MS]
+ *                                      a key, 100 ms without it
  * wait MS
  * screen [N]                           a picture of what iOS shows, one pixel out of N each way, 2 without it
  *
@@ -130,7 +131,7 @@ b2l_remote_parse(const char *verb, char *arg, uint32_t width, uint32_t height, s
 
 	*act = (struct b2l_remote_act){ 0 };
 	if (b2l_remote_same(verb, "press")) {
-		static const char *const keys[] = { "power", "louder", "quieter", "home" };
+		static const char *const keys[] = { "power", "louder", "quieter", "action", 0, "home" };     /* b2l_hid_key()'s */
 		char *rest = arg;
 		int n;
 
@@ -143,10 +144,10 @@ b2l_remote_parse(const char *verb, char *arg, uint32_t width, uint32_t height, s
 		}
 		act->kind = B2L_REMOTE_PRESS;
 		act->ms = n == 1 ? v[0] : 100;
-		while (act->number < 4 && !b2l_remote_same(arg, keys[act->number])) {
+		while (act->number < 6 && (keys[act->number] == 0 || !b2l_remote_same(arg, keys[act->number]))) {
 			act->number++;
 		}
-		return act->number == 4 || n < 0 || n > 1 || act->ms < 30 || act->ms > 5000 ? "press power|louder|quieter|home [30 to 5000 ms]" : 0;
+		return act->number == 6 || n < 0 || n > 1 || act->ms < 30 || act->ms > 5000 ? "press power|louder|quieter|action|home [30 to 5000 ms]" : 0;
 	}
 	const int n = b2l_remote_numbers(arg, v);
 

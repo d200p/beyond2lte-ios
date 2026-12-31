@@ -14,6 +14,9 @@
  *
  * kern.b2l_weak_cell: a read waits until the user is to be told that the processors are slowed because the cell is about to
  * give way (iokit/Kernel/arm/b2l_weak_notice.h; userspace/b2l-weak-cell.h shows it).
+ *
+ * kern.b2l_island: where the camera's hole is, for the Dynamic Island around it (userspace/b2l-island.h; "island" on the USB console
+ * changes it on the running phone, for the eye to judge).
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -274,4 +277,47 @@ sysctl_always_on SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern, OID_AUTO, b2l_always_on, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_always_on, "S",
     "the time on a display that is off");
+
+/* on; the hole's middle across and down, its width; what iOS is told of its width; the content's way out; the dot. Tenths of a point.
+ * Samsung's own words for it (a cutout of 203 x 149 of 1440 x 3040 pixels at the right corner) give the middle and the width. */
+#define ISLAND_WORDS 7
+static int32_t island_words[ISLAND_WORDS] = { 1, 3540, 243, 325, 440, 310, 3765 };
+
+/* "", "on", "off", or up to six numbers for all but the first. How many are in force, or -1 for what was not understood. */
+int b2l_island_change(const char *arg, int32_t now[ISLAND_WORDS]);
+int
+b2l_island_change(const char *arg, int32_t now[ISLAND_WORDS])
+{
+	int32_t v[ISLAND_WORDS];
+	unsigned n = 1;
+
+	memcpy(v, island_words, sizeof(v));
+	if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
+		v[0] = strcmp(arg, "on") == 0;
+	} else {
+		while (*arg != 0) {
+			int32_t x = 0;
+
+			if (n == ISLAND_WORDS || *arg < '0' || *arg > '9') {
+				return -1;
+			}
+			for (; *arg >= '0' && *arg <= '9'; arg++) {
+				x = x * 10 + (*arg - '0');
+				if (x > 4000) {
+					return -1;
+				}
+			}
+			v[n++] = x;
+			while (*arg == ' ') {
+				arg++;
+			}
+		}
+	}
+	memcpy(island_words, v, sizeof(v));
+	memcpy(now, v, sizeof(v));
+	return ISLAND_WORDS;
+}
+
+SYSCTL_OPAQUE(_kern, OID_AUTO, b2l_island, CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, island_words, sizeof(island_words), "S",
+    "where the camera's hole is, for the island around it");
 #endif /* ARM64_BOARD_CONFIG_B2L */

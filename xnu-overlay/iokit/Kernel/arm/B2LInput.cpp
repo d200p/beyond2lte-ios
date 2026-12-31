@@ -237,7 +237,7 @@ bool B2LInput::start(IOService *provider){
     if(!timer||loop->addEventSource(timer)!=kIOReturnSuccess)return false;
     int hz=B2L_TOUCH_HZ;PE_parse_boot_argn("b2l_touch_hz",&hz,sizeof(hz));(void)b2l_touch_hz_set(hz);
     timer->setTimeoutMS(20);registerService();
-    IOLog("B2L INPUT: GPIO GPA0.3/4/6 GPA2.4; active-low; Bixby=Home; sec_ts=%s\n",touch?"ready":"unavailable");
+    IOLog("B2L INPUT: GPIO GPA0.3/4/6 GPA2.4; active-low; Bixby=Action; sec_ts=%s\n",touch?"ready":"unavailable");
     return true;
 }
 /* Round 171: its bus, when transfers failed in a row: gpp1-4 the clock, gpp1-5 the data (b2l_bus_free.h). */

@@ -356,7 +356,7 @@ class B2LHIDButtons : public IOHIDEventService {
 	OSDeclareDefaultStructors(B2LHIDButtons);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-	void key(UInt32 usage, bool down);
+	void key(UInt32 page, UInt32 usage, bool down);
 protected:
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Csmr_ConsumerControl; }
@@ -411,12 +411,12 @@ B2LHIDButtons::start(IOService *provider)
 }
 
 void
-B2LHIDButtons::key(UInt32 usage, bool down)
+B2LHIDButtons::key(UInt32 page, UInt32 usage, bool down)
 {
-	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
+	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), page, usage, down);
 
 	if (event) {
-		IOLog("B2L HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
+		IOLog("B2L HID: key 0x%x of page 0x%x %s (%u clients)\n", (unsigned)usage, (unsigned)page, down ? "down" : "up",
 		    _clients ? _clients->getCount() : 0);
 		dispatchEvent(event);
 		event->release();
@@ -554,17 +554,35 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 	collection->release();
 }
 
-/* key: 0 power (side button), 1 volume up, 2 volume down, 3 home, 4 play/pause (a headset's button: B2LJack.h) */
+/*
+ * key: 0 power (side button), 1 volume up, 2 volume down, 3 the key below them (Bixby), 4 play/pause (a headset's button: B2LJack.h), 5 home (only
+ * from the USB console).
+ *
+ * Round 177: the key below volume is the iPhone's Action button. It tells of itself as "ring enable" of the telephony page, the ring switch's old
+ * usage (SpringBoard takes nothing else there: -[SBActionHardwareButton handleRingerButtonEvent:]); that this phone has a button and not a switch
+ * is said by /buttons (uefi/XnuLoader/DeviceTree.c). What it does is chosen in Settings. b2l_action_key=0: Home, as before.
+ */
 extern "C" void
 b2l_hid_key(int key, int down)
 {
-	static const UInt32 usages[] = {
-		kHIDUsage_Csmr_Power, kHIDUsage_Csmr_VolumeIncrement,
-		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu, kHIDUsage_Csmr_PlayOrPause,
+	static const struct { UInt32 page, usage; } keys[] = {
+		{ kHIDPage_Consumer, kHIDUsage_Csmr_Power }, { kHIDPage_Consumer, kHIDUsage_Csmr_VolumeIncrement },
+		{ kHIDPage_Consumer, kHIDUsage_Csmr_VolumeDecrement }, { kHIDPage_Telephony, kHIDUsage_Tfon_RingEnable },
+		{ kHIDPage_Consumer, kHIDUsage_Csmr_PlayOrPause }, { kHIDPage_Consumer, kHIDUsage_Csmr_Menu },
 	};
+	static int action = -1;
 
-	if (gB2LButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
-		gB2LButtons->key(usages[key], down != 0);
+	if (action < 0) {
+		int asked = 1;
+
+		(void)PE_parse_boot_argn("b2l_action_key", &asked, sizeof(asked));
+		action = asked != 0;
+	}
+	if (key == 3 && action == 0) {
+		key = 5;
+	}
+	if (gB2LButtons && key >= 0 && key < (int)(sizeof(keys) / sizeof(keys[0]))) {
+		gB2LButtons->key(keys[key].page, keys[key].usage, down != 0);
 	}
 }
 

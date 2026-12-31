@@ -242,6 +242,14 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * DeviceSupports80ChargeLimit). The kernel has who takes it from powerd and
      * a charger that keeps to it (iokit/Kernel/arm/b2l_smc.h, b2l_charge.h). */
     prop(&w, &product, "supports-lotx", &one, sizeof(one));
+    /* Round 177: MobileGestalt's DeviceSupportsDynamicIsland is whether this is
+     * there; 144 is the iPhone17,2's own. Here the island stands around the
+     * hole at the right (userspace/b2l-island.h), and iOS draws nothing of it
+     * until there is something to show. */
+    {
+        b2l_u32 notch = 144;
+        prop(&w, &product, "island-notch-location", &notch, sizeof(notch));
+    }
     /* Round 152: where the buttons are, for the edge that swells beside them:
      * the picture's width and height, the button's distance from the picture's
      * top, its length, and how many of these units make a millimetre (here the
@@ -250,12 +258,15 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * against the panel's own picture, from the phone's top edge, which is 3.9 mm
      * above the picture: volume 19 to 38 mm, one key for both, and power 27.5 to
      * 37.5; right to 2 mm. Volume down is 2 mm lower than its half of that key: so
-     * the phone's owner, looking at it. The key below volume (46 to 56) has no name in iOS. */
+     * the phone's owner, looking at it. The key below volume (46 to 56) is the iPhone's Action button since round 177
+     * (iokit/Kernel/arm/hid/B2LHID.cpp, b2l_hid_key; that there is one: /buttons, below). */
     {
-        b2l_u32 up[5] = { 1440, 3040, 327, 206, 22 }, down[5] = { 1440, 3040, 576, 206, 22 }, side[5] = { 1440, 3040, 512, 217, 22 };
+        b2l_u32 up[5] = { 1440, 3040, 327, 206, 22 }, down[5] = { 1440, 3040, 576, 206, 22 }, side[5] = { 1440, 3040, 512, 217, 22 },
+            action[5] = { 1440, 3040, 914, 217, 22 };
         prop(&w, &product, "volume-up-button-location", up, sizeof(up));
         prop(&w, &product, "volume-down-button-location", down, sizeof(down));
         prop(&w, &product, "side-button-location", side, sizeof(side));
+        prop(&w, &product, "ringer-button-location", action, sizeof(action));
     }
     /* Round 127: MobileGestalt's camera-flash is whether /product/camera has a
      * "flash" property at all; without it Control Centre offers no Flashlight.
@@ -305,6 +316,10 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * Absent metadata defaults to mechanical Home (0). This device has none. */
     buttons = begin(&w, &root, "buttons");
     prop(&w, &buttons, "home-button-type", &two, sizeof(two));
+    /* Round 177: MobileGestalt's RingerButtonCapability is whether this is there
+     * at all, whatever it says: an Action button in place of the ring switch.
+     * Settings has its page then, and Control Centre the silent mode. */
+    prop(&w, &buttons, "function-button_ringeren", &one, sizeof(one));
     end(&w, &buttons);
     /* pmap requires /defaults; absent tuning/range properties retain its
      * built-in defaults instead of claiming nonexistent protected regions. */

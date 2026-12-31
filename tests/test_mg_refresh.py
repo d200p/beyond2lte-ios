@@ -10,14 +10,15 @@ ROOT = Path(__file__).resolve().parents[1]
 seed = (ROOT / 'xnu-overlay/bsd/kern/b2l_persona_seed.c').read_text(encoding='utf-8')
 sound = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LSound.cpp').read_text(encoding='utf-8')
 
-NAME = 'maps-v14'
+NAME = 'island-v15'
 # what the loader says of the product (uefi/XnuLoader/DeviceTree.c), node by node
 LOADER = {
     'product': 'product-name model board-config product-description artwork-device-idiom artwork-device-subtype '
                'artwork-scale-factor artwork-display-gamut graphics-featureset-class graphics-featureset-fallbacks '
                'display-corner-radius front-cam-offset-from-center bluetooth-le car-integration iap2-protocol-supported assistant display-mirroring '
                'ui-pip ui-reachability location-reminders oled-display supports-burnin-mitigation supports-lotx '
-               'volume-up-button-location volume-down-button-location side-button-location',
+               'island-notch-location '
+               'volume-up-button-location volume-down-button-location side-button-location ringer-button-location',
     'camera': 'flash auto-focus',
     'maps': 'navigation 3d-maps 3d-imagery adaptive-ui',
     'device-supports-gf2': '',
@@ -45,6 +46,8 @@ assert said == {n: v.split() for n, v in LOADER.items()}, said
 whole = (ROOT / 'uefi/XnuLoader/DeviceTree.c').read_text(encoding='utf-8')
 region = re.search(r'char region\[32\] = "([A-Z]{1,3}/[A-Z])";', whole)
 assert region and region[1] == 'QL/A' and 'prop(&w, &root, "region-info", region, sizeof(region));' in whole
+# round 177: the Action button, by the presence of the name in /buttons
+assert re.findall(r'prop\(&w, &buttons, "([^"]+)"', whole) == ['home-button-type', 'function-button_ringeren']
 # round 171: the two sensors it looks for by the name of a node anywhere below /arm-io
 assert re.findall(r'begin\(&w, &arm_io, "(accel|gyro)"\);', whole) == ['accel', 'gyro']
 # moved aside before launchd starts, by default in the image the workflow builds

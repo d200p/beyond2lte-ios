@@ -131,6 +131,7 @@ python3 tests/test_panel_meter.py
 python3 tests/test_touch_power.py
 python3 tests/test_touch_tap.py
 python3 tests/test_two_taps.py
+python3 tests/test_island.py
 python3 tests/test_always_on.py
 python3 tests/test_gyro_frame.py
 python3 tests/test_dark.py

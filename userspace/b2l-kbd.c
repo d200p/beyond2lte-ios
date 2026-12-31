@@ -673,6 +673,7 @@ screen_install(const char *args)
 #include "b2l-picture.h"
 #include "b2l-camera-app.h"
 #include "b2l-two-taps.h"
+#include "b2l-island.h"
 #include "b2l-always-on.h"
 #include "b2l-low-power.h"
 #include "b2l-weak-cell.h"
@@ -770,6 +771,7 @@ b2l_kbd_start(void)
 		picture_install(args);
 		camera_app_install(args);
 		taps_install(args);
+		island_install(args);
 		aon_install(args);
 		lpm_install();
 		weak_install(args);

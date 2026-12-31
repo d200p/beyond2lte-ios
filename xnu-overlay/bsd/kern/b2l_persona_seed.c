@@ -255,11 +255,12 @@ static void b2l_accessibility_before_init(vfs_context_t ctx)
  * .b2l-before-front-camera-v9 was for round 151: front-cam-offset-from-center,
  * .b2l-before-buttons-v11 was for round 152: where the buttons are,
  * .b2l-before-limit-v13 was for round 171: supports-lotx, the camera's auto-focus, arm-io's accel and gyro,
- * .b2l-before-maps-v14 for round 176: maps' adaptive-ui. Whoever adds a fact to the device tree gives
+ * .b2l-before-maps-v14 was for round 176: maps' adaptive-ui,
+ * .b2l-before-island-v15 for round 177: the Dynamic Island, the Action button. Whoever adds a fact to the device tree gives
  * this a new name (tests/test_mg_refresh.py). Once the backup exists nothing
  * more happens. Returns 0 renamed, EEXIST already done. */
 static const char mg_cache_path[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
-static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-maps-v14.plist";
+static const char mg_cache_backup[]="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.b2l-before-island-v15.plist";
 static int b2l_move_aside(const char *path,const char *backup,enum vtype type,vfs_context_t ctx)
 {
     vnode_t saved=NULLVP;

@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: BSD-2-Clause
+/*
+ * Round 177: the Dynamic Island around the camera this phone has: a hole at the right end of the status bar, not a slot in its middle.
+ *
+ * The device tree says there is an island (/product's island-notch-location, uefi/XnuLoader/DeviceTree.c) and everything else is
+ * iOS's own: what is shown, when, the springs, the touches. Four of its answers are changed, in SpringBoard alone:
+ *
+ * - how wide the part without glass is (SBUISystemApertureLayoutMetrics sensorRegionSize): 126 points there, a hole here;
+ * - where the black shapes go (SBSystemApertureViewController, as it takes the next layout): a small one ends at the right around the
+ *   hole and grows to the left, a second one stands at its left and not at its right; one that opens lies below the hole, where iOS
+ *   had it from the top edge. iOS's own reckoning is not touched, only what the views are given, so it never sees the difference;
+ * - what stands at the right end of a small one (SAUIElementView) moves out of the hole's way;
+ * - the status bar (STUIStatusBar setAvoidanceFrame:...) is laid out as for an island at rest, and Wi-Fi and battery slide to the left
+ *   for as long as a small one is there, with the island's own spring. For that their region is one that may be moved
+ *   (STUIStatusBarRegion setOffsetable:, what iOS does on an iPad), from its birth.
+ *
+ * Where the hole is comes from the kernel (kern.b2l_island, bsd/dev/b2l_home_screen.c; "island" on the USB console sets it), in tenths
+ * of a point of 393 x 852. b2l_island=0 in the boot arguments leaves all of this out. docs/island.md.
+ */
+#ifndef B2L_ISLAND_H
+#define B2L_ISLAND_H
+
+struct island_set {
+	int32_t on;
+	int32_t x, y, across;           /* the hole: its middle, its width */
+	int32_t sensor;                 /* what iOS is told of its width */
+	int32_t clear;                  /* the content at the right end: so much to the left */
+	int32_t dot;                    /* the middle of the dot of microphone and camera */
+};
+struct island_box { double x, y, width, height; };      /* its middle, its size */
+struct island_point { double x, y; };
+struct island_size { double width, height; };
+struct island_iphone { double top; struct island_size sensor; };        /* where iOS has it: from the top edge, and how large */
+
+#define ISLAND_OPENS 8.0                /* so much higher than the hole's part it begins to open, */
+#define ISLAND_OPEN 40.0                /* and so much later it is open */
+#define ISLAND_BELOW 6.0                /* an open one, below the hole */
+#define ISLAND_BESIDE 8.0               /* the icons, beside a small one */
+#define ISLAND_CLOCK 72.0               /* the clock ends there: icons that would come closer are left out */
+
+/* 0 a small one, 1 an open one */
+static double
+island_open(double height, const struct island_iphone *i)
+{
+	const double t = (height - i->sensor.height - ISLAND_OPENS) / ISLAND_OPEN;
+
+	return t < 0 ? 0 : t > 1 ? 1 : t;
+}
+
+/* where a small one ends */
+static double
+island_end(const struct island_set *s, const struct island_iphone *i)
+{
+	return s->x / 10.0 + i->sensor.height / 2;
+}
+
+/* From iOS's places to this phone's. The widest of the small ones has the hole; whatever iOS puts at its right goes to its left. */
+static void
+island_place(const struct island_set *s, const struct island_iphone *i, struct island_box *b, unsigned n)
+{
+	const double end = island_end(s, i), small = s->y / 10.0 - i->sensor.height / 2, open = s->y / 10.0 + s->across / 20.0 + ISLAND_BELOW;
+	unsigned first = n;
+	double was = 0, is = 0;
+
+	for (unsigned k = 0; k < n; k++) {
+		if (island_open(b[k].height, i) < 1 && (first == n || b[k].width > b[first].width)) {
+			first = k;
+		}
+	}
+	if (first < n) {
+		was = b[first].x;
+		is = end - b[first].width / 2;
+	}
+	for (unsigned k = 0; k < n; k++) {
+		const double t = island_open(b[k].height, i);
+
+		if (first < n) {
+			b[k].x = (is - (b[k].x - was)) * (1 - t) + b[k].x * t;
+		}
+		b[k].y += small * (1 - t) + open * t - i->top;
+	}
+}
+
+/* How far the icons go to the left for an island as wide and as high as this, and whether there is room for them at all. */
+static double
+island_icons(const struct island_set *s, const struct island_iphone *i, const struct island_size *shown, double icons_from, double icons_to, bool *room)
+{
+	const double left = island_end(s, i) - shown->width - ISLAND_BESIDE;
+	double by = 0;
+
+	if (s->on && shown->width > s->sensor / 10.0 + 1 && left < icons_to) {
+		by = (icons_to - left) * (1 - island_open(shown->height, i));
+	}
+	*room = icons_from - by >= ISLAND_CLOCK;
+	return by;
+}
+
+static bool
+island_set_is_well(const struct island_set *s)
+{
+	return s->x > 0 && s->x < 3930 && s->y > 0 && s->y < 1000 && s->across > 50 && s->across < 800 && s->sensor >= 200 && s->sensor <= 1300 &&
+	    s->clear >= 0 && s->clear <= 1000 && s->dot > 0 && s->dot < 3930;
+}
+
+/* ---- SpringBoard ---- */
+
+struct island_rect { double x, y, width, height; };
+struct island_offset { double across, down; };
+typedef void (^island_block)(void);
+typedef void (^island_change)(id mutator);
+
+typedef struct island_size (*island_size_fn)(id self, SEL cmd);
+typedef void (*island_containers_fn)(id self, SEL cmd, id preferences, id controllers, id context);
+typedef void (*island_provided_fn)(id self, SEL cmd, id view, id around, struct island_rect frame, bool animated);
+typedef void (*island_avoid_fn)(id self, SEL cmd, struct island_rect frame, id settings, unsigned long options);
+typedef id (*island_region_fn)(id self, SEL cmd, id name);
+
+static island_size_fn island_sensor_original;
+static island_containers_fn island_containers_original;
+static island_provided_fn island_provided_original;
+static island_avoid_fn island_avoid_original;
+static island_region_fn island_region_original;
+static struct island_iphone island_iphone;      /* as iOS says it for the model this phone is to it */
+
+#define ISLAND_ASK(t, object, name) ((t)class_getMethodImplementation(object_getClass(object), sel_registerName(name)))
+#define ISLAND_GET(type, object, name) (ISLAND_ASK(type (*)(id, SEL), object, name)(object, sel_registerName(name)))
+
+/* The kernel's word, looked at again after a second: it may be changed over the cable. */
+static const struct island_set *
+island_now(void)
+{
+	static struct island_set now;
+	static uint64_t looked;
+	const uint64_t t = now_ns();
+
+	if (looked == 0 || t - looked >= 1000000000ull) {
+		struct island_set new_one = { 0 };
+		size_t size = sizeof(new_one);
+
+		looked = t;
+		if (sysctlbyname("kern.b2l_island", &new_one, &size, NULL, 0) == 0 && size == sizeof(new_one) && island_set_is_well(&new_one)) {
+			now = new_one;
+		} else {
+			now.on = 0;
+		}
+	}
+	return &now;
+}
+
+/* The iPhone's own measures, once SpringBoard's own object for them is there. */
+static bool
+island_known(void)
+{
+	if (island_iphone.sensor.height <= 0) {
+		const Class c = objc_lookUpClass("SBUISystemApertureLayoutMetrics");
+		const SEL shared = sel_registerName("sharedInstanceForEmbeddedDisplay");
+		const id metrics = c != Nil && class_getInstanceMethod(object_getClass((id)c), shared) != NULL ?
+		    ISLAND_GET(id, (id)c, "sharedInstanceForEmbeddedDisplay") : NULL;
+
+		if (metrics != NULL) {
+			struct island_iphone i;
+
+			i.top = ISLAND_GET(struct insets, metrics, "minimumScreenEdgeInsets").top;
+			i.sensor = island_sensor_original(metrics, sel_registerName("sensorRegionSize"));
+			if (i.top > 0 && i.top < 60 && i.sensor.height > 20 && i.sensor.height < 60 && i.sensor.width > 60 && i.sensor.width < 200) {
+				island_iphone = i;
+			}
+		}
+	}
+	return island_iphone.sensor.height > 0;
+}
+
+static struct island_size
+island_sensor(id self, SEL cmd)
+{
+	struct island_size size = island_sensor_original(self, cmd);
+	const struct island_set *s = island_now();
+
+	if (s->on && size.width > s->sensor / 10.0) {
+		size.width = s->sensor / 10.0;
+	}
+	return size;
+}
+
+/* A description with another middle. As the caller of a "copy": to be released. */
+static id
+island_moved(id description, struct island_point middle)
+{
+	return ISLAND_ASK(id (*)(id, SEL, island_change), description, "copyWithBlock:")(description, sel_registerName("copyWithBlock:"), ^(id mutator) {
+		ISLAND_ASK(void (*)(id, SEL, struct island_point), mutator, "setCenter:")(mutator, sel_registerName("setCenter:"), middle);
+	});
+}
+
+#define ISLAND_SHAPES 8
+
+static void
+island_say(const struct island_box *was, const struct island_box *is, unsigned n)
+{
+	static unsigned said;
+	static struct island_box last;
+	char line[200];
+	int at;
+
+	if (said >= 24 || n == 0 || (was[0].width == last.width && was[0].height == last.height)) {
+		return;
+	}
+	said++;
+	last = was[0];
+	at = snprintf(line, sizeof(line), "B2L SB ISLAND:");
+	for (unsigned k = 0; k < n && k < 3 && at > 0 && at < (int)sizeof(line); k++) {
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " %d x %d at %d,%d -> %d,%d;", (int)was[k].width, (int)was[k].height,
+		    (int)was[k].x, (int)was[k].y, (int)is[k].x, (int)is[k].y);
+	}
+	if (at > 0 && at < (int)sizeof(line) - 1) {
+		snprintf(line + at, sizeof(line) - (size_t)at, "\n");
+		console_line(line);
+	}
+}
+
+/* The same preferences with the shapes in this phone's places; NULL: as they are. To be released. */
+static id
+island_preferences(id preferences, const struct island_set *s)
+{
+	const CFArrayRef shapes = (CFArrayRef)ISLAND_GET(id, preferences, "containerViewDescriptions");
+	const id dot = ISLAND_GET(id, preferences, "indicatorContainerViewDescription");
+	const CFIndex n = shapes != NULL ? CFArrayGetCount(shapes) : 0;
+	struct island_box was[ISLAND_SHAPES], is[ISLAND_SHAPES];
+	id moved_dot = NULL, made;
+	CFMutableArrayRef moved;
+
+	if (n <= 0 || n > ISLAND_SHAPES) {
+		return NULL;
+	}
+	for (CFIndex k = 0; k < n; k++) {
+		const id one = (id)CFArrayGetValueAtIndex(shapes, k);
+		const struct island_point middle = ISLAND_GET(struct island_point, one, "center");
+		const struct island_rect bounds = ISLAND_GET(struct island_rect, one, "bounds");
+
+		was[k] = is[k] = (struct island_box){ middle.x, middle.y, bounds.width, bounds.height };
+	}
+	island_place(s, &island_iphone, is, (unsigned)n);
+	island_say(was, is, (unsigned)n);
+	moved = CFArrayCreateMutable(NULL, n, &kCFTypeArrayCallBacks);
+	if (moved == NULL) {
+		return NULL;
+	}
+	for (CFIndex k = 0; k < n; k++) {
+		const id one = island_moved((id)CFArrayGetValueAtIndex(shapes, k), (struct island_point){ is[k].x, is[k].y });
+
+		if (one != NULL) {
+			CFArrayAppendValue(moved, one);
+			CFRelease((CFTypeRef)one);
+		}
+	}
+	if (CFArrayGetCount(moved) != n) {
+		CFRelease(moved);
+		return NULL;
+	}
+	if (dot != NULL) {
+		moved_dot = island_moved(dot, (struct island_point){ s->dot / 10.0, s->y / 10.0 });
+	}
+	made = ISLAND_ASK(id (*)(id, SEL, island_change), preferences, "copyWithBlock:")(preferences, sel_registerName("copyWithBlock:"), ^(id mutator) {
+		ISLAND_ASK(void (*)(id, SEL, id), mutator, "setContainerViewDescriptions:")(mutator, sel_registerName("setContainerViewDescriptions:"), (id)moved);
+		if (moved_dot != NULL) {
+			ISLAND_ASK(void (*)(id, SEL, id), mutator, "setIndicatorContainerViewDescription:")(mutator,
+			    sel_registerName("setIndicatorContainerViewDescription:"), moved_dot);
+		}
+	});
+	CFRelease(moved);
+	if (moved_dot != NULL) {
+		CFRelease((CFTypeRef)moved_dot);
+	}
+	return made;
+}
+
+/* _handleContainerAndElementUpdatesFromPreferences:orderedElementViewControllers:context: */
+static void
+island_containers(id self, SEL cmd, id preferences, id controllers, id context)
+{
+	const struct island_set *s = island_now();
+	const id moved = s->on && preferences != NULL && island_known() ? island_preferences(preferences, s) : NULL;
+
+	island_containers_original(self, cmd, moved != NULL ? moved : preferences, controllers, context);
+	if (moved != NULL) {
+		CFRelease((CFTypeRef)moved);
+	}
+}
+
+/* _layoutProvidedView:transformView:frame:animated: */
+static void
+island_provided(id self, SEL cmd, id view, id around, struct island_rect frame, bool animated)
+{
+	const struct island_set *s = island_now();
+
+	if (s->on && around != NULL && island_known() && around == ISLAND_GET(id, self, "trailingTransformView")) {
+		frame.x -= s->clear / 10.0 * (1 - island_open(ISLAND_GET(struct island_rect, self, "bounds").height, &island_iphone));
+	}
+	island_provided_original(self, cmd, view, around, frame, animated);
+}
+
+/* initWithIdentifier: */
+static id
+island_region(id self, SEL cmd, id name)
+{
+	id made = island_region_original(self, cmd, name);
+
+	if (made != NULL && name != NULL && CFGetTypeID((CFTypeRef)name) == CFStringGetTypeID() && CFEqual((CFTypeRef)name, CFSTR("trailing"))) {
+		ISLAND_ASK(void (*)(id, SEL, bool), made, "setOffsetable:")(made, sel_registerName("setOffsetable:"), true);
+	}
+	return made;
+}
+
+static void
+island_shift(id bar, const struct island_set *s, const struct island_size *shown, id settings, unsigned long options)
+{
+	static bool ever;                       /* until something was shown there is nothing to put back */
+	const id region = ever || shown->width > s->sensor / 10.0 + 1 ? ISLAND_ASK(island_region_fn, bar, "regionWithIdentifier:")(bar,
+	    sel_registerName("regionWithIdentifier:"), (id)CFSTR("trailing")) : NULL;
+	const id icons = region != NULL && ISLAND_GET(bool, region, "offsetable") ? ISLAND_GET(id, region, "contentView") : NULL;
+
+	if (icons == NULL) {
+		return;
+	}
+	const struct island_rect at = ISLAND_GET(struct island_rect, icons, "frame");
+	bool room = true;
+	const double by = island_icons(s, &island_iphone, shown, at.x, at.x + at.width, &room);
+	const double is = ISLAND_GET(struct island_offset, region, "offset").across, seen = ISLAND_GET(double, icons, "alpha");
+
+	if (is == -by && seen == (room ? 1.0 : 0.0)) {
+		return;
+	}
+	ever = true;
+	ISLAND_ASK(void (*)(id, SEL, struct island_offset), region, "setOffset:")(region, sel_registerName("setOffset:"), (struct island_offset){ -by, 0 });
+	ISLAND_GET(void, icons, "setNeedsLayout");
+	const island_block change = ^{
+		ISLAND_ASK(void (*)(id, SEL, double), icons, "setAlpha:")(icons, sel_registerName("setAlpha:"), room ? 1.0 : 0.0);
+		ISLAND_GET(void, bar, "layoutIfNeeded");
+	};
+	const Class animation = objc_lookUpClass("BSAnimationSettings"), view = objc_lookUpClass("UIView");
+	if ((options & 2) != 0 || (settings == NULL && view == Nil) || (settings != NULL && animation == Nil)) {
+		change();                       /* the caller animates; so does iOS (avoidanceFrameUpdatedFromFrame:...) */
+	} else if (settings == NULL) {
+		ISLAND_ASK(void (*)(id, SEL, island_block), (id)view, "performWithoutAnimation:")((id)view, sel_registerName("performWithoutAnimation:"), change);
+	} else {
+		static const char name[] = "tryAnimatingWithSettings:fromCurrentState:actions:completion:";
+
+		ISLAND_ASK(void (*)(id, SEL, id, bool, island_block, id), (id)animation, name)((id)animation, sel_registerName(name), settings, true,
+		    change, NULL);
+	}
+}
+
+/* setAvoidanceFrame:animationSettings:options: */
+static void
+island_avoid(id self, SEL cmd, struct island_rect frame, id settings, unsigned long options)
+{
+	const struct island_set *s = island_now();
+	const double width = ISLAND_GET(struct island_rect, self, "bounds").width;
+	const bool known = island_known();
+	struct island_size shown = { 0, 0 };    /* nothing to make room for: the icons go back to their place */
+
+	/* upright only: on its side the display has no status bar beside the hole. (An iOS that has nothing to avoid says so by itself.) */
+	if (s->on && known && frame.width > 0 && frame.width < 1000 && frame.height > 0 && width > 300 && width < 500) {
+		shown = (struct island_size){ frame.width, frame.height };
+		frame = (struct island_rect){ (width - island_iphone.sensor.width) / 2, island_iphone.top, island_iphone.sensor.width,
+			                      island_iphone.sensor.height };
+	}
+	island_avoid_original(self, cmd, frame, settings, options);
+	if (known) {
+		island_shift(self, s, &shown, settings, options);
+	}
+}
+
+static void
+island_install(const char *args)
+{
+	static const struct {
+		const char *of, *method, *types;
+		IMP mine;
+		void *original;
+	} hooks[] = {
+		{ "SBUISystemApertureLayoutMetrics", "sensorRegionSize", "{CGSize=dd}16@0:8", (IMP)island_sensor, &island_sensor_original },
+		{ "SBSystemApertureViewController", "_handleContainerAndElementUpdatesFromPreferences:orderedElementViewControllers:context:",
+		  "v40@0:8@16@24@32", (IMP)island_containers, &island_containers_original },
+		{ "SAUIElementView", "_layoutProvidedView:transformView:frame:animated:", "v68@0:8@16@24{CGRect={CGPoint=dd}{CGSize=dd}}32B64",
+		  (IMP)island_provided, &island_provided_original },
+		{ "STUIStatusBarRegion", "initWithIdentifier:", "@24@0:8@16", (IMP)island_region, &island_region_original },
+		{ "STUIStatusBar", "setAvoidanceFrame:animationSettings:options:", "v64@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48Q56", (IMP)island_avoid,
+		  &island_avoid_original },
+	};
+	/* what these four ask of others: as they were read, or nothing is changed at all */
+	static const struct { const char *of, *method, *types; } asked[] = {
+		{ "SBUISystemApertureLayoutMetrics", "minimumScreenEdgeInsets", "{NSDirectionalEdgeInsets=dddd}16@0:8" },
+		{ "SBSAPreferences", "containerViewDescriptions", "@16@0:8" },
+		{ "SBSAPreferences", "indicatorContainerViewDescription", "@16@0:8" },
+		{ "SBSAPreferences", "copyWithBlock:", "@24@0:8@?16" },
+		{ "SBSAPreferencesMutator", "setContainerViewDescriptions:", "v24@0:8@16" },
+		{ "SBSAPreferencesMutator", "setIndicatorContainerViewDescription:", "v24@0:8@16" },
+		{ "SBSAViewDescription", "copyWithBlock:", "@24@0:8@?16" },
+		{ "SBSAViewDescription", "center", "{CGPoint=dd}16@0:8" },
+		{ "SBSAViewDescription", "bounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8" },
+		{ "SBSAViewDescriptionMutator", "setCenter:", "v32@0:8{CGPoint=dd}16" },
+		{ "SAUIElementView", "trailingTransformView", "@16@0:8" },
+		{ "STUIStatusBarRegion", "setOffsetable:", "v20@0:8B16" },
+		{ "STUIStatusBarRegion", "offsetable", "B16@0:8" },
+		{ "STUIStatusBarRegion", "setOffset:", "v32@0:8{UIOffset=dd}16" },
+		{ "STUIStatusBarRegion", "offset", "{UIOffset=dd}16@0:8" },
+		{ "STUIStatusBarRegion", "contentView", "@16@0:8" },
+		{ "STUIStatusBar", "regionWithIdentifier:", "@24@0:8@16" },
+	};
+	Method found[sizeof(hooks) / sizeof(hooks[0])];
+	char line[200];
+
+	if (strcmp(getprogname(), "SpringBoard") != 0 || boot_number(args, "b2l_island", 1) == 0) {
+		return;
+	}
+	for (unsigned k = 0; k < sizeof(hooks) / sizeof(hooks[0]) + sizeof(asked) / sizeof(asked[0]); k++) {
+		const unsigned h = sizeof(hooks) / sizeof(hooks[0]);
+		const char *of = k < h ? hooks[k].of : asked[k - h].of, *method = k < h ? hooks[k].method : asked[k - h].method;
+		const char *types = k < h ? hooks[k].types : asked[k - h].types;
+		const Class c = objc_lookUpClass(of);
+		const Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName(method)) : NULL;
+
+		if (m == NULL || method_getTypeEncoding(m) == NULL || strcmp(method_getTypeEncoding(m), types) != 0) {
+			snprintf(line, sizeof(line), "B2L SB ISLAND: %.40s %.60s is not as known: the island stays in the middle\n", of, method);
+			console_line(line);
+			return;
+		}
+		if (k < h) {
+			found[k] = m;
+		}
+	}
+	for (unsigned k = 0; k < sizeof(hooks) / sizeof(hooks[0]); k++) {
+		*(IMP *)hooks[k].original = method_getImplementation(found[k]);
+	}
+	for (unsigned k = 0; k < sizeof(hooks) / sizeof(hooks[0]); k++) {
+		method_setImplementation(found[k], hooks[k].mine);
+	}
+	console_line("B2L SB ISLAND: around the camera's hole\n");
+}
+#endif /* B2L_ISLAND_H */

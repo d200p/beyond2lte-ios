@@ -1248,6 +1248,21 @@ console_ease(const char *arg)
 	say("ease: the GPU's clock %s; for work now %u MHz\n", is ? "comes down with little to do" : "is at the top for any work", khz / 1000);
 }
 
+/* Round 177: where the camera's hole is, in tenths of a point (b2l_home_screen.c): seen when the island next changes */
+extern int b2l_island_change(const char *arg, int32_t now[7]);
+static void
+console_island(const char *arg)
+{
+	int32_t v[7];
+
+	if (b2l_island_change(arg, v) < 0) {
+		say("island [on | off | X Y [ACROSS [SENSOR [CLEAR [DOT]]]]] in tenths of a point\n");
+		return;
+	}
+	say("island: %s; the hole at %d,%d, %d wide; %d for iOS, content %d away, the dot at %d\n", v[0] ? "around the hole" : "iOS's own", v[1], v[2], v[3],
+	    v[4], v[5], v[6]);
+}
+
 /* Round 176: a file's clones with its own blocks, as Apple's. On the volume itself it is said: builds before 165 then refuse it */
 extern int apfs_rw_clones(const char *path, int on, uint64_t sum[6]);  /* apfs_rw.c */
 static void
@@ -1633,7 +1648,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, memory NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], pages [on|off], clones [on|off], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1667,6 +1682,8 @@ console(char *line)
 		console_touch(arg);
 	} else if (strcmp(line, "ease") == 0) {
 		console_ease(arg);
+	} else if (strcmp(line, "island") == 0) {
+		console_island(arg);
 	} else if (strcmp(line, "pages") == 0) {
 		console_pages(arg);
 	} else if (strcmp(line, "clones") == 0) {

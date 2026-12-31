@@ -12,7 +12,8 @@ single-contact sec_ts coordinates to 0..4095. Hardware access lives separately
 in B2LInput.cpp. This does not supply Apple's complete HID stack.
 
 Physical pin and HSI2C/parser references are the user's UEFI_beyond2lte keypad,
-GPIO and B2LTouchDxe sources. Bixby currently produces a Home consumer event.
+GPIO and B2LTouchDxe sources. The Bixby key is the
+Action button since round 177 (docs/island.md).
 
 The iOS26 wire adapter serializes current-format160-byte digitizer data with
 a separate28-byte queue header for every child event, plus native depth and
