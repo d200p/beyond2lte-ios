@@ -781,7 +781,9 @@ static const struct glsl_type *
 param_glsl_type(struct air_ctx *c, const struct air_type *t)
 {
    unsigned bits = air_nir_bit_size(c, t);
-   return glsl_vector_type(bits == 16 ? GLSL_TYPE_FLOAT16 :
+   return glsl_vector_type(bits == 1 ? GLSL_TYPE_BOOL :     /* 1 and 8: round 176, after Scion's d2bf0b32b */
+                           bits == 8 ? GLSL_TYPE_UINT8 :
+                           bits == 16 ? GLSL_TYPE_FLOAT16 :
                            bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT,
                            air_nir_components(t));
 }
@@ -3634,7 +3636,7 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    const struct air_type *dt = in->base.type;
    const struct air_type *st = in->operands[0]->type;
 
-   if (in->sub == AIR_CAST_BITCAST && dt->kind == AIR_TYPE_POINTER) {
+   if ((in->sub == AIR_CAST_BITCAST || in->sub == AIR_CAST_ADDRSPACECAST) && dt->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, in->operands[0]);
       if (!v || v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a bitcast of something that is not a pointer");
@@ -7958,13 +7960,6 @@ plan_globals(struct air_ctx *c)
           * goes after the API's samplers, and the runtime creates the sampler
           * from the state word (docs/air.md section 7.7).
           */
-         unsigned next = 0;
-         for (unsigned k = 0; k < c->info->num_resources; k++)
-            if (c->info->resources[k].kind == AIR_RESOURCE_SAMPLER)
-               next = MAX2(next, c->info->resources[k].index + 1);
-         pl->class = AIR_PTR_SAMPLER;
-         pl->binding = next;
-
          uint64_t word = 0;
          if (g->init && !air_const_uint(g->init, &word)) {
             /* newer AIR (macOS 26's CoreAnimation, home_affordance_base) gives the state as an aggregate: its
@@ -7981,6 +7976,26 @@ plan_globals(struct air_ctx *c)
                air_error(c, "interface: an inline sampler whose state is not a constant");
                return;
             }
+         }
+         /* S10 port (round 176, after Scion's b9c6a9e99): the same sampler once,
+          * however many globals say it. RenderBox's uber_fragment has fifteen of five
+          * kinds, and past the sixteenth place there is nothing to read. */
+         unsigned next = 0;
+         bool same = false;
+         for (unsigned k = 0; k < c->info->num_resources && !same; k++) {
+            const struct air_resource *o = &c->info->resources[k];
+            if (o->kind != AIR_RESOURCE_SAMPLER)
+               continue;
+            same = o->inline_sampler && o->sampler_state == word;
+            next = same ? o->index : MAX2(next, o->index + 1);
+         }
+         pl->class = AIR_PTR_SAMPLER;
+         pl->binding = next;
+         if (same)
+            continue;
+         if (next >= 16) {
+            air_error(c, "interface: more than sixteen samplers, with those the shader declares itself");
+            return;
          }
          struct air_shader_info *info = c->info;
          info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
@@ -8256,6 +8271,59 @@ device_writes_from_ir(nir_shader *nir, struct air_shader_info *info)
          }
       }
    }
+}
+
+/* -- numbers as Apple's GPU has them (S10 port, round 176) -------------------------- */
+
+/*
+ * After Scion's b9c6a9e99 (MIT-0), which found both on the pictures.
+ *
+ * A half that becomes a float, or a whole number, is a half first: Mesa may take the
+ * rounding out (f2f32(f2f16(x)) is x to it, unless the instruction is exact), and a loop
+ * that counts from -1 to 1 in thirds of a half then goes round once less.
+ *
+ * And a float to a whole number of 8 or 16 bits stops at the greatest there is. Bifrost
+ * makes a word and keeps its low bits: 300.0 was 44, a colour a little above 1 nearly
+ * black.
+ */
+static bool
+as_apple_counts(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   const nir_op_info *op = &nir_op_infos[alu->op];
+   if (!op->is_conversion || nir_alu_type_get_base_type(op->input_types[0]) != nir_type_float)
+      return false;
+
+   const bool half = nir_src_bit_size(alu->src[0].src) == 16;
+   const nir_alu_type to = nir_alu_type_get_base_type(op->output_type);
+   const unsigned bits = alu->def.bit_size;
+   if ((to == nir_type_int || to == nir_type_uint) && (bits == 8 || bits == 16)) {
+      b->cursor = nir_before_instr(&alu->instr);
+      const bool was = b->exact;
+      b->exact = half;
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0), *r;
+      if (to == nir_type_uint) {
+         r = nir_umin(b, nir_f2u32(b, x), nir_imm_int(b, (1 << bits) - 1));
+      } else {
+         r = nir_imin(b, nir_f2i32(b, x), nir_imm_int(b, (1 << (bits - 1)) - 1));
+         r = nir_imax(b, r, nir_imm_int(b, -(1 << (bits - 1))));
+      }
+      b->exact = was;
+      nir_def_replace(&alu->def, nir_u2uN(b, r, bits));
+      return true;
+   }
+   if (!half || alu->exact)
+      return false;
+   alu->exact = true;
+   return true;
+}
+
+/* nir_lower_atomics' question: which can stay. All but the three of floats. */
+static bool
+not_of_floats(const nir_instr *instr, UNUSED const void *data)
+{
+   const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+   const nir_atomic_op op = nir_intrinsic_atomic_op(in);
+   return op != nir_atomic_op_fadd && op != nir_atomic_op_fmin && op != nir_atomic_op_fmax;
 }
 
 /* -- the entry point ---------------------------------------------------- */
@@ -8612,12 +8680,14 @@ interface_read:
       NIR_PASS(_, c.nir, nir_opt_dce);
    }
 
+   NIR_PASS(_, c.nir, nir_shader_alu_pass, as_apple_counts, nir_metadata_control_flow, NULL);
    nir_index_ssa_defs(nir_shader_get_entrypoint(c.nir));
 
    if (info) {
       device_writes_from_ir(c.nir, info);
       keep_info(mem_ctx, info);
    }
+   NIR_PASS(_, c.nir, nir_lower_atomics, not_of_floats);
    ralloc_free(ctx);
    if (error)
       *error = NULL;

@@ -5900,6 +5900,40 @@ widen_varyings(nir_shader *vs, nir_shader *fs)
 	return out + (fs != NULL ? widen_stage_varyings(fs, nir_var_shader_in) : 0);
 }
 
+/*
+ * Round 176, after Scion's b9c6a9e99 (MIT-0): how fast a half changes from one
+ * pixel to the next is asked of the number it was made from. Of two halves the
+ * difference has few bits left, and the soft edges of Core Animation, one over
+ * that slope, came in steps (up to 9 of 255 from Apple's own). After
+ * widen_varyings, which leaves the 32-bit input behind a conversion.
+ */
+static bool
+slope_of_the_float(nir_builder *b, nir_intrinsic_instr *in, void *count)
+{
+	const bool x = in->intrinsic == nir_intrinsic_ddx, y = in->intrinsic == nir_intrinsic_ddy;
+	if ((!x && !y) || in->def.bit_size != 16) {
+		return false;
+	}
+	b->cursor = nir_before_instr(&in->instr);
+	nir_def *part[NIR_MAX_VEC_COMPONENTS];
+	const unsigned n = in->def.num_components;
+	for (unsigned i = 0; i < n; i++) {
+		nir_scalar s = nir_scalar_resolved(in->src[0].ssa, i);
+		if (nir_scalar_is_alu(s)) {
+			const nir_op op = nir_scalar_alu_op(s);
+			if (op == nir_op_f2f16 || op == nir_op_f2fmp || op == nir_op_f2f16_rtne) {
+				s = nir_scalar_chase_alu_src(s, 0);
+			}
+		}
+		nir_def *v = nir_channel(b, s.def, s.comp);
+		part[i] = s.def->bit_size == 32 ? v : nir_f2f32(b, v);
+	}
+	nir_def *wide = nir_vec(b, part, n);
+	nir_def_replace(&in->def, nir_f2f16(b, x ? nir_ddx(b, wide) : nir_ddy(b, wide)));
+	++*(unsigned *)count;
+	return true;
+}
+
 /* forward_scratch and drop_unused_fetch, and one line about them (the first 60 of a process). */
 static void
 fold_scratch(nir_shader *nir, const char *name, const char *label)
@@ -6091,6 +6125,14 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 			b2l_drm_detail("mtl M2: %s + %s: %u varyings narrower than 32 bits made 32-bit in both stages",
 			    function_name(desc->vertex), desc->fragment != NULL ? function_name(desc->fragment) : "no fragment function",
 			    widened);
+		}
+	}
+	if (fs != NULL) {
+		static unsigned noted;
+		unsigned slopes = 0;
+		nir_shader_intrinsics_pass(fs, slope_of_the_float, nir_metadata_control_flow, &slopes);
+		if (slopes != 0 && __atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24) {
+			b2l_drm_detail("mtl M2: %s: %u slopes of halves taken of 32-bit numbers", function_name(desc->fragment), slopes);
 		}
 	}
 	fold_scratch(vs, function_name(desc->vertex), desc->label);

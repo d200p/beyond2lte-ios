@@ -26,6 +26,8 @@ these sources by this repository's own workflow.
 | `userspace/b2l_h264_tables.h` | cisco/openh264 at d6f1960cd: the tables of the H.264 standard (CABAC contexts, scans), as that project has them (round 162). The decoder beside it is written here | BSD-2-Clause |
 | `iokit/Kernel/arm/b2l_surface_ref.h` | scion-kernel, `hakios.sweetsurf_ref.h` (round 174); the fault was found by danstronics/ios27-s9plus-exynos | MIT-0 |
 | `iokit/Kernel/arm/b2l_mali_irq.h` | scion-kernel, `drivers/gpu/mali/hakios.starlte_gpu_irq.h` | MIT-0 |
+| `scripts/mesa/air/` (`as_apple_counts`, `pow`, samplers once, copies' width, counts of bits), `b2l_mtl.c` (`slope_of_the_float`), `userspace/b2l-metal.c` (long names, `__waitUntilScheduledAsync:`) | scion-kernel at d8a3f2b13, `tools/mesa/air`, `pvr-metal/compiler`, `tools/ios27/metal2`: the faults and how they are corrected; written anew here (round 176) | MIT, MIT-0 |
+| `patches/0114-b2l-after-scion.patch`, `B2LPower.cpp`'s `b2l_shutdown_watch`, `B2LHIDSensors.h`'s `copyMatchingEvent`, `b2l_fence_refuses` | Scion-Project/xnu at b20a94a4 and scion-kernel at d8a3f2b13 (round 176): the lines of the patch theirs, the rest their idea | APSL 2.0, MIT-0 |
 
 Facts only, no code: `scripts/mesa/b2l-target/b2l_ycc.h` (how Metal's
 two-plane YCbCr formats read a surface) follows what Scion measured on Apple

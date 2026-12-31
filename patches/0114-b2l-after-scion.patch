@@ -1,0 +1,74 @@
+S10 port, round 176: four small corrections found by the Scion project (its fork of XNU, APSL 2.0), and a watch over the shutdown.
+
+A shutdown or restart that stops half way is ended after 45 s (B2LPower.cpp), PAR_EL1 is read after an isb, memory that comes back from the
+swap is read before the work in the background, and a group of threads that never blocks still gets its turn (b2l_clutch_floor=0: as before).
+
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -198,6 +198,9 @@
+ 		}
+ 		return EBUSY;
+ 	}
++	/* S10 port, round 176: whoever asked for this end, and what follows, has an end of its own (B2LPower.cpp) */
++	extern void b2l_shutdown_watch(int howto);
++	b2l_shutdown_watch(howto);
+ 
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+@@ -609,7 +612,9 @@
+ 	if (p && p != self) {
+ 		psignal(p, SIGTERM);
+ 	}
+-	proc_rele(p);
++	if (p) {        /* S10 port, round 176 (Scion's b3f42f048d): launchd may be gone already */
++		proc_rele(p);
++	}
+ 
+ 	printf("Killing all processes ");
+ 
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -458,6 +458,7 @@
+ 	mrs		x2, DAIF									// Load current DAIF
+ 	msr		DAIFSet, #(DAIFSC_STANDARD_DISABLE)		// Disable all asynchronous exceptions
+ 	at		s1e1w, x0									// Translation Stage 1 EL1
++	isb		sy											// S10 port, round 176 (Scion's c3ee49ea8b): the answer is there only after it
+ 	mrs		x1, PAR_EL1									// Read result
+ 	msr		DAIF, x2									// Restore interrupt state
+ 	tbnz	x1, #0, L_mmu_kvtop_wpreflight_invalid		// Test Translation not valid
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -2031,6 +2031,7 @@
+  * amount of time. Also adjusts the CPU usage based on pending_intervals
+  * which allows ageout of CPU to avoid starvation in highly contended scenarios.
+  */
++static TUNABLE(bool, b2l_clutch_floor, "b2l_clutch_floor", true);
+ static void
+ sched_clutch_bucket_group_cpu_adjust(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+@@ -2051,6 +2052,11 @@
+ 		        cpu_used = cpu_used / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
+ 		        cpu_blocked = cpu_blocked / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
+ 		}
++		/* S10 port, round 176 (Scion's f377e471f1): a group that never blocks has none of that time left after three seconds, its
++		 * score is then 0 however long it waits, and all others go first. With a hundredth, waiting counts for it too. */
++		if (pending_intervals != 0 && b2l_clutch_floor) {
++		        cpu_blocked = MAX(cpu_blocked, (clutch_cpu_data_t)(sched_clutch_bucket_group_adjust_threshold / 100));
++		}
+ 		/* Use the shift passed in to ageout the CPU usage */
+ 		cpu_used = (clutch_cpu_data_t)sched_clutch_bucket_group_cpu_pending_adjust(cpu_used, cpu_blocked, pending_intervals);
+ 		new_cpu_data.cpu_data.scbcd_cpu_used = cpu_used;
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -4871,6 +4871,11 @@
+ 	kernel_memory_populate(addr, io_size, KMA_NOFAIL | KMA_COMPRESSOR,
+ 	    VM_KERN_MEMORY_COMPRESSOR);
+ 
++	/* S10 port, round 176 (Scion's 4d192a4742): a program waits for its own memory here, so not behind the work in the background. It is
++	 * undone by itself at the thread's next system call. */
++	if (current_task() != kernel_task) {
++		set_thread_iotier_override(current_thread(), THROTTLE_LEVEL_TIER0);
++	}
+ 	kr = vm_swap_get(c_seg, f_offset, io_size);
+ 	if (kr == KERN_SUCCESS) {
+ #if ENCRYPTED_SWAP

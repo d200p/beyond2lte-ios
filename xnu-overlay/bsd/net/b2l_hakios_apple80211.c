@@ -61,6 +61,7 @@ errno_t hakios_apple80211_ioctl(u_long command, void *data);
 extern char b2l_wifi_country[3];        /* b2l_wifi_sta.c */
 #include "b2l_awdl.h"
 errno_t b2l_awdl_apple80211(u_long command, void *data);
+extern bool b2l_fence_refuses(const char *what);         /* bsd/kern/b2l_sandbox.c: an app the owner installed */
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
@@ -1007,6 +1008,9 @@ hakios_apple80211_ioctl(u_long command, void *data)
 
 	if (command != SIOCSA80211 && command != SIOCGA80211) {
 		return EOPNOTSUPP;
+	}
+	if (is_set && b2l_fence_refuses("Wi-Fi")) {
+		return EPERM;
 	}
 	proc_selfname(who, sizeof(who));
 	lck_mtx_lock(&apple80211_lock);

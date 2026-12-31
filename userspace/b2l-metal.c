@@ -2432,14 +2432,34 @@ function_dealloc(id self, SEL _cmd)
 	dealloc_with(self, function_free);
 }
 
+/* Which function has this name, -1 none; its first letters for the log. Round 176 (after Scion's 4bda32114): by the whole name. Core Image has
+ * some of 365 bytes, for a picture with a wide range of light, and what fitted in 256 was nobody's. */
+static int32_t
+library_index(struct library_state *s, id name, char *brief, size_t size)
+{
+	cstring(name, brief, size);
+	const CFIndex most = name != nil ? CFStringGetMaximumSizeForEncoding(CFStringGetLength((CFStringRef)name), kCFStringEncodingUTF8) + 1 : 0;
+	if (s == NULL || most <= (CFIndex)size) {
+		return s != NULL ? mtl->library_find(s->ml, brief) : -1;
+	}
+	char *whole = malloc((size_t)most);
+	if (whole == NULL) {
+		return -1;
+	}
+	cstring(name, whole, (size_t)most);
+	const int32_t index = mtl->library_find(s->ml, whole);
+	snprintf(brief, size, "%.200s...", whole);
+	free(whole);
+	return index;
+}
+
 /* (specialized: the name the new function is to have, nil: its own; round 159, a pipeline links by it) */
 static id
 library_function(id self, id name, id values, id specialized, id *error)
 {
 	struct library_state *s = state_of(self);
 	char text[256];
-	cstring(name, text, sizeof(text));
-	int32_t index = s != NULL ? mtl->library_find(s->ml, text) : -1;
+	const int32_t index = library_index(s, name, text, sizeof(text));
 	if (index < 0) {
 		set_error(error, 5, "no such function");
 		return nil;
@@ -2512,7 +2532,7 @@ library_function(id self, id name, id values, id specialized, id *error)
 		return nil;
 	}
 	f->mf = mf;
-	f->name = specialized != nil && msg_u(specialized, "length") != 0 ? msg(specialized, "copy") : nsstring(text);
+	f->name = specialized != nil && msg_u(specialized, "length") != 0 ? msg(specialized, "copy") : msg(name, "copy");
 	f->library = objc_retain(self);
 	memcpy(f->given, given, sizeof(given));
 	return make_object(gFunctionClass, f);
@@ -4380,6 +4400,17 @@ cmdbuf_when_completed(id self, SEL _cmd, handler_t handler)
 	struct cmdbuf_state *s = state_of(self);
 	if (s != NULL && handler != NULL) {
 		cmdbuf_add_late(self, &s->completed, &s->handled, handler);
+	}
+}
+
+/* And -__waitUntilScheduledAsync:, "await commandBuffer.scheduled()" (round 176, after Scion's 8639ed9a5). */
+static void
+cmdbuf_when_scheduled(id self, SEL _cmd, handler_t handler)
+{
+	(void)_cmd;
+	struct cmdbuf_state *s = state_of(self);
+	if (s != NULL && handler != NULL) {
+		cmdbuf_add_late(self, &s->scheduled, &s->sent, handler);
 	}
 }
 
@@ -7310,6 +7341,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("waitUntilScheduled"), (IMP)cmdbuf_wait_scheduled, "v@:");
 		class_addMethod(c, S("addCompletedHandler:"), (IMP)cmdbuf_add_completed, "v@:@?");
 		class_addMethod(c, S("__waitUntilCompletedAsync:"), (IMP)cmdbuf_when_completed, "v@:@?");
+		class_addMethod(c, S("__waitUntilScheduledAsync:"), (IMP)cmdbuf_when_scheduled, "v@:@?");
 		class_addMethod(c, S("setResponsibleTaskIDs:count:"), (IMP)object_ignore_pointer_count, "v@:r^II");
 		class_addMethod(c, S("presentDrawable:"), (IMP)cmdbuf_present, "v@:@");
 		class_addMethod(c, S("presentDrawable:atTime:"), (IMP)cmdbuf_present_at, "v@:@d");

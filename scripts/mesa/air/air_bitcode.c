@@ -48,6 +48,15 @@ read_fixed(struct air_bitstream *bs, unsigned width)
       return 0;
    }
 
+   /* S10 port (round 176, after Scion's 301453773): eight bytes at once where they are there to be read */
+   if (width <= 57 && (bs->pos >> 3) + 8 <= bs->size_bits >> 3) {
+      uint64_t w;
+      memcpy(&w, bs->data + (bs->pos >> 3), sizeof(w));
+      w = (w >> (bs->pos & 7)) & ((UINT64_C(1) << width) - 1);
+      bs->pos += width;
+      return w;
+   }
+
    uint64_t v = 0;
    unsigned got = 0;
    while (got < width) {

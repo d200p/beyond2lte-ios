@@ -169,6 +169,7 @@ public:
 	bool flipTo(B2LSurface *, const Layer *) { return false; }
 	void pointAtPanel() {}
 	B2LSurface *ringTarget(unsigned *b) { *b = 1; return &panel; }
+	bool pageTake(B2LSurface *, uint32_t, unsigned *) { return false; } void pagesAfter(unsigned) {}        /* tests/test_scaler.py */
 	/* round 166 (tests/test_told.py): every picture ends once, on the panel or told of at once, with its own swap's number */
 	struct b2l_told fTold{};
 	uint32_t last_ended = 0, ended = 0;

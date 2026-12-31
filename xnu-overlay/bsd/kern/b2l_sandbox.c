@@ -313,6 +313,20 @@ static struct mac_policy_conf b2l_sandbox_conf = {
     .mpc_ops = &b2l_sandbox_ops,
 };
 
+/* Round 176 (after Scion's e6e83b66f): a request to a driver's socket that only iOS's own services have a reason to make -- the radio
+ * off, another network -- and that no policy hook is asked about. True: whoever makes it is inside the fence, and is refused. */
+bool b2l_fence_refuses(const char *what);
+bool
+b2l_fence_refuses(const char *what)
+{
+    kauth_cred_t credential = kauth_cred_get_with_ref();
+    const enum b2l_fence_kind kind = b2l_fence_kind_of(credential);
+    kauth_cred_unref(&credential);
+    if (!b2l_fence_inside(kind)) return false;
+    b2l_fence_say(B2L_FENCE_DRIVERS, kind, "a setting of", what, "refused");
+    return true;
+}
+
 /* Invoked by mac_policy_init(), before machine_lockdown and userspace exec.
  * No NOTLATE/UNLOADOK flag: it is a permanent built-in development provider.
  * A real preexisting Sandbox policy wins through mac_policy_register EEXIST. */

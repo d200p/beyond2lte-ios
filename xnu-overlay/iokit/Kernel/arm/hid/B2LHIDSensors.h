@@ -63,6 +63,7 @@ public:
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
+	virtual IOHIDEvent *copyMatchingEvent(OSDictionary *matching) APPLE_KEXT_OVERRIDE;
 	void value(uint64_t time, const int32_t v[3]);
 	void message(uint64_t time, const uint8_t *data, uint32_t bytes);
 	void detect(uint32_t mode);
@@ -77,6 +78,7 @@ private:
 	IOLock *fLastLock;
 	IOHIDEvent *fLast;              /* the last event sent, for a client that asks rather than listens */
 	uint32_t fInterval, fSent, fLogged, fMode;
+	bool fAnswers;                  /* round 176: copyMatchingEvent has an answer */
 	bool fColour;                   /* the light sensor: iOS is given the light's colour */
 	struct b2l_light_colour fLight;
 };
@@ -107,6 +109,28 @@ B2LHIDSensor::start(IOService *provider)
 		fColour = wanted != 0;
 		if (fColour) {
 			setProperty("crgb", 1ULL, 32);
+		}
+		/*
+		 * Round 176 (after Scion's ea89663ec9, SweetHIDSensors.cpp, MIT-0): what CoreBrightness asks this service for, and did
+		 * not find in any start. b2l_light_keys: 0 nothing of it; 1 (and without it) where the sensor is, and the last reading to
+		 * whoever asks for it rather than waits (copyMatchingEvent), which is what iOS does when the display comes on; 2 also
+		 * what kind of sensor: that one is not for a sensor that tells the light's colour (crgb), so not by itself.
+		 */
+		int keys = 1;
+		PE_parse_boot_argn("b2l_light_keys", &keys, sizeof(keys));
+		fAnswers = keys != 0;
+		if (keys != 0) {
+			setProperty("HIDServiceSupport", kOSBooleanTrue);
+			setProperty("Placement", 1ULL, 32);
+			setProperty("Orientation", 1ULL, 32);
+			setProperty("SensorLocation", 0x101ULL, 32);
+		}
+		if (keys == 2) {
+			setProperty("ALSSensorType", 8ULL, 32);
+			setProperty("ALSFastIntegrationTime", 100000ULL, 32);
+			setProperty("ALSSuperFastIntegrationTime", 99000ULL, 32);
+			setProperty("ALSSlowIntegrationTime", 250000ULL, 32);
+			setProperty("SensorPropertySupported", 1ULL, 32);
 		}
 	}
 	registerService();
@@ -189,6 +213,19 @@ B2LHIDSensor::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOp
 		IOLockUnlock(fLastLock);
 	}
 	return event;
+}
+
+/* The same for whoever describes the event it wants (IOHIDServiceClientCopyMatchingEvent). */
+IOHIDEvent *
+B2LHIDSensor::copyMatchingEvent(OSDictionary *matching)
+{
+	const IOHIDEventType type = b2l_hid_sensor_kinds[fKind].type;
+	OSNumber *const wanted = matching != NULL ? OSDynamicCast(OSNumber, matching->getObject("EventType")) : NULL;
+
+	if (!fAnswers || (wanted != NULL && wanted->unsigned32BitValue() != (uint32_t)type)) {
+		return NULL;
+	}
+	return copyEvent(type);
 }
 
 /* the hub's thread: an event, which this lets go of */

@@ -43,7 +43,7 @@ extern "C" void b2l_guard_stop(void);
 extern "C" void b2l_guard_before_restart(void);
 
 static volatile uint8_t *b2l_power_pmu, *b2l_power_gpio;
-static volatile bool b2l_power_to_recovery;
+static volatile bool b2l_power_to_recovery, b2l_power_ending;
 static uint32_t b2l_power_was[3];
 
 extern "C" void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);   /* bsd/dev/b2l_shub.c */
@@ -135,13 +135,16 @@ b2l_power_halt_restart(unsigned int type)
 	}
 	/* Round 140: what was written in the last half second and nobody asked to have on the flash
 	 * (bsd/dev/b2l_ufs_queue.h). The volumes are already unmounted here, and that asks; this is for the rest. */
-	if (ml_get_interrupts_enabled()) {
+	static volatile UInt32 entered;         /* round 176: the second one is b2l_shutdown_watch, because the first is stuck in here */
+	const bool first = OSCompareAndSwap(0, 1, &entered);
+	if (first && ml_get_interrupts_enabled()) {
 		(void)b2l_ufs_transport_sync();
 		/* Round 144: the cameras' two power chips are not the main one: a restart would leave a sensor on. Usually there
 		 * is nothing to do, the program that had the camera is gone. Not at the end of a panic, which comes here too
 		 * (halt_all_cpus), with the interrupts off: it may be a camera's own registers that brought the kernel down. */
 		b2l_camera_quiesce();
 	}
+	b2l_power_ending = true;        /* round 176: from here on nothing waits for anybody (b2l_shutdown_watch) */
 	b2l_guard_feed();
 	IODelay(B2L_POWER_LOG_DRAIN_US);
 	b2l_guard_before_restart();
@@ -265,6 +268,49 @@ recovery_thread(void *why, wait_result_t result __unused)
 	    (uintptr_t)why == B2L_RECOVERY_TIMER ? "b2l_recovery_after reached" : "volume keys held");
 	reboot_kernel(RB_AUTOBOOT, message);
 	thread_terminate(current_thread());
+}
+
+/*
+ * Round 176 (the idea is Scion's 9966aec8c): the same for every shutdown and restart, iOS's own too, which had no end but the one it comes to by
+ * itself. reboot_kernel calls it (patch 0114), once. After B2L_RECOVERY_MOST_S the log gets where the shutdown stands and which programs are
+ * left (osfmk/arm64/b2l_task_dump.h); then the disks are brought up to date and the phone goes off, or starts again, as it was asked to. When
+ * it is on its way into recovery the thread above does that part.
+ */
+extern "C" void b2l_shutdown_watch(int howto);
+extern "C" void b2l_shutdown_look(thread_t who);
+static thread_t b2l_shutdown_who;
+
+static void
+shutdown_late_thread(void *howto, wait_result_t result __unused)
+{
+	IOSleep((B2L_RECOVERY_MOST_S - 3) * 1000);
+	if (!b2l_power_ending) {
+		b2l_diag_record("B2L POWER: %u s after it was asked for, the shutdown (0x%x) has not come to its end\n", B2L_RECOVERY_MOST_S - 3,
+		    (unsigned)(uintptr_t)howto);
+		b2l_shutdown_look(b2l_shutdown_who);
+	}
+	IOSleep(3000);
+	if (!b2l_power_ending && !b2l_power_to_recovery) {
+		b2l_diag_record("B2L POWER: the disks are brought up to date, then without waiting any more\n");
+		b2l_power_save_now();
+		IOSleep(B2L_RECOVERY_SAVE_S * 1000);
+		if (!b2l_power_ending) {
+			(void)b2l_power_halt_restart(((uintptr_t)howto & RB_HALT) != 0 ? kPEHaltCPU : kPERestartCPU);
+		}
+	}
+	thread_terminate(current_thread());
+}
+
+extern "C" void
+b2l_shutdown_watch(int howto)
+{
+	thread_t thread;
+
+	b2l_shutdown_who = current_thread();
+	thread_reference(b2l_shutdown_who);     /* (never given back: the kernel ends) */
+	if (kernel_thread_start(&shutdown_late_thread, (void *)(uintptr_t)(unsigned)howto, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
 }
 
 /* Must not block. One request is enough, whoever makes it. */

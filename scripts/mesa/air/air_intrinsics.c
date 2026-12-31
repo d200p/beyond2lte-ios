@@ -494,6 +494,21 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_bcsel(&c->b, regular,
                     nir_fdiv(&c->b, nir_fsub(&c->b, ex, enx), nir_fadd(&c->b, ex, enx)),
                     a[0]);
+   } else if (!strcmp(op, "fast_asinh") || !strcmp(op, "asinh")) {
+      /* S10 port (round 176): the four Mesa's SPIR-V front end has too. log(|x| + sqrt(x^2 + 1)) with x's sign */
+      nir_def *x = nir_fabs(&c->b, a[0]);
+      nir_def *root = nir_fsqrt(&c->b, nir_fadd_imm(&c->b, nir_fmul(&c->b, x, x), 1.0));
+      r = nir_fmul(&c->b, nir_fsign(&c->b, a[0]), nir_flog(&c->b, nir_fadd(&c->b, x, root)));
+   } else if (!strcmp(op, "fast_acosh") || !strcmp(op, "acosh")) {
+      nir_def *root = nir_fsqrt(&c->b, nir_fadd_imm(&c->b, nir_fmul(&c->b, a[0], a[0]), -1.0));
+      r = nir_flog(&c->b, nir_fadd(&c->b, a[0], root));
+   } else if (!strcmp(op, "fast_atanh") || !strcmp(op, "atanh")) {
+      nir_def *one = nir_imm_floatN_t(&c->b, 1.0, a[0]->bit_size);
+      r = nir_fmul_imm(&c->b, nir_flog(&c->b, nir_fdiv(&c->b, nir_fadd(&c->b, one, a[0]),
+                                                        nir_fsub(&c->b, one, a[0]))), 0.5);
+   } else if (!strcmp(op, "fast_tanpi") || !strcmp(op, "tanpi")) {
+      nir_def *x = nir_fmul_imm(&c->b, a[0], M_PI);
+      r = nir_fdiv(&c->b, nir_fsin(&c->b, x), nir_fcos(&c->b, x));
    } else if (!strcmp(op, "fast_exp") || !strcmp(op, "exp")) {
       /* the natural one: Apple's compiler names exp and exp2 separately */
       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], M_LOG2E));
@@ -509,8 +524,27 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_fmul_imm(&c->b, nir_flog2(&c->b, a[0]), 0.30102999566398120); /* 1/log2(10) */
    } else if (!strcmp(op, "fast_pow") || !strcmp(op, "pow") ||
               !strcmp(op, "fast_powr") || !strcmp(op, "powr")) {
-      /* powr is pow with x >= 0 promised, which is what nir_fpow computes */
-      r = nir_fpow(&c->b, a[0], a[1]);
+      /* powr is pow with x >= 0 promised, which is what nir_fpow computes.
+       * S10 port (round 176, after Scion's b9c6a9e99): pow is not, and a
+       * negative number to a whole power is a number: (-2)^3 = -8, not the NaN
+       * of exp2(3 * log2(-2)). An exponent known here folds all of this away,
+       * and Mesa multiplies out 1 to 4 by itself, sign and all. */
+      const nir_const_value *k = nir_src_as_const_value(nir_src_for_ssa(a[1]));
+      const bool promised = strstr(op, "powr") != NULL;
+      bool easy = promised || k != NULL;
+      for (unsigned i = 0; !promised && k != NULL && i < a[1]->num_components; i++) {
+         const double y = nir_const_value_as_float(k[i], a[1]->bit_size);
+         easy = easy && (y == 1 || y == 2 || y == 3 || y == 4 || y != floor(y));
+      }
+      if (easy) {
+         r = nir_fpow(&c->b, a[0], a[1]);
+      } else {
+         nir_def *whole = nir_feq(&c->b, nir_ffloor(&c->b, a[1]), a[1]);
+         nir_def *odd = nir_fneu_imm(&c->b, nir_ffract(&c->b, nir_fmul_imm(&c->b, a[1], 0.5)), 0.0);
+         nir_def *p = nir_fpow(&c->b, nir_bcsel(&c->b, whole, nir_fabs(&c->b, a[0]), a[0]), a[1]);
+         nir_def *turn = nir_iand(&c->b, nir_iand(&c->b, whole, odd), nir_flt_imm(&c->b, a[0], 0.0));
+         r = nir_bcsel(&c->b, turn, nir_fneg(&c->b, p), p);
+      }
    } else if (!strcmp(op, "fast_fmod") || !strcmp(op, "fmod") ||
               !strcmp(op, "fast_mod") || !strcmp(op, "mod")) {
       /* One lowering for the fast form as well as the plain one. Metal's
@@ -561,7 +595,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "fast_fmax") || !strcmp(op, "fmax") || !strcmp(op, "max")) {
       r = is_float ? nir_fmax(&c->b, a[0], a[1])
                    : (is_signed ? nir_imax(&c->b, a[0], a[1]) : nir_umax(&c->b, a[0], a[1]));
-   } else if (!strcmp(op, "fast_fmin3") || !strcmp(op, "fmin3") ||
+   } else if (!strcmp(op, "fast_fmin3") || !strcmp(op, "fmin3") || !strcmp(op, "min3") || !strcmp(op, "max3") ||
               !strcmp(op, "fast_fmax3") || !strcmp(op, "fmax3")) {
       /* The least or the greatest of THREE, which Metal spells min3/max3 and
        * the Adreno has an instruction for. Built out of the two-argument form
@@ -624,15 +658,44 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = is_signed ? nir_isub_sat(&c->b, a[0], a[1]) : nir_usub_sat(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "mul_hi")) {
       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
-   } else if (!strcmp(op, "popcount")) {
-      r = nir_bit_count(&c->b, a[0]);
-   } else if (!strcmp(op, "clz")) {
-      r = nir_uclz(&c->b, a[0]);
-   } else if (!strcmp(op, "ctz")) {
-      /* Metal's ctz returns the type's width when the value is zero */
-      nir_def *lsb = nir_find_lsb(&c->b, a[0]);
-      r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
-                    nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
+   } else if (!strcmp(op, "popcount") || !strcmp(op, "clz") || !strcmp(op, "ctz")) {
+      /* NIR counts in words of 32 bits and says the count in 32; Metal says it
+       * in the type that was asked about (S10 port, round 176, after Scion's
+       * d2bf0b32b: MPSMatrix's MatrixSoftMaxGradient counts in 64). Metal's clz
+       * and ctz of zero are the type's width. */
+      const unsigned bits = a[0]->bit_size;
+      nir_def *lo = bits == 64 ? nir_unpack_64_2x32_split_x(&c->b, a[0]) : nir_u2u32(&c->b, a[0]);
+      nir_def *hi = bits == 64 ? nir_unpack_64_2x32_split_y(&c->b, a[0]) : NULL;
+      if (!strcmp(op, "popcount")) {
+         r = nir_bit_count(&c->b, lo);
+         if (hi)
+            r = nir_iadd(&c->b, r, nir_bit_count(&c->b, hi));
+      } else if (!strcmp(op, "clz")) {
+         r = nir_uclz(&c->b, lo);
+         if (hi)
+            r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, hi, 0), nir_iadd_imm(&c->b, r, 32), nir_uclz(&c->b, hi));
+         else if (bits < 32)
+            r = nir_iadd_imm(&c->b, r, (int)bits - 32);
+      } else {
+         r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, lo, 0), nir_imm_int(&c->b, bits < 32 ? bits : 32),
+                       nir_find_lsb(&c->b, lo));
+         if (hi) {
+            nir_def *up = nir_bcsel(&c->b, nir_ieq_imm(&c->b, hi, 0), nir_imm_int(&c->b, 64),
+                                    nir_iadd_imm(&c->b, nir_find_lsb(&c->b, hi), 32));
+            r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, lo, 0), up, r);
+         }
+      }
+      r = nir_u2uN(&c->b, r, bits);
+   } else if (!strcmp(op, "mul24")) {
+      r = nir_imul(&c->b, a[0], a[1]);        /* outside of 24 bits the answer is anything */
+   } else if (!strcmp(op, "mad24")) {
+      r = nir_iadd(&c->b, nir_imul(&c->b, a[0], a[1]), a[2]);
+   } else if (!strcmp(op, "hadd") || !strcmp(op, "rhadd")) {
+      /* (a + b) >> 1, and (a + b + 1) >> 1, without the bit that would not fit */
+      nir_def *carry = op[0] == 'r' ? nir_ior(&c->b, a[0], a[1]) : nir_iand(&c->b, a[0], a[1]);
+      nir_def *x = is_signed ? nir_ishr_imm(&c->b, a[0], 1) : nir_ushr_imm(&c->b, a[0], 1);
+      nir_def *y = is_signed ? nir_ishr_imm(&c->b, a[1], 1) : nir_ushr_imm(&c->b, a[1], 1);
+      r = nir_iadd(&c->b, nir_iadd(&c->b, x, y), nir_iand_imm(&c->b, carry, 1));
    } else if (!strcmp(op, "reverse_bits")) {
       r = nir_bitfield_reverse(&c->b, a[0]);
    } else if (!strcmp(op, "rotate")) {
@@ -1035,10 +1098,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
     * can make a wrong compare-exchange show, and an atomic that is only
     * compiled is the one kind this project will not claim.
     */
-   if (!strcmp(op, "cmpxchg"))
-      return air_error(c, "intrinsic: air.atomic.%s.cmpxchg -- compare-exchange, whose "
-                          "result is the old value and whose `expected` is a pointer "
-                          "this does not write back yet", where);
+   const bool swap = !strcmp(op, "cmpxchg");      /* S10 port, round 176: done, as written above */
 
    /* The memory order, which this lowering is right for exactly one value of.
     * That argument is Metal's memory_order, and every atomic in the corpus
@@ -1050,7 +1110,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
     * through air_const_uint because a zero arrives as CST_CODE_NULL about as
     * often as as an integer.
     */
-   unsigned iorder = !strcmp(op, "load") ? 2 : 3;
+   unsigned iorder = !strcmp(op, "load") ? 2 : swap ? 4 : 3;
    uint64_t order;
    if (in->num_operands <= iorder ||
        !air_const_uint(in->operands[iorder], &order))
@@ -1073,8 +1133,45 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       return v && air_store_ptr(c, p, v, 0);
    }
 
+   if (swap) {
+      struct air_val *ev = air_get(c, in->operands[2]);
+      nir_def *want = air_get_ssa(c, in->operands[3]);
+      if (!ev || !want)
+         return false;
+      if (ev->kind != AIR_VAL_PTR || (!shared && p.class != AIR_PTR_SSBO) || want->bit_size != 32)
+         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg on something else than a word of a buffer or of "
+                             "the threadgroup", where);
+      const struct air_type t = { .kind = AIR_TYPE_INT, .bits = 32 };
+      nir_def *expected = air_load_ptr(c, ev->ptr, &t, 0);
+      if (!expected)
+         return false;
+      nir_def *old = shared ? nir_shared_atomic_swap(&c->b, 32, off, expected, want,
+                                                     .atomic_op = nir_atomic_op_cmpxchg)
+                            : nir_ssbo_atomic_swap(&c->b, 32, nir_imm_int(&c->b, p.binding), off, expected, want,
+                                                   .atomic_op = nir_atomic_op_cmpxchg);
+      if (!air_store_ptr(c, ev->ptr, old, 0))
+         return false;
+      if (in->base.type && in->base.type->kind != AIR_TYPE_VOID)
+         air_set(c, &in->base, air_val_ssa(c, old));
+      return true;
+   }
+
+   /* S10 port (round 176, after Scion's b9c6a9e99): of floats, which until now were
+    * added as if their bits were a whole number. The G76 has none, so on a buffer
+    * they become a loop of compare-exchange (air_float_atomics); Metal has none on
+    * the threadgroup's memory. */
+   const char *kind = n->part[n->num - 1];
+   const bool flt = kind[0] == 'f' && strcmp(op, "xchg") != 0;
+   if (flt && shared)
+      return air_error(c, "intrinsic: air.atomic.local.%s.%s: of floats, on the threadgroup's memory", op, kind);
+
    nir_atomic_op aop;
-   if (!strcmp(op, "add")) aop = nir_atomic_op_iadd;
+   if (flt && !strcmp(op, "add")) aop = nir_atomic_op_fadd;
+   else if (flt && !strcmp(op, "sub")) aop = nir_atomic_op_fadd;
+   else if (flt && !strcmp(op, "min")) aop = nir_atomic_op_fmin;
+   else if (flt && !strcmp(op, "max")) aop = nir_atomic_op_fmax;
+   else if (flt) return air_error(c, "intrinsic: atomic %s of floats", op);
+   else if (!strcmp(op, "add") || !strcmp(op, "sub")) aop = nir_atomic_op_iadd;
    else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
    else if (!strcmp(op, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
    else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;
@@ -1086,6 +1183,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    nir_def *v = air_get_ssa(c, in->operands[2]);
    if (!v)
       return false;
+   if (!strcmp(op, "sub"))
+      v = flt ? nir_fneg(&c->b, v) : nir_ineg(&c->b, v);
    nir_def *r;
    if (shared) {
       r = nir_shared_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);
@@ -1748,10 +1847,12 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
          return air_copy_handles(c, dst, src, bytes);
       /* in 4-byte pieces, then (S10 port, round 146) 2 and 1 for what is left, as
        * the memset below: Pride's updateParticles copies the 14 bytes of a struct of
-       * floats and a half
+       * floats and a half. Round 176 (after Scion's ee0035d47): and those lie at
+       * 14, 28... so a piece is never wider than what the length is a multiple
+       * of -- a piece of four says that its address is a multiple of four.
        */
+      const unsigned step = bytes % 2 ? 1 : bytes % 4 ? 2 : 4;
       for (uint64_t off = 0; off < bytes;) {
-         const unsigned step = bytes - off >= 4 ? 4 : bytes - off >= 2 ? 2 : 1;
          struct air_ptr s = air_ptr_add(c, src->ptr, nir_imm_int(&c->b, off));
          struct air_ptr d = air_ptr_add(c, dst->ptr, nir_imm_int(&c->b, off));
          const struct air_type t = { .kind = AIR_TYPE_INT, .bits = step * 8 };
