@@ -1,5 +1,8 @@
 # GPU translation layer
 
+**Over.** Metal draws the screen (`metal-on-panfrost.md`), and Mesa's GLES stands behind it. The hooks described here were for iOS 26's cache, off since
+boot 33, and were taken out of `userspace/b2l-gpu.c` in round 177. The rest is kept as history.
+
 Goal: Core Animation's frames drawn by the Mali-G76 instead of the CPU. The
 UI peaks at about 13 frames per second because `CA::OGL::SWContext` rasterises
 1440x2904 frames on the CPU ([build 0113](build-0113.md)); presenting them
