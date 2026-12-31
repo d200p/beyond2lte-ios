@@ -39,6 +39,9 @@ static int right(void) { printf("ok\n"); return 0; }
 #undef __unused          /* a Mac has its own */
 #define __unused __attribute__((unused))
 typedef int errno_t; typedef unsigned long u_long; typedef uint64_t user_addr_t; typedef void *kern_ctl_ref;
+#undef USER_ADDR_NULL     /* a Mac has these, and bzero is a macro there */
+#undef CAST_USER_ADDR_T
+#undef bzero
 #define USER_ADDR_NULL 0
 #define CAST_USER_ADDR_T(x) ((uint64_t)(uintptr_t)(x))
 /* packets */
@@ -89,7 +92,7 @@ static errno_t ctl_register(struct kern_ctl_reg *c, kern_ctl_ref *r) { if (no_co
 static unsigned read_by[8]; static int full; static uint8_t last_out[2048]; static size_t last_out_length;
 static errno_t ctl_enqueuembuf(kern_ctl_ref r, uint32_t unit, mbuf_t m, int flags) { NEED(r == &ctl && held == 0 && flags == CTL_DATA_EOR && m->live); if (full) return ENOBUFS; read_by[unit]++; last_out_length = m->whole; memcpy(last_out, m->data, m->length); mbuf_freem(m); return 0; }
 static int pid = 100; static int proc_selfpid(void) { return pid; }
-static void bzero(void *a, size_t n) { memset(a, 0, n); }
+#define bzero(a, n) memset((a), 0, (n))
 static unsigned events; static uint32_t last_event; static void b2l_net_link_event(ifnet_t i, uint32_t code) { NEED(i && held == 0); events++; last_event = code; }
 static unsigned told[4]; void b2l_user_ethernet_changed(void *client);
 static int said; 
