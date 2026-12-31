@@ -140,6 +140,23 @@ looks for a service of that name, so that answer is written down as well. The ap
 
 What is still not known is whether the receiver finds a position in the open: no log has one yet.
 
+## The first position after a start (round 177)
+
+The Weather widget said "Not available" after a start, for hours. In boots 190 and 191 it asked for the position from the 81st to the 110th second,
+three times, was told that there is none, and asked again two hours later. The first position came at 152 and 127 s.
+
+- locationd keeps no position from one start to the next, and nothing here makes one up. What it keeps is where the networks are: the first position came
+  30 ms after the first scan that heard a neighbour, without a question to Apple. The phone's own network is not one that Apple knows.
+- Its scans hear the neighbours seldom: three channels, one beacon's time on each, with the radio going back to its network in between. Seven scans of
+  that kind in boot 190 up to the 136th second: the own network and no other.
+- So in the first five minutes a scan that only listens, of at most four channels, goes through them three times (`b2l_air_passes`), when no more passes
+  on the link than a scan of nine channels is allowed. `b2l_air_again=0`: once, as before.
+- Before the 90th second there is no scan with a network joined, nor in the first 20 s of a link: that rule is for CarPlay and stands. So the widget's first
+  question still fails, and it is the later two that this is for. If they fail too, it asks when iOS next reloads it.
+
+To look at: `mode 26: scan N with the network joined: done after 1200 ms (..., 9 channels asked ...)` with more than one network in it, and in iOS's log the
+time of the first `@ClxWifi, Fix, 1`.
+
 ## From satellites
 
 ### What the chip can be asked for
@@ -208,6 +225,7 @@ run long enough; the answer is a line in the log.
 | --- | --- |
 | `b2l_product_id` | who is told the product's number: 3 audiomxd and locationd (default), 1 audiomxd, 2 locationd, 0 nobody |
 | `b2l_wifi_air` | 0: a scan with a network joined is answered from the old list, as before |
+| `b2l_air_again` | 0: a scan that only listens goes through its channels once in the first five minutes too |
 | `b2l_gnss_ios` | 0: Apple's gpsd is left as it is, and locationd's setting is taken away |
 | `b2l_gnss` | 0: the satellite receiver is left alone; default 1 since round 151 |
 

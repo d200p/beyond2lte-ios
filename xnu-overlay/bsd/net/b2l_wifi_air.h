@@ -70,6 +70,23 @@ b2l_air_may(const struct b2l_air_rules *r, unsigned now, unsigned joined, unsign
 	return B2L_AIR_GO;
 }
 
+/*
+ * Round 177: how often the channels asked for are listened to in one scan. locationd's first scans, a minute and a half after the
+ * start, are of three channels, for the length of one beacon each, and with one ear to the network joined: in three starts out of
+ * four such a scan heard the phone's own network and nobody else (one to four neighbours in the others), and until a
+ * neighbour is heard there is no position. The Weather widget waits for one from the 81st second to the 110th and then not for hours; the
+ * first came at the 127th and the 152nd. So in the first five minutes a short list that only listens is gone through three times,
+ * 1.2 s in place of 0.4, when the link is quiet enough for a list of that length.
+ */
+#define B2L_AIR_FIRST_MS        300000u
+#define B2L_AIR_PASSES          3u
+static inline unsigned
+b2l_air_passes(const struct b2l_air_rules *r, unsigned now, unsigned joined, unsigned frames, unsigned channels, int listens)
+{
+	return listens && channels != 0 && channels <= B2L_AIR_FEW && now < B2L_AIR_FIRST_MS &&
+	       b2l_air_may(r, now, joined, frames, channels * B2L_AIR_PASSES) == B2L_AIR_GO ? B2L_AIR_PASSES : 1;
+}
+
 static inline void
 b2l_air_began(struct b2l_air_rules *r, unsigned now)
 {

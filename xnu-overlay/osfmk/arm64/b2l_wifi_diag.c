@@ -1961,12 +1961,13 @@ struct wifi_scan {
 /*
  * The scan made while the link is served (wifi_air_step). params to v2: what wifi_sta_radio was given to ask for a
  * scan with, kept for the service loop. running: sent and not over; its results come as events, wifi_join_event
- * passes them on to `s`. off_at: when it was called off, 0 if it was not.
+ * passes them on to `s`. off_at: when it was called off, 0 if it was not. again: b2l_air_passes may be asked.
  */
 static struct {
     uint8_t *params;
     unsigned size, ssid, q, channels, off_at, made;
     int v2, running, off;
+    uint32_t again;
     struct b2l_air_rules rules;
     struct wifi_scan s;
 } wifi_air;
@@ -3312,7 +3313,7 @@ wifi_air_step(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
         if (!b2l_wifi_sta_air_wanted()) return 0;
         const int took = b2l_wifi_sta_air_take(chans, WIFI_PLAN_MOST, &dwell, name, &name_len, &passive);
         if (took < 0) return 0;                 /* (taken back this very moment) */
-        const unsigned n = (unsigned)took;
+        unsigned n = (unsigned)took;
         const int may = wifi_air.params ? b2l_air_may(&wifi_air.rules, wifi_ms(), joined, frames, n) : B2L_AIR_OFF;
         if (may != B2L_AIR_GO) {
             b2l_wifi_sta_air_done(may, 0);
@@ -3324,6 +3325,10 @@ wifi_air_step(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb
         wifi_air.s.logged = 12;                 /* no line per result, nor per network */
         wifi_air.s.compared = 16;
         wifi_air.s.others = 4;
+        /* (a channel named again is listened to again; one with a name to ask for is not of the kind) */
+        const unsigned passes = wifi_air.again && name_len == 0 ? b2l_air_passes(&wifi_air.rules, wifi_ms(), joined, frames, n, passive) : 1;
+        for (unsigned i = n; i < n * passes && i < WIFI_PLAN_MOST; i++) chans[i] = chans[i - n];
+        n *= passes;
         wifi_air.channels = n;
         wifi_air.off = 0;
         wifi_air.made++;
@@ -4786,6 +4791,8 @@ wifi_sta_radio(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     wifi_air.ssid = ssid;
     wifi_air.q = q;
     wifi_air.v2 = v2;
+    wifi_air.again = 1;
+    PE_parse_boot_argn("b2l_air_again", &wifi_air.again, sizeof(wifi_air.again));
     /* Round 135: the record's network is the kernel's own only with b2l_wifi_home=1 (see wifi_home). */
     const uint8_t *const own = wifi_home ? wifi_join : NULL;
     b2l_wifi_sta_start(spa, own ? own + 12 : NULL, own ? own[8] : 0, own ? own + 44 : NULL, own ? own[9] : 0);

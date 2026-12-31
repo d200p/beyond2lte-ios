@@ -48,6 +48,14 @@ int main(void) {
     assert(b2l_air_may(&r, UINT32_MAX - 1000u, 65000, 0, 0) == B2L_AIR_SOON);
     assert(b2l_air_may(&r, 90000, UINT32_MAX - 100000u, 0, 0) == B2L_AIR_GO);
 
+    /* round 177: a short list that only listens, three times in the first five minutes */
+    memset(&r, 0, sizeof(r));
+    assert(b2l_air_passes(&r, 100000, 65000, 0, 3, 1) == 3 && b2l_air_passes(&r, 299999, 65000, 300, 4, 1) == 3);
+    assert(b2l_air_passes(&r, 300000, 65000, 0, 3, 1) == 1);                                                /* later: as asked */
+    assert(b2l_air_passes(&r, 100000, 65000, 0, 3, 0) == 1);                                                /* CarPlay's and Settings' ask aloud */
+    assert(b2l_air_passes(&r, 100000, 65000, 0, 0, 1) == 1 && b2l_air_passes(&r, 100000, 65000, 0, 5, 1) == 1);
+    assert(b2l_air_passes(&r, 100000, 65000, 301, 3, 1) == 1 && b2l_air_may(&r, 100000, 65000, 301, 3) == B2L_AIR_GO);    /* a video: one short hole a channel, not three */
+
     /* the link lost: not these scans' doing when it comes later or before any; twice right after one, and that is all */
     memset(&r, 0, sizeof(r));
     assert(!b2l_air_link_lost(&r, 100000) && !r.losses);
@@ -86,6 +94,13 @@ int main(void) {
 '''
 
 
+BROKEN = [
+    ('now < B2L_AIR_FIRST_MS &&', '1 &&'),
+    ('return listens && channels', 'return channels'),
+    ('frames, channels * B2L_AIR_PASSES)', 'frames, channels)'),
+]
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         source, program = pathlib.Path(tmp) / 'air.c', pathlib.Path(tmp) / 'air'
@@ -93,6 +108,15 @@ def main():
         subprocess.run([*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', '-Wall', '-Wextra', '-Werror',
                         '-I', str(ROOT / 'xnu-overlay/bsd/net'), str(source), '-o', str(program)], check=True)
         subprocess.run([str(program)], check=True)
+        header = (ROOT / 'xnu-overlay/bsd/net/b2l_wifi_air.h').read_text(encoding='utf-8')
+        for i, (what, instead) in enumerate(BROKEN):
+            assert header.count(what) == 1, what
+            folder = pathlib.Path(tmp) / ('b%d' % i)
+            folder.mkdir()
+            (folder / 'b2l_wifi_air.h').write_text(header.replace(what, instead), encoding='utf-8')
+            subprocess.run([*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', '-Wall', '-Wextra', '-Wno-unused-parameter', '-I', str(folder),
+                            str(source), '-o', str(program)], check=True)
+            assert subprocess.run([str(program)], capture_output=True).returncode != 0, 'not noticed: ' + what
 
 
 if __name__ == '__main__':
