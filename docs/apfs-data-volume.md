@@ -335,7 +335,7 @@ Each build writes its libraries into `/usr/local/lib` under names that carry the
 is written, and `b2l-KIND-HASH.dylib`, linked once it is whole. Nobody took those of earlier builds away: 235 names on 31 December, 1,077 MB as
 `ls` counts them, half of that on the flash if the two names are still one file. `xnu-overlay/bsd/kern/b2l_old_copies.h` does, ten minutes
 after the start, one a second, at most 48 a start, the oldest first. Of each kind this build's own stay and the newest others, the last
-build's; an older image still writes what it lacks. Only names of exactly that form are looked at: seven kinds, twelve hexadecimal digits. The marks
+build's; an older image still writes what it lacks. Only names of exactly that form are looked at: eight kinds, twelve hexadecimal digits. The marks
 beside them (`.b2l-lens-0`, `.b2l-gpu-rest` ...) are none, a kind of which this build's own is missing is left alone, and so is a file in use or not root's.
 
     B2L OLD COPIES: 218 names of ours in /usr/local/lib, 190 of builds before the last: 48 gone, 260 MB free again, 0 not (in use), 142 at the next start

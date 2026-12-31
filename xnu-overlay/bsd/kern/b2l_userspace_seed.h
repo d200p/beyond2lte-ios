@@ -147,8 +147,8 @@ const char b2l_kbd_setting[]="";
  *   b2l_gnss_ios=0 leaves it out, and Apple's then runs, without a receiver.
  * - round 153, the installer of .ipa files (userspace/ipa27): installd, and
  *   SpringBoard, whose library of the apps loads it; b2l_ipa=0 leaves it out.
- * - round 177, the reader of NFC tags (userspace/nfc27): nfcd, only with
- *   b2l_nfc=3 or 4 and the chip's device there (bsd/dev/b2l_nfc.c).
+ * - round 177, the reader of NFC tags (userspace/nfc27): nfcd, but with
+ *   b2l_nfc=0 to 2, and only with the chip's device there (bsd/dev/b2l_nfc.c).
  * And the devices those and the audio plug-in talk to (b2l_hakios_dev.h).
  * Like the others, a file whose name carries its hash. */
 static int b2l_bt_tool_ready,b2l_cam_ready,b2l_vtenc_ready,b2l_gnss_ready,b2l_ipa_ready,b2l_nfc_ready;
@@ -410,7 +410,7 @@ static void b2l_payload_give_back(void)
 static void b2l_old_copies_start(void)
 {
     static const char *mine[B2L_OLD_KINDS];     /* in the order of b2l_old_kinds */
-    static const char *const paths[]={B2L_MESA_LIBRARY,B2L_GPU_UI_LIBRARY,B2L_BT_TOOL_LIBRARY,B2L_CAM_LIBRARY,B2L_VTENC_LIBRARY,B2L_IPA_LIBRARY,B2L_GNSS_LIBRARY};
+    static const char *const paths[]={B2L_MESA_LIBRARY,B2L_GPU_UI_LIBRARY,B2L_BT_TOOL_LIBRARY,B2L_CAM_LIBRARY,B2L_VTENC_LIBRARY,B2L_IPA_LIBRARY,B2L_GNSS_LIBRARY,B2L_NFC_LIBRARY};
     _Static_assert(sizeof(paths)/sizeof(paths[0])==B2L_OLD_KINDS,"one for each kind");
     for(unsigned k=0;k<B2L_OLD_KINDS;k++)mine[k]=b2l_old_tag_of(paths[k]);
     b2l_old_start(mine);

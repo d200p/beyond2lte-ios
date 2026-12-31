@@ -3,7 +3,7 @@
  * S10 port, round 177. b2l-nfc-<hash>.dylib: iOS's nfcd reads tags with the phone's own NFC chip. docs/nfc.md.
  *
  * nfcd speaks to the NFC chip of an iPhone through eighty-nine functions of libPN548_API. The kernel gives this library to nfcd
- * alone (bsd/kern/b2l_exec_devices.h, b2l_nfc=3 or 4), and dyld puts the functions below in the place of those: the ones that
+ * alone (bsd/kern/b2l_exec_devices.h, but with b2l_nfc=0 to 2), and dyld puts the functions below in the place of those: the ones that
  * concern reading tags do it (nfcd_driver.c, over nci.c and ndef.c), all the others say no. Everything above - CoreNFC, its
  * sheet, who may read what - is Apple's and stays as it is, for every program asks nfcd and nobody else.
  *

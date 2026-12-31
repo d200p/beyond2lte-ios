@@ -24,7 +24,7 @@
 #define B2L_OLD_A_START         48u
 #define B2L_OLD_AFTER_S         600u
 
-static const char *const b2l_old_kinds[] = { "mesa", "gpu", "bluetool", "cam", "vtenc", "ipa", "gnss" };
+static const char *const b2l_old_kinds[] = { "mesa", "gpu", "bluetool", "cam", "vtenc", "ipa", "gnss", "nfc" };
 #define B2L_OLD_KINDS           (sizeof(b2l_old_kinds) / sizeof(b2l_old_kinds[0]))
 
 struct b2l_old_name {

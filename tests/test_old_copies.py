@@ -20,7 +20,7 @@ for name in ("scripts/build-gpu-library.py", "scripts/build-mesa-payload.py"):
 kinds = re.findall(r'"(\w+)"', HEADER[HEADER.index("b2l_old_kinds[] = {"):HEADER.index("};", HEADER.index("b2l_old_kinds[] = {"))])
 assert set(kinds) == made, (kinds, made)
 macros = re.search(r"paths\[\]=\{(.*?)\}", SEED).group(1).split(",")
-names = {"mesa": "MESA", "gpu": "GPU_UI", "bluetool": "BT_TOOL", "cam": "CAM", "vtenc": "VTENC", "ipa": "IPA", "gnss": "GNSS"}
+names = {"mesa": "MESA", "gpu": "GPU_UI", "bluetool": "BT_TOOL", "cam": "CAM", "vtenc": "VTENC", "ipa": "IPA", "gnss": "GNSS", "nfc": "NFC"}
 assert macros == [f"B2L_{names[k]}_LIBRARY" for k in kinds]
 persona = (KERN / "b2l_persona_seed.c").read_text(encoding="utf-8")
 assert persona.index("    b2l_userspace_before_init();") < persona.index("    b2l_old_copies_start();")

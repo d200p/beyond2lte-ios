@@ -29,7 +29,7 @@
  *   there that this kernel enforces no signature (userspace/ipa27); b2l_ipa=0
  *   publishes none, and installd takes nothing but what Apple signed.
  * - nfcd (round 177): the driver of this phone's NFC chip in the place of Apple's
- *   (userspace/nfc27), with b2l_nfc=3 or 4; without it nfcd says that there is no
+ *   (userspace/nfc27), but with b2l_nfc=0 to 2; without it nfcd says that there is no
  *   radio, as before.
  * Only once the library is published (b2l_userspace_seed.h); a caller's own
  * value of a setting stays; no room leaves the exec as it was.

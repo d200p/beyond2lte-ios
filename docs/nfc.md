@@ -2,16 +2,16 @@
 
 The S10 has a Samsung S3NRN82, at 0x27 on the bus of USI08. Round 151 was the first that spoke to it, and on the phone it answered (starts
 190 and 191): NCI 1.0, maker 0e, three ways of speaking to a tag. Round 177 puts iOS's own reader of tags on top of it. **That part has
-not run on the phone yet, and is off until `b2l_nfc=3`.**
+not run on the phone yet.** Should nfcd fall four times with it, thirty seconds or less from one start to the next, it goes without it until the phone's next start.
 
 ## The switch
 
 | `b2l_nfc=` | What |
 | --- | --- |
 | 0 | the chip and its pins are left alone |
-| 1, or not said | switched off at every start; asked once by each build who it is |
+| 1 | switched off at every start; asked once by each build who it is |
 | 2 | asked at every start |
-| 3 | as 1, and **nfcd reads tags for the apps that ask** (CoreNFC; Shortcuts' own scan) |
+| 3, or not said | as 1, and **nfcd reads tags for the apps that ask** (CoreNFC; Shortcuts' own scan) |
 | 4 | as 3, and iOS looks for tags by itself while the screen is lit, as an iPhone does. It polls the whole time: for a try, not for every day |
 
 An iPhone of this kind (iPhone 16 Pro Max) has no NFC button in Control Center: the background reading of 4 is there in its place.

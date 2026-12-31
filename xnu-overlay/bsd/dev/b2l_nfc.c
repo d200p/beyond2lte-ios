@@ -12,8 +12,9 @@
  * Round 177: /dev/hakios-nfc, the same wires for the one program that reads tags, iOS's nfcd (userspace/nfc27, whose nfc_dev.h says
  * what the device does). The chip is on from the program's POWER until it lets go of it, ends or falls; at any other time it is off.
  *
- * b2l_nfc=0: the chip and its pins are left alone. 1, or nothing said: as above, without the device. b2l_nfc=2: asked at every start.
- * b2l_nfc=3: the device, and nfcd reads tags for the apps that ask. b2l_nfc=4: and in the background, as an iPhone does while it is lit.
+ * b2l_nfc=0: the chip and its pins are left alone. 1: as above, without the device. b2l_nfc=2: asked at every start.
+ * 3, or nothing said: the device, and nfcd reads tags for the apps that ask. b2l_nfc=4: and in the background, as an iPhone does while it
+ * is lit.
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <sys/param.h>
@@ -126,7 +127,7 @@ static int nap_event;
 /* one at a time on these wires: the look, the heart rate sensor's rest and the device */
 static LCK_GRP_DECLARE(nfc_group, "b2l-nfc");
 static LCK_MTX_DECLARE(lock, &nfc_group);
-static uint32_t level = 1;
+static uint32_t level = 3;
 static bool taken, reading, noded;      /* the device is open; the chip is on for it; there is a device */
 static uint32_t address = B2L_NFC_ADDRESS;
 

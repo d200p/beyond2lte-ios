@@ -57,7 +57,7 @@ static uint64_t block_us; static unsigned blocks; static bool killed;
 static void assert_wait_timeout(void *e, int how, unsigned ms, int scale) { (void)e; assert(how == THREAD_ABORTSAFE && scale == NSEC_PER_MSEC && ms > 0); block_us = ms * 1000ull; }
 extern const char *scene;
 #define SCENE(s) (strcmp(scene, s) == 0)
-static int arg_nfc = -1;
+static int arg_nfc = 1;
 static bool PE_parse_boot_argn(const char *n, void *v, unsigned s) { if (strcmp(n, "b2l_idle_chips") == 0) return false; assert(strcmp(n, "b2l_nfc") == 0 && s == 4); if (arg_nfc < 0) return false; *(int *)v = arg_nfc; return true; }
 static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t size) { (void)size; return pa; }
 static char log_[8][256]; static unsigned lines;
@@ -271,7 +271,8 @@ int main(int n, char **v)
 	if (SCENE("done, again")) arg_nfc = 2;
 	if (SCENE("fell twice")) mark_no = true;
 	if (SCENE("left on")) { gpp6[0] = 0x1122; l22 = 0xec; }
-	if (SCENE("reads") || SCENE("reads long")) arg_nfc = 3;
+	if (SCENE("reads long")) arg_nfc = 3;
+	if (SCENE("reads")) arg_nfc = -1;                       /* nothing said is 3 */
 	if (SCENE("reads behind")) arg_nfc = 4;
 	if (SCENE("reads, no pmic")) { arg_nfc = 3; pmic_dead = true; }
 	us = 1000000; on_ = SCENE("left on");
@@ -279,12 +280,12 @@ int main(int n, char **v)
 	const uint8_t l22_first = l22;
 	/* its supply on, as the stock leaves it, but not at another voltage, and not when nobody may touch it */
 	assert(l22 == (SCENE("wrong volts") ? 0x20 : pmic_dead || SCENE("not asked for") ? 0x2c : 0xec));
-	assert((node_ != NULL) == (arg_nfc >= 3 && !pmic_dead) && b2l_nfc_reads() == (node_ != NULL));
+	assert((node_ != NULL) == ((arg_nfc >= 3 || arg_nfc < 0) && !pmic_dead) && b2l_nfc_reads() == (node_ != NULL));
 	if (SCENE("reads, no pmic")) { assert(!on_); goto end; }
 	if (SCENE("not asked for")) { assert(thread_ == NULL && begun_pins == 0 && lines == 0); goto end; }
 	assert(!on_ && gpp6[0] == 0x1122 && gpp6[1] == 1u << 2 && logged("switched off (its pins were gpp6 CON"));      /* held off, whatever comes next */
 	assert(thread_ != NULL);
-	if (node_ != NULL) device((uint32_t)arg_nfc);
+	if (node_ != NULL) device(arg_nfc < 0 ? 3u : (uint32_t)arg_nfc);
 	thread_(NULL, 0);
 	assert(!locked);
 	if (SCENE("reads long")) {
