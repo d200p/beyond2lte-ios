@@ -11,6 +11,9 @@
  * How a picture is given (read in H264SW.videocodec, iOS 27.2.1): its time to VTEncoderSessionEnqueuePresentationTimeStamp,
  * the time to decode it from VTEncoderSessionDequeueDecodeTimeStamp, a sample buffer with the session's own description of
  * the format ('avc1', with "avcC"), the marks of a key or a dependent picture, VTEncoderSessionEmitEncodedFrame.
+ *
+ * Round 177: HEVC ('hvc1', with "hvcC") the same way, for films only: a photograph (HEIC) wants its picture as good as it was
+ * asked and its key pictures only, which iOS's encoder does. For H.264 nothing is asked, said or given otherwise than before.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CMBlockBuffer.h>
@@ -44,6 +47,7 @@ struct b2l_hw {
 	void *from;
 	int device;
 	int width, height;
+	bool hevc;
 	uint32_t room;
 	uint8_t *stream;
 	CMFormatDescriptionRef format;
@@ -182,28 +186,28 @@ colour(int which, CFStringRef key, CFStringRef mark, void *picture, b2l_hw_prope
 /* ---- the session ---- */
 
 static CMFormatDescriptionRef
-format_of(void *session, int width, int height, const uint8_t *header, uint32_t bytes)
+format_of(void *session, int width, int height, const uint8_t *header, uint32_t bytes, bool hevc)
 {
-	uint8_t avcc[B2L_MFC_ENC_HEADER_MAX + 32];
-	const uint32_t n = b2l_avcc(header, bytes, avcc, sizeof(avcc));
+	uint8_t avcc[B2L_MFC_ENC_HEADER_MAX + 40];
+	const uint32_t n = hevc ? b2l_hvcc(header, bytes, avcc, sizeof(avcc)) : b2l_avcc(header, bytes, avcc, sizeof(avcc));
 	CFDataRef data = n != 0 ? CFDataCreate(NULL, avcc, (CFIndex)n) : NULL;
 	CFDictionaryRef atoms = NULL, extensions = NULL;
 	CMFormatDescriptionRef format = NULL;
 
 	if (data != NULL) {
-		const void *key[] = { CFSTR("avcC") }, *value[] = { data };
+		const void *key[] = { hevc ? CFSTR("hvcC") : CFSTR("avcC") }, *value[] = { data };
 
 		atoms = CFDictionaryCreate(NULL, key, value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		CFRelease(data);
 	}
 	if (atoms != NULL) {
-		const void *keys[] = { CFSTR("SampleDescriptionExtensionAtoms"), CFSTR("FormatName") }, *values[] = { atoms, CFSTR("H.264") };
+		const void *keys[] = { CFSTR("SampleDescriptionExtensionAtoms"), CFSTR("FormatName") }, *values[] = { atoms, hevc ? CFSTR("HEVC") : CFSTR("H.264") };
 
 		extensions = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		CFRelease(atoms);
 	}
 	if (extensions != NULL) {
-		if (vt.describe(session, 0x61766331u /* 'avc1' */, width, height, extensions, &format) != 0) {
+		if (vt.describe(session, hevc ? 0x68766331u /* 'hvc1' */ : 0x61766331u /* 'avc1' */, width, height, extensions, &format) != 0) {
 			format = NULL;
 		}
 		CFRelease(extensions);
@@ -211,8 +215,28 @@ format_of(void *session, int width, int height, const uint8_t *header, uint32_t 
 	return format;
 }
 
-struct b2l_hw *
-b2l_hw_open(void *session, int width, int height, void *picture, b2l_hw_property ask, void *from, char *why, size_t room)
+/* What of HEVC the block is not given: `why` says it, or is empty. */
+static void
+hevc_refused(b2l_hw_property ask, void *from, const char *profile, char *why, size_t room)
+{
+	CFTypeRef limits;
+
+	if (!b2l_hw_hevc_main(profile)) {
+		snprintf(why, room, "profile %s is asked for", profile);
+	} else if (asked_number(ask, from, CFSTR("Quality")) > 0 && asked_number(ask, from, CFSTR("AverageBitRate")) <= 0 &&
+	    asked_number(ask, from, CFSTR("ConstantBitRate")) <= 0) {
+		limits = asked(ask, from, CFSTR("DataRateLimits"));
+		if (limits == NULL || CFGetTypeID(limits) != CFArrayGetTypeID() || CFArrayGetCount(limits) == 0) {
+			snprintf(why, room, "a quality is asked for and no rate");
+		}
+		if (limits != NULL) {
+			CFRelease(limits);
+		}
+	}
+}
+
+static struct b2l_hw *
+open_for(bool hevc, void *session, int width, int height, void *picture, b2l_hw_property ask, void *from, char *why, size_t room)
 {
 	struct b2l_mfc_enc_open o = { .abi = B2L_MFC_ENC_ABI, .width = (uint32_t)width, .height = (uint32_t)height };
 	IOSurfaceRef surface = picture != NULL ? CVPixelBufferGetIOSurface(picture) : NULL;
@@ -248,9 +272,14 @@ b2l_hw_open(void *session, int width, int height, void *picture, b2l_hw_property
 	}
 	asked_text(ask, from, CFSTR("ProfileLevel"), name, sizeof(name));
 	asked_text(ask, from, CFSTR("H264EntropyMode"), entropy, sizeof(entropy));
-	o.profile = b2l_hw_profile(name);
+	o.profile = hevc ? B2L_MFC_ENC_HEVC : b2l_hw_profile(name);
 	o.level = b2l_hw_level(name);
-	if (strcmp(entropy, "CAVLC") == 0 && o.profile != 3) {
+	if (hevc) {
+		hevc_refused(ask, from, name, why, room);
+		if (why[0] != 0) {
+			return NULL;
+		}
+	} else if (strcmp(entropy, "CAVLC") == 0 && o.profile != 3) {
 		snprintf(why, room, "CAVLC is asked for in profile %s", name);
 		return NULL;
 	}
@@ -258,7 +287,7 @@ b2l_hw_open(void *session, int width, int height, void *picture, b2l_hw_property
 		snprintf(why, room, "no memory");
 		return NULL;
 	}
-	*hw = (struct b2l_hw){ .session = session, .ask = ask, .from = from, .device = -1, .width = width, .height = height };
+	*hw = (struct b2l_hw){ .session = session, .ask = ask, .from = from, .device = -1, .width = width, .height = height, .hevc = hevc };
 	hw->set = settings_of(ask, from, width, height);
 	o.bitrate = hw->set.rate;
 	o.constant = hw->set.constant;
@@ -288,17 +317,29 @@ b2l_hw_open(void *session, int width, int height, void *picture, b2l_hw_property
 	}
 	hw->room = o.stream_room;
 	hw->stream = malloc(o.stream_room);
-	hw->format = o.header_bytes <= sizeof(o.header) ? format_of(session, width, height, o.header, o.header_bytes) : NULL;
+	hw->format = o.header_bytes <= sizeof(o.header) ? format_of(session, width, height, o.header, o.header_bytes, hevc) : NULL;
 	if (hw->stream == NULL || hw->format == NULL) {
 		snprintf(why, room, "%s", hw->stream == NULL ? "no memory" : "the header has no description");
 		b2l_hw_close(hw);
 		return NULL;
 	}
 	snprintf(why, room, "%s, level %u, %u kbit/s (%s), %u a second, a key picture every %u or %u ms, colours %u %u %u",
-	    o.profile == 2 ? "high" : o.profile == 1 ? "main" : "baseline", o.header_bytes > 7 ? o.header[7] : 0, hw->set.rate / 1000,
+	    hevc ? "HEVC" : o.profile == 2 ? "high" : o.profile == 1 ? "main" : "baseline", o.header_bytes > 7 && !hevc ? o.header[7] : o.level, hw->set.rate / 1000,
 	    hw->set.constant ? "a limit" : "an average", hw->set.fps, hw->set.key_pictures, (uint32_t)(hw->set.key_seconds * 1000), o.primaries, o.transfer,
 	    o.matrix);
 	return hw;
+}
+
+struct b2l_hw *
+b2l_hw_open(void *session, int width, int height, void *picture, b2l_hw_property ask, void *from, char *why, size_t room)
+{
+	return open_for(false, session, width, height, picture, ask, from, why, room);
+}
+
+struct b2l_hw *
+b2l_hw_open_hevc(void *session, int width, int height, void *picture, b2l_hw_property ask, void *from, char *why, size_t room)
+{
+	return open_for(true, session, width, height, picture, ask, from, why, room);
 }
 
 void
@@ -394,7 +435,9 @@ b2l_hw_frame(struct b2l_hw *hw, void *frame, void *picture, CMTime time, CMTime 
 		snprintf(why, room, "a picture was not encoded (%d, the firmware's error %u)", status, f.error_code);
 		return B2L_HW_NOT;
 	}
-	bytes = f.bytes <= hw->room ? b2l_nal_lengths(hw->stream, f.bytes, NULL) : 0;
+	uint32_t (*const lengths)(const uint8_t *, uint32_t, uint8_t *) = hw->hevc ? b2l_hevc_lengths : b2l_nal_lengths;
+
+	bytes = f.bytes <= hw->room ? lengths(hw->stream, f.bytes, NULL) : 0;
 	if (bytes == 0 || (f.key && !f.is_key)) {
 		snprintf(why, room, "%s (%u bytes)", bytes == 0 ? "there is no picture in what came" : "a key picture was asked for and is none", f.bytes);
 		return B2L_HW_NOT;
@@ -407,7 +450,7 @@ b2l_hw_frame(struct b2l_hw *hw, void *frame, void *picture, CMTime time, CMTime 
 		snprintf(why, room, "no memory for a picture");
 		return B2L_HW_NOT;
 	}
-	(void)b2l_nal_lengths(hw->stream, f.bytes, (uint8_t *)to);
+	(void)lengths(hw->stream, f.bytes, (uint8_t *)to);
 
 	/* from here on the session counts the picture: there is no way back to the plain encoder for it */
 	size = bytes;

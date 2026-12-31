@@ -8,6 +8,9 @@ every reason for which the block is not used leaves nothing open and nothing beh
 (lengths, no header in them), its times, its marks, the description of the format; key pictures when the client's interval or
 the client asks; a rate changed on the way; and whatever goes wrong with a picture before the session has counted it hands it
 back, after that it is the session's error.
+
+Round 177: HEVC the same way ("hvcC", units with a header of two bytes, no photograph, no ten bits). And all that an H.264 session
+gives the device and the client, CarPlay's among them, byte by byte as one number, against round 176's file.
 """
 from pathlib import Path
 import subprocess, tempfile
@@ -81,6 +84,10 @@ TEST = r"""
 #define free test_free
 void *test_malloc(size_t); void *test_calloc(size_t, size_t); void test_free(void *);
 #include "b2l-vtenc-hw.c"
+#define SAME_AS_176 0xaf589fae733e50aaull
+/* every byte the file gives to somebody else, in its order */
+static uint64_t seen_all = 14695981039346656037ull;
+static void note(const void *of, size_t n) { const uint8_t *b = of; for (size_t i = 0; i < n; i++) seen_all = (seen_all ^ b[i]) * 1099511628211ull; }
 #undef malloc
 #undef calloc
 #undef free
@@ -140,6 +147,10 @@ int IOSurfaceUnlock(IOSurfaceRef s, uint32_t o, uint32_t *seed) { assert(o == 1 
 
 /* ---- the device ---- */
 static struct { int absent, taken, open_error, frame_error, no_key, garbage, opens, closes, live, frames, keys; struct b2l_mfc_enc_open o; struct b2l_mfc_enc_frame f; } dev;
+static int hevc; static uint32_t vps_at;
+/* VPS, SPS and PPS of a real film's kind: 0 0 3 in the twelve bytes that are copied */
+static const uint8_t hevc_head[] = { 0, 0, 0, 1, 0x40, 1, 0x0c, 1, 0xff, 0xff, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x78, 0x95, 0x98, 9,
+ 0, 0, 0, 1, 0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x78, 0xa0, 3, 0xc0, 0x80, 0x10, 0xe5, 0, 0, 0, 1, 0x44, 1, 0xc1, 0x72, 0xb4, 0x62, 0x40 };
 static const uint8_t head[] = { 0, 0, 0, 1, 0x67, 100, 0, 40, 0xAC, 0, 0, 3, 1, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80 };
 int test_open(const char *path, int mode) {
  assert(mode == (O_RDWR | O_CLOEXEC)); dev.opens++; const int n = path[strlen(path) - 1] - '0'; assert(!strncmp(path, "/dev/b2l-mfc-enc", 16) && (n == 0 || n == 1) && strlen(path) == 17);
@@ -147,11 +158,17 @@ int test_open(const char *path, int mode) {
 int test_close(int fd) { assert(fd >= 100 && dev.live == 1); dev.live--; dev.closes++; return 0; }
 int test_ioctl(int fd, unsigned long cmd, void *arg) {
  assert(fd >= 100 && dev.live == 1);
- if (cmd == (unsigned long)B2L_MFC_ENC_OPEN) { struct b2l_mfc_enc_open *o = arg; dev.o = *o; if (dev.open_error) { errno = dev.open_error; return -1; }
+ { const uint32_t which = (uint32_t)cmd; note(&which, 4); }
+ if (cmd == (unsigned long)B2L_MFC_ENC_OPEN) { struct b2l_mfc_enc_open *o = arg; dev.o = *o; note(o, sizeof(*o)); if (dev.open_error) { errno = dev.open_error; return -1; }
+  if (hevc) { memcpy(o->header, hevc_head, sizeof(hevc_head)); o->header_bytes = dev.garbage == 1 ? 4 : sizeof(hevc_head); if (dev.garbage == 4) o->header[vps_at] = 0x50; o->stream_room = 4096; return 0; }
   memcpy(o->header, head, sizeof(head)); o->header_bytes = dev.garbage == 1 ? 4 : sizeof(head); o->stream_room = 4096; return 0; }
- assert(cmd == (unsigned long)B2L_MFC_ENC_FRAME); struct b2l_mfc_enc_frame *f = arg; dev.f = *f; assert(f->surface == 77 && surface.locks == !lock_fails);
+ assert(cmd == (unsigned long)B2L_MFC_ENC_FRAME); struct b2l_mfc_enc_frame *f = arg; dev.f = *f; { struct b2l_mfc_enc_frame p = *f; p.stream = 0; note(&p, sizeof(p)); } assert(f->surface == 77 && surface.locks == !lock_fails);
  if (dev.frame_error) { f->error_code = 9; errno = dev.frame_error; return -1; }
  uint8_t *to = (uint8_t *)(uintptr_t)f->stream; const int key = f->key && !dev.no_key; uint32_t n = 0;
+ if (hevc) { static const uint8_t mark[] = { 0, 0, 0, 1, 0x46, 1, 0x50 }, words[] = { 0, 0, 1, 0x4e, 1, 5, 1, 7, 0x80 }; memcpy(to, mark, 7); n = 7;
+  if (key) { memcpy(to + n, hevc_head, sizeof(hevc_head)); n += sizeof(hevc_head); } memcpy(to + n, words, 9); n += 9;
+  if (dev.garbage != 2) for (int i = 0; i < 2; i++) { const uint8_t s[] = { 0, 0, 1, key ? 0x26 : 0x02, 1, (uint8_t)(dev.frames + 4), 0, 0, 3, 1, 0x55, 0 }; memcpy(to + n, s, sizeof(s)); n += sizeof(s); }
+  f->bytes = n; f->is_key = (uint32_t)key; dev.frames++; return 0; }
  /* a mark between pictures, the header again before a key one, notes, two slices: as an encoder may write them */
  static const uint8_t aud[] = { 0, 0, 0, 1, 9, 0x10 }, sei[] = { 0, 0, 1, 6, 5, 1, 7, 0x80 }; memcpy(to + n, aud, 6); n += 6;
  if (key) { memcpy(to + n, head, sizeof(head)); n += sizeof(head); } memcpy(to + n, sei, 8); n += 8;
@@ -172,13 +189,20 @@ static int the_session;
 static int the_enqueue(void *s, CMTime t) { assert(s == &the_session); if (enqueue_status) return enqueue_status; queued = t; queue++; return 0; }
 static int the_dequeue(void *s, CMTime *t) { assert(s == &the_session && queue == 1); queue--; if (dequeue_status) return dequeue_status; *t = given_decode ? decode_to_give : queued; return 0; }
 static int the_describe(void *s, uint32_t codec, int32_t w, int32_t h, CFDictionaryRef e, CMFormatDescriptionRef *out) {
+ if (hevc) { static const uint8_t hvcc[] = { 1, 1, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x78, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 3, 0xa0, 0, 1, 0, 24 };
+  const struct object *all = CFDictionaryGetValue(e, test_string("SampleDescriptionExtensionAtoms")), *called = CFDictionaryGetValue(e, test_string("FormatName")), *a = CFDictionaryGetValue(all, test_string("hvcC"));
+  assert(s == &the_session && codec == 0x68766331u && w == 1920 && h == 1080 && !strcmp(called->text, "HEVC") && a->kind == DATA && a->n == 28 + 24 + 5 + 24 + 5 + 7 && !memcmp(a->bytes, hvcc, 28));
+  assert(!memcmp(a->bytes + 28, hevc_head + 4, 24) && !memcmp(a->bytes + 52, (const uint8_t[]){ 0xa1, 0, 1, 0, 24 }, 5) && !memcmp(a->bytes + 57, hevc_head + 32, 24) && !memcmp(a->bytes + 81, (const uint8_t[]){ 0xa2, 0, 1, 0, 7 }, 5) && !memcmp(a->bytes + 86, hevc_head + 60, 7));
+  last_format = new_object(FORMAT); *out = last_format; return 0; }
  assert(s == &the_session && codec == 0x61766331u && w == 1920 && h == 1080); if (describe_status) return describe_status;
  const struct object *atoms = CFDictionaryGetValue(e, test_string("SampleDescriptionExtensionAtoms")), *name = CFDictionaryGetValue(e, test_string("FormatName")), *a = CFDictionaryGetValue(atoms, test_string("avcC"));
  assert(!strcmp(name->text, "H.264") && a->kind == DATA && ((const struct object *)e)->n == 2 && atoms->n == 1);
  static const uint8_t avcc[] = { 1, 100, 0, 40, 0xff, 0xe1, 0, 9, 0x67, 100, 0, 40, 0xAC, 0, 0, 3, 1, 1, 0, 4, 0x68, 0xEE, 0x3C, 0x80, 0xfd, 0xf8, 0xf8, 0 };
+ note(a->bytes, (size_t)a->n);
  assert(a->n == (long)sizeof(avcc) && !memcmp(a->bytes, avcc, sizeof(avcc))); last_format = new_object(FORMAT); *out = last_format; return 0; }
 static int the_emit(void *s, void *frame, int status, uint32_t flags, CMSampleBufferRef b) {
- assert(s == &the_session && frame == (void *)5 && !status && !flags && !surface.locks); if (last_sample) CFRelease(last_sample); last_sample = keep(b); emitted++; return emit_status; }
+ assert(s == &the_session && frame == (void *)5 && !status && !flags && !surface.locks); if (last_sample) CFRelease(last_sample); last_sample = keep(b); emitted++; { const struct object *o = last_sample->value[0], *m = last_sample->value[1]->value[0]; note(o->bytes, (size_t)o->n); note(&last_sample->timing.presentationTimeStamp.value, 8); note(&last_sample->timing.decodeTimeStamp.value, 8);
+  for (long i = 0; i < m->n; i++) { note(m->key[i]->text, strlen(m->key[i]->text)); note(&m->value[i]->number, 8); } } return emit_status; }
 static const char *lacking = ""; static int toolbox_handle;
 void *dlopen(const char *p, int m) { assert(m == (RTLD_NOW | RTLD_GLOBAL) && !strcmp(p, "/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox")); return strcmp(lacking, "all") ? &toolbox_handle : NULL; }
 void *dlsym(void *h, const char *n) { static const struct { const char *name; void *at; } known[] = { { "VTEncoderSessionEnqueuePresentationTimeStamp", the_enqueue }, { "VTEncoderSessionDequeueDecodeTimeStamp", the_dequeue }, { "VTEncoderSessionCreateVideoFormatDescription", the_describe }, { "VTEncoderSessionEmitEncodedFrame", the_emit } };
@@ -192,7 +216,7 @@ static struct object *text(const char *t) { return (struct object *)(uintptr_t)t
 static int ask(void *from, CFStringRef key, void *value) { assert(from == &nasks);
  for (int i = 0; i < nasks; i++) if (!strcmp(asks[i].key, ((const struct object *)key)->text)) { *(const void **)value = asks[i].value ? keep(asks[i].value) : NULL; return 0; } return -12900; }
 static char why[200];
-static struct b2l_hw *opened(void) { return b2l_hw_open(&the_session, 1920, 1080, &pic, ask, &nasks, why, sizeof(why)); }
+static struct b2l_hw *opened(void) { struct b2l_hw *hw = (hevc ? b2l_hw_open_hevc : b2l_hw_open)(&the_session, 1920, 1080, &pic, ask, &nasks, why, sizeof(why)); note(why, strlen(why)); return hw; }
 static CMTime at(int64_t v) { return (CMTime){ v, 600, 1, 0 }; }
 static uint32_t flags;
 static int shown(struct b2l_hw *hw, int64_t t, const void *options, bool again) { flags = 9; return b2l_hw_frame(hw, (void *)5, &pic, at(t), at(20), options, &flags, again, why, sizeof(why)); }
@@ -200,6 +224,27 @@ static void fresh(void) { if (last_sample) CFRelease(last_sample); last_sample =
  refuse_data = refuse_memory = refuse_block = refuse_sample = refuse_marks = enqueue_status = dequeue_status = emit_status = describe_status = given_decode = emitted = queue = 0; assert(!alive && !blocks_live && !surface.locks); }
 static void not_for_it(const char *said, int opens) { assert(!opened() && strstr(why, said) && !dev.live && dev.opens == opens && !alive && !blocks_live); fresh(); }
 static const struct object *mark(const char *name) { return CFDictionaryGetValue(last_sample->value[1]->value[0], test_string(name)); }
+
+/* round 177: a film in HEVC */
+static void the_hevc(void) {
+ struct b2l_hw *hw; hevc = 1; vps_at = 4;
+ tell("AverageBitRate", numb(0, 8000000)); tell("ProfileLevel", text("HEVC_Main_AutoLevel")); tell("ExpectedFrameRate", numb(1, 30)); tell("Quality", numb(2, 0.5)); tell("H264EntropyMode", text("CAVLC")); pic.primaries = pic.transfer = pic.matrix = test_string("ITU_R_709_2");
+ hw = opened(); assert(hw && dev.o.abi == 0x27000101u && dev.o.profile == B2L_MFC_ENC_HEVC && dev.o.level == 0 && dev.o.bitrate == 8000000 && !dev.o.constant && dev.o.fps == 30 && dev.o.primaries == 1 && strstr(why, "HEVC, level 0, 8000 kbit/s"));
+ assert(shown(hw, 1000, NULL, false) == 0 && emitted == 1 && dev.f.key == 1);
+ { static const uint8_t film[] = { 0, 0, 0, 6, 0x4e, 1, 5, 1, 7, 0x80, 0, 0, 0, 8, 0x26, 1, 4, 0, 0, 3, 1, 0x55 }; const struct object *b = last_sample->value[0]; assert(b->n == 10 + 2 * 12 && !memcmp(b->bytes, film, 22) && !memcmp(b->bytes + 22, film + 10, 12)); }
+ assert(!mark("NotSync") && mark("DependsOnOthers") == &no && shown(hw, 1020, NULL, false) == 0 && !dev.f.key && mark("NotSync") == &yes && ((const struct object *)last_sample->value[0])->bytes[14] == 2);
+ dev.garbage = 2; assert(shown(hw, 1040, NULL, false) == B2L_HW_NOT && strstr(why, "no picture in what came")); dev.garbage = 0; b2l_hw_close(hw); fresh();
+ tell("ProfileLevel", text("HEVC_Main_4_1")); hw = opened(); assert(hw && dev.o.level == 41); b2l_hw_close(hw); fresh(); hw = opened(); assert(hw && dev.o.profile == B2L_MFC_ENC_HEVC); b2l_hw_close(hw); fresh();
+ /* what stays with iOS's encoder: ten bits, stills, a quality without a rate; a kernel that has it not; a header that is none */
+ { static const char *const names[] = { "HEVC_Main10_AutoLevel", "HEVC_MainStill_AutoLevel", "HEVC_Main42210_AutoLevel", "HEVC_Main4228_AutoLevel", "HEVC_Monochrome_AutoLevel", "H264_High_AutoLevel" };
+  for (int i = 0; i < 6; i++) { tell("ProfileLevel", text(names[i])); tell("AverageBitRate", numb(0, 8000000)); not_for_it(names[i], 0); } }
+ tell("Quality", numb(0, 0.8)); not_for_it("a quality is asked for", 0); tell("AllowTemporalCompression", &no); not_for_it("every picture is to be a key one", 0);
+ { struct object some = { .count = 1000, .kind = ARRAY, .n = 2 }; some.value[0] = numb(1, 750000); some.value[1] = numb(2, 1); tell("Quality", numb(0, 0.8)); tell("DataRateLimits", &some); hw = opened(); assert(hw && dev.o.constant); b2l_hw_close(hw); fresh(); }
+ dev.open_error = EINVAL; not_for_it("does not take them (22)", 1); dev.open_error = EBUSY; not_for_it("does not take them (16)", 1); dev.garbage = 1; not_for_it("no description", 1);
+ for (vps_at = 4; vps_at <= 60; vps_at += 28) { dev.garbage = 4; not_for_it("no description", 1); }          /* one of the three is not there */
+ { uint8_t small[60], to[8]; const uint8_t slice[] = { 0, 0, 1, 2, 1 }, parameter[] = { 0, 0, 1, 0x40, 1 }; assert(b2l_hvcc(hevc_head, sizeof(hevc_head), small, sizeof(small)) == 0 && b2l_hevc_lengths(slice, 5, to) == 6 && to[4] == 2 && b2l_hevc_lengths(parameter, 5, NULL) == 0); }
+ hevc = 0;
+}
 
 int main(void) {
  struct b2l_hw *hw; struct object limits = { .count = 1000, .kind = ARRAY, .n = 4 };
@@ -261,9 +306,38 @@ int main(void) {
  assert(b2l_hw_colour(0, "P3_D65") == 12 && b2l_hw_colour(1, "ITU_R_2100_HLG") == 18 && b2l_hw_colour(2, "ITU_R_2020") == 9 && b2l_hw_colour(2, "?") == 0);
  { uint32_t p = 0, from = 0; const uint8_t none[] = { 0, 0, 1 }, tail[] = { 0, 0, 1, 0x41 }; uint8_t to[8]; assert(b2l_nal_next(none, 3, &p, &from) == 0 && b2l_nal_lengths(tail, 4, to) == 5 && to[3] == 1 && to[4] == 0x41 && b2l_nal_lengths(none, 0, NULL) == 0);
   uint8_t small[20]; assert(b2l_avcc(head, sizeof(head), small, sizeof(small)) == 0); }
- fresh(); puts("test_vtenc_hw: ok"); return 0;
+ fresh(); if (seen_all != SAME_AS_176) { printf("0x%llx\n", (unsigned long long)seen_all); return 1; }
+ the_hevc(); puts("test_vtenc_hw: ok"); return 0;
 }
 """
+
+# Broken on purpose, one at a time: each must be caught.
+SOURCE, HEADER = "b2l-vtenc-hw.c", "b2l_vtenc_hw.h"
+MUTANTS = [
+    ("the header left in an HEVC picture", HEADER, "if (type >= 32 && type <= 35) {\n\t\t\tcontinue;", "if (type == 35) {\n\t\t\tcontinue;"),
+    ("the 3s left in the profile", HEADER, "if (zeros >= 2 && b == 3) {", "if (zeros > 9 && b == 3) {"),
+    ("no VPS in the description", HEADER, "(0x80 | (32 + i))", "(0x80 | (33 + i))"),
+    ("a still taken", HEADER, 'strncmp(name, "HEVC_Main_", 10) == 0', 'strncmp(name, "HEVC_Main", 9) == 0'),
+    ("HEVC described as H.264", SOURCE, "hevc ? 0x68766331u", "hevc ? 0x61766331u"),
+    ("a quality nobody listens to", SOURCE, 'snprintf(why, room, "a quality is asked for and no rate");', "(void)room;"),
+    ("H.264 asked for in another profile", SOURCE, "hevc ? B2L_MFC_ENC_HEVC : b2l_hw_profile(name)", "hevc ? B2L_MFC_ENC_HEVC : 2 + 0 * b2l_hw_profile(name)"),
+    ("H.264's header left in its pictures", HEADER, "if (type >= 7 && type <= 9) {", "if (type >= 8 && type <= 9) {"),
+]
+
+
+def run(tmp, name, change=None):
+    for file in (SOURCE, HEADER):
+        text = (ROOT / "userspace" / file).read_text(encoding="utf-8")
+        if change is not None and change[1] == file:
+            assert text.count(change[2]) == 1, f"{change[0]}: {text.count(change[2])} places"
+            text = text.replace(change[2], change[3])
+        (tmp / file).write_text(text, encoding="utf-8")
+    (tmp / "t.c").write_text(TEST)
+    exe = tmp / name
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(tmp), "-I", str(tmp / "fake"), "-I", str(ROOT / "userspace"),
+                    "-I", str(ROOT / "xnu-overlay/bsd/dev/mfc"), str(tmp / "t.c"), "-o", str(exe)], check=True)
+    return subprocess.run([str(exe)], check=False, capture_output=True, text=True)
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
@@ -271,8 +345,8 @@ if __name__ == "__main__":
         for name, text in FAKES.items():
             (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
             (tmp / "fake" / name).write_text(text)
-        (tmp / "t.c").write_text(TEST)
-        exe = tmp / "test_vtenc_hw"
-        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(tmp / "fake"), "-I", str(ROOT / "userspace"),
-                        "-I", str(ROOT / "xnu-overlay/bsd/dev/mfc"), str(tmp / "t.c"), "-o", str(exe)], check=True)
-        print(subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip())
+        whole = run(tmp, "test_vtenc_hw")
+        assert whole.returncode == 0, whole.stdout + whole.stderr
+        for i, change in enumerate(MUTANTS):
+            assert run(tmp, f"test_vtenc_hw-m{i}", change).returncode != 0, f"not caught: {change[0]}"
+        print(f"{whole.stdout.strip()}, and {len(MUTANTS)} variants broken on purpose caught")

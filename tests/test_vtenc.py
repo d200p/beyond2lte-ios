@@ -63,17 +63,18 @@ static const char *program = "videocodecd";
 const char *b2l_vtenc_test_progname(void) { return program; }
 static int codec_handle, toolbox_handle;         /* their addresses are the handles */
 /* b2l-vtenc-car.c's side */
-static int cars, films, film_logs, car_status;
+static int cars, films, hevcs, film_logs, car_status, registered;
 static uint32_t car_codec;
 static const char *car_why;
-int b2l_car_register(uint32_t codec, const char **why) { if (codec == 0x61766331u) { films++; *why = NULL; return 0; } cars++; car_codec = codec; *why = car_why; return car_why != NULL ? -1 : car_status; }
+int b2l_car_register(uint32_t codec, const char **why) { if (codec == 0x61766331u) { films++; *why = NULL; return 0; }
+ if (codec == 0x68766331u) { assert(films == 1 && registered == 1 && !cars); hevcs++; *why = NULL; return 0; } cars++; car_codec = codec; *why = car_why; return car_why != NULL ? -1 : car_status; }
 static int codec_loads = 1, toolbox_loads = 1, has_create = 1, has_register = 1, key_holds = 7, has_keys = 7;
-static int opens, lookups, registered, status_to_give, made, released, logs;
+static int opens, lookups, status_to_give, made, released, logs;
 static uint32_t codec_type;
 static const void *info_given, *create_given;
 static const void *dict_keys[3], *dict_values[3];
 static const void *dict_key_calls, *dict_value_calls;
-static char last_log[400];
+static char last_log[400], own_log[400]; static int hevc_logs;
 static const char *key_id = "EncoderID", *key_name = "EncoderName", *key_hardware = "IsHardwareAccelerated", *key_empty;
 static int dictionary;                                         /* its address is the dictionary */
 static void codec_create(void) {}
@@ -117,17 +118,17 @@ void test_log(const char *format, ...) {
  }
  plain[n] = 0;
  vsnprintf(last_log, sizeof(last_log), plain, arguments); va_end(arguments);
- if (strstr(last_log, "registered for 'avc1', status 0 ")) film_logs++; else logs++;
+ if (strstr(last_log, "registered for 'avc1', status 0 ")) film_logs++; else if (strstr(last_log, "video block registered for 'hvc1', status 0 ")) hevc_logs++; else { logs++; strcpy(own_log, last_log); }
 }
 static void fresh(void) {
  program = "videocodecd"; codec_loads = toolbox_loads = has_create = has_register = 1; key_holds = has_keys = 7;
  opens = lookups = registered = status_to_give = made = released = logs = 0; codec_type = 0;
  info_given = create_given = NULL; last_log[0] = 0;
- cars = films = film_logs = car_status = 0; car_codec = 0; car_why = NULL;
+ cars = films = hevcs = film_logs = hevc_logs = car_status = 0; car_codec = 0; car_why = NULL;
 }
 static void refused(const char *why) {
  b2l_vtenc_init();
- assert(!registered && !made && !released && logs == 1);
+ assert(!registered && !made && !released && logs == 1 && !hevcs);
  assert(strstr(last_log, "no software HEVC encoder registered") && strstr(last_log, why));
 }
 int main(void) {
@@ -144,10 +145,12 @@ int main(void) {
  assert(dict_keys[0] == key_id && !strcmp(dict_values[0], "com.apple.videotoolbox.videoencoder.hevc.vcp"));
  assert(dict_keys[1] == key_name && !strcmp(dict_values[1], "HEVC (VCPHEVC, software)"));
  assert(dict_keys[2] == key_hardware && dict_values[2] == kCFBooleanFalse && dict_values[2] != kCFBooleanTrue);
- assert(strstr(last_log, "registered for 'hvc1', status 0 ") && strstr(last_log, "software"));
+ assert(strstr(own_log, "registered for 'hvc1', status 0 ") && strstr(own_log, "software"));
+ /* round 177: and the phone's video block in front of it, only where there is one to stand in front of */
+ assert(hevcs == 1 && hevc_logs == 1);
  /* a registration VideoToolbox refuses is said, with its number, and the dictionary still goes back */
  fresh(); status_to_give = -12910; b2l_vtenc_init();
- assert(registered == 1 && released == 1 && logs == 1 && strstr(last_log, "status -12910 "));
+ assert(registered == 1 && released == 1 && logs == 1 && strstr(last_log, "status -12910 ") && !hevcs);
  /* whatever is missing: nothing registered, and the line says what */
  fresh(); codec_loads = 0; refused("VCPHEVC.videocodec does not load");
  fresh(); has_create = 0; refused("no function that makes an encoder");

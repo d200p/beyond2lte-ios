@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* S10 port, round 151: pictures to the phone's video codec block (b2l-vtenc-hw.c), for the object in front of iOS's plain
- * H.264 encoder (b2l-vtenc-car.c). The parts without CoreFoundation are here, for tests/test_vtenc_hw.py. */
+ * H.264 encoder (b2l-vtenc-car.c), and since round 177 of its HEVC one. The parts without CoreFoundation are here, for
+ * tests/test_vtenc_hw.py and tests/test_vtenc_hevc.py. */
 #ifndef B2L_VTENC_HW_H
 #define B2L_VTENC_HW_H
 #include <CoreFoundation/CoreFoundation.h>
@@ -20,6 +21,9 @@ typedef int (*b2l_hw_property)(void *from, CFStringRef key, void *value);
  * client's settings. NULL: not for the block, `why` says it: the plain encoder takes them.
  */
 struct b2l_hw *b2l_hw_open(void *session, int width, int height, void *picture, b2l_hw_property ask, void *from, char *why, size_t room)
+    __attribute__((visibility("hidden")));
+/* The same for HEVC (Main, eight bits): films. Whatever is a photograph, or asks for more, is iOS's encoder's. */
+struct b2l_hw *b2l_hw_open_hevc(void *session, int width, int height, void *picture, b2l_hw_property ask, void *from, char *why, size_t room)
     __attribute__((visibility("hidden")));
 /*
  * A picture in, its bytes given to the session; `again`: a setting may have changed, they are read again. 0: done. B2L_HW_NOT: not taken, `why` says it: the caller closes this and
@@ -126,6 +130,98 @@ b2l_avcc(const uint8_t *s, uint32_t bytes, uint8_t *to, uint32_t room)
 		to[k++] = 0;
 	}
 	return k;
+}
+
+/* ---- HEVC's ---- */
+
+/* A picture's units as b2l_nal_lengths() has H.264's: without the header's (VPS, SPS, PPS: 32 to 34) and the mark (35). */
+static inline uint32_t
+b2l_hevc_lengths(const uint8_t *s, uint32_t bytes, uint8_t *to)
+{
+	uint32_t at = 0, from = 0, n, all = 0, pictures = 0;
+
+	while ((n = b2l_nal_next(s, bytes, &at, &from)) != 0) {
+		const uint32_t type = s[from] >> 1 & 63;
+
+		if (type >= 32 && type <= 35) {
+			continue;
+		}
+		pictures += type < 32;
+		if (to != NULL) {
+			to[all] = (uint8_t)(n >> 24);
+			to[all + 1] = (uint8_t)(n >> 16);
+			to[all + 2] = (uint8_t)(n >> 8);
+			to[all + 3] = (uint8_t)n;
+			memcpy(to + all + 4, s + from, n);
+		}
+		all += 4 + n;
+	}
+	return pictures != 0 ? all : 0;
+}
+
+/*
+ * The header (one VPS, one SPS, one PPS) as a film's description has it ("hvcC", ISO/IEC 14496-15). The profile, the tier and the
+ * level are twelve bytes of the SPS, less the ones put in so that nothing looks like a start code. Eight bits, 4:2:0: what
+ * the block was asked for. Its bytes, 0: not a header.
+ */
+static inline uint32_t
+b2l_hvcc(const uint8_t *s, uint32_t bytes, uint8_t *to, uint32_t room)
+{
+	uint32_t at = 0, from = 0, n, unit[3] = { 0, 0, 0 }, unit_bytes[3] = { 0, 0, 0 }, k = 0, zeros = 0, have = 0;
+	uint8_t ptl[13];
+
+	while ((n = b2l_nal_next(s, bytes, &at, &from)) != 0) {
+		const uint32_t type = s[from] >> 1 & 63;
+
+		if (type >= 32 && type <= 34) {
+			unit[type - 32] = from;
+			unit_bytes[type - 32] = n;
+		}
+	}
+	for (uint32_t i = 2; i < unit_bytes[1] && have < sizeof(ptl); i++) {    /* the VPS's number and the layers, then the twelve */
+		const uint8_t b = s[unit[1] + i];
+
+		if (zeros >= 2 && b == 3) {
+			zeros = 0;
+			continue;
+		}
+		zeros = b == 0 ? zeros + 1 : 0;
+		ptl[have++] = b;
+	}
+	if (have != sizeof(ptl) || (ptl[0] >> 1 & 7) != 0 || unit_bytes[0] < 3 || unit_bytes[2] < 3 || unit_bytes[0] > 0xffff || unit_bytes[1] > 0xffff ||
+	    unit_bytes[2] > 0xffff || 23 + 15 + unit_bytes[0] + unit_bytes[1] + unit_bytes[2] > room) {
+		return 0;
+	}
+	to[k++] = 1;
+	memcpy(to + k, ptl + 1, 12);    /* profile, what it is compatible with, constraints, level */
+	k += 12;
+	to[k++] = 0xf0;                 /* nothing said of slices, nor of decoding side by side */
+	to[k++] = 0;
+	to[k++] = 0xfc;
+	to[k++] = 0xfd;                 /* 4:2:0, 8 bits, 8 bits */
+	to[k++] = 0xf8;
+	to[k++] = 0xf8;
+	to[k++] = 0;                    /* pictures a second: not said */
+	to[k++] = 0;
+	to[k++] = (uint8_t)(1 << 3 | (ptl[0] & 1) << 2 | 3);    /* one layer, may they nest, lengths of four bytes */
+	to[k++] = 3;
+	for (uint32_t i = 0; i < 3; i++) {
+		to[k++] = (uint8_t)(0x80 | (32 + i));   /* all of them are here */
+		to[k++] = 0;
+		to[k++] = 1;
+		to[k++] = (uint8_t)(unit_bytes[i] >> 8);
+		to[k++] = (uint8_t)unit_bytes[i];
+		memcpy(to + k, s + unit[i], unit_bytes[i]);
+		k += unit_bytes[i];
+	}
+	return k;
+}
+
+/* Is it Main of eight bits that is asked for ("HEVC_Main_AutoLevel", "HEVC_Main_4_1", or nothing)? Not Main10, a still's, 4:2:2. */
+static inline bool
+b2l_hw_hevc_main(const char *name)
+{
+	return name[0] == 0 || strncmp(name, "HEVC_Main_", 10) == 0;
 }
 
 /* ---- the client's settings as the block's ---- */

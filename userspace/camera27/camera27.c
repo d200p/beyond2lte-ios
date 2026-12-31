@@ -501,6 +501,12 @@ scion_camera_init(void)
 
 		say("the encoder with the phone's video block for films ('avc1'): %d (0 is done)%s%s", status, missing != NULL ? ": " : "",
 		    missing != NULL ? missing : "");
+		/* round 177: and in HEVC, which is what the Camera app asks for */
+		missing = NULL;
+		const int hevc = b2l_car_register(B2L_CAR_HVC1, &missing);
+
+		say("the encoder with the phone's video block for films ('hvc1'): %d (0 is done)%s%s", hevc, missing != NULL ? ": " : "",
+		    missing != NULL ? missing : "");
 	}
 	scioncam_metal_client();                /* camera_metal.c: cam_metal=1 only */
 	_dyld_register_func_for_add_image(image_added);

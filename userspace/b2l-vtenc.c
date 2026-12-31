@@ -35,6 +35,7 @@
  *
  * Rounds 146 and 147, airplayd: the encoder of CarPlay's picture, which b2l-vtenc-car.c makes and explains.
  * Round 151: with the phone's video block behind it (b2l-vtenc-hw.c), and the same in videocodecd for 'avc1'.
+ * Round 177: and for 'hvc1', in front of the software encoder registered here.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
@@ -135,4 +136,7 @@ b2l_vtenc_init(void)
 	CFRelease(info);
 	b2l_vtenc_say("b2l-vtenc: in videocodecd: iOS's software HEVC encoder registered for 'hvc1', status %d (0 is"
 	    " done); it is software and says so", status);
+	if (status == 0) {
+		b2l_vtenc_block(B2L_CAR_HVC1, "'hvc1'");
+	}
 }

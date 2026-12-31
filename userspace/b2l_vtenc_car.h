@@ -10,9 +10,12 @@
 #define B2L_CAR_MEDIA   "/System/Library/Frameworks/CoreMedia.framework/CoreMedia"
 #define B2L_CAR_FTVC    0x66747663u  /* 'ftvc', what the virtual display asks for */
 #define B2L_CAR_AVC1    0x61766331u  /* 'avc1', plain H.264 */
+#define B2L_CAR_HVC1    0x68766331u  /* 'hvc1', HEVC (round 177) */
 #define B2L_CAR_ID      "com.b2l.videotoolbox.videoencoder.h264.carplay"
 #define B2L_FILM_ID     "com.b2l.videotoolbox.videoencoder.h264"
 #define B2L_CAR_NAME    "H.264 (the phone's video block, or iOS's software encoder)"
+#define B2L_HEVC_ID     "com.b2l.videotoolbox.videoencoder.hevc"
+#define B2L_HEVC_NAME   "HEVC (the phone's video block, or iOS's software encoder)"
 /* VideoToolbox takes the highest rating first; the one of VideoProcessing's 'ftvc' is 1000, the plain 'avc1' has none. */
 #define B2L_CAR_RATING  2000
 #define B2L_CAR_NONE    (-12908)     /* VideoToolbox's "no such encoder" */

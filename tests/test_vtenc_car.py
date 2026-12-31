@@ -15,6 +15,9 @@ picture while two are inside), and one it refuses is not; whatever is missing, n
 Round 151: the pictures go to the phone's video block (tests/test_vtenc_hw.py; here one that says yes or no) as long as it
 takes them, and the plain encoder sees none of them; the one it refuses goes to the plain encoder, and every one after it. A
 film's encoder is made in front of the plain one registered for the same codec, and is not found again from inside.
+
+Round 177: HEVC the same way, in front of iOS's software encoder, with a table of its own. Everything the file does for CarPlay's
+encoder and for an H.264 film (what it registers, asks, makes, passes on, says, in its order) is one number, round 176's.
 """
 from pathlib import Path
 import subprocess, sys, tempfile
@@ -45,6 +48,11 @@ void CFRelease(CFTypeRef);
 #include <stdint.h>
 typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } CMTime;
 """,
+    "sys/sysctl.h": r"""
+#pragma once
+#include <stddef.h>
+int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+""",
     "dlfcn.h": r"""
 #pragma once
 #define RTLD_NOW 2
@@ -56,7 +64,13 @@ void *dlsym(void *, const char *);
 TEST = r"""
 #include <assert.h>
 #include <stdlib.h>
+#define SAME_AS_176 0x411c1f18b83845dcull
 #include "b2l-vtenc-car.c"
+
+/* Everything the file does that somebody else sees, in its order, as one number: round 177 compares it with round 176's. */
+static uint64_t seen_all = 14695981039346656037ull;
+static void note(const char *what, long long a, long long b) {
+ char t[400]; const int n = snprintf(t, sizeof(t), "%s %lld %lld;", what, a, b); assert(n > 0 && n < (int)sizeof(t)); for (int i = 0; i < n; i++) seen_all = (seen_all ^ (uint8_t)t[i]) * 1099511628211ull; }
 
 /* ---- CoreFoundation, as much as is needed ---- */
 const CFDictionaryKeyCallBacks kCFTypeDictionaryKeyCallBacks = { 0 };
@@ -66,6 +80,7 @@ struct object { int count, kind, number; const char *text; CFIndex n; const stru
 enum { STRING = 1, NUMBER, ARRAY, DICTIONARY, ENCODER };
 static int alive, refuse_at, creations;                        /* objects made and not let go; the creation that fails */
 static struct object *new_object(int kind) {
+ note("object", kind, 0);
  if (++creations == refuse_at) return NULL;
  struct object *o = calloc(1, sizeof(*o)); assert(o); o->count = 1; o->kind = kind; alive++; return o;
 }
@@ -108,11 +123,13 @@ static const struct object *get(const struct object *d, const char *key) {
 
 /* ---- CoreMedia's objects ---- */
 struct encoder { struct object head; const struct b2l_car_vtable *table; int invalid; void *own[12]; };
+static const void *plain_table;
 static int encoders, create_status, no_table; static const char allocator_object;
 static uintptr_t the_class(void) { return 77; }
 static int the_create(const void *a, const void *table, uintptr_t class, void **out) {
  assert(a == &allocator_object && class == 77); if (create_status) return create_status;
  struct encoder *e = calloc(1, sizeof(*e)); assert(e); *e = (struct encoder){ .head = { .count = 1, .kind = ENCODER }, .table = table };
+ if (table != plain_table) { note("create", (long long)e->table->base->version, 0); for (int i = 0; i < 20; i++) note("slot", i, e->table->encoder->slot[i] != NULL); }
  assert(e->table->base->version == 1 && e->table->base->storage <= sizeof(e->own)); encoders++; *out = e; return 0;
 }
 static void *the_storage(void *e) { return ((struct encoder *)e)->own; }
@@ -125,9 +142,10 @@ static void encoder_gone(const void *o) {
 static struct session { const struct object *list; int seed; } session;
 static int plain_finalized, plain_invalidated, plain_status, seen, answer = 40, frame_status, end_status, inside, ends, select_status, gives_nothing, attributes_status;
 static void *plain;
-static void check_plain(void *e) { assert(e == plain); }
+#define check_plain(e) (assert((e) == plain), note(__func__, 0, 0))
 static int the_attributes(void *s, const void *list) {
- assert(s == &session); if (attributes_status) return attributes_status;
+ assert(s == &session); { const struct object *d = list; note("attributes", d->n, 0); for (CFIndex i = 0; i < d->n; i++) { note(d->key[i]->text, d->value[i]->number, d->value[i]->n); for (CFIndex k = 0; k < d->value[i]->n; k++) note("of", k, d->value[i]->value[k]->number); } }
+ if (attributes_status) return attributes_status;
  CFRetain(list); if (session.list) CFRelease(session.list); session.list = list; session.seed++; return 0;
 }
 static int plain_start(void *e, void *s, struct dimensions size, const void *options) {
@@ -177,17 +195,17 @@ static const struct b2l_car_vtable plain_vtable = { NULL, &plain_base, &plain_cl
 struct b2l_hw { int open; };
 static struct b2l_hw block; static int block_takes, block_opens, block_pictures, block_agains, block_status;
 struct b2l_hw *b2l_hw_open(void *s, int w, int h, void *picture, b2l_hw_property ask, void *from, char *why, size_t room) {
- int value = 0; assert(s == &session && w && h && picture == (void *)6 && !block.open); block_opens++;
+ int value = 0; note("block", w, h); assert(s == &session && w && h && picture == (void *)6 && !block.open); block_opens++;
  if (plain_base.copy_property) assert(ask(from, (void *)1, &value) == -12782 && value == 99); else assert(ask(from, (void *)1, &value) != 0);
  snprintf(why, room, block_takes ? "yes" : "no"); if (!block_takes) return NULL;
  block.open = 1; return &block;
 }
 int b2l_hw_frame(struct b2l_hw *hw, void *f, void *picture, CMTime t, CMTime d, const void *o, uint32_t *flags, bool again, char *why, size_t room) {
  assert(hw == &block && block.open && f == (void *)5 && picture == (void *)6 && t.value == 7 && d.value == 8 && (!o || o == (void *)10));
- block_agains += again; if (block_status == B2L_HW_NOT) { snprintf(why, room, "enough"); return B2L_HW_NOT; }
+ note("picture", again, flags != NULL); block_agains += again; if (block_status == B2L_HW_NOT) { snprintf(why, room, "enough"); return B2L_HW_NOT; }
  block_pictures++; *flags = 22; return block_status;
 }
-void b2l_hw_close(struct b2l_hw *hw) { assert(hw == &block && block.open); block.open = 0; }
+void b2l_hw_close(struct b2l_hw *hw) { note("over", 0, 0); assert(hw == &block && block.open); block.open = 0; }
 
 /* ---- VideoToolbox ---- */
 static int registered, register_status, average, set_status;
@@ -195,11 +213,13 @@ static uint32_t registered_for; static int rating; static char registered_id[80]
 static int (*maker)(uint32_t, const void *, void **);
 static int the_register(uint32_t codec, const void *info, void *create) {
  const struct object *d = info; registered++; registered_for = codec; rating = get(d, "VTRating")->number;
+ note("register", codec, rating); note(get(d, "CMClassImplementationID")->text, 0, 0); note(get(d, "VTEncoderName")->text, 0, 0);
  snprintf(registered_id, sizeof(registered_id), "%s", get(d, "CMClassImplementationID")->text); assert(get(d, "VTEncoderName"));
  maker = (int (*)(uint32_t, const void *, void **))(uintptr_t)create; return register_status;
 }
+static uint32_t behind_codec = 0x61766331u;
 static int the_select(uint32_t codec, const void *a, const void *spec, void **out) {
- assert(codec == 0x61766331u && !spec); if (select_status) return select_status;
+ note("select", codec, 0); assert(codec == behind_codec && !spec); if (select_status) return select_status;
  /* the best first, and the next when it says no */
  if (registered_for == codec && maker) { void *again = NULL; int status = maker(codec, a, &again); assert(status == -12908 && !again); }
  if (gives_nothing) { *out = NULL; return 0; }
@@ -207,7 +227,7 @@ static int the_select(uint32_t codec, const void *a, const void *spec, void **ou
 }
 static void *the_base(void *e) { check_plain(e); return e; }
 static int the_set(void *e, const void *key, int32_t value) {
- check_plain(e); assert(!strcmp(((const struct object *)key)->text, "AverageBitRate")); average = value; return set_status;
+ check_plain(e); note("rate", value, 0); assert(!strcmp(((const struct object *)key)->text, "AverageBitRate")); average = value; return set_status;
 }
 /* a picture of the session's pool can be shared when either list asks for it */
 static int pool_shares(const struct object *client) { return get(client, "IOSurfaceProperties") != NULL || get(session.list, "IOSurfaceProperties") != NULL; }
@@ -229,7 +249,10 @@ void *dlsym(void *handle, const char *name) {
   assert(handle == (known[i].media ? &cm_handle : &vt_handle)); return strcmp(name, lacking) ? known[i].address : NULL; }
  assert(!"an unexpected name"); return NULL;
 }
-void b2l_car_say(const char *line) { lines++; snprintf(last, sizeof(last), "%s", line); }
+static const char *args_now = ""; static int args_asked;
+int sysctlbyname(const char *name, void *to, size_t *size, void *n, size_t m) { assert(!strcmp(name, "kern.bootargs") && !n && !m); args_asked++;
+ if (!args_now) return -1; assert(*size > strlen(args_now)); *size = strlen(args_now) + 1; memcpy(to, args_now, *size); return 0; }
+void b2l_car_say(const char *line) { note(line, 0, 0); lines++; snprintf(last, sizeof(last), "%s", line); }
 
 static void fresh(void) {
  if (session.list) CFRelease(session.list);
@@ -279,8 +302,34 @@ static void the_block(uint32_t codec) {
 static void lacks(const char *what, const char *said) {
  const char *why = NULL; fresh(); lacking = what; assert(b2l_car_register(B2L_CAR_FTVC, &why) != 0 && !registered && why && strstr(why, said)); assert(!alive);
 }
+/* ---- round 177: HEVC, in front of the software encoder registered for it ---- */
+int b2l_hw_calls_hevc;
+struct b2l_hw *b2l_hw_open_hevc(void *s, int w, int h, void *picture, b2l_hw_property ask, void *from, char *why, size_t room) {
+ b2l_hw_calls_hevc++; return b2l_hw_open(s, w, h, picture, ask, from, why, room); }
+static void the_hevc(void) {
+ const char *why = "?"; uint32_t flags = 0;
+ /* a car's encoder and a film's in one table's neighbourhood: what this one has is its own */
+ void *car_object = made(); const struct b2l_car_vtable *cars = TABLE(car_object); const struct b2l_car_class before = *cars->encoder; CFRelease(car_object); fresh();
+ behind_codec = B2L_CAR_HVC1; plain_class.version = 3; for (int i = 16; i < 20; i++) plain_class.slot[i] = (void *)plain_other; plain_class.slot[4] = NULL; options_given = (void *)10;
+ b2l_hw_calls_hevc = 0; void *e = made_for(B2L_CAR_HVC1); block_takes = 1;
+ assert(!strcmp(registered_id, "com.b2l.videotoolbox.videoencoder.hevc") && !average && strstr(last, "a film (HEVC) has iOS's software HEVC encoder behind it: made 0"));
+ assert(TABLE(e) != cars && !memcmp(cars->encoder, &before, sizeof(before)) && TABLE(e)->encoder->version == 3);
+ for (int i = 0; i < 20; i++) assert((TABLE(e)->encoder->slot[i] != NULL) == (plain_class.slot[i] != NULL));
+ assert(START(e, 1920, 1080) == 0 && session.seed == 1 && b2l_car_state.shared == -1);              /* its own list of pictures stays the last */
+ assert(FRAME(e) == 0 && flags == 22 && b2l_hw_calls_hevc == 1 && block_pictures == 1 && strstr(last, "a film (HEVC), 1920 x 1080, goes to the phone's video block: yes"));
+ /* a photograph's tiles go by, whether the block has the session or not */
+ for (int i = 16; i < 20; i++) { seen &= ~4; assert((int)((any_fn)TABLE(e)->encoder->slot[i])(e, 1, 2, 3, 4, 5, 6, (uintptr_t)&session) == -12900 && (seen & 4)); }
+ block_status = B2L_HW_NOT; assert(FRAME(e) == 0 && flags == 11 && !block.open && inside == 1 && !ends); block_status = 0;       /* handed on, and left to look ahead */
+ { CFStringRef text = ((CFStringRef (*)(void *))TABLE(e)->base->copy_description)(e); assert(strstr(((const struct object *)text)->text, "HEVC")); CFRelease(text); }
+ inside = 0; CFRelease(e); fresh();
+ /* asked for on the way: no, or the one behind could not be found; and no switch, or one that is another's */
+ for (int k = 0; k < 4; k++) { static const char *const with[] = { "b2l_mfc_enc_hevc=1 debug=0x8", "b2l_mfc_enc=0", NULL, "" }; args_now = with[k]; e = made_for(B2L_CAR_HVC1); CFRelease(e); fresh(); }
+ args_now = "debug=0x8 b2l_mfc_enc_hevc=0 -v"; assert(b2l_car_register(B2L_CAR_HVC1, &why) == -1 && !strcmp(why, "b2l_mfc_enc_hevc=0") && !registered);
+ behind_codec = B2L_CAR_AVC1; e = made(); CFRelease(e); args_now = ""; fresh();
+ plain_class.version = 2; for (int i = 16; i < 20; i++) plain_class.slot[i] = NULL;
+}
 int main(void) {
- const char *why = "?";
+ const char *why = "?"; plain_table = &plain_vtable;
  /* the client's list, as MediaToolbox's: a format and nothing else */
  int format = 0x34323066; struct object number = { 1000, NUMBER, format, NULL, 0, { 0 }, { 0 } };
  struct object client = { 1000, DICTIONARY, 0, NULL, 1, { CFSTR("PixelFormatType") }, { &number } };
@@ -356,24 +405,46 @@ int main(void) {
  lacks("VTVideoEncoderGetClassID", "an encoder is made with"); lacks("CMDerivedObjectCreate", "an object is made with");
  lacks("CMBaseObjectGetDerivedStorage", "an object is made with"); lacks("CMBaseObjectGetVTable", "an object is made with");
  fresh(); rating_text = nothing; assert(b2l_car_register(B2L_CAR_FTVC, &why) != 0 && strstr(why, "rating"));
- fresh(); puts("test_vtenc_car: ok"); return 0;
+ /* round 177: all that was up to here, CarPlay's encoder and the one of H.264 films, is what round 176's file did, call by call */
+ fresh(); if (seen_all != SAME_AS_176) { printf("0x%llx\n", (unsigned long long)seen_all); return 1; }
+ assert(!args_asked);
+ the_hevc(); puts("test_vtenc_car: ok"); return 0;
 }
 """
 
 
-def build(tmp, source=None):
+def build(tmp, source=None, name="test_vtenc_car"):
     for name, text in FAKES.items():
         (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp / "fake" / name).write_text(text)
     if source is not None:
-        (tmp / "b2l-vtenc-car.c").write_text(source)
+        (tmp / "b2l-vtenc-car.c").write_text(source, encoding="utf-8")
     (tmp / "t.c").write_text(TEST)
-    exe = tmp / "test_vtenc_car"
+    exe = tmp / name
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(tmp), "-I", str(tmp / "fake"),
                     "-I", str(ROOT / "userspace"), str(tmp / "t.c"), "-o", str(exe)], check=True)
     return exe
 
 
+# Broken on purpose, one at a time: each must be caught.
+MUTANTS = [
+    ("the films' functions in the car's table", "&vtable[hevc], car", "&vtable[0], car"),
+    ("the H.264 encoder behind HEVC", "car.select(hevc ? B2L_CAR_HVC1 : B2L_CAR_AVC1,", "car.select(B2L_CAR_AVC1,"),
+    ("HEVC's own list of pictures lost", "if (status == 0 && !f->hevc) {", "if (status == 0) {"),
+    ("HEVC pictures to the block as H.264", "(f->hevc ? b2l_hw_open_hevc : b2l_hw_open)(", "b2l_hw_open("),
+    ("the switch not looked at", "if (codec == B2L_CAR_HVC1 && hevc_off()) {", "if (0 && hevc_off()) {"),
+    ("the switch asked for the car too", "if (codec == B2L_CAR_HVC1 && hevc_off()) {", "if (hevc_off() && codec == B2L_CAR_HVC1) {"),
+    ("no average rate for the car", "if (behind.carplay && car.base_object", "if (hevc && car.base_object"),
+    ("one answer a picture lost", "if (status == 0 && f->carplay) {", "if (status == 0 && f->hevc) {"),
+]
+
 if __name__ == "__main__":
+    text = (ROOT / "userspace/b2l-vtenc-car.c").read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
-        print(subprocess.run([str(build(Path(tmp)))], check=True, capture_output=True, text=True).stdout.strip())
+        whole = subprocess.run([str(build(Path(tmp)))], check=True, capture_output=True, text=True).stdout.strip()
+    for i, (what, old, new) in enumerate(MUTANTS):
+        assert text.count(old) == 1, f"{what}: {text.count(old)} places"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = build(Path(tmp), text.replace(old, new), f"test_vtenc_car-m{i}")
+            assert subprocess.run([str(exe)], check=False, capture_output=True).returncode != 0, f"not caught: {what}"
+    print(f"{whole}, and {len(MUTANTS)} variants broken on purpose caught")
