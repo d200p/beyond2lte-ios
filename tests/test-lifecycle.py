@@ -44,9 +44,8 @@ typedef struct mount*mount_t;
 static void label_destroy(struct label*);
 static int b2l_amfi_slot=0;
 static bool b2l_amfi_registered,enabled=true,enforced=false;
-static unsigned ent_live,register_calls,earlylogs,tcc_logs;
-static int diag_requested;static const char*fixture_id="example.fixture";
-static int PE_parse_boot_argn(const char*n,void*p,int len){assert(!strcmp(n,"b2l_diag")&&len==sizeof(int));memcpy(p,&diag_requested,len);return 1;}
+static unsigned ent_live,register_calls,earlylogs;
+static const char*fixture_id="example.fixture";
 struct ent {unsigned refs;bool platform;uint8_t fence;};
 static void*ent_new(bool platform){struct ent*e=calloc(1,sizeof(*e));assert(e);e->refs=1;e->platform=platform;++ent_live;return e;}
 static bool no_memory;static void*b2l_ent_create(const void*x,size_t n,bool platform){assert(!x&&!n);return no_memory?NULL:ent_new(platform);}
@@ -87,7 +86,7 @@ typedef struct{int identifier;}amfi_t;
 static const amfi_t b2l_amfi={1},other_amfi={2};
 static const amfi_t*amfi;
 static void amfi_interface_register(const amfi_t*t){assert(!amfi);amfi=t;++register_calls;}
-static void b2l_early_trace(const char*s,...){assert(s);++earlylogs;if(strstr(s,"B2L TCCMETA:"))++tcc_logs;}
+static void b2l_early_trace(const char*s,...){assert(s);++earlylogs;}
 static bool b2l_ent_string(const void*e,const char*n,const char*v){assert(e&&!strcmp(n,"com.apple.private.tcc.allow")&&!strcmp(v,"kTCCServicePhotos"));return true;}
 static bool b2l_ent_bool(const void*e,const char*n){(void)e;(void)n;return false;}
 static int b2l_ent_copy_cdhash(const void*e,uint8_t h[20],uint8_t*t){(void)e;(void)h;(void)t;return ENOENT;}
@@ -133,15 +132,6 @@ int main(void){
  c=cred_new(NULL);label_associate(p.cred,c);m.flags=0;next_ent=NULL;flags=CS_PLATFORM_BINARY;assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint));assert(!flags&&!c->label.value);cred_drop(c);m.flags=MNT_ROOTFS;
  /* A fresh rootfs exec can classify again after CLEARPLATFORM. */
  c=cred_new(NULL);next_ent=ent_new(true);flags=0;assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint));cred_drop(p.cred);p.cred=c;p.flags=flags;assert(b2l_amfi_is_platform(&p));
- /* TCC metadata observation is gated and does not change exec flags/labels. */
- fixture_id="com.apple.assetsd";c=cred_new(NULL);next_ent=ent_new(true);flags=0;
- assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&!tcc_logs);cred_drop(c);
- diag_requested=1;c=cred_new(NULL);next_ent=ent_new(true);flags=0;
- assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&tcc_logs==1&&flags==CS_PLATFORM_BINARY&&disjoint==1);cred_drop(c);
- fixture_id="com.apple.tccd";c=cred_new(NULL);next_ent=ent_new(true);
- assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&tcc_logs==2);cred_drop(c);
- fixture_id="com.apple.tccd.other";c=cred_new(NULL);next_ent=ent_new(true);
- assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&tcc_logs==2);cred_drop(c);
  /* Round 154: who is inside the fence. What the owner installed, with its entitlements; what an app wrote itself, though it has none;
   * a child of either. WebKit's pages are watched, whoever says so among the owner's apps is inside all the same. */
  {static const struct{const char*path,*id;bool ent;unsigned fence;}who[]={

@@ -657,10 +657,6 @@ void B2LCPU::initCPU(bool boot)
     startupContext("initCPU-return", id, false);
     b2l_early_trace("B2L CPU: cpu=%u entered initCPU, MPIDR=0x%llx\n", id,
         __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL);
-    if(id==0||id==4||id==6)      /* round 171: one of each kind; MMFR0 7:4 = 2 is sixteen bits of address-space number (docs/two-kernels.md) */
-        b2l_early_trace("B2L CPU: cpu=%u features: MMFR0 0x%llx, MMFR1 0x%llx, ISAR0 0x%llx, ISAR1 0x%llx, PFR0 0x%llx\n", id, __builtin_arm_rsr64("ID_AA64MMFR0_EL1"),
-            __builtin_arm_rsr64("ID_AA64MMFR1_EL1"), __builtin_arm_rsr64("ID_AA64ISAR0_EL1"), __builtin_arm_rsr64("ID_AA64ISAR1_EL1"),
-            __builtin_arm_rsr64("ID_AA64PFR0_EL1"));
 }
 
 kern_return_t B2LCPU::startCPU(vm_offset_t start, vm_offset_t arg)

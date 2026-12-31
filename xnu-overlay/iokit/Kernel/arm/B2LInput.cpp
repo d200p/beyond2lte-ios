@@ -542,10 +542,9 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
             if(count){
                 ++s->bulkCount;
                 ok=s->command(0x61,&events[1][0],count*B2L_SEC_TS_EVENT_SIZE);
-                struct b2l_touch_kinds burst={};
                 if(ok)for(unsigned i=1;i<=count;++i){
                     ++s->eventCount;
-                    b2l_touch_kinds_add(&s->kinds,events[i]);b2l_touch_kinds_add(&burst,events[i]);
+                    b2l_touch_kinds_add(&s->kinds,events[i]);
                     (void)s->chipSays(events[i]);
                     if(B2LSecTsParseTouch(events[i],&s->touches,&finger)==B2LSecTsUpdated){
                         const B2L_SEC_TS_POINTER &p=s->touches.Finger[finger];
@@ -554,11 +553,6 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
                         b2l_touch_pace_report(&s->pace,finger,p.Active,p.X,p.Y,begin,b2l_hid_touch);
                     }
                 }
-                /* Boot 143: 27 events behind one, at every touch, and nobody knows what they are. */
-                if(ok&&count>=8&&s->kinds.bursts++<16)
-                    b2l_diag_record("B2L TOUCH BURST: %u behind a %s: %u presses %u moves %u releases %u without an action %u status %u gesture %u other %u empty; the first that is no touch %02x\n",
-                        count,b2l_touch_kind_name(events[0]),burst.n[B2L_TOUCH_KIND_PRESS],burst.n[B2L_TOUCH_KIND_MOVE],burst.n[B2L_TOUCH_KIND_RELEASE],
-                        burst.n[B2L_TOUCH_KIND_NONE],burst.n[B2L_TOUCH_KIND_STATUS],burst.n[B2L_TOUCH_KIND_GESTURE],burst.n[B2L_TOUCH_KIND_OTHER],burst.n[B2L_TOUCH_KIND_EMPTY],burst.odd);
             }
         }
         if(!ok)++s->transferFailures;

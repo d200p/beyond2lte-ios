@@ -7,6 +7,19 @@ a time its clocks never lost. And the first processor may come back from a wait 
 Memory. ml_static_mfree() refuses what lies below the physical aperture, and on this board the whole kernel does: the start's data (0.9 MB),
 the symbols (4.4 MB) and the libraries the kernel writes to the disk (5.5 MB, bsd/kern/b2l_userspace_seed.h) stayed. b2l_static_free=0: as before.
 
+Files. apfs_write.c and apfs_store.c, which wrote a file in place before the driver could write (round 150), are gone: nobody called them.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -248,8 +248,6 @@
+ bsd/miscfs/apfs/apfs_deflate.c optional b2l
+ bsd/miscfs/apfs/apfs_zbitmap.c optional b2l
+ bsd/miscfs/apfs/apfs_lib.c optional b2l
+-bsd/miscfs/apfs/apfs_write.c optional b2l
+-bsd/miscfs/apfs/apfs_store.c optional b2l
+ bsd/miscfs/apfs/apfs_vfsops.c optional b2l
+ bsd/miscfs/apfs/apfs_vnops.c optional b2l
+ bsd/miscfs/apfs/apfs_node.c optional b2l
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
 @@ -565,6 +565,12 @@

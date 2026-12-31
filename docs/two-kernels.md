@@ -98,7 +98,7 @@ work: MobileGestalt looks for a node or a property of that name in the device tr
 
 - **Sixteen bits of address-space number.** Samsung uses them; with eight, more than 255 processes share numbers and lose translations
   when two of a pair follow each other. Apple's files do not compile with them outside SPTM, so that path has run on no machine.
-  The start says now what each kind of core can do (`B2L CPU: cpu=0 features`).
+  The three kinds of core can do sixteen (`ID_AA64MMFR0_EL1` 7:4 = 2 in all, read on the phone in round 171).
 - **Cache-coherent disk and radio.** Samsung lets both see the processors' caches. Every transfer here cleans them by hand. A round of
   its own, one device at a time.
 - **Link-time optimisation.** Apple uses it. 66000 calls go to functions of eight instructions or fewer. Alone in a build.

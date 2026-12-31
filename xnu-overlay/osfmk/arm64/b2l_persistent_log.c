@@ -746,7 +746,6 @@ static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
                 b2l_early_trace("B2L EMU PERF: samples=%llu wrapper_ns=%llu vm_ns=%llu hash_ns=%llu paired=%llu pair_fallback=%llu elided=%llu lookups=%llu\n",
                     perf[0],perf[1],perf[2],perf[3],perf[4],perf[5],elided[0],elided[1]);
             }
-            b2l_diag_progress();
             uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
             b2l_early_trace("B2L LIVE: sec=%llu flush_errors=%llu last_error=%d js=%llu\n",ns/1000000000,
                 __atomic_load_n(&flush_failures,__ATOMIC_RELAXED),__atomic_load_n(&last_error,__ATOMIC_RELAXED),b2l_arm64e_fjcvtzs_count());

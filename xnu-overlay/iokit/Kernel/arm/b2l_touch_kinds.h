@@ -16,8 +16,6 @@ enum {
 
 struct b2l_touch_kinds {
 	uint32_t n[B2L_TOUCH_KINDS];
-	uint32_t bursts;
-	uint8_t  odd;           /* the first byte of the first event that is not a coordinate, nor empty */
 	/* Round 171: how large a finger is to the chip (bytes 4 and 5, its long and its short side), by fives to 25 and over: iOS has a
 	 * place for it in millimetres, and what the chip's numbers are has to be seen first. */
 	uint32_t sides[2][6];
@@ -57,9 +55,6 @@ b2l_touch_kinds_add(struct b2l_touch_kinds *k, const uint8_t event[8])
 			k->sides[i][event[4 + i] / 5 < 5 ? event[4 + i] / 5 : 5]++;
 		}
 	}
-	if (k->odd == 0 && kind >= B2L_TOUCH_KIND_STATUS && kind != B2L_TOUCH_KIND_EMPTY) {
-		k->odd = event[0];
-	}
 }
 
 /*
@@ -80,15 +75,6 @@ b2l_touch_says(const uint8_t event[8])
 		return B2L_TOUCH_SAYS_RESTARTED;
 	}
 	return type != 1u ? B2L_TOUCH_SAYS_NOTHING : event[1] == 1u ? B2L_TOUCH_SAYS_LOST : event[1] == 2u ? B2L_TOUCH_SAYS_SHOCK : B2L_TOUCH_SAYS_NOTHING;
-}
-
-static inline const char *
-b2l_touch_kind_name(const uint8_t event[8])
-{
-	static const char *const names[B2L_TOUCH_KINDS] = {
-		"touch without an action", "press", "move", "release", "status", "gesture", "event of another kind", "nothing",
-	};
-	return names[b2l_touch_kind(event)];
 }
 
 #endif
