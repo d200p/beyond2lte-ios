@@ -136,8 +136,8 @@ python3 tests/test_blocks_off.py
 python3 tests/test_gpu_power.py
 python3 tests/test_guard.py
 python3 tests/test_charge.py
-python3 tests/test_pad.py
-python3 tests/test_sd.py
+python3 tests/test_pad.py #30
+python3 tests/test_sd.py #30
 python3 tests/test_bus_free.py
 python3 tests/test_panel_meter.py
 python3 tests/test_touch_power.py
@@ -206,7 +206,7 @@ python3 tests/test_jack_plugin.py
 python3 tests/test_film_sound.py
 python3 tests/test_camera_turn.py
 python3 tests/test_nfc.py
-python3 tests/test_nfc_reader.py
+python3 tests/test_nfc_reader.py #40
 python3 tests/test_ubo_compact.py
 python3 tests/test_bt_traffic.py
 python3 tests/test_bt_lescan.py
