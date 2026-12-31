@@ -392,9 +392,11 @@ b2l_turn_step(struct b2l_turn *t, const int32_t v[3], uint64_t ms, bool swap)
  */
 #define B2L_SHUB_MARK_PATH      "/usr/local/lib/.b2l-shub-start"
 #define B2L_MOTION_MARK_PATH    "/usr/local/lib/.b2l-motion-start"      /* the same, for locationd told of the sensors */
+#define B2L_EARLY_MARK_PATH     "/usr/local/lib/.b2l-motion-early"      /* and for one told at its first start (round 177) */
 #define B2L_SHUB_MARK_FIRST     'S'
 #define B2L_SHUB_MARK_SECOND    'T'
 #define B2L_SHUB_MARK_DONE      'D'
+#define B2L_SHUB_MARK_NEVER     'X'             /* tried, and not well: not with this kernel again */
 
 /* the letter to write before a try, given the one this kernel left ('\0': none); '\0': no try */
 static inline char

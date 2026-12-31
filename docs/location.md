@@ -108,6 +108,9 @@ The switch of Location Services is the owner's and is not touched.
 
 ## The fourth minute (round 173)
 
+(Since round 177 locationd is no more ended there, from the second start of a kernel on: "From its first start" in [sensors](sensors-bringup.md).
+The satellites are opened once.)
+
 Boot 185, a morning with 45 minutes of CarPlay: "the position works in fits". The receiver was asked for between 93 and 149 s after the start
 and never again. The same in every boot that has a log: some four minutes after the start this kernel ends locationd once, so that it starts again with the motion
 sensors ([sensors](sensors-bringup.md)), and the library it then has writes its list of position providers. That list said Wi-Fi alone: right in

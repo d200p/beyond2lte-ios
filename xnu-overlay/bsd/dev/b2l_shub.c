@@ -33,6 +33,7 @@
  * b2l_motion= who is told that iOS's motion frameworks have sensors here (1 the apps, 2 locationd, 3 by itself): the
  * library in the apps (userspace/b2l-motion.h) reads the sysctl kern.b2l_sensors, the sensors in bits 0 to 3 and this
  * argument in bits 8 and 9; it is 0 until the hub has started and its sensors are known, and again when it is given up.
+ * b2l_motion_early=0: locationd is told at the fourth minute in every start, and started again for it (tell_early()).
  * b2l_gnss=0 leaves the satellite receiver alone (docs/location.md).
  * b2l_shub_irq=0: the hub's line, HOST_REQ, is looked at every few milliseconds, as until round 177. Else the thread sleeps until
  * the line rises, by its interrupt (iokit/Kernel/arm/B2LWakePins.h), or until somebody calls: in the dark with every sensor off that
@@ -102,6 +103,7 @@ void b2l_shub_screen(int on);
 void b2l_shub_interval(int sensor, uint32_t interval_us);
 void b2l_shub_quiesce(void);
 int b2l_shub_tells_locationd(void);
+void b2l_shub_locationd_started(void);
 
 #define say(...)                b2l_diag_record("B2L SHUB: " __VA_ARGS__)
 
@@ -202,6 +204,7 @@ static const uint8_t mag_matrix[27] = {
 #define TELL_HOME_S             240             /* SpringBoard has lived this long: the start and its rush are over */
 #define TELL_LOOK_MS            5000            /* how often that is asked */
 #define TELL_LASTS_MS           120000          /* the phone has lived this long with it: the mark becomes "done" */
+#define EARLY_STARTS_MOST       2u              /* locationd told at its first start: more starts in that time are too many */
 #define COEF_AGAIN_MS           2500
 #define TRY_LASTS_MS            5000            /* the mark on the disk becomes "done" after this much running */
 #define TEXTS_SAID              24
@@ -216,6 +219,10 @@ volatile struct b2l_shub_slot b2l_shub_slot_image = { B2L_SHUB_SLOT_MAGIC_INIT, 
 static vm_offset_t cmu, usi, spi, gpio1, gpio0, alive;
 static uint32_t given = B2L_SENSORS_DEFAULT, turning, supply = 1;
 static uint32_t motion = 3;                             /* b2l_motion= */
+static uint32_t early = 1;                              /* b2l_motion_early= */
+static bool early_told;                                 /* locationd is told since the start of the phone */
+static bool all_there;                                  /* the hub runs and has the four sensors that are promised */
+static uint32_t with_library;                           /* the starts of locationd that had the library */
 static int sensors_told;                                /* kern.b2l_sensors */
 static bool locationd_due;                              /* its next start is with the library */
 static uint64_t told_at;                                /* its mark is open since then; 0: it is not */
@@ -1723,8 +1730,8 @@ cal_save(uint64_t now)
 }
 
 /*
- * locationd, told of the sensors (userspace/b2l-motion.h). It starts with the phone, and that start is as it always was;
- * once SpringBoard has lived four minutes, with the hub running, it is ended once and launchd starts it again, now with
+ * locationd, told of the sensors (userspace/b2l-motion.h). It starts with the phone, and that start is as it always was
+ * (but see tell_early()); once SpringBoard has lived four minutes, with the hub running, it is ended once and launchd starts it again, now with
  * the library. Not by the phone's clock: a slow start (boot 150: the Home Screen's work until about 90 s, locationd asked
  * for at 105 s; a first one after the data has moved takes longer) would have locationd taken away in the middle of it,
  * and a SpringBoard that starts again starts the count again. Should the phone not live two minutes with that, twice, this
@@ -1738,6 +1745,10 @@ tell_locationd(uint64_t now)
 	char mark;
 
 	if (done || (sensors_told & 0x200) == 0 || now - looked < TELL_LOOK_MS) {
+		return;
+	}
+	if (early_told && __atomic_load_n(&with_library, __ATOMIC_RELAXED) != 0) {
+		done = true;            /* it knows */
 		return;
 	}
 	looked = now;
@@ -1756,14 +1767,58 @@ tell_locationd(uint64_t now)
 	say("locationd is told of the sensors: %d started again\n", b2l_locationd_end());
 }
 
+/*
+ * Round 177: told at its first start. Ended at the fourth minute it writes 55 MB again, takes nine seconds of a processor,
+ * opens the satellites a second time (boot 192), and whoever drives with a map has no position meanwhile. The hub comes
+ * forty seconds after the phone, but locationd takes a sensor's service whenever it comes: the first one of boot 190 asked
+ * for the steps' from the 45th second and had it as soon as it was there, at the 62nd.
+ * Only when a start of this very kernel has lived with a locationd told in the old way, and with a mark of its own: two
+ * starts of the phone that do not live two minutes, a locationd that starts more than twice in them, or a hub without the
+ * four sensors that were promised, and this kernel does it in the old way for good. The apps are told by the hub alone, as ever.
+ */
+static void
+tell_early(void)
+{
+	char mark;
+
+	if (early != 1 || (motion & 2) == 0 || (given & B2L_SENSORS_MOTION) != B2L_SENSORS_MOTION ||
+	    mark_read(B2L_MOTION_MARK_PATH) != B2L_SHUB_MARK_DONE) {
+		return;
+	}
+	mark = mark_read(B2L_EARLY_MARK_PATH);
+	if (mark == B2L_SHUB_MARK_NEVER || (mark = b2l_shub_mark_next(mark)) == '\0') {
+		say("locationd is told of the sensors at the fourth minute: earlier did not go well (%s)\n", B2L_EARLY_MARK_PATH);
+		return;
+	}
+	mark_write(B2L_EARLY_MARK_PATH, mark);
+	told_at = now_ms() + 1;         /* (never 0) */
+	early_told = true;
+	sensors_told = (int)(B2L_SENSORS_MOTION | ((given & (1u << B2L_SENSOR_STEPS)) != 0 ? 0x10 : 0) | 0x200);
+	locationd_due = true;
+}
+
 /* its two minutes are over: the mark is closed, whatever has become of the hub meanwhile */
 static void
 tell_lasted(void)
 {
-	if (told_at != 0 && now_ms() - told_at >= TELL_LASTS_MS) {
-		told_at = 0;
-		mark_write(B2L_MOTION_MARK_PATH, B2L_SHUB_MARK_DONE);
+	static bool closed;
+
+	if (told_at == 0 || now_ms() < told_at + TELL_LASTS_MS) {
+		return;
 	}
+	told_at = 0;
+	if (early_told && !closed) {
+		const uint32_t starts = __atomic_load_n(&with_library, __ATOMIC_RELAXED);
+		const bool well = starts <= EARLY_STARTS_MOST && all_there;
+
+		closed = true;
+		mark_write(B2L_EARLY_MARK_PATH, well || starts == 0 ? B2L_SHUB_MARK_DONE : B2L_SHUB_MARK_NEVER);
+		say("locationd told of the sensors at its first start: %u starts in two minutes, the sensors %s%s\n", starts,
+		    all_there ? "are there" : "did not come", starts == 0 ? ": it had no library, the fourth minute tells it" :
+		    well ? "; it is not started again" : "; not so early again with this kernel");
+		return;
+	}
+	mark_write(B2L_MOTION_MARK_PATH, B2L_SHUB_MARK_DONE);
 }
 
 #include "ssp/b2l_shub_gnss.h"
@@ -1911,6 +1966,7 @@ tell_motion(bool runs)
 
 	const uint32_t counted = (given & (1u << B2L_SENSOR_STEPS)) != 0 ? 0x10 : 0;
 
+	all_there = (sensors & B2L_SENSORS_MOTION) == B2L_SENSORS_MOTION;
 	sensors_told = sensors == 0 || (motion & 3) == 0 ? 0 : (int)(sensors | counted | (motion & 3) << 8);
 }
 
@@ -1976,6 +2032,9 @@ hub_thread(void *arg __unused, wait_result_t wait __unused)
 {
 	const char mark = b2l_shub_mark_next(mark_read(B2L_SHUB_MARK_PATH));
 
+	if (mark != '\0') {
+		tell_early();           /* launchd is not there yet: locationd comes some seconds from now */
+	}
 	IOSleep(START_AFTER_MS);
 	if (mark == '\0') {
 		say("TWO TRIES NEVER ENDED (%s): this kernel leaves the hub alone; another build tries again\n", B2L_SHUB_MARK_PATH);
@@ -2054,6 +2113,13 @@ b2l_shub_tells_locationd(void)
 	return locationd_due && (sensors_told & 0x200) != 0;
 }
 
+/* bsd/kern/b2l_exec_devices.h: a locationd starts, and has it */
+void
+b2l_shub_locationd_started(void)
+{
+	__atomic_fetch_add(&with_library, 1, __ATOMIC_RELAXED);
+}
+
 /* ---- /dev/hakios-orientation ------------------------------------------------------------------------------------------------ */
 
 /* one reader, backboardd: read() waits until the orientation is another than the one it was last given, and gives it */
@@ -2117,6 +2183,7 @@ b2l_shub_init(void)
 	PE_parse_boot_argn("b2l_shub_turn", &turning, sizeof(turning));
 	PE_parse_boot_argn("b2l_motion", &motion, sizeof(motion));
 	PE_parse_boot_argn("b2l_shub_irq", &by_pin, sizeof(by_pin));
+	PE_parse_boot_argn("b2l_motion_early", &early, sizeof(early));
 	if (on != 1 || b2l_shub_slot_image.length == 0) {
 		say("%s: no sensors, as before\n", on != 1 ? "b2l_shub=0" : "the image's firmware slot is empty (a public image)");
 		return;

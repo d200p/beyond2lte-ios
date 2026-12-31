@@ -142,6 +142,19 @@ meanwhile. Two tries unfinished, or four quick starts in a row, and locationd is
 left as it was. Until it has started again there is no heading; the other motion
 sensors do not wait for it.
 
+**From its first start (round 177).** Ended at the fourth minute, locationd writes some 55 MB again (it wrote 52 in its first minutes), takes nine
+seconds of a processor, opens the satellites a second time, and a map has no position meanwhile (boot 192). It need not be: locationd
+takes a sensor's service whenever it comes. The first one of boot 190 asked for the steps' from the 45th second and had it at the
+62nd, as soon as the hub was up. So a kernel that has once gone through the fourth minute well (its mark is closed) tells locationd before launchd
+is there: `kern.b2l_sensors` says the four sensors to locationd alone (0x21f), and to the apps nothing until the hub runs, as ever.
+
+- The first start of a new kernel is as before; from the second on, locationd is not ended.
+- A mark of its own, `/usr/local/lib/.b2l-motion-early`, closed two minutes later. Two starts of the phone that do not get there, more
+  than two starts of locationd in that time, or a hub without its four sensors, and this kernel goes back to the fourth minute for good.
+- A hub that does not come leaves locationd with sensors that never speak for that one boot. Until now it was told the model, which promises them too.
+- To look at: `B2L SHUB: locationd told of the sensors at its first start: 1 starts in two minutes, the sensors are there; it is not started again`,
+  and no `locationd is told of the sensors: 1 started again`. `b2l_motion_early=0`: as before.
+
 Checked on the computer only: every function that reads the number, in the three
 images, was run in an emulator with 0 and with 0x20. What differs, beside the word
 of abilities, is the set of
@@ -275,6 +288,7 @@ In the log: `B2L SHUB: the hub counts steps`, `B2L HID: step counter's first mes
 | `b2l_shub=0` | the hub is left alone, no sensors |
 | `b2l_shub_ldo=0` | the hub's supply is looked at and never switched; if it is off there is no start |
 | `b2l_shub_hid=N` | the sensors iOS is given: 1 accelerometer, 2 gyroscope, 4 magnetometer, 8 barometer, 0x10 light, 0x20 proximity, 0x40 steps (default 0x7f; 0x3f until round 159, 0x2f until round 148). Without all of the first four no program is told of motion sensors |
+| `b2l_motion_early=0` | locationd is told at the fourth minute in every start, and started again for it |
 | `b2l_motion=N` | who is told of the motion sensors: 1 the apps, 2 locationd, 3 both (default), 0 nobody |
 | `b2l_shub_turn=N` | 1 swaps the two landscapes, 2 leaves the orientation out |
 

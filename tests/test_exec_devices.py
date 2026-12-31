@@ -46,6 +46,8 @@ int b2l_vtenc_is_ready(void) { return vt; }
 static int kbd, tells;
 int b2l_kbd_is_ready(void) { return kbd; }
 int b2l_shub_tells_locationd(void) { return tells; }
+static int started_with;
+void b2l_shub_locationd_started(void) { started_with++; }
 const char b2l_kbd_setting[] = "DYLD_INSERT_LIBRARIES=/usr/lib/b2l-kbd-test.dylib";
 int b2l_gnss_is_ready(void) { return gn; }
 int b2l_ipa_is_ready(void) { return ipa; }
@@ -202,6 +204,7 @@ int main(void) {
  kbd = 0; tells = 1; i = setup(locd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
  kbd = 1; now_s += 60; traced = 0;
  i = setup(locd, "A=1"); assert(!b2l_exec_devices(&i, 8) && added == 1 && i.ip_envc == 2 && has(&i, b2l_kbd_setting) && !has(&i, b2l_vtenc_setting));
+ assert(started_with == 1);                      /* the driver is told of a start with the library, and of no other */
  assert(traced == 1);    /* said, though bluetoothd's hundred starts above have used up the others' lines */
  i = setup("/usr/libexec/locationd2", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
  i = setup(locd, "DYLD_INSERT_LIBRARIES=/x.dylib"); now_s += 60; assert(!b2l_exec_devices(&i, 8) && !added);

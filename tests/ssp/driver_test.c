@@ -46,7 +46,9 @@ static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 #define SYSCTL_INT(parent, nbr, name, access, ptr, val, descr) static int *const sysctl_##name = (ptr)
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *at) { *at = now + (uint64_t)n * scale; }
 static void delay(int us) { passes((uint64_t)us * 1000); }
-static void IOSleep(unsigned ms) { passes((uint64_t)ms * 1000000); }
+static void launchd_starts_locationd(void);
+/* (the long ones in steps of a second: others are at work meanwhile) */
+static void IOSleep(unsigned ms) { for (; ms > 1000; ms -= 1000) { passes(1000000000ull); launchd_starts_locationd(); } passes((uint64_t)ms * 1000000); launchd_starts_locationd(); }
 /* a sleep that ends when it is woken, looked at every 0.1 ms */
 #define event_t const volatile void *
 #define THREAD_UNINT 0
@@ -435,7 +437,7 @@ static void nstdby(bool high)
 	memcpy(hub.g, g, sizeof(g));
 	hub.starts = starts;
 	hub.on = true; hub.since = now; hub.tx_seq = 7; hub.tx_rel = 3; hub.rx_rel = 90;
-	hub.silent = SCENE("mute") || SCENE("cold-mute") || !powered() || (SCENE("told-falls") && locationd_ends) ||
+	hub.silent = SCENE("mute") || SCENE("early-mute") || SCENE("cold-mute") || !powered() || (SCENE("told-falls") && locationd_ends) ||
 	    (SCENE("told-late") && (now < 235000000000ull || locationd_ends));
 	memset(got, 0, sizeof(got)); got_records = 0;
 }
@@ -575,6 +577,18 @@ static void b2l_sha256(const void *p, size_t n, uint8_t out[32])
 static uint32_t published; static unsigned publishes;
 static bool locationd_with; static uint64_t locationd_at;
 int b2l_shub_tells_locationd(void);
+void b2l_shub_locationd_started(void);
+/* round 177: launchd's first locationd, 5 s after launchd, and what it is told; "early-often": it falls three times */
+static bool early_scene(void) { return strncmp(scene, "early", 5) == 0; }
+static int early_sysctl = -1; static unsigned first_starts;
+static int *early_look(void);
+static void launchd_starts_locationd(void)
+{
+	if (!early_scene() || now < (5 + 7 * first_starts) * NSEC_PER_SEC || first_starts >= (SCENE("early-often") ? 4u : 1u)) return;
+	first_starts++;
+	early_sysctl = *early_look();
+	if (!SCENE("early-later") && b2l_shub_tells_locationd()) { locationd_with = true; b2l_shub_locationd_started(); }
+}
 /* SpringBoard: there from the 25th second; or, a slow start, from the 200th, and again from the 310th */
 static uint64_t b2l_home_screen_seconds(void)
 {
@@ -588,6 +602,7 @@ static int b2l_locationd_end(void)
 	locationd_ends++; locationd_at = now;
 	if (SCENE("told-falls") || SCENE("told-late")) hub.silent = true;       /* and from here on the hub says nothing any more */
 	locationd_with = b2l_shub_tells_locationd() != 0;       /* launchd starts it again at once */
+	if (locationd_with) b2l_shub_locationd_started();
 	return 1;
 }
 static struct { unsigned n, uneven; int32_t v[3]; uint64_t at, gap; } ev[6];
@@ -625,6 +640,7 @@ int PE_parse_boot_argn(const char *name, void *value, int size)
 {
 	const int v = strcmp(name, "b2l_shub") == 0 ? arg_shub : strcmp(name, "b2l_shub_hid") == 0 ? arg_hid : strcmp(name, "b2l_shub_turn") == 0 ? arg_turn :
 	    strcmp(name, "b2l_shub_ldo") == 0 ? arg_ldo : strcmp(name, "b2l_motion") == 0 ? arg_motion : strcmp(name, "b2l_shub_irq") == 0 && SCENE("looked-at") ? 0 :
+	    strcmp(name, "b2l_motion_early") == 0 ? (SCENE("early-off") ? 0 : -1) :
 	    strcmp(name, "b2l_gnss") == 0 ? 0 : -1;
 	CHECK(size == 4, "an argument of %d bytes", size);
 	if (v >= 0) memcpy(value, &v, 4);
@@ -663,7 +679,8 @@ void *devfs_make_node(dev_t dev, int type, int uid, int gid, int mode, const cha
 static char file[32]; static int file_bytes = -1; static char history[16]; static unsigned nhistory; static bool file_open;
 static char told_file[32]; static int told_bytes = -1; static char told_history[8]; static unsigned ntold;      /* locationd's */
 static uint64_t told_done_at;
-struct k_vnode { int x; }; static struct k_vnode file_vnode, told_vnode, cal_vnode;
+static char early_file[32]; static int early_bytes = -1; static char early_history[8]; static unsigned nearly;  /* told at its first start */
+struct k_vnode { int x; }; static struct k_vnode file_vnode, told_vnode, cal_vnode, early_vnode;
 static uint8_t cal_file[48]; static int cal_bytes = -1; static unsigned cal_writes; static uint64_t cal_at;       /* what the hub learned */
 vfs_context_t vfs_context_kernel(void) { return (vfs_context_t)1; }
 int vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx)
@@ -673,6 +690,11 @@ int vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, 
 		CHECK(flags == VNODE_LOOKUP_NOFOLLOW && !file_open, "the file %s", path);
 		if (cal_bytes < 0 && !(fmode & O_CREAT)) return ENOENT;
 		file_open = true; *vpp = &cal_vnode; return 0;
+	}
+	if (strcmp(path, "/usr/local/lib/.b2l-motion-early") == 0) {
+		CHECK(flags == VNODE_LOOKUP_NOFOLLOW && !file_open, "the file %s", path);
+		if (early_bytes < 0 && !(fmode & O_CREAT)) return ENOENT;
+		file_open = true; *vpp = &early_vnode; return 0;
 	}
 	const bool hub_s = strcmp(path, "/usr/local/lib/.b2l-shub-start") == 0;
 	CHECK((hub_s || strcmp(path, "/usr/local/lib/.b2l-motion-start") == 0) && flags == VNODE_LOOKUP_NOFOLLOW && !file_open, "the file %s", path);
@@ -691,6 +713,13 @@ int vn_rdwr(enum uio_rw rw, vnode_t vp, caddr_t base, int len, long long offset,
 		memcpy(cal_file, base, (size_t)len); cal_bytes = len; *resid = 0; cal_writes++; cal_at = now;
 		return 0;
 	}
+	if (vp == &early_vnode) {
+		if (rw == UIO_READ) { const int n = early_bytes < len ? early_bytes : len; memcpy(base, early_file, (size_t)n); *resid = len - n; return 0; }
+		CHECK(nearly || (!b2l_shub_tells_locationd() && *early_look() == 0), "locationd is told before the mark is on the disk");
+		memcpy(early_file, base, (size_t)len); early_bytes = len; *resid = 0;
+		if (nearly < sizeof(early_history) - 1) early_history[nearly++] = base[0];
+		return 0;
+	}
 	if (vp == &told_vnode) {
 		if (rw == UIO_READ) { const int n = told_bytes < len ? told_bytes : len; memcpy(base, told_file, (size_t)n); *resid = len - n; return 0; }
 		memcpy(told_file, base, (size_t)len); told_bytes = len; *resid = 0;
@@ -707,6 +736,7 @@ int VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_
 
 #include "driver.h"
 
+static int *early_look(void) { return &sensors_told; }
 /* the phone goes off on another processor, in the one moment that counts: standby is about to be left, the lock not yet had */
 static void another_processor(void)
 {
@@ -915,6 +945,7 @@ static void steps(void)
 			if (step <= 1005) { b2l_shub_panel(100 * step, 1); AFTER(step == 1005 ? 30000 : 1000); }
 			if (step == 1006) { CHECK(!hub.deaf && shub_le32(settings[0x91]) == 100500, "back, with the last brightness: %u", shub_le32(settings[0x91])); quiesced = true; b2l_shub_quiesce(); }
 		}
+		if (early_scene() && !SCENE("early-mute")) CHECK(*sysctl_b2l_sensors == 0x31f, "with the hub: %x", *sysctl_b2l_sensors);
 		if (SCENE("mute") || SCENE("cold-mute") || SCENE("cold-left")) CHECK(*sysctl_b2l_sensors == 0, "iOS is told of sensors that never came");
 		if (SCENE("off-in-start")) { quiesced = true; b2l_shub_quiesce(); }
 		if (SCENE("falls-often") && step > 1001) { if (step > 1006) b2l_shub_quiesce(); else hub.silent = true; }
@@ -972,6 +1003,12 @@ int main(int argc, char **argv)
 		b2l_sha256(version, strlen(version), d);
 		b2l_mfc_mark_make(told_file, SCENE("told-once") ? 'S' : 'T', d); told_bytes = 19;
 	}
+	if (early_scene()) {
+		uint8_t d[32];
+		b2l_sha256(version, strlen(version), d);
+		if (!SCENE("early-first")) b2l_mfc_mark_make(told_file, 'D', d), told_bytes = 19;
+		if (SCENE("early-never") || SCENE("early-twice")) b2l_mfc_mark_make(early_file, SCENE("early-never") ? 'X' : 'T', d), early_bytes = 19;
+	}
 	if (SCENE("other-kernel")) { const uint8_t d[32] = { 1, 2, 3 }; b2l_mfc_mark_make(file, 'T', d); file_bytes = 19; }
 	/* a phone that had learned; one whose file is not whole; one whose file has another length */
 	if (SCENE("told-once") || SCENE("tried-once") || SCENE("other-kernel")) {
@@ -996,7 +1033,7 @@ int main(int argc, char **argv)
 	if (!walks) {
 		/* one look each */
 		static uint64_t stop_at;
-		stop_at = SCENE("light") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("cold") || SCENE("pmic-silent") ? 60000 : SCENE("rail-late") ? 200000 : SCENE("told-once") || SCENE("told-twice") ? 400000 : SCENE("home-late") ? 700000 : 0;
+		stop_at = SCENE("light") || SCENE("tried-once") || SCENE("other-kernel") || SCENE("cold") || SCENE("pmic-silent") ? 60000 : SCENE("rail-late") ? 200000 : SCENE("told-once") || SCENE("told-twice") || (early_scene() && !SCENE("early-mute")) ? 400000 : SCENE("home-late") ? 700000 : 0;
 		if (stop_at) { step = 29; next_step = stop_at * 1000000; hub.starts = 0; }
 	}
 	if (SCENE("off-in-start")) next_step = 40010000000ull;          /* the supply is there, standby about to be left */
@@ -1025,6 +1062,14 @@ int main(int argc, char **argv)
 		CHECK(locationd_ends == 1 && told_history[0] == 'T' && told_history[1] == 'D', "the second try: %s", told_history);
 	} else if (SCENE("told-twice")) {
 		CHECK(!locationd_ends && !ntold && strstr(lines, "two tries never ended"), "a third try with locationd");
+	} else if (early_scene()) {
+		const bool told = SCENE("early") || SCENE("early-later") || SCENE("early-often") || SCENE("early-mute");
+		const bool again = !told || SCENE("early-later");       /* at the fourth minute, as before */
+		CHECK(first_starts == (SCENE("early-often") ? 4u : 1u) && early_sysctl == (told ? 0x21f : 0), "the first locationd reads %x", early_sysctl);
+		CHECK(!strcmp(early_history, told ? SCENE("early-often") || SCENE("early-mute") ? "SX" : "SD" : ""), "the early mark: %s", early_history);
+		CHECK(locationd_ends == (again ? 1u : 0u) && !strcmp(told_history, again ? "SD" : "") && locationd_with, "ended %u times, marks %s", locationd_ends, told_history);
+		CHECK((strstr(lines, "earlier did not go well") != NULL) == (SCENE("early-never") || SCENE("early-twice")), "the line about earlier");
+		CHECK((strstr(lines, "at its first start: ") != NULL) == told, "the line about the first start");
 	} else if (SCENE("cold")) {
 		CHECK(rail == 0xEC && rail_writes == 1 && rail_asks == 1 && !rail_backs && lets_go == 1 && strstr(lines, "supply: LDO21 2c, off: switched on at 1.8 V (ec)"), "the supply: %02x, %u writes", rail, rail_writes);
 	} else if (SCENE("pmic-silent")) {

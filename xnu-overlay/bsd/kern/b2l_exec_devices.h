@@ -52,6 +52,7 @@ extern const char b2l_vtenc_setting[];
 extern int b2l_kbd_is_ready(void);
 extern const char b2l_kbd_setting[];
 extern int b2l_shub_tells_locationd(void);
+extern void b2l_shub_locationd_started(void);
 extern int b2l_gnss_is_ready(void);
 extern const char b2l_gnss_setting[];
 extern int b2l_ipa_is_ready(void);
@@ -173,6 +174,7 @@ b2l_exec_devices(struct image_params *imgp, int pointer_size)
 			return 0;
 		}
 		error = b2l_exec_devices_add(imgp, pointer_size, b2l_kbd_setting);
+		if (!error) b2l_shub_locationd_started();
 	} else if (which == B2L_DEVICE_GPSD) {
 		static struct b2l_device_guard guard;
 		if (!b2l_gnss_is_ready()) return 0;

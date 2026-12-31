@@ -43,7 +43,7 @@
  * (26 times in one morning, boot 185) was not listened to. The bits, by who reads them in locationd.
  *
  * The kernel says whom to tell and what is there: the sysctl kern.b2l_sensors (bsd/dev/b2l_shub.c), 0 until the hub has
- * started and its sensors are found, and again when it is given up. It is read once, at a program's start: one that
+ * started and its sensors are found, and again when it is given up (locationd alone may be told before: round 177). It is read once, at a program's start: one that
  * was there before the sensors has none until it is started again. Boot argument b2l_motion: 1 the apps, 2 locationd,
  * 3 both (as it is by itself), 0 nobody.
  */

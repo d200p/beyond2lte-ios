@@ -26,8 +26,19 @@ assert driver.count("#define LOCK_TRIES              1000000u\n") == 1
 driver = driver.replace("              1000000u\n", "              200u\n")       # a made-up lock is not worth a million questions
 SCENES = ["whole", "swap", "silence", "exception", "no-mag", "stuck-lock", "light", "off", "empty", "damaged", "tried-once", "tried-twice",
           "other-kernel", "gate-shut", "mute", "not-sensors", "bus-stuck", "falls-silent", "cold", "cold-left", "pmic-silent", "rail-late",
-          "falls-often", "no-times", "told-once", "told-twice", "cold-mute", "home-late", "told-falls", "told-late", "off-in-start", "off-between", "deaf", "looked-at", "pin-dead"]
+          "falls-often", "no-times", "told-once", "told-twice", "cold-mute", "home-late", "told-falls", "told-late", "off-in-start", "off-between", "deaf", "looked-at", "pin-dead",
+          "early", "early-first", "early-later", "early-often", "early-mute", "early-never", "early-twice", "early-off"]
 MUTANTS = [
+    ("told early by a kernel that has not tried the old way", "early-first", "    mark_read(B2L_MOTION_MARK_PATH) != B2L_SHUB_MARK_DONE) {", "    false) {"),
+    ("told early with no mark on the disk", "early", "\tmark_write(B2L_EARLY_MARK_PATH, mark);\n", ""),
+    ("the apps told before the hub is there", "early", "? 0x10 : 0) | 0x200);", "? 0x10 : 0) | 0x300);"),
+    ("ended at the fourth minute though it knows", "early", "\tif (early_told && __atomic_load_n(&with_library", "\tif (false && __atomic_load_n(&with_library"),
+    ("not ended though it had no library", "early-later", "\tif (early_told && __atomic_load_n(&with_library, __ATOMIC_RELAXED) != 0) {", "\tif (early_told) {"),
+    ("a locationd that falls and falls, and told early again", "early-often", "well = starts <= EARLY_STARTS_MOST && all_there;", "well = all_there;"),
+    ("sensors that did not come, and told early again", "early-mute", "well = starts <= EARLY_STARTS_MOST && all_there;", "well = starts <= EARLY_STARTS_MOST;"),
+    ("never, forgotten", "early-never", "if (mark == B2L_SHUB_MARK_NEVER || (mark", "if ((mark"),
+    ("b2l_motion_early=0 not heard", "early-off", "if (early != 1 || (motion", "if ((motion"),
+    ("the early mark left open", "early", "\t\tmark_write(B2L_EARLY_MARK_PATH, well", "\t\tif (false) mark_write(B2L_EARLY_MARK_PATH, well"),
     ("a start after the rest without its mark", "mute", "if (again && !stopped) {", "if (false) {"),
     ("the bus's clocks not opened", "whole", "reg_put(cmu, gates[i], reg_get(cmu, gates[i]) | CMU_GATE_ON);", "(void)0;"),
     ("a shut gate not noticed", "gate-shut", "if ((reg_get(cmu, gates[i]) & CMU_GATE_ON) != CMU_GATE_ON) {", "if (false) {"),
@@ -86,9 +97,10 @@ MUTANTS = [
     ("locationd told by the phone's clock", "home-late", "if (b2l_home_screen_seconds() < TELL_HOME_S) {", "if (now < 265000) {"),
     ("the mark open while the hub rests", "told-falls", "\t\tIOSleep(500);\n\t\ttell_lasted();\n\t}\n}\n", "\t\tIOSleep(500);\n\t}\n}\n"),
     ("the mark left open by a hub given up", "told-late", "\twhile (told_at != 0 && !stopped) {\n", "\twhile (false) {\n"),
-    ("the mark closed at once", "told-late", "now_ms() - told_at >= TELL_LASTS_MS", "true"),
+    ("the mark closed at once", "told-late", "now_ms() < told_at + TELL_LASTS_MS) {", "false) {"),
     ("locationd ended without its mark", "whole", "\tmark_write(B2L_MOTION_MARK_PATH, mark);\n", ""),
-    ("locationd ended before the library is due", "whole", "\tlocationd_due = true;\n", ""),
+    ("locationd ended before the library is due", "whole", "\tlocationd_due = true;\n\tsay(", "\tsay("),
+    ("told early, and the library not given", "early", "\tlocationd_due = true;\n}\n", "}\n"),
     ("locationd ended again and again", "whole", "\tdone = true;\n", ""),
     ("its mark never closed", "whole", "\ttold_at = now;\n", ""),
     ("a third try with locationd", "told-twice", "b2l_shub_mark_next(mark_read(B2L_MOTION_MARK_PATH))", "'S'"),
