@@ -720,6 +720,13 @@ apfs_w_open(struct apfs_w *w, const struct apfs_dev *dev)
 		err = fail(w, EIO, "the live superblock's next xid is not its own plus one");
 		goto out;
 	}
+	/* round 176: the size is what the live one says, as the reader takes it. A container that has grown (grow-volume.py) has its first block
+	 * written last. */
+	w->block_count = nx->nx_block_count;
+	if (w->block_count < desc_base + desc_blocks || (dev->size != 0 && w->block_count > dev->size / w->bs)) {
+		err = fail(w, EINVAL, "the live superblock's size is not this container's");
+		goto out;
+	}
 	/* the live checkpoint's maps: the descriptor blocks before its superblock */
 	desc_index = nx->nx_xp_desc_index;
 	desc_len = nx->nx_xp_desc_len;

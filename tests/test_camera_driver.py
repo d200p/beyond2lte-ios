@@ -204,7 +204,7 @@ bluetooth = (KERNEL / "B2LBluetooth.cpp").read_text(encoding="utf-8")
 assert not re.search(r"wrl?\([^;]*bank \+ PIN_(CON|DAT)", bluetooth), "a pin bank of Bluetooth's written without the lock"
 power = (KERNEL / "B2LPower.cpp").read_text(encoding="utf-8")
 # (a panic comes there too, with the interrupts off: the cameras' registers are then left alone)
-assert re.search(r"\tif \(ml_get_interrupts_enabled\(\)\) \{\n(\t\t.*\n)*?\t\tb2l_camera_quiesce\(\);\n\t\}\n", power) and power.count("b2l_camera_quiesce();") == 1
+assert re.search(r"\tif \(first && ml_get_interrupts_enabled\(\)\) \{\n(\t\t.*\n)*?\t\tb2l_camera_quiesce\(\);\n\t\}\n", power) and power.count("b2l_camera_quiesce();") == 1
 # the library: a worker that ends says that its stream does not run, by whichever door it goes out
 library = (ROOT / "userspace/camera27/camera_device.c").read_text(encoding="utf-8")
 worker = library[library.index("\nworker(void *context)\n"):library.index("\n}\n", library.index("\nworker(void *context)\n"))]

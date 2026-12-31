@@ -128,18 +128,19 @@ static uint64_t now = 1000 * NSEC_PER_SEC; static unsigned coloured;
 static uint64_t mach_absolute_time() { return now; }
 static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *b) { *b = a; }
 struct IOHIDEvent;
+static OSObject really; static OSObject *const kOSBooleanTrue = &really; static unsigned told;
 struct IOService : OSObject { int attached = 0; static IOService *getResourceService() { static IOService s; return &s; } bool attach(IOService *) { attached = 1; return true; } void detach(IOService *) { attached = 0; } virtual bool start(IOService *) { return true; }
-	void setProperty(const char *k, uint64_t w, unsigned) { if (!strcmp(k, "crgb") && w == 1) coloured++; } void setProperty(const char *, OSObject *) {} void registerService() {} int ended = 0; void terminate() { ended++; } virtual IOReturn setProperties(OSObject *) { return 0; } };
+	void setProperty(const char *k, uint64_t w, unsigned) { if (!strcmp(k, "crgb") && w == 1) coloured++; if (!strcmp(k, "SensorLocation") && w == 0x101) told |= 2; if (!strcmp(k, "ALSSensorType")) told |= 4; } void setProperty(const char *k, OSObject *o) { if (o == kOSBooleanTrue && !strcmp(k, "HIDServiceSupport")) told |= 1; } void registerService() {} int ended = 0; void terminate() { ended++; } virtual IOReturn setProperties(OSObject *) { return 0; } };
 static int sent[16]; static int32_t last[16];
 struct IOHIDEventService : IOService { OSArray *_clients = nullptr; void dispatchEvent(IOHIDEvent *); virtual UInt32 getPrimaryUsagePage() = 0; virtual UInt32 getPrimaryUsage() = 0; virtual UInt32 getProductID() = 0; virtual UInt32 getReportInterval() = 0;
-	virtual IOHIDEvent *copyEvent(IOHIDEventType, IOHIDEvent *, IOOptionBits) = 0; };
+	virtual IOHIDEvent *copyEvent(IOHIDEventType, IOHIDEvent *, IOOptionBits) = 0; virtual IOHIDEvent *copyMatchingEvent(OSDictionary *) = 0; };
 enum { kIOHIDEventTypeAccelerometer = 1, kIOHIDEventTypeGyro, kIOHIDEventTypeCompass, kIOHIDEventTypeAtmosphericPressure, kIOHIDEventTypeAmbientLightSensor, kIOHIDEventTypeProximity, kIOHIDEventTypeVendorDefined };
 typedef uint8_t UInt8;
 typedef int IOHIDEventField;
 enum { kIOHIDEventFieldAmbientLightSensorIlluminance, kIOHIDEventFieldAmbientLightSensorColorTemperature, kIOHIDEventFieldAmbientLightColorSpace,
 	kIOHIDEventFieldAmbientLightColorComponent0, kIOHIDEventFieldAmbientLightColorComponent1, kIOHIDEventFieldAmbientLightColorComponent2 };
-static double field[6]; static bool field_set[6]; static int true_tone = -1;
-static bool PE_parse_boot_argn(const char *n, void *to, int) { if (strcmp(n, "b2l_true_tone") || true_tone < 0) return false; memcpy(to, &true_tone, 4); return true; }
+static double field[6]; static bool field_set[6]; static int true_tone = -1, light_keys = -1;
+static bool PE_parse_boot_argn(const char *n, void *to, int) { if (!strcmp(n, "b2l_light_keys") && light_keys >= 0) { memcpy(to, &light_keys, 4); return true; } if (strcmp(n, "b2l_true_tone") || true_tone < 0) return false; memcpy(to, &true_tone, 4); return true; }
 struct IOHIDEvent : OSObject { int type; int32_t v; static IOHIDEvent *of(int t, int32_t v) { IOHIDEvent *e = new IOHIDEvent; e->type = t; e->v = v; return e; }
 	static IOHIDEvent *accelerometerEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(1, x); } static IOHIDEvent *gyroEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(2, x); }
 	static IOHIDEvent *compassEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(3, x); } static IOHIDEvent *atmosphericPressureEvent(uint64_t, IOFixed x, uint32_t) { return of(4, x); }
@@ -219,6 +220,18 @@ int main()
 		b2l_hid_sensor(4, 1, dim); assert(field[0] == 9 && field[4] == 9 && field[1] == 5503);        /* the last good colour */
 	}
 	true_tone = -1; anew(); coloured = 0; b2l_hid_sensors_publish(0x1f); assert(coloured == 1);
+	/* round 176: where the light sensor is, and its last reading to who asks and does not wait; the others' answer nothing */
+	for (light_keys = 2; light_keys >= -1; light_keys--) {
+		anew(); told = 0; b2l_hid_sensors_publish(0x1f); assert(told == (light_keys == 2 ? 7u : light_keys == 0 ? 0u : 3u));
+		OSDictionary d; d.key[0] = "EventType"; d.n[0].v = kIOHIDEventTypeAmbientLightSensor; d.key[1] = "Other";
+		assert(gB2LSensors[4]->copyMatchingEvent(&d) == nullptr && gB2LSensors[4]->copyMatchingEvent(nullptr) == nullptr);      /* nothing read yet */
+		b2l_hid_sensor(4, 1, near); b2l_hid_sensor(0, 1, near);
+		IOHIDEvent *e = gB2LSensors[4]->copyMatchingEvent(&d), *any = gB2LSensors[4]->copyMatchingEvent(nullptr);
+		assert((e != nullptr) == (light_keys != 0) && e == any && gB2LSensors[0]->copyMatchingEvent(nullptr) == nullptr);
+		if (e) { assert(e->v == 0x40 && e->refs == 3); e->release(); e->release(); }
+		d.n[0].v = kIOHIDEventTypeProximity; assert(gB2LSensors[4]->copyMatchingEvent(&d) == nullptr);
+	}
+	light_keys = -1;
 	/* round 159, the steps: a message goes out as it is, and is there for who asks later */
 	const uint8_t steps[64] = { 4 };
 	anew(); b2l_hid_sensors_publish(0x3f); b2l_hid_steps(77, steps, 64); assert(sent[7] == 0);
@@ -257,6 +270,9 @@ BROKEN = [      # which text, what, with what
     ("sensors", "if (v[0] < 20000) {", "if (true) {"),
     ("sensors", "fColour = wanted != 0;", "fColour = true;"),
     ("sensors", "kIOHIDEventFieldAmbientLightColorSpace, 1)", "kIOHIDEventFieldAmbientLightColorSpace, 0)"),
+    ("sensors", "if (!fAnswers || ", "if ("),
+    ("sensors", "wanted->unsigned32BitValue() != (uint32_t)type", "false"),
+    ("sensors", "if (keys == 2) {", "if (keys != 0) {"),
     ("supply", "if (what == B2L_HUB_SUPPLY_BACK) {", "if (what == 7) {"),
     ("supply", "call(ctx, B2L_HUB_LDO_REG, 0, B2L_HUB_LDO_MODE, NULL)", "call(ctx, B2L_HUB_LDO_REG, 0, 0xff, NULL)"),
     ("supply", "return (v & B2L_HUB_LDO_MODE) == 0 ? B2L_HUB_SUPPLY_OFF : B2L_HUB_SUPPLY_REFUSED;", "return B2L_HUB_SUPPLY_OFF;"),

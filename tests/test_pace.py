@@ -149,7 +149,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(tmp / "late.cpp"), "-o", str(tmp / "late")], check=True)
     print(subprocess.run([str(tmp / "late")], check=True, capture_output=True, text=True).stdout, end="")
 mali = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LMali.cpp").read_text(encoding="utf-8")
-assert "b2l_fb_pace_asked(proc_selfpid(), b2l_fb_now_ns());\n\t\tfFB->waitSwap(" in fb      # before the wait: it is the picture's too
+assert "b2l_fb_pace_asked(proc_selfpid(), b2l_fb_now_ns());\n\t\tif (args->scalarInputCount >= 1 && args->scalarInput != NULL) {\n\t\t\tfFB->waitSwap(" in fb      # before the wait: it is the picture's too
 assert "b2l_fb_pace_queued(job.pid, job.queuedNS)" in mali and "b2l_fb_pace_ran(jobPid, ran);" in mali
 log = (ROOT / "xnu-overlay/osfmk/arm64/b2l_persistent_log.c").read_text(encoding="utf-8")
 assert '#include "b2l_pace.h"' in fb and "b2l_fb_pace_snapshot(uint64_t out[6])" in fb and "b2l_fb_pace_snapshot(uint64_t out[6])" in log
