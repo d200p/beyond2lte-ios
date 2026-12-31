@@ -1211,13 +1211,24 @@ def main():
     # the two accessors become the pretended hardware's
     start = driver.index('static inline uint32_t\nreg_rd')
     driver = driver[:start] + driver[driver.index("/* ---- the Exynos 9820's side"):]
+    assert run(driver).returncode == 0, 'see above'
+    # round 177: a locked phone that shows, takes a finger or a file, or keeps the code that was typed
+    either = '(act->kind == B2L_REMOTE_SCREEN || act->kind == B2L_REMOTE_TOUCH) && b2l_code_asked_for()'
+    taken = 'memset(remote.code, 0, sizeof(remote.code));\n\t\t\tif (!taken) {'
+    for old, new in ((either, 'act->kind == B2L_REMOTE_TOUCH && b2l_code_asked_for()'), (either, 'act->kind == B2L_REMOTE_SCREEN && b2l_code_asked_for()'),
+                     ('b2l_code_asked_for() ? "the phone is locked" : ', ''), (taken, 'if (!taken) {')):
+        assert driver.count(old) == 1, old
+        assert run(driver.replace(old, new), quiet=True).returncode != 0, 'not noticed: ' + new
+
+
+def run(driver, quiet=False):
     with tempfile.TemporaryDirectory() as directory:
         test = Path(directory) / 'usb.c'
         test.write_text(BEFORE + f'#include "{SHRINK.as_posix()}"\n' + driver + '\nstatic uint32_t pc_ev;\nstatic bool frames;\n' + AFTER, encoding='utf-8', newline='\n')
         program = Path(directory) / 'usb'
         subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-sign-compare', '-Wno-unused-function',
                         '-fsanitize=address,undefined', f'-I{DEV}', str(test), '-o', str(program)], check=True)
-        subprocess.run([str(program)], check=True)
+        return subprocess.run([str(program)], capture_output=quiet)
 
 
 if __name__ == '__main__':
