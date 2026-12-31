@@ -38,6 +38,8 @@
  * b2l_shub_irq=0: the hub's line, HOST_REQ, is looked at every few milliseconds, as until round 177. Else the thread sleeps until
  * the line rises, by its interrupt (iokit/Kernel/arm/B2LWakePins.h), or until somebody calls: in the dark with every sensor off that
  * was four looks a second all night, for a hub that counts the steps by itself and says so when there were some.
+ * b2l_raise= the hub's gestures that wake the phone when it is raised (1 "wake up motion", 2 "pick up", 3 by itself; 0: there is
+ * no such thing, and Settings has no switch for it). Nothing of it runs until that switch is on (docs/raise-to-wake.md).
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -67,6 +69,7 @@
 #include "ssp/b2l_shub_model.h"
 #include "ssp/b2l_moving.h"
 #include "ssp/b2l_steps.h"
+#include "ssp/b2l_raise.h"
 #include "ssp/b2l_shub_slot.h"
 #include "ssp/b2l_hub_supply.h"
 #include "ssp/b2l_shub_told.h"
@@ -95,6 +98,7 @@ extern void b2l_wake_pin_kick(unsigned pin);
 extern bool b2l_wake_pin_tells(unsigned pin);
 extern bool b2l_wake_pin_dead(unsigned pin);
 extern int b2l_locationd_end(void);
+extern void b2l_sleep_end(const char *why);             /* iokit/Kernel/arm/B2LSleep.h: the programs, stopped, go on */
 
 void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);
 void b2l_pins_low(volatile uint32_t *bank, unsigned pin);
@@ -104,6 +108,9 @@ void b2l_shub_interval(int sensor, uint32_t interval_us);
 void b2l_shub_quiesce(void);
 int b2l_shub_tells_locationd(void);
 void b2l_shub_locationd_started(void);
+int b2l_shub_raise_can(void);
+void b2l_shub_raise_want(int on);
+int b2l_shub_raise_wait(uint32_t *number);
 
 #define say(...)                b2l_diag_record("B2L SHUB: " __VA_ARGS__)
 
@@ -211,6 +218,7 @@ static const uint8_t mag_matrix[27] = {
 #define TURNS_SAID              24
 #define FIELDS_SAID             12
 #define TWISTS_SAID             6u              /* lots of steps that told nothing of the gyroscope's axes */
+#define GESTURES_SAID           12u
 
 /* Filled by the script; volatile, because a compiler sees only zeros here. */
 __attribute__((used, aligned(16)))
@@ -241,11 +249,18 @@ static struct b2l_shub_cal cal;                         /* what the hub learned:
 static bool cal_new;                                    /* more than the disk has */
 static uint64_t cal_after_ms;                           /* not written before this */
 static uint64_t panel_now, panel_told;                  /* brightness << 32 | the dark part, 1/10000; 0: not known, not told */
+static uint32_t raise_kinds = B2L_RAISE_DEFAULT;        /* b2l_raise= */
+static volatile bool raise_can;                         /* the hub has such a gesture, or is not known yet not to */
+static volatile bool raise_asked;                       /* SpringBoard's switch */
+static struct b2l_raise lift;                           /* the hub's thread's */
+static volatile bool lift_changed;                      /* what the hub is to look for is another now */
 
 static LCK_GRP_DECLARE(shub_grp, "b2l_shub");
 static LCK_SPIN_DECLARE(pins_lock, &shub_grp);
 static LCK_MTX_DECLARE(turn_lock, &shub_grp);           /* the orientation: the hub's thread and the device's reader */
 static int turn_now, turn_told;
+static LCK_MTX_DECLARE(raise_lock, &shub_grp);          /* the raises: the hub's thread and SpringBoard's reader */
+static uint32_t raise_number, raise_told;
 
 static inline uint32_t
 reg_get(vm_offset_t base, uint32_t off)
@@ -1161,6 +1176,57 @@ steps_tell(uint64_t now)
 	}
 }
 
+/* the phone was raised: to who waits for it */
+static void
+raise_tell(void)
+{
+	lck_mtx_lock(&raise_lock);
+	raise_number++;
+	wakeup(&raise_number);
+	lck_mtx_unlock(&raise_lock);
+	b2l_sleep_end("the phone was raised");
+}
+
+/* the hub speaks of a gesture */
+static void
+on_gesture(unsigned kind, uint8_t value, uint64_t ms)
+{
+	static uint32_t said;
+	const uint64_t after = ms - lift.on_ms[kind];
+	const uint32_t before = lift.given_up;
+	const bool raised = b2l_raise_event(&lift, kind, value, dark_since_ms != 0, ms);
+
+	lift_changed = true;
+	if (raised) {
+		raise_tell();
+	}
+	if (said < GESTURES_SAID) {
+		said++;
+		say("raise to wake: \"%s\", value %u, %llu ms after it was asked for: %s\n", kind == 0 ? "wake up motion" : "pick up", value, after,
+		    raised ? "raised" : lift.pose_ms != 0 ? "how is it held?" : "not counted");
+	}
+	if (lift.given_up != before) {
+		say("raise to wake: that gesture is told as soon as it is asked for, %u times: left alone until the next boot\n", B2L_RAISE_HASTY_MOST);
+	}
+}
+
+/* the accelerometer after a "pick up" */
+static void
+on_pose(const int32_t v[3], uint64_t ms)
+{
+	static uint32_t said;
+	const bool raised = b2l_raise_pose(&lift, v, ms);
+
+	if (raised) {
+		raise_tell();
+	}
+	lift_changed |= lift.pose_ms == 0;
+	if (lift.pose_ms == 0 && said < GESTURES_SAID) {
+		said++;
+		say("raise to wake: held at %d %d %d /1000 g: %s\n", v[0] * 125 / 8192, v[1] * 125 / 8192, v[2] * 125 / 8192, raised ? "raised" : "not looked at");
+	}
+}
+
 static void
 on_sample(void *ctx __unused, const struct shub_sample *s)
 {
@@ -1171,6 +1237,12 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 
 	while (sensor < B2L_SENSORS && b2l_sensor_ssp[sensor] != s->sensor) {
 		sensor++;
+	}
+	for (unsigned kind = 0; kind < B2L_RAISE_KINDS; kind++) {
+		if (b2l_raise_ssp[kind] == s->sensor) {
+			on_gesture(kind, s->data[0], ms);
+			return;
+		}
 	}
 	if (sensor == B2L_SENSORS) {
 		return;
@@ -1201,6 +1273,9 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 	}
 	if (sensor == B2L_SENSOR_ACCEL) {
 		swing_note(v, s->time);
+		if (lift.pose_ms != 0) {
+			on_pose(v, ms);
+		}
 	}
 	if (sensor == B2L_SENSOR_ACCEL && turning < 2 && b2l_turn_step(&turn, v, ms, turning == 1)) {
 		on_turn(turn.now);
@@ -1437,6 +1512,7 @@ ssp_start(void)
 
 	memset(&ssp, 0, sizeof(ssp));
 	memset(period, 0, sizeof(period));
+	b2l_raise_forget(&lift);
 	pump(INIT_DONE_MS, init_seen);
 	if (!ssp_cmd(SSP_WHOAMI, SSP_AP2HUB_READ, b, 1) || b[0] != SSP_WHOAMI_ANSWER) {
 		say("the program is not the sensors' (%02x, not 55)\n", b[0]);
@@ -1604,14 +1680,16 @@ bring_up(void)
 static bool
 set_rates(bool dark)
 {
+	const bool looks = b2l_raise_looks(&lift, dark, now_ms());
 	bool all = true;
 
 	for (unsigned n = 0; n < B2L_SENSORS; n++) {
 		/* the light first: iOS waits for it with the display just lit */
 		const unsigned i = n == 0 ? B2L_SENSOR_LIGHT : n <= B2L_SENSOR_LIGHT ? n - 1 : n;
 		const uint8_t id = b2l_sensor_ssp[i];
+		const uint32_t asked = b2l_shub_period(i, interval_us[i], given, dark);
 		const uint32_t ms = (ssp.found & (1ull << id)) == 0 ? 0 :
-		    b2l_shub_period(i, interval_us[i], given, dark);
+		    i == B2L_SENSOR_ACCEL && looks && (asked == 0 || asked > B2L_RAISE_POSE_MS) ? B2L_RAISE_POSE_MS : asked;
 		uint8_t b[10] = { id };
 		bool ok;
 
@@ -1642,6 +1720,36 @@ set_rates(bool dark)
 	}
 	/* (dark because the phone is at an ear is no rest: the hub says when the ear is gone) */
 	look_ms = b2l_shub_look_ms(period, dark && period[B2L_SENSOR_PROXIMITY] == 0);
+	return all;
+}
+
+/* the gestures the hub looks for by itself: only in the dark, and only while the switch in Settings is on */
+static bool
+raise_rates(bool dark)
+{
+	static bool said;
+	const uint32_t want = b2l_raise_wants(&lift, raise_asked, dark, now_ms());
+	bool all = true;
+
+	for (unsigned kind = 0; kind < B2L_RAISE_KINDS; kind++) {
+		uint8_t b[10] = { b2l_raise_ssp[kind] };
+		const bool on = (want >> kind & 1) != 0;
+
+		if (on == ((lift.on >> kind & 1) != 0)) {
+			continue;
+		}
+		shub_put32(b + 1, B2L_RAISE_PERIOD_MS);
+		if (ssp_cmd(on ? SSP_SENSOR_ADD : SSP_SENSOR_REMOVE, SSP_AP2HUB_WRITE, b, on ? sizeof(b) : 5)) {
+			b2l_raise_told(&lift, kind, on, now_ms());
+		} else {
+			all = false;
+		}
+	}
+	if (lift.on != 0 && !said) {
+		said = true;
+		say("raise to wake: with the display off the hub looks for %s%s%s\n", (lift.on & B2L_RAISE_MOTION) != 0 ? "its \"wake up motion\"" : "",
+		    lift.on == B2L_RAISE_DEFAULT ? " and " : "", (lift.on & B2L_RAISE_PICK_UP) != 0 ? "\"pick up\"" : "");
+	}
 	return all;
 }
 
@@ -1831,16 +1939,16 @@ light_late(uint64_t now)
 	return asked != 0 && !light_old_sent && now - asked >= LIGHT_LATE_MS && light_at_ms != 0 && now - light_at_ms <= LIGHT_OLD_MS;
 }
 
-/* what ends the thread's listening: the display lit, a light reading that iOS waits for, the satellites' work */
+/* what ends the thread's listening: the display lit, a gesture, a light reading that iOS waits for, the satellites' work */
 static bool
 thread_wanted(void)
 {
-	return screen_came || light_late(now_ms()) || gnss_wants();
+	return screen_came || lift_changed || light_late(now_ms()) || gnss_wants();
 }
 
 /*
  * Round 177: in the dark, with the hub's line believed. Asleep until the line rises or somebody calls, or until the steps are to be told,
- * a walk is over, or a change the hub did not take is to be tried again (`tried`); then what the hub has is read, and that is all.
+ * a walk is over, a gesture is to be asked for again, or a change the hub did not take is to be tried again (`tried`); then what the hub has is read, and that is all.
  */
 static void
 dark_rest(uint64_t tried)
@@ -1857,6 +1965,7 @@ dark_rest(uint64_t tried)
 	if (moving.kind != B2L_MOVING_UNKNOWN && moving.last_ms + B2L_MOVING_END_MS < at) {
 		at = moving.last_ms + B2L_MOVING_END_MS;
 	}
+	at = b2l_raise_next(&lift, raise_asked, now, at);
 	if (!host_req() && !thread_wanted() && !stopped) {
 		nap(at > now ? (uint32_t)(at - now) + 1 : 1);
 	}
@@ -1876,7 +1985,7 @@ run(bool *marked)
 
 	gnss_hub_runs();
 	while (!stopped) {
-		screen_came = false;                    /* before what it is about is read */
+		screen_came = lift_changed = false;     /* before what they are about is read */
 		const uint64_t off = dark_since_ms, now = now_ms();
 		const bool dark = off != 0 && now >= off + WAKE_SETTLE_MS;
 		/* a screen dark because the phone is at an ear is no sleep: the hub has to say when the ear is gone */
@@ -1892,7 +2001,9 @@ run(bool *marked)
 			accel_at_ms = now;
 		}
 		if (tried == 0 || now - tried >= 1000) {
-			tried = set_rates(dark) ? 0 : now;
+			const bool all = set_rates(dark);
+
+			tried = raise_rates(dark) && all ? 0 : now;
 		}
 		if (light_late(now)) {
 			/* The sensor needs its time after the dark. The last reading, minutes old at most, is nearer the room than
@@ -1993,6 +2104,10 @@ live(const char mark)
 				}
 				given &= have;
 				published = true;
+				for (unsigned kind = 0; kind < B2L_RAISE_KINDS; kind++) {
+					lift.may |= (ssp.found & (1ull << b2l_raise_ssp[kind])) != 0 ? raise_kinds & 1u << kind : 0;
+				}
+				raise_can = lift.may != 0;
 				tell_motion(true);
 				b2l_hid_sensors_publish(given);
 			}
@@ -2055,6 +2170,7 @@ hub_thread(void *arg __unused, wait_result_t wait __unused)
 			live(mark);
 		}
 	}
+	raise_can = false;
 	tell_motion(false);
 	while (told_at != 0 && !stopped) {
 		IOSleep(500);
@@ -2077,6 +2193,44 @@ b2l_shub_screen(int on)
 		screen_came = true;
 		call_thread();
 	}
+}
+
+/* ---- raise to wake: bsd/dev/b2l_home_screen.c, for SpringBoard ---- */
+
+/* Is there such a thing? From the phone's start until the hub is known not to have it, or is given up. */
+int
+b2l_shub_raise_can(void)
+{
+	return raise_can;
+}
+
+void
+b2l_shub_raise_want(int on)
+{
+	lck_mtx_lock(&raise_lock);
+	raise_asked = on != 0;
+	raise_told = raise_number;              /* (one from before is over) */
+	lck_mtx_unlock(&raise_lock);
+	lift_changed = true;
+	call_thread();                          /* (in the dark it sleeps up to a quarter of a minute) */
+}
+
+/* Asleep until the phone is raised. 0, or why the wait ended */
+int
+b2l_shub_raise_wait(uint32_t *number)
+{
+	int error = 0;
+
+	lck_mtx_lock(&raise_lock);
+	while (error == 0 && raise_number == raise_told) {
+		error = msleep(&raise_number, &raise_lock, PZERO | PCATCH, "b2l_raise", NULL);
+	}
+	if (error == 0) {
+		raise_told = raise_number;
+	}
+	*number = raise_number;
+	lck_mtx_unlock(&raise_lock);
+	return error;
 }
 
 /* iokit/Kernel/arm/hid/B2LHIDSensors.h: the shortest interval any client of a service wants, in microseconds; 0: none */
@@ -2184,6 +2338,8 @@ b2l_shub_init(void)
 	PE_parse_boot_argn("b2l_motion", &motion, sizeof(motion));
 	PE_parse_boot_argn("b2l_shub_irq", &by_pin, sizeof(by_pin));
 	PE_parse_boot_argn("b2l_motion_early", &early, sizeof(early));
+	PE_parse_boot_argn("b2l_raise", &raise_kinds, sizeof(raise_kinds));
+	raise_kinds &= B2L_RAISE_DEFAULT;
 	if (on != 1 || b2l_shub_slot_image.length == 0) {
 		say("%s: no sensors, as before\n", on != 1 ? "b2l_shub=0" : "the image's firmware slot is empty (a public image)");
 		return;
@@ -2200,6 +2356,7 @@ b2l_shub_init(void)
 		say("no thread: no sensors\n");
 		return;
 	}
+	raise_can = raise_kinds != 0;
 	thread_set_thread_name(thread, "b2l sensors"); b2l_light_thread(thread);
 	thread_deallocate(thread);
 }

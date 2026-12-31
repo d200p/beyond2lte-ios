@@ -17,6 +17,8 @@
  *
  * kern.b2l_island: where the camera's hole is, for the Dynamic Island around it (userspace/b2l-island.h; "island" on the USB console
  * changes it on the running phone, for the eye to judge).
+ * kern.b2l_raise: raise to wake (bsd/dev/b2l_shub.c, userspace/b2l-raise.h). Written 1 while the switch in Settings is on; a read
+ * waits until the phone is raised with its display off. kern.b2l_raise_can, for Settings too: is there a sensor hub that tells it?
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -41,6 +43,9 @@ extern void b2l_low_power_set(int on);          /* iokit/Kernel/arm/B2LMali.cpp 
 extern int b2l_low_power(void);
 extern bool b2l_fb_always_on(const uint8_t *grey, uint32_t rows, uint32_t top);         /* B2LFramebuffer.cpp */
 extern uint32_t b2l_fb_panel_rows(void);
+extern int b2l_shub_raise_can(void);            /* bsd/dev/b2l_shub.c */
+extern void b2l_shub_raise_want(int on);
+extern int b2l_shub_raise_wait(uint32_t *number);
 void b2l_home_screen_display(int off);          /* from there, at every change */
 void b2l_home_screen_weak(int level);           /* B2LBattery.cpp, at every reading */
 
@@ -112,6 +117,50 @@ sysctl_low_power SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern, OID_AUTO, b2l_low_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_low_power, "I",
     "Low Power Mode, as SpringBoard says");
+
+static int
+sysctl_raise SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t number = 0;
+	int on = 0;
+	int error;
+
+	if (!from_springboard()) {
+		return EPERM;
+	}
+	if (req->newptr != USER_ADDR_NULL) {
+		error = SYSCTL_IN(req, &on, sizeof(on));
+		if (error != 0) {
+			return error;
+		}
+		if (on != 0 && on != 1) {
+			return EINVAL;
+		}
+		b2l_shub_raise_want(on);
+		return 0;
+	}
+	if (req->oldptr == USER_ADDR_NULL || req->oldlen < sizeof(number)) {
+		return EINVAL;          /* (a question for the size alone does not wait) */
+	}
+	error = b2l_shub_raise_wait(&number);
+	return error != 0 ? error : SYSCTL_OUT(req, &number, sizeof(number));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, b2l_raise, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_raise, "I",
+    "raise to wake: the switch, and the raises");
+
+static int
+sysctl_raise_can SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const int can = b2l_shub_raise_can();
+
+	return req->newptr != USER_ADDR_NULL ? EPERM : SYSCTL_OUT(req, &can, sizeof(can));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, b2l_raise_can, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_raise_can, "I",
+    "the sensor hub tells when the phone is raised");
 
 static uint64_t
 now_us(void)

@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for file, content in (("driver.h", text), ("hub_test.c", hub), ("gnss_scenes_hub.h", head), ("gnss_scenes_program.h", tail)):
             (folder / file).write_text(content, encoding="utf-8", newline="\n")
         exe = folder / "gnss_test"
-        subprocess.run(["cc", *FLAGS, *more, *(x for i in (folder, DEV / "ssp", DEV / "mfc", ROOT / "tests/mfc") for x in ("-I", str(i))),
+        subprocess.run(["cc", *FLAGS, *more, *(x for i in (folder, TESTS, DEV / "ssp", DEV / "mfc", ROOT / "tests/mfc") for x in ("-I", str(i))),
                         str(folder / "hub_test.c"), "-o", str(exe)], check=True)
         return exe
 

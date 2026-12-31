@@ -291,6 +291,7 @@ In the log: `B2L SHUB: the hub counts steps`, `B2L HID: step counter's first mes
 | `b2l_motion_early=0` | locationd is told at the fourth minute in every start, and started again for it |
 | `b2l_motion=N` | who is told of the motion sensors: 1 the apps, 2 locationd, 3 both (default), 0 nobody |
 | `b2l_shub_turn=N` | 1 swaps the two landscapes, 2 leaves the orientation out |
+| `b2l_raise=N` | the gestures of [raise to wake](raise-to-wake.md): 1 "wake up motion", 2 "pick up", 3 both (default), 0 there is no such switch |
 
 ## Two drivers, one register
 
@@ -306,7 +307,8 @@ drivers at once could undo each other's. All three now go through one lock
   satellite side for one program, with this driver's thread as the only one
   that speaks to the hub ([location](location.md)). Nobody has a position from
   it without Broadcom's closed program.
-- The gestures the hub offers: iOS takes those from its own coprocessor.
+- The gestures the hub offers, but for the one that wakes the phone when it is raised (round 177: [raise to wake](raise-to-wake.md)):
+  iOS takes those from its own coprocessor.
 
 The rest of the phone's sensors, by its device tree:
 

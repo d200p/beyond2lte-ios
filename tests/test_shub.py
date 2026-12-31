@@ -27,7 +27,8 @@ driver = driver.replace("              1000000u\n", "              200u\n")     
 SCENES = ["whole", "swap", "silence", "exception", "no-mag", "stuck-lock", "light", "off", "empty", "damaged", "tried-once", "tried-twice",
           "other-kernel", "gate-shut", "mute", "not-sensors", "bus-stuck", "falls-silent", "cold", "cold-left", "pmic-silent", "rail-late",
           "falls-often", "no-times", "told-once", "told-twice", "cold-mute", "home-late", "told-falls", "told-late", "off-in-start", "off-between", "deaf", "looked-at", "pin-dead",
-          "early", "early-first", "early-later", "early-often", "early-mute", "early-never", "early-twice", "early-off"]
+          "early", "early-first", "early-later", "early-often", "early-mute", "early-never", "early-twice", "early-off",
+          "raise", "raise-looks", "raise-one", "raise-pick", "raise-none", "raise-arg"]
 MUTANTS = [
     ("told early by a kernel that has not tried the old way", "early-first", "    mark_read(B2L_MOTION_MARK_PATH) != B2L_SHUB_MARK_DONE) {", "    false) {"),
     ("told early with no mark on the disk", "early", "\tmark_write(B2L_EARLY_MARK_PATH, mark);\n", ""),
@@ -127,6 +128,19 @@ MUTANTS = [
     ("the line's interrupt taken away by a new start", "silence", "\tif (((reg_get(alive, GPA1 + PIN_CON) >> (4 * PIN_HOST_REQ)) & 0xf) != 0xf) {", "\tif (true) {"),
     ("no old reading while the sensor starts", "whole", "\t\tif (light_late(now)) {", "\t\tif (false) {"),
     ("the light only when it differs", "whole", "due = interval_us[sensor] != 0 || shub_hid_als_due(", "due = shub_hid_als_due("),
+    ("raise to wake without its switch", "raise", "b2l_raise_wants(&lift, raise_asked, dark, now_ms())", "b2l_raise_wants(&lift, true, dark, now_ms())"),
+    ("the gestures asked for again only when the rest is over", "raise", "\tat = b2l_raise_next(&lift, raise_asked, now, at);\n", ""),
+    ("the display lit and the thread at the wire", "raise", "\t\tb2l_wake_pin_kick(WAKE_HOST_REQ);\n", ""),
+    ("the switch heard only when the rest is over", "raise", "\tlift_changed = true;\n\tcall_thread(); ", "\t"),
+    ("a raise that leaves the programs asleep", "raise", "\tb2l_sleep_end(\"the phone was raised\");\n", ""),
+    ("the gestures not asked for again after a fall", "raise", "\tb2l_raise_forget(&lift);\n", ""),
+    ("a raise nobody is told of", "raise", "\twakeup(&raise_number);\n", ""),
+    ("one raise told twice", "raise", "\t\traise_told = raise_number;\n\t}\n\t*number", "\t}\n\t*number"),
+    ("the pose not looked at", "raise", "\t\tif (lift.pose_ms != 0) {\n\t\t\ton_pose(v, ms);\n\t\t}\n", ""),
+    ("the accelerometer slow for the pose", "raise", "(asked == 0 || asked > B2L_RAISE_POSE_MS) ? B2L_RAISE_POSE_MS : asked", "asked == 0 ? 1000u : asked"),
+    ("Settings has the switch for a hub without the gesture", "raise-none", "\t\t\t\traise_can = lift.may != 0;\n", ""),
+    ("Settings has the switch for a hub given up", "mute", "\traise_can = false;\n", ""),
+    ("a gesture against the argument", "raise-one", "raise_kinds & 1u << kind : 0", "1u << kind : 0"),
     ("the time sent once", "whole", "\t\t\ttimed = now;\n\t\t\tsend_time();\n", "\t\t\ttimed = now;\n"),
 ]
 
@@ -135,7 +149,7 @@ def build(folder, text, *more):
     folder.mkdir()
     (folder / "driver.h").write_text(text, encoding="utf-8", newline="\n")
     exe = folder / "shub_test"
-    subprocess.run(["cc", *FLAGS, *more, *(x for i in (folder, DEV / "ssp", DEV / "mfc", ROOT / "tests/mfc") for x in ("-I", str(i))),
+    subprocess.run(["cc", *FLAGS, *more, *(x for i in (folder, TESTS, DEV / "ssp", DEV / "mfc", ROOT / "tests/mfc") for x in ("-I", str(i))),
                     str(TESTS / "driver_test.c"), "-o", str(exe)], check=True)
     return exe
 

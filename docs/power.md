@@ -591,7 +591,7 @@ if it set none. What ends it: a key or two taps, the socket, a cable, somebody w
     B2L SLEEP: not begun: iOS wants to be awake in a moment
 
 **What it cannot do.** The clocks do not stop, unlike on an iPhone: for a program the time has passed in one step. One that watches others by that
-clock could think them stuck. Neither raising the phone nor a step wakes it; the hub counts the steps meanwhile.
+clock could think them stuck. A step does not wake it, the hub counts them meanwhile; raising the phone does, with its switch on ([raise to wake](raise-to-wake.md)).
 
 **The way back.** The root domain's watchdog is stopped during the wait, as for a real sleep. The chip's (30 s) is not: a kernel that stands still is started again.
 

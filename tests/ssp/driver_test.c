@@ -53,8 +53,8 @@ static void IOSleep(unsigned ms) { for (; ms > 1000; ms -= 1000) { passes(100000
 #define event_t const volatile void *
 #define THREAD_UNINT 0
 #define THREAD_CONTINUE_NULL NULL
-static const volatile void *slept_on; static uint64_t sleep_ns;
-static void assert_wait_timeout(event_t on, int how, unsigned n, uint64_t scale) { (void)how; slept_on = on; sleep_ns = n * scale; }
+static uint64_t naps; static const volatile void *slept_on; static uint64_t sleep_ns;
+static void assert_wait_timeout(event_t on, int how, unsigned n, uint64_t scale) { (void)how; slept_on = on; sleep_ns = n * scale; naps++; }
 static int thread_block(void *c) { (void)c; for (; slept_on && sleep_ns; sleep_ns -= sleep_ns < 100000 ? sleep_ns : 100000) passes(sleep_ns < 100000 ? sleep_ns : 100000); slept_on = NULL; return 0; }
 static void thread_wakeup(event_t on) { if (slept_on == on) slept_on = NULL; }
 #define NOW_MS (now / 1000000)
@@ -306,7 +306,8 @@ static void ssp_in(const uint8_t *d, unsigned n)
 	if (opts == 0) {
 		uint8_t a[64] = { 0 };
 		if (cmd == 0x0F) a[0] = SCENE("not-sensors") ? 0x12 : 0x55;
-		else if (cmd == 0xF4) shub_put32(a, SCENE("no-mag") ? 0x2a3 : 0x402b3);     /* that one has no step counter either */
+		else if (cmd == 0xF4) shub_put32(a, SCENE("no-mag") ? 0x2a3 : 0x402b3),     /* that one has no step counter either */
+			a[3] |= strncmp(scene, "raise", 5) == 0 && !SCENE("raise-none") ? 8 : 0, a[4] |= strncmp(scene, "raise", 5) == 0 && !SCENE("raise-none") && !SCENE("raise-pick") ? 0x10 : 0;
 		else if (cmd == 0xF0) shub_put32(a, 21031900);
 		else if (cmd == 0xE1) a[0] = 8;
 		/* the light sensor's numbers: others at first, what was written after; the panel's count */
@@ -443,19 +444,20 @@ static void nstdby(bool high)
 }
 static bool hub_wants(void) { return hub.on && !hub.silent && hub.nout > 0 && now - hub.since > 1000000; }
 /* iokit/Kernel/arm/B2LWakePins.h (tests/test_wake_pins.py): the hub's line as an interrupt. In one scene it never comes. */
-static bool pin_kicked, pin_came, pin_is_dead; static unsigned pin_waits, pin_missed;
+static bool pin_kicked, pin_came, pin_is_dead; static unsigned pin_waits, pin_missed, sleep_ends; static uint64_t wire_left;
 static bool b2l_wake_pin_tells(unsigned pin) { CHECK(pin == 15, "pin %u", pin); return pin_came && !pin_is_dead; }
 static bool b2l_wake_pin_dead(unsigned pin) { CHECK(pin == 15, "pin %u", pin); return pin_is_dead; }
 static void b2l_wake_pin_kick(unsigned pin) { CHECK(pin == 15, "pin %u", pin); pin_kicked = true; }
 static bool b2l_wake_pin_wait(unsigned pin, uint32_t ms)
 {
-	CHECK(pin == 15 && ms >= 1 && ms <= 15001 && !lock_held && !SCENE("looked-at") && !pin_is_dead, "a wait of %u ms for pin %u", ms, pin);
+	CHECK(pin == 15 && ms >= 1 && ms <= 15001 && !lock_held && !SCENE("looked-at") && !SCENE("raise-looks") && !pin_is_dead, "a wait of %u ms for pin %u", ms, pin);
 	if (pin_waits++ == 0) gpa1_con |= 0xf0000000u;          /* asked for once: whoever takes it away has no interrupt any more */
 	for (uint64_t left = ms * 1000000ull; left != 0 && !pin_kicked && (!hub_wants() || SCENE("pin-dead") || gpa1_con >> 28 != 0xf);) {
 		const uint64_t part = left < 100000 ? left : 100000;
 		passes(part); left -= part;
 	}
 	pin_kicked = false;
+	if (!wire_left) wire_left = now;
 	if (SCENE("pin-dead")) pin_is_dead = hub_wants() && ++pin_missed >= 3;
 	else pin_came |= hub_wants();
 	return hub_wants();
@@ -509,6 +511,7 @@ static uint8_t slave_byte(uint8_t out)
 	CHECK(out == 0, "the write's tail");
 	return i == 3 + tr.len ? (uint8_t)tr.take : (uint8_t)(tr.take >> 8);
 }
+static uint64_t gestures; static bool hasty;             /* made by whoever holds the phone, for the hub to tell; hasty: told whenever it is asked */
 static uint8_t near = 1; static uint64_t clock_jumps;
 #define HUB_STEPS 18
 static bool walking; static unsigned walked;             /* a step every 600 ms, and how many the hub has told */
@@ -526,6 +529,7 @@ static void sample(int s)
 	else if (s == SSP_LIGHT) { shub_put32(d, 120 + (hub.sent[s] / 5) * 500); shub_put32(d + 4, 4000); }
 	else if (s == SSP_PROXIMITY) { d[0] = near; put16(d + 1, 300); }
 	else if (s == HUB_STEPS) { shub_put32(d, 1); walked++; }
+	else if (s == 27 || s == 36) { d[0] = 1; gestures &= ~(1ull << s); }
 	n += ssp_sample_size[s];
 	{       /* the hub's own time of the sample; after the second setting its clock is made to jump, and later to rave */
 		uint64_t t = SCENE("no-times") ? 0x1111111111111111ull : hub.clock + (now - hub.clock_at);
@@ -560,7 +564,7 @@ static void passes(uint64_t ns)
 		now = to > now ? to : now;
 		if (hub.on && hub.app && hub.baud && !hub.silent && !tr.on)
 			for (int s = 0; s < SSP_SENSORS; s++)
-				if (hub.period[s] && hub.next[s] <= now) { hub.next[s] = now + (s == HUB_STEPS ? 600 : hub.period[s]) * 1000000ull; if (s != HUB_STEPS || walking) sample(s); }
+				if (hub.period[s] && hub.next[s] <= now) { hub.next[s] = now + (s == HUB_STEPS ? 600 : hub.period[s]) * 1000000ull; if (s == 27 || s == 36 ? (gestures >> s & 1) || (hasty && s == 36) : s != HUB_STEPS || walking) sample(s); }
 		if (!in_step && now >= next_step && !lock_held) { in_step = true; steps(); in_step = false; }
 		if (tr.on) { now = end > now ? end : now; break; }
 	}
@@ -635,13 +639,13 @@ static void b2l_hid_steps(uint64_t t, const uint8_t *m, uint32_t n)
 	CHECK(total == told_steps + m[36] && total <= walked && m[36] >= 4 && m[36] <= 6, "%u steps, %u of them new, after %u; %u walked", total, m[36], told_steps, walked);
 	told_steps = total; step_messages++; steps_at = t;
 }
-static int arg_shub = -1, arg_hid = -1, arg_turn = -1, arg_ldo = -1, arg_motion = -1;
+static int arg_shub = -1, arg_hid = -1, arg_turn = -1, arg_ldo = -1, arg_motion = -1, arg_raise = -1;
 int PE_parse_boot_argn(const char *name, void *value, int size)
 {
 	const int v = strcmp(name, "b2l_shub") == 0 ? arg_shub : strcmp(name, "b2l_shub_hid") == 0 ? arg_hid : strcmp(name, "b2l_shub_turn") == 0 ? arg_turn :
-	    strcmp(name, "b2l_shub_ldo") == 0 ? arg_ldo : strcmp(name, "b2l_motion") == 0 ? arg_motion : strcmp(name, "b2l_shub_irq") == 0 && SCENE("looked-at") ? 0 :
+	    strcmp(name, "b2l_shub_ldo") == 0 ? arg_ldo : strcmp(name, "b2l_motion") == 0 ? arg_motion : strcmp(name, "b2l_shub_irq") == 0 && (SCENE("looked-at") || SCENE("raise-looks")) ? 0 :
 	    strcmp(name, "b2l_motion_early") == 0 ? (SCENE("early-off") ? 0 : -1) :
-	    strcmp(name, "b2l_gnss") == 0 ? 0 : -1;
+	    strcmp(name, "b2l_raise") == 0 ? arg_raise : strcmp(name, "b2l_gnss") == 0 ? 0 : -1;
 	CHECK(size == 4, "an argument of %d bytes", size);
 	if (v >= 0) memcpy(value, &v, 4);
 	return v >= 0;
@@ -660,8 +664,9 @@ static void thread_terminate(thread_t t) { (void)t; thread_ended = true; }
 static int mutex_held;
 void lck_mtx_lock(int *l) { (void)l; CHECK(!mutex_held, "the mutex taken twice"); mutex_held = 1; }
 void lck_mtx_unlock(int *l) { (void)l; CHECK(mutex_held, "a mutex not held let go"); mutex_held = 0; }
-static unsigned wakeups;
-static void wakeup(void *e) { (void)e; wakeups++; }
+static unsigned wakeups; static uint64_t woken_at;
+static void wakeup(void *e) { (void)e; wakeups++; woken_at = now; }
+void b2l_sleep_end(const char *why) { (void)why; CHECK(!mutex_held, "the sleep ended with a mutex held"); sleep_ends++; }
 static int msleep(void *e, int *l, int pri, const char *what, void *ts) { (void)e; (void)l; (void)what; (void)ts; CHECK(pri & PCATCH, "a wait no signal ends"); return EINTR; }
 static long long uio_resid(struct uio *u) { return u->left; }
 static void uio_setresid(struct uio *u, long long n) { u->left = n; }
@@ -757,10 +762,12 @@ static unsigned step, seen[6];
 #define NEAR_(a, b, d) ((a) - (b) <= (d) && (b) - (a) <= (d))
 #define AFTER(ms) next_step = now + (uint64_t)(ms) * 1000000; break
 static unsigned waits_then;
+#include "raise_scenes.h"
 static uint64_t uses_then;
 static void steps(void)
 {
 	if (thread_body == NULL) return;
+	if (strncmp(scene, "raise", 5) == 0) { raise_steps(); return; }
 	switch (step++) {
 	case 0:                                                 /* 39 s: the hub has not been touched */
 		CHECK(*sysctl_b2l_sensors == 0, "iOS is told of sensors before the hub has them: %x", *sysctl_b2l_sensors);
@@ -990,6 +997,8 @@ int main(int argc, char **argv)
 	if (SCENE("swap")) arg_turn = 1, arg_motion = 1;
 	if (SCENE("light")) arg_motion = 0;
 	if (SCENE("off")) arg_shub = 0;
+	if (SCENE("raise-arg")) arg_raise = 0;
+	if (SCENE("raise-one")) arg_raise = 1;
 	if (SCENE("light")) arg_hid = 0x3f;
 	if (SCENE("cold") || SCENE("rail-late") || SCENE("cold-mute") || SCENE("cold-left")) rail = 0x2C, gph0_con = 0x22110000;       /* no Linux was there before */
 	if (SCENE("cold-left")) arg_ldo = 0;
@@ -1039,6 +1048,7 @@ int main(int argc, char **argv)
 	if (SCENE("off-in-start")) next_step = 40010000000ull;          /* the supply is there, standby about to be left */
 	thread_body(NULL, 0);
 	CHECK(thread_ended, "the thread goes on");
+	CHECK(!b2l_shub_raise_can(), "the switch in Settings for a hub nobody runs");
 	if (SCENE("told-once")) CHECK(settings_seen[0xCD] == 1 && settings[0xCD][0] == 0x44 && settings_seen[0x46] == 1 && settings[0x46][0] == 0x55 && !cal_writes, "the disk's not given: %u %u, %u writes", settings_seen[0xCD], settings_seen[0x46], cal_writes);
 	if (SCENE("tried-once") || SCENE("other-kernel")) CHECK(!settings_seen[0xCD] && !settings_seen[0x46], "a file that is not whole believed");
 	if (SCENE("light")) CHECK(!settings_seen[0x49], "right numbers written again");
@@ -1050,6 +1060,8 @@ int main(int argc, char **argv)
 		CHECK(pin_is_dead == SCENE("pin-dead") && pin_came == !(SCENE("pin-dead") || SCENE("looked-at")), "the hub's line: came %d, dead %d", pin_came, pin_is_dead);
 		CHECK(got_records == made_records, "%u writes of %u", got_records, made_records);
 		CHECK(strstr(lines, "is not understood from byte") != NULL, "the record nobody knows is not said");
+	} else if (strncmp(scene, "raise", 5) == 0) {
+		CHECK(step >= 1101 && !hub.on && strstr(lines, "with the display off the hub looks for") == NULL == (SCENE("raise-none") || SCENE("raise-arg")), "the scene ended at step %u", step);
 	} else if (SCENE("light")) {
 		CHECK(published == 0x3f && ev[4].n > 10 && ev[4].v[1] == 4000 && ev[5].n == 0, "light given, proximity not asked: %x, %u %u events", published, ev[4].n, ev[5].n);
 	} else if (SCENE("tried-once")) {
