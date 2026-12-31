@@ -260,6 +260,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     if ((!strcmp(name, "b2l_wifi_home") || !strcmp(name, "b2l_wifi_slow")) && size == 4) return 0;  /* round 135: not given */
     if (!strcmp(name, "b2l_wifi_dark_ms") && size == 4) return 0;  /* round 136: the default */
     if (!strcmp(name, "b2l_wifi_doze") && size == 4) return 0;     /* round 148: likewise */
+    if (!strcmp(name, "b2l_air_again") && size == 4) return 0;     /* round 177: likewise */
     if (!strcmp(name, "b2l_wifi_light") && size == 4) return 0;    /* round 144: likewise */
     if (!strcmp(name, "b2l_wifi_signal") && size == 4) return 0;
     if ((!strcmp(name, "b2l_wifi_skip") || !strcmp(name, "b2l_wifi_arp") || !strcmp(name, "b2l_wifi_manners")) && size == 4) return 0;  /* round 171 */

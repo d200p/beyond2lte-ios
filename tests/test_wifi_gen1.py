@@ -111,6 +111,7 @@ static int PE_parse_boot_argn(const char *name, void *value, unsigned size) {
         if (air150 != 7) return 0;
         *(uint32_t *)value = 0; return 1;
     }
+    if (!strcmp(name, "b2l_air_again")) return 0;      /* round 177: the default */
     if (!strcmp(name, "b2l_wifi_dark_ms")) return 0;   /* round 136: the default, 50 ms (the display is lit here) */
     if (!strcmp(name, "b2l_wifi_skip") || !strcmp(name, "b2l_wifi_arp") || !strcmp(name, "b2l_wifi_manners")) { assert(size == 4); return 0; }     /* round 171: not given */
     if (!strcmp(name, "b2l_wifi_doze")) { assert(size == 4); return 0; }     /* round 148: not given */
@@ -821,9 +822,11 @@ static void iovar15(uint32_t value) {
             assert(!q[list_at + 2] && !q[list_at + 3] && active == 100);
             on135_listed++;
         } else if (listed) {
-            assert(mode >= 26 && sta_started && listed == plan134_n);
+            /* round 177: a list that only listens, on a link in the first five minutes, is gone through three times */
+            const unsigned times177 = air150 && air_begun_n ? 3 : 1;
+            assert(mode >= 26 && sta_started && listed == plan134_n * times177);
             for (unsigned c = 0; c < listed; c++)
-                assert((unsigned)(q[list_at + 2 * c] | q[list_at + 2 * c + 1] << 8) == plan134[c]);
+                assert((unsigned)(q[list_at + 2 * c] | q[list_at + 2 * c + 1] << 8) == plan134[c % plan134_n]);
             for (unsigned b = list_at + 2 * listed; b < list_at + list_bytes; b++) assert(!q[b]);
             assert(active == (plan134_dwell ? plan134_dwell : UINT32_MAX));
             plan134_listed++;
@@ -851,7 +854,7 @@ static void iovar15(uint32_t value) {
         assert(q[ssid + 42] == 2);                                    /* any BSS type */
         /* mode 21: the third escan is active; round 135, mode 26 without b2l_wifi_slow: the bring-up has one pass,
          * the passive one, and every scan after it is iOS's (active in this model) */
-        const unsigned want_passive = mode >= 26 && slow135 != 1 ? !sta_started : !(mode >= 21 && escans18 >= 2);
+        const unsigned want_passive = air150 && listed ? 1 : mode >= 26 && slow135 != 1 ? !sta_started : !(mode >= 21 && escans18 >= 2);
         if (v2) assert(!q[55] && q[56] == want_passive && !q[57] && !q[58] && !q[59]);  /* pad, scan type (a word) */
         else assert(q[51] == want_passive);                           /* scan type (a byte) */
         assert(nprobes == UINT32_MAX && passive == 110 && home == UINT32_MAX);
@@ -1570,6 +1573,7 @@ int b2l_wifi_sta_air_take(uint16_t *chanspecs, unsigned most, unsigned *dwell_ms
     *ssid_len = 0;
     *passive = 0;
     plan134_n = air150 == 1 && air_steps == 3 ? 2 : 0;
+    *passive = plan134_n != 0;
     plan134_dwell = *dwell_ms = plan134_n ? 80 : 0;
     plan134_refuse = 0;
     for (unsigned c = 0; c < plan134_n; c++) chanspecs[c] = plan134[c];
@@ -3575,7 +3579,7 @@ int main(void) {
             assert(air_over_ms[0] < 90000 && air_over_ms[1] >= 92000 && air_over_ms[1] < 94000 && sta_heard == 5 * 4);
             assert(strstr(logs, "mode 26: scan 1 with the network joined: done after ") && strstr(logs, "0 channels "
                 "asked, 0 is all): 5 results, 4 networks (2 on 5 GHz)\n"));
-            assert(strstr(logs, "mode 26: scan 2 with the network joined: done after "));
+            assert(strstr(logs, "mode 26: scan 2 with the network joined: done after ") && strstr(logs, " 6 channels asked, 0 is all): "));
         } else if (air150 == 2) {
             assert(air_done_n == 1 && air_done_what[0] == B2L_AIR_REFUSED && scans == 1 && sta_heard == 5 * 2);
             assert(strstr(logs, "mode 26: a scan with the network joined: refused, status -2\n"));
