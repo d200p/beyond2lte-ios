@@ -3,8 +3,8 @@
  * HSI2C45 (CMGP USI03, 0x15D60000; stock DT hsi2c_45 / max77705@66) and
  * publish an AppleSmartBattery IOPMPowerSource, which powerd matches.
  *
- * What is written to the MAX77705: the charger's mode and its two current
- * limits (b2l_charge.h), its watchdog, the USB switch (b2l_socket_path.h) and
+ * What is written to the MAX77705: the charger's mode and its three current
+ * limits (b2l_charge.h, b2l_pad.h), its watchdog, the USB switch (b2l_socket_path.h) and
  * the gauge's temperature. Never a voltage, never the gauge's model. The bus itself is brought up exactly like the
  * platform UEFI HsI2cDxe does (pins GPM12-0/GPM13-0 function 2, USI mode I2C,
  * reset, 400 kHz timing from the 200 MHz input clock) unless the boot chain
@@ -40,6 +40,7 @@
 #include "b2l_clock_gates.h"
 #include "b2l_dark.h"
 #include "b2l_charge.h"
+#include "b2l_pad.h"
 #include "b2l_smc.h"
 #include "b2l_bus_free.h"
 #include "b2l_soc.h"
@@ -155,6 +156,9 @@ OSDefineMetaClassAndStructors(AppleAuthCPRelay, IOService);
 static struct b2l_smc_groups gB2LSMCGroups;
 static struct b2l_smc_limit gB2LChargeLimit;
 static uint32_t gB2LChargeUntil = 100;
+static bool gB2LOnPad;                          /* round 177: fed by a wireless pad and by nothing else */
+extern "C" bool b2l_pad_rx(uint16_t reg, uint8_t *v, bool write);       /* bsd/dev/b2l_pad.c */
+extern "C" void b2l_pad_rx_rest(void);
 
 class AppleSMC : public IOService {
 	OSDeclareDefaultStructors(AppleSMC);
@@ -408,9 +412,12 @@ AppleSmartBattery::apply(const struct b2l_battery_state *s)
 	}
 	OSDictionary *adapter = OSDictionary::withCapacity(3);
 	if (adapter) {
-		dictNumber(adapter, "FamilyCode", s->external ? (int64_t)(int32_t)0xe0004004u : 0);
-		dictNumber(adapter, "Watts", s->external ? 15 : 0);
-		adapter->setObject("IsWireless", kOSBooleanFalse);
+		/* Round 177: a pad. powerd (24B156) takes 0xe0024003 and 0xe0024004 for the wireless ones (the battery's figures it keeps for
+		 * each way of charging), and plays the chime for IsWireless. What a plain pad gives is 5 W. */
+		const bool pad = s->external && gB2LOnPad;
+		dictNumber(adapter, "FamilyCode", pad ? (int64_t)(int32_t)0xe0024003u : s->external ? (int64_t)(int32_t)0xe0004004u : 0);
+		dictNumber(adapter, "Watts", pad ? 5 : s->external ? 15 : 0);
+		adapter->setObject("IsWireless", pad ? kOSBooleanTrue : kOSBooleanFalse);
 		setPSObject("AdapterDetails", adapter);
 		adapter->release();
 	}
@@ -474,6 +481,11 @@ class B2LBattery : public IOService {
 	struct b2l_charge charge;               /* round 171: the cable's and the battery's most (b2l_charge.h) */
 	int chargeMode;                         /* boot-arg b2l_charge: 0 as the boot loader left it, 1 only said, 2 set */
 	unsigned chargeLines, gaugeLines;
+	struct b2l_pad pad;                     /* round 177: a wireless pad (b2l_pad.h) */
+	int padMode;                            /* boot-arg b2l_pad: 0 as the boot loader left it, 1 all of it, 2 the receiver is not spoken to */
+	unsigned padLines;
+	static bool padReceiver(void *ctx, uint16_t reg, uint8_t *v, bool write);
+	unsigned padStep(const struct b2l_charge_seen *seen);
 	bool cellNew, haltLeft;
 	static bool chargeRead(void *ctx, uint8_t chip, uint8_t reg, uint8_t *to);
 	static bool chargeWrite(void *ctx, uint8_t chip, uint8_t reg, uint8_t value);
@@ -616,7 +628,7 @@ B2LBattery::chargerKeepAlive(uint8_t int_ok, uint8_t details01)
 		if (keepAliveLogs++ < 8) b2l_diag_record("B2L BATTERY: charger watchdog kick failed\n");
 		return;
 	}
-	if (!b2l_chg_needs_restart(int_ok, details01) || charge.stopped) return;
+	if (!b2l_chg_needs_restart(int_ok, details01) || charge.stopped || pad.stopped) return;
 	bool restarted = readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_00, &cnfg00, 1) &&
 	    writeReg(B2L_CHG_ADDR, B2L_CHG_CNFG_00, b2l_chg_charge_mode_value(cnfg00));
 	if (keepAliveLogs++ < 64) {
@@ -1224,6 +1236,7 @@ B2LBattery::sample()
 			raw.int_ok = c[0]; raw.details00 = c[1]; raw.details01 = c[2];
 			chargerSeen = b2l_chg_seen(c);
 			seeCharger(c);
+			gB2LOnPad = b2l_pad_there(c[0], c[1]);
 			if (keepAlive) chargerKeepAlive(c[0], c[2]);
 		}
 	}
@@ -1440,13 +1453,57 @@ B2LBattery::chargeStep(const uint8_t c[3])
 	seen.percent = published ? (int)last.percent : -1;
 	seen.until = (int)__atomic_load_n(&gB2LChargeUntil, __ATOMIC_RELAXED);
 	cellNew = false;
+	/* a pad that has gone leaves the battery's limit as a cable's begins with; one that is there has the last word */
+	const bool pads = padMode != 0 && chargeMode == 2, there = pads && b2l_pad_there(c[0], c[1]);
+	unsigned soon = pads && !there ? padStep(&seen) : 0;
 	const unsigned next = b2l_charge_step(&charge, &io, &seen, chargeMode == 2, &told);
+	if (there) {
+		soon = padStep(&seen);
+	}
 	if (told && chargeLines < 120) {
 		chargeLines++;
 		b2l_diag_record("B2L CHARGE: %s%s: %u mA of the cable at most, %u to the battery%s (%s)%s; battery %d, charger %d, socket %d hundredths of a "
 		    "degree%s, %u mV\n", chargeMode == 2 ? "" : "WOULD BE ", b2l_charge_port_name((enum b2l_charge_port)charge.port), charge.cable, charge.battery,
 		    charge.stopped ? ", STOPPED" : "", charge.why != NULL ? charge.why : "", charge.gave_up ? "; THE CHIP DOES NOT TAKE IT: hands off" : "",
 		    centi[0], centi[1], centi[2], seen.warmth ? "" : " (not trusted)", last.millivolts);
+	}
+	return soon != 0 && (next == 0 || soon < next) ? soon : next;
+}
+
+/*
+ * Round 177: a wireless pad under the phone (b2l_pad.h). Boot-arg b2l_pad: 0, it charges as the boot loader left it, 525 mA and nobody
+ * looks at the temperature; 2, the receiver is not spoken to, and the 525 mA stay the most.
+ */
+bool
+B2LBattery::padReceiver(void *, uint16_t reg, uint8_t *v, bool write)
+{
+	return b2l_pad_rx(reg, v, write) || b2l_pad_rx(reg, v, write);
+}
+
+unsigned
+B2LBattery::padStep(const struct b2l_charge_seen *seen)
+{
+	const struct b2l_pad_io io = { { this, chargeRead, chargeWrite, chargeKeep, chargeWait }, padMode == 1 ? padReceiver : NULL };
+	bool told = false;
+	const unsigned meetings = pad.meetings;
+	const unsigned next = b2l_pad_step(&pad, &io, seen, &told);
+
+	b2l_pad_rx_rest();
+	if (padLines < 80 && pad.meetings > meetings && (pad.met || pad.meetings == B2L_PAD_MEETINGS)) {
+		padLines++;
+		b2l_diag_record("B2L PAD: the receiver %s (it says %02x %02x, the pad is of kind %u): %u mV out, %u mV from the coil\n", pad.met ?
+		    "knows this phone's figures" : padMode == 1 ? "DOES NOT ANSWER as it should: 525 mA at most" : "is not spoken to", pad.who[0], pad.who[1],
+		    pad.mode >> 5, pad.vout_mv, pad.vrect_mv);
+	}
+	if (told && padLines < 80) {
+		padLines++;
+		if (!pad.on) {
+			b2l_diag_record("B2L PAD: gone\n");
+		} else {
+			b2l_diag_record("B2L PAD: %u mA of the pad now, %u to the battery%s (%s)%s; battery %d hundredths of a degree%s, %u mV\n", pad.line, pad.battery,
+			    pad.stopped ? ", STOPPED" : "", pad.why != NULL ? pad.why : "", pad.gave_up ? "; THE CHIP DOES NOT TAKE IT: hands off" : "",
+			    seen->battery_c100, seen->warmth ? "" : " (not trusted)", last.millivolts);
+		}
 	}
 	return next;
 }
@@ -1609,6 +1666,9 @@ B2LBattery::haltKick()
 	if (i2c != NULL && chargeMode == 2 && !haltLeft) {
 		const struct b2l_charge_io io = { this, chargeRead, chargeWrite, chargeKeep, chargeDelay };
 		haltLeft = true;                /* nobody looks at the temperatures from here on: a computer's limits */
+		if (padMode != 0 && !pad.hot && !pad.frozen && !pad.over) {
+			b2l_pad_leave(&pad, &io);
+		}
 		b2l_charge_leave(&charge, &io);
 	}
 	if (i2c != NULL && readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3)) {
@@ -1689,6 +1749,9 @@ B2LBattery::start(IOService *provider)
 	PE_parse_boot_argn("b2l_charge", &chargeMode, sizeof(chargeMode));
 	charge.most = B2L_CHARGE_MOST;
 	PE_parse_boot_argn("b2l_charge_most", &charge.most, sizeof(charge.most));
+	padMode = 1;
+	PE_parse_boot_argn("b2l_pad", &padMode, sizeof(padMode));
+	pad.most = charge.most;
 	const char *bus = bringUpBus();
 	b2l_diag_record("B2L BATTERY: HSI2C45 %s, charger watchdog keep-alive %s\n", bus, keepAlive ? "on" : "off");
 	if (!i2c) return false;

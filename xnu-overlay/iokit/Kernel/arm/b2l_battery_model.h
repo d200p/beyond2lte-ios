@@ -61,6 +61,7 @@
 #define B2L_CHG_WDTCLR_MASK      0x03
 #define B2L_CHG_WDTCLR           0x01
 #define B2L_CHG_CHGIN_OK         0x40        /* INT_OK bit 6 */
+#define B2L_CHG_WCIN_OK          0x20
 #define B2L_CHG_DTLS_OFF         0x08
 #define B2L_CHG_DTLS_WDT_EXPIRED 0x0B
 
@@ -77,7 +78,7 @@ static inline int
 b2l_chg_needs_restart(uint8_t int_ok, uint8_t details01)
 {
     uint8_t dtls = details01 & 0x0F;
-    return (int_ok & B2L_CHG_CHGIN_OK) && dtls == B2L_CHG_DTLS_WDT_EXPIRED;
+    return (int_ok & (B2L_CHG_CHGIN_OK | B2L_CHG_WCIN_OK)) && dtls == B2L_CHG_DTLS_WDT_EXPIRED;     /* round 177: or a pad */
 }
 
 /* Round 171: the charger's two limits in mA, read back. b2l_charge.h sets them. */

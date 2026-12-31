@@ -1,0 +1,11 @@
+S10 port, round 177: a wireless pad's receiver (bsd/dev/b2l_pad.c).
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -241,6 +241,7 @@
+ bsd/dev/b2l_nfc.c optional b2l
+ bsd/dev/b2l_home_screen.c optional b2l
+ bsd/dev/b2l_haptic.c optional b2l
++bsd/dev/b2l_pad.c optional b2l
+ bsd/dev/b2l_shub.c optional b2l
+ bsd/dev/b2l_camera.c optional b2l
+ bsd/dev/b2l_try.c optional b2l

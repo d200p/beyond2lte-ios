@@ -486,3 +486,29 @@ whose question comes 11 ms after the refresh, with one picture in nine that take
 Off at the start: `pages on` over the cable begins, `pages` counts, `b2l_pages=2` has it on from the beginning and 0 does not even make the memory in
 one piece. The first word of the hardware that something is wrong ends it until the next start, and the GPU copies again. NOT yet seen on
 the phone.
+
+## Round 177: a wireless pad
+
+What happened until now with the phone on a pad: the receiver of the coil (IDT P9320) speaks Qi by itself, and the charger's second input stands
+open as the boot loader leaves it (its registers, read at every start: 525 mA at most, 550 to 900 to the battery). So it did charge, and iOS showed
+it, as a cable of 15 W. But the battery's temperature, iOS's own limit and a cell that is too high were only looked at with a cable in, and the
+receiver told the pad what arrives without this phone's own correction (the twelve figures a pad needs to tell a phone from a coin under it).
+None of it is among the chips `b2l_idle_chips` switches off: that is the coil of the old card readers.
+
+Now (`b2l_pad.h`, `bsd/dev/b2l_pad.c`, called where the cable's own rule is):
+
+- 1.5 s after the pad's voltage comes the receiver is asked who it is, given its figures and 5.5 V, each read back; then the pad is asked for 475 mA, 100 more
+  each second, up to 800 (4.4 W: what Samsung asks of a plain pad). A receiver that does not answer, or is another chip: 525, as before.
+- The battery gets 1500 mA at most, less by its temperature, by the stock phone's rows for pads, which are lower than a cable's: 1000 from 38 degrees (and 600
+  mA of the pad, 450 with the display on), 750 from 41 and nothing over 4.0 V, nothing from 45; 750 under 15, 330 under 5, nothing at 0.
+- It stops at iOS's limit; the phone then lives on the pad and the battery is left alone.
+- With a cable in as well the cable has the word and the pad's limit is at rest (425 mA).
+- iOS is told that it is wireless, 5 W.
+
+What it does not do: the faster ways (9 V and more), which want Samsung's words to Samsung's pads; charging something else from the phone's back.
+
+    B2L PAD: the receiver knows this phone's figures (it says 20 .., the pad is of kind 2): 5500 mV out, ... mV from the coil
+    B2L PAD: 800 mA of the pad now, 1500 to the battery (a plain pad); battery 2714 hundredths of a degree, 3942 mV
+    B2L PAD: gone
+
+`b2l_pad=2`: the receiver is not spoken to, 525 mA at most, the temperatures all the same. `b2l_pad=0`: as it was before this round.
