@@ -69,6 +69,7 @@ static int dark; static int b2l_fb_display_is_off() { return dark; }
 static int saving; static int b2l_low_power() { return saving; }        /* round 171: Low Power Mode */
 static int weak; static int b2l_battery_weak() { return weak; } static int cell = 2500; static bool b2l_battery_temperature_centi(int *to) { *to = cell; return true; }     /* round 175 */
 static bool films; static bool b2l_camera_streams() { return films; }
+static bool gB2LVideoOn; static uint32_t b2l_mfc_encoded_ms_ago() { return 5000; }      /* round 177: tests/test_mem_ease.py */
 static void b2l_cores_want(bool) {}
 static uint32_t b2l_report_apart(uint32_t v) { return v; }
 static uint64_t drawn_at; static uint32_t b2l_fb_still_ms();
@@ -76,7 +77,7 @@ static unsigned b2l_cpu_load_each(uint64_t *busy, uint64_t *idle, unsigned slots
 struct B2LMali {
 	bool acpmReady = true, tmuReady = true, panelSleeps = false; volatile bool coresOn = false; IOLock *runtimeLock = nullptr;
 	static uint64_t nowNS() { static uint64_t last; static unsigned same; same = last == t ? same + 1 : 0; last = t; assert(same < 10000); return t; }  /* (a thread that never sleeps) */
-	void lockRuntime() {} void memoryClock() {} void blockRests() {} void sleepMemory(bool) {} void displayLook(bool still) { assert(still == slow); } bool slow = false; void stillMemory(bool r) { slow = r; }
+	void lockRuntime() {} void memoryClock() {} void blockRests() {} void sleepMemory(bool) {} void displayLook(bool still) { assert(still == slow); } bool slow = false; void stillMemory(bool r) { slow = r; } void memoryLook(bool may) { assert(!may || (!films && !gB2LVideoOn)); mays += may; } unsigned mays = 0;
 	void readTemperatures(int *to);
 	bool setCluster(unsigned cluster, uint32_t khz);
 	void clusterBoost();

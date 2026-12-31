@@ -18,6 +18,9 @@
 #define B2L_EASE_LOOKS_MOST     64u
 #define B2L_EASE_BURST_NS       3500000ull      /* work over half the time: 7 ms without a pause. A picture that will not wait */
 static const uint32_t b2l_ease_khz[B2L_EASE_STEPS] = { 702000, 572000, 433000 };
+/* Round 177: the memory's clock beside each, as the stock kernel pairs them. At the lowest it still moves 21.6 GB a second; the display controller
+ * reads 1.05 of them, and the stock kernel changes this clock under it all the time. */
+static const uint32_t b2l_ease_memory_khz[B2L_EASE_STEPS] = { 2093000, 1794000, 1352000 };
 static const uint32_t b2l_ease_most[B2L_EASE_STEPS] = { 1000, 300, 200 };      /* thousandths of the top clock's time, to be there */
 
 struct b2l_gpu_ease {

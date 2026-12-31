@@ -453,6 +453,9 @@ struct b2l_mali_bo {
 /* Round 176 (b2l_heap_rest.h). Beside the class, as its queue is, and under queueLock like it. */
 static struct b2l_gpu_ease gB2LEase;            /* round 176: the clock with little to do; under runtimeLock */
 static int gB2LEaseOn = 1;                      /* b2l_gpu_ease=0, then the console's `ease` */
+static uint32_t gB2LMemEase;                    /* round 177: the memory's clock follows (b2l_mem_ease, and not before its trial) */
+static bool gB2LMemMay, gB2LVideoOn;            /* the clusters' thread allows it; the video block decodes */
+static uint64_t gB2LMemTurns, gB2LMemTurnsSaid, gB2LMemLowNS;   /* changes down since the start, those of them told, and the time since then */
 extern "C" uint32_t b2l_mfc_encoded_ms_ago(void);       /* bsd/dev/b2l_mfc_enc.c: a car's picture, or a film being made */
 extern "C" int b2l_gpu_ease_set(int on, uint32_t *khz);
 int
@@ -563,6 +566,10 @@ class B2LMali : public IOService {
 	volatile bool memoryLow;        /* round 151: at the still picture's rate; written under runtimeLock */
 	void stillMemory(bool rest);
 	void stillChange(bool rest);
+	uint32_t memoryWanted() const;  /* round 177: the memory's clock with the GPU's */
+	void memoryFollows();
+	void memoryLook(bool may);
+	uint64_t memoryLooked, memoryEased;     /* when it was last looked at, and at a clock of the GPU's; ns */
 	enum { restInterconnect, restDisplay, restCount };
 	uint32_t restKHz[restCount];    /* round 148: the two clocks that rest with the display; the last asked for, 0 unknown */
 	bool restAsked[restCount];
@@ -1934,6 +1941,9 @@ B2LMali::clusterBoost()
 		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS && !b2l_camera_streams();     /* (its DMA writes 730 MB/s that cannot wait) */
 		stillMemory(still);
 		displayLook(still);
+		/* Round 177: where a slower memory would be felt by somebody else than the GPU, it is at its highest. */
+		memoryLook(enabled && !dark && !touched && !load.boosted && !one[0].boosted && !one[1].boosted && !one[2].boosted && !drawing.on &&
+		    !b2l_camera_streams() && !__atomic_load_n(&gB2LVideoOn, __ATOMIC_RELAXED) && b2l_mfc_encoded_ms_ago() > 2000);
 		/* Round 171: the same picture, and the processors with next to nothing to do: their lowest clocks. */
 		const uint32_t most = busiest[0] > busiest[1] ? busiest[0] : busiest[1];
 		(void)b2l_acpm_calm_step(&calm, calmly != 0 && enabled && !dark && !touched && !coresOn &&
@@ -3626,7 +3636,14 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 	const uint64_t over = nowNS();
 	if (b2l_ease_ran(&gB2LEase, over, ran, gpuRateKHz, __atomic_load_n(&gB2LEaseOn, __ATOMIC_RELAXED) != 0 && over >= __atomic_load_n(&gB2LTouchedUntil, __ATOMIC_RELAXED) &&
 	    !b2l_fb_display_is_off() && b2l_mfc_encoded_ms_ago() > 2000)) {
+		const bool up = b2l_ease_khz[gB2LEase.step] > gpuRateKHz;
+		if (up) {
+			memoryFollows();        /* before the GPU's, and after it on the way down */
+		}
 		gpuClock(true);                 /* (with a chain on it too, as the stock driver does) */
+		if (!up) {
+			memoryFollows();
+		}
 	}
 	boJobs++;
 	if (boJobs % B2L_JOBS_TOLD == 0) {
@@ -3666,6 +3683,12 @@ B2LMali::jobSubmit(uint64_t jc, uint64_t requirements, uint64_t *out)
 			    gB2LEase.spent[0] / 1000000, gB2LEase.spent[1] / 1000000, gB2LEase.spent[2] / 1000000, gB2LEase.downs, gB2LEase.bursts);
 			bzero(gB2LEase.spent, sizeof(gB2LEase.spent));
 			gB2LEase.downs = gB2LEase.bursts = 0;
+		}
+		if (gB2LMemTurns != gB2LMemTurnsSaid) {
+			b2l_diag_record("B2L GPU MEMORY: %llu ms below its highest clock with the display on and the GPU at work, down %llu times\n",
+			    gB2LMemLowNS / 1000000, gB2LMemTurns - gB2LMemTurnsSaid);
+			gB2LMemTurnsSaid = gB2LMemTurns;
+			gB2LMemLowNS = 0;
 		}
 		gB2LChainFollowedEver += gB2LChainFollowed;
 		gB2LChainFollowed = gB2LChainBack = gB2LStillNS = gB2LStillMaxNS = 0;
@@ -3855,15 +3878,16 @@ besideTrial(void)
  */
 #define B2L_NEXT_MARK_PATH      "/usr/local/lib/.b2l-gpu-next"
 #define B2L_TABLES_MARK_PATH    "/usr/local/lib/.b2l-gpu-tables"
+#define B2L_MEMORY_MARK_PATH    "/usr/local/lib/.b2l-mem-ease"  /* round 177: memoryFollows() */
 
 static void
-aheadTrial(const char *name, const char *arg, const char *mark, bool can, const char *what, uint32_t *on, const uint64_t *ever)
+aheadTrial(const char *name, const char *arg, const char *mark, bool can, const char *what, uint32_t *on, const uint64_t *ever, uint64_t enough)
 {
 	int wanted = 1;
 
 	PE_parse_boot_argn(arg, &wanted, sizeof(wanted));
 	if (!wanted || !can) {
-		b2l_diag_record("B2L GPU %s: off (%s%s)\n", name, wanted ? "the GPU did not show it can, or one chain at a time" : arg, wanted ? "" : "=0");
+		b2l_diag_record("B2L GPU %s: off (%s%s)\n", name, wanted ? "what it needs is not there or is off" : arg, wanted ? "" : "=0");
 		return;
 	}
 	if (!b2l_try_begin(mark)) {
@@ -3872,7 +3896,7 @@ aheadTrial(const char *name, const char *arg, const char *mark, bool can, const 
 	}
 	b2l_diag_record("B2L GPU %s: from now on %s\n", name, what);
 	__atomic_store_n(on, 1, __ATOMIC_RELEASE);
-	for (unsigned tries = 0; *(const volatile uint64_t *)ever < B2L_BESIDE_TRIAL && __atomic_load_n(on, __ATOMIC_ACQUIRE) != 0 && tries < 600; tries++) {
+	for (unsigned tries = 0; *(const volatile uint64_t *)ever < enough && __atomic_load_n(on, __ATOMIC_ACQUIRE) != 0 && tries < 600; tries++) {
 		IOSleep(1000);
 	}
 	b2l_try_end(mark);
@@ -3917,9 +3941,12 @@ B2LMali::chainTrial(void *owner, wait_result_t result __unused)
 		b2l_diag_record("B2L GPU CHAINS: the trial is over, %llu started by the interrupt\n", gB2LChainFollowedEver);
 		besideTrial();
 		aheadTrial("NEXT", "b2l_gpu_next", B2L_NEXT_MARK_PATH, gB2LNextProven && __atomic_load_n(&gB2LChainBeside, __ATOMIC_ACQUIRE) != 0,
-		    "the display's chains wait in the GPU's own registers, and geometry may be two passes ahead", &gB2LChainNext, &gB2LNextEver);
+		    "the display's chains wait in the GPU's own registers, and geometry may be two passes ahead", &gB2LChainNext, &gB2LNextEver,
+		    B2L_BESIDE_TRIAL);
 		aheadTrial("TABLES", "b2l_gpu_tables", B2L_TABLES_MARK_PATH, true, "a chain behind another keeps the address caches", &gB2LChainKeep,
-		    &gB2LKeepEver);
+		    &gB2LKeepEver, B2L_BESIDE_TRIAL);
+		aheadTrial("MEMORY", "b2l_mem_ease", B2L_MEMORY_MARK_PATH, __atomic_load_n(&gB2LEaseOn, __ATOMIC_RELAXED) != 0,
+		    "the memory's clock follows the GPU's when that has little to do", &gB2LMemEase, &gB2LMemTurns, 20);
 	}
 	self->release();
 	thread_terminate(current_thread());
@@ -4610,6 +4637,9 @@ B2LMali::displayLook(bool still)
 		    "kHz%s\n", errors, restKHz[restDisplay], displayFull ? "" : "; at its highest from now on");
 		displayFull = true;
 	}
+	if (errors != 0 && displayLooks >= B2L_DISP_GRACE && memoryEased != 0 && nowNS() - memoryEased < 1000000000ull && __atomic_exchange_n(&gB2LMemEase, 0, __ATOMIC_ACQ_REL) != 0) {
+		b2l_diag_record("B2L GPU MEMORY: OFF until the next start: the link to the panel complained (%x) with the memory slower\n", errors);
+	}
 	const uint32_t want = displayFull ? B2L_DISP_MOST_KHZ : still ? resting : moving;
 	if (want == restKHz[restDisplay] || !b2l_ask_due(&displayAsk, nowNS())) {
 		return;
@@ -4721,6 +4751,63 @@ B2LMali::sleepMemory(bool busy)
 	IOLockUnlock(runtimeLock);
 }
 
+/*
+ * Round 177: the memory's clock with the GPU's (b2l_gpu_ease.h). The GPU steps down when it has little to do; the memory stayed at its
+ * highest whenever anything moved. Only with the display on, and only where nobody else would feel it: no finger on the glass or
+ * lately, no processor loaded, no camera, no video, no car's picture (clusterBoost says so at every look, and at once when a finger comes).
+ * Up again with the GPU, before it. What the controller reads is no part of the choice: the lowest step has twenty times that; should its link
+ * complain all the same, this goes off until the next start (displayLook).
+ */
+uint32_t
+B2LMali::memoryWanted() const
+{
+	const uint32_t with = b2l_ease_memory_khz[gB2LEase.step];
+
+	return __atomic_load_n(&gB2LMemEase, __ATOMIC_ACQUIRE) != 0 && __atomic_load_n(&gB2LMemMay, __ATOMIC_RELAXED) && with < memoryFullKHz &&
+	    nowNS() >= __atomic_load_n(&gB2LTouchedUntil, __ATOMIC_RELAXED) ? with : memoryFullKHz;
+}
+
+/* Under runtimeLock. The still picture's clock and the dark's are not touched. Asked twice on the way up. */
+void
+B2LMali::memoryFollows()
+{
+	const uint32_t want = memoryWanted(), was = mifKHz;
+
+	if (panelSleeps || memoryLow || !acpmReady || memoryFullKHz == 0 || want == was || !b2l_ask_due(&memoryAsk, nowNS())) {
+		return;
+	}
+	const bool answered = b2l_ask_heard(&memoryAsk, b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want) ||
+	    ((was == 0 || want > was) && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want)), nowNS());
+	mifKHz = answered ? want : 0;
+	gB2LMemTurns += want < was;
+	if (want < memoryFullKHz) {
+		memoryEased = nowNS();
+	}
+}
+
+/* From the clusters' thread at every look. */
+void
+B2LMali::memoryLook(bool may)
+{
+	const uint64_t now = nowNS(), since = now - memoryLooked;
+
+	memoryLooked = now;
+	__atomic_store_n(&gB2LMemMay, may, __ATOMIC_RELAXED);
+	if (panelSleeps || memoryLow) {
+		return;
+	}
+	if (mifKHz != 0 && mifKHz < memoryFullKHz) {
+		memoryEased = now;
+		gB2LMemLowNS += since < 1000000000ull ? since : 0;
+	}
+	if (mifKHz == memoryWanted()) {         /* (without the lock, which asks the GPU's runner for its turn) */
+		return;
+	}
+	lockRuntime();
+	memoryFollows();
+	IOLockUnlock(runtimeLock);
+}
+
 /* The still picture's clock, down or back up. Under runtimeLock, with the display on. Up is asked for twice, and again at
  * the next occasion as long as nobody answers. */
 void
@@ -4733,7 +4820,7 @@ B2LMali::stillChange(bool rest)
 	if (panelSleeps || !acpmReady || memoryFullKHz == 0 || memoryLow == rest || still <= 0 || (uint32_t)still >= memoryFullKHz) {
 		return;
 	}
-	const uint32_t want = rest ? (uint32_t)still : memoryFullKHz;
+	const uint32_t want = rest ? (uint32_t)still : memoryWanted();
 	const bool answered = b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want) ||
 	    (!rest && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, want));
 	mifKHz = answered ? want : 0;
@@ -4814,6 +4901,7 @@ b2l_rate_video(bool on)
 {
 	uint32_t khz = B2L_VIDEO_KHZ;
 
+	__atomic_store_n(&gB2LVideoOn, on, __ATOMIC_RELAXED);   /* round 177: the memory stays fast */
 	PE_parse_boot_argn("b2l_mfc_khz", &khz, sizeof(khz));
 	return khz != 0 && gB2LMaliPresent != NULL && gB2LMaliPresent->blockRate(B2L_DVFS_MFC, on ? khz : B2L_VIDEO_REST_KHZ);
 }

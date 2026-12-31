@@ -51,7 +51,7 @@ static void b2l_diag_record(const char *, ...) {}
 static int gB2LChipTemperatures[B2L_TMU_COUNT]; static uint64_t gB2LChipTemperaturesAt;
 static int saving, dark, weak; static int b2l_low_power() { return saving; } static int b2l_battery_weak() { return weak; } static int b2l_fb_display_is_off() { return dark; }       /* round 171 */
 static struct b2l_gpu_ease gB2LEase; static uint32_t still_ms; static uint32_t b2l_fb_still_ms() { return still_ms; }
-static uint32_t link_errors; static uint32_t b2l_fb_link_errors() { const uint32_t e = link_errors; link_errors = 0; return e; }
+static uint32_t gB2LMemEase; static uint32_t link_errors; static uint32_t b2l_fb_link_errors() { const uint32_t e = link_errors; link_errors = 0; return e; }
 static unsigned coresBack; static void b2l_cores_want(bool less) { assert(!less); coresBack++; }
 struct B2LMali {
 	bool acpmReady = true, tmuReady = true, gpuBlind = false; unsigned heatStep = 0, heatSaid = 0; int acpm = 0, acpmDvfs = 0, acpmTmu = 0;
@@ -62,6 +62,7 @@ struct B2LMali {
 	enum { restInterconnect, restDisplay, restCount }; uint32_t restKHz[restCount] = {}; bool restAsked[restCount] = {}; volatile bool busLow = false;
 	bool displayFull = false; unsigned displayLooks = 0; struct b2l_ask displayAsk = {}; void displayLook(bool still);
 	bool restClock(unsigned which, bool full); void displayMemory(bool on, bool cores = true); void sleepMemory(bool busy); void busRests();
+	uint32_t memoryWanted() const { return memoryFullKHz; } uint64_t memoryEased = 0;       /* tests/test_mem_ease.py */
 	volatile bool memoryLow = false; bool coresOn = false; void stillMemory(bool rest); void stillChange(bool rest);
 	bool setRate(uint32_t domain, uint32_t khz); void gpuClock(bool busy); void checkTemperature(); void readTemperatures(int *temperatures);
 };

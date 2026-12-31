@@ -458,7 +458,23 @@ costs 9 % less at 572 and 16 % less at 433, and so does the clock that beats whi
 film, a small thing that turns, the camera's picture; never with a finger there or in the 1.5 s after it, nor while a car's picture is
 encoded. Down a step after 0.8 s under a fifth (433 MHz) or three tenths (572) of the GPU's time, up to the top after 7 ms of work
 without a pause: a heavy picture among light ones takes 14 ms instead of 11. A change takes 0.18 ms (boots 189, 190).
-`b2l_gpu_ease=0` is the rule off, and `ease off` over the cable on a running phone. Read `B2L GPU EASE`. NOT yet seen on the phone.
+`b2l_gpu_ease=0` is the rule off, and `ease off` over the cable on a running phone. Read `B2L GPU EASE`. Boot 191: 44 s at 702 MHz, 1 at 572, 8 at 433.
+
+## The memory's clock with the GPU's (round 177, b2l_gpu_ease.h, memoryFollows)
+
+The memory stood at 2093 MHz whenever anything on the display moved, whatever the GPU did. The stock kernel pairs the two: with the GPU at 572 MHz it asks for 1794, at 433
+for 1352. Now so does this one, with the steps of the section above: a film without a video block, a small thing that turns, a clock with its seconds.
+
+- Only with the display on, and only where nobody else would feel it: no finger on the glass or in the last 1.5 s, no cluster of processors loaded, no camera, no video
+  being decoded or encoded, no car. The clusters' thread says so ten times a second, and at once when a finger comes.
+- Up before the GPU's clock, down after it. A change takes 0.2 ms, and there are two or three in a film.
+- The display controller reads 1.05 GB/s; at 1352 MHz the memory moves 21.6. It changes under the controller's reading, as the stock kernel has it all the time; here it had been
+  done only at the start and under a picture that stood still. So its link is asked (`b2l_fb_link_errors`): one complaint within a second of the memory being slower, and it
+  is off until the next start (`B2L GPU MEMORY: OFF`).
+
+It begins after the trials of the GPU's chains, behind a mark of its own (`/usr/local/lib/.b2l-mem-ease`, taken away after 20 changes). `b2l_mem_ease=0`: never. To read:
+`B2L GPU MEMORY: 12400 ms below its highest clock with the display on and the GPU at work, down 3 times`. What it saves the battery's meter has to say. `tests/test_mem_ease.py`.
+NOT yet seen on the phone.
 
 ## iOS's own pictures on the panel, enlarged by the display controller (round 176, B2LPages.h)
 
