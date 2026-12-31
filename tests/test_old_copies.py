@@ -151,6 +151,9 @@ int main(void)
 	phone(true); read_only = true; b2l_old_main(mine, 0); assert(ended && !removed);
 	phone(true); asked_most = 6; folder[MARKS + 1].busy = true; b2l_old_main(mine, 0); assert(removed == 5 && there("b2l-mesa-000000abc000.dylib") && !there(".b2l-mesa-000000abc000"));
 	phone(true); files[folder[MARKS].file].owner = 501; b2l_old_main(mine, 0); assert(there("b2l-mesa-000000abc000.dylib"));
+	/* the newest is somebody else's: it stays, and is not taken for the last build's */
+	phone(true); files[folder[find("/usr/local/lib/b2l-mesa-000000abc01e.dylib")].file].owner = 501; asked_most = 500; b2l_old_main(mine, 0);
+	assert(there("b2l-mesa-000000abc01e.dylib") && there("b2l-mesa-000000abc01d.dylib") && !there("b2l-mesa-000000abc01c.dylib"));
 	puts("old copies: ok");
 	return 0;
 }
@@ -173,6 +176,7 @@ BROKEN = [
     ("the newest first", "all[i].made < oldest->made ||", "all[i].made > oldest->made ||"),
     ("counted twice", "names <= 1 ? bytes : 0", "bytes"),
     ("one in use", "UIO_SYSSPACE, VNODE_REMOVE_NODELETEBUSY", "UIO_SYSSPACE, 0"),
+    ("somebody else's file", "if (b2l_old_look(path, &n.made, &bytes, &names, ctx) == 0) {", "if (b2l_old_look(path, &n.made, &bytes, &names, ctx) != 77) {"),
     ("the same one again", "\t\t\tn->goes = false;\n", ""),
     ("off, and all the same", "for (unsigned s = 0; most != 0 && ", "for (unsigned s = 0; "),
 ]

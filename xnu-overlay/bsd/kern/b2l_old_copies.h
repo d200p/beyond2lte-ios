@@ -240,12 +240,14 @@ b2l_old_main(void *mine, wait_result_t w)
 	}
 	struct b2l_old_name *all = most != 0 && rootvnode != NULLVP && !vfs_isrdonly(vnode_mount(rootvnode)) ? kalloc_data(size, Z_WAITOK) : NULL;
 	if (all != NULL) {
-		const unsigned count = b2l_old_list(all, ctx);
-		for (unsigned i = 0; i < count; i++) {
+		const unsigned found = b2l_old_list(all, ctx);
+		unsigned count = 0;
+		for (unsigned i = 0; i < found; i++) {
+			struct b2l_old_name n = all[i];
 			uint64_t bytes = 0, names = 0;
-			b2l_old_path(&all[i], path, sizeof(path));
-			if (b2l_old_look(path, &all[i].made, &bytes, &names, ctx) != 0) {
-				all[i].made = INT64_MAX;        /* (what cannot be looked at counts as new) */
+			b2l_old_path(&n, path, sizeof(path));
+			if (b2l_old_look(path, &n.made, &bytes, &names, ctx) == 0) {
+				all[count++] = n;       /* (what is not root's, or cannot be looked at, is as if it were not there) */
 			}
 		}
 		const unsigned going = b2l_old_choose(all, count, tags);
