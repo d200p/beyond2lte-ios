@@ -69,7 +69,7 @@ static int dark; static int b2l_fb_display_is_off() { return dark; }
 static int saving; static int b2l_low_power() { return saving; }        /* round 171: Low Power Mode */
 static int weak; static int b2l_battery_weak() { return weak; } static int cell = 2500; static bool b2l_battery_temperature_centi(int *to) { *to = cell; return true; }     /* round 175 */
 static bool films; static bool b2l_camera_streams() { return films; }
-static bool gB2LVideoOn; static uint32_t b2l_mfc_encoded_ms_ago() { return 5000; }      /* round 177: tests/test_mem_ease.py */
+static bool gB2LVideoOn, film_is; static bool b2l_mfc_heavy() { return film_is; } static uint32_t b2l_mfc_encoded_ms_ago() { return 5000; }      /* round 177: tests/test_mem_ease.py */
 static void b2l_cores_want(bool) {}
 static uint32_t b2l_report_apart(uint32_t v) { return v; }
 static uint64_t drawn_at; static uint32_t b2l_fb_still_ms();
