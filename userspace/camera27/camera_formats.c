@@ -41,6 +41,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "camera_formats.h"
+#include "camera_lenses.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));    /* camera_say.c */
 extern int hakios_camera_trace;                                                         /* camera_say.c */
@@ -143,6 +144,27 @@ add_still_tenbit(CFMutableDictionaryRef format)
 	CFRelease(all);
 }
 
+/* round 177: and the sensor's own values beside the photograph, for a program that asks for them (camera_raw.h) */
+static void
+add_still_raw(CFMutableDictionaryRef format, uint32_t sensor)
+{
+	CFDictionaryRef outputs = CFDictionaryGetValue(format, CFSTR("SupportedOutputs"));
+	CFDictionaryRef still = outputs != NULL ? CFDictionaryGetValue(outputs, CFSTR("StillImage")) : NULL;
+	int size[2];
+	const uint32_t raw = still != NULL ? hakios_camera_raw(sensor, size) : 0;
+
+	if (raw == 0) {
+		return;
+	}
+	CFMutableDictionaryRef all = CFDictionaryCreateMutableCopy(NULL, 0, outputs), one = CFDictionaryCreateMutableCopy(NULL, 0, still);
+
+	put_number(one, "SushiRawPixelFormat", (int)raw);
+	CFDictionarySetValue(all, CFSTR("StillImage"), one);
+	CFDictionarySetValue(format, CFSTR("SupportedOutputs"), all);
+	CFRelease(one);
+	CFRelease(all);
+}
+
 CFArrayRef
 scioncam_n104_formats(uint32_t sensor, const char *camera, double fov, scioncam_format_fn make)
 {
@@ -178,6 +200,7 @@ scioncam_n104_formats(uint32_t sensor, const char *camera, double fov, scioncam_
 		}
 		add_intermediate_tap(f, e->width, e->height);
 		add_still_tenbit(f);
+		add_still_raw(f, sensor);
 		if (e->fes_width > 0) {
 			put_number(f, "FrontEndScalerOutputWidth", e->fes_width);
 			put_number(f, "FrontEndScalerOutputHeight", e->fes_height);

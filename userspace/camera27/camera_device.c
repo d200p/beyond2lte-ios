@@ -85,6 +85,7 @@
 #include "camera_stage.h"       /* a frame's pictures on a thread of their own */
 #include "camera_whole.h"       /* photographs of every pixel */
 #include "camera_steady.h"      /* films held steady */
+#include "camera_raw.h"         /* RAW photographs */
 
 /* ---- CoreMedia's derived objects, as Darwin userland 16.5 lays them out ---------------------------------------- */
 
@@ -537,6 +538,7 @@ struct stream {
 	CFDictionaryRef metadata;       /* the last frame's (frame_metadata()), for a buffer that has none of its own */
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
+	uint32_t        stills_raw;     /* and which of them with a RAW (camera_raw.h, raw_asked()) */
 	/*
 	 * The frames before the one at hand, the newest first (S10, round 149): a photograph is made of them all (camera_merge.h).
 	 * Nothing is copied for it: the next frame is read into the oldest one's place. The worker's alone.
@@ -758,6 +760,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 }
 
 static void torch_set(struct stream *s, CFTypeRef value);
+static void raw_tried(bool begins);
 
 static double
 dict_number(CFDictionaryRef d, const char *name, double otherwise)
@@ -830,6 +833,8 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	if (key_is(key, "FormatIndex")) {
 		int64_t i = 0;
 
+		raw_tried(true);        /* (a graph is being built: its outputs come after this) */
+
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberSInt64Type, &i);
 		}
@@ -901,11 +906,26 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			}
 			out = &s->out[k];
 			if (configs) {
+				CFDictionaryRef c = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ? CFRetain(values[i]) : NULL;
+
+				/*
+				 * Round 177: before a photograph with a RAW, or of more pictures than the last one, only what is new is written (24B156,
+				 * -[BWMultiStreamCameraSourceNode prepareForStillImageCaptureWith...]): the rest stays, the pool above all.
+				 */
+				if (c != NULL && out->config != NULL && CFDictionaryGetValue(c, CFSTR("BufferPool")) == NULL &&
+				    (CFDictionaryGetValue(c, CFSTR("RetainedBufferCount")) != NULL ||
+				    CFDictionaryGetValue(c, CFSTR("StillImage_SushiRawAttachmentOptionEnabled")) != NULL) && CFDictionaryGetCount(c) <= 2) {
+					CFMutableDictionaryRef both = CFDictionaryCreateMutableCopy(NULL, 0, out->config);
+
+					CFDictionaryApplyFunction(c, copy_entry, both);
+					CFRelease(c);
+					c = both;
+				}
 				if (out->config != NULL) {
 					CFRelease(out->config);
 				}
 				let_go(out);
-				out->config = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ? CFRetain(values[i]) : NULL;
+				out->config = c;
 			} else if (enabled) {
 				int64_t on = 1;
 
@@ -937,7 +957,11 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 * it will know the frames again). One frame of the sensor goes to the StillImage output for
 		 * each ask.
 		 */
+		const bool raw = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() &&
+		    (CFDictionaryGetValue(value, CFSTR("AttachSushiRaw")) == kCFBooleanTrue || dict_number(value, "AttachSushiRaw", 0) != 0);
+
 		pthread_mutex_lock(&s->lock);
+		s->stills_raw = raw_asked(s->stills_raw, s->stills_wanted, raw);
 		s->stills_wanted++;
 		pthread_mutex_unlock(&s->lock);
 		say_once("stream: a photograph asked for", key, value);
@@ -1593,6 +1617,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	return true;
 }
 
+static void picture_raw(const struct made *m, const struct isp *isp, const struct hakios_camera_frame *f, uint32_t promised);
+
 /*
  * A photograph of every pixel (camera_whole.h), on the photographs' own thread: only its beginning and its end keep the viewfinder
  * waiting. A graph that has gone meanwhile gets nothing; one without a buffer to spare is asked again for a while, and then it is
@@ -1619,6 +1645,9 @@ photo_make(void *context, struct photo *p)
 	if (begun) {
 		picture_photograph(&m, &p->isp, p->whole.frame, p->whole.frames, p->whole.dark, in_time);
 		picture_end(&m, p->metadata);
+		if (p->raw) {
+			picture_raw(&m, &p->isp, f, s->camera->sensor);
+		}
 	}
 	pthread_mutex_lock(&s->lock);
 	if (begun && s->graph_running && out->handler != NULL) {
@@ -1629,12 +1658,178 @@ photo_make(void *context, struct photo *p)
 		if (begun) {
 			CVPixelBufferRelease(m.pb);
 		}
-		s->stills_wanted += !gone && !begun;
+		if (!gone && !begun) {
+			s->stills_wanted++;
+			s->stills_raw = s->stills_raw << 1 | p->raw;
+		}
 		say("the photograph is not given: %s", begun || gone ? "the graph has stopped" : "no buffer for it");
 	}
 	pthread_mutex_unlock(&s->lock);
 	if (p->metadata != NULL) {
 		CFRelease(p->metadata);
+	}
+}
+
+/* ---- RAW photographs (camera_raw.h) ---- */
+
+/*
+ * What is offered: CoreVideo's name for it and its size; 0: none. The same answer for as long as cameracaptured lives. On trial as the lenses are
+ * (camera_lenses.c): every graph has a place for it, whether a program wants one or not. cam_raw=0 on the boot line: never.
+ */
+uint32_t
+hakios_camera_raw(uint32_t sensor, int size[2])
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static int is;                  /* 0 not looked yet, 1 offered, -1 not */
+
+	pthread_mutex_lock(&lock);
+	if (is == 0) {
+		const bool off = scion_boot_arg_number("cam_raw", 1) == 0, fell = hakios_camera_tries(HAKIOS_CAMERA_TRY_RAW) >= HAKIOS_CAMERA_TRIES;
+
+		is = off || fell || scion_boot_arg_number("cam_whole", 1) == 0 ? -1 : 1;
+		say("RAW photographs: %s", is > 0 ? "offered" : off ? "not offered (cam_raw=0)" : fell ? "not offered: cameracaptured ended both times they were tried" :
+		    "not offered: there is not every pixel (cam_whole=0)");
+	}
+	const bool offered = is > 0 && sensor < sizeof(raw_sizes) / sizeof(raw_sizes[0]) && raw_sizes[sensor][0] != 0;
+	pthread_mutex_unlock(&lock);
+	if (!offered) {
+		return 0;
+	}
+	size[0] = raw_sizes[sensor][0];
+	size[1] = raw_sizes[sensor][1];
+	/* (the kernel's order, GRBG unless its boot line says otherwise: xnu-overlay/bsd/dev/b2l_camera.c) */
+	return raw_format((uint32_t)scion_boot_arg_number("b2l_camera_bayer", 1), sensor_turned(sensor));
+}
+
+/* the first graph is being built with it, or gives its pictures */
+static void
+raw_tried(bool begins)
+{
+	static bool good;
+	int size[2];
+
+	if (!good && hakios_camera_raw(1, size) != 0) {
+		good = !begins;
+		hakios_camera_try(HAKIOS_CAMERA_TRY_RAW, begins);
+	}
+}
+
+/* so many numbers in a row; given away with it */
+static CFArrayRef
+raw_numbers(const float *v, unsigned n)
+{
+	CFMutableArrayRef a = CFArrayCreateMutable(NULL, n, &kCFTypeArrayCallBacks);
+
+	for (unsigned i = 0; i < n; i++) {
+		CFNumberRef number = number_f((double)v[i]);
+
+		CFArrayAppendValue(a, number);
+		CFRelease(number);
+	}
+	return a;
+}
+
+/* what the file is to say of the values: ImageIO's names for DNG's tags (raw_facts()) */
+static CFDictionaryRef
+raw_dictionary(const struct raw_facts *r)
+{
+	CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
+	const float size[2] = { (float)r->width, (float)r->height }, nothing[2] = { 0, 0 }, area[4] = { 0, 0, (float)r->height, (float)r->width };
+
+	put(d, "UniqueCameraModel", CFStringCreateWithCString(NULL, r->name, kCFStringEncodingUTF8));
+	put(d, "WhiteLevel", number_i(RAW_WHITE));
+	put(d, "BlackLevel", number_i(r->black));
+	put(d, "AsShotNeutral", raw_numbers(r->neutral, 3));
+	put(d, "CalibrationIlluminant1", number_i(17));         /* (EXIF's: a filament lamp, standard A) */
+	put(d, "CalibrationIlluminant2", number_i(21));         /* (D65) */
+	put(d, "ColorMatrix1", raw_numbers(r->from_xyz[0], 9));
+	put(d, "ColorMatrix2", raw_numbers(r->from_xyz[1], 9));
+	put(d, "BaselineExposure", number_f((double)r->exposure));
+	put(d, "ActiveArea", raw_numbers(area, 4));
+	put(d, "DefaultCropOrigin", raw_numbers(nothing, 2));
+	put(d, "DefaultCropSize", raw_numbers(size, 2));
+	put(d, "FixVignetteRadial", raw_numbers(r->vignette, 7));
+	return d;
+}
+
+struct raw_job {
+	const struct hakios_camera_frame *f;
+	uint8_t         *to;
+	size_t          stride;
+	bool            turned;
+};
+
+static void
+raw_piece(void *context, size_t i)
+{
+	const struct raw_job *j = context;
+
+	raw_rows(j->f, (const uint8_t *)j->f + sizeof(*j->f), j->to, j->stride, j->turned, (uint32_t)(j->f->height * i / 8), (uint32_t)(j->f->height * (i + 1) / 8));
+}
+
+/* the frame's own values with the photograph `m': CMCapture takes them from the picture's attachment of that name */
+static void
+picture_raw(const struct made *m, const struct isp *isp, const struct hakios_camera_frame *f, uint32_t promised)
+{
+	const uint64_t from = camera_now_us();
+	const bool turned = sensor_turned(f->sensor);
+	int size[2] = { 0, 0 };
+	const uint32_t name = hakios_camera_raw(promised, size);
+	struct raw_facts facts;
+	CVPixelBufferRef pb = NULL;
+
+	/* (another lens's stands in for this one's: not what the matrices are for) */
+	if (name == 0 || f->sensor != promised || !raw_fits(f) || raw_format(f->bayer, turned) != name || !raw_facts(&facts, f, isp)) {
+		say("no RAW with this photograph: camera %u's %ux%u, where camera %u's %dx%d was promised", f->sensor, f->width, f->height, promised, size[0], size[1]);
+		return;
+	}
+	CFMutableDictionaryRef how = (CFMutableDictionaryRef)new_dict();
+
+	put(how, "IOSurfaceProperties", new_dict());
+	if (CVPixelBufferCreate(NULL, f->width, f->height, name, how, &pb) != kCVReturnSuccess) {
+		pb = NULL;
+	}
+	CFRelease(how);
+	if (pb == NULL) {
+		say("no RAW with this photograph: no buffer for it");
+		return;
+	}
+	CVPixelBufferLockBaseAddress(pb, 0);
+	struct raw_job job = { f, CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), turned };
+	const bool fits = job.to != NULL && job.stride >= (size_t)f->width * 2;
+
+	if (fits) {
+		in_time(8, &job, raw_piece);
+	}
+	CVPixelBufferUnlockBaseAddress(pb, 0);
+	if (fits) {
+		CFDictionaryRef d = raw_dictionary(&facts);
+
+		CVBufferSetAttachment(pb, CFSTR("HakiosDNG"), d, kCVAttachmentMode_ShouldNotPropagate);
+		CVBufferSetAttachment(m->pb, CFSTR("SushiRaw"), pb, kCVAttachmentMode_ShouldPropagate);
+		CFRelease(d);
+	}
+	say("a RAW %s the photograph: %ux%u, %.1f MB, black at %d of %d, %+.1f stops, in %.0f ms", fits ? "with" : "could not go with", f->width, f->height,
+	    (double)job.stride * f->height / 1e6, facts.black, RAW_WHITE, (double)facts.exposure, (double)(camera_now_us() - from) / 1000);
+	CVPixelBufferRelease(pb);
+}
+
+/*
+ * The photograph on its way through the graph (camera27.c, gnr_render()): on the iPhone whose lists these are the node that lays the frames
+ * over one another writes the file's facts to the RAW beside it, and that node is not in our graph. The session looks for them there.
+ */
+void
+hakios_camera_raw_says(CMSampleBufferRef photograph)
+{
+	CFTypeRef beside = photograph != NULL ? CMGetAttachment(photograph, CFSTR("AttachedMedia"), NULL) : NULL;
+	CMSampleBufferRef raw = beside != NULL && CFGetTypeID(beside) == CFDictionaryGetTypeID() ?
+	    (CMSampleBufferRef)CFDictionaryGetValue(beside, CFSTR("SushiRaw")) : NULL;
+	CVPixelBufferRef pb = raw != NULL && CFGetTypeID(raw) == CMSampleBufferGetTypeID() ? CMSampleBufferGetImageBuffer(raw) : NULL;
+	CFTypeRef d = pb != NULL ? CVBufferCopyAttachment(pb, CFSTR("HakiosDNG"), NULL) : NULL;
+
+	if (d != NULL) {
+		CMSetAttachment(raw, CFSTR("RawDNGDictionary"), d, kCMAttachmentMode_ShouldPropagate);
+		CFRelease(d);
 	}
 }
 
@@ -2022,7 +2217,11 @@ pictures_of(void *context)
 			still = false;
 		}
 		if (still) {
+			if (s->stills_raw & 1) {
+				say("no RAW with this photograph: it is of the viewfinder's frames");
+			}
 			s->stills_wanted--;
+			s->stills_raw >>= 1;
 			say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
 		}
 	}
@@ -2045,6 +2244,7 @@ pictures_of(void *context)
 		w->metadata = NULL;
 	}
 	if (s->out[0].delivered - w->given_before == LENS_GOOD) {
+		raw_tried(false);
 		hakios_camera_lens_try(s->camera->sensor, false);
 	}
 	w->us = camera_now_us() - from;
@@ -2547,9 +2747,11 @@ worker(void *context)
 				p->isp.zoom = still_zoom(isp.zoom, s->zoom);
 				p->metadata = says;
 				p->asked_us = from;
+				p->raw = (__atomic_load_n(&s->stills_raw, __ATOMIC_RELAXED) & 1) != 0;
 				photos_give(&s->photos, p);     /* (first: there is no moment in which nothing says that one is due) */
 				pthread_mutex_lock(&s->lock);
 				s->stills_wanted -= s->stills_wanted != 0;
+				s->stills_raw >>= 1;
 				pthread_mutex_unlock(&s->lock);
 				past_drop(&s->past);            /* (from before that: too long ago to be of the next one) */
 				/* (round 177: while the sensor goes back to the viewfinder's mode, and has none to give) */

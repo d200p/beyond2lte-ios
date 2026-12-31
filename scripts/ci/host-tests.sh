@@ -333,6 +333,7 @@ python3 tests/test_camera_whole.py #68
 python3 tests/test_camera_night.py
 python3 tests/test_camera_live.py
 python3 tests/test_camera_film_steady.py
+python3 tests/test_camera_raw.py
 python3 tests/test_camera_stop.py
 python3 tests/test_ipa_sign.py
 python3 tests/test_ipa_zip.py

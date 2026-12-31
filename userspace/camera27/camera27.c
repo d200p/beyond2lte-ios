@@ -257,6 +257,8 @@ hakios_camera_steady_asked(void)
 	return is;
 }
 
+void hakios_camera_raw_says(void *photograph);          /* camera_device.c */
+
 static IMP original_quality_prioritization;
 
 static int
@@ -283,6 +285,7 @@ gnr_render(id self, SEL selector, void *sample_buffer, id input)
 		said = true;
 		say("a photograph goes past the noise reduction, which has nothing to do it with here");
 	}
+	hakios_camera_raw_says(sample_buffer);
 	if (output != nil) {
 		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
 	}
@@ -683,6 +686,14 @@ b2l_cut_profile(CFURLRef original)
 			if (hakios_camera_night() != 0) CFDictionarySetValue(mp, CFSTR("DigitalFlashSupported"), kCFBooleanTrue);
 			/* the same round: Live Photos (camera_live.c); no steadying of their film, which there is none of */
 			if (hakios_camera_live()) CFDictionarySetValue(mp, CFSTR("IrisSupported"), kCFBooleanTrue);
+			/* and RAW ones (camera_raw.h), for programs that ask for them */
+			int raw_size[2];
+			const uint32_t raw = hakios_camera_raw(cams[c].lens != 0 ? cams[c].lens : c == 1 ? 2 : 1, raw_size);
+			if (raw != 0) {
+				b2l_set_num(mp, CFSTR("SupportedRawPixelFormat"), (int)raw);
+				b2l_set_num(mp, CFSTR("SushiRawOutputWidth"), raw_size[0]);
+				b2l_set_num(mp, CFSTR("SushiRawOutputHeight"), raw_size[1]);
+			}
 			CFDictionarySetValue(df, CFSTR("12MP"), mp);
 			b2l_set_num(hd, CFSTR("Width"), 1280);
 			b2l_set_num(hd, CFSTR("Height"), 720);

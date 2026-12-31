@@ -54,6 +54,7 @@ struct photo {
 	const void      *metadata;      /* (let go of by who makes it) */
 	uint64_t        asked_us;
 	bool            night;          /* its frames are longer than the viewfinder's (camera_night.h) */
+	bool            raw;            /* the sensor's own values with it (camera_raw.h) */
 };
 
 static void

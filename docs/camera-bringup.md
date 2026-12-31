@@ -762,3 +762,25 @@ kernel has its samples (`b2l_shub.c`, where `b2l_twist_gyro()` is called) and co
 
 To read: `a film held steady is asked for`, and every ten seconds `the film is held: of 0.40% of its width a frame that the hand moved it 0.02% are left; 0 of 300
 frames had nothing to hold on to, 0 were at the edge`. Test: `test_camera_film_steady.py`. Not seen on a phone.
+
+### RAW photographs (`camera_raw.h`; `cam_raw=0` leaves them out)
+
+For programs that ask for one (`AVCapturePhotoOutput.availableRawPhotoPixelFormatTypes`; Apple's Camera app asks for ProRAW alone, which is made by neural
+models and is not offered). The device's photo format names the sensor's Bayer order (`grb4`, the front one's `gbr4`) and size, the stream's StillImage output
+the same (`SushiRawPixelFormat`, Apple's name for a RAW beside a photograph). When a photograph is asked for with `AttachSushiRaw`, the first of its
+frames of every pixel goes along as an attachment of the picture: ten bits in fourteen, sixteen steps for one, turned half round for the front
+sensor. It is not merged with the others.
+
+The file's facts are ours and not Apple's: its own would come from the iPhone's lens and noise tables. Black, the colour matrices of `camera_sensors.h` for a
+filament lamp and for daylight, what is grey by the photograph's white balance, how many stops lighter the photograph is, what the lens loses to the corners
+(the estimate of round 152, as DNG's `FixVignetteRadial`), and a name that no program takes for an iPhone's sensor. No noise profile: there is none measured. On the iPhone
+whose lists these are they are written by a node of the graph that ours has not, so `gnr_render()` puts them where the session looks for them.
+
+If the sensor does not give every pixel, or another lens stands in, there is no RAW, and iOS tells the program that its photograph failed. On trial like the
+lenses: a first graph that never gives 30 pictures, twice, and it is not offered any more (`b2l-lens-6`).
+
+Found on the way: before a photograph of more pictures than the last, CMCapture writes only the new `RetainedBufferCount` to the StillImage
+output, and the stream took that for the whole configuration, which then had no pool. It is merged into what there was now.
+
+A RAW costs about 15 ms (reckoned) and 24 MB (the ultra-wide's 32), nothing when none is asked for. To read: `RAW photographs: offered`, `a RAW with the photograph:
+4032x3024, 24.4 MB, black at 1024 of 16383, +0.5 stops, in 14 ms`, or `no RAW with this photograph: ...`. Test: `test_camera_raw.py`. Not seen on a phone.
