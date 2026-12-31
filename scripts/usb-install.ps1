@@ -8,6 +8,7 @@ An app put on the phone from the PC's command line, over the cable, while iOS ru
 An .ipa is installed at once, whoever made it and whatever signature it has or has not: the owner's key is the yes that the phone
 asks for otherwise. Any other file is put in Files' Downloads. The phone says how it went; two kinds of app it refuses, the App
 Store's encrypted ones and those with that protection taken away. The key is read from its file and never printed.
+A file named weights.b2lw (scripts/weights-pack.py) is unpacked by the phone's kernel, for the analysis of photographs.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -70,6 +71,7 @@ if (-not $Port) {
 if (-not $Port) { throw 'il telefono non si vede: iOS deve essere acceso e il cavo collegato' }
 
 $script:taken = $false          # the installer has the file
+$script:weights = $null         # what the phone said of a pack of weights
 $script:rest = [byte[]]@()
 $script:lines = [Collections.Generic.Queue[string]]::new()
 # the next line of the phone's log that one of $wanted fits, with what it caught; $null after $seconds
@@ -124,7 +126,15 @@ function Send-File($file) {
             }
         }
         # (the installer may speak before the kernel has said that all of it is there)
-        $end = Wait-Line 'B2L USB: send: (there): ', 'B2L USB: send: NOT there: (.*)$', 'ipa: (one from the PC), ' 60
+        $words = @('B2L USB: send: (there): ', 'B2L USB: send: NOT there: (.*)$', 'ipa: (one from the PC), ')
+        if ($file.Name -ceq 'weights.b2lw') { $words = @('B2L WEIGHTS: (.*)$') + $words }
+        $end = Wait-Line $words 120
+        if ($end -and $end.What -eq 'B2L WEIGHTS: (.*)$') {     # (its own words; those of any other file follow)
+            $script:weights = $end.Text
+            $null = Wait-Line 'B2L USB: send: (there): ', 'B2L USB: send: NOT there: (.*)$' 20
+            return $end.Text -match '^done: ' ? $null : "il telefono non ha accettato i pesi: $($end.Text)"
+        }
+        if ($file.Name -ceq 'weights.b2lw' -and $end -and $end.Text -eq 'there') { return 'la build di iOS sul telefono non conosce i pesi (serve la 166 o una più nuova): il file è finito nei Download' }
         if (-not $end) { return 'il telefono non ha confermato di aver ricevuto tutto' }
         $script:taken = $end.Text -eq 'one from the PC'
         if (-not $taken -and $end.Text -ne 'there') { return Get-Words $end.Text }
@@ -182,12 +192,12 @@ try {
     if ($opened.Text -ne 'open') { throw ($opened.Text -eq 'refused' ? 'il telefono non accetta la chiave' : 'il telefono chiede di aspettare due secondi: riprova') }
     foreach ($file in $all) {
         Write-Host ('{0} ({1:0.0} MB)' -f $file.Name, ($file.Length / 1e6))
-        $done = ''
+        $done = ''; $script:weights = $null
         $wrong = Get-Wrong $file
         if (-not $wrong) {
             $wrong = Send-File $file
             $broken = [bool]$wrong          # (the port may still be waiting for the rest of it)
-            if (-not $wrong) { $wrong = Wait-Installed ([ref]$done) }
+            if (-not $wrong) { if ($weights) { $done = "pesi delle reti: $weights" } else { $wrong = Wait-Installed ([ref]$done) } }
         } else { $broken = $false }
         if ($wrong) { $bad++; Write-Host "  NO: $wrong" -ForegroundColor Red } else { Write-Host "  OK: $done" -ForegroundColor Green }
         if ($broken) { break }

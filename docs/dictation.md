@@ -48,19 +48,4 @@ MobileGestalt keeps its answers in a file; the new ones are read when that file 
 
 ## Photos: "still looking at the library"
 
-`mediaanalysisd` fails on every picture (90 of 90 in the logs) with `Failed to perform SceneNet analysis`, `ESPRESSO_STATUS_ERROR_IO`:
-the file of weights is not there. In the system's image, of 521 networks 240 come without weights for a processor or a
-GPU (counted by the files' names; `what-remains.md` counted fewer kinds of name, 145 of 433): 52 have the network's plan and a program for
-the A18 Pro's engine (`.H17.espresso.hwx`), 81 only such a program, the rest other mixtures. Among the 52
-is SceneNet 5.13, on which scenes, people and safety stand; its small classifiers have their weights and nothing to feed them.
-Reading text in pictures fails for the same reason (6 of 17 networks).
-
-- iOS has the general fallback, and takes it: it asks for the processor, and the weights are missing.
-- No truthful answer brings them. They are part of the system's image and not of an asset that `mobileassetd` could fetch: there is no
-  asset set for them in `/System/Library/UnifiedAssetFramework/AssetSets`. Every device iOS 27 runs on has a neural engine, so Apple
-  has no reason to put them in an iPhone's image.
-- The weights inside a `.hwx` are packed for that engine. To unpack them would be a study of its own, with no certain end.
-- What could be looked at: whether the image of another Apple device with the same iOS version has the same network with its weights (the
-  simulator's, a Mac's). They would be Apple's files, to be taken by the owner from their own copy; the port could not carry them.
-
-Until then the work is tried again and fails each time the phone charges and is left alone.
+The same question with another answer: the networks it needs come without the weights a processor could use. See `photos-analysis.md`.

@@ -51,6 +51,8 @@ public class FakePhone : Stream {
         var there = "B2L USB: send: there: " + (all.Length - name) + " bytes in 10 ms";
         const string took = "ipa: one from the PC, 5 bytes", over = "ipa: the one from the PC: over";
         if (How == "nobody") Later(there);
+        else if (How == "weights") Later("B2L WEIGHTS: done: 20 made (139 MB), 0 were there, 0 gone", there);
+        else if (How == "wrong-weights") Later("B2L WEIGHTS: NOT done: the pack is of another version of iOS (file 3 of 20, error 0); 0 made, 0 gone", "B2L USB: send: NOT there: not a name (22)");
         else if (How == "refuses") Later(there, took, "ipa: refused: È un'app dell'App Store, cifrata da Apple", over);
         else if (How == "apple") Later(there, took, "ipa: iOS's installation: refused", "ipa: ... IXErrorDomain 3, because of", "ipa: ... MIInstallerErrorDomain 13", over);
         else if (How == "other") Later(there, took, "ipa: not an app: it is in Downloads now", over);
@@ -119,6 +121,15 @@ def main():
                                               ('full', [one], 'spazio', 1)):
             code, said, out = run(how, *files)
             assert code == code_wanted and want in said, (how, code, said)
+        # a pack of weights is the kernel's: no installer is waited for, and an app after it goes as ever
+        weights = d / 'weights.b2lw'
+        weights.write_bytes(b'B2LW' + bytes(70000))
+        code, said, out = run('weights', weights)
+        assert code == 0 and 'OK: pesi delle reti: done: 20 made' in said and (out / 'got1').read_bytes() == b'weights.b2lw' + weights.read_bytes(), said
+        code, said, out = run('wrong-weights', weights)
+        assert code == 1 and 'another version of iOS' in said and 'non ha accettato i pesi' in said, said
+        code, said, out = run('good', weights)          # a kernel from before them
+        assert code == 1 and 'serve la 166' in said, said
         code, said, out = run('good', one, key='other.txt')
         assert code == 1 and 'non accetta la chiave' in said, said
         code, said, out = run('good', d / 'manca.ipa')

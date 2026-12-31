@@ -257,8 +257,8 @@ program: the trait `displayCornerRadius` and the shape of the screen that sheets
 
 - **The Photos widget says that the library is still being looked at, and will go on saying so.** That work runs only on a phone that charges
   and is left alone, which has happened twice; and then the recognition of scenes and faces fails. iOS brings those models for the neural
-  engine alone (`*.H17.espresso.hwx`): 145 of its 433 networks come without the weights a processor would need, SceneNet and the face
-  detector among them. There is no neural engine here that could run them.
+  engine alone (`*.H17.espresso.hwx`): a hundred of its 429 networks come without the weights a processor would need, SceneNet and the face
+  detector among them. Round 177: macOS has them, and the owner can send them over the cable ([photos-analysis](photos-analysis.md)). To be seen.
 - **Internet while CarPlay runs.** The Wi-Fi is on the car's network, and an iPhone uses the mobile network meanwhile. `bluetoothd` has the
   client's side of Bluetooth network sharing (PANU) and asks the kernel for an Ethernet interface (`IOEthernetController...`); that part of
   the kernel is not here. With it another phone could share its connection.
