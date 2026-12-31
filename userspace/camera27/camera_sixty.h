@@ -2,7 +2,7 @@
 /*
  * S10 port, round 177: films of sixty frames a second. The kernel's driver makes the viewfinder's frames half as long when asked (HAKIOS_CAMERA_RATE,
  * bsd/dev/b2l_camera.c), for the sensors it names in kern.b2l_camera_fast. It is asked by what the frames say and not once: the sensor changes, a
- * photograph is taken in between, another program had the camera. The exposure follows by itself (isp_ae() goes by the frame's shortest length).
+ * photograph is taken in between, another program had the camera. isp_ae() shares the exposure out anew when the frame's shortest length changes.
  */
 #ifndef CAMERA_SIXTY_H
 #define CAMERA_SIXTY_H

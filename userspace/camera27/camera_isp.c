@@ -659,6 +659,15 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	isp->unseen = 0;
 	isp->bias_had = (float)bias;
 	isp->lacks = 1;
+	/*
+	 * Round 177: sixty frames a second, or thirty again. As bright as it was, or it would be left as it is: a longer exposure than the frame has room for
+	 * keeps the frame long, and a short one at sixty has more gain than thirty needs. So it is shared out anew between the two.
+	 */
+	const bool anew = isp->least_lines != 0 && isp->least_ns == f->line_ns && isp->least_lines != f->frame_lines_min;
+
+	isp->least_lines = f->frame_lines_min;
+	isp->least_ns = f->line_ns;
+	changed = changed || anew;
 	if (isp->ae_locked) {
 		if (!changed) {
 			isp->ae_stable = true;

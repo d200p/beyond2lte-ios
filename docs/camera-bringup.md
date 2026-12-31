@@ -810,7 +810,8 @@ voltages do not change: the same rows come as fast as before, with less rest bet
   Closing the device brings thirty back.
 - **cameracaptured** offers a device format `1080p60` (stream format `Video-60`) of those two cameras. No preset names it, so who does not ask has
   thirty, and the dark still has thirty in every other mode; at sixty an exposure is 16.6 ms at most, so the picture is noisier in the dark. It is asked for by
-  what the frames say, up to five times. Not steadied (it would add 2 to 5 ms to a thread that has 16.7).
+  what the frames say, up to five times. `isp_ae()` then shares the same brightness out anew between time and gain: without that a dim room that was well
+  exposed kept its long exposure, and with it thirty frames a second. Not steadied (it would add 2 to 5 ms to a thread that has 16.7).
 - **The Camera app** is told by a notice's state, and for each lens: 1080p at 60 with the wide one and the ultra-wide, not with the telephoto (iOS asks for each lens whether it has the
   chosen kind of film, and should then stay with the wide one: read in its code, not seen). The switch is `HD 30` / `HD 60` in the corner of Video.
 

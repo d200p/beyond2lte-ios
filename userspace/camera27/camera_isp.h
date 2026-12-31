@@ -162,6 +162,7 @@ struct isp {
 	uint32_t        unseen;         /* frames since then that did not have it */
 	double          beat_ns;                /* a lamp on the mains: 10 ms at 50 Hz, 8.33 at 60; 0: not minded */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
+	uint32_t        least_lines, least_ns;  /* the shortest frame that the exposure was shared out for, and its lines' length */
 	/* what the camera app wants of AE */
 	float           bias;           /* the pictures so many times as bright as AE would have them (0: as 1) */
 	float           ae_window[4];   /* what is to be well lit, in fractions of the frame (x0, y0, x1, y1; all 0: all of it) */

@@ -8,12 +8,15 @@ looked at as text: the stream's and the device's have the same name and rate, an
 """
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CAMERA = ROOT / "userspace/camera27"
 HEADER = (CAMERA / "camera_sixty.h").read_text(encoding="utf-8")
+ISP = (CAMERA / "camera_isp.c").read_text(encoding="utf-8")
+FAKES = runpy.run_path(str(ROOT / "tests/test_camera_isp.py"))["FAKES"]
 TEST = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -53,6 +56,42 @@ int main(void) {
 	puts("camera sixty a second tests passed"); return 0;
 }
 '''
+# the exposure (isp_ae()) as the frame's shortest length changes in a room that is dim and already as bright as it should be
+AE = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static char *test_getenv(const char *n) { (void)n; return NULL; }
+#define getenv test_getenv
+#include ISP
+static struct isp isp; static struct hakios_camera_frame f; static struct isp_stats st; static unsigned told;
+static double light(void) { return (double)f.exposure_lines * f.gain; }
+static void run(unsigned frames, uint32_t least) { f.frame_lines_min = least; for (unsigned i = 0; i < frames; i++) { struct hakios_camera_command c;
+	if (isp_ae(&isp, &f, &st, &c)) { told++; assert(c.command == HAKIOS_CAMERA_EXPOSURE); f.exposure_lines = c.a; f.gain = c.b; f.frame_lines = c.a + 48 > least ? c.a + 48 : least; } } }
+static void room(uint32_t lines, uint32_t gain, bool locked) { isp_init(&isp); isp.beat_ns = 10e6; isp.digital = 1; isp.ae_locked = locked; memset(&f, 0, sizeof f); memset(&st, 0, sizeof st);
+	f.sensor = 1; f.line_ns = 1318; f.margin = 48; f.exposure_lines = lines; f.gain = gain; f.gain_unity = 32; f.gain_max = 512; f.frame_lines = 25280; st.mean[0] = st.mean[1] = st.mean[2] = 0.15 * WHITE; told = 0; }
+int main(void) {
+	for (int locked = 0; locked < 2; locked++) {
+		room(22760, 100, locked); const double was = light(); run(40, 25280); assert(told == 0 && f.exposure_lines == 22760);
+		/* sixty: at once a whole beat of the lamps, in a frame of 12640, as bright as before; and then it rests */
+		run(1, 12640); assert(told == 1 && f.exposure_lines == 7586 && f.frame_lines == 12640 && light() > was * 0.98 && light() < was * 1.02); run(40, 12640); assert(told == 1);
+		/* thirty again: three beats and the gain of before */
+		run(1, 25280); assert(told == 2 && f.exposure_lines == 22760 && f.gain < 104 && light() > was * 0.96 && light() < was * 1.02); run(40, 25280); assert(told == 2);
+	}
+	/* bright: the exposure is short anyway, and nothing is told */
+	room(400, 32, false); run(20, 25280); run(20, 12640); run(20, 25280); assert(told == 0 && f.exposure_lines == 400);
+	/* another lens's lines: that is no other rate */
+	room(22760, 100, false); run(20, 25280); f.line_ns = 9092; f.exposure_lines = 3200; isp.asked = false; struct hakios_camera_command c; f.frame_lines_min = 3664; assert(!isp_ae(&isp, &f, &st, &c));
+	puts("camera sixty a second: the exposure follows"); return 0;
+}
+'''
+AE_BROKEN = [
+    ("the exposure left as it is", "changed = changed || anew;", ""),
+    ("shared out again and again", "isp->least_lines = f->frame_lines_min;\n", "isp->least_lines = isp->least_lines != 0 ? isp->least_lines : f->frame_lines_min;\n"),
+    ("another lens taken for another rate", "isp->least_ns == f->line_ns && ", ""),
+]
 BROKEN = [
     ("asked with every frame", "(q->asked != 0 && ++q->waited < SIXTY_WAITS)", "false"),
     ("asked for ever", "q->asked >= SIXTY_TRIES || ", ""),
@@ -99,4 +138,19 @@ if __name__ == "__main__":
         for i, (what, old, new) in enumerate(BROKEN):
             assert HEADER.count(old) == 1, (what, HEADER.count(old))
             assert subprocess.run([str(made(f"b{i}", HEADER.replace(old, new), "-Wno-error", "-w"))], capture_output=True).returncode != 0, f"not noticed: {what}"
-        print(f"{len(BROKEN)} wrong ways to ask noticed")
+        for name, text in FAKES.items():
+            (tmp / "fake" / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / "fake" / name).write_text(text)
+
+        def exposed(name, text):
+            (tmp / f"{name}_isp.c").write_text(text, encoding="utf-8")
+            (tmp / f"{name}.c").write_text(AE.replace("#include ISP", f'#include "{name}_isp.c"'), encoding="utf-8")
+            subprocess.run(["cc", "-std=gnu11", "-O2", "-fno-math-errno", "-w", "-I", str(tmp / "fake"), "-I", str(CAMERA), "-I", str(tmp),
+                            str(tmp / f"{name}.c"), "-o", str(tmp / name), "-lm"], check=True)
+            return tmp / name
+
+        subprocess.run([str(exposed("ae", ISP))], check=True)
+        for i, (what, old, new) in enumerate(AE_BROKEN):
+            assert ISP.count(old) == 1, (what, ISP.count(old))
+            assert subprocess.run([str(exposed(f"a{i}", ISP.replace(old, new)))], capture_output=True).returncode != 0, f"not noticed: {what}"
+        print(f"{len(BROKEN) + len(AE_BROKEN)} wrong ways to ask and to expose noticed")
