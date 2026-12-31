@@ -20,10 +20,11 @@ SHARED = re.search(r'^struct shared_module \{.*?^\};\n\n#define MODULE_SHARED_FR
 KEPT = int(re.search(r'struct shared_module \*modules\[(\d+)\];', SRC).group(1))
 assert 'shared_modules_let_go(dev);' in body('trim_main')
 # round 174: every call that has a module's address in hand says so, or it could go meanwhile
-for user, times in (('library_facts', 1), ('function_arguments_off', 1), ('function_argument_buffer', 1), ('function_translate', 2)):
+for user, times in (('library_facts', 1), ('function_arguments_off', 1), ('function_argument_buffer', 1), ('function_signature', 1),
+                    ('function_translate', 2)):
     text = body(user)
     assert text.count('library_module(') == times and text.index(', 1);') < text.index('library_module(') < text.rindex('library_module(') + 1 < text.index(', -1);'), user
-assert len(re.findall(r'(?<!static const struct air_module \*\n)\blibrary_module\(', re.sub(r'/\*.*?\*/', '', SRC, flags=re.S))) == 5
+assert len(re.findall(r'(?<!static const struct air_module \*\n)\blibrary_module\(', re.sub(r'/\*.*?\*/', '', SRC, flags=re.S))) == 6
 PROGRAM = r"""
 #include <assert.h>
 #include <stdarg.h>

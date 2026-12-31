@@ -23,8 +23,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 16     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
-                                    * 15: function_constant, function_linked; 16: function_signature */
+#define B2L_MTL_API_VERSION 17     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
+                                    * 15: function_constant, function_linked; 16: function_signature; 17: cmdbuf_set_visibility */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -478,6 +478,11 @@ struct b2l_mtl_api {
 	/* Version 16 (round 177, -returnType and -arguments of a [[stitchable]] function). In one piece, for the caller to
 	 * free(); NULL: the function is not one, or `why` says what cannot be told. */
 	struct b2l_mtl_signature *(*function_signature)(struct b2l_mtl_function *function, char *why, size_t why_size);
+
+	/* Version 17 (round 178, -setVisibilityResultMode:offset:). Of the draws from here to the next one or the pass's end: 1 whether
+	 * any sample is seen, 2 how many, 0 nothing. `buffer` is the pass's visibilityResultBuffer; its 8 bytes at `offset` have the
+	 * number once the command buffer is done. */
+	void (*cmdbuf_set_visibility)(struct b2l_mtl_cmdbuf *cmdbuf, struct b2l_mtl_buffer *buffer, uint32_t mode, uint64_t offset);
 };
 
 /* The table, or NULL if this library does not have that version. */

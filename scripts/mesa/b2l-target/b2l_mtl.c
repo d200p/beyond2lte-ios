@@ -255,6 +255,11 @@ struct b2l_mtl_device {
 	uint64_t serial;                                /* round 143: command buffers run so far, this one included */
 	bool gpu_wrote;                                 /* a buffer, in this command buffer */
 	bool gpu_wrote_since;                           /* in any, and not waited for yet (settle) */
+	/* visibility results (seen_set): what the command buffer in progress asked, the question that is open, and those free again */
+	struct seen_ask *asks;
+	unsigned num_asks, room_asks;
+	struct pipe_query *asking, *free_asks[2][64];   /* by whether they count */
+	unsigned num_free_asks[2], seen_said;
 	struct b2l_mtl_buffer *wrote;                   /* round 144: shared buffers to give back to their callers */
 	struct obj *gone;                               /* round 144: gone_put */
 	/*
@@ -6730,6 +6735,7 @@ enum op_kind {
 	OP_SET_DEPTH_STENCIL,
 	OP_SET_STENCIL_REF,
 	OP_SET_BLEND_COLOR,
+	OP_SET_VISIBILITY,              /* round 178 */
 	OP_DRAW,
 	/* compute */
 	OP_COMPUTE_BEGIN,
@@ -6793,6 +6799,11 @@ struct op {
 			uint32_t front, back;
 		} stencil_ref;
 		float blend_color[4];
+		struct {
+			struct b2l_mtl_buffer *buffer;
+			uint64_t offset;
+			uint32_t mode;
+		} visibility;
 		struct b2l_mtl_draw draw;
 		struct b2l_mtl_compute_pipeline *compute;
 		struct {
@@ -6865,6 +6876,9 @@ op_unref(struct op *op)
 		break;
 	case OP_DRAW:
 		obj_unref(op->u.draw.index_buffer);
+		break;
+	case OP_SET_VISIBILITY:
+		obj_unref(op->u.visibility.buffer);
 		break;
 	case OP_SET_COMPUTE_PIPELINE:
 		obj_unref(op->u.compute);
@@ -7186,6 +7200,18 @@ cmdbuf_set_blend_color(struct b2l_mtl_cmdbuf *cb, const float rgba[4])
 	struct op *op = cmdbuf_push(cb, OP_SET_BLEND_COLOR);
 	if (op != NULL) {
 		memcpy(op->u.blend_color, rgba, sizeof(op->u.blend_color));
+	}
+}
+
+/* b2l_mtl.h, version 17 */
+static void
+cmdbuf_set_visibility(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_buffer *buffer, uint32_t mode, uint64_t offset)
+{
+	struct op *op = cmdbuf_push(cb, OP_SET_VISIBILITY);
+	if (op != NULL) {
+		op->u.visibility.buffer = obj_ref(buffer);
+		op->u.visibility.mode = mode;
+		op->u.visibility.offset = offset;
 	}
 }
 
@@ -9359,7 +9385,7 @@ work_leave(struct b2l_mtl_device *dev, bool writes_linear, bool timed, bool fail
 	if (!b2l_drm_ahead()) {
 		return 0;
 	}
-	const int why = dev->wrote != NULL || dev->gpu_wrote_since ? KEPT_BUFFER : writes_linear ? KEPT_LINEAR :
+	const int why = dev->wrote != NULL || dev->gpu_wrote_since || dev->num_asks != 0 ? KEPT_BUFFER : writes_linear ? KEPT_LINEAR :
 	    timed ? KEPT_TIMED : failed ? KEPT_ERROR : -1;
 	if (why >= 0) {
 		dev->kept[why]++;
@@ -9381,6 +9407,103 @@ work_wait(uint64_t left)
 	if (took > __atomic_load_n(&left_most_us, __ATOMIC_RELAXED)) {
 		__atomic_store_n(&left_most_us, took, __ATOMIC_RELAXED);
 	}
+}
+
+/*
+ * Round 178, -setVisibilityResultMode:offset:. Until then it was passed over, and the buffer kept what it had: VectorKit asks for each
+ * label of a map whether something stands before it, and Maps showed names where they do not belong.
+ *
+ * Each stretch of draws between two settings is one question to Panfrost, whose answer the GPU writes to memory of its own: one number for
+ * each of its cores, so not to where Metal wants it. They are read when the command buffer is done, and before anybody hears that it is, and
+ * the sum goes to the 8 bytes at the offset. The same offset twice in a pass is one count. For that the commit waits for the GPU, as it does
+ * for buffers that shaders write.
+ */
+struct seen_ask {
+	struct pipe_query *query;
+	struct b2l_mtl_buffer *buffer;          /* the operation's, which stays until the command buffer goes */
+	uint64_t offset;
+	uint32_t pass;                          /* offsets of two passes are two counts */
+	bool counts;                            /* how many samples, or only whether any */
+};
+
+static void
+seen_end(struct b2l_mtl_device *dev)
+{
+	if (dev->asking != NULL) {
+		dev->pipe->end_query(dev->pipe, dev->asking);
+		dev->asking = NULL;
+	}
+}
+
+/* mode: Metal's, 0 none, 1 whether any sample is seen, 2 how many */
+static void
+seen_set(struct b2l_mtl_device *dev, struct b2l_mtl_buffer *buffer, uint32_t mode, uint64_t offset, uint32_t pass)
+{
+	const bool counts = mode == 2;
+
+	seen_end(dev);
+	if (mode == 0 || buffer == NULL || (offset & 7) != 0 || buffer->length < 8 || offset > buffer->length - 8) {
+		return;
+	}
+	if (dev->num_asks == dev->room_asks) {
+		const unsigned room = dev->room_asks != 0 ? dev->room_asks * 2 : 64;
+		struct seen_ask *more = realloc(dev->asks, room * sizeof(*more));
+		if (more == NULL) {
+			return;
+		}
+		dev->asks = more;
+		dev->room_asks = room;
+	}
+	struct pipe_query *q = dev->num_free_asks[counts] != 0 ? dev->free_asks[counts][--dev->num_free_asks[counts]] :
+	    dev->pipe->create_query(dev->pipe, counts ? PIPE_QUERY_OCCLUSION_COUNTER : PIPE_QUERY_OCCLUSION_PREDICATE, 0);
+	if (q == NULL) {
+		return;
+	}
+	dev->asks[dev->num_asks++] = (struct seen_ask){ q, buffer, offset, pass, counts };
+	dev->pipe->begin_query(dev->pipe, q);
+	dev->asking = q;
+}
+
+/* The answers to where Metal wants them. Under dev->lock, the GPU done with all of it (settle). */
+static void
+seen_give(struct b2l_mtl_device *dev)
+{
+	for (unsigned i = 0; i < dev->num_asks; i++) {
+		const struct seen_ask *a = &dev->asks[i];
+		struct b2l_mtl_buffer *b = a->buffer;
+		union pipe_query_result r;
+		uint64_t seen = 0;
+		bool again = false;
+
+		memset(&r, 0, sizeof(r));
+		if (dev->pipe->get_query_result(dev->pipe, a->query, true, &r)) {
+			seen = a->counts ? r.u64 : r.b;
+		}
+		for (unsigned k = 0; k < i && !again; k++) {
+			again = dev->asks[k].buffer == b && dev->asks[k].offset == a->offset && dev->asks[k].pass == a->pass;
+		}
+		uint8_t *const places[] = { b->source != NULL ? buffer_cpu(b) : NULL, b->map };
+		for (unsigned k = 0; k < ARRAY_SIZE(places); k++) {
+			if (places[k] != NULL) {
+				uint64_t had = 0;
+				if (again) {
+					memcpy(&had, places[k] + a->offset, sizeof(had));
+				}
+				had += seen;
+				memcpy(places[k] + a->offset, &had, sizeof(had));
+			}
+		}
+		if (dev->num_free_asks[a->counts] < ARRAY_SIZE(dev->free_asks[0])) {
+			dev->free_asks[a->counts][dev->num_free_asks[a->counts]++] = a->query;
+		} else {
+			dev->pipe->destroy_query(dev->pipe, a->query);
+		}
+		if (dev->seen_said++ == 0) {
+			b2l_drm_note("mtl M2: [%d %s] the first visibility result: %llu at byte %llu of a buffer of %llu", (int)getpid(),
+			    getprogname(), (unsigned long long)seen, (unsigned long long)a->offset, (unsigned long long)b->length);
+		}
+	}
+	dev->num_asks = 0;
 }
 
 static int
@@ -9459,6 +9582,7 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 	}
 	shadows_refresh(dev, cb, st);
 	const struct b2l_mtl_pass_desc *pass = NULL;    /* the one that is open */
+	uint32_t passes = 0;
 	dev->gpu_wrote = false;
 	struct pass_timing timing;
 	memset(&timing, 0, sizeof(timing));
@@ -9470,9 +9594,11 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			pass_timing_before(dev, &timing);
 			exec_pass_begin(cb, st, op->u.pass, first[0] == 0 ? first : NULL, sizeof(first));
 			pass = op->u.pass;
+			passes++;
 			pass_timing_begin(&timing, st, pass);
 			break;
 		case OP_PASS_END:
+			seen_end(dev);
 			if (pass != NULL) {
 				exec_pass_end(dev, pass);
 				pass_timing_end(dev, &timing);
@@ -9493,6 +9619,11 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 		case OP_SET_STENCIL_REF:
 		case OP_SET_BLEND_COLOR:
 			exec_state(st, op);
+			break;
+		case OP_SET_VISIBILITY:
+			if (pass != NULL) {
+				seen_set(dev, op->u.visibility.buffer, op->u.visibility.mode, op->u.visibility.offset, passes);
+			}
 			break;
 		case OP_DRAW: {
 			const uint64_t d0 = now_us();
@@ -9585,6 +9716,7 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			break;
 		}
 	}
+	seen_end(dev);
 	turned_write(cb, st, first[0] == 0 ? first : NULL, sizeof(first));
 	const uint64_t t_wait = now_us();
 	bool writes_linear = shadows_to_give(dev);
@@ -9601,6 +9733,7 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 	pass_timing_done(&timing, t_wait - t0 - timing.waited_us);
 	last_done_us = now_us();
 	buffers_give_back(dev);
+	seen_give(dev);
 	for (unsigned i = 0; i < linears; i++) {
 		if (linear_written[i]) {
 			linear_sync(linear[i], true);   /* the GPU is done: back into the buffer */
@@ -9734,6 +9867,7 @@ static const struct b2l_mtl_api api = {
 	.function_constant = function_constant,
 	.function_linked = function_linked,
 	.function_signature = function_signature,
+	.cmdbuf_set_visibility = cmdbuf_set_visibility,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
@@ -9741,5 +9875,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 16 add to the end */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 17 add to the end */
 }

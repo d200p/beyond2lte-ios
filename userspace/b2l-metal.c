@@ -5186,6 +5186,7 @@ struct encoder_state {
 	id cmdbuf;                      /* retained */
 	bool ended;
 	bool trace;                     /* S10 port: Core Animation's, logged ("ca:" lines) */
+	id visibility;                  /* the pass's visibilityResultBuffer, retained */
 };
 
 static void
@@ -5194,6 +5195,9 @@ encoder_free(void *p)
 	struct encoder_state *s = p;
 	if (s->cmdbuf != nil) {
 		objc_release(s->cmdbuf);
+	}
+	if (s->visibility != nil) {
+		objc_release(s->visibility);
 	}
 }
 
@@ -5351,6 +5355,10 @@ cmdbuf_render_encoder(id self, SEL _cmd, id pass)
 	mtl->cmdbuf_pass_begin(c->mc, &desc);
 	id encoder = encoder_make(gRenderEncoderClass, self);
 	struct encoder_state *e = encoder != nil ? state_of(encoder) : NULL;
+	id seen = msg(pass, "visibilityResultBuffer");
+	if (e != NULL && seen != nil) {
+		e->visibility = objc_retain(seen);
+	}
 	if (e != NULL && traced_cmdbuf(self)) {
 		e->trace = true;
 		id first = msg(msg_at(colors, 0), "texture");
@@ -6571,14 +6579,31 @@ render_ignore_numbers3(id self, SEL _cmd, unsigned long a, unsigned long b, unsi
 	(void)c;
 }
 
-/* Visibility results (occlusion queries) are not counted yet. */
+/* Round 178: b2l_mtl.c's seen_set. b2l_visibility=0: passed over, as until then. */
+static bool
+visibility_wanted(void)
+{
+	static _Atomic int wanted;      /* 0 not asked yet, 1 yes, -1 no */
+	if (wanted == 0) {
+		char off[8] = "";
+		wanted = boot_arg_word("b2l_visibility=", off, sizeof(off)) && off[0] == '0' ? -1 : 1;
+	}
+	return wanted > 0;
+}
+
 static void
 render_visibility(id self, SEL _cmd, unsigned long mode, unsigned long offset)
 {
-	(void)self;
-	(void)offset;
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	struct encoder_state *e = state_of(self);
+	struct b2l_mtl_buffer *mb = e != NULL ? mesa_buffer(e->visibility) : NULL;
+	const bool can = visibility_wanted() && mb != NULL;
 	if (mode != 0 && first_time(_cmd)) {
-		say("-setVisibilityResultMode:%lu not counted yet", mode);
+		say("-setVisibilityResultMode:%lu, the first: %s", mode, can ? "asked of the GPU" : mb != NULL ? "passed over (b2l_visibility=0)" :
+		    "no buffer of ours for it");
+	}
+	if (mc != NULL && can) {
+		mtl->cmdbuf_set_visibility(mc, mode <= 2 ? mb : NULL, (uint32_t)mode, offset);
 	}
 }
 

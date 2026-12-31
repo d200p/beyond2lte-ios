@@ -364,8 +364,19 @@ with std_vert0 into an IOSurface and read back.
   - After a command buffer that drew, nothing of it stays bound (Panfrost links
     the bound vertex and fragment shaders whenever either is bound again).
 - `b2l-metal.c`: the render encoder's methods (with Core Animation's
-  `setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:`); depth
-  bias and visibility results are logged as not applied yet.
+  `setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:`), and
+  depth bias (round 122).
+- Visibility results (`-setVisibilityResultMode:offset:`, round 178). VectorKit
+  asks for each label of a map whether something stands before it; the call was
+  passed over, and the buffer kept what it had. Now each stretch of draws
+  between two settings is an occlusion query of Panfrost's (predicate for
+  "any", counter for "how many"), and when the command buffer is done the
+  answers go to the 8 bytes at each offset of the pass's
+  `visibilityResultBuffer` (`seen_set`, `seen_give`). A command buffer that
+  asks waits for the GPU at its commit, as one whose shaders write buffers
+  does. `b2l_visibility=0` passes it over again. `tests/test_visibility.py`;
+  not seen on the phone yet, nor that it is what misplaced names in Maps on a
+  car's screen come from.
 - `b2l-mtltest.c`: two draws read back pixel by pixel:
   - a triangle, std_vert0 + attachment_clear (which writes zero), vertices
     from a buffer and the matrix from `setVertexBytes`, NDC (-1, 1), (1, 1),
