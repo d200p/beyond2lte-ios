@@ -6,7 +6,10 @@ The phone from the PC, while iOS runs (docs/usb-bringup.md, "The phone from the 
   pwsh scripts/usb-remote.ps1 -Key KEYFILE -Out DIR 'press power' 'wait 800' 'swipe 589 2500 589 900' 'wait 1000' screen
   pwsh scripts/usb-remote.ps1 -Key KEYFILE -Out DIR -Log log.txt 'tap 300 700' 'wait 1500' 'screen 1'
 
-  tap X Y [MS]    swipe X Y X Y [MS [HOLD]]    pinch X Y X Y FROM TO [MS [HOLD]]    press power|louder|quieter|home [MS]    wait MS    screen [N]
+  tap X Y [MS]    swipe X Y X Y [MS [HOLD]]    pinch X Y X Y FROM TO [MS [HOLD]]    press power|louder|quieter|action|home [MS]    wait MS    screen [N]    code CODE
+
+A phone that is locked with an unlock code gives no pictures and takes no fingers until the code is entered: on the phone, or here
+with -Code, which asks for it (as `code CODE' it would stay in the shell's history).
 
 They are done in their order. Places are in the pixels of the whole screen, whatever N a picture was made with: its
 name says how many of them one of its own is (NNN-by2.png: times 2). Pictures go into DIR and nowhere else; the key is
@@ -19,6 +22,7 @@ param(
     [string]$Log,
     [string]$Port,
     [int]$Seconds = 60,
+    [switch]$Code,
     [Parameter(ValueFromRemainingArguments)][string[]]$Do
 )
 $ErrorActionPreference = 'Stop'
@@ -74,6 +78,7 @@ public static class B2LRemote {
 $secret = (Get-Content -LiteralPath $Key -Raw).Trim()
 if ($secret -cnotmatch '^[0-9a-f]{64}$') { throw 'the key file does not hold 64 digits' }
 $Do = @($Do | Where-Object { $_ })
+if ($Code) { $Do = @('code ' + (Read-Host 'the unlock code' -MaskInput)) + $Do }
 $pictures = @($Do | Where-Object { $_ -match '^screen' }).Count
 if ($pictures -and -not $Out) { throw 'screen needs -Out' }
 if ($Out) { $null = New-Item -ItemType Directory -Force $Out }
@@ -107,7 +112,7 @@ function Read-Text([byte[]]$bytes, [int]$from, [int]$count) {
             $said = $Matches[1]
             if ($said -match '^open') { $script:opened = $true }
             if ($said -match '^(refused|not yet)') { throw "the phone: $said" }
-            if ($said -match '^no') { Write-Output "the phone: $said" }
+            if ($said -match '^(no|code)') { Write-Output "the phone: $said" }
             if ($said -match '^no:') { $script:waiting-- }
             if ($said -match '^no picture') { $script:missed++ }
             if ($said -match '^idle after (\d+)') { $script:finished = [int]$Matches[1] }

@@ -20,6 +20,7 @@
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <sys/kauth.h>
 #include <sys/random.h>
@@ -136,6 +137,37 @@ extern "C" void b2l_code_before_init(void)
     PE_parse_boot_argn("b2l_code_forget",&forget,sizeof(forget));
     b2l_aks_code_start(&code_board,forget==1);
 }
+
+/* ---- the cable (bsd/dev/b2l_usb_gadget.c) ---- */
+
+extern "C" bool b2l_code_asked_for(void);
+extern "C" bool b2l_code_by_cable(const char *code,size_t n);
+extern "C" int b2l_code_cable_answer(void);
+static struct{char code[128];size_t n;int answer;uint32_t busy;} cable;
+
+extern "C" bool b2l_code_asked_for(void){return b2l_aks_code_locked();}
+static void b2l_code_cable_thread(void *,wait_result_t)
+{
+    const enum b2l_aks_result r=b2l_aks_code_enter(cable.code,cable.n);
+    memset_s(cable.code,sizeof(cable.code),0,sizeof(cable.code));
+    cable.answer=r==B2L_AKS_SUCCESS?0:r==B2L_AKS_NOT_PERMITTED?1:r==B2L_AKS_WAIT?2:3;
+    os_atomic_store(&cable.busy,0,release);
+    thread_terminate(current_thread());
+}
+/* One at a time, from the cable's own thread, which has the controller to look after meanwhile. */
+extern "C" bool b2l_code_by_cable(const char *code,size_t n)
+{
+    thread_t thread;
+    if(n==0||n>sizeof(cable.code)||os_atomic_load(&cable.busy,acquire))return false;
+    memcpy(cable.code,code,n);cable.n=n;cable.answer=3;
+    os_atomic_store(&cable.busy,1,release);
+    if(kernel_thread_start(b2l_code_cable_thread,nullptr,&thread)!=KERN_SUCCESS){
+        memset_s(cable.code,sizeof(cable.code),0,sizeof(cable.code));
+        os_atomic_store(&cable.busy,0,release);
+    }else thread_deallocate(thread);
+    return true;
+}
+extern "C" int b2l_code_cable_answer(void){return os_atomic_load(&cable.busy,acquire)?-1:cable.answer;}
 
 /* ---- AppleCredentialManager: b2l_acm.h ---- */
 

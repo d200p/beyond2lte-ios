@@ -305,6 +305,12 @@ int b2l_send_close(const char *name, uint32_t n)
 	return 0;
 }
 int b2l_send_begin(struct b2l_send *s) { assert(!disk); disk = s; return 0; }
+/* the unlock code: B2LKeyStore.cpp's side */
+static bool asked_for, code_busy; static char code_given[200]; static int code_came; static unsigned codes;
+bool b2l_code_asked_for(void); bool b2l_code_by_cable(const char *code, size_t n); int b2l_code_cable_answer(void);
+bool b2l_code_asked_for(void) { return asked_for; }
+bool b2l_code_by_cable(const char *code, size_t n) { if (code_busy) return false; memcpy(code_given, code, n); code_given[n] = 0; codes++; code_came = -1; return true; }
+int b2l_code_cable_answer(void) { return code_came; }
 void b2l_send_wake(struct b2l_send *s) { (void)s; }
 static void disk_work(void)
 {
@@ -531,6 +537,44 @@ static void take_picture(void)
 	}
 	take_all();
 }
+/* round 177: a phone that is locked with a code */
+static void code_scenes(void)
+{
+	unsigned w, h, by, torn;
+
+	/* locked: no picture, no finger, no file; the keys go through; and the words say why */
+	assert(remote.open && !dark && said("") && remote.count == 0);
+	take_all(); fingers = key_n = grabs = 0; asked_for = true;
+	type("screen\r"); pass(50); type("tap 5 5\r"); pass(200); type("swipe 5 5 900 900\r"); pass(500); type("pinch 500 500 500 500 100 200\r"); pass(500);
+	assert(grabs == 0 && fingers == 0 && !remote.pixels && remote.count == 0 && remote.done >= 4);
+	assert(said("remote: no picture: the phone is locked") && said("remote: no finger: the phone is locked"));
+	type("send 4 4 00000000\r"); pass(20); assert(!disk && said("send: no: the phone is locked"));
+	type("press power\r"); pass(300); assert(key_n == 2);
+	/* a wrong one: said, and still nothing; what was typed is nowhere, not in the log and not in the driver */
+	type("code 86420x\r"); type("screen\r"); pass(50);
+	assert(codes == 1 && strcmp(code_given, "86420x") == 0 && remote.count == 2 && remote.code[0] == 0);
+	pass(400); assert(remote.count == 2 && grabs == 0);
+	code_came = 1; pass(50);
+	assert(grabs == 0 && remote.count == 0 && said("remote: code: WRONG") && !said("86420"));
+	/* the right one, and what was typed behind it is done after it */
+	take_all(); type("code my long code 7\r"); type("screen 4\r"); pass(50); assert(codes == 2 && strcmp(code_given, "my long code 7") == 0);
+	asked_for = false; code_came = 0; pass(20);
+	assert(grabs == 1 && said("remote: code: right") && !said("my long code"));
+	assert(picture(taken, &w, &h, &by, &torn) || true); pass(500);
+	/* locked while a finger is down: it is lifted */
+	fingers = 0; type("swipe 5 5 900 900 2000\r"); pass(300); assert(fingers != 0 && finger[fingers - 1].down);
+	asked_for = true; pass(20); assert(!finger[fingers - 1].down && remote.count == 0); asked_for = false;
+	/* two at once, one that is none, one that is too long; and one that waits when the port is shut is gone */
+	type("wait 200\r"); type("code 1\r"); type("code 2\r"); assert(said("there is a code before this one")); pass(400); assert(codes == 3); code_came = 2; pass(20);
+	assert(said("remote: code: wait"));
+	type("code\r"); assert(said("remote: no: code CODE") && codes == 3);
+	code_busy = true; type("code 3\r"); pass(20); assert(said("one is being looked at") && remote.count == 0 && remote.code[0] == 0); code_busy = false;
+	type("wait 900\r"); type("code 4447444\r"); assert(remote.code[0] != 0); type("shut\r"); pass(50);
+	assert(!remote.open && remote.code[0] == 0 && remote.count == 0); pass(2000);
+	assert(codes == 3 && !said("4447444"));
+	type("code 5553555\r"); pass(50); assert(codes == 3 && !said("5553555"));
+}
+
 static void remote_scenes(void)
 {
 	static const char good[] = "open 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1eff\r";
@@ -613,6 +657,8 @@ static void remote_scenes(void)
 	    "wait\r", "wait 30001\r", "wait 1 1\r", "screen 0\r", "screen 9\r", "screen 258\r", "screen 1 1\r", "screen x\r" };
 	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) { const unsigned done = remote.done; type(bad[i]); pass(300); assert(remote.done == done && remote.count == 0); }
 	assert(fingers == 0 && key_n == 0 && grabs == had);
+	code_scenes();
+	type(good); assert(remote.open); pass(100);
 
 	/* a picture: whole, right, at once; the log before and after it as it was, nothing missing, nothing twice */
 	taken_n = 0;

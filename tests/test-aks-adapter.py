@@ -16,7 +16,8 @@ extern "C" {
 }
 using IOReturn=int;using IOByteCount=size_t;
 enum {kIOReturnSuccess=0,kIOReturnUnsupported=1,kIOReturnBadArgument=2,kIOReturnNotOpen=3,kIOReturnNotFound=4,kIOReturnNoSpace=5,kIOReturnError=6,kIOReturnNotPermitted=7,kIOReturnNoMemory=8,kIOReturnIOError=9};
-static void memset_s(void*p,size_t n,int,size_t){memset(p,0,n);}
+#undef memset_s
+#define memset_s(p,n,v,m) memset(p,v,m)
 static const b2l_aks_caller who={nullptr,nullptr,true};
 struct Descriptor { int prepare(int){return 0;} int complete(int){return 0;}
  uint8_t data[512]={};size_t length=0;bool shortRead=false,shortWrite=false;

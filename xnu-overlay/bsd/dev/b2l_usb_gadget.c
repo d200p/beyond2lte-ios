@@ -480,6 +480,11 @@ extern void b2l_fb_answer_finger(int down);
 extern void b2l_fb_shown_size(uint32_t *width, uint32_t *height);
 extern int b2l_fb_grab(unsigned by, uint8_t *out, uint32_t room);
 extern void b2l_cpu_touch_boost(void);          /* B2LMali.cpp */
+/* B2LKeyStore.cpp, docs/passcode.md: does the phone ask for its unlock code; one from here, looked at on a thread of its own as it
+ * takes a while, and counted like any other; what came of it: -1 not yet, 0 right, 1 wrong, 2 wait, 3 it cannot be looked at */
+extern bool b2l_code_asked_for(void);
+extern bool b2l_code_by_cable(const char *code, size_t n);
+extern int b2l_code_cable_answer(void);
 volatile struct b2l_remote_slot b2l_remote_slot_image = { B2L_REMOTE_MAGIC_INIT, { 0 } };
 static struct {
 	bool open, running, finger, key;
@@ -490,6 +495,7 @@ static struct {
 	struct b2l_remote_act acts[REMOTE_ACTS];
 	struct b2l_remote_shot shot;
 	uint8_t *pixels;                        /* the picture on its way; NULL: none */
+	char code[B2L_REMOTE_CODE_MOST + 1];    /* until it is handed over */
 	uint32_t room;
 } remote;
 /*
@@ -1391,6 +1397,7 @@ remote_shut(void)
 	remote_shot_drop();             /* (what the controller has is a copy) */
 	remote.open = remote.running = false;
 	remote.first = remote.count = 0;
+	memset(remote.code, 0, sizeof(remote.code));
 	say("remote: shut after %u\n", remote.done);
 }
 
@@ -1433,6 +1440,12 @@ remote_act(const struct b2l_remote_act *act)
 	uint64_t ms;
 	int x, y;
 
+	/* Whoever has the cable is not by that who knows the code. Asked when an act runs, not when it is typed: the code may be
+	 * the one before it. The keys stay, as they do to a hand that holds the phone. */
+	if ((act->kind == B2L_REMOTE_SCREEN || act->kind == B2L_REMOTE_TOUCH) && b2l_code_asked_for()) {
+		say("remote: no %s: the phone is locked (code CODE)\n", act->kind == B2L_REMOTE_SCREEN ? "picture" : "finger");
+		return true;
+	}
 	if (begins) {
 		if (act->kind == B2L_REMOTE_SCREEN && remote.pixels != NULL) {
 			return false;           /* the one before it first */
@@ -1449,6 +1462,26 @@ remote_act(const struct b2l_remote_act *act)
 	case B2L_REMOTE_SCREEN:
 		remote_look(act->number);
 		return true;
+	case B2L_REMOTE_CODE: {
+		static const char *const came[] = { "right", "WRONG", "wait: too many wrong ones", "none is set, or it could not be looked at" };
+		int answer;
+
+		if (begins) {
+			const bool taken = b2l_code_by_cable(remote.code, strlen(remote.code));
+
+			memset(remote.code, 0, sizeof(remote.code));
+			if (!taken) {
+				say("remote: no code: one is being looked at\n");
+				return true;
+			}
+		}
+		answer = b2l_code_cable_answer();
+		if (answer < 0) {
+			return false;
+		}
+		say("remote: code: %s\n", came[answer & 3]);
+		return true;
+	}
 	case B2L_REMOTE_PRESS:
 		if (begins) {
 			b2l_cpu_touch_boost();
@@ -1514,7 +1547,8 @@ static void
 send_line(const char *arg)
 {
 	struct b2l_send_ask ask;
-	const char *wrong = b2l_send_state(&sending) != B2L_SEND_NONE ? "one is being written" : b2l_send_parse(arg, &ask);
+	const char *wrong = b2l_send_state(&sending) != B2L_SEND_NONE ? "one is being written" :
+	    b2l_code_asked_for() ? "the phone is locked" : b2l_send_parse(arg, &ask);
 	uint8_t *ring;
 
 	if (wrong != NULL || (ring = kalloc_data(SEND_RING, Z_WAITOK)) == NULL) {
@@ -1580,7 +1614,7 @@ send_step(void)
 static bool
 remote_line(const char *verb, char *arg)
 {
-	static const char *const verbs[] = { "tap", "swipe", "pinch", "press", "wait", "screen", "shut", "send" };
+	static const char *const verbs[] = { "tap", "swipe", "pinch", "press", "wait", "screen", "shut", "send", "code" };
 	struct b2l_remote_act act;
 	uint32_t w = 0, h = 0;
 	const char *wrong;
@@ -1625,7 +1659,12 @@ remote_line(const char *verb, char *arg)
 		say("remote: no: %s\n", wrong);
 	} else if (remote.count == REMOTE_ACTS) {
 		say("remote: no: %u are waiting\n", REMOTE_ACTS);
+	} else if (act.kind == B2L_REMOTE_CODE && remote.code[0] != 0) {
+		say("remote: no: there is a code before this one\n");
 	} else {
+		if (act.kind == B2L_REMOTE_CODE) {
+			snprintf(remote.code, sizeof(remote.code), "%s", arg);
+		}
 		remote.acts[(remote.first + remote.count++) % REMOTE_ACTS] = act;
 	}
 	return true;
@@ -1648,7 +1687,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, memory NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, code, send, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,

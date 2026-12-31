@@ -39,7 +39,8 @@ static void read_random(void*p,u_int n){static uint8_t x=1;for(u_int i=0;i<n;i++
 static vm_offset_t ml_io_map(vm_offset_t,size_t){return chip_there?(vm_offset_t)chip_block:0;}
 static int copyin(user_addr_t from,void*to,size_t n){if(from<4096)return 14;memcpy(to,(const void*)(uintptr_t)from,n);return 0;}
 static ucred*kauth_cred_get(){return nullptr;}static uint8_t b2l_amfi_cred_fence(ucred*){return fenced;}
-static void memset_s(void*p,size_t n,int,size_t){memset(p,0,n);}
+#undef memset_s
+#define memset_s(p,n,v,m) memset(p,v,m)
 static bool PE_parse_boot_argn(const char*name,void*v,size_t){if(strcmp(name,boot_argument))return false;*(int*)v=boot_value;return true;}
 static uint8_t file[2][4096];static bool file_there=false;
 static int b2l_code_file(unsigned place,uint8_t*bytes,bool write){if(!write&&!file_there)return 2;file_there=true;
@@ -50,6 +51,11 @@ static void*IOMallocZeroData(size_t n){out_there++;return calloc(1,n);}
 static void IOFreeData(void*p,size_t){out_there--;free(p);}
 #define os_atomic_inc(p,order) (++*(p))
 #define OSTypeAlloc(T) (new T)
+using thread_t=void*;using wait_result_t=int;enum{KERN_SUCCESS=0};
+#define os_atomic_store(p,v,order) (*(p)=(v))
+static bool no_thread=false;static void(*later)(void*,wait_result_t)=nullptr;
+static int kernel_thread_start(void(*f)(void*,wait_result_t),void*,thread_t*t){if(no_thread)return 5;later=f;*t=nullptr;return 0;}
+static void thread_deallocate(thread_t){}static thread_t current_thread(){return nullptr;}static void thread_terminate(thread_t){}
 static bool compat=true,enforcement=false,baseInit=true,allocFailure=false;
 static unsigned held=0,allocated=0,freed=0;
 bool b2l_arm64e_compat_enabled(){return compat;}
@@ -125,6 +131,12 @@ int main(){
  assert(call(9,4,0)==(IOReturn)0xe007c008);clock_ns+=60*NSEC_PER_SEC;
  in[1]=(uint64_t)(uintptr_t)code;in[2]=5;
  assert(call(9,4,0)==0&&IOService::told_first==1);assert(call(7,1,1)==0&&out==4&&!held&&!out_there);
+ /* over the cable: on a thread of its own, one at a time */
+ assert(!b2l_code_asked_for()&&call(32,1,0)==0&&b2l_code_asked_for());
+ assert(!b2l_code_by_cable("",0)&&b2l_code_by_cable("1357",4)&&b2l_code_cable_answer()==-1&&!b2l_code_by_cable("13579",5));
+ later(nullptr,0);assert(b2l_code_cable_answer()==1&&b2l_code_asked_for());
+ no_thread=true;assert(b2l_code_by_cable("13579",5)&&b2l_code_cable_answer()==3&&b2l_code_asked_for());no_thread=false;
+ assert(b2l_code_by_cable("13579",5));later(nullptr,0);assert(b2l_code_cable_answer()==0&&!b2l_code_asked_for());
  boot_argument="b2l_code_forget";boot_value=1;b2l_code_before_init();boot_argument="";
  assert(call(7,1,1)==0&&out==4);assert(call(32,1,0)==kIOReturnUnsupported);
  /* the contexts' door */
