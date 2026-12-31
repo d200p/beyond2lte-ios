@@ -213,6 +213,50 @@ no_stabilization(id self, SEL selector)
 	return 0;
 }
 
+/*
+ * S10 port, round 177: a film held steady. iOS's own way of it needs Apple's ISP and the gyroscope's every value; CMCapture goes on being told that
+ * nobody asks for it. But who does is remembered: the pictures are held by camera_device.c then (camera_steady.h), for all of that graph's outputs as
+ * there is one picture for them all. A program that asks for none (ARKit, which reckons with where the lens looks) gets them as they are.
+ * cam_steady=0 on the boot line: not offered, and never done.
+ */
+static IMP original_stabilization_method;
+static bool stabilization_wanted, stabilization_told;
+
+static bool
+steady_offered(void)
+{
+	return scion_boot_arg_number("cam_steady", 1) != 0;
+}
+
+static int
+stabilization_method(id self, SEL selector)
+{
+	const int asked = ((int (*)(id, SEL))original_stabilization_method)(self, selector);
+
+	if (asked != 0 && steady_offered()) {
+		__atomic_store_n(&stabilization_wanted, true, __ATOMIC_RELAXED);
+	}
+	__atomic_store_n(&stabilization_told, true, __ATOMIC_RELAXED);
+	return 0;
+}
+
+/* a graph begins: what was asked while it was made; a stream begun again without a new one goes on as it was */
+bool
+hakios_camera_steady_asked(void)
+{
+	static bool is;
+
+	if (__atomic_exchange_n(&stabilization_told, false, __ATOMIC_RELAXED)) {
+		const bool now = __atomic_exchange_n(&stabilization_wanted, false, __ATOMIC_RELAXED);
+
+		if (now != is) {
+			say("a film held steady is %s", now ? "asked for: the picture a tenth smaller, and it goes with the hand" : "not asked for any more");
+		}
+		is = now;
+	}
+	return is;
+}
+
 static IMP original_quality_prioritization;
 
 static int
@@ -347,7 +391,7 @@ static struct replacement {
 	{ "BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", false, 4, 'v',
 	  (IMP)prewarm_portrait_filter, NULL, false },
 	{ "BWAudioSourceNode", "start:", true, 3, 'B', (IMP)audio_source_start, &original_audio_source_start, false },
-	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", true, 2, 'i', (IMP)no_stabilization, NULL, false },
+	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", true, 2, 'i', (IMP)stabilization_method, &original_stabilization_method, false },
 	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationType", true, 2, 'i', (IMP)no_stabilization, NULL, false },
 	{ "FigCaptureStillImageSettings", "qualityPrioritization", true, 2, 'i', (IMP)quality_prioritization,
 	  &original_quality_prioritization, false },
@@ -652,6 +696,11 @@ b2l_cut_profile(CFURLRef original)
 			CFDictionarySetValue(full, CFSTR("CaptureStreamFormat"), CFSTR("Photo"));
 			b2l_set_num(full, CFSTR("MaxFrameRateOverride"), 30);
 			CFDictionarySetValue(df, CFSTR("1080p30"), full);
+			/* round 177: AVFoundation's "standard" steadying, and no other, for films */
+			if (steady_offered()) {
+				CFDictionarySetValue(hd, CFSTR("VideoStabilizationSupported"), kCFBooleanTrue);
+				CFDictionarySetValue(full, CFSTR("VideoStabilizationSupported"), kCFBooleanTrue);
+			}
 			/* the presets the original has (the back camera's; the front one has none: the back camera's names) */
 			CFDictionaryRef oms = CFDictionaryGetValue(dev, CFSTR("MultiStream"));
 			CFDictionaryRef opre = oms ? CFDictionaryGetValue(oms, CFSTR("AVCaptureSessionPresets")) : NULL;

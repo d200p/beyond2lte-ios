@@ -968,11 +968,10 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 
 /* the part of the sensor's cells the picture shows: its middle, in the picture's proportions, 1/zoom of it each way */
 static void
-crop(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, uint32_t *x0, uint32_t *y0,
+crop_middle(float zoom, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, uint32_t *x0, uint32_t *y0,
     uint32_t *cw, uint32_t *ch)
 {
 	uint32_t w = f->width / 2, h = f->height / 2;
-	float zoom = isp->zoom < 1 ? 1 : isp->zoom;
 
 	if ((uint64_t)width * h > (uint64_t)height * w) {
 		*cw = w;
@@ -985,6 +984,29 @@ crop(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width,
 	*ch = (uint32_t)(*ch / zoom) < 2 ? 2 : (uint32_t)(*ch / zoom);
 	*x0 = (w - *cw) / 2;
 	*y0 = (h - *ch) / 2;
+}
+
+static void
+crop(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, uint32_t *x0, uint32_t *y0,
+    uint32_t *cw, uint32_t *ch)
+{
+	crop_middle(isp->zoom < 1 ? 1 : isp->zoom, f, width, height, x0, y0, cw, ch);
+}
+
+/* the same for a moving picture, which may be held steady: not from a whole cell on then, and never past the sensor's edge */
+static void
+crop_aside(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height, float *x0, float *y0,
+    uint32_t *cw, uint32_t *ch)
+{
+	uint32_t x, y;
+
+	crop_middle((isp->zoom < 1 ? 1 : isp->zoom) * (isp->cut < 1 ? 1 : isp->cut), f, width, height, &x, &y, cw, ch);
+	const float right = (float)(f->width / 2 - *cw), down = (float)(f->height / 2 - *ch);
+
+	*x0 = (float)x + isp->aside[0];
+	*y0 = (float)y + isp->aside[1];
+	*x0 = *x0 < 0 ? 0 : *x0 > right ? right : *x0;
+	*y0 = *y0 < 0 ? 0 : *y0 > down ? down : *y0;
 }
 
 void
@@ -1084,11 +1106,12 @@ static void
 render_line(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint32_t width, uint32_t height,
     uint32_t row, uint8_t *rgb)
 {
-	uint32_t x0, y0, cw, ch, cells_w = f->width / 2, cells_h = f->height / 2;
+	uint32_t cw, ch, cells_w = f->width / 2, cells_h = f->height / 2;
+	float x0, y0;
 	int r, b;
 	struct pipe p;
 
-	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+	crop_aside(isp, f, width, height, &x0, &y0, &cw, &ch);
 	cell_places(f->bayer, &r, &b);
 	pipe_init(isp, &p);
 	if (isp->turned) {
@@ -1161,9 +1184,9 @@ render_line(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 		}
 		return;
 	}
-	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
+	uint32_t cy = (uint32_t)y0 + (uint32_t)((uint64_t)row * ch / height);
 	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
-	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
+	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)(uint32_t)x0 << 16;
 	float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };
 
 	for (uint32_t x = 0; x < width; x++, at += step) {
@@ -1838,13 +1861,14 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range)
 {
-	uint32_t x0, y0, cw, ch, weight;
+	uint32_t cw, ch, weight;
+	float x0, y0;
 	const uint32_t cells_w = f->width / 2, cells_h = f->height / 2, half = (width + 1) / 2;
 	int r, b;
 	struct pipe p;
 	struct colouring colours;
 
-	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+	crop_aside(isp, f, width, height, &x0, &y0, &cw, &ch);
 	if (!(cw < width && ch < height) || cells_w < 2 || cells_h < 2) {
 		return false;
 	}

@@ -127,6 +127,8 @@ struct isp {
 	float           range;          /* a photograph: its white is so many times the sensor's (0 as 1): isp_range() */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
+	float           cut;            /* a moving picture held steady (camera_steady.h): it shows so many times less each way (0 as 1) ... */
+	float           aside[2];       /* ... from so many cells to the right and down of the middle; a photograph has neither */
 	float           lens_zoom;      /* the lens's own over the camera's (the telephoto for the back camera: 2; 0 as 1) */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */

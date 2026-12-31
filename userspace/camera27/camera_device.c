@@ -84,6 +84,7 @@
 #include "camera_pool.h"        /* the pieces of a picture on every processor */
 #include "camera_stage.h"       /* a frame's pictures on a thread of their own */
 #include "camera_whole.h"       /* photographs of every pixel */
+#include "camera_steady.h"      /* films held steady */
 
 /* ---- CoreMedia's derived objects, as Darwin userland 16.5 lays them out ---------------------------------------- */
 
@@ -402,10 +403,13 @@ struct output {
 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
 	unsigned        held_next;
 	bool            said_pool;
+	uint32_t        width, height;          /* the last picture's */
 	const void *volatile on_its_way;        /* the photograph given last, until the graph takes it out of its queue */
 };
 
 static void let_go(struct output *out);
+
+bool hakios_camera_steady_asked(void);                  /* camera27.c: the graph that begins is one for a film held steady */
 
 CFDictionaryRef (*hakios_camera_colour_info)(void);     /* VideoOutputsColorInfo the graph has not set (NULL: empty) */
 CFDictionaryRef hakios_camera_frame_colour;             /* iOS 27: every picture's colour attachments (camera_colour.c) */
@@ -565,6 +569,7 @@ struct stream {
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	volatile bool   ending;         /* it is about to stop, and waits for a photograph (hakios_camera_graph_stops()) */
 	bool            worker_started;
+	bool            steady;         /* the graph that runs was asked for a film held steady (camera_steady.h) */
 	bool            recording;      /* VideoRecordingInProgress: the frames are a film's, and are not to stand still for a photograph */
 	struct photos   photos;         /* photographs of every pixel, being made */
 	int             torch;
@@ -1389,6 +1394,8 @@ picture_begin(struct output *out, struct made *m)
 	}
 	CVPixelBufferLockBaseAddress(pb, 0);
 	CVPixelBufferLockBaseAddress(draw, 0);
+	out->width = width;
+	out->height = height;
 	*m = (struct made){ pb, draw, draw == pb ? pf : PF_420F, width, height };
 	return true;
 }
@@ -2136,6 +2143,7 @@ worker(void *context)
 	unsigned light_frames = 0;
 	struct af af = { 0 };
 	struct bracket bracket = { 0 };
+	struct steady steady = { 0 };                   /* the hand's shaking taken out of the moving pictures */
 	struct night night = { 0 };                     /* whether iOS is told that a photograph of longer frames is to be had */
 	int64_t af_command = -1;                        /* the CommandID of the focus being looked for, or found last */
 	float window[4];
@@ -2461,6 +2469,19 @@ worker(void *context)
 		}
 
 		w->isp = isp;
+		if (s->steady && s->graph_running) {
+			const float across = (float)(f->width / 2), down = (float)(f->height / 2), shown = STEADY_CROP * (isp.zoom > 1 ? isp.zoom : 1);
+			const float shape = s->out[0].width != 0 ? (float)s->out[0].height / (float)s->out[0].width : 0.75f;
+
+			/* (what is not shown of the frame, on each side) */
+			steady_frame(&steady, f, raw, (across - (across * shape > down ? down / shape : across) / shown) / 2,
+			    (down - (across * shape > down ? down : across * shape) / shown) / 2);
+			w->isp.cut = STEADY_CROP;
+			w->isp.aside[0] = steady.x;
+			w->isp.aside[1] = steady.y;
+		} else if (steady.w != 0) {
+			steady_end(&steady);
+		}
 		w->f = f;
 		w->metadata = metadata;
 		w->picture = picture;
@@ -2564,6 +2585,14 @@ worker(void *context)
 			say("frame %llu: per frame over %llu frames: read() %.1f ms CPU, statistics %.1f ms CPU, pictures %.1f ms%s, waited for %.1f (graph %s%s)",
 			    f->sequence, (unsigned long long)us_frames, us_read / 1000.0 / us_frames, us_stats / 1000.0 / us_frames,
 			    us_pictures / 1000.0 / us_frames, stage.there ? " beside them" : "", us_waited / 1000.0 / us_frames, s->graph_running ? "running" : "not running", paced);
+			if (steady.frames != 0) {
+				const double cells = 100.0 / (f->width / 2);
+
+				say("the film is held: of %.2f%% of its width a frame that the hand moved it %.2f%% are left; %u of %u frames had nothing to hold on to, %u were at the edge",
+				    steady.shook * cells / steady.frames, steady.left * cells / steady.frames, steady.unknown, steady.frames, steady.edge);
+				steady.frames = steady.unknown = steady.edge = 0;
+				steady.shook = steady.left = 0;
+			}
 			us_read = us_stats = us_pictures = us_waited = us_frames = 0;
 			pace.skipped = 0;
 		}
@@ -2589,6 +2618,7 @@ worker(void *context)
 		}
 	}
 	stage_end(&stage);
+	steady_end(&steady);
 	photos_end(&s->photos);
 	hakios_camera_night_says(0, 0, 0);
 	isp_rest();
@@ -2632,6 +2662,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	pthread_mutex_lock(&s->lock);
 	if (graph) {
 		s->graph_running = true;
+		s->steady = hakios_camera_steady_asked();
 		s->out[output_index(CFSTR("StillImage"))].on_its_way = NULL;
 	}
 	running = s->running;

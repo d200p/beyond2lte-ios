@@ -741,3 +741,24 @@ ended while it built that part ("Output can't be nil": no video output). Here fi
 `cam_live=2`: without waiting for a film with a sound. To read: `live photo: offered`, or why not; `the frames before a photograph wait: 1572x1178, 2.8 MB
 and 0.9 ms each`; and of each `a film of 84 frames, 2.97 s, at most 120 ms between two`. A photograph at night (above) is one without a film: the app sees to that.
 Tests: `test_camera_live.py`, `test_camera_whole.py`, `test_camera_lenses.py`. Not seen on a phone.
+
+### Films held steady (`camera_steady.h`; `cam_steady=0` leaves it out)
+
+The formats for films say `VideoStabilizationSupported` now: AVFoundation's "standard", and none of the others. CMCapture goes on being told that nobody asks
+(its own way needs Apple's ISP), but who asked is remembered, and `camera_device.c` holds the pictures of that graph, the viewfinder's too. A program
+that asks for none gets them as they are: ARKit reckons with where the lens looks.
+
+*By the picture, not by the gyroscope.* The wide lens is already pushed against the hand by the processor of its own (round 168), and nothing it is known to
+say tells where it has put the lens. The sensor hub's turn rates are the whole of the hand's movement; taking them out after the lens has taken out most
+would shake the picture the other way. What is left is in the picture, so it is measured there: each frame is laid over the one before, 70 pieces of it
+followed to a hundredth of a pixel of a small copy, and what most agree on is the hand; somebody walking by is not. The part that is shown, a tenth
+smaller each way, goes with it, and back to the middle by and by, so that a slow turn is followed. On a made-up hand of three speeds 3% of the shaking is
+left, 4% with somebody walking through a quarter of the picture. No delay, no frame kept: 1 MB, and two to five milliseconds a frame of one
+processor (reckoned). Nothing is drawn twice: the same drawing begins at another place.
+
+What it does not do: the roll is measured and not taken out (the drawing works in whole rows); the blur of a long exposure stays; a thing that fills
+the picture and moves while the phone stands still pulls the picture along for a moment. For that last one the gyroscope would be the judge: the
+kernel has its samples (`b2l_shub.c`, where `b2l_twist_gyro()` is called) and could add up the turn between two frames for the frame's header.
+
+To read: `a film held steady is asked for`, and every ten seconds `the film is held: of 0.40% of its width a frame that the hand moved it 0.02% are left; 0 of 300
+frames had nothing to hold on to, 0 were at the edge`. Test: `test_camera_film_steady.py`. Not seen on a phone.
