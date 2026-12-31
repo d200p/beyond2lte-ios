@@ -14,7 +14,7 @@
  *   - the log is read from the console's ring (b2l_usb_log.h), so the first one to open the port gets the whole start;
  *   - bytes go out only while the PC has the port open, and those it did not take are sent again;
  *   - a configured port that the PC has put to sleep is left alone (the original restarted the link), and polled less;
- *   - the console: help, stat, uptime, log, ps, stack NAME, sysctl NAME, usb ..., recovery.
+ *   - the console: help, stat, uptime, log, ps, stack NAME, memory NAME, sysctl NAME, usb ..., recovery.
  *
  * Register facts as the originals give them: Samsung's exynos9810 and exynos9820 kernels (GPL-2.0, read for facts
  * only, no code taken) and the S10's own device tree. The dwc3 names are Linux core.h's.
@@ -1163,6 +1163,7 @@ console_usb(const char *arg)
  */
 extern char b2l_metal_apps[160];
 extern void b2l_task_dump(const char *name);    /* osfmk/arm64/b2l_task_dump.h */
+extern void b2l_task_memory_named(const char *name);    /* the same */
 
 static void
 console_metal(const char *arg)
@@ -1226,6 +1227,23 @@ console_ease(const char *arg)
 	}
 	const int is = b2l_gpu_ease_set(on, &khz);
 	say("ease: the GPU's clock %s; for work now %u MHz\n", is ? "comes down with little to do" : "is at the top for any work", khz / 1000);
+}
+
+/* Round 176: a file's clones with its own blocks, as Apple's. On the volume itself it is said: builds before 165 then refuse it */
+extern int apfs_rw_clones(const char *path, int on, uint64_t sum[6]);  /* apfs_rw.c */
+static void
+console_clones(const char *arg)
+{
+	const int on = strcmp(arg, "on") == 0 ? 1 : strcmp(arg, "off") == 0 ? 0 : -1;
+	uint64_t n[6];
+
+	if (on < 0 && *arg != 0) {
+		say("clones [on | off]: off gives each file its own blocks again, for a build before 165\n");
+		return;
+	}
+	const int is = apfs_rw_clones("/private/var", on, n);
+	say("clones: %s; since the start %llu shared their blocks (%llu MB), %llu were copies (%llu MB); %llu MB copied when written, %llu MB shared now\n",
+	    is < 0 ? "no such volume" : is ? "share their blocks" : "are copies", n[0], n[1] >> 8, n[2], n[3] >> 8, n[4] >> 8, n[5] >> 8);
 }
 
 static void
@@ -1595,8 +1613,8 @@ console(char *line)
 	}
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
-		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
+		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, memory NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], clones [on|off], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, send, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1618,6 +1636,8 @@ console(char *line)
 		console_usb(arg);
 	} else if (strcmp(line, "stack") == 0 && *arg != 0) {
 		b2l_task_dump(arg);             /* where a stuck program's threads wait (boot 120: Photos) */
+	} else if (strcmp(line, "memory") == 0 && *arg != 0) {
+		b2l_task_memory_named(arg);     /* what it has its memory for (round 176) */
 	} else if (strcmp(line, "metal") == 0) {
 		console_metal(arg);
 	} else if (strcmp(line, "library") == 0) {
@@ -1628,6 +1648,8 @@ console(char *line)
 		console_touch(arg);
 	} else if (strcmp(line, "ease") == 0) {
 		console_ease(arg);
+	} else if (strcmp(line, "clones") == 0) {
+		console_clones(arg);
 	} else if (strcmp(line, "launch") == 0) {
 		console_launch(arg);
 	} else if (strcmp(line, "recovery") == 0) {

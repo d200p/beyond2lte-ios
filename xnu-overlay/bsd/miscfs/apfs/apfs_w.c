@@ -305,6 +305,39 @@ fq_add(struct apfs_wfq *q, apfs_xid_t xid, uint64_t paddr, uint64_t count)
 	return 0;
 }
 
+int
+apfs_w_lone(struct apfs_w *w, uint64_t addr, uint64_t count)
+{
+	return fq_add(&w->lone, w->xid, addr, count);
+}
+
+uint64_t
+apfs_w_not_lone(struct apfs_w *w, uint64_t addr, uint64_t count)
+{
+	for (uint32_t i = 0; i < w->lone.count && count != 0; i++) {
+		const struct apfs_wfq_ent *e = &w->lone.ent[i];
+
+		if (e->xid > w->durable && e->paddr < addr + count && addr < e->paddr + e->count) {
+			count = e->paddr > addr ? e->paddr - addr : 0;
+		}
+	}
+	return count;
+}
+
+/* Those on the medium by now are forgotten */
+static void
+lone_flush(struct apfs_w *w)
+{
+	uint32_t kept = 0;
+
+	for (uint32_t i = 0; i < w->lone.count; i++) {
+		if (w->lone.ent[i].xid > w->durable) {
+			w->lone.ent[kept++] = w->lone.ent[i];
+		}
+	}
+	w->lone.count = kept;
+}
+
 static uint64_t
 fq_blocks(const struct apfs_wfq *q)
 {
@@ -863,6 +896,9 @@ apfs_w_close(struct apfs_w *w)
 		if (w->fq[q].ent != NULL) {
 			apfs_free(w->fq[q].ent, w->fq[q].room * sizeof(*w->fq[q].ent));
 		}
+	}
+	if (w->lone.ent != NULL) {
+		apfs_free(w->lone.ent, w->lone.room * sizeof(*w->lone.ent));
 	}
 	if (w->ipbm != NULL) {
 		apfs_free(w->ipbm, SM(w)->sm_ip_bm_size_in_blocks * w->bs);
@@ -1449,6 +1485,7 @@ apfs_w_give_back(struct apfs_w *w)
 {
 	int err = fq_flush(w, APFS_SFQ_IP);
 
+	lone_flush(w);
 	return err != 0 ? err : fq_flush(w, APFS_SFQ_MAIN);
 }
 
@@ -1690,6 +1727,7 @@ apfs_w_commit(struct apfs_w *w)
 	}
 	w->xid++;
 	w->allocated = w->freed = 0;
+	lone_flush(w);
 	err = 0;
 	if (fq_flush(w, APFS_SFQ_IP) != 0 || fq_flush(w, APFS_SFQ_MAIN) != 0) {
 		err = EIO;

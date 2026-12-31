@@ -158,6 +158,7 @@ model_tsleep(const char *what, int ticks)
 #define tsleep(p, f, what, t)    model_tsleep(what, t)
 #define os_atomic_add(p, v, o)   (*(p) += (v))
 #define os_atomic_inc(p, o)      (++*(p))
+#define os_atomic_load(p, o)     (*(p))
 typedef int wait_result_t;
 typedef void *thread_t;
 #define KERN_SUCCESS 0

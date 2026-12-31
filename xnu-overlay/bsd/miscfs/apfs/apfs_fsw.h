@@ -48,6 +48,7 @@ struct apfs_wvol {
 	/* (the blocks an operation allocates and frees, counted to the volume: apfs_fsw.c's op_begin/op_end) */
 	int                depth;
 	int64_t            delta;
+	bool               widen;               /* S10 port, round 176: there is room to copy more than is written (stream_own) */
 };
 
 int apfs_wvol_open(struct apfs_w *w, uint32_t index, struct apfs_wvol *v);
@@ -161,10 +162,14 @@ int apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, siz
 /*
  * Where block LBLK of regular file ID's contents is: *PBLK its block in the container (0: a hole, or past the
  * allocated end), *RUN how many blocks from there on lie one after another, at most WANT. With ALLOC, a hole or
- * what is past the end gets blocks (at most WANT, as many as lie together): for a write that follows.
+ * what is past the end gets blocks (at most WANT, as many as lie together): for a write that follows. S10 port, round 176: and what
+ * is shared with a clone gets a copy of its own, for the same reason.
  */
 int apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool alloc, uint64_t *pblk,
     uint64_t *run);
+
+/* The same without ALLOC, for who would write there: *PBLK 0 too where the blocks are not this file's alone */
+int apfs_fs_map_own(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, uint64_t *pblk, uint64_t *run);
 
 /*
  * The longest a file may be (S10 port): EFBIG past it. A hole is one extent, whose length has 56 bits: a longer one was
@@ -206,6 +211,26 @@ int apfs_fs_read(struct apfs_wvol *v, uint64_t id, uint64_t off, void *buf, uint
  */
 int apfs_fs_copy_data(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t *at, uint64_t most);
 
+/*
+ * S10 port, round 176: DST (a new regular file) made a clone of SRC: the same blocks, each counted once more, no byte read or
+ * written. A part at a time, from byte *AT on, MOST runs of them at most; *AT where the next begins, UINT64_MAX when there is none
+ * (0 to begin with). Whoever writes either of the two gets a copy of the blocks written then (apfs_fs_map with ALLOC). All the
+ * bytes a program wrote to SRC are on the device before, and none is on its way there. Only on a volume that says it has such
+ * files (apfs_fs_shares, set by apfs_fs_set_shares): a kernel before this one takes the blocks of a file for its own.
+ */
+int apfs_fs_share_data(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t *at, uint32_t most);
+bool apfs_fs_shares(struct apfs_wvol *v);
+void apfs_fs_set_shares(struct apfs_wvol *v, bool on);
+
+/* How many blocks have more than one user (every record of the extent-reference tree is looked at) */
+int apfs_fs_shared(struct apfs_wvol *v, uint64_t *blocks);
+
+/*
+ * The way back: files that share blocks get their own, from AT on (a stream and a byte; zeroes to begin with), a part at a time,
+ * about MOST blocks of it; *MORE: there is more to look at.
+ */
+int apfs_fs_part(struct apfs_wvol *v, uint64_t at[2], uint64_t most, bool *more);
+
 /* ---- extended attributes ---- */
 
 #define APFS_XATTR_CREATE  1
@@ -226,8 +251,11 @@ int apfs_fs_xattr_write(struct apfs_wvol *v, uint64_t id, const char *name, uint
     int xflags);
 /* Every attribute's name to CB, the file system's own (a link's target) left out */
 int apfs_fs_listxattr(struct apfs_wvol *v, uint64_t id, int (*cb)(void *ctx, const char *name, size_t len), void *ctx);
-/* DST given copies of SRC's attributes (its ACL too with WITH_ACL); one that cannot be read: as with the bytes above */
-int apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_acl);
+/*
+ * DST given copies of SRC's attributes (its ACL too with WITH_ACL); one that cannot be read: as with the bytes above. SHARE: the
+ * long ones, a compressed file's bytes, as apfs_fs_share_data
+ */
+int apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_acl, bool share);
 /* The blocks ID's attributes with streams of their own take (S10 port: what a copy of them will) */
 int apfs_fs_xattr_blocks(struct apfs_wvol *v, uint64_t id, uint64_t *blocks);
 

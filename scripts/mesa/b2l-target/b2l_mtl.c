@@ -6347,8 +6347,8 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 	stall_add(STALL_PIPELINE, p_total);
 	static unsigned slow_noted;
 	if (p_total >= 100000 && __atomic_add_fetch(&slow_noted, 1, __ATOMIC_RELAXED) <= 200) {
-		b2l_drm_note("mtl M4: pipeline %s + %s made in %llu ms: translation %u, own passes %llu, waiting for the "
-		    "device %llu, Panfrost %u ms", function_name(desc->vertex),
+		b2l_drm_note("mtl M4: [%d %s] pipeline %s + %s made in %llu ms: translation %u, own passes %llu, waiting for the "
+		    "device %llu, Panfrost %u ms", (int)getpid(), getprogname(), function_name(desc->vertex),
 		    desc->fragment != NULL ? function_name(desc->fragment) : "-", (unsigned long long)(p_total / 1000),
 		    report->translate_ms, (unsigned long long)((p_passes - p_start) / 1000 - report->translate_ms),
 		    (unsigned long long)((t1 - p_passes) / 1000), report->compile_ms);
@@ -9191,9 +9191,9 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 	const uint64_t gap = last_done_us != 0 ? arrived - last_done_us : 0;
 	if (gap >= 500000 && (gap <= 30000000 || work >= 100000) &&
 	    __atomic_add_fetch(&stalls_noted, 1, __ATOMIC_RELAXED) <= 80) {
-		b2l_drm_note("mtl M4: %llu ms without a command buffer; in it pipelines %llu in %llu ms (%llu ms waiting for "
+		b2l_drm_note("mtl M4: [%d %s] %llu ms without a command buffer; in it pipelines %llu in %llu ms (%llu ms waiting for "
 		    "the device), textures %llu in %llu ms, replaceRegion %llu in %llu ms, buffers %llu in %llu ms, "
-		    "functions %llu in %llu ms",
+		    "functions %llu in %llu ms", (int)getpid(), getprogname(),
 		    (unsigned long long)(gap / 1000), (unsigned long long)c[STALL_PIPELINE],
 		    (unsigned long long)(u[STALL_PIPELINE] / 1000), (unsigned long long)(u[STALL_PIPELINE_LOCK] / 1000),
 		    (unsigned long long)c[STALL_TEXTURE], (unsigned long long)(u[STALL_TEXTURE] / 1000),

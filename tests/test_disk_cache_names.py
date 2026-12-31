@@ -191,7 +191,19 @@ def main():
     assert set(re.findall(r"b2l-drm/(patch_\w+\.py)", build)) == patches
     assert "-name 'patch_*.py'" in build and '"${args[@]}" "$patches_id"' in build
     assert build.index("args+=(") < build.index("cache_id=$(")
-    # What our layer makes is named by the whole layer: the translations, and a shader's first name.
+    # What our layer makes is named by what decides it (round 176): the translations, and a shader's first name. A comment, a line
+    # that is said and a blank change nothing; anything else does, in the translator and in the passes.
+    names = runpy.run_path(str(ROOT / "scripts/mesa/layer_id.py"))
+    one = '#define N 3 /* three */\nint f(int a) { b2l_drm_note("x (%d", a, g("(")); return a / N; } // end\n'
+    code = names["code"]
+    assert code(one) == "# define N 3 int f ( int a ) { b2l_says ; return a / N ; }"
+    assert code(one) == code(one.replace("three", "3").replace('"x (%d"', '"y"').replace("return a", "return\n\ta"))
+    assert code(one) != code(one.replace("N 3", "N 4")) and code(one) != code(one.replace("a / N", "a * N"))
+    assert code('char *s = "/* no */ // b"; char c = \'"\';') == 'char * s = "/* no */ // b" ; char c = \'"\' ;'
+    taken = {p.name for p in names["files"](ROOT)}
+    assert {"air_to_nir.c", "air_stitch.c", "b2l_mtl.c", "b2l_ycc_nir.h", "b2l_const_table.h", "b2l_argbuf.h", "nir_air.h"} <= taken
+    assert set(re.findall(r'#include "(b2l_\w+\.h)"', layer)) - taken <= {"b2l_layer_id.h", "b2l_drm.h", "b2l_mali_uapi.h", "b2l_pass_clock.h"}
+    assert len(names["name"](ROOT)) == 40 and 'layer_id=$(python3 "$repo/scripts/mesa/layer_id.py" "$repo")' in build
     assert 'printf \'#define B2L_LAYER_ID "%s"\\n\' "$layer_id" > "$target/b2l_layer_id.h"' in build
     assert '#include "b2l_layer_id.h"' in layer
     for head in ("\nair_disk_key(", "\nname_for_disk("):

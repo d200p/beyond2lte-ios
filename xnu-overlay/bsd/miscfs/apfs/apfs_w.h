@@ -122,6 +122,12 @@ struct apfs_w {
 	 */
 	uint64_t          changes;
 	uint64_t          run_most;
+	/*
+	 * S10 port, round 176: blocks two files shared and one does now, by the transaction that let the other go. Until that is on
+	 * the medium a crash brings the other back: nobody writes over them (apfs_w_lone).
+	 */
+	struct apfs_wfq   lone;
+	uint64_t          copied;               /* blocks copied because they were shared and one of theirs was written */
 	const char       *why;                  /* the last error's reason */
 };
 
@@ -162,6 +168,13 @@ void apfs_w_obj_init(uint8_t *blk, uint64_t oid, apfs_xid_t xid, uint32_t type, 
 
 /* Would the free queues grow past what their trees may hold, were the transaction to go on? (Commit now, then.) */
 bool apfs_w_queues_full(struct apfs_w *w);
+
+/*
+ * S10 port, round 176: COUNT blocks from ADDR on have one user less, and one is left; and how many from ADDR on (COUNT at
+ * most) are none of those still waiting for that to be on the medium.
+ */
+int apfs_w_lone(struct apfs_w *w, uint64_t addr, uint64_t count);
+uint64_t apfs_w_not_lone(struct apfs_w *w, uint64_t addr, uint64_t count);
 
 /* Runs of blocks one operation may free when the queues are not full (S10 port): a small container's queue takes few */
 uint64_t apfs_w_queue_room(struct apfs_w *w);

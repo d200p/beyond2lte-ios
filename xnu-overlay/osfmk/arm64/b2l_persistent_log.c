@@ -22,6 +22,9 @@
 #include <vm/vm_shared_region_xnu.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <mach/vm_region.h>
+#include <vm/vm_map_internal.h>
+#include "b2l_task_memory.h"
 #include "b2l_task_dump.h"
 #include "../../iokit/Kernel/arm/b2l_answer.h"
 extern void thread_set_thread_name(thread_t, const char *);
@@ -80,7 +83,7 @@ struct b2l_cputop_entry { int pid; uint64_t total, wrote; };
 /*
  * Round 158: and the six that wrote the most to the storage, when it was more than 16 MB. Boot 174 wrote 2.2 GB in its first four
  * minutes, and whose it was had to be guessed from the files. (What a commit of APFS writes is of the task whose fsync(2) made it.)
- *   B2L WRITERS: N MB: name(pid)=MB ...
+ *   B2L WRITERS: N MB: name(pid)=MB ...; clones since the start: N copies (MB), N that share (MB)
  */
 #define B2L_WRITERS_SHOW 6u
 #define B2L_WRITERS_LEAST (16ull << 20)
@@ -113,6 +116,7 @@ static unsigned b2l_top_put(struct b2l_top_task *top, unsigned shown, unsigned m
 #define B2L_KTHREADS_LINES      40u
 extern int b2l_fb_display_is_off(void);         /* B2LFramebuffer.cpp */
 static void b2l_kernel_threads_report(void);
+extern void apfs_rw_clone_sum(uint64_t sum[4]);  /* bsd/miscfs/apfs/apfs_rw.c, round 176 */
 static struct b2l_cputop_entry b2l_cputop_prev[B2L_CPUTOP_SLOTS], b2l_cputop_next[B2L_CPUTOP_SLOTS];
 static unsigned b2l_cputop_prev_count;
 static uint64_t b2l_cputop_last_abs;
@@ -173,6 +177,12 @@ static void b2l_cputop_report(void)
         used = snprintf(line, sizeof(line), "B2L WRITERS: %llu MB:", written >> 20);
         for (unsigned i = 0; i < writing && used > 0 && (size_t)used < sizeof(line); i++) {
             used += snprintf(line + used, sizeof(line) - (size_t)used, " %s(%d)=%llu", writers[i].name, writers[i].pid, writers[i].delta);
+        }
+        uint64_t clones[4];
+        apfs_rw_clone_sum(clones);
+        if (used > 0 && (size_t)used < sizeof(line)) {
+            snprintf(line + used, sizeof(line) - (size_t)used, "; clones since the start: %llu copies (%llu MB), %llu that share (%llu MB)",
+                clones[2], clones[3] >> 8, clones[0], clones[1] >> 8);
         }
         b2l_early_trace("%s\n", line);
     }

@@ -139,7 +139,9 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_bi_steps.py" "$src/src/panfrost/compil
 # the names it gives (layer_id, b2l_mtl.c), so that a build that changes only the
 # layer finds the shaders the phone has already compiled.
 sum_of() { while IFS= read -r f; do shasum -a 1 "$f"; done | shasum -a 1 | cut -c1-40; }
-layer_id=$(cd "$repo" && find scripts/mesa -type f ! -name '*.pyc' | LC_ALL=C sort | sum_of)
+# (round 176: of what decides the translation, not of every line under scripts/mesa: layer_id.py)
+layer_id=$(python3 "$repo/scripts/mesa/layer_id.py" "$repo")
+[[ ${#layer_id} == 40 ]] || { echo "no name for the layer: $layer_id"; exit 1; }
 # patch_bi_unhandled.py is left out: it changes nothing for a NIR the compiler has all the code for, and the others
 # (a load_constant) no longer reach it, so what the phone has compiled stays good. So are patch_bi_ra.py, whose code is
 # Mesa's to the bit (b2l-pass-check registers, below, stops the build if it is not), patch_bi_steps.py, a clock, and

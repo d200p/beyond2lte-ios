@@ -244,3 +244,38 @@ times at most. `tests/test_apfs_rw.py settled`: two late writes are in the clone
 - A parent node that did not change is not written again. The hash that finds a block has 16,384 chains.
 - Fletcher-64 takes its sums in larger steps. The system volume's cache is trimmed too, by the thread that commits.
 - `tests/test_apfs_rw.py`: 25 cases (`deep` is new) and 960 volumes with the power cut at any moment, on a PC.
+
+## Round 176: a clone writes nothing
+
+In two hours that nobody touched the phone (boot 190, 23:39 to 01:59) 1 GB was written, 284 MB of it by mobileassetd with not a byte
+downloaded; it does as much at each start. A clone is made of the blocks of what it is a clone of: clonefile(2) of a gigabyte takes no
+time and no room. Ours read the bytes and wrote them again.
+
+**What it is now.** The extent-reference tree counts who uses a run of blocks. A clone is given the extents of the first file, and each
+run one user more (`apfs_fs_share_data`, 96 runs a step, the volume's lock let go of between two); the long attributes too, where a
+compressed file keeps its bytes (`xattr_share`). Taking blocks away takes one user off, and the last one frees them (`refs_change`);
+a record is cut where only a part of it changes hands.
+
+**Who writes gets a copy first** (`stream_own`): the blocks written, and up to 64 around them when there is room, are copied to new
+ones, the extent moved there, and the write goes where every write goes. So it is for the last block of a file cut in the middle, and
+for an attribute written in the middle.
+
+**What had to be right**, each with a broken variant that a test catches:
+
+- A run kept in memory was only ever a place to read *and* write. For a file that has clones it says which (`n_map[].ours`); a clone, or
+  a copy made near it, drops what was known.
+- A block that two files had and one has now is not written over until the other's letting go is on the disk: a crash before that
+  brings the other back, and it would find the first one's new bytes (`apfs_w_lone`).
+- New blocks are not joined to a record that two files count.
+- A file mapped for writing is copied, as before: a page of it may be on its way to the disk at any moment. It cannot be mapped while
+  it is being cloned.
+- The pageout daemon neither reads nor writes for it: the page stays, and the committer does it.
+
+**Old kernels.** Up to build 164 every block of a file is taken for its own: they would write over the other's, and free it. So a volume
+says that it has such files, with a bit of `apfs_incompatible_features` that is ours alone, and those kernels refuse it instead. It is
+off until somebody turns it on: the console's `clones on`. `clones off`, or boot-arg `b2l_apfs_share=0` at a start, gives each file blocks
+of its own again and takes the bit away: then an old build can be flashed. `clones` alone says how many there were and how much was
+copied; so does the log's line of who writes.
+
+`scripts/data-volume/apfs_space.py` holds the count of each block to the number of files that name it. Tests: `tests/test_apfs_rw.py`,
+cases `shared` and `apart`, and the runs at random `cloned`.

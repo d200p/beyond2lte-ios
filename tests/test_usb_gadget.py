@@ -96,6 +96,8 @@ void b2l_power_request_recovery(void);
 void b2l_power_request_recovery(void) { recoveries++; }
 static char dumped[64];
 void b2l_task_dump(const char *name);
+void b2l_task_memory_named(const char *name);
+void b2l_task_memory_named(const char *name) { snprintf(dumped, sizeof(dumped), "memory of %s", name); }
 void b2l_task_dump(const char *name) { snprintf(dumped, sizeof(dumped), "%s", name); }
 static int library = 1;
 int b2l_kbd_is_ready(void);
@@ -105,7 +107,15 @@ void b2l_kbd_set(int on) { library = on; }
 static int flip = 2, touch = 240, launch;
 const char *b2l_fb_flip_set(int mode);
 const char *b2l_fb_flip_set(int mode) { static const char *const n[] = { "one picture", "the newest", "a queue" }; if (mode >= 0) flip = mode; return n[flip]; }
-static int ease = 1;
+static int ease = 1, clones_on;
+int apfs_rw_clones(const char *path, int on, uint64_t sum[6]);
+int apfs_rw_clones(const char *path, int on, uint64_t sum[6])
+{
+	assert(strcmp(path, "/private/var") == 0);
+	if (on >= 0) clones_on = on;
+	for (int i = 0; i < 6; i++) sum[i] = (uint64_t)(i + 1) * 256;
+	return clones_on;
+}
 int b2l_gpu_ease_set(int on, uint32_t *khz);
 int b2l_gpu_ease_set(int on, uint32_t *khz) { if (on >= 0) ease = on; *khz = 572000; return ease; }
 unsigned b2l_touch_hz_set(int hz);
@@ -978,6 +988,7 @@ int main(void)
 	same_as_text(taken, taken_n, 0, text_end);
 	type("stack Photos\r");
 	assert(strcmp(dumped, "Photos") == 0);
+	type("memory Photos\r"); assert(strcmp(dumped, "memory of Photos") == 0);
 	assert(b2l_metal_apps[0] == 0);
 	type("metal Weather,com.apple.Maps\r");
 	assert(strcmp(b2l_metal_apps, "Weather,com.apple.Maps") == 0);
@@ -1002,6 +1013,8 @@ int main(void)
 	assert(flip == 0 && said("flip: one picture"));
 	type("ease\r"); assert(ease == 1 && said("for work now 572 MHz")); type("ease of\r"); assert(ease == 1 && said("ease [on | off]")); type("ease off\r"); assert(ease == 0 && said("at the top for any work"));
 	type("ease on\r"); assert(ease == 1);
+	type("clones\r"); assert(!clones_on && said("clones: are copies; since the start 256 shared their blocks (2 MB), 768 were copies (4 MB); 5 MB copied when written, 6 MB shared now"));
+	type("clones now\r"); assert(!clones_on && said("clones [on | off]")); type("clones on\r"); assert(clones_on && said("clones: share their blocks")); type("clones off\r"); assert(!clones_on);
 	type("flip queue\r");
 	type("touch\r"); type("touch 59\r"); type("touch 1001\r"); type("touch 12x\r"); type("touch 99999999999999999999\r");
 	assert(flip == 2 && touch == 240);

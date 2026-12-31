@@ -1475,6 +1475,319 @@ case_clone(void)
 	free(copy);
 }
 
+/* Clones that share their blocks (round 176): the volume says it has them, as the console's "clones on" makes it */
+static void
+share_on(void)
+{
+	apfs_rw_share = 1;
+	if (!apfs_fs_shares(&VOLUME->rm_v)) {
+		rw_lock(VOLUME);
+		rw_begin(VOLUME);
+		apfs_fs_set_shares(&VOLUME->rm_v, true);
+		CHECK(rw_changed(VOLUME, NULL, 0, "clones") == 0);
+		rw_unlock(VOLUME);
+		CHECK(rw_commit(VOLUME, false) == 0);
+	}
+}
+
+static uint64_t
+shared_blocks(void)
+{
+	uint64_t n = 0;
+
+	rw_lock(VOLUME);
+	CHECK(apfs_fs_shared(&VOLUME->rm_v, &n) == 0);
+	rw_unlock(VOLUME);
+	return n;
+}
+
+/* VP's pages out of memory, what a program wrote of them on the disk first */
+static void
+forget(vnode_t vp)
+{
+	CHECK(vp->size == 0 || ubc_msync(vp, 0, (int64_t)vp->size, NULL, UBC_PUSHDIRTY | UBC_SYNC) == 0);
+	for (int c = 0; c < PAGE_CHAINS; c++) {
+		for (struct page *p = vp->pages[c], *next; p != NULL; p = next) {
+			next = p->next;
+			free(p);
+		}
+		vp->pages[c] = NULL;
+	}
+}
+
+/* What block B of VP begins with, read from the disk */
+static uint8_t
+on_disk(vnode_t vp, uint64_t b)
+{
+	uint8_t is[DB];
+
+	forget(vp);
+	CHECK(get_bytes(vp, b * DB, is, DB) == DB);
+	return is[0];
+}
+
+/* The file NAME is M bytes long and has WHAT's, with BYTE all through from FROM to TO */
+static void
+is_so(const char *name, const uint8_t *what, uint64_t m, uint64_t from, uint64_t to, uint8_t byte)
+{
+	static uint8_t got[sizeof(bytes)];
+	vnode_t vp;
+
+	CHECK(lookup(root, name, 0, &vp) == 0 && attribute(vp, 0) == m);
+	forget(vp);
+	CHECK(get_bytes(vp, 0, got, sizeof(got)) == (int64_t)m);
+	for (uint64_t i = 0; i < m; i++) {
+		const uint8_t is = i >= from && i < to ? byte : what[i];
+
+		if (got[i] != is) {
+			DIE("%s: byte %llu is %02x, it should be %02x", name, (unsigned long long)i, got[i], is);
+		}
+	}
+	vnode_put(vp);
+}
+
+static void
+fork_at(vnode_t vp, uint32_t off, const void *p, uint32_t n)
+{
+	struct uio u = { .p = (uint8_t *)(uintptr_t)p, .off = off, .resid = n, .write = true };
+	struct vnop_setxattr_args a = { .a_vp = vp, .a_name = APFS_RSRC_FORK_XATTR_NAME, .a_uio = &u };
+
+	CHECK(apfs_rw_setxattr(&a) == 0);
+}
+
+static void
+fork_is(vnode_t vp, const uint8_t *p, uint32_t n)
+{
+	static uint8_t got[sizeof(bytes)];
+	size_t size = 0;
+	struct uio u = { .p = got, .resid = sizeof(got) };
+	struct vnop_getxattr_args a = { .a_vp = vp, .a_name = APFS_RSRC_FORK_XATTR_NAME, .a_uio = &u, .a_size = &size };
+
+	CHECK(apfs_rw_getxattr(&a) == 0 && sizeof(got) - (size_t)u.resid == n && memcmp(got, p, n) == 0);
+}
+
+static void
+case_shared(void)
+{
+	const uint64_t all = sizeof(bytes), many = all / DB;
+	uint8_t *was = malloc(all), seven[3 * DB];
+	vnode_t vp = opened(root, "model", VREG), dst = NULLVP;
+	uint64_t before, empty, written;
+
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	empty = SPACE();
+	for (size_t i = 0; i < all; i++) {
+		was[i] = bytes[i] = (uint8_t)(i * 7 + i / 4096);
+	}
+	memset(seven, 7, sizeof(seven));
+	CHECK(put_bytes(vp, 0, was, all, 0) == 0);
+	fork_at(vp, 0, was, 300000);
+	/* a volume that does not say so: a copy, as it always was */
+	CHECK(clone_name(vp, root, "copy", &dst) == 0 && shared_blocks() == 0 && !NODE(vp)->n_cloned && unlink_name(root, "copy") == 0);
+	vnode_put(dst);
+	share_on();
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	before = SPACE();
+	written = dev_writes;
+	CHECK(clone_name(vp, root, "one", &dst) == 0);
+	CHECK(dev_writes - written < 40);
+	/* (nothing of the file's was written, and no room was taken but for names and records; the resource fork is shared too) */
+	CHECK(SPACE() + 60 > before && shared_blocks() == many + (300000 + DB - 1) / DB);
+	fork_is(dst, was, 300000);
+	CHECK(attribute(dst, 2) == attribute(vp, 2) && NODE(dst)->n_cloned && NODE(vp)->n_cloned);
+	/* written to: the one that is written, and not the other; bytes of a block as well as whole ones */
+	CHECK(put_bytes(vp, 100, seven, 50, 0) == 0 && put_bytes(dst, 5 * DB + 9, seven, 2 * DB, 0) == 0);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	is_so("model", was, all, 100, 150, 7);
+	is_so("one", was, all, 5 * DB + 9, 7 * DB + 9, 7);
+	/* the forks go their own way, in the middle and past the end */
+	fork_at(dst, 299000, seven, 5000);
+	fork_is(vp, was, 300000);
+	fork_at(vp, 10, seven, 10);
+	{
+		uint8_t *other = malloc(304000);
+
+		memcpy(other, was, 304000);
+		memset(other + 299000, 7, 5000);
+		fork_is(dst, other, 304000);
+		memcpy(other, was, 304000);
+		memset(other + 10, 7, 10);
+		fork_is(vp, other, 300000);
+		free(other);
+	}
+	vnode_put(dst);
+	ALIVE();
+	/* cut in the middle of a block that is shared, and grown again: zeroes there, and the other as it was */
+	CHECK(clone_name(vp, root, "two", &dst) == 0 && set_size(dst, 50 * DB + 77) == 0 && set_size(dst, all) == 0);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	is_so("model", was, all, 100, 150, 7);
+	{
+		uint8_t *two = calloc(1, all);
+
+		memcpy(two, was, 50 * DB + 77);
+		is_so("two", two, all, 100, 150, 7);
+		free(two);
+	}
+	vnode_put(dst);
+	/* a clone of a clone; then the first two go, and what they shared is still there */
+	{
+		vnode_t one;
+
+		CHECK(lookup(root, "one", 0, &one) == 0 && clone_name(one, root, "three", &dst) == 0);
+		vnode_put(one);
+		vnode_put(dst);
+	}
+	vnode_put(vp);
+	CHECK(unlink_name(root, "model") == 0 && unlink_name(root, "one") == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	is_so("three", was, all, 5 * DB + 9, 7 * DB + 9, 7);
+	CHECK(shared_blocks() > 60 && shared_blocks() < 74);    /* (of "two" and "three", and only their forks have any) */
+	/* a file that is written through a mapping is copied: a page of it may be on its way */
+	vp = opened(root, "three", VREG);
+	map_file(vp);
+	before = shared_blocks();
+	CHECK(clone_name(vp, root, "four", &dst) == 0 && shared_blocks() == before);
+	vnode_put(dst);
+	unmap_file(vp);
+	/* ...and one that is mapped after is not: what is stored goes to blocks of its own */
+	CHECK(clone_name(vp, root, "five", &dst) == 0 && shared_blocks() > before);
+	map_file(vp);
+	store(vp, 20 * DB, seven, DB);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	unmap_file(vp);
+	is_so("five", was, all, 5 * DB + 9, 7 * DB + 9, 7);
+	CHECK(get_bytes(vp, 20 * DB, seven, 10) == 10 && seven[0] == 7 && seven[9] == 7);
+	/* the pageout daemon neither reads nor writes for it: the page waits for the committer */
+	CHECK(get_bytes(vp, 100 * DB, was, 0) == 0);
+	map_file(vp);
+	store(vp, 100 * DB, seven, DB);
+	unmap_file(vp);
+	{
+		struct vnop_pageout_args a = { .a_vp = vp, .a_pl = vp, .a_f_offset = (int64_t)(100 * DB / PAGE_SIZE * PAGE_SIZE), .a_size = PAGE_SIZE };
+
+		privileged = true;
+		written = VOLUME->rm_w.copied;
+		CHECK(apfs_rw_pageout(&a) == EAGAIN && VOLUME->rm_w.copied == written && VOLUME->rm_commit_now);
+		privileged = false;
+		VOLUME->rm_commit_now = false;
+		CHECK(rw_commit(VOLUME, true) == 0 && VOLUME->rm_w.copied > written && dirty_pages() == 0);
+	}
+	vnode_put(dst);
+	vnode_put(vp);
+	ALIVE();
+	/* all gone: every block is back */
+	CHECK(unlink_name(root, "two") == 0 && unlink_name(root, "three") == 0 && unlink_name(root, "four") == 0 && unlink_name(root, "five") == 0);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(shared_blocks() == 0 && SPACE() + 60 > empty);
+	free(was);
+}
+
+/*
+ * A block two files had and one has now, the other's letting go of it not on the disk yet: a crash brings that other back, with
+ * whatever the block holds then. And the way back, for a kernel that knows of no clones.
+ */
+static void
+case_apart(void)
+{
+	const uint64_t all = sizeof(bytes);
+	uint8_t seven[DB];
+	vnode_t vp = opened(root, "a", VREG), dst = NULLVP;
+
+	memset(seven, 7, sizeof(seven));
+	for (size_t i = 0; i < all; i++) {
+		bytes[i] = (uint8_t)(i * 11 + i / 4096);
+	}
+	share_on();
+	CHECK(put_bytes(vp, 0, bytes, all, 0) == 0 && clone_name(vp, root, "b", &dst) == 0);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	/* A lets go of its block 30 (and those around it), then B writes there, and its bytes reach the disk: no commit yet */
+	CHECK(put_bytes(vp, 30 * DB, seven, DB, 0) == 0 && ubc_msync(vp, 0, (int64_t)all, NULL, UBC_PUSHDIRTY | UBC_SYNC) == 0);
+	CHECK(put_bytes(dst, 30 * DB, seven, DB, 0) == 0 && ubc_msync(dst, 0, (int64_t)all, NULL, UBC_PUSHDIRTY | UBC_SYNC) == 0);
+	disk_settle(true);
+	vnode_put(vp);
+	vnode_put(dst);
+	crash();
+	CHECK(mount_it() == 0);
+	is_so("a", bytes, all, 0, 0, 0);
+	is_so("b", bytes, all, 0, 0, 0);
+	/* the same with the commit made: then B's blocks are its own, and are written where they are */
+	CHECK(lookup(root, "a", 0, &vp) == 0 && lookup(root, "b", 0, &dst) == 0);
+	CHECK(put_bytes(vp, 30 * DB, seven, DB, 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	{
+		const uint64_t copied = VOLUME->rm_w.copied;
+
+		CHECK(copied != 0 && put_bytes(dst, 30 * DB, seven, DB, 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0 && VOLUME->rm_w.copied == copied);
+	}
+	/*
+	 * Where a block is, kept in memory. A program's last write before the clone: the next one asks again. Looked for to be read:
+	 * not there any more once a write near it has moved it too, and B may write where it was.
+	 */
+	CHECK(on_disk(vp, 40) == bytes[40 * DB] && put_bytes(vp, 250 * DB, bytes + 250 * DB, DB, 0) == 0);
+	{
+		vnode_t c = NULLVP;
+
+		CHECK(clone_name(vp, root, "e", &c) == 0 && put_bytes(vp, 250 * DB, seven, DB, 0) == 0);
+		forget(vp);
+		CHECK(on_disk(c, 250) == bytes[250 * DB] && on_disk(vp, 250) == 7);
+		CHECK(put_bytes(vp, 250 * DB, bytes + 250 * DB, DB, 0) == 0 && on_disk(vp, 40) == bytes[40 * DB]);
+		CHECK(put_bytes(vp, 30 * DB, seven, DB, 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+		CHECK(put_bytes(c, 40 * DB, seven, DB, 0) == 0 && on_disk(c, 40) == 7 && on_disk(vp, 40) == bytes[40 * DB]);
+		vnode_put(c);
+		CHECK(unlink_name(root, "e") == 0);
+	}
+	/* taken apart while the two are open, then written where they are (and read where they are now) */
+	CHECK(on_disk(vp, 100) == bytes[100 * DB] && on_disk(dst, 100) == bytes[100 * DB]);
+	CHECK(shared_blocks() != 0 && rw_part(VOLUME, "here") == 0 && shared_blocks() == 0 && !apfs_fs_shares(&VOLUME->rm_v));
+	{
+		const uint64_t copied = VOLUME->rm_w.copied;
+
+		CHECK(put_bytes(vp, 200 * DB, seven, DB, 0) == 0 && put_bytes(dst, 201 * DB, seven, DB, 0) == 0 && fsync_it(vp) == 0 && fsync_it(dst) == 0);
+		CHECK(VOLUME->rm_w.copied == copied);
+	}
+	CHECK(put_bytes(dst, 100 * DB, seven, DB, 0) == 0 && on_disk(dst, 100) == 7 && on_disk(vp, 100) == bytes[100 * DB]);
+	CHECK(put_bytes(dst, 100 * DB, bytes + 100 * DB, DB, 0) == 0 && put_bytes(vp, 100 * DB, seven, DB, 0) == 0);
+	CHECK(on_disk(vp, 100) == 7 && on_disk(dst, 100) == bytes[100 * DB] && put_bytes(vp, 100 * DB, bytes + 100 * DB, DB, 0) == 0);
+	/* blocks that come right after those two files share are the first's alone */
+	{
+		vnode_t next = opened(root, "next", VREG), c = NULLVP, f = opened(root, "f", VREG);
+		uint64_t p = 0, run = 0, q = 0;
+
+		share_on();
+		CHECK(put_bytes(f, 0, bytes, 64 * DB, 0) == 0 && ubc_msync(f, 0, 64 * DB, NULL, UBC_PUSHDIRTY | UBC_SYNC) == 0);
+		CHECK(put_bytes(next, 0, bytes, 64 * DB, 0) == 0 && ubc_msync(next, 0, 64 * DB, NULL, UBC_PUSHDIRTY | UBC_SYNC) == 0);
+		vnode_put(next);
+		CHECK(unlink_name(root, "next") == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+		CHECK(clone_name(f, root, "g", &c) == 0 && apfs_fs_map(&VOLUME->rm_v, NODE(f)->n_id, 63, 1, false, &p, &run) == 0);
+		VOLUME->rm_w.hint = p + 1;
+		CHECK(put_bytes(f, 64 * DB, seven, DB, 0) == 0 && on_disk(f, 64) == 7);
+		CHECK(apfs_fs_map(&VOLUME->rm_v, NODE(f)->n_id, 64, 1, false, &q, &run) == 0 && q == p + 1 && shared_blocks() == 64);
+		vnode_put(c);
+		vnode_put(f);
+		CHECK(unlink_name(root, "f") == 0 && unlink_name(root, "g") == 0 && rw_part(VOLUME, "here") == 0);
+	}
+	/* no clone shares now; and with it on again, taken apart at the next start by boot-arg */
+	vnode_put(dst);
+	CHECK(clone_name(vp, root, "c", &dst) == 0 && shared_blocks() == 0);
+	vnode_put(dst);
+	share_on();
+	CHECK(clone_name(vp, root, "d", &dst) == 0 && shared_blocks() == all / DB);
+	vnode_put(dst);
+	vnode_put(vp);
+	unmount_it();
+	apfs_rw_share = 0;
+	CHECK(mount_it() == 0 && shared_blocks() == 0 && !apfs_fs_shares(&VOLUME->rm_v));
+	apfs_rw_share = 1;
+	for (int f = 0; f < 4; f++) {
+		static const char *const names[] = { "a", "b", "c", "d" };
+		uint8_t *is = malloc(all);
+
+		memcpy(is, bytes, all);
+		memset(is + 30 * DB, 7, DB);
+		is_so(names[f], is, all, (f == 1 ? 201 : 200) * DB, (f == 1 ? 202 : 201) * DB, 7);
+		free(is);
+	}
+	ALIVE();
+}
+
 /*
  * A file cloned while a program is at it (round 172, a download handed over with its last writes still to come): they are in
  * the clone. A program that never stops does not hold it up for ever, and nobody waits for a file that is written by no one.
@@ -1894,6 +2207,8 @@ went(int error, int d, int f)
 	return false;
 }
 
+static bool cloning;    /* clones share their blocks (round 176) */
+
 static void
 step(void)
 {
@@ -1920,7 +2235,7 @@ step(void)
 		uint64_t p = 0, run = 0, b = off / 4096;
 
 		/* through a mapping, where the file has its blocks (nobody promises a store any); it may stay mapped for long */
-		while (b <= (off + n - 1) / 4096 && apfs_fs_map(&VOLUME->rm_v, NODE(vp)->n_id, b, 1, false, &p, &run) == 0 && p != 0) {
+		while (b <= (off + n - 1) / 4096 && apfs_fs_map_own(&VOLUME->rm_v, NODE(vp)->n_id, b, 1, &p, &run) == 0 && p != 0) {
 			b++;
 		}
 		map_file(vp);
@@ -1999,7 +2314,7 @@ step(void)
 		}
 		vnode_put(tvp);
 		counts[3]++;
-	} else if (what < 88) {
+	} else if (what < (cloning ? 94 : 88)) {
 		const int d2 = (int)rnd(DIRS), f2 = (int)rnd(FILES);
 		struct file *n = &files[d2][f2];
 		vnode_t tvp = directory(d2), cvp = NULLVP;
@@ -2017,7 +2332,7 @@ step(void)
 		}
 		vnode_put(tvp);
 		counts[4]++;
-	} else if (what < 92) {
+	} else if (what < (cloning ? 95 : 92)) {
 		char attr[24];
 
 		(void)snprintf(attr, sizeof(attr), "a%u", rnd(6));
@@ -2515,8 +2830,13 @@ case_random(int rounds)
 			all_sure();
 		}
 		crash();
+		apfs_rw_share = !cloning || rnd(5) != 0;        /* (now and then the clones there are are taken apart) */
 		if (mount_it() != 0) {
 			DIE("it does not mount after a crash");
+		}
+		CHECK(apfs_rw_share || !apfs_fs_shares(&VOLUME->rm_v) || VOLUME->rm_broken == false);
+		if (cloning) {
+			share_on();
 		}
 		for (int d = 0; d < DIRS; d++) {
 			for (int f = 0; f < FILES; f++) {
@@ -2541,7 +2861,7 @@ main(int argc, char **argv)
 		{ "packed", case_packed }, { "unpacked", case_unpacked },
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
-		{ "clone", case_clone }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
+		{ "clone", case_clone }, { "shared", case_shared }, { "apart", case_apart }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
 		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
 		{ "spared", case_spared }, { "listed", case_listed }, { "deep", case_deep },
 	};
@@ -2571,7 +2891,11 @@ main(int argc, char **argv)
 	CHECK((stable = malloc(disk_blocks * DB)) != NULL);
 	memcpy(stable, disk, disk_blocks * DB);
 	CHECK(mount_it() == 0);
-	if (strcmp(argv[4], "random") == 0 || (syncing = strcmp(argv[4], "synced") == 0)) {
+	if (strcmp(argv[4], "random") == 0 || (syncing = strcmp(argv[4], "synced") == 0) || (cloning = strcmp(argv[4], "cloned") == 0)) {
+		syncing |= cloning && seed % 2 == 0;
+		if (cloning) {
+			share_on();
+		}
 		case_random(argc > 6 ? atoi(argv[6]) : 12);
 		found = true;
 	}

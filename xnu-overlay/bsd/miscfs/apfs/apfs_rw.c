@@ -108,6 +108,7 @@ extern void thread_set_thread_name(thread_t, const char *);
  */
 static uint32_t apfs_rw_commit_age_ms = 5000;
 static uint32_t apfs_rw_spare = 1;      /* round 157: no commit for a file that needs none (rw_commit_for) */
+static uint32_t apfs_rw_share = 1;      /* round 176: clones that share their blocks, on a volume that has them; 0: none, and those there are taken apart */
 static uint32_t apfs_rw_marks = 1;      /* round 161: only the files that may have pages to write are asked for them (rw_push_all) */
 #define APFS_RW_WALK_SECS       300             /* ...and all of them this often, should one have been missed */
 #define APFS_RW_COMMIT_AGE_MS   ((uint64_t)apfs_rw_commit_age_ms)
@@ -119,6 +120,9 @@ static uint32_t apfs_rw_marks = 1;      /* round 161: only the files that may ha
 #define APFS_RW_RESERVE_FREE    128             /* S10 port: ...one that removes */
 #define APFS_RW_CUT             4096            /* extents given back in one step (S10 port) */
 #define APFS_RW_CLONE_STEP      1024            /* blocks of a clone copied in one (S10 port): 4 MB */
+#define APFS_RW_SHARE_STEP      96              /* runs of blocks given to a clone in one (round 176): each may move a leaf of a tree */
+#define APFS_RW_PART_STEP       2048            /* blocks two files shared given back to each in one: 8 MB */
+#define APFS_RW_WIDEN_FROM      16384           /* with so many blocks free more is copied than is written (stream_own) */
 #define APFS_RW_SETTLE_US       50000           /* no write for so long: nobody is in the middle of one (rw_clone_hold) */
 #define APFS_RW_SETTLE_MOST_US  500000          /* ...and a clone waits no longer than this for it */
 #define APFS_RW_SETTLE_FROM     (1u << 20)      /* a file smaller than this is cloned as it is: iOS's own settings and notes */
@@ -179,6 +183,7 @@ struct apfs_rwmount {
 	uint64_t             rm_t_unpack, rm_n_unpack;  /* pieces of compressed files unpacked (S10 port) */
 	uint32_t             rm_n_bad_pieces;
 	uint32_t             rm_n_settled;      /* clones that waited for a writer (round 172) */
+	uint32_t             rm_clones;         /* how often a file was given to a clone, blocks and all (round 176, rw_vget) */
 	/* every file's pages to the device (round 161): how often, from the list and from all there are; and what the list had missed */
 	uint64_t             rm_t_all, rm_n_all, rm_n_asked, rm_t_walk, rm_n_walk, rm_walk_at, rm_walk_ops;
 	uint32_t             rm_missed;
@@ -219,8 +224,14 @@ struct apfs_rwnode {
 #define N_MAPS 8
 	struct {
 		uint64_t lblk, pblk, len;
+		bool     ours;
 	}                    n_map[N_MAPS];
 	uint32_t             n_nmap, n_map_next;
+	/*
+	 * Round 176: blocks of it may be another file's too (it is a clone, or has one; under the lock). A run that was only looked
+	 * for to be read is then not OURS: who writes there asks again, and gets a copy.
+	 */
+	bool                 n_cloned;
 	/*
 	 * S10 port: all of its runs, under rm_map_spin, for the kernel's swap file and nothing else (rw_fix); NULL: not known.
 	 */
@@ -248,6 +259,9 @@ int(**apfs_rw_vnodeop_p)(void *);
 
 static LCK_MTX_DECLARE(apfs_rw_list_lock, &apfs_rw_grp);
 static struct apfs_rwmount *apfs_rw_mounts;
+
+/* Round 176: clones made with the blocks of what they are clones of, and those blocks; made as copies, and theirs */
+static uint64_t apfs_rw_n_share, apfs_rw_share_blocks, apfs_rw_n_copy, apfs_rw_copy_blocks;
 
 extern bool hakios_vm_privileged(void);
 
@@ -999,9 +1013,9 @@ node_unhash(struct apfs_rwmount *rm, struct apfs_rwnode *node)
 	}
 }
 
-/* NODE's run holding LBLK, from its cache: 1 and *PBLK (0: a hole), *LEFT blocks from LBLK on; 0 if not known */
+/* NODE's run holding LBLK, from its cache: 1 and *PBLK (0: a hole), *LEFT blocks from LBLK on; 0 if not known (WRITE: or not its own) */
 static int
-map_find(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64_t *pblk, uint64_t *left)
+map_find(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, bool write, uint64_t *pblk, uint64_t *left)
 {
 	int found = 0;
 
@@ -1027,7 +1041,7 @@ map_find(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint6
 		}
 	}
 	for (uint32_t i = 0; i < node->n_nmap; i++) {
-		if (lblk >= node->n_map[i].lblk && lblk < node->n_map[i].lblk + node->n_map[i].len) {
+		if (lblk >= node->n_map[i].lblk && lblk < node->n_map[i].lblk + node->n_map[i].len && (node->n_map[i].ours || !write)) {
 			*pblk = node->n_map[i].pblk == 0 ? 0 : node->n_map[i].pblk + (lblk - node->n_map[i].lblk);
 			*left = node->n_map[i].lblk + node->n_map[i].len - lblk;
 			found = 1;
@@ -1039,7 +1053,7 @@ map_find(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint6
 }
 
 static void
-map_put(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64_t pblk, uint64_t len)
+map_put(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64_t pblk, uint64_t len, bool ours)
 {
 	lck_spin_lock(&rm->rm_map_spin);
 	/* (a run that overlaps one known goes: a hole filled is a hole no longer) */
@@ -1051,9 +1065,9 @@ map_put(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64
 		}
 	}
 	if (node->n_nmap < N_MAPS) {
-		node->n_map[node->n_nmap++] = (typeof(node->n_map[0])){ lblk, pblk, len };
+		node->n_map[node->n_nmap++] = (typeof(node->n_map[0])){ lblk, pblk, len, ours };
 	} else {
-		node->n_map[node->n_map_next++ % N_MAPS] = (typeof(node->n_map[0])){ lblk, pblk, len };
+		node->n_map[node->n_map_next++ % N_MAPS] = (typeof(node->n_map[0])){ lblk, pblk, len, ours };
 	}
 	lck_spin_unlock(&rm->rm_map_spin);
 }
@@ -1417,6 +1431,7 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 	struct vnode_fsparam param;
 	struct apfs_fs_inode st;
 	struct apfs_rwnode *node, *fresh = NULL;
+	uint32_t clones;
 	vnode_t vp;
 	int error;
 
@@ -1446,6 +1461,7 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 		lck_mtx_unlock(&rm->rm_nlock);
 		/* a vnode to make: what the inode is (and the node, allocated with no lock held) */
 		rw_lock_shared(rm);
+		clones = rm->rm_clones;
 		error = apfs_fs_stat(&rm->rm_v, id, &st);
 		rw_unlock_shared(rm);
 		if (error != 0) {
@@ -1470,6 +1486,7 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 		node->n_type = vtype_of(st.mode);
 		node->n_xid = rm->rm_w.xid;     /* (what the open transaction did to it before nobody knows any more) */
 		node->n_state = N_CREATING;
+		node->n_cloned = (st.internal_flags & APFS_INODE_WAS_EVER_CLONED) != 0 || rm->rm_clones != clones;
 		node->n_next = rm->rm_hash[id & (APFS_RW_HASH - 1)];
 		rm->rm_hash[id & (APFS_RW_HASH - 1)] = node;
 		lck_mtx_unlock(&rm->rm_nlock);
@@ -1938,9 +1955,12 @@ static int rw_clone_tree(struct apfs_rwmount *rm, vnode_t svp, vnode_t dvp, uint
  * file's gigabytes read and written with the volume's lock held, every other program waiting, and an error on the way
  * stopped the volume. Now an orphan is filled a step at a time, the lock let go of between two, and gets its name last:
  * until then nobody sees it, and a crash or an error leaves an orphan, which is purged.
+ *
+ * Round 176: SHARE: it is given SRC's own blocks, as Apple's clones are, and nothing is read or written. mobileassetd clones its
+ * models at every start and every night: 284 MB of bytes that were there already, in two hours that nobody touched the phone.
  */
 static int
-rw_clone_file(struct apfs_rwmount *rm, uint64_t src, struct apfs_rwnode *dir, struct componentname *cnp, uint32_t mask,
+rw_clone_file(struct apfs_rwmount *rm, uint64_t src, bool share, struct apfs_rwnode *dir, struct componentname *cnp, uint32_t mask,
     const struct apfs_fs_attr *a, bool with_acl, uint64_t xblocks, uint64_t *id)
 {
 	const char *site = rm->rm_hold_site;
@@ -1952,9 +1972,11 @@ rw_clone_file(struct apfs_rwmount *rm, uint64_t src, struct apfs_rwnode *dir, st
 		return error;
 	}
 	while (error == 0 && at != UINT64_MAX) {
-		if ((error = rw_may_change(rm, APFS_RW_CLONE_STEP)) == 0) {
+		if ((error = rw_may_change(rm, share ? 0 : APFS_RW_CLONE_STEP)) == 0 && share && !apfs_fs_shares(&rm->rm_v)) {
+			error = EBUSY;          /* (switched off between two steps: apfs_rw_clones) */
+		} else if (error == 0) {
 			rw_begin(rm);
-			error = rw_changed(rm, NULL, apfs_fs_copy_data(&rm->rm_v, src, *id, &at, APFS_RW_CLONE_STEP), "cloning");
+			error = rw_changed(rm, NULL, share ? apfs_fs_share_data(&rm->rm_v, src, *id, &at, APFS_RW_SHARE_STEP) : apfs_fs_copy_data(&rm->rm_v, src, *id, &at, APFS_RW_CLONE_STEP), "cloning");
 		}
 		if (error == 0 && at != UINT64_MAX) {
 			rw_unlock(rm);
@@ -1964,7 +1986,7 @@ rw_clone_file(struct apfs_rwmount *rm, uint64_t src, struct apfs_rwnode *dir, st
 	}
 	if (error == 0 && (error = rw_may_change(rm, xblocks)) == 0) {
 		rw_begin(rm);
-		error = rw_changed(rm, NULL, apfs_fs_copy_xattrs(&rm->rm_v, src, *id, with_acl), "cloning");
+		error = rw_changed(rm, NULL, apfs_fs_copy_xattrs(&rm->rm_v, src, *id, with_acl, share), "cloning");
 	}
 	if (error == 0 && (error = rw_may_change(rm, 0)) == 0) {
 		struct apfs_fs_attr last = *a;
@@ -2027,7 +2049,8 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 	struct apfs_fs_attr a;
 	char *target = NULL;
 	uint32_t mask, tlen = 0;
-	uint64_t id = 0, xblocks = 0;
+	uint64_t id = 0, xblocks = 0, blocks;
+	bool share;
 	int error;
 
 	if (cnp->cn_namelen > 255) {
@@ -2047,9 +2070,23 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 	}
 	rw_lock(rm);
 	if ((error = apfs_fs_stat(&rm->rm_v, src->n_id, &st)) != 0 ||
-	    (error = apfs_fs_xattr_blocks(&rm->rm_v, src->n_id, &xblocks)) != 0 ||
-	    (error = rw_may_change(rm, (src->n_type == VREG ? (st.alloced - st.sparse) / 4096 : 0) + xblocks)) != 0) {
+	    (error = apfs_fs_xattr_blocks(&rm->rm_v, src->n_id, &xblocks)) != 0) {
 		goto out;
+	}
+	/*
+	 * (Its pages are on the device, and with n_size held nobody makes more: but through a mapping, which may put one on its way
+	 * there at any moment. Such a file is copied, as before.)
+	 */
+	share = src->n_type == VREG && apfs_rw_share && apfs_fs_shares(&rm->rm_v) && !src->n_mapped && src->n_fixed == NULL;
+	blocks = (src->n_type == VREG ? (st.alloced - st.sparse) / 4096 : 0) + xblocks;
+	if ((error = rw_may_change(rm, share ? 0 : blocks)) != 0) {
+		goto out;
+	}
+	if (share) {
+		rm->rm_clones++;
+		src->n_cloned = true;           /* (first of all: from now on who writes to it asks) */
+		map_drop(rm, src);
+		xblocks = 0;
 	}
 	if (target != NULL && (error = apfs_fs_readlink(&rm->rm_v, src->n_id, target, MAXPATHLEN - 1, &tlen)) != 0) {
 		goto out;
@@ -2077,12 +2114,16 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 		uint8_t dtype;
 
 		error = apfs_fs_lookup(&rm->rm_v, dir->n_id, cnp->cn_nameptr, (size_t)cnp->cn_namelen, &there, &dtype) == 0 ?
-		    EEXIST : rw_clone_file(rm, src->n_id, dir, cnp, mask, &a, with_acl, xblocks, &id);
+		    EEXIST : rw_clone_file(rm, src->n_id, share, dir, cnp, mask, &a, with_acl, xblocks, &id);
+		if (error == 0) {
+			os_atomic_inc(share ? &apfs_rw_n_share : &apfs_rw_n_copy, relaxed);
+			os_atomic_add(share ? &apfs_rw_share_blocks : &apfs_rw_copy_blocks, blocks, relaxed);
+		}
 	} else {
 		error = apfs_fs_make(&rm->rm_v, dir->n_id, cnp->cn_nameptr, (size_t)cnp->cn_namelen, mask, &a, target, 0, &id);
 		if ((error = rw_changed(rm, NULL, error, "cloning")) == 0) {
 			rw_begin(rm);
-			error = rw_changed(rm, NULL, apfs_fs_copy_xattrs(&rm->rm_v, src->n_id, id, with_acl), "cloning");
+			error = rw_changed(rm, NULL, apfs_fs_copy_xattrs(&rm->rm_v, src->n_id, id, with_acl, false), "cloning");
 			if (error != 0 && !rm->rm_broken) {
 				bool orphaned;
 
@@ -2788,7 +2829,7 @@ again:
 
 		/* (over what has its blocks, as far as the node knows: no new ones) */
 		blocks = ((uint64_t)MIN(round_page_64(end), size) + 4095) / 4096 - first;
-		if (map_find(rm, node, first, &p, &run) && p != 0 && run >= blocks) {
+		if (map_find(rm, node, first, true, &p, &run) && p != 0 && run >= blocks) {
 			blocks = 0;
 		}
 	}
@@ -2868,13 +2909,28 @@ rw_give(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64
 	 * It may have them: a node knows but N_MAPS runs of its file. Round 157: then nothing is asked of the writer, for which
 	 * it was a change of the file, and a transaction, each time.
 	 */
-	if (apfs_fs_map(&rm->rm_v, node->n_id, lblk, want, false, p, run) == 0 && *p != 0) {
+	if ((node->n_cloned ? apfs_fs_map_own(&rm->rm_v, node->n_id, lblk, want, p, run) :
+	    apfs_fs_map(&rm->rm_v, node->n_id, lblk, want, false, p, run)) == 0 && *p != 0) {
 		return 0;
 	}
+	if (node->n_cloned && hakios_vm_privileged()) {
+		/* (round 176: what it shares is read and written once more first: not by who is to make memory free. The committer does) */
+		node->n_late = true;
+		rw_mark_dirty(rm);
+		rw_kick(rm);
+		return EAGAIN;
+	}
 	if ((error = rw_may_change_with(rm, APFS_RW_RESERVE_DATA + 1, 0)) == 0) {
+		const uint64_t copied = rm->rm_w.copied;
+
 		want = MIN(want, apfs_w_space(&rm->rm_w) - APFS_RW_RESERVE_DATA);
 		rw_begin(rm);
+		rm->rm_v.widen = apfs_w_space(&rm->rm_w) > APFS_RW_WIDEN_FROM + rm->rm_promised;
 		error = rw_changed(rm, node, apfs_fs_map(&rm->rm_v, node->n_id, lblk, want, true, p, run), "allocating blocks");
+		rm->rm_v.widen = false;
+		if (rm->rm_w.copied != copied) {
+			map_drop(rm, node);     /* (what is around it has moved too: no read goes to where it was) */
+		}
 	}
 	if (error != 0) {
 		node->n_late = true;
@@ -2898,7 +2954,7 @@ rw_map(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64_
 	uint64_t t0;
 	int error;
 
-	if (map_find(rm, node, lblk, p, run) && (*p != 0 || !write)) {
+	if (map_find(rm, node, lblk, write, p, run) && (*p != 0 || !write)) {
 		*run = MIN(*run, want);
 		return 0;
 	}
@@ -2918,7 +2974,7 @@ rw_map(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64_
 		error = apfs_fs_map(&rm->rm_v, node->n_id, lblk, want, false, p, run);
 	}
 	if (error == 0) {
-		map_put(rm, node, lblk, *p, *run);
+		map_put(rm, node, lblk, *p, *run, write || !node->n_cloned);
 	}
 	os_atomic_add(&rm->rm_t_map, rw_us(t0), relaxed);
 	os_atomic_inc(&rm->rm_n_map, relaxed);
@@ -3057,7 +3113,7 @@ apfs_rw_pageout(struct vnop_pageout_args *ap)
 			uint64_t p, run;
 
 			if ((error = rw_give(rm, node, b, end - b, &p, &run)) == 0) {
-				map_put(rm, node, b, p, run);
+				map_put(rm, node, b, p, run, true);
 				b += run;
 			}
 		}
@@ -3101,7 +3157,10 @@ apfs_rw_mmap(struct vnop_mmap_args *ap)
 	if (!vnode_isreg(ap->a_vp) || !(ap->a_fflags & PROT_WRITE)) {
 		return 0;
 	}
-	rw_mark(node->n_mount, node, 1);        /* (first: it is mapped whatever is answered here) */
+	/* (first: it is mapped whatever is answered here. Round 176: and not while it is being cloned, rw_clone_node) */
+	lck_rw_lock_shared(&node->n_size);
+	rw_mark(node->n_mount, node, 1);
+	lck_rw_unlock_shared(&node->n_size);
 	/* (S10 port: pages that may be written through the mapping are a plain file's) */
 	return rw_plain(ap->a_vp);
 }
@@ -3930,6 +3989,106 @@ apfs_rw_owns(mount_t mp)
 	return owns;
 }
 
+/*
+ * Round 176, the way back: every file with blocks of its own again, a part at a time, no lock held; and then the volume does not
+ * say any more that it has others, which our kernels before this one refuse. Nobody makes such clones meanwhile (apfs_rw_share).
+ */
+static int
+rw_part(struct apfs_rwmount *rm, const char *path)
+{
+	const uint64_t t0 = mach_absolute_time();
+	uint64_t at[2] = { 0, 0 }, left = 0, copied = 0;
+	bool more = true;
+	int error = 0;
+
+	while (more && error == 0) {
+		rw_lock(rm);
+		if ((error = rw_may_change(rm, APFS_RW_PART_STEP)) == 0) {
+			const uint64_t before = rm->rm_w.copied;
+
+			rw_begin(rm);
+			error = rw_changed(rm, NULL, apfs_fs_part(&rm->rm_v, at, APFS_RW_PART_STEP, &more), "taking clones apart");
+			copied += rm->rm_w.copied - before;
+			/* (whose blocks have moved: looked for again, and the next fsync(2) of it commits) */
+			lck_mtx_lock(&rm->rm_nlock);
+			for (uint32_t i = 0; i < APFS_RW_HASH && rm->rm_w.copied != before; i++) {
+				for (struct apfs_rwnode *node = rm->rm_hash[i]; node != NULL; node = node->n_next) {
+					if (node->n_cloned) {
+						lck_spin_lock(&rm->rm_map_spin);
+						node->n_nmap = 0;
+						lck_spin_unlock(&rm->rm_map_spin);
+						rw_touched(rm, node);
+					}
+				}
+			}
+			lck_mtx_unlock(&rm->rm_nlock);
+		}
+		if (error == 0 && !more && (error = apfs_fs_shared(&rm->rm_v, &left)) == 0 && left == 0) {
+			rw_begin(rm);
+			apfs_fs_set_shares(&rm->rm_v, false);
+			(void)rw_changed(rm, NULL, 0, "taking clones apart");
+		}
+		rw_unlock(rm);
+	}
+	if (error == 0) {
+		error = rw_commit(rm, false);
+	}
+	printf("apfs-rw: %s: its clones have blocks of their own again: %llu MB copied in %llu ms, %llu blocks still shared (%d)\n", path,
+	    (unsigned long long)copied >> 8, (unsigned long long)rw_us(t0) / 1000, (unsigned long long)left, error);
+	return error != 0 ? error : left != 0 ? EAGAIN : 0;
+}
+
+void
+apfs_rw_clone_sum(uint64_t sum[4])
+{
+	sum[0] = os_atomic_load(&apfs_rw_n_share, relaxed);
+	sum[1] = os_atomic_load(&apfs_rw_share_blocks, relaxed);
+	sum[2] = os_atomic_load(&apfs_rw_n_copy, relaxed);
+	sum[3] = os_atomic_load(&apfs_rw_copy_blocks, relaxed);
+}
+
+/*
+ * The volume at PATH: clones share their blocks from now on (ON 1), no longer, and those there are taken apart (0), or as they
+ * are (-1); how it is then: 1, 0, or -1 with no such volume. Said so on the volume: it holds at the next start too. SUM: clones
+ * that share and their blocks, copies and theirs, blocks copied when one of two was written, blocks that are shared now.
+ */
+int
+apfs_rw_clones(const char *path, int on, uint64_t sum[6])
+{
+	int is = -1;
+
+	apfs_rw_clone_sum(sum);
+	sum[4] = sum[5] = 0;
+	lck_mtx_lock(&apfs_rw_list_lock);
+	for (struct apfs_rwmount *rm = apfs_rw_mounts; rm != NULL && is < 0; rm = rm->rm_next) {
+		if (strcmp(vfs_statfs(rm->rm_mp)->f_mntonname, path) != 0) {
+			continue;
+		}
+		if (on == 0) {
+			apfs_rw_share = 0;
+			for (int tries = 0; tries < 3 && rw_part(rm, path) == EAGAIN; tries++) {
+			}
+		} else if (on > 0) {
+			rw_lock(rm);
+			apfs_rw_share = 1;
+			if (!apfs_fs_shares(&rm->rm_v) && rw_may_change(rm, 0) == 0) {
+				rw_begin(rm);
+				apfs_fs_set_shares(&rm->rm_v, true);
+				(void)rw_changed(rm, NULL, 0, "clones");
+			}
+			rw_unlock(rm);
+			(void)rw_commit(rm, false);
+		}
+		rw_lock(rm);
+		is = !rm->rm_broken && apfs_fs_shares(&rm->rm_v) && apfs_rw_share;
+		(void)apfs_fs_shared(&rm->rm_v, &sum[5]);
+		sum[4] = rm->rm_w.copied;
+		rw_unlock(rm);
+	}
+	lck_mtx_unlock(&apfs_rw_list_lock);
+	return is;
+}
+
 static int
 rw_purge_cb(void *ctx, uint64_t id)
 {
@@ -3986,6 +4145,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	}
 	(void)PE_parse_boot_argn("b2l_apfs_spare", &apfs_rw_spare, sizeof(apfs_rw_spare));
 	(void)PE_parse_boot_argn("b2l_apfs_marks", &apfs_rw_marks, sizeof(apfs_rw_marks));
+	(void)PE_parse_boot_argn("b2l_apfs_share", &apfs_rw_share, sizeof(apfs_rw_share));
 	if ((error = VNOP_OPEN(devvp, FREAD | FWRITE, ctx)) != 0) {
 		vnode_put(devvp);
 		return error;
@@ -4042,6 +4202,9 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 		}
 	}
 	rw_unlock(rm);
+	if (error == 0 && !apfs_rw_share && apfs_fs_shares(&rm->rm_v)) {
+		(void)rw_part(rm, path);        /* (boot-arg b2l_apfs_share=0: before a kernel that does not know of them) */
+	}
 	if (error != 0) {
 		printf("apfs-rw: %s: not mounted read-write (%d, %s)\n", path, error, rm->rm_w.why != NULL ? rm->rm_w.why : "");
 		rw_free(rm);

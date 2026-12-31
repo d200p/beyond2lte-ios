@@ -1252,7 +1252,7 @@ apfs_vol_open(struct apfs_nx *nx, uint32_t index, struct apfs_vol *vol)
 
 	if (vol->incompat & ~(uint64_t)(APFS_INCOMPAT_CASE_INSENSITIVE |
 	    APFS_INCOMPAT_NORMALIZATION_INSENSITIVE | APFS_INCOMPAT_SEALED_VOLUME |
-	    APFS_INCOMPAT_DATALESS_SNAPS)) {
+	    APFS_INCOMPAT_DATALESS_SNAPS | APFS_INCOMPAT_B2L_SHARED)) {
 		apfs_log("volume %u: incompatible features 0x%llx are not understood\n",
 		    index, (unsigned long long)vol->incompat);
 		return ENOTSUP;

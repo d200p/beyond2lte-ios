@@ -473,6 +473,11 @@ struct apfs_superblock {
 #define APFS_INCOMPAT_NORMALIZATION_INSENSITIVE 0x00000008ULL
 #define APFS_INCOMPAT_INCOMPLETE_RESTORE        0x00000010ULL
 #define APFS_INCOMPAT_SEALED_VOLUME             0x00000020ULL
+/*
+ * S10 port, round 176, and nobody else's: files of this volume may share blocks. Our kernels up to build 164 take every block of a
+ * file for its own, and would write over the other's and free it: this makes them refuse the volume (apfs_fs_shares).
+ */
+#define APFS_INCOMPAT_B2L_SHARED                0x4000000000000000ULL
 
 /* apfs_fs_flags */
 #define APFS_FS_UNENCRYPTED 0x00000001ULL

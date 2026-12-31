@@ -5,7 +5,7 @@ the wallpapers' extension while previews are made (boot 184), and the limit alon
 
 --- a/osfmk/kern/task.c
 +++ b/osfmk/kern/task.c
-@@ -7345,6 +7345,13 @@
+@@ -7345,6 +7345,15 @@
  
  	printf("process %s [%d] crossed memory %s (%d MB); EXC_RESOURCE "
  	    "\n", procname, pid, reason, max_footprint_mb);
@@ -15,6 +15,8 @@ the wallpapers' extension while previews are made (boot 184), and the limit alon
 +	    "%llu of page tables, %llu purgeable, %llu tagged\n", procname, pid, get_task_internal(task) >> 20,
 +	    get_task_internal_compressed(task) >> 20, get_task_iokit_mapped(task) >> 20, get_task_page_table(task) >> 20,
 +	    get_task_purgeable_nonvolatile(task) >> 20, get_task_tagged_footprint(task) >> 20);
++	extern void b2l_task_memory(task_t task, const char *name, int pid);    /* arm64/b2l_task_memory.h: and for what */
++	b2l_task_memory(task, procname, pid);
 +#endif
  
  	/*

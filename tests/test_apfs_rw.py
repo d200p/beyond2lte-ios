@@ -26,7 +26,7 @@ spec = importlib.util.spec_from_file_location('b2l_data_volume', TOOLS / 'data-v
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
-CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'ahead', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone', 'settled',
+CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'ahead', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone', 'shared', 'apart', 'settled',
          'refused', 'emptied', 'classes', 'swap', 'marks', 'spared', 'listed', 'deep')
 
 
@@ -103,7 +103,7 @@ def main():
                 run(program, folder, case, 90000 if case == 'pieces' else 70000)
                 print('%s: passed' % case)
         for seed in range(first, first + count):
-            for kind in ('random', 'synced'):       # (synced: with programs that keep a database, round 157)
+            for kind in ('random', 'synced', 'cloned'):     # (synced: with programs that keep a database, round 157; cloned: 176)
                 print('%s, seed %d: %s: passed' % (kind, seed, run(program, folder, kind, 70000 + seed % 5 * 6000, str(seed), '12')))
 
 

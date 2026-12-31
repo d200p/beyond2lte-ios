@@ -73,7 +73,7 @@ apfs_wvol_open(struct apfs_w *w, uint32_t index, struct apfs_wvol *v)
 	memcpy(v->vsb, blk, w->bs);
 	vsb = VSB(v);
 	if (vsb->apfs_magic != APFS_MAGIC_VOL || (vsb->apfs_incompatible_features & ~(APFS_INCOMPAT_CASE_INSENSITIVE |
-	    APFS_INCOMPAT_NORMALIZATION_INSENSITIVE)) != 0 || vsb->apfs_num_snapshots != 0 ||
+	    APFS_INCOMPAT_NORMALIZATION_INSENSITIVE | APFS_INCOMPAT_B2L_SHARED)) != 0 || vsb->apfs_num_snapshots != 0 ||
 	    (vsb->apfs_fs_flags & 1) == 0 /* APFS_FS_UNENCRYPTED */) {
 		err = fail(v, ENOTSUP, "a volume this writer does not change: sealed, encrypted, with snapshots, or of features unknown");
 		goto out;
@@ -1031,12 +1031,93 @@ ref_put(struct apfs_wvol *v, uint64_t phys, uint64_t blocks, uint64_t owner)
 	return apfs_bt_put(&v->extref, &key, 8, &pe, (uint32_t)sizeof(pe));
 }
 
-static int
-ref_del(struct apfs_wvol *v, uint64_t phys)
-{
-	uint64_t key = jkey(phys, APFS_TYPE_EXTENT);
+/*
+ * S10 port, round 176: the extent-reference records, which count who uses a run of blocks. A clone shares its blocks with
+ * what it was made of: one record, two references. A record is cut where only a part of it changes hands; an extent of a file
+ * may lie across several of them.
+ */
+struct phys {
+	uint64_t at, blocks, owner;
+	int32_t  refs;
+};
 
-	return apfs_bt_del(&v->extref, &key, 8);
+/* The record that counts block AT */
+static int
+phys_at(struct apfs_wvol *v, uint64_t at, struct phys *p)
+{
+	struct apfs_j_phys_ext_val pe;
+	uint64_t key = jkey(at, APFS_TYPE_EXTENT), first;
+	uint32_t kl, vl;
+	int err = apfs_bt_floor(&v->extref, &key, 8, &first, 8, &kl, &pe, (uint32_t)sizeof(pe), &vl);
+
+	if (err != 0 && err != ENOENT) {
+		return err;
+	}
+	if (err == 0 && kl == 8 && vl == sizeof(pe) && first >> APFS_OBJ_TYPE_SHIFT == APFS_TYPE_EXTENT) {
+		p->at = first & APFS_OBJ_ID_MASK;
+		p->blocks = pe.len_and_kind & APFS_PEXT_LEN_MASK;
+		p->owner = pe.owning_obj_id;
+		p->refs = pe.refcnt;
+		if (at - p->at < p->blocks && p->refs > 0) {
+			return 0;
+		}
+	}
+	return fail(v, EIO, "blocks of a file that nobody counts");
+}
+
+static int
+phys_put(struct apfs_wvol *v, const struct phys *p)
+{
+	uint64_t key = jkey(p->at, APFS_TYPE_EXTENT);
+	struct apfs_j_phys_ext_val pe;
+
+	memset(&pe, 0, sizeof(pe));
+	pe.len_and_kind = p->blocks | ((uint64_t)1 << APFS_PEXT_KIND_SHIFT);        /* (APFS_KIND_NEW) */
+	pe.owning_obj_id = p->owner;
+	pe.refcnt = p->refs;
+	return apfs_bt_put(&v->extref, &key, 8, &pe, (uint32_t)sizeof(pe));
+}
+
+/* BLOCKS blocks from AT on have MORE references (1 or -1): with none left they are free */
+static int
+refs_change(struct apfs_wvol *v, uint64_t at, uint64_t blocks, int more)
+{
+	int err = 0;
+
+	while (blocks > 0 && err == 0) {
+		struct phys whole, part;
+		uint64_t n;
+
+		if ((err = phys_at(v, at, &whole)) != 0) {
+			break;
+		}
+		n = MIN(blocks, whole.at + whole.blocks - at);
+		part = (struct phys){ at, n, whole.owner, whole.refs + more };
+		if (at > whole.at) {
+			err = phys_put(v, &(struct phys){ whole.at, at - whole.at, whole.owner, whole.refs });
+		}
+		if (err == 0 && at + n < whole.at + whole.blocks) {
+			err = phys_put(v, &(struct phys){ at + n, whole.at + whole.blocks - at - n, whole.owner, whole.refs });
+		}
+		if (err == 0 && part.refs > 0) {
+			err = phys_put(v, &part);
+			if (err == 0 && part.refs == 1 && more < 0) {
+				err = apfs_w_lone(v->w, at, n);
+			}
+		} else if (err == 0) {
+			if (at == whole.at) {
+				uint64_t key = jkey(at, APFS_TYPE_EXTENT);
+
+				err = apfs_bt_del(&v->extref, &key, 8);
+			}
+			if (err == 0) {
+				err = apfs_w_free(v->w, at, n);
+			}
+		}
+		at += n;
+		blocks -= n;
+	}
+	return err;
 }
 
 /* A stream's state as its owner keeps it: an inode's data stream and sparse count, or an xattr's (no holes) */
@@ -1086,23 +1167,149 @@ stream_extend(struct apfs_wvol *v, struct stream *s, uint64_t end)
 	return err;
 }
 
+/* N new blocks from P on put at LBLK of the stream, where no record is: one extent with what is before, if they come right after it */
+static int
+stream_place(struct apfs_wvol *v, struct stream *s, uint64_t lblk, uint64_t p, uint64_t n)
+{
+	const uint32_t bs = v->w->bs;
+	struct extent prev;
+	struct phys r;
+	int err;
+
+	if (lblk == 0 || (err = extent_at(v, s->id, lblk * bs - 1, &prev)) == ENOENT || (err == 0 && (prev.phys == 0 || prev.phys + prev.length / bs != p))) {
+		if ((err = ext_put(v, s->id, lblk * bs, n * bs, p)) != 0) {
+			return err;
+		}
+		return ref_put(v, p, n, s->id);
+	}
+	if (err != 0 || (err = ext_put(v, s->id, prev.logical, prev.length + n * bs, prev.phys)) != 0 || (err = phys_at(v, p - 1, &r)) != 0) {
+		return err;
+	}
+	/* (and one record with theirs, when they are nobody else's) */
+	if (r.refs != 1 || r.owner != s->id || r.at + r.blocks != p) {
+		return ref_put(v, p, n, s->id);
+	}
+	r.blocks += n;
+	return phys_put(v, &r);
+}
+
+/* How many of N blocks from AT on are of one file alone, and may be written over where they are */
+static int
+blocks_own(struct apfs_wvol *v, uint64_t at, uint64_t n, uint64_t *own)
+{
+	int err = 0;
+
+	n = apfs_w_not_lone(v->w, at, n);
+	for (*own = 0; *own < n;) {
+		struct phys r;
+
+		if ((err = phys_at(v, at + *own, &r)) != 0 || r.refs != 1) {
+			break;
+		}
+		*own = MIN(n, r.at + r.blocks - at);
+	}
+	return err;
+}
+
+/*
+ * S10 port, round 176: the stream's blocks from LBLK on, WANT at most, for somebody who writes over them: *PHYS the first, *GOT
+ * how many. Those it shares with a clone get a copy first, on the device before anything names it, and the stream has the copy:
+ * then the write goes where every write goes. (Some more than asked, with v->widen: who writes one page writes the next.)
+ */
+#define OWN_STEP 64u
+static int
+stream_own(struct apfs_wvol *v, struct stream *s, uint64_t lblk, uint64_t want, uint64_t *phys, uint64_t *got)
+{
+	struct apfs_w *w = v->w;
+	const uint32_t bs = w->bs;
+	const uint64_t before = w->changes;
+	struct extent e;
+	struct phys r;
+	uint64_t hs, he, at, from, to, n, p;
+	uint8_t *buf;
+	int err;
+
+	if ((err = extent_at(v, s->id, lblk * bs, &e)) != 0 || e.phys == 0) {
+		return err == ENOENT || err == 0 ? fail(v, EIO, "no blocks where some should be") : err;
+	}
+	hs = e.logical / bs;
+	he = (e.logical + e.length) / bs;
+	at = e.phys + (lblk - hs);
+	if ((err = blocks_own(v, at, MIN(want, he - lblk), got)) != 0) {
+		return err;
+	}
+	if (*got != 0) {
+		*phys = at;
+		return 0;
+	}
+	if ((err = phys_at(v, at, &r)) != 0) {
+		return err;
+	}
+	from = lblk;
+	to = lblk + MIN(want, 4 * OWN_STEP);
+	/* (only what is shared: nobody writes there now. In a run of its own a neighbour may be on its way to the device) */
+	if (v->widen && r.refs > 1) {
+		from -= from % OWN_STEP;
+		to += (OWN_STEP - to % OWN_STEP) % OWN_STEP;
+	}
+	/* (one record's, and one extent's) */
+	from = MAX(from, MAX(hs, r.at > e.phys ? hs + (r.at - e.phys) : hs));
+	to = MIN(to, MIN(he, lblk + (r.at + r.blocks - at)));
+	if ((err = apfs_w_alloc_most(w, to - from, &p, &n)) != 0) {
+		return err;
+	}
+	if (n < to - from) {
+		from = lblk < from + n ? from : lblk + 1 - n;
+		to = from + n;
+	}
+	at = e.phys + (from - hs);
+	if ((buf = apfs_alloc(OWN_STEP * bs)) == NULL) {
+		err = ENOMEM;
+	}
+	for (uint64_t done = 0; done < n && err == 0; done += OWN_STEP) {
+		const uint64_t some = MIN(n - done, OWN_STEP);
+
+		if ((err = w->dev.read(w->dev.ctx, (at + done) * bs, buf, some * bs)) == 0) {
+			err = w->dev.write(w->dev.ctx, (p + done) * bs, buf, some * bs);
+		}
+	}
+	if (buf != NULL) {
+		apfs_free(buf, OWN_STEP * bs);
+	}
+	if (err != 0) {
+		/* (nobody's yet: back they go, and nothing is half done) */
+		const int e2 = apfs_w_free(w, p, n);
+
+		if (e2 == 0) {
+			w->changes = before;
+		}
+		return err;
+	}
+	if ((err = from > hs ? ext_put(v, s->id, e.logical, (from - hs) * bs, e.phys) : ext_del(v, s->id, e.logical)) != 0 ||
+	    (to < he && (err = ext_put(v, s->id, to * bs, (he - to) * bs, e.phys + (to - hs))) != 0) ||
+	    (err = stream_place(v, s, from, p, n)) != 0 || (err = refs_change(v, at, n, -1)) != 0) {
+		return err;
+	}
+	w->copied += n;
+	*phys = p + (lblk - from);
+	*got = MIN(want, to - lblk);
+	return 0;
+}
+
 /* Blocks for the hole at LBLK: at most WANT of them, as many as lie together; *PHYS the first, *GOT how many */
 static int
 stream_fill(struct apfs_wvol *v, struct stream *s, uint64_t lblk, uint64_t want, uint64_t *phys, uint64_t *got)
 {
 	uint32_t bs = v->w->bs;
-	struct extent h, prev;
+	struct extent h;
 	uint64_t hs, he, n, p;
-	bool merge = false;
 	int err;
 
 	if ((err = extent_at(v, s->id, lblk * bs, &h)) != 0) {
 		return err == ENOENT ? fail(v, EIO, "no extent where one should be") : err;
 	}
 	if (h.phys != 0) {
-		*phys = h.phys + (lblk * bs - h.logical) / bs;
-		*got = MIN(want, (h.logical + h.length) / bs - lblk);
-		return 0;
+		return stream_own(v, s, lblk, want, phys, got);
 	}
 	hs = h.logical / bs;
 	he = (h.logical + h.length) / bs;
@@ -1116,16 +1323,7 @@ stream_fill(struct apfs_wvol *v, struct stream *s, uint64_t lblk, uint64_t want,
 	if (lblk > hs && (err = ext_put(v, s->id, hs * bs, (lblk - hs) * bs, 0)) != 0) {
 		return err;
 	}
-	if (lblk == hs && lblk != 0 && extent_at(v, s->id, lblk * bs - 1, &prev) == 0 && prev.phys != 0 &&
-	    prev.phys + prev.length / bs == p) {
-		merge = true;   /* (the blocks come right after the extent before: one extent) */
-	}
-	if (merge) {
-		if ((err = ext_put(v, s->id, prev.logical, prev.length + n * bs, prev.phys)) != 0 ||
-		    (err = ref_put(v, prev.phys, prev.length / bs + n, s->id)) != 0) {
-			return err;
-		}
-	} else if ((err = ext_put(v, s->id, lblk * bs, n * bs, p)) != 0 || (err = ref_put(v, p, n, s->id)) != 0) {
+	if ((err = stream_place(v, s, lblk, p, n)) != 0) {
 		return err;
 	}
 	if (lblk + n < he && (err = ext_put(v, s->id, (lblk + n) * bs, (he - lblk - n) * bs, 0)) != 0) {
@@ -1164,7 +1362,7 @@ static int
 stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep, uint32_t most)
 {
 	uint32_t bs = v->w->bs;
-	uint64_t left = s->ds->alloced_size;
+	uint64_t left = s->ds->alloced_size, end;
 	struct extents ex = { NULL, 0, 0 };
 	int err = 0;
 
@@ -1176,37 +1374,47 @@ stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep, uint32_t mos
 
 		if ((err = extent_at(v, s->id, left - 1, &e)) == ENOENT) {
 			err = fail(v, EIO, "no extent where one should be");
-		} else if (err == 0 && (err = extents_add(&ex, e)) == 0) {
-			left = e.logical;
+		} else if (err == 0) {
+			e.length = left - e.logical;
+			if (e.phys != 0) {
+				/* round 176: no more of it at once than one record counts (a clone's lies across many) */
+				struct phys r;
+
+				if ((err = phys_at(v, e.phys + e.length / bs - 1, &r)) == 0 && r.at > e.phys) {
+					const uint64_t before = r.at - e.phys;
+
+					e = (struct extent){ e.logical + before * bs, e.length - before * bs, r.at };
+				}
+			}
+			if (err == 0 && (err = extents_add(&ex, e)) == 0) {
+				left = e.logical;
+			}
+		}
+	}
+	end = MAX(left, keep * bs);
+	/* the extents past the new end go, the one across it is made shorter */
+	for (uint64_t at = s->ds->alloced_size; at > end && err == 0;) {
+		struct extent e;
+
+		if ((err = extent_at(v, s->id, at - 1, &e)) == 0) {
+			err = e.logical >= end ? ext_del(v, s->id, e.logical) : ext_put(v, s->id, e.logical, end - e.logical, e.phys);
+			at = e.logical;
 		}
 	}
 	/* (in the order of the file: the free queue takes blocks in order best) */
 	for (uint32_t k = ex.n; k-- > 0 && err == 0;) {
-		struct extent *e = &ex.e[k];
-		uint64_t first = e->logical / bs, blocks = e->length / bs;
+		const struct extent *e = &ex.e[k];
+		const uint64_t cut = e->logical < end ? end - e->logical : 0;
 
-		if (first >= keep) {
-			if ((err = ext_del(v, s->id, e->logical)) == 0 && e->phys != 0 && (err = ref_del(v, e->phys)) == 0) {
-				err = apfs_w_free(v->w, e->phys, blocks);
-			}
-			if (err == 0 && e->phys == 0 && s->sparse != NULL) {
-				*s->sparse -= e->length;
-			}
-		} else {
-			uint64_t kb = keep - first;
-
-			if ((err = ext_put(v, s->id, e->logical, kb * bs, e->phys)) == 0 && e->phys != 0 &&
-			    (err = ref_put(v, e->phys, kb, s->id)) == 0) {
-				err = apfs_w_free(v->w, e->phys + kb, blocks - kb);
-			}
-			if (err == 0 && e->phys == 0 && s->sparse != NULL) {
-				*s->sparse -= (blocks - kb) * bs;
-			}
+		if (e->phys != 0) {
+			err = refs_change(v, e->phys + cut / bs, (e->length - cut) / bs, -1);
+		} else if (s->sparse != NULL) {
+			*s->sparse -= e->length - cut;
 		}
 	}
 	extents_free(&ex);
 	if (err == 0) {
-		s->ds->alloced_size = MAX(left, keep * bs);
+		s->ds->alloced_size = end;
 		if (s->ds->alloced_size == 0 && s->dsid) {
 			err = dsid_put(v, s->id, false);
 		}
@@ -1384,7 +1592,12 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 				if (z == NULL) {
 					err = ENOMEM;
 				} else {
-					err = stream_put_bytes(v, s.id, end, z, bs - end % bs);
+					uint64_t p, run;
+
+					/* (a block shared with a clone is not written over) */
+					if ((err = stream_own(v, &s, end / bs, 1, &p, &run)) == 0) {
+						err = stream_put_bytes(v, s.id, end, z, bs - end % bs);
+					}
 					apfs_free(z, bs - end % bs);
 				}
 			}
@@ -1471,7 +1684,9 @@ apfs_fs_write(struct apfs_wvol *v, uint64_t id, uint64_t off, const void *buf, u
 		if ((err = apfs_fs_map(v, id, b, last + 1 - b, false, &p, &run)) != 0) {
 			break;
 		}
-		if (p == 0 && (err = apfs_fs_map(v, id, b, last + 1 - b, true, &p, &run)) == 0) {
+		if (p != 0) {
+			err = apfs_fs_map(v, id, b, run, true, &p, &run);       /* (its own from now on) */
+		} else if ((err = apfs_fs_map(v, id, b, last + 1 - b, true, &p, &run)) == 0) {
 			for (uint64_t x = b; x < b + run && err == 0; x = (x == first && last > x && b + run - 1 > x) ? MAX(x + 1, last) : x + 1) {
 				if (off > x * bs || off + len < (x + 1) * bs) {
 					uint8_t *z = apfs_alloc(bs);
@@ -1582,6 +1797,241 @@ apfs_fs_copy_data(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t *at,
 	if (err != 0 && whole) {
 		w->changes = before;
 	}
+	return op_end(v, err);
+}
+
+int
+apfs_fs_map_own(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, uint64_t *pblk, uint64_t *run)
+{
+	int err = apfs_fs_map(v, id, lblk, want, false, pblk, run);
+	uint64_t own;
+
+	if (err == 0 && *pblk != 0 && (err = blocks_own(v, *pblk, *run, &own)) == 0) {
+		if (own == 0) {
+			*pblk = 0;
+			*run = 1;
+		} else {
+			*run = own;
+		}
+	}
+	return err;
+}
+
+/* TO, whose blocks end at *AT, gets those of FROM from there to END (bytes, whole blocks), MOST runs at most: *AT where it is then */
+static int
+stream_share(struct apfs_wvol *v, const struct stream *from, struct stream *to, uint64_t *at, uint64_t end, uint32_t most)
+{
+	const uint32_t bs = v->w->bs;
+	int err = 0;
+
+	for (uint32_t n = 0; n < most && *at < end && err == 0; n++) {
+		struct extent e, last;
+		struct phys r;
+		uint64_t some, p;
+
+		if ((err = extent_at(v, from->id, *at, &e)) != 0) {
+			return err == ENOENT ? fail(v, EIO, "no extent where one should be") : err;
+		}
+		some = MIN(e.logical + e.length, end) - *at;
+		if (e.phys == 0) {
+			err = stream_extend(v, to, (*at + some) / bs);
+			*at += some;
+			continue;
+		}
+		p = e.phys + (*at - e.logical) / bs;
+		if ((err = phys_at(v, p, &r)) != 0) {
+			return err;
+		}
+		some = MIN(some, (r.at + r.blocks - p) * bs);
+		if (*at == 0 && to->dsid && (err = dsid_put(v, to->id, true)) != 0) {
+			return err;
+		}
+		if (*at != 0 && extent_at(v, to->id, *at - 1, &last) == 0 && last.phys != 0 && last.phys + last.length / bs == p) {
+			err = ext_put(v, to->id, last.logical, last.length + some, last.phys);
+		} else {
+			err = ext_put(v, to->id, *at, some, p);
+		}
+		if (err == 0) {
+			err = refs_change(v, p, some / bs, 1);
+		}
+		*at += some;
+		to->ds->alloced_size = *at;
+	}
+	return err;
+}
+
+bool
+apfs_fs_shares(struct apfs_wvol *v)
+{
+	return (VSB(v)->apfs_incompatible_features & APFS_INCOMPAT_B2L_SHARED) != 0;
+}
+
+void
+apfs_fs_set_shares(struct apfs_wvol *v, bool on)
+{
+	if (on) {
+		VSB(v)->apfs_incompatible_features |= APFS_INCOMPAT_B2L_SHARED;
+	} else {
+		VSB(v)->apfs_incompatible_features &= ~APFS_INCOMPAT_B2L_SHARED;
+	}
+	v->w->changes++;
+}
+
+/* The records of the extent-reference tree with more than one user, their blocks added up */
+static int
+shared_cb(void *ctx, const uint8_t *key, uint32_t klen, const uint8_t *val, uint32_t vlen)
+{
+	struct apfs_j_phys_ext_val pe;
+
+	(void)key;
+	(void)klen;
+	if (vlen == sizeof(pe)) {
+		memcpy(&pe, val, sizeof(pe));
+		if (pe.refcnt > 1) {
+			*(uint64_t *)ctx += pe.len_and_kind & APFS_PEXT_LEN_MASK;
+		}
+	}
+	return 0;
+}
+
+int
+apfs_fs_shared(struct apfs_wvol *v, uint64_t *blocks)
+{
+	uint64_t lo = jkey(0, 0);
+
+	*blocks = 0;
+	return apfs_bt_walk(&v->extref, &lo, 8, NULL, 0, shared_cb, blocks);
+}
+
+/* The extents of files from a key on, as many as there is room for */
+#define APART_ROOM 256u
+struct apart {
+	struct {
+		uint64_t stream, logical, length, phys;
+	}        e[APART_ROOM];
+	uint32_t n;
+};
+
+static int
+apart_cb(void *ctx, const uint8_t *key, uint32_t klen, const uint8_t *val, uint32_t vlen)
+{
+	struct apfs_j_file_extent_val fe;
+	struct apart *a = ctx;
+	uint64_t h, at;
+
+	memcpy(&h, key, 8);
+	if (h >> APFS_OBJ_TYPE_SHIFT != APFS_TYPE_FILE_EXTENT || klen != 16 || vlen != sizeof(fe)) {
+		return 0;
+	}
+	if (a->n == APART_ROOM) {
+		return -1;
+	}
+	memcpy(&at, key + 8, 8);
+	memcpy(&fe, val, sizeof(fe));
+	a->e[a->n].stream = h & APFS_OBJ_ID_MASK;
+	a->e[a->n].logical = at;
+	a->e[a->n].length = fe.len_and_flags & APFS_J_FILE_EXTENT_LEN_MASK;
+	a->e[a->n].phys = fe.phys_block_num;
+	a->n++;
+	return 0;
+}
+
+int
+apfs_fs_part(struct apfs_wvol *v, uint64_t at[2], uint64_t most, bool *more)
+{
+	const uint32_t bs = v->w->bs;
+	struct apart *a = apfs_alloc(sizeof(*a));
+	uint8_t lo[16];
+	uint64_t h = jkey(at[0], APFS_TYPE_FILE_EXTENT);
+	int err;
+
+	if (a == NULL) {
+		return ENOMEM;
+	}
+	a->n = 0;
+	memcpy(lo, &h, 8);
+	memcpy(lo + 8, &at[1], 8);
+	if ((err = apfs_bt_walk(&v->fs, lo, 16, NULL, 0, apart_cb, a)) == -1) {
+		err = 0;
+	}
+	*more = a->n == APART_ROOM;
+	op_begin(v);
+	for (uint32_t i = 0; i < a->n && err == 0; i++) {
+		struct stream s = { a->e[i].stream, NULL, NULL, false };
+
+		for (uint64_t b = 0; b < a->e[i].length / bs && a->e[i].phys != 0 && err == 0;) {
+			struct phys r;
+			uint64_t p = 0, got = 0;
+
+			if ((err = phys_at(v, a->e[i].phys + b, &r)) != 0) {
+				break;
+			}
+			got = MIN(a->e[i].length / bs - b, r.at + r.blocks - (a->e[i].phys + b));
+			if (r.refs > 1) {
+				if (most == 0) {
+					*more = true;
+					at[0] = a->e[i].stream;
+					at[1] = a->e[i].logical;
+					goto out;
+				}
+				if ((err = stream_own(v, &s, a->e[i].logical / bs + b, MIN(got, most), &p, &got)) == 0) {
+					most -= MIN(most, got);
+				}
+			}
+			b += got;
+		}
+		at[0] = a->e[i].stream;
+		at[1] = a->e[i].logical + a->e[i].length;
+	}
+out:
+	apfs_free(a, sizeof(*a));
+	return op_end(v, err);
+}
+
+int
+apfs_fs_share_data(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t *at, uint32_t most)
+{
+	const uint32_t bs = v->w->bs;
+	struct stream from, to;
+	struct ino a, b;
+	uint64_t end;
+	int err;
+
+	op_begin(v);
+	if ((err = ino_load(v, src, &a)) != 0) {
+		return op_end(v, err);
+	}
+	if ((err = ino_load(v, dst, &b)) != 0) {
+		ino_free(v, &a);
+		return op_end(v, err);
+	}
+	if ((err = file_stream(v, &a, &from)) != 0 || (err = file_stream(v, &b, &to)) != 0) {
+		goto out;
+	}
+	if (to.ds->alloced_size != *at) {
+		err = fail(v, EINVAL, "a clone that does not begin where it was left");
+		goto out;
+	}
+	if (!(IV(&a)->internal_flags & APFS_INODE_WAS_EVER_CLONED)) {
+		IV(&a)->internal_flags |= APFS_INODE_WAS_EVER_CLONED;
+		if ((err = ino_store(v, &a)) != 0) {
+			goto out;
+		}
+	}
+	end = (a.ds.size + bs - 1) / bs * bs;
+	if ((err = stream_share(v, &from, &to, at, end, most)) == 0) {
+		b.ds.size = MIN(*at, a.ds.size);
+		b.has_ds = b.ds.size != 0;
+		IV(&b)->internal_flags |= APFS_INODE_WAS_CLONED | APFS_INODE_WAS_EVER_CLONED;
+		touch(v, &b, true);
+		err = ino_store(v, &b);
+		if (*at >= end) {
+			*at = UINT64_MAX;
+		}
+	}
+out:
+	ino_free(v, &b);
+	ino_free(v, &a);
 	return op_end(v, err);
 }
 
@@ -1922,6 +2372,12 @@ xstream_write(struct apfs_wvol *v, const uint8_t *key, uint32_t klen, struct xre
 	if (!stream && was != 0 && (err = stream_put_bytes(v, s.id, 0, old->data, was)) != 0) {
 		return err;
 	}
+	/* (round 176: a clone may have the same blocks: those written now, and the zeroes before them, are its own first) */
+	for (uint64_t b = MIN(was, off) / bs, p, got; stream && b < (off + len + bs - 1) / bs; b += got) {
+		if ((err = stream_own(v, &s, b, (off + len + bs - 1) / bs - b, &p, &got)) != 0) {
+			return err;
+		}
+	}
 	if (off > was) {
 		uint8_t *zero = apfs_alloc(room);
 
@@ -2135,8 +2591,45 @@ xattrs_free(struct apfs_wvol *v, uint64_t id)
 	return err;
 }
 
+/* S10 port, round 176: attribute NAME of SRC, a long one with blocks of its own, given to DST: the same blocks. ENOATTR: it has none */
+#define XATTR_SHARE_FROM 65536u
+static int
+xattr_share(struct apfs_wvol *v, uint64_t src, uint64_t dst, const char *name)
+{
+	uint8_t key[XATTR_KEY_MAX], val[4 + sizeof(struct apfs_j_xattr_dstream)];
+	const uint16_t f = APFS_XATTR_DATA_STREAM, l = (uint16_t)sizeof(struct apfs_j_xattr_dstream);
+	uint32_t klen = xattr_key(src, name, key);
+	struct xrec *x = apfs_alloc(sizeof(*x));
+	int err;
+
+	if (x == NULL) {
+		return ENOMEM;
+	}
+	if ((err = xrec_get(v, key, klen, x)) != 0 || !(x->flags & APFS_XATTR_DATA_STREAM)) {
+		err = err == 0 || err == ENOENT ? ENOATTR_APFS : err;
+	} else {
+		const struct stream from = { x->xs.xattr_obj_id, &x->xs.dstream, NULL, false };
+		struct apfs_j_xattr_dstream xd;
+		struct stream to = { 0, &xd.dstream, NULL, false };
+		uint64_t at = 0;
+
+		memset(&xd, 0, sizeof(xd));
+		xd.xattr_obj_id = to.id = VSB(v)->apfs_next_obj_id++;
+		xd.dstream.size = xd.dstream.total_bytes_written = x->xs.dstream.size;
+		if ((err = stream_share(v, &from, &to, &at, (xd.dstream.size + v->w->bs - 1) / v->w->bs * v->w->bs, UINT32_MAX)) == 0) {
+			klen = xattr_key(dst, name, key);
+			memcpy(val, &f, 2);
+			memcpy(val + 2, &l, 2);
+			memcpy(val + 4, &xd, sizeof(xd));
+			err = apfs_bt_put(&v->fs, key, klen, val, (uint32_t)sizeof(val));
+		}
+	}
+	apfs_free(x, sizeof(*x));
+	return err;
+}
+
 int
-apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_acl)
+apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_acl, bool share)
 {
 	struct xl_ctx xl = { .id = src, .all = false };
 	uint8_t *buf = NULL;
@@ -2165,6 +2658,10 @@ apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_a
 		}
 		if ((err = apfs_fs_getxattr(v, src, name, NULL, 0, &len)) != 0) {
 			break;
+		}
+		if (share && len >= XATTR_SHARE_FROM && (err = xattr_share(v, src, dst, name)) != ENOATTR_APFS) {
+			whole = err == 0;
+			continue;
 		}
 		if (len > room) {
 			/* (S10 port: a long one, a compressed file's fork, a part at a time) */

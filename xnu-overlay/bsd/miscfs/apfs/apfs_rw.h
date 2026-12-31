@@ -11,6 +11,10 @@
 #include <sys/mount.h>
 #include <sys/vnode.h>
 
+/* round 176, clones that share their blocks (the console's "clones", and the log's line of who writes) */
+int apfs_rw_clones(const char *path, int on, uint64_t sum[6]);
+void apfs_rw_clone_sum(uint64_t sum[4]);
+
 int apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_context_t ctx);
 bool apfs_rw_owns(mount_t mp);
 int apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx);

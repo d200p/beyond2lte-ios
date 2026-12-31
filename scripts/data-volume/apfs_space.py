@@ -7,6 +7,8 @@ free blocks. Not Apple's fsck_apfs, which tests/test_apfs_volume.py asks too whe
 import struct
 import sys
 
+B2L_SHARED = 1 << 62            # (apfs_format.h, APFS_INCOMPAT_B2L_SHARED)
+
 
 def space(c):
     bs, nx = c.block_size, c.nx
@@ -90,20 +92,34 @@ def space(c):
         refs = m.Btree(c.blocks, v.extentref_tree_oid, name='extents')
         nodes(refs, what + ', its extents')
         nodes(m.Btree(c.blocks, v.snap_meta_tree_oid, name='snapshots'), what + ', its snapshots')
-        named, held = {}, {}
+        # who names each run of blocks, taken off how many its record says: nothing is left of it anywhere (a clone's blocks
+        # are named by two files or more, and counted so: round 176, on a volume that says it has such)
+        edges, most = {}, 1
         for k, val in refs.iter_all():
             pa = struct.unpack_from('<Q', k, 0)[0] & m.OBJ_ID_MASK
             n = struct.unpack_from('<Q', val, 0)[0] & m.OBJ_ID_MASK
-            held[pa] = n
+            count = struct.unpack_from('<i', val, 16)[0]
+            if count < 1:
+                wrong.append('%s: blocks %d+%d have %d users' % (what, pa, n, count))
+            most = max(most, count)
+            edges[pa] = edges.get(pa, 0) + count
+            edges[pa + n] = edges.get(pa + n, 0) - count
             mark(pa, n, what + ', a file\'s blocks')
         for k, val in v.tree.iter_all():
             if struct.unpack_from('<Q', k, 0)[0] >> m.OBJ_TYPE_SHIFT == m.TYPE_FILE_EXTENT:
                 n, pa = struct.unpack_from('<QQ', val, 0)
                 if pa:
-                    named[pa] = (n & m.J_FILE_EXTENT_LEN_MASK) // bs
-        if sum(named.values()) != sum(held.values()) and max((struct.unpack_from('<I', val, 16)[0] for _, val in
-                                                              refs.iter_all()), default=1) == 1:
-            wrong.append('%s: its files name %d blocks, its extents %d' % (what, sum(named.values()), sum(held.values())))
+                    n = (n & m.J_FILE_EXTENT_LEN_MASK) // bs
+                    edges[pa] = edges.get(pa, 0) - 1
+                    edges[pa + n] = edges.get(pa + n, 0) + 1
+        at, off = 0, 0
+        for pa in sorted(edges):
+            if off:
+                wrong.append('%s: blocks %d+%d: %s users counted than files name them' % (
+                    what, at, pa - at, '%d %s' % (abs(off), 'more' if off > 0 else 'fewer')))
+            at, off = pa, off + edges[pa]
+        if most > 1 and not v.incompat & B2L_SHARED:
+            wrong.append('%s: files share blocks, and it does not say so' % what)
     for _xid, pa, n in queue(1):
         mark(pa, n, 'the queue of freed blocks')
 

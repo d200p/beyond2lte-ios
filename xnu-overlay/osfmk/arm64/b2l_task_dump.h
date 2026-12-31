@@ -24,11 +24,10 @@ struct b2l_dump_thread {
     int state;
 };
 
-void
-b2l_task_dump(const char *name)
+/* The task called NAME, with a reference; TASK_NULL, and said so, when there is none */
+static task_t
+b2l_task_named(const char *name)
 {
-    struct b2l_dump_thread found[B2L_DUMP_THREADS];
-    unsigned count = 0;
     task_t target = TASK_NULL, task;
 
     lck_mtx_lock(&tasks_threads_lock);
@@ -43,6 +42,29 @@ b2l_task_dump(const char *name)
     lck_mtx_unlock(&tasks_threads_lock);
     if (target == TASK_NULL) {
         b2l_early_trace("B2L TASK %s: not running\n", name);
+    }
+    return target;
+}
+
+/* Round 176: what it has its memory for (b2l_task_memory.h) */
+void b2l_task_memory_named(const char *name);
+void
+b2l_task_memory_named(const char *name)
+{
+    task_t target = b2l_task_named(name);
+    if (target != TASK_NULL) {
+        b2l_task_memory(target, name, task_pid(target));
+        task_deallocate(target);
+    }
+}
+
+void
+b2l_task_dump(const char *name)
+{
+    struct b2l_dump_thread found[B2L_DUMP_THREADS];
+    unsigned count = 0;
+    task_t target = b2l_task_named(name);
+    if (target == TASK_NULL) {
         return;
     }
 

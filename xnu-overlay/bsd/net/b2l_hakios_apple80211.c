@@ -751,6 +751,14 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 564:                               /* B1L-0209: APPLE80211_IOC_FILTER_MONITOR_EVENTS. Refused, wifid's */
 		return 0;                       /* WiFiDeviceScheduleWithQueue stops before its configd store: no IPv4 seen, "not routable" */
+	/*
+	 * Round 176: two things wifid only tells, every 20 and 30 seconds: that it is alive, and whether a charger is attached. Nobody
+	 * waits for them here -- there is no watch over wifid, and the kernel knows of the charger before it does --, and refused they
+	 * were hundreds of errors a night in its log and in ours (boot 190).
+	 */
+	case 481:                               /* APPLE80211_IOC_HEARTBEAT */
+	case 483:                               /* APPLE80211_IOC_EXTERNAL_POWER_STATE, a byte */
+		return 0;
 	default:
 		return EOPNOTSUPP;
 	}
