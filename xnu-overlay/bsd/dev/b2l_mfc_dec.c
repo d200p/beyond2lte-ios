@@ -28,7 +28,15 @@
  * Round 151: the block encodes too (b2l_mfc_enc.c). Its sessions and this one's are the firmware's own instances, side by
  * side; one lock lets one command at a time to the block, and its clocks run while either has a client.
  *
- * b2l_mfc: 0 no device; 1 both codecs; 2 H.264 only. Log lines start with "B2L MFC:".
+ * Round 177: films of 4K, and HEVC of ten bits a sample (Main 10: HDR10, HLG, Dolby Vision's own first layer), whose frames are
+ * 'x420' surfaces. Ten bits have a self-test of their own before their first session (mfc/b2l_mfc_hevc10_test.h); wrong: they stay
+ * in software, and the rest is not touched. A frame of more than 16 MB takes two of the block's places. The 128 MB a session's frames
+ * could take until now kept nothing from being used: iOS's own decoder in software makes as many frames of the same size. The
+ * block's clock follows the film (mfc/b2l_mfc_rate.h).
+ *
+ * b2l_mfc: 0 no device; 1 both codecs; 2 H.264 only. b2l_mfc_10bit=0: ten bits stay in software. b2l_mfc_4k=0: 128 MB of frames,
+ * as before, which leaves 4K in software. b2l_mfc_recent=N: at most N (6 to 20) of the frames just shown are kept for a player.
+ * Log lines start with "B2L MFC:".
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -53,6 +61,7 @@
 #include <sys/vnode_if.h>
 #include <arm64/b2l_diag.h>
 #include "mfc/b2l_mfc.h"
+#include "mfc/b2l_mfc_rate.h"
 #include "mfc/b2l_mfc_mark.h"
 #include "mfc/b2l_sysmmu.h"
 #include "mfc/hakios.mfc_stream.h"
@@ -72,6 +81,11 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 #define HEADER_MAX              4096u           /* parameter sets: a few dozen bytes; a client's larger than this is refused */
 #define FORMAT_420V             0x34323076u     /* '420v': 8-bit 4:2:0, two planes, video range */
 #define FORMAT_420F             0x34323066u     /* '420f': the same, full range */
+#define FORMAT_X420             0x78343230u     /* 'x420': 10-bit 4:2:0, two planes, two bytes a sample, video range */
+#define FORMAT_XF20             0x78663230u     /* 'xf20': the same, full range */
+#define FRAMES_RAM_4K           (448ull << 20)  /* a session's frames and the client's: ten bits of 3840 x 2160, 15 or 16 of 25 MB */
+#define FRAMES_RAM_SMALL        (256ull << 20)  /* on a phone of 6 GB or less: 4K of eight bits fits */
+#define PLACES_FOR_FRAMES       (B2L_MFC_REGIONS - 4u)  /* the encoder's two pictures have theirs beside them */
 #define SESSIONS_SAID           40u             /* a boot's first sessions are said one by one; a picture is a session too */
 
 static LCK_GRP_DECLARE(mfc_grp, "b2l_mfc");
@@ -81,11 +95,17 @@ static struct mfc_session S;
 enum { BLOCK_OFF, BLOCK_FIRMWARE, BLOCK_READY, BLOCK_FAILED };
 static int block_state;                         /* only forwards; FAILED: for good */
 enum { CODEC_UNTESTED, CODEC_RIGHT, CODEC_WRONG };
-static int codec_state[2];                      /* by MFC_STREAM_H264, MFC_STREAM_HEVC */
-static uint32_t codec_rows[2];                  /* the row lengths each was found right with: multiples of this */
+static int codec_state[MFC_SELFTESTS];          /* by MFC_STREAM_H264, MFC_STREAM_HEVC, and MFC_SELFTEST_HEVC10 */
+static uint32_t codec_rows[MFC_SELFTESTS];      /* the row lengths each was found right with: multiples of this */
 static bool dead;                               /* the block is not understood: left alone until the next boot */
 static bool opened;                             /* the device has its one client */
 static bool hevc_off;                           /* b2l_mfc=2 */
+static struct mfc_limits most = { .frames_ram = MFC_FRAMES_RAM_MAX, .places = PLACES_FOR_FRAMES, .place_bytes = B2L_MFC_FRAME_BYTES };
+static uint32_t recent_most = MFC_CLIENT_RECENT_MOST;
+/* the open session: what its clock is chosen by, and what its pictures cost */
+static struct b2l_mfc_load load;
+static uint32_t load_pictures;
+static uint64_t load_bytes, load_ticks, block_ticks;
 static uint8_t kernel_digest[32];
 
 struct held {
@@ -243,16 +263,25 @@ stream_end(uint32_t bytes)
 
 /* ---- the block's places for frames ---- */
 
-/* the frame at a free place, or -1. The block is idle: every caller is between two of its commands. */
+/* the places a frame of `bytes` takes, from the first of them on */
+static uint64_t
+region_bits(uint32_t first, uint32_t bytes)
+{
+	return ((1ull << ((bytes + B2L_MFC_FRAME_BYTES - 1) / B2L_MFC_FRAME_BYTES)) - 1) << first;
+}
+
+/* the frame at a free place (two side by side for one of more than 16 MB), or -1. The block is idle: every caller is between two of its commands. */
 static int
 region_give(void *descriptor, uint32_t bytes)
 {
-	for (uint32_t i = 0; i < B2L_MFC_REGIONS; i++) {
-		if (!(regions & (1ull << i))) {
+	const uint32_t takes = (bytes + B2L_MFC_FRAME_BYTES - 1) / B2L_MFC_FRAME_BYTES;
+
+	for (uint32_t i = 0; takes != 0 && i + takes <= B2L_MFC_REGIONS; i++) {
+		if (!(regions & region_bits(i, bytes))) {
 			if (b2l_mfc_give(i, descriptor, bytes) != 0) {
 				return -1;
 			}
-			regions |= 1ull << i;
+			regions |= region_bits(i, bytes);
 			return (int)i;
 		}
 	}
@@ -263,7 +292,7 @@ static void
 region_take(uint32_t region, uint32_t bytes)
 {
 	b2l_mfc_take(region, bytes);
-	regions &= ~(1ull << region);
+	regions &= ~region_bits(region, bytes);
 }
 
 /* ---- the self-test (the streams, their units and CRCs: hakios.mfc_selftest.h; tags 100 to 105) ---- */
@@ -277,30 +306,32 @@ struct test_frame {
 	int region, slot;
 };
 
-/* CRC-32 over the shown luma rows, then the shown chroma rows */
+/* CRC-32 over the shown luma rows, then the shown chroma rows; samples of ten bits have two bytes */
 static uint32_t
 frame_crc(const struct test_frame *f)
 {
+	const uint32_t two = S.wide ? 1 : 0;
 	uint32_t crc = 0;
 
 	for (uint32_t i = 0; i < S.crop_h; i++) {
-		crc = crc32(crc, f->memory + (uint64_t)(i + S.crop_y) * S.stride + S.crop_x, S.crop_w);
+		crc = crc32(crc, f->memory + (uint64_t)(i + S.crop_y) * S.stride + (S.crop_x << two), S.crop_w << two);
 	}
 	for (uint32_t i = 0; i < S.crop_h / 2; i++) {
-		crc = crc32(crc, f->memory + f->second + (uint64_t)(i + S.crop_y / 2) * S.stride + (S.crop_x & ~1u), S.crop_w);
+		crc = crc32(crc, f->memory + f->second + (uint64_t)(i + S.crop_y / 2) * S.stride + ((S.crop_x & ~1u) << two), S.crop_w << two);
 	}
 	return crc;
 }
 
 /*
  * One codec's test stream decoded once, with rows of a multiple of `rows` bytes. 0: every frame right; ENOMEM: no memory
- * for the frames (nothing is known of the block: to be tried again); anything else: wrong.
+ * for the frames (nothing is known of the block: to be tried again); anything else: wrong. `test`: mfc_selftest_of()'s.
  */
 static int
-self_test(uint32_t codec, uint32_t rows)
+self_test(uint32_t test, uint32_t rows)
 {
-	const struct mfc_selftest t = mfc_selftest_of(codec);
-	const uint32_t header = mfc_selftest_header_bytes(codec);
+	const struct mfc_selftest t = mfc_selftest_of(test);
+	const uint32_t header = mfc_selftest_header_bytes(test), codec = test == MFC_STREAM_H264 ? MFC_STREAM_H264 : MFC_STREAM_HEVC;
+	const struct mfc_limits any = { .frames_ram = MFC_FRAMES_RAM_MAX, .wide = true };
 	struct test_frame *frames;
 	struct mfc_stream_info probe = { 0 };
 	struct mfc_frame_result r;
@@ -310,7 +341,7 @@ self_test(uint32_t codec, uint32_t rows)
 	int e;
 
 	if (header == 0 || mfc_stream_probe(codec, t.stream, header, &probe) != 0 ||
-	    mfc_stream_verdict_zc(&probe, B.sessions_bytes, SCRATCH_ALLOWED) != MFC_TAKE) {
+	    mfc_stream_verdict_with(&probe, B.sessions_bytes, SCRATCH_ALLOWED, &any) != MFC_TAKE) {
 		say("self-test (%s): the test stream's own header is not taken (%u bytes): a build error\n", t.name, header);
 		return EINVAL;
 	}
@@ -590,6 +621,7 @@ b2l_mfc_rest(void)
 		result = 1;
 	} else if (users != 0) {
 		alone = 0;
+		b2l_mfc_paused();
 	} else if (++alone >= 2) {
 		alone = 0;
 		asleep = b2l_mfc_stop();
@@ -627,6 +659,30 @@ session_end(const char *when)
 	slot_has = 0;
 	elsewhere = 0;
 	bzero(&S, sizeof(S));
+	b2l_mfc_wants(0, 0);
+}
+
+/*
+ * The clock the film needs: at its start by its size, then by its pictures a second (the client knows them) and by the most bits a
+ * second that any 32 of its pictures had, which only grow, so that the clock does not go up and down with every scene.
+ */
+static void
+load_follow(uint32_t fps, uint32_t bytes)
+{
+	bool changed = fps != 0 && fps != load.fps;
+
+	load.fps = fps != 0 ? fps : load.fps;
+	load_bytes += bytes;
+	if (++load_pictures % 32 == 0) {
+		const uint64_t bits = load_bytes / 32 * 8 * load.fps;
+
+		changed = changed || bits > load.bits;
+		load.bits = bits > load.bits ? bits : load.bits;
+		load_bytes = 0;
+	}
+	if (changed) {
+		b2l_mfc_wants(0, b2l_mfc_khz_for(&load));
+	}
 }
 
 /* would the surface do as a frame of the open session? HAKIOS_MFC_WHY_*; held in *f when it would */
@@ -638,11 +694,11 @@ frame_for_session(uint32_t surface, struct b2l_mfc_frame *f)
 	if (e != 0) {
 		return e == ENOENT ? HAKIOS_MFC_WHY_ABSENT : e == ENOMEM ? HAKIOS_MFC_WHY_MEMORY : HAKIOS_MFC_WHY_KIND;
 	}
-	if (f->format != FORMAT_420V && f->format != FORMAT_420F) {
+	if (S.wide ? f->format != FORMAT_X420 && f->format != FORMAT_XF20 : f->format != FORMAT_420V && f->format != FORMAT_420F) {
 		b2l_mfc_frame_done(f->hold);
 		return HAKIOS_MFC_WHY_KIND;
 	}
-	if (f->bytes > B2L_MFC_FRAME_BYTES || f->y_stride != S.stride || f->uv_stride != S.stride || f->y_room < S.plane0 ||
+	if (f->bytes > 2 * B2L_MFC_FRAME_BYTES || f->y_stride != S.stride || f->uv_stride != S.stride || f->y_room < S.plane0 ||
 	    f->uv_room < S.plane1 || (f->y_offset & 0xff) != 0 || (f->uv_offset & 0xff) != 0 || f->width < S.crop_w || f->height < S.crop_h) {
 		static uint32_t said;
 
@@ -696,10 +752,27 @@ dev_session_open(struct hakios_mfc27_open *o)
 		kfree_data(header, HEADER_MAX);
 		return e;
 	}
-	const char *name = mfc_selftest_of(o->codec).name;
+	const uint32_t test = o->codec == MFC_STREAM_HEVC && mfc_stream_wide(&probe) ? MFC_SELFTEST_HEVC10 : o->codec;
+	const char *name = mfc_selftest_of(test).name;
 	const bool talk = sessions_said < SESSIONS_SAID;
 
-	o->verdict = mfc_stream_verdict_zc(&probe, B.sessions_bytes, SCRATCH_ALLOWED);
+	o->verdict = mfc_stream_verdict_with(&probe, B.sessions_bytes, SCRATCH_ALLOWED, &most);
+	/* ten bits have a test of their own, before their first session */
+	if (o->verdict == MFC_TAKE && test == MFC_SELFTEST_HEVC10) {
+		const bool first = codec_state[test] == CODEC_UNTESTED;
+
+		e = first && mark_write(B2L_MFC_MARK_TRYING) != 0 ? EIO : codec_test(test);
+		if (first) {
+			(void)mark_write(B2L_MFC_MARK_DONE);
+		}
+		if (dead) {
+			kfree_data(header, HEADER_MAX);
+			return EIO;
+		}
+		if (e != 0) {
+			o->verdict = MFC_LEAVE_DEPTH;
+		}
+	}
 	if (o->verdict != MFC_TAKE) {
 		if (talk) {
 			sessions_said++;
@@ -711,7 +784,7 @@ dev_session_open(struct hakios_mfc27_open *o)
 	}
 	e = mfc_session_open(&S, &io, o->codec, B.sessions, B.sessions_bytes, mfc_stream_buffer_bytes(&probe));
 	if (e == 0) {
-		e = mfc_session_rows_of(&S, codec_rows[o->codec]);
+		e = mfc_session_rows_of(&S, codec_rows[test]);
 	}
 	if (e == 0) {
 		/* a client's session shows each picture at the call that decoded it, as a VideoToolbox decoder is to */
@@ -740,10 +813,17 @@ dev_session_open(struct hakios_mfc27_open *o)
 	o->plane1 = S.plane1;
 	o->slots = S.slots;
 	o->stream_room = mfc_session_stream_room(&S);
+	o->depth = S.wide ? 10 : 8;
+	o->recent = mfc_session_recent(&probe, most.frames_ram);
+	o->recent = o->recent > recent_most ? recent_most : o->recent;
+	load = (struct b2l_mfc_load){ .width = S.crop_w, .height = S.crop_h, .frame_bytes = S.plane0 + S.plane1, .wide = S.wide };
+	load_pictures = 0;
+	load_bytes = load_ticks = block_ticks = 0;
+	b2l_mfc_wants(0, b2l_mfc_khz_for(&load));
 	if (talk) {
 		sessions_said++;
-		say("device: a session: %s %ux%u, profile %u, level %u, %u slots, rows of %u bytes, planes of %u and %u\n", name, S.crop_w, S.crop_h,
-		    probe.profile, probe.level, S.slots, S.stride, S.plane0, S.plane1);
+		say("device: a session: %s %ux%u, profile %u, level %u, %u slots, rows of %u bytes, planes of %u and %u, %u shown ones kept\n", name,
+		    S.crop_w, S.crop_h, probe.profile, probe.level, S.slots, S.stride, S.plane0, S.plane1, o->recent);
 	}
 	return 0;
 }
@@ -752,6 +832,8 @@ static int
 dev_decode(struct hakios_mfc27_decode *d)
 {
 	const bool drain = (d->flags & HAKIOS_MFC_DRAIN) != 0;
+	const uint64_t begun = mach_absolute_time();
+	uint64_t given, answered;
 	struct held h;
 	struct mfc_frame_result r;
 	uint32_t base;
@@ -763,7 +845,7 @@ dev_decode(struct hakios_mfc27_decode *d)
 	if (S.state != MFC_S_RUNNING) {
 		return ENXIO;
 	}
-	if ((d->flags & ~(HAKIOS_MFC_SYNC | HAKIOS_MFC_DRAIN)) != 0 || (drain && d->bytes != 0) || (!drain && d->bytes == 0)) {
+	if ((d->flags & ~(HAKIOS_MFC_SYNC | HAKIOS_MFC_DRAIN | HAKIOS_MFC_FPS(255))) != 0 || (drain && d->bytes != 0) || (!drain && d->bytes == 0)) {
 		return EINVAL;
 	}
 	if (frame_for_session(d->surface, &h.frame) != HAKIOS_MFC_WHY_OK) {
@@ -793,8 +875,14 @@ dev_decode(struct hakios_mfc27_decode *d)
 	h.region = (uint32_t)region;
 	base = b2l_mfc_region_at(h.region);
 	b2l_mfc_out(h.frame.memory, h.frame.bytes);
+	if (!drain) {
+		load_follow(HAKIOS_MFC_FPS_OF(d->flags), d->bytes);
+	}
+	b2l_mfc_worked();
+	given = mach_absolute_time();
 	e = mfc_session_frame(&S, &io, d->bytes, d->tag, (drain ? MFC_FRAME_LAST : 0) | ((d->flags & HAKIOS_MFC_SYNC) ? MFC_FRAME_SYNC : 0),
 	    base + h.frame.y_offset, base + h.frame.uv_offset, &r);
+	answered = mach_absolute_time();
 	d->error_code = r.error_code;
 	d->held = r.held;
 	if (mfc_session_dead(&S)) {
@@ -845,6 +933,8 @@ dev_decode(struct hakios_mfc27_decode *d)
 		d->shown_tag = r.shown_tag;
 		d->shown_damaged = r.shown_damaged;
 	}
+	block_ticks += answered - given;
+	load_ticks += mach_absolute_time() - begun;
 	return e;
 }
 
@@ -877,8 +967,13 @@ dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct p
 {
 	lck_mtx_lock(&mfc_lock);
 	if (S.state != MFC_S_CLOSED && (sessions_said < SESSIONS_SAID || S.n_errors != 0)) {
-		say("device: the session ends: %u access units in, %u frames out, %u of them damaged and dropped, %u errors (%u frames this boot)\n",
-		    S.n_in, S.n_out, S.n_damaged, S.n_errors, frames_total);
+		uint64_t all, own;
+
+		absolutetime_to_nanoseconds(load_ticks, &all);
+		absolutetime_to_nanoseconds(block_ticks, &own);
+		say("device: the session ends: %u access units in, %u frames out, %u of them damaged and dropped, %u errors (%u frames this boot); "
+		    "%llu us a picture, %llu of them the block's, at %u a second\n", S.n_in, S.n_out, S.n_damaged, S.n_errors, frames_total,
+		    (unsigned long long)(all / 1000 / (S.n_in + 1)), (unsigned long long)(own / 1000 / (S.n_in + 1)), load.fps);
 	}
 	session_end("device (close)");
 	if (!dead) {
@@ -936,10 +1031,16 @@ static const struct cdevsw mfc_cdevsw = {
 void
 b2l_mfc_decoder_init(void)
 {
-	int major, setting = 1;
+	int major, setting = 1, ten = 1, large = 1;
 
 	PE_parse_boot_argn("b2l_mfc", &setting, sizeof(setting));
 	hevc_off = setting == 2;
+	PE_parse_boot_argn("b2l_mfc_10bit", &ten, sizeof(ten));
+	PE_parse_boot_argn("b2l_mfc_4k", &large, sizeof(large));
+	PE_parse_boot_argn("b2l_mfc_recent", &recent_most, sizeof(recent_most));
+	recent_most = recent_most < 6 ? 6 : recent_most;
+	most.wide = ten != 0;
+	most.frames_ram = large == 0 ? MFC_FRAMES_RAM_MAX : max_mem > (6ull << 30) ? FRAMES_RAM_4K : FRAMES_RAM_SMALL;
 	b2l_sha256(version, strlen(version), kernel_digest);
 	if (mark_stops()) {
 		say("THE LAST TRY NEVER ENDED (%s): this kernel leaves the block alone, video stays in software; another build tries again\n",

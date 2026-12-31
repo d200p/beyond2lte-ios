@@ -27,6 +27,9 @@ MUTANTS = [
     ("a held frame given again", "\t\t\treturn EBUSY;\n", "\t\t\tbreak;\n"),
     ("a picture shown from another picture's memory goes out", "\t\t    r->shown_tag != s->slot_tag[at];", "\t\t    false;"),
     ("a size change not noticed", "\tif ((status >> 4) & 3) {", "\tif (0) {"),
+    ("ten bits asked for as eight and two", "#define MFC_PIXELS_P010         (1u << 4)", "#define MFC_PIXELS_P010         (1u << 1)"),
+    ("rows of ten bits as long as of eight", "s->wide ? 2 * (uint32_t)MFC_ROUND_UP(s->width, 16) : s->width;", "s->width;"),
+    ("the firmware not asked how many bits it sees", "if (s->wide && MFC_PROFILE_DEPTHS(", "if (0 && MFC_PROFILE_DEPTHS("),
     ("decoding order: the wrong option bit", "#define MFC_DEC_OPTION_DELAY    (1u << 3)", "#define MFC_DEC_OPTION_DELAY    (1u << 4)"),
 ]
 

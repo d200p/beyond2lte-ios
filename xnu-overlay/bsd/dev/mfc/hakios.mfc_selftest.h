@@ -13,6 +13,8 @@
  * size); `crc` is each frame's CRC-32 as ffmpeg decodes it: over the rows of luma, then the rows of interleaved chroma.
  * tools/mfc-selftest-stream.py makes such a stream and prints both tables. H.264's offsets are those the 16.5 driver
  * has always used: one byte after the start code's leading zero byte, which is left at the end of the unit before.
+ *
+ * S10 port, round 177: a third stream, HEVC of ten bits a sample (b2l_mfc_hevc10_test.h, not Scion's), of the same size and length.
  */
 #ifndef HAKIOS_MFC_SELFTEST_H
 #define HAKIOS_MFC_SELFTEST_H
@@ -35,6 +37,12 @@ static const uint8_t mfc_selftest_hevc[] = {
 static const uint32_t mfc_selftest_hevc_units[MFC_SELFTEST_FRAMES + 1] = { 0, 1895, 2375, 2992, 3461, 3997, sizeof(mfc_selftest_hevc) };
 static const uint32_t mfc_selftest_hevc_crc[MFC_SELFTEST_FRAMES] = { 0x9312274d, 0xa17b91bb, 0x4b061988, 0x9c853e8d, 0xd08feb97, 0x08348a73 };
 
+static const uint8_t mfc_selftest_hevc10[] = {
+#include "b2l_mfc_hevc10_test.h"
+};
+static const uint32_t mfc_selftest_hevc10_units[MFC_SELFTEST_FRAMES + 1] = { 0, 956, 1286, 1634, 2013, 2420, sizeof(mfc_selftest_hevc10) };
+static const uint32_t mfc_selftest_hevc10_crc[MFC_SELFTEST_FRAMES] = { 0xcfbf48c6, 0x693e867c, 0x7c97afec, 0x29c756b7, 0x2baf0915, 0x9674bf99 };
+
 struct mfc_selftest {
 	const char *name;
 	const uint8_t *stream;
@@ -42,14 +50,19 @@ struct mfc_selftest {
 	const uint32_t *crc;            /* MFC_SELFTEST_FRAMES */
 };
 
-/* codec: 0 H.264, 1 HEVC (hakios.mfc_stream.h's MFC_STREAM_H264, MFC_STREAM_HEVC) */
+#define MFC_SELFTESTS           3u
+#define MFC_SELFTEST_HEVC10     2u
+
+/* codec: 0 H.264, 1 HEVC (hakios.mfc_stream.h's MFC_STREAM_H264, MFC_STREAM_HEVC), 2 HEVC of ten bits a sample */
 static inline struct mfc_selftest
 mfc_selftest_of(uint32_t codec)
 {
 	const struct mfc_selftest h264 = { "H.264", mfc_selftest_h264, mfc_selftest_h264_units, mfc_selftest_h264_crc };
 	const struct mfc_selftest hevc = { "HEVC", mfc_selftest_hevc, mfc_selftest_hevc_units, mfc_selftest_hevc_crc };
 
-	return codec == 1 ? hevc : h264;
+	const struct mfc_selftest hevc10 = { "HEVC 10-bit", mfc_selftest_hevc10, mfc_selftest_hevc10_units, mfc_selftest_hevc10_crc };
+
+	return codec == MFC_SELFTEST_HEVC10 ? hevc10 : codec == 1 ? hevc : h264;
 }
 
 /*
@@ -63,9 +76,9 @@ mfc_selftest_header_bytes(uint32_t codec)
 
 	for (uint32_t i = 0; i + 4 < t.units[1]; i++) {
 		if (t.stream[i] == 0 && t.stream[i + 1] == 0 && t.stream[i + 2] == 1) {
-			const uint32_t type = codec == 1 ? (t.stream[i + 3] >> 1) & 0x3f : t.stream[i + 3] & 0x1f;
+			const uint32_t type = codec != 0 ? (t.stream[i + 3] >> 1) & 0x3f : t.stream[i + 3] & 0x1f;
 
-			if (codec == 1 ? type < 32 || type > 34 : type != 7 && type != 8) {
+			if (codec != 0 ? type < 32 || type > 34 : type != 7 && type != 8) {
 				return i > 0 && t.stream[i - 1] == 0 ? i - 1 : i;
 			}
 		}

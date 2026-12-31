@@ -236,6 +236,11 @@ model_command(uint32_t cmd)
 		*R(MFC_R_D_MIN_NUM_DPB) = M.hdr.dpb;
 		*R(MFC_R_D_MIN_NUM_MV) = M.hdr.mv_count;
 		*R(MFC_R_D_MIN_SCRATCH) = M.hdr.scratch;
+		if ((*R(MFC_R_PIXEL_FORMAT) == 16) != (M.hdr.ten != 0) && M.hdr.ten != 2) {
+			violation("SEQ_HEADER for pixels of kind %u, a stream of %u bits", *R(MFC_R_PIXEL_FORMAT), M.hdr.ten ? 10 : 8);
+		}
+		*R(MFC_R_D_DECODED_PROFILE) = M.hdr.ten == 1 ? 2 | 2 << 16 | 2 << 19 : 1;
+		stride *= M.hdr.ten ? 2 : 1;
 		*R(MFC_R_D_MIN_FIRST_PLANE) = stride * rows + M.hdr.extra0;
 		*R(MFC_R_D_MIN_SECOND_PLANE) = stride * rows / 2 + M.hdr.extra1;
 		*R(MFC_R_D_DECODED_NAL_SIZE) = bytes;
@@ -253,7 +258,8 @@ model_command(uint32_t cmd)
 		    /* the least sizes counted on the rows it is given, as the S10's firmware does (boot 140: error 57) */
 		    scratch_bytes < M.hdr.scratch || *R(MFC_R_D_FIRST_SIZE) < *R(MFC_R_D_FIRST_STRIDE) * rows16 + M.hdr.extra0 ||
 		    *R(MFC_R_D_SECOND_SIZE) < *R(MFC_R_D_SECOND_STRIDE) * rows16 / 2 + M.hdr.extra1 || *R(MFC_R_D_NUM_DPB) < M.hdr.dpb || *R(MFC_R_D_NUM_DPB) > 32 ||
-		    *R(MFC_R_D_FIRST_STRIDE) != ((M.hdr.width + rows_of - 1) & ~(rows_of - 1)) || *R(MFC_R_D_SECOND_STRIDE) != *R(MFC_R_D_FIRST_STRIDE) ||
+		    *R(MFC_R_D_FIRST_STRIDE) != (((M.hdr.ten ? 2 * ((M.hdr.width + 15) & ~15u) : M.hdr.width) + rows_of - 1) & ~(rows_of - 1)) ||
+		    *R(MFC_R_PIXEL_FORMAT) != (M.hdr.ten ? 16u : 0u) || (M.hdr.ten && (*R(0xF578) | *R(0xF57C) | *R(0xF580) | *R(0xF584)) != 0) || *R(MFC_R_D_SECOND_STRIDE) != *R(MFC_R_D_FIRST_STRIDE) ||
 		    mv < (start_codec == MFC_STREAM_HEVC ? ((M.hdr.width + 63) / 64) * ((M.hdr.height + 63) / 64) * 256 + 512 :
 		    ((M.hdr.width + 15) / 16) * ((M.hdr.height + 15) / 16) * 16)) {
 			violation("INIT_BUFFERS: %u frames, planes %u and %u, scratch %u, %u MV buffers of %u", *R(MFC_R_D_NUM_DPB), *R(MFC_R_D_FIRST_SIZE),

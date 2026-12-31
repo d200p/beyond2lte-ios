@@ -37,7 +37,7 @@
  *      shown from a frame that is not ours or that the block had let go of.
  *
  * S10 port, round 136 (Scion-Project/scion-kernel at b5d1759, tools/, MIT-0): run by tests/test_mfc_session.py, with rows of a
- * multiple of 16 bytes as there and of 64 as this phone needs them (`rows_of`).
+ * multiple of 16 bytes as there and of 64 as this phone needs them (`rows_of`). Round 177: test_ten_bits.
  */
 #include "mfc-session/test.h"
 
@@ -84,7 +84,7 @@ probe_of(const struct hdr *h)
 {
 	struct mfc_stream_info p = { .codec = start_codec, .width = h->width, .height = h->height, .shown_width = h->width - h->crop_l - h->crop_r,
 		                     .shown_height = h->height - h->crop_t - h->crop_b, .crop_left = h->crop_l, .crop_top = h->crop_t,
-		                     .depth_luma = 8, .depth_chroma = 8, .chroma = 1, .dpb = h->dpb };
+		                     .depth_luma = h->ten ? 10 : 8, .depth_chroma = h->ten ? 10 : 8, .chroma = 1, .dpb = h->dpb };
 
 	return p;
 }
@@ -589,6 +589,40 @@ test_rows(void)
 	CHECK(mfc_session_close(&s, &io) == 0, "close");
 }
 
+/* S10 port, round 177: ten bits a sample: two bytes each, in rows, planes and what the firmware asks for at the least */
+static void
+test_ten_bits(void)
+{
+	static const struct { uint32_t width, height, align, stride; } t[] = {
+		{ 176, 144, 64, 384 }, { 854, 480, 16, 1728 }, { 854, 480, 64, 1728 }, { 1920, 1088, 64, 3840 }, { 1080, 1920, 64, 2176 }, { 3840, 2160, 64, 7680 },
+	};
+	const uint32_t before = rows_of;
+	struct mfc_session s;
+
+	start_codec = MFC_STREAM_HEVC;
+	for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		struct hdr h = header_of(t[i].width, t[i].height, 4, 2, 3);
+		const uint32_t rows = (t[i].height + 15) & ~15u;
+
+		h.ten = 1;
+		h.extra0 = h.extra1 = 64;
+		rows_of = t[i].align;
+		model_reset();
+		for (uint32_t r = 0xF578; r <= 0xF584; r += 4) M.reg[r / 4] = 0x1234;      /* what somebody else left there */
+		CHECK(start(&s, &h, 256 << 10) == 0 && M.violations == 0 && s.wide, "ten bits, %ux%u in rows of %u: %s", t[i].width, t[i].height, t[i].align, M.why);
+		CHECK(s.stride == t[i].stride && s.plane0 >= s.stride * rows + 64 && s.plane1 >= s.stride * rows / 2 + 64, "ten bits: %u, %u, %u", s.stride, s.plane0, s.plane1);
+		CHECK(mfc_session_close(&s, &io) == 0, "close");
+	}
+	/* the reader sees ten bits, the firmware does not */
+	struct hdr h = header_of(640, 368, 4, 2, 3);
+	h.ten = 2;
+	model_reset();
+	CHECK(start(&s, &h, 256 << 10) == EINVAL && s.state == MFC_S_OPEN && strstr(said, "ten bits") != NULL, "a firmware that sees eight bits: %s", said);
+	CHECK(mfc_session_close(&s, &io) == 0, "close");
+	start_codec = MFC_STREAM_H264;
+	rows_of = before;
+}
+
 int
 main(void)
 {
@@ -606,6 +640,7 @@ main(void)
 	}
 	rows_of = 16;
 	test_rows();
+	test_ten_bits();
 	printf("mfc_session_test: %lu checks, %lu failed\n", checks, failed);
 	return failed != 0;
 }

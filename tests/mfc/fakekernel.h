@@ -111,6 +111,7 @@ int vn_rdwr(enum uio_rw rw, vnode_t vp, caddr_t base, int len, long long offset,
 #define F_FULLFSYNC 51
 int VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_t ctx);
 extern char version[];
+extern uint64_t max_mem;
 
 /* the hardware, put in the place of the drivers' own accesses by tests/test_mfc_driver.py */
 uint32_t host_rd(volatile uint8_t *block, uint32_t reg);

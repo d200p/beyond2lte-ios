@@ -28,7 +28,7 @@
 #include <sys/ioccom.h>
 
 #define HAKIOS_MFC_DEV          "/dev/hakios-mfc"
-#define HAKIOS_MFC_ABI          0x27000001u
+#define HAKIOS_MFC_ABI          0x27000002u     /* S10 port, round 177: `depth` and `recent`, and the pictures a second in `flags` */
 #define HAKIOS_MFC_FRAME_KEY    "HakiosMFCFrame"        /* IOSurface property (any value): a frame the block decodes into */
 #define HAKIOS_MFC_CODEC_H264   0u
 #define HAKIOS_MFC_CODEC_HEVC   1u      /* a kernel from before HEVC answers EINVAL: that stream is software's */
@@ -45,6 +45,8 @@ struct hakios_mfc27_open {
 	uint32_t plane0, plane1;/* out: the bytes the block may write to each plane */
 	uint32_t slots;         /* out: the frames the block may hold at once */
 	uint32_t stream_room;   /* out: the most bytes one access unit may be */
+	uint32_t depth;         /* out: bits a sample of the frames: 8 ('420v', '420f'), or 10 ('x420', 'xf20') */
+	uint32_t recent;        /* out: how many of the frames it has shown the client is to keep a little longer */
 };
 
 /* would this surface do as a frame of the open session? (0 with `why` filled; ENXIO: no session) */
@@ -54,7 +56,7 @@ struct hakios_mfc27_check {
 };
 #define HAKIOS_MFC_WHY_OK       0u
 #define HAKIOS_MFC_WHY_ABSENT   1u      /* no surface of that id */
-#define HAKIOS_MFC_WHY_KIND     2u      /* not made with HAKIOS_MFC_FRAME_KEY, or not two planes of 8-bit 4:2:0 */
+#define HAKIOS_MFC_WHY_KIND     2u      /* not made with HAKIOS_MFC_FRAME_KEY, or not two planes of 4:2:0 of the session's depth */
 #define HAKIOS_MFC_WHY_MEMORY   3u      /* its memory is not one piece below 4 GB */
 #define HAKIOS_MFC_WHY_SHAPE    4u      /* its rows are not the session's stride, or a plane is too small or not 256-byte aligned */
 
@@ -63,7 +65,7 @@ struct hakios_mfc27_decode {
 	uint32_t bytes;         /* in; 0 with HAKIOS_MFC_DRAIN */
 	uint32_t tag;           /* in: comes back with the frame */
 	uint32_t surface;       /* in: IOSurface id of the frame to decode into */
-	uint32_t flags;         /* in: HAKIOS_MFC_SYNC, HAKIOS_MFC_DRAIN */
+	uint32_t flags;         /* in: HAKIOS_MFC_SYNC, HAKIOS_MFC_DRAIN, HAKIOS_MFC_FPS() */
 	int32_t slot;           /* out: the slot the surface took; -1: it was not taken, and is the client's to use again */
 	int32_t shown_slot;     /* out: the slot of the frame to show; -1 with `shown`: a frame whose memory is gone, to drop */
 	uint32_t shown;         /* out: a frame is to be shown */
@@ -75,6 +77,8 @@ struct hakios_mfc27_decode {
 };
 #define HAKIOS_MFC_SYNC         1u      /* the access unit is a sync frame: H.264 an IDR picture; HEVC an IDR, BLA or CRA picture (hakios.mfc_nal.h) */
 #define HAKIOS_MFC_DRAIN        2u
+#define HAKIOS_MFC_FPS(n)       ((uint32_t)((n) > 255 ? 255 : (n)) << 8)        /* the film's pictures a second, by which the block's clock is chosen; 0: not known */
+#define HAKIOS_MFC_FPS_OF(f)    (((f) >> 8) & 255u)
 
 /*
  * HAKIOS_MFC27_OPEN's errors: EINVAL (the abi, the codec, a header the reader cannot read or over 4096 bytes), EBUSY (a

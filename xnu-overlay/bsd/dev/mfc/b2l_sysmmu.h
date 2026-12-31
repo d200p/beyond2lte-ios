@@ -16,7 +16,8 @@
  *
  * The block's address space here:
  *   B2L_MFC_WINDOW_AT   the driver's own memory (firmware, sessions), 32 MB;
- *   B2L_MFC_FRAME_AT    B2L_MFC_REGIONS places of 16 MB, each for one frame;
+ *   B2L_MFC_FRAME_AT    B2L_MFC_REGIONS places of 16 MB, each for one frame (round 177: a frame larger than that, a 4K picture
+ *                       of ten bits a sample, 25 MB, takes two that lie side by side);
  *   B2L_MFC_ENC_AT      B2L_MFC_ENC_PLACES places of 64 MB, each for what an
  *                       encoding session has besides its pictures (round 151).
  * Every second-level table those need is made at the start and named once, so

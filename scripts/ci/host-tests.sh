@@ -213,6 +213,7 @@ python3 tests/test_gic_spi.py
 python3 tests/test_mali_irq.py
 python3 tests/test_mali_core.py
 python3 tests/test_mfc_slot.py
+python3 tests/test_mfc_rate.py
 python3 tests/test_linear_fill.py
 python3 tests/test_scratch_stores.py
 python3 tests/test_mg_refresh.py

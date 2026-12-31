@@ -32,7 +32,7 @@ uint32_t rnd(uint32_t n);
 #define AU_MAGIC        0x3155414du     /* "MAU1" */
 
 struct hdr {
-	uint32_t magic, width, height, crop_l, crop_r, crop_t, crop_b, dpb, reorder, refs, extra0, extra1, scratch, mv_count, refuse;
+	uint32_t magic, width, height, crop_l, crop_r, crop_t, crop_b, dpb, reorder, refs, extra0, extra1, scratch, mv_count, refuse, ten;      /* ten: bits a sample (round 177) */
 };
 
 enum { AU_IDR, AU_REF, AU_NONREF };

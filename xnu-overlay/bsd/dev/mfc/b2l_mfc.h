@@ -51,6 +51,16 @@ bool b2l_mfc_faults(const char *when);
 /* nothing the block asks for reaches memory from here on */
 void b2l_mfc_shut(void);
 
+/*
+ * round 177: the block's clock (mfc/b2l_mfc_rate.h says how much for what). Each of its users says what it needs, 0 when it is done,
+ * and the most of them is asked for; under the block's lock, between two of its commands.
+ */
+#define B2L_MFC_WORKERS         3u      /* the decoder's session, and the encoder's two */
+void b2l_mfc_wants(uint32_t who, uint32_t khz);
+void b2l_mfc_worked(void);              /* a picture is about to be worked on */
+void b2l_mfc_paused(void);              /* looked at now and then: two seconds without one, and the clock is the least */
+bool b2l_mfc_heavy(void);               /* B2LMali.cpp: a film of the large kind is being decoded just now */
+
 /* ---- b2l_mfc_dec.c, for the encoder (b2l_mfc_enc.c): one block, one lock, one count of who uses it ---- */
 
 struct mfc_io;

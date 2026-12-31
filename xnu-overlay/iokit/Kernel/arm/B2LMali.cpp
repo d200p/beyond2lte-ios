@@ -381,6 +381,7 @@ static const uint32_t b2lGpuHeat[] = { 0, 650000, 572000, 433000, 325000 };
  */
 #define B2L_MIF_STILL_KHZ      676000
 extern "C" bool b2l_camera_streams(void);      /* bsd/dev/b2l_camera.c */
+extern "C" bool b2l_mfc_heavy(void);           /* bsd/dev/b2l_mfc.c */
 #define B2L_MIF_STILL_AFTER_MS 200             /* (400 until round 171) */
 #define B2L_MIF_TEST_BYTES     (8u << 20)
 #define B2L_CPU_ALL_HOT_C      88              /* any sensor: every cluster goes to its boot rate */
@@ -1944,9 +1945,10 @@ B2LMali::clusterBoost()
 			wasStandby = standby;
 		}
 		/* Before the clusters: whoever draws or works waits for the memory too. displayMemory follows the panel. */
-		sleepMemory(drawing.on || standbyLoad.boosted);
+		const bool film = b2l_mfc_heavy();              /* round 177: 4K and 60 a second read and write 3 GB of it a second */
+		sleepMemory(drawing.on || standbyLoad.boosted || film);
 		const bool still = enabled && !dark && !touched && !load.boosted && !one[0].boosted && !one[1].boosted && !one[2].boosted &&
-		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS && !b2l_camera_streams();     /* (its DMA writes 730 MB/s that cannot wait) */
+		    b2l_fb_still_ms() >= B2L_MIF_STILL_AFTER_MS && !film && !b2l_camera_streams();    /* (its DMA writes 730 MB/s that cannot wait) */
 		stillMemory(still);
 		displayLook(still);
 		/* Round 177: where a slower memory would be felt by somebody else than the GPU, it is at its highest. */
@@ -4977,6 +4979,17 @@ b2l_rate_video(bool on)
 	__atomic_store_n(&gB2LVideoOn, on, __ATOMIC_RELAXED);   /* round 177: the memory stays fast */
 	PE_parse_boot_argn("b2l_mfc_khz", &khz, sizeof(khz));
 	return khz != 0 && gB2LMaliPresent != NULL && gB2LMaliPresent->blockRate(B2L_DVFS_MFC, on ? khz : B2L_VIDEO_REST_KHZ);
+}
+
+/* Round 177: another rate while the block is on, for a film of 4K (bsd/dev/mfc/b2l_mfc_rate.h). b2l_mfc_khz given: its rate stays. */
+extern "C" bool b2l_rate_video_at(uint32_t khz);
+extern "C" bool
+b2l_rate_video_at(uint32_t khz)
+{
+	uint32_t held = 0;
+
+	return !PE_parse_boot_argn("b2l_mfc_khz", &held, sizeof(held)) && gB2LMaliPresent != NULL &&
+	    gB2LMaliPresent->blockRate(B2L_DVFS_MFC, khz);
 }
 
 /*

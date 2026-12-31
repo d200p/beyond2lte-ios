@@ -22,8 +22,9 @@
  *
  * Round 151: the same block encodes (b2l_mfc_enc.c, over the decoder's lock and this file's tables).
  *
- * Its rate comes from the firmware, with the voltage for it (round 174, b2l_rate_video() of B2LMali.cpp). Not here: the
- * multimedia cache in front of the block (off: everything passes it), the interrupt (answers are polled).
+ * Its rate comes from the firmware, with the voltage for it (round 174, b2l_rate_video() of B2LMali.cpp), and round 177 raises it
+ * for a film of 4K (b2l_mfc_wants). Not here: the multimedia cache in front of the block (off: everything passes it), the
+ * interrupt (answers are polled).
  * b2l_mfc=0 leaves all of it out, b2l_mfc=2 leaves HEVC out. Log lines start with "B2L MFC:".
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
@@ -35,12 +36,14 @@
 #include <sys/systm.h>
 #include <arm64/b2l_diag.h>
 #include "mfc/b2l_mfc.h"
+#include "mfc/b2l_mfc_rate.h"
 #include "mfc/b2l_mfc_slot.h"
 #include "mfc/b2l_sysmmu.h"
 #include "mfc/hakios.mfc_fw.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern bool b2l_rate_video(bool on);            /* iokit/Kernel/arm/B2LMali.cpp */
+extern bool b2l_rate_video_at(uint32_t khz);
 extern void delay(int usec);
 extern void IOSleep(unsigned milliseconds);
 extern void b2l_sha256(const void *, size_t, uint8_t[32]);
@@ -235,7 +238,7 @@ give(uint32_t at, void *descriptor, uint32_t bytes)
 int
 b2l_mfc_give(uint32_t region, void *descriptor, uint32_t bytes)
 {
-	if (region >= B2L_MFC_REGIONS || bytes == 0 || bytes > B2L_MFC_FRAME_BYTES || tables == NULL) {
+	if (region >= B2L_MFC_REGIONS || bytes == 0 || bytes > (B2L_MFC_REGIONS - region) * B2L_MFC_FRAME_BYTES || tables == NULL) {
 		return EINVAL;
 	}
 	return give(b2l_mfc_region_at(region), descriptor, bytes);
@@ -253,7 +256,7 @@ take(uint32_t at, uint32_t bytes)
 void
 b2l_mfc_take(uint32_t region, uint32_t bytes)
 {
-	if (region >= B2L_MFC_REGIONS || bytes > B2L_MFC_FRAME_BYTES || tables == NULL) {
+	if (region >= B2L_MFC_REGIONS || bytes > (B2L_MFC_REGIONS - region) * B2L_MFC_FRAME_BYTES || tables == NULL) {
 		return;
 	}
 	take(b2l_mfc_region_at(region), bytes);
@@ -380,6 +383,75 @@ b2l_mfc_room(void)
 	return true;
 }
 
+/* ---- round 177: the clock, by what there is to do ---- */
+
+static uint32_t wanted[B2L_MFC_WORKERS], rate_now;      /* kHz; under the lock of whoever has the block (b2l_mfc_lock) */
+static uint64_t worked_at;                              /* the last picture; read without the lock */
+static uint32_t rate_changes;
+
+static void
+rate_follow(void)
+{
+	uint32_t khz = B2L_MFC_KHZ_LEAST;
+
+	for (uint32_t i = 0; i < B2L_MFC_WORKERS; i++) {
+		khz = wanted[i] > khz ? wanted[i] : khz;
+	}
+	if (!reachable || khz == rate_now) {
+		return;
+	}
+	/* between two of the block's commands, as every caller is; unanswered, or a rate of the owner's (b2l_mfc_khz): not asked again for this one */
+	const bool done = b2l_rate_video_at(khz);
+
+	if (rate_changes++ < 12) {
+		say("the block's clock: %u MHz%s\n", khz / 1000, done ? "" : " asked for, and NOT given (b2l_mfc_khz holds it, or nobody answered)");
+	}
+	__atomic_store_n(&rate_now, khz, __ATOMIC_RELAXED);
+}
+
+void
+b2l_mfc_wants(uint32_t who, uint32_t khz)
+{
+	if (who < B2L_MFC_WORKERS && wanted[who] != khz) {
+		wanted[who] = khz;
+		rate_follow();
+	}
+}
+
+void
+b2l_mfc_worked(void)
+{
+	__atomic_store_n(&worked_at, mach_absolute_time(), __ATOMIC_RELAXED);
+	if (rate_now == 0) {
+		rate_follow();                  /* back after a pause (b2l_mfc_paused) */
+	}
+}
+
+/* a film that stands still keeps its session, and need not keep the voltage of its clock: looked at now and then */
+void
+b2l_mfc_paused(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - __atomic_load_n(&worked_at, __ATOMIC_RELAXED), &ns);
+	if (reachable && rate_now > B2L_MFC_KHZ_LEAST && ns > 2000000000ull && b2l_rate_video_at(B2L_MFC_KHZ_LEAST)) {
+		__atomic_store_n(&rate_now, 0, __ATOMIC_RELAXED);
+	}
+}
+
+/* is a film of the large kind being decoded? Then the memory is not to rest, whatever the screen does. Any thread, no lock. */
+bool
+b2l_mfc_heavy(void)
+{
+	uint64_t ns;
+
+	if (__atomic_load_n(&rate_now, __ATOMIC_RELAXED) < B2L_MFC_KHZ_FAST) {
+		return false;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - __atomic_load_n(&worked_at, __ATOMIC_RELAXED), &ns);
+	return ns < 500000000ull;
+}
+
 /* ---- the block on ---- */
 
 void
@@ -433,6 +505,7 @@ domain_open(void)
 		return false;
 	}
 	(void)b2l_rate_video(true);             /* (unanswered: the boot chain's 134 MHz, which will do) */
+	__atomic_store_n(&rate_now, B2L_MFC_KHZ_LEAST, __ATOMIC_RELAXED);
 	wr(cmu_top, TOP_GATE_MFC, rd(cmu_top, TOP_GATE_MFC) | TOP_GATE_MANUAL | TOP_GATE_ON);
 	wr(cmu_top, TOP_GATE_WFD, rd(cmu_top, TOP_GATE_WFD) | TOP_GATE_MANUAL | TOP_GATE_ON);
 	if (cmu_mfc == NULL) {
@@ -537,6 +610,7 @@ b2l_mfc_stop(void)
 			wr(cmu_top, TOP_GATE_MFC, top_found[0]);
 			wr(cmu_top, TOP_GATE_WFD, top_found[1]);
 			(void)b2l_rate_video(false);
+			__atomic_store_n(&rate_now, 0, __ATOMIC_RELAXED);
 			tables_end();
 			return true;
 		}

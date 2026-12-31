@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * S10 port, round 136: bsd/dev/b2l_mfc.c and b2l_mfc_dec.c, whole, against a made-up phone (tests/test_mfc_driver.py);
- * round 151: and b2l_mfc_enc.c (tests/mfc/encoder_test.h).
+ * round 151: and b2l_mfc_enc.c (tests/mfc/encoder_test.h); round 177: ten bits a sample and 4K (tests/mfc/large_scenes.h).
  *
  * The phone: the power domain, the secure monitor, the clocks, the two SysMMUs and the block's processor, each strict about
  * the order of things: a register of the domain touched before the monitor's call, or an address no table has, fails the test.
@@ -47,7 +47,8 @@ b2l_diag_record(const char *fmt, ...)
 }
 #define SAID(text) (strstr(talk, text) != NULL)
 
-static int arg_mfc, arg_enc;                    /* -1: not given */
+static int arg_mfc, arg_enc, arg_ten, arg_4k, arg_recent;       /* -1: not given */
+uint64_t max_mem = 7ull << 30;
 int
 PE_parse_boot_argn(const char *name, void *value, int size)
 {
@@ -56,6 +57,11 @@ PE_parse_boot_argn(const char *name, void *value, int size)
 		if (arg_enc < 0) return 0;
 		*(int *)value = arg_enc;
 		return 1;
+	}
+	const struct { const char *name; int set; } more[] = { { "b2l_mfc_10bit", arg_ten }, { "b2l_mfc_4k", arg_4k }, { "b2l_mfc_recent", arg_recent } };
+	for (int i = 0; i < 3; i++) if (!strcmp(name, more[i].name)) {
+		if (more[i].set >= 0) *(int *)value = more[i].set;
+		return more[i].set >= 0;
 	}
 	CHECK(!strcmp(name, "b2l_mfc"));
 	if (arg_mfc < 0) return 0;
@@ -220,7 +226,8 @@ static uint32_t tlb[4096], *tlb2[4096];         /* what the SysMMUs know: the ta
 static int mmu_refuses = -1;                    /* this SysMMU does not switch on */
 /* the firmware's ways */
 static struct {
-	bool silent, no_init, rows16, wrong, hang, wild;        /* what goes wrong */
+	bool silent, no_init, rows16, wrong, hang, wild, wrong10, blind10;      /* what goes wrong */
+	bool big;                       /* the stream is large_scenes.h's */
 	bool runs, instance, header, buffers, delay_none, done;
 	uint32_t codec, shown_waiting, ref;     /* slots + 1 */
 	struct { bool live; uint32_t y, uv, tag; } slot[32];
@@ -231,8 +238,11 @@ static uint8_t firmware_file[200000];
 
 /* round 174: the block's rate and its voltage, up before its gates open and down once it has no power */
 static bool fed;
+static uint32_t rate_khz, rates_asked;          /* round 177: another one while it is on */
+bool b2l_rate_video_at(uint32_t khz);
+bool b2l_rate_video_at(uint32_t khz) { CHECK(fed && (R(PMU, 0x2604) & 1) && khz != rate_khz); rate_khz = khz; rates_asked++; return true; }
 bool b2l_rate_video(bool on);
-bool b2l_rate_video(bool on) { CHECK(on ? (R(TOP, 0x20A8) >> 20 & 3) != 3 || fed : !(R(PMU, 0x2604) & 1)); fed = on; return true; }
+bool b2l_rate_video(bool on) { CHECK(on ? (R(TOP, 0x20A8) >> 20 & 3) != 3 || fed : !(R(PMU, 0x2604) & 1)); fed = on; rate_khz = on ? 267000 : 134000; return true; }
 vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t bytes);
 vm_offset_t
 ml_io_map(vm_offset_t pa, vm_size_t bytes)
@@ -318,6 +328,9 @@ starts(void)
 	if (!F.silent) answer(12, 0);
 }
 /* the unit of the test stream that the stream buffer holds, or -1; every byte after it that the firmware reads ahead is 0 */
+static int large_unit(const uint8_t *got, uint32_t bytes);      /* tests/mfc/large_scenes.h */
+static void large_sizes(void);
+static void large_picture(uint32_t y, uint32_t uv, int unit);
 static int
 unit_at(uint32_t at, uint32_t bytes)
 {
@@ -327,6 +340,7 @@ unit_at(uint32_t at, uint32_t bytes)
 	int unit = -1;
 	block_reads(at, got, bytes + MFC_STREAM_PAD);
 	for (uint32_t i = 0; i < MFC_STREAM_PAD; i++) CHECK(got[bytes + i] == 0);
+	if (F.big && (unit = large_unit(got, bytes)) >= 0) { free(got); return unit; }
 	if (bytes == header && !memcmp(got, t.stream, bytes)) unit = 100;
 	for (int i = 0; i < 6; i++) {
 		const uint32_t from = i == 0 ? header : t.units[i];
@@ -371,6 +385,8 @@ command(uint32_t c)
 		return;
 	}
 	case MFC_H2R_SEQ_HEADER:
+		if (R(MFC, MFC_R_PIXEL_FORMAT) == 16) { CHECK(F.codec == 1); F.codec = 2; }      /* P010, asked for before the header */
+		else CHECK(R(MFC, MFC_R_PIXEL_FORMAT) == 0);
 		CHECK(F.instance && unit_at(R(MFC, MFC_R_D_CPB_ADDR), R(MFC, MFC_R_D_STREAM_SIZE)) == 100);
 		F.delay_none = (R(MFC, MFC_R_D_DEC_OPTIONS) & (1u << 3)) != 0;
 		R(MFC, MFC_R_D_DISPLAY_WIDTH) = 176; R(MFC, MFC_R_D_DISPLAY_HEIGHT) = 144;
@@ -378,11 +394,19 @@ command(uint32_t c)
 		R(MFC, MFC_R_D_MIN_NUM_DPB) = 2; R(MFC, MFC_R_D_MIN_NUM_MV) = 3; R(MFC, MFC_R_D_MIN_SCRATCH) = 100000;
 		R(MFC, MFC_R_D_MIN_FIRST_PLANE) = 176 * 144; R(MFC, MFC_R_D_MIN_SECOND_PLANE) = 176 * 72;
 		R(MFC, MFC_R_D_DECODED_NAL_SIZE) = R(MFC, MFC_R_D_STREAM_SIZE);
+		R(MFC, 0xF660) = F.codec == 2 && !F.blind10 ? 2 | 2 << 16 | 2 << 19 : 1;
+		if (F.codec == 2) {     /* that stream's coded picture is 192 x 160, and shown without its last 16 columns and rows */
+			R(MFC, MFC_R_D_DISPLAY_WIDTH) = 192; R(MFC, MFC_R_D_DISPLAY_HEIGHT) = 160; R(MFC, MFC_R_D_DISPLAY_CROP1) = R(MFC, MFC_R_D_DISPLAY_CROP2) = 16u << 16;
+			R(MFC, MFC_R_D_MIN_FIRST_PLANE) = 2 * 192 * 160; R(MFC, MFC_R_D_MIN_SECOND_PLANE) = 2 * 192 * 80;
+		}
+		if (F.big) large_sizes();
 		F.header = true;
 		answer(MFC_R2H_SEQ_DONE, 0);
 		return;
 	case MFC_H2R_INIT_BUFFERS:
 		CHECK(F.header && !F.buffers && R(MFC, MFC_R_D_FIRST_STRIDE) == R(MFC, MFC_R_D_SECOND_STRIDE));
+		CHECK(R(MFC, MFC_R_PIXEL_FORMAT) == (F.codec == 2 ? 16 : 0) && (F.codec != 2 || (R(MFC, 0xF578) | R(MFC, 0xF57C) | R(MFC, 0xF580) | R(MFC, 0xF584)) == 0));
+		CHECK(R(MFC, MFC_R_D_FIRST_STRIDE) >= (uint32_t)(F.codec == 2 ? 2 : 1) * R(MFC, MFC_R_D_DISPLAY_WIDTH));
 		block_fills(R(MFC, MFC_R_D_SCRATCH_ADDR), 0xa5, R(MFC, MFC_R_D_SCRATCH_SIZE));
 		for (uint32_t i = 0; i < R(MFC, MFC_R_D_NUM_MV); i++) block_fills(R(MFC, MFC_R_D_MV0 + 4 * i), 0xb6, R(MFC, MFC_R_D_MV_SIZE));
 		F.buffers = true;
@@ -390,7 +414,7 @@ command(uint32_t c)
 		return;
 	case MFC_H2R_NAL_START:
 	case MFC_H2R_LAST_FRAME: {
-		const uint32_t dyn = R(MFC, MFC_R_D_DYNAMIC_LOWER), stride = F.rows16 ? 176 : R(MFC, MFC_R_D_FIRST_STRIDE);
+		const uint32_t row = F.codec == 2 ? 352 : 176, dyn = R(MFC, MFC_R_D_DYNAMIC_LOWER), stride = F.rows16 ? row : R(MFC, MFC_R_D_FIRST_STRIDE);
 		uint32_t s = 0, error = 0;
 		CHECK(F.buffers && !F.done && dyn != 0 && (dyn & (dyn - 1)) == 0);
 		while (!(dyn & (1u << s))) s++;
@@ -403,12 +427,13 @@ command(uint32_t c)
 		}
 		const int unit = unit_at(R(MFC, MFC_R_D_CPB_ADDR), R(MFC, MFC_R_D_STREAM_SIZE));
 		if (F.hang) return;
-		if (unit < 0 || unit > 5) { answer(MFC_R2H_ERR, 103); return; }
+		if (unit < 0 || unit > (F.big ? 99 : 5)) { answer(MFC_R2H_ERR, 103); return; }
 		CHECK(s + 1 != F.ref && s + 1 != F.shown_waiting);
 		F.slot[s].y = R(MFC, MFC_R_D_FIRST_DPB0 + 4 * s); F.slot[s].uv = R(MFC, MFC_R_D_SECOND_DPB0 + 4 * s); F.slot[s].tag = R(MFC, MFC_R_D_PICTURE_TAG);
 		if (F.ref) for (uint32_t i = 0; i < 144; i += 16) CHECK(walk(F.slot[F.ref - 1].y + i * stride, false) != NULL);     /* the reference is still there */
-		for (uint32_t i = 0; i < 144; i++) block_fills(F.slot[s].y + i * stride, (uint8_t)(0x40 | unit << 1 | (i & 1)), 176);
-		for (uint32_t i = 0; i < 72; i++) block_fills(F.slot[s].uv + i * stride, (uint8_t)((F.wrong ? 0x41 : 0x40) | unit << 1 | (i & 1)), 176);
+		if (F.big) large_picture(F.slot[s].y, F.slot[s].uv, unit);
+		for (uint32_t i = 0; !F.big && i < 144; i++) block_fills(F.slot[s].y + i * stride, (uint8_t)(0x40 | unit << 1 | (i & 1)), row);
+		for (uint32_t i = 0; !F.big && i < 72; i++) block_fills(F.slot[s].uv + i * stride, (uint8_t)((F.wrong || (F.wrong10 && F.codec == 2) ? 0x41 : 0x40) | unit << 1 | (i & 1)), row);
 		if (F.wild) block_fills(0x90000000u, 1, 16);
 		F.pictures++;
 		R(MFC, MFC_R_D_DECODED_FIRST) = F.slot[s].y; R(MFC, MFC_R_D_DECODED_STATUS) = 1;
@@ -477,7 +502,7 @@ k_crc32(uint32_t crc, const void *p, size_t bytes)
 	const uint32_t n = b[0] >> 1 & 7;
 	if (crc == 0) parity = 0;
 	for (size_t i = 1; i < bytes; i++) if (b[i] != b[0]) return 0xbad;
-	if (crc == 0xbad || (b[0] & 0xf1) != (0x40 | parity) || n > 5 || (crc != 0 && crc != t.crc[n]) || bytes != 176) return 0xbad;
+	if (crc == 0xbad || (b[0] & 0xf1) != (0x40 | parity) || n > 5 || (crc != 0 && crc != t.crc[n]) || bytes != (F.codec == 2 ? 352 : 176)) return 0xbad;
 	parity ^= 1;
 	return t.crc[n];
 }
@@ -541,6 +566,7 @@ phone(const char *name)                 /* a new boot of a new phone; the file o
 	domain_fresh(true);     /* the clocks not asked for */
 	R(TOP, 0x20A8) = R(TOP, 0x20AC) = 0x200000;
 	device = encoder = NULL; node_made = nodes_made = 0; talked = 0; talk[0] = 0; order[0] = 0; arg_mfc = arg_enc = -1; file_refuses = 0; allocations = 0;
+	arg_ten = arg_4k = arg_recent = -1; rate_khz = rates_asked = 0;
 	snprintf(caller, sizeof(caller), "videocodecd");
 	fill_slot();
 }
@@ -835,6 +861,7 @@ test_tables(void)
 }
 
 #include "encoder_scenes.h"
+#include "large_scenes.h"
 
 int
 main(void)
@@ -847,6 +874,8 @@ main(void)
 	test_mark();
 	test_encoder();
 	test_encoder_wrong();
+	test_ten_bits();
+	test_large();
 	printf("the video block's driver against a made-up phone: all right\n");
 	return 0;
 }

@@ -15,6 +15,9 @@
  * arithmetic, and a parameter set that ends early or carries a value outside the standard's range is an error (EINVAL),
  * never a guess. The syntax is the standards' (ITU-T H.264 7.3.2.1.1, H.265 7.3.2.2 and 7.3.3), read from the
  * specifications; no decoder's code was used.
+ *
+ * S10 port, round 177: HEVC of 10 bits a sample (Main 10) and pictures of 4K, when the driver allows them
+ * (mfc_stream_verdict_with): a 10-bit frame has two bytes a sample, the ten bits the word's high ones (P010, CoreVideo's 'x420').
  */
 #ifndef HAKIOS_MFC_STREAM_H
 #define HAKIOS_MFC_STREAM_H
@@ -578,6 +581,23 @@ mfc_frame_planes(uint32_t codec, uint32_t width, uint32_t height, uint64_t *stri
 	*plane1 = MFC_ROUND_UP(s * (rows / 2 + 16), 256);
 }
 
+/* S10 port, round 177: ten bits a sample, which are two bytes of the frame */
+static inline bool
+mfc_stream_wide(const struct mfc_stream_info *s)
+{
+	return s->depth_luma > 8 || s->depth_chroma > 8;
+}
+
+/* a frame of the stream's own depth, both planes */
+static inline uint64_t
+mfc_stream_frame_bytes(const struct mfc_stream_info *s)
+{
+	uint64_t stride, plane0, plane1;
+
+	mfc_frame_planes(s->codec, s->width, s->height, &stride, &plane0, &plane1);
+	return (plane0 + plane1) << (mfc_stream_wide(s) ? 1 : 0);
+}
+
 /* one motion-vector buffer (one for each frame held), as the Samsung BSP sizes them for the v10 block */
 static inline uint64_t
 mfc_mv_bytes(uint32_t codec, uint32_t width, uint32_t height)
@@ -630,18 +650,28 @@ mfc_session_bytes(const struct mfc_stream_info *s, uint64_t cpb, uint64_t scratc
 #define MFC_STREAM_PAD          1024u           /* bytes of the stream buffer past the stream the firmware may read */
 #define MFC_STREAM_BUFFER_MIN   (256u << 10)
 #define MFC_CLIENT_SPARE        8u              /* frames a client holds beyond the session's: six just emitted, two in hand */
+#define MFC_CLIENT_SPARE_LARGE  6u              /* and of the 4K kind: four, which last as long (the block makes at most 60 a second) */
+#define MFC_CLIENT_IN_HAND      2u              /* the two of these */
+#define MFC_CLIENT_RECENT_MOST  20u
+#define MFC_CLIENT_RECENT_BYTES (64ull << 20)
 #define MFC_FRAMES_RAM_MAX      (128ull << 20)  /* the most of XNU's memory one session's frames may take */
+#define MFC_STREAM_LARGE        (4u << 20)      /* luma samples: above this a picture is of the "4K" kind */
 
 /*
  * The stream buffer sized to need: one access unit at a time is in it, and a coded picture is at most its raw size over
  * MinCR, which is 2 or more at every level (H.264 A.3.1 and table A-1, H.265 A.4.2), so a buffer of the raw 4:2:0
  * picture is twice the most a conforming stream sends, with MFC_STREAM_PAD for the firmware's reads past the end. An
  * access unit that does not fit is refused when it comes (EFBIG: that frame is an error, never half a picture).
+ *
+ * S10 port, round 177: for a picture of the 4K kind, half of that, which is still the most a conforming stream sends (levels 5
+ * and up: MinCR 2 for H.264, 4 and more for HEVC, whose ten bits are a quarter more): the block's 32 MB have to hold the
+ * motion vectors as well, 2 MB a frame in H.264.
  */
 static inline uint64_t
 mfc_stream_buffer_bytes(const struct mfc_stream_info *s)
 {
-	uint64_t bytes = MFC_ROUND_UP(s->width, 16) * MFC_ROUND_UP(s->height, 16) * 3 / 2 + MFC_STREAM_PAD;
+	uint64_t raw = MFC_ROUND_UP(s->width, 16) * MFC_ROUND_UP(s->height, 16) * 3 / 2;
+	uint64_t bytes = (raw > MFC_STREAM_LARGE * 3ull / 2 ? raw / 2 : raw) + MFC_STREAM_PAD;
 
 	return MFC_ROUND_UP(bytes < MFC_STREAM_BUFFER_MIN ? MFC_STREAM_BUFFER_MIN : bytes, 4096);
 }
@@ -658,10 +688,46 @@ mfc_session_window_bytes(const struct mfc_stream_info *s, uint64_t cpb, uint64_t
 static inline uint64_t
 mfc_session_frame_ram(const struct mfc_stream_info *s)
 {
-	uint64_t stride, plane0, plane1;
+	const bool large = (uint64_t)s->width * s->height > MFC_STREAM_LARGE;
 
-	mfc_frame_planes(s->codec, s->width, s->height, &stride, &plane0, &plane1);
-	return (mfc_session_frames(s) + MFC_CLIENT_SPARE) * MFC_ROUND_UP(plane0 + plane1, 16384);
+	return (mfc_session_frames(s) + (large ? MFC_CLIENT_SPARE_LARGE : MFC_CLIENT_SPARE)) * MFC_ROUND_UP(mfc_stream_frame_bytes(s), 16384);
+}
+
+/*
+ * S10 port, round 177: how many of the frames just emitted the client's library keeps for the player that has yet to take them:
+ * a player that comes late finds the pool's next picture in the frame it was to show, and six were too few for one that
+ * takes them by the dozen (Scion's finding, scion-kernel PR 1128: 64 MB of them, 20 at most, 6 at least). Of what frames_ram leaves
+ * once mfc_session_frame_ram() is taken from it: a stream that was taken is never refused for these.
+ */
+static inline uint32_t
+mfc_session_recent(const struct mfc_stream_info *s, uint64_t frames_ram)
+{
+	const uint64_t each = MFC_ROUND_UP(mfc_stream_frame_bytes(s), 16384), least = mfc_session_frame_ram(s);
+	const uint32_t few = (uint32_t)(least / each) - mfc_session_frames(s) - MFC_CLIENT_IN_HAND;
+	uint64_t many = MFC_CLIENT_RECENT_BYTES / each;
+
+	if (frames_ram < least || many > few + (frames_ram - least) / each) {
+		many = frames_ram < least ? few : few + (frames_ram - least) / each;
+	}
+	return many < few ? few : many > MFC_CLIENT_RECENT_MOST ? MFC_CLIENT_RECENT_MOST : (uint32_t)many;
+}
+
+/*
+ * S10 port, round 177: what the driver allows beyond that. `frames_ram` in the place of MFC_FRAMES_RAM_MAX; `places`: the
+ * places of `place_bytes` the driver has for the frames the block holds, one frame in as many as it needs; `wide`: HEVC
+ * of ten bits a sample.
+ */
+struct mfc_limits {
+	uint64_t frames_ram;
+	uint32_t places, place_bytes;
+	bool wide;
+};
+
+/* the places a frame of this stream takes: the client's surface has longer rows and a few more of them: 1 MB is enough for that */
+static inline uint32_t
+mfc_stream_places(const struct mfc_stream_info *s, uint32_t place_bytes)
+{
+	return (uint32_t)((mfc_stream_frame_bytes(s) + (1u << 20) + place_bytes - 1) / place_bytes);
 }
 
 /*
@@ -672,9 +738,10 @@ mfc_session_frame_ram(const struct mfc_stream_info *s)
  * more of XNU's memory than MFC_FRAMES_RAM_MAX.
  */
 static inline enum mfc_verdict
-mfc_stream_verdict_zc(const struct mfc_stream_info *s, uint64_t room, uint64_t scratch)
+mfc_stream_verdict_with(const struct mfc_stream_info *s, uint64_t room, uint64_t scratch, const struct mfc_limits *most)
 {
-	if (s->depth_luma != 8 || s->depth_chroma != 8) {
+	if ((s->depth_luma != 8 || s->depth_chroma != 8) &&
+	    !(most->wide && s->codec == MFC_STREAM_HEVC && s->depth_luma == 10 && s->depth_chroma == 10)) {
 		return MFC_LEAVE_DEPTH;
 	}
 	if (s->chroma != 1) {
@@ -692,10 +759,20 @@ mfc_stream_verdict_zc(const struct mfc_stream_info *s, uint64_t room, uint64_t s
 	if (mfc_session_window_bytes(s, mfc_stream_buffer_bytes(s), scratch) > room) {
 		return MFC_LEAVE_MEMORY;
 	}
-	if (mfc_session_frame_ram(s) > MFC_FRAMES_RAM_MAX) {
+	if (mfc_session_frame_ram(s) > most->frames_ram ||
+	    (most->places != 0 && mfc_session_frames(s) * mfc_stream_places(s, most->place_bytes) > most->places)) {
 		return MFC_LEAVE_FRAMES;
 	}
 	return MFC_TAKE;
+}
+
+/* the same with what was allowed until round 177: 8 bits, MFC_FRAMES_RAM_MAX */
+static inline enum mfc_verdict
+mfc_stream_verdict_zc(const struct mfc_stream_info *s, uint64_t room, uint64_t scratch)
+{
+	const struct mfc_limits most = { .frames_ram = MFC_FRAMES_RAM_MAX };
+
+	return mfc_stream_verdict_with(s, room, scratch, &most);
 }
 
 /* take the stream or leave it, given the bytes of the block's memory a session may have */

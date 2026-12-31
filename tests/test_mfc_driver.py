@@ -42,6 +42,7 @@ block = monitor_replaced(swap(block, [
 void test_reset_block(void);
 void test_reset_block(void)
 {
+	memset(wanted, 0, sizeof(wanted)); rate_now = rate_changes = 0; worked_at = 0;
 	regs = pmu = cmu_top = cmu_mfc = sysreg = mmu[0] = mmu[1] = NULL; gates_known = translating = kept_known = top_known = reachable = false; starts = 0;
 	window = NULL; tables = NULL; window_memory = tables_memory = NULL; memset(&block, 0, sizeof(block));
 }
@@ -53,8 +54,8 @@ decoder = swap(decoder, [
 void test_reset_decoder(void);
 void test_reset_decoder(void)
 {
-	memset(&B, 0, sizeof(B)); memset(&S, 0, sizeof(S)); block_state = BLOCK_OFF; codec_state[0] = codec_state[1] = CODEC_UNTESTED;
-	codec_rows[0] = codec_rows[1] = 0; dead = opened = hevc_off = false; memset(slot_frame, 0, sizeof(slot_frame)); slot_has = 0; regions = 0;
+	memset(&B, 0, sizeof(B)); memset(&S, 0, sizeof(S)); block_state = BLOCK_OFF; memset(codec_state, 0, sizeof(codec_state));
+	memset(codec_rows, 0, sizeof(codec_rows)); recent_most = 20; dead = opened = hevc_off = false; memset(slot_frame, 0, sizeof(slot_frame)); slot_has = 0; regions = 0;
 	elsewhere = sessions_said = frames_total = users = alone = 0; offered = asleep = stays = woken = false;
 }
 """
@@ -87,8 +88,17 @@ MUTANTS = [
     ("a mark at every film", DECODER, "\t\t\twoken = true;\n", ""),
     ("asked again though it does not go off", DECODER, "\t\tstays = !asleep;\n", ""),
     ("the slot's bytes not checked", BLOCK, "if (memcmp(want, have, sizeof(have)) != 0) {", "if (0) {"),
-    ("the last owner's pixels over the picture", DECODER, "\tb2l_mfc_out(h.frame.memory, h.frame.bytes);\n\te = mfc_session_frame", "\te = mfc_session_frame"),
+    ("the last owner's pixels over the picture", DECODER, "\tb2l_mfc_out(h.frame.memory, h.frame.bytes);\n\tif (!drain) {\n\t\tload_follow", "\tif (!drain) {\n\t\tload_follow"),
     ("a picture the CPU does not see", DECODER, "\t\tb2l_mfc_out(h.frame.memory, h.frame.bytes);\n\t\tif (e == 0) {", "\t\tif (e == 0) {"),
+    ("ten bits without their test", DECODER, "if (o->verdict == MFC_TAKE && test == MFC_SELFTEST_HEVC10) {", "if (0) {"),
+    ("ten bits in frames of eight", DECODER, "S.wide ? f->format != FORMAT_X420 && f->format != FORMAT_XF20 : ", ""),
+    ("a large frame in one place", DECODER, "\tregions &= ~region_bits(region, bytes);\n", "\tregions &= ~(1ull << region);\n"),
+    ("the next frame over a large one", DECODER, "\t\t\tregions |= region_bits(i, bytes);\n", "\t\t\tregions |= 1ull << i;\n"),
+    ("the clock left up after a large film", DECODER, "\tb2l_mfc_wants(0, 0);\n", ""),
+    ("the clock not told the film's pictures a second", DECODER, "\tload.fps = fps != 0 ? fps : load.fps;\n", ""),
+    ("a film that stands still at the highest voltage", DECODER, "\t\tb2l_mfc_paused();\n", ""),
+    ("no clock after the pause", BLOCK, "\tif (rate_now == 0) {\n\t\trate_follow(); ", "\tif (0) {\n\t\trate_follow(); "),
+    ("ten bits though switched off", DECODER, "\tmost.wide = ten != 0;\n", "\tmost.wide = true;\n"),
     ("a frame's place never empty again", DECODER, "\tregion_take(h->region, h->frame.bytes);\n", ""),
     ("the stream left in the CPU's cache", DECODER, "\tb2l_mfc_out(stream_at(), bytes + MFC_STREAM_PAD);\n", ""),
     ("no mark before the first touch", DECODER, "\t\tint e = mark_write(B2L_MFC_MARK_TRYING);\n", "\t\tint e = 0;\n"),

@@ -29,6 +29,8 @@
  * S10 port, round 136 (Scion-Project/scion-kernel at b5d1759, MIT-0): the length of a row may be a multiple of more
  * than 16 (mfc_session_rows_of): this phone's surfaces have rows of 64, and its GPU reads no others. The frames' pool
  * at the end of the file is not used here (b2l_sysmmu.h).
+ * Round 177: HEVC of ten bits a sample (`wide`), in frames of two bytes a sample with the ten bits on top (P010). For a stream
+ * of 8 bits not one register is written otherwise than before.
  */
 #ifndef HAKIOS_MFC_SESSION_H
 #define HAKIOS_MFC_SESSION_H
@@ -83,6 +85,10 @@
 #define MFC_R_D_AVAILABLE_LOWER 0xF5BC
 #define MFC_R_D_CPB_OFFSET      0xF5C0
 #define MFC_R_D_SLICE_IF        0xF5C4
+#define MFC_R_D_FIRST_2BIT_SIZE 0xF578          /* ten bits kept as eight and two: not used, and said to be nothing */
+#define MFC_R_D_SECOND_2BIT_SIZE 0xF57C
+#define MFC_R_D_FIRST_2BIT_STRIDE 0xF580
+#define MFC_R_D_SECOND_2BIT_STRIDE 0xF584
 #define MFC_R_D_PICTURE_TAG     0xF5C8
 #define MFC_R_D_STREAM_SIZE     0xF5D0
 #define MFC_R_D_DYNAMIC_UPPER   0xF5D4
@@ -96,6 +102,7 @@
 #define MFC_R_D_DISPLAY_CROP2   0xF620
 #define MFC_R_D_DECODED_STATUS  0xF644
 #define MFC_R_D_DECODED_FIRST   0xF648
+#define MFC_R_D_DECODED_PROFILE 0xF660
 #define MFC_R_D_DECODED_NAL_SIZE 0xF664
 #define MFC_R_D_RET_TAG_TOP     0xF674
 #define MFC_R_D_USED_LOWER      0xF724
@@ -130,6 +137,13 @@
  * pictures back until their turn to be seen. See mfc_session_decode_order().
  */
 #define MFC_DEC_OPTION_DELAY    (1u << 3)
+
+/* PIXEL_FORMAT: 0 NV12; bit 4: ten bits a sample as P010 (rather than eight and two apart) */
+#define MFC_PIXELS_NV12         0u
+#define MFC_PIXELS_P010         (1u << 4)
+/* D_DECODED_PICTURE_PROFILE once the header is read: bits 16 to 18 luma's bits a sample over 8, 19 to 21 chroma's */
+#define MFC_PROFILE_DEPTHS(v)   (((v) >> 16) & 0x3Fu)
+#define MFC_PROFILE_TEN_BITS    (2u | 2u << 3)
 
 struct mfc_io {
 	void *ctx;
@@ -178,6 +192,7 @@ struct mfc_session {
 	bool gave_up;                   /* frames decoded and never shown were given up: the firmware may show one yet, from where it was */
 	bool decode_order;              /* mfc_session_decode_order(): pictures shown as they are decoded */
 	uint32_t row_align;             /* mfc_session_rows_of(): a frame's rows are a multiple of this; 0: of 16 */
+	bool wide;                      /* ten bits a sample: a frame's samples are two bytes each */
 	bool tainted;                   /* an error since the last sync frame: what is decoded now may lean on a damaged picture */
 	/* counts, for the driver's log */
 	uint32_t n_in, n_out, n_damaged, n_errors, n_odd;
@@ -375,7 +390,8 @@ mfc_session_header(struct mfc_session *s, const struct mfc_io *io, uint32_t byte
 	if (s->decode_order) {
 		io->wr(io->ctx, MFC_R_D_DISPLAY_DELAY, 0);
 	}
-	io->wr(io->ctx, MFC_R_PIXEL_FORMAT, 0);                 /* NV12 */
+	s->wide = probe != NULL && mfc_stream_wide(probe);
+	io->wr(io->ctx, MFC_R_PIXEL_FORMAT, s->wide ? MFC_PIXELS_P010 : MFC_PIXELS_NV12);
 	io->wr(io->ctx, MFC_R_D_SEI_ENABLE, 1u << 2);
 	mfc_session_give_stream(s, io, bytes);
 	io->wr(io->ctx, MFC_R_INSTANCE_ID, s->inst);
@@ -402,6 +418,10 @@ mfc_session_header(struct mfc_session *s, const struct mfc_io *io, uint32_t byte
 		mfc_session_say(io, "the firmware and the parameter-set reader disagree on the picture: not taken");
 		return EINVAL;
 	}
+	if (s->wide && MFC_PROFILE_DEPTHS(io->rd(io->ctx, MFC_R_D_DECODED_PROFILE)) != MFC_PROFILE_TEN_BITS) {
+		mfc_session_say(io, "the firmware does not see ten bits a sample where the parameter-set reader does: not taken");
+		return EINVAL;
+	}
 	min0 = io->rd(io->ctx, MFC_R_D_MIN_FIRST_PLANE);
 	min1 = io->rd(io->ctx, MFC_R_D_MIN_SECOND_PLANE);
 	min_scratch = io->rd(io->ctx, MFC_R_D_MIN_SCRATCH);
@@ -410,7 +430,9 @@ mfc_session_header(struct mfc_session *s, const struct mfc_io *io, uint32_t byte
 	if (!mfc_sizes_sane(min0, min1, min_scratch, s->mv_count, MFC_MV_REGISTERS) || s->min_dpb > MFC_SESSION_MAX_DPB) {
 		return EINVAL;
 	}
-	s->stride = (uint32_t)MFC_ROUND_UP(s->width, s->row_align != 0 ? s->row_align : 16u);
+	const uint32_t across = s->wide ? 2 * (uint32_t)MFC_ROUND_UP(s->width, 16) : s->width;  /* bytes, before the rounding */
+
+	s->stride = (uint32_t)MFC_ROUND_UP(across, s->row_align != 0 ? s->row_align : 16u);
 	rows = (uint32_t)MFC_ROUND_UP(s->height, 16);
 	/*
 	 * S10 port (boot 140): the firmware counts its least sizes on rows of the picture's own length, to 16, and asks for a
@@ -418,8 +440,8 @@ mfc_session_header(struct mfc_session *s, const struct mfc_io *io, uint32_t byte
 	 * (error 57, a frame buffer too small): the only common size with longer rows and no spare ones, 480 being a multiple
 	 * of 32 already. So the least sizes grow with the rows.
 	 */
-	min0 = mfc_min_plane_of(min0, s->stride, s->width);
-	min1 = mfc_min_plane_of(min1, s->stride, s->width);
+	min0 = mfc_min_plane_of(min0, s->stride, across);
+	min1 = mfc_min_plane_of(min1, s->stride, across);
 	s->plane0 = s->stride * (s->codec == MFC_STREAM_H264 ? (uint32_t)MFC_ROUND_UP(rows, 32) : rows);
 	s->plane1 = s->stride * (rows / 2 + 16);
 	s->plane0 = (uint32_t)MFC_ROUND_UP(s->plane0 > min0 ? s->plane0 : min0, 256);
@@ -472,7 +494,13 @@ mfc_session_buffers(struct mfc_session *s, const struct mfc_io *io)
 	for (uint32_t i = 0; i < s->mv_count; i++, at += s->mv_bytes) {
 		io->wr(io->ctx, MFC_R_D_MV0 + 4 * i, at);
 	}
-	io->wr(io->ctx, MFC_R_PIXEL_FORMAT, 0);
+	if (s->wide) {
+		io->wr(io->ctx, MFC_R_D_FIRST_2BIT_SIZE, 0);
+		io->wr(io->ctx, MFC_R_D_SECOND_2BIT_SIZE, 0);
+		io->wr(io->ctx, MFC_R_D_FIRST_2BIT_STRIDE, 0);
+		io->wr(io->ctx, MFC_R_D_SECOND_2BIT_STRIDE, 0);
+	}
+	io->wr(io->ctx, MFC_R_PIXEL_FORMAT, s->wide ? MFC_PIXELS_P010 : MFC_PIXELS_NV12);
 	io->wr(io->ctx, MFC_R_INSTANCE_ID, s->inst);
 	if ((e = mfc_session_expect(s, io, MFC_H2R_INIT_BUFFERS, MFC_R2H_INIT_BUFFERS, &error)) != 0) {
 		return e;
