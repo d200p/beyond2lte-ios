@@ -179,7 +179,7 @@ AppleCLCD::powerAnswers(bool whole)
 }
 
 /* Round 175: a panel that does not come back is brought back, whatever happened to it: its reset and the link first, and from the
- * second time on its power taken away for good before that. True: awake, set up, with all it had. */
+ * second time on its power taken away for good before that, the third in the stock kernel's order. True: awake, set up, with all it had. */
 bool
 AppleCLCD::powerRevived(const char *when)
 {
@@ -192,7 +192,7 @@ AppleCLCD::powerRevived(const char *when)
 	}
 	while (!good && tries < 3) {
 		fPower.why = NULL;
-		good = b2l_pp_revive(&fPower, &io, tries++ != 0);
+		good = b2l_pp_revive(&fPower, &io, tries++);
 		good = panelSetUp() == B2L_PANEL_ON_PACKETS - 3 && good;
 		good = powerGiven() && powerAnswers(true) && good;
 	}
@@ -300,16 +300,15 @@ AppleCLCD::powerTrial(bool first)
 			const char *const why = fPower.why;
 			good = panelSetUp() == B2L_PANEL_ON_PACKETS - 3 && good;
 			lost = b2l_pp_missing(&fPower, &io);
-			if (step != 0) {
-				good = powerGiven() && good;
-			}
+			const uint32_t gone = fPower.gone;
+			good = powerGiven() && good;            /* after the first step too: the panel's sleep alone costs it two of them */
 			left = b2l_pp_missing(&fPower, &io);
 			good = left == 0 && powerAnswers(false) && good;
 			if (good && first && step != 0) {
 				powerSurvey(false);
 			}
-			b2l_diag_record("B2L PANEL POWER: tried, %s: %s; %u of its %u bytes were gone, %u are missing now%s%s\n", steps[step],
-			    good ? "it comes back as it was" : "IT DOES NOT COME BACK AS IT WAS", lost, B2L_PP_KEPT, left, why != NULL ? ": " : "",
+			b2l_diag_record("B2L PANEL POWER: tried, %s: %s; %u of its %u bytes were gone (registers %#x), %u are missing now%s%s\n", steps[step],
+			    good ? "it comes back as it was" : "IT DOES NOT COME BACK AS IT WAS", lost, B2L_PP_KEPT, gone, left, why != NULL ? ": " : "",
 			    why != NULL ? why : "");
 			if (!good && !powerAnswers(true) && !powerRevived("the trial")) {
 				good_for = B2L_PP_NOT_TRIED;            /* nothing more is asked of it */

@@ -23,6 +23,10 @@
  * did not come back, and went, leaving it so. Whoever finds a panel that does not answer now brings it back (b2l_pp_revive), in the trial
  * and in every wake: supplies, clock, link, reset, in the order of the stock kernel's own start of a panel.
  *
+ * Build 165 (boot 192) said no at the first step, the link down and up with the panel's power on: 2 of the 112 bytes were gone. That was the
+ * trial's own fault. The panel's sleep alone costs it the lit part of a line, two bytes; every wake sends that again (panelRestore), and the
+ * trial's first step did not. Now each step is given what a wake gives, and the registers that lost something are named (round 177).
+ *
  * The supply chip hangs on two wires (GPM10-0 clock, GPM11-0 data) that nobody else uses; they are moved by hand here, and only
  * while a byte is said. Of its switches only the enable register is ever written, and only the three bits
  * of the panel's supplies; the other register written is its meter's (b2l_panel_meter.h).
@@ -102,6 +106,7 @@ struct b2l_panel_power {
 	uint32_t clock;                 /* the link's */
 	uint32_t times, bad;
 	const char *why;                /* of the last thing that went wrong; NULL: nothing did */
+	uint32_t gone;                  /* the registers of the last b2l_pp_missing() that differed, the first four, 8 bits each */
 	uint32_t unread;                /* the window that did not come whole: its register << 16 | how many bytes did; 0: all did */
 	uint8_t keep[B2L_PP_KEPT];
 };
@@ -411,10 +416,11 @@ b2l_pp_link_trial(struct b2l_panel_power *p, const struct b2l_pp_io *io)
 
 /*
  * A panel that does not answer, from whatever was left of it: nothing is taken for granted but `clock', the link's as it was found.
- * `through': its supplies go off first, for as long as they need to be empty. As after b2l_pp_back() it has none of its setup then.
+ * `way' 0: its reset and the link. From 1 on its supplies go off first, for as long as they need to be empty. 2: the reset goes up before
+ * the link wakes, as the stock kernel has it (its link wakes in the 5 ms after that). As after b2l_pp_back() it has none of its setup then.
  */
 static inline bool
-b2l_pp_revive(struct b2l_panel_power *p, const struct b2l_pp_io *io, bool through)
+b2l_pp_revive(struct b2l_panel_power *p, const struct b2l_pp_io *io, unsigned way)
 {
 	bool good = true;
 
@@ -422,7 +428,7 @@ b2l_pp_revive(struct b2l_panel_power *p, const struct b2l_pp_io *io, bool throug
 		return false;
 	}
 	io->reset(io->ctx, false);
-	if (through) {
+	if (way != 0) {
 		if ((io->read(io->ctx, false, B2L_PP_LINK_STATE) & B2L_PP_LOW_ALL) != B2L_PP_LOW_ALL) {
 			(void)b2l_pp_link_down(p, io, false);   /* nothing flows into a panel without power, if it can be had */
 		}
@@ -433,6 +439,10 @@ b2l_pp_revive(struct b2l_panel_power *p, const struct b2l_pp_io *io, bool throug
 	}
 	good = b2l_pp_supplies(p, io);
 	io->wait(io->ctx, 10000);
+	if (way == 2) {
+		io->reset(io->ctx, true);
+		io->wait(io->ctx, 5000);
+	}
 	p->deep = (io->read(io->ctx, true, B2L_PP_PLL_CONTROL) & B2L_PP_PLL_ON) == 0;
 	if (!p->deep) {                         /* else b2l_pp_link_up() starts it and gives the clock back */
 		io->write(io->ctx, false, B2L_PP_LINK_CLOCK, p->clock & ~B2L_PP_CLOCK_FAST);
@@ -533,13 +543,20 @@ static inline uint32_t
 b2l_pp_missing(struct b2l_panel_power *p, const struct b2l_pp_io *io)
 {
 	uint8_t now[B2L_PP_KEPT];
-	uint32_t n = 0;
+	uint32_t n = 0, at = 0;
 
+	p->gone = 0;
 	if (!b2l_pp_windows_read(p, io, now)) {
 		return B2L_PP_KEPT + 1;
 	}
-	for (uint32_t i = 0; i < B2L_PP_KEPT; i++) {
-		n += now[i] != p->keep[i];
+	for (unsigned w = 0; w < B2L_PP_WINDOWS; w++) {
+		const uint32_t before = n;
+		for (uint32_t i = 0; i < b2l_pp_windows[w].bytes; i++, at++) {
+			n += now[at] != p->keep[at];
+		}
+		if (n != before && p->gone >> 24 == 0 && (p->gone & 0xffu) != b2l_pp_windows[w].reg) {
+			p->gone = p->gone << 8 | b2l_pp_windows[w].reg;
+		}
 	}
 	return n;
 }

@@ -95,7 +95,7 @@ static void io_write(void *x, bool pll, uint32_t at, uint32_t v)
 
 /* ---- the panel ---- */
 static const uint8_t line_fix[] = { 1, 0xaf, 0, 0x54, 0x68, 0xcc, 0x78, 0x30, 0xcc, 0x64, 0xff }, gamma_mode[] = { 0, 1, 0, 1, 0, 0 };      /* the same on every panel */
-static uint8_t maker[256][160], factory[256][160]; static bool up = true, awake, lit, key2, inside = true, alive = true; static uint8_t from_at, from_reg; static unsigned latches, blind_after, asked, sent, deaf_panel, garbled;
+static uint8_t maker[256][160], factory[256][160]; static bool up = true, awake, lit, key2, inside = true, alive = true; static uint8_t from_at, from_reg; static bool sleep_forgets = true; static unsigned latches, blind_after, asked, sent, deaf_panel, garbled;
 static bool powered(void) { return (chip[3] & 0x19) == 0x19; }
 static void panel_supplies(void) { if (!powered() || !up) { if (inside) { memcpy(maker, factory, sizeof(maker)); inside = false; } awake = lit = key2 = false; from_at = 0; } }
 static void io_reset(void *x, bool on) { (void)x; if (on) NEED(powered() || refuse_on || never_low == 77); if (on && !up && low_now()) starts_low++; up = on; panel_supplies(); if (on) inside = true; }
@@ -108,7 +108,8 @@ static bool io_send(void *x, const uint8_t *b, uint32_t n)
 	if (deaf_panel) return true;
 	if (b[0] == 0xf0) { NEED(n == 3); key2 = b[1] == 0x5a; return true; }
 	if (b[0] == 0x11) { awake = true; return true; }
-	if (b[0] == 0x10) { awake = lit = false; return true; }
+	/* boot 192: its own sleep costs it the lit part of a line, as every wake has known (it sends that again) and the trial had not */
+	if (b[0] == 0x10) { awake = lit = false; if (sleep_forgets) memcpy(maker[0xb1], factory[0xb1], 2); return true; }
 	if (b[0] == 0x29) { lit = true; return true; }
 	if (b[0] == 0x28) { lit = false; return true; }
 	if (b[0] < 0xb0 && b[0] != 0x95 && b[0] != 0x96 && b[0] != 0x86) return true;
@@ -190,12 +191,12 @@ int main(void)
 	begin(); { const uint32_t c = link_r[8]; NEED(b2l_pp_link_trial(&p, &io) && link_r[8] == c && !low_now() && (link_r[11] & 0xf) == 0 && writes == 0 && up && b2l_pp_missing(&p, &io) == 0); }
 	begin(); never_up = 1; NEED(!b2l_pp_link_trial(&p, &io) && p.why && powered() && up); never_up = 0;
 	/* brought back from anywhere: the link down (boot 189's), without its PLL, supplies off, in its reset; both ways */
-	for (unsigned k = 0; k < 12; k++) {
+	for (unsigned k = 0; k < 18; k++) {
 		begin(); { const uint32_t c = link_r[8]; NEED(b2l_pp_link_trial(&p, &io));
 		if (k % 6 == 0) { io_write(NULL, false, 0x20, c & ~(1u << 20)); io_write(NULL, false, 0x2c, 0xa); io_write(NULL, false, 0x2c, 0); io_write(NULL, false, 0x20, c); NEED(low_now()); }
 		if (k % 6 == 1) NEED(b2l_pp_cut(&p, &io, true)); if (k % 6 == 2) NEED(b2l_pp_cut(&p, &io, false)); if (k % 6 == 3) io_reset(NULL, false);
 		if (k % 6 == 4) { io_write(NULL, false, 0x20, c & ~(1u << 26 | 1u << 20)); io_write(NULL, true, 0x100, 0x203); } if (k % 6 == 5) { chip[3] &= (uint8_t)~0x10u; panel_supplies(); }
-		NEED(b2l_pp_revive(&p, &io, k >= 6) && powered() && up && !p.cut && !low_now() && link_r[8] == c && (link_r[11] & 0xf) == 0 && pll_r[64] == 0x1203 && starts_low == 0 && wrong_writes == 0);
+		const uint64_t t = us; NEED(b2l_pp_revive(&p, &io, k / 6) && powered() && up && !p.cut && !low_now() && link_r[8] == c && (link_r[11] & 0xf) == 0 && pll_r[64] == 0x1203 && (starts_low == 0 || k >= 12) && wrong_writes == 0 && us - t < 280000);
 		wake(); NEED(b2l_pp_give(&p, &io) && b2l_pp_missing(&p, &io) == 0); }
 	}
 	fresh(); memset(&p, 0, sizeof(p)); NEED(!b2l_pp_revive(&p, &io, false) && writes == 0 && up);  /* one it does not know is not touched */
@@ -238,7 +239,7 @@ static uint32_t wild[0x4000 / 4];
 #include "on.h"
 static void ready(void) { fresh(); wires_r[0] = wires_r[8] = 3; reset_r[0] = 0x00010000; reset_r[1] = 0x10; memset(&d, 0, sizeof(d)); static IOLock l; l = 0; d.fPanelLock = &l; d.fBlanked = d.fPanelAsleep = d.fPanelInit = d.fPanelSleep = d.fHoldFrames = d.fHeldForPanel = true;
 	d.fBlankWanted = 1; d.fAorWanted = 0x0bc9; d.fDsim = link_r; awake = false; said[0] = 0; lines = slept = wish_at = 0; }
-static void lights(bool restores) { const unsigned n = d.panelOn() + d.panelLit(); NEED(n == 25 && powered() && up && awake && lit && !d.fPower.cut); if (restores) for (unsigned w = 0; w < B2L_PP_WINDOWS; w++) for (unsigned i = 0; i < b2l_pp_windows[w].bytes; i++) { const unsigned r = b2l_pp_windows[w].reg, a = b2l_pp_windows[w].from + i; NEED(maker[r][a] == (r == 0xb1 ? (a < 2 ? (a ? 0xc9 : 0x0b) : a < 0x95 ? line_fix[a - 6] : gamma_mode[a - 0x95]) : (uint8_t)(r * 7 + a * 5 + 1))); } }
+static void lights(bool restores) { const unsigned n = d.panelOn() + d.panelLit(); d.aorPackets(d.fAorWanted);      /* as every wake does */ NEED(n == 25 && powered() && up && awake && lit && !d.fPower.cut); if (restores) for (unsigned w = 0; w < B2L_PP_WINDOWS; w++) for (unsigned i = 0; i < b2l_pp_windows[w].bytes; i++) { const unsigned r = b2l_pp_windows[w].reg, a = b2l_pp_windows[w].from + i; NEED(maker[r][a] == (r == 0xb1 ? (a < 2 ? (a ? 0xc9 : 0x0b) : a < 0x95 ? line_fix[a - 6] : gamma_mode[a - 0x95]) : (uint8_t)(r * 7 + a * 5 + 1))); } }
 static void sleeps(void) { d.panelOff(); d.fPanelAsleep = true; d.powerCut(); }
 int main(void)
 {
@@ -246,6 +247,11 @@ int main(void)
 	ready(); maker[0xb1][1] = 0x11;                                         /* the fade's last step did not reach it */
 	NEED(d.powerTrial(true) == 1 && d.fPower.answer == B2L_PP_DEEP && d.fPower.cut && !powered() && fed == 0 && *d.fPanelLock == 0 && !ours && wires_r[0] == 3 && wires_r[8] == 3);
 	NEED(strstr(said, "it keeps its power") == NULL && slept < 1900 && starts_low == 0);
+	/* the registers are named: the lit part of a line after a sleep; the first four after the power was away */
+	ready(); d.fPanelAsleep = true; { const struct b2l_pp_io io = { NULL, io_wire, io_high, io_bus, io_read, io_write, io_reset, io_wait, io_send, io_ask }; NEED(b2l_pp_find(&d.fPower, &io)); d.panelSetUp(); NEED(b2l_pp_keep(&d.fPower, &io, 0x0bc9)); d.panelOff();
+		d.panelSetUp(); NEED(b2l_pp_missing(&d.fPower, &io) == 2 && d.fPower.gone == 0xb1); d.panelOff(); NEED(b2l_pp_cut(&d.fPower, &io, false) && b2l_pp_back(&d.fPower, &io)); d.panelSetUp(); NEED(b2l_pp_missing(&d.fPower, &io) > 90 && d.fPower.gone == 0xcab1b5f4); }
+	/* a panel whose sleep costs it nothing goes the same way */
+	sleep_forgets = false; ready(); NEED(d.powerTrial(true) == 1 && d.fPower.answer == B2L_PP_DEEP && d.fPower.cut); lights(true); sleep_forgets = true;
 	for (unsigned i = 0; i < 5; i++) { d.fPanelAsleep = false; lights(true); sleeps(); NEED(d.fPower.cut && !powered() && d.fPower.times == 4 + i); }
 	NEED(d.powerTrial(true) == 1);                                          /* asked again: it is */
 	/* not now: with the display on or wanted, the time shown, no level known; nothing is touched, and it may be tried later */
@@ -374,6 +380,8 @@ if __name__ == '__main__':
             ('				now = good_for != B2L_PP_NOT_TRIED;     /* else another time */\n				break;', '				now = good_for != B2L_PP_NOT_TRIED;'),
             (' && !powerRevived("the trial")', ''),
             ('left == 0 && powerAnswers(false) && good', 'true'),
+            # boot 192: the first step gives nothing back, and finds the panel without what its sleep took
+            ('			good = powerGiven() && good;            /* after', '			good = (step == 0 || powerGiven()) && good;            /* after'),
             ('fPowerWireWas[1] = wires[0x20 / 4] & 0xfu', 'fPowerWireWas[1] = 2'),
             ('	return answer == B2L_PP_NOT_TRIED ? -1 :', '	return')):
         assert PART.count(old) == 1, old

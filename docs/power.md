@@ -384,8 +384,7 @@ Looked at and left as it is:
 
 - **The panel's emission supply.** Samsung lowers it by level, some 5 % of what the light costs, but together with a gamma for each
   level. This port changes only the lit part of a line. The supply alone would move the colours for some tens of mW.
-- **The memory's clock by the work.** Stock has a table (the GPU at 260 MHz is content with the memory at 676). Here it is at the top with
-  the display on, but for a picture that stands still. It would change while the display controller reads, which was never tried here.
+- **The memory's clock by the work.** Left until round 177: see "The memory's clock with the GPU's" below.
 - **Processors 4, 6 and 7** almost never lose their power with the display on. Their thresholds are the stock kernel's; 30 to 50 mW.
 - **The charger.** With a cable in, the battery was never seen to take more than 560 mA: nothing in this kernel set the charger's
   limits. That was the state when this was written; what came of it is the next section.
@@ -430,6 +429,18 @@ hour in a pocket: the phone lived, sounds and all. What was wrong, each found in
 
 The trial goes in three steps, the least first, and after each the panel is set up, asked and compared: the link down and up with the supplies on; the supplies
 off for 0.4 s; the same with the link's own PLL off. What was good before a step that is not stays good. `b2l_panel_rest=0`: never.
+
+*Round 177.* Build 165 (boot 192) ended at the first step, with the panel's power never touched: "2 of its 112 bytes were gone, 2 are missing now", then "BROUGHT
+BACK after 1". The panel had answered all along. Its own sleep costs it two bytes, the lit part of a line: every wake sends them again and the trial's first step
+did not. A model of a panel with that habit gives the same refusal (`tests/test_panel_power.py`). Now every step is given what a wake gives, and the line names
+the registers that had lost something (`registers 0xb1`, or 0xcab1b5f4 after the power was away: the first four). If it is not 0xb1 after the first step, this
+explanation is wrong and the line says so.
+
+Read against Samsung's driver once more (order and times only): 3.0 V, 1.8 V and 1.6 V up in this order and down in the other; 10 ms; the reset up; 5 ms, and 5 more before
+the first word; 10 ms after the word to wake; 120 ms after the word to sleep before anything is taken away. Ours are the same or longer. One thing differs: there the reset
+goes up while the link's wires are still off and they wake after it, here they are awake first. Both are right by the panel's own rules, and ours is what brought the
+panel back in boot 192; the stock order is now the third and last thing a silent panel is offered. The chip's guard against a short is set for a lit panel by the boot
+loader and never touched.
 
 **The processors.** The little and the middle cluster stopped at 1586 and 2002 MHz, their last clocks at a low voltage. Samsung's own limits are 1950 and 2314
 (`/cpufreq` in its device tree), and the firmware brings the voltage with the clock (1.06 and 1.03 V for 0.89). They are given
